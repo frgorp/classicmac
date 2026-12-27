@@ -1,0 +1,413 @@
+#include "memory.h"
+#include "m68k.h"
+#include "quickdraw.h"
+#include "resource_mgr.h"
+#include "disk_loader.h"
+#include "toolbox.h"
+#include "m68k_asm.h"
+#include "mac_desktop.h"
+#include "mem_inspector.h"
+#include "shader_pipeline.h"
+
+#include <gtest/gtest.h>
+#include <algorithm>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace mac {
+namespace {
+
+int countBlackPixels(const Memory& mem) {
+    int count = 0;
+    const uint8_t* fb = mem.framebuffer();
+    for (uint32_t i = 0; i < SCREEN_SIZE; ++i) {
+        uint8_t b = fb[i];
+        while (b) {
+            count += (b & 1);
+            b >>= 1;
+        }
+    }
+    return count;
+}
+
+TEST(MemoryManagerTest, BigEndianAnd24BitAddressing) {
+    Memory mem;
+    uint32_t p1 = mem.newPtr(256, true);
+    ASSERT_NE(p1, 0u);
+    EXPECT_GE(mem.getPtrSize(p1), 256u);
+
+    mem.write32(p1, 0xDEADBEEFu);
+    EXPECT_EQ(mem.read32(p1), 0xDEADBEEFu);
+    EXPECT_EQ(mem.read8(p1), 0xDEu);
+    EXPECT_EQ(mem.read8(p1 + 3), 0xEFu);
+
+    // Classic Mac 24-bit addressing ignores high-byte handle flags on dereference
+    EXPECT_EQ(mem.read32(p1 | 0x80000000u), 0xDEADBEEFu);
+
+    mem.disposePtr(p1);
+}
+
+TEST(MemoryManagerTest, HandleLifecycleAndResizing) {
+    Memory mem;
+    uint32_t h = mem.newHandle(64, true);
+    ASSERT_NE(h, 0u);
+
+    uint32_t data = mem.derefHandle(h);
+    ASSERT_NE(data, 0u);
+    mem.writePString(data, "Macintosh");
+    EXPECT_EQ(mem.readPString(data), "Macintosh");
+
+    mem.hLock(h);
+    EXPECT_NE(mem.hGetState(h) & 0x80, 0);
+
+    EXPECT_TRUE(mem.setHandleSize(h, 512));
+    EXPECT_GE(mem.getHandleSize(h), 512u);
+    EXPECT_EQ(mem.readPString(mem.derefHandle(h)), "Macintosh");
+
+    mem.hUnlock(h);
+    EXPECT_EQ(mem.hGetState(h) & 0x80, 0);
+    mem.disposeHandle(h);
+}
+
+TEST(M68kCPUTest, LoopArithmeticAndMultiply) {
+    Memory mem;
+    M68kCPU cpu(mem);
+
+    // Compute (sum 1..10) * 2 = 110 using MOVEQ, ADD, DBRA, MULS, STOP
+    uint32_t base = 0x040000;
+    uint32_t pc = base;
+    auto emit16 = [&](uint16_t w) {
+        mem.write16(pc, w);
+        pc += 2;
+    };
+
+    emit16(0x7000);                 // MOVEQ #0, D0
+    emit16(0x720A);                 // MOVEQ #10, D1
+    uint32_t loop = pc;
+    emit16(0xD041);                 // ADD.W D1, D0
+    emit16(0x51C9);                 // DBRA D1, loop
+    emit16(static_cast<uint16_t>(static_cast<int16_t>(loop - pc)));
+    emit16(0xC1FC); emit16(0x0002); // MULS #2, D0
+    emit16(0x4E72); emit16(0x2000); // STOP #$2000
+
+    cpu.pc = base;
+    cpu.halted = false;
+    cpu.run(200);
+
+    EXPECT_TRUE(cpu.halted);
+    EXPECT_EQ(cpu.d[0], 110u);
+}
+
+TEST(ResourceForkTest, SerializeAndParseRoundTrip) {
+    ResourceFork rf;
+    std::vector<uint8_t> d1 = {1, 2, 3, 4, 5, 6};
+    std::vector<uint8_t> d2 = {0xAA, 0xBB, 0xCC, 0xDD};
+    rf.addResource(fourCC("CODE"), 0, d1, "JumpTable");
+    rf.addResource(fourCC("WIND"), 128, d2, "MainWindow");
+
+    auto raw = rf.serialize();
+    ASSERT_GE(raw.size(), 256u);
+
+    ResourceFork rf2;
+    ASSERT_TRUE(rf2.parse(raw));
+
+    const ResourceEntry* e1 = rf2.find(fourCC("CODE"), 0);
+    const ResourceEntry* e2 = rf2.find(fourCC("WIND"), 128);
+    ASSERT_NE(e1, nullptr);
+    ASSERT_NE(e2, nullptr);
+    EXPECT_EQ(e1->data, d1);
+    EXPECT_EQ(e1->name, "JumpTable");
+    EXPECT_EQ(e2->data, d2);
+    EXPECT_EQ(e2->name, "MainWindow");
+}
+
+TEST(DiskLoaderTest, ParsesValidMacBinary) {
+    std::vector<uint8_t> raw(128 + 128 + 128, 0);
+    raw[0] = 0;
+    const std::string name = "TestApp";
+    raw[1] = static_cast<uint8_t>(name.size());
+    std::copy(name.begin(), name.end(), raw.begin() + 2);
+    raw[65] = 'A'; raw[66] = 'P'; raw[67] = 'P'; raw[68] = 'L';
+    raw[69] = 'T'; raw[70] = 'E'; raw[71] = 'S'; raw[72] = 'T';
+    raw[86] = 4; // dataFork length
+    raw[90] = 6; // resourceFork length
+    raw[128] = 'H'; raw[129] = 'i'; raw[130] = '!'; raw[131] = '\n';
+    raw[256] = 0x11; raw[257] = 0x22; raw[258] = 0x33;
+    raw[259] = 0x44; raw[260] = 0x55; raw[261] = 0x66;
+
+    MacFileRecord f;
+    ASSERT_TRUE(DiskLoader::parseMacBinary(raw, f));
+    EXPECT_EQ(f.name, "TestApp");
+    EXPECT_EQ(f.fileType, fourCC("APPL"));
+    EXPECT_EQ(f.creator, fourCC("TEST"));
+    ASSERT_EQ(f.dataFork.size(), 4u);
+    EXPECT_EQ(f.dataFork[0], 'H');
+    ASSERT_EQ(f.resourceFork.size(), 6u);
+    EXPECT_EQ(f.resourceFork[5], 0x66u);
+}
+
+TEST(QuickDrawTest, DrawsRectanglesAndText) {
+    Memory mem;
+    QuickDraw qd(mem);
+    qd.clearScreen(false);
+    EXPECT_EQ(countBlackPixels(mem), 0);
+
+    qd.paintRect({10, 10, 30, 50}); // 40 x 20 = 800 black pixels
+    EXPECT_EQ(countBlackPixels(mem), 800);
+
+    qd.drawStringAt(60, 40, "Hello Macintosh");
+    EXPECT_GT(countBlackPixels(mem), 850);
+}
+
+class EmulatorFixture : public ::testing::Test {
+protected:
+    Memory mem;
+    M68kCPU cpu{mem};
+    QuickDraw qd{mem};
+    Toolbox tb{mem, cpu, qd};
+    MacDesktop desktop{mem, cpu, qd, tb};
+
+    void SetUp() override {
+        desktop.reset(true);
+    }
+};
+
+TEST_F(EmulatorFixture, RunsAllBuiltin68kAppsAndExitsCleanly) {
+    for (const char* demo : {"bounce", "qd", "moire", "hello"}) {
+        SCOPED_TRACE(demo);
+        ASSERT_TRUE(desktop.launchBuiltin68kApp(demo));
+        EXPECT_TRUE(tb.isAppRunning());
+
+        for (int f = 0; f < 15; ++f) {
+            desktop.tick();
+        }
+        EXPECT_GT(cpu.totalInstructions, 1000u);
+        EXPECT_FALSE(tb.trapLog().empty());
+
+        int black = countBlackPixels(mem);
+        EXPECT_GT(black, 2000);
+        EXPECT_LT(black, static_cast<int>(SCREEN_WIDTH * SCREEN_HEIGHT - 2000));
+
+        // Pressing 'q' triggers 68k app keyDown -> _ExitToShell
+        desktop.onKeyDown('q', 12, false, false);
+        for (int f = 0; f < 5 && tb.isAppRunning(); ++f) {
+            desktop.tick();
+        }
+        EXPECT_FALSE(tb.isAppRunning());
+    }
+}
+
+TEST_F(EmulatorFixture, DesktopAndCalculatorInteraction) {
+    desktop.tick();
+    EXPECT_GT(countBlackPixels(mem), 10000);
+
+    // Open Apple Menu -> Calculator
+    desktop.onMouseDown(16, 10, false, false, false);
+    desktop.onMouseDown(24, 21 + 16 + 9 + 8, false, false, false);
+    desktop.onKeyDown('6', 0, false, false);
+    desktop.onKeyDown('*', 0, false, false);
+    desktop.onKeyDown('7', 0, false, false);
+    desktop.onKeyDown('=', 0, false, false);
+    desktop.tick();
+
+    EXPECT_GT(countBlackPixels(mem), 10000);
+}
+
+TEST_F(EmulatorFixture, ColorMacintoshModeRendersColorPixels) {
+    desktop.setColorMode(true);
+    EXPECT_TRUE(desktop.colorMode());
+    desktop.tick();
+
+    // Verify Color QuickDraw framebuffer contains non-grayscale chromatic pixels (blue desktop, rainbow Apple, color icons!)
+    const uint8_t* cfb = qd.colorFramebuffer();
+    int chromaticPixels = 0;
+    for (uint32_t i = 0; i < SCREEN_WIDTH * SCREEN_HEIGHT; ++i) {
+        uint8_t r = cfb[i * 3 + 0];
+        uint8_t g = cfb[i * 3 + 1];
+        uint8_t b = cfb[i * 3 + 2];
+        if (r != g || g != b) chromaticPixels++;
+    }
+    EXPECT_GT(chromaticPixels, 20000);
+
+    // Also verify 68000 app using _ForeColor renders color pixels
+    ASSERT_TRUE(desktop.launchBuiltin68kApp("qd"));
+    for (int f = 0; f < 5; ++f) desktop.tick();
+    int appChromatic = 0;
+    for (uint32_t i = 0; i < SCREEN_WIDTH * SCREEN_HEIGHT; ++i) {
+        uint8_t r = cfb[i * 3 + 0];
+        uint8_t g = cfb[i * 3 + 1];
+        uint8_t b = cfb[i * 3 + 2];
+        if (r != g || g != b) appChromatic++;
+    }
+    EXPECT_GT(appChromatic, 10000);
+}
+
+TEST(MemInspectorTest, HexDumpWriteAndSearch) {
+    Memory mem;
+    uint32_t addr = 0;
+    ASSERT_TRUE(MemInspector::parseHexAddress("$3FA700", addr));
+    EXPECT_EQ(addr, SCREEN_BASE);
+    ASSERT_TRUE(MemInspector::parseHexAddress("0x000910", addr));
+    EXPECT_EQ(addr, 0x000910u);
+
+    std::string msg;
+    EXPECT_EQ(MemInspector::writeMemory(mem, 0x030000, MemWriteKind::HexBytes, "DE AD BE EF", msg), 4u);
+    EXPECT_EQ(mem.read32(0x030000), 0xDEADBEEFu);
+
+    EXPECT_EQ(MemInspector::writeMemory(mem, 0x030010, MemWriteKind::Word16BE, "4E75", msg), 2u);
+    EXPECT_EQ(mem.read16(0x030010), 0x4E75u);
+
+    EXPECT_EQ(MemInspector::writeMemory(mem, 0x030020, MemWriteKind::Long32BE, "CAFEBABE", msg), 4u);
+    EXPECT_EQ(mem.read32(0x030020), 0xCAFEBABEu);
+
+    EXPECT_EQ(MemInspector::writeMemory(mem, 0x030030, MemWriteKind::AsciiText, "ClassicMac", msg), 10u);
+
+    // Search for ASCII bytes in RAM
+    uint32_t found = 0;
+    std::vector<uint8_t> pat{'C','l','a','s','s','i','c','M','a','c'};
+    ASSERT_TRUE(MemInspector::findBytes(mem, 0x020000, pat, found));
+    EXPECT_EQ(found, 0x030030u);
+
+    // Verify hex dump contains expected address & ASCII
+    std::string dump = MemInspector::formatHexDump(mem, 0x030030, 2, 16);
+    EXPECT_NE(dump.find("$030030:"), std::string::npos);
+    EXPECT_NE(dump.find("ClassicMac"), std::string::npos);
+
+    // Reject writes to read-only synthetic ROM region
+    EXPECT_EQ(MemInspector::writeMemory(mem, ROM_BASE, MemWriteKind::Byte8, "FF", msg), 0u);
+}
+
+TEST(ShaderPipelineTest, BuiltinCustomModifierAndGLSLGeneration) {
+    ShaderPipeline sp;
+    EXPECT_GE(sp.modifiers().size(), 7u);
+    ASSERT_NE(sp.findModifier("crt_curve"), nullptr);
+    ASSERT_NE(sp.findModifier("scanlines"), nullptr);
+    ASSERT_NE(sp.findModifier("bloom"), nullptr);
+
+    // Classic CRT preset enables curvature, scanlines, bloom, vignette
+    sp.applyClassicCRTPreset();
+    EXPECT_TRUE(sp.findModifier("crt_curve")->enabled);
+    EXPECT_TRUE(sp.findModifier("scanlines")->enabled);
+    EXPECT_TRUE(sp.findModifier("bloom")->enabled);
+    EXPECT_TRUE(sp.findModifier("vignette")->enabled);
+
+    // Register a brand-new user ShaderModifier dynamically
+    uint64_t vBefore = sp.sourceVersion();
+    EXPECT_TRUE(sp.addModifier({
+        "invert_fx",
+        "Invert Colors",
+        "Test custom modifier",
+        true,
+        1.0f,
+        "",
+        "    return mix(col, 1.0 - col, intensity);\n"
+    }));
+    EXPECT_GT(sp.sourceVersion(), vBefore);
+
+    std::string vs = sp.generateVertexShader();
+    std::string fs = sp.generateFragmentShader();
+    EXPECT_NE(vs.find("#version 120"), std::string::npos);
+    EXPECT_NE(fs.find("mod_uv_crt_curve"), std::string::npos);
+    EXPECT_NE(fs.find("mod_col_scanlines"), std::string::npos);
+    EXPECT_NE(fs.find("mod_col_invert_fx"), std::string::npos);
+
+    // Custom fragment shader override and clear
+    sp.setCustomFragmentSource("#version 120\nvoid main(){ gl_FragColor=vec4(1.0); }\n", "test.frag");
+    EXPECT_TRUE(sp.hasCustomFragment());
+    EXPECT_NE(sp.generateFragmentShader().find("vec4(1.0)"), std::string::npos);
+    sp.clearCustomFragment();
+    EXPECT_FALSE(sp.hasCustomFragment());
+    EXPECT_NE(sp.generateFragmentShader().find("mod_col_invert_fx"), std::string::npos);
+}
+
+TEST_F(EmulatorFixture, MacOS755GestaltWindowShadeAndControlStrip) {
+    // Verify _Gestalt('sysv') reports Mac OS 7.5.5 ($0755)
+    cpu.d[0] = fourCC("sysv");
+    tb.handleTrap(0xA1AD); // _Gestalt
+    EXPECT_EQ(cpu.d[0], 0u);
+    EXPECT_EQ(cpu.a[0], 0x0755u);
+
+    // Toggle Color mode via Control Strip first module (bottom-left x=20, y=SCREEN_HEIGHT-12)
+    desktop.setColorMode(true);
+    desktop.onMouseDown(20, SCREEN_HEIGHT - 12, false, false, false);
+    EXPECT_FALSE(desktop.colorMode());
+    desktop.onMouseDown(20, SCREEN_HEIGHT - 12, false, false, false);
+    EXPECT_TRUE(desktop.colorMode());
+
+    // Open Stickies via Control Strip module 2 (x=115, y=SCREEN_HEIGHT-12)
+    desktop.onMouseDown(115, SCREEN_HEIGHT - 12, false, false, false);
+    desktop.onKeyDown('!', 0, false, false);
+    desktop.tick();
+
+    // Double-click Stickies title bar to trigger WindowShade collapse
+    desktop.onMouseDown(340, 86, false, false, true);
+    desktop.tick();
+    EXPECT_NE(desktop.statusText().find("WindowShade"), std::string::npos);
+}
+
+TEST(WebEngineTest, UrlResolutionAndDownloads) {
+    EXPECT_EQ(HttpClient::resolveUrl("https://www.macintoshrepository.org/", "/software"),
+              "https://www.macintoshrepository.org/software");
+    EXPECT_EQ(HttpClient::resolveUrl("https://www.macintoshrepository.org/dir/index.html", "app.bin"),
+              "https://www.macintoshrepository.org/dir/app.bin");
+    EXPECT_TRUE(HttpClient::isMacDownload("https://www.macintoshrepository.org/dl/game.bin", "text/html"));
+    EXPECT_TRUE(HttpClient::isMacDownload("https://example.com/disk.dsk?v=1", ""));
+    EXPECT_FALSE(HttpClient::isMacDownload("https://www.macintoshrepository.org/", "text/html"));
+}
+
+TEST_F(EmulatorFixture, WebEngineLiteHtmlAndQuickJS) {
+    auto& web = tb.webEngine();
+    // Direct QuickJS eval check
+    std::string jsErr;
+    EXPECT_EQ(web.evalJsSnippet("6 * 7", &jsErr), "42");
+    EXPECT_TRUE(jsErr.empty());
+
+    // Load HTML with inline QuickJS document.write + console.log
+    web.loadHtml("about:test",
+                 "<html><head><title>JS Test</title></head><body>"
+                 "<script>console.log('hi-qjs'); document.write('<h1>Generated by JS</h1>');</script>"
+                 "</body></html>", true);
+    EXPECT_EQ(web.pageTitle(), "JS Test");
+    ASSERT_FALSE(web.consoleLog().empty());
+    EXPECT_EQ(web.consoleLog()[0], "hi-qjs");
+
+    qd.clearScreen(false);
+    web.render({0, 0, 200, 400});
+    EXPECT_GT(countBlackPixels(mem), 200);
+}
+
+TEST_F(EmulatorFixture, BothEmbeddedAndNative68kBrowserModesWork) {
+    // Mode 1: Embedded OS MacWeb 7.5 via Control Strip 'Web' button (x=160, y=SCREEN_HEIGHT-12)
+    desktop.setColorMode(true);
+    desktop.onMouseDown(160, SCREEN_HEIGHT - 12, false, false, false);
+    desktop.tick();
+    EXPECT_GT(countBlackPixels(mem), 10000);
+
+    // Mode 2: Native Motorola 68000 MacWeb app executing on M68kCPU via A-line Web traps!
+    ASSERT_TRUE(desktop.launchBuiltin68kApp("browser"));
+    EXPECT_TRUE(tb.isAppRunning());
+    // Step in small chunks until both startup Web traps (_WebNavigate, _WebRender) are observed
+    bool sawWebNav = false, sawWebRender = false;
+    for (int step = 0; step < 30 && !(sawWebNav && sawWebRender); ++step) {
+        cpu.run(50);
+        for (const auto& entry : tb.trapLog()) {
+            if (entry.trap == 0xA8F0) sawWebNav = true;
+            if (entry.trap == 0xA8F1) sawWebRender = true;
+        }
+    }
+    EXPECT_GT(cpu.totalInstructions, 50u);
+    EXPECT_TRUE(sawWebNav);
+    EXPECT_TRUE(sawWebRender);
+
+    for (int f = 0; f < 5; ++f) desktop.tick();
+    EXPECT_GT(countBlackPixels(mem), 5000);
+
+    // Pressing 'q' exits the 68000 browser app cleanly via _ExitToShell
+    desktop.onKeyDown('q', 12, false, false);
+    for (int f = 0; f < 5 && tb.isAppRunning(); ++f) desktop.tick();
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
+} // namespace
+} // namespace mac

@@ -1,0 +1,7 @@
+build/
+build-linux/
+build-win64/
+.deps/
+*.ppm
+*.png
+!docs/screenshots/*.png

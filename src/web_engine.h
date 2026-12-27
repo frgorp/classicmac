@@ -1,0 +1,104 @@
+#pragma once
+
+#include "quickdraw.h"
+#include "http_client.h"
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace litehtml {
+class document;
+}
+
+namespace mac {
+
+class QuickDrawHtmlContainer;
+
+// Complete LiteHTML + QuickJS Web Browser Engine rendered via ClassicMac QuickDraw.
+// Shared cleanly by BOTH:
+//   1. The OS-embedded MacWeb 7.5 browser window (MacDesktop), AND
+//   2. The native Motorola 68000 MacWeb app via HLE A-line traps ($A8F0-$A8F6)!
+class WebEngine {
+public:
+    explicit WebEngine(QuickDraw& qd);
+    ~WebEngine();
+
+    // Navigation
+    void navigate(const std::string& url, bool addToHistory = true);
+    void loadHtml(const std::string& url, const std::string& html, bool runScripts = true);
+    void goBack();
+    void goForward();
+    void reload();
+    void goHome() { navigate("about:home"); }
+
+    // Poll async HTTP fetches on the main 60Hz loop; returns true if new page finished loading
+    bool poll();
+
+    // Layout & Rendering into the currently active QuickDraw GrafPort at local rect `viewport`
+    void render(const MacRect& viewport);
+
+    // Input interactions (coordinates relative to viewport top-left!)
+    bool handleClick(int vx, int vy, const MacRect& viewport);
+    void scrollBy(int dy);
+    void scrollTo(int y);
+
+    // JavaScript (QuickJS) control & inspection
+    void setJsEnabled(bool on) { jsEnabled_ = on; }
+    bool jsEnabled() const { return jsEnabled_; }
+    std::string evalJsSnippet(const std::string& code, std::string* errorOut = nullptr);
+    const std::vector<std::string>& consoleLog() const { return jsConsole_; }
+
+    // State queries
+    const std::string& currentUrl() const { return currentUrl_; }
+    const std::string& pageTitle() const { return pageTitle_; }
+    const std::string& statusText() const { return statusText_; }
+    bool isLoading() const { return loading_.load(); }
+    bool canGoBack() const { return historyIdx_ > 0; }
+    bool canGoForward() const { return historyIdx_ + 1 < static_cast<int>(history_.size()); }
+    int scrollY() const { return scrollY_; }
+    int contentHeight() const { return contentHeight_; }
+
+    // Callback invoked when user clicks a downloadable Classic Mac file (.bin/.dsk/.img/.rsrc)
+    std::function<void(const std::string& filename, const std::vector<uint8_t>& data)> onDownloadFile;
+
+private:
+    QuickDraw& qd_;
+    std::unique_ptr<QuickDrawHtmlContainer> container_;
+    std::shared_ptr<litehtml::document> doc_;
+
+    std::string currentUrl_ = "about:home";
+    std::string pageTitle_  = "MacWeb 7.5";
+    std::string statusText_ = "Ready";
+    std::string currentHtml_;
+    std::vector<std::string> history_;
+    int historyIdx_ = -1;
+
+    int layoutWidth_ = 400;
+    int scrollY_ = 0;
+    int contentHeight_ = 0;
+    bool jsEnabled_ = true;
+    std::vector<std::string> jsConsole_;
+
+    // Async HTTP fetch state
+    std::atomic<bool> loading_{false};
+    std::mutex fetchMutex_;
+    bool fetchReady_ = false;
+    std::string fetchRequestedUrl_;
+    HttpResponse fetchResult_;
+    std::thread fetchThread_;
+
+    void joinFetchThread();
+    std::string executePageScripts(const std::string& html);
+    void rebuildDocument(int width);
+
+    static std::string builtinHomeHtml();
+    static std::string builtinJsTestHtml();
+    static std::string builtinErrorHtml(const std::string& url, const std::string& err);
+};
+
+} // namespace mac

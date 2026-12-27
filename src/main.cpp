@@ -1,0 +1,65 @@
+#include "fltk_app.h"
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+static void printUsage(const char* prog) {
+    std::printf(
+        "ClassicMac - Immediately Launchable ROM-Free Mac OS 7.5.5 Emulator (C++17 + FLTK + OpenGL)\n"
+        "Usage: %s [options]\n"
+        "  --fast-boot                  Skip Mac OS 7.5.5 startup screen and open Desktop immediately\n"
+        "  --color                      Start in Color Mac OS 7.5.5 mode (default)\n"
+        "  --mono                       Start in 1-bit Monochrome Macintosh Plus mode\n"
+        "  --crt                        Enable Classic CRT GPU shader preset (Curvature+Scanlines+Bloom+Vignette)\n"
+        "  --shader <file.frag>         Load a custom GLSL fragment shader modifier at startup\n"
+        "  --scale <1|2|3>              Display scale factor (default: 2 -> 1024x684)\n"
+        "  --no-bezel                   Disable classic Platinum Mac bezel\n"
+        "  --scanlines                  Enable subtle CRT scanlines\n"
+        "  --open <file>                Mount/launch a MacBinary (.bin), HFS/MFS (.dsk/.img), or .rsrc\n"
+        "  --run-demo <name>            Launch built-in 68000 app: browser | bounce | qd | moire | hello\n"
+        "  --headless-screenshot <ppm>  Render frames headlessly and write a PPM image (no display needed)\n"
+        "  --frames <N>                 Number of frames to simulate for headless screenshot (default: 10)\n"
+        "  -h, --help                   Show this help\n",
+        prog);
+}
+
+int main(int argc, char** argv) {
+    mac::LaunchOptions opts;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+            printUsage(argv[0]);
+            return 0;
+        } else if (arg == "--fast-boot") {
+            opts.fastBoot = true;
+        } else if (arg == "--color") {
+            opts.colorMode = true;
+        } else if (arg == "--mono") {
+            opts.colorMode = false;
+        } else if (arg == "--crt") {
+            opts.crtPreset = true;
+        } else if (arg == "--shader" && i + 1 < argc) {
+            opts.customShaderFile = argv[++i];
+        } else if (arg == "--no-bezel") {
+            opts.bezel = false;
+        } else if (arg == "--scanlines") {
+            opts.scanlines = true;
+        } else if (arg == "--scale" && i + 1 < argc) {
+            opts.scale = std::atoi(argv[++i]);
+        } else if (arg == "--open" && i + 1 < argc) {
+            opts.openFile = argv[++i];
+        } else if (arg == "--run-demo" && i + 1 < argc) {
+            opts.runDemo = argv[++i];
+        } else if (arg == "--headless-screenshot" && i + 1 < argc) {
+            opts.headlessScreenshot = argv[++i];
+        } else if (arg == "--frames" && i + 1 < argc) {
+            opts.headlessFrames = std::atoi(argv[++i]);
+        } else if (!arg.empty() && arg[0] != '-') {
+            opts.openFile = arg;
+        }
+    }
+
+    mac::ClassicMacApp app(opts);
+    return app.run();
+}

@@ -1,0 +1,41 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace mac {
+
+struct MacFileRecord {
+    std::string name;
+    uint32_t fileType = 0;    // e.g. 'APPL', 'TEXT', 'PNTG'
+    uint32_t creator  = 0;    // e.g. 'MACA', 'ttxt', 'MPNT'
+    bool isFolder = false;
+    uint32_t parentId = 0;
+    uint32_t nodeId = 0;
+    std::vector<uint8_t> dataFork;
+    std::vector<uint8_t> resourceFork;
+};
+
+struct MountedVolume {
+    std::string name;
+    std::string sourcePath;
+    std::string format; // "HFS", "MFS", "MacBinary", "ResourceFork", "Virtual"
+    uint32_t totalBytes = 0;
+    uint32_t freeBytes = 0;
+    std::vector<MacFileRecord> files;
+};
+
+class DiskLoader {
+public:
+    // Auto-detect and load a MacBinary (.bin), HFS/MFS disk image (.dsk/.img/.hfv/.image),
+    // or raw Resource Fork (.rsrc) from host disk.
+    static bool loadFile(const std::string& path, MountedVolume& outVol, std::string& errorMsg);
+
+    // Individual parsers (also directly testable)
+    static bool parseMacBinary(const std::vector<uint8_t>& raw, MacFileRecord& outFile);
+    static bool parseHFS(const std::vector<uint8_t>& raw, MountedVolume& outVol);
+    static bool parseMFS(const std::vector<uint8_t>& raw, MountedVolume& outVol);
+};
+
+} // namespace mac

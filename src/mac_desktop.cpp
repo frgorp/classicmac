@@ -1,0 +1,2792 @@
+#include "mac_desktop.h"
+#include "m68k_asm.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
+#include <queue>
+
+namespace mac {
+
+namespace {
+
+// Clean-room 32x32 1-bit Classic Macintosh pixel-art icons (128 bytes each = 32 rows * 4 bytes)
+struct Icon32 {
+    uint8_t img[128];
+    uint8_t mask[128];
+};
+
+static Icon32 makeIcon(const char* rows[32], const char* maskRows[32] = nullptr) {
+    Icon32 ic{};
+    for (int r = 0; r < 32; ++r) {
+        for (int c = 0; c < 32; ++c) {
+            char ch = rows[r][c];
+            bool imgBit = (ch == '#');
+            bool mskBit = maskRows ? (maskRows[r][c] == '#') : (ch != '.');
+            int idx = r * 4 + (c >> 3);
+            uint8_t m = static_cast<uint8_t>(0x80u >> (c & 7));
+            if (imgBit) ic.img[idx] |= m;
+            if (mskBit) ic.mask[idx] |= m;
+        }
+    }
+    return ic;
+}
+
+// '#' = black pixel, 'W' = white opaque pixel, '.' = transparent
+static const Icon32& iconHappyMac() {
+    static const char* art[32] = {
+        "................................",
+        "......####################......",
+        ".....#WWWWWWWWWWWWWWWWWWWW#.....",
+        ".....#WWWWWWWWWWWWWWWWWWWW#.....",
+        ".....#WW################WW#.....",
+        ".....#WW#WWWWWWWWWWWWWW#WW#.....",
+        ".....#WW#WWWWWWWWWWWWWW#WW#.....",
+        ".....#WW#WWW##WWWW##WWW#WW#.....",
+        ".....#WW#WWW##WWWW##WWW#WW#.....",
+        ".....#WW#WWWWWW##WWWWWW#WW#.....",
+        ".....#WW#WWWWWW##WWWWWW#WW#.....",
+        ".....#WW#WWWWWW##WWWWWW#WW#.....",
+        ".....#WW#WW#WWWWWWWW#WW#WW#.....",
+        ".....#WW#WWW########WWW#WW#.....",
+        ".....#WW#WWWWWWWWWWWWWW#WW#.....",
+        ".....#WW################WW#.....",
+        ".....#WWWWWWWWWWWWWWWWWWWW#.....",
+        ".....#WWWWWWWWWWWWWWWWWWWW#.....",
+        ".....#WWW##WWWWWW######WWW#.....",
+        ".....#WWWWWWWWWWWWWWWWWWWW#.....",
+        ".....#WWWWWWWWWWWWWWWWWWWW#.....",
+        ".....######################.....",
+        "......#WWWWWWWWWWWWWWWWWW#......",
+        "......#WWWWWWWWWWWWWWWWWW#......",
+        "......####################......",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................"
+    };
+    static Icon32 ic = makeIcon(art);
+    return ic;
+}
+
+static const Icon32& iconHardDisk() {
+    static const char* art[32] = {
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "..############################..",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWWW#.",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWWW#.",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWWW#.",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWWW#.",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWWW#.",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWWW#.",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWWW#.",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWWW#.",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWWW#.",
+        ".#W##########################W#.",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWWW#.",
+        ".#WW###WWWWWWWWWWWWWWWWWWWWWWW#.",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWWW#.",
+        "..############################..",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................"
+    };
+    static Icon32 ic = makeIcon(art);
+    return ic;
+}
+
+static const Icon32& iconFloppy() {
+    static const char* art[32] = {
+        "................................",
+        "....######################......",
+        "...#WWWWWW#WWWWWWWWWW#WWWW#.....",
+        "...#WWWWWW#WWWWWW###W#WWWWW#....",
+        "...#WWWWWW#WWWWWW###W#WWWWWW#...",
+        "...#WWWWWW#WWWWWW###W#WWWWWW#...",
+        "...#WWWWWW#WWWWWW###W#WWWWWW#...",
+        "...#WWWWWW#WWWWWW###W#WWWWWW#...",
+        "...#WWWWWW#WWWWWWWWWW#WWWWWW#...",
+        "...#WWWWWW############WWWWWW#...",
+        "...#WWWWWWWWWWWWWWWWWWWWWWWW#...",
+        "...#WWWWWWWWWWWWWWWWWWWWWWWW#...",
+        "...#WW####################WW#...",
+        "...#WW#WWWWWWWWWWWWWWWWWW#WW#...",
+        "...#WW#WW##############WW#WW#...",
+        "...#WW#WWWWWWWWWWWWWWWWWW#WW#...",
+        "...#WW#WW##############WW#WW#...",
+        "...#WW#WWWWWWWWWWWWWWWWWW#WW#...",
+        "...#WW#WW##############WW#WW#...",
+        "...#WW#WWWWWWWWWWWWWWWWWW#WW#...",
+        "...#WW#WWWWWWWWWWWWWWWWWW#WW#...",
+        "...#WW#WWWWWWWWWWWWWWWWWW#WW#...",
+        "...#WW#WWWWWWWWWWWWWWWWWW#WW#...",
+        "...#WW#WWWWWWWWWWWWWWWWWW#WW#...",
+        "...#WW#WWWWWWWWWWWWWWWWWW#WW#...",
+        "...#WW#WWWWWWWWWWWWWWWWWW#WW#...",
+        "...#WW#WWWWWWWWWWWWWWWWWW#WW#...",
+        "...#WW#WWWWWWWWWWWWWWWWWW#WW#...",
+        "...##########################...",
+        "................................",
+        "................................",
+        "................................"
+    };
+    static Icon32 ic = makeIcon(art);
+    return ic;
+}
+
+static const Icon32& iconTrash() {
+    static const char* art[32] = {
+        "................................",
+        "............########............",
+        "...........#WWWWWWWW#...........",
+        "......####################......",
+        ".....#WWWWWWWWWWWWWWWWWWWW#.....",
+        ".....######################.....",
+        ".......#WWWWWWWWWWWWWWWW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WW#WWW#WW#WWW#WW#.......",
+        ".......#WWWWWWWWWWWWWWWW#.......",
+        ".......##################.......",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................"
+    };
+    static Icon32 ic = makeIcon(art);
+    return ic;
+}
+
+static const Icon32& iconAppDiamond() {
+    static const char* art[32] = {
+        "................................",
+        "...............##...............",
+        "..............#WW#..............",
+        ".............#WWWW#.............",
+        "............#WWWWWW#............",
+        "...........#WWWWWWWW#...........",
+        "..........#WWWWWWWWWW#..........",
+        ".........#WWWW#WW#WWWW#.........",
+        "........#WWWW#WWWW#WWWW#........",
+        ".......#WWWW########WWWW#.......",
+        "......#WWWW#WWWWWWWW#WWWW#......",
+        ".....#WWWW#WW######WW#WWWW#.....",
+        "....#WWWWWWWWWWWWWWWWWWWWWW#....",
+        "...#WWWW################WWWW#...",
+        "..#WWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#WWWWWWWWWW########WWWWWWWWWW#.",
+        "..#WWWWWWWW#WWWWWWWW#WWWWWWWW#..",
+        "...#WWWWWWW#WW####WW#WWWWWWW#...",
+        "....#WWWWWW#WWWWWWWW#WWWWWW#....",
+        ".....#WWWWWW########WWWWWW#.....",
+        "......#WWWWWWWWWWWWWWWWWW#......",
+        ".......#WWWWWWWWWWWWWWWW#.......",
+        "........#WWWWWWWWWWWWWW#........",
+        ".........#WWWWWWWWWWWW#.........",
+        "..........#WWWWWWWWWW#..........",
+        "...........#WWWWWWWW#...........",
+        "............#WWWWWW#............",
+        ".............#WWWW#.............",
+        "..............#WW#..............",
+        "...............##...............",
+        "................................",
+        "................................"
+    };
+    static Icon32 ic = makeIcon(art);
+    return ic;
+}
+
+static const Icon32& iconPaintApp() {
+    static const char* art[32] = {
+        "................................",
+        "...............##...............",
+        "..............#WW#..............",
+        ".............#WWWW#.............",
+        "............#WWWWWW#............",
+        "...........#WW####WW#...........",
+        "..........#WW#WWWW#WW#..........",
+        ".........#WW#WWWWWW#WW#.........",
+        "........#WW#WW####WW#WW#........",
+        ".......#WW#WW#WWWW#WW#WW#.......",
+        "......#WW#WW#WW##WW#WW#WW#......",
+        ".....#WW#WW#WW####WW#WW#WW#.....",
+        "....#WW#WWWWWWWWWWWWWWWW#WW#....",
+        "...#WWWWWWWWWW####WWWWWWWWWW#...",
+        "..#WWWWWWWWWW######WWWWWWWWWW#..",
+        ".#WWWWWWWWWW########WWWWWWWWWW#.",
+        "..#WWWWWWWW###WWWW###WWWWWWWW#..",
+        "...#WWWWWW###WWWWWW###WWWWWW#...",
+        "....#WWWW###WWWWWWWW###WWWW#....",
+        ".....#WWWWWWWWWWWWWWWWWWWW#.....",
+        "......#WWWW##########WWWW#......",
+        ".......#WWWWWWWWWWWWWWWW#.......",
+        "........#WWWWWWWWWWWWWW#........",
+        ".........#WWWWWWWWWWWW#.........",
+        "..........#WWWWWWWWWW#..........",
+        "...........#WWWWWWWW#...........",
+        "............#WWWWWW#............",
+        ".............#WWWW#.............",
+        "..............#WW#..............",
+        "...............##...............",
+        "................................",
+        "................................"
+    };
+    static Icon32 ic = makeIcon(art);
+    return ic;
+}
+
+static const Icon32& icon68kChip() {
+    static const char* art[32] = {
+        "................................",
+        "................................",
+        "......#..#..#..#..#..#..#.......",
+        "......#..#..#..#..#..#..#.......",
+        "....########################....",
+        "....#WWWWWWWWWWWWWWWWWWWWWW#....",
+        "..###W####################W###..",
+        "....#W#WWWWWWWWWWWWWWWWWW#W#....",
+        "..###W#WW###WW###WW#WW#WW#W###..",
+        "....#W#W#WWWW#WWW#W#W#WWW#W#....",
+        "..###W#W####WW###WW##WWWW#W###..",
+        "....#W#W#WW#W#WWW#W#W#WWW#W#....",
+        "..###W#WW##WWW###WW#WW#WW#W###..",
+        "....#W#WWWWWWWWWWWWWWWWWW#W#....",
+        "..###W#WW##############WW#W###..",
+        "....#W#WWWWWWWWWWWWWWWWWW#W#....",
+        "..###W#WW##############WW#W###..",
+        "....#W#WWWWWWWWWWWWWWWWWW#W#....",
+        "..###W#WWWWWWWWWWWWWWWWWW#W###..",
+        "....#W####################W#....",
+        "....#WWWWWWWWWWWWWWWWWWWWWW#....",
+        "....########################....",
+        "......#..#..#..#..#..#..#.......",
+        "......#..#..#..#..#..#..#.......",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................"
+    };
+    static Icon32 ic = makeIcon(art);
+    return ic;
+}
+
+static const Icon32& iconDocument() {
+    static const char* art[32] = {
+        "................................",
+        "................................",
+        ".....################...........",
+        ".....#WWWWWWWWWWWWWW##..........",
+        ".....#WWWWWWWWWWWWWW#W#.........",
+        ".....#WWWWWWWWWWWWWW#WW#........",
+        ".....#WWWWWWWWWWWWWW#WWW#.......",
+        ".....#WWWWWWWWWWWWWW#####.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WW##############WW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WW##############WW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WW##############WW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WW##############WW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WW##############WW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WW##########WWWWWW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....####################.......",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................"
+    };
+    static Icon32 ic = makeIcon(art);
+    return ic;
+}
+
+// Colorized 32x32 System 7 pixel-art icons (automatically fall back to crisp 1-bit B&W in Monochrome mode!)
+static const char* const* colorArtHappyMac() {
+    static const char* const art[32] = {
+        "................................",
+        "......####################......",
+        ".....#CCCCCCCCCCCCCCCCCCCC#.....",
+        ".....#CCCCCCCCCCCCCCCCCCCC#.....",
+        ".....#CC################CC#.....",
+        ".....#CC#SSSSSSSSSSSSSS#CC#.....",
+        ".....#CC#SSSSSSSSSSSSSS#CC#.....",
+        ".....#CC#SSS##SSSS##SSS#CC#.....",
+        ".....#CC#SSS##SSSS##SSS#CC#.....",
+        ".....#CC#SSSSSS##SSSSSS#CC#.....",
+        ".....#CC#SSSSSS##SSSSSS#CC#.....",
+        ".....#CC#SSSSSS##SSSSSS#CC#.....",
+        ".....#CC#SS#SSSSSSSS#SS#CC#.....",
+        ".....#CC#SSS########SSS#CC#.....",
+        ".....#CC#SSSSSSSSSSSSSS#CC#.....",
+        ".....#CC################CC#.....",
+        ".....#CCCCCCCCCCCCCCCCCCCC#.....",
+        ".....#CCCCCCCCCCCCCCCCCCCC#.....",
+        ".....#CCC##CCCCCC######CCC#.....",
+        ".....#CCCCCCCCCCCCCCCCCCCC#.....",
+        ".....#CCCCCCCCCCCCCCCCCCCC#.....",
+        ".....######################.....",
+        "......#GGGGGGGGGGGGGGGGGG#......",
+        "......#GGGGGGGGGGGGGGGGGG#......",
+        "......####################......",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................"
+    };
+    return art;
+}
+
+static const char* const* colorArtHardDisk() {
+    static const char* const art[32] = {
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "..############################..",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWWW#.",
+        ".#GGGGGGGGGGGGGGGGGGGGGGGGGGGG#.",
+        ".#GGGGGGGGGGGGGGGGGGGGGGGGGGGG#.",
+        ".#GGGGGGGGGGGGGGGGGGGGGGGGGGGG#.",
+        ".#GGGGGGGGGGGGGGGGGGGGGGGGGGGG#.",
+        ".#GGGGGGGGGGGGGGGGGGGGGGGGGGGG#.",
+        ".#GGGGGGGGGGGGGGGGGGGGGGGGGGGG#.",
+        ".#GGGGGGGGGGGGGGGGGGGGGGGGGGGG#.",
+        ".#GGGGGGGGGGGGGGGGGGGGGGGGGGGG#.",
+        ".#G##########################G#.",
+        ".#GGGGGGGGGGGGGGGGGGGGGGGGGGGG#.",
+        ".#GGEEEGGGGGGGGGGGGGGGGGGGGGGG#.",
+        ".#DDDDDDDDDDDDDDDDDDDDDDDDDDDD#.",
+        "..############################..",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................"
+    };
+    return art;
+}
+
+static const char* const* colorArtFloppy() {
+    static const char* const art[32] = {
+        "................................",
+        "....######################......",
+        "...#BBBBBB#GGGGGGGGGG#BBBB#.....",
+        "...#BBBBBB#GGGGGG###G#BBBBB#....",
+        "...#BBBBBB#GGGGGG###G#BBBBBB#...",
+        "...#BBBBBB#GGGGGG###G#BBBBBB#...",
+        "...#BBBBBB#GGGGGG###G#BBBBBB#...",
+        "...#BBBBBB#GGGGGG###G#BBBBBB#...",
+        "...#BBBBBB#GGGGGGGGGG#BBBBBB#...",
+        "...#BBBBBB############BBBBBB#...",
+        "...#BBBBBBBBBBBBBBBBBBBBBBBB#...",
+        "...#BBBBBBBBBBBBBBBBBBBBBBBB#...",
+        "...#BB####################BB#...",
+        "...#BB#WWWWWWWWWWWWWWWWWW#BB#...",
+        "...#BB#WW##############WW#BB#...",
+        "...#BB#WWWWWWWWWWWWWWWWWW#BB#...",
+        "...#BB#WW##############WW#BB#...",
+        "...#BB#WWWWWWWWWWWWWWWWWW#BB#...",
+        "...#BB#WW##############WW#BB#...",
+        "...#BB#WWWWWWWWWWWWWWWWWW#BB#...",
+        "...#BB#WWWWWWWWWWWWWWWWWW#BB#...",
+        "...#BB#WWWWWWWWWWWWWWWWWW#BB#...",
+        "...#BB#WWWWWWWWWWWWWWWWWW#BB#...",
+        "...#BB#WWWWWWWWWWWWWWWWWW#BB#...",
+        "...#BB#WWWWWWWWWWWWWWWWWW#BB#...",
+        "...#BB#WWWWWWWWWWWWWWWWWW#BB#...",
+        "...#BB#WWWWWWWWWWWWWWWWWW#BB#...",
+        "...#BB#WWWWWWWWWWWWWWWWWW#BB#...",
+        "...##########################...",
+        "................................",
+        "................................",
+        "................................"
+    };
+    return art;
+}
+
+static const char* const* colorArtTrash() {
+    static const char* const art[32] = {
+        "................................",
+        "............########............",
+        "...........#GGGGGGGG#...........",
+        "......####################......",
+        ".....#WWWWGGGGGGGGGGGGDDDD#.....",
+        ".....######################.....",
+        ".......#WWGGGGGGGGGGGGDD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GG#GGG#GG#GGG#DD#.......",
+        ".......#GGGGGGGGGGGGGGDD#.......",
+        ".......##################.......",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................"
+    };
+    return art;
+}
+
+static const char* const* colorArtPaintApp() {
+    static const char* const art[32] = {
+        "................................",
+        "...............##...............",
+        "..............#WW#..............",
+        ".............#WWWW#.............",
+        "............#WWWWWW#............",
+        "...........#WW####WW#...........",
+        "..........#WW#RRRR#WW#..........",
+        ".........#WW#RRRRRR#WW#.........",
+        "........#WW#RR####RR#WW#........",
+        ".......#WW#YY#YYYY#BB#WW#.......",
+        "......#WW#YY#YY##BB#BB#WW#......",
+        ".....#WW#YY#YY####BB#BB#WW#.....",
+        "....#WW#WWWWWWWWWWWWWWWW#WW#....",
+        "...#WWWWWWWWWW####WWWWWWWWWW#...",
+        "..#WWWWWWWWWW######WWWWWWWWWW#..",
+        ".#WWWWWWWWWW########WWWWWWWWWW#.",
+        "..#WWWWWWWW###WWWW###WWWWWWWW#..",
+        "...#WWWWWW###WWWWWW###WWWWWW#...",
+        "....#WWWW###WWWWWWWW###WWWW#....",
+        ".....#WWWWWWWWWWWWWWWWWWWW#.....",
+        "......#WWWW##########WWWW#......",
+        ".......#WWWWWWWWWWWWWWWW#.......",
+        "........#WWWWWWWWWWWWWW#........",
+        ".........#WWWWWWWWWWWW#.........",
+        "..........#WWWWWWWWWW#..........",
+        "...........#WWWWWWWW#...........",
+        "............#WWWWWW#............",
+        ".............#WWWW#.............",
+        "..............#WW#..............",
+        "...............##...............",
+        "................................",
+        "................................"
+    };
+    return art;
+}
+
+static const char* const* colorArt68kChip() {
+    static const char* const art[32] = {
+        "................................",
+        "................................",
+        "......Y..Y..Y..Y..Y..Y..Y.......",
+        "......Y..Y..Y..Y..Y..Y..Y.......",
+        "....########################....",
+        "....#DDDDDDDDDDDDDDDDDDDDDD#....",
+        "..YYYD####################DYYY..",
+        "....#D#BBBBBBBBBBBBBBBBBB#D#....",
+        "..YYYD#BBYYYBBYYYBBYBBYBB#DYYY..",
+        "....#D#BYBBBBYBBBYBYBYBBB#D#....",
+        "..YYYD#BY####BBYYYBB##BBB#DYYY..",
+        "....#D#BYBBYBYBBBYBYBYBBB#D#....",
+        "..YYYD#BBYYBBBYYYBBYBBYBB#DYYY..",
+        "....#D#BBBBBBBBBBBBBBBBBB#D#....",
+        "..YYYD#BB##############BB#DYYY..",
+        "....#D#BBBBBBBBBBBBBBBBBB#D#....",
+        "..YYYD#BB##############BB#DYYY..",
+        "....#D#BBBBBBBBBBBBBBBBBB#D#....",
+        "..YYYD#BBBBBBBBBBBBBBBBBB#DYYY..",
+        "....#D####################D#....",
+        "....#DDDDDDDDDDDDDDDDDDDDDD#....",
+        "....########################....",
+        "......Y..Y..Y..Y..Y..Y..Y.......",
+        "......Y..Y..Y..Y..Y..Y..Y.......",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................"
+    };
+    return art;
+}
+
+static const char* const* colorArtAppDiamond() {
+    static const char* const art[32] = {
+        "................................",
+        "...............##...............",
+        "..............#SS#..............",
+        ".............#SSSS#.............",
+        "............#SSSSSS#............",
+        "...........#SSSSSSSS#...........",
+        "..........#SSSSSSSSSS#..........",
+        ".........#SSSS#SS#SSSS#.........",
+        "........#SSSS#WWWW#SSSS#........",
+        ".......#SSSS########SSSS#.......",
+        "......#SSSS#WWWWWWWW#SSSS#......",
+        ".....#SSSS#WW######WW#SSSS#.....",
+        "....#SSSSWWWWWWWWWWWWWWSSSS#....",
+        "...#SSSS################SSSS#...",
+        "..#SSSSSSSSSSSSSSSSSSSSSSSSSS#..",
+        ".#SSSSSSSSSS########SSSSSSSSSS#.",
+        "..#SSSSSSSS#WWWWWWWW#SSSSSSSS#..",
+        "...#SSSSSSS#WW####WW#SSSSSSS#...",
+        "....#SSSSSS#WWWWWWWW#SSSSSS#....",
+        ".....#SSSSSS########SSSSSS#.....",
+        "......#SSSSSSSSSSSSSSSSSS#......",
+        ".......#SSSSSSSSSSSSSSSS#.......",
+        "........#SSSSSSSSSSSSSS#........",
+        ".........#SSSSSSSSSSSS#.........",
+        "..........#SSSSSSSSSS#..........",
+        "...........#SSSSSSSS#...........",
+        "............#SSSSSS#............",
+        ".............#SSSS#.............",
+        "..............#SS#..............",
+        "...............##...............",
+        "................................",
+        "................................"
+    };
+    return art;
+}
+
+static const char* const* colorArtDocument() {
+    static const char* const art[32] = {
+        "................................",
+        "................................",
+        ".....################...........",
+        ".....#WWWWWWWWWWWWWW##..........",
+        ".....#WWWWWWWWWWWWWW#G#.........",
+        ".....#WWWWWWWWWWWWWW#GG#........",
+        ".....#WWWWWWWWWWWWWW#GGG#.......",
+        ".....#WWWWWWWWWWWWWW#####.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WWBBBBBBBBBBBBBBWW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WWBBBBBBBBBBBBBBWW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WWBBBBBBBBBBBBBBWW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WWBBBBBBBBBBBBBBWW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WWBBBBBBBBBBBBBBWW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WWBBBBBBBBBBWWWWWW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....#WWWWWWWWWWWWWWWWWW#.......",
+        ".....####################.......",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................"
+    };
+    return art;
+}
+
+// System 7 Desktop Pattern Color Schemes (fg, bg) for the 16 pattern swatches in Color Mode!
+static void desktopPatternColors(int idx, RGBColor& fg, RGBColor& bg) {
+    struct Pair { RGBColor f, b; };
+    static const Pair kSchemes[16] = {
+        {{232, 238, 248}, {255, 255, 255}}, // 0: Crisp Sky White
+        {{ 36,  54,  92}, { 22,  34,  62}}, // 1: Deep Mac Navy
+        {{ 74, 108, 168}, {132, 162, 206}}, // 2: Iconic System 7 Mac OS Blue!
+        {{ 52, 138, 146}, {154, 212, 214}}, // 3: Classic Teal Dots
+        {{116, 108, 168}, {182, 178, 218}}, // 4: Classic System 7 Lavender
+        {{ 76, 152, 102}, {188, 232, 198}}, // 5: Mint Green Dots
+        {{ 84, 128, 184}, {198, 222, 244}}, // 6: Sky Stripes
+        {{124, 132, 154}, {210, 214, 226}}, // 7: Platinum Stripes
+        {{ 64, 118, 178}, {158, 196, 230}}, // 8: Diagonal Blue
+        {{148,  86, 164}, {216, 184, 226}}, // 9: Diagonal Purple
+        {{178,  82,  62}, {228, 178, 158}}, // 10: Terracotta Brick Wall
+        {{ 68, 136, 136}, {186, 222, 222}}, // 11: Teal Tiles
+        {{ 96, 112, 160}, {168, 180, 214}}, // 12: Periwinkle Checker
+        {{ 56, 102, 156}, {112, 154, 202}}, // 13: Bold Blue Checker
+        {{136,  92, 144}, {206, 188, 214}}, // 14: Diamond Plum
+        {{ 92, 108, 134}, {196, 206, 220}}, // 15: Subtle Platinum
+    };
+    const Pair& p = kSchemes[((idx % 16) + 16) % 16];
+    fg = p.f;
+    bg = p.b;
+}
+
+} // namespace
+
+MacDesktop::MacDesktop(Memory& mem, M68kCPU& cpu, QuickDraw& qd, Toolbox& tb)
+    : mem_(mem), cpu_(cpu), qd_(qd), tb_(tb),
+      paintCanvas_(PAINT_W * PAINT_H, 0),
+      paintUndo_(PAINT_W * PAINT_H, 0) {
+    tb_.onExitToShell = [this]() {
+        showToast("Returned to Finder.");
+        render();
+    };
+    tb_.webEngine().onDownloadFile = [this](const std::string& fname, const std::vector<uint8_t>& data) {
+        MountedVolume vol;
+        MacFileRecord binFile;
+        if (DiskLoader::parseMacBinary(data, binFile)) {
+            vol.name = binFile.name;
+            vol.format = "MacBinary";
+            vol.totalBytes = static_cast<uint32_t>(data.size());
+            vol.files.push_back(std::move(binFile));
+        } else if (!DiskLoader::parseHFS(data, vol) && !DiskLoader::parseMFS(data, vol)) {
+            vol.name = fname;
+            vol.format = "Download";
+            vol.totalBytes = static_cast<uint32_t>(data.size());
+            MacFileRecord f;
+            f.name = fname;
+            f.dataFork = data;
+            vol.files.push_back(std::move(f));
+        }
+        int idx = static_cast<int>(mountedVolumes_.size());
+        mountedVolumes_.push_back(std::move(vol));
+        desktopIcons_.push_back({mountedVolumes_.back().name, 456, 98 + idx * 62, 2, idx, false});
+        showToast("Downloaded & mounted: " + mountedVolumes_.back().name);
+    };
+    reset(false);
+}
+
+void MacDesktop::reset(bool fastBoot) {
+    tb_.reset();
+    mem_.reset();
+    cpu_.reset();
+    qd_.reset();
+
+    bootPhase_ = fastBoot ? 2 : 0;
+    bootTimer_ = 0;
+    frameCount_ = 0;
+    openMenu_ = -1;
+    hoverMenuItem_ = -1;
+    dragWinId_ = -1;
+    dragIconIdx_ = -1;
+    windows_.clear();
+    nextWinId_ = 1;
+
+    // Desktop icons
+    desktopIcons_.clear();
+    desktopIcons_.push_back({"Macintosh HD", 456, 34, 0, -1, false});
+    desktopIcons_.push_back({"Trash", 456, 282, 1, -1, false});
+
+    // Re-attach any mounted volumes as desktop icons
+    for (size_t i = 0; i < mountedVolumes_.size(); ++i) {
+        desktopIcons_.push_back({mountedVolumes_[i].name, 456, 98 + static_cast<int>(i) * 62, 2, static_cast<int>(i), false});
+    }
+
+    // Virtual Macintosh HD contents (Mac OS 7.5.5)
+    hdItems_ = {
+        {"MacWeb 7.5 (OS)", 4, "web_os"},
+        {"MacWeb (68k)",    3, "68k:browser"},
+        {"SimpleText",      0, "teachtext"},
+        {"MacPaint",        1, "macpaint"},
+        {"Stickies",        2, "stickies"},
+        {"Read Me 7.5.5",   2, "readme"},
+        {"Bounce (68k)",    3, "68k:bounce"},
+        {"QuickDraw (68k)", 3, "68k:qd"},
+    };
+    webUrlInput_ = "about:home";
+    webUrlFocused_ = false;
+
+    // Init SimpleText default document
+    textDocTitle_ = "Read Me 7.5.5";
+    textDoc_ =
+        "Welcome to Mac OS 7.5.5 (ROM-Free 68000 Emulator)!\n\n"
+        "No proprietary Apple ROM or System disk is required.\n"
+        "Everything runs on a clean-room Motorola 68000 CPU\n"
+        "plus a built-in HLE Mac OS 7.5.5 Toolbox ROM.\n\n"
+        "Mac OS 7.5.5 Features:\n"
+        "  * WindowShade: Double-click any title bar to roll up!\n"
+        "  * Control Strip: Quick toggles at bottom-left.\n"
+        "  * Stickies, SimpleText, MacPaint, Control Panels.\n"
+        "  * Real 68000 apps: Bounce, QuickDraw, Moire, Hello.\n\n"
+        "Host Shortcuts:\n"
+        "  * Ctrl+G: GPU Shader Modifiers (CRT, Scanlines, Bloom)\n"
+        "  * Ctrl+D: 68000 CPU & Registers Debugger\n"
+        "  * Ctrl+E: Main Memory Viewer & Live Editor\n"
+        "  * Ctrl+O: Open MacBinary (.bin) / HFS / MFS disk";
+    textCursor_ = textDoc_.size();
+
+    // Init MacPaint canvas with a nice little starter doodle border
+    std::fill(paintCanvas_.begin(), paintCanvas_.end(), 0);
+    std::fill(paintUndo_.begin(), paintUndo_.end(), 0);
+
+    // Init Calculator
+    calcDisplay_ = "0";
+    calcAcc_ = 0.0;
+    calcOp_ = 0;
+    calcClearOnNext_ = true;
+
+    // Init Puzzle
+    shufflePuzzle();
+
+    // Init Note Pad
+    notePages_[0] = "Mac OS 7.5.5 Note Pad\n\nClick the folded corner\nat bottom-left to turn\npages! Type anything.";
+    notePages_[1] = "Page 2:\n- Zero ROM required\n- Real 68000 CPU core\n- Color QuickDraw HLE";
+    for (int i = 2; i < 8; ++i) notePages_[i].clear();
+    notePage_ = 0;
+
+    // Init Mac OS 7.5.5 Stickies
+    stickyText_ = "Mac OS 7.5.5 Stickies!\n\n- Double-click any window\n  title bar for WindowShade\n- Click color dot to tint\n- Type notes right here!";
+    stickyColor_ = 0;
+    controlStripExpanded_ = true;
+
+    // Open Macintosh HD window right away so user sees all launchable apps immediately!
+    openOrFocusWindow(DeskWinKind::FinderHD, "Macintosh HD", {48, 22, 280, 422});
+
+    render();
+}
+
+void MacDesktop::showToast(const std::string& msg) {
+    toastMsg_ = msg;
+    toastTimer_ = 180; // 3 seconds
+}
+
+bool MacDesktop::mountExternalFile(const std::string& path, std::string& statusMsg) {
+    MountedVolume vol;
+    std::string err;
+    if (!DiskLoader::loadFile(path, vol, err)) {
+        statusMsg = err;
+        return false;
+    }
+
+    int idx = static_cast<int>(mountedVolumes_.size());
+    mountedVolumes_.push_back(std::move(vol));
+    const auto& mv = mountedVolumes_.back();
+
+    // Add floppy/disk icon to desktop
+    desktopIcons_.push_back({mv.name, 456, 98 + idx * 62, 2, idx, false});
+
+    // If it's a single MacBinary or ResourceFork app, offer immediate launch!
+    if ((mv.format == "MacBinary" || mv.format == "ResourceFork") &&
+        mv.files.size() == 1 && !mv.files[0].resourceFork.empty()) {
+        ResourceFork rf;
+        if (rf.parse(mv.files[0].resourceFork) && rf.find(fourCC("CODE"), 0)) {
+            bootPhase_ = 2;
+            std::string launchErr;
+            if (tb_.launchApplication(mv.files[0].name, rf, launchErr)) {
+                statusMsg = "Launched 68k app: " + mv.files[0].name;
+                return true;
+            }
+        }
+    }
+
+    bootPhase_ = 2;
+    openOrFocusWindow(DeskWinKind::FinderVolume, mv.name,
+                      {static_cast<int16_t>(68 + idx * 14), static_cast<int16_t>(48 + idx * 14),
+                       static_cast<int16_t>(296 + idx * 14), static_cast<int16_t>(430 + idx * 14)}, idx);
+    statusMsg = "Mounted " + mv.format + " volume: " + mv.name + " (" + std::to_string(mv.files.size()) + " files)";
+    showToast(statusMsg);
+    render();
+    return true;
+}
+
+bool MacDesktop::launchBuiltin68kApp(const std::string& id) {
+    bootPhase_ = 2;
+    ResourceFork rf;
+    std::string name;
+    if (id == "bounce") {
+        rf = Builtin68kApps::buildBounceDemo();
+        name = "Bounce (68k)";
+    } else if (id == "qd" || id == "quickdraw") {
+        rf = Builtin68kApps::buildQuickDrawDemo();
+        name = "QuickDraw (68k)";
+    } else if (id == "moire") {
+        rf = Builtin68kApps::buildMoireDemo();
+        name = "Moire Art (68k)";
+    } else if (id == "hello") {
+        rf = Builtin68kApps::buildHelloMacDemo();
+        name = "Hello Mac (68k)";
+    } else if (id == "browser" || id == "macweb") {
+        rf = Builtin68kApps::buildWebBrowserApp();
+        name = "MacWeb (68k)";
+    } else {
+        return false;
+    }
+
+    std::string err;
+    bool ok = tb_.launchApplication(name, rf, err);
+    if (!ok) showToast(err);
+    return ok;
+}
+
+void MacDesktop::forceQuitApp() {
+    if (tb_.isAppRunning()) {
+        tb_.stopApplication();
+        showToast("Force quit 68k application.");
+        render();
+    }
+}
+
+std::string MacDesktop::statusText() const {
+    if (bootPhase_ < 2) return "Starting Mac OS 7.5.5...";
+    if (tb_.isAppRunning()) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "Mac OS 7.5.5 | Running 68k App: %s | PC=$%06X | Insns=%llu",
+                      tb_.currentAppName().c_str(), cpu_.pc,
+                      static_cast<unsigned long long>(cpu_.totalInstructions));
+        return buf;
+    }
+    if (toastTimer_ > 0 && !toastMsg_.empty()) return toastMsg_;
+    return qd_.colorMode()
+        ? "Mac OS 7.5.5 Finder (Color QuickDraw HLE) | 4 MB RAM | ROM-Free 68000"
+        : "Mac OS 7.5.5 Finder (1-bit Monochrome HLE) | 4 MB RAM | ROM-Free 68000";
+}
+
+CursorType MacDesktop::activeCursor() const {
+    if (bootPhase_ < 2) return CURSOR_WATCH;
+    if (tb_.isAppRunning()) return CURSOR_ARROW;
+    if (!windows_.empty()) {
+        const auto& w = windows_.back();
+        if (w.rect.contains(mousePos_.h, mousePos_.v)) {
+            if (w.kind == DeskWinKind::TeachText || w.kind == DeskWinKind::NotePad) return CURSOR_IBEAM;
+            if (w.kind == DeskWinKind::MacPaint && mousePos_.h >= w.rect.left + 44) return CURSOR_CROSS;
+        }
+    }
+    return CURSOR_ARROW;
+}
+
+DeskWindow* MacDesktop::openOrFocusWindow(DeskWinKind kind, const std::string& title, MacRect rect, int volIdx) {
+    for (auto& w : windows_) {
+        if (w.kind == kind && w.volumeIndex == volIdx) {
+            w.visible = true;
+            bringToFront(w.id);
+            return topWindow();
+        }
+    }
+    DeskWindow w;
+    w.id = nextWinId_++;
+    w.kind = kind;
+    w.title = title;
+    w.rect = rect;
+    w.visible = true;
+    w.hasClose = true;
+    w.hasZoom = (kind == DeskWinKind::FinderHD || kind == DeskWinKind::FinderVolume ||
+                 kind == DeskWinKind::TeachText || kind == DeskWinKind::WebBrowser);
+    w.shaded = false;
+    w.zoomed = false;
+    w.savedRect = rect;
+    w.volumeIndex = volIdx;
+    windows_.push_back(w);
+    return &windows_.back();
+}
+
+DeskWindow* MacDesktop::findWindowById(int id) {
+    for (auto& w : windows_) {
+        if (w.id == id) return &w;
+    }
+    return nullptr;
+}
+
+DeskWindow* MacDesktop::topWindow() {
+    return windows_.empty() ? nullptr : &windows_.back();
+}
+
+void MacDesktop::bringToFront(int id) {
+    for (size_t i = 0; i < windows_.size(); ++i) {
+        if (windows_[i].id == id) {
+            if (i + 1 != windows_.size()) {
+                DeskWindow w = windows_[i];
+                windows_.erase(windows_.begin() + static_cast<ptrdiff_t>(i));
+                windows_.push_back(w);
+            }
+            return;
+        }
+    }
+}
+
+void MacDesktop::closeWindow(int id) {
+    windows_.erase(std::remove_if(windows_.begin(), windows_.end(),
+        [id](const DeskWindow& w) { return w.id == id; }), windows_.end());
+}
+
+void MacDesktop::tick() {
+    frameCount_++;
+    if (toastTimer_ > 0) toastTimer_--;
+
+    if (bootPhase_ < 2) {
+        bootTimer_++;
+        if (bootPhase_ == 0 && bootTimer_ >= 24) {
+            bootPhase_ = 1;
+            bootTimer_ = 0;
+        } else if (bootPhase_ == 1 && bootTimer_ >= 42) {
+            bootPhase_ = 2;
+        }
+        render();
+        return;
+    }
+
+    if (tb_.isAppRunning()) {
+        tb_.tickFrame(50000);
+        if (tb_.beepRequested() && onBeep) onBeep();
+        return;
+    }
+
+    // Poll embedded WebEngine async HTTPS fetches!
+    if (tb_.webEngine().poll()) {
+        if (!webUrlFocused_) webUrlInput_ = tb_.webEngine().currentUrl();
+    }
+
+    // Re-render Finder desktop at 60Hz (keeps blinking cursor, clock, animations crisp)
+    render();
+}
+
+void MacDesktop::render() {
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+
+    if (bootPhase_ < 2) {
+        renderBootScreen();
+        return;
+    }
+
+    if (tb_.isAppRunning()) {
+        return; // 68000 application owns the QuickDraw framebuffer!
+    }
+
+    // 1. Desktop background pattern
+    if (qd_.colorMode()) {
+        RGBColor fg, bg;
+        desktopPatternColors(deskPatternIdx_, fg, bg);
+        qd_.fillPatternColor({20, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, QuickDraw::pattern(deskPatternIdx_), fg, bg);
+    } else {
+        qd_.fillRect({20, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, QuickDraw::pattern(deskPatternIdx_));
+    }
+
+    // 2. Desktop icons
+    renderDesktopIcons();
+
+    // 3. Open windows (back to front)
+    for (size_t i = 0; i < windows_.size(); ++i) {
+        if (windows_[i].visible) {
+            renderWindow(windows_[i], i + 1 == windows_.size());
+        }
+    }
+
+    // 4. Mac OS 7.5.5 Control Strip (bottom-left floating bar)
+    renderControlStrip();
+
+    // 5. Top Menu Bar & open dropdown
+    renderMenuBar();
+    if (openMenu_ >= 0) {
+        renderOpenDropdown();
+    }
+
+    // 6. Rounded CRT corners
+    qd_.drawDesktopCorners();
+}
+
+void MacDesktop::renderBootScreen() {
+    if (qd_.colorMode()) {
+        qd_.fillPatternColor({0, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, QuickDraw::PAT_GRAY, {74, 108, 168}, {132, 162, 206});
+    } else {
+        qd_.fillRect({0, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, QuickDraw::PAT_GRAY);
+    }
+    if (bootPhase_ == 0) {
+        // Classic Happy Mac centered on startup screen!
+        if (qd_.colorMode()) qd_.drawColorIcon32(colorArtHappyMac(), (SCREEN_WIDTH - 32) / 2, (SCREEN_HEIGHT - 32) / 2);
+        else qd_.drawIcon32(iconHappyMac().img, iconHappyMac().mask, (SCREEN_WIDTH - 32) / 2, (SCREEN_HEIGHT - 32) / 2);
+    } else {
+        // Iconic Mac OS 7.5.5 "Welcome to Macintosh." Splash Screen with Mac OS logo & progress bar!
+        MacRect box = {74, 76, 250, 436};
+        qd_.fillRect({static_cast<int16_t>(box.top + 2), box.right, static_cast<int16_t>(box.bottom + 2), static_cast<int16_t>(box.right + 2)}, QuickDraw::PAT_BLACK);
+        qd_.fillRect({box.bottom, static_cast<int16_t>(box.left + 2), static_cast<int16_t>(box.bottom + 2), static_cast<int16_t>(box.right + 2)}, QuickDraw::PAT_BLACK);
+        qd_.fillRect(box, QuickDraw::PAT_WHITE);
+        qd_.frameRect(box);
+        MacRect inner = {static_cast<int16_t>(box.top + 3), static_cast<int16_t>(box.left + 3),
+                         static_cast<int16_t>(box.bottom - 3), static_cast<int16_t>(box.right - 3)};
+        qd_.state().penW = 2; qd_.state().penH = 2;
+        if (qd_.colorMode()) qd_.setForeColor({54, 92, 174});
+        qd_.frameRect(inner);
+        qd_.setForeColor({0, 0, 0});
+        qd_.penNormal();
+
+        // Iconic Mac OS 7.5 Picasso face logo on the left!
+        qd_.drawMacOSLogo32(box.left + 28, box.top + 36);
+
+        qd_.state().txFont = FONT_CHICAGO;
+        qd_.state().txMode = srcOr;
+        if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
+        qd_.drawStringAt(static_cast<int16_t>(box.left + 76), static_cast<int16_t>(box.top + 48), "Mac OS 7.5.5");
+        qd_.setForeColor({0, 0, 0});
+        qd_.drawStringAt(static_cast<int16_t>(box.left + 76), static_cast<int16_t>(box.top + 68), "Welcome to Macintosh.");
+
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(static_cast<int16_t>(box.left + 76), static_cast<int16_t>(box.top + 88),
+                         "Clean-Room 68000 HLE  -  Zero ROM required");
+        qd_.drawStringAt(static_cast<int16_t>(box.left + 76), static_cast<int16_t>(box.top + 106), "Starting Up...");
+
+        // Classic System 7.5 startup progress bar!
+        MacRect bar = {static_cast<int16_t>(box.top + 114), static_cast<int16_t>(box.left + 76),
+                       static_cast<int16_t>(box.top + 126), static_cast<int16_t>(box.right - 32)};
+        qd_.frameRect(bar);
+        int maxFill = bar.width() - 4;
+        int pct = std::min(maxFill, (bootTimer_ * maxFill) / 40);
+        if (pct > 0) {
+            MacRect fill = {static_cast<int16_t>(bar.top + 2), static_cast<int16_t>(bar.left + 2),
+                            static_cast<int16_t>(bar.bottom - 2), static_cast<int16_t>(bar.left + 2 + pct)};
+            if (qd_.colorMode()) qd_.fillRectRGB(fill, {66, 114, 212});
+            else qd_.fillRect(fill, QuickDraw::PAT_GRAY);
+        }
+
+        // Marching Mac OS 7.5 startup extension icons along bottom of screen!
+        int numExt = std::min(4, 1 + bootTimer_ / 9);
+        for (int e = 0; e < numExt; ++e) {
+            int ex = 14 + e * 38;
+            int ey = SCREEN_HEIGHT - 40;
+            if (e == 0) qd_.drawColorIcon32(colorArt68kChip(), ex, ey);
+            else if (e == 1) qd_.drawColorIcon32(colorArtPaintApp(), ex, ey);
+            else if (e == 2) qd_.drawColorIcon32(colorArtAppDiamond(), ex, ey);
+            else qd_.drawColorIcon32(colorArtHardDisk(), ex, ey);
+        }
+    }
+    qd_.drawDesktopCorners();
+}
+
+std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
+    std::string apple(1, static_cast<char>(CHAR_APPLE_LOGO));
+    return {
+        {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels"}},
+        {"File",    36, 36, {"New SimpleText Doc", "Open Selected", "Close Window", "-", "Launch Bounce (68k)", "Launch QuickDraw (68k)"}},
+        {"Edit",    74, 36, {"Undo", "-", "Clear Canvas / Text"}},
+        {"View",    112, 42, {"by Icon", "by Name"}},
+        {"Label",   156, 46, {"None", "Essential (Red)", "Hot (Orange)", "Cool (Blue)", "Personal (Green)"}},
+        {"Special", 204, 56, {"Clean Up Desktop", "Empty Trash", "-", "Restart"}}
+    };
+}
+
+void MacDesktop::renderMenuBar() {
+    qd_.penNormal();
+    qd_.fillRect({0, 0, 19, SCREEN_WIDTH}, QuickDraw::PAT_WHITE);
+    qd_.moveTo(0, 19);
+    qd_.lineTo(SCREEN_WIDTH - 1, 19);
+
+    auto menus = getMenus();
+    qd_.state().txFont = FONT_CHICAGO;
+    for (size_t i = 0; i < menus.size(); ++i) {
+        const auto& m = menus[i];
+        MacRect mr = {0, static_cast<int16_t>(m.x), 19, static_cast<int16_t>(m.x + m.w)};
+        if (static_cast<int>(i) == openMenu_) {
+            if (qd_.colorMode()) qd_.fillRectRGB(mr, {51, 102, 204});
+            else qd_.fillRect(mr, QuickDraw::PAT_BLACK);
+            qd_.state().txMode = srcBic;
+            qd_.drawCenteredString(mr, m.title);
+            qd_.state().txMode = srcOr;
+        } else if (i == 0 && qd_.colorMode()) {
+            // Iconic 6-stripe Rainbow Apple menu logo!
+            qd_.drawRainbowApple(m.x + 8, 4);
+        } else {
+            qd_.state().txMode = srcOr;
+            qd_.drawCenteredString(mr, m.title);
+        }
+    }
+
+    // Classic Mac OS 7.5.5 right-side Menu Bar: Clock + Balloon Help '?' + Application Switcher!
+    std::time_t now = std::time(nullptr);
+    std::tm* lt = std::localtime(&now);
+    if (lt) {
+        char tbuf[32];
+        int hr = lt->tm_hour % 12;
+        if (hr == 0) hr = 12;
+        std::snprintf(tbuf, sizeof(tbuf), "%d:%02d %s", hr, lt->tm_min, lt->tm_hour >= 12 ? "PM" : "AM");
+        int tw = BitmapFonts::stringWidth(FONT_CHICAGO, tbuf);
+        qd_.state().txMode = srcOr;
+        qd_.drawStringAt(static_cast<int16_t>(SCREEN_WIDTH - tw - 48), 13, tbuf);
+    }
+
+    // Balloon Help '?' bubble icon (System 7.5 signature!)
+    MacRect helpBox = {3, static_cast<int16_t>(SCREEN_WIDTH - 42), 16, static_cast<int16_t>(SCREEN_WIDTH - 28)};
+    qd_.frameRoundRect(helpBox, 6, 6);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(static_cast<int16_t>(SCREEN_WIDTH - 38), 12, "?");
+
+    // Application Switcher mini-Finder Mac icon (top right!)
+    MacRect appIcon = {3, static_cast<int16_t>(SCREEN_WIDTH - 23), 16, static_cast<int16_t>(SCREEN_WIDTH - 10)};
+    if (qd_.colorMode()) qd_.fillRectRGB(appIcon, {218, 224, 240});
+    qd_.frameRect(appIcon);
+    if (qd_.colorMode()) qd_.fillRectRGB({5, static_cast<int16_t>(SCREEN_WIDTH - 21), 11, static_cast<int16_t>(SCREEN_WIDTH - 12)}, {102, 168, 228});
+    qd_.frameRect({5, static_cast<int16_t>(SCREEN_WIDTH - 21), 11, static_cast<int16_t>(SCREEN_WIDTH - 12)});
+    qd_.state().txFont = FONT_CHICAGO;
+}
+
+void MacDesktop::renderOpenDropdown() {
+    auto menus = getMenus();
+    if (openMenu_ < 0 || openMenu_ >= static_cast<int>(menus.size())) return;
+    const auto& m = menus[openMenu_];
+
+    int maxW = 100;
+    for (const auto& it : m.items) {
+        if (it != "-") maxW = std::max(maxW, BitmapFonts::stringWidth(FONT_CHICAGO, it) + 28);
+    }
+    int totalH = 4;
+    for (const auto& it : m.items) totalH += (it == "-") ? 9 : 16;
+
+    MacRect r = {19, static_cast<int16_t>(m.x), static_cast<int16_t>(19 + totalH), static_cast<int16_t>(m.x + maxW)};
+    // Drop shadow
+    qd_.fillRect({static_cast<int16_t>(r.top + 2), r.right, static_cast<int16_t>(r.bottom + 2), static_cast<int16_t>(r.right + 2)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect({r.bottom, static_cast<int16_t>(r.left + 2), static_cast<int16_t>(r.bottom + 2), static_cast<int16_t>(r.right + 2)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect(r, QuickDraw::PAT_WHITE);
+    qd_.frameRect(r);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    int y = r.top + 2;
+    for (size_t i = 0; i < m.items.size(); ++i) {
+        if (m.items[i] == "-") {
+            qd_.fillRect({static_cast<int16_t>(y + 4), static_cast<int16_t>(r.left + 1),
+                          static_cast<int16_t>(y + 5), static_cast<int16_t>(r.right - 1)}, QuickDraw::PAT_GRAY);
+            y += 9;
+        } else {
+            MacRect ir = {static_cast<int16_t>(y), static_cast<int16_t>(r.left + 1),
+                          static_cast<int16_t>(y + 16), static_cast<int16_t>(r.right - 1)};
+            bool hov = (static_cast<int>(i) == hoverMenuItem_);
+            if (hov) {
+                if (qd_.colorMode()) qd_.fillRectRGB(ir, {51, 102, 204});
+                else qd_.fillRect(ir, QuickDraw::PAT_BLACK);
+                qd_.state().txMode = srcBic;
+            } else {
+                qd_.state().txMode = srcOr;
+            }
+            // Checkmark on active View mode
+            if (openMenu_ == 3 && ((i == 0 && !listView_) || (i == 1 && listView_))) {
+                qd_.drawStringAt(static_cast<int16_t>(r.left + 4), static_cast<int16_t>(y + 12), std::string(1, static_cast<char>(CHAR_CHECK_MARK)));
+            }
+            qd_.drawStringAt(static_cast<int16_t>(r.left + 16), static_cast<int16_t>(y + 12), m.items[i]);
+            qd_.state().txMode = srcOr;
+            y += 16;
+        }
+    }
+}
+
+void MacDesktop::renderDesktopIcons() {
+    qd_.state().txFont = FONT_GENEVA;
+    for (const auto& ic : desktopIcons_) {
+        if (qd_.colorMode()) {
+            const char* const* art = (ic.iconKind == 0) ? colorArtHardDisk()
+                                   : (ic.iconKind == 1 ? colorArtTrash() : colorArtFloppy());
+            qd_.drawColorIcon32(art, ic.x, ic.y, ic.selected);
+        } else {
+            const Icon32& bmp = (ic.iconKind == 0) ? iconHardDisk()
+                              : (ic.iconKind == 1 ? iconTrash() : iconFloppy());
+            qd_.drawIcon32(bmp.img, bmp.mask, ic.x, ic.y, ic.selected);
+        }
+
+        int lw = BitmapFonts::stringWidth(FONT_GENEVA, ic.label);
+        int lx = ic.x + 16 - lw / 2;
+        int ly = ic.y + 34;
+        MacRect lblR = {static_cast<int16_t>(ly), static_cast<int16_t>(lx - 3),
+                        static_cast<int16_t>(ly + 11), static_cast<int16_t>(lx + lw + 3)};
+        if (ic.selected) {
+            if (qd_.colorMode()) qd_.fillRectRGB(lblR, {42, 86, 178});
+            else qd_.fillRect(lblR, QuickDraw::PAT_BLACK);
+            qd_.state().txMode = srcBic;
+            qd_.drawStringAt(static_cast<int16_t>(lx), static_cast<int16_t>(ly + 8), ic.label);
+            qd_.state().txMode = srcOr;
+        } else {
+            qd_.fillRect(lblR, QuickDraw::PAT_WHITE);
+            qd_.state().txMode = srcOr;
+            qd_.drawStringAt(static_cast<int16_t>(lx), static_cast<int16_t>(ly + 8), ic.label);
+        }
+    }
+}
+
+void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+
+    // Calculator has the iconic classic black rounded Desk Accessory title bar!
+    if (w.kind == DeskWinKind::Calculator) {
+        MacRect full = {static_cast<int16_t>(w.rect.top - 18), w.rect.left, w.rect.bottom, w.rect.right};
+        qd_.fillRoundRect({static_cast<int16_t>(full.top + 2), static_cast<int16_t>(full.left + 2),
+                           static_cast<int16_t>(full.bottom + 2), static_cast<int16_t>(full.right + 2)}, 12, 12, QuickDraw::PAT_GRAY);
+        qd_.fillRoundRect(full, 12, 12, QuickDraw::PAT_BLACK);
+        // Close box on black bar
+        MacRect cb = {static_cast<int16_t>(full.top + 4), static_cast<int16_t>(full.left + 9),
+                      static_cast<int16_t>(full.top + 14), static_cast<int16_t>(full.left + 19)};
+        qd_.fillRect(cb, QuickDraw::PAT_WHITE);
+        qd_.frameRect({static_cast<int16_t>(cb.top + 1), static_cast<int16_t>(cb.left + 1),
+                       static_cast<int16_t>(cb.bottom - 1), static_cast<int16_t>(cb.right - 1)});
+        qd_.state().txFont = FONT_CHICAGO;
+        qd_.state().txMode = srcBic;
+        qd_.drawCenteredString({full.top, full.left, w.rect.top, full.right}, w.title);
+        qd_.state().txMode = srcOr;
+    } else {
+        bool hasGrow = (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
+                        w.kind == DeskWinKind::TeachText || w.kind == DeskWinKind::WebBrowser);
+        qd_.drawWindowFrame(w.rect, w.title, active, w.hasClose, hasGrow, w.hasZoom, w.shaded);
+    }
+
+    if (w.shaded) {
+        qd_.resetClip();
+        qd_.setOrigin(0, 0);
+        return;
+    }
+
+    // Clip to window content area and set origin to window top-left
+    int rightInset = (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
+                      w.kind == DeskWinKind::TeachText || w.kind == DeskWinKind::WebBrowser) ? 16 : 1;
+    int botInset   = (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
+                      w.kind == DeskWinKind::TeachText || w.kind == DeskWinKind::WebBrowser) ? 16 : 1;
+    MacRect clip = {
+        static_cast<int16_t>(std::max<int>(20, w.rect.top + 1)),
+        static_cast<int16_t>(std::max<int>(0, w.rect.left + 1)),
+        static_cast<int16_t>(std::min<int>(SCREEN_HEIGHT, w.rect.bottom - botInset)),
+        static_cast<int16_t>(std::min<int>(SCREEN_WIDTH, w.rect.right - rightInset))
+    };
+    qd_.setClipRect(clip);
+    qd_.setOrigin(w.rect.left, w.rect.top);
+
+    switch (w.kind) {
+        case DeskWinKind::FinderHD:
+        case DeskWinKind::FinderVolume:
+            renderFinderWindow(w, active);
+            break;
+        case DeskWinKind::MacPaint:
+            renderMacPaint(w);
+            break;
+        case DeskWinKind::TeachText:
+            renderTeachText(w, active);
+            break;
+        case DeskWinKind::Calculator:
+            renderCalculator(w);
+            break;
+        case DeskWinKind::Puzzle:
+            renderPuzzle(w);
+            break;
+        case DeskWinKind::NotePad:
+            renderNotePad(w, active);
+            break;
+        case DeskWinKind::Stickies:
+            renderStickies(w, active);
+            break;
+        case DeskWinKind::WebBrowser:
+            renderWebBrowser(w, active);
+            break;
+        case DeskWinKind::ControlPanel:
+            renderControlPanel(w);
+            break;
+        case DeskWinKind::AboutMac:
+            renderAboutMac(w);
+            break;
+    }
+
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+}
+
+void MacDesktop::renderFinderWindow(const DeskWindow& w, bool active) {
+    (void)active;
+    int width = w.rect.width();
+    int itemCount = (w.kind == DeskWinKind::FinderHD)
+        ? static_cast<int>(hdItems_.size())
+        : (w.volumeIndex >= 0 && w.volumeIndex < static_cast<int>(mountedVolumes_.size())
+           ? static_cast<int>(mountedVolumes_[w.volumeIndex].files.size()) : 0);
+
+    // Classic Finder info bar below title bar
+    qd_.penNormal();
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.state().txMode = srcOr;
+    char hdr[96];
+    if (w.kind == DeskWinKind::FinderHD) {
+        std::snprintf(hdr, sizeof(hdr), "%d items       3.4 MB in disk       640 K available", itemCount);
+    } else {
+        const auto& mv = mountedVolumes_[w.volumeIndex];
+        std::snprintf(hdr, sizeof(hdr), "%d items       %s (%u K)", itemCount, mv.format.c_str(), mv.totalBytes / 1024);
+    }
+    qd_.drawCenteredString({0, 0, 17, static_cast<int16_t>(width)}, hdr);
+    qd_.moveTo(0, 17); qd_.lineTo(static_cast<int16_t>(width), 17);
+    qd_.moveTo(0, 19); qd_.lineTo(static_cast<int16_t>(width), 19);
+
+    auto drawEntry = [&](int idx, const std::string& name, int iconType, const std::string& kindLabel) {
+        bool sel = (w.selectedItem == idx);
+        if (!listView_) {
+            int cols = std::max(1, (width - 24) / 92);
+            int col = idx % cols;
+            int row = idx / cols;
+            int ix = 32 + col * 92;
+            int iy = 30 + row * 64;
+
+            if (qd_.colorMode()) {
+                const char* const* art = (iconType == 1) ? colorArtPaintApp()
+                                       : (iconType == 2) ? colorArtDocument()
+                                       : (iconType == 3) ? colorArt68kChip()
+                                       : colorArtAppDiamond();
+                qd_.drawColorIcon32(art, ix, iy, sel);
+            } else {
+                const Icon32& bmp = (iconType == 1) ? iconPaintApp()
+                                  : (iconType == 2) ? iconDocument()
+                                  : (iconType == 3) ? icon68kChip()
+                                  : iconAppDiamond();
+                qd_.drawIcon32(bmp.img, bmp.mask, ix, iy, sel);
+            }
+
+            int lw = BitmapFonts::stringWidth(FONT_GENEVA, name);
+            int lx = ix + 16 - lw / 2;
+            int ly = iy + 34;
+            MacRect lr = {static_cast<int16_t>(ly), static_cast<int16_t>(lx - 2),
+                          static_cast<int16_t>(ly + 11), static_cast<int16_t>(lx + lw + 2)};
+            if (sel) {
+                if (qd_.colorMode()) qd_.fillRectRGB(lr, {42, 86, 178});
+                else qd_.fillRect(lr, QuickDraw::PAT_BLACK);
+                qd_.state().txMode = srcBic;
+                qd_.drawStringAt(static_cast<int16_t>(lx), static_cast<int16_t>(ly + 8), name);
+                qd_.state().txMode = srcOr;
+            } else {
+                qd_.drawStringAt(static_cast<int16_t>(lx), static_cast<int16_t>(ly + 8), name);
+            }
+        } else {
+            int ry = 24 + idx * 16;
+            MacRect rowR = {static_cast<int16_t>(ry), 2, static_cast<int16_t>(ry + 15), static_cast<int16_t>(width - 18)};
+            if (sel) {
+                qd_.fillRect(rowR, QuickDraw::PAT_BLACK);
+                qd_.state().txMode = srcBic;
+            }
+            qd_.drawStringAt(14, static_cast<int16_t>(ry + 11), name);
+            qd_.drawStringAt(190, static_cast<int16_t>(ry + 11), kindLabel);
+            qd_.state().txMode = srcOr;
+        }
+    };
+
+    if (w.kind == DeskWinKind::FinderHD) {
+        for (size_t i = 0; i < hdItems_.size(); ++i) {
+            const char* kindStr = (hdItems_[i].iconType == 3) ? "68000 Application"
+                                : (hdItems_[i].iconType == 2) ? "Text Document" : "Application";
+            drawEntry(static_cast<int>(i), hdItems_[i].name, hdItems_[i].iconType, kindStr);
+        }
+    } else if (w.volumeIndex >= 0 && w.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
+        const auto& mv = mountedVolumes_[w.volumeIndex];
+        for (size_t i = 0; i < mv.files.size(); ++i) {
+            const auto& f = mv.files[i];
+            bool isApp = (f.fileType == fourCC("APPL"));
+            drawEntry(static_cast<int>(i), f.name, isApp ? 3 : 2,
+                      isApp ? "68000 Application" : fourCCToString(f.fileType));
+        }
+    }
+}
+
+void MacDesktop::renderMacPaint(const DeskWindow& w) {
+    (void)w;
+    qd_.penNormal();
+    // Left tool palette (2 cols x 5 rows, 20x20 cells at x=4, y=6)
+    static const char* toolShort[10] = {"P","B","S","/","[]","[#]","()","(#)","F","E"};
+    for (int i = 0; i < 10; ++i) {
+        int col = i % 2;
+        int row = i / 2;
+        MacRect tr = {static_cast<int16_t>(6 + row * 22), static_cast<int16_t>(4 + col * 20),
+                      static_cast<int16_t>(26 + row * 22), static_cast<int16_t>(24 + col * 20)};
+        bool sel = (static_cast<int>(paintTool_) == i);
+        qd_.fillRect(tr, sel ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+        qd_.frameRect(tr);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txMode = sel ? srcBic : srcOr;
+        qd_.drawCenteredString(tr, toolShort[i]);
+        qd_.state().txMode = srcOr;
+    }
+
+    // Undo & Clear buttons below tools
+    qd_.drawButton({122, 4, 140, 44}, "Undo", false, false);
+    qd_.drawButton({144, 4, 162, 44}, "Clr", false, false);
+
+    // Canvas frame at (48, 4) size 290x180
+    MacRect cv = {4, 48, static_cast<int16_t>(4 + PAINT_H), static_cast<int16_t>(48 + PAINT_W)};
+    qd_.frameRect({static_cast<int16_t>(cv.top - 1), static_cast<int16_t>(cv.left - 1),
+                   static_cast<int16_t>(cv.bottom + 1), static_cast<int16_t>(cv.right + 1)});
+    for (int y = 0; y < PAINT_H; ++y) {
+        for (int x = 0; x < PAINT_W; ++x) {
+            uint8_t val = paintCanvas_[static_cast<size_t>(y * PAINT_W + x)];
+            if (val != 0) {
+                if (qd_.colorMode()) {
+                    qd_.setPixelRGBGlobal(48 + x + qd_.state().origin.h, 4 + y + qd_.state().origin.v,
+                                          QuickDraw::macColor(val));
+                } else {
+                    qd_.plotPixelLocal(48 + x, 4 + y, QuickDraw::PAT_BLACK, patCopy);
+                }
+            }
+        }
+    }
+
+    // Bottom palette strip: 12 Classic Mac Colors in Color Mode, or 12 QuickDraw patterns in Mono Mode!
+    static const int kPaintColors[12] = {1, 8, 7, 6, 5, 3, 10, 2, 9, 4, 13, 0};
+    for (int i = 0; i < 12; ++i) {
+        MacRect pr = {189, static_cast<int16_t>(48 + i * 24), 205, static_cast<int16_t>(70 + i * 24)};
+        if (qd_.colorMode()) {
+            qd_.fillRectRGB(pr, QuickDraw::macColor(kPaintColors[i]));
+        } else {
+            qd_.fillRect(pr, QuickDraw::pattern(i));
+        }
+        qd_.frameRect(pr);
+        bool selected = qd_.colorMode() ? (paintColorIdx_ == kPaintColors[i]) : (paintPatIdx_ == i);
+        if (selected) {
+            qd_.frameRect({static_cast<int16_t>(pr.top - 2), static_cast<int16_t>(pr.left - 2),
+                           static_cast<int16_t>(pr.bottom + 2), static_cast<int16_t>(pr.right + 2)});
+        }
+    }
+    // Active color/pattern preview box bottom-left
+    MacRect curP = {186, 6, 206, 42};
+    if (qd_.colorMode()) qd_.fillRectRGB(curP, QuickDraw::macColor(paintColorIdx_));
+    else qd_.fillRect(curP, QuickDraw::pattern(paintPatIdx_));
+    qd_.frameRect(curP);
+}
+
+void MacDesktop::renderTeachText(const DeskWindow& w, bool active) {
+    int width = w.rect.width();
+    qd_.penNormal();
+    // Font switcher toolbar at top (18px)
+    qd_.fillRect({0, 0, 19, static_cast<int16_t>(width)}, QuickDraw::PAT_LTGRAY);
+    qd_.moveTo(0, 19); qd_.lineTo(static_cast<int16_t>(width), 19);
+    const char* fnames[3] = {"Chicago", "Geneva", "Monaco"};
+    const int16_t fids[3] = {FONT_CHICAGO, FONT_GENEVA, FONT_MONACO};
+    for (int i = 0; i < 3; ++i) {
+        MacRect br = {2, static_cast<int16_t>(6 + i * 62), 17, static_cast<int16_t>(64 + i * 62)};
+        bool sel = (textFont_ == fids[i]);
+        qd_.fillRect(br, sel ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+        qd_.frameRect(br);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txMode = sel ? srcBic : srcOr;
+        qd_.drawCenteredString(br, fnames[i]);
+        qd_.state().txMode = srcOr;
+    }
+
+    // Text rendering with word/line wrap & blinking caret
+    qd_.state().txFont = textFont_;
+    qd_.state().txMode = srcOr;
+    int lh = BitmapFonts::lineHeight(textFont_) + 1;
+    int x = 8;
+    int y = 24 + BitmapFonts::fontAscent(textFont_);
+    int maxX = width - 12;
+
+    for (size_t i = 0; i <= textDoc_.size(); ++i) {
+        if (i == textCursor_ && active && ((frameCount_ / 20) & 1) == 0) {
+            qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y - BitmapFonts::fontAscent(textFont_)));
+            qd_.lineTo(static_cast<int16_t>(x), static_cast<int16_t>(y + 2));
+        }
+        if (i == textDoc_.size()) break;
+        char ch = textDoc_[i];
+        if (ch == '\n') {
+            x = 8;
+            y += lh;
+            continue;
+        }
+        int cw = BitmapFonts::charWidth(textFont_, static_cast<uint8_t>(ch));
+        if (x + cw > maxX) {
+            x = 8;
+            y += lh;
+        }
+        if (y > w.rect.height() - 4) break;
+        qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y));
+        qd_.drawChar(static_cast<uint8_t>(ch));
+        x += cw;
+    }
+}
+
+void MacDesktop::renderCalculator(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+    // Classic Mac Calculator dark stippled body
+    qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_DKGRAY);
+
+    // LCD display box at top
+    MacRect disp = {8, 10, 30, static_cast<int16_t>(width - 10)};
+    qd_.fillRect(disp, QuickDraw::PAT_WHITE);
+    qd_.frameRect(disp);
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = srcOr;
+    int dw = BitmapFonts::stringWidth(FONT_CHICAGO, calcDisplay_);
+    qd_.drawStringAt(static_cast<int16_t>(disp.right - dw - 6), 23, calcDisplay_);
+
+    // 4x5 Classic Mac Calculator keys
+    static const char* keys[5][4] = {
+        {"C", "E", "=", "*"},
+        {"7", "8", "9", "/"},
+        {"4", "5", "6", "-"},
+        {"1", "2", "3", "+"},
+        {"0", "0", ".", "="}
+    };
+    for (int r = 0; r < 5; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            if (r == 4 && c == 1) continue; // Wide '0' key
+            int bx = 10 + c * 28;
+            int by = 38 + r * 26;
+            int bw = (r == 4 && c == 0) ? 50 : 22;
+            int bh = 20;
+            MacRect kr = {static_cast<int16_t>(by), static_cast<int16_t>(bx),
+                          static_cast<int16_t>(by + bh), static_cast<int16_t>(bx + bw)};
+            // Crisp 2px key shadow
+            qd_.fillRect({static_cast<int16_t>(kr.top + 2), kr.right, static_cast<int16_t>(kr.bottom + 2), static_cast<int16_t>(kr.right + 2)}, QuickDraw::PAT_BLACK);
+            qd_.fillRect({kr.bottom, static_cast<int16_t>(kr.left + 2), static_cast<int16_t>(kr.bottom + 2), static_cast<int16_t>(kr.right + 2)}, QuickDraw::PAT_BLACK);
+            qd_.fillRect(kr, QuickDraw::PAT_WHITE);
+            qd_.frameRect(kr);
+            qd_.drawCenteredString(kr, keys[r][c]);
+        }
+    }
+}
+
+void MacDesktop::renderPuzzle(const DeskWindow& w) {
+    (void)w;
+    qd_.penNormal();
+    qd_.fillRect({0, 0, 170, 148}, QuickDraw::PAT_LTGRAY);
+    MacRect board = {10, 14, 130, 134};
+    qd_.fillRect(board, QuickDraw::PAT_DKGRAY);
+    qd_.frameRect(board);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    for (int i = 0; i < 16; ++i) {
+        int val = puzzleTiles_[i];
+        if (val == 0) continue;
+        int r = i / 4;
+        int c = i % 4;
+        MacRect tr = {static_cast<int16_t>(11 + r * 30), static_cast<int16_t>(15 + c * 30),
+                      static_cast<int16_t>(39 + r * 30), static_cast<int16_t>(43 + c * 30)};
+        qd_.fillRect(tr, QuickDraw::PAT_WHITE);
+        qd_.frameRect(tr);
+        qd_.drawCenteredString(tr, std::to_string(val));
+    }
+
+    qd_.state().txFont = FONT_GENEVA;
+    char status[48];
+    if (puzzleSolved_) std::snprintf(status, sizeof(status), "Solved in %d!", puzzleMoves_);
+    else std::snprintf(status, sizeof(status), "Moves: %d", puzzleMoves_);
+    qd_.drawStringAt(14, 148, status);
+    qd_.drawButton({136, 84, 154, 136}, "Shuffle");
+}
+
+void MacDesktop::renderNotePad(const DeskWindow& w, bool active) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+    qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    // Classic stacked pages edge at bottom
+    qd_.moveTo(0, static_cast<int16_t>(height - 20)); qd_.lineTo(static_cast<int16_t>(width), static_cast<int16_t>(height - 20));
+    qd_.moveTo(0, static_cast<int16_t>(height - 4));  qd_.lineTo(static_cast<int16_t>(width), static_cast<int16_t>(height - 4));
+    qd_.moveTo(0, static_cast<int16_t>(height - 2));  qd_.lineTo(static_cast<int16_t>(width), static_cast<int16_t>(height - 2));
+
+    // Iconic dog-eared bottom-left page turn triangle!
+    int fy = height - 20;
+    qd_.moveTo(0, static_cast<int16_t>(fy));
+    qd_.lineTo(22, static_cast<int16_t>(fy - 22));
+    qd_.lineTo(22, static_cast<int16_t>(fy));
+    qd_.moveTo(0, static_cast<int16_t>(fy - 22));
+    qd_.lineTo(22, static_cast<int16_t>(fy - 22));
+
+    // Page number centered at bottom
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawCenteredString({static_cast<int16_t>(height - 19), 0, static_cast<int16_t>(height - 5), static_cast<int16_t>(width)},
+                           std::to_string(notePage_ + 1) + " of 8");
+
+    // Page text
+    const std::string& txt = notePages_[notePage_];
+    int x = 8, y = 16;
+    for (size_t i = 0; i <= txt.size(); ++i) {
+        if (i == txt.size() && active && ((frameCount_ / 20) & 1) == 0) {
+            qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y - 7));
+            qd_.lineTo(static_cast<int16_t>(x), static_cast<int16_t>(y + 2));
+        }
+        if (i == txt.size()) break;
+        if (txt[i] == '\n') { x = 8; y += 11; continue; }
+        int cw = BitmapFonts::charWidth(FONT_GENEVA, static_cast<uint8_t>(txt[i]));
+        if (x + cw > width - 8) { x = 8; y += 11; }
+        if (y > height - 30) break;
+        qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y));
+        qd_.drawChar(static_cast<uint8_t>(txt[i]));
+        x += cw;
+    }
+}
+
+void MacDesktop::renderStickies(const DeskWindow& w, bool active) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+    static const RGBColor kStickyBg[4] = {
+        {255, 248, 172}, // Iconic Mac OS 7.5 Pastel Yellow
+        {192, 228, 255}, // Pastel Blue
+        {198, 248, 198}, // Pastel Green
+        {255, 206, 224}  // Pastel Pink
+    };
+    if (qd_.colorMode()) {
+        qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, kStickyBg[stickyColor_ % 4]);
+    } else {
+        qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+    }
+
+    // Small color-cycle button in bottom-right corner
+    MacRect colBtn = {static_cast<int16_t>(height - 16), static_cast<int16_t>(width - 48),
+                      static_cast<int16_t>(height - 4), static_cast<int16_t>(width - 6)};
+    qd_.fillRect(colBtn, QuickDraw::PAT_WHITE);
+    qd_.frameRect(colBtn);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawCenteredString(colBtn, "Color");
+
+    int x = 8, y = 16;
+    for (size_t i = 0; i <= stickyText_.size(); ++i) {
+        if (i == stickyText_.size() && active && ((frameCount_ / 20) & 1) == 0) {
+            qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y - 7));
+            qd_.lineTo(static_cast<int16_t>(x), static_cast<int16_t>(y + 2));
+        }
+        if (i == stickyText_.size()) break;
+        if (stickyText_[i] == '\n') { x = 8; y += 11; continue; }
+        int cw = BitmapFonts::charWidth(FONT_GENEVA, static_cast<uint8_t>(stickyText_[i]));
+        if (x + cw > width - 8) { x = 8; y += 11; }
+        if (y > height - 20) break;
+        qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y));
+        qd_.drawChar(static_cast<uint8_t>(stickyText_[i]));
+        x += cw;
+    }
+}
+
+void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
+    int vw = w.rect.width() - 16;
+    int vh = w.rect.height() - 16;
+    auto& web = tb_.webEngine();
+
+    qd_.penNormal();
+    // Classic System 7.5 platinum toolbar (42px tall)
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, 42, static_cast<int16_t>(vw)}, {224, 226, 238});
+    else qd_.fillRect({0, 0, 42, static_cast<int16_t>(vw)}, QuickDraw::PAT_LTGRAY);
+    qd_.moveTo(0, 42); qd_.lineTo(static_cast<int16_t>(vw), 42);
+
+    // Row 1 Buttons (y=3..19): <, >, Home, MacRepo, JSTest, JS:On/Off, Up, Dn
+    auto drawBtn = [&](int x0, int x1, const std::string& lbl, bool lit = false) {
+        MacRect br = {3, static_cast<int16_t>(x0), 19, static_cast<int16_t>(x1)};
+        if (qd_.colorMode()) qd_.fillRectRGB(br, lit ? RGBColor{188, 214, 248} : RGBColor{246, 246, 252});
+        else qd_.fillRect(br, QuickDraw::PAT_WHITE);
+        qd_.frameRect(br);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawCenteredString(br, lbl);
+    };
+    drawBtn(4,   24,  "<");
+    drawBtn(26,  46,  ">");
+    drawBtn(50,  86,  "Home");
+    drawBtn(90,  146, "MacRepo");
+    drawBtn(150, 198, "JS Test");
+    drawBtn(202, 250, web.jsEnabled() ? "JS:On" : "JS:Off", web.jsEnabled());
+    drawBtn(vw - 56, vw - 30, "Up");
+    drawBtn(vw - 28, vw - 4,  "Dn");
+
+    // Row 2 URL Bar (y=22..38) + Go button
+    MacRect urlBox = {22, 4, 38, static_cast<int16_t>(vw - 36)};
+    qd_.fillRect(urlBox, QuickDraw::PAT_WHITE);
+    qd_.frameRect(urlBox);
+    if (webUrlFocused_ && qd_.colorMode()) {
+        qd_.setForeColor({44, 92, 196});
+        qd_.frameRect({21, 3, 39, static_cast<int16_t>(vw - 35)});
+        qd_.setForeColor({0, 0, 0});
+    }
+    qd_.state().txFont = FONT_GENEVA;
+    std::string shownUrl = webUrlInput_;
+    if (webUrlFocused_ && active && ((frameCount_ / 20) & 1) == 0) shownUrl.push_back('|');
+    int maxChars = std::max(10, (urlBox.width() - 8) / 5);
+    if (static_cast<int>(shownUrl.size()) > maxChars) {
+        shownUrl = shownUrl.substr(shownUrl.size() - static_cast<size_t>(maxChars));
+    }
+    qd_.drawStringAt(8, 33, shownUrl);
+
+    MacRect goBtn = {22, static_cast<int16_t>(vw - 32), 38, static_cast<int16_t>(vw - 4)};
+    if (qd_.colorMode()) qd_.fillRectRGB(goBtn, {204, 218, 244});
+    else qd_.fillRect(goBtn, QuickDraw::PAT_WHITE);
+    qd_.frameRect(goBtn);
+    qd_.drawCenteredString(goBtn, "Go");
+
+    // Page viewport (43 .. vh - 16)
+    MacRect vp = {43, 2, static_cast<int16_t>(vh - 16), static_cast<int16_t>(vw - 2)};
+    web.render(vp);
+
+    // Bottom browser status strip
+    MacRect stR = {static_cast<int16_t>(vh - 15), 0, static_cast<int16_t>(vh), static_cast<int16_t>(vw)};
+    if (qd_.colorMode()) qd_.fillRectRGB(stR, {228, 230, 240});
+    else qd_.fillRect(stR, QuickDraw::PAT_WHITE);
+    qd_.moveTo(0, static_cast<int16_t>(vh - 15)); qd_.lineTo(static_cast<int16_t>(vw), static_cast<int16_t>(vh - 15));
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(6, static_cast<int16_t>(vh - 4), web.statusText());
+}
+
+void MacDesktop::renderControlStrip() {
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+
+    int stripH = 22;
+    int top = SCREEN_HEIGHT - stripH - 4;
+    int stripW = controlStripExpanded_ ? 262 : 24;
+    MacRect r = {static_cast<int16_t>(top), 0, static_cast<int16_t>(top + stripH), static_cast<int16_t>(stripW)};
+
+    // Drop shadow
+    qd_.fillRect({static_cast<int16_t>(r.top + 1), r.right, static_cast<int16_t>(r.bottom + 1), static_cast<int16_t>(r.right + 1)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect({r.bottom, 0, static_cast<int16_t>(r.bottom + 1), static_cast<int16_t>(r.right + 1)}, QuickDraw::PAT_BLACK);
+
+    if (qd_.colorMode()) qd_.fillRectRGB(r, {218, 220, 232});
+    else qd_.fillRect(r, QuickDraw::PAT_WHITE);
+    qd_.frameRect(r);
+
+    qd_.state().txFont = FONT_GENEVA;
+    if (controlStripExpanded_) {
+        const char* labels[5] = {
+            qd_.colorMode() ? "Color" : "Mono",
+            "Desk",
+            "Sticky",
+            "Web",
+            "7.5.5"
+        };
+        for (int i = 0; i < 5; ++i) {
+            MacRect cell = {static_cast<int16_t>(top + 3), static_cast<int16_t>(4 + i * 48),
+                            static_cast<int16_t>(top + stripH - 3), static_cast<int16_t>(48 + i * 48)};
+            if (qd_.colorMode()) qd_.fillRectRGB(cell, (i == 0 && qd_.colorMode()) ? RGBColor{188, 212, 246} : RGBColor{240, 242, 248});
+            else qd_.fillRect(cell, QuickDraw::PAT_WHITE);
+            qd_.frameRect(cell);
+            qd_.drawCenteredString(cell, labels[i]);
+        }
+    }
+
+    // Collapse/expand tab at right end of Control Strip
+    MacRect tab = {static_cast<int16_t>(top + 2), static_cast<int16_t>(stripW - 18),
+                   static_cast<int16_t>(top + stripH - 2), static_cast<int16_t>(stripW - 2)};
+    if (qd_.colorMode()) qd_.fillRectRGB(tab, {188, 192, 212});
+    qd_.frameRect(tab);
+    qd_.drawCenteredString(tab, controlStripExpanded_ ? "<" : ">");
+}
+
+void MacDesktop::renderControlPanel(const DeskWindow& w) {
+    (void)w;
+    qd_.penNormal();
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(14, 20, "Desktop Pattern:");
+
+    // 16 clickable classic pattern swatches (8x2 grid)
+    for (int i = 0; i < 16; ++i) {
+        int col = i % 8;
+        int row = i / 8;
+        MacRect r = {static_cast<int16_t>(28 + row * 28), static_cast<int16_t>(14 + col * 32),
+                     static_cast<int16_t>(50 + row * 28), static_cast<int16_t>(40 + col * 32)};
+        if (qd_.colorMode()) {
+            RGBColor fg, bg;
+            desktopPatternColors(i, fg, bg);
+            qd_.fillPatternColor(r, QuickDraw::pattern(i), fg, bg);
+        } else {
+            qd_.fillRect(r, QuickDraw::pattern(i));
+        }
+        qd_.frameRect(r);
+        if (i == deskPatternIdx_) {
+            qd_.frameRect({static_cast<int16_t>(r.top - 2), static_cast<int16_t>(r.left - 2),
+                           static_cast<int16_t>(r.bottom + 2), static_cast<int16_t>(r.right + 2)});
+        }
+    }
+
+    qd_.moveTo(10, 88); qd_.lineTo(270, 88);
+    qd_.drawCheckbox(14, 96, "Color Macintosh (Mac II)", qd_.colorMode());
+
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(14, 126, "CPU: Motorola 68000 (24-bit addressing)");
+    qd_.drawStringAt(14, 140, "ROM: Clean-Room HLE Toolbox (No Apple ROM)");
+    qd_.drawStringAt(14, 154, qd_.colorMode()
+        ? "Display: 512 x 342 Color QuickDraw (Mac II)"
+        : "Display: 512 x 342 1-bit QuickDraw (Mac Plus)");
+}
+
+void MacDesktop::renderAboutMac(const DeskWindow& w) {
+    (void)w;
+    qd_.penNormal();
+    qd_.drawMacOSLogo32(18, 14);
+    qd_.state().txFont = FONT_CHICAGO;
+    if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
+    qd_.drawStringAt(64, 26, "Mac OS 7.5.5");
+    qd_.setForeColor({0, 0, 0});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(64, 42, qd_.colorMode()
+        ? "System Software 7.5.5 (Color QuickDraw HLE)"
+        : "System Software 7.5.5 (1-bit Monochrome HLE)");
+    qd_.drawStringAt(64, 56, "Motorola 68000 CPU + Built-in Toolbox ROM");
+
+    qd_.moveTo(12, 72); qd_.lineTo(298, 72);
+
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(16, 90, "Built-in Memory: 4,096 K");
+    qd_.drawStringAt(16, 106, "System Software 7.5.5: 640 K");
+    MacRect bar = {96, 174, 108, 288};
+    qd_.frameRect(bar);
+    if (qd_.colorMode()) {
+        qd_.fillRectRGB({98, 176, 106, 224}, {136, 174, 232});
+        qd_.fillRectRGB({98, 176, 106, 200}, { 44,  92, 192});
+    } else {
+        qd_.fillRect({98, 176, 106, 224}, QuickDraw::PAT_GRAY);
+        qd_.fillRect({98, 176, 106, 200}, QuickDraw::PAT_BLACK);
+    }
+
+    qd_.drawStringAt(16, 124, "Largest Unused Block: 3,456 K");
+    qd_.drawButton({136, 116, 156, 194}, "OK", true);
+}
+
+void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
+    if (menuIdx == 0) { // Apple Menu
+        if (itemIdx == 0) openOrFocusWindow(DeskWinKind::AboutMac, "About This Macintosh", {78, 100, 246, 412});
+        else if (itemIdx == 2) {
+            webUrlInput_ = tb_.webEngine().currentUrl();
+            openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", {42, 18, 316, 486});
+        }
+        else if (itemIdx == 3) openOrFocusWindow(DeskWinKind::Calculator, "Calculator", {66, 330, 240, 456});
+        else if (itemIdx == 4) openOrFocusWindow(DeskWinKind::NotePad, "Note Pad", {84, 150, 266, 356});
+        else if (itemIdx == 5) openOrFocusWindow(DeskWinKind::Puzzle, "Puzzle", {74, 184, 240, 332});
+        else if (itemIdx == 6) openOrFocusWindow(DeskWinKind::Stickies, "Stickies", {96, 270, 244, 466});
+        else if (itemIdx == 7) openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - " + textDocTitle_, {54, 72, 290, 434});
+        else if (itemIdx == 9) openOrFocusWindow(DeskWinKind::ControlPanel, "Control Panels", {72, 114, 240, 396});
+    } else if (menuIdx == 1) { // File Menu
+        if (itemIdx == 0) {
+            textDocTitle_ = "Untitled";
+            textDoc_.clear();
+            textCursor_ = 0;
+            openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - Untitled", {54, 72, 290, 434});
+        } else if (itemIdx == 1) {
+            if (auto* tw = topWindow()) {
+                if (tw->kind == DeskWinKind::FinderHD && tw->selectedItem >= 0 && tw->selectedItem < static_cast<int>(hdItems_.size())) {
+                    launchHDItem(hdItems_[tw->selectedItem]);
+                }
+            }
+        } else if (itemIdx == 2) {
+            if (auto* tw = topWindow()) closeWindow(tw->id);
+        } else if (itemIdx == 4) {
+            launchBuiltin68kApp("bounce");
+        } else if (itemIdx == 5) {
+            launchBuiltin68kApp("qd");
+        }
+    } else if (menuIdx == 2) { // Edit Menu
+        if (auto* tw = topWindow()) {
+            if (tw->kind == DeskWinKind::MacPaint) {
+                if (itemIdx == 0) paintCanvas_ = paintUndo_;
+                else if (itemIdx == 2) { paintUndo_ = paintCanvas_; std::fill(paintCanvas_.begin(), paintCanvas_.end(), 0); }
+            } else if (tw->kind == DeskWinKind::TeachText && itemIdx == 2) {
+                textDoc_.clear();
+                textCursor_ = 0;
+            }
+        }
+    } else if (menuIdx == 3) { // View Menu
+        if (itemIdx == 0) listView_ = false;
+        else if (itemIdx == 1) listView_ = true;
+    } else if (menuIdx == 4) { // Label Menu (System 7.5.5)
+        const char* lblNames[5] = {"None", "Essential", "Hot", "Cool", "Personal"};
+        if (itemIdx >= 0 && itemIdx < 5) {
+            showToast(std::string("Label set to: ") + lblNames[itemIdx]);
+        }
+    } else if (menuIdx == 5) { // Special Menu
+        if (itemIdx == 0) {
+            desktopIcons_[0].x = 456; desktopIcons_[0].y = 34;
+            desktopIcons_[1].x = 456; desktopIcons_[1].y = 282;
+            showToast("Desktop cleaned up.");
+        } else if (itemIdx == 1) {
+            showToast("The Trash is empty.");
+            if (onBeep) onBeep();
+        } else if (itemIdx == 3) {
+            reset(false);
+        }
+    }
+}
+
+void MacDesktop::launchHDItem(const HDItem& item) {
+    if (item.actionId == "web_os") {
+        webUrlInput_ = tb_.webEngine().currentUrl();
+        openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", {42, 18, 316, 486});
+    } else if (item.actionId == "macpaint") {
+        openOrFocusWindow(DeskWinKind::MacPaint, "MacPaint", {52, 66, 266, 412});
+    } else if (item.actionId == "teachtext") {
+        openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - " + textDocTitle_, {54, 72, 290, 434});
+    } else if (item.actionId == "readme") {
+        textDocTitle_ = "Read Me 7.5.5";
+        openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - Read Me 7.5.5", {54, 72, 290, 434});
+    } else if (item.actionId == "stickies") {
+        openOrFocusWindow(DeskWinKind::Stickies, "Stickies", {96, 270, 244, 466});
+    } else if (item.actionId == "controlpanel") {
+        openOrFocusWindow(DeskWinKind::ControlPanel, "Control Panels", {72, 114, 240, 396});
+    } else if (item.actionId.rfind("68k:", 0) == 0) {
+        launchBuiltin68kApp(item.actionId.substr(4));
+    }
+}
+
+void MacDesktop::launchVolumeFile(const MacFileRecord& f) {
+    if (!f.resourceFork.empty()) {
+        ResourceFork rf;
+        if (rf.parse(f.resourceFork) && rf.find(fourCC("CODE"), 0)) {
+            std::string err;
+            if (!tb_.launchApplication(f.name, rf, err)) {
+                showToast(err);
+                if (onBeep) onBeep();
+            }
+            return;
+        }
+    }
+    if (!f.dataFork.empty()) {
+        textDocTitle_ = f.name;
+        textDoc_.assign(reinterpret_cast<const char*>(f.dataFork.data()),
+                        std::min<size_t>(f.dataFork.size(), 8192));
+        std::replace(textDoc_.begin(), textDoc_.end(), '\r', '\n');
+        textCursor_ = 0;
+        openOrFocusWindow(DeskWinKind::TeachText, "TeachText - " + f.name, {54, 72, 290, 434});
+        return;
+    }
+    showToast("Cannot open " + f.name + " (no CODE or text data)");
+}
+
+void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClick) {
+    mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
+    mouseDown_ = true;
+
+    if (bootPhase_ < 2) {
+        bootPhase_ = 2; // Instant skip boot on click!
+        render();
+        return;
+    }
+
+    if (tb_.isAppRunning()) {
+        uint16_t mods = (shift ? 0x0200 : 0) | (cmd ? 0x0100 : 0);
+        tb_.postMouseDown(x, y, mods);
+        return;
+    }
+
+    // 1. Check Menu Bar click
+    if (y < 20) {
+        if (x >= static_cast<int>(SCREEN_WIDTH) - 44 && x < static_cast<int>(SCREEN_WIDTH) - 26) {
+            openMenu_ = -1;
+            showToast("Mac OS 7.5.5 Balloon Help: Double-click title bars for WindowShade!");
+            render();
+            return;
+        }
+        if (x >= static_cast<int>(SCREEN_WIDTH) - 25) {
+            openMenu_ = -1;
+            openOrFocusWindow(DeskWinKind::AboutMac, "About This Macintosh", {78, 100, 246, 412});
+            render();
+            return;
+        }
+        auto menus = getMenus();
+        int clicked = -1;
+        for (size_t i = 0; i < menus.size(); ++i) {
+            if (x >= menus[i].x && x < menus[i].x + menus[i].w) {
+                clicked = static_cast<int>(i);
+                break;
+            }
+        }
+        openMenu_ = (clicked == openMenu_) ? -1 : clicked;
+        hoverMenuItem_ = -1;
+        render();
+        return;
+    }
+
+    // 2. If a dropdown menu is open, check item hit
+    if (openMenu_ >= 0) {
+        auto menus = getMenus();
+        const auto& m = menus[openMenu_];
+        int maxW = 100;
+        for (const auto& it : m.items) {
+            if (it != "-") maxW = std::max(maxW, BitmapFonts::stringWidth(FONT_CHICAGO, it) + 28);
+        }
+        int yy = 21;
+        int hitItem = -1;
+        for (size_t i = 0; i < m.items.size(); ++i) {
+            int ih = (m.items[i] == "-") ? 9 : 16;
+            if (m.items[i] != "-" && x >= m.x && x < m.x + maxW && y >= yy && y < yy + ih) {
+                hitItem = static_cast<int>(i);
+                break;
+            }
+            yy += ih;
+        }
+        int chosenMenu = openMenu_;
+        openMenu_ = -1;
+        hoverMenuItem_ = -1;
+        if (hitItem >= 0) executeMenuAction(chosenMenu, hitItem);
+        render();
+        return;
+    }
+
+    // 2.5 Check Mac OS 7.5.5 Control Strip (bottom-left)
+    if (handleControlStripClick(x, y)) {
+        render();
+        return;
+    }
+
+    // 3. Check windows top-to-bottom
+    for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+        DeskWindow& w = windows_[i];
+        if (!w.visible) continue;
+        int titleH = (w.kind == DeskWinKind::Calculator) ? 18 : 19;
+        MacRect full = {static_cast<int16_t>(w.rect.top - titleH), w.rect.left,
+                        w.shaded ? w.rect.top : w.rect.bottom, w.rect.right};
+        if (!full.contains(x, y)) continue;
+
+        int wid = w.id;
+        bringToFront(wid);
+        DeskWindow* fw = findWindowById(wid);
+        if (!fw) break;
+
+        // Title bar?
+        if (y < fw->rect.top) {
+            MacRect closeBox = {static_cast<int16_t>(fw->rect.top - titleH + 3), static_cast<int16_t>(fw->rect.left + 7),
+                                static_cast<int16_t>(fw->rect.top - 3), static_cast<int16_t>(fw->rect.left + 21)};
+            MacRect zoomBox  = {static_cast<int16_t>(fw->rect.top - titleH + 3), static_cast<int16_t>(fw->rect.right - 21),
+                                static_cast<int16_t>(fw->rect.top - 3), static_cast<int16_t>(fw->rect.right - 7)};
+            if (fw->hasClose && closeBox.contains(x, y)) {
+                closeWindow(wid);
+            } else if (fw->hasZoom && zoomBox.contains(x, y)) {
+                if (!fw->zoomed) {
+                    fw->savedRect = fw->rect;
+                    fw->rect = {42, 8, static_cast<int16_t>(SCREEN_HEIGHT - 32), static_cast<int16_t>(SCREEN_WIDTH - 64)};
+                    fw->zoomed = true;
+                    fw->shaded = false;
+                } else {
+                    fw->rect = fw->savedRect;
+                    fw->zoomed = false;
+                }
+            } else if (doubleClick && fw->kind != DeskWinKind::Calculator) {
+                // Iconic Mac OS 7.5.5 WindowShade: double-click title bar to roll up / unroll!
+                fw->shaded = !fw->shaded;
+                showToast(fw->shaded ? "WindowShade: collapsed window." : "WindowShade: expanded window.");
+            } else {
+                dragWinId_ = wid;
+                dragOffX_ = x - fw->rect.left;
+                dragOffY_ = y - fw->rect.top;
+            }
+            render();
+            return;
+        }
+
+        // Content click!
+        int lx = x - fw->rect.left;
+        int ly = y - fw->rect.top;
+        switch (fw->kind) {
+            case DeskWinKind::FinderHD:
+            case DeskWinKind::FinderVolume:
+                handleFinderClick(*fw, lx, ly, doubleClick);
+                break;
+            case DeskWinKind::MacPaint:
+                handleMacPaintDown(*fw, lx, ly);
+                break;
+            case DeskWinKind::TeachText:
+                handleTeachTextClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::Calculator:
+                handleCalculatorClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::Puzzle:
+                handlePuzzleClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::NotePad:
+                handleNotePadClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::Stickies:
+                handleStickiesClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::WebBrowser:
+                handleWebBrowserClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::ControlPanel:
+                handleControlPanelClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::AboutMac:
+                handleAboutClick(*fw, lx, ly);
+                break;
+        }
+        render();
+        return;
+    }
+
+    // 4. Desktop icons click
+    bool hitIcon = false;
+    for (size_t i = 0; i < desktopIcons_.size(); ++i) {
+        auto& ic = desktopIcons_[i];
+        MacRect ir = {static_cast<int16_t>(ic.y), static_cast<int16_t>(ic.x - 10),
+                      static_cast<int16_t>(ic.y + 46), static_cast<int16_t>(ic.x + 42)};
+        if (ir.contains(x, y)) {
+            for (auto& other : desktopIcons_) other.selected = false;
+            ic.selected = true;
+            hitIcon = true;
+            if (doubleClick) {
+                if (ic.iconKind == 0) {
+                    openOrFocusWindow(DeskWinKind::FinderHD, "Macintosh HD", {52, 24, 286, 424});
+                } else if (ic.iconKind == 1) {
+                    showToast("Trash is empty.");
+                } else if (ic.iconKind == 2 && ic.volumeIndex >= 0) {
+                    openOrFocusWindow(DeskWinKind::FinderVolume, ic.label, {68, 48, 296, 430}, ic.volumeIndex);
+                }
+            } else {
+                dragIconIdx_ = static_cast<int>(i);
+                dragOffX_ = x - ic.x;
+                dragOffY_ = y - ic.y;
+            }
+            break;
+        }
+    }
+    if (!hitIcon) {
+        for (auto& ic : desktopIcons_) ic.selected = false;
+    }
+    render();
+}
+
+void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
+    mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
+    mouseDown_ = buttonDown;
+
+    if (tb_.isAppRunning()) {
+        tb_.postMouseMove(x, y, buttonDown);
+        return;
+    }
+
+    if (openMenu_ >= 0) {
+        auto menus = getMenus();
+        const auto& m = menus[openMenu_];
+        int maxW = 100;
+        for (const auto& it : m.items) {
+            if (it != "-") maxW = std::max(maxW, BitmapFonts::stringWidth(FONT_CHICAGO, it) + 28);
+        }
+        int yy = 21;
+        hoverMenuItem_ = -1;
+        for (size_t i = 0; i < m.items.size(); ++i) {
+            int ih = (m.items[i] == "-") ? 9 : 16;
+            if (m.items[i] != "-" && x >= m.x && x < m.x + maxW && y >= yy && y < yy + ih) {
+                hoverMenuItem_ = static_cast<int>(i);
+                break;
+            }
+            yy += ih;
+        }
+        return;
+    }
+
+    if (dragWinId_ >= 0 && buttonDown) {
+        if (auto* w = findWindowById(dragWinId_)) {
+            int ww = w->rect.width();
+            int wh = w->rect.height();
+            int nx = std::clamp(x - dragOffX_, -ww + 60, static_cast<int>(SCREEN_WIDTH) - 40);
+            int ny = std::clamp(y - dragOffY_, 39, static_cast<int>(SCREEN_HEIGHT) - 24);
+            w->rect = {static_cast<int16_t>(ny), static_cast<int16_t>(nx),
+                       static_cast<int16_t>(ny + wh), static_cast<int16_t>(nx + ww)};
+        }
+        return;
+    }
+
+    if (dragIconIdx_ >= 0 && buttonDown && dragIconIdx_ < static_cast<int>(desktopIcons_.size())) {
+        desktopIcons_[dragIconIdx_].x = std::clamp(x - dragOffX_, 8, static_cast<int>(SCREEN_WIDTH) - 40);
+        desktopIcons_[dragIconIdx_].y = std::clamp(y - dragOffY_, 26, static_cast<int>(SCREEN_HEIGHT) - 48);
+        return;
+    }
+
+    if (paintDrawing_ && buttonDown) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::MacPaint) {
+            handleMacPaintDrag(*tw, x - tw->rect.left, y - tw->rect.top);
+        }
+    }
+}
+
+void MacDesktop::onMouseUp(int x, int y) {
+    mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
+    mouseDown_ = false;
+
+    if (tb_.isAppRunning()) {
+        tb_.postMouseUp(x, y, 0x0080);
+        return;
+    }
+
+    if (paintDrawing_) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::MacPaint) {
+            handleMacPaintUp(*tw, x - tw->rect.left, y - tw->rect.top);
+        }
+        paintDrawing_ = false;
+    }
+    dragWinId_ = -1;
+    dragIconIdx_ = -1;
+}
+
+void MacDesktop::onMouseWheel(int deltaY) {
+    if (tb_.isAppRunning()) {
+        tb_.webEngine().scrollBy(deltaY * 24);
+        return;
+    }
+    if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser) {
+        tb_.webEngine().scrollBy(deltaY * 24);
+        render();
+    }
+}
+
+void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool cmd) {
+    if (bootPhase_ < 2) {
+        bootPhase_ = 2;
+        render();
+        return;
+    }
+
+    if (tb_.isAppRunning()) {
+        if (cmd && (ascii == 'q' || ascii == 'Q')) {
+            forceQuitApp();
+            return;
+        }
+        uint16_t mods = (shift ? 0x0200 : 0) | (cmd ? 0x0100 : 0);
+        tb_.postKeyDown(ascii, macKeyCode, mods);
+        return;
+    }
+
+    if (cmd && (ascii == 'w' || ascii == 'W')) {
+        if (auto* tw = topWindow()) closeWindow(tw->id);
+        render();
+        return;
+    }
+
+    DeskWindow* tw = topWindow();
+    if (!tw) return;
+
+    if (tw->kind == DeskWinKind::TeachText) {
+        if (ascii == 8 || ascii == 127) { // Backspace
+            if (textCursor_ > 0 && !textDoc_.empty()) {
+                textDoc_.erase(textCursor_ - 1, 1);
+                textCursor_--;
+            }
+        } else if (ascii == '\r' || ascii == '\n') {
+            textDoc_.insert(textCursor_, 1, '\n');
+            textCursor_++;
+        } else if (ascii == 28 && textCursor_ > 0) { // Left arrow
+            textCursor_--;
+        } else if (ascii == 29 && textCursor_ < textDoc_.size()) { // Right arrow
+            textCursor_++;
+        } else if (ascii >= 32 && ascii < 127) {
+            textDoc_.insert(textCursor_, 1, static_cast<char>(ascii));
+            textCursor_++;
+        }
+    } else if (tw->kind == DeskWinKind::NotePad) {
+        auto& pg = notePages_[notePage_];
+        if (ascii == 8 || ascii == 127) {
+            if (!pg.empty()) pg.pop_back();
+        } else if (ascii == '\r' || ascii == '\n') {
+            pg.push_back('\n');
+        } else if (ascii >= 32 && ascii < 127) {
+            pg.push_back(static_cast<char>(ascii));
+        }
+    } else if (tw->kind == DeskWinKind::Stickies) {
+        if (ascii == 8 || ascii == 127) {
+            if (!stickyText_.empty()) stickyText_.pop_back();
+        } else if (ascii == '\r' || ascii == '\n') {
+            stickyText_.push_back('\n');
+        } else if (ascii >= 32 && ascii < 127) {
+            stickyText_.push_back(static_cast<char>(ascii));
+        }
+    } else if (tw->kind == DeskWinKind::WebBrowser) {
+        if (webUrlFocused_) {
+            if (ascii == 8 || ascii == 127) {
+                if (!webUrlInput_.empty()) webUrlInput_.pop_back();
+            } else if (ascii == '\r' || ascii == '\n') {
+                webUrlFocused_ = false;
+                tb_.webEngine().navigate(webUrlInput_);
+            } else if (ascii == 27) {
+                webUrlFocused_ = false;
+                webUrlInput_ = tb_.webEngine().currentUrl();
+            } else if (ascii >= 32 && ascii < 127) {
+                webUrlInput_.push_back(static_cast<char>(ascii));
+            }
+        } else {
+            if (ascii == 30) tb_.webEngine().scrollBy(-40);      // Up
+            else if (ascii == 31 || ascii == ' ') tb_.webEngine().scrollBy(40); // Down / Space
+        }
+    } else if (tw->kind == DeskWinKind::Calculator) {
+        handleCalculatorKey(static_cast<char>(ascii));
+    } else if (tw->kind == DeskWinKind::AboutMac && (ascii == '\r' || ascii == '\n' || ascii == 27)) {
+        closeWindow(tw->id);
+    }
+    render();
+}
+
+void MacDesktop::onKeyUp(uint8_t ascii, uint8_t macKeyCode) {
+    if (tb_.isAppRunning()) {
+        tb_.postKeyUp(ascii, macKeyCode, 0);
+    }
+}
+
+void MacDesktop::handleFinderClick(DeskWindow& w, int lx, int ly, bool dbl) {
+    int width = w.rect.width();
+    int count = (w.kind == DeskWinKind::FinderHD)
+        ? static_cast<int>(hdItems_.size())
+        : (w.volumeIndex >= 0 && w.volumeIndex < static_cast<int>(mountedVolumes_.size())
+           ? static_cast<int>(mountedVolumes_[w.volumeIndex].files.size()) : 0);
+
+    int hit = -1;
+    if (!listView_) {
+        int cols = std::max(1, (width - 24) / 92);
+        for (int i = 0; i < count; ++i) {
+            int col = i % cols;
+            int row = i / cols;
+            int ix = 32 + col * 92;
+            int iy = 30 + row * 64;
+            if (lx >= ix - 20 && lx <= ix + 52 && ly >= iy && ly <= iy + 48) {
+                hit = i;
+                break;
+            }
+        }
+    } else {
+        if (ly >= 24) {
+            int idx = (ly - 24) / 16;
+            if (idx >= 0 && idx < count) hit = idx;
+        }
+    }
+
+    w.selectedItem = hit;
+    if (hit >= 0 && dbl) {
+        if (w.kind == DeskWinKind::FinderHD) {
+            launchHDItem(hdItems_[hit]);
+        } else if (w.volumeIndex >= 0 && w.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
+            launchVolumeFile(mountedVolumes_[w.volumeIndex].files[hit]);
+        }
+    }
+}
+
+void MacDesktop::paintPlot(int x, int y, bool usePat) {
+    if (x < 0 || x >= PAINT_W || y < 0 || y >= PAINT_H) return;
+    if (!usePat) {
+        paintCanvas_[static_cast<size_t>(y * PAINT_W + x)] = 0;
+        return;
+    }
+    if (qd_.colorMode()) {
+        paintCanvas_[static_cast<size_t>(y * PAINT_W + x)] = static_cast<uint8_t>(paintColorIdx_);
+        return;
+    }
+    const Pattern& pat = QuickDraw::pattern(paintPatIdx_);
+    bool bit = (pat[y & 7] & (0x80u >> (x & 7))) != 0;
+    paintCanvas_[static_cast<size_t>(y * PAINT_W + x)] = bit ? 1 : 0;
+}
+
+void MacDesktop::paintLine(int x0, int y0, int x1, int y1, bool thick, bool erase) {
+    int dx = std::abs(x1 - x0), dy = std::abs(y1 - y0);
+    int sx = (x0 < x1) ? 1 : -1, sy = (y0 < y1) ? 1 : -1;
+    int err = dx - dy;
+    while (true) {
+        if (thick || erase) {
+            int r = erase ? 4 : 2;
+            for (int oy = -r; oy <= r; ++oy)
+                for (int ox = -r; ox <= r; ++ox)
+                    paintPlot(x0 + ox, y0 + oy, !erase);
+        } else {
+            paintPlot(x0, y0, true);
+        }
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 <  dx) { err += dx; y0 += sy; }
+    }
+}
+
+void MacDesktop::paintFloodFill(int sx, int sy) {
+    if (sx < 0 || sx >= PAINT_W || sy < 0 || sy >= PAINT_H) return;
+    uint8_t target = paintCanvas_[static_cast<size_t>(sy * PAINT_W + sx)];
+    std::vector<uint8_t> vis(PAINT_W * PAINT_H, 0);
+    std::queue<std::pair<int, int>> q;
+    q.push({sx, sy});
+    vis[static_cast<size_t>(sy * PAINT_W + sx)] = 1;
+    while (!q.empty()) {
+        auto [cx, cy] = q.front(); q.pop();
+        paintPlot(cx, cy, true);
+        const int dirs[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
+        for (auto& d : dirs) {
+            int nx = cx + d[0], ny = cy + d[1];
+            if (nx < 0 || nx >= PAINT_W || ny < 0 || ny >= PAINT_H) continue;
+            size_t idx = static_cast<size_t>(ny * PAINT_W + nx);
+            if (!vis[idx] && paintCanvas_[idx] == target) {
+                vis[idx] = 1;
+                q.push({nx, ny});
+            }
+        }
+    }
+}
+
+void MacDesktop::handleMacPaintDown(const DeskWindow& w, int lx, int ly) {
+    (void)w;
+    // Tool palette click
+    for (int i = 0; i < 10; ++i) {
+        int col = i % 2, row = i / 2;
+        if (lx >= 4 + col * 20 && lx < 24 + col * 20 && ly >= 6 + row * 22 && ly < 26 + row * 22) {
+            paintTool_ = static_cast<PaintTool>(i);
+            return;
+        }
+    }
+    // Undo / Clear buttons
+    if (lx >= 4 && lx <= 44 && ly >= 122 && ly <= 140) { paintCanvas_ = paintUndo_; return; }
+    if (lx >= 4 && lx <= 44 && ly >= 144 && ly <= 162) { paintUndo_ = paintCanvas_; std::fill(paintCanvas_.begin(), paintCanvas_.end(), 0); return; }
+
+    // Pattern / Color strip click
+    if (ly >= 187 && ly <= 207) {
+        static const int kPaintColors[12] = {1, 8, 7, 6, 5, 3, 10, 2, 9, 4, 13, 0};
+        for (int i = 0; i < 12; ++i) {
+            if (lx >= 48 + i * 24 && lx <= 70 + i * 24) {
+                if (qd_.colorMode()) paintColorIdx_ = kPaintColors[i];
+                else paintPatIdx_ = i;
+                return;
+            }
+        }
+    }
+
+    // Canvas click
+    int cx = lx - 48, cy = ly - 4;
+    if (cx >= 0 && cx < PAINT_W && cy >= 0 && cy < PAINT_H) {
+        paintUndo_ = paintCanvas_;
+        paintDrawing_ = true;
+        paintStartX_ = paintLastX_ = cx;
+        paintStartY_ = paintLastY_ = cy;
+        if (paintTool_ == PaintTool::Bucket) {
+            paintFloodFill(cx, cy);
+            paintDrawing_ = false;
+        } else if (paintTool_ == PaintTool::Pencil) {
+            paintPlot(cx, cy, true);
+        } else if (paintTool_ == PaintTool::Brush) {
+            paintLine(cx, cy, cx, cy, true, false);
+        } else if (paintTool_ == PaintTool::Eraser) {
+            paintLine(cx, cy, cx, cy, false, true);
+        } else if (paintTool_ == PaintTool::Spray) {
+            for (int k = 0; k < 18; ++k) {
+                int ox = (static_cast<int>(frameCount_ * 37 + k * 73) % 13) - 6;
+                int oy = (static_cast<int>(frameCount_ * 53 + k * 41) % 13) - 6;
+                if (ox * ox + oy * oy <= 36) paintPlot(cx + ox, cy + oy, true);
+            }
+        }
+    }
+}
+
+void MacDesktop::handleMacPaintDrag(const DeskWindow& w, int lx, int ly) {
+    (void)w;
+    int cx = std::clamp(lx - 48, 0, PAINT_W - 1);
+    int cy = std::clamp(ly - 4, 0, PAINT_H - 1);
+    if (paintTool_ == PaintTool::Pencil) {
+        paintLine(paintLastX_, paintLastY_, cx, cy, false, false);
+    } else if (paintTool_ == PaintTool::Brush) {
+        paintLine(paintLastX_, paintLastY_, cx, cy, true, false);
+    } else if (paintTool_ == PaintTool::Eraser) {
+        paintLine(paintLastX_, paintLastY_, cx, cy, false, true);
+    } else if (paintTool_ == PaintTool::Spray) {
+        for (int k = 0; k < 14; ++k) {
+            int ox = (static_cast<int>(frameCount_ * 29 + cx * 7 + k * 59) % 15) - 7;
+            int oy = (static_cast<int>(frameCount_ * 43 + cy * 11 + k * 31) % 15) - 7;
+            if (ox * ox + oy * oy <= 49) paintPlot(cx + ox, cy + oy, true);
+        }
+    }
+    paintLastX_ = cx;
+    paintLastY_ = cy;
+}
+
+void MacDesktop::handleMacPaintUp(const DeskWindow& w, int lx, int ly) {
+    (void)w;
+    int cx = std::clamp(lx - 48, 0, PAINT_W - 1);
+    int cy = std::clamp(ly - 4, 0, PAINT_H - 1);
+    int x0 = std::min(paintStartX_, cx), x1 = std::max(paintStartX_, cx);
+    int y0 = std::min(paintStartY_, cy), y1 = std::max(paintStartY_, cy);
+
+    if (paintTool_ == PaintTool::Line) {
+        paintLine(paintStartX_, paintStartY_, cx, cy, false, false);
+    } else if (paintTool_ == PaintTool::Rect) {
+        paintLine(x0, y0, x1, y0); paintLine(x0, y1, x1, y1);
+        paintLine(x0, y0, x0, y1); paintLine(x1, y0, x1, y1);
+    } else if (paintTool_ == PaintTool::FillRect) {
+        for (int y = y0; y <= y1; ++y)
+            for (int x = x0; x <= x1; ++x) paintPlot(x, y, true);
+    } else if (paintTool_ == PaintTool::Oval || paintTool_ == PaintTool::FillOval) {
+        double rx = (x1 - x0) * 0.5, ry = (y1 - y0) * 0.5;
+        double mx = x0 + rx, my = y0 + ry;
+        if (rx > 0.5 && ry > 0.5) {
+            for (int y = y0; y <= y1; ++y) {
+                for (int x = x0; x <= x1; ++x) {
+                    double dx = (x - mx) / rx, dy = (y - my) / ry;
+                    double d = dx * dx + dy * dy;
+                    if (paintTool_ == PaintTool::FillOval) {
+                        if (d <= 1.0) paintPlot(x, y, true);
+                    } else {
+                        if (d <= 1.0 && d >= 0.78) paintPlot(x, y, true);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void MacDesktop::handleTeachTextClick(const DeskWindow& w, int lx, int ly) {
+    (void)w;
+    if (ly < 19) {
+        const int16_t fids[3] = {FONT_CHICAGO, FONT_GENEVA, FONT_MONACO};
+        for (int i = 0; i < 3; ++i) {
+            if (lx >= 6 + i * 62 && lx <= 64 + i * 62) { textFont_ = fids[i]; return; }
+        }
+    } else {
+        textCursor_ = textDoc_.size();
+    }
+}
+
+void MacDesktop::handleCalculatorKey(char ch) {
+    auto formatNum = [](double v) -> std::string {
+        char buf[32];
+        if (std::fabs(v - std::round(v)) < 1e-9 && std::fabs(v) < 1e12) {
+            std::snprintf(buf, sizeof(buf), "%.0f", v);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.6g", v);
+        }
+        return buf;
+    };
+
+    if (ch == 'c' || ch == 'C' || ch == 27) {
+        calcDisplay_ = "0"; calcAcc_ = 0.0; calcOp_ = 0; calcClearOnNext_ = true;
+        return;
+    }
+    if (ch >= '0' && ch <= '9') {
+        if (calcClearOnNext_ || calcDisplay_ == "0") { calcDisplay_.assign(1, ch); calcClearOnNext_ = false; }
+        else if (calcDisplay_.size() < 12) calcDisplay_.push_back(ch);
+        return;
+    }
+    if (ch == '.') {
+        if (calcClearOnNext_) { calcDisplay_ = "0."; calcClearOnNext_ = false; }
+        else if (calcDisplay_.find('.') == std::string::npos) calcDisplay_.push_back('.');
+        return;
+    }
+    if (ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '=' || ch == '\r' || ch == '\n') {
+        double cur = 0.0;
+        try { cur = std::stod(calcDisplay_); } catch (...) {}
+        if (calcOp_ && !calcClearOnNext_) {
+            if (calcOp_ == '+') calcAcc_ += cur;
+            else if (calcOp_ == '-') calcAcc_ -= cur;
+            else if (calcOp_ == '*') calcAcc_ *= cur;
+            else if (calcOp_ == '/') calcAcc_ = (cur != 0.0) ? (calcAcc_ / cur) : 0.0;
+            calcDisplay_ = formatNum(calcAcc_);
+        } else {
+            calcAcc_ = cur;
+        }
+        calcOp_ = (ch == '=' || ch == '\r' || ch == '\n') ? 0 : ch;
+        calcClearOnNext_ = true;
+    }
+}
+
+void MacDesktop::handleCalculatorClick(const DeskWindow& w, int lx, int ly) {
+    (void)w;
+    static const char keys[5][4] = {
+        {'C', 'C', '=', '*'},
+        {'7', '8', '9', '/'},
+        {'4', '5', '6', '-'},
+        {'1', '2', '3', '+'},
+        {'0', '0', '.', '='}
+    };
+    for (int r = 0; r < 5; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            if (r == 4 && c == 1) continue;
+            int bx = 10 + c * 28, by = 38 + r * 26;
+            int bw = (r == 4 && c == 0) ? 50 : 22;
+            if (lx >= bx && lx <= bx + bw && ly >= by && ly <= by + 20) {
+                handleCalculatorKey(keys[r][c]);
+                return;
+            }
+        }
+    }
+}
+
+void MacDesktop::shufflePuzzle() {
+    for (int i = 0; i < 15; ++i) puzzleTiles_[i] = i + 1;
+    puzzleTiles_[15] = 0;
+    // Perform 60 valid random slides from solved state so it's ALWAYS solvable!
+    int blank = 15;
+    uint32_t rng = 0x5A3C19F3u ^ frameCount_;
+    for (int step = 0; step < 60; ++step) {
+        int r = blank / 4, c = blank % 4;
+        int cand[4], n = 0;
+        if (r > 0) cand[n++] = blank - 4;
+        if (r < 3) cand[n++] = blank + 4;
+        if (c > 0) cand[n++] = blank - 1;
+        if (c < 3) cand[n++] = blank + 1;
+        rng = rng * 1664525u + 1013904223u;
+        int pick = cand[(rng >> 16) % n];
+        std::swap(puzzleTiles_[blank], puzzleTiles_[pick]);
+        blank = pick;
+    }
+    puzzleMoves_ = 0;
+    puzzleSolved_ = false;
+}
+
+void MacDesktop::handlePuzzleClick(const DeskWindow& w, int lx, int ly) {
+    (void)w;
+    if (lx >= 84 && lx <= 136 && ly >= 136 && ly <= 154) {
+        shufflePuzzle();
+        return;
+    }
+    if (lx >= 14 && lx < 134 && ly >= 10 && ly < 130) {
+        int c = (lx - 14) / 30;
+        int r = (ly - 10) / 30;
+        int idx = r * 4 + c;
+        int blank = -1;
+        for (int i = 0; i < 16; ++i) if (puzzleTiles_[i] == 0) blank = i;
+        int br = blank / 4, bc = blank % 4;
+        if (std::abs(r - br) + std::abs(c - bc) == 1) {
+            std::swap(puzzleTiles_[idx], puzzleTiles_[blank]);
+            puzzleMoves_++;
+            puzzleSolved_ = true;
+            for (int i = 0; i < 15; ++i) if (puzzleTiles_[i] != i + 1) puzzleSolved_ = false;
+            if (puzzleSolved_ && onBeep) onBeep();
+        }
+    }
+}
+
+void MacDesktop::handleNotePadClick(const DeskWindow& w, int lx, int ly) {
+    int fy = w.rect.height() - 20;
+    if (lx <= 24 && ly >= fy - 24 && ly <= fy) {
+        // Upper-left of diagonal turns back, lower-right turns forward!
+        if (lx + (ly - (fy - 22)) < 22) notePage_ = (notePage_ + 7) % 8;
+        else notePage_ = (notePage_ + 1) % 8;
+    }
+}
+
+void MacDesktop::handleStickiesClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    if (lx >= width - 48 && lx <= width - 6 && ly >= height - 16 && ly <= height - 4) {
+        stickyColor_ = (stickyColor_ + 1) % 4;
+    }
+}
+
+void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly) {
+    int vw = w.rect.width() - 16;
+    int vh = w.rect.height() - 16;
+    auto& web = tb_.webEngine();
+
+    // Row 1 buttons
+    if (ly >= 2 && ly <= 20) {
+        webUrlFocused_ = false;
+        if (lx >= 4 && lx <= 24) { web.goBack(); webUrlInput_ = web.currentUrl(); }
+        else if (lx >= 26 && lx <= 46) { web.goForward(); webUrlInput_ = web.currentUrl(); }
+        else if (lx >= 50 && lx <= 86) { web.goHome(); webUrlInput_ = web.currentUrl(); }
+        else if (lx >= 90 && lx <= 146) { web.navigate("https://www.macintoshrepository.org/"); webUrlInput_ = web.currentUrl(); }
+        else if (lx >= 150 && lx <= 198) { web.navigate("about:jstest"); webUrlInput_ = web.currentUrl(); }
+        else if (lx >= 202 && lx <= 250) { web.setJsEnabled(!web.jsEnabled()); web.reload(); }
+        else if (lx >= vw - 56 && lx <= vw - 30) { web.scrollBy(-64); }
+        else if (lx >= vw - 28 && lx <= vw - 4)  { web.scrollBy(64); }
+        return;
+    }
+
+    // Row 2 URL box / Go button
+    if (ly >= 22 && ly <= 39) {
+        if (lx >= vw - 32 && lx <= vw - 4) {
+            webUrlFocused_ = false;
+            web.navigate(webUrlInput_);
+        } else {
+            webUrlFocused_ = true;
+        }
+        return;
+    }
+
+    // Viewport click -> litehtml anchor hit test!
+    webUrlFocused_ = false;
+    MacRect vp = {43, 2, static_cast<int16_t>(vh - 16), static_cast<int16_t>(vw - 2)};
+    if (vp.contains(lx, ly)) {
+        if (web.handleClick(lx - vp.left, ly - vp.top, vp)) {
+            webUrlInput_ = web.currentUrl();
+        }
+    }
+}
+
+bool MacDesktop::handleControlStripClick(int x, int y) {
+    int stripH = 22;
+    int top = SCREEN_HEIGHT - stripH - 4;
+    int stripW = controlStripExpanded_ ? 262 : 24;
+    if (x < 0 || x >= stripW || y < top || y >= top + stripH) return false;
+
+    // Right collapse/expand tab
+    if (x >= stripW - 18) {
+        controlStripExpanded_ = !controlStripExpanded_;
+        return true;
+    }
+    if (!controlStripExpanded_) return true;
+
+    int idx = (x - 4) / 48;
+    if (idx == 0) {
+        qd_.setColorMode(!qd_.colorMode());
+        showToast(qd_.colorMode() ? "Switched to Mac OS 7.5.5 Color mode." : "Switched to 1-bit Monochrome mode.");
+    } else if (idx == 1) {
+        deskPatternIdx_ = (deskPatternIdx_ + 1) % 16;
+        mem_.writeBytes(lm::DeskPattern, QuickDraw::pattern(deskPatternIdx_).data(), 8);
+    } else if (idx == 2) {
+        openOrFocusWindow(DeskWinKind::Stickies, "Stickies", {96, 270, 244, 466});
+    } else if (idx == 3) {
+        webUrlInput_ = tb_.webEngine().currentUrl();
+        openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", {42, 18, 316, 486});
+    } else if (idx == 4) {
+        openOrFocusWindow(DeskWinKind::AboutMac, "About This Macintosh", {78, 100, 246, 412});
+    }
+    return true;
+}
+
+void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
+    (void)w;
+    for (int i = 0; i < 16; ++i) {
+        int col = i % 8, row = i / 8;
+        if (lx >= 14 + col * 32 && lx <= 40 + col * 32 && ly >= 28 + row * 28 && ly <= 50 + row * 28) {
+            deskPatternIdx_ = i;
+            mem_.writeBytes(lm::DeskPattern, QuickDraw::pattern(i).data(), 8);
+            return;
+        }
+    }
+    // Color Macintosh (Mac II) toggle checkbox at (14, 96)
+    if (lx >= 14 && lx <= 240 && ly >= 92 && ly <= 114) {
+        qd_.setColorMode(!qd_.colorMode());
+        return;
+    }
+}
+
+void MacDesktop::handleAboutClick(const DeskWindow& w, int lx, int ly) {
+    if (lx >= 116 && lx <= 194 && ly >= 136 && ly <= 156) {
+        closeWindow(w.id);
+    }
+}
+
+} // namespace mac

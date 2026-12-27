@@ -1,0 +1,1821 @@
+#include "toolbox.h"
+#include <algorithm>
+#include <cstdio>
+#include <ctime>
+
+namespace mac {
+
+Toolbox::Toolbox(Memory& mem, M68kCPU& cpu, QuickDraw& qd)
+    : mem_(mem), cpu_(cpu), qd_(qd), web_(qd) {
+    cpu_.setTrapHandler([this](uint16_t op, M68kCPU&) {
+        handleTrap(op);
+    });
+    reset();
+}
+
+void Toolbox::reset() {
+    appRunning_ = false;
+    appName_.clear();
+    appResources_.clear();
+    windows_.clear();
+    menus_.clear();
+    controls_.clear();
+    loadedSegments_.clear();
+    events_.clear();
+    trapLog_.clear();
+    qdGlobalsPtr_ = 0;
+    currentPort_ = 0;
+    screenPort_ = 0;
+    hilitedMenuID_ = 0;
+    openMenuIdx_ = -1;
+    ticks_ = 0;
+    beepPending_ = false;
+}
+
+void Toolbox::stopApplication() {
+    appRunning_ = false;
+    cpu_.halted = true;
+    windows_.clear();
+    menus_.clear();
+    controls_.clear();
+    loadedSegments_.clear();
+    events_.clear();
+    appName_.clear();
+}
+
+const char* Toolbox::trapName(uint16_t op) {
+    switch (op) {
+        // OS Traps
+        case 0xA01C: return "_FreeMem";
+        case 0xA11D: return "_MaxMem";
+        case 0xA11E: case 0xA31E: case 0xA51E: case 0xA71E: return "_NewPtr";
+        case 0xA01F: return "_DisposPtr";
+        case 0xA021: return "_GetPtrSize";
+        case 0xA122: case 0xA322: case 0xA522: case 0xA722: return "_NewHandle";
+        case 0xA023: return "_DisposHandle";
+        case 0xA024: return "_SetHandleSize";
+        case 0xA025: return "_GetHandleSize";
+        case 0xA029: return "_HLock";
+        case 0xA02A: return "_HUnlock";
+        case 0xA02E: case 0xA22E: return "_BlockMove";
+        case 0xA02F: return "_PostEvent";
+        case 0xA032: return "_FlushEvents";
+        case 0xA03B: return "_Delay";
+        case 0xA063: return "_MaxApplZone";
+        case 0xA069: return "_HGetState";
+        case 0xA06A: return "_HSetState";
+        case 0xA1AD: return "_Gestalt";
+        case 0xA090: return "_SysEnvirons";
+        // QuickDraw
+        case 0xA850: return "_InitCursor";
+        case 0xA851: return "_SetCursor";
+        case 0xA852: return "_HideCursor";
+        case 0xA853: return "_ShowCursor";
+        case 0xA856: return "_ObscureCursor";
+        case 0xA861: return "_Random";
+        case 0xA862: return "_ForeColor";
+        case 0xA863: return "_BackColor";
+        case 0xAA14: return "_RGBForeColor";
+        case 0xAA15: return "_RGBBackColor";
+        case 0xA86E: return "_InitGraf";
+        case 0xA86F: return "_OpenPort";
+        case 0xA86D: return "_InitPort";
+        case 0xA87D: return "_ClosePort";
+        case 0xA873: return "_SetPort";
+        case 0xA874: return "_GetPort";
+        case 0xA875: return "_SetPortBits";
+        case 0xA876: return "_PortSize";
+        case 0xA877: return "_MovePortTo";
+        case 0xA878: return "_SetOrigin";
+        case 0xA879: return "_SetClip";
+        case 0xA87A: return "_GetClip";
+        case 0xA87B: return "_ClipRect";
+        case 0xA87C: return "_BackPat";
+        case 0xA883: return "_DrawChar";
+        case 0xA884: return "_DrawString";
+        case 0xA885: return "_DrawText";
+        case 0xA886: return "_TextWidth";
+        case 0xA887: return "_TextFont";
+        case 0xA888: return "_TextFace";
+        case 0xA889: return "_TextMode";
+        case 0xA88A: return "_TextSize";
+        case 0xA88B: return "_GetFontInfo";
+        case 0xA88C: return "_StringWidth";
+        case 0xA88D: return "_CharWidth";
+        case 0xA891: return "_LineTo";
+        case 0xA892: return "_Line";
+        case 0xA893: return "_MoveTo";
+        case 0xA894: return "_Move";
+        case 0xA896: return "_HidePen";
+        case 0xA897: return "_ShowPen";
+        case 0xA898: return "_GetPenState";
+        case 0xA899: return "_SetPenState";
+        case 0xA89A: return "_GetPen";
+        case 0xA89B: return "_PenSize";
+        case 0xA89C: return "_PenMode";
+        case 0xA89D: return "_PenPat";
+        case 0xA89E: return "_PenNormal";
+        case 0xA8A1: return "_FrameRect";
+        case 0xA8A2: return "_PaintRect";
+        case 0xA8A3: return "_EraseRect";
+        case 0xA8A4: return "_InvertRect";
+        case 0xA8A5: return "_FillRect";
+        case 0xA8A7: return "_SetRect";
+        case 0xA8A8: return "_OffsetRect";
+        case 0xA8A9: return "_InsetRect";
+        case 0xA8AA: return "_SectRect";
+        case 0xA8AB: return "_UnionRect";
+        case 0xA8AD: return "_PtInRect";
+        case 0xA8AE: return "_EmptyRect";
+        case 0xA8A6: return "_EqualRect";
+        case 0xA8B0: return "_FrameRoundRect";
+        case 0xA8B1: return "_PaintRoundRect";
+        case 0xA8B2: return "_EraseRoundRect";
+        case 0xA8B3: return "_InvertRoundRect";
+        case 0xA8B4: return "_FillRoundRect";
+        case 0xA8B7: return "_FrameOval";
+        case 0xA8B8: return "_PaintOval";
+        case 0xA8B9: return "_EraseOval";
+        case 0xA8BA: return "_InvertOval";
+        case 0xA8BB: return "_FillOval";
+        case 0xA8D8: return "_NewRgn";
+        case 0xA8D9: return "_DisposRgn";
+        case 0xA8DD: return "_SetEmptyRgn";
+        case 0xA8DE: return "_SetRectRgn";
+        case 0xA8DF: return "_RectRgn";
+        case 0xA8DC: return "_CopyRgn";
+        case 0xA8E0: return "_OffsetRgn";
+        case 0xA8E1: return "_InsetRgn";
+        case 0xA8E4: return "_SectRgn";
+        case 0xA8E5: return "_UnionRgn";
+        case 0xA8E6: return "_DiffRgn";
+        case 0xA8E8: return "_PtInRgn";
+        case 0xA8EC: return "_CopyBits";
+        case 0xA8EF: return "_ScrollRect";
+        case 0xA8F0: return "_WebNavigate";
+        case 0xA8F1: return "_WebRender";
+        case 0xA8F2: return "_WebClick";
+        case 0xA8F3: return "_WebScroll";
+        case 0xA8F4: return "_WebGetURL";
+        case 0xA8F5: return "_WebToggleJS";
+        case 0xA8F6: return "_WebGetStatus";
+        case 0xA870: return "_LocalToGlobal";
+        case 0xA871: return "_GlobalToLocal";
+        // Fonts
+        case 0xA8FE: return "_InitFonts";
+        // Windows
+        case 0xA912: return "_InitWindows";
+        case 0xA913: return "_NewWindow";
+        case 0xA9BD: return "_GetNewWindow";
+        case 0xA914: return "_DisposWindow";
+        case 0xA92D: return "_CloseWindow";
+        case 0xA915: return "_ShowWindow";
+        case 0xA916: return "_HideWindow";
+        case 0xA91A: return "_SetWTitle";
+        case 0xA919: return "_GetWTitle";
+        case 0xA91F: return "_SelectWindow";
+        case 0xA920: return "_BringToFront";
+        case 0xA924: return "_FrontWindow";
+        case 0xA925: return "_DragWindow";
+        case 0xA91B: return "_MoveWindow";
+        case 0xA91D: return "_SizeWindow";
+        case 0xA92B: return "_GrowWindow";
+        case 0xA92C: return "_FindWindow";
+        case 0xA922: return "_BeginUpdate";
+        case 0xA923: return "_EndUpdate";
+        case 0xA928: return "_InvalRect";
+        case 0xA92A: return "_ValidRect";
+        case 0xA904: return "_DrawGrowIcon";
+        case 0xA91C: return "_HiliteWindow";
+        case 0xA91E: return "_TrackGoAway";
+        case 0xA910: return "_GetWMgrPort";
+        // Menus
+        case 0xA930: return "_InitMenus";
+        case 0xA931: return "_NewMenu";
+        case 0xA9BF: return "_GetMenu";
+        case 0xA932: return "_DisposMenu";
+        case 0xA933: return "_AppendMenu";
+        case 0xA934: return "_ClearMenuBar";
+        case 0xA935: return "_InsertMenu";
+        case 0xA936: return "_DeleteMenu";
+        case 0xA937: return "_DrawMenuBar";
+        case 0xA938: return "_HiliteMenu";
+        case 0xA939: return "_EnableItem";
+        case 0xA93A: return "_DisableItem";
+        case 0xA93D: return "_MenuSelect";
+        case 0xA93E: return "_MenuKey";
+        case 0xA945: return "_CheckItem";
+        case 0xA949: return "_GetMHandle";
+        case 0xA94D: return "_AddResMenu";
+        case 0xA950: return "_CountMItems";
+        // Events
+        case 0xA970: return "_GetNextEvent";
+        case 0xA971: return "_EventAvail";
+        case 0xA972: return "_GetMouse";
+        case 0xA973: return "_StillDown";
+        case 0xA974: return "_Button";
+        case 0xA975: return "_TickCount";
+        case 0xA976: return "_GetKeys";
+        case 0xA977: return "_WaitMouseUp";
+        case 0xA860: return "_WaitNextEvent";
+        case 0xA9B3: return "_SystemClick";
+        case 0xA9B4: return "_SystemTask";
+        case 0xA9B2: return "_SystemEvent";
+        // Controls & Dialogs
+        case 0xA954: return "_NewControl";
+        case 0xA955: return "_DisposControl";
+        case 0xA969: return "_DrawControls";
+        case 0xA96C: return "_FindControl";
+        case 0xA968: return "_TrackControl";
+        case 0xA963: return "_SetCtlValue";
+        case 0xA960: return "_GetCtlValue";
+        case 0xA97B: return "_InitDialogs";
+        case 0xA97D: return "_NewDialog";
+        case 0xA97C: return "_GetNewDialog";
+        case 0xA983: return "_DisposDialog";
+        case 0xA982: return "_CloseDialog";
+        case 0xA991: return "_ModalDialog";
+        case 0xA985: return "_Alert";
+        case 0xA986: return "_StopAlert";
+        case 0xA987: return "_NoteAlert";
+        case 0xA988: return "_CautionAlert";
+        case 0xA98B: return "_ParamText";
+        // TextEdit
+        case 0xA9CC: return "_TEInit";
+        // Resources & Segment Loader
+        case 0xA994: return "_CurResFile";
+        case 0xA998: return "_UseResFile";
+        case 0xA9A0: return "_GetResource";
+        case 0xA81F: return "_Get1Resource";
+        case 0xA9A1: return "_GetNamedResource";
+        case 0xA9A2: return "_LoadResource";
+        case 0xA9A3: return "_ReleaseResource";
+        case 0xA99C: return "_CountResources";
+        case 0xA99D: return "_GetIndResource";
+        case 0xA9AF: return "_ResError";
+        case 0xA9F0: return "_LoadSeg";
+        case 0xA9F1: return "_UnloadSeg";
+        case 0xA9F4: return "_ExitToShell";
+        // Utilities / Sound / Packs
+        case 0xA9C8: return "_SysBeep";
+        case 0xA9E1: return "_HandToHand";
+        case 0xA9E3: return "_PtrToHand";
+        case 0xA9E7: return "_MoreMasters";
+        case 0xA9EE: return "_Pack7 (NumToString)";
+        case 0xA94A: return "_PlotIcon";
+        default:     return "_UnknownTrap";
+    }
+}
+
+void Toolbox::initGrafPortStruct(uint32_t portPtr, const MacRect& bounds, const MacRect& portRect) {
+    mem_.zeroBytes(portPtr, 108);
+    // portBits at +2: baseAddr(4), rowBytes(2), bounds(8)
+    mem_.write32(portPtr + 2, SCREEN_BASE);
+    mem_.write16(portPtr + 6, SCREEN_ROW_BYTES);
+    mem_.writeRect(portPtr + 8, bounds);
+    // portRect at +16
+    mem_.writeRect(portPtr + 16, portRect);
+    // visRgn (+24) and clipRgn (+28)
+    uint32_t visRgn  = createRectRegion(portRect);
+    uint32_t clipRgn = createRectRegion({-32000, -32000, 32000, 32000});
+    mem_.write32(portPtr + 24, visRgn);
+    mem_.write32(portPtr + 28, clipRgn);
+    // bkPat (+32) = white, fillPat (+40) = black
+    mem_.writeBytes(portPtr + 32, QuickDraw::PAT_WHITE.data(), 8);
+    mem_.writeBytes(portPtr + 40, QuickDraw::PAT_BLACK.data(), 8);
+    // pnSize (+52) = (1,1), pnMode (+56) = patCopy(8), pnPat (+58) = black
+    mem_.write16(portPtr + 52, 1);
+    mem_.write16(portPtr + 54, 1);
+    mem_.write16(portPtr + 56, patCopy);
+    mem_.writeBytes(portPtr + 58, QuickDraw::PAT_BLACK.data(), 8);
+    // txFont (+68) = Chicago, txMode (+72) = srcOr, txSize (+74) = 12
+    mem_.write16(portPtr + 68, FONT_CHICAGO);
+    mem_.write16(portPtr + 72, srcOr);
+    mem_.write16(portPtr + 74, 12);
+}
+
+void Toolbox::syncQuickDrawFromPort(uint32_t portPtr) {
+    if (!portPtr) return;
+    MacRect bounds   = mem_.readRect(portPtr + 8);
+    MacRect portRect = mem_.readRect(portPtr + 16);
+    // Origin: portBits.bounds maps screen (0,0) to local (bounds.left, bounds.top),
+    // so local (x,y) maps to global (x - bounds.left, y - bounds.top)!
+    qd_.setOrigin(static_cast<int16_t>(-bounds.left), static_cast<int16_t>(-bounds.top));
+
+    // Compute effective clip rect in global coordinates (intersect portRect, visRgn, clipRgn, screen)
+    MacRect gPort = {
+        static_cast<int16_t>(portRect.top - bounds.top),
+        static_cast<int16_t>(portRect.left - bounds.left),
+        static_cast<int16_t>(portRect.bottom - bounds.top),
+        static_cast<int16_t>(portRect.right - bounds.left)
+    };
+    MacRect clip = {
+        std::max<int16_t>(0, gPort.top),
+        std::max<int16_t>(0, gPort.left),
+        std::min<int16_t>(SCREEN_HEIGHT, gPort.bottom),
+        std::min<int16_t>(SCREEN_WIDTH, gPort.right)
+    };
+    uint32_t clipRgnH = mem_.read32(portPtr + 28);
+    if (clipRgnH) {
+        MacRect cr = regionToRect(clipRgnH);
+        MacRect gcr = {
+            static_cast<int16_t>(cr.top - bounds.top),
+            static_cast<int16_t>(cr.left - bounds.left),
+            static_cast<int16_t>(cr.bottom - bounds.top),
+            static_cast<int16_t>(cr.right - bounds.left)
+        };
+        clip.top    = std::max(clip.top, gcr.top);
+        clip.left   = std::max(clip.left, gcr.left);
+        clip.bottom = std::min(clip.bottom, gcr.bottom);
+        clip.right  = std::min(clip.right, gcr.right);
+    }
+    qd_.setClipRect(clip);
+
+    GrafState& s = qd_.state();
+    mem_.readBytes(portPtr + 32, s.backPat.data(), 8);
+    s.penLoc = mem_.readPoint(portPtr + 48);
+    s.penH = static_cast<int16_t>(mem_.read16(portPtr + 52));
+    s.penW = static_cast<int16_t>(mem_.read16(portPtr + 54));
+    if (s.penW <= 0) s.penW = 1;
+    if (s.penH <= 0) s.penH = 1;
+    s.penMode = static_cast<int16_t>(mem_.read16(portPtr + 56));
+    mem_.readBytes(portPtr + 58, s.penPat.data(), 8);
+    s.pnVis  = static_cast<int16_t>(mem_.read16(portPtr + 66));
+    s.txFont = static_cast<int16_t>(mem_.read16(portPtr + 68));
+    s.txFace = mem_.read8(portPtr + 70);
+    s.txMode = static_cast<int16_t>(mem_.read16(portPtr + 72));
+    s.txSize = static_cast<int16_t>(mem_.read16(portPtr + 74));
+}
+
+void Toolbox::syncPortFromQuickDraw(uint32_t portPtr) {
+    if (!portPtr) return;
+    const GrafState& s = qd_.state();
+    mem_.writeBytes(portPtr + 32, s.backPat.data(), 8);
+    mem_.writePoint(portPtr + 48, s.penLoc);
+    mem_.write16(portPtr + 52, static_cast<uint16_t>(s.penH));
+    mem_.write16(portPtr + 54, static_cast<uint16_t>(s.penW));
+    mem_.write16(portPtr + 56, static_cast<uint16_t>(s.penMode));
+    mem_.writeBytes(portPtr + 58, s.penPat.data(), 8);
+    mem_.write16(portPtr + 66, static_cast<uint16_t>(s.pnVis));
+    mem_.write16(portPtr + 68, static_cast<uint16_t>(s.txFont));
+    mem_.write8(portPtr + 70, s.txFace);
+    mem_.write16(portPtr + 72, static_cast<uint16_t>(s.txMode));
+    mem_.write16(portPtr + 74, static_cast<uint16_t>(s.txSize));
+}
+
+uint32_t Toolbox::createRectRegion(const MacRect& r) {
+    uint32_t h = mem_.newHandle(10, true);
+    if (h) setRegionRect(h, r);
+    return h;
+}
+
+void Toolbox::setRegionRect(uint32_t rgnHandle, const MacRect& r) {
+    uint32_t p = mem_.derefHandle(rgnHandle);
+    if (!p) return;
+    mem_.write16(p + 0, 10); // rgnSize = 10 (rectangular region)
+    mem_.writeRect(p + 2, r);
+}
+
+MacRect Toolbox::regionToRect(uint32_t rgnHandle) const {
+    uint32_t p = mem_.derefHandle(rgnHandle);
+    if (!p) return {0, 0, SCREEN_HEIGHT, SCREEN_WIDTH};
+    return mem_.readRect(p + 2);
+}
+
+HLEWindow* Toolbox::findWindowByPtr(uint32_t ptr) {
+    ptr &= 0x00FFFFFFu;
+    for (auto& w : windows_) {
+        if (w.ptr == ptr) return &w;
+    }
+    return nullptr;
+}
+
+HLEWindow* Toolbox::frontWindow() {
+    for (auto it = windows_.rbegin(); it != windows_.rend(); ++it) {
+        if (it->visible) return &(*it);
+    }
+    return nullptr;
+}
+
+uint32_t Toolbox::loadCodeSegment(int16_t segID) {
+    auto it = loadedSegments_.find(segID);
+    if (it != loadedSegments_.end()) return it->second;
+
+    const ResourceEntry* res = appResources_.find(fourCC("CODE"), segID);
+    if (!res || res->data.size() < 4) return 0;
+
+    // Standard Classic Mac CODE segment has a 4-byte header (offset to first JT entry, num entries)
+    uint32_t codeLen = static_cast<uint32_t>(res->data.size() - 4);
+    uint32_t codeAddr = mem_.newPtr(codeLen + 16, true);
+    if (!codeAddr) return 0;
+    mem_.writeBytes(codeAddr, res->data.data() + 4, codeLen);
+    loadedSegments_[segID] = codeAddr;
+
+    // Patch jump table entries referencing this segID
+    if (jtAddr_ && jtSize_ >= 8) {
+        for (uint32_t off = 0; off + 8 <= jtSize_; off += 8) {
+            uint32_t eAddr = jtAddr_ + off;
+            uint16_t pushOp = mem_.read16(eAddr + 2);
+            uint16_t eSeg   = mem_.read16(eAddr + 4);
+            uint16_t trapOp = mem_.read16(eAddr + 6);
+            if (pushOp == 0x3F3C && trapOp == 0xA9F0 && static_cast<int16_t>(eSeg) == segID) {
+                uint16_t entryOffset = mem_.read16(eAddr + 0);
+                uint32_t target = codeAddr + entryOffset;
+                // Patch to: MOVE.W #segID, ... or JMP target.L (0x4EF9 target)
+                mem_.write16(eAddr + 0, static_cast<uint16_t>(segID));
+                mem_.write16(eAddr + 2, 0x4EF9); // JMP xxx.L
+                mem_.write32(eAddr + 4, target);
+            }
+        }
+    }
+    return codeAddr;
+}
+
+bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& rsrc, std::string& errorMsg) {
+    const ResourceEntry* code0 = rsrc.find(fourCC("CODE"), 0);
+    if (!code0 || code0->data.size() < 16) {
+        errorMsg = "Application has no valid CODE 0 resource.";
+        return false;
+    }
+
+    stopApplication();
+    mem_.resetAppHeap();
+    cpu_.reset();
+    appResources_ = rsrc;
+    appName_ = appName;
+    mem_.writePString(lm::CurApName, appName, 31);
+
+    auto rd32 = [&](size_t o) -> uint32_t {
+        return (static_cast<uint32_t>(code0->data[o]) << 24) |
+               (static_cast<uint32_t>(code0->data[o+1]) << 16) |
+               (static_cast<uint32_t>(code0->data[o+2]) << 8) |
+                static_cast<uint32_t>(code0->data[o+3]);
+    };
+
+    uint32_t aboveA5 = rd32(0);
+    uint32_t belowA5 = rd32(4);
+    uint32_t jtSize  = rd32(8);
+    uint32_t jtOff   = rd32(12);
+    (void)aboveA5;
+
+    // Set up A5 world
+    uint32_t a5 = A5_DEFAULT;
+    if (belowA5 > 0 && belowA5 < 0x40000) {
+        mem_.zeroBytes(a5 - belowA5, belowA5);
+    }
+    jtAddr_ = a5 + jtOff;
+    jtSize_ = std::min<uint32_t>(jtSize, static_cast<uint32_t>(code0->data.size() - 16));
+    mem_.writeBytes(jtAddr_, code0->data.data() + 16, jtSize_);
+
+    // Create default screen GrafPort
+    screenPort_ = mem_.newPtr(108, true);
+    initGrafPortStruct(screenPort_, {0, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, {0, 0, SCREEN_HEIGHT, SCREEN_WIDTH});
+    currentPort_ = screenPort_;
+
+    // Preload CODE 1 so first jump table entry is ready immediately (and LoadSeg still works for any other segment!)
+    uint32_t seg1 = loadCodeSegment(1);
+    if (!seg1) {
+        errorMsg = "Application has no valid CODE 1 segment.";
+        return false;
+    }
+
+    // Set up CPU registers
+    cpu_.a[5] = a5;
+    cpu_.a[7] = STACK_TOP;
+    mem_.write32(lm::CurrentA5, a5);
+    mem_.write32(lm::CurStackBase, STACK_TOP);
+
+    // Push synthetic ExitToShell trampoline return address so if main does RTS it cleanly exits!
+    uint32_t exitTramp = mem_.newPtr(4, true);
+    mem_.write16(exitTramp, 0xA9F4); // _ExitToShell
+    cpu_.push32(exitTramp);
+
+    // Entry point is jump table entry 0 + 2 (either 0x3F3C ... _LoadSeg or patched 0x4EF9 JMP target)
+    cpu_.pc = jtAddr_ + 2;
+    cpu_.halted = false;
+    appRunning_ = true;
+
+    // Paint clean classic desktop & empty menu bar before app initializes
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    if (qd_.colorMode()) {
+        qd_.fillPatternColor({0, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, QuickDraw::PAT_GRAY, {74, 108, 168}, {132, 162, 206});
+    } else {
+        qd_.fillRect({0, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, QuickDraw::PAT_GRAY);
+    }
+    drawAppMenuBar();
+    qd_.drawDesktopCorners();
+    return true;
+}
+
+void Toolbox::drawAppMenuBar() {
+    GrafState saved = qd_.state();
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+    qd_.setForeColor({0, 0, 0});
+    qd_.setBackColor({255, 255, 255});
+
+    qd_.fillRect({0, 0, 19, SCREEN_WIDTH}, QuickDraw::PAT_WHITE);
+    qd_.moveTo(0, 19);
+    qd_.lineTo(SCREEN_WIDTH - 1, 19);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = srcOr;
+
+    int x = 10;
+    if (menus_.empty()) {
+        if (qd_.colorMode()) qd_.drawRainbowApple(12, 4);
+        else qd_.drawStringAt(12, 13, std::string(1, static_cast<char>(CHAR_APPLE_LOGO)));
+        qd_.drawStringAt(34, 13, appName_.empty() ? "Application" : appName_);
+    } else {
+        for (size_t i = 0; i < menus_.size(); ++i) {
+            const auto& m = menus_[i];
+            int w = BitmapFonts::stringWidth(FONT_CHICAGO, m.title);
+            MacRect mr = {0, static_cast<int16_t>(x - 6), 19, static_cast<int16_t>(x + w + 6)};
+            bool isApple = (m.title.size() == 1 && static_cast<uint8_t>(m.title[0]) == CHAR_APPLE_LOGO);
+            if (hilitedMenuID_ != 0 && hilitedMenuID_ == m.menuID) {
+                if (qd_.colorMode()) qd_.fillRectRGB(mr, {51, 102, 204});
+                else qd_.fillRect(mr, QuickDraw::PAT_BLACK);
+                qd_.state().txMode = srcBic;
+                qd_.drawStringAt(static_cast<int16_t>(x), 13, m.title);
+                qd_.state().txMode = srcOr;
+            } else if (isApple && qd_.colorMode()) {
+                qd_.drawRainbowApple(x, 4);
+            } else {
+                qd_.drawStringAt(static_cast<int16_t>(x), 13, m.title);
+            }
+            x += w + 14;
+        }
+    }
+    qd_.drawDesktopCorners();
+    qd_.state() = saved;
+}
+
+void Toolbox::drawAppChrome() {
+    GrafState saved = qd_.state();
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    drawAppMenuBar();
+    qd_.drawDesktopCorners();
+    qd_.state() = saved;
+}
+
+void Toolbox::redrawDesktopAndWindows() {
+    GrafState saved = qd_.state();
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    if (qd_.colorMode()) {
+        qd_.fillPatternColor({20, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, QuickDraw::PAT_GRAY, {74, 108, 168}, {132, 162, 206});
+    } else {
+        qd_.fillRect({20, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, QuickDraw::PAT_GRAY);
+    }
+    HLEWindow* fw = frontWindow();
+    for (auto& w : windows_) {
+        if (!w.visible) continue;
+        qd_.drawWindowFrame(w.contentRect, w.title, (&w == fw), w.hasGoAway, (w.procID == 0 || w.procID == 8));
+        w.needsUpdate = true;
+    }
+    drawAppMenuBar();
+    qd_.state() = saved;
+}
+
+void Toolbox::tickFrame(int maxInstructions) {
+    ticks_++;
+    mem_.write32(lm::Ticks, ticks_);
+    uint32_t macTime = static_cast<uint32_t>(std::time(nullptr)) + 2082844800u;
+    mem_.write32(lm::Time, macTime);
+
+    if (!appRunning_ || cpu_.halted) return;
+
+    // Run a generous slice of 68000 instructions per 60Hz frame (~8MHz Mac Plus feel!)
+    cpu_.run(maxInstructions);
+    qd_.drawDesktopCorners();
+}
+
+void Toolbox::postMouseDown(int x, int y, uint16_t modifiers) {
+    mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
+    mouseBtnDown_ = true;
+    curModifiers_ = modifiers & ~0x0080u;
+    mem_.writePoint(lm::Mouse, mousePos_);
+    mem_.write8(lm::MBState, 0x00);
+
+    MacEvent ev;
+    ev.what = MacEventWhat::mouseDown;
+    ev.when = ticks_;
+    ev.where = mousePos_;
+    ev.modifiers = curModifiers_;
+    events_.push_back(ev);
+}
+
+void Toolbox::postMouseUp(int x, int y, uint16_t modifiers) {
+    mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
+    mouseBtnDown_ = false;
+    curModifiers_ = modifiers | 0x0080u;
+    mem_.writePoint(lm::Mouse, mousePos_);
+    mem_.write8(lm::MBState, 0x80);
+
+    MacEvent ev;
+    ev.what = mouseUp;
+    ev.when = ticks_;
+    ev.where = mousePos_;
+    ev.modifiers = curModifiers_;
+    events_.push_back(ev);
+}
+
+void Toolbox::postMouseMove(int x, int y, bool buttonDown) {
+    mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
+    mouseBtnDown_ = buttonDown;
+    mem_.writePoint(lm::Mouse, mousePos_);
+    mem_.write8(lm::MBState, buttonDown ? 0x00 : 0x80);
+}
+
+void Toolbox::postKeyDown(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers) {
+    MacEvent ev;
+    ev.what = keyDown;
+    ev.message = (static_cast<uint32_t>(macKeyCode) << 8) | ascii;
+    ev.when = ticks_;
+    ev.where = mousePos_;
+    ev.modifiers = modifiers | (mouseBtnDown_ ? 0 : 0x0080u);
+    events_.push_back(ev);
+}
+
+void Toolbox::postKeyUp(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers) {
+    MacEvent ev;
+    ev.what = keyUp;
+    ev.message = (static_cast<uint32_t>(macKeyCode) << 8) | ascii;
+    ev.when = ticks_;
+    ev.where = mousePos_;
+    ev.modifiers = modifiers | (mouseBtnDown_ ? 0 : 0x0080u);
+    events_.push_back(ev);
+}
+
+void Toolbox::handleTrap(uint16_t op) {
+    // Log trap for live 68000 debugger (keep last 200 entries)
+    if (trapLog_.size() >= 200) trapLog_.pop_front();
+    trapLog_.push_back({cpu_.pc - 2, op, trapName(op)});
+
+    // OS Traps: bit 11 == 0 (0xA000..0xA7FF)
+    if ((op & 0x0800) == 0) {
+        if (handleOSTrap(op)) return;
+    } else {
+        if (handleQuickDrawTrap(op)) return;
+        if (handleWindowTrap(op)) return;
+        if (handleMenuTrap(op)) return;
+        if (handleEventTrap(op)) return;
+        if (handleResourceTrap(op)) return;
+        if (handleControlDialogTrap(op)) return;
+        if (handleUtilityTrap(op)) return;
+    }
+    // Unimplemented non-fatal traps simply return safely
+}
+
+bool Toolbox::handleOSTrap(uint16_t op) {
+    uint16_t base = op & 0xF0FFu; // Mask out OS trap modifier bits (9=clear, 10=sys)
+    bool clear = (op & 0x0200) != 0;
+
+    switch (base) {
+        case 0xA01C: // _FreeMem
+            cpu_.d[0] = mem_.freeMem();
+            return true;
+        case 0xA01D: // _MaxMem
+            cpu_.d[0] = mem_.maxBlock();
+            cpu_.a[0] = 0;
+            return true;
+        case 0xA01E: // _NewPtr
+            cpu_.a[0] = mem_.newPtr(cpu_.d[0], clear);
+            cpu_.d[0] = static_cast<uint32_t>(static_cast<int32_t>(mem_.lastMemErr()));
+            return true;
+        case 0xA01F: // _DisposPtr
+            mem_.disposePtr(cpu_.a[0]);
+            cpu_.d[0] = 0;
+            return true;
+        case 0xA021: // _GetPtrSize
+            cpu_.d[0] = mem_.getPtrSize(cpu_.a[0]);
+            return true;
+        case 0xA022: // _NewHandle
+            cpu_.a[0] = mem_.newHandle(cpu_.d[0], clear);
+            cpu_.d[0] = static_cast<uint32_t>(static_cast<int32_t>(mem_.lastMemErr()));
+            return true;
+        case 0xA023: // _DisposHandle
+            mem_.disposeHandle(cpu_.a[0]);
+            cpu_.d[0] = 0;
+            return true;
+        case 0xA024: // _SetHandleSize
+            cpu_.d[0] = mem_.setHandleSize(cpu_.a[0], cpu_.d[0]) ? 0 : static_cast<uint32_t>(-108);
+            return true;
+        case 0xA025: // _GetHandleSize
+            cpu_.d[0] = mem_.getHandleSize(cpu_.a[0]);
+            return true;
+        case 0xA029: // _HLock
+            mem_.hLock(cpu_.a[0]);
+            cpu_.d[0] = 0;
+            return true;
+        case 0xA02A: // _HUnlock
+            mem_.hUnlock(cpu_.a[0]);
+            cpu_.d[0] = 0;
+            return true;
+        case 0xA02E: // _BlockMove
+            mem_.blockMove(cpu_.a[0], cpu_.a[1], cpu_.d[0]);
+            cpu_.d[0] = 0;
+            return true;
+        case 0xA02F: { // _PostEvent
+            MacEvent ev;
+            ev.what = static_cast<uint16_t>(cpu_.a[0] & 0xFFFF);
+            ev.message = cpu_.d[0];
+            ev.when = ticks_;
+            ev.where = mousePos_;
+            ev.modifiers = curModifiers_;
+            events_.push_back(ev);
+            cpu_.d[0] = 0;
+            return true;
+        }
+        case 0xA032: // _FlushEvents
+            events_.clear();
+            cpu_.d[0] = 0;
+            return true;
+        case 0xA03B: // _Delay
+            cpu_.d[0] = ticks_ + cpu_.a[0];
+            return true;
+        case 0xA063: // _MaxApplZone
+            cpu_.d[0] = 0;
+            return true;
+        case 0xA069: // _HGetState
+            cpu_.d[0] = mem_.hGetState(cpu_.a[0]);
+            return true;
+        case 0xA06A: // _HSetState
+            mem_.hSetState(cpu_.a[0], static_cast<uint8_t>(cpu_.d[0] & 0xFF));
+            cpu_.d[0] = 0;
+            return true;
+        case 0xA090: { // _SysEnvirons
+            uint32_t rec = cpu_.a[0];
+            if (rec) {
+                mem_.write16(rec + 0, 2);      // environsVersion
+                mem_.write16(rec + 2, qd_.colorMode() ? 6 : 4); // envMacII (6) vs envMacPlus (4)
+                mem_.write16(rec + 4, 0x0755); // Mac OS 7.5.5
+                mem_.write16(rec + 6, 1);      // env68000
+                mem_.write8(rec + 8, 0);       // hasFPU = false
+                mem_.write8(rec + 9, qd_.colorMode() ? 1 : 0); // hasColorQD
+                mem_.write16(rec + 10, 1);     // keyBoardType
+            }
+            cpu_.d[0] = 0;
+            return true;
+        }
+        case 0xA0AD: { // _Gestalt
+            uint32_t sel = cpu_.d[0];
+            uint32_t resp = 0;
+            if (sel == fourCC("sysv")) resp = 0x0755; // Mac OS 7.5.5
+            else if (sel == fourCC("mach")) resp = qd_.colorMode() ? 6 : 4; // Mac II / Mac Plus
+            else if (sel == fourCC("proc")) resp = 1; // 68000
+            else if (sel == fourCC("qdrw")) resp = qd_.colorMode() ? 0x0100 : 0; // Color QuickDraw vs Original QD
+            else if (sel == fourCC("lram")) resp = RAM_SIZE;
+            cpu_.a[0] = resp;
+            cpu_.d[0] = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Toolbox::handleQuickDrawTrap(uint16_t op) {
+    switch (op) {
+        case 0xA86E: { // _InitGraf(globalPtr)
+            qdGlobalsPtr_ = cpu_.pop32();
+            // Fill standard QuickDraw globals below globalPtr (thePort at 0, white -8, black -16, gray -24, ltGray -32, dkGray -40, screenBits -122)
+            mem_.write32(qdGlobalsPtr_, screenPort_);
+            mem_.writeBytes(qdGlobalsPtr_ - 8,  QuickDraw::PAT_WHITE.data(), 8);
+            mem_.writeBytes(qdGlobalsPtr_ - 16, QuickDraw::PAT_BLACK.data(), 8);
+            mem_.writeBytes(qdGlobalsPtr_ - 24, QuickDraw::PAT_GRAY.data(), 8);
+            mem_.writeBytes(qdGlobalsPtr_ - 32, QuickDraw::PAT_LTGRAY.data(), 8);
+            mem_.writeBytes(qdGlobalsPtr_ - 40, QuickDraw::PAT_DKGRAY.data(), 8);
+            // screenBits at -122: baseAddr(4), rowBytes(2), bounds(8)
+            mem_.write32(qdGlobalsPtr_ - 122, SCREEN_BASE);
+            mem_.write16(qdGlobalsPtr_ - 118, SCREEN_ROW_BYTES);
+            mem_.writeRect(qdGlobalsPtr_ - 116, {0, 0, SCREEN_HEIGHT, SCREEN_WIDTH});
+            // randSeed at -126
+            mem_.write32(qdGlobalsPtr_ - 126, 1);
+            currentPort_ = screenPort_;
+            syncQuickDrawFromPort(currentPort_);
+            return true;
+        }
+        case 0xA86F: // _OpenPort(port)
+        case 0xA86D: { // _InitPort(port)
+            uint32_t port = cpu_.pop32();
+            initGrafPortStruct(port, {0, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, {0, 0, SCREEN_HEIGHT, SCREEN_WIDTH});
+            currentPort_ = port;
+            if (qdGlobalsPtr_) mem_.write32(qdGlobalsPtr_, currentPort_);
+            syncQuickDrawFromPort(currentPort_);
+            return true;
+        }
+        case 0xA87D: { // _ClosePort(port)
+            cpu_.pop32();
+            return true;
+        }
+        case 0xA873: { // _SetPort(port)
+            uint32_t port = cpu_.pop32();
+            if (port) {
+                currentPort_ = port;
+                if (qdGlobalsPtr_) mem_.write32(qdGlobalsPtr_, currentPort_);
+                syncQuickDrawFromPort(currentPort_);
+            }
+            return true;
+        }
+        case 0xA874: { // _GetPort(VAR port)
+            uint32_t varPtr = cpu_.pop32();
+            if (varPtr) mem_.write32(varPtr, currentPort_);
+            return true;
+        }
+        case 0xA87B: { // _ClipRect(r)
+            uint32_t rPtr = cpu_.pop32();
+            if (currentPort_ && rPtr) {
+                MacRect r = mem_.readRect(rPtr);
+                uint32_t h = mem_.read32(currentPort_ + 28);
+                if (!h) { h = createRectRegion(r); mem_.write32(currentPort_ + 28, h); }
+                else setRegionRect(h, r);
+                syncQuickDrawFromPort(currentPort_);
+            }
+            return true;
+        }
+        case 0xA879: { // _SetClip(rgn)
+            uint32_t rgn = cpu_.pop32();
+            if (currentPort_ && rgn) {
+                uint32_t h = mem_.read32(currentPort_ + 28);
+                setRegionRect(h, regionToRect(rgn));
+                syncQuickDrawFromPort(currentPort_);
+            }
+            return true;
+        }
+        case 0xA87A: { // _GetClip(rgn)
+            uint32_t rgn = cpu_.pop32();
+            if (currentPort_ && rgn) {
+                uint32_t h = mem_.read32(currentPort_ + 28);
+                setRegionRect(rgn, regionToRect(h));
+            }
+            return true;
+        }
+        case 0xA87C: { // _BackPat(patPtr)
+            uint32_t p = cpu_.pop32();
+            if (p && currentPort_) {
+                mem_.readBytes(p, qd_.state().backPat.data(), 8);
+                syncPortFromQuickDraw(currentPort_);
+            }
+            return true;
+        }
+        case 0xA893: { // _MoveTo(h, v)
+            int16_t v = static_cast<int16_t>(cpu_.pop16());
+            int16_t h = static_cast<int16_t>(cpu_.pop16());
+            syncQuickDrawFromPort(currentPort_);
+            qd_.moveTo(h, v);
+            syncPortFromQuickDraw(currentPort_);
+            return true;
+        }
+        case 0xA894: { // _Move(dh, dv)
+            int16_t dv = static_cast<int16_t>(cpu_.pop16());
+            int16_t dh = static_cast<int16_t>(cpu_.pop16());
+            syncQuickDrawFromPort(currentPort_);
+            qd_.move(dh, dv);
+            syncPortFromQuickDraw(currentPort_);
+            return true;
+        }
+        case 0xA891: { // _LineTo(h, v)
+            int16_t v = static_cast<int16_t>(cpu_.pop16());
+            int16_t h = static_cast<int16_t>(cpu_.pop16());
+            syncQuickDrawFromPort(currentPort_);
+            qd_.lineTo(h, v);
+            syncPortFromQuickDraw(currentPort_);
+            return true;
+        }
+        case 0xA892: { // _Line(dh, dv)
+            int16_t dv = static_cast<int16_t>(cpu_.pop16());
+            int16_t dh = static_cast<int16_t>(cpu_.pop16());
+            syncQuickDrawFromPort(currentPort_);
+            qd_.line(dh, dv);
+            syncPortFromQuickDraw(currentPort_);
+            return true;
+        }
+        case 0xA89B: { // _PenSize(w, h)
+            int16_t h = static_cast<int16_t>(cpu_.pop16());
+            int16_t w = static_cast<int16_t>(cpu_.pop16());
+            qd_.state().penW = std::max<int16_t>(1, w);
+            qd_.state().penH = std::max<int16_t>(1, h);
+            syncPortFromQuickDraw(currentPort_);
+            return true;
+        }
+        case 0xA89C: { // _PenMode(mode)
+            qd_.state().penMode = static_cast<int16_t>(cpu_.pop16());
+            syncPortFromQuickDraw(currentPort_);
+            return true;
+        }
+        case 0xA89D: { // _PenPat(patPtr)
+            uint32_t p = cpu_.pop32();
+            if (p) mem_.readBytes(p, qd_.state().penPat.data(), 8);
+            syncPortFromQuickDraw(currentPort_);
+            return true;
+        }
+        case 0xA89E: { // _PenNormal()
+            qd_.penNormal();
+            syncPortFromQuickDraw(currentPort_);
+            return true;
+        }
+        case 0xA896: qd_.state().pnVis--; syncPortFromQuickDraw(currentPort_); return true; // _HidePen
+        case 0xA897: qd_.state().pnVis++; syncPortFromQuickDraw(currentPort_); return true; // _ShowPen
+        case 0xA89A: { // _GetPen(VAR pt)
+            uint32_t ptPtr = cpu_.pop32();
+            syncQuickDrawFromPort(currentPort_);
+            if (ptPtr) mem_.writePoint(ptPtr, qd_.state().penLoc);
+            return true;
+        }
+        case 0xA887: qd_.state().txFont = static_cast<int16_t>(cpu_.pop16()); syncPortFromQuickDraw(currentPort_); return true;
+        case 0xA888: qd_.state().txFace = static_cast<uint8_t>(cpu_.pop16() & 0xFF); syncPortFromQuickDraw(currentPort_); return true;
+        case 0xA889: qd_.state().txMode = static_cast<int16_t>(cpu_.pop16()); syncPortFromQuickDraw(currentPort_); return true;
+        case 0xA88A: qd_.state().txSize = static_cast<int16_t>(cpu_.pop16()); syncPortFromQuickDraw(currentPort_); return true;
+        case 0xA883: { // _DrawChar(ch)
+            uint8_t ch = static_cast<uint8_t>(cpu_.pop16() & 0xFF);
+            syncQuickDrawFromPort(currentPort_);
+            qd_.drawChar(ch);
+            syncPortFromQuickDraw(currentPort_);
+            return true;
+        }
+        case 0xA884: { // _DrawString(s)
+            uint32_t p = cpu_.pop32();
+            syncQuickDrawFromPort(currentPort_);
+            qd_.drawString(mem_.readPString(p));
+            syncPortFromQuickDraw(currentPort_);
+            return true;
+        }
+        case 0xA885: { // _DrawText(textBuf, firstByte, byteCount)
+            int16_t count = static_cast<int16_t>(cpu_.pop16());
+            int16_t first = static_cast<int16_t>(cpu_.pop16());
+            uint32_t buf  = cpu_.pop32();
+            syncQuickDrawFromPort(currentPort_);
+            for (int i = 0; i < count; ++i) {
+                qd_.drawChar(mem_.read8(buf + first + i));
+            }
+            syncPortFromQuickDraw(currentPort_);
+            return true;
+        }
+        case 0xA88C: { // _StringWidth(s) -> int16
+            uint32_t p = cpu_.pop32();
+            syncQuickDrawFromPort(currentPort_);
+            int w = BitmapFonts::stringWidth(qd_.state().txFont, mem_.readPString(p), qd_.state().txFace);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(w));
+            return true;
+        }
+        case 0xA88D: { // _CharWidth(ch) -> int16
+            uint8_t ch = static_cast<uint8_t>(cpu_.pop16() & 0xFF);
+            syncQuickDrawFromPort(currentPort_);
+            int w = BitmapFonts::charWidth(qd_.state().txFont, ch, qd_.state().txFace);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(w));
+            return true;
+        }
+        case 0xA88B: { // _GetFontInfo(VAR info)
+            uint32_t p = cpu_.pop32();
+            syncQuickDrawFromPort(currentPort_);
+            if (p) {
+                mem_.write16(p + 0, static_cast<uint16_t>(BitmapFonts::fontAscent(qd_.state().txFont)));
+                mem_.write16(p + 2, static_cast<uint16_t>(BitmapFonts::fontDescent(qd_.state().txFont)));
+                mem_.write16(p + 4, 10); // widMax
+                mem_.write16(p + 6, 2);  // leading
+            }
+            return true;
+        }
+        // Rect geometry utilities
+        case 0xA8A7: { // _SetRect(VAR r, left, top, right, bottom)
+            int16_t bottom = static_cast<int16_t>(cpu_.pop16());
+            int16_t right  = static_cast<int16_t>(cpu_.pop16());
+            int16_t top    = static_cast<int16_t>(cpu_.pop16());
+            int16_t left   = static_cast<int16_t>(cpu_.pop16());
+            uint32_t rPtr  = cpu_.pop32();
+            if (rPtr) mem_.writeRect(rPtr, {top, left, bottom, right});
+            return true;
+        }
+        case 0xA8A8: { // _OffsetRect(VAR r, dh, dv)
+            int16_t dv = static_cast<int16_t>(cpu_.pop16());
+            int16_t dh = static_cast<int16_t>(cpu_.pop16());
+            uint32_t rPtr = cpu_.pop32();
+            if (rPtr) {
+                MacRect r = mem_.readRect(rPtr);
+                r.left += dh; r.right += dh; r.top += dv; r.bottom += dv;
+                mem_.writeRect(rPtr, r);
+            }
+            return true;
+        }
+        case 0xA8A9: { // _InsetRect(VAR r, dh, dv)
+            int16_t dv = static_cast<int16_t>(cpu_.pop16());
+            int16_t dh = static_cast<int16_t>(cpu_.pop16());
+            uint32_t rPtr = cpu_.pop32();
+            if (rPtr) {
+                MacRect r = mem_.readRect(rPtr);
+                r.left += dh; r.right -= dh; r.top += dv; r.bottom -= dv;
+                mem_.writeRect(rPtr, r);
+            }
+            return true;
+        }
+        case 0xA8AD: { // _PtInRect(pt, r) -> Boolean (top byte of word!)
+            uint32_t rPtr = cpu_.pop32();
+            uint32_t ptVal = cpu_.pop32();
+            int16_t v = static_cast<int16_t>((ptVal >> 16) & 0xFFFF);
+            int16_t h = static_cast<int16_t>(ptVal & 0xFFFF);
+            MacRect r = mem_.readRect(rPtr);
+            bool inside = r.contains(h, v);
+            mem_.write16(cpu_.a[7], inside ? 0x0100 : 0x0000);
+            return true;
+        }
+        case 0xA8AE: { // _EmptyRect(r) -> Boolean
+            uint32_t rPtr = cpu_.pop32();
+            bool emp = mem_.readRect(rPtr).empty();
+            mem_.write16(cpu_.a[7], emp ? 0x0100 : 0x0000);
+            return true;
+        }
+        // Rect drawing
+        case 0xA8A1: { uint32_t r = cpu_.pop32(); syncQuickDrawFromPort(currentPort_); qd_.frameRect(mem_.readRect(r)); return true; }
+        case 0xA8A2: { uint32_t r = cpu_.pop32(); syncQuickDrawFromPort(currentPort_); qd_.paintRect(mem_.readRect(r)); return true; }
+        case 0xA8A3: { uint32_t r = cpu_.pop32(); syncQuickDrawFromPort(currentPort_); qd_.eraseRect(mem_.readRect(r)); return true; }
+        case 0xA8A4: { uint32_t r = cpu_.pop32(); syncQuickDrawFromPort(currentPort_); qd_.invertRect(mem_.readRect(r)); return true; }
+        case 0xA8A5: { // _FillRect(r, pat)
+            uint32_t patPtr = cpu_.pop32();
+            uint32_t rPtr   = cpu_.pop32();
+            Pattern pat{};
+            mem_.readBytes(patPtr, pat.data(), 8);
+            syncQuickDrawFromPort(currentPort_);
+            qd_.fillRect(mem_.readRect(rPtr), pat);
+            return true;
+        }
+        // RoundRect drawing
+        case 0xA8B0: { int16_t oh = cpu_.pop16(), ow = cpu_.pop16(); uint32_t r = cpu_.pop32(); syncQuickDrawFromPort(currentPort_); qd_.frameRoundRect(mem_.readRect(r), ow, oh); return true; }
+        case 0xA8B1: { int16_t oh = cpu_.pop16(), ow = cpu_.pop16(); uint32_t r = cpu_.pop32(); syncQuickDrawFromPort(currentPort_); qd_.paintRoundRect(mem_.readRect(r), ow, oh); return true; }
+        case 0xA8B2: { int16_t oh = cpu_.pop16(), ow = cpu_.pop16(); uint32_t r = cpu_.pop32(); syncQuickDrawFromPort(currentPort_); qd_.eraseRoundRect(mem_.readRect(r), ow, oh); return true; }
+        case 0xA8B3: { int16_t oh = cpu_.pop16(), ow = cpu_.pop16(); uint32_t r = cpu_.pop32(); syncQuickDrawFromPort(currentPort_); qd_.invertRoundRect(mem_.readRect(r), ow, oh); return true; }
+        case 0xA8B4: {
+            uint32_t patPtr = cpu_.pop32();
+            int16_t oh = cpu_.pop16(), ow = cpu_.pop16();
+            uint32_t rPtr = cpu_.pop32();
+            Pattern pat{}; mem_.readBytes(patPtr, pat.data(), 8);
+            syncQuickDrawFromPort(currentPort_);
+            qd_.fillRoundRect(mem_.readRect(rPtr), ow, oh, pat);
+            return true;
+        }
+        // Oval drawing
+        case 0xA8B7: { uint32_t r = cpu_.pop32(); syncQuickDrawFromPort(currentPort_); qd_.frameOval(mem_.readRect(r)); return true; }
+        case 0xA8B8: { uint32_t r = cpu_.pop32(); syncQuickDrawFromPort(currentPort_); qd_.paintOval(mem_.readRect(r)); return true; }
+        case 0xA8B9: { uint32_t r = cpu_.pop32(); syncQuickDrawFromPort(currentPort_); qd_.eraseOval(mem_.readRect(r)); return true; }
+        case 0xA8BA: { uint32_t r = cpu_.pop32(); syncQuickDrawFromPort(currentPort_); qd_.invertOval(mem_.readRect(r)); return true; }
+        case 0xA8BB: {
+            uint32_t patPtr = cpu_.pop32();
+            uint32_t rPtr   = cpu_.pop32();
+            Pattern pat{}; mem_.readBytes(patPtr, pat.data(), 8);
+            syncQuickDrawFromPort(currentPort_);
+            qd_.fillOval(mem_.readRect(rPtr), pat);
+            return true;
+        }
+        // Regions
+        case 0xA8D8: { // _NewRgn() -> RgnHandle
+            uint32_t h = createRectRegion({0, 0, 0, 0});
+            mem_.write32(cpu_.a[7], h);
+            return true;
+        }
+        case 0xA8D9: { mem_.disposeHandle(cpu_.pop32()); return true; } // _DisposRgn
+        case 0xA8DD: { setRegionRect(cpu_.pop32(), {0,0,0,0}); return true; } // _SetEmptyRgn
+        case 0xA8DE: { // _SetRectRgn(rgn, l, t, r, b)
+            int16_t b = cpu_.pop16(), r = cpu_.pop16(), t = cpu_.pop16(), l = cpu_.pop16();
+            uint32_t h = cpu_.pop32();
+            setRegionRect(h, {t, l, b, r});
+            return true;
+        }
+        case 0xA8DF: { // _RectRgn(rgn, r)
+            uint32_t rPtr = cpu_.pop32();
+            uint32_t h    = cpu_.pop32();
+            setRegionRect(h, mem_.readRect(rPtr));
+            return true;
+        }
+        case 0xA8DC: { // _CopyRgn(src, dst)
+            uint32_t dst = cpu_.pop32();
+            uint32_t src = cpu_.pop32();
+            setRegionRect(dst, regionToRect(src));
+            return true;
+        }
+        case 0xA8EC: { // _CopyBits(srcBits, dstBits, srcRect, dstRect, mode, maskRgn)
+            /*uint32_t maskRgn =*/ cpu_.pop32();
+            int16_t mode = static_cast<int16_t>(cpu_.pop16());
+            uint32_t dstRectPtr = cpu_.pop32();
+            uint32_t srcRectPtr = cpu_.pop32();
+            uint32_t dstBitsPtr = cpu_.pop32();
+            uint32_t srcBitsPtr = cpu_.pop32();
+            syncQuickDrawFromPort(currentPort_);
+            qd_.copyBits(
+                mem_.read32(srcBitsPtr), static_cast<int16_t>(mem_.read16(srcBitsPtr + 4)), mem_.readRect(srcBitsPtr + 6),
+                mem_.read32(dstBitsPtr), static_cast<int16_t>(mem_.read16(dstBitsPtr + 4)), mem_.readRect(dstBitsPtr + 6),
+                mem_.readRect(srcRectPtr), mem_.readRect(dstRectPtr), mode
+            );
+            return true;
+        }
+        case 0xA8EF: { // _ScrollRect(r, dh, dv, updateRgn)
+            /*uint32_t upd =*/ cpu_.pop32();
+            int16_t dv = static_cast<int16_t>(cpu_.pop16());
+            int16_t dh = static_cast<int16_t>(cpu_.pop16());
+            uint32_t rPtr = cpu_.pop32();
+            syncQuickDrawFromPort(currentPort_);
+            qd_.scrollRect(mem_.readRect(rPtr), dh, dv);
+            return true;
+        }
+        // Mac OS 7.5.5 HLE Web Browser Extension Traps (litehtml + QuickJS)
+        case 0xA8F0: { // _WebNavigate(urlPStringPtr)
+            uint32_t strPtr = cpu_.pop32();
+            std::string url = mem_.readPString(strPtr);
+            if (url == "@back") web_.goBack();
+            else if (url == "@forward") web_.goForward();
+            else if (url == "@home") web_.goHome();
+            else if (url == "@reload") web_.reload();
+            else web_.navigate(url);
+            return true;
+        }
+        case 0xA8F1: { // _WebRender(viewportRectPtr)
+            uint32_t rPtr = cpu_.pop32();
+            web_.poll();
+            syncQuickDrawFromPort(currentPort_);
+            web_.render(mem_.readRect(rPtr));
+            return true;
+        }
+        case 0xA8F2: { // _WebClick(localPtLong, viewportRectPtr)
+            uint32_t rPtr = cpu_.pop32();
+            uint32_t ptVal = cpu_.pop32();
+            int16_t lv = static_cast<int16_t>((ptVal >> 16) & 0xFFFF);
+            int16_t lh = static_cast<int16_t>(ptVal & 0xFFFF);
+            MacRect vp = mem_.readRect(rPtr);
+            if (vp.contains(lh, lv)) {
+                web_.handleClick(lh - vp.left, lv - vp.top, vp);
+            }
+            return true;
+        }
+        case 0xA8F3: { // _WebScroll(deltaY: int16)
+            int16_t dy = static_cast<int16_t>(cpu_.pop16());
+            web_.scrollBy(dy);
+            return true;
+        }
+        case 0xA8F4: { // _WebGetURL(outPStringPtr)
+            uint32_t strPtr = cpu_.pop32();
+            if (strPtr) mem_.writePString(strPtr, web_.currentUrl(), 62);
+            return true;
+        }
+        case 0xA8F5: { // _WebToggleJS()
+            web_.setJsEnabled(!web_.jsEnabled());
+            web_.reload();
+            return true;
+        }
+        case 0xA8F6: { // _WebGetStatus(outPStringPtr)
+            uint32_t strPtr = cpu_.pop32();
+            if (strPtr) mem_.writePString(strPtr, web_.statusText(), 62);
+            return true;
+        }
+        case 0xA870: { // _LocalToGlobal(VAR pt)
+            uint32_t ptPtr = cpu_.pop32();
+            syncQuickDrawFromPort(currentPort_);
+            MacPoint pt = mem_.readPoint(ptPtr);
+            pt.h += qd_.state().origin.h;
+            pt.v += qd_.state().origin.v;
+            mem_.writePoint(ptPtr, pt);
+            return true;
+        }
+        case 0xA871: { // _GlobalToLocal(VAR pt)
+            uint32_t ptPtr = cpu_.pop32();
+            syncQuickDrawFromPort(currentPort_);
+            MacPoint pt = mem_.readPoint(ptPtr);
+            pt.h -= qd_.state().origin.h;
+            pt.v -= qd_.state().origin.v;
+            mem_.writePoint(ptPtr, pt);
+            return true;
+        }
+        case 0xA850: // _InitCursor
+        case 0xA852: // _HideCursor
+        case 0xA853: // _ShowCursor
+        case 0xA856: // _ObscureCursor
+            return true;
+        case 0xA851: cpu_.pop32(); return true; // _SetCursor(crsr)
+        case 0xA861: { // _Random() -> int16
+            uint32_t seed = mem_.read32(lm::RndSeed);
+            if (seed == 0) seed = 1;
+            seed = seed * 16807u % 2147483647u;
+            mem_.write32(lm::RndSeed, seed);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(seed & 0xFFFF));
+            return true;
+        }
+        case 0xA862: { // _ForeColor(color: LongInt)
+            int32_t col = static_cast<int32_t>(cpu_.pop32());
+            qd_.setForeColor(QuickDraw::quickDrawOldColor(col));
+            return true;
+        }
+        case 0xA863: { // _BackColor(color: LongInt)
+            int32_t col = static_cast<int32_t>(cpu_.pop32());
+            qd_.setBackColor(QuickDraw::quickDrawOldColor(col));
+            return true;
+        }
+        case 0xAA14: { // _RGBForeColor(color: RGBColor*)
+            uint32_t ptr = cpu_.pop32();
+            if (ptr) {
+                RGBColor c{
+                    static_cast<uint8_t>(mem_.read16(ptr + 0) >> 8),
+                    static_cast<uint8_t>(mem_.read16(ptr + 2) >> 8),
+                    static_cast<uint8_t>(mem_.read16(ptr + 4) >> 8)
+                };
+                qd_.setForeColor(c);
+            }
+            return true;
+        }
+        case 0xAA15: { // _RGBBackColor(color: RGBColor*)
+            uint32_t ptr = cpu_.pop32();
+            if (ptr) {
+                RGBColor c{
+                    static_cast<uint8_t>(mem_.read16(ptr + 0) >> 8),
+                    static_cast<uint8_t>(mem_.read16(ptr + 2) >> 8),
+                    static_cast<uint8_t>(mem_.read16(ptr + 4) >> 8)
+                };
+                qd_.setBackColor(c);
+            }
+            return true;
+        }
+        case 0xA8FE: // _InitFonts
+            return true;
+    }
+    return false;
+}
+
+bool Toolbox::handleWindowTrap(uint16_t op) {
+    switch (op) {
+        case 0xA912: // _InitWindows
+            windows_.clear();
+            redrawDesktopAndWindows();
+            return true;
+
+        case 0xA913: { // _NewWindow(wStorage, boundsRect, title, visible, procID, behind, goAwayFlag, refCon) -> WindowPtr
+            uint32_t refCon     = cpu_.pop32();
+            bool goAway         = (cpu_.pop16() & 0xFF00) != 0;
+            uint32_t behind     = cpu_.pop32();
+            int16_t procID      = static_cast<int16_t>(cpu_.pop16());
+            bool visible        = (cpu_.pop16() & 0xFF00) != 0;
+            uint32_t titlePtr   = cpu_.pop32();
+            uint32_t boundsPtr  = cpu_.pop32();
+            uint32_t wStorage   = cpu_.pop32();
+            (void)behind;
+
+            uint32_t wPtr = wStorage ? wStorage : mem_.newPtr(156, true);
+            MacRect content = mem_.readRect(boundsPtr);
+            MacRect localPort = {0, 0, static_cast<int16_t>(content.height()), static_cast<int16_t>(content.width())};
+            MacRect portBounds = {
+                static_cast<int16_t>(-content.top),
+                static_cast<int16_t>(-content.left),
+                static_cast<int16_t>(SCREEN_HEIGHT - content.top),
+                static_cast<int16_t>(SCREEN_WIDTH - content.left)
+            };
+            initGrafPortStruct(wPtr, portBounds, localPort);
+
+            HLEWindow w;
+            w.ptr = wPtr;
+            w.contentRect = content;
+            w.title = mem_.readPString(titlePtr);
+            w.visible = visible;
+            w.hilited = true;
+            w.hasGoAway = goAway;
+            w.procID = procID;
+            w.refCon = refCon;
+            w.needsUpdate = true;
+
+            for (auto& existing : windows_) existing.hilited = false;
+            windows_.push_back(w);
+            mem_.write32(lm::WindowList, wPtr);
+
+            if (visible) {
+                redrawDesktopAndWindows();
+            }
+
+            mem_.write32(cpu_.a[7], wPtr);
+            return true;
+        }
+
+        case 0xA9BD: { // _GetNewWindow(windowID, wStorage, behind) -> WindowPtr
+            uint32_t behind   = cpu_.pop32();
+            uint32_t wStorage = cpu_.pop32();
+            int16_t  winID    = static_cast<int16_t>(cpu_.pop16());
+            (void)behind;
+
+            const ResourceEntry* res = appResources_.find(fourCC("WIND"), winID);
+            MacRect content = {44, 40, 290, 470};
+            std::string title = "Untitled";
+            int16_t procID = 0;
+            bool visible = true;
+            bool goAway = true;
+
+            if (res && res->data.size() >= 18) {
+                auto rd16 = [&](size_t o) -> int16_t {
+                    return static_cast<int16_t>((res->data[o] << 8) | res->data[o + 1]);
+                };
+                content.top    = rd16(0);
+                content.left   = rd16(2);
+                content.bottom = rd16(4);
+                content.right  = rd16(6);
+                procID = rd16(8);
+                visible = (rd16(10) != 0);
+                goAway  = (rd16(12) != 0);
+                if (res->data.size() > 18) {
+                    uint8_t tlen = res->data[18];
+                    if (static_cast<size_t>(19 + tlen) <= res->data.size()) {
+                        title.assign(reinterpret_cast<const char*>(&res->data[19]), tlen);
+                    }
+                }
+            }
+
+            uint32_t wPtr = wStorage ? wStorage : mem_.newPtr(156, true);
+            MacRect localPort = {0, 0, static_cast<int16_t>(content.height()), static_cast<int16_t>(content.width())};
+            MacRect portBounds = {
+                static_cast<int16_t>(-content.top),
+                static_cast<int16_t>(-content.left),
+                static_cast<int16_t>(SCREEN_HEIGHT - content.top),
+                static_cast<int16_t>(SCREEN_WIDTH - content.left)
+            };
+            initGrafPortStruct(wPtr, portBounds, localPort);
+
+            HLEWindow w;
+            w.ptr = wPtr;
+            w.contentRect = content;
+            w.title = title;
+            w.visible = visible;
+            w.hilited = true;
+            w.hasGoAway = goAway;
+            w.procID = procID;
+            w.needsUpdate = true;
+
+            for (auto& existing : windows_) existing.hilited = false;
+            windows_.push_back(w);
+            mem_.write32(lm::WindowList, wPtr);
+            if (visible) redrawDesktopAndWindows();
+
+            mem_.write32(cpu_.a[7], wPtr);
+            return true;
+        }
+
+        case 0xA914: // _DisposWindow
+        case 0xA92D: { // _CloseWindow
+            uint32_t wPtr = cpu_.pop32() & 0x00FFFFFFu;
+            windows_.erase(std::remove_if(windows_.begin(), windows_.end(),
+                [wPtr](const HLEWindow& w) { return w.ptr == wPtr; }), windows_.end());
+            if (op == 0xA914) mem_.disposePtr(wPtr);
+            redrawDesktopAndWindows();
+            return true;
+        }
+
+        case 0xA915: { // _ShowWindow
+            uint32_t wPtr = cpu_.pop32();
+            if (auto* w = findWindowByPtr(wPtr)) { w->visible = true; redrawDesktopAndWindows(); }
+            return true;
+        }
+        case 0xA916: { // _HideWindow
+            uint32_t wPtr = cpu_.pop32();
+            if (auto* w = findWindowByPtr(wPtr)) { w->visible = false; redrawDesktopAndWindows(); }
+            return true;
+        }
+        case 0xA91A: { // _SetWTitle(win, title)
+            uint32_t tPtr = cpu_.pop32();
+            uint32_t wPtr = cpu_.pop32();
+            if (auto* w = findWindowByPtr(wPtr)) {
+                w->title = mem_.readPString(tPtr);
+                redrawDesktopAndWindows();
+            }
+            return true;
+        }
+        case 0xA91F: // _SelectWindow
+        case 0xA920: { // _BringToFront
+            uint32_t wPtr = cpu_.pop32() & 0x00FFFFFFu;
+            for (size_t i = 0; i < windows_.size(); ++i) {
+                if (windows_[i].ptr == wPtr) {
+                    HLEWindow w = windows_[i];
+                    windows_.erase(windows_.begin() + static_cast<ptrdiff_t>(i));
+                    windows_.push_back(w);
+                    redrawDesktopAndWindows();
+                    break;
+                }
+            }
+            return true;
+        }
+        case 0xA924: { // _FrontWindow() -> WindowPtr
+            HLEWindow* fw = frontWindow();
+            mem_.write32(cpu_.a[7], fw ? fw->ptr : 0);
+            return true;
+        }
+        case 0xA92C: { // _FindWindow(pt, VAR whichWindow) -> int16
+            uint32_t outWinPtr = cpu_.pop32();
+            uint32_t ptVal = cpu_.pop32();
+            int16_t v = static_cast<int16_t>((ptVal >> 16) & 0xFFFF);
+            int16_t h = static_cast<int16_t>(ptVal & 0xFFFF);
+
+            int16_t part = inDesk;
+            uint32_t hitWin = 0;
+
+            if (v < 20) {
+                part = inMenuBar;
+            } else {
+                for (auto it = windows_.rbegin(); it != windows_.rend(); ++it) {
+                    if (!it->visible) continue;
+                    MacRect titleBar = {
+                        static_cast<int16_t>(it->contentRect.top - 19),
+                        it->contentRect.left,
+                        it->contentRect.top,
+                        it->contentRect.right
+                    };
+                    MacRect closeBox = {
+                        static_cast<int16_t>(titleBar.top + 4),
+                        static_cast<int16_t>(titleBar.left + 8),
+                        static_cast<int16_t>(titleBar.top + 15),
+                        static_cast<int16_t>(titleBar.left + 19)
+                    };
+                    if (it->hasGoAway && closeBox.contains(h, v)) {
+                        part = inGoAway;
+                        hitWin = it->ptr;
+                        break;
+                    }
+                    if (titleBar.contains(h, v)) {
+                        part = inDrag;
+                        hitWin = it->ptr;
+                        break;
+                    }
+                    if (it->contentRect.contains(h, v)) {
+                        part = inContent;
+                        hitWin = it->ptr;
+                        break;
+                    }
+                }
+            }
+            if (outWinPtr) mem_.write32(outWinPtr, hitWin);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(part));
+            return true;
+        }
+        case 0xA91E: { // _TrackGoAway(win, pt) -> Boolean
+            /*uint32_t ptVal =*/ cpu_.pop32();
+            /*uint32_t wPtr =*/ cpu_.pop32();
+            mem_.write16(cpu_.a[7], 0x0100); // True!
+            return true;
+        }
+        case 0xA925: { // _DragWindow(win, startPt, boundsRect)
+            /*uint32_t boundsPtr =*/ cpu_.pop32();
+            uint32_t startPt = cpu_.pop32();
+            uint32_t wPtr = cpu_.pop32();
+            int16_t sv = static_cast<int16_t>((startPt >> 16) & 0xFFFF);
+            int16_t sh = static_cast<int16_t>(startPt & 0xFFFF);
+            if (auto* w = findWindowByPtr(wPtr)) {
+                int16_t dh = mousePos_.h - sh;
+                int16_t dv = mousePos_.v - sv;
+                w->contentRect.left += dh;
+                w->contentRect.right += dh;
+                w->contentRect.top = std::max<int16_t>(39, static_cast<int16_t>(w->contentRect.top + dv));
+                w->contentRect.bottom = static_cast<int16_t>(w->contentRect.top + mem_.readRect(wPtr + 16).height());
+                MacRect portBounds = {
+                    static_cast<int16_t>(-w->contentRect.top),
+                    static_cast<int16_t>(-w->contentRect.left),
+                    static_cast<int16_t>(SCREEN_HEIGHT - w->contentRect.top),
+                    static_cast<int16_t>(SCREEN_WIDTH - w->contentRect.left)
+                };
+                mem_.writeRect(wPtr + 8, portBounds);
+                redrawDesktopAndWindows();
+            }
+            return true;
+        }
+        case 0xA922: { // _BeginUpdate(win)
+            uint32_t wPtr = cpu_.pop32();
+            if (auto* w = findWindowByPtr(wPtr)) {
+                w->needsUpdate = false;
+                GrafState saved = qd_.state();
+                qd_.resetClip();
+                qd_.setOrigin(0, 0);
+                qd_.drawWindowFrame(w->contentRect, w->title, (w == frontWindow()), w->hasGoAway, false);
+                qd_.state() = saved;
+            }
+            return true;
+        }
+        case 0xA923: { // _EndUpdate(win)
+            cpu_.pop32();
+            drawAppChrome();
+            return true;
+        }
+        case 0xA928: { // _InvalRect(r)
+            cpu_.pop32();
+            if (auto* w = findWindowByPtr(currentPort_)) w->needsUpdate = true;
+            return true;
+        }
+        case 0xA92A: { // _ValidRect(r)
+            cpu_.pop32();
+            return true;
+        }
+        case 0xA904: { // _DrawGrowIcon(win)
+            cpu_.pop32();
+            return true;
+        }
+        case 0xA91C: { // _HiliteWindow(win, fHilite)
+            cpu_.pop16();
+            cpu_.pop32();
+            return true;
+        }
+        case 0xA910: { // _GetWMgrPort(VAR wPort)
+            uint32_t p = cpu_.pop32();
+            if (p) mem_.write32(p, screenPort_);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Toolbox::handleMenuTrap(uint16_t op) {
+    switch (op) {
+        case 0xA930: // _InitMenus
+        case 0xA934: // _ClearMenuBar
+            menus_.clear();
+            hilitedMenuID_ = 0;
+            return true;
+        case 0xA931: { // _NewMenu(menuID, menuTitle) -> MenuHandle
+            uint32_t titlePtr = cpu_.pop32();
+            int16_t menuID = static_cast<int16_t>(cpu_.pop16());
+            uint32_t h = mem_.newHandle(16, true);
+            mem_.write16(mem_.derefHandle(h), static_cast<uint16_t>(menuID));
+            HLEMenu m;
+            m.handle = h;
+            m.menuID = menuID;
+            m.title = mem_.readPString(titlePtr);
+            menus_.push_back(m);
+            mem_.write32(cpu_.a[7], h);
+            return true;
+        }
+        case 0xA933: { // _AppendMenu(menu, data)
+            uint32_t dataPtr = cpu_.pop32();
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            std::string data = mem_.readPString(dataPtr);
+            for (auto& m : menus_) {
+                if (m.handle == h) {
+                    size_t pos = 0;
+                    while (pos < data.size()) {
+                        size_t sep = data.find(';', pos);
+                        if (sep == std::string::npos) sep = data.size();
+                        std::string itemStr = data.substr(pos, sep - pos);
+                        if (!itemStr.empty()) {
+                            HLEMenuItem it;
+                            if (itemStr[0] == '(') { it.enabled = false; itemStr.erase(0, 1); }
+                            size_t slash = itemStr.find('/');
+                            if (slash != std::string::npos && slash + 1 < itemStr.size()) {
+                                it.cmdKey = itemStr[slash + 1];
+                                itemStr = itemStr.substr(0, slash);
+                            }
+                            it.isSeparator = (!itemStr.empty() && itemStr[0] == '-');
+                            it.text = itemStr;
+                            m.items.push_back(it);
+                        }
+                        pos = sep + 1;
+                    }
+                    break;
+                }
+            }
+            return true;
+        }
+        case 0xA935: { // _InsertMenu(menu, beforeID)
+            cpu_.pop16();
+            cpu_.pop32();
+            return true;
+        }
+        case 0xA937: // _DrawMenuBar
+            drawAppMenuBar();
+            return true;
+        case 0xA938: { // _HiliteMenu(menuID)
+            hilitedMenuID_ = static_cast<int16_t>(cpu_.pop16());
+            drawAppMenuBar();
+            return true;
+        }
+        case 0xA93D: { // _MenuSelect(startPt) -> long (menuID<<16 | item)
+            uint32_t ptVal = cpu_.pop32();
+            int16_t h = static_cast<int16_t>(ptVal & 0xFFFF);
+            uint32_t result = 0;
+            int x = 10;
+            for (const auto& m : menus_) {
+                int w = BitmapFonts::stringWidth(FONT_CHICAGO, m.title);
+                if (h >= x - 6 && h <= x + w + 6 && !m.items.empty()) {
+                    // For simple click on menu bar in 68k app, pick first enabled item (e.g., Quit or About)
+                    result = (static_cast<uint32_t>(static_cast<uint16_t>(m.menuID)) << 16) | 1u;
+                    break;
+                }
+                x += w + 14;
+            }
+            mem_.write32(cpu_.a[7], result);
+            return true;
+        }
+        case 0xA93E: { // _MenuKey(ch) -> long
+            char ch = static_cast<char>(cpu_.pop16() & 0xFF);
+            if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+            uint32_t result = 0;
+            for (const auto& m : menus_) {
+                for (size_t i = 0; i < m.items.size(); ++i) {
+                    char k = m.items[i].cmdKey;
+                    if (k >= 'a' && k <= 'z') k = static_cast<char>(k - 'a' + 'A');
+                    if (k == ch && ch != 0) {
+                        result = (static_cast<uint32_t>(static_cast<uint16_t>(m.menuID)) << 16) | static_cast<uint32_t>(i + 1);
+                        break;
+                    }
+                }
+                if (result) break;
+            }
+            mem_.write32(cpu_.a[7], result);
+            return true;
+        }
+        case 0xA94D: { cpu_.pop32(); cpu_.pop32(); return true; } // _AddResMenu
+    }
+    return false;
+}
+
+bool Toolbox::handleEventTrap(uint16_t op) {
+    auto writeEventRecord = [&](uint32_t evPtr, const MacEvent& ev) {
+        mem_.write16(evPtr + 0, ev.what);
+        mem_.write32(evPtr + 2, ev.message);
+        mem_.write32(evPtr + 6, ev.when);
+        mem_.writePoint(evPtr + 10, ev.where);
+        mem_.write16(evPtr + 14, ev.modifiers);
+    };
+
+    switch (op) {
+        case 0xA970: // _GetNextEvent(eventMask, VAR theEvent) -> Boolean
+        case 0xA971: // _EventAvail(eventMask, VAR theEvent) -> Boolean
+        case 0xA860: { // _WaitNextEvent(eventMask, VAR theEvent, sleep, mouseRgn) -> Boolean
+            if (op == 0xA860) {
+                cpu_.pop32(); // mouseRgn
+                cpu_.pop32(); // sleep
+            }
+            uint32_t evPtr = cpu_.pop32();
+            uint16_t mask  = cpu_.pop16();
+
+            MacEvent out;
+            out.what = nullEvent;
+            out.when = ticks_;
+            out.where = mousePos_;
+            out.modifiers = curModifiers_;
+            bool gotEvent = false;
+
+            // Check queued user events first
+            for (auto it = events_.begin(); it != events_.end(); ++it) {
+                if ((mask & (1u << it->what)) != 0) {
+                    out = *it;
+                    if (op != 0xA971) events_.erase(it);
+                    gotEvent = true;
+                    break;
+                }
+            }
+
+            // If no user event, synthesize updateEvt for any dirty window!
+            if (!gotEvent && (mask & (1u << updateEvt))) {
+                for (auto& w : windows_) {
+                    if (w.visible && w.needsUpdate) {
+                        out.what = updateEvt;
+                        out.message = w.ptr;
+                        out.when = ticks_;
+                        out.where = mousePos_;
+                        out.modifiers = curModifiers_;
+                        gotEvent = true;
+                        break;
+                    }
+                }
+            }
+
+            writeEventRecord(evPtr, out);
+            mem_.write16(cpu_.a[7], gotEvent ? 0x0100 : 0x0000);
+            return true;
+        }
+        case 0xA972: { // _GetMouse(VAR mouseLoc)
+            uint32_t ptPtr = cpu_.pop32();
+            syncQuickDrawFromPort(currentPort_);
+            MacPoint local = {
+                static_cast<int16_t>(mousePos_.v - qd_.state().origin.v),
+                static_cast<int16_t>(mousePos_.h - qd_.state().origin.h)
+            };
+            mem_.writePoint(ptPtr, local);
+            return true;
+        }
+        case 0xA973: // _StillDown() -> Boolean
+        case 0xA974: // _Button() -> Boolean
+        case 0xA977: { // _WaitMouseUp() -> Boolean
+            mem_.write16(cpu_.a[7], mouseBtnDown_ ? 0x0100 : 0x0000);
+            return true;
+        }
+        case 0xA975: { // _TickCount() -> uint32
+            mem_.write32(cpu_.a[7], ticks_);
+            return true;
+        }
+        case 0xA976: { // _GetKeys(VAR theKeys)
+            uint32_t p = cpu_.pop32();
+            if (p) mem_.zeroBytes(p, 16);
+            return true;
+        }
+        case 0xA9B3: { cpu_.pop32(); cpu_.pop32(); return true; } // _SystemClick
+        case 0xA9B4: return true; // _SystemTask
+        case 0xA9B2: { cpu_.pop32(); mem_.write16(cpu_.a[7], 0x0000); return true; } // _SystemEvent
+    }
+    return false;
+}
+
+uint32_t Toolbox::loadResourceHandle(uint32_t type, int16_t id) {
+    ResourceEntry* e = appResources_.find(type, id);
+    if (!e) {
+        mem_.write16(lm::ResErr, static_cast<uint16_t>(-192)); // resNotFound
+        return 0;
+    }
+    if (!e->handle) {
+        e->handle = mem_.newHandle(static_cast<uint32_t>(e->data.size()), false);
+        if (e->handle) {
+            mem_.writeBytes(mem_.derefHandle(e->handle), e->data.data(), static_cast<uint32_t>(e->data.size()));
+        }
+    }
+    mem_.write16(lm::ResErr, 0);
+    return e->handle;
+}
+
+bool Toolbox::handleResourceTrap(uint16_t op) {
+    switch (op) {
+        case 0xA9A0: // _GetResource(theType, theID) -> Handle
+        case 0xA81F: { // _Get1Resource
+            int16_t id = static_cast<int16_t>(cpu_.pop16());
+            uint32_t type = cpu_.pop32();
+            uint32_t h = loadResourceHandle(type, id);
+            mem_.write32(cpu_.a[7], h);
+            return true;
+        }
+        case 0xA9A2: { cpu_.pop32(); return true; } // _LoadResource
+        case 0xA9A3: { cpu_.pop32(); return true; } // _ReleaseResource
+        case 0xA9AF: { // _ResError() -> int16
+            mem_.write16(cpu_.a[7], mem_.read16(lm::ResErr));
+            return true;
+        }
+        case 0xA9F0: { // _LoadSeg(segID)
+            int16_t segID = static_cast<int16_t>(cpu_.pop16());
+            uint32_t retAddr = cpu_.pop32(); // Points right after 0xA9F0 (retAddr - 8 is start of JT entry)
+            uint32_t jtEntry = retAddr - 8;
+            uint16_t entryOffset = mem_.read16(jtEntry);
+            uint32_t codeAddr = loadCodeSegment(segID);
+            if (codeAddr) {
+                cpu_.pc = codeAddr + entryOffset;
+            } else {
+                cpu_.halted = true;
+                cpu_.lastError = "LoadSeg failed for CODE " + std::to_string(segID);
+            }
+            return true;
+        }
+        case 0xA9F1: { cpu_.pop32(); return true; } // _UnloadSeg
+        case 0xA9F4: { // _ExitToShell
+            stopApplication();
+            if (onExitToShell) onExitToShell();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Toolbox::handleControlDialogTrap(uint16_t op) {
+    switch (op) {
+        case 0xA97B: // _InitDialogs(resumeProc)
+            cpu_.pop32();
+            return true;
+        case 0xA9CC: // _TEInit
+            return true;
+        case 0xA98B: { // _ParamText(p0, p1, p2, p3)
+            cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); cpu_.pop32();
+            return true;
+        }
+        case 0xA985: // _Alert
+        case 0xA986: // _StopAlert
+        case 0xA987: // _NoteAlert
+        case 0xA988: { // _CautionAlert
+            cpu_.pop32(); // filterProc
+            cpu_.pop16(); // alertID
+            beepPending_ = true;
+            mem_.write16(cpu_.a[7], 1); // OK button
+            return true;
+        }
+        case 0xA969: { cpu_.pop32(); return true; } // _DrawControls
+    }
+    return false;
+}
+
+bool Toolbox::handleUtilityTrap(uint16_t op) {
+    switch (op) {
+        case 0xA9C8: { // _SysBeep(duration)
+            cpu_.pop16();
+            beepPending_ = true;
+            return true;
+        }
+        case 0xA9E7: // _MoreMasters
+            return true;
+        case 0xA9EE: { // _Pack7 (NumToString / StringToNum)
+            int16_t sel = static_cast<int16_t>(cpu_.pop16());
+            if (sel == 0) { // NumToString: D0 = num, A0 = strPtr
+                int32_t num = static_cast<int32_t>(cpu_.d[0]);
+                mem_.writePString(cpu_.a[0], std::to_string(num));
+            } else if (sel == 1) { // StringToNum: A0 = strPtr -> D0 = num
+                std::string s = mem_.readPString(cpu_.a[0]);
+                try { cpu_.d[0] = static_cast<uint32_t>(std::stoi(s)); } catch (...) { cpu_.d[0] = 0; }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace mac
