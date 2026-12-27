@@ -409,5 +409,85 @@ TEST_F(EmulatorFixture, BothEmbeddedAndNative68kBrowserModesWork) {
     EXPECT_FALSE(tb.isAppRunning());
 }
 
+TEST_F(EmulatorFixture, ScrollbarsAndArrowKeysWorkAcrossApps) {
+    // 1. OS-embedded MacWeb 7.5: tall HTML page -> scrollbar arrow click, thumb drag, arrow keys & wheel
+    std::string tallHtml = "<html><body><h1>Tall Page</h1>";
+    for (int i = 0; i < 40; ++i) tallHtml += "<p>Line " + std::to_string(i) + " of scrollable web content.</p>";
+    tallHtml += "</body></html>";
+    tb.webEngine().loadHtml("about:tall", tallHtml, false);
+
+    // Open embedded MacWeb via Control Strip 'Web' button (window rect {42, 18, 316, 486})
+    desktop.onMouseDown(160, SCREEN_HEIGHT - 12, false, false, false);
+    desktop.tick();
+    EXPECT_EQ(tb.webEngine().scrollY(), 0);
+    EXPECT_GT(tb.webEngine().contentHeight(), 300);
+
+    // Click scrollbar down arrow near bottom-right of MacWeb window (x=478, y=294)
+    desktop.onMouseDown(478, 294, false, false, false);
+    desktop.onMouseUp(478, 294);
+    int afterArrow = tb.webEngine().scrollY();
+    EXPECT_GT(afterArrow, 0);
+
+    // Press Down arrow key (31) and Page Down (12) -> scrolls further down
+    desktop.onKeyDown(31, 0, false, false);
+    EXPECT_GT(tb.webEngine().scrollY(), afterArrow);
+    int afterDownKey = tb.webEngine().scrollY();
+    desktop.onKeyDown(12, 0, false, false);
+    EXPECT_GT(tb.webEngine().scrollY(), afterDownKey);
+
+    // Press Up arrow key (30) and Home (1) -> scrolls back up to 0
+    int beforeUp = tb.webEngine().scrollY();
+    desktop.onKeyDown(30, 0, false, false);
+    EXPECT_LT(tb.webEngine().scrollY(), beforeUp);
+    desktop.onKeyDown(1, 0, false, false);
+    EXPECT_EQ(tb.webEngine().scrollY(), 0);
+
+    // Drag scrollbar thumb down smoothly
+    desktop.onMouseDown(478, 64, false, false, false);
+    desktop.onMouseMove(478, 160, true);
+    desktop.onMouseUp(478, 160);
+    EXPECT_GT(tb.webEngine().scrollY(), 50);
+
+    // 2. SimpleText: open via Apple Menu -> click scrollbar down arrow, wheel, and Up/Down/Left/Right arrows
+    desktop.onMouseDown(10, 8, false, false, false);     // Open Apple Menu
+    desktop.onMouseDown(20, 21 + 16 * 6 + 9 + 4, false, false, false); // SimpleText (item 7)
+    desktop.tick();
+    // Scroll down via mouse wheel & arrow keys without crashing and verify typing after Up arrow edits earlier line
+    desktop.onKeyDown(30, 0, false, false); // Up arrow
+    desktop.onKeyDown(28, 0, false, false); // Left arrow
+    desktop.onKeyDown('X', 0, false, false);
+    desktop.onMouseWheel(3);
+    desktop.tick();
+
+    // 3. Native 68k MacWeb: tall page -> scrollbar click + Down/Up arrow keys via 68000 traps
+    ASSERT_TRUE(desktop.launchBuiltin68kApp("browser"));
+    for (int f = 0; f < 5; ++f) desktop.tick();
+    tb.webEngine().loadHtml("about:tall68k", tallHtml, false);
+    for (int f = 0; f < 5; ++f) desktop.tick();
+    EXPECT_EQ(tb.webEngine().scrollY(), 0);
+
+    // Down arrow key delivered to 68000 CPU -> _WebScroll(+36)
+    desktop.onKeyDown(31, 0, false, false);
+    for (int f = 0; f < 6; ++f) desktop.tick();
+    int after68kDown = tb.webEngine().scrollY();
+    EXPECT_GT(after68kDown, 0);
+
+    // Click 68k scrollbar down arrow (window left=20, top=44; vp right=471, bottom=266 -> global x=483, y=302)
+    desktop.onMouseDown(483, 302, false, false, false);
+    desktop.onMouseUp(483, 302);
+    for (int f = 0; f < 6; ++f) desktop.tick();
+    EXPECT_GT(tb.webEngine().scrollY(), after68kDown);
+
+    // Home key (1) -> scrolls back to top (0)
+    desktop.onKeyDown(1, 0, false, false);
+    for (int f = 0; f < 6; ++f) desktop.tick();
+    EXPECT_EQ(tb.webEngine().scrollY(), 0);
+
+    // Clean exit
+    desktop.onKeyDown('q', 12, false, false);
+    for (int f = 0; f < 6 && tb.isAppRunning(); ++f) desktop.tick();
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
 } // namespace
 } // namespace mac

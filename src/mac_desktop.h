@@ -40,6 +40,7 @@ struct DeskWindow {
     bool zoomed = false;
     int volumeIndex = -1; // For FinderVolume
     int selectedItem = -1;
+    int scrollY = 0;      // Vertical scroll offset (px) for Finder, SimpleText, Stickies
 };
 
 struct DesktopIcon {
@@ -119,11 +120,13 @@ private:
     int openMenu_ = -1;     // -1=none, 0=Apple, 1=File, 2=Edit, 3=View, 4=Special
     int hoverMenuItem_ = -1;
 
-    // Window dragging state
+    // Window & scrollbar dragging state
     int dragWinId_ = -1;
     int dragOffX_ = 0;
     int dragOffY_ = 0;
     int dragIconIdx_ = -1;
+    int dragScrollWinId_ = -1;
+    int dragScrollGrabY_ = 0;
 
     std::vector<DesktopIcon> desktopIcons_;
     std::vector<DeskWindow> windows_;
@@ -172,10 +175,12 @@ private:
 
     // Note Pad (8 pages)
     std::array<std::string, 8> notePages_;
+    std::array<size_t, 8> noteCursors_{};
     int notePage_ = 0;
 
     // Mac OS 7.5.5 Stickies
     std::string stickyText_;
+    size_t stickyCursor_ = 0;
     int stickyColor_ = 0; // 0=Yellow, 1=Blue, 2=Green, 3=Pink
 
     // Mac OS 7.5.5 Control Strip (bottom-left collapsible bar)
@@ -183,6 +188,7 @@ private:
 
     // Embedded MacWeb 7.5 URL bar state (backed by tb_.webEngine())
     std::string webUrlInput_ = "about:home";
+    size_t webUrlCursor_ = 10;
     bool webUrlFocused_ = false;
 
     // Status message toast
@@ -240,6 +246,19 @@ private:
     void handleControlPanelClick(const DeskWindow& w, int lx, int ly);
     void handleAboutClick(const DeskWindow& w, int lx, int ly);
     void handleTeachTextClick(const DeskWindow& w, int lx, int ly);
+
+    // Scrollbar & text layout helpers
+    bool windowHasVScrollBar(const DeskWindow& w) const;
+    MacRect windowVScrollRect(const DeskWindow& w) const;
+    void getWindowScrollMetrics(const DeskWindow& w, int& scrollPos, int& maxScroll, int& pageSize) const;
+    void setWindowScrollY(DeskWindow& w, int newScrollY);
+    void scrollWindowBy(DeskWindow& w, int deltaY);
+    bool handleVScrollBarDown(DeskWindow& w, int gx, int gy);
+    void handleVScrollBarDrag(DeskWindow& w, int gy);
+    int computeWrappedTextHeight(const std::string& text, int16_t fontId, int maxX) const;
+    size_t moveTextCursorVertically(const std::string& text, size_t cursor, int dir, int16_t fontId, int maxX) const;
+    size_t hitTestTextCursor(const std::string& text, int clickX, int clickY, int16_t fontId, int startY, int maxX, int scrollY) const;
+    void ensureTextCursorVisible(DeskWindow& w, const std::string& text, size_t cursor, int16_t fontId, int startY, int maxX, int viewH);
 
     // Paint primitives on paintCanvas_
     void paintPlot(int x, int y, bool usePat = true);

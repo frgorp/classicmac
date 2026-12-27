@@ -106,7 +106,8 @@ ResourceFork M68kAsm::buildMacApp(uint32_t globalsBelowA5) {
 //   -340(A5)  : String buffer (64 bytes)
 
 static void emitStandardMacInit(M68kAsm& a, const std::string& titleLabel,
-                                int16_t top, int16_t left, int16_t bottom, int16_t right) {
+                                int16_t top, int16_t left, int16_t bottom, int16_t right,
+                                int16_t procID = 0) {
     // InitGraf(&qd.thePort) where qd.thePort is at -4(A5)
     a.pea_a5(-4);
     a.trap(0xA86E); // _InitGraf
@@ -158,7 +159,7 @@ static void emitStandardMacInit(M68kAsm& a, const std::string& titleLabel,
     a.pea_a5(-256);              // boundsRect
     a.pea_pc(titleLabel);        // title
     a.moveW_imm_to_sp(0x0100);   // visible = true
-    a.moveW_imm_to_sp(0);        // procID = documentProc
+    a.moveW_imm_to_sp(procID);   // procID (0=documentProc, 4=noGrowDocProc)
     a.moveL_imm_to_sp(0xFFFFFFFFu); // behind = -1 (front)
     a.moveW_imm_to_sp(0x0100);   // goAwayFlag = true
     a.clrL_to_sp();              // refCon = 0
@@ -649,7 +650,7 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     M68kAsm a;
     // MacWeb (68000 Native): Genuine 68000 machine-code Mac browser invoking HLE Web Extension traps!
     // Window content area: 472 x 284 at (top=44, left=20, bottom=328, right=492)
-    emitStandardMacInit(a, "str_title", 44, 20, 328, 492);
+    emitStandardMacInit(a, "str_title", 44, 20, 328, 492, 4);
 
     // Navigate to about:home initially
     a.pea_pc("str_home_url");
@@ -707,10 +708,10 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(42); a.trap(0xA893);
     a.moveW_imm_to_sp(472); a.moveW_imm_to_sp(42); a.trap(0xA891);
 
-    // Render litehtml + QuickJS page into viewport rect (4, 44, 468, 266)
+    // Render litehtml + QuickJS page + interactive Mac scrollbar into viewport rect (2, 43, 471, 266)
     a.pea_a5(-256);
-    a.moveW_imm_to_sp(4); a.moveW_imm_to_sp(44);
-    a.moveW_imm_to_sp(468); a.moveW_imm_to_sp(266);
+    a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(43);
+    a.moveW_imm_to_sp(471); a.moveW_imm_to_sp(266);
     a.trap(0xA8A7);
     a.pea_a5(-256);
     a.trap(0xA8F1); // _WebRender(&viewport)
@@ -750,8 +751,12 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.cmpW_imm_d('Q', 0); a.beq("do_exit");
     a.cmpW_imm_d(27, 0);  a.beq("do_exit");
     a.cmpW_imm_d(31, 0);  a.beq("key_down");  // Down arrow
-    a.cmpW_imm_d(' ', 0); a.beq("key_down");
     a.cmpW_imm_d(30, 0);  a.beq("key_up");    // Up arrow
+    a.cmpW_imm_d(12, 0);  a.beq("key_pgdn");  // Page Down
+    a.cmpW_imm_d(' ', 0); a.beq("key_pgdn");  // Space
+    a.cmpW_imm_d(11, 0);  a.beq("key_pgup");  // Page Up
+    a.cmpW_imm_d(1, 0);   a.beq("key_home");  // Home
+    a.cmpW_imm_d(4, 0);   a.beq("key_end");   // End
     a.cmpW_imm_d('m', 0); a.beq("go_repo");
     a.cmpW_imm_d('h', 0); a.beq("go_home");
     a.cmpW_imm_d('b', 0); a.beq("go_back");
@@ -786,10 +791,10 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.bra("key_down");
 
     a.label("check_viewport_click");
-    // Forward click into litehtml viewport!
+    // Forward click into litehtml viewport + built-in scrollbar!
     a.pea_a5(-256);
-    a.moveW_imm_to_sp(4); a.moveW_imm_to_sp(44);
-    a.moveW_imm_to_sp(468); a.moveW_imm_to_sp(266);
+    a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(43);
+    a.moveW_imm_to_sp(471); a.moveW_imm_to_sp(266);
     a.trap(0xA8A7);
     a.moveL_a5_to_sp(-230);
     a.pea_a5(-256);
@@ -801,15 +806,19 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.label("go_repo");   a.pea_pc("str_repo_url"); a.trap(0xA8F0); a.bra("redraw");
     a.label("go_jstest"); a.pea_pc("str_js_url");   a.trap(0xA8F0); a.bra("redraw");
     a.label("go_togjs");  a.trap(0xA8F5);           a.bra("redraw");
-    a.label("key_up");    a.moveW_imm_to_sp(-48); a.trap(0xA8F3); a.bra("redraw");
-    a.label("key_down");  a.moveW_imm_to_sp(48);  a.trap(0xA8F3); a.bra("redraw");
+    a.label("key_up");    a.moveW_imm_to_sp(-36);   a.trap(0xA8F3); a.bra("redraw");
+    a.label("key_down");  a.moveW_imm_to_sp(36);    a.trap(0xA8F3); a.bra("redraw");
+    a.label("key_pgup");  a.moveW_imm_to_sp(-180);  a.trap(0xA8F3); a.bra("redraw");
+    a.label("key_pgdn");  a.moveW_imm_to_sp(180);   a.trap(0xA8F3); a.bra("redraw");
+    a.label("key_home");  a.moveW_imm_to_sp(-30000); a.trap(0xA8F3); a.bra("redraw");
+    a.label("key_end");   a.moveW_imm_to_sp(30000);  a.trap(0xA8F3); a.bra("redraw");
 
-    // Periodically refresh (every 10 ticks) so async HTTPS loads appear automatically!
+    // Periodically refresh (every 4 ticks) so async HTTPS loads & scrollbar drags update smoothly!
     a.label("check_refresh");
     a.clrL_to_sp(); a.trap(0xA975); a.moveL_from_sp(0);
     a.moveL_a5_d(-298, 1);
     a.subW_d_d(1, 0);
-    a.cmpW_imm_d(10, 0);
+    a.cmpW_imm_d(4, 0);
     a.blt("ev_loop");
     a.clrL_to_sp(); a.trap(0xA975); a.moveL_from_sp(0);
     a.moveL_d_a5(0, -298);

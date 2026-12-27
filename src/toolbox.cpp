@@ -611,6 +611,7 @@ void Toolbox::postMouseDown(int x, int y, uint16_t modifiers) {
 void Toolbox::postMouseUp(int x, int y, uint16_t modifiers) {
     mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
     mouseBtnDown_ = false;
+    web_.endScrollbarDrag();
     curModifiers_ = modifiers | 0x0080u;
     mem_.writePoint(lm::Mouse, mousePos_);
     mem_.write8(lm::MBState, 0x80);
@@ -628,6 +629,9 @@ void Toolbox::postMouseMove(int x, int y, bool buttonDown) {
     mouseBtnDown_ = buttonDown;
     mem_.writePoint(lm::Mouse, mousePos_);
     mem_.write8(lm::MBState, buttonDown ? 0x00 : 0x80);
+    if (buttonDown && web_.isDraggingScrollbar()) {
+        web_.handleScrollbarDrag(y);
+    }
 }
 
 void Toolbox::postKeyDown(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers) {
@@ -1133,7 +1137,7 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             uint32_t rPtr = cpu_.pop32();
             web_.poll();
             syncQuickDrawFromPort(currentPort_);
-            web_.render(mem_.readRect(rPtr));
+            web_.render(mem_.readRect(rPtr), true);
             return true;
         }
         case 0xA8F2: { // _WebClick(localPtLong, viewportRectPtr)
@@ -1143,7 +1147,7 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             int16_t lh = static_cast<int16_t>(ptVal & 0xFFFF);
             MacRect vp = mem_.readRect(rPtr);
             if (vp.contains(lh, lv)) {
-                web_.handleClick(lh - vp.left, lv - vp.top, vp);
+                web_.handleClick(lh - vp.left, lv - vp.top, vp, true);
             }
             return true;
         }

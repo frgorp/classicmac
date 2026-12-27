@@ -40,10 +40,13 @@ public:
     bool poll();
 
     // Layout & Rendering into the currently active QuickDraw GrafPort at local rect `viewport`
-    void render(const MacRect& viewport);
+    void render(const MacRect& viewport, bool drawScrollbar = false);
 
     // Input interactions (coordinates relative to viewport top-left!)
-    bool handleClick(int vx, int vy, const MacRect& viewport);
+    bool handleClick(int vx, int vy, const MacRect& viewport, bool hasScrollbar = false);
+    bool handleScrollbarDrag(int globalY);
+    void endScrollbarDrag() { draggingScrollbar_ = false; }
+    bool isDraggingScrollbar() const { return draggingScrollbar_; }
     void scrollBy(int dy);
     void scrollTo(int y);
 
@@ -83,6 +86,12 @@ private:
     int contentHeight_ = 0;
     bool jsEnabled_ = true;
     std::vector<std::string> jsConsole_;
+
+    // Built-in scrollbar drag state (used by native 68k MacWeb)
+    bool draggingScrollbar_ = false;
+    int sbGrabOffsetY_ = 0;
+    MacRect lastGlobalSbRect_{};
+    int lastSbPageH_ = 200;
 
     // Async HTTP fetch state
     std::atomic<bool> loading_{false};

@@ -702,9 +702,12 @@ void WebEngine::scrollTo(int y) {
     scrollY_ = std::clamp(y, 0, maxScroll);
 }
 
-void WebEngine::render(const MacRect& viewport) {
-    int vw = std::max(120, viewport.width());
-    int vh = std::max(60, viewport.height());
+void WebEngine::render(const MacRect& viewport, bool drawScrollbar) {
+    int sbW = drawScrollbar ? 16 : 0;
+    MacRect contentVp = {viewport.top, viewport.left, viewport.bottom,
+                         static_cast<int16_t>(std::max<int>(viewport.left + 40, viewport.right - sbW))};
+    int vw = std::max(100, contentVp.width());
+    int vh = std::max(60, contentVp.height());
     container_->clientRect = {0, 0, static_cast<int16_t>(vh), static_cast<int16_t>(vw)};
 
     if (!doc_ || std::abs(vw - layoutWidth_) > 4) {
@@ -712,12 +715,12 @@ void WebEngine::render(const MacRect& viewport) {
     }
 
     GrafState saved = qd_.state();
-    // Intersect current clip rect with global viewport rect
+    // Intersect current clip rect with global content viewport rect
     MacRect gvp = {
-        static_cast<int16_t>(viewport.top + saved.origin.v),
-        static_cast<int16_t>(viewport.left + saved.origin.h),
-        static_cast<int16_t>(viewport.bottom + saved.origin.v),
-        static_cast<int16_t>(viewport.right + saved.origin.h)
+        static_cast<int16_t>(contentVp.top + saved.origin.v),
+        static_cast<int16_t>(contentVp.left + saved.origin.h),
+        static_cast<int16_t>(contentVp.bottom + saved.origin.v),
+        static_cast<int16_t>(contentVp.right + saved.origin.h)
     };
     MacRect clip = {
         std::max(saved.clipRect.top, gvp.top),
@@ -726,19 +729,59 @@ void WebEngine::render(const MacRect& viewport) {
         std::min(saved.clipRect.right, gvp.right)
     };
     qd_.setClipRect(clip);
-    qd_.fillRect(viewport, QuickDraw::PAT_WHITE);
+    qd_.fillRect(contentVp, QuickDraw::PAT_WHITE);
 
     if (doc_) {
-        container_->originOffsetX = viewport.left;
-        container_->originOffsetY = viewport.top - scrollY_;
+        container_->originOffsetX = contentVp.left;
+        container_->originOffsetY = contentVp.top - scrollY_;
         litehtml::position clipPos(0, scrollY_, vw, vh);
         doc_->draw(0, 0, 0, &clipPos);
     }
 
     qd_.state() = saved;
+
+    if (drawScrollbar) {
+        MacRect sbRect = {viewport.top, contentVp.right, viewport.bottom, viewport.right};
+        int maxScroll = std::max(0, contentHeight_ - vh);
+        scrollY_ = std::clamp(scrollY_, 0, maxScroll);
+        lastGlobalSbRect_ = {
+            static_cast<int16_t>(sbRect.top + saved.origin.v),
+            static_cast<int16_t>(sbRect.left + saved.origin.h),
+            static_cast<int16_t>(sbRect.bottom + saved.origin.v),
+            static_cast<int16_t>(sbRect.right + saved.origin.h)
+        };
+        lastSbPageH_ = vh;
+        qd_.drawVScrollBar(sbRect, scrollY_, maxScroll, vh, true);
+    }
 }
 
-bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport) {
+bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScrollbar) {
+    if (hasScrollbar) {
+        int sbW = 16;
+        int contentW = std::max(40, viewport.width() - sbW);
+        if (vx >= contentW) {
+            int vh = std::max(60, viewport.height());
+            int maxScroll = std::max(0, contentHeight_ - vh);
+            if (maxScroll <= 0) return false;
+            MacRect sbLocal = {0, static_cast<int16_t>(contentW), static_cast<int16_t>(vh),
+                               static_cast<int16_t>(viewport.width())};
+            auto g = QuickDraw::computeVScrollBar(sbLocal, scrollY_, maxScroll, vh);
+            if (g.upBtn.contains(vx, vy)) {
+                scrollBy(-32);
+            } else if (g.downBtn.contains(vx, vy)) {
+                scrollBy(32);
+            } else if (!g.thumb.empty() && g.thumb.contains(vx, vy)) {
+                draggingScrollbar_ = true;
+                sbGrabOffsetY_ = vy - g.thumb.top;
+            } else if (vy < g.thumb.top) {
+                scrollBy(-std::max(32, vh - 24));
+            } else if (vy >= g.thumb.bottom) {
+                scrollBy(std::max(32, vh - 24));
+            }
+            return true;
+        }
+    }
+
     if (!doc_) return false;
     container_->clickedUrl.clear();
     litehtml::position::vector redrawBoxes;
@@ -752,8 +795,21 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport) {
         navigate(target, true);
         return true;
     }
-    (void)viewport;
     return false;
+}
+
+bool WebEngine::handleScrollbarDrag(int globalY) {
+    if (!draggingScrollbar_) return false;
+    int maxScroll = std::max(0, contentHeight_ - lastSbPageH_);
+    if (maxScroll <= 0) return false;
+    auto g = QuickDraw::computeVScrollBar(lastGlobalSbRect_, scrollY_, maxScroll, lastSbPageH_);
+    if (g.thumbRange <= 0) return false;
+    int desiredTop = std::clamp(globalY - sbGrabOffsetY_, static_cast<int>(g.track.top),
+                                static_cast<int>(g.track.top) + g.thumbRange);
+    int rel = desiredTop - g.track.top;
+    int newScroll = (rel * maxScroll + g.thumbRange / 2) / g.thumbRange;
+    scrollTo(newScroll);
+    return true;
 }
 
 } // namespace mac

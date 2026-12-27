@@ -182,6 +182,19 @@ public:
     void floodFill(const MacRect& bounds, int startX, int startY, const Pattern& pat);
 
     // Classic Macintosh UI helpers
+    struct ScrollBarGeom {
+        MacRect bar{};
+        MacRect upBtn{};
+        MacRect downBtn{};
+        MacRect track{};
+        MacRect thumb{};
+        int maxScroll = 0;
+        int thumbRange = 0;
+    };
+    static ScrollBarGeom computeVScrollBar(const MacRect& barRect, int scrollPos, int maxScroll, int pageSize);
+    void drawVScrollBar(const MacRect& barRect, int scrollPos, int maxScroll, int pageSize, bool active);
+    void drawHScrollBar(const MacRect& barRect, int scrollPos, int maxScroll, int pageSize, bool active);
+
     void drawDesktopCorners(); // Iconic rounded black corners of Classic Mac CRT!
     void drawMacOSLogo32(int dstX, int dstY); // Iconic Mac OS 7.5 Picasso blue/white face logo!
     void drawButton(const MacRect& r, const std::string& label, bool isDefault = false, bool pressed = false);

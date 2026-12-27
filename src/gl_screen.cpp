@@ -141,6 +141,7 @@ MacGLScreenWidget::MacGLScreenWidget(int X, int Y, int W, int H, Memory& mem, Qu
     : Fl_Gl_Window(X, Y, W, H), mem_(mem), qd_(qd), desktop_(desktop), pipeline_(pipeline),
       srcRGB_(SCREEN_WIDTH * SCREEN_HEIGHT * 3, 255) {
     mode(FL_RGB | FL_DOUBLE);
+    set_visible_focus();
 }
 
 MacGLScreenWidget::~MacGLScreenWidget() {
@@ -467,20 +468,40 @@ int MacGLScreenWidget::handle(int event) {
             redraw();
             return 1;
         }
-        case FL_KEYDOWN: {
+        case FL_KEYDOWN:
+        case FL_SHORTCUT: {
             int key = Fl::event_key();
-            bool shift = (Fl::event_state() & FL_SHIFT) != 0;
-            bool cmd   = (Fl::event_state() & (FL_CTRL | FL_META | FL_ALT)) != 0;
+            int state = Fl::event_state();
+            bool shift = (state & FL_SHIFT) != 0;
+            bool hostMod = (state & (FL_CTRL | FL_ALT)) != 0;
+            bool cmd = (state & (FL_CTRL | FL_META | FL_ALT)) != 0;
+
+            // Let Fl_Menu_Bar handle host Ctrl/Alt menu shortcuts (Ctrl+O, Ctrl+G, Ctrl+D, Ctrl+E, Ctrl+Q, etc.)
+            if (hostMod && key != FL_Left && key != FL_Right && key != FL_Up && key != FL_Down &&
+                key != FL_Home && key != FL_End && key != FL_Page_Up && key != FL_Page_Down) {
+                return 0;
+            }
+            if (key >= FL_F && key <= FL_F_Last) {
+                return 0; // Let F5 Pause/Resume menu shortcut pass through
+            }
+
             uint8_t ascii = 0;
             if (key == FL_BackSpace) ascii = 8;
+            else if (key == FL_Delete) ascii = 127;
             else if (key == FL_Enter || key == FL_KP_Enter) ascii = '\r';
             else if (key == FL_Escape) ascii = 27;
+            else if (key == FL_Home) ascii = 1;
+            else if (key == FL_End) ascii = 4;
+            else if (key == FL_Page_Up) ascii = 11;
+            else if (key == FL_Page_Down) ascii = 12;
             else if (key == FL_Left) ascii = 28;
             else if (key == FL_Right) ascii = 29;
             else if (key == FL_Up) ascii = 30;
             else if (key == FL_Down) ascii = 31;
             else if (Fl::event_length() > 0) ascii = static_cast<uint8_t>(Fl::event_text()[0]);
+
             if (ascii != 0) {
+                if (event == FL_SHORTCUT) take_focus();
                 desktop_.onKeyDown(ascii, static_cast<uint8_t>(key & 0x7F), shift, cmd);
                 redraw();
                 return 1;

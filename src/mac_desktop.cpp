@@ -724,6 +724,8 @@ void MacDesktop::reset(bool fastBoot) {
     hoverMenuItem_ = -1;
     dragWinId_ = -1;
     dragIconIdx_ = -1;
+    dragScrollWinId_ = -1;
+    dragScrollGrabY_ = 0;
     windows_.clear();
     nextWinId_ = 1;
 
@@ -749,6 +751,7 @@ void MacDesktop::reset(bool fastBoot) {
         {"QuickDraw (68k)", 3, "68k:qd"},
     };
     webUrlInput_ = "about:home";
+    webUrlCursor_ = webUrlInput_.size();
     webUrlFocused_ = false;
 
     // Init SimpleText default document
@@ -787,10 +790,12 @@ void MacDesktop::reset(bool fastBoot) {
     notePages_[0] = "Mac OS 7.5.5 Note Pad\n\nClick the folded corner\nat bottom-left to turn\npages! Type anything.";
     notePages_[1] = "Page 2:\n- Zero ROM required\n- Real 68000 CPU core\n- Color QuickDraw HLE";
     for (int i = 2; i < 8; ++i) notePages_[i].clear();
+    for (int i = 0; i < 8; ++i) noteCursors_[i] = notePages_[i].size();
     notePage_ = 0;
 
     // Init Mac OS 7.5.5 Stickies
     stickyText_ = "Mac OS 7.5.5 Stickies!\n\n- Double-click any window\n  title bar for WindowShade\n- Click color dot to tint\n- Type notes right here!";
+    stickyCursor_ = stickyText_.size();
     stickyColor_ = 0;
     controlStripExpanded_ = true;
 
@@ -1287,7 +1292,8 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
 
     // Clip to window content area and set origin to window top-left
     int rightInset = (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
-                      w.kind == DeskWinKind::TeachText || w.kind == DeskWinKind::WebBrowser) ? 16 : 1;
+                      w.kind == DeskWinKind::TeachText || w.kind == DeskWinKind::WebBrowser) ? 16
+                   : (w.kind == DeskWinKind::Stickies ? 14 : 1);
     int botInset   = (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
                       w.kind == DeskWinKind::TeachText || w.kind == DeskWinKind::WebBrowser) ? 16 : 1;
     MacRect clip = {
@@ -1335,6 +1341,13 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
 
     qd_.resetClip();
     qd_.setOrigin(0, 0);
+
+    // Draw live interactive Mac OS 7.5.5 vertical scrollbar over the right gutter!
+    if (windowHasVScrollBar(w)) {
+        int sPos = 0, maxS = 0, pageS = 1;
+        getWindowScrollMetrics(w, sPos, maxS, pageS);
+        qd_.drawVScrollBar(windowVScrollRect(w), sPos, maxS, pageS, active);
+    }
 }
 
 void MacDesktop::renderFinderWindow(const DeskWindow& w, bool active) {
@@ -1356,9 +1369,15 @@ void MacDesktop::renderFinderWindow(const DeskWindow& w, bool active) {
         const auto& mv = mountedVolumes_[w.volumeIndex];
         std::snprintf(hdr, sizeof(hdr), "%d items       %s (%u K)", itemCount, mv.format.c_str(), mv.totalBytes / 1024);
     }
-    qd_.drawCenteredString({0, 0, 17, static_cast<int16_t>(width)}, hdr);
-    qd_.moveTo(0, 17); qd_.lineTo(static_cast<int16_t>(width), 17);
-    qd_.moveTo(0, 19); qd_.lineTo(static_cast<int16_t>(width), 19);
+    qd_.drawCenteredString({0, 0, 17, static_cast<int16_t>(width - 16)}, hdr);
+    qd_.moveTo(0, 17); qd_.lineTo(static_cast<int16_t>(width - 16), 17);
+    qd_.moveTo(0, 19); qd_.lineTo(static_cast<int16_t>(width - 16), 19);
+
+    // Clip scrollable file area strictly below the 20px Finder info bar
+    MacRect savedClip = qd_.state().clipRect;
+    MacRect bodyClip = savedClip;
+    bodyClip.top = std::max(bodyClip.top, static_cast<int16_t>(w.rect.top + 20));
+    qd_.setClipRect(bodyClip);
 
     auto drawEntry = [&](int idx, const std::string& name, int iconType, const std::string& kindLabel) {
         bool sel = (w.selectedItem == idx);
@@ -1367,7 +1386,8 @@ void MacDesktop::renderFinderWindow(const DeskWindow& w, bool active) {
             int col = idx % cols;
             int row = idx / cols;
             int ix = 32 + col * 92;
-            int iy = 30 + row * 64;
+            int iy = 30 + row * 64 - w.scrollY;
+            if (iy + 52 < 18 || iy > w.rect.height() - 14) return;
 
             if (qd_.colorMode()) {
                 const char* const* art = (iconType == 1) ? colorArtPaintApp()
@@ -1398,7 +1418,8 @@ void MacDesktop::renderFinderWindow(const DeskWindow& w, bool active) {
                 qd_.drawStringAt(static_cast<int16_t>(lx), static_cast<int16_t>(ly + 8), name);
             }
         } else {
-            int ry = 24 + idx * 16;
+            int ry = 24 + idx * 16 - w.scrollY;
+            if (ry + 16 < 18 || ry > w.rect.height() - 14) return;
             MacRect rowR = {static_cast<int16_t>(ry), 2, static_cast<int16_t>(ry + 15), static_cast<int16_t>(width - 18)};
             if (sel) {
                 qd_.fillRect(rowR, QuickDraw::PAT_BLACK);
@@ -1425,6 +1446,7 @@ void MacDesktop::renderFinderWindow(const DeskWindow& w, bool active) {
                       isApp ? "68000 Application" : fourCCToString(f.fileType));
         }
     }
+    qd_.setClipRect(savedClip);
 }
 
 void MacDesktop::renderMacPaint(const DeskWindow& w) {
@@ -1510,18 +1532,27 @@ void MacDesktop::renderTeachText(const DeskWindow& w, bool active) {
         qd_.state().txMode = srcOr;
     }
 
-    // Text rendering with word/line wrap & blinking caret
+    // Text rendering with word/line wrap, vertical scroll offset & blinking caret
+    MacRect savedClip = qd_.state().clipRect;
+    MacRect textClip = savedClip;
+    textClip.top = std::max(textClip.top, static_cast<int16_t>(w.rect.top + 20));
+    qd_.setClipRect(textClip);
+
     qd_.state().txFont = textFont_;
     qd_.state().txMode = srcOr;
     int lh = BitmapFonts::lineHeight(textFont_) + 1;
+    int ascent = BitmapFonts::fontAscent(textFont_);
     int x = 8;
-    int y = 24 + BitmapFonts::fontAscent(textFont_);
-    int maxX = width - 12;
+    int y = 24 + ascent - w.scrollY;
+    int maxX = width - 24;
+    int visBottom = w.rect.height() - 16;
 
     for (size_t i = 0; i <= textDoc_.size(); ++i) {
         if (i == textCursor_ && active && ((frameCount_ / 20) & 1) == 0) {
-            qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y - BitmapFonts::fontAscent(textFont_)));
-            qd_.lineTo(static_cast<int16_t>(x), static_cast<int16_t>(y + 2));
+            if (y >= 16 && y - ascent <= visBottom) {
+                qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y - ascent));
+                qd_.lineTo(static_cast<int16_t>(x), static_cast<int16_t>(y + 2));
+            }
         }
         if (i == textDoc_.size()) break;
         char ch = textDoc_[i];
@@ -1535,11 +1566,13 @@ void MacDesktop::renderTeachText(const DeskWindow& w, bool active) {
             x = 8;
             y += lh;
         }
-        if (y > w.rect.height() - 4) break;
-        qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y));
-        qd_.drawChar(static_cast<uint8_t>(ch));
+        if (y >= 16 && y - ascent <= visBottom) {
+            qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y));
+            qd_.drawChar(static_cast<uint8_t>(ch));
+        }
         x += cw;
     }
+    qd_.setClipRect(savedClip);
 }
 
 void MacDesktop::renderCalculator(const DeskWindow& w) {
@@ -1638,11 +1671,12 @@ void MacDesktop::renderNotePad(const DeskWindow& w, bool active) {
     qd_.drawCenteredString({static_cast<int16_t>(height - 19), 0, static_cast<int16_t>(height - 5), static_cast<int16_t>(width)},
                            std::to_string(notePage_ + 1) + " of 8");
 
-    // Page text
+    // Page text with full cursor support
     const std::string& txt = notePages_[notePage_];
+    size_t cur = std::min(noteCursors_[notePage_], txt.size());
     int x = 8, y = 16;
     for (size_t i = 0; i <= txt.size(); ++i) {
-        if (i == txt.size() && active && ((frameCount_ / 20) & 1) == 0) {
+        if (i == cur && active && ((frameCount_ / 20) & 1) == 0) {
             qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y - 7));
             qd_.lineTo(static_cast<int16_t>(x), static_cast<int16_t>(y + 2));
         }
@@ -1658,7 +1692,7 @@ void MacDesktop::renderNotePad(const DeskWindow& w, bool active) {
 }
 
 void MacDesktop::renderStickies(const DeskWindow& w, bool active) {
-    int width = w.rect.width();
+    int width = w.rect.width() - 14;
     int height = w.rect.height();
     qd_.penNormal();
     static const RGBColor kStickyBg[4] = {
@@ -1673,29 +1707,41 @@ void MacDesktop::renderStickies(const DeskWindow& w, bool active) {
         qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
     }
 
-    // Small color-cycle button in bottom-right corner
-    MacRect colBtn = {static_cast<int16_t>(height - 16), static_cast<int16_t>(width - 48),
-                      static_cast<int16_t>(height - 4), static_cast<int16_t>(width - 6)};
+    // Small color-cycle button in bottom-right corner (left of scrollbar)
+    MacRect colBtn = {static_cast<int16_t>(height - 16), static_cast<int16_t>(width - 46),
+                      static_cast<int16_t>(height - 4), static_cast<int16_t>(width - 4)};
     qd_.fillRect(colBtn, QuickDraw::PAT_WHITE);
     qd_.frameRect(colBtn);
     qd_.state().txFont = FONT_GENEVA;
     qd_.drawCenteredString(colBtn, "Color");
 
-    int x = 8, y = 16;
+    MacRect savedClip = qd_.state().clipRect;
+    MacRect txtClip = savedClip;
+    txtClip.bottom = std::min(txtClip.bottom, static_cast<int16_t>(w.rect.bottom - 18));
+    qd_.setClipRect(txtClip);
+
+    size_t cur = std::min(stickyCursor_, stickyText_.size());
+    int lh = BitmapFonts::lineHeight(FONT_GENEVA) + 1;
+    int x = 8, y = 16 - w.scrollY;
+    int maxX = width - 8;
     for (size_t i = 0; i <= stickyText_.size(); ++i) {
-        if (i == stickyText_.size() && active && ((frameCount_ / 20) & 1) == 0) {
-            qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y - 7));
-            qd_.lineTo(static_cast<int16_t>(x), static_cast<int16_t>(y + 2));
+        if (i == cur && active && ((frameCount_ / 20) & 1) == 0) {
+            if (y >= 4 && y <= height - 16) {
+                qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y - 7));
+                qd_.lineTo(static_cast<int16_t>(x), static_cast<int16_t>(y + 2));
+            }
         }
         if (i == stickyText_.size()) break;
-        if (stickyText_[i] == '\n') { x = 8; y += 11; continue; }
+        if (stickyText_[i] == '\n') { x = 8; y += lh; continue; }
         int cw = BitmapFonts::charWidth(FONT_GENEVA, static_cast<uint8_t>(stickyText_[i]));
-        if (x + cw > width - 8) { x = 8; y += 11; }
-        if (y > height - 20) break;
-        qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y));
-        qd_.drawChar(static_cast<uint8_t>(stickyText_[i]));
+        if (x + cw > maxX) { x = 8; y += lh; }
+        if (y >= 4 && y <= height - 16) {
+            qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y));
+            qd_.drawChar(static_cast<uint8_t>(stickyText_[i]));
+        }
         x += cw;
     }
+    qd_.setClipRect(savedClip);
 }
 
 void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
@@ -1738,7 +1784,10 @@ void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
     }
     qd_.state().txFont = FONT_GENEVA;
     std::string shownUrl = webUrlInput_;
-    if (webUrlFocused_ && active && ((frameCount_ / 20) & 1) == 0) shownUrl.push_back('|');
+    size_t ucur = std::min(webUrlCursor_, shownUrl.size());
+    if (webUrlFocused_ && active && ((frameCount_ / 20) & 1) == 0) {
+        shownUrl.insert(ucur, 1, '|');
+    }
     int maxChars = std::max(10, (urlBox.width() - 8) / 5);
     if (static_cast<int>(shownUrl.size()) > maxChars) {
         shownUrl = shownUrl.substr(shownUrl.size() - static_cast<size_t>(maxChars));
@@ -2108,6 +2157,12 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             return;
         }
 
+        // Interactive Mac OS 7.5.5 vertical scrollbar click / thumb drag?
+        if (!fw->shaded && handleVScrollBarDown(*fw, x, y)) {
+            render();
+            return;
+        }
+
         // Content click!
         int lx = x - fw->rect.left;
         int ly = y - fw->rect.top;
@@ -2209,6 +2264,14 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
         return;
     }
 
+    if (dragScrollWinId_ >= 0 && buttonDown) {
+        if (auto* w = findWindowById(dragScrollWinId_)) {
+            handleVScrollBarDrag(*w, y);
+            render();
+        }
+        return;
+    }
+
     if (dragWinId_ >= 0 && buttonDown) {
         if (auto* w = findWindowById(dragWinId_)) {
             int ww = w->rect.width();
@@ -2251,6 +2314,8 @@ void MacDesktop::onMouseUp(int x, int y) {
     }
     dragWinId_ = -1;
     dragIconIdx_ = -1;
+    dragScrollWinId_ = -1;
+    dragScrollGrabY_ = 0;
 }
 
 void MacDesktop::onMouseWheel(int deltaY) {
@@ -2258,8 +2323,8 @@ void MacDesktop::onMouseWheel(int deltaY) {
         tb_.webEngine().scrollBy(deltaY * 24);
         return;
     }
-    if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser) {
-        tb_.webEngine().scrollBy(deltaY * 24);
+    if (auto* tw = topWindow(); tw && !tw->shaded && windowHasVScrollBar(*tw)) {
+        scrollWindowBy(*tw, deltaY * 24);
         render();
     }
 }
@@ -2288,58 +2353,134 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
     }
 
     DeskWindow* tw = topWindow();
-    if (!tw) return;
+    if (!tw || tw->shaded) return;
 
-    if (tw->kind == DeskWinKind::TeachText) {
-        if (ascii == 8 || ascii == 127) { // Backspace
-            if (textCursor_ > 0 && !textDoc_.empty()) {
-                textDoc_.erase(textCursor_ - 1, 1);
-                textCursor_--;
+    auto handleEditableTextKey = [&](std::string& doc, size_t& cursor, int16_t fontId, int maxX,
+                                     bool hasScroll, int startY, int viewH) {
+        cursor = std::min(cursor, doc.size());
+        if (ascii == 8) { // Backspace
+            if (cursor > 0 && !doc.empty()) {
+                doc.erase(cursor - 1, 1);
+                cursor--;
+            }
+        } else if (ascii == 127) { // Forward Delete
+            if (cursor < doc.size()) {
+                doc.erase(cursor, 1);
             }
         } else if (ascii == '\r' || ascii == '\n') {
-            textDoc_.insert(textCursor_, 1, '\n');
-            textCursor_++;
-        } else if (ascii == 28 && textCursor_ > 0) { // Left arrow
-            textCursor_--;
-        } else if (ascii == 29 && textCursor_ < textDoc_.size()) { // Right arrow
-            textCursor_++;
+            doc.insert(cursor, 1, '\n');
+            cursor++;
+        } else if (ascii == 28) { // Left arrow
+            if (cursor > 0) cursor--;
+        } else if (ascii == 29) { // Right arrow
+            if (cursor < doc.size()) cursor++;
+        } else if (ascii == 30) { // Up arrow
+            cursor = moveTextCursorVertically(doc, cursor, -1, fontId, maxX);
+        } else if (ascii == 31) { // Down arrow
+            cursor = moveTextCursorVertically(doc, cursor, +1, fontId, maxX);
+        } else if (ascii == 11) { // Page Up
+            if (hasScroll) scrollWindowBy(*tw, -std::max(24, viewH - 20));
+            for (int i = 0; i < 6; ++i) cursor = moveTextCursorVertically(doc, cursor, -1, fontId, maxX);
+        } else if (ascii == 12) { // Page Down
+            if (hasScroll) scrollWindowBy(*tw, std::max(24, viewH - 20));
+            for (int i = 0; i < 6; ++i) cursor = moveTextCursorVertically(doc, cursor, +1, fontId, maxX);
+        } else if (ascii == 1) { // Home
+            if (cmd) { cursor = 0; }
+            else {
+                while (cursor > 0 && doc[cursor - 1] != '\n') cursor--;
+            }
+        } else if (ascii == 4) { // End
+            if (cmd) { cursor = doc.size(); }
+            else {
+                while (cursor < doc.size() && doc[cursor] != '\n') cursor++;
+            }
         } else if (ascii >= 32 && ascii < 127) {
-            textDoc_.insert(textCursor_, 1, static_cast<char>(ascii));
-            textCursor_++;
+            doc.insert(cursor, 1, static_cast<char>(ascii));
+            cursor++;
         }
+        if (hasScroll) {
+            ensureTextCursorVisible(*tw, doc, cursor, fontId, startY, maxX, viewH);
+        }
+    };
+
+    if (tw->kind == DeskWinKind::TeachText) {
+        int maxX = tw->rect.width() - 24;
+        int viewH = std::max(20, tw->rect.height() - 16 - 22);
+        handleEditableTextKey(textDoc_, textCursor_, textFont_, maxX, true, 24, viewH);
     } else if (tw->kind == DeskWinKind::NotePad) {
-        auto& pg = notePages_[notePage_];
-        if (ascii == 8 || ascii == 127) {
-            if (!pg.empty()) pg.pop_back();
-        } else if (ascii == '\r' || ascii == '\n') {
-            pg.push_back('\n');
-        } else if (ascii >= 32 && ascii < 127) {
-            pg.push_back(static_cast<char>(ascii));
-        }
+        int maxX = tw->rect.width() - 8;
+        handleEditableTextKey(notePages_[notePage_], noteCursors_[notePage_], FONT_GENEVA, maxX, false, 16, 120);
     } else if (tw->kind == DeskWinKind::Stickies) {
-        if (ascii == 8 || ascii == 127) {
-            if (!stickyText_.empty()) stickyText_.pop_back();
-        } else if (ascii == '\r' || ascii == '\n') {
-            stickyText_.push_back('\n');
-        } else if (ascii >= 32 && ascii < 127) {
-            stickyText_.push_back(static_cast<char>(ascii));
+        int maxX = tw->rect.width() - 22;
+        int viewH = std::max(20, tw->rect.height() - 24);
+        handleEditableTextKey(stickyText_, stickyCursor_, FONT_GENEVA, maxX, true, 16, viewH);
+    } else if (tw->kind == DeskWinKind::FinderHD || tw->kind == DeskWinKind::FinderVolume) {
+        int count = (tw->kind == DeskWinKind::FinderHD)
+            ? static_cast<int>(hdItems_.size())
+            : (tw->volumeIndex >= 0 && tw->volumeIndex < static_cast<int>(mountedVolumes_.size())
+               ? static_cast<int>(mountedVolumes_[tw->volumeIndex].files.size()) : 0);
+        int cols = listView_ ? 1 : std::max(1, (tw->rect.width() - 24) / 92);
+        if (ascii == 11) { // Page Up
+            scrollWindowBy(*tw, -std::max(32, tw->rect.height() - 56));
+        } else if (ascii == 12) { // Page Down
+            scrollWindowBy(*tw, std::max(32, tw->rect.height() - 56));
+        } else if (count > 0 && (ascii == 28 || ascii == 29 || ascii == 30 || ascii == 31)) {
+            int sel = tw->selectedItem;
+            if (sel < 0) sel = 0;
+            else if (ascii == 28) sel = std::max(0, sel - 1);
+            else if (ascii == 29) sel = std::min(count - 1, sel + 1);
+            else if (ascii == 30) sel = std::max(0, sel - cols);
+            else if (ascii == 31) sel = std::min(count - 1, sel + cols);
+            tw->selectedItem = sel;
+            int viewH = std::max(24, tw->rect.height() - 36);
+            int itemTop = listView_ ? (4 + sel * 16) : (10 + (sel / cols) * 64);
+            int itemBot = itemTop + (listView_ ? 16 : 52);
+            if (itemTop < tw->scrollY) setWindowScrollY(*tw, itemTop);
+            else if (itemBot > tw->scrollY + viewH) setWindowScrollY(*tw, itemBot - viewH);
+        } else if ((ascii == '\r' || ascii == '\n') && tw->selectedItem >= 0 && tw->selectedItem < count) {
+            if (tw->kind == DeskWinKind::FinderHD) launchHDItem(hdItems_[tw->selectedItem]);
+            else if (tw->volumeIndex >= 0 && tw->volumeIndex < static_cast<int>(mountedVolumes_.size())) {
+                launchVolumeFile(mountedVolumes_[tw->volumeIndex].files[tw->selectedItem]);
+            }
         }
     } else if (tw->kind == DeskWinKind::WebBrowser) {
-        if (webUrlFocused_) {
-            if (ascii == 8 || ascii == 127) {
-                if (!webUrlInput_.empty()) webUrlInput_.pop_back();
+        int pageStep = std::max(40, tw->rect.height() - 16 - 70);
+        if (ascii == 30) { tb_.webEngine().scrollBy(-36); }
+        else if (ascii == 31) { tb_.webEngine().scrollBy(36); }
+        else if (ascii == 11) { tb_.webEngine().scrollBy(-pageStep); }
+        else if (ascii == 12) { tb_.webEngine().scrollBy(pageStep); }
+        else if (webUrlFocused_) {
+            webUrlCursor_ = std::min(webUrlCursor_, webUrlInput_.size());
+            if (ascii == 8) {
+                if (webUrlCursor_ > 0 && !webUrlInput_.empty()) {
+                    webUrlInput_.erase(webUrlCursor_ - 1, 1);
+                    webUrlCursor_--;
+                }
+            } else if (ascii == 127) {
+                if (webUrlCursor_ < webUrlInput_.size()) webUrlInput_.erase(webUrlCursor_, 1);
+            } else if (ascii == 28) {
+                if (webUrlCursor_ > 0) webUrlCursor_--;
+            } else if (ascii == 29) {
+                if (webUrlCursor_ < webUrlInput_.size()) webUrlCursor_++;
+            } else if (ascii == 1) {
+                webUrlCursor_ = 0;
+            } else if (ascii == 4) {
+                webUrlCursor_ = webUrlInput_.size();
             } else if (ascii == '\r' || ascii == '\n') {
                 webUrlFocused_ = false;
                 tb_.webEngine().navigate(webUrlInput_);
             } else if (ascii == 27) {
                 webUrlFocused_ = false;
                 webUrlInput_ = tb_.webEngine().currentUrl();
+                webUrlCursor_ = webUrlInput_.size();
             } else if (ascii >= 32 && ascii < 127) {
-                webUrlInput_.push_back(static_cast<char>(ascii));
+                webUrlInput_.insert(webUrlCursor_, 1, static_cast<char>(ascii));
+                webUrlCursor_++;
             }
         } else {
-            if (ascii == 30) tb_.webEngine().scrollBy(-40);      // Up
-            else if (ascii == 31 || ascii == ' ') tb_.webEngine().scrollBy(40); // Down / Space
+            if (ascii == ' ') tb_.webEngine().scrollBy(shift ? -pageStep : pageStep);
+            else if (ascii == 1) tb_.webEngine().scrollTo(0);
+            else if (ascii == 4) tb_.webEngine().scrollTo(tb_.webEngine().contentHeight());
         }
     } else if (tw->kind == DeskWinKind::Calculator) {
         handleCalculatorKey(static_cast<char>(ascii));
@@ -2369,15 +2510,15 @@ void MacDesktop::handleFinderClick(DeskWindow& w, int lx, int ly, bool dbl) {
             int col = i % cols;
             int row = i / cols;
             int ix = 32 + col * 92;
-            int iy = 30 + row * 64;
-            if (lx >= ix - 20 && lx <= ix + 52 && ly >= iy && ly <= iy + 48) {
+            int iy = 30 + row * 64 - w.scrollY;
+            if (ly >= 20 && lx >= ix - 20 && lx <= ix + 52 && ly >= iy && ly <= iy + 48) {
                 hit = i;
                 break;
             }
         }
     } else {
         if (ly >= 24) {
-            int idx = (ly - 24) / 16;
+            int idx = (ly - 24 + w.scrollY) / 16;
             if (idx >= 0 && idx < count) hit = idx;
         }
     }
@@ -2558,14 +2699,14 @@ void MacDesktop::handleMacPaintUp(const DeskWindow& w, int lx, int ly) {
 }
 
 void MacDesktop::handleTeachTextClick(const DeskWindow& w, int lx, int ly) {
-    (void)w;
     if (ly < 19) {
         const int16_t fids[3] = {FONT_CHICAGO, FONT_GENEVA, FONT_MONACO};
         for (int i = 0; i < 3; ++i) {
             if (lx >= 6 + i * 62 && lx <= 64 + i * 62) { textFont_ = fids[i]; return; }
         }
     } else {
-        textCursor_ = textDoc_.size();
+        int maxX = w.rect.width() - 24;
+        textCursor_ = hitTestTextCursor(textDoc_, lx, ly, textFont_, 24, maxX, w.scrollY);
     }
 }
 
@@ -2681,17 +2822,25 @@ void MacDesktop::handlePuzzleClick(const DeskWindow& w, int lx, int ly) {
 void MacDesktop::handleNotePadClick(const DeskWindow& w, int lx, int ly) {
     int fy = w.rect.height() - 20;
     if (lx <= 24 && ly >= fy - 24 && ly <= fy) {
-        // Upper-left of diagonal turns back, lower-right turns forward!
         if (lx + (ly - (fy - 22)) < 22) notePage_ = (notePage_ + 7) % 8;
         else notePage_ = (notePage_ + 1) % 8;
+        noteCursors_[notePage_] = std::min(noteCursors_[notePage_], notePages_[notePage_].size());
+        return;
+    }
+    if (ly < fy - 4) {
+        noteCursors_[notePage_] = hitTestTextCursor(notePages_[notePage_], lx, ly, FONT_GENEVA, 16, w.rect.width() - 8, 0);
     }
 }
 
 void MacDesktop::handleStickiesClick(const DeskWindow& w, int lx, int ly) {
-    int width = w.rect.width();
+    int width = w.rect.width() - 14;
     int height = w.rect.height();
-    if (lx >= width - 48 && lx <= width - 6 && ly >= height - 16 && ly <= height - 4) {
+    if (lx >= width - 46 && lx <= width - 4 && ly >= height - 16 && ly <= height - 4) {
         stickyColor_ = (stickyColor_ + 1) % 4;
+        return;
+    }
+    if (lx < width && ly < height - 16) {
+        stickyCursor_ = hitTestTextCursor(stickyText_, lx, ly, FONT_GENEVA, 16, width - 8, w.scrollY);
     }
 }
 
@@ -2721,6 +2870,7 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly) {
             web.navigate(webUrlInput_);
         } else {
             webUrlFocused_ = true;
+            webUrlCursor_ = webUrlInput_.size();
         }
         return;
     }
@@ -2787,6 +2937,251 @@ void MacDesktop::handleAboutClick(const DeskWindow& w, int lx, int ly) {
     if (lx >= 116 && lx <= 194 && ly >= 136 && ly <= 156) {
         closeWindow(w.id);
     }
+}
+
+// =========================================================================
+// Mac OS 7.5.5 Interactive Scrollbar & Text Cursor Navigation Helpers
+// =========================================================================
+
+bool MacDesktop::windowHasVScrollBar(const DeskWindow& w) const {
+    return (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
+            w.kind == DeskWinKind::TeachText || w.kind == DeskWinKind::WebBrowser ||
+            w.kind == DeskWinKind::Stickies);
+}
+
+MacRect MacDesktop::windowVScrollRect(const DeskWindow& w) const {
+    if (w.kind == DeskWinKind::Stickies) {
+        return {w.rect.top, static_cast<int16_t>(w.rect.right - 14),
+                w.rect.bottom, w.rect.right};
+    }
+    return {w.rect.top, static_cast<int16_t>(w.rect.right - 16),
+            static_cast<int16_t>(w.rect.bottom - 15), w.rect.right};
+}
+
+int MacDesktop::computeWrappedTextHeight(const std::string& text, int16_t fontId, int maxX) const {
+    int lh = BitmapFonts::lineHeight(fontId) + 1;
+    int x = 8;
+    int lines = 1;
+    for (char ch : text) {
+        if (ch == '\n') {
+            x = 8;
+            lines++;
+            continue;
+        }
+        int cw = BitmapFonts::charWidth(fontId, static_cast<uint8_t>(ch));
+        if (x + cw > maxX) {
+            x = 8;
+            lines++;
+        }
+        x += cw;
+    }
+    return lines * lh + 12;
+}
+
+void MacDesktop::getWindowScrollMetrics(const DeskWindow& w, int& scrollPos, int& maxScroll, int& pageSize) const {
+    scrollPos = 0;
+    maxScroll = 0;
+    pageSize = std::max(24, w.rect.height() - 32);
+
+    if (w.kind == DeskWinKind::WebBrowser) {
+        const auto& web = tb_.webEngine();
+        int vh = w.rect.height() - 16;
+        pageSize = std::max(40, (vh - 16) - 43);
+        maxScroll = std::max(0, web.contentHeight() - pageSize);
+        scrollPos = std::clamp(web.scrollY(), 0, maxScroll);
+    } else if (w.kind == DeskWinKind::TeachText) {
+        pageSize = std::max(24, w.rect.height() - 16 - 24);
+        int contentH = computeWrappedTextHeight(textDoc_, textFont_, w.rect.width() - 24);
+        maxScroll = std::max(0, contentH - pageSize);
+        scrollPos = std::clamp(w.scrollY, 0, maxScroll);
+    } else if (w.kind == DeskWinKind::Stickies) {
+        pageSize = std::max(24, w.rect.height() - 24);
+        int contentH = computeWrappedTextHeight(stickyText_, FONT_GENEVA, w.rect.width() - 22);
+        maxScroll = std::max(0, contentH - pageSize);
+        scrollPos = std::clamp(w.scrollY, 0, maxScroll);
+    } else if (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume) {
+        int count = (w.kind == DeskWinKind::FinderHD)
+            ? static_cast<int>(hdItems_.size())
+            : (w.volumeIndex >= 0 && w.volumeIndex < static_cast<int>(mountedVolumes_.size())
+               ? static_cast<int>(mountedVolumes_[w.volumeIndex].files.size()) : 0);
+        pageSize = std::max(24, w.rect.height() - 16 - 20);
+        int contentH = 0;
+        if (listView_) {
+            contentH = count * 16 + 12;
+        } else {
+            int cols = std::max(1, (w.rect.width() - 24) / 92);
+            int rows = (count + cols - 1) / cols;
+            contentH = rows * 64 + 16;
+        }
+        maxScroll = std::max(0, contentH - pageSize);
+        scrollPos = std::clamp(w.scrollY, 0, maxScroll);
+    }
+}
+
+void MacDesktop::setWindowScrollY(DeskWindow& w, int newScrollY) {
+    int sPos = 0, maxS = 0, pageS = 1;
+    getWindowScrollMetrics(w, sPos, maxS, pageS);
+    int clamped = std::clamp(newScrollY, 0, maxS);
+    if (w.kind == DeskWinKind::WebBrowser) {
+        tb_.webEngine().scrollTo(clamped);
+    } else {
+        w.scrollY = clamped;
+    }
+}
+
+void MacDesktop::scrollWindowBy(DeskWindow& w, int deltaY) {
+    int sPos = 0, maxS = 0, pageS = 1;
+    getWindowScrollMetrics(w, sPos, maxS, pageS);
+    setWindowScrollY(w, sPos + deltaY);
+}
+
+bool MacDesktop::handleVScrollBarDown(DeskWindow& w, int gx, int gy) {
+    if (!windowHasVScrollBar(w)) return false;
+    MacRect bar = windowVScrollRect(w);
+    if (!bar.contains(gx, gy)) return false;
+
+    int sPos = 0, maxS = 0, pageS = 1;
+    getWindowScrollMetrics(w, sPos, maxS, pageS);
+    if (maxS <= 0) return true;
+
+    auto g = QuickDraw::computeVScrollBar(bar, sPos, maxS, pageS);
+    int lineStep = (w.kind == DeskWinKind::WebBrowser) ? 32
+                 : (w.kind == DeskWinKind::TeachText) ? (BitmapFonts::lineHeight(textFont_) + 1)
+                 : 24;
+    int pageStep = std::max(lineStep, pageS - 18);
+
+    if (g.upBtn.contains(gx, gy)) {
+        setWindowScrollY(w, sPos - lineStep);
+    } else if (g.downBtn.contains(gx, gy)) {
+        setWindowScrollY(w, sPos + lineStep);
+    } else if (!g.thumb.empty() && g.thumb.contains(gx, gy)) {
+        dragScrollWinId_ = w.id;
+        dragScrollGrabY_ = gy - g.thumb.top;
+    } else if (gy < g.thumb.top) {
+        setWindowScrollY(w, sPos - pageStep);
+    } else if (gy >= g.thumb.bottom) {
+        setWindowScrollY(w, sPos + pageStep);
+    }
+    return true;
+}
+
+void MacDesktop::handleVScrollBarDrag(DeskWindow& w, int gy) {
+    if (!windowHasVScrollBar(w)) return;
+    int sPos = 0, maxS = 0, pageS = 1;
+    getWindowScrollMetrics(w, sPos, maxS, pageS);
+    if (maxS <= 0) return;
+
+    MacRect bar = windowVScrollRect(w);
+    auto g = QuickDraw::computeVScrollBar(bar, sPos, maxS, pageS);
+    if (g.thumbRange <= 0) return;
+
+    int desiredThumbTop = std::clamp(gy - dragScrollGrabY_, static_cast<int>(g.track.top),
+                                     static_cast<int>(g.track.top) + g.thumbRange);
+    int rel = desiredThumbTop - g.track.top;
+    int newScroll = (rel * maxS + g.thumbRange / 2) / g.thumbRange;
+    setWindowScrollY(w, newScroll);
+}
+
+size_t MacDesktop::moveTextCursorVertically(const std::string& text, size_t cursor, int dir, int16_t fontId, int maxX) const {
+    struct CharPos { int line; int x; };
+    std::vector<CharPos> pos(text.size() + 1);
+    int x = 8, line = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        pos[i] = {line, x};
+        char ch = text[i];
+        if (ch == '\n') {
+            x = 8;
+            line++;
+            continue;
+        }
+        int cw = BitmapFonts::charWidth(fontId, static_cast<uint8_t>(ch));
+        if (x + cw > maxX) {
+            x = 8;
+            line++;
+            pos[i] = {line, x};
+        }
+        x += cw;
+    }
+    pos[text.size()] = {line, x};
+
+    size_t c = std::min(cursor, text.size());
+    int curLine = pos[c].line;
+    int targetX = pos[c].x;
+    int targetLine = curLine + dir;
+    if (targetLine < 0) return 0;
+    if (targetLine > line) return text.size();
+
+    size_t bestIdx = c;
+    int bestDist = 1000000;
+    for (size_t i = 0; i <= text.size(); ++i) {
+        if (pos[i].line == targetLine) {
+            int d = std::abs(pos[i].x - targetX);
+            if (d < bestDist) {
+                bestDist = d;
+                bestIdx = i;
+            }
+        }
+    }
+    return bestIdx;
+}
+
+size_t MacDesktop::hitTestTextCursor(const std::string& text, int clickX, int clickY, int16_t fontId,
+                                     int startY, int maxX, int scrollY) const {
+    int lh = BitmapFonts::lineHeight(fontId) + 1;
+    int ascent = BitmapFonts::fontAscent(fontId);
+    int x = 8;
+    int y = startY + ascent - scrollY;
+    size_t bestIdx = text.size();
+    int bestScore = 1000000;
+
+    auto consider = [&](size_t idx, int cx, int cy) {
+        int lineCenterY = cy - ascent / 2;
+        int dy = std::abs(clickY - lineCenterY);
+        int dx = std::abs(clickX - cx);
+        int score = dy * 16 + dx;
+        if (score < bestScore) {
+            bestScore = score;
+            bestIdx = idx;
+        }
+    };
+
+    for (size_t i = 0; i < text.size(); ++i) {
+        char ch = text[i];
+        if (ch == '\n') {
+            consider(i, x, y);
+            x = 8;
+            y += lh;
+            continue;
+        }
+        int cw = BitmapFonts::charWidth(fontId, static_cast<uint8_t>(ch));
+        if (x + cw > maxX) {
+            x = 8;
+            y += lh;
+        }
+        consider(i, x, y);
+        x += cw;
+    }
+    consider(text.size(), x, y);
+    return bestIdx;
+}
+
+void MacDesktop::ensureTextCursorVisible(DeskWindow& w, const std::string& text, size_t cursor,
+                                         int16_t fontId, int startY, int maxX, int viewH) {
+    (void)startY;
+    int lh = BitmapFonts::lineHeight(fontId) + 1;
+    int x = 8, line = 0;
+    size_t c = std::min(cursor, text.size());
+    for (size_t i = 0; i < c; ++i) {
+        char ch = text[i];
+        if (ch == '\n') { x = 8; line++; continue; }
+        int cw = BitmapFonts::charWidth(fontId, static_cast<uint8_t>(ch));
+        if (x + cw > maxX) { x = 8; line++; }
+        x += cw;
+    }
+    int curTop = line * lh;
+    int curBot = curTop + lh + 4;
+    if (curTop < w.scrollY) setWindowScrollY(w, curTop);
+    else if (curBot > w.scrollY + viewH) setWindowScrollY(w, curBot - viewH);
 }
 
 } // namespace mac
