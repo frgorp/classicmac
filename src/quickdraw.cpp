@@ -259,9 +259,29 @@ void QuickDraw::plotPixelLocal(int x, int y, const Pattern& pat, int16_t mode) {
 
 void QuickDraw::fillRectRGB(const MacRect& r, RGBColor c) {
     if (r.empty()) return;
-    for (int y = r.top; y < r.bottom; ++y) {
-        for (int x = r.left; x < r.right; ++x) {
-            setPixelRGBGlobal(x + st_.origin.h, y + st_.origin.v, c);
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
+    int x0 = std::max<int>(r.left + st_.origin.h, std::max<int>(0, st_.clipRect.left));
+    int y0 = std::max<int>(r.top  + st_.origin.v, std::max<int>(0, st_.clipRect.top));
+    int x1 = std::min<int>(r.right  + st_.origin.h, std::min<int>(sw, st_.clipRect.right));
+    int y1 = std::min<int>(r.bottom + st_.origin.v, std::min<int>(sh, st_.clipRect.bottom));
+    if (x0 >= x1 || y0 >= y1) return;
+
+    bool isDark = ((c.r * 3 + c.g * 6 + c.b) / 10) < 140;
+    uint8_t* fb = mem_.framebuffer();
+    int rowBytes = static_cast<int>(mem_.screenRowBytes());
+
+    for (int gy = y0; gy < y1; ++gy) {
+        uint8_t* cPtr = colorFB_.data() + static_cast<size_t>((gy * sw + x0) * 3);
+        uint8_t* bRow = fb + gy * rowBytes;
+        for (int gx = x0; gx < x1; ++gx) {
+            cPtr[0] = c.r;
+            cPtr[1] = c.g;
+            cPtr[2] = c.b;
+            cPtr += 3;
+            uint8_t mask = static_cast<uint8_t>(0x80u >> (gx & 7));
+            if (isDark) bRow[gx >> 3] |= mask;
+            else bRow[gx >> 3] &= static_cast<uint8_t>(~mask);
         }
     }
 }
@@ -409,15 +429,56 @@ void QuickDraw::line(int16_t dx, int16_t dy) {
 
 void QuickDraw::fillRect(const MacRect& r, const Pattern& pat) {
     if (r.empty()) return;
-    for (int y = r.top; y < r.bottom; ++y) {
-        for (int x = r.left; x < r.right; ++x) {
-            plotPixelLocal(x, y, pat, patCopy);
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
+    int x0 = std::max<int>(r.left + st_.origin.h, std::max<int>(0, st_.clipRect.left));
+    int y0 = std::max<int>(r.top  + st_.origin.v, std::max<int>(0, st_.clipRect.top));
+    int x1 = std::min<int>(r.right  + st_.origin.h, std::min<int>(sw, st_.clipRect.right));
+    int y1 = std::min<int>(r.bottom + st_.origin.v, std::min<int>(sh, st_.clipRect.bottom));
+    if (x0 >= x1 || y0 >= y1) return;
+
+    const RGBColor fg = st_.foreColor;
+    const RGBColor bg = st_.backColor;
+    uint8_t* fb = mem_.framebuffer();
+    int rowBytes = static_cast<int>(mem_.screenRowBytes());
+
+    for (int gy = y0; gy < y1; ++gy) {
+        uint8_t patRow = pat[gy & 7];
+        uint8_t* cPtr = colorFB_.data() + static_cast<size_t>((gy * sw + x0) * 3);
+        uint8_t* bRow = fb + gy * rowBytes;
+
+        if (patRow == 0x00) {
+            for (int gx = x0; gx < x1; ++gx) {
+                cPtr[0] = bg.r; cPtr[1] = bg.g; cPtr[2] = bg.b; cPtr += 3;
+                bRow[gx >> 3] &= static_cast<uint8_t>(~(0x80u >> (gx & 7)));
+            }
+        } else if (patRow == 0xFF) {
+            for (int gx = x0; gx < x1; ++gx) {
+                cPtr[0] = fg.r; cPtr[1] = fg.g; cPtr[2] = fg.b; cPtr += 3;
+                bRow[gx >> 3] |= static_cast<uint8_t>(0x80u >> (gx & 7));
+            }
+        } else {
+            for (int gx = x0; gx < x1; ++gx) {
+                uint8_t mask = static_cast<uint8_t>(0x80u >> (gx & 7));
+                if (patRow & mask) {
+                    cPtr[0] = fg.r; cPtr[1] = fg.g; cPtr[2] = fg.b;
+                    bRow[gx >> 3] |= mask;
+                } else {
+                    cPtr[0] = bg.r; cPtr[1] = bg.g; cPtr[2] = bg.b;
+                    bRow[gx >> 3] &= static_cast<uint8_t>(~mask);
+                }
+                cPtr += 3;
+            }
         }
     }
 }
 
 void QuickDraw::paintRect(const MacRect& r) {
     if (r.empty()) return;
+    if (st_.penMode == patCopy || st_.penMode == srcCopy) {
+        fillRect(r, st_.penPat);
+        return;
+    }
     for (int y = r.top; y < r.bottom; ++y) {
         for (int x = r.left; x < r.right; ++x) {
             plotPixelLocal(x, y, st_.penPat, st_.penMode);

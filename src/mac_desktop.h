@@ -196,6 +196,8 @@ private:
     // Status message toast
     std::string toastMsg_;
     int toastTimer_ = 0;
+    bool dirty_ = true;
+    int lastBlinkPhase_ = -1;
 
     // Helpers
     DeskWindow* openOrFocusWindow(DeskWinKind kind, const std::string& title, MacRect rect, int volIdx = -1);

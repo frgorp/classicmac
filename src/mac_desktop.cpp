@@ -1029,7 +1029,10 @@ void MacDesktop::closeWindow(int id) {
 
 void MacDesktop::tick() {
     frameCount_++;
-    if (toastTimer_ > 0) toastTimer_--;
+    if (toastTimer_ > 0) {
+        toastTimer_--;
+        if (toastTimer_ == 0) dirty_ = true;
+    }
 
     if (bootPhase_ < 2) {
         bootTimer_++;
@@ -1049,16 +1052,33 @@ void MacDesktop::tick() {
         return;
     }
 
-    // Poll embedded WebEngine async HTTPS fetches!
+    // Poll embedded WebEngine async HTTPS & image fetches!
     if (tb_.webEngine().poll()) {
         if (!webUrlFocused_) webUrlInput_ = tb_.webEngine().currentUrl();
+        dirty_ = true;
     }
 
-    // Re-render Finder desktop at 60Hz (keeps blinking cursor, clock, animations crisp)
-    render();
+    // Only trigger a blink redraw when a text/URL caret is active, and clock redraw once per second!
+    int blinkPhase = static_cast<int>((frameCount_ / 20) & 1);
+    if (blinkPhase != lastBlinkPhase_) {
+        lastBlinkPhase_ = blinkPhase;
+        if (auto* tw = topWindow(); tw && !tw->shaded &&
+            (tw->kind == DeskWinKind::TeachText || tw->kind == DeskWinKind::NotePad ||
+             tw->kind == DeskWinKind::Stickies || (tw->kind == DeskWinKind::WebBrowser && webUrlFocused_))) {
+            dirty_ = true;
+        }
+    }
+    if ((frameCount_ % 60) == 0) {
+        dirty_ = true;
+    }
+
+    if (dirty_) {
+        render();
+    }
 }
 
 void MacDesktop::render() {
+    dirty_ = false;
     qd_.resetClip();
     qd_.setOrigin(0, 0);
     qd_.penNormal();
@@ -2330,13 +2350,14 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
             }
             yy += ih;
         }
+        dirty_ = true;
         return;
     }
 
     if (dragScrollWinId_ >= 0 && buttonDown) {
         if (auto* w = findWindowById(dragScrollWinId_)) {
             handleVScrollBarDrag(*w, y);
-            render();
+            dirty_ = true;
         }
         return;
     }
@@ -2349,6 +2370,7 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
             int ny = std::clamp(y - dragOffY_, 39, qd_.screenHeight() - 24);
             w->rect = {static_cast<int16_t>(ny), static_cast<int16_t>(nx),
                        static_cast<int16_t>(ny + wh), static_cast<int16_t>(nx + ww)};
+            dirty_ = true;
         }
         return;
     }
@@ -2356,12 +2378,14 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
     if (dragIconIdx_ >= 0 && buttonDown && dragIconIdx_ < static_cast<int>(desktopIcons_.size())) {
         desktopIcons_[dragIconIdx_].x = std::clamp(x - dragOffX_, 8, qd_.screenWidth() - 40);
         desktopIcons_[dragIconIdx_].y = std::clamp(y - dragOffY_, 26, qd_.screenHeight() - 48);
+        dirty_ = true;
         return;
     }
 
     if (paintDrawing_ && buttonDown) {
         if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::MacPaint) {
             handleMacPaintDrag(*tw, x - tw->rect.left, y - tw->rect.top);
+            dirty_ = true;
         }
     }
 }
@@ -2378,6 +2402,7 @@ void MacDesktop::onMouseUp(int x, int y) {
     if (paintDrawing_) {
         if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::MacPaint) {
             handleMacPaintUp(*tw, x - tw->rect.left, y - tw->rect.top);
+            dirty_ = true;
         }
         paintDrawing_ = false;
     }

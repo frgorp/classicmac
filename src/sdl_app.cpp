@@ -1305,13 +1305,11 @@ int ClassicMacApp::run() {
         lastTickMs = nowMs;
         tickAccumMs += dtMs;
 
-        int steps = 0;
-        while (tickAccumMs >= kFrameMs && steps < 4) {
+        if (tickAccumMs >= kFrameMs) {
             if (!cpuPaused_ || !desktop_.isRunning68kApp()) {
                 desktop_.tick();
             }
-            tickAccumMs -= kFrameMs;
-            steps++;
+            tickAccumMs = std::fmod(tickAccumMs, kFrameMs);
         }
 
         int winW = initW, winH = initH, fbW = initW, fbH = initH;
