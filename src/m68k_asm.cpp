@@ -788,6 +788,13 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.label("ev_keydown");
     a.moveL_a5_d(-238, 0);
     a.andW_imm_d(0x00FF, 0);
+    // If an HTML <input>/<textarea> on the page is focused, forward keystroke directly via _WebKey!
+    a.moveW_d_d(0, 2); // save ascii in D2
+    a.moveW_d_to_sp(0);
+    a.trap(0xA8F7); // _WebKey(ascii) -> D0 = 1 if consumed
+    a.tstW_d(0);
+    a.bne("redraw");
+    a.moveW_d_d(2, 0); // restore ascii to D0
     a.cmpW_imm_d('q', 0); a.beq("do_exit");
     a.cmpW_imm_d('Q', 0); a.beq("do_exit");
     a.cmpW_imm_d(27, 0);  a.beq("do_exit");

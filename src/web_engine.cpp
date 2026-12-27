@@ -2,6 +2,7 @@
 #include "fonts.h"
 
 #include <litehtml.h>
+#include <litehtml/render_item.h>
 #include <quickjs.h>
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -45,10 +46,12 @@ li { display: list-item; margin: 2px 0; }
 hr { display: block; border-top: 1px solid #666688; margin: 6px 0; height: 1px; }
 table { display: table; border-collapse: collapse; margin: 4px 0; max-width: 100%; width: auto !important; }
 tr { display: table-row; }
-td, th { display: table-cell; padding: 2px 4px; border: 1px solid #aab0c4; max-width: 100%; }
+td, th { display: table-cell; padding: 2px 4px; max-width: 100%; }
+table[border] td, th { border: 1px solid #aab0c4; }
 th { font-weight: bold; background-color: #e4e8f4; }
 img { display: inline-block; max-width: 100%; }
-input, select, button, textarea { display: inline-block; border: 1px solid #666688; padding: 1px 3px; background-color: #f8f8fc; }
+input[type="hidden"] { display: none; }
+input, select, button, textarea { display: inline-block; margin: 2px 3px; vertical-align: middle; border: 0; padding: 0; }
 blockquote { display: block; margin: 4px 8px; padding-left: 6px; border-left: 2px solid #6678aa; }
 )CSS";
 
@@ -172,6 +175,235 @@ static bool decodeImageBytes(const uint8_t* data, size_t len, DecodedImage& out)
 
 } // namespace
 
+class QuickDrawHtmlContainer;
+
+static std::string percentEncodeQuery(const std::string& in) {
+    static const char* kHex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(in.size() + 16);
+    for (unsigned char c : in) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == ' ') {
+            out.push_back('+');
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0xF]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
+// Native Classic Mac HTML Form Control (<input>, <button>, <textarea>) rendered inside litehtml!
+class FormControlElement : public litehtml::html_tag {
+public:
+    enum class Kind { Hidden, Text, Password, Textarea, Submit, Reset, Button, Checkbox, Radio };
+
+    FormControlElement(const std::shared_ptr<litehtml::document>& doc,
+                       QuickDrawHtmlContainer* owner,
+                       const std::string& tagName)
+        : litehtml::html_tag(doc), owner_(owner), tagName_(tagName) {
+        m_css.set_display(litehtml::display_inline_block);
+    }
+
+    Kind kind = Kind::Text;
+    std::string ctrlName;
+    std::string value;
+    std::string defaultValue;
+    std::string placeholder;
+    bool checked = false;
+    bool defaultChecked = false;
+    int sizeAttr = 24;
+    int colsAttr = 32;
+    int rowsAttr = 3;
+    size_t cursor = 0;
+    bool focused = false;
+    litehtml::position lastDocPos{0, 0, 0, 0};
+
+    bool is_replaced() const override { return true; }
+
+    void parse_attributes() override {
+        litehtml::html_tag::parse_attributes();
+        const char* nm = get_attr("name");
+        if (nm) ctrlName = nm;
+        const char* ph = get_attr("placeholder");
+        if (ph) placeholder = ph;
+        else {
+            const char* ti = get_attr("title");
+            if (ti && tagName_ == "input") placeholder = ti;
+        }
+        const char* val = get_attr("value");
+        if (val) { value = val; defaultValue = val; }
+        const char* sz = get_attr("size");
+        if (sz) { try { sizeAttr = std::clamp(std::stoi(sz), 4, 80); } catch (...) {} }
+        const char* cl = get_attr("cols");
+        if (cl) { try { colsAttr = std::clamp(std::stoi(cl), 8, 80); } catch (...) {} }
+        const char* rw = get_attr("rows");
+        if (rw) { try { rowsAttr = std::clamp(std::stoi(rw), 2, 12); } catch (...) {} }
+        checked = defaultChecked = (get_attr("checked") != nullptr);
+
+        if (tagName_ == "textarea") {
+            kind = Kind::Textarea;
+        } else if (tagName_ == "button") {
+            std::string t = toLowerASCII(get_attr("type", "submit"));
+            if (t == "reset") kind = Kind::Reset;
+            else if (t == "button") kind = Kind::Button;
+            else kind = Kind::Submit;
+        } else {
+            std::string t = toLowerASCII(get_attr("type", "text"));
+            if (t == "hidden") kind = Kind::Hidden;
+            else if (t == "submit" || t == "image") kind = Kind::Submit;
+            else if (t == "reset") kind = Kind::Reset;
+            else if (t == "button") kind = Kind::Button;
+            else if (t == "password") kind = Kind::Password;
+            else if (t == "checkbox") kind = Kind::Checkbox;
+            else if (t == "radio") kind = Kind::Radio;
+            else kind = Kind::Text;
+        }
+        cursor = value.size();
+    }
+
+    std::string effectiveButtonLabel() {
+        if (!value.empty()) return value;
+        if (tagName_ == "button") {
+            litehtml::string txt;
+            get_text(txt);
+            // Collapse whitespace
+            std::string clean;
+            bool prevSp = true;
+            for (char c : txt) {
+                if (std::isspace(static_cast<unsigned char>(c))) {
+                    if (!prevSp) { clean.push_back(' '); prevSp = true; }
+                } else {
+                    clean.push_back(c);
+                    prevSp = false;
+                }
+            }
+            while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+            if (!clean.empty()) return clean;
+        }
+        if (kind == Kind::Reset) return "Reset";
+        if (kind == Kind::Button) return "Button";
+        return "Submit";
+    }
+
+    void get_content_size(litehtml::size& sz, int max_width) override {
+        int capW = std::max(80, max_width - 12);
+        if (kind == Kind::Hidden) {
+            sz.width = 0; sz.height = 0;
+        } else if (kind == Kind::Checkbox || kind == Kind::Radio) {
+            sz.width = 14; sz.height = 14;
+        } else if (kind == Kind::Submit || kind == Kind::Reset || kind == Kind::Button) {
+            std::string lbl = effectiveButtonLabel();
+            int tw = BitmapFonts::stringWidth(FONT_CHICAGO, lbl);
+            sz.width = std::clamp(tw + 22, 52, capW);
+            sz.height = 22;
+        } else if (kind == Kind::Textarea) {
+            if (value.empty()) {
+                litehtml::string txt;
+                get_text(txt);
+                if (!txt.empty()) { value = txt; defaultValue = txt; cursor = value.size(); }
+            }
+            sz.width = std::clamp(colsAttr * 6 + 14, 120, std::min(420, capW));
+            sz.height = std::clamp(rowsAttr * 13 + 8, 40, 120);
+        } else {
+            // Text / Search / Password input
+            sz.width = std::clamp(sizeAttr * 6 + 14, 96, std::min(420, capW));
+            sz.height = 22;
+        }
+    }
+
+    std::shared_ptr<litehtml::render_item> create_render_item(const std::shared_ptr<litehtml::render_item>& parent_ri) override;
+
+    // Suppress site CSS background/borders so native Classic Mac chrome stays crisp
+    void draw_background(litehtml::uint_ptr, int, int, const litehtml::position*,
+                         const std::shared_ptr<litehtml::render_item>&) override {}
+
+    void draw(litehtml::uint_ptr hdc, int x, int y, const litehtml::position* clip,
+              const std::shared_ptr<litehtml::render_item>& ri) override;
+
+    litehtml::string dump_get_name() override { return tagName_; }
+
+private:
+    QuickDrawHtmlContainer* owner_ = nullptr;
+    std::string tagName_;
+};
+
+// Custom render_item for form controls: respects CSS width/height independently
+// (unlike render_item_image, which aspect-ratio-stretches controls when only one axis is styled).
+class FormControlRenderItem : public litehtml::render_item {
+public:
+    explicit FormControlRenderItem(std::shared_ptr<litehtml::element> src_el)
+        : litehtml::render_item(std::move(src_el)) {}
+
+    std::shared_ptr<litehtml::render_item> clone() override {
+        return std::make_shared<FormControlRenderItem>(src_el());
+    }
+
+protected:
+    int _render(int x, int y, const litehtml::containing_block_context& cbc,
+                litehtml::formatting_context*, bool) override {
+        int parentW = std::max(40, static_cast<int>(cbc.width));
+        calc_outlines(parentW);
+        m_pos.move_to(x, y);
+
+        auto doc = src_el()->get_document();
+        litehtml::size nat{0, 0};
+        src_el()->get_content_size(nat, parentW);
+        if (nat.width == 0 && nat.height == 0) {
+            m_pos.width = 0;
+            m_pos.height = 0;
+            return 0;
+        }
+
+        const auto& css = src_el()->css();
+        int w = nat.width;
+        int h = nat.height;
+
+        if (!css.get_width().is_predefined()) {
+            int cw = static_cast<int>(css.get_width().calc_percent(parentW));
+            if (cw > 0) w = std::clamp(cw, 24, std::max(40, parentW - 8));
+        }
+        if (!css.get_max_width().is_predefined()) {
+            int mw = doc->to_pixels(css.get_max_width(), css.get_font_size(), parentW);
+            if (mw > 0 && w > mw) w = mw;
+        }
+        if (!css.get_height().is_predefined()) {
+            int cbH = (cbc.height.type == litehtml::containing_block_context::cbc_value_type_auto)
+                          ? 0
+                          : std::max(0, static_cast<int>(cbc.height));
+            int ch = doc->to_pixels(css.get_height(), css.get_font_size(), cbH);
+            if (ch > 0) {
+                int maxH = (nat.height >= 36) ? 160 : 28;
+                int minH = (nat.height <= 16) ? 12 : 20;
+                h = std::clamp(ch, minH, maxH);
+            }
+        }
+
+        auto* fce = dynamic_cast<FormControlElement*>(src_el().get());
+        if (fce && (fce->kind == FormControlElement::Kind::Submit ||
+                    fce->kind == FormControlElement::Kind::Reset ||
+                    fce->kind == FormControlElement::Kind::Button)) {
+            w = std::max(w, nat.width);
+        }
+
+        m_pos.width  = w;
+        m_pos.height = h;
+        src_el()->css_w().set_line_height(height());
+
+        m_pos.x += content_offset_left();
+        m_pos.y += content_offset_top();
+        return m_pos.width + content_offset_left() + content_offset_right();
+    }
+};
+
+std::shared_ptr<litehtml::render_item> FormControlElement::create_render_item(
+    const std::shared_ptr<litehtml::render_item>&) {
+    return std::make_shared<FormControlRenderItem>(shared_from_this());
+}
+
 // =========================================================================
 // litehtml::document_container backed directly by ClassicMac QuickDraw!
 // =========================================================================
@@ -180,12 +412,17 @@ class QuickDrawHtmlContainer : public litehtml::document_container {
 public:
     explicit QuickDrawHtmlContainer(QuickDraw& qd) : qd_(qd) {}
 
+    QuickDraw& qd() { return qd_; }
+
     MacRect clientRect = {0, 0, 220, 420};
     int originOffsetX = 0;
     int originOffsetY = 0;
     std::string caption;
     std::string baseUrl;
     std::string clickedUrl;
+
+    std::vector<std::weak_ptr<FormControlElement>> formControls;
+    std::weak_ptr<FormControlElement> focusedControl;
 
     mutable std::mutex imgMutex;
     std::unordered_map<std::string, DecodedImage> imgCache;
@@ -483,8 +720,15 @@ public:
         client.height = clientRect.height();
     }
 
-    litehtml::element::ptr create_element(const char*, const litehtml::string_map&,
-                                          const std::shared_ptr<litehtml::document>&) override {
+    litehtml::element::ptr create_element(const char* tag_name, const litehtml::string_map&,
+                                          const std::shared_ptr<litehtml::document>& doc) override {
+        if (!tag_name) return nullptr;
+        std::string t = toLowerASCII(tag_name);
+        if (t == "input" || t == "button" || t == "textarea") {
+            auto el = std::make_shared<FormControlElement>(doc, this, t);
+            formControls.push_back(el);
+            return el;
+        }
         return nullptr;
     }
 
@@ -507,6 +751,159 @@ public:
 private:
     QuickDraw& qd_;
 };
+
+void FormControlElement::draw(litehtml::uint_ptr, int x, int y, const litehtml::position* clip,
+                              const std::shared_ptr<litehtml::render_item>& ri) {
+    if (!owner_ || kind == Kind::Hidden) return;
+    litehtml::position pos = ri->pos();
+    pos.x += x;
+    pos.y += y;
+    lastDocPos = pos;
+    if (clip && !pos.does_intersect(clip)) return;
+    if (pos.width <= 0 || pos.height <= 0) return;
+
+    QuickDraw& qd = owner_->qd();
+    GrafState saved = qd.state();
+    qd.penNormal();
+
+    int lx = owner_->originOffsetX + pos.x;
+    int ly = owner_->originOffsetY + pos.y;
+    int w = std::max(14, pos.width);
+    int h = std::max(14, pos.height);
+    MacRect r = {static_cast<int16_t>(ly), static_cast<int16_t>(lx),
+                 static_cast<int16_t>(ly + h), static_cast<int16_t>(lx + w)};
+
+    if (kind == Kind::Submit || kind == Kind::Reset || kind == Kind::Button) {
+        std::string lbl = effectiveButtonLabel();
+        if (qd.colorMode()) {
+            // Crisp rounded Classic Mac button fill (clipped cleanly inside the 6px rounded corners)
+            RGBColor fill = (kind == Kind::Submit) ? RGBColor{224, 230, 246} : RGBColor{238, 238, 242};
+            qd.fillRectRGB({static_cast<int16_t>(r.top + 1), static_cast<int16_t>(r.left + 2),
+                            static_cast<int16_t>(r.bottom - 1), static_cast<int16_t>(r.right - 2)}, fill);
+            qd.fillRectRGB({static_cast<int16_t>(r.top + 2), static_cast<int16_t>(r.left + 1),
+                            static_cast<int16_t>(r.bottom - 2), static_cast<int16_t>(r.right - 1)}, fill);
+            // Subtle Mac OS 7.5 Platinum top highlight & bottom bevel shadow
+            qd.setForeColor({255, 255, 255});
+            qd.moveTo(static_cast<int16_t>(r.left + 3), static_cast<int16_t>(r.top + 1));
+            qd.lineTo(static_cast<int16_t>(r.right - 4), static_cast<int16_t>(r.top + 1));
+            qd.setForeColor({176, 184, 210});
+            qd.moveTo(static_cast<int16_t>(r.left + 3), static_cast<int16_t>(r.bottom - 2));
+            qd.lineTo(static_cast<int16_t>(r.right - 4), static_cast<int16_t>(r.bottom - 2));
+            qd.setForeColor({44, 52, 92});
+            qd.frameRoundRect(r, 6, 6);
+            qd.setForeColor({0, 0, 0});
+        } else {
+            qd.fillRoundRect(r, 6, 6, QuickDraw::PAT_WHITE);
+            qd.frameRoundRect(r, 6, 6);
+        }
+        qd.state().txFont = FONT_CHICAGO;
+        qd.state().txFace = STYLE_PLAIN;
+        qd.state().txMode = srcOr;
+        qd.drawCenteredString(r, lbl);
+    } else if (kind == Kind::Checkbox) {
+        MacRect box = {static_cast<int16_t>(ly + 1), static_cast<int16_t>(lx + 1),
+                       static_cast<int16_t>(ly + 13), static_cast<int16_t>(lx + 13)};
+        qd.fillRect(box, QuickDraw::PAT_WHITE);
+        qd.frameRect(box);
+        if (checked) {
+            if (qd.colorMode()) qd.setForeColor({44, 92, 196});
+            qd.moveTo(static_cast<int16_t>(box.left + 2), static_cast<int16_t>(box.top + 2));
+            qd.lineTo(static_cast<int16_t>(box.right - 3), static_cast<int16_t>(box.bottom - 3));
+            qd.moveTo(static_cast<int16_t>(box.right - 3), static_cast<int16_t>(box.top + 2));
+            qd.lineTo(static_cast<int16_t>(box.left + 2), static_cast<int16_t>(box.bottom - 3));
+        }
+    } else if (kind == Kind::Radio) {
+        MacRect oval = {static_cast<int16_t>(ly + 1), static_cast<int16_t>(lx + 1),
+                        static_cast<int16_t>(ly + 13), static_cast<int16_t>(lx + 13)};
+        qd.fillOval(oval, QuickDraw::PAT_WHITE);
+        qd.frameOval(oval);
+        if (checked) {
+            MacRect dot = {static_cast<int16_t>(ly + 4), static_cast<int16_t>(lx + 4),
+                           static_cast<int16_t>(ly + 10), static_cast<int16_t>(lx + 10)};
+            qd.fillOval(dot, QuickDraw::PAT_BLACK);
+        }
+    } else {
+        // Text / Password / Textarea input box
+        qd.fillRect(r, QuickDraw::PAT_WHITE);
+        if (focused) {
+            qd.setForeColor(qd.colorMode() ? RGBColor{44, 92, 204} : RGBColor{0, 0, 0});
+            qd.frameRect(r);
+            qd.frameRect({static_cast<int16_t>(r.top + 1), static_cast<int16_t>(r.left + 1),
+                          static_cast<int16_t>(r.bottom - 1), static_cast<int16_t>(r.right - 1)});
+            qd.setForeColor({0, 0, 0});
+        } else {
+            qd.setForeColor(qd.colorMode() ? RGBColor{84, 90, 118} : RGBColor{0, 0, 0});
+            qd.frameRect(r);
+            qd.setForeColor({0, 0, 0});
+        }
+
+        // Clip text inside input box
+        MacRect innerGlobal = {
+            static_cast<int16_t>(saved.origin.v + r.top + 2),
+            static_cast<int16_t>(saved.origin.h + r.left + 4),
+            static_cast<int16_t>(saved.origin.v + r.bottom - 2),
+            static_cast<int16_t>(saved.origin.h + r.right - 4)
+        };
+        MacRect textClip = {
+            std::max(saved.clipRect.top, innerGlobal.top),
+            std::max(saved.clipRect.left, innerGlobal.left),
+            std::min(saved.clipRect.bottom, innerGlobal.bottom),
+            std::min(saved.clipRect.right, innerGlobal.right)
+        };
+        qd.setClipRect(textClip);
+        qd.state().txFont = FONT_GENEVA;
+        qd.state().txFace = STYLE_PLAIN;
+        qd.state().txMode = srcOr;
+
+        std::string shown;
+        bool isPlaceholder = false;
+        if (!value.empty()) {
+            shown = (kind == Kind::Password) ? std::string(value.size(), '*') : value;
+        } else if (!focused && !placeholder.empty()) {
+            shown = placeholder;
+            isPlaceholder = true;
+        }
+
+        size_t cur = std::min(cursor, shown.size());
+        if (focused) {
+            shown.insert(cur, 1, '|');
+        }
+
+        if (isPlaceholder && qd.colorMode()) qd.setForeColor({132, 136, 152});
+
+        if (kind == Kind::Textarea) {
+            int maxW = std::max(16, r.width() - 10);
+            int lh = BitmapFonts::lineHeight(FONT_GENEVA) + 1;
+            int tx = r.left + 5;
+            int ty = r.top + BitmapFonts::fontAscent(FONT_GENEVA) + 3;
+            for (char ch : shown) {
+                if (ch == '\n') {
+                    tx = r.left + 5;
+                    ty += lh;
+                    continue;
+                }
+                int cw = BitmapFonts::charWidth(FONT_GENEVA, static_cast<uint8_t>(ch));
+                if (tx + cw > r.left + 5 + maxW) {
+                    tx = r.left + 5;
+                    ty += lh;
+                }
+                if (ty > r.bottom + lh) break;
+                qd.moveTo(static_cast<int16_t>(tx), static_cast<int16_t>(ty));
+                qd.drawChar(static_cast<uint8_t>(ch));
+                tx += cw;
+            }
+        } else {
+            int maxW = std::max(16, r.width() - 10);
+            while (shown.size() > 1 && BitmapFonts::stringWidth(FONT_GENEVA, shown) > maxW) {
+                shown.erase(shown.begin());
+            }
+            int textY = r.top + std::max(11, (r.height() + BitmapFonts::fontAscent(FONT_GENEVA)) / 2 - 1);
+            qd.drawStringAt(static_cast<int16_t>(r.left + 5), static_cast<int16_t>(textY), shown);
+        }
+    }
+
+    qd.state() = saved;
+}
 
 // =========================================================================
 // Embedded QuickJS DOM Sandbox Bridge
@@ -896,6 +1293,8 @@ void WebEngine::loadHtml(const std::string& url, const std::string& html, bool r
 void WebEngine::rebuildDocument(int width) {
     layoutWidth_ = std::max(160, width);
     container_->clientRect = {0, 0, 260, static_cast<int16_t>(layoutWidth_)};
+    container_->formControls.clear();
+    container_->focusedControl.reset();
     doc_ = litehtml::document::createFromString(currentHtml_.c_str(), container_.get(), kMasterCSS);
     if (doc_) {
         doc_->render(layoutWidth_);
@@ -931,6 +1330,11 @@ void WebEngine::navigate(const std::string& rawUrl, bool addToHistory) {
     }
     if (url == "about:jstest") {
         loadHtml(url, builtinJsTestHtml(), true);
+        return;
+    }
+    if (url.rfind("about:", 0) == 0) {
+        loadHtml(url, "<html><head><title>" + escapeHtml(url) + "</title></head><body>"
+                      "<h1>" + escapeHtml(url) + "</h1><p><a href=\"about:home\">Home</a></p></body></html>", false);
         return;
     }
 
@@ -1079,6 +1483,136 @@ void WebEngine::render(const MacRect& viewport, bool drawScrollbar) {
     }
 }
 
+static std::shared_ptr<litehtml::element> findEnclosingForm(const std::shared_ptr<litehtml::element>& el) {
+    auto cur = el ? el->parent() : nullptr;
+    while (cur) {
+        const char* tn = cur->get_tagName();
+        if (tn && toLowerASCII(tn) == "form") return cur;
+        cur = cur->parent();
+    }
+    return nullptr;
+}
+
+bool WebEngine::hasFocusedInput() const {
+    auto fc = container_->focusedControl.lock();
+    return fc && fc->focused;
+}
+
+void WebEngine::blurFocusedInput() {
+    if (auto fc = container_->focusedControl.lock()) {
+        fc->focused = false;
+    }
+    container_->focusedControl.reset();
+}
+
+bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
+    (void)shift; (void)cmd;
+    auto fc = container_->focusedControl.lock();
+    if (!fc || !fc->focused) return false;
+
+    if (ascii == 27) { // Escape -> blur
+        blurFocusedInput();
+        return true;
+    }
+    if (ascii == 9) { // Tab -> cycle focus to next text input / textarea
+        std::vector<std::shared_ptr<FormControlElement>> editables;
+        for (const auto& wp : container_->formControls) {
+            auto c = wp.lock();
+            if (c && (c->kind == FormControlElement::Kind::Text ||
+                      c->kind == FormControlElement::Kind::Password ||
+                      c->kind == FormControlElement::Kind::Textarea)) {
+                editables.push_back(c);
+            }
+        }
+        if (editables.size() > 1) {
+            size_t idx = 0;
+            for (size_t i = 0; i < editables.size(); ++i) {
+                if (editables[i] == fc) { idx = i; break; }
+            }
+            size_t next = shift ? ((idx + editables.size() - 1) % editables.size())
+                                : ((idx + 1) % editables.size());
+            blurFocusedInput();
+            editables[next]->focused = true;
+            editables[next]->cursor = editables[next]->value.size();
+            container_->focusedControl = editables[next];
+        }
+        return true;
+    }
+    if (ascii == 8) { // Backspace
+        if (fc->cursor > 0 && !fc->value.empty()) {
+            fc->value.erase(fc->cursor - 1, 1);
+            fc->cursor--;
+        }
+        return true;
+    }
+    if (ascii == 127) { // Delete
+        if (fc->cursor < fc->value.size()) {
+            fc->value.erase(fc->cursor, 1);
+        }
+        return true;
+    }
+    if (ascii == 28) { // Left
+        if (fc->cursor > 0) fc->cursor--;
+        return true;
+    }
+    if (ascii == 29) { // Right
+        if (fc->cursor < fc->value.size()) fc->cursor++;
+        return true;
+    }
+    if (ascii == 1) { // Home
+        fc->cursor = 0;
+        return true;
+    }
+    if (ascii == 4) { // End
+        fc->cursor = fc->value.size();
+        return true;
+    }
+    if (ascii == '\r' || ascii == '\n') {
+        if (fc->kind == FormControlElement::Kind::Textarea) {
+            fc->value.insert(fc->cursor, 1, '\n');
+            fc->cursor++;
+            return true;
+        }
+        // Submit the enclosing <form> when pressing Enter inside a single-line <input>!
+        auto form = findEnclosingForm(fc);
+        std::string action = form ? form->get_attr("action", "") : "";
+        std::string target = action.empty() ? currentUrl_ : HttpClient::resolveUrl(currentUrl_, action);
+        // Strip existing query string from action base before appending form fields
+        size_t qPos = target.find('?');
+        std::string baseTarget = (qPos == std::string::npos) ? target : target.substr(0, qPos);
+        std::string query;
+        auto appendField = [&](const std::string& k, const std::string& v) {
+            if (k.empty()) return;
+            if (!query.empty()) query.push_back('&');
+            query += percentEncodeQuery(k) + "=" + percentEncodeQuery(v);
+        };
+        for (const auto& wp : container_->formControls) {
+            auto c = wp.lock();
+            if (!c) continue;
+            if (form && findEnclosingForm(c) != form) continue;
+            if (c->kind == FormControlElement::Kind::Hidden ||
+                c->kind == FormControlElement::Kind::Text ||
+                c->kind == FormControlElement::Kind::Password ||
+                c->kind == FormControlElement::Kind::Textarea) {
+                appendField(c->ctrlName, c->value);
+            } else if ((c->kind == FormControlElement::Kind::Checkbox ||
+                        c->kind == FormControlElement::Kind::Radio) && c->checked) {
+                appendField(c->ctrlName, c->value.empty() ? "on" : c->value);
+            }
+        }
+        blurFocusedInput();
+        if (!query.empty()) baseTarget += "?" + query;
+        navigate(baseTarget, true);
+        return true;
+    }
+    if (ascii >= 32 && ascii < 127) {
+        fc->value.insert(fc->cursor, 1, static_cast<char>(ascii));
+        fc->cursor++;
+        return true;
+    }
+    return false;
+}
+
 bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScrollbar) {
     if (hasScrollbar) {
         int sbW = 16;
@@ -1107,10 +1641,118 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
     }
 
     if (!doc_) return false;
-    container_->clickedUrl.clear();
-    litehtml::position::vector redrawBoxes;
     int docX = vx;
     int docY = vy + scrollY_;
+
+    // 1. Check native HTML form controls (<input>, <button>, <textarea>) FIRST!
+    for (const auto& wp : container_->formControls) {
+        auto c = wp.lock();
+        if (!c || c->kind == FormControlElement::Kind::Hidden) continue;
+        const auto& r = c->lastDocPos;
+        if (r.width <= 0 || r.height <= 0) continue;
+        if (docX >= r.x && docX < r.x + r.width && docY >= r.y && docY < r.y + r.height) {
+            if (c->kind == FormControlElement::Kind::Text ||
+                c->kind == FormControlElement::Kind::Password ||
+                c->kind == FormControlElement::Kind::Textarea) {
+                blurFocusedInput();
+                c->focused = true;
+                // Position cursor close to clicked horizontal offset for single-line inputs
+                if (c->kind != FormControlElement::Kind::Textarea && !c->value.empty()) {
+                    int clickRelX = docX - (r.x + 5);
+                    size_t best = c->value.size();
+                    int accW = 0;
+                    for (size_t i = 0; i < c->value.size(); ++i) {
+                        uint8_t ch = (c->kind == FormControlElement::Kind::Password)
+                                         ? static_cast<uint8_t>('*')
+                                         : static_cast<uint8_t>(c->value[i]);
+                        int cw = BitmapFonts::charWidth(FONT_GENEVA, ch);
+                        if (clickRelX < accW + cw / 2) { best = i; break; }
+                        accW += cw;
+                    }
+                    c->cursor = best;
+                } else {
+                    c->cursor = c->value.size();
+                }
+                container_->focusedControl = c;
+                return true;
+            }
+            if (c->kind == FormControlElement::Kind::Checkbox) {
+                c->checked = !c->checked;
+                return true;
+            }
+            if (c->kind == FormControlElement::Kind::Radio) {
+                auto form = findEnclosingForm(c);
+                for (const auto& owp : container_->formControls) {
+                    auto oc = owp.lock();
+                    if (oc && oc->kind == FormControlElement::Kind::Radio &&
+                        oc->ctrlName == c->ctrlName && findEnclosingForm(oc) == form) {
+                        oc->checked = false;
+                    }
+                }
+                c->checked = true;
+                return true;
+            }
+            if (c->kind == FormControlElement::Kind::Reset) {
+                auto form = findEnclosingForm(c);
+                for (const auto& owp : container_->formControls) {
+                    auto oc = owp.lock();
+                    if (oc && (!form || findEnclosingForm(oc) == form)) {
+                        oc->value = oc->defaultValue;
+                        oc->checked = oc->defaultChecked;
+                        oc->cursor = oc->value.size();
+                    }
+                }
+                return true;
+            }
+            if (c->kind == FormControlElement::Kind::Submit || c->kind == FormControlElement::Kind::Button) {
+                auto form = findEnclosingForm(c);
+                if (form) {
+                    std::string action = form->get_attr("action", "");
+                    std::string target = action.empty() ? currentUrl_ : HttpClient::resolveUrl(currentUrl_, action);
+                    size_t qPos = target.find('?');
+                    std::string baseTarget = (qPos == std::string::npos) ? target : target.substr(0, qPos);
+                    std::string query;
+                    auto appendField = [&](const std::string& k, const std::string& v) {
+                        if (k.empty()) return;
+                        if (!query.empty()) query.push_back('&');
+                        query += percentEncodeQuery(k) + "=" + percentEncodeQuery(v);
+                    };
+                    for (const auto& owp : container_->formControls) {
+                        auto oc = owp.lock();
+                        if (!oc || findEnclosingForm(oc) != form) continue;
+                        if (oc->kind == FormControlElement::Kind::Hidden ||
+                            oc->kind == FormControlElement::Kind::Text ||
+                            oc->kind == FormControlElement::Kind::Password ||
+                            oc->kind == FormControlElement::Kind::Textarea) {
+                            appendField(oc->ctrlName, oc->value);
+                        } else if ((oc->kind == FormControlElement::Kind::Checkbox ||
+                                    oc->kind == FormControlElement::Kind::Radio) && oc->checked) {
+                            appendField(oc->ctrlName, oc->value.empty() ? "on" : oc->value);
+                        }
+                    }
+                    // Include clicked submit button's name=value (e.g. Google's btnG / btnI)
+                    if (!c->ctrlName.empty()) {
+                        appendField(c->ctrlName, c->value.empty() ? c->effectiveButtonLabel() : c->value);
+                    }
+                    blurFocusedInput();
+                    if (!query.empty()) baseTarget += "?" + query;
+                    navigate(baseTarget, true);
+                    return true;
+                }
+                // Standalone <button> with onclick or no form
+                const char* onclick = c->get_attr("onclick");
+                if (onclick && *onclick && jsEnabled_) {
+                    evalJsSnippet(onclick);
+                }
+                return true;
+            }
+        }
+    }
+
+    // Clicked outside form controls -> blur any focused page input & check links
+    blurFocusedInput();
+    container_->clickedUrl.clear();
+    litehtml::position::vector redrawBoxes;
     doc_->on_lbutton_down(docX, docY, docX, docY, redrawBoxes);
     doc_->on_lbutton_up(docX, docY, docX, docY, redrawBoxes);
 

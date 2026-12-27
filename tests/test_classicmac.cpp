@@ -658,5 +658,67 @@ TEST_F(EmulatorFixture, HiResModeAndAutomaticClassicFallback) {
     tb.stopApplication();
 }
 
+TEST_F(EmulatorFixture, WebEngineFormInputsAndButtonsWork) {
+    auto& web = tb.webEngine();
+    qd.setColorMode(true);
+    const std::string formHtml =
+        "<html><head><style>"
+        ".lst { height: 25px; width: 220px; }"
+        ".lsb { height: 30px; }"
+        "</style></head><body>"
+        "<form action=\"about:search\">"
+        "<input type=\"hidden\" name=\"hl\" value=\"en\">"
+        "<input class=\"lst\" name=\"q\" size=\"30\" title=\"Google Search\">"
+        "<input class=\"lsb\" type=\"submit\" name=\"btnG\" value=\"Google Search\">"
+        "<button type=\"submit\" name=\"go\" value=\"1\">Go</button>"
+        "<input type=\"checkbox\" name=\"safe\" value=\"on\">"
+        "</form>"
+        "</body></html>";
+
+    web.loadHtml("https://www.google.ca/", formHtml, false);
+    MacRect vp = {0, 0, 200, 480};
+    qd.clearScreen(false);
+    web.render(vp, false);
+    EXPECT_FALSE(web.hasFocusedInput());
+
+    // Click inside the text input box (margins html+body+form+input put top at y~17, height ~25 -> center y=28)
+    ASSERT_TRUE(web.handleClick(60, 28, vp, false));
+    EXPECT_TRUE(web.hasFocusedInput());
+
+    // Type "mac 7.5" with backspace editing
+    for (char ch : std::string("mac 7x")) {
+        EXPECT_TRUE(web.handleKeyDown(static_cast<uint8_t>(ch)));
+    }
+    EXPECT_TRUE(web.handleKeyDown(8)); // Backspace removes 'x'
+    EXPECT_TRUE(web.handleKeyDown('.'));
+    EXPECT_TRUE(web.handleKeyDown('5'));
+
+    // Re-render with typed text and press Enter to submit the <form>
+    web.render(vp, false);
+    EXPECT_TRUE(web.handleKeyDown('\r'));
+    EXPECT_FALSE(web.hasFocusedInput());
+    EXPECT_EQ(web.currentUrl(), "about:search?hl=en&q=mac+7.5");
+
+    // Reload and test clicking the "Google Search" <input type="submit"> button directly!
+    web.loadHtml("https://www.google.ca/", formHtml, false);
+    web.render(vp, false);
+    ASSERT_TRUE(web.handleClick(60, 28, vp, false));
+    for (char ch : std::string("classic")) web.handleKeyDown(static_cast<uint8_t>(ch));
+    web.render(vp, false);
+    // Input box is 220px wide (x ~ 15..235), "Google Search" button starts right around x ~ 241..345
+    ASSERT_TRUE(web.handleClick(285, 28, vp, false));
+    EXPECT_EQ(web.currentUrl(), "about:search?hl=en&q=classic&btnG=Google+Search");
+
+    // Reload and test clicking the <button type="submit">Go</button> element!
+    web.loadHtml("https://www.google.ca/", formHtml, false);
+    web.render(vp, false);
+    ASSERT_TRUE(web.handleClick(60, 28, vp, false));
+    for (char ch : std::string("mac")) web.handleKeyDown(static_cast<uint8_t>(ch));
+    web.render(vp, false);
+    // <button>Go</button> follows the "Google Search" button around x ~ 360..410
+    ASSERT_TRUE(web.handleClick(380, 28, vp, false));
+    EXPECT_EQ(web.currentUrl(), "about:search?hl=en&q=mac&go=1");
+}
+
 } // namespace
 } // namespace mac

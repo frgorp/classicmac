@@ -172,6 +172,7 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA8F4: return "_WebGetURL";
         case 0xA8F5: return "_WebToggleJS";
         case 0xA8F6: return "_WebGetStatus";
+        case 0xA8F7: return "_WebKey";
         case 0xA870: return "_LocalToGlobal";
         case 0xA871: return "_GlobalToLocal";
         // Fonts
@@ -1222,6 +1223,12 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
         case 0xA8F6: { // _WebGetStatus(outPStringPtr)
             uint32_t strPtr = cpu_.pop32();
             if (strPtr) mem_.writePString(strPtr, web_.statusText(), 62);
+            return true;
+        }
+        case 0xA8F7: { // _WebKey(ascii: int16) -> D0 = 1 if consumed by focused HTML input, 0 otherwise
+            uint8_t ch = static_cast<uint8_t>(cpu_.pop16() & 0xFF);
+            bool used = web_.hasFocusedInput() && web_.handleKeyDown(ch, false, false);
+            cpu_.d[0] = used ? 1u : 0u;
             return true;
         }
         case 0xA870: { // _LocalToGlobal(VAR pt)

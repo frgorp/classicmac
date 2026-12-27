@@ -2539,7 +2539,13 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         }
     } else if (tw->kind == DeskWinKind::WebBrowser) {
         int pageStep = std::max(40, tw->rect.height() - 16 - 70);
-        if (ascii == 30) { tb_.webEngine().scrollBy(-36); }
+        if (!webUrlFocused_ && tb_.webEngine().hasFocusedInput()) {
+            if (ascii == 11) { tb_.webEngine().scrollBy(-pageStep); }
+            else if (ascii == 12) { tb_.webEngine().scrollBy(pageStep); }
+            else if (tb_.webEngine().handleKeyDown(ascii, shift, cmd)) {
+                webUrlInput_ = tb_.webEngine().currentUrl();
+            }
+        } else if (ascii == 30) { tb_.webEngine().scrollBy(-36); }
         else if (ascii == 31) { tb_.webEngine().scrollBy(36); }
         else if (ascii == 11) { tb_.webEngine().scrollBy(-pageStep); }
         else if (ascii == 12) { tb_.webEngine().scrollBy(pageStep); }
@@ -2963,6 +2969,7 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly) {
             webUrlFocused_ = false;
             web.navigate(webUrlInput_);
         } else {
+            web.blurFocusedInput();
             webUrlFocused_ = true;
             webUrlCursor_ = webUrlInput_.size();
         }

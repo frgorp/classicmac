@@ -51,6 +51,9 @@ public:
 
     // Input interactions (coordinates relative to viewport top-left!)
     bool handleClick(int vx, int vy, const MacRect& viewport, bool hasScrollbar = false);
+    bool handleKeyDown(uint8_t ascii, bool shift = false, bool cmd = false);
+    bool hasFocusedInput() const;
+    void blurFocusedInput();
     bool handleScrollbarDrag(int globalY);
     void endScrollbarDrag() { draggingScrollbar_ = false; }
     bool isDraggingScrollbar() const { return draggingScrollbar_; }
