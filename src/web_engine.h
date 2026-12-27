@@ -3,12 +3,15 @@
 #include "quickdraw.h"
 #include "http_client.h"
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace litehtml {
@@ -36,8 +39,12 @@ public:
     void reload();
     void goHome() { navigate("about:home"); }
 
-    // Poll async HTTP fetches on the main 60Hz loop; returns true if new page finished loading
+    // Poll async HTTP fetches & decoded images on the main 60Hz loop; returns true if redraw/relayout occurred
     bool poll();
+
+    // Wait for any in-flight background image fetches (helpful for headless rendering/tests)
+    void waitForImages(int maxMs = 4000);
+    int loadedImageCount() const;
 
     // Layout & Rendering into the currently active QuickDraw GrafPort at local rect `viewport`
     void render(const MacRect& viewport, bool drawScrollbar = false);
@@ -101,6 +108,24 @@ private:
     HttpResponse fetchResult_;
     std::thread fetchThread_;
 
+    // Async image fetch & decode state (PNG / JPEG / GIF / BMP via stb_image)
+    struct ImageJob {
+        std::string url;
+        uint64_t generation = 0;
+    };
+    mutable std::mutex imgQueueMutex_;
+    std::condition_variable imgQueueCv_;
+    std::deque<ImageJob> imgQueue_;
+    std::atomic<bool> imgStop_{false};
+    std::atomic<uint64_t> pageGen_{1};
+    std::atomic<bool> imagesDirty_{false};
+    std::atomic<int> imgInFlight_{0};
+    int pageQueuedImages_ = 0;
+    std::thread imgWorker_;
+
+    void startImageWorker();
+    void stopImageWorker();
+    void enqueueImageFetch(const std::string& resolvedUrl);
     void joinFetchThread();
     std::string executePageScripts(const std::string& html);
     void rebuildDocument(int width);

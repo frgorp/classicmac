@@ -148,6 +148,22 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(googletest)
 
 # =========================================================================
+# stb_image (Public Domain / MIT single-header PNG/JPEG/GIF/BMP decoder)
+# =========================================================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.deps/stb/stb_image.h")
+    set(STB_INC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.deps/stb")
+else()
+    FetchContent_Declare(
+        stb_src
+        GIT_REPOSITORY https://github.com/nothings/stb.git
+        GIT_TAG        master
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_Populate(stb_src)
+    set(STB_INC_DIR "${stb_src_SOURCE_DIR}")
+endif()
+
+# =========================================================================
 # ClassicMac Core Library (CPU, Memory, QuickDraw, Toolbox, OS 7.5.5, Web)
 # =========================================================================
 add_library(classicmac_core STATIC
@@ -166,7 +182,7 @@ add_library(classicmac_core STATIC
     src/shader_pipeline.cpp
     src/mac_audio.cpp
 )
-target_include_directories(classicmac_core PUBLIC src)
+target_include_directories(classicmac_core PUBLIC src PRIVATE "${STB_INC_DIR}")
 target_link_libraries(classicmac_core PUBLIC litehtml qjs SDL2::SDL2-static)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(classicmac_core PRIVATE -Wall -Wextra -Wno-unused-parameter)

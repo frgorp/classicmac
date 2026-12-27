@@ -4,6 +4,19 @@
 #include <litehtml.h>
 #include <quickjs.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#endif
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_STDIO
+#include <stb_image.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -34,7 +47,7 @@ table { display: table; border-collapse: collapse; margin: 4px 0; max-width: 100
 tr { display: table-row; }
 td, th { display: table-cell; padding: 2px 4px; border: 1px solid #aab0c4; max-width: 100%; }
 th { font-weight: bold; background-color: #e4e8f4; }
-img { display: none; }
+img { display: inline-block; max-width: 100%; }
 input, select, button, textarea { display: inline-block; border: 1px solid #666688; padding: 1px 3px; background-color: #f8f8fc; }
 blockquote { display: block; margin: 4px 8px; padding-left: 6px; border-left: 2px solid #6678aa; }
 )CSS";
@@ -84,6 +97,79 @@ static std::string sanitizeForClassicView(const std::string& html) {
     return out;
 }
 
+struct DecodedImage {
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> rgba;
+    bool ready = false;
+    bool failed = false;
+};
+
+static std::vector<uint8_t> decodeBase64(const std::string& in) {
+    static const int8_t kDec[128] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1
+    };
+    std::vector<uint8_t> out;
+    out.reserve((in.size() * 3) / 4);
+    int val = 0, valb = -8;
+    for (unsigned char c : in) {
+        if (c >= 128) continue;
+        int d = kDec[c];
+        if (d == -1) continue;
+        val = (val << 6) + d;
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    return out;
+}
+
+static bool decodeImageBytes(const uint8_t* data, size_t len, DecodedImage& out) {
+    if (!data || len < 8 || len > 4 * 1024 * 1024) return false;
+    int w = 0, h = 0, comp = 0;
+    unsigned char* pixels = stbi_load_from_memory(data, static_cast<int>(len), &w, &h, &comp, 4);
+    if (!pixels || w <= 0 || h <= 0 || w > 4096 || h > 4096) {
+        if (pixels) stbi_image_free(pixels);
+        return false;
+    }
+    // Downscale oversized images on decode so RAM & QuickDraw blitting stay snappy on 512x342!
+    constexpr int MAX_DIM = 420;
+    if (w > MAX_DIM || h > MAX_DIM) {
+        double scale = std::min(static_cast<double>(MAX_DIM) / w, static_cast<double>(MAX_DIM) / h);
+        int nw = std::max(1, static_cast<int>(w * scale));
+        int nh = std::max(1, static_cast<int>(h * scale));
+        out.width = nw;
+        out.height = nh;
+        out.rgba.resize(static_cast<size_t>(nw * nh * 4));
+        for (int dy = 0; dy < nh; ++dy) {
+            int sy = (dy * h) / nh;
+            for (int dx = 0; dx < nw; ++dx) {
+                int sx = (dx * w) / nw;
+                const unsigned char* sp = pixels + (sy * w + sx) * 4;
+                uint8_t* dp = out.rgba.data() + (dy * nw + dx) * 4;
+                dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = sp[3];
+            }
+        }
+    } else {
+        out.width = w;
+        out.height = h;
+        out.rgba.assign(pixels, pixels + static_cast<size_t>(w * h * 4));
+    }
+    stbi_image_free(pixels);
+    out.ready = true;
+    out.failed = false;
+    return true;
+}
+
 } // namespace
 
 // =========================================================================
@@ -100,6 +186,10 @@ public:
     std::string caption;
     std::string baseUrl;
     std::string clickedUrl;
+
+    mutable std::mutex imgMutex;
+    std::unordered_map<std::string, DecodedImage> imgCache;
+    std::function<void(const std::string&)> onRequestImage;
 
     litehtml::uint_ptr create_font(const char* faceName, int size, int weight,
                                    litehtml::font_style italic, unsigned int decoration,
@@ -180,29 +270,160 @@ public:
         qd_.state() = saved;
     }
 
-    void load_image(const char*, const char*, bool) override {}
-    void get_image_size(const char*, const char*, litehtml::size& sz) override {
-        sz.width = 0; sz.height = 0;
+    std::string resolveImgUrl(const char* src, const char* baseurl) const {
+        if (!src || !*src) return {};
+        std::string b = (baseurl && *baseurl) ? baseurl : baseUrl;
+        return HttpClient::resolveUrl(b, src);
+    }
+
+    void load_image(const char* src, const char* baseurl, bool) override {
+        std::string url = resolveImgUrl(src, baseurl);
+        if (url.empty()) return;
+
+        // Skip SVG icons (stb_image decodes raster formats: PNG, JPEG, GIF, BMP, TGA, PNM)
+        std::string low = toLowerASCII(url);
+        if (low.find(".svg") != std::string::npos && low.rfind("data:image/png", 0) != 0) return;
+
+        {
+            std::lock_guard<std::mutex> lk(imgMutex);
+            if (imgCache.find(url) != imgCache.end()) return;
+            if (imgCache.size() > 160) imgCache.clear();
+            imgCache[url] = DecodedImage{};
+        }
+
+        // Inline data:image/...;base64,... URIs decode immediately offline!
+        if (url.rfind("data:image/", 0) == 0) {
+            size_t b64 = url.find(";base64,");
+            if (b64 != std::string::npos) {
+                std::vector<uint8_t> raw = decodeBase64(url.substr(b64 + 8));
+                DecodedImage img;
+                if (decodeImageBytes(raw.data(), raw.size(), img)) {
+                    std::lock_guard<std::mutex> lk(imgMutex);
+                    imgCache[url] = std::move(img);
+                    return;
+                }
+            }
+            std::lock_guard<std::mutex> lk(imgMutex);
+            imgCache[url].failed = true;
+            return;
+        }
+
+        if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) {
+            if (onRequestImage) onRequestImage(url);
+        }
+    }
+
+    void get_image_size(const char* src, const char* baseurl, litehtml::size& sz) override {
+        sz.width = 0;
+        sz.height = 0;
+        std::string url = resolveImgUrl(src, baseurl);
+        if (url.empty()) return;
+
+        std::lock_guard<std::mutex> lk(imgMutex);
+        auto it = imgCache.find(url);
+        if (it == imgCache.end() || !it->second.ready || it->second.width <= 0 || it->second.height <= 0) {
+            return;
+        }
+        int w = it->second.width;
+        int h = it->second.height;
+        int maxW = std::max(80, clientRect.width() - 16);
+        if (w > maxW) {
+            h = std::max(1, (h * maxW) / w);
+            w = maxW;
+        }
+        sz.width = w;
+        sz.height = h;
     }
 
     void draw_background(litehtml::uint_ptr, const std::vector<litehtml::background_paint>& bg) override {
         if (bg.empty()) return;
         const auto& last = bg.back();
-        if (last.color.alpha < 128) return;
-        MacRect r = {
-            static_cast<int16_t>(originOffsetY + last.border_box.y),
-            static_cast<int16_t>(originOffsetX + last.border_box.x),
-            static_cast<int16_t>(originOffsetY + last.border_box.y + last.border_box.height),
-            static_cast<int16_t>(originOffsetX + last.border_box.x + last.border_box.width)
-        };
-        if (r.empty()) return;
-        if (qd_.colorMode()) {
-            qd_.fillRectRGB(r, {last.color.red, last.color.green, last.color.blue});
-        } else {
-            int lum = (last.color.red * 3 + last.color.green * 6 + last.color.blue) / 10;
-            if (lum < 90) qd_.fillRect(r, QuickDraw::PAT_BLACK);
-            else if (lum < 210) qd_.fillRect(r, QuickDraw::PAT_LTGRAY);
-            else qd_.fillRect(r, QuickDraw::PAT_WHITE);
+        if (last.color.alpha >= 128) {
+            MacRect r = {
+                static_cast<int16_t>(originOffsetY + last.border_box.y),
+                static_cast<int16_t>(originOffsetX + last.border_box.x),
+                static_cast<int16_t>(originOffsetY + last.border_box.y + last.border_box.height),
+                static_cast<int16_t>(originOffsetX + last.border_box.x + last.border_box.width)
+            };
+            if (!r.empty()) {
+                if (qd_.colorMode()) {
+                    qd_.fillRectRGB(r, {last.color.red, last.color.green, last.color.blue});
+                } else {
+                    int lum = (last.color.red * 3 + last.color.green * 6 + last.color.blue) / 10;
+                    if (lum < 90) qd_.fillRect(r, QuickDraw::PAT_BLACK);
+                    else if (lum < 210) qd_.fillRect(r, QuickDraw::PAT_LTGRAY);
+                    else qd_.fillRect(r, QuickDraw::PAT_WHITE);
+                }
+            }
+        }
+
+        // Draw decoded <img> elements (litehtml invokes draw_background with no_repeat + image_size)
+        for (auto it = bg.rbegin(); it != bg.rend(); ++it) {
+            if (it->image.empty()) continue;
+            if (it->repeat != litehtml::background_repeat_no_repeat) continue;
+            int dstW = it->image_size.width;
+            int dstH = it->image_size.height;
+            if (dstW <= 0 || dstH <= 0) continue;
+
+            std::string url = resolveImgUrl(it->image.c_str(), it->baseurl.c_str());
+            DecodedImage snap;
+            {
+                std::lock_guard<std::mutex> lk(imgMutex);
+                auto found = imgCache.find(url);
+                if (found == imgCache.end() || !found->second.ready || found->second.rgba.empty()) continue;
+                snap = found->second;
+            }
+
+            // Convert local coords -> global framebuffer coords & intersect with QuickDraw clipRect
+            const GrafState& st = qd_.state();
+            int gx0 = st.origin.h + originOffsetX + it->position_x;
+            int gy0 = st.origin.v + originOffsetY + it->position_y;
+            int cx0 = std::max<int>(gx0, st.clipRect.left);
+            int cy0 = std::max<int>(gy0, st.clipRect.top);
+            int cx1 = std::min<int>(gx0 + dstW, st.clipRect.right);
+            int cy1 = std::min<int>(gy0 + dstH, st.clipRect.bottom);
+            if (cx0 >= cx1 || cy0 >= cy1) continue;
+
+            // 4x4 Bayer ordered dithering matrix for crisp 1-bit Classic Mac monochrome images!
+            static const uint8_t kBayer4x4[4][4] = {
+                {  8, 136,  40, 168},
+                {200,  72, 232, 104},
+                { 56, 184,  24, 152},
+                {248, 120, 216,  88}
+            };
+
+            bool color = qd_.colorMode();
+            int sw = snap.width;
+            int sh = snap.height;
+            const uint8_t* rgba = snap.rgba.data();
+
+            for (int gy = cy0; gy < cy1; ++gy) {
+                int sy = ((gy - gy0) * sh) / dstH;
+                if (sy < 0) sy = 0;
+                if (sy >= sh) sy = sh - 1;
+                for (int gx = cx0; gx < cx1; ++gx) {
+                    int sx = ((gx - gx0) * sw) / dstW;
+                    if (sx < 0) sx = 0;
+                    if (sx >= sw) sx = sw - 1;
+                    const uint8_t* p = rgba + (sy * sw + sx) * 4;
+                    uint8_t a = p[3];
+                    if (a < 64) continue; // Transparent pixel
+                    uint8_t r = p[0], g = p[1], b = p[2];
+                    if (a < 250) {
+                        // Alpha composite over white page background
+                        r = static_cast<uint8_t>((r * a + 255 * (255 - a)) / 255);
+                        g = static_cast<uint8_t>((g * a + 255 * (255 - a)) / 255);
+                        b = static_cast<uint8_t>((b * a + 255 * (255 - a)) / 255);
+                    }
+                    if (color) {
+                        qd_.setPixelRGBGlobal(gx, gy, {r, g, b});
+                    } else {
+                        int lum = (r * 77 + g * 150 + b * 29) >> 8;
+                        bool black = (lum < kBayer4x4[gy & 3][gx & 3]);
+                        qd_.setPixelGlobal(gx, gy, black);
+                    }
+                }
+            }
         }
     }
 
@@ -387,11 +608,90 @@ static void setupBrowserGlobals(JSContext* ctx, const std::string& url, const st
 
 WebEngine::WebEngine(QuickDraw& qd)
     : qd_(qd), container_(std::make_unique<QuickDrawHtmlContainer>(qd)) {
+    container_->onRequestImage = [this](const std::string& url) {
+        enqueueImageFetch(url);
+    };
+    startImageWorker();
     navigate("about:home", true);
 }
 
 WebEngine::~WebEngine() {
     joinFetchThread();
+    stopImageWorker();
+}
+
+void WebEngine::startImageWorker() {
+    imgStop_.store(false);
+    imgWorker_ = std::thread([this]() {
+        while (!imgStop_.load()) {
+            ImageJob job;
+            {
+                std::unique_lock<std::mutex> lk(imgQueueMutex_);
+                imgQueueCv_.wait(lk, [this]() { return imgStop_.load() || !imgQueue_.empty(); });
+                if (imgStop_.load()) break;
+                job = std::move(imgQueue_.front());
+                imgQueue_.pop_front();
+                imgInFlight_.fetch_add(1);
+            }
+
+            if (job.generation == pageGen_.load()) {
+                HttpResponse resp = HttpClient::get(job.url, 8);
+                DecodedImage img;
+                bool ok = resp.ok && !resp.body.empty() &&
+                          decodeImageBytes(resp.body.data(), resp.body.size(), img);
+                {
+                    std::lock_guard<std::mutex> lk(container_->imgMutex);
+                    if (ok) {
+                        container_->imgCache[job.url] = std::move(img);
+                        imagesDirty_.store(true);
+                    } else {
+                        container_->imgCache[job.url].failed = true;
+                    }
+                }
+            }
+            imgInFlight_.fetch_sub(1);
+        }
+    });
+}
+
+void WebEngine::stopImageWorker() {
+    imgStop_.store(true);
+    imgQueueCv_.notify_all();
+    if (imgWorker_.joinable()) imgWorker_.join();
+}
+
+void WebEngine::enqueueImageFetch(const std::string& resolvedUrl) {
+    if (pageQueuedImages_ >= 80) return; // Cap per-page image fetches so retro browsing stays fast
+    pageQueuedImages_++;
+    {
+        std::lock_guard<std::mutex> lk(imgQueueMutex_);
+        imgQueue_.push_back({resolvedUrl, pageGen_.load()});
+    }
+    imgQueueCv_.notify_one();
+}
+
+void WebEngine::waitForImages(int maxMs) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        bool idle = false;
+        {
+            std::lock_guard<std::mutex> lk(imgQueueMutex_);
+            idle = imgQueue_.empty() && imgInFlight_.load() == 0;
+        }
+        poll();
+        if (idle) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    poll();
+}
+
+int WebEngine::loadedImageCount() const {
+    std::lock_guard<std::mutex> lk(container_->imgMutex);
+    int n = 0;
+    for (const auto& kv : container_->imgCache) {
+        if (kv.second.ready) n++;
+    }
+    return n;
 }
 
 void WebEngine::joinFetchThread() {
@@ -570,6 +870,14 @@ void WebEngine::loadHtml(const std::string& url, const std::string& html, bool r
     pageTitle_ = url;
     scrollY_ = 0;
 
+    // Advance page generation & drop queued images from the previous page
+    pageGen_.fetch_add(1);
+    pageQueuedImages_ = 0;
+    {
+        std::lock_guard<std::mutex> lk(imgQueueMutex_);
+        imgQueue_.clear();
+    }
+
     std::string processed = sanitizeForClassicView(html);
     if (runScripts && jsEnabled_) {
         processed = executePageScripts(processed);
@@ -646,11 +954,22 @@ void WebEngine::navigate(const std::string& rawUrl, bool addToHistory) {
 }
 
 bool WebEngine::poll() {
+    bool updated = false;
+
+    // Reflow cleanly when newly fetched background images finish decoding!
+    if (imagesDirty_.exchange(false) && doc_) {
+        int prevScroll = scrollY_;
+        doc_->render(layoutWidth_);
+        contentHeight_ = doc_->height();
+        scrollTo(prevScroll);
+        updated = true;
+    }
+
     HttpResponse resp;
     std::string reqUrl;
     {
         std::lock_guard<std::mutex> lk(fetchMutex_);
-        if (!fetchReady_) return false;
+        if (!fetchReady_) return updated;
         fetchReady_ = false;
         resp = std::move(fetchResult_);
         reqUrl = fetchRequestedUrl_;

@@ -42,7 +42,7 @@ ClassicMac gets around the Apple ROM licensing restriction by using **clean-room
   - 24-bit classic Mac addressing, big-endian memory bus, Low-Memory Globals (`$0000–$0FFF`), Memory Manager (`Ptr` + relocatable `Handle`), Segment Loader (`CODE 0`/`CODE 1`), and `Gestalt('sysv') == 0x0755`.
   - Clean-room A-line trap dispatcher (`0xA000–0xAFFF`) covering Memory Manager, QuickDraw & Color QuickDraw (`_ForeColor`, `_RGBForeColor`), Window/Menu/Event/Resource Managers, Segment Loader, OS Utilities, and HLE Web Extension traps (`$A8F0–$A8F6`).
 - **Dual-Mode Web Browser (`litehtml` + Embedded `QuickJS-ng`)**:
-  - Renders HTML/CSS with [`litehtml`](https://github.com/litehtml/litehtml) into the Classic Mac QuickDraw framebuffer and executes inline JavaScript (`document.write`, `console.log`, `navigator`, `location`, with an interrupt timeout guard) via embedded [`QuickJS-ng`](https://github.com/quickjs-ng/quickjs).
+  - Renders HTML/CSS and **PNG/JPEG/GIF/BMP images** (`stb_image`, full Color QuickDraw + 4×4 Bayer ordered dithering in 1-bit Monochrome mode) with [`litehtml`](https://github.com/litehtml/litehtml) into the Classic Mac QuickDraw framebuffer and executes inline JavaScript (`document.write`, `console.log`, `navigator`, `location`, with an interrupt timeout guard) via embedded [`QuickJS-ng`](https://github.com/quickjs-ng/quickjs).
   - Native TLS 1.3 HTTPS transport (WinHTTP on Windows, dynamically loaded `libcurl` on Linux) built to browse retro Mac sites like `https://www.macintoshrepository.org/`, `macintoshgarden.org`, `frogfind.com`, and `68k.news`, with `.bin`/`.dsk` download support.
   - Available in **two modes**:
     1. **OS-Embedded (`MacWeb 7.5 (OS)`)** — integrated directly into the Mac OS 7.5.5 desktop (Macintosh HD, Apple Menu, and Control Strip `Web` button).
@@ -123,4 +123,4 @@ This project was designed and built collaboratively with **AI assistance** (Goog
 
 ## License
 
-Licensed under the [MIT License](LICENSE). Third-party libraries fetched during the build (`SDL2`, `Dear ImGui`, `litehtml`, `QuickJS-ng`, `GoogleTest`) remain under their respective open-source licenses.
+Licensed under the [MIT License](LICENSE). Third-party libraries fetched during the build (`SDL2`, `Dear ImGui`, `litehtml`, `QuickJS-ng`, `stb_image`, `GoogleTest`) remain under their respective open-source licenses.

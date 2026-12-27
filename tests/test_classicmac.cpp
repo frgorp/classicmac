@@ -513,5 +513,37 @@ TEST(MacAudioTest, SynthesizesStartupChimeAndSysBeep) {
     EXPECT_FLOAT_EQ(mutedPeak, 0.0f);
 }
 
+TEST_F(EmulatorFixture, WebEngineDecodesAndRendersImages) {
+    // Valid 16x16 crimson PNG encoded as an inline data:image/png;base64 URI
+    const char* kRedPngB64 =
+        "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR42mO4o6BAEmIY1TCqYfhqAAC4jRwQHqwlqwAAAABJRU5ErkJggg==";
+    std::string html = std::string("<html><body><img src=\"data:image/png;base64,") + kRedPngB64 + "\"></body></html>";
+
+    auto& web = tb.webEngine();
+    qd.setColorMode(true);
+    web.loadHtml("about:imgtest", html, false);
+    EXPECT_GE(web.loadedImageCount(), 1);
+
+    qd.clearScreen(false);
+    web.render({0, 0, 120, 200});
+
+    // Verify crimson RGB pixels were actually blitted into Color QuickDraw framebuffer!
+    const uint8_t* cfb = qd.colorFramebuffer();
+    int redPixels = 0;
+    for (int y = 0; y < 80; ++y) {
+        for (int x = 0; x < 80; ++x) {
+            const uint8_t* p = cfb + (y * SCREEN_WIDTH + x) * 3;
+            if (p[0] > 180 && p[1] < 60 && p[2] < 60) redPixels++;
+        }
+    }
+    EXPECT_GT(redPixels, 150);
+
+    // Verify 1-bit Monochrome Bayer ordered dithering also draws pixels!
+    qd.setColorMode(false);
+    qd.clearScreen(false);
+    web.render({0, 0, 120, 200});
+    EXPECT_GT(countBlackPixels(mem), 100);
+}
+
 } // namespace
 } // namespace mac

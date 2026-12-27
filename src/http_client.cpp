@@ -17,31 +17,44 @@ static std::string toLowerCopy(std::string s) {
     return s;
 }
 
+static std::string encodeUrlSpaces(const std::string& url) {
+    std::string out;
+    out.reserve(url.size() + 8);
+    for (char c : url) {
+        if (c == ' ') out += "%20";
+        else out.push_back(c);
+    }
+    return out;
+}
+
 std::string HttpClient::resolveUrl(const std::string& baseUrl, const std::string& href) {
     if (href.empty()) return baseUrl;
-    if (href.rfind("http://", 0) == 0 || href.rfind("https://", 0) == 0 || href.rfind("about:", 0) == 0) {
+    if (href.rfind("data:", 0) == 0 || href.rfind("about:", 0) == 0) {
         return href;
+    }
+    if (href.rfind("http://", 0) == 0 || href.rfind("https://", 0) == 0) {
+        return encodeUrlSpaces(href);
     }
     if (href.rfind("//", 0) == 0) {
         size_t p = baseUrl.find("://");
         std::string scheme = (p != std::string::npos) ? baseUrl.substr(0, p) : "https";
-        return scheme + ":" + href;
+        return encodeUrlSpaces(scheme + ":" + href);
     }
     if (href[0] == '#') return baseUrl;
 
     // Extract scheme + host from baseUrl
     size_t schemeEnd = baseUrl.find("://");
-    if (schemeEnd == std::string::npos) return href;
+    if (schemeEnd == std::string::npos) return encodeUrlSpaces(href);
     size_t hostStart = schemeEnd + 3;
     size_t pathStart = baseUrl.find('/', hostStart);
     std::string origin = (pathStart == std::string::npos) ? baseUrl : baseUrl.substr(0, pathStart);
 
     if (href[0] == '/') {
-        return origin + href;
+        return encodeUrlSpaces(origin + href);
     }
     if (href[0] == '?') {
         size_t q = baseUrl.find('?');
-        return (q == std::string::npos ? baseUrl : baseUrl.substr(0, q)) + href;
+        return encodeUrlSpaces((q == std::string::npos ? baseUrl : baseUrl.substr(0, q)) + href);
     }
 
     // Relative to directory of baseUrl
@@ -50,7 +63,7 @@ std::string HttpClient::resolveUrl(const std::string& baseUrl, const std::string
     if (q != std::string::npos) path.resize(q);
     size_t slash = path.find_last_of('/');
     std::string dir = (slash == std::string::npos) ? "/" : path.substr(0, slash + 1);
-    return origin + dir + href;
+    return encodeUrlSpaces(origin + dir + href);
 }
 
 bool HttpClient::isMacDownload(const std::string& url, const std::string& contentType) {
