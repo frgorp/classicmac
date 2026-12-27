@@ -1,0 +1,1310 @@
+#include "sdl_app.h"
+#include "file_dialog.h"
+#include "mem_inspector.h"
+
+#include <SDL.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+#include <GL/gl.h>
+
+#include "imgui.h"
+#include "imgui_impl_sdl2.h"
+#include "imgui_impl_opengl2.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+namespace mac {
+
+namespace {
+
+// Self-contained OpenGL 2.0+ shader function pointers (resolved via SDL_GL_GetProcAddress — zero GLEW/GLAD!)
+#ifndef GL_FRAGMENT_SHADER
+#define GL_FRAGMENT_SHADER 0x8B30
+#endif
+#ifndef GL_VERTEX_SHADER
+#define GL_VERTEX_SHADER 0x8B31
+#endif
+#ifndef GL_COMPILE_STATUS
+#define GL_COMPILE_STATUS 0x8B81
+#endif
+#ifndef GL_LINK_STATUS
+#define GL_LINK_STATUS 0x8B82
+#endif
+#ifndef GL_INFO_LOG_LENGTH
+#define GL_INFO_LOG_LENGTH 0x8B84
+#endif
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
+
+#ifdef _WIN32
+#define CM_APIENTRY APIENTRY
+#else
+#define CM_APIENTRY
+#endif
+
+using PFN_glCreateShader      = GLuint (CM_APIENTRY*)(GLenum);
+using PFN_glShaderSource      = void   (CM_APIENTRY*)(GLuint, GLsizei, const char* const*, const GLint*);
+using PFN_glCompileShader     = void   (CM_APIENTRY*)(GLuint);
+using PFN_glGetShaderiv       = void   (CM_APIENTRY*)(GLuint, GLenum, GLint*);
+using PFN_glGetShaderInfoLog  = void   (CM_APIENTRY*)(GLuint, GLsizei, GLsizei*, char*);
+using PFN_glDeleteShader      = void   (CM_APIENTRY*)(GLuint);
+using PFN_glCreateProgram     = GLuint (CM_APIENTRY*)();
+using PFN_glAttachShader      = void   (CM_APIENTRY*)(GLuint, GLuint);
+using PFN_glLinkProgram       = void   (CM_APIENTRY*)(GLuint);
+using PFN_glGetProgramiv      = void   (CM_APIENTRY*)(GLuint, GLenum, GLint*);
+using PFN_glGetProgramInfoLog = void   (CM_APIENTRY*)(GLuint, GLsizei, GLsizei*, char*);
+using PFN_glDeleteProgram     = void   (CM_APIENTRY*)(GLuint);
+using PFN_glUseProgram        = void   (CM_APIENTRY*)(GLuint);
+using PFN_glGetUniformLoc     = GLint  (CM_APIENTRY*)(GLuint, const char*);
+using PFN_glUniform1i         = void   (CM_APIENTRY*)(GLint, GLint);
+using PFN_glUniform1f         = void   (CM_APIENTRY*)(GLint, GLfloat);
+using PFN_glUniform2f         = void   (CM_APIENTRY*)(GLint, GLfloat, GLfloat);
+using PFN_glUniform1iv        = void   (CM_APIENTRY*)(GLint, GLsizei, const GLint*);
+using PFN_glUniform1fv        = void   (CM_APIENTRY*)(GLint, GLsizei, const GLfloat*);
+
+struct GLShaderFuncs {
+    PFN_glCreateShader      CreateShader = nullptr;
+    PFN_glShaderSource      ShaderSource = nullptr;
+    PFN_glCompileShader     CompileShader = nullptr;
+    PFN_glGetShaderiv       GetShaderiv = nullptr;
+    PFN_glGetShaderInfoLog  GetShaderInfoLog = nullptr;
+    PFN_glDeleteShader      DeleteShader = nullptr;
+    PFN_glCreateProgram     CreateProgram = nullptr;
+    PFN_glAttachShader      AttachShader = nullptr;
+    PFN_glLinkProgram       LinkProgram = nullptr;
+    PFN_glGetProgramiv      GetProgramiv = nullptr;
+    PFN_glGetProgramInfoLog GetProgramInfoLog = nullptr;
+    PFN_glDeleteProgram     DeleteProgram = nullptr;
+    PFN_glUseProgram        UseProgram = nullptr;
+    PFN_glGetUniformLoc     GetUniformLocation = nullptr;
+    PFN_glUniform1i         Uniform1i = nullptr;
+    PFN_glUniform1f         Uniform1f = nullptr;
+    PFN_glUniform2f         Uniform2f = nullptr;
+    PFN_glUniform1iv        Uniform1iv = nullptr;
+    PFN_glUniform1fv        Uniform1fv = nullptr;
+    bool loaded = false;
+
+    bool load() {
+        if (loaded) return CreateShader && CreateProgram && UseProgram;
+        loaded = true;
+        CreateShader      = reinterpret_cast<PFN_glCreateShader>(SDL_GL_GetProcAddress("glCreateShader"));
+        ShaderSource      = reinterpret_cast<PFN_glShaderSource>(SDL_GL_GetProcAddress("glShaderSource"));
+        CompileShader     = reinterpret_cast<PFN_glCompileShader>(SDL_GL_GetProcAddress("glCompileShader"));
+        GetShaderiv       = reinterpret_cast<PFN_glGetShaderiv>(SDL_GL_GetProcAddress("glGetShaderiv"));
+        GetShaderInfoLog  = reinterpret_cast<PFN_glGetShaderInfoLog>(SDL_GL_GetProcAddress("glGetShaderInfoLog"));
+        DeleteShader      = reinterpret_cast<PFN_glDeleteShader>(SDL_GL_GetProcAddress("glDeleteShader"));
+        CreateProgram     = reinterpret_cast<PFN_glCreateProgram>(SDL_GL_GetProcAddress("glCreateProgram"));
+        AttachShader      = reinterpret_cast<PFN_glAttachShader>(SDL_GL_GetProcAddress("glAttachShader"));
+        LinkProgram       = reinterpret_cast<PFN_glLinkProgram>(SDL_GL_GetProcAddress("glLinkProgram"));
+        GetProgramiv      = reinterpret_cast<PFN_glGetProgramiv>(SDL_GL_GetProcAddress("glGetProgramiv"));
+        GetProgramInfoLog = reinterpret_cast<PFN_glGetProgramInfoLog>(SDL_GL_GetProcAddress("glGetProgramInfoLog"));
+        DeleteProgram     = reinterpret_cast<PFN_glDeleteProgram>(SDL_GL_GetProcAddress("glDeleteProgram"));
+        UseProgram        = reinterpret_cast<PFN_glUseProgram>(SDL_GL_GetProcAddress("glUseProgram"));
+        GetUniformLocation= reinterpret_cast<PFN_glGetUniformLoc>(SDL_GL_GetProcAddress("glGetUniformLocation"));
+        Uniform1i         = reinterpret_cast<PFN_glUniform1i>(SDL_GL_GetProcAddress("glUniform1i"));
+        Uniform1f         = reinterpret_cast<PFN_glUniform1f>(SDL_GL_GetProcAddress("glUniform1f"));
+        Uniform2f         = reinterpret_cast<PFN_glUniform2f>(SDL_GL_GetProcAddress("glUniform2f"));
+        Uniform1iv        = reinterpret_cast<PFN_glUniform1iv>(SDL_GL_GetProcAddress("glUniform1iv"));
+        Uniform1fv        = reinterpret_cast<PFN_glUniform1fv>(SDL_GL_GetProcAddress("glUniform1fv"));
+        return CreateShader && ShaderSource && CompileShader && GetShaderiv &&
+               CreateProgram && AttachShader && LinkProgram && GetProgramiv &&
+               UseProgram && GetUniformLocation && Uniform1i && Uniform1f &&
+               Uniform2f && Uniform1iv && Uniform1fv;
+    }
+};
+
+static GLShaderFuncs gGL;
+
+void getPhosphorColors(PhosphorMode m, uint8_t& wr, uint8_t& wg, uint8_t& wb,
+                       uint8_t& br, uint8_t& bg, uint8_t& bb) {
+    switch (m) {
+        case PhosphorMode::PureBW:
+            wr = 255; wg = 255; wb = 255; br = 0; bg = 0; bb = 0; break;
+        case PhosphorMode::WarmPaper:
+            wr = 247; wg = 243; wb = 230; br = 24; bg = 22; bb = 18; break;
+        case PhosphorMode::ClassicCRT:
+        default:
+            wr = 236; wg = 242; wb = 248; br = 18; bg = 22; bb = 28; break;
+    }
+}
+
+void buildRGB512x342(const Memory& mem, const QuickDraw& qd, PhosphorMode phosphor,
+                     const MacCursor* cursor, MacPoint cursorPos, std::vector<uint8_t>& outRGB) {
+    outRGB.resize(SCREEN_WIDTH * SCREEN_HEIGHT * 3);
+    if (qd.colorMode()) {
+        const uint8_t* cfb = qd.colorFramebuffer();
+        if (cfb) {
+            std::memcpy(outRGB.data(), cfb, outRGB.size());
+        }
+    } else {
+        uint8_t wr, wg, wb, br, bg, bb;
+        getPhosphorColors(phosphor, wr, wg, wb, br, bg, bb);
+        const uint8_t* fb = mem.framebuffer();
+        for (int y = 0; y < static_cast<int>(SCREEN_HEIGHT); ++y) {
+            for (int x = 0; x < static_cast<int>(SCREEN_WIDTH); ++x) {
+                bool black = (fb[y * SCREEN_ROW_BYTES + (x >> 3)] & (0x80u >> (x & 7))) != 0;
+                size_t dst = static_cast<size_t>((y * SCREEN_WIDTH + x) * 3);
+                outRGB[dst + 0] = black ? br : wr;
+                outRGB[dst + 1] = black ? bg : wg;
+                outRGB[dst + 2] = black ? bb : wb;
+            }
+        }
+    }
+
+    if (cursor) {
+        int baseX = cursorPos.h - cursor->hotH;
+        int baseY = cursorPos.v - cursor->hotV;
+        for (int r = 0; r < 16; ++r) {
+            int gy = baseY + r;
+            if (gy < 0 || gy >= static_cast<int>(SCREEN_HEIGHT)) continue;
+            uint16_t dRow = cursor->data[r];
+            uint16_t mRow = cursor->mask[r];
+            for (int c = 0; c < 16; ++c) {
+                int gx = baseX + c;
+                if (gx < 0 || gx >= static_cast<int>(SCREEN_WIDTH)) continue;
+                uint16_t bit = static_cast<uint16_t>(0x8000u >> c);
+                bool d = (dRow & bit) != 0;
+                bool m = (mRow & bit) != 0;
+                if (!m && !d) continue;
+                size_t dst = static_cast<size_t>((gy * SCREEN_WIDTH + gx) * 3);
+                if (d) {
+                    outRGB[dst + 0] = 0; outRGB[dst + 1] = 0; outRGB[dst + 2] = 0;
+                } else {
+                    outRGB[dst + 0] = 255; outRGB[dst + 1] = 255; outRGB[dst + 2] = 255;
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
+bool saveFramebufferPPM(const Memory& mem, const QuickDraw& qd, const std::string& path,
+                        int scale, PhosphorMode phosphor, bool scanlines,
+                        const MacCursor* cursor, MacPoint cursorPos) {
+    scale = std::clamp(scale, 1, 4);
+    std::vector<uint8_t> src;
+    buildRGB512x342(mem, qd, phosphor, cursor, cursorPos, src);
+
+    int outW = static_cast<int>(SCREEN_WIDTH) * scale;
+    int outH = static_cast<int>(SCREEN_HEIGHT) * scale;
+    std::vector<uint8_t> out(static_cast<size_t>(outW * outH * 3));
+
+    for (int y = 0; y < outH; ++y) {
+        int sy = y / scale;
+        bool dim = scanlines && scale >= 2 && ((y % scale) == scale - 1);
+        for (int x = 0; x < outW; ++x) {
+            int sx = x / scale;
+            size_t si = static_cast<size_t>((sy * SCREEN_WIDTH + sx) * 3);
+            size_t di = static_cast<size_t>((y * outW + x) * 3);
+            uint8_t r = src[si + 0], g = src[si + 1], b = src[si + 2];
+            if (dim) {
+                r = static_cast<uint8_t>((r * 86) / 100);
+                g = static_cast<uint8_t>((g * 86) / 100);
+                b = static_cast<uint8_t>((b * 86) / 100);
+            }
+            out[di + 0] = r; out[di + 1] = g; out[di + 2] = b;
+        }
+    }
+
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    f << "P6\n" << outW << " " << outH << "\n255\n";
+    f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    return f.good();
+}
+
+// =========================================================================
+// ClassicMacApp (SDL2 + OpenGL 2.0 + Dear ImGui)
+// =========================================================================
+
+ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
+    : opts_(opts), cpu_(mem_), qd_(mem_), tb_(mem_, cpu_, qd_),
+      desktop_(mem_, cpu_, qd_, tb_),
+      scale_(std::clamp(opts.scale, 1, 3)),
+      bezel_(opts.bezel),
+      srcRGB_(SCREEN_WIDTH * SCREEN_HEIGHT * 3, 255) {
+    desktop_.onBeep = [this]() { audio_.playBeep(); };
+    audio_.setMuted(opts_.muteAudio);
+    qd_.setColorMode(opts_.colorMode);
+    if (opts_.crtPreset) shaders_.applyClassicCRTPreset();
+    if (opts_.scanlines) shaders_.setEnabled("scanlines", true);
+    if (!opts_.customShaderFile.empty()) {
+        std::string err;
+        shaders_.loadCustomFragmentFile(opts_.customShaderFile, err);
+    }
+    desktop_.reset(opts_.fastBoot);
+
+    if (!opts_.openFile.empty()) {
+        std::string msg;
+        desktop_.mountExternalFile(opts_.openFile, msg);
+    }
+    if (!opts_.runDemo.empty()) {
+        desktop_.launchBuiltin68kApp(opts_.runDemo);
+    }
+}
+
+ClassicMacApp::~ClassicMacApp() {
+    audio_.shutdown();
+    shutdownGL();
+    if (glContext_) {
+        SDL_GL_DeleteContext(glContext_);
+        glContext_ = nullptr;
+    }
+    if (window_) {
+        SDL_DestroyWindow(window_);
+        window_ = nullptr;
+    }
+    if (SDL_WasInit(0) != 0) {
+        SDL_Quit();
+    }
+}
+
+bool ClassicMacApp::initGL() {
+    const char* rend = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    const char* ver  = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    glRendererInfo_ = std::string(rend ? rend : "OpenGL") + " (" + (ver ? ver : "?") + ")";
+
+    glGenTextures(1, &texId_);
+    glBindTexture(GL_TEXTURE_2D, texId_);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, SCREEN_WIDTH, SCREEN_HEIGHT, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+
+    glslReady_ = gGL.load();
+    ensureShaderProgram();
+    return true;
+}
+
+void ClassicMacApp::shutdownGL() {
+    if (shaderProg_ && gGL.DeleteProgram) {
+        gGL.DeleteProgram(shaderProg_);
+        shaderProg_ = 0;
+    }
+    if (texId_) {
+        GLuint t = texId_;
+        glDeleteTextures(1, &t);
+        texId_ = 0;
+    }
+}
+
+void ClassicMacApp::ensureShaderProgram() {
+    if (!glslReady_) return;
+    if (shaderProg_ != 0 && compiledShaderVersion_ == shaders_.sourceVersion()) return;
+
+    if (shaderProg_ && gGL.DeleteProgram) {
+        gGL.DeleteProgram(shaderProg_);
+        shaderProg_ = 0;
+    }
+    lastShaderError_.clear();
+
+    std::string vsSrc = shaders_.generateVertexShader();
+    std::string fsSrc = shaders_.generateFragmentShader();
+
+    auto compile = [&](GLenum type, const std::string& src) -> GLuint {
+        GLuint sh = gGL.CreateShader(type);
+        const char* p = src.c_str();
+        gGL.ShaderSource(sh, 1, &p, nullptr);
+        gGL.CompileShader(sh);
+        GLint ok = 0;
+        gGL.GetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char log[1024] = {};
+            gGL.GetShaderInfoLog(sh, sizeof(log) - 1, nullptr, log);
+            lastShaderError_ = log;
+            gGL.DeleteShader(sh);
+            return 0;
+        }
+        return sh;
+    };
+
+    GLuint vs = compile(GL_VERTEX_SHADER, vsSrc);
+    if (!vs) return;
+    GLuint fs = compile(GL_FRAGMENT_SHADER, fsSrc);
+    if (!fs) { gGL.DeleteShader(vs); return; }
+
+    GLuint prog = gGL.CreateProgram();
+    gGL.AttachShader(prog, vs);
+    gGL.AttachShader(prog, fs);
+    gGL.LinkProgram(prog);
+    gGL.DeleteShader(vs);
+    gGL.DeleteShader(fs);
+
+    GLint ok = 0;
+    gGL.GetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024] = {};
+        gGL.GetProgramInfoLog(prog, sizeof(log) - 1, nullptr, log);
+        lastShaderError_ = log;
+        gGL.DeleteProgram(prog);
+        return;
+    }
+
+    shaderProg_ = prog;
+    compiledShaderVersion_ = shaders_.sourceVersion();
+}
+
+void ClassicMacApp::uploadFramebufferTexture() {
+    const MacCursor& cur = QuickDraw::standardCursor(desktop_.activeCursor());
+    const MacCursor* curPtr = desktop_.isBooting() ? nullptr : &cur;
+    buildRGB512x342(mem_, qd_, phosphor_, curPtr, desktop_.cursorPos(), srcRGB_);
+
+    glBindTexture(GL_TEXTURE_2D, texId_);
+    GLint filt = smoothFilter_ ? GL_LINEAR : GL_NEAREST;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, GL_RGB, GL_UNSIGNED_BYTE, srcRGB_.data());
+}
+
+void ClassicMacApp::computeDisplayRect(int winW, int winH) {
+    int pad = bezel_ ? 24 : 0;
+    int areaTop = menuBarH_;
+    int areaH = std::max(64, winH - menuBarH_ - statusBarH_);
+    int aw = std::max(64, winW - pad);
+    int ah = std::max(64, areaH - pad);
+
+    if (dynamicScale_) {
+        double sx = static_cast<double>(aw) / static_cast<double>(SCREEN_WIDTH);
+        double sy = static_cast<double>(ah) / static_cast<double>(SCREEN_HEIGHT);
+        double s = std::max(0.25, std::min(sx, sy));
+        dispW_ = static_cast<int>(std::round(SCREEN_WIDTH * s));
+        dispH_ = static_cast<int>(std::round(SCREEN_HEIGHT * s));
+    } else {
+        dispW_ = static_cast<int>(SCREEN_WIDTH) * scale_;
+        dispH_ = static_cast<int>(SCREEN_HEIGHT) * scale_;
+    }
+    dispX_ = (winW - dispW_) / 2;
+    dispY_ = areaTop + (areaH - dispH_) / 2;
+}
+
+void ClassicMacApp::renderMacDisplayGL(int winW, int winH, int fbW, int fbH) {
+    computeDisplayRect(winW, winH);
+    ensureShaderProgram();
+    uploadFramebufferTexture();
+
+    glViewport(0, 0, fbW, fbH);
+    if (bezel_) {
+        glClearColor(0.847f, 0.831f, 0.784f, 1.0f); // Classic Platinum Macintosh putty beige
+    } else {
+        glClearColor(0.08f, 0.08f, 0.09f, 1.0f);
+    }
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, winW, winH, 0, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+
+    if (bezel_) {
+        glDisable(GL_TEXTURE_2D);
+        if (glslReady_ && gGL.UseProgram) gGL.UseProgram(0);
+        // Subtle recessed CRT bezel frame
+        glColor3ub(120, 116, 108);
+        glBegin(GL_QUADS);
+        glVertex2i(dispX_ - 8, dispY_ - 8);
+        glVertex2i(dispX_ + dispW_ + 8, dispY_ - 8);
+        glVertex2i(dispX_ + dispW_ + 8, dispY_ + dispH_ + 8);
+        glVertex2i(dispX_ - 8, dispY_ + dispH_ + 8);
+        glEnd();
+
+        glColor3ub(26, 26, 28);
+        glBegin(GL_QUADS);
+        glVertex2i(dispX_ - 4, dispY_ - 4);
+        glVertex2i(dispX_ + dispW_ + 4, dispY_ - 4);
+        glVertex2i(dispX_ + dispW_ + 4, dispY_ + dispH_ + 4);
+        glVertex2i(dispX_ - 4, dispY_ + dispH_ + 4);
+        glEnd();
+    }
+
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, texId_);
+    glColor3f(1.0f, 1.0f, 1.0f);
+
+    bool anyMod = shaders_.hasCustomFragment();
+    for (const auto& m : shaders_.modifiers()) if (m.enabled) anyMod = true;
+    bool useGLSL = glslReady_ && shaderProg_ != 0 && anyMod;
+    if (useGLSL) {
+        gGL.UseProgram(shaderProg_);
+        GLint locTex = gGL.GetUniformLocation(shaderProg_, "uTex");
+        GLint locSrc = gGL.GetUniformLocation(shaderProg_, "uSrcSize");
+        GLint locOut = gGL.GetUniformLocation(shaderProg_, "uOutSize");
+        GLint locTim = gGL.GetUniformLocation(shaderProg_, "uTime");
+        GLint locEn  = gGL.GetUniformLocation(shaderProg_, "uModEnabled");
+        GLint locInt = gGL.GetUniformLocation(shaderProg_, "uModIntensity");
+
+        if (locTex >= 0) gGL.Uniform1i(locTex, 0);
+        if (locSrc >= 0) gGL.Uniform2f(locSrc, static_cast<float>(SCREEN_WIDTH), static_cast<float>(SCREEN_HEIGHT));
+        if (locOut >= 0) gGL.Uniform2f(locOut, static_cast<float>(dispW_), static_cast<float>(dispH_));
+        if (locTim >= 0) {
+            double nowSec = static_cast<double>(SDL_GetTicks64()) * 0.001;
+            gGL.Uniform1f(locTim, static_cast<float>(nowSec - startTimeSec_));
+        }
+
+        const auto& mods = shaders_.modifiers();
+        int n = static_cast<int>(std::min<size_t>(mods.size(), ShaderPipeline::MAX_MODIFIERS));
+        GLint enArr[ShaderPipeline::MAX_MODIFIERS] = {};
+        GLfloat intArr[ShaderPipeline::MAX_MODIFIERS] = {};
+        for (int i = 0; i < n; ++i) {
+            enArr[i] = mods[i].enabled ? 1 : 0;
+            intArr[i] = mods[i].intensity;
+        }
+        if (locEn >= 0) gGL.Uniform1iv(locEn, n, enArr);
+        if (locInt >= 0) gGL.Uniform1fv(locInt, n, intArr);
+    } else if (glslReady_ && gGL.UseProgram) {
+        gGL.UseProgram(0);
+    }
+
+    glBegin(GL_QUADS);
+    glTexCoord2f(0.0f, 0.0f); glVertex2i(dispX_, dispY_);
+    glTexCoord2f(1.0f, 0.0f); glVertex2i(dispX_ + dispW_, dispY_);
+    glTexCoord2f(1.0f, 1.0f); glVertex2i(dispX_ + dispW_, dispY_ + dispH_);
+    glTexCoord2f(0.0f, 1.0f); glVertex2i(dispX_, dispY_ + dispH_);
+    glEnd();
+
+    if (useGLSL && gGL.UseProgram) gGL.UseProgram(0);
+    glDisable(GL_TEXTURE_2D);
+}
+
+bool ClassicMacApp::windowToMacCoords(int wx, int wy, int& mx, int& my) const {
+    bool inside = (wx >= dispX_ && wx < dispX_ + dispW_ && wy >= dispY_ && wy < dispY_ + dispH_);
+    mx = static_cast<int>(std::floor((static_cast<double>(wx - dispX_) * SCREEN_WIDTH) / std::max(1, dispW_)));
+    my = static_cast<int>(std::floor((static_cast<double>(wy - dispY_) * SCREEN_HEIGHT) / std::max(1, dispH_)));
+    mx = std::clamp(mx, 0, static_cast<int>(SCREEN_WIDTH) - 1);
+    my = std::clamp(my, 0, static_cast<int>(SCREEN_HEIGHT) - 1);
+    return inside;
+}
+
+void ClassicMacApp::snapWindowToScale(int s) {
+    scale_ = std::clamp(s, 1, 3);
+    int pad = bezel_ ? 32 : 0;
+    int w = static_cast<int>(SCREEN_WIDTH) * scale_ + pad;
+    int h = static_cast<int>(SCREEN_HEIGHT) * scale_ + pad + menuBarH_ + statusBarH_;
+    if (window_) SDL_SetWindowSize(window_, w, h);
+}
+
+void ClassicMacApp::zoomWindowBy(double factor) {
+    if (!window_) return;
+    int curW = 1024, curH = 720;
+    SDL_GetWindowSize(window_, &curW, &curH);
+    int pad = bezel_ ? 32 : 0;
+    int newContentW = std::clamp(static_cast<int>(std::round(std::max(256, curW - pad) * factor)), 512, 2048);
+    int newContentH = static_cast<int>(std::round(newContentW * (static_cast<double>(SCREEN_HEIGHT) / SCREEN_WIDTH)));
+    SDL_SetWindowSize(window_, newContentW + pad, newContentH + pad + menuBarH_ + statusBarH_);
+}
+
+void ClassicMacApp::triggerOpenMacFile() {
+    auto res = nativeOpenFileDialog("Open Classic Mac App (.bin, .rsrc) or Disk Image (.dsk, .img)",
+                                    "Classic Mac Files", "*.bin *.dsk *.img *.hfv *.image *.rsrc");
+    if (res.nativeAvailable) {
+        if (res.accepted) executeFileAction(0, res.path);
+        return;
+    }
+    fileModalMode_ = 0;
+    fileModalPath_[0] = '\0';
+    fileModalError_.clear();
+    showFileModal_ = true;
+}
+
+void ClassicMacApp::triggerLoadShaderFile() {
+    auto res = nativeOpenFileDialog("Load Custom GLSL Fragment Shader",
+                                    "GLSL Shaders", "*.frag *.glsl *.fs");
+    if (res.nativeAvailable) {
+        if (res.accepted) executeFileAction(1, res.path);
+        return;
+    }
+    fileModalMode_ = 1;
+    std::strncpy(fileModalPath_, "shaders/example_night_phosphor.frag", sizeof(fileModalPath_) - 1);
+    fileModalError_.clear();
+    showFileModal_ = true;
+}
+
+void ClassicMacApp::triggerSaveScreenshot() {
+    auto res = nativeSaveFileDialog("Save Screenshot (PPM)", "classicmac.ppm", "PPM Images", "*.ppm");
+    if (res.nativeAvailable) {
+        if (res.accepted) executeFileAction(2, res.path);
+        return;
+    }
+    fileModalMode_ = 2;
+    std::strncpy(fileModalPath_, "classicmac.ppm", sizeof(fileModalPath_) - 1);
+    fileModalError_.clear();
+    showFileModal_ = true;
+}
+
+void ClassicMacApp::executeFileAction(int mode, const std::string& path) {
+    if (path.empty()) return;
+    if (mode == 0) {
+        std::string msg;
+        if (!desktop_.mountExternalFile(path, msg)) alertMsg_ = msg;
+    } else if (mode == 1) {
+        std::string err;
+        if (!shaders_.loadCustomFragmentFile(path, err)) alertMsg_ = err;
+    } else if (mode == 2) {
+        const MacCursor& cur = QuickDraw::standardCursor(desktop_.activeCursor());
+        const auto* scanMod = shaders_.findModifier("scanlines");
+        bool scanOn = scanMod && scanMod->enabled;
+        if (!saveFramebufferPPM(mem_, qd_, path, scale_, phosphor_, scanOn, &cur, desktop_.cursorPos())) {
+            alertMsg_ = "Failed to save screenshot to " + path;
+        }
+    }
+}
+
+void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
+    const auto& ev = *static_cast<const SDL_Event*>(sdlEventPtr);
+    ImGui_ImplSDL2_ProcessEvent(&ev);
+    ImGuiIO& io = ImGui::GetIO();
+
+    if (ev.type == SDL_QUIT) {
+        running_ = false;
+        return;
+    }
+    if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_CLOSE &&
+        window_ && ev.window.windowID == SDL_GetWindowID(window_)) {
+        running_ = false;
+        return;
+    }
+
+    // Native drag-and-drop (.bin, .dsk, .img, .rsrc, or .frag shader!) directly onto the window
+    if (ev.type == SDL_DROPFILE && ev.drop.file) {
+        std::string dropped = ev.drop.file;
+        SDL_free(ev.drop.file);
+        if (dropped.size() >= 5 && (dropped.substr(dropped.size() - 5) == ".frag" ||
+                                    dropped.substr(dropped.size() - 5) == ".glsl")) {
+            executeFileAction(1, dropped);
+        } else {
+            executeFileAction(0, dropped);
+        }
+        return;
+    }
+
+    // Only route mouse/keyboard to the emulated Mac when targeted at our main window
+    uint32_t mainId = window_ ? SDL_GetWindowID(window_) : 0;
+
+    if (ev.type == SDL_KEYDOWN && ev.key.windowID == mainId) {
+        SDL_Keycode sym = ev.key.keysym.sym;
+        Uint16 mod = ev.key.keysym.mod;
+        bool ctrl  = (mod & KMOD_CTRL) != 0;
+        bool alt   = (mod & KMOD_ALT) != 0;
+        bool shift = (mod & KMOD_SHIFT) != 0;
+        bool gui   = (mod & KMOD_GUI) != 0;
+
+        // Global Host Shortcuts (always active unless typing inside an ImGui text field!)
+        if (!io.WantTextInput) {
+            if (ctrl && !alt) {
+                if (sym == SDLK_o) { triggerOpenMacFile(); return; }
+                if (sym == SDLK_q) { running_ = false; return; }
+                if (sym == SDLK_k) { desktop_.forceQuitApp(); return; }
+                if (sym == SDLK_r) { desktop_.reset(false); audio_.playStartupChime(); return; }
+                if (sym == SDLK_m) {
+                    desktop_.setColorMode(!desktop_.colorMode());
+                    if (desktop_.isRunning68kApp()) tb_.drawAppChrome();
+                    return;
+                }
+                if (sym == SDLK_g) { showShaderWin_ = !showShaderWin_; return; }
+                if (sym == SDLK_d) { showDebugWin_ = !showDebugWin_; return; }
+                if (sym == SDLK_e) { showMemWin_ = !showMemWin_; return; }
+                if (sym == SDLK_EQUALS || sym == SDLK_PLUS || sym == SDLK_KP_PLUS) { zoomWindowBy(1.25); return; }
+                if (sym == SDLK_MINUS || sym == SDLK_KP_MINUS) { zoomWindowBy(0.8); return; }
+            }
+            if (sym == SDLK_F5) { cpuPaused_ = !cpuPaused_; return; }
+        }
+
+        if (io.WantCaptureKeyboard) return;
+
+        // Special & navigation keys -> exact Classic Macintosh ASCII codes!
+        uint8_t ascii = 0;
+        switch (sym) {
+            case SDLK_BACKSPACE: ascii = 8; break;
+            case SDLK_DELETE:    ascii = 127; break;
+            case SDLK_RETURN:
+            case SDLK_KP_ENTER:  ascii = '\r'; break;
+            case SDLK_ESCAPE:    ascii = 27; break;
+            case SDLK_TAB:       ascii = '\t'; break;
+            case SDLK_HOME:      ascii = 1; break;
+            case SDLK_END:       ascii = 4; break;
+            case SDLK_PAGEUP:    ascii = 11; break;
+            case SDLK_PAGEDOWN:  ascii = 12; break;
+            case SDLK_LEFT:      ascii = 28; break;
+            case SDLK_RIGHT:     ascii = 29; break;
+            case SDLK_UP:        ascii = 30; break;
+            case SDLK_DOWN:      ascii = 31; break;
+            default:
+                // Forward Cmd+letter (Meta/Alt+key) even when SDL_TEXTINPUT won't fire
+                if ((gui || alt) && sym >= 32 && sym < 127) {
+                    ascii = static_cast<uint8_t>(sym);
+                }
+                break;
+        }
+        if (ascii != 0) {
+            desktop_.onKeyDown(ascii, static_cast<uint8_t>(ev.key.keysym.scancode & 0x7F), shift, gui || alt || ctrl);
+        }
+        return;
+    }
+
+    if (ev.type == SDL_TEXTINPUT && ev.text.windowID == mainId) {
+        if (io.WantCaptureKeyboard) return;
+        for (const char* p = ev.text.text; *p; ++p) {
+            uint8_t ch = static_cast<uint8_t>(*p);
+            if (ch >= 32 && ch < 127) {
+                desktop_.onKeyDown(ch, 0, false, false);
+            }
+        }
+        return;
+    }
+
+    if (ev.type == SDL_KEYUP && ev.key.windowID == mainId) {
+        if (io.WantCaptureKeyboard) return;
+        SDL_Keycode sym = ev.key.keysym.sym;
+        uint8_t ch = (sym >= 32 && sym < 127) ? static_cast<uint8_t>(sym) : 0;
+        desktop_.onKeyUp(ch, static_cast<uint8_t>(ev.key.keysym.scancode & 0x7F));
+        return;
+    }
+
+    if (ev.type == SDL_MOUSEMOTION && ev.motion.windowID == mainId) {
+        int mx = 0, my = 0;
+        bool inside = windowToMacCoords(ev.motion.x, ev.motion.y, mx, my);
+        bool overMac = inside && !io.WantCaptureMouse;
+        if (overMac != hostCursorHidden_) {
+            SDL_ShowCursor(overMac ? SDL_DISABLE : SDL_ENABLE);
+            hostCursorHidden_ = overMac;
+        }
+        if (!io.WantCaptureMouse) {
+            bool down = (ev.motion.state & SDL_BUTTON_LMASK) != 0;
+            desktop_.onMouseMove(mx, my, down);
+        }
+        return;
+    }
+
+    if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.windowID == mainId && ev.button.button == SDL_BUTTON_LEFT) {
+        if (io.WantCaptureMouse) return;
+        int mx = 0, my = 0;
+        if (!windowToMacCoords(ev.button.x, ev.button.y, mx, my)) return;
+        SDL_Keymod mod = SDL_GetModState();
+        bool shift = (mod & KMOD_SHIFT) != 0;
+        bool cmd   = (mod & (KMOD_CTRL | KMOD_GUI | KMOD_ALT)) != 0;
+        bool dbl   = (ev.button.clicks >= 2);
+        desktop_.onMouseDown(mx, my, shift, cmd, dbl);
+        return;
+    }
+
+    if (ev.type == SDL_MOUSEBUTTONUP && ev.button.windowID == mainId && ev.button.button == SDL_BUTTON_LEFT) {
+        if (io.WantCaptureMouse) return;
+        int mx = 0, my = 0;
+        windowToMacCoords(ev.button.x, ev.button.y, mx, my);
+        desktop_.onMouseUp(mx, my);
+        return;
+    }
+
+    if (ev.type == SDL_MOUSEWHEEL && ev.wheel.windowID == mainId) {
+        if (io.WantCaptureMouse) return;
+        int dy = ev.wheel.y;
+        if (ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) dy = -dy;
+        // Positive dy in SDL2 is scroll UP; desktop_.onMouseWheel expects positive = scroll DOWN
+        desktop_.onMouseWheel(-dy);
+        return;
+    }
+}
+
+// =========================================================================
+// Dear ImGui Menu Bar, Status Bar, and Multi-Viewport Tool Windows
+// =========================================================================
+
+void ClassicMacApp::renderMainMenuBar() {
+    if (!ImGui::BeginMainMenuBar()) return;
+    menuBarH_ = static_cast<int>(ImGui::GetWindowHeight());
+
+    if (ImGui::BeginMenu("Emulator")) {
+        if (ImGui::MenuItem("Open Mac App or Disk Image...", "Ctrl+O")) triggerOpenMacFile();
+        if (ImGui::BeginMenu("Launch 68k Demo")) {
+            if (ImGui::MenuItem("MacWeb Browser (68000)")) desktop_.launchBuiltin68kApp("browser");
+            if (ImGui::MenuItem("Bounce (68000)")) desktop_.launchBuiltin68kApp("bounce");
+            if (ImGui::MenuItem("QuickDraw Showcase (68000)")) desktop_.launchBuiltin68kApp("qd");
+            if (ImGui::MenuItem("Moire Art (68000)")) desktop_.launchBuiltin68kApp("moire");
+            if (ImGui::MenuItem("Hello Macintosh (68000)")) desktop_.launchBuiltin68kApp("hello");
+            ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem("Force Quit 68k App", "Ctrl+K", false, desktop_.isRunning68kApp())) {
+            desktop_.forceQuitApp();
+        }
+        if (ImGui::MenuItem("Reset Macintosh", "Ctrl+R")) {
+            desktop_.reset(false);
+            audio_.playStartupChime();
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Save Screenshot (PPM)...")) triggerSaveScreenshot();
+        ImGui::Separator();
+        if (ImGui::MenuItem("Quit", "Ctrl+Q")) running_ = false;
+        ImGui::EndMenu();
+    }
+
+    if (ImGui::BeginMenu("View")) {
+        bool color = desktop_.colorMode();
+        if (ImGui::MenuItem("Color Mac OS 7.5.5 (Color QuickDraw)", "Ctrl+M", &color)) {
+            desktop_.setColorMode(color);
+            if (desktop_.isRunning68kApp()) tb_.drawAppChrome();
+        }
+        ImGui::Separator();
+        ImGui::MenuItem("GPU Shader Modifiers...", "Ctrl+G", &showShaderWin_);
+        if (ImGui::MenuItem("Classic CRT Shader Preset")) shaders_.applyClassicCRTPreset();
+        if (ImGui::MenuItem("Clean (No Shaders)")) shaders_.resetAll();
+        ImGui::Separator();
+        ImGui::MenuItem("Dynamic Scale (Fit Window)", nullptr, &dynamicScale_);
+        ImGui::MenuItem("GPU Linear Filtering (Smooth)", nullptr, &smoothFilter_);
+        if (ImGui::MenuItem("Zoom In (+25%)", "Ctrl+=")) zoomWindowBy(1.25);
+        if (ImGui::MenuItem("Zoom Out (-20%)", "Ctrl+-")) zoomWindowBy(0.8);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Snap to 1x (512x342)")) snapWindowToScale(1);
+        if (ImGui::MenuItem("Snap to 2x (1024x684)")) snapWindowToScale(2);
+        if (ImGui::MenuItem("Snap to 3x (1536x1026)")) snapWindowToScale(3);
+        ImGui::Separator();
+        ImGui::MenuItem("Classic Platinum Bezel", nullptr, &bezel_);
+        if (ImGui::BeginMenu("Monochrome Phosphor")) {
+            if (ImGui::MenuItem("Classic P4 CRT (Cool White)", nullptr, phosphor_ == PhosphorMode::ClassicCRT))
+                phosphor_ = PhosphorMode::ClassicCRT;
+            if (ImGui::MenuItem("Pure Black & White", nullptr, phosphor_ == PhosphorMode::PureBW))
+                phosphor_ = PhosphorMode::PureBW;
+            if (ImGui::MenuItem("Warm Vintage Paper", nullptr, phosphor_ == PhosphorMode::WarmPaper))
+                phosphor_ = PhosphorMode::WarmPaper;
+            ImGui::EndMenu();
+        }
+        ImGui::EndMenu();
+    }
+
+    if (ImGui::BeginMenu("Audio")) {
+        bool muted = audio_.isMuted();
+        if (ImGui::MenuItem("Mute Sound", nullptr, &muted)) audio_.setMuted(muted);
+        float vol = audio_.volume();
+        ImGui::SetNextItemWidth(140.0f);
+        if (ImGui::SliderFloat("Volume", &vol, 0.0f, 1.0f, "%.2f")) audio_.setVolume(vol);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Play Mac Startup Chime")) audio_.playStartupChime();
+        if (ImGui::MenuItem("Test SysBeep")) audio_.playBeep();
+        ImGui::Separator();
+        ImGui::TextDisabled("Driver: %s", audio_.driverName().c_str());
+        ImGui::EndMenu();
+    }
+
+    if (ImGui::BeginMenu("Debug")) {
+        ImGui::MenuItem("68000 CPU & Registers...", "Ctrl+D", &showDebugWin_);
+        ImGui::MenuItem("Main Memory Viewer & Editor...", "Ctrl+E", &showMemWin_);
+        ImGui::Separator();
+        ImGui::MenuItem("Pause 68k CPU", "F5", &cpuPaused_);
+        ImGui::EndMenu();
+    }
+
+    ImGui::EndMainMenuBar();
+}
+
+void ClassicMacApp::renderStatusBar(int winW, int winH) {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x, vp->Pos.y + static_cast<float>(winH - statusBarH_)));
+    ImGui::SetNextWindowSize(ImVec2(static_cast<float>(winW), static_cast<float>(statusBarH_)));
+    ImGui::SetNextWindowViewport(vp->ID);
+
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                             ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
+                             ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 3.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    if (ImGui::Begin("##StatusBar", nullptr, flags)) {
+        ImGui::TextUnformatted(desktop_.statusText().c_str());
+        ImGui::SameLine(std::max(280.0f, static_cast<float>(winW) - 240.0f));
+        ImGui::TextDisabled("SDL2+GL | Audio: %s", audio_.isMuted() ? "Muted" : audio_.driverName().c_str());
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+}
+
+void ClassicMacApp::renderShaderWindow() {
+    if (!showShaderWin_) return;
+    ImGui::SetNextWindowSize(ImVec2(500, 400), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("GPU Shader Modifiers (OpenGL GLSL)", &showShaderWin_)) {
+        ImGui::End();
+        return;
+    }
+
+    ImGui::Text("GPU: %s  [%s]", glRendererInfo_.c_str(),
+                (glslReady_ && shaderProg_ != 0) ? "GLSL Active" : "Fixed-Function");
+    ImGui::Separator();
+
+    if (ImGui::Button("Clean (Off)")) shaders_.resetAll();
+    ImGui::SameLine();
+    if (ImGui::Button("Classic CRT")) shaders_.applyClassicCRTPreset();
+    ImGui::SameLine();
+    if (ImGui::Button("Amber P3")) {
+        shaders_.resetAll();
+        shaders_.setEnabled("curvature", true);
+        shaders_.setEnabled("scanlines", true);
+        shaders_.setEnabled("bloom", true);
+        shaders_.setEnabled("amber", true);
+        shaders_.setEnabled("vignette", true);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Load .frag...")) triggerLoadShaderFile();
+    ImGui::SameLine();
+    if (ImGui::Button("Clear Custom")) shaders_.clearCustomFragment();
+
+    ImGui::Separator();
+    const auto& mods = shaders_.modifiers();
+    for (size_t i = 0; i < mods.size(); ++i) {
+        ImGui::PushID(static_cast<int>(i));
+        bool en = mods[i].enabled;
+        if (ImGui::Checkbox(mods[i].name.c_str(), &en)) {
+            shaders_.setEnabled(mods[i].id, en);
+        }
+        ImGui::SameLine(200.0f);
+        float inten = mods[i].intensity;
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::SliderFloat("##int", &inten, 0.0f, 1.0f, "%.2f")) {
+            shaders_.setIntensity(mods[i].id, inten);
+        }
+        ImGui::PopID();
+    }
+
+    ImGui::Separator();
+    if (!lastShaderError_.empty()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "GLSL Error: %s", lastShaderError_.c_str());
+    } else if (shaders_.hasCustomFragment()) {
+        ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.5f, 1.0f), "Custom Shader Active: %s", shaders_.customFragmentName().c_str());
+    } else {
+        ImGui::TextWrapped("Stack modifiers live on GPU, drag this window outside for a separate OS window, or load a custom .frag file.");
+    }
+    ImGui::End();
+}
+
+void ClassicMacApp::renderDebuggerWindow() {
+    if (!showDebugWin_) return;
+    ImGui::SetNextWindowSize(ImVec2(760, 520), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("68000 CPU State, Registers & Trap Monitor", &showDebugWin_)) {
+        ImGui::End();
+        return;
+    }
+
+    if (ImGui::Button(cpuPaused_ ? "Resume" : "Pause")) cpuPaused_ = !cpuPaused_;
+    ImGui::SameLine();
+    if (ImGui::Button("Step 1")) { cpuPaused_ = true; if (!cpu_.halted) cpu_.step(); }
+    ImGui::SameLine();
+    if (ImGui::Button("Step 10")) { cpuPaused_ = true; if (!cpu_.halted) cpu_.run(10); }
+    ImGui::SameLine();
+    if (ImGui::Button("Step 100")) { cpuPaused_ = true; if (!cpu_.halted) cpu_.run(100); }
+    ImGui::SameLine();
+    if (ImGui::Button("Force Quit App")) desktop_.forceQuitApp();
+    ImGui::SameLine();
+    if (ImGui::Button("Memory Viewer...")) showMemWin_ = true;
+    ImGui::SameLine();
+    if (ImGui::Button("Clear Log")) tb_.clearTrapLog();
+
+    static const char* kRegNames[] = {
+        "D0","D1","D2","D3","D4","D5","D6","D7",
+        "A0","A1","A2","A3","A4","A5","A6","A7","PC","SR"
+    };
+    ImGui::SetNextItemWidth(70.0f);
+    ImGui::Combo("Reg", &editRegIdx_, kRegNames, 18);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(110.0f);
+    ImGui::InputText("Hex", editRegHex_, sizeof(editRegHex_));
+    ImGui::SameLine();
+    if (ImGui::Button("Set Reg")) {
+        uint32_t v = 0;
+        if (MemInspector::parseHexAddress(editRegHex_, v)) {
+            if (editRegIdx_ < 8) cpu_.d[editRegIdx_] = v;
+            else if (editRegIdx_ < 16) cpu_.a[editRegIdx_ - 8] = v;
+            else if (editRegIdx_ == 16) cpu_.pc = v & 0x00FFFFFFu;
+            else if (editRegIdx_ == 17) cpu_.sr = static_cast<uint16_t>(v & 0xFFFFu);
+            char msg[64];
+            std::snprintf(msg, sizeof(msg), "Set %s = $%08X", kRegNames[editRegIdx_], v);
+            regEditStatus_ = msg;
+        } else {
+            regEditStatus_ = "Invalid hex value";
+        }
+    }
+    if (!regEditStatus_.empty()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", regEditStatus_.c_str());
+    }
+    ImGui::Separator();
+
+    // Left column: Registers + Live Disassembly; Right column: A-Line Trap Log
+    ImGui::BeginChild("##DbgLeft", ImVec2(ImGui::GetContentRegionAvail().x * 0.52f, 0), true);
+    ImGui::Text("State: %s   |   Instrs: %llu",
+                cpuPaused_ ? "PAUSED" : (cpu_.halted ? "HALTED" : "RUNNING"),
+                static_cast<unsigned long long>(cpu_.totalInstructions));
+    ImGui::Text("PC = $%06X   SR = $%04X  [%c%c%c%c%c%c]",
+                cpu_.pc & 0x00FFFFFFu, cpu_.sr,
+                (cpu_.sr & sr::S) ? 'S' : 'U',
+                (cpu_.sr & sr::X) ? 'X' : '-', (cpu_.sr & sr::N) ? 'N' : '-',
+                (cpu_.sr & sr::Z) ? 'Z' : '-', (cpu_.sr & sr::V) ? 'V' : '-',
+                (cpu_.sr & sr::C) ? 'C' : '-');
+    ImGui::Text("USP= $%06X   SSP= $%06X", cpu_.usp & 0x00FFFFFFu, cpu_.ssp & 0x00FFFFFFu);
+    ImGui::Separator();
+    for (int i = 0; i < 8; ++i) {
+        ImGui::Text("D%d = $%08X    A%d = $%08X", i, cpu_.d[i], i, cpu_.a[i]);
+    }
+    ImGui::Separator();
+    ImGui::TextDisabled("Live Disassembly (@ PC):");
+    uint32_t dpc = cpu_.pc & 0x00FFFFFFu;
+    for (int i = 0; i < 12 && dpc < ROM_BASE + ROM_SIZE - 4; ++i) {
+        uint32_t nextPc = dpc + 2;
+        std::string ins = cpu_.disassemble(dpc, &nextPc);
+        if (i == 0) ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.35f, 1.0f), "> $%06X: %s", dpc, ins.c_str());
+        else ImGui::Text("  $%06X: %s", dpc, ins.c_str());
+        dpc = (nextPc > dpc) ? nextPc : (dpc + 2);
+    }
+    ImGui::EndChild();
+
+    ImGui::SameLine();
+    ImGui::BeginChild("##DbgRight", ImVec2(0, 0), true);
+    ImGui::TextDisabled("A-Line Macintosh Toolbox Trap Log (recent first):");
+    ImGui::Separator();
+    const auto& log = tb_.trapLog();
+    for (auto it = log.rbegin(); it != log.rend(); ++it) {
+        ImGui::Text("$%06X  [$%04X]  %s", it->pc & 0x00FFFFFFu, it->trap, it->name.c_str());
+    }
+    ImGui::EndChild();
+
+    ImGui::End();
+}
+
+void ClassicMacApp::renderMemoryWindow() {
+    if (!showMemWin_) return;
+    ImGui::SetNextWindowSize(ImVec2(780, 520), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Main Memory Viewer & Live Editor (4 MB Mac RAM)", &showMemWin_)) {
+        ImGui::End();
+        return;
+    }
+
+    auto jumpTo = [&](uint32_t addr) {
+        if (addr >= ROM_BASE && addr < ROM_BASE + ROM_SIZE) memViewAddr_ = addr & ~0xFu;
+        else memViewAddr_ = (addr & 0x00FFFFFFu) % RAM_SIZE & ~0xFu;
+        std::snprintf(memJumpHex_, sizeof(memJumpHex_), "%06X", memViewAddr_);
+    };
+
+    ImGui::SetNextItemWidth(90.0f);
+    bool jumpEnter = ImGui::InputText("Addr $", memJumpHex_, sizeof(memJumpHex_), ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    if (ImGui::Button("Go") || jumpEnter) {
+        uint32_t a = 0;
+        if (MemInspector::parseHexAddress(memJumpHex_, a)) jumpTo(a);
+        else memStatus_ = "Invalid hex address.";
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("< Prev")) {
+        uint32_t step = 20 * 16;
+        jumpTo(memViewAddr_ >= step ? memViewAddr_ - step : 0);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Next >")) jumpTo(memViewAddr_ + 20 * 16);
+    ImGui::SameLine();
+    if (ImGui::Button("LowMem")) jumpTo(0x000000);
+    ImGui::SameLine();
+    if (ImGui::Button("Heap")) jumpTo(HEAP_BASE);
+    ImGui::SameLine();
+    if (ImGui::Button("PC")) jumpTo(cpu_.pc);
+    ImGui::SameLine();
+    if (ImGui::Button("SP")) jumpTo(cpu_.a[7]);
+    ImGui::SameLine();
+    if (ImGui::Button("A5")) jumpTo(cpu_.a[5]);
+    ImGui::SameLine();
+    if (ImGui::Button("ScrnBase")) jumpTo(SCREEN_BASE);
+    ImGui::SameLine();
+    if (ImGui::Button("ROM")) jumpTo(ROM_BASE);
+
+    // Search row
+    ImGui::SetNextItemWidth(220.0f);
+    ImGui::InputText("Search", memSearchBuf_, sizeof(memSearchBuf_));
+    ImGui::SameLine();
+    auto doSearch = [&](bool asHex) {
+        std::string q = memSearchBuf_;
+        std::vector<uint8_t> pat;
+        if (asHex) {
+            if (!MemInspector::parseHexBytes(q, pat)) { memStatus_ = "Invalid hex pattern."; return; }
+        } else {
+            if (q.empty()) { memStatus_ = "Enter ASCII text to search."; return; }
+            pat.assign(q.begin(), q.end());
+        }
+        uint32_t found = 0;
+        uint32_t start = (memViewAddr_ + 1) < RAM_SIZE ? (memViewAddr_ + 1) : 0;
+        bool hit = MemInspector::findBytes(mem_, start, pat, found) ||
+                   (start > 0 && MemInspector::findBytes(mem_, 0, pat, found));
+        if (hit) {
+            jumpTo(found);
+            char msg[96];
+            std::snprintf(msg, sizeof(msg), "Match found at $%06X (%zu bytes).", found, pat.size());
+            memStatus_ = msg;
+        } else {
+            memStatus_ = "Pattern not found in 4 MB RAM.";
+        }
+    };
+    if (ImGui::Button("Find ASCII")) doSearch(false);
+    ImGui::SameLine();
+    if (ImGui::Button("Find Hex")) doSearch(true);
+
+    // Live Memory Dump
+    ImGui::BeginChild("##MemDump", ImVec2(0, -82.0f), true);
+    std::string dump = MemInspector::formatHexDump(mem_, memViewAddr_, 22, 16);
+    ImGui::TextUnformatted(dump.c_str());
+    ImGui::EndChild();
+
+    // Live Write Bar
+    ImGui::SetNextItemWidth(85.0f);
+    ImGui::InputText("Write $", memWriteAddr_, sizeof(memWriteAddr_));
+    ImGui::SameLine();
+    static const char* kWriteKinds[] = {"Hex Bytes", "uint8", "uint16 BE", "uint32 BE", "ASCII"};
+    ImGui::SetNextItemWidth(105.0f);
+    ImGui::Combo("##WKind", &memWriteKind_, kWriteKinds, 5);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(220.0f);
+    bool writeEnter = ImGui::InputText("Value", memWriteVal_, sizeof(memWriteVal_), ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    if (ImGui::Button("Write Memory") || writeEnter) {
+        uint32_t addr = 0;
+        if (!MemInspector::parseHexAddress(memWriteAddr_, addr)) {
+            memStatus_ = "Invalid write address.";
+        } else {
+            std::string msg;
+            auto kind = static_cast<MemWriteKind>(std::clamp(memWriteKind_, 0, 4));
+            size_t n = MemInspector::writeMemory(mem_, addr, kind, memWriteVal_, msg);
+            memStatus_ = msg;
+            if (n > 0 && (addr < memViewAddr_ || addr >= memViewAddr_ + 22 * 16)) {
+                jumpTo(addr);
+            }
+        }
+    }
+    ImGui::TextDisabled("%s", memStatus_.c_str());
+    ImGui::End();
+}
+
+void ClassicMacApp::renderFileModal() {
+    if (showFileModal_) {
+        ImGui::OpenPopup("Select File");
+        showFileModal_ = false;
+    }
+    if (!ImGui::BeginPopupModal("Select File", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+
+    const char* heading = (fileModalMode_ == 0) ? "Open Classic Mac App (.bin, .rsrc) or Disk Image (.dsk, .img):"
+                        : (fileModalMode_ == 1) ? "Load Custom GLSL Fragment Shader (.frag, .glsl):"
+                                                : "Save Screenshot Path (.ppm):";
+    ImGui::TextUnformatted(heading);
+    ImGui::SetNextItemWidth(460.0f);
+    bool submitted = ImGui::InputText("##FilePath", fileModalPath_, sizeof(fileModalPath_), ImGuiInputTextFlags_EnterReturnsTrue);
+
+    // Quick clickable directory browser
+    ImGui::BeginChild("##DirList", ImVec2(460, 180), true);
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path curDir = fs::path(fileModalDir_);
+    if (ImGui::Selectable("[..] (Parent Directory)")) {
+        fileModalDir_ = curDir.parent_path().empty() ? "." : curDir.parent_path().string();
+    }
+    for (const auto& entry : fs::directory_iterator(curDir, ec)) {
+        std::string name = entry.path().filename().string();
+        if (entry.is_directory(ec)) {
+            if (ImGui::Selectable(("[DIR] " + name).c_str())) {
+                fileModalDir_ = entry.path().string();
+            }
+        } else {
+            if (ImGui::Selectable(name.c_str())) {
+                std::strncpy(fileModalPath_, entry.path().string().c_str(), sizeof(fileModalPath_) - 1);
+            }
+        }
+    }
+    ImGui::EndChild();
+
+    if (ImGui::Button("OK", ImVec2(100, 0)) || submitted) {
+        executeFileAction(fileModalMode_, fileModalPath_);
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(100, 0))) {
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+void ClassicMacApp::renderAlertModal() {
+    if (!alertMsg_.empty()) {
+        ImGui::OpenPopup("ClassicMac Notice");
+    }
+    if (!ImGui::BeginPopupModal("ClassicMac Notice", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    ImGui::TextWrapped("%s", alertMsg_.c_str());
+    ImGui::Separator();
+    if (ImGui::Button("OK", ImVec2(100, 0))) {
+        alertMsg_.clear();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+void ClassicMacApp::renderImGui(int winW, int winH) {
+    ImGui_ImplOpenGL2_NewFrame();
+    ImGui_ImplSDL2_NewFrame();
+    ImGui::NewFrame();
+
+    renderMainMenuBar();
+    renderStatusBar(winW, winH);
+    renderShaderWindow();
+    renderDebuggerWindow();
+    renderMemoryWindow();
+    renderFileModal();
+    renderAlertModal();
+
+    ImGui::Render();
+    ImGui_ImplOpenGL2_RenderDrawData(ImGui::GetDrawData());
+
+    // Multi-viewport support: dragging any tool window outside creates a real separate native OS window!
+    ImGuiIO& io = ImGui::GetIO();
+    if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
+        SDL_Window* backupWin = SDL_GL_GetCurrentWindow();
+        SDL_GLContext backupCtx = SDL_GL_GetCurrentContext();
+        ImGui::UpdatePlatformWindows();
+        ImGui::RenderPlatformWindowsDefault();
+        SDL_GL_MakeCurrent(backupWin, backupCtx);
+    }
+}
+
+int ClassicMacApp::run() {
+    // Pure headless screenshot mode (works cleanly without X11/display/audio!)
+    if (!opts_.headlessScreenshot.empty()) {
+        for (int i = 0; i < opts_.headlessFrames; ++i) {
+            desktop_.tick();
+        }
+        const MacCursor& cur = QuickDraw::standardCursor(desktop_.activeCursor());
+        const MacCursor* curPtr = desktop_.isBooting() ? nullptr : &cur;
+        bool ok = saveFramebufferPPM(mem_, qd_, opts_.headlessScreenshot, scale_,
+                                     PhosphorMode::ClassicCRT, opts_.scanlines,
+                                     curPtr, desktop_.cursorPos());
+        return ok ? 0 : 1;
+    }
+
+    SDL_SetMainReady();
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER) != 0) {
+        std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+
+    int pad = bezel_ ? 32 : 0;
+    int initW = static_cast<int>(SCREEN_WIDTH) * scale_ + pad;
+    int initH = static_cast<int>(SCREEN_HEIGHT) * scale_ + pad + menuBarH_ + statusBarH_;
+
+    window_ = SDL_CreateWindow(
+        "ClassicMac - Mac OS 7.5.5 (ROM-Free 68000 SDL2 + OpenGL Emulator)",
+        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+        initW, initH,
+        SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+    if (!window_) {
+        std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_SetWindowMinimumSize(window_, 512, 390);
+
+    glContext_ = SDL_GL_CreateContext(window_);
+    if (!glContext_) {
+        std::fprintf(stderr, "SDL_GL_CreateContext failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_GL_MakeCurrent(window_, glContext_);
+    SDL_GL_SetSwapInterval(1); // Smooth 60 Hz VSync
+
+    initGL();
+    audio_.init();
+    if (!opts_.fastBoot && !opts_.muteAudio) {
+        audio_.playStartupChime();
+    }
+
+    // Initialize Dear ImGui (docking + multi-viewport for real separate tool windows!)
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
+    io.IniFilename = nullptr; // Keep workspace clean without imgui.ini clutter
+
+    ImGui::StyleColorsDark();
+    ImGuiStyle& st = ImGui::GetStyle();
+    st.WindowRounding = 4.0f;
+    st.FrameRounding = 3.0f;
+    if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
+        st.Colors[ImGuiCol_WindowBg].w = 1.0f;
+    }
+
+    ImGui_ImplSDL2_InitForOpenGL(window_, glContext_);
+    ImGui_ImplOpenGL2_Init();
+    SDL_StartTextInput();
+
+    startTimeSec_ = static_cast<double>(SDL_GetTicks64()) * 0.001;
+    running_ = true;
+
+    uint64_t lastTickMs = SDL_GetTicks64();
+    double tickAccumMs = 0.0;
+    constexpr double kFrameMs = 1000.0 / 60.0;
+
+    while (running_) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            handleSDLEvent(&ev);
+        }
+
+        uint64_t nowMs = SDL_GetTicks64();
+        double dtMs = std::min(100.0, static_cast<double>(nowMs - lastTickMs));
+        lastTickMs = nowMs;
+        tickAccumMs += dtMs;
+
+        int steps = 0;
+        while (tickAccumMs >= kFrameMs && steps < 4) {
+            if (!cpuPaused_ || !desktop_.isRunning68kApp()) {
+                desktop_.tick();
+            }
+            tickAccumMs -= kFrameMs;
+            steps++;
+        }
+
+        int winW = initW, winH = initH, fbW = initW, fbH = initH;
+        SDL_GetWindowSize(window_, &winW, &winH);
+        SDL_GL_GetDrawableSize(window_, &fbW, &fbH);
+
+        SDL_GL_MakeCurrent(window_, glContext_);
+        renderMacDisplayGL(winW, winH, fbW, fbH);
+        renderImGui(winW, winH);
+        SDL_GL_SwapWindow(window_);
+
+        // Avoid busy-spinning if VSync is disabled on headless/remote X11
+        uint64_t frameEndMs = SDL_GetTicks64();
+        if (frameEndMs - nowMs < 8) {
+            SDL_Delay(4);
+        }
+    }
+
+    SDL_StopTextInput();
+    if (hostCursorHidden_) {
+        SDL_ShowCursor(SDL_ENABLE);
+        hostCursorHidden_ = false;
+    }
+
+    ImGui_ImplOpenGL2_Shutdown();
+    ImGui_ImplSDL2_Shutdown();
+    ImGui::DestroyContext();
+
+    return 0;
+}
+
+} // namespace mac

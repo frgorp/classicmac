@@ -7,46 +7,82 @@ set(CMAKE_C_STANDARD 11)
 
 include(FetchContent)
 
-# Minimal static FLTK 1.4.5 build with self-contained OpenGL support (zero external runtime DLLs)
-set(FLTK_BUILD_TEST OFF CACHE BOOL "" FORCE)
-set(FLTK_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(FLTK_BUILD_FLUID OFF CACHE BOOL "" FORCE)
-set(FLTK_BUILD_FLTK_OPTIONS OFF CACHE BOOL "" FORCE)
-set(FLTK_BUILD_GL ON CACHE BOOL "" FORCE)
-set(FLTK_BUILD_FORMS OFF CACHE BOOL "" FORCE)
-set(FLTK_OPTION_PRINT_SUPPORT OFF CACHE BOOL "" FORCE)
-set(FLTK_OPTION_SVG OFF CACHE BOOL "" FORCE)
-set(FLTK_USE_SYSTEM_LIBPNG OFF CACHE BOOL "" FORCE)
-set(FLTK_USE_SYSTEM_LIBJPEG OFF CACHE BOOL "" FORCE)
-set(FLTK_USE_SYSTEM_ZLIB OFF CACHE BOOL "" FORCE)
+# =========================================================================
+# Self-contained Static SDL2 2.32.4 (Windowing, Input, OpenGL & Audio)
+# =========================================================================
+set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+set(SDL_STATIC ON CACHE BOOL "" FORCE)
+set(SDL_TEST OFF CACHE BOOL "" FORCE)
+set(SDL2_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
+set(SDL2_DISABLE_UNINSTALL ON CACHE BOOL "" FORCE)
+set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
+set(SDL_JOYSTICK OFF CACHE BOOL "" FORCE)
+set(SDL_VIRTUAL_JOYSTICK OFF CACHE BOOL "" FORCE)
+set(SDL_SENSOR OFF CACHE BOOL "" FORCE)
+set(SDL_POWER OFF CACHE BOOL "" FORCE)
+set(SDL_HIDAPI OFF CACHE BOOL "" FORCE)
+set(SDL_VULKAN OFF CACHE BOOL "" FORCE)
+set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
+set(SDL_LIBSAMPLERATE OFF CACHE BOOL "" FORCE)
 
-if(UNIX AND NOT APPLE AND NOT DEFINED FLTK_BACKEND_WAYLAND)
-    # Use X11 by default so Linux builds succeed with just libx11-dev + libgl-dev
-    set(FLTK_BACKEND_WAYLAND OFF CACHE BOOL "" FORCE)
-endif()
-
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.deps/fltk-1.4.5/CMakeLists.txt")
-    set(FETCHCONTENT_SOURCE_DIR_FLTK "${CMAKE_CURRENT_SOURCE_DIR}/.deps/fltk-1.4.5" CACHE PATH "" FORCE)
-endif()
-
-FetchContent_Declare(
-    fltk
-    GIT_REPOSITORY https://github.com/fltk/fltk.git
-    GIT_TAG        release-1.4.5
-    GIT_SHALLOW    TRUE
-)
-FetchContent_MakeAvailable(fltk)
-
-# Avoid unnecessary -lGLU link failure on Linux systems that have libGL without libGLU
-if(UNIX AND NOT APPLE AND TARGET fltk_gl AND NOT OPENGL_glu_LIBRARY)
-    get_target_property(_fltk_gl_libs fltk_gl INTERFACE_LINK_LIBRARIES)
-    if(_fltk_gl_libs)
-        list(FILTER _fltk_gl_libs EXCLUDE REGEX "^(-l)?GLU$|glu32")
-        set_target_properties(fltk_gl PROPERTIES INTERFACE_LINK_LIBRARIES "${_fltk_gl_libs}")
+if(UNIX AND NOT APPLE)
+    set(SDL_WAYLAND OFF CACHE BOOL "" FORCE)
+    set(SDL_KMSDRM OFF CACHE BOOL "" FORCE)
+    set(SDL_DBUS OFF CACHE BOOL "" FORCE)
+    set(SDL_IBUS OFF CACHE BOOL "" FORCE)
+    set(SDL_UDEV OFF CACHE BOOL "" FORCE)
+    find_file(_SYS_XEXT_H NAMES "X11/extensions/Xext.h")
+    if(NOT _SYS_XEXT_H)
+        set(HAVE_XEXT_H "${CMAKE_CURRENT_SOURCE_DIR}/cmake/x11_compat/X11/extensions/Xext.h" CACHE FILEPATH "" FORCE)
+        include_directories(SYSTEM "${CMAKE_CURRENT_SOURCE_DIR}/cmake/x11_compat")
     endif()
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.deps/sdl2/CMakeLists.txt")
+    set(FETCHCONTENT_SOURCE_DIR_SDL2 "${CMAKE_CURRENT_SOURCE_DIR}/.deps/sdl2" CACHE PATH "" FORCE)
+endif()
+
+FetchContent_Declare(
+    sdl2
+    GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+    GIT_TAG        release-2.32.4
+    GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(sdl2)
+
+# =========================================================================
+# Dear ImGui v1.91.8-docking (Multi-viewport tool windows & menus on OpenGL)
+# =========================================================================
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.deps/imgui/imgui.cpp")
+    set(IMGUI_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.deps/imgui")
+else()
+    FetchContent_Declare(
+        imgui_src
+        GIT_REPOSITORY https://github.com/ocornut/imgui.git
+        GIT_TAG        v1.91.8-docking
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_Populate(imgui_src)
+    set(IMGUI_SRC_DIR "${imgui_src_SOURCE_DIR}")
+endif()
+
+add_library(imgui STATIC
+    "${IMGUI_SRC_DIR}/imgui.cpp"
+    "${IMGUI_SRC_DIR}/imgui_draw.cpp"
+    "${IMGUI_SRC_DIR}/imgui_tables.cpp"
+    "${IMGUI_SRC_DIR}/imgui_widgets.cpp"
+    "${IMGUI_SRC_DIR}/backends/imgui_impl_sdl2.cpp"
+    "${IMGUI_SRC_DIR}/backends/imgui_impl_opengl2.cpp"
+)
+target_include_directories(imgui PUBLIC "${IMGUI_SRC_DIR}" "${IMGUI_SRC_DIR}/backends")
+target_link_libraries(imgui PUBLIC SDL2::SDL2-static)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(imgui PRIVATE -w)
+endif()
+
+# =========================================================================
 # litehtml v0.9 (BSD-3-Clause HTML/CSS layout engine + bundled gumbo parser)
+# =========================================================================
 set(LITEHTML_BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(EXTERNAL_GUMBO OFF CACHE BOOL "" FORCE)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.deps/litehtml/CMakeLists.txt")
@@ -60,7 +96,9 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(litehtml)
 
-# QuickJS-ng v0.8.0 (MIT embedded ES2023 JavaScript engine - compiled directly as a clean static lib)
+# =========================================================================
+# QuickJS-ng v0.8.0 (MIT embedded ES2023 JavaScript engine)
+# =========================================================================
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.deps/quickjs/quickjs.c")
     set(QUICKJS_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.deps/quickjs")
 else()
@@ -90,7 +128,9 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(qjs PRIVATE -w -funsigned-char)
 endif()
 
+# =========================================================================
 # GoogleTest (local project .deps/googletest or fetched automatically)
+# =========================================================================
 set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
 set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
@@ -107,6 +147,9 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(googletest)
 
+# =========================================================================
+# ClassicMac Core Library (CPU, Memory, QuickDraw, Toolbox, OS 7.5.5, Web)
+# =========================================================================
 add_library(classicmac_core STATIC
     src/memory.cpp
     src/m68k.cpp
@@ -121,27 +164,32 @@ add_library(classicmac_core STATIC
     src/mac_desktop.cpp
     src/mem_inspector.cpp
     src/shader_pipeline.cpp
+    src/mac_audio.cpp
 )
 target_include_directories(classicmac_core PUBLIC src)
-target_link_libraries(classicmac_core PUBLIC litehtml qjs)
+target_link_libraries(classicmac_core PUBLIC litehtml qjs SDL2::SDL2-static)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(classicmac_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
 if(WIN32)
-    target_compile_definitions(classicmac_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_definitions(classicmac_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN SDL_MAIN_HANDLED)
     target_link_libraries(classicmac_core PUBLIC winhttp)
 else()
+    target_compile_definitions(classicmac_core PUBLIC SDL_MAIN_HANDLED)
     find_package(Threads REQUIRED)
     target_link_libraries(classicmac_core PUBLIC ${CMAKE_DL_LIBS} m Threads::Threads)
 endif()
 
+# =========================================================================
+# ClassicMac Executable (SDL2 + OpenGL 2.0 + Dear ImGui)
+# =========================================================================
 add_executable(classicmac
-    src/gl_screen.cpp
-    src/fltk_app.cpp
+    src/file_dialog.cpp
+    src/sdl_app.cpp
     src/main.cpp
 )
 target_include_directories(classicmac PRIVATE src)
-target_link_libraries(classicmac PRIVATE classicmac_core fltk::gl fltk::fltk)
+target_link_libraries(classicmac PRIVATE classicmac_core imgui SDL2::SDL2-static)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(classicmac PRIVATE -Wall -Wextra -Wno-unused-parameter -ffunction-sections -fdata-sections)
@@ -149,10 +197,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 if(WIN32)
-    target_compile_definitions(classicmac PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-    target_link_libraries(classicmac PRIVATE
-        opengl32 comctl32 ole32 uuid gdi32 gdiplus comdlg32 winspool shell32 ws2_32
-    )
+    target_compile_definitions(classicmac PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN SDL_MAIN_HANDLED)
+    target_link_libraries(classicmac PRIVATE opengl32 comdlg32)
     if(MINGW)
         target_link_options(classicmac PRIVATE -static -static-libgcc -static-libstdc++ -mwindows)
     endif()
@@ -160,6 +206,9 @@ else()
     target_link_libraries(classicmac PRIVATE GL Threads::Threads)
 endif()
 
+# =========================================================================
+# Unit & Integration Tests (GoogleTest)
+# =========================================================================
 enable_testing()
 add_executable(test_classicmac tests/test_classicmac.cpp)
 target_link_libraries(test_classicmac PRIVATE classicmac_core GTest::gtest_main)

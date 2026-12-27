@@ -1,8 +1,8 @@
 # ClassicMac — ROM-Free Mac OS 7.5.5 Emulator
 
-An immediately launchable **Classic Macintosh (Mac OS 7.5.5 / Motorola 68000)** emulator written in **C++17** with a self-contained **FLTK 1.4 + OpenGL** GUI — **no proprietary Apple ROM dump or System boot disk required**.
+An immediately launchable **Classic Macintosh (Mac OS 7.5.5 / Motorola 68000)** emulator written in **C++17** with a self-contained **SDL2 + OpenGL + Dear ImGui** frontend — **no proprietary Apple ROM dump or System boot disk required**.
 
-Just build and run `./classicmac` (Linux) or `classicmac.exe` (Windows x64) to boot straight into a working Color or Monochrome Mac OS 7.5.5 desktop with built-in apps, a dual-mode web browser (`litehtml` + embedded `QuickJS-ng`), GPU CRT/phosphor shaders, a live 68000 debugger, and a hex memory editor.
+Just build and run `./classicmac` (Linux) or `classicmac.exe` (Windows x64) to boot straight into a working Color or Monochrome Mac OS 7.5.5 desktop with real synthesized Macintosh audio (startup chime & `SysBeep`), built-in apps, a dual-mode web browser (`litehtml` + embedded `QuickJS-ng`), GPU CRT/phosphor shaders, a live 68000 debugger, and a hex memory editor.
 
 ---
 
@@ -51,20 +51,24 @@ ClassicMac gets around the Apple ROM licensing restriction by using **clean-room
   - **Finder 7.5.5**: `Macintosh HD`, `Trash`, Icon/List views, Color Labels menu, Balloon Help `?`, Application Switcher, **WindowShade** title-bar double-click collapse, Zoom boxes, 3D scrollbars, and collapsible bottom-left **Control Strip**.
   - **Apps & Desk Accessories**: `SimpleText`, `Stickies` (pastel notes), `MacPaint` (12-color & monochrome), `Calculator`, `Puzzle`, `Note Pad`, and `Control Panels`.
   - **5 Built-in Native 68000 Machine-Code Apps**: `MacWeb (68k)`, `Bounce (68k)`, `QuickDraw (68k)`, `Moire Art (68k)`, and `Hello Mac (68k)`.
-- **External Classic Mac File Loader**: Open `.bin` (MacBinary I/II/III), `.dsk`/`.img`/`.hfv`/`.image` (HFS, MFS, Disk Copy 4.2), and `.rsrc` (raw Macintosh Resource Forks) via `Emulator → Open Mac App or Disk Image...`.
+- **Real SDL2 Audio & Native Input/Windowing**:
+  - Real-time 44.1 kHz PCM audio synthesis via SDL2 Audio (with WASAPI/DirectSound/WinMM on Windows, ALSA/PulseAudio/PipeWire on Linux) playing the warm Classic Macintosh startup chord chime and `SysBeep`, with live mute & volume controls.
+  - Responsive SDL2 mouse/wheel/keyboard input (full arrow, Page Up/Down, Home/End, Delete, and international text input support) plus **drag-and-drop** loading for `.bin`, `.dsk`, `.img`, `.rsrc`, and `.frag` files.
+- **External Classic Mac File Loader**: Open or drag-and-drop `.bin` (MacBinary I/II/III), `.dsk`/`.img`/`.hfv`/`.image` (HFS, MFS, Disk Copy 4.2), and `.rsrc` (raw Macintosh Resource Forks) via `Emulator → Open Mac App or Disk Image...`.
 - **Color QuickDraw & 1-Bit Monochrome Toggle (`Ctrl+M`)**: Switch live between Color Macintosh (Mac II / 7.5.5) and classic 1-bit Macintosh Plus monochrome.
 - **Hardware-Accelerated OpenGL Display & Extensible Shader Pipeline (`Ctrl+G`)**:
-  - Self-contained OpenGL 2.0+ textured-quad renderer (`Fl_Gl_Window`, zero GLEW/GLAD dependencies) with dynamic aspect-preserving scaling.
+  - Self-contained OpenGL 2.0+ textured-quad renderer (`SDL2` + `SDL_GL_GetProcAddress`, zero GLEW/GLAD dependencies) with dynamic aspect-preserving scaling.
   - 7 stackable built-in GLSL shader modifiers (`CRT Curvature`, `CRT Scanlines`, `Phosphor Bloom`, `Aperture Grille`, `RGB Convergence`, `CRT Vignette`, `Amber P3 Phosphor`) with live intensity sliders, plus runtime custom `.frag` loading (see [`shaders/example_night_phosphor.frag`](shaders/example_night_phosphor.frag)) and C++ `ShaderPipeline::addModifier(...)`.
-- **68000 CPU & Registers Debugger (`Ctrl+D`)**: Separate live window for inspecting and editing `D0–D7`, `A0–A7`, `PC`, `SR`, `USP`, `SSP`, condition flags, live disassembly, and A-line trap history with Pause / Step 1 / Step 10 / Step 100 controls.
-- **Main Memory Viewer & Live Editor (`Ctrl+E`)**: Separate Hex + ASCII dump across the 4 MB RAM/ROM space with quick jumps (`LowMem`, `Heap`, `PC`, `SP`, `A5`, `ScrnBase`, `ROM`), Hex/ASCII search, and live memory writes.
+- **Multi-Viewport Tool Windows (Dear ImGui Docking)**: Drag any tool window outside the emulator window to pop it out into its own native OS window:
+  - **68000 CPU & Registers Debugger (`Ctrl+D`)**: Live view and editing of `D0–D7`, `A0–A7`, `PC`, `SR`, `USP`, `SSP`, flags, disassembly, and A-line trap log with Pause / Step 1 / Step 10 / Step 100 controls.
+  - **Main Memory Viewer & Live Editor (`Ctrl+E`)**: Live Hex + ASCII dump across the 4 MB RAM/ROM space with quick jumps (`LowMem`, `Heap`, `PC`, `SP`, `A5`, `ScrnBase`, `ROM`), Hex/ASCII search, and live memory writes.
 - **Cross-Platform & Self-Contained**: Builds cleanly for both **Linux x64** and **Windows x64** (MinGW-w64 static binary with zero extra runtime DLLs), with unit & integration tests written in **GoogleTest**.
 
 ---
 
 ## Building (Linux & Windows x64 Cross-Compile)
 
-Dependencies (FLTK 1.4.5, GoogleTest, `litehtml`, and `QuickJS-ng`) are resolved automatically via CMake `FetchContent` (or locally from `.deps/` if pre-populated).
+Dependencies (`SDL2`, `Dear ImGui`, `GoogleTest`, `litehtml`, and `QuickJS-ng`) are resolved automatically via CMake `FetchContent` (or locally from `.deps/` if pre-populated).
 
 Using `make`:
 
@@ -106,6 +110,7 @@ CLI options:
 - `--shader <file.frag>` — load a custom GLSL fragment shader modifier at startup
 - `--scale 1|2|3` — initial display scale (default `2` = `1024×684`)
 - `--no-bezel` / `--scanlines` — toggle Platinum bezel and scanlines
+- `--mute` — launch with audio muted
 - `--open <file>` — mount or launch a `.bin`, `.dsk`, `.img`, or `.rsrc` file
 - `--run-demo <browser|bounce|qd|moire|hello>` — boot directly into a built-in native 68000 app
 - `--headless-screenshot <out.ppm> --frames <N>` — render headlessly to a PPM image
@@ -118,4 +123,4 @@ This project was designed and built collaboratively with **AI assistance** (Goog
 
 ## License
 
-Licensed under the [MIT License](LICENSE). Third-party libraries fetched during the build (`FLTK`, `litehtml`, `QuickJS-ng`, `GoogleTest`) remain under their respective open-source licenses.
+Licensed under the [MIT License](LICENSE). Third-party libraries fetched during the build (`SDL2`, `Dear ImGui`, `litehtml`, `QuickJS-ng`, `GoogleTest`) remain under their respective open-source licenses.

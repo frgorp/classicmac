@@ -8,9 +8,11 @@
 #include "mac_desktop.h"
 #include "mem_inspector.h"
 #include "shader_pipeline.h"
+#include "mac_audio.h"
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -487,6 +489,28 @@ TEST_F(EmulatorFixture, ScrollbarsAndArrowKeysWorkAcrossApps) {
     desktop.onKeyDown('q', 12, false, false);
     for (int f = 0; f < 6 && tb.isAppRunning(); ++f) desktop.tick();
     EXPECT_FALSE(tb.isAppRunning());
+}
+
+TEST(MacAudioTest, SynthesizesStartupChimeAndSysBeep) {
+    MacAudio audio;
+    audio.setVolume(0.8f);
+    audio.setMuted(false);
+    audio.playStartupChime();
+
+    float buf[1024] = {};
+    audio.mixSamples(buf, 1024);
+    float peak = 0.0f;
+    for (float s : buf) peak = std::max(peak, std::fabs(s));
+    EXPECT_GT(peak, 0.05f);
+    EXPECT_LE(peak, 1.0f);
+
+    // Muted audio outputs silence
+    audio.setMuted(true);
+    audio.playBeep();
+    audio.mixSamples(buf, 1024);
+    float mutedPeak = 0.0f;
+    for (float s : buf) mutedPeak = std::max(mutedPeak, std::fabs(s));
+    EXPECT_FLOAT_EQ(mutedPeak, 0.0f);
 }
 
 } // namespace

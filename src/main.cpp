@@ -1,11 +1,12 @@
-#include "fltk_app.h"
+#include "sdl_app.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
 static void printUsage(const char* prog) {
     std::printf(
-        "ClassicMac - Immediately Launchable ROM-Free Mac OS 7.5.5 Emulator (C++17 + FLTK + OpenGL)\n"
+        "ClassicMac - Immediately Launchable ROM-Free Mac OS 7.5.5 Emulator (C++17 + SDL2 + OpenGL)\n"
         "Usage: %s [options]\n"
         "  --fast-boot                  Skip Mac OS 7.5.5 startup screen and open Desktop immediately\n"
         "  --color                      Start in Color Mac OS 7.5.5 mode (default)\n"
@@ -15,6 +16,7 @@ static void printUsage(const char* prog) {
         "  --scale <1|2|3>              Display scale factor (default: 2 -> 1024x684)\n"
         "  --no-bezel                   Disable classic Platinum Mac bezel\n"
         "  --scanlines                  Enable subtle CRT scanlines\n"
+        "  --mute                       Start with audio muted\n"
         "  --open <file>                Mount/launch a MacBinary (.bin), HFS/MFS (.dsk/.img), or .rsrc\n"
         "  --run-demo <name>            Launch built-in 68000 app: browser | bounce | qd | moire | hello\n"
         "  --headless-screenshot <ppm>  Render frames headlessly and write a PPM image (no display needed)\n"
@@ -45,6 +47,8 @@ int main(int argc, char** argv) {
             opts.bezel = false;
         } else if (arg == "--scanlines") {
             opts.scanlines = true;
+        } else if (arg == "--mute") {
+            opts.muteAudio = true;
         } else if (arg == "--scale" && i + 1 < argc) {
             opts.scale = std::atoi(argv[++i]);
         } else if (arg == "--open" && i + 1 < argc) {

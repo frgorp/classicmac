@@ -1,0 +1,245 @@
+#include "mac_audio.h"
+#include <SDL.h>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
+
+namespace mac {
+
+namespace {
+constexpr float kTwoPi = 6.28318530717958647692f;
+}
+
+MacAudio::~MacAudio() {
+    shutdown();
+}
+
+void MacAudio::setVolume(float vol) {
+    volume_.store(std::clamp(vol, 0.0f, 1.0f));
+}
+
+bool MacAudio::init() {
+    if (initialized_) return true;
+
+    if (SDL_WasInit(SDL_INIT_AUDIO) == 0) {
+        SDL_InitSubSystem(SDL_INIT_AUDIO);
+    }
+
+    const char* drv = SDL_GetCurrentAudioDriver();
+    std::string sdlDrv = drv ? drv : "";
+
+    // On minimal Linux builds without ALSA/Pulse dev headers, SDL2 may only have "dummy".
+    // Try runtime PulseAudio (works with both PulseAudio and PipeWire!) before falling back to dummy.
+    if (sdlDrv.empty() || sdlDrv == "dummy") {
+        if (tryStartLinuxPulseFallback()) {
+            initialized_ = true;
+            return true;
+        }
+    }
+
+    SDL_AudioSpec want{}, have{};
+    want.freq = SAMPLE_RATE;
+    want.format = AUDIO_F32SYS;
+    want.channels = 1;
+    want.samples = 512;
+    want.callback = &MacAudio::sdlAudioCallback;
+    want.userdata = this;
+
+    sdlDeviceId_ = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+    if (sdlDeviceId_ != 0) {
+        SDL_PauseAudioDevice(sdlDeviceId_, 0);
+        driverName_ = sdlDrv.empty() ? "sdl2" : ("sdl2:" + sdlDrv);
+        initialized_ = true;
+        return true;
+    }
+
+    driverName_ = "unavailable";
+    return false;
+}
+
+void MacAudio::shutdown() {
+    if (pulseRunning_.exchange(false)) {
+        if (pulseThread_.joinable()) pulseThread_.join();
+    }
+    if (sdlDeviceId_ != 0) {
+        SDL_CloseAudioDevice(sdlDeviceId_);
+        sdlDeviceId_ = 0;
+    }
+    initialized_ = false;
+}
+
+bool MacAudio::tryStartLinuxPulseFallback() {
+#ifdef _WIN32
+    return false;
+#else
+    void* lib = dlopen("libpulse-simple.so.0", RTLD_LAZY);
+    if (!lib) return false;
+
+    struct pa_sample_spec {
+        int format; // PA_SAMPLE_FLOAT32LE = 5
+        uint32_t rate;
+        uint8_t channels;
+    };
+    using FnNew   = void* (*)(const char*, const char*, int, const char*, const char*,
+                              const pa_sample_spec*, const void*, const void*, int*);
+    using FnWrite = int   (*)(void*, const void*, size_t, int*);
+    using FnFree  = void  (*)(void*);
+
+    auto pNew   = reinterpret_cast<FnNew>(dlsym(lib, "pa_simple_new"));
+    auto pWrite = reinterpret_cast<FnWrite>(dlsym(lib, "pa_simple_write"));
+    auto pFree  = reinterpret_cast<FnFree>(dlsym(lib, "pa_simple_free"));
+    if (!pNew || !pWrite || !pFree) {
+        dlclose(lib);
+        return false;
+    }
+
+    pa_sample_spec ss{5, static_cast<uint32_t>(SAMPLE_RATE), 1};
+    int err = 0;
+    void* handle = pNew(nullptr, "ClassicMac", 1 /*PA_STREAM_PLAYBACK*/, nullptr, "Mac OS 7.5.5 Audio",
+                        &ss, nullptr, nullptr, &err);
+    if (!handle) {
+        dlclose(lib);
+        return false;
+    }
+
+    driverName_ = "pulseaudio (dlopen)";
+    pulseRunning_.store(true);
+    pulseThread_ = std::thread([this, lib, handle, pWrite, pFree]() {
+        float buf[512];
+        int werr = 0;
+        while (pulseRunning_.load()) {
+            mixSamples(buf, 512);
+            if (pWrite(handle, buf, sizeof(buf), &werr) < 0) break;
+        }
+        pFree(handle);
+        dlclose(lib);
+    });
+    return true;
+#endif
+}
+
+void MacAudio::playStartupChime() {
+    // Iconic warm Macintosh F-major / Quadra startup chord with subtle chorus detuning!
+    struct Note { float freq; float gain; float decay; };
+    static const Note kChord[] = {
+        { 87.31f, 0.16f, 1.3f}, // F2
+        {130.81f, 0.15f, 1.4f}, // C3
+        {174.61f, 0.17f, 1.5f}, // F3
+        {175.15f, 0.10f, 1.5f}, // F3 chorus
+        {220.00f, 0.14f, 1.7f}, // A3
+        {261.63f, 0.14f, 1.8f}, // C4
+        {349.23f, 0.15f, 1.9f}, // F4
+        {348.50f, 0.08f, 1.9f}, // F4 chorus
+        {440.00f, 0.11f, 2.2f}, // A4
+        {523.25f, 0.10f, 2.4f}, // C5
+        {698.46f, 0.08f, 2.8f}, // F5
+    };
+    std::lock_guard<std::mutex> lk(voiceMutex_);
+    for (const auto& n : kChord) {
+        Voice v;
+        v.freq = n.freq;
+        v.duration = 2.3f;
+        v.attack = 0.015f;
+        v.decayRate = n.decay;
+        v.gain = n.gain;
+        v.wave = 1; // warm harmonic organ/chime
+        voices_.push_back(v);
+    }
+}
+
+void MacAudio::playBeep() {
+    // Classic Macintosh clean SysBeep / Sosumi-inspired double harmonic chime
+    std::lock_guard<std::mutex> lk(voiceMutex_);
+    Voice v1;
+    v1.freq = 880.0f;
+    v1.duration = 0.14f;
+    v1.attack = 0.004f;
+    v1.decayRate = 12.0f;
+    v1.gain = 0.28f;
+    v1.wave = 2;
+    voices_.push_back(v1);
+
+    Voice v2;
+    v2.freq = 1318.51f; // E6 harmonic shimmer
+    v2.duration = 0.16f;
+    v2.attack = 0.004f;
+    v2.decayRate = 16.0f;
+    v2.gain = 0.14f;
+    v2.wave = 0;
+    voices_.push_back(v2);
+}
+
+void MacAudio::playTone(float freqHz, float durationSec, float gain) {
+    std::lock_guard<std::mutex> lk(voiceMutex_);
+    Voice v;
+    v.freq = std::clamp(freqHz, 40.0f, 12000.0f);
+    v.duration = std::clamp(durationSec, 0.01f, 5.0f);
+    v.attack = 0.005f;
+    v.decayRate = 4.0f;
+    v.gain = std::clamp(gain, 0.0f, 0.8f);
+    v.wave = 0;
+    voices_.push_back(v);
+}
+
+void MacAudio::mixSamples(float* out, int numSamples) {
+    std::memset(out, 0, static_cast<size_t>(numSamples) * sizeof(float));
+    bool muted = muted_.load();
+    float masterVol = muted ? 0.0f : volume_.load();
+
+    std::lock_guard<std::mutex> lk(voiceMutex_);
+    if (voices_.empty()) return;
+
+    const float dt = 1.0f / static_cast<float>(SAMPLE_RATE);
+    for (int i = 0; i < numSamples; ++i) {
+        float mix = 0.0f;
+        for (auto& v : voices_) {
+            if (v.elapsed >= v.duration) continue;
+            float env = 1.0f;
+            if (v.elapsed < v.attack) {
+                env = v.elapsed / std::max(0.0001f, v.attack);
+            } else {
+                env = std::exp(-v.decayRate * (v.elapsed - v.attack));
+            }
+            float rem = v.duration - v.elapsed;
+            if (rem < 0.02f) env *= std::max(0.0f, rem / 0.02f);
+
+            float s = 0.0f;
+            if (v.wave == 0) {
+                s = std::sin(v.phase);
+            } else if (v.wave == 1) {
+                // Warm rich Classic Mac chime timbre (fundamental + soft 2nd + gentle 3rd harmonic)
+                s = 0.68f * std::sin(v.phase)
+                  + 0.22f * std::sin(v.phase * 2.0f)
+                  + 0.10f * std::sin(v.phase * 3.0f);
+            } else {
+                // Soft rounded square (classic Mac sound chip feel without harsh aliasing)
+                s = 0.72f * std::sin(v.phase)
+                  + 0.20f * std::sin(v.phase * 3.0f)
+                  + 0.08f * std::sin(v.phase * 5.0f);
+            }
+
+            mix += s * env * v.gain;
+            v.phase += kTwoPi * v.freq * dt;
+            if (v.phase >= kTwoPi) v.phase -= kTwoPi;
+            v.elapsed += dt;
+        }
+        // Soft limiter prevents clipping on full chords
+        out[i] = std::tanh(mix * masterVol);
+    }
+
+    voices_.erase(std::remove_if(voices_.begin(), voices_.end(),
+                                 [](const Voice& v) { return v.elapsed >= v.duration; }),
+                  voices_.end());
+}
+
+void MacAudio::sdlAudioCallback(void* userdata, uint8_t* stream, int len) {
+    auto* self = static_cast<MacAudio*>(userdata);
+    int numSamples = len / static_cast<int>(sizeof(float));
+    self->mixSamples(reinterpret_cast<float*>(stream), numSamples);
+}
+
+} // namespace mac

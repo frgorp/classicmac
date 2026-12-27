@@ -1,0 +1,147 @@
+#pragma once
+
+#include "memory.h"
+#include "m68k.h"
+#include "quickdraw.h"
+#include "toolbox.h"
+#include "mac_desktop.h"
+#include "mac_audio.h"
+#include "shader_pipeline.h"
+#include <cstdint>
+#include <string>
+#include <vector>
+
+struct SDL_Window;
+
+namespace mac {
+
+enum class PhosphorMode {
+    ClassicCRT = 0, // Subtle cool P4 white phosphor
+    PureBW,         // Pure #FFFFFF / #000000
+    WarmPaper       // Vintage warm cream paper
+};
+
+struct LaunchOptions {
+    bool fastBoot = false;
+    bool colorMode = true;   // Default to Color Mac OS 7.5.5 (Color QuickDraw)
+    bool crtPreset = false;
+    bool bezel = true;
+    bool scanlines = false;
+    bool muteAudio = false;
+    int scale = 2;
+    std::string customShaderFile;
+    std::string openFile;
+    std::string runDemo;
+    std::string headlessScreenshot;
+    int headlessFrames = 10;
+};
+
+// Save the 512x342 Mac screen (monochrome or Color QuickDraw) as a crisp PPM image
+bool saveFramebufferPPM(const Memory& mem, const QuickDraw& qd, const std::string& path,
+                        int scale = 2, PhosphorMode phosphor = PhosphorMode::ClassicCRT,
+                        bool scanlines = false, const MacCursor* cursor = nullptr,
+                        MacPoint cursorPos = {0, 0});
+
+// Complete SDL2 + OpenGL 2.0 + Dear ImGui ClassicMac Emulator Application
+class ClassicMacApp {
+public:
+    explicit ClassicMacApp(const LaunchOptions& opts);
+    ~ClassicMacApp();
+
+    int run();
+
+private:
+    LaunchOptions opts_;
+    Memory mem_;
+    M68kCPU cpu_;
+    QuickDraw qd_;
+    Toolbox tb_;
+    MacDesktop desktop_;
+    MacAudio audio_;
+    ShaderPipeline shaders_;
+
+    SDL_Window* window_ = nullptr;
+    void* glContext_ = nullptr;
+    bool running_ = false;
+    bool cpuPaused_ = false;
+    bool hostCursorHidden_ = false;
+
+    // Display / OpenGL state
+    int scale_ = 2;
+    bool dynamicScale_ = true;
+    bool smoothFilter_ = false;
+    bool bezel_ = true;
+    PhosphorMode phosphor_ = PhosphorMode::ClassicCRT;
+    std::vector<uint8_t> srcRGB_;
+    uint32_t texId_ = 0;
+    uint32_t shaderProg_ = 0;
+    uint64_t compiledShaderVersion_ = 0;
+    bool glslReady_ = false;
+    std::string glRendererInfo_;
+    std::string lastShaderError_;
+    double startTimeSec_ = 0.0;
+
+    // Last rendered Mac display rect in window coordinates (for exact mouse mapping)
+    int dispX_ = 0, dispY_ = 0, dispW_ = 512, dispH_ = 342;
+    int menuBarH_ = 22;
+    int statusBarH_ = 22;
+
+    // Separate ImGui tool window visibility
+    bool showShaderWin_ = false;
+    bool showDebugWin_ = false;
+    bool showMemWin_ = false;
+
+    // Debugger window state
+    int editRegIdx_ = 0;
+    char editRegHex_[32] = "00000000";
+    std::string regEditStatus_;
+
+    // Memory viewer/editor state
+    uint32_t memViewAddr_ = 0x000000;
+    char memJumpHex_[32] = "000000";
+    char memWriteAddr_[32] = "000800";
+    char memWriteVal_[256] = "4E 71";
+    int memWriteKind_ = 0;
+    char memSearchBuf_[256] = "";
+    std::string memStatus_ = "Viewing 4 MB Classic Mac RAM & Synthetic ROM.";
+
+    // Fallback in-app File Picker modal (used if native dialog unavailable on minimal Linux)
+    bool showFileModal_ = false;
+    int fileModalMode_ = 0; // 0=OpenMacFile, 1=LoadShader, 2=SavePPM
+    char fileModalPath_[1024] = "";
+    std::string fileModalDir_ = ".";
+    std::string fileModalError_;
+    std::string alertMsg_;
+
+    // OpenGL helpers
+    bool initGL();
+    void shutdownGL();
+    void ensureShaderProgram();
+    void uploadFramebufferTexture();
+    void computeDisplayRect(int winW, int winH);
+    void renderMacDisplayGL(int winW, int winH, int fbW, int fbH);
+
+    // Input mapping
+    bool windowToMacCoords(int wx, int wy, int& mx, int& my) const;
+    void handleSDLEvent(const void* sdlEventPtr);
+
+    // Actions
+    void snapWindowToScale(int s);
+    void zoomWindowBy(double factor);
+    void triggerOpenMacFile();
+    void triggerLoadShaderFile();
+    void triggerSaveScreenshot();
+    void executeFileAction(int mode, const std::string& path);
+
+    // ImGui UI panels
+    void renderImGui(int winW, int winH);
+    void renderMainMenuBar();
+    void renderStatusBar(int winW, int winH);
+    void renderShaderWindow();
+    void renderDebuggerWindow();
+    void renderMemoryWindow();
+    void renderFileModal();
+    void renderAlertModal();
+};
+
+} // namespace mac
