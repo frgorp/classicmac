@@ -624,6 +624,38 @@ TEST_F(EmulatorFixture, HiResModeAndAutomaticClassicFallback) {
     EXPECT_TRUE(desktop.hiResMode());
     EXPECT_EQ(mem.screenWidth(), HIRES_SCREEN_WIDTH);
     EXPECT_EQ(mem.screenHeight(), HIRES_SCREEN_HEIGHT);
+
+    // 4. Speed unlock check: a compute-heavy 68000 loop runs uncapped (>50k insns in 1 frame) in HRES mode,
+    //    while the exact same binary without 'HRES' is capped at the 50k classic throttle!
+    auto buildBusyLoopApp = [](bool withHiRes) {
+        M68kAsm a;
+        // Nested 68000 busy loop: outer D1 = 10, inner D0 = 30000 (~600k instructions) then _ExitToShell
+        a.moveW_imm_d(10, 1);
+        a.label("outer");
+        a.moveW_imm_d(30000, 0);
+        a.label("inner");
+        a.dbra(0, "inner");
+        a.dbra(1, "outer");
+        a.trap(0xA9F4); // _ExitToShell
+        return a.buildMacApp(1024, withHiRes);
+    };
+
+    // Without 'HRES' -> falls back to Classic 512x342 + throttled at 50k instructions per frame
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("BusyClassic", buildBusyLoopApp(false), err));
+    EXPECT_FALSE(tb.isSpeedUnlocked());
+    tb.tickFrame(50000);
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_LE(cpu.totalInstructions, 50000u);
+    tb.stopApplication();
+    EXPECT_TRUE(qd.hiResMode());
+
+    // With 'HRES' -> stays in 1024x684 Hi-Res + unlocked full host speed (>100k insns in a single frame!)
+    ASSERT_TRUE(tb.launchApplication("BusyHiRes", buildBusyLoopApp(true), err));
+    EXPECT_TRUE(tb.isSpeedUnlocked());
+    tb.tickFrame(50000);
+    EXPECT_GT(cpu.totalInstructions, 100000u);
+    tb.stopApplication();
 }
 
 } // namespace

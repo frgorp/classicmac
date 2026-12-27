@@ -945,8 +945,8 @@ std::string MacDesktop::statusText() const {
     if (tb_.isAppRunning()) {
         char buf[192];
         const char* resTag = tb_.isResolutionFallbackActive()
-            ? "512x342 Fallback (No HRES)"
-            : (qd_.hiResMode() ? "1024x684 Hi-Res (HRES)" : "512x342 Classic");
+            ? "512x342 Fallback | 16MHz"
+            : (tb_.isSpeedUnlocked() ? "1024x684 Hi-Res | Full Speed" : "512x342 Classic | 16MHz");
         std::snprintf(buf, sizeof(buf), "Mac OS 7.5.5 | 68k App: %s [%s] | PC=$%06X | Insns=%llu",
                       tb_.currentAppName().c_str(), resTag, cpu_.pc,
                       static_cast<unsigned long long>(cpu_.totalInstructions));

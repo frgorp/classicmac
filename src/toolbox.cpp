@@ -1,5 +1,6 @@
 #include "toolbox.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 
@@ -18,6 +19,8 @@ void Toolbox::reset() {
     appHasHiResHeader_ = false;
     savedDesktopHiRes_ = false;
     resolutionFallbackActive_ = false;
+    consecutiveNullEvents_ = 0;
+    idleYieldFrame_ = false;
     appName_.clear();
     appResources_.clear();
     windows_.clear();
@@ -619,8 +622,21 @@ void Toolbox::tickFrame(int maxInstructions) {
 
     if (!appRunning_ || cpu_.halted) return;
 
-    // Run a generous slice of 68000 instructions per 60Hz frame (~8MHz Mac Plus feel!)
-    cpu_.run(maxInstructions);
+    consecutiveNullEvents_ = 0;
+    idleYieldFrame_ = false;
+
+    if (isSpeedUnlocked()) {
+        // HRES Mode: Unlock the 16 MHz throttle! Run at full host speed up to a 12ms 60Hz frame budget,
+        // yielding cleanly if the app goes idle polling GetNextEvent with no pending events.
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(12);
+        while (appRunning_ && !cpu_.halted && !idleYieldFrame_) {
+            cpu_.run(16384);
+            if (std::chrono::steady_clock::now() >= deadline) break;
+        }
+    } else {
+        // Classic Mode / legacy fallback: authentic 16 MHz-class 68000 per-frame instruction budget
+        cpu_.run(maxInstructions);
+    }
     qd_.drawDesktopCorners();
 }
 
@@ -805,6 +821,7 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             else if (sel == fourCC("qdrw")) resp = qd_.colorMode() ? 0x0100 : 0; // Color QuickDraw vs Original QD
             else if (sel == fourCC("lram")) resp = RAM_SIZE;
             else if (sel == fourCC("hres")) resp = (mem_.screenWidth() << 16) | (mem_.screenHeight() & 0xFFFFu);
+            else if (sel == fourCC("clk ")) resp = isSpeedUnlocked() ? 0xFFFFFFFFu : 16000000u;
             cpu_.a[0] = resp;
             cpu_.d[0] = 0;
             return true;
@@ -1718,6 +1735,12 @@ bool Toolbox::handleEventTrap(uint16_t op) {
 
             writeEventRecord(evPtr, out);
             mem_.write16(cpu_.a[7], gotEvent ? 0x0100 : 0x0000);
+            if (gotEvent) {
+                consecutiveNullEvents_ = 0;
+            } else {
+                consecutiveNullEvents_++;
+                if (consecutiveNullEvents_ >= 4) idleYieldFrame_ = true;
+            }
             return true;
         }
         case 0xA972: { // _GetMouse(VAR mouseLoc)

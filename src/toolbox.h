@@ -105,10 +105,12 @@ public:
     bool isAppRunning() const { return appRunning_; }
     bool currentAppSupportsHiRes() const { return appHasHiResHeader_; }
     bool isResolutionFallbackActive() const { return resolutionFallbackActive_; }
+    bool isSpeedUnlocked() const { return appRunning_ && qd_.hiResMode() && appHasHiResHeader_; }
     const std::string& currentAppName() const { return appName_; }
 
-    // Advance one frame (60 Hz): update Ticks, run 68k CPU slice, composite menu bar & windows
-    void tickFrame(int maxInstructions = 40000);
+    // Advance one frame (60 Hz): update Ticks, run 68k CPU slice (full unlocked speed in HRES mode,
+    // or classic ~16 MHz cap otherwise), and composite desktop corners
+    void tickFrame(int maxInstructions = 50000);
 
     // Input injection from host (FLTK)
     void postMouseDown(int x, int y, uint16_t modifiers);
@@ -156,6 +158,8 @@ private:
     bool appHasHiResHeader_ = false;
     bool savedDesktopHiRes_ = false;
     bool resolutionFallbackActive_ = false;
+    int consecutiveNullEvents_ = 0;
+    bool idleYieldFrame_ = false;
     bool beepPending_ = false;
     uint32_t ticks_ = 0;
 
