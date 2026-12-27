@@ -89,22 +89,8 @@ static std::string wideToUtf8(const std::wstring& w) {
 
 HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
     HttpResponse res;
-    res.finalUrl = url;
-
-    std::wstring wurl = utf8ToWide(url);
-    URL_COMPONENTS uc{};
-    uc.dwStructSize = sizeof(uc);
-    wchar_t host[256] = {};
-    wchar_t path[2048] = {};
-    uc.lpszHostName = host;
-    uc.dwHostNameLength = 256;
-    uc.lpszUrlPath = path;
-    uc.dwUrlPathLength = 2048;
-
-    if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
-        res.error = "Invalid URL: " + url;
-        return res;
-    }
+    std::string currentUrl = url;
+    res.finalUrl = currentUrl;
 
     HINTERNET hSession = WinHttpOpen(
         L"ClassicMac/7.5.5 (Macintosh; 68K; Mac OS 7.5.5) litehtml+QuickJS",
@@ -117,67 +103,116 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
     DWORD ms = static_cast<DWORD>(timeoutSec * 1000);
     WinHttpSetTimeouts(hSession, ms, ms, ms, ms);
 
-    HINTERNET hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);
-    if (!hConnect) {
-        WinHttpCloseHandle(hSession);
-        res.error = "Failed to connect to host.";
-        return res;
-    }
+    // Follow up to 8 redirects manually as well as via WinHTTP so HTTPS -> HTTP redirects
+    // (such as macintoshrepository.org's classic Mac redirect) ALWAYS succeed cleanly on Windows!
+    for (int hop = 0; hop < 8; ++hop) {
+        res.finalUrl = currentUrl;
+        res.body.clear();
+        res.contentType.clear();
+        res.statusCode = 0;
+        res.error.clear();
 
-    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-    const wchar_t* reqPath = (path[0] != 0) ? path : L"/";
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", reqPath, nullptr,
-                                            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-    if (!hRequest) {
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        res.error = "WinHttpOpenRequest failed.";
-        return res;
-    }
+        std::wstring wurl = utf8ToWide(currentUrl);
+        URL_COMPONENTS uc{};
+        uc.dwStructSize = sizeof(uc);
+        wchar_t host[256] = {};
+        wchar_t path[2048] = {};
+        uc.lpszHostName = host;
+        uc.dwHostNameLength = 256;
+        uc.lpszUrlPath = path;
+        uc.dwUrlPathLength = 2048;
 
-    DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
-    WinHttpSetOption(hRequest, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+        if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
+            res.error = "Invalid URL: " + currentUrl;
+            WinHttpCloseHandle(hSession);
+            return res;
+        }
 
-    if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(hRequest, nullptr)) {
+        HINTERNET hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);
+        if (!hConnect) {
+            res.error = "Failed to connect to host.";
+            WinHttpCloseHandle(hSession);
+            return res;
+        }
+
+        DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+        const wchar_t* reqPath = (path[0] != 0) ? path : L"/";
+        HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", reqPath, nullptr,
+                                                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+        if (!hRequest) {
+            WinHttpCloseHandle(hConnect);
+            res.error = "WinHttpOpenRequest failed.";
+            WinHttpCloseHandle(hSession);
+            return res;
+        }
+
+        // Disable WinHTTP's built-in redirect blocker so we handle all 3xx (including HTTPS->HTTP) cleanly
+        DWORD redirPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirPolicy, sizeof(redirPolicy));
+
+        DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
+        WinHttpSetOption(hRequest, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+
+        if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+            !WinHttpReceiveResponse(hRequest, nullptr)) {
+            DWORD err = GetLastError();
+            WinHttpCloseHandle(hRequest);
+            WinHttpCloseHandle(hConnect);
+            WinHttpCloseHandle(hSession);
+            res.error = "HTTP request failed (WinHTTP error " + std::to_string(err) + ").";
+            return res;
+        }
+
+        DWORD statusCode = 0, statusSize = sizeof(statusCode);
+        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+        res.statusCode = static_cast<int>(statusCode);
+
+        // Handle 301 / 302 / 303 / 307 / 308 redirects explicitly (including HTTPS -> HTTP!)
+        if (statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308) {
+            wchar_t locBuf[2048] = {};
+            DWORD locSize = sizeof(locBuf);
+            if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_LOCATION,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, locBuf, &locSize, WINHTTP_NO_HEADER_INDEX)) {
+                std::string loc = wideToUtf8(locBuf);
+                WinHttpCloseHandle(hRequest);
+                WinHttpCloseHandle(hConnect);
+                if (!loc.empty()) {
+                    currentUrl = resolveUrl(currentUrl, loc);
+                    continue;
+                }
+            }
+        }
+
+        wchar_t ctBuf[256] = {};
+        DWORD ctSize = sizeof(ctBuf);
+        if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_TYPE,
+                                WINHTTP_HEADER_NAME_BY_INDEX, ctBuf, &ctSize, WINHTTP_NO_HEADER_INDEX)) {
+            res.contentType = wideToUtf8(ctBuf);
+        }
+
+        constexpr size_t MAX_BODY = 8 * 1024 * 1024;
+        DWORD avail = 0;
+        while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0 && res.body.size() < MAX_BODY) {
+            size_t chunk = std::min<size_t>(avail, MAX_BODY - res.body.size());
+            size_t prev = res.body.size();
+            res.body.resize(prev + chunk);
+            DWORD readBytes = 0;
+            if (!WinHttpReadData(hRequest, res.body.data() + prev, static_cast<DWORD>(chunk), &readBytes)) {
+                res.body.resize(prev);
+                break;
+            }
+            res.body.resize(prev + readBytes);
+        }
+
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        res.error = "HTTP request failed (network or TLS error).";
-        return res;
+        break;
     }
 
-    DWORD statusCode = 0, statusSize = sizeof(statusCode);
-    WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
-    res.statusCode = static_cast<int>(statusCode);
-
-    wchar_t ctBuf[256] = {};
-    DWORD ctSize = sizeof(ctBuf);
-    if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_TYPE,
-                            WINHTTP_HEADER_NAME_BY_INDEX, ctBuf, &ctSize, WINHTTP_NO_HEADER_INDEX)) {
-        res.contentType = wideToUtf8(ctBuf);
-    }
-
-    constexpr size_t MAX_BODY = 8 * 1024 * 1024;
-    DWORD avail = 0;
-    while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0 && res.body.size() < MAX_BODY) {
-        size_t chunk = std::min<size_t>(avail, MAX_BODY - res.body.size());
-        size_t prev = res.body.size();
-        res.body.resize(prev + chunk);
-        DWORD readBytes = 0;
-        if (!WinHttpReadData(hRequest, res.body.data() + prev, static_cast<DWORD>(chunk), &readBytes)) {
-            res.body.resize(prev);
-            break;
-        }
-        res.body.resize(prev + readBytes);
-    }
-
-    res.ok = (res.statusCode >= 200 && res.statusCode < 400);
+    res.ok = (res.statusCode >= 200 && res.statusCode < 300);
     if (!res.ok) res.error = "HTTP status " + std::to_string(res.statusCode);
 
-    WinHttpCloseHandle(hRequest);
-    WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
     return res;
 }

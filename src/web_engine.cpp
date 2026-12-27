@@ -30,10 +30,12 @@ pre { display: block; padding: 4px; border: 1px solid #8890a8; white-space: pre-
 ul, ol { display: block; margin: 4px 0 4px 16px; padding-left: 12px; }
 li { display: list-item; margin: 2px 0; }
 hr { display: block; border-top: 1px solid #666688; margin: 6px 0; height: 1px; }
-table { display: table; border-collapse: collapse; margin: 4px 0; }
+table { display: table; border-collapse: collapse; margin: 4px 0; max-width: 100%; width: auto !important; }
 tr { display: table-row; }
-td, th { display: table-cell; padding: 2px 4px; border: 1px solid #aab0c4; }
+td, th { display: table-cell; padding: 2px 4px; border: 1px solid #aab0c4; max-width: 100%; }
 th { font-weight: bold; background-color: #e4e8f4; }
+img { display: none; }
+input, select, button, textarea { display: inline-block; border: 1px solid #666688; padding: 1px 3px; background-color: #f8f8fc; }
 blockquote { display: block; margin: 4px 8px; padding-left: 6px; border-left: 2px solid #6678aa; }
 )CSS";
 
@@ -654,9 +656,12 @@ bool WebEngine::poll() {
         reqUrl = fetchRequestedUrl_;
     }
 
-    if (!resp.ok && resp.body.empty()) {
-        loadHtml(reqUrl, builtinErrorHtml(reqUrl, resp.error), false);
-        statusText_ = "Error: " + resp.error;
+    if (resp.body.empty()) {
+        std::string err = resp.error.empty()
+            ? ("Empty response (HTTP " + std::to_string(resp.statusCode) + ")")
+            : resp.error;
+        loadHtml(reqUrl, builtinErrorHtml(reqUrl, err), false);
+        statusText_ = "Error: " + err;
         return true;
     }
 

@@ -676,12 +676,7 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
 
     if (ev.type == SDL_MOUSEMOTION && ev.motion.windowID == mainId) {
         int mx = 0, my = 0;
-        bool inside = windowToMacCoords(ev.motion.x, ev.motion.y, mx, my);
-        bool overMac = inside && !io.WantCaptureMouse;
-        if (overMac != hostCursorHidden_) {
-            SDL_ShowCursor(overMac ? SDL_DISABLE : SDL_ENABLE);
-            hostCursorHidden_ = overMac;
-        }
+        windowToMacCoords(ev.motion.x, ev.motion.y, mx, my);
         if (!io.WantCaptureMouse) {
             bool down = (ev.motion.state & SDL_BUTTON_LMASK) != 0;
             desktop_.onMouseMove(mx, my, down);
@@ -1162,11 +1157,26 @@ void ClassicMacApp::renderImGui(int winW, int winH) {
     renderFileModal();
     renderAlertModal();
 
+    // Hide host OS cursor whenever hovering the Mac screen (prevents ImGui/Win32 white arrow overlay!)
+    ImGuiIO& io = ImGui::GetIO();
+    int curWx = 0, curWy = 0;
+    SDL_GetMouseState(&curWx, &curWy);
+    bool overMainWin = (window_ && SDL_GetMouseFocus() == window_);
+    bool insideMac = (curWx >= dispX_ && curWx < dispX_ + dispW_ &&
+                      curWy >= dispY_ && curWy < dispY_ + dispH_);
+    bool hideHostCursor = overMainWin && insideMac && !io.WantCaptureMouse;
+    if (hideHostCursor) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+    }
+    if (hideHostCursor != hostCursorHidden_) {
+        SDL_ShowCursor(hideHostCursor ? SDL_DISABLE : SDL_ENABLE);
+        hostCursorHidden_ = hideHostCursor;
+    }
+
     ImGui::Render();
     ImGui_ImplOpenGL2_RenderDrawData(ImGui::GetDrawData());
 
     // Multi-viewport support: dragging any tool window outside creates a real separate native OS window!
-    ImGuiIO& io = ImGui::GetIO();
     if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
         SDL_Window* backupWin = SDL_GL_GetCurrentWindow();
         SDL_GLContext backupCtx = SDL_GL_GetCurrentContext();
