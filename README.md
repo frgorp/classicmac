@@ -8,17 +8,17 @@ Just build and run `./classicmac` (Linux) or `classicmac.exe` (Windows x64) to b
 
 ## Screenshots
 
-| Mac OS 7.5.5 Startup | Mac OS 7.5.5 Desktop (Color QuickDraw) |
+| Mac OS 7.5.5 Startup | Mac OS 7.5.5 Hi-Res Desktop (`1024×684` Daily Driver) |
 | :---: | :---: |
-| ![Mac OS 7.5.5 Boot](docs/screenshots/boot_os755.png) | ![Mac OS 7.5.5 Desktop](docs/screenshots/desktop_os755.png) |
+| ![Mac OS 7.5.5 Boot](docs/screenshots/boot_os755.png) | ![Mac OS 7.5.5 Hi-Res Desktop](docs/screenshots/desktop_hires_1024x684.png) |
 
-| Classic 1-bit Monochrome Mode | MacWeb Browser (`litehtml` + `QuickJS`, Native 68000) |
+| Classic `512×342` Color Mode | Classic `512×342` 1-bit Monochrome Mode |
 | :---: | :---: |
-| ![Monochrome Desktop](docs/screenshots/desktop_mono.png) | ![MacWeb 68k Browser](docs/screenshots/browser_68k.png) |
+| ![Mac OS 7.5.5 Desktop](docs/screenshots/desktop_os755.png) | ![Monochrome Desktop](docs/screenshots/desktop_mono.png) |
 
-| QuickDraw Showcase (Native 68000 Code) | Bounce Demo (Native 68000 Code) |
+| MacWeb Browser (`litehtml` + `QuickJS`, Native 68000) | QuickDraw Showcase (Native 68000 Code) |
 | :---: | :---: |
-| ![QuickDraw 68k](docs/screenshots/quickdraw_68k.png) | ![Bounce 68k](docs/screenshots/bounce_68k.png) |
+| ![MacWeb 68k Browser](docs/screenshots/browser_68k.png) | ![QuickDraw 68k](docs/screenshots/quickdraw_68k.png) |
 
 ---
 
@@ -55,6 +55,10 @@ ClassicMac gets around the Apple ROM licensing restriction by using **clean-room
   - Real-time 44.1 kHz PCM audio synthesis via SDL2 Audio (with WASAPI/DirectSound/WinMM on Windows, ALSA/PulseAudio/PipeWire on Linux) playing the warm Classic Macintosh startup chord chime and `SysBeep`, with live mute & volume controls.
   - Responsive SDL2 mouse/wheel/keyboard input (full arrow, Page Up/Down, Home/End, Delete, and international text input support) plus **drag-and-drop** loading for `.bin`, `.dsk`, `.img`, `.rsrc`, and `.frag` files.
 - **External Classic Mac File Loader**: Open or drag-and-drop `.bin` (MacBinary I/II/III), `.dsk`/`.img`/`.hfv`/`.image` (HFS, MFS, Disk Copy 4.2), and `.rsrc` (raw Macintosh Resource Forks) via `Emulator → Open Mac App or Disk Image...`.
+- **High-Resolution Daily-Driver Mode (`1024×684`) with Automatic `512×342` Fallback (`Ctrl+H`)**:
+  - Boots into a crisp, spacious **`1024×684`** Mac OS 7.5.5 desktop (exact 2× Classic aspect ratio) for comfortable daily driving in `MacWeb`, `SimpleText`, `Finder`, and `Stickies` — toggleable live via `View → High-Resolution Mode (1024x684)` (`Ctrl+H`), the Control Strip `HiRes`/`512px` pill, Control Panels, or `--hires` / `--classic-res`.
+  - **Hidden `'HRES'` Application Capability Header**: 68000 apps can opt into `1024×684` mode by embedding a 16-byte big-endian `'HRES'` header (`magic='HRES', version=1, flags, prefW, prefH, minW, minH`) either as a Macintosh `'HRES'` resource (ID `0`/`128`, ignored by real Mac OS) or inside `CODE 1`, and reading live screen dimensions from `qd.screenBits.bounds` or `Gestalt('hres')`.
+  - **Automatic Legacy Fallback**: `MacWeb (68k)` embeds `'HRES'` and runs natively at `1024×684`; vintage or non-`'HRES'` 68000 apps (`Bounce`, `QuickDraw`, Macintosh Repository `.bin` apps) **automatically fall back to Classic `512×342`** and seamlessly restore `1024×684` when they exit.
 - **Color QuickDraw & 1-Bit Monochrome Toggle (`Ctrl+M`)**: Switch live between Color Macintosh (Mac II / 7.5.5) and classic 1-bit Macintosh Plus monochrome.
 - **Hardware-Accelerated OpenGL Display & Extensible Shader Pipeline (`Ctrl+G`)**:
   - Self-contained OpenGL 2.0+ textured-quad renderer (`SDL2` + `SDL_GL_GetProcAddress`, zero GLEW/GLAD dependencies) with dynamic aspect-preserving scaling.
@@ -106,6 +110,7 @@ build-win64\classicmac.exe
 CLI options:
 - `--fast-boot` — skip the startup animation
 - `--color` / `--mono` — start in Color QuickDraw (default) or 1-bit Monochrome mode
+- `--hires` / `--classic-res` — start in `1024×684` High-Resolution Daily-Driver mode (default) or classic `512×342` mode
 - `--crt` — enable the Classic CRT OpenGL shader preset
 - `--shader <file.frag>` — load a custom GLSL fragment shader modifier at startup
 - `--scale 1|2|3` — initial display scale (default `2` = `1024×684`)

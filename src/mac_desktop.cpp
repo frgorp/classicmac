@@ -729,14 +729,16 @@ void MacDesktop::reset(bool fastBoot) {
     windows_.clear();
     nextWinId_ = 1;
 
-    // Desktop icons
+    // Desktop icons (positioned cleanly along right edge for active resolution!)
+    int sw = qd_.screenWidth();
+    int sh = qd_.screenHeight();
     desktopIcons_.clear();
-    desktopIcons_.push_back({"Macintosh HD", 456, 34, 0, -1, false});
-    desktopIcons_.push_back({"Trash", 456, 282, 1, -1, false});
+    desktopIcons_.push_back({"Macintosh HD", sw - 56, 34, 0, -1, false});
+    desktopIcons_.push_back({"Trash", sw - 56, sh - 60, 1, -1, false});
 
     // Re-attach any mounted volumes as desktop icons
     for (size_t i = 0; i < mountedVolumes_.size(); ++i) {
-        desktopIcons_.push_back({mountedVolumes_[i].name, 456, 98 + static_cast<int>(i) * 62, 2, static_cast<int>(i), false});
+        desktopIcons_.push_back({mountedVolumes_[i].name, sw - 56, 98 + static_cast<int>(i) * 62, 2, static_cast<int>(i), false});
     }
 
     // Virtual Macintosh HD contents (Mac OS 7.5.5)
@@ -800,8 +802,60 @@ void MacDesktop::reset(bool fastBoot) {
     controlStripExpanded_ = true;
 
     // Open Macintosh HD window right away so user sees all launchable apps immediately!
-    openOrFocusWindow(DeskWinKind::FinderHD, "Macintosh HD", {48, 22, 280, 422});
+    openOrFocusWindow(DeskWinKind::FinderHD, "Macintosh HD", defaultRectForKind(DeskWinKind::FinderHD));
 
+    render();
+}
+
+MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
+    bool hi = qd_.hiResMode();
+    switch (kind) {
+        case DeskWinKind::WebBrowser:
+            return hi ? MacRect{44, 24, 646, 946} : MacRect{42, 18, 316, 486};
+        case DeskWinKind::TeachText:
+            return hi ? MacRect{56, 60, 560, 740} : MacRect{54, 72, 290, 434};
+        case DeskWinKind::FinderHD:
+            return hi ? MacRect{52, 24, 380, 540} : MacRect{48, 22, 280, 422};
+        case DeskWinKind::FinderVolume:
+            return hi ? MacRect{76, 60, 420, 580} : MacRect{68, 48, 296, 430};
+        case DeskWinKind::ControlPanel:
+            return hi ? MacRect{80, 120, 266, 430} : MacRect{72, 114, 248, 396};
+        default:
+            return {64, 64, 280, 420};
+    }
+}
+
+void MacDesktop::repositionDesktopIconsForScreen() {
+    int sw = qd_.screenWidth();
+    int sh = qd_.screenHeight();
+    int volRow = 0;
+    for (auto& ic : desktopIcons_) {
+        if (ic.iconKind == 0) { ic.x = sw - 56; ic.y = 34; }
+        else if (ic.iconKind == 1) { ic.x = sw - 56; ic.y = sh - 60; }
+        else { ic.x = sw - 56; ic.y = 98 + (volRow++) * 62; }
+    }
+}
+
+void MacDesktop::setHiResMode(bool hiRes) {
+    if (qd_.hiResMode() == hiRes) return;
+    qd_.setHiResMode(hiRes);
+    repositionDesktopIconsForScreen();
+    int sw = qd_.screenWidth();
+    int sh = qd_.screenHeight();
+    for (auto& w : windows_) {
+        if (w.kind == DeskWinKind::WebBrowser || w.kind == DeskWinKind::TeachText) {
+            w.rect = defaultRectForKind(w.kind);
+            w.zoomed = false;
+        } else {
+            int ww = std::min(w.rect.width(), sw - 40);
+            int wh = std::min(w.rect.height(), sh - 56);
+            int nx = std::clamp<int>(w.rect.left, 8, std::max(8, sw - ww - 16));
+            int ny = std::clamp<int>(w.rect.top, 42, std::max(42, sh - wh - 24));
+            w.rect = {static_cast<int16_t>(ny), static_cast<int16_t>(nx),
+                      static_cast<int16_t>(ny + wh), static_cast<int16_t>(nx + ww)};
+        }
+    }
+    showToast(hiRes ? "Switched to High-Resolution Mode (1024x684)." : "Switched to Classic Resolution (512x342).");
     render();
 }
 
@@ -889,16 +943,21 @@ void MacDesktop::forceQuitApp() {
 std::string MacDesktop::statusText() const {
     if (bootPhase_ < 2) return "Starting Mac OS 7.5.5...";
     if (tb_.isAppRunning()) {
-        char buf[128];
-        std::snprintf(buf, sizeof(buf), "Mac OS 7.5.5 | Running 68k App: %s | PC=$%06X | Insns=%llu",
-                      tb_.currentAppName().c_str(), cpu_.pc,
+        char buf[192];
+        const char* resTag = tb_.isResolutionFallbackActive()
+            ? "512x342 Fallback (No HRES)"
+            : (qd_.hiResMode() ? "1024x684 Hi-Res (HRES)" : "512x342 Classic");
+        std::snprintf(buf, sizeof(buf), "Mac OS 7.5.5 | 68k App: %s [%s] | PC=$%06X | Insns=%llu",
+                      tb_.currentAppName().c_str(), resTag, cpu_.pc,
                       static_cast<unsigned long long>(cpu_.totalInstructions));
         return buf;
     }
     if (toastTimer_ > 0 && !toastMsg_.empty()) return toastMsg_;
-    return qd_.colorMode()
-        ? "Mac OS 7.5.5 Finder (Color QuickDraw HLE) | 4 MB RAM | ROM-Free 68000"
-        : "Mac OS 7.5.5 Finder (1-bit Monochrome HLE) | 4 MB RAM | ROM-Free 68000";
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "Mac OS 7.5.5 Finder (%dx%d %s) | 4 MB RAM | ROM-Free 68000",
+                  qd_.screenWidth(), qd_.screenHeight(),
+                  qd_.colorMode() ? "Color QD" : "Mono");
+    return buf;
 }
 
 CursorType MacDesktop::activeCursor() const {
@@ -1014,12 +1073,14 @@ void MacDesktop::render() {
     }
 
     // 1. Desktop background pattern
+    int16_t scrW = static_cast<int16_t>(qd_.screenWidth());
+    int16_t scrH = static_cast<int16_t>(qd_.screenHeight());
     if (qd_.colorMode()) {
         RGBColor fg, bg;
         desktopPatternColors(deskPatternIdx_, fg, bg);
-        qd_.fillPatternColor({20, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, QuickDraw::pattern(deskPatternIdx_), fg, bg);
+        qd_.fillPatternColor({20, 0, scrH, scrW}, QuickDraw::pattern(deskPatternIdx_), fg, bg);
     } else {
-        qd_.fillRect({20, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, QuickDraw::pattern(deskPatternIdx_));
+        qd_.fillRect({20, 0, scrH, scrW}, QuickDraw::pattern(deskPatternIdx_));
     }
 
     // 2. Desktop icons
@@ -1046,18 +1107,24 @@ void MacDesktop::render() {
 }
 
 void MacDesktop::renderBootScreen() {
+    int sw = qd_.screenWidth();
+    int sh = qd_.screenHeight();
+    int16_t scrW = static_cast<int16_t>(sw);
+    int16_t scrH = static_cast<int16_t>(sh);
     if (qd_.colorMode()) {
-        qd_.fillPatternColor({0, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, QuickDraw::PAT_GRAY, {74, 108, 168}, {132, 162, 206});
+        qd_.fillPatternColor({0, 0, scrH, scrW}, QuickDraw::PAT_GRAY, {74, 108, 168}, {132, 162, 206});
     } else {
-        qd_.fillRect({0, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, QuickDraw::PAT_GRAY);
+        qd_.fillRect({0, 0, scrH, scrW}, QuickDraw::PAT_GRAY);
     }
     if (bootPhase_ == 0) {
         // Classic Happy Mac centered on startup screen!
-        if (qd_.colorMode()) qd_.drawColorIcon32(colorArtHappyMac(), (SCREEN_WIDTH - 32) / 2, (SCREEN_HEIGHT - 32) / 2);
-        else qd_.drawIcon32(iconHappyMac().img, iconHappyMac().mask, (SCREEN_WIDTH - 32) / 2, (SCREEN_HEIGHT - 32) / 2);
+        if (qd_.colorMode()) qd_.drawColorIcon32(colorArtHappyMac(), (sw - 32) / 2, (sh - 32) / 2);
+        else qd_.drawIcon32(iconHappyMac().img, iconHappyMac().mask, (sw - 32) / 2, (sh - 32) / 2);
     } else {
-        // Iconic Mac OS 7.5.5 "Welcome to Macintosh." Splash Screen with Mac OS logo & progress bar!
-        MacRect box = {74, 76, 250, 436};
+        // Iconic Mac OS 7.5.5 "Welcome to Macintosh." Splash Screen centered for any resolution!
+        int16_t bx = static_cast<int16_t>((sw - 360) / 2);
+        int16_t by = static_cast<int16_t>((sh - 176) / 2);
+        MacRect box = {by, bx, static_cast<int16_t>(by + 176), static_cast<int16_t>(bx + 360)};
         qd_.fillRect({static_cast<int16_t>(box.top + 2), box.right, static_cast<int16_t>(box.bottom + 2), static_cast<int16_t>(box.right + 2)}, QuickDraw::PAT_BLACK);
         qd_.fillRect({box.bottom, static_cast<int16_t>(box.left + 2), static_cast<int16_t>(box.bottom + 2), static_cast<int16_t>(box.right + 2)}, QuickDraw::PAT_BLACK);
         qd_.fillRect(box, QuickDraw::PAT_WHITE);
@@ -1102,7 +1169,7 @@ void MacDesktop::renderBootScreen() {
         int numExt = std::min(4, 1 + bootTimer_ / 9);
         for (int e = 0; e < numExt; ++e) {
             int ex = 14 + e * 38;
-            int ey = SCREEN_HEIGHT - 40;
+            int ey = sh - 40;
             if (e == 0) qd_.drawColorIcon32(colorArt68kChip(), ex, ey);
             else if (e == 1) qd_.drawColorIcon32(colorArtPaintApp(), ex, ey);
             else if (e == 2) qd_.drawColorIcon32(colorArtAppDiamond(), ex, ey);
@@ -1125,10 +1192,11 @@ std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
 }
 
 void MacDesktop::renderMenuBar() {
+    int sw = qd_.screenWidth();
     qd_.penNormal();
-    qd_.fillRect({0, 0, 19, SCREEN_WIDTH}, QuickDraw::PAT_WHITE);
+    qd_.fillRect({0, 0, 19, static_cast<int16_t>(sw)}, QuickDraw::PAT_WHITE);
     qd_.moveTo(0, 19);
-    qd_.lineTo(SCREEN_WIDTH - 1, 19);
+    qd_.lineTo(static_cast<int16_t>(sw - 1), 19);
 
     auto menus = getMenus();
     qd_.state().txFont = FONT_CHICAGO;
@@ -1142,7 +1210,6 @@ void MacDesktop::renderMenuBar() {
             qd_.drawCenteredString(mr, m.title);
             qd_.state().txMode = srcOr;
         } else if (i == 0 && qd_.colorMode()) {
-            // Iconic 6-stripe Rainbow Apple menu logo!
             qd_.drawRainbowApple(m.x + 8, 4);
         } else {
             qd_.state().txMode = srcOr;
@@ -1150,7 +1217,6 @@ void MacDesktop::renderMenuBar() {
         }
     }
 
-    // Classic Mac OS 7.5.5 right-side Menu Bar: Clock + Balloon Help '?' + Application Switcher!
     std::time_t now = std::time(nullptr);
     std::tm* lt = std::localtime(&now);
     if (lt) {
@@ -1160,21 +1226,19 @@ void MacDesktop::renderMenuBar() {
         std::snprintf(tbuf, sizeof(tbuf), "%d:%02d %s", hr, lt->tm_min, lt->tm_hour >= 12 ? "PM" : "AM");
         int tw = BitmapFonts::stringWidth(FONT_CHICAGO, tbuf);
         qd_.state().txMode = srcOr;
-        qd_.drawStringAt(static_cast<int16_t>(SCREEN_WIDTH - tw - 48), 13, tbuf);
+        qd_.drawStringAt(static_cast<int16_t>(sw - tw - 48), 13, tbuf);
     }
 
-    // Balloon Help '?' bubble icon (System 7.5 signature!)
-    MacRect helpBox = {3, static_cast<int16_t>(SCREEN_WIDTH - 42), 16, static_cast<int16_t>(SCREEN_WIDTH - 28)};
+    MacRect helpBox = {3, static_cast<int16_t>(sw - 42), 16, static_cast<int16_t>(sw - 28)};
     qd_.frameRoundRect(helpBox, 6, 6);
     qd_.state().txFont = FONT_GENEVA;
-    qd_.drawStringAt(static_cast<int16_t>(SCREEN_WIDTH - 38), 12, "?");
+    qd_.drawStringAt(static_cast<int16_t>(sw - 38), 12, "?");
 
-    // Application Switcher mini-Finder Mac icon (top right!)
-    MacRect appIcon = {3, static_cast<int16_t>(SCREEN_WIDTH - 23), 16, static_cast<int16_t>(SCREEN_WIDTH - 10)};
+    MacRect appIcon = {3, static_cast<int16_t>(sw - 23), 16, static_cast<int16_t>(sw - 10)};
     if (qd_.colorMode()) qd_.fillRectRGB(appIcon, {218, 224, 240});
     qd_.frameRect(appIcon);
-    if (qd_.colorMode()) qd_.fillRectRGB({5, static_cast<int16_t>(SCREEN_WIDTH - 21), 11, static_cast<int16_t>(SCREEN_WIDTH - 12)}, {102, 168, 228});
-    qd_.frameRect({5, static_cast<int16_t>(SCREEN_WIDTH - 21), 11, static_cast<int16_t>(SCREEN_WIDTH - 12)});
+    if (qd_.colorMode()) qd_.fillRectRGB({5, static_cast<int16_t>(sw - 21), 11, static_cast<int16_t>(sw - 12)}, {102, 168, 228});
+    qd_.frameRect({5, static_cast<int16_t>(sw - 21), 11, static_cast<int16_t>(sw - 12)});
     qd_.state().txFont = FONT_CHICAGO;
 }
 
@@ -1299,8 +1363,8 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
     MacRect clip = {
         static_cast<int16_t>(std::max<int>(20, w.rect.top + 1)),
         static_cast<int16_t>(std::max<int>(0, w.rect.left + 1)),
-        static_cast<int16_t>(std::min<int>(SCREEN_HEIGHT, w.rect.bottom - botInset)),
-        static_cast<int16_t>(std::min<int>(SCREEN_WIDTH, w.rect.right - rightInset))
+        static_cast<int16_t>(std::min<int>(qd_.screenHeight(), w.rect.bottom - botInset)),
+        static_cast<int16_t>(std::min<int>(qd_.screenWidth(), w.rect.right - rightInset))
     };
     qd_.setClipRect(clip);
     qd_.setOrigin(w.rect.left, w.rect.top);
@@ -1819,8 +1883,8 @@ void MacDesktop::renderControlStrip() {
     qd_.penNormal();
 
     int stripH = 22;
-    int top = SCREEN_HEIGHT - stripH - 4;
-    int stripW = controlStripExpanded_ ? 262 : 24;
+    int top = qd_.screenHeight() - stripH - 4;
+    int stripW = controlStripExpanded_ ? 310 : 24;
     MacRect r = {static_cast<int16_t>(top), 0, static_cast<int16_t>(top + stripH), static_cast<int16_t>(stripW)};
 
     // Drop shadow
@@ -1833,17 +1897,19 @@ void MacDesktop::renderControlStrip() {
 
     qd_.state().txFont = FONT_GENEVA;
     if (controlStripExpanded_) {
-        const char* labels[5] = {
+        const char* labels[6] = {
             qd_.colorMode() ? "Color" : "Mono",
             "Desk",
             "Sticky",
             "Web",
-            "7.5.5"
+            "7.5.5",
+            qd_.hiResMode() ? "HiRes" : "512px"
         };
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 6; ++i) {
             MacRect cell = {static_cast<int16_t>(top + 3), static_cast<int16_t>(4 + i * 48),
                             static_cast<int16_t>(top + stripH - 3), static_cast<int16_t>(48 + i * 48)};
-            if (qd_.colorMode()) qd_.fillRectRGB(cell, (i == 0 && qd_.colorMode()) ? RGBColor{188, 212, 246} : RGBColor{240, 242, 248});
+            bool lit = (i == 0 && qd_.colorMode()) || (i == 5 && qd_.hiResMode());
+            if (qd_.colorMode()) qd_.fillRectRGB(cell, lit ? RGBColor{188, 212, 246} : RGBColor{240, 242, 248});
             else qd_.fillRect(cell, QuickDraw::PAT_WHITE);
             qd_.frameRect(cell);
             qd_.drawCenteredString(cell, labels[i]);
@@ -1885,14 +1951,17 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
     }
 
     qd_.moveTo(10, 88); qd_.lineTo(270, 88);
-    qd_.drawCheckbox(14, 96, "Color Macintosh (Mac II)", qd_.colorMode());
+    qd_.drawCheckbox(14, 94, "Color Macintosh (Mac II)", qd_.colorMode());
+    qd_.drawCheckbox(14, 112, "High-Resolution Mode (1024x684)", qd_.hiResMode());
 
     qd_.state().txFont = FONT_GENEVA;
-    qd_.drawStringAt(14, 126, "CPU: Motorola 68000 (24-bit addressing)");
-    qd_.drawStringAt(14, 140, "ROM: Clean-Room HLE Toolbox (No Apple ROM)");
-    qd_.drawStringAt(14, 154, qd_.colorMode()
-        ? "Display: 512 x 342 Color QuickDraw (Mac II)"
-        : "Display: 512 x 342 1-bit QuickDraw (Mac Plus)");
+    qd_.drawStringAt(14, 138, "CPU: Motorola 68000 (24-bit addressing)");
+    qd_.drawStringAt(14, 151, "ROM: Clean-Room HLE Toolbox (No Apple ROM)");
+    char dispInfo[96];
+    std::snprintf(dispInfo, sizeof(dispInfo), "Display: %d x %d %s",
+                  qd_.screenWidth(), qd_.screenHeight(),
+                  qd_.colorMode() ? "Color QuickDraw" : "1-bit Mono");
+    qd_.drawStringAt(14, 164, dispInfo);
 }
 
 void MacDesktop::renderAboutMac(const DeskWindow& w) {
@@ -1933,20 +2002,20 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
         if (itemIdx == 0) openOrFocusWindow(DeskWinKind::AboutMac, "About This Macintosh", {78, 100, 246, 412});
         else if (itemIdx == 2) {
             webUrlInput_ = tb_.webEngine().currentUrl();
-            openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", {42, 18, 316, 486});
+            openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", defaultRectForKind(DeskWinKind::WebBrowser));
         }
         else if (itemIdx == 3) openOrFocusWindow(DeskWinKind::Calculator, "Calculator", {66, 330, 240, 456});
         else if (itemIdx == 4) openOrFocusWindow(DeskWinKind::NotePad, "Note Pad", {84, 150, 266, 356});
         else if (itemIdx == 5) openOrFocusWindow(DeskWinKind::Puzzle, "Puzzle", {74, 184, 240, 332});
         else if (itemIdx == 6) openOrFocusWindow(DeskWinKind::Stickies, "Stickies", {96, 270, 244, 466});
-        else if (itemIdx == 7) openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - " + textDocTitle_, {54, 72, 290, 434});
-        else if (itemIdx == 9) openOrFocusWindow(DeskWinKind::ControlPanel, "Control Panels", {72, 114, 240, 396});
+        else if (itemIdx == 7) openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - " + textDocTitle_, defaultRectForKind(DeskWinKind::TeachText));
+        else if (itemIdx == 9) openOrFocusWindow(DeskWinKind::ControlPanel, "Control Panels", defaultRectForKind(DeskWinKind::ControlPanel));
     } else if (menuIdx == 1) { // File Menu
         if (itemIdx == 0) {
             textDocTitle_ = "Untitled";
             textDoc_.clear();
             textCursor_ = 0;
-            openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - Untitled", {54, 72, 290, 434});
+            openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - Untitled", defaultRectForKind(DeskWinKind::TeachText));
         } else if (itemIdx == 1) {
             if (auto* tw = topWindow()) {
                 if (tw->kind == DeskWinKind::FinderHD && tw->selectedItem >= 0 && tw->selectedItem < static_cast<int>(hdItems_.size())) {
@@ -1980,8 +2049,7 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
         }
     } else if (menuIdx == 5) { // Special Menu
         if (itemIdx == 0) {
-            desktopIcons_[0].x = 456; desktopIcons_[0].y = 34;
-            desktopIcons_[1].x = 456; desktopIcons_[1].y = 282;
+            repositionDesktopIconsForScreen();
             showToast("Desktop cleaned up.");
         } else if (itemIdx == 1) {
             showToast("The Trash is empty.");
@@ -1995,18 +2063,18 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
 void MacDesktop::launchHDItem(const HDItem& item) {
     if (item.actionId == "web_os") {
         webUrlInput_ = tb_.webEngine().currentUrl();
-        openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", {42, 18, 316, 486});
+        openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", defaultRectForKind(DeskWinKind::WebBrowser));
     } else if (item.actionId == "macpaint") {
         openOrFocusWindow(DeskWinKind::MacPaint, "MacPaint", {52, 66, 266, 412});
     } else if (item.actionId == "teachtext") {
-        openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - " + textDocTitle_, {54, 72, 290, 434});
+        openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - " + textDocTitle_, defaultRectForKind(DeskWinKind::TeachText));
     } else if (item.actionId == "readme") {
         textDocTitle_ = "Read Me 7.5.5";
-        openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - Read Me 7.5.5", {54, 72, 290, 434});
+        openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - Read Me 7.5.5", defaultRectForKind(DeskWinKind::TeachText));
     } else if (item.actionId == "stickies") {
         openOrFocusWindow(DeskWinKind::Stickies, "Stickies", {96, 270, 244, 466});
     } else if (item.actionId == "controlpanel") {
-        openOrFocusWindow(DeskWinKind::ControlPanel, "Control Panels", {72, 114, 240, 396});
+        openOrFocusWindow(DeskWinKind::ControlPanel, "Control Panels", defaultRectForKind(DeskWinKind::ControlPanel));
     } else if (item.actionId.rfind("68k:", 0) == 0) {
         launchBuiltin68kApp(item.actionId.substr(4));
     }
@@ -2030,7 +2098,7 @@ void MacDesktop::launchVolumeFile(const MacFileRecord& f) {
                         std::min<size_t>(f.dataFork.size(), 8192));
         std::replace(textDoc_.begin(), textDoc_.end(), '\r', '\n');
         textCursor_ = 0;
-        openOrFocusWindow(DeskWinKind::TeachText, "TeachText - " + f.name, {54, 72, 290, 434});
+        openOrFocusWindow(DeskWinKind::TeachText, "TeachText - " + f.name, defaultRectForKind(DeskWinKind::TeachText));
         return;
     }
     showToast("Cannot open " + f.name + " (no CODE or text data)");
@@ -2054,13 +2122,14 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
 
     // 1. Check Menu Bar click
     if (y < 20) {
-        if (x >= static_cast<int>(SCREEN_WIDTH) - 44 && x < static_cast<int>(SCREEN_WIDTH) - 26) {
+        int sw = qd_.screenWidth();
+        if (x >= sw - 44 && x < sw - 26) {
             openMenu_ = -1;
             showToast("Mac OS 7.5.5 Balloon Help: Double-click title bars for WindowShade!");
             render();
             return;
         }
-        if (x >= static_cast<int>(SCREEN_WIDTH) - 25) {
+        if (x >= sw - 25) {
             openMenu_ = -1;
             openOrFocusWindow(DeskWinKind::AboutMac, "About This Macintosh", {78, 100, 246, 412});
             render();
@@ -2137,7 +2206,7 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             } else if (fw->hasZoom && zoomBox.contains(x, y)) {
                 if (!fw->zoomed) {
                     fw->savedRect = fw->rect;
-                    fw->rect = {42, 8, static_cast<int16_t>(SCREEN_HEIGHT - 32), static_cast<int16_t>(SCREEN_WIDTH - 64)};
+                    fw->rect = {42, 8, static_cast<int16_t>(qd_.screenHeight() - 32), static_cast<int16_t>(qd_.screenWidth() - 64)};
                     fw->zoomed = true;
                     fw->shaded = false;
                 } else {
@@ -2276,8 +2345,8 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
         if (auto* w = findWindowById(dragWinId_)) {
             int ww = w->rect.width();
             int wh = w->rect.height();
-            int nx = std::clamp(x - dragOffX_, -ww + 60, static_cast<int>(SCREEN_WIDTH) - 40);
-            int ny = std::clamp(y - dragOffY_, 39, static_cast<int>(SCREEN_HEIGHT) - 24);
+            int nx = std::clamp(x - dragOffX_, -ww + 60, qd_.screenWidth() - 40);
+            int ny = std::clamp(y - dragOffY_, 39, qd_.screenHeight() - 24);
             w->rect = {static_cast<int16_t>(ny), static_cast<int16_t>(nx),
                        static_cast<int16_t>(ny + wh), static_cast<int16_t>(nx + ww)};
         }
@@ -2285,8 +2354,8 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
     }
 
     if (dragIconIdx_ >= 0 && buttonDown && dragIconIdx_ < static_cast<int>(desktopIcons_.size())) {
-        desktopIcons_[dragIconIdx_].x = std::clamp(x - dragOffX_, 8, static_cast<int>(SCREEN_WIDTH) - 40);
-        desktopIcons_[dragIconIdx_].y = std::clamp(y - dragOffY_, 26, static_cast<int>(SCREEN_HEIGHT) - 48);
+        desktopIcons_[dragIconIdx_].x = std::clamp(x - dragOffX_, 8, qd_.screenWidth() - 40);
+        desktopIcons_[dragIconIdx_].y = std::clamp(y - dragOffY_, 26, qd_.screenHeight() - 48);
         return;
     }
 
@@ -2887,8 +2956,8 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly) {
 
 bool MacDesktop::handleControlStripClick(int x, int y) {
     int stripH = 22;
-    int top = SCREEN_HEIGHT - stripH - 4;
-    int stripW = controlStripExpanded_ ? 262 : 24;
+    int top = qd_.screenHeight() - stripH - 4;
+    int stripW = controlStripExpanded_ ? 310 : 24;
     if (x < 0 || x >= stripW || y < top || y >= top + stripH) return false;
 
     // Right collapse/expand tab
@@ -2909,9 +2978,11 @@ bool MacDesktop::handleControlStripClick(int x, int y) {
         openOrFocusWindow(DeskWinKind::Stickies, "Stickies", {96, 270, 244, 466});
     } else if (idx == 3) {
         webUrlInput_ = tb_.webEngine().currentUrl();
-        openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", {42, 18, 316, 486});
+        openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", defaultRectForKind(DeskWinKind::WebBrowser));
     } else if (idx == 4) {
         openOrFocusWindow(DeskWinKind::AboutMac, "About This Macintosh", {78, 100, 246, 412});
+    } else if (idx == 5) {
+        setHiResMode(!qd_.hiResMode());
     }
     return true;
 }
@@ -2926,9 +2997,14 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
             return;
         }
     }
-    // Color Macintosh (Mac II) toggle checkbox at (14, 96)
-    if (lx >= 14 && lx <= 240 && ly >= 92 && ly <= 114) {
+    // Color Macintosh (Mac II) toggle checkbox at (14, 94)
+    if (lx >= 14 && lx <= 240 && ly >= 90 && ly <= 108) {
         qd_.setColorMode(!qd_.colorMode());
+        return;
+    }
+    // High-Resolution Mode (1024x684) toggle checkbox at (14, 112)
+    if (lx >= 14 && lx <= 260 && ly >= 110 && ly <= 128) {
+        setHiResMode(!qd_.hiResMode());
         return;
     }
 }

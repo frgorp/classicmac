@@ -89,9 +89,14 @@ public:
     void reset();
     void clearScreen(bool black = false);
 
-    // Color Macintosh (Mac II / Color QuickDraw) mode toggle
+    // Color Macintosh (Mac II / Color QuickDraw) & Hi-Res (1024x684) mode toggles
     void setColorMode(bool enabled) { colorMode_ = enabled; }
     bool colorMode() const { return colorMode_; }
+    void setHiResMode(bool hiRes);
+    void syncResolution();
+    bool hiResMode() const { return mem_.isHiRes(); }
+    int screenWidth() const { return static_cast<int>(mem_.screenWidth()); }
+    int screenHeight() const { return static_cast<int>(mem_.screenHeight()); }
     const uint8_t* colorFramebuffer() const { return colorFB_.data(); }
 
     // Classic Macintosh 16-color palette (System 7 / Mac II)
@@ -112,7 +117,9 @@ public:
     GrafState& state() { return st_; }
     const GrafState& state() const { return st_; }
     void setClipRect(const MacRect& r) { st_.clipRect = r; }
-    void resetClip() { st_.clipRect = {0, 0, SCREEN_HEIGHT, SCREEN_WIDTH}; }
+    void resetClip() {
+        st_.clipRect = {0, 0, static_cast<int16_t>(mem_.screenHeight()), static_cast<int16_t>(mem_.screenWidth())};
+    }
     void setOrigin(int16_t x, int16_t y) { st_.origin = {y, x}; }
     void setForeColor(RGBColor c) { st_.foreColor = c; }
     void setBackColor(RGBColor c) { st_.backColor = c; }

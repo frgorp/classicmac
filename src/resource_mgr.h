@@ -53,4 +53,27 @@ private:
     std::vector<ResourceEntry> entries_;
 };
 
+// Hidden ClassicMac High-Resolution Capability Header ('HRES', 16 bytes big-endian).
+// Can be embedded either as a Macintosh Resource Fork 'HRES' resource (ID 0 or 128)
+// OR as a hidden 16-byte magic signature inside CODE 1. Vintage Classic Mac OS ignores it;
+// ClassicMac uses it to enable 1024x684 Hi-Res mode for aware apps and automatically fall
+// back to Classic 512x342 for legacy apps without this header!
+struct HiResHeader {
+    static constexpr uint32_t MAGIC = 0x48524553u; // 'HRES'
+    static constexpr uint16_t FLAG_SUPPORTS_HIRES = 0x0001;
+    static constexpr uint16_t FLAG_PREFERS_HIRES  = 0x0002;
+    static constexpr uint16_t FLAG_SCALABLE       = 0x0004;
+
+    uint16_t version = 1;
+    uint16_t flags = FLAG_SUPPORTS_HIRES | FLAG_SCALABLE;
+    uint16_t preferredWidth  = 1024;
+    uint16_t preferredHeight = 684;
+    uint16_t minWidth  = 512;
+    uint16_t minHeight = 342;
+
+    std::vector<uint8_t> serialize() const;
+    static bool parse(const uint8_t* data, size_t len, HiResHeader& out);
+    static bool detectInResourceFork(const ResourceFork& rsrc, HiResHeader& out);
+};
+
 } // namespace mac

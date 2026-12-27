@@ -1,4 +1,5 @@
 #include "m68k_asm.h"
+#include "memory.h"
 #include <cstring>
 
 namespace mac {
@@ -53,7 +54,7 @@ void M68kAsm::bge(const std::string& target) { emitBranch16(0x6C00, target); }
 void M68kAsm::ble(const std::string& target) { emitBranch16(0x6F00, target); }
 void M68kAsm::dbra(int dreg, const std::string& target) { emitBranch16(0x51C8 | (dreg & 7), target); }
 
-ResourceFork M68kAsm::buildMacApp(uint32_t globalsBelowA5) {
+ResourceFork M68kAsm::buildMacApp(uint32_t globalsBelowA5, bool includeHiResHeader) {
     // Resolve all PC-relative branches & data references
     for (const auto& f : fixups_) {
         auto it = labels_.find(f.target);
@@ -93,6 +94,16 @@ ResourceFork M68kAsm::buildMacApp(uint32_t globalsBelowA5) {
     ResourceFork rf;
     rf.addResource(fourCC("CODE"), 0, code0, "JumpTable");
     rf.addResource(fourCC("CODE"), 1, code1, "Main");
+    if (includeHiResHeader) {
+        HiResHeader hres;
+        hres.version = 1;
+        hres.flags = HiResHeader::FLAG_SUPPORTS_HIRES | HiResHeader::FLAG_SCALABLE;
+        hres.preferredWidth = HIRES_SCREEN_WIDTH;
+        hres.preferredHeight = HIRES_SCREEN_HEIGHT;
+        hres.minWidth = SCREEN_WIDTH;
+        hres.minHeight = SCREEN_HEIGHT;
+        rf.addResource(fourCC("HRES"), 0, hres.serialize(), "HiResCap");
+    }
     return rf;
 }
 
@@ -107,7 +118,7 @@ ResourceFork M68kAsm::buildMacApp(uint32_t globalsBelowA5) {
 
 static void emitStandardMacInit(M68kAsm& a, const std::string& titleLabel,
                                 int16_t top, int16_t left, int16_t bottom, int16_t right,
-                                int16_t procID = 0) {
+                                int16_t procID = 0, bool fillScreen = false) {
     // InitGraf(&qd.thePort) where qd.thePort is at -4(A5)
     a.pea_a5(-4);
     a.trap(0xA86E); // _InitGraf
@@ -145,13 +156,27 @@ static void emitStandardMacInit(M68kAsm& a, const std::string& titleLabel,
     a.trap(0xA935); // _InsertMenu
     a.trap(0xA937); // _DrawMenuBar
 
-    // SetRect(&tmpRect, left, top, right, bottom)
-    a.pea_a5(-256);
-    a.moveW_imm_to_sp(left);
-    a.moveW_imm_to_sp(top);
-    a.moveW_imm_to_sp(right);
-    a.moveW_imm_to_sp(bottom);
-    a.trap(0xA8A7); // _SetRect
+    // SetRect(&tmpRect, left, top, right, bottom) — or auto-fit qd.screenBits.bounds for Hi-Res apps!
+    if (fillScreen) {
+        // qd.screenBits.bounds is at -120(A5): +0 top, +2 left, +4 bottom (-116), +6 right (-114)
+        a.moveW_a5_d(-114, 0); // D0 = screenW (512 or 1024)
+        a.addW_imm_d(-20, 0);  // D0 = right (492 or 1004)
+        a.moveW_a5_d(-116, 1); // D1 = screenH (342 or 684)
+        a.addW_imm_d(-14, 1);  // D1 = bottom (328 or 670)
+        a.pea_a5(-256);
+        a.moveW_imm_to_sp(left);
+        a.moveW_imm_to_sp(top);
+        a.moveW_d_to_sp(0);
+        a.moveW_d_to_sp(1);
+        a.trap(0xA8A7); // _SetRect
+    } else {
+        a.pea_a5(-256);
+        a.moveW_imm_to_sp(left);
+        a.moveW_imm_to_sp(top);
+        a.moveW_imm_to_sp(right);
+        a.moveW_imm_to_sp(bottom);
+        a.trap(0xA8A7); // _SetRect
+    }
 
     // NewWindow(nil, &tmpRect, title, true, 0, -1, true, 0)
     a.clrL_to_sp();              // return WindowPtr
@@ -570,7 +595,7 @@ ResourceFork Builtin68kApps::buildMoireDemo() {
 
     a.label("str_title"); a.emitPString("Moire Art (68000 Native)");
     emitStandardMenuData(a);
-    return a.buildMacApp();
+    return a.buildMacApp(1024, /*includeHiResHeader=*/true);
 }
 
 ResourceFork Builtin68kApps::buildHelloMacDemo() {
@@ -643,14 +668,30 @@ ResourceFork Builtin68kApps::buildHelloMacDemo() {
     a.label("str_btn");    a.emitPString("Click Me!");
     a.label("str_clicks"); a.emitPString("Total Clicks: ");
     emitStandardMenuData(a);
-    return a.buildMacApp();
+    return a.buildMacApp(1024, /*includeHiResHeader=*/true);
 }
 
 ResourceFork Builtin68kApps::buildWebBrowserApp() {
     M68kAsm a;
     // MacWeb (68000 Native): Genuine 68000 machine-code Mac browser invoking HLE Web Extension traps!
-    // Window content area: 472 x 284 at (top=44, left=20, bottom=328, right=492)
-    emitStandardMacInit(a, "str_title", 44, 20, 328, 492, 4);
+    // Embeds the hidden 'HRES' resource header and dynamically adapts to 512x342 OR 1024x684 via qd.screenBits.bounds!
+    emitStandardMacInit(a, "str_title", 44, 20, 328, 492, 4, /*fillScreen=*/true);
+
+    // Compute dynamic content dimensions from qd.screenBits.bounds (-114(A5)=W, -116(A5)=H):
+    //   -360(A5) = winW (screenW - 40: 472 or 984)
+    //   -362(A5) = winH (screenH - 58: 284 or 626)
+    //   -364(A5) = vpBottom (winH - 18: 266 or 608)
+    //   -366(A5) = urlRight (winW - 4: 468 or 980)
+    //   -368(A5) = vpRight  (winW - 1: 471 or 983)
+    //   -370(A5) = stTop    (winH - 17: 267 or 609)
+    //   -372(A5) = stTextY  (winH - 6:  278 or 620)
+    a.moveW_a5_d(-114, 0); a.addW_imm_d(-40, 0); a.moveW_d_a5(0, -360); // winW
+    a.moveW_a5_d(-116, 1); a.addW_imm_d(-58, 1); a.moveW_d_a5(1, -362); // winH
+    a.moveW_d_d(1, 2);     a.addW_imm_d(-18, 2); a.moveW_d_a5(2, -364); // vpBottom
+    a.moveW_d_d(0, 2);     a.addW_imm_d(-4,  2); a.moveW_d_a5(2, -366); // urlRight
+    a.moveW_d_d(0, 2);     a.addW_imm_d(-1,  2); a.moveW_d_a5(2, -368); // vpRight
+    a.moveW_d_d(1, 2);     a.addW_imm_d(-17, 2); a.moveW_d_a5(2, -370); // stTop
+    a.moveW_d_d(1, 2);     a.addW_imm_d(-6,  2); a.moveW_d_a5(2, -372); // stTextY
 
     // Navigate to about:home initially
     a.pea_pc("str_home_url");
@@ -661,14 +702,14 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.moveL_d_a5(0, -298);
 
     a.label("redraw");
-    // Draw toolbar background (0, 0, 472, 42)
+    // Draw toolbar background (0, 0, winW, 42)
     a.pea_a5(-256);
     a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0);
-    a.moveW_imm_to_sp(472); a.moveW_imm_to_sp(42);
+    a.moveW_a5_to_sp(-360); a.moveW_imm_to_sp(42);
     a.trap(0xA8A7); // _SetRect
     a.pea_a5(-256); a.trap(0xA8A3); // _EraseRect
 
-    // Toolbar buttons (y=3..20): Back(4..44), Home(48..92), MacRepo(96..162), JSTest(166..222), JS(226..268), Up(392..428), Dn(432..468)
+    // Toolbar buttons (y=3..20)
     struct Btn { int16_t l, r; const char* lbl; };
     const Btn btns[7] = {
         {  4,  44, "str_b_back"},
@@ -693,10 +734,10 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
         a.trap(0xA884); // _DrawString
     }
 
-    // URL Box (4, 23, 468, 39)
+    // URL Box (4, 23, urlRight, 39)
     a.pea_a5(-256);
     a.moveW_imm_to_sp(4); a.moveW_imm_to_sp(23);
-    a.moveW_imm_to_sp(468); a.moveW_imm_to_sp(39);
+    a.moveW_a5_to_sp(-366); a.moveW_imm_to_sp(39);
     a.trap(0xA8A7);
     a.pea_a5(-256); a.trap(0xA8A1); // _FrameRect
     a.pea_a5(-340);
@@ -706,27 +747,27 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
 
     // Divider line
     a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(42); a.trap(0xA893);
-    a.moveW_imm_to_sp(472); a.moveW_imm_to_sp(42); a.trap(0xA891);
+    a.moveW_a5_to_sp(-360); a.moveW_imm_to_sp(42); a.trap(0xA891);
 
-    // Render litehtml + QuickJS page + interactive Mac scrollbar into viewport rect (2, 43, 471, 266)
+    // Render litehtml + QuickJS page + interactive Mac scrollbar into viewport rect (2, 43, vpRight, vpBottom)
     a.pea_a5(-256);
     a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(43);
-    a.moveW_imm_to_sp(471); a.moveW_imm_to_sp(266);
+    a.moveW_a5_to_sp(-368); a.moveW_a5_to_sp(-364);
     a.trap(0xA8A7);
     a.pea_a5(-256);
     a.trap(0xA8F1); // _WebRender(&viewport)
 
-    // Status bar at bottom (0, 267, 472, 284)
+    // Status bar at bottom (0, stTop, winW, winH)
     a.pea_a5(-256);
-    a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(267);
-    a.moveW_imm_to_sp(472); a.moveW_imm_to_sp(284);
+    a.moveW_imm_to_sp(0); a.moveW_a5_to_sp(-370);
+    a.moveW_a5_to_sp(-360); a.moveW_a5_to_sp(-362);
     a.trap(0xA8A7);
     a.pea_a5(-256); a.trap(0xA8A3);
-    a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(267); a.trap(0xA893);
-    a.moveW_imm_to_sp(472); a.moveW_imm_to_sp(267); a.trap(0xA891);
+    a.moveW_imm_to_sp(0); a.moveW_a5_to_sp(-370); a.trap(0xA893);
+    a.moveW_a5_to_sp(-360); a.moveW_a5_to_sp(-370); a.trap(0xA891);
     a.pea_a5(-340);
     a.trap(0xA8F6); // _WebGetStatus(&strBuf)
-    a.moveW_imm_to_sp(6); a.moveW_imm_to_sp(278); a.trap(0xA893);
+    a.moveW_imm_to_sp(6); a.moveW_a5_to_sp(-372); a.trap(0xA893);
     a.pea_a5(-340); a.trap(0xA884);
 
     // Main 68000 Event Loop
@@ -791,10 +832,10 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.bra("key_down");
 
     a.label("check_viewport_click");
-    // Forward click into litehtml viewport + built-in scrollbar!
+    // Forward click into litehtml viewport + built-in scrollbar (2, 43, vpRight, vpBottom)!
     a.pea_a5(-256);
     a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(43);
-    a.moveW_imm_to_sp(471); a.moveW_imm_to_sp(266);
+    a.moveW_a5_to_sp(-368); a.moveW_a5_to_sp(-364);
     a.trap(0xA8A7);
     a.moveL_a5_to_sp(-230);
     a.pea_a5(-256);
@@ -840,7 +881,7 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.label("str_b_up");     a.emitPString("Up");
     a.label("str_b_dn");     a.emitPString("Dn");
     emitStandardMenuData(a);
-    return a.buildMacApp();
+    return a.buildMacApp(1024, /*includeHiResHeader=*/true);
 }
 
 } // namespace mac

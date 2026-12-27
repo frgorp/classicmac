@@ -213,4 +213,69 @@ std::vector<const ResourceEntry*> ResourceFork::listType(uint32_t type) const {
     return res;
 }
 
+std::vector<uint8_t> HiResHeader::serialize() const {
+    std::vector<uint8_t> out;
+    out.reserve(16);
+    auto put16 = [&](uint16_t v) {
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+        out.push_back(static_cast<uint8_t>(v & 0xFF));
+    };
+    put16(static_cast<uint16_t>((MAGIC >> 16) & 0xFFFF));
+    put16(static_cast<uint16_t>(MAGIC & 0xFFFF));
+    put16(version);
+    put16(flags);
+    put16(preferredWidth);
+    put16(preferredHeight);
+    put16(minWidth);
+    put16(minHeight);
+    return out;
+}
+
+bool HiResHeader::parse(const uint8_t* data, size_t len, HiResHeader& out) {
+    if (!data || len < 16) return false;
+    auto rd16 = [&](size_t o) -> uint16_t {
+        return static_cast<uint16_t>((static_cast<uint16_t>(data[o]) << 8) | data[o + 1]);
+    };
+    uint32_t magic = (static_cast<uint32_t>(rd16(0)) << 16) | rd16(2);
+    if (magic != MAGIC) return false;
+    uint16_t ver = rd16(4);
+    if (ver < 1 || ver > 4) return false;
+    uint16_t pw = rd16(8);
+    uint16_t ph = rd16(10);
+    if (pw < 512 || pw > 2048 || ph < 342 || ph > 2048) return false;
+
+    out.version = ver;
+    out.flags = rd16(6);
+    out.preferredWidth = pw;
+    out.preferredHeight = ph;
+    out.minWidth = rd16(12);
+    out.minHeight = rd16(14);
+    return true;
+}
+
+bool HiResHeader::detectInResourceFork(const ResourceFork& rsrc, HiResHeader& out) {
+    // 1. Check explicit 'HRES' Macintosh resource (ID 0, ID 128, or any ID)
+    const ResourceEntry* res = rsrc.find(fourCC("HRES"), 0);
+    if (!res) res = rsrc.find(fourCC("HRES"), 128);
+    if (!res) {
+        auto all = rsrc.listType(fourCC("HRES"));
+        if (!all.empty()) res = all.front();
+    }
+    if (res && parse(res->data.data(), res->data.size(), out)) {
+        return true;
+    }
+
+    // 2. Fallback: scan CODE 1 for an embedded hidden 16-byte 'HRES' magic header block!
+    const ResourceEntry* code1 = rsrc.find(fourCC("CODE"), 1);
+    if (code1 && code1->data.size() >= 16) {
+        const auto& d = code1->data;
+        for (size_t i = 0; i + 16 <= d.size(); i += 2) {
+            if (d[i] == 'H' && d[i + 1] == 'R' && d[i + 2] == 'E' && d[i + 3] == 'S') {
+                if (parse(d.data() + i, d.size() - i, out)) return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace mac

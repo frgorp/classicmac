@@ -63,10 +63,10 @@ void Memory::initLowMemory() {
     write32(lm::ROMBase, ROM_BASE);
     write32(lm::RAMBase, 0x00000000);
     write16(lm::ROM85, 0x7FFF); // Indicates 128K+ ROM / modern Toolbox
-    write32(lm::ScrnBase, SCREEN_BASE);
+    write32(lm::ScrnBase, screenBase_);
     write16(lm::ScrHRes, 72);
     write16(lm::ScrVRes, 72);
-    write16(lm::ScreenRow, SCREEN_ROW_BYTES);
+    write16(lm::ScreenRow, static_cast<uint16_t>(screenRowBytes_));
     write32(lm::CurrentA5, A5_DEFAULT);
     write32(lm::CurStackBase, STACK_TOP);
     write16(lm::MBarHeight, 20);
@@ -82,6 +82,15 @@ void Memory::initLowMemory() {
     // Mac epoch is Jan 1, 1904 (2082844800 seconds before Unix epoch 1970)
     uint32_t macTime = static_cast<uint32_t>(std::time(nullptr)) + 2082844800u;
     write32(lm::Time, macTime);
+}
+
+void Memory::setScreenMode(bool hiRes) {
+    screenWidth_    = hiRes ? HIRES_SCREEN_WIDTH  : SCREEN_WIDTH;
+    screenHeight_   = hiRes ? HIRES_SCREEN_HEIGHT : SCREEN_HEIGHT;
+    screenRowBytes_ = screenWidth_ / 8;
+    screenBase_     = hiRes ? HIRES_SCREEN_BASE   : SCREEN_BASE;
+    write32(lm::ScrnBase, screenBase_);
+    write16(lm::ScreenRow, static_cast<uint16_t>(screenRowBytes_));
 }
 
 uint8_t Memory::read8(uint32_t addr) const {

@@ -91,7 +91,8 @@ public:
     void extL(int dreg) { emit16(0x48C0 | (dreg & 7)); }
 
     // Package assembled 68000 machine code into a genuine Macintosh ResourceFork (CODE 0 + CODE 1)
-    ResourceFork buildMacApp(uint32_t globalsBelowA5 = 1024);
+    // Optionally embeds the hidden ClassicMac 'HRES' capability resource so the app utilizes 1024x684 mode!
+    ResourceFork buildMacApp(uint32_t globalsBelowA5 = 1024, bool includeHiResHeader = false);
 
 private:
     struct Fixup {

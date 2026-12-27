@@ -139,9 +139,12 @@ void getPhosphorColors(PhosphorMode m, uint8_t& wr, uint8_t& wg, uint8_t& wb,
     }
 }
 
-void buildRGB512x342(const Memory& mem, const QuickDraw& qd, PhosphorMode phosphor,
-                     const MacCursor* cursor, MacPoint cursorPos, std::vector<uint8_t>& outRGB) {
-    outRGB.resize(SCREEN_WIDTH * SCREEN_HEIGHT * 3);
+void buildRGBFramebuffer(const Memory& mem, const QuickDraw& qd, PhosphorMode phosphor,
+                         const MacCursor* cursor, MacPoint cursorPos, std::vector<uint8_t>& outRGB) {
+    int sw = static_cast<int>(mem.screenWidth());
+    int sh = static_cast<int>(mem.screenHeight());
+    int rowBytes = static_cast<int>(mem.screenRowBytes());
+    outRGB.resize(static_cast<size_t>(sw) * sh * 3);
     if (qd.colorMode()) {
         const uint8_t* cfb = qd.colorFramebuffer();
         if (cfb) {
@@ -151,10 +154,10 @@ void buildRGB512x342(const Memory& mem, const QuickDraw& qd, PhosphorMode phosph
         uint8_t wr, wg, wb, br, bg, bb;
         getPhosphorColors(phosphor, wr, wg, wb, br, bg, bb);
         const uint8_t* fb = mem.framebuffer();
-        for (int y = 0; y < static_cast<int>(SCREEN_HEIGHT); ++y) {
-            for (int x = 0; x < static_cast<int>(SCREEN_WIDTH); ++x) {
-                bool black = (fb[y * SCREEN_ROW_BYTES + (x >> 3)] & (0x80u >> (x & 7))) != 0;
-                size_t dst = static_cast<size_t>((y * SCREEN_WIDTH + x) * 3);
+        for (int y = 0; y < sh; ++y) {
+            for (int x = 0; x < sw; ++x) {
+                bool black = (fb[y * rowBytes + (x >> 3)] & (0x80u >> (x & 7))) != 0;
+                size_t dst = static_cast<size_t>((y * sw + x) * 3);
                 outRGB[dst + 0] = black ? br : wr;
                 outRGB[dst + 1] = black ? bg : wg;
                 outRGB[dst + 2] = black ? bb : wb;
@@ -167,17 +170,17 @@ void buildRGB512x342(const Memory& mem, const QuickDraw& qd, PhosphorMode phosph
         int baseY = cursorPos.v - cursor->hotV;
         for (int r = 0; r < 16; ++r) {
             int gy = baseY + r;
-            if (gy < 0 || gy >= static_cast<int>(SCREEN_HEIGHT)) continue;
+            if (gy < 0 || gy >= sh) continue;
             uint16_t dRow = cursor->data[r];
             uint16_t mRow = cursor->mask[r];
             for (int c = 0; c < 16; ++c) {
                 int gx = baseX + c;
-                if (gx < 0 || gx >= static_cast<int>(SCREEN_WIDTH)) continue;
+                if (gx < 0 || gx >= sw) continue;
                 uint16_t bit = static_cast<uint16_t>(0x8000u >> c);
                 bool d = (dRow & bit) != 0;
                 bool m = (mRow & bit) != 0;
                 if (!m && !d) continue;
-                size_t dst = static_cast<size_t>((gy * SCREEN_WIDTH + gx) * 3);
+                size_t dst = static_cast<size_t>((gy * sw + gx) * 3);
                 if (d) {
                     outRGB[dst + 0] = 0; outRGB[dst + 1] = 0; outRGB[dst + 2] = 0;
                 } else {
@@ -194,11 +197,13 @@ bool saveFramebufferPPM(const Memory& mem, const QuickDraw& qd, const std::strin
                         int scale, PhosphorMode phosphor, bool scanlines,
                         const MacCursor* cursor, MacPoint cursorPos) {
     scale = std::clamp(scale, 1, 4);
+    int sw = static_cast<int>(mem.screenWidth());
+    int sh = static_cast<int>(mem.screenHeight());
     std::vector<uint8_t> src;
-    buildRGB512x342(mem, qd, phosphor, cursor, cursorPos, src);
+    buildRGBFramebuffer(mem, qd, phosphor, cursor, cursorPos, src);
 
-    int outW = static_cast<int>(SCREEN_WIDTH) * scale;
-    int outH = static_cast<int>(SCREEN_HEIGHT) * scale;
+    int outW = sw * scale;
+    int outH = sh * scale;
     std::vector<uint8_t> out(static_cast<size_t>(outW * outH * 3));
 
     for (int y = 0; y < outH; ++y) {
@@ -206,7 +211,7 @@ bool saveFramebufferPPM(const Memory& mem, const QuickDraw& qd, const std::strin
         bool dim = scanlines && scale >= 2 && ((y % scale) == scale - 1);
         for (int x = 0; x < outW; ++x) {
             int sx = x / scale;
-            size_t si = static_cast<size_t>((sy * SCREEN_WIDTH + sx) * 3);
+            size_t si = static_cast<size_t>((sy * sw + sx) * 3);
             size_t di = static_cast<size_t>((y * outW + x) * 3);
             uint8_t r = src[si + 0], g = src[si + 1], b = src[si + 2];
             if (dim) {
@@ -238,6 +243,7 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     desktop_.onBeep = [this]() { audio_.playBeep(); };
     audio_.setMuted(opts_.muteAudio);
     qd_.setColorMode(opts_.colorMode);
+    qd_.setHiResMode(opts_.hiResMode);
     if (opts_.crtPreset) shaders_.applyClassicCRTPreset();
     if (opts_.scanlines) shaders_.setEnabled("scanlines", true);
     if (!opts_.customShaderFile.empty()) {
@@ -283,7 +289,9 @@ bool ClassicMacApp::initGL() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, SCREEN_WIDTH, SCREEN_HEIGHT, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+    texW_ = static_cast<int>(mem_.screenWidth());
+    texH_ = static_cast<int>(mem_.screenHeight());
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, texW_, texH_, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
 
     glslReady_ = gGL.load();
     ensureShaderProgram();
@@ -361,13 +369,21 @@ void ClassicMacApp::ensureShaderProgram() {
 void ClassicMacApp::uploadFramebufferTexture() {
     const MacCursor& cur = QuickDraw::standardCursor(desktop_.activeCursor());
     const MacCursor* curPtr = desktop_.isBooting() ? nullptr : &cur;
-    buildRGB512x342(mem_, qd_, phosphor_, curPtr, desktop_.cursorPos(), srcRGB_);
+    buildRGBFramebuffer(mem_, qd_, phosphor_, curPtr, desktop_.cursorPos(), srcRGB_);
 
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
     glBindTexture(GL_TEXTURE_2D, texId_);
     GLint filt = smoothFilter_ ? GL_LINEAR : GL_NEAREST;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, GL_RGB, GL_UNSIGNED_BYTE, srcRGB_.data());
+    if (sw != texW_ || sh != texH_) {
+        texW_ = sw;
+        texH_ = sh;
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, texW_, texH_, 0, GL_RGB, GL_UNSIGNED_BYTE, srcRGB_.data());
+    } else {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, texW_, texH_, GL_RGB, GL_UNSIGNED_BYTE, srcRGB_.data());
+    }
 }
 
 void ClassicMacApp::computeDisplayRect(int winW, int winH) {
@@ -448,7 +464,7 @@ void ClassicMacApp::renderMacDisplayGL(int winW, int winH, int fbW, int fbH) {
         GLint locInt = gGL.GetUniformLocation(shaderProg_, "uModIntensity");
 
         if (locTex >= 0) gGL.Uniform1i(locTex, 0);
-        if (locSrc >= 0) gGL.Uniform2f(locSrc, static_cast<float>(SCREEN_WIDTH), static_cast<float>(SCREEN_HEIGHT));
+        if (locSrc >= 0) gGL.Uniform2f(locSrc, static_cast<float>(mem_.screenWidth()), static_cast<float>(mem_.screenHeight()));
         if (locOut >= 0) gGL.Uniform2f(locOut, static_cast<float>(dispW_), static_cast<float>(dispH_));
         if (locTim >= 0) {
             double nowSec = static_cast<double>(SDL_GetTicks64()) * 0.001;
@@ -481,11 +497,13 @@ void ClassicMacApp::renderMacDisplayGL(int winW, int winH, int fbW, int fbH) {
 }
 
 bool ClassicMacApp::windowToMacCoords(int wx, int wy, int& mx, int& my) const {
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
     bool inside = (wx >= dispX_ && wx < dispX_ + dispW_ && wy >= dispY_ && wy < dispY_ + dispH_);
-    mx = static_cast<int>(std::floor((static_cast<double>(wx - dispX_) * SCREEN_WIDTH) / std::max(1, dispW_)));
-    my = static_cast<int>(std::floor((static_cast<double>(wy - dispY_) * SCREEN_HEIGHT) / std::max(1, dispH_)));
-    mx = std::clamp(mx, 0, static_cast<int>(SCREEN_WIDTH) - 1);
-    my = std::clamp(my, 0, static_cast<int>(SCREEN_HEIGHT) - 1);
+    mx = static_cast<int>(std::floor((static_cast<double>(wx - dispX_) * sw) / std::max(1, dispW_)));
+    my = static_cast<int>(std::floor((static_cast<double>(wy - dispY_) * sh) / std::max(1, dispH_)));
+    mx = std::clamp(mx, 0, sw - 1);
+    my = std::clamp(my, 0, sh - 1);
     return inside;
 }
 
@@ -612,6 +630,10 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
                 if (sym == SDLK_m) {
                     desktop_.setColorMode(!desktop_.colorMode());
                     if (desktop_.isRunning68kApp()) tb_.drawAppChrome();
+                    return;
+                }
+                if (sym == SDLK_h) {
+                    if (!desktop_.isRunning68kApp()) desktop_.setHiResMode(!desktop_.hiResMode());
                     return;
                 }
                 if (sym == SDLK_g) { showShaderWin_ = !showShaderWin_; return; }
@@ -751,6 +773,10 @@ void ClassicMacApp::renderMainMenuBar() {
         if (ImGui::MenuItem("Color Mac OS 7.5.5 (Color QuickDraw)", "Ctrl+M", &color)) {
             desktop_.setColorMode(color);
             if (desktop_.isRunning68kApp()) tb_.drawAppChrome();
+        }
+        bool hiRes = desktop_.hiResMode();
+        if (ImGui::MenuItem("High-Resolution Mode (1024x684 Daily Driver)", "Ctrl+H", &hiRes, !desktop_.isRunning68kApp())) {
+            desktop_.setHiResMode(hiRes);
         }
         ImGui::Separator();
         ImGui::MenuItem("GPU Shader Modifiers...", "Ctrl+G", &showShaderWin_);
@@ -1014,7 +1040,7 @@ void ClassicMacApp::renderMemoryWindow() {
     ImGui::SameLine();
     if (ImGui::Button("A5")) jumpTo(cpu_.a[5]);
     ImGui::SameLine();
-    if (ImGui::Button("ScrnBase")) jumpTo(SCREEN_BASE);
+    if (ImGui::Button("ScrnBase")) jumpTo(mem_.screenBase());
     ImGui::SameLine();
     if (ImGui::Button("ROM")) jumpTo(ROM_BASE);
 

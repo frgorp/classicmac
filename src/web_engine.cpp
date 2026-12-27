@@ -492,8 +492,8 @@ public:
         media.type = litehtml::media_type_screen;
         media.width = clientRect.width();
         media.height = clientRect.height();
-        media.device_width = SCREEN_WIDTH;
-        media.device_height = SCREEN_HEIGHT;
+        media.device_width = qd_.screenWidth();
+        media.device_height = qd_.screenHeight();
         media.color = qd_.colorMode() ? 8 : 0;
         media.monochrome = qd_.colorMode() ? 0 : 1;
         media.resolution = 72;

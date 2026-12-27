@@ -545,5 +545,86 @@ TEST_F(EmulatorFixture, WebEngineDecodesAndRendersImages) {
     EXPECT_GT(countBlackPixels(mem), 100);
 }
 
+TEST(HiResHeaderTest, SerializeParseAndDetectInResourceOrCode) {
+    HiResHeader src;
+    src.version = 1;
+    src.flags = HiResHeader::FLAG_SUPPORTS_HIRES | HiResHeader::FLAG_SCALABLE;
+    src.preferredWidth = 1024;
+    src.preferredHeight = 684;
+    src.minWidth = 512;
+    src.minHeight = 342;
+
+    auto bytes = src.serialize();
+    ASSERT_EQ(bytes.size(), 16u);
+
+    HiResHeader parsed{};
+    ASSERT_TRUE(HiResHeader::parse(bytes.data(), bytes.size(), parsed));
+    EXPECT_EQ(parsed.version, 1);
+    EXPECT_EQ(parsed.preferredWidth, 1024);
+    EXPECT_EQ(parsed.preferredHeight, 684);
+
+    // 1. Detection via 'HRES' Macintosh Resource Fork entry
+    ResourceFork rfRes;
+    rfRes.addResource(fourCC("HRES"), 0, bytes, "HiResCap");
+    HiResHeader det1{};
+    EXPECT_TRUE(HiResHeader::detectInResourceFork(rfRes, det1));
+    EXPECT_EQ(det1.preferredWidth, 1024);
+
+    // 2. Detection via hidden 16-byte magic block embedded directly inside CODE 1
+    std::vector<uint8_t> fakeCode = {0x00, 0x00, 0x00, 0x01, 0x4E, 0x71, 0x4E, 0x71};
+    fakeCode.insert(fakeCode.end(), bytes.begin(), bytes.end());
+    fakeCode.push_back(0x4E); fakeCode.push_back(0x75);
+    ResourceFork rfCode;
+    rfCode.addResource(fourCC("CODE"), 1, fakeCode, "Main");
+    HiResHeader det2{};
+    EXPECT_TRUE(HiResHeader::detectInResourceFork(rfCode, det2));
+    EXPECT_EQ(det2.preferredHeight, 684);
+
+    // 3. Absence when neither 'HRES' resource nor magic block exists
+    ResourceFork rfPlain;
+    rfPlain.addResource(fourCC("CODE"), 1, {0x00, 0x00, 0x00, 0x01, 0x4E, 0x75}, "Main");
+    HiResHeader det3{};
+    EXPECT_FALSE(HiResHeader::detectInResourceFork(rfPlain, det3));
+}
+
+TEST_F(EmulatorFixture, HiResModeAndAutomaticClassicFallback) {
+    // Enable Daily-Driver 1024x684 Hi-Res Desktop Mode
+    desktop.setHiResMode(true);
+    EXPECT_TRUE(desktop.hiResMode());
+    EXPECT_EQ(mem.screenWidth(), HIRES_SCREEN_WIDTH);
+    EXPECT_EQ(mem.screenHeight(), HIRES_SCREEN_HEIGHT);
+    EXPECT_EQ(mem.screenBase(), HIRES_SCREEN_BASE);
+
+    // 1. Launching MacWeb (68k) — HAS hidden 'HRES' header -> stays in 1024x684 Hi-Res!
+    ASSERT_TRUE(desktop.launchBuiltin68kApp("browser"));
+    EXPECT_TRUE(tb.currentAppSupportsHiRes());
+    EXPECT_FALSE(tb.isResolutionFallbackActive());
+    EXPECT_EQ(mem.screenWidth(), HIRES_SCREEN_WIDTH);
+    EXPECT_EQ(mem.screenHeight(), HIRES_SCREEN_HEIGHT);
+    for (int f = 0; f < 5; ++f) desktop.tick();
+    desktop.onKeyDown('q', 12, false, false);
+    for (int f = 0; f < 6 && tb.isAppRunning(); ++f) desktop.tick();
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_EQ(mem.screenWidth(), HIRES_SCREEN_WIDTH);
+
+    // 2. Launching Bounce (68k) — NO 'HRES' header -> auto-falls back to Classic 512x342!
+    ASSERT_TRUE(desktop.launchBuiltin68kApp("bounce"));
+    EXPECT_FALSE(tb.currentAppSupportsHiRes());
+    EXPECT_TRUE(tb.isResolutionFallbackActive());
+    EXPECT_EQ(mem.screenWidth(), SCREEN_WIDTH);
+    EXPECT_EQ(mem.screenHeight(), SCREEN_HEIGHT);
+    EXPECT_EQ(mem.screenBase(), SCREEN_BASE);
+    for (int f = 0; f < 5; ++f) desktop.tick();
+
+    // 3. Exiting Bounce (68k) -> automatically restores 1024x684 Hi-Res Desktop!
+    desktop.onKeyDown('q', 12, false, false);
+    for (int f = 0; f < 6 && tb.isAppRunning(); ++f) desktop.tick();
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isResolutionFallbackActive());
+    EXPECT_TRUE(desktop.hiResMode());
+    EXPECT_EQ(mem.screenWidth(), HIRES_SCREEN_WIDTH);
+    EXPECT_EQ(mem.screenHeight(), HIRES_SCREEN_HEIGHT);
+}
+
 } // namespace
 } // namespace mac

@@ -11,6 +11,8 @@ static void printUsage(const char* prog) {
         "  --fast-boot                  Skip Mac OS 7.5.5 startup screen and open Desktop immediately\n"
         "  --color                      Start in Color Mac OS 7.5.5 mode (default)\n"
         "  --mono                       Start in 1-bit Monochrome Macintosh Plus mode\n"
+        "  --hires                      Start in High-Resolution 1024x684 mode (default)\n"
+        "  --classic-res                Start in Classic 512x342 Macintosh Plus resolution\n"
         "  --crt                        Enable Classic CRT GPU shader preset (Curvature+Scanlines+Bloom+Vignette)\n"
         "  --shader <file.frag>         Load a custom GLSL fragment shader modifier at startup\n"
         "  --scale <1|2|3>              Display scale factor (default: 2 -> 1024x684)\n"
@@ -39,6 +41,10 @@ int main(int argc, char** argv) {
             opts.colorMode = true;
         } else if (arg == "--mono") {
             opts.colorMode = false;
+        } else if (arg == "--hires") {
+            opts.hiResMode = true;
+        } else if (arg == "--classic-res" || arg == "--lowres") {
+            opts.hiResMode = false;
         } else if (arg == "--crt") {
             opts.crtPreset = true;
         } else if (arg == "--shader" && i + 1 < argc) {

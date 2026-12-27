@@ -95,6 +95,8 @@ public:
     bool isRunning68kApp() const { return tb_.isAppRunning(); }
     void setColorMode(bool enabled) { qd_.setColorMode(enabled); render(); }
     bool colorMode() const { return qd_.colorMode(); }
+    void setHiResMode(bool hiRes);
+    bool hiResMode() const { return qd_.hiResMode(); }
     std::string statusText() const;
     MacPoint cursorPos() const { return mousePos_; }
     CursorType activeCursor() const;
@@ -197,6 +199,8 @@ private:
 
     // Helpers
     DeskWindow* openOrFocusWindow(DeskWinKind kind, const std::string& title, MacRect rect, int volIdx = -1);
+    MacRect defaultRectForKind(DeskWinKind kind) const;
+    void repositionDesktopIconsForScreen();
     DeskWindow* findWindowById(int id);
     DeskWindow* topWindow();
     void bringToFront(int id);

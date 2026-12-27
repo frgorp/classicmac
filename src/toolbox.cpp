@@ -15,6 +15,9 @@ Toolbox::Toolbox(Memory& mem, M68kCPU& cpu, QuickDraw& qd)
 
 void Toolbox::reset() {
     appRunning_ = false;
+    appHasHiResHeader_ = false;
+    savedDesktopHiRes_ = false;
+    resolutionFallbackActive_ = false;
     appName_.clear();
     appResources_.clear();
     windows_.clear();
@@ -33,7 +36,11 @@ void Toolbox::reset() {
 }
 
 void Toolbox::stopApplication() {
+    bool restoreHiRes = resolutionFallbackActive_;
+    bool targetHiRes = savedDesktopHiRes_;
     appRunning_ = false;
+    appHasHiResHeader_ = false;
+    resolutionFallbackActive_ = false;
     cpu_.halted = true;
     windows_.clear();
     menus_.clear();
@@ -41,6 +48,9 @@ void Toolbox::stopApplication() {
     loadedSegments_.clear();
     events_.clear();
     appName_.clear();
+    if (restoreHiRes) {
+        qd_.setHiResMode(targetHiRes);
+    }
 }
 
 const char* Toolbox::trapName(uint16_t op) {
@@ -270,8 +280,8 @@ const char* Toolbox::trapName(uint16_t op) {
 void Toolbox::initGrafPortStruct(uint32_t portPtr, const MacRect& bounds, const MacRect& portRect) {
     mem_.zeroBytes(portPtr, 108);
     // portBits at +2: baseAddr(4), rowBytes(2), bounds(8)
-    mem_.write32(portPtr + 2, SCREEN_BASE);
-    mem_.write16(portPtr + 6, SCREEN_ROW_BYTES);
+    mem_.write32(portPtr + 2, mem_.screenBase());
+    mem_.write16(portPtr + 6, static_cast<uint16_t>(mem_.screenRowBytes()));
     mem_.writeRect(portPtr + 8, bounds);
     // portRect at +16
     mem_.writeRect(portPtr + 16, portRect);
@@ -312,8 +322,8 @@ void Toolbox::syncQuickDrawFromPort(uint32_t portPtr) {
     MacRect clip = {
         std::max<int16_t>(0, gPort.top),
         std::max<int16_t>(0, gPort.left),
-        std::min<int16_t>(SCREEN_HEIGHT, gPort.bottom),
-        std::min<int16_t>(SCREEN_WIDTH, gPort.right)
+        std::min<int16_t>(static_cast<int16_t>(mem_.screenHeight()), gPort.bottom),
+        std::min<int16_t>(static_cast<int16_t>(mem_.screenWidth()), gPort.right)
     };
     uint32_t clipRgnH = mem_.read32(portPtr + 28);
     if (clipRgnH) {
@@ -378,7 +388,7 @@ void Toolbox::setRegionRect(uint32_t rgnHandle, const MacRect& r) {
 
 MacRect Toolbox::regionToRect(uint32_t rgnHandle) const {
     uint32_t p = mem_.derefHandle(rgnHandle);
-    if (!p) return {0, 0, SCREEN_HEIGHT, SCREEN_WIDTH};
+    if (!p) return {0, 0, static_cast<int16_t>(mem_.screenHeight()), static_cast<int16_t>(mem_.screenWidth())};
     return mem_.readRect(p + 2);
 }
 
@@ -439,6 +449,21 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     }
 
     stopApplication();
+
+    // Inspect hidden 'HRES' capability header: keep Hi-Res (1024x684) if present,
+    // or automatically fall back to Classic 512x342 for legacy apps (restoring on exit)!
+    HiResHeader hres{};
+    bool hasHres = HiResHeader::detectInResourceFork(rsrc, hres) &&
+                   ((hres.flags & HiResHeader::FLAG_SUPPORTS_HIRES) != 0);
+    appHasHiResHeader_ = hasHres;
+    savedDesktopHiRes_ = qd_.hiResMode();
+    if (!hasHres && qd_.hiResMode()) {
+        resolutionFallbackActive_ = true;
+        qd_.setHiResMode(false);
+    } else {
+        resolutionFallbackActive_ = false;
+    }
+
     mem_.resetAppHeap();
     cpu_.reset();
     appResources_ = rsrc;
@@ -467,9 +492,12 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     jtSize_ = std::min<uint32_t>(jtSize, static_cast<uint32_t>(code0->data.size() - 16));
     mem_.writeBytes(jtAddr_, code0->data.data() + 16, jtSize_);
 
+    int16_t scrW = static_cast<int16_t>(mem_.screenWidth());
+    int16_t scrH = static_cast<int16_t>(mem_.screenHeight());
+
     // Create default screen GrafPort
     screenPort_ = mem_.newPtr(108, true);
-    initGrafPortStruct(screenPort_, {0, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, {0, 0, SCREEN_HEIGHT, SCREEN_WIDTH});
+    initGrafPortStruct(screenPort_, {0, 0, scrH, scrW}, {0, 0, scrH, scrW});
     currentPort_ = screenPort_;
 
     // Preload CODE 1 so first jump table entry is ready immediately (and LoadSeg still works for any other segment!)
@@ -499,9 +527,9 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     qd_.resetClip();
     qd_.setOrigin(0, 0);
     if (qd_.colorMode()) {
-        qd_.fillPatternColor({0, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, QuickDraw::PAT_GRAY, {74, 108, 168}, {132, 162, 206});
+        qd_.fillPatternColor({0, 0, scrH, scrW}, QuickDraw::PAT_GRAY, {74, 108, 168}, {132, 162, 206});
     } else {
-        qd_.fillRect({0, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, QuickDraw::PAT_GRAY);
+        qd_.fillRect({0, 0, scrH, scrW}, QuickDraw::PAT_GRAY);
     }
     drawAppMenuBar();
     qd_.drawDesktopCorners();
@@ -510,15 +538,16 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
 
 void Toolbox::drawAppMenuBar() {
     GrafState saved = qd_.state();
+    int16_t scrW = static_cast<int16_t>(mem_.screenWidth());
     qd_.resetClip();
     qd_.setOrigin(0, 0);
     qd_.penNormal();
     qd_.setForeColor({0, 0, 0});
     qd_.setBackColor({255, 255, 255});
 
-    qd_.fillRect({0, 0, 19, SCREEN_WIDTH}, QuickDraw::PAT_WHITE);
+    qd_.fillRect({0, 0, 19, scrW}, QuickDraw::PAT_WHITE);
     qd_.moveTo(0, 19);
-    qd_.lineTo(SCREEN_WIDTH - 1, 19);
+    qd_.lineTo(static_cast<int16_t>(scrW - 1), 19);
 
     qd_.state().txFont = FONT_CHICAGO;
     qd_.state().txMode = srcOr;
@@ -565,10 +594,12 @@ void Toolbox::redrawDesktopAndWindows() {
     GrafState saved = qd_.state();
     qd_.resetClip();
     qd_.setOrigin(0, 0);
+    int16_t scrW = static_cast<int16_t>(mem_.screenWidth());
+    int16_t scrH = static_cast<int16_t>(mem_.screenHeight());
     if (qd_.colorMode()) {
-        qd_.fillPatternColor({20, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, QuickDraw::PAT_GRAY, {74, 108, 168}, {132, 162, 206});
+        qd_.fillPatternColor({20, 0, scrH, scrW}, QuickDraw::PAT_GRAY, {74, 108, 168}, {132, 162, 206});
     } else {
-        qd_.fillRect({20, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, QuickDraw::PAT_GRAY);
+        qd_.fillRect({20, 0, scrH, scrW}, QuickDraw::PAT_GRAY);
     }
     HLEWindow* fw = frontWindow();
     for (auto& w : windows_) {
@@ -773,6 +804,7 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             else if (sel == fourCC("proc")) resp = 1; // 68000
             else if (sel == fourCC("qdrw")) resp = qd_.colorMode() ? 0x0100 : 0; // Color QuickDraw vs Original QD
             else if (sel == fourCC("lram")) resp = RAM_SIZE;
+            else if (sel == fourCC("hres")) resp = (mem_.screenWidth() << 16) | (mem_.screenHeight() & 0xFFFFu);
             cpu_.a[0] = resp;
             cpu_.d[0] = 0;
             return true;
@@ -793,9 +825,11 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             mem_.writeBytes(qdGlobalsPtr_ - 32, QuickDraw::PAT_LTGRAY.data(), 8);
             mem_.writeBytes(qdGlobalsPtr_ - 40, QuickDraw::PAT_DKGRAY.data(), 8);
             // screenBits at -122: baseAddr(4), rowBytes(2), bounds(8)
-            mem_.write32(qdGlobalsPtr_ - 122, SCREEN_BASE);
-            mem_.write16(qdGlobalsPtr_ - 118, SCREEN_ROW_BYTES);
-            mem_.writeRect(qdGlobalsPtr_ - 116, {0, 0, SCREEN_HEIGHT, SCREEN_WIDTH});
+            int16_t scrW = static_cast<int16_t>(mem_.screenWidth());
+            int16_t scrH = static_cast<int16_t>(mem_.screenHeight());
+            mem_.write32(qdGlobalsPtr_ - 122, mem_.screenBase());
+            mem_.write16(qdGlobalsPtr_ - 118, static_cast<uint16_t>(mem_.screenRowBytes()));
+            mem_.writeRect(qdGlobalsPtr_ - 116, {0, 0, scrH, scrW});
             // randSeed at -126
             mem_.write32(qdGlobalsPtr_ - 126, 1);
             currentPort_ = screenPort_;
@@ -805,7 +839,9 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
         case 0xA86F: // _OpenPort(port)
         case 0xA86D: { // _InitPort(port)
             uint32_t port = cpu_.pop32();
-            initGrafPortStruct(port, {0, 0, SCREEN_HEIGHT, SCREEN_WIDTH}, {0, 0, SCREEN_HEIGHT, SCREEN_WIDTH});
+            int16_t scrW = static_cast<int16_t>(mem_.screenWidth());
+            int16_t scrH = static_cast<int16_t>(mem_.screenHeight());
+            initGrafPortStruct(port, {0, 0, scrH, scrW}, {0, 0, scrH, scrW});
             currentPort_ = port;
             if (qdGlobalsPtr_) mem_.write32(qdGlobalsPtr_, currentPort_);
             syncQuickDrawFromPort(currentPort_);
@@ -1267,8 +1303,8 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             MacRect portBounds = {
                 static_cast<int16_t>(-content.top),
                 static_cast<int16_t>(-content.left),
-                static_cast<int16_t>(SCREEN_HEIGHT - content.top),
-                static_cast<int16_t>(SCREEN_WIDTH - content.left)
+                static_cast<int16_t>(static_cast<int>(mem_.screenHeight()) - content.top),
+                static_cast<int16_t>(static_cast<int>(mem_.screenWidth()) - content.left)
             };
             initGrafPortStruct(wPtr, portBounds, localPort);
 
@@ -1332,8 +1368,8 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             MacRect portBounds = {
                 static_cast<int16_t>(-content.top),
                 static_cast<int16_t>(-content.left),
-                static_cast<int16_t>(SCREEN_HEIGHT - content.top),
-                static_cast<int16_t>(SCREEN_WIDTH - content.left)
+                static_cast<int16_t>(static_cast<int>(mem_.screenHeight()) - content.top),
+                static_cast<int16_t>(static_cast<int>(mem_.screenWidth()) - content.left)
             };
             initGrafPortStruct(wPtr, portBounds, localPort);
 
@@ -1473,8 +1509,8 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
                 MacRect portBounds = {
                     static_cast<int16_t>(-w->contentRect.top),
                     static_cast<int16_t>(-w->contentRect.left),
-                    static_cast<int16_t>(SCREEN_HEIGHT - w->contentRect.top),
-                    static_cast<int16_t>(SCREEN_WIDTH - w->contentRect.left)
+                    static_cast<int16_t>(static_cast<int>(mem_.screenHeight()) - w->contentRect.top),
+                    static_cast<int16_t>(static_cast<int>(mem_.screenWidth()) - w->contentRect.left)
                 };
                 mem_.writeRect(wPtr + 8, portBounds);
                 redrawDesktopAndWindows();

@@ -124,13 +124,27 @@ const MacCursor& QuickDraw::standardCursor(CursorType type) {
 }
 
 QuickDraw::QuickDraw(Memory& mem)
-    : mem_(mem), colorFB_(SCREEN_WIDTH * SCREEN_HEIGHT * 3, 255) {
+    : mem_(mem), colorFB_(mem.screenWidth() * mem.screenHeight() * 3, 255) {
     reset();
+}
+
+void QuickDraw::setHiResMode(bool hiRes) {
+    mem_.setScreenMode(hiRes);
+    syncResolution();
+}
+
+void QuickDraw::syncResolution() {
+    size_t wantSize = static_cast<size_t>(mem_.screenWidth()) * mem_.screenHeight() * 3;
+    if (colorFB_.size() != wantSize) {
+        colorFB_.assign(wantSize, 255);
+    }
+    resetClip();
+    clearScreen(false);
 }
 
 void QuickDraw::reset() {
     st_ = GrafState{};
-    clearScreen(false);
+    syncResolution();
 }
 
 void QuickDraw::penNormal() {
@@ -142,57 +156,63 @@ void QuickDraw::penNormal() {
 
 void QuickDraw::clearScreen(bool black) {
     uint8_t* fb = mem_.framebuffer();
-    std::memset(fb, black ? 0xFF : 0x00, SCREEN_SIZE);
+    std::memset(fb, black ? 0xFF : 0x00, mem_.screenSize());
+    size_t wantSize = static_cast<size_t>(mem_.screenWidth()) * mem_.screenHeight() * 3;
+    if (colorFB_.size() != wantSize) colorFB_.resize(wantSize);
     std::memset(colorFB_.data(), black ? 0x00 : 0xFF, colorFB_.size());
 }
 
 bool QuickDraw::getPixelGlobal(int x, int y) const {
-    if (x < 0 || x >= static_cast<int>(SCREEN_WIDTH) ||
-        y < 0 || y >= static_cast<int>(SCREEN_HEIGHT)) return false;
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
+    if (x < 0 || x >= sw || y < 0 || y >= sh) return false;
     const uint8_t* fb = mem_.framebuffer();
-    uint8_t byte = fb[y * SCREEN_ROW_BYTES + (x >> 3)];
+    uint8_t byte = fb[y * mem_.screenRowBytes() + (x >> 3)];
     return (byte & (0x80u >> (x & 7))) != 0;
 }
 
 void QuickDraw::setPixelGlobal(int x, int y, bool black) {
-    if (x < 0 || x >= static_cast<int>(SCREEN_WIDTH) ||
-        y < 0 || y >= static_cast<int>(SCREEN_HEIGHT)) return;
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
+    if (x < 0 || x >= sw || y < 0 || y >= sh) return;
     uint8_t* fb = mem_.framebuffer();
-    uint8_t& byte = fb[y * SCREEN_ROW_BYTES + (x >> 3)];
+    uint8_t& byte = fb[y * mem_.screenRowBytes() + (x >> 3)];
     uint8_t mask = static_cast<uint8_t>(0x80u >> (x & 7));
     if (black) byte |= mask;
     else byte &= ~mask;
 
     RGBColor c = black ? st_.foreColor : st_.backColor;
-    size_t idx = static_cast<size_t>((y * static_cast<int>(SCREEN_WIDTH) + x) * 3);
+    size_t idx = static_cast<size_t>((y * sw + x) * 3);
     colorFB_[idx + 0] = c.r;
     colorFB_[idx + 1] = c.g;
     colorFB_[idx + 2] = c.b;
 }
 
 void QuickDraw::setPixelRGBGlobal(int x, int y, RGBColor c) {
-    if (x < 0 || x >= static_cast<int>(SCREEN_WIDTH) ||
-        y < 0 || y >= static_cast<int>(SCREEN_HEIGHT)) return;
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
+    if (x < 0 || x >= sw || y < 0 || y >= sh) return;
     if (x < st_.clipRect.left || x >= st_.clipRect.right ||
         y < st_.clipRect.top  || y >= st_.clipRect.bottom) return;
 
     // Also update 1-bit framebuffer using luminance threshold so Mono/ScrnBase stays coherent
     int lum = (c.r * 3 + c.g * 6 + c.b) / 10;
     uint8_t* fb = mem_.framebuffer();
-    uint8_t& byte = fb[y * SCREEN_ROW_BYTES + (x >> 3)];
+    uint8_t& byte = fb[y * mem_.screenRowBytes() + (x >> 3)];
     uint8_t mask = static_cast<uint8_t>(0x80u >> (x & 7));
     if (lum < 140) byte |= mask;
     else byte &= ~mask;
 
-    size_t idx = static_cast<size_t>((y * static_cast<int>(SCREEN_WIDTH) + x) * 3);
+    size_t idx = static_cast<size_t>((y * sw + x) * 3);
     colorFB_[idx + 0] = c.r;
     colorFB_[idx + 1] = c.g;
     colorFB_[idx + 2] = c.b;
 }
 
 void QuickDraw::applyPixelMode(int gx, int gy, bool srcBit, int16_t mode) {
-    if (gx < 0 || gx >= static_cast<int>(SCREEN_WIDTH) ||
-        gy < 0 || gy >= static_cast<int>(SCREEN_HEIGHT)) return;
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
+    if (gx < 0 || gx >= sw || gy < 0 || gy >= sh) return;
     if (gx < st_.clipRect.left || gx >= st_.clipRect.right ||
         gy < st_.clipRect.top  || gy >= st_.clipRect.bottom) return;
 
@@ -202,7 +222,7 @@ void QuickDraw::applyPixelMode(int gx, int gy, bool srcBit, int16_t mode) {
         m -= 4;
     }
     bool dst = getPixelGlobal(gx, gy);
-    size_t cidx = static_cast<size_t>((gy * static_cast<int>(SCREEN_WIDTH) + gx) * 3);
+    size_t cidx = static_cast<size_t>((gy * sw + gx) * 3);
 
     bool out = dst;
     switch (m) {
@@ -216,7 +236,7 @@ void QuickDraw::applyPixelMode(int gx, int gy, bool srcBit, int16_t mode) {
         case 2: // Xor (invert pixel where srcBit=1)
             if (srcBit) {
                 uint8_t* fb = mem_.framebuffer();
-                uint8_t& byte = fb[gy * SCREEN_ROW_BYTES + (gx >> 3)];
+                uint8_t& byte = fb[gy * mem_.screenRowBytes() + (gx >> 3)];
                 byte ^= static_cast<uint8_t>(0x80u >> (gx & 7));
                 colorFB_[cidx + 0] = static_cast<uint8_t>(255 - colorFB_[cidx + 0]);
                 colorFB_[cidx + 1] = static_cast<uint8_t>(255 - colorFB_[cidx + 1]);
@@ -688,7 +708,7 @@ void QuickDraw::copyBits(uint32_t srcBaseAddr, int16_t srcRowBytes, const MacRec
         }
     }
 
-    bool dstIsScreen = ((dstBaseAddr & 0x00FFFFFFu) == SCREEN_BASE);
+    bool dstIsScreen = ((dstBaseAddr & 0x00FFFFFFu) == mem_.screenBase());
     for (int dy = 0; dy < dh; ++dy) {
         int gy = dstRect.top + dy - dstBounds.top;
         for (int dx = 0; dx < dw; ++dx) {
@@ -778,14 +798,16 @@ void QuickDraw::floodFill(const MacRect& bounds, int startX, int startY, const P
 void QuickDraw::drawDesktopCorners() {
     GrafState saved = st_;
     st_.foreColor = {0, 0, 0};
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
     static const int cornerCut[5] = {5, 3, 2, 1, 1};
     for (int r = 0; r < 5; ++r) {
         int n = cornerCut[r];
         for (int c = 0; c < n; ++c) {
             setPixelGlobal(c, r, true);
-            setPixelGlobal(SCREEN_WIDTH - 1 - c, r, true);
-            setPixelGlobal(c, SCREEN_HEIGHT - 1 - r, true);
-            setPixelGlobal(SCREEN_WIDTH - 1 - c, SCREEN_HEIGHT - 1 - r, true);
+            setPixelGlobal(sw - 1 - c, r, true);
+            setPixelGlobal(c, sh - 1 - r, true);
+            setPixelGlobal(sw - 1 - c, sh - 1 - r, true);
         }
     }
     st_ = saved;

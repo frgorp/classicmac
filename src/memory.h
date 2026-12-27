@@ -12,11 +12,16 @@ namespace mac {
 static constexpr uint32_t RAM_SIZE          = 4 * 1024 * 1024; // 0x000000 - 0x3FFFFF
 static constexpr uint32_t ROM_BASE          = 0x400000;        // Clean-room synthetic ROM stub
 static constexpr uint32_t ROM_SIZE          = 128 * 1024;      // 128 KB
-static constexpr uint32_t SCREEN_WIDTH      = 512;
-static constexpr uint32_t SCREEN_HEIGHT     = 342;
-static constexpr uint32_t SCREEN_ROW_BYTES  = SCREEN_WIDTH / 8; // 64
-static constexpr uint32_t SCREEN_SIZE       = SCREEN_ROW_BYTES * SCREEN_HEIGHT; // 21888 (0x5580)
-static constexpr uint32_t SCREEN_BASE       = 0x3FA700;        // Authentic 4MB Mac Plus ScrnBase!
+static constexpr uint32_t SCREEN_WIDTH       = 512;
+static constexpr uint32_t SCREEN_HEIGHT      = 342;
+static constexpr uint32_t SCREEN_ROW_BYTES   = SCREEN_WIDTH / 8; // 64
+static constexpr uint32_t SCREEN_SIZE        = SCREEN_ROW_BYTES * SCREEN_HEIGHT; // 21888 (0x5580)
+static constexpr uint32_t SCREEN_BASE        = 0x3FA700;        // Authentic 4MB Mac Plus ScrnBase!
+
+// ClassicMac Daily-Driver High-Resolution Mode (exact 2x classic aspect ratio, 87,552 bytes in upper RAM)
+static constexpr uint32_t HIRES_SCREEN_WIDTH  = 1024;
+static constexpr uint32_t HIRES_SCREEN_HEIGHT = 684;
+static constexpr uint32_t HIRES_SCREEN_BASE   = 0x3E4000;        // 0x3E4000..0x3F9600 (safe above A5 world)
 
 // Memory regions in RAM
 static constexpr uint32_t MASTER_PTR_BASE   = 0x010000; // 16384 Handle master pointers (64 KB)
@@ -107,8 +112,17 @@ public:
     // Direct pointers for fast framebuffer & debug access
     uint8_t* rawRam() { return ram_.data(); }
     const uint8_t* rawRam() const { return ram_.data(); }
-    uint8_t* framebuffer() { return ram_.data() + SCREEN_BASE; }
-    const uint8_t* framebuffer() const { return ram_.data() + SCREEN_BASE; }
+    uint8_t* framebuffer() { return ram_.data() + screenBase_; }
+    const uint8_t* framebuffer() const { return ram_.data() + screenBase_; }
+
+    // Dynamic Display Resolution (Classic 512x342 or HiRes 1024x684)
+    void setScreenMode(bool hiRes);
+    bool isHiRes() const { return screenWidth_ > SCREEN_WIDTH; }
+    uint32_t screenWidth() const { return screenWidth_; }
+    uint32_t screenHeight() const { return screenHeight_; }
+    uint32_t screenRowBytes() const { return screenRowBytes_; }
+    uint32_t screenSize() const { return screenRowBytes_ * screenHeight_; }
+    uint32_t screenBase() const { return screenBase_; }
 
     // Macintosh Pascal string & geometry helpers
     std::string readPString(uint32_t addr) const;
@@ -150,6 +164,11 @@ private:
     std::vector<uint8_t> rom_;
     std::vector<HeapBlock> blocks_;
     std::vector<bool> masterPtrUsed_;
+
+    uint32_t screenWidth_    = SCREEN_WIDTH;
+    uint32_t screenHeight_   = SCREEN_HEIGHT;
+    uint32_t screenRowBytes_ = SCREEN_ROW_BYTES;
+    uint32_t screenBase_     = SCREEN_BASE;
 
     uint32_t allocBlock(uint32_t size, uint32_t handleAddr, bool clear);
     void freeBlockByAddr(uint32_t addr);

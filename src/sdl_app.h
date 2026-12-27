@@ -24,6 +24,7 @@ enum class PhosphorMode {
 struct LaunchOptions {
     bool fastBoot = false;
     bool colorMode = true;   // Default to Color Mac OS 7.5.5 (Color QuickDraw)
+    bool hiResMode = true;   // Default to 1024x684 Daily-Driver Hi-Res Mode (auto-falls back to 512x342 for legacy 68k apps!)
     bool crtPreset = false;
     bool bezel = true;
     bool scanlines = false;
@@ -74,6 +75,8 @@ private:
     PhosphorMode phosphor_ = PhosphorMode::ClassicCRT;
     std::vector<uint8_t> srcRGB_;
     uint32_t texId_ = 0;
+    int texW_ = 0;
+    int texH_ = 0;
     uint32_t shaderProg_ = 0;
     uint64_t compiledShaderVersion_ = 0;
     bool glslReady_ = false;

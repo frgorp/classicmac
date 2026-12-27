@@ -103,6 +103,8 @@ public:
     bool launchApplication(const std::string& appName, const ResourceFork& rsrc, std::string& errorMsg);
     void stopApplication();
     bool isAppRunning() const { return appRunning_; }
+    bool currentAppSupportsHiRes() const { return appHasHiResHeader_; }
+    bool isResolutionFallbackActive() const { return resolutionFallbackActive_; }
     const std::string& currentAppName() const { return appName_; }
 
     // Advance one frame (60 Hz): update Ticks, run 68k CPU slice, composite menu bar & windows
@@ -151,6 +153,9 @@ private:
     ResourceFork appResources_;
     std::string appName_;
     bool appRunning_ = false;
+    bool appHasHiResHeader_ = false;
+    bool savedDesktopHiRes_ = false;
+    bool resolutionFallbackActive_ = false;
     bool beepPending_ = false;
     uint32_t ticks_ = 0;
 
