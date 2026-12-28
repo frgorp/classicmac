@@ -6109,3 +6109,134 @@ TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint24) {
     web.navigate("https://smoke24.classic.example/#dest", true);
     EXPECT_GT(web.scrollY(), 0);
 }
+
+TEST_F(BrowserRenderingFixture, StartingStyleFieldSizingContentAndAccentColorCheckRadio) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s25-css",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; color:#0f172a; }"
+        ".card { width:120px; height:24px; background:#2563eb; }"
+        "@starting-style { .card { background:#93c5fd; opacity:0.2; } }"
+        "input[type=text] { field-sizing: content; display:block; margin:4px 0; }"
+        ".cb { accent-color:#10b981; }"
+        ".rd { accent-color:#dc2626; }"
+        "</style></head><body>"
+        "<div class='card'>Ready</div>"
+        "<input id='short' type='text' value='Hi'>"
+        "<input id='long' type='text' value='Auto-sized wide text content here!'>"
+        "<input class='cb' type='checkbox' checked>"
+        "<input class='rd' type='radio' checked>"
+        "<script>window.fsSup = CSS.supports('field-sizing', 'content');</script>"
+        "</body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.fsSup"), "true");
+    // @starting-style stripped cleanly so final #2563eb renders
+    EXPECT_TRUE(hasRGBNear(qd, 60, 4, 110, 20, 0x25, 0x63, 0xeb, 14));
+    // Emerald checkbox & crimson radio accents rendered
+    EXPECT_TRUE(hasRGBNear(qd, 0, 68, 60, 108, 0x10, 0xb9, 0x81, 20));
+    EXPECT_TRUE(hasRGBNear(qd, 12, 68, 80, 108, 0xdc, 0x26, 0x26, 20));
+    // Verify long field-sizing:content input draws border well to the right of short input
+    auto rightmostBorderX = [&](int y0, int y1) {
+        int mx = -1;
+        for (int y = y0; y <= y1; ++y)
+            for (int x = 0; x < 380; ++x) {
+                auto c = readRGB(qd, x, y);
+                if (c.r < 200 || c.g < 200 || c.b < 200) mx = std::max(mx, x);
+            }
+        return mx;
+    };
+    EXPECT_GT(rightmostBorderX(52, 74), rightmostBorderX(28, 48) + 80);
+}
+
+TEST_F(BrowserRenderingFixture, Tc39TemporalCoreDateArithmeticTimeDateTimeDurationInstant) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s25-temporal",
+        "<!DOCTYPE html><html><body><script>"
+        "var d = Temporal.PlainDate.from('2024-02-28');"
+        "var d2 = d.add({ days: 2 });"
+        "var diff = d.until(d2);"
+        "var since = d2.since(d);"
+        "var t = Temporal.PlainTime.from('23:30:00').add({ minutes: 45 });"
+        "var dt = Temporal.PlainDateTime.from('2026-12-28T23:00:00').add({ hours: 3 });"
+        "var inst = Temporal.Instant.from('2026-01-01T00:00:00Z').add({ seconds: 90 });"
+        "var nowPd = Temporal.Now.plainDateISO();"
+        "window.out = ["
+        "  d.inLeapYear, d.daysInMonth, d.dayOfYear, d.dayOfWeek,"
+        "  d2.toString(), diff.days, since.days,"
+        "  Temporal.PlainDate.from('2025-02-01').inLeapYear,"
+        "  t.toString(), dt.toString(), inst.toString(),"
+        "  nowPd.year >= 2024"
+        "].join('|');"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("window.out"),
+              "true|29|59|3|2024-03-01|2|2|false|00:15:00|2026-12-29T02:00:00|2026-01-01T00:01:30.000Z|true");
+}
+
+TEST_F(BrowserRenderingFixture, AsyncCookieStoreSyncedWithDocumentCookie) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s25-cookie",
+        "<!DOCTYPE html><html><body><script>"
+        "window.res = '';"
+        "cookieStore.set('theme', 'platinum').then(function() {"
+        "  return cookieStore.set({ name: 'lang', value: 'en' });"
+        "}).then(function() {"
+        "  return cookieStore.get('theme');"
+        "}).then(function(c) {"
+        "  window.gotTheme = c ? c.value : '';"
+        "  window.docHas = document.cookie.indexOf('theme=platinum') >= 0;"
+        "  return cookieStore.getAll();"
+        "}).then(function(all) {"
+        "  window.cnt1 = all.length;"
+        "  return cookieStore.delete('lang');"
+        "}).then(function() {"
+        "  return cookieStore.get('lang');"
+        "}).then(function(gone) {"
+        "  window.res = [window.gotTheme, window.docHas, window.cnt1, gone === null].join('|');"
+        "});"
+        "</script></body></html>", true);
+    for (int i = 0; i < 8 && web.evalConsole("window.res") == ""; ++i) web.poll();
+    EXPECT_EQ(web.evalConsole("window.res"), "platinum|true|2|true");
+}
+
+TEST_F(BrowserRenderingFixture, HtmlDialogNonModalShowModalAndReturnValue) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s25-dialog",
+        "<!DOCTYPE html><html><body>"
+        "<dialog id='d1'>NonModal</dialog>"
+        "<dialog id='d2'>Modal</dialog>"
+        "<script>"
+        "var d1 = document.getElementById('d1'), d2 = document.getElementById('d2');"
+        "var closed = [];"
+        "d1.addEventListener('close', function() { closed.push('d1:' + d1.returnValue); });"
+        "d2.addEventListener('close', function() { closed.push('d2:' + d2.returnValue); });"
+        "d1.show();"
+        "var s1 = d1.open + ':' + !!d1.__isModal;"
+        "d1.close('ok');"
+        "d2.showModal();"
+        "var s2 = d2.open + ':' + !!d2.__isModal;"
+        "d2.close('saved');"
+        "window.out = [s1, d1.open, s2, d2.open, closed.join(',')].join('|');"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("window.out"), "true:false|false|true:true|false|d1:ok,d2:saved");
+}
+
+TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint25) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://smoke25.classic.example/",
+        "<!DOCTYPE html><html><head><style>"
+        ".panel { width:120px; height:24px; background:#22c55e; }"
+        "@starting-style { .panel { opacity:0.3; } }"
+        "</style></head><body style='visibility:hidden;'>"
+        "<div class='panel'>OK</div>"
+        "<form action='/search'><textarea rows='1' name='q'>mac</textarea></form>"
+        "<div style='height:480px;'></div><h2 id='dest'>Dest</h2>"
+        "<script>"
+        "var s = document.createElement('style'); s.textContent = 'body { visibility: visible !important; }';"
+        "document.getElementsByTagName('HEAD')[0].appendChild(s);"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 80, 8, 115, 20, 0x22, 0xc5, 0x5e, 14));
+    EXPECT_GT(web.findFragmentY("dest"), 420);
+    web.navigate("https://smoke25.classic.example/#dest", true);
+    EXPECT_GT(web.scrollY(), 0);
+}

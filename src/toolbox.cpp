@@ -814,6 +814,8 @@ const char* Toolbox::trapName(uint16_t op) {
                 if (op == 0xA42E) return "_BlockMoveUncached";
                 return "_BlockMove";
             case 0xA02F: return "_PostEvent";
+            case 0xA030: return "_OSEventAvail";
+            case 0xA031: return "_GetOSEvent";
             case 0xA032: return "_FlushEvents";
             case 0xA033: return "_VInstall";
             case 0xA034: return "_VRemove";
@@ -1674,6 +1676,10 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     mem_.write16(lm::ROM85, qd_.colorMode() ? 0x3FFF : 0x7FFF);
     mem_.write16(lm::MBarHeight, 20);
     mem_.write32(0x02A6, HEAP_BASE);   // SysZone
+    mem_.write32(0x02AA, HEAP_BASE);   // ApplZone
+    mem_.write32(lm::TheZone, HEAP_BASE); // TheZone
+    mem_.write32(0x02F0, 30u);         // DoubleTime (0.5 s = 30 ticks)
+    mem_.write32(0x02F4, 32u);         // CaretTime (~0.53 s = 32 ticks)
     mem_.write8(0x0260, 7);            // SdVolume = 7 (full Mac speaker volume; MDRV #11 checks $0260!)
     mem_.write32(0x031A, 0x00FFFFFFu); // Lo3Bytes
     mem_.write16(0x0900, MacVFS::APP_RES_REFNUM); // CurApRefNum
@@ -3333,10 +3339,66 @@ bool Toolbox::handleOSTrap(uint16_t op) {
         case 0xA05C: // _MemoryDispatch (HoldMemory/UnholdMemory/LockMemory/UnlockMemory/GetPhysical)
             cpu_.d[0] = 0;
             return true;
-        case 0xA032: // _FlushEvents
-            events_.clear();
-            cpu_.d[0] = 0;
+        case 0xA030:   // _OSEventAvail(D0.W=eventMask, A0=EventRecord*) -> D0.W = 0 (hit) or -1 (none)
+        case 0xA031: { // _GetOSEvent(D0.W=eventMask, A0=EventRecord*) -> D0.W = 0 (hit) or -1 (none)
+            uint16_t mask = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+            uint32_t evPtr = cpu_.a[0] & 0x00FFFFFFu;
+            MacEvent out;
+            out.what = nullEvent;
+            out.when = ticks_;
+            out.where = mousePos_;
+            out.modifiers = curModifiers_;
+            bool found = false;
+            for (auto it = events_.begin(); it != events_.end(); ++it) {
+                bool matches = (it->what == kHighLevelEvent)
+                    ? ((mask & 0x0400u) != 0)
+                    : (it->what < 16 && (mask & (1u << it->what)) != 0);
+                if (matches) {
+                    out = *it;
+                    if (out.evQElPtr) {
+                        out.what      = mem_.read16(out.evQElPtr + 6);
+                        out.message   = mem_.read32(out.evQElPtr + 8);
+                        out.when      = mem_.read32(out.evQElPtr + 12);
+                        out.where     = mem_.readPoint(out.evQElPtr + 16);
+                        out.modifiers = mem_.read16(out.evQElPtr + 20);
+                    }
+                    if (base == 0xA031) events_.erase(it);
+                    found = true;
+                    break;
+                }
+            }
+            if (evPtr && evPtr + 16u <= RAM_SIZE) {
+                mem_.write16(evPtr + 0, out.what);
+                mem_.write32(evPtr + 2, out.message);
+                mem_.write32(evPtr + 6, out.when);
+                mem_.writePoint(evPtr + 10, out.where);
+                mem_.write16(evPtr + 14, out.modifiers);
+            }
+            cpu_.d[0] = found ? 0u : static_cast<uint32_t>(static_cast<uint16_t>(-1));
             return true;
+        }
+        case 0xA032: { // _FlushEvents(D0.low=eventMask, D0.high=stopMask) -> D0.W = stopping what or 0
+            uint16_t evMask   = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+            uint16_t stopMask = static_cast<uint16_t>((cpu_.d[0] >> 16) & 0xFFFFu);
+            auto matchesMask = [](uint16_t what, uint16_t mask) {
+                if (what == kHighLevelEvent) return (mask & 0x0400u) != 0;
+                return what < 16 && (mask & (1u << what)) != 0;
+            };
+            uint16_t stoppedWhat = 0;
+            for (auto it = events_.begin(); it != events_.end(); ) {
+                if (matchesMask(it->what, stopMask)) {
+                    stoppedWhat = it->what;
+                    break;
+                }
+                if (matchesMask(it->what, evMask)) {
+                    it = events_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            cpu_.d[0] = stoppedWhat;
+            return true;
+        }
         case 0xA033:   // _VInstall(A0 = VBLTaskPtr) -> D0 = OSErr
         case 0xA06F: { // _SlotVInstall(A0 = VBLTaskPtr, D0.W = theSlot) -> D0 = OSErr
             uint32_t tp = cpu_.a[0] & 0x00FFFFFFu;
@@ -3802,9 +3864,14 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             cpu_.d[0] = 1;
             return true;
         case 0xA098: // _HWPriv / _FlushInstructionCache
+        case 0xA01B: { // _SetZone(A0=THz)
+            uint32_t z = cpu_.a[0] & 0x00FFFFFFu;
+            if (z) mem_.write32(lm::TheZone, z);
+            cpu_.d[0] = 0;
+            return true;
+        }
         case 0xA02C: // _InitApplZone
         case 0xA02D: // _SetApplLimit
-        case 0xA01B: // _SetZone
         case 0xA040: // _ReserveMem
             cpu_.d[0] = 0;
             return true;

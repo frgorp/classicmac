@@ -906,4 +906,10 @@ bool buildMaze3DPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
 // SysBeep bounce/break SFX, 3 levels (Classic, Fortress, Diamond), Auto-Demo AI (A), Space/R.
 bool buildBreakoutPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 
+// Built-in genuine 32-bit Big-Endian PowerPC Falling Blocks Arcade (PPC):
+// Clean-room 10x20 tetromino arcade game in a 288x192 32-bit GWorld scaled 2x via CopyBits:
+// 7 vibrant 3D beveled pieces (I,O,T,S,Z,J,L), ghost landing preview, NEXT & HOLD (C) panels,
+// line-clear glow animation, smart Auto-Play AI (A, ON by default), P Pause, R Reset, live HUD.
+bool buildBlocksPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
+
 } // namespace mac

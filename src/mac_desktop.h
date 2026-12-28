@@ -74,7 +74,10 @@ enum class DeskWinKind {
     EasyAccessCP,      // Mac OS 7.5.5 Easy Access control panel (Sticky/Slow/Mouse Keys & CloseView 2x)
     FontSuitcase,      // Classic Mac Font Suitcase specimen viewer
     WindowShadeCP,     // Mac OS 7.5.5 WindowShade control panel (enable, clicks, sound)
-    MoviePlayer        // Mac OS 7.5.5 QuickTime 2.5 MoviePlayer (3 clean-room animated clips)
+    MoviePlayer,       // Mac OS 7.5.5 QuickTime 2.5 MoviePlayer (3 clean-room animated clips)
+    ModemCP,           // Mac OS 7.5.5 Modem control panel (port, speed, tone/pulse, AT dial test)
+    TextCP,            // Mac OS 7.5.5 Text control panel (behavior, smart quotes, tab width)
+    ShowClipboard      // Finder Edit -> Show Clipboard live scrap viewer
 };
 
 struct PrintJobInfo {
@@ -961,6 +964,32 @@ public:
     void setMovieAutoPlayEnabled(bool on) { qtAutoPlay_ = on; dirty_ = true; }
     std::string formatMovieTimecode() const;
 
+    // Mac OS 7.5.5 Modem Control Panel
+    void openModemPanel();
+    const std::string& modemPort() const { return modemPort_; }
+    void setModemPort(const std::string& port) { modemPort_ = port; dirty_ = true; }
+    int modemBaud() const { return modemBaud_; }
+    void setModemBaud(int baud);
+    bool modemSpeakerEnabled() const { return modemSpeaker_; }
+    void setModemSpeakerEnabled(bool on) { modemSpeaker_ = on; dirty_ = true; }
+    bool modemToneDialEnabled() const { return modemToneDial_; }
+    void setModemToneDialEnabled(bool on) { modemToneDial_ = on; dirty_ = true; }
+    void startModemDialTest();
+    int modemDialStage() const { return modemDialStage_; }
+    std::string modemStatusLog() const;
+
+    // Mac OS 7.5.5 Text Control Panel (Behavior, Smart Quotes & Tab Width)
+    void openTextPanel();
+    const std::string& textBehavior() const { return textBehavior_; }
+    void setTextBehavior(const std::string& b) { textBehavior_ = b; dirty_ = true; }
+    bool smartQuotesEnabled() const { return smartQuotes_; }
+    void setSmartQuotesEnabled(bool on) { smartQuotes_ = on; dirty_ = true; }
+    int tabWidthSpaces() const { return tabWidthSpaces_; }
+    void setTabWidthSpaces(int spaces);
+
+    // Finder Edit -> Show Clipboard live window
+    void openShowClipboard();
+
     // Mac OS 7.5.5 Color Control Panel (Highlight & Window tint + WindowShade sound toggle)
     void openColorPanel();
     const std::string& highlightColorName() const { return highlightColorName_; }
@@ -1415,6 +1444,19 @@ private:
     int qtClipIdx_ = 0;
     int qtFrame_ = 0;
     bool qtScrubDragging_ = false;
+
+    // Modem control panel state
+    std::string modemPort_ = "Modem Port";
+    int modemBaud_ = 28800;
+    bool modemSpeaker_ = true;
+    bool modemToneDial_ = true;
+    int modemDialStage_ = 0; // 0=idle, 1=ATZ, 2=OK, 3=ATDT, 4=CONNECT
+    int modemDialTicks_ = 0;
+
+    // Text control panel state
+    std::string textBehavior_ = "U.S.";
+    bool smartQuotes_ = false;
+    int tabWidthSpaces_ = 4;
     bool webHistoryOpen_ = false;
     int webHistoryHover_ = -1;
     std::string lastPPCRequest_;
@@ -1718,6 +1760,11 @@ private:
     void handleMoviePlayerClick(const DeskWindow& w, int lx, int ly);
     void handleMoviePlayerKey(uint8_t ascii, int keyCode);
     void updateMovieScrubberAt(int lx, int width);
+    void renderModemPanel(const DeskWindow& w);
+    void handleModemPanelClick(const DeskWindow& w, int lx, int ly);
+    void renderTextPanel(const DeskWindow& w);
+    void handleTextPanelClick(const DeskWindow& w, int lx, int ly);
+    void renderShowClipboard(const DeskWindow& w);
     void renderCloseViewLens();
     bool printableSourceForTopWindow(std::string& docName, std::string& source, int& pages) const;
     void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);

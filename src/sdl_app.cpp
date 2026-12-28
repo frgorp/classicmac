@@ -692,6 +692,14 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     desktop_.setWindowShadeEnabled(cfg.wsEnabled);
     desktop_.setWindowShadeClickCount(cfg.wsClickCount);
     desktop_.setWindowShadeSoundEnabled(cfg.wsPlaySound);
+    // [text] Text control panel & [modem] Modem control panel
+    desktop_.setTextBehavior(cfg.textBehavior);
+    desktop_.setSmartQuotesEnabled(cfg.smartQuotes);
+    desktop_.setTabWidthSpaces(cfg.tabWidthSpaces);
+    desktop_.setModemPort(cfg.modemPort);
+    desktop_.setModemBaud(cfg.modemBaud);
+    desktop_.setModemSpeakerEnabled(cfg.modemSpeaker);
+    desktop_.setModemToneDialEnabled(cfg.modemToneDial);
     desktop_.reset(opts_.fastBoot);
     lastAlertVolume_ = desktop_.alertVolume();
     // Classic Mac Screen Saver preferences ([screensaver] in classicmac.ini; defaults when absent)
@@ -759,6 +767,8 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
             launchBuiltinPPCDemo("maze3d-ppc");
         } else if (opts_.runDemo == "breakout-ppc" || opts_.runDemo == "breakout") {
             launchBuiltinPPCDemo("breakout-ppc");
+        } else if (opts_.runDemo == "blocks-ppc" || opts_.runDemo == "blocks") {
+            launchBuiltinPPCDemo("blocks-ppc");
         } else {
             desktop_.launchBuiltin68kApp(opts_.runDemo);
         }
@@ -1405,6 +1415,13 @@ void ClassicMacApp::saveConfigNow(bool showNotice) {
     cfg.wsEnabled = desktop_.windowShadeEnabled();
     cfg.wsClickCount = desktop_.windowShadeClickCount();
     cfg.wsPlaySound = desktop_.windowShadeSoundEnabled();
+    cfg.textBehavior = desktop_.textBehavior();
+    cfg.smartQuotes = desktop_.smartQuotesEnabled();
+    cfg.tabWidthSpaces = desktop_.tabWidthSpaces();
+    cfg.modemPort = desktop_.modemPort();
+    cfg.modemBaud = desktop_.modemBaud();
+    cfg.modemSpeaker = desktop_.modemSpeakerEnabled();
+    cfg.modemToneDial = desktop_.modemToneDialEnabled();
 
     if (cfg.saveToFile(configPath_)) {
         if (showNotice) alertMsg_ = "Saved settings to " + configPath_;
@@ -2050,6 +2067,7 @@ void ClassicMacApp::renderMainMenuBar() {
             if (ImGui::MenuItem("Particle Physics (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("particles-ppc"); }
             if (ImGui::MenuItem("3D Maze (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("maze3d-ppc"); }
             if (ImGui::MenuItem("Brick Breaker (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("breakout-ppc"); }
+            if (ImGui::MenuItem("Falling Blocks (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("blocks-ppc"); }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Launch 68k Demo")) {
@@ -2885,6 +2903,8 @@ void ClassicMacApp::renderDebuggerWindow() {
             if (ImGui::SmallButton("3D Maze (PPC)"))    { cpuPaused_ = false; launchBuiltinPPCDemo("maze3d-ppc"); }
             ImGui::SameLine();
             if (ImGui::SmallButton("Breakout (PPC)"))   { cpuPaused_ = false; launchBuiltinPPCDemo("breakout-ppc"); }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Blocks (PPC)"))     { cpuPaused_ = false; launchBuiltinPPCDemo("blocks-ppc"); }
             ImGui::Separator();
 
             // Execution Control Toolbar

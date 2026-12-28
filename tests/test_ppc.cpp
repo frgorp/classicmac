@@ -8898,5 +8898,229 @@ TEST(PPCToolboxTest, PPCComponentManagerBuiltinsStorageAndRegisterCFM) {
     EXPECT_TRUE(tb.missingImports().empty());
 }
 
+TEST(PPCToolboxTest, BlocksPPCDemoStackingRotationGhostHoldAndLineClearAI) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("blocks-ppc", err)) << err;
+    ASSERT_TRUE(tb.isAppRunning());
+    EXPECT_EQ(tb.currentAppName(), "Falling Blocks Arcade (PPC)");
+
+    std::vector<uint8_t> rgb(640 * 480 * 3);
+    auto hashView = [&]() -> uint64_t {
+        qd.renderIndexedToRGB(rgb.data());
+        uint64_t h = 14695981039346656037ULL;
+        for (int y = 60; y < 440; y += 2) {
+            for (int x = 32; x < 608; x += 2) {
+                size_t i = static_cast<size_t>(y * 640 + x) * 3;
+                h = (h ^ rgb[i]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 1]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 2]) * 1099511628211ULL;
+            }
+        }
+        return h;
+    };
+    auto tickN = [&](int n) {
+        for (int i = 0; i < n; ++i) tb.tickFrame(5000000u);
+    };
+
+    tickN(2);
+    uint64_t h0 = hashView();
+    // Hold piece ('c') updates HOLD box and swaps active piece
+    tb.postKeyDown('c', 0x08, 0); tickN(2);
+    uint64_t hHold = hashView();
+    EXPECT_NE(hHold, h0);
+
+    // Smart Auto-Play AI is ON; advancing stacks pieces and changes playfield + score
+    tickN(35);
+    uint64_t hAI = hashView();
+    EXPECT_NE(hAI, hHold);
+
+    // Even if host resets QuickDraw origin to (0,0) between frames, render_and_hud restores window origin!
+    qd.setOrigin(0, 0);
+    tickN(2);
+    EXPECT_EQ(qd.state().origin.h, 24);
+    EXPECT_EQ(qd.state().origin.v, 34);
+
+    // Turn AI off ('a') and test manual move, rotate & hard drop
+    tb.postKeyDown('a', 0x00, 0); tickN(2);
+    uint64_t hMan0 = hashView();
+    tb.postKeyDown('w', 0x0D, 0); tickN(2);
+    tb.postKeyDown('l', 0x25, 0); tickN(2);
+    EXPECT_NE(hashView(), hMan0);
+    tb.postKeyDown(' ', 0x31, 0); tickN(2);
+
+    tb.postKeyDown('q', 0x0C, 0); tickN(2);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, BlocksPPCPauseResetAndScoreProgression) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("blocks", err)) << err;
+
+    std::vector<uint8_t> rgb(640 * 480 * 3);
+    auto hashView = [&]() -> uint64_t {
+        qd.renderIndexedToRGB(rgb.data());
+        uint64_t h = 14695981039346656037ULL;
+        for (int y = 60; y < 440; y += 2) {
+            for (int x = 32; x < 608; x += 2) {
+                size_t i = static_cast<size_t>(y * 640 + x) * 3;
+                h = (h ^ rgb[i]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 1]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 2]) * 1099511628211ULL;
+            }
+        }
+        return h;
+    };
+    auto tickN = [&](int n) {
+        for (int i = 0; i < n; ++i) tb.tickFrame(5000000u);
+    };
+
+    tickN(40);
+    uint64_t hProg = hashView();
+    // Pause ('p') freezes frames
+    tb.postKeyDown('p', 0x23, 0); tickN(2);
+    uint64_t hP0 = hashView();
+    tickN(8);
+    EXPECT_EQ(hashView(), hP0);
+
+    // Reset ('r') unpauses & clears board/score back to fresh state
+    tb.postKeyDown('r', 0x0F, 0); tickN(2);
+    EXPECT_NE(hashView(), hProg);
+
+    tb.postKeyDown('q', 0x0C, 0); tickN(2);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCRandomParkMillerLCGAndStringHandleUtilsCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    // InitGraf syncs qd.randSeed and lm::RndSeed; 64-bit Park-Miller LCG is deterministic
+    uint32_t qdG = mem.newPtr(256u, true);
+    call("InitGraf", {qdG + 202u});
+    call("LMSetRndSeed", {1u});
+    EXPECT_EQ(call("LMGetRndSeed", {}), 1u);
+    EXPECT_EQ(s16(call("Random", {})), static_cast<int16_t>(16807));
+    uint32_t s2 = static_cast<uint32_t>((16807ULL * 16807ULL) % 2147483647ULL);
+    EXPECT_EQ(s16(call("Random", {})), static_cast<int16_t>(s2 & 0xFFFFu));
+    EXPECT_EQ(mem.read32(qdG + 76u), s2);
+    EXPECT_EQ(mem.read32(lm::RndSeed), s2);
+
+    // String utilities: RelString, EqualString, UpperString, NumToString, StringToNum
+    uint32_t pA = mem.newPtr(64u, true), pB = mem.newPtr(64u, true), pNum = mem.newPtr(8u, true);
+    mem.writePString(pA, "Hello");
+    mem.writePString(pB, "hello");
+    EXPECT_EQ(s16(call("RelString", {pA, pB, 0u})), 0);
+    EXPECT_LT(s16(call("RelString", {pA, pB, 1u})), 0);
+    EXPECT_TRUE(call("EqualString", {pA, pB, 0u}) & 0xFFu);
+    EXPECT_FALSE(call("EqualString", {pA, pB, 1u}) & 0xFFu);
+    call("UpperString", {pB});
+    EXPECT_EQ(mem.readPString(pB), "HELLO");
+
+    call("NumToString", {static_cast<uint32_t>(-2147483648LL), pA});
+    EXPECT_EQ(mem.readPString(pA), "-2147483648");
+    call("StringToNum", {pA, pNum});
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(pNum)), INT32_MIN);
+    call("NumToString", {2147483647u, pA});
+    call("StringToNum", {pA, pNum});
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(pNum)), INT32_MAX);
+
+    // Handle utilities: PtrToHand, PtrToXHand, HandToHand, HandAndHand, PtrAndHand
+    uint32_t src = mem.newPtr(16u, true), hOut = mem.newPtr(8u, true);
+    mem.writeBytes(src, reinterpret_cast<const uint8_t*>("AB"), 2u);
+    ASSERT_EQ(s16(call("PtrToHand", {src, hOut, 2u})), 0);
+    uint32_t h1 = mem.read32(hOut);
+    mem.writeBytes(src, reinterpret_cast<const uint8_t*>("CD"), 2u);
+    EXPECT_EQ(s16(call("PtrAndHand", {src, h1, 2u})), 0);
+    EXPECT_EQ(mem.getHandleSize(h1), 4u);
+    EXPECT_EQ(mem.read8(mem.derefHandle(h1) + 2u), 'C');
+    mem.write32(hOut, h1);
+    EXPECT_EQ(s16(call("HandToHand", {hOut})), 0);
+    uint32_t h2 = mem.read32(hOut);
+    EXPECT_NE(h2, h1);
+    EXPECT_EQ(s16(call("HandAndHand", {h2, h1})), 0);
+    EXPECT_EQ(mem.getHandleSize(h1), 8u);
+    EXPECT_EQ(s16(call("PtrToXHand", {src, h2, 2u})), 0);
+    EXPECT_EQ(mem.getHandleSize(h2), 2u);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCWorkingDirectoryFileLockAndPBHGetVInfoCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    // OpenWD / GetWDInfo / CloseWD round-trip
+    int16_t vRef = tb.vfs().curVolRefNum();
+    uint32_t wdOut = mem.newPtr(8u, true), vOut = mem.newPtr(8u, true);
+    uint32_t dOut = mem.newPtr(8u, true), pOut = mem.newPtr(8u, true);
+    ASSERT_EQ(s16(call("OpenWD", {static_cast<uint32_t>(vRef), static_cast<uint32_t>(MacVFS::SYS_DIR_ID), fourCC("MACS"), wdOut})), 0);
+    int16_t wd = static_cast<int16_t>(mem.read16(wdOut));
+    ASSERT_EQ(s16(call("GetWDInfo", {static_cast<uint32_t>(wd), vOut, dOut, pOut})), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(vOut)), MacVFS::DEFAULT_VREFNUM);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(dOut)), MacVFS::SYS_DIR_ID);
+    EXPECT_EQ(mem.read32(pOut), fourCC("MACS"));
+    EXPECT_EQ(s16(call("CloseWD", {static_cast<uint32_t>(wd)})), 0);
+    EXPECT_EQ(s16(call("GetWDInfo", {static_cast<uint32_t>(wd), vOut, dOut, pOut})), MacVFS::nsvErr);
+
+    // FSpCreate + FSpSetFLock blocks FSpDelete with fLckdErr (-45); FSpRstFLock allows delete
+    uint32_t spec = mem.newPtr(80u, true);
+    mem.write16(spec + 0u, static_cast<uint16_t>(vRef));
+    mem.write32(spec + 2u, static_cast<uint32_t>(MacVFS::ROOT_DIR_ID));
+    mem.writePString(spec + 6u, "LockMe.txt");
+    ASSERT_EQ(s16(call("FSpCreate", {spec, fourCC("ttxt"), fourCC("TEXT"), 0u})), 0);
+    ASSERT_EQ(s16(call("FSpSetFLock", {spec})), 0);
+    EXPECT_EQ(s16(call("FSpDelete", {spec})), MacVFS::fLckdErr);
+    ASSERT_EQ(s16(call("FSpRstFLock", {spec})), 0);
+    EXPECT_EQ(s16(call("FSpDelete", {spec})), 0);
+
+    // PBHGetVInfoSync populates volume name, vRef, block count, block size, free blocks
+    uint32_t pb = mem.newPtr(128u, true), nameBuf = mem.newPtr(64u, true);
+    mem.write32(pb + 18u, nameBuf);
+    EXPECT_EQ(s16(call("PBHGetVInfoSync", {pb})), 0);
+    EXPECT_GT(mem.readPString(nameBuf).size(), 0u);
+    EXPECT_GT(mem.read16(pb + 40u), 0u);
+    EXPECT_GT(mem.read32(pb + 42u), 0u);
+    EXPECT_GT(mem.read16(pb + 54u), 0u);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
 } // namespace
 } // namespace mac

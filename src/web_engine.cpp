@@ -104,6 +104,7 @@ dialog {
 source, track, datalist { display: none !important; }
 picture { display: inline; }
 textarea[rows="1"] { height: auto; }
+input[data-mw-fs="content"], textarea[data-mw-fs="content"] { width: auto; height: auto; }
 figure { display: block; margin: 12px 20px; }
 figcaption { display: block; font-size: 0.9em; color: #525c70; margin-top: 4px; }
 blockquote { display: block; margin: 12px 24px; padding: 6px 12px; border-left: 3px solid #6b7fa3; color: #2b3446; background-color: #f6f8fc; }
@@ -169,6 +170,7 @@ dialog {
 source, track, datalist { display: none !important; }
 picture { display: inline; }
 textarea[rows="1"] { height: auto; }
+input[data-mw-fs="content"], textarea[data-mw-fs="content"] { width: auto; height: auto; }
 figure { display: block; margin: 12px 20px; }
 figcaption { display: block; font-size: 0.9em; color: #525c70; margin-top: 4px; }
 blockquote { display: block; margin: 12px 24px; padding: 6px 12px; border-left: 3px solid #6b7fa3; color: #2b3446; background-color: #f6f8fc; }
@@ -2877,7 +2879,7 @@ static bool evaluateCssSupportsDeclaration(const std::string& rawProp, const std
         "scroll-snap-type", "scroll-snap-align", "caret-color", "text-emphasis",
         "text-emphasis-style", "text-emphasis-color",
         "image-rendering", "-webkit-line-clamp", "line-clamp", "text-align-last",
-        "initial-letter", "content-visibility"
+        "initial-letter", "content-visibility", "field-sizing"
     };
     if (kSupportedProps.find(prop) == kSupportedProps.end()) return false;
 
@@ -5073,6 +5075,7 @@ struct SimpleCssToken {
     std::string tag;
     std::string id;
     std::vector<std::string> classes;
+    std::vector<std::pair<std::string, std::string>> attrs; // (name, value; empty value means presence-only)
 };
 
 static SimpleCssToken parseSimpleCssToken(const std::string& raw) {
@@ -5094,6 +5097,23 @@ static SimpleCssToken parseSimpleCssToken(const std::string& raw) {
                 if (kind == '#') tok.id = name;
                 else tok.classes.push_back(name);
             }
+        } else if (s[i] == '[') {
+            size_t cb = s.find(']', i + 1);
+            if (cb == std::string::npos) break;
+            std::string expr = trimASCII(s.substr(i + 1, cb - i - 1));
+            size_t eq = expr.find('=');
+            if (eq == std::string::npos) {
+                std::string k = toLowerASCII(trimASCII(expr));
+                if (!k.empty()) tok.attrs.push_back({k, ""});
+            } else {
+                std::string k = toLowerASCII(trimASCII(expr.substr(0, eq)));
+                std::string v = trimASCII(expr.substr(eq + 1));
+                if (v.size() >= 2 && ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\''))) {
+                    v = v.substr(1, v.size() - 2);
+                }
+                if (!k.empty()) tok.attrs.push_back({k, v});
+            }
+            i = cb + 1;
         } else if (s[i] == ':') {
             // Skip pseudo-class tokens like :hover / :open (not matched statically except ignored)
             ++i;
@@ -5130,6 +5150,7 @@ struct HtmlTagFrame {
     std::string tag;
     std::string id;
     std::string cls;
+    svg::SvgAttrMap attrs;
     bool skipFirstLetter = false;
     bool wrappedFirstLetter = false;
     bool wantFirstLetter = false;
@@ -5148,7 +5169,12 @@ static bool matchSimpleSelectorOnStack(const std::string& selRaw, const std::vec
         if (i >= sel.size()) break;
         if (sel[i] == '>') { nextDirect = true; ++i; continue; }
         size_t st = i;
-        while (i < sel.size() && !std::isspace(static_cast<unsigned char>(sel[i])) && sel[i] != '>') ++i;
+        bool inBr = false;
+        while (i < sel.size() && (inBr || (!std::isspace(static_cast<unsigned char>(sel[i])) && sel[i] != '>'))) {
+            if (sel[i] == '[') inBr = true;
+            else if (sel[i] == ']') inBr = false;
+            ++i;
+        }
         parts.push_back({sel.substr(st, i - st), nextDirect});
         nextDirect = false;
     }
@@ -5158,6 +5184,17 @@ static bool matchSimpleSelectorOnStack(const std::string& selRaw, const std::vec
         if (!tok.id.empty() && tok.id != f.id) return false;
         for (const auto& c : tok.classes) {
             if (!hasClassInAttr(f.cls, c)) return false;
+        }
+        for (const auto& av : tok.attrs) {
+            std::string actual = f.attrs.get(av.first.c_str());
+            if (av.first == "type" && f.tag == "input" && !f.attrs.has("type")) actual = "text";
+            if (av.second.empty()) {
+                if (!f.attrs.has(av.first.c_str())) return false;
+            } else if (av.first == "type") {
+                if (toLowerASCII(actual) != toLowerASCII(av.second)) return false;
+            } else if (actual != av.second) {
+                return false;
+            }
         }
         return true;
     };
@@ -8062,6 +8099,178 @@ static std::string applyCssSprint24Transforms(const std::string& html) {
     return work;
 }
 
+static std::string applyCssSprint25Transforms(const std::string& html) {
+    std::string lhtml = toLowerASCII(html);
+    bool hasStart = (lhtml.find("@starting-style") != std::string::npos);
+    bool hasFs = (lhtml.find("field-sizing") != std::string::npos);
+    if (!hasStart && !hasFs) return html;
+
+    std::vector<std::string> fsSelectors;
+    std::string startMetas;
+    std::function<std::string(const std::string&)> rewriteCss = [&](const std::string& css) -> std::string {
+        std::string outCss;
+        outCss.reserve(css.size() + 32);
+        size_t i = 0;
+        while (i < css.size()) {
+            size_t ps = skipCssWsAndComments(css, i);
+            outCss.append(css, i, ps - i);
+            if (ps >= css.size()) break;
+            size_t pe = findCssPreludeEnd(css, ps);
+            if (pe == std::string::npos) { outCss.append(css, ps, std::string::npos); break; }
+            std::string prelude = trimASCII(css.substr(ps, pe - ps));
+            if (css[pe] == ';') { outCss.append(css, ps, pe - ps + 1); i = pe + 1; continue; }
+            size_t closeB = findMatchingCssBrace(css, pe);
+            if (closeB == std::string::npos) { outCss.append(css, ps, std::string::npos); break; }
+            std::string body = css.substr(pe + 1, closeB - pe - 1);
+            std::string pLow = toLowerASCII(prelude);
+            if (pLow == "@starting-style") {
+                // Record @starting-style entry rules cleanly and strip block so litehtml keeps final rules
+                size_t bi = 0;
+                while (bi < body.size()) {
+                    size_t bp = skipCssWsAndComments(body, bi);
+                    if (bp >= body.size()) break;
+                    size_t bpe = findCssPreludeEnd(body, bp);
+                    if (bpe == std::string::npos) break;
+                    std::string bSel = trimASCII(body.substr(bp, bpe - bp));
+                    if (body[bpe] == ';') { bi = bpe + 1; continue; }
+                    size_t bcb = findMatchingCssBrace(body, bpe);
+                    if (bcb == std::string::npos) break;
+                    std::string bDecl = trimASCII(body.substr(bpe + 1, bcb - bpe - 1));
+                    if (!bSel.empty() && !bDecl.empty()) {
+                        startMetas += "<meta name=\"mw-start\" content=\"" + escapeHtml(bSel) + "|" + escapeHtml(bDecl) + "\">";
+                    }
+                    bi = bcb + 1;
+                }
+            } else if (!prelude.empty() && prelude[0] == '@') {
+                outCss += prelude + " {" + rewriteCss(body) + "}";
+            } else {
+                for (const auto& d : splitCssDeclarations(body)) {
+                    size_t cp = d.find(':');
+                    if (cp == std::string::npos) continue;
+                    std::string p = toLowerASCII(trimASCII(d.substr(0, cp)));
+                    std::string v = toLowerASCII(trimASCII(d.substr(cp + 1)));
+                    size_t imp = v.find("!important");
+                    if (imp != std::string::npos) v = trimASCII(v.substr(0, imp));
+                    if (p == "field-sizing" && v == "content") {
+                        for (const auto& sel : splitCssTopLevelList(prelude)) fsSelectors.push_back(trimASCII(sel));
+                    }
+                }
+                outCss.append(css, ps, closeB - ps + 1);
+            }
+            i = closeB + 1;
+        }
+        return outCss;
+    };
+
+    std::string work;
+    work.reserve(html.size() + startMetas.size() + 32);
+    size_t sp = 0;
+    while (sp < html.size()) {
+        size_t st = lhtml.find("<style", sp);
+        if (st == std::string::npos) { work.append(html, sp, html.size() - sp); break; }
+        size_t gt = html.find('>', st);
+        size_t en = (gt != std::string::npos) ? lhtml.find("</style>", gt + 1) : std::string::npos;
+        if (gt == std::string::npos || en == std::string::npos) { work.append(html, sp, html.size() - sp); break; }
+        work.append(html, sp, gt + 1 - sp);
+        work += rewriteCss(html.substr(gt + 1, en - (gt + 1)));
+        work.append(html, en, 8);
+        sp = en + 8;
+    }
+
+    if (hasFs) {
+        std::string out;
+        out.reserve(work.size() + 64);
+        std::vector<HtmlTagFrame> stack;
+        bool inRaw = false;
+        std::string rawTag;
+        size_t i = 0;
+        while (i < work.size()) {
+            if (work[i] == '<') {
+                if (work.compare(i, 4, "<!--") == 0) {
+                    size_t ce = work.find("-->", i + 4);
+                    if (ce == std::string::npos) { out.append(work, i, std::string::npos); break; }
+                    out.append(work, i, ce + 3 - i);
+                    i = ce + 3;
+                    continue;
+                }
+                size_t gt = work.find('>', i + 1);
+                if (gt == std::string::npos) { out.append(work, i, std::string::npos); break; }
+                std::string tagStr = work.substr(i, gt - i + 1);
+                if (tagStr.size() >= 3 && tagStr[1] == '/') {
+                    size_t ns = 2;
+                    while (ns < tagStr.size() && std::isspace(static_cast<unsigned char>(tagStr[ns]))) ++ns;
+                    size_t ne = ns;
+                    while (ne < tagStr.size() && (std::isalnum(static_cast<unsigned char>(tagStr[ne])) || tagStr[ne] == '-' || tagStr[ne] == '_')) ++ne;
+                    std::string ct = toLowerASCII(tagStr.substr(ns, ne - ns));
+                    if (inRaw && ct == rawTag) { inRaw = false; rawTag.clear(); }
+                    for (int k = static_cast<int>(stack.size()) - 1; k >= 0; --k) {
+                        if (stack[static_cast<size_t>(k)].tag == ct) { stack.resize(static_cast<size_t>(k)); break; }
+                    }
+                    out += tagStr;
+                    i = gt + 1;
+                    continue;
+                }
+                if (inRaw || (tagStr.size() >= 2 && (tagStr[1] == '!' || tagStr[1] == '?'))) {
+                    out += tagStr;
+                    i = gt + 1;
+                    continue;
+                }
+                size_t ns = 1, ne = 1;
+                while (ne < tagStr.size() && (std::isalnum(static_cast<unsigned char>(tagStr[ne])) || tagStr[ne] == '-' || tagStr[ne] == '_')) ++ne;
+                std::string ot = toLowerASCII(tagStr.substr(ns, ne - ns));
+                bool selfClose = (tagStr.size() >= 3 && tagStr[tagStr.size() - 2] == '/') || isVoidHtmlTag(ot);
+                if (ot == "script" || ot == "style" || ot == "title") {
+                    if (!selfClose) { inRaw = true; rawTag = ot; }
+                    out += tagStr;
+                    i = gt + 1;
+                    continue;
+                }
+                svg::SvgAttrMap am = svg::parseTagAttrs(tagStr.substr(1, tagStr.size() - 2));
+                HtmlTagFrame f; f.tag = ot; f.id = am.get("id"); f.cls = am.get("class"); f.attrs = am;
+                stack.push_back(f);
+                bool matchFs = false;
+                for (const auto& sel : fsSelectors) {
+                    if (matchSimpleSelectorOnStack(sel, stack)) { matchFs = true; break; }
+                }
+                if (!matchFs && am.has("style")) {
+                    for (const auto& d : splitCssDeclarations(am.get("style"))) {
+                        size_t cp = d.find(':');
+                        if (cp != std::string::npos &&
+                            toLowerASCII(trimASCII(d.substr(0, cp))) == "field-sizing") {
+                            std::string fv = toLowerASCII(trimASCII(d.substr(cp + 1)));
+                            size_t imp = fv.find("!important");
+                            if (imp != std::string::npos) fv = trimASCII(fv.substr(0, imp));
+                            if (fv == "content") { matchFs = true; break; }
+                        }
+                    }
+                }
+                if (matchFs && (ot == "input" || ot == "textarea")) {
+                    size_t ins = (tagStr.size() >= 3 && tagStr[tagStr.size() - 2] == '/') ? (tagStr.size() - 2) : (tagStr.size() - 1);
+                    tagStr.insert(ins, " data-mw-fs=\"content\"");
+                }
+                if (ot == "textarea" && !selfClose) { inRaw = true; rawTag = "textarea"; }
+                if (selfClose) stack.pop_back();
+                out += tagStr;
+                i = gt + 1;
+            } else {
+                size_t nextLt = work.find('<', i);
+                if (nextLt == std::string::npos) nextLt = work.size();
+                out.append(work, i, nextLt - i);
+                i = nextLt;
+            }
+        }
+        work = std::move(out);
+    }
+
+    if (!startMetas.empty()) {
+        std::string lw = toLowerASCII(work);
+        size_t headEnd = lw.find("</head>");
+        if (headEnd != std::string::npos) work.insert(headEnd, startMetas);
+        else work = startMetas + work;
+    }
+    return work;
+}
+
 static std::string preprocessHtmlCssForLitehtml(const std::string& html, int viewportW, int viewportH) {
     std::string lhtml = toLowerASCII(html);
     bool hasStyleTag = (lhtml.find("<style") != std::string::npos);
@@ -8097,6 +8306,8 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         lhtml.find("initial-letter") != std::string::npos ||
                         lhtml.find("content-visibility") != std::string::npos ||
                         lhtml.find("::highlight(") != std::string::npos ||
+                        lhtml.find("@starting-style") != std::string::npos ||
+                        lhtml.find("field-sizing") != std::string::npos ||
                         hasCssColor4Syntax(lhtml));
     bool hasPrefMedia = (lhtml.find("prefers-") != std::string::npos ||
                          lhtml.find("forced-colors") != std::string::npos);
@@ -8261,6 +8472,9 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
     if (lhtml.find(":has(") != std::string::npos ||
         (lhtml.find(":nth-child(") != std::string::npos && lhtml.find(" of ") != std::string::npos)) {
         work = applyHasAndNthChildOfSelectors(work);
+    }
+    if (lhtml.find("@starting-style") != std::string::npos || lhtml.find("field-sizing") != std::string::npos) {
+        work = applyCssSprint25Transforms(work);
     }
     if (lhtml.find("initial-letter") != std::string::npos || lhtml.find("content-visibility") != std::string::npos ||
         lhtml.find("::highlight(") != std::string::npos) {
@@ -14119,6 +14333,38 @@ void FormControlElement::get_content_size(litehtml::size& sz, litehtml::pixel_t 
         std::string txt;
         get_text(txt);
         if (!txt.empty()) { value = txt; defaultValue = txt; cursor = value.size(); }
+    }
+    // CSS field-sizing: content — size <input> / <textarea> directly to fit its text content!
+    if (const char* fs = get_attr("data-mw-fs"); fs && std::string(fs) == "content" &&
+        (kind == Kind::Text || kind == Kind::Password || kind == Kind::Date || kind == Kind::Time ||
+         kind == Kind::Number || kind == Kind::Textarea)) {
+        const std::string& sample = value.empty() ? placeholder : value;
+        if (kind == Kind::Textarea) {
+            int maxLineW = 24;
+            int lineCount = 1;
+            size_t st = 0;
+            while (st <= sample.size()) {
+                size_t nl = sample.find('\n', st);
+                std::string ln = (nl == std::string::npos) ? sample.substr(st) : sample.substr(st, nl - st);
+                maxLineW = std::max(maxLineW, BitmapFonts::stringWidth(FONT_GENEVA, ln));
+                if (nl == std::string::npos) break;
+                ++lineCount;
+                st = nl + 1;
+            }
+            int lh = std::max(14, BitmapFonts::lineHeight(FONT_GENEVA));
+            sz.width = litehtml::pixel_t(std::clamp(maxLineW + 18, 36, mw));
+            sz.height = litehtml::pixel_t(std::clamp(lineCount * lh + 10, 22, 400));
+            return;
+        }
+        int tw = BitmapFonts::stringWidth(FONT_GENEVA, sample);
+        if (TrueTypeFonts::instance().available()) {
+            int ttw = static_cast<int>(std::ceil(TrueTypeFonts::instance().measureText(
+                {TTFontFamily::Sans, 13.0f, false, false}, sample)));
+            tw = std::max(tw, ttw);
+        }
+        sz.width = litehtml::pixel_t(std::clamp(tw + 18, 36, mw));
+        sz.height = 22_px;
+        return;
     }
     std::string label;
     if (kind == Kind::Submit || kind == Kind::Reset || kind == Kind::Button) {
@@ -27564,6 +27810,299 @@ static const char* kWebApiPolyfillJS = R"JS(
       };
       Float16Array.of = function() { return new Float16Array(Array.prototype.slice.call(arguments)); };
       g.Float16Array = Float16Array;
+    }
+
+    // ===== Clean-Room TC39 Temporal Core & Async cookieStore API =====
+    if (typeof g.Temporal !== 'object' || !g.Temporal) {
+      function _p2(n) { return (n < 10 ? '0' : '') + n; }
+      function _p4(n) { var s = String(Math.abs(n)); while (s.length < 4) s = '0' + s; return (n < 0 ? '-' : '') + s; }
+      function _isLeap(y) { return (y % 4 === 0 && y % 100 !== 0) || (y % 400 === 0); }
+      function _daysInMonth(y, m) {
+        if (m === 2) return _isLeap(y) ? 29 : 28;
+        return (m === 4 || m === 6 || m === 9 || m === 11) ? 30 : 31;
+      }
+      // Howard Hinnant civil <-> days-since-epoch algorithms
+      function _daysFromCivil(y, m, d) {
+        var yr = y - (m <= 2 ? 1 : 0);
+        var era = Math.floor(yr / 400);
+        var yoe = yr - era * 400;
+        var doy = Math.floor((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5) + d - 1;
+        var doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+        return era * 146097 + doe - 719468;
+      }
+      function _civilFromDays(z) {
+        var zz = z + 719468;
+        var era = Math.floor(zz / 146097);
+        var doe = zz - era * 146097;
+        var yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
+        var y = yoe + era * 400;
+        var doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+        var mp = Math.floor((5 * doy + 2) / 153);
+        var d = doy - Math.floor((153 * mp + 2) / 5) + 1;
+        var m = mp + (mp < 10 ? 3 : -9);
+        y += (m <= 2 ? 1 : 0);
+        return { year: y, month: m, day: d };
+      }
+
+      function Duration(y, mo, w, d, h, mi, s, ms) {
+        this.years = Number(y) || 0; this.months = Number(mo) || 0; this.weeks = Number(w) || 0;
+        this.days = Number(d) || 0; this.hours = Number(h) || 0; this.minutes = Number(mi) || 0;
+        this.seconds = Number(s) || 0; this.milliseconds = Number(ms) || 0;
+      }
+      Duration.from = function(v) {
+        if (v instanceof Duration) return new Duration(v.years, v.months, v.weeks, v.days, v.hours, v.minutes, v.seconds, v.milliseconds);
+        if (typeof v === 'string') {
+          var m = v.match(/^(-?)P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$/i);
+          if (!m) throw new RangeError('Invalid ISO Duration: ' + v);
+          var sg = m[1] === '-' ? -1 : 1;
+          var secF = m[8] ? Number(m[8]) : 0;
+          var secI = Math.floor(secF), msI = Math.round((secF - secI) * 1000);
+          return new Duration(sg * (Number(m[2]) || 0), sg * (Number(m[3]) || 0), sg * (Number(m[4]) || 0),
+                              sg * (Number(m[5]) || 0), sg * (Number(m[6]) || 0), sg * (Number(m[7]) || 0),
+                              sg * secI, sg * msI);
+        }
+        v = v || {};
+        return new Duration(v.years, v.months, v.weeks, v.days, v.hours, v.minutes, v.seconds, v.milliseconds);
+      };
+      Duration.prototype.negated = function() {
+        return new Duration(-this.years, -this.months, -this.weeks, -this.days, -this.hours, -this.minutes, -this.seconds, -this.milliseconds);
+      };
+      Duration.prototype.abs = function() {
+        return new Duration(Math.abs(this.years), Math.abs(this.months), Math.abs(this.weeks), Math.abs(this.days),
+                            Math.abs(this.hours), Math.abs(this.minutes), Math.abs(this.seconds), Math.abs(this.milliseconds));
+      };
+      Duration.prototype.total = function(opts) {
+        var unit = (typeof opts === 'string') ? opts : (opts && opts.unit);
+        var ms = (((this.days + this.weeks * 7) * 24 + this.hours) * 60 + this.minutes) * 60000 + this.seconds * 1000 + this.milliseconds;
+        if (unit === 'millisecond' || unit === 'milliseconds') return ms;
+        if (unit === 'second' || unit === 'seconds') return ms / 1000;
+        if (unit === 'minute' || unit === 'minutes') return ms / 60000;
+        if (unit === 'hour' || unit === 'hours') return ms / 3600000;
+        return ms / 86400000;
+      };
+      Duration.prototype.toString = function() {
+        var neg = (this.years < 0 || this.months < 0 || this.weeks < 0 || this.days < 0 || this.hours < 0 || this.minutes < 0 || this.seconds < 0 || this.milliseconds < 0);
+        var a = this.abs();
+        var s = (neg ? '-P' : 'P');
+        if (a.years) s += a.years + 'Y';
+        if (a.months) s += a.months + 'M';
+        if (a.weeks) s += a.weeks + 'W';
+        if (a.days) s += a.days + 'D';
+        if (a.hours || a.minutes || a.seconds || a.milliseconds) {
+          s += 'T';
+          if (a.hours) s += a.hours + 'H';
+          if (a.minutes) s += a.minutes + 'M';
+          if (a.seconds || a.milliseconds) s += (a.seconds + a.milliseconds / 1000) + 'S';
+        }
+        return (s === 'P' || s === '-P') ? 'PT0S' : s;
+      };
+
+      function PlainDate(y, m, d) {
+        this.year = Math.trunc(Number(y));
+        this.month = Math.trunc(Number(m));
+        this.day = Math.trunc(Number(d));
+        if (this.month < 1 || this.month > 12 || this.day < 1 || this.day > _daysInMonth(this.year, this.month)) {
+          throw new RangeError('Invalid PlainDate');
+        }
+        this.inLeapYear = _isLeap(this.year);
+        this.daysInMonth = _daysInMonth(this.year, this.month);
+        this.daysInYear = this.inLeapYear ? 366 : 365;
+        this.dayOfYear = _daysFromCivil(this.year, this.month, this.day) - _daysFromCivil(this.year, 1, 1) + 1;
+        var dow = (_daysFromCivil(this.year, this.month, this.day) + 4) % 7; // 0=Sun..6=Sat
+        if (dow < 0) dow += 7;
+        this.dayOfWeek = dow === 0 ? 7 : dow; // ISO 1=Mon..7=Sun
+      }
+      PlainDate.from = function(v) {
+        if (v instanceof PlainDate) return new PlainDate(v.year, v.month, v.day);
+        if (typeof v === 'string') {
+          var m = v.match(/^(-?\d{4,})-(\d{2})-(\d{2})/);
+          if (!m) throw new RangeError('Invalid PlainDate string: ' + v);
+          return new PlainDate(Number(m[1]), Number(m[2]), Number(m[3]));
+        }
+        return new PlainDate(v.year, v.month, v.day);
+      };
+      PlainDate.compare = function(a, b) {
+        var da = PlainDate.from(a), db = PlainDate.from(b);
+        var za = _daysFromCivil(da.year, da.month, da.day), zb = _daysFromCivil(db.year, db.month, db.day);
+        return za < zb ? -1 : (za > zb ? 1 : 0);
+      };
+      PlainDate.prototype.add = function(dur) {
+        var du = Duration.from(dur);
+        var y = this.year + du.years, m = this.month + du.months;
+        while (m > 12) { m -= 12; y++; }
+        while (m < 1) { m += 12; y--; }
+        var d = Math.min(this.day, _daysInMonth(y, m));
+        var days = _daysFromCivil(y, m, d) + du.days + du.weeks * 7;
+        var c = _civilFromDays(days);
+        return new PlainDate(c.year, c.month, c.day);
+      };
+      PlainDate.prototype.subtract = function(dur) { return this.add(Duration.from(dur).negated()); };
+      PlainDate.prototype.until = function(other) {
+        var o = PlainDate.from(other);
+        return new Duration(0, 0, 0, _daysFromCivil(o.year, o.month, o.day) - _daysFromCivil(this.year, this.month, this.day), 0, 0, 0, 0);
+      };
+      PlainDate.prototype.since = function(other) {
+        var o = PlainDate.from(other);
+        return new Duration(0, 0, 0, _daysFromCivil(this.year, this.month, this.day) - _daysFromCivil(o.year, o.month, o.day), 0, 0, 0, 0);
+      };
+      PlainDate.prototype.equals = function(other) { return PlainDate.compare(this, other) === 0; };
+      PlainDate.prototype.toString = function() { return _p4(this.year) + '-' + _p2(this.month) + '-' + _p2(this.day); };
+
+      function PlainTime(h, mi, s, ms) {
+        this.hour = Math.trunc(Number(h) || 0);
+        this.minute = Math.trunc(Number(mi) || 0);
+        this.second = Math.trunc(Number(s) || 0);
+        this.millisecond = Math.trunc(Number(ms) || 0);
+      }
+      PlainTime.from = function(v) {
+        if (v instanceof PlainTime) return new PlainTime(v.hour, v.minute, v.second, v.millisecond);
+        if (typeof v === 'string') {
+          var m = v.match(/(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?/);
+          if (!m) throw new RangeError('Invalid PlainTime string: ' + v);
+          var ms = m[4] ? Number((m[4] + '000').slice(0, 3)) : 0;
+          return new PlainTime(Number(m[1]), Number(m[2]), Number(m[3] || 0), ms);
+        }
+        return new PlainTime(v.hour, v.minute, v.second, v.millisecond);
+      };
+      PlainTime.prototype.add = function(dur) {
+        var du = Duration.from(dur);
+        var cur = ((this.hour * 60 + this.minute) * 60 + this.second) * 1000 + this.millisecond;
+        var addMs = ((du.hours * 60 + du.minutes) * 60 + du.seconds) * 1000 + du.milliseconds;
+        var t = ((cur + addMs) % 86400000 + 86400000) % 86400000;
+        var h = Math.floor(t / 3600000); t %= 3600000;
+        var mi = Math.floor(t / 60000); t %= 60000;
+        var s = Math.floor(t / 1000); t %= 1000;
+        return new PlainTime(h, mi, s, t);
+      };
+      PlainTime.prototype.subtract = function(dur) { return this.add(Duration.from(dur).negated()); };
+      PlainTime.prototype.equals = function(o) {
+        var ot = PlainTime.from(o);
+        return this.hour === ot.hour && this.minute === ot.minute && this.second === ot.second && this.millisecond === ot.millisecond;
+      };
+      PlainTime.prototype.toString = function() {
+        var s = _p2(this.hour) + ':' + _p2(this.minute) + ':' + _p2(this.second);
+        if (this.millisecond) s += '.' + String(this.millisecond).padStart(3, '0').replace(/0+$/, '');
+        return s;
+      };
+
+      function PlainDateTime(y, m, d, h, mi, s, ms) {
+        var pd = new PlainDate(y, m, d);
+        var pt = new PlainTime(h, mi, s, ms);
+        this.year = pd.year; this.month = pd.month; this.day = pd.day;
+        this.dayOfWeek = pd.dayOfWeek; this.dayOfYear = pd.dayOfYear;
+        this.daysInMonth = pd.daysInMonth; this.inLeapYear = pd.inLeapYear;
+        this.hour = pt.hour; this.minute = pt.minute; this.second = pt.second; this.millisecond = pt.millisecond;
+      }
+      PlainDateTime.from = function(v) {
+        if (typeof v === 'string') {
+          var pd = PlainDate.from(v);
+          var pt = v.indexOf('T') >= 0 || v.indexOf(' ') >= 0 ? PlainTime.from(v) : new PlainTime(0, 0, 0, 0);
+          return new PlainDateTime(pd.year, pd.month, pd.day, pt.hour, pt.minute, pt.second, pt.millisecond);
+        }
+        return new PlainDateTime(v.year, v.month, v.day, v.hour, v.minute, v.second, v.millisecond);
+      };
+      PlainDateTime.prototype.toPlainDate = function() { return new PlainDate(this.year, this.month, this.day); };
+      PlainDateTime.prototype.toPlainTime = function() { return new PlainTime(this.hour, this.minute, this.second, this.millisecond); };
+      PlainDateTime.prototype.add = function(dur) {
+        var du = Duration.from(dur);
+        var baseMs = _daysFromCivil(this.year, this.month, this.day) * 86400000 +
+                     ((this.hour * 60 + this.minute) * 60 + this.second) * 1000 + this.millisecond;
+        var deltaMs = (((du.days + du.weeks * 7) * 24 + du.hours) * 60 + du.minutes) * 60000 + du.seconds * 1000 + du.milliseconds;
+        var total = baseMs + deltaMs;
+        var days = Math.floor(total / 86400000);
+        var rem = total - days * 86400000;
+        var c = _civilFromDays(days);
+        var pd = new PlainDate(c.year, c.month, c.day).add({ years: du.years, months: du.months });
+        var h = Math.floor(rem / 3600000); rem %= 3600000;
+        var mi = Math.floor(rem / 60000); rem %= 60000;
+        var s = Math.floor(rem / 1000); rem %= 1000;
+        return new PlainDateTime(pd.year, pd.month, pd.day, h, mi, s, rem);
+      };
+      PlainDateTime.prototype.subtract = function(dur) { return this.add(Duration.from(dur).negated()); };
+      PlainDateTime.prototype.toString = function() { return this.toPlainDate().toString() + 'T' + this.toPlainTime().toString(); };
+
+      function Instant(epochNs) {
+        this.epochNanoseconds = BigInt(epochNs);
+        this.epochMilliseconds = Number(this.epochNanoseconds / BigInt(1000000));
+      }
+      Instant.fromEpochMilliseconds = function(ms) { return new Instant(BigInt(Math.trunc(Number(ms))) * BigInt(1000000)); };
+      Instant.from = function(v) {
+        if (v instanceof Instant) return new Instant(v.epochNanoseconds);
+        var ms = Date.parse(String(v));
+        if (isNaN(ms)) throw new RangeError('Invalid Instant: ' + v);
+        return Instant.fromEpochMilliseconds(ms);
+      };
+      Instant.prototype.add = function(dur) {
+        var ms = Duration.from(dur).total({ unit: 'milliseconds' });
+        return Instant.fromEpochMilliseconds(this.epochMilliseconds + ms);
+      };
+      Instant.prototype.subtract = function(dur) { return this.add(Duration.from(dur).negated()); };
+      Instant.prototype.until = function(o) { return new Duration(0, 0, 0, 0, 0, 0, 0, Instant.from(o).epochMilliseconds - this.epochMilliseconds); };
+      Instant.prototype.since = function(o) { return new Duration(0, 0, 0, 0, 0, 0, 0, this.epochMilliseconds - Instant.from(o).epochMilliseconds); };
+      Instant.prototype.toString = function() { return new Date(this.epochMilliseconds).toISOString(); };
+
+      g.Temporal = {
+        Duration: Duration,
+        PlainDate: PlainDate,
+        PlainTime: PlainTime,
+        PlainDateTime: PlainDateTime,
+        Instant: Instant,
+        Now: {
+          instant: function() { return Instant.fromEpochMilliseconds(Date.now()); },
+          plainDateISO: function() { var d = new Date(); return new PlainDate(d.getFullYear(), d.getMonth() + 1, d.getDate()); },
+          plainTimeISO: function() { var d = new Date(); return new PlainTime(d.getHours(), d.getMinutes(), d.getSeconds(), d.getMilliseconds()); },
+          plainDateTimeISO: function() { var d = new Date(); return new PlainDateTime(d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds(), d.getMilliseconds()); },
+          timeZoneId: function() { return 'UTC'; }
+        }
+      };
+    }
+
+    if (!g.cookieStore) {
+      function _parseCookies() {
+        var raw = (g.document && typeof g.document.cookie === 'string') ? g.document.cookie : '';
+        var out = [];
+        if (!raw) return out;
+        raw.split(';').forEach(function(part) {
+          var s = part.trim();
+          if (!s) return;
+          var eq = s.indexOf('=');
+          if (eq < 0) return;
+          out.push({ name: s.slice(0, eq).trim(), value: s.slice(eq + 1).trim(), path: '/' });
+        });
+        return out;
+      }
+      g.cookieStore = {
+        get: function(nameOrOpts) {
+          var want = (typeof nameOrOpts === 'string') ? nameOrOpts : (nameOrOpts && nameOrOpts.name);
+          var list = _parseCookies();
+          for (var i = 0; i < list.length; i++) if (list[i].name === want) return Promise.resolve(list[i]);
+          return Promise.resolve(null);
+        },
+        getAll: function(nameOrOpts) {
+          var list = _parseCookies();
+          if (nameOrOpts === undefined) return Promise.resolve(list);
+          var want = (typeof nameOrOpts === 'string') ? nameOrOpts : (nameOrOpts && nameOrOpts.name);
+          if (!want) return Promise.resolve(list);
+          return Promise.resolve(list.filter(function(c) { return c.name === want; }));
+        },
+        set: function(nameOrOpts, value) {
+          if (!g.document) return Promise.resolve();
+          var opts = (typeof nameOrOpts === 'object' && nameOrOpts !== null) ? nameOrOpts : { name: nameOrOpts, value: value };
+          var c = String(opts.name) + '=' + String(opts.value === undefined ? '' : opts.value);
+          c += '; path=' + String(opts.path || '/');
+          if (opts.expires !== undefined) c += '; expires=' + new Date(opts.expires).toUTCString();
+          if (opts.sameSite) c += '; SameSite=' + String(opts.sameSite);
+          g.document.cookie = c;
+          return Promise.resolve();
+        },
+        delete: function(nameOrOpts) {
+          if (!g.document) return Promise.resolve();
+          var name = (typeof nameOrOpts === 'string') ? nameOrOpts : (nameOrOpts && nameOrOpts.name);
+          var path = (typeof nameOrOpts === 'object' && nameOrOpts && nameOrOpts.path) ? nameOrOpts.path : '/';
+          g.document.cookie = String(name) + '=; Max-Age=0; path=' + path;
+          return Promise.resolve();
+        }
+      };
     }
 
     // ===== Clean-Room Web Audio API =====

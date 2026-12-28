@@ -10283,5 +10283,321 @@ TEST(ToolboxAppsTest, WorkingDirFileLockAndPBHGetVInfo68k) {
     EXPECT_GT(mem.read32(at(VI_DIR)), 0u);
 }
 
+TEST(ToolboxAppsTest, ColorQDArithmeticTransparentModesOpColorAndCPixel68k) {
+    // Verifies Sprint 25:
+    // _RGBForeColor/_RGBBackColor/_GetForeColor/_GetBackColor/_OpColor/_HiliteColor,
+    // _SetCPixel/_GetCPixel, and CopyBits blend(32)/addPin(33)/subPin(35)/transparent(36)/adMax(37)/adMin(39).
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t WINR = -16, WIN = -20, GW = -24, PM = -28, BASE = -32;
+    constexpr int16_t GW_DST = -144, PM_DST = -148, BASE_DST = -152, R_FULL = -160;
+    constexpr int16_t C_IN = -40, C_OUT_FG = -48, C_OUT_BG = -56, C_PIX = -64, C_OP = -72;
+    constexpr int16_t R_SRC = -80, R_DST = -88, E_GW = -90;
+    constexpr int16_t C_BLEND = -98, C_ADDPIN = -106, C_SUBPIN = -114;
+    constexpr int16_t C_ADMAX = -122, C_ADMIN = -130, C_TRANS = -138;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+    a.trap(0xA912);
+
+    // Open visible CGrafPort window {20, 20, 180, 260}
+    a.moveW_imm_a5(20, WINR + 0); a.moveW_imm_a5(20, WINR + 2); a.moveW_imm_a5(180, WINR + 4); a.moveW_imm_a5(260, WINR + 6);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(WINR); a.pea_pc("cqd_title");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(0); a.moveL_imm_to_sp(0xFFFFFFFFu);
+    a.moveW_imm_to_sp(0); a.clrL_to_sp(); a.trap(0xAA45);
+    a.moveL_from_sp(6); a.moveL_d_a5(6, WIN);
+    a.moveL_d_to_sp(6); a.trap(0xA873);
+
+    auto setRGB = [&](int16_t off, uint16_t r, uint16_t g, uint16_t b) {
+        a.moveW_imm_a5(static_cast<int16_t>(r), off + 0);
+        a.moveW_imm_a5(static_cast<int16_t>(g), off + 2);
+        a.moveW_imm_a5(static_cast<int16_t>(b), off + 4);
+    };
+
+    // RGBForeColor/GetForeColor & RGBBackColor/GetBackColor & HiliteColor
+    setRGB(C_IN, 0xFFFF, 0x0000, 0x8000);
+    a.pea_a5(C_IN); a.trap(0xAA14);
+    a.pea_a5(C_OUT_FG); a.trap(0xAA19);
+    setRGB(C_IN, 0xFFFF, 0xFFFF, 0xFFFF);
+    a.pea_a5(C_IN); a.trap(0xAA15);
+    a.pea_a5(C_OUT_BG); a.trap(0xAA1A);
+    a.pea_a5(C_IN); a.trap(0xAA22); // _HiliteColor
+
+    // _SetCPixel / _GetCPixel round-trip at (4, 4) -> bright red
+    setRGB(C_IN, 0xFFFF, 0x0000, 0x0000);
+    a.moveW_imm_to_sp(4); a.moveW_imm_to_sp(4); a.pea_a5(C_IN); a.trap(0xAA16);
+    a.moveW_imm_to_sp(4); a.moveW_imm_to_sp(4); a.pea_a5(C_PIX); a.trap(0xAA17);
+
+    // Paint background gray (128, 128, 128) in rect {16, 0, 48, 220}
+    setRGB(C_IN, 0x8000, 0x8000, 0x8000);
+    a.pea_a5(C_IN); a.trap(0xAA14);
+    a.moveW_imm_a5(16, R_DST + 0); a.moveW_imm_a5(0, R_DST + 2); a.moveW_imm_a5(48, R_DST + 4); a.moveW_imm_a5(220, R_DST + 6);
+    a.pea_a5(R_DST); a.trap(0xA8A2); // _PaintRect
+
+    // Restore white RGBBackColor (transparent color key!)
+    setRGB(C_IN, 0xFFFF, 0xFFFF, 0xFFFF);
+    a.pea_a5(C_IN); a.trap(0xAA15);
+
+    // Create 32-bit 16x16 offscreen GWorld: fill left half with (200, 100, 50), right half white (255,255,255)
+    a.moveW_imm_a5(0, R_SRC + 0); a.moveW_imm_a5(0, R_SRC + 2); a.moveW_imm_a5(16, R_SRC + 4); a.moveW_imm_a5(16, R_SRC + 6);
+    a.clrW_to_sp(); a.pea_a5(GW); a.moveW_imm_to_sp(32); a.pea_a5(R_SRC);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.clrL_to_sp();
+    a.moveL_imm_d(0x00160000u, 0); a.trap(0xAB1D); a.moveW_from_sp(0); a.moveW_d_a5(0, E_GW);
+    a.clrL_to_sp(); a.moveL_a5_to_sp(GW); a.moveL_imm_d(0x00040017u, 0); a.trap(0xAB1D); a.moveL_from_sp(0); a.moveL_d_a5(0, PM);
+    a.clrL_to_sp(); a.moveL_a5_to_sp(PM); a.moveL_imm_d(0x0004000Fu, 0); a.trap(0xAB1D); a.moveL_from_sp(0); a.moveL_d_a5(0, BASE);
+
+    a.moveL_a5_a(BASE, 0);
+    a.moveW_imm_d(15, 2); // 16 rows
+    a.label("cqd_row");
+    a.moveL_imm_d(0x00C86432u, 3); // (200, 100, 50)
+    a.moveW_imm_d(7, 1); a.label("cqd_l"); a.emit16(0x20C3); a.dbra(1, "cqd_l");
+    a.moveL_imm_d(0x00FFFFFFu, 3); // white (transparent key)
+    a.moveW_imm_d(7, 1); a.label("cqd_r"); a.emit16(0x20C3); a.dbra(1, "cqd_r");
+    a.dbra(2, "cqd_row");
+
+    // Create 32-bit 160x48 destination GWorld filled with gray (128, 128, 128)
+    a.moveW_imm_a5(0, R_FULL + 0); a.moveW_imm_a5(0, R_FULL + 2); a.moveW_imm_a5(48, R_FULL + 4); a.moveW_imm_a5(160, R_FULL + 6);
+    a.clrW_to_sp(); a.pea_a5(GW_DST); a.moveW_imm_to_sp(32); a.pea_a5(R_FULL);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.clrL_to_sp();
+    a.moveL_imm_d(0x00160000u, 0); a.trap(0xAB1D); a.tstW_from_sp();
+    a.clrL_to_sp(); a.moveL_a5_to_sp(GW_DST); a.moveL_imm_d(0x00040017u, 0); a.trap(0xAB1D); a.moveL_from_sp(0); a.moveL_d_a5(0, PM_DST);
+    a.clrL_to_sp(); a.moveL_a5_to_sp(PM_DST); a.moveL_imm_d(0x0004000Fu, 0); a.trap(0xAB1D); a.moveL_from_sp(0); a.moveL_d_a5(0, BASE_DST);
+    a.moveL_a5_a(BASE_DST, 0);
+    a.moveL_imm_d(0x00808080u, 3);
+    a.moveW_imm_d(160 * 48 - 1, 1);
+    a.label("cqd_dfill"); a.emit16(0x20C3); a.dbra(1, "cqd_dfill");
+
+    // SetGWorld(GW_DST, nil) + white RGBBackColor (transparent color key!)
+    a.moveL_a5_to_sp(GW_DST); a.clrL_to_sp(); a.moveL_imm_d(0x00080006u, 0); a.trap(0xAB1D);
+    setRGB(C_IN, 0xFFFF, 0xFFFF, 0xFFFF);
+    a.pea_a5(C_IN); a.trap(0xAA15);
+
+    auto blitMode = [&](int16_t dstX, int16_t mode, uint16_t opR, uint16_t opG, uint16_t opB, int16_t sampleOff) {
+        setRGB(C_OP, opR, opG, opB);
+        a.pea_a5(C_OP); a.trap(0xAA21); // _OpColor
+        a.moveW_imm_a5(20, R_DST + 0); a.moveW_imm_a5(dstX, R_DST + 2);
+        a.moveW_imm_a5(36, R_DST + 4); a.moveW_imm_a5(static_cast<int16_t>(dstX + 16), R_DST + 6);
+        a.moveL_a5_a(PM, 0); a.emit16(0x2050); a.moveL_a_to_sp(0);
+        a.moveL_a5_a(PM_DST, 0); a.emit16(0x2050); a.moveL_a_to_sp(0);
+        a.pea_a5(R_SRC); a.pea_a5(R_DST); a.moveW_imm_to_sp(mode); a.clrL_to_sp();
+        a.trap(0xA8EC);
+        // Sample directly from 32-bit GW_DST buffer at (sx, 28) (rowBytes = 640)
+        int16_t sx = static_cast<int16_t>(dstX + ((mode == 36) ? 12 : 4));
+        a.moveL_a5_a(BASE_DST, 0);
+        a.emit16(0x2B68); a.emit16(static_cast<uint16_t>(28 * 640 + sx * 4)); a.emit16(static_cast<uint16_t>(sampleOff));
+    };
+    blitMode(8,   32, 0x8000, 0x8000, 0x8000, C_BLEND);
+    blitMode(32,  33, 0xC000, 0xC000, 0xC000, C_ADDPIN);
+    blitMode(56,  35, 0x2000, 0x2000, 0x2000, C_SUBPIN);
+    blitMode(80,  37, 0x0000, 0x0000, 0x0000, C_ADMAX);
+    blitMode(104, 39, 0x0000, 0x0000, 0x0000, C_ADMIN);
+    blitMode(128, 36, 0x0000, 0x0000, 0x0000, C_TRANS);
+
+    a.moveL_a5_to_sp(GW); a.moveL_imm_d(0x00040004u, 0); a.trap(0xAB1D);
+    a.moveL_a5_to_sp(GW_DST); a.moveL_imm_d(0x00040004u, 0); a.trap(0xAB1D);
+    a.trap(0xA9F4);
+
+    a.align2();
+    a.label("cqd_title"); a.emitPString("CQDModes"); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("CQDModesS25Test", rf, err)) << err;
+    for (int f = 0; f < 6 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_GW))), 0);
+    EXPECT_EQ(mem.read16(at(C_OUT_FG + 0)), 0xFFFFu);
+    EXPECT_EQ(mem.read16(at(C_OUT_FG + 2)), 0x0000u);
+    EXPECT_EQ(mem.read16(at(C_OUT_FG + 4)), 0x8000u);
+    EXPECT_EQ(mem.read16(at(C_OUT_BG + 0)), 0xFFFFu);
+    EXPECT_GT(mem.read16(at(C_PIX + 0)), 0xD000u);
+    EXPECT_LT(mem.read16(at(C_PIX + 2)), 0x2000u);
+
+    auto r8 = [&](int16_t o) { return (mem.read32(at(o)) >> 16) & 0xFFu; };
+    auto g8 = [&](int16_t o) { return (mem.read32(at(o)) >> 8) & 0xFFu; };
+    auto b8 = [&](int16_t o) { return mem.read32(at(o)) & 0xFFu; };
+
+    // Src=(200,100,50), Dst=(128,128,128)
+    EXPECT_GT(r8(C_BLEND), 140u);  EXPECT_LT(r8(C_BLEND), 190u);
+    EXPECT_LE(r8(C_ADDPIN), 205u); EXPECT_GE(r8(C_ADDPIN), 175u); // pinned near 192
+    EXPECT_LE(r8(C_SUBPIN), 48u);  EXPECT_GE(r8(C_SUBPIN), 20u);  // pinned near 32
+    EXPECT_GE(r8(C_ADMAX), 185u);  EXPECT_GE(g8(C_ADMAX), 115u);  // max(200,128), max(100,128)
+    EXPECT_LE(r8(C_ADMIN), 140u);  EXPECT_LE(b8(C_ADMIN), 65u);   // min(200,128), min(50,128)
+    // Transparent skipped white right-half -> gray destination preserved
+    EXPECT_NEAR(static_cast<double>(r8(C_TRANS)), 128.0, 2.0);
+    EXPECT_NEAR(static_cast<double>(g8(C_TRANS)), 128.0, 2.0);
+    EXPECT_NEAR(static_cast<double>(b8(C_TRANS)), 128.0, 2.0);
+}
+
+TEST(ToolboxAppsTest, MemoryManagerZoneHeapIntrospectionAndStackSpace68k) {
+    // Verifies Sprint 25:
+    // SysZone ($02A6), ApplZone ($02AA), GetZone (0xA11A), SetZone (0xA01B),
+    // FreeMem (0xA01C), MaxBlock (0xA061), CompactMem (0xA04C), PurgeMem (0xA04D),
+    // MaxMem (0xA11D), StackSpace (0xA065), MoreMasters (0xA036), ReserveMem (0xA040).
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t SYSZ = -12, APPLZ = -16, GETZ0 = -20, GETZ1 = -24, GETZ2 = -28;
+    constexpr int16_t FREE0 = -32, FREE1 = -36, FREE2 = -40, MAXB = -44, COMP = -48, PURG = -52;
+    constexpr int16_t MAXM = -56, STKSP = -60, E_MM = -62, E_RM = -64, HDL = -68;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+
+    a.emit16(0x2B78); a.emit16(0x02A6); a.emit16(static_cast<uint16_t>(SYSZ));
+    a.emit16(0x2B78); a.emit16(0x02AA); a.emit16(static_cast<uint16_t>(APPLZ));
+    a.trap(0xA11A); a.moveL_a_a5(0, GETZ0);
+
+    // SetZone -> GetZone round-trip, then restore
+    a.moveL_imm_d(0x00123400u, 0); a.emit16(0x2040); a.trap(0xA01B); // MOVEA.L D0,A0; _SetZone
+    a.trap(0xA11A); a.moveL_a_a5(0, GETZ1);
+    a.moveL_a5_a(APPLZ, 0); a.trap(0xA01B);
+    a.trap(0xA11A); a.moveL_a_a5(0, GETZ2);
+
+    a.trap(0xA01C); a.moveL_d_a5(0, FREE0);
+    a.trap(0xA061); a.moveL_d_a5(0, MAXB);
+    a.moveL_imm_d(64u, 0); a.trap(0xA04C); a.moveL_d_a5(0, COMP);
+    a.moveL_imm_d(64u, 0); a.trap(0xA04D); a.moveL_d_a5(0, PURG);
+    a.trap(0xA11D); a.moveL_d_a5(0, MAXM);
+    a.trap(0xA065); a.moveL_d_a5(0, STKSP);
+    a.trap(0xA036); a.moveW_d_a5(0, E_MM);
+    a.moveL_imm_d(128u, 0); a.trap(0xA040); a.moveW_d_a5(0, E_RM);
+
+    // Allocate 4096B handle -> FreeMem drops -> DisposeHandle -> FreeMem recovers
+    a.moveL_imm_d(4096u, 0); a.trap(0xA122); a.moveL_a_a5(0, HDL);
+    a.trap(0xA01C); a.moveL_d_a5(0, FREE1);
+    a.moveL_a5_a(HDL, 0); a.trap(0xA023);
+    a.trap(0xA01C); a.moveL_d_a5(0, FREE2);
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("MemZoneS25Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_NE(mem.read32(at(SYSZ)), 0u);
+    EXPECT_EQ(mem.read32(at(APPLZ)), mem.read32(at(SYSZ)));
+    EXPECT_EQ(mem.read32(at(GETZ0)), mem.read32(at(APPLZ)));
+    EXPECT_EQ(mem.read32(at(GETZ1)), 0x00123400u);
+    EXPECT_EQ(mem.read32(at(GETZ2)), mem.read32(at(APPLZ)));
+
+    EXPECT_GT(mem.read32(at(FREE0)), 0u);
+    EXPECT_GT(mem.read32(at(MAXB)), 0u);
+    EXPECT_LE(mem.read32(at(MAXB)), mem.read32(at(FREE0)));
+    EXPECT_GT(mem.read32(at(COMP)), 0u);
+    EXPECT_GT(mem.read32(at(PURG)), 0u);
+    EXPECT_GT(mem.read32(at(MAXM)), 0u);
+    EXPECT_GT(mem.read32(at(STKSP)), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_MM))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_RM))), 0);
+
+    EXPECT_LT(mem.read32(at(FREE1)), mem.read32(at(FREE0)));
+    EXPECT_GE(mem.read32(at(FREE2)), mem.read32(at(FREE0)));
+}
+
+TEST(ToolboxAppsTest, EventManagerFlushStopMaskOSEventAvailAndTimes68k) {
+    // Verifies Sprint 25:
+    // GetDblTime ($02F0), GetCaretTime ($02F4), _PostEvent (0xA02F), _OSEventAvail (0xA030),
+    // _EventAvail (0xA971), _FlushEvents (0xA032) honoring eventMask + stopMask, _GetOSEvent (0xA031),
+    // and _SystemEdit (0xA9B6).
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t EV = -24;
+    constexpr int16_t DBL_T = -28, CAR_T = -32;
+    constexpr int16_t OSA_ERR = -34, OSA_WHAT = -36, OSA_MSG = -40;
+    constexpr int16_t EVA_OK = -42, EVA_WHAT = -44;
+    constexpr int16_t FL_STOP = -46, FL_ALL = -48;
+    constexpr int16_t GO_ERR1 = -50, GO_WHAT1 = -52, GO_ERR2 = -54, SYSED = -56;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+
+    // Low-mem DoubleTime ($02F0) & CaretTime ($02F4)
+    a.emit16(0x2B78); a.emit16(0x02F0); a.emit16(static_cast<uint16_t>(DBL_T));
+    a.emit16(0x2B78); a.emit16(0x02F4); a.emit16(static_cast<uint16_t>(CAR_T));
+
+    // Post mouseDown(1), keyDown(3,'A'), keyUp(4,'A'), autoKey(5,'B')
+    auto post = [&](uint16_t what, uint32_t msg) {
+        a.moveW_imm_d(static_cast<int16_t>(what), 0); a.emit16(0x2040); // MOVEA.L D0,A0
+        a.moveL_imm_d(msg, 0); a.trap(0xA02F);
+    };
+    post(1, 0x11u);
+    post(3, 'A');
+    post(4, 'A');
+    post(5, 'B');
+
+    // _OSEventAvail(1<<3, &EV) -> 0, what=3, msg='A' (non-destructive)
+    a.moveW_imm_d(1 << 3, 0); a.lea_a5(EV, 0); a.trap(0xA030);
+    a.moveW_d_a5(0, OSA_ERR);
+    a.moveW_a5_d(EV + 0, 0); a.moveW_d_a5(0, OSA_WHAT);
+    a.moveL_a5_d(EV + 2, 0); a.moveL_d_a5(0, OSA_MSG);
+
+    // _EventAvail(1<<3, &EV) -> true (0x0100), what=3 (still non-destructive)
+    a.clrW_to_sp(); a.moveW_imm_to_sp(1 << 3); a.pea_a5(EV); a.trap(0xA971);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, EVA_OK);
+    a.moveW_a5_d(EV + 0, 0); a.moveW_d_a5(0, EVA_WHAT);
+
+    // _FlushEvents(eventMask = mouseDown|keyUp, stopMask = keyDown) -> stops at 3!
+    a.moveL_imm_d((static_cast<uint32_t>(1 << 3) << 16) | ((1u << 1) | (1u << 4)), 0);
+    a.trap(0xA032); a.moveW_d_a5(0, FL_STOP);
+
+    // _GetOSEvent(1<<3, &EV) pops keyDown; 2nd call returns -1
+    a.moveW_imm_d(1 << 3, 0); a.lea_a5(EV, 0); a.trap(0xA031);
+    a.moveW_d_a5(0, GO_ERR1);
+    a.moveW_a5_d(EV + 0, 0); a.moveW_d_a5(0, GO_WHAT1);
+    a.moveW_imm_d(1 << 3, 0); a.lea_a5(EV, 0); a.trap(0xA031);
+    a.moveW_d_a5(0, GO_ERR2);
+
+    // Flush remaining (keyUp/autoKey) cleanly
+    a.moveL_imm_d(0x0000FFFFu, 0); a.trap(0xA032); a.moveW_d_a5(0, FL_ALL);
+
+    // _SystemEdit(0)
+    a.clrW_to_sp(); a.moveW_imm_to_sp(0); a.trap(0xA9B6); a.moveW_from_sp(0); a.moveW_d_a5(0, SYSED);
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("EventsS25Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_EQ(mem.read32(at(DBL_T)), 30u);
+    EXPECT_EQ(mem.read32(at(CAR_T)), 32u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(OSA_ERR))), 0);
+    EXPECT_EQ(mem.read16(at(OSA_WHAT)), 3u);
+    EXPECT_EQ(mem.read32(at(OSA_MSG)), static_cast<uint32_t>('A'));
+    EXPECT_EQ(mem.read16(at(EVA_OK)), 0x0100u);
+    EXPECT_EQ(mem.read16(at(EVA_WHAT)), 3u);
+    EXPECT_EQ(mem.read16(at(FL_STOP)), 3u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(GO_ERR1))), 0);
+    EXPECT_EQ(mem.read16(at(GO_WHAT1)), 3u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(GO_ERR2))), -1);
+    EXPECT_EQ(mem.read16(at(FL_ALL)), 0u);
+    EXPECT_EQ(mem.read16(at(SYSED)), 0u);
+}
+
 } // namespace
 } // namespace mac

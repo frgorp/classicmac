@@ -522,6 +522,7 @@ int main() {
     std::string uaShortTag = prefs.uaTag;
     int loadAnimPhase = 0;
     float zoomLevel = prefs.zoomLevel;
+    int zoomStatusFlash = 0;
 
     std::vector<BrowserTab> tabs;
     tabs.push_back({web.currentUrl(), web.pageTitle().empty() ? "Home" : web.pageTitle(), 0, zoomLevel, {}});
@@ -833,14 +834,17 @@ int main() {
             if (item == 1) {
                 zoomLevel = std::min(2.0f, zoomLevel + 0.15f);
                 prefs.zoomLevel = zoomLevel;
+                zoomStatusFlash = 3;
                 saveClassicPrefs(prefs);
             } else if (item == 2) {
                 zoomLevel = std::max(0.5f, zoomLevel - 0.15f);
                 prefs.zoomLevel = zoomLevel;
+                zoomStatusFlash = 3;
                 saveClassicPrefs(prefs);
             } else if (item == 3) {
                 zoomLevel = 1.0f;
                 prefs.zoomLevel = zoomLevel;
+                zoomStatusFlash = 3;
                 saveClassicPrefs(prefs);
             } else if (item == 5) {
                 web.toggleReaderMode();
@@ -1107,11 +1111,14 @@ int main() {
         if (web.prefersDarkMode()) readerTag += " | Dark";
         if (!web.loadImages()) readerTag += " | No Images";
         std::string tabTag = "[" + std::to_string(activeTab + 1) + "/" + std::to_string(tabs.size()) + "] ";
-        std::string st = !web.hoveredTitle().empty()
-            ? (tabTag + "Tip: " + web.hoveredTitle())
-            : (!web.hoveredUrl().empty()
-                ? (tabTag + "Link: " + web.hoveredUrl())
-                : (tabTag + web.statusText() + " | " + uaShortTag + zoomTag + readerTag + " | " + web.buildInfo().modeShortLabel()));
+        std::string st = (zoomStatusFlash > 0)
+            ? (tabTag + "Zoom: " + std::to_string(zoomPct) + "% | " + web.statusText() + " | " + uaShortTag + readerTag + " | " + web.buildInfo().modeShortLabel())
+            : (!web.hoveredTitle().empty()
+                ? (tabTag + "Tip: " + web.hoveredTitle())
+                : (!web.hoveredUrl().empty()
+                    ? (tabTag + "Link: " + web.hoveredUrl())
+                    : (tabTag + web.statusText() + " | " + uaShortTag + zoomTag + readerTag + " | " + web.buildInfo().modeShortLabel())));
+        if (zoomStatusFlash > 0) --zoomStatusFlash;
         Str255 stP;
         copyStrToPStr(st, stP);
         DrawString(stP);
@@ -1443,6 +1450,7 @@ int main() {
                         if (ch == '+' || ch == '=') {
                             zoomLevel = std::min(2.0f, zoomLevel + 0.15f);
                             prefs.zoomLevel = zoomLevel;
+                            zoomStatusFlash = 3;
                             saveClassicPrefs(prefs);
                             needRedraw = true;
                             break;
@@ -1450,6 +1458,7 @@ int main() {
                         if (ch == '-') {
                             zoomLevel = std::max(0.5f, zoomLevel - 0.15f);
                             prefs.zoomLevel = zoomLevel;
+                            zoomStatusFlash = 3;
                             saveClassicPrefs(prefs);
                             needRedraw = true;
                             break;
@@ -1457,6 +1466,7 @@ int main() {
                         if (ch == '0') {
                             zoomLevel = 1.0f;
                             prefs.zoomLevel = zoomLevel;
+                            zoomStatusFlash = 3;
                             saveClassicPrefs(prefs);
                             needRedraw = true;
                             break;

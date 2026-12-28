@@ -248,6 +248,22 @@ bool EmulatorConfig::parseString(const std::string& content) {
             else if (key == "click_count") wsClickCount = (std::atoi(val.c_str()) >= 3) ? 3 : 2;
             else if (key == "play_sound") wsPlaySound = parseBool(val, wsPlaySound);
         }
+        if (section == "text") {
+            if (key == "behavior" && !val.empty()) textBehavior = val;
+            else if (key == "smart_quotes") smartQuotes = parseBool(val, smartQuotes);
+            else if (key == "tab_width_spaces") {
+                int tw = std::atoi(val.c_str());
+                tabWidthSpaces = (tw <= 2) ? 2 : (tw >= 8 ? 8 : 4);
+            }
+        }
+        if (section == "modem") {
+            if (key == "port" && !val.empty()) modemPort = val;
+            else if (key == "baud") {
+                int b = std::atoi(val.c_str());
+                if (b == 14400 || b == 28800 || b == 33600 || b == 56000) modemBaud = b;
+            } else if (key == "speaker") modemSpeaker = parseBool(val, modemSpeaker);
+            else if (key == "tone_dial") modemToneDial = parseBool(val, modemToneDial);
+        }
         if (section == "screensaver") {
             if (key == "screensaver_mode" || key == "mode") {
                 if (val == "paper_planes" || val == "starfield" || val == "bouncing_macs") screensaver_mode = val;
@@ -419,6 +435,15 @@ std::string EmulatorConfig::serialize() const {
         << "enabled = " << (wsEnabled ? "true" : "false") << "\n"
         << "click_count = " << ((wsClickCount >= 3) ? 3 : 2) << "\n"
         << "play_sound = " << (wsPlaySound ? "true" : "false") << "\n"
+        << "\n[text]\n"
+        << "behavior = " << textBehavior << "\n"
+        << "smart_quotes = " << (smartQuotes ? "true" : "false") << "\n"
+        << "tab_width_spaces = " << tabWidthSpaces << "\n"
+        << "\n[modem]\n"
+        << "port = " << modemPort << "\n"
+        << "baud = " << modemBaud << "\n"
+        << "speaker = " << (modemSpeaker ? "true" : "false") << "\n"
+        << "tone_dial = " << (modemToneDial ? "true" : "false") << "\n"
         << "\n[bookmarks]\n";
     for (size_t i = 0; i < bookmarks.size(); ++i) {
         oss << "bookmark_" << i << " = " << bookmarks[i].first << "|" << bookmarks[i].second << "\n";

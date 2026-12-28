@@ -6543,5 +6543,184 @@ TEST_F(DesktopOS755Fixture, BreakoutPPCLauncherIntegration) {
     desktop.render();
 }
 
+TEST_F(DesktopOS755Fixture, ModemControlPanelSettingsDialTestAndPersistence) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // 1. Open Modem CP from Control Panels -> General -> Modem...
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    desktop.onMouseDown(cp->rect.left + 350, cp->rect.top + 191, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 350, cp->rect.top + 191);
+    const DeskWindow* md = findTopWin(desktop);
+    ASSERT_NE(md, nullptr);
+    ASSERT_EQ(md->kind, DeskWinKind::ModemCP);
+    EXPECT_EQ(desktop.modemPort(), "Modem Port");
+    EXPECT_EQ(desktop.modemBaud(), 28800);
+    EXPECT_TRUE(desktop.modemSpeakerEnabled());
+    EXPECT_TRUE(desktop.modemToneDialEnabled());
+
+    // 2. Switch port -> Printer Port, speed -> 56000, dialing -> Pulse, speaker -> Off
+    desktop.onMouseDown(md->rect.left + 250, md->rect.top + 60, false, false, false);
+    desktop.onMouseUp(md->rect.left + 250, md->rect.top + 60);
+    EXPECT_EQ(desktop.modemPort(), "Printer Port");
+
+    desktop.onMouseDown(md->rect.left + 116 + 3 * 68 + 20, md->rect.top + 89, false, false, false);
+    desktop.onMouseUp(md->rect.left + 116 + 3 * 68 + 20, md->rect.top + 89);
+    EXPECT_EQ(desktop.modemBaud(), 56000);
+
+    desktop.onMouseDown(md->rect.left + 350, md->rect.top + 118, false, false, false);
+    desktop.onMouseUp(md->rect.left + 350, md->rect.top + 118);
+    EXPECT_FALSE(desktop.modemToneDialEnabled());
+
+    // 3. Click Dial Test -> ATZ -> OK -> ATDP 555-0199 -> CONNECT 56000
+    desktop.onMouseDown(md->rect.left + 60, md->rect.bottom - 22, false, false, false);
+    desktop.onMouseUp(md->rect.left + 60, md->rect.bottom - 22);
+    EXPECT_EQ(desktop.modemDialStage(), 1);
+    for (int i = 0; i < 40; ++i) desktop.tick();
+    EXPECT_EQ(desktop.modemDialStage(), 4);
+    std::string log = desktop.modemStatusLog();
+    EXPECT_NE(log.find("ATZ"), std::string::npos);
+    EXPECT_NE(log.find("OK"), std::string::npos);
+    EXPECT_NE(log.find("ATDP 555-0199"), std::string::npos);
+    EXPECT_NE(log.find("CONNECT 56000"), std::string::npos);
+
+    // 4. [modem] EmulatorConfig INI roundtrip
+    EmulatorConfig cfg;
+    cfg.modemPort = desktop.modemPort();
+    cfg.modemBaud = desktop.modemBaud();
+    cfg.modemSpeaker = false;
+    cfg.modemToneDial = false;
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[modem]"), std::string::npos);
+    EXPECT_NE(ini.find("port = Printer Port"), std::string::npos);
+    EXPECT_NE(ini.find("baud = 56000"), std::string::npos);
+    EXPECT_NE(ini.find("tone_dial = false"), std::string::npos);
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.modemPort, "Printer Port");
+    EXPECT_EQ(loaded.modemBaud, 56000);
+    EXPECT_FALSE(loaded.modemSpeaker);
+    EXPECT_FALSE(loaded.modemToneDial);
+}
+
+TEST_F(DesktopOS755Fixture, TextControlPanelSmartQuotesTabWidthAndSimpleTextLive) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // 1. Open Text CP from Control Panels -> General -> Text...
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    desktop.onMouseDown(cp->rect.left + 408, cp->rect.top + 191, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 408, cp->rect.top + 191);
+    const DeskWindow* tx = findTopWin(desktop);
+    ASSERT_NE(tx, nullptr);
+    ASSERT_EQ(tx->kind, DeskWinKind::TextCP);
+    EXPECT_EQ(desktop.textBehavior(), "U.S.");
+    EXPECT_FALSE(desktop.smartQuotesEnabled());
+    EXPECT_EQ(desktop.tabWidthSpaces(), 4);
+
+    // Select French behavior, Smart Quotes ON, Tab Width = 8 spaces
+    desktop.onMouseDown(tx->rect.left + 24 + 2 * 71 + 20, tx->rect.top + 84, false, false, false);
+    desktop.onMouseUp(tx->rect.left + 24 + 2 * 71 + 20, tx->rect.top + 84);
+    EXPECT_EQ(desktop.textBehavior(), "French");
+
+    desktop.onMouseDown(tx->rect.left + 40, tx->rect.top + 126, false, false, false);
+    desktop.onMouseUp(tx->rect.left + 40, tx->rect.top + 126);
+    EXPECT_TRUE(desktop.smartQuotesEnabled());
+
+    desktop.onMouseDown(tx->rect.left + 112 + 2 * 86 + 30, tx->rect.top + 182, false, false, false);
+    desktop.onMouseUp(tx->rect.left + 112 + 2 * 86 + 30, tx->rect.top + 182);
+    EXPECT_EQ(desktop.tabWidthSpaces(), 8);
+
+    // 2. Open New SimpleText doc & type "Hi" + Tab -> verifies live MacRoman 0xD2/0xD3 curly quotes + 8 spaces!
+    desktop.onMouseDown(42, 10, false, false, false); // File
+    desktop.onMouseDown(45, 28, false, false, false); // New SimpleText Doc
+    desktop.onMouseUp(45, 28);
+    ASSERT_EQ(findTopWin(desktop)->kind, DeskWinKind::TeachText);
+    desktop.setSimpleTextDocument("");
+    for (char c : std::string("\"Hi\"\t'a'")) {
+        desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    }
+    std::string doc = desktop.simpleTextDocument();
+    ASSERT_EQ(doc.size(), 15u);
+    EXPECT_EQ(static_cast<uint8_t>(doc[0]), 0xD2u); // left double quote
+    EXPECT_EQ(static_cast<uint8_t>(doc[3]), 0xD3u); // right double quote
+    EXPECT_EQ(doc.substr(4, 8), "        ");        // 8 spaces
+    EXPECT_EQ(static_cast<uint8_t>(doc[12]), 0xD4u); // left single quote
+    EXPECT_EQ(static_cast<uint8_t>(doc[14]), 0xD5u); // right single quote
+
+    // 3. [text] EmulatorConfig INI roundtrip
+    EmulatorConfig cfg;
+    cfg.textBehavior = "French";
+    cfg.smartQuotes = true;
+    cfg.tabWidthSpaces = 8;
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[text]"), std::string::npos);
+    EXPECT_NE(ini.find("behavior = French"), std::string::npos);
+    EXPECT_NE(ini.find("smart_quotes = true"), std::string::npos);
+    EXPECT_NE(ini.find("tab_width_spaces = 8"), std::string::npos);
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.textBehavior, "French");
+    EXPECT_TRUE(loaded.smartQuotes);
+    EXPECT_EQ(loaded.tabWidthSpaces, 8);
+}
+
+TEST_F(DesktopOS755Fixture, FinderShowClipboardLiveScrapSync) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // 1. Copy text from SimpleText into host clipboard/scrap
+    desktop.onMouseDown(42, 10, false, false, false); // File
+    desktop.onMouseDown(45, 28, false, false, false); // New SimpleText Doc
+    desktop.onMouseUp(45, 28);
+    desktop.setSimpleTextDocument("Hello Mac OS 7.5.5 Clipboard!");
+    desktop.onKeyDown('a', 0x00, false, true); // Cmd+A
+    desktop.onKeyDown('c', 0x08, false, true); // Cmd+C
+
+    // 2. Open Edit -> Show Clipboard (item 10: 7 regular + 3 separators above)
+    desktop.onMouseDown(88, 10, false, false, false);
+    int cy = 21;
+    for (int i = 0; i < 10; ++i) cy += (i == 1 || i == 6 || i == 8) ? 9 : 16;
+    desktop.onMouseDown(96, cy + 8, false, false, false);
+    desktop.onMouseUp(96, cy + 8);
+    const DeskWindow* cb = findTopWin(desktop);
+    ASSERT_NE(cb, nullptr);
+    ASSERT_EQ(cb->kind, DeskWinKind::ShowClipboard);
+    EXPECT_EQ(tb.getHostClipboardText(), "Hello Mac OS 7.5.5 Clipboard!");
+    desktop.render();
+
+    // Update clipboard live & verify re-render succeeds cleanly
+    tb.setHostClipboardText("Updated live scrap text.");
+    EXPECT_EQ(tb.getHostClipboardText(), "Updated live scrap text.");
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, BlocksPPCLauncherIntegration) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    bool blocksOnHD = false;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "Falling Blocks (PPC)") blocksOnHD = true;
+    }
+    EXPECT_TRUE(blocksOnHD);
+
+    desktop.launchBuiltin68kApp("blocks-ppc");
+    EXPECT_EQ(desktop.lastBuiltinPPCRequest(), "blocks-ppc");
+    if (desktop.isRunningPPCApp()) desktop.ppcToolbox().stopApplication();
+    desktop.render();
+}
+
 } // namespace
 } // namespace mac

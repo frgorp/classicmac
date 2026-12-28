@@ -158,6 +158,17 @@ struct EmulatorConfig {
     int wsClickCount = 2;              // 2 or 3 clicks on title bar
     bool wsPlaySound = true;
 
+    // [text] (Mac OS 7.5.5 Text control panel)
+    std::string textBehavior = "U.S."; // "U.S." | "British" | "French" | "German" | "International"
+    bool smartQuotes = false;
+    int tabWidthSpaces = 4;            // 2 | 4 | 8
+
+    // [modem] (Mac OS 7.5.5 Modem control panel)
+    std::string modemPort = "Modem Port"; // "Modem Port" | "Printer Port"
+    int modemBaud = 28800;                // 14400 | 28800 | 33600 | 56000
+    bool modemSpeaker = true;
+    bool modemToneDial = true;
+
     // [sharing] (Mac OS 7.5.5 Sharing Setup control panel)
     std::string owner_name = "Macintosh User";
     std::string macintosh_name = "Macintosh";
