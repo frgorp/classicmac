@@ -7045,5 +7045,171 @@ TEST_F(DesktopOS755Fixture, ReversiPPCLauncherIntegration) {
     desktop.render();
 }
 
+TEST_F(DesktopOS755Fixture, FileSharingMonitorUsersDisconnectAndActivity) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    desktop.setOwnerName("Ada Lovelace");
+    desktop.addExtraUser("Grace");
+    desktop.setFileSharingActive(true);
+    desktop.setRamDiskEnabled(true);
+
+    desktop.openFileSharingMonitor();
+    const DeskWindow* fs = findTopWin(desktop);
+    ASSERT_NE(fs, nullptr);
+    ASSERT_EQ(fs->kind, DeskWinKind::FileSharingMon);
+
+    auto usersBefore = desktop.connectedFileSharingUsers();
+    ASSERT_EQ(usersBefore.size(), 3u); // Owner + Guest + Grace
+    EXPECT_EQ(usersBefore[0], "Ada Lovelace (Owner)");
+    EXPECT_EQ(usersBefore[1], "Guest");
+    EXPECT_EQ(usersBefore[2], "Grace");
+
+    // Select row 1 ("Guest") and click Disconnect
+    int paneW = (fs->rect.width() - 34) / 2;
+    desktop.onMouseDown(fs->rect.left + 30 + paneW, fs->rect.top + 66 + 22 + 10, false, false, false);
+    desktop.onMouseUp(fs->rect.left + 30 + paneW, fs->rect.top + 66 + 22 + 10);
+    desktop.onMouseDown(fs->rect.left + 50 + paneW, fs->rect.top + 212, false, false, false);
+    desktop.onMouseUp(fs->rect.left + 50 + paneW, fs->rect.top + 212);
+    EXPECT_EQ(desktop.connectedFileSharingUsers().size(), 2u);
+
+    // Advance ticks -> activity bar graph updates live while File Sharing is active
+    auto bars0 = desktop.fileSharingActivityBars();
+    ASSERT_EQ(bars0.size(), 16u);
+    for (int i = 0; i < 12; ++i) desktop.tick();
+    auto bars1 = desktop.fileSharingActivityBars();
+    EXPECT_EQ(bars1.size(), 16u);
+    desktop.render();
+
+    // Click Reconnect -> restores Guest
+    desktop.onMouseDown(fs->rect.right - 50, fs->rect.top + 212, false, false, false);
+    desktop.onMouseUp(fs->rect.right - 50, fs->rect.top + 212);
+    EXPECT_EQ(desktop.connectedFileSharingUsers().size(), 3u);
+}
+
+TEST_F(DesktopOS755Fixture, QuickTimeSettingsSyncAndPersistence) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    desktop.openQuickTimeSettings();
+    const DeskWindow* qt = findTopWin(desktop);
+    ASSERT_NE(qt, nullptr);
+    ASSERT_EQ(qt->kind, DeskWinKind::QuickTimeCP);
+    EXPECT_TRUE(desktop.qtAudioCDAutoPlayEnabled());
+    EXPECT_TRUE(desktop.qtCdRomAutoPlayEnabled());
+    EXPECT_EQ(desktop.qtMusicSynth(), "QuickTime Musical Instruments");
+    EXPECT_EQ(desktop.movieQuality(), 2);
+    EXPECT_FALSE(desktop.movieLoopEnabled());
+
+    // Toggle Audio CD AutoPlay off, switch synth to General MIDI, Quality -> Normal, Loop -> ON
+    desktop.onMouseDown(qt->rect.left + 40, qt->rect.top + 80, false, false, false);
+    desktop.onMouseUp(qt->rect.left + 40, qt->rect.top + 80);
+    EXPECT_FALSE(desktop.qtAudioCDAutoPlayEnabled());
+
+    desktop.onMouseDown(qt->rect.left + 60, qt->rect.top + 174, false, false, false);
+    desktop.onMouseUp(qt->rect.left + 60, qt->rect.top + 174);
+    EXPECT_EQ(desktop.qtMusicSynth(), "General MIDI");
+
+    desktop.onMouseDown(qt->rect.left + 170, qt->rect.top + 208, false, false, false);
+    desktop.onMouseUp(qt->rect.left + 170, qt->rect.top + 208);
+    EXPECT_EQ(desktop.movieQuality(), 0);
+
+    desktop.onMouseDown(qt->rect.left + 40, qt->rect.top + 238, false, false, false);
+    desktop.onMouseUp(qt->rect.left + 40, qt->rect.top + 238);
+    EXPECT_TRUE(desktop.movieLoopEnabled());
+    desktop.render();
+
+    // [quicktime] EmulatorConfig INI roundtrip
+    EmulatorConfig cfg;
+    cfg.qtAudioCDAutoPlay = false;
+    cfg.qtCdRomAutoPlay = true;
+    cfg.qtMusicSynth = "General MIDI";
+    cfg.qtPlaybackQuality = 0;
+    cfg.qtLoopMovies = true;
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("audio_cd_autoplay = false"), std::string::npos);
+    EXPECT_NE(ini.find("cdrom_autoplay = true"), std::string::npos);
+    EXPECT_NE(ini.find("music_synth = General MIDI"), std::string::npos);
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_FALSE(loaded.qtAudioCDAutoPlay);
+    EXPECT_TRUE(loaded.qtCdRomAutoPlay);
+    EXPECT_EQ(loaded.qtMusicSynth, "General MIDI");
+    EXPECT_EQ(loaded.qtPlaybackQuality, 0);
+    EXPECT_TRUE(loaded.qtLoopMovies);
+}
+
+TEST_F(DesktopOS755Fixture, FinderClickableColumnHeadersAndSortDirection) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.reset(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // Switch Macintosh HD to View -> by Name (List View)
+    desktop.onMouseDown(124, 10, false, false, false);
+    desktop.onMouseDown(130, 21 + 2 * 16 + 8, false, false, false);
+    desktop.onMouseUp(130, 21 + 2 * 16 + 8);
+    ASSERT_TRUE(desktop.listView());
+    EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Name);
+    EXPECT_TRUE(desktop.finderSortAsc());
+
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+
+    // Click "Name" header again -> toggles descending!
+    desktop.onMouseDown(hd->rect.left + 30, hd->rect.top + 28, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 30, hd->rect.top + 28);
+    EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Name);
+    EXPECT_FALSE(desktop.finderSortAsc());
+
+    // Click "Size" header (x=152+) -> switches to Size ascending
+    desktop.onMouseDown(hd->rect.left + 165, hd->rect.top + 28, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 165, hd->rect.top + 28);
+    EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Size);
+    EXPECT_TRUE(desktop.finderSortAsc());
+
+    // Click "Kind" header (x=208+) -> switches to Kind ascending
+    desktop.onMouseDown(hd->rect.left + 220, hd->rect.top + 28, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 220, hd->rect.top + 28);
+    EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Kind);
+    EXPECT_TRUE(desktop.finderSortAsc());
+
+    // Click "Label" header (x=310+) -> switches to Label ascending
+    desktop.onMouseDown(hd->rect.left + 320, hd->rect.top + 28, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 320, hd->rect.top + 28);
+    EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Label);
+    EXPECT_TRUE(desktop.finderSortAsc());
+
+    // Enable Date column & click "Modified" header (x=378+)
+    desktop.setViewShowDate(true);
+    desktop.onMouseDown(hd->rect.left + 390, hd->rect.top + 28, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 390, hd->rect.top + 28);
+    EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Date);
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, SnakePPCLauncherIntegration) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    bool snakeOnHD = false;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "Neon Snake (PPC)") snakeOnHD = true;
+    }
+    EXPECT_TRUE(snakeOnHD);
+
+    desktop.launchBuiltin68kApp("snake-ppc");
+    EXPECT_EQ(desktop.lastBuiltinPPCRequest(), "snake-ppc");
+    if (desktop.isRunningPPCApp()) desktop.ppcToolbox().stopApplication();
+    desktop.render();
+}
+
 } // namespace
 } // namespace mac

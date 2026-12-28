@@ -81,7 +81,9 @@ enum class DeskWinKind {
     PCExchangeCP,      // Mac OS 7.5.5 PC Exchange control panel (extension -> Creator/Type)
     AppleTalkCP,       // Mac OS 7.5.5 AppleTalk control panel (Active/Zone/Port/Network ID)
     StartupDiskCP,     // Mac OS 7.5.5 Startup Disk control panel (boot volume & chime)
-    UsersGroupsCP      // Mac OS 7.5.5 Users & Groups control panel (owner, guest, extra users)
+    UsersGroupsCP,     // Mac OS 7.5.5 Users & Groups control panel (owner, guest, extra users)
+    FileSharingMon,    // Mac OS 7.5.5 File Sharing Monitor (Shared Items, Connected Users, Activity)
+    QuickTimeCP        // Mac OS 7.5.5 QuickTime Settings (AutoPlay, Music synth, Quality, Loop)
 };
 
 struct PCExchangeMapping {
@@ -1044,6 +1046,21 @@ public:
     // Finder Type-Select active prefix buffer
     const std::string& finderTypeSelectBuffer() const { return typeSelectBuf_; }
 
+    // Mac OS 7.5.5 File Sharing Monitor Control Panel
+    void openFileSharingMonitor();
+    std::vector<std::string> connectedFileSharingUsers() const;
+    void disconnectSelectedSharingUser();
+    const std::vector<int>& fileSharingActivityBars() const { return fsActivityBars_; }
+
+    // Mac OS 7.5.5 QuickTime Settings Control Panel (synced live with MoviePlayer)
+    void openQuickTimeSettings();
+    bool qtAudioCDAutoPlayEnabled() const { return qtAudioCDAutoPlay_; }
+    void setQtAudioCDAutoPlayEnabled(bool on) { qtAudioCDAutoPlay_ = on; dirty_ = true; }
+    bool qtCdRomAutoPlayEnabled() const { return qtCdRomAutoPlay_; }
+    void setQtCdRomAutoPlayEnabled(bool on) { qtCdRomAutoPlay_ = on; dirty_ = true; }
+    const std::string& qtMusicSynth() const { return qtMusicSynth_; }
+    void setQtMusicSynth(const std::string& synth) { qtMusicSynth_ = synth; dirty_ = true; }
+
     // Mac OS 7.5.5 Color Control Panel (Highlight & Window tint + WindowShade sound toggle)
     void openColorPanel();
     const std::string& highlightColorName() const { return highlightColorName_; }
@@ -1534,6 +1551,17 @@ private:
     std::vector<std::string> extraUsers_;
     int usersSelectedIdx_ = -1; // -2=Owner, -1=Guest, 0..N-1=extraUsers_
     int nextUserNum_ = 1;
+
+    // File Sharing Monitor state
+    std::vector<std::string> fsDisconnectedUsers_;
+    int fsSelectedUserIdx_ = 0;
+    std::vector<int> fsActivityBars_;
+    int fsActivityTick_ = 0;
+
+    // QuickTime Settings extra state
+    bool qtAudioCDAutoPlay_ = true;
+    bool qtCdRomAutoPlay_ = true;
+    std::string qtMusicSynth_ = "QuickTime Musical Instruments";
     bool webHistoryOpen_ = false;
     int webHistoryHover_ = -1;
     std::string lastPPCRequest_;
@@ -1850,6 +1878,10 @@ private:
     void handleStartupDiskPanelClick(const DeskWindow& w, int lx, int ly);
     void renderUsersGroupsPanel(const DeskWindow& w);
     void handleUsersGroupsPanelClick(const DeskWindow& w, int lx, int ly);
+    void renderFileSharingMonitor(const DeskWindow& w);
+    void handleFileSharingMonitorClick(const DeskWindow& w, int lx, int ly);
+    void renderQuickTimeSettings(const DeskWindow& w);
+    void handleQuickTimeSettingsClick(const DeskWindow& w, int lx, int ly);
     void renderCloseViewLens();
     bool printableSourceForTopWindow(std::string& docName, std::string& source, int& pages) const;
     void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);

@@ -11386,5 +11386,388 @@ TEST(ToolboxAppsTest, Pack6IntlUtilsResourcesAndFormattingS27) {
     EXPECT_EQ(static_cast<int16_t>(mem.read16(at(CMP_ID_ORD))), -1);
 }
 
+TEST(ToolboxAppsTest, ScriptManagerAndTextUtilsExtendedS28) {
+    // Verifies Sprint 28 Script Manager & Text Utilities (_ScriptUtil 0xA8B5):
+    // - GetScriptManagerVariable / SetScriptManagerVariable / GetScriptVariable
+    // - CharacterByteType / CharacterType (incl. MacRoman Euro uppercase/lowercase incl. 0xAE/0xAF/0xD9/0xD8)
+    // - FindWordBreaks & StyledLineBreak
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t SM_VER = -300, SM_EN = -304, SM_SYS = -308, SM_REG = -312;
+    constexpr int16_t SM_FF = -316, SM_IF = -320, SM_KEY = -324;
+    constexpr int16_t SV_SYSF = -328, SV_APPF = -332, SV_EN = -336;
+    constexpr int16_t CBT = -340;
+    constexpr int16_t CT_UP = -342, CT_LO = -344, CT_NUM = -346, CT_BLK = -348;
+    constexpr int16_t CT_EURO_U = -350, CT_EURO_L = -352, CT_YDIA_U = -354, CT_YDIA_L = -356;
+    constexpr int16_t FW_OFF = -380; // OffsetTable (12 bytes)
+    constexpr int16_t SLB_CODE = -384, SLB_WID = -388, SLB_OFF = -392;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+
+    auto getSM = [&](int16_t varSel, int16_t outDisp) {
+        a.clrL_to_sp(); a.moveW_imm_to_sp(varSel);
+        a.moveL_imm_to_sp(0x84020008u); a.trap(0xA8B5);
+        a.moveL_from_sp(0); a.moveL_d_a5(0, outDisp);
+    };
+    auto setSM = [&](int16_t varSel, uint32_t val) {
+        a.clrW_to_sp(); a.moveW_imm_to_sp(varSel); a.moveL_imm_to_sp(val);
+        a.moveL_imm_to_sp(0x8206000Au); a.trap(0xA8B5);
+        a.moveW_from_sp(0);
+    };
+    auto getSV = [&](int16_t script, int16_t varSel, int16_t outDisp) {
+        a.clrL_to_sp(); a.moveW_imm_to_sp(script); a.moveW_imm_to_sp(varSel);
+        a.moveL_imm_to_sp(0x8404000Cu); a.trap(0xA8B5);
+        a.moveL_from_sp(0); a.moveL_d_a5(0, outDisp);
+    };
+
+    getSM(0, SM_VER);
+    getSM(4, SM_EN);
+    getSM(18, SM_SYS);
+    getSM(40, SM_REG);
+    setSM(8, 1); getSM(8, SM_FF);
+    setSM(10, 1); getSM(10, SM_IF);
+    setSM(22, 1); getSM(22, SM_KEY);
+    getSV(0, 12, SV_SYSF);
+    getSV(0, 14, SV_APPF);
+    getSV(0, 4, SV_EN);
+
+    // CharacterByteType(buf, 0, smRoman) -> 0
+    a.clrW_to_sp(); a.pea_pc("ct_buf"); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0);
+    a.moveL_imm_to_sp(0xC2060010u); a.trap(0xA8B5); a.moveW_from_sp(0); a.moveW_d_a5(0, CBT);
+
+    auto charType = [&](int16_t idx, int16_t outDisp) {
+        a.clrW_to_sp(); a.pea_pc("ct_buf"); a.moveW_imm_to_sp(idx); a.moveW_imm_to_sp(0);
+        a.moveL_imm_to_sp(0xC2060012u); a.trap(0xA8B5); a.moveW_from_sp(0); a.moveW_d_a5(0, outDisp);
+    };
+    charType(0, CT_UP);     // 'A'
+    charType(1, CT_LO);     // 'z'
+    charType(2, CT_NUM);    // '7'
+    charType(3, CT_BLK);    // ' '
+    charType(4, CT_EURO_U); // 0xAE (AE ligature upper)
+    charType(5, CT_EURO_L); // 0xBF (o-slash lower)
+    charType(6, CT_YDIA_U); // 0xD9 (Y-diaeresis upper)
+    charType(7, CT_YDIA_L); // 0xD8 (y-diaeresis lower)
+
+    // FindWordBreaks("Hello World", 11, 1, true, 0, &FW_OFF)
+    a.pea_pc("slb_txt"); a.moveW_imm_to_sp(11); a.moveW_imm_to_sp(1);
+    a.moveW_imm_to_sp(0x0100); a.clrL_to_sp(); a.pea_a5(FW_OFF);
+    a.moveL_imm_to_sp(0x8012001Au); a.trap(0xA8B5);
+
+    // StyledLineBreak("Hello World", 11, 0, 11, 0, &SLB_WID, &SLB_OFF) with width=40px -> breaks word
+    a.moveL_imm_d(40u << 16, 0); a.moveL_d_a5(0, SLB_WID);
+    a.moveL_imm_d(1u, 0); a.moveL_d_a5(0, SLB_OFF);
+    a.clrW_to_sp(); a.pea_pc("slb_txt"); a.moveL_imm_to_sp(11);
+    a.moveL_imm_to_sp(0); a.moveL_imm_to_sp(11); a.moveL_imm_to_sp(0);
+    a.pea_a5(SLB_WID); a.pea_a5(SLB_OFF);
+    a.moveL_imm_to_sp(0x821CFFFEu); a.trap(0xA8B5);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, SLB_CODE);
+
+    a.trap(0xA9F4);
+
+    a.label("ct_buf");
+    const uint8_t ctBytes[8] = {'A', 'z', '7', ' ', 0xAE, 0xBF, 0xD9, 0xD8};
+    a.emitBytes(ctBytes, 8);
+    a.label("slb_txt");
+    a.emitBytes("Hello World", 11);
+    a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("ScriptS28Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_EQ(mem.read32(at(SM_VER)), 0x0755u);
+    EXPECT_EQ(mem.read32(at(SM_EN)), 1u);
+    EXPECT_EQ(mem.read32(at(SM_SYS)), 0u);
+    EXPECT_EQ(mem.read32(at(SM_REG)), 0u);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(at(SM_FF))), -1);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(at(SM_IF))), -1);
+    EXPECT_EQ(mem.read32(at(SM_KEY)), 1u);
+    EXPECT_EQ(mem.read32(at(SV_SYSF)), 0u);
+    EXPECT_EQ(mem.read32(at(SV_APPF)), 3u);
+    EXPECT_EQ(mem.read32(at(SV_EN)), 1u);
+
+    EXPECT_EQ(mem.read16(at(CBT)), 0u);
+    EXPECT_EQ(mem.read16(at(CT_UP)), 0x2001u);
+    EXPECT_EQ(mem.read16(at(CT_LO)), 0x0001u);
+    EXPECT_EQ(mem.read16(at(CT_NUM)), 0x0100u);
+    EXPECT_EQ(mem.read16(at(CT_BLK)), 0x0300u);
+    EXPECT_EQ(mem.read16(at(CT_EURO_U)), 0x2007u);
+    EXPECT_EQ(mem.read16(at(CT_EURO_L)), 0x0007u);
+    EXPECT_EQ(mem.read16(at(CT_YDIA_U)), 0x2007u);
+    EXPECT_EQ(mem.read16(at(CT_YDIA_L)), 0x0007u);
+
+    EXPECT_EQ(mem.read16(at(FW_OFF + 0)), 0u); // "Hello" start
+    EXPECT_EQ(mem.read16(at(FW_OFF + 2)), 5u); // "Hello" end
+    EXPECT_EQ((mem.read16(at(SLB_CODE)) >> 8) & 0xFFu, 0u); // smBreakWord
+    EXPECT_EQ(mem.read32(at(SLB_OFF)), 6u); // breaks right after "Hello "
+}
+
+TEST(ToolboxAppsTest, TextUtilitiesCaseAndDiacriticRoundTripS28) {
+    // Verifies MacRoman LowercaseText / UppercaseText / StripDiacritics / UppercaseStripDiacritics
+    // via both _ScriptUtil (0x800AFFB6) and OS traps 0xA056/0xA256/0xA456/0xA656.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t BUF_LO = -320, BUF_UP = -340, BUF_ST = -360, BUF_SU = -380;
+    constexpr int16_t BUF_OS_ST = -400;
+
+    // Input bytes: "ÉàÇñÖüŸÆØŒ" (10 MacRoman bytes)
+    const uint8_t srcBytes[10] = {0x83, 0x88, 0x82, 0x96, 0x85, 0x9F, 0xD9, 0xAE, 0xAF, 0xCE};
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+
+    auto copyIn = [&](int16_t dstDisp) {
+        a.lea_pc("src_macroman", 1); a.lea_a5(dstDisp, 0);
+        for (int i = 0; i < 10; ++i) a.emit16(0x10D9); // MOVE.B (A1)+,(A0)+
+    };
+    copyIn(BUF_LO);
+    copyIn(BUF_UP);
+    copyIn(BUF_ST);
+    copyIn(BUF_SU);
+    copyIn(BUF_OS_ST);
+
+    // _ScriptUtil 0x800AFFB6: LowercaseText (0x0000), StripDiacritics (0x0200),
+    // UppercaseText (0x0400), UppercaseStripDiacritics (0x0600)
+    auto callCase = [&](int16_t bufDisp, uint16_t flags) {
+        a.pea_a5(bufDisp); a.moveW_imm_to_sp(10); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(flags);
+        a.moveL_imm_to_sp(0x800AFFB6u); a.trap(0xA8B5);
+    };
+    callCase(BUF_LO, 0x0000);
+    callCase(BUF_UP, 0x0400);
+    callCase(BUF_ST, 0x0200);
+    callCase(BUF_SU, 0x0600);
+
+    // OS trap _StripUpperText (0xA656): A0=ptr, D0.W=len
+    a.lea_a5(BUF_OS_ST, 0); a.moveW_imm_d(10, 0); a.trap(0xA656);
+
+    a.trap(0xA9F4);
+
+    a.label("src_macroman");
+    a.emitBytes(srcBytes, 10);
+    a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("TextCaseS28Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto readBuf = [&](int16_t disp) {
+        std::vector<uint8_t> out(10);
+        mem.readBytes(a5 + static_cast<uint32_t>(disp), out.data(), 10);
+        return out;
+    };
+    const std::vector<uint8_t> expLo = {0x8E, 0x88, 0x8D, 0x96, 0x9A, 0x9F, 0xD8, 0xBE, 0xBF, 0xCF};
+    const std::vector<uint8_t> expUp = {0x83, 0xCB, 0x82, 0x84, 0x85, 0x86, 0xD9, 0xAE, 0xAF, 0xCE};
+    const std::vector<uint8_t> expSt = {'E',  'a',  'C',  'n',  'O',  'u',  'Y',  0xAE, 0xAF, 0xCE};
+    const std::vector<uint8_t> expSU = {'E',  'A',  'C',  'N',  'O',  'U',  'Y',  0xAE, 0xAF, 0xCE};
+    EXPECT_EQ(readBuf(BUF_LO), expLo);
+    EXPECT_EQ(readBuf(BUF_UP), expUp);
+    EXPECT_EQ(readBuf(BUF_ST), expSt);
+    EXPECT_EQ(readBuf(BUF_SU), expSU);
+    EXPECT_EQ(readBuf(BUF_OS_ST), expSU);
+}
+
+TEST(ToolboxAppsTest, ColorQDMappingSubTableITableAndPaletteS28) {
+    // Verifies Sprint 28 ColorQD mapping & Palette conversion traps:
+    // - _Color2Index (0xAA33), _Index2Color (0xAA34), _InvertColor (0xAA35), _RealColor (0xAA36)
+    // - _GetSubTable (0xAA37) mapping RGBs to closest targetTbl ColorSpec.value
+    // - _MakeITable (0xAA39)
+    // - _CTab2Palette (0xAA9F) & _Palette2CTab (0xAAA0) round-trip
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    Toolbox tb(mem, cpu, qd);
+    tb.setForce640x480(true);
+
+    constexpr int16_t RGB_IN = -300, RGB_OUT = -308, RGB_INV = -316;
+    constexpr int16_t IDX_OUT = -324, REAL_OK = -326;
+    constexpr int16_t H_MY_CT = -332, H_TGT_CT = -336, H_ITAB = -340, H_PAL = -344, H_RT_CT = -348, H_SRC_CT = -352;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+
+    // RGB_IN = pure red {0xFFFF, 0x0000, 0x0000}
+    a.moveW_imm_a5(static_cast<int16_t>(0xFFFF), RGB_IN + 0);
+    a.moveW_imm_a5(0x0000, RGB_IN + 2);
+    a.moveW_imm_a5(0x0000, RGB_IN + 4);
+    a.moveW_imm_a5(0x1111, RGB_INV + 0);
+    a.moveW_imm_a5(0x2222, RGB_INV + 2);
+    a.moveW_imm_a5(0x3333, RGB_INV + 4);
+
+    // Color2Index / Index2Color / InvertColor / RealColor
+    a.clrL_to_sp(); a.pea_a5(RGB_IN); a.trap(0xAA33); a.moveL_from_sp(0); a.moveL_d_a5(0, IDX_OUT);
+    a.moveL_a5_to_sp(IDX_OUT); a.pea_a5(RGB_OUT); a.trap(0xAA34);
+    a.pea_a5(RGB_INV); a.trap(0xAA35);
+    a.clrW_to_sp(); a.pea_a5(RGB_IN); a.trap(0xAA36); a.moveW_from_sp(0); a.moveW_d_a5(0, REAL_OK);
+
+    // Allocate myColors (2 entries: near-green, near-blue), targetTbl (3 entries: val 10 red, 20 green, 30 blue)
+    auto allocCT = [&](int16_t entries, int16_t outDisp) {
+        a.moveq(static_cast<int8_t>(8 + entries * 8), 0); a.trap(0xA122); a.moveL_a_a5(0, outDisp);
+    };
+    allocCT(2, H_MY_CT);
+    allocCT(3, H_TGT_CT);
+    allocCT(2, H_RT_CT);
+    allocCT(2, H_SRC_CT);
+    a.moveq(0, 0); a.trap(0xA122); a.moveL_a_a5(0, H_ITAB);
+
+    // Populate H_MY_CT & H_TGT_CT
+    auto setEntry = [&](int16_t hDisp, int16_t idx, uint16_t val, uint16_t r, uint16_t g, uint16_t b) {
+        int16_t off = static_cast<int16_t>(8 + idx * 8);
+        a.moveL_a5_a(hDisp, 0); a.emit16(0x2050); // A0 = *h
+        a.emit16(0x317C); a.emit16(val); a.emit16(static_cast<uint16_t>(off + 0));
+        a.emit16(0x317C); a.emit16(r);   a.emit16(static_cast<uint16_t>(off + 2));
+        a.emit16(0x317C); a.emit16(g);   a.emit16(static_cast<uint16_t>(off + 4));
+        a.emit16(0x317C); a.emit16(b);   a.emit16(static_cast<uint16_t>(off + 6));
+    };
+    a.moveL_a5_a(H_MY_CT, 0); a.emit16(0x2050); a.emit16(0x317C); a.emit16(1); a.emit16(6); // ctSize=1 (2 entries)
+    setEntry(H_MY_CT, 0, 0, 0x0500, 0xF800, 0x0200); // near green -> expects value 20
+    setEntry(H_MY_CT, 1, 0, 0x0100, 0x0200, 0xFA00); // near blue  -> expects value 30
+
+    a.moveL_a5_a(H_TGT_CT, 0); a.emit16(0x2050); a.emit16(0x317C); a.emit16(2); a.emit16(6); // ctSize=2 (3 entries)
+    setEntry(H_TGT_CT, 0, 10, 0xFFFF, 0x0000, 0x0000);
+    setEntry(H_TGT_CT, 1, 20, 0x0000, 0xFFFF, 0x0000);
+    setEntry(H_TGT_CT, 2, 30, 0x0000, 0x0000, 0xFFFF);
+
+    // _GetSubTable(H_MY_CT, 4, H_TGT_CT)
+    a.moveL_a5_to_sp(H_MY_CT); a.moveW_imm_to_sp(4); a.moveL_a5_to_sp(H_TGT_CT); a.trap(0xAA37);
+    // _MakeITable(H_TGT_CT, H_ITAB, 3)
+    a.moveL_a5_to_sp(H_TGT_CT); a.moveL_a5_to_sp(H_ITAB); a.moveW_imm_to_sp(3); a.trap(0xAA39);
+
+    // _NewPalette(2, H_SRC_CT, 0, 0) -> _CTab2Palette -> _Palette2CTab (sequential indices 0, 1)
+    a.moveL_a5_a(H_SRC_CT, 0); a.emit16(0x2050); a.emit16(0x317C); a.emit16(1); a.emit16(6);
+    setEntry(H_SRC_CT, 0, 0, 0x0500, 0xF800, 0x0200);
+    setEntry(H_SRC_CT, 1, 1, 0x0100, 0x0200, 0xFA00);
+    a.clrL_to_sp(); a.moveW_imm_to_sp(2); a.moveL_a5_to_sp(H_SRC_CT); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0);
+    a.trap(0xAA91); a.moveL_from_sp(0); a.moveL_d_a5(0, H_PAL);
+    a.moveL_a5_to_sp(H_SRC_CT); a.moveL_a5_to_sp(H_PAL); a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(0); a.trap(0xAA9F);
+    a.moveL_a5_to_sp(H_PAL); a.moveL_a5_to_sp(H_RT_CT); a.trap(0xAAA0);
+
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("ColorQDS28Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_EQ(mem.read16(at(RGB_INV + 0)), 0xEEEEu);
+    EXPECT_EQ(mem.read16(at(RGB_INV + 2)), 0xDDDDu);
+    EXPECT_EQ(mem.read16(at(RGB_INV + 4)), 0xCCCCu);
+    EXPECT_NE(mem.read16(at(REAL_OK)) & 0xFF00u, 0u);
+    EXPECT_GT(mem.read16(at(RGB_OUT + 0)), 0xE000u); // Index2Color(Color2Index(red)) stays red!
+
+    uint32_t myP = mem.derefHandle(mem.read32(at(H_MY_CT)));
+    ASSERT_NE(myP, 0u);
+    EXPECT_EQ(mem.read16(myP + 8u + 0u), 20u); // near-green matched value 20
+    EXPECT_EQ(mem.read16(myP + 16u + 0u), 30u); // near-blue matched value 30
+    EXPECT_GT(mem.getHandleSize(mem.read32(at(H_ITAB))), 0u);
+
+    uint32_t rtP = mem.derefHandle(mem.read32(at(H_RT_CT)));
+    ASSERT_NE(rtP, 0u);
+    EXPECT_EQ(mem.read16(rtP + 6u), 1u);
+    EXPECT_EQ(mem.read16(rtP + 8u + 4u), 0xF800u); // green preserved across CTab2Palette->Palette2CTab
+    EXPECT_EQ(mem.read16(rtP + 16u + 6u), 0xFA00u); // blue preserved
+}
+
+TEST(ToolboxAppsTest, PackageManagerInitPackAndPowerManagerS28) {
+    // Verifies Sprint 28 Package Manager (_InitPack 0xA9E5, _InitAllPacks 0xA9E6)
+    // and Power Manager (_PMgrOp 0xA085, IdleUpdate 0xA285, GetCPUSpeed 0xA485, _PowerDispatch 0xA09E/0xA09F).
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t PB = -340, RBUF = -360;
+    constexpr int16_t IDLE_T = -364, CPU_SPD = -368, SEL_CNT = -372;
+    constexpr int16_t BAT_INFO = -376, MODEM_INFO = -380, MAX_SPD = -384, CUR_SPD = -388;
+    constexpr int16_t FULL_SPD = -392, BAT_CNT = -396, BAT_MV = -400, MIN_SPD = -404, NUM_BAT = -408;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+
+    // _InitPack for packs 0, 3, 6, 7 + _InitAllPacks
+    a.moveW_imm_to_sp(0); a.trap(0xA9E5);
+    a.moveW_imm_to_sp(3); a.trap(0xA9E5);
+    a.moveW_imm_to_sp(6); a.trap(0xA9E5);
+    a.moveW_imm_to_sp(7); a.trap(0xA9E5);
+    a.trap(0xA9E6);
+
+    // IdleUpdate (0xA285) & GetCPUSpeed (D0=-1, 0xA485)
+    a.trap(0xA285); a.moveL_d_a5(0, IDLE_T);
+    a.moveq(-1, 0); a.trap(0xA485); a.moveL_d_a5(0, CPU_SPD);
+
+    // _PMgrOp batteryRead (0x68) & modemRead (0x58)
+    a.moveW_imm_a5(0x68, PB + 0);
+    a.lea_a5(RBUF, 0); a.moveL_a_a5(0, PB + 8);
+    a.lea_a5(PB, 0); a.trap(0xA085);
+    a.moveW_imm_a5(0x58, PB + 0);
+    a.lea_a5(RBUF + 4, 0); a.moveL_a_a5(0, PB + 8);
+    a.lea_a5(PB, 0); a.trap(0xA085);
+
+    // _PowerDispatch (0xA09E & 0xA09F alias)
+    auto pwr = [&](uint16_t sel, int16_t outDisp, uint16_t trapOp = 0xA09E) {
+        a.moveL_imm_d(sel, 0); a.trap(trapOp); a.moveL_d_a5(0, outDisp);
+    };
+    pwr(0x0000, SEL_CNT);
+    pwr(0x000C, BAT_INFO);
+    pwr(0x000E, MODEM_INFO);
+    pwr(0x0010, MAX_SPD);
+    pwr(0x0011, CUR_SPD, 0xA09F);
+    pwr(0x0012, FULL_SPD);
+    pwr(0x001A, BAT_CNT);
+    pwr(0x001B, BAT_MV);
+    pwr(0x0035, NUM_BAT);
+    pwr(0x0036, MIN_SPD);
+
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("PwrPackS28Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_GE(mem.read32(at(IDLE_T)), 1u);
+    EXPECT_EQ(mem.read32(at(CPU_SPD)), 16u);
+    EXPECT_EQ(mem.read8(at(RBUF + 0)), 0x01u); // charger connected
+    EXPECT_EQ(mem.read8(at(RBUF + 1)), 0xFFu); // 100% battery
+    EXPECT_EQ(mem.read8(at(RBUF + 4)), 0x00u); // no internal modem
+    EXPECT_EQ(mem.read32(at(SEL_CNT)), 0x2Fu);
+    EXPECT_EQ(mem.read32(at(BAT_INFO)), 0x012000FFu);
+    EXPECT_EQ(mem.read32(at(MODEM_INFO)), 0u);
+    EXPECT_EQ(mem.read32(at(MAX_SPD)), 33u);
+    EXPECT_EQ(mem.read32(at(CUR_SPD)), 16u);
+    EXPECT_EQ(mem.read32(at(FULL_SPD)), 1u);
+    EXPECT_EQ(mem.read32(at(BAT_CNT)), 1u);
+    EXPECT_EQ(mem.read32(at(BAT_MV)), 7200u);
+    EXPECT_EQ(mem.read32(at(NUM_BAT)), 1u);
+    EXPECT_EQ(mem.read32(at(MIN_SPD)), 16u);
+}
+
 } // namespace
 } // namespace mac

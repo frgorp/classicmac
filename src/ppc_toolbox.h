@@ -571,6 +571,17 @@ private:
     int nextSndChannelId_ = 1;
     std::unordered_map<uint32_t, int> sndChannels_;
     std::unordered_map<uint32_t, uint32_t> sndCallbacks_;
+    struct PPCSndChanState {
+        uint32_t volume = 0x01000100u; // (right<<16)|left, 0x0100 = 1.0
+        uint32_t rate   = 0x00010000u; // Fixed 1.0
+        uint16_t amp    = 255u;
+        bool     paused = false;
+    };
+    std::unordered_map<uint32_t, PPCSndChanState> sndStates_;
+    uint32_t uTableBase_ = 0u;
+    std::unordered_map<int16_t, uint32_t> intlCache_;
+    void initDeviceUnitTable();
+    uint32_t findDCtlHandle(int16_t refNum) const;
     std::unordered_map<uint32_t, PPCDoubleBufStream> doubleBufStreams_;
     uint32_t outputVolume_ = 0x01000100u;
     uint32_t sysBeepVolume_ = 0x01000100u;
@@ -924,5 +935,11 @@ bool buildAsteroidsPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRs
 // 8x8 emerald baize board with beveled mahogany border, 3D obsidian/ivory discs, legal-move dots,
 // gold last-move ring, corner-weighted positional AI, AI vs AI (A) / Human (H), Undo (U), New (N).
 bool buildReversiPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
+
+// Built-in genuine 32-bit Big-Endian PowerPC Neon Snake & Maze Nibbles (PPC):
+// 32x22 cyber-grid in a 288x192 32-bit GWorld scaled 2x via CopyBits: beveled emerald-to-cyan
+// segmented neon snake with eyes, pulsing ruby apples + timed golden bonus stars, 3 arenas
+// (Open, Box Walls, Cross Maze), radial sparkle bursts, Smart look-ahead Auto-Play AI (A).
+bool buildSnakePPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 
 } // namespace mac

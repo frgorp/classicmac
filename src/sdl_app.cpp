@@ -685,10 +685,13 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     desktop_.setAppleSubmenusEnabled(cfg.appleSubmenus);
     desktop_.setRecentAppsMax(cfg.recentAppsMax);
     desktop_.setRecentDocsMax(cfg.recentDocsMax);
-    // [quicktime] MoviePlayer defaults & [windowshade] collapse behavior
+    // [quicktime] MoviePlayer defaults, QuickTime Settings & [windowshade] collapse behavior
     desktop_.setMovieAutoPlayEnabled(cfg.qtAutoPlay);
     desktop_.setMovieLoopEnabled(cfg.qtLoopMovies);
     desktop_.setMovieQuality(cfg.qtPlaybackQuality);
+    desktop_.setQtAudioCDAutoPlayEnabled(cfg.qtAudioCDAutoPlay);
+    desktop_.setQtCdRomAutoPlayEnabled(cfg.qtCdRomAutoPlay);
+    desktop_.setQtMusicSynth(cfg.qtMusicSynth);
     desktop_.setWindowShadeEnabled(cfg.wsEnabled);
     desktop_.setWindowShadeClickCount(cfg.wsClickCount);
     desktop_.setWindowShadeSoundEnabled(cfg.wsPlaySound);
@@ -783,6 +786,8 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
             launchBuiltinPPCDemo("asteroids-ppc");
         } else if (opts_.runDemo == "reversi-ppc" || opts_.runDemo == "reversi") {
             launchBuiltinPPCDemo("reversi-ppc");
+        } else if (opts_.runDemo == "snake-ppc" || opts_.runDemo == "snake" || opts_.runDemo == "nibbles-ppc") {
+            launchBuiltinPPCDemo("snake-ppc");
         } else {
             desktop_.launchBuiltin68kApp(opts_.runDemo);
         }
@@ -1426,6 +1431,9 @@ void ClassicMacApp::saveConfigNow(bool showNotice) {
     cfg.qtAutoPlay = desktop_.movieAutoPlayEnabled();
     cfg.qtLoopMovies = desktop_.movieLoopEnabled();
     cfg.qtPlaybackQuality = desktop_.movieQuality();
+    cfg.qtAudioCDAutoPlay = desktop_.qtAudioCDAutoPlayEnabled();
+    cfg.qtCdRomAutoPlay = desktop_.qtCdRomAutoPlayEnabled();
+    cfg.qtMusicSynth = desktop_.qtMusicSynth();
     cfg.wsEnabled = desktop_.windowShadeEnabled();
     cfg.wsClickCount = desktop_.windowShadeClickCount();
     cfg.wsPlaySound = desktop_.windowShadeSoundEnabled();
@@ -2092,6 +2100,7 @@ void ClassicMacApp::renderMainMenuBar() {
             if (ImGui::MenuItem("Falling Blocks (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("blocks-ppc"); }
             if (ImGui::MenuItem("Space Rocks (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("asteroids-ppc"); }
             if (ImGui::MenuItem("Reversi AI (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("reversi-ppc"); }
+            if (ImGui::MenuItem("Neon Snake (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("snake-ppc"); }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Launch 68k Demo")) {
@@ -2933,6 +2942,8 @@ void ClassicMacApp::renderDebuggerWindow() {
             if (ImGui::SmallButton("Asteroids (PPC)"))  { cpuPaused_ = false; launchBuiltinPPCDemo("asteroids-ppc"); }
             ImGui::SameLine();
             if (ImGui::SmallButton("Reversi (PPC)"))    { cpuPaused_ = false; launchBuiltinPPCDemo("reversi-ppc"); }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Snake (PPC)"))      { cpuPaused_ = false; launchBuiltinPPCDemo("snake-ppc"); }
             ImGui::Separator();
 
             // Execution Control Toolbar

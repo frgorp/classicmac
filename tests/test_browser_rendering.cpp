@@ -6534,3 +6534,144 @@ TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint27) {
     web.navigate("https://smoke27.classic.example/#dest", true);
     EXPECT_GT(web.scrollY(), 0);
 }
+
+TEST_F(BrowserRenderingFixture, ContinuousGradientTextTextStrokeAndRoundedOutline) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s28-css",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; color:#0f172a; }"
+        ".hero {"
+        "  font-family: sans-serif; font-size: 32px; font-weight: bold;"
+        "  background: linear-gradient(90deg, #ef4444, #3b82f6);"
+        "  -webkit-background-clip: text; background-clip: text;"
+        "  color: transparent; margin: 4px 12px;"
+        "}"
+        ".stroked {"
+        "  font-family: sans-serif; font-size: 28px; font-weight: bold;"
+        "  color: #ffffff; -webkit-text-stroke: 2px #1e3a8a;"
+        "  margin: 4px 12px;"
+        "}"
+        ".ring {"
+        "  width: 120px; height: 32px; margin: 12px 18px;"
+        "  background: #f8fafc; border-radius: 14px;"
+        "  outline: 3px solid #f59e0b; outline-offset: 4px;"
+        "}"
+        "</style></head><body>"
+        "<div class='hero'>Hello World</div>"
+        "<div class='stroked'>OUTLINE</div>"
+        "<div class='ring'></div>"
+        "</body></html>", true);
+    web.render(vp, false);
+    // Continuous gradient sweep: 'Hello' (left word) is red-heavy, 'World' (right word) is blue-heavy — NOT reset back to red at 'W'!
+    EXPECT_TRUE(hasRGBNear(qd, 12, 8, 60, 42, 0xef, 0x44, 0x44, 65));
+    EXPECT_TRUE(hasRGBNear(qd, 130, 8, 220, 42, 0x3b, 0x82, 0xf6, 65));
+    EXPECT_FALSE(hasRGBNear(qd, 98, 8, 130, 42, 0xef, 0x44, 0x44, 30));
+    // -webkit-text-stroke draws navy #1e3a8a outline pixels around white glyph interiors
+    EXPECT_TRUE(hasRGBNear(qd, 12, 46, 180, 84, 0x1e, 0x3a, 0x8a, 45));
+    // Rounded amber outline around .ring renders outside the box at top/sides
+    EXPECT_TRUE(hasRGBNear(qd, 40, 74, 120, 108, 0xf5, 0x9e, 0x0b, 24));
+    EXPECT_TRUE(hasRGBNear(qd, 10, 88, 22, 130, 0xf5, 0x9e, 0x0b, 24));
+}
+
+TEST_F(BrowserRenderingFixture, ConstructableStyleSheetsAdoptedOnDocumentAndShadowRoot) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s28-adopted",
+        "<!DOCTYPE html><html><head><style>body { margin:0; padding:0; background:#ffffff; }</style></head><body>"
+        "<div id='target' style='width:120px;height:24px;'></div>"
+        "<div id='host'></div>"
+        "<script>"
+        "var s = new CSSStyleSheet();"
+        "s.replaceSync('#target { background: #10b981; }');"
+        "s.insertRule('.extra { color: red; }', 1);"
+        "var rc1 = s.cssRules.length;"
+        "s.deleteRule(1);"
+        "var rc2 = s.cssRules.length;"
+        "document.adoptedStyleSheets = [s];"
+        "var host = document.getElementById('host');"
+        "var sr = host.attachShadow({ mode: 'open' });"
+        "var ss = new CSSStyleSheet();"
+        "ss.replace('.pill { width:100px; height:20px; background:#6366f1; }').then(function() {"
+        "  sr.adoptedStyleSheets = [ss];"
+        "  var p = document.createElement('div');"
+        "  p.className = 'pill';"
+        "  sr.appendChild(p);"
+        "});"
+        "window.out = rc1 + '|' + rc2 + '|' + document.adoptedStyleSheets.length;"
+        "</script></body></html>", true);
+    web.poll();
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.out"), "2|1|1");
+    EXPECT_TRUE(hasRGBNear(qd, 20, 4, 110, 20, 0x10, 0xb9, 0x81, 16));
+    EXPECT_TRUE(hasRGBNear(qd, 20, 28, 90, 42, 0x63, 0x66, 0xf1, 16));
+}
+
+TEST_F(BrowserRenderingFixture, TextStreamsComposedPathDetailsPopoverToggleAndEs2023Helpers) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s28-apis",
+        "<!DOCTYPE html><html><body>"
+        "<div id='outer'><div id='host'></div></div>"
+        "<details id='det'><summary>S</summary>Body</details>"
+        "<div id='pop' popover='auto'>Tip</div>"
+        "<script>"
+        "var enc = new TextEncoderStream(), dec = new TextDecoderStream();"
+        "var w = enc.writable.getWriter();"
+        "w.write('Mac'); w.write('Web'); w.close();"
+        "enc.readable.pipeThrough(dec);"
+        "var r = dec.readable.getReader(), chunks = [];"
+        "function pump() { return r.read().then(function(x) { if (x.done) return chunks.join(''); chunks.push(x.value); return pump(); }); }"
+        "var host = document.getElementById('host');"
+        "var sr = host.attachShadow({ mode: 'open' });"
+        "var btn = document.createElement('button'); sr.appendChild(btn);"
+        "var pOpen = [], pClosed = [];"
+        "var ec = new Event('ping', { bubbles: true, composed: true });"
+        "var en = new Event('ping', { bubbles: true, composed: false });"
+        "btn.addEventListener('ping', function(e) { pOpen = e.composedPath(); });"
+        "btn.dispatchEvent(ec);"
+        "var crossLen = pOpen.length;"
+        "var sawHostOpen = pOpen.indexOf(host) >= 0;"
+        "btn.dispatchEvent(en);"
+        "var sawHostClosed = en.composedPath().indexOf(host) >= 0;"
+        "var detLog = [];"
+        "var det = document.getElementById('det');"
+        "det.addEventListener('toggle', function() { detLog.push(det.open); });"
+        "det.open = true;"
+        "var popLog = [];"
+        "var pop = document.getElementById('pop');"
+        "pop.addEventListener('beforetoggle', function(e) { popLog.push('b:' + e.oldState + '>' + e.newState); });"
+        "pop.addEventListener('toggle', function(e) { popLog.push('t:' + e.oldState + '>' + e.newState); });"
+        "pop.showPopover(); pop.hidePopover();"
+        "var wf1 = 'abc'.isWellFormed(), wf2 = 'a\\uD800b'.isWellFormed(), twf = 'a\\uD800b'.toWellFormed() === 'a\\uFFFDb';"
+        "var arr = [1, 4, 3, 6, 5];"
+        "var fl = arr.findLast(function(x) { return x % 2 === 0; });"
+        "var fli = arr.findLastIndex(function(x) { return x % 2 === 0; });"
+        "pump().then(function(txt) {"
+        "  window.out = [txt, crossLen > 3, sawHostOpen, sawHostClosed, detLog.join(','), popLog.join(','), wf1, wf2, twf, fl, fli].join('|');"
+        "});"
+        "</script></body></html>", true);
+    web.poll();
+    EXPECT_EQ(web.evalConsole("window.out"),
+              "MacWeb|true|true|false|true|b:closed>open,t:closed>open,b:open>closed,t:open>closed|true|false|true|6|3");
+}
+
+TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint28) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://smoke28.classic.example/",
+        "<!DOCTYPE html><html><head><style>"
+        ".t { font-size:22px; font-weight:bold; background:linear-gradient(90deg,#ef4444,#2563eb); -webkit-background-clip:text; color:transparent; }"
+        "</style></head><body style='visibility:hidden;'>"
+        "<div class='t'>Classic MacWeb</div>"
+        "<div id='ok'></div>"
+        "<form action='/search'><textarea rows='1' name='q'>mac</textarea></form>"
+        "<div style='height:480px;'></div><h2 id='dest'>Dest</h2>"
+        "<script>"
+        "var cs = new CSSStyleSheet(); cs.replaceSync('#ok { width:100px; height:20px; background:#22c55e; }');"
+        "document.adoptedStyleSheets = [cs];"
+        "var s = document.createElement('style'); s.textContent = 'body { visibility: visible !important; }';"
+        "document.getElementsByTagName('HEAD')[0].appendChild(s);"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 20, 32, 95, 44, 0x22, 0xc5, 0x5e, 16));
+    EXPECT_GT(web.findFragmentY("dest"), 420);
+    web.navigate("https://smoke28.classic.example/#dest", true);
+    EXPECT_GT(web.scrollY(), 0);
+}

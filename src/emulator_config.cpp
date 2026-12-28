@@ -242,6 +242,9 @@ bool EmulatorConfig::parseString(const std::string& content) {
             if (key == "auto_play") qtAutoPlay = parseBool(val, qtAutoPlay);
             else if (key == "loop_movies") qtLoopMovies = parseBool(val, qtLoopMovies);
             else if (key == "playback_quality") qtPlaybackQuality = std::clamp(std::atoi(val.c_str()), 0, 2);
+            else if (key == "audio_cd_autoplay") qtAudioCDAutoPlay = parseBool(val, qtAudioCDAutoPlay);
+            else if (key == "cdrom_autoplay") qtCdRomAutoPlay = parseBool(val, qtCdRomAutoPlay);
+            else if (key == "music_synth" && !val.empty()) qtMusicSynth = val;
         }
         if (section == "windowshade") {
             if (key == "enabled") wsEnabled = parseBool(val, wsEnabled);
@@ -449,6 +452,9 @@ std::string EmulatorConfig::serialize() const {
         << "auto_play = " << (qtAutoPlay ? "true" : "false") << "\n"
         << "loop_movies = " << (qtLoopMovies ? "true" : "false") << "\n"
         << "playback_quality = " << std::clamp(qtPlaybackQuality, 0, 2) << "\n"
+        << "audio_cd_autoplay = " << (qtAudioCDAutoPlay ? "true" : "false") << "\n"
+        << "cdrom_autoplay = " << (qtCdRomAutoPlay ? "true" : "false") << "\n"
+        << "music_synth = " << (qtMusicSynth.empty() ? "QuickTime Musical Instruments" : qtMusicSynth) << "\n"
         << "\n[windowshade]\n"
         << "enabled = " << (wsEnabled ? "true" : "false") << "\n"
         << "click_count = " << ((wsClickCount >= 3) ? 3 : 2) << "\n"

@@ -148,10 +148,13 @@ struct EmulatorConfig {
     int recentAppsMax = 10;            // 5 | 10 | 15 | 20
     int recentDocsMax = 10;            // 5 | 10 | 15 | 20
 
-    // [quicktime] (Mac OS 7.5.5 QuickTime 2.5 MoviePlayer)
+    // [quicktime] (Mac OS 7.5.5 QuickTime 2.5 MoviePlayer & QuickTime Settings)
     bool qtAutoPlay = true;
     bool qtLoopMovies = false;
-    int qtPlaybackQuality = 2;         // 0 = Low, 1 = Normal, 2 = High
+    int qtPlaybackQuality = 2;         // 0 = Normal, 1 = High, 2 = Best
+    bool qtAudioCDAutoPlay = true;
+    bool qtCdRomAutoPlay = true;
+    std::string qtMusicSynth = "QuickTime Musical Instruments"; // or "General MIDI"
 
     // [windowshade] (Mac OS 7.5.5 WindowShade control panel)
     bool wsEnabled = true;

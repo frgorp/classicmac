@@ -8845,7 +8845,8 @@ static std::string decodeMathEntities(const std::string& in) {
 // =========================================================================
 static std::string applyBgClipTextTransforms(const std::string& html) {
     std::string lhtml = toLowerASCII(html);
-    if (lhtml.find("background-clip") == std::string::npos) return html;
+    if (lhtml.find("background-clip") == std::string::npos &&
+        lhtml.find("text-stroke") == std::string::npos) return html;
 
     struct ParsedGrad {
         bool isRadial = false;
@@ -8936,7 +8937,18 @@ static std::string applyBgClipTextTransforms(const std::string& html) {
     };
 
     std::string bctMetas;
+    std::string tsMetas;
     int nextId = 0;
+    int nextTsId = 0;
+    auto encodeTsMeta = [&](float widthPx, uint8_t r, uint8_t g, uint8_t b, uint8_t a) -> int {
+        int id = nextTsId++;
+        std::ostringstream oss;
+        oss << id << '|' << widthPx << '|'
+            << static_cast<int>(r) << ',' << static_cast<int>(g) << ','
+            << static_cast<int>(b) << ',' << static_cast<int>(a);
+        tsMetas += "<meta name=\"mw-ts\" content=\"" + oss.str() + "\">";
+        return id;
+    };
     auto encodeMeta = [&](const ParsedGrad& pg) -> int {
         int id = nextId++;
         std::ostringstream oss;
@@ -8955,6 +8967,9 @@ static std::string applyBgClipTextTransforms(const std::string& html) {
         auto decls = splitCssDeclarations(body);
         bool hasClipText = false;
         std::string bgVal;
+        float tsWidth = 0.0f;
+        uint8_t tsR = 0, tsG = 0, tsB = 0, tsA = 255;
+        bool hasTs = false;
         for (const auto& d : decls) {
             size_t cp = d.find(':');
             if (cp == std::string::npos) continue;
@@ -8966,22 +8981,48 @@ static std::string applyBgClipTextTransforms(const std::string& html) {
             if ((p == "background-clip" || p == "-webkit-background-clip") && lv == "text") hasClipText = true;
             else if (p == "background-image" || p == "background") {
                 if (lv.find("gradient(") != std::string::npos) bgVal = v;
+            } else if (p == "-webkit-text-stroke" || p == "text-stroke") {
+                char* ep = nullptr;
+                float w = std::strtof(v.c_str(), &ep);
+                if (ep && ep != v.c_str() && w > 0.0f) {
+                    tsWidth = w;
+                    std::string rest = trimASCII(ep);
+                    if (rest.rfind("px", 0) == 0 || rest.rfind("PX", 0) == 0) rest = trimASCII(rest.substr(2));
+                    else if (rest.rfind("em", 0) == 0) { tsWidth *= 16.0f; rest = trimASCII(rest.substr(2)); }
+                    if (!rest.empty()) parseCssBackdropRgba(rest, tsR, tsG, tsB, tsA);
+                    hasTs = true;
+                }
+            } else if (p == "-webkit-text-stroke-width" || p == "text-stroke-width") {
+                float w = std::strtof(v.c_str(), nullptr);
+                if (w > 0.0f) { tsWidth = w; hasTs = true; }
+            } else if (p == "-webkit-text-stroke-color" || p == "text-stroke-color") {
+                parseCssBackdropRgba(v, tsR, tsG, tsB, tsA);
             }
         }
-        if (!hasClipText || bgVal.empty()) return body;
-        ParsedGrad pg;
-        if (!parseGrad(bgVal, pg)) return body;
-        int id = encodeMeta(pg);
+        int bctId = -1;
+        if (hasClipText && !bgVal.empty()) {
+            ParsedGrad pg;
+            if (parseGrad(bgVal, pg)) bctId = encodeMeta(pg);
+        }
+        int tsId = hasTs ? encodeTsMeta(std::clamp(tsWidth, 0.5f, 8.0f), tsR, tsG, tsB, tsA) : -1;
+        if (bctId < 0 && tsId < 0) return body;
         std::string nb;
         for (const auto& d : decls) {
             size_t cp = d.find(':');
             if (cp == std::string::npos) continue;
             std::string p = toLowerASCII(trimASCII(d.substr(0, cp)));
-            if (p == "background" || p == "background-image" || p == "background-clip" ||
-                p == "-webkit-background-clip") continue;
+            if (bctId >= 0 && (p == "background" || p == "background-image" || p == "background-clip" ||
+                               p == "-webkit-background-clip")) continue;
+            if (tsId >= 0 && (p == "-webkit-text-stroke" || p == "text-stroke" ||
+                              p == "-webkit-text-stroke-width" || p == "text-stroke-width" ||
+                              p == "-webkit-text-stroke-color" || p == "text-stroke-color")) continue;
             nb += trimASCII(d) + "; ";
         }
-        nb += "background:none; text-emphasis-style:__mwbct_" + std::to_string(id) + ";";
+        if (bctId >= 0) nb += "background:none; ";
+        std::string emp = "__mw";
+        if (bctId >= 0) emp += "bct_" + std::to_string(bctId);
+        if (tsId >= 0) emp += (bctId >= 0 ? "_ts_" : "ts_") + std::to_string(tsId);
+        nb += "text-emphasis-style:" + emp + ";";
         return nb;
     };
 
@@ -9025,9 +9066,9 @@ static std::string applyBgClipTextTransforms(const std::string& html) {
         sp = en + 8;
     }
 
-    // Also handle inline style="...background-clip:text..."
+    // Also handle inline style="...background-clip:text..." or text-stroke
     std::string lw = toLowerASCII(work);
-    if (lw.find("background-clip") != std::string::npos) {
+    if (lw.find("background-clip") != std::string::npos || lw.find("text-stroke") != std::string::npos) {
         std::string out;
         out.reserve(work.size() + 64);
         size_t p = 0;
@@ -9046,7 +9087,7 @@ static std::string applyBgClipTextTransforms(const std::string& html) {
             if (ve == std::string::npos) { out.append(work, p, std::string::npos); break; }
             std::string val = work.substr(vs + 1, ve - vs - 1);
             std::string lv = toLowerASCII(val);
-            if (lv.find("background-clip") != std::string::npos) {
+            if (lv.find("background-clip") != std::string::npos || lv.find("text-stroke") != std::string::npos) {
                 out.append(work, p, vs + 1 - p);
                 out += rewriteDecls(val);
                 out.push_back(q);
@@ -9058,11 +9099,12 @@ static std::string applyBgClipTextTransforms(const std::string& html) {
         work = std::move(out);
     }
 
-    if (!bctMetas.empty()) {
+    if (!bctMetas.empty() || !tsMetas.empty()) {
+        std::string allM = bctMetas + tsMetas;
         std::string lw2 = toLowerASCII(work);
         size_t headEnd = lw2.find("</head>");
-        if (headEnd != std::string::npos) work.insert(headEnd, bctMetas);
-        else work = bctMetas + work;
+        if (headEnd != std::string::npos) work.insert(headEnd, allM);
+        else work = allM + work;
     }
     return work;
 }
@@ -9483,6 +9525,7 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         lhtml.find("rem(") != std::string::npos ||
                         lhtml.find("round(") != std::string::npos ||
                         lhtml.find("background-clip") != std::string::npos ||
+                        lhtml.find("text-stroke") != std::string::npos ||
                         lhtml.find("color-mix(") != std::string::npos ||
                         lhtml.find("accent-color") != std::string::npos ||
                         lhtml.find("-inline") != std::string::npos ||
@@ -9724,7 +9767,8 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
     if (hasMathML) {
         work = applyMathMlTransforms(work);
     }
-    if (toLowerASCII(work).find("background-clip") != std::string::npos) {
+    if (toLowerASCII(work).find("background-clip") != std::string::npos ||
+        toLowerASCII(work).find("text-stroke") != std::string::npos) {
         work = applyBgClipTextTransforms(work);
     }
     return work;
@@ -12596,6 +12640,7 @@ struct WebFontHandle {
     bool hasTeColor = false;
     RGBColor teColor{0, 0, 0};
     int bgClipTextId = -1;
+    int textStrokeId = -1;
 };
 
 struct SvgEntry {
@@ -12901,6 +12946,17 @@ public:
         std::vector<std::pair<RGBColor, float>> stops;
     };
     std::vector<BgClipTextGrad> bgClipTextGrads;
+    struct TextStrokeStyle {
+        int id = -1;
+        float widthPx = 1.0f;
+        RGBColor color{0, 0, 0};
+        uint8_t alpha = 255;
+    };
+    std::vector<TextStrokeStyle> textStrokeStyles;
+    struct BctLineSpan {
+        float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+    };
+    std::unordered_map<uint64_t, BctLineSpan> bctLineSpans;
     std::weak_ptr<FormControlElement> draggingRange;
     bool colorSchemeDark = false;
     const IWidgetFramework* widgets = nullptr;
@@ -13368,8 +13424,12 @@ public:
         // Parse CSS letter-spacing / font-variant: small-caps forwarded via text-emphasis-style
         if (descr.emphasis_style == "__mwsc") {
             fh->smallCaps = true;
-        } else if (descr.emphasis_style.rfind("__mwbct_", 0) == 0) {
-            fh->bgClipTextId = std::atoi(descr.emphasis_style.c_str() + 8);
+        } else if (descr.emphasis_style.rfind("__mwbct_", 0) == 0 || descr.emphasis_style.rfind("__mwts_", 0) == 0) {
+            const std::string& es = descr.emphasis_style;
+            size_t bp = es.find("bct_");
+            if (bp != std::string::npos) fh->bgClipTextId = std::atoi(es.c_str() + bp + 4);
+            size_t tp = es.find("ts_");
+            if (tp != std::string::npos) fh->textStrokeId = std::atoi(es.c_str() + tp + 3);
         } else if (descr.emphasis_style.rfind("__mwls_", 0) == 0) {
             std::string raw = toLowerASCII(descr.emphasis_style.substr(7));
             if (raw != "normal") {
@@ -13523,6 +13583,22 @@ public:
         currentTranslateForBox(opt.pos.x.value(), opt.pos.y.value(), opt.pos.width.value(), opt.pos.height.value(), tdx, tdy);
 
         if (skipPaint) {
+            if (!inTextShadow && fh && fh->bgClipTextId >= 0) {
+                size_t tlenRec = std::strlen(text);
+                float runW = opt.pos.width.value();
+                if (runW <= 0.0f && fh->useTrueType) runW = TrueTypeFonts::instance().measureText(fh->ttSpec, text, tlenRec);
+                float runH = (opt.pos.height.value() > 0.0f) ? opt.pos.height.value()
+                                                             : (fh->useTrueType ? fh->cachedMetrics.ascent + fh->cachedMetrics.descent : 16.0f);
+                float rx0 = opt.pos.x.value() + static_cast<float>(tdx);
+                float ry0 = opt.pos.y.value() + static_cast<float>(tdy);
+                int rowBucket = static_cast<int>(std::lround((ry0 + fh->cachedMetrics.ascent) / 10.0f));
+                uint64_t key = (static_cast<uint64_t>(fh->bgClipTextId) << 32) | static_cast<uint32_t>(rowBucket);
+                auto& sp = bctLineSpans[key];
+                sp.x0 = std::min(sp.x0, rx0);
+                sp.x1 = std::max(sp.x1, rx0 + runW);
+                sp.y0 = std::min(sp.y0, ry0);
+                sp.y1 = std::max(sp.y1, ry0 + runH);
+            }
             if (!inTextShadow && textRuns.size() < 32768) {
                 size_t tlenRec = std::strlen(text);
                 float runW = opt.pos.width.value();
@@ -13562,7 +13638,7 @@ public:
 
         float op = currentOpacity();
         uint8_t effAlpha = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(opt.color.alpha * op)), 0, 255));
-        if (effAlpha == 0 && (!fh || fh->bgClipTextId < 0)) return;
+        if (effAlpha == 0 && (!fh || (fh->bgClipTextId < 0 && fh->textStrokeId < 0))) return;
 
         // Fast viewport reject BEFORE constructing ActiveClipBox or saving GrafState!
         const GrafState& curSt = qd_.state();
@@ -13649,6 +13725,53 @@ public:
                     if (g.id == fh->bgClipTextId && g.stops.size() >= 2) { bct = &g; break; }
                 }
             }
+            const QuickDrawHtmlContainer::TextStrokeStyle* tss = nullptr;
+            if (fh->textStrokeId >= 0) {
+                for (const auto& s : textStrokeStyles) {
+                    if (s.id == fh->textStrokeId && s.widthPx > 0.0f) { tss = &s; break; }
+                }
+            }
+            if (tss) {
+                auto& tt = TrueTypeFonts::instance();
+                int rad = std::clamp(static_cast<int>(std::ceil(tss->widthPx)), 1, 6);
+                int pad = rad + 2;
+                float tw = std::max(1.0f, tt.measureText(fh->ttSpec, text, tlen));
+                float th = std::max(10.0f, fh->cachedMetrics.ascent + fh->cachedMetrics.descent + 4.0f);
+                int maskW = std::clamp(static_cast<int>(std::ceil(tw)) + pad * 2, 4, 2048);
+                int maskH = std::clamp(static_cast<int>(std::ceil(th)) + pad * 2, 8, 256);
+                std::vector<uint8_t> mask(static_cast<size_t>(maskW) * static_cast<size_t>(maskH) * 4, 0);
+                tt.drawTextToRgba(mask.data(), maskW, maskH, fh->ttSpec, text, tlen,
+                                  static_cast<float>(pad), fh->cachedMetrics.ascent + static_cast<float>(pad),
+                                  {255, 255, 255}, 255);
+                int strokeAlpha = std::clamp(static_cast<int>(std::lround(static_cast<float>(tss->alpha) * op)), 0, 255);
+                int baseGx = curSt.origin.h + static_cast<int>(std::lround(lx)) - pad;
+                int baseGy = curSt.origin.v + static_cast<int>(std::lround(ly)) - pad;
+                int rad2 = rad * rad;
+                for (int my = 0; my < maskH; ++my) {
+                    int gy = baseGy + my;
+                    if (gy < clipY0 || gy >= clipY1) continue;
+                    for (int mx = 0; mx < maskW; ++mx) {
+                        int gx = baseGx + mx;
+                        if (gx < clipX0 || gx >= clipX1) continue;
+                        uint8_t bestA = 0;
+                        int yA = std::max(0, my - rad), yB = std::min(maskH - 1, my + rad);
+                        int xA = std::max(0, mx - rad), xB = std::min(maskW - 1, mx + rad);
+                        for (int ny = yA; ny <= yB; ++ny) {
+                            int dy = ny - my;
+                            for (int nx = xA; nx <= xB; ++nx) {
+                                int dx = nx - mx;
+                                if (dx * dx + dy * dy > rad2) continue;
+                                uint8_t na = mask[(static_cast<size_t>(ny) * static_cast<size_t>(maskW) + static_cast<size_t>(nx)) * 4 + 3];
+                                if (na > bestA) bestA = na;
+                            }
+                        }
+                        if (bestA > 0) {
+                            uint8_t pa = static_cast<uint8_t>((static_cast<int>(bestA) * strokeAlpha) / 255);
+                            if (pa > 0) blendPixelFast(qd_, gx, gy, tss->color, pa);
+                        }
+                    }
+                }
+            }
             if (bct) {
                 auto& tt = TrueTypeFonts::instance();
                 float tw = std::max(1.0f, tt.measureText(fh->ttSpec, text, tlen));
@@ -13660,7 +13783,23 @@ public:
                                   2.0f, fh->cachedMetrics.ascent + 2.0f, {255, 255, 255}, 255);
                 float rad = bct->angleDeg * (3.14159265358979323846f / 180.0f);
                 float dx = std::sin(rad), dy = -std::cos(rad);
-                float span = std::max(1.0f, std::fabs(dx) * static_cast<float>(maskW) + std::fabs(dy) * static_cast<float>(maskH));
+                // Sample across the whole continuous line span when multiple word runs share this gradient!
+                float rx0 = opt.pos.x.value() + static_cast<float>(tdx);
+                float ry0 = opt.pos.y.value() + static_cast<float>(tdy);
+                int rowBucket = static_cast<int>(std::lround((ry0 + fh->cachedMetrics.ascent) / 10.0f));
+                uint64_t spanKey = (static_cast<uint64_t>(bct->id) << 32) | static_cast<uint32_t>(rowBucket);
+                float sx0 = rx0, sx1 = rx0 + static_cast<float>(maskW);
+                float sy0 = ry0, sy1 = ry0 + static_cast<float>(maskH);
+                auto itSp = bctLineSpans.find(spanKey);
+                if (itSp != bctLineSpans.end() && itSp->second.x1 > itSp->second.x0 + 1.0f) {
+                    sx0 = itSp->second.x0; sx1 = itSp->second.x1;
+                    sy0 = itSp->second.y0; sy1 = std::max(sy0 + 1.0f, itSp->second.y1);
+                }
+                float spanW = std::max(1.0f, sx1 - sx0);
+                float spanH = std::max(1.0f, sy1 - sy0);
+                float span = std::max(1.0f, std::fabs(dx) * spanW + std::fabs(dy) * spanH);
+                float midX = (sx0 + sx1) * 0.5f;
+                float midY = (sy0 + sy1) * 0.5f;
                 int gradAlpha = std::clamp(static_cast<int>(std::lround(255.0f * op)), 0, 255);
                 int baseGx = curSt.origin.h + static_cast<int>(std::lround(lx)) - 2;
                 int baseGy = curSt.origin.v + static_cast<int>(std::lround(ly)) - 2;
@@ -13682,26 +13821,28 @@ public:
                 for (int my = 0; my < maskH; ++my) {
                     int gy = baseGy + my;
                     if (gy < clipY0 || gy >= clipY1) continue;
+                    float docPy = ry0 + static_cast<float>(my - 2);
                     for (int mx = 0; mx < maskW; ++mx) {
                         uint8_t ma = mask[(static_cast<size_t>(my) * static_cast<size_t>(maskW) + static_cast<size_t>(mx)) * 4 + 3];
                         if (ma == 0) continue;
                         int gx = baseGx + mx;
                         if (gx < clipX0 || gx >= clipX1) continue;
+                        float docPx = rx0 + static_cast<float>(mx - 2);
                         float t = 0.0f;
                         if (bct->isRadial) {
-                            float nx = (static_cast<float>(mx) / static_cast<float>(maskW)) - 0.5f;
-                            float ny = (static_cast<float>(my) / static_cast<float>(maskH)) - 0.5f;
+                            float nx = ((docPx - sx0) / spanW) - 0.5f;
+                            float ny = ((docPy - sy0) / spanH) - 0.5f;
                             t = std::clamp(std::sqrt(nx * nx + ny * ny) * 2.0f, 0.0f, 1.0f);
                         } else {
-                            float cx = static_cast<float>(mx) - static_cast<float>(maskW) * 0.5f;
-                            float cy = static_cast<float>(my) - static_cast<float>(maskH) * 0.5f;
+                            float cx = docPx - midX;
+                            float cy = docPy - midY;
                             t = std::clamp(0.5f + (cx * dx + cy * dy) / span, 0.0f, 1.0f);
                         }
                         uint8_t pa = static_cast<uint8_t>((static_cast<int>(ma) * gradAlpha) / 255);
                         if (pa > 0) blendPixelFast(qd_, gx, gy, sampleStop(t), pa);
                     }
                 }
-            } else if (fh->smallCaps) {
+            } else if (effAlpha > 0 && fh->smallCaps) {
                 auto& tt = TrueTypeFonts::instance();
                 TTFontSpec scSpec = fh->ttSpec;
                 scSpec.sizePx = std::max(6.0f, fh->ttSpec.sizePx * 0.74f);
@@ -13722,7 +13863,7 @@ public:
                     }
                     i = j;
                 }
-            } else {
+            } else if (effAlpha > 0) {
                 TrueTypeFonts::instance().drawText(qd_, fh->ttSpec, text, tlen, lx, baselineY, col, effAlpha);
             }
 
@@ -22432,9 +22573,11 @@ static const char* kWebApiPolyfillJS = R"JS(
     this.type = String(type || '');
     this.bubbles = !!(opts && opts.bubbles);
     this.cancelable = !!(opts && opts.cancelable);
+    this.composed = !!(opts && opts.composed);
     this.defaultPrevented = false;
     this._stopped = false;
     this._stoppedImmediate = false;
+    this._path = [];
     this.target = null;
     this.currentTarget = null;
     this.eventPhase = 0;
@@ -22442,6 +22585,7 @@ static const char* kWebApiPolyfillJS = R"JS(
     this.preventDefault = function() { if (this.cancelable) this.defaultPrevented = true; };
     this.stopPropagation = function() { this._stopped = true; };
     this.stopImmediatePropagation = function() { this._stopped = true; this._stoppedImmediate = true; };
+    this.composedPath = function() { return this._path ? this._path.slice() : []; };
   };
   g.CustomEvent = function(type, opts) {
     g.Event.call(this, type, opts);
@@ -22491,7 +22635,23 @@ static const char* kWebApiPolyfillJS = R"JS(
     if (!ev.target) ev.target = this;
     var cur = this;
     var depth = 0;
-    while (cur && depth < 32) {
+    // Build full composedPath() up-front (respecting shadow boundary when ev.composed is false)
+    var path = [];
+    var pCur = this;
+    var pDepth = 0;
+    while (pCur && pDepth < 64) {
+      path.push(pCur);
+      if (pCur === g) break;
+      if (pCur.__isShadowRoot) {
+        if (!ev.composed) break;
+        pCur = pCur.host || null;
+      } else {
+        pCur = pCur.parentNode || (pCur === g.document ? g : (pCur.__shadowRootRef ? null : g.document));
+      }
+      pDepth++;
+    }
+    ev._path = path;
+    while (cur && depth < 64) {
       ev.currentTarget = cur;
       ev.eventPhase = (cur === ev.target) ? 2 : 3;
       var onProp = cur['on' + t];
@@ -22513,7 +22673,12 @@ static const char* kWebApiPolyfillJS = R"JS(
       }
       if (ev._stopped || ev._stoppedImmediate || !ev.bubbles) break;
       if (cur === g) break;
-      cur = cur.parentNode || (cur === g.document ? g : g.document);
+      if (cur.__isShadowRoot) {
+        if (!ev.composed) break;
+        cur = cur.host || null;
+      } else {
+        cur = cur.parentNode || (cur === g.document ? g : g.document);
+      }
       depth++;
     }
     ev.eventPhase = 0;
@@ -23992,9 +24157,17 @@ static const char* kWebApiPolyfillJS = R"JS(
   }
 
   function composeShadowDomHtml(host, shadowRoot) {
-    var shadowHtml = (shadowRoot.childNodes && shadowRoot.childNodes.length > 0)
-        ? serializeNodeToHtml(shadowRoot)
-        : (shadowRoot.innerHTML || '');
+    var adoptedCss = '';
+    if (shadowRoot.adoptedStyleSheets && shadowRoot.adoptedStyleSheets.length) {
+      for (var si = 0; si < shadowRoot.adoptedStyleSheets.length; si++) {
+        var sh = shadowRoot.adoptedStyleSheets[si];
+        if (sh && sh._cssText) adoptedCss += sh._cssText + '\n';
+      }
+    }
+    var shadowHtml = (adoptedCss ? ('<style data-mw-adopted="1">' + adoptedCss + '</style>') : '') +
+        ((shadowRoot.childNodes && shadowRoot.childNodes.length > 0)
+            ? serializeNodeToHtml(shadowRoot)
+            : (shadowRoot.innerHTML || ''));
     var lightHtml = String(host.__lightDomHtml || '');
     var namedSlots = Object.create(null);
     var defaultParts = [];
@@ -24218,6 +24391,7 @@ static const char* kWebApiPolyfillJS = R"JS(
         var sr = makeElement('#SHADOW-ROOT');
         sr.mode = mode;
         sr.host = host;
+        sr.adoptedStyleSheets = [];
         sr.getElementById = function(id) { return querySubtree(sr, '#' + String(id || ''), false); };
         sr.__syncToHost = function() {
           var composed = composeShadowDomHtml(host, sr);
@@ -29376,6 +29550,123 @@ static const char* kWebApiPolyfillJS = R"JS(
     if (typeof DataView.prototype.setFloat16 !== 'function') {
       DataView.prototype.setFloat16 = function(byteOffset, value, littleEndian) {
         this.setUint16(byteOffset, _f64ToF16(value), !!littleEndian);
+      };
+    }
+
+    // ===== CSS Constructable Stylesheets (new CSSStyleSheet(), adoptedStyleSheets) =====
+    if (typeof g.CSSStyleSheet !== 'function') {
+      function _splitCssRules(css) {
+        var rules = [], d = 0, st = 0, inS = false, q = '';
+        for (var i = 0; i < css.length; i++) {
+          var ch = css.charAt(i);
+          if (inS) { if (ch === '\\') { i++; continue; } if (ch === q) inS = false; continue; }
+          if (ch === '"' || ch === "'") { inS = true; q = ch; }
+          else if (ch === '{') d++;
+          else if (ch === '}' && d > 0) {
+            d--;
+            if (d === 0) {
+              var r = css.slice(st, i + 1).trim();
+              if (r) rules.push({ cssText: r });
+              st = i + 1;
+            }
+          } else if (ch === ';' && d === 0) {
+            var sr = css.slice(st, i + 1).trim();
+            if (sr) rules.push({ cssText: sr });
+            st = i + 1;
+          }
+        }
+        return rules;
+      }
+      function CSSStyleSheet() {
+        this._rules = [];
+        this._cssText = '';
+      }
+      Object.defineProperty(CSSStyleSheet.prototype, 'cssRules', {
+        enumerable: true, configurable: true,
+        get: function() { return this._rules; }
+      });
+      CSSStyleSheet.prototype.replaceSync = function(css) {
+        this._cssText = String(css === undefined || css === null ? '' : css);
+        this._rules = _splitCssRules(this._cssText);
+        if (g.document) g.document.__adoptedDirty = true;
+      };
+      CSSStyleSheet.prototype.replace = function(css) {
+        this.replaceSync(css);
+        return Promise.resolve(this);
+      };
+      CSSStyleSheet.prototype.insertRule = function(rule, index) {
+        var r = String(rule || '').trim();
+        var idx = (index === undefined) ? 0 : Math.max(0, Math.min(this._rules.length, Number(index) || 0));
+        this._rules.splice(idx, 0, { cssText: r });
+        this._cssText = this._rules.map(function(x) { return x.cssText; }).join('\n');
+        if (g.document) g.document.__adoptedDirty = true;
+        return idx;
+      };
+      CSSStyleSheet.prototype.deleteRule = function(index) {
+        var idx = Number(index) || 0;
+        if (idx < 0 || idx >= this._rules.length) throw new RangeError('Invalid rule index');
+        this._rules.splice(idx, 1);
+        this._cssText = this._rules.map(function(x) { return x.cssText; }).join('\n');
+        if (g.document) g.document.__adoptedDirty = true;
+      };
+      g.CSSStyleSheet = CSSStyleSheet;
+    }
+    if (g.document && !Array.isArray(g.document.adoptedStyleSheets)) {
+      g.document.adoptedStyleSheets = [];
+    }
+
+    // ===== ES2023/ES2024 String.isWellFormed / toWellFormed & Array.findLast / findLastIndex =====
+    if (typeof String.prototype.isWellFormed !== 'function') {
+      String.prototype.isWellFormed = function() {
+        var s = String(this);
+        for (var i = 0; i < s.length; i++) {
+          var c = s.charCodeAt(i);
+          if (c >= 0xD800 && c <= 0xDBFF) {
+            if (i + 1 >= s.length) return false;
+            var n = s.charCodeAt(i + 1);
+            if (n < 0xDC00 || n > 0xDFFF) return false;
+            i++;
+          } else if (c >= 0xDC00 && c <= 0xDFFF) {
+            return false;
+          }
+        }
+        return true;
+      };
+    }
+    if (typeof String.prototype.toWellFormed !== 'function') {
+      String.prototype.toWellFormed = function() {
+        var s = String(this), out = '';
+        for (var i = 0; i < s.length; i++) {
+          var c = s.charCodeAt(i);
+          if (c >= 0xD800 && c <= 0xDBFF) {
+            if (i + 1 < s.length) {
+              var n = s.charCodeAt(i + 1);
+              if (n >= 0xDC00 && n <= 0xDFFF) { out += s.charAt(i) + s.charAt(i + 1); i++; continue; }
+            }
+            out += '\uFFFD';
+          } else if (c >= 0xDC00 && c <= 0xDFFF) {
+            out += '\uFFFD';
+          } else {
+            out += s.charAt(i);
+          }
+        }
+        return out;
+      };
+    }
+    if (typeof Array.prototype.findLast !== 'function') {
+      Array.prototype.findLast = function(pred, thisArg) {
+        for (var i = this.length - 1; i >= 0; i--) {
+          if (pred.call(thisArg, this[i], i, this)) return this[i];
+        }
+        return undefined;
+      };
+    }
+    if (typeof Array.prototype.findLastIndex !== 'function') {
+      Array.prototype.findLastIndex = function(pred, thisArg) {
+        for (var i = this.length - 1; i >= 0; i--) {
+          if (pred.call(thisArg, this[i], i, this)) return i;
+        }
+        return -1;
       };
     }
 
@@ -34574,6 +34865,46 @@ bool WebEngine::syncJsDomMutationsToHtml() {
             }
             JS_FreeValue(ctx, sheetsArr);
         }
+        // Sync document.adoptedStyleSheets (Constructable Stylesheets API)
+        JSValue adoptedArr = JS_GetPropertyStr(ctx, docObj, "adoptedStyleSheets");
+        if (JS_IsObject(adoptedArr)) {
+            JSValue alV = JS_GetPropertyStr(ctx, adoptedArr, "length");
+            uint32_t alen = 0;
+            JS_ToUint32(ctx, &alen, alV);
+            JS_FreeValue(ctx, alV);
+            std::string adoptedCss;
+            for (uint32_t ai = 0; ai < alen && ai < 32; ++ai) {
+                JSValue sh = JS_GetPropertyUint32(ctx, adoptedArr, ai);
+                if (JS_IsObject(sh)) {
+                    std::string ct = jsReadPropOrAttr(ctx, sh, "_cssText");
+                    if (!ct.empty()) adoptedCss += ct + "\n";
+                }
+                JS_FreeValue(ctx, sh);
+            }
+            const std::string tagOpen = "<style data-mw-adopted=\"1\">";
+            size_t oldPos = out.find(tagOpen);
+            if (!adoptedCss.empty()) {
+                std::string block = tagOpen + adoptedCss + "</style>";
+                if (oldPos != std::string::npos) {
+                    size_t oldEnd = out.find("</style>", oldPos);
+                    if (oldEnd != std::string::npos) {
+                        if (out.substr(oldPos, (oldEnd + 8) - oldPos) != block) {
+                            out.replace(oldPos, (oldEnd + 8) - oldPos, block);
+                            changed = true;
+                        }
+                    }
+                } else {
+                    injectedHeadHtml += block;
+                }
+            } else if (oldPos != std::string::npos) {
+                size_t oldEnd = out.find("</style>", oldPos);
+                if (oldEnd != std::string::npos) {
+                    out.erase(oldPos, (oldEnd + 8) - oldPos);
+                    changed = true;
+                }
+            }
+        }
+        JS_FreeValue(ctx, adoptedArr);
     }
     JS_FreeValue(ctx, docObj);
     JS_FreeValue(ctx, global);
@@ -35891,6 +36222,28 @@ void WebEngine::rebuildDocument(int width) {
             }
             if (bg.stops.size() >= 2) container_->bgClipTextGrads.push_back(std::move(bg));
         }
+        container_->textStrokeStyles.clear();
+        size_t tsp = 0;
+        while ((tsp = renderHtml.find("name=\"mw-ts\" content=\"", tsp)) != std::string::npos) {
+            tsp += 22;
+            size_t tse = renderHtml.find('"', tsp);
+            if (tse == std::string::npos) break;
+            std::string spec = renderHtml.substr(tsp, tse - tsp);
+            tsp = tse + 1;
+            int id = -1, rr = 0, gg = 0, bb = 0, aa = 255;
+            float wp = 1.0f;
+            if (std::sscanf(spec.c_str(), "%d|%f|%d,%d,%d,%d", &id, &wp, &rr, &gg, &bb, &aa) == 6 && id >= 0 && wp > 0.0f) {
+                QuickDrawHtmlContainer::TextStrokeStyle ts;
+                ts.id = id;
+                ts.widthPx = std::clamp(wp, 0.5f, 8.0f);
+                ts.color = {static_cast<uint8_t>(std::clamp(rr, 0, 255)),
+                            static_cast<uint8_t>(std::clamp(gg, 0, 255)),
+                            static_cast<uint8_t>(std::clamp(bb, 0, 255))};
+                ts.alpha = static_cast<uint8_t>(std::clamp(aa, 0, 255));
+                container_->textStrokeStyles.push_back(ts);
+            }
+        }
+        container_->bctLineSpans.clear();
     }
     doc_ = litehtml::document::createFromString(renderHtml, container_.get(), masterCss);
     if (doc_) {
@@ -37195,6 +37548,18 @@ void WebEngine::render(const MacRect& viewport, bool drawScrollbar) {
         container_->updateStickyPositions(scrollY_, vh);
 
         litehtml::position clipPos(0_px, 0_px, litehtml::pixel_t(vw), litehtml::pixel_t(vh));
+        if (!container_->bgClipTextGrads.empty()) {
+            container_->bctLineSpans.clear();
+            container_->skipPaint = true;
+            doc_->draw(0, 0_px, litehtml::pixel_t(-scrollY_), &clipPos);
+            container_->skipPaint = false;
+            container_->textRuns.clear();
+            container_->opacityStack.clear();
+            container_->transformStack.clear();
+            container_->maskStack.clear();
+            container_->filterStack.clear();
+            container_->clipPathStack.clear();
+        }
         doc_->draw(0, 0_px, litehtml::pixel_t(-scrollY_), &clipPos);
         sortAndGroupTextRuns(container_->textRuns);
 

@@ -194,7 +194,7 @@ static ClassicMenus setupClassicMenus() {
     copyStrToPStr("Debug",     tDebug);
 
     MenuHandle mFile = NewMenu(kMenuFile, tFile);
-    addMenuStr(mFile, "New Tab/T;Duplicate Tab/D;Reopen Closed Tab;Close Tab/W;Next Tab/];Prev Tab/[;(-;Open Location.../L;Save Page As HTML.../S;Export Bookmarks HTML...;Reload/R;(-;Quit/Q");
+    addMenuStr(mFile, "New Tab/T;Duplicate Tab/D;Reopen Closed Tab;Close Tab/W;Next Tab/];Prev Tab/[;(-;Open Location.../O;Save Page As HTML.../S;Export Bookmarks HTML...;Reload/R;(-;Quit/Q");
     InsertMenu(mFile, 0);
 
     MenuHandle mEdit = NewMenu(kMenuEdit, tEdit);
@@ -292,6 +292,120 @@ struct MacWebPrefs {
     bool darkMode = false;  // View -> Prefer Dark Mode (prefers-color-scheme: dark / light-dark())
     bool loadImages = true; // View -> Load Images (off = Text-Only mode)
 };
+
+static bool openLocationModalDialog(const std::string& initialUrl, std::string& outUrl) {
+    short sw = static_cast<short>(qd.screenBits.bounds.right - qd.screenBits.bounds.left);
+    short sh = static_cast<short>(qd.screenBits.bounds.bottom - qd.screenBits.bounds.top);
+    const short dw = 380;
+    const short dh = 112;
+    short dl = static_cast<short>(std::max<int>(16, (sw - dw) / 2));
+    short dt = static_cast<short>(std::max<int>(40, (sh - dh) / 3));
+    Rect dBounds = {dt, dl, static_cast<short>(dt + dh), static_cast<short>(dl + dw)};
+    Str255 dTitle;
+    copyStrToPStr("Open Location", dTitle);
+    short procId = documentProc;
+#if defined(TARGET_OS_MAC) || defined(__RETRO68__) || defined(macintosh)
+    procId = dBoxProc;
+#endif
+    WindowPtr dlg = NewCWindow(nullptr, &dBounds, dTitle, true, procId,
+                               reinterpret_cast<WindowPtr>(-1L), false, 0);
+    if (!dlg) return false;
+
+    GrafPtr savedPort = nullptr;
+    GetPort(&savedPort);
+    SetPort(dlg);
+
+    Rect rField = {42, 16, 58, static_cast<short>(dw - 16)};
+    Rect rFieldFrame = {40, 14, 60, static_cast<short>(dw - 14)};
+    TEHandle te = TENew(&rField, &rField);
+    if (te && !initialUrl.empty()) {
+        TESetText(initialUrl.data(), static_cast<long>(initialUrl.size()), te);
+        TESetSelect(0, (*te)->teLength, te);
+    }
+    if (te) TEActivate(te);
+
+    Rect rCancel = {76, static_cast<short>(dw - 170), 96, static_cast<short>(dw - 96)};
+    Rect rOpen   = {76, static_cast<short>(dw - 84),  96, static_cast<short>(dw - 14)};
+    Str255 tCancel, tOpen;
+    copyStrToPStr("Cancel", tCancel);
+    copyStrToPStr("Open", tOpen);
+    ControlHandle cCancel = NewControl(dlg, &rCancel, tCancel, true, 0, 0, 1, pushButProc, 0);
+    ControlHandle cOpen   = NewControl(dlg, &rOpen,   tOpen,   true, 0, 0, 1, pushButProc, 0);
+
+    auto drawDlg = [&]() {
+        SetPort(dlg);
+        Rect full = dlg->portRect;
+        EraseRect(&full);
+        Str255 prompt;
+        copyStrToPStr("Enter URL to open:", prompt);
+        MoveTo(16, 26);
+        DrawString(prompt);
+        FrameRect(&rFieldFrame);
+        if (te) TEUpdate(&rField, te);
+        DrawControls(dlg);
+        // Classic Mac OS default button ring around Open
+        Rect ring = {static_cast<short>(rOpen.top - 3), static_cast<short>(rOpen.left - 3),
+                     static_cast<short>(rOpen.bottom + 3), static_cast<short>(rOpen.right + 3)};
+        FrameRect(&ring);
+    };
+    drawDlg();
+
+    bool accepted = false;
+    bool done = false;
+    EventRecord dev;
+    while (!done) {
+        if (WaitNextEvent(everyEvent, &dev, 2, nullptr)) {
+            if (dev.what == updateEvt) {
+                WindowPtr uw = reinterpret_cast<WindowPtr>(dev.message);
+                BeginUpdate(uw);
+                if (uw == dlg) drawDlg();
+                EndUpdate(uw);
+            } else if (dev.what == mouseDown) {
+                WindowPtr hitW = nullptr;
+                short part = FindWindow(dev.where, &hitW);
+                if (hitW == dlg && part == inContent) {
+                    Point local = dev.where;
+                    SetPort(dlg);
+                    GlobalToLocal(&local);
+                    ControlHandle hitC = nullptr;
+                    if (FindControl(local, dlg, &hitC)) {
+                        if (TrackControl(hitC, local, nullptr)) {
+                            if (hitC == cOpen) { accepted = true; done = true; }
+                            else if (hitC == cCancel) { accepted = false; done = true; }
+                        }
+                    } else if (te && PtInRect(local, &rFieldFrame)) {
+                        TEClick(local, (dev.modifiers & shiftKey) != 0, te);
+                    }
+                }
+            } else if (dev.what == keyDown || dev.what == autoKey) {
+                char ch = static_cast<char>(dev.message & charCodeMask);
+                if (ch == '\r' || ch == '\n' || ch == 3) {
+                    accepted = true;
+                    done = true;
+                } else if (ch == 27 || ((dev.modifiers & cmdKey) != 0 && ch == '.')) {
+                    accepted = false;
+                    done = true;
+                } else if (te) {
+                    SetPort(dlg);
+                    TEKey(ch, te);
+                    EraseRect(&rField);
+                    TEUpdate(&rField, te);
+                }
+            }
+        }
+    }
+
+    if (accepted && te) {
+        Handle ch = TEGetText(te);
+        short len = (*te)->teLength;
+        if (ch && *ch && len > 0) outUrl.assign(*ch, static_cast<size_t>(len));
+        else outUrl.clear();
+    }
+    if (te) TEDispose(te);
+    DisposeWindow(dlg);
+    if (savedPort) SetPort(savedPort);
+    return accepted;
+}
 
 static void applyUserAgentByTag(const std::string& uaTag) {
     if (uaTag == "68k") {
@@ -822,9 +936,18 @@ int main() {
                 web.blurFocusedInput();
                 TEDeactivate(teFind);
                 findActive = false;
-                TEActivate(teUrl);
-                TESetSelect(0, (*teUrl)->teLength, teUrl);
-                urlActive = true;
+                TEDeactivate(teUrl);
+                urlActive = false;
+                std::string targetUrl;
+                if (openLocationModalDialog(web.currentUrl(), targetUrl) && !targetUrl.empty()) {
+                    if (targetUrl.find("://") == std::string::npos && targetUrl.rfind("about:", 0) != 0) {
+                        targetUrl = "https://" + targetUrl;
+                    }
+                    web.navigate(targetUrl, true);
+                    syncUrlBar();
+                    recordHistory();
+                }
+                needRedraw = true;
             } else if (item == 9) {
                 savePageHtmlViaStandardPutFile(web);
             } else if (item == 10) {

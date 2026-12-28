@@ -9527,5 +9527,247 @@ TEST(PPCToolboxTest, PPCPrintManagerPrDefaultValidateAndDocCycleCFM) {
     EXPECT_TRUE(tb.missingImports().empty());
 }
 
+TEST(PPCToolboxTest, SnakePPCDemoArenasEatingSparksAIAndOriginRecovery) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("snake-ppc", err)) << err;
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+
+    std::vector<uint8_t> rgb(640 * 480 * 3);
+    auto hashView = [&]() -> uint64_t {
+        qd.renderIndexedToRGB(rgb.data());
+        uint64_t h = 14695981039346656037ULL;
+        for (int y = 60; y < 440; y += 2) {
+            for (int x = 32; x < 608; x += 2) {
+                size_t i = static_cast<size_t>(y * 640 + x) * 3;
+                h = (h ^ rgb[i]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 1]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 2]) * 1099511628211ULL;
+            }
+        }
+        return h;
+    };
+    auto tickN = [&](int n) {
+        for (int i = 0; i < n; ++i) tb.tickFrame(5000000u);
+    };
+
+    tickN(4);
+    uint64_t hStart = hashView();
+    // Auto-Play AI steers the neon snake around the Cross Maze and eats apples
+    tickN(40);
+    uint64_t hMid = hashView();
+    EXPECT_NE(hMid, hStart);
+
+    // Host origin reset recovery check (SetPort(kWinPtr) restores (24,34))
+    qd.setOrigin(0, 0);
+    tickN(2);
+    EXPECT_EQ(qd.state().origin.h, 24);
+    EXPECT_EQ(qd.state().origin.v, 34);
+
+    // Switch arenas ('1' Open, '2' Box) and verify visual change
+    tb.postKeyDown('1', 0x12, 0); tickN(3);
+    uint64_t hOpen = hashView();
+    tb.postKeyDown('2', 0x13, 0); tickN(3);
+    uint64_t hBox = hashView();
+    EXPECT_NE(hBox, hOpen);
+
+    // Toggle Pause (Space), turn Auto-Play off ('a') for manual move, then Reset ('r')
+    tb.postKeyDown(' ', 0x31, 0); tickN(2);
+    tb.postKeyDown(' ', 0x31, 0); tickN(2);
+    tb.postKeyDown('a', 0x00, 0); tickN(2);
+    tb.postKeyDown(0x1D, 0x7C, 0); tickN(8); // Right arrow
+    tb.postKeyDown('r', 0x0F, 0); tickN(3);
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+
+    tb.postKeyDown('q', 0x0C, 0); tickN(2);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCSoundManagerChannelCmdsStatusAndCallBackCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    // Build guest 32-bit BE PPC SndCallBackUPP: stw r3, 4(r2); stw r4, 0(r2); blr
+    uint32_t codeP = mem.newPtr(16u, true);
+    uint32_t tvecP = mem.newPtr(16u, true);
+    uint32_t flagP = mem.newPtr(16u, true);
+    mem.write32(codeP + 0u, 0x90620004u);
+    mem.write32(codeP + 4u, 0x90820000u);
+    mem.write32(codeP + 8u, 0x4E800020u);
+    mem.write32(tvecP + 0u, codeP);
+    mem.write32(tvecP + 4u, flagP);
+    uint32_t cbUPP = call("NewRoutineDescriptor", {tvecP, 0x00000FF0u, 1u});
+    ASSERT_NE(cbUPP, 0u);
+    EXPECT_EQ(mem.read16(cbUPP), 0xAAFEu);
+
+    uint32_t chPtrOut = mem.newPtr(4u, true);
+    uint32_t cmdP = mem.newPtr(16u, true);
+    uint32_t valP = mem.newPtr(16u, true);
+    uint32_t stP  = mem.newPtr(32u, true);
+    ASSERT_EQ(s16(call("SndNewChannel", {chPtrOut, 5u, 0x0080u, cbUPP})), 0);
+    uint32_t ch = mem.read32(chPtrOut);
+    ASSERT_NE(ch, 0u);
+
+    auto doCmd = [&](uint16_t cmd, uint16_t p1, uint32_t p2) {
+        mem.write16(cmdP + 0u, cmd);
+        mem.write16(cmdP + 2u, p1);
+        mem.write32(cmdP + 4u, p2);
+        return s16(call("SndDoCommand", {ch, cmdP, 1u}));
+    };
+
+    ASSERT_EQ(doCmd(46u, 0u, 0x00C00080u), 0); // volumeCmd
+    mem.write32(valP, 0u);
+    ASSERT_EQ(doCmd(47u, 0u, valP), 0);        // getVolumeCmd
+    EXPECT_EQ(mem.read32(valP), 0x00C00080u);
+
+    ASSERT_EQ(doCmd(82u, 0u, 0x00028000u), 0); // rateCmd
+    mem.write32(valP, 0u);
+    ASSERT_EQ(doCmd(85u, 0u, valP), 0);        // getRateCmd (85)
+    EXPECT_EQ(mem.read32(valP), 0x00028000u);
+    mem.write32(valP, 0u);
+    ASSERT_EQ(doCmd(83u, 0u, valP), 0);        // getRateCmd alias (83)
+    EXPECT_EQ(mem.read32(valP), 0x00028000u);
+
+    ASSERT_EQ(doCmd(43u, 177u, 0u), 0);        // ampCmd
+    mem.write16(valP, 0u);
+    ASSERT_EQ(doCmd(45u, 0u, valP), 0);        // getAmpCmd
+    EXPECT_EQ(mem.read16(valP), 177u);
+
+    ASSERT_EQ(doCmd(11u, 0u, 0u), 0);          // pauseCmd
+    ASSERT_EQ(s16(call("SndChannelStatus", {ch, 24u, stP})), 0);
+    EXPECT_EQ(mem.read8(stP + 12u), 0u);       // scChannelBusy
+    EXPECT_EQ(mem.read8(stP + 13u), 0u);       // scChannelDisposed
+    EXPECT_EQ(mem.read8(stP + 14u), 1u);       // scChannelPaused
+    EXPECT_EQ(mem.read32(stP + 16u), 0x0080u); // initMono
+
+    ASSERT_EQ(doCmd(12u, 0u, 0u), 0);          // resumeCmd
+    ASSERT_EQ(s16(call("SndChannelStatus", {ch, 24u, stP})), 0);
+    EXPECT_EQ(mem.read8(stP + 14u), 0u);
+
+    ASSERT_EQ(doCmd(13u, 0x1234u, 0x5678u), 0); // callBackCmd invokes guest PPC UPP
+    EXPECT_EQ(mem.read32(flagP + 0u), cmdP);
+    EXPECT_EQ(mem.read32(flagP + 4u), ch);
+
+    ASSERT_EQ(doCmd(11u, 0u, 0u), 0);          // pause then quiet clears paused
+    ASSERT_EQ(doCmd(3u, 0u, 0u), 0);           // quietCmd
+    ASSERT_EQ(doCmd(4u, 0u, 0u), 0);           // flushCmd
+    ASSERT_EQ(s16(call("SndChannelStatus", {ch, 24u, stP})), 0);
+    EXPECT_EQ(mem.read8(stP + 14u), 0u);
+
+    ASSERT_EQ(s16(call("SndDisposeChannel", {ch, 1u})), 0);
+    ASSERT_EQ(s16(call("SndChannelStatus", {ch, 24u, stP})), 0);
+    EXPECT_EQ(mem.read8(stP + 13u), 1u);       // scChannelDisposed
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCDeviceManagerUnitTableAndDCtlEntryCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    uint32_t nameP = mem.newPtr(32u, true);
+    uint32_t refOut = mem.newPtr(4u, true);
+    mem.writePString(nameP, ".Sound");
+    ASSERT_EQ(s16(call("OpenDriver", {nameP, refOut})), 0);
+    uint32_t uTable = mem.read32(0x011Cu); // lm::UTableBase
+    ASSERT_NE(uTable, 0u);
+    EXPECT_EQ(mem.read16(0x01D2u), 64u);   // lm::UnitNtryCnt
+    int16_t refNum = s16(mem.read16(refOut));
+    EXPECT_EQ(refNum, -4);
+
+    uint32_t dceH = call("GetDCtlEntry", {static_cast<uint32_t>(refNum)});
+    ASSERT_NE(dceH, 0u);
+    uint32_t dceP = mem.derefHandle(dceH);
+    ASSERT_NE(dceP, 0u);
+    EXPECT_NE(mem.read16(dceP + 4u) & 0x0020u, 0u); // dOpened set
+
+    ASSERT_EQ(s16(call("CloseDriver", {static_cast<uint32_t>(refNum)})), 0);
+    EXPECT_EQ(mem.read16(dceP + 4u) & 0x0020u, 0u); // dOpened cleared
+
+    mem.writePString(nameP, ".NoSuchDriver");
+    EXPECT_EQ(s16(call("OpenDriver", {nameP, refOut})), -43); // fnfErr
+    EXPECT_EQ(s16(call("CloseDriver", {static_cast<uint32_t>(-64)})), -21);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCPack6IUGetIntlAndDateTimePStringsCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+
+    uint32_t h0 = call("IUGetIntl", {0u});
+    uint32_t h1 = call("IUGetIntl", {1u});
+    uint32_t h2 = call("IUGetIntl", {2u});
+    uint32_t h4 = call("IUGetIntl", {4u});
+    ASSERT_NE(h0, 0u);
+    ASSERT_NE(h1, 0u);
+    ASSERT_NE(h2, 0u);
+    ASSERT_NE(h4, 0u);
+    EXPECT_EQ(call("IUGetIntl", {0u}), h0); // cached
+    EXPECT_EQ(call("IUGetIntl", {9u}), 0u); // unknown
+    EXPECT_EQ(mem.read8(mem.derefHandle(h0) + 0u), '.');
+    EXPECT_EQ(mem.read8(mem.derefHandle(h0) + 4u), '$');
+    EXPECT_EQ(mem.readPString(mem.derefHandle(h1) + 0u), "Sunday");
+    EXPECT_EQ(mem.readPString(mem.derefHandle(h1) + 112u), "January");
+
+    uint32_t outP = mem.newPtr(64u, true);
+    uint32_t sampleSecs = 2082844800u + 86400u * 365u * 26u; // ~1996
+    call("IUDateString",  {sampleSecs, 0u, outP});
+    std::string dShort = mem.readPString(outP);
+    EXPECT_NE(dShort.find('/'), std::string::npos);
+    call("IUDatePString", {sampleSecs, 1u, outP});
+    std::string dLong = mem.readPString(outP);
+    EXPECT_NE(dLong.find(','), std::string::npos);
+    call("IUTimeString",  {sampleSecs, 0u, outP});
+    std::string tNoSec = mem.readPString(outP);
+    EXPECT_NE(tNoSec.find(':'), std::string::npos);
+    call("IUTimePString", {sampleSecs, 1u, outP});
+    std::string tSec = mem.readPString(outP);
+    EXPECT_GT(tSec.size(), tNoSec.size());
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
 } // namespace
 } // namespace mac

@@ -838,7 +838,8 @@ const char* Toolbox::trapName(uint16_t op) {
             case 0xA06F: return "_SlotVInstall";
             case 0xA070: return "_SlotVRemove";
             case 0xA08A: return "_SleepQInstall/Remove";
-            case 0xA09E: return "_PowerDispatch";
+            case 0xA09E:
+            case 0xA09F: return "_PowerDispatch";
             case 0xA036: return "_MoreMasters";
             case 0xA039: return "_ReadDateTime";
             case 0xA03B: return "_Delay";
@@ -1066,6 +1067,8 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA9B1: return "_CreateResFile";
         case 0xA9B6: return "_SystemEdit";
         case 0xA9C4: return "_OpenRFPerm";
+        case 0xA9E5: return "_InitPack";
+        case 0xA9E6: return "_InitAllPacks";
         case 0xA9E7: return "_Pack0";
         case 0xA9EA: return "_Pack3";
         case 0xA9EB: return "_Pack4";
@@ -1369,6 +1372,7 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xAA28: return "_GetCTSeed";
         case 0xAA35: return "_InvertColor";
         case 0xAA36: return "_RealColor";
+        case 0xAA37: return "_GetSubTable";
         case 0xAA49: return "_SaveEntries";
         case 0xAA4A: return "_RestoreEntries";
         case 0xAA52: return "_HighLevelFSDispatch";
@@ -3535,17 +3539,28 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             cpu_.d[0] = 0;
             return true;
         }
-        case 0xA09E: { // _PowerDispatch: D0.W = selector (high word = optional byte param)
+        case 0xA09E:
+        case 0xA09F: { // _PowerDispatch: D0.W = selector (high word = optional byte param)
             uint16_t sel = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
             uint8_t param = static_cast<uint8_t>((cpu_.d[0] >> 16) & 0xFFu);
+            uint32_t cpuMHz = (isSpeedUnlocked() || turboSpeed_) ? 33u : 16u;
             switch (sel) {
-                case 0x0000: cpu_.d[0] = 0x0000002Fu; break;        // PMSelectorCount
-                case 0x0001: cpu_.d[0] = 0x00000000u; break;        // PMFeatures
-                case 0x0002: cpu_.d[0] = sleepTimeout_; break;      // GetSleepTimeout
+                case 0x0000: cpu_.d[0] = 0x0000002Fu; break;             // PMSelectorCount
+                case 0x0001: cpu_.d[0] = 0x00000000u; break;             // PMFeatures
+                case 0x0002: cpu_.d[0] = sleepTimeout_; break;           // GetSleepTimeout
                 case 0x0003: sleepTimeout_ = param; cpu_.d[0] = 0; break; // SetSleepTimeout
-                case 0x0004: cpu_.d[0] = hardDiskTimeout_; break;   // GetHardDiskTimeout
+                case 0x0004: cpu_.d[0] = hardDiskTimeout_; break;        // GetHardDiskTimeout
                 case 0x0005: hardDiskTimeout_ = param; cpu_.d[0] = 0; break; // SetHardDiskTimeout
-                case 0x0006: cpu_.d[0] = 1u; break;                 // HardDiskPowered
+                case 0x0006: cpu_.d[0] = 1u; break;                      // HardDiskPowered
+                case 0x000C: cpu_.d[0] = 0x012000FFu; break;             // GetBatteryInfo: AC connected, warn=0x20, 100%
+                case 0x000E: cpu_.d[0] = 0u; break;                      // GetIntModemInfo (none installed)
+                case 0x0010: cpu_.d[0] = 33u; break;                     // MaximumProcessorSpeed (MHz)
+                case 0x0011: cpu_.d[0] = cpuMHz; break;                  // CurrentProcessorSpeed (MHz)
+                case 0x0012: cpu_.d[0] = 1u; break;                      // FullProcessorSpeed (true)
+                case 0x001A: cpu_.d[0] = 1u; break;                      // BatteryCount
+                case 0x001B: cpu_.d[0] = 7200u; break;                   // GetBatteryVoltage (mV)
+                case 0x0035: cpu_.d[0] = 1u; break;                      // NumBatteriesInstalled
+                case 0x0036: cpu_.d[0] = 16u; break;                     // MinimumProcessorSpeed (MHz)
                 default:     cpu_.d[0] = 0u; break;
             }
             return true;
@@ -5572,6 +5587,47 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
         }
         case 0xAAA2: return handlePaletteDispatch(); // _PaletteDispatch (HasDepth/SetDepth/SaveFore/RestoreFore/NSetPalette)
         case 0xAAA3: return handleCompressionDispatch(); // _CodecDispatch (QuickTime Image Compression Manager)
+        case 0xAA37: { // _GetSubTable(myColors: CTabHandle, iTabRes: int16, targetTbl: CTabHandle)
+            uint32_t targetH = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop16(); // iTabRes
+            uint32_t myH     = cpu_.pop32() & 0x00FFFFFFu;
+            if (myH && targetH) {
+                uint32_t mp = mem_.derefHandle(myH) & 0x00FFFFFFu;
+                uint32_t tp = mem_.derefHandle(targetH) & 0x00FFFFFFu;
+                uint32_t mSz = mem_.getHandleSize(myH);
+                uint32_t tSz = mem_.getHandleSize(targetH);
+                if (mp && tp && mSz >= 8u && tSz >= 8u && mp + 8u <= RAM_SIZE && tp + 8u <= RAM_SIZE) {
+                    int mCnt = std::min<int>(static_cast<int>(mem_.read16(mp + 6u)) + 1, 256);
+                    int tCnt = std::min<int>(static_cast<int>(mem_.read16(tp + 6u)) + 1, 256);
+                    mCnt = std::min<int>(mCnt, static_cast<int>((mSz - 8u) / 8u));
+                    tCnt = std::min<int>(tCnt, static_cast<int>((tSz - 8u) / 8u));
+                    for (int i = 0; i < mCnt; ++i) {
+                        uint32_t me = mp + 8u + static_cast<uint32_t>(i) * 8u;
+                        if (me + 8u > RAM_SIZE) break;
+                        int mr = static_cast<int>(mem_.read16(me + 2u) >> 8);
+                        int mg = static_cast<int>(mem_.read16(me + 4u) >> 8);
+                        int mb = static_cast<int>(mem_.read16(me + 6u) >> 8);
+                        uint32_t bestDist = 0xFFFFFFFFu;
+                        uint16_t bestVal = 0;
+                        for (int j = 0; j < tCnt; ++j) {
+                            uint32_t te = tp + 8u + static_cast<uint32_t>(j) * 8u;
+                            if (te + 8u > RAM_SIZE) break;
+                            int tr = static_cast<int>(mem_.read16(te + 2u) >> 8);
+                            int tg = static_cast<int>(mem_.read16(te + 4u) >> 8);
+                            int tb = static_cast<int>(mem_.read16(te + 6u) >> 8);
+                            int dr = mr - tr, dg = mg - tg, db = mb - tb;
+                            uint32_t dist = static_cast<uint32_t>(dr * dr + dg * dg + db * db);
+                            if (dist < bestDist) {
+                                bestDist = dist;
+                                bestVal = mem_.read16(te + 0u);
+                            }
+                        }
+                        mem_.write16(me + 0u, bestVal);
+                    }
+                }
+            }
+            return true;
+        }
         case 0xAA39: { // _MakeITable(cTabH, iTabH, res)
             int16_t res  = static_cast<int16_t>(cpu_.pop16());
             uint32_t itH = cpu_.pop32();
@@ -11141,6 +11197,9 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
             mem_.write32(cpu_.a[7], static_cast<uint32_t>(result));
             return true;
         }
+        case 0xA9E5: // _InitPack(packID: int16)
+            cpu_.pop16();
+            return true;
         case 0xA9E6: // _InitAllPacks
             return true;
         case 0xA9E7: return handlePack0ListMgr(); // _Pack0 (List Manager!)
@@ -19427,10 +19486,12 @@ bool Toolbox::handleScriptUtil() {
             ctype = 0x0100u; // smPunctNumber(0x0100) | smCharPunct(0x0000)
         } else if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == 0xCAu) {
             ctype = 0x0300u; // smPunctBlank(0x0300) | smCharPunct(0x0000)
-        } else if ((ch >= 0x80u && ch <= 0x86u) || (ch >= 0xCBu && ch <= 0xCEu) ||
+        } else if ((ch >= 0x80u && ch <= 0x86u) || ch == 0xAEu || ch == 0xAFu ||
+                   (ch >= 0xCBu && ch <= 0xCEu) || ch == 0xD9u ||
                    (ch >= 0xE5u && ch <= 0xEFu) || (ch >= 0xF1u && ch <= 0xF4u)) {
             ctype = 0x2007u; // smCharUpper(0x2000) | smCharEuro(0x0007)
-        } else if ((ch >= 0x87u && ch <= 0x9Fu) || ch == 0xBEu || ch == 0xCFu) {
+        } else if ((ch >= 0x87u && ch <= 0x9Fu) || ch == 0xBEu || ch == 0xBFu ||
+                   ch == 0xCFu || ch == 0xD8u) {
             ctype = 0x0007u; // smCharLower(0x0000) | smCharEuro(0x0007)
         } else if (ch == '$' || ch == '+' || ch == '<' || ch == '=' || ch == '>' ||
                    ch == '^' || ch == '`' || ch == '|' || ch == '~' || (ch >= 0xA0u && ch <= 0xBFu)) {
