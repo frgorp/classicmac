@@ -39,6 +39,7 @@ public:
     void loadHtml(const std::string& url, const std::string& html, bool runScripts = true);
     void goBack();
     void goForward();
+    void clearHistory();
     void reload();
     void goHome() { navigate("about:home"); }
 

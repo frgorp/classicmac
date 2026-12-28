@@ -1303,6 +1303,7 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA9A3: return "_ReleaseResource";
         case 0xA9A4: return "_HomeResFile";
         case 0xA9A5: return "_SizeResource";
+        case 0xA821: return "_GetMaxResourceSize";
         case 0xA9A6: return "_GetResAttrs";
         case 0xA9A7: return "_SetResAttrs";
         case 0xA9A8: return "_GetResInfo";
@@ -1616,6 +1617,8 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
         baseName = baseName.substr(slash + 1);
     }
     appName_ = baseName;
+    processLaunchDate_ = static_cast<uint32_t>(std::time(nullptr)) + 2082844800u;
+    mem_.write32(lm::Time, processLaunchDate_);
     mem_.writePString(lm::CurApName, appName_, 31);
 
     // Initialize Virtual HFS + Multi-File Resource Manager (registers app as APP_RES_REFNUM=2 + FCB)
@@ -9100,12 +9103,18 @@ bool Toolbox::handleResourceTrap(uint16_t op) {
             return true;
         }
         case 0xA9F5: { // _GetAppParms(VAR apName: Str255; VAR apRefNum: Integer; VAR apParam: Handle)
-            uint32_t apParamPtr  = cpu_.pop32();
-            uint32_t apRefNumPtr = cpu_.pop32();
-            uint32_t apNamePtr   = cpu_.pop32();
-            if (apNamePtr)   mem_.writePString(apNamePtr, appName_, 31);
-            if (apRefNumPtr) mem_.write16(apRefNumPtr, MacVFS::APP_RES_REFNUM);
-            if (apParamPtr)  mem_.write32(apParamPtr, mem_.read32(0x0AEC)); // AppParmHandle
+            uint32_t apParamPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t apRefNumPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t apNamePtr   = cpu_.pop32() & 0x00FFFFFFu;
+            if (apNamePtr && apNamePtr + 32u <= RAM_SIZE) {
+                mem_.writePString(apNamePtr, appName_, 31);
+            }
+            if (apRefNumPtr && apRefNumPtr + 2u <= RAM_SIZE) {
+                mem_.write16(apRefNumPtr, MacVFS::APP_RES_REFNUM);
+            }
+            if (apParamPtr && apParamPtr + 4u <= RAM_SIZE) {
+                mem_.write32(apParamPtr, mem_.read32(0x0AEC)); // AppParmHandle
+            }
             return true;
         }
     }
@@ -11599,75 +11608,97 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
                 }
                 case 0x0037: { // GetCurrentProcess(VAR PSN: ProcessSerialNumber*) -> OSErr
                     uint32_t psnPtr = cpu_.pop32() & 0x00FFFFFFu;
-                    if (psnPtr) {
-                        mem_.write32(psnPtr + 0, 0);
-                        mem_.write32(psnPtr + 4, 2); // kCurrentProcess = {0, 2}
+                    if (!psnPtr || psnPtr + 8u > RAM_SIZE) {
+                        mem_.write16(cpu_.a[7], static_cast<uint16_t>(-50)); // paramErr
+                        break;
                     }
+                    mem_.write32(psnPtr + 0, 0);
+                    mem_.write32(psnPtr + 4, 2); // kCurrentProcess = {0, 2}
                     mem_.write16(cpu_.a[7], 0);
                     break;
                 }
                 case 0x0038: { // GetNextProcess(VAR PSN: ProcessSerialNumber*) -> OSErr
                     uint32_t psnPtr = cpu_.pop32() & 0x00FFFFFFu;
-                    uint32_t hi = psnPtr ? mem_.read32(psnPtr + 0) : 0;
-                    uint32_t lo = psnPtr ? mem_.read32(psnPtr + 4) : 0;
+                    if (!psnPtr || psnPtr + 8u > RAM_SIZE) {
+                        mem_.write16(cpu_.a[7], static_cast<uint16_t>(-50)); // paramErr
+                        break;
+                    }
+                    uint32_t hi = mem_.read32(psnPtr + 0);
+                    uint32_t lo = mem_.read32(psnPtr + 4);
                     if (hi == 0 && lo == 0) {
-                        if (psnPtr) { mem_.write32(psnPtr + 0, 0); mem_.write32(psnPtr + 4, 2); }
+                        mem_.write32(psnPtr + 0, 0);
+                        mem_.write32(psnPtr + 4, 2);
                         mem_.write16(cpu_.a[7], 0);
                     } else {
-                        if (psnPtr) { mem_.write32(psnPtr + 0, 0); mem_.write32(psnPtr + 4, 0); }
+                        mem_.write32(psnPtr + 0, 0);
+                        mem_.write32(psnPtr + 4, 0);
                         mem_.write16(cpu_.a[7], static_cast<uint16_t>(-600)); // procNotFound
                     }
                     break;
                 }
                 case 0x0039: { // GetFrontProcess(VAR PSN: ProcessSerialNumber*) -> OSErr
                     uint32_t psnPtr = cpu_.pop32() & 0x00FFFFFFu;
-                    if (psnPtr) {
-                        mem_.write32(psnPtr + 0, 0);
-                        mem_.write32(psnPtr + 4, 2);
+                    if (!psnPtr || psnPtr + 8u > RAM_SIZE) {
+                        mem_.write16(cpu_.a[7], static_cast<uint16_t>(-50)); // paramErr
+                        break;
                     }
+                    mem_.write32(psnPtr + 0, 0);
+                    mem_.write32(psnPtr + 4, 2);
                     mem_.write16(cpu_.a[7], 0);
                     break;
                 }
                 case 0x003A: { // GetProcessInformation(PSN*, VAR info*) -> OSErr
                     uint32_t infoPtr = cpu_.pop32() & 0x00FFFFFFu;
                     uint32_t psnPtr  = cpu_.pop32() & 0x00FFFFFFu;
-                    bool validPsn = (psnPtr && mem_.read32(psnPtr + 0) == 0 && mem_.read32(psnPtr + 4) == 2);
+                    bool validPsn = (psnPtr && psnPtr + 8u <= RAM_SIZE &&
+                                     mem_.read32(psnPtr + 0) == 0 && mem_.read32(psnPtr + 4) == 2);
                     if (!validPsn) {
                         mem_.write16(cpu_.a[7], static_cast<uint16_t>(-600)); // procNotFound
                         break;
                     }
-                    if (infoPtr) {
-                        uint32_t recLen = mem_.read32(infoPtr + 0);
-                        if (recLen == 0) mem_.write32(infoPtr + 0, 60);
+                    if (!infoPtr || infoPtr + 4u > RAM_SIZE) {
+                        mem_.write16(cpu_.a[7], static_cast<uint16_t>(-50)); // paramErr
+                        break;
+                    }
+                    uint32_t recLen = mem_.read32(infoPtr + 0);
+                    auto fits = [&](uint32_t endOff) -> bool {
+                        return (recLen == 0 || recLen >= endOff) && (infoPtr + endOff <= RAM_SIZE);
+                    };
+                    if (recLen == 0 && infoPtr + 60u <= RAM_SIZE) mem_.write32(infoPtr + 0, 60);
+                    if (fits(8)) {
                         uint32_t namePtr = mem_.read32(infoPtr + 4) & 0x00FFFFFFu;
-                        if (namePtr) mem_.writePString(namePtr, appName_, 31);
+                        if (namePtr && namePtr + 32u <= RAM_SIZE) mem_.writePString(namePtr, appName_, 31);
+                    }
+                    if (fits(16)) {
                         mem_.write32(infoPtr + 8, 0);
                         mem_.write32(infoPtr + 12, 2);
-                        mem_.write32(infoPtr + 16, fourCC("APPL"));
+                    }
+                    if (fits(20)) mem_.write32(infoPtr + 16, fourCC("APPL"));
+                    if (fits(24)) {
                         uint32_t appCreator = fourCC("CMAC");
                         if (const auto* appNode = vfs_.findNodeById(vfs_.appNodeID())) {
                             if (appNode->creator) appCreator = appNode->creator;
                         }
                         mem_.write32(infoPtr + 20, appCreator);
-                        mem_.write32(infoPtr + 24, 0x00001500u); // modeCanBackground | modeDoesActivateOnFGSwitch | modeAcceptRemoteEvents
-                        mem_.write32(infoPtr + 28, HEAP_BASE);
-                        mem_.write32(infoPtr + 32, RAM_SIZE);
-                        mem_.write32(infoPtr + 36, mem_.freeMem());
-                        if (recLen == 0 || recLen >= 48) {
-                            mem_.write32(infoPtr + 40, 0);
-                            mem_.write32(infoPtr + 44, 1); // processLauncher = System/Finder
-                        }
-                        if (recLen == 0 || recLen >= 56) {
-                            mem_.write32(infoPtr + 48, 0);
-                            mem_.write32(infoPtr + 52, ticks_); // processActiveTime
-                        }
-                        if (recLen == 0 || recLen >= 60) {
-                            uint32_t specPtr = mem_.read32(infoPtr + 56) & 0x00FFFFFFu;
-                            if (specPtr && specPtr + 70u <= RAM_SIZE) {
-                                mem_.write16(specPtr + 0, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
-                                mem_.write32(specPtr + 2, static_cast<uint32_t>(vfs_.appDirID()));
-                                mem_.writePString(specPtr + 6, appName_, 63);
-                            }
+                    }
+                    // modeCanBackground (0x1000) | modeDoesActivateOnFGSwitch (0x0800) |
+                    // mode32BitCompatible (0x0080) | modeHighLevelEventAware (0x0040)
+                    if (fits(28)) mem_.write32(infoPtr + 24, 0x000018C0u);
+                    if (fits(32)) mem_.write32(infoPtr + 28, HEAP_BASE);
+                    if (fits(36)) mem_.write32(infoPtr + 32, RAM_SIZE); // Covers Pool 1 + extended Pool 2 heap
+                    if (fits(40)) mem_.write32(infoPtr + 36, mem_.freeMem());
+                    if (fits(48)) {
+                        mem_.write32(infoPtr + 40, 0);
+                        mem_.write32(infoPtr + 44, 1); // processLauncher = System/Finder
+                    }
+                    if (fits(52)) mem_.write32(infoPtr + 48, processLaunchDate_);
+                    if (fits(56)) mem_.write32(infoPtr + 52, ticks_); // processActiveTime
+                    if (fits(60)) {
+                        uint32_t specPtr = mem_.read32(infoPtr + 56) & 0x00FFFFFFu;
+                        if (specPtr && specPtr + 70u <= RAM_SIZE) {
+                            mem_.write16(specPtr + 0, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+                            mem_.write32(specPtr + 2, static_cast<uint32_t>(vfs_.appDirID()));
+                            mem_.writePString(specPtr + 6, appName_, 63);
                         }
                     }
                     mem_.write16(cpu_.a[7], 0);
@@ -11675,7 +11706,8 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
                 }
                 case 0x003B: { // SetFrontProcess(PSN*) -> OSErr
                     uint32_t psnPtr = cpu_.pop32() & 0x00FFFFFFu;
-                    bool validPsn = (psnPtr && mem_.read32(psnPtr + 0) == 0 && mem_.read32(psnPtr + 4) == 2);
+                    bool validPsn = (psnPtr && psnPtr + 8u <= RAM_SIZE &&
+                                     mem_.read32(psnPtr + 0) == 0 && mem_.read32(psnPtr + 4) == 2);
                     if (validPsn) {
                         if (auto* fw = frontWindow()) {
                             fw->hilited = true;
@@ -11689,7 +11721,8 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
                 }
                 case 0x003C: { // WakeUpProcess(PSN*) -> OSErr
                     uint32_t psnPtr = cpu_.pop32() & 0x00FFFFFFu;
-                    bool validPsn = (psnPtr && mem_.read32(psnPtr + 0) == 0 && mem_.read32(psnPtr + 4) == 2);
+                    bool validPsn = (psnPtr && psnPtr + 8u <= RAM_SIZE &&
+                                     mem_.read32(psnPtr + 0) == 0 && mem_.read32(psnPtr + 4) == 2);
                     if (validPsn) {
                         idleYieldFrame_ = false;
                         consecutiveNullEvents_ = 0;
@@ -11703,10 +11736,14 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
                     uint32_t resPtr = cpu_.pop32() & 0x00FFFFFFu;
                     uint32_t p2 = cpu_.pop32() & 0x00FFFFFFu;
                     uint32_t p1 = cpu_.pop32() & 0x00FFFFFFu;
-                    bool same = (p1 && p2 &&
-                                 mem_.read32(p1) == mem_.read32(p2) &&
+                    if (!p1 || !p2 || !resPtr || p1 + 8u > RAM_SIZE || p2 + 8u > RAM_SIZE ||
+                        resPtr + 1u > RAM_SIZE) {
+                        mem_.write16(cpu_.a[7], static_cast<uint16_t>(-50)); // paramErr
+                        break;
+                    }
+                    bool same = (mem_.read32(p1) == mem_.read32(p2) &&
                                  mem_.read32(p1 + 4) == mem_.read32(p2 + 4));
-                    if (resPtr) mem_.write8(resPtr, same ? 1 : 0);
+                    mem_.write8(resPtr, same ? 1 : 0);
                     mem_.write16(cpu_.a[7], 0);
                     break;
                 }
@@ -13027,8 +13064,20 @@ bool Toolbox::handlePrGlue() {
             return true;
         }
         case 0x80000000u: // PrDrvrOpen()
-        case 0x88000000u: { // PrDrvrClose()
+        case 0x88000000u: // PrDrvrClose()
+        case 0xA8000000u: // PrPurge()
+        case 0xB0000000u: { // PrNoPurge()
             prErr_ = 0;
+            return true;
+        }
+        case 0x94000000u: { // PrDrvrDCE() -> Handle
+            prErr_ = 0;
+            mem_.write32(cpu_.a[7], 0);
+            return true;
+        }
+        case 0xD8000000u: { // PrLoadDriver() -> int16
+            prErr_ = 0;
+            mem_.write16(cpu_.a[7], 0);
             return true;
         }
         case 0x9A000000u: { // PrDrvrVers() -> int16
@@ -13055,7 +13104,8 @@ bool Toolbox::handlePrGlue() {
             if (hPrint) {
                 uint32_t p = mem_.derefHandle(hPrint) & 0x00FFFFFFu;
                 uint32_t sz = mem_.getHandleSize(hPrint);
-                if (!p || sz < 120u || mem_.read16(p + 4) == 0 || mem_.read16(p + 6) == 0 ||
+                if (!p || sz < 120u || mem_.read16(p + 0) != 3 ||
+                    mem_.read16(p + 4) == 0 || mem_.read16(p + 6) == 0 ||
                     mem_.readRect(p + 8).empty()) {
                     writeDefaultTPrint(hPrint);
                     changed = true;
@@ -13098,12 +13148,12 @@ bool Toolbox::handlePrGlue() {
         case 0x5804089Cu: { // PrJobMerge(hPrintSrc:4, hPrintDst:4)
             uint32_t dstH = cpu_.pop32() & 0x00FFFFFFu;
             uint32_t srcH = cpu_.pop32() & 0x00FFFFFFu;
-            if (srcH && dstH && mem_.getHandleSize(srcH) >= 78u && mem_.getHandleSize(dstH) >= 78u) {
+            if (srcH && dstH && mem_.getHandleSize(srcH) >= 82u && mem_.getHandleSize(dstH) >= 82u) {
                 uint32_t sp = mem_.derefHandle(srcH), dp = mem_.derefHandle(dstH);
-                if (sp && dp) {
-                    uint8_t jobBytes[16];
-                    mem_.readBytes(sp + 62u, jobBytes, 16u);
-                    mem_.writeBytes(dp + 62u, jobBytes, 16u);
+                if (sp && dp && sp + 82u <= RAM_SIZE && dp + 82u <= RAM_SIZE) {
+                    uint8_t jobBytes[20]; // Full TPrJob (+62..+81)
+                    mem_.readBytes(sp + 62u, jobBytes, 20u);
+                    mem_.writeBytes(dp + 62u, jobBytes, 20u);
                 }
             }
             prErr_ = 0;
@@ -13123,8 +13173,10 @@ bool Toolbox::handlePrGlue() {
             }
             bool owned = (pPrPort == 0);
             if (owned) pPrPort = mem_.newPtr(178, true);
-            if (pPrPort) {
+            if (pPrPort && pPrPort + 178u <= RAM_SIZE) {
                 initGrafPortStruct(pPrPort, rPage, rPage, false);
+                mem_.write8(pPrPort + 176u, owned ? 1 : 0); // fOurPtr
+                mem_.write8(pPrPort + 177u, 0);             // fOurBits
                 prSavedPort_ = currentPort_;
                 prActivePort_ = pPrPort;
                 prOwnedPort_ = owned;
@@ -13191,8 +13243,7 @@ bool Toolbox::handlePrGlue() {
                 mem_.write8(statusPtr + 13, 0);     // fImaging
                 mem_.write32(statusPtr + 14, hPrint);
                 mem_.write32(statusPtr + 18, pPrPort);
-                mem_.write16(statusPtr + 22, 0);    // iError
-                mem_.write16(statusPtr + 24, 0);    // lReserved
+                mem_.write32(statusPtr + 22, 0);    // hPic (null PicHandle)
             }
             prErr_ = 0;
             return true;
@@ -13202,10 +13253,18 @@ bool Toolbox::handlePrGlue() {
             if (pData && pData + 8u <= RAM_SIZE) {
                 int16_t opCode = static_cast<int16_t>(mem_.read16(pData + 0));
                 mem_.write16(pData + 2, 0); // iError = noErr
-                if (opCode == 4 /*getRslDataOp*/ && pData + 28u <= RAM_SIZE) {
-                    mem_.write16(pData + 8, 0);   // iRslRecCnt = 0 / discrete
-                    mem_.write16(pData + 10, 72); // rgRslRec[0].iXRsl = 72
-                    mem_.write16(pData + 12, 72); // rgRslRec[0].iYRsl = 72
+                if (opCode == 4 /*getRslDataOp*/ && pData + 24u <= RAM_SIZE) {
+                    // TGetRslBlk layout (Printing.h):
+                    // +8 iRgType=RgType1(1), +10 xRslRg{72,72}, +14 yRslRg{72,72},
+                    // +18 iRslRecCnt=1, +20 rgRslRec[0]={72,72}
+                    mem_.write16(pData + 8, 1);
+                    mem_.write16(pData + 10, 72);
+                    mem_.write16(pData + 12, 72);
+                    mem_.write16(pData + 14, 72);
+                    mem_.write16(pData + 16, 72);
+                    mem_.write16(pData + 18, 1);
+                    mem_.write16(pData + 20, 72);
+                    mem_.write16(pData + 22, 72);
                 }
             }
             prErr_ = 0;

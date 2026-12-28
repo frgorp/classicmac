@@ -10599,5 +10599,443 @@ TEST(ToolboxAppsTest, EventManagerFlushStopMaskOSEventAvailAndTimes68k) {
     EXPECT_EQ(mem.read16(at(SYSED)), 0u);
 }
 
+TEST(ToolboxAppsTest, ProcessManagerHardeningS26) {
+    // Verifies Sprint 26 Process Manager hardening (_OSDispatch 0xA88F, 0x0037..0x003D):
+    // - processMode has no bogus modeOnlyBackground (0x0400) bit (0x000018C0)
+    // - processSize == HEAP_END - HEAP_BASE and processLaunchDate != 0
+    // - truncated ProcessInfoRec (20 bytes) preserves sentinel bytes past +20
+    // - invalid PSN {0, 99} returns procNotFound (-600) on Info/SetFront/WakeUp
+    // - SameProcess returns 1 (equal), 0 (distinct), paramErr (-50) on NULL result ptr
+    // - GetCurrentProcess(NULL) returns paramErr (-50)
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t PSN_CUR   = -300;
+    constexpr int16_t PSN_FRONT = -308;
+    constexpr int16_t PSN_NEXT  = -316;
+    constexpr int16_t PSN_BAD   = -324;
+    constexpr int16_t INFO_FULL = -420; // 60 bytes: -420..-361
+    constexpr int16_t INFO_PART = -460; // 28 bytes buffer, recLen=20: -460..-433
+    constexpr int16_t NAME_BUF  = -500; // 32 bytes
+    constexpr int16_t SPEC_BUF  = -580; // 70 bytes
+    constexpr int16_t SAME_EQ   = -600;
+    constexpr int16_t SAME_NE   = -602;
+    constexpr int16_t ERR_NULL_CUR  = -610;
+    constexpr int16_t ERR_NEXT1     = -612;
+    constexpr int16_t ERR_NEXT2     = -614;
+    constexpr int16_t ERR_BAD_INFO  = -616;
+    constexpr int16_t ERR_BAD_FRONT = -618;
+    constexpr int16_t ERR_BAD_WAKE  = -620;
+    constexpr int16_t ERR_NULL_SAME = -622;
+    constexpr int16_t ERR_FULL_INFO = -624;
+    constexpr int16_t ERR_PART_INFO = -626;
+    constexpr int16_t ERR_SAME_EQ   = -628;
+    constexpr int16_t ERR_SAME_NE   = -630;
+    constexpr int16_t ERR_FRONT_OK  = -632;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA912);               // _InitWindows
+
+    // GetCurrentProcess(NULL) -> paramErr (-50)
+    a.clrW_to_sp(); a.clrL_to_sp(); a.moveW_imm_to_sp(0x0037); a.trap(0xA88F);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_NULL_CUR);
+
+    // GetCurrentProcess & GetFrontProcess
+    a.clrW_to_sp(); a.pea_a5(PSN_CUR); a.moveW_imm_to_sp(0x0037); a.trap(0xA88F); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.pea_a5(PSN_FRONT); a.moveW_imm_to_sp(0x0039); a.trap(0xA88F);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_FRONT_OK);
+
+    // Invalid PSN {0, 99}
+    a.moveL_imm_d(0, 0); a.moveL_d_a5(0, PSN_BAD);
+    a.moveL_imm_d(99, 0); a.moveL_d_a5(0, PSN_BAD + 4);
+
+    // SameProcess(cur, front) -> 1; SameProcess(cur, bad) -> 0; SameProcess(cur, front, NULL) -> -50
+    a.clrW_to_sp(); a.pea_a5(PSN_CUR); a.pea_a5(PSN_FRONT); a.pea_a5(SAME_EQ);
+    a.moveW_imm_to_sp(0x003D); a.trap(0xA88F); a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_SAME_EQ);
+    a.clrW_to_sp(); a.pea_a5(PSN_CUR); a.pea_a5(PSN_BAD); a.pea_a5(SAME_NE);
+    a.moveW_imm_to_sp(0x003D); a.trap(0xA88F); a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_SAME_NE);
+    a.clrW_to_sp(); a.pea_a5(PSN_CUR); a.pea_a5(PSN_FRONT); a.clrL_to_sp();
+    a.moveW_imm_to_sp(0x003D); a.trap(0xA88F); a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_NULL_SAME);
+
+    // GetNextProcess({0,0}) -> {0,2} (0), second call -> -600
+    a.moveL_imm_d(0, 0); a.moveL_d_a5(0, PSN_NEXT); a.moveL_d_a5(0, PSN_NEXT + 4);
+    a.clrW_to_sp(); a.pea_a5(PSN_NEXT); a.moveW_imm_to_sp(0x0038); a.trap(0xA88F);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_NEXT1);
+    a.clrW_to_sp(); a.pea_a5(PSN_NEXT); a.moveW_imm_to_sp(0x0038); a.trap(0xA88F);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_NEXT2);
+
+    // Full 60-byte GetProcessInformation
+    a.moveL_imm_d(60, 0); a.moveL_d_a5(0, INFO_FULL);
+    a.lea_a5(NAME_BUF, 0); a.moveL_a_a5(0, INFO_FULL + 4);
+    a.lea_a5(SPEC_BUF, 0); a.moveL_a_a5(0, INFO_FULL + 56);
+    a.clrW_to_sp(); a.pea_a5(PSN_CUR); a.pea_a5(INFO_FULL); a.moveW_imm_to_sp(0x003A); a.trap(0xA88F);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_FULL_INFO);
+
+    // Truncated 20-byte GetProcessInformation must NOT clobber sentinel at +20/+24
+    a.moveL_imm_d(20, 0); a.moveL_d_a5(0, INFO_PART);
+    a.moveL_imm_d(0, 0); a.moveL_d_a5(0, INFO_PART + 4); // null namePtr
+    a.moveL_imm_d(0xCAFEBABEu, 0); a.moveL_d_a5(0, INFO_PART + 20);
+    a.moveL_imm_d(0xDEADBEEFu, 0); a.moveL_d_a5(0, INFO_PART + 24);
+    a.clrW_to_sp(); a.pea_a5(PSN_CUR); a.pea_a5(INFO_PART); a.moveW_imm_to_sp(0x003A); a.trap(0xA88F);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_PART_INFO);
+
+    // Invalid PSN checks on Info / SetFrontProcess / WakeUpProcess
+    a.clrW_to_sp(); a.pea_a5(PSN_BAD); a.pea_a5(INFO_FULL); a.moveW_imm_to_sp(0x003A); a.trap(0xA88F);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_BAD_INFO);
+    a.clrW_to_sp(); a.pea_a5(PSN_BAD); a.moveW_imm_to_sp(0x003B); a.trap(0xA88F);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_BAD_FRONT);
+    a.clrW_to_sp(); a.pea_a5(PSN_BAD); a.moveW_imm_to_sp(0x003C); a.trap(0xA88F);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_BAD_WAKE);
+
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("ProcS26Test", rf, err, nullptr, {}, fourCC("S26P"))) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_NULL_CUR))), -50);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_FRONT_OK))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_SAME_EQ))), 0);
+    EXPECT_EQ(mem.read8(at(SAME_EQ)), 1u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_SAME_NE))), 0);
+    EXPECT_EQ(mem.read8(at(SAME_NE)), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_NULL_SAME))), -50);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_NEXT1))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_NEXT2))), -600);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_FULL_INFO))), 0);
+    EXPECT_EQ(mem.readPString(at(NAME_BUF)), "ProcS26Test");
+    EXPECT_EQ(mem.read32(at(INFO_FULL + 16)), fourCC("APPL"));
+    EXPECT_EQ(mem.read32(at(INFO_FULL + 20)), fourCC("S26P"));
+    EXPECT_EQ(mem.read32(at(INFO_FULL + 24)), 0x000018C0u); // No bogus modeOnlyBackground!
+    EXPECT_EQ(mem.read32(at(INFO_FULL + 28)), HEAP_BASE);
+    EXPECT_EQ(mem.read32(at(INFO_FULL + 32)), RAM_SIZE);
+    EXPECT_LE(mem.read32(at(INFO_FULL + 36)), RAM_SIZE);
+    EXPECT_NE(mem.read32(at(INFO_FULL + 48)), 0u);          // processLaunchDate populated
+    EXPECT_GE(mem.read32(at(INFO_FULL + 52)), 1u);          // processActiveTime >= 1 tick
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(SPEC_BUF))), MacVFS::DEFAULT_VREFNUM);
+    EXPECT_EQ(mem.read32(at(SPEC_BUF + 2)), static_cast<uint32_t>(tb.vfs().appDirID()));
+    EXPECT_EQ(mem.readPString(at(SPEC_BUF + 6)), "ProcS26Test");
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_PART_INFO))), 0);
+    EXPECT_EQ(mem.read32(at(INFO_PART + 16)), fourCC("APPL"));
+    EXPECT_EQ(mem.read32(at(INFO_PART + 20)), 0xCAFEBABEu);
+    EXPECT_EQ(mem.read32(at(INFO_PART + 24)), 0xDEADBEEFu);
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_BAD_INFO))), -600);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_BAD_FRONT))), -600);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_BAD_WAKE))), -600);
+}
+
+TEST(ToolboxAppsTest, ResourceManagerLazyLoadAndMutationS26) {
+    // Verifies Sprint 26 Resource Manager lazy load & mutation hardening:
+    // - SetResLoad(false) returns 0-byte unloaded handle (*h == 0, GetHandleSize == 0)
+    // - GetMaxResourceSize returns true size (9) while unloaded, and -1 / resNotFound (-192) for non-resource handle
+    // - WriteResource on unloaded handle is a safe no-op (never wipes data!)
+    // - LoadResource populates handle even while SetResLoad(false) is active
+    // - SetResInfo honors resProtected (-198) and ID collision (-194); NULL name keeps existing name
+    // - ChangedResource + WriteResource persists edits and clears resChanged
+    // - RmveResource honors resProtected (-196) and removes unprotected entry
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t H1 = -300, H2 = -304, HPROT = -308, HNON = -312, HRELOAD = -316;
+    constexpr int16_t MP_UNLOADED = -320, SZ_UNLOADED = -324, MAXSZ_UNLOADED = -328, ERR_MAX_UNL = -332;
+    constexpr int16_t ERR_WR_UNL = -334, MP_LOADED = -338, MAXSZ_NON = -342, ERR_MAX_NON = -346;
+    constexpr int16_t RESLOAD_OFF = -348, RESLOAD_ON = -350;
+    constexpr int16_t ERR_INFO_PROT = -352, ERR_RMV_PROT = -354, ERR_INFO_DUP = -356;
+    constexpr int16_t ERR_INFO_REN = -358, ERR_CHG = -360, ERR_WR = -362;
+    constexpr int16_t ATTRS_AFTER_WR = -364, CNT_BEFORE = -366, CNT_AFTER = -368;
+    constexpr int16_t OUT_ID = -370, OUT_TYPE = -376, OUT_NAME = -420;
+    constexpr int16_t RELOAD_BUF = -450;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+
+    // SetResLoad(false) and record $0A5E
+    a.moveW_imm_to_sp(0x0000); a.trap(0xA99B);
+    a.emit16(0x1038); a.emit16(0x0A5Eu); a.moveW_d_a5(0, RESLOAD_OFF); // MOVE.B ($0A5E).W,D0
+
+    // h1 = GetResource('DATA', 128) while ResLoad == false -> unloaded handle (*h1 == 0)
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("DATA")); a.moveW_imm_to_sp(128); a.trap(0xA9A0);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, H1);
+    a.moveL_a5_a(H1, 0); a.emit16(0x2010); a.moveL_d_a5(0, MP_UNLOADED); // MOVE.L (A0),D0
+    a.moveL_a5_a(H1, 0); a.trap(0xA025); a.moveL_d_a5(0, SZ_UNLOADED);  // _GetHandleSize
+
+    // GetMaxResourceSize(h1) while unloaded -> 9, ResError() == 0
+    a.clrL_to_sp(); a.moveL_a5_to_sp(H1); a.trap(0xA821);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, MAXSZ_UNLOADED);
+    a.clrW_to_sp(); a.trap(0xA9AF); a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_MAX_UNL);
+
+    // WriteResource(h1) while unloaded -> safe no-op, ResError() == 0
+    a.moveL_a5_to_sp(H1); a.trap(0xA9B0);
+    a.clrW_to_sp(); a.trap(0xA9AF); a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_WR_UNL);
+
+    // LoadResource(h1) while SetResLoad(false) is STILL active -> loads all 9 bytes!
+    a.moveL_a5_to_sp(H1); a.trap(0xA9A2);
+    a.moveL_a5_a(H1, 0); a.emit16(0x2010); a.moveL_d_a5(0, MP_LOADED);
+
+    // GetMaxResourceSize(nonResHandle) -> -1, ResError() == -192
+    a.moveq(16, 0); a.trap(0xA122); a.moveL_a_a5(0, HNON); // _NewHandle(16)
+    a.clrL_to_sp(); a.moveL_a5_to_sp(HNON); a.trap(0xA821);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, MAXSZ_NON);
+    a.clrW_to_sp(); a.trap(0xA9AF); a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_MAX_NON);
+
+    // SetResLoad(true) and record $0A5E
+    a.moveW_imm_to_sp(0x0100); a.trap(0xA99B);
+    a.emit16(0x1038); a.emit16(0x0A5Eu); a.moveW_d_a5(0, RESLOAD_ON); // MOVE.B ($0A5E).W,D0
+
+    // h2 = GetResource('DATA', 129), hProt = GetResource('PROT', 128)
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("DATA")); a.moveW_imm_to_sp(129); a.trap(0xA9A0);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, H2);
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("PROT")); a.moveW_imm_to_sp(128); a.trap(0xA9A0);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, HPROT);
+
+    // Protected resource blocks SetResInfo (-198) and RmveResource (-196)
+    a.moveL_a5_to_sp(HPROT); a.moveW_imm_to_sp(200); a.pea_pc("str_hack"); a.trap(0xA9A9);
+    a.clrW_to_sp(); a.trap(0xA9AF); a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_INFO_PROT);
+    a.moveL_a5_to_sp(HPROT); a.trap(0xA9AD);
+    a.clrW_to_sp(); a.trap(0xA9AF); a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_RMV_PROT);
+
+    // SetResInfo(h1, 129, "Dup") -> ID collision addResFailed (-194)
+    a.moveL_a5_to_sp(H1); a.moveW_imm_to_sp(129); a.pea_pc("str_dup"); a.trap(0xA9A9);
+    a.clrW_to_sp(); a.trap(0xA9AF); a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_INFO_DUP);
+
+    // SetResInfo(h1, 130, NULL) -> changes ID to 130 while preserving name "ItemA"
+    a.moveL_a5_to_sp(H1); a.moveW_imm_to_sp(130); a.clrL_to_sp(); a.trap(0xA9A9);
+    a.clrW_to_sp(); a.trap(0xA9AF); a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_INFO_REN);
+
+    // Mutate h1 bytes to "NewVal123", ChangedResource, WriteResource, ReleaseResource, reload!
+    a.moveL_a5_a(H1, 0); a.emit16(0x2050); // A0 = *h1
+    a.lea_pc("str_newval", 1);
+    for (int i = 0; i < 9; ++i) a.emit16(0x10D9); // MOVE.B (A1)+,(A0)+
+    a.moveL_a5_to_sp(H1); a.trap(0xA9AA); // _ChangedResource
+    a.clrW_to_sp(); a.trap(0xA9AF); a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_CHG);
+    a.moveL_a5_to_sp(H1); a.trap(0xA9B0); // _WriteResource
+    a.clrW_to_sp(); a.trap(0xA9AF); a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_WR);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(H1); a.trap(0xA9A6); // _GetResAttrs
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ATTRS_AFTER_WR);
+    a.moveL_a5_to_sp(H1); a.trap(0xA9A3); // _ReleaseResource
+
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("DATA")); a.moveW_imm_to_sp(130); a.trap(0xA9A0);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, HRELOAD);
+    a.moveL_a5_to_sp(HRELOAD); a.pea_a5(OUT_ID); a.pea_a5(OUT_TYPE); a.pea_a5(OUT_NAME); a.trap(0xA9A8);
+    a.moveL_a5_a(HRELOAD, 0); a.emit16(0x2250); // A1 = *hReload
+    a.lea_a5(RELOAD_BUF, 0);
+    for (int i = 0; i < 9; ++i) a.emit16(0x10D9); // MOVE.B (A1)+,(A0)+
+
+    // Count1Resources('DATA') before/after RmveResource(h2)
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("DATA")); a.trap(0xA80D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, CNT_BEFORE);
+    a.moveL_a5_to_sp(H2); a.trap(0xA9AD); // _RmveResource
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("DATA")); a.trap(0xA80D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, CNT_AFTER);
+
+    a.trap(0xA9F4);
+
+    a.label("str_hack");
+    a.emitPString("Hack");
+    a.align2();
+    a.label("str_dup");
+    a.emitPString("Dup");
+    a.align2();
+    a.label("str_newval");
+    a.emitBytes("NewVal123", 9);
+    a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    const std::string d1 = "HelloS26!";
+    const std::string d2 = "World";
+    const std::string dp = "Keep";
+    rf.addOrReplaceResource(fourCC("DATA"), 128,
+        std::vector<uint8_t>(d1.begin(), d1.end()), "ItemA", 0x00u);
+    rf.addOrReplaceResource(fourCC("DATA"), 129,
+        std::vector<uint8_t>(d2.begin(), d2.end()), "ItemB", 0x00u);
+    rf.addOrReplaceResource(fourCC("PROT"), 128,
+        std::vector<uint8_t>(dp.begin(), dp.end()), "Locked", 0x08u /* resProtected */);
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("ResS26Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_EQ(mem.read16(at(RESLOAD_OFF)) & 0xFFu, 0u);
+    EXPECT_EQ(mem.read16(at(RESLOAD_ON)) & 0xFFu, 0xFFu);
+    EXPECT_NE(mem.read32(at(H1)), 0u);
+    EXPECT_EQ(mem.read32(at(MP_UNLOADED)), 0u);
+    EXPECT_EQ(mem.read32(at(SZ_UNLOADED)), 0u);
+    EXPECT_EQ(mem.read32(at(MAXSZ_UNLOADED)), 9u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_MAX_UNL))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_WR_UNL))), 0);
+    EXPECT_NE(mem.read32(at(MP_LOADED)), 0u);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(at(MAXSZ_NON))), -1);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_MAX_NON))), -192);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_INFO_PROT))), -198);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_RMV_PROT))), -196);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_INFO_DUP))), -194);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_INFO_REN))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_CHG))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_WR))), 0);
+    EXPECT_EQ(mem.read16(at(ATTRS_AFTER_WR)) & 0x02u, 0u); // resChanged cleared
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(OUT_ID))), 130);
+    EXPECT_EQ(mem.read32(at(OUT_TYPE)), fourCC("DATA"));
+    EXPECT_EQ(mem.readPString(at(OUT_NAME)), "ItemA"); // NULL name preserved!
+    std::string reloaded;
+    for (int i = 0; i < 9; ++i) reloaded.push_back(static_cast<char>(mem.read8(at(RELOAD_BUF + i))));
+    EXPECT_EQ(reloaded, "NewVal123");
+    EXPECT_EQ(mem.read16(at(CNT_BEFORE)), 2u);
+    EXPECT_EQ(mem.read16(at(CNT_AFTER)), 1u);
+}
+
+TEST(ToolboxAppsTest, SegLoadGetAppParmsAndPrGlueHardeningS26) {
+    // Verifies Sprint 26 _GetAppParms (0xA9F5) and Printing Manager (_PrGlue 0xA8FD) hardening:
+    // - _GetAppParms returns app name, APP_RES_REFNUM (2), and valid AppParmHandle (0x0AEC)
+    // - PrDrvrDCE returns 0, PrLoadDriver returns 0, PrPurge/PrNoPurge succeed
+    // - PrValidate rejects corrupt iPrVersion (99) and restores 3
+    // - PrJobMerge copies full 20-byte TPrJob (+62..+81) including iFileVol/bFileVers/bJobX
+    // - PrOpenDoc(hDst, 0, 0) sets fOurPtr==1, switches thePort; PrCloseDoc restores thePort
+    // - PrPicFile writes TPrStatus.hPic==0 and iTotPages==1
+    // - PrGeneral(getRslDataOp=4) populates authentic TGetRslBlk (iRgType=1, ranges, iRslRecCnt=1, rgRslRec[0])
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t AP_NAME = -340; // 32 bytes
+    constexpr int16_t AP_REF  = -344;
+    constexpr int16_t AP_PARM = -348;
+    constexpr int16_t H_SRC   = -352;
+    constexpr int16_t H_DST   = -356;
+    constexpr int16_t PR_DCE  = -360;
+    constexpr int16_t PR_LOAD = -362;
+    constexpr int16_t VAL_BAD = -364;
+    constexpr int16_t PORT_SAVED = -368;
+    constexpr int16_t PR_PORT    = -372;
+    constexpr int16_t PORT_IN    = -376;
+    constexpr int16_t PORT_AFTER = -380;
+    constexpr int16_t F_OUR_PTR  = -382;
+    constexpr int16_t STATUS     = -420; // 26 bytes
+    constexpr int16_t RSL_BLK    = -460; // 28 bytes
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.moveL_a5_d(-4, 0); a.moveL_d_a5(0, PORT_SAVED);
+
+    // _GetAppParms(&apName, &apRefNum, &apParam)
+    a.pea_a5(AP_NAME); a.pea_a5(AP_REF); a.pea_a5(AP_PARM); a.trap(0xA9F5);
+
+    // PrOpen, PrPurge, PrNoPurge, PrDrvrDCE, PrLoadDriver
+    a.moveL_imm_to_sp(0xC8000000u); a.trap(0xA8FD);
+    a.moveL_imm_to_sp(0xA8000000u); a.trap(0xA8FD);
+    a.moveL_imm_to_sp(0xB0000000u); a.trap(0xA8FD);
+    a.clrL_to_sp(); a.moveL_imm_to_sp(0x94000000u); a.trap(0xA8FD);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, PR_DCE);
+    a.clrW_to_sp(); a.moveL_imm_to_sp(0xD8000000u); a.trap(0xA8FD);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, PR_LOAD);
+
+    // Allocate two 120-byte TPrint handles and initialize with PrintDefault
+    a.moveq(120, 0); a.trap(0xA122); a.moveL_a_a5(0, H_SRC);
+    a.moveq(120, 0); a.trap(0xA122); a.moveL_a_a5(0, H_DST);
+    a.moveL_a5_to_sp(H_SRC); a.moveL_imm_to_sp(0x20040480u); a.trap(0xA8FD);
+    a.moveL_a5_to_sp(H_DST); a.moveL_imm_to_sp(0x20040480u); a.trap(0xA8FD);
+
+    // Corrupt hDst.iPrVersion = 99 -> PrValidate returns true (0x0100) and resets to 3
+    a.moveL_a5_a(H_DST, 0); a.emit16(0x2050); // A0 = *hDst
+    a.emit16(0x30BC); a.emit16(99);           // MOVE.W #99,(A0)
+    a.clrW_to_sp(); a.moveL_a5_to_sp(H_DST); a.moveL_imm_to_sp(0x52040498u); a.trap(0xA8FD);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, VAL_BAD);
+
+    // Set hSrc.prJob tail bytes: iCopies(+66)=3, iFileVol(+78)=-5, bFileVers(+80)=7, bJobX(+81)=0x5A
+    a.moveL_a5_a(H_SRC, 0); a.emit16(0x2050); // A0 = *hSrc
+    a.emit16(0x317C); a.emit16(3); a.emit16(66);
+    a.emit16(0x317C); a.emit16(static_cast<uint16_t>(-5)); a.emit16(78);
+    a.emit16(0x117C); a.emit16(7); a.emit16(80);
+    a.emit16(0x117C); a.emit16(0x5A); a.emit16(81);
+    a.moveL_a5_to_sp(H_SRC); a.moveL_a5_to_sp(H_DST); a.moveL_imm_to_sp(0x5804089Cu); a.trap(0xA8FD); // PrJobMerge
+
+    // PrOpenDoc(hDst, 0, 0) -> owns 178-byte TPrPort (fOurPtr==1), switches thePort
+    a.clrL_to_sp(); a.moveL_a5_to_sp(H_DST); a.clrL_to_sp(); a.clrL_to_sp();
+    a.moveL_imm_to_sp(0x04000C00u); a.trap(0xA8FD);
+    a.moveL_from_sp(7); a.moveL_d_a5(7, PR_PORT);
+    a.moveL_a5_d(-4, 0); a.moveL_d_a5(0, PORT_IN);
+    a.moveL_a5_a(PR_PORT, 0);
+    a.emit16(0x1028); a.emit16(176); // MOVE.B 176(A0),D0
+    a.moveW_d_a5(0, F_OUR_PTR);
+
+    a.moveL_d_to_sp(7); a.clrL_to_sp(); a.moveL_imm_to_sp(0x10000808u); a.trap(0xA8FD); // PrOpenPage
+    a.moveL_d_to_sp(7); a.moveL_imm_to_sp(0x1800040Cu); a.trap(0xA8FD);                 // PrClosePage
+    a.moveL_d_to_sp(7); a.moveL_imm_to_sp(0x08000484u); a.trap(0xA8FD);                 // PrCloseDoc
+    a.moveL_a5_d(-4, 0); a.moveL_d_a5(0, PORT_AFTER);
+
+    a.moveL_a5_to_sp(H_DST); a.clrL_to_sp(); a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(STATUS);
+    a.moveL_imm_to_sp(0x60051480u); a.trap(0xA8FD); // PrPicFile
+
+    a.moveW_imm_a5(4, RSL_BLK); // getRslDataOp
+    a.pea_a5(RSL_BLK); a.moveL_imm_to_sp(0x70070480u); a.trap(0xA8FD); // PrGeneral
+    a.moveL_imm_to_sp(0xD0000000u); a.trap(0xA8FD); // PrClose
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("PrintS26Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_EQ(mem.readPString(at(AP_NAME)), "PrintS26Test");
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(AP_REF))), MacVFS::APP_RES_REFNUM);
+    EXPECT_NE(mem.read32(at(AP_PARM)), 0u);
+    EXPECT_EQ(mem.read32(at(AP_PARM)), mem.read32(0x0AEC));
+
+    EXPECT_EQ(mem.read32(at(PR_DCE)), 0u);
+    EXPECT_EQ(mem.read16(at(PR_LOAD)), 0u);
+    EXPECT_NE(mem.read16(at(VAL_BAD)) & 0xFF00u, 0u);
+
+    uint32_t dstP = mem.derefHandle(mem.read32(at(H_DST)));
+    ASSERT_NE(dstP, 0u);
+    EXPECT_EQ(mem.read16(dstP + 0), 3u);
+    EXPECT_EQ(mem.read16(dstP + 4), 72u);
+    EXPECT_EQ(mem.read16(dstP + 6), 72u);
+    EXPECT_EQ(mem.read16(dstP + 66), 3u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(dstP + 78)), -5);
+    EXPECT_EQ(mem.read8(dstP + 80), 7u);
+    EXPECT_EQ(mem.read8(dstP + 81), 0x5Au);
+
+    EXPECT_NE(mem.read32(at(PR_PORT)), 0u);
+    EXPECT_EQ(mem.read32(at(PORT_IN)), mem.read32(at(PR_PORT)));
+    EXPECT_EQ(mem.read32(at(PORT_AFTER)), mem.read32(at(PORT_SAVED)));
+    EXPECT_EQ(mem.read16(at(F_OUR_PTR)) & 0xFFu, 1u);
+
+    EXPECT_EQ(mem.read16(at(STATUS)), 1u);
+    EXPECT_EQ(mem.read32(at(STATUS + 22)), 0u);
+
+    EXPECT_EQ(mem.read16(at(RSL_BLK + 2)), 0u);
+    EXPECT_EQ(mem.read16(at(RSL_BLK + 8)), 1u);   // RgType1
+    EXPECT_EQ(mem.read16(at(RSL_BLK + 10)), 72u);
+    EXPECT_EQ(mem.read16(at(RSL_BLK + 12)), 72u);
+    EXPECT_EQ(mem.read16(at(RSL_BLK + 14)), 72u);
+    EXPECT_EQ(mem.read16(at(RSL_BLK + 16)), 72u);
+    EXPECT_EQ(mem.read16(at(RSL_BLK + 18)), 1u);  // iRslRecCnt
+    EXPECT_EQ(mem.read16(at(RSL_BLK + 20)), 72u); // rgRslRec[0].iXRsl
+    EXPECT_EQ(mem.read16(at(RSL_BLK + 22)), 72u); // rgRslRec[0].iYRsl
+}
+
 } // namespace
 } // namespace mac

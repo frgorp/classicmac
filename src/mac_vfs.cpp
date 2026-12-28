@@ -1661,6 +1661,11 @@ void MacVFS::writeResource(Memory& mem, uint32_t handle) {
                 setResErr(mapReadOnly, &mem);
                 return;
             }
+            // Inside Macintosh: WriteResource is a no-op if resChanged is clear or data is unloaded/purged
+            if ((e->attrs & 0x02u) == 0 || mem.derefHandle(h) == 0) {
+                setResErr(noErr, &mem);
+                return;
+            }
             syncHandleToEntry(mem, *e);
             e->attrs &= static_cast<uint8_t>(~0x02u);
             rf.dirty = true;
@@ -3087,10 +3092,16 @@ bool MacVFS::handleResourceTrap(uint16_t op, M68kCPU& cpu, Memory& mem, bool& re
             mem.write16(cpu.a[7], static_cast<uint16_t>(ref));
             return true;
         }
-        case 0xA9A5: // _SizeResource(theResource) -> long
-        case 0xA821: { // _GetMaxResourceSize(theResource) -> long
+        case 0xA9A5: { // _SizeResource(theResource) -> long
             uint32_t h = cpu.pop32();
             int32_t sz = sizeResource(mem, h);
+            mem.write32(cpu.a[7], static_cast<uint32_t>(sz));
+            return true;
+        }
+        case 0xA821: { // _GetMaxResourceSize(theResource) -> long (resNotFound / -1 if not in open map)
+            uint32_t h = cpu.pop32();
+            int16_t home = homeResFile(h, &mem);
+            int32_t sz = (home != -1) ? sizeResource(mem, h) : -1;
             mem.write32(cpu.a[7], static_cast<uint32_t>(sz));
             return true;
         }
@@ -3124,7 +3135,15 @@ bool MacVFS::handleResourceTrap(uint16_t op, M68kCPU& cpu, Memory& mem, bool& re
             uint32_t namePtr = cpu.pop32() & 0x00FFFFFFu;
             int16_t id = static_cast<int16_t>(cpu.pop16());
             uint32_t h = cpu.pop32();
-            setResInfo(h, id, namePtr ? mem.readPString(namePtr) : "", &mem);
+            std::string newName;
+            if (namePtr) {
+                newName = mem.readPString(namePtr);
+            } else {
+                int16_t curId = 0;
+                uint32_t curType = 0;
+                getResInfo(h, curId, curType, newName, &mem);
+            }
+            setResInfo(h, id, newName, &mem);
             return true;
         }
         case 0xA9AA: { // _ChangedResource(theResource)

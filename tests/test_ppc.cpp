@@ -9122,5 +9122,219 @@ TEST(PPCToolboxTest, PPCWorkingDirectoryFileLockAndPBHGetVInfoCFM) {
     EXPECT_TRUE(tb.missingImports().empty());
 }
 
+TEST(PPCToolboxTest, AsteroidsPPCDemoVectorShipLasersSplittingAndAutoPilot) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("asteroids-ppc", err)) << err;
+    ASSERT_TRUE(tb.isAppRunning());
+    EXPECT_EQ(tb.currentAppName(), "Space Rocks Vector Arcade (PPC)");
+
+    std::vector<uint8_t> rgb(640 * 480 * 3);
+    auto hashView = [&]() -> uint64_t {
+        qd.renderIndexedToRGB(rgb.data());
+        uint64_t h = 14695981039346656037ULL;
+        for (int y = 60; y < 440; y += 2) {
+            for (int x = 32; x < 608; x += 2) {
+                size_t i = static_cast<size_t>(y * 640 + x) * 3;
+                h = (h ^ rgb[i]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 1]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 2]) * 1099511628211ULL;
+            }
+        }
+        return h;
+    };
+    auto tickN = [&](int n) {
+        for (int i = 0; i < n; ++i) tb.tickFrame(5000000u);
+    };
+
+    tickN(3);
+    uint64_t h0 = hashView();
+    // Auto-Pilot AI aims (fsqrt), rotates, thrusts, fires bolts, splits asteroids
+    tickN(40);
+    uint64_t hPlay = hashView();
+    EXPECT_NE(hPlay, h0);
+
+    // Host origin reset recovery check
+    qd.setOrigin(0, 0);
+    tickN(2);
+    EXPECT_EQ(qd.state().origin.h, 24);
+    EXPECT_EQ(qd.state().origin.v, 34);
+
+    // Pause ('p') freezes view
+    tb.postKeyDown('p', 0x23, 0); tickN(2);
+    uint64_t hP0 = hashView();
+    tickN(6);
+    EXPECT_EQ(hashView(), hP0);
+    tb.postKeyDown('p', 0x23, 0); tickN(2);
+
+    // Disable Auto-Pilot ('a'), rotate/thrust/fire/hyperspace manually, then reset ('r')
+    tb.postKeyDown('a', 0x00, 0); tickN(2);
+    uint64_t hM0 = hashView();
+    tb.postKeyDown('l', 0x25, 0); tickN(2);
+    tb.postKeyDown('w', 0x0D, 0); tickN(2);
+    tb.postKeyDown(' ', 0x31, 0); tickN(2);
+    tb.postKeyDown('h', 0x04, 0); tickN(2);
+    EXPECT_NE(hashView(), hM0);
+    tb.postKeyDown('r', 0x0F, 0); tickN(2);
+
+    tb.postKeyDown('q', 0x0C, 0); tickN(2);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCColorQDArithmeticModesAnd24BitRGBFix) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 24); // non-indexed 24-bit RGB mode (dst.pixelSize == 1)!
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+
+    uint32_t qdG = mem.newPtr(256u, true);
+    call("InitGraf", {qdG + 202u});
+    call("InitWindows", {});
+    uint32_t rP = mem.newPtr(16u, true), tP = mem.newPtr(16u, true);
+    uint32_t rgbP = mem.newPtr(8u, true), outRgb = mem.newPtr(8u, true);
+    mem.writeRect(rP, {0, 0, 120, 120});
+    mem.writePString(tP, "Arith");
+    uint32_t win = call("NewCWindow", {0u, rP, tP, 1u, 0u, 0xFFFFFFFFu, 0u, 0u});
+    call("SetPort", {win});
+
+    // OpColor / HiliteColor / SetCPixel / GetCPixel round-trip
+    mem.write16(rgbP + 0u, 0x8000u);
+    mem.write16(rgbP + 2u, 0x8000u);
+    mem.write16(rgbP + 4u, 0x8000u);
+    call("OpColor", {rgbP});
+    call("HiliteColor", {rgbP});
+    call("SetCPixel", {10u, 10u, rgbP});
+    call("GetCPixel", {10u, 10u, outRgb});
+    EXPECT_NEAR(mem.read16(outRgb + 0u), 0x8000u, 0x0200u);
+
+    // Build 32-bit GWorld filled with red (0x00FF0000) & fill screen (20,20)-(40,40) with blue (0,0,255)
+    uint32_t gwOut = mem.newPtr(8u, true), bnds = mem.newPtr(8u, true);
+    mem.writeRect(bnds, {0, 0, 20, 20});
+    ASSERT_EQ(static_cast<int16_t>(call("NewGWorld", {gwOut, 32u, bnds, 0u, 0u, 0u}) & 0xFFFFu), 0);
+    uint32_t gw = mem.read32(gwOut);
+    uint32_t pm = call("GetGWorldPixMap", {gw});
+    uint32_t base = call("GetPixBaseAddr", {pm}), rb = call("GetPixRowBytes", {pm});
+    for (uint32_t y = 0; y < 20u; ++y)
+        for (uint32_t x = 0; x < 20u; ++x)
+            mem.write32(base + y * rb + x * 4u, 0x00FF0000u);
+
+    // Background RGB (0, 0, 255) at (25, 25)
+    qd.setPixelRGBGlobal(25, 25, {0, 0, 255});
+    // CopyBits with blend (32) and OpColor 50% -> ~(128, 0, 128) on 24-bit RGB display!
+    uint32_t dstR = mem.newPtr(8u, true);
+    mem.writeRect(dstR, {20, 20, 40, 40});
+    call("CopyBits", {gw + 2u, win + 2u, bnds, dstR, 32u /*blend*/, 0u});
+    const uint8_t* cfb = qd.colorFramebuffer();
+    size_t idx = (25u * 640u + 25u) * 3u;
+    EXPECT_GT(cfb[idx + 0u], 90u);
+    EXPECT_LT(cfb[idx + 0u], 170u);
+    EXPECT_GT(cfb[idx + 2u], 90u);
+    EXPECT_LT(cfb[idx + 2u], 170u);
+
+    // CopyBits with addPin (33), OpColor = (0xFFFF, 0xFFFF, 0xFFFF) over blue -> magenta ~(255, 0, 255)
+    mem.write16(rgbP + 0u, 0xFFFFu);
+    mem.write16(rgbP + 2u, 0xFFFFu);
+    mem.write16(rgbP + 4u, 0xFFFFu);
+    call("OpColor", {rgbP});
+    qd.setPixelRGBGlobal(25, 25, {0, 0, 255});
+    call("CopyBits", {gw + 2u, win + 2u, bnds, dstR, 33u /*addPin*/, 0u});
+    EXPECT_GT(cfb[idx + 0u], 240u);
+    EXPECT_GT(cfb[idx + 2u], 240u);
+
+    call("DisposeGWorld", {gw});
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCMemZoneHeapIntrospectionAndStackSpaceCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+
+    EXPECT_EQ(call("ApplicationZone", {}), HEAP_BASE);
+    EXPECT_EQ(call("SystemZone", {}), HEAP_BASE);
+    EXPECT_EQ(call("GetZone", {}), HEAP_BASE);
+    call("SetZone", {HEAP_BASE + 0x100u});
+    EXPECT_EQ(call("GetZone", {}), HEAP_BASE + 0x100u);
+    EXPECT_EQ(mem.read32(lm::TheZone), HEAP_BASE + 0x100u);
+    call("SetZone", {HEAP_BASE});
+    EXPECT_EQ(call("GetZone", {}), HEAP_BASE);
+
+    EXPECT_GT(call("FreeMem", {}), 0u);
+    EXPECT_GT(call("MaxBlock", {}), 0u);
+    EXPECT_GT(call("StackSpace", {}), 0u);
+    uint32_t growP = mem.newPtr(8u, true);
+    mem.write32(growP, 123u);
+    EXPECT_GT(call("MaxMem", {growP}), 0u);
+    EXPECT_EQ(mem.read32(growP), 0u);
+    EXPECT_GE(call("CompactMem", {1024u}), 0u);
+    EXPECT_GE(call("PurgeMem", {1024u}), 0u);
+    call("MoreMasters", {});
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCEventManagerFlushStopMaskAndOSEventAvailCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+
+    // Post: keyDown(3), mouseDown(1), keyDown(3)
+    call("PostEvent", {3u, 'A'});
+    call("PostEvent", {1u, 0u});
+    call("PostEvent", {3u, 'B'});
+
+    // Flush keyDown (bit 3 = 0x0008), stopping at mouseDown (bit 1 = 0x0002)
+    call("FlushEvents", {0x0008u, 0x0002u});
+
+    // Next event should be mouseDown (1), then keyDown 'B' (preserved past stopMask!)
+    uint32_t evtP = mem.newPtr(24u, true);
+    EXPECT_TRUE(call("OSEventAvail", {0xFFFFu, evtP}) & 0xFFu);
+    EXPECT_EQ(mem.read16(evtP + 0u), 1u);
+    EXPECT_TRUE(call("GetOSEvent", {0xFFFFu, evtP}) & 0xFFu);
+    EXPECT_EQ(mem.read16(evtP + 0u), 1u);
+    EXPECT_TRUE(call("GetOSEvent", {0xFFFFu, evtP}) & 0xFFu);
+    EXPECT_EQ(mem.read16(evtP + 0u), 3u);
+    EXPECT_EQ(mem.read32(evtP + 2u), static_cast<uint32_t>('B'));
+    EXPECT_FALSE(call("OSEventAvail", {0xFFFFu, evtP}) & 0xFFu);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
 } // namespace
 } // namespace mac

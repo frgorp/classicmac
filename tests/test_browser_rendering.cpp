@@ -6240,3 +6240,160 @@ TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint25) {
     web.navigate("https://smoke25.classic.example/#dest", true);
     EXPECT_GT(web.scrollY(), 0);
 }
+
+TEST_F(BrowserRenderingFixture, CssScopeDonutScopingAndNestedLimits) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s26-scope",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; }"
+        "div { margin:0; padding:0; }"
+        ".slot { width:160px; height:22px; background:#e2e8f0; }"
+        "@scope (.card) to (.nested) {"
+        "  .slot { background:#10b981; }"
+        "  :scope > .hdr { background:#2563eb; height:16px; width:160px; }"
+        "}"
+        "</style></head><body>"
+        "<div class='card'>"
+        "  <div class='hdr'></div>"               // y 0..16  -> #2563eb (:scope > .hdr)
+        "  <div class='slot'></div>"              // y 16..38 -> #10b981 (in outer donut)
+        "  <div class='nested'>"
+        "    <div class='slot'></div>"            // y 38..60 -> #e2e8f0 (EXCLUDED by to (.nested)!)
+        "    <div class='card'>"
+        "      <div class='slot'></div>"          // y 60..82 -> #10b981 (inner donut re-enters scope!)
+        "    </div>"
+        "  </div>"
+        "</div>"
+        "<div class='slot'></div>"                // y 82..104 -> #e2e8f0 (outside scope)
+        "</body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 40, 4, 120, 12, 0x25, 0x63, 0xeb, 14));
+    EXPECT_TRUE(hasRGBNear(qd, 40, 22, 120, 32, 0x10, 0xb9, 0x81, 14));
+    EXPECT_TRUE(hasRGBNear(qd, 40, 44, 120, 54, 0xe2, 0xe8, 0xf0, 14));
+    EXPECT_TRUE(hasRGBNear(qd, 40, 66, 120, 76, 0x10, 0xb9, 0x81, 14));
+    EXPECT_TRUE(hasRGBNear(qd, 40, 88, 120, 98, 0xe2, 0xe8, 0xf0, 14));
+}
+
+TEST_F(BrowserRenderingFixture, Html5MathMlCoreFractionRadicalScriptsAndSemantics) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s26-mathml",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:8px; background:#ffffff; color:#0f172a; }"
+        "</style></head><body>"
+        "<math display='block' mathcolor='#1e3a8a'>"
+        "  <semantics>"
+        "    <mrow>"
+        "      <mi>x</mi><mo>=</mo>"
+        "      <mfrac>"
+        "        <mrow><mo>&minus;</mo><mi>b</mi><mo>&plusmn;</mo>"
+        "          <msqrt><msup><mi>b</mi><mn>2</mn></msup><mo>&minus;</mo><mn>4</mn><mi>a</mi><mi>c</mi></msqrt>"
+        "        </mrow>"
+        "        <mrow><mn>2</mn><mi>a</mi></mrow>"
+        "      </mfrac>"
+        "    </mrow>"
+        "    <annotation encoding='application/x-tex'>IGNORED_TEX</annotation>"
+        "  </semantics>"
+        "</math>"
+        "<p>Inline: <math mathcolor='#dc2626'><msubsup><mi>x</mi><mn>0</mn><mn>2</mn></msubsup><mo>+</mo><msub><mi>y</mi><mn>1</mn></msub></math></p>"
+        "</body></html>", true);
+    web.render(vp, false);
+    // Block quadratic formula renders dark blue SVG strokes/glyphs across top band
+    EXPECT_TRUE(hasRGBNear(qd, 120, 10, 520, 80, 0x1e, 0x3a, 0x8a, 45));
+    // Inline subscript/superscript formula renders crimson ink below block formula
+    EXPECT_TRUE(hasRGBNear(qd, 40, 50, 220, 150, 0xdc, 0x26, 0x26, 45));
+    // Raw annotation LaTeX must NOT appear in visible document text
+    EXPECT_EQ(web.contentHeight() > 60, true);
+    EXPECT_EQ(web.selectedText().find("IGNORED_TEX"), std::string::npos);
+}
+
+TEST_F(BrowserRenderingFixture, IntlDurationFormatAllStylesAndNegativeZero) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s26-duration",
+        "<!DOCTYPE html><html><body><script>"
+        "var d = { hours: 1, minutes: 25, seconds: 30 };"
+        "var dfLong = new Intl.DurationFormat('en', { style: 'long' });"
+        "var dfShort = new Intl.DurationFormat('en', { style: 'short' });"
+        "var dfNarrow = new Intl.DurationFormat('en', { style: 'narrow' });"
+        "var dfDig = new Intl.DurationFormat('en', { style: 'digital' });"
+        "var parts = dfShort.formatToParts({ minutes: 5, seconds: 2 });"
+        "window.out = ["
+        "  dfLong.format(d),"
+        "  dfShort.format(d),"
+        "  dfNarrow.format(d),"
+        "  dfDig.format(d),"
+        "  dfDig.format({ minutes: 4, seconds: 7, milliseconds: 50 }),"
+        "  dfLong.format({ hours: -2, seconds: -1 }),"
+        "  dfShort.format({}),"
+        "  parts.length,"
+        "  dfLong.resolvedOptions().style"
+        "].join('|');"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("window.out"),
+              "1 hour, 25 minutes, 30 seconds|1 hr, 25 min, 30 sec|1h 25m 30s|1:25:30|4:07.050|-2 hours, 1 second|0 sec|7|long");
+}
+
+TEST_F(BrowserRenderingFixture, WebLocksArrayBufferTransferDataViewFloat16AndUrlSearchParams) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s26-apis",
+        "<!DOCTYPE html><html><body><script>"
+        "var log = [];"
+        "var rel1;"
+        "var p1 = navigator.locks.request('res', { mode: 'shared' }, function(l) {"
+        "  log.push('s1:' + l.mode);"
+        "  return new Promise(function(r) { rel1 = r; });"
+        "});"
+        "var p2 = navigator.locks.request('res', { mode: 'shared' }, function(l) {"
+        "  log.push('s2:' + l.mode);"
+        "  return navigator.locks.query().then(function(q) { log.push('held=' + q.held.length); rel1(); });"
+        "});"
+        "var p3 = navigator.locks.request('res', { mode: 'exclusive', ifAvailable: true }, function(l) {"
+        "  log.push('ifAvail:' + (l === null ? 'null' : l.mode));"
+        "});"
+        "var p4 = navigator.locks.request('res', function(l) {"
+        "  log.push('ex:' + l.mode);"
+        "});"
+        "var ab = new ArrayBuffer(4);"
+        "new Uint8Array(ab).set([10, 20, 30, 40]);"
+        "var beforeDet = ab.detached;"
+        "var ab2 = ab.transfer(8);"
+        "var u2 = new Uint8Array(ab2);"
+        "var dblThrew = false;"
+        "try { ab.transfer(); } catch (e) { dblThrew = (e instanceof TypeError); }"
+        "var dv = new DataView(new ArrayBuffer(8));"
+        "dv.setFloat16(0, 1.5, true);"
+        "dv.setFloat16(2, -3.25, false);"
+        "var f16ok = (dv.getFloat16(0, true) === 1.5 && dv.getFloat16(2, false) === -3.25 && dv.getUint16(0, true) === 0x3E00);"
+        "var usp = new URLSearchParams('a=1&a=2&b=3');"
+        "var h1 = usp.has('a', '1'), h2 = usp.has('a', '9'), sz0 = usp.size;"
+        "usp.delete('a', '1');"
+        "window.syncOut = [beforeDet, ab.detached, ab.byteLength, ab2.byteLength, u2[0], u2[3], u2[4], dblThrew, f16ok, h1, h2, sz0, usp.size, usp.toString()].join('|');"
+        "Promise.all([p1, p2, p3, p4]).then(function() { window.lockOut = log.join(','); });"
+        "</script></body></html>", true);
+    web.poll();
+    EXPECT_EQ(web.evalConsole("window.syncOut"), "false|true|0|8|10|40|0|true|true|true|false|3|2|a=2&b=3");
+    EXPECT_EQ(web.evalConsole("window.lockOut"), "s1:shared,s2:shared,ifAvail:null,held=2,ex:exclusive");
+}
+
+TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint26) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://smoke26.classic.example/",
+        "<!DOCTYPE html><html><head><style>"
+        "@scope (.box) to (.hole) { .m { background:#22c55e; height:20px; width:120px; } }"
+        "</style></head><body style='visibility:hidden;'>"
+        "<div class='box'><div class='m'></div></div>"
+        "<math><mfrac><mi>a</mi><mi>b</mi></mfrac></math>"
+        "<form action='/search'><textarea rows='1' name='q'>mac</textarea></form>"
+        "<div style='height:480px;'></div><h2 id='dest'>Dest</h2>"
+        "<script>"
+        "var s = document.createElement('style'); s.textContent = 'body { visibility: visible !important; }';"
+        "document.getElementsByTagName('HEAD')[0].appendChild(s);"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 20, 10, 110, 22, 0x22, 0xc5, 0x5e, 14));
+    EXPECT_GT(web.findFragmentY("dest"), 420);
+    web.navigate("https://smoke26.classic.example/#dest", true);
+    EXPECT_GT(web.scrollY(), 0);
+    EXPECT_TRUE(web.canGoBack());
+    web.clearHistory();
+    EXPECT_FALSE(web.canGoBack());
+    EXPECT_FALSE(web.canGoForward());
+}

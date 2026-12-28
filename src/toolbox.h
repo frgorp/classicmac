@@ -350,6 +350,7 @@ private:
     WebEngine web_;
 
     std::string appName_;
+    uint32_t processLaunchDate_ = 0;
     bool appRunning_ = false;
     bool appCrashed_ = false;
     bool crashDialogDrawn_ = false;

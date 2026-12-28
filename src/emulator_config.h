@@ -169,6 +169,15 @@ struct EmulatorConfig {
     bool modemSpeaker = true;
     bool modemToneDial = true;
 
+    // [fileexchange] (Mac OS 7.5.5 PC Exchange control panel)
+    bool pcExchangeEnabled = true;
+    bool autoMapTxt = true;
+    bool autoMapHtml = true;
+
+    // [appletalk] (Mac OS 7.5.5 AppleTalk control panel; shares appleTalkActive)
+    std::string appleTalkZone = "ClassicNet"; // "ClassicNet" | "Engineering" | "LocalTalk"
+    std::string appleTalkPort = "Ethernet";   // "Ethernet" | "Printer Port" | "Modem Port"
+
     // [sharing] (Mac OS 7.5.5 Sharing Setup control panel)
     std::string owner_name = "Macintosh User";
     std::string macintosh_name = "Macintosh";

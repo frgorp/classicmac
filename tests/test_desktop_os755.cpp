@@ -6722,5 +6722,182 @@ TEST_F(DesktopOS755Fixture, BlocksPPCLauncherIntegration) {
     desktop.render();
 }
 
+TEST_F(DesktopOS755Fixture, PCExchangeControlPanelMappingsAndPersistence) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // 1. Open PC Exchange from Control Panels -> General -> PC Exchange...
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    desktop.onMouseDown(cp->rect.left + 260, cp->rect.top + 32, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 260, cp->rect.top + 32);
+    const DeskWindow* pc = findTopWin(desktop);
+    ASSERT_NE(pc, nullptr);
+    ASSERT_EQ(pc->kind, DeskWinKind::PCExchangeCP);
+    EXPECT_TRUE(desktop.pcExchangeEnabled());
+    ASSERT_EQ(desktop.pcExchangeMappings().size(), 6u);
+
+    // 2. Verify live extension resolution (.TXT -> ttxt/TEXT, .HTML -> MW75/TEXT)
+    uint32_t cr = 0, ty = 0;
+    EXPECT_TRUE(desktop.resolvePCExchangeMapping("README.txt", cr, ty));
+    EXPECT_EQ(fourCCToString(cr), "ttxt");
+    EXPECT_EQ(fourCCToString(ty), "TEXT");
+    EXPECT_TRUE(desktop.resolvePCExchangeMapping("index.html", cr, ty));
+    EXPECT_EQ(fourCCToString(cr), "MW75");
+    EXPECT_EQ(fourCCToString(ty), "TEXT");
+
+    // 3. Add preset (.BMP), remove it, toggle global off -> resolution returns false
+    desktop.onMouseDown(pc->rect.left + 60, pc->rect.bottom - 22, false, false, false);
+    desktop.onMouseUp(pc->rect.left + 60, pc->rect.bottom - 22);
+    ASSERT_EQ(desktop.pcExchangeMappings().size(), 7u);
+    EXPECT_TRUE(desktop.resolvePCExchangeMapping("photo.bmp", cr, ty));
+    EXPECT_EQ(fourCCToString(cr), "MPNT");
+
+    desktop.onMouseDown(pc->rect.left + 170, pc->rect.bottom - 22, false, false, false);
+    desktop.onMouseUp(pc->rect.left + 170, pc->rect.bottom - 22);
+    EXPECT_EQ(desktop.pcExchangeMappings().size(), 6u);
+
+    desktop.onMouseDown(pc->rect.left + 40, pc->rect.top + 54, false, false, false);
+    desktop.onMouseUp(pc->rect.left + 40, pc->rect.top + 54);
+    EXPECT_FALSE(desktop.pcExchangeEnabled());
+    EXPECT_FALSE(desktop.resolvePCExchangeMapping("README.txt", cr, ty));
+    desktop.render();
+
+    // 4. [fileexchange] EmulatorConfig INI roundtrip
+    EmulatorConfig cfg;
+    cfg.pcExchangeEnabled = false;
+    cfg.autoMapTxt = true;
+    cfg.autoMapHtml = false;
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[fileexchange]"), std::string::npos);
+    EXPECT_NE(ini.find("enabled = false"), std::string::npos);
+    EXPECT_NE(ini.find("auto_map_html = false"), std::string::npos);
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_FALSE(loaded.pcExchangeEnabled);
+    EXPECT_TRUE(loaded.autoMapTxt);
+    EXPECT_FALSE(loaded.autoMapHtml);
+}
+
+TEST_F(DesktopOS755Fixture, AppleTalkControlPanelZonePortAndLiveSync) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // 1. Open AppleTalk CP from Control Panels -> General -> AppleTalk...
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    desktop.onMouseDown(cp->rect.left + 380, cp->rect.top + 32, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 380, cp->rect.top + 32);
+    const DeskWindow* at = findTopWin(desktop);
+    ASSERT_NE(at, nullptr);
+    ASSERT_EQ(at->kind, DeskWinKind::AppleTalkCP);
+    EXPECT_TRUE(desktop.appleTalkActive());
+    EXPECT_EQ(desktop.appleTalkZone(), "ClassicNet");
+    EXPECT_EQ(desktop.appleTalkPort(), "Ethernet");
+
+    // 2. Switch port -> Printer Port, zone -> Engineering, verify System Profiler sync
+    desktop.onMouseDown(at->rect.left + 160, at->rect.top + 118, false, false, false);
+    desktop.onMouseUp(at->rect.left + 160, at->rect.top + 118);
+    EXPECT_EQ(desktop.appleTalkPort(), "Printer Port");
+
+    desktop.onMouseDown(at->rect.left + 160, at->rect.top + 172, false, false, false);
+    desktop.onMouseUp(at->rect.left + 160, at->rect.top + 172);
+    EXPECT_EQ(desktop.appleTalkZone(), "Engineering");
+
+    std::string rep = desktop.buildSystemProfilerReport();
+    EXPECT_NE(rep.find("Active (Engineering via Printer Port)"), std::string::npos);
+
+    // Toggle Inactive -> synced with Extensions Manager / Profiler
+    desktop.onMouseDown(at->rect.left + 200, at->rect.top + 62, false, false, false);
+    desktop.onMouseUp(at->rect.left + 200, at->rect.top + 62);
+    EXPECT_FALSE(desktop.appleTalkActive());
+    EXPECT_NE(desktop.buildSystemProfilerReport().find("AppleTalk: Inactive"), std::string::npos);
+    desktop.render();
+
+    // 3. [appletalk] EmulatorConfig INI roundtrip
+    EmulatorConfig cfg;
+    cfg.appleTalkActive = true;
+    cfg.appleTalkZone = "Engineering";
+    cfg.appleTalkPort = "Printer Port";
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[appletalk]"), std::string::npos);
+    EXPECT_NE(ini.find("zone = Engineering"), std::string::npos);
+    EXPECT_NE(ini.find("port = Printer Port"), std::string::npos);
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_TRUE(loaded.appleTalkActive);
+    EXPECT_EQ(loaded.appleTalkZone, "Engineering");
+    EXPECT_EQ(loaded.appleTalkPort, "Printer Port");
+}
+
+TEST_F(DesktopOS755Fixture, MemoryControlPanelLiveRamDiskMountAndFolder) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // 1. Open Control Panels -> Memory tab (tab 2: lx=256, ly=12)
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    desktop.onMouseDown(cp->rect.left + 256, cp->rect.top + 12, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 256, cp->rect.top + 12);
+    EXPECT_FALSE(desktop.ramDiskEnabled());
+    EXPECT_EQ(desktop.findRamDiskVolumeIndex(), -1);
+
+    // 2. Click "Enable RAM Disk" checkbox -> mounts live RAM Disk icon & volume
+    desktop.onMouseDown(cp->rect.left + 40, cp->rect.top + 230, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 40, cp->rect.top + 230);
+    EXPECT_TRUE(desktop.ramDiskEnabled());
+    int rdIdx = desktop.findRamDiskVolumeIndex();
+    ASSERT_GE(rdIdx, 0);
+
+    bool foundIcon = false;
+    for (const auto& ic : desktop.desktopIcons()) {
+        if (ic.label == "RAM Disk" && ic.iconKind == 2) foundIcon = true;
+    }
+    EXPECT_TRUE(foundIcon);
+
+    // 3. Click "Open RAM Disk" -> opens FinderVolume window & creates New Folder (Cmd+N)
+    desktop.onMouseDown(cp->rect.left + 80, cp->rect.top + 275, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 80, cp->rect.top + 275);
+    const DeskWindow* rw = findTopWin(desktop);
+    ASSERT_NE(rw, nullptr);
+    ASSERT_EQ(rw->kind, DeskWinKind::FinderVolume);
+    EXPECT_EQ(rw->title, "RAM Disk");
+    size_t filesBefore = desktop.mountedVolumes()[static_cast<size_t>(rdIdx)].files.size();
+    desktop.onKeyDown('n', 0x2D, false, true); // Cmd+N New Folder
+    EXPECT_EQ(desktop.mountedVolumes()[static_cast<size_t>(rdIdx)].files.size(), filesBefore + 1u);
+    desktop.render();
+
+    // 4. Disable RAM Disk -> cleanly unmounts volume & closes its Finder window
+    desktop.setRamDiskEnabled(false);
+    EXPECT_FALSE(desktop.ramDiskEnabled());
+    EXPECT_EQ(desktop.findRamDiskVolumeIndex(), -1);
+}
+
+TEST_F(DesktopOS755Fixture, AsteroidsPPCLauncherIntegration) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    bool asteroidsOnHD = false;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "Space Rocks (PPC)") asteroidsOnHD = true;
+    }
+    EXPECT_TRUE(asteroidsOnHD);
+
+    desktop.launchBuiltin68kApp("asteroids-ppc");
+    EXPECT_EQ(desktop.lastBuiltinPPCRequest(), "asteroids-ppc");
+    if (desktop.isRunningPPCApp()) desktop.ppcToolbox().stopApplication();
+    desktop.render();
+}
+
 } // namespace
 } // namespace mac

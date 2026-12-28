@@ -264,6 +264,16 @@ bool EmulatorConfig::parseString(const std::string& content) {
             } else if (key == "speaker") modemSpeaker = parseBool(val, modemSpeaker);
             else if (key == "tone_dial") modemToneDial = parseBool(val, modemToneDial);
         }
+        if (section == "fileexchange") {
+            if (key == "enabled") pcExchangeEnabled = parseBool(val, pcExchangeEnabled);
+            else if (key == "auto_map_txt") autoMapTxt = parseBool(val, autoMapTxt);
+            else if (key == "auto_map_html") autoMapHtml = parseBool(val, autoMapHtml);
+        }
+        if (section == "appletalk") {
+            if (key == "active" || key == "appletalk_active") appleTalkActive = parseBool(val, appleTalkActive);
+            else if (key == "zone" && !val.empty()) appleTalkZone = val;
+            else if (key == "port" && !val.empty()) appleTalkPort = val;
+        }
         if (section == "screensaver") {
             if (key == "screensaver_mode" || key == "mode") {
                 if (val == "paper_planes" || val == "starfield" || val == "bouncing_macs") screensaver_mode = val;
@@ -444,6 +454,14 @@ std::string EmulatorConfig::serialize() const {
         << "baud = " << modemBaud << "\n"
         << "speaker = " << (modemSpeaker ? "true" : "false") << "\n"
         << "tone_dial = " << (modemToneDial ? "true" : "false") << "\n"
+        << "\n[fileexchange]\n"
+        << "enabled = " << (pcExchangeEnabled ? "true" : "false") << "\n"
+        << "auto_map_txt = " << (autoMapTxt ? "true" : "false") << "\n"
+        << "auto_map_html = " << (autoMapHtml ? "true" : "false") << "\n"
+        << "\n[appletalk]\n"
+        << "active = " << (appleTalkActive ? "true" : "false") << "\n"
+        << "zone = " << appleTalkZone << "\n"
+        << "port = " << appleTalkPort << "\n"
         << "\n[bookmarks]\n";
     for (size_t i = 0; i < bookmarks.size(); ++i) {
         oss << "bookmark_" << i << " = " << bookmarks[i].first << "|" << bookmarks[i].second << "\n";

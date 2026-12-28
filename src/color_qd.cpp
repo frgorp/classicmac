@@ -2976,13 +2976,25 @@ general_path:
                                     static_cast<uint8_t>((dpix >> 8) & 0xFF),
                                     static_cast<uint8_t>(dpix & 0xFF)});
                 }
-                if (dst.pixelSize == 1) return dpix ? MacRGB16{0, 0, 0} : MacRGB16{0xFFFF, 0xFFFF, 0xFFFF};
+                if (dst.pixelSize == 1) {
+                    if (dst.baseAddr == mem_.screenBase() && !mem_.indexedColorMode() && qd_.colorMode()) {
+                        const uint8_t* cfb = qd_.colorFramebuffer();
+                        if (cfb && gx >= 0 && gy >= 0 && gx < qd_.screenWidth() && gy < qd_.screenHeight()) {
+                            size_t idx = (static_cast<size_t>(gy) * static_cast<size_t>(qd_.screenWidth()) +
+                                          static_cast<size_t>(gx)) * 3u;
+                            return toRGB16({cfb[idx], cfb[idx + 1u], cfb[idx + 2u]});
+                        }
+                    }
+                    return dpix ? MacRGB16{0, 0, 0} : MacRGB16{0xFFFF, 0xFFFF, 0xFFFF};
+                }
                 if (static_cast<int>(dpix) < dstClutCount) return dstClut[dpix];
                 return MacRGB16{0, 0, 0};
             };
 
-            // Apply Classic Mac transfer modes on direct/multi-depth RGB pixels (when dst != 1-bit)
-            if (dst.pixelSize > 1) {
+            // Apply Classic Mac transfer modes on direct/multi-depth RGB pixels (including non-indexed 24-bit RGB)
+            const bool dstDirectRGB24 = (dst.pixelSize == 1 && dst.baseAddr == mem_.screenBase() &&
+                                         !mem_.indexedColorMode() && qd_.colorMode());
+            if (dst.pixelSize > 1 || dstDirectRGB24) {
                 int effMode = baseMode;
                 if (effMode >= notSrcCopy && effMode <= notSrcBic) {
                     invertColor(sc);
@@ -3059,7 +3071,10 @@ general_path:
                 writePixelToRow(mem_, dRowHost, dRowAddr, gx, 1, outBit ? 1u : 0u);
                 if (dst.baseAddr == mem_.screenBase() && !mem_.indexedColorMode() && qd_.colorMode()) {
                     RGBColor rgb = toRGB8(sc);
-                    if (baseMode == srcCopy || baseMode == transparent) {
+                    if (baseMode == srcCopy || baseMode == transparent ||
+                        baseMode == blend || baseMode == addPin || baseMode == addOver ||
+                        baseMode == subPin || baseMode == adMax || baseMode == subOver ||
+                        baseMode == adMin) {
                         qd_.setPixelRGBGlobal(gx, gy, rgb);
                     } else if (baseMode == srcOr && (rgb.r != 255 || rgb.g != 255 || rgb.b != 255)) {
                         qd_.setPixelRGBGlobal(gx, gy, rgb);

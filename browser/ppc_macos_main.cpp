@@ -523,6 +523,7 @@ int main() {
     int loadAnimPhase = 0;
     float zoomLevel = prefs.zoomLevel;
     int zoomStatusFlash = 0;
+    int historyStatusFlash = 0;
 
     std::vector<BrowserTab> tabs;
     tabs.push_back({web.currentUrl(), web.pageTitle().empty() ? "Home" : web.pageTitle(), 0, zoomLevel, {}});
@@ -554,6 +555,8 @@ int main() {
             }
         }
         visitedHistory.clear();
+        web.clearHistory();
+        historyStatusFlash = 3;
     };
     recordHistory();
 
@@ -1111,13 +1114,16 @@ int main() {
         if (web.prefersDarkMode()) readerTag += " | Dark";
         if (!web.loadImages()) readerTag += " | No Images";
         std::string tabTag = "[" + std::to_string(activeTab + 1) + "/" + std::to_string(tabs.size()) + "] ";
-        std::string st = (zoomStatusFlash > 0)
-            ? (tabTag + "Zoom: " + std::to_string(zoomPct) + "% | " + web.statusText() + " | " + uaShortTag + readerTag + " | " + web.buildInfo().modeShortLabel())
-            : (!web.hoveredTitle().empty()
-                ? (tabTag + "Tip: " + web.hoveredTitle())
-                : (!web.hoveredUrl().empty()
-                    ? (tabTag + "Link: " + web.hoveredUrl())
-                    : (tabTag + web.statusText() + " | " + uaShortTag + zoomTag + readerTag + " | " + web.buildInfo().modeShortLabel())));
+        std::string st = (historyStatusFlash > 0)
+            ? (tabTag + "History cleared | " + web.statusText() + " | " + uaShortTag + zoomTag + readerTag + " | " + web.buildInfo().modeShortLabel())
+            : ((zoomStatusFlash > 0)
+                ? (tabTag + "Zoom: " + std::to_string(zoomPct) + "% | " + web.statusText() + " | " + uaShortTag + readerTag + " | " + web.buildInfo().modeShortLabel())
+                : (!web.hoveredTitle().empty()
+                    ? (tabTag + "Tip: " + web.hoveredTitle())
+                    : (!web.hoveredUrl().empty()
+                        ? (tabTag + "Link: " + web.hoveredUrl())
+                        : (tabTag + web.statusText() + " | " + uaShortTag + zoomTag + readerTag + " | " + web.buildInfo().modeShortLabel()))));
+        if (historyStatusFlash > 0) --historyStatusFlash;
         if (zoomStatusFlash > 0) --zoomStatusFlash;
         Str255 stP;
         copyStrToPStr(st, stP);

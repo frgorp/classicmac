@@ -602,6 +602,7 @@ private:
     uint32_t nextComponentId_     = 0x00800100u;
     uint32_t nextComponentInstId_ = 0x00810001u;
     uint32_t componentModSeed_    = 1u;
+    uint32_t theZone_             = HEAP_BASE;
     bool     fractEnable_         = false;
     uint32_t widthTabHandle_      = 0u;
     void initBuiltinComponents();
@@ -911,5 +912,11 @@ bool buildBreakoutPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsr
 // 7 vibrant 3D beveled pieces (I,O,T,S,Z,J,L), ghost landing preview, NEXT & HOLD (C) panels,
 // line-clear glow animation, smart Auto-Play AI (A, ON by default), P Pause, R Reset, live HUD.
 bool buildBlocksPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
+
+// Built-in genuine 32-bit Big-Endian PowerPC Space Rocks Vector Arcade (PPC):
+// IEEE-754 FPU (MathLib::sin/cos, fmadd, fsqrt) glowing vector-phosphor space shooter in a
+// 288x192 32-bit GWorld scaled 2x via CopyBits: rotating cyan ship + exhaust flame, 3 sizes
+// of splitting jagged asteroids, plasma bolts, phosphor trail fade, neon sparks, Auto-Pilot (A).
+bool buildAsteroidsPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 
 } // namespace mac

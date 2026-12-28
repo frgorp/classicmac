@@ -77,7 +77,16 @@ enum class DeskWinKind {
     MoviePlayer,       // Mac OS 7.5.5 QuickTime 2.5 MoviePlayer (3 clean-room animated clips)
     ModemCP,           // Mac OS 7.5.5 Modem control panel (port, speed, tone/pulse, AT dial test)
     TextCP,            // Mac OS 7.5.5 Text control panel (behavior, smart quotes, tab width)
-    ShowClipboard      // Finder Edit -> Show Clipboard live scrap viewer
+    ShowClipboard,     // Finder Edit -> Show Clipboard live scrap viewer
+    PCExchangeCP,      // Mac OS 7.5.5 PC Exchange control panel (extension -> Creator/Type)
+    AppleTalkCP        // Mac OS 7.5.5 AppleTalk control panel (Active/Zone/Port/Network ID)
+};
+
+struct PCExchangeMapping {
+    std::string ext;      // e.g. ".TXT"
+    std::string creator;  // 4CC e.g. "ttxt"
+    std::string type;     // 4CC e.g. "TEXT"
+    bool enabled = true;
 };
 
 struct PrintJobInfo {
@@ -459,7 +468,7 @@ public:
     std::string chooserDriverName() const;
     std::string chooserSelectedDevice() const;
     bool appleTalkActive() const { return appleTalkActive_; }
-    void setAppleTalkActive(bool active) { appleTalkActive_ = active; }
+    void setAppleTalkActive(bool on);
     const std::string& chooserUserName() const { return chooserUserName_; }
     void setChooserUserName(const std::string& name) { chooserUserName_ = name; chooserUserCursor_ = chooserUserName_.size(); }
 
@@ -990,6 +999,30 @@ public:
     // Finder Edit -> Show Clipboard live window
     void openShowClipboard();
 
+    // Mac OS 7.5.5 PC Exchange Control Panel
+    void openPCExchangePanel();
+    bool pcExchangeEnabled() const { return pcExchangeEnabled_; }
+    void setPCExchangeEnabled(bool on) { pcExchangeEnabled_ = on; dirty_ = true; }
+    const std::vector<PCExchangeMapping>& pcExchangeMappings() const { return pcMappings_; }
+    bool resolvePCExchangeMapping(const std::string& filename, uint32_t& outCreator, uint32_t& outType) const;
+    void addPCExchangePreset();
+    void removePCExchangeSelected();
+
+    // Mac OS 7.5.5 AppleTalk Control Panel (live-synced with Control Strip, Chooser & Profiler)
+    void openAppleTalkPanel();
+    const std::string& appleTalkZone() const { return appleTalkZone_; }
+    void setAppleTalkZone(const std::string& zone) { appleTalkZone_ = zone; dirty_ = true; }
+    const std::string& appleTalkPort() const { return appleTalkPort_; }
+    void setAppleTalkPort(const std::string& port) { appleTalkPort_ = port; dirty_ = true; }
+    static constexpr int appleTalkNetworkId() { return 42; }
+    static constexpr int appleTalkNodeId() { return 128; }
+
+    // Live mountable RAM Disk (Control Panels -> Memory)
+    bool ramDiskEnabled() const { return ramDiskEnabled_; }
+    void setRamDiskEnabled(bool on);
+    int findRamDiskVolumeIndex() const;
+    void openRamDisk();
+
     // Mac OS 7.5.5 Color Control Panel (Highlight & Window tint + WindowShade sound toggle)
     void openColorPanel();
     const std::string& highlightColorName() const { return highlightColorName_; }
@@ -1457,6 +1490,19 @@ private:
     std::string textBehavior_ = "U.S.";
     bool smartQuotes_ = false;
     int tabWidthSpaces_ = 4;
+
+    // PC Exchange control panel state
+    bool pcExchangeEnabled_ = true;
+    std::vector<PCExchangeMapping> pcMappings_;
+    int pcSelectedIdx_ = 0;
+    int pcNextPresetIdx_ = 0;
+
+    // AppleTalk control panel extra state
+    std::string appleTalkZone_ = "ClassicNet";
+    std::string appleTalkPort_ = "Ethernet";
+
+    // RAM Disk state
+    bool ramDiskEnabled_ = false;
     bool webHistoryOpen_ = false;
     int webHistoryHover_ = -1;
     std::string lastPPCRequest_;
@@ -1765,6 +1811,10 @@ private:
     void renderTextPanel(const DeskWindow& w);
     void handleTextPanelClick(const DeskWindow& w, int lx, int ly);
     void renderShowClipboard(const DeskWindow& w);
+    void renderPCExchangePanel(const DeskWindow& w);
+    void handlePCExchangePanelClick(const DeskWindow& w, int lx, int ly);
+    void renderAppleTalkPanel(const DeskWindow& w);
+    void handleAppleTalkPanelClick(const DeskWindow& w, int lx, int ly);
     void renderCloseViewLens();
     bool printableSourceForTopWindow(std::string& docName, std::string& source, int& pages) const;
     void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);

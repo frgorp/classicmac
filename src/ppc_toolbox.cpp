@@ -229,6 +229,10 @@ void PPCToolbox::reset() {
     nextComponentId_ = 0x00800100u;
     nextComponentInstId_ = 0x00810001u;
     componentModSeed_ = 1u;
+    theZone_ = HEAP_BASE;
+    mem_.write32(lm::TheZone, HEAP_BASE);
+    mem_.write32(lm::ApplZone, HEAP_BASE);
+    mem_.write32(lm::SysZone, HEAP_BASE);
     fractEnable_ = false;
     widthTabHandle_ = 0u;
     initBuiltinComponents();
@@ -539,6 +543,9 @@ bool PPCToolbox::launchDemo(const std::string& name, std::string& errorMsg) {
     } else if (name == "blocks-ppc" || name == "blocks") {
         built = buildBlocksPPCApp(dataFork, rsrc);
         appLabel = "Falling Blocks Arcade (PPC)";
+    } else if (name == "asteroids-ppc" || name == "asteroids") {
+        built = buildAsteroidsPPCApp(dataFork, rsrc);
+        appLabel = "Space Rocks Vector Arcade (PPC)";
     } else {
         errorMsg = "Unknown PowerPC demo: " + name;
         return false;
@@ -3649,6 +3656,12 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("MaxBlock",        [](PPCToolbox& tb) { tb.retU32(tb.mem_.maxBlock()); });
     reg("CompactMem",      [](PPCToolbox& tb) { tb.retU32(tb.mem_.compactMem(tb.argU32(0))); });
     reg("PurgeMem",        [](PPCToolbox& tb) { tb.retU32(tb.mem_.purgeMem(tb.argU32(0))); });
+    reg("MaxMem",          [](PPCToolbox& tb) {
+        tb.mem_.compactMem(0x00FFFFFFu);
+        if (tb.argU32(0)) tb.mem_.write32(tb.argU32(0), 0u);
+        tb.retU32(tb.mem_.freeMem());
+    });
+    reg("StackSpace",      [](PPCToolbox& tb) { tb.retU32(131072u); });
     reg("MaxApplZone",     [](PPCToolbox&) {});
     reg("MoreMasters",     [](PPCToolbox&) {});
     reg("MemError",        [](PPCToolbox& tb) { tb.retI16(tb.mem_.lastMemErr()); });
@@ -4622,6 +4635,7 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         if (tb.cqd_.isRecordingPicture()) tb.cqd_.picRecordRGBBackColor(tb.cqd_.getRGBBackColor(tb.currentPort_));
     });
     reg("OpColor",      [](PPCToolbox& tb) { tb.cqd_.setOpColor(tb.currentPort_, readMacRGB(tb.mem_, tb.argU32(0))); });
+    reg("HiliteColor",  [](PPCToolbox& tb) { tb.cqd_.setHiliteColor(tb.currentPort_, readMacRGB(tb.mem_, tb.argU32(0))); });
     reg("SetCPixel", [](PPCToolbox& tb) {
         MacRGB16 rgb = readMacRGB(tb.mem_, tb.argU32(2));
         uint8_t idx = static_cast<uint8_t>(tb.cqd_.color2Index(rgb));
@@ -5532,9 +5546,13 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("CloseDeskAcc",  [](PPCToolbox&) {});
     reg("LockMemory",    [](PPCToolbox& tb) { tb.retI16(0); });
     reg("UnlockMemory",  [](PPCToolbox& tb) { tb.retI16(0); });
-    reg("GetZone",       [](PPCToolbox& tb) { tb.retU32(HEAP_BASE); });
-    reg("SetZone",       [](PPCToolbox&) {});
-    reg("SystemZone",    [](PPCToolbox& tb) { tb.retU32(HEAP_BASE); });
+    reg("GetZone",         [](PPCToolbox& tb) { tb.retU32(tb.theZone_); });
+    reg("SetZone",         [](PPCToolbox& tb) {
+        tb.theZone_ = tb.argU32(0) ? tb.argU32(0) : HEAP_BASE;
+        tb.mem_.write32(lm::TheZone, tb.theZone_);
+    });
+    reg("SystemZone",      [](PPCToolbox& tb) { tb.retU32(HEAP_BASE); });
+    reg("ApplicationZone", [](PPCToolbox& tb) { tb.retU32(HEAP_BASE); });
     reg("StripAddress",    [](PPCToolbox& tb) { tb.retU32(tb.argU32(0) & 0x00FFFFFFu); });
     reg("Translate24To32", [](PPCToolbox& tb) { tb.retU32(tb.argU32(0) & 0x00FFFFFFu); });
     reg("GetToolTrapAddress", [](PPCToolbox& tb) {
@@ -7701,7 +7719,18 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.retBool(got);
     });
     reg("EventAvail", [](PPCToolbox& tb) { tb.retBool(tb.nextEventInternal(tb.argU16(0), tb.argU32(1), false)); });
-    reg("FlushEvents", [](PPCToolbox& tb) { tb.events_.clear(); });
+    reg("OSEventAvail", [](PPCToolbox& tb) { tb.retBool(tb.nextEventInternal(tb.argU16(0), tb.argU32(1), false)); });
+    reg("GetOSEvent",   [](PPCToolbox& tb) { tb.retBool(tb.nextEventInternal(tb.argU16(0), tb.argU32(1), true)); });
+    reg("FlushEvents", [](PPCToolbox& tb) {
+        uint16_t whichMask = tb.argU16(0);
+        uint16_t stopMask  = tb.argU16(1);
+        for (auto it = tb.events_.begin(); it != tb.events_.end(); ) {
+            uint16_t bit = (it->what == 23u) ? 0x0400u : static_cast<uint16_t>(1u << (it->what & 15u));
+            if (stopMask & bit) break;
+            if (whichMask & bit) it = tb.events_.erase(it);
+            else ++it;
+        }
+    });
     reg("PostEvent", [](PPCToolbox& tb) {
         PPCEvent e; e.what = tb.argU16(0); e.message = tb.argU32(1); e.when = tb.ticks_; e.where = tb.mousePos_;
         tb.events_.push_back(e);
@@ -26076,6 +26105,891 @@ bool buildBlocksPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
 
     if (!a.resolve()) return false;
     return packageSimplePPCApp("Falling Blocks Arcade (PPC)", a.code, data, imps, outDataFork, outRsrc);
+}
+
+// =============================================================================
+// Built-in PowerPC Space Rocks Vector Arcade (PPC)
+// IEEE-754 FPU (MathLib::sin/cos, fmadd, fsqrt) vector-phosphor space shooter
+// in a 288x192 32-bit GWorld scaled 2x via CopyBits: rotating cyan ship + orange
+// exhaust flame, 3 sizes of jagged spinning splitting asteroids, plasma laser
+// bolts, 50% phosphor trail fade, exploding neon sparks, Smart Auto-Pilot (A).
+// =============================================================================
+bool buildAsteroidsPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc) {
+    const std::vector<std::pair<const char*, uint8_t>> imps = {
+        {"InitGraf",        kPEFTVectorSymbol}, // 0
+        {"InitFonts",       kPEFTVectorSymbol}, // 1
+        {"InitWindows",     kPEFTVectorSymbol}, // 2
+        {"InitMenus",       kPEFTVectorSymbol}, // 3
+        {"TEInit",          kPEFTVectorSymbol}, // 4
+        {"NewMenu",         kPEFTVectorSymbol}, // 5
+        {"AppendMenu",      kPEFTVectorSymbol}, // 6
+        {"InsertMenu",      kPEFTVectorSymbol}, // 7
+        {"DrawMenuBar",     kPEFTVectorSymbol}, // 8
+        {"MenuSelect",      kPEFTVectorSymbol}, // 9
+        {"MenuKey",         kPEFTVectorSymbol}, // 10
+        {"HiliteMenu",      kPEFTVectorSymbol}, // 11
+        {"NewCWindow",      kPEFTVectorSymbol}, // 12
+        {"SetPort",         kPEFTVectorSymbol}, // 13
+        {"SetRect",         kPEFTVectorSymbol}, // 14
+        {"EraseRect",       kPEFTVectorSymbol}, // 15
+        {"PaintRect",       kPEFTVectorSymbol}, // 16
+        {"FrameRect",       kPEFTVectorSymbol}, // 17
+        {"MoveTo",          kPEFTVectorSymbol}, // 18
+        {"LineTo",          kPEFTVectorSymbol}, // 19
+        {"RGBForeColor",    kPEFTVectorSymbol}, // 20
+        {"TextFont",        kPEFTVectorSymbol}, // 21
+        {"TextSize",        kPEFTVectorSymbol}, // 22
+        {"DrawString",      kPEFTVectorSymbol}, // 23
+        {"WaitNextEvent",   kPEFTVectorSymbol}, // 24
+        {"BeginUpdate",     kPEFTVectorSymbol}, // 25
+        {"EndUpdate",       kPEFTVectorSymbol}, // 26
+        {"FindWindow",      kPEFTVectorSymbol}, // 27
+        {"GlobalToLocal",   kPEFTVectorSymbol}, // 28
+        {"DragWindow",      kPEFTVectorSymbol}, // 29
+        {"TrackGoAway",     kPEFTVectorSymbol}, // 30
+        {"ExitToShell",     kPEFTVectorSymbol}, // 31
+        {"NewGWorld",       kPEFTVectorSymbol}, // 32
+        {"GetGWorldPixMap", kPEFTVectorSymbol}, // 33
+        {"GetPixBaseAddr",  kPEFTVectorSymbol}, // 34
+        {"CopyBits",        kPEFTVectorSymbol}, // 35
+        {"Microseconds",    kPEFTVectorSymbol}, // 36
+        {"sprintf",         kPEFTVectorSymbol}, // 37
+        {"strlen",          kPEFTVectorSymbol}, // 38
+        {"SysBeep",         kPEFTVectorSymbol}, // 39
+        {"sin",             kPEFTVectorSymbol}, // 40
+        {"cos",             kPEFTVectorSymbol}, // 41
+        {"qd",              kPEFDataSymbol},    // 42
+    };
+    auto impOff = [](int idx) -> int16_t { return static_cast<int16_t>(8 + idx * 4); };
+
+    constexpr int16_t kW     = 288;
+    constexpr int16_t kH     = 192;
+    constexpr int16_t kWinW  = 592;
+    constexpr int16_t kWinH  = 436;
+    constexpr int16_t kCanX  = 8;
+    constexpr int16_t kCanY  = 34;
+    constexpr int16_t kCanW  = 576;
+    constexpr int16_t kCanH  = 384;
+    constexpr int16_t kRockN = 16;
+    constexpr int16_t kBoltN = 8;
+    constexpr int16_t kSpkN  = 48;
+
+    // ---- RTOC Data Layout ----
+    constexpr int16_t kBiasPos      = 4352; // beyond 43-import table (8..180)
+    constexpr int16_t kInsnPerFrame = 184;
+    constexpr int16_t kLastMips     = 192;
+    constexpr int16_t kUs0          = 200;
+    constexpr int16_t kUs1          = 208;
+    constexpr int16_t kTmpDbl       = 216;
+    constexpr int16_t kShipX        = 224;
+    constexpr int16_t kShipY        = 232;
+    constexpr int16_t kShipVX       = 240;
+    constexpr int16_t kShipVY       = 248;
+    constexpr int16_t kShipAng      = 256;
+    constexpr int16_t kZero         = 264;
+    constexpr int16_t kWF           = 272; // 288.0
+    constexpr int16_t kHF           = 280; // 192.0
+    constexpr int16_t kDrag         = 288; // 0.985
+    constexpr int16_t kThrust       = 296; // 0.14
+    constexpr int16_t kTurnStep     = 304; // 0.11
+    constexpr int16_t kAiTurn       = 312; // 0.085
+    constexpr int16_t kBoltSpd      = 320; // 4.8
+    constexpr int16_t kTwoPiOver8   = 328; // 0.7853981634
+    constexpr int16_t kRad3         = 336; // 18.0
+    constexpr int16_t kRad2         = 344; // 11.0
+    constexpr int16_t kRad1         = 352; // 6.0
+    constexpr int16_t kSpkDrag      = 360; // 0.96
+    constexpr int16_t kShipRad      = 368; // 9.0
+    constexpr int16_t kShipBackAng  = 376; // 2.45 rad
+    constexpr int16_t kFlameLen     = 384; // 14.0
+    constexpr int16_t kBigDist2     = 392; // 1e12
+    constexpr int16_t kSafeDist2    = 400; // 42*42
+    constexpr int16_t kAiAimEps     = 408; // 0.35
+    constexpr int16_t kOne          = 416;
+    constexpr int16_t kJitterScale  = 424; // 0.06
+
+    constexpr int16_t kAutoPilot    = 432;
+    constexpr int16_t kPaused       = 436;
+    constexpr int16_t kScore        = 440;
+    constexpr int16_t kWave         = 444;
+    constexpr int16_t kShips        = 448;
+    constexpr int16_t kFrameCnt     = 452;
+    constexpr int16_t kFireCool     = 456;
+    constexpr int16_t kSfxCool      = 460;
+    constexpr int16_t kThrusting    = 464;
+    constexpr int16_t kRng          = 468;
+    constexpr int16_t kSpkHead      = 472;
+    constexpr int16_t kBoltHead     = 476;
+    constexpr int16_t kRockAlive    = 480;
+    constexpr int16_t kWinPtr       = 484;
+    constexpr int16_t kGwPtr        = 488;
+    constexpr int16_t kGwRowBytes   = 492;
+    constexpr int16_t kGwBase       = 496;
+    constexpr int16_t kOutWin       = 500;
+    constexpr int16_t kEvt          = 504; // 16B
+    constexpr int16_t kRect         = 520; // 8B
+    constexpr int16_t kSrcRect      = 528; // 8B
+    constexpr int16_t kRGB          = 536; // 6B
+    constexpr int16_t kMousePt      = 544; // 4B
+    constexpr int16_t kCStr         = 552; // 80B
+    constexpr int16_t kPStr         = 632; // 84B
+
+    constexpr int16_t kStrTitle     = 720;
+    constexpr int16_t kStrApple     = 760;
+    constexpr int16_t kStrAppleIt   = 768;
+    constexpr int16_t kStrFile      = 808;
+    constexpr int16_t kStrFileIt    = 816;
+    constexpr int16_t kStrGame      = 832;
+    constexpr int16_t kStrGameIt    = 840; // 64B
+    constexpr int16_t kStrHudFmt    = 904; // 64B
+    constexpr int16_t kBtnStr       = 968; // 4 x 12B = 48B
+    constexpr int16_t kStrOnC       = 1016;
+    constexpr int16_t kStrOffC      = 1024;
+    constexpr int16_t kStars        = 1032; // 36 x 4B (x, y) = 144B -> 1176
+    constexpr int16_t kRockCol      = 1184; // 4 x 4B = 16B
+    // Rocks: 16 x 56B = 896B: +0=x, +8=y, +16=vx, +24=vy, +32=ang, +40=spin, +48=size(0..3), +52=seed
+    constexpr int16_t kRocks        = 1200;
+    // Bolts: 8 x 40B = 320B: +0=x, +8=y, +16=vx, +24=vy, +32=life, +36=pad
+    constexpr int16_t kBolts        = 2096;
+    // Sparks: 48 x 40B = 1920B: +0=x, +8=y, +16=vx, +24=vy, +32=rgb, +36=life
+    constexpr int16_t kSparks       = 2416;
+    constexpr int16_t kDataSize     = 4368;
+
+    std::vector<uint8_t> data(static_cast<size_t>(kDataSize), 0u);
+    auto putBE16 = [&](int16_t off, uint16_t v) {
+        data[off] = static_cast<uint8_t>(v >> 8);
+        data[off + 1] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto putBE32 = [&](int16_t off, uint32_t v) {
+        data[off]     = static_cast<uint8_t>(v >> 24);
+        data[off + 1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        data[off + 2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        data[off + 3] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto putF64 = [&](int16_t off, double d) {
+        uint64_t u = 0; std::memcpy(&u, &d, 8);
+        putBE32(off, static_cast<uint32_t>(u >> 32));
+        putBE32(static_cast<int16_t>(off + 4), static_cast<uint32_t>(u & 0xFFFFFFFFu));
+    };
+    auto putPStr = [&](int16_t off, const std::string& s) {
+        data[off] = static_cast<uint8_t>(s.size());
+        std::memcpy(data.data() + off + 1, s.data(), s.size());
+    };
+    auto putCStr = [&](int16_t off, const std::string& s) {
+        std::memcpy(data.data() + off, s.data(), s.size());
+        data[off + static_cast<int16_t>(s.size())] = 0;
+    };
+
+    putF64(kBiasPos,      4503599627370496.0);
+    putF64(kInsnPerFrame, 320000.0);
+    putF64(kWF,           288.0);
+    putF64(kHF,           192.0);
+    putF64(kDrag,         0.985);
+    putF64(kThrust,       0.14);
+    putF64(kTurnStep,     0.12);
+    putF64(kAiTurn,       0.09);
+    putF64(kBoltSpd,      4.8);
+    putF64(kTwoPiOver8,   0.7853981633974483);
+    putF64(kRad3,         18.0);
+    putF64(kRad2,         11.0);
+    putF64(kRad1,         6.0);
+    putF64(kSpkDrag,      0.95);
+    putF64(kShipRad,      9.0);
+    putF64(kShipBackAng,  2.45);
+    putF64(kFlameLen,     15.0);
+    putF64(kBigDist2,     1e12);
+    putF64(kSafeDist2,    2600.0);
+    putF64(kAiAimEps,     0.38);
+    putF64(kOne,          1.0);
+    putF64(kJitterScale,  0.075);
+
+    putBE32(kAutoPilot, 1u); // ON by default for live vector dogfights!
+    putBE32(kWave,      1u);
+    putBE32(kShips,     3u);
+    putBE32(kRng,       0x7A3D19B5u);
+
+    putPStr(kStrTitle,  "Space Rocks Vector Arcade (PPC)");
+    putPStr(kStrApple,  "\x14");
+    putPStr(kStrAppleIt,"About Space Rocks (PPC)...");
+    putPStr(kStrFile,   "File");
+    putPStr(kStrFileIt, "Quit/Q");
+    putPStr(kStrGame,   "Game");
+    putPStr(kStrGameIt, "Auto-Pilot/A;Hyperspace/H;Fire/ ;Pause/P;Reset/R");
+    putCStr(kStrHudFmt, "Score:%u Wave:%u Ships:%u Auto:%s %.0f MIPS");
+    static const char* const kBtns[4] = {"Auto", "Hyper", "Pause", "Reset"};
+    for (int i = 0; i < 4; ++i) putPStr(static_cast<int16_t>(kBtnStr + i * 12), kBtns[i]);
+    putCStr(kStrOnC, "ON"); putCStr(kStrOffC, "OFF");
+
+    // Deterministic background starfield
+    uint32_t st = 0x13579BDFu;
+    for (int i = 0; i < 36; ++i) {
+        st = st * 1664525u + 1013904223u;
+        uint16_t sx = static_cast<uint16_t>((st >> 16) % static_cast<uint32_t>(kW - 4) + 2u);
+        st = st * 1664525u + 1013904223u;
+        uint16_t sy = static_cast<uint16_t>((st >> 16) % static_cast<uint32_t>(kH - 4) + 2u);
+        putBE16(static_cast<int16_t>(kStars + i * 4), sx);
+        putBE16(static_cast<int16_t>(kStars + i * 4 + 2), sy);
+    }
+    putBE32(kRockCol + 0,  0u);
+    putBE32(kRockCol + 4,  0x00FF70B8u); // Small: neon magenta
+    putBE32(kRockCol + 8,  0x0060F0D0u); // Medium: phosphor aqua
+    putBE32(kRockCol + 12, 0x00FFD060u); // Large: glowing amber gold
+
+    PPCAsm a;
+    auto stwx  = [&](uint32_t s, uint32_t ra, uint32_t rb) { a.emit((31u << 26) | (s << 21) | (ra << 16) | (rb << 11) | (151u << 1)); };
+    auto mullw = [&](uint32_t d, uint32_t ra, uint32_t rb) { a.emit((31u << 26) | (d << 21) | (ra << 16) | (rb << 11) | (235u << 1)); };
+    auto fsqrt = [&](uint32_t d, uint32_t b) { a.emit((63u << 26) | (d << 21) | (b << 11) | (22u << 1)); };
+    auto mtlr0 = [&]() { a.emit((31u << 26) | (0u << 21) | (8u << 16) | (467u << 1)); };
+    auto i2dP  = [&](uint32_t fd, uint32_t rVal, uint32_t rScr) {
+        a.lis(rScr, 0x4330); a.stw(rScr, kTmpDbl, 2);
+        a.stw(rVal, static_cast<int16_t>(kTmpDbl + 4), 2);
+        a.lfd(fd, kTmpDbl, 2); a.lfd(0, kBiasPos, 2); a.fsub(fd, fd, 0);
+    };
+    auto d2i = [&](uint32_t rDst, uint32_t fSrc) {
+        a.fctiwz(0, fSrc); a.stfd(0, kTmpDbl, 2);
+        a.lwz(rDst, static_cast<int16_t>(kTmpDbl + 4), 2);
+    };
+    auto setRGB = [&](uint16_t r, uint16_t g, uint16_t b) {
+        a.li(0, static_cast<int16_t>(r)); a.sth(0, kRGB, 2);
+        a.li(0, static_cast<int16_t>(g)); a.sth(0, static_cast<int16_t>(kRGB + 2), 2);
+        a.li(0, static_cast<int16_t>(b)); a.sth(0, static_cast<int16_t>(kRGB + 4), 2);
+        a.addi(3, 2, kRGB); a.callTVector(impOff(20));
+    };
+    auto setRect = [&](int16_t l, int16_t t, int16_t r, int16_t b) {
+        a.addi(3, 2, kRect); a.li(4, l); a.li(5, t); a.li(6, r); a.li(7, b);
+        a.callTVector(impOff(14));
+    };
+    auto paintRect = [&](int16_t l, int16_t t, int16_t r, int16_t b) {
+        setRect(l, t, r, b); a.addi(3, 2, kRect); a.callTVector(impOff(16));
+    };
+    auto frameRect = [&](int16_t l, int16_t t, int16_t r, int16_t b) {
+        setRect(l, t, r, b); a.addi(3, 2, kRect); a.callTVector(impOff(17));
+    };
+
+    // =========================================================================
+    // main()
+    // =========================================================================
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -128, 1);
+    a.lwz(3, impOff(42), 2); a.addi(3, 3, 202);
+    a.callTVector(impOff(0)); a.callTVector(impOff(1)); a.callTVector(impOff(2));
+    a.callTVector(impOff(3)); a.callTVector(impOff(4));
+
+    auto addMenu = [&](int16_t id, int16_t titleOff, int16_t itemsOff) {
+        a.li(3, id); a.addi(4, 2, titleOff); a.callTVector(impOff(5));
+        a.mr(14, 3);
+        a.mr(3, 14); a.addi(4, 2, itemsOff); a.callTVector(impOff(6));
+        a.mr(3, 14); a.li(4, 0); a.callTVector(impOff(7));
+    };
+    addMenu(1, kStrApple, kStrAppleIt);
+    addMenu(2, kStrFile,  kStrFileIt);
+    addMenu(3, kStrGame,  kStrGameIt);
+    a.callTVector(impOff(8));
+
+    a.addi(3, 2, kSrcRect); a.li(4, 0); a.li(5, 0); a.li(6, kW); a.li(7, kH);
+    a.callTVector(impOff(14));
+    a.addi(3, 2, kGwPtr); a.li(4, 32); a.addi(5, 2, kSrcRect); a.li(6, 0); a.li(7, 0); a.li(8, 0);
+    a.callTVector(impOff(32));
+    a.lwz(3, kGwPtr, 2); a.callTVector(impOff(33)); a.mr(14, 3);
+    a.lwz(4, 0, 14); a.lhz(4, 4, 4); a.andi_(4, 4, 0x3FFF); a.stw(4, kGwRowBytes, 2);
+    a.mr(3, 14); a.callTVector(impOff(34)); a.stw(3, kGwBase, 2);
+
+    setRect(24, 34, static_cast<int16_t>(24 + kWinW), static_cast<int16_t>(34 + kWinH));
+    a.li(3, 0); a.addi(4, 2, kRect); a.addi(5, 2, kStrTitle);
+    a.li(6, 1); a.li(7, 0); a.li(8, -1); a.li(9, 1); a.li(10, 0);
+    a.callTVector(impOff(12));
+    a.stw(3, kWinPtr, 2); a.callTVector(impOff(13));
+    a.bl("reset_game");
+
+    a.label("ev_loop");
+    a.li(3, -1); a.addi(4, 2, kEvt); a.li(5, 1); a.li(6, 0);
+    a.callTVector(impOff(24));
+    a.cmpwi(3, 0); a.beq("ev_idle");
+    a.lhz(3, kEvt, 2);
+    a.cmpwi(3, 1); a.beq("ev_mousedown");
+    a.cmpwi(3, 3); a.beq("ev_keydown");
+    a.cmpwi(3, 5); a.beq("ev_keydown");
+    a.cmpwi(3, 6); a.beq("ev_update");
+    a.b("ev_loop");
+
+    a.label("ev_idle");
+    a.lwz(3, kPaused, 2); a.cmpwi(3, 0); a.bne("ev_loop");
+    a.bl("step_game");
+    a.bl("render_and_hud");
+    a.b("ev_loop");
+
+    a.label("ev_update");
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(13));
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(25));
+    a.bl("draw_ui");
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(26));
+    a.b("ev_loop");
+
+    a.label("ev_mousedown");
+    a.lwz(3, static_cast<int16_t>(kEvt + 10), 2);
+    a.addi(4, 2, kOutWin); a.callTVector(impOff(27));
+    a.cmpwi(3, 1); a.beq("md_menu");
+    a.cmpwi(3, 3); a.beq("md_content");
+    a.cmpwi(3, 4); a.beq("md_drag");
+    a.cmpwi(3, 6); a.beq("md_goaway");
+    a.b("ev_loop");
+
+    a.label("md_drag");
+    a.lwz(3, kOutWin, 2); a.lwz(4, static_cast<int16_t>(kEvt + 10), 2);
+    a.addi(5, 2, kRect); a.li(6, 0); a.stw(6, kRect, 2);
+    a.li(6, 1024); a.sth(6, static_cast<int16_t>(kRect + 4), 2); a.sth(6, static_cast<int16_t>(kRect + 6), 2);
+    a.callTVector(impOff(29));
+    a.b("ev_loop");
+
+    a.label("md_goaway");
+    a.lwz(3, kOutWin, 2); a.lwz(4, static_cast<int16_t>(kEvt + 10), 2);
+    a.callTVector(impOff(30)); a.cmpwi(3, 0); a.beq("ev_loop");
+    a.b("do_quit");
+
+    a.label("md_menu");
+    a.lwz(3, static_cast<int16_t>(kEvt + 10), 2); a.callTVector(impOff(9));
+    a.bl("handle_menu");
+    a.b("ev_loop");
+
+    a.label("handle_menu");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.mr(14, 3); a.srwi(15, 14, 16); a.andi_(16, 14, 0xFFFF);
+    a.li(3, 0); a.callTVector(impOff(11));
+    a.cmpwi(15, 2); a.bne("hm_notf");
+    a.cmpwi(16, 1); a.beq("do_quit");
+    a.label("hm_notf");
+    a.cmpwi(15, 3); a.bne("hm_done");
+    a.cmpwi(16, 1); a.beq("hm_auto");
+    a.cmpwi(16, 2); a.beq("hm_hyp");
+    a.cmpwi(16, 3); a.beq("hm_fire");
+    a.cmpwi(16, 4); a.beq("hm_pause");
+    a.cmpwi(16, 5); a.beq("hm_reset");
+    a.b("hm_done");
+    a.label("hm_auto");  a.bl("toggle_auto");  a.b("hm_done");
+    a.label("hm_hyp");   a.bl("hyperspace");   a.b("hm_done");
+    a.label("hm_fire");  a.bl("fire_bolt");    a.b("hm_done");
+    a.label("hm_pause"); a.bl("toggle_pause"); a.b("hm_done");
+    a.label("hm_reset"); a.bl("reset_game");   a.b("hm_done");
+    a.label("hm_done");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("do_quit");
+    a.callTVector(impOff(31));
+    a.b("do_quit");
+
+    static const int16_t kBL[4] = {8, 76, 144, 212};
+    static const int16_t kBR[4] = {70, 138, 206, 274};
+    a.label("md_content");
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(13));
+    a.lwz(3, static_cast<int16_t>(kEvt + 10), 2); a.stw(3, kMousePt, 2);
+    a.addi(3, 2, kMousePt); a.callTVector(impOff(28));
+    a.lhz(14, static_cast<int16_t>(kMousePt + 2), 2);
+    a.lhz(15, kMousePt, 2);
+    a.cmpwi(15, 4); a.blt("ev_loop"); a.cmpwi(15, 28); a.bgt("ev_loop");
+    for (int i = 0; i < 4; ++i) {
+        std::string nxt = "asbn" + std::to_string(i);
+        a.cmpwi(14, kBL[i]); a.blt(nxt); a.cmpwi(14, kBR[i]); a.bgt(nxt);
+        if (i == 0) a.bl("toggle_auto");
+        else if (i == 1) a.bl("hyperspace");
+        else if (i == 2) a.bl("toggle_pause");
+        else a.bl("reset_game");
+        a.b("ev_loop");
+        a.label(nxt);
+    }
+    a.b("ev_loop");
+
+    a.label("ev_keydown");
+    a.lwz(14, static_cast<int16_t>(kEvt + 2), 2); a.andi_(14, 14, 0xFF);
+    a.lhz(15, static_cast<int16_t>(kEvt + 14), 2); a.andi_(15, 15, 0x0100);
+    a.cmpwi(15, 0); a.beq("kd_plain");
+    a.mr(3, 14); a.callTVector(impOff(10)); a.bl("handle_menu"); a.b("ev_loop");
+
+    a.label("kd_plain");
+    a.cmpwi(14, 'q'); a.beq("do_quit"); a.cmpwi(14, 'Q'); a.beq("do_quit"); a.cmpwi(14, 27); a.beq("do_quit");
+    a.cmpwi(14, 'a'); a.beq("kd_auto"); a.cmpwi(14, 'A'); a.beq("kd_auto");
+    a.cmpwi(14, 'h'); a.beq("kd_hyp");  a.cmpwi(14, 'H'); a.beq("kd_hyp");
+    a.cmpwi(14, 'p'); a.beq("kd_pause");a.cmpwi(14, 'P'); a.beq("kd_pause");
+    a.cmpwi(14, 'r'); a.beq("kd_reset");a.cmpwi(14, 'R'); a.beq("kd_reset");
+    a.cmpwi(14, ' '); a.beq("kd_fire");
+    a.cmpwi(14, 'j'); a.beq("kd_left"); a.cmpwi(14, 'J'); a.beq("kd_left"); a.cmpwi(14, 0x1C); a.beq("kd_left");
+    a.cmpwi(14, 'l'); a.beq("kd_right");a.cmpwi(14, 'L'); a.beq("kd_right");a.cmpwi(14, 0x1D); a.beq("kd_right");
+    a.cmpwi(14, 'w'); a.beq("kd_thr");  a.cmpwi(14, 'W'); a.beq("kd_thr");  a.cmpwi(14, 0x1E); a.beq("kd_thr");
+    a.b("ev_loop");
+
+    a.label("kd_auto");  a.bl("toggle_auto");  a.b("ev_loop");
+    a.label("kd_hyp");   a.bl("hyperspace");   a.b("ev_loop");
+    a.label("kd_pause"); a.bl("toggle_pause"); a.b("ev_loop");
+    a.label("kd_reset"); a.bl("reset_game");   a.b("ev_loop");
+    a.label("kd_fire");  a.bl("fire_bolt"); a.bl("render_and_hud"); a.b("ev_loop");
+    a.label("kd_left");  a.lfd(1, kShipAng, 2); a.lfd(0, kTurnStep, 2); a.fsub(1, 1, 0); a.stfd(1, kShipAng, 2); a.bl("render_and_hud"); a.b("ev_loop");
+    a.label("kd_right"); a.lfd(1, kShipAng, 2); a.lfd(0, kTurnStep, 2); a.fadd(1, 1, 0); a.stfd(1, kShipAng, 2); a.bl("render_and_hud"); a.b("ev_loop");
+    a.label("kd_thr");   a.bl("apply_thrust"); a.bl("render_and_hud"); a.b("ev_loop");
+
+    a.label("toggle_auto");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lwz(3, kAutoPilot, 2); a.cmpwi(3, 0); a.bne("ta0"); a.li(3, 1); a.b("tas"); a.label("ta0"); a.li(3, 0);
+    a.label("tas"); a.stw(3, kAutoPilot, 2); a.bl("draw_ui");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("toggle_pause");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lwz(3, kPaused, 2); a.cmpwi(3, 0); a.bne("tp0"); a.li(3, 1); a.b("tps"); a.label("tp0"); a.li(3, 0);
+    a.label("tps"); a.stw(3, kPaused, 2); a.bl("draw_ui");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // rng_next() -> r3 (0..255)
+    a.label("rng_byte");
+    a.lwz(9, kRng, 2); a.mulli(9, 9, 16645); a.addi(9, 9, 10139); a.stw(9, kRng, 2);
+    a.srwi(3, 9, 16); a.andi_(3, 3, 0xFF);
+    a.blr();
+
+    // wrap_xy(f1=x, f2=y) -> wrapped f1, f2 in [0..288, 0..192)
+    a.label("wrap_xy");
+    a.lfd(0, kZero, 2); a.fcmpu(0, 1, 0); a.bge("wx1"); a.lfd(0, kWF, 2); a.fadd(1, 1, 0); a.label("wx1");
+    a.lfd(0, kWF, 2);   a.fcmpu(0, 1, 0); a.blt("wx2"); a.fsub(1, 1, 0); a.label("wx2");
+    a.lfd(0, kZero, 2); a.fcmpu(0, 2, 0); a.bge("wy1"); a.lfd(0, kHF, 2); a.fadd(2, 2, 0); a.label("wy1");
+    a.lfd(0, kHF, 2);   a.fcmpu(0, 2, 0); a.blt("wy2"); a.fsub(2, 2, 0); a.label("wy2");
+    a.blr();
+
+    // apply_thrust()
+    a.label("apply_thrust");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lfd(1, kShipAng, 2); a.callTVector(impOff(41)); // cos
+    a.lfd(0, kThrust, 2); a.lfd(2, kShipVX, 2); a.fmadd(2, 1, 0, 2); a.stfd(2, kShipVX, 2);
+    a.lfd(1, kShipAng, 2); a.callTVector(impOff(40)); // sin
+    a.lfd(0, kThrust, 2); a.lfd(2, kShipVY, 2); a.fmadd(2, 1, 0, 2); a.stfd(2, kShipVY, 2);
+    a.li(3, 1); a.stw(3, kThrusting, 2);
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // hyperspace()
+    a.label("hyperspace");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.bl("rng_byte"); a.addi(3, 3, 16); i2dP(1, 3, 5); a.stfd(1, kShipX, 2);
+    a.bl("rng_byte"); a.li(4, 150); a.divw(5, 3, 4); a.mulli(5, 5, 150); a.subf(3, 5, 3); a.addi(3, 3, 21);
+    i2dP(1, 3, 5); a.stfd(1, kShipY, 2);
+    a.lfd(0, kZero, 2); a.stfd(0, kShipVX, 2); a.stfd(0, kShipVY, 2);
+    a.bl("spawn_sparks_ship");
+    a.bl("render_and_hud");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // spawn_sparks(r3=px, r4=py, r5=rgb, r6=count)
+    a.label("spawn_sparks");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.mr(20, 3); a.mr(21, 4); a.mr(22, 5); a.mr(23, 6);
+    a.li(24, 0);
+    a.label("ss_lp");
+    a.lwz(7, kSpkHead, 2); a.mulli(8, 7, 40); a.addi(8, 8, kSparks); a.add(8, 2, 8);
+    a.addi(7, 7, 1); a.cmpwi(7, kSpkN); a.blt("ss_w"); a.li(7, 0); a.label("ss_w"); a.stw(7, kSpkHead, 2);
+    i2dP(1, 20, 9); a.stfd(1, 0, 8);
+    i2dP(1, 21, 9); a.stfd(1, 8, 8);
+    a.bl("rng_byte"); i2dP(1, 3, 9); a.li(9, 128); i2dP(2, 9, 10); a.fsub(1, 1, 2);
+    a.li(9, 44); i2dP(3, 9, 10); a.fdiv(1, 1, 3); a.stfd(1, 16, 8);
+    a.bl("rng_byte"); i2dP(1, 3, 9); a.li(9, 128); i2dP(2, 9, 10); a.fsub(1, 1, 2);
+    a.fdiv(1, 1, 3); a.stfd(1, 24, 8);
+    a.stw(22, 32, 8);
+    a.li(9, 28); a.stw(9, 36, 8);
+    a.addi(24, 24, 1); a.cmpw(24, 23); a.blt("ss_lp");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("spawn_sparks_ship");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lfd(1, kShipX, 2); d2i(3, 1); a.lfd(1, kShipY, 2); d2i(4, 1);
+    a.lis(5, 0x0040); a.ori(5, 5, 0xF8FF); a.li(6, 10);
+    a.bl("spawn_sparks");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // fire_bolt()
+    a.label("fire_bolt");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lwz(7, kBoltHead, 2); a.mulli(20, 7, 40); a.addi(20, 20, kBolts); a.add(20, 2, 20);
+    a.addi(7, 7, 1); a.cmpwi(7, kBoltN); a.blt("fb_w"); a.li(7, 0); a.label("fb_w"); a.stw(7, kBoltHead, 2);
+    a.lfd(1, kShipAng, 2); a.callTVector(impOff(41)); a.fmr(21, 1); // cos
+    a.lfd(1, kShipAng, 2); a.callTVector(impOff(40)); a.fmr(22, 1); // sin
+    a.lfd(0, kShipRad, 2); a.lfd(1, kShipX, 2); a.fmadd(1, 21, 0, 1); a.stfd(1, 0, 20);
+    a.lfd(1, kShipY, 2); a.fmadd(1, 22, 0, 1); a.stfd(1, 8, 20);
+    a.lfd(0, kBoltSpd, 2); a.fmul(1, 21, 0); a.stfd(1, 16, 20);
+    a.fmul(1, 22, 0); a.stfd(1, 24, 20);
+    a.li(9, 44); a.stw(9, 32, 20);
+    a.lwz(9, kSfxCool, 2); a.cmpwi(9, 0); a.bgt("fb_ns");
+    a.li(3, 1); a.callTVector(impOff(39)); a.li(9, 14); a.stw(9, kSfxCool, 2);
+    a.label("fb_ns");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // spawn_rock(r3=xInt, r4=yInt, r5=size)
+    a.label("spawn_rock");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.mr(20, 3); a.mr(21, 4); a.mr(22, 5);
+    a.addi(23, 2, kRocks); a.li(24, 0);
+    a.label("sr_find");
+    a.lwz(9, 48, 23); a.cmpwi(9, 0); a.beq("sr_slot");
+    a.addi(23, 23, 56); a.addi(24, 24, 1); a.cmpwi(24, kRockN); a.blt("sr_find");
+    a.b("sr_done");
+    a.label("sr_slot");
+    i2dP(1, 20, 9); a.stfd(1, 0, 23);
+    i2dP(1, 21, 9); a.stfd(1, 8, 23);
+    a.bl("rng_byte"); i2dP(1, 3, 9); a.li(9, 128); i2dP(2, 9, 10); a.fsub(1, 1, 2);
+    a.li(9, 110); i2dP(3, 9, 10); a.fdiv(1, 1, 3); a.stfd(1, 16, 23);
+    a.bl("rng_byte"); i2dP(1, 3, 9); a.li(9, 128); i2dP(2, 9, 10); a.fsub(1, 1, 2);
+    a.fdiv(1, 1, 3); a.stfd(1, 24, 23);
+    a.lfd(0, kZero, 2); a.stfd(0, 32, 23);
+    a.bl("rng_byte"); i2dP(1, 3, 9); a.li(9, 128); i2dP(2, 9, 10); a.fsub(1, 1, 2);
+    a.li(9, 3200); i2dP(3, 9, 10); a.fdiv(1, 1, 3); a.stfd(1, 40, 23);
+    a.stw(22, 48, 23);
+    a.bl("rng_byte"); a.stw(3, 52, 23);
+    a.label("sr_done");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // spawn_wave()
+    a.label("spawn_wave");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.addi(19, 2, kRocks); a.li(20, 0); a.li(9, 0);
+    a.label("sw_clr"); a.stw(9, 48, 19); a.addi(19, 19, 56); a.addi(20, 20, 1); a.cmpwi(20, kRockN); a.blt("sw_clr");
+    // Place 5 dramatic starting rocks framing the ship
+    a.li(3, 212); a.li(4, 62);  a.li(5, 3); a.bl("spawn_rock");
+    a.li(3, 66);  a.li(4, 52);  a.li(5, 3); a.bl("spawn_rock");
+    a.li(3, 72);  a.li(4, 146); a.li(5, 3); a.bl("spawn_rock");
+    a.li(3, 228); a.li(4, 144); a.li(5, 2); a.bl("spawn_rock");
+    a.li(3, 186); a.li(4, 92);  a.li(5, 2); a.bl("spawn_rock");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("reset_game");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.li(3, 0); a.stw(3, kScore, 2); a.stw(3, kPaused, 2); a.stw(3, kFireCool, 2); a.stw(3, kThrusting, 2);
+    a.li(3, 1); a.stw(3, kWave, 2); a.li(3, 3); a.stw(3, kShips, 2);
+    a.li(3, 144); i2dP(1, 3, 5); a.stfd(1, kShipX, 2);
+    a.li(3, 96);  i2dP(1, 3, 5); a.stfd(1, kShipY, 2);
+    a.lfd(0, kZero, 2); a.stfd(0, kShipVX, 2); a.stfd(0, kShipVY, 2); a.stfd(0, kShipAng, 2);
+    a.addi(19, 2, kBolts); a.li(20, 0); a.li(9, 0);
+    a.label("rg_bl"); a.stw(9, 32, 19); a.addi(19, 19, 40); a.addi(20, 20, 1); a.cmpwi(20, kBoltN); a.blt("rg_bl");
+    a.addi(19, 2, kSparks); a.li(20, 0);
+    a.label("rg_sp"); a.stw(9, 36, 19); a.addi(19, 19, 40); a.addi(20, 20, 1); a.cmpwi(20, kSpkN); a.blt("rg_sp");
+    a.bl("spawn_wave");
+    a.bl("draw_ui");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // step_game()
+    a.label("step_game");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lwz(3, kFrameCnt, 2); a.addi(3, 3, 1); a.stw(3, kFrameCnt, 2);
+    a.li(3, 0); a.stw(3, kThrusting, 2);
+    a.lwz(3, kFireCool, 2); a.cmpwi(3, 0); a.ble("sg_fc"); a.addi(3, 3, -1); a.stw(3, kFireCool, 2); a.label("sg_fc");
+    a.lwz(3, kSfxCool, 2);  a.cmpwi(3, 0); a.ble("sg_sc"); a.addi(3, 3, -1); a.stw(3, kSfxCool, 2);  a.label("sg_sc");
+
+    // Smart Auto-Pilot AI: find nearest asteroid (fsqrt), turn toward it, thrust if far, fire!
+    a.lwz(3, kAutoPilot, 2); a.cmpwi(3, 0); a.beq("sg_ship");
+    a.lfd(20, kBigDist2, 2); // bestD2
+    a.li(21, 0); // bestIdx (-1 = none)
+    a.addi(21, 21, -1);
+    a.lfd(22, kShipX, 2); a.lfd(23, kShipY, 2);
+    a.addi(19, 2, kRocks); a.li(20, 0);
+    a.label("ai_scan");
+    a.lwz(9, 48, 19); a.cmpwi(9, 0); a.beq("ai_sn");
+    a.lfd(1, 0, 19); a.fsub(1, 1, 22);
+    a.lfd(2, 8, 19); a.fsub(2, 2, 23);
+    a.fmul(3, 1, 1); a.fmadd(3, 2, 2, 3);
+    a.fcmpu(0, 3, 20); a.bge("ai_sn");
+    a.fmr(20, 3); a.mr(21, 20); a.fmr(24, 1); a.fmr(25, 2);
+    a.label("ai_sn");
+    a.addi(19, 19, 56); a.addi(20, 20, 1); a.cmpwi(20, kRockN); a.blt("ai_scan");
+    a.cmpwi(21, 0); a.blt("sg_ship");
+    // Real IEEE-754 fsqrt normalization for crisp vector aiming!
+    fsqrt(26, 20);
+    a.lfd(0, kOne, 2); a.fcmpu(0, 26, 0); a.bge("ai_dn"); a.fmr(26, 0); a.label("ai_dn");
+    a.fdiv(24, 24, 26); a.fdiv(25, 25, 26); // unit dir to target
+    a.lfd(1, kShipAng, 2); a.callTVector(impOff(41)); a.fmr(27, 1); // cos(ang)
+    a.lfd(1, kShipAng, 2); a.callTVector(impOff(40)); a.fmr(28, 1); // sin(ang)
+    // cross = cos*ty - sin*tx (sign tells left/right turn!)
+    a.fmul(1, 27, 25); a.fmsub(1, 28, 24, 1);
+    a.lfd(2, kShipAng, 2); a.lfd(0, kAiTurn, 2);
+    a.lfd(3, kZero, 2); a.fcmpu(0, 1, 3); a.blt("ai_tl");
+    a.fadd(2, 2, 0); a.b("ai_ta");
+    a.label("ai_tl"); a.fsub(2, 2, 0);
+    a.label("ai_ta"); a.stfd(2, kShipAng, 2);
+    // dot = cos*tx + sin*ty; fire if facing target!
+    a.fmul(1, 27, 24); a.fmadd(1, 28, 25, 1);
+    a.lfd(0, kAiAimEps, 2); a.fcmpu(0, 1, 0); a.blt("ai_nof");
+    a.lwz(9, kFireCool, 2); a.cmpwi(9, 0); a.bgt("ai_nof");
+    a.bl("fire_bolt"); a.li(9, 7); a.stw(9, kFireCool, 2);
+    a.label("ai_nof");
+    a.lfd(0, kSafeDist2, 2); a.fcmpu(0, 20, 0); a.ble("sg_ship");
+    a.bl("apply_thrust");
+
+    // Ship physics integration + drag + wrap
+    a.label("sg_ship");
+    a.lfd(0, kDrag, 2);
+    a.lfd(3, kShipVX, 2); a.fmul(3, 3, 0); a.stfd(3, kShipVX, 2);
+    a.lfd(4, kShipVY, 2); a.fmul(4, 4, 0); a.stfd(4, kShipVY, 2);
+    a.lfd(1, kShipX, 2); a.fadd(1, 1, 3);
+    a.lfd(2, kShipY, 2); a.fadd(2, 2, 4);
+    a.bl("wrap_xy");
+    a.stfd(1, kShipX, 2); a.stfd(2, kShipY, 2);
+
+    // Move asteroids & count alive
+    a.li(21, 0); a.addi(19, 2, kRocks); a.li(20, 0);
+    a.label("rm_lp");
+    a.lwz(9, 48, 19); a.cmpwi(9, 0); a.beq("rm_nx");
+    a.addi(21, 21, 1);
+    a.lfd(1, 0, 19); a.lfd(3, 16, 19); a.fadd(1, 1, 3);
+    a.lfd(2, 8, 19); a.lfd(4, 24, 19); a.fadd(2, 2, 4);
+    a.bl("wrap_xy");
+    a.stfd(1, 0, 19); a.stfd(2, 8, 19);
+    a.lfd(1, 32, 19); a.lfd(2, 40, 19); a.fadd(1, 1, 2); a.stfd(1, 32, 19);
+    a.label("rm_nx");
+    a.addi(19, 19, 56); a.addi(20, 20, 1); a.cmpwi(20, kRockN); a.blt("rm_lp");
+    a.stw(21, kRockAlive, 2);
+    a.cmpwi(21, 0); a.bgt("sg_bolts");
+    a.lwz(9, kWave, 2); a.addi(9, 9, 1); a.stw(9, kWave, 2);
+    a.bl("spawn_wave");
+
+    // Move plasma bolts & test collision against asteroids
+    a.label("sg_bolts");
+    a.addi(22, 2, kBolts); a.li(23, 0);
+    a.label("bm_lp");
+    a.lwz(9, 32, 22); a.cmpwi(9, 0); a.ble("bm_nx");
+    a.addi(9, 9, -1); a.stw(9, 32, 22);
+    a.lfd(1, 0, 22); a.lfd(3, 16, 22); a.fadd(1, 1, 3);
+    a.lfd(2, 8, 22); a.lfd(4, 24, 22); a.fadd(2, 2, 4);
+    a.bl("wrap_xy");
+    a.stfd(1, 0, 22); a.stfd(2, 8, 22);
+    // Test bolt (f1, f2) vs every alive rock
+    a.addi(19, 2, kRocks); a.li(20, 0);
+    a.label("bc_lp");
+    a.lwz(24, 48, 19); a.cmpwi(24, 0); a.beq("bc_nx");
+    a.lfd(3, 0, 19); a.fsub(3, 1, 3);
+    a.lfd(4, 8, 19); a.fsub(4, 2, 4);
+    a.fmul(5, 3, 3); a.fmadd(5, 4, 4, 5);
+    a.lfd(6, kRad1, 2);
+    a.cmpwi(24, 2); a.bne("bc_r3"); a.lfd(6, kRad2, 2); a.b("bc_rr");
+    a.label("bc_r3"); a.cmpwi(24, 3); a.bne("bc_rr"); a.lfd(6, kRad3, 2);
+    a.label("bc_rr");
+    a.fmul(6, 6, 6); a.fcmpu(0, 5, 6); a.bgt("bc_nx");
+    // HIT! Kill bolt, destroy rock, award score, spawn neon sparks, split into 2 smaller rocks!
+    a.li(9, 0); a.stw(9, 32, 22); a.stw(9, 48, 19);
+    a.lwz(25, kScore, 2);
+    a.cmpwi(24, 3); a.bne("hc_m"); a.addi(25, 25, 20); a.b("hc_sc");
+    a.label("hc_m"); a.cmpwi(24, 2); a.bne("hc_s"); a.addi(25, 25, 50); a.b("hc_sc");
+    a.label("hc_s"); a.addi(25, 25, 100);
+    a.label("hc_sc"); a.stw(25, kScore, 2);
+    a.lfd(7, 0, 19); d2i(3, 7); a.lfd(7, 8, 19); d2i(4, 7);
+    a.slwi(26, 24, 2); a.addi(27, 2, kRockCol); a.lwzx(5, 27, 26); a.li(6, 12);
+    a.mr(28, 3); a.mr(29, 4); a.bl("spawn_sparks");
+    a.cmpwi(24, 1); a.ble("bm_nx");
+    a.addi(24, 24, -1);
+    a.mr(3, 28); a.mr(4, 29); a.mr(5, 24); a.bl("spawn_rock");
+    a.mr(3, 28); a.mr(4, 29); a.mr(5, 24); a.bl("spawn_rock");
+    a.b("bm_nx");
+    a.label("bc_nx");
+    a.addi(19, 19, 56); a.addi(20, 20, 1); a.cmpwi(20, kRockN); a.blt("bc_lp");
+    a.label("bm_nx");
+    a.addi(22, 22, 40); a.addi(23, 23, 1); a.cmpwi(23, kBoltN); a.blt("bm_lp");
+
+    // Update 48 neon sparks
+    a.addi(19, 2, kSparks); a.li(20, 0);
+    a.label("sp_lp");
+    a.lwz(9, 36, 19); a.cmpwi(9, 0); a.ble("sp_nx");
+    a.addi(9, 9, -1); a.stw(9, 36, 19);
+    a.lfd(0, kSpkDrag, 2);
+    a.lfd(1, 0, 19); a.lfd(2, 16, 19); a.fmul(2, 2, 0); a.fadd(1, 1, 2); a.stfd(1, 0, 19); a.stfd(2, 16, 19);
+    a.lfd(3, 8, 19); a.lfd(4, 24, 19); a.fmul(4, 4, 0); a.fadd(3, 3, 4); a.stfd(3, 8, 19); a.stfd(4, 24, 19);
+    a.label("sp_nx");
+    a.addi(19, 19, 40); a.addi(20, 20, 1); a.cmpwi(20, kSpkN); a.blt("sp_lp");
+
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // draw_line(r3=x0, r4=y0, r5=x1, r6=y1, r7=rgb) — Bresenham directly into 32-bit GWorld
+    // Preserves r19..r25! Uses r8..r12, r26..r31.
+    a.label("draw_line");
+    a.lwz(14, kGwBase, 2); a.lwz(15, kGwRowBytes, 2);
+    a.subf(26, 3, 5); a.li(28, 1); a.cmpwi(26, 0); a.bge("dl_dxp"); a.neg(26, 26); a.li(28, -1); a.label("dl_dxp");
+    a.subf(27, 4, 6); a.li(29, 1); a.cmpwi(27, 0); a.bge("dl_dyp"); a.neg(27, 27); a.li(29, -1); a.label("dl_dyp");
+    a.subf(30, 27, 26); // err = dx - dy
+    a.li(31, 0);
+    a.label("dl_lp");
+    a.cmpwi(3, 0); a.blt("dl_sk"); a.cmpwi(3, kW); a.bge("dl_sk");
+    a.cmpwi(4, 0); a.blt("dl_sk"); a.cmpwi(4, kH); a.bge("dl_sk");
+    mullw(8, 4, 15); a.add(8, 14, 8); a.slwi(9, 3, 2); stwx(7, 8, 9);
+    a.label("dl_sk");
+    a.cmpw(3, 5); a.bne("dl_go"); a.cmpw(4, 6); a.beq("dl_end");
+    a.label("dl_go");
+    a.addi(31, 31, 1); a.cmpwi(31, 160); a.bgt("dl_end");
+    a.slwi(10, 30, 1); // e2 = 2 * err
+    a.neg(11, 27); a.cmpw(10, 11); a.ble("dl_ny"); a.subf(30, 27, 30); a.add(3, 3, 28);
+    a.label("dl_ny");
+    a.cmpw(10, 26); a.bge("dl_lp"); a.add(30, 30, 26); a.add(4, 4, 29);
+    a.b("dl_lp");
+    a.label("dl_end");
+    a.blr();
+
+    // render_and_hud()
+    a.label("render_and_hud");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(13)); // Always restore window port & origin!
+    a.addi(3, 2, kUs0); a.callTVector(impOff(36));
+    a.lwz(14, kGwBase, 2); a.lwz(15, kGwRowBytes, 2);
+
+    // 1. 50% phosphor fade of previous frame (deep space vector trails!)
+    a.lis(19, 0x007F); a.ori(19, 19, 0x7F7F);
+    a.li(16, 0);
+    a.label("pf_y");
+    mullw(17, 16, 15); a.add(17, 14, 17);
+    a.li(22, 0);
+    a.label("pf_x");
+    a.slwi(23, 22, 2); a.lwzx(18, 17, 23); a.srwi(18, 18, 1);
+    a.emit((31u << 26) | (18u << 21) | (18u << 16) | (19u << 11) | (28u << 1)); // and r18, r18, r19
+    stwx(18, 17, 23);
+    a.addi(22, 22, 1); a.cmpwi(22, kW); a.blt("pf_x");
+    a.addi(16, 16, 1); a.cmpwi(16, kH); a.blt("pf_y");
+
+    // 2. Crisp starfield dots
+    a.addi(19, 2, kStars); a.li(20, 0); a.lis(21, 0x0070); a.ori(21, 21, 0x90C8);
+    a.label("st_lp");
+    a.lhz(3, 0, 19); a.lhz(4, 2, 19);
+    mullw(17, 4, 15); a.add(17, 14, 17); a.slwi(23, 3, 2); stwx(21, 17, 23);
+    a.addi(19, 19, 4); a.addi(20, 20, 1); a.cmpwi(20, 36); a.blt("st_lp");
+
+    // 3. Draw spinning jagged vector asteroids (8 vertices each!)
+    a.addi(19, 2, kRocks); a.li(20, 0);
+    a.label("ar_lp");
+    a.lwz(21, 48, 19); a.cmpwi(21, 0); a.beq("ar_nx");
+    a.lfd(20, 0, 19); a.lfd(21, 8, 19); // cx, cy
+    a.lfd(22, 32, 19); // base angle
+    a.lfd(23, kRad1, 2);
+    a.cmpwi(21, 2); a.bne("ar_r3"); a.lfd(23, kRad2, 2); a.b("ar_rr");
+    a.label("ar_r3"); a.cmpwi(21, 3); a.bne("ar_rr"); a.lfd(23, kRad3, 2);
+    a.label("ar_rr");
+    a.slwi(24, 21, 2); a.addi(25, 2, kRockCol); a.lwzx(22, 25, 24); // color in r22
+    a.lwz(23, 52, 19); // seed in r23
+    a.li(24, 0); // vertex index 0..8
+    a.label("av_lp");
+    a.andi_(25, 24, 7);
+    // Compute jagged radius = baseR * (0.76 + ((seed + v*37) & 7) * 0.075)
+    a.mulli(3, 25, 37); a.add(3, 3, 23); a.andi_(3, 3, 7);
+    i2dP(1, 3, 4); a.lfd(0, kJitterScale, 2); a.fmul(1, 1, 0);
+    a.lfd(0, kOne, 2); a.fadd(1, 1, 0); a.fmul(24, 23, 1); // Wait: keep baseR ~0.8..1.3
+    i2dP(2, 25, 4); a.lfd(0, kTwoPiOver8, 2); a.fmadd(25, 2, 0, 22);
+    a.fmr(1, 25); a.callTVector(impOff(41)); a.fmadd(1, 24, 1, 20); d2i(5, 1);
+    a.fmr(1, 25); a.callTVector(impOff(40)); a.fmadd(1, 24, 1, 21); d2i(6, 1);
+    a.cmpwi(24, 0); a.beq("av_first");
+    a.lha(3, kMousePt, 2); a.lha(4, static_cast<int16_t>(kMousePt + 2), 2);
+    a.mr(7, 22); a.bl("draw_line");
+    a.label("av_first");
+    a.sth(5, kMousePt, 2); a.sth(6, static_cast<int16_t>(kMousePt + 2), 2);
+    a.addi(24, 24, 1); a.cmpwi(24, 8); a.ble("av_lp");
+    a.label("ar_nx");
+    a.addi(19, 19, 56); a.addi(20, 20, 1); a.cmpwi(20, kRockN); a.blt("ar_lp");
+
+    // 4. Draw player ship (glowing cyan vector triangle + orange exhaust flame!)
+    a.lfd(20, kShipX, 2); a.lfd(21, kShipY, 2); a.lfd(22, kShipAng, 2); a.lfd(23, kShipRad, 2);
+    a.fmr(1, 22); a.callTVector(impOff(41)); a.fmadd(1, 23, 1, 20); d2i(23, 1); // noseX
+    a.fmr(1, 22); a.callTVector(impOff(40)); a.fmadd(1, 23, 1, 21); d2i(24, 1); // noseY
+    a.lfd(0, kShipBackAng, 2); a.fadd(1, 22, 0); a.fmr(25, 1);
+    a.callTVector(impOff(41)); a.fmadd(1, 23, 1, 20); d2i(25, 1); // leftX (note r25 vs f25 separate!)
+    a.fmr(1, 25); a.callTVector(impOff(40)); a.fmadd(1, 23, 1, 21); d2i(19, 1); // leftY
+    a.lfd(0, kShipBackAng, 2); a.fsub(1, 22, 0); a.fmr(25, 1);
+    a.callTVector(impOff(41)); a.fmadd(1, 23, 1, 20); d2i(20, 1); // rightX
+    a.fmr(1, 25); a.callTVector(impOff(40)); a.fmadd(1, 23, 1, 21); d2i(21, 1); // rightY
+    // Save right/left/nose? Draw right now in bright cyan!
+    a.lis(7, 0x0040); a.ori(7, 7, 0xF8FF);
+    a.mr(3, 23); a.mr(4, 24); a.mr(5, 25); a.mr(6, 19); a.bl("draw_line");
+    a.mr(3, 23); a.mr(4, 24); a.mr(5, 20); a.mr(6, 21); a.bl("draw_line");
+    a.lis(7, 0x0018); a.ori(7, 7, 0x98D8);
+    a.mr(3, 25); a.mr(4, 19); a.mr(5, 20); a.mr(6, 21); a.bl("draw_line");
+    // Flickering orange/gold exhaust flame when thrusting!
+    a.lwz(9, kThrusting, 2); a.cmpwi(9, 0); a.beq("no_flm");
+    a.lfd(23, kFlameLen, 2);
+    a.lfd(1, kShipAng, 2); a.callTVector(impOff(41)); a.fneg(1, 1); a.fmadd(1, 23, 1, 20); d2i(5, 1);
+    a.lfd(1, kShipAng, 2); a.callTVector(impOff(40)); a.fneg(1, 1); a.fmadd(1, 23, 1, 21); d2i(6, 1);
+    a.add(3, 25, 20); a.srwi(3, 3, 1); a.add(4, 19, 21); a.srwi(4, 4, 1);
+    a.lis(7, 0x00FF); a.ori(7, 7, 0xB820); a.bl("draw_line");
+    a.label("no_flm");
+
+    // 5. Draw glowing plasma laser bolts
+    a.addi(19, 2, kBolts); a.li(20, 0); a.lis(7, 0x0090); a.ori(7, 7, 0xFFFF);
+    a.label("db_lp");
+    a.lwz(9, 32, 19); a.cmpwi(9, 0); a.ble("db_nx");
+    a.lfd(1, 0, 19); d2i(3, 1); a.lfd(2, 8, 19); d2i(4, 2);
+    a.lfd(3, 16, 19); a.fsub(1, 1, 3); d2i(5, 1);
+    a.lfd(4, 24, 19); a.fsub(2, 2, 4); d2i(6, 2);
+    a.bl("draw_line");
+    a.label("db_nx");
+    a.addi(19, 19, 40); a.addi(20, 20, 1); a.cmpwi(20, kBoltN); a.blt("db_lp");
+
+    // 6. Draw exploding neon sparks (2x2 glowing pixels)
+    a.addi(19, 2, kSparks); a.li(20, 0);
+    a.label("ds_lp");
+    a.lwz(9, 36, 19); a.cmpwi(9, 0); a.ble("ds_nx");
+    a.lfd(1, 0, 19); d2i(3, 1); a.lfd(1, 8, 19); d2i(4, 1);
+    a.cmpwi(3, 1); a.blt("ds_nx"); a.cmpwi(3, static_cast<int16_t>(kW - 3)); a.bgt("ds_nx");
+    a.cmpwi(4, 1); a.blt("ds_nx"); a.cmpwi(4, static_cast<int16_t>(kH - 3)); a.bgt("ds_nx");
+    a.lwz(21, 32, 19);
+    mullw(17, 4, 15); a.add(17, 14, 17); a.slwi(23, 3, 2); stwx(21, 17, 23);
+    a.addi(23, 23, 4); stwx(21, 17, 23);
+    a.add(17, 17, 15); stwx(21, 17, 23);
+    a.addi(23, 23, -4); stwx(21, 17, 23);
+    a.label("ds_nx");
+    a.addi(19, 19, 40); a.addi(20, 20, 1); a.cmpwi(20, kSpkN); a.blt("ds_lp");
+
+    // 7. Blit GWorld 2x to window via CopyBits
+    setRect(kCanX, kCanY, static_cast<int16_t>(kCanX + kCanW), static_cast<int16_t>(kCanY + kCanH));
+    a.lwz(3, kGwPtr, 2); a.addi(3, 3, 2);
+    a.lwz(4, kWinPtr, 2); a.addi(4, 4, 2);
+    a.addi(5, 2, kSrcRect); a.addi(6, 2, kRect);
+    a.li(7, 0); a.li(8, 0);
+    a.callTVector(impOff(35));
+
+    // Measure MIPS & draw bottom HUD bar
+    a.addi(3, 2, kUs1); a.callTVector(impOff(36));
+    a.lwz(3, static_cast<int16_t>(kUs0 + 4), 2); a.lwz(4, static_cast<int16_t>(kUs1 + 4), 2);
+    a.subf(3, 3, 4); a.cmpwi(3, 1); a.bge("as_us"); a.li(3, 1); a.label("as_us");
+    i2dP(1, 3, 5); a.lfd(0, kInsnPerFrame, 2); a.fdiv(1, 0, 1); a.stfd(1, kLastMips, 2);
+
+    setRGB(0x1000, 0x1400, 0x2400);
+    paintRect(0, 418, kWinW, kWinH);
+    a.addi(3, 2, kCStr); a.addi(4, 2, kStrHudFmt);
+    a.lwz(5, kScore, 2); a.lwz(6, kWave, 2); a.lwz(7, kShips, 2);
+    a.lwz(8, kAutoPilot, 2); a.cmpwi(8, 0); a.bne("as_aon");
+    a.addi(8, 2, kStrOffC); a.b("as_ago");
+    a.label("as_aon"); a.addi(8, 2, kStrOnC);
+    a.label("as_ago");
+    a.lfd(1, kLastMips, 2);
+    a.callTVector(impOff(37));
+
+    a.addi(3, 2, kCStr); a.callTVector(impOff(38));
+    a.cmpwi(3, 76); a.ble("ash_ok"); a.li(3, 76); a.label("ash_ok");
+    a.stb(3, kPStr, 2);
+    a.li(4, 0); a.addi(5, 2, kCStr); a.addi(6, 2, static_cast<int16_t>(kPStr + 1));
+    a.label("ash_cp"); a.cmpw(4, 3); a.bge("ash_dr");
+    a.add(7, 5, 4); a.lbz(8, 0, 7); a.stbx(8, 6, 4); a.addi(4, 4, 1); a.b("ash_cp");
+    a.label("ash_dr");
+    a.li(3, 3); a.callTVector(impOff(21)); a.li(3, 10); a.callTVector(impOff(22));
+    setRGB(0x6000, 0xF000, 0xFF00);
+    a.li(3, 10); a.li(4, 431); a.callTVector(impOff(18));
+    a.addi(3, 2, kPStr); a.callTVector(impOff(23));
+
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // draw_ui()
+    a.label("draw_ui");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(13));
+    setRGB(0x1000, 0x1400, 0x2600);
+    paintRect(0, 0, kWinW, kWinH);
+    a.li(3, 3); a.callTVector(impOff(21)); a.li(3, 10); a.callTVector(impOff(22));
+    for (int i = 0; i < 4; ++i) {
+        setRGB(0x2000, 0x3400, 0x4E00); paintRect(kBL[i], 5, kBR[i], 24);
+        setRGB(0x5000, 0xF000, 0xFF00);
+        a.li(3, static_cast<int16_t>(kBL[i] + 10)); a.li(4, 18); a.callTVector(impOff(18));
+        a.addi(3, 2, static_cast<int16_t>(kBtnStr + i * 12)); a.callTVector(impOff(23));
+        setRGB(0x4000, 0x7800, 0xA800);
+        frameRect(kBL[i], 5, kBR[i], 24);
+    }
+    setRGB(0x3000, 0xA800, 0xE800);
+    frameRect(static_cast<int16_t>(kCanX - 1), static_cast<int16_t>(kCanY - 1),
+              static_cast<int16_t>(kCanX + kCanW + 1), static_cast<int16_t>(kCanY + kCanH + 1));
+    a.bl("render_and_hud");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    if (!a.resolve()) return false;
+    return packageSimplePPCApp("Space Rocks Vector Arcade (PPC)", a.code, data, imps, outDataFork, outRsrc);
 }
 
 } // namespace mac
