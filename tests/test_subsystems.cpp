@@ -1,4 +1,7 @@
 #include "sane_fp.h"
+#include "toolbox.h"
+#include "quickdraw.h"
+#include "m68k_asm.h"
 #include "resource_mgr.h"
 #include "mac_vfs.h"
 #include "mac_audio.h"
@@ -2243,6 +2246,152 @@ TEST(SubsystemsTest, FixMathWide64BitArithmeticGoldenVectors) {
     EXPECT_EQ(fixATan2(-1, 0), 0x0003243F);                   // pi
     EXPECT_EQ(x2Fix(fix2X(0x12345678)), 0x12345678);
     EXPECT_EQ(x2Frac(1e9L), 0x7FFFFFFF);
+}
+
+TEST(SubsystemsTest, AppleIMA4AdpcmDecoderAndSoundConverter68k) {
+    // Sprint 14: clean-room Apple IMA4 (4:1 ADPCM) decoding (mono + interleaved stereo packets), 'snd ' cmpSH 'ima4'
+    // playback decode, the host SoundConverter engine (ima4/MAC3/raw -> twos with channel & rate mapping) and the
+    // 68k Sound Manager 3.x SoundConverter traps (_SoundDispatch 0xA800, selector 0x0018).
+    // Independent reference IMA ADPCM step (IMA/DVI spec) to check the decoder against.
+    static const int kSteps[89] = {7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55,
+        60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494,
+        544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
+        3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289,
+        16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767};
+    static const int kIdx[16] = {-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8};
+    auto refDecode = [&](const uint8_t* pkt, std::vector<int16_t>& out) {
+        int pred = static_cast<int16_t>(((pkt[0] << 8) | pkt[1]) & 0xFF80);
+        int idx = pkt[1] & 0x7F;
+        for (int i = 0; i < 64; ++i) {
+            int nib = (i & 1) ? (pkt[2 + i / 2] >> 4) : (pkt[2 + i / 2] & 15);
+            int step = kSteps[idx];
+            int diff = step >> 3;
+            if (nib & 4) diff += step;
+            if (nib & 2) diff += step >> 1;
+            if (nib & 1) diff += step >> 2;
+            pred = std::clamp(pred + ((nib & 8) ? -diff : diff), -32768, 32767);
+            idx = std::clamp(idx + kIdx[nib], 0, 88);
+            out.push_back(static_cast<int16_t>(pred));
+        }
+    };
+    std::vector<uint8_t> pk(34 * 2);
+    pk[0] = 0x01; pk[1] = 0x0A;                                   // predictor 256, step index 10
+    for (int i = 0; i < 32; ++i) pk[2 + i] = static_cast<uint8_t>((i * 37 + 11) & 0xFF);
+    pk[34] = 0xF0; pk[35] = 0x05;                                 // channel 2: predictor -4096, index 5
+    for (int i = 0; i < 32; ++i) pk[36 + i] = static_cast<uint8_t>((i * 91 + 3) & 0xFF);
+    std::vector<int16_t> mono, refL, refR, stereo;
+    EXPECT_EQ(MacAudio::decodeIMA4(pk.data(), 34, 1, 1, mono), 1u);
+    refDecode(pk.data(), refL);
+    ASSERT_EQ(mono.size(), 64u);
+    for (size_t i = 0; i < 64; ++i) EXPECT_EQ(mono[i], refL[i]) << i;
+    EXPECT_EQ(MacAudio::decodeIMA4(pk.data(), pk.size(), 1, 2, stereo), 1u);
+    ASSERT_EQ(stereo.size(), 128u);
+    refDecode(pk.data() + 34, refR);
+    for (size_t i = 0; i < 64; ++i) {
+        EXPECT_EQ(stereo[i * 2], mono[i]);                       // left channel = first packet
+        EXPECT_EQ(stereo[i * 2 + 1], refR[i]);                    // right channel = second packet
+    }
+    EXPECT_EQ(MacAudio::decodeIMA4(pk.data(), 20, 5, 1, mono), 0u); // truncated input -> nothing
+
+    // 'snd ' cmpSH with format 'ima4' -> 64 samples per packet
+    std::vector<uint8_t> hdr(64 + 34 * 3, 0);
+    hdr[7] = 1;                                                   // numChannels
+    hdr[8] = 0x56; hdr[9] = 0x22;                                 // 22050 Hz (Fixed)
+    hdr[20] = 0xFE;                                               // encode = cmpSH
+    hdr[25] = 3;                                                  // numFrames (packets)
+    hdr[40] = 'i'; hdr[41] = 'm'; hdr[42] = 'a'; hdr[43] = '4';
+    hdr[56] = 0xFF; hdr[57] = 0xFE;                               // compressionID = variableCompression
+    hdr[63] = 16;
+    for (int p = 0; p < 3; ++p) std::copy(pk.begin(), pk.begin() + 34, hdr.begin() + 64 + 34 * p);
+    std::vector<float> samples;
+    double rate = 0.0;
+    ASSERT_TRUE(MacAudio::decodeSoundHeader(hdr.data(), hdr.size(), samples, rate));
+    EXPECT_EQ(samples.size(), 192u);
+    EXPECT_NEAR(samples[0], mono.empty() ? 0.0f : refL[0] / 32768.0f, 0.01f);
+
+    // Host SoundConverter: ima4 mono -> 16-bit twos stereo
+    MacAudio::SoundConverterState st;
+    st.in.format = fourCC("ima4"); st.in.numChannels = 1; st.in.sampleSize = 16; st.in.sampleRate = 22050u << 16;
+    st.out.format = fourCC("twos"); st.out.numChannels = 2; st.out.sampleSize = 16; st.out.sampleRate = 22050u << 16;
+    ASSERT_TRUE(MacAudio::soundConverterSupports(st.in, st.out));
+    std::vector<uint8_t> out;
+    size_t outFrames = 0;
+    ASSERT_TRUE(MacAudio::soundConvertBuffer(st, pk.data(), 1, out, outFrames));
+    EXPECT_EQ(outFrames, 64u);
+    ASSERT_EQ(out.size(), 256u);
+    EXPECT_EQ(static_cast<int16_t>((out[4] << 8) | out[5]), static_cast<int16_t>((out[6] << 8) | out[7])); // L == R
+    // 8-bit raw 11025 Hz -> 16-bit twos 22050 Hz doubles the frame count
+    MacAudio::SoundConverterState up;
+    up.in.format = fourCC("raw "); up.in.sampleSize = 8; up.in.sampleRate = 11025u << 16;
+    up.out.format = fourCC("twos"); up.out.sampleSize = 16; up.out.sampleRate = 22050u << 16;
+    std::vector<uint8_t> ramp(100);
+    for (int i = 0; i < 100; ++i) ramp[i] = static_cast<uint8_t>(128 + i);
+    ASSERT_TRUE(MacAudio::soundConvertBuffer(up, ramp.data(), 100, out, outFrames));
+    EXPECT_NEAR(static_cast<double>(outFrames), 200.0, 2.0);
+    EXPECT_EQ(static_cast<int16_t>((out[0] << 8) | out[1]), 0);  // 0x80 unsigned -> 0 signed
+    // MAC3 packet -> 6 frames; unsupported output format rejected
+    MacAudio::SoundConverterState mace;
+    mace.in.format = fourCC("MAC3"); mace.out.format = fourCC("raw ");
+    uint8_t macePkt[2] = {0x12, 0x34};
+    ASSERT_TRUE(MacAudio::soundConvertBuffer(mace, macePkt, 1, out, outFrames));
+    EXPECT_EQ(outFrames, 6u);
+    MacAudio::SoundFormat bad;
+    bad.format = fourCC("ima4");
+    EXPECT_FALSE(MacAudio::soundConverterSupports(mace.in, bad));
+
+    // 68k SoundConverter traps: raw 8-bit mono -> twos 16-bit mono
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    M68kAsm a;
+    auto sc = [&](uint32_t d0) { a.moveL_imm_d(d0, 0); a.trap(0xA800); };
+    auto res = [&](int16_t off) { a.moveW_from_sp(0); a.moveW_d_a5(0, off); };
+    auto fmt = [&](int16_t base, uint32_t f, int16_t size) {
+        for (int16_t k = 0; k < 28; k += 2) a.moveW_imm_a5(0, static_cast<int16_t>(base + k));
+        a.moveL_imm_d(f, 0); a.moveL_d_a5(0, static_cast<int16_t>(base + 4));
+        a.moveW_imm_a5(1, static_cast<int16_t>(base + 8)); a.moveW_imm_a5(size, static_cast<int16_t>(base + 10));
+        a.moveL_imm_d(22050u << 16, 0); a.moveL_d_a5(0, static_cast<int16_t>(base + 12));
+    };
+    a.pea_a5(-4); a.trap(0xA86E);
+    fmt(-300, fourCC("raw "), 8);
+    fmt(-340, fourCC("twos"), 16);
+    for (int16_t k = 0; k < 8; k += 2) a.moveW_imm_a5(static_cast<int16_t>(0x80C0), static_cast<int16_t>(-400 + k)); // 8 input bytes
+    a.clrW_to_sp(); a.pea_a5(-300); a.pea_a5(-340); a.pea_a5(-350); sc(0x06500018u); res(-500);        // Open
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-350); a.moveL_imm_to_sp(8); a.pea_a5(-360); a.pea_a5(-364); a.pea_a5(-368);
+    sc(0x0A580018u); res(-502);                                                                         // GetBufferSizes
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-350); sc(0x025C0018u); res(-504);                                 // BeginConversion
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-350); a.pea_a5(-400); a.moveL_imm_to_sp(8); a.pea_a5(-450);
+    a.pea_a5(-372); a.pea_a5(-376); sc(0x0C600018u); res(-506);                                         // ConvertBuffer
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-350); a.pea_a5(-450); a.pea_a5(-380); a.pea_a5(-384); sc(0x08640018u); res(-508); // End
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-350); sc(0x02540018u); res(-510);                                 // Close
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-350); sc(0x02540018u); res(-512);                                 // Close again
+    a.clrW_to_sp(); a.pea_a5(-340); a.pea_a5(-340); a.pea_a5(-388); sc(0x06500018u); res(-514);        // twos->twos ok
+    a.label("wait");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait");
+    a.trap(0xA9F4);
+    ResourceFork rf = a.buildMacApp(1200);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("SoundConv", rf, err)) << err;
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto e16 = [&](int off) { return static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(off))); };
+    auto r32 = [&](int off) { return mem.read32(a5 + static_cast<uint32_t>(off)); };
+    for (int off : {-500, -502, -504, -506, -508, -510, -514}) EXPECT_EQ(e16(off), 0) << off;
+    EXPECT_EQ(e16(-512), -3000);                                  // closing a closed converter
+    EXPECT_NE(r32(-350), 0u);
+    EXPECT_EQ(r32(-360), 8u);                                     // inputFrames for 8 target bytes
+    EXPECT_GE(r32(-368), 16u);                                    // outputBytes estimate
+    EXPECT_EQ(r32(-372), 8u);                                     // outputFrames
+    EXPECT_EQ(r32(-376), 16u);                                    // outputBytes (16-bit)
+    EXPECT_EQ(mem.read16(a5 - 450), 0x0000u);                     // 0x80 -> 0
+    EXPECT_EQ(mem.read16(a5 - 448), 0x4000u);                     // 0xC0 -> +64 << 8
+    EXPECT_EQ(tb.soundConverterCount(), 1u);                      // the twos->twos converter stays open
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_FALSE(tb.isAppRunning());
 }
 
 } // namespace

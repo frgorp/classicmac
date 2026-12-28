@@ -53,7 +53,9 @@ enum class DeskWinKind {
     MapDA,             // Classic Mac Map Desk Accessory (cities, lat/long, time zones, distance)
     MacGuide,          // Mac OS 7.5.5 Macintosh Guide (Apple Guide) interactive help viewer
     ScreenSaverCP,     // Classic Mac Screen Saver control panel (module picker, live preview, idle timeout)
-    FinderFolder       // User-created folder window on Macintosh HD (New Folder / Cmd+N)
+    FinderFolder,      // User-created folder window on Macintosh HD (New Folder / Cmd+N)
+    ScriptEditor,      // Mac OS 7.5.5 Script Editor (clean-room mini AppleScript runner)
+    ScriptDialog       // AppleScript "display dialog" alert
 };
 
 struct AlertSoundEntry {
@@ -640,6 +642,44 @@ public:
     bool isWebDarkMode() const { return tb_.webEngine().prefersDarkMode(); }
     void setWebDarkMode(bool on);
 
+    // Real nested user folders (drag into / out of folders)
+    int userFolderIdByName(const std::string& name) const;
+    std::vector<std::string> userFolderItemNames(int folderId) const;
+    int userFolderItemCount(int folderId) const;
+    bool moveHDItemIntoFolder(int hdIdx, int folderId);
+    bool moveFolderItemOut(int folderId, int itemIdx, int destFolderId); // destFolderId 0 = Macintosh HD
+    bool moveFolderItemToTrash(int folderId, int itemIdx);
+
+    // Mac OS 7.5.5 Script Editor (clean-room mini AppleScript)
+    void openScriptEditor();
+    const std::string& scriptSource() const { return scriptSource_; }
+    void setScriptSource(const std::string& src);
+    bool checkScriptSyntax();
+    bool runScript();
+    void stopScript();
+    void loadScriptPreset(int idx);
+    int scriptPresetIndex() const { return scriptPreset_; }
+    static int scriptPresetCount();
+    const std::string& scriptResult() const { return scriptResult_; }
+    const std::string& scriptError() const { return scriptError_; }
+    int scriptErrorLine() const { return scriptErrorLine_; }
+    const std::vector<std::string>& scriptLog() const { return scriptLog_; }
+    std::string scriptVariable(const std::string& name) const;
+    int scriptBeepCount() const { return scriptBeeps_; }
+    const std::string& lastScriptSpeech() const { return scriptLastSpeech_; }
+    const std::string& lastScriptDialog() const { return scriptLastDialog_; }
+
+    // General Controls: Menu Blinking, Insertion Point Blink, Show Launcher at startup
+    int menuBlinkCount() const { return menuBlink_; }
+    void setMenuBlinkCount(int n) { menuBlink_ = std::clamp(n, 0, 3); dirty_ = true; }
+    int caretBlinkRate() const { return caretBlink_; } // 0 Slow, 1 Medium, 2 Fast
+    void setCaretBlinkRate(int r) { caretBlink_ = std::clamp(r, 0, 2); dirty_ = true; }
+    int caretBlinkPeriodTicks() const { return caretBlink_ == 0 ? 32 : (caretBlink_ == 1 ? 20 : 10); }
+    bool caretVisible() const { return ((frameCount_ / static_cast<uint64_t>(caretBlinkPeriodTicks())) & 1) == 0; }
+    bool showLauncherAtStartup() const { return showLauncherAtStartup_; }
+    void setShowLauncherAtStartup(bool on) { showLauncherAtStartup_ = on; dirty_ = true; }
+    bool isMenuBlinking() const { return menuBlinkTicks_ > 0; }
+
     // Mac OS 7.5.5 SimpleSound App inspection & controls
     const std::vector<AlertSoundEntry>& simpleSounds() const { return simpleSounds_; }
     bool isSoundRecording() const { return soundRecording_; }
@@ -754,6 +794,8 @@ private:
         bool isFolder = false;
         bool isAlias = false;
         bool userCreated = false; // New Folder / Duplicate / Make Alias (renamable)
+        int folderId = 0;         // > 0 for user folders (key into folderContents_)
+        std::string clippingText; // Text Clippings filed inside user folders
         std::string aliasTargetName{};
         std::string aliasTargetActionId{};
         int aliasTargetVolIdx = -1;
@@ -1008,6 +1050,39 @@ private:
     std::string renameOriginal_;
     std::string userFolderName_;
 
+    // Nested user folder state
+    std::unordered_map<int, std::vector<HDItem>> folderContents_;
+    int nextFolderId_ = 1;
+    int folderDragWin_ = -1;
+    int folderDragIdx_ = -1;
+    bool folderDragActive_ = false;
+    int folderDragStartX_ = 0, folderDragStartY_ = 0;
+
+    // Script Editor state
+    std::string scriptSource_;
+    size_t scriptCursor_ = 0;
+    int scriptScrollLine_ = 0;
+    int scriptPreset_ = 0;
+    std::string scriptResult_;
+    std::string scriptError_;
+    int scriptErrorLine_ = 0;
+    std::vector<std::string> scriptLog_;
+    std::vector<std::pair<std::string, std::string>> scriptVars_; // name -> formatted value
+    int scriptBeeps_ = 0;
+    std::string scriptLastSpeech_;
+    std::string scriptLastDialog_;
+    std::string scriptStatus_ = "Ready";
+
+    // General Controls state (persisted via EmulatorConfig [general])
+    int menuBlink_ = 1;
+    int caretBlink_ = 1;
+    bool showLauncherAtStartup_ = false;
+    int menuBlinkTicks_ = 0;
+    int menuBlinkMenu_ = -1;
+    int menuBlinkItem_ = -1;
+    MacRect menuBlinkRect_{};
+    std::string menuBlinkLabel_;
+
     // Mac OS 7.5.5 SimpleSound App state
     std::vector<AlertSoundEntry> simpleSounds_;
     int simpleSoundSel_ = 1; // Default "Sosumi"
@@ -1139,6 +1214,18 @@ private:
     void renderGuideCoachMark();
     void renderRenameOverlay();
     void renderUserFolder(const DeskWindow& w);
+    void handleUserFolderClick(DeskWindow& w, int lx, int ly, bool dbl);
+    int hitTestUserFolderItem(const DeskWindow& w, int lx, int ly) const;
+    void openUserFolderById(int folderId, const std::string& name);
+    bool folderContainsFolder(int ancestorId, int folderId) const;
+    std::vector<HDItem>* folderItems(int folderId);
+    const std::vector<HDItem>* folderItems(int folderId) const;
+    bool userFolderExists(int folderId) const;
+    void renderScriptEditor(const DeskWindow& w, bool active);
+    void handleScriptEditorClick(const DeskWindow& w, int lx, int ly);
+    void handleScriptEditorKey(uint8_t ascii);
+    void renderScriptDialog(const DeskWindow& w);
+    void renderMenuBlink();
     void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);
     void renderScreenSaverCP(const DeskWindow& w);
     void handleScreenSaverCPClick(const DeskWindow& w, int lx, int ly);

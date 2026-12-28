@@ -2817,7 +2817,9 @@ static bool evaluateCssSupportsDeclaration(const std::string& rawProp, const std
     }
     if (prop == "mix-blend-mode") {
         return lowVal == "normal" || lowVal == "multiply" || lowVal == "screen" ||
-               lowVal == "overlay" || lowVal == "darken" || lowVal == "lighten" || lowVal == "difference";
+               lowVal == "overlay" || lowVal == "darken" || lowVal == "lighten" || lowVal == "difference" ||
+               lowVal == "color-dodge" || lowVal == "color-burn" || lowVal == "hard-light" ||
+               lowVal == "soft-light" || lowVal == "exclusion";
     }
     if (prop == "backdrop-filter" || prop == "filter") {
         return lowVal == "none" || lowVal.find("blur(") != std::string::npos ||
@@ -2830,7 +2832,8 @@ static bool evaluateCssSupportsDeclaration(const std::string& rawProp, const std
     if (prop == "clip-path") {
         return lowVal == "none" || lowVal.find("circle(") != std::string::npos ||
                lowVal.find("ellipse(") != std::string::npos || lowVal.find("inset(") != std::string::npos ||
-               lowVal.find("polygon(") != std::string::npos || lowVal.find("url(") != std::string::npos;
+               lowVal.find("polygon(") != std::string::npos || lowVal.find("url(") != std::string::npos ||
+               lowVal.find("path(") != std::string::npos;
     }
     if (prop == "font-variant") {
         return lowVal == "normal" || lowVal == "small-caps" || lowVal == "none";
@@ -5351,36 +5354,71 @@ static std::string maybeEnhanceArchiveOrgHtml(const std::string& url, const std:
 }
 
 struct ActiveFilter {
-    float grayscale = 0.0f;   // 0..1
-    float brightness = 1.0f;  // >= 0
-    float invert = 0.0f;      // 0..1
+    // Color-matrix style functions, applied in CSS order
+    enum class Op : uint8_t { Grayscale, Brightness, Invert, Sepia, Saturate, HueRotate, Contrast };
+    std::vector<std::pair<Op, float>> ops;
     float opacity = 1.0f;     // 0..1
     size_t opacityDepth = 0;
+    // Layer effects (need the element's rendered pixels): blur() and drop-shadow()
+    float blurPx = 0.0f;
+    bool hasShadow = false;
+    float shadowDx = 0.0f, shadowDy = 0.0f, shadowBlur = 0.0f;
+    uint8_t shadowR = 0, shadowG = 0, shadowB = 0, shadowA = 255;
 
-    bool isIdentity() const {
-        return grayscale <= 0.001f && std::fabs(brightness - 1.0f) <= 0.001f &&
-               invert <= 0.001f && opacity >= 0.999f;
-    }
+    bool isIdentity() const { return ops.empty() && opacity >= 0.999f; }
+    bool hasLayerEffects() const { return blurPx >= 0.5f || hasShadow; }
 
     void apply(RGBColor& c, uint8_t& a) const {
         float r = static_cast<float>(c.r);
         float g = static_cast<float>(c.g);
         float b = static_cast<float>(c.b);
-        if (std::fabs(brightness - 1.0f) > 0.001f) {
-            r = std::clamp(r * brightness, 0.0f, 255.0f);
-            g = std::clamp(g * brightness, 0.0f, 255.0f);
-            b = std::clamp(b * brightness, 0.0f, 255.0f);
-        }
-        if (grayscale > 0.001f) {
-            float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-            r = r + (lum - r) * grayscale;
-            g = g + (lum - g) * grayscale;
-            b = b + (lum - b) * grayscale;
-        }
-        if (invert > 0.001f) {
-            r = r + ((255.0f - r) - r) * invert;
-            g = g + ((255.0f - g) - g) * invert;
-            b = b + ((255.0f - b) - b) * invert;
+        for (const auto& op : ops) {
+            const float v = op.second;
+            switch (op.first) {
+                case Op::Brightness:
+                    r *= v; g *= v; b *= v;
+                    break;
+                case Op::Grayscale: {
+                    float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                    r += (lum - r) * v; g += (lum - g) * v; b += (lum - b) * v;
+                    break;
+                }
+                case Op::Invert:
+                    r += ((255.0f - r) - r) * v; g += ((255.0f - g) - g) * v; b += ((255.0f - b) - b) * v;
+                    break;
+                case Op::Sepia: {
+                    float k = 1.0f - v;
+                    float nr = (0.393f + 0.607f * k) * r + (0.769f - 0.769f * k) * g + (0.189f - 0.189f * k) * b;
+                    float ng = (0.349f - 0.349f * k) * r + (0.686f + 0.314f * k) * g + (0.168f - 0.168f * k) * b;
+                    float nb = (0.272f - 0.272f * k) * r + (0.534f - 0.534f * k) * g + (0.131f + 0.869f * k) * b;
+                    r = nr; g = ng; b = nb;
+                    break;
+                }
+                case Op::Saturate: {
+                    float nr = (0.213f + 0.787f * v) * r + (0.715f - 0.715f * v) * g + (0.072f - 0.072f * v) * b;
+                    float ng = (0.213f - 0.213f * v) * r + (0.715f + 0.285f * v) * g + (0.072f - 0.072f * v) * b;
+                    float nb = (0.213f - 0.213f * v) * r + (0.715f - 0.715f * v) * g + (0.072f + 0.928f * v) * b;
+                    r = nr; g = ng; b = nb;
+                    break;
+                }
+                case Op::HueRotate: {
+                    float rad = v * kPi / 180.0f, cs = std::cos(rad), sn = std::sin(rad);
+                    float nr = (0.213f + cs * 0.787f - sn * 0.213f) * r + (0.715f - cs * 0.715f - sn * 0.715f) * g +
+                               (0.072f - cs * 0.072f + sn * 0.928f) * b;
+                    float ng = (0.213f - cs * 0.213f + sn * 0.143f) * r + (0.715f + cs * 0.285f + sn * 0.140f) * g +
+                               (0.072f - cs * 0.072f - sn * 0.283f) * b;
+                    float nb = (0.213f - cs * 0.213f - sn * 0.787f) * r + (0.715f - cs * 0.715f + sn * 0.715f) * g +
+                               (0.072f + cs * 0.928f + sn * 0.072f) * b;
+                    r = nr; g = ng; b = nb;
+                    break;
+                }
+                case Op::Contrast:
+                    r = (r - 127.5f) * v + 127.5f; g = (g - 127.5f) * v + 127.5f; b = (b - 127.5f) * v + 127.5f;
+                    break;
+            }
+            r = std::clamp(r, 0.0f, 255.0f);
+            g = std::clamp(g, 0.0f, 255.0f);
+            b = std::clamp(b, 0.0f, 255.0f);
         }
         c.r = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(r)), 0, 255));
         c.g = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(g)), 0, 255));
@@ -5390,6 +5428,13 @@ struct ActiveFilter {
         }
     }
 };
+
+static float parseCssFilterLength(const std::string& tok) {
+    std::string t = trimASCII(tok);
+    float v = std::strtof(t.c_str(), nullptr);
+    if (t.size() >= 2 && t.compare(t.size() - 2, 2, "em") == 0) v *= 16.0f;
+    return v;
+}
 
 static ActiveFilter parseCssFilterString(const std::string& raw) {
     ActiveFilter f;
@@ -5403,8 +5448,15 @@ static ActiveFilter parseCssFilterString(const std::string& raw) {
         std::string fn = low.substr(fnStart, pos - fnStart);
         while (pos < low.size() && std::isspace(static_cast<unsigned char>(low[pos]))) ++pos;
         if (pos >= low.size() || low[pos] != '(') { ++pos; continue; }
-        size_t close = low.find(')', pos + 1);
-        if (close == std::string::npos) break;
+        // Match the closing paren (drop-shadow may contain rgb(...))
+        int depth = 1;
+        size_t close = pos + 1;
+        while (close < low.size() && depth > 0) {
+            if (low[close] == '(') ++depth;
+            else if (low[close] == ')') --depth;
+            if (depth > 0) ++close;
+        }
+        if (close >= low.size()) break;
         std::string arg = trimASCII(low.substr(pos + 1, close - (pos + 1)));
         pos = close + 1;
 
@@ -5414,14 +5466,62 @@ static ActiveFilter parseCssFilterString(const std::string& raw) {
             val = std::strtof(arg.c_str(), nullptr);
             if (pct) val *= 0.01f;
         }
+        using Op = ActiveFilter::Op;
         if (fn == "grayscale") {
-            f.grayscale = std::clamp(val, 0.0f, 1.0f);
+            if (arg.empty()) val = 1.0f;
+            f.ops.push_back({Op::Grayscale, std::clamp(val, 0.0f, 1.0f)});
         } else if (fn == "brightness") {
-            f.brightness = std::clamp(val, 0.0f, 8.0f);
+            f.ops.push_back({Op::Brightness, std::clamp(val, 0.0f, 8.0f)});
         } else if (fn == "invert") {
-            f.invert = std::clamp(val, 0.0f, 1.0f);
+            f.ops.push_back({Op::Invert, std::clamp(val, 0.0f, 1.0f)});
+        } else if (fn == "sepia") {
+            f.ops.push_back({Op::Sepia, std::clamp(val, 0.0f, 1.0f)});
+        } else if (fn == "saturate") {
+            f.ops.push_back({Op::Saturate, std::clamp(val, 0.0f, 16.0f)});
+        } else if (fn == "contrast") {
+            f.ops.push_back({Op::Contrast, std::clamp(val, 0.0f, 16.0f)});
+        } else if (fn == "hue-rotate") {
+            float deg = std::strtof(arg.c_str(), nullptr);
+            if (arg.find("turn") != std::string::npos) deg *= 360.0f;
+            else if (arg.find("grad") != std::string::npos) deg *= 0.9f;
+            else if (arg.find("rad") != std::string::npos) deg *= 180.0f / kPi;
+            f.ops.push_back({Op::HueRotate, deg});
         } else if (fn == "opacity") {
             f.opacity = std::clamp(f.opacity * std::clamp(val, 0.0f, 1.0f), 0.0f, 1.0f);
+        } else if (fn == "blur") {
+            f.blurPx = std::clamp(parseCssFilterLength(arg), 0.0f, 32.0f);
+        } else if (fn == "drop-shadow") {
+            // drop-shadow(<dx> <dy> [<blur>] [<color>]) in any order of length group / color
+            std::vector<float> lens;
+            std::string colorTok;
+            size_t i = 0;
+            while (i < arg.size()) {
+                while (i < arg.size() && std::isspace(static_cast<unsigned char>(arg[i]))) ++i;
+                if (i >= arg.size()) break;
+                size_t st = i;
+                int pd = 0;
+                while (i < arg.size() && (pd > 0 || !std::isspace(static_cast<unsigned char>(arg[i])))) {
+                    if (arg[i] == '(') ++pd;
+                    else if (arg[i] == ')') --pd;
+                    ++i;
+                }
+                std::string tk = arg.substr(st, i - st);
+                if (!tk.empty() && (std::isdigit(static_cast<unsigned char>(tk[0])) || tk[0] == '-' || tk[0] == '.')) {
+                    lens.push_back(parseCssFilterLength(tk));
+                } else {
+                    colorTok = tk;
+                }
+            }
+            if (lens.size() >= 2) {
+                f.hasShadow = true;
+                f.shadowDx = std::clamp(lens[0], -64.0f, 64.0f);
+                f.shadowDy = std::clamp(lens[1], -64.0f, 64.0f);
+                f.shadowBlur = lens.size() >= 3 ? std::clamp(lens[2], 0.0f, 32.0f) : 0.0f;
+                svg::RGBA sc{0, 0, 0, 255, false, false, false, {}};
+                svg::RGBA black{0, 0, 0, 255, false, false, false, {}};
+                if (!colorTok.empty()) svg::parseSvgColor(colorTok, sc, black);
+                f.shadowR = sc.r; f.shadowG = sc.g; f.shadowB = sc.b; f.shadowA = sc.a;
+            }
         }
     }
     return f;
@@ -5467,7 +5567,8 @@ static std::string extractInlineMixBlendModeValue(const std::string& styleStr) {
     return extractInlineCssProp(styleStr, "mix-blend-mode");
 }
 
-enum class CssBlendMode : uint8_t { Normal = 0, Multiply, Screen, Overlay, Difference };
+enum class CssBlendMode : uint8_t { Normal = 0, Multiply, Screen, Overlay, Difference,
+                                    Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Exclusion };
 
 static CssBlendMode parseCssBlendModeString(const std::string& raw) {
     std::string low = toLowerASCII(trimASCII(raw));
@@ -5475,6 +5576,13 @@ static CssBlendMode parseCssBlendModeString(const std::string& raw) {
     if (low == "screen")     return CssBlendMode::Screen;
     if (low == "overlay")    return CssBlendMode::Overlay;
     if (low == "difference") return CssBlendMode::Difference;
+    if (low == "darken")      return CssBlendMode::Darken;
+    if (low == "lighten")     return CssBlendMode::Lighten;
+    if (low == "color-dodge") return CssBlendMode::ColorDodge;
+    if (low == "color-burn")  return CssBlendMode::ColorBurn;
+    if (low == "hard-light")  return CssBlendMode::HardLight;
+    if (low == "soft-light")  return CssBlendMode::SoftLight;
+    if (low == "exclusion")   return CssBlendMode::Exclusion;
     return CssBlendMode::Normal;
 }
 
@@ -5582,6 +5690,33 @@ static inline uint8_t blendChannelCss(uint8_t d, uint8_t s, CssBlendMode mode) {
             return static_cast<uint8_t>(255u - ((2u * static_cast<uint32_t>(255u - d) * static_cast<uint32_t>(255u - s) + 127u) / 255u));
         case CssBlendMode::Difference:
             return static_cast<uint8_t>((d >= s) ? (d - s) : (s - d));
+        case CssBlendMode::Darken:
+            return std::min(d, s);
+        case CssBlendMode::Lighten:
+            return std::max(d, s);
+        case CssBlendMode::ColorDodge:
+            if (d == 0) return 0;
+            if (s == 255) return 255;
+            return static_cast<uint8_t>(std::min(255u, (static_cast<uint32_t>(d) * 255u) / (255u - s)));
+        case CssBlendMode::ColorBurn:
+            if (d == 255) return 255;
+            if (s == 0) return 0;
+            return static_cast<uint8_t>(255u - std::min(255u, (static_cast<uint32_t>(255u - d) * 255u) / s));
+        case CssBlendMode::HardLight:
+            if (s < 128u) return static_cast<uint8_t>((2u * static_cast<uint32_t>(d) * static_cast<uint32_t>(s) + 127u) / 255u);
+            return static_cast<uint8_t>(255u - ((2u * static_cast<uint32_t>(255u - d) * static_cast<uint32_t>(255u - s) + 127u) / 255u));
+        case CssBlendMode::SoftLight: {
+            float cb = static_cast<float>(d) / 255.0f, cs = static_cast<float>(s) / 255.0f, out;
+            if (cs <= 0.5f) out = cb - (1.0f - 2.0f * cs) * cb * (1.0f - cb);
+            else {
+                float dd = (cb <= 0.25f) ? ((16.0f * cb - 12.0f) * cb + 4.0f) * cb : std::sqrt(cb);
+                out = cb + (2.0f * cs - 1.0f) * (dd - cb);
+            }
+            return static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(out * 255.0f)), 0, 255));
+        }
+        case CssBlendMode::Exclusion:
+            return static_cast<uint8_t>(std::clamp(static_cast<int>(d) + static_cast<int>(s) -
+                                                   (2 * static_cast<int>(d) * static_cast<int>(s) + 127) / 255, 0, 255));
         default:
             return s;
     }
@@ -5660,8 +5795,12 @@ struct ClipVal {
 };
 
 struct ActiveClipPath {
-    enum class Kind { None, Inset, Circle, Ellipse };
+    enum class Kind { None, Inset, Circle, Ellipse, Shape };
     Kind kind = Kind::None;
+    // Kind::Shape: SVG path() data in px, or polygon() vertices (each coordinate px or % of the box)
+    std::string pathData;
+    std::vector<std::pair<ClipVal, ClipVal>> polyPts;
+    bool evenOdd = false;
     ClipVal top, right, bottom, left, roundR;
     ClipVal r, rx, ry;
     ClipVal cx{50.0f, true}, cy{50.0f, true};
@@ -5688,6 +5827,36 @@ static ActiveClipPath parseCssClipPathString(const std::string& raw) {
     ActiveClipPath cp;
     std::string low = toLowerASCII(trimASCII(raw));
     if (low.empty() || low == "none") return cp;
+    if (low.rfind("path(", 0) == 0) {
+        std::string rt = trimASCII(raw);
+        size_t q0 = rt.find_first_of("\"'");
+        size_t q1 = (q0 == std::string::npos) ? std::string::npos : rt.find(rt[q0], q0 + 1);
+        if (q1 == std::string::npos) return cp;
+        cp.kind = ActiveClipPath::Kind::Shape;
+        cp.pathData = rt.substr(q0 + 1, q1 - q0 - 1);
+        cp.evenOdd = (low.find("evenodd") != std::string::npos && low.find("evenodd") < q0);
+        return cp;
+    }
+    if (low.rfind("polygon(", 0) == 0) {
+        size_t op0 = low.find('('), cl0 = low.rfind(')');
+        if (cl0 == std::string::npos || cl0 <= op0) return cp;
+        std::string body = low.substr(op0 + 1, cl0 - op0 - 1);
+        if (body.find("evenodd") != std::string::npos) {
+            cp.evenOdd = true;
+            body = body.substr(body.find(',') == std::string::npos ? body.size() : body.find(',') + 1);
+        } else if (body.find("nonzero") != std::string::npos) {
+            body = body.substr(body.find(',') == std::string::npos ? body.size() : body.find(',') + 1);
+        }
+        std::stringstream ss(body);
+        std::string pt;
+        while (std::getline(ss, pt, ',')) {
+            std::istringstream ps(pt);
+            std::string xs, ys;
+            if (ps >> xs >> ys) cp.polyPts.push_back({parseClipValToken(xs), parseClipValToken(ys)});
+        }
+        if (cp.polyPts.size() >= 3) cp.kind = ActiveClipPath::Kind::Shape;
+        return cp;
+    }
     size_t op = low.find('(');
     size_t cl = low.rfind(')');
     if (op == std::string::npos || cl == std::string::npos || cl <= op) return cp;
@@ -7193,7 +7362,7 @@ public:
         litehtml::html_tag::compute_styles(recursive);
         // CSS `filter`, `clip-path`, `backdrop-filter`, and `mix-blend-mode` create a stacking context;
         // ensuring opacity < 1.0 (0.9995 rounds identically to 255/255) lets litehtml wrap this element AND children!
-        if ((!filter_.isIdentity() || clipPath_.isActive() || blendMode_ != CssBlendMode::Normal) &&
+        if ((!filter_.isIdentity() || filter_.hasLayerEffects() || clipPath_.isActive() || blendMode_ != CssBlendMode::Normal) &&
             m_css->get_opacity() >= 1.0f) {
             m_css->set_opacity(0.9995f);
         }
@@ -7420,6 +7589,7 @@ public:
     int currentScrollY = 0;
     int iframeDepth = 0;
     bool skipPaint = false;
+    bool loadImages = true;   // Text-Only mode: false skips fetching remote images (CSS backgrounds too)
     bool inTextShadow = false;
     bool modalBackdropDrawn = false;
     std::string caption;
@@ -7551,11 +7721,46 @@ public:
         ActiveClipPath shape;
         float bx = 0.0f, by = 0.0f, bw = 0.0f, bh = 0.0f;
         size_t opacityDepth = 0;
+        // Kind::Shape coverage mask in border-box pixel space (built once when the clip is pushed)
+        std::shared_ptr<std::vector<uint8_t>> shapeMask;
+        int maskW = 0, maskH = 0;
+
+        void buildShapeMask() {
+            if (shape.kind != ActiveClipPath::Kind::Shape) return;
+            maskW = std::clamp(static_cast<int>(std::ceil(bw)), 1, 4096);
+            maskH = std::clamp(static_cast<int>(std::ceil(bh)), 1, 4096);
+            std::vector<svg::SubPath> subs;
+            if (!shape.pathData.empty()) {
+                subs = svg::parsePathData(shape.pathData);
+            } else if (shape.polyPts.size() >= 3) {
+                svg::SubPath sp;
+                sp.closed = true;
+                for (const auto& pt : shape.polyPts) sp.pts.push_back({pt.first.resolve(bw), pt.second.resolve(bh)});
+                subs.push_back(std::move(sp));
+            }
+            std::vector<uint8_t> rgba(static_cast<size_t>(maskW) * static_cast<size_t>(maskH) * 4u, 0);
+            if (!subs.empty()) {
+                for (auto& sp : subs) sp.closed = true;
+                svg::RGBA white{255, 255, 255, 255, false, false, false, {}};
+                svg::Mat2D ident;
+                svg::rasterizeSubpaths(rgba, maskW, maskH, subs, ident, white, 1.0f, shape.evenOdd);
+            }
+            auto m = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(maskW) * static_cast<size_t>(maskH));
+            for (size_t i = 0; i < m->size(); ++i) (*m)[i] = rgba[i * 4u + 3u];
+            shapeMask = std::move(m);
+        }
 
         float sample(int gx, int gy) const {
             if (bw <= 0.0f || bh <= 0.0f) return 0.0f;
             float fx = static_cast<float>(gx) + 0.5f;
             float fy = static_cast<float>(gy) + 0.5f;
+            if (shape.kind == ActiveClipPath::Kind::Shape) {
+                if (!shapeMask) return 1.0f;
+                int lx = static_cast<int>(std::floor(fx - bx));
+                int ly = static_cast<int>(std::floor(fy - by));
+                if (lx < 0 || ly < 0 || lx >= maskW || ly >= maskH) return 0.0f;
+                return static_cast<float>((*shapeMask)[static_cast<size_t>(ly) * static_cast<size_t>(maskW) + static_cast<size_t>(lx)]) / 255.0f;
+            }
             if (shape.kind == ActiveClipPath::Kind::Inset) {
                 float t = shape.top.resolve(bh);
                 float r = shape.right.resolve(bw);
@@ -7652,11 +7857,15 @@ public:
         CssBlendMode mode = CssBlendMode::Normal;
         size_t opacityDepth = 0;
         std::vector<uint8_t> backdropRgb;
+        bool hasFx = false;       // CSS filter blur() / drop-shadow() applied to the element's pixels
+        ActiveFilter fx;
     };
     std::vector<ActiveBlendLayer> blendStack;
 
-    void pushBlendLayer(int gx0, int gy0, int gx1, int gy1, CssBlendMode mode, size_t opDepth) {
-        if (!qd_.colorMode() || mode == CssBlendMode::Normal) return;
+    void pushBlendLayer(int gx0, int gy0, int gx1, int gy1, CssBlendMode mode, size_t opDepth,
+                        const ActiveFilter* fx = nullptr) {
+        const bool wantFx = (fx && fx->hasLayerEffects());
+        if (!qd_.colorMode() || (mode == CssBlendMode::Normal && !wantFx)) return;
         int sw = qd_.screenWidth();
         int sh = qd_.screenHeight();
         int x0 = std::clamp(gx0, 0, sw);
@@ -7670,6 +7879,7 @@ public:
         bl.x0 = x0; bl.y0 = y0; bl.x1 = x1; bl.y1 = y1;
         bl.mode = mode;
         bl.opacityDepth = opDepth;
+        if (wantFx) { bl.hasFx = true; bl.fx = *fx; }
         bl.backdropRgb.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
         const uint8_t* cfb = qd_.colorFramebuffer();
         for (int y = 0; y < h; ++y) {
@@ -7697,6 +7907,10 @@ public:
         int w = bl.x1 - bl.x0;
         int h = bl.y1 - bl.y0;
         const uint8_t* cfb = qd_.colorFramebuffer();
+        if (bl.hasFx) {
+            compositeEffectLayer(bl);
+            return;
+        }
         for (int y = 0; y < h; ++y) {
             const uint8_t* curRow = cfb + static_cast<size_t>((bl.y0 + y) * sw + bl.x0) * 3u;
             const uint8_t* bgRow  = bl.backdropRgb.data() + static_cast<size_t>(y * w) * 3u;
@@ -7717,6 +7931,89 @@ public:
             }
         }
     }
+    // filter: blur() / drop-shadow(): extract the element's pixels (sentinel-detected) into a premultiplied
+    // RGBA layer, blur / build the offset shadow, then composite shadow + element over the saved backdrop.
+    void compositeEffectLayer(const ActiveBlendLayer& bl) {
+        const int sw = qd_.screenWidth();
+        const int w = bl.x1 - bl.x0;
+        const int h = bl.y1 - bl.y0;
+        const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+        const uint8_t* cfb = qd_.colorFramebuffer();
+        std::vector<uint8_t> elem(n * 4u, 0);
+        for (int y = 0; y < h; ++y) {
+            const uint8_t* curRow = cfb + static_cast<size_t>((bl.y0 + y) * sw + bl.x0) * 3u;
+            const uint8_t* bgRow = bl.backdropRgb.data() + static_cast<size_t>(y * w) * 3u;
+            for (int x = 0; x < w; ++x) {
+                const uint8_t* c = curRow + x * 3;
+                const uint8_t* d = bgRow + x * 3;
+                if (c[0] == static_cast<uint8_t>(d[0] ^ 1u) && c[1] == static_cast<uint8_t>(d[1] ^ 2u) &&
+                    c[2] == static_cast<uint8_t>(d[2] ^ 1u)) continue;
+                uint8_t* e = elem.data() + (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4u;
+                e[0] = c[0]; e[1] = c[1]; e[2] = c[2]; e[3] = 255;
+            }
+        }
+        std::vector<uint8_t> shadow;
+        if (bl.fx.hasShadow) {
+            shadow.assign(n * 4u, 0);
+            const int ox = static_cast<int>(std::lround(bl.fx.shadowDx));
+            const int oy = static_cast<int>(std::lround(bl.fx.shadowDy));
+            for (int y = 0; y < h; ++y) {
+                int sy = y - oy;
+                if (sy < 0 || sy >= h) continue;
+                for (int x = 0; x < w; ++x) {
+                    int sx = x - ox;
+                    if (sx < 0 || sx >= w) continue;
+                    unsigned ea = elem[(static_cast<size_t>(sy) * static_cast<size_t>(w) + static_cast<size_t>(sx)) * 4u + 3u];
+                    if (!ea) continue;
+                    unsigned a = (ea * bl.fx.shadowA + 127u) / 255u;
+                    uint8_t* d = shadow.data() + (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4u;
+                    d[0] = static_cast<uint8_t>((bl.fx.shadowR * a + 127u) / 255u);
+                    d[1] = static_cast<uint8_t>((bl.fx.shadowG * a + 127u) / 255u);
+                    d[2] = static_cast<uint8_t>((bl.fx.shadowB * a + 127u) / 255u);
+                    d[3] = static_cast<uint8_t>(a);
+                }
+            }
+            int srad = static_cast<int>(std::lround(bl.fx.shadowBlur));
+            if (srad > 0) svg::boxBlurRgba(shadow, w, h, srad, srad);
+        }
+        // elem holds straight colors with alpha 0/255 -> premultiply is identity; blur keeps it premultiplied
+        int brad = static_cast<int>(std::lround(bl.fx.blurPx));
+        if (brad > 0) svg::boxBlurRgba(elem, w, h, brad, brad);
+        for (int y = 0; y < h; ++y) {
+            const uint8_t* bgRow = bl.backdropRgb.data() + static_cast<size_t>(y * w) * 3u;
+            for (int x = 0; x < w; ++x) {
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                float r = bgRow[x * 3 + 0], g = bgRow[x * 3 + 1], b = bgRow[x * 3 + 2];
+                if (!shadow.empty() && shadow[i * 4u + 3u]) {
+                    float sa = shadow[i * 4u + 3u] / 255.0f;
+                    r = shadow[i * 4u + 0] + r * (1.0f - sa);
+                    g = shadow[i * 4u + 1] + g * (1.0f - sa);
+                    b = shadow[i * 4u + 2] + b * (1.0f - sa);
+                }
+                const uint8_t* e = elem.data() + i * 4u;
+                if (e[3]) {
+                    float ea = e[3] / 255.0f;
+                    float cr = std::min(255.0f, e[0] / ea), cg = std::min(255.0f, e[1] / ea), cb = std::min(255.0f, e[2] / ea);
+                    if (bl.mode != CssBlendMode::Normal) {
+                        auto dr = static_cast<uint8_t>(std::lround(std::clamp(r, 0.0f, 255.0f)));
+                        auto dg = static_cast<uint8_t>(std::lround(std::clamp(g, 0.0f, 255.0f)));
+                        auto db = static_cast<uint8_t>(std::lround(std::clamp(b, 0.0f, 255.0f)));
+                        cr = blendChannelCss(dr, static_cast<uint8_t>(std::lround(cr)), bl.mode);
+                        cg = blendChannelCss(dg, static_cast<uint8_t>(std::lround(cg)), bl.mode);
+                        cb = blendChannelCss(db, static_cast<uint8_t>(std::lround(cb)), bl.mode);
+                    }
+                    r = cr * ea + r * (1.0f - ea);
+                    g = cg * ea + g * (1.0f - ea);
+                    b = cb * ea + b * (1.0f - ea);
+                }
+                qd_.setPixelRGBGlobal(bl.x0 + x, bl.y0 + y, {
+                    static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(r)), 0, 255)),
+                    static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(g)), 0, 255)),
+                    static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(b)), 0, 255))});
+            }
+        }
+    }
+
     float currentOpacity() const {
         float a = 1.0f;
         for (float v : opacityStack) a *= v;
@@ -8424,6 +8721,7 @@ public:
     litehtml::uint_ptr load_image(const std::string& src, const std::string& baseurl, bool) override {
         std::string url = resolveImgUrl(src, baseurl);
         if (url.empty()) return 0;
+        if (!loadImages && (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0)) return 0;
 
         litehtml::uint_ptr id = 0;
         bool needFetch = false;
@@ -10415,8 +10713,19 @@ void FilteredElement::draw_background(litehtml::uint_ptr hdc, litehtml::pixel_t 
         if (backdropBlurPx_ >= 0.5f && bx0 < bx1 && by0 < by1) {
             applyBackdropBlurRegion(owner_->qd(), bx0, by0, bx1, by1, backdropBlurPx_);
         }
-        if (blendMode_ != CssBlendMode::Normal && !owner_->opacityStack.empty() && bx0 < bx1 && by0 < by1) {
-            owner_->pushBlendLayer(bx0, by0, bx1, by1, blendMode_, owner_->opacityStack.size());
+        const bool fxLayer = filter_.hasLayerEffects();
+        if ((blendMode_ != CssBlendMode::Normal || fxLayer) && !owner_->opacityStack.empty() && bx0 < bx1 && by0 < by1) {
+            if (fxLayer) {
+                // Grow the layer so blur and the offset shadow can spread outside the border box
+                int spread = static_cast<int>(std::ceil(filter_.blurPx * 2.0f + filter_.shadowBlur * 2.0f)) + 2;
+                int sdx = static_cast<int>(std::ceil(std::fabs(filter_.shadowDx)));
+                int sdy = static_cast<int>(std::ceil(std::fabs(filter_.shadowDy)));
+                bx0 = std::max(cb.x0, bx0 - spread - sdx);
+                by0 = std::max(cb.y0, by0 - spread - sdy);
+                bx1 = std::min(cb.x1, bx1 + spread + sdx);
+                by1 = std::min(cb.y1, by1 + spread + sdy);
+            }
+            owner_->pushBlendLayer(bx0, by0, bx1, by1, blendMode_, owner_->opacityStack.size(), fxLayer ? &filter_ : nullptr);
         }
     }
     litehtml::html_tag::draw_background(hdc, x, y, clip, clip_chain, ri);
@@ -10447,6 +10756,7 @@ void FilteredElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml
     cpi.by = static_cast<float>(gyOff) + bpos.y.value();
     cpi.bw = bpos.width.value();
     cpi.bh = bpos.height.value();
+    if (hasCp) cpi.buildShapeMask();
 
     if (!owner_->opacityStack.empty()) {
         size_t depth = owner_->opacityStack.size();
@@ -10475,7 +10785,7 @@ void FilteredImageElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, lit
     bool hasF = (owner_ && !filter_.isIdentity());
     bool hasCp = (owner_ && clipPath_.isActive());
     bool hasBm = (owner_ && blendMode_ != CssBlendMode::Normal);
-    if (!owner_ || owner_->skipPaint || (!hasF && !hasCp && !hasBm)) {
+    if (!owner_ || owner_->skipPaint || (!hasF && !hasCp && !hasBm && !filter_.hasLayerEffects())) {
         litehtml::el_image::draw(hdc, x, y, clip, clip_chain, ri);
         return;
     }
@@ -10493,17 +10803,27 @@ void FilteredImageElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, lit
     cpi.by = static_cast<float>(gyOff) + bpos.y.value();
     cpi.bw = bpos.width.value();
     cpi.bh = bpos.height.value();
+    if (hasCp) cpi.buildShapeMask();
 
     bool pushedBlend = false;
-    if (hasBm) {
+    const bool fxLayer = (owner_ && filter_.hasLayerEffects());
+    if (hasBm || fxLayer) {
         ActiveClipBox cb = computeClipBox(owner_->qd(), owner_->originOffsetX + tdx, owner_->originOffsetY + tdy, clip_chain);
         int bx0 = std::max(cb.x0, gxOff + static_cast<int>(std::floor(bpos.x.value())));
         int by0 = std::max(cb.y0, gyOff + static_cast<int>(std::floor(bpos.y.value())));
         int bx1 = std::min(cb.x1, gxOff + static_cast<int>(std::ceil(bpos.x.value() + bpos.width.value())));
         int by1 = std::min(cb.y1, gyOff + static_cast<int>(std::ceil(bpos.y.value() + bpos.height.value())));
+        if (fxLayer) {
+            int spread = static_cast<int>(std::ceil(filter_.blurPx * 2.0f + filter_.shadowBlur * 2.0f)) + 2;
+            bx0 = std::max(cb.x0, bx0 - spread - static_cast<int>(std::ceil(std::fabs(filter_.shadowDx))));
+            by0 = std::max(cb.y0, by0 - spread - static_cast<int>(std::ceil(std::fabs(filter_.shadowDy))));
+            bx1 = std::min(cb.x1, bx1 + spread + static_cast<int>(std::ceil(std::fabs(filter_.shadowDx))));
+            by1 = std::min(cb.y1, by1 + spread + static_cast<int>(std::ceil(std::fabs(filter_.shadowDy))));
+        }
         if (bx0 < bx1 && by0 < by1) {
-            owner_->pushBlendLayer(bx0, by0, bx1, by1, blendMode_, 0);
-            pushedBlend = true;
+            const size_t before = owner_->blendStack.size();
+            owner_->pushBlendLayer(bx0, by0, bx1, by1, blendMode_, 0, fxLayer ? &filter_ : nullptr);
+            pushedBlend = owner_->blendStack.size() > before;
         }
     }
     if (hasF) owner_->filterStack.push_back(filter_);
@@ -12971,6 +13291,111 @@ static JSValue jsIdbOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* arg
         return JS_NewStringLen(ctx, json.data(), json.size());
     }
     return JS_NULL;
+}
+
+// HMAC (RFC 2104) & PBKDF2 (RFC 8018) over the pure C++ SHA family for crypto.subtle sign/verify/deriveBits
+static std::vector<uint8_t> shaDigestByName(const std::string& alg, const uint8_t* data, size_t len) {
+    static const uint8_t kEmpty[1] = {0};
+    if (!data) data = kEmpty;
+    if (alg == "SHA-1") return computeSha1(data, len);
+    if (alg == "SHA-384") return computeSha512Family(data, len, true);
+    if (alg == "SHA-512") return computeSha512Family(data, len, false);
+    return computeSha256(data, len);
+}
+
+static size_t shaBlockSize(const std::string& alg) {
+    return (alg == "SHA-384" || alg == "SHA-512") ? 128u : 64u;
+}
+
+static std::vector<uint8_t> computeHmac(const std::string& alg, const std::vector<uint8_t>& key, const uint8_t* msg, size_t msgLen) {
+    const size_t block = shaBlockSize(alg);
+    std::vector<uint8_t> k = key;
+    if (k.size() > block) k = shaDigestByName(alg, k.data(), k.size());
+    k.resize(block, 0);
+    std::vector<uint8_t> inner(block + msgLen);
+    for (size_t i = 0; i < block; ++i) inner[i] = static_cast<uint8_t>(k[i] ^ 0x36u);
+    if (msgLen) std::memcpy(inner.data() + block, msg, msgLen);
+    std::vector<uint8_t> ih = shaDigestByName(alg, inner.data(), inner.size());
+    std::vector<uint8_t> outer(block + ih.size());
+    for (size_t i = 0; i < block; ++i) outer[i] = static_cast<uint8_t>(k[i] ^ 0x5Cu);
+    std::memcpy(outer.data() + block, ih.data(), ih.size());
+    return shaDigestByName(alg, outer.data(), outer.size());
+}
+
+static std::vector<uint8_t> computePbkdf2(const std::string& alg, const std::vector<uint8_t>& password,
+                                          const std::vector<uint8_t>& salt, uint32_t iterations, size_t outLen) {
+    std::vector<uint8_t> out;
+    out.reserve(outLen);
+    uint32_t blockIdx = 1;
+    while (out.size() < outLen) {
+        std::vector<uint8_t> s = salt;
+        s.push_back(static_cast<uint8_t>((blockIdx >> 24) & 0xFFu));
+        s.push_back(static_cast<uint8_t>((blockIdx >> 16) & 0xFFu));
+        s.push_back(static_cast<uint8_t>((blockIdx >> 8) & 0xFFu));
+        s.push_back(static_cast<uint8_t>(blockIdx & 0xFFu));
+        std::vector<uint8_t> u = computeHmac(alg, password, s.data(), s.size());
+        std::vector<uint8_t> t = u;
+        for (uint32_t it = 1; it < iterations; ++it) {
+            u = computeHmac(alg, password, u.data(), u.size());
+            for (size_t i = 0; i < t.size(); ++i) t[i] ^= u[i];
+        }
+        for (size_t i = 0; i < t.size() && out.size() < outLen; ++i) out.push_back(t[i]);
+        ++blockIdx;
+    }
+    return out;
+}
+
+static std::vector<uint8_t> jsArrayBufferBytes(JSContext* ctx, JSValueConst v) {
+    size_t len = 0;
+    uint8_t* p = JS_GetArrayBuffer(ctx, &len, v);
+    if (!p) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return {};
+    }
+    return std::vector<uint8_t>(p, p + len);
+}
+
+static std::string normalizeShaName(JSContext* ctx, JSValueConst v) {
+    const char* s = JS_ToCString(ctx, v);
+    std::string a = s ? s : "";
+    if (s) JS_FreeCString(ctx, s);
+    for (char& c : a) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (a == "SHA1") a = "SHA-1";
+    else if (a == "SHA256") a = "SHA-256";
+    else if (a == "SHA384") a = "SHA-384";
+    else if (a == "SHA512") a = "SHA-512";
+    return a;
+}
+
+// __macweb_hmac(hash, keyArrayBuffer, dataArrayBuffer) -> ArrayBuffer
+static JSValue jsHmac(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 3) return JS_ThrowTypeError(ctx, "hmac requires (hash, key, data)");
+    std::string alg = normalizeShaName(ctx, argv[0]);
+    if (alg != "SHA-1" && alg != "SHA-256" && alg != "SHA-384" && alg != "SHA-512") {
+        return JS_ThrowTypeError(ctx, "Unsupported HMAC hash");
+    }
+    std::vector<uint8_t> key = jsArrayBufferBytes(ctx, argv[1]);
+    std::vector<uint8_t> data = jsArrayBufferBytes(ctx, argv[2]);
+    std::vector<uint8_t> mac = computeHmac(alg, key, data.data(), data.size());
+    return JS_NewArrayBufferCopy(ctx, mac.data(), mac.size());
+}
+
+// __macweb_pbkdf2(hash, passwordAB, saltAB, iterations, lengthBits) -> ArrayBuffer
+static JSValue jsPbkdf2(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 5) return JS_ThrowTypeError(ctx, "pbkdf2 requires (hash, password, salt, iterations, length)");
+    std::string alg = normalizeShaName(ctx, argv[0]);
+    if (alg != "SHA-1" && alg != "SHA-256" && alg != "SHA-384" && alg != "SHA-512") {
+        return JS_ThrowTypeError(ctx, "Unsupported PBKDF2 hash");
+    }
+    std::vector<uint8_t> pass = jsArrayBufferBytes(ctx, argv[1]);
+    std::vector<uint8_t> salt = jsArrayBufferBytes(ctx, argv[2]);
+    double itD = 0.0, bitsD = 0.0;
+    JS_ToFloat64(ctx, &itD, argv[3]);
+    JS_ToFloat64(ctx, &bitsD, argv[4]);
+    if (!(itD >= 1.0) || itD > 5000000.0) return JS_ThrowRangeError(ctx, "PBKDF2 iterations out of range");
+    if (!(bitsD >= 8.0) || bitsD > 65536.0 || std::fmod(bitsD, 8.0) != 0.0) return JS_ThrowRangeError(ctx, "PBKDF2 length must be a positive multiple of 8");
+    std::vector<uint8_t> out = computePbkdf2(alg, pass, salt, static_cast<uint32_t>(itD), static_cast<size_t>(bitsD / 8.0));
+    return JS_NewArrayBufferCopy(ctx, out.data(), out.size());
 }
 
 static JSValue jsNativeFetchSync(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
@@ -15930,10 +16355,177 @@ static const char* kWebApiPolyfillJS = R"JS(
   var __voidTagSet = { AREA:1, BASE:1, BR:1, COL:1, EMBED:1, HR:1, IMG:1, INPUT:1, LINK:1, META:1, PARAM:1, SOURCE:1, TRACK:1, WBR:1 };
 
   // Propagate a JS-appended child's re-render (e.g. custom element attributeChangedCallback) into its tracked parent!
+  // Re-render a mutated node: walks up to the outermost JS-inserted ancestor under a tracked page element
+  // (or a page-backed table) so deep subtree edits (rows, cells, nested appends) reach the page.
   function refreshChildInTrackedParent(node) {
-    var p = node ? node.parentNode : null;
-    if (!p || !p.__trackedPageEl || !node.__insertedHtml || typeof p.__replaceChildHtml !== 'function') return;
-    p.__replaceChildHtml(node.__insertedHtml, serializeNodeToHtml(node), node);
+    var cur = node, depth = 0;
+    while (cur && depth < 32) {
+      var p = cur.parentNode;
+      if (!p) return;
+      if (p.__tblPageBacked && typeof p.__tblResync === 'function') { p.__tblResync(); return; }
+      if (p.__trackedPageEl) {
+        if (cur.__insertedHtml && typeof p.__replaceChildHtml === 'function') {
+          p.__replaceChildHtml(cur.__insertedHtml, serializeNodeToHtml(cur), cur);
+        }
+        return;
+      }
+      cur = p;
+      depth++;
+    }
+  }
+  // ===== HTMLTableElement / HTMLTableSectionElement / HTMLTableRowElement / HTMLTableCellElement API =====
+  function __tblRawInsertBefore(parent, node, ref) {
+    node.parentNode = parent; node.parentElement = parent;
+    var ni = ref ? parent.childNodes.indexOf(ref) : -1;
+    if (ni >= 0) parent.childNodes.splice(ni, 0, node); else parent.childNodes.push(node);
+    var ci = ref ? parent.children.indexOf(ref) : -1;
+    if (ci >= 0) parent.children.splice(ci, 0, node); else parent.children.push(node);
+  }
+  function __tblRawRemove(node) {
+    var p = node && node.parentNode;
+    if (!p) return;
+    var i = p.childNodes.indexOf(node); if (i >= 0) p.childNodes.splice(i, 1);
+    i = p.children.indexOf(node); if (i >= 0) p.children.splice(i, 1);
+    node.parentNode = null; node.parentElement = null;
+  }
+  function __tblCollection(arr) {
+    arr.item = function(i) { return this[i] || null; };
+    arr.namedItem = function(n) {
+      for (var i = 0; i < this.length; i++) if (this[i].id === n || (this[i].getAttribute && this[i].getAttribute('name') === n)) return this[i];
+      return null;
+    };
+    return arr;
+  }
+  // Page-source tables expose their real row/cell structure: parse the light DOM once and keep it in sync
+  function __tblEnsure(t) {
+    if (!t.__trackedPageEl || t.__tblPageBacked || t.children.length) return;
+    var src = (t.__dirtyHtml || t.__jsChildManaged) ? t.innerHTML : (t.__lightDomHtml || t.innerHTML || '');
+    if (!src) return;
+    var parsed = parseHtmlIntoTree(String(src));
+    var nodes = parsed.body.childNodes.slice();
+    t.childNodes = []; t.children = [];
+    for (var i = 0; i < nodes.length; i++) {
+      nodes[i].parentNode = t; nodes[i].parentElement = t;
+      t.childNodes.push(nodes[i]);
+      if (nodes[i].nodeType === 1) t.children.push(nodes[i]);
+    }
+    t.__tblPageBacked = true;
+    t.__tblResync = function() {
+      var kids = this.childNodes.slice(), els = this.children.slice(), html = '';
+      for (var k = 0; k < kids.length; k++) html += serializeNodeToHtml(kids[k]);
+      this.innerHTML = html;
+      this.childNodes = kids; this.children = els;
+    };
+  }
+  function __tblTable(n) { var p = n, d = 0; while (p && d < 16) { if (p.tagName === 'TABLE') return p; p = p.parentNode; d++; } return null; }
+  function __tblRows(t) {
+    __tblEnsure(t);
+    var heads = [], bodies = [], foots = [], out = [];
+    for (var i = 0; i < t.children.length; i++) {
+      var c = t.children[i];
+      if (c.tagName === 'THEAD') heads.push(c); else if (c.tagName === 'TFOOT') foots.push(c);
+      else if (c.tagName === 'TBODY' || c.tagName === 'TR') bodies.push(c);
+    }
+    var add = function(sec) {
+      if (sec.tagName === 'TR') { out.push(sec); return; }
+      for (var j = 0; j < sec.children.length; j++) if (sec.children[j].tagName === 'TR') out.push(sec.children[j]);
+    };
+    heads.forEach(add); bodies.forEach(add); foots.forEach(add);
+    return out;
+  }
+  function __tblIndexErr() { return (typeof g.DOMException === 'function') ? new g.DOMException('The index is not in the allowed range.', 'IndexSizeError') : new RangeError('IndexSizeError'); }
+  function __tblFirst(t, tag) { __tblEnsure(t); for (var i = 0; i < t.children.length; i++) if (t.children[i].tagName === tag) return t.children[i]; return null; }
+  function installTableApi(el) {
+    var up = el.tagName;
+    var def = function(name, getter) { Object.defineProperty(el, name, { get: getter, configurable: true, enumerable: false }); };
+    if (up === 'TABLE') {
+      def('rows', function() { return __tblCollection(__tblRows(this)); });
+      def('tBodies', function() { __tblEnsure(this); return __tblCollection(this.children.filter(function(c) { return c.tagName === 'TBODY'; })); });
+      def('tHead', function() { return __tblFirst(this, 'THEAD'); });
+      def('tFoot', function() { return __tblFirst(this, 'TFOOT'); });
+      def('caption', function() { return __tblFirst(this, 'CAPTION'); });
+      el.insertRow = function(index) {
+        __tblEnsure(this);
+        var rows = __tblRows(this);
+        index = (index === undefined) ? -1 : Number(index);
+        if (index < -1 || index > rows.length) throw __tblIndexErr();
+        var tr = doc.createElement('tr');
+        if (!rows.length) {
+          var tbs = this.children.filter(function(c) { return c.tagName === 'TBODY'; });
+          var tb = tbs.length ? tbs[tbs.length - 1] : null;
+          if (!tb) { tb = doc.createElement('tbody'); __tblRawInsertBefore(this, tb, null); }
+          __tblRawInsertBefore(tb, tr, null);
+        } else if (index === -1 || index === rows.length) {
+          __tblRawInsertBefore(rows[rows.length - 1].parentNode, tr, null);
+        } else {
+          __tblRawInsertBefore(rows[index].parentNode, tr, rows[index]);
+        }
+        refreshChildInTrackedParent(tr);
+        return tr;
+      };
+      el.deleteRow = function(index) {
+        var rows = __tblRows(this);
+        index = Number(index);
+        if (index === -1) { if (!rows.length) return; index = rows.length - 1; }
+        if (index < 0 || index >= rows.length) throw __tblIndexErr();
+        var r = rows[index], par = r.parentNode;
+        __tblRawRemove(r);
+        refreshChildInTrackedParent(par.children[0] || par);
+        if (par === this || !par.parentNode) refreshChildInTrackedParent(this.children[0] || this);
+        if (this.__tblPageBacked) this.__tblResync();
+      };
+      el.createTBody = function() { __tblEnsure(this); var tb = doc.createElement('tbody'); __tblRawInsertBefore(this, tb, __tblFirst(this, 'TFOOT')); refreshChildInTrackedParent(tb); return tb; };
+      el.createTHead = function() { var h = __tblFirst(this, 'THEAD'); if (h) return h; h = doc.createElement('thead'); __tblRawInsertBefore(this, h, this.children[0] || null); refreshChildInTrackedParent(h); return h; };
+      el.createTFoot = function() { var f = __tblFirst(this, 'TFOOT'); if (f) return f; f = doc.createElement('tfoot'); __tblRawInsertBefore(this, f, null); refreshChildInTrackedParent(f); return f; };
+      el.createCaption = function() { var c = __tblFirst(this, 'CAPTION'); if (c) return c; c = doc.createElement('caption'); __tblRawInsertBefore(this, c, this.children[0] || null); refreshChildInTrackedParent(c); return c; };
+      el.deleteTHead = function() { var h = __tblFirst(this, 'THEAD'); if (h) { __tblRawRemove(h); if (this.__tblPageBacked) this.__tblResync(); else refreshChildInTrackedParent(this.children[0] || this); } };
+      el.deleteTFoot = function() { var f = __tblFirst(this, 'TFOOT'); if (f) { __tblRawRemove(f); if (this.__tblPageBacked) this.__tblResync(); else refreshChildInTrackedParent(this.children[0] || this); } };
+      el.deleteCaption = function() { var c = __tblFirst(this, 'CAPTION'); if (c) { __tblRawRemove(c); if (this.__tblPageBacked) this.__tblResync(); else refreshChildInTrackedParent(this.children[0] || this); } };
+    } else if (up === 'TBODY' || up === 'THEAD' || up === 'TFOOT') {
+      def('rows', function() { return __tblCollection(this.children.filter(function(c) { return c.tagName === 'TR'; })); });
+      el.insertRow = function(index) {
+        var rows = this.rows;
+        index = (index === undefined) ? -1 : Number(index);
+        if (index < -1 || index > rows.length) throw __tblIndexErr();
+        var tr = doc.createElement('tr');
+        __tblRawInsertBefore(this, tr, (index === -1 || index === rows.length) ? null : rows[index]);
+        refreshChildInTrackedParent(tr);
+        return tr;
+      };
+      el.deleteRow = function(index) {
+        var rows = this.rows;
+        index = Number(index);
+        if (index === -1) { if (!rows.length) return; index = rows.length - 1; }
+        if (index < 0 || index >= rows.length) throw __tblIndexErr();
+        __tblRawRemove(rows[index]);
+        var t = __tblTable(this);
+        if (t && t.__tblPageBacked) t.__tblResync(); else refreshChildInTrackedParent(this.children[0] || this);
+      };
+    } else if (up === 'TR') {
+      def('cells', function() { return __tblCollection(this.children.filter(function(c) { return c.tagName === 'TD' || c.tagName === 'TH'; })); });
+      def('rowIndex', function() { var t = __tblTable(this); return t ? __tblRows(t).indexOf(this) : -1; });
+      def('sectionRowIndex', function() { var p = this.parentNode; if (!p) return -1; return p.children.filter(function(c) { return c.tagName === 'TR'; }).indexOf(this); });
+      el.insertCell = function(index) {
+        var cells = this.cells;
+        index = (index === undefined) ? -1 : Number(index);
+        if (index < -1 || index > cells.length) throw __tblIndexErr();
+        var td = doc.createElement('td');
+        __tblRawInsertBefore(this, td, (index === -1 || index === cells.length) ? null : cells[index]);
+        refreshChildInTrackedParent(td);
+        return td;
+      };
+      el.deleteCell = function(index) {
+        var cells = this.cells;
+        index = Number(index);
+        if (index === -1) { if (!cells.length) return; index = cells.length - 1; }
+        if (index < 0 || index >= cells.length) throw __tblIndexErr();
+        __tblRawRemove(cells[index]);
+        var t = __tblTable(this);
+        if (t && t.__tblPageBacked) t.__tblResync(); else refreshChildInTrackedParent(this.children[0] || this);
+      };
+    } else if (up === 'TD' || up === 'TH') {
+      def('cellIndex', function() { var p = this.parentNode; if (!p) return -1; return p.children.filter(function(c) { return c.tagName === 'TD' || c.tagName === 'TH'; }).indexOf(this); });
+    }
   }
 
   function serializeStyleObj(st) {
@@ -16299,6 +16891,7 @@ static const char* kWebApiPolyfillJS = R"JS(
             this.__dirtyText = false;
           }
         }
+        if (!this.__trackedPageEl && !this.__isShadowRoot) refreshChildInTrackedParent(this);
         notifyMutation(this, 'childList', { addedNodes: [c] });
         return c;
       },
@@ -16321,6 +16914,8 @@ static const char* kWebApiPolyfillJS = R"JS(
         }
         if (this.__isShadowRoot && typeof this.__syncToHost === 'function') {
           this.__syncToHost();
+        } else if (!this.__trackedPageEl) {
+          refreshChildInTrackedParent(this);
         }
         notifyMutation(this, 'childList', { removedNodes: [c] });
         return c;
@@ -16366,6 +16961,7 @@ static const char* kWebApiPolyfillJS = R"JS(
             this.__dirtyText = false;
           }
         }
+        if (!this.__trackedPageEl && !this.__isShadowRoot) refreshChildInTrackedParent(this);
         notifyMutation(this, 'childList', { addedNodes: [c] });
         return c;
       },
@@ -16911,6 +17507,10 @@ static const char* kWebApiPolyfillJS = R"JS(
     } else if (upper === 'TEMPLATE') {
       el.content = makeElement('#FRAGMENT');
       el.content.getElementById = function(id) { return querySubtree(el.content, '#' + String(id || ''), false); };
+    }
+    if (upper === 'TABLE' || upper === 'TBODY' || upper === 'THEAD' || upper === 'TFOOT' || upper === 'TR' ||
+        upper === 'TD' || upper === 'TH') {
+      installTableApi(el);
     }
     return el;
   }
@@ -18823,6 +19423,130 @@ static const char* kWebApiPolyfillJS = R"JS(
     if (phase === 'end') __dndSession = null;
     return res;
   };
+  // ===== Web Crypto keys: importKey/exportKey/generateKey, HMAC sign/verify, PBKDF2 deriveBits/deriveKey =====
+  (function() {
+    if (!g.crypto || !g.crypto.subtle) return;
+    var subtle = g.crypto.subtle;
+    function cErr(name, msg) {
+      if (typeof g.DOMException === 'function') return new g.DOMException(msg, name);
+      var e = new Error(msg); e.name = name; return e;
+    }
+    function bytesOf(data) {
+      if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(0));
+      if (ArrayBuffer.isView(data)) { var s = new Uint8Array(data.buffer, data.byteOffset, data.byteLength); var c = new Uint8Array(s.length); c.set(s); return c; }
+      return null;
+    }
+    function hashName(h) {
+      var n = String((h && typeof h === 'object') ? h.name : h).toUpperCase().replace(/^SHA(\d)/, 'SHA-$1');
+      if (n !== 'SHA-1' && n !== 'SHA-256' && n !== 'SHA-384' && n !== 'SHA-512') throw cErr('NotSupportedError', 'Unsupported hash: ' + n);
+      return n;
+    }
+    function algName(a) { return String((a && typeof a === 'object') ? a.name : a).toUpperCase(); }
+    function blockBits(h) { return (h === 'SHA-384' || h === 'SHA-512') ? 1024 : 512; }
+    function CryptoKey(type, algorithm, extractable, usages, raw) {
+      this.type = type; this.algorithm = algorithm; this.extractable = !!extractable;
+      this.usages = (usages || []).slice(); Object.defineProperty(this, '_raw', { value: raw, enumerable: false });
+    }
+    g.CryptoKey = CryptoKey;
+    function wrap(fn) { try { return Promise.resolve(fn()); } catch (e) { return Promise.reject(e); } }
+    function makeKey(alg, raw, extractable, usages) {
+      var name = algName(alg);
+      if (name === 'HMAC') {
+        var h = hashName(alg.hash);
+        var len = alg.length ? Number(alg.length) : raw.length * 8;
+        return new CryptoKey('secret', { name: 'HMAC', hash: { name: h }, length: len }, extractable, usages, raw);
+      }
+      if (name === 'PBKDF2') {
+        if (extractable) throw new SyntaxError('PBKDF2 keys cannot be extractable');
+        return new CryptoKey('secret', { name: 'PBKDF2' }, false, usages, raw);
+      }
+      throw cErr('NotSupportedError', 'Unsupported key algorithm: ' + name);
+    }
+    subtle.importKey = function(format, keyData, alg, extractable, usages) {
+      return wrap(function() {
+        var raw;
+        if (format === 'raw') raw = bytesOf(keyData);
+        else if (format === 'jwk' && keyData && keyData.kty === 'oct' && typeof keyData.k === 'string') {
+          var b64 = keyData.k.replace(/-/g, '+').replace(/_/g, '/');
+          while (b64.length % 4) b64 += '=';
+          var bin = g.atob(b64); raw = new Uint8Array(bin.length);
+          for (var i = 0; i < bin.length; i++) raw[i] = bin.charCodeAt(i) & 255;
+        } else throw cErr('NotSupportedError', 'Unsupported key format: ' + format);
+        if (!raw) throw new TypeError('keyData must be a BufferSource');
+        return makeKey(alg, raw, extractable, usages);
+      });
+    };
+    subtle.exportKey = function(format, key) {
+      return wrap(function() {
+        if (!(key instanceof CryptoKey)) throw new TypeError('Not a CryptoKey');
+        if (!key.extractable) throw cErr('InvalidAccessError', 'Key is not extractable');
+        if (format === 'raw') return key._raw.slice(0).buffer;
+        if (format === 'jwk') {
+          var s = ''; for (var i = 0; i < key._raw.length; i++) s += String.fromCharCode(key._raw[i]);
+          return { kty: 'oct', k: g.btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''), ext: true, key_ops: key.usages.slice() };
+        }
+        throw cErr('NotSupportedError', 'Unsupported export format: ' + format);
+      });
+    };
+    subtle.generateKey = function(alg, extractable, usages) {
+      return wrap(function() {
+        if (algName(alg) !== 'HMAC') throw cErr('NotSupportedError', 'Only HMAC key generation is supported');
+        var h = hashName(alg.hash), bits = alg.length ? Number(alg.length) : blockBits(h);
+        var raw = new Uint8Array(Math.ceil(bits / 8)); g.crypto.getRandomValues(raw);
+        return makeKey({ name: 'HMAC', hash: h, length: bits }, raw, extractable, usages);
+      });
+    };
+    function hmacOf(key, data) {
+      if (!(key instanceof CryptoKey) || key.algorithm.name !== 'HMAC') throw cErr('InvalidAccessError', 'Key is not an HMAC key');
+      var bytes = bytesOf(data);
+      if (!bytes) throw new TypeError('data must be a BufferSource');
+      return g.__macweb_hmac(key.algorithm.hash.name, key._raw.slice(0).buffer, bytes.buffer);
+    }
+    subtle.sign = function(alg, key, data) {
+      return wrap(function() {
+        if (algName(alg) !== 'HMAC') throw cErr('NotSupportedError', 'Unsupported sign algorithm');
+        if (key.usages.indexOf('sign') < 0) throw cErr('InvalidAccessError', 'Key usages do not include sign');
+        return hmacOf(key, data);
+      });
+    };
+    subtle.verify = function(alg, key, signature, data) {
+      return wrap(function() {
+        if (algName(alg) !== 'HMAC') throw cErr('NotSupportedError', 'Unsupported verify algorithm');
+        if (key.usages.indexOf('verify') < 0) throw cErr('InvalidAccessError', 'Key usages do not include verify');
+        var mac = new Uint8Array(hmacOf(key, data)), sig = bytesOf(signature);
+        if (!sig || sig.length !== mac.length) return false;
+        var diff = 0;
+        for (var i = 0; i < mac.length; i++) diff |= mac[i] ^ sig[i];
+        return diff === 0;
+      });
+    };
+    function pbkdf2Bits(alg, key, length) {
+      if (algName(alg) !== 'PBKDF2') throw cErr('NotSupportedError', 'Unsupported derive algorithm');
+      if (!(key instanceof CryptoKey) || key.algorithm.name !== 'PBKDF2') throw cErr('InvalidAccessError', 'Key is not a PBKDF2 key');
+      var salt = bytesOf(alg.salt);
+      if (!salt) throw new TypeError('PBKDF2 salt must be a BufferSource');
+      var it = Number(alg.iterations);
+      if (!(it >= 1)) throw cErr('OperationError', 'PBKDF2 iterations must be >= 1');
+      if (!(length > 0) || length % 8) throw cErr('OperationError', 'length must be a positive multiple of 8');
+      return g.__macweb_pbkdf2(hashName(alg.hash), key._raw.slice(0).buffer, salt.buffer, it, length);
+    }
+    subtle.deriveBits = function(alg, key, length) {
+      return wrap(function() {
+        if (key.usages.indexOf('deriveBits') < 0) throw cErr('InvalidAccessError', 'Key usages do not include deriveBits');
+        return pbkdf2Bits(alg, key, Number(length));
+      });
+    };
+    subtle.deriveKey = function(alg, key, derivedAlg, extractable, usages) {
+      return wrap(function() {
+        if (key.usages.indexOf('deriveKey') < 0) throw cErr('InvalidAccessError', 'Key usages do not include deriveKey');
+        if (algName(derivedAlg) !== 'HMAC') throw cErr('NotSupportedError', 'Only HMAC derived keys are supported');
+        var h = hashName(derivedAlg.hash), bits = derivedAlg.length ? Number(derivedAlg.length) : blockBits(h);
+        var raw = new Uint8Array(pbkdf2Bits(alg, key, bits));
+        return makeKey({ name: 'HMAC', hash: h, length: bits }, raw, extractable, usages);
+      });
+    };
+  })();
+
 
   // BroadcastChannel in-page pub/sub messaging API
   var __bcRegistry = Object.create(null);
@@ -19308,6 +20032,112 @@ static const char* kWebApiPolyfillJS = R"JS(
     };
     g.Intl = { NumberFormat: NumberFormat, DateTimeFormat: DateTimeFormat };
   })();
+  // ===== Intl.RelativeTimeFormat & Intl.ListFormat (English), URL.canParse =====
+  (function() {
+    if (!g.Intl) g.Intl = {};
+    var units = ['year', 'quarter', 'month', 'week', 'day', 'hour', 'minute', 'second'];
+    var shortU = { year: 'yr.', quarter: 'qtr.', month: 'mo.', week: 'wk.', day: 'day', hour: 'hr.', minute: 'min.', second: 'sec.' };
+    var shortPl = { year: 'yr.', quarter: 'qtrs.', month: 'mo.', week: 'wk.', day: 'days', hour: 'hr.', minute: 'min.', second: 'sec.' };
+    var narrowU = { year: 'y', quarter: 'q', month: 'mo', week: 'w', day: 'd', hour: 'h', minute: 'm', second: 's' };
+    function group(n) {
+      var s = String(n), parts = s.split('.'), ip = parts[0], out = '';
+      while (ip.length > 3) { out = ',' + ip.slice(-3) + out; ip = ip.slice(0, -3); }
+      return ip + out + (parts[1] ? '.' + parts[1] : '');
+    }
+    function RelativeTimeFormat(locales, opts) {
+      if (!(this instanceof RelativeTimeFormat)) throw new TypeError("Constructor Intl.RelativeTimeFormat requires 'new'");
+      opts = opts || {};
+      this._numeric = opts.numeric === 'auto' ? 'auto' : 'always';
+      this._style = (opts.style === 'short' || opts.style === 'narrow') ? opts.style : 'long';
+      this._locale = (Array.isArray(locales) ? locales[0] : locales) || 'en-US';
+    }
+    function normUnit(u) {
+      u = String(u).toLowerCase().replace(/s$/, '');
+      if (units.indexOf(u) < 0) throw new RangeError('Invalid unit argument for format() \'' + u + '\'');
+      return u;
+    }
+    RelativeTimeFormat.prototype._parts = function(value, unit) {
+      var v = Number(value);
+      if (!isFinite(v)) throw new RangeError('Invalid number value');
+      var u = normUnit(unit);
+      if (this._numeric === 'auto') {
+        var special = null;
+        if (u === 'day') special = { '-1': 'yesterday', '0': 'today', '1': 'tomorrow' }[String(v)];
+        else if (u === 'second' && v === 0) special = 'now';
+        else if ((u === 'hour' || u === 'minute') && v === 0) special = 'this ' + u;
+        else if (u === 'year' || u === 'quarter' || u === 'month' || u === 'week') {
+          var nm = (this._style === 'long') ? u : shortU[u];
+          special = { '-1': 'last ' + nm, '0': 'this ' + nm, '1': 'next ' + nm }[String(v)];
+        }
+        if (special) return [{ type: 'literal', value: special }];
+      }
+      var abs = Math.abs(v), past = (v < 0) || (v === 0 && 1 / v < 0), num = group(abs);
+      var label;
+      if (this._style === 'narrow') label = narrowU[u];
+      else if (this._style === 'short') label = ' ' + (abs === 1 ? shortU[u] : shortPl[u]);
+      else label = ' ' + u + (abs === 1 ? '' : 's');
+      var intPart = { type: 'integer', value: num, unit: u };
+      return past ? [intPart, { type: 'literal', value: label + ' ago' }]
+                  : [{ type: 'literal', value: 'in ' }, intPart, { type: 'literal', value: label }];
+    };
+    RelativeTimeFormat.prototype.format = function(value, unit) {
+      return this._parts(value, unit).map(function(p) { return p.value; }).join('');
+    };
+    RelativeTimeFormat.prototype.formatToParts = function(value, unit) { return this._parts(value, unit); };
+    RelativeTimeFormat.prototype.resolvedOptions = function() {
+      return { locale: this._locale, style: this._style, numeric: this._numeric, numberingSystem: 'latn' };
+    };
+    RelativeTimeFormat.supportedLocalesOf = function(l) { return (Array.isArray(l) ? l : [l]).filter(Boolean); };
+    g.Intl.RelativeTimeFormat = RelativeTimeFormat;
+
+    function ListFormat(locales, opts) {
+      if (!(this instanceof ListFormat)) throw new TypeError("Constructor Intl.ListFormat requires 'new'");
+      opts = opts || {};
+      this._type = (opts.type === 'disjunction' || opts.type === 'unit') ? opts.type : 'conjunction';
+      this._style = (opts.style === 'short' || opts.style === 'narrow') ? opts.style : 'long';
+      this._locale = (Array.isArray(locales) ? locales[0] : locales) || 'en-US';
+    }
+    ListFormat.prototype.formatToParts = function(list) {
+      var items = [];
+      if (list && typeof list[Symbol.iterator] === 'function') { var it = list[Symbol.iterator](), r; while (!(r = it.next()).done) items.push(r.value); }
+      for (var k = 0; k < items.length; k++) if (typeof items[k] !== 'string') throw new TypeError('Iterable yielded ' + items[k] + ' which is not a string');
+      var sep = ', ', pairSep, lastSep;
+      if (this._type === 'unit') {
+        sep = (this._style === 'narrow') ? ' ' : ', ';
+        pairSep = lastSep = sep;
+      } else {
+        var word = (this._type === 'disjunction') ? 'or' : (this._style === 'long' ? 'and' : '&');
+        if (this._type === 'conjunction' && this._style === 'narrow') { pairSep = ', '; lastSep = ', '; }
+        else { pairSep = ' ' + word + ' '; lastSep = ', ' + word + ' '; }
+      }
+      var parts = [];
+      for (var i = 0; i < items.length; i++) {
+        if (i > 0) parts.push({ type: 'literal', value: (items.length === 2) ? pairSep : (i === items.length - 1 ? lastSep : sep) });
+        parts.push({ type: 'element', value: items[i] });
+      }
+      return parts;
+    };
+    ListFormat.prototype.format = function(list) {
+      return this.formatToParts(list).map(function(p) { return p.value; }).join('');
+    };
+    ListFormat.prototype.resolvedOptions = function() { return { locale: this._locale, type: this._type, style: this._style }; };
+    ListFormat.supportedLocalesOf = function(l) { return (Array.isArray(l) ? l : [l]).filter(Boolean); };
+    g.Intl.ListFormat = ListFormat;
+
+    if (typeof g.URL === 'function') {
+      g.URL.canParse = function(url, base) {
+        try {
+          var u = (base === undefined) ? new g.URL(url) : new g.URL(url, base);
+          if (/^(https?|wss?|ftp):$/.test(u.protocol) && !u.hostname) return false;
+          return true;
+        } catch (e) { return false; }
+      };
+      if (typeof g.URL.parse !== 'function') {
+        g.URL.parse = function(url, base) { return g.URL.canParse(url, base) ? (base === undefined ? new g.URL(url) : new g.URL(url, base)) : null; };
+      }
+    }
+  })();
+
 
   doc.documentElement = makeElement('HTML');
   doc.head = makeElement('HEAD');
@@ -19734,6 +20564,8 @@ static void setupBrowserGlobals(JSContext* ctx, const std::string& url, const st
     JS_SetPropertyStr(ctx, global, "__macweb_media_op", JS_NewCFunction(ctx, jsMediaOp, "__macweb_media_op", 4));
     JS_SetPropertyStr(ctx, global, "__macweb_digest", JS_NewCFunction(ctx, jsDigest, "__macweb_digest", 2));
     JS_SetPropertyStr(ctx, global, "__macweb_idb_op", JS_NewCFunction(ctx, jsIdbOp, "__macweb_idb_op", 3));
+    JS_SetPropertyStr(ctx, global, "__macweb_hmac", JS_NewCFunction(ctx, jsHmac, "__macweb_hmac", 3));
+    JS_SetPropertyStr(ctx, global, "__macweb_pbkdf2", JS_NewCFunction(ctx, jsPbkdf2, "__macweb_pbkdf2", 5));
     JS_FreeValue(ctx, global);
 
     JSValue pf = JS_Eval(ctx, kWebApiPolyfillJS, std::strlen(kWebApiPolyfillJS), "<webapi>", JS_EVAL_TYPE_GLOBAL);
@@ -24074,6 +24906,73 @@ void WebEngine::loadHtml(const std::string& url, const std::string& html, bool r
                   (HttpClient::networkMode() == MacWebNetMode::Proxy ? " [Mode 1]" : " [Mode 3]");
 }
 
+// Text-Only mode: replace <img> with lightweight bordered [alt] boxes (keeping width/height attributes)
+static std::string replaceImagesWithAltBoxes(const std::string& html) {
+    std::string low = toLowerASCII(html);
+    if (low.find("<img") == std::string::npos) return html;
+    std::string out;
+    out.reserve(html.size());
+    size_t pos = 0;
+    while (pos < html.size()) {
+        size_t lt = low.find("<img", pos);
+        if (lt == std::string::npos) { out.append(html, pos, std::string::npos); break; }
+        size_t after = lt + 4;
+        if (after < low.size() && !std::isspace(static_cast<unsigned char>(low[after])) && low[after] != '>' && low[after] != '/') {
+            out.append(html, pos, after - pos);
+            pos = after;
+            continue;
+        }
+        size_t gt = html.find('>', after);
+        if (gt == std::string::npos) { out.append(html, pos, std::string::npos); break; }
+        out.append(html, pos, lt - pos);
+        std::string inner = html.substr(lt + 4, gt - lt - 4);
+        if (!inner.empty() && inner.back() == '/') inner.pop_back();
+        svg::SvgAttrMap attrs = svg::parseTagAttrs(inner);
+        bool hasAlt = attrs.has("alt");
+        std::string alt = trimASCII(attrs.get("alt"));
+        if (!hasAlt || !alt.empty()) {
+            if (alt.empty()) alt = "image";
+            std::string style = "display:inline-block;border:1px solid #9a9a9a;background:#f3f3f3;color:#555555;"
+                                "font-size:12px;padding:1px 4px;overflow:hidden;vertical-align:middle;box-sizing:border-box;";
+            std::string w = attrs.get("width"), h = attrs.get("height");
+            if (!w.empty() && std::isdigit(static_cast<unsigned char>(w[0]))) style += "width:" + std::to_string(std::atoi(w.c_str())) + "px;";
+            if (!h.empty() && std::isdigit(static_cast<unsigned char>(h[0]))) style += "height:" + std::to_string(std::atoi(h.c_str())) + "px;";
+            out += "<span class=\"mw-img-alt\" title=\"" + escapeHtml(attrs.get("src")) + "\" style=\"" + style + "\">[" +
+                   escapeHtml(alt) + "]</span>";
+        }
+        pos = gt + 1;
+    }
+    return out;
+}
+
+void WebEngine::setLoadImages(bool on) {
+    if (loadImages_ == on) return;
+    loadImages_ = on;
+    if (container_) container_->loadImages = on;
+    if (doc_ && container_ && !currentHtml_.empty()) {
+        int prevScroll = scrollY_;
+        rebuildDocument(layoutWidth_);
+        scrollTo(prevScroll);
+    }
+}
+
+std::string WebEngine::buildBookmarksHtml(const std::vector<std::pair<std::string, std::string>>& bookmarks) {
+    std::string out =
+        "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n"
+        "<!-- This is an automatically generated file.\n     It will be read and overwritten.\n     DO NOT EDIT! -->\n"
+        "<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n"
+        "<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n"
+        "    <DT><H3>MacWeb Bookmarks</H3>\n    <DL><p>\n";
+    for (const auto& bm : bookmarks) {
+        const std::string& url = bm.second;
+        if (url.empty()) continue;
+        std::string title = trimASCII(bm.first).empty() ? url : bm.first;
+        out += "        <DT><A HREF=\"" + escapeHtml(url) + "\" ADD_DATE=\"0\">" + escapeHtml(title) + "</A>\n";
+    }
+    out += "    </DL><p>\n</DL><p>\n";
+    return out;
+}
+
 void WebEngine::setPrefersDarkMode(bool on) {
     if (prefersDark_ == on) return;
     prefersDark_ = on;
@@ -24102,6 +25001,7 @@ void WebEngine::setPrefersDarkMode(bool on) {
 
 void WebEngine::rebuildDocument(int width) {
     s_cssPrefersDark = prefersDark_;
+    if (container_) container_->loadImages = loadImages_;
     struct SavedMediaState {
         std::string id;
         std::string mediaUrl;
@@ -24190,6 +25090,7 @@ void WebEngine::rebuildDocument(int width) {
     const std::string& masterCss = (!jsEnabled_ || jsFallbackActive_) ? kCombinedMasterCSSNoScript : kCombinedMasterCSS;
     int cssVpH = std::max(120, container_->clientRect.height() > 0 ? container_->clientRect.height() : qd_.screenHeight());
     std::string renderHtml = preprocessHtmlCssForLitehtml(currentHtml_, layoutWidth_, cssVpH);
+    if (!loadImages_) renderHtml = replaceImagesWithAltBoxes(renderHtml);
     doc_ = litehtml::document::createFromString(renderHtml, container_.get(), masterCss);
     if (doc_) {
         if (!savedControls.empty() && savedControls.size() == container_->formControls.size()) {

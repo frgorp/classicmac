@@ -2441,5 +2441,254 @@ TEST_F(ColorQDFixture, EvenOddPolygonsAcross8And16And32BitAndPictV2PolygonOpcode
     mem.disposePtr(winPort);
 }
 
+// =========================================================================
+// Complex (non-rectangular) maskRgn CopyBits across 1/4/8/16/32-bit destinations
+// + 16/32-bit PixPat fills (FillCRect/COval/CRoundRect/CRgn/CPoly) into direct ports
+// =========================================================================
+TEST_F(ColorQDFixture, CopyBitsComplexNonRectangularMaskRgnAnd16And32BitPixPat) {
+    qd.setDisplayMode(640, 480, 8);
+    cqd.initMainDevice(640, 480, 8);
+    uint32_t winPort = mem.newPtr(156, true);
+    cqd.initCGrafPort(winPort, {0, 0, 480, 640}, {0, 0, 480, 640});
+    cqd.syncQuickDrawFromPort(winPort);
+    qd.clearScreen(false);
+
+    auto makePM = [&](int w, int h, int depth, uint32_t& outPixels, uint32_t cTab) -> uint32_t {
+        int rb = (w * depth + 15) / 16 * 2;
+        outPixels = mem.newPtr(static_cast<uint32_t>(rb * h), true);
+        uint32_t pm = mem.newPtr(50, true);
+        mem.write32(pm + 0, outPixels);
+        mem.write16(pm + 4, static_cast<uint16_t>(0x8000u | (rb & 0x3FFFu)));
+        mem.writeRect(pm + 6, {0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)});
+        mem.write32(pm + 22, 0x00480000u);
+        mem.write32(pm + 26, 0x00480000u);
+        bool direct = depth >= 16;
+        mem.write16(pm + 30, direct ? 16u : 0u);
+        mem.write16(pm + 32, static_cast<uint16_t>(depth));
+        mem.write16(pm + 34, direct ? 3u : 1u);
+        mem.write16(pm + 36, static_cast<uint16_t>(depth == 32 ? 8 : depth == 16 ? 5 : depth));
+        mem.write32(pm + 42, cTab);
+        return pm;
+    };
+
+    // 32-bit source: solid pure blue (16x16 and 32x32)
+    uint32_t srcPx = 0, srcSmallPx = 0;
+    uint32_t srcPM = makePM(32, 32, 32, srcPx, 0u);
+    uint32_t srcSmall = makePM(16, 16, 32, srcSmallPx, 0u);
+    for (int i = 0; i < 32 * 32; ++i) mem.write32(srcPx + static_cast<uint32_t>(i * 4), 0x000000FFu);
+    for (int i = 0; i < 16 * 16; ++i) mem.write32(srcSmallPx + static_cast<uint32_t>(i * 4), 0x000000FFu);
+
+    const uint32_t clut4 = cqd.getCTable(4);
+    const uint32_t clut8 = cqd.mainClut();
+    const uint32_t blue8 = cqd.color2Index({0x0000, 0x0000, 0xFFFF});
+
+    // Hollow square mask [10..30) minus hole [16..24); check frame, hole, outside, bbox edges
+    struct Probe { int x, y; bool inside; };
+    const Probe probes[] = {
+        {5, 5, false}, {12, 12, true}, {20, 20, false}, {28, 28, true}, {10, 10, true},
+        {29, 29, true}, {30, 20, false}, {20, 30, false}, {15, 20, true}, {16, 20, false},
+        {23, 23, false}, {24, 23, true}, {20, 15, true}, {20, 16, false}, {9, 20, false},
+    };
+
+    for (int depth : {1, 4, 8, 16, 32}) {
+        for (int scaled = 0; scaled < 2; ++scaled) {
+            SCOPED_TRACE(::testing::Message() << "depth=" << depth << " scaled=" << scaled);
+            uint32_t dstPx = 0, dstPM = 0;
+            int rb = 0;
+            if (depth == 1) {
+                rb = 4;
+                dstPx = mem.newPtr(static_cast<uint32_t>(rb * 32), true);
+                dstPM = mem.newPtr(14, true); // plain BitMap
+                mem.write32(dstPM + 0, dstPx);
+                mem.write16(dstPM + 4, static_cast<uint16_t>(rb));
+                mem.writeRect(dstPM + 6, {0, 0, 32, 32});
+            } else {
+                dstPM = makePM(32, 32, depth, dstPx, depth == 4 ? clut4 : depth == 8 ? clut8 : 0u);
+                rb = mem.read16(dstPM + 4) & 0x3FFF;
+            }
+            // Prefill destination with white
+            for (int y = 0; y < 32; ++y) {
+                for (int x = 0; x < 32; ++x) {
+                    uint32_t a = dstPx + static_cast<uint32_t>(y * rb);
+                    if (depth == 16) mem.write16(a + static_cast<uint32_t>(x * 2), 0x7FFFu);
+                    else if (depth == 32) mem.write32(a + static_cast<uint32_t>(x * 4), 0x00FFFFFFu);
+                }
+            }
+            uint32_t holeRgn = createHollowSquareRegion(mem);
+            if (scaled) {
+                cqd.copyBits(winPort, srcSmall, dstPM, {0, 0, 16, 16}, {0, 0, 32, 32}, srcCopy, holeRgn);
+            } else {
+                cqd.copyBits(winPort, srcPM, dstPM, {0, 0, 32, 32}, {0, 0, 32, 32}, srcCopy, holeRgn);
+            }
+            mem.disposeHandle(holeRgn);
+
+            auto px = [&](int x, int y) -> uint32_t {
+                uint32_t a = dstPx + static_cast<uint32_t>(y * rb);
+                switch (depth) {
+                    case 1:  return (mem.read8(a + static_cast<uint32_t>(x / 8)) >> (7 - (x & 7))) & 1u;
+                    case 4:  return (mem.read8(a + static_cast<uint32_t>(x / 2)) >> ((x & 1) ? 0 : 4)) & 0xFu;
+                    case 8:  return mem.read8(a + static_cast<uint32_t>(x));
+                    case 16: return mem.read16(a + static_cast<uint32_t>(x * 2));
+                    default: return mem.read32(a + static_cast<uint32_t>(x * 4)) & 0x00FFFFFFu;
+                }
+            };
+            const uint32_t white = depth == 16 ? 0x7FFFu : depth == 32 ? 0x00FFFFFFu : 0u;
+            uint32_t blue = 0;
+            switch (depth) {
+                case 1:  blue = 1u; break;
+                case 4:  blue = px(12, 12); EXPECT_NE(blue, 0u); break;
+                case 8:  blue = blue8; break;
+                case 16: blue = 0x001Fu; break;
+                default: blue = 0x000000FFu; break;
+            }
+            for (const auto& p : probes) {
+                EXPECT_EQ(px(p.x, p.y), p.inside ? blue : white) << "probe (" << p.x << "," << p.y << ")";
+            }
+            // Exhaustive scan: every pixel matches the region's even-odd membership
+            int mismatches = 0;
+            for (int y = 0; y < 32; ++y) {
+                for (int x = 0; x < 32; ++x) {
+                    bool in = (x >= 10 && x < 30 && y >= 10 && y < 30) && !(x >= 16 && x < 24 && y >= 16 && y < 24);
+                    if (px(x, y) != (in ? blue : white)) ++mismatches;
+                }
+            }
+            EXPECT_EQ(mismatches, 0);
+            mem.disposePtr(dstPM);
+            mem.disposePtr(dstPx);
+        }
+    }
+
+    // ---- 16/32-bit PixPat fills into 16-bit and 32-bit offscreen CGrafPorts ----
+    auto makePixPat = [&](int patDepth) -> uint32_t {
+        uint32_t ppH = cqd.newPixPat();
+        uint32_t pmH = cqd.newPixMap();
+        int bpp = patDepth / 8;
+        uint32_t dataH = mem.newHandle(static_cast<uint32_t>(2 * 2 * bpp), true);
+        uint32_t dp = mem.derefHandle(dataH);
+        auto put = [&](int i, bool red) {
+            if (patDepth == 32) mem.write32(dp + static_cast<uint32_t>(i * 4), red ? 0x00FF0000u : 0x000000FFu);
+            else                mem.write16(dp + static_cast<uint32_t>(i * 2), red ? 0x7C00u : 0x001Fu);
+        };
+        put(0, true); put(1, false); put(2, false); put(3, true);
+        uint32_t pm = mem.derefHandle(pmH);
+        mem.write16(pm + 4, static_cast<uint16_t>(0x8000u | static_cast<uint16_t>(2 * bpp)));
+        mem.writeRect(pm + 6, {0, 0, 2, 2});
+        mem.write16(pm + 30, 16u);
+        mem.write16(pm + 32, static_cast<uint16_t>(patDepth));
+        mem.write16(pm + 34, 3u);
+        mem.write16(pm + 36, static_cast<uint16_t>(patDepth == 32 ? 8 : 5));
+        mem.write32(pm + 42, 0u);
+        uint32_t pp = mem.derefHandle(ppH);
+        mem.write16(pp + 0, 1);
+        mem.write32(pp + 2, pmH);
+        mem.write32(pp + 6, dataH);
+        return ppH;
+    };
+
+    uint32_t polyH = mem.newHandle(10 + 4 * 4, true);
+    {
+        uint32_t pp = mem.derefHandle(polyH);
+        mem.write16(pp, 26);
+        mem.writeRect(pp + 2, {40, 40, 60, 60});
+        const int16_t pts[4][2] = {{40, 40}, {40, 60}, {60, 50}, {40, 40}}; // (v, h)
+        for (int i = 0; i < 4; ++i) {
+            mem.write16(pp + 10u + static_cast<uint32_t>(i * 4), static_cast<uint16_t>(pts[i][0]));
+            mem.write16(pp + 12u + static_cast<uint32_t>(i * 4), static_cast<uint16_t>(pts[i][1]));
+        }
+    }
+
+    for (int dstDepth : {16, 32}) {
+        for (int patDepth : {16, 32}) {
+            SCOPED_TRACE(::testing::Message() << "dst=" << dstDepth << " pat=" << patDepth);
+            uint32_t offPort = mem.newPtr(108, true);
+            cqd.initCGrafPort(offPort, {0, 0, 64, 64}, {0, 0, 64, 64});
+            int rb = 64 * dstDepth / 8;
+            uint32_t buf = mem.newPtr(static_cast<uint32_t>(rb * 64), true);
+            uint32_t pm = mem.derefHandle(mem.read32(offPort + 2));
+            mem.write32(pm + 0, buf);
+            mem.write16(pm + 4, static_cast<uint16_t>(0x8000u | static_cast<uint16_t>(rb)));
+            mem.writeRect(pm + 6, {0, 0, 64, 64});
+            mem.write16(pm + 30, 16u);
+            mem.write16(pm + 32, static_cast<uint16_t>(dstDepth));
+            mem.write16(pm + 34, 3u);
+            mem.write16(pm + 36, static_cast<uint16_t>(dstDepth == 32 ? 8 : 5));
+            const uint32_t white = dstDepth == 32 ? 0x00FFFFFFu : 0x7FFFu;
+            const uint32_t red   = dstDepth == 32 ? 0x00FF0000u : 0x7C00u;
+            const uint32_t blue  = dstDepth == 32 ? 0x000000FFu : 0x001Fu;
+            for (int y = 0; y < 64; ++y) {
+                for (int x = 0; x < 64; ++x) {
+                    uint32_t a = buf + static_cast<uint32_t>(y * rb);
+                    if (dstDepth == 32) mem.write32(a + static_cast<uint32_t>(x * 4), white);
+                    else                mem.write16(a + static_cast<uint32_t>(x * 2), static_cast<uint16_t>(white));
+                }
+            }
+            auto px = [&](int x, int y) -> uint32_t {
+                uint32_t a = buf + static_cast<uint32_t>(y * rb);
+                return dstDepth == 32 ? (mem.read32(a + static_cast<uint32_t>(x * 4)) & 0x00FFFFFFu)
+                                      : mem.read16(a + static_cast<uint32_t>(x * 2));
+            };
+            auto tile = [&](int x, int y) { return ((x + y) & 1) == 0 ? red : blue; };
+
+            uint32_t ppH = makePixPat(patDepth);
+            qd.clearScreen(false);
+            mem.clearVramDirty();
+            cqd.fillCRect(offPort, {0, 0, 8, 8}, ppH);
+            cqd.fillCOval(offPort, {0, 16, 16, 32}, ppH);
+            cqd.fillCRoundRect(offPort, {0, 40, 16, 64}, 8, 8, ppH);
+            uint32_t holeRgn = createHollowSquareRegion(mem);
+            cqd.offsetRgn(holeRgn, 0, 20); // rows [30..50) x cols [10..30), hole rows [36..44) x cols [16..24)
+            cqd.fillCRgn(offPort, holeRgn, ppH);
+            mem.disposeHandle(holeRgn);
+            cqd.fillCPoly(offPort, polyH, ppH);
+
+            // FillCRect: exact 2x2 tiling over the full rect, nothing outside
+            for (int y = 0; y < 8; ++y) for (int x = 0; x < 8; ++x) EXPECT_EQ(px(x, y), tile(x, y));
+            EXPECT_EQ(px(8, 3), white);
+            EXPECT_EQ(px(3, 8), white);
+            // FillCOval: center filled, bounding corner untouched
+            EXPECT_EQ(px(24, 8), tile(24, 8));
+            EXPECT_EQ(px(25, 8), tile(25, 8));
+            EXPECT_EQ(px(16, 0), white);
+            // FillCRoundRect: center + straight edge filled, rounded corner untouched
+            EXPECT_EQ(px(52, 8), tile(52, 8));
+            EXPECT_EQ(px(40, 8), tile(40, 8));
+            EXPECT_EQ(px(40, 0), white);
+            EXPECT_EQ(px(63, 15), white);
+            // FillCRgn (complex hollow region): frame filled, hole + outside untouched
+            EXPECT_EQ(px(12, 32), tile(12, 32));
+            EXPECT_EQ(px(13, 32), tile(13, 32));
+            EXPECT_EQ(px(28, 48), tile(28, 48));
+            EXPECT_EQ(px(20, 40), white);
+            EXPECT_EQ(px(8, 40), white);
+            int rgnMismatch = 0;
+            for (int y = 28; y < 52; ++y) {
+                for (int x = 8; x < 32; ++x) {
+                    bool in = (x >= 10 && x < 30 && y >= 30 && y < 50) && !(x >= 16 && x < 24 && y >= 36 && y < 44);
+                    if (px(x, y) != (in ? tile(x, y) : white)) ++rgnMismatch;
+                }
+            }
+            EXPECT_EQ(rgnMismatch, 0);
+            // FillCPoly: interior tiled, outside the triangle untouched
+            EXPECT_EQ(px(50, 45), tile(50, 45));
+            EXPECT_EQ(px(51, 45), tile(51, 45));
+            EXPECT_EQ(px(41, 58), white);
+            // Offscreen fills never touch screen VRAM
+            EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 4 * 640 + 4), 0u);
+
+            cqd.closeCGrafPort(offPort);
+            mem.disposePtr(buf);
+            mem.disposePtr(offPort);
+        }
+    }
+
+    mem.disposeHandle(polyH);
+    mem.disposePtr(srcPM);
+    mem.disposePtr(srcPx);
+    mem.disposePtr(srcSmall);
+    mem.disposePtr(srcSmallPx);
+    cqd.closeCGrafPort(winPort);
+    mem.disposePtr(winPort);
+}
+
 } // namespace
 } // namespace mac

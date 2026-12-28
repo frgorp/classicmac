@@ -193,7 +193,7 @@ static ClassicMenus setupClassicMenus() {
     copyStrToPStr("Debug",     tDebug);
 
     MenuHandle mFile = NewMenu(kMenuFile, tFile);
-    addMenuStr(mFile, "New Tab/T;Close Tab/W;Next Tab/];Prev Tab/[;(-;Open Location.../L;Save Page As HTML.../S;Reload/R;(-;Quit/Q");
+    addMenuStr(mFile, "New Tab/T;Close Tab/W;Next Tab/];Prev Tab/[;(-;Open Location.../L;Save Page As HTML.../S;Export Bookmarks HTML...;Reload/R;(-;Quit/Q");
     InsertMenu(mFile, 0);
 
     MenuHandle mEdit = NewMenu(kMenuEdit, tEdit);
@@ -201,7 +201,7 @@ static ClassicMenus setupClassicMenus() {
     InsertMenu(mEdit, 0);
 
     MenuHandle mView = NewMenu(kMenuView, tView);
-    addMenuStr(mView, "Zoom In/=;Zoom Out/-;Actual Size/0;(-;Reader Mode;View Page Source/U;Page Info/I;(-;Prefer Dark Mode;Reload Fresh/E");
+    addMenuStr(mView, "Zoom In/=;Zoom Out/-;Actual Size/0;(-;Reader Mode;View Page Source/U;Page Info/I;(-;Prefer Dark Mode;Reload Fresh/E;Load Images");
     InsertMenu(mView, 0);
 
     MenuHandle mGo = NewMenu(kMenuGo, tGo);
@@ -289,6 +289,7 @@ struct MacWebPrefs {
     std::string uaTag = "PPC";
     float zoomLevel = 1.0f;
     bool darkMode = false;  // View -> Prefer Dark Mode (prefers-color-scheme: dark / light-dark())
+    bool loadImages = true; // View -> Load Images (off = Text-Only mode)
 };
 
 static void applyUserAgentByTag(const std::string& uaTag) {
@@ -328,6 +329,7 @@ static bool loadClassicPrefs(MacWebPrefs& prefs) {
         else if (k == "js") prefs.jsEnabled = (v != "0" && v != "false");
         else if (k == "ua" && (v == "PPC" || v == "68k")) prefs.uaTag = v;
         else if (k == "dark") prefs.darkMode = (v == "1" || v == "true");
+        else if (k == "images") prefs.loadImages = !(v == "0" || v == "false");
         else if (k == "zoom") {
             float z = static_cast<float>(std::atof(v.c_str()));
             if (z >= 0.5f && z <= 2.0f) prefs.zoomLevel = z;
@@ -350,7 +352,8 @@ static void saveClassicPrefs(const MacWebPrefs& prefs) {
                          + "js=" + (prefs.jsEnabled ? "1" : "0") + "\n"
                          + "ua=" + prefs.uaTag + "\n"
                          + "zoom=" + zbuf + "\n"
-                         + "dark=" + (prefs.darkMode ? "1" : "0") + "\n";
+                         + "dark=" + (prefs.darkMode ? "1" : "0") + "\n"
+                         + "images=" + (prefs.loadImages ? "1" : "0") + "\n";
         SetEOF(refNum, 0);
         long count = static_cast<long>(body.size());
         FSWrite(refNum, &count, body.data());
@@ -366,26 +369,30 @@ struct BrowserTab {
     std::string customHtml;
 };
 
-static void savePageHtmlViaStandardPutFile(const mac::WebEngine& web) {
-    const std::string& html = web.pageHtml();
-    if (html.empty()) return;
+// Standard File "Save" dialog + write a TEXT file (creator 'MWEB')
+static bool saveTextViaStandardPutFile(const std::string& promptText, const std::string& suggestedName,
+                                       const std::string& content) {
+    if (content.empty()) return false;
     Str255 prompt, defName;
-    copyStrToPStr("Save Page As HTML:", prompt);
+    copyStrToPStr(promptText, prompt);
+    copyStrToPStr(suggestedName, defName);
+    StandardFileReply reply{};
+    StandardPutFile(prompt, defName, &reply);
+    if (!reply.sfGood) return false;
+    FSpCreate(&reply.sfFile, 0x4D574542UL /* 'MWEB' */, 0x54455854UL /* 'TEXT' */, reply.sfScript);
+    short refNum = 0;
+    if (FSpOpenDF(&reply.sfFile, fsWrPerm, &refNum) != 0) return false;
+    long count = static_cast<long>(content.size());
+    FSWrite(refNum, &count, content.data());
+    FSClose(refNum);
+    return true;
+}
+
+static void savePageHtmlViaStandardPutFile(const mac::WebEngine& web) {
     std::string suggested = sanitizeMenuLabel(web.pageTitle());
     if (suggested.size() > 24) suggested.resize(24);
     suggested += ".html";
-    copyStrToPStr(suggested, defName);
-
-    StandardFileReply reply{};
-    StandardPutFile(prompt, defName, &reply);
-    if (!reply.sfGood) return;
-    FSpCreate(&reply.sfFile, 0x4D574542UL /* 'MWEB' */, 0x54455854UL /* 'TEXT' */, reply.sfScript);
-    short refNum = 0;
-    if (FSpOpenDF(&reply.sfFile, fsWrPerm, &refNum) == 0) {
-        long count = static_cast<long>(html.size());
-        FSWrite(refNum, &count, html.data());
-        FSClose(refNum);
-    }
+    saveTextViaStandardPutFile("Save Page As HTML:", suggested, web.pageHtml());
 }
 
 int main() {
@@ -413,6 +420,7 @@ int main() {
     mac::WebEngine web(emuQd);
     web.setJsEnabled(prefs.jsEnabled);
     web.setPrefersDarkMode(prefs.darkMode);
+    web.setLoadImages(prefs.loadImages);
     web.navigate(prefs.homeUrl, true);
 
     short winW = 720;
@@ -472,6 +480,9 @@ int main() {
         "https://www.google.ca/",
         "about:jstest"
     };
+    std::vector<std::string> bookmarkTitles = {
+        "Macintosh Repository", "Wikipedia (Macintosh)", "Hacker News", "Google Search", "QuickJS Demo"
+    };
     auto addCurrentBookmark = [&]() {
         const std::string& cur = web.currentUrl();
         if (cur.empty()) return;
@@ -480,6 +491,7 @@ int main() {
         }
         if (bookmarkUrls.size() >= 32) return;
         bookmarkUrls.push_back(cur);
+        bookmarkTitles.push_back(web.pageTitle().empty() ? cur : web.pageTitle());
         if (mBookmarks) {
             std::string titleStr = web.pageTitle();
             std::string label = (!titleStr.empty() && titleStr != cur)
@@ -488,6 +500,21 @@ int main() {
             copyStrToPStr(sanitizeMenuLabel(label), ps);
             AppendMenu(mBookmarks, ps);
         }
+    };
+
+    // File -> Export Bookmarks HTML... (Netscape bookmark format, importable by any browser)
+    auto exportBookmarks = [&]() {
+        std::vector<std::pair<std::string, std::string>> list;
+        for (size_t i = 0; i < bookmarkUrls.size(); ++i) {
+            list.push_back({i < bookmarkTitles.size() ? bookmarkTitles[i] : bookmarkUrls[i], bookmarkUrls[i]});
+        }
+        saveTextViaStandardPutFile("Export Bookmarks As:", "MacWeb Bookmarks.html", mac::WebEngine::buildBookmarksHtml(list));
+    };
+    // View -> Load Images (Cmd+Shift+I): Text-Only mode skips remote image downloads (big win on 68k/PPC)
+    auto toggleLoadImages = [&]() {
+        web.setLoadImages(!web.loadImages());
+        prefs.loadImages = web.loadImages();
+        saveClassicPrefs(prefs);
     };
 
     std::string uaShortTag = prefs.uaTag;
@@ -744,8 +771,10 @@ int main() {
             } else if (item == 7) {
                 savePageHtmlViaStandardPutFile(web);
             } else if (item == 8) {
+                exportBookmarks();
+            } else if (item == 9) {
                 web.reload();
-            } else if (item == 10) {
+            } else if (item == 11) {
                 running = false;
             }
         } else if (menuId == kMenuView) {
@@ -778,6 +807,8 @@ int main() {
                 // Reload Fresh: drop cached responses so every resource is refetched from the network
                 mac::HttpClient::clearCache();
                 web.reload();
+            } else if (item == 11) {
+                toggleLoadImages();
             }
         } else if (menuId == kMenuEdit) {
             if (item == 6) {
@@ -1007,6 +1038,7 @@ int main() {
         std::string zoomTag = (zoomPct != 100) ? (" | " + std::to_string(zoomPct) + "%") : "";
         std::string readerTag = web.isReaderMode() ? " | Reader" : "";
         if (web.prefersDarkMode()) readerTag += " | Dark";
+        if (!web.loadImages()) readerTag += " | No Images";
         std::string st = !web.hoveredUrl().empty()
             ? ("Link: " + web.hoveredUrl())
             : (web.statusText() + " | " + uaShortTag + zoomTag + readerTag + " | " + web.buildInfo().modeShortLabel());
@@ -1273,6 +1305,11 @@ int main() {
                             zoomLevel = 1.0f;
                             prefs.zoomLevel = zoomLevel;
                             saveClassicPrefs(prefs);
+                            needRedraw = true;
+                            break;
+                        }
+                        if ((ch == 'i' || ch == 'I') && (ev.modifiers & shiftKey) != 0) {
+                            toggleLoadImages();
                             needRedraw = true;
                             break;
                         }

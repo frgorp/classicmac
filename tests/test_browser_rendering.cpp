@@ -4153,3 +4153,220 @@ TEST_F(BrowserRenderingFixture, CssWritingModeVerticalAndMultiColumnCountGapRule
     EXPECT_TRUE(hasRGBNear(qd, 227, 45, 246, 90, 0xff, 0x00, 0x00, 10));
     EXPECT_TRUE(hasRGBNear(qd, 374, 45, 393, 90, 0xff, 0x00, 0x00, 10));
 }
+
+// =========================================================================
+// Sprint 14: clip-path shapes, expanded filter / mix-blend-mode, object-position, Web Crypto HMAC & PBKDF2,
+// HTMLTableElement API, Intl.RelativeTimeFormat / ListFormat, URL.canParse, Text-Only mode & bookmarks export
+// =========================================================================
+TEST_F(BrowserRenderingFixture, ClipPathPathPolygonFiltersBlendModesAndObjectPosition) {
+    const std::string kRedGreen = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4z8DAsIoBAAdVAarS6oXuAAAAAElFTkSuQmCC";
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s14-visual",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; } .a { position:absolute; }"
+        "</style></head><body>"
+        "<div class='a' style=\"left:10px; top:10px; width:100px; height:100px; background:#0000ff; clip-path:path('M 0 0 L 100 0 L 0 100 Z')\"></div>"
+        "<div class='a' style='left:130px; top:10px; width:100px; height:100px; background:#00aa00; clip-path:polygon(50% 0%, 100% 100%, 0% 100%)'></div>"
+        "<div class='a' style='left:250px; top:10px; width:60px; height:30px; background:#0000ff; filter:sepia(1)'></div>"
+        "<div class='a' style='left:250px; top:50px; width:60px; height:30px; background:#ff0000; filter:hue-rotate(180deg)'></div>"
+        "<div class='a' style='left:250px; top:90px; width:60px; height:30px; background:#ff0000; filter:saturate(0)'></div>"
+        "<div class='a' style='left:250px; top:130px; width:60px; height:30px; background:#ff0000; filter:contrast(0)'></div>"
+        "<div class='a' style='left:340px; top:10px; width:40px; height:40px; background:#000000; filter:blur(4px)'></div>"
+        "<div class='a' style='left:400px; top:10px; width:40px; height:40px; background:#ff0000; filter:drop-shadow(10px 10px 0 #0000ff)'></div>"
+        "<div class='a' style='left:340px; top:90px; width:120px; height:40px; background:#ffff00'>"
+        "  <div style='margin:5px; width:50px; height:30px; background:#0000ff; mix-blend-mode:darken'></div></div>"
+        "<img class='a' style='left:10px; top:150px; width:50px; height:50px; object-fit:cover; object-position:left' src='" + kRedGreen + "'>"
+        "<img class='a' style='left:80px; top:150px; width:50px; height:50px; object-fit:cover; object-position:right' src='" + kRedGreen + "'>"
+        "</body></html>", false);
+    web.render(vp, false);
+    // clip-path: path() keeps the top-left triangle only
+    EXPECT_TRUE(hasRGBNear(qd, 18, 18, 24, 24, 0x00, 0x00, 0xff, 10));
+    EXPECT_FALSE(hasRGBNear(qd, 90, 90, 105, 105, 0x00, 0x00, 0xff, 10));
+    // clip-path: polygon() triangle with percentages
+    EXPECT_TRUE(hasRGBNear(qd, 178, 22, 182, 26, 0x00, 0xaa, 0x00, 10));
+    EXPECT_FALSE(hasRGBNear(qd, 132, 12, 140, 20, 0x00, 0xaa, 0x00, 10));
+    EXPECT_TRUE(hasRGBNear(qd, 135, 100, 225, 105, 0x00, 0xaa, 0x00, 10));
+    // sepia / hue-rotate / saturate / contrast color matrices (CSS Filter Effects formulas)
+    EXPECT_TRUE(hasRGBNear(qd, 270, 20, 280, 30, 48, 43, 33, 8));
+    EXPECT_TRUE(hasRGBNear(qd, 270, 60, 280, 70, 0, 109, 109, 8));
+    EXPECT_TRUE(hasRGBNear(qd, 270, 100, 280, 110, 54, 54, 54, 8));
+    EXPECT_TRUE(hasRGBNear(qd, 270, 140, 280, 150, 128, 128, 128, 8));
+    // blur(): soft edge spreads outside the box; centre stays dark
+    auto blurEdge = readRGB(qd, 337, 30);
+    EXPECT_LT(blurEdge.r, 245);
+    EXPECT_GT(blurEdge.r, 20);
+    EXPECT_LT(readRGB(qd, 360, 30).r, 40);
+    // drop-shadow(): blue offset copy below-right, element itself stays red
+    EXPECT_TRUE(hasRGBNear(qd, 443, 52, 447, 57, 0x00, 0x00, 0xff, 12));
+    EXPECT_TRUE(hasRGBNear(qd, 415, 25, 425, 35, 0xff, 0x00, 0x00, 12));
+    // mix-blend-mode: darken (yellow vs blue -> black)
+    EXPECT_TRUE(hasRGBNear(qd, 360, 100, 380, 115, 0x00, 0x00, 0x00, 12));
+    // object-fit: cover + object-position picks which half of a 2:1 image is visible
+    EXPECT_TRUE(hasRGBNear(qd, 30, 170, 40, 180, 0xff, 0x00, 0x00, 12));
+    EXPECT_FALSE(hasRGBNear(qd, 12, 152, 58, 198, 0x00, 0xaa, 0x00, 12));
+    EXPECT_TRUE(hasRGBNear(qd, 100, 170, 110, 180, 0x00, 0xaa, 0x00, 12));
+    EXPECT_FALSE(hasRGBNear(qd, 82, 152, 128, 198, 0xff, 0x00, 0x00, 12));
+}
+
+TEST_F(BrowserRenderingFixture, CryptoSubtleHmacRfc4231AndPbkdf2Vectors) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s14-crypto",
+        "<!DOCTYPE html><html><body><script>\n"
+        "function hex(buf) { return Array.prototype.map.call(new Uint8Array(buf), function(b) { return (b < 16 ? '0' : '') + b.toString(16); }).join(''); }\n"
+        "var enc = new TextEncoder(); window.r = {};\n"
+        "var k1 = new Uint8Array(20); k1.fill(0x0b);\n"
+        "function hmac(tag, keyBytes, hash, msg) {\n"
+        "  return crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: hash }, false, ['sign', 'verify'])\n"
+        "    .then(function(k) { return crypto.subtle.sign('HMAC', k, enc.encode(msg)).then(function(sig) {\n"
+        "      window.r[tag] = hex(sig);\n"
+        "      return Promise.all([crypto.subtle.verify('HMAC', k, sig, enc.encode(msg)), crypto.subtle.verify('HMAC', k, sig, enc.encode(msg + '!'))]);\n"
+        "    }).then(function(v) { window.r[tag + '_verify'] = v.join(':'); }); });\n"
+        "}\n"
+        "hmac('tc1_256', k1, 'SHA-256', 'Hi There');\n"
+        "hmac('tc1_512', k1, { name: 'SHA-512' }, 'Hi There');\n"
+        "hmac('tc2_256', enc.encode('Jefe'), 'SHA-256', 'what do ya want for nothing?');\n"
+        "hmac('tc2_512', enc.encode('Jefe'), 'SHA-512', 'what do ya want for nothing?');\n"
+        "function pbkdf2(tag, hash, iters, bits) {\n"
+        "  return crypto.subtle.importKey('raw', enc.encode('password'), 'PBKDF2', false, ['deriveBits', 'deriveKey'])\n"
+        "    .then(function(k) { return crypto.subtle.deriveBits({ name: 'PBKDF2', hash: hash, salt: enc.encode('salt'), iterations: iters }, k, bits); })\n"
+        "    .then(function(b) { window.r[tag] = hex(b); });\n"
+        "}\n"
+        "pbkdf2('p256_1', 'SHA-256', 1, 256); pbkdf2('p256_2', 'SHA-256', 2, 256); pbkdf2('p256_4096', 'SHA-256', 4096, 256);\n"
+        "pbkdf2('p1_1', 'SHA-1', 1, 160); pbkdf2('p1_2', 'SHA-1', 2, 160); pbkdf2('p1_4096', 'SHA-1', 4096, 160);\n"
+        "crypto.subtle.importKey('raw', enc.encode('password'), 'PBKDF2', false, ['deriveKey']).then(function(base) {\n"
+        "  return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode('salt'), iterations: 2 }, base,\n"
+        "                                 { name: 'HMAC', hash: 'SHA-256', length: 256 }, true, ['sign']);\n"
+        "}).then(function(dk) { window.r.dkType = dk.type + ':' + dk.algorithm.name + ':' + dk.algorithm.length;\n"
+        "  return crypto.subtle.exportKey('raw', dk); }).then(function(raw) { window.r.dkRaw = hex(raw); });\n"
+        "crypto.subtle.importKey('raw', k1, { name: 'HMAC', hash: 'SHA-256' }, false, ['verify'])\n"
+        "  .then(function(k) { return crypto.subtle.sign('HMAC', k, enc.encode('x')); }).catch(function(e) { window.r.usage = e.name; });\n"
+        "</script></body></html>", true);
+    for (int i = 0; i < 5 && web.evalConsole("window.r.dkRaw !== undefined") != "true"; ++i) web.poll();
+    EXPECT_EQ(web.evalConsole("r.tc1_256"), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    EXPECT_EQ(web.evalConsole("r.tc1_512"),
+              "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854");
+    EXPECT_EQ(web.evalConsole("r.tc2_256"), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    EXPECT_EQ(web.evalConsole("r.tc2_512"),
+              "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737");
+    EXPECT_EQ(web.evalConsole("r.tc1_256_verify"), "true:false");
+    EXPECT_EQ(web.evalConsole("r.tc2_512_verify"), "true:false");
+    EXPECT_EQ(web.evalConsole("r.p256_1"), "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+    EXPECT_EQ(web.evalConsole("r.p256_2"), "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43");
+    EXPECT_EQ(web.evalConsole("r.p256_4096"), "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+    EXPECT_EQ(web.evalConsole("r.p1_1"), "0c60c80f961f0e71f3a9b524af6012062fe037a6");
+    EXPECT_EQ(web.evalConsole("r.p1_2"), "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957");
+    EXPECT_EQ(web.evalConsole("r.p1_4096"), "4b007901b765489abead49d926f721d065a429c1");
+    EXPECT_EQ(web.evalConsole("r.dkType"), "secret:HMAC:256");
+    EXPECT_EQ(web.evalConsole("r.dkRaw"), "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43");
+    EXPECT_EQ(web.evalConsole("r.usage"), "InvalidAccessError");
+}
+
+TEST_F(BrowserRenderingFixture, HtmlTableElementInsertRowCellDeleteRowAndRendering) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s14-table",
+        "<!DOCTYPE html><html><body>"
+        "<div id='host'></div>"
+        "<table id='pt' border='1'><tr><td>A1</td><td>B1</td></tr><tr><td>A2</td><td>B2</td></tr></table>"
+        "<script>\n"
+        "var t = document.createElement('table'); t.id = 'jt';\n"
+        "var r0 = t.insertRow(); r0.insertCell().textContent = 'X1'; r0.insertCell().textContent = 'Y1';\n"
+        "var r1 = t.insertRow(0); r1.insertCell().textContent = 'Head';\n"
+        "document.getElementById('host').appendChild(t);\n"
+        "var r2 = t.insertRow(); r2.insertCell().textContent = 'AfterInsert';\n"
+        "window.jt = t.rows.length + ':' + t.tBodies.length + ':' + t.rows[0].cells[0].textContent + ':' + r2.rowIndex + ':' + r0.cells.length + ':' + r0.cells[1].cellIndex;\n"
+        "var pt = document.getElementById('pt');\n"
+        "window.pt0 = pt.rows.length + ':' + pt.rows[1].cells[1].textContent;\n"
+        "var nr = pt.insertRow(1); nr.insertCell().textContent = 'NEWROW'; nr.insertCell(0).textContent = 'FIRST';\n"
+        "pt.deleteRow(0);\n"
+        "window.pt1 = pt.rows.length + ':' + pt.rows[0].cells[0].textContent + ':' + pt.rows[0].cells[1].textContent;\n"
+        "try { pt.deleteRow(10); } catch (e) { window.idxErr = e.name; }\n"
+        "var th = t.createTHead(); th.insertRow().insertCell().textContent = 'Caption Row';\n"
+        "window.jt2 = t.rows.length + ':' + t.rows[0].cells[0].textContent + ':' + (t.tHead === th);\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.jt"), "3:1:Head:2:2:1");
+    EXPECT_EQ(web.evalConsole("window.pt0"), "2:B2");
+    EXPECT_EQ(web.evalConsole("window.pt1"), "2:FIRST:NEWROW");
+    EXPECT_EQ(web.evalConsole("window.idxErr"), "IndexSizeError");
+    EXPECT_EQ(web.evalConsole("window.jt2"), "4:Caption Row:true");
+    web.selectAllText();
+    std::string sel = web.selectedText();
+    for (const char* want : {"Caption Row", "Head", "X1", "Y1", "AfterInsert", "FIRST", "NEWROW", "A2", "B2"}) {
+        EXPECT_NE(sel.find(want), std::string::npos) << want << " missing in: " << sel;
+    }
+    EXPECT_EQ(sel.find("A1"), std::string::npos) << sel;
+    EXPECT_EQ(sel.find("B1"), std::string::npos) << sel;
+}
+
+TEST_F(BrowserRenderingFixture, IntlRelativeTimeFormatListFormatAndUrlCanParse) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s14-intl",
+        "<!DOCTYPE html><html><body><script>\n"
+        "var rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });\n"
+        "window.r1 = [rtf.format(-1, 'day'), rtf.format(1, 'day'), rtf.format(0, 'day'), rtf.format(-3, 'month'),\n"
+        "  rtf.format(2, 'years'), rtf.format(-1, 'week'), rtf.format(0, 'second')].join('|');\n"
+        "var rtf2 = new Intl.RelativeTimeFormat('en', { style: 'short' });\n"
+        "window.r2 = rtf2.format(5, 'hour') + '|' + rtf2.format(-1, 'day') + '|' + rtf2.format(1500, 'second');\n"
+        "var rtf3 = new Intl.RelativeTimeFormat('en');\n"
+        "window.r3 = rtf3.format(-1, 'day') + '|' + rtf3.formatToParts(10, 'seconds').map(function(p) { return p.type + '=' + p.value; }).join(',');\n"
+        "try { rtf3.format(1, 'fortnight'); } catch (e) { window.r4 = e.name; }\n"
+        "var lf = new Intl.ListFormat('en', { style: 'long', type: 'conjunction' });\n"
+        "window.l1 = [lf.format(['Mac']), lf.format(['Mac', 'Lisa']), lf.format(['Mac', 'Lisa', 'Newton'])].join('|');\n"
+        "window.l2 = new Intl.ListFormat('en', { type: 'disjunction' }).format(['68k', 'PPC', 'x86']) + '|' +\n"
+        "  new Intl.ListFormat('en', { style: 'short' }).format(['a', 'b', 'c']) + '|' +\n"
+        "  new Intl.ListFormat('en', { style: 'narrow', type: 'unit' }).format(['5 lb', '12 oz']);\n"
+        "window.l3 = new Intl.ListFormat('en').formatToParts(['x', 'y']).map(function(p) { return p.type; }).join(',');\n"
+        "window.u1 = [URL.canParse('https://macweb.example/a'), URL.canParse('not a url'), URL.canParse('/path', 'https://example.com'),\n"
+        "  URL.canParse('https://'), URL.canParse('mailto:x@y.z')].join('|');\n"
+        "window.u2 = (URL.parse('https://a.example/b?c=1').searchParams.get('c')) + '|' + URL.parse('::nope');\n"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("window.r1"), "yesterday|tomorrow|today|3 months ago|in 2 years|last week|now");
+    EXPECT_EQ(web.evalConsole("window.r2"), "in 5 hr.|1 day ago|in 1,500 sec.");
+    EXPECT_EQ(web.evalConsole("window.r3"), "1 day ago|literal=in ,integer=10,literal= seconds");
+    EXPECT_EQ(web.evalConsole("window.r4"), "RangeError");
+    EXPECT_EQ(web.evalConsole("window.l1"), "Mac|Mac and Lisa|Mac, Lisa, and Newton");
+    EXPECT_EQ(web.evalConsole("window.l2"), "68k, PPC, or x86|a, b, & c|5 lb 12 oz");
+    EXPECT_EQ(web.evalConsole("window.l3"), "element,literal,element");
+    EXPECT_EQ(web.evalConsole("window.u1"), "true|false|true|false|true");
+    EXPECT_EQ(web.evalConsole("window.u2"), "1|null");
+}
+
+TEST_F(BrowserRenderingFixture, TextOnlyModeAltBoxesAndBookmarksHtmlExport) {
+    const std::string kRed = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    const std::string page =
+        "<!DOCTYPE html><html><body style='margin:0; padding:10px; background:#ffffff'>"
+        "<img src='" + kRed + "' alt='Logo' width='80' height='30'> "
+        "<img src='http://127.0.0.1:9/remote.png' alt='Remote Photo' width='60' height='20'> "
+        "<img src='" + kRed + "' alt='' width='10' height='10'>"
+        "<p>Body text</p></body></html>";
+    mac::WebEngine web(qd);
+    EXPECT_TRUE(web.loadImages());
+    web.loadHtml("https://classic.example/s14-textonly", page, false);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 20, 15, 60, 35, 0xff, 0x00, 0x00, 10));   // real image painted
+
+    web.setLoadImages(false);
+    EXPECT_FALSE(web.loadImages());
+    web.render(vp, false);
+    EXPECT_FALSE(hasRGBNear(qd, 0, 0, 300, 60, 0xff, 0x00, 0x00, 10));   // no image pixels at all
+    EXPECT_TRUE(hasRGBNear(qd, 10, 10, 95, 45, 0x9a, 0x9a, 0x9a, 12));   // bordered alt box
+    web.selectAllText();
+    std::string sel = web.selectedText();
+    EXPECT_NE(sel.find("[Logo]"), std::string::npos) << sel;
+    EXPECT_NE(sel.find("[Remote Photo]"), std::string::npos) << sel;
+    EXPECT_EQ(sel.find("[]"), std::string::npos) << sel;                // decorative alt="" stays hidden
+    EXPECT_NE(sel.find("Body text"), std::string::npos) << sel;
+
+    web.setLoadImages(true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 20, 15, 60, 35, 0xff, 0x00, 0x00, 10));
+
+    std::string bm = mac::WebEngine::buildBookmarksHtml({
+        {"Mac & Lisa <History>", "https://example.com/?a=1&b=2"},
+        {"", "https://www.macintoshrepository.org/"},
+    });
+    EXPECT_EQ(bm.rfind("<!DOCTYPE NETSCAPE-Bookmark-file-1>", 0), 0u);
+    EXPECT_NE(bm.find("<A HREF=\"https://example.com/?a=1&amp;b=2\" ADD_DATE=\"0\">Mac &amp; Lisa &lt;History&gt;</A>"), std::string::npos) << bm;
+    EXPECT_NE(bm.find(">https://www.macintoshrepository.org/</A>"), std::string::npos) << bm;
+    EXPECT_NE(bm.find("<DL><p>"), std::string::npos);
+}

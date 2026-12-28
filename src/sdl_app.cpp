@@ -626,6 +626,10 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
             customShaderPath_ = opts_.customShaderFile;
         }
     }
+    // [general] menu blink / caret blink / Launcher-at-startup (before reset so the Launcher can open at boot)
+    desktop_.setMenuBlinkCount(cfg.menu_blink);
+    desktop_.setCaretBlinkRate(cfg.caret_blink);
+    desktop_.setShowLauncherAtStartup(cfg.show_launcher_at_startup);
     desktop_.reset(opts_.fastBoot);
     // Classic Mac Screen Saver preferences ([screensaver] in classicmac.ini; defaults when absent)
     desktop_.setScreenSaverModeById(cfg.screensaver_mode);
@@ -1266,6 +1270,9 @@ void ClassicMacApp::saveConfigNow(bool showNotice) {
     }
     cfg.screensaver_timeout_min = desktop_.screenSaverTimeoutMin();
     cfg.prefer_dark_mode = desktop_.isWebDarkMode();
+    cfg.menu_blink = desktop_.menuBlinkCount();
+    cfg.caret_blink = desktop_.caretBlinkRate();
+    cfg.show_launcher_at_startup = desktop_.showLauncherAtStartup();
 
     if (cfg.saveToFile(configPath_)) {
         if (showNotice) alertMsg_ = "Saved settings to " + configPath_;

@@ -12,6 +12,7 @@
 #include <string>
 #include "macweb_sync.h"
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace litehtml {
@@ -143,6 +144,12 @@ public:
 
     // View Page Source (Cmd+U) & Page Info (Cmd+I) HTML generators!
     std::string buildViewSourceHtml() const;
+
+    // Text-Only mode: when off, remote images are not fetched and <img> renders as a bordered [alt] box
+    void setLoadImages(bool on);
+    bool loadImages() const { return loadImages_; }
+    // Netscape bookmark file (importable by every browser) for (title, url) pairs
+    static std::string buildBookmarksHtml(const std::vector<std::pair<std::string, std::string>>& bookmarks);
     std::string buildPageInfoHtml() const;
 
     // Pluggable UI Widget Framework Adapter
@@ -213,6 +220,7 @@ private:
     int contentHeight_ = 0;
     bool jsEnabled_ = true;
     bool prefersDark_ = false;
+    bool loadImages_ = true;
 
     // HTML5 Drag & Drop pointer session (armed on press over draggable="true", active after 4px)
     bool dragPending_ = false;

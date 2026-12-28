@@ -1132,6 +1132,22 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     renameWinId_ = -1;
     renameBuffer_.clear();
     userFolderName_.clear();
+    folderContents_.clear();
+    nextFolderId_ = 1;
+    folderDragWin_ = -1;
+    folderDragIdx_ = -1;
+    folderDragActive_ = false;
+    scriptBeeps_ = 0;
+    scriptLastSpeech_.clear();
+    scriptLastDialog_.clear();
+    scriptLog_.clear();
+    scriptVars_.clear();
+    scriptResult_.clear();
+    scriptError_.clear();
+    scriptErrorLine_ = 0;
+    scriptStatus_ = "Ready";
+    loadScriptPreset(0);
+    menuBlinkTicks_ = 0;
     tb_.setImmersiveMode(immersiveMode_);
     ppcTb_.setImmersiveMode(immersiveMode_);
     dragPatternEditor_ = false;
@@ -1344,6 +1360,9 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
 
     // Open Macintosh HD window right away so user sees all launchable apps immediately!
     openOrFocusWindow(DeskWinKind::FinderHD, "Macintosh HD", defaultRectForKind(DeskWinKind::FinderHD));
+    if (showLauncherAtStartup_ && bootPhase_ >= 2) {
+        openOrFocusWindow(DeskWinKind::Launcher, "Launcher", defaultRectForKind(DeskWinKind::Launcher));
+    }
 
     render();
 }
@@ -1374,7 +1393,7 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
         case DeskWinKind::FinderTrash:
             return hi ? MacRect{92, 84, 340, 480} : MacRect{78, 56, 286, 404};
         case DeskWinKind::ControlPanel:
-            return hi ? MacRect{68, 120, 336, 566} : MacRect{40, 32, 308, 478};
+            return hi ? MacRect{68, 120, 396, 566} : MacRect{24, 32, 336, 478};
         case DeskWinKind::JigsawPuzzle:
             return hi ? MacRect{80, 440, 376, 808} : MacRect{34, 72, 316, 440};
         case DeskWinKind::Launcher:
@@ -1391,6 +1410,13 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             return hi ? MacRect{120, 320, 404, 720} : MacRect{40, 56, 324, 456};
         case DeskWinKind::FinderFolder:
             return hi ? MacRect{110, 150, 370, 560} : MacRect{80, 60, 290, 400};
+        case DeskWinKind::ScriptEditor:
+            return hi ? MacRect{60, 420, 470, 940} : MacRect{26, 20, 336, 492};
+        case DeskWinKind::ScriptDialog: {
+            int16_t lx = static_cast<int16_t>((sw - 360) / 2);
+            int16_t ty = static_cast<int16_t>((sh - 120) / 2);
+            return {ty, lx, static_cast<int16_t>(ty + 120), static_cast<int16_t>(lx + 360)};
+        }
         case DeskWinKind::TextClipping:
             return hi ? MacRect{112, 260, 312, 560} : MacRect{70, 92, 254, 392};
         case DeskWinKind::AudioCDPlayer:
@@ -2119,6 +2145,10 @@ void MacDesktop::tick() {
         speakingTicks_--;
         if (speakingTicks_ == 0) dirty_ = true;
     }
+    if (menuBlinkTicks_ > 0) {
+        menuBlinkTicks_--;
+        dirty_ = true;
+    }
     // Classic Mac Screen Saver animation & idle-timeout activation
     if (screenSaverActive_) {
         screenSaverFrame_++;
@@ -2152,6 +2182,9 @@ void MacDesktop::tick() {
             }
             if (bootTimer_ >= 42) {
                 bootPhase_ = 2;
+                if (showLauncherAtStartup_) {
+                    openOrFocusWindow(DeskWinKind::Launcher, "Launcher", defaultRectForKind(DeskWinKind::Launcher));
+                }
             }
         }
         render();
@@ -2398,6 +2431,16 @@ void MacDesktop::render() {
     }
     if (renameActive_) {
         renderRenameOverlay();
+    }
+    if (menuBlinkTicks_ > 0) {
+        renderMenuBlink();
+    }
+    if (folderDragActive_) {
+        qd_.resetClip();
+        qd_.setOrigin(0, 0);
+        qd_.penNormal();
+        qd_.frameRect({static_cast<int16_t>(mousePos_.v - 16), static_cast<int16_t>(mousePos_.h - 16),
+                       static_cast<int16_t>(mousePos_.v + 16), static_cast<int16_t>(mousePos_.h + 16)});
     }
 
     // 5. Top Menu Bar, open dropdown, cascading submenu, and right-click context menu
@@ -2730,7 +2773,7 @@ std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
     }
 
     return {
-        {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File...", "Key Caps", "Alarm Clock", "Scrapbook", "-", "Recent Applications", "Recent Documents", "Chooser", "Extensions Manager", "-", immersiveMode_ ? "Exit Immersive Mode" : "Enter Immersive Mode", "-", "AppleCD Audio Player", "Graphing Calculator", "Jigsaw Puzzle", "Launcher", "SimpleSound", "Disk First Aid", "Map"}, false},
+        {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File...", "Key Caps", "Alarm Clock", "Scrapbook", "-", "Recent Applications", "Recent Documents", "Chooser", "Extensions Manager", "-", immersiveMode_ ? "Exit Immersive Mode" : "Enter Immersive Mode", "-", "AppleCD Audio Player", "Graphing Calculator", "Jigsaw Puzzle", "Launcher", "SimpleSound", "Disk First Aid", "Map", "Script Editor"}, false},
         {"File",    36, 36, {"New SimpleText Doc", "New Folder", "New Sticky Note", "Open Selected", "Close Window", "-", "Get Info", "Duplicate", "Make Alias", "Find...", "-", "Launch Bounce (68k)", "Launch QuickDraw (68k)", "Launch MacWeb (PPC)", "Launch Mandelbrot (PPC)"}, false},
         {"Edit",    74, 36, {"Undo", "-", "Cut", "Copy", "Paste", "Clear", "-", "Select All", "-", "Create Text Clipping"}, false},
         {"View",    112, 42, {"by Small Icon", "by Icon", "by Name", "by Size", "by Kind", "by Label", "by Date", "-", "Clean Up by Name", "Clean Up Selection"}, false},
@@ -3252,6 +3295,12 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
         case DeskWinKind::FinderFolder:
             renderUserFolder(w);
             break;
+        case DeskWinKind::ScriptEditor:
+            renderScriptEditor(w, active);
+            break;
+        case DeskWinKind::ScriptDialog:
+            renderScriptDialog(w);
+            break;
     }
 
     qd_.resetClip();
@@ -3729,7 +3778,7 @@ void MacDesktop::renderTeachText(const DeskWindow& w, bool active) {
     size_t selHi = std::max(curPos, ancPos);
 
     for (size_t i = 0; i <= textDoc_.size(); ++i) {
-        if (selLo == selHi && i == curPos && active && ((frameCount_ / 20) & 1) == 0) {
+        if (selLo == selHi && i == curPos && active && caretVisible()) {
             if (y >= 16 && y - ascent <= visBottom) {
                 qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y - ascent));
                 qd_.lineTo(static_cast<int16_t>(x), static_cast<int16_t>(y + 2));
@@ -3897,7 +3946,7 @@ void MacDesktop::renderNotePad(const DeskWindow& w, bool active) {
     size_t selHi = std::max(cur, anc);
     int x = 8, y = 16;
     for (size_t i = 0; i <= txt.size(); ++i) {
-        if (selLo == selHi && i == cur && active && ((frameCount_ / 20) & 1) == 0) {
+        if (selLo == selHi && i == cur && active && caretVisible()) {
             qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y - 7));
             qd_.lineTo(static_cast<int16_t>(x), static_cast<int16_t>(y + 2));
         }
@@ -3993,7 +4042,7 @@ void MacDesktop::renderStickies(const DeskWindow& w, bool active) {
     int x = 8, y = 16 - w.scrollY;
     int maxX = width - 8;
     for (size_t i = 0; i <= stText.size(); ++i) {
-        if (selLo == selHi && i == cur && active && ((frameCount_ / 20) & 1) == 0) {
+        if (selLo == selHi && i == cur && active && caretVisible()) {
             if (y >= 4 && y <= height - 18) {
                 qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y - 7));
                 qd_.lineTo(static_cast<int16_t>(x), static_cast<int16_t>(y + 2));
@@ -4972,6 +5021,33 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
                       qd_.screenWidth(), qd_.screenHeight(),
                       qd_.colorMode() ? "Color" : "Mono");
         qd_.drawStringAt(14, 258, dispInfo);
+
+        // General Controls: Menu Blinking, Insertion Point Blinking & Launcher at startup
+        qd_.moveTo(10, 266); qd_.lineTo(static_cast<int16_t>(width - 12), 266);
+        auto drawSeg = [&](int x0, int x1, int y0, const char* lbl, bool sel) {
+            MacRect br = {static_cast<int16_t>(y0), static_cast<int16_t>(x0), static_cast<int16_t>(y0 + 16), static_cast<int16_t>(x1)};
+            if (qd_.colorMode()) qd_.fillRectRGB(br, sel ? RGBColor{176, 206, 250} : RGBColor{250, 250, 254});
+            else qd_.fillRect(br, sel ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+            qd_.frameRect(br);
+            qd_.state().txFont = FONT_GENEVA;
+            qd_.state().txMode = (!qd_.colorMode() && sel) ? srcBic : srcOr;
+            qd_.drawCenteredString(br, lbl);
+            qd_.state().txMode = srcOr;
+        };
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(14, 285, "Menu Blinking:");
+        static const char* kBlink[4] = {"Off", "1", "2", "3"};
+        for (int i = 0; i < 4; ++i) drawSeg(96 + i * 26, 120 + i * 26, 274, kBlink[i], menuBlink_ == i);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(214, 285, "Insertion Point:");
+        static const char* kRate[3] = {"Slow", "Med", "Fast"};
+        for (int i = 0; i < 3; ++i) drawSeg(306 + i * 44, 346 + i * 44, 274, kRate[i], caretBlink_ == i);
+        // Live blinking caret sample
+        if (caretVisible()) {
+            qd_.moveTo(static_cast<int16_t>(std::min(width - 8, 440)), 274);
+            qd_.lineTo(static_cast<int16_t>(std::min(width - 8, 440)), 290);
+        }
+        qd_.drawCheckbox(14, 300, "Show Launcher at system startup", showLauncherAtStartup_);
     } else if (controlPanelTab_ == 1) {
         // Tab 1: Monitors & Sound
         qd_.state().txFont = FONT_CHICAGO;
@@ -5366,7 +5442,7 @@ void MacDesktop::renderFindFile(const DeskWindow& w, bool active) {
     }
     std::string shownQ = findQuery_;
     size_t cur = std::min(findQueryCursor_, shownQ.size());
-    if (active && ((frameCount_ / 20) & 1) == 0) {
+    if (active && caretVisible()) {
         shownQ.insert(cur, 1, '|');
     }
     qd_.state().txFont = FONT_CHICAGO;
@@ -5466,7 +5542,7 @@ void MacDesktop::renderKeyCaps(const DeskWindow& w, bool active) {
     qd_.state().txFont = keyCapsFont_;
     qd_.state().txMode = srcOr;
     std::string shown = keyCapsText_;
-    if (active && ((frameCount_ / 20) & 1) == 0) shown.push_back('|');
+    if (active && caretVisible()) shown.push_back('|');
     if (shown.size() > 30) shown = shown.substr(shown.size() - 30);
     qd_.drawStringAt(12, 20, shown);
 
@@ -5872,7 +5948,7 @@ void MacDesktop::renderChooser(const DeskWindow& w, bool active) {
     qd_.state().txFont = FONT_GENEVA;
     std::string shownUser = chooserUserName_;
     size_t ucur = std::min(chooserUserCursor_, shownUser.size());
-    if (chooserUserFocused_ && active && ((frameCount_ / 20) & 1) == 0) {
+    if (chooserUserFocused_ && active && caretVisible()) {
         shownUser.insert(ucur, 1, '|');
     }
     qd_.drawStringAt(88, 216, shownUser);
@@ -6301,6 +6377,10 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
             openOrFocusWindow(DeskWinKind::MapDA, "Map", defaultRectForKind(DeskWinKind::MapDA));
             recordRecentApp({"Map", "desk_win", "map", -1, -1, static_cast<int>(DeskWinKind::MapDA)});
         }
+        else if (itemIdx == 29) {
+            openScriptEditor();
+            recordRecentApp({"Script Editor", "desk_win", "scripteditor", -1, -1, static_cast<int>(DeskWinKind::ScriptEditor)});
+        }
     } else if (menuIdx == 1) { // File Menu
         if (itemIdx == 0) {
             textDocTitle_ = "Untitled";
@@ -6526,6 +6606,10 @@ static std::vector<uint8_t> buildVolumeAliasData(const std::string& volName, con
 }
 
 void MacDesktop::launchHDItem(const HDItem& item) {
+    if (item.isFolder && item.folderId > 0) {
+        openUserFolderById(item.folderId, item.name);
+        return;
+    }
     if (item.isFolder && item.actionId.rfind("folder:", 0) == 0) {
         openUserFolder(item.name);
         return;
@@ -7080,6 +7164,7 @@ void MacDesktop::executeContextMenuAction(const ContextMenuItem& item) {
 
 void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClick) {
     idleTicks_ = 0;
+    menuBlinkTicks_ = 0;
     if (screenSaverActive_) { // Any click wakes the Mac without passing the click through
         mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
         stopScreenSaver();
@@ -7267,6 +7352,17 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             hoverMenuItem_ = -1;
             openSubmenu_ = -1;
             hoverSubmenuItem_ = -1;
+            if (hitItem >= 0 && menuBlink_ > 0) {
+                // General Controls Menu Blinking: flash the chosen item 1..3 times
+                int iy = dr.top + 2;
+                for (int i = 0; i < hitItem; ++i) iy += (m.items[static_cast<size_t>(i)] == "-") ? 9 : 16;
+                menuBlinkRect_ = {static_cast<int16_t>(iy), static_cast<int16_t>(dr.left + 1),
+                                  static_cast<int16_t>(iy + 16), static_cast<int16_t>(dr.right - 1)};
+                menuBlinkLabel_ = m.items[static_cast<size_t>(hitItem)];
+                menuBlinkMenu_ = chosenMenu;
+                menuBlinkItem_ = hitItem;
+                menuBlinkTicks_ = menuBlink_ * 8;
+            }
             if (hitItem >= 0) executeMenuAction(chosenMenu, hitItem);
         } else {
             openMenu_ = -1;
@@ -7469,7 +7565,14 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
                 handleScreenSaverCPClick(*fw, lx, ly);
                 break;
             case DeskWinKind::FinderFolder:
-                break; // Empty user folder: nothing to hit-test
+                handleUserFolderClick(*fw, lx, ly, doubleClick);
+                break;
+            case DeskWinKind::ScriptEditor:
+                handleScriptEditorClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::ScriptDialog:
+                if (ly >= fw->rect.height() - 32) closeWindow(fw->id);
+                break;
         }
         render();
         return;
@@ -7861,6 +7964,16 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
         return;
     }
 
+    if (folderDragWin_ >= 0 && folderDragIdx_ >= 0 && buttonDown) {
+        int dx = std::abs(x - folderDragStartX_);
+        int dy = std::abs(y - folderDragStartY_);
+        if (folderDragActive_ || dx + dy >= 6) {
+            folderDragActive_ = true;
+            render();
+        }
+        return;
+    }
+
     if (dragFinderWinId_ >= 0 && dragFinderItemIdx_ >= 0 && buttonDown) {
         int dx = std::abs(x - dragFinderStartX_);
         int dy = std::abs(y - dragFinderStartY_);
@@ -7975,7 +8088,26 @@ void MacDesktop::onMouseUp(int x, int y) {
     }
 
     if (dragFinderActive_ && dragFinderWinId_ >= 0 && dragFinderItemIdx_ >= 0) {
-        if (isPointOverTrash(x, y)) {
+        // Drop onto an open user folder window, or onto a closed user folder icon in Macintosh HD
+        bool filed = false;
+        if (auto* src = findWindowById(dragFinderWinId_); src && src->kind == DeskWinKind::FinderHD) {
+            const DeskWindow* target = nullptr;
+            for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+                const auto& cw = windows_[static_cast<size_t>(i)];
+                MacRect full = {static_cast<int16_t>(cw.rect.top - 19), cw.rect.left, cw.rect.bottom, cw.rect.right};
+                if (cw.visible && !cw.shaded && full.contains(x, y)) { target = &cw; break; }
+            }
+            if (target && target->kind == DeskWinKind::FinderFolder) {
+                filed = moveHDItemIntoFolder(dragFinderItemIdx_, target->volumeIndex);
+            } else if (target && target->kind == DeskWinKind::FinderHD && target->id == src->id) {
+                int hit = hitTestFinderItem(*src, x - src->rect.left, y - src->rect.top);
+                if (hit >= 0 && hit != dragFinderItemIdx_ && hit < static_cast<int>(hdItems_.size()) &&
+                    hdItems_[static_cast<size_t>(hit)].folderId > 0) {
+                    filed = moveHDItemIntoFolder(dragFinderItemIdx_, hdItems_[static_cast<size_t>(hit)].folderId);
+                }
+            }
+        }
+        if (!filed && isPointOverTrash(x, y)) {
             if (auto* w = findWindowById(dragFinderWinId_)) {
                 if (selectedFinderItemCount(*w) > 1 && isFinderItemSelected(*w, dragFinderItemIdx_)) {
                     moveSelectedFinderItemsToTrash(*w);
@@ -7992,6 +8124,80 @@ void MacDesktop::onMouseUp(int x, int y) {
         dragFinderWinId_ = -1;
         dragFinderItemIdx_ = -1;
         dragFinderActive_ = false;
+    }
+
+    // Nested user folder item drag: drop into Trash, Macintosh HD, another folder, or a folder icon
+    if (folderDragWin_ >= 0) {
+        if (folderDragActive_) {
+            int srcFid = -1;
+            if (auto* sw = findWindowById(folderDragWin_)) srcFid = sw->volumeIndex;
+            if (srcFid > 0) {
+                const DeskWindow* target = nullptr;
+                for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+                    const auto& cw = windows_[static_cast<size_t>(i)];
+                    MacRect full = {static_cast<int16_t>(cw.rect.top - 19), cw.rect.left, cw.rect.bottom, cw.rect.right};
+                    if (cw.visible && !cw.shaded && full.contains(x, y)) { target = &cw; break; }
+                }
+                if (isPointOverTrash(x, y)) {
+                    moveFolderItemToTrash(srcFid, folderDragIdx_);
+                } else if (target && target->kind == DeskWinKind::FinderHD) {
+                    int hit = hitTestFinderItem(*target, x - target->rect.left, y - target->rect.top);
+                    int dest = (hit >= 0 && hit < static_cast<int>(hdItems_.size()) && hdItems_[static_cast<size_t>(hit)].folderId > 0)
+                                   ? hdItems_[static_cast<size_t>(hit)].folderId : 0;
+                    moveFolderItemOut(srcFid, folderDragIdx_, dest);
+                } else if (target && target->kind == DeskWinKind::FinderFolder && target->volumeIndex != srcFid) {
+                    moveFolderItemOut(srcFid, folderDragIdx_, target->volumeIndex);
+                } else if (target && target->kind == DeskWinKind::FinderFolder) {
+                    int hit = hitTestUserFolderItem(*target, x - target->rect.left, y - target->rect.top);
+                    const auto* items = folderItems(srcFid);
+                    if (items && hit >= 0 && hit != folderDragIdx_ && hit < static_cast<int>(items->size()) &&
+                        (*items)[static_cast<size_t>(hit)].folderId > 0) {
+                        moveFolderItemOut(srcFid, folderDragIdx_, (*items)[static_cast<size_t>(hit)].folderId);
+                    }
+                }
+            }
+            needRedraw = true;
+        }
+        folderDragWin_ = -1;
+        folderDragIdx_ = -1;
+        folderDragActive_ = false;
+    }
+
+    // Classic Mac OS: dropping a desktop icon commits its dotted outline position (or ejects disk / trashes clipping!)
+    if (dragIconIdx_ >= 0 && dragIconIdx_ < static_cast<int>(desktopIcons_.size()) && dragIconOutlineActive_ &&
+        desktopIcons_[dragIconIdx_].iconKind == 3) {
+        // Desktop Text Clipping dropped into an open user folder window -> filed inside the folder
+        const DeskWindow* target = nullptr;
+        for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+            const auto& cw = windows_[static_cast<size_t>(i)];
+            MacRect full = {static_cast<int16_t>(cw.rect.top - 19), cw.rect.left, cw.rect.bottom, cw.rect.right};
+            if (cw.visible && !cw.shaded && full.contains(x, y)) { target = &cw; break; }
+        }
+        if (target && target->kind == DeskWinKind::FinderFolder && folderItems(target->volumeIndex)) {
+            int clipId = desktopIcons_[dragIconIdx_].clippingId;
+            if (const auto* cl = findDesktopClipping(clipId)) {
+                HDItem it;
+                it.name = cl->name;
+                it.iconType = 2;
+                it.actionId = "clipping:" + cl->name;
+                it.fileType = fourCC("clpt");
+                it.creator = fourCC("MACS");
+                it.sizeBytes = static_cast<uint32_t>(cl->text.size());
+                it.userCreated = true;
+                it.clippingText = cl->text;
+                folderItems(target->volumeIndex)->push_back(std::move(it));
+                windows_.erase(std::remove_if(windows_.begin(), windows_.end(),
+                    [clipId](const DeskWindow& win) { return win.kind == DeskWinKind::TextClipping && win.clippingId == clipId; }),
+                    windows_.end());
+                showToast("Filed clipping '" + cl->name + "' into folder.");
+                desktopClippings_.erase(std::remove_if(desktopClippings_.begin(), desktopClippings_.end(),
+                    [clipId](const DesktopClipping& c) { return c.id == clipId; }), desktopClippings_.end());
+                desktopIcons_.erase(desktopIcons_.begin() + dragIconIdx_);
+            }
+            dragIconIdx_ = -1;
+            dragIconOutlineActive_ = false;
+            needRedraw = true;
+        }
     }
 
     // Classic Mac OS: dropping a desktop icon commits its dotted outline position (or ejects disk / trashes clipping!)
@@ -8099,6 +8305,7 @@ void MacDesktop::onMouseWheel(int deltaY) {
 
 void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool cmd) {
     idleTicks_ = 0;
+    menuBlinkTicks_ = 0;
     if (screenSaverActive_) {
         stopScreenSaver();
         return;
@@ -8219,6 +8426,37 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
     if (cmd && (ascii == 'z' || ascii == 'Z')) {
         if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::MacPaint && !tw->shaded) {
             paintUndoSwap();
+            render();
+            return;
+        }
+    }
+    if (cmd && (ascii == 'r' || ascii == 'R' || ascii == 'k' || ascii == 'K') && !shift) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::ScriptEditor && !tw->shaded) {
+            if (ascii == 'r' || ascii == 'R') runScript();
+            else checkScriptSyntax();
+            render();
+            return;
+        }
+    }
+    if (cmd && (ascii == 'n' || ascii == 'N')) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::FinderFolder && !tw->shaded) {
+            createNewFolderInActiveFinder();
+            render();
+            return;
+        }
+    }
+    if (cmd && (ascii == 'o' || ascii == 'O' || ascii == 8)) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::FinderFolder && !tw->shaded && tw->selectedItem >= 0) {
+            int fid = tw->volumeIndex;
+            int sel = tw->selectedItem;
+            if (ascii == 8) {
+                moveFolderItemToTrash(fid, sel);
+            } else if (const auto* items = folderItems(fid); items && sel < static_cast<int>(items->size())) {
+                HDItem it = (*items)[static_cast<size_t>(sel)];
+                if (it.folderId > 0) openUserFolderById(it.folderId, it.name);
+                else if (!it.clippingText.empty()) showToast("Clipping '" + it.name + "': " + it.clippingText.substr(0, 60));
+                else launchHDItem(it);
+            }
             render();
             return;
         }
@@ -8803,6 +9041,24 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
     } else if (tw->kind == DeskWinKind::MapDA) {
         if (ascii == 27) closeWindow(tw->id);
         else handleMapKey(ascii);
+    } else if (tw->kind == DeskWinKind::ScriptEditor) {
+        handleScriptEditorKey(ascii);
+    } else if (tw->kind == DeskWinKind::ScriptDialog) {
+        if (ascii == '\r' || ascii == '\n' || ascii == 27 || ascii == 3) closeWindow(tw->id);
+    } else if (tw->kind == DeskWinKind::FinderFolder) {
+        if ((ascii == '\r' || ascii == '\n') && tw->selectedItem >= 0) {
+            const auto* items = folderItems(tw->volumeIndex);
+            if (items && tw->selectedItem < static_cast<int>(items->size())) {
+                renameActive_ = true;
+                renameKind_ = 3;
+                renameIndex_ = tw->selectedItem;
+                renameWinId_ = tw->id;
+                renameOriginal_ = (*items)[static_cast<size_t>(tw->selectedItem)].name;
+                renameBuffer_ = renameOriginal_;
+            }
+        } else if (ascii == 127 && tw->selectedItem >= 0) {
+            moveFolderItemToTrash(tw->volumeIndex, tw->selectedItem);
+        }
     } else if (tw->kind == DeskWinKind::MacGuide) {
         if (ascii == 27) closeWindow(tw->id);
         else handleMacGuideKey(ascii);
@@ -9755,7 +10011,7 @@ void MacDesktop::renderTextFindBar(const DeskWindow& w, bool active) {
     }
     std::string shownQ = textFindQuery_;
     while (shownQ.size() > 1 && BitmapFonts::stringWidth(FONT_GENEVA, shownQ) > 170) shownQ.erase(0, 1);
-    if (active && textFindFocused_ && ((frameCount_ / 20) & 1) == 0) shownQ += "|";
+    if (active && textFindFocused_ && caretVisible()) shownQ += "|";
     qd_.drawStringAt(45, static_cast<int16_t>(top + 15), shownQ);
 
     qd_.drawButton({static_cast<int16_t>(top + 3), 226, static_cast<int16_t>(top + 19), 270}, "Next", true);
@@ -10208,7 +10464,7 @@ void MacDesktop::renderSingleLineFieldText(const std::string& text, size_t curso
     qd_.state().txFont = FONT_GENEVA;
     int x = textX;
     for (size_t i = vs; i <= text.size(); ++i) {
-        if (focused && active && selLo == selHi && i == cur && ((frameCount_ / 20) & 1) == 0) {
+        if (focused && active && selLo == selHi && i == cur && caretVisible()) {
             qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(box.top + 2));
             qd_.lineTo(static_cast<int16_t>(x), static_cast<int16_t>(box.bottom - 2));
         }
@@ -10580,6 +10836,20 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
         }
         if (lx >= 318 && lx <= 436 && ly >= 226 && ly <= 245) {
             openScreenSaverControlPanel();
+            return;
+        }
+        if (ly >= 274 && ly <= 290) {
+            for (int i = 0; i < 4; ++i) {
+                if (lx >= 96 + i * 26 && lx <= 120 + i * 26) { setMenuBlinkCount(i); return; }
+            }
+            for (int i = 0; i < 3; ++i) {
+                if (lx >= 306 + i * 44 && lx <= 346 + i * 44) { setCaretBlinkRate(i); return; }
+            }
+            return;
+        }
+        if (lx >= 14 && lx <= 260 && ly >= 296 && ly <= 314) {
+            showLauncherAtStartup_ = !showLauncherAtStartup_;
+            showToast(showLauncherAtStartup_ ? "Launcher will open at startup." : "Launcher will not open at startup.");
             return;
         }
     } else if (controlPanelTab_ == 1) {
@@ -11372,6 +11642,30 @@ void MacDesktop::openFindResult(int resIdx) {
 
 void MacDesktop::createNewFolderInActiveFinder() {
     DeskWindow* tw = topWindow();
+    if (tw && tw->kind == DeskWinKind::FinderFolder && !tw->shaded) {
+        if (auto* items = folderItems(tw->volumeIndex)) {
+            std::string fname = "untitled folder";
+            auto taken = [&](const std::string& nm) {
+                for (const auto& it : *items) if (it.name == nm) return true;
+                return false;
+            };
+            for (int n = 2; taken(fname) && n < 999; ++n) fname = "untitled folder " + std::to_string(n);
+            HDItem folder;
+            folder.name = fname;
+            folder.iconType = 5;
+            folder.actionId = "folder:" + fname;
+            folder.fileType = fourCC("fold");
+            folder.creator = fourCC("MACS");
+            folder.isFolder = true;
+            folder.userCreated = true;
+            folder.folderId = nextFolderId_++;
+            folderContents_[folder.folderId];
+            items->push_back(std::move(folder));
+            tw->selectedItem = static_cast<int>(items->size()) - 1;
+            showToast("Created '" + fname + "'.");
+        }
+        return;
+    }
     if (!tw || (tw->kind != DeskWinKind::FinderHD && tw->kind != DeskWinKind::FinderVolume)) {
         tw = openOrFocusWindow(DeskWinKind::FinderHD, "Macintosh HD", defaultRectForKind(DeskWinKind::FinderHD));
     }
@@ -11401,6 +11695,8 @@ void MacDesktop::createNewFolderInActiveFinder() {
         folder.sizeBytes = 0;
         folder.isFolder = true;
         folder.userCreated = true;
+        folder.folderId = nextFolderId_++;
+        folderContents_[folder.folderId];
         hdItems_.push_back(std::move(folder));
         tw->selectedAll = false;
         tw->selectedItems.clear();
@@ -12157,6 +12453,7 @@ void MacDesktop::relaunchRecentEntry(const RecentEntry& entry) {
         else if (k == DeskWinKind::DiskFirstAid) openOrFocusWindow(k, "Disk First Aid", defaultRectForKind(k));
         else if (k == DeskWinKind::MapDA) openOrFocusWindow(k, "Map", defaultRectForKind(k));
         else if (k == DeskWinKind::MacGuide) openMacintoshGuide();
+        else if (k == DeskWinKind::ScriptEditor) openScriptEditor();
         recordRecentApp(entry);
         return;
     }
@@ -14304,6 +14601,7 @@ static std::vector<LauncherTileSpec> launcherTilesForTab(int tab) {
         out.push_back({"Calculator",     "calculator",   0});
         out.push_back({"Disk First Aid", "diskfirstaid", 0});
         out.push_back({"Map",            "map",          0});
+        out.push_back({"Script Editor",  "scripteditor", 2});
     }
     return out;
 }
@@ -14428,6 +14726,8 @@ void MacDesktop::handleLauncherClick(const DeskWindow& w, int lx, int ly) {
                 openOrFocusWindow(DeskWinKind::DiskFirstAid, "Disk First Aid", defaultRectForKind(DeskWinKind::DiskFirstAid));
             } else if (act == "map") {
                 openOrFocusWindow(DeskWinKind::MapDA, "Map", defaultRectForKind(DeskWinKind::MapDA));
+            } else if (act == "scripteditor") {
+                openScriptEditor();
             } else if (act.rfind("ppc:", 0) == 0) {
                 launchBuiltinPPCApp(act.substr(4));
             } else if (act.rfind("68k:", 0) == 0) {
@@ -15532,7 +15832,7 @@ void MacDesktop::renderMapDA(const DeskWindow& w) {
     for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
         if (windows_[static_cast<size_t>(i)].visible) { top = &windows_[static_cast<size_t>(i)]; break; }
     }
-    if (top && top->id == w.id && ((frameCount_ / 20) & 1) == 0) shownQ += "|";
+    if (top && top->id == w.id && caretVisible()) shownQ += "|";
     qd_.drawStringAt(55, 231, shownQ);
     qd_.drawButton({218, 236, 236, 290}, "Find", true);
     qd_.drawButton({218, 296, 236, 374}, "Set Home", false);
@@ -15935,7 +16235,7 @@ void MacDesktop::renderMacGuide(const DeskWindow& w) {
         qd_.fillRect(field, QuickDraw::PAT_WHITE);
         qd_.frameRect(field);
         std::string shownQ = guideQuery_;
-        if (((frameCount_ / 20) & 1) == 0) shownQ += "|";
+        if (caretVisible()) shownQ += "|";
         qd_.drawStringAt(77, 51, shownQ);
         qd_.drawButton({37, 288, 57, static_cast<int16_t>(width - 12)}, "Search", true);
 
@@ -16441,6 +16741,11 @@ bool MacDesktop::commitRename() {
         auto& it = hdItems_[static_cast<size_t>(renameIndex_)];
         std::string oldKey = "HD:" + it.name;
         it.name = nm;
+        if (it.folderId > 0) {
+            for (auto& w : windows_) {
+                if (w.kind == DeskWinKind::FinderFolder && w.volumeIndex == it.folderId) w.title = nm;
+            }
+        }
         if (it.actionId.rfind("folder:", 0) == 0) it.actionId = "folder:" + nm;
         else if (it.isAlias) it.actionId = "alias:" + nm;
         auto mit = itemMeta_.find(oldKey);
@@ -16453,6 +16758,28 @@ bool MacDesktop::commitRename() {
         }
         if (userFolderName_ == renameOriginal_) userFolderName_ = nm;
         ok = true;
+    } else if (renameKind_ == 3) {
+        const DeskWindow* fw = findWindowById(renameWinId_);
+        auto* items = fw ? folderItems(fw->volumeIndex) : nullptr;
+        if (items && renameIndex_ >= 0 && renameIndex_ < static_cast<int>(items->size())) {
+            for (size_t i = 0; i < items->size(); ++i) {
+                if (static_cast<int>(i) != renameIndex_ && (*items)[i].name == nm) {
+                    showToast("The name \"" + nm + "\" is already taken. Please use a different name.");
+                    if (onBeep) onBeep();
+                    cancelRename();
+                    return false;
+                }
+            }
+            auto& it = (*items)[static_cast<size_t>(renameIndex_)];
+            it.name = nm;
+            if (it.folderId > 0) {
+                it.actionId = "folder:" + nm;
+                for (auto& w : windows_) {
+                    if (w.kind == DeskWinKind::FinderFolder && w.volumeIndex == it.folderId) w.title = nm;
+                }
+            }
+            ok = true;
+        }
     } else if (renameKind_ == 2 && renameIndex_ >= 0 && renameIndex_ < static_cast<int>(desktopClippings_.size())) {
         auto& clip = desktopClippings_[static_cast<size_t>(renameIndex_)];
         std::string oldKey = "DESK:" + clip.name;
@@ -16516,6 +16843,18 @@ void MacDesktop::renderRenameOverlay() {
         qd_.resetClip();
         qd_.setOrigin(0, 0);
         qd_.setClipRect({w->rect.top, w->rect.left, w->rect.bottom, static_cast<int16_t>(w->rect.right - 16)});
+    } else if (renameKind_ == 3) {
+        const DeskWindow* w = findWindowById(renameWinId_);
+        if (!w || !w->visible || w->shaded || w->kind != DeskWinKind::FinderFolder) return;
+        int cols = std::max(1, (w->rect.width() - 24) / 92);
+        int ix = 32 + (renameIndex_ % cols) * 92;
+        int iy = 30 + (renameIndex_ / cols) * 64 - w->scrollY;
+        int bw = std::max(64, BitmapFonts::stringWidth(FONT_GENEVA, renameBuffer_) + 10);
+        box = {static_cast<int16_t>(w->rect.top + iy + 34), static_cast<int16_t>(w->rect.left + ix + 16 - bw / 2),
+               static_cast<int16_t>(w->rect.top + iy + 49), static_cast<int16_t>(w->rect.left + ix + 16 + bw / 2)};
+        qd_.resetClip();
+        qd_.setOrigin(0, 0);
+        qd_.setClipRect(w->rect);
     } else if (renameKind_ == 2) {
         const DesktopIcon* icon = nullptr;
         if (renameIndex_ >= 0 && renameIndex_ < static_cast<int>(desktopClippings_.size())) {
@@ -16544,14 +16883,224 @@ void MacDesktop::renderRenameOverlay() {
     qd_.state().txFont = FONT_GENEVA;
     qd_.state().txMode = srcOr;
     std::string shown = renameBuffer_;
-    if (((frameCount_ / 20) & 1) == 0) shown += "|";
+    if (caretVisible()) shown += "|";
     qd_.drawStringAt(static_cast<int16_t>(box.left + 4), static_cast<int16_t>(box.bottom - 4), shown);
     qd_.resetClip();
 }
 
 void MacDesktop::openUserFolder(const std::string& name) {
+    int fid = userFolderIdByName(name);
+    if (fid > 0) {
+        openUserFolderById(fid, name);
+        return;
+    }
     userFolderName_ = name;
     openOrFocusWindow(DeskWinKind::FinderFolder, name, defaultRectForKind(DeskWinKind::FinderFolder));
+}
+
+
+// =========================================================================
+// Real nested user folders: contents, drag into / out of folders
+// =========================================================================
+
+std::vector<MacDesktop::HDItem>* MacDesktop::folderItems(int folderId) {
+    auto it = folderContents_.find(folderId);
+    return (it == folderContents_.end()) ? nullptr : &it->second;
+}
+
+const std::vector<MacDesktop::HDItem>* MacDesktop::folderItems(int folderId) const {
+    auto it = folderContents_.find(folderId);
+    return (it == folderContents_.end()) ? nullptr : &it->second;
+}
+
+bool MacDesktop::userFolderExists(int folderId) const {
+    if (folderId <= 0) return false;
+    for (const auto& it : hdItems_) if (it.folderId == folderId) return true;
+    for (const auto& kv : folderContents_) {
+        for (const auto& it : kv.second) if (it.folderId == folderId) return true;
+    }
+    return false;
+}
+
+int MacDesktop::userFolderIdByName(const std::string& name) const {
+    for (const auto& it : hdItems_) if (it.folderId > 0 && it.name == name) return it.folderId;
+    for (const auto& kv : folderContents_) {
+        for (const auto& it : kv.second) if (it.folderId > 0 && it.name == name) return it.folderId;
+    }
+    return 0;
+}
+
+std::vector<std::string> MacDesktop::userFolderItemNames(int folderId) const {
+    std::vector<std::string> out;
+    if (const auto* items = folderItems(folderId)) {
+        for (const auto& it : *items) out.push_back(it.name);
+    }
+    return out;
+}
+
+int MacDesktop::userFolderItemCount(int folderId) const {
+    const auto* items = folderItems(folderId);
+    return items ? static_cast<int>(items->size()) : 0;
+}
+
+bool MacDesktop::folderContainsFolder(int ancestorId, int folderId) const {
+    const auto* items = folderItems(ancestorId);
+    if (!items) return false;
+    for (const auto& it : *items) {
+        if (it.folderId <= 0) continue;
+        if (it.folderId == folderId || folderContainsFolder(it.folderId, folderId)) return true;
+    }
+    return false;
+}
+
+void MacDesktop::openUserFolderById(int folderId, const std::string& name) {
+    userFolderName_ = name;
+    folderContents_[folderId];
+    MacRect r = defaultRectForKind(DeskWinKind::FinderFolder);
+    int off = ((folderId - 1) % 6) * 20;
+    r = {static_cast<int16_t>(r.top + off), static_cast<int16_t>(r.left + off),
+         static_cast<int16_t>(r.bottom + off), static_cast<int16_t>(r.right + off)};
+    openOrFocusWindow(DeskWinKind::FinderFolder, name, r, folderId);
+}
+
+bool MacDesktop::moveHDItemIntoFolder(int hdIdx, int folderId) {
+    if (hdIdx < 0 || hdIdx >= static_cast<int>(hdItems_.size())) return false;
+    auto* dest = folderItems(folderId);
+    if (!dest) return false;
+    const HDItem& it = hdItems_[static_cast<size_t>(hdIdx)];
+    if (!isRenamableHDItem(hdIdx) && it.clippingText.empty()) {
+        showToast("'" + it.name + "' is a system item and cannot be moved.");
+        if (onBeep) onBeep();
+        return false;
+    }
+    if (it.folderId > 0 && (it.folderId == folderId || folderContainsFolder(it.folderId, folderId))) {
+        showToast("A folder cannot be moved into itself.");
+        if (onBeep) onBeep();
+        return false;
+    }
+    for (const auto& d : *dest) {
+        if (d.name == it.name) {
+            showToast("An item named '" + it.name + "' already exists in that folder.");
+            if (onBeep) onBeep();
+            return false;
+        }
+    }
+    std::string movedName = it.name;
+    dest->push_back(it);
+    hdItems_.erase(hdItems_.begin() + hdIdx);
+    for (auto& w : windows_) {
+        if (w.kind == DeskWinKind::FinderHD) {
+            w.selectedItem = -1;
+            w.selectedItems.clear();
+            w.selectedAll = false;
+        }
+    }
+    std::string fname;
+    for (const auto& w : windows_) if (w.kind == DeskWinKind::FinderFolder && w.volumeIndex == folderId) fname = w.title;
+    showToast("Moved '" + movedName + "' into " + (fname.empty() ? std::string("folder") : ("'" + fname + "'")) + ".");
+    dirty_ = true;
+    return true;
+}
+
+bool MacDesktop::moveFolderItemOut(int folderId, int itemIdx, int destFolderId) {
+    auto* src = folderItems(folderId);
+    if (!src || itemIdx < 0 || itemIdx >= static_cast<int>(src->size())) return false;
+    if (destFolderId == folderId) return false;
+    HDItem it = (*src)[static_cast<size_t>(itemIdx)];
+    if (destFolderId > 0) {
+        auto* dest = folderItems(destFolderId);
+        if (!dest) return false;
+        if (it.folderId > 0 && (it.folderId == destFolderId || folderContainsFolder(it.folderId, destFolderId))) {
+            showToast("A folder cannot be moved into itself.");
+            if (onBeep) onBeep();
+            return false;
+        }
+        for (const auto& d : *dest) {
+            if (d.name == it.name) {
+                showToast("An item named '" + it.name + "' already exists in that folder.");
+                if (onBeep) onBeep();
+                return false;
+            }
+        }
+        src->erase(src->begin() + itemIdx);
+        folderItems(destFolderId)->push_back(it);
+    } else {
+        for (const auto& h : hdItems_) {
+            if (h.name == it.name) {
+                showToast("An item named '" + it.name + "' already exists on Macintosh HD.");
+                if (onBeep) onBeep();
+                return false;
+            }
+        }
+        src->erase(src->begin() + itemIdx);
+        hdItems_.push_back(it);
+    }
+    for (auto& w : windows_) {
+        if (w.kind == DeskWinKind::FinderFolder && w.volumeIndex == folderId) w.selectedItem = -1;
+    }
+    showToast("Moved '" + it.name + "' out of the folder.");
+    dirty_ = true;
+    return true;
+}
+
+bool MacDesktop::moveFolderItemToTrash(int folderId, int itemIdx) {
+    auto* src = folderItems(folderId);
+    if (!src || itemIdx < 0 || itemIdx >= static_cast<int>(src->size())) return false;
+    const HDItem& it = (*src)[static_cast<size_t>(itemIdx)];
+    TrashedItem ti;
+    ti.name = it.name;
+    ti.iconType = it.iconType;
+    ti.actionId = it.actionId;
+    ti.fileType = it.fileType;
+    ti.creator = it.creator;
+    ti.sizeBytes = it.sizeBytes;
+    ti.isFolder = it.isFolder;
+    ti.origWhere = "Macintosh HD";
+    for (const auto& w : windows_) if (w.kind == DeskWinKind::FinderFolder && w.volumeIndex == folderId) ti.origWhere = w.title;
+    trashItems_.push_back(std::move(ti));
+    std::string movedName = it.name;
+    src->erase(src->begin() + itemIdx);
+    for (auto& w : windows_) {
+        if (w.kind == DeskWinKind::FinderFolder && w.volumeIndex == folderId) w.selectedItem = -1;
+    }
+    showToast("Moved '" + movedName + "' to the Trash.");
+    dirty_ = true;
+    return true;
+}
+
+int MacDesktop::hitTestUserFolderItem(const DeskWindow& w, int lx, int ly) const {
+    const auto* items = folderItems(w.volumeIndex);
+    if (!items || ly < 22) return -1;
+    int cols = std::max(1, (w.rect.width() - 24) / 92);
+    for (int d = 0; d < static_cast<int>(items->size()); ++d) {
+        int ix = 32 + (d % cols) * 92;
+        int iy = 30 + (d / cols) * 64 - w.scrollY;
+        if (lx >= ix - 20 && lx <= ix + 52 && ly >= iy && ly <= iy + 48) return d;
+    }
+    return -1;
+}
+
+void MacDesktop::handleUserFolderClick(DeskWindow& w, int lx, int ly, bool dbl) {
+    int hit = hitTestUserFolderItem(w, lx, ly);
+    w.selectedItem = hit;
+    if (hit < 0) return;
+    if (dbl) {
+        folderDragWin_ = -1;
+        folderDragIdx_ = -1;
+        folderDragActive_ = false;
+        const auto* items = folderItems(w.volumeIndex);
+        if (!items) return;
+        HDItem it = (*items)[static_cast<size_t>(hit)];
+        if (it.folderId > 0) openUserFolderById(it.folderId, it.name);
+        else if (!it.clippingText.empty()) showToast("Clipping '" + it.name + "': " + it.clippingText.substr(0, 60));
+        else launchHDItem(it);
+        return;
+    }
+    folderDragWin_ = w.id;
+    folderDragIdx_ = hit;
+    folderDragStartX_ = w.rect.left + lx;
+    folderDragStartY_ = w.rect.top + ly;
+    folderDragActive_ = false;
 }
 
 void MacDesktop::renderUserFolder(const DeskWindow& w) {
@@ -16560,25 +17109,1325 @@ void MacDesktop::renderUserFolder(const DeskWindow& w) {
     qd_.penNormal();
     qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
 
-    // Classic Finder info bar: item count + disk usage
-    bool exists = false;
-    for (const auto& it : hdItems_) {
-        if (it.isFolder && it.name == userFolderName_) { exists = true; break; }
+    const auto* items = (w.volumeIndex > 0) ? folderItems(w.volumeIndex) : nullptr;
+    bool exists = (w.volumeIndex > 0) ? userFolderExists(w.volumeIndex) : false;
+    if (w.volumeIndex <= 0) {
+        for (const auto& it : hdItems_) if (it.isFolder && it.name == userFolderName_) exists = true;
     }
+    int count = items ? static_cast<int>(items->size()) : 0;
+
+    // Classic Finder info bar: accurate item count + disk usage
     MacRect info = {0, 0, 19, static_cast<int16_t>(width)};
     if (qd_.colorMode()) qd_.fillRectRGB(info, {236, 238, 246});
     qd_.moveTo(0, 19); qd_.lineTo(static_cast<int16_t>(width), 19);
     qd_.moveTo(0, 21); qd_.lineTo(static_cast<int16_t>(width), 21);
     qd_.state().txFont = FONT_GENEVA;
     qd_.state().txMode = srcOr;
-    qd_.drawCenteredString(info, "0 items         2,366 K in disk         6,912 K available");
+    std::string infoStr = std::to_string(count) + (count == 1 ? " item" : " items") +
+                          "         2,366 K in disk         6,912 K available";
+    qd_.drawCenteredString(info, infoStr);
 
-    if (qd_.colorMode()) qd_.drawColorIcon32(colorArtFolder(), width / 2 - 16, height / 2 - 40, false);
-    else qd_.drawIcon32(iconFolder().img, iconFolder().mask, width / 2 - 16, height / 2 - 40, false);
-    if (qd_.colorMode()) qd_.setForeColor({128, 132, 148});
-    qd_.drawCenteredString({static_cast<int16_t>(height / 2), 0, static_cast<int16_t>(height / 2 + 16), static_cast<int16_t>(width)},
-                           exists ? "This folder is empty." : "This folder has been moved to the Trash.");
+    if (count == 0) {
+        if (qd_.colorMode()) qd_.drawColorIcon32(colorArtFolder(), width / 2 - 16, height / 2 - 40, false);
+        else qd_.drawIcon32(iconFolder().img, iconFolder().mask, width / 2 - 16, height / 2 - 40, false);
+        if (qd_.colorMode()) qd_.setForeColor({128, 132, 148});
+        qd_.drawCenteredString({static_cast<int16_t>(height / 2), 0, static_cast<int16_t>(height / 2 + 16), static_cast<int16_t>(width)},
+                               exists ? "This folder is empty." : "This folder has been moved to the Trash.");
+        qd_.setForeColor({0, 0, 0});
+        return;
+    }
+
+    MacRect savedClip = qd_.state().clipRect;
+    MacRect body = savedClip;
+    body.top = std::max(body.top, static_cast<int16_t>(w.rect.top + 22));
+    qd_.setClipRect(body);
+    int cols = std::max(1, (width - 24) / 92);
+    for (int d = 0; d < count; ++d) {
+        const auto& it = (*items)[static_cast<size_t>(d)];
+        int ix = 32 + (d % cols) * 92;
+        int iy = 30 + (d / cols) * 64 - w.scrollY;
+        bool sel = (w.selectedItem == d);
+        const char* const* art = it.isFolder ? colorArtFolder()
+                               : (!it.clippingText.empty()) ? colorArtTextClipping()
+                               : (it.iconType == 1) ? colorArtPaintApp()
+                               : (it.iconType == 2) ? colorArtDocument()
+                               : (it.iconType == 3) ? colorArt68kChip()
+                               : colorArtAppDiamond();
+        const Icon32& bmp = it.isFolder ? iconFolder()
+                          : (!it.clippingText.empty()) ? iconTextClipping()
+                          : (it.iconType == 1) ? iconPaintApp()
+                          : (it.iconType == 2) ? iconDocument()
+                          : (it.iconType == 3) ? icon68kChip()
+                          : iconAppDiamond();
+        if (qd_.colorMode()) qd_.drawColorIcon32(art, ix, iy, sel);
+        else qd_.drawIcon32(bmp.img, bmp.mask, ix, iy, sel);
+
+        std::string label = it.name;
+        while (label.size() > 4 && BitmapFonts::stringWidth(FONT_GENEVA, label) > 86) label.pop_back();
+        int tw = BitmapFonts::stringWidth(FONT_GENEVA, label);
+        MacRect lr = {static_cast<int16_t>(iy + 35), static_cast<int16_t>(ix + 16 - tw / 2 - 3),
+                      static_cast<int16_t>(iy + 48), static_cast<int16_t>(ix + 16 + tw / 2 + 3)};
+        if (sel) {
+            if (qd_.colorMode()) qd_.fillRectRGB(lr, {51, 102, 204});
+            else qd_.fillRect(lr, QuickDraw::PAT_BLACK);
+            qd_.state().txMode = srcBic;
+        }
+        qd_.state().txFace = it.isAlias ? STYLE_ITALIC : STYLE_PLAIN;
+        qd_.drawCenteredString(lr, label);
+        qd_.state().txFace = STYLE_PLAIN;
+        qd_.state().txMode = srcOr;
+    }
+    qd_.setClipRect(savedClip);
+}
+
+void MacDesktop::renderMenuBlink() {
+    if (menuBlinkRect_.empty()) return;
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+    MacRect r = menuBlinkRect_;
+    qd_.fillRect({static_cast<int16_t>(r.top + 2), r.right, static_cast<int16_t>(r.bottom + 2), static_cast<int16_t>(r.right + 2)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect({r.bottom, static_cast<int16_t>(r.left + 2), static_cast<int16_t>(r.bottom + 2), static_cast<int16_t>(r.right + 2)}, QuickDraw::PAT_BLACK);
+    bool lit = ((menuBlinkTicks_ / 4) & 1) == 0;
+    if (lit) {
+        if (qd_.colorMode()) qd_.fillRectRGB(r, {51, 102, 204});
+        else qd_.fillRect(r, QuickDraw::PAT_BLACK);
+    } else {
+        qd_.fillRect(r, QuickDraw::PAT_WHITE);
+    }
+    qd_.frameRect({static_cast<int16_t>(r.top - 1), static_cast<int16_t>(r.left - 1),
+                   static_cast<int16_t>(r.bottom + 1), static_cast<int16_t>(r.right + 1)});
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = lit ? srcBic : srcOr;
+    qd_.drawStringAt(static_cast<int16_t>(r.left + 15), static_cast<int16_t>(r.top + 12), menuBlinkLabel_);
+    qd_.state().txMode = srcOr;
+}
+
+// =========================================================================
+// Mac OS 7.5.5 Script Editor: clean-room mini AppleScript interpreter
+// =========================================================================
+
+namespace {
+
+struct ASValue {
+    enum Type { Num, Str, Bool } type = Num;
+    double num = 0.0;
+    std::string str;
+    bool b = false;
+    static ASValue number(double v) { ASValue x; x.type = Num; x.num = v; return x; }
+    static ASValue string(const std::string& s) { ASValue x; x.type = Str; x.str = s; return x; }
+    static ASValue boolean(bool v) { ASValue x; x.type = Bool; x.b = v; return x; }
+};
+
+std::string asNumberText(double v) {
+    char buf[48];
+    if (std::fabs(v - std::round(v)) < 1e-9 && std::fabs(v) < 1e15) {
+        std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(std::llround(v)));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.10g", v);
+    }
+    return buf;
+}
+
+std::string asToText(const ASValue& v) {
+    if (v.type == ASValue::Num) return asNumberText(v.num);
+    if (v.type == ASValue::Bool) return v.b ? "true" : "false";
+    return v.str;
+}
+
+std::string asDisplay(const ASValue& v) {
+    return (v.type == ASValue::Str) ? ("\"" + v.str + "\"") : asToText(v);
+}
+
+bool asToNumber(const ASValue& v, double& out) {
+    if (v.type == ASValue::Num) { out = v.num; return true; }
+    if (v.type == ASValue::Bool) return false;
+    const char* s = v.str.c_str();
+    char* end = nullptr;
+    out = std::strtod(s, &end);
+    if (end == s) return false;
+    while (*end == ' ') ++end;
+    return *end == '\0';
+}
+
+std::string asLower(const std::string& s) {
+    std::string o(s);
+    for (auto& c : o) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return o;
+}
+
+struct ASToken {
+    enum Kind { Word, Number, String, Op } kind = Word;
+    std::string text;   // Word: lower-cased; Op: operator; String: contents
+    double num = 0.0;
+};
+
+bool asTokenize(const std::string& line, std::vector<ASToken>& out, std::string& err) {
+    size_t i = 0;
+    while (i < line.size()) {
+        char c = line[i];
+        if (c == ' ' || c == '\t' || c == '\r') { ++i; continue; }
+        if (c == '-' && i + 1 < line.size() && line[i + 1] == '-') break; // Comment
+        if (c == '#') break;                                               // Comment
+        if (c == '"') {
+            size_t e = line.find('"', i + 1);
+            if (e == std::string::npos) { err = "Expected '\"' but found end of line."; return false; }
+            ASToken t; t.kind = ASToken::String; t.text = line.substr(i + 1, e - i - 1);
+            out.push_back(t);
+            i = e + 1;
+            continue;
+        }
+        if (std::isdigit(static_cast<unsigned char>(c)) || (c == '.' && i + 1 < line.size() && std::isdigit(static_cast<unsigned char>(line[i + 1])))) {
+            size_t e = i;
+            while (e < line.size() && (std::isdigit(static_cast<unsigned char>(line[e])) || line[e] == '.')) ++e;
+            ASToken t; t.kind = ASToken::Number; t.text = line.substr(i, e - i); t.num = std::atof(t.text.c_str());
+            out.push_back(t);
+            i = e;
+            continue;
+        }
+        if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
+            size_t e = i;
+            while (e < line.size() && (std::isalnum(static_cast<unsigned char>(line[e])) || line[e] == '_')) ++e;
+            ASToken t; t.kind = ASToken::Word; t.text = asLower(line.substr(i, e - i));
+            out.push_back(t);
+            i = e;
+            continue;
+        }
+        if ((c == '<' || c == '>') && i + 1 < line.size() && line[i + 1] == '=') {
+            ASToken t; t.kind = ASToken::Op; t.text = line.substr(i, 2); out.push_back(t); i += 2; continue;
+        }
+        if (std::string("+-*/&()=<>,").find(c) != std::string::npos) {
+            ASToken t; t.kind = ASToken::Op; t.text = std::string(1, c); out.push_back(t); ++i; continue;
+        }
+        err = std::string("Unknown token \"") + c + "\".";
+        return false;
+    }
+    return true;
+}
+
+enum class EK { Num, Str, Bool, Var, Neg, Not, Bin, CountItems };
+
+struct ASExpr {
+    EK k = EK::Num;
+    double num = 0.0;
+    std::string s;
+    std::string op;
+    std::unique_ptr<ASExpr> a, b;
+};
+
+enum class SK { Beep, Say, Dialog, Set, Repeat, RepeatWith, If, Return, Expr,
+                FinderOpenWindow, FinderNewFolder, FinderScreenSaver, FinderEmptyTrash, OpenLocation };
+
+struct ASStmt {
+    SK k = SK::Expr;
+    int line = 0;
+    std::string var;
+    std::string target; // tell target for logging
+    std::unique_ptr<ASExpr> e1, e2, e3;
+    std::vector<ASStmt> body, elseBody;
+};
+
+const char* const kASReserved[] = {"tell", "end", "repeat", "times", "with", "from", "to", "if", "then", "else",
+                                   "set", "return", "display", "dialog", "say", "using", "beep", "application",
+                                   "and", "or", "not", "is", "mod", "div", "true", "false", "open", "location"};
+
+bool asIsReserved(const std::string& w) {
+    for (const char* r : kASReserved) if (w == r) return true;
+    return false;
+}
+
+class ASParser {
+public:
+    explicit ASParser(const std::string& src) {
+        size_t pos = 0;
+        int no = 1;
+        while (pos <= src.size()) {
+            size_t nl = src.find('\n', pos);
+            std::string ln = src.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            rawLines_.push_back(ln);
+            lineNo_.push_back(no++);
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+    }
+
+    bool parse(std::vector<ASStmt>& out, std::string& err, int& errLine) {
+        lines_.clear();
+        for (size_t i = 0; i < rawLines_.size(); ++i) {
+            std::vector<ASToken> toks;
+            std::string terr;
+            if (!asTokenize(rawLines_[i], toks, terr)) { err = terr; errLine = lineNo_[i]; return false; }
+            lines_.push_back(std::move(toks));
+        }
+        li_ = 0;
+        std::string term;
+        if (!parseBlock(out, {}, term)) { err = err_; errLine = errLine_; return false; }
+        return true;
+    }
+
+private:
+    std::vector<std::string> rawLines_;
+    std::vector<int> lineNo_;
+    std::vector<std::vector<ASToken>> lines_;
+    size_t li_ = 0;
+    const std::vector<ASToken>* toks_ = nullptr;
+    size_t ti_ = 0;
+    std::string tell_;
+    std::string err_;
+    int errLine_ = 0;
+
+    bool fail(const std::string& msg) {
+        if (err_.empty()) {
+            err_ = msg;
+            errLine_ = (li_ < lineNo_.size()) ? lineNo_[li_] : (lineNo_.empty() ? 1 : lineNo_.back());
+        }
+        return false;
+    }
+    bool atEnd() const { return !toks_ || ti_ >= toks_->size(); }
+    const ASToken* peek(size_t ahead = 0) const {
+        return (toks_ && ti_ + ahead < toks_->size()) ? &(*toks_)[ti_ + ahead] : nullptr;
+    }
+    bool isWord(const char* w, size_t ahead = 0) const {
+        const ASToken* t = peek(ahead);
+        return t && t->kind == ASToken::Word && t->text == w;
+    }
+    bool isOp(const char* o) const {
+        const ASToken* t = peek();
+        return t && t->kind == ASToken::Op && t->text == o;
+    }
+    std::string describe(const ASToken* t) const {
+        if (!t) return "end of line";
+        if (t->kind == ASToken::String) return "\"" + t->text + "\"";
+        return "\"" + t->text + "\"";
+    }
+    bool expectWord(const char* w) {
+        if (isWord(w)) { ++ti_; return true; }
+        return fail(std::string("Expected \"") + w + "\" but found " + describe(peek()) + ".");
+    }
+
+    // Parses lines until a terminator line ("end ..." / "else") listed in `terms` (or end of script).
+    bool parseBlock(std::vector<ASStmt>& out, const std::vector<std::string>& terms, std::string& foundTerm) {
+        while (li_ < lines_.size()) {
+            toks_ = &lines_[li_];
+            ti_ = 0;
+            if (toks_->empty()) { ++li_; continue; }
+            const ASToken& first = (*toks_)[0];
+            if (first.kind == ASToken::Word && (first.text == "end" || first.text == "else")) {
+                std::string t = first.text;
+                if (t == "end" && toks_->size() > 1 && (*toks_)[1].kind == ASToken::Word) t += " " + (*toks_)[1].text;
+                for (const auto& want : terms) {
+                    if (t == want || (first.text == "end" && toks_->size() == 1 && want.rfind("end", 0) == 0) ||
+                        (first.text == "else" && want == "else")) {
+                        foundTerm = (first.text == "else") ? "else" : want;
+                        if (first.text == "else") ti_ = 1; else ti_ = toks_->size();
+                        ++li_;
+                        return true;
+                    }
+                }
+                return fail("Expected " + (terms.empty() ? std::string("end of script") : ("\"" + terms[0] + "\"")) +
+                            " but found \"" + t + "\".");
+            }
+            ASStmt st;
+            if (!parseStatement(st)) return false;
+            out.push_back(std::move(st));
+        }
+        if (!terms.empty()) {
+            li_ = lines_.empty() ? 0 : lines_.size() - 1;
+            return fail("Expected \"" + terms[0] + "\" but found end of script.");
+        }
+        return true;
+    }
+
+    bool requireLineEnd() {
+        if (!atEnd()) return fail("Expected end of line but found " + describe(peek()) + ".");
+        return true;
+    }
+
+    // Parses a statement starting at the current token; consumes its line (and nested block lines).
+    bool parseStatement(ASStmt& st) {
+        st.line = lineNo_[li_];
+        st.target = tell_;
+        bool single = parseSimpleOrBlockHead(st);
+        if (!single) return false;
+        return true;
+    }
+
+    bool parseSimpleOrBlockHead(ASStmt& st) {
+        size_t myLine = li_;
+        if (isWord("repeat")) {
+            ++ti_;
+            if (isWord("with")) {
+                ++ti_;
+                const ASToken* v = peek();
+                if (!v || v->kind != ASToken::Word || asIsReserved(v->text)) return fail("Expected variable name but found " + describe(v) + ".");
+                st.var = v->text; ++ti_;
+                if (!expectWord("from")) return false;
+                st.e1 = parseExpr(); if (!st.e1) return false;
+                if (!expectWord("to")) return false;
+                st.e2 = parseExpr(); if (!st.e2) return false;
+                st.k = SK::RepeatWith;
+            } else {
+                st.e1 = parseExpr(); if (!st.e1) return false;
+                if (!expectWord("times")) return false;
+                st.k = SK::Repeat;
+            }
+            if (!requireLineEnd()) return false;
+            li_ = myLine + 1;
+            std::string term;
+            return parseBlock(st.body, {"end repeat"}, term);
+        }
+        if (isWord("if")) {
+            ++ti_;
+            st.k = SK::If;
+            st.e1 = parseExpr(); if (!st.e1) return false;
+            if (!expectWord("then")) return false;
+            if (!atEnd()) { // Single-line "if cond then statement"
+                ASStmt inner;
+                inner.line = st.line;
+                inner.target = tell_;
+                if (!parseInline(inner)) return false;
+                st.body.push_back(std::move(inner));
+                li_ = myLine + 1;
+                return true;
+            }
+            li_ = myLine + 1;
+            std::string term;
+            if (!parseBlock(st.body, {"end if", "else"}, term)) return false;
+            if (term == "else") {
+                std::string term2;
+                if (!parseBlock(st.elseBody, {"end if"}, term2)) return false;
+            }
+            return true;
+        }
+        if (isWord("tell")) {
+            ++ti_;
+            if (!expectWord("application")) return false;
+            const ASToken* app = peek();
+            if (!app || app->kind != ASToken::String) return fail("Expected application name but found " + describe(app) + ".");
+            std::string an = asLower(app->text);
+            ++ti_;
+            std::string target;
+            if (an == "finder") target = "Finder";
+            else if (an == "macweb" || an == "macweb 7.5") target = "MacWeb";
+            else return fail("Can't find application \"" + app->text + "\".");
+            std::string saved = tell_;
+            if (isWord("to")) { // tell application "X" to <command>
+                ++ti_;
+                tell_ = target;
+                st.target = target;
+                bool ok = parseInline(st);
+                tell_ = saved;
+                li_ = myLine + 1;
+                return ok;
+            }
+            if (!requireLineEnd()) return false;
+            li_ = myLine + 1;
+            tell_ = target;
+            // Represent the tell block as an always-true If containing the body
+            st.k = SK::If;
+            st.e1 = std::make_unique<ASExpr>();
+            st.e1->k = EK::Bool;
+            st.e1->num = 1.0;
+            std::string term;
+            bool ok = parseBlock(st.body, {"end tell"}, term);
+            tell_ = saved;
+            return ok;
+        }
+        bool ok = parseInline(st);
+        li_ = myLine + 1;
+        return ok;
+    }
+
+    // Single-line statements (no nested blocks)
+    bool parseInline(ASStmt& st) {
+        if (isWord("beep")) {
+            ++ti_;
+            st.k = SK::Beep;
+            if (!atEnd()) { st.e1 = parseExpr(); if (!st.e1) return false; }
+            return requireLineEnd();
+        }
+        if (isWord("say")) {
+            ++ti_;
+            st.k = SK::Say;
+            st.e1 = parseExpr(); if (!st.e1) return false;
+            if (isWord("using")) { ++ti_; st.e2 = parseExpr(); if (!st.e2) return false; }
+            return requireLineEnd();
+        }
+        if (isWord("display")) {
+            ++ti_;
+            if (!expectWord("dialog")) return false;
+            st.k = SK::Dialog;
+            st.e1 = parseExpr(); if (!st.e1) return false;
+            return requireLineEnd();
+        }
+        if (isWord("set")) {
+            ++ti_;
+            const ASToken* v = peek();
+            if (!v || v->kind != ASToken::Word || asIsReserved(v->text)) return fail("Expected variable name but found " + describe(v) + ".");
+            st.var = v->text; ++ti_;
+            if (!expectWord("to")) return false;
+            st.k = SK::Set;
+            st.e1 = parseExpr(); if (!st.e1) return false;
+            return requireLineEnd();
+        }
+        if (isWord("return")) {
+            ++ti_;
+            st.k = SK::Return;
+            if (!atEnd()) { st.e1 = parseExpr(); if (!st.e1) return false; }
+            return requireLineEnd();
+        }
+        if (isWord("open") && isWord("location", 1)) {
+            ti_ += 2;
+            st.k = SK::OpenLocation;
+            st.e1 = parseExpr(); if (!st.e1) return false;
+            return requireLineEnd();
+        }
+        if (tell_ == "Finder") {
+            if (isWord("open") && isWord("window", 1)) {
+                ti_ += 2;
+                st.k = SK::FinderOpenWindow;
+                if (!atEnd()) { st.e1 = parseExpr(); if (!st.e1) return false; }
+                return requireLineEnd();
+            }
+            if (isWord("open") && isWord("startup", 1) && isWord("disk", 2)) {
+                ti_ += 3;
+                st.k = SK::FinderOpenWindow;
+                return requireLineEnd();
+            }
+            if ((isWord("make") && isWord("new", 1) && isWord("folder", 2)) || (isWord("new") && isWord("folder", 1))) {
+                ti_ += isWord("make") ? 3 : 2;
+                st.k = SK::FinderNewFolder;
+                return requireLineEnd();
+            }
+            if (isWord("start") && isWord("screen", 1) && isWord("saver", 2)) {
+                ti_ += 3;
+                st.k = SK::FinderScreenSaver;
+                return requireLineEnd();
+            }
+            if (isWord("empty") && isWord("trash", 1)) {
+                ti_ += 2;
+                st.k = SK::FinderEmptyTrash;
+                return requireLineEnd();
+            }
+        }
+        if (isWord("tell") || isWord("repeat") || isWord("if")) {
+            return fail("Expected end of line but found " + describe(peek()) + ".");
+        }
+        st.k = SK::Expr;
+        st.e1 = parseExpr(); if (!st.e1) return false;
+        return requireLineEnd();
+    }
+
+    std::unique_ptr<ASExpr> bin(const std::string& op, std::unique_ptr<ASExpr> a, std::unique_ptr<ASExpr> b) {
+        auto e = std::make_unique<ASExpr>();
+        e->k = EK::Bin; e->op = op; e->a = std::move(a); e->b = std::move(b);
+        return e;
+    }
+
+    std::unique_ptr<ASExpr> parseExpr() { return parseOr(); }
+
+    std::unique_ptr<ASExpr> parseOr() {
+        auto l = parseAnd(); if (!l) return nullptr;
+        while (isWord("or")) { ++ti_; auto r = parseAnd(); if (!r) return nullptr; l = bin("or", std::move(l), std::move(r)); }
+        return l;
+    }
+    std::unique_ptr<ASExpr> parseAnd() {
+        auto l = parseNot(); if (!l) return nullptr;
+        while (isWord("and")) { ++ti_; auto r = parseNot(); if (!r) return nullptr; l = bin("and", std::move(l), std::move(r)); }
+        return l;
+    }
+    std::unique_ptr<ASExpr> parseNot() {
+        if (isWord("not")) {
+            ++ti_;
+            auto a = parseNot(); if (!a) return nullptr;
+            auto e = std::make_unique<ASExpr>(); e->k = EK::Not; e->a = std::move(a);
+            return e;
+        }
+        return parseCmp();
+    }
+    std::unique_ptr<ASExpr> parseCmp() {
+        auto l = parseConcat(); if (!l) return nullptr;
+        std::string op;
+        if (isOp("=")) { ++ti_; op = "="; }
+        else if (isOp("<")) { ++ti_; op = "<"; }
+        else if (isOp(">")) { ++ti_; op = ">"; }
+        else if (isOp("<=")) { ++ti_; op = "<="; }
+        else if (isOp(">=")) { ++ti_; op = ">="; }
+        else if (isWord("is")) {
+            ++ti_;
+            if (isWord("not")) { ++ti_; op = "!="; }
+            else if (isWord("greater") && isWord("than", 1)) { ti_ += 2; op = ">"; }
+            else if (isWord("less") && isWord("than", 1)) { ti_ += 2; op = "<"; }
+            else if (isWord("equal") && isWord("to", 1)) { ti_ += 2; op = "="; }
+            else op = "=";
+        }
+        if (op.empty()) return l;
+        auto r = parseConcat(); if (!r) return nullptr;
+        return bin(op, std::move(l), std::move(r));
+    }
+    std::unique_ptr<ASExpr> parseConcat() {
+        auto l = parseAdd(); if (!l) return nullptr;
+        while (isOp("&")) { ++ti_; auto r = parseAdd(); if (!r) return nullptr; l = bin("&", std::move(l), std::move(r)); }
+        return l;
+    }
+    std::unique_ptr<ASExpr> parseAdd() {
+        auto l = parseMul(); if (!l) return nullptr;
+        while (isOp("+") || isOp("-")) {
+            std::string op = peek()->text; ++ti_;
+            auto r = parseMul(); if (!r) return nullptr;
+            l = bin(op, std::move(l), std::move(r));
+        }
+        return l;
+    }
+    std::unique_ptr<ASExpr> parseMul() {
+        auto l = parseUnary(); if (!l) return nullptr;
+        while (isOp("*") || isOp("/") || isWord("mod") || isWord("div")) {
+            std::string op = peek()->text; ++ti_;
+            auto r = parseUnary(); if (!r) return nullptr;
+            l = bin(op, std::move(l), std::move(r));
+        }
+        return l;
+    }
+    std::unique_ptr<ASExpr> parseUnary() {
+        if (isOp("-")) {
+            ++ti_;
+            auto a = parseUnary(); if (!a) return nullptr;
+            auto e = std::make_unique<ASExpr>(); e->k = EK::Neg; e->a = std::move(a);
+            return e;
+        }
+        return parsePrimary();
+    }
+    std::unique_ptr<ASExpr> parsePrimary() {
+        const ASToken* t = peek();
+        if (!t) { fail("Expected expression but found end of line."); return nullptr; }
+        auto e = std::make_unique<ASExpr>();
+        if (t->kind == ASToken::Number) { e->k = EK::Num; e->num = t->num; ++ti_; return e; }
+        if (t->kind == ASToken::String) { e->k = EK::Str; e->s = t->text; ++ti_; return e; }
+        if (t->kind == ASToken::Op && t->text == "(") {
+            ++ti_;
+            auto inner = parseExpr(); if (!inner) return nullptr;
+            if (!isOp(")")) { fail("Expected \")\" but found " + describe(peek()) + "."); return nullptr; }
+            ++ti_;
+            return inner;
+        }
+        if (t->kind == ASToken::Word) {
+            if (t->text == "true" || t->text == "false") { e->k = EK::Bool; e->num = (t->text == "true") ? 1.0 : 0.0; ++ti_; return e; }
+            if (t->text == "count" && (isWord("items", 1) || (isWord("of", 1) && isWord("items", 2)))) {
+                if (tell_ != "Finder") { fail("\"count items\" must be inside tell application \"Finder\"."); return nullptr; }
+                ti_ += isWord("of", 1) ? 3 : 2;
+                e->k = EK::CountItems;
+                return e;
+            }
+            if (!asIsReserved(t->text)) { e->k = EK::Var; e->s = t->text; ++ti_; return e; }
+        }
+        fail("Expected expression but found " + describe(t) + ".");
+        return nullptr;
+    }
+};
+
+struct ASHost {
+    std::function<void(int)> beep;
+    std::function<void(const std::string&, const std::string&)> say;
+    std::function<void(const std::string&)> dialog;
+    std::function<bool(const std::string&, std::string&)> openWindow;
+    std::function<std::string()> newFolder;
+    std::function<void()> screenSaver;
+    std::function<void()> emptyTrash;
+    std::function<int()> countItems;
+    std::function<void(const std::string&)> openLocation;
+    std::function<void(const std::string&)> log;
+};
+
+class ASInterp {
+public:
+    explicit ASInterp(ASHost& h) : host_(h) {}
+    std::vector<std::pair<std::string, ASValue>> vars;
+
+    bool run(const std::vector<ASStmt>& prog, ASValue& result, bool& hasResult, std::string& err, int& errLine) {
+        bool ret = false;
+        hasResult_ = false;
+        bool ok = exec(prog, ret);
+        result = last_;
+        hasResult = hasResult_;
+        if (!ok) { err = err_; errLine = errLine_; }
+        return ok;
+    }
+
+private:
+    ASHost& host_;
+    int steps_ = 0;
+    int line_ = 0;
+    std::string err_;
+    int errLine_ = 0;
+    ASValue last_;
+    bool hasResult_ = false;
+
+    bool fail(const std::string& m) { if (err_.empty()) { err_ = m; errLine_ = line_; } return false; }
+
+    ASValue* lookup(const std::string& n) {
+        for (auto& kv : vars) if (kv.first == n) return &kv.second;
+        return nullptr;
+    }
+    void assign(const std::string& n, const ASValue& v) {
+        if (ASValue* p = lookup(n)) *p = v;
+        else vars.emplace_back(n, v);
+    }
+
+    bool toText(const ASExpr& e, std::string& out) {
+        ASValue v;
+        if (!eval(e, v)) return false;
+        out = asToText(v);
+        return true;
+    }
+
+    bool exec(const std::vector<ASStmt>& block, bool& ret) {
+        for (const auto& st : block) {
+            line_ = st.line;
+            if (++steps_ > 20000) return fail("Script stopped: too many steps (possible endless loop).");
+            switch (st.k) {
+                case SK::Beep: {
+                    int n = 1;
+                    if (st.e1) {
+                        ASValue v; double d = 0;
+                        if (!eval(*st.e1, v)) return false;
+                        if (!asToNumber(v, d)) return fail("Can't make " + asDisplay(v) + " into type number.");
+                        n = std::clamp(static_cast<int>(d), 0, 10);
+                    }
+                    host_.log(n == 1 ? "beep" : ("beep " + std::to_string(n)));
+                    host_.beep(n);
+                    break;
+                }
+                case SK::Say: {
+                    std::string text, voice;
+                    if (!toText(*st.e1, text)) return false;
+                    if (st.e2 && !toText(*st.e2, voice)) return false;
+                    host_.log("say \"" + text + "\"" + (voice.empty() ? "" : (" using \"" + voice + "\"")));
+                    host_.say(text, voice);
+                    break;
+                }
+                case SK::Dialog: {
+                    std::string text;
+                    if (!toText(*st.e1, text)) return false;
+                    host_.log("display dialog \"" + text + "\"");
+                    host_.dialog(text);
+                    last_ = ASValue::string("OK");
+                    hasResult_ = true;
+                    break;
+                }
+                case SK::Set: {
+                    ASValue v;
+                    if (!eval(*st.e1, v)) return false;
+                    assign(st.var, v);
+                    last_ = v;
+                    hasResult_ = true;
+                    break;
+                }
+                case SK::Repeat: {
+                    ASValue v; double d = 0;
+                    if (!eval(*st.e1, v)) return false;
+                    if (!asToNumber(v, d)) return fail("Can't make " + asDisplay(v) + " into type number.");
+                    int n = std::clamp(static_cast<int>(d), 0, 10000);
+                    for (int i = 0; i < n; ++i) {
+                        if (!exec(st.body, ret)) return false;
+                        if (ret) return true;
+                    }
+                    break;
+                }
+                case SK::RepeatWith: {
+                    ASValue a, b; double from = 0, to = 0;
+                    if (!eval(*st.e1, a) || !eval(*st.e2, b)) return false;
+                    if (!asToNumber(a, from)) return fail("Can't make " + asDisplay(a) + " into type number.");
+                    if (!asToNumber(b, to)) return fail("Can't make " + asDisplay(b) + " into type number.");
+                    long long f = std::llround(from), t = std::llround(to);
+                    if (t - f > 10000) t = f + 10000;
+                    for (long long i = f; i <= t; ++i) {
+                        assign(st.var, ASValue::number(static_cast<double>(i)));
+                        if (!exec(st.body, ret)) return false;
+                        if (ret) return true;
+                    }
+                    break;
+                }
+                case SK::If: {
+                    ASValue c;
+                    if (!eval(*st.e1, c)) return false;
+                    bool truth = (c.type == ASValue::Bool) ? c.b : (c.type == ASValue::Num ? c.num != 0.0 : !c.str.empty());
+                    if (c.type == ASValue::Str) return fail("Can't make " + asDisplay(c) + " into type boolean.");
+                    if (!exec(truth ? st.body : st.elseBody, ret)) return false;
+                    if (ret) return true;
+                    break;
+                }
+                case SK::Return: {
+                    if (st.e1) {
+                        ASValue v;
+                        if (!eval(*st.e1, v)) return false;
+                        last_ = v;
+                        hasResult_ = true;
+                    }
+                    ret = true;
+                    return true;
+                }
+                case SK::Expr: {
+                    ASValue v;
+                    if (!eval(*st.e1, v)) return false;
+                    last_ = v;
+                    hasResult_ = true;
+                    break;
+                }
+                case SK::FinderOpenWindow: {
+                    std::string name = "Macintosh HD";
+                    if (st.e1 && !toText(*st.e1, name)) return false;
+                    host_.log("tell application \"Finder\": open window \"" + name + "\"");
+                    std::string e;
+                    if (!host_.openWindow(name, e)) return fail(e);
+                    break;
+                }
+                case SK::FinderNewFolder: {
+                    host_.log("tell application \"Finder\": make new folder");
+                    last_ = ASValue::string(host_.newFolder());
+                    hasResult_ = true;
+                    break;
+                }
+                case SK::FinderScreenSaver:
+                    host_.log("tell application \"Finder\": start screen saver");
+                    host_.screenSaver();
+                    break;
+                case SK::FinderEmptyTrash:
+                    host_.log("tell application \"Finder\": empty trash");
+                    host_.emptyTrash();
+                    break;
+                case SK::OpenLocation: {
+                    std::string url;
+                    if (!toText(*st.e1, url)) return false;
+                    host_.log("tell application \"MacWeb\": open location \"" + url + "\"");
+                    host_.openLocation(url);
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool eval(const ASExpr& e, ASValue& out) {
+        switch (e.k) {
+            case EK::Num: out = ASValue::number(e.num); return true;
+            case EK::Str: out = ASValue::string(e.s); return true;
+            case EK::Bool: out = ASValue::boolean(e.num != 0.0); return true;
+            case EK::CountItems: out = ASValue::number(host_.countItems()); return true;
+            case EK::Var: {
+                ASValue* v = lookup(e.s);
+                if (!v) return fail("The variable " + e.s + " is not defined.");
+                out = *v;
+                return true;
+            }
+            case EK::Neg: {
+                ASValue a; double d = 0;
+                if (!eval(*e.a, a)) return false;
+                if (!asToNumber(a, d)) return fail("Can't make " + asDisplay(a) + " into type number.");
+                out = ASValue::number(-d);
+                return true;
+            }
+            case EK::Not: {
+                ASValue a;
+                if (!eval(*e.a, a)) return false;
+                if (a.type != ASValue::Bool) return fail("Can't make " + asDisplay(a) + " into type boolean.");
+                out = ASValue::boolean(!a.b);
+                return true;
+            }
+            case EK::Bin: {
+                ASValue a, b;
+                if (!eval(*e.a, a) || !eval(*e.b, b)) return false;
+                const std::string& op = e.op;
+                if (op == "&") { out = ASValue::string(asToText(a) + asToText(b)); return true; }
+                if (op == "and" || op == "or") {
+                    if (a.type != ASValue::Bool || b.type != ASValue::Bool) return fail("Can't make value into type boolean.");
+                    out = ASValue::boolean(op == "and" ? (a.b && b.b) : (a.b || b.b));
+                    return true;
+                }
+                double x = 0, y = 0;
+                bool nx = asToNumber(a, x), ny = asToNumber(b, y);
+                if (op == "=" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=") {
+                    int cmp = 0;
+                    if (nx && ny) cmp = (x < y) ? -1 : (x > y ? 1 : 0);
+                    else if (a.type == ASValue::Bool && b.type == ASValue::Bool) cmp = (a.b == b.b) ? 0 : 1;
+                    else {
+                        std::string sa = asLower(asToText(a)), sb = asLower(asToText(b));
+                        cmp = (sa < sb) ? -1 : (sa > sb ? 1 : 0);
+                    }
+                    bool r = (op == "=") ? cmp == 0 : (op == "!=") ? cmp != 0 : (op == "<") ? cmp < 0
+                           : (op == ">") ? cmp > 0 : (op == "<=") ? cmp <= 0 : cmp >= 0;
+                    out = ASValue::boolean(r);
+                    return true;
+                }
+                if (!nx) return fail("Can't make " + asDisplay(a) + " into type number.");
+                if (!ny) return fail("Can't make " + asDisplay(b) + " into type number.");
+                if (op == "+") out = ASValue::number(x + y);
+                else if (op == "-") out = ASValue::number(x - y);
+                else if (op == "*") out = ASValue::number(x * y);
+                else if (op == "/" || op == "div" || op == "mod") {
+                    if (y == 0.0) return fail("Can't divide " + asNumberText(x) + " by zero.");
+                    if (op == "/") out = ASValue::number(x / y);
+                    else if (op == "div") out = ASValue::number(std::trunc(x / y));
+                    else out = ASValue::number(std::fmod(x, y));
+                } else {
+                    return fail("Unknown operator \"" + op + "\".");
+                }
+                return true;
+            }
+        }
+        return fail("Unknown expression.");
+    }
+};
+
+struct ScriptPresetDef {
+    const char* name;
+    const char* source;
+};
+
+const ScriptPresetDef kScriptPresets[] = {
+    {"Hello Mac",
+     "-- Greet the user the System 7 way\n"
+     "set greeting to \"Hello from Mac OS 7.5.5\"\n"
+     "display dialog greeting\n"
+     "return greeting & \"!\"\n"},
+    {"Countdown",
+     "-- Beep three times, then announce it\n"
+     "set total to 0\n"
+     "repeat with i from 1 to 3\n"
+     "  beep\n"
+     "  set total to total + i\n"
+     "end repeat\n"
+     "say \"Countdown complete\" using \"Victoria\"\n"
+     "return total\n"},
+    {"Finder Tour",
+     "tell application \"Finder\"\n"
+     "  open window \"Macintosh HD\"\n"
+     "  make new folder\n"
+     "  set n to count items\n"
+     "end tell\n"
+     "return \"Items on disk: \" & n\n"},
+    {"Web Trip",
+     "tell application \"MacWeb\"\n"
+     "  open location \"about:jstest\"\n"
+     "end tell\n"
+     "return \"Opened the QuickJS demo\"\n"},
+    {"Math & Logic",
+     "set x to 6 * 7\n"
+     "if x > 40 then\n"
+     "  set verdict to \"big\"\n"
+     "else\n"
+     "  set verdict to \"small\"\n"
+     "end if\n"
+     "return verdict & \" \" & x\n"},
+};
+constexpr int kScriptPresetCount = static_cast<int>(sizeof(kScriptPresets) / sizeof(kScriptPresets[0]));
+
+} // namespace
+
+int MacDesktop::scriptPresetCount() { return kScriptPresetCount; }
+
+void MacDesktop::loadScriptPreset(int idx) {
+    scriptPreset_ = ((idx % kScriptPresetCount) + kScriptPresetCount) % kScriptPresetCount;
+    scriptSource_ = kScriptPresets[scriptPreset_].source;
+    scriptCursor_ = scriptSource_.size();
+    scriptScrollLine_ = 0;
+    scriptErrorLine_ = 0;
+    scriptError_.clear();
+    scriptStatus_ = std::string("Loaded sample: ") + kScriptPresets[scriptPreset_].name;
+    dirty_ = true;
+}
+
+void MacDesktop::openScriptEditor() {
+    openOrFocusWindow(DeskWinKind::ScriptEditor, "Script Editor", defaultRectForKind(DeskWinKind::ScriptEditor));
+}
+
+void MacDesktop::setScriptSource(const std::string& src) {
+    scriptSource_ = src;
+    scriptCursor_ = scriptSource_.size();
+    scriptScrollLine_ = 0;
+    scriptErrorLine_ = 0;
+    scriptError_.clear();
+    dirty_ = true;
+}
+
+bool MacDesktop::checkScriptSyntax() {
+    ASParser parser(scriptSource_);
+    std::vector<ASStmt> prog;
+    std::string err;
+    int line = 0;
+    scriptError_.clear();
+    scriptErrorLine_ = 0;
+    if (!parser.parse(prog, err, line)) {
+        scriptError_ = "Syntax Error (line " + std::to_string(line) + "): " + err;
+        scriptErrorLine_ = line;
+        scriptStatus_ = "Syntax error";
+        if (onBeep) onBeep();
+        dirty_ = true;
+        return false;
+    }
+    scriptStatus_ = "Syntax OK";
+    dirty_ = true;
+    return true;
+}
+
+bool MacDesktop::runScript() {
+    scriptLog_.clear();
+    scriptResult_.clear();
+    scriptVars_.clear();
+    if (!checkScriptSyntax()) return false;
+    ASParser parser(scriptSource_);
+    std::vector<ASStmt> prog;
+    std::string perr;
+    int pline = 0;
+    parser.parse(prog, perr, pline);
+
+    ASHost host;
+    host.log = [this](const std::string& l) { if (scriptLog_.size() < 200) scriptLog_.push_back(l); };
+    host.beep = [this](int n) {
+        scriptBeeps_ += n;
+        for (int i = 0; i < std::min(n, 10); ++i) playAlertSound();
+    };
+    host.say = [this](const std::string& text, const std::string& voice) {
+        int v = speechVoice_;
+        std::string lv = asLower(voice);
+        for (int i = 0; i < 4; ++i) if (lv == asLower(speechVoiceName(i))) v = i;
+        static const double kWpm[4] = {180.0, 170.0, 150.0, 160.0};
+        static const double kPitch[4] = {46.0, 62.0, 50.0, 56.0};
+        if (auto* aud = tb_.audio()) aud->playSpeech(text, v, kWpm[v], kPitch[v]);
+        scriptLastSpeech_ = text;
+    };
+    host.dialog = [this](const std::string& msg) {
+        scriptLastDialog_ = msg;
+        openOrFocusWindow(DeskWinKind::ScriptDialog, "Script Editor", defaultRectForKind(DeskWinKind::ScriptDialog));
+    };
+    host.openWindow = [this](const std::string& name, std::string& err) {
+        std::string ln = asLower(name);
+        if (ln == "macintosh hd" || ln == "startup disk") {
+            openOrFocusWindow(DeskWinKind::FinderHD, "Macintosh HD", defaultRectForKind(DeskWinKind::FinderHD));
+            return true;
+        }
+        if (ln == "trash") {
+            openOrFocusWindow(DeskWinKind::FinderTrash, "Trash", defaultRectForKind(DeskWinKind::FinderTrash));
+            return true;
+        }
+        int fid = userFolderIdByName(name);
+        if (fid > 0) {
+            openUserFolderById(fid, name);
+            return true;
+        }
+        err = "Finder got an error: Can't get window \"" + name + "\".";
+        return false;
+    };
+    host.newFolder = [this]() {
+        openOrFocusWindow(DeskWinKind::FinderHD, "Macintosh HD", defaultRectForKind(DeskWinKind::FinderHD));
+        createNewFolderInActiveFinder();
+        std::string nm = hdItems_.empty() ? std::string("untitled folder") : hdItems_.back().name;
+        return "folder \"" + nm + "\" of startup disk";
+    };
+    host.screenSaver = [this]() { startScreenSaver(); };
+    host.emptyTrash = [this]() { if (!trashItems_.empty()) confirmEmptyTrash(); };
+    host.countItems = [this]() { return static_cast<int>(hdItems_.size()); };
+    host.openLocation = [this](const std::string& url) {
+        webUrlInput_ = url;
+        openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", defaultRectForKind(DeskWinKind::WebBrowser));
+        tb_.webEngine().navigate(url);
+        webUrlInput_ = tb_.webEngine().currentUrl().empty() ? url : tb_.webEngine().currentUrl();
+        webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
+        syncActiveWebTabFromEngine();
+    };
+
+    ASInterp interp(host);
+    ASValue result;
+    bool hasResult = false;
+    std::string err;
+    int eline = 0;
+    bool ok = interp.run(prog, result, hasResult, err, eline);
+    for (const auto& kv : interp.vars) scriptVars_.emplace_back(kv.first, asDisplay(kv.second));
+    if (!ok) {
+        scriptError_ = "Execution Error (line " + std::to_string(eline) + "): " + err;
+        scriptErrorLine_ = eline;
+        scriptStatus_ = "Execution error";
+        if (onBeep) onBeep();
+        dirty_ = true;
+        return false;
+    }
+    scriptResult_ = hasResult ? asDisplay(result) : std::string();
+    scriptStatus_ = "Script ran successfully";
+    dirty_ = true;
+    return true;
+}
+
+void MacDesktop::stopScript() {
+    scriptStatus_ = "Stopped";
+    dirty_ = true;
+}
+
+std::string MacDesktop::scriptVariable(const std::string& name) const {
+    std::string ln = asLower(name);
+    for (const auto& kv : scriptVars_) if (kv.first == ln) return kv.second;
+    return "";
+}
+
+void MacDesktop::renderScriptEditor(const DeskWindow& w, bool active) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {226, 228, 240});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    // Toolbar: Check Syntax | Run | Stop | Clear | Sample preset
+    qd_.drawButton({4, 8, 24, 106}, "Check Syntax", false);
+    qd_.drawButton({4, 112, 24, 158}, "Run", true);
+    qd_.drawButton({4, 164, 24, 210}, "Stop", false);
+    qd_.drawButton({4, 216, 24, 262}, "Clear", false);
+    qd_.drawButton({4, 270, 24, static_cast<int16_t>(width - 8)},
+                   std::string("Sample: ") + kScriptPresets[scriptPreset_].name, false);
+
+    // Source pane with AppleScript syntax coloring
+    MacRect src = {30, 8, static_cast<int16_t>(height - 118), static_cast<int16_t>(width - 8)};
+    qd_.fillRect(src, QuickDraw::PAT_WHITE);
+    qd_.frameRect(src);
+    const int cw = BitmapFonts::charWidth(FONT_MONACO, 'm');
+    const int lh = BitmapFonts::lineHeight(FONT_MONACO) + 1;
+    const int asc = BitmapFonts::fontAscent(FONT_MONACO);
+    int visLines = std::max(1, (src.height() - 6) / lh);
+
+    std::vector<std::string> lines;
+    {
+        size_t pos = 0;
+        while (true) {
+            size_t nl = scriptSource_.find('\n', pos);
+            lines.push_back(scriptSource_.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos));
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+    }
+    size_t cur = std::min(scriptCursor_, scriptSource_.size());
+    int curLine = 0, curCol = 0;
+    for (size_t i = 0; i < cur; ++i) {
+        if (scriptSource_[i] == '\n') { ++curLine; curCol = 0; } else ++curCol;
+    }
+
+    MacRect savedClip = qd_.state().clipRect;
+    MacRect sClip = {
+        static_cast<int16_t>(std::max<int>(savedClip.top, w.rect.top + src.top + 1)),
+        static_cast<int16_t>(std::max<int>(savedClip.left, w.rect.left + src.left + 1)),
+        static_cast<int16_t>(std::min<int>(savedClip.bottom, w.rect.top + src.bottom - 1)),
+        static_cast<int16_t>(std::min<int>(savedClip.right, w.rect.left + src.right - 1))
+    };
+    qd_.setClipRect(sClip);
+    qd_.state().txFont = FONT_MONACO;
+    qd_.state().txMode = srcOr;
+    static const char* const kKeywords[] = {"tell", "end", "repeat", "times", "with", "from", "to", "if", "then",
+                                            "else", "set", "return", "display", "dialog", "say", "using", "beep",
+                                            "application", "and", "or", "not", "is", "mod", "div", "true", "false",
+                                            "open", "location", "window", "make", "new", "folder", "start", "screen",
+                                            "saver", "count", "items", "of", "empty", "trash", "startup", "disk"};
+    auto isKeyword = [&](const std::string& wd) {
+        std::string lw = asLower(wd);
+        for (const char* k : kKeywords) if (lw == k) return true;
+        return false;
+    };
+    for (int vi = 0; vi < visLines; ++vi) {
+        int lnIdx = scriptScrollLine_ + vi;
+        if (lnIdx >= static_cast<int>(lines.size())) break;
+        int y = src.top + 4 + vi * lh;
+        if (lnIdx + 1 == scriptErrorLine_ && qd_.colorMode()) {
+            qd_.fillRectRGB({static_cast<int16_t>(y), static_cast<int16_t>(src.left + 1),
+                             static_cast<int16_t>(y + lh), static_cast<int16_t>(src.right - 1)}, {255, 222, 222});
+        }
+        const std::string& ln = lines[static_cast<size_t>(lnIdx)];
+        size_t i = 0;
+        while (i < ln.size()) {
+            size_t j = i;
+            RGBColor col = {0, 0, 0};
+            uint8_t face = STYLE_PLAIN;
+            if (ln[i] == '-' && i + 1 < ln.size() && ln[i + 1] == '-') {
+                j = ln.size();
+                col = {62, 130, 72};
+                face = STYLE_ITALIC;
+            } else if (ln[i] == '"') {
+                size_t e = ln.find('"', i + 1);
+                j = (e == std::string::npos) ? ln.size() : e + 1;
+                col = {168, 40, 40};
+            } else if (std::isalpha(static_cast<unsigned char>(ln[i]))) {
+                while (j < ln.size() && (std::isalnum(static_cast<unsigned char>(ln[j])) || ln[j] == '_')) ++j;
+                if (isKeyword(ln.substr(i, j - i))) { col = {24, 48, 196}; face = qd_.colorMode() ? STYLE_PLAIN : STYLE_UNDERLINE; }
+            } else if (std::isdigit(static_cast<unsigned char>(ln[i]))) {
+                while (j < ln.size() && (std::isdigit(static_cast<unsigned char>(ln[j])) || ln[j] == '.')) ++j;
+                col = {136, 52, 168};
+            } else {
+                ++j;
+            }
+            if (qd_.colorMode()) qd_.setForeColor(col);
+            qd_.state().txFace = face;
+            qd_.drawStringAt(static_cast<int16_t>(src.left + 6 + static_cast<int>(i) * cw), static_cast<int16_t>(y + asc),
+                             ln.substr(i, j - i));
+            qd_.state().txFace = STYLE_PLAIN;
+            i = j;
+        }
+        qd_.setForeColor({0, 0, 0});
+    }
+    if (active && caretVisible() && curLine >= scriptScrollLine_ && curLine < scriptScrollLine_ + visLines) {
+        int cx = src.left + 6 + curCol * cw;
+        int cy = src.top + 4 + (curLine - scriptScrollLine_) * lh;
+        qd_.moveTo(static_cast<int16_t>(cx), static_cast<int16_t>(cy));
+        qd_.lineTo(static_cast<int16_t>(cx), static_cast<int16_t>(cy + lh - 1));
+    }
+    qd_.setClipRect(savedClip);
+
+    // Status line + Result pane
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(10, static_cast<int16_t>(height - 104), scriptStatus_);
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(10, static_cast<int16_t>(height - 90), "Result");
+    MacRect res = {static_cast<int16_t>(height - 84), 8, static_cast<int16_t>(height - 8), static_cast<int16_t>(width - 8)};
+    qd_.fillRect(res, QuickDraw::PAT_WHITE);
+    qd_.frameRect(res);
+    MacRect rClip = {
+        static_cast<int16_t>(std::max<int>(savedClip.top, w.rect.top + res.top + 1)),
+        static_cast<int16_t>(std::max<int>(savedClip.left, w.rect.left + res.left + 1)),
+        static_cast<int16_t>(std::min<int>(savedClip.bottom, w.rect.top + res.bottom - 1)),
+        static_cast<int16_t>(std::min<int>(savedClip.right, w.rect.left + res.right - 1))
+    };
+    qd_.setClipRect(rClip);
+    qd_.state().txFont = FONT_MONACO;
+    int ry = res.top + 4 + asc;
+    if (!scriptError_.empty()) {
+        if (qd_.colorMode()) qd_.setForeColor({190, 30, 30});
+        qd_.drawStringAt(14, static_cast<int16_t>(ry), scriptError_);
+        qd_.setForeColor({0, 0, 0});
+        ry += lh;
+    } else if (!scriptResult_.empty()) {
+        qd_.drawStringAt(14, static_cast<int16_t>(ry), "--> " + scriptResult_);
+        ry += lh;
+    }
+    if (qd_.colorMode()) qd_.setForeColor({96, 100, 120});
+    size_t startLog = scriptLog_.size() > 4 ? scriptLog_.size() - 4 : 0;
+    for (size_t i = startLog; i < scriptLog_.size() && ry < res.bottom; ++i) {
+        qd_.drawStringAt(14, static_cast<int16_t>(ry), scriptLog_[i]);
+        ry += lh;
+    }
     qd_.setForeColor({0, 0, 0});
+    qd_.setClipRect(savedClip);
+}
+
+void MacDesktop::handleScriptEditorClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    if (ly >= 4 && ly <= 24) {
+        if (lx >= 8 && lx <= 106) checkScriptSyntax();
+        else if (lx >= 112 && lx <= 158) runScript();
+        else if (lx >= 164 && lx <= 210) stopScript();
+        else if (lx >= 216 && lx <= 262) { scriptResult_.clear(); scriptError_.clear(); scriptLog_.clear(); scriptErrorLine_ = 0; scriptStatus_ = "Cleared"; }
+        else if (lx >= 270 && lx <= width - 8) loadScriptPreset(scriptPreset_ + 1);
+        return;
+    }
+    if (ly >= 30 && ly <= height - 118) {
+        const int cw = std::max(1, BitmapFonts::charWidth(FONT_MONACO, 'm'));
+        const int lh = BitmapFonts::lineHeight(FONT_MONACO) + 1;
+        int line = scriptScrollLine_ + std::max(0, (ly - 34) / lh);
+        int col = std::max(0, (lx - 14 + cw / 2) / cw);
+        size_t pos = 0;
+        int cl = 0;
+        while (cl < line && pos < scriptSource_.size()) {
+            if (scriptSource_[pos] == '\n') ++cl;
+            ++pos;
+        }
+        int c = 0;
+        while (c < col && pos < scriptSource_.size() && scriptSource_[pos] != '\n') { ++pos; ++c; }
+        scriptCursor_ = pos;
+    }
+}
+
+void MacDesktop::handleScriptEditorKey(uint8_t ascii) {
+    size_t& cur = scriptCursor_;
+    cur = std::min(cur, scriptSource_.size());
+    auto lineStart = [&](size_t p) { while (p > 0 && scriptSource_[p - 1] != '\n') --p; return p; };
+    if (ascii == 8) {
+        if (cur > 0) { scriptSource_.erase(cur - 1, 1); --cur; }
+    } else if (ascii == 127) {
+        if (cur < scriptSource_.size()) scriptSource_.erase(cur, 1);
+    } else if (ascii == '\r' || ascii == '\n') {
+        size_t ls = lineStart(cur);
+        std::string indent;
+        while (ls + indent.size() < scriptSource_.size() && scriptSource_[ls + indent.size()] == ' ') indent.push_back(' ');
+        scriptSource_.insert(cur, "\n" + indent);
+        cur += 1 + indent.size();
+    } else if (ascii == 9) {
+        scriptSource_.insert(cur, "  ");
+        cur += 2;
+    } else if (ascii == 28) {
+        if (cur > 0) --cur;
+    } else if (ascii == 29) {
+        if (cur < scriptSource_.size()) ++cur;
+    } else if (ascii == 30 || ascii == 31) {
+        size_t ls = lineStart(cur);
+        size_t col = cur - ls;
+        if (ascii == 30) {
+            if (ls == 0) { cur = 0; }
+            else {
+                size_t pls = lineStart(ls - 1);
+                cur = std::min(pls + col, ls - 1);
+            }
+        } else {
+            size_t nl = scriptSource_.find('\n', cur);
+            if (nl == std::string::npos) { cur = scriptSource_.size(); }
+            else {
+                size_t nls = nl + 1;
+                size_t nle = scriptSource_.find('\n', nls);
+                if (nle == std::string::npos) nle = scriptSource_.size();
+                cur = std::min(nls + col, nle);
+            }
+        }
+    } else if (ascii >= 32 && ascii < 127) {
+        scriptSource_.insert(cur, 1, static_cast<char>(ascii));
+        ++cur;
+    } else {
+        return;
+    }
+    scriptErrorLine_ = 0;
+    // Keep the caret line visible
+    int curLine = 0;
+    for (size_t i = 0; i < cur; ++i) if (scriptSource_[i] == '\n') ++curLine;
+    if (const DeskWindow* w = topWindow()) {
+        int lh = BitmapFonts::lineHeight(FONT_MONACO) + 1;
+        int visLines = std::max(1, (w->rect.height() - 118 - 30 - 6) / lh);
+        if (curLine < scriptScrollLine_) scriptScrollLine_ = curLine;
+        else if (curLine >= scriptScrollLine_ + visLines) scriptScrollLine_ = curLine - visLines + 1;
+    }
+    dirty_ = true;
+}
+
+void MacDesktop::renderScriptDialog(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+    qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+    // Original "speech bubble" script badge
+    MacRect badge = {16, 16, 48, 48};
+    if (qd_.colorMode()) qd_.fillRectRGB(badge, {72, 118, 204});
+    else qd_.fillRect(badge, QuickDraw::PAT_BLACK);
+    qd_.frameRect(badge);
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = srcBic;
+    qd_.drawCenteredString(badge, "AS");
+    qd_.state().txMode = srcOr;
+
+    qd_.state().txFont = FONT_GENEVA;
+    std::string msg = scriptLastDialog_;
+    int y = 26;
+    while (!msg.empty() && y < height - 36) {
+        size_t take = msg.size();
+        while (take > 1 && BitmapFonts::stringWidth(FONT_GENEVA, msg.substr(0, take)) > width - 80) {
+            size_t sp = msg.rfind(' ', take - 1);
+            take = (sp == std::string::npos || sp == 0) ? take - 1 : sp;
+        }
+        qd_.drawStringAt(62, static_cast<int16_t>(y), msg.substr(0, take));
+        msg = (take < msg.size()) ? msg.substr(take + (msg[take] == ' ' ? 1 : 0)) : std::string();
+        y += 14;
+    }
+    qd_.drawButton({static_cast<int16_t>(height - 30), static_cast<int16_t>(width - 84),
+                    static_cast<int16_t>(height - 10), static_cast<int16_t>(width - 14)}, "OK", true);
 }
 
 void MacDesktop::setWebDarkMode(bool on) {

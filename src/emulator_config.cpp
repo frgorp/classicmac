@@ -144,6 +144,15 @@ bool EmulatorConfig::parseString(const std::string& content) {
             else if (key == "show_day_of_week") show_day_of_week = parseBool(val, show_day_of_week);
             else if (key == "flash_separators") flash_separators = parseBool(val, flash_separators);
         }
+        if (section == "general") {
+            if (key == "menu_blink") menu_blink = std::clamp(std::atoi(val.c_str()), 0, 3);
+            else if (key == "caret_blink") {
+                if (val == "slow") caret_blink = 0;
+                else if (val == "medium") caret_blink = 1;
+                else if (val == "fast") caret_blink = 2;
+                else caret_blink = std::clamp(std::atoi(val.c_str()), 0, 2);
+            } else if (key == "show_launcher_at_startup") show_launcher_at_startup = parseBool(val, show_launcher_at_startup);
+        }
         if (section == "macweb" || section == "browser") {
             if (key == "prefer_dark_mode" || key == "dark_mode") prefer_dark_mode = parseBool(val, prefer_dark_mode);
         }
@@ -244,6 +253,10 @@ std::string EmulatorConfig::serialize() const {
         << "screensaver_timeout_min = " << screensaver_timeout_min << "\n\n"
         << "[macweb]\n"
         << "prefer_dark_mode = " << (prefer_dark_mode ? "true" : "false") << "\n\n"
+        << "[general]\n"
+        << "menu_blink = " << std::clamp(menu_blink, 0, 3) << "\n"
+        << "caret_blink = " << (caret_blink <= 0 ? "slow" : (caret_blink == 1 ? "medium" : "fast")) << "\n"
+        << "show_launcher_at_startup = " << (show_launcher_at_startup ? "true" : "false") << "\n\n"
         << "[bookmarks]\n";
     for (size_t i = 0; i < bookmarks.size(); ++i) {
         oss << "bookmark_" << i << " = " << bookmarks[i].first << "|" << bookmarks[i].second << "\n";

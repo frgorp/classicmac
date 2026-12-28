@@ -6397,5 +6397,205 @@ TEST(ToolboxAppsTest, FixMathFixedFractSaturationTrigAndExtendedTraps68k) {
     EXPECT_FALSE(tb.isAppRunning());
 }
 
+TEST(ToolboxAppsTest, PaletteManagerAnimateEntryCTabRoundTripAndPmColors68k) {
+    // Verifies Sprint 14 68k Palette Manager: NewPalette, Set/GetEntryColor, Set/GetEntryUsage, SetPalette +
+    // ActivatePalette, live AnimateEntry updating the device CLUT, Entry2Index / ResizePalette (MOVEQ forms of
+    // _PaletteDispatch), Set/GetPaletteUpdates, PMgrVersion, CTab2Palette / Palette2CTab round trip, PmForeColor,
+    // SaveFore / RestoreFore and GetGray!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t WIN = -220, PAL = -230, RED = -300, GREEN = -310, OUT1 = -320, OUT2 = -330, USG = -336, TOL = -338;
+    constexpr int16_t UPD = -346, VER = -348, CT1 = -352, CT2 = -356, OUT3 = -366, OUT4 = -376, FG = -386;
+    constexpr int16_t CS = -396, FG2 = -406, BACK = -416, GRAY = -426, GOK = -428, WHITE0 = -438;
+
+    M68kAsm a;
+    auto pd = [&](uint16_t d0) { a.moveL_imm_d(d0, 0); a.trap(0xAAA2); };
+    auto rgb = [&](int16_t off, uint16_t r, uint16_t g, uint16_t b) {
+        a.moveW_imm_a5(static_cast<int16_t>(r), off); a.moveW_imm_a5(static_cast<int16_t>(g), static_cast<int16_t>(off + 2));
+        a.moveW_imm_a5(static_cast<int16_t>(b), static_cast<int16_t>(off + 4));
+    };
+    a.pea_a5(-4); a.trap(0xA86E); a.trap(0xA912);
+    rgb(RED, 0xFFFF, 0, 0); rgb(GREEN, 0, 0xFFFF, 0); rgb(BACK, 0xFFFF, 0xFFFF, 0xFFFF); rgb(GRAY, 0, 0, 0);
+    a.clrL_to_sp(); a.trap(0xAA2A); a.moveL_from_sp(0); a.moveL_d_a5(0, -470);                  // GetMainDevice
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-470); a.moveW_imm_to_sp(8); a.moveW_imm_to_sp(1); a.moveW_imm_to_sp(1);
+    pd(0x0A13); a.moveW_from_sp(0); a.moveW_d_a5(0, -472);                                       // SetDepth(8)
+    a.pea_a5(-256); a.moveW_imm_to_sp(40); a.moveW_imm_to_sp(40); a.moveW_imm_to_sp(300); a.moveW_imm_to_sp(200); a.trap(0xA8A7);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(-256); a.pea_pc("str_win"); a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(0);
+    a.moveL_imm_to_sp(0xFFFFFFFFu); a.moveW_imm_to_sp(0); a.clrL_to_sp(); a.trap(0xAA45);         // _NewCWindow
+    a.moveL_from_sp(0); a.moveL_d_a5(0, WIN); a.moveL_d_to_sp(0); a.trap(0xA873);
+    a.clrL_to_sp(); a.moveW_imm_to_sp(16); a.clrL_to_sp(); a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(0); a.trap(0xAA91); // NewPalette
+    a.moveL_from_sp(0); a.moveL_d_a5(0, PAL);
+    a.moveL_a5_to_sp(PAL); a.moveW_imm_to_sp(3); a.pea_a5(RED); a.trap(0xAA9C);                 // SetEntryColor(3, red)
+    a.moveL_a5_to_sp(PAL); a.moveW_imm_to_sp(3); a.pea_a5(OUT1); a.trap(0xAA9B);                // GetEntryColor
+    a.moveL_a5_to_sp(PAL); a.moveW_imm_to_sp(4); a.moveW_imm_to_sp(4); a.moveW_imm_to_sp(0x1000); a.trap(0xAA9E); // SetEntryUsage
+    a.moveL_a5_to_sp(PAL); a.moveW_imm_to_sp(4); a.pea_a5(USG); a.pea_a5(TOL); a.trap(0xAA9D);  // GetEntryUsage
+    a.moveL_a5_to_sp(WIN); a.moveL_a5_to_sp(PAL); a.moveW_imm_to_sp(0x0100); a.trap(0xAA95);    // SetPalette
+    a.moveL_a5_to_sp(WIN); a.trap(0xAA94);                                                       // ActivatePalette
+    a.moveL_a5_to_sp(WIN); a.moveW_imm_to_sp(5); a.pea_a5(GREEN); a.trap(0xAA99);               // AnimateEntry(5, green)
+    a.moveL_a5_to_sp(PAL); a.moveW_imm_to_sp(5); a.pea_a5(OUT2); a.trap(0xAA9B);
+    a.clrL_to_sp(); a.moveW_imm_to_sp(3); a.moveq(0, 0); a.trap(0xAAA2); a.moveL_from_sp(0); a.moveL_d_a5(0, -460); // Entry2Index
+    a.moveL_a5_to_sp(PAL); a.moveW_imm_to_sp(32); a.moveq(3, 0); a.trap(0xAAA2);              // ResizePalette(32)
+    a.moveL_a5_to_sp(PAL); a.moveW_imm_to_sp(static_cast<int16_t>(0xA000)); pd(0x0616);         // SetPaletteUpdates
+    a.clrW_to_sp(); a.moveL_a5_to_sp(PAL); pd(0x0417); a.moveW_from_sp(0); a.moveW_d_a5(0, UPD); // GetPaletteUpdates
+    a.clrW_to_sp(); a.moveq(0x15, 0); a.trap(0xAAA2); a.moveW_from_sp(0); a.moveW_d_a5(0, VER);  // PMgrVersion
+    a.clrL_to_sp(); a.moveW_imm_to_sp(8); a.trap(0xAA18); a.moveL_from_sp(0); a.moveL_d_a5(0, CT1); // GetCTable(8)
+    a.clrL_to_sp(); a.moveW_imm_to_sp(8); a.trap(0xAA18); a.moveL_from_sp(0); a.moveL_d_a5(0, CT2);
+    a.moveL_a5_to_sp(CT1); a.moveL_a5_to_sp(PAL); a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(0); a.trap(0xAA9F); // CTab2Palette
+    a.moveL_a5_to_sp(PAL); a.moveW_imm_to_sp(0); a.pea_a5(WHITE0); a.trap(0xAA9B);
+    a.moveL_a5_to_sp(PAL); a.moveW_imm_to_sp(255); a.pea_a5(OUT3); a.trap(0xAA9B);
+    a.moveL_a5_to_sp(PAL); a.moveL_a5_to_sp(CT2); a.trap(0xAAA0);                                // Palette2CTab
+    a.moveL_a5_to_sp(PAL); a.moveW_imm_to_sp(35); a.pea_a5(OUT4); a.trap(0xAA9B);
+    a.moveW_imm_to_sp(35); a.trap(0xAA97);                                                       // PmForeColor(35)
+    a.pea_a5(FG); a.trap(0xAA19);                                                                // GetForeColor
+    a.pea_a5(CS); pd(0x040D);                                                                    // SaveFore
+    a.pea_a5(GREEN); a.trap(0xAA14);                                                             // RGBForeColor(green)
+    a.pea_a5(CS); pd(0x040F);                                                                    // RestoreFore
+    a.pea_a5(FG2); a.trap(0xAA19);
+    a.clrW_to_sp(); a.clrL_to_sp(); a.pea_a5(BACK); a.pea_a5(GRAY); pd(0x0C19); a.moveW_from_sp(0); a.moveW_d_a5(0, GOK); // GetGray
+    a.label("wait");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait");
+    a.moveL_a5_to_sp(PAL); a.trap(0xAA93);                                                       // DisposePalette
+    a.trap(0xA9F4);
+    a.align2();
+    a.label("str_win"); a.emitPString("Palette"); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1200);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("PaletteTest", rf, err)) << err;
+    uint32_t clut5Before = mem.clutRGBA()[5];
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int16_t off) { return a5 + static_cast<uint32_t>(static_cast<int32_t>(off)); };
+    auto r16 = [&](int16_t off) { return mem.read16(at(off)); };
+
+    EXPECT_NE(mem.read32(at(PAL)), 0u);
+    EXPECT_EQ(r16(OUT1), 0xFFFFu); EXPECT_EQ(r16(OUT1 + 2), 0u); EXPECT_EQ(r16(OUT1 + 4), 0u);  // red round trip
+    EXPECT_EQ(r16(USG), 4u);                                                                    // pmAnimated
+    EXPECT_EQ(r16(TOL), 0x1000u);
+    EXPECT_EQ(r16(OUT2 + 2), 0xFFFFu);                                                          // animated entry = green
+    Memory ref;
+    ref.setClutEntry(5, 0, 255, 0);
+    EXPECT_EQ(mem.clutRGBA()[5], ref.clutRGBA()[5]);                                            // device CLUT updated live
+    EXPECT_NE(mem.clutRGBA()[5], clut5Before);
+    EXPECT_LT(mem.read32(at(-460)), 256u);                                                   // Entry2Index -> device index
+    EXPECT_EQ(r16(UPD), 0xA000u);                                                               // pmBkUpdates
+    EXPECT_EQ(r16(VER), 0x0202u);
+    uint32_t palH = mem.read32(at(PAL)) & 0x00FFFFFFu;
+    EXPECT_EQ(mem.read16(mem.derefHandle(palH)), 256u);                                         // CTab2Palette resized to 256
+    EXPECT_EQ(r16(WHITE0), 0xFFFFu);                                                            // entry 0 = white
+    EXPECT_EQ(r16(OUT3), 0u);                                                                   // entry 255 = black
+    uint32_t ct2 = mem.derefHandle(mem.read32(at(CT2)) & 0x00FFFFFFu);
+    ASSERT_NE(ct2, 0u);
+    EXPECT_EQ(mem.read16(ct2 + 6), 255u);                                                       // Palette2CTab ctSize
+    EXPECT_EQ(mem.read16(ct2 + 8 + 35 * 8 + 2), r16(OUT4));                                     // entry 35 round trip
+    EXPECT_EQ(r16(FG), r16(OUT4));                                                              // PmForeColor(35)
+    EXPECT_EQ(r16(FG + 4), r16(OUT4 + 4));
+    EXPECT_EQ(r16(FG2), r16(FG));                                                               // SaveFore / RestoreFore
+    EXPECT_EQ(r16(FG2 + 2), r16(FG + 2));
+    EXPECT_EQ(r16(-472), 0u);                                                                   // SetDepth(main, 8)
+    EXPECT_EQ(r16(GOK), 0x0100u);                                                               // GetGray found a gray
+    EXPECT_GT(r16(GRAY), 0x2000u);
+    EXPECT_LT(r16(GRAY), 0xE000u);
+
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
+TEST(ToolboxAppsTest, AliasManagerResolveMatchUpdateAndGetAliasInfo68k) {
+    // Verifies Sprint 14 68k Alias Manager (_AliasDispatch 0xA823) against the real MacVFS: NewAlias, GetAliasInfo,
+    // ResolveAlias after a rename (node-ID fallback), MatchAlias, UpdateAlias, ResolveAliasWithMountFlags,
+    // IsAliasFile, ResolveAliasFile, FollowFinderAlias and NewAliasMinimal's Finder type/creator fallback!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t SPEC = -300, SPEC2 = -380, TGT = -460, TGT2 = -540, TGT3 = -620, ALIAS = -630, ALIAS2 = -634;
+    constexpr int16_t CH1 = -636, CH2 = -638, CH3 = -640, CH4 = -642, NEEDS = -644, COUNT = -646, ISAL = -648, ISDIR = -650;
+    constexpr int16_t WASAL = -652, ISF2 = -654, NAME0 = -720, VOL = -790, LIST = -1080, TGT4 = -1180, CH5 = -656;
+
+    M68kAsm a;
+    auto al = [&](uint16_t sel) { a.moveq(static_cast<int8_t>(sel), 0); a.trap(0xA823); };
+    auto hfs = [&](uint16_t sel) { a.moveL_imm_d(sel, 0); a.trap(0xAA52); };
+    auto res = [&](int16_t off) { a.moveW_from_sp(0); a.moveW_d_a5(0, off); };
+    a.pea_a5(-4); a.trap(0xA86E);
+    for (int16_t off : {CH1, CH2, CH3, CH4, NEEDS, ISAL, ISDIR, WASAL, ISF2}) a.moveW_imm_a5(0x7F7F, off);
+    a.moveW_imm_a5(4, COUNT);
+    a.clrW_to_sp(); a.moveW_imm_to_sp(0); a.clrL_to_sp(); a.pea_pc("n_target"); a.pea_a5(SPEC); hfs(1); a.tstW_from_sp(); // FSMakeFSSpec
+    a.clrW_to_sp(); a.pea_a5(SPEC); a.moveL_imm_to_sp(fourCC("ttxt")); a.moveL_imm_to_sp(fourCC("TEXT")); a.moveW_imm_to_sp(0);
+    hfs(4); res(-498);                                                                                 // FSpCreate
+    a.clrW_to_sp(); a.clrL_to_sp(); a.pea_a5(SPEC); a.pea_a5(ALIAS); al(2); res(-1300);               // NewAlias
+    a.clrW_to_sp(); a.moveL_a5_to_sp(ALIAS); a.moveW_imm_to_sp(0); a.pea_a5(NAME0); al(7); a.tstW_from_sp();  // asiAliasName
+    a.clrW_to_sp(); a.moveL_a5_to_sp(ALIAS); a.moveW_imm_to_sp(-1); a.pea_a5(VOL); al(7); a.tstW_from_sp();   // asiVolumeName
+    a.clrW_to_sp(); a.pea_a5(SPEC); a.pea_pc("n_renamed"); hfs(0x0B); res(-1302);                      // FSpRename
+    a.clrW_to_sp(); a.clrL_to_sp(); a.moveL_a5_to_sp(ALIAS); a.pea_a5(TGT); a.pea_a5(CH1); al(3); res(-1304); // ResolveAlias
+    a.clrW_to_sp(); a.clrL_to_sp(); a.moveL_imm_to_sp(0x00000300u); a.moveL_a5_to_sp(ALIAS); a.pea_a5(COUNT);
+    a.pea_a5(LIST); a.pea_a5(NEEDS); a.clrL_to_sp(); a.clrL_to_sp(); al(5); res(-1306);               // MatchAlias
+    a.clrW_to_sp(); a.clrL_to_sp(); a.pea_a5(TGT); a.moveL_a5_to_sp(ALIAS); a.pea_a5(CH2); al(6); res(-1308); // UpdateAlias
+    a.clrW_to_sp(); a.clrL_to_sp(); a.moveL_a5_to_sp(ALIAS); a.pea_a5(TGT2); a.pea_a5(CH3); a.moveL_imm_to_sp(2);
+    al(0x2B); res(-1310);                                                                               // ResolveAliasWithMountFlags
+    a.clrW_to_sp(); a.pea_a5(TGT); a.pea_a5(ISAL); a.pea_a5(ISDIR); al(0x2A); res(-1312);             // IsAliasFile
+    a.clrW_to_sp(); a.pea_a5(TGT); a.moveW_imm_to_sp(0x0100); a.pea_a5(ISF2); a.pea_a5(WASAL); al(0x0C); res(-1314); // ResolveAliasFile
+    a.clrW_to_sp(); a.clrL_to_sp(); a.moveL_a5_to_sp(ALIAS); a.moveW_imm_to_sp(0); a.pea_a5(TGT4); a.pea_a5(CH4);
+    al(0x0F); res(-1316);                                                                               // FollowFinderAlias
+    // Minimal alias (no node ID) + rename in place -> Finder type/creator fallback
+    a.clrW_to_sp(); a.moveW_imm_to_sp(0); a.clrL_to_sp(); a.pea_pc("n_paint"); a.pea_a5(SPEC2); hfs(1); a.tstW_from_sp();
+    a.clrW_to_sp(); a.pea_a5(SPEC2); a.moveL_imm_to_sp(fourCC("ZqZq")); a.moveL_imm_to_sp(fourCC("zQzQ")); a.moveW_imm_to_sp(0);
+    hfs(4); res(-1318);
+    a.clrW_to_sp(); a.pea_a5(SPEC2); a.pea_a5(ALIAS2); al(8); res(-1320);                              // NewAliasMinimal
+    a.clrW_to_sp(); a.pea_a5(SPEC2); a.pea_pc("n_paint2"); hfs(0x0B); res(-1322);
+    a.clrW_to_sp(); a.clrL_to_sp(); a.moveL_a5_to_sp(ALIAS2); a.pea_a5(TGT3); a.pea_a5(CH5); al(3); res(-1324);
+    a.label("wait");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait");
+    a.trap(0xA9F4);
+    a.align2();
+    a.label("n_target");  a.emitPString("Alias Target"); a.align2();
+    a.label("n_renamed"); a.emitPString("Alias Renamed"); a.align2();
+    a.label("n_paint");   a.emitPString("Typed Doc"); a.align2();
+    a.label("n_paint2");  a.emitPString("Retitled Doc"); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1200);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("AliasTest", rf, err)) << err;
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int16_t off) { return a5 + static_cast<uint32_t>(static_cast<int32_t>(off)); };
+    auto e16 = [&](int16_t off) { return static_cast<int16_t>(mem.read16(at(off))); };
+
+    for (int16_t off : {-1298, -1300, -1302, -1304, -1306, -1308, -1310, -1312, -1314, -1316, -1318, -1320, -1322, -1324}) EXPECT_EQ(e16(off), 0) << off;
+    EXPECT_EQ(mem.readPString(at(NAME0)), "Alias Target");
+    EXPECT_EQ(mem.readPString(at(VOL)), tb.vfs().volumeName());
+    EXPECT_EQ(mem.readPString(at(TGT) + 6), "Alias Renamed");      // resolved through the node ID after the rename
+    EXPECT_EQ(mem.read8(at(CH1)), 1u);                             // ...and the alias record was updated
+    EXPECT_GE(e16(COUNT), 1);
+    EXPECT_EQ(mem.readPString(at(LIST) + 6), "Alias Renamed");
+    EXPECT_EQ(mem.read8(at(NEEDS)), 0u);                           // already current
+    EXPECT_EQ(mem.read8(at(CH2)), 0u);
+    EXPECT_EQ(mem.readPString(at(TGT2) + 6), "Alias Renamed");
+    EXPECT_EQ(mem.read8(at(CH3)), 0u);
+    EXPECT_EQ(mem.read8(at(ISAL)), 0u);                            // a plain document, not a Finder alias file
+    EXPECT_EQ(mem.read8(at(ISDIR)), 0u);
+    EXPECT_EQ(mem.read8(at(WASAL)), 0u);
+    EXPECT_EQ(mem.read8(at(ISF2)), 0u);
+    EXPECT_EQ(mem.readPString(at(TGT4) + 6), "Alias Renamed");
+    EXPECT_EQ(mem.readPString(at(TGT3) + 6), "Retitled Doc");      // minimal alias found via type/creator
+    EXPECT_EQ(mem.read8(at(CH5)), 1u);
+
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
 } // namespace
 } // namespace mac

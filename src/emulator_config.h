@@ -58,6 +58,11 @@ struct EmulatorConfig {
     // [macweb] (Embedded MacWeb 7.5 preferences)
     bool prefer_dark_mode = false;   // prefers-color-scheme: dark
 
+    // [general] (Mac OS 7.5.5 General Controls)
+    int menu_blink = 1;                  // 0 = Off, 1..3 blinks
+    int caret_blink = 1;                 // 0 = Slow, 1 = Medium, 2 = Fast
+    bool show_launcher_at_startup = false;
+
     // [cpu]
     bool turboSpeed = true;
     std::string cpuArch = "auto"; // "auto" | "ppc" | "68k"

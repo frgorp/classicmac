@@ -87,6 +87,8 @@ struct PPCControl {
     uint8_t  hilite        = 0;
     uint32_t refCon        = 0;
     uint32_t actionProc    = 0;
+    uint32_t popupMenuH    = 0;   // popupMenuProc (1008..1023): attached MenuHandle
+    int16_t  popupTitleWidth = 0; // popup title column width (from the original max at NewControl)
 };
 
 struct PPCDialogItem {
@@ -147,6 +149,21 @@ struct PPCTERec {
     bool     caretVisible  = true;
     uint32_t lastBlinkTick = 0;
     std::vector<int32_t> lineStarts;
+    // Styled TextEdit (TEStyleNew): per-character TextStyle runs + null-selection style
+    struct Style {
+        int16_t  font  = FONT_GENEVA;
+        uint8_t  face  = 0;
+        int16_t  size  = 12;
+        RGBColor color{0, 0, 0};
+        bool operator==(const Style& o) const {
+            return font == o.font && face == o.face && size == o.size &&
+                   color.r == o.color.r && color.g == o.color.g && color.b == o.color.b;
+        }
+    };
+    bool               styled = false;
+    std::vector<Style> charStyles;   // parallel to text when styled
+    Style              nullStyle{};
+    bool               hasNullStyle = false;
 };
 
 struct PPCAppleEventDesc {
@@ -703,6 +720,7 @@ private:
     void registerInterfaceLibHandlers();
     void registerStdCLibHandlers();
     void registerMathLibHandlers();
+    void registerFixMathHandlers();
     void registerMixedModeHandlers();
     void initDataExports();
     void initStdQDProcs();
@@ -774,7 +792,14 @@ private:
     void teSyncToRam(PPCTERec& te);
     void teCalText(PPCTERec& te);
     void teDraw(PPCTERec& te, const MacRect* clipOverride = nullptr);
-    int32_t tePointToOffset(const PPCTERec& te, MacPoint pt) const;
+    int32_t tePointToOffset(const PPCTERec& te, MacPoint pt);
+    int  teCharWidth(const PPCTERec& te, int32_t off);
+    void teLineMetrics(const PPCTERec& te, size_t li, int& height, int& ascent) const;
+    int  teLineTop(const PPCTERec& te, size_t li) const;
+    PPCTERec::Style teStyleAt(const PPCTERec& te, int32_t off) const;
+    void teDrawStyled(PPCTERec& te, const MacRect& rClip);
+    void drawPopupControl(const PPCControl& c);
+    void trackPopupControl(PPCControl& c, uint32_t ctlH);
     void teReplaceSelection(PPCTERec& te, const std::string& ins);
 
     // AppleEvent descriptor helpers

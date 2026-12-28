@@ -4068,5 +4068,476 @@ TEST_F(DesktopOS755Fixture, UserFolderOpenAndItemDragToTrash) {
     EXPECT_LT(rowOf("untitled folder"), 0);
 }
 
+TEST_F(DesktopOS755Fixture, FinderDragItemsIntoAndOutOfUserFolders) {
+    desktop.setHiResMode(true);
+    std::string clip = "Folder clipping text";
+    tb.onSetClipboard = [&](const std::string& s) { clip = s; };
+    tb.onGetClipboard = [&]() { return clip; };
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+    const int hdId = hd->id;
+    auto findWin = [&](DeskWinKind k, int folderId) -> const DeskWindow* {
+        for (const auto& w : desktop.windows()) {
+            if (w.kind == k && (folderId < 0 || w.volumeIndex == folderId)) return &w;
+        }
+        return nullptr;
+    };
+    auto hdWin = [&]() -> const DeskWindow* {
+        for (const auto& w : desktop.windows()) if (w.id == hdId) return &w;
+        return nullptr;
+    };
+    auto drag = [&](int x0, int y0, int x1, int y1) {
+        desktop.onMouseDown(x0, y0, false, false, false);
+        desktop.onMouseMove(x0 + 8, y0 + 8, true);
+        desktop.onMouseMove(x1, y1, true);
+        desktop.onMouseUp(x1, y1);
+    };
+    auto hdHas = [&](const std::string& name) {
+        for (const auto& r : desktop.finderListRows(*hdWin())) if (r.displayName == name) return true;
+        return false;
+    };
+
+    // Two user folders + a duplicate, then List View on Macintosh HD
+    desktop.onKeyDown('n', 0x2D, false, true);
+    desktop.onKeyDown('n', 0x2D, false, true);
+    for (char c : std::string("macp")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    desktop.onKeyDown('d', 0x02, false, true);
+    desktop.onMouseDown(124, 10, false, false, false);
+    desktop.onMouseDown(124, 21 + 2 * 16 + 8, false, false, false);
+    desktop.onMouseUp(124, 21 + 2 * 16 + 8);
+    ASSERT_TRUE(desktop.listView());
+    int fidA = desktop.userFolderIdByName("untitled folder");
+    int fidB = desktop.userFolderIdByName("untitled folder 2");
+    ASSERT_GT(fidA, 0);
+    ASSERT_GT(fidB, 0);
+    ASSERT_NE(fidA, fidB);
+
+    // Open folder A and drag its window to the lower right so both windows are reachable
+    desktop.openUserFolder("untitled folder");
+    const DeskWindow* fa = findWin(DeskWinKind::FinderFolder, fidA);
+    ASSERT_NE(fa, nullptr);
+    desktop.onMouseDown(fa->rect.left + 150, fa->rect.top - 10, false, false, false);
+    desktop.onMouseMove(fa->rect.left + 560, fa->rect.top + 210, true);
+    desktop.onMouseUp(fa->rect.left + 560, fa->rect.top + 210);
+    fa = findWin(DeskWinKind::FinderFolder, fidA);
+    ASSERT_NE(fa, nullptr);
+    ASSERT_GE(fa->rect.left, 545);
+    int aCx = (fa->rect.left + fa->rect.right) / 2, aCy = (fa->rect.top + fa->rect.bottom) / 2;
+
+    auto rowY = [&](const std::string& name) {
+        // Focus Macintosh HD and type-select the item so it is scrolled into view
+        const DeskWindow* hf = hdWin();
+        desktop.onMouseDown(hf->rect.left + 200, hf->rect.top - 10, false, false, false);
+        desktop.onMouseUp(hf->rect.left + 200, hf->rect.top - 10);
+        for (int i = 0; i < 62; ++i) desktop.tick();
+        for (char c : name) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+        const DeskWindow* h = hdWin();
+        auto rows = desktop.finderListRows(*h);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i].displayName == name) return h->rect.top + 38 + static_cast<int>(i) * 16 + 8 - h->scrollY;
+        }
+        return -1;
+    };
+
+    // 1. Drag "MacPaint copy" and folder B from Macintosh HD into folder A's window
+    int ry = rowY("MacPaint copy");
+    ASSERT_GT(ry, 0);
+    drag(hdWin()->rect.left + 60, ry, aCx, aCy);
+    EXPECT_FALSE(hdHas("MacPaint copy"));
+    ry = rowY("untitled folder 2");
+    ASSERT_GT(ry, 0);
+    ASSERT_LT(ry, hdWin()->rect.bottom - 16);
+    drag(hdWin()->rect.left + 60, ry, aCx, aCy);
+    EXPECT_FALSE(hdHas("untitled folder 2"));
+    auto namesA = desktop.userFolderItemNames(fidA);
+    ASSERT_EQ(namesA.size(), 2u);
+    EXPECT_EQ(namesA[0], "MacPaint copy");
+    EXPECT_EQ(namesA[1], "untitled folder 2");
+
+    // System items are refused
+    ry = rowY("Launcher");
+    ASSERT_GT(ry, 0);
+    drag(hdWin()->rect.left + 60, ry, aCx, aCy);
+    EXPECT_EQ(desktop.userFolderItemCount(fidA), 2);
+    EXPECT_TRUE(hdHas("Launcher"));
+    desktop.render();
+
+    // 2. Double-click nested folder B inside A (grid slot 1) -> opens folder B window (empty)
+    // (Window pointers are re-fetched after every click: bringing a window to front reorders the list.)
+    fa = findWin(DeskWinKind::FinderFolder, fidA);
+    int bx = fa->rect.left + 124 + 16, by = fa->rect.top + 30 + 16;
+    desktop.onMouseDown(bx, by, false, false, false);
+    desktop.onMouseUp(bx, by);
+    desktop.onMouseDown(bx, by, false, false, true);
+    desktop.onMouseUp(bx, by);
+    const DeskWindow* fb = findWin(DeskWinKind::FinderFolder, fidB);
+    ASSERT_NE(fb, nullptr);
+    EXPECT_EQ(fb->title, "untitled folder 2");
+    EXPECT_EQ(desktop.userFolderItemCount(fidB), 0);
+    desktop.render();
+
+    // 3. Drag "MacPaint copy" from A's window into B's window, then from B back out onto Macintosh HD
+    fa = findWin(DeskWinKind::FinderFolder, fidA);
+    fb = findWin(DeskWinKind::FinderFolder, fidB);
+    drag(fa->rect.left + 48, fa->rect.top + 46, (fb->rect.left + std::min<int>(fb->rect.right, fa->rect.left)) / 2,
+         (fb->rect.top + fb->rect.bottom) / 2);
+    EXPECT_EQ(desktop.userFolderItemCount(fidA), 1);
+    ASSERT_EQ(desktop.userFolderItemCount(fidB), 1);
+    EXPECT_EQ(desktop.userFolderItemNames(fidB)[0], "MacPaint copy");
+    fb = findWin(DeskWinKind::FinderFolder, fidB);
+    drag(fb->rect.left + 48, fb->rect.top + 46, hdWin()->rect.left + 40, hdWin()->rect.top + 60);
+    EXPECT_EQ(desktop.userFolderItemCount(fidB), 0);
+    EXPECT_TRUE(hdHas("MacPaint copy"));
+
+    // A folder can never be moved into itself or its own sub-folder
+    EXPECT_FALSE(desktop.moveFolderItemOut(fidA, 0, fidB));
+
+    // 4. Inline rename inside a folder window (Return / type / Return)
+    fa = findWin(DeskWinKind::FinderFolder, fidA);
+    int ix0 = fa->rect.left + 48, iy0 = fa->rect.top + 46;
+    desktop.onMouseDown(ix0, iy0, false, false, false);
+    desktop.onMouseUp(ix0, iy0);
+    desktop.onKeyDown('\r', 0x24, false, false);
+    ASSERT_TRUE(desktop.isRenaming());
+    for (int i = 0; i < 20; ++i) desktop.onKeyDown(8, 0x33, false, false);
+    for (char c : std::string("Archive")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    desktop.render();
+    desktop.onKeyDown('\r', 0x24, false, false);
+    EXPECT_EQ(desktop.userFolderItemNames(fidA)[0], "Archive");
+    EXPECT_EQ(findWin(DeskWinKind::FinderFolder, fidB)->title, "Archive");
+
+    // 5. Desktop Text Clipping dropped into folder A's window is filed inside it
+    desktop.onMouseDown(86, 10, false, false, false);
+    desktop.onMouseUp(86, 10);
+    int clipItemY = 21 + 6 * 16 + 3 * 9 + 8;
+    desktop.onMouseDown(96, clipItemY, false, false, false);
+    desktop.onMouseUp(96, clipItemY);
+    ASSERT_EQ(desktop.desktopClippings().size(), 1u);
+    int cx = -1, cy = -1;
+    for (const auto& ic : desktop.desktopIcons()) if (ic.iconKind == 3) { cx = ic.x; cy = ic.y; }
+    ASSERT_GE(cx, 0);
+    fa = findWin(DeskWinKind::FinderFolder, fidA);
+    drag(cx + 16, cy + 16, fa->rect.left + 250, fa->rect.top + 150);
+    EXPECT_TRUE(desktop.desktopClippings().empty());
+    ASSERT_EQ(desktop.userFolderItemCount(fidA), 2);
+    EXPECT_EQ(desktop.userFolderItemNames(fidA)[1], "Text Clipping");
+
+    // 6. Drag the nested folder from A to the Trash
+    int tx = desktop.desktopIcons()[1].x, ty = desktop.desktopIcons()[1].y;
+    int trashBefore = desktop.trashItemCount();
+    fa = findWin(DeskWinKind::FinderFolder, fidA);
+    drag(fa->rect.left + 48, fa->rect.top + 46, tx + 16, ty + 16);
+    EXPECT_EQ(desktop.trashItemCount(), trashBefore + 1);
+    ASSERT_EQ(desktop.userFolderItemCount(fidA), 1);
+    EXPECT_EQ(desktop.userFolderItemNames(fidA)[0], "Text Clipping");
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, ScriptEditorAppleScriptExecutionBeepSayTellFinderAndResult) {
+    desktop.setHiResMode(true);
+
+    // 1. Open Script Editor via Apple Menu item 29 (24 regular items + 5 separators above index 29)
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    int seY = 21 + 24 * 16 + 5 * 9 + 8;
+    desktop.onMouseDown(40, seY, false, false, false);
+    desktop.onMouseUp(40, seY);
+    const DeskWindow* se = desktop.activeWindow();
+    ASSERT_NE(se, nullptr);
+    ASSERT_EQ(se->kind, DeskWinKind::ScriptEditor);
+    EXPECT_EQ(desktop.scriptPresetIndex(), 0);
+    EXPECT_GE(MacDesktop::scriptPresetCount(), 5);
+    desktop.render();
+    int sl = se->rect.left, st = se->rect.top;
+
+    // 2. [Run] the "Hello Mac" sample -> display dialog + quoted string result
+    desktop.onMouseDown(sl + 135, st + 14, false, false, false);
+    desktop.onMouseUp(sl + 135, st + 14);
+    EXPECT_EQ(desktop.scriptResult(), "\"Hello from Mac OS 7.5.5!\"");
+    EXPECT_EQ(desktop.lastScriptDialog(), "Hello from Mac OS 7.5.5");
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::ScriptDialog);
+    desktop.render();
+    desktop.onKeyDown('\r', 0x24, false, false); // OK
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::ScriptEditor);
+
+    // 3. beep / say using / tell application "Finder" (open window, make new folder, count items)
+    int itemsBefore = static_cast<int>(desktop.sortedFinderIndicesForWindow(desktop.windows()[0]).size());
+    (void)itemsBefore;
+    desktop.setScriptSource(
+        "-- Finder automation\n"
+        "beep 2\n"
+        "say \"Welcome to System Seven\" using \"Zarvox\"\n"
+        "tell application \"Finder\"\n"
+        "  open window \"Macintosh HD\"\n"
+        "  make new folder\n"
+        "  set n to count items\n"
+        "end tell\n"
+        "return \"Disk has \" & n & \" items\"\n");
+    ASSERT_TRUE(desktop.runScript()) << desktop.scriptError();
+    EXPECT_EQ(desktop.scriptBeepCount(), 2);
+    EXPECT_EQ(desktop.lastScriptSpeech(), "Welcome to System Seven");
+    EXPECT_GT(desktop.userFolderIdByName("untitled folder"), 0);
+    std::string n = desktop.scriptVariable("n");
+    ASSERT_FALSE(n.empty());
+    EXPECT_EQ(desktop.scriptResult(), "\"Disk has " + n + " items\"");
+    bool logged = false;
+    for (const auto& l : desktop.scriptLog()) if (l.find("make new folder") != std::string::npos) logged = true;
+    EXPECT_TRUE(logged);
+
+    // 4. [Sample] cycles presets -> "Countdown" -> Cmd+R runs it
+    desktop.openScriptEditor();
+    se = desktop.activeWindow();
+    ASSERT_EQ(se->kind, DeskWinKind::ScriptEditor);
+    desktop.onMouseDown(se->rect.left + 350, se->rect.top + 14, false, false, false);
+    desktop.onMouseUp(se->rect.left + 350, se->rect.top + 14);
+    EXPECT_EQ(desktop.scriptPresetIndex(), 1);
+    desktop.onKeyDown('r', 0x0F, false, true);
+    EXPECT_EQ(desktop.scriptResult(), "6");
+    EXPECT_EQ(desktop.scriptBeepCount(), 5);
+    EXPECT_EQ(desktop.lastScriptSpeech(), "Countdown complete");
+
+    // 5. tell application "MacWeb" to open location
+    desktop.loadScriptPreset(3);
+    ASSERT_TRUE(desktop.runScript()) << desktop.scriptError();
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::WebBrowser);
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:jstest");
+
+    // 6. Typing a script into the editor, then Cmd+R
+    desktop.openScriptEditor();
+    desktop.setScriptSource("");
+    for (char c : std::string("return 2 + 3 * 4")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    EXPECT_EQ(desktop.scriptSource(), "return 2 + 3 * 4");
+    desktop.onKeyDown('r', 0x0F, false, true);
+    EXPECT_EQ(desktop.scriptResult(), "14");
+    desktop.render();
+
+    // Launcher -> Utilities -> "Script Editor" tile (col=1, row=2) focuses the editor
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    int lnchY = 21 + 20 * 16 + 5 * 9 + 8;
+    desktop.onMouseDown(40, lnchY, false, false, false);
+    desktop.onMouseUp(40, lnchY);
+    const DeskWindow* lw = desktop.activeWindow();
+    ASSERT_NE(lw, nullptr);
+    ASSERT_EQ(lw->kind, DeskWinKind::Launcher);
+    int catW = (lw->rect.width() - 20) / 4;
+    desktop.onMouseDown(lw->rect.left + 8 + 3 * (catW + 1) + 20, lw->rect.top + 16, false, false, false);
+    desktop.onMouseUp(lw->rect.left + 8 + 3 * (catW + 1) + 20, lw->rect.top + 16);
+    desktop.onMouseDown(lw->rect.left + 16 + 114 + 50, lw->rect.top + 44 + 2 * 86 + 40, false, false, false);
+    desktop.onMouseUp(lw->rect.left + 16 + 114 + 50, lw->rect.top + 44 + 2 * 86 + 40);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::ScriptEditor);
+}
+
+TEST_F(DesktopOS755Fixture, ScriptEditorSyntaxCheckErrorsVariablesAndLoops) {
+    desktop.setHiResMode(true);
+    desktop.openScriptEditor();
+    const DeskWindow* se = desktop.activeWindow();
+    ASSERT_NE(se, nullptr);
+    ASSERT_EQ(se->kind, DeskWinKind::ScriptEditor);
+
+    // 1. Syntax errors (Check Syntax button + API)
+    desktop.setScriptSource("repeat 3 times\n  beep\n");
+    desktop.onMouseDown(se->rect.left + 50, se->rect.top + 14, false, false, false); // [Check Syntax]
+    desktop.onMouseUp(se->rect.left + 50, se->rect.top + 14);
+    EXPECT_NE(desktop.scriptError().find("Expected \"end repeat\" but found end of script"), std::string::npos);
+    desktop.render();
+
+    desktop.setScriptSource("set x to");
+    EXPECT_FALSE(desktop.checkScriptSyntax());
+    EXPECT_NE(desktop.scriptError().find("Expected expression"), std::string::npos);
+    EXPECT_EQ(desktop.scriptErrorLine(), 1);
+
+    desktop.setScriptSource("beep\ntell application \"ImaginaryApp\"\nend tell");
+    EXPECT_FALSE(desktop.checkScriptSyntax());
+    EXPECT_NE(desktop.scriptError().find("Can't find application"), std::string::npos);
+    EXPECT_EQ(desktop.scriptErrorLine(), 2);
+
+    desktop.setScriptSource("display dialog \"unterminated");
+    EXPECT_FALSE(desktop.checkScriptSyntax());
+
+    desktop.setScriptSource("set count to 3"); // Reserved word as a variable name
+    EXPECT_TRUE(desktop.checkScriptSyntax());   // "count" alone is allowed outside Finder
+    desktop.setScriptSource("set tell to 3");
+    EXPECT_FALSE(desktop.checkScriptSyntax());
+
+    // 2. Runtime errors carry line numbers
+    desktop.setScriptSource("set a to 5\nreturn a / 0");
+    EXPECT_FALSE(desktop.runScript());
+    EXPECT_NE(desktop.scriptError().find("by zero"), std::string::npos);
+    EXPECT_NE(desktop.scriptError().find("line 2"), std::string::npos);
+    desktop.setScriptSource("return missingVar + 1");
+    EXPECT_FALSE(desktop.runScript());
+    EXPECT_NE(desktop.scriptError().find("missingvar is not defined"), std::string::npos);
+    desktop.setScriptSource("return \"abc\" * 2");
+    EXPECT_FALSE(desktop.runScript());
+    EXPECT_NE(desktop.scriptError().find("into type number"), std::string::npos);
+
+    // 3. Variables, string concatenation, boolean logic, if/else, both repeat forms
+    desktop.setScriptSource(
+        "set total to 0\n"
+        "repeat 10 times\n"
+        "  set total to total + 2\n"
+        "end repeat\n"
+        "set label to \"Mac\" & \"OS\"\n"
+        "if total is 20 and label = \"MacOS\" then\n"
+        "  set ok to true\n"
+        "else\n"
+        "  set ok to false\n"
+        "end if\n"
+        "repeat with i from 1 to 4\n"
+        "  set total to total + i\n"
+        "end repeat\n"
+        "return total\n");
+    ASSERT_TRUE(desktop.runScript()) << desktop.scriptError();
+    EXPECT_EQ(desktop.scriptResult(), "30");
+    EXPECT_EQ(desktop.scriptVariable("ok"), "true");
+    EXPECT_EQ(desktop.scriptVariable("label"), "\"MacOS\"");
+    EXPECT_EQ(desktop.scriptVariable("i"), "4");
+
+    desktop.setScriptSource("if 3 > 2 then return \"yes\"\nreturn \"no\"");
+    ASSERT_TRUE(desktop.runScript());
+    EXPECT_EQ(desktop.scriptResult(), "\"yes\"");
+    desktop.setScriptSource("return 17 mod 5 + 17 div 5 - -1");
+    ASSERT_TRUE(desktop.runScript());
+    EXPECT_EQ(desktop.scriptResult(), "6");
+    desktop.setScriptSource("set x to 7\nif not (x < 5) then\n  return x * 1.5\nend if");
+    ASSERT_TRUE(desktop.runScript());
+    EXPECT_EQ(desktop.scriptResult(), "10.5");
+
+    // 4. Endless-loop protection
+    desktop.setScriptSource("repeat 200 times\n  repeat 200 times\n    set x to 1\n  end repeat\nend repeat");
+    EXPECT_FALSE(desktop.runScript());
+    EXPECT_NE(desktop.scriptError().find("too many steps"), std::string::npos);
+
+    // 5. Editing keys: Return auto-indents, arrows move the caret, Backspace deletes
+    desktop.setScriptSource("");
+    for (char c : std::string("if true then")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    desktop.onKeyDown('\r', 0x24, false, false);
+    desktop.onKeyDown(9, 0x30, false, false); // Tab -> 2 spaces
+    for (char c : std::string("beep")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    desktop.onKeyDown('\r', 0x24, false, false);
+    for (int i = 0; i < 2; ++i) desktop.onKeyDown(8, 0x33, false, false);
+    for (char c : std::string("end if")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    EXPECT_EQ(desktop.scriptSource(), "if true then\n  beep\nend if");
+    EXPECT_TRUE(desktop.checkScriptSyntax());
+    int beeps = desktop.scriptBeepCount();
+    ASSERT_TRUE(desktop.runScript());
+    EXPECT_EQ(desktop.scriptBeepCount(), beeps + 1);
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, GeneralControlsMenuBlinkingCaretRateAndStartupLauncherPersistence) {
+    desktop.setHiResMode(true);
+    EXPECT_EQ(desktop.menuBlinkCount(), 1);
+    EXPECT_EQ(desktop.caretBlinkRate(), 1);
+    EXPECT_FALSE(desktop.showLauncherAtStartup());
+
+    // Open Control Panels (General tab)
+    desktop.onMouseDown(16, 10, false, false, false);
+    int cpY = 21 + 7 * 16 + 2 * 9 + 8;
+    desktop.onMouseDown(24, cpY, false, false, false);
+    desktop.onMouseUp(24, cpY);
+    const DeskWindow* cp = desktop.activeWindow();
+    ASSERT_NE(cp, nullptr);
+    ASSERT_EQ(cp->kind, DeskWinKind::ControlPanel);
+    ASSERT_EQ(desktop.controlPanelTab(), 0);
+    ASSERT_GE(cp->rect.height(), 320);
+    auto click = [&](int lx, int ly) {
+        desktop.onMouseDown(cp->rect.left + lx, cp->rect.top + ly, false, false, false);
+        desktop.onMouseUp(cp->rect.left + lx, cp->rect.top + ly);
+    };
+    desktop.render();
+
+    // 1. Menu Blinking: Off / 1 / 2 / 3
+    click(96 + 3 * 26 + 12, 282);
+    EXPECT_EQ(desktop.menuBlinkCount(), 3);
+    click(96 + 12, 282);
+    EXPECT_EQ(desktop.menuBlinkCount(), 0);
+    click(96 + 2 * 26 + 12, 282);
+    EXPECT_EQ(desktop.menuBlinkCount(), 2);
+
+    // Choosing a menu item now blinks it (2 blinks = 16 ticks), then stops
+    desktop.onMouseDown(124, 10, false, false, false);
+    desktop.onMouseDown(124, 21 + 2 * 16 + 8, false, false, false);
+    desktop.onMouseUp(124, 21 + 2 * 16 + 8);
+    EXPECT_TRUE(desktop.listView());
+    EXPECT_TRUE(desktop.isMenuBlinking());
+    desktop.render();
+    for (int i = 0; i < 16; ++i) desktop.tick();
+    EXPECT_FALSE(desktop.isMenuBlinking());
+    desktop.setMenuBlinkCount(0);
+    desktop.onMouseDown(124, 10, false, false, false);
+    desktop.onMouseDown(124, 21 + 1 * 16 + 8, false, false, false);
+    desktop.onMouseUp(124, 21 + 1 * 16 + 8);
+    EXPECT_FALSE(desktop.isMenuBlinking());
+
+    // 2. Insertion Point blink rate: Slow (32 ticks) / Medium (20) / Fast (10)
+    cp = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::ControlPanel) cp = &w;
+    ASSERT_NE(cp, nullptr);
+    desktop.onMouseDown(cp->rect.left + 100, cp->rect.top - 10, false, false, false); // Focus Control Panels
+    desktop.onMouseUp(cp->rect.left + 100, cp->rect.top - 10);
+    click(306 + 2 * 44 + 20, 282);
+    EXPECT_EQ(desktop.caretBlinkRate(), 2);
+    EXPECT_EQ(desktop.caretBlinkPeriodTicks(), 10);
+    click(306 + 20, 282);
+    EXPECT_EQ(desktop.caretBlinkRate(), 0);
+    EXPECT_EQ(desktop.caretBlinkPeriodTicks(), 32);
+    int flips = 0;
+    bool prev = desktop.caretVisible();
+    for (int i = 0; i < 70; ++i) {
+        desktop.tick();
+        if (desktop.caretVisible() != prev) { ++flips; prev = desktop.caretVisible(); }
+    }
+    EXPECT_GE(flips, 2);
+    EXPECT_LE(flips, 3);
+
+    // 3. Show Launcher at system startup -> Launcher opens after restart (reset)
+    click(40, 305);
+    EXPECT_TRUE(desktop.showLauncherAtStartup());
+    desktop.render();
+    desktop.reset(true);
+    bool launcherOpen = false;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::Launcher) launcherOpen = true;
+    EXPECT_TRUE(launcherOpen);
+    EXPECT_EQ(desktop.caretBlinkRate(), 0); // Settings survive restart
+    desktop.setShowLauncherAtStartup(false);
+    desktop.reset(true);
+    launcherOpen = false;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::Launcher) launcherOpen = true;
+    EXPECT_FALSE(launcherOpen);
+
+    // 4. classicmac.ini [general] round-trip
+    EmulatorConfig cfg;
+    EXPECT_EQ(cfg.menu_blink, 1);
+    EXPECT_EQ(cfg.caret_blink, 1);
+    cfg.menu_blink = 2;
+    cfg.caret_blink = 2;
+    cfg.show_launcher_at_startup = true;
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[general]"), std::string::npos);
+    EXPECT_NE(ini.find("menu_blink = 2"), std::string::npos);
+    EXPECT_NE(ini.find("caret_blink = fast"), std::string::npos);
+    EXPECT_NE(ini.find("show_launcher_at_startup = true"), std::string::npos);
+    EmulatorConfig loaded;
+    ASSERT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.menu_blink, 2);
+    EXPECT_EQ(loaded.caret_blink, 2);
+    EXPECT_TRUE(loaded.show_launcher_at_startup);
+    EmulatorConfig odd;
+    ASSERT_TRUE(odd.parseString("[general]\nmenu_blink = 9\ncaret_blink = slow\n"));
+    EXPECT_EQ(odd.menu_blink, 3);
+    EXPECT_EQ(odd.caret_blink, 0);
+    desktop.setMenuBlinkCount(loaded.menu_blink);
+    desktop.setCaretBlinkRate(loaded.caret_blink);
+    EXPECT_EQ(desktop.menuBlinkCount(), 2);
+    EXPECT_EQ(desktop.caretBlinkRate(), 2);
+}
+
 } // namespace
 } // namespace mac

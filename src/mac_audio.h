@@ -54,6 +54,33 @@ public:
                         const uint8_t* inState = nullptr, uint8_t* outState = nullptr,
                         uint32_t numChannels = 1, uint32_t whichChannel = 1);
 
+    // Clean-room Apple IMA4 (QuickTime 4:1 IMA ADPCM): 34-byte packets per channel = 2-byte big-endian header
+    // (top 9 bits predictor, low 7 bits step index) + 32 bytes of nibbles (low nibble first) = 64 samples.
+    // Stereo streams interleave one packet per channel. Writes packetCount * 64 interleaved 16-bit frames.
+    static constexpr size_t IMA4_PACKET_BYTES = 34;
+    static constexpr size_t IMA4_SAMPLES_PER_PACKET = 64;
+    static size_t decodeIMA4(const uint8_t* in, size_t inBytes, size_t packetCount, uint32_t numChannels,
+                             std::vector<int16_t>& outInterleaved);
+
+    // Sound Manager 3.x SoundConverter engine (raw/twos/MAC3/MAC6/ima4 -> raw/twos PCM, channel & rate mapping)
+    struct SoundFormat {
+        uint32_t format = 0x72617720u; // 'raw '
+        uint16_t numChannels = 1;
+        uint16_t sampleSize = 8;
+        uint32_t sampleRate = 0x56EE8BA3u; // 22254.5454 Hz (UnsignedFixed)
+    };
+    struct SoundConverterState {
+        SoundFormat in, out;
+        bool begun = false;
+        std::vector<uint8_t> maceState; // per-channel 128-byte MACE StateBlocks
+        double ratePhase = 0.0;
+    };
+    static bool soundConverterSupports(const SoundFormat& in, const SoundFormat& out);
+    // Input "frames" are packets for compressed formats (MAC3: 6 samples / 2 bytes, MAC6: 6 / 1, ima4: 64 / 34).
+    static void soundFormatPacketInfo(const SoundFormat& f, size_t& samplesPerFrame, size_t& bytesPerFrame);
+    static bool soundConvertBuffer(SoundConverterState& st, const uint8_t* in, size_t inFrames,
+                                   std::vector<uint8_t>& out, size_t& outFrames);
+
     // Classic Mac Sound Manager Continuous Streaming PCM (SndPlayDoubleBuffer / MDRV MIDI synth)
     // Supports 8-bit unsigned & 16-bit big-endian signed mono/stereo PCM, linearly resampled to 44.1 kHz
     // with exact fractional phase continuity across chunk boundaries (zero clicks/pops).

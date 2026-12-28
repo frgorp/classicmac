@@ -119,6 +119,8 @@ void Toolbox::reset() {
     teStyleScrap_.clear();
     popupCtls_.clear();
     popupCtlTrack_ = {};
+    soundConverters_.clear();
+    paletteUpdates_.clear();
     sfHookDialog_ = 0;
     teStyleScrapText_.clear();
     teUnstyledFeatures_ = 0;
@@ -368,6 +370,8 @@ void Toolbox::stopApplication() {
     teStyleScrap_.clear();
     popupCtls_.clear();
     popupCtlTrack_ = {};
+    soundConverters_.clear();
+    paletteUpdates_.clear();
     sfHookDialog_ = 0;
     teStyleScrapText_.clear();
     teUnstyledFeatures_ = 0;
@@ -13018,6 +13022,8 @@ bool Toolbox::handleAliasDispatch() {
         std::string leaf;
         std::string fullPath;
         std::string volName;
+        uint32_t fileType = 0; // v3: Finder type/creator for renamed-target fallback
+        uint32_t creator = 0;
     };
 
     auto readFSSpec = [&](uint32_t sp, int16_t& vRef, int32_t& parID, std::string& name) {
@@ -13073,7 +13079,7 @@ bool Toolbox::handleAliasDispatch() {
         put32(a.userType);
         put16(0); // aliasSize patched below
         put32(kAliasMagic);
-        put16(2); // AliasRecord version 2
+        put16(3); // AliasRecord version 3 (adds Finder type/creator)
         put16(static_cast<uint16_t>(a.vRefNum));
         put32(static_cast<uint32_t>(a.nodeId));
         put32(static_cast<uint32_t>(a.parID));
@@ -13081,6 +13087,8 @@ bool Toolbox::handleAliasDispatch() {
         putStr(a.leaf);
         putStr(a.fullPath);
         putStr(a.volName);
+        put32(a.fileType);
+        put32(a.creator);
         uint16_t total = static_cast<uint16_t>(std::min<size_t>(buf.size(), 65535));
         buf[4] = static_cast<uint8_t>((total >> 8) & 0xFFu);
         buf[5] = static_cast<uint8_t>(total & 0xFFu);
@@ -13130,7 +13138,9 @@ bool Toolbox::handleAliasDispatch() {
         out.nodeId = static_cast<int32_t>(nodeRaw);
         out.parID = static_cast<int32_t>(parRaw);
         out.isDir = (isDirRaw != 0);
-        return getStr(off, out.leaf) && getStr(off, out.fullPath) && getStr(off, out.volName);
+        if (!(getStr(off, out.leaf) && getStr(off, out.fullPath) && getStr(off, out.volName))) return false;
+        if (ver >= 3) { get32(off, out.fileType); get32(off, out.creator); }
+        return true;
     };
     auto writeAliasHandle = [&](uint32_t h, const ParsedAlias& a) -> bool {
         auto bytes = serializeAlias(a);
@@ -13149,8 +13159,183 @@ bool Toolbox::handleAliasDispatch() {
         return h;
     };
 
+    // Every node on the volume (bounded), for moved/renamed-target searches
+    auto allNodes = [&]() {
+        std::vector<const MacVFS::VfsNode*> out;
+        std::vector<int32_t> stack{MacVFS::ROOT_DIR_ID};
+        while (!stack.empty() && out.size() < 8192) {
+            int32_t id = stack.back();
+            stack.pop_back();
+            for (const auto* c : vfs_.listChildren(id)) {
+                if (!c) continue;
+                out.push_back(c);
+                if (c->isDir) stack.push_back(c->id);
+            }
+        }
+        return out;
+    };
+    // Alias resolution: parent+name, full path, node ID (moved/renamed), same name elsewhere (moved), then a
+    // unique Finder type/creator match in the original folder (renamed in place)
+    auto resolveAliasRec = [&](const ParsedAlias& rec, std::vector<const MacVFS::VfsNode*>* extra) -> const MacVFS::VfsNode* {
+        const MacVFS::VfsNode* node = nullptr;
+        if (rec.parID > 0 && !rec.leaf.empty()) node = vfs_.resolveNode(rec.vRefNum, rec.parID, rec.leaf);
+        if (!node && !rec.fullPath.empty()) node = vfs_.resolveNode(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, rec.fullPath);
+        if (!node && rec.nodeId > 0) {
+            const auto* n = vfs_.findNodeById(rec.nodeId);
+            if (n && n->isDir == rec.isDir) node = n;
+        }
+        if ((!node || extra) && !rec.leaf.empty()) {
+            for (const auto* n : allNodes()) {
+                if (n->name != rec.leaf || n->isDir != rec.isDir || n == node) continue;
+                if (!node) node = n;
+                else if (extra) extra->push_back(n);
+            }
+        }
+        if (!node && (rec.fileType || rec.creator) && rec.parID > 0 && !rec.isDir) {
+            const MacVFS::VfsNode* only = nullptr;
+            int count = 0;
+            for (const auto* n : vfs_.listChildren(rec.parID)) {
+                if (n && !n->isDir && n->fileType == rec.fileType && n->creator == rec.creator) { only = n; ++count; }
+            }
+            if (count == 1) node = only;
+        }
+        return node;
+    };
+    auto aliasFromBytes = [&](const std::vector<uint8_t>& bytes, ParsedAlias& out) -> bool {
+        uint32_t th = mem_.newHandle(static_cast<uint32_t>(bytes.size()));
+        if (!th) return false;
+        if (uint32_t tp = mem_.derefHandle(th)) mem_.writeBytes(tp, bytes.data(), static_cast<uint32_t>(bytes.size()));
+        bool ok = parseAliasHandle(th, out);
+        mem_.disposeHandle(th);
+        return ok;
+    };
+    // Finder alias file: kIsAlias (0x8000) + 'alis' 0 in its resource fork
+    auto aliasFileRecord = [&](const MacVFS::VfsNode* n, ParsedAlias& out) -> bool {
+        if (!n || n->isDir || !(n->finderFlags & 0x8000u) || n->resFork.empty()) return false;
+        ResourceFork rf;
+        if (!rf.parse(n->resFork)) return false;
+        const ResourceEntry* e = rf.find(fourCC("alis"), 0);
+        return e && aliasFromBytes(e->data, out);
+    };
+    auto updateRecFromNode = [&](ParsedAlias& rec, const MacVFS::VfsNode* node) -> bool {
+        std::string curPath = buildFullPath(node->id);
+        bool changed = (rec.parID != node->parentId) || (rec.leaf != node->name) || (rec.fullPath != curPath) ||
+                       (rec.isDir != node->isDir) || (rec.nodeId != 0 && rec.nodeId != node->id);
+        if (changed) {
+            rec.parID = node->parentId;
+            rec.leaf = node->name;
+            rec.fullPath = curPath;
+            rec.isDir = node->isDir;
+            if (rec.nodeId != 0) rec.nodeId = node->id;
+            rec.volName = vfs_.volumeName();
+            rec.fileType = node->fileType;
+            rec.creator = node->creator;
+        }
+        return changed;
+    };
+
     uint8_t lowSel = static_cast<uint8_t>(sel & 0xFFu);
     switch (lowSel) {
+        case 0x05: { // MatchAlias(fromFile, rulesMask, alias, VAR aliasCount, aliasList, VAR needsUpdate, aliasFilter, yourDataPtr) (32B)
+            cpu_.pop32(); // yourDataPtr
+            cpu_.pop32(); // aliasFilter
+            uint32_t needsUpdP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t listP     = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t countP    = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t aliasH    = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t rules     = cpu_.pop32();
+            cpu_.pop32(); // fromFile
+            int16_t maxCount = countP ? static_cast<int16_t>(mem_.read16(countP)) : 0;
+            if (needsUpdP) mem_.write8(needsUpdP, 0);
+            ParsedAlias rec;
+            if (!parseAliasHandle(aliasH, rec)) {
+                if (countP) mem_.write16(countP, 0);
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::paramErr));
+                return true;
+            }
+            std::vector<const MacVFS::VfsNode*> extra;
+            bool searchMore = (rules & 0x00000200u) != 0; // kARMSearchMore
+            const auto* node = resolveAliasRec(rec, searchMore ? &extra : nullptr);
+            std::vector<const MacVFS::VfsNode*> found;
+            if (node) found.push_back(node);
+            for (const auto* n : extra) found.push_back(n);
+            int16_t n = static_cast<int16_t>(std::min<size_t>(found.size(), static_cast<size_t>(std::max<int16_t>(0, maxCount))));
+            for (int16_t i = 0; i < n; ++i) {
+                writeFSSpec(listP + 70u * static_cast<uint32_t>(i), MacVFS::DEFAULT_VREFNUM, found[static_cast<size_t>(i)]->parentId,
+                            found[static_cast<size_t>(i)]->name);
+            }
+            if (countP) mem_.write16(countP, static_cast<uint16_t>(n));
+            if (node && needsUpdP) {
+                ParsedAlias probe = rec;
+                mem_.write8(needsUpdP, updateRecFromNode(probe, node) ? 1 : 0);
+            }
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(found.empty() ? MacVFS::fnfErr : MacVFS::noErr));
+            return true;
+        }
+        case 0x29:   // ResolveAliasFileWithMountFlags(VAR theSpec, resolveAliasChains, VAR targetIsFolder, VAR wasAliased, mountFlags) (18B)
+        case 0x0C: { // ResolveAliasFile(VAR theSpec, resolveAliasChains, VAR targetIsFolder, VAR wasAliased) (14B)
+            if (lowSel == 0x29) cpu_.pop32(); // mountFlags
+            uint32_t wasAliasedP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t isFolderP   = cpu_.pop32() & 0x00FFFFFFu;
+            bool chains          = (cpu_.pop16() & 0xFF00u) != 0;
+            uint32_t specP       = cpu_.pop32() & 0x00FFFFFFu;
+            if (wasAliasedP) mem_.write8(wasAliasedP, 0);
+            int16_t vRef = 0; int32_t parID = 0; std::string name;
+            readFSSpec(specP, vRef, parID, name);
+            int16_t rerr = MacVFS::noErr;
+            const auto* node = vfs_.resolveNode(vRef, parID, name, &rerr);
+            if (!node) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(rerr != MacVFS::noErr ? rerr : MacVFS::fnfErr));
+                return true;
+            }
+            bool aliased = false;
+            for (int hop = 0; hop < 8; ++hop) {
+                ParsedAlias rec;
+                if (!aliasFileRecord(node, rec)) break;
+                const auto* target = resolveAliasRec(rec, nullptr);
+                if (!target) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::fnfErr)); return true; }
+                node = target;
+                aliased = true;
+                if (!chains) break;
+            }
+            writeFSSpec(specP, MacVFS::DEFAULT_VREFNUM, node->parentId, node->name);
+            if (wasAliasedP) mem_.write8(wasAliasedP, aliased ? 1 : 0);
+            if (isFolderP) mem_.write8(isFolderP, node->isDir ? 1 : 0);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::noErr));
+            return true;
+        }
+        case 0x2A: { // IsAliasFile(fileFSSpec, VAR aliasFileFlag, VAR folderFlag) (12B)
+            uint32_t folderP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t aliasP  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t specP   = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t vRef = 0; int32_t parID = 0; std::string name;
+            readFSSpec(specP, vRef, parID, name);
+            int16_t rerr = MacVFS::noErr;
+            const auto* node = vfs_.resolveNode(vRef, parID, name, &rerr);
+            if (aliasP) mem_.write8(aliasP, (node && !node->isDir && (node->finderFlags & 0x8000u)) ? 1 : 0);
+            if (folderP) mem_.write8(folderP, (node && node->isDir) ? 1 : 0);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(node ? MacVFS::noErr : (rerr != MacVFS::noErr ? rerr : MacVFS::fnfErr)));
+            return true;
+        }
+        case 0x0F: { // FollowFinderAlias(fromFile, alias, logon, VAR target, VAR wasChanged) (18B)
+            uint32_t wasChangedPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t targetPtr     = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop16(); // logon
+            uint32_t aliasH        = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32(); // fromFile
+            if (wasChangedPtr) mem_.write8(wasChangedPtr, 0);
+            ParsedAlias rec;
+            if (!parseAliasHandle(aliasH, rec)) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::paramErr)); return true; }
+            const auto* node = resolveAliasRec(rec, nullptr);
+            if (!node) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::fnfErr)); return true; }
+            writeFSSpec(targetPtr, MacVFS::DEFAULT_VREFNUM, node->parentId, node->name);
+            if (updateRecFromNode(rec, node)) {
+                writeAliasHandle(aliasH, rec);
+                if (wasChangedPtr) mem_.write8(wasChangedPtr, 1);
+            }
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::noErr));
+            return true;
+        }
         case 0x02: { // NewAlias(fromFile:4, target:4, VAR alias:4) -> OSErr(2)
             uint32_t aliasOutPtr = cpu_.pop32() & 0x00FFFFFFu;
             uint32_t targetPtr   = cpu_.pop32() & 0x00FFFFFFu;
@@ -13172,6 +13357,8 @@ bool Toolbox::handleAliasDispatch() {
             rec.leaf = node->name;
             rec.fullPath = buildFullPath(node->id);
             rec.volName = vfs_.volumeName();
+            rec.fileType = node->fileType;
+            rec.creator = node->creator;
             uint32_t h = createAliasHandle(rec);
             if (aliasOutPtr) mem_.write32(aliasOutPtr, h);
             mem_.write16(cpu_.a[7], static_cast<uint16_t>(h ? MacVFS::noErr : -108));
@@ -13197,6 +13384,8 @@ bool Toolbox::handleAliasDispatch() {
             rec.leaf = node->name;
             rec.fullPath = buildFullPath(node->id);
             rec.volName = vfs_.volumeName();
+            rec.fileType = node->fileType;
+            rec.creator = node->creator;
             uint32_t h = createAliasHandle(rec);
             if (aliasOutPtr) mem_.write32(aliasOutPtr, h);
             mem_.write16(cpu_.a[7], static_cast<uint16_t>(h ? MacVFS::noErr : -108));
@@ -13239,7 +13428,9 @@ bool Toolbox::handleAliasDispatch() {
             mem_.write16(cpu_.a[7], static_cast<uint16_t>(h ? MacVFS::noErr : -108));
             return true;
         }
+        case 0x2B:   // ResolveAliasWithMountFlags(fromFile, alias, VAR target, VAR wasChanged, mountFlags) (20B)
         case 0x03: { // ResolveAlias(fromFile:4, alias:4, VAR target:4, VAR wasChanged:4) -> OSErr(2)
+            if (lowSel == 0x2B) cpu_.pop32(); // mountFlags (kARMNoUI / kARMSearch ...)
             uint32_t wasChangedPtr = cpu_.pop32() & 0x00FFFFFFu;
             uint32_t targetPtr     = cpu_.pop32() & 0x00FFFFFFu;
             uint32_t aliasH        = cpu_.pop32() & 0x00FFFFFFu;
@@ -13250,16 +13441,7 @@ bool Toolbox::handleAliasDispatch() {
                 mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::paramErr));
                 return true;
             }
-            const MacVFS::VfsNode* node = nullptr;
-            if (rec.parID > 0 && !rec.leaf.empty()) {
-                node = vfs_.resolveNode(rec.vRefNum, rec.parID, rec.leaf);
-            }
-            if (!node && !rec.fullPath.empty()) {
-                node = vfs_.resolveNode(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, rec.fullPath);
-            }
-            if (!node && rec.nodeId > 0) {
-                node = vfs_.findNodeById(rec.nodeId);
-            }
+            const MacVFS::VfsNode* node = resolveAliasRec(rec, nullptr);
             if (!node) {
                 mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::fnfErr));
                 return true;
@@ -13278,6 +13460,8 @@ bool Toolbox::handleAliasDispatch() {
                 rec.isDir = node->isDir;
                 if (rec.nodeId != 0) rec.nodeId = node->id;
                 rec.volName = vfs_.volumeName();
+                rec.fileType = node->fileType;
+                rec.creator = node->creator;
                 writeAliasHandle(aliasH, rec);
                 if (wasChangedPtr) mem_.write8(wasChangedPtr, 1);
             }
@@ -13317,6 +13501,8 @@ bool Toolbox::handleAliasDispatch() {
                 rec.leaf = node->name;
                 rec.fullPath = newPath;
                 rec.volName = vfs_.volumeName();
+                rec.fileType = node->fileType;
+                rec.creator = node->creator;
                 writeAliasHandle(aliasH, rec);
                 if (wasChangedPtr) mem_.write8(wasChangedPtr, 1);
             }
@@ -13361,26 +13547,6 @@ bool Toolbox::handleAliasDispatch() {
                 }
             }
             if (strPtr) mem_.writePString(strPtr, info, 63);
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::noErr));
-            return true;
-        }
-        case 0x0C: { // ResolveAliasFile(VAR theSpec:4, resolveAliasChains:2, VAR targetIsFolder:4, VAR wasAliased:4) -> OSErr(2)
-            uint32_t wasAliasedPtr     = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t targetIsFolderPtr = cpu_.pop32() & 0x00FFFFFFu;
-            cpu_.pop16(); // resolveAliasChains
-            uint32_t specPtr           = cpu_.pop32() & 0x00FFFFFFu;
-            int16_t vRef = 0; int32_t parID = 0; std::string name;
-            readFSSpec(specPtr, vRef, parID, name);
-            int16_t rerr = MacVFS::noErr;
-            const auto* node = vfs_.resolveNode(vRef, parID, name, &rerr);
-            if (!node) {
-                if (targetIsFolderPtr) mem_.write8(targetIsFolderPtr, 0);
-                if (wasAliasedPtr) mem_.write8(wasAliasedPtr, 0);
-                mem_.write16(cpu_.a[7], static_cast<uint16_t>(rerr != MacVFS::noErr ? rerr : MacVFS::fnfErr));
-                return true;
-            }
-            if (targetIsFolderPtr) mem_.write8(targetIsFolderPtr, node->isDir ? 1 : 0);
-            if (wasAliasedPtr) mem_.write8(wasAliasedPtr, 0);
             mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::noErr));
             return true;
         }
@@ -18730,10 +18896,138 @@ void Toolbox::pumpDoubleBufferAudio() {
     }
 }
 
+bool Toolbox::handleSoundConverter(uint32_t d0) {
+    // SoundConverter (Sound.h): D0 = (paramWords << 24) | (selector << 16) | 0x0018; all return OSErr
+    constexpr int16_t kBadComponentSelector = static_cast<int16_t>(0x8002);
+    constexpr int16_t kBadFormat = -206;          // badFormat
+    constexpr int16_t kInvalidComponentID = -3000;
+    uint8_t sel = static_cast<uint8_t>((d0 >> 16) & 0xFFu);
+    uint32_t paramBytes = ((d0 >> 24) & 0xFFu) * 2u;
+    auto result = [&](int16_t e) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(e)); return true; };
+    auto readFmt = [&](uint32_t p) {
+        MacAudio::SoundFormat f;
+        if (!p || p + 28u > RAM_SIZE) return f;
+        f.format = mem_.read32(p + 4);
+        f.numChannels = mem_.read16(p + 8);
+        f.sampleSize = mem_.read16(p + 10);
+        f.sampleRate = mem_.read32(p + 12);
+        if (f.format == fourCC("NONE")) f.format = fourCC("raw ");
+        if (f.sampleSize == 0) f.sampleSize = 8;
+        return f;
+    };
+    auto find = [&](uint32_t sc) -> MacAudio::SoundConverterState* {
+        auto it = soundConverters_.find(sc);
+        return it == soundConverters_.end() ? nullptr : &it->second;
+    };
+    switch (sel) {
+        case 0x50: { // SoundConverterOpen(inputFormat, outputFormat, VAR sc) (12B)
+            uint32_t scPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t outP  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t inP   = cpu_.pop32() & 0x00FFFFFFu;
+            MacAudio::SoundConverterState st;
+            st.in = readFmt(inP);
+            st.out = readFmt(outP);
+            if (!MacAudio::soundConverterSupports(st.in, st.out)) {
+                if (scPtr) mem_.write32(scPtr, 0);
+                return result(kBadFormat);
+            }
+            uint32_t ref = nextSoundConverter_++;
+            soundConverters_[ref] = st;
+            if (scPtr) mem_.write32(scPtr, ref);
+            return result(0);
+        }
+        case 0x54: { // SoundConverterClose(sc) (4B)
+            uint32_t sc = cpu_.pop32();
+            return result(soundConverters_.erase(sc) ? 0 : kInvalidComponentID);
+        }
+        case 0x58: { // SoundConverterGetBufferSizes(sc, inputBytesTarget, VAR inputFrames, VAR inputBytes, VAR outputBytes) (20B)
+            uint32_t outBytesP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t inBytesP  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t inFramesP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t target    = cpu_.pop32();
+            uint32_t sc        = cpu_.pop32();
+            auto* st = find(sc);
+            if (!st) return result(kInvalidComponentID);
+            size_t spf = 1, bpf = 1;
+            MacAudio::soundFormatPacketInfo(st->in, spf, bpf);
+            size_t frames = bpf ? target / bpf : 0;
+            double ratio = (st->in.sampleRate && st->out.sampleRate) ? static_cast<double>(st->out.sampleRate) / st->in.sampleRate : 1.0;
+            size_t outSamples = static_cast<size_t>(std::ceil(frames * spf * ratio)) + 1;
+            size_t outBytes = outSamples * st->out.numChannels * (st->out.sampleSize == 16 ? 2u : 1u);
+            if (inFramesP) mem_.write32(inFramesP, static_cast<uint32_t>(frames));
+            if (inBytesP) mem_.write32(inBytesP, static_cast<uint32_t>(frames * bpf));
+            if (outBytesP) mem_.write32(outBytesP, static_cast<uint32_t>(outBytes));
+            return result(0);
+        }
+        case 0x5C: { // SoundConverterBeginConversion(sc) (4B)
+            auto* st = find(cpu_.pop32());
+            if (!st) return result(kInvalidComponentID);
+            st->begun = true;
+            st->maceState.clear();
+            st->ratePhase = 0.0;
+            return result(0);
+        }
+        case 0x60: { // SoundConverterConvertBuffer(sc, inputPtr, inputFrames, outputPtr, VAR outputFrames, VAR outputBytes) (24B)
+            uint32_t outBytesP  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t outFramesP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t outPtr     = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t inFrames   = cpu_.pop32();
+            uint32_t inPtr      = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t sc         = cpu_.pop32();
+            auto* st = find(sc);
+            if (!st) return result(kInvalidComponentID);
+            size_t spf = 1, bpf = 1;
+            MacAudio::soundFormatPacketInfo(st->in, spf, bpf);
+            size_t inBytes = static_cast<size_t>(inFrames) * bpf;
+            if (!inPtr || inPtr + inBytes > RAM_SIZE || inBytes > 0x00400000u) return result(-50);
+            std::vector<uint8_t> in(inBytes), out;
+            if (inBytes) mem_.readBytes(inPtr, in.data(), inBytes);
+            size_t outFrames = 0;
+            if (!MacAudio::soundConvertBuffer(*st, in.data(), inFrames, out, outFrames)) return result(kBadFormat);
+            if (outPtr && !out.empty() && outPtr + out.size() <= RAM_SIZE) mem_.writeBytes(outPtr, out.data(), out.size());
+            if (outFramesP) mem_.write32(outFramesP, static_cast<uint32_t>(outFrames));
+            if (outBytesP) mem_.write32(outBytesP, static_cast<uint32_t>(out.size()));
+            return result(0);
+        }
+        case 0x64: { // SoundConverterEndConversion(sc, outputPtr, VAR outputFrames, VAR outputBytes) (16B)
+            uint32_t outBytesP  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t outFramesP = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32(); // outputPtr (no buffered tail: conversion is packet-exact)
+            auto* st = find(cpu_.pop32());
+            if (!st) return result(kInvalidComponentID);
+            st->begun = false;
+            if (outFramesP) mem_.write32(outFramesP, 0);
+            if (outBytesP) mem_.write32(outBytesP, 0);
+            return result(0);
+        }
+        case 0x68:   // SoundConverterGetInfo(sc, selector, infoPtr) (12B)
+        case 0x6C: { // SoundConverterSetInfo(sc, selector, infoPtr) (12B)
+            uint32_t infoPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t what    = cpu_.pop32();
+            auto* st = find(cpu_.pop32());
+            if (!st) return result(kInvalidComponentID);
+            if (sel == 0x68 && what == fourCC("cmpi") && infoPtr) { // siCompressionInfo-style samples/bytes per packet
+                size_t spf = 1, bpf = 1;
+                MacAudio::soundFormatPacketInfo(st->in, spf, bpf);
+                mem_.write32(infoPtr + 0, static_cast<uint32_t>(spf));
+                mem_.write32(infoPtr + 4, static_cast<uint32_t>(bpf));
+                return result(0);
+            }
+            return result(kBadComponentSelector);
+        }
+        default:
+            if (paramBytes) cpu_.a[7] += paramBytes;
+            return result(kBadComponentSelector);
+    }
+}
+
 bool Toolbox::handleSoundDispatch() {
     uint32_t d0 = cpu_.d[0];
     if ((d0 & 0xFFFFu) == 0x000Cu) {
         return handleSpeechManager(); // Speech Synthesis Manager (MacinTalk)
+    }
+    if ((d0 & 0xFFFFu) == 0x0018u && (d0 & 0x00FF0000u) >= 0x00500000u && (d0 & 0x00FF0000u) <= 0x00780000u) {
+        return handleSoundConverter(d0); // Sound Manager 3.x SoundConverter
     }
     switch (d0) {
         case 0x00040004u: { // MIDISignIn(clientID:4, refCon:4, icon:4, name:4) -> OSErr(2)
@@ -18946,11 +19240,78 @@ bool Toolbox::handlePaletteDispatch() {
         case 0x0E: { colorQD_.saveBack(currentPort_, cpu_.pop32()); return true; }    // SaveBack
         case 0x10: { colorQD_.restoreBack(currentPort_, cpu_.pop32()); return true; } // RestoreBack
         case 0x15: { mem_.write16(cpu_.a[7], 0x0202u); return true; }                 // PMgrVersion
-        case 0x16: { // NSetPalette(dstWindow:4, srcPalette:4, nCUpdates:2)
+        case 0x16: { // SetPaletteUpdates(p:4, updates:2)
             int16_t upd  = static_cast<int16_t>(cpu_.pop16());
-            uint32_t pal = cpu_.pop32();
-            uint32_t win = cpu_.pop32();
-            colorQD_.nSetPalette(win, pal, upd);
+            uint32_t pal = cpu_.pop32() & 0x00FFFFFFu;
+            if (pal) paletteUpdates_[pal] = upd;
+            return true;
+        }
+        case 0x17: { // GetPaletteUpdates(p:4) -> short (default pmAllUpdates)
+            uint32_t pal = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = paletteUpdates_.find(pal);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(it != paletteUpdates_.end() ? it->second : static_cast<int16_t>(0xE000)));
+            return true;
+        }
+        case 0x00: { // Entry2Index(entry:2) -> long: device index of the front palette's entry (MOVEQ #0,D0 form)
+            int16_t entry = static_cast<int16_t>(cpu_.pop16());
+            uint32_t pal = colorQD_.getPalette(currentPort_);
+            MacRGB16 rgb = pal ? colorQD_.getEntryColor(pal, entry) : MacRGB16{};
+            mem_.write32(cpu_.a[7], pal ? colorQD_.color2Index(rgb) : static_cast<uint32_t>(std::max<int16_t>(0, entry)));
+            return true;
+        }
+        case 0x03: { // ResizePalette(p:4, size:2) (MOVEQ #3,D0 form)
+            int16_t size = static_cast<int16_t>(cpu_.pop16());
+            uint32_t pal = cpu_.pop32() & 0x00FFFFFFu;
+            if (pal && size >= 0 && size <= 4096) {
+                uint32_t pp = mem_.derefHandle(pal);
+                int16_t old = pp ? static_cast<int16_t>(mem_.read16(pp)) : 0;
+                if (pp && mem_.setHandleSize(pal, 16u + 16u * static_cast<uint32_t>(size))) {
+                    pp = mem_.derefHandle(pal);
+                    for (int i = std::max<int>(0, old); i < size; ++i) mem_.zeroBytes(pp + 16u + 16u * static_cast<uint32_t>(i), 16);
+                    mem_.write16(pp, static_cast<uint16_t>(size));
+                }
+            }
+            return true;
+        }
+        case 0x19: { // GetGray(device:4, backGround:4, VAR foreGround:4) -> Boolean
+            uint32_t foreP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t backP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t gdH = cpu_.pop32() & 0x00FFFFFFu; // device (NIL = main GDevice)
+            if (!gdH) gdH = colorQD_.mainGDevice() & 0x00FFFFFFu;
+            int depth = qd_.colorMode() ? 8 : 1;
+            if (uint32_t gd = gdH ? mem_.derefHandle(gdH) : 0) {             // GDevice.gdPMap -> PixMap.pixelSize
+                if (uint32_t pm = mem_.derefHandle(mem_.read32(gd + 22) & 0x00FFFFFFu)) {
+                    int ps = static_cast<int16_t>(mem_.read16(pm + 32));
+                    if (ps > 0 && ps <= 32) depth = ps;
+                }
+            }
+            bool ok = false;
+            if (foreP && backP) {
+                MacRGB16 b{mem_.read16(backP), mem_.read16(backP + 2), mem_.read16(backP + 4)};
+                MacRGB16 f{mem_.read16(foreP), mem_.read16(foreP + 2), mem_.read16(foreP + 4)};
+                MacRGB16 mid{static_cast<uint16_t>((b.r + f.r) / 2), static_cast<uint16_t>((b.g + f.g) / 2), static_cast<uint16_t>((b.b + f.b) / 2)};
+                auto same = [](const MacRGB16& x, const MacRGB16& y) { return x.r == y.r && x.g == y.g && x.b == y.b; };
+                auto dist = [](const MacRGB16& x, const MacRGB16& y) {
+                    double dr = double(x.r) - y.r, dg = double(x.g) - y.g, db = double(x.b) - y.b;
+                    return dr * dr + dg * dg + db * db;
+                };
+                // Closest device colour to the midpoint that is distinguishable from both endpoints
+                MacRGB16 got{};
+                double best = -1.0;
+                int n = depth > 1 ? std::min(256, 1 << std::min(depth, 8)) : 2;
+                for (int i = 0; i < n; ++i) {
+                    MacRGB16 c = depth > 1 ? colorQD_.index2Color(static_cast<uint32_t>(i))
+                                           : (i ? MacRGB16{0, 0, 0} : MacRGB16{0xFFFF, 0xFFFF, 0xFFFF});
+                    if (same(c, b) || same(c, f)) continue;
+                    double d = dist(c, mid);
+                    if (best < 0 || d < best) { best = d; got = c; }
+                }
+                if (best >= 0 && best < dist(mid, b) && best < dist(mid, f)) {
+                    mem_.write16(foreP, got.r); mem_.write16(foreP + 2, got.g); mem_.write16(foreP + 4, got.b);
+                    ok = true;
+                }
+            }
+            mem_.write16(cpu_.a[7], ok ? 0x0100u : 0u);
             return true;
         }
         case 0x02: { colorQD_.restoreDeviceClut(cpu_.pop32()); return true; } // RestoreDeviceClut

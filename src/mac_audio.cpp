@@ -371,6 +371,21 @@ bool MacAudio::decodeSoundHeader(const uint8_t* hdr, size_t maxLen,
             return true;
         }
 
+        constexpr uint32_t kIma4 = 0x696D6134u; // 'ima4'
+        if (fmt == kIma4) {
+            std::vector<int16_t> pcm16;
+            size_t packets = decodeIMA4(hdr + 64, maxLen - 64, numFrames, numChannels, pcm16);
+            if (packets == 0) return false;
+            size_t frames = packets * IMA4_SAMPLES_PER_PACKET;
+            outSamples.assign(frames, 0.0f);
+            for (size_t f = 0; f < frames; ++f) {
+                float acc = 0.0f;
+                for (uint32_t ch = 0; ch < numChannels; ++ch) acc += pcm16[f * numChannels + ch] * (1.0f / 32768.0f);
+                outSamples[f] = acc / static_cast<float>(numChannels);
+            }
+            return true;
+        }
+
         // Unsupported compressed codec: graceful silent stub of matching short duration
         size_t stubFrames = std::min<size_t>(numFrames, static_cast<size_t>(rate * 0.25));
         if (stubFrames == 0) stubFrames = 256;
@@ -379,6 +394,139 @@ bool MacAudio::decodeSoundHeader(const uint8_t* hdr, size_t maxLen,
     }
 
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// Clean-room Apple IMA4 (IMA ADPCM, QuickTime 'ima4') decoder & SoundConverter engine
+// ---------------------------------------------------------------------------
+namespace {
+constexpr int16_t kImaStepTable[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97,
+    107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428,
+    4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350,
+    22385, 24623, 27086, 29794, 32767};
+constexpr int8_t kImaIndexTable[16] = {-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8};
+constexpr uint32_t kFmtRaw = 0x72617720u, kFmtTwos = 0x74776F73u, kFmtMac3 = 0x4D414333u, kFmtMac6 = 0x4D414336u,
+                   kFmtIma4 = 0x696D6134u, kFmtNone = 0x4E4F4E45u;
+} // namespace
+
+size_t MacAudio::decodeIMA4(const uint8_t* in, size_t inBytes, size_t packetCount, uint32_t numChannels,
+                            std::vector<int16_t>& outInterleaved) {
+    numChannels = std::max<uint32_t>(1u, std::min<uint32_t>(numChannels, 2u));
+    size_t maxPackets = in ? inBytes / (IMA4_PACKET_BYTES * numChannels) : 0;
+    packetCount = std::min(packetCount, maxPackets);
+    outInterleaved.assign(packetCount * IMA4_SAMPLES_PER_PACKET * numChannels, 0);
+    for (size_t p = 0; p < packetCount; ++p) {
+        for (uint32_t ch = 0; ch < numChannels; ++ch) {
+            const uint8_t* pkt = in + (p * numChannels + ch) * IMA4_PACKET_BYTES;
+            uint16_t hdr = static_cast<uint16_t>((pkt[0] << 8) | pkt[1]);
+            int predictor = static_cast<int16_t>(hdr & 0xFF80u);
+            int index = std::min<int>(hdr & 0x7F, 88);
+            for (size_t i = 0; i < IMA4_SAMPLES_PER_PACKET; ++i) {
+                uint8_t byte = pkt[2 + i / 2];
+                int nib = (i & 1) ? (byte >> 4) : (byte & 0x0F);
+                int step = kImaStepTable[index];
+                int diff = step >> 3;
+                if (nib & 1) diff += step >> 2;
+                if (nib & 2) diff += step >> 1;
+                if (nib & 4) diff += step;
+                predictor += (nib & 8) ? -diff : diff;
+                predictor = std::clamp(predictor, -32768, 32767);
+                index = std::clamp(index + kImaIndexTable[nib], 0, 88);
+                outInterleaved[(p * IMA4_SAMPLES_PER_PACKET + i) * numChannels + ch] = static_cast<int16_t>(predictor);
+            }
+        }
+    }
+    return packetCount;
+}
+
+void MacAudio::soundFormatPacketInfo(const SoundFormat& f, size_t& samplesPerFrame, size_t& bytesPerFrame) {
+    size_t ch = std::max<size_t>(1, f.numChannels);
+    if (f.format == kFmtMac3) { samplesPerFrame = 6; bytesPerFrame = 2 * ch; }
+    else if (f.format == kFmtMac6) { samplesPerFrame = 6; bytesPerFrame = 1 * ch; }
+    else if (f.format == kFmtIma4) { samplesPerFrame = IMA4_SAMPLES_PER_PACKET; bytesPerFrame = IMA4_PACKET_BYTES * ch; }
+    else { samplesPerFrame = 1; bytesPerFrame = ch * (f.sampleSize == 16 ? 2u : 1u); }
+}
+
+bool MacAudio::soundConverterSupports(const SoundFormat& in, const SoundFormat& out) {
+    auto okIn = [](uint32_t f) { return f == kFmtRaw || f == kFmtTwos || f == kFmtNone || f == kFmtMac3 || f == kFmtMac6 || f == kFmtIma4; };
+    auto okOut = [](uint32_t f) { return f == kFmtRaw || f == kFmtTwos || f == kFmtNone; };
+    return okIn(in.format) && okOut(out.format) && in.numChannels >= 1 && in.numChannels <= 2 &&
+           out.numChannels >= 1 && out.numChannels <= 2 && (out.sampleSize == 8 || out.sampleSize == 16);
+}
+
+bool MacAudio::soundConvertBuffer(SoundConverterState& st, const uint8_t* in, size_t inFrames,
+                                  std::vector<uint8_t>& out, size_t& outFrames) {
+    out.clear();
+    outFrames = 0;
+    if (!soundConverterSupports(st.in, st.out)) return false;
+    uint32_t inCh = st.in.numChannels;
+    // 1) Decode input into interleaved 16-bit PCM
+    std::vector<int16_t> pcm;
+    size_t spf = 1, bpf = 1;
+    soundFormatPacketInfo(st.in, spf, bpf);
+    if (st.in.format == kFmtIma4) {
+        decodeIMA4(in, inFrames * bpf, inFrames, inCh, pcm);
+    } else if (st.in.format == kFmtMac3 || st.in.format == kFmtMac6) {
+        if (st.maceState.size() != MACE_STATE_BLOCK_SIZE * inCh) st.maceState.assign(MACE_STATE_BLOCK_SIZE * inCh, 0);
+        pcm.assign(inFrames * 6 * inCh, 0);
+        std::vector<uint8_t> chPcm(inFrames * 6);
+        for (uint32_t ch = 1; ch <= inCh; ++ch) {
+            uint8_t* state = st.maceState.data() + (ch - 1) * MACE_STATE_BLOCK_SIZE;
+            if (st.in.format == kFmtMac3) exp1to3(in, chPcm.data(), inFrames, state, state, inCh, ch);
+            else exp1to6(in, chPcm.data(), inFrames, state, state, inCh, ch);
+            for (size_t i = 0; i < chPcm.size(); ++i) pcm[i * inCh + (ch - 1)] = static_cast<int16_t>((chPcm[i] - 128) << 8);
+        }
+    } else {
+        size_t n = inFrames * inCh;
+        pcm.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (st.in.sampleSize == 16) pcm[i] = static_cast<int16_t>((in[2 * i] << 8) | in[2 * i + 1]);
+            else if (st.in.format == kFmtTwos) pcm[i] = static_cast<int16_t>(static_cast<int8_t>(in[i]) * 256);
+            else pcm[i] = static_cast<int16_t>((static_cast<int>(in[i]) - 128) * 256);
+        }
+    }
+    size_t frames = inCh ? pcm.size() / inCh : 0;
+    // 2) Sample-rate mapping (linear interpolation with phase carried across buffers)
+    double inRate = st.in.sampleRate / 65536.0, outRate = st.out.sampleRate / 65536.0;
+    std::vector<int16_t> rs;
+    size_t rsFrames = frames;
+    if (inRate > 0.0 && outRate > 0.0 && std::fabs(inRate - outRate) > 0.01 && frames > 0) {
+        double stepIn = inRate / outRate;
+        rs.clear();
+        double pos = st.ratePhase;
+        while (pos < static_cast<double>(frames)) {
+            size_t i0 = static_cast<size_t>(pos);
+            size_t i1 = std::min(i0 + 1, frames - 1);
+            double t = pos - static_cast<double>(i0);
+            for (uint32_t ch = 0; ch < inCh; ++ch) {
+                double v = pcm[i0 * inCh + ch] * (1.0 - t) + pcm[i1 * inCh + ch] * t;
+                rs.push_back(static_cast<int16_t>(std::lround(std::clamp(v, -32768.0, 32767.0))));
+            }
+            pos += stepIn;
+        }
+        st.ratePhase = pos - static_cast<double>(frames);
+        pcm.swap(rs);
+        rsFrames = pcm.size() / inCh;
+    }
+    // 3) Channel mapping + output encoding
+    uint32_t outCh = st.out.numChannels;
+    bool out16 = st.out.sampleSize == 16;
+    out.reserve(rsFrames * outCh * (out16 ? 2 : 1));
+    for (size_t f = 0; f < rsFrames; ++f) {
+        for (uint32_t ch = 0; ch < outCh; ++ch) {
+            int v;
+            if (outCh == inCh) v = pcm[f * inCh + ch];
+            else if (inCh == 1) v = pcm[f];
+            else v = (pcm[f * 2] + pcm[f * 2 + 1]) / 2;
+            if (out16) { out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF)); out.push_back(static_cast<uint8_t>(v & 0xFF)); }
+            else if (st.out.format == kFmtTwos) out.push_back(static_cast<uint8_t>(static_cast<int8_t>(v >> 8)));
+            else out.push_back(static_cast<uint8_t>((v >> 8) + 128));
+        }
+    }
+    outFrames = rsFrames;
+    return true;
 }
 
 bool MacAudio::decodeSndResource(const uint8_t* data, size_t len,

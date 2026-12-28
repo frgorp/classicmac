@@ -5638,5 +5638,432 @@ TEST(PPCToolboxTest, MacWebPPCPreferDarkModeMenuToggle) {
     EXPECT_FALSE(tb.isAppCrashed());
 }
 
+// =========================================================================
+// Sprint 14 Tests: FixMath + Math64 wide, Styled TextEdit, Pop-Up CDEF,
+//                  Mandelbrot (PPC) Julia / zoom-out / color cycling
+// =========================================================================
+
+TEST(PPCToolboxTest, PPCFixMathWide64BitAndTrigCFMImports) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    cpu.gpr[1] = STACK_TOP - 256u;
+    auto stub = [&](const char* sym) { uint32_t tv = 0; tb.registerImportStub("InterfaceLib", sym, nullptr, &tv); return tv; };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> a(args);
+        return cpu.callTVector(stub(sym), a.data(), static_cast<uint32_t>(a.size()));
+    };
+    auto s32 = [](uint32_t v) { return static_cast<int32_t>(v); };
+    const double kPi = 3.14159265358979323846;
+
+    // 1. Fixed (16.16) arithmetic
+    EXPECT_EQ(call("FixMul", {0x00018000u, 0x00020000u}), 0x00030000u);              // 1.5 * 2.0
+    EXPECT_EQ(s32(call("FixMul", {0xFFFF8000u, 0x00040000u})), -0x00020000);         // -0.5 * 4
+    EXPECT_EQ(call("FixDiv", {0x00030000u, 0x00020000u}), 0x00018000u);              // 3 / 2
+    EXPECT_EQ(call("FixDiv", {0x00010000u, 0u}), 0x7FFFFFFFu);                       // divide by zero saturates
+    EXPECT_EQ(call("FixRatio", {1u, 3u}), 0x5555u);
+    EXPECT_EQ(static_cast<int16_t>(call("FixRound", {0x00018000u})), 2);
+    EXPECT_EQ(static_cast<int16_t>(call("FixRound", {0x00014000u})), 1);
+    EXPECT_EQ(call("Long2Fix", {7u}), 0x00070000u);
+    EXPECT_EQ(call("Long2Fix", {40000u}), 0x7FFFFFFFu);                              // saturates
+    EXPECT_EQ(call("Fix2Long", {0x00034000u}), 3u);
+    // 2. Fract (2.30) arithmetic
+    EXPECT_EQ(call("Fix2Frac", {0x00008000u}), 0x20000000u);                         // 0.5
+    EXPECT_EQ(call("Frac2Fix", {0x40000000u}), 0x00010000u);                         // 1.0
+    EXPECT_EQ(call("FracMul", {0x40000000u, 0x20000000u}), 0x20000000u);
+    EXPECT_EQ(call("FracDiv", {0x20000000u, 0x40000000u}), 0x20000000u);
+    EXPECT_EQ(call("FracSqrt", {0x10000000u}), 0x20000000u);                         // sqrt(0.25) = 0.5
+    EXPECT_EQ(call("FracSqrt", {0x40000000u}), 0x40000000u);
+    // 3. Trig in fixed-point radians
+    const int32_t halfPi = static_cast<int32_t>(std::lround(kPi / 2.0 * 65536.0));
+    EXPECT_NEAR(s32(call("FracSin", {static_cast<uint32_t>(halfPi)})), std::sin(halfPi / 65536.0) * 1073741824.0, 2.0);
+    EXPECT_EQ(call("FracCos", {0u}), 0x40000000u);
+    EXPECT_NEAR(s32(call("FracSin", {0xFFFF0000u})), std::sin(-1.0) * 1073741824.0, 2.0);
+    EXPECT_NEAR(s32(call("FixATan2", {0x00010000u, 0x00010000u})), kPi / 4.0 * 65536.0, 1.0);
+    EXPECT_NEAR(s32(call("FixATan2", {0xFFFF0000u, 0u})), kPi * 65536.0, 1.0);
+    // 4. Fixed/Fract <-> double (f1)
+    cpu.callTVector(stub("Fix2X"), std::array<uint32_t, 1>{0x00018000u}.data(), 1);
+    EXPECT_DOUBLE_EQ(cpu.fpr[1], 1.5);
+    cpu.callTVector(stub("Frac2X"), std::array<uint32_t, 1>{0x20000000u}.data(), 1);
+    EXPECT_DOUBLE_EQ(cpu.fpr[1], 0.5);
+    cpu.fpr[1] = 2.25;
+    EXPECT_EQ(cpu.callTVector(stub("X2Fix"), nullptr, 0), 0x00024000u);
+    cpu.fpr[1] = -0.25;
+    EXPECT_EQ(s32(cpu.callTVector(stub("X2Frac"), nullptr, 0)), -0x10000000);
+
+    // 5. Math64 wide = {SInt32 hi; UInt32 lo}
+    uint32_t wA = mem.newPtr(8, true), wB = mem.newPtr(8, true), rem = mem.newPtr(4, true);
+    auto setW = [&](uint32_t p, int64_t v) { mem.write32(p, static_cast<uint32_t>(static_cast<uint64_t>(v) >> 32)); mem.write32(p + 4u, static_cast<uint32_t>(v)); };
+    auto getW = [&](uint32_t p) { return static_cast<int64_t>((static_cast<uint64_t>(mem.read32(p)) << 32) | mem.read32(p + 4u)); };
+    EXPECT_EQ(call("WideMultiply", {0x7FFFFFFFu, 0x7FFFFFFFu, wA}), wA);
+    EXPECT_EQ(mem.read32(wA), 0x3FFFFFFFu);
+    EXPECT_EQ(mem.read32(wA + 4u), 0x00000001u);
+    call("WideMultiply", {static_cast<uint32_t>(-2), 3u, wA});
+    EXPECT_EQ(getW(wA), -6);
+    setW(wA, 0xFFFFFFFFll); setW(wB, 1);
+    call("WideAdd", {wA, wB});
+    EXPECT_EQ(getW(wA), 0x100000000ll);                                              // carry into hi
+    EXPECT_EQ(static_cast<int16_t>(call("WideCompare", {wA, wB})), 1);
+    EXPECT_EQ(static_cast<int16_t>(call("WideCompare", {wB, wA})), -1);
+    EXPECT_EQ(static_cast<int16_t>(call("WideCompare", {wA, wA})), 0);
+    call("WideSubtract", {wA, wB});
+    EXPECT_EQ(getW(wA), 0xFFFFFFFFll);                                               // borrow from hi
+    call("WideNegate", {wA});
+    EXPECT_EQ(getW(wA), -0xFFFFFFFFll);
+    setW(wA, 0x100000000ll);
+    EXPECT_EQ(call("WideDivide", {wA, 3u, rem}), 1431655765u);
+    EXPECT_EQ(mem.read32(rem), 1u);
+    setW(wA, 0x200000001ll);
+    call("WideWideDivide", {wA, 2u, rem});
+    EXPECT_EQ(getW(wA), 0x100000000ll);
+    EXPECT_EQ(mem.read32(rem), 1u);
+    setW(wA, 10); call("WideShift", {wA, 2u});
+    EXPECT_EQ(getW(wA), 3);                                                          // 10/4 = 2.5 rounds to 3
+    setW(wA, 10); call("WideBitShift", {wA, 2u});
+    EXPECT_EQ(getW(wA), 2);                                                          // truncating
+    setW(wA, 3); call("WideBitShift", {wA, static_cast<uint32_t>(-33)});
+    EXPECT_EQ(getW(wA), 3ll << 33);
+    setW(wA, 1000000ll * 1000000ll);
+    EXPECT_EQ(call("WideSquareRoot", {wA}), 1000000u);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCStyledTextEditAndPopupMenuCDEF) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setDisplayMode(640, 480, 8);
+    qd.setColorMode(true);
+    PPCToolbox tb(mem, cpu, qd);
+    cpu.setImportHandler([&](PPCCPU&, uint32_t id) { tb.handleImportCall(id); });
+    cpu.gpr[1] = STACK_TOP - 256u;
+    auto stub = [&](const char* sym) { uint32_t tv = 0; tb.registerImportStub("InterfaceLib", sym, nullptr, &tv); return tv; };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> a(args);
+        return cpu.callTVector(stub(sym), a.data(), static_cast<uint32_t>(a.size()));
+    };
+    const uint8_t* vram = mem.vram();
+    const int rb = mem.activeScreenRowBytes();
+
+    uint32_t wRect = mem.newPtr(8, true), wTitle = mem.newPtr(16, true);
+    mem.writeRect(wRect, {40, 40, 360, 460});
+    mem.writePString(wTitle, "Styled");
+    uint32_t winPtr = call("NewCWindow", {0, wRect, wTitle, 1, 0, 0xFFFFFFFFu, 1, 0});
+    ASSERT_NE(winPtr, 0u);
+    call("SetPort", {winPtr});
+
+    // ---- 1. Styled TextEdit ----
+    uint32_t teRect = mem.newPtr(8, true);
+    mem.writeRect(teRect, {130, 10, 240, 300});
+    uint32_t teH = call("TEStyleNew", {teRect, teRect});
+    ASSERT_NE(teH, 0u);
+    const int16_t font = static_cast<int16_t>(mem.read16(mem.derefHandle(teH) + 74u));
+    uint32_t txt = mem.newPtr(64, true);
+    const char* init = "Hello Styled World";
+    mem.writeBytes(txt, init, 18u);
+    call("TESetText", {txt, 18u, teH});
+    call("TEActivate", {teH});
+
+    uint32_t ts = mem.newPtr(12, true), lh = mem.newPtr(2, true), asc = mem.newPtr(2, true);
+    auto writeTS = [&](int16_t f, uint8_t face, int16_t size, uint16_t r, uint16_t g, uint16_t b) {
+        mem.write16(ts, static_cast<uint16_t>(f)); mem.write8(ts + 2u, face); mem.write8(ts + 3u, 0u);
+        mem.write16(ts + 4u, static_cast<uint16_t>(size));
+        mem.write16(ts + 6u, r); mem.write16(ts + 8u, g); mem.write16(ts + 10u, b);
+    };
+    struct Got { int16_t font; uint8_t face; int16_t size; uint16_t r, g, b; int16_t lineH, ascent; };
+    auto getStyle = [&](uint32_t off) {
+        call("TEGetStyle", {off, ts, lh, asc, teH});
+        return Got{static_cast<int16_t>(mem.read16(ts)), mem.read8(ts + 2u), static_cast<int16_t>(mem.read16(ts + 4u)),
+                   mem.read16(ts + 6u), mem.read16(ts + 8u), mem.read16(ts + 10u),
+                   static_cast<int16_t>(mem.read16(lh)), static_cast<int16_t>(mem.read16(asc))};
+    };
+    Got plain = getStyle(2);
+    EXPECT_EQ(plain.face, 0u);
+    const int16_t plainLineH = plain.lineH;
+
+    // "Styled" [6..12): bold + 24pt + red (doFace | doSize | doColor)
+    call("TESetSelect", {6u, 12u, teH});
+    writeTS(font, 1, 24, 0xFFFF, 0, 0);
+    call("TESetStyle", {2u | 4u | 8u, ts, 1u, teH});
+    Got s7 = getStyle(7);
+    EXPECT_EQ(s7.face, 1u);
+    EXPECT_EQ(s7.size, 24);
+    EXPECT_EQ(s7.r, 0xFFFFu);
+    EXPECT_EQ(s7.g, 0u);
+    EXPECT_EQ(s7.font, font);
+    EXPECT_GE(s7.lineH, 28);                 // line grows to fit the 24pt run
+    EXPECT_GT(s7.lineH, plainLineH);
+    Got s2 = getStyle(2);
+    EXPECT_EQ(s2.face, 0u);
+    EXPECT_EQ(s2.size, 12);
+    EXPECT_EQ(s2.lineH, s7.lineH);           // same line -> same (tallest-run) metrics
+
+    // TEContinuousStyle: continuous over "Styled", not over "Hello Styled"
+    uint32_t modeP = mem.newPtr(2, true);
+    mem.write16(modeP, 15u);
+    EXPECT_EQ(call("TEContinuousStyle", {modeP, ts, teH}) & 0xFFu, 1u);
+    EXPECT_EQ(mem.read16(modeP), 15u);
+    EXPECT_EQ(mem.read8(ts + 2u), 1u);
+    EXPECT_EQ(mem.read16(ts + 4u), 24u);
+    call("TESetSelect", {0u, 12u, teH});
+    mem.write16(modeP, 15u);
+    EXPECT_EQ(call("TEContinuousStyle", {modeP, ts, teH}) & 0xFFu, 0u);
+    EXPECT_EQ(mem.read16(modeP), 3u);        // size + color not continuous; font + face kept
+    EXPECT_EQ(mem.read8(ts + 2u), 0u);       // no face bit common to every char
+
+    // doToggle + doFace: italic on, then off again over "Hello"
+    call("TESetSelect", {0u, 5u, teH});
+    writeTS(font, 2, 0, 0, 0, 0);
+    call("TESetStyle", {2u | 32u, ts, 1u, teH});
+    EXPECT_EQ(getStyle(1).face, 2u);
+    call("TESetStyle", {2u | 32u, ts, 1u, teH});
+    EXPECT_EQ(getStyle(1).face, 0u);
+    // addSize: +6pt
+    writeTS(font, 0, 6, 0, 0, 0);
+    call("TESetStyle", {16u, ts, 1u, teH});
+    EXPECT_EQ(getStyle(0).size, 18);
+    EXPECT_EQ(getStyle(5).size, 12);         // the space after "Hello" is untouched
+
+    // TEGetHeight (styled, 1-based lines) and TEGetPoint / TEGetOffset round trip
+    EXPECT_EQ(static_cast<int32_t>(call("TEGetHeight", {1u, 1u, teH})), s7.lineH);
+    uint32_t p0 = call("TEGetPoint", {0u, teH});
+    EXPECT_EQ(static_cast<int16_t>(p0 & 0xFFFFu), 12);           // destRect.left + 2
+    EXPECT_EQ(static_cast<int16_t>(p0 >> 16), 130 + s7.lineH);    // bottom of line 1
+    uint32_t p6 = call("TEGetPoint", {6u, teH}), p7 = call("TEGetPoint", {7u, teH});
+    EXPECT_EQ(static_cast<int>(p7 & 0xFFFFu) - static_cast<int>(p6 & 0xFFFFu), QuickDraw::styledCharWidth(font, 'S', 1));
+    uint32_t q7 = (((p7 >> 16) - 3u) << 16) | ((p7 & 0xFFFFu) + 1u);
+    EXPECT_EQ(static_cast<int16_t>(call("TEGetOffset", {q7, teH})), 7);
+
+    // TEStyleInsert with a StScrpRec: " Mac" underlined blue
+    call("TESetSelect", {18u, 18u, teH});
+    uint32_t stH = mem.newHandle(22, true);
+    {
+        uint32_t sp = mem.derefHandle(stH);
+        mem.write16(sp, 1u);
+        mem.write32(sp + 2u, 0u);  mem.write16(sp + 6u, 16u); mem.write16(sp + 8u, 12u);
+        mem.write16(sp + 10u, static_cast<uint16_t>(font)); mem.write8(sp + 12u, 4u);
+        mem.write16(sp + 14u, 12u);
+        mem.write16(sp + 16u, 0u); mem.write16(sp + 18u, 0u); mem.write16(sp + 20u, 0xFFFFu);
+    }
+    mem.writeBytes(txt, " Mac", 4u);
+    call("TEStyleInsert", {txt, 4u, stH, teH});
+    Got s19 = getStyle(19);
+    EXPECT_EQ(s19.face, 4u);
+    EXPECT_EQ(s19.b, 0xFFFFu);
+    EXPECT_EQ(s19.r, 0u);
+    // Null-selection style: bold applied at the caret is used by the next typed char
+    writeTS(font, 1, 0, 0, 0, 0);
+    call("TESetStyle", {2u, ts, 0u, teH});
+    call("TEKey", {'!', teH});
+    Got sBang = getStyle(22);
+    EXPECT_EQ(sBang.face, 5u);               // underline (inherited) | bold (null style)
+    EXPECT_EQ(sBang.b, 0xFFFFu);
+    uint32_t hText = call("TEGetText", {teH});
+    std::string full(mem.getHandleSize(hText), '\0');
+    mem.readBytes(mem.derefHandle(hText), &full[0], static_cast<uint32_t>(full.size()));
+    EXPECT_EQ(full, "Hello Styled World Mac!");
+
+    // Second line: plain text below the tall first line
+    mem.writeBytes(txt, "\rLine two", 9u);
+    call("TEInsert", {txt, 9u, teH});
+    Got l2 = getStyle(27);
+    EXPECT_EQ(static_cast<int32_t>(call("TEGetHeight", {2u, 1u, teH})), s7.lineH + l2.lineH);
+    EXPECT_LT(l2.lineH, s7.lineH);
+    uint32_t p27 = call("TEGetPoint", {27u, teH});
+    EXPECT_EQ(static_cast<int16_t>(p27 >> 16), 130 + s7.lineH + l2.lineH);
+
+    // Rendering: red "Styled" run and blue " Mac" run are both visible on screen
+    call("TESetSelect", {0u, 0u, teH});
+    call("TEUpdate", {teRect, teH});
+    const uint8_t redIdx = qd.nearestClutIndex({255, 0, 0}), blueIdx = qd.nearestClutIndex({0, 0, 255});
+    int redPx = 0, bluePx = 0;
+    for (int y = 170; y < 280; ++y) {
+        for (int x = 50; x < 340; ++x) {
+            uint8_t v = vram[y * rb + x];
+            redPx += (v == redIdx);
+            bluePx += (v == blueIdx);
+        }
+    }
+    EXPECT_GT(redPx, 40);
+    EXPECT_GT(bluePx, 20);
+    call("TEDispose", {teH});
+
+    // ---- 2. Pop-Up Menu CDEF (popupMenuProc = 1008) ----
+    uint32_t mTitle = mem.newPtr(16, true), mItems = mem.newPtr(64, true);
+    mem.writePString(mTitle, "Colors");
+    uint32_t menuH = call("NewMenu", {300u, mTitle});
+    ASSERT_NE(menuH, 0u);
+    mem.writePString(mItems, "Red;Green;Blue;Cyan");
+    call("AppendMenu", {menuH, mItems});
+
+    uint32_t cRect = mem.newPtr(8, true), cTitle = mem.newPtr(16, true);
+    mem.writeRect(cRect, {20, 20, 40, 220});
+    mem.writePString(cTitle, "Color:");
+    mem.write32(cpu.gpr[1] + 56u, 0x1234u); // arg 8: refCon
+    uint32_t ctlH = call("NewControl", {winPtr, cRect, cTitle, 1u, 0u, 300u, 60u, 1008u});
+    ASSERT_NE(ctlH, 0u);
+    EXPECT_EQ(static_cast<int16_t>(call("GetControlMinimum", {ctlH})), 1);
+    EXPECT_EQ(static_cast<int16_t>(call("GetControlMaximum", {ctlH})), 4);
+    EXPECT_EQ(static_cast<int16_t>(call("GetControlValue", {ctlH})), 1);
+    EXPECT_EQ(call("GetControlPopupMenuHandle", {ctlH}), menuH);
+    EXPECT_EQ(static_cast<int16_t>(call("GetControlPopupMenuID", {ctlH})), 300);
+
+    // Box at local (20, 80)-(39, 219) -> global top 60, left 120; frame + drop shadow drawn in black
+    const uint8_t blackIdx = qd.nearestClutIndex({0, 0, 0});
+    EXPECT_EQ(vram[70 * rb + 120], blackIdx);       // left frame edge
+    EXPECT_EQ(vram[60 * rb + 200], blackIdx);       // top frame edge
+    EXPECT_EQ(vram[79 * rb + 200], blackIdx);       // bottom shadow
+    auto boxHash = [&]() {
+        uint64_t h = 1469598103934665603ull;
+        for (int y = 61; y < 78; ++y) for (int x = 121; x < 250; ++x) h = (h ^ vram[y * rb + x]) * 1099511628211ull;
+        return h;
+    };
+    auto titleInk = [&]() {
+        int n = 0;
+        for (int y = 61; y < 78; ++y) for (int x = 60; x < 118; ++x) n += (vram[y * rb + x] == blackIdx);
+        return n;
+    };
+    EXPECT_GT(titleInk(), 20);                       // "Color:" in the title column
+    uint64_t hRed = boxHash();
+    const uint8_t underDropdown = vram[110 * rb + 160];
+
+    // FindControl hit -> kControlMenuPart (2)
+    uint32_t whichCtl = mem.newPtr(4, true);
+    EXPECT_EQ(static_cast<int16_t>(call("FindControl", {(30u << 16) | 150u, winPtr, whichCtl})), 2);
+    EXPECT_EQ(mem.read32(whichCtl), ctlH);
+
+    // TrackControl: release over item 3 ("Blue"): dropdown row k top = boxTop + 1 + (k-1)*16
+    tb.postMouseUp(140, 60 + 1 + 32 + 8);
+    EXPECT_EQ(static_cast<int16_t>(call("TrackControl", {ctlH, (30u << 16) | 150u, 0u})), 2);
+    EXPECT_EQ(static_cast<int16_t>(call("GetControlValue", {ctlH})), 3);
+    uint64_t hBlue = boxHash();
+    EXPECT_NE(hBlue, hRed);                          // box now shows "Blue"
+    EXPECT_EQ(vram[110 * rb + 160], underDropdown);  // dropdown pixels restored
+    // Release outside the menu -> 0, value unchanged
+    tb.postMouseUp(500, 400);
+    EXPECT_EQ(static_cast<int16_t>(call("TrackControl", {ctlH, (30u << 16) | 150u, 0u})), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("GetControlValue", {ctlH})), 3);
+    // SetControlValue(1) redraws "Red" exactly as at creation
+    call("SetControlValue", {ctlH, 1u});
+    EXPECT_EQ(boxHash(), hRed);
+    // Dragging down from item 1 to item 4 ("Cyan") also works with the box re-centered on item 1
+    tb.postMouseUp(140, 60 + 1 + 48 + 8);
+    EXPECT_EQ(static_cast<int16_t>(call("TrackControl", {ctlH, (30u << 16) | 150u, 0u})), 2);
+    EXPECT_EQ(static_cast<int16_t>(call("GetControlValue", {ctlH})), 4);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, MandelbrotPPCInteractiveZoomJuliaAndPaletteCycle) {
+    std::vector<uint8_t> dataFork;
+    ResourceFork rsrc;
+    ASSERT_TRUE(buildMandelbrotPPCApp(dataFork, rsrc));
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setHiResMode(true);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("Mandelbrot (PPC)", dataFork, rsrc, err)) << err;
+    EXPECT_TRUE(tb.missingImports().empty());
+    auto pump = [&](int frames) { for (int i = 0; i < frames; ++i) tb.tickFrame(4000000u); };
+    pump(15);
+    ASSERT_TRUE(tb.isAppRunning());
+    ASSERT_FALSE(tb.isAppCrashed());
+
+    uint32_t winPtr = mem.read32(lm::WindowList);
+    ASSERT_NE(winPtr, 0u);
+    MacRect cont = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118u)) + 2u);
+    const uint8_t* cfb = qd.colorFramebuffer();
+    ASSERT_NE(cfb, nullptr);
+    const int kHud = 28, kStatus = 20;
+    auto hashRegion = [&](int y0, int y1, int& dark) {
+        uint64_t h = 1469598103934665603ull;
+        dark = 0;
+        for (int y = y0; y < y1; y += 2) {
+            for (int x = cont.left + 4; x < cont.right - 4; x += 2) {
+                size_t idx = (static_cast<size_t>(y) * 1024u + static_cast<size_t>(x)) * 3u;
+                uint32_t rgb = (uint32_t(cfb[idx]) << 16) | (uint32_t(cfb[idx + 1]) << 8) | cfb[idx + 2];
+                if (cfb[idx] < 16 && cfb[idx + 1] < 16 && cfb[idx + 2] < 16) ++dark;
+                h = (h ^ rgb) * 1099511628211ull;
+            }
+        }
+        return h;
+    };
+    auto fractal = [&](int& dark) { return hashRegion(cont.top + kHud + 2, cont.bottom - kStatus - 2, dark); };
+    auto statusInk = [&]() {
+        int n = 0;
+        for (int y = cont.bottom - kStatus + 2; y < cont.bottom - 2; ++y) {
+            for (int x = cont.left + 4; x < cont.left + 400; ++x) {
+                size_t idx = (static_cast<size_t>(y) * 1024u + static_cast<size_t>(x)) * 3u;
+                n += (cfb[idx] < 64 && cfb[idx + 1] < 64 && cfb[idx + 2] < 64);
+            }
+        }
+        return n;
+    };
+    int darkM = 0;
+    uint64_t hM = fractal(darkM);
+    EXPECT_GT(darkM, 300);                     // cardioid interior
+    EXPECT_GT(statusInk(), 150);               // bottom status bar text (mode | zoom | center)
+
+    // J -> Julia set (z0 = pixel, c = -0.8 + 0.156i) at its default view
+    tb.postKeyDown('j', 0x26, 0);
+    pump(15);
+    int darkJ0 = 0;
+    uint64_t hJ0 = fractal(darkJ0);
+    EXPECT_NE(hJ0, hM);
+    EXPECT_NE(darkJ0, darkM);
+
+    // Click -> zoom in 2x; R -> back to the Julia default view (identical pixels)
+    int cx = cont.left + cont.width() * 60 / 100;
+    int cy = cont.top + kHud + (cont.height() - kHud - kStatus) * 45 / 100;
+    tb.postMouseDown(cx, cy);
+    tb.postMouseUp(cx, cy);
+    pump(15);
+    int dz = 0;
+    uint64_t hJ1 = fractal(dz);
+    EXPECT_NE(hJ1, hJ0);
+    tb.postKeyDown('r', 0x0F, 0);
+    pump(15);
+    EXPECT_EQ(fractal(dz), hJ0);
+
+    // Shift+click -> zoom out 2x around the click (different from both views)
+    tb.postMouseDown(cx, cy, 0x0200);
+    tb.postMouseUp(cx, cy, 0x0200);
+    pump(15);
+    uint64_t hJ2 = fractal(dz);
+    EXPECT_NE(hJ2, hJ0);
+    EXPECT_NE(hJ2, hJ1);
+
+    // Toolbar "Julia" button toggles back to the Mandelbrot default view (identical to launch)
+    tb.postMouseDown(cont.left + 283, cont.top + 14);
+    tb.postMouseUp(cont.left + 283, cont.top + 14);
+    pump(15);
+    EXPECT_EQ(fractal(dz), hM);
+
+    // C -> color cycling animates the palette without recomputing (frames differ over time)
+    tb.postKeyDown('c', 0x08, 0);
+    pump(3);
+    uint64_t hC1 = fractal(dz);
+    pump(3);
+    uint64_t hC2 = fractal(dz);
+    pump(3);
+    uint64_t hC3 = fractal(dz);
+    EXPECT_NE(hC1, hC2);
+    EXPECT_NE(hC2, hC3);
+    // C again -> cycling stops: the image is stable
+    tb.postKeyDown('c', 0x08, 0);
+    pump(3);
+    uint64_t hS1 = fractal(dz);
+    pump(4);
+    EXPECT_EQ(fractal(dz), hS1);
+
+    tb.postKeyDown('q', 0x0C, 0);
+    for (int i = 0; i < 4; ++i) tb.tickFrame(500000u);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+}
+
 } // namespace
 } // namespace mac

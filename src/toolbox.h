@@ -188,6 +188,7 @@ public:
     uint64_t aeDispatchCount() const { return aeDispatchCount_; }
     size_t iconSuiteCount() const { return iconSuites_.size(); }
     uint64_t stdFileFilterCalls() const { return sfFilterCalls_; }
+    size_t soundConverterCount() const { return soundConverters_.size(); }
     bool isPopupControl(uint32_t ctlHandle) const { return popupCtls_.count(ctlHandle & 0x00FFFFFFu) != 0; }
     uint64_t iconPlotCount() const { return iconPlotCount_; }
     static bool coerceAEData(uint32_t fromType, const std::vector<uint8_t>& in,
@@ -912,6 +913,11 @@ private:
     bool iconFamilyHitMask(const MacRect& iconRect, int16_t align, const IconFamilyBytes& fam,
                            MacRect& dst, std::vector<uint8_t>& mask, int& size) const;
     bool handleIconDispatch();
+    // Sound Manager 3.x SoundConverter instances (_SoundDispatch 0xA800, selectors 0x0018) & Palette update flags
+    std::unordered_map<uint32_t, MacAudio::SoundConverterState> soundConverters_;
+    uint32_t nextSoundConverter_ = 0x53430001u; // 'SC' tagged opaque refs
+    std::unordered_map<uint32_t, int16_t> paletteUpdates_;
+    bool handleSoundConverter(uint32_t d0);
     void drawColorPickerDialog();
     bool handlePack12ColorPicker();
     bool handleGetColorCommon(bool viaPack12);
