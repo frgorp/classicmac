@@ -46,7 +46,21 @@ enum class DeskWinKind {
     AudioCDPlayer,     // Mac OS 7.5.5 AppleCD Audio Player Desk Accessory
     EraseDiskConfirm,  // Authentic Special -> Erase Disk... confirmation dialog
     JigsawPuzzle,      // Mac OS 7.5.5 Jigsaw Puzzle Desk Accessory
-    Launcher           // Mac OS 7.5.5 1-Click Floating Launcher Palette
+    Launcher,          // Mac OS 7.5.5 1-Click Floating Launcher Palette
+    SimpleSound,       // Mac OS 7.5.5 SimpleSound Alert Selector & Recorder
+    DiskFirstAid       // Mac OS 7.5.5 Disk First Aid HFS Volume Verifier/Repair
+};
+
+struct AlertSoundEntry {
+    std::string id;
+    std::string name;
+    std::vector<float> notesHz;
+    bool custom = false;
+};
+
+struct WebBookmark {
+    std::string title;
+    std::string url;
 };
 
 struct DesktopClipping {
@@ -502,13 +516,33 @@ public:
     bool clockFlashSeparators() const { return dtFlashSeparators_; }
     void setClockFlashSeparators(bool v) { dtFlashSeparators_ = v; dirty_ = true; }
 
-    // Embedded MacWeb 7.5 Tabbed Browsing
+    // Embedded MacWeb 7.5 Tabbed Browsing, Reader Mode & Bookmarks
     int webTabCount() const { return static_cast<int>(webTabs_.size()); }
     int activeWebTabIndex() const { return activeWebTab_; }
     const std::vector<WebBrowserTab>& webTabs() const { return webTabs_; }
     int newWebTab(const std::string& url = "about:home");
     bool switchWebTab(int index);
     bool closeWebTab(int index);
+    bool isWebReaderMode() const { return tb_.webEngine().isReaderMode(); }
+    bool toggleWebReaderMode();
+    bool isWebBookmarksOpen() const { return webBookmarksOpen_; }
+    const std::vector<WebBookmark>& webBookmarks() const { return webBookmarks_; }
+    bool addCurrentWebBookmark();
+    void addWebBookmark(const std::string& title, const std::string& url);
+    void setWebBookmarks(const std::vector<std::pair<std::string, std::string>>& items);
+    std::vector<std::pair<std::string, std::string>> exportWebBookmarks() const;
+
+    // Mac OS 7.5.5 SimpleSound App inspection & controls
+    const std::vector<AlertSoundEntry>& simpleSounds() const { return simpleSounds_; }
+    bool isSoundRecording() const { return soundRecording_; }
+    const std::vector<float>& recordedSoundNotes() const { return soundRecordedNotes_; }
+    bool addRecordedSoundToAlerts(const std::string& customName = "");
+
+    // Mac OS 7.5.5 Disk First Aid inspection & actions
+    int diskFirstAidSelectedVolume() const { return dfaSelectedVol_; }
+    const std::vector<std::string>& diskFirstAidLog() const { return dfaLog_; }
+    const std::string& diskFirstAidStatus() const { return dfaStatus_; }
+    void runDiskFirstAid(bool repair);
 
     // Host notification callbacks
     std::function<void()> onBeep;
@@ -806,9 +840,27 @@ private:
     bool dtShowDayOfWeek_ = false;
     bool dtFlashSeparators_ = false;
 
-    // Embedded MacWeb 7.5 Multi-Tab state
+    // Embedded MacWeb 7.5 Multi-Tab & Bookmarks state
     std::vector<WebBrowserTab> webTabs_;
     int activeWebTab_ = 0;
+    std::vector<WebBookmark> webBookmarks_;
+    bool webBookmarksOpen_ = false;
+    int webBookmarkHover_ = -1;
+
+    // Mac OS 7.5.5 SimpleSound App state
+    std::vector<AlertSoundEntry> simpleSounds_;
+    int simpleSoundSel_ = 1; // Default "Sosumi"
+    bool soundRecording_ = false;
+    std::vector<float> soundRecordedNotes_;
+    int soundLastKeyIdx_ = -1;
+    int soundKeyFlashTimer_ = 0;
+    int customSoundSeq_ = 1;
+
+    // Mac OS 7.5.5 Disk First Aid state
+    int dfaSelectedVol_ = 0; // 0 = Macintosh HD, 1..N = mountedVolumes_[i-1]
+    std::vector<std::string> dfaLog_;
+    std::string dfaStatus_ = "Ready";
+    int dfaLogScroll_ = 0;
 
     // Mac OS 7.5.5 System Extensions Manager & Modular Control Strip
     std::vector<SystemExtensionInfo> extensions_;
@@ -917,6 +969,9 @@ private:
     void renderEraseDiskConfirm(const DeskWindow& w);
     void renderJigsawPuzzle(const DeskWindow& w);
     void renderLauncher(const DeskWindow& w);
+    void renderSimpleSound(const DeskWindow& w);
+    void renderDiskFirstAid(const DeskWindow& w);
+    void renderWebBookmarksDropdown();
     void renderControlStripPopup();
     void renderOpenSubmenu();
     void renderWindowDragOutline();
@@ -980,6 +1035,12 @@ private:
     void handleJigsawPuzzleDrag(const DeskWindow& w, int lx, int ly);
     void handleJigsawPuzzleUp(const DeskWindow& w, int lx, int ly);
     void handleLauncherClick(const DeskWindow& w, int lx, int ly);
+    void handleSimpleSoundClick(const DeskWindow& w, int lx, int ly);
+    void handleDiskFirstAidClick(const DeskWindow& w, int lx, int ly);
+    MacRect webBookmarksDropdownRect() const;
+    bool handleWebBookmarksClick(int x, int y);
+    void seedSimpleSounds();
+    void seedDefaultBookmarks();
     void syncActiveWebTabFromEngine();
     void tickAudioCDPlayer();
     void playAudioCDNote(int trackIdx, int stepIdx);

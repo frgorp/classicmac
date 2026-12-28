@@ -770,7 +770,15 @@ bool SaneFP::handleFP68K(M68kCPU& cpu, Memory& mem) {
             if (fmt == FFEXT) {
                 Ext80 x = readExt80(mem, dstPtr);
                 Ext80 y = readExt80(mem, srcPtr);
-                writeExt80(mem, dstPtr, nextAfterExt80(x, y));
+                Ext80 res = nextAfterExt80(x, y);
+                writeExt80(mem, dstPtr, res);
+                if (!ext80IsNaN(x) && !ext80IsNaN(y) && ext80ToLongDouble(x) != ext80ToLongDouble(y)) {
+                    if (!ext80IsInf(x) && ext80IsInf(res)) {
+                        raiseException(EXC_OVERFLOW | EXC_INEXACT);
+                    } else if ((res.signExp & 0x7FFFu) == 0u) {
+                        raiseException(EXC_UNDERFLOW | EXC_INEXACT);
+                    }
+                }
             } else if (fmt == FFDBL) {
                 uint64_t bx = readU64BE(mem, dstPtr);
                 uint64_t by = readU64BE(mem, srcPtr);
@@ -781,6 +789,10 @@ bool SaneFP::handleFP68K(M68kCPU& cpu, Memory& mem) {
                 uint64_t br = 0;
                 std::memcpy(&br, &res, sizeof(br));
                 writeU64BE(mem, dstPtr, br);
+                if (!std::isnan(dx) && !std::isnan(dy) && dx != dy) {
+                    if (!std::isinf(dx) && std::isinf(res)) raiseException(EXC_OVERFLOW | EXC_INEXACT);
+                    else if (((br >> 52) & 0x7FFu) == 0u) raiseException(EXC_UNDERFLOW | EXC_INEXACT);
+                }
             } else if (fmt == FFSGL) {
                 uint32_t bx = mem.read32(dstPtr);
                 uint32_t by = mem.read32(srcPtr);
@@ -791,6 +803,10 @@ bool SaneFP::handleFP68K(M68kCPU& cpu, Memory& mem) {
                 uint32_t br = 0;
                 std::memcpy(&br, &res, sizeof(br));
                 mem.write32(dstPtr, br);
+                if (!std::isnan(fx) && !std::isnan(fy) && fx != fy) {
+                    if (!std::isinf(fx) && std::isinf(res)) raiseException(EXC_OVERFLOW | EXC_INEXACT);
+                    else if (((br >> 23) & 0xFFu) == 0u) raiseException(EXC_UNDERFLOW | EXC_INEXACT);
+                }
             }
             return true;
         }
@@ -864,31 +880,40 @@ bool SaneFP::handleElems68K(M68kCPU& cpu, Memory& mem) {
             long double x = ext80ToLongDouble(readExt80(mem, dstPtr));
             if (x == -1.0L) raiseException(EXC_DIVBYZERO);
             else if (x < -1.0L) raiseException(EXC_INVALID);
-            writeExt80(mem, dstPtr, longDoubleToExt80(std::log1pl(x) / kLn2));
+            long double res = (x >= 0.5L) ? std::log2l(1.0L + x) : (std::log1pl(x) / kLn2);
+            writeExt80(mem, dstPtr, longDoubleToExt80(res));
             return true;
         }
         case 0x08: { // FEXPX: exp(dst)
             uint32_t dstPtr = cpu.pop32();
             long double x = ext80ToLongDouble(readExt80(mem, dstPtr));
-            writeExt80(mem, dstPtr, longDoubleToExt80(std::expl(x)));
+            long double res = std::expl(x);
+            if (std::isfinite(x) && std::isinf(res)) raiseException(EXC_OVERFLOW | EXC_INEXACT);
+            writeExt80(mem, dstPtr, longDoubleToExt80(res));
             return true;
         }
         case 0x0A: { // FEXP2X: 2^dst
             uint32_t dstPtr = cpu.pop32();
             long double x = ext80ToLongDouble(readExt80(mem, dstPtr));
-            writeExt80(mem, dstPtr, longDoubleToExt80(std::exp2l(x)));
+            long double res = std::exp2l(x);
+            if (std::isfinite(x) && std::isinf(res)) raiseException(EXC_OVERFLOW | EXC_INEXACT);
+            writeExt80(mem, dstPtr, longDoubleToExt80(res));
             return true;
         }
         case 0x0C: { // FEXP1X: exp(dst) - 1
             uint32_t dstPtr = cpu.pop32();
             long double x = ext80ToLongDouble(readExt80(mem, dstPtr));
-            writeExt80(mem, dstPtr, longDoubleToExt80(std::expm1l(x)));
+            long double res = std::expm1l(x);
+            if (std::isfinite(x) && std::isinf(res)) raiseException(EXC_OVERFLOW | EXC_INEXACT);
+            writeExt80(mem, dstPtr, longDoubleToExt80(res));
             return true;
         }
         case 0x0E: { // FEXP21X: 2^dst - 1
             uint32_t dstPtr = cpu.pop32();
             long double x = ext80ToLongDouble(readExt80(mem, dstPtr));
-            writeExt80(mem, dstPtr, longDoubleToExt80(std::expm1l(x * kLn2)));
+            long double res = (x >= 1.0L) ? (std::exp2l(x) - 1.0L) : std::expm1l(x * kLn2);
+            if (std::isfinite(x) && std::isinf(res)) raiseException(EXC_OVERFLOW | EXC_INEXACT);
+            writeExt80(mem, dstPtr, longDoubleToExt80(res));
             return true;
         }
         case 0x10: { // FXPWRI: dst (ext80) = dst ^ (*src int16)
@@ -940,6 +965,7 @@ bool SaneFP::handleElems68K(M68kCPU& cpu, Memory& mem) {
             } else if (n == 0.0L || r == 0.0L) {
                 res = 1.0L;
             } else if (r == -1.0L) {
+                if (n < 0.0L) raiseException(EXC_DIVBYZERO);
                 res = (n > 0.0L) ? 0.0L : std::numeric_limits<long double>::infinity();
             } else {
                 res = std::expl(n * std::log1pl(r));
@@ -963,8 +989,15 @@ bool SaneFP::handleElems68K(M68kCPU& cpu, Memory& mem) {
                 res = 0.0L;
             } else if (r == 0.0L) {
                 res = n;
+            } else if (r == -1.0L) {
+                if (n > 0.0L) {
+                    raiseException(EXC_DIVBYZERO);
+                    res = std::numeric_limits<long double>::infinity();
+                } else {
+                    res = -1.0L;
+                }
             } else if (std::isinf(r)) {
-                res = 0.0L;
+                res = (n < 0.0L) ? -std::numeric_limits<long double>::infinity() : 0.0L;
             } else {
                 res = -std::expm1l(-n * std::log1pl(r)) / r;
             }

@@ -1425,6 +1425,11 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
             if (showDevToolsWin_) focusDevToolsWin_ = true;
             return;
         }
+        // Keyboard Shortcuts cheat sheet (F1 when not typing in a text field)
+        if (sym == SDLK_F1 && !io.WantTextInput) {
+            showShortcutsWin_ = !showShortcutsWin_;
+            return;
+        }
         // Fullscreen Immersive Mode toggle (Ctrl+Shift+F works globally!)
         if (ctrl && shift && !alt && sym == SDLK_f) {
             setImmersiveMode(!immersiveMode_);
@@ -1846,6 +1851,8 @@ void ClassicMacApp::renderMainMenuBar() {
         if (ImGui::MenuItem("Snap to 2x (1024x684)")) snapWindowToScale(2);
         if (ImGui::MenuItem("Snap to 3x (1536x1026)")) snapWindowToScale(3);
         ImGui::Separator();
+        ImGui::MenuItem("Performance HUD (FPS / MIPS / Sparkline)", nullptr, &showPerfHud_);
+        ImGui::Separator();
         ImGui::MenuItem("Classic Platinum Bezel", nullptr, &bezel_);
         if (ImGui::BeginMenu("Monochrome Phosphor")) {
             if (ImGui::MenuItem("Classic P4 CRT (Cool White)", nullptr, phosphor_ == PhosphorMode::ClassicCRT))
@@ -1891,6 +1898,13 @@ void ClassicMacApp::renderMainMenuBar() {
         }
         ImGui::Separator();
         ImGui::MenuItem("Pause Guest CPU", "F5", &cpuPaused_);
+        ImGui::EndMenu();
+    }
+
+    if (ImGui::BeginMenu("Help")) {
+        if (ImGui::MenuItem("Keyboard Shortcuts...", "F1")) showShortcutsWin_ = true;
+        ImGui::Separator();
+        ImGui::MenuItem("Performance HUD Overlay", nullptr, &showPerfHud_);
         ImGui::EndMenu();
     }
 
@@ -3707,6 +3721,131 @@ void ClassicMacApp::updateHostMouseCursor(bool hideHostCursor, int imguiCursor) 
     }
 }
 
+void ClassicMacApp::renderPerfHudOverlay(int winW) {
+    if (!showPerfHud_) return;
+
+    uint64_t nowMs = static_cast<uint64_t>(SDL_GetTicks64());
+    uint64_t curInsns = desktop_.isRunningPPCApp()
+                            ? desktop_.ppcCpu().totalInstructions
+                            : cpu_.totalInstructions;
+    if (perfLastSampleMs_ != 0u && nowMs > perfLastSampleMs_) {
+        double dtMs = static_cast<double>(nowMs - perfLastSampleMs_);
+        float fMs = static_cast<float>(std::clamp(dtMs, 0.5, 250.0));
+        perfFrameMs_[static_cast<size_t>(perfFramePos_)] = fMs;
+        perfFramePos_ = (perfFramePos_ + 1) % static_cast<int>(perfFrameMs_.size());
+        double instFps = 1000.0 / std::max(0.5, dtMs);
+        perfSmoothFps_ = perfSmoothFps_ * 0.88 + instFps * 0.12;
+        if (curInsns >= perfLastInsns_) {
+            double mips = static_cast<double>(curInsns - perfLastInsns_) / (dtMs * 1000.0);
+            perfLiveMips_ = perfLiveMips_ * 0.75 + mips * 0.25;
+        }
+    }
+    perfLastSampleMs_ = nowMs;
+    perfLastInsns_ = curInsns;
+
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float hudW = 248.0f;
+    float topOff = immersiveMode_ ? 12.0f : static_cast<float>(menuBarH_ + 10);
+    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + static_cast<float>(winW) - hudW - 12.0f, vp->Pos.y + topOff),
+                            ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(hudW, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowViewport(vp->ID);
+    ImGui::SetNextWindowBgAlpha(0.76f);
+
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                             ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+                             ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+    if (ImGui::Begin("##PerfHudOverlay", &showPerfHud_, flags)) {
+        const char* archStr = desktop_.isRunningPPCApp()
+                                  ? "PowerPC G3 (PEF/CFM)"
+                                  : (desktop_.isRunning68kApp() ? "Motorola 68000 / 68020" : "Mac OS 7.5.5 Finder");
+        const char* depthStr = mem_.indexedColorMode()
+                                   ? "8-bit Indexed (256c)"
+                                   : (desktop_.colorMode() ? "24-bit Direct RGB" : "1-bit Classic B&W");
+        int lastIdx = (perfFramePos_ + static_cast<int>(perfFrameMs_.size()) - 1) % static_cast<int>(perfFrameMs_.size());
+        float curMs = perfFrameMs_[static_cast<size_t>(lastIdx)];
+
+        ImGui::TextColored(ImVec4(0.45f, 0.92f, 1.0f, 1.0f), "Performance HUD");
+        ImGui::SameLine(hudW - 26.0f);
+        if (ImGui::SmallButton("x##hudx")) showPerfHud_ = false;
+        ImGui::Separator();
+        ImGui::Text("FPS: %.1f  (%.1f ms)", perfSmoothFps_, curMs);
+        ImGui::Text("CPU: %s", archStr);
+        ImGui::Text("Throughput: %.2f MIPS%s", perfLiveMips_, cpuPaused_ ? " [PAUSED]" : "");
+        ImGui::Text("Display: %ux%u | %s", mem_.screenWidth(), mem_.screenHeight(), depthStr);
+
+        float ordered[60];
+        for (int i = 0; i < 60; ++i) {
+            ordered[i] = perfFrameMs_[static_cast<size_t>((perfFramePos_ + i) % 60)];
+        }
+        ImGui::PlotLines("##FrameSpark", ordered, 60, 0, "Frame Time (ms)", 0.0f, 50.0f, ImVec2(hudW - 16.0f, 44.0f));
+    }
+    ImGui::End();
+}
+
+void ClassicMacApp::renderShortcutsModal() {
+    if (!showShortcutsWin_) return;
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f),
+                            ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(560.0f, 420.0f), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Keyboard Shortcuts — ClassicMac Emulator", &showShortcutsWin_)) {
+        ImGui::End();
+        return;
+    }
+
+    auto renderGroup = [](const char* title, const std::pair<const char*, const char*>* rows, size_t count) {
+        ImGui::TextColored(ImVec4(0.45f, 0.88f, 1.0f, 1.0f), "%s", title);
+        if (ImGui::BeginTable(title, 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("Shortcut", ImGuiTableColumnFlags_WidthFixed, 145.0f);
+            ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+            for (size_t i = 0; i < count; ++i) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextColored(ImVec4(1.0f, 0.90f, 0.45f, 1.0f), "%s", rows[i].first);
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextUnformatted(rows[i].second);
+            }
+            ImGui::EndTable();
+        }
+        ImGui::Spacing();
+    };
+
+    static const std::pair<const char*, const char*> kEmuRows[] = {
+        {"Ctrl+O",       "Open Mac App, Disk Image (.dsk/.img), or Archive (.sit/.hqx)"},
+        {"Ctrl+Shift+S", "Save timestamped PNG Screenshot to current directory"},
+        {"Ctrl+Shift+F", "Toggle Fullscreen Immersive Mode (native Mac OS 7.5.5)"},
+        {"Ctrl+M",       "Toggle Color QuickDraw vs Classic 1-bit Monochrome"},
+        {"Ctrl+H",       "Toggle High-Resolution Daily Driver Mode (1024x684)"},
+        {"Ctrl+= / -",   "Zoom host window In (+25%) / Out (-20%)"},
+        {"Ctrl+G",       "Open GPU OpenGL GLSL Shader Modifiers window"},
+        {"Ctrl+K / R",   "Force Quit Running Guest App / Reset Macintosh"},
+        {"Ctrl+Q",       "Quit ClassicMac Emulator"},
+    };
+    static const std::pair<const char*, const char*> kDbgRows[] = {
+        {"Ctrl+D",       "Open Motorola 68000 / PowerPC Interactive Debugger"},
+        {"Ctrl+P",       "Jump directly to PowerPC G3/604 Debugger tab"},
+        {"Ctrl+E",       "Open Main Memory Viewer & Live Hex Editor"},
+        {"F5",           "Pause / Resume Guest CPU"},
+        {"F8 / F10 / F11", "PowerPC Step Over (F8) / Single Step (F10) / Step 10 (F11)"},
+        {"F12 / Ctrl+Shift+I", "Open MacWeb Browser DevTools (Console, Network, Elements)"},
+    };
+    static const std::pair<const char*, const char*> kMacRows[] = {
+        {"Cmd+T / Cmd+W", "MacWeb (PPC & 7.5): New Tab / Close Tab"},
+        {"Cmd+Shift+R",  "MacWeb (PPC & 7.5): Toggle Reader Mode"},
+        {"Cmd+L / Cmd+R", "MacWeb: Focus URL Bar / Reload Page"},
+        {"Cmd+C / X / V / A", "Classic Mac Clipboard Copy / Cut / Paste / Select All"},
+        {"F1",           "Toggle this Keyboard Shortcuts Cheat Sheet"},
+    };
+
+    renderGroup("Emulator, Display & Screenshots", kEmuRows, sizeof(kEmuRows) / sizeof(kEmuRows[0]));
+    renderGroup("Live CPU Debuggers & DevTools", kDbgRows, sizeof(kDbgRows) / sizeof(kDbgRows[0]));
+    renderGroup("Classic Mac OS & MacWeb Browser", kMacRows, sizeof(kMacRows) / sizeof(kMacRows[0]));
+
+    if (ImGui::Button("Close", ImVec2(100.0f, 0.0f))) showShortcutsWin_ = false;
+    ImGui::End();
+}
+
 void ClassicMacApp::renderImGui(int winW, int winH) {
     ImGui_ImplOpenGL2_NewFrame();
     ImGui_ImplSDL2_NewFrame();
@@ -3716,6 +3855,8 @@ void ClassicMacApp::renderImGui(int winW, int winH) {
         renderMainMenuBar();
         renderStatusBar(winW, winH);
     }
+    renderPerfHudOverlay(winW);
+    renderShortcutsModal();
     renderShaderWindow();
     renderDebuggerWindow();
     renderMemoryWindow();

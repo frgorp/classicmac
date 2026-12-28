@@ -434,6 +434,14 @@ private:
     bool ppcDisasmPin_ = false;
     uint32_t ppcDisasmAddr_ = 0;
     bool ppcFocusDisasmTab_ = false;
+    bool showPerfHud_ = false;
+    bool showShortcutsWin_ = false;
+    std::array<float, 60> perfFrameMs_{};
+    int perfFramePos_ = 0;
+    uint64_t perfLastSampleMs_ = 0;
+    uint64_t perfLastInsns_ = 0;
+    double perfLiveMips_ = 0.0;
+    double perfSmoothFps_ = 60.0;
     std::string screenshotNotice_;
     uint64_t screenshotNoticeUntilMs_ = 0;
     bool m68kPrevValid_ = false;
@@ -519,6 +527,8 @@ private:
     void renderDebuggerWindow();
     void renderMemoryWindow();
     void renderDevToolsWindow();
+    void renderPerfHudOverlay(int winW);
+    void renderShortcutsModal();
     void renderFileModal();
     void renderAlertModal();
 };

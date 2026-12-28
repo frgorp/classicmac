@@ -1,6 +1,8 @@
 #pragma once
 
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace mac {
 
@@ -45,6 +47,9 @@ struct EmulatorConfig {
     bool show_seconds = false;
     bool show_day_of_week = false;
     bool flash_separators = false;
+
+    // [bookmarks] (Embedded MacWeb 7.5 Bookmarks: {title, url})
+    std::vector<std::pair<std::string, std::string>> bookmarks;
 
     // [cpu]
     bool turboSpeed = true;

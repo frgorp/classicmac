@@ -211,6 +211,11 @@ public:
     void copyMask(uint32_t currentPort, uint32_t srcBitsPtr, uint32_t maskBitsPtr, uint32_t dstBitsPtr,
                   const MacRect& srcRect, const MacRect& maskRect, const MacRect& dstRect,
                   int16_t mode = srcCopy, uint32_t maskRgnH = 0);
+    void copyDeepMask(uint32_t currentPort, uint32_t srcBitsPtr, uint32_t maskBitsPtr, uint32_t dstBitsPtr,
+                      const MacRect& srcRect, const MacRect& maskRect, const MacRect& dstRect,
+                      int16_t mode = srcCopy, uint32_t maskRgnH = 0) {
+        copyMask(currentPort, srcBitsPtr, maskBitsPtr, dstBitsPtr, srcRect, maskRect, dstRect, mode, maskRgnH);
+    }
 
     // Direct host-buffer blit into active port (used by PictDecoder & PlotCIcon — zero RAM allocation!)
     void blitHostBufferToPort(uint32_t currentPort,

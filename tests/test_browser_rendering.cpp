@@ -3143,3 +3143,245 @@ TEST_F(BrowserRenderingFixture, ReaderModeExtractsArticleStripsChromeAndTogglesC
     web.selectAllText();
     EXPECT_NE(web.selectedText().find("NOISY_NAV_MENU_LINKS"), std::string::npos);
 }
+
+TEST_F(BrowserRenderingFixture, CssNestingAndContainerQueriesResponsiveComponents) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:nest_cq_s10",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; position:relative; }"
+        ".parent {"
+        "  position:absolute; left:10px; top:10px; width:140px; height:40px; background:#eeeeee;"
+        "  & .child { width:60px; height:30px; background:#1565c0; }"
+        "  &.active { border-left:8px solid #d32f2f; }"
+        "  .sub { position:absolute; left:70px; top:0; width:60px; height:30px; background:#00897b; }"
+        "}"
+        ".wide-box { position:absolute; left:10px; top:70px; width:420px; container-type:inline-size; }"
+        ".narrow-box { position:absolute; left:10px; top:120px; width:180px; container-name:sidebar; container-type:inline-size; }"
+        ".card { width:100px; height:36px; background:#cc0000; }"
+        "@container (min-width: 350px) { .card { background:#2e7d32; } }"
+        "@container sidebar (width <= 200px) { .card { background:#6a1b9a; } }"
+        "</style></head><body>"
+        "<div class='parent active'><div class='child'></div><div class='sub'></div></div>"
+        "<div class='wide-box'><div class='card'></div></div>"
+        "<div class='narrow-box'><div class='card'></div></div>"
+        "</body></html>", false);
+    web.render(vp, false);
+
+    // 1. CSS Nesting: &.active red left border (x=13, y=25), & .child blue (x=35, y=25), .sub teal (x=100, y=25)!
+    auto pBorder = readRGB(qd, 13, 25);
+    auto pChild  = readRGB(qd, 35, 25);
+    auto pSub    = readRGB(qd, 100, 25);
+    EXPECT_GT(pBorder.r, 180); EXPECT_LT(pBorder.g, 70);
+    EXPECT_GT(pChild.b, 160); EXPECT_LT(pChild.r, 60);
+    EXPECT_GT(pSub.g, 110); EXPECT_GT(pSub.b, 100); EXPECT_LT(pSub.r, 40);
+
+    // 2. @container queries: .wide-box (420px) card matches (min-width: 350px) -> green;
+    //    .narrow-box (180px, named sidebar) matches `sidebar (width <= 200px)` -> purple!
+    auto pWide   = readRGB(qd, 50, 88);
+    auto pNarrow = readRGB(qd, 50, 138);
+    EXPECT_NEAR(pWide.g, 125, 18); EXPECT_LT(pWide.r, 70);
+    EXPECT_NEAR(pNarrow.r, 106, 18); EXPECT_NEAR(pNarrow.b, 154, 18);
+}
+
+TEST_F(BrowserRenderingFixture, ConicGradientAndRepeatingLinearRadialGradients) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:grads_s10",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; position:relative; }"
+        ".pie { position:absolute; left:10px; top:10px; width:100px; height:100px; clip-path:circle(50% at 50% 50%);"
+        "  background: conic-gradient(from 0deg, #ff0000 0deg 120deg, #00cc00 120deg 240deg, #0000ff 240deg 360deg); }"
+        ".rlg { position:absolute; left:130px; top:10px; width:128px; height:50px;"
+        "  background: repeating-linear-gradient(90deg, #dd0000 0px 16px, #ffffff 16px 32px); }"
+        ".rrg { position:absolute; left:130px; top:72px; width:96px; height:96px;"
+        "  background: repeating-radial-gradient(circle, #0044dd 0px 12px, #ffee00 12px 24px); }"
+        "</style></head><body>"
+        "<div class='pie'></div><div class='rlg'></div><div class='rrg'></div>"
+        "</body></html>", false);
+    web.render(vp, false);
+
+    // 1. Conic gradient pie chart centered at (60, 60):
+    //    60deg (upper-right: 85, 45) -> red, 180deg (bottom: 60, 90) -> green, 300deg (upper-left: 35, 45) -> blue!
+    //    Corner (12, 12) outside circle(50%) stays clipped white!
+    auto pieRed   = readRGB(qd, 85, 45);
+    auto pieGreen = readRGB(qd, 60, 90);
+    auto pieBlue  = readRGB(qd, 35, 45);
+    auto pieClip  = readRGB(qd, 12, 12);
+    EXPECT_GT(pieRed.r, 220); EXPECT_LT(pieRed.g, 30);
+    EXPECT_GT(pieGreen.g, 180); EXPECT_LT(pieGreen.r, 30);
+    EXPECT_GT(pieBlue.b, 220); EXPECT_LT(pieBlue.r, 30);
+    EXPECT_GT(pieClip.r, 240); EXPECT_GT(pieClip.g, 240); EXPECT_GT(pieClip.b, 240);
+
+    // 2. repeating-linear-gradient: x=138 red, x=154 white, x=170 red, x=186 white!
+    auto r1 = readRGB(qd, 138, 35);
+    auto w1 = readRGB(qd, 154, 35);
+    auto r2 = readRGB(qd, 170, 35);
+    auto w2 = readRGB(qd, 186, 35);
+    EXPECT_GT(r1.r, 190); EXPECT_LT(r1.g, 40);
+    EXPECT_GT(w1.r, 235); EXPECT_GT(w1.g, 235); EXPECT_GT(w1.b, 235);
+    EXPECT_GT(r2.r, 190); EXPECT_LT(r2.g, 40);
+    EXPECT_GT(w2.r, 235); EXPECT_GT(w2.g, 235); EXPECT_GT(w2.b, 235);
+
+    // 3. repeating-radial-gradient centered at (178, 120): r=4 blue, r=18 yellow, r=30 blue!
+    auto rad0 = readRGB(qd, 182, 120);
+    auto rad1 = readRGB(qd, 196, 120);
+    auto rad2 = readRGB(qd, 208, 120);
+    EXPECT_GT(rad0.b, 170); EXPECT_LT(rad0.r, 50);
+    EXPECT_GT(rad1.r, 200); EXPECT_GT(rad1.g, 190); EXPECT_LT(rad1.b, 60);
+    EXPECT_GT(rad2.b, 170); EXPECT_LT(rad2.r, 50);
+}
+
+TEST_F(BrowserRenderingFixture, ExclusiveDetailsNameAccordionAndHtmlPopoverApi) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:acc_pop_s10",
+        "<!DOCTYPE html><html><body style='margin:0;padding:10px;background:#ffffff;color:#111111;position:relative;'>"
+        "<details id='d1' name='faq' open><summary>FAQ One</summary><p>FIRST_ACCORDION_BODY</p></details>"
+        "<details id='d2' name='faq'><summary>FAQ Two</summary><p>SECOND_ACCORDION_BODY</p></details>"
+        "<details id='d3' name='other' open><summary>Other Group</summary><p>OTHER_GROUP_BODY</p></details>"
+        "<button id='popBtn' type='button' popovertarget='pop1' style='position:absolute;left:260px;top:12px;width:120px;height:26px;'>Toggle Popover</button>"
+        "<div id='pop1' popover style='background:#e8f5e9;'><p>POPOVER_ONE_VISIBLE</p></div>"
+        "<div id='pop2' popover style='background:#fff3e0;'><p>POPOVER_TWO_VISIBLE</p></div>"
+        "<script>\n"
+        "window.popEvs = [];\n"
+        "var p1 = document.getElementById('pop1');\n"
+        "p1.addEventListener('beforetoggle', function(e){ window.popEvs.push('bt:' + e.oldState + '->' + e.newState); });\n"
+        "p1.addEventListener('toggle', function(e){ window.popEvs.push('tg:' + e.oldState + '->' + e.newState); });\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+
+    // 1. Initial state: d1 & d3 open, d2 closed, pop1 hidden!
+    web.selectAllText();
+    std::string initTxt = web.selectedText();
+    EXPECT_NE(initTxt.find("FIRST_ACCORDION_BODY"), std::string::npos);
+    EXPECT_EQ(initTxt.find("SECOND_ACCORDION_BODY"), std::string::npos);
+    EXPECT_NE(initTxt.find("OTHER_GROUP_BODY"), std::string::npos);
+    EXPECT_EQ(initTxt.find("POPOVER_ONE_VISIBLE"), std::string::npos);
+
+    // 2. Open d2 via JS -> automatically closes d1 (same name='faq'), while d3 (name='other') stays open!
+    web.evalConsole("document.getElementById('d2').open = true;");
+    EXPECT_EQ(web.evalConsole("document.getElementById('d1').open"), "false");
+    EXPECT_EQ(web.evalConsole("document.getElementById('d2').open"), "true");
+    EXPECT_EQ(web.evalConsole("document.getElementById('d3').open"), "true");
+    web.render(vp, false);
+    web.selectAllText();
+    std::string accTxt = web.selectedText();
+    EXPECT_EQ(accTxt.find("FIRST_ACCORDION_BODY"), std::string::npos);
+    EXPECT_NE(accTxt.find("SECOND_ACCORDION_BODY"), std::string::npos);
+    EXPECT_NE(accTxt.find("OTHER_GROUP_BODY"), std::string::npos);
+
+    // 3. Click <button popovertarget="pop1"> at (300, 24) -> shows pop1, fires beforetoggle + toggle, paints visible!
+    EXPECT_TRUE(web.handleClick(300, 24, vp, false));
+    EXPECT_EQ(web.evalConsole("window.popEvs.join(',')"), "bt:closed->open,tg:closed->open");
+    web.render(vp, false);
+    web.selectAllText();
+    EXPECT_NE(web.selectedText().find("POPOVER_ONE_VISIBLE"), std::string::npos);
+
+    // 4. showPopover() on pop2 auto-closes pop1 (both popover='auto') & togglePopover(false) hides pop2!
+    web.evalConsole("document.getElementById('pop2').showPopover();");
+    web.render(vp, false);
+    web.selectAllText();
+    EXPECT_EQ(web.selectedText().find("POPOVER_ONE_VISIBLE"), std::string::npos);
+    EXPECT_NE(web.selectedText().find("POPOVER_TWO_VISIBLE"), std::string::npos);
+    EXPECT_EQ(web.evalConsole("document.getElementById('pop2').togglePopover(false)"), "false");
+    web.render(vp, false);
+    web.selectAllText();
+    EXPECT_EQ(web.selectedText().find("POPOVER_TWO_VISIBLE"), std::string::npos);
+}
+
+TEST_F(BrowserRenderingFixture, FormDataStyleSheetsQueueMicrotaskAndNavigatorClipboard) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s10-apis",
+        "<!DOCTYPE html><html><head><style id='st0'>"
+        "#dynBox { width: 80px; height: 40px; background-color: #cc0000; }"
+        "</style></head><body style='margin:0;padding:8px;background:#ffffff;'>"
+        "<div id='dynBox'></div>"
+        "<form id='fdForm'>"
+        "  <input name='user' value='macfan'>"
+        "  <input type='checkbox' name='agree' value='yes' checked>"
+        "  <input type='checkbox' name='skipme' value='no'>"
+        "  <button type='submit' name='sub'>Send</button>"
+        "</form>"
+        "<script>\n"
+        "// 1. FormData(formEl) + CRUD + fetch({body: fd})\n"
+        "var fd = new FormData(document.getElementById('fdForm'));\n"
+        "fd.append('tag', 'ppc');\n"
+        "fd.append('tag', '68k');\n"
+        "window.fdUser = fd.get('user');\n"
+        "window.fdAgree = fd.get('agree');\n"
+        "window.fdSkip = fd.has('skipme');\n"
+        "window.fdTags = fd.getAll('tag').join(',');\n"
+        "fd.set('user', 'classicmac');\n"
+        "window.fdUpdated = fd.get('user') + '|' + fd.keys().join(',');\n"
+        "// 2. queueMicrotask ordering\n"
+        "window.qmOrder = ['sync1'];\n"
+        "queueMicrotask(function(){ window.qmOrder.push('micro1'); });\n"
+        "window.qmOrder.push('sync2');\n"
+        "// 3. navigator.clipboard writeText / readText\n"
+        "navigator.clipboard.writeText('Mac OS 7.5.5 Clipboard').then(function() {\n"
+        "  return navigator.clipboard.readText();\n"
+        "}).then(function(t) { window.clipRead = t; });\n"
+        "// 4. document.styleSheets cssRules + insertRule\n"
+        "window.sheetCount = document.styleSheets.length;\n"
+        "window.initRules = document.styleSheets[0].cssRules.length;\n"
+        "document.styleSheets[0].insertRule('#dynBox { background-color: #00aa44; }', 1);\n"
+        "window.afterInsertRules = document.styleSheets[0].cssRules.length;\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+
+    EXPECT_EQ(web.evalConsole("window.fdUser"), "macfan");
+    EXPECT_EQ(web.evalConsole("window.fdAgree"), "yes");
+    EXPECT_EQ(web.evalConsole("window.fdSkip"), "false");
+    EXPECT_EQ(web.evalConsole("window.fdTags"), "ppc,68k");
+    EXPECT_EQ(web.evalConsole("window.fdUpdated"), "classicmac|agree,tag,tag,user");
+    EXPECT_EQ(web.evalConsole("window.qmOrder.join(',')"), "sync1,sync2,micro1");
+    EXPECT_EQ(web.evalConsole("window.clipRead"), "Mac OS 7.5.5 Clipboard");
+    EXPECT_EQ(web.evalConsole("window.sheetCount"), "1");
+    EXPECT_EQ(web.evalConsole("window.initRules"), "1");
+    EXPECT_EQ(web.evalConsole("window.afterInsertRules"), "2");
+
+    // insertRule painted #dynBox green (#00aa44); deleteRule(1) reverts #dynBox back to red (#cc0000)!
+    auto greenPx = readRGB(qd, 30, 25);
+    EXPECT_GT(greenPx.g, 140); EXPECT_LT(greenPx.r, 40);
+    web.evalConsole("document.styleSheets[0].deleteRule(1);");
+    web.render(vp, false);
+    auto redPx = readRGB(qd, 30, 25);
+    EXPECT_GT(redPx.r, 170); EXPECT_LT(redPx.g, 40);
+}
+
+TEST_F(BrowserRenderingFixture, ViewPageSourceSyntaxHighlightingAndPageInfoReport) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/hello",
+        "<!DOCTYPE html>\n<html><head><title>MacWeb Info Test</title></head>\n"
+        "<body><!-- Classic Comment -->\n"
+        "<h1 id=\"hdr\">Hello &amp; Welcome</h1>\n"
+        "<a href=\"https://example.org\">Link</a>\n"
+        "<form><input name=\"q\"></form>\n"
+        "</body></html>", false);
+    web.render(vp, false);
+
+    std::string vsHtml = web.buildViewSourceHtml();
+    EXPECT_NE(vsHtml.find("View Page Source"), std::string::npos);
+    EXPECT_NE(vsHtml.find("class='hl-tag'"), std::string::npos);
+    EXPECT_NE(vsHtml.find("class='hl-attr'"), std::string::npos);
+    EXPECT_NE(vsHtml.find("class='hl-val'"), std::string::npos);
+    EXPECT_NE(vsHtml.find("class='hl-com'"), std::string::npos);
+    EXPECT_NE(vsHtml.find("class='hl-ent'"), std::string::npos);
+    EXPECT_NE(vsHtml.find("vs-ln'>4<"), std::string::npos);
+
+    std::string piHtml = web.buildPageInfoHtml();
+    EXPECT_NE(piHtml.find("MacWeb Info Test"), std::string::npos);
+    EXPECT_NE(piHtml.find("https://classic.example/hello"), std::string::npos);
+    EXPECT_NE(piHtml.find("HTTPS / TLS Encrypted"), std::string::npos);
+    EXPECT_NE(piHtml.find("1 links"), std::string::npos);
+    EXPECT_NE(piHtml.find("1 forms"), std::string::npos);
+
+    // Render both views cleanly without crashing!
+    web.loadHtml("view-source:https://classic.example/hello", vsHtml, false);
+    web.render(vp, false);
+    web.selectAllText();
+    EXPECT_NE(web.selectedText().find("Classic Comment"), std::string::npos);
+
+    web.loadHtml("about:page-info", piHtml, false);
+    web.render(vp, false);
+    web.selectAllText();
+    EXPECT_NE(web.selectedText().find("HTTPS / TLS Encrypted"), std::string::npos);
+}

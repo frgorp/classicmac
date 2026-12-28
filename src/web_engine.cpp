@@ -113,6 +113,21 @@ dd { display: block; margin: 0 0 6px 28px; }
 output { display: inline; font-weight: 600; }
 time { display: inline; }
 main, nav, header, footer, section, article, aside, hgroup, search { display: block; }
+[popover] { display: none; }
+[popover][data-mw-popover-open="1"] {
+  display: block;
+  position: fixed;
+  left: 22%;
+  right: 22%;
+  top: 64px;
+  padding: 14px 18px;
+  background-color: #ffffff;
+  color: #1f2328;
+  border: 1px solid #3c5480;
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  z-index: 9998;
+}
 [hidden] { display: none !important; }
 )CSS";
 
@@ -163,6 +178,21 @@ dd { display: block; margin: 0 0 6px 28px; }
 output { display: inline; font-weight: 600; }
 time { display: inline; }
 main, nav, header, footer, section, article, aside, hgroup, search { display: block; }
+[popover] { display: none; }
+[popover][data-mw-popover-open="1"] {
+  display: block;
+  position: fixed;
+  left: 22%;
+  right: 22%;
+  top: 64px;
+  padding: 14px 18px;
+  background-color: #ffffff;
+  color: #1f2328;
+  border: 1px solid #3c5480;
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  z-index: 9998;
+}
 [hidden] { display: none !important; }
 )CSS";
 
@@ -2695,6 +2725,7 @@ static bool evaluateCssSupportsDeclaration(const std::string& rawProp, const std
         "border-block-end-width", "border-block-end-style", "border-block-end-color",
         "animation", "animation-name", "animation-duration", "animation-timing-function",
         "animation-delay", "animation-iteration-count", "animation-direction", "animation-fill-mode",
+        "container", "container-type", "container-name",
         "flex", "flex-direction", "flex-wrap", "flex-flow", "flex-grow", "flex-shrink", "flex-basis",
         "justify-content", "justify-items", "justify-self", "align-items", "align-content", "align-self",
         "place-items", "place-content", "place-self", "gap", "row-gap", "column-gap", "grid-gap",
@@ -3378,11 +3409,605 @@ static std::string expandCssIsWhereSelectors(const std::string& css, int depth =
     return out;
 }
 
-// Resolve @supports, :is()/:where(), logical properties, color-mix(), @media calc(...), CSS Generated Content alt-text, min()/max()/clamp(), letter-spacing, small-caps, and place-*!
+// =========================================================================
+// CSS Nesting (& / nested rules) & @container Queries Preprocessor
+// =========================================================================
+static std::vector<std::string> splitSelectorCommaList(const std::string& s) {
+    std::vector<std::string> out;
+    int d = 0;
+    size_t st = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '(' || s[i] == '[') ++d;
+        else if ((s[i] == ')' || s[i] == ']') && d > 0) --d;
+        else if (s[i] == ',' && d == 0) {
+            std::string p = trimASCII(s.substr(st, i - st));
+            if (!p.empty()) out.push_back(std::move(p));
+            st = i + 1;
+        }
+    }
+    std::string tail = trimASCII(s.substr(st));
+    if (!tail.empty()) out.push_back(std::move(tail));
+    return out;
+}
+
+static std::string combineNestedSelectors(const std::string& parentSel, const std::string& childSel) {
+    auto parents = splitSelectorCommaList(parentSel);
+    auto children = splitSelectorCommaList(childSel);
+    if (parents.empty()) return childSel;
+    if (children.empty()) return parentSel;
+    std::string out;
+    size_t count = 0;
+    for (const auto& p : parents) {
+        for (const auto& c : children) {
+            if (count >= 64) break;
+            std::string combined;
+            if (c.find('&') != std::string::npos) {
+                size_t pos = 0;
+                while (pos < c.size()) {
+                    size_t amp = c.find('&', pos);
+                    if (amp == std::string::npos) {
+                        combined.append(c, pos, c.size() - pos);
+                        break;
+                    }
+                    combined.append(c, pos, amp - pos);
+                    combined += p;
+                    pos = amp + 1;
+                }
+            } else {
+                combined = p + " " + c;
+            }
+            if (!out.empty()) out += ", ";
+            out += combined;
+            ++count;
+        }
+    }
+    return out;
+}
+
+static size_t findMatchingCssBrace(const std::string& css, size_t openBrace) {
+    int bd = 1;
+    size_t j = openBrace + 1;
+    bool inStr = false;
+    char strCh = 0;
+    while (j < css.size() && bd > 0) {
+        char ch = css[j];
+        if (inStr) {
+            if (ch == '\\' && j + 1 < css.size()) { j += 2; continue; }
+            if (ch == strCh) inStr = false;
+        } else {
+            if (ch == '"' || ch == '\'') { inStr = true; strCh = ch; }
+            else if (ch == '/' && j + 1 < css.size() && css[j + 1] == '*') {
+                size_t ce = css.find("*/", j + 2);
+                if (ce == std::string::npos) return std::string::npos;
+                j = ce + 2;
+                continue;
+            } else if (ch == '{') ++bd;
+            else if (ch == '}') --bd;
+        }
+        ++j;
+    }
+    return (bd == 0) ? (j - 1) : std::string::npos;
+}
+
+static std::string flattenCssRuleBody(const std::string& parentSel, const std::string& body, int depth);
+
+static std::string flattenCssNesting(const std::string& css, int depth = 0) {
+    if (depth > 8) return css;
+    // Fast check: only process if brace depth reaches >= 2 (meaning nested rules or @-blocks exist)
+    {
+        int bd = 0, maxBd = 0;
+        bool inStr = false;
+        char strCh = 0;
+        for (size_t k = 0; k < css.size(); ++k) {
+            char ch = css[k];
+            if (inStr) {
+                if (ch == '\\' && k + 1 < css.size()) { ++k; continue; }
+                if (ch == strCh) inStr = false;
+            } else {
+                if (ch == '"' || ch == '\'') { inStr = true; strCh = ch; }
+                else if (ch == '{') { if (++bd > maxBd) maxBd = bd; if (maxBd >= 2) break; }
+                else if (ch == '}' && bd > 0) --bd;
+            }
+        }
+        if (maxBd < 2) return css;
+    }
+
+    std::string out;
+    out.reserve(css.size() + 64);
+    size_t pos = 0;
+    while (pos < css.size()) {
+        while (pos < css.size()) {
+            if (std::isspace(static_cast<unsigned char>(css[pos]))) { out.push_back(css[pos++]); }
+            else if (pos + 1 < css.size() && css[pos] == '/' && css[pos + 1] == '*') {
+                size_t ce = css.find("*/", pos + 2);
+                if (ce == std::string::npos) { out.append(css, pos, css.size() - pos); return out; }
+                out.append(css, pos, ce + 2 - pos);
+                pos = ce + 2;
+            } else break;
+        }
+        if (pos >= css.size()) break;
+        size_t hdrStart = pos;
+        bool inStr = false;
+        char strCh = 0;
+        while (pos < css.size()) {
+            char ch = css[pos];
+            if (inStr) {
+                if (ch == '\\' && pos + 1 < css.size()) { pos += 2; continue; }
+                if (ch == strCh) inStr = false;
+            } else {
+                if (ch == '"' || ch == '\'') { inStr = true; strCh = ch; }
+                else if (ch == '{' || ch == ';') break;
+            }
+            ++pos;
+        }
+        if (pos >= css.size() || css[pos] == ';') {
+            size_t endP = (pos < css.size()) ? (pos + 1) : css.size();
+            out.append(css, hdrStart, endP - hdrStart);
+            pos = endP;
+            continue;
+        }
+        std::string hdr = trimASCII(css.substr(hdrStart, pos - hdrStart));
+        size_t closeB = findMatchingCssBrace(css, pos);
+        if (closeB == std::string::npos) {
+            out.append(css, hdrStart, css.size() - hdrStart);
+            break;
+        }
+        std::string body = css.substr(pos + 1, closeB - pos - 1);
+        pos = closeB + 1;
+
+        if (!hdr.empty() && hdr[0] == '@') {
+            std::string lhdr = toLowerASCII(hdr);
+            out += hdr + "{";
+            if (lhdr.rfind("@keyframes", 0) == 0 || lhdr.rfind("@-webkit-keyframes", 0) == 0 ||
+                lhdr.rfind("@font-face", 0) == 0) {
+                out += body;
+            } else {
+                out += flattenCssNesting(body, depth + 1);
+            }
+            out += "}";
+        } else {
+            out += flattenCssRuleBody(hdr, body, depth + 1);
+        }
+    }
+    return out;
+}
+
+static std::string flattenCssRuleBody(const std::string& parentSel, const std::string& body, int depth) {
+    if (depth > 8 || body.find('{') == std::string::npos) {
+        return parentSel + "{" + body + "}";
+    }
+    std::string directDecls;
+    std::string nestedOut;
+    size_t pos = 0;
+    while (pos < body.size()) {
+        while (pos < body.size()) {
+            if (std::isspace(static_cast<unsigned char>(body[pos]))) ++pos;
+            else if (pos + 1 < body.size() && body[pos] == '/' && body[pos + 1] == '*') {
+                size_t ce = body.find("*/", pos + 2);
+                if (ce == std::string::npos) { pos = body.size(); break; }
+                pos = ce + 2;
+            } else break;
+        }
+        if (pos >= body.size()) break;
+        size_t itemStart = pos;
+        int paren = 0;
+        bool inStr = false;
+        char strCh = 0;
+        while (pos < body.size()) {
+            char ch = body[pos];
+            if (inStr) {
+                if (ch == '\\' && pos + 1 < body.size()) { pos += 2; continue; }
+                if (ch == strCh) inStr = false;
+            } else {
+                if (ch == '"' || ch == '\'') { inStr = true; strCh = ch; }
+                else if (ch == '(') ++paren;
+                else if (ch == ')' && paren > 0) --paren;
+                else if (paren == 0 && (ch == ';' || ch == '{')) break;
+            }
+            ++pos;
+        }
+        if (pos >= body.size() || body[pos] == ';') {
+            size_t endP = (pos < body.size()) ? (pos + 1) : body.size();
+            std::string decl = trimASCII(body.substr(itemStart, endP - itemStart));
+            if (!decl.empty()) {
+                directDecls += decl;
+                if (decl.back() != ';') directDecls.push_back(';');
+            }
+            pos = endP;
+        } else {
+            // Nested block: subSel { subBody } or nested @media/@supports/@container { ... }
+            std::string subHdr = trimASCII(body.substr(itemStart, pos - itemStart));
+            size_t closeB = findMatchingCssBrace(body, pos);
+            if (closeB == std::string::npos) break;
+            std::string subBody = body.substr(pos + 1, closeB - pos - 1);
+            pos = closeB + 1;
+            if (!subHdr.empty() && subHdr[0] == '@') {
+                nestedOut += "\n" + subHdr + "{" + flattenCssRuleBody(parentSel, subBody, depth + 1) + "}";
+            } else {
+                std::string flatSel = combineNestedSelectors(parentSel, subHdr);
+                nestedOut += "\n" + flattenCssRuleBody(flatSel, subBody, depth + 1);
+            }
+        }
+    }
+    std::string res;
+    if (!trimASCII(directDecls).empty()) {
+        res += parentSel + "{" + directDecls + "}";
+    }
+    res += nestedOut;
+    return res;
+}
+
+struct CssContainerInfo {
+    std::string name;
+    std::string selector;
+    double widthPx = 0.0;
+    double heightPx = 0.0;
+};
+
+static double parseCssLengthForContainer(const std::string& raw, double refPx, double vw, double vh) {
+    std::string s = toLowerASCII(trimASCII(raw));
+    if (s.empty() || s == "auto" || s == "none") return -1.0;
+    char* ep = nullptr;
+    double v = std::strtod(s.c_str(), &ep);
+    if (!ep || ep == s.c_str() || !std::isfinite(v)) return -1.0;
+    std::string u = trimASCII(ep);
+    if (u.empty() || u == "px") return v;
+    if (u == "%") return (v / 100.0) * refPx;
+    if (u == "vw") return (v / 100.0) * vw;
+    if (u == "vh") return (v / 100.0) * vh;
+    if (u == "em" || u == "rem") return v * 16.0;
+    return v;
+}
+
+static bool evalContainerQueryCondition(const std::string& rawCond, double cw, double ch, double vw, double vh, int depth = 0) {
+    if (depth > 12) return false;
+    std::string s = trimASCII(rawCond);
+    if (s.empty()) return true;
+    while (s.size() >= 2 && s.front() == '(' && s.back() == ')') {
+        int d = 0;
+        bool early = false;
+        for (size_t i = 0; i + 1 < s.size(); ++i) {
+            if (s[i] == '(') ++d;
+            else if (s[i] == ')') { if (--d == 0) { early = true; break; } }
+        }
+        if (early || d != 1) break;
+        s = trimASCII(s.substr(1, s.size() - 2));
+    }
+    std::string low = toLowerASCII(s);
+    auto isSep = [](char c) { return std::isspace(static_cast<unsigned char>(c)) || c == '(' || c == ')'; };
+
+    // Top-level OR
+    {
+        int d = 0;
+        size_t st = 0;
+        std::vector<std::string> parts;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '(') ++d;
+            else if (s[i] == ')') --d;
+            else if (d == 0 && i + 2 <= low.size() && low.compare(i, 2, "or") == 0 &&
+                     (i == 0 || isSep(low[i - 1])) && (i + 2 == low.size() || isSep(low[i + 2]))) {
+                parts.push_back(s.substr(st, i - st));
+                st = i + 2;
+                i += 1;
+            }
+        }
+        if (!parts.empty()) {
+            parts.push_back(s.substr(st));
+            for (const auto& p : parts) if (evalContainerQueryCondition(p, cw, ch, vw, vh, depth + 1)) return true;
+            return false;
+        }
+    }
+    // Top-level AND
+    {
+        int d = 0;
+        size_t st = 0;
+        std::vector<std::string> parts;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '(') ++d;
+            else if (s[i] == ')') --d;
+            else if (d == 0 && i + 3 <= low.size() && low.compare(i, 3, "and") == 0 &&
+                     (i == 0 || isSep(low[i - 1])) && (i + 3 == low.size() || isSep(low[i + 3]))) {
+                parts.push_back(s.substr(st, i - st));
+                st = i + 3;
+                i += 2;
+            }
+        }
+        if (!parts.empty()) {
+            parts.push_back(s.substr(st));
+            for (const auto& p : parts) if (!evalContainerQueryCondition(p, cw, ch, vw, vh, depth + 1)) return false;
+            return true;
+        }
+    }
+    if (low.size() > 3 && low.compare(0, 3, "not") == 0 && isSep(low[3])) {
+        return !evalContainerQueryCondition(s.substr(3), cw, ch, vw, vh, depth + 1);
+    }
+
+    // Legacy colon syntax: (min-width: 400px), (max-width: 350px), (min-inline-size: ...), (min-height: ...)
+    size_t colon = low.find(':');
+    if (colon != std::string::npos) {
+        std::string feat = trimASCII(low.substr(0, colon));
+        std::string valS = trimASCII(low.substr(colon + 1));
+        if (feat == "min-width" || feat == "min-inline-size") {
+            double v = parseCssLengthForContainer(valS, vw, vw, vh);
+            return v >= 0.0 && cw + 0.01 >= v;
+        }
+        if (feat == "max-width" || feat == "max-inline-size") {
+            double v = parseCssLengthForContainer(valS, vw, vw, vh);
+            return v >= 0.0 && cw - 0.01 <= v;
+        }
+        if (feat == "width" || feat == "inline-size") {
+            double v = parseCssLengthForContainer(valS, vw, vw, vh);
+            return v >= 0.0 && std::fabs(cw - v) < 1.0;
+        }
+        if (feat == "min-height" || feat == "min-block-size") {
+            double v = parseCssLengthForContainer(valS, vh, vw, vh);
+            return v >= 0.0 && ch + 0.01 >= v;
+        }
+        if (feat == "max-height" || feat == "max-block-size") {
+            double v = parseCssLengthForContainer(valS, vh, vw, vh);
+            return v >= 0.0 && ch - 0.01 <= v;
+        }
+        if (feat == "orientation") {
+            return (valS == "landscape") ? (cw >= ch) : (ch > cw);
+        }
+        return false;
+    }
+
+    // Modern CSS range syntax: (width >= 400px), (300px <= width <= 600px), (inline-size < 320px)
+    auto cmpOp = [](double a, const std::string& op, double b) -> bool {
+        if (op == ">=") return a + 0.01 >= b;
+        if (op == ">")  return a > b + 0.01;
+        if (op == "<=") return a - 0.01 <= b;
+        if (op == "<")  return a + 0.01 < b;
+        if (op == "=")  return std::fabs(a - b) < 1.0;
+        return false;
+    };
+    auto evalAtomVal = [&](const std::string& tok, double& outV) -> bool {
+        std::string t = trimASCII(tok);
+        if (t == "width" || t == "inline-size") { outV = cw; return true; }
+        if (t == "height" || t == "block-size") { outV = ch; return true; }
+        double v = parseCssLengthForContainer(t, vw, vw, vh);
+        if (v >= 0.0) { outV = v; return true; }
+        return false;
+    };
+
+    // Tokenize around <=, >=, <, >, =
+    std::vector<std::string> toks;
+    size_t i = 0;
+    while (i < low.size()) {
+        while (i < low.size() && std::isspace(static_cast<unsigned char>(low[i]))) ++i;
+        if (i >= low.size()) break;
+        if (low[i] == '<' || low[i] == '>' || low[i] == '=') {
+            std::string op(1, low[i++]);
+            if (i < low.size() && low[i] == '=') op.push_back(low[i++]);
+            toks.push_back(op);
+        } else {
+            size_t st = i;
+            while (i < low.size() && !std::isspace(static_cast<unsigned char>(low[i])) &&
+                   low[i] != '<' && low[i] != '>' && low[i] != '=') ++i;
+            toks.push_back(low.substr(st, i - st));
+        }
+    }
+    if (toks.size() == 3) {
+        double a = 0.0, b = 0.0;
+        if (evalAtomVal(toks[0], a) && evalAtomVal(toks[2], b)) return cmpOp(a, toks[1], b);
+    } else if (toks.size() == 5) {
+        double a = 0.0, b = 0.0, c = 0.0;
+        if (evalAtomVal(toks[0], a) && evalAtomVal(toks[2], b) && evalAtomVal(toks[4], c)) {
+            return cmpOp(a, toks[1], b) && cmpOp(b, toks[3], c);
+        }
+    }
+    return false;
+}
+
+static std::string scopeCssRulesToSelector(const std::string& css, const std::string& scopeSel) {
+    if (scopeSel.empty()) return css;
+    std::string out;
+    out.reserve(css.size() + 64);
+    size_t pos = 0;
+    while (pos < css.size()) {
+        while (pos < css.size() && std::isspace(static_cast<unsigned char>(css[pos]))) out.push_back(css[pos++]);
+        if (pos >= css.size()) break;
+        size_t hdrStart = pos;
+        while (pos < css.size() && css[pos] != '{' && css[pos] != ';') ++pos;
+        if (pos >= css.size() || css[pos] == ';') {
+            size_t endP = (pos < css.size()) ? (pos + 1) : css.size();
+            out.append(css, hdrStart, endP - hdrStart);
+            pos = endP;
+            continue;
+        }
+        std::string hdr = trimASCII(css.substr(hdrStart, pos - hdrStart));
+        size_t closeB = findMatchingCssBrace(css, pos);
+        if (closeB == std::string::npos) { out.append(css, hdrStart, css.size() - hdrStart); break; }
+        std::string body = css.substr(pos + 1, closeB - pos - 1);
+        pos = closeB + 1;
+        if (!hdr.empty() && hdr[0] == '@') {
+            out += hdr + "{" + scopeCssRulesToSelector(body, scopeSel) + "}";
+        } else {
+            auto sels = splitSelectorCommaList(hdr);
+            std::string scopedHdr;
+            for (const auto& sel : sels) {
+                if (!scopedHdr.empty()) scopedHdr += ", ";
+                if (sel == scopeSel || sel.rfind(scopeSel + " ", 0) == 0 ||
+                    sel.rfind(scopeSel + ">", 0) == 0 || sel.rfind(scopeSel + ".", 0) == 0) {
+                    scopedHdr += sel;
+                } else {
+                    scopedHdr += scopeSel + " " + sel;
+                }
+            }
+            out += scopedHdr + "{" + body + "}";
+        }
+    }
+    return out;
+}
+
+static std::string resolveCssContainerQueriesInCss(
+    const std::string& css,
+    const std::vector<CssContainerInfo>& containers,
+    double viewportW, double viewportH, int depth = 0) {
+    if (depth > 6) return css;
+    std::string low = toLowerASCII(css);
+    if (low.find("@container") == std::string::npos) return css;
+    std::string out;
+    out.reserve(css.size() + 64);
+    size_t pos = 0;
+    while (pos < css.size()) {
+        size_t cp = low.find("@container", pos);
+        if (cp == std::string::npos) {
+            out.append(css, pos, css.size() - pos);
+            break;
+        }
+        out.append(css, pos, cp - pos);
+        size_t ob = css.find('{', cp + 10);
+        if (ob == std::string::npos) { out.append(css, cp, css.size() - cp); break; }
+        size_t cb = findMatchingCssBrace(css, ob);
+        if (cb == std::string::npos) { out.append(css, cp, css.size() - cp); break; }
+        std::string prelude = trimASCII(css.substr(cp + 10, ob - (cp + 10)));
+        std::string body = css.substr(ob + 1, cb - ob - 1);
+        pos = cb + 1;
+
+        // Parse optional container-name before '(' or `not (`
+        std::string targetName;
+        std::string cond = prelude;
+        size_t lp = prelude.find('(');
+        if (lp != std::string::npos && lp > 0) {
+            std::string before = trimASCII(prelude.substr(0, lp));
+            std::string lbefore = toLowerASCII(before);
+            if (lbefore != "not") {
+                // Could be "sidebar" or "sidebar not"
+                size_t sp = before.find_first_of(" \t\r\n");
+                if (sp == std::string::npos) {
+                    targetName = before;
+                    cond = trimASCII(prelude.substr(lp));
+                } else {
+                    targetName = before.substr(0, sp);
+                    cond = trimASCII(before.substr(sp + 1) + " " + prelude.substr(lp));
+                }
+            }
+        }
+
+        if (containers.empty()) {
+            if (targetName.empty() && evalContainerQueryCondition(cond, viewportW, viewportH, viewportW, viewportH)) {
+                out += resolveCssContainerQueriesInCss(body, containers, viewportW, viewportH, depth + 1);
+            }
+        } else {
+            for (const auto& c : containers) {
+                if (!targetName.empty() && c.name != targetName) continue;
+                if (evalContainerQueryCondition(cond, c.widthPx, c.heightPx, viewportW, viewportH)) {
+                    std::string inner = resolveCssContainerQueriesInCss(body, containers, viewportW, viewportH, depth + 1);
+                    out += scopeCssRulesToSelector(inner, c.selector) + "\n";
+                }
+            }
+        }
+    }
+    return out;
+}
+
+static std::vector<CssContainerInfo> collectDeclaredContainers(const std::string& html, double vw, double vh) {
+    std::vector<CssContainerInfo> out;
+    std::string lhtml = toLowerASCII(html);
+    if (lhtml.find("container") == std::string::npos) return out;
+
+    auto extractFromDecls = [&](const std::string& sel, const std::string& declStr) {
+        std::string cType, cName;
+        double wPx = -1.0, hPx = -1.0;
+        size_t i = 0;
+        while (i < declStr.size()) {
+            size_t semi = declStr.find(';', i);
+            if (semi == std::string::npos) semi = declStr.size();
+            std::string d = declStr.substr(i, semi - i);
+            i = semi + 1;
+            size_t col = d.find(':');
+            if (col == std::string::npos) continue;
+            std::string k = toLowerASCII(trimASCII(d.substr(0, col)));
+            std::string v = trimASCII(d.substr(col + 1));
+            std::string lv = toLowerASCII(v);
+            if (k == "container-type") {
+                cType = lv;
+            } else if (k == "container-name") {
+                cName = v;
+            } else if (k == "container") {
+                size_t sl = v.find('/');
+                if (sl != std::string::npos) {
+                    cName = trimASCII(v.substr(0, sl));
+                    cType = toLowerASCII(trimASCII(v.substr(sl + 1)));
+                } else {
+                    cName = v;
+                    cType = "inline-size";
+                }
+            } else if (k == "width" || k == "inline-size") {
+                double pv = parseCssLengthForContainer(v, vw, vw, vh);
+                if (pv > 0.0) wPx = pv;
+            } else if (k == "max-width" || k == "max-inline-size") {
+                double pv = parseCssLengthForContainer(v, vw, vw, vh);
+                if (pv > 0.0 && (wPx < 0.0 || pv < wPx)) wPx = pv;
+            } else if (k == "height" || k == "block-size") {
+                double pv = parseCssLengthForContainer(v, vh, vw, vh);
+                if (pv > 0.0) hPx = pv;
+            }
+        }
+        if (cType.find("inline-size") != std::string::npos || cType == "size") {
+            out.push_back({cName, sel, (wPx > 0.0) ? wPx : vw, (hPx > 0.0) ? hPx : vh});
+        }
+    };
+
+    // 1. Scan <style> rules for `container-type` / `container`
+    size_t sp = 0;
+    while ((sp = lhtml.find("<style", sp)) != std::string::npos) {
+        size_t gt = html.find('>', sp);
+        size_t en = (gt != std::string::npos) ? lhtml.find("</style>", gt + 1) : std::string::npos;
+        if (gt == std::string::npos || en == std::string::npos) break;
+        std::string css = flattenCssNesting(resolveCssSupportsRules(html.substr(gt + 1, en - (gt + 1))));
+        size_t ci = 0;
+        while (ci < css.size()) {
+            size_t ob = css.find('{', ci);
+            if (ob == std::string::npos) break;
+            std::string hdr = trimASCII(css.substr(ci, ob - ci));
+            size_t cb = findMatchingCssBrace(css, ob);
+            if (cb == std::string::npos) break;
+            std::string body = css.substr(ob + 1, cb - ob - 1);
+            ci = cb + 1;
+            if (!hdr.empty() && hdr[0] == '@') continue;
+            if (toLowerASCII(body).find("container") != std::string::npos) {
+                for (const auto& s : splitSelectorCommaList(hdr)) {
+                    extractFromDecls(s, body);
+                }
+            }
+        }
+        sp = en + 8;
+    }
+
+    // 2. Scan inline style="..." on elements with `id` or `class` declaring container-type!
+    size_t tp = 0;
+    while ((tp = html.find('<', tp)) != std::string::npos) {
+        size_t gt = html.find('>', tp + 1);
+        if (gt == std::string::npos) break;
+        std::string raw = html.substr(tp + 1, gt - tp - 1);
+        tp = gt + 1;
+        if (raw.empty() || raw[0] == '/' || raw[0] == '!') continue;
+        std::string lraw = toLowerASCII(raw);
+        if (lraw.find("container") == std::string::npos || lraw.find("style") == std::string::npos) continue;
+        svg::SvgAttrMap a = svg::parseTagAttrs(raw);
+        std::string st = a.get("style");
+        if (toLowerASCII(st).find("container") == std::string::npos) continue;
+        std::string sel;
+        if (a.has("id")) sel = "#" + a.get("id");
+        else if (a.has("class")) {
+            std::istringstream iss(a.get("class"));
+            std::string c1;
+            if (iss >> c1) sel = "." + c1;
+        }
+        if (!sel.empty()) extractFromDecls(sel, st);
+    }
+    return out;
+}
+
+// Resolve @supports, CSS Nesting, :is()/:where(), logical properties, color-mix(), @media calc(...), CSS Generated Content alt-text, min()/max()/clamp(), letter-spacing, small-caps, and place-*!
 static std::string preprocessCssForLitehtml(const std::string& rawCss, int viewportW = 1024, int viewportH = 768) {
     double vw = static_cast<double>(std::max(160, viewportW));
     double vh = static_cast<double>(std::max(120, viewportH));
     std::string css = resolveCssSupportsRules(rawCss);
+    css = flattenCssNesting(css);
     css = expandCssIsWhereSelectors(css);
     css = expandCssLogicalProperties(css);
     css = resolveCssColorMix(css);
@@ -3479,13 +4104,37 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         lhtml.find("place-self") != std::string::npos);
     bool hasStyleNeeds = hasStyleTag && (hasMathOrLs ||
                         lhtml.find("@supports") != std::string::npos ||
+                        lhtml.find("@container") != std::string::npos ||
+                        lhtml.find("&") != std::string::npos ||
                         lhtml.find(":is(") != std::string::npos ||
                         lhtml.find(":where(") != std::string::npos ||
                         (lhtml.find("@media") != std::string::npos && lhtml.find("calc(") != std::string::npos) ||
                         lhtml.find("content:") != std::string::npos);
+    // Also check for nested CSS blocks (brace depth >= 2) inside <style> without '&' (e.g. `.parent { .child { ... } }`)
+    if (hasStyleTag && !hasStyleNeeds) {
+        size_t sp = 0;
+        while ((sp = lhtml.find("<style", sp)) != std::string::npos) {
+            size_t gt = html.find('>', sp);
+            size_t en = (gt != std::string::npos) ? lhtml.find("</style>", gt + 1) : std::string::npos;
+            if (gt == std::string::npos || en == std::string::npos) break;
+            int bd = 0;
+            for (size_t k = gt + 1; k < en; ++k) {
+                if (html[k] == '{') { if (++bd >= 2) { hasStyleNeeds = true; break; } }
+                else if (html[k] == '}' && bd > 0) --bd;
+            }
+            if (hasStyleNeeds) break;
+            sp = en + 8;
+        }
+    }
     if (!hasStyleNeeds && !hasMathOrLs) return html;
 
     std::string work = html;
+    std::vector<CssContainerInfo> declaredContainers;
+    bool hasContainerQ = (lhtml.find("@container") != std::string::npos);
+    if (hasContainerQ) {
+        declaredContainers = collectDeclaredContainers(work, static_cast<double>(std::max(160, viewportW)),
+                                                       static_cast<double>(std::max(120, viewportH)));
+    }
     if (hasStyleNeeds) {
         std::string fixed;
         fixed.reserve(work.size() + 64);
@@ -3507,7 +4156,13 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                 break;
             }
             fixed.append(work, sp, gt + 1 - sp);
-            fixed += preprocessCssForLitehtml(work.substr(gt + 1, en - (gt + 1)), viewportW, viewportH);
+            std::string blockCss = preprocessCssForLitehtml(work.substr(gt + 1, en - (gt + 1)), viewportW, viewportH);
+            if (hasContainerQ) {
+                blockCss = resolveCssContainerQueriesInCss(blockCss, declaredContainers,
+                                                           static_cast<double>(std::max(160, viewportW)),
+                                                           static_cast<double>(std::max(120, viewportH)));
+            }
+            fixed += blockCss;
             fixed.append(work, en, 8);
             sp = en + 8;
         }
@@ -3678,15 +4333,18 @@ static inline void blendPixelFast(QuickDraw& qd, int gx, int gy, RGBColor src, u
 
 static litehtml::web_color sampleGradientStops(const std::vector<litehtml::background_layer::color_point>& pts, float t) {
     if (pts.empty()) return litehtml::web_color::transparent;
-    t = std::clamp(t, 0.0f, 1.0f);
     if (t <= pts.front().offset) return pts.front().color;
     if (t >= pts.back().offset) return pts.back().color;
     for (size_t i = 0; i + 1 < pts.size(); ++i) {
         const auto& a = pts[i];
         const auto& b = pts[i + 1];
+        float span = b.offset - a.offset;
+        if (span <= 1e-6f) {
+            // Hard color stop at identical offset: let the next non-zero interval own `t >= b.offset`
+            continue;
+        }
         if (t >= a.offset && t <= b.offset) {
-            float span = b.offset - a.offset;
-            float u = (span > 1e-6f) ? (t - a.offset) / span : 0.0f;
+            float u = std::clamp((t - a.offset) / span, 0.0f, 1.0f);
             return litehtml::web_color(
                 static_cast<litehtml::byte>(std::clamp(static_cast<int>(std::lround(a.color.red   + (b.color.red   - a.color.red)   * u)), 0, 255)),
                 static_cast<litehtml::byte>(std::clamp(static_cast<int>(std::lround(a.color.green + (b.color.green - a.color.green) * u)), 0, 255)),
@@ -7639,6 +8297,7 @@ public:
         float rbw = layer.border_box.width.value();
         float rbh = layer.border_box.height.value();
         bool rounded = hasAnyRadius(layer.border_radius);
+        bool masked = hasSpatialMask();
         float op = currentOpacity();
         bool needRoundClip = cb.hasRoundedClips() && !cb.isRectFullyInsideRoundedClips(x0, y0, x1, y1);
 
@@ -7652,6 +8311,10 @@ public:
                     float sd = roundedRectSDF(fx, fy, rbx, rby, rbw, rbh, layer.border_radius);
                     if (sd >= 0.5f) continue;
                     if (sd > -0.5f) cov = std::min(cov, std::clamp(0.5f - sd, 0.0f, 1.0f));
+                }
+                if (masked) {
+                    cov *= sampleMaskStack(gx, gy);
+                    if (cov <= 0.002f) continue;
                 }
                 float ang = std::atan2(fx - cx, -(fy - cy)) - startRad;
                 while (ang < 0.0f) ang += 2.0f * kPi;
@@ -13568,6 +14231,8 @@ static const char* kWebApiPolyfillJS = R"JS(
       __dirtyStyle: false,
       __dirtyDataset: false,
       __dirtyOpen: false,
+      __dirtyPopover: false,
+      __popoverOpen: false,
       __isModal: false,
       setAttribute: function(k, v) {
         var lk = String(k || '').toLowerCase();
@@ -13645,6 +14310,48 @@ static const char* kWebApiPolyfillJS = R"JS(
         this.__dirtyOpen = true;
         notifyMutation(this, 'attributes', { attributeName: 'open', oldValue: '' });
         this.dispatchEvent(new g.Event('close', { bubbles: false }));
+      },
+      showPopover: function() {
+        if (this.__popoverOpen) return;
+        var bt = new g.Event('beforetoggle', { bubbles: false, cancelable: true });
+        bt.oldState = 'closed'; bt.newState = 'open';
+        this.dispatchEvent(bt);
+        if (bt.defaultPrevented) return;
+        var mode = String(this.attributes['popover'] === undefined ? 'auto' : this.attributes['popover']).toLowerCase();
+        if (mode !== 'manual' && doc.__popovers) {
+          for (var pi = 0; pi < doc.__popovers.length; pi++) {
+            var other = doc.__popovers[pi];
+            if (other && other !== this && other.__popoverOpen) {
+              var om = String(other.attributes['popover'] === undefined ? 'auto' : other.attributes['popover']).toLowerCase();
+              if (om !== 'manual') other.hidePopover();
+            }
+          }
+        }
+        this.__popoverOpen = true;
+        this.attributes['data-mw-popover-open'] = '1';
+        this.__dirtyPopover = true;
+        var tg = new g.Event('toggle', { bubbles: false, cancelable: false });
+        tg.oldState = 'closed'; tg.newState = 'open';
+        this.dispatchEvent(tg);
+      },
+      hidePopover: function() {
+        if (!this.__popoverOpen) return;
+        var bt = new g.Event('beforetoggle', { bubbles: false, cancelable: false });
+        bt.oldState = 'open'; bt.newState = 'closed';
+        this.dispatchEvent(bt);
+        this.__popoverOpen = false;
+        delete this.attributes['data-mw-popover-open'];
+        this.__dirtyPopover = true;
+        var tg = new g.Event('toggle', { bubbles: false, cancelable: false });
+        tg.oldState = 'open'; tg.newState = 'closed';
+        this.dispatchEvent(tg);
+      },
+      togglePopover: function(force) {
+        if (force === true) { this.showPopover(); return true; }
+        if (force === false) { this.hidePopover(); return false; }
+        if (this.__popoverOpen) { this.hidePopover(); return false; }
+        this.showPopover();
+        return true;
       },
       cloneNode: function(deep) { return cloneDomNode(this, !!deep); },
       attachShadow: function(init) {
@@ -13907,6 +14614,22 @@ static const char* kWebApiPolyfillJS = R"JS(
         notifyMutation(this, 'characterData', { oldValue: oldT });
       }
     });
+    Object.defineProperty(el, 'popover', {
+      enumerable: true,
+      get: function() {
+        if (!Object.prototype.hasOwnProperty.call(this.attributes, 'popover')) return null;
+        var v = String(this.attributes['popover'] || '').toLowerCase();
+        return (v === 'manual') ? 'manual' : 'auto';
+      },
+      set: function(v) {
+        if (v === null || v === undefined) delete this.attributes['popover'];
+        else {
+          this.attributes['popover'] = String(v);
+          if (!doc.__popovers) doc.__popovers = [];
+          if (doc.__popovers.indexOf(this) < 0) doc.__popovers.push(this);
+        }
+      }
+    });
     el.classList = makeClassList(el);
     if (upper === 'OUTPUT') {
       var _outVal = '';
@@ -13941,6 +14664,11 @@ static const char* kWebApiPolyfillJS = R"JS(
     } else if (upper === 'DETAILS') {
       var _detOpen = false;
       el.ontoggle = null;
+      Object.defineProperty(el, 'name', {
+        enumerable: true,
+        get: function() { return this.attributes['name'] || ''; },
+        set: function(v) { this.attributes['name'] = String(v || ''); }
+      });
       Object.defineProperty(el, 'open', {
         enumerable: true,
         get: function() { return _detOpen; },
@@ -13951,6 +14679,15 @@ static const char* kWebApiPolyfillJS = R"JS(
             if (_detOpen) this.attributes['open'] = '';
             else delete this.attributes['open'];
             this.__dirtyOpen = true;
+            // Exclusive <details name="..."> accordion group: opening one closes siblings sharing the same name!
+            if (_detOpen && this.name && doc.__detailsEls) {
+              for (var di = 0; di < doc.__detailsEls.length; di++) {
+                var sib = doc.__detailsEls[di];
+                if (sib && sib !== this && sib.name === this.name && sib.open) {
+                  sib.open = false;
+                }
+              }
+            }
             if (!this.__suppressToggleEvent) {
               var tev = new g.Event('toggle', { bubbles: false });
               this.dispatchEvent(tev);
@@ -14670,7 +15407,22 @@ static const char* kWebApiPolyfillJS = R"JS(
   };
   g.BroadcastChannel = BroadcastChannel;
 
-  function FormData() { this._entries = []; }
+  function FormData(formEl) {
+    this._entries = [];
+    if (formEl && formEl.elements) {
+      var els = formEl.elements;
+      for (var i = 0; i < els.length; i++) {
+        var c = els[i];
+        if (!c || !c.name) continue;
+        if (c.hasAttribute && c.hasAttribute('disabled')) continue;
+        var ct = String(c.type || '').toLowerCase();
+        if (c.tagName === 'BUTTON' || ct === 'submit' || ct === 'reset' || ct === 'button') continue;
+        if ((ct === 'checkbox' || ct === 'radio') && !c.checked) continue;
+        var val = (ct === 'checkbox' || ct === 'radio') ? (c.value || 'on') : String(c.value === undefined ? '' : c.value);
+        this._entries.push([String(c.name), val]);
+      }
+    }
+  }
   FormData.prototype.append = function(k, v) { this._entries.push([String(k), String(v)]); };
   FormData.prototype.set = function(k, v) {
     var sk = String(k);
@@ -14687,6 +15439,16 @@ static const char* kWebApiPolyfillJS = R"JS(
     return out;
   };
   FormData.prototype.entries = function() { return this._entries.slice(); };
+  FormData.prototype.keys = function() {
+    var out = [];
+    for (var i = 0; i < this._entries.length; i++) out.push(this._entries[i][0]);
+    return out;
+  };
+  FormData.prototype.values = function() {
+    var out = [];
+    for (var i = 0; i < this._entries.length; i++) out.push(this._entries[i][1]);
+    return out;
+  };
   FormData.prototype.has = function(k) { return this.get(k) !== null; };
   FormData.prototype.delete = function(k) {
     var sk = String(k);
@@ -15138,11 +15900,74 @@ static const char* kWebApiPolyfillJS = R"JS(
     el.__trackedPageEl = true;
     if (el.id) doc.__elementsById[el.id] = el;
     if (el.tagName === 'CANVAS') doc.__canvases.push(el);
+    if (el.tagName === 'DETAILS') {
+      if (!doc.__detailsEls) doc.__detailsEls = [];
+      doc.__detailsEls.push(el);
+    }
     if (el.tagName === 'VIDEO' || el.tagName === 'AUDIO') {
       if (!doc.__mediaEls) doc.__mediaEls = [];
       doc.__mediaEls.push(el);
     }
     return el;
+  };
+  doc.styleSheets = [];
+  doc.__styleSheetsDirty = false;
+  function parseCssRuleObjects(cssText) {
+    var rules = [];
+    var s = String(cssText || '');
+    var i = 0;
+    while (i < s.length) {
+      while (i < s.length && /\s/.test(s.charAt(i))) i++;
+      if (i >= s.length) break;
+      if (s.slice(i, i + 2) === '/*') {
+        var ce = s.indexOf('*/', i + 2);
+        i = ce < 0 ? s.length : ce + 2;
+        continue;
+      }
+      var ob = s.indexOf('{', i);
+      if (ob < 0) break;
+      var sel = s.slice(i, ob).trim();
+      var bd = 1, j = ob + 1;
+      while (j < s.length && bd > 0) {
+        if (s.charAt(j) === '{') bd++;
+        else if (s.charAt(j) === '}') bd--;
+        j++;
+      }
+      var body = s.slice(ob + 1, j - 1).trim();
+      var st = makeStyleObj(null);
+      applyInlineStyleString(st, body);
+      rules.push({ selectorText: sel, cssText: sel + ' { ' + body + ' }', style: st });
+      i = j;
+    }
+    return rules;
+  }
+  doc.__registerStyleSheet = function(idx, cssText, href) {
+    var sheet = {
+      __sheetIdx: idx,
+      href: href || null,
+      disabled: false,
+      cssRules: parseCssRuleObjects(cssText),
+      __dirty: false,
+      insertRule: function(ruleText, index) {
+        var pos = (index === undefined) ? 0 : Math.max(0, Math.min(this.cssRules.length, Number(index) || 0));
+        var parsed = parseCssRuleObjects(String(ruleText || ''));
+        var obj = parsed.length ? parsed[0] : { selectorText: '', cssText: String(ruleText || ''), style: makeStyleObj(null) };
+        this.cssRules.splice(pos, 0, obj);
+        this.__dirty = true;
+        doc.__styleSheetsDirty = true;
+        return pos;
+      },
+      deleteRule: function(index) {
+        var pos = Number(index);
+        if (isNaN(pos) || pos < 0 || pos >= this.cssRules.length) return;
+        this.cssRules.splice(pos, 1);
+        this.__dirty = true;
+        doc.__styleSheetsDirty = true;
+      }
+    };
+    Object.defineProperty(sheet, 'rules', { enumerable: true, get: function() { return this.cssRules; } });
+    doc.styleSheets.push(sheet);
+    return sheet;
   };
   doc.__registerLink = function(idx, id, href, media, rel) {
     var el = makeElement('LINK');
@@ -16513,6 +17338,38 @@ static void replaceOrInsertTagAttr(std::string& tag, const std::string& attrName
     tag.insert(ins, " " + attrName + "=\"" + escapeHtml(newVal) + "\"");
 }
 
+static bool closeSiblingDetailsWithNameInHtml(std::string& html, const std::string& groupName, int keepIdx) {
+    if (groupName.empty()) return false;
+    std::string low = toLowerASCII(html);
+    size_t pos = 0;
+    int idx = 0;
+    bool anyClosed = false;
+    while ((pos = low.find("<details", pos)) != std::string::npos) {
+        size_t after = pos + 8;
+        if (after < low.size() && !std::isspace(static_cast<unsigned char>(low[after])) && low[after] != '>') {
+            pos = after;
+            continue;
+        }
+        size_t gt = html.find('>', after);
+        if (gt == std::string::npos) break;
+        if (idx != keepIdx) {
+            std::string tag = html.substr(pos, gt - pos + 1);
+            svg::SvgAttrMap a = svg::parseTagAttrs(tag.substr(1, tag.size() - 2));
+            if (a.get("name") == groupName && hasTagBooleanAttr(tag, "open")) {
+                std::string updated = tag;
+                removeTagBooleanAttr(updated, "open");
+                html.replace(pos, gt - pos + 1, updated);
+                low = toLowerASCII(html);
+                gt = pos + updated.size() - 1;
+                anyClosed = true;
+            }
+        }
+        ++idx;
+        pos = gt + 1;
+    }
+    return anyClosed;
+}
+
 static bool toggleDetailsOpenInHtml(std::string& html, int targetIdx, bool wantOpen) {
     std::string low = toLowerASCII(html);
     size_t pos = 0;
@@ -17542,6 +18399,8 @@ std::string WebEngine::executePageScripts(const std::string& html) {
         std::string maxLengthAttr;
         bool isRequired = false;
         bool isChecked = false;
+        bool hasPopover = false;
+        std::string popoverVal;
         bool syntheticId = false;
         int mediaIdx = -1;
         int w = 0, h = 0;
@@ -17631,6 +18490,13 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                     ide.src = a.get("src");
                     std::string fullOpenTag = html.substr(lt, gt - lt + 1);
                     ide.isOpen = hasTagBooleanAttr(fullOpenTag, "open");
+                    if (tn == "details") {
+                        ide.ctrlName = a.get("name");
+                    }
+                    if (hasTagBooleanAttr(fullOpenTag, "popover") || a.has("popover")) {
+                        ide.hasPopover = true;
+                        ide.popoverVal = a.get("popover");
+                    }
                     if (isFormCtrl) {
                         ide.inputType = a.get("type");
                         ide.ctrlName = a.get("name");
@@ -17856,6 +18722,16 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                     };
                     JSValue elVal = JS_Call(ctx, regElFn, docObj, 15, argv);
                     for (int k = 0; k < 15; ++k) JS_FreeValue(ctx, argv[k]);
+                    if (JS_IsObject(elVal) && ide.tag == "details" && !ide.ctrlName.empty()) {
+                        JSValue attrsObj = JS_GetPropertyStr(ctx, elVal, "attributes");
+                        if (JS_IsObject(attrsObj)) {
+                            JS_SetPropertyStr(ctx, attrsObj, "name", JS_NewString(ctx, ide.ctrlName.c_str()));
+                        }
+                        JS_FreeValue(ctx, attrsObj);
+                    }
+                    if (JS_IsObject(elVal) && ide.hasPopover) {
+                        JS_SetPropertyStr(ctx, elVal, "popover", JS_NewString(ctx, ide.popoverVal.c_str()));
+                    }
                     if (JS_IsObject(elVal) && (ide.tag == "input" || ide.tag == "textarea" || ide.tag == "select")) {
                         JSValue attrsObj = JS_GetPropertyStr(ctx, elVal, "attributes");
                         if (!ide.inputType.empty()) {
@@ -17944,6 +18820,30 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                 JS_FreeValue(ctx, byIdObj);
             }
             JS_FreeValue(ctx, regElFn);
+
+            // Register initial <style> blocks into document.styleSheets (supporting cssRules, insertRule, deleteRule)!
+            JSValue regSheetFn = JS_GetPropertyStr(ctx, docObj, "__registerStyleSheet");
+            if (JS_IsFunction(ctx, regSheetFn)) {
+                size_t ssp = 0;
+                int sheetIdx = 0;
+                while ((ssp = low.find("<style", ssp)) != std::string::npos && sheetIdx < 32) {
+                    size_t sgt = html.find('>', ssp);
+                    size_t sen = (sgt != std::string::npos) ? low.find("</style>", sgt + 1) : std::string::npos;
+                    if (sgt == std::string::npos || sen == std::string::npos) break;
+                    std::string cssBody = html.substr(sgt + 1, sen - (sgt + 1));
+                    JSValue sargv[3] = {
+                        JS_NewInt32(ctx, sheetIdx),
+                        JS_NewStringLen(ctx, cssBody.data(), cssBody.size()),
+                        JS_NULL
+                    };
+                    JSValue sr = JS_Call(ctx, regSheetFn, docObj, 3, sargv);
+                    for (int k = 0; k < 3; ++k) JS_FreeValue(ctx, sargv[k]);
+                    JS_FreeValue(ctx, sr);
+                    ++sheetIdx;
+                    ssp = sen + 8;
+                }
+            }
+            JS_FreeValue(ctx, regSheetFn);
         }
         JS_FreeValue(ctx, docObj);
         JS_FreeValue(ctx, global);
@@ -18066,6 +18966,8 @@ bool WebEngine::syncJsDomMutationsToHtml() {
         bool hasOpen = false;
         bool newOpen = false;
         bool newModal = false;
+        bool hasPopover = false;
+        bool newPopoverOpen = false;
         bool hasSrc = false;
         std::string newSrc;
         bool hasHref = false;
@@ -18260,6 +19162,7 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                     bool dStyle = readBool("__dirtyStyle");
                     bool dData = readBool("__dirtyDataset");
                     bool dOpen = readBool("__dirtyOpen");
+                    bool dPopover = readBool("__dirtyPopover");
                     bool dVal  = readBool("__dirtyValue");
                     bool dInVal = readBool("__dirtyInputValue");
                     bool dMax  = readBool("__dirtyMax");
@@ -18318,9 +19221,14 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                         }
                     }
 
-                    if (dHtml || dText || dClass || dStyle || dData || dOpen || dSrc || dVal || dMax || dHref) {
+                    if (dHtml || dText || dClass || dStyle || dData || dOpen || dPopover || dSrc || dVal || dMax || dHref) {
                         ElementPatch ep;
                         ep.id = eid;
+                        if (dPopover) {
+                            ep.hasPopover = true;
+                            ep.newPopoverOpen = readBool("__popoverOpen");
+                            JS_SetPropertyStr(ctx, el, "__dirtyPopover", JS_NewBool(ctx, 0));
+                        }
                         if (dSrc) {
                             ep.hasSrc = true;
                             ep.newSrc = std::move(curSrc);
@@ -18377,6 +19285,74 @@ bool WebEngine::syncJsDomMutationsToHtml() {
             }
         }
         JS_FreeValue(ctx, byId);
+
+        // Sync document.styleSheets insertRule()/deleteRule() mutations back to <style> tags!
+        JSValue ssDirtyV = JS_GetPropertyStr(ctx, docObj, "__styleSheetsDirty");
+        bool ssDirty = JS_ToBool(ctx, ssDirtyV) > 0;
+        JS_FreeValue(ctx, ssDirtyV);
+        if (ssDirty) {
+            JS_SetPropertyStr(ctx, docObj, "__styleSheetsDirty", JS_NewBool(ctx, 0));
+            JSValue sheetsArr = JS_GetPropertyStr(ctx, docObj, "styleSheets");
+            if (JS_IsObject(sheetsArr)) {
+                JSValue slV = JS_GetPropertyStr(ctx, sheetsArr, "length");
+                uint32_t slen = 0;
+                JS_ToUint32(ctx, &slen, slV);
+                JS_FreeValue(ctx, slV);
+                std::vector<std::pair<int, std::string>> dirtySheets;
+                for (uint32_t si = 0; si < slen && si < 32; ++si) {
+                    JSValue sh = JS_GetPropertyUint32(ctx, sheetsArr, si);
+                    if (JS_IsObject(sh)) {
+                        JSValue dv = JS_GetPropertyStr(ctx, sh, "__dirty");
+                        bool isD = JS_ToBool(ctx, dv) > 0;
+                        JS_FreeValue(ctx, dv);
+                        if (isD) {
+                            JS_SetPropertyStr(ctx, sh, "__dirty", JS_NewBool(ctx, 0));
+                            JSValue idxV = JS_GetPropertyStr(ctx, sh, "__sheetIdx");
+                            int32_t sIdx = static_cast<int32_t>(si);
+                            JS_ToInt32(ctx, &sIdx, idxV);
+                            JS_FreeValue(ctx, idxV);
+                            std::string rebuilt;
+                            JSValue rulesArr = JS_GetPropertyStr(ctx, sh, "cssRules");
+                            if (JS_IsObject(rulesArr)) {
+                                JSValue rlV = JS_GetPropertyStr(ctx, rulesArr, "length");
+                                uint32_t rlen = 0;
+                                JS_ToUint32(ctx, &rlen, rlV);
+                                JS_FreeValue(ctx, rlV);
+                                for (uint32_t ri = 0; ri < rlen && ri < 512; ++ri) {
+                                    JSValue robj = JS_GetPropertyUint32(ctx, rulesArr, ri);
+                                    if (JS_IsObject(robj)) {
+                                        std::string rt = jsReadPropOrAttr(ctx, robj, "cssText");
+                                        if (!rt.empty()) rebuilt += rt + "\n";
+                                    }
+                                    JS_FreeValue(ctx, robj);
+                                }
+                            }
+                            JS_FreeValue(ctx, rulesArr);
+                            dirtySheets.push_back({sIdx, std::move(rebuilt)});
+                        }
+                    }
+                    JS_FreeValue(ctx, sh);
+                }
+                for (const auto& ds : dirtySheets) {
+                    std::string lout = toLowerASCII(out);
+                    size_t sp = 0;
+                    int curIdx = 0;
+                    while ((sp = lout.find("<style", sp)) != std::string::npos) {
+                        size_t gt = out.find('>', sp);
+                        size_t en = (gt != std::string::npos) ? lout.find("</style>", gt + 1) : std::string::npos;
+                        if (gt == std::string::npos || en == std::string::npos) break;
+                        if (curIdx == ds.first) {
+                            out.replace(gt + 1, en - (gt + 1), ds.second);
+                            changed = true;
+                            break;
+                        }
+                        ++curIdx;
+                        sp = en + 8;
+                    }
+                }
+            }
+            JS_FreeValue(ctx, sheetsArr);
+        }
     }
     JS_FreeValue(ctx, docObj);
     JS_FreeValue(ctx, global);
@@ -18655,6 +19631,10 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                 removeTagBooleanAttr(newOpen, "open");
                 removeTagBooleanAttr(newOpen, "data-mw-modal");
             }
+        }
+        if (ep.hasPopover) {
+            if (ep.newPopoverOpen) replaceOrInsertTagAttr(newOpen, "data-mw-popover-open", "1");
+            else removeTagBooleanAttr(newOpen, "data-mw-popover-open");
         }
 
         if (cStart != std::string::npos && (ep.hasHtml || ep.hasText)) {
@@ -19002,6 +19982,203 @@ bool WebEngine::toggleReaderMode() {
     preReaderTitle_ = std::move(savedTitle);
     statusText_ = "Reader Mode";
     return true;
+}
+
+std::string WebEngine::buildViewSourceHtml() const {
+    const std::string& src = (readerMode_ && !preReaderHtml_.empty()) ? preReaderHtml_ : currentHtml_;
+    // Syntax-highlight HTML with line numbers (bounded safely for huge documents on 68k/PPC!)
+    constexpr size_t kMaxBytes = 128 * 1024;
+    const size_t limit = std::min(src.size(), kMaxBytes);
+
+    auto highlightHtmlLine = [](const std::string& line) -> std::string {
+        std::string out;
+        out.reserve(line.size() * 2 + 16);
+        size_t i = 0;
+        while (i < line.size()) {
+            if (line.compare(i, 4, "<!--") == 0) {
+                size_t ce = line.find("-->", i + 4);
+                size_t end = (ce == std::string::npos) ? line.size() : (ce + 3);
+                out += "<span class='hl-com'>" + escapeHtml(line.substr(i, end - i)) + "</span>";
+                i = end;
+            } else if (line[i] == '<') {
+                size_t gt = line.find('>', i + 1);
+                size_t end = (gt == std::string::npos) ? line.size() : (gt + 1);
+                std::string tok = line.substr(i, end - i);
+                // Split into tag open/name + attributes
+                size_t k = 1;
+                if (k < tok.size() && (tok[k] == '/' || tok[k] == '!' || tok[k] == '?')) ++k;
+                while (k < tok.size() && (std::isalnum(static_cast<unsigned char>(tok[k])) || tok[k] == '-' || tok[k] == ':')) ++k;
+                out += "<span class='hl-tag'>" + escapeHtml(tok.substr(0, k)) + "</span>";
+                while (k < tok.size()) {
+                    if (tok[k] == '>' || (tok[k] == '/' && k + 1 < tok.size() && tok[k + 1] == '>')) {
+                        out += "<span class='hl-tag'>" + escapeHtml(tok.substr(k)) + "</span>";
+                        break;
+                    }
+                    if (std::isspace(static_cast<unsigned char>(tok[k]))) {
+                        out.push_back(tok[k++]);
+                        continue;
+                    }
+                    if (tok[k] == '"' || tok[k] == '\'') {
+                        char q = tok[k];
+                        size_t qe = tok.find(q, k + 1);
+                        size_t qend = (qe == std::string::npos) ? tok.size() : (qe + 1);
+                        out += "<span class='hl-val'>" + escapeHtml(tok.substr(k, qend - k)) + "</span>";
+                        k = qend;
+                        continue;
+                    }
+                    if (tok[k] == '=') {
+                        out.push_back('=');
+                        ++k;
+                        continue;
+                    }
+                    size_t aStart = k;
+                    while (k < tok.size() && !std::isspace(static_cast<unsigned char>(tok[k])) &&
+                           tok[k] != '=' && tok[k] != '>' && tok[k] != '/' && tok[k] != '"' && tok[k] != '\'') ++k;
+                    if (k > aStart) {
+                        out += "<span class='hl-attr'>" + escapeHtml(tok.substr(aStart, k - aStart)) + "</span>";
+                    } else {
+                        out += escapeHtml(tok.substr(k, 1));
+                        ++k;
+                    }
+                }
+                i = end;
+            } else if (line[i] == '&') {
+                size_t sc = line.find(';', i + 1);
+                if (sc != std::string::npos && sc - i <= 10) {
+                    out += "<span class='hl-ent'>" + escapeHtml(line.substr(i, sc + 1 - i)) + "</span>";
+                    i = sc + 1;
+                } else {
+                    out += "&amp;";
+                    ++i;
+                }
+            } else {
+                size_t next = line.find_first_of("<&", i);
+                if (next == std::string::npos) next = line.size();
+                out += escapeHtml(line.substr(i, next - i));
+                i = next;
+            }
+        }
+        return out;
+    };
+
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos < limit && lines.size() < 2000) {
+        size_t nl = src.find('\n', pos);
+        if (nl == std::string::npos || nl > limit) nl = limit;
+        std::string ln = src.substr(pos, nl - pos);
+        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+        lines.push_back(std::move(ln));
+        pos = (nl < limit) ? (nl + 1) : limit;
+    }
+    if (lines.empty()) lines.push_back("");
+
+    std::ostringstream oss;
+    oss << "<!DOCTYPE html><html><head><meta charset='utf-8'><title>View Source: "
+        << escapeHtml(currentUrl_) << "</title><style>"
+        << "body{margin:0;padding:12px 14px;background:#f7f8fb;color:#1b2432;font-family:monospace;font-size:12px;}"
+        << ".vs-hdr{font-family:-apple-system,Helvetica,Arial,sans-serif;background:#1e3a6e;color:#fff;padding:8px 12px;border-radius:6px;margin-bottom:10px;font-size:12.5px;}"
+        << ".vs-table{width:100%;border-collapse:collapse;background:#ffffff;border:1px solid #c9d2e3;}"
+        << ".vs-table td{padding:1px 6px;vertical-align:top;line-height:1.45;}"
+        << ".vs-ln{width:42px;text-align:right;color:#7a879c;background:#f0f3f8;border-right:1px solid #d7dfec;user-select:none;}"
+        << ".vs-code{white-space:pre-wrap;word-break:break-all;}"
+        << ".hl-tag{color:#1565c0;font-weight:bold;}"
+        << ".hl-attr{color:#00695c;}"
+        << ".hl-val{color:#b71c1c;}"
+        << ".hl-com{color:#2e7d32;font-style:italic;}"
+        << ".hl-ent{color:#6a1b9a;font-weight:bold;}"
+        << "</style></head><body>"
+        << "<div class='vs-hdr'><b>View Page Source</b> &mdash; " << escapeHtml(currentUrl_)
+        << " (" << lines.size() << " lines, " << src.size() << " bytes"
+        << (src.size() > kMaxBytes ? ", truncated at 128 KB" : "") << ")</div>"
+        << "<table class='vs-table'>";
+    for (size_t li = 0; li < lines.size(); ++li) {
+        oss << "<tr><td class='vs-ln'>" << (li + 1) << "</td><td class='vs-code'>"
+            << highlightHtmlLine(lines[li]) << "</td></tr>\n";
+    }
+    oss << "</table></body></html>";
+    return oss.str();
+}
+
+std::string WebEngine::buildPageInfoHtml() const {
+    const std::string& src = (readerMode_ && !preReaderHtml_.empty()) ? preReaderHtml_ : currentHtml_;
+    MacWebBuildInfo info = buildInfo();
+
+    // Find the main document's HTTP entry in network log (if fetched over HTTP/HTTPS)
+    int httpStatus = 0;
+    std::string contentType = "text/html";
+    int loadMs = 0;
+    size_t netReqCount = 0;
+    {
+        sync::lock_guard<sync::mutex> lk(netLogMutex_);
+        netReqCount = networkEntries_.size();
+        for (auto it = networkEntries_.rbegin(); it != networkEntries_.rend(); ++it) {
+            if (it->url == currentUrl_ || (!it->contentType.empty() && it->contentType.find("html") != std::string::npos)) {
+                httpStatus = it->statusCode;
+                if (!it->contentType.empty()) contentType = it->contentType;
+                loadMs = it->durationMs;
+                break;
+            }
+        }
+    }
+
+    // Collect live DOM element statistics!
+    int totalEls = 0, linkCnt = 0, imgCnt = 0, formCnt = 0, scriptCnt = 0, styleCnt = 0;
+    if (doc_ && doc_->root()) {
+        std::function<void(const std::shared_ptr<litehtml::element>&, int)> walk;
+        walk = [&](const std::shared_ptr<litehtml::element>& el, int depth) {
+            if (!el || depth > 48 || el->is_text()) return;
+            ++totalEls;
+            const char* tn = el->get_tagName();
+            if (tn) {
+                std::string t = toLowerASCII(tn);
+                if (t == "a") ++linkCnt;
+                else if (t == "img" || t == "svg") ++imgCnt;
+                else if (t == "form") ++formCnt;
+                else if (t == "script") ++scriptCnt;
+                else if (t == "style" || t == "link") ++styleCnt;
+            }
+            if (auto* tag = dynamic_cast<litehtml::html_tag*>(el.get())) {
+                for (const auto& ch : tag->children()) walk(ch, depth + 1);
+            }
+        };
+        walk(doc_->root(), 0);
+    }
+
+    size_t lineCount = 1;
+    for (char ch : src) if (ch == '\n') ++lineCount;
+    bool isHttps = (currentUrl_.rfind("https://", 0) == 0);
+    std::string secLabel = isHttps ? "HTTPS / TLS Encrypted" : (currentUrl_.rfind("http://", 0) == 0 ? "HTTP (Plaintext)" : "Local / Built-in Document");
+
+    std::ostringstream oss;
+    oss << "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Page Info: "
+        << escapeHtml(pageTitle_) << "</title><style>"
+        << "body{margin:0;padding:16px 20px;background:#edf1f7;color:#1b2432;font-family:-apple-system,Helvetica,Arial,sans-serif;font-size:13px;}"
+        << ".pi-card{max-width:680px;margin:0 auto;background:#ffffff;border:1px solid #b8c4d8;border-radius:8px;padding:16px 18px;box-shadow:0 2px 8px rgba(18,34,64,0.09);}"
+        << "h1{margin:0 0 12px 0;font-size:18px;color:#163a70;border-bottom:2px solid #2c5cc4;padding-bottom:6px;}"
+        << "h2{margin:14px 0 6px 0;font-size:13px;text-transform:uppercase;letter-spacing:0.5px;color:#2c5cc4;}"
+        << "table{width:100%;border-collapse:collapse;font-size:12.5px;}"
+        << "td{padding:5px 8px;border-bottom:1px solid #e4eaf3;vertical-align:top;}"
+        << "td.k{width:180px;font-weight:bold;color:#394860;background:#f7f9fc;}"
+        << ".badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:bold;color:#fff;background:#2e7d32;}"
+        << "</style></head><body><div class='pi-card'>"
+        << "<h1>Page Info &mdash; " << escapeHtml(pageTitle_) << "</h1>"
+        << "<h2>General &amp; Network</h2><table>"
+        << "<tr><td class='k'>URL</td><td>" << escapeHtml(currentUrl_) << "</td></tr>"
+        << "<tr><td class='k'>Security</td><td><span class='badge'>" << escapeHtml(secLabel) << "</span></td></tr>"
+        << "<tr><td class='k'>Network Mode</td><td>" << escapeHtml(info.modeDetailLabel()) << "</td></tr>"
+        << "<tr><td class='k'>HTTP Status</td><td>" << (httpStatus > 0 ? std::to_string(httpStatus) : std::string("Local / 200 OK")) << "</td></tr>"
+        << "<tr><td class='k'>Content-Type</td><td>" << escapeHtml(contentType) << "</td></tr>"
+        << "<tr><td class='k'>Document Size</td><td>" << src.size() << " bytes (" << lineCount << " lines)</td></tr>"
+        << "<tr><td class='k'>Load Time / Requests</td><td>" << loadMs << " ms (" << netReqCount << " network entries)</td></tr>"
+        << "</table><h2>Engine &amp; DOM Statistics</h2><table>"
+        << "<tr><td class='k'>JavaScript (QuickJS)</td><td>" << (jsEnabled_ ? "Enabled" : "Disabled") << " (" << consoleEntries_.size() << " console entries)</td></tr>"
+        << "<tr><td class='k'>Reader Mode</td><td>" << (readerMode_ ? "Active" : "Inactive") << "</td></tr>"
+        << "<tr><td class='k'>Loaded Images / Media</td><td>" << loadedImageCount() << " decoded images, " << mediaElementCount() << " &lt;video&gt;/&lt;audio&gt; elements</td></tr>"
+        << "<tr><td class='k'>DOM Nodes</td><td>" << totalEls << " elements (" << linkCnt << " links, " << imgCnt << " images/SVGs, " << formCnt << " forms, " << styleCnt << " style/link tags, " << scriptCnt << " scripts)</td></tr>"
+        << "<tr><td class='k'>Viewport / Content</td><td>" << layoutWidth_ << "px wide &times; " << contentHeight_ << "px tall</td></tr>"
+        << "</table></div></body></html>";
+    return oss.str();
 }
 
 void WebEngine::loadHtml(const std::string& url, const std::string& html, bool runScripts) {
@@ -21310,6 +22487,45 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
             if (c->kind == FormControlElement::Kind::Submit || c->kind == FormControlElement::Kind::Button) {
                 const char* onclick = c->get_attr("onclick");
                 const char* cid = c->get_attr("id");
+                // HTML Popover API: popovertarget="<id>" + popovertargetaction="toggle|show|hide"
+                const char* popTarget = c->get_attr("popovertarget");
+                if (popTarget && *popTarget) {
+                    std::string tid(popTarget);
+                    std::string act = toLowerASCII(c->get_attr("popovertargetaction", "toggle"));
+                    if (jsEnabled_ && pageJs_ && pageJs_->ctx) {
+                        JSContext* ctx = pageJs_->ctx;
+                        pageJs_->jctx.liveDoc = doc_;
+                        pageJs_->jctx.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+                        std::string method = (act == "show") ? "showPopover" : (act == "hide" ? "hidePopover" : "togglePopover");
+                        std::string js = "(function(){var el=document.getElementById('" + tid + "');if(el&&typeof el." + method + "==='function')el." + method + "();})();";
+                        JSValue r = JS_Eval(ctx, js.c_str(), js.size(), "<popover>", JS_EVAL_TYPE_GLOBAL);
+                        JS_FreeValue(ctx, r);
+                        drainJsJobs(pageJs_->rt, pageJs_->jctx);
+                        if (syncJsDomMutationsToHtml()) {
+                            int prevScroll = scrollY_;
+                            rebuildDocument(layoutWidth_);
+                            scrollTo(prevScroll);
+                        }
+                    } else {
+                        size_t os = 0, oe = 0, cs = std::string::npos;
+                        std::string tn;
+                        if (findTagRangeById(currentHtml_, tid, os, oe, cs, tn)) {
+                            std::string tag = currentHtml_.substr(os, oe - os + 1);
+                            bool isOpen = (toLowerASCII(tag).find("data-mw-popover-open") != std::string::npos);
+                            bool wantOpen = (act == "show") ? true : (act == "hide" ? false : !isOpen);
+                            if (wantOpen) replaceOrInsertTagAttr(tag, "data-mw-popover-open", "1");
+                            else removeTagBooleanAttr(tag, "data-mw-popover-open");
+                            currentHtml_.replace(os, oe - os + 1, tag);
+                            int prevScroll = scrollY_;
+                            rebuildDocument(layoutWidth_);
+                            scrollTo(prevScroll);
+                        }
+                    }
+                    if (jsEnabled_ && ((cid && *cid) || (onclick && *onclick))) {
+                        dispatchJsElementEvent(cid ? cid : "", onclick ? onclick : "", "click", c->value, 0, c->checked);
+                    }
+                    return true;
+                }
                 if (c->kind == FormControlElement::Kind::Button) {
                     if (jsEnabled_ && ((cid && *cid) || (onclick && *onclick))) {
                         dispatchJsElementEvent(cid ? cid : "", onclick ? onclick : "", "click", c->value, 0, c->checked);
@@ -21423,9 +22639,14 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                 if (auto* det = dynamic_cast<DetailsElement*>(p.get())) {
                     bool nextOpen = !det->isOpen;
                     const char* detIdC = det->get_attr("id");
+                    const char* detNameC = det->get_attr("name");
                     const char* onTogC = det->get_attr("ontoggle");
                     std::string detId = detIdC ? detIdC : "";
+                    std::string detName = detNameC ? detNameC : "";
                     std::string onTog = onTogC ? onTogC : "";
+                    if (nextOpen && !detName.empty()) {
+                        closeSiblingDetailsWithNameInHtml(currentHtml_, detName, det->detailsIdx);
+                    }
                     toggleDetailsOpenInHtml(currentHtml_, det->detailsIdx, nextOpen);
                     int prevScroll = scrollY_;
                     rebuildDocument(layoutWidth_);
@@ -21441,6 +22662,24 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                             JS_SetPropertyStr(ctx, jsEl, "open", JS_NewBool(ctx, nextOpen ? 1 : 0));
                             JS_SetPropertyStr(ctx, jsEl, "__suppressToggleEvent", JS_NewBool(ctx, 0));
                             JS_SetPropertyStr(ctx, jsEl, "__dirtyOpen", JS_NewBool(ctx, 0));
+                        }
+                        if (nextOpen && !detName.empty()) {
+                            // Clear __dirtyOpen on closed JS siblings (HTML already updated above)
+                            JSValue detArr = JS_GetPropertyStr(ctx, docObj, "__detailsEls");
+                            if (JS_IsObject(detArr)) {
+                                JSValue lenV = JS_GetPropertyStr(ctx, detArr, "length");
+                                uint32_t dlen = 0;
+                                JS_ToUint32(ctx, &dlen, lenV);
+                                JS_FreeValue(ctx, lenV);
+                                for (uint32_t di = 0; di < dlen; ++di) {
+                                    JSValue dEl = JS_GetPropertyUint32(ctx, detArr, di);
+                                    if (JS_IsObject(dEl)) {
+                                        JS_SetPropertyStr(ctx, dEl, "__dirtyOpen", JS_NewBool(ctx, 0));
+                                    }
+                                    JS_FreeValue(ctx, dEl);
+                                }
+                            }
+                            JS_FreeValue(ctx, detArr);
                         }
                         JS_FreeValue(ctx, jsEl);
                         JS_FreeValue(ctx, byId);

@@ -5062,6 +5062,56 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.web_->reload();
         tb.webNeedsRepaint_ = true;
     });
+    reg("WebToggleReader", [](PPCToolbox& tb) {
+        if (!tb.web_) { tb.retI32(0); return; }
+        tb.web_->toggleReaderMode();
+        tb.webNeedsRepaint_ = true;
+        tb.retI32(tb.web_->isReaderMode() ? 1 : 0);
+    });
+    reg("WebIsReaderMode", [](PPCToolbox& tb) {
+        tb.retI32((tb.web_ && tb.web_->isReaderMode()) ? 1 : 0);
+    });
+    reg("WebGetTitleP", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0);
+        int32_t maxCh = tb.argI32(1);
+        if (maxCh <= 0 || maxCh > 44) maxCh = 16;
+        std::string t;
+        if (tb.web_) {
+            t = tb.web_->pageTitle();
+            std::string u = tb.web_->currentUrl();
+            if (t.empty() || t == "MacWeb 7.5") {
+                if (u == "about:home") t = "MacWeb Home";
+                else if (u == "about:jstest") t = "JS Test";
+                else if (u == "about:console") t = "JS Console";
+                else if (!u.empty()) {
+                    size_t p = u.find("://");
+                    t = (p != std::string::npos) ? u.substr(p + 3) : u;
+                    size_t sl = t.find('/');
+                    if (sl != std::string::npos && sl > 0) t = t.substr(0, sl);
+                } else {
+                    t = "New Tab";
+                }
+            }
+        } else {
+            t = "New Tab";
+        }
+        if (static_cast<int32_t>(t.size()) > maxCh) {
+            if (maxCh >= 4) t = t.substr(0, static_cast<size_t>(maxCh - 2)) + "..";
+            else t.resize(static_cast<size_t>(maxCh));
+        }
+        if (dst) tb.mem_.writePString(dst, t, static_cast<size_t>(maxCh));
+        tb.retI32(static_cast<int32_t>(t.size()));
+    });
+    reg("WebGetScrollY", [](PPCToolbox& tb) {
+        tb.retI32(tb.web_ ? tb.web_->scrollY() : 0);
+    });
+    reg("WebSetScrollY", [](PPCToolbox& tb) {
+        if (!tb.web_) return;
+        int32_t want = std::max<int32_t>(0, tb.argI32(0));
+        int32_t delta = want - tb.web_->scrollY();
+        if (delta != 0) tb.web_->scrollBy(delta);
+        tb.webNeedsRepaint_ = true;
+    });
     reg("WebGetUrl", [](PPCToolbox& tb) {
         uint32_t dst = tb.argU32(0);
         int32_t maxLen = tb.argI32(1);
@@ -10085,43 +10135,69 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
         {"PaintRect",        kPEFTVectorSymbol}, // 56
         {"WebGetClipboardP", kPEFTVectorSymbol}, // 57
         {"WebSetClipboardP", kPEFTVectorSymbol}, // 58
-        {"qd",               kPEFDataSymbol},    // 59
+        {"WebToggleReader",  kPEFTVectorSymbol}, // 59
+        {"WebIsReaderMode",  kPEFTVectorSymbol}, // 60
+        {"WebGetUrl",        kPEFTVectorSymbol}, // 61
+        {"WebGetTitleP",     kPEFTVectorSymbol}, // 62
+        {"WebGetScrollY",    kPEFTVectorSymbol}, // 63
+        {"WebSetScrollY",    kPEFTVectorSymbol}, // 64
+        {"PaintRoundRect",   kPEFTVectorSymbol}, // 65
+        {"BlockMoveData",    kPEFTVectorSymbol}, // 66
+        {"qd",               kPEFDataSymbol},    // 67
     };
     auto impOff = [](int idx) -> int16_t { return static_cast<int16_t>(8 + idx * 4); };
 
     // 2. Build Data Section (RTOC = section 1 base)
     //   [0..7]:     Main TVector {code=0, toc=0}
-    //   [8..247]:   60 import slots (60 * 4 = 240 B)
-    //   [256..271]: EventRecord (16 B)
-    //   [272..279]: scratch Rect (8 B)
-    //   [280..283]: scratch Point (4 B)
-    //   [284..287]: hitWin ptr (4 B)
-    //   [288..295]: bBox Rect (8 B)
-    //   [300..555]: urlBuf (256 B Pascal string)
-    //   [560..815]: statusBuf (256 B Pascal string)
-    //   [816..823]: kRgbBlue (MacRGB16 {0x0000, 0x6666, 0xFFFF} focus ring)
-    //   [824..831]: kRgbSelBg (MacRGB16 {0xB0B0, 0xD2D2, 0xFFFF} Mac OS 7.5.5 selection blue)
-    //   [832..839]: kRgbBlack (MacRGB16 {0x0000, 0x0000, 0x0000})
-    //   [840..]:    Constant Pascal & C strings
-    constexpr int16_t kEvtOff      = 256;
-    constexpr int16_t kRectOff     = 272;
-    constexpr int16_t kPtOff       = 280;
-    constexpr int16_t kHitWinOff   = 284;
-    constexpr int16_t kBBoxOff     = 288;
-    constexpr int16_t kUrlBufOff   = 300;
-    constexpr int16_t kStBufOff    = 560;
-    constexpr int16_t kRgbBlueOff  = 816;
-    constexpr int16_t kRgbSelBgOff = 824;
-    constexpr int16_t kRgbBlackOff = 832;
+    //   [8..279]:   68 import slots (68 * 4 = 272 B)
+    //   [288..303]: EventRecord (16 B)
+    //   [304..311]: scratch Rect (8 B)
+    //   [312..315]: scratch Point (4 B)
+    //   [316..319]: hitWin ptr (4 B)
+    //   [320..327]: bBox Rect (8 B)
+    //   [332..587]: urlBuf (256 B Pascal string)
+    //   [592..847]: statusBuf (256 B Pascal string)
+    //   [848..903]: RGB16 color constants
+    //   [904..911]: tabCount (4 B), activeTab (4 B)
+    //   [912..2831]: 6 Tab Slots * 320 B each (urlC[256] + titleP[48] + scrollY[4] + readerOn[4] + pad[8])
+    //   [2832..]:   Constant Pascal & C strings
+    constexpr int16_t kEvtOff         = 288;
+    constexpr int16_t kRectOff        = 304;
+    constexpr int16_t kPtOff          = 312;
+    constexpr int16_t kHitWinOff      = 316;
+    constexpr int16_t kBBoxOff        = 320;
+    constexpr int16_t kUrlBufOff      = 332;
+    constexpr int16_t kStBufOff       = 592;
+    constexpr int16_t kRgbBlueOff     = 848;
+    constexpr int16_t kRgbSelBgOff    = 856;
+    constexpr int16_t kRgbBlackOff    = 864;
+    constexpr int16_t kRgbWhiteOff    = 872;
+    constexpr int16_t kRgbTabBgOff    = 880;
+    constexpr int16_t kRgbTabInactOff = 888;
+    constexpr int16_t kRgbReaderOnOff = 896;
+    constexpr int16_t kTabCountOff    = 904;
+    constexpr int16_t kActiveTabOff   = 908;
+    constexpr int16_t kTabSlotsOff    = 912;
+    constexpr int16_t kTabStride      = 320;
+    constexpr int16_t kMaxTabs        = 6;
+    constexpr int16_t kVpTopY         = 65;
 
-    std::vector<uint8_t> data(840, 0);
-    // Focus ring blue (#0066FF)
-    data[kRgbBlueOff + 2]  = 0x66u; data[kRgbBlueOff + 3]  = 0x66u;
-    data[kRgbBlueOff + 4]  = 0xFFu; data[kRgbBlueOff + 5]  = 0xFFu;
-    // Soft selection highlight blue (#B0D2FF = {176, 210, 255})
-    data[kRgbSelBgOff + 0] = 0xB0u; data[kRgbSelBgOff + 1] = 0xB0u;
-    data[kRgbSelBgOff + 2] = 0xD2u; data[kRgbSelBgOff + 3] = 0xD2u;
-    data[kRgbSelBgOff + 4] = 0xFFu; data[kRgbSelBgOff + 5] = 0xFFu;
+    std::vector<uint8_t> data(2832, 0);
+    auto setRGBData = [&](int16_t off, uint8_t r, uint8_t g, uint8_t b) {
+        data[static_cast<size_t>(off + 0)] = r; data[static_cast<size_t>(off + 1)] = r;
+        data[static_cast<size_t>(off + 2)] = g; data[static_cast<size_t>(off + 3)] = g;
+        data[static_cast<size_t>(off + 4)] = b; data[static_cast<size_t>(off + 5)] = b;
+    };
+    setRGBData(kRgbBlueOff,     0x00u, 0x66u, 0xFFu); // Focus ring blue
+    setRGBData(kRgbSelBgOff,    0xB0u, 0xD2u, 0xFFu); // Mac OS 7.5.5 selection blue
+    setRGBData(kRgbBlackOff,    0x00u, 0x00u, 0x00u);
+    setRGBData(kRgbWhiteOff,    0xFFu, 0xFFu, 0xFFu);
+    setRGBData(kRgbTabBgOff,    0xDCu, 0xDCu, 0xE4u); // Platinum folder-tab strip backdrop
+    setRGBData(kRgbTabInactOff, 0xCBu, 0xCBu, 0xD4u); // Inactive folder tab
+    setRGBData(kRgbReaderOnOff, 0x24u, 0x62u, 0xCEu); // Active Reader Mode & active tab accent blue
+    // Initialize tabCount = 1, activeTab = 0
+    data[kTabCountOff + 3] = 1u;
+    data[kActiveTabOff + 3] = 0u;
     auto addPStr = [&](const std::string& s) -> int16_t {
         int16_t off = static_cast<int16_t>(data.size());
         size_t n = std::min<size_t>(s.size(), 255);
@@ -10143,11 +10219,11 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     int16_t sMApple     = addPStr("\x14");
     int16_t sMAppleIt   = addPStr("About MacWeb (PPC)...");
     int16_t sMFile      = addPStr("File");
-    int16_t sMFileIt    = addPStr("Home/H;Reload/R;MacRepo/M;-;Quit/Q");
+    int16_t sMFileIt    = addPStr("New Tab/T;Close Tab/W;-;Home/H;Reload/R;MacRepo/M;-;Quit/Q");
     int16_t sMEdit      = addPStr("Edit");
     int16_t sMEditIt    = addPStr("Copy/C;Select All/A");
     int16_t sMGo        = addPStr("Go");
-    int16_t sMGoIt      = addPStr("Back/[;Forward/];JS Test/T;Console/D;Toggle JS/J");
+    int16_t sMGoIt      = addPStr("Back/[;Forward/];JS Test/K;Console/D;Toggle JS/J;-;Reader Mode");
 
     int16_t sBBack      = addPStr("<Back");
     int16_t sBFwd       = addPStr("Fwd>");
@@ -10159,6 +10235,9 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     int16_t sBCopy      = addPStr("Copy");
     int16_t sBUp        = addPStr("Up");
     int16_t sBDn        = addPStr("Dn");
+    int16_t sBReader    = addPStr("Reader");
+    int16_t sTabPlus    = addPStr("+");
+    int16_t sTabClose   = addPStr("x");
 
     int16_t cHomeUrl    = addCStr("about:home");
     int16_t cRepoUrl    = addCStr("https://www.macintoshrepository.org/");
@@ -10167,6 +10246,7 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
 
     // 3. Emit genuine 32-bit Big-Endian PowerPC machine instructions
     //    Register map (non-volatile):
+    //      r15..r17 = tab loop scratch during redraw,
     //      r18 = urlSelAll (0/1), r19 = urlFocusTick,
     //      r20 = winPtr, r21 = winW, r22 = winH, r23 = qdBase,
     //      r24 = urlFocused (0/1), r25 = urlLen, r26 = screenW, r27 = screenH
@@ -10175,8 +10255,24 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.stw(0, 8, 1);
     a.stwu(1, -128, 1);
 
+    // Helper: save live URL, title, scrollY, and readerMode into active PPC RAM tab slot!
+    auto emitSyncActiveTab = [&]() {
+        a.lwz(3, kActiveTabOff, 2);
+        a.mulli(3, 3, kTabStride);
+        a.addi(4, 2, kTabSlotsOff);
+        a.add(30, 4, 3);                      // r30 = &tabSlots[activeTab]
+        a.mr(3, 30); a.li(4, 255);
+        a.callTVector(impOff(61));            // WebGetUrl(slot->urlC, 255)
+        a.addi(3, 30, 256); a.li(4, 15);
+        a.callTVector(impOff(62));            // WebGetTitleP(slot->titleP, 15)
+        a.callTVector(impOff(63));            // WebGetScrollY() -> r3
+        a.stw(3, 304, 30);                    // slot->scrollY = r3
+        a.callTVector(impOff(60));            // WebIsReaderMode() -> r3
+        a.stw(3, 308, 30);                    // slot->readerOn = r3
+    };
+
     // Load qdBase -> InitGraf(&qd.thePort), InitFonts, InitWindows, InitMenus, InitCursor
-    a.lwz(23, impOff(59), 2);
+    a.lwz(23, impOff(67), 2);
     a.addi(3, 23, 202);
     a.callTVector(impOff(0)); // InitGraf
     a.callTVector(impOff(1)); // InitFonts
@@ -10240,8 +10336,11 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.mr(3, 20);
     a.callTVector(impOff(13)); // SetPort(winPtr)
 
-    // Render LiteHTML + QuickJS + Selection + Scrollbar into viewport (2, 43, winW - 1, winH - 16)
-    a.addi(3, 2, kRectOff); a.li(4, 2); a.li(5, 43); a.addi(6, 21, -1); a.addi(7, 22, -16);
+    // Keep active PPC RAM tab slot synced with live WebEngine URL/Title/ScrollY/Reader state!
+    emitSyncActiveTab();
+
+    // Render LiteHTML + QuickJS + Selection + Scrollbar into viewport (2, kVpTopY, winW - 1, winH - 16)
+    a.addi(3, 2, kRectOff); a.li(4, 2); a.li(5, kVpTopY); a.addi(6, 21, -1); a.addi(7, 22, -16);
     a.callTVector(impOff(14));
     a.mr(3, 20); a.addi(4, 2, kRectOff); a.li(5, 1);
     a.callTVector(impOff(37)); // WebRender(winPtr, &vpRect, 1)
@@ -10290,6 +10389,27 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
         a.addi(3, 2, b.lblOff);
         a.callTVector(impOff(22)); // DrawString
     }
+
+    // Reader Mode Toolbar Button (x=472..524, y=3..20) — highlighted blue when Reader Mode is active!
+    a.addi(3, 2, kRectOff); a.li(4, 472); a.li(5, 3); a.li(6, 524); a.li(7, 20);
+    a.callTVector(impOff(14));
+    a.callTVector(impOff(60)); // WebIsReaderMode() -> r3
+    a.cmpwi(3, 0);
+    a.beq("btn_reader_off");
+    a.addi(3, 2, kRgbReaderOnOff); a.callTVector(impOff(53));
+    a.addi(3, 2, kRectOff); a.li(4, 6); a.li(5, 6); a.callTVector(impOff(65)); // PaintRoundRect
+    a.addi(3, 2, kRgbBlackOff); a.callTVector(impOff(53));
+    a.addi(3, 2, kRectOff); a.li(4, 6); a.li(5, 6); a.callTVector(impOff(17)); // FrameRoundRect
+    a.addi(3, 2, kRgbWhiteOff); a.callTVector(impOff(53));
+    a.li(3, 478); a.li(4, 15); a.callTVector(impOff(18));
+    a.addi(3, 2, sBReader); a.callTVector(impOff(22));
+    a.addi(3, 2, kRgbBlackOff); a.callTVector(impOff(53));
+    a.b("btn_reader_done");
+    a.label("btn_reader_off");
+    a.addi(3, 2, kRectOff); a.li(4, 6); a.li(5, 6); a.callTVector(impOff(17)); // FrameRoundRect
+    a.li(3, 478); a.li(4, 15); a.callTVector(impOff(18));
+    a.addi(3, 2, sBReader); a.callTVector(impOff(22));
+    a.label("btn_reader_done");
 
     // URL Box (4, 23, winW - 4, 39): crisp 2px blue focus ring, soft-blue Cmd+A/Cmd+L highlight,
     // and blinking vertical text caret '|' when focused!
@@ -10365,6 +10485,91 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.mr(3, 21); a.li(4, 42); a.callTVector(impOff(19));
 
     // =========================================================================
+    // CLASSIC MAC OS 7.5.5 FOLDER-TAB STRIP (y = 43..64, up to 6 PPC RAM tabs!)
+    // =========================================================================
+    a.addi(3, 2, kRgbTabBgOff); a.callTVector(impOff(53));
+    a.addi(3, 2, kRectOff); a.li(4, 0); a.li(5, 43); a.mr(6, 21); a.li(7, 64);
+    a.callTVector(impOff(14));
+    a.addi(3, 2, kRectOff); a.callTVector(impOff(56)); // PaintRect platinum strip
+    a.addi(3, 2, kRgbBlackOff); a.callTVector(impOff(53));
+    a.li(3, 0); a.li(4, 64); a.callTVector(impOff(18));
+    a.mr(3, 21); a.li(4, 64); a.callTVector(impOff(19)); // bottom seam at y=64
+
+    a.lwz(17, kTabCountOff, 2);  // r17 = tabCount
+    a.lwz(28, kActiveTabOff, 2); // r28 = activeTab
+    a.li(16, 0);                 // r16 = i (0..tabCount-1)
+
+    a.label("tab_draw_loop");
+    a.cmpw(16, 17);
+    a.bge("tab_draw_plus");
+    a.mulli(15, 16, 140);
+    a.addi(15, 15, 6);           // r15 = tabLeft = 6 + i * 140
+    a.addi(29, 15, 136);         // r29 = tabRight = tabLeft + 136
+    a.addi(3, 21, -28);
+    a.cmpw(29, 3);
+    a.bgt("tab_draw_plus");
+
+    a.cmpw(16, 28);
+    a.bne("tab_draw_inactive");
+
+    // Active Folder Tab: crisp white interior merging seamlessly into viewport + 2px blue top accent!
+    a.addi(3, 2, kRgbWhiteOff); a.callTVector(impOff(53));
+    a.addi(3, 2, kRectOff); a.mr(4, 15); a.li(5, 44); a.mr(6, 29); a.li(7, 65);
+    a.callTVector(impOff(14));
+    a.addi(3, 2, kRectOff); a.callTVector(impOff(56));
+    a.addi(3, 2, kRgbReaderOnOff); a.callTVector(impOff(53));
+    a.addi(3, 2, kRectOff); a.addi(4, 15, 1); a.li(5, 44); a.addi(6, 29, -1); a.li(7, 46);
+    a.callTVector(impOff(14));
+    a.addi(3, 2, kRectOff); a.callTVector(impOff(56));
+    a.addi(3, 2, kRgbBlackOff); a.callTVector(impOff(53));
+    a.mr(3, 15); a.li(4, 64); a.callTVector(impOff(18));
+    a.mr(3, 15); a.li(4, 44); a.callTVector(impOff(19));
+    a.mr(3, 29); a.li(4, 44); a.callTVector(impOff(19));
+    a.mr(3, 29); a.li(4, 64); a.callTVector(impOff(19));
+    a.b("tab_draw_text");
+
+    a.label("tab_draw_inactive");
+    a.addi(3, 2, kRgbTabInactOff); a.callTVector(impOff(53));
+    a.addi(3, 2, kRectOff); a.mr(4, 15); a.li(5, 46); a.mr(6, 29); a.li(7, 64);
+    a.callTVector(impOff(14));
+    a.addi(3, 2, kRectOff); a.callTVector(impOff(56));
+    a.addi(3, 2, kRgbBlackOff); a.callTVector(impOff(53));
+    a.addi(3, 2, kRectOff); a.callTVector(impOff(16)); // FrameRect
+
+    a.label("tab_draw_text");
+    a.mulli(3, 16, kTabStride);
+    a.addi(4, 2, kTabSlotsOff);
+    a.add(30, 4, 3);
+    a.addi(3, 15, 7); a.li(4, 59); a.callTVector(impOff(18));
+    a.addi(3, 30, 256); a.callTVector(impOff(22)); // DrawString(slot->titleP)
+    a.cmpwi(17, 1);
+    a.ble("tab_draw_next");
+    a.addi(3, 29, -13); a.li(4, 59); a.callTVector(impOff(18));
+    a.addi(3, 2, sTabClose); a.callTVector(impOff(22)); // DrawString("x")
+    a.label("tab_draw_next");
+    a.addi(16, 16, 1);
+    a.b("tab_draw_loop");
+
+    // Draw [+] New Tab button when tabCount < 6
+    a.label("tab_draw_plus");
+    a.cmpwi(17, kMaxTabs);
+    a.bge("tab_draw_done");
+    a.mulli(15, 17, 140);
+    a.addi(15, 15, 6);
+    a.addi(29, 15, 22);
+    a.cmpw(29, 21);
+    a.bge("tab_draw_done");
+    a.addi(3, 2, kRgbWhiteOff); a.callTVector(impOff(53));
+    a.addi(3, 2, kRectOff); a.mr(4, 15); a.li(5, 46); a.mr(6, 29); a.li(7, 62);
+    a.callTVector(impOff(14));
+    a.addi(3, 2, kRectOff); a.li(4, 4); a.li(5, 4); a.callTVector(impOff(65)); // PaintRoundRect
+    a.addi(3, 2, kRgbBlackOff); a.callTVector(impOff(53));
+    a.addi(3, 2, kRectOff); a.li(4, 4); a.li(5, 4); a.callTVector(impOff(17)); // FrameRoundRect
+    a.addi(3, 15, 7); a.li(4, 58); a.callTVector(impOff(18));
+    a.addi(3, 2, sTabPlus); a.callTVector(impOff(22));
+    a.label("tab_draw_done");
+
+    // =========================================================================
     // MAIN EVENT LOOP
     // =========================================================================
     a.label("ev_loop");
@@ -10408,6 +10613,13 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.andi_(3, 29, 0x0100u);
     a.cmpwi(3, 0);
     a.beq("key_no_cmd");
+    // Cmd+Shift+R: toggle Reader Mode! (Must precede MenuKey so plain Cmd+R still Reloads!)
+    a.andi_(3, 29, 0x0200u);
+    a.cmpwi(3, 0);
+    a.beq("cmd_not_shift_r");
+    a.cmpwi(28, 'r'); a.beq("act_reader");
+    a.cmpwi(28, 'R'); a.beq("act_reader");
+    a.label("cmd_not_shift_r");
     // Cmd+L: focus & highlight URL bar (classic browser shortcut!)
     a.cmpwi(28, 'l'); a.beq("cmd_focus_url");
     a.cmpwi(28, 'L'); a.beq("cmd_focus_url");
@@ -10625,12 +10837,13 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.cmpwi(29, 402); a.blt("act_copy");
     a.cmpwi(29, 436); a.blt("key_up");
     a.cmpwi(29, 470); a.blt("key_down");
+    a.cmpwi(29, 528); a.blt("act_reader");
     a.b("ev_loop");
 
     // URL Bar row (22 <= localY < 42)?
     a.label("click_not_tb");
     a.cmpwi(30, 42);
-    a.bge("click_viewport");
+    a.bge("click_not_url");
     a.cmpwi(24, 0);
     a.bne("click_url_keep");
     a.li(24, 1);
@@ -10644,6 +10857,41 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.mr(19, 3);
     a.b("redraw");
 
+    // Classic Mac Folder-Tab Strip (42 <= localY < 64)?
+    a.label("click_not_url");
+    a.cmpwi(30, 64);
+    a.bge("click_viewport");
+    a.cmpwi(24, 0);
+    a.beq("click_tab_bar");
+    a.li(24, 0); a.li(18, 0);
+    a.li(3, 0); a.callTVector(impOff(51)); // WebSetUrlFocus(0)
+    a.label("click_tab_bar");
+    a.cmpwi(29, 6);
+    a.blt("ev_loop");
+    a.addi(3, 29, -6);
+    a.li(4, 140);
+    a.divw(28, 3, 4);            // r28 = clicked tab index
+    a.mulli(5, 28, 140);
+    a.subf(29, 5, 3);            // r29 = localX inside slot (0..139)
+    a.lwz(17, kTabCountOff, 2);  // r17 = tabCount
+    a.cmpw(28, 17);
+    a.blt("click_existing_tab");
+    a.bne("ev_loop");
+    // Clicked right after last tab: [+] New Tab button?
+    a.cmpwi(17, kMaxTabs); a.bge("ev_loop");
+    a.cmpwi(29, 24); a.blt("act_newtab");
+    a.b("ev_loop");
+
+    a.label("click_existing_tab");
+    a.cmpwi(29, 136); a.bge("ev_loop");
+    a.cmpwi(17, 1); a.ble("click_tab_switch");
+    a.cmpwi(29, 118); a.blt("click_tab_switch");
+    a.mr(3, 28);
+    a.b("close_tab_r3");
+    a.label("click_tab_switch");
+    a.mr(3, 28);
+    a.b("switch_tab_r3");
+
     // Web Viewport click / text selection / scrollbar drag!
     a.label("click_viewport");
     a.cmpwi(24, 0);
@@ -10652,7 +10900,7 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.li(18, 0);
     a.li(3, 0); a.callTVector(impOff(51)); // WebSetUrlFocus(0)
     a.label("click_vp_do");
-    a.addi(3, 2, kRectOff); a.li(4, 2); a.li(5, 43); a.addi(6, 21, -1); a.addi(7, 22, -16);
+    a.addi(3, 2, kRectOff); a.li(4, 2); a.li(5, kVpTopY); a.addi(6, 21, -1); a.addi(7, 22, -16);
     a.callTVector(impOff(14)); // SetRect(&vpRect)
     a.mr(3, 29); a.mr(4, 30); a.addi(5, 2, kRectOff); a.li(6, 0);
     a.callTVector(impOff(38)); // WebClick(localX, localY, &vpRect, 0)
@@ -10677,10 +10925,12 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.b("ev_loop");
 
     a.label("m_file");
-    a.cmpwi(30, 1); a.beq("act_home");
-    a.cmpwi(30, 2); a.beq("act_reload");
-    a.cmpwi(30, 3); a.beq("act_repo");
-    a.cmpwi(30, 5); a.beq("do_exit");
+    a.cmpwi(30, 1); a.beq("act_newtab");
+    a.cmpwi(30, 2); a.beq("act_closetab");
+    a.cmpwi(30, 4); a.beq("act_home");
+    a.cmpwi(30, 5); a.beq("act_reload");
+    a.cmpwi(30, 6); a.beq("act_repo");
+    a.cmpwi(30, 8); a.beq("do_exit");
     a.b("ev_loop");
 
     a.label("m_edit");
@@ -10694,6 +10944,7 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.cmpwi(30, 3); a.beq("act_jstest");
     a.cmpwi(30, 4); a.beq("act_console");
     a.cmpwi(30, 5); a.beq("act_togjs");
+    a.cmpwi(30, 7); a.beq("act_reader");
     a.b("ev_loop");
 
     // Window Management (GoAway, DragWindow w/ live XOR frame, GrowWindow, ZoomWindow)
@@ -10749,11 +11000,86 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.label("act_reload");  a.callTVector(impOff(44)); a.b("redraw");
     a.label("act_home");    a.callTVector(impOff(45)); a.b("redraw");
     a.label("act_togjs");   a.callTVector(impOff(46)); a.b("redraw");
+    a.label("act_reader");  a.callTVector(impOff(59)); a.b("redraw");
     a.label("act_copy");    a.li(3, 0); a.li(4, 0); a.callTVector(impOff(49)); a.b("redraw");
     a.label("act_selall");  a.callTVector(impOff(50)); a.b("redraw");
     a.label("act_repo");    a.addi(3, 2, cRepoUrl); a.callTVector(impOff(36)); a.b("redraw");
     a.label("act_jstest");  a.addi(3, 2, cJsUrl);   a.callTVector(impOff(36)); a.b("redraw");
     a.label("act_console"); a.addi(3, 2, cConUrl);  a.callTVector(impOff(36)); a.b("redraw");
+
+    // Multi-Tab Actions (New Tab Cmd+T, Switch Tab, Close Tab Cmd+W)
+    a.label("act_newtab");
+    a.lwz(17, kTabCountOff, 2);
+    a.cmpwi(17, kMaxTabs);
+    a.bge("ev_loop");
+    emitSyncActiveTab();
+    a.stw(17, kActiveTabOff, 2); // activeTab = old tabCount
+    a.addi(3, 17, 1);
+    a.stw(3, kTabCountOff, 2);   // ++tabCount
+    a.addi(3, 2, cHomeUrl);
+    a.callTVector(impOff(36));   // WebNav("about:home")
+    a.li(3, 0); a.callTVector(impOff(64)); // WebSetScrollY(0)
+    a.b("redraw");
+
+    // Switch to tab index in r3
+    a.label("switch_tab_r3");
+    a.mr(29, 3);                 // r29 = target tab index
+    a.lwz(28, kActiveTabOff, 2);
+    a.cmpw(29, 28);
+    a.beq("ev_loop");
+    emitSyncActiveTab();
+    a.stw(29, kActiveTabOff, 2);
+    a.label("restore_active_tab");
+    a.lwz(29, kActiveTabOff, 2);
+    a.mulli(3, 29, kTabStride);
+    a.addi(4, 2, kTabSlotsOff);
+    a.add(30, 4, 3);             // r30 = &tabSlots[activeTab]
+    a.mr(3, 30);                 // slot->urlC
+    a.callTVector(impOff(36));   // WebNav(slot->urlC)
+    a.lwz(3, 304, 30);           // slot->scrollY
+    a.callTVector(impOff(64));   // WebSetScrollY(slot->scrollY)
+    a.lwz(28, 308, 30);          // wantReader = slot->readerOn
+    a.callTVector(impOff(60));   // curReader = WebIsReaderMode()
+    a.cmpw(3, 28);
+    a.beq("redraw");
+    a.callTVector(impOff(59));   // WebToggleReader() to match tab's saved Reader state!
+    a.b("redraw");
+
+    // Close active tab (Cmd+W) or tab index in r3
+    a.label("act_closetab");
+    a.lwz(3, kActiveTabOff, 2);
+    a.label("close_tab_r3");
+    a.mr(29, 3);                 // r29 = delIdx
+    a.lwz(17, kTabCountOff, 2);
+    a.cmpwi(17, 1);
+    a.ble("do_exit");            // Closing last tab exits cleanly!
+    emitSyncActiveTab();
+    // Shift slots [delIdx+1 .. tabCount-1] left by 1 slot via BlockMoveData!
+    a.addi(28, 29, 1);           // nextIdx = delIdx + 1
+    a.subf(5, 28, 17);           // trailingCount = tabCount - (delIdx + 1)
+    a.cmpwi(5, 0);
+    a.ble("close_tab_noshift");
+    a.mulli(5, 5, kTabStride);   // byteCount
+    a.mulli(3, 28, kTabStride);
+    a.addi(6, 2, kTabSlotsOff);
+    a.add(3, 6, 3);              // srcPtr = &tabSlots[delIdx + 1]
+    a.mulli(4, 29, kTabStride);
+    a.add(4, 6, 4);              // dstPtr = &tabSlots[delIdx]
+    a.callTVector(impOff(66));   // BlockMoveData(src, dst, bytes)
+    a.label("close_tab_noshift");
+    a.addi(17, 17, -1);
+    a.stw(17, kTabCountOff, 2);  // --tabCount
+    a.lwz(28, kActiveTabOff, 2);
+    a.cmpw(29, 28);
+    a.bge("close_tab_clamp");
+    a.addi(28, 28, -1);          // closed a tab to the left -> shift activeTab left
+    a.label("close_tab_clamp");
+    a.cmpw(28, 17);
+    a.blt("close_tab_store");
+    a.addi(28, 17, -1);
+    a.label("close_tab_store");
+    a.stw(28, kActiveTabOff, 2);
+    a.b("restore_active_tab");
 
     a.label("key_up");   a.li(3, -36);    a.callTVector(impOff(41)); a.b("redraw");
     a.label("key_down"); a.li(3,  36);    a.callTVector(impOff(41)); a.b("redraw");

@@ -737,13 +737,14 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
 
     // Toolbar buttons (y=3..20)
     struct Btn { int16_t l, r; const char* lbl; };
-    const Btn btns[8] = {
+    const Btn btns[9] = {
         {  4,  44, "str_b_back"},
         { 48,  94, "str_b_reload"},
         { 98, 140, "str_b_home"},
         {144, 206, "str_b_repo"},
         {210, 260, "str_b_js"},
         {264, 312, "str_b_tog"},
+        {316, 384, "str_b_reader"},
         {392, 428, "str_b_up"},
         {432, 468, "str_b_dn"},
     };
@@ -849,8 +850,9 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.cmpW_imm_d('C', 0); a.beq("do_copy");
     a.cmpW_imm_d('v', 0); a.beq("do_paste");
     a.cmpW_imm_d('V', 0); a.beq("do_paste");
-    a.cmpW_imm_d('r', 0); a.beq("go_reload");
-    a.cmpW_imm_d('R', 0); a.beq("go_reload");
+    // Cmd+Shift+R -> Toggle Reader Mode; Cmd+R -> Reload!
+    a.cmpW_imm_d('r', 0); a.beq("cmd_r_dispatch");
+    a.cmpW_imm_d('R', 0); a.beq("cmd_r_dispatch");
     a.cmpW_imm_d('b', 0); a.beq("go_back");
     a.cmpW_imm_d('B', 0); a.beq("go_back");
     a.cmpW_imm_d('h', 0); a.beq("go_home");
@@ -912,6 +914,7 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.cmpW_imm_d(208, 0); a.blt("go_repo");
     a.cmpW_imm_d(262, 0); a.blt("go_jstest");
     a.cmpW_imm_d(314, 0); a.blt("go_togjs");
+    a.cmpW_imm_d(388, 0); a.blt("go_reader");
     a.cmpW_imm_d(430, 0); a.blt("key_up");
     a.bra("key_down");
 
@@ -958,6 +961,7 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.cmpW_imm_d(3, 0); a.beq("go_reload");
     a.cmpW_imm_d(4, 0); a.beq("go_home");
     a.cmpW_imm_d(5, 0); a.beq("do_focus_url");
+    a.cmpW_imm_d(6, 0); a.beq("go_reader");
     a.bra("ev_loop");
 
     a.label("check_viewport_click");
@@ -1011,6 +1015,12 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.moveW_d_d(1, 2); a.addW_imm_d(-6,  2); a.moveW_d_a5(2, -372); // stTextY
     a.bra("redraw");
 
+    a.label("cmd_r_dispatch");
+    a.moveW_a5_d(-226, 3);
+    a.andW_imm_d(0x0200, 3); // Shift bit?
+    a.bne("go_reader");
+    a.bra("go_reload");
+
     a.label("do_focus_url"); a.moveW_imm_to_sp(2); a.trap(0xAE0C); a.bra("redraw");
     a.label("do_sel_all"); a.trap(0xAE09); a.bra("redraw");
     a.label("do_copy");    a.trap(0xAE0A); a.bra("ev_loop");
@@ -1022,6 +1032,7 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.label("go_repo");   a.pea_pc("str_repo_url"); a.trap(0xAE00); a.bra("redraw");
     a.label("go_jstest"); a.pea_pc("str_js_url");   a.trap(0xAE00); a.bra("redraw");
     a.label("go_togjs");  a.trap(0xAE05);           a.bra("redraw");
+    a.label("go_reader"); a.trap(0xAE0F);           a.bra("redraw");
     a.label("key_up");    a.moveW_imm_to_sp(-36);   a.trap(0xAE03); a.bra("redraw");
     a.label("key_down");  a.moveW_imm_to_sp(36);    a.trap(0xAE03); a.bra("redraw");
     a.label("key_pgup");  a.moveW_imm_to_sp(-180);  a.trap(0xAE03); a.bra("redraw");
@@ -1049,13 +1060,14 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.label("str_edit_menu");  a.emitPString("Edit");
     a.label("str_edit_items"); a.emitPString("Copy/C;Select All/A;Paste/V");
     a.label("str_go_menu");    a.emitPString("Go");
-    a.label("str_go_items");   a.emitPString("Back/B;Forward;Reload/R;Home/H;Open Location.../L");
+    a.label("str_go_items");   a.emitPString("Back/B;Forward;Reload/R;Home/H;Open Location.../L;Reader Mode");
     a.label("str_b_back");     a.emitPString("<Back");
     a.label("str_b_reload");   a.emitPString("Reload");
     a.label("str_b_home");   a.emitPString("Home");
     a.label("str_b_repo");   a.emitPString("MacRepo");
     a.label("str_b_js");     a.emitPString("JSTest");
     a.label("str_b_tog");    a.emitPString("JS+/-");
+    a.label("str_b_reader"); a.emitPString("Reader");
     a.label("str_b_up");     a.emitPString("Up");
     a.label("str_b_dn");     a.emitPString("Dn");
     emitStandardMenuData(a);

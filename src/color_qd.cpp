@@ -2714,6 +2714,20 @@ general_path:
 
     int srcMaxPxW = (srcRowBytes * 8) / std::max(1, srcPixelSize);
     int maskMaxPxW = hasMaskBits ? ((maskRowBytes * 8) / std::max(1, maskPixelSize)) : 0;
+    const bool useBilinear = (!unscaled && (srcPixelSize == 16 || srcPixelSize == 32) &&
+                              (useDither || baseMode == blend));
+    const int srcCropX0 = std::max<int>(0, srcRect.left - effSrcBounds.left);
+    const int srcCropY0 = std::max<int>(0, srcRect.top  - effSrcBounds.top);
+    const int srcCropX1 = std::max(srcCropX0, std::min<int>(srcMaxPxW - 1, srcRect.right  - 1 - effSrcBounds.left));
+    const int srcCropY1 = std::max(srcCropY0, std::min<int>(srcSurfH  - 1, srcRect.bottom - 1 - effSrcBounds.top));
+
+    auto decodeDirectRGB16 = [&](const uint8_t* rowH, uint32_t rowA, int x) -> MacRGB16 {
+        uint32_t px = readPixelFromRow(mem_, rowH, rowA, x, srcPixelSize);
+        if (srcPixelSize == 16) return unpackRGB555_16(static_cast<uint16_t>(px));
+        return toRGB16({static_cast<uint8_t>((px >> 16) & 0xFFu),
+                        static_cast<uint8_t>((px >> 8)  & 0xFFu),
+                        static_cast<uint8_t>(px & 0xFFu)});
+    };
 
     // Resolve deep-mask ColorTable when maskPixelSize > 1 (CopyDeepMask per-channel blending!)
     MacRGB16 fallbackMaskClut[256];
@@ -2733,6 +2747,17 @@ general_path:
         int dy = dy0 + ry;
         int sy = unscaled ? (srcRect.top + dy - effSrcBounds.top)
                           : (srcRect.top + (dy * sh) / dh - effSrcBounds.top);
+        int sy0 = sy, sy1 = sy, fy256 = 0;
+        if (useBilinear) {
+            double sfy = (static_cast<double>(dy) + 0.5) * static_cast<double>(sh) / static_cast<double>(dh) - 0.5
+                         + static_cast<double>(srcRect.top - effSrcBounds.top);
+            int iy = static_cast<int>(std::floor(sfy));
+            double frac = sfy - static_cast<double>(iy);
+            sy0 = std::clamp(iy,     srcCropY0, srcCropY1);
+            sy1 = std::clamp(iy + 1, srcCropY0, srcCropY1);
+            fy256 = std::clamp(static_cast<int>(std::round(frac * 256.0)), 0, 256);
+            sy = sy0;
+        }
         if (sy < 0 || sy >= srcSurfH) continue;
 
         int my = 0;
@@ -2746,8 +2771,10 @@ general_path:
             mRowAddr = maskBaseAddr + static_cast<uint32_t>(my * maskRowBytes);
         }
 
-        const uint8_t* sRowHost = effSrcHost ? (effSrcHost + sy * effSrcRB) : nullptr;
-        uint32_t sRowAddr = effSrcBase + static_cast<uint32_t>(sy * effSrcRB);
+        const uint8_t* sRowHost  = effSrcHost ? (effSrcHost + sy  * effSrcRB) : nullptr;
+        uint32_t sRowAddr        = effSrcBase + static_cast<uint32_t>(sy  * effSrcRB);
+        const uint8_t* sRow1Host = (useBilinear && effSrcHost) ? (effSrcHost + sy1 * effSrcRB) : nullptr;
+        uint32_t sRow1Addr       = effSrcBase + static_cast<uint32_t>(sy1 * effSrcRB);
 
         int gy = dstOffY + dy;
         uint8_t* dRowHost = dstHost ? (dstHost + gy * dst.rowBytes) : nullptr;
@@ -2869,7 +2896,30 @@ general_path:
 
             // General RGB conversion path (16/32-bit direct RGB <-> 1/2/4/8/16/32-bit, all transfer modes!)
             MacRGB16 sc{};
-            if (srcPixelSize == 16) {
+            if (useBilinear) {
+                double sfx = (static_cast<double>(dx) + 0.5) * static_cast<double>(sw) / static_cast<double>(dw) - 0.5
+                             + static_cast<double>(srcRect.left - effSrcBounds.left);
+                int ix = static_cast<int>(std::floor(sfx));
+                int fx256 = std::clamp(static_cast<int>(std::round((sfx - static_cast<double>(ix)) * 256.0)), 0, 256);
+                int sx0 = std::clamp(ix,     srcCropX0, srcCropX1);
+                int sx1 = std::clamp(ix + 1, srcCropX0, srcCropX1);
+                MacRGB16 c00 = decodeDirectRGB16(sRowHost,  sRowAddr,  sx0);
+                MacRGB16 c10 = decodeDirectRGB16(sRowHost,  sRowAddr,  sx1);
+                MacRGB16 c01 = decodeDirectRGB16(sRow1Host, sRow1Addr, sx0);
+                MacRGB16 c11 = decodeDirectRGB16(sRow1Host, sRow1Addr, sx1);
+                uint32_t wx0 = static_cast<uint32_t>(256 - fx256);
+                uint32_t wx1 = static_cast<uint32_t>(fx256);
+                uint32_t wy0 = static_cast<uint32_t>(256 - fy256);
+                uint32_t wy1 = static_cast<uint32_t>(fy256);
+                auto bilerp = [&](uint16_t v00, uint16_t v10, uint16_t v01, uint16_t v11) -> uint16_t {
+                    uint32_t top = (static_cast<uint32_t>(v00) * wx0 + static_cast<uint32_t>(v10) * wx1 + 128u) >> 8;
+                    uint32_t bot = (static_cast<uint32_t>(v01) * wx0 + static_cast<uint32_t>(v11) * wx1 + 128u) >> 8;
+                    return static_cast<uint16_t>((top * wy0 + bot * wy1 + 128u) >> 8);
+                };
+                sc = {bilerp(c00.r, c10.r, c01.r, c11.r),
+                      bilerp(c00.g, c10.g, c01.g, c11.g),
+                      bilerp(c00.b, c10.b, c01.b, c11.b)};
+            } else if (srcPixelSize == 16) {
                 sc = unpackRGB555_16(static_cast<uint16_t>(spix));
             } else if (srcPixelSize == 32) {
                 sc = toRGB16({static_cast<uint8_t>((spix >> 16) & 0xFF),

@@ -915,13 +915,21 @@ void PPCCPU::execOp31Cold(uint32_t insn, uint32_t& curPc, uint32_t& curCr,
         case 1014: { // dcbz (zero 32-byte cache block)
             uint32_t ea = eaX() & ~31u;
             mem_.zeroBytes(ea, 32u);
+            if (reserveValid && (reserveAddr & ~31u) == ea) reserveValid = false;
+            break;
+        }
+        case 86: { // dcbf (flush 32-byte cache block; clears reservation on same line)
+            uint32_t ea = eaX() & ~31u;
+            if (reserveValid && (reserveAddr & ~31u) == ea) reserveValid = false;
             break;
         }
         case 54:  // dcbst
-        case 86:  // dcbf
         case 246: // dcbtst
         case 278: // dcbt
+        case 342: // dst / dstt (AltiVec Data Stream Touch)
+        case 374: // dstst / dststt (AltiVec Data Stream Touch for Store)
         case 598: // sync
+        case 822: // dss / dssall (AltiVec Data Stream Stop / Stop All)
         case 854: // eieio
         case 982: // icbi
             break;
@@ -2517,15 +2525,21 @@ std::string PPCCPU::disassemble(uint32_t insn, uint32_t pc) {
                 case 28:  std::snprintf(buf, sizeof(buf), "and%s r%u, r%u, r%u", dot, rA, rD, rB); return buf;
                 case 32:  std::snprintf(buf, sizeof(buf), "cmplw cr%u, r%u, r%u", (insn >> 23) & 7u, rA, rB); return buf;
                 case 40:  std::snprintf(buf, sizeof(buf), "subf%s r%u, r%u, r%u", dot, rD, rA, rB); return buf;
+                case 54:  std::snprintf(buf, sizeof(buf), "dcbst r%u, r%u", rA, rB); return buf;
                 case 75:  std::snprintf(buf, sizeof(buf), "mulhw%s r%u, r%u, r%u", dot, rD, rA, rB); return buf;
+                case 86:  std::snprintf(buf, sizeof(buf), "dcbf r%u, r%u", rA, rB); return buf;
                 case 87:  std::snprintf(buf, sizeof(buf), "lbzx r%u, r%u, r%u", rD, rA, rB); return buf;
                 case 104: std::snprintf(buf, sizeof(buf), "neg%s r%u, r%u", dot, rD, rA); return buf;
                 case 150: std::snprintf(buf, sizeof(buf), "stwcx. r%u, r%u, r%u", rD, rA, rB); return buf;
                 case 151: std::snprintf(buf, sizeof(buf), "stwx r%u, r%u, r%u", rD, rA, rB); return buf;
                 case 215: std::snprintf(buf, sizeof(buf), "stbx r%u, r%u, r%u", rD, rA, rB); return buf;
                 case 235: std::snprintf(buf, sizeof(buf), "mullw%s r%u, r%u, r%u", dot, rD, rA, rB); return buf;
+                case 246: std::snprintf(buf, sizeof(buf), "dcbtst r%u, r%u", rA, rB); return buf;
                 case 266: std::snprintf(buf, sizeof(buf), "add%s r%u, r%u, r%u", dot, rD, rA, rB); return buf;
+                case 278: std::snprintf(buf, sizeof(buf), "dcbt r%u, r%u", rA, rB); return buf;
                 case 316: std::snprintf(buf, sizeof(buf), "xor%s r%u, r%u, r%u", dot, rA, rD, rB); return buf;
+                case 342: std::snprintf(buf, sizeof(buf), "%s r%u, r%u, %u", (insn & 0x02000000u) ? "dstt" : "dst", rA, rB, rD & 3u); return buf;
+                case 374: std::snprintf(buf, sizeof(buf), "%s r%u, r%u, %u", (insn & 0x02000000u) ? "dststt" : "dstst", rA, rB, rD & 3u); return buf;
                 case 339: {
                     uint32_t spr = rA | (rB << 5);
                     if (spr == 8u)      std::snprintf(buf, sizeof(buf), "mflr r%u", rD);
@@ -2561,13 +2575,20 @@ std::string PPCCPU::disassemble(uint32_t insn, uint32_t pc) {
                 case 534: std::snprintf(buf, sizeof(buf), "lwbrx r%u, r%u, r%u", rD, rA, rB); return buf;
                 case 536: std::snprintf(buf, sizeof(buf), "srw%s r%u, r%u, r%u", dot, rA, rD, rB); return buf;
                 case 597: std::snprintf(buf, sizeof(buf), "lswi r%u, r%u, %u", rD, rA, rB); return buf;
+                case 598: return "sync";
                 case 661: std::snprintf(buf, sizeof(buf), "stswx r%u, r%u, r%u", rD, rA, rB); return buf;
                 case 662: std::snprintf(buf, sizeof(buf), "stwbrx r%u, r%u, r%u", rD, rA, rB); return buf;
                 case 725: std::snprintf(buf, sizeof(buf), "stswi r%u, r%u, %u", rD, rA, rB); return buf;
                 case 792: std::snprintf(buf, sizeof(buf), "sraw%s r%u, r%u, r%u", dot, rA, rD, rB); return buf;
+                case 822:
+                    if (insn & 0x02000000u) return "dssall";
+                    std::snprintf(buf, sizeof(buf), "dss %u", rD & 3u);
+                    return buf;
                 case 824: std::snprintf(buf, sizeof(buf), "srawi%s r%u, r%u, %u", dot, rA, rD, rB); return buf;
+                case 854: return "eieio";
                 case 922: std::snprintf(buf, sizeof(buf), "extsh%s r%u, r%u", dot, rA, rD); return buf;
                 case 954: std::snprintf(buf, sizeof(buf), "extsb%s r%u, r%u", dot, rA, rD); return buf;
+                case 982: std::snprintf(buf, sizeof(buf), "icbi r%u, r%u", rA, rB); return buf;
                 case 983: std::snprintf(buf, sizeof(buf), "stfiwx f%u, r%u, r%u", rD, rA, rB); return buf;
                 case 1014: std::snprintf(buf, sizeof(buf), "dcbz r%u, r%u", rA, rB); return buf;
                 default:  std::snprintf(buf, sizeof(buf), "op31(%u) r%u, r%u, r%u", xo, rD, rA, rB); return buf;

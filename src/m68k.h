@@ -140,6 +140,9 @@ public:
     uint32_t lastWatchpointAddr = 0;
     uint32_t lastWatchpointOldVal = 0;
     uint32_t lastWatchpointNewVal = 0;
+    uint32_t trapccCount = 0;
+    uint32_t lastTrapccPc = 0;
+    uint32_t lastTrapccOperand = 0;
     uint64_t totalInstructions = 0;
     uint64_t totalCycles = 0;
     uint32_t zeroOpRun_ = 0;

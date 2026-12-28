@@ -162,7 +162,7 @@ static ClassicMenus setupClassicMenus() {
     InsertMenu(mEdit, 0);
 
     MenuHandle mView = NewMenu(kMenuView, tView);
-    addMenuStr(mView, "Zoom In/=;Zoom Out/-;Actual Size/0;(-;Reader Mode");
+    addMenuStr(mView, "Zoom In/=;Zoom Out/-;Actual Size/0;(-;Reader Mode;View Page Source/U;Page Info/I");
     InsertMenu(mView, 0);
 
     MenuHandle mGo = NewMenu(kMenuGo, tGo);
@@ -317,6 +317,7 @@ struct BrowserTab {
     std::string title = "Home";
     int scrollY = 0;
     float zoom = 1.0f;
+    std::string customHtml;
 };
 
 static void savePageHtmlViaStandardPutFile(const mac::WebEngine& web) {
@@ -447,7 +448,7 @@ int main() {
     float zoomLevel = prefs.zoomLevel;
 
     std::vector<BrowserTab> tabs;
-    tabs.push_back({web.currentUrl(), web.pageTitle().empty() ? "Home" : web.pageTitle(), 0, zoomLevel});
+    tabs.push_back({web.currentUrl(), web.pageTitle().empty() ? "Home" : web.pageTitle(), 0, zoomLevel, {}});
     int activeTab = 0;
 
     std::vector<std::string> visitedHistory;
@@ -559,7 +560,11 @@ int main() {
         activeTab = idx;
         const BrowserTab& dst = tabs[static_cast<size_t>(activeTab)];
         zoomLevel = dst.zoom;
-        web.navigate(dst.url, false);
+        if (!dst.customHtml.empty()) {
+            web.loadHtml(dst.url, dst.customHtml, false);
+        } else {
+            web.navigate(dst.url, false);
+        }
         web.scrollTo(dst.scrollY);
         syncUrlBar();
     };
@@ -567,17 +572,30 @@ int main() {
     auto openNewTab = [&](const std::string& url) {
         if (tabs.size() >= 8) return;
         syncCurrentTabMeta();
-        tabs.push_back({url, "New Tab", 0, prefs.zoomLevel});
+        tabs.push_back({url, "New Tab", 0, prefs.zoomLevel, {}});
         activeTab = static_cast<int>(tabs.size()) - 1;
         zoomLevel = prefs.zoomLevel;
         web.navigate(url, true);
         syncUrlBar();
     };
 
+    auto openNewTabWithHtml = [&](const std::string& url, const std::string& tabTitle, const std::string& html) {
+        syncCurrentTabMeta();
+        if (tabs.size() < 8) {
+            tabs.push_back({url, tabTitle, 0, prefs.zoomLevel, html});
+            activeTab = static_cast<int>(tabs.size()) - 1;
+        } else {
+            tabs[static_cast<size_t>(activeTab)] = {url, tabTitle, 0, prefs.zoomLevel, html};
+        }
+        zoomLevel = prefs.zoomLevel;
+        web.loadHtml(url, html, false);
+        syncUrlBar();
+    };
+
     auto closeTabAt = [&](int idx) {
         if (tabs.empty() || idx < 0 || idx >= static_cast<int>(tabs.size())) return;
         if (tabs.size() == 1) {
-            tabs[0] = {prefs.homeUrl, "Home", 0, prefs.zoomLevel};
+            tabs[0] = {prefs.homeUrl, "Home", 0, prefs.zoomLevel, {}};
             zoomLevel = prefs.zoomLevel;
             web.navigate(prefs.homeUrl, true);
             syncUrlBar();
@@ -588,7 +606,11 @@ int main() {
         else if (idx < activeTab) --activeTab;
         const BrowserTab& dst = tabs[static_cast<size_t>(activeTab)];
         zoomLevel = dst.zoom;
-        web.navigate(dst.url, false);
+        if (!dst.customHtml.empty()) {
+            web.loadHtml(dst.url, dst.customHtml, false);
+        } else {
+            web.navigate(dst.url, false);
+        }
         web.scrollTo(dst.scrollY);
         syncUrlBar();
     };
@@ -691,6 +713,11 @@ int main() {
             } else if (item == 5) {
                 web.toggleReaderMode();
                 syncCurrentTabMeta();
+            } else if (item == 6) {
+                std::string vsUrl = "view-source:" + web.currentUrl();
+                openNewTabWithHtml(vsUrl, "Source", web.buildViewSourceHtml());
+            } else if (item == 7) {
+                openNewTabWithHtml("about:page-info", "Page Info", web.buildPageInfoHtml());
             }
         } else if (menuId == kMenuEdit) {
             if (item == 6) {
@@ -1096,6 +1123,17 @@ int main() {
                         if (shift && (ch == 'r' || ch == 'R')) {
                             web.toggleReaderMode();
                             syncCurrentTabMeta();
+                            needRedraw = true;
+                            break;
+                        }
+                        if (ch == 'u' || ch == 'U') {
+                            std::string vsUrl = "view-source:" + web.currentUrl();
+                            openNewTabWithHtml(vsUrl, "Source", web.buildViewSourceHtml());
+                            needRedraw = true;
+                            break;
+                        }
+                        if (ch == 'i' || ch == 'I') {
+                            openNewTabWithHtml("about:page-info", "Page Info", web.buildPageInfoHtml());
                             needRedraw = true;
                             break;
                         }

@@ -4408,5 +4408,177 @@ TEST(PPCToolboxTest, DrawSprocketBackBufferSwapGammaFadeAndOpenTransport) {
     cpu.callTVector(stub("OpenTransportLib", "CloseOpenTransport"), nullptr, 0);
 }
 
+// =========================================================================
+// Sprint 10: PowerPC Atomic Reservations (lwarx/stwcx.) & Cache/Sync Hints
+// =========================================================================
+
+TEST(PPCCPUTest, AtomicReservationLwarxStwcxAndCacheSyncOps) {
+    using namespace ppc_asm;
+    Memory mem;
+    PPCCPU cpu(mem);
+    cpu.reset();
+
+    auto encOp31 = [](uint32_t rD, uint32_t rA, uint32_t rB, uint32_t xo, uint32_t rc = 0) -> uint32_t {
+        return (31u << 26) | ((rD & 31u) << 21) | ((rA & 31u) << 16) | ((rB & 31u) << 11) | ((xo & 0x3FFu) << 1) | (rc & 1u);
+    };
+    const uint32_t insnLwarx  = encOp31(4, 3, 0, 20u);
+    const uint32_t insnStwcx  = encOp31(5, 3, 0, 150u, 1);
+    const uint32_t insnDcbf   = encOp31(0, 3, 0, 86u);
+    const uint32_t insnDcbst  = encOp31(0, 3, 0, 54u);
+    const uint32_t insnDcbt   = encOp31(0, 3, 0, 278u);
+    const uint32_t insnDcbtst = encOp31(0, 3, 0, 246u);
+    const uint32_t insnDcbz   = encOp31(0, 6, 0, 1014u);
+    const uint32_t insnIcbi   = encOp31(0, 3, 0, 982u);
+    const uint32_t insnSync   = encOp31(0, 0, 0, 598u);
+    const uint32_t insnEieio  = encOp31(0, 0, 0, 854u);
+    const uint32_t insnIsync  = (19u << 26) | (150u << 1);
+    const uint32_t insnDssall = 0x7E00066Cu; // dssall (op31, xo=822, A=1)
+
+    // Verify canonical disassembler mnemonics for all cache/sync/atomic ops!
+    EXPECT_EQ(PPCCPU::disassemble(insnLwarx),  "lwarx r4, r3, r0");
+    EXPECT_EQ(PPCCPU::disassemble(insnStwcx),  "stwcx. r5, r3, r0");
+    EXPECT_EQ(PPCCPU::disassemble(insnDcbf),   "dcbf r3, r0");
+    EXPECT_EQ(PPCCPU::disassemble(insnDcbst),  "dcbst r3, r0");
+    EXPECT_EQ(PPCCPU::disassemble(insnDcbt),   "dcbt r3, r0");
+    EXPECT_EQ(PPCCPU::disassemble(insnDcbtst), "dcbtst r3, r0");
+    EXPECT_EQ(PPCCPU::disassemble(insnDcbz),   "dcbz r6, r0");
+    EXPECT_EQ(PPCCPU::disassemble(insnIcbi),   "icbi r3, r0");
+    EXPECT_EQ(PPCCPU::disassemble(insnSync),   "sync");
+    EXPECT_EQ(PPCCPU::disassemble(insnEieio),  "eieio");
+    EXPECT_EQ(PPCCPU::disassemble(insnIsync),  "isync");
+    EXPECT_EQ(PPCCPU::disassemble(insnDssall), "dssall");
+
+    uint32_t targetAddr = 0x052000u;
+    uint32_t zeroLine   = 0x052040u;
+    mem.write32(targetAddr, 0x00000010u);
+    for (uint32_t i = 0; i < 32u; i += 4u) mem.write32(zeroLine + i, 0xAAAAAAAAu);
+
+    uint32_t code = 0x051000u;
+    emitProgram(mem, code, {
+        // 1. lwarx + stwcx. succeeds -> writes 0x11 and sets CR0 EQ!
+        insnLwarx,
+        addi(5, 4, 1),
+        insnStwcx,
+        encOp31(10, 0, 0, 19u), // mfcr r10 -> CR0.EQ (bit 2 -> 0x20000000) must be set!
+        // 2. Second stwcx. without lwarx fails -> memory stays 0x11, CR0.EQ == 0!
+        addi(5, 5, 99),
+        insnStwcx,
+        encOp31(11, 0, 0, 19u), // mfcr r11 -> CR0.EQ must be 0!
+        // 3. lwarx followed by dcbf on same cache line invalidates reservation -> stwcx. fails!
+        insnLwarx,
+        insnDcbf,
+        insnStwcx,
+        encOp31(12, 0, 0, 19u), // mfcr r12 -> CR0.EQ must be 0!
+        // 4. All cache/sync/stream hints execute cleanly with 0 faults (dcbz zeroes 32B block!)
+        insnDcbst, insnDcbt, insnDcbtst, insnDcbz, insnIcbi, insnSync, insnEieio, insnIsync, insnDssall,
+        blr()
+    });
+
+    cpu.gpr[3] = targetAddr;
+    cpu.gpr[6] = zeroLine;
+    cpu.pc = code;
+    cpu.lr = 0x051200u;
+    cpu.runUntil(0x051200u, 1000u);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    EXPECT_EQ(mem.read32(targetAddr), 0x00000011u);
+    EXPECT_NE(cpu.gpr[10] & 0x20000000u, 0u); // First stwcx. succeeded!
+    EXPECT_EQ(cpu.gpr[11] & 0x20000000u, 0u); // Unreserved stwcx. failed!
+    EXPECT_EQ(cpu.gpr[12] & 0x20000000u, 0u); // dcbf invalidated reservation!
+    for (uint32_t i = 0; i < 32u; i += 4u) EXPECT_EQ(mem.read32(zeroLine + i), 0u);
+}
+
+// =========================================================================
+// Sprint 10: Native PowerPC MacWeb (PPC) Tabbed Browsing & Reader Mode
+// =========================================================================
+
+TEST(PPCToolboxTest, MacWebPPCTabbedBrowsingAndReaderMode) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(1024, 684, 1);
+    WebEngine web(qd);
+    PPCToolbox tb(mem, cpu, qd);
+    tb.setWebEngine(&web);
+
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("browser-ppc", err)) << err;
+    for (int i = 0; i < 4; ++i) tb.tickFrame(400000u);
+    ASSERT_TRUE(tb.isAppRunning());
+    ASSERT_FALSE(tb.isAppCrashed());
+    EXPECT_EQ(web.currentUrl(), "about:home");
+
+    uint32_t winPtr = mem.read32(lm::WindowList);
+    ASSERT_NE(winPtr, 0u);
+    MacRect cont = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118u)) + 2u);
+
+    // 1. Open Tab 1 via Cmd+T -> navigate to about:jstest via toolbar JSTest button (x=280, y=12)!
+    tb.postKeyDown('t', 0x11, 0x0100u); // Cmd+T (File -> New Tab)
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    tb.postMouseDown(cont.left + 280, cont.top + 12);
+    tb.tickFrame(400000u);
+    tb.postMouseUp(cont.left + 280, cont.top + 12);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    EXPECT_EQ(web.currentUrl(), "about:jstest");
+
+    // 2. Open Tab 2 by clicking [+] button on the folder-tab strip (6 + 2*140 + 10 = 296, y=54)!
+    tb.postMouseDown(cont.left + 296, cont.top + 54);
+    tb.tickFrame(400000u);
+    tb.postMouseUp(cont.left + 296, cont.top + 54);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    EXPECT_EQ(web.currentUrl(), "about:home");
+
+    // Load a rich multi-paragraph <article> into Tab 2 and toggle Reader Mode via Cmd+Shift+R!
+    web.loadHtml("https://classicmac.local/article",
+                 "<html><head><title>PowerPC Architecture</title></head><body>"
+                 "<nav><a href='#'>Nav</a></nav>"
+                 "<article><h1>PowerPC 601 &amp; G3</h1>"
+                 "<p>The PowerPC RISC architecture brought blazing IEEE-754 floating-point speed to Classic Mac OS 7.5.5.</p>"
+                 "<p>Native PEF/CFM applications run directly on Power Macintosh systems alongside legacy 68000 code via Mixed Mode.</p>"
+                 "</article></body></html>", false);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    EXPECT_FALSE(web.isReaderMode());
+
+    tb.postKeyDown('r', 0x0F, 0x0300u); // Cmd+Shift+R -> Toggle Reader Mode ON!
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    EXPECT_TRUE(web.isReaderMode());
+
+    // Click Reader toolbar button (x=496, y=12) -> toggles Reader Mode OFF!
+    tb.postMouseDown(cont.left + 496, cont.top + 12);
+    tb.tickFrame(400000u);
+    tb.postMouseUp(cont.left + 496, cont.top + 12);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    EXPECT_FALSE(web.isReaderMode());
+
+    // Re-enable Reader Mode on Tab 2 via toolbar button, then switch to Tab 1 (x=6+140+40=186, y=54)!
+    tb.postMouseDown(cont.left + 496, cont.top + 12);
+    tb.tickFrame(400000u);
+    tb.postMouseUp(cont.left + 496, cont.top + 12);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    EXPECT_TRUE(web.isReaderMode());
+
+    // Switch to Tab 1 -> restores about:jstest cleanly!
+    tb.postMouseDown(cont.left + 186, cont.top + 54);
+    tb.tickFrame(400000u);
+    tb.postMouseUp(cont.left + 186, cont.top + 54);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    EXPECT_EQ(web.currentUrl(), "about:jstest");
+    EXPECT_FALSE(web.isReaderMode());
+
+    // Switch back to Tab 0 (x=40, y=54) -> restores about:home!
+    tb.postMouseDown(cont.left + 40, cont.top + 54);
+    tb.tickFrame(400000u);
+    tb.postMouseUp(cont.left + 40, cont.top + 54);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    EXPECT_EQ(web.currentUrl(), "about:home");
+
+    // Close active tab via Cmd+W -> app stays running & switches to remaining Tab (about:jstest)!
+    tb.postKeyDown('w', 0x0D, 0x0100u);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_EQ(web.currentUrl(), "about:jstest");
+    EXPECT_FALSE(tb.isAppCrashed());
+}
+
 } // namespace
 } // namespace mac

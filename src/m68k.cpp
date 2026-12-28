@@ -410,6 +410,9 @@ void M68kCPU::reset() {
     lastWatchpointAddr = 0;
     lastWatchpointOldVal = 0;
     lastWatchpointNewVal = 0;
+    trapccCount = 0;
+    lastTrapccPc = 0;
+    lastTrapccOperand = 0;
     totalInstructions = 0;
     totalCycles = 0;
     zeroOpRun_ = 0;
@@ -1116,8 +1119,13 @@ void M68kCPU::execBitfield(uint16_t op) {
     }
 
     uint32_t signBit = 1u << (width - 1);
-    setFlag(sr::N, (fieldVal & signBit) != 0);
-    setFlag(sr::Z, fieldVal == 0);
+    uint32_t flagVal = fieldVal;
+    if (bfOp == 7) {
+        uint32_t wMask = (width == 32) ? 0xFFFFFFFFu : ((1u << width) - 1u);
+        flagVal = d[dreg] & wMask;
+    }
+    setFlag(sr::N, (flagVal & signBit) != 0);
+    setFlag(sr::Z, flagVal == 0);
     setFlag(sr::V, false);
     setFlag(sr::C, false);
 
@@ -1224,8 +1232,14 @@ void M68kCPU::execSlow(uint16_t op, uint32_t opPC) {
         case 0x5: {
             if (((op >> 6) & 3u) == 3u) {
                 if (mode == 7 && (reg == 2 || reg == 3 || reg == 4)) {
-                    if (reg == 2) (void)fetch16();
-                    else if (reg == 3) (void)fetch32();
+                    uint32_t trapOp = 0u;
+                    if (reg == 2) trapOp = fetch16();
+                    else if (reg == 3) trapOp = fetch32();
+                    if (evalCond((op >> 8) & 0xFu)) {
+                        ++trapccCount;
+                        lastTrapccPc = opPC;
+                        lastTrapccOperand = trapOp;
+                    }
                 } else {
                     EA ea = decodeEA(mode, reg, 1);
                     writeEA(ea, 1, evalCond((op >> 8) & 0xFu) ? 0xFFu : 0x00u);
@@ -2735,16 +2749,46 @@ std::string M68kCPU::disassemble(uint32_t addr, uint32_t* nextAddr) const {
         const char* mn = (cc == 0) ? "BRA" : (cc == 1 ? "BSR" : nullptr);
         if (mn) std::snprintf(out, sizeof(out), "%-7s $%06X", mn, (base + disp) & 0xFFFFFF);
         else std::snprintf(out, sizeof(out), "B%-6s $%06X", ccNames[cc], (base + disp) & 0xFFFFFF);
+    } else if (grp == 0 && ((op >> 6) & 3) == 3 &&
+               (((op >> 8) & 0xF) == 0xA || ((op >> 8) & 0xF) == 0xC || ((op >> 8) & 0xF) == 0xE)) {
+        uint8_t sub = (op >> 8) & 0xF;
+        char s = (sub == 0xA) ? 'B' : (sub == 0xC ? 'W' : 'L');
+        int sz = (sub == 0xA) ? 1 : (sub == 0xC ? 2 : 4);
+        uint16_t ext = rd16();
+        std::snprintf(out, sizeof(out), "CAS.%c   D%d,D%d,%s", s, ext & 7, (ext >> 6) & 7, fmtEA(mode, reg, sz).c_str());
     } else if (grp == 5) {
         if (((op >> 6) & 3) == 3 && mode == 1) {
             uint32_t base = cur;
             int16_t disp = static_cast<int16_t>(rd16());
             std::snprintf(out, sizeof(out), "DB%-5s D%d,$%06X", ccNames[(op >> 8) & 0xF], reg, (base + disp) & 0xFFFFFF);
+        } else if (((op >> 6) & 3) == 3 && mode == 7 && (reg == 2 || reg == 3 || reg == 4)) {
+            uint8_t cc = (op >> 8) & 0xF;
+            if (reg == 2)      std::snprintf(out, sizeof(out), "TRAP%s.W #$%04X", ccNames[cc], rd16());
+            else if (reg == 3) std::snprintf(out, sizeof(out), "TRAP%s.L #$%08X", ccNames[cc], rd32());
+            else               std::snprintf(out, sizeof(out), "TRAP%s", ccNames[cc]);
         } else {
             int sz = decodeSize2((op >> 6) & 3);
             uint32_t imm = (dreg == 0) ? 8 : dreg;
             std::snprintf(out, sizeof(out), "%s.%c  #%u,%s", (op & 0x0100) ? "SUBQ" : "ADDQ",
                           sz == 1 ? 'B' : (sz == 2 ? 'W' : 'L'), imm, fmtEA(mode, reg, sz).c_str());
+        }
+    } else if (grp == 0xE && (op & 0x0800u)) {
+        static const char* const kBfNames[8] = {"BFTST","BFEXTU","BFCHG","BFEXTS","BFCLR","BFFFO","BFSET","BFINS"};
+        uint8_t bfOp = (op >> 8) & 7;
+        uint16_t ext = rd16();
+        int dr = (ext >> 12) & 7;
+        char offBuf[16], widBuf[16];
+        if (ext & 0x0800u) std::snprintf(offBuf, sizeof(offBuf), "D%d", (ext >> 6) & 7);
+        else               std::snprintf(offBuf, sizeof(offBuf), "%d", (ext >> 6) & 31);
+        if (ext & 0x0020u) std::snprintf(widBuf, sizeof(widBuf), "D%d", ext & 7);
+        else               std::snprintf(widBuf, sizeof(widBuf), "%d", (ext & 31) ? (ext & 31) : 32);
+        std::string eaStr = fmtEA(mode, reg, 4);
+        if (bfOp == 1 || bfOp == 3 || bfOp == 5) {
+            std::snprintf(out, sizeof(out), "%-7s %s{%s:%s},D%d", kBfNames[bfOp], eaStr.c_str(), offBuf, widBuf, dr);
+        } else if (bfOp == 7) {
+            std::snprintf(out, sizeof(out), "BFINS   D%d,%s{%s:%s}", dr, eaStr.c_str(), offBuf, widBuf);
+        } else {
+            std::snprintf(out, sizeof(out), "%-7s %s{%s:%s}", kBfNames[bfOp], eaStr.c_str(), offBuf, widBuf);
         }
     } else if (grp == 0xD || grp == 0x9 || grp == 0xB) {
         const char* mn = (grp == 0xD) ? "ADD" : (grp == 0x9 ? "SUB" : "CMP");

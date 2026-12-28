@@ -146,6 +146,17 @@ void Toolbox::reset() {
     videoDriverGray_ = false;
     videoDriverGammaPtr_ = 0;
     slotVideoRsrcPtr_ = 0;
+    pictInfoSessions_.clear();
+    nextPictInfoId_ = 0x00900001u;
+    nbpNames_.clear();
+    atalkSelfSend_ = false;
+    nextAtalkSkt_ = 128;
+    crmQueue_.clear();
+    crmHeaderPtr_ = 0;
+    crmInited_ = false;
+    cmInited_ = false;
+    tmInited_ = false;
+    ftInited_ = false;
     classicGrafPorts_.clear();
     menuTrack_ = {};
     growTrack_ = {};
@@ -351,6 +362,17 @@ void Toolbox::stopApplication() {
     videoDriverGray_ = false;
     videoDriverGammaPtr_ = 0;
     slotVideoRsrcPtr_ = 0;
+    pictInfoSessions_.clear();
+    nextPictInfoId_ = 0x00900001u;
+    nbpNames_.clear();
+    atalkSelfSend_ = false;
+    nextAtalkSkt_ = 128;
+    crmQueue_.clear();
+    crmHeaderPtr_ = 0;
+    crmInited_ = false;
+    cmInited_ = false;
+    tmInited_ = false;
+    ftInited_ = false;
     classicGrafPorts_.clear();
     menuTrack_ = {};
     growTrack_ = {};
@@ -669,6 +691,7 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA81B: return "_HCreateResFile";
         case 0xA823: return "_AliasDispatch";
         case 0xA830: return "_Pack14 (HelpMgr)";
+        case 0xA831: return "_PictUtilDispatch";
         case 0xA83D: return "_TEDispatch";
         case 0xA83E: return "_TEStyleNew";
         case 0xA83F: return "_Long2Fix";
@@ -732,6 +755,7 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xAE0C: return "_WebFocusUrlBar";
         case 0xAE0D: return "_WebUrlKey";
         case 0xAE0E: return "_WebPaste";
+        case 0xAE0F: return "_WebToggleReader";
         case 0xAA00: return "_OpenCPort";
         case 0xAA01: return "_InitCPort";
         case 0xAA02: return "_CloseCPort";
@@ -1006,6 +1030,7 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA952: return "_DeleteMenuItem";
         case 0xA82D: return "_EditionMgr";
         case 0xA9ED: return "_Pack6 (IntlUtils)";
+        case 0xA08B: return "_CommToolboxDispatch";
         case 0xAA54: return "_TSMDispatch";
         case 0xAAAA: return "_MovieToolbox";
         case 0xABEB: return "_DisplayDispatch";
@@ -2742,8 +2767,10 @@ bool Toolbox::handleOSTrap(uint16_t op) {
                 else if (low == ".aout")  refNum = -7;
                 else if (low == ".bin")   refNum = -8;
                 else if (low == ".bout")  refNum = -9;
-                else if (low == ".mpp" || low == ".ipp") refNum = -10;
+                else if (low == ".ipp")   refNum = -10;
                 else if (low == ".atp")   refNum = -11;
+                else if (low == ".mpp")   refNum = -12;
+                else if (low == ".xpp")   refNum = -41;
                 else if (low == ".display_video" || low.rfind(".display", 0) == 0 || low.rfind(".video", 0) == 0) refNum = -49;
                 mem_.write16(pb + 24, static_cast<uint16_t>(refNum));
                 mem_.write16(pb + 16, 0);
@@ -3112,6 +3139,8 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             else if (sel == fourCC("edtn")) resp = 0x00000001u; // Edition Manager present
             else if (sel == fourCC("thds")) resp = 0x00000001u; // Threads Manager present
             else if (sel == fourCC("tsmv")) resp = 0x00000150u; // Text Services Manager 1.5 (Mac OS 7.5.5)
+            else if (sel == fourCC("atlk")) resp = 0x0000003Au; // AppleTalk v58 (Mac OS 7.5.5)
+            else if (sel == fourCC("ctbv")) resp = 0x00000110u; // Communications Toolbox v1.1
             else if (sel == fourCC("pop!")) resp = 1u; // gestaltPopupAttr
             else if (sel == fourCC("icon")) resp = 1u; // gestaltIconUtilitiesPresent
             else if (sel == fourCC("rsrc")) resp = 1u; // gestaltPartialRsrcs
@@ -3520,6 +3549,174 @@ bool Toolbox::handleOSTrap(uint16_t op) {
                         default:
                             break;
                     }
+                } else if (refNum == -12) {
+                    // AppleTalk .MPP Driver Control calls (AppleTalk.h csCodes 243..259)
+                    auto parseEntity = [&](uint32_t entPtr, std::string& obj, std::string& type, std::string& zone) {
+                        entPtr &= 0x00FFFFFFu;
+                        if (!entPtr || entPtr >= RAM_SIZE) return;
+                        uint32_t p = entPtr;
+                        obj = mem_.readPString(p);
+                        p += 1u + mem_.read8(p);
+                        if (p < RAM_SIZE) {
+                            type = mem_.readPString(p);
+                            p += 1u + mem_.read8(p);
+                        }
+                        if (p < RAM_SIZE) zone = mem_.readPString(p);
+                    };
+                    auto nbpWildMatch = [](const std::string& pat, const std::string& val) -> bool {
+                        if (pat.empty() || pat == "=" || pat == "*") return true;
+                        if (pat.size() != val.size()) return false;
+                        for (size_t i = 0; i < pat.size(); ++i) {
+                            if (std::tolower(static_cast<unsigned char>(pat[i])) !=
+                                std::tolower(static_cast<unsigned char>(val[i]))) return false;
+                        }
+                        return true;
+                    };
+                    switch (csCode) {
+                        case 248: { // openSkt (DDP socket open)
+                            uint8_t req = mem_.read8(pb + 28);
+                            if (req == 0) {
+                                uint8_t skt = nextAtalkSkt_++;
+                                if (nextAtalkSkt_ < 128) nextAtalkSkt_ = 128;
+                                mem_.write8(pb + 28, skt);
+                            }
+                            err = 0;
+                            break;
+                        }
+                        case 251: { // lookupName (PLookupName)
+                            uint32_t entPtr = (pb + 34u <= RAM_SIZE) ? (mem_.read32(pb + 30) & 0x00FFFFFFu) : 0u;
+                            uint32_t retBuf = (pb + 38u <= RAM_SIZE) ? (mem_.read32(pb + 34) & 0x00FFFFFFu) : 0u;
+                            uint16_t retSz  = (pb + 40u <= RAM_SIZE) ? mem_.read16(pb + 38) : 0u;
+                            uint16_t maxGet = (pb + 42u <= RAM_SIZE) ? mem_.read16(pb + 40) : 0u;
+                            std::string qObj, qType, qZone;
+                            parseEntity(entPtr, qObj, qType, qZone);
+                            uint16_t gotten = 0;
+                            uint32_t off = 0;
+                            for (const auto& entry : nbpNames_) {
+                                if (gotten >= maxGet) break;
+                                if (!nbpWildMatch(qObj, entry.obj) || !nbpWildMatch(qType, entry.type) ||
+                                    !nbpWildMatch(qZone, entry.zone)) continue;
+                                uint32_t tupleLen = 5u + (1u + static_cast<uint32_t>(entry.obj.size())) +
+                                                    (1u + static_cast<uint32_t>(entry.type.size())) +
+                                                    (1u + static_cast<uint32_t>(entry.zone.size()));
+                                if (retBuf && off + tupleLen <= retSz && retBuf + off + tupleLen <= RAM_SIZE) {
+                                    // Tuple header: AddrBlock (aNet:2=1, aNode:1=42, aSocket:1) + enumerator:1
+                                    mem_.write16(retBuf + off + 0, 1u);
+                                    mem_.write8(retBuf + off + 2, 42u);
+                                    mem_.write8(retBuf + off + 3, entry.socket);
+                                    mem_.write8(retBuf + off + 4, static_cast<uint8_t>(gotten + 1));
+                                    uint32_t ep = retBuf + off + 5u;
+                                    mem_.writePString(ep, entry.obj);  ep += 1u + static_cast<uint32_t>(entry.obj.size());
+                                    mem_.writePString(ep, entry.type); ep += 1u + static_cast<uint32_t>(entry.type.size());
+                                    mem_.writePString(ep, entry.zone);
+                                    off += tupleLen;
+                                    gotten++;
+                                }
+                            }
+                            if (pb + 44u <= RAM_SIZE) mem_.write16(pb + 42, gotten);
+                            err = 0;
+                            break;
+                        }
+                        case 252: { // removeName (PRemoveName)
+                            uint32_t entPtr = (pb + 34u <= RAM_SIZE) ? (mem_.read32(pb + 30) & 0x00FFFFFFu) : 0u;
+                            std::string qObj, qType, qZone;
+                            parseEntity(entPtr, qObj, qType, qZone);
+                            auto oldSz = nbpNames_.size();
+                            nbpNames_.erase(std::remove_if(nbpNames_.begin(), nbpNames_.end(),
+                                [&](const NBPNameEntry& e) {
+                                    return nbpWildMatch(qObj, e.obj) && nbpWildMatch(qType, e.type);
+                                }), nbpNames_.end());
+                            err = (nbpNames_.size() < oldSz) ? 0 : -1098; // nbpNotFound
+                            break;
+                        }
+                        case 253: { // registerName (PRegisterName: ntQElPtr at +30 -> NamesTableEntry)
+                            uint32_t qelPtr = (pb + 34u <= RAM_SIZE) ? (mem_.read32(pb + 30) & 0x00FFFFFFu) : 0u;
+                            uint8_t verify  = (pb + 35u <= RAM_SIZE) ? mem_.read8(pb + 34) : 0u;
+                            // NamesTableEntry: +0 qLink(4), +4 aNet(2), +6 aNode(1), +7 aSocket(1), +8 enumerator(1), +9 entityData
+                            std::string obj, type, zone;
+                            uint8_t skt = 128;
+                            if (qelPtr && qelPtr + 12u <= RAM_SIZE) {
+                                skt = mem_.read8(qelPtr + 7);
+                                if (skt == 0) skt = 128;
+                                parseEntity(qelPtr + 9u, obj, type, zone);
+                            }
+                            if (zone.empty()) zone = "*";
+                            bool dup = false;
+                            if (verify) {
+                                for (const auto& e : nbpNames_) {
+                                    if (nbpWildMatch(obj, e.obj) && nbpWildMatch(type, e.type)) { dup = true; break; }
+                                }
+                            }
+                            if (dup) {
+                                err = -1096; // nbpDuplicate
+                            } else {
+                                nbpNames_.push_back({qelPtr, obj, type, zone, skt});
+                                err = 0;
+                            }
+                            break;
+                        }
+                        case 256: { // setSelfSend
+                            uint8_t newFlag = mem_.read8(pb + 28);
+                            mem_.write8(pb + 29, atalkSelfSend_ ? 1u : 0u);
+                            atalkSelfSend_ = (newFlag != 0);
+                            err = 0;
+                            break;
+                        }
+                        case 258: { // GetATalkInfo (PGetAppleTalkInfo)
+                            if (pb + 70u <= RAM_SIZE) {
+                                mem_.write16(pb + 28, 1u);           // version
+                                mem_.write32(pb + 30, 0u);           // varsPtr
+                                mem_.write32(pb + 34, 0u);           // DCEPtr
+                                mem_.write16(pb + 38, 0u);           // portID
+                                mem_.write32(pb + 40, 0x00000001u);  // configuration (Phase 2)
+                                mem_.write16(pb + 44, atalkSelfSend_ ? 1u : 0u); // selfSend
+                                mem_.write16(pb + 46, 1u);           // netLo
+                                mem_.write16(pb + 48, 1u);           // netHi
+                                mem_.write32(pb + 50, 0x0000012Au);  // ourAdd: net 1, node 42
+                                mem_.write32(pb + 54, 0x00000101u);  // routerAddr: net 1, node 1
+                                mem_.write16(pb + 58, 8u);           // numOfPHs
+                                mem_.write16(pb + 60, 12u);          // numOfSkts
+                                mem_.write16(pb + 62, 8u);           // numNBPEs
+                                mem_.write32(pb + 64, 0u);           // nTQueue
+                                mem_.write16(pb + 68, 6u);           // LAlength
+                            }
+                            if (pb + 78u <= RAM_SIZE) {
+                                uint32_t zPtr = mem_.read32(pb + 74) & 0x00FFFFFFu;
+                                if (zPtr && zPtr + 2u <= RAM_SIZE) mem_.writePString(zPtr, "*");
+                            }
+                            err = 0;
+                            break;
+                        }
+                        default:
+                            err = 0;
+                            break;
+                    }
+                } else if (refNum == -11) {
+                    // AppleTalk .ATP Driver Control calls
+                    if (csCode == 254) { // openATPSkt
+                        if (mem_.read8(pb + 28) == 0) {
+                            uint8_t skt = nextAtalkSkt_++;
+                            if (nextAtalkSkt_ < 128) nextAtalkSkt_ = 128;
+                            mem_.write8(pb + 28, skt);
+                        }
+                        err = 0;
+                    } else if (csCode == 255 || csCode == 248) { // sendRequest / nSendRequest
+                        err = -1096; // reqFailed (non-blocking clean failure)
+                    } else {
+                        err = 0;
+                    }
+                } else if (refNum == -41) {
+                    // AppleTalk .XPP Driver Control calls
+                    if (csCode == 249 && pb + 36u <= RAM_SIZE) { // getParms
+                        mem_.write16(pb + 30, 578u);  // aspMaxCmdSize
+                        mem_.write16(pb + 32, 4624u); // aspQuantumSize
+                        mem_.write16(pb + 34, 8u);    // numSesss
+                        err = 0;
+                    } else if (csCode == 255 || csCode == 251) { // openSess / getStatus
+                        err = -1066; // aspNoServers (non-blocking clean failure)
+                    } else {
+                        err = 0;
+                    }
                 }
                 mem_.write16(pb + 16, static_cast<uint16_t>(err)); // ioResult
             }
@@ -3543,6 +3740,17 @@ bool Toolbox::handleOSTrap(uint16_t op) {
                     if (csCode == 15 && pb + 36u <= RAM_SIZE) { // ipctlGetAddr via Status
                         mem_.write32(pb + 28, 0x7F000001u);
                         mem_.write32(pb + 32, 0xFF000000u);
+                    }
+                } else if (refNum == -12) {
+                    // AppleTalk .MPP Status calls (GetNodeAddress csCode=1 / GetATalkInfo csCode=258)
+                    if (csCode == 1 && pb + 32u <= RAM_SIZE) {
+                        mem_.write16(pb + 28, 42u); // myNode = 42
+                        mem_.write16(pb + 30, 1u);  // myNet  = 1
+                    } else if (csCode == 258 && pb + 54u <= RAM_SIZE) {
+                        mem_.write16(pb + 28, 1u);
+                        mem_.write16(pb + 46, 1u);
+                        mem_.write16(pb + 48, 1u);
+                        mem_.write32(pb + 50, 0x0000012Au); // net 1, node 42
                     }
                 } else if (refNum == -49) {
                     // Video Driver .Display_Video Status calls
@@ -3620,6 +3828,8 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             return true;
         case 0xA06E: // _SlotManager
             return handleSlotManager();
+        case 0xA08B: // _CommToolboxDispatch
+            return handleCommToolboxDispatch();
         case 0xA028: { // _RecoverHandle(A0=ptr) -> A0=handle
             uint32_t ptr = cpu_.a[0] & 0x00FFFFFFu;
             uint32_t found = 0;
@@ -4824,6 +5034,14 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
                 webNeedsRepaint_ = true;
                 mem_.markDisplayDirty();
             }
+            return true;
+        }
+        case 0xAE0F: { // _WebToggleReader() -> D0 = 1 if Reader Mode active, 0 otherwise
+            webUsedInApp_ = true;
+            web_.toggleReaderMode();
+            webNeedsRepaint_ = true;
+            cpu_.d[0] = web_.isReaderMode() ? 1u : 0u;
+            mem_.markDisplayDirty();
             return true;
         }
         case 0xA870: { // _LocalToGlobal(VAR pt)
@@ -9410,6 +9628,7 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
         case 0xA82E: return handlePack12ColorPicker(); // _Pack12 (Color Picker!)
         case 0xAA80: return handleGetColorCommon(false); // _GetColor direct trap alias
         case 0xA830: return handlePack14Help();   // _Pack14 (Balloon Help Manager!)
+        case 0xA831: return handlePictUtilDispatch(); // _PictUtilDispatch (Picture Utilities!)
         case 0xA823: { // _AliasDispatch / _FolderDispatch (FindFolder + Alias Manager!)
             return handleAliasDispatch();
         }
@@ -15218,6 +15437,465 @@ bool Toolbox::handleSlotManager() {
     }
     cpu_.d[0] = static_cast<uint32_t>(static_cast<int32_t>(err));
     cpu_.setNZ(cpu_.d[0], 2);
+    return true;
+}
+
+bool Toolbox::handlePictUtilDispatch() {
+    // Mac OS 7.5.5 Picture Utilities Package (_PictUtilDispatch / 0xA831)
+    // D0.W = (paramWords << 8) | lowSelector (from Universal Interfaces PictUtils.h)
+    uint16_t sel = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+    uint8_t lowSel = static_cast<uint8_t>(sel & 0xFFu);
+    constexpr int16_t pictInfoIDError = -11000;
+
+    auto addUniqueColor = [](std::vector<MacRGB16>& pal, MacRGB16 c, bool suppressBW) {
+        if (suppressBW) {
+            bool isBlk = (c.r == 0 && c.g == 0 && c.b == 0);
+            bool isWht = (c.r == 0xFFFFu && c.g == 0xFFFFu && c.b == 0xFFFFu);
+            if (isBlk || isWht) return;
+        }
+        for (const auto& e : pal) {
+            if (e.r == c.r && e.g == c.g && e.b == c.b) return;
+        }
+        if (pal.size() < 256u) pal.push_back(c);
+    };
+
+    auto unionRect = [](PictInfoSession& s, const MacRect& r) {
+        if (!s.hasRect) {
+            s.bounds = r;
+            s.hasRect = true;
+        } else {
+            s.bounds.top    = std::min(s.bounds.top, r.top);
+            s.bounds.left   = std::min(s.bounds.left, r.left);
+            s.bounds.bottom = std::max(s.bounds.bottom, r.bottom);
+            s.bounds.right  = std::max(s.bounds.right, r.right);
+        }
+    };
+
+    auto analyzePixMap = [&](PictInfoSession& s, uint32_t pmH) -> bool {
+        pmH &= 0x00FFFFFFu;
+        uint32_t pm = pmH ? (mem_.derefHandle(pmH) & 0x00FFFFFFu) : 0u;
+        if (!pm || pm + 50u > RAM_SIZE) return false;
+        uint32_t base = mem_.read32(pm + 0) & 0x00FFFFFFu;
+        uint16_t rbRaw = mem_.read16(pm + 4);
+        uint32_t rowBytes = static_cast<uint32_t>(rbRaw & 0x3FFFu);
+        MacRect bounds = mem_.readRect(pm + 6);
+        uint32_t hRes = mem_.read32(pm + 22);
+        uint32_t vRes = mem_.read32(pm + 26);
+        int16_t bpp = static_cast<int16_t>(mem_.read16(pm + 32));
+        if (bpp <= 0) bpp = 1;
+        uint32_t cTabH = mem_.read32(pm + 42) & 0x00FFFFFFu;
+
+        unionRect(s, bounds);
+        s.maxDepth = std::max<int16_t>(s.maxDepth, bpp);
+        if (hRes > s.maxHRes) s.maxHRes = hRes;
+        if (vRes > s.maxVRes) s.maxVRes = vRes;
+        s.pixMapCount++;
+
+        bool suppressBW = (s.verb & 0x0010u) != 0;
+        MacRGB16 clut[256]{};
+        int clutCnt = 0;
+        if (bpp <= 8) {
+            if (!cTabH || !colorQD_.readColorTable(cTabH, clut, clutCnt) || clutCnt <= 0) {
+                ColorQD::fillStandardMacCLUT(bpp, clut, clutCnt);
+            }
+        }
+        int w = std::min<int>(std::max(0, bounds.width()), 512);
+        int h = std::min<int>(std::max(0, bounds.height()), 512);
+        if (base && rowBytes > 0 && w > 0 && h > 0) {
+            int stepY = std::max(1, h / 64);
+            int stepX = std::max(1, w / 64);
+            for (int y = 0; y < h; y += stepY) {
+                uint32_t rowAddr = base + static_cast<uint32_t>(y) * rowBytes;
+                if (rowAddr >= RAM_SIZE) break;
+                for (int x = 0; x < w; x += stepX) {
+                    MacRGB16 c{};
+                    if (bpp == 32) {
+                        uint32_t p = rowAddr + static_cast<uint32_t>(x) * 4u;
+                        if (p + 4u > RAM_SIZE) break;
+                        uint32_t px = mem_.read32(p);
+                        uint8_t r8 = static_cast<uint8_t>((px >> 16) & 0xFFu);
+                        uint8_t g8 = static_cast<uint8_t>((px >> 8) & 0xFFu);
+                        uint8_t b8 = static_cast<uint8_t>(px & 0xFFu);
+                        c = {static_cast<uint16_t>(r8 * 257u), static_cast<uint16_t>(g8 * 257u), static_cast<uint16_t>(b8 * 257u)};
+                    } else if (bpp == 16) {
+                        uint32_t p = rowAddr + static_cast<uint32_t>(x) * 2u;
+                        if (p + 2u > RAM_SIZE) break;
+                        uint16_t px = mem_.read16(p);
+                        uint16_t r5 = static_cast<uint16_t>((px >> 10) & 0x1Fu);
+                        uint16_t g5 = static_cast<uint16_t>((px >> 5) & 0x1Fu);
+                        uint16_t b5 = static_cast<uint16_t>(px & 0x1Fu);
+                        c = {static_cast<uint16_t>((r5 << 11) | (r5 << 6) | (r5 << 1) | (r5 >> 4)),
+                             static_cast<uint16_t>((g5 << 11) | (g5 << 6) | (g5 << 1) | (g5 >> 4)),
+                             static_cast<uint16_t>((b5 << 11) | (b5 << 6) | (b5 << 1) | (b5 >> 4))};
+                    } else if (bpp == 8) {
+                        uint32_t p = rowAddr + static_cast<uint32_t>(x);
+                        if (p >= RAM_SIZE) break;
+                        uint8_t idx = mem_.read8(p);
+                        c = clut[idx % std::max(1, clutCnt)];
+                    } else if (bpp == 4) {
+                        uint32_t p = rowAddr + static_cast<uint32_t>(x / 2);
+                        if (p >= RAM_SIZE) break;
+                        uint8_t byte = mem_.read8(p);
+                        uint8_t idx = (x & 1) ? (byte & 0x0Fu) : ((byte >> 4) & 0x0Fu);
+                        c = clut[idx % std::max(1, clutCnt)];
+                    } else {
+                        uint32_t p = rowAddr + static_cast<uint32_t>(x / 8);
+                        if (p >= RAM_SIZE) break;
+                        uint8_t bit = (mem_.read8(p) >> (7 - (x & 7))) & 1u;
+                        c = clut[bit % std::max(1, clutCnt)];
+                    }
+                    addUniqueColor(s.uniquePalette, c, suppressBW);
+                }
+            }
+        }
+        return true;
+    };
+
+    auto analyzePict = [&](PictInfoSession& s, uint32_t picH) -> bool {
+        picH &= 0x00FFFFFFu;
+        uint32_t pp = picH ? (mem_.derefHandle(picH) & 0x00FFFFFFu) : 0u;
+        uint32_t sz = picH ? mem_.getHandleSize(picH) : 0u;
+        if (!pp || sz < 10u || pp + sz > RAM_SIZE) return false;
+        MacRect frame = mem_.readRect(pp + 2u);
+        unionRect(s, frame);
+
+        bool suppressBW = (s.verb & 0x0010u) != 0;
+        bool isV2 = (sz >= 14u && mem_.read16(pp + 10u) == 0x0011u && mem_.read16(pp + 12u) == 0x02FFu);
+        if (isV2) {
+            s.maxDepth = std::max<int16_t>(s.maxDepth, 8);
+            // Check extended v2 header opcode 0x0C00 at +14
+            if (sz >= 40u && mem_.read16(pp + 14u) == 0x0C00u) {
+                if (mem_.read16(pp + 16u) == 0xFFFEu) {
+                    uint32_t hr = mem_.read32(pp + 20u);
+                    uint32_t vr = mem_.read32(pp + 24u);
+                    if (hr) s.maxHRes = std::max(s.maxHRes, hr);
+                    if (vr) s.maxVRes = std::max(s.maxVRes, vr);
+                }
+            }
+            // Light scan of common v2 opcodes for colors & primitive counts
+            uint32_t off = (sz >= 40u && mem_.read16(pp + 14u) == 0x0C00u) ? 40u : 14u;
+            int guard = 0;
+            while (off + 2u <= sz && guard++ < 512) {
+                if (off & 1u) off++;
+                if (off + 2u > sz) break;
+                uint16_t op = mem_.read16(pp + off);
+                off += 2u;
+                if (op == 0x00FFu) break; // EndOfPicture
+                if (op == 0x0000u) continue; // NOP
+                if (op == 0x001Au || op == 0x001Bu) { // RGBFgCol / RGBBkCol
+                    if (off + 6u <= sz) {
+                        addUniqueColor(s.uniquePalette,
+                                       {mem_.read16(pp + off), mem_.read16(pp + off + 2u), mem_.read16(pp + off + 4u)},
+                                       suppressBW);
+                        off += 6u;
+                    }
+                } else if (op >= 0x0030u && op <= 0x0034u) { s.rectCount++; off += 8u; }
+                else if (op >= 0x0040u && op <= 0x0044u) { s.rRectCount++; off += 8u; }
+                else if (op >= 0x0050u && op <= 0x0054u) { s.ovalCount++; off += 8u; }
+                else if (op >= 0x0060u && op <= 0x0064u) { s.arcCount++; off += 12u; }
+                else if (op == 0x0020u) { s.lineCount++; off += 8u; }
+                else if (op == 0x0021u) { s.lineCount++; off += 4u; }
+                else if (op == 0x00A0u) { s.commentCount++; off += 2u; }
+                else if (op == 0x00A1u && off + 4u <= sz) { s.commentCount++; uint16_t len = mem_.read16(pp + off + 2u); off += 4u + len; }
+                else if (op == 0x009Au) { s.pixMapCount++; s.maxDepth = std::max<int16_t>(s.maxDepth, 16); break; }
+                else if (op == 0x0098u || op == 0x0099u) { s.pixMapCount++; break; }
+                else if (op == 0x0090u || op == 0x0091u) { s.bitMapCount++; break; }
+                else break;
+            }
+        } else {
+            // PICT v1
+            uint32_t off = (sz >= 12u && mem_.read8(pp + 10u) == 0x11u && mem_.read8(pp + 11u) == 0x01u) ? 12u : 10u;
+            int guard = 0;
+            while (off < sz && guard++ < 256) {
+                uint8_t op = mem_.read8(pp + off++);
+                if (op == 0xFFu) break;
+                if (op == 0x00u) continue;
+                if (op >= 0x30u && op <= 0x34u) { s.rectCount++; off += 8u; }
+                else if (op >= 0x40u && op <= 0x44u) { s.rRectCount++; off += 8u; }
+                else if (op >= 0x50u && op <= 0x54u) { s.ovalCount++; off += 8u; }
+                else if (op == 0x20u) { s.lineCount++; off += 8u; }
+                else if (op == 0xA0u) { s.commentCount++; off += 2u; }
+                else if (op == 0xA1u && off + 4u <= sz) { s.commentCount++; uint16_t len = mem_.read16(pp + off + 2u); off += 4u + len; }
+                else break;
+            }
+        }
+        if (s.uniquePalette.empty() && !suppressBW) {
+            addUniqueColor(s.uniquePalette, {0xFFFFu, 0xFFFFu, 0xFFFFu}, false);
+            addUniqueColor(s.uniquePalette, {0, 0, 0}, false);
+        }
+        return true;
+    };
+
+    auto writePictInfo = [&](const PictInfoSession& s, uint32_t outPtr, int16_t colorsReq) {
+        if (!outPtr || outPtr + 104u > RAM_SIZE) return;
+        mem_.zeroBytes(outPtr, 104);
+        int wantN = std::clamp<int>(colorsReq > 0 ? colorsReq : s.colorsRequested, 1, 256);
+        std::vector<MacRGB16> pal = s.uniquePalette;
+        if (pal.size() > static_cast<size_t>(wantN)) pal.resize(static_cast<size_t>(wantN));
+        uint32_t cTabH = 0;
+        uint32_t palH  = 0;
+        if ((s.verb & 0x0001u /*returnColorTable*/) && !pal.empty()) {
+            cTabH = colorQD_.createColorTableFromRGB(pal.data(), static_cast<int>(pal.size()));
+        }
+        if ((s.verb & 0x0002u /*returnPalette*/) && !pal.empty()) {
+            uint32_t tmpCT = cTabH ? cTabH : colorQD_.createColorTableFromRGB(pal.data(), static_cast<int>(pal.size()));
+            palH = colorQD_.newPalette(static_cast<int16_t>(pal.size()), tmpCT, 0x0002 /*pmTolerant*/, 0);
+            if (!cTabH && tmpCT) colorQD_.disposeCTable(tmpCT);
+        }
+        mem_.write16(outPtr + 0, 0u); // version = 0
+        mem_.write32(outPtr + 2, static_cast<uint32_t>(s.uniquePalette.size()));
+        mem_.write32(outPtr + 6, palH);
+        mem_.write32(outPtr + 10, cTabH);
+        mem_.write32(outPtr + 14, s.maxHRes);
+        mem_.write32(outPtr + 18, s.maxVRes);
+        mem_.write16(outPtr + 22, static_cast<uint16_t>(s.maxDepth));
+        mem_.writeRect(outPtr + 24, s.bounds);
+        mem_.write32(outPtr + 32, s.textCount);
+        mem_.write32(outPtr + 36, s.lineCount);
+        mem_.write32(outPtr + 40, s.rectCount);
+        mem_.write32(outPtr + 44, s.rRectCount);
+        mem_.write32(outPtr + 48, s.ovalCount);
+        mem_.write32(outPtr + 52, s.arcCount);
+        mem_.write32(outPtr + 56, s.polyCount);
+        mem_.write32(outPtr + 60, s.regionCount);
+        mem_.write32(outPtr + 64, s.bitMapCount);
+        mem_.write32(outPtr + 68, s.pixMapCount);
+        mem_.write32(outPtr + 72, s.commentCount);
+        mem_.write32(outPtr + 76, s.commentCount);
+    };
+
+    switch (lowSel) {
+        case 0x00u: { // GetPictInfo(picH:4, infoPtr:4, verb:2, colorsReq:2, method:2, version:2) -> OSErr(2) [0x0800]
+            cpu_.pop16(); // version
+            cpu_.pop16(); // colorPickMethod
+            int16_t  colorsReq = static_cast<int16_t>(cpu_.pop16());
+            uint16_t verb      = cpu_.pop16();
+            uint32_t infoPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t picH      = cpu_.pop32() & 0x00FFFFFFu;
+            PictInfoSession s;
+            s.verb = verb;
+            s.colorsRequested = colorsReq;
+            if (!analyzePict(s, picH)) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-50)));
+                return true;
+            }
+            writePictInfo(s, infoPtr, colorsReq);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x01u: { // GetPixMapInfo(pmH:4, infoPtr:4, verb:2, colorsReq:2, method:2, version:2) -> OSErr(2) [0x0801]
+            cpu_.pop16(); // version
+            cpu_.pop16(); // colorPickMethod
+            int16_t  colorsReq = static_cast<int16_t>(cpu_.pop16());
+            uint16_t verb      = cpu_.pop16();
+            uint32_t infoPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t pmH       = cpu_.pop32() & 0x00FFFFFFu;
+            PictInfoSession s;
+            s.verb = verb;
+            s.colorsRequested = colorsReq;
+            if (!analyzePixMap(s, pmH)) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-50)));
+                return true;
+            }
+            writePictInfo(s, infoPtr, colorsReq);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x02u: { // NewPictInfo(VAR id:4, verb:2, colorsReq:2, method:2, version:2) -> OSErr(2) [0x0602]
+            cpu_.pop16(); // version
+            cpu_.pop16(); // colorPickMethod
+            int16_t  colorsReq = static_cast<int16_t>(cpu_.pop16());
+            uint16_t verb      = cpu_.pop16();
+            uint32_t idOut     = cpu_.pop32() & 0x00FFFFFFu;
+            PictInfoSession s;
+            s.id = nextPictInfoId_++;
+            s.verb = verb;
+            s.colorsRequested = colorsReq;
+            uint32_t id = s.id;
+            pictInfoSessions_[id] = std::move(s);
+            if (idOut && idOut + 4u <= RAM_SIZE) mem_.write32(idOut, id);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x03u: { // RecordPictInfo(id:4, picH:4) -> OSErr(2) [0x0403]
+            uint32_t picH = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t id   = cpu_.pop32();
+            auto it = pictInfoSessions_.find(id);
+            if (it == pictInfoSessions_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(pictInfoIDError));
+                return true;
+            }
+            bool ok = analyzePict(it->second, picH);
+            mem_.write16(cpu_.a[7], ok ? 0u : static_cast<uint16_t>(static_cast<int16_t>(-50)));
+            return true;
+        }
+        case 0x04u: { // RecordPixMapInfo(id:4, pmH:4) -> OSErr(2) [0x0404]
+            uint32_t pmH = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t id  = cpu_.pop32();
+            auto it = pictInfoSessions_.find(id);
+            if (it == pictInfoSessions_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(pictInfoIDError));
+                return true;
+            }
+            bool ok = analyzePixMap(it->second, pmH);
+            mem_.write16(cpu_.a[7], ok ? 0u : static_cast<uint16_t>(static_cast<int16_t>(-50)));
+            return true;
+        }
+        case 0x05u: { // RetrievePictInfo(id:4, infoPtr:4, colorsReq:2) -> OSErr(2) [0x0505]
+            int16_t  colorsReq = static_cast<int16_t>(cpu_.pop16());
+            uint32_t infoPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t id        = cpu_.pop32();
+            auto it = pictInfoSessions_.find(id);
+            if (it == pictInfoSessions_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(pictInfoIDError));
+                return true;
+            }
+            writePictInfo(it->second, infoPtr, colorsReq);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x06u: { // DisposePictInfo / DisposPictInfo(id:4) -> OSErr(2) [0x0206]
+            uint32_t id = cpu_.pop32();
+            auto it = pictInfoSessions_.find(id);
+            if (it == pictInfoSessions_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(pictInfoIDError));
+                return true;
+            }
+            pictInfoSessions_.erase(it);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        default: {
+            uint32_t paramWords = (sel >> 8) & 0xFFu;
+            cpu_.a[7] += paramWords * 2u;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+    }
+}
+
+bool Toolbox::handleCommToolboxDispatch() {
+    // Mac OS 7.5.5 Communications Toolbox (_CommToolboxDispatch / 0xA08B)
+    // A0 -> parameter block whose word at +0 is the manager+routine selector; result returned in D0.
+    // Managers: 0x01xx=CTBUtilities, 0x02xx=CM, 0x03xx=FT, 0x04xx=TM, 0x05xx=CRM.
+    uint32_t pb = cpu_.a[0] & 0x00FFFFFFu;
+    if (!pb || pb + 2u > RAM_SIZE) {
+        cpu_.d[0] = static_cast<uint32_t>(-50);
+        cpu_.setNZ(cpu_.d[0], 2);
+        return true;
+    }
+    uint16_t sel = mem_.read16(pb + 0);
+    auto syncCrmHeader = [&]() {
+        if (!crmHeaderPtr_) crmHeaderPtr_ = mem_.newPtr(10, true);
+        if (crmHeaderPtr_) {
+            mem_.write16(crmHeaderPtr_ + 0, 0);
+            mem_.write32(crmHeaderPtr_ + 2, crmQueue_.empty() ? 0u : crmQueue_.front());
+            mem_.write32(crmHeaderPtr_ + 6, crmQueue_.empty() ? 0u : crmQueue_.back());
+        }
+    };
+
+    uint32_t ret = 0;
+    switch (sel) {
+        case 0x0101u: // InitCTBUtilities
+            ret = 0;
+            break;
+        case 0x0102u: // CTBGetCTBVersion
+            ret = 0x0002u;
+            break;
+        case 0x0201u: // InitCM
+            cmInited_ = true;
+            ret = 0;
+            break;
+        case 0x0202u: // CMGetCMVersion
+            ret = 0x0002u;
+            break;
+        case 0x0203u: // CMGetProcID
+            ret = static_cast<uint32_t>(static_cast<int32_t>(-1));
+            break;
+        case 0x0301u: // InitFT
+            ftInited_ = true;
+            ret = 0;
+            break;
+        case 0x0302u: // FTGetFTVersion
+            ret = 0x0002u;
+            break;
+        case 0x0303u: // FTGetProcID
+            ret = static_cast<uint32_t>(static_cast<int32_t>(-1));
+            break;
+        case 0x0401u: // InitTM
+            tmInited_ = true;
+            ret = 0;
+            break;
+        case 0x0402u: // TMGetTMVersion
+            ret = 0x0002u;
+            break;
+        case 0x0403u: // TMGetProcID
+            ret = static_cast<uint32_t>(static_cast<int32_t>(-1));
+            break;
+        case 0x0501u: // InitCRM
+            crmInited_ = true;
+            syncCrmHeader();
+            ret = 0;
+            break;
+        case 0x0502u: // CRMGetHeader -> QHdrPtr
+            syncCrmHeader();
+            ret = crmHeaderPtr_;
+            break;
+        case 0x0503u: { // CRMInstall(pb+2: QElemPtr)
+            uint32_t qel = (pb + 6u <= RAM_SIZE) ? (mem_.read32(pb + 2) & 0x00FFFFFFu) : 0u;
+            if (qel) {
+                if (!crmQueue_.empty()) mem_.write32(crmQueue_.back() + 0, qel);
+                mem_.write32(qel + 0, 0u);
+                crmQueue_.push_back(qel);
+                syncCrmHeader();
+            }
+            ret = 0;
+            break;
+        }
+        case 0x0504u: { // CRMRemove(pb+2: QElemPtr) -> OSErr
+            uint32_t qel = (pb + 6u <= RAM_SIZE) ? (mem_.read32(pb + 2) & 0x00FFFFFFu) : 0u;
+            auto it = std::find(crmQueue_.begin(), crmQueue_.end(), qel);
+            if (it == crmQueue_.end()) {
+                ret = static_cast<uint32_t>(static_cast<int32_t>(-1)); // qErr
+            } else {
+                crmQueue_.erase(it);
+                for (size_t i = 0; i < crmQueue_.size(); ++i) {
+                    mem_.write32(crmQueue_[i] + 0, (i + 1 < crmQueue_.size()) ? crmQueue_[i + 1] : 0u);
+                }
+                syncCrmHeader();
+                ret = 0;
+            }
+            break;
+        }
+        case 0x0505u: { // CRMSearch(pb+2: CRMRecPtr) -> CRMRecPtr
+            // CRMRec: +0 qLink(4), +4 qType(2), +6 crmVersion(2), +8 crmPrivate(4), +12 crmReserved(2),
+            //         +14 crmDeviceType(4), +18 crmDeviceID(4), +22 crmAttributes(4)
+            uint32_t reqPtr = (pb + 6u <= RAM_SIZE) ? (mem_.read32(pb + 2) & 0x00FFFFFFu) : 0u;
+            uint32_t wantType = (reqPtr && reqPtr + 22u <= RAM_SIZE) ? mem_.read32(reqPtr + 14) : 0u;
+            int32_t  afterId  = (reqPtr && reqPtr + 22u <= RAM_SIZE) ? static_cast<int32_t>(mem_.read32(reqPtr + 18)) : 0;
+            uint32_t found = 0;
+            int32_t bestId = 0x7FFFFFFF;
+            for (uint32_t rec : crmQueue_) {
+                if (rec + 22u > RAM_SIZE) continue;
+                uint32_t dt = mem_.read32(rec + 14);
+                int32_t  id = static_cast<int32_t>(mem_.read32(rec + 18));
+                if ((wantType == 0 || dt == wantType) && id > afterId && id < bestId) {
+                    bestId = id;
+                    found = rec;
+                }
+            }
+            ret = found;
+            break;
+        }
+        case 0x0506u: // CRMGetCRMVersion
+            ret = 0x0002u;
+            break;
+        default:
+            ret = 0;
+            break;
+    }
+    cpu_.d[0] = ret;
+    cpu_.setNZ(cpu_.d[0], 4);
     return true;
 }
 

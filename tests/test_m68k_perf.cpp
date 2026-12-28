@@ -987,5 +987,74 @@ TEST(M68kPerfTest, HotspotProfilerZeroOverheadWhenDisabledAndTopHotspots) {
     EXPECT_EQ(cpu.profileTotalSamples(), 0u);
 }
 
+TEST(M68kPerfTest, Mc68020BitfieldsCasAndTrapcc) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    cpu.reset();
+
+    uint32_t dataAddr = 0x041400u;
+    mem.write32(dataAddr + 0u, 0x11223344u);
+    mem.write32(dataAddr + 4u, 0x00000000u);
+    mem.write16(dataAddr + 8u, 0x1234u);
+    mem.write8(dataAddr + 10u, 0x5Au);
+
+    uint32_t base = 0x041000u, pc = base;
+    // 1. BFSET D0{4:8}  -> op=0xEEC0, ext=(4<<6)|8 = 0x0108
+    uint32_t pcBfset = pc;
+    emit16(mem, pc, 0xEEC0u); emit16(mem, pc, 0x0108u);
+    // 2. BFCHG D0{8:8}  -> op=0xEAC0, ext=(8<<6)|8 = 0x0208
+    emit16(mem, pc, 0xEAC0u); emit16(mem, pc, 0x0208u);
+    // 3. BFCLR D0{4:4}  -> op=0xECC0, ext=(4<<6)|4 = 0x0104
+    emit16(mem, pc, 0xECC0u); emit16(mem, pc, 0x0104u);
+    // 4. BFFFO D0{0:32}, D1 -> op=0xEDC0, ext=(1<<12)|0 = 0x1000 (first 1-bit is at bit 12!)
+    uint32_t pcBfffo = pc;
+    emit16(mem, pc, 0xEDC0u); emit16(mem, pc, 0x1000u);
+    // 5. BFTST D0{12:4} -> op=0xE8C0, ext=(12<<6)|4 = 0x0304 (value = 0xF -> N=1, Z=0)
+    emit16(mem, pc, 0xE8C0u); emit16(mem, pc, 0x0304u);
+    // 6. BFINS D2, (A0){8:8} -> op=0xEFD0, ext=(2<<12)|(8<<6)|8 = 0x2208 (insert 0x80 -> N=1, Z=0!)
+    emit16(mem, pc, 0xEFD0u); emit16(mem, pc, 0x2208u);
+    // 7. CAS.L D3, D4, (A0) -> op=0x0ED0, ext=(4<<6)|3 = 0x0103 (match: writes D4 to (A0)!)
+    uint32_t pcCasL = pc;
+    emit16(mem, pc, 0x0ED0u); emit16(mem, pc, 0x0103u);
+    // 8. CAS.W D5, D6, 8(A0) -> op=0x0CE8, ext=(6<<6)|5 = 0x0185, disp=8 (mismatch: loads 0x1234 into D5!)
+    emit16(mem, pc, 0x0CE8u); emit16(mem, pc, 0x0185u); emit16(mem, pc, 8u);
+    // 9. CAS.B D7, D6, 10(A0) -> op=0x0AE8, ext=(6<<6)|7 = 0x0187, disp=10 (match 0x5A -> writes 0xA5!)
+    emit16(mem, pc, 0x0AE8u); emit16(mem, pc, 0x0187u); emit16(mem, pc, 10u);
+    // 10. TRAPcc: after CAS.B match, Z=1 -> TRAPEQ.W #$1234 FIRES; TRAPNE.L #$DEADBEEF does NOT; TRAPT FIRES!
+    uint32_t pcTrapEq = pc;
+    emit16(mem, pc, 0x57FAu); emit16(mem, pc, 0x1234u);       // TRAPEQ.W #$1234
+    emit16(mem, pc, 0x56FBu); emit32(mem, pc, 0xDEADBEEFu);   // TRAPNE.L #$DEADBEEF
+    emit16(mem, pc, 0x50FCu);                                 // TRAPT
+    emitStop(mem, pc);
+
+    // Check 68020 disassembler output
+    EXPECT_NE(cpu.disassemble(pcBfset).find("BFSET"), std::string::npos);
+    EXPECT_NE(cpu.disassemble(pcBfffo).find("BFFFO"), std::string::npos);
+    EXPECT_NE(cpu.disassemble(pcCasL).find("CAS.L"), std::string::npos);
+    EXPECT_NE(cpu.disassemble(pcTrapEq).find("TRAPEQ.W"), std::string::npos);
+
+    cpu.d[0] = 0x00000000u;
+    cpu.d[2] = 0x00000080u; // inserted into byte 1 of (A0): 0x11223344 -> 0x11803344
+    cpu.d[3] = 0x11803344u; // expected compare for CAS.L
+    cpu.d[4] = 0xCAFEBABEu; // replacement value for CAS.L
+    cpu.d[5] = 0x00009999u; // mismatched expected for CAS.W (mem has 0x1234)
+    cpu.d[6] = 0x000000A5u; // update byte for CAS.B
+    cpu.d[7] = 0x0000005Au; // expected byte for CAS.B
+    cpu.a[0] = dataAddr;
+    cpu.pc = base;
+    cpu.halted = false;
+
+    cpu.run(200);
+    ASSERT_TRUE(cpu.halted) << cpu.lastError;
+    // After BFSET{4:8}=0x0FF00000, BFCHG{8:8}=0x0F0F0000, BFCLR{4:4}=0x000F0000:
+    EXPECT_EQ(cpu.d[0], 0x000F0000u);
+    EXPECT_EQ(cpu.d[1], 12u); // First 1-bit of 0x000F0000 is bit 12!
+    EXPECT_EQ(mem.read32(dataAddr + 0u), 0xCAFEBABEu); // CAS.L succeeded!
+    EXPECT_EQ(mem.read16(dataAddr + 8u), 0x1234u);     // CAS.W mismatched -> mem untouched!
+    EXPECT_EQ(cpu.d[5] & 0xFFFFu, 0x1234u);            // CAS.W loaded current mem into Dc!
+    EXPECT_EQ(mem.read8(dataAddr + 10u), 0xA5u);       // CAS.B matched -> updated!
+    EXPECT_EQ(cpu.trapccCount, 2u);                    // TRAPEQ.W + TRAPT fired; TRAPNE.L did not!
+}
+
 } // namespace
 } // namespace mac

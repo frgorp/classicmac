@@ -1909,5 +1909,80 @@ TEST(MacVFSTest, VirtualHFSCatalogAndForkHardening) {
     ASSERT_EQ(callHFS(0xA209), MacVFS::noErr);
 }
 
+TEST_F(SaneFPFixture, TranscendentalsFinancialNextAfterCopySignAndParkMillerGolden) {
+    // Verifies Sprint 10 SANE 80-bit completeness & edge-case precision:
+    // FEXP1X, FLN1X, FEXP2X, FLOG2X, FEXP21X, FLOG21X, FCOMPOUND, FANNUITY,
+    // FRANDOMX (10,000-step Park-Miller golden value == 1043618065), FCOPYSIGN, FNEXTAFTER!
+    // 1. High-accuracy small-argument FEXP1X (e^x - 1) and FLN1X (ln(1+x))
+    putExt(kAddrA, 1.0e-8L);
+    callEl1(0x000C, kAddrA); // FEXP1X(1e-8)
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrA)), std::expm1(1.0e-8), 1e-20);
+
+    putExt(kAddrA, 1.0e-8L);
+    callEl1(0x0004, kAddrA); // FLN1X(1e-8)
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrA)), std::log1p(1.0e-8), 1e-20);
+
+    // 2. Exact power-of-2 FEXP21X (2^10 - 1 == 1023) & FLOG21X (log2(1+7) == 3)
+    putExt(kAddrA, 10.0L);
+    callEl1(0x000E, kAddrA); // FEXP21X(10) == 1023
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 1023.0);
+
+    putExt(kAddrA, 7.0L);
+    callEl1(0x0006, kAddrA); // FLOG21X(7) == 3
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 3.0);
+
+    // 3. FCOMPOUND & FANNUITY boundary cases (r=-1 div-by-zero, r=+Inf n<0 -> -Inf)
+    sane.reset();
+    putExt(kAddrA, -1.0L);
+    putExt(kAddrB, -2.0L);
+    callEl3(0xC014, kAddrA, kAddrB, kAddrC); // compound(-1, -2) = +Inf + DIVBYZERO
+    EXPECT_TRUE(std::isinf(getExt(kAddrC)) && getExt(kAddrC) > 0.0L);
+    EXPECT_NE(sane.environment() & (SaneFP::EXC_DIVBYZERO << 8), 0);
+
+    sane.reset();
+    putExt(kAddrA, -1.0L);
+    putExt(kAddrB, 2.0L);
+    callEl3(0xC016, kAddrA, kAddrB, kAddrC); // annuity(-1, 2) = +Inf + DIVBYZERO
+    EXPECT_TRUE(std::isinf(getExt(kAddrC)) && getExt(kAddrC) > 0.0L);
+    EXPECT_NE(sane.environment() & (SaneFP::EXC_DIVBYZERO << 8), 0);
+
+    putExt(kAddrA, std::numeric_limits<long double>::infinity());
+    putExt(kAddrB, -5.0L);
+    callEl3(0xC016, kAddrA, kAddrB, kAddrC); // annuity(+Inf, -5) = -Inf per Apple SANE spec!
+    EXPECT_TRUE(std::isinf(getExt(kAddrC)) && getExt(kAddrC) < 0.0L);
+
+    // 4. FRANDOMX: authentic Apple Park-Miller LCG 10,000-step golden check (seed=1 -> 1043618065!)
+    putExt(kAddrA, 1.0L);
+    for (int i = 0; i < 10000; ++i) {
+        callEl1(0x0020, kAddrA);
+    }
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 1043618065.0);
+
+    // 5. FCOPYSIGN (0x0011) & FNEXTAFTER (0x0013) underflow/overflow exceptions!
+    putExt(kAddrA, -42.5L);
+    putExt(kAddrB, 3.25L);
+    callFP2(0x0011, kAddrA, kAddrB); // dst(B) gets sign of src(A) -> -3.25
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrB)), -3.25);
+
+    sane.reset();
+    putExt(kAddrA, 0.0L);
+    putExt(kAddrB, 1.0L);
+    callFP2(0x0013, kAddrB, kAddrA); // FNEXTAFTER(0.0 toward 1.0) -> smallest subnormal + UNDERFLOW|INEXACT!
+    SaneFP::Ext80 sub = SaneFP::readExt80(mem, kAddrA);
+    EXPECT_EQ(sub.signExp, 0u);
+    EXPECT_EQ(sub.sig, 1ULL);
+    EXPECT_NE(sane.environment() & (SaneFP::EXC_UNDERFLOW << 8), 0);
+    EXPECT_NE(sane.environment() & (SaneFP::EXC_INEXACT << 8), 0);
+
+    sane.reset();
+    SaneFP::Ext80 maxFin{0x7FFEu, 0xFFFFFFFFFFFFFFFFULL};
+    SaneFP::writeExt80(mem, kAddrA, maxFin);
+    putExt(kAddrB, std::numeric_limits<long double>::infinity());
+    callFP2(0x0013, kAddrB, kAddrA); // FNEXTAFTER(maxFin toward +Inf) -> +Inf + OVERFLOW|INEXACT!
+    EXPECT_TRUE(std::isinf(getExt(kAddrA)) && getExt(kAddrA) > 0.0L);
+    EXPECT_NE(sane.environment() & (SaneFP::EXC_OVERFLOW << 8), 0);
+    EXPECT_NE(sane.environment() & (SaneFP::EXC_INEXACT << 8), 0);
+}
+
 } // namespace
 } // namespace mac

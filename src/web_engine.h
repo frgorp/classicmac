@@ -136,6 +136,10 @@ public:
     bool toggleReaderMode();
     bool isReaderMode() const { return readerMode_; }
 
+    // View Page Source (Cmd+U) & Page Info (Cmd+I) HTML generators!
+    std::string buildViewSourceHtml() const;
+    std::string buildPageInfoHtml() const;
+
     // Pluggable UI Widget Framework Adapter
     void setWidgetFramework(std::unique_ptr<IWidgetFramework> fw);
     void setWidgetBackend(MacWebWidgetBackend kind);

@@ -2880,5 +2880,222 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebTabbedBrowsingCmdTCmdWClickAndPerTabSt
     EXPECT_TRUE(!desktop.activeWindow() || desktop.activeWindow()->kind != DeskWinKind::WebBrowser);
 }
 
+TEST_F(DesktopOS755Fixture, SimpleSoundSelectorWaveformSynthPadRecordAndCustomAlert) {
+    desktop.setHiResMode(true);
+    int beepCount = 0;
+    desktop.onBeep = [&]() { ++beepCount; };
+
+    // 1. Open SimpleSound via Apple Menu item 26 (21 regular items + 5 separators above index 26)
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    int ssY = 21 + 21 * 16 + 5 * 9 + 8;
+    desktop.onMouseDown(40, ssY, false, false, false);
+    desktop.onMouseUp(40, ssY);
+
+    const DeskWindow* ss = desktop.activeWindow();
+    ASSERT_NE(ss, nullptr);
+    ASSERT_EQ(ss->kind, DeskWinKind::SimpleSound);
+    ASSERT_EQ(desktop.simpleSounds().size(), 7u);
+    EXPECT_EQ(desktop.simpleSounds()[0].name, "Simple Beep");
+    EXPECT_EQ(desktop.simpleSounds()[1].name, "Sosumi");
+    EXPECT_EQ(desktop.simpleSounds()[3].name, "Indigo");
+    EXPECT_EQ(desktop.simpleSounds()[6].name, "Chime");
+
+    // 2. Click "Indigo" (row 3 -> lx=60, ly=26 + 3*17 + 8 = 85) -> sets active alert sound & plays preview
+    int beepsBefore = beepCount;
+    desktop.onMouseDown(ss->rect.left + 60, ss->rect.top + 85, false, false, false);
+    desktop.onMouseUp(ss->rect.left + 60, ss->rect.top + 85);
+    EXPECT_EQ(desktop.alertSound(), "indigo");
+    EXPECT_GT(beepCount, beepsBefore);
+
+    // Clicking [Remove] on built-in Indigo preserves all 7 built-in sounds
+    desktop.onMouseDown(ss->rect.left + 346, ss->rect.top + 133, false, false, false);
+    desktop.onMouseUp(ss->rect.left + 346, ss->rect.top + 133);
+    EXPECT_EQ(desktop.simpleSounds().size(), 7u);
+
+    // 3. Record 4 notes (C4, E4, G4, C5) on the 8-key synth pad & save to Alert Sounds!
+    desktop.onMouseDown(ss->rect.left + 48, ss->rect.top + 254, false, false, false); // [Record]
+    desktop.onMouseUp(ss->rect.left + 48, ss->rect.top + 254);
+    EXPECT_TRUE(desktop.isSoundRecording());
+
+    const int keyIndices[4] = {0, 2, 4, 7}; // C4, E4, G4, C5
+    for (int k : keyIndices) {
+        int kx = 12 + k * 45 + 20;
+        desktop.onMouseDown(ss->rect.left + kx, ss->rect.top + 204, false, false, false);
+        desktop.onMouseUp(ss->rect.left + kx, ss->rect.top + 204);
+    }
+    EXPECT_EQ(desktop.recordedSoundNotes().size(), 4u);
+
+    desktop.onMouseDown(ss->rect.left + 118, ss->rect.top + 254, false, false, false); // [Stop]
+    desktop.onMouseUp(ss->rect.left + 118, ss->rect.top + 254);
+    EXPECT_FALSE(desktop.isSoundRecording());
+
+    int playBeeps = beepCount;
+    desktop.onMouseDown(ss->rect.left + 190, ss->rect.top + 254, false, false, false); // [Play Rec]
+    desktop.onMouseUp(ss->rect.left + 190, ss->rect.top + 254);
+    EXPECT_GT(beepCount, playBeeps);
+
+    desktop.onMouseDown(ss->rect.left + 300, ss->rect.top + 254, false, false, false); // [Add to Alerts]
+    desktop.onMouseUp(ss->rect.left + 300, ss->rect.top + 254);
+    ASSERT_EQ(desktop.simpleSounds().size(), 8u);
+    EXPECT_EQ(desktop.alertSound(), "custom_1");
+    EXPECT_TRUE(desktop.simpleSounds().back().custom);
+    EXPECT_EQ(desktop.simpleSounds().back().notesHz.size(), 4u);
+
+    // 4. Click [Remove] on custom_1 -> deletes the custom alert cleanly back to 7 built-ins!
+    desktop.onMouseDown(ss->rect.left + 346, ss->rect.top + 133, false, false, false);
+    desktop.onMouseUp(ss->rect.left + 346, ss->rect.top + 133);
+    EXPECT_EQ(desktop.simpleSounds().size(), 7u);
+    EXPECT_NE(desktop.alertSound(), "custom_1");
+}
+
+TEST_F(DesktopOS755Fixture, DiskFirstAidVerifyRepairMacintoshHDAndMountedVolume) {
+    desktop.setHiResMode(true);
+
+    // 1. Open Disk First Aid via Apple Menu item 27 (22 regular items + 5 separators above index 27)
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    int dfaY = 21 + 22 * 16 + 5 * 9 + 8;
+    desktop.onMouseDown(40, dfaY, false, false, false);
+    desktop.onMouseUp(40, dfaY);
+
+    const DeskWindow* dfa = desktop.activeWindow();
+    ASSERT_NE(dfa, nullptr);
+    ASSERT_EQ(dfa->kind, DeskWinKind::DiskFirstAid);
+    EXPECT_EQ(desktop.diskFirstAidSelectedVolume(), 0);
+
+    // 2. Click [Verify] (lx=58, ly=107) on Macintosh HD -> inspects real MacVFS & HD catalog!
+    desktop.onMouseDown(dfa->rect.left + 58, dfa->rect.top + 107, false, false, false);
+    desktop.onMouseUp(dfa->rect.left + 58, dfa->rect.top + 107);
+    EXPECT_EQ(desktop.diskFirstAidStatus(), "Verified OK");
+    ASSERT_GE(desktop.diskFirstAidLog().size(), 6u);
+    std::string joined;
+    for (const auto& ln : desktop.diskFirstAidLog()) joined += ln + "\n";
+    EXPECT_NE(joined.find("Checking Extents B-Tree"), std::string::npos);
+    EXPECT_NE(joined.find("Checking Catalog B-Tree"), std::string::npos);
+    EXPECT_NE(joined.find("Checking Catalog Hierarchy"), std::string::npos);
+    EXPECT_NE(joined.find("The volume \"Macintosh HD\" appears to be OK."), std::string::npos);
+
+    // 3. Click [Repair] (lx=160, ly=107) -> repairs & confirms OK
+    desktop.onMouseDown(dfa->rect.left + 160, dfa->rect.top + 107, false, false, false);
+    desktop.onMouseUp(dfa->rect.left + 160, dfa->rect.top + 107);
+    EXPECT_EQ(desktop.diskFirstAidStatus(), "Repaired OK");
+
+    // 4. Mount an in-memory external MacBinary volume, select card 1 (lx=20+96+44, ly=56), Verify!
+    std::vector<uint8_t> bin(256, 0);
+    bin[1] = 10;
+    std::memcpy(&bin[2], "Sample.txt", 10);
+    std::memcpy(&bin[65], "TEXTttxt", 8);
+    bin[86] = 12;
+    std::memcpy(&bin[128], "Classic Mac!", 12);
+    std::string msg;
+    ASSERT_TRUE(desktop.extractArchiveBuffer(bin, "UtilityDisk.bin", msg));
+    ASSERT_EQ(desktop.mountedVolumes().size(), 1u);
+
+    // Re-focus Disk First Aid via Launcher -> Utilities -> Disk First Aid tile (col=2, row=1)!
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    int lnchY = 21 + 20 * 16 + 5 * 9 + 8;
+    desktop.onMouseDown(40, lnchY, false, false, false);
+    desktop.onMouseUp(40, lnchY);
+    const DeskWindow* lw = desktop.activeWindow();
+    ASSERT_NE(lw, nullptr);
+    ASSERT_EQ(lw->kind, DeskWinKind::Launcher);
+    int catW = (lw->rect.width() - 20) / 4;
+    desktop.onMouseDown(lw->rect.left + 8 + 3 * (catW + 1) + 20, lw->rect.top + 16, false, false, false); // Utilities tab
+    desktop.onMouseUp(lw->rect.left + 8 + 3 * (catW + 1) + 20, lw->rect.top + 16);
+    desktop.onMouseDown(lw->rect.left + 16 + 2 * 114 + 50, lw->rect.top + 44 + 86 + 40, false, false, false); // Disk First Aid
+    desktop.onMouseUp(lw->rect.left + 16 + 2 * 114 + 50, lw->rect.top + 44 + 86 + 40);
+
+    dfa = desktop.activeWindow();
+    ASSERT_NE(dfa, nullptr);
+    ASSERT_EQ(dfa->kind, DeskWinKind::DiskFirstAid);
+
+    desktop.onMouseDown(dfa->rect.left + 160, dfa->rect.top + 56, false, false, false); // Volume card 1
+    desktop.onMouseUp(dfa->rect.left + 160, dfa->rect.top + 56);
+    EXPECT_EQ(desktop.diskFirstAidSelectedVolume(), 1);
+
+    desktop.onMouseDown(dfa->rect.left + 58, dfa->rect.top + 107, false, false, false); // Verify mounted volume
+    desktop.onMouseUp(dfa->rect.left + 58, dfa->rect.top + 107);
+    EXPECT_EQ(desktop.diskFirstAidStatus(), "Verified OK");
+    std::string mvJoined;
+    for (const auto& ln : desktop.diskFirstAidLog()) mvJoined += ln + "\n";
+    EXPECT_NE(mvJoined.find("1 files, 1 forks"), std::string::npos);
+    EXPECT_NE(mvJoined.find("appears to be OK"), std::string::npos);
+}
+
+TEST_F(DesktopOS755Fixture, EmbeddedMacWebReaderModeBookmarksDropdownAndConfigPersistence) {
+    desktop.setHiResMode(true);
+    int sh = qd.screenHeight();
+
+    // 1. Open embedded MacWeb 7.5 via Control Strip 'Web'
+    desktop.onMouseDown(4 + 3 * 48 + 16, sh - 15, false, false, false);
+    desktop.onMouseUp(4 + 3 * 48 + 16, sh - 15);
+    const DeskWindow* wb = desktop.activeWindow();
+    ASSERT_NE(wb, nullptr);
+    ASSERT_EQ(wb->kind, DeskWinKind::WebBrowser);
+    ASSERT_EQ(desktop.webBookmarks().size(), 3u);
+    EXPECT_FALSE(desktop.isWebReaderMode());
+
+    // Load a realistic HTML article page
+    const std::string articleHtml =
+        "<html><head><title>Mac OS 7.5.5 Dispatch</title></head>"
+        "<body><nav>Home | Archive | Links</nav>"
+        "<article><h1>System 7.5.5 Live Reader Mode</h1>"
+        "<p>ClassicMac renders clean typography with litehtml and QuickDraw.</p>"
+        "<p>Reader Mode strips navigation chrome for crisp high-contrast reading.</p>"
+        "</article></body></html>";
+    tb.webEngine().loadHtml("https://classic.test/dispatch", articleHtml);
+    desktop.render();
+
+    // 2. Click toolbar [Reader] button (lx=274, ly=11) -> enables Reader Mode!
+    desktop.onMouseDown(wb->rect.left + 274, wb->rect.top + 11, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 274, wb->rect.top + 11);
+    EXPECT_TRUE(desktop.isWebReaderMode());
+    EXPECT_TRUE(tb.webEngine().isReaderMode());
+    EXPECT_NE(tb.webEngine().pageTitle().find("Reader:"), std::string::npos);
+
+    // Cmd+Shift+R toggles Reader Mode off and back on!
+    desktop.onKeyDown('r', 0, true, true);
+    EXPECT_FALSE(desktop.isWebReaderMode());
+    desktop.onKeyDown('r', 0, true, true);
+    EXPECT_TRUE(desktop.isWebReaderMode());
+
+    // 3. Cmd+D adds the current page to Bookmarks (3 -> 4) with clean page title!
+    desktop.onKeyDown('d', 0, false, true);
+    ASSERT_EQ(desktop.webBookmarks().size(), 4u);
+    EXPECT_EQ(desktop.webBookmarks()[3].title, "Mac OS 7.5.5 Dispatch");
+    EXPECT_EQ(desktop.webBookmarks()[3].url, "https://classic.test/dispatch");
+
+    // 4. Click [Bkmk] dropdown (lx=322, ly=11) -> opens popup, click "QuickJS Demo" -> navigates!
+    desktop.onMouseDown(wb->rect.left + 322, wb->rect.top + 11, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 322, wb->rect.top + 11);
+    EXPECT_TRUE(desktop.isWebBookmarksOpen());
+
+    int popX = wb->rect.left + 320;
+    int quickJsY = wb->rect.top + 20 + 2 + 16 + 9 + 1 * 16 + 8; // bookmark index 1 ("QuickJS Demo")
+    desktop.onMouseDown(popX, quickJsY, false, false, false);
+    desktop.onMouseUp(popX, quickJsY);
+    EXPECT_FALSE(desktop.isWebBookmarksOpen());
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:jstest");
+
+    // 5. EmulatorConfig [bookmarks] INI persistence round-trip!
+    EmulatorConfig cfg;
+    cfg.bookmarks = desktop.exportWebBookmarks();
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[bookmarks]"), std::string::npos);
+    EXPECT_NE(ini.find("Mac OS 7.5.5 Dispatch|https://classic.test/dispatch"), std::string::npos);
+
+    EmulatorConfig loaded;
+    ASSERT_TRUE(loaded.parseString(ini));
+    ASSERT_EQ(loaded.bookmarks.size(), 4u);
+    EXPECT_EQ(loaded.bookmarks[3].first, "Mac OS 7.5.5 Dispatch");
+    EXPECT_EQ(loaded.bookmarks[3].second, "https://classic.test/dispatch");
+
+    desktop.setWebBookmarks(loaded.bookmarks);
+    ASSERT_EQ(desktop.webBookmarks().size(), 4u);
+    EXPECT_EQ(desktop.webBookmarks()[3].url, "https://classic.test/dispatch");
+}
+
 } // namespace
 } // namespace mac

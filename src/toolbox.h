@@ -1010,6 +1010,50 @@ private:
     uint32_t videoDriverGammaPtr_ = 0;
     uint32_t slotVideoRsrcPtr_ = 0;
 
+    // Picture Utilities Package (_PictUtilDispatch / 0xA831) state
+    struct PictInfoSession {
+        uint32_t id = 0;
+        uint16_t verb = 0;
+        int16_t colorsRequested = 256;
+        int16_t maxDepth = 1;
+        uint32_t maxHRes = 0x00480000u;
+        uint32_t maxVRes = 0x00480000u;
+        bool hasRect = false;
+        MacRect bounds{};
+        uint32_t textCount = 0;
+        uint32_t lineCount = 0;
+        uint32_t rectCount = 0;
+        uint32_t rRectCount = 0;
+        uint32_t ovalCount = 0;
+        uint32_t arcCount = 0;
+        uint32_t polyCount = 0;
+        uint32_t regionCount = 0;
+        uint32_t bitMapCount = 0;
+        uint32_t pixMapCount = 0;
+        uint32_t commentCount = 0;
+        std::vector<MacRGB16> uniquePalette;
+    };
+    std::unordered_map<uint32_t, PictInfoSession> pictInfoSessions_;
+    uint32_t nextPictInfoId_ = 0x00900001u;
+
+    // AppleTalk (.MPP=-12, .ATP=-11, .XPP=-41) & CommToolbox (0xA08B) state
+    struct NBPNameEntry {
+        uint32_t ntQElPtr = 0;
+        std::string obj;
+        std::string type;
+        std::string zone;
+        uint8_t socket = 128;
+    };
+    std::vector<NBPNameEntry> nbpNames_;
+    bool atalkSelfSend_ = false;
+    uint8_t nextAtalkSkt_ = 128;
+    std::vector<uint32_t> crmQueue_;
+    uint32_t crmHeaderPtr_ = 0;
+    bool crmInited_ = false;
+    bool cmInited_ = false;
+    bool tmInited_ = false;
+    bool ftInited_ = false;
+
     bool isAppleMenu(const HLEMenu& m) const;
     HLEMenu effectiveMenuForDisplay(const HLEMenu& m) const;
 
@@ -1017,6 +1061,8 @@ private:
     bool handleQDExtensions();
     bool handleTSMDispatch();
     bool handleSlotManager();
+    bool handlePictUtilDispatch();
+    bool handleCommToolboxDispatch();
     bool handleAliasDispatch();
     bool handleDisplayDispatch();
     bool handleDragDispatch();

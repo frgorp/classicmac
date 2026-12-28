@@ -2067,5 +2067,111 @@ TEST_F(ColorQDFixture, DirectColor16And32BitCopyBitsModesDitherAndPictV2) {
     mem.disposePtr(winPort);
 }
 
+// =========================================================================
+// 23. 16/32-bit Direct Color CopyMask / CopyDeepMask (1/4/8-bit masks) &
+//     Bilinear Filtered Direct-Color Scaling in CopyBits
+// =========================================================================
+
+TEST_F(ColorQDFixture, DirectColor16And32BitCopyMaskDeepMaskAndBilinearScaling) {
+    qd.setDisplayMode(640, 480, 8);
+    cqd.initMainDevice(640, 480, 8);
+    uint32_t winPort = mem.newPtr(156, true);
+    cqd.initCGrafPort(winPort, {0, 0, 480, 640}, {0, 0, 480, 640});
+    cqd.syncQuickDrawFromPort(winPort);
+    qd.clearScreen(false);
+
+    auto makePM = [&](int w, int h, int depth, uint32_t& outPix) -> uint32_t {
+        int rb = (depth < 8) ? std::max(2, ((w * depth + 15) / 16) * 2) : (w * (depth / 8));
+        outPix = mem.newPtr(static_cast<uint32_t>(rb * h), true);
+        uint32_t pm = mem.newPtr(50, true);
+        mem.write32(pm + 0, outPix);
+        mem.write16(pm + 4, static_cast<uint16_t>((depth == 1 ? 0u : 0x8000u) | (rb & 0x3FFFu)));
+        mem.writeRect(pm + 6, {0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)});
+        if (depth > 1) {
+            mem.write32(pm + 22, 0x00480000u);
+            mem.write32(pm + 26, 0x00480000u);
+            mem.write16(pm + 30, static_cast<uint16_t>(depth >= 16 ? 16 : 0));
+            mem.write16(pm + 32, static_cast<uint16_t>(depth));
+            mem.write16(pm + 34, static_cast<uint16_t>(depth >= 16 ? 3 : 1));
+            mem.write16(pm + 36, static_cast<uint16_t>(depth == 32 ? 8 : (depth == 16 ? 5 : depth)));
+            mem.write32(pm + 42, 0u);
+        }
+        return pm;
+    };
+
+    uint32_t pxSrc32 = 0, pxSrc16 = 0, pxDst32 = 0, pxMask1 = 0, pxMask4 = 0, pxMask8 = 0;
+    uint32_t pmSrc32 = makePM(8, 8, 32, pxSrc32);
+    uint32_t pmSrc16 = makePM(8, 8, 16, pxSrc16);
+    uint32_t pmDst32 = makePM(8, 8, 32, pxDst32);
+    uint32_t pmMask1 = makePM(8, 8, 1,  pxMask1);
+    uint32_t pmMask4 = makePM(8, 8, 4,  pxMask4);
+    uint32_t pmMask8 = makePM(8, 8, 8,  pxMask8);
+
+    // Fill src32 = pure red (255,0,0), src16 = pure green (0,255,0), dst32 = pure blue (0,0,255)
+    for (int i = 0; i < 64; ++i) {
+        mem.write32(pxSrc32 + static_cast<uint32_t>(i * 4), 0x00FF0000u);
+        mem.write16(pxSrc16 + static_cast<uint32_t>(i * 2), 0x03E0u);
+        mem.write32(pxDst32 + static_cast<uint32_t>(i * 4), 0x000000FFu);
+    }
+
+    // 1. 32->32 CopyMask with 1-bit mask (left 4 cols = 1, right 4 cols = 0)
+    for (int y = 0; y < 8; ++y) mem.write8(pxMask1 + static_cast<uint32_t>(y * 2), 0xF0u);
+    cqd.copyMask(winPort, pmSrc32, pmMask1, pmDst32, {0, 0, 8, 8}, {0, 0, 8, 8}, {0, 0, 8, 8}, srcCopy);
+    EXPECT_EQ(mem.read32(pxDst32 + (2 * 8 + 1) * 4), 0x00FF0000u); // masked in -> red
+    EXPECT_EQ(mem.read32(pxDst32 + (2 * 8 + 6) * 4), 0x000000FFu); // masked out -> blue preserved!
+
+    // 2. 16->32 CopyDeepMask with 4-bit grayscale mask (row 0: nibble 0=white/transparent, 8=50% blend, 15=black/opaque)
+    for (int i = 0; i < 64; ++i) mem.write32(pxDst32 + static_cast<uint32_t>(i * 4), 0x000000FFu);
+    mem.write8(pxMask4 + 0, 0x08u); // x=0 -> 0 (transparent), x=1 -> 8 (~53% src green + 47% dst blue)
+    mem.write8(pxMask4 + 1, 0xF0u); // x=2 -> 15 (100% opaque green)
+    cqd.copyDeepMask(winPort, pmSrc16, pmMask4, pmDst32, {0, 0, 1, 3}, {0, 0, 1, 3}, {0, 0, 1, 3}, srcCopy);
+    EXPECT_EQ(mem.read32(pxDst32 + 0 * 4), 0x000000FFu); // transparent -> pure blue
+    uint32_t mid4 = mem.read32(pxDst32 + 1 * 4);
+    EXPECT_GT((mid4 >> 8) & 0xFFu, 100u);
+    EXPECT_LT((mid4 >> 8) & 0xFFu, 165u);
+    EXPECT_GT(mid4 & 0xFFu, 90u);
+    EXPECT_LT(mid4 & 0xFFu, 155u);
+    EXPECT_EQ(mem.read32(pxDst32 + 2 * 4), 0x0000FF00u); // opaque -> pure green!
+
+    // 3. 32->32 CopyDeepMask with 8-bit grayscale mask (0=white/transparent, 128=~50% blend, 255=black/opaque)
+    for (int i = 0; i < 64; ++i) mem.write32(pxDst32 + static_cast<uint32_t>(i * 4), 0x000000FFu);
+    mem.write8(pxMask8 + 0, 0u);
+    mem.write8(pxMask8 + 1, 128u);
+    mem.write8(pxMask8 + 2, 255u);
+    cqd.copyDeepMask(winPort, pmSrc32, pmMask8, pmDst32, {0, 0, 1, 3}, {0, 0, 1, 3}, {0, 0, 1, 3}, srcCopy);
+    EXPECT_EQ(mem.read32(pxDst32 + 0 * 4), 0x000000FFu);
+    uint32_t mid8 = mem.read32(pxDst32 + 1 * 4);
+    EXPECT_NEAR((mid8 >> 16) & 0xFFu, 128u, 3u);
+    EXPECT_NEAR(mid8 & 0xFFu, 127u, 3u);
+    EXPECT_EQ(mem.read32(pxDst32 + 2 * 4), 0x00FF0000u);
+
+    // 4. Bilinear Filtered Direct-Color Scaling (2x1 [red, blue] scaled 4x -> 8x1 with ditherCopy!)
+    uint32_t pxTiny32 = 0;
+    uint32_t pmTiny32 = makePM(2, 1, 32, pxTiny32);
+    mem.write32(pxTiny32 + 0, 0x00FF0000u); // x=0: pure red
+    mem.write32(pxTiny32 + 4, 0x000000FFu); // x=1: pure blue
+    cqd.copyBits(winPort, pmTiny32, pmDst32, {0, 0, 1, 2}, {0, 0, 1, 8}, static_cast<int16_t>(srcCopy | ditherCopy));
+    uint32_t edgeL = mem.read32(pxDst32 + 0 * 4);
+    uint32_t midL  = mem.read32(pxDst32 + 3 * 4); // Smoothly interpolated purple-red!
+    uint32_t midR  = mem.read32(pxDst32 + 4 * 4); // Smoothly interpolated purple-blue!
+    uint32_t edgeR = mem.read32(pxDst32 + 7 * 4);
+    EXPECT_EQ(edgeL, 0x00FF0000u);
+    EXPECT_EQ(edgeR, 0x000000FFu);
+    EXPECT_GT((midL >> 16) & 0xFFu, 130u);
+    EXPECT_GT(midL & 0xFFu, 60u);
+    EXPECT_GT(midR & 0xFFu, 130u);
+    EXPECT_GT((midR >> 16) & 0xFFu, 60u);
+
+    mem.disposePtr(pmTiny32); mem.disposePtr(pxTiny32);
+    mem.disposePtr(pmSrc32);  mem.disposePtr(pxSrc32);
+    mem.disposePtr(pmSrc16);  mem.disposePtr(pxSrc16);
+    mem.disposePtr(pmDst32);  mem.disposePtr(pxDst32);
+    mem.disposePtr(pmMask1);  mem.disposePtr(pxMask1);
+    mem.disposePtr(pmMask4);  mem.disposePtr(pxMask4);
+    mem.disposePtr(pmMask8);  mem.disposePtr(pxMask8);
+    cqd.closeCGrafPort(winPort);
+    mem.disposePtr(winPort);
+}
+
 } // namespace
 } // namespace mac

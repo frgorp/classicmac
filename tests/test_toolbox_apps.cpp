@@ -4954,5 +4954,297 @@ TEST(ToolboxAppsTest, MacTCPSlotManagerAndDisplayVideoDriver68kRoundTrip) {
     EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 806)), 0); // cscGrayPage
 }
 
+TEST(ToolboxAppsTest, MacWeb68kReaderModeButtonAndCmdShiftR) {
+    // Verifies Sprint 10: Native 68000 MacWeb (68k) Reader Mode via 0xAE0F (_WebToggleReader),
+    // clickable Reader toolbar button (x=316..384), and Cmd+Shift+R shortcut (while preserving Cmd+R Reload)!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    MacDesktop desktop(mem, cpu, qd, tb);
+    tb.setStdFileMode(Toolbox::StdFileMode::Headless);
+    desktop.reset(true);
+
+    ASSERT_TRUE(desktop.launchBuiltin68kApp("browser"));
+    ASSERT_TRUE(tb.isAppRunning());
+    for (int f = 0; f < 4; ++f) desktop.tick();
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    uint32_t winPtr = mem.read32(lm::WindowList) & 0x00FFFFFFu;
+    ASSERT_NE(winPtr, 0u);
+    EXPECT_FALSE(tb.webEngine().isReaderMode());
+
+    // Click the "Reader" toolbar button (local X=350, Y=11)
+    MacRect cr = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118)) + 2);
+    int16_t rx = static_cast<int16_t>(cr.left + 350);
+    int16_t ry = static_cast<int16_t>(cr.top + 11);
+    tb.postMouseDown(rx, ry, 0);
+    desktop.tick();
+    tb.postMouseUp(rx, ry, 0);
+    for (int f = 0; f < 3; ++f) desktop.tick();
+    EXPECT_TRUE(tb.webEngine().isReaderMode()) << "Clicking Reader toolbar button must enable Reader Mode!";
+
+    // Cmd+Shift+R (modifiers 0x0300) toggles Reader Mode OFF!
+    tb.postKeyDown('R', 15, 0x0300);
+    for (int f = 0; f < 3; ++f) desktop.tick();
+    EXPECT_FALSE(tb.webEngine().isReaderMode()) << "Cmd+Shift+R must toggle Reader Mode OFF!";
+
+    // Cmd+Shift+R again toggles Reader Mode ON!
+    tb.postKeyDown('r', 15, 0x0300);
+    for (int f = 0; f < 3; ++f) desktop.tick();
+    EXPECT_TRUE(tb.webEngine().isReaderMode()) << "Cmd+Shift+R must toggle Reader Mode ON!";
+
+    // Plain Cmd+R (0x0100 without Shift) reloads without crashing
+    tb.postKeyDown('r', 15, 0x0100);
+    for (int f = 0; f < 3; ++f) desktop.tick();
+    EXPECT_FALSE(cpu.halted) << cpu.lastError;
+    EXPECT_TRUE(tb.isAppRunning());
+}
+
+TEST(ToolboxAppsTest, PictUtilsAppleTalkAndCommToolbox68kRoundTrip) {
+    // Verifies Sprint 10:
+    // 1. 68k Picture Utilities Package (_PictUtilDispatch / 0xA831): GetPictInfo, GetPixMapInfo,
+    //    NewPictInfo, RecordPictInfo, RecordPixMapInfo, RetrievePictInfo, DisposPictInfo!
+    // 2. 68k AppleTalk (.MPP=-12 distinct from .IPP=-10, .ATP=-11, .XPP=-41) + Gestalt 'atlk'/'ctbv'!
+    // 3. 68k Communications Toolbox (_CommToolboxDispatch / 0xA08B): InitCRM/CM/TM/FT,
+    //    CRMGetCRMVersion/CM/TM/FT, CRMInstall, CRMSearch, CRMRemove!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    qd.setColorMode(true);
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA912);               // _InitWindows
+
+    // === 0. Gestalt 'atlk' & 'ctbv' ===
+    a.moveL_imm_d(fourCC("atlk"), 0); a.trap(0xA1AD);
+    a.moveW_d_a5(0, -196); a.moveL_a_a5(0, -200);
+    a.moveL_imm_d(fourCC("ctbv"), 0); a.trap(0xA1AD);
+    a.moveW_d_a5(0, -204); a.moveL_a_a5(0, -208);
+
+    // === 1. Picture Utilities Package (_PictUtilDispatch / 0xA831) ===
+    // Create a 16-bit GWorld (16x8) and paint 3 distinct RGB555 colors (Red, Green, Blue)
+    a.pea_a5(-220); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(16); a.moveW_imm_to_sp(8); a.trap(0xA8A7);
+    a.clrW_to_sp(); a.pea_a5(-224); a.moveW_imm_to_sp(16); a.pea_a5(-220);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.clrL_to_sp();
+    a.moveL_imm_d(0x00160000u, 0); a.trap(0xAB1D); a.tstW_from_sp(); // NewGWorld(16bpp)
+    a.clrL_to_sp(); a.moveL_a5_to_sp(-224); a.moveL_imm_d(0x00040017u, 0); a.trap(0xAB1D); // GetGWorldPixMap
+    a.moveL_from_sp(6); a.moveL_d_a5(6, -228); // D6 = pmH
+    a.clrL_to_sp(); a.moveL_d_to_sp(6); a.moveL_imm_d(0x0004000Fu, 0); a.trap(0xAB1D); // GetPixBaseAddr
+    a.moveL_from_sp_a(0);
+    a.moveL_imm_d(0x7C0003E0u, 1); a.emit16(0x20C1); // MOVE.L D1,(A0)+ -> Red(0x7C00), Green(0x03E0)
+    a.moveL_imm_d(0x001F7FFFu, 1); a.emit16(0x2081); // MOVE.L D1,(A0)  -> Blue(0x001F), White(0x7FFF)
+
+    // GetPixMapInfo(pmH, &-360(A5) [104B], verb=3 [returnColorTable|returnPalette], 16, 0, 0) [0x0801]
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.pea_a5(-360);
+    a.moveW_imm_to_sp(3); a.moveW_imm_to_sp(16); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0);
+    a.moveW_imm_d(0x0801, 0); a.trap(0xA831);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -232);
+
+    // Load PICT 128 resource -> GetPictInfo(picH, &-480(A5), verb=1, 16, 0, 0) [0x0800]
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("PICT")); a.moveW_imm_to_sp(128); a.trap(0xA9A0); // _GetResource
+    a.moveL_from_sp(5); a.moveL_d_a5(5, -236); // D5 = picH
+    a.clrW_to_sp(); a.moveL_d_to_sp(5); a.pea_a5(-480);
+    a.moveW_imm_to_sp(1); a.moveW_imm_to_sp(16); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0);
+    a.moveW_imm_d(0x0800, 0); a.trap(0xA831);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -238);
+
+    // Multi-item session: NewPictInfo -> RecordPictInfo -> RecordPixMapInfo -> RetrievePictInfo -> DisposPictInfo!
+    a.clrW_to_sp(); a.pea_a5(-244); a.moveW_imm_to_sp(1); a.moveW_imm_to_sp(32); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0);
+    a.moveW_imm_d(0x0602, 0); a.trap(0xA831); a.moveW_from_sp(0); a.moveW_d_a5(0, -246);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-244); a.moveL_d_to_sp(5); a.moveW_imm_d(0x0403, 0); a.trap(0xA831); a.tstW_from_sp();
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-244); a.moveL_d_to_sp(6); a.moveW_imm_d(0x0404, 0); a.trap(0xA831); a.tstW_from_sp();
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-244); a.pea_a5(-600); a.moveW_imm_to_sp(32);
+    a.moveW_imm_d(0x0505, 0); a.trap(0xA831); a.moveW_from_sp(0); a.moveW_d_a5(0, -248);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-244); a.moveW_imm_d(0x0206, 0); a.trap(0xA831);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -250);
+    // Retrieve after dispose -> -11000 pictInfoIDError
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-244); a.pea_a5(-600); a.moveW_imm_to_sp(32);
+    a.moveW_imm_d(0x0505, 0); a.trap(0xA831); a.moveW_from_sp(0); a.moveW_d_a5(0, -252);
+
+    // === 2. AppleTalk (.MPP=-12, .ATP=-11, .XPP=-41) ===
+    // Use PB at -720(A5) (96 bytes)
+    auto openDrv = [&](const char* lbl, int16_t errOff, int16_t refOff) {
+        a.lea_a5(-720, 0); a.lea_pc(lbl, 1); a.moveL_a_a5(1, -720 + 18);
+        a.trap(0xA000);
+        a.moveW_d_a5(0, errOff);
+        a.moveW_a5_d(-720 + 24, 1); a.moveW_d_a5(1, refOff);
+    };
+    openDrv("s_mpp", -750, -752);
+    openDrv("s_atp", -754, -756);
+    openDrv("s_xpp", -758, -760);
+
+    // .MPP PGetAppleTalkInfo (csCode=258) -> ourAdd (net 1, node 42) + zoneName="*" at -744(A5)
+    a.lea_a5(-720, 0);
+    a.moveW_imm_a5(-12, -720 + 24); a.moveW_imm_a5(258, -720 + 26);
+    a.lea_a5(-744, 1); a.moveL_a_a5(1, -720 + 74); // zoneName ptr
+    a.trap(0xA004);
+    a.moveW_d_a5(0, -762);
+    a.moveL_a5_d(-720 + 50, 1); a.moveL_d_a5(1, -768); // ourAdd
+
+    // .MPP Status GetNodeAddress (csCode=1) -> node=42, net=1
+    a.lea_a5(-720, 0); a.moveW_imm_a5(-12, -720 + 24); a.moveW_imm_a5(1, -720 + 26);
+    a.trap(0xA005);
+    a.moveW_a5_d(-720 + 28, 1); a.moveW_d_a5(1, -770); // node
+    a.moveW_a5_d(-720 + 30, 1); a.moveW_d_a5(1, -772); // net
+
+    // .MPP PRegisterName (253) -> PLookupName (251) -> PRemoveName (252) -> PLookupName (0)
+    a.lea_a5(-720, 0); a.moveW_imm_a5(-12, -720 + 24); a.moveW_imm_a5(253, -720 + 26);
+    a.lea_pc("nbp_nte", 1); a.moveL_a_a5(1, -720 + 30); // ntQElPtr
+    a.moveW_imm_a5(0x0100, -720 + 34);                  // verifyFlag = 1
+    a.trap(0xA004); a.moveW_d_a5(0, -774);              // 0
+    a.lea_a5(-720, 0); a.trap(0xA004); a.moveW_d_a5(0, -776); // duplicate -> -1096
+
+    a.lea_a5(-720, 0); a.moveW_imm_a5(-12, -720 + 24); a.moveW_imm_a5(251, -720 + 26); // PLookupName
+    a.lea_pc("nbp_wild", 1); a.moveL_a_a5(1, -720 + 30); // entityPtr
+    a.lea_a5(-840, 1); a.moveL_a_a5(1, -720 + 34);       // retBuffPtr
+    a.moveW_imm_a5(64, -720 + 38); a.moveW_imm_a5(4, -720 + 40);
+    a.trap(0xA004);
+    a.moveW_a5_d(-720 + 42, 1); a.moveW_d_a5(1, -778);   // numGotten == 1
+
+    a.lea_a5(-720, 0); a.moveW_imm_a5(-12, -720 + 24); a.moveW_imm_a5(252, -720 + 26); // PRemoveName
+    a.lea_pc("nbp_wild", 1); a.moveL_a_a5(1, -720 + 30);
+    a.trap(0xA004); a.moveW_d_a5(0, -780);               // 0
+
+    // .ATP openATPSkt (254) + sendRequest (255 -> -1096)
+    a.lea_a5(-720, 0); a.moveW_imm_a5(-11, -720 + 24); a.moveW_imm_a5(254, -720 + 26);
+    a.moveW_imm_a5(0, -720 + 28);
+    a.trap(0xA004); a.moveW_d_a5(0, -782);
+    a.lea_a5(-720, 0); a.moveW_imm_a5(255, -720 + 26); a.trap(0xA004); a.moveW_d_a5(0, -784);
+
+    // .XPP getParms (249 -> 578/4624) + openSess (255 -> -1066)
+    a.lea_a5(-720, 0); a.moveW_imm_a5(-41, -720 + 24); a.moveW_imm_a5(249, -720 + 26);
+    a.trap(0xA004);
+    a.moveW_a5_d(-720 + 30, 1); a.moveW_d_a5(1, -786); // aspMaxCmdSize == 578
+    a.lea_a5(-720, 0); a.moveW_imm_a5(255, -720 + 26); a.trap(0xA004); a.moveW_d_a5(0, -788); // -1066
+
+    // === 3. Communications Toolbox (_CommToolboxDispatch / 0xA08B) ===
+    // Use CTB PB at -860(A5), CRMRec #1 at -900(A5) [32B], CRMRec #2 at -940(A5) [32B], filter at -980(A5) [32B]
+    auto callCTB = [&](uint16_t sel, int16_t outOff) {
+        a.moveW_imm_a5(static_cast<int16_t>(sel), -860);
+        a.lea_a5(-860, 0);
+        a.trap(0xA08B);
+        a.moveW_d_a5(0, outOff);
+    };
+    callCTB(0x0501, -990); // InitCRM -> 0
+    callCTB(0x0201, -992); // InitCM  -> 0
+    callCTB(0x0401, -994); // InitTM  -> 0
+    callCTB(0x0301, -996); // InitFT  -> 0
+    callCTB(0x0506, -998); // CRMGetCRMVersion -> 2
+    callCTB(0x0202, -1000); // CMGetCMVersion -> 2
+    callCTB(0x0402, -1002); // TMGetTMVersion -> 2
+    callCTB(0x0302, -1004); // FTGetFTVersion -> 2
+
+    // Install CRMRec #1 (type='sdev', id=10) & CRMRec #2 (type='sdev', id=20), then CRMSearch -> CRMRemove #1 -> CRMSearch!
+    a.moveL_imm_d(fourCC("sdev"), 1); a.moveL_d_a5(1, -900 + 14); a.moveL_d_a5(1, -940 + 14); a.moveL_d_a5(1, -980 + 14);
+    a.moveL_imm_d(10, 1); a.moveL_d_a5(1, -900 + 18);
+    a.moveL_imm_d(20, 1); a.moveL_d_a5(1, -940 + 18);
+    a.moveL_imm_d(0, 1);  a.moveL_d_a5(1, -980 + 18); // search after id 0
+
+    a.moveW_imm_a5(0x0503, -860); a.lea_a5(-900, 1); a.moveL_a_a5(1, -860 + 2); a.lea_a5(-860, 0); a.trap(0xA08B); // CRMInstall #1
+    a.moveW_imm_a5(0x0503, -860); a.lea_a5(-940, 1); a.moveL_a_a5(1, -860 + 2); a.lea_a5(-860, 0); a.trap(0xA08B); // CRMInstall #2
+
+    a.moveW_imm_a5(0x0505, -860); a.lea_a5(-980, 1); a.moveL_a_a5(1, -860 + 2); a.lea_a5(-860, 0); a.trap(0xA08B); // CRMSearch -> #1
+    a.moveL_d_a5(0, -1008);
+
+    a.moveW_imm_a5(0x0504, -860); a.lea_a5(-900, 1); a.moveL_a_a5(1, -860 + 2); a.lea_a5(-860, 0); a.trap(0xA08B); // CRMRemove #1
+    a.moveW_d_a5(0, -1010);
+
+    a.moveW_imm_a5(0x0505, -860); a.lea_a5(-980, 1); a.moveL_a_a5(1, -860 + 2); a.lea_a5(-860, 0); a.trap(0xA08B); // CRMSearch -> #2
+    a.moveL_d_a5(0, -1016);
+
+    a.trap(0xA9F4);
+
+    a.align2();
+    a.label("s_mpp"); a.emitPString(".MPP"); a.align2();
+    a.label("s_atp"); a.emitPString(".ATP"); a.align2();
+    a.label("s_xpp"); a.emitPString(".XPP"); a.align2();
+    a.label("nbp_nte");
+    a.emit32(0); a.emit16(1); a.emit16(0x2A80); a.emitBytes("\x01", 1); // qLink, net=1, node=42, skt=128, enum=1
+    a.emitPString("ClassicMac"); a.emitPString("LaserWriter"); a.emitPString("*"); a.align2();
+    a.label("nbp_wild");
+    a.emitPString("="); a.emitPString("LaserWriter"); a.emitPString("*"); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1200);
+    // Embed a genuine PICT v2 resource (ID 128) with RGBFgCol (magenta) + FrameRect(0,0,40,60) + EndOfPicture!
+    std::vector<uint8_t> pictV2 = {
+        0x00, 0x26,             // picSize
+        0x00, 0x00, 0x00, 0x00, // frame top=0, left=0
+        0x00, 0x28, 0x00, 0x3C, // frame bottom=40, right=60
+        0x00, 0x11, 0x02, 0xFF, // VersionOp + Version 2
+        0x00, 0x1A, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, // RGBFgCol = magenta
+        0x00, 0x30, 0x00, 0x04, 0x00, 0x04, 0x00, 0x20, 0x00, 0x30, // FrameRect
+        0x00, 0xFF              // EndOfPicture
+    };
+    rf.addResource(fourCC("PICT"), 128, pictV2, "TestPictV2");
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("PictAtalkCTBTest", rf, err)) << err;
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    // Gestalt
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 196)), 0);
+    EXPECT_EQ(mem.read32(a5 - 200), 0x0000003Au); // 'atlk' v58
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 204)), 0);
+    EXPECT_EQ(mem.read32(a5 - 208), 0x00000110u); // 'ctbv' v1.1
+
+    // PictUtils checks
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 232)), 0);
+    EXPECT_GE(mem.read32(a5 - 360 + 2), 3u);           // uniqueColors >= 3 (R,G,B,W)
+    EXPECT_NE(mem.read32(a5 - 360 + 6), 0u);           // thePalette != 0
+    EXPECT_NE(mem.read32(a5 - 360 + 10), 0u);          // theColorTable != 0
+    EXPECT_EQ(mem.read16(a5 - 360 + 22), 16u);         // depth == 16
+    EXPECT_EQ(mem.read32(a5 - 360 + 68), 1u);          // pixMapCount == 1
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 238)), 0);
+    EXPECT_EQ(mem.read32(a5 - 480 + 40), 1u);          // PICT rectCount == 1
+    MacRect pr = mem.readRect(a5 - 480 + 24);
+    EXPECT_EQ(pr.bottom, 40); EXPECT_EQ(pr.right, 60);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 246)), 0); // NewPictInfo
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 248)), 0); // RetrievePictInfo
+    EXPECT_EQ(mem.read16(a5 - 600 + 22), 16u);                // combined maxDepth == 16
+    EXPECT_EQ(mem.read32(a5 - 600 + 40), 1u);                 // combined rectCount == 1
+    EXPECT_EQ(mem.read32(a5 - 600 + 68), 1u);                 // combined pixMapCount == 1
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 250)), 0); // DisposPictInfo
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 252)), -11000); // pictInfoIDError
+
+    // AppleTalk checks
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 750)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 752)), -12); // .MPP distinct from .IPP(-10)!
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 754)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 756)), -11); // .ATP
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 758)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 760)), -41); // .XPP
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 762)), 0);
+    EXPECT_EQ(mem.read32(a5 - 768), 0x0000012Au);               // net 1, node 42
+    EXPECT_EQ(mem.readPString(a5 - 744), "*");
+    EXPECT_EQ(mem.read16(a5 - 770), 42u);                       // GetNodeAddress node == 42
+    EXPECT_EQ(mem.read16(a5 - 772), 1u);                        // GetNodeAddress net == 1
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 774)), 0);   // PRegisterName
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 776)), -1096); // nbpDuplicate
+    EXPECT_EQ(mem.read16(a5 - 778), 1u);                        // PLookupName numGotten == 1
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 780)), 0);   // PRemoveName
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 782)), 0);   // .ATP openATPSkt
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 784)), -1096); // .ATP sendRequest non-blocking
+    EXPECT_EQ(mem.read16(a5 - 786), 578u);                      // .XPP aspMaxCmdSize
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 788)), -1066); // .XPP openSess non-blocking
+
+    // CommToolbox checks
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 990)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 992)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 994)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 996)), 0);
+    EXPECT_EQ(mem.read16(a5 - 998), 2u);
+    EXPECT_EQ(mem.read16(a5 - 1000), 2u);
+    EXPECT_EQ(mem.read16(a5 - 1002), 2u);
+    EXPECT_EQ(mem.read16(a5 - 1004), 2u);
+    EXPECT_EQ(mem.read32(a5 - 1008), a5 - 900);                 // CRMSearch found CRMRec #1 (id=10)
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 1010)), 0);  // CRMRemove #1
+    EXPECT_EQ(mem.read32(a5 - 1016), a5 - 940);                 // CRMSearch found CRMRec #2 (id=20)
+}
+
 } // namespace
 } // namespace mac

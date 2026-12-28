@@ -1048,6 +1048,19 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     webTabs_.reserve(8);
     webTabs_.push_back(WebBrowserTab{"about:home", "Home", 0});
     activeWebTab_ = 0;
+    if (webBookmarks_.empty()) seedDefaultBookmarks();
+    webBookmarksOpen_ = false;
+    webBookmarkHover_ = -1;
+    if (simpleSounds_.empty()) seedSimpleSounds();
+    simpleSoundSel_ = 1;
+    soundRecording_ = false;
+    soundRecordedNotes_.clear();
+    soundLastKeyIdx_ = -1;
+    soundKeyFlashTimer_ = 0;
+    dfaSelectedVol_ = 0;
+    dfaLog_.clear();
+    dfaStatus_ = "Ready";
+    dfaLogScroll_ = 0;
     tb_.setImmersiveMode(immersiveMode_);
     ppcTb_.setImmersiveMode(immersiveMode_);
     dragPatternEditor_ = false;
@@ -1294,6 +1307,10 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             return hi ? MacRect{80, 440, 376, 808} : MacRect{34, 72, 316, 440};
         case DeskWinKind::Launcher:
             return hi ? MacRect{160, 480, 390, 852} : MacRect{64, 70, 294, 442};
+        case DeskWinKind::SimpleSound:
+            return hi ? MacRect{86, 140, 370, 524} : MacRect{32, 64, 316, 448};
+        case DeskWinKind::DiskFirstAid:
+            return hi ? MacRect{86, 540, 394, 960} : MacRect{26, 46, 334, 466};
         case DeskWinKind::TextClipping:
             return hi ? MacRect{112, 260, 312, 560} : MacRect{70, 92, 254, 392};
         case DeskWinKind::AudioCDPlayer:
@@ -2143,6 +2160,13 @@ void MacDesktop::tick() {
     if (dtFlashSeparators_ && (frameCount_ % 30) == 0) {
         dirty_ = true;
     }
+    if (soundKeyFlashTimer_ > 0) {
+        soundKeyFlashTimer_--;
+        if (soundKeyFlashTimer_ == 0) {
+            soundLastKeyIdx_ = -1;
+            dirty_ = true;
+        }
+    }
 
     if ((frameCount_ % 60) == 0) {
         // Check Alarm Clock ringing trigger once per second
@@ -2221,6 +2245,9 @@ void MacDesktop::render() {
     renderControlStrip();
     if (openStripModuleIdx_ >= 0) {
         renderControlStripPopup();
+    }
+    if (webBookmarksOpen_) {
+        renderWebBookmarksDropdown();
     }
 
     // 5. Top Menu Bar, open dropdown, cascading submenu, and right-click context menu
@@ -2553,7 +2580,7 @@ std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
     }
 
     return {
-        {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File...", "Key Caps", "Alarm Clock", "Scrapbook", "-", "Recent Applications", "Recent Documents", "Chooser", "Extensions Manager", "-", immersiveMode_ ? "Exit Immersive Mode" : "Enter Immersive Mode", "-", "AppleCD Audio Player", "Graphing Calculator", "Jigsaw Puzzle", "Launcher"}, false},
+        {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File...", "Key Caps", "Alarm Clock", "Scrapbook", "-", "Recent Applications", "Recent Documents", "Chooser", "Extensions Manager", "-", immersiveMode_ ? "Exit Immersive Mode" : "Enter Immersive Mode", "-", "AppleCD Audio Player", "Graphing Calculator", "Jigsaw Puzzle", "Launcher", "SimpleSound", "Disk First Aid"}, false},
         {"File",    36, 36, {"New SimpleText Doc", "New Folder", "New Sticky Note", "Open Selected", "Close Window", "-", "Get Info", "Duplicate", "Make Alias", "Find...", "-", "Launch Bounce (68k)", "Launch QuickDraw (68k)", "Launch MacWeb (PPC)", "Launch Mandelbrot (PPC)"}, false},
         {"Edit",    74, 36, {"Undo", "-", "Cut", "Copy", "Paste", "Clear", "-", "Select All", "-", "Create Text Clipping"}, false},
         {"View",    112, 42, {"by Icon", "by Name", "by Size", "by Kind", "by Label", "-", "Clean Up by Name", "Clean Up Selection"}, false},
@@ -3054,6 +3081,12 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
             break;
         case DeskWinKind::Launcher:
             renderLauncher(w);
+            break;
+        case DeskWinKind::SimpleSound:
+            renderSimpleSound(w);
+            break;
+        case DeskWinKind::DiskFirstAid:
+            renderDiskFirstAid(w);
             break;
     }
 
@@ -3786,6 +3819,9 @@ void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
     drawBtn(119, 165, "MacRepo");
     drawBtn(168, 208, "JS Test");
     drawBtn(211, 247, web.jsEnabled() ? "JS:On" : "JS:Off", web.jsEnabled());
+    if (vw >= 360) drawBtn(250, 298, "Reader", web.isReaderMode());
+    if (vw >= 406) drawBtn(301, 345, "Bkmk", webBookmarksOpen_);
+    if (vw >= 436) drawBtn(348, 376, "+Bm", false);
     drawBtn(vw - 54, vw - 30, "Up");
     drawBtn(vw - 28, vw - 4,  "Dn");
 
@@ -6015,6 +6051,14 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
             openOrFocusWindow(DeskWinKind::Launcher, "Launcher", defaultRectForKind(DeskWinKind::Launcher));
             recordRecentApp({"Launcher", "desk_win", "launcher", -1, -1, static_cast<int>(DeskWinKind::Launcher)});
         }
+        else if (itemIdx == 26) {
+            openOrFocusWindow(DeskWinKind::SimpleSound, "SimpleSound", defaultRectForKind(DeskWinKind::SimpleSound));
+            recordRecentApp({"SimpleSound", "desk_win", "simplesound", -1, -1, static_cast<int>(DeskWinKind::SimpleSound)});
+        }
+        else if (itemIdx == 27) {
+            openOrFocusWindow(DeskWinKind::DiskFirstAid, "Disk First Aid", defaultRectForKind(DeskWinKind::DiskFirstAid));
+            recordRecentApp({"Disk First Aid", "desk_win", "diskfirstaid", -1, -1, static_cast<int>(DeskWinKind::DiskFirstAid)});
+        }
     } else if (menuIdx == 1) { // File Menu
         if (itemIdx == 0) {
             textDocTitle_ = "Untitled";
@@ -6853,6 +6897,18 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
         return;
     }
 
+    // 0.6 If MacWeb Bookmarks dropdown is open, handle click or dismiss it
+    if (webBookmarksOpen_) {
+        if (handleWebBookmarksClick(x, y)) {
+            render();
+            return;
+        }
+        webBookmarksOpen_ = false;
+        webBookmarkHover_ = -1;
+        render();
+        return;
+    }
+
     // 1. Check Menu Bar click
     if (y < 20) {
         int sw = qd_.screenWidth();
@@ -7128,6 +7184,12 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             case DeskWinKind::Launcher:
                 handleLauncherClick(*fw, lx, ly);
                 break;
+            case DeskWinKind::SimpleSound:
+                handleSimpleSoundClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::DiskFirstAid:
+                handleDiskFirstAidClick(*fw, lx, ly);
+                break;
         }
         render();
         return;
@@ -7224,6 +7286,31 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
 
     if (contextMenu_.open) {
         updateContextMenuHover(x, y);
+        return;
+    }
+
+    if (webBookmarksOpen_) {
+        MacRect br = webBookmarksDropdownRect();
+        int newHov = -1;
+        if (!br.empty() && br.contains(x, y)) {
+            int yy = br.top + 2;
+            if (y >= yy && y < yy + 16) {
+                newHov = 0;
+            } else {
+                yy += 16 + 9; // + item 0 + separator
+                for (size_t i = 0; i < webBookmarks_.size(); ++i) {
+                    if (y >= yy && y < yy + 16) {
+                        newHov = static_cast<int>(i) + 2;
+                        break;
+                    }
+                    yy += 16;
+                }
+            }
+        }
+        if (newHov != webBookmarkHover_) {
+            webBookmarkHover_ = newHov;
+            render();
+        }
         return;
     }
 
@@ -7843,9 +7930,21 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         return;
     }
     if (cmd && (ascii == 'd' || ascii == 'D')) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
+            addCurrentWebBookmark();
+            render();
+            return;
+        }
         duplicateSelectionInActiveFinder();
         render();
         return;
+    }
+    if (cmd && shift && (ascii == 'r' || ascii == 'R')) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
+            toggleWebReaderMode();
+            render();
+            return;
+        }
     }
     if (cmd && (ascii == 'm' || ascii == 'M')) {
         makeAliasForSelectionInActiveFinder();
@@ -8325,7 +8424,8 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         }
     } else if (tw->kind == DeskWinKind::Calculator) {
         handleCalculatorKey(static_cast<char>(ascii));
-    } else if (tw->kind == DeskWinKind::JigsawPuzzle || tw->kind == DeskWinKind::Launcher) {
+    } else if (tw->kind == DeskWinKind::JigsawPuzzle || tw->kind == DeskWinKind::Launcher ||
+               tw->kind == DeskWinKind::SimpleSound || tw->kind == DeskWinKind::DiskFirstAid) {
         if (ascii == 27) closeWindow(tw->id);
     } else if (tw->kind == DeskWinKind::AboutMac && (ascii == '\r' || ascii == '\n' || ascii == 27)) {
         closeWindow(tw->id);
@@ -9226,6 +9326,12 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool
         else if (lx >= 119 && lx <= 165) { web.navigate("https://www.macintoshrepository.org/"); webUrlInput_ = web.currentUrl(); webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size(); }
         else if (lx >= 168 && lx <= 208) { web.navigate("about:jstest"); webUrlInput_ = web.currentUrl(); webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size(); }
         else if (lx >= 211 && lx <= 247) { web.setJsEnabled(!web.jsEnabled()); web.reload(); }
+        else if (vw >= 360 && lx >= 250 && lx <= 298) { toggleWebReaderMode(); }
+        else if (vw >= 406 && lx >= 301 && lx <= 345) {
+            webBookmarksOpen_ = !webBookmarksOpen_;
+            webBookmarkHover_ = -1;
+        }
+        else if (vw >= 436 && lx >= 348 && lx <= 376) { addCurrentWebBookmark(); }
         else if (lx >= vw - 54 && lx <= vw - 30) { web.scrollBy(-64); }
         else if (lx >= vw - 28 && lx <= vw - 4)  { web.scrollBy(64); }
         return;
@@ -11377,6 +11483,8 @@ void MacDesktop::relaunchRecentEntry(const RecentEntry& entry) {
         else if (k == DeskWinKind::AudioCDPlayer) openOrFocusWindow(k, "AppleCD Audio Player", defaultRectForKind(k));
         else if (k == DeskWinKind::JigsawPuzzle) openOrFocusWindow(k, "Jigsaw Puzzle", defaultRectForKind(k));
         else if (k == DeskWinKind::Launcher) openOrFocusWindow(k, "Launcher", defaultRectForKind(k));
+        else if (k == DeskWinKind::SimpleSound) openOrFocusWindow(k, "SimpleSound", defaultRectForKind(k));
+        else if (k == DeskWinKind::DiskFirstAid) openOrFocusWindow(k, "Disk First Aid", defaultRectForKind(k));
         recordRecentApp(entry);
         return;
     }
@@ -11836,6 +11944,22 @@ void MacDesktop::setAlertSound(const std::string& soundId) {
     else if (s == "quack") alertSound_ = "quack";
     else if (s == "wild eep" || s == "wild_eep") alertSound_ = "wild_eep";
     else if (s == "droplet") alertSound_ = "droplet";
+    else if (s == "indigo") alertSound_ = "indigo";
+    else if (s == "chime") alertSound_ = "chime";
+    else {
+        for (const auto& entry : simpleSounds_) {
+            if (toLowerCopy(entry.id) == s || toLowerCopy(entry.name) == s) {
+                alertSound_ = entry.id;
+                break;
+            }
+        }
+    }
+    for (size_t i = 0; i < simpleSounds_.size(); ++i) {
+        if (simpleSounds_[i].id == alertSound_) {
+            simpleSoundSel_ = static_cast<int>(i);
+            break;
+        }
+    }
 }
 
 const char* MacDesktop::alertSoundDisplayName(const std::string& soundId) {
@@ -11843,6 +11967,9 @@ const char* MacDesktop::alertSoundDisplayName(const std::string& soundId) {
     if (soundId == "quack") return "Quack";
     if (soundId == "wild_eep") return "Wild Eep";
     if (soundId == "droplet") return "Droplet";
+    if (soundId == "indigo") return "Indigo";
+    if (soundId == "chime") return "Chime";
+    if (soundId.rfind("custom_", 0) == 0) return "Custom Sound";
     return "Sosumi";
 }
 
@@ -11864,6 +11991,22 @@ void MacDesktop::playAlertSound() {
             } else if (alertSound_ == "droplet") {
                 aud->playTone(880.0f, 0.16f, 0.22f);
                 aud->playTone(1318.5f, 0.12f, 0.18f);
+            } else if (alertSound_ == "indigo") {
+                aud->playTone(392.00f, 0.18f, 0.22f);
+                aud->playTone(493.88f, 0.18f, 0.18f);
+                aud->playTone(587.33f, 0.20f, 0.18f);
+                aud->playTone(783.99f, 0.22f, 0.16f);
+            } else if (alertSound_ == "chime") {
+                aud->playStartupChime();
+            } else if (alertSound_.rfind("custom_", 0) == 0) {
+                for (const auto& entry : simpleSounds_) {
+                    if (entry.id == alertSound_) {
+                        for (size_t k = 0; k < std::min<size_t>(entry.notesHz.size(), 6u); ++k) {
+                            aud->playTone(entry.notesHz[k], 0.14f, 0.18f);
+                        }
+                        break;
+                    }
+                }
             } else { // "sosumi"
                 aud->playTone(587.33f, 0.22f, 0.24f);
                 aud->playTone(1174.66f, 0.18f, 0.18f);
@@ -13467,7 +13610,7 @@ static std::vector<LauncherTileSpec> launcherTilesForTab(int tab) {
         out.push_back({"Find File",      "findfile",     0});
         out.push_back({"System Folder",  "sysfolder",    4});
         out.push_back({"Calculator",     "calculator",   0});
-        out.push_back({"Key Caps",       "keycaps",      2});
+        out.push_back({"Disk First Aid", "diskfirstaid", 0});
     }
     return out;
 }
@@ -13588,12 +13731,662 @@ void MacDesktop::handleLauncherClick(const DeskWindow& w, int lx, int ly) {
                 openOrFocusWindow(DeskWinKind::Calculator, "Calculator", {66, 330, 240, 456});
             } else if (act == "keycaps") {
                 openOrFocusWindow(DeskWinKind::KeyCaps, "Key Caps", defaultRectForKind(DeskWinKind::KeyCaps));
+            } else if (act == "diskfirstaid") {
+                openOrFocusWindow(DeskWinKind::DiskFirstAid, "Disk First Aid", defaultRectForKind(DeskWinKind::DiskFirstAid));
             } else if (act.rfind("ppc:", 0) == 0) {
                 launchBuiltinPPCApp(act.substr(4));
             } else if (act.rfind("68k:", 0) == 0) {
                 launchBuiltin68kApp(act.substr(4));
             }
             return;
+        }
+    }
+}
+
+// =========================================================================
+// Embedded MacWeb 7.5 Reader Mode & Bookmarks Dropdown
+// =========================================================================
+
+bool MacDesktop::toggleWebReaderMode() {
+    bool nowOn = tb_.webEngine().toggleReaderMode();
+    showToast(nowOn ? "MacWeb Reader Mode enabled." : "MacWeb Reader Mode disabled.");
+    dirty_ = true;
+    return nowOn;
+}
+
+void MacDesktop::seedDefaultBookmarks() {
+    webBookmarks_.clear();
+    webBookmarks_.reserve(8);
+    webBookmarks_.push_back({"MacWeb Home",          "about:home"});
+    webBookmarks_.push_back({"QuickJS Demo",         "about:jstest"});
+    webBookmarks_.push_back({"Macintosh Repository", "https://www.macintoshrepository.org/"});
+}
+
+void MacDesktop::addWebBookmark(const std::string& title, const std::string& url) {
+    if (url.empty()) return;
+    std::string cleanTitle = title.empty() ? deriveWebTabTitle("", url) : title;
+    for (auto& bm : webBookmarks_) {
+        if (bm.url == url) {
+            bm.title = cleanTitle;
+            dirty_ = true;
+            return;
+        }
+    }
+    webBookmarks_.push_back({cleanTitle, url});
+    dirty_ = true;
+}
+
+bool MacDesktop::addCurrentWebBookmark() {
+    const auto& web = tb_.webEngine();
+    std::string url = web.currentUrl().empty() ? webUrlInput_ : web.currentUrl();
+    if (url.empty()) return false;
+    std::string rawTitle = web.pageTitle();
+    if (rawTitle.rfind("Reader: ", 0) == 0 && rawTitle.size() > 8) {
+        rawTitle = rawTitle.substr(8);
+    }
+    std::string title = deriveWebTabTitle(rawTitle, url);
+    addWebBookmark(title, url);
+    showToast("Bookmarked: " + title);
+    return true;
+}
+
+void MacDesktop::setWebBookmarks(const std::vector<std::pair<std::string, std::string>>& items) {
+    webBookmarks_.clear();
+    webBookmarks_.reserve(items.size());
+    for (const auto& kv : items) {
+        if (!kv.second.empty()) {
+            webBookmarks_.push_back({kv.first.empty() ? kv.second : kv.first, kv.second});
+        }
+    }
+    dirty_ = true;
+}
+
+std::vector<std::pair<std::string, std::string>> MacDesktop::exportWebBookmarks() const {
+    std::vector<std::pair<std::string, std::string>> out;
+    out.reserve(webBookmarks_.size());
+    for (const auto& bm : webBookmarks_) {
+        out.emplace_back(bm.title, bm.url);
+    }
+    return out;
+}
+
+MacRect MacDesktop::webBookmarksDropdownRect() const {
+    if (!webBookmarksOpen_) return {0, 0, 0, 0};
+    const DeskWindow* wb = nullptr;
+    for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+        if (windows_[static_cast<size_t>(i)].kind == DeskWinKind::WebBrowser &&
+            windows_[static_cast<size_t>(i)].visible && !windows_[static_cast<size_t>(i)].shaded) {
+            wb = &windows_[static_cast<size_t>(i)];
+            break;
+        }
+    }
+    if (!wb) return {0, 0, 0, 0};
+    int popW = 196;
+    for (const auto& bm : webBookmarks_) {
+        popW = std::max(popW, std::min(300, BitmapFonts::stringWidth(FONT_CHICAGO, bm.title) + 28));
+    }
+    int totalH = 4 + 16 + 9 + static_cast<int>(webBookmarks_.size()) * 16;
+    int left = std::clamp<int>(wb->rect.left + 301, 4, std::max(4, qd_.screenWidth() - popW - 4));
+    int top = wb->rect.top + 20;
+    return {static_cast<int16_t>(top), static_cast<int16_t>(left),
+            static_cast<int16_t>(std::min(qd_.screenHeight() - 4, top + totalH)),
+            static_cast<int16_t>(left + popW)};
+}
+
+void MacDesktop::renderWebBookmarksDropdown() {
+    MacRect r = webBookmarksDropdownRect();
+    if (r.empty()) return;
+
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+
+    qd_.fillRect({static_cast<int16_t>(r.top + 2), r.right, static_cast<int16_t>(r.bottom + 2), static_cast<int16_t>(r.right + 2)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect({r.bottom, static_cast<int16_t>(r.left + 2), static_cast<int16_t>(r.bottom + 2), static_cast<int16_t>(r.right + 2)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect(r, QuickDraw::PAT_WHITE);
+    qd_.frameRect(r);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    int y = r.top + 2;
+    auto drawRow = [&](int idx, const std::string& lbl) {
+        MacRect ir = {static_cast<int16_t>(y), static_cast<int16_t>(r.left + 1),
+                      static_cast<int16_t>(y + 16), static_cast<int16_t>(r.right - 1)};
+        bool hov = (webBookmarkHover_ == idx);
+        if (hov) {
+            if (qd_.colorMode()) qd_.fillRectRGB(ir, {51, 102, 204});
+            else qd_.fillRect(ir, QuickDraw::PAT_BLACK);
+            qd_.state().txMode = srcBic;
+        } else {
+            qd_.state().txMode = srcOr;
+        }
+        std::string shown = lbl;
+        int maxW = (r.right - r.left) - 18;
+        while (shown.size() > 3 && BitmapFonts::stringWidth(FONT_CHICAGO, shown) > maxW) {
+            shown.pop_back();
+        }
+        qd_.drawStringAt(static_cast<int16_t>(r.left + 10), static_cast<int16_t>(y + 12), shown);
+        qd_.state().txMode = srcOr;
+        y += 16;
+    };
+
+    drawRow(0, "+ Add Bookmark (Cmd+D)");
+    qd_.fillRect({static_cast<int16_t>(y + 4), static_cast<int16_t>(r.left + 1),
+                  static_cast<int16_t>(y + 5), static_cast<int16_t>(r.right - 1)}, QuickDraw::PAT_GRAY);
+    y += 9;
+    for (size_t i = 0; i < webBookmarks_.size(); ++i) {
+        if (y + 16 > r.bottom) break;
+        drawRow(static_cast<int>(i) + 2, webBookmarks_[i].title);
+    }
+}
+
+bool MacDesktop::handleWebBookmarksClick(int x, int y) {
+    MacRect r = webBookmarksDropdownRect();
+    if (r.empty() || !r.contains(x, y)) return false;
+
+    int yy = r.top + 2;
+    if (y >= yy && y < yy + 16) {
+        webBookmarksOpen_ = false;
+        webBookmarkHover_ = -1;
+        addCurrentWebBookmark();
+        return true;
+    }
+    yy += 16 + 9;
+    for (size_t i = 0; i < webBookmarks_.size(); ++i) {
+        if (y >= yy && y < yy + 16) {
+            std::string url = webBookmarks_[i].url;
+            webBookmarksOpen_ = false;
+            webBookmarkHover_ = -1;
+            tb_.webEngine().navigate(url);
+            webUrlInput_ = url;
+            webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
+            syncActiveWebTabFromEngine();
+            showToast("Opened bookmark: " + webBookmarks_[i].title);
+            return true;
+        }
+        yy += 16;
+    }
+    webBookmarksOpen_ = false;
+    webBookmarkHover_ = -1;
+    return true;
+}
+
+// =========================================================================
+// Mac OS 7.5.5 SimpleSound Alert Selector & 8-Key Synth Recorder
+// =========================================================================
+
+void MacDesktop::seedSimpleSounds() {
+    simpleSounds_.clear();
+    simpleSounds_.reserve(10);
+    auto add = [&](const char* id, const char* name, std::initializer_list<float> notes) {
+        AlertSoundEntry e;
+        e.id = id;
+        e.name = name;
+        e.notesHz.assign(notes.begin(), notes.end());
+        e.custom = false;
+        simpleSounds_.push_back(std::move(e));
+    };
+    add("simple_beep", "Simple Beep", {750.0f});
+    add("sosumi",      "Sosumi",      {587.33f, 1174.66f, 1760.0f});
+    add("wild_eep",    "Wild Eep",    {620.0f, 1240.0f, 1660.0f});
+    add("indigo",      "Indigo",      {392.00f, 493.88f, 587.33f, 783.99f});
+    add("quack",       "Quack",       {330.0f, 495.0f, 660.0f});
+    add("droplet",     "Droplet",     {880.0f, 1318.5f});
+    add("chime",       "Chime",       {349.23f, 440.0f, 523.25f, 659.25f});
+}
+
+bool MacDesktop::addRecordedSoundToAlerts(const std::string& customName) {
+    if (soundRecordedNotes_.empty()) {
+        showToast("Record notes on the 8-key pad before adding to Alerts.");
+        return false;
+    }
+    AlertSoundEntry e;
+    e.id = "custom_" + std::to_string(customSoundSeq_);
+    e.name = customName.empty() ? ("Custom Sound " + std::to_string(customSoundSeq_)) : customName;
+    customSoundSeq_++;
+    e.notesHz = soundRecordedNotes_;
+    e.custom = true;
+    simpleSounds_.push_back(std::move(e));
+    simpleSoundSel_ = static_cast<int>(simpleSounds_.size()) - 1;
+    alertSound_ = simpleSounds_.back().id;
+    soundRecording_ = false;
+    playAlertSound();
+    showToast("Added '" + simpleSounds_.back().name + "' to Alert Sounds.");
+    dirty_ = true;
+    return true;
+}
+
+void MacDesktop::renderSimpleSound(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {226, 228, 240});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(12, 18, "Alert Sounds:");
+    qd_.drawStringAt(182, 18, "Waveform Preview:");
+
+    // Left Alert Sounds list (x=12..172, y=24..148)
+    MacRect listR = {24, 12, 148, 172};
+    qd_.fillRect(listR, QuickDraw::PAT_WHITE);
+    qd_.frameRect(listR);
+    int maxShow = 7;
+    int startIdx = std::max(0, simpleSoundSel_ - maxShow + 1);
+    qd_.state().txFont = FONT_GENEVA;
+    for (int row = 0; row < maxShow; ++row) {
+        int idx = startIdx + row;
+        if (idx >= static_cast<int>(simpleSounds_.size())) break;
+        const auto& s = simpleSounds_[static_cast<size_t>(idx)];
+        int ry = 26 + row * 17;
+        bool sel = (idx == simpleSoundSel_);
+        MacRect rr = {static_cast<int16_t>(ry), 13, static_cast<int16_t>(ry + 17), 171};
+        if (sel) {
+            if (qd_.colorMode()) qd_.fillRectRGB(rr, {51, 102, 204});
+            else qd_.fillRect(rr, QuickDraw::PAT_BLACK);
+            qd_.state().txMode = srcBic;
+        }
+        if (s.id == alertSound_) {
+            qd_.drawStringAt(16, static_cast<int16_t>(ry + 12), std::string(1, static_cast<char>(CHAR_CHECK_MARK)));
+        }
+        qd_.drawStringAt(28, static_cast<int16_t>(ry + 12), s.name);
+        qd_.state().txMode = srcOr;
+    }
+
+    // Top-right Live Waveform Oscilloscope (x=182..372, y=24..114)
+    MacRect scope = {24, 182, 114, 372};
+    if (qd_.colorMode()) qd_.fillRectRGB(scope, {22, 46, 38});
+    else qd_.fillRect(scope, QuickDraw::PAT_BLACK);
+    qd_.frameRect(scope);
+
+    // Center zero line
+    int midY = (scope.top + scope.bottom) / 2;
+    if (qd_.colorMode()) qd_.setForeColor({46, 86, 70});
+    qd_.moveTo(static_cast<int16_t>(scope.left + 2), static_cast<int16_t>(midY));
+    qd_.lineTo(static_cast<int16_t>(scope.right - 2), static_cast<int16_t>(midY));
+
+    // Synthesized waveform plot from active sound's harmonic frequencies
+    std::vector<float> freqs = {587.33f};
+    if (soundRecording_ && !soundRecordedNotes_.empty()) {
+        freqs = soundRecordedNotes_;
+    } else if (simpleSoundSel_ >= 0 && simpleSoundSel_ < static_cast<int>(simpleSounds_.size())) {
+        freqs = simpleSounds_[static_cast<size_t>(simpleSoundSel_)].notesHz;
+    }
+    if (qd_.colorMode()) qd_.setForeColor({132, 244, 172});
+    int sw = scope.width() - 8;
+    int prevX = scope.left + 4;
+    int prevY = midY;
+    for (int px = 0; px < sw; ++px) {
+        float t = static_cast<float>(px) / static_cast<float>(std::max(1, sw));
+        float env = std::sin(t * 3.1415926f) * (1.0f - 0.35f * t);
+        float sample = 0.0f;
+        for (size_t k = 0; k < std::min<size_t>(freqs.size(), 4u); ++k) {
+            float cyc = (freqs[k] / 140.0f) * 6.283185f;
+            sample += std::sin(t * cyc + static_cast<float>(k) * 0.7f);
+        }
+        sample /= static_cast<float>(std::max<size_t>(1u, std::min<size_t>(freqs.size(), 4u)));
+        int gx = scope.left + 4 + px;
+        int gy = std::clamp(midY - static_cast<int>(sample * env * 34.0f),
+                            static_cast<int>(scope.top + 4), static_cast<int>(scope.bottom - 4));
+        if (px > 0) {
+            if (qd_.colorMode()) {
+                qd_.moveTo(static_cast<int16_t>(prevX), static_cast<int16_t>(prevY));
+                qd_.lineTo(static_cast<int16_t>(gx), static_cast<int16_t>(gy));
+            } else {
+                qd_.plotPixelLocal(gx, gy, QuickDraw::PAT_WHITE, patCopy);
+            }
+        }
+        prevX = gx;
+        prevY = gy;
+    }
+    qd_.setForeColor({0, 0, 0});
+
+    // Right action buttons (y=122..144)
+    auto drawBtn = [&](int x0, int y0, int x1, int y1, const char* lbl, bool lit, bool redLit = false) {
+        MacRect br = {static_cast<int16_t>(y0), static_cast<int16_t>(x0),
+                      static_cast<int16_t>(y1), static_cast<int16_t>(x1)};
+        if (qd_.colorMode()) {
+            qd_.fillRectRGB(br, redLit ? RGBColor{242, 136, 136}
+                                       : (lit ? RGBColor{174, 208, 248} : RGBColor{244, 246, 252}));
+        } else {
+            qd_.fillRect(br, (lit || redLit) ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+        }
+        qd_.frameRoundRect(br, 6, 6);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txMode = (!qd_.colorMode() && (lit || redLit)) ? srcBic : srcOr;
+        qd_.drawCenteredString(br, lbl);
+        qd_.state().txMode = srcOr;
+    };
+    drawBtn(182, 122, 236, 144, "Play", false);
+    drawBtn(242, 122, 314, 144, "Set Alert", false);
+    drawBtn(320, 122, 372, 144, "Remove", false);
+
+    // Bottom Mini 8-Key Synth Recorder (C4..C5)
+    qd_.moveTo(10, 154); qd_.lineTo(static_cast<int16_t>(width - 10), 154);
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(12, 170, "8-Key Synth Pad (C4..C5):");
+    qd_.state().txFont = FONT_GENEVA;
+    char recBuf[48];
+    std::snprintf(recBuf, sizeof(recBuf), soundRecording_ ? "REC: %u notes" : "Buffer: %u notes",
+                  static_cast<unsigned>(soundRecordedNotes_.size()));
+    if (soundRecording_ && qd_.colorMode()) qd_.setForeColor({188, 32, 32});
+    qd_.drawStringAt(262, 169, recBuf);
+    qd_.setForeColor({0, 0, 0});
+
+    static const char* kKeyNames[8] = {"C4", "D4", "E4", "F4", "G4", "A4", "B4", "C5"};
+    for (int k = 0; k < 8; ++k) {
+        int kx = 12 + k * 45;
+        MacRect kr = {178, static_cast<int16_t>(kx), 232, static_cast<int16_t>(kx + 42)};
+        bool flash = (soundLastKeyIdx_ == k);
+        if (qd_.colorMode()) qd_.fillRectRGB(kr, flash ? RGBColor{166, 206, 250} : RGBColor{252, 252, 255});
+        else qd_.fillRect(kr, flash ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+        qd_.frameRect(kr);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txMode = (!qd_.colorMode() && flash) ? srcBic : srcOr;
+        qd_.drawCenteredString({212, static_cast<int16_t>(kx), 230, static_cast<int16_t>(kx + 42)}, kKeyNames[k]);
+        qd_.state().txMode = srcOr;
+    }
+
+    // Recorder transport buttons (y=242..266)
+    drawBtn(12,  242, 84,  266, soundRecording_ ? "Rec..." : "Record", false, soundRecording_);
+    drawBtn(90,  242, 146, 266, "Stop", false);
+    drawBtn(152, 242, 230, 266, "Play Rec", false);
+    drawBtn(236, 242, 372, 266, "Add to Alerts", !soundRecordedNotes_.empty());
+}
+
+void MacDesktop::handleSimpleSoundClick(const DeskWindow& w, int lx, int ly) {
+    (void)w;
+    // Left Alert Sounds list (x=12..172, y=26..145)
+    if (lx >= 12 && lx <= 172 && ly >= 26 && ly <= 145) {
+        int maxShow = 7;
+        int startIdx = std::max(0, simpleSoundSel_ - maxShow + 1);
+        int row = (ly - 26) / 17;
+        int idx = startIdx + row;
+        if (idx >= 0 && idx < static_cast<int>(simpleSounds_.size())) {
+            simpleSoundSel_ = idx;
+            setAlertSound(simpleSounds_[static_cast<size_t>(idx)].id);
+            playAlertSound();
+        }
+        return;
+    }
+    // Right action buttons (y=122..144)
+    if (ly >= 122 && ly <= 144) {
+        if (lx >= 182 && lx <= 236) {
+            if (simpleSoundSel_ >= 0 && simpleSoundSel_ < static_cast<int>(simpleSounds_.size())) {
+                std::string prev = alertSound_;
+                alertSound_ = simpleSounds_[static_cast<size_t>(simpleSoundSel_)].id;
+                playAlertSound();
+                alertSound_ = prev;
+            }
+        } else if (lx >= 242 && lx <= 314) {
+            if (simpleSoundSel_ >= 0 && simpleSoundSel_ < static_cast<int>(simpleSounds_.size())) {
+                setAlertSound(simpleSounds_[static_cast<size_t>(simpleSoundSel_)].id);
+                playAlertSound();
+                showToast("Alert sound set to " + simpleSounds_[static_cast<size_t>(simpleSoundSel_)].name + ".");
+            }
+        } else if (lx >= 320 && lx <= 372) {
+            if (simpleSoundSel_ >= 0 && simpleSoundSel_ < static_cast<int>(simpleSounds_.size()) &&
+                simpleSounds_[static_cast<size_t>(simpleSoundSel_)].custom) {
+                std::string rmName = simpleSounds_[static_cast<size_t>(simpleSoundSel_)].name;
+                simpleSounds_.erase(simpleSounds_.begin() + simpleSoundSel_);
+                simpleSoundSel_ = std::max(0, simpleSoundSel_ - 1);
+                if (simpleSoundSel_ < static_cast<int>(simpleSounds_.size())) {
+                    alertSound_ = simpleSounds_[static_cast<size_t>(simpleSoundSel_)].id;
+                }
+                showToast("Removed custom sound '" + rmName + "'.");
+            } else {
+                showToast("Built-in System 7.5.5 sounds cannot be removed.");
+            }
+        }
+        return;
+    }
+    // 8-Key Synth Pad (y=178..232, x=12 + k*45)
+    if (ly >= 178 && ly <= 232) {
+        static const float kKeyFreqs[8] = {261.63f, 293.66f, 329.63f, 349.23f, 392.00f, 440.00f, 493.88f, 523.25f};
+        for (int k = 0; k < 8; ++k) {
+            int kx = 12 + k * 45;
+            if (lx >= kx && lx <= kx + 42) {
+                soundLastKeyIdx_ = k;
+                soundKeyFlashTimer_ = 12;
+                if (auto* aud = tb_.audio()) aud->playTone(kKeyFreqs[k], 0.16f, 0.22f);
+                if (soundRecording_ && soundRecordedNotes_.size() < 16) {
+                    soundRecordedNotes_.push_back(kKeyFreqs[k]);
+                }
+                return;
+            }
+        }
+        return;
+    }
+    // Recorder transport (y=242..266)
+    if (ly >= 242 && ly <= 266) {
+        if (lx >= 12 && lx <= 84) {
+            soundRecording_ = true;
+            soundRecordedNotes_.clear();
+            showToast("Recording... Tap C4..C5 synth keys!");
+        } else if (lx >= 90 && lx <= 146) {
+            soundRecording_ = false;
+            showToast("Recording stopped (" + std::to_string(soundRecordedNotes_.size()) + " notes).");
+        } else if (lx >= 152 && lx <= 230) {
+            if (auto* aud = tb_.audio()) {
+                for (size_t i = 0; i < std::min<size_t>(soundRecordedNotes_.size(), 8u); ++i) {
+                    aud->playTone(soundRecordedNotes_[i], 0.14f, 0.20f);
+                }
+            }
+            if (onBeep && !soundRecordedNotes_.empty()) onBeep();
+        } else if (lx >= 236 && lx <= 372) {
+            addRecordedSoundToAlerts();
+        }
+    }
+}
+
+// =========================================================================
+// Mac OS 7.5.5 Disk First Aid HFS Volume Verifier & Repair Utility
+// =========================================================================
+
+void MacDesktop::runDiskFirstAid(bool repair) {
+    dfaLog_.clear();
+    dfaLogScroll_ = 0;
+
+    int totalVols = 1 + static_cast<int>(mountedVolumes_.size());
+    dfaSelectedVol_ = std::clamp(dfaSelectedVol_, 0, std::max(0, totalVols - 1));
+
+    if (dfaSelectedVol_ == 0) {
+        // Real recursive MacVFS catalog inspection on Macintosh HD!
+        int vfsDirs = 0;
+        int vfsFiles = 0;
+        int vfsForks = 0;
+        uint64_t totalBytes = 0;
+
+        std::vector<int32_t> stack;
+        stack.push_back(MacVFS::ROOT_DIR_ID);
+        std::unordered_set<int32_t> visited;
+        while (!stack.empty()) {
+            int32_t dirId = stack.back();
+            stack.pop_back();
+            if (!visited.insert(dirId).second) continue;
+            auto children = tb_.vfs().listChildren(dirId);
+            for (const auto* node : children) {
+                if (!node) continue;
+                if (node->isDir) {
+                    vfsDirs++;
+                    stack.push_back(node->id);
+                } else {
+                    vfsFiles++;
+                    if (!node->dataFork.empty()) { vfsForks++; totalBytes += node->dataFork.size(); }
+                    size_t rSz = !node->resFork.empty() ? node->resFork.size() : node->resForkSizeHint;
+                    if (rSz > 0) { vfsForks++; totalBytes += rSz; }
+                }
+            }
+        }
+        for (const auto& item : hdItems_) {
+            if (item.isFolder) vfsDirs++;
+            else { vfsFiles++; vfsForks++; totalBytes += item.sizeBytes; }
+        }
+        uint64_t totalKB = std::max<uint64_t>(1, (totalBytes + 1023u) / 1024u);
+
+        dfaLog_.push_back(repair ? "Checking & Repairing \"Macintosh HD\"..." : "Verifying volume \"Macintosh HD\"...");
+        dfaLog_.push_back("Checking Extents B-Tree... OK");
+        dfaLog_.push_back("Checking Catalog B-Tree... OK");
+        dfaLog_.push_back("Checking Catalog Hierarchy... (" + std::to_string(vfsDirs) + " folders, " +
+                          std::to_string(vfsFiles) + " files, " + std::to_string(vfsForks) + " forks)");
+        dfaLog_.push_back("Checking Volume Bit Map... (" + formatWithCommas(totalKB) + " KB allocated)");
+        dfaLog_.push_back("Checking Volume Info & Desktop Database... OK");
+        if (repair) {
+            repositionDesktopIconsForScreen();
+            dfaLog_.push_back("Rebuilt Desktop catalog indices & verified Master Directory Block.");
+            dfaStatus_ = "Repaired OK";
+            showToast("Disk First Aid: Macintosh HD repaired cleanly.");
+        } else {
+            dfaStatus_ = "Verified OK";
+            showToast("Disk First Aid: Macintosh HD appears to be OK.");
+        }
+        dfaLog_.push_back("The volume \"Macintosh HD\" appears to be OK.");
+    } else {
+        int volIdx = dfaSelectedVol_ - 1;
+        auto& mv = mountedVolumes_[static_cast<size_t>(volIdx)];
+        if (repair && mv.isHostBacked) {
+            std::string err;
+            HostVolume::refresh(mv, err);
+        }
+        int dirs = 0, files = 0, forks = 0;
+        uint64_t bytes = 0;
+        for (const auto& f : mv.files) {
+            if (f.isFolder) {
+                dirs++;
+            } else {
+                files++;
+                if (!f.dataFork.empty()) { forks++; bytes += f.dataFork.size(); }
+                if (!f.resourceFork.empty()) { forks++; bytes += f.resourceFork.size(); }
+            }
+        }
+        uint64_t kb = std::max<uint64_t>(1, (bytes + 1023u) / 1024u);
+
+        dfaLog_.push_back((repair ? "Checking & Repairing \"" : "Verifying volume \"") + mv.name + "\"...");
+        dfaLog_.push_back("Volume Format: " + mv.format + (mv.isHostBacked ? " (Host Shared Folder)" : " (HFS/MFS Image)"));
+        dfaLog_.push_back("Checking Extents B-Tree... OK");
+        dfaLog_.push_back("Checking Catalog B-Tree... OK");
+        dfaLog_.push_back("Checking Catalog Hierarchy... (" + std::to_string(dirs) + " folders, " +
+                          std::to_string(files) + " files, " + std::to_string(forks) + " forks)");
+        dfaLog_.push_back("Checking Allocation Blocks... (" + formatWithCommas(kb) + " KB verified)");
+        if (repair) {
+            dfaLog_.push_back("Verified fork integrity & refreshed volume directory cache.");
+            dfaStatus_ = "Repaired OK";
+            showToast("Disk First Aid: " + mv.name + " repaired cleanly.");
+        } else {
+            dfaStatus_ = "Verified OK";
+            showToast("Disk First Aid: " + mv.name + " appears to be OK.");
+        }
+        dfaLog_.push_back("The volume \"" + mv.name + "\" appears to be OK.");
+    }
+    dirty_ = true;
+}
+
+void MacDesktop::renderDiskFirstAid(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {226, 228, 240});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(12, 16, "Click a volume to verify or repair its HFS catalog & forks:");
+
+    // Volume icon selection strip (x=12..width-12, y=24..88)
+    MacRect volBay = {24, 12, 88, static_cast<int16_t>(width - 12)};
+    qd_.fillRect(volBay, QuickDraw::PAT_WHITE);
+    qd_.frameRect(volBay);
+
+    int totalVols = 1 + static_cast<int>(mountedVolumes_.size());
+    dfaSelectedVol_ = std::clamp(dfaSelectedVol_, 0, std::max(0, totalVols - 1));
+    for (int i = 0; i < totalVols && i < 4; ++i) {
+        int vx = 20 + i * 96;
+        bool sel = (i == dfaSelectedVol_);
+        std::string vname = (i == 0) ? "Macintosh HD" : mountedVolumes_[static_cast<size_t>(i - 1)].name;
+        if (vname.size() > 14) vname = vname.substr(0, 13) + ".";
+
+        MacRect card = {28, static_cast<int16_t>(vx), 84, static_cast<int16_t>(vx + 88)};
+        if (sel) {
+            if (qd_.colorMode()) qd_.fillRectRGB(card, {212, 226, 250});
+            else qd_.fillRect(card, QuickDraw::PAT_LTGRAY);
+            qd_.frameRect(card);
+        }
+        const char* const* art = (i == 0) ? colorArtHardDisk() : colorArtFloppy();
+        const Icon32& bmp = (i == 0) ? iconHardDisk() : iconFloppy();
+        if (qd_.colorMode()) qd_.drawColorIcon32(art, vx + 28, 32, sel);
+        else qd_.drawIcon32(bmp.img, bmp.mask, vx + 28, 32, sel);
+
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawCenteredString({66, static_cast<int16_t>(vx + 2), 82, static_cast<int16_t>(vx + 86)}, vname);
+    }
+
+    // Action buttons (y=96..118)
+    qd_.drawButton({96, 12, 118, 106}, "Verify", true);
+    qd_.drawButton({96, 114, 118, 208}, "Repair", false);
+    qd_.drawButton({96, 216, 118, 298}, "Clear Log", false);
+
+    MacRect pill = {97, 306, 117, static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) {
+        bool ok = (dfaStatus_.find("OK") != std::string::npos);
+        qd_.fillRectRGB(pill, ok ? RGBColor{198, 240, 208} : RGBColor{240, 242, 248});
+    } else {
+        qd_.fillRect(pill, QuickDraw::PAT_WHITE);
+    }
+    qd_.frameRect(pill);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawCenteredString(pill, dfaStatus_);
+
+    // Scrolling HFS diagnostic log pane (x=12..width-12, y=126..height-12)
+    MacRect logR = {126, 12, static_cast<int16_t>(height - 12), static_cast<int16_t>(width - 12)};
+    qd_.fillRect(logR, QuickDraw::PAT_WHITE);
+    qd_.frameRect(logR);
+
+    qd_.state().txFont = FONT_MONACO;
+    if (dfaLog_.empty()) {
+        qd_.drawStringAt(20, 144, "Disk First Aid 7.5.5 ready.");
+        qd_.drawStringAt(20, 160, "Click Verify or Repair to inspect volume catalog.");
+    } else {
+        int lineH = 15;
+        int maxLines = std::max(1, (logR.height() - 12) / lineH);
+        int start = std::max(0, static_cast<int>(dfaLog_.size()) - maxLines);
+        for (int i = 0; i < maxLines && (start + i) < static_cast<int>(dfaLog_.size()); ++i) {
+            std::string ln = dfaLog_[static_cast<size_t>(start + i)];
+            int maxPx = logR.width() - 14;
+            while (ln.size() > 4 && BitmapFonts::stringWidth(FONT_MONACO, ln) > maxPx) {
+                ln.pop_back();
+            }
+            if (ln.find("appears to be OK") != std::string::npos && qd_.colorMode()) {
+                qd_.setForeColor({24, 116, 52});
+            }
+            qd_.drawStringAt(18, static_cast<int16_t>(142 + i * lineH), ln);
+            qd_.setForeColor({0, 0, 0});
+        }
+    }
+}
+
+void MacDesktop::handleDiskFirstAidClick(const DeskWindow& w, int lx, int ly) {
+    (void)w;
+    // Volume icon selection strip (y=24..88)
+    if (ly >= 24 && ly <= 88) {
+        int totalVols = 1 + static_cast<int>(mountedVolumes_.size());
+        for (int i = 0; i < totalVols && i < 4; ++i) {
+            int vx = 20 + i * 96;
+            if (lx >= vx && lx <= vx + 88) {
+                dfaSelectedVol_ = i;
+                return;
+            }
+        }
+        return;
+    }
+    // Action buttons (y=96..118)
+    if (ly >= 96 && ly <= 118) {
+        if (lx >= 12 && lx <= 106) {
+            runDiskFirstAid(false);
+        } else if (lx >= 114 && lx <= 208) {
+            runDiskFirstAid(true);
+        } else if (lx >= 216 && lx <= 298) {
+            dfaLog_.clear();
+            dfaStatus_ = "Ready";
         }
     }
 }

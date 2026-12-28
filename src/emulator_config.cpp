@@ -144,6 +144,19 @@ bool EmulatorConfig::parseString(const std::string& content) {
             else if (key == "show_day_of_week") show_day_of_week = parseBool(val, show_day_of_week);
             else if (key == "flash_separators") flash_separators = parseBool(val, flash_separators);
         }
+        if (section == "bookmarks") {
+            size_t pipe = val.find('|');
+            if (pipe != std::string::npos) {
+                std::string bTitle = trimWS(val.substr(0, pipe));
+                std::string bUrl = trimWS(val.substr(pipe + 1));
+                if (!bUrl.empty()) {
+                    if (bTitle.empty()) bTitle = bUrl;
+                    bookmarks.emplace_back(bTitle, bUrl);
+                }
+            } else if (!val.empty()) {
+                bookmarks.emplace_back(key, val);
+            }
+        }
     }
     return true;
 }
@@ -215,7 +228,11 @@ std::string EmulatorConfig::serialize() const {
         << "clock_24h = " << (clock_24h ? "true" : "false") << "\n"
         << "show_seconds = " << (show_seconds ? "true" : "false") << "\n"
         << "show_day_of_week = " << (show_day_of_week ? "true" : "false") << "\n"
-        << "flash_separators = " << (flash_separators ? "true" : "false") << "\n";
+        << "flash_separators = " << (flash_separators ? "true" : "false") << "\n\n"
+        << "[bookmarks]\n";
+    for (size_t i = 0; i < bookmarks.size(); ++i) {
+        oss << "bookmark_" << i << " = " << bookmarks[i].first << "|" << bookmarks[i].second << "\n";
+    }
     return oss.str();
 }
 
