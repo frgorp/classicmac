@@ -903,5 +903,53 @@ TEST_F(EmulatorFixture, HostClipboardCopyPasteAcrossDesktopBrowserAnd68kScrap) {
     EXPECT_EQ(macOut, "Host\rPaste");
 }
 
+TEST_F(EmulatorFixture, WebEngineSelectDropdownAndOnChangeWork) {
+    auto& web = tb.webEngine();
+    qd.setColorMode(true);
+    // Real Macintosh Repository style <select onchange="window.location = ... + this.value;">
+    const std::string html =
+        "<html><body>"
+        "<select id=\"arch\" name=\"a\" onchange=\"window.location = 'about:filter?a=' + this.value;\">"
+        "<option value=\"\" selected=\"selected\">Any architecture</option>"
+        "<option value=\"2\">Motorola 68K</option>"
+        "<option value=\"6\">IBM PowerPC</option>"
+        "</select>"
+        "<button onclick=\"window.location = 'about:register'\">Register</button>"
+        "</body></html>";
+
+    web.loadHtml("http://www.macintoshrepository.org/games/", html, false);
+    MacRect vp = {0, 0, 240, 460};
+    qd.clearScreen(false);
+    web.render(vp, false);
+    EXPECT_FALSE(web.hasFocusedInput());
+
+    // 1. Click the <select> box to open the popup menu
+    ASSERT_TRUE(web.handleClick(60, 22, vp, false));
+    EXPECT_TRUE(web.hasFocusedInput());
+    web.render(vp, false); // Renders the open popup menu right below the <select>
+
+    // 2. Click the 2nd option ("Motorola 68K", value="2") in the open popup menu
+    // Select box is y~14..36, menu starts at y~37, row 0 = y~39..55, row 1 = y~55..71
+    ASSERT_TRUE(web.handleClick(60, 62, vp, false));
+    EXPECT_FALSE(web.hasFocusedInput());
+    EXPECT_EQ(web.currentUrl(), "about:filter?a=2");
+
+    // 3. Reload and test keyboard selection (Down -> Down -> Enter -> value="6")
+    web.loadHtml("http://www.macintoshrepository.org/games/", html, false);
+    web.render(vp, false);
+    ASSERT_TRUE(web.handleClick(60, 22, vp, false));
+    web.render(vp, false);
+    EXPECT_TRUE(web.handleKeyDown(31)); // Down -> Motorola 68K
+    EXPECT_TRUE(web.handleKeyDown(31)); // Down -> IBM PowerPC
+    EXPECT_TRUE(web.handleKeyDown('\r')); // Confirm -> fires onchange
+    EXPECT_EQ(web.currentUrl(), "about:filter?a=6");
+
+    // 4. Reload and test standalone <button onclick="window.location = 'about:register'">
+    web.loadHtml("http://www.macintoshrepository.org/games/", html, false);
+    web.render(vp, false);
+    ASSERT_TRUE(web.handleClick(180, 22, vp, false));
+    EXPECT_EQ(web.currentUrl(), "about:register");
+}
+
 } // namespace
 } // namespace mac

@@ -173,12 +173,33 @@ void Draw1Control(QuickDraw& qd, const ControlRef& ctrl) {
         if (qd.colorMode()) qd.fillRectRGB(r, {240, 242, 248});
         else qd.fillRect(r, QuickDraw::PAT_WHITE);
         qd.frameRect(r);
+        // Clip popup label text cleanly to leave room for the right-side disclosure triangle
+        MacRect innerGlobal = {
+            static_cast<int16_t>(saved.origin.v + r.top + 1),
+            static_cast<int16_t>(saved.origin.h + r.left + 4),
+            static_cast<int16_t>(saved.origin.v + r.bottom - 1),
+            static_cast<int16_t>(saved.origin.h + std::max<int>(r.left + 8, r.right - 15))
+        };
+        MacRect textClip = {
+            std::max(saved.clipRect.top, innerGlobal.top),
+            std::max(saved.clipRect.left, innerGlobal.left),
+            std::min(saved.clipRect.bottom, innerGlobal.bottom),
+            std::min(saved.clipRect.right, innerGlobal.right)
+        };
+        qd.setClipRect(textClip);
         qd.state().txFont = FONT_GENEVA;
         qd.state().txFace = STYLE_PLAIN;
         qd.state().txMode = srcOr;
         int textY = r.top + std::max(11, (r.height() + BitmapFonts::fontAscent(FONT_GENEVA)) / 2 - 1);
         qd.drawStringAt(static_cast<int16_t>(r.left + 5), static_cast<int16_t>(textY), ctrl->title);
-        // Down arrow glyph on right side
+        qd.setClipRect(saved.clipRect);
+        // Separator + down arrow glyph on right side
+        if (r.width() >= 24) {
+            if (qd.colorMode()) qd.setForeColor({170, 176, 198});
+            qd.moveTo(static_cast<int16_t>(r.right - 14), static_cast<int16_t>(r.top + 3));
+            qd.lineTo(static_cast<int16_t>(r.right - 14), static_cast<int16_t>(r.bottom - 4));
+            qd.setForeColor({0, 0, 0});
+        }
         int ax = r.right - 10;
         int ay = r.top + r.height() / 2 - 2;
         for (int row = 0; row < 4; ++row) {

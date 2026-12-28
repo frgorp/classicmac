@@ -149,6 +149,7 @@ private:
     void enqueueImageFetch(const std::string& resolvedUrl);
     void joinFetchThread();
     std::string executePageScripts(const std::string& html);
+    void runElementEventJs(const std::string& code, const std::string& elValue, int selectedIndex);
     void rebuildDocument(int width);
 
     static std::string builtinHomeHtml(const MacWebBuildInfo& info);

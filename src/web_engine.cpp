@@ -51,6 +51,7 @@ table[border] td, th { border: 1px solid #aab0c4; }
 th { font-weight: bold; background-color: #e4e8f4; }
 img { display: inline-block; max-width: 100%; }
 input[type="hidden"] { display: none; }
+option, optgroup { display: none; }
 input, select, button, textarea { display: inline-block; margin: 2px 3px; vertical-align: middle; border: 0; padding: 0; }
 blockquote { display: block; margin: 4px 8px; padding-left: 6px; border-left: 2px solid #6678aa; }
 )CSS";
@@ -196,10 +197,15 @@ static std::string percentEncodeQuery(const std::string& in) {
     return out;
 }
 
-// Native Classic Mac HTML Form Control (<input>, <button>, <textarea>) rendered inside litehtml!
+// Native Classic Mac HTML Form Control (<input>, <button>, <textarea>, <select>) rendered inside litehtml!
 class FormControlElement : public litehtml::html_tag {
 public:
-    enum class Kind { Hidden, Text, Password, Textarea, Submit, Reset, Button, Checkbox, Radio };
+    enum class Kind { Hidden, Text, Password, Textarea, Submit, Reset, Button, Checkbox, Radio, Select };
+
+    struct SelectOption {
+        std::string value;
+        std::string label;
+    };
 
     FormControlElement(const std::shared_ptr<litehtml::document>& doc,
                        QuickDrawHtmlContainer* owner,
@@ -220,9 +226,96 @@ public:
     int rowsAttr = 3;
     size_t cursor = 0;
     bool focused = false;
+    std::vector<SelectOption> options;
+    int selectedIdx = 0;
+    int defaultSelectedIdx = 0;
+    bool optionsParsed = false;
     litehtml::position lastDocPos{0, 0, 0, 0};
 
     bool is_replaced() const override { return true; }
+
+    static std::string cleanOptionText(const std::string& raw) {
+        std::string clean;
+        clean.reserve(raw.size());
+        bool prevSp = true;
+        for (size_t i = 0; i < raw.size(); ++i) {
+            unsigned char c = static_cast<unsigned char>(raw[i]);
+            // Map UTF-8 triangle arrows (e.g. Macintosh Repository Ascending/Descending ▲/▼) to ASCII
+            if (c == 0xE2 && i + 2 < raw.size() && static_cast<unsigned char>(raw[i + 1]) == 0x96) {
+                unsigned char b2 = static_cast<unsigned char>(raw[i + 2]);
+                if (b2 == 0xB2 || b2 == 0xB3) { clean.push_back('^'); prevSp = false; i += 2; continue; }
+                if (b2 == 0xBC || b2 == 0xBD) { clean.push_back('v'); prevSp = false; i += 2; continue; }
+            }
+            if (std::isspace(c)) {
+                if (!prevSp) { clean.push_back(' '); prevSp = true; }
+            } else if (c >= 32 && c < 127) {
+                clean.push_back(static_cast<char>(c));
+                prevSp = false;
+            }
+        }
+        while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+        return clean;
+    }
+
+    void collectSelectOptions(const std::shared_ptr<litehtml::element>& parent) {
+        auto* tag = dynamic_cast<litehtml::html_tag*>(parent.get());
+        if (!tag) return;
+        for (const auto& ch : tag->children()) {
+            if (!ch) continue;
+            const char* tn = ch->get_tagName();
+            std::string low = tn ? toLowerASCII(tn) : "";
+            if (low == "option") {
+                litehtml::string txt;
+                ch->get_text(txt);
+                std::string lbl = cleanOptionText(txt);
+                const char* valAttr = ch->get_attr("value");
+                std::string val = valAttr ? std::string(valAttr) : lbl;
+                if (lbl.empty()) lbl = val;
+                int idx = static_cast<int>(options.size());
+                options.push_back({val, lbl});
+                if (ch->get_attr("selected") != nullptr) {
+                    selectedIdx = idx;
+                    defaultSelectedIdx = idx;
+                }
+            } else if (low == "optgroup") {
+                collectSelectOptions(ch);
+            }
+        }
+    }
+
+    void ensureSelectOptions() {
+        if (optionsParsed || kind != Kind::Select) return;
+        optionsParsed = true;
+        options.clear();
+        selectedIdx = 0;
+        defaultSelectedIdx = 0;
+        collectSelectOptions(shared_from_this());
+        if (!options.empty()) {
+            selectedIdx = std::clamp(selectedIdx, 0, static_cast<int>(options.size()) - 1);
+            defaultSelectedIdx = selectedIdx;
+            value = options[selectedIdx].value;
+            defaultValue = value;
+        }
+    }
+
+    std::string effectiveSelectLabel() {
+        ensureSelectOptions();
+        if (selectedIdx >= 0 && selectedIdx < static_cast<int>(options.size())) {
+            return options[selectedIdx].label;
+        }
+        return "(Select)";
+    }
+
+    std::string longestSelectLabel() {
+        ensureSelectOptions();
+        std::string best = "(Select)";
+        int bestW = BitmapFonts::stringWidth(FONT_GENEVA, best);
+        for (const auto& opt : options) {
+            int w = BitmapFonts::stringWidth(FONT_GENEVA, opt.label);
+            if (w > bestW) { bestW = w; best = opt.label; }
+        }
+        return best;
+    }
 
     void parse_attributes() override {
         litehtml::html_tag::parse_attributes();
@@ -244,7 +337,9 @@ public:
         if (rw) { try { rowsAttr = std::clamp(std::stoi(rw), 2, 12); } catch (...) {} }
         checked = defaultChecked = (get_attr("checked") != nullptr);
 
-        if (tagName_ == "textarea") {
+        if (tagName_ == "select") {
+            kind = Kind::Select;
+        } else if (tagName_ == "textarea") {
             kind = Kind::Textarea;
         } else if (tagName_ == "button") {
             std::string t = toLowerASCII(get_attr("type", "submit"));
@@ -265,8 +360,21 @@ public:
         cursor = value.size();
     }
 
+    void compute_styles(bool recursive = true) override {
+        litehtml::html_tag::compute_styles(recursive);
+        if (kind == Kind::Hidden) {
+            m_css.set_display(litehtml::display_none);
+        } else if (m_css.get_display() == litehtml::display_inline) {
+            // Replaced form controls with `style="display:inline"` (e.g. Macintosh Repository <select>)
+            // must lay out as atomic inline-block boxes per HTML/CSS spec!
+            m_css.set_display(litehtml::display_inline_block);
+        }
+    }
+
     std::string effectiveButtonLabel() {
         if (!value.empty()) return value;
+        const char* alt = get_attr("alt");
+        if (alt && *alt) return alt;
         if (tagName_ == "button") {
             litehtml::string txt;
             get_text(txt);
@@ -299,6 +407,7 @@ public:
             case Kind::Button:   return WidgetControlKind::PushButton;
             case Kind::Checkbox: return WidgetControlKind::Checkbox;
             case Kind::Radio:    return WidgetControlKind::RadioButton;
+            case Kind::Select:   return WidgetControlKind::PopupSelect;
             default:             return WidgetControlKind::TextField;
         }
     }
@@ -418,6 +527,12 @@ public:
 
     std::vector<std::weak_ptr<FormControlElement>> formControls;
     std::weak_ptr<FormControlElement> focusedControl;
+    std::weak_ptr<FormControlElement> openSelect;
+    int openSelectScroll = 0;
+    MacRect openSelectMenuVpRect{0, 0, 0, 0};
+    int openSelectVisibleRows = 0;
+    bool openSelectHasTopArrow = false;
+    bool openSelectHasBotArrow = false;
     const IWidgetFramework* widgets = nullptr; // Active pluggable widget framework (owned by WebEngine)
 
     mutable sync::mutex imgMutex;
@@ -720,7 +835,7 @@ public:
                                           const std::shared_ptr<litehtml::document>& doc) override {
         if (!tag_name) return nullptr;
         std::string t = toLowerASCII(tag_name);
-        if (t == "input" || t == "button" || t == "textarea") {
+        if (t == "input" || t == "button" || t == "textarea" || t == "select") {
             auto el = std::make_shared<FormControlElement>(doc, this, t);
             formControls.push_back(el);
             return el;
@@ -759,8 +874,12 @@ void FormControlElement::get_content_size(litehtml::size& sz, int max_width) {
         get_text(txt);
         if (!txt.empty()) { value = txt; defaultValue = txt; cursor = value.size(); }
     }
-    std::string label = (kind == Kind::Submit || kind == Kind::Reset || kind == Kind::Button)
-                            ? effectiveButtonLabel() : std::string();
+    std::string label;
+    if (kind == Kind::Submit || kind == Kind::Reset || kind == Kind::Button) {
+        label = effectiveButtonLabel();
+    } else if (kind == Kind::Select) {
+        label = longestSelectLabel();
+    }
     int cols = (kind == Kind::Textarea) ? colsAttr : sizeAttr;
     int w = 0, h = 0;
     if (owner_ && owner_->widgets) {
@@ -798,8 +917,13 @@ void FormControlElement::draw(litehtml::uint_ptr, int x, int y, const litehtml::
     WidgetPaintState st;
     st.bounds = r;
     st.kind = widgetKind();
-    st.text = (kind == Kind::Submit || kind == Kind::Reset || kind == Kind::Button)
-                  ? effectiveButtonLabel() : value;
+    if (kind == Kind::Submit || kind == Kind::Reset || kind == Kind::Button) {
+        st.text = effectiveButtonLabel();
+    } else if (kind == Kind::Select) {
+        st.text = effectiveSelectLabel();
+    } else {
+        st.text = value;
+    }
     st.placeholder = placeholder;
     st.cursorPos = cursor;
     st.focused = focused;
@@ -1176,6 +1300,62 @@ std::string WebEngine::evalJsSnippet(const std::string& code, std::string* error
     return result;
 }
 
+void WebEngine::runElementEventJs(const std::string& code, const std::string& elValue, int selectedIndex) {
+    if (code.empty() || !jsEnabled_) return;
+    JSRuntime* rt = JS_NewRuntime();
+    if (!rt) return;
+    JS_SetMemoryLimit(rt, 8 * 1024 * 1024);
+    JSContext* ctx = JS_NewContext(rt);
+
+    JsExecContext jctx;
+    jctx.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+    jctx.consoleLog = &jsConsole_;
+    JS_SetInterruptHandler(rt, jsInterruptHandler, &jctx);
+    JS_SetContextOpaque(ctx, &jctx);
+    setupBrowserGlobals(ctx, currentUrl_, pageTitle_);
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue elObj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, elObj, "value", JS_NewString(ctx, elValue.c_str()));
+    JS_SetPropertyStr(ctx, elObj, "selectedIndex", JS_NewInt32(ctx, selectedIndex));
+    JS_SetPropertyStr(ctx, global, "__macweb_el", elObj);
+
+    std::string wrapped = "(function(){ " + code + " }).call(__macweb_el);";
+    JSValue v = JS_Eval(ctx, wrapped.c_str(), wrapped.size(), "<event>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(v)) {
+        JSValue exc = JS_GetException(ctx);
+        JS_FreeValue(ctx, exc);
+    }
+    JS_FreeValue(ctx, v);
+
+    // Check if handler navigated via `window.location = '...'` or `window.location.href = '...'`!
+    std::string nextUrl;
+    JSValue locVal = JS_GetPropertyStr(ctx, global, "location");
+    if (JS_IsString(locVal)) {
+        const char* s = JS_ToCString(ctx, locVal);
+        if (s && *s && currentUrl_ != s) nextUrl = s;
+        if (s) JS_FreeCString(ctx, s);
+    } else if (JS_IsObject(locVal)) {
+        JSValue hrefVal = JS_GetPropertyStr(ctx, locVal, "href");
+        if (JS_IsString(hrefVal)) {
+            const char* s = JS_ToCString(ctx, hrefVal);
+            if (s && *s && currentUrl_ != s) nextUrl = s;
+            if (s) JS_FreeCString(ctx, s);
+        }
+        JS_FreeValue(ctx, hrefVal);
+    }
+    JS_FreeValue(ctx, locVal);
+    JS_FreeValue(ctx, global);
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+
+    if (!nextUrl.empty()) {
+        std::string resolved = HttpClient::resolveUrl(currentUrl_, nextUrl);
+        navigate(resolved, true);
+    }
+}
+
 std::string WebEngine::executePageScripts(const std::string& html) {
     jsConsole_.clear();
     if (!jsEnabled_) return html;
@@ -1286,6 +1466,8 @@ void WebEngine::rebuildDocument(int width) {
     container_->clientRect = {0, 0, 260, static_cast<int16_t>(layoutWidth_)};
     container_->formControls.clear();
     container_->focusedControl.reset();
+    container_->openSelect.reset();
+    container_->openSelectScroll = 0;
     doc_ = litehtml::document::createFromString(currentHtml_.c_str(), container_.get(), kMasterCSS);
     if (doc_) {
         doc_->render(layoutWidth_);
@@ -1432,6 +1614,16 @@ void WebEngine::reload() {
 }
 
 void WebEngine::scrollBy(int dy) {
+    if (auto sel = container_->openSelect.lock()) {
+        sel->ensureSelectOptions();
+        int total = static_cast<int>(sel->options.size());
+        int vis = std::max(1, container_->openSelectVisibleRows);
+        if (total > vis) {
+            int step = (dy > 0) ? 2 : -2;
+            container_->openSelectScroll = std::clamp(container_->openSelectScroll + step, 0, total - vis);
+            return;
+        }
+    }
     scrollTo(scrollY_ + dy);
 }
 
@@ -1476,6 +1668,110 @@ void WebEngine::render(const MacRect& viewport, bool drawScrollbar) {
         doc_->draw(0, 0, 0, &clipPos);
     }
 
+    // Draw any open Classic Mac OS 7.5.5 <select> popup dropdown menu on top of the page!
+    if (auto sel = container_->openSelect.lock()) {
+        sel->ensureSelectOptions();
+        int total = static_cast<int>(sel->options.size());
+        if (total > 0) {
+            constexpr int kRowH = 16;
+            int maxRows = std::clamp((vh - 28) / kRowH, 3, 14);
+            bool needScroll = (total > maxRows);
+            int visItems = needScroll ? std::max(1, maxRows - 2) : total;
+            container_->openSelectScroll = std::clamp(container_->openSelectScroll, 0, std::max(0, total - visItems));
+            bool hasTop = needScroll && (container_->openSelectScroll > 0);
+            bool hasBot = needScroll && (container_->openSelectScroll + visItems < total);
+            int totalRows = visItems + (hasTop ? 1 : 0) + (hasBot ? 1 : 0);
+
+            int menuW = std::max(sel->lastDocPos.width, 96);
+            for (const auto& opt : sel->options) {
+                int ow = BitmapFonts::stringWidth(FONT_GENEVA, opt.label) + 22;
+                if (ow > menuW) menuW = ow;
+            }
+            menuW = std::min(menuW, std::max(120, vw - 12));
+            int menuH = totalRows * kRowH + 4;
+
+            int anchorVx = sel->lastDocPos.x;
+            int anchorVy = sel->lastDocPos.y - scrollY_;
+            int menuVx = std::clamp(anchorVx, 2, std::max(2, vw - menuW - 4));
+            int menuVy = anchorVy + sel->lastDocPos.height + 1;
+            if (menuVy + menuH > vh - 2) {
+                int aboveVy = anchorVy - menuH - 1;
+                menuVy = (aboveVy >= 2) ? aboveVy : std::max(2, vh - menuH - 2);
+            }
+
+            container_->openSelectMenuVpRect = {
+                static_cast<int16_t>(menuVy), static_cast<int16_t>(menuVx),
+                static_cast<int16_t>(menuVy + menuH), static_cast<int16_t>(menuVx + menuW)
+            };
+            container_->openSelectVisibleRows = visItems;
+            container_->openSelectHasTopArrow = hasTop;
+            container_->openSelectHasBotArrow = hasBot;
+
+            MacRect mr = {
+                static_cast<int16_t>(contentVp.top + menuVy),
+                static_cast<int16_t>(contentVp.left + menuVx),
+                static_cast<int16_t>(contentVp.top + menuVy + menuH),
+                static_cast<int16_t>(contentVp.left + menuVx + menuW)
+            };
+            qd_.penNormal();
+            // Drop shadow
+            qd_.fillRect({static_cast<int16_t>(mr.top + 2), mr.right,
+                          static_cast<int16_t>(mr.bottom + 2), static_cast<int16_t>(mr.right + 2)}, QuickDraw::PAT_BLACK);
+            qd_.fillRect({mr.bottom, static_cast<int16_t>(mr.left + 2),
+                          static_cast<int16_t>(mr.bottom + 2), static_cast<int16_t>(mr.right + 2)}, QuickDraw::PAT_BLACK);
+            qd_.fillRect(mr, QuickDraw::PAT_WHITE);
+            qd_.frameRect(mr);
+
+            qd_.state().txFont = FONT_GENEVA;
+            qd_.state().txFace = STYLE_PLAIN;
+            qd_.state().txMode = srcOr;
+
+            int curY = mr.top + 2;
+            if (hasTop) {
+                MacRect tr = {static_cast<int16_t>(curY), static_cast<int16_t>(mr.left + 1),
+                              static_cast<int16_t>(curY + kRowH), static_cast<int16_t>(mr.right - 1)};
+                if (qd_.colorMode()) qd_.fillRectRGB(tr, {236, 238, 246});
+                qd_.setForeColor({60, 68, 104});
+                qd_.drawCenteredString(tr, "^ Earlier options ^");
+                qd_.setForeColor({0, 0, 0});
+                curY += kRowH;
+            }
+            for (int r = 0; r < visItems; ++r) {
+                int optIdx = container_->openSelectScroll + r;
+                if (optIdx >= total) break;
+                bool isSel = (optIdx == sel->selectedIdx);
+                MacRect rr = {static_cast<int16_t>(curY), static_cast<int16_t>(mr.left + 1),
+                              static_cast<int16_t>(curY + kRowH), static_cast<int16_t>(mr.right - 1)};
+                if (isSel) {
+                    if (qd_.colorMode()) {
+                        qd_.fillRectRGB(rr, {44, 92, 196});
+                        qd_.setForeColor({255, 255, 255});
+                    } else {
+                        qd_.fillRect(rr, QuickDraw::PAT_BLACK);
+                        qd_.state().txMode = notSrcBic;
+                    }
+                } else {
+                    qd_.setForeColor({0, 0, 0});
+                    qd_.state().txMode = srcOr;
+                }
+                int textY = curY + BitmapFonts::fontAscent(FONT_GENEVA) + 2;
+                std::string itemText = (isSel ? "* " : "  ") + sel->options[optIdx].label;
+                qd_.drawStringAt(static_cast<int16_t>(mr.left + 5), static_cast<int16_t>(textY), itemText);
+                qd_.setForeColor({0, 0, 0});
+                qd_.state().txMode = srcOr;
+                curY += kRowH;
+            }
+            if (hasBot) {
+                MacRect br = {static_cast<int16_t>(curY), static_cast<int16_t>(mr.left + 1),
+                              static_cast<int16_t>(curY + kRowH), static_cast<int16_t>(mr.right - 1)};
+                if (qd_.colorMode()) qd_.fillRectRGB(br, {236, 238, 246});
+                qd_.setForeColor({60, 68, 104});
+                qd_.drawCenteredString(br, "v More options v");
+                qd_.setForeColor({0, 0, 0});
+            }
+        }
+    }
+
     qd_.state() = saved;
 
     if (drawScrollbar) {
@@ -1504,11 +1800,13 @@ static std::shared_ptr<litehtml::element> findEnclosingForm(const std::shared_pt
 }
 
 bool WebEngine::hasFocusedInput() const {
+    if (!container_->openSelect.expired()) return true;
     auto fc = container_->focusedControl.lock();
     return fc && fc->focused;
 }
 
 void WebEngine::blurFocusedInput() {
+    container_->openSelect.reset();
     if (auto fc = container_->focusedControl.lock()) {
         fc->focused = false;
     }
@@ -1558,6 +1856,43 @@ bool WebEngine::pasteIntoFocusedInput(const std::string& text) {
 
 bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
     (void)shift; (void)cmd;
+    // Handle keyboard navigation when a <select> popup dropdown menu is open!
+    if (auto sel = container_->openSelect.lock()) {
+        sel->ensureSelectOptions();
+        int total = static_cast<int>(sel->options.size());
+        if (ascii == 27) { // Escape -> close popup
+            container_->openSelect.reset();
+            return true;
+        }
+        if (ascii == 30 && total > 0) { // Up arrow
+            sel->selectedIdx = std::max(0, sel->selectedIdx - 1);
+            sel->value = sel->options[sel->selectedIdx].value;
+            if (sel->selectedIdx < container_->openSelectScroll) {
+                container_->openSelectScroll = sel->selectedIdx;
+            }
+            return true;
+        }
+        if (ascii == 31 && total > 0) { // Down arrow
+            sel->selectedIdx = std::min(total - 1, sel->selectedIdx + 1);
+            sel->value = sel->options[sel->selectedIdx].value;
+            int vis = std::max(1, container_->openSelectVisibleRows);
+            if (sel->selectedIdx >= container_->openSelectScroll + vis) {
+                container_->openSelectScroll = sel->selectedIdx - vis + 1;
+            }
+            return true;
+        }
+        if ((ascii == '\r' || ascii == '\n' || ascii == ' ') && total > 0) {
+            std::string val = sel->options[sel->selectedIdx].value;
+            int idx = sel->selectedIdx;
+            const char* onchange = sel->get_attr("onchange");
+            std::string js = onchange ? onchange : "";
+            container_->openSelect.reset();
+            if (!js.empty()) runElementEventJs(js, val, idx);
+            return true;
+        }
+        return true;
+    }
+
     auto fc = container_->focusedControl.lock();
     if (!fc || !fc->focused) return false;
 
@@ -1614,7 +1949,8 @@ bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
             if (c->kind == FormControlElement::Kind::Hidden ||
                 c->kind == FormControlElement::Kind::Text ||
                 c->kind == FormControlElement::Kind::Password ||
-                c->kind == FormControlElement::Kind::Textarea) {
+                c->kind == FormControlElement::Kind::Textarea ||
+                c->kind == FormControlElement::Kind::Select) {
                 appendField(c->ctrlName, c->value);
             } else if ((c->kind == FormControlElement::Kind::Checkbox ||
                         c->kind == FormControlElement::Kind::Radio) && c->checked) {
@@ -1662,7 +1998,50 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
     int docX = vx;
     int docY = vy + scrollY_;
 
-    // 1. Check native HTML form controls (<input>, <button>, <textarea>) FIRST!
+    // 0. If a <select> popup menu is currently open, hit-test its menu rows FIRST!
+    if (auto sel = container_->openSelect.lock()) {
+        sel->ensureSelectOptions();
+        const MacRect& mr = container_->openSelectMenuVpRect;
+        int total = static_cast<int>(sel->options.size());
+        if (mr.contains(vx, vy) && total > 0) {
+            constexpr int kRowH = 16;
+            int row = (vy - (mr.top + 2)) / kRowH;
+            if (container_->openSelectHasTopArrow) {
+                if (row == 0) {
+                    int step = std::max(1, container_->openSelectVisibleRows - 1);
+                    container_->openSelectScroll = std::max(0, container_->openSelectScroll - step);
+                    return true;
+                }
+                row -= 1;
+            }
+            if (container_->openSelectHasBotArrow && row >= container_->openSelectVisibleRows) {
+                int step = std::max(1, container_->openSelectVisibleRows - 1);
+                container_->openSelectScroll = std::min(std::max(0, total - container_->openSelectVisibleRows),
+                                                        container_->openSelectScroll + step);
+                return true;
+            }
+            int optIdx = container_->openSelectScroll + row;
+            if (optIdx >= 0 && optIdx < total) {
+                sel->selectedIdx = optIdx;
+                sel->value = sel->options[optIdx].value;
+                const char* onchange = sel->get_attr("onchange");
+                std::string js = onchange ? onchange : "";
+                container_->openSelect.reset();
+                if (!js.empty()) {
+                    runElementEventJs(js, sel->value, optIdx);
+                }
+                return true;
+            }
+        }
+        // Clicked outside open popup -> close it (and consume click unless clicking the same select)
+        container_->openSelect.reset();
+        const auto& sr = sel->lastDocPos;
+        if (docX >= sr.x && docX < sr.x + sr.width && docY >= sr.y && docY < sr.y + sr.height) {
+            return true;
+        }
+    }
+
+    // 1. Check native HTML form controls (<input>, <button>, <textarea>, <select>) FIRST!
     for (const auto& wp : container_->formControls) {
         auto c = wp.lock();
         if (!c || c->kind == FormControlElement::Kind::Hidden) continue;
@@ -1704,6 +2083,13 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                 c->checked = true;
                 return true;
             }
+            if (c->kind == FormControlElement::Kind::Select) {
+                blurFocusedInput();
+                c->ensureSelectOptions();
+                container_->openSelect = c;
+                container_->openSelectScroll = std::max(0, c->selectedIdx - 2);
+                return true;
+            }
             if (c->kind == FormControlElement::Kind::Reset) {
                 auto form = findEnclosingForm(c);
                 for (const auto& owp : container_->formControls) {
@@ -1711,6 +2097,7 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                     if (oc && (!form || findEnclosingForm(oc) == form)) {
                         oc->value = oc->defaultValue;
                         oc->checked = oc->defaultChecked;
+                        oc->selectedIdx = oc->defaultSelectedIdx;
                         oc->cursor = oc->value.size();
                     }
                 }
@@ -1735,7 +2122,8 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                         if (oc->kind == FormControlElement::Kind::Hidden ||
                             oc->kind == FormControlElement::Kind::Text ||
                             oc->kind == FormControlElement::Kind::Password ||
-                            oc->kind == FormControlElement::Kind::Textarea) {
+                            oc->kind == FormControlElement::Kind::Textarea ||
+                            oc->kind == FormControlElement::Kind::Select) {
                             appendField(oc->ctrlName, oc->value);
                         } else if ((oc->kind == FormControlElement::Kind::Checkbox ||
                                     oc->kind == FormControlElement::Kind::Radio) && oc->checked) {
@@ -1751,10 +2139,10 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                     navigate(baseTarget, true);
                     return true;
                 }
-                // Standalone <button> with onclick or no form
+                // Standalone <button> with onclick (e.g. Macintosh Repository's onclick="window.location = ...")
                 const char* onclick = c->get_attr("onclick");
                 if (onclick && *onclick && jsEnabled_) {
-                    evalJsSnippet(onclick);
+                    runElementEventJs(onclick, c->value, 0);
                 }
                 return true;
             }
