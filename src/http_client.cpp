@@ -3,6 +3,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include "macweb_sync.h"
 
 #if defined(MACWEB_REAL_MACOS)
@@ -62,6 +63,260 @@ std::string HttpClient::proxyUrl() {
 static std::string toLowerCopy(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
+}
+
+static std::string trimWS(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
+// =========================================================================
+// Thread-Safe Cross-Platform HTTP Cookie Jar (Linux, Windows & Classic Mac)
+// =========================================================================
+namespace {
+
+struct StoredCookie {
+    std::string name;
+    std::string value;
+    std::string domain;   // lowercase, no leading '.'
+    std::string path;     // starts with '/'
+    bool hostOnly = true;
+    bool secure = false;
+    bool hasExpiry = false;
+    std::time_t expiresAt = 0;
+};
+
+struct CookieJarState {
+    sync::mutex mu;
+    std::vector<StoredCookie> cookies;
+};
+
+static CookieJarState& cookieJar() {
+    static CookieJarState jar;
+    return jar;
+}
+
+static bool parseUrlComponents(const std::string& url, std::string& scheme, std::string& host, std::string& path) {
+    size_t sep = url.find("://");
+    if (sep == std::string::npos) return false;
+    scheme = toLowerCopy(url.substr(0, sep));
+    size_t hostStart = sep + 3;
+    size_t pathStart = url.find('/', hostStart);
+    size_t qStart = url.find('?', hostStart);
+    size_t hostEnd = std::min(pathStart, qStart);
+    std::string hostPort = (hostEnd == std::string::npos) ? url.substr(hostStart) : url.substr(hostStart, hostEnd - hostStart);
+    size_t at = hostPort.rfind('@');
+    if (at != std::string::npos) hostPort = hostPort.substr(at + 1);
+    size_t colon = hostPort.rfind(':');
+    host = toLowerCopy((colon == std::string::npos) ? hostPort : hostPort.substr(0, colon));
+
+    if (pathStart == std::string::npos) {
+        path = "/";
+    } else {
+        path = url.substr(pathStart);
+        size_t q = path.find_first_of("?#");
+        if (q != std::string::npos) path.resize(q);
+        if (path.empty() || path[0] != '/') path = "/";
+    }
+    return !host.empty();
+}
+
+static std::string defaultCookiePath(const std::string& reqPath) {
+    if (reqPath.empty() || reqPath[0] != '/') return "/";
+    size_t lastSlash = reqPath.find_last_of('/');
+    if (lastSlash == 0 || lastSlash == std::string::npos) return "/";
+    return reqPath.substr(0, lastSlash);
+}
+
+static bool domainMatches(const std::string& reqHost, const std::string& cookieDomain, bool hostOnly) {
+    if (reqHost == cookieDomain) return true;
+    if (hostOnly) return false;
+    if (reqHost.size() > cookieDomain.size() &&
+        reqHost[reqHost.size() - cookieDomain.size() - 1] == '.' &&
+        reqHost.compare(reqHost.size() - cookieDomain.size(), cookieDomain.size(), cookieDomain) == 0) {
+        return true;
+    }
+    return false;
+}
+
+static bool pathMatches(const std::string& reqPath, const std::string& cookiePath) {
+    if (reqPath == cookiePath) return true;
+    if (reqPath.rfind(cookiePath, 0) == 0) {
+        if (!cookiePath.empty() && cookiePath.back() == '/') return true;
+        if (reqPath.size() > cookiePath.size() && reqPath[cookiePath.size()] == '/') return true;
+    }
+    return false;
+}
+
+static bool parseHttpExpiresPast(const std::string& dateStr, std::time_t& outTime) {
+    // Parse standard RFC 1123 / RFC 850 HTTP dates (e.g. "Thu, 01 Jan 1970 00:00:00 GMT")
+    static const char* kMonths[12] = {"jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"};
+    std::string low = toLowerCopy(dateStr);
+    int day = -1, month = -1, year = -1, hh = 0, mm = 0, ss = 0;
+
+    for (int m = 0; m < 12; ++m) {
+        if (low.find(kMonths[m]) != std::string::npos) { month = m; break; }
+    }
+    if (month < 0) return false;
+
+    // Extract numeric tokens (day, year, hh:mm:ss)
+    for (size_t i = 0; i < low.size(); ) {
+        if (std::isdigit(static_cast<unsigned char>(low[i]))) {
+            size_t j = i;
+            while (j < low.size() && std::isdigit(static_cast<unsigned char>(low[j]))) ++j;
+            if (j < low.size() && low[j] == ':') {
+                // HH:MM:SS
+                hh = std::atoi(low.substr(i, j - i).c_str());
+                size_t k = j + 1;
+                while (k < low.size() && std::isdigit(static_cast<unsigned char>(low[k]))) ++k;
+                mm = std::atoi(low.substr(j + 1, k - j - 1).c_str());
+                if (k < low.size() && low[k] == ':') {
+                    size_t l = k + 1;
+                    while (l < low.size() && std::isdigit(static_cast<unsigned char>(low[l]))) ++l;
+                    ss = std::atoi(low.substr(k + 1, l - k - 1).c_str());
+                    i = l;
+                    continue;
+                }
+                i = k;
+                continue;
+            }
+            int v = std::atoi(low.substr(i, j - i).c_str());
+            if (day < 0 && v >= 1 && v <= 31) day = v;
+            else if (year < 0 && (j - i == 4 || v >= 70)) {
+                year = (v < 100) ? (v >= 70 ? 1900 + v : 2000 + v) : v;
+            }
+            i = j;
+        } else {
+            ++i;
+        }
+    }
+    if (day < 1 || year < 1970) {
+        if (year > 0 && year < 1970) { outTime = 1; return true; }
+        return false;
+    }
+
+    // Civil-from-days UTC epoch conversion (portable across Windows & Linux without timegm!)
+    int y = year - (month < 2 ? 1 : 0);
+    int era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = static_cast<unsigned>(y - era * 400);
+    unsigned doy = (153u * static_cast<unsigned>(month + (month > 1 ? -2 : 10)) + 2u) / 5u + static_cast<unsigned>(day - 1);
+    unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    int64_t days = static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
+    int64_t secs = days * 86400 + hh * 3600 + mm * 60 + ss;
+    outTime = (secs <= 1) ? static_cast<std::time_t>(1) : static_cast<std::time_t>(secs);
+    return true;
+}
+
+} // namespace
+
+void HttpClient::storeSetCookie(const std::string& requestUrl, const std::string& setCookieHeader) {
+    std::string scheme, reqHost, reqPath;
+    if (!parseUrlComponents(requestUrl, scheme, reqHost, reqPath)) return;
+
+    // Split Set-Cookie header on ';'
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start <= setCookieHeader.size()) {
+        size_t semi = setCookieHeader.find(';', start);
+        if (semi == std::string::npos) {
+            parts.push_back(trimWS(setCookieHeader.substr(start)));
+            break;
+        }
+        parts.push_back(trimWS(setCookieHeader.substr(start, semi - start)));
+        start = semi + 1;
+    }
+    if (parts.empty()) return;
+
+    size_t eq = parts[0].find('=');
+    if (eq == std::string::npos || eq == 0) return;
+
+    StoredCookie c;
+    c.name = trimWS(parts[0].substr(0, eq));
+    c.value = trimWS(parts[0].substr(eq + 1));
+    c.domain = reqHost;
+    c.path = defaultCookiePath(reqPath);
+    c.hostOnly = true;
+
+    std::time_t now = std::time(nullptr);
+    bool hasMaxAge = false;
+
+    for (size_t i = 1; i < parts.size(); ++i) {
+        const std::string& attr = parts[i];
+        if (attr.empty()) continue;
+        size_t aeq = attr.find('=');
+        std::string ak = toLowerCopy(trimWS(aeq == std::string::npos ? attr : attr.substr(0, aeq)));
+        std::string av = (aeq == std::string::npos) ? std::string() : trimWS(attr.substr(aeq + 1));
+
+        if (ak == "domain" && !av.empty()) {
+            std::string d = toLowerCopy(av);
+            while (!d.empty() && d.front() == '.') d.erase(d.begin());
+            if (!d.empty() && domainMatches(reqHost, d, false)) {
+                c.domain = d;
+                c.hostOnly = false;
+            }
+        } else if (ak == "path" && !av.empty() && av[0] == '/') {
+            c.path = av;
+        } else if (ak == "secure") {
+            c.secure = true;
+        } else if (ak == "max-age" && !av.empty()) {
+            long long secs = std::strtoll(av.c_str(), nullptr, 10);
+            c.hasExpiry = true;
+            c.expiresAt = (secs <= 0) ? static_cast<std::time_t>(1) : (now + static_cast<std::time_t>(secs));
+            hasMaxAge = true;
+        } else if (ak == "expires" && !av.empty() && !hasMaxAge) {
+            std::time_t exp = 0;
+            if (parseHttpExpiresPast(av, exp)) {
+                c.hasExpiry = true;
+                c.expiresAt = exp;
+            }
+        }
+    }
+
+    auto& jar = cookieJar();
+    sync::lock_guard<sync::mutex> lk(jar.mu);
+    jar.cookies.erase(std::remove_if(jar.cookies.begin(), jar.cookies.end(),
+        [&](const StoredCookie& existing) {
+            return existing.name == c.name && existing.domain == c.domain && existing.path == c.path;
+        }), jar.cookies.end());
+
+    if (!c.hasExpiry || c.expiresAt > now) {
+        jar.cookies.push_back(std::move(c));
+    }
+}
+
+std::string HttpClient::cookieHeaderForUrl(const std::string& requestUrl) {
+    std::string scheme, reqHost, reqPath;
+    if (!parseUrlComponents(requestUrl, scheme, reqHost, reqPath)) return {};
+
+    bool isHttps = (scheme == "https");
+    std::time_t now = std::time(nullptr);
+
+    auto& jar = cookieJar();
+    sync::lock_guard<sync::mutex> lk(jar.mu);
+
+    // Purge expired cookies
+    jar.cookies.erase(std::remove_if(jar.cookies.begin(), jar.cookies.end(),
+        [now](const StoredCookie& c) { return c.hasExpiry && c.expiresAt <= now; }),
+        jar.cookies.end());
+
+    std::string out;
+    for (const auto& c : jar.cookies) {
+        if (c.secure && !isHttps) continue;
+        if (!domainMatches(reqHost, c.domain, c.hostOnly)) continue;
+        if (!pathMatches(reqPath, c.path)) continue;
+        if (!out.empty()) out += "; ";
+        out += c.name + "=" + c.value;
+    }
+    return out;
+}
+
+void HttpClient::clearCookies() {
+    auto& jar = cookieJar();
+    sync::lock_guard<sync::mutex> lk(jar.mu);
+    jar.cookies.clear();
 }
 
 static std::string encodeUrlSpaces(const std::string& url) {
@@ -263,11 +518,14 @@ static HttpResponse macosHttpRequest(bool isPost, const std::string& url,
     std::string origHost = (origPathS == std::string::npos)
                                ? url.substr(origHostS)
                                : url.substr(origHostS, origPathS - origHostS);
+    std::string cookieHdr = HttpClient::cookieHeaderForUrl(url);
+    std::string cookieLine = cookieHdr.empty() ? std::string() : ("Cookie: " + cookieHdr + "\r\n");
     std::string req;
     if (isPost) {
         req = "POST " + reqTarget + " HTTP/1.0\r\n"
               "Host: " + origHost + "\r\n"
               "User-Agent: MacWeb/7.5.5 (Macintosh; PPC; Mac OS 7.5.5) litehtml+QuickJS\r\n"
+              + cookieLine +
               "Content-Type: application/x-www-form-urlencoded\r\n"
               "Content-Length: " + std::to_string(postBody.size()) + "\r\n"
               "Connection: close\r\n\r\n" + postBody;
@@ -275,6 +533,7 @@ static HttpResponse macosHttpRequest(bool isPost, const std::string& url,
         req = "GET " + reqTarget + " HTTP/1.0\r\n"
               "Host: " + origHost + "\r\n"
               "User-Agent: MacWeb/7.5.5 (Macintosh; PPC; Mac OS 7.5.5) litehtml+QuickJS\r\n"
+              + cookieLine +
               "Connection: close\r\n\r\n";
     }
 
@@ -347,6 +606,17 @@ static HttpResponse macosHttpRequest(bool isPost, const std::string& url,
         size_t sp1 = hdrs.find(' ');
         if (sp1 != std::string::npos) {
             try { res.statusCode = std::stoi(hdrs.substr(sp1 + 1)); } catch (...) {}
+        }
+        // Parse Set-Cookie headers into Cookie Jar
+        size_t pos = 0;
+        while (pos < hdrs.size()) {
+            size_t eol = hdrs.find("\r\n", pos);
+            std::string line = (eol == std::string::npos) ? hdrs.substr(pos) : hdrs.substr(pos, eol - pos);
+            if (toLowerCopy(line).rfind("set-cookie:", 0) == 0) {
+                HttpClient::storeSetCookie(url, trimWS(line.substr(11)));
+            }
+            if (eol == std::string::npos) break;
+            pos = eol + 2;
         }
         res.body.assign(raw.begin() + static_cast<ptrdiff_t>(hdrEnd + 4), raw.end());
         res.ok = (res.statusCode >= 200 && res.statusCode < 400);
@@ -465,15 +735,23 @@ static HttpResponse winHttpRequest(bool isPost, const std::string& url,
             return res;
         }
 
-        // Disable WinHTTP's built-in redirect blocker so we handle all 3xx (including HTTPS->HTTP) cleanly
+        // Disable WinHTTP's built-in redirect blocker & per-session cookies so our Cookie Jar handles all hops cleanly!
         DWORD redirPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirPolicy, sizeof(redirPolicy));
+        DWORD disableCookies = WINHTTP_DISABLE_COOKIES;
+        WinHttpSetOption(hRequest, WINHTTP_OPTION_DISABLE_FEATURE, &disableCookies, sizeof(disableCookies));
 
         DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
         WinHttpSetOption(hRequest, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
 
-        LPCWSTR extraHdrs = sendAsPost ? L"Content-Type: application/x-www-form-urlencoded\r\n" : WINHTTP_NO_ADDITIONAL_HEADERS;
-        DWORD extraLen = sendAsPost ? static_cast<DWORD>(-1L) : 0;
+        std::string hdrStr;
+        if (sendAsPost) hdrStr += "Content-Type: application/x-www-form-urlencoded\r\n";
+        std::string cookieHdr = HttpClient::cookieHeaderForUrl(currentUrl);
+        if (!cookieHdr.empty()) hdrStr += "Cookie: " + cookieHdr + "\r\n";
+        std::wstring wHdrs = utf8ToWide(hdrStr);
+
+        LPCWSTR extraHdrs = wHdrs.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : wHdrs.c_str();
+        DWORD extraLen = wHdrs.empty() ? 0 : static_cast<DWORD>(wHdrs.size());
         LPVOID optData = (sendAsPost && !postBody.empty()) ? const_cast<char*>(postBody.data()) : WINHTTP_NO_REQUEST_DATA;
         DWORD optLen = sendAsPost ? static_cast<DWORD>(postBody.size()) : 0;
 
@@ -485,6 +763,17 @@ static HttpResponse winHttpRequest(bool isPost, const std::string& url,
             WinHttpCloseHandle(hSession);
             res.error = "HTTP request failed (WinHTTP error " + std::to_string(err) + ").";
             return res;
+        }
+
+        // Capture ALL Set-Cookie response headers (including on 302 login/download redirects!)
+        for (DWORD ckIdx = 0; ; ) {
+            wchar_t ckBuf[4096] = {};
+            DWORD ckSize = sizeof(ckBuf);
+            if (!WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_SET_COOKIE,
+                                     WINHTTP_HEADER_NAME_BY_INDEX, ckBuf, &ckSize, &ckIdx)) {
+                break;
+            }
+            HttpClient::storeSetCookie(currentUrl, wideToUtf8(ckBuf));
         }
 
         DWORD statusCode = 0, statusSize = sizeof(statusCode);
@@ -578,6 +867,7 @@ static constexpr int CM_CURLOPT_PROXY          = 10004;
 static constexpr int CM_CURLOPT_WRITEDATA      = 10001;
 static constexpr int CM_CURLOPT_POSTFIELDS     = 10015;
 static constexpr int CM_CURLOPT_USERAGENT      = 10018;
+static constexpr int CM_CURLOPT_COOKIE         = 10022;
 static constexpr int CM_CURLOPT_HEADERDATA     = 10029;
 static constexpr int CM_CURLOPT_ACCEPT_ENCODING= 10102;
 static constexpr int CM_CURLOPT_WRITEFUNCTION  = 20011;
@@ -635,14 +925,25 @@ static size_t curlWriteCB(char* ptr, size_t size, size_t nmemb, void* userdata) 
     return total;
 }
 
+struct CurlHeaderState {
+    std::string requestUrl;
+    std::string suggestedFilename;
+    std::string redirectLocation;
+};
+
 static size_t curlHeaderCB(char* ptr, size_t size, size_t nmemb, void* userdata) {
-    auto* suggested = static_cast<std::string*>(userdata);
+    auto* st = static_cast<CurlHeaderState*>(userdata);
     size_t total = size * nmemb;
     std::string line(ptr, total);
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
     std::string low = toLowerCopy(line);
     if (low.rfind("content-disposition:", 0) == 0) {
         std::string fn = HttpClient::parseContentDispositionFilename(line.substr(20));
-        if (!fn.empty()) *suggested = fn;
+        if (!fn.empty()) st->suggestedFilename = fn;
+    } else if (low.rfind("set-cookie:", 0) == 0) {
+        HttpClient::storeSetCookie(st->requestUrl, trimWS(line.substr(11)));
+    } else if (low.rfind("location:", 0) == 0) {
+        st->redirectLocation = trimWS(line.substr(9));
     }
     return total;
 }
@@ -652,63 +953,90 @@ static size_t curlHeaderCB(char* ptr, size_t size, size_t nmemb, void* userdata)
 static HttpResponse curlHttpRequest(bool isPost, const std::string& url,
                                     const std::string& postBody, int timeoutSec) {
     HttpResponse res;
-    res.finalUrl = url;
+    std::string currentUrl = url;
+    res.finalUrl = currentUrl;
+    bool sendAsPost = isPost;
 
     if (!gCurl.load()) {
         res.error = "libcurl.so.4 not available on this Linux host.";
         return res;
     }
 
-    CURL* c = gCurl.init();
-    if (!c) {
-        res.error = "curl_easy_init failed.";
-        return res;
-    }
+    // Handle up to 8 redirect hops explicitly so Set-Cookie headers on 3xx redirects
+    // are always stored in our Cookie Jar and sent on the redirected request!
+    for (int hop = 0; hop < 8; ++hop) {
+        res.finalUrl = currentUrl;
+        res.body.clear();
+        res.contentType.clear();
+        res.suggestedFilename.clear();
+        res.statusCode = 0;
+        res.error.clear();
 
-    gCurl.setopt(c, CM_CURLOPT_URL, url.c_str());
+        CURL* c = gCurl.init();
+        if (!c) {
+            res.error = "curl_easy_init failed.";
+            return res;
+        }
+
+        CurlHeaderState hdrState;
+        hdrState.requestUrl = currentUrl;
+
+        gCurl.setopt(c, CM_CURLOPT_URL, currentUrl.c_str());
 #if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
-    std::string pUrl = HttpClient::proxyUrl();
-    if (!pUrl.empty()) {
-        gCurl.setopt(c, CM_CURLOPT_PROXY, pUrl.c_str());
-    }
+        std::string pUrl = HttpClient::proxyUrl();
+        if (!pUrl.empty()) {
+            gCurl.setopt(c, CM_CURLOPT_PROXY, pUrl.c_str());
+        }
 #endif
-    gCurl.setopt(c, CM_CURLOPT_USERAGENT, "ClassicMac/7.5.5 (Macintosh; 68K; Mac OS 7.5.5) litehtml+QuickJS");
-    gCurl.setopt(c, CM_CURLOPT_ACCEPT_ENCODING, ""); // Enable gzip/deflate automatically
-    gCurl.setopt(c, CM_CURLOPT_FOLLOWLOCATION, 1L);
-    gCurl.setopt(c, CM_CURLOPT_MAXREDIRS, 8L);
-    gCurl.setopt(c, CM_CURLOPT_TIMEOUT, static_cast<long>(timeoutSec));
-    gCurl.setopt(c, CM_CURLOPT_WRITEFUNCTION, reinterpret_cast<void*>(&curlWriteCB));
-    gCurl.setopt(c, CM_CURLOPT_WRITEDATA, &res.body);
-    gCurl.setopt(c, CM_CURLOPT_HEADERFUNCTION, reinterpret_cast<void*>(&curlHeaderCB));
-    gCurl.setopt(c, CM_CURLOPT_HEADERDATA, &res.suggestedFilename);
-    if (isPost) {
-        gCurl.setopt(c, CM_CURLOPT_POSTFIELDS, postBody.c_str());
-        gCurl.setopt(c, CM_CURLOPT_POSTFIELDSIZE, static_cast<long>(postBody.size()));
-    }
+        gCurl.setopt(c, CM_CURLOPT_USERAGENT, "ClassicMac/7.5.5 (Macintosh; 68K; Mac OS 7.5.5) litehtml+QuickJS");
+        gCurl.setopt(c, CM_CURLOPT_ACCEPT_ENCODING, ""); // Enable gzip/deflate automatically
+        gCurl.setopt(c, CM_CURLOPT_FOLLOWLOCATION, 0L);
+        gCurl.setopt(c, CM_CURLOPT_TIMEOUT, static_cast<long>(timeoutSec));
+        gCurl.setopt(c, CM_CURLOPT_WRITEFUNCTION, reinterpret_cast<void*>(&curlWriteCB));
+        gCurl.setopt(c, CM_CURLOPT_WRITEDATA, &res.body);
+        gCurl.setopt(c, CM_CURLOPT_HEADERFUNCTION, reinterpret_cast<void*>(&curlHeaderCB));
+        gCurl.setopt(c, CM_CURLOPT_HEADERDATA, &hdrState);
 
-    CURLcode rc = gCurl.perform(c);
-    if (rc != 0) {
-        res.error = gCurl.strerror ? gCurl.strerror(rc) : ("curl error " + std::to_string(rc));
+        std::string cookieHdr = HttpClient::cookieHeaderForUrl(currentUrl);
+        if (!cookieHdr.empty()) {
+            gCurl.setopt(c, CM_CURLOPT_COOKIE, cookieHdr.c_str());
+        }
+        if (sendAsPost) {
+            gCurl.setopt(c, CM_CURLOPT_POSTFIELDS, postBody.c_str());
+            gCurl.setopt(c, CM_CURLOPT_POSTFIELDSIZE, static_cast<long>(postBody.size()));
+        }
+
+        CURLcode rc = gCurl.perform(c);
+        if (rc != 0) {
+            res.error = gCurl.strerror ? gCurl.strerror(rc) : ("curl error " + std::to_string(rc));
+            gCurl.cleanup(c);
+            return res;
+        }
+
+        long code = 0;
+        gCurl.getinfo(c, CM_CURLINFO_RESPONSE_CODE, &code);
+        res.statusCode = static_cast<int>(code);
+
+        const char* ct = nullptr;
+        if (gCurl.getinfo(c, CM_CURLINFO_CONTENT_TYPE, &ct) == 0 && ct) {
+            res.contentType = ct;
+        }
+        res.suggestedFilename = hdrState.suggestedFilename;
         gCurl.cleanup(c);
-        return res;
+
+        if ((res.statusCode == 301 || res.statusCode == 302 || res.statusCode == 303 ||
+             res.statusCode == 307 || res.statusCode == 308) && !hdrState.redirectLocation.empty()) {
+            currentUrl = HttpClient::resolveUrl(currentUrl, hdrState.redirectLocation);
+            if (res.statusCode == 301 || res.statusCode == 302 || res.statusCode == 303) {
+                sendAsPost = false;
+            }
+            continue;
+        }
+        break;
     }
 
-    long code = 0;
-    gCurl.getinfo(c, CM_CURLINFO_RESPONSE_CODE, &code);
-    res.statusCode = static_cast<int>(code);
-
-    const char* effUrl = nullptr;
-    if (gCurl.getinfo(c, CM_CURLINFO_EFFECTIVE_URL, &effUrl) == 0 && effUrl) {
-        res.finalUrl = effUrl;
-    }
-    const char* ct = nullptr;
-    if (gCurl.getinfo(c, CM_CURLINFO_CONTENT_TYPE, &ct) == 0 && ct) {
-        res.contentType = ct;
-    }
-
-    res.ok = (res.statusCode >= 200 && res.statusCode < 400);
+    res.ok = (res.statusCode >= 200 && res.statusCode < 300);
     if (!res.ok) res.error = "HTTP status " + std::to_string(res.statusCode);
-    gCurl.cleanup(c);
     return res;
 }
 

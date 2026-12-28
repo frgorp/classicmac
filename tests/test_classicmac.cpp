@@ -1614,5 +1614,89 @@ TEST_F(EmulatorFixture, MultiSegmentLoadSegA5InitGrafAndCleanCrashRecovery) {
     EXPECT_FALSE(tb.isAppCrashed());
 }
 
+TEST_F(EmulatorFixture, SharedFolderLiveAutoRefreshAndSubfoldersWork) {
+    namespace fs = std::filesystem;
+    fs::path tmpDir = fs::temp_directory_path() / "classicmac_test_shared_live";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+
+    MacDesktop desktop(mem, cpu, qd, tb);
+    desktop.reset(true);
+
+    // Mount initially empty shared folder
+    std::string status;
+    ASSERT_TRUE(desktop.mountHostDirectory(tmpDir.string(), "Shared HD", status, true)) << status;
+    ASSERT_EQ(desktop.mountedVolumes().size(), 1u);
+    EXPECT_TRUE(desktop.mountedVolumes()[0].files.empty());
+
+    // Now drop BOTH a top-level file AND a subfolder file into the host shared folder!
+    fs::create_directories(tmpDir / "DinoPark", ec);
+    {
+        std::ofstream f(tmpDir / "readme.txt", std::ios::binary);
+        f << "hello";
+    }
+    {
+        std::ofstream f(tmpDir / "DinoPark" / "game.sit", std::ios::binary);
+        f << "SIT_STUB";
+    }
+
+    // Advance 60 ticks (1 simulated second) -> MacDesktop::tick() auto-detects and refreshes!
+    for (int i = 0; i < 60; ++i) desktop.tick();
+
+    ASSERT_EQ(desktop.mountedVolumes()[0].files.size(), 2u);
+    EXPECT_EQ(desktop.mountedVolumes()[0].files[0].name, "DinoPark/game.sit");
+    EXPECT_EQ(desktop.mountedVolumes()[0].files[1].name, "readme.txt");
+
+    fs::remove_all(tmpDir, ec);
+}
+
+TEST_F(EmulatorFixture, BrowserRetainsCookiesAcrossNavigationsAndJsDocumentCookie) {
+    HttpClient::clearCookies();
+
+    // 1. Server sets session cookie + subdomain cookie + Secure cookie
+    HttpClient::storeSetCookie("https://www.macintoshrepository.org/login.php",
+                               "PHPSESSID=abc123; Path=/; HttpOnly");
+    HttpClient::storeSetCookie("https://www.macintoshrepository.org/login.php",
+                               "mr_user=retro; Domain=.macintoshrepository.org; Path=/");
+    HttpClient::storeSetCookie("https://www.macintoshrepository.org/login.php",
+                               "sec_tok=onlyhttps; Path=/; Secure");
+
+    // 2. Navigating to another path on same host retains cookies!
+    std::string httpsHdr = HttpClient::cookieHeaderForUrl("https://www.macintoshrepository.org/download.php?id=6710");
+    EXPECT_NE(httpsHdr.find("PHPSESSID=abc123"), std::string::npos);
+    EXPECT_NE(httpsHdr.find("mr_user=retro"), std::string::npos);
+    EXPECT_NE(httpsHdr.find("sec_tok=onlyhttps"), std::string::npos);
+
+    // 3. Navigating over plain HTTP retains non-Secure cookies, omits Secure cookie
+    std::string httpHdr = HttpClient::cookieHeaderForUrl("http://www.macintoshrepository.org/games/");
+    EXPECT_NE(httpHdr.find("PHPSESSID=abc123"), std::string::npos);
+    EXPECT_NE(httpHdr.find("mr_user=retro"), std::string::npos);
+    EXPECT_EQ(httpHdr.find("sec_tok=onlyhttps"), std::string::npos);
+
+    // 4. Subdomain receives Domain=.macintoshrepository.org cookie, NOT host-only PHPSESSID
+    std::string subHdr = HttpClient::cookieHeaderForUrl("http://cdn.macintoshrepository.org/file.sit");
+    EXPECT_EQ(subHdr.find("PHPSESSID"), std::string::npos);
+    EXPECT_EQ(subHdr, "mr_user=retro");
+
+    // 5. Updating & deleting cookies via Max-Age=0 / Expires=1970 works
+    HttpClient::storeSetCookie("https://www.macintoshrepository.org/login.php",
+                               "PHPSESSID=xyz789; Path=/");
+    HttpClient::storeSetCookie("https://www.macintoshrepository.org/logout.php",
+                               "mr_user=deleted; Domain=.macintoshrepository.org; Path=/; Max-Age=0");
+    std::string afterUpdate = HttpClient::cookieHeaderForUrl("http://www.macintoshrepository.org/games/");
+    EXPECT_EQ(afterUpdate, "PHPSESSID=xyz789");
+
+    // 6. JS document.cookie bridges directly to the same Cookie Jar across navigations!
+    auto& web = tb.webEngine();
+    web.loadHtml("http://www.macintoshrepository.org/page1",
+                 "<html><body><script>document.cookie = 'theme=classic; Path=/';</script></body></html>", true);
+    std::string jsRead = web.evalJsSnippet("document.cookie");
+    EXPECT_NE(jsRead.find("PHPSESSID=xyz789"), std::string::npos);
+    EXPECT_NE(jsRead.find("theme=classic"), std::string::npos);
+
+    HttpClient::clearCookies();
+}
+
 } // namespace
 } // namespace mac

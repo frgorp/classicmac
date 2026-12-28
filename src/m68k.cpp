@@ -327,16 +327,14 @@ int M68kCPU::step() {
         case 0xC: execGroupC(op); break;
         case 0xD: execGroupD(op); break;
         case 0xE: execGroupE(op); break;
-        case 0xF:
-            if (trapHandler_) {
-                trapHandler_(op, *this);
-            } else {
-                char buf[64];
-                std::snprintf(buf, sizeof(buf), "F-line opcode $%04X at $%06X", op, opPC);
-                lastError = buf;
-                halted = true;
-            }
+        case 0xF: {
+            // F-line opcode (68881 FPU / PMMU / non-68000 data) — never route to A-line Toolbox!
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "Invalid/F-line opcode $%04X at PC $%06X", op, opPC);
+            lastError = buf;
+            halted = true;
             break;
+        }
     }
 
     int cycles = 8;
@@ -500,8 +498,8 @@ void M68kCPU::execGroup4(uint16_t op) {
     uint8_t mode = (op >> 3) & 7;
     uint8_t reg  = op & 7;
 
-    // LEA <ea>, An
-    if ((op & 0x01C0) == 0x01C0) {
+    // LEA <ea>, An (control addressing modes only: mode != 0, 1, 3, 4)
+    if ((op & 0x01C0) == 0x01C0 && mode != 0 && mode != 1 && mode != 3 && mode != 4) {
         uint8_t areg = (op >> 9) & 7;
         a[areg] = calcEffectiveAddr(mode, reg);
         return;
@@ -725,10 +723,15 @@ void M68kCPU::execGroup4(uint16_t op) {
         return;
     }
 
-    // MOVE from SR (0x40C0)
+    // MOVE from SR (0x40C0) / MOVE from CCR (0x42C0, 68010+)
     if ((op & 0xFFC0) == 0x40C0) {
         EA ea = decodeEA(mode, reg, 2);
         writeEA(ea, 2, sr);
+        return;
+    }
+    if ((op & 0xFFC0) == 0x42C0) {
+        EA ea = decodeEA(mode, reg, 2);
+        writeEA(ea, 2, sr & 0x00FFu);
         return;
     }
     // MOVE to CCR (0x44C0)

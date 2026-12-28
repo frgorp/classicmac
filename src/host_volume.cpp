@@ -114,7 +114,58 @@ static bool readAllBytes(const fs::path& p, std::vector<uint8_t>& out, size_t ma
     return in.good() || in.eof();
 }
 
+static bool isHiddenSegment(const fs::path& rel) {
+    for (const auto& part : rel) {
+        std::string s = part.string();
+        if (!s.empty() && s[0] == '.') return true;
+    }
+    return false;
+}
+
 } // namespace
+
+uint64_t HostVolume::computeFingerprint(const std::string& dirPath) {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    std::error_code ec;
+    fs::path dir(dirPath);
+    if (!fs::is_directory(dir, ec)) return 0;
+
+    std::vector<std::pair<std::string, uint64_t>> items;
+    auto opts = fs::directory_options::skip_permission_denied;
+    for (auto it = fs::recursive_directory_iterator(dir, opts, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (it.depth() > 4) { it.disable_recursion_pending(); continue; }
+        fs::path rel = it->path().lexically_relative(dir);
+        if (isHiddenSegment(rel)) {
+            if (it->is_directory(ec)) it.disable_recursion_pending();
+            continue;
+        }
+        if (!it->is_regular_file(ec)) continue;
+        std::string relStr = rel.generic_string();
+        uint64_t sz = it->file_size(ec);
+        auto wt = it->last_write_time(ec);
+        uint64_t ts = static_cast<uint64_t>(wt.time_since_epoch().count());
+        items.push_back({relStr, (sz << 1) ^ ts});
+    }
+    std::sort(items.begin(), items.end());
+    mix(items.size());
+    for (const auto& kv : items) {
+        for (unsigned char c : kv.first) mix(c);
+        mix(kv.second);
+    }
+    return h;
+}
+
+bool HostVolume::refreshIfChanged(MountedVolume& vol, std::string& errorMsg) {
+    if (!vol.isHostBacked || vol.hostDir.empty()) return false;
+    uint64_t fp = computeFingerprint(vol.hostDir);
+    if (fp == vol.hostFingerprint) return false;
+    return refresh(vol, errorMsg);
+}
 
 bool HostVolume::mountDirectory(const std::string& dirPath, const std::string& volumeName,
                                 MountedVolume& outVol, std::string& errorMsg) {
@@ -169,38 +220,50 @@ bool HostVolume::refresh(MountedVolume& vol, std::string& errorMsg) {
 
     auto metaMap = loadMetaMap(dir);
 
-    // Collect regular files sorted by name
-    std::vector<fs::directory_entry> entries;
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        if (ec) break;
-        if (!entry.is_regular_file(ec)) continue;
-        std::string fname = entry.path().filename().string();
-        if (fname == kMetaFilename) continue;
-        // Skip sidecar "<base>.rsrc" if sibling "<base>" exists (it gets attached as Resource Fork!)
-        if (hasSuffixCI(fname, ".rsrc") && fname.size() > 5) {
-            std::string baseName = fname.substr(0, fname.size() - 5);
-            if (fs::exists(dir / baseName, ec)) continue;
+    // Collect regular files recursively (up to depth 4, skipping hidden '.' dirs/files) sorted by relative path
+    struct FoundFile {
+        fs::path fullPath;
+        std::string relName;
+    };
+    std::vector<FoundFile> entries;
+    auto opts = fs::directory_options::skip_permission_denied;
+    for (auto it = fs::recursive_directory_iterator(dir, opts, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (it.depth() > 4) { it.disable_recursion_pending(); continue; }
+        fs::path rel = it->path().lexically_relative(dir);
+        if (isHiddenSegment(rel)) {
+            if (it->is_directory(ec)) it.disable_recursion_pending();
+            continue;
         }
-        entries.push_back(entry);
+        if (!it->is_regular_file(ec)) continue;
+        std::string relName = rel.generic_string();
+        if (relName == kMetaFilename) continue;
+        // Skip sidecar "<base>.rsrc" if sibling "<base>" exists (it gets attached as Resource Fork!)
+        if (hasSuffixCI(relName, ".rsrc") && relName.size() > 5) {
+            fs::path sibling = it->path().parent_path() / it->path().stem();
+            if (fs::exists(sibling, ec)) continue;
+        }
+        entries.push_back({it->path(), relName});
     }
 
-    std::sort(entries.begin(), entries.end(), [](const fs::directory_entry& a, const fs::directory_entry& b) {
-        return toLowerCopy(a.path().filename().string()) < toLowerCopy(b.path().filename().string());
+    std::sort(entries.begin(), entries.end(), [](const FoundFile& a, const FoundFile& b) {
+        return toLowerCopy(a.relName) < toLowerCopy(b.relName);
     });
 
     vol.files.clear();
     vol.totalBytes = 0;
 
     for (const auto& entry : entries) {
-        std::string fname = entry.path().filename().string();
+        const std::string& fname = entry.relName;
         MacFileRecord f;
         f.name = fname;
-        f.hostPath = entry.path().string();
+        f.hostPath = entry.fullPath.string();
 
-        readAllBytes(entry.path(), f.dataFork);
+        readAllBytes(entry.fullPath, f.dataFork);
 
-        // Attach matching "<name>.rsrc" sidecar if present
-        fs::path sidecar = dir / (fname + ".rsrc");
+        // Attach matching "<path>.rsrc" sidecar if present
+        fs::path sidecar = entry.fullPath;
+        sidecar += ".rsrc";
         if (fs::exists(sidecar, ec) && fs::is_regular_file(sidecar, ec)) {
             readAllBytes(sidecar, f.resourceFork);
         }
@@ -235,7 +298,7 @@ bool HostVolume::refresh(MountedVolume& vol, std::string& errorMsg) {
 
 #ifndef _WIN32
         // On POSIX hosts, respect host execute permission bit as default hint
-        auto status = fs::status(entry.path(), ec);
+        auto status = fs::status(entry.fullPath, ec);
         if (!ec && (status.permissions() & fs::perms::owner_exec) != fs::perms::none) {
             f.executable = true;
             f.fileType = fourCC("APPL");
@@ -256,6 +319,7 @@ bool HostVolume::refresh(MountedVolume& vol, std::string& errorMsg) {
         vol.totalBytes += static_cast<uint32_t>(f.dataFork.size() + f.resourceFork.size());
         vol.files.push_back(std::move(f));
     }
+    vol.hostFingerprint = computeFingerprint(vol.hostDir);
     return true;
 }
 

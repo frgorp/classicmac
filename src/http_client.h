@@ -31,8 +31,14 @@ public:
     static std::string proxyUrl();
 
     // Perform an HTTP/HTTPS GET or POST (application/x-www-form-urlencoded) request
+    // (automatically retains cookies across navigations & redirects)
     static HttpResponse get(const std::string& url, int timeoutSec = 15);
     static HttpResponse post(const std::string& url, const std::string& formBody, int timeoutSec = 25);
+
+    // Cross-platform session Cookie Jar (RFC 6265 subset)
+    static void storeSetCookie(const std::string& requestUrl, const std::string& setCookieHeader);
+    static std::string cookieHeaderForUrl(const std::string& requestUrl);
+    static void clearCookies();
 
     // Resolve a relative href against a base URL (handles absolute, //proto, /root, relative)
     static std::string resolveUrl(const std::string& baseUrl, const std::string& href);

@@ -301,7 +301,9 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     // Auto-mount persistent host directory volume if configured in classicmac.ini or --shared-dir
     if (!hostVolumeDir_.empty()) {
         std::string msg;
-        desktop_.mountHostDirectory(hostVolumeDir_, hostVolumeName_, msg, false);
+        if (!desktop_.mountHostDirectory(hostVolumeDir_, hostVolumeName_, msg, false)) {
+            alertMsg_ = msg;
+        }
     }
 
     if (!opts_.openFile.empty()) {

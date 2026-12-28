@@ -947,6 +947,7 @@ struct JsExecContext {
     std::chrono::steady_clock::time_point deadline;
     std::string writtenHtml;
     std::string newTitle;
+    std::string pageUrl;
     std::vector<std::string>* consoleLog = nullptr;
 };
 
@@ -995,7 +996,28 @@ static JSValue jsNoOpStub(JSContext*, JSValueConst, int, JSValueConst*) {
     return JS_NULL;
 }
 
+static JSValue jsGetCookie(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    auto* jctx = static_cast<JsExecContext*>(JS_GetContextOpaque(ctx));
+    std::string hdr = (jctx && !jctx->pageUrl.empty()) ? HttpClient::cookieHeaderForUrl(jctx->pageUrl) : std::string();
+    return JS_NewString(ctx, hdr.c_str());
+}
+
+static JSValue jsSetCookie(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    auto* jctx = static_cast<JsExecContext*>(JS_GetContextOpaque(ctx));
+    if (jctx && !jctx->pageUrl.empty() && argc >= 1) {
+        const char* s = JS_ToCString(ctx, argv[0]);
+        if (s) {
+            HttpClient::storeSetCookie(jctx->pageUrl, s);
+            JS_FreeCString(ctx, s);
+        }
+    }
+    return JS_UNDEFINED;
+}
+
 static void setupBrowserGlobals(JSContext* ctx, const std::string& url, const std::string& title) {
+    if (auto* jctx = static_cast<JsExecContext*>(JS_GetContextOpaque(ctx))) {
+        jctx->pageUrl = url;
+    }
     JSValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global, "window", JS_DupValue(ctx, global));
     JS_SetPropertyStr(ctx, global, "self",   JS_DupValue(ctx, global));
@@ -1017,6 +1039,12 @@ static void setupBrowserGlobals(JSContext* ctx, const std::string& url, const st
     JS_SetPropertyStr(ctx, doc, "write",    JS_NewCFunction(ctx, jsDocWrite, "write", 1));
     JS_SetPropertyStr(ctx, doc, "writeln",  JS_NewCFunction(ctx, jsDocWriteln, "writeln", 1));
     JS_SetPropertyStr(ctx, doc, "getElementById", JS_NewCFunction(ctx, jsNoOpStub, "getElementById", 1));
+    JSAtom cookieAtom = JS_NewAtom(ctx, "cookie");
+    JS_DefinePropertyGetSet(ctx, doc, cookieAtom,
+                            JS_NewCFunction(ctx, jsGetCookie, "get cookie", 0),
+                            JS_NewCFunction(ctx, jsSetCookie, "set cookie", 1),
+                            JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+    JS_FreeAtom(ctx, cookieAtom);
     JS_SetPropertyStr(ctx, global, "document", doc);
 
     JSValue con = JS_NewObject(ctx);

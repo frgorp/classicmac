@@ -26,6 +26,7 @@ struct MountedVolume {
     std::string format; // "HFS", "MFS", "MacBinary", "ResourceFork", "StuffIt", "Host Folder", "Virtual"
     bool isHostBacked = false;
     std::string hostDir;
+    uint64_t hostFingerprint = 0;
     uint32_t totalBytes = 0;
     uint32_t freeBytes = 0;
     std::vector<MacFileRecord> files;

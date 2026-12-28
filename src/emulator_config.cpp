@@ -49,6 +49,10 @@ bool EmulatorConfig::parseString(const std::string& content) {
         if (eq == std::string::npos) continue;
         std::string key = toLowerStr(trimWS(t.substr(0, eq)));
         std::string val = trimWS(t.substr(eq + 1));
+        if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') ||
+                                (val.front() == '\'' && val.back() == '\''))) {
+            val = val.substr(1, val.size() - 2);
+        }
 
         if (section == "display" || section.empty()) {
             if (key == "color_mode") colorMode = parseBool(val, colorMode);

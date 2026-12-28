@@ -22,6 +22,13 @@ public:
     // Re-scan an already mounted host-backed volume from disk.
     static bool refresh(MountedVolume& vol, std::string& errorMsg);
 
+    // Lightweight change check: only re-scans if files were added, removed, or modified on host.
+    // Returns true if the volume contents changed.
+    static bool refreshIfChanged(MountedVolume& vol, std::string& errorMsg);
+
+    // Compute lightweight directory fingerprint (names + sizes + modification times).
+    static uint64_t computeFingerprint(const std::string& dirPath);
+
     // Toggle/set the executable bit on a file inside a mounted volume (persists to
     // .classicmac_meta.ini and POSIX +x permissions when vol.isHostBacked is true).
     static bool setExecutable(MountedVolume& vol, size_t fileIdx, bool executable, std::string& errorMsg);

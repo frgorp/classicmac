@@ -1226,6 +1226,13 @@ void MacDesktop::tick() {
         }
     }
     if ((frameCount_ % 60) == 0) {
+        // Live-sync any mounted host-backed folders (only reloads if directory fingerprint changed!)
+        for (auto& mv : mountedVolumes_) {
+            if (mv.isHostBacked) {
+                std::string err;
+                HostVolume::refreshIfChanged(mv, err);
+            }
+        }
         dirty_ = true;
     }
 
@@ -2349,11 +2356,36 @@ void MacDesktop::launchVolumeFile(const MacFileRecord& f) {
 
     if (tryLaunchRF(f.resourceFork)) return;
 
+    // Check archives & disk images BEFORE attempting raw 68000 execution!
+    if (!f.dataFork.empty() &&
+        (ArchiveExtractor::isArchiveFilename(f.name) || ArchiveExtractor::isArchiveBuffer(f.dataFork, f.name))) {
+        std::string msg;
+        extractArchiveBuffer(f.dataFork, f.name, msg);
+        return;
+    }
+    if (!f.dataFork.empty()) {
+        MountedVolume innerVol;
+        std::string innerErr;
+        if (DiskLoader::parseHFS(f.dataFork, innerVol) || DiskLoader::parseMFS(f.dataFork, innerVol)) {
+            int idx = static_cast<int>(mountedVolumes_.size());
+            mountedVolumes_.push_back(std::move(innerVol));
+            const auto& mv = mountedVolumes_.back();
+            desktopIcons_.push_back({mv.name, qd_.screenWidth() - 56, 98 + idx * 62, 2, idx, false});
+            openOrFocusWindow(DeskWinKind::FinderVolume, mv.name, defaultRectForKind(DeskWinKind::FinderVolume), idx);
+            showToast("Mounted disk image: " + mv.name);
+            return;
+        }
+    }
+
     // If marked executable (+x / APPL), also accept raw .rsrc, MacBinary, or raw 68000 machine code!
     if (f.executable || f.fileType == fourCC("APPL")) {
         if (tryLaunchRF(f.dataFork)) return;
         MacFileRecord mb;
         if (DiskLoader::parseMacBinary(f.dataFork, mb) && tryLaunchRF(mb.resourceFork)) return;
+        if (f.dataFork.size() >= 8 && std::memcmp(f.dataFork.data(), "Joy!peff", 8) == 0) {
+            showToast(f.name + " is a PowerPC-only binary (Joy!peff); ClassicMac runs 68000 apps.");
+            return;
+        }
         if (f.executable && !f.dataFork.empty()) {
             // Wrap raw 68000 binary bytes into a synthetic CODE 0 / CODE 1 ResourceFork
             ResourceFork synth;
@@ -2921,8 +2953,14 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
                     openOrFocusWindow(DeskWinKind::FinderHD, "Macintosh HD", {52, 24, 286, 424});
                 } else if (ic.iconKind == 1) {
                     showToast("Trash is empty.");
-                } else if (ic.iconKind == 2 && ic.volumeIndex >= 0) {
-                    openOrFocusWindow(DeskWinKind::FinderVolume, ic.label, {68, 48, 296, 430}, ic.volumeIndex);
+                } else if (ic.iconKind == 2 && ic.volumeIndex >= 0 &&
+                           ic.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
+                    if (mountedVolumes_[ic.volumeIndex].isHostBacked) {
+                        std::string err;
+                        HostVolume::refresh(mountedVolumes_[ic.volumeIndex], err);
+                    }
+                    openOrFocusWindow(DeskWinKind::FinderVolume, ic.label,
+                                      defaultRectForKind(DeskWinKind::FinderVolume), ic.volumeIndex);
                 }
             } else {
                 dragIconIdx_ = static_cast<int>(i);

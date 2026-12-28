@@ -456,6 +456,13 @@ uint32_t Toolbox::loadCodeSegment(int16_t segID) {
     const ResourceEntry* res = appResources_.find(fourCC("CODE"), segID);
     if (!res || res->data.size() < 4) return 0;
 
+    // Detect System 7 dcmp-compressed CODE resource (magic 0xA89F6572)
+    if (res->data.size() >= 12 && res->data[0] == 0xA8 && res->data[1] == 0x9F &&
+        res->data[2] == 0x65 && res->data[3] == 0x72) {
+        cpu_.lastError = "CODE " + std::to_string(segID) + " uses System 7 dcmp resource compression";
+        return 0;
+    }
+
     // Standard Classic Mac CODE segment has a 4-byte header (offset to first JT entry, num entries).
     // MPW / THINK C / CodeWarrior 32-bit "far model" CODE segments start with 0xFFFF and use a 40-byte header.
     size_t hdrLen = 4;
@@ -468,16 +475,23 @@ uint32_t Toolbox::loadCodeSegment(int16_t segID) {
     mem_.writeBytes(codeAddr, res->data.data() + hdrLen, codeLen);
     loadedSegments_[segID] = codeAddr;
 
-    // Patch jump table entries referencing this segID
+    // Patch jump table entries referencing this segID (both standard & 32-bit far-model formats)
     if (jtAddr_ && jtSize_ >= 8) {
         for (uint32_t off = 0; off + 8 <= jtSize_; off += 8) {
             uint32_t eAddr = jtAddr_ + off;
-            uint16_t pushOp = mem_.read16(eAddr + 2);
-            uint16_t eSeg   = mem_.read16(eAddr + 4);
-            uint16_t trapOp = mem_.read16(eAddr + 6);
-            if (pushOp == 0x3F3C && trapOp == 0xA9F0 && static_cast<int16_t>(eSeg) == segID) {
-                uint16_t entryOffset = mem_.read16(eAddr + 0);
-                uint32_t target = codeAddr + entryOffset;
+            uint16_t w0 = mem_.read16(eAddr + 0);
+            uint16_t w1 = mem_.read16(eAddr + 2);
+            uint16_t w2 = mem_.read16(eAddr + 4);
+            uint16_t w3 = mem_.read16(eAddr + 6);
+            if (w1 == 0x3F3C && w3 == 0xA9F0 && static_cast<int16_t>(w2) == segID) {
+                uint32_t target = codeAddr + w0;
+                mem_.write16(eAddr + 0, static_cast<uint16_t>(segID));
+                mem_.write16(eAddr + 2, 0x4EF9); // JMP xxx.L
+                mem_.write32(eAddr + 4, target);
+            } else if (w1 == 0xA9F0 && static_cast<int16_t>(w0) == segID) {
+                // Far-model JT entry: [segID:2] [0xA9F0] [entryOffset:4]
+                uint32_t entryOff32 = (static_cast<uint32_t>(w2) << 16) | w3;
+                uint32_t target = codeAddr + entryOff32;
                 mem_.write16(eAddr + 0, static_cast<uint16_t>(segID));
                 mem_.write16(eAddr + 2, 0x4EF9); // JMP xxx.L
                 mem_.write32(eAddr + 4, target);
@@ -773,8 +787,14 @@ void Toolbox::drawCrashDialog() {
     std::string errLine = cpu_.lastError;
     if (errLine.size() > 54) errLine = errLine.substr(0, 51) + "...";
     qd_.drawStringAt(static_cast<int16_t>(bx + 60), static_cast<int16_t>(by + 66), errLine);
-    qd_.drawStringAt(static_cast<int16_t>(bx + 60), static_cast<int16_t>(by + 84),
-                     "Press Ctrl+D for Debugger, or click Return to Finder.");
+    std::string hintLine = "Press Ctrl+D for Debugger, or click Return to Finder.";
+    if (!trapLog_.empty()) {
+        const auto& lt = trapLog_.back();
+        char tbuf[80];
+        std::snprintf(tbuf, sizeof(tbuf), "Last trap: $%04X (%s) | Ctrl+D Debugger", lt.trap, lt.name.c_str());
+        hintLine = tbuf;
+    }
+    qd_.drawStringAt(static_cast<int16_t>(bx + 60), static_cast<int16_t>(by + 84), hintLine);
 
     MacRect btn = {static_cast<int16_t>(by + bh - 34), static_cast<int16_t>(bx + bw - 142),
                    static_cast<int16_t>(by + bh - 14), static_cast<int16_t>(bx + bw - 16)};
