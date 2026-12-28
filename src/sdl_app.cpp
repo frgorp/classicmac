@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -406,6 +407,111 @@ bool saveFramebufferPPM(const Memory& mem, const QuickDraw& qd, const std::strin
     f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
     return f.good();
 }
+
+namespace {
+
+uint32_t pngCrc32(const uint8_t* data, size_t len) {
+    static uint32_t table[256];
+    static bool init = false;
+    if (!init) {
+        for (uint32_t i = 0; i < 256u; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            table[i] = c;
+        }
+        init = true;
+    }
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) c = table[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+bool writeRGBToPNGFile(const std::string& path, int w, int h, const uint8_t* rgb) {
+    if (w <= 0 || h <= 0 || !rgb) return false;
+    const size_t stride = static_cast<size_t>(w) * 3u;
+    std::vector<uint8_t> raw;
+    raw.reserve(static_cast<size_t>(h) * (stride + 1u));
+    uint32_t s1 = 1u, s2 = 0u;
+    for (int y = 0; y < h; ++y) {
+        raw.push_back(0u); // PNG filter type 0 (None)
+        s1 = (s1 + 0u) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+        const uint8_t* row = rgb + static_cast<size_t>(y) * stride;
+        raw.insert(raw.end(), row, row + stride);
+        for (size_t i = 0; i < stride; ++i) {
+            s1 += row[i];
+            if (s1 >= 65521u) s1 -= 65521u;
+            s2 += s1;
+            if (s2 >= 65521u) s2 -= 65521u;
+        }
+    }
+    // RFC 1950 + RFC 1951 valid uncompressed deflate stream (zero external deps on all OSes!)
+    std::vector<uint8_t> zbuf;
+    zbuf.reserve(raw.size() + (raw.size() / 65535u + 1u) * 5u + 6u);
+    zbuf.push_back(0x78u);
+    zbuf.push_back(0x01u);
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t chunk = std::min<size_t>(65535u, raw.size() - pos);
+        bool finalBlk = (pos + chunk >= raw.size());
+        uint16_t len16 = static_cast<uint16_t>(chunk);
+        uint16_t nlen16 = static_cast<uint16_t>(~len16);
+        zbuf.push_back(finalBlk ? 0x01u : 0x00u);
+        zbuf.push_back(static_cast<uint8_t>(len16 & 0xFFu));
+        zbuf.push_back(static_cast<uint8_t>((len16 >> 8) & 0xFFu));
+        zbuf.push_back(static_cast<uint8_t>(nlen16 & 0xFFu));
+        zbuf.push_back(static_cast<uint8_t>((nlen16 >> 8) & 0xFFu));
+        zbuf.insert(zbuf.end(), raw.begin() + static_cast<ptrdiff_t>(pos),
+                    raw.begin() + static_cast<ptrdiff_t>(pos + chunk));
+        pos += chunk;
+    }
+    uint32_t adler = (s2 << 16) | s1;
+    zbuf.push_back(static_cast<uint8_t>((adler >> 24) & 0xFFu));
+    zbuf.push_back(static_cast<uint8_t>((adler >> 16) & 0xFFu));
+    zbuf.push_back(static_cast<uint8_t>((adler >> 8)  & 0xFFu));
+    zbuf.push_back(static_cast<uint8_t>(adler & 0xFFu));
+
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    static constexpr uint8_t kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    f.write(reinterpret_cast<const char*>(kSig), 8);
+
+    auto writeChunk = [&](const char tag[4], const uint8_t* body, size_t len) {
+        uint8_t lenBE[4] = {
+            static_cast<uint8_t>((len >> 24) & 0xFFu),
+            static_cast<uint8_t>((len >> 16) & 0xFFu),
+            static_cast<uint8_t>((len >> 8)  & 0xFFu),
+            static_cast<uint8_t>(len & 0xFFu)
+        };
+        std::vector<uint8_t> crcBuf(4u + len);
+        std::memcpy(crcBuf.data(), tag, 4u);
+        if (len > 0 && body) std::memcpy(crcBuf.data() + 4u, body, len);
+        uint32_t crc = pngCrc32(crcBuf.data(), crcBuf.size());
+        uint8_t crcBE[4] = {
+            static_cast<uint8_t>((crc >> 24) & 0xFFu),
+            static_cast<uint8_t>((crc >> 16) & 0xFFu),
+            static_cast<uint8_t>((crc >> 8)  & 0xFFu),
+            static_cast<uint8_t>(crc & 0xFFu)
+        };
+        f.write(reinterpret_cast<const char*>(lenBE), 4);
+        f.write(reinterpret_cast<const char*>(crcBuf.data()), static_cast<std::streamsize>(crcBuf.size()));
+        f.write(reinterpret_cast<const char*>(crcBE), 4);
+    };
+
+    uint8_t ihdr[13] = {
+        static_cast<uint8_t>((w >> 24) & 0xFFu), static_cast<uint8_t>((w >> 16) & 0xFFu),
+        static_cast<uint8_t>((w >> 8)  & 0xFFu), static_cast<uint8_t>(w & 0xFFu),
+        static_cast<uint8_t>((h >> 24) & 0xFFu), static_cast<uint8_t>((h >> 16) & 0xFFu),
+        static_cast<uint8_t>((h >> 8)  & 0xFFu), static_cast<uint8_t>(h & 0xFFu),
+        8u, 2u, 0u, 0u, 0u
+    };
+    writeChunk("IHDR", ihdr, sizeof(ihdr));
+    writeChunk("IDAT", zbuf.data(), zbuf.size());
+    writeChunk("IEND", nullptr, 0);
+    return f.good();
+}
+
+} // namespace
 
 // =========================================================================
 // ClassicMacApp (SDL2 + OpenGL 2.0 + Dear ImGui)
@@ -1170,15 +1276,42 @@ void ClassicMacApp::triggerLoadShaderFile() {
 }
 
 void ClassicMacApp::triggerSaveScreenshot() {
-    auto res = nativeSaveFileDialog("Save Screenshot (PPM)", "classicmac.ppm", "PPM Images", "*.ppm");
+    auto res = nativeSaveFileDialog("Save Screenshot (PNG/PPM)", "classicmac.png", "PNG Images", "*.png");
     if (res.nativeAvailable) {
         if (res.accepted) executeFileAction(2, res.path);
         return;
     }
     fileModalMode_ = 2;
-    std::strncpy(fileModalPath_, "classicmac.ppm", sizeof(fileModalPath_) - 1);
+    std::strncpy(fileModalPath_, "classicmac.png", sizeof(fileModalPath_) - 1);
     fileModalError_.clear();
     showFileModal_ = true;
+}
+
+bool ClassicMacApp::saveQuickScreenshotPNG() {
+    std::time_t nowT = std::time(nullptr);
+    std::tm tmBuf{};
+#ifdef _WIN32
+    localtime_s(&tmBuf, &nowT);
+#else
+    localtime_r(&nowT, &tmBuf);
+#endif
+    char fname[96];
+    std::snprintf(fname, sizeof(fname), "classicmac_screenshot_%04d%02d%02d_%02d%02d%02d.png",
+                  tmBuf.tm_year + 1900, tmBuf.tm_mon + 1, tmBuf.tm_mday,
+                  tmBuf.tm_hour, tmBuf.tm_min, tmBuf.tm_sec);
+    const PPCColorCursor* colCur = nullptr;
+    const MacCursor* curPtr = resolveActiveCursor(desktop_, tb_, &colCur);
+    std::vector<uint8_t> rgb;
+    buildRGBFramebuffer(mem_, qd_, phosphor_, curPtr, desktop_.cursorPos(), rgb, colCur);
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
+    if (writeRGBToPNGFile(fname, sw, sh, rgb.data())) {
+        screenshotNotice_ = std::string("Saved ") + fname;
+        screenshotNoticeUntilMs_ = static_cast<uint64_t>(SDL_GetTicks64()) + 4000u;
+        return true;
+    }
+    alertMsg_ = std::string("Failed to save screenshot to ") + fname;
+    return false;
 }
 
 void ClassicMacApp::executeFileAction(int mode, const std::string& path) {
@@ -1191,10 +1324,25 @@ void ClassicMacApp::executeFileAction(int mode, const std::string& path) {
         if (shaders_.loadCustomFragmentFile(path, err)) customShaderPath_ = path;
         else alertMsg_ = err;
     } else if (mode == 2) {
-        const MacCursor* curPtr = resolveActiveCursor(desktop_, tb_);
-        const auto* scanMod = shaders_.findModifier("scanlines");
-        bool scanOn = scanMod && scanMod->enabled;
-        if (!saveFramebufferPPM(mem_, qd_, path, scale_, phosphor_, scanOn, curPtr, desktop_.cursorPos())) {
+        const PPCColorCursor* colCur = nullptr;
+        const MacCursor* curPtr = resolveActiveCursor(desktop_, tb_, &colCur);
+        bool isPng = (path.size() >= 4 &&
+                      (path.substr(path.size() - 4) == ".png" || path.substr(path.size() - 4) == ".PNG"));
+        bool ok = false;
+        if (isPng) {
+            std::vector<uint8_t> rgb;
+            buildRGBFramebuffer(mem_, qd_, phosphor_, curPtr, desktop_.cursorPos(), rgb, colCur);
+            ok = writeRGBToPNGFile(path, static_cast<int>(mem_.screenWidth()),
+                                   static_cast<int>(mem_.screenHeight()), rgb.data());
+        } else {
+            const auto* scanMod = shaders_.findModifier("scanlines");
+            bool scanOn = scanMod && scanMod->enabled;
+            ok = saveFramebufferPPM(mem_, qd_, path, scale_, phosphor_, scanOn, curPtr, desktop_.cursorPos());
+        }
+        if (ok) {
+            screenshotNotice_ = "Saved " + path;
+            screenshotNoticeUntilMs_ = static_cast<uint64_t>(SDL_GetTicks64()) + 4000u;
+        } else {
             alertMsg_ = "Failed to save screenshot to " + path;
         }
     } else if (mode == 3) {
@@ -1280,6 +1428,11 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
         // Fullscreen Immersive Mode toggle (Ctrl+Shift+F works globally!)
         if (ctrl && shift && !alt && sym == SDLK_f) {
             setImmersiveMode(!immersiveMode_);
+            return;
+        }
+        // Quick PNG Screenshot (Ctrl+Shift+S works globally!)
+        if (ctrl && shift && !alt && sym == SDLK_s) {
+            saveQuickScreenshotPNG();
             return;
         }
 
@@ -1537,6 +1690,20 @@ void ClassicMacApp::renderMainMenuBar() {
     if (!ImGui::BeginMainMenuBar()) return;
     menuBarH_ = static_cast<int>(ImGui::GetWindowHeight());
 
+    if (ImGui::BeginMenu("File")) {
+        if (ImGui::MenuItem("Open Mac App or Disk Image...", "Ctrl+O")) triggerOpenMacFile();
+        if (ImGui::MenuItem("Extract Archive (.sit, .hqx)...")) triggerExtractArchive();
+        if (ImGui::MenuItem("Mount Host Folder as Volume...")) triggerMountHostFolder();
+        ImGui::Separator();
+        if (ImGui::MenuItem("Save Screenshot...", "Ctrl+Shift+S")) saveQuickScreenshotPNG();
+        if (ImGui::MenuItem("Save Screenshot As (PNG/PPM)...")) triggerSaveScreenshot();
+        ImGui::Separator();
+        if (ImGui::MenuItem("Save Settings (classicmac.ini)")) saveConfigNow(true);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Quit", "Ctrl+Q")) running_ = false;
+        ImGui::EndMenu();
+    }
+
     if (ImGui::BeginMenu("Emulator")) {
         if (ImGui::MenuItem("Open Mac App or Disk Image...", "Ctrl+O")) triggerOpenMacFile();
         if (ImGui::MenuItem("Extract Archive (.sit, .hqx)...")) triggerExtractArchive();
@@ -1593,7 +1760,7 @@ void ClassicMacApp::renderMainMenuBar() {
         if (ImGui::MenuItem("Cut to Host Clipboard", "Ctrl+X")) desktop_.cutToHostClipboard();
         if (ImGui::MenuItem("Paste from Host Clipboard", "Ctrl+V")) desktop_.pasteFromHostClipboard();
         ImGui::Separator();
-        if (ImGui::MenuItem("Save Screenshot (PPM)...")) triggerSaveScreenshot();
+        if (ImGui::MenuItem("Save Screenshot (PNG)...", "Ctrl+Shift+S")) saveQuickScreenshotPNG();
         ImGui::Separator();
         if (ImGui::MenuItem("Quit", "Ctrl+Q")) running_ = false;
         ImGui::EndMenu();
@@ -1742,7 +1909,11 @@ void ClassicMacApp::renderStatusBar(int winW, int winH) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 3.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     if (ImGui::Begin("##StatusBar", nullptr, flags)) {
-        ImGui::TextUnformatted(desktop_.statusText().c_str());
+        if (!screenshotNotice_.empty() && static_cast<uint64_t>(SDL_GetTicks64()) < screenshotNoticeUntilMs_) {
+            ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f), "%s", screenshotNotice_.c_str());
+        } else {
+            ImGui::TextUnformatted(desktop_.statusText().c_str());
+        }
         ImGui::SameLine(std::max(280.0f, static_cast<float>(winW) - 240.0f));
         ImGui::TextDisabled("SDL2+GL | Audio: %s", audio_.isMuted() ? "Muted" : audio_.driverName().c_str());
     }
@@ -2112,8 +2283,15 @@ void ClassicMacApp::renderDebuggerWindow() {
             }
             ImGui::SameLine();
             ImGui::TextDisabled("BPs: %zu", cpu_.breakpoints().size());
-            ImGui::TextDisabled("Live 68k Disassembly (@ PC — click . / B to toggle BP):");
-            uint32_t dpc = cpu_.pc & 0x00FFFFFFu;
+            if (m68kDisasmPin_) {
+                ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "Pinned Disassembly @ $%06X", m68kDisasmAddr_);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Follow PC##68")) m68kDisasmPin_ = false;
+            } else {
+                ImGui::TextDisabled("Live 68k Disassembly (@ PC — click . / B to toggle BP):");
+            }
+            uint32_t livePc68 = cpu_.pc & 0x00FFFFFFu;
+            uint32_t dpc = m68kDisasmPin_ ? (m68kDisasmAddr_ & 0x00FFFFFEu) : livePc68;
             for (int i = 0; i < 12 && dpc < ROM_BASE + ROM_SIZE - 4; ++i) {
                 uint32_t nextPc = dpc + 2;
                 std::string ins = cpu_.disassemble(dpc, &nextPc);
@@ -2126,7 +2304,8 @@ void ClassicMacApp::renderDebuggerWindow() {
                 if (hasBp) ImGui::PopStyleColor();
                 ImGui::PopID();
                 ImGui::SameLine();
-                if (i == 0) ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.35f, 1.0f), "> $%06X: %s", dpc, ins.c_str());
+                if (dpc == livePc68) ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.35f, 1.0f), "> $%06X: %s", dpc, ins.c_str());
+                else if (m68kDisasmPin_ && i == 0) ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "* $%06X: %s", dpc, ins.c_str());
                 else ImGui::Text("  $%06X: %s", dpc, ins.c_str());
                 dpc = (nextPc > dpc) ? nextPc : (dpc + 2);
             }
@@ -2237,6 +2416,56 @@ void ClassicMacApp::renderDebuggerWindow() {
                         ImGui::PopID();
                     }
                     if (removeAddr != 0xFFFFFFFFu) cpu_.removeWatchpoint(removeAddr);
+                    ImGui::EndTabItem();
+                }
+
+                if (ImGui::BeginTabItem("Hotspots##68")) {
+                    bool prof68 = cpu_.profilerEnabled();
+                    if (ImGui::Checkbox("Enable Profiler (0% overhead when off)##68", &prof68)) {
+                        cpu_.setProfilerEnabled(prof68);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Reset##prof68")) cpu_.clearProfileSamples();
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("Samples: %llu", static_cast<unsigned long long>(cpu_.profileTotalSamples()));
+                    ImGui::Separator();
+                    auto spots = cpu_.topHotspots(15);
+                    uint64_t totalS = std::max<uint64_t>(1u, cpu_.profileTotalSamples());
+                    if (spots.empty()) {
+                        ImGui::TextDisabled(prof68 ? "(waiting for 68k execution samples...)" : "(enable profiler above to record top 15 hotspots)");
+                    } else if (ImGui::BeginTable("##Hotspots68Tbl", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("PC", ImGuiTableColumnFlags_WidthFixed, 68.0f);
+                        ImGui::TableSetupColumn("Instruction / Trap", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+                        ImGui::TableSetupColumn("Samples", ImGuiTableColumnFlags_WidthFixed, 64.0f);
+                        ImGui::TableSetupColumn("%", ImGuiTableColumnFlags_WidthFixed, 84.0f);
+                        ImGui::TableSetupColumn("Act", ImGuiTableColumnFlags_WidthFixed, 44.0f);
+                        ImGui::TableHeadersRow();
+                        for (size_t hi = 0; hi < spots.size(); ++hi) {
+                            uint32_t hpc = spots[hi].first;
+                            uint64_t hcnt = spots[hi].second;
+                            float frac = static_cast<float>(static_cast<double>(hcnt) / static_cast<double>(totalS));
+                            uint16_t op = mem_.read16(hpc);
+                            std::string sym = ((op & 0xF000u) == 0xA000u)
+                                                  ? Toolbox::trapName(op)
+                                                  : cpu_.disassemble(hpc);
+                            ImGui::TableNextRow();
+                            ImGui::TableSetColumnIndex(0); ImGui::Text("$%06X", hpc);
+                            ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(sym.c_str());
+                            ImGui::TableSetColumnIndex(2); ImGui::Text("%llu", static_cast<unsigned long long>(hcnt));
+                            ImGui::TableSetColumnIndex(3);
+                            char pbuf[24];
+                            std::snprintf(pbuf, sizeof(pbuf), "%.1f%%", frac * 100.0f);
+                            ImGui::ProgressBar(frac, ImVec2(-1.0f, 0.0f), pbuf);
+                            ImGui::TableSetColumnIndex(4);
+                            ImGui::PushID(static_cast<int>(0x68900000u + hi));
+                            if (ImGui::SmallButton("Jump")) {
+                                m68kDisasmPin_ = true;
+                                m68kDisasmAddr_ = hpc;
+                            }
+                            ImGui::PopID();
+                        }
+                        ImGui::EndTable();
+                    }
                     ImGui::EndTabItem();
                 }
                 ImGui::EndTabBar();
@@ -2421,7 +2650,9 @@ void ClassicMacApp::renderDebuggerWindow() {
             // Split panes: Left (Registers + Disassembly/Breakpoints), Right (Call Stack + PEF/Imports + Trace)
             ImGui::BeginChild("##PpcLeft", ImVec2(ImGui::GetContentRegionAvail().x * 0.56f, 0), true);
             if (ImGui::BeginTabBar("##PpcLeftTabs")) {
-                if (ImGui::BeginTabItem("Disassembly & Breakpoints")) {
+                ImGuiTabItemFlags disFlags = ppcFocusDisasmTab_ ? ImGuiTabItemFlags_SetSelected : 0;
+                ppcFocusDisasmTab_ = false;
+                if (ImGui::BeginTabItem("Disassembly & Breakpoints", nullptr, disFlags)) {
                     // Breakpoint address bar
                     ImGui::SetNextItemWidth(100.0f);
                     bool bpEnter = ImGui::InputText("##bphex", ppcBpAddrHex_, sizeof(ppcBpAddrHex_),
@@ -2496,11 +2727,18 @@ void ClassicMacApp::renderDebuggerWindow() {
                     };
 
                     uint32_t curPc = ppc.pc & 0x00FFFFFCu;
-                    uint32_t startAddr = (curPc >= 16u) ? (curPc - 16u) : 0u;
+                    uint32_t focusPc = ppcDisasmPin_ ? (ppcDisasmAddr_ & 0x00FFFFFCu) : curPc;
+                    if (ppcDisasmPin_) {
+                        ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "Pinned @ $%06X", focusPc);
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Follow PC##ppc")) ppcDisasmPin_ = false;
+                    }
+                    uint32_t startAddr = (focusPc >= 16u) ? (focusPc - 16u) : 0u;
                     for (int i = 0; i < 18; ++i) {
                         uint32_t addr = startAddr + static_cast<uint32_t>(i * 4);
                         if (addr >= ROM_BASE + ROM_SIZE - 4u) break;
                         bool isPc = (addr == curPc);
+                        bool isPinned = ppcDisasmPin_ && (addr == focusPc);
                         bool hasBp = ppc.hasBreakpoint(addr);
                         ImGui::PushID(static_cast<int>(addr));
                         if (hasBp) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.3f, 0.3f, 1.0f));
@@ -2526,6 +2764,9 @@ void ClassicMacApp::renderDebuggerWindow() {
                         if (isPc) {
                             ImGui::TextColored(ImVec4(1.0f, 0.92f, 0.32f, 1.0f),
                                                "> $%06X: %08X  %s", addr, w, dis.c_str());
+                        } else if (isPinned) {
+                            ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f),
+                                               "* $%06X: %08X  %s", addr, w, dis.c_str());
                         } else {
                             ImGui::Text("  $%06X: %08X  %s", addr, w, dis.c_str());
                         }
@@ -2741,6 +2982,67 @@ void ClassicMacApp::renderDebuggerWindow() {
                         ImGui::PopID();
                     }
                     if (removeAddr != 0xFFFFFFFFu) ppc.removeWatchpoint(removeAddr);
+                    ImGui::EndTabItem();
+                }
+
+                if (ImGui::BeginTabItem("Hotspots##ppc")) {
+                    bool profPpc = ppc.profilerEnabled();
+                    if (ImGui::Checkbox("Enable Profiler (0% overhead when off)##ppc", &profPpc)) {
+                        ppc.setProfilerEnabled(profPpc);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Reset##profppc")) ppc.clearProfileSamples();
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("Samples: %llu", static_cast<unsigned long long>(ppc.profileTotalSamples()));
+                    ImGui::Separator();
+                    const auto& frag = ppcTb.loadedFragment();
+                    auto resolvePpcSym = [&](uint32_t addr) -> std::string {
+                        if (frag.entryCodeAddr && addr == (frag.entryCodeAddr & 0x00FFFFFFu)) {
+                            return frag.name + "::main";
+                        }
+                        for (const auto& imp : frag.importedSymbols) {
+                            if (imp.stubAddr && addr >= (imp.stubAddr & 0x00FFFFFFu) &&
+                                addr < (imp.stubAddr & 0x00FFFFFFu) + 8u) {
+                                return imp.libraryName + "::" + imp.symbolName;
+                            }
+                        }
+                        return PPCCPU::disassemble(mem_.read32(addr), addr);
+                    };
+                    auto spots = ppc.topHotspots(15);
+                    uint64_t totalS = std::max<uint64_t>(1u, ppc.profileTotalSamples());
+                    if (spots.empty()) {
+                        ImGui::TextDisabled(profPpc ? "(waiting for PowerPC execution samples...)" : "(enable profiler above to record top 15 hotspots)");
+                    } else if (ImGui::BeginTable("##HotspotsPpcTbl", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("PC", ImGuiTableColumnFlags_WidthFixed, 68.0f);
+                        ImGui::TableSetupColumn("Symbol / Instruction", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+                        ImGui::TableSetupColumn("Samples", ImGuiTableColumnFlags_WidthFixed, 64.0f);
+                        ImGui::TableSetupColumn("%", ImGuiTableColumnFlags_WidthFixed, 84.0f);
+                        ImGui::TableSetupColumn("Act", ImGuiTableColumnFlags_WidthFixed, 44.0f);
+                        ImGui::TableHeadersRow();
+                        for (size_t hi = 0; hi < spots.size(); ++hi) {
+                            uint32_t hpc = spots[hi].first;
+                            uint64_t hcnt = spots[hi].second;
+                            float frac = static_cast<float>(static_cast<double>(hcnt) / static_cast<double>(totalS));
+                            std::string sym = resolvePpcSym(hpc);
+                            ImGui::TableNextRow();
+                            ImGui::TableSetColumnIndex(0); ImGui::Text("$%06X", hpc);
+                            ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(sym.c_str());
+                            ImGui::TableSetColumnIndex(2); ImGui::Text("%llu", static_cast<unsigned long long>(hcnt));
+                            ImGui::TableSetColumnIndex(3);
+                            char pbuf[24];
+                            std::snprintf(pbuf, sizeof(pbuf), "%.1f%%", frac * 100.0f);
+                            ImGui::ProgressBar(frac, ImVec2(-1.0f, 0.0f), pbuf);
+                            ImGui::TableSetColumnIndex(4);
+                            ImGui::PushID(static_cast<int>(0x70900000u + hi));
+                            if (ImGui::SmallButton("Jump")) {
+                                ppcDisasmPin_ = true;
+                                ppcDisasmAddr_ = hpc;
+                                ppcFocusDisasmTab_ = true;
+                            }
+                            ImGui::PopID();
+                        }
+                        ImGui::EndTable();
+                    }
                     ImGui::EndTabItem();
                 }
 

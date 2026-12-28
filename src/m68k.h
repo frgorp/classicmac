@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace mac {
@@ -115,6 +117,13 @@ public:
     void clearWatchpoints() { watchpoints_.clear(); hitWatchpoint = false; }
     const std::vector<Watchpoint>& watchpoints() const { return watchpoints_; }
 
+    // Opt-in Live Execution Hotspot Profiler (0% overhead in runHot() when disabled!)
+    void setProfilerEnabled(bool enabled) { profilerEnabled_ = enabled; }
+    bool profilerEnabled() const { return profilerEnabled_; }
+    void clearProfileSamples() { profileSamples_.clear(); profileTotalSamples_ = 0; }
+    uint64_t profileTotalSamples() const { return profileTotalSamples_; }
+    std::vector<std::pair<uint32_t, uint64_t>> topHotspots(size_t maxCount = 15) const;
+
     // Registers
     uint32_t d[8] = {};
     uint32_t a[8] = {}; // a[7] is SP
@@ -190,6 +199,9 @@ private:
     TrapHandler trapHandler_;
     std::unordered_set<uint32_t> breakpoints_;
     std::vector<Watchpoint> watchpoints_;
+    bool profilerEnabled_ = false;
+    uint64_t profileTotalSamples_ = 0;
+    std::unordered_map<uint32_t, uint64_t> profileSamples_;
 
     int  runHot(int maxInstructions);
     int  runWithDebugTraps(int maxInstructions);

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <unordered_set>
@@ -10,6 +11,12 @@
 namespace mac {
 
 namespace {
+
+uint32_t nowMacSeconds() {
+    std::time_t t = std::time(nullptr);
+    if (t < 0) t = 0;
+    return static_cast<uint32_t>(t) + 2082844800u;
+}
 
 bool macNameEq(const std::string& a, const std::string& b) {
     if (a.size() != b.size()) return false;
@@ -419,12 +426,18 @@ void MacVFS::setHostPersistDir(const std::string& dirPath) {
 
 int32_t MacVFS::addDirNode(int32_t parentId, const std::string& name, int32_t forcedId) {
     int32_t id = (forcedId > 0) ? forcedId : nextNodeId_++;
+    uint32_t now = nowMacSeconds();
     VfsNode node;
     node.id = id;
     node.parentId = parentId;
     node.name = name;
     node.isDir = true;
+    node.createDate = now;
+    node.modDate = now;
     nodes_[id] = std::move(node);
+    if (VfsNode* parent = findNodeById(parentId)) {
+        parent->modDate = now;
+    }
     return id;
 }
 
@@ -864,12 +877,13 @@ int16_t MacVFS::createFile(int16_t vRefNum, int32_t dirID, const std::string& ma
     std::string leaf;
     int16_t err = resolveParentAndName(vRefNum, dirID, macPath, parentId, leaf);
     if (err != noErr) return err;
-    if (leaf.empty()) return bdNamErr;
+    if (leaf.empty() || leaf.size() > 31 || leaf.find(':') != std::string::npos) return bdNamErr;
 
     VfsNode* parent = findNodeById(parentId);
     if (!parent || !parent->isDir) return dirNFErr;
     if (findChild(parentId, leaf)) return dupFNErr;
 
+    uint32_t now = nowMacSeconds();
     VfsNode node;
     node.id = nextNodeId_++;
     node.parentId = parentId;
@@ -877,9 +891,12 @@ int16_t MacVFS::createFile(int16_t vRefNum, int32_t dirID, const std::string& ma
     node.isDir = false;
     node.fileType = fileType;
     node.creator = creator;
+    node.createDate = now;
+    node.modDate = now;
     node.userOwned = true;
     int32_t id = node.id;
     nodes_[id] = std::move(node);
+    parent->modDate = now;
     persistNodeIfEnabled(nodes_[id]);
     if (outFileId) *outFileId = id;
     return noErr;
@@ -890,13 +907,16 @@ int16_t MacVFS::createDir(int16_t vRefNum, int32_t dirID, const std::string& mac
     std::string leaf;
     int16_t err = resolveParentAndName(vRefNum, dirID, macPath, parentId, leaf);
     if (err != noErr) return err;
-    if (leaf.empty()) return bdNamErr;
+    if (leaf.empty() || leaf.size() > 31 || leaf.find(':') != std::string::npos) return bdNamErr;
 
     VfsNode* parent = findNodeById(parentId);
     if (!parent || !parent->isDir) return dirNFErr;
     if (findChild(parentId, leaf)) return dupFNErr;
 
     outDirID = addDirNode(parentId, leaf);
+    if (VfsNode* created = findNodeById(outDirID)) {
+        created->userOwned = true;
+    }
     return noErr;
 }
 
@@ -905,9 +925,19 @@ int16_t MacVFS::deleteItem(int16_t vRefNum, int32_t dirID, const std::string& ma
     VfsNode* node = resolveNode(vRefNum, dirID, macPath, &err);
     if (!node) return err;
     if (node->id == ROOT_DIR_ID || node->locked) return fLckdErr;
-    if (node->isDir && !listChildren(node->id).empty()) return fLckdErr;
+    if (node->isDir && !listChildren(node->id).empty()) return fBsyErr;
+    for (const auto& f : openFiles_) {
+        if (f.nodeId == node->id) return fBsyErr;
+    }
+    for (const auto& rf : openResFiles_) {
+        if (rf.nodeId == node->id && rf.refNum != SYS_RES_REFNUM) return fBsyErr;
+    }
+    int32_t parentId = node->parentId;
     if (node->userOwned) removePersistedNodeIfEnabled(*node);
     nodes_.erase(node->id);
+    if (VfsNode* parent = findNodeById(parentId)) {
+        parent->modDate = nowMacSeconds();
+    }
     return noErr;
 }
 
@@ -915,19 +945,33 @@ int16_t MacVFS::renameItem(int16_t vRefNum, int32_t dirID, const std::string& ol
     int16_t err = noErr;
     VfsNode* node = resolveNode(vRefNum, dirID, oldPath, &err);
     if (!node) return err;
+    if (node->locked) return fLckdErr;
     if (newName.empty()) return bdNamErr;
 
-    // Strip any leading path prefix from newName if caller passed a colon path
+    // Strip any trailing colons and leading path prefix from newName if caller passed a colon path
     std::string leaf = newName;
+    while (leaf.size() > 1 && leaf.back() == ':') leaf.pop_back();
     size_t lastColon = leaf.find_last_of(':');
     if (lastColon != std::string::npos) leaf = leaf.substr(lastColon + 1);
-    if (leaf.empty()) return bdNamErr;
+    if (leaf.empty() || leaf.size() > 31) return bdNamErr;
+
+    if (node->id == ROOT_DIR_ID) {
+        volumeName_ = leaf;
+        node->name = leaf;
+        node->modDate = nowMacSeconds();
+        return noErr;
+    }
 
     VfsNode* conflict = findChild(node->parentId, leaf);
     if (conflict && conflict->id != node->id) return dupFNErr;
 
     if (node->userOwned) removePersistedNodeIfEnabled(*node);
+    uint32_t now = nowMacSeconds();
     node->name = leaf;
+    node->modDate = now;
+    if (VfsNode* parent = findNodeById(node->parentId)) {
+        parent->modDate = now;
+    }
     if (node->userOwned) persistNodeIfEnabled(*node);
     return noErr;
 }
@@ -1072,9 +1116,12 @@ int16_t MacVFS::setEOF(int16_t refNum, uint32_t newEOF) {
     if (!f) return fnOpnErr;
     VfsNode* node = findNodeById(f->nodeId);
     if (!node) return fnOpnErr;
+    if (node->locked) return fLckdErr;
     auto& buf = f->isResFork ? node->resFork : node->dataFork;
     buf.resize(newEOF, 0);
+    if (f->isResFork) node->resForkSizeHint = newEOF;
     if (f->pos > newEOF) f->pos = newEOF;
+    node->modDate = nowMacSeconds();
     if (node->id != appNodeID_) node->userOwned = true;
     return noErr;
 }
@@ -1119,6 +1166,7 @@ int16_t MacVFS::writeFork(int16_t refNum, const uint8_t* src, uint32_t reqCount,
     if (!f) return fnOpnErr;
     VfsNode* node = findNodeById(f->nodeId);
     if (!node) return fnOpnErr;
+    if (node->locked) return fLckdErr;
 
     if ((posMode & 0x0003u) != 0) {
         uint32_t dummyPos = 0;
@@ -1139,6 +1187,8 @@ int16_t MacVFS::writeFork(int16_t refNum, const uint8_t* src, uint32_t reqCount,
     f->pos += reqCount;
     outActCount = reqCount;
     outNewPos = f->pos;
+    if (f->isResFork) node->resForkSizeHint = static_cast<uint32_t>(buf.size());
+    node->modDate = nowMacSeconds();
     if (node->id != appNodeID_) node->userOwned = true;
     return noErr;
 }
@@ -2171,7 +2221,8 @@ int16_t MacVFS::pbGetCatInfo(uint32_t pb, Memory& mem) {
         int32_t baseDir = ROOT_DIR_ID;
         if (!resolveWD(vRefNum, realVol, baseDir)) return nsvErr;
         int32_t parentId = (dirID > 0) ? dirID : baseDir;
-        if (!findNodeById(parentId)) return dirNFErr;
+        const VfsNode* parentNode = findNodeById(parentId);
+        if (!parentNode || !parentNode->isDir) return dirNFErr;
         auto children = listChildren(parentId);
         size_t idx = static_cast<size_t>(dirIndex - 1);
         if (idx >= children.size()) return fnfErr;
@@ -2198,6 +2249,7 @@ int16_t MacVFS::pbGetCatInfo(uint32_t pb, Memory& mem) {
         mem.zeroBytes(pb + 32, 16); // ioDrUsrWds
         mem.write32(pb + 48, static_cast<uint32_t>(node->id));
         mem.write16(pb + 52, static_cast<uint16_t>(listChildren(node->id).size())); // ioDrNmFls
+        mem.zeroBytes(pb + 54, 18); // filler3[9]
         mem.write32(pb + 72, node->createDate);
         mem.write32(pb + 76, node->modDate);
         mem.write32(pb + 80, 0);
@@ -2205,7 +2257,17 @@ int16_t MacVFS::pbGetCatInfo(uint32_t pb, Memory& mem) {
         mem.write32(pb + 100, static_cast<uint32_t>(node->parentId)); // ioDrParID
     } else {
         uint8_t attrib = node->locked ? 0x01u : 0x00u;
-        mem.write8(pb + 30, attrib); // ioFlAttrib: file
+        bool dataOpen = false, resOpen = false;
+        for (const auto& f : openFiles_) {
+            if (f.nodeId == node->id) {
+                if (f.isResFork) resOpen = true;
+                else dataOpen = true;
+            }
+        }
+        if (resOpen)  attrib |= 0x04u;
+        if (dataOpen) attrib |= 0x08u;
+        if (resOpen || dataOpen) attrib |= 0x80u;
+        mem.write8(pb + 30, attrib); // ioFlAttrib: file + open-fork bits
         mem.write32(pb + 32, node->fileType);
         mem.write32(pb + 36, node->creator);
         mem.write16(pb + 40, node->finderFlags);
@@ -2214,10 +2276,10 @@ int16_t MacVFS::pbGetCatInfo(uint32_t pb, Memory& mem) {
         mem.write32(pb + 48, static_cast<uint32_t>(node->id)); // ioDirID = fileID
         uint32_t dLen = static_cast<uint32_t>(node->dataFork.size());
         uint32_t rLen = nodeResForkLength(*node);
-        mem.write16(pb + 52, 1);
+        mem.write16(pb + 52, dLen ? 1u : 0u);
         mem.write32(pb + 54, dLen);
         mem.write32(pb + 58, (dLen + 511u) & ~511u);
-        mem.write16(pb + 62, 1);
+        mem.write16(pb + 62, rLen ? 1u : 0u);
         mem.write32(pb + 64, rLen);
         mem.write32(pb + 68, (rLen + 511u) & ~511u);
         mem.write32(pb + 72, node->createDate);
@@ -2225,6 +2287,7 @@ int16_t MacVFS::pbGetCatInfo(uint32_t pb, Memory& mem) {
         mem.write32(pb + 80, 0);
         mem.zeroBytes(pb + 84, 16);
         mem.write32(pb + 100, static_cast<uint32_t>(node->parentId)); // ioFlParID
+        mem.write32(pb + 104, 0);                                     // ioFlClpSiz
     }
     return noErr;
 }
@@ -2261,14 +2324,32 @@ int16_t MacVFS::pbCatMove(uint32_t pb, Memory& mem) {
     int16_t err = noErr;
     VfsNode* src = resolveNode(vRefNum, dirID, srcPath, &err);
     if (!src) return err;
+    if (src->id == ROOT_DIR_ID) return badMovErr;
 
     std::string dstPath = newNamePtr ? mem.readPString(newNamePtr) : "";
     VfsNode* dstDir = resolveNode(vRefNum, newDirID, dstPath, &err);
     if (!dstDir || !dstDir->isDir) return dirNFErr;
 
+    if (src->isDir) {
+        int32_t cur = dstDir->id;
+        for (int hop = 0; hop < 256 && cur >= ROOT_DIR_ID; ++hop) {
+            if (cur == src->id) return badMovErr;
+            const VfsNode* anc = findNodeById(cur);
+            if (!anc) break;
+            cur = anc->parentId;
+        }
+    }
+
+    if (src->parentId == dstDir->id) return noErr;
     if (findChild(dstDir->id, src->name)) return dupFNErr;
+
+    int32_t oldParentId = src->parentId;
     if (src->userOwned) removePersistedNodeIfEnabled(*src);
+    uint32_t now = nowMacSeconds();
     src->parentId = dstDir->id;
+    src->modDate = now;
+    dstDir->modDate = now;
+    if (VfsNode* oldParent = findNodeById(oldParentId)) oldParent->modDate = now;
     if (src->userOwned) persistNodeIfEnabled(*src);
     return noErr;
 }
@@ -2394,25 +2475,65 @@ int16_t MacVFS::pbSetFileInfo(uint32_t pb, bool isHFS, Memory& mem) {
 
 int16_t MacVFS::pbGetVInfo(uint32_t pb, bool isHFS, Memory& mem) {
     uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+    int16_t vRefNum  = static_cast<int16_t>(mem.read16(pb + 22));
     int16_t volIdx   = static_cast<int16_t>(mem.read16(pb + 28));
     if (volIdx > 1) return nsvErr;
+    if (volIdx < 0 && namePtr) {
+        std::string reqName = mem.readPString(namePtr);
+        while (reqName.size() > 1 && reqName.back() == ':') reqName.pop_back();
+        if (!reqName.empty() && !macNameEq(reqName, volumeName_)) return nsvErr;
+    } else if (volIdx == 0) {
+        int16_t realVol = DEFAULT_VREFNUM;
+        int32_t baseDir = ROOT_DIR_ID;
+        if (!resolveWD(vRefNum, realVol, baseDir)) return nsvErr;
+    }
+
+    uint32_t totalFiles = 0;
+    uint32_t totalDirs = 0;
+    uint64_t usedBytes = 0;
+    uint16_t rootFiles = 0;
+    for (const auto& [id, n] : nodes_) {
+        if (n.isDir) {
+            if (n.id != ROOT_DIR_ID) totalDirs++;
+        } else {
+            totalFiles++;
+            if (n.parentId == ROOT_DIR_ID) rootFiles++;
+            usedBytes += n.dataFork.size() + nodeResForkLength(n);
+        }
+    }
+    uint32_t totalBlks = 32768u;
+    uint32_t usedBlks  = static_cast<uint32_t>((usedBytes + 511u) / 512u);
+    uint16_t freeBlks  = static_cast<uint16_t>(usedBlks < totalBlks ? (totalBlks - usedBlks) : 0u);
+    const VfsNode* rootNode = findNodeById(ROOT_DIR_ID);
+    uint32_t crDate = rootNode ? rootNode->createDate : 0xA8B00000u;
+    uint32_t mdDate = rootNode ? rootNode->modDate    : 0xA8B00000u;
 
     if (namePtr) mem.writePString(namePtr, volumeName_, 27);
     mem.write16(pb + 22, static_cast<uint16_t>(DEFAULT_VREFNUM));
-    mem.write32(pb + 30, 0xA8B00000u); // ioVCrDate
-    mem.write32(pb + 34, 0xA8B00000u); // ioVLsMod
+    mem.write32(pb + 30, crDate);      // ioVCrDate
+    mem.write32(pb + 34, mdDate);      // ioVLsMod
     mem.write16(pb + 38, 0);           // ioVAtrb
-    mem.write16(pb + 40, static_cast<uint16_t>(listChildren(ROOT_DIR_ID).size())); // ioVNmFls
-    mem.write16(pb + 46, 32768);       // ioVNmAlBlks (16 MB volume)
+    mem.write16(pb + 40, rootFiles);   // ioVNmFls (files in root directory)
+    mem.write16(pb + 42, 3);           // ioVBitMap
+    mem.write16(pb + 44, 0);           // ioAllocPtr
+    mem.write16(pb + 46, static_cast<uint16_t>(totalBlks)); // ioVNmAlBlks (16 MB volume)
     mem.write32(pb + 48, 512);         // ioVAlBlkSiz
     mem.write32(pb + 52, 4096);        // ioVClpSiz
+    mem.write16(pb + 56, 8);           // ioAlBlSt
     mem.write32(pb + 58, static_cast<uint32_t>(nextNodeId_)); // ioVNxtCNID
-    mem.write16(pb + 62, 16384);       // ioVFrBlk (8 MB free)
+    mem.write16(pb + 62, freeBlks);    // ioVFrBlk
     if (isHFS) {
         mem.write16(pb + 64, 0x4244u); // ioVSigWord = 'BD' (HFS)
         mem.write16(pb + 66, 1);       // ioVDrvInfo
         mem.write16(pb + 68, static_cast<uint16_t>(-5)); // ioVDRefNum
         mem.write16(pb + 70, 0);       // ioVFSID
+        mem.write32(pb + 72, 0);       // ioVBkUp
+        mem.write16(pb + 76, 0);       // ioVSeqNum
+        mem.write32(pb + 78, 1);       // ioVWrCnt
+        mem.write32(pb + 82, totalFiles); // ioVFilCnt
+        mem.write32(pb + 86, totalDirs);  // ioVDirCnt
+        mem.zeroBytes(pb + 90, 32);       // ioVFndrInfo[8]
+        mem.write32(pb + 90, static_cast<uint32_t>(SYS_DIR_ID)); // Blessed System Folder dirID
     }
     return noErr;
 }

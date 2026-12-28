@@ -187,7 +187,7 @@ TEST_F(DesktopOS755Fixture, WebBrowserGrowBoxLiveReflowMinSizeAndScrollClamp) {
     EXPECT_GT(wb->rect.height(), 500);
     int wideContentH = tb.webEngine().contentHeight();
     EXPECT_LT(wideContentH, narrowContentH);
-    int pageH = std::max(40, (wb->rect.height() - 16 - 16) - 43);
+    int pageH = std::max(40, (wb->rect.height() - 16 - 16) - 63);
     int expectedMaxScroll = std::max(0, wideContentH - pageH);
     EXPECT_LE(tb.webEngine().scrollY(), expectedMaxScroll);
     EXPECT_LT(tb.webEngine().scrollY(), scrolledNarrowY);
@@ -2620,6 +2620,264 @@ TEST_F(DesktopOS755Fixture, GraphingCalculatorPPCIconOnHDAndAppleMenuLaunch) {
     EXPECT_FALSE(desktop.ppcToolbox().isAppCrashed());
     desktop.forceQuitApp();
     EXPECT_FALSE(desktop.isRunningPPCApp());
+}
+
+TEST_F(DesktopOS755Fixture, JigsawPuzzleGridPresetsDragSnapAndSolve) {
+    desktop.setHiResMode(true);
+
+    // 1. Open Jigsaw Puzzle via Apple Menu item 24 (19 regular items + 5 separators above index 24)
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    int jigY = 21 + 19 * 16 + 5 * 9 + 8;
+    desktop.onMouseDown(40, jigY, false, false, false);
+    desktop.onMouseUp(40, jigY);
+
+    const DeskWindow* jp = desktop.activeWindow();
+    ASSERT_NE(jp, nullptr);
+    ASSERT_EQ(jp->kind, DeskWinKind::JigsawPuzzle);
+    EXPECT_EQ(desktop.jigsawGridSize(), 3);
+    EXPECT_EQ(desktop.jigsawPieces().size(), 9u);
+    EXPECT_FALSE(desktop.jigsawIsSolved());
+
+    // 2. Switch grid sizes (2x2 -> 4x4 -> 2x2) and picture presets (Rainbow Mac, Sunset, World Map)
+    desktop.onMouseDown(jp->rect.left + 106, jp->rect.top + 12, false, false, false); // 4x4
+    desktop.onMouseUp(jp->rect.left + 106, jp->rect.top + 12);
+    EXPECT_EQ(desktop.jigsawGridSize(), 4);
+    EXPECT_EQ(desktop.jigsawPieces().size(), 16u);
+
+    desktop.onMouseDown(jp->rect.left + 26, jp->rect.top + 12, false, false, false); // 2x2
+    desktop.onMouseUp(jp->rect.left + 26, jp->rect.top + 12);
+    EXPECT_EQ(desktop.jigsawGridSize(), 2);
+    EXPECT_EQ(desktop.jigsawPieces().size(), 4u);
+
+    desktop.onMouseDown(jp->rect.left + 150, jp->rect.top + 35, false, false, false); // Rainbow Mac
+    desktop.onMouseUp(jp->rect.left + 150, jp->rect.top + 35);
+    EXPECT_EQ(desktop.jigsawPictureIndex(), 1);
+
+    desktop.onMouseDown(jp->rect.left + 250, jp->rect.top + 35, false, false, false); // Sunset
+    desktop.onMouseUp(jp->rect.left + 250, jp->rect.top + 35);
+    EXPECT_EQ(desktop.jigsawPictureIndex(), 2);
+
+    // 3. Drag the topmost unplaced piece onto its target board slot -> snaps magnetically!
+    ASSERT_FALSE(desktop.jigsawPieces().empty());
+    JigsawPiece topPiece = desktop.jigsawPieces().back();
+    int cell = 180 / desktop.jigsawGridSize();
+    int sx = jp->rect.left + topPiece.x + 12;
+    int sy = jp->rect.top + topPiece.y + 12;
+    int tx = jp->rect.left + 12 + topPiece.targetCol * cell + 12;
+    int ty = jp->rect.top + 56 + topPiece.targetRow * cell + 12;
+    desktop.onMouseDown(sx, sy, false, false, false);
+    desktop.onMouseMove(tx, ty, true);
+    desktop.onMouseUp(tx, ty);
+    EXPECT_EQ(desktop.jigsawPlacedCount(), 1);
+
+    // 4. Click [Solve] (lx=256, ly=12) -> completes puzzle, then [New Puzzle] (lx=180, ly=12) resets!
+    desktop.onMouseDown(jp->rect.left + 256, jp->rect.top + 12, false, false, false);
+    desktop.onMouseUp(jp->rect.left + 256, jp->rect.top + 12);
+    EXPECT_TRUE(desktop.jigsawIsSolved());
+    EXPECT_EQ(desktop.jigsawPlacedCount(), 4);
+
+    desktop.onMouseDown(jp->rect.left + 180, jp->rect.top + 12, false, false, false);
+    desktop.onMouseUp(jp->rect.left + 180, jp->rect.top + 12);
+    EXPECT_FALSE(desktop.jigsawIsSolved());
+    EXPECT_EQ(desktop.jigsawPlacedCount(), 0);
+}
+
+TEST_F(DesktopOS755Fixture, LauncherPaletteCategoriesAndOneClickAppLaunches) {
+    desktop.setHiResMode(true);
+
+    // 1. Open Launcher via Apple Menu item 25 (20 regular items + 5 separators above index 25)
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    int lnchY = 21 + 20 * 16 + 5 * 9 + 8;
+    desktop.onMouseDown(40, lnchY, false, false, false);
+    desktop.onMouseUp(40, lnchY);
+
+    const DeskWindow* lw = desktop.activeWindow();
+    ASSERT_NE(lw, nullptr);
+    ASSERT_EQ(lw->kind, DeskWinKind::Launcher);
+    EXPECT_EQ(desktop.launcherCategory(), 0);
+    int lLeft = lw->rect.left;
+    int lTop = lw->rect.top;
+    int catW = (lw->rect.width() - 20) / 4;
+
+    // 2. Switch to Utilities tab (tab 3) -> 1-click "Extensions Mgr" (col=1, row=0) opens Extensions Manager!
+    desktop.onMouseDown(lLeft + 8 + 3 * (catW + 1) + 20, lTop + 16, false, false, false);
+    desktop.onMouseUp(lLeft + 8 + 3 * (catW + 1) + 20, lTop + 16);
+    EXPECT_EQ(desktop.launcherCategory(), 3);
+    desktop.onMouseDown(lLeft + 16 + 114 + 50, lTop + 44 + 40, false, false, false);
+    desktop.onMouseUp(lLeft + 16 + 114 + 50, lTop + 44 + 40);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::ExtensionsManager);
+
+    // 3. Re-focus Launcher, switch to Applications (tab 0) -> 1-click "Jigsaw Puzzle" (col=2, row=1)
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    desktop.onMouseDown(40, lnchY, false, false, false);
+    desktop.onMouseUp(40, lnchY);
+    desktop.onMouseDown(lLeft + 8 + 20, lTop + 16, false, false, false);
+    desktop.onMouseUp(lLeft + 8 + 20, lTop + 16);
+    EXPECT_EQ(desktop.launcherCategory(), 0);
+    desktop.onMouseDown(lLeft + 16 + 228 + 50, lTop + 44 + 86 + 40, false, false, false);
+    desktop.onMouseUp(lLeft + 16 + 228 + 50, lTop + 44 + 86 + 40);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::JigsawPuzzle);
+
+    // 4. Re-focus Launcher, switch to PowerPC (tab 2) -> 1-click "Graphing Calc" (col=0, row=0) launches PPC app!
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    desktop.onMouseDown(40, lnchY, false, false, false);
+    desktop.onMouseUp(40, lnchY);
+    desktop.onMouseDown(lLeft + 8 + 2 * (catW + 1) + 20, lTop + 16, false, false, false);
+    desktop.onMouseUp(lLeft + 8 + 2 * (catW + 1) + 20, lTop + 16);
+    EXPECT_EQ(desktop.launcherCategory(), 2);
+    desktop.onMouseDown(lLeft + 16 + 50, lTop + 44 + 40, false, false, false);
+    desktop.onMouseUp(lLeft + 16 + 50, lTop + 44 + 40);
+    EXPECT_TRUE(desktop.isRunningPPCApp());
+    desktop.forceQuitApp();
+}
+
+TEST_F(DesktopOS755Fixture, InteractiveMenuBarClockAndDateTimeControlPanelTabPersistence) {
+    desktop.setHiResMode(true);
+
+    // 1. Click Menu Bar Clock -> toggles between Time and Date!
+    EXPECT_FALSE(desktop.menuBarShowingDate());
+    std::string timeStr = desktop.formatMenuBarClock();
+    EXPECT_NE(timeStr.find(':'), std::string::npos);
+
+    MacRect clkR = desktop.menuBarClockRect();
+    desktop.onMouseDown((clkR.left + clkR.right) / 2, 10, false, false, false);
+    desktop.onMouseUp((clkR.left + clkR.right) / 2, 10);
+    EXPECT_TRUE(desktop.menuBarShowingDate());
+    std::string dateStr = desktop.formatMenuBarClock();
+    EXPECT_EQ(dateStr.find(':'), std::string::npos);
+    EXPECT_NE(dateStr.find(','), std::string::npos);
+
+    // Click again -> returns to Time
+    clkR = desktop.menuBarClockRect();
+    desktop.onMouseDown((clkR.left + clkR.right) / 2, 10, false, false, false);
+    desktop.onMouseUp((clkR.left + clkR.right) / 2, 10);
+    EXPECT_FALSE(desktop.menuBarShowingDate());
+
+    // 2. Open Control Panels -> click Tab 4 ("Date & Time", lx=404, ly=12)
+    desktop.onMouseDown(16, 10, false, false, false);
+    int cpY = 21 + 7 * 16 + 2 * 9 + 8;
+    desktop.onMouseDown(24, cpY, false, false, false);
+    desktop.onMouseUp(24, cpY);
+    const DeskWindow* cp = desktop.activeWindow();
+    ASSERT_NE(cp, nullptr);
+    ASSERT_EQ(cp->kind, DeskWinKind::ControlPanel);
+
+    desktop.onMouseDown(cp->rect.left + 404, cp->rect.top + 12, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 404, cp->rect.top + 12);
+    EXPECT_EQ(desktop.controlPanelTab(), 4);
+
+    // Toggle 24-hour clock, Show seconds, Show day of week, Flash time separators via UI clicks
+    desktop.onMouseDown(cp->rect.left + 40, cp->rect.top + 110, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 40, cp->rect.top + 110);
+    desktop.onMouseDown(cp->rect.left + 40, cp->rect.top + 130, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 40, cp->rect.top + 130);
+    desktop.onMouseDown(cp->rect.left + 40, cp->rect.top + 150, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 40, cp->rect.top + 150);
+    desktop.onMouseDown(cp->rect.left + 40, cp->rect.top + 170, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 40, cp->rect.top + 170);
+
+    EXPECT_TRUE(desktop.clock24Hour());
+    EXPECT_TRUE(desktop.clockShowSeconds());
+    EXPECT_TRUE(desktop.clockShowDayOfWeek());
+    EXPECT_TRUE(desktop.clockFlashSeparators());
+
+    // In 24h mode there is no AM/PM suffix
+    std::string fmt24 = desktop.formatMenuBarClock();
+    EXPECT_EQ(fmt24.find("AM"), std::string::npos);
+    EXPECT_EQ(fmt24.find("PM"), std::string::npos);
+
+    // 3. EmulatorConfig [datetime] INI persistence round-trip
+    EmulatorConfig cfg;
+    cfg.clock_24h = true;
+    cfg.show_seconds = true;
+    cfg.show_day_of_week = true;
+    cfg.flash_separators = true;
+
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[datetime]"), std::string::npos);
+    EXPECT_NE(ini.find("clock_24h = true"), std::string::npos);
+    EXPECT_NE(ini.find("show_seconds = true"), std::string::npos);
+    EXPECT_NE(ini.find("show_day_of_week = true"), std::string::npos);
+    EXPECT_NE(ini.find("flash_separators = true"), std::string::npos);
+
+    EmulatorConfig loaded;
+    ASSERT_TRUE(loaded.parseString(ini));
+    EXPECT_TRUE(loaded.clock_24h);
+    EXPECT_TRUE(loaded.show_seconds);
+    EXPECT_TRUE(loaded.show_day_of_week);
+    EXPECT_TRUE(loaded.flash_separators);
+}
+
+TEST_F(DesktopOS755Fixture, EmbeddedMacWebTabbedBrowsingCmdTCmdWClickAndPerTabState) {
+    desktop.setHiResMode(true);
+    int sh = qd.screenHeight();
+
+    // Open embedded MacWeb 7.5 via Control Strip 'Web'
+    desktop.onMouseDown(4 + 3 * 48 + 16, sh - 15, false, false, false);
+    desktop.onMouseUp(4 + 3 * 48 + 16, sh - 15);
+    const DeskWindow* wb = desktop.activeWindow();
+    ASSERT_NE(wb, nullptr);
+    ASSERT_EQ(wb->kind, DeskWinKind::WebBrowser);
+    EXPECT_EQ(desktop.webTabCount(), 1);
+    EXPECT_EQ(desktop.activeWebTabIndex(), 0);
+
+    // Shrink window height slightly so about:jstest has plenty of vertical scroll range (> 150px)
+    desktop.onMouseDown(wb->rect.right - 6, wb->rect.bottom - 6, false, false, false);
+    desktop.onMouseMove(wb->rect.left + 440, wb->rect.top + 240, true);
+    desktop.onMouseUp(wb->rect.left + 440, wb->rect.top + 240);
+    wb = desktop.activeWindow();
+    ASSERT_NE(wb, nullptr);
+
+    // 1. Cmd+T opens Tab 2, navigate to about:jstest and scroll down to 64
+    desktop.onKeyDown('t', 0, false, true);
+    EXPECT_EQ(desktop.webTabCount(), 2);
+    EXPECT_EQ(desktop.activeWebTabIndex(), 1);
+    tb.webEngine().navigate("about:jstest");
+    desktop.render();
+    tb.webEngine().scrollTo(64);
+    ASSERT_EQ(tb.webEngine().scrollY(), 64);
+    desktop.render();
+
+    // 2. Click [+] on Folder-Tab Strip (y = 52, right after 2 tabs) -> opens Tab 3!
+    int vw = wb->rect.width() - 16;
+    int tabW2 = std::clamp(std::max(60, vw - 30) / 2, 68, 152);
+    int plusX = std::min(vw - 22, 4 + 2 * tabW2 + 2) + 8;
+    desktop.onMouseDown(wb->rect.left + plusX, wb->rect.top + 52, false, false, false);
+    desktop.onMouseUp(wb->rect.left + plusX, wb->rect.top + 52);
+    EXPECT_EQ(desktop.webTabCount(), 3);
+    EXPECT_EQ(desktop.activeWebTabIndex(), 2);
+
+    // 3. Click Tab 2 on the tab strip -> restores about:jstest URL and saved scrollY!
+    int tabW3 = std::clamp(std::max(60, vw - 30) / 3, 68, 152);
+    int tab1ClickX = 4 + tabW3 + 20;
+    desktop.onMouseDown(wb->rect.left + tab1ClickX, wb->rect.top + 52, false, false, false);
+    desktop.onMouseUp(wb->rect.left + tab1ClickX, wb->rect.top + 52);
+    EXPECT_EQ(desktop.activeWebTabIndex(), 1);
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:jstest");
+    EXPECT_EQ(tb.webEngine().scrollY(), 64);
+
+    // 4. Cmd+] cycles to Tab 3, Cmd+W closes ONLY Tab 3 (window stays open!), Cmd+W closes Tab 2 -> 1 tab left!
+    desktop.onKeyDown(']', 0, false, true);
+    EXPECT_EQ(desktop.activeWebTabIndex(), 2);
+    desktop.onKeyDown('w', 0, false, true);
+    EXPECT_EQ(desktop.webTabCount(), 2);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::WebBrowser);
+
+    desktop.onKeyDown('w', 0, false, true);
+    EXPECT_EQ(desktop.webTabCount(), 1);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::WebBrowser);
+
+    // Final Cmd+W on last tab closes the WebBrowser window cleanly!
+    desktop.onKeyDown('w', 0, false, true);
+    EXPECT_TRUE(!desktop.activeWindow() || desktop.activeWindow()->kind != DeskWinKind::WebBrowser);
 }
 
 } // namespace

@@ -29,11 +29,13 @@ public:
     static constexpr int16_t tmfoErr      = -42;
     static constexpr int16_t fnfErr       = -43;
     static constexpr int16_t fLckdErr     = -45;
+    static constexpr int16_t fBsyErr      = -47;
     static constexpr int16_t dupFNErr     = -48;
     static constexpr int16_t paramErr     = -50;
     static constexpr int16_t rfNumErr     = -51;
     static constexpr int16_t dirNFErr     = -120;
     static constexpr int16_t tmwdoErr     = -121;
+    static constexpr int16_t badMovErr    = -122;
     static constexpr int16_t resNotFound  = -192;
     static constexpr int16_t resFNotFound = -193;
     static constexpr int16_t addResFailed = -194;

@@ -44,13 +44,30 @@ enum class DeskWinKind {
     SystemFolder,      // Classic Macintosh HD -> System Folder window
     TextClipping,      // Mac OS 7.5.5 Desktop Text Clipping viewer window
     AudioCDPlayer,     // Mac OS 7.5.5 AppleCD Audio Player Desk Accessory
-    EraseDiskConfirm   // Authentic Special -> Erase Disk... confirmation dialog
+    EraseDiskConfirm,  // Authentic Special -> Erase Disk... confirmation dialog
+    JigsawPuzzle,      // Mac OS 7.5.5 Jigsaw Puzzle Desk Accessory
+    Launcher           // Mac OS 7.5.5 1-Click Floating Launcher Palette
 };
 
 struct DesktopClipping {
     int id = 1;
     std::string name;
     std::string text;
+};
+
+struct JigsawPiece {
+    int id = 0;
+    int targetRow = 0;
+    int targetCol = 0;
+    int x = 0;
+    int y = 0;
+    bool placed = false;
+};
+
+struct WebBrowserTab {
+    std::string url = "about:home";
+    std::string title = "Home";
+    int scrollY = 0;
 };
 
 struct SystemExtensionInfo {
@@ -458,6 +475,41 @@ public:
     bool requestEraseSelectedDisk();
     int pendingEraseVolumeIndex() const { return pendingEraseVolIdx_; }
 
+    // Mac OS 7.5.5 Jigsaw Puzzle DA inspection & controls
+    int jigsawGridSize() const { return jigsawGrid_; }
+    int jigsawPictureIndex() const { return jigsawPic_; }
+    bool jigsawIsSolved() const { return jigsawSolved_; }
+    int jigsawPlacedCount() const;
+    const std::vector<JigsawPiece>& jigsawPieces() const { return jigsawPieces_; }
+    void initJigsawPuzzle(int gridSize, int picIdx);
+    void solveJigsawPuzzle();
+
+    // Mac OS 7.5.5 Launcher Palette inspection
+    int launcherCategory() const { return launcherTab_; }
+    void setLauncherCategory(int tab) { launcherTab_ = ((tab % 4) + 4) % 4; dirty_ = true; }
+
+    // Interactive Menu Bar Clock & Date & Time Control Panel Tab
+    bool menuBarShowingDate() const { return menuBarShowDate_; }
+    void toggleMenuBarClockDisplay() { menuBarShowDate_ = !menuBarShowDate_; dirty_ = true; }
+    MacRect menuBarClockRect() const;
+    std::string formatMenuBarClock() const;
+    bool clock24Hour() const { return dt24Hour_; }
+    void setClock24Hour(bool v) { dt24Hour_ = v; dirty_ = true; }
+    bool clockShowSeconds() const { return dtShowSeconds_; }
+    void setClockShowSeconds(bool v) { dtShowSeconds_ = v; dirty_ = true; }
+    bool clockShowDayOfWeek() const { return dtShowDayOfWeek_; }
+    void setClockShowDayOfWeek(bool v) { dtShowDayOfWeek_ = v; dirty_ = true; }
+    bool clockFlashSeparators() const { return dtFlashSeparators_; }
+    void setClockFlashSeparators(bool v) { dtFlashSeparators_ = v; dirty_ = true; }
+
+    // Embedded MacWeb 7.5 Tabbed Browsing
+    int webTabCount() const { return static_cast<int>(webTabs_.size()); }
+    int activeWebTabIndex() const { return activeWebTab_; }
+    const std::vector<WebBrowserTab>& webTabs() const { return webTabs_; }
+    int newWebTab(const std::string& url = "about:home");
+    bool switchWebTab(int index);
+    bool closeWebTab(int index);
+
     // Host notification callbacks
     std::function<void()> onBeep;
     std::function<void()> onRequestExtractArchive;
@@ -735,6 +787,29 @@ private:
     // Special -> Erase Disk... pending target volume index
     int pendingEraseVolIdx_ = -1;
 
+    // Mac OS 7.5.5 Jigsaw Puzzle DA state
+    int jigsawGrid_ = 3;          // 2=Large 2x2, 3=Medium 3x3, 4=Small 4x4
+    int jigsawPic_ = 0;           // 0=World Map, 1=Rainbow Mac, 2=Geometric Sunset
+    std::vector<JigsawPiece> jigsawPieces_;
+    int jigsawDragPieceIdx_ = -1; // Index into jigsawPieces_ currently being dragged
+    int jigsawDragOffX_ = 0;
+    int jigsawDragOffY_ = 0;
+    bool jigsawSolved_ = false;
+
+    // Mac OS 7.5.5 Launcher Palette state
+    int launcherTab_ = 0; // 0=Applications, 1=Internet, 2=PowerPC, 3=Utilities
+
+    // Interactive Menu Bar Clock & Date & Time Control Panel Tab
+    bool menuBarShowDate_ = false;
+    bool dt24Hour_ = false;
+    bool dtShowSeconds_ = false;
+    bool dtShowDayOfWeek_ = false;
+    bool dtFlashSeparators_ = false;
+
+    // Embedded MacWeb 7.5 Multi-Tab state
+    std::vector<WebBrowserTab> webTabs_;
+    int activeWebTab_ = 0;
+
     // Mac OS 7.5.5 System Extensions Manager & Modular Control Strip
     std::vector<SystemExtensionInfo> extensions_;
     int extMgrScrollY_ = 0;
@@ -840,6 +915,8 @@ private:
     void renderTextClipping(const DeskWindow& w);
     void renderAudioCDPlayer(const DeskWindow& w);
     void renderEraseDiskConfirm(const DeskWindow& w);
+    void renderJigsawPuzzle(const DeskWindow& w);
+    void renderLauncher(const DeskWindow& w);
     void renderControlStripPopup();
     void renderOpenSubmenu();
     void renderWindowDragOutline();
@@ -899,6 +976,11 @@ private:
     void handleTextClippingClick(const DeskWindow& w, int lx, int ly);
     void handleAudioCDPlayerClick(const DeskWindow& w, int lx, int ly);
     void handleEraseDiskConfirmClick(const DeskWindow& w, int lx, int ly);
+    void handleJigsawPuzzleDown(const DeskWindow& w, int lx, int ly);
+    void handleJigsawPuzzleDrag(const DeskWindow& w, int lx, int ly);
+    void handleJigsawPuzzleUp(const DeskWindow& w, int lx, int ly);
+    void handleLauncherClick(const DeskWindow& w, int lx, int ly);
+    void syncActiveWebTabFromEngine();
     void tickAudioCDPlayer();
     void playAudioCDNote(int trackIdx, int stepIdx);
     int selectedDiskTarget(bool& isStartupHD) const;

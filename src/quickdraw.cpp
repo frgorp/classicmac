@@ -668,6 +668,25 @@ void QuickDraw::applyPixelMode(int gx, int gy, bool srcBit, int16_t mode) {
                 case 3: if (srcBit) b &= static_cast<uint8_t>(~mask); break;
             }
             mem_.write8(addr, b);
+        } else if (pixelSize == 16) {
+            uint32_t addr = baseAddr + static_cast<uint32_t>(gy * rowBytes + gx * 2);
+            switch (m) {
+                case 0: mem_.write16(addr, packRGB555(srcBit ? st_.foreColor : st_.backColor)); break;
+                case 1: if (srcBit) mem_.write16(addr, packRGB555(st_.foreColor)); break;
+                case 2: if (srcBit) mem_.write16(addr, static_cast<uint16_t>(mem_.read16(addr) ^ 0x7FFFu)); break;
+                case 3: if (srcBit) mem_.write16(addr, packRGB555(st_.backColor)); break;
+            }
+        } else if (pixelSize == 32) {
+            uint32_t addr = baseAddr + static_cast<uint32_t>(gy * rowBytes + gx * 4);
+            auto pack32 = [](RGBColor c) -> uint32_t {
+                return (static_cast<uint32_t>(c.r) << 16) | (static_cast<uint32_t>(c.g) << 8) | c.b;
+            };
+            switch (m) {
+                case 0: mem_.write32(addr, pack32(srcBit ? st_.foreColor : st_.backColor)); break;
+                case 1: if (srcBit) mem_.write32(addr, pack32(st_.foreColor)); break;
+                case 2: if (srcBit) mem_.write32(addr, mem_.read32(addr) ^ 0x00FFFFFFu); break;
+                case 3: if (srcBit) mem_.write32(addr, pack32(st_.backColor)); break;
+            }
         } else {
             switch (m) {
                 case 0: setPixelGlobal(gx, gy, srcBit); break;
@@ -769,6 +788,69 @@ void QuickDraw::fillSpanSurface(int gy, int gx0, int gx1, const Pattern& pat, in
                     for (int gx = gx0; gx < gx1; ++gx) {
                         if (patRow & (0x80u >> (gx & 7))) hostRow[gx] = bg;
                     }
+                }
+            }
+            if (isScreen) mem_.markVramDirty();
+            return;
+        }
+
+        if (pixelSize == 16 && hostRow) {
+            uint16_t fg16 = packRGB555(st_.foreColor);
+            uint16_t bg16 = packRGB555(st_.backColor);
+            auto wr16 = [hostRow](int gx, uint16_t v) {
+                hostRow[gx * 2 + 0] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+                hostRow[gx * 2 + 1] = static_cast<uint8_t>(v & 0xFFu);
+            };
+            if (m == 0) {
+                for (int gx = gx0; gx < gx1; ++gx) wr16(gx, (patRow & (0x80u >> (gx & 7))) ? fg16 : bg16);
+            } else if (m == 1) {
+                if (patRow != 0x00) {
+                    for (int gx = gx0; gx < gx1; ++gx) if (patRow & (0x80u >> (gx & 7))) wr16(gx, fg16);
+                }
+            } else if (m == 2) {
+                if (patRow != 0x00) {
+                    for (int gx = gx0; gx < gx1; ++gx) {
+                        if (patRow & (0x80u >> (gx & 7))) {
+                            uint16_t cur = static_cast<uint16_t>((static_cast<uint16_t>(hostRow[gx * 2]) << 8) | hostRow[gx * 2 + 1]);
+                            wr16(gx, static_cast<uint16_t>(cur ^ 0x7FFFu));
+                        }
+                    }
+                }
+            } else if (m == 3) {
+                if (patRow != 0x00) {
+                    for (int gx = gx0; gx < gx1; ++gx) if (patRow & (0x80u >> (gx & 7))) wr16(gx, bg16);
+                }
+            }
+            if (isScreen) mem_.markVramDirty();
+            return;
+        }
+
+        if (pixelSize == 32 && hostRow) {
+            auto wr32 = [hostRow](int gx, RGBColor c) {
+                hostRow[gx * 4 + 0] = 0u;
+                hostRow[gx * 4 + 1] = c.r;
+                hostRow[gx * 4 + 2] = c.g;
+                hostRow[gx * 4 + 3] = c.b;
+            };
+            if (m == 0) {
+                for (int gx = gx0; gx < gx1; ++gx) wr32(gx, (patRow & (0x80u >> (gx & 7))) ? st_.foreColor : st_.backColor);
+            } else if (m == 1) {
+                if (patRow != 0x00) {
+                    for (int gx = gx0; gx < gx1; ++gx) if (patRow & (0x80u >> (gx & 7))) wr32(gx, st_.foreColor);
+                }
+            } else if (m == 2) {
+                if (patRow != 0x00) {
+                    for (int gx = gx0; gx < gx1; ++gx) {
+                        if (patRow & (0x80u >> (gx & 7))) {
+                            hostRow[gx * 4 + 1] ^= 0xFFu;
+                            hostRow[gx * 4 + 2] ^= 0xFFu;
+                            hostRow[gx * 4 + 3] ^= 0xFFu;
+                        }
+                    }
+                }
+            } else if (m == 3) {
+                if (patRow != 0x00) {
+                    for (int gx = gx0; gx < gx1; ++gx) if (patRow & (0x80u >> (gx & 7))) wr32(gx, st_.backColor);
                 }
             }
             if (isScreen) mem_.markVramDirty();

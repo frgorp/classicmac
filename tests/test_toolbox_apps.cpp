@@ -4484,5 +4484,475 @@ TEST(ToolboxAppsTest, QuickTimeMovieToolboxThreadsSerialDriversAndDefProcHardeni
     EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 490)), 0);        // _Close
 }
 
+TEST(ToolboxAppsTest, GWorld16And32BitDepthsAndTSMManager68kRoundTrip) {
+    // Verifies Sprint 9:
+    // 1. 68k Offscreen GWorld (_QDExtensions / 0xAB1D) for 1/4/8/16/32-bit depths, UpdateGWorld
+    //    (clipPix preservation + 16->32 depth upgrade), LockPixels/UnlockPixels/AllowPurgePixels/
+    //    NoPurgePixels/GetPixelsState/SetPixelsState/GetPixBaseAddr/GetPixRowBytes/GetGWorldDevice/
+    //    GetGWorldPixMap/GetGWorld/SetGWorld/DisposeGWorld!
+    // 2. 68k Text Services Manager (_TSMDispatch / 0xAA54) + Gestalt 'tsmv'!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    qd.setColorMode(true);
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA912);               // _InitWindows
+
+    // bounds1 = (0, 0, 32, 16) [width=32, height=16] at -208(A5)
+    a.pea_a5(-208);
+    a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(32); a.moveW_imm_to_sp(16);
+    a.trap(0xA8A7); // _SetRect
+    // bounds2 = (0, 0, 48, 24) [width=48, height=24] at -216(A5)
+    a.pea_a5(-216);
+    a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(48); a.moveW_imm_to_sp(24);
+    a.trap(0xA8A7);
+
+    auto emitNewGWorld = [&](int16_t depth, int16_t gwOutOff, int16_t errOutOff, uint32_t flags = 0) {
+        a.clrW_to_sp();
+        a.pea_a5(gwOutOff);
+        a.moveW_imm_to_sp(depth);
+        a.pea_a5(-208);
+        a.clrL_to_sp(); a.clrL_to_sp();
+        a.moveL_imm_to_sp(flags);
+        a.moveL_imm_d(0x00160000u, 0); a.trap(0xAB1D); // NewGWorld
+        a.moveW_from_sp(0); a.moveW_d_a5(0, errOutOff);
+    };
+
+    emitNewGWorld(1,  -220, -244);
+    emitNewGWorld(4,  -224, -246);
+    emitNewGWorld(8,  -228, -248);
+    emitNewGWorld(16, -232, -250);
+    emitNewGWorld(32, -236, -252);
+    emitNewGWorld(24, -240, -254); // invalid depth -> -150 cDepthErr
+
+    // Inspect 16-bit and 32-bit GWorld PixMaps, Devices, RowBytes, BaseAddr, Lock/Purge/PixelsState!
+    a.clrL_to_sp(); a.moveL_a5_to_sp(-232); a.moveL_imm_d(0x00040017u, 0); a.trap(0xAB1D); // GetGWorldPixMap(gw16)
+    a.moveL_from_sp(6); a.moveL_d_a5(6, -260); // D6 = pm16
+    a.clrL_to_sp(); a.moveL_a5_to_sp(-236); a.moveL_imm_d(0x00040017u, 0); a.trap(0xAB1D); // GetGWorldPixMap(gw32)
+    a.moveL_from_sp(5); a.moveL_d_a5(5, -264); // D5 = pm32
+    a.clrL_to_sp(); a.moveL_a5_to_sp(-232); a.moveL_imm_d(0x00040012u, 0); a.trap(0xAB1D); // GetGWorldDevice(gw16)
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -268);
+    a.clrL_to_sp(); a.moveL_a5_to_sp(-236); a.moveL_imm_d(0x00040012u, 0); a.trap(0xAB1D); // GetGWorldDevice(gw32)
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -272);
+
+    // LockPixels(pm16) + GetPixBaseAddr(pm16) + GetPixRowBytes(pm16)
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.moveL_imm_d(0x00040001u, 0); a.trap(0xAB1D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -290);
+    a.clrL_to_sp(); a.moveL_d_to_sp(6); a.moveL_imm_d(0x0004000Fu, 0); a.trap(0xAB1D); // GetPixBaseAddr
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -276);
+    a.clrL_to_sp(); a.moveL_d_to_sp(6); a.moveL_imm_d(0x00040018u, 0); a.trap(0xAB1D); // GetPixRowBytes
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -280);
+
+    // GetPixBaseAddr(pm32) + GetPixRowBytes(pm32) + PixMap32Bit(pm32)
+    a.clrL_to_sp(); a.moveL_d_to_sp(5); a.moveL_imm_d(0x0004000Fu, 0); a.trap(0xAB1D);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -284);
+    a.clrL_to_sp(); a.moveL_d_to_sp(5); a.moveL_imm_d(0x00040018u, 0); a.trap(0xAB1D);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -288);
+    a.clrW_to_sp(); a.moveL_d_to_sp(5); a.moveL_imm_d(0x00040016u, 0); a.trap(0xAB1D); // PixMap32Bit
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -336);
+
+    // Write sentinel 0x7C0003E0 to start of pm16 pixel buffer before UpdateGWorld(clipPix)
+    a.moveL_a5_a(-276, 0);
+    a.moveL_imm_d(0x7C0003E0u, 1);
+    a.emit16(0x2081); // MOVE.L D1,(A0)
+
+    // AllowPurgePixels -> GetPixelsState (0xC0) -> NoPurgePixels -> UnlockPixels -> GetPixelsState (0x00) -> SetPixelsState(0x88) -> GetPixelsState
+    a.moveL_d_to_sp(6); a.moveL_imm_d(0x0004000Bu, 0); a.trap(0xAB1D); // AllowPurgePixels
+    a.clrL_to_sp(); a.moveL_d_to_sp(6); a.moveL_imm_d(0x0004000Du, 0); a.trap(0xAB1D); // GetPixelsState
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -296);
+    a.moveL_d_to_sp(6); a.moveL_imm_d(0x0004000Cu, 0); a.trap(0xAB1D); // NoPurgePixels
+    a.moveL_d_to_sp(6); a.moveL_imm_d(0x00040002u, 0); a.trap(0xAB1D); // UnlockPixels
+    a.clrL_to_sp(); a.moveL_d_to_sp(6); a.moveL_imm_d(0x0004000Du, 0); a.trap(0xAB1D);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -300);
+    a.moveL_d_to_sp(6); a.moveL_imm_to_sp(0x00000088u); a.moveL_imm_d(0x0008000Eu, 0); a.trap(0xAB1D); // SetPixelsState
+    a.clrL_to_sp(); a.moveL_d_to_sp(6); a.moveL_imm_d(0x0004000Du, 0); a.trap(0xAB1D);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -304);
+
+    // GetGWorld -> SetGWorld(gw16, 0) -> GetGWorld -> restore
+    a.pea_a5(-308); a.pea_a5(-312); a.moveL_imm_d(0x00080005u, 0); a.trap(0xAB1D); // GetGWorld
+    a.moveL_a5_to_sp(-232); a.clrL_to_sp(); a.moveL_imm_d(0x00080006u, 0); a.trap(0xAB1D); // SetGWorld(gw16, 0)
+    a.pea_a5(-316); a.pea_a5(-320); a.moveL_imm_d(0x00080005u, 0); a.trap(0xAB1D); // GetGWorld
+    a.moveL_a5_to_sp(-308); a.moveL_a5_to_sp(-312); a.moveL_imm_d(0x00080006u, 0); a.trap(0xAB1D); // Restore
+
+    // UpdateGWorld(gw16, 16, bounds2=48x24, clipPix) -> preserves sentinel at base[0]!
+    a.clrL_to_sp(); a.pea_a5(-232); a.moveW_imm_to_sp(16); a.pea_a5(-216);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.moveL_imm_to_sp(0x10000000u); // clipPix
+    a.moveL_imm_d(0x00160003u, 0); a.trap(0xAB1D); // UpdateGWorld
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -324);
+    a.clrL_to_sp(); a.moveL_d_to_sp(6); a.moveL_imm_d(0x0004000Fu, 0); a.trap(0xAB1D); // GetPixBaseAddr(pm16)
+    a.moveL_from_sp_a(0);
+    a.emit16(0x2010); // MOVE.L (A0),D0
+    a.moveL_d_a5(0, -340);
+
+    // UpdateGWorld(gw16, 32, bounds2=48x24, 0) -> depth 16->32, rowBytes 96->192!
+    a.clrL_to_sp(); a.pea_a5(-232); a.moveW_imm_to_sp(32); a.pea_a5(-216);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.clrL_to_sp();
+    a.moveL_imm_d(0x00160003u, 0); a.trap(0xAB1D);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -328);
+    a.clrL_to_sp(); a.moveL_d_to_sp(6); a.moveL_imm_d(0x00040018u, 0); a.trap(0xAB1D); // GetPixRowBytes(pm16)
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -332);
+
+    // DisposeGWorld for gw1, gw4, gw8 (keep gw16/gw32 until test inspects PixMap, or dispose gw1/4/8/16 and keep gw32)
+    a.moveL_a5_to_sp(-220); a.moveL_imm_d(0x00040004u, 0); a.trap(0xAB1D);
+    a.moveL_a5_to_sp(-224); a.moveL_imm_d(0x00040004u, 0); a.trap(0xAB1D);
+    a.moveL_a5_to_sp(-228); a.moveL_imm_d(0x00040004u, 0); a.trap(0xAB1D);
+
+    // === 2. Text Services Manager (_TSMDispatch / 0xAA54) + Gestalt 'tsmv' ===
+    a.moveL_imm_d(fourCC("tsmv"), 0); a.trap(0xA1AD);
+    a.moveW_d_a5(0, -400); a.moveL_a_a5(0, -404);
+
+    a.clrW_to_sp(); a.moveq(0x14, 0); a.trap(0xAA54); // InitTSMAwareApplication
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -406);
+
+    a.clrW_to_sp(); a.moveW_imm_to_sp(1); a.pea_pc("tsm_types"); a.pea_a5(-412); a.moveL_imm_to_sp(0x1234u);
+    a.moveq(0x00, 0); a.trap(0xAA54); // NewTSMDocument
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -414);
+
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-412); a.moveq(0x02, 0); a.trap(0xAA54); // ActivateTSMDocument
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -416);
+
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-412); a.moveq(0x07, 0); a.trap(0xAA54); // FixTSMDocument
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -418);
+
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-412); a.moveW_imm_to_sp(0x0100); a.moveq(0x10, 0); a.trap(0xAA54); // UseInputWindow
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -420);
+
+    a.clrW_to_sp(); a.pea_a5(-500); a.moveq(0x04, 0); a.trap(0xAA54); // TSMEvent -> false
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -422);
+
+    a.clrW_to_sp(); a.moveL_imm_to_sp(0x00800001u); a.moveq(0x05, 0); a.trap(0xAA54); // TSMMenuSelect -> false
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -424);
+
+    a.clrW_to_sp(); a.moveL_imm_to_sp(0x00300040u); a.moveq(0x06, 0); a.trap(0xAA54); // SetTSMCursor -> false
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -426);
+
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-412); a.moveq(0x03, 0); a.trap(0xAA54); // DeactivateTSMDocument
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -428);
+
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-412); a.moveq(0x01, 0); a.trap(0xAA54); // DeleteTSMDocument
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -430);
+
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-412); a.moveq(0x07, 0); a.trap(0xAA54); // FixTSMDocument after delete -> -2505
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -432);
+
+    a.clrW_to_sp(); a.moveq(0x15, 0); a.trap(0xAA54); // CloseTSMAwareApplication
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -434);
+
+    a.trap(0xA9F4); // _ExitToShell
+
+    a.align2();
+    a.label("tsm_types");
+    a.emit32(fourCC("text"));
+
+    ResourceFork rf = a.buildMacApp();
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("GWorldTSMTest", rf, err)) << err;
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    // GWorld depth creation checks
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 244)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 246)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 248)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 250)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 252)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 254)), -150); // invalid 24bpp -> cDepthErr
+    EXPECT_NE(mem.read32(a5 - 232), 0u);
+    EXPECT_NE(mem.read32(a5 - 236), 0u);
+    EXPECT_NE(mem.read32(a5 - 268), 0u); // GetGWorldDevice(gw16)
+    EXPECT_NE(mem.read32(a5 - 272), 0u); // GetGWorldDevice(gw32)
+    EXPECT_NE(mem.read16(a5 - 290) & 0xFF00u, 0u); // LockPixels == true
+    EXPECT_NE(mem.read32(a5 - 276), 0u); // GetPixBaseAddr(pm16)
+    EXPECT_EQ(mem.read32(a5 - 280), 64u);  // 32px * 16bpp / 8 = 64 bytes
+    EXPECT_NE(mem.read32(a5 - 284), 0u); // GetPixBaseAddr(pm32)
+    EXPECT_EQ(mem.read32(a5 - 288), 128u); // 32px * 32bpp / 8 = 128 bytes
+    EXPECT_NE(mem.read16(a5 - 336) & 0xFF00u, 0u); // PixMap32Bit(pm32) == true
+
+    // PixelsState checks (pixelsLocked=0x80, pixelsPurgeable=0x40, keepLocal=0x08)
+    EXPECT_EQ(mem.read32(a5 - 296), 0x000000C0u);
+    EXPECT_EQ(mem.read32(a5 - 300), 0x00000000u);
+    EXPECT_EQ(mem.read32(a5 - 304), 0x00000088u);
+
+    // GetGWorld / SetGWorld checks
+    EXPECT_EQ(mem.read32(a5 - 316), mem.read32(a5 - 232)); // active port == gw16
+    EXPECT_EQ(mem.read32(a5 - 320), mem.read32(a5 - 268)); // active gdh == gd16
+
+    // UpdateGWorld checks (clipPix preserved sentinel, then 16->32 upgraded rowBytes to 192 & PixMap fields!)
+    EXPECT_EQ(mem.read32(a5 - 340), 0x7C0003E0u); // clipPix preserved pixel data!
+    EXPECT_NE(mem.read32(a5 - 324) & (1u << 20), 0u); // reallocPix
+    EXPECT_NE(mem.read32(a5 - 328) & (1u << 17), 0u); // newDepth (16 -> 32)
+    EXPECT_NE(mem.read32(a5 - 328) & (1u << 19), 0u); // newRowBytes (96 -> 192)
+    EXPECT_EQ(mem.read32(a5 - 332), 192u);            // 48px * 32bpp / 8 = 192 bytes!
+    uint32_t pm32 = mem.derefHandle(mem.read32(a5 - 264));
+    ASSERT_NE(pm32, 0u);
+    EXPECT_EQ(mem.read16(pm32 + 30), 16u); // pixelType == RGBDirect (16)
+    EXPECT_EQ(mem.read16(pm32 + 32), 32u); // pixelSize == 32
+    EXPECT_EQ(mem.read16(pm32 + 34), 3u);  // cmpCount == 3
+    EXPECT_EQ(mem.read16(pm32 + 36), 8u);  // cmpSize == 8
+
+    // TSM checks
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 400)), 0);
+    EXPECT_EQ(mem.read32(a5 - 404), 0x00000150u); // Gestalt 'tsmv' == TSM 1.5
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 406)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 414)), 0);
+    EXPECT_NE(mem.read32(a5 - 412), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 416)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 418)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 420)), 0);
+    EXPECT_EQ(mem.read16(a5 - 422), 0u); // TSMEvent false
+    EXPECT_EQ(mem.read16(a5 - 424), 0u); // TSMMenuSelect false
+    EXPECT_EQ(mem.read16(a5 - 426), 0u); // SetTSMCursor false
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 428)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 430)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 432)), -2505); // tsmInvalidDocIDErr
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 434)), 0);
+}
+
+TEST(ToolboxAppsTest, MacTCPSlotManagerAndDisplayVideoDriver68kRoundTrip) {
+    // Verifies Sprint 9:
+    // 1. 68k MacTCP .IPP Driver (ioRefNum=-10): ipctlGetAddr, TCPCreate, TCPStatus, TCPActiveOpen,
+    //    TCPPassiveOpen, TCPSend, TCPRcv, TCPClose, TCPAbort, TCPRelease!
+    // 2. 68k Slot Manager (_SlotManager / 0xA06E): SVersion, SNextSRsrc, SNextTypeSRsrc, SGetSRsrc,
+    //    SReadDrvrName, SReadInfo, SReadPRAMRec, SFindStruct, SGetBlock!
+    // 3. 68k Video Driver .Display_Video (ioRefNum=-49): cscGetMode, cscSetMode, cscSetEntries,
+    //    cscGetEntries, cscGrayPage, cscGetPageCnt, cscSetGamma, cscGetGamma!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    qd.setColorMode(true);
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+
+    // === 1. MacTCP .IPP Driver (ioRefNum = -10) ===
+    // _Open(".IPP") -> refNum == -10
+    a.lea_a5(-280, 0);
+    a.lea_pc("s_ipp", 1); a.moveL_a_a5(1, -280 + 18);
+    a.trap(0xA000);
+    a.moveW_d_a5(0, -700);
+    a.moveW_a5_d(-280 + 24, 1); a.moveW_d_a5(1, -702);
+
+    // _Control(-10, ipctlGetAddr=15) -> 127.0.0.1 / 255.0.0.0
+    a.lea_a5(-280, 0);
+    a.moveW_imm_a5(-10, -280 + 24); a.moveW_imm_a5(15, -280 + 26);
+    a.trap(0xA004);
+    a.moveW_d_a5(0, -704);
+    a.moveL_a5_d(-280 + 28, 1); a.moveL_d_a5(1, -708);
+    a.moveL_a5_d(-280 + 32, 1); a.moveL_d_a5(1, -712);
+
+    // TCPCreate(30) -> streamPtr
+    a.lea_a5(-280, 0);
+    a.moveW_imm_a5(-10, -280 + 24); a.moveW_imm_a5(30, -280 + 26);
+    a.trap(0xA004);
+    a.moveW_d_a5(0, -714);
+    a.moveL_a5_d(-280 + 28, 6); a.moveL_d_a5(6, -718); // D6 = streamPtr
+
+    // TCPStatus(40) -> 0, localHost=127.0.0.1, sendWindow=4096
+    a.lea_a5(-280, 0);
+    a.moveW_imm_a5(-10, -280 + 24); a.moveW_imm_a5(40, -280 + 26);
+    a.moveL_d_a5(6, -280 + 28);
+    a.trap(0xA004);
+    a.moveW_d_a5(0, -720);
+    a.moveL_a5_d(-280 + 38, 1); a.moveL_d_a5(1, -724);
+    a.moveW_a5_d(-280 + 48, 1); a.moveW_d_a5(1, -726);
+
+    // TCPActiveOpen(32), TCPPassiveOpen(31), TCPSend(34), TCPRcv(36), TCPClose(38), TCPAbort(39), TCPRelease(42)
+    auto tcpCtrl = [&](int16_t cs, int16_t errOff) {
+        a.lea_a5(-280, 0);
+        a.moveW_imm_a5(-10, -280 + 24);
+        a.moveW_imm_a5(cs, -280 + 26);
+        a.moveL_d_a5(6, -280 + 28);
+        a.trap(0xA004);
+        a.moveW_d_a5(0, errOff);
+    };
+    tcpCtrl(32, -728); // TCPActiveOpen -> -23015
+    tcpCtrl(31, -730); // TCPPassiveOpen -> -23015
+    tcpCtrl(34, -732); // TCPSend -> -23008
+    tcpCtrl(36, -734); // TCPRcv -> -23008
+    tcpCtrl(38, -736); // TCPClose -> 0
+    tcpCtrl(39, -738); // TCPAbort -> 0
+    tcpCtrl(42, -740); // TCPRelease -> 0
+    tcpCtrl(42, -742); // second TCPRelease -> -23002
+
+    // === 2. Slot Manager (_SlotManager / 0xA06E) ===
+    // SVersion (0x08)
+    a.lea_a5(-360, 0); a.moveq(0x08, 0); a.trap(0xA06E);
+    a.moveW_d_a5(0, -750);
+    a.moveL_a5_d(-360 + 0, 1); a.moveL_d_a5(1, -754);
+
+    // SNextSRsrc (0x14) starting from slot=0, id=0 -> slot=9, id=0x80, refNum=-49; second call -> -344
+    a.moveL_imm_d(0, 1); a.moveL_d_a5(1, -360 + 48);
+    a.lea_a5(-360, 0); a.moveq(0x14, 0); a.trap(0xA06E);
+    a.moveW_d_a5(0, -756);
+    a.moveW_a5_d(-360 + 38, 1); a.moveW_d_a5(1, -758); // spRefNum (-49)
+    a.moveW_a5_d(-360 + 40, 1); a.moveW_d_a5(1, -760); // spCategory (3)
+    a.moveW_a5_d(-360 + 48, 1); a.moveW_d_a5(1, -762); // low byte = spSlot (9)
+    a.lea_a5(-360, 0); a.moveq(0x14, 0); a.trap(0xA06E); // next -> -344
+    a.moveW_d_a5(0, -764);
+
+    // SNextTypeSRsrc (0x15) matching catDisplay=3, typeVideo=1 (mask=0x03 ignore SW/HW) -> hit!
+    a.moveW_imm_a5(3, -360 + 40); a.moveW_imm_a5(1, -360 + 42);
+    a.moveL_imm_d(0x03000000u, 1); a.moveL_d_a5(1, -360 + 48); // spTBMask=3, spSlot=0, spID=0
+    a.lea_a5(-360, 0); a.moveq(0x15, 0); a.trap(0xA06E);
+    a.moveW_d_a5(0, -766);
+
+    // SReadDrvrName (0x19) for slot=9 -> ".Display_Video" at -600(A5)
+    a.lea_a5(-600, 1); a.moveL_a_a5(1, -360 + 0);
+    a.lea_a5(-360, 0); a.moveq(0x19, 0); a.trap(0xA06E);
+    a.moveW_d_a5(0, -768);
+
+    // SReadInfo (0x10) -> -550(A5) & SReadPRAMRec (0x11) -> -560(A5)
+    a.lea_a5(-550, 1); a.moveL_a_a5(1, -360 + 0);
+    a.lea_a5(-360, 0); a.moveq(0x10, 0); a.trap(0xA06E);
+    a.moveW_d_a5(0, -770);
+    a.lea_a5(-560, 1); a.moveL_a_a5(1, -360 + 0);
+    a.lea_a5(-360, 0); a.moveq(0x11, 0); a.trap(0xA06E);
+    a.moveW_d_a5(0, -772);
+
+    // SFindStruct (0x06) + SGetBlock (0x05) + SGetSRsrc (0x0B)
+    a.lea_a5(-360, 0); a.moveq(0x06, 0); a.trap(0xA06E);
+    a.moveW_d_a5(0, -774);
+    a.moveL_imm_d(44, 1); a.moveL_d_a5(1, -360 + 8);
+    a.lea_a5(-360, 0); a.moveq(0x05, 0); a.trap(0xA06E);
+    a.moveW_d_a5(0, -776);
+    a.moveL_a5_d(-360 + 0, 1); a.moveL_d_a5(1, -780);
+    a.moveL_imm_d(0, 1); a.moveL_d_a5(1, -360 + 24); // fNext=0 (exact match slot=9, id=0x80)
+    a.lea_a5(-360, 0); a.moveq(0x0B, 0); a.trap(0xA06E);
+    a.moveW_d_a5(0, -782);
+
+    // === 3. Video Driver .Display_Video (ioRefNum = -49) ===
+    a.lea_a5(-280, 0);
+    a.lea_pc("s_vid", 1); a.moveL_a_a5(1, -280 + 18);
+    a.trap(0xA000); // _Open(".Display_Video") -> -49
+    a.moveW_d_a5(0, -784);
+    a.moveW_a5_d(-280 + 24, 1); a.moveW_d_a5(1, -786);
+
+    // _Status(-49, cscGetMode=2) -> 131
+    a.lea_a5(-280, 0); a.moveW_imm_a5(-49, -280 + 24); a.moveW_imm_a5(2, -280 + 26);
+    a.lea_a5(-432, 1); a.moveL_a_a5(1, -280 + 28);
+    a.trap(0xA005);
+    a.moveW_a5_d(-432 + 0, 1); a.moveW_d_a5(1, -788);
+
+    // _Control(-49, cscSetMode=2, mode=132) -> _Status(cscGetMode=2) -> 132
+    a.moveW_imm_a5(132, -432 + 0);
+    a.lea_a5(-280, 0); a.moveW_imm_a5(-49, -280 + 24); a.moveW_imm_a5(2, -280 + 26);
+    a.lea_a5(-432, 1); a.moveL_a_a5(1, -280 + 28);
+    a.trap(0xA004);
+    a.moveW_d_a5(0, -790);
+    a.moveW_imm_a5(0, -432 + 0);
+    a.lea_a5(-280, 0); a.trap(0xA005);
+    a.moveW_a5_d(-432 + 0, 1); a.moveW_d_a5(1, -792);
+
+    // _Status(-49, cscGetPageCnt=4) -> 1
+    a.lea_a5(-280, 0); a.moveW_imm_a5(-49, -280 + 24); a.moveW_imm_a5(4, -280 + 26);
+    a.lea_a5(-432, 1); a.moveL_a_a5(1, -280 + 28);
+    a.trap(0xA005);
+    a.moveW_a5_d(-432 + 6, 1); a.moveW_d_a5(1, -794);
+
+    // _Control(-49, cscSetEntries=3) for entry 5 = (0x1234, 0x5678, 0x9ABC) -> _Status(cscGetEntries=3) round-trip!
+    a.moveW_imm_a5(5, -480 + 0);
+    a.moveW_imm_a5(0x1234, -480 + 2);
+    a.moveW_imm_a5(0x5678, -480 + 4);
+    a.moveW_imm_a5(static_cast<int16_t>(0x9ABCu), -480 + 6);
+    a.lea_a5(-480, 1); a.moveL_a_a5(1, -432 + 0); // csTable
+    a.moveW_imm_a5(5, -432 + 4);                  // csStart = 5
+    a.moveW_imm_a5(0, -432 + 6);                  // csCount = 0 (1 entry)
+    a.lea_a5(-280, 0); a.moveW_imm_a5(-49, -280 + 24); a.moveW_imm_a5(3, -280 + 26);
+    a.lea_a5(-432, 1); a.moveL_a_a5(1, -280 + 28);
+    a.trap(0xA004); // cscSetEntries
+    a.moveW_imm_a5(0, -480 + 2); a.moveW_imm_a5(0, -480 + 4); a.moveW_imm_a5(0, -480 + 6);
+    a.lea_a5(-280, 0); a.trap(0xA005); // cscGetEntries
+    a.moveW_a5_d(-480 + 2, 1); a.moveW_d_a5(1, -796);
+    a.moveW_a5_d(-480 + 4, 1); a.moveW_d_a5(1, -798);
+    a.moveW_a5_d(-480 + 6, 1); a.moveW_d_a5(1, -800);
+
+    // _Control(-49, cscSetGamma=4) + _Status(cscGetGamma=8) + _Control(cscGrayPage=5)
+    a.moveL_imm_d(0x00012340u, 1); a.moveL_d_a5(1, -432 + 0);
+    a.lea_a5(-280, 0); a.moveW_imm_a5(-49, -280 + 24); a.moveW_imm_a5(4, -280 + 26);
+    a.lea_a5(-432, 1); a.moveL_a_a5(1, -280 + 28);
+    a.trap(0xA004); // cscSetGamma
+    a.moveL_imm_d(0, 1); a.moveL_d_a5(1, -432 + 0);
+    a.lea_a5(-280, 0); a.moveW_imm_a5(8, -280 + 26); a.trap(0xA005); // cscGetGamma
+    a.moveL_a5_d(-432 + 0, 1); a.moveL_d_a5(1, -804);
+    a.lea_a5(-280, 0); a.moveW_imm_a5(5, -280 + 26); a.trap(0xA004); // cscGrayPage
+    a.moveW_d_a5(0, -806);
+
+    a.trap(0xA9F4);
+
+    a.align2();
+    a.label("s_ipp"); a.emitPString(".IPP");
+    a.align2();
+    a.label("s_vid"); a.emitPString(".Display_Video");
+    a.align2();
+
+    ResourceFork rf = a.buildMacApp();
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("MacTCPSlotVideoTest", rf, err)) << err;
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    // MacTCP .IPP checks
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 700)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 702)), -10);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 704)), 0);
+    EXPECT_EQ(mem.read32(a5 - 708), 0x7F000001u); // 127.0.0.1
+    EXPECT_EQ(mem.read32(a5 - 712), 0xFF000000u); // 255.0.0.0
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 714)), 0);
+    EXPECT_NE(mem.read32(a5 - 718), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 720)), 0);
+    EXPECT_EQ(mem.read32(a5 - 724), 0x7F000001u);
+    EXPECT_EQ(mem.read16(a5 - 726), 4096u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 728)), -23015); // openFailed
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 730)), -23015); // openFailed
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 732)), -23008); // connectionDoesntExist
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 734)), -23008); // connectionDoesntExist
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 736)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 738)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 740)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 742)), -23002); // invalidStreamPtr
+
+    // Slot Manager checks
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 750)), 0);
+    EXPECT_EQ(mem.read32(a5 - 754), 2u); // Slot Manager v2
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 756)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 758)), -49); // spRefNum == .Display_Video
+    EXPECT_EQ(mem.read16(a5 - 760), 3u);  // catDisplay
+    EXPECT_EQ(mem.read16(a5 - 762) & 0xFFu, 9u); // spSlot == 9
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 764)), -344); // smNoMoresRsrcs
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 766)), 0);    // SNextTypeSRsrc
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 768)), 0);    // SReadDrvrName
+    EXPECT_EQ(mem.readPString(a5 - 600), ".Display_Video");
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 770)), 0);    // SReadInfo
+    EXPECT_EQ(mem.read8(a5 - 550 + 8), 1u);  // siState == 1
+    EXPECT_EQ(mem.read8(a5 - 550 + 20), 9u); // siSlot == 9
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 772)), 0);    // SReadPRAMRec
+    EXPECT_EQ(mem.read16(a5 - 560), 1u);     // boardID == 1
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 774)), 0);    // SFindStruct
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 776)), 0);    // SGetBlock
+    EXPECT_NE(mem.read32(a5 - 780), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 782)), 0);    // SGetSRsrc
+
+    // Video Driver .Display_Video checks
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 784)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 786)), -49);
+    EXPECT_EQ(mem.read16(a5 - 788), 131u); // initial 8bpp mode
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 790)), 0);
+    EXPECT_EQ(mem.read16(a5 - 792), 132u); // updated 16bpp mode
+    EXPECT_EQ(mem.read16(a5 - 794), 1u);   // cscGetPageCnt == 1
+    EXPECT_EQ(mem.read16(a5 - 796), 0x1234u); // cscGetEntries R
+    EXPECT_EQ(mem.read16(a5 - 798), 0x5678u); // cscGetEntries G
+    EXPECT_EQ(mem.read16(a5 - 800), 0x9ABCu); // cscGetEntries B
+    EXPECT_EQ(mem.read32(a5 - 804), 0x00012340u); // cscGetGamma
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 806)), 0); // cscGrayPage
+}
+
 } // namespace
 } // namespace mac

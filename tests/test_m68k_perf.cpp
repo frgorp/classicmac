@@ -942,5 +942,50 @@ TEST(M68kPerfTest, BreakpointsWatchpointsAndZeroOverheadWhenEmpty) {
     EXPECT_TRUE(cpu.watchpoints().empty());
 }
 
+TEST(M68kPerfTest, HotspotProfilerZeroOverheadWhenDisabledAndTopHotspots) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    cpu.reset();
+
+    // Hot loop:
+    //   MOVEQ #50, D1
+    // loop:
+    //   ADDQ.L #1, D0
+    //   SUBQ.L #1, D1
+    //   BNE.S  loop (-4)
+    //   STOP #$2700
+    uint32_t base = 0x040C00u, pc = base;
+    emit16(mem, pc, 0x7232); // MOVEQ #50, D1
+    uint32_t loopPc = pc;
+    emit16(mem, pc, 0x5280); // ADDQ.L #1, D0
+    emit16(mem, pc, 0x5381); // SUBQ.L #1, D1
+    emit16(mem, pc, 0x66FA); // BNE.S -6 (back to loopPc)
+    emitStop(mem, pc);
+
+    // Disabled by default -> 0 samples recorded (fast runHot path!)
+    EXPECT_FALSE(cpu.profilerEnabled());
+    cpu.pc = base; cpu.d[0] = 0; cpu.halted = false;
+    cpu.run(1000);
+    EXPECT_TRUE(cpu.halted);
+    EXPECT_EQ(cpu.d[0], 50u);
+    EXPECT_EQ(cpu.profileTotalSamples(), 0u);
+    EXPECT_TRUE(cpu.topHotspots().empty());
+
+    // Opt-in enabled -> exact hotspot counts & descending ranking!
+    cpu.setProfilerEnabled(true);
+    cpu.pc = base; cpu.d[0] = 0; cpu.halted = false;
+    cpu.run(1000);
+    EXPECT_TRUE(cpu.halted);
+    EXPECT_EQ(cpu.d[0], 50u);
+    EXPECT_EQ(cpu.profileTotalSamples(), 152u); // 1 MOVEQ + 50*3 loop + 1 STOP
+    auto spots = cpu.topHotspots(15);
+    ASSERT_GE(spots.size(), 4u);
+    EXPECT_EQ(spots[0].first, loopPc);
+    EXPECT_EQ(spots[0].second, 50u);
+    cpu.clearProfileSamples();
+    cpu.setProfilerEnabled(false);
+    EXPECT_EQ(cpu.profileTotalSamples(), 0u);
+}
+
 } // namespace
 } // namespace mac

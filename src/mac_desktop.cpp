@@ -1038,6 +1038,16 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     cdElapsedTicks_ = 0;
     cdNoteStep_ = 0;
     pendingEraseVolIdx_ = -1;
+    jigsawDragPieceIdx_ = -1;
+    jigsawDragOffX_ = 0;
+    jigsawDragOffY_ = 0;
+    initJigsawPuzzle(3, 0);
+    launcherTab_ = 0;
+    menuBarShowDate_ = false;
+    webTabs_.clear();
+    webTabs_.reserve(8);
+    webTabs_.push_back(WebBrowserTab{"about:home", "Home", 0});
+    activeWebTab_ = 0;
     tb_.setImmersiveMode(immersiveMode_);
     ppcTb_.setImmersiveMode(immersiveMode_);
     dragPatternEditor_ = false;
@@ -1139,6 +1149,7 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     hdItems_.push_back(mkHD("QuickDraw (PPC)",  3, "ppc:quickdraw",  fourCC("APPL"), fourCC("QDPP"),  98304, false));
     hdItems_.push_back(mkHD("System Folder",    5, "sysfolder",      fourCC("fldr"), fourCC("MACS"), 393216, true));
     hdItems_.push_back(mkHD("Graphing Calculator (PPC)", 3, "ppc:graphcalc", fourCC("APPL"), fourCC("GRPH"), 245760, false));
+    hdItems_.push_back(mkHD("Launcher",         4, "launcher",       fourCC("APPL"), fourCC("LNCH"),  65536, false));
 
     webUrlInput_ = "about:home";
     webUrlCursor_ = webUrlInput_.size();
@@ -1278,7 +1289,11 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
         case DeskWinKind::FinderTrash:
             return hi ? MacRect{92, 84, 340, 480} : MacRect{78, 56, 286, 404};
         case DeskWinKind::ControlPanel:
-            return hi ? MacRect{68, 120, 336, 488} : MacRect{40, 72, 308, 440};
+            return hi ? MacRect{68, 120, 336, 566} : MacRect{40, 32, 308, 478};
+        case DeskWinKind::JigsawPuzzle:
+            return hi ? MacRect{80, 440, 376, 808} : MacRect{34, 72, 316, 440};
+        case DeskWinKind::Launcher:
+            return hi ? MacRect{160, 480, 390, 852} : MacRect{64, 70, 294, 442};
         case DeskWinKind::TextClipping:
             return hi ? MacRect{112, 260, 312, 560} : MacRect{70, 92, 254, 392};
         case DeskWinKind::AudioCDPlayer:
@@ -2124,6 +2139,11 @@ void MacDesktop::tick() {
     // AppleCD Audio Player 60 Hz chiptune/ambient track playback & LCD timer
     tickAudioCDPlayer();
 
+    // Flash Menu Bar clock colon separator at 1 Hz when enabled in Date & Time
+    if (dtFlashSeparators_ && (frameCount_ % 30) == 0) {
+        dirty_ = true;
+    }
+
     if ((frameCount_ % 60) == 0) {
         // Check Alarm Clock ringing trigger once per second
         if (alarmEnabled_ && !alarmRinging_) {
@@ -2533,7 +2553,7 @@ std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
     }
 
     return {
-        {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File...", "Key Caps", "Alarm Clock", "Scrapbook", "-", "Recent Applications", "Recent Documents", "Chooser", "Extensions Manager", "-", immersiveMode_ ? "Exit Immersive Mode" : "Enter Immersive Mode", "-", "AppleCD Audio Player", "Graphing Calculator"}, false},
+        {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File...", "Key Caps", "Alarm Clock", "Scrapbook", "-", "Recent Applications", "Recent Documents", "Chooser", "Extensions Manager", "-", immersiveMode_ ? "Exit Immersive Mode" : "Enter Immersive Mode", "-", "AppleCD Audio Player", "Graphing Calculator", "Jigsaw Puzzle", "Launcher"}, false},
         {"File",    36, 36, {"New SimpleText Doc", "New Folder", "New Sticky Note", "Open Selected", "Close Window", "-", "Get Info", "Duplicate", "Make Alias", "Find...", "-", "Launch Bounce (68k)", "Launch QuickDraw (68k)", "Launch MacWeb (PPC)", "Launch Mandelbrot (PPC)"}, false},
         {"Edit",    74, 36, {"Undo", "-", "Cut", "Copy", "Paste", "Clear", "-", "Select All", "-", "Create Text Clipping"}, false},
         {"View",    112, 42, {"by Icon", "by Name", "by Size", "by Kind", "by Label", "-", "Clean Up by Name", "Clean Up Selection"}, false},
@@ -2589,16 +2609,11 @@ void MacDesktop::renderMenuBar() {
         }
     }
 
-    std::time_t now = std::time(nullptr);
-    std::tm* lt = std::localtime(&now);
-    if (lt) {
-        char tbuf[32];
-        int hr = lt->tm_hour % 12;
-        if (hr == 0) hr = 12;
-        std::snprintf(tbuf, sizeof(tbuf), "%d:%02d %s", hr, lt->tm_min, lt->tm_hour >= 12 ? "PM" : "AM");
-        int tw = BitmapFonts::stringWidth(FONT_CHICAGO, tbuf);
+    std::string clkStr = formatMenuBarClock();
+    if (!clkStr.empty()) {
+        MacRect cr = menuBarClockRect();
         qd_.state().txMode = srcOr;
-        qd_.drawStringAt(static_cast<int16_t>(sw - tw - 48), 13, tbuf);
+        qd_.drawStringAt(static_cast<int16_t>(cr.left + 2), 13, clkStr);
     }
 
     // Menu 6: Balloon Help (?) icon
@@ -3033,6 +3048,12 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
             break;
         case DeskWinKind::EraseDiskConfirm:
             renderEraseDiskConfirm(w);
+            break;
+        case DeskWinKind::JigsawPuzzle:
+            renderJigsawPuzzle(w);
+            break;
+        case DeskWinKind::Launcher:
+            renderLauncher(w);
             break;
     }
 
@@ -3833,6 +3854,66 @@ void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
         drawFindBtn(vw - 26, vw - 6,  "X");
     }
 
+    // Classic Mac OS 7.5.5 Folder-Tab Strip (right above the page viewport!)
+    const_cast<MacDesktop*>(this)->syncActiveWebTabFromEngine();
+    int tabBarTop = webFindOpen_ ? 64 : 42;
+    int tabBarBot = tabBarTop + 20;
+    vpTop = tabBarBot + 1;
+    MacRect tabBg = {static_cast<int16_t>(tabBarTop), 0, static_cast<int16_t>(tabBarBot), static_cast<int16_t>(vw)};
+    if (qd_.colorMode()) qd_.fillRectRGB(tabBg, {210, 214, 228});
+    else qd_.fillRect(tabBg, QuickDraw::PAT_LTGRAY);
+    qd_.moveTo(0, static_cast<int16_t>(tabBarBot)); qd_.lineTo(static_cast<int16_t>(vw), static_cast<int16_t>(tabBarBot));
+
+    int tCount = std::max(1, static_cast<int>(webTabs_.size()));
+    int availW = std::max(60, vw - 30);
+    int tabW = std::clamp(availW / tCount, 68, 152);
+    int curX = 4;
+    qd_.state().txFont = FONT_GENEVA;
+    for (int ti = 0; ti < tCount; ++ti) {
+        int x1 = std::min(vw - 26, curX + tabW - 2);
+        if (x1 <= curX + 24) break;
+        bool isAct = (ti == activeWebTab_);
+        MacRect tr = {static_cast<int16_t>(tabBarTop + (isAct ? 2 : 4)), static_cast<int16_t>(curX),
+                      static_cast<int16_t>(tabBarBot + (isAct ? 1 : 0)), static_cast<int16_t>(x1)};
+        if (qd_.colorMode()) {
+            qd_.fillRectRGB(tr, isAct ? RGBColor{255, 255, 255} : RGBColor{224, 228, 240});
+        } else {
+            qd_.fillRect(tr, isAct ? QuickDraw::PAT_WHITE : QuickDraw::PAT_LTGRAY);
+        }
+        // Top, left, right borders (active tab blends cleanly into viewport below!)
+        qd_.moveTo(tr.left, tr.bottom); qd_.lineTo(tr.left, tr.top);
+        qd_.lineTo(tr.right, tr.top); qd_.lineTo(tr.right, tr.bottom);
+        if (!isAct) {
+            qd_.moveTo(tr.left, static_cast<int16_t>(tabBarBot));
+            qd_.lineTo(tr.right, static_cast<int16_t>(tabBarBot));
+        }
+
+        std::string tLabel = (ti < static_cast<int>(webTabs_.size()) && !webTabs_[static_cast<size_t>(ti)].title.empty())
+            ? webTabs_[static_cast<size_t>(ti)].title : "Tab";
+        int maxLblPx = std::max(16, (x1 - curX) - (tCount > 1 ? 22 : 10));
+        while (tLabel.size() > 3 && BitmapFonts::stringWidth(FONT_GENEVA, tLabel) > maxLblPx) {
+            tLabel.pop_back();
+        }
+        qd_.state().txMode = srcOr;
+        qd_.drawStringAt(static_cast<int16_t>(curX + 6), static_cast<int16_t>(tabBarTop + 14), tLabel);
+
+        // Per-tab close 'x' button when > 1 tab
+        if (tCount > 1) {
+            MacRect xr = {static_cast<int16_t>(tabBarTop + 5), static_cast<int16_t>(x1 - 13),
+                          static_cast<int16_t>(tabBarTop + 16), static_cast<int16_t>(x1 - 3)};
+            qd_.drawCenteredString(xr, "x");
+        }
+        curX += tabW;
+    }
+    // New Tab [+] button right after last tab
+    int plusX = std::min(vw - 22, curX + 2);
+    MacRect plusR = {static_cast<int16_t>(tabBarTop + 3), static_cast<int16_t>(plusX),
+                     static_cast<int16_t>(tabBarBot - 2), static_cast<int16_t>(plusX + 18)};
+    if (qd_.colorMode()) qd_.fillRectRGB(plusR, {242, 244, 252});
+    else qd_.fillRect(plusR, QuickDraw::PAT_WHITE);
+    qd_.frameRect(plusR);
+    qd_.drawCenteredString(plusR, "+");
+
     // Page viewport (vpTop .. vh - 16)
     MacRect vp = {static_cast<int16_t>(vpTop), 2, static_cast<int16_t>(vh - 16), static_cast<int16_t>(vw - 2)};
     const_cast<MacDesktop*>(this)->webLastVp_ = vp;
@@ -4459,19 +4540,20 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
     int width = w.rect.width();
     qd_.penNormal();
 
-    // Classic Mac OS 7.5.5 4-Tab Control Panels bar (General | Monitors & Sound | Memory | Views)
+    // Classic Mac OS 7.5.5 5-Tab Control Panels bar (General | Monitors & Sound | Memory | Views | Date & Time)
     if (qd_.colorMode()) qd_.fillRectRGB({0, 0, 22, static_cast<int16_t>(width)}, {226, 228, 240});
     else qd_.fillRect({0, 0, 22, static_cast<int16_t>(width)}, QuickDraw::PAT_LTGRAY);
     qd_.moveTo(0, 22); qd_.lineTo(static_cast<int16_t>(width), 22);
 
     struct TabDef { int x0, x1; const char* label; };
-    static const TabDef kTabs[4] = {
+    static const TabDef kTabs[5] = {
         {6,   96,  "General"},
         {100, 216, "Monitors & Sound"},
         {220, 294, "Memory"},
-        {298, 362, "Views"}
+        {298, 362, "Views"},
+        {366, 440, "Date & Time"}
     };
-    for (int t = 0; t < 4; ++t) {
+    for (int t = 0; t < 5; ++t) {
         MacRect tr = {3, static_cast<int16_t>(kTabs[t].x0), 21, static_cast<int16_t>(kTabs[t].x1)};
         bool sel = (controlPanelTab_ == t);
         if (qd_.colorMode()) {
@@ -4707,7 +4789,7 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
         drawRadio(18, 144, "Auto (Prefer PowerPC G3, fallback 68k)", archPref_ == ArchPref::Auto);
         drawRadio(18, 160, "PowerPC Only (PEF / CFM)", archPref_ == ArchPref::PPC);
         drawRadio(18, 176, "Motorola 68000 / 68020 Only", archPref_ == ArchPref::M68k);
-    } else {
+    } else if (controlPanelTab_ == 3) {
         // Tab 3: Mac OS 7.5.5 Views Control Panel
         qd_.state().txFont = FONT_CHICAGO;
         qd_.drawStringAt(14, 40, "List Views:");
@@ -4728,6 +4810,31 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
         qd_.state().txFont = FONT_GENEVA;
         qd_.drawStringAt(14, 232, "Changes apply live to open Finder windows.");
         qd_.drawStringAt(14, 248, "Persisted under [views] in classicmac.ini.");
+    } else {
+        // Tab 4: Mac OS 7.5.5 Date & Time Control Panel
+        MacRect clkBox = {32, 14, 78, static_cast<int16_t>(width - 16)};
+        if (qd_.colorMode()) qd_.fillRectRGB(clkBox, {238, 242, 252});
+        else qd_.fillRect(clkBox, QuickDraw::PAT_WHITE);
+        qd_.frameRect(clkBox);
+        qd_.state().txFont = FONT_CHICAGO;
+        qd_.drawStringAt(24, 52, "Menu Bar Clock: " + formatMenuBarClock());
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(24, 68, menuBarShowDate_
+            ? "Display Mode: Date (click Menu Bar Clock to show Time)"
+            : "Display Mode: Time (click Menu Bar Clock to show Date)");
+
+        qd_.state().txFont = FONT_CHICAGO;
+        qd_.drawStringAt(14, 96, "Menu Bar Clock Options:");
+        qd_.drawCheckbox(18, 104, "24-hour clock (14:30 vs 2:30 PM)", dt24Hour_);
+        qd_.drawCheckbox(18, 124, "Show seconds",                     dtShowSeconds_);
+        qd_.drawCheckbox(18, 144, "Show day of week",                 dtShowDayOfWeek_);
+        qd_.drawCheckbox(18, 164, "Flash time separators",            dtFlashSeparators_);
+
+        qd_.drawButton({190, 18, 212, 224}, "Toggle Time / Date Display", false);
+
+        qd_.moveTo(10, 224); qd_.lineTo(static_cast<int16_t>(width - 12), 224);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(14, 242, "Persisted under [datetime] in classicmac.ini.");
     }
 }
 
@@ -5900,6 +6007,14 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
         else if (itemIdx == 23) {
             launchBuiltinPPCApp("graphcalc-ppc");
         }
+        else if (itemIdx == 24) {
+            openOrFocusWindow(DeskWinKind::JigsawPuzzle, "Jigsaw Puzzle", defaultRectForKind(DeskWinKind::JigsawPuzzle));
+            recordRecentApp({"Jigsaw Puzzle", "desk_win", "jigsaw", -1, -1, static_cast<int>(DeskWinKind::JigsawPuzzle)});
+        }
+        else if (itemIdx == 25) {
+            openOrFocusWindow(DeskWinKind::Launcher, "Launcher", defaultRectForKind(DeskWinKind::Launcher));
+            recordRecentApp({"Launcher", "desk_win", "launcher", -1, -1, static_cast<int>(DeskWinKind::Launcher)});
+        }
     } else if (menuIdx == 1) { // File Menu
         if (itemIdx == 0) {
             textDocTitle_ = "Untitled";
@@ -6171,6 +6286,9 @@ void MacDesktop::launchHDItem(const HDItem& item) {
     } else if (item.actionId == "sysfolder") {
         openOrFocusWindow(DeskWinKind::SystemFolder, "System Folder", defaultRectForKind(DeskWinKind::SystemFolder));
         recordRecentApp({item.name, "desk_win", "sysfolder", -1, -1, static_cast<int>(DeskWinKind::SystemFolder)});
+    } else if (item.actionId == "launcher") {
+        openOrFocusWindow(DeskWinKind::Launcher, "Launcher", defaultRectForKind(DeskWinKind::Launcher));
+        recordRecentApp({item.name, "desk_win", "launcher", -1, -1, static_cast<int>(DeskWinKind::Launcher)});
     } else if (item.actionId.rfind("68k:", 0) == 0) {
         launchBuiltin68kApp(item.actionId.substr(4));
     } else if (item.actionId.rfind("ppc:", 0) == 0) {
@@ -6754,6 +6872,17 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             render();
             return;
         }
+        // Interactive Mac OS 7.5.5 Menu Bar Clock: click toggles Time <-> Date!
+        if (menuBarClockRect().contains(x, y)) {
+            menuBarShowDate_ = !menuBarShowDate_;
+            openMenu_ = -1;
+            hoverMenuItem_ = -1;
+            openSubmenu_ = -1;
+            hoverSubmenuItem_ = -1;
+            showToast(menuBarShowDate_ ? "Menu Bar Clock: showing Date." : "Menu Bar Clock: showing Time.");
+            render();
+            return;
+        }
         auto menus = getMenus();
         int clicked = -1;
         for (size_t i = 0; i < 6 && i < menus.size(); ++i) {
@@ -6992,6 +7121,12 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
                 break;
             case DeskWinKind::EraseDiskConfirm:
                 handleEraseDiskConfirmClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::JigsawPuzzle:
+                handleJigsawPuzzleDown(*fw, lx, ly);
+                break;
+            case DeskWinKind::Launcher:
+                handleLauncherClick(*fw, lx, ly);
                 break;
         }
         render();
@@ -7376,6 +7511,14 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
         }
     }
 
+    if (jigsawDragPieceIdx_ >= 0 && buttonDown) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::JigsawPuzzle && !tw->shaded) {
+            handleJigsawPuzzleDrag(*tw, x - tw->rect.left, y - tw->rect.top);
+            render();
+            return;
+        }
+    }
+
     // Embedded MacWeb hover link preview & selectable-text I-beam detection
     if (!buttonDown) {
         if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded &&
@@ -7519,6 +7662,13 @@ void MacDesktop::onMouseUp(int x, int y) {
         }
         paintDrawing_ = false;
     }
+    if (jigsawDragPieceIdx_ >= 0) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::JigsawPuzzle) {
+            handleJigsawPuzzleUp(*tw, x - tw->rect.left, y - tw->rect.top);
+            needRedraw = true;
+        }
+        jigsawDragPieceIdx_ = -1;
+    }
     dragWinId_ = -1;
     dragOffX_ = 0;
     dragOffY_ = 0;
@@ -7612,8 +7762,33 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         return;
     }
 
+    if (cmd && (ascii == 't' || ascii == 'T')) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
+            newWebTab("about:home");
+            webUrlFocused_ = true;
+            webUrlSelAnchor_ = 0;
+            webUrlCursor_ = webUrlInput_.size();
+            render();
+            return;
+        }
+    }
+    if (cmd && (ascii == ']' || ascii == '[')) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded && webTabs_.size() > 1) {
+            int n = static_cast<int>(webTabs_.size());
+            int nextIdx = (ascii == ']') ? ((activeWebTab_ + 1) % n) : ((activeWebTab_ + n - 1) % n);
+            switchWebTab(nextIdx);
+            render();
+            return;
+        }
+    }
     if (cmd && (ascii == 'w' || ascii == 'W')) {
-        if (auto* tw = topWindow()) requestCloseWindow(tw->id);
+        if (auto* tw = topWindow()) {
+            if (tw->kind == DeskWinKind::WebBrowser && !tw->shaded && webTabs_.size() > 1) {
+                closeWebTab(activeWebTab_);
+            } else {
+                requestCloseWindow(tw->id);
+            }
+        }
         render();
         return;
     }
@@ -8150,6 +8325,8 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         }
     } else if (tw->kind == DeskWinKind::Calculator) {
         handleCalculatorKey(static_cast<char>(ascii));
+    } else if (tw->kind == DeskWinKind::JigsawPuzzle || tw->kind == DeskWinKind::Launcher) {
+        if (ascii == 27) closeWindow(tw->id);
     } else if (tw->kind == DeskWinKind::AboutMac && (ascii == '\r' || ascii == '\n' || ascii == 27)) {
         closeWindow(tw->id);
     }
@@ -9137,6 +9314,37 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool
         }
     }
 
+    // Folder-Tab Strip (y = tabBarTop..tabBarBot right above viewport!)
+    int tabBarTop = webFindOpen_ ? 64 : 42;
+    int tabBarBot = tabBarTop + 20;
+    vpTop = tabBarBot + 1;
+    if (ly >= tabBarTop && ly <= tabBarBot) {
+        webUrlFocused_ = false;
+        webFindFocused_ = false;
+        int tCount = std::max(1, static_cast<int>(webTabs_.size()));
+        int availW = std::max(60, vw - 30);
+        int tabW = std::clamp(availW / tCount, 68, 152);
+        int curX = 4;
+        for (int ti = 0; ti < tCount; ++ti) {
+            int x1 = std::min(vw - 26, curX + tabW - 2);
+            if (x1 <= curX + 24) break;
+            if (lx >= curX && lx <= x1) {
+                if (tCount > 1 && lx >= x1 - 14) {
+                    closeWebTab(ti);
+                } else {
+                    switchWebTab(ti);
+                }
+                return;
+            }
+            curX += tabW;
+        }
+        int plusX = std::min(vw - 22, curX + 2);
+        if (lx >= plusX && lx <= plusX + 20) {
+            newWebTab("about:home");
+        }
+        return;
+    }
+
     // Viewport click -> double-click word select, link/form click, or click-drag text selection
     // (including delegating drag-selection directly into focused HTML <input>/<textarea>/contenteditable!)
     webUrlFocused_ = false;
@@ -9522,6 +9730,7 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
         else if (lx >= 100 && lx <= 216) controlPanelTab_ = 1;
         else if (lx >= 220 && lx <= 294) controlPanelTab_ = 2;
         else if (lx >= 298 && lx <= 362) controlPanelTab_ = 3;
+        else if (lx >= 366 && lx <= 440) controlPanelTab_ = 4;
         return;
     }
 
@@ -9668,7 +9877,7 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
             showToast("CPU architecture preference: Motorola 68000 Only.");
             return;
         }
-    } else {
+    } else if (controlPanelTab_ == 3) {
         // Tab 3: Views Control Panel
         if (lx >= 16 && lx <= 150 && ly >= 44 && ly <= 61) {
             viewShowSize_ = !viewShowSize_;
@@ -9713,6 +9922,33 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
         if (lx >= 16 && lx <= 280 && ly >= 188 && ly <= 206) {
             viewSmallIcons_ = true;
             showToast("Views: Small Icons (16x16) selected.");
+            return;
+        }
+    } else {
+        // Tab 4: Date & Time Control Panel
+        if (lx >= 16 && lx <= 290 && ly >= 100 && ly <= 119) {
+            dt24Hour_ = !dt24Hour_;
+            showToast(dt24Hour_ ? "Clock set to 24-hour format." : "Clock set to 12-hour AM/PM format.");
+            return;
+        }
+        if (lx >= 16 && lx <= 220 && ly >= 120 && ly <= 139) {
+            dtShowSeconds_ = !dtShowSeconds_;
+            showToast(dtShowSeconds_ ? "Menu Bar Clock: showing seconds." : "Menu Bar Clock: seconds hidden.");
+            return;
+        }
+        if (lx >= 16 && lx <= 220 && ly >= 140 && ly <= 159) {
+            dtShowDayOfWeek_ = !dtShowDayOfWeek_;
+            showToast(dtShowDayOfWeek_ ? "Menu Bar Clock: showing day of week." : "Menu Bar Clock: day of week hidden.");
+            return;
+        }
+        if (lx >= 16 && lx <= 240 && ly >= 160 && ly <= 179) {
+            dtFlashSeparators_ = !dtFlashSeparators_;
+            showToast(dtFlashSeparators_ ? "Menu Bar Clock: flashing separators enabled." : "Menu Bar Clock: steady separators.");
+            return;
+        }
+        if (lx >= 18 && lx <= 224 && ly >= 190 && ly <= 212) {
+            menuBarShowDate_ = !menuBarShowDate_;
+            showToast(menuBarShowDate_ ? "Menu Bar Clock: showing Date." : "Menu Bar Clock: showing Time.");
             return;
         }
     }
@@ -10792,7 +11028,7 @@ void MacDesktop::getWindowScrollMetrics(const DeskWindow& w, int& scrollPos, int
     if (w.kind == DeskWinKind::WebBrowser) {
         const auto& web = tb_.webEngine();
         int vh = w.rect.height() - 16;
-        pageSize = std::max(40, (vh - 16) - (webFindOpen_ ? 65 : 43));
+        pageSize = std::max(40, (vh - 16) - (webFindOpen_ ? 85 : 63));
         maxScroll = std::max(0, web.contentHeight() - pageSize);
         scrollPos = std::clamp(web.scrollY(), 0, maxScroll);
     } else if (w.kind == DeskWinKind::TeachText) {
@@ -11139,6 +11375,8 @@ void MacDesktop::relaunchRecentEntry(const RecentEntry& entry) {
         else if (k == DeskWinKind::ExtensionsManager) openOrFocusWindow(k, "Extensions Manager", defaultRectForKind(k));
         else if (k == DeskWinKind::SystemFolder) openOrFocusWindow(k, "System Folder", defaultRectForKind(k));
         else if (k == DeskWinKind::AudioCDPlayer) openOrFocusWindow(k, "AppleCD Audio Player", defaultRectForKind(k));
+        else if (k == DeskWinKind::JigsawPuzzle) openOrFocusWindow(k, "Jigsaw Puzzle", defaultRectForKind(k));
+        else if (k == DeskWinKind::Launcher) openOrFocusWindow(k, "Launcher", defaultRectForKind(k));
         recordRecentApp(entry);
         return;
     }
@@ -12727,6 +12965,636 @@ void MacDesktop::handleEraseDiskConfirmClick(const DeskWindow& w, int lx, int ly
         closeWindow(w.id);
     } else if (lx >= width - 102 && lx <= width - 14) {
         confirmEraseDisk();
+    }
+}
+
+// =========================================================================
+// Interactive Menu Bar Clock & Date & Time Formatting
+// =========================================================================
+
+std::string MacDesktop::formatMenuBarClock() const {
+    static const char* kDays[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static const char* kMonths[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    std::time_t now = std::time(nullptr);
+    std::tm* lt = std::localtime(&now);
+    if (!lt) return "12:00 PM";
+
+    char buf[64];
+    int dow = std::clamp(lt->tm_wday, 0, 6);
+    int mon = std::clamp(lt->tm_mon, 0, 11);
+    if (menuBarShowDate_) {
+        if (dtShowDayOfWeek_) {
+            std::snprintf(buf, sizeof(buf), "%s, %s %d, %d",
+                          kDays[dow], kMonths[mon], lt->tm_mday, 1900 + lt->tm_year);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%s %d, %d",
+                          kMonths[mon], lt->tm_mday, 1900 + lt->tm_year);
+        }
+        return buf;
+    }
+
+    char sep = (dtFlashSeparators_ && ((frameCount_ / 30) & 1u)) ? ' ' : ':';
+    std::string prefix = dtShowDayOfWeek_ ? (std::string(kDays[dow]) + " ") : "";
+    if (dt24Hour_) {
+        if (dtShowSeconds_) {
+            std::snprintf(buf, sizeof(buf), "%s%02d%c%02d%c%02d",
+                          prefix.c_str(), lt->tm_hour, sep, lt->tm_min, sep, lt->tm_sec);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%s%02d%c%02d",
+                          prefix.c_str(), lt->tm_hour, sep, lt->tm_min);
+        }
+    } else {
+        int hr = lt->tm_hour % 12;
+        if (hr == 0) hr = 12;
+        const char* ampm = (lt->tm_hour >= 12) ? "PM" : "AM";
+        if (dtShowSeconds_) {
+            std::snprintf(buf, sizeof(buf), "%s%d%c%02d%c%02d %s",
+                          prefix.c_str(), hr, sep, lt->tm_min, sep, lt->tm_sec, ampm);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%s%d%c%02d %s",
+                          prefix.c_str(), hr, sep, lt->tm_min, ampm);
+        }
+    }
+    return buf;
+}
+
+MacRect MacDesktop::menuBarClockRect() const {
+    int sw = qd_.screenWidth();
+    std::string clk = formatMenuBarClock();
+    int tw = BitmapFonts::stringWidth(FONT_CHICAGO, clk);
+    int right = sw - 46;
+    int left = std::max(268, right - tw - 4);
+    return {0, static_cast<int16_t>(left), 19, static_cast<int16_t>(right)};
+}
+
+// =========================================================================
+// Embedded MacWeb 7.5 Multi-Tab Browsing
+// =========================================================================
+
+static std::string deriveWebTabTitle(const std::string& pageTitle, const std::string& url) {
+    if (!pageTitle.empty()) return pageTitle;
+    if (url == "about:home" || url.empty()) return "Home";
+    if (url == "about:jstest") return "JS Test";
+    size_t pos = url.find("://");
+    std::string host = (pos != std::string::npos) ? url.substr(pos + 3) : url;
+    size_t sl = host.find('/');
+    if (sl != std::string::npos && sl > 0) host = host.substr(0, sl);
+    return host.empty() ? "Tab" : host;
+}
+
+void MacDesktop::syncActiveWebTabFromEngine() {
+    if (webTabs_.empty()) {
+        webTabs_.push_back(WebBrowserTab{"about:home", "Home", 0});
+        activeWebTab_ = 0;
+    }
+    activeWebTab_ = std::clamp(activeWebTab_, 0, static_cast<int>(webTabs_.size()) - 1);
+    auto& tab = webTabs_[static_cast<size_t>(activeWebTab_)];
+    const auto& web = tb_.webEngine();
+    if (!web.currentUrl().empty()) {
+        tab.url = web.currentUrl();
+    }
+    tab.title = deriveWebTabTitle(web.pageTitle(), tab.url);
+    tab.scrollY = web.scrollY();
+}
+
+int MacDesktop::newWebTab(const std::string& url) {
+    syncActiveWebTabFromEngine();
+    if (webTabs_.size() >= 8) {
+        showToast("Maximum of 8 MacWeb tabs reached.");
+        return activeWebTab_;
+    }
+    std::string target = url.empty() ? "about:home" : url;
+    WebBrowserTab nt;
+    nt.url = target;
+    nt.title = deriveWebTabTitle("", target);
+    nt.scrollY = 0;
+    webTabs_.push_back(std::move(nt));
+    activeWebTab_ = static_cast<int>(webTabs_.size()) - 1;
+    auto& web = tb_.webEngine();
+    web.navigate(target);
+    web.scrollTo(0);
+    webUrlInput_ = web.currentUrl().empty() ? target : web.currentUrl();
+    webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
+    syncActiveWebTabFromEngine();
+    dirty_ = true;
+    return activeWebTab_;
+}
+
+bool MacDesktop::switchWebTab(int index) {
+    if (index < 0 || index >= static_cast<int>(webTabs_.size())) return false;
+    syncActiveWebTabFromEngine();
+    if (index == activeWebTab_) return true;
+    activeWebTab_ = index;
+    const auto tab = webTabs_[static_cast<size_t>(activeWebTab_)];
+    auto& web = tb_.webEngine();
+    if (web.currentUrl() != tab.url) {
+        web.navigate(tab.url);
+        if (!webLastVp_.empty()) {
+            web.render(webLastVp_);
+        }
+    }
+    web.scrollTo(tab.scrollY);
+    webUrlInput_ = tab.url;
+    webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
+    dirty_ = true;
+    return true;
+}
+
+bool MacDesktop::closeWebTab(int index) {
+    if (webTabs_.size() <= 1 || index < 0 || index >= static_cast<int>(webTabs_.size())) return false;
+    syncActiveWebTabFromEngine();
+    webTabs_.erase(webTabs_.begin() + index);
+    if (activeWebTab_ >= static_cast<int>(webTabs_.size())) {
+        activeWebTab_ = static_cast<int>(webTabs_.size()) - 1;
+    } else if (index < activeWebTab_) {
+        activeWebTab_--;
+    }
+    const auto tab = webTabs_[static_cast<size_t>(activeWebTab_)];
+    auto& web = tb_.webEngine();
+    if (web.currentUrl() != tab.url) {
+        web.navigate(tab.url);
+        if (!webLastVp_.empty()) {
+            web.render(webLastVp_);
+        }
+    }
+    web.scrollTo(tab.scrollY);
+    webUrlInput_ = tab.url;
+    webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
+    dirty_ = true;
+    return true;
+}
+
+// =========================================================================
+// Mac OS 7.5.5 Jigsaw Puzzle Desk Accessory
+// =========================================================================
+
+static RGBColor jigsawArtColor(int picIdx, int u, int v) {
+    // Procedural 180x180 clean-room artwork for Classic Mac OS 7.5.5 Jigsaw Puzzle
+    if (picIdx == 0) {
+        // Classic World Map (Iconic Mac OS 7.5 Jigsaw Puzzle default!)
+        RGBColor ocean = ((u % 30 == 0) || (v % 30 == 0)) ? RGBColor{52, 128, 186} : RGBColor{66, 152, 212};
+        auto inEllipse = [&](int cx, int cy, int rx, int ry) {
+            int dx = u - cx, dy = v - cy;
+            return (dx * dx * ry * ry + dy * dy * rx * rx) <= (rx * rx * ry * ry);
+        };
+        bool land = inEllipse(42, 62, 26, 22)   // North America
+                 || inEllipse(58, 122, 16, 30)  // South America
+                 || inEllipse(66, 30, 12, 8)    // Greenland
+                 || inEllipse(104, 52, 18, 14)  // Europe
+                 || inEllipse(106, 102, 20, 28) // Africa
+                 || inEllipse(142, 64, 30, 22)  // Asia
+                 || inEllipse(152, 134, 16, 12);// Australia
+        if (land) {
+            return ((u + v) & 4) ? RGBColor{84, 178, 86} : RGBColor{104, 196, 98};
+        }
+        return ocean;
+    }
+    if (picIdx == 1) {
+        // Rainbow Macintosh
+        static const RGBColor kStripes[6] = {
+            {96, 186, 68}, {248, 204, 38}, {244, 128, 36},
+            {224, 54, 54}, {152, 68, 182}, {52, 132, 220}
+        };
+        RGBColor bg = kStripes[std::clamp(v / 30, 0, 5)];
+        // Centered beige Macintosh Plus silhouette (u=52..128, v=34..146)
+        if (u >= 52 && u <= 128 && v >= 34 && v <= 146) {
+            if (u == 52 || u == 128 || v == 34 || v == 146) return {32, 32, 36};
+            if (u >= 64 && u <= 116 && v >= 46 && v <= 96) {
+                if (u == 64 || u == 116 || v == 46 || v == 96) return {32, 32, 36};
+                // Happy Mac smile inside screen!
+                if ((v >= 60 && v <= 66 && ((u >= 78 && u <= 82) || (u >= 98 && u <= 102))) ||
+                    (v >= 78 && v <= 82 && u >= 80 && u <= 100)) {
+                    return {24, 36, 62};
+                }
+                return {196, 222, 246};
+            }
+            if (v >= 112 && v <= 116 && u >= 92 && u <= 116) return {42, 42, 48}; // Floppy slot
+            return {236, 228, 204}; // Warm Platinum beige
+        }
+        return bg;
+    }
+    // Pic 2: Geometric Sunset over mountains & lake
+    if (v < 110) {
+        int dx = u - 90, dy = v - 82;
+        if (dx * dx + dy * dy <= 28 * 28) return {254, 214, 72}; // Golden sun
+        if (v < 36) return {44, 48, 118};
+        if (v < 72) return {146, 56, 134};
+        return {234, 114, 64};
+    }
+    // Mountain peaks along horizon (v = 84..128)
+    int m1 = 118 - std::max(0, 38 - std::abs(u - 48));
+    int m2 = 118 - std::max(0, 44 - std::abs(u - 134));
+    if (v >= std::min(m1, m2) && v <= 124) return {64, 44, 96};
+    // Checkered lake reflection
+    return (((u / 12) + (v / 8)) & 1) ? RGBColor{48, 84, 152} : RGBColor{84, 128, 194};
+}
+
+int MacDesktop::jigsawPlacedCount() const {
+    int n = 0;
+    for (const auto& p : jigsawPieces_) {
+        if (p.placed) n++;
+    }
+    return n;
+}
+
+void MacDesktop::initJigsawPuzzle(int gridSize, int picIdx) {
+    jigsawGrid_ = std::clamp(gridSize, 2, 4);
+    jigsawPic_ = ((picIdx % 3) + 3) % 3;
+    jigsawPieces_.clear();
+    int total = jigsawGrid_ * jigsawGrid_;
+    jigsawPieces_.reserve(static_cast<size_t>(total));
+    jigsawDragPieceIdx_ = -1;
+    jigsawSolved_ = false;
+
+    int cell = 180 / jigsawGrid_;
+    int idx = 0;
+    for (int r = 0; r < jigsawGrid_; ++r) {
+        for (int c = 0; c < jigsawGrid_; ++c) {
+            JigsawPiece p;
+            p.id = idx;
+            p.targetRow = r;
+            p.targetCol = c;
+            // Deterministic scatter in right-side staging area (x=204..352, y=56..232)
+            int s = (idx * 5 + 3) % total;
+            int sc = s % std::max(2, jigsawGrid_ - 1);
+            int sr = s / std::max(2, jigsawGrid_ - 1);
+            p.x = std::clamp(206 + sc * std::max(24, (144 - cell) / std::max(1, jigsawGrid_ - 1)) + ((idx & 1) ? 8 : 0),
+                             202, std::max(202, 356 - cell));
+            p.y = std::clamp(58 + sr * std::max(22, (176 - cell) / std::max(1, total / 2)) + ((idx & 2) ? 6 : 0),
+                             56, std::max(56, 236 - cell));
+            p.placed = false;
+            jigsawPieces_.push_back(p);
+            idx++;
+        }
+    }
+    dirty_ = true;
+}
+
+void MacDesktop::solveJigsawPuzzle() {
+    int cell = 180 / std::max(2, jigsawGrid_);
+    for (auto& p : jigsawPieces_) {
+        p.x = 12 + p.targetCol * cell;
+        p.y = 56 + p.targetRow * cell;
+        p.placed = true;
+    }
+    jigsawDragPieceIdx_ = -1;
+    jigsawSolved_ = true;
+    if (auto* aud = tb_.audio()) aud->playStartupChime();
+    showToast("Jigsaw Puzzle solved!");
+    dirty_ = true;
+}
+
+void MacDesktop::renderJigsawPuzzle(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {222, 226, 238});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    // Top control strip (y = 0..48)
+    auto drawBtn = [&](int x0, int y0, int x1, int y1, const char* lbl, bool activeBtn) {
+        MacRect br = {static_cast<int16_t>(y0), static_cast<int16_t>(x0),
+                      static_cast<int16_t>(y1), static_cast<int16_t>(x1)};
+        if (qd_.colorMode()) {
+            qd_.fillRectRGB(br, activeBtn ? RGBColor{172, 206, 248} : RGBColor{244, 246, 252});
+        } else {
+            qd_.fillRect(br, activeBtn ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+        }
+        qd_.frameRect(br);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txMode = (!qd_.colorMode() && activeBtn) ? srcBic : srcOr;
+        qd_.drawCenteredString(br, lbl);
+        qd_.state().txMode = srcOr;
+    };
+
+    drawBtn(8,   4, 44,  22, "2x2", jigsawGrid_ == 2);
+    drawBtn(48,  4, 84,  22, "3x3", jigsawGrid_ == 3);
+    drawBtn(88,  4, 124, 22, "4x4", jigsawGrid_ == 4);
+    drawBtn(138, 4, 222, 22, "New Puzzle", false);
+    drawBtn(228, 4, 286, 22, "Solve", false);
+
+    char cntBuf[24];
+    std::snprintf(cntBuf, sizeof(cntBuf), "%d/%d", jigsawPlacedCount(), static_cast<int>(jigsawPieces_.size()));
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(300, 17, cntBuf);
+
+    drawBtn(8,   26, 100, 44, "World Map",   jigsawPic_ == 0);
+    drawBtn(106, 26, 210, 44, "Rainbow Mac", jigsawPic_ == 1);
+    drawBtn(216, 26, 294, 44, "Sunset",      jigsawPic_ == 2);
+
+    // Recessed puzzle board (12, 56, 192, 236)
+    MacRect board = {56, 12, 236, 192};
+    if (qd_.colorMode()) qd_.fillRectRGB(board, {194, 198, 214});
+    else qd_.fillRect(board, QuickDraw::PAT_LTGRAY);
+    qd_.frameRect(board);
+
+    int cell = 180 / std::max(2, jigsawGrid_);
+    if (qd_.colorMode()) qd_.setForeColor({158, 164, 184});
+    for (int i = 1; i < jigsawGrid_; ++i) {
+        qd_.moveTo(static_cast<int16_t>(12 + i * cell), 56);
+        qd_.lineTo(static_cast<int16_t>(12 + i * cell), 236);
+        qd_.moveTo(12, static_cast<int16_t>(56 + i * cell));
+        qd_.lineTo(192, static_cast<int16_t>(56 + i * cell));
+    }
+    qd_.setForeColor({0, 0, 0});
+
+    // Right staging tray outline
+    MacRect tray = {56, 200, 236, static_cast<int16_t>(width - 10)};
+    if (qd_.colorMode()) qd_.fillRectRGB(tray, {236, 238, 246});
+    else qd_.fillRect(tray, QuickDraw::PAT_WHITE);
+    qd_.frameRect(tray);
+
+    auto drawPiece = [&](const JigsawPiece& p) {
+        int u0 = p.targetCol * cell;
+        int v0 = p.targetRow * cell;
+        int step = 3; // Crisp 3x3 pixel blocks for snappy software rendering
+        for (int dy = 0; dy < cell; dy += step) {
+            int bh = std::min(step, cell - dy);
+            for (int dx = 0; dx < cell; dx += step) {
+                int bw = std::min(step, cell - dx);
+                RGBColor c = jigsawArtColor(jigsawPic_, u0 + dx, v0 + dy);
+                MacRect pr = {static_cast<int16_t>(p.y + dy), static_cast<int16_t>(p.x + dx),
+                              static_cast<int16_t>(p.y + dy + bh), static_cast<int16_t>(p.x + dx + bw)};
+                if (qd_.colorMode()) qd_.fillRectRGB(pr, c);
+                else qd_.fillRect(pr, ((c.r + c.g + c.b) < 380) ? QuickDraw::PAT_GRAY : QuickDraw::PAT_WHITE);
+            }
+        }
+        // Interlocking jigsaw tab knobs on right/bottom interior edges!
+        int tabR = std::max(4, cell / 7);
+        if (p.targetCol + 1 < jigsawGrid_ && ((p.targetRow + p.targetCol) & 1) == 0) {
+            MacRect knob = {static_cast<int16_t>(p.y + cell / 2 - tabR), static_cast<int16_t>(p.x + cell - 1),
+                            static_cast<int16_t>(p.y + cell / 2 + tabR), static_cast<int16_t>(p.x + cell + tabR)};
+            RGBColor kc = jigsawArtColor(jigsawPic_, std::min(179, u0 + cell - 2), v0 + cell / 2);
+            if (qd_.colorMode()) qd_.fillRectRGB(knob, kc);
+            else qd_.fillRect(knob, QuickDraw::PAT_WHITE);
+            qd_.frameRect(knob);
+        }
+        if (p.targetRow + 1 < jigsawGrid_ && ((p.targetRow + p.targetCol) & 1) == 1) {
+            MacRect knob = {static_cast<int16_t>(p.y + cell - 1), static_cast<int16_t>(p.x + cell / 2 - tabR),
+                            static_cast<int16_t>(p.y + cell + tabR), static_cast<int16_t>(p.x + cell / 2 + tabR)};
+            RGBColor kc = jigsawArtColor(jigsawPic_, u0 + cell / 2, std::min(179, v0 + cell - 2));
+            if (qd_.colorMode()) qd_.fillRectRGB(knob, kc);
+            else qd_.fillRect(knob, QuickDraw::PAT_WHITE);
+            qd_.frameRect(knob);
+        }
+        qd_.frameRect({static_cast<int16_t>(p.y), static_cast<int16_t>(p.x),
+                       static_cast<int16_t>(p.y + cell), static_cast<int16_t>(p.x + cell)});
+    };
+
+    // Draw placed pieces first, then unplaced pieces on top!
+    for (const auto& p : jigsawPieces_) {
+        if (p.placed) drawPiece(p);
+    }
+    for (const auto& p : jigsawPieces_) {
+        if (!p.placed) drawPiece(p);
+    }
+
+    // Bottom status banner
+    MacRect footer = {244, 12, static_cast<int16_t>(height - 8), static_cast<int16_t>(width - 10)};
+    if (jigsawSolved_) {
+        if (qd_.colorMode()) qd_.fillRectRGB(footer, {196, 240, 206});
+        else qd_.fillRect(footer, QuickDraw::PAT_WHITE);
+        qd_.frameRect(footer);
+        qd_.state().txFont = FONT_CHICAGO;
+        qd_.drawCenteredString(footer, "Puzzle Complete! Click 'New Puzzle' to play again.");
+    } else {
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(14, static_cast<int16_t>(height - 16),
+                         "Drag pieces onto the left board - pieces snap into place!");
+    }
+}
+
+void MacDesktop::handleJigsawPuzzleDown(const DeskWindow& w, int lx, int ly) {
+    (void)w;
+    // Row 1 buttons (y = 4..22)
+    if (ly >= 4 && ly <= 22) {
+        if (lx >= 8 && lx <= 44)   { initJigsawPuzzle(2, jigsawPic_); return; }
+        if (lx >= 48 && lx <= 84)  { initJigsawPuzzle(3, jigsawPic_); return; }
+        if (lx >= 88 && lx <= 124) { initJigsawPuzzle(4, jigsawPic_); return; }
+        if (lx >= 138 && lx <= 222){ initJigsawPuzzle(jigsawGrid_, jigsawPic_); return; }
+        if (lx >= 228 && lx <= 286){ solveJigsawPuzzle(); return; }
+        return;
+    }
+    // Row 2 picture presets (y = 26..44)
+    if (ly >= 26 && ly <= 44) {
+        if (lx >= 8 && lx <= 100)   { initJigsawPuzzle(jigsawGrid_, 0); return; }
+        if (lx >= 106 && lx <= 210) { initJigsawPuzzle(jigsawGrid_, 1); return; }
+        if (lx >= 216 && lx <= 294) { initJigsawPuzzle(jigsawGrid_, 2); return; }
+        return;
+    }
+
+    // Hit-test unplaced pieces top-to-bottom
+    int cell = 180 / std::max(2, jigsawGrid_);
+    for (int i = static_cast<int>(jigsawPieces_.size()) - 1; i >= 0; --i) {
+        const auto& p = jigsawPieces_[static_cast<size_t>(i)];
+        if (p.placed) continue;
+        if (lx >= p.x && lx <= p.x + cell && ly >= p.y && ly <= p.y + cell) {
+            JigsawPiece picked = p;
+            jigsawPieces_.erase(jigsawPieces_.begin() + i);
+            jigsawPieces_.push_back(picked);
+            jigsawDragPieceIdx_ = static_cast<int>(jigsawPieces_.size()) - 1;
+            jigsawDragOffX_ = lx - picked.x;
+            jigsawDragOffY_ = ly - picked.y;
+            return;
+        }
+    }
+}
+
+void MacDesktop::handleJigsawPuzzleDrag(const DeskWindow& w, int lx, int ly) {
+    if (jigsawDragPieceIdx_ < 0 || jigsawDragPieceIdx_ >= static_cast<int>(jigsawPieces_.size())) return;
+    int cell = 180 / std::max(2, jigsawGrid_);
+    auto& p = jigsawPieces_[static_cast<size_t>(jigsawDragPieceIdx_)];
+    p.x = std::clamp(lx - jigsawDragOffX_, 4, std::max(4, w.rect.width() - cell - 6));
+    p.y = std::clamp(ly - jigsawDragOffY_, 50, std::max(50, w.rect.height() - cell - 24));
+}
+
+void MacDesktop::handleJigsawPuzzleUp(const DeskWindow& w, int lx, int ly) {
+    (void)w; (void)lx; (void)ly;
+    if (jigsawDragPieceIdx_ < 0 || jigsawDragPieceIdx_ >= static_cast<int>(jigsawPieces_.size())) return;
+    int cell = 180 / std::max(2, jigsawGrid_);
+    auto& p = jigsawPieces_[static_cast<size_t>(jigsawDragPieceIdx_)];
+    int targetX = 12 + p.targetCol * cell;
+    int targetY = 56 + p.targetRow * cell;
+    if (std::abs(p.x - targetX) <= 24 && std::abs(p.y - targetY) <= 24) {
+        p.x = targetX;
+        p.y = targetY;
+        p.placed = true;
+        if (auto* aud = tb_.audio()) aud->playTone(880.0f, 0.08f, 0.14f);
+        if (jigsawPlacedCount() == static_cast<int>(jigsawPieces_.size())) {
+            jigsawSolved_ = true;
+            if (auto* aud = tb_.audio()) aud->playStartupChime();
+            showToast("Jigsaw Puzzle complete!");
+        }
+    }
+    jigsawDragPieceIdx_ = -1;
+}
+
+// =========================================================================
+// Mac OS 7.5.5 1-Click Floating Launcher Palette
+// =========================================================================
+
+struct LauncherTileSpec {
+    const char* label;
+    const char* action;
+    int iconKind; // 0=App, 1=Paint, 2=Doc, 3=PPC/68k, 4=Folder, 5=HD
+};
+
+static std::vector<LauncherTileSpec> launcherTilesForTab(int tab) {
+    std::vector<LauncherTileSpec> out;
+    out.reserve(6);
+    if (tab == 0) { // Applications
+        out.push_back({"MacWeb 7.5",     "web_os",       0});
+        out.push_back({"SimpleText",     "teachtext",    2});
+        out.push_back({"MacPaint",       "macpaint",     1});
+        out.push_back({"Stickies",       "stickies",     2});
+        out.push_back({"AppleCD Player", "cdplayer",     0});
+        out.push_back({"Jigsaw Puzzle",  "jigsaw",       1});
+    } else if (tab == 1) { // Internet
+        out.push_back({"MacWeb 7.5",     "web_os",       0});
+        out.push_back({"MacWeb (PPC)",   "ppc:browser",  3});
+        out.push_back({"MacWeb (68k)",   "68k:browser",  3});
+        out.push_back({"Chooser",        "chooser",      0});
+    } else if (tab == 2) { // PowerPC
+        out.push_back({"Graphing Calc",  "ppc:graphcalc",  3});
+        out.push_back({"Mandelbrot",     "ppc:mandelbrot", 3});
+        out.push_back({"QuickDraw PPC",  "ppc:quickdraw",  3});
+        out.push_back({"MacWeb (PPC)",   "ppc:browser",    3});
+    } else { // Utilities
+        out.push_back({"Control Panels", "controlpanel", 0});
+        out.push_back({"Extensions Mgr", "extmgr",       0});
+        out.push_back({"Find File",      "findfile",     0});
+        out.push_back({"System Folder",  "sysfolder",    4});
+        out.push_back({"Calculator",     "calculator",   0});
+        out.push_back({"Key Caps",       "keycaps",      2});
+    }
+    return out;
+}
+
+void MacDesktop::renderLauncher(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    // Classic Mac OS 7.5.5 Launcher brushed Platinum background
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {212, 216, 228});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_LTGRAY);
+
+    // Top Category Tabs bar (y = 6..28)
+    static const char* kCatNames[4] = {"Applications", "Internet", "PowerPC", "Utilities"};
+    int catW = (width - 20) / 4;
+    for (int t = 0; t < 4; ++t) {
+        int x0 = 8 + t * (catW + 1);
+        MacRect cr = {6, static_cast<int16_t>(x0), 28, static_cast<int16_t>(x0 + catW - 2)};
+        bool sel = (launcherTab_ == t);
+        if (qd_.colorMode()) {
+            qd_.fillRectRGB(cr, sel ? RGBColor{66, 114, 206} : RGBColor{236, 238, 246});
+        } else {
+            qd_.fillRect(cr, sel ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+        }
+        qd_.frameRoundRect(cr, 6, 6);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txMode = sel ? srcBic : srcOr;
+        qd_.drawCenteredString(cr, kCatNames[t]);
+        qd_.state().txMode = srcOr;
+    }
+
+    // Recessed tile bay (y = 34..height-10)
+    MacRect bay = {34, 8, static_cast<int16_t>(height - 8), static_cast<int16_t>(width - 8)};
+    if (qd_.colorMode()) qd_.fillRectRGB(bay, {236, 238, 246});
+    else qd_.fillRect(bay, QuickDraw::PAT_WHITE);
+    qd_.frameRect(bay);
+
+    auto tiles = launcherTilesForTab(launcherTab_);
+    for (size_t i = 0; i < tiles.size(); ++i) {
+        int col = static_cast<int>(i % 3);
+        int row = static_cast<int>(i / 3);
+        int tx = 16 + col * 114;
+        int ty = 44 + row * 86;
+        MacRect tr = {static_cast<int16_t>(ty), static_cast<int16_t>(tx),
+                      static_cast<int16_t>(ty + 78), static_cast<int16_t>(tx + 106)};
+        if (qd_.colorMode()) qd_.fillRectRGB(tr, {246, 248, 254});
+        else qd_.fillRect(tr, QuickDraw::PAT_WHITE);
+        qd_.frameRoundRect(tr, 8, 8);
+
+        int ik = tiles[i].iconKind;
+        const char* const* art = (ik == 4) ? colorArtFolder()
+                               : (ik == 3) ? colorArt68kChip()
+                               : (ik == 1) ? colorArtPaintApp()
+                               : (ik == 2) ? colorArtDocument()
+                               : colorArtAppDiamond();
+        const Icon32& bmp = (ik == 4) ? iconFolder()
+                          : (ik == 3) ? icon68kChip()
+                          : (ik == 1) ? iconPaintApp()
+                          : (ik == 2) ? iconDocument()
+                          : iconAppDiamond();
+        if (qd_.colorMode()) qd_.drawColorIcon32(art, tx + 37, ty + 10);
+        else qd_.drawIcon32(bmp.img, bmp.mask, tx + 37, ty + 10);
+
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawCenteredString({static_cast<int16_t>(ty + 48), static_cast<int16_t>(tx + 2),
+                                static_cast<int16_t>(ty + 72), static_cast<int16_t>(tx + 104)},
+                               tiles[i].label);
+    }
+}
+
+void MacDesktop::handleLauncherClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    if (ly >= 6 && ly <= 28) {
+        int catW = (width - 20) / 4;
+        for (int t = 0; t < 4; ++t) {
+            int x0 = 8 + t * (catW + 1);
+            if (lx >= x0 && lx <= x0 + catW - 2) {
+                launcherTab_ = t;
+                return;
+            }
+        }
+        return;
+    }
+
+    auto tiles = launcherTilesForTab(launcherTab_);
+    for (size_t i = 0; i < tiles.size(); ++i) {
+        int col = static_cast<int>(i % 3);
+        int row = static_cast<int>(i / 3);
+        int tx = 16 + col * 114;
+        int ty = 44 + row * 86;
+        if (lx >= tx && lx <= tx + 106 && ly >= ty && ly <= ty + 78) {
+            std::string act = tiles[i].action;
+            if (act == "web_os") {
+                webUrlInput_ = tb_.webEngine().currentUrl();
+                openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", defaultRectForKind(DeskWinKind::WebBrowser));
+            } else if (act == "teachtext") {
+                openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - " + textDocTitle_, defaultRectForKind(DeskWinKind::TeachText));
+            } else if (act == "macpaint") {
+                openOrFocusWindow(DeskWinKind::MacPaint, "MacPaint", {52, 66, 266, 412});
+            } else if (act == "stickies") {
+                openOrFocusWindow(DeskWinKind::Stickies, "Stickies", {96, 270, 244, 466});
+            } else if (act == "cdplayer") {
+                openOrFocusWindow(DeskWinKind::AudioCDPlayer, "AppleCD Audio Player", defaultRectForKind(DeskWinKind::AudioCDPlayer));
+            } else if (act == "jigsaw") {
+                openOrFocusWindow(DeskWinKind::JigsawPuzzle, "Jigsaw Puzzle", defaultRectForKind(DeskWinKind::JigsawPuzzle));
+            } else if (act == "chooser") {
+                openOrFocusWindow(DeskWinKind::Chooser, "Chooser", defaultRectForKind(DeskWinKind::Chooser));
+            } else if (act == "controlpanel") {
+                openOrFocusWindow(DeskWinKind::ControlPanel, "Control Panels", defaultRectForKind(DeskWinKind::ControlPanel));
+            } else if (act == "extmgr") {
+                openOrFocusWindow(DeskWinKind::ExtensionsManager, "Extensions Manager", defaultRectForKind(DeskWinKind::ExtensionsManager));
+            } else if (act == "findfile") {
+                openFindFile();
+            } else if (act == "sysfolder") {
+                openOrFocusWindow(DeskWinKind::SystemFolder, "System Folder", defaultRectForKind(DeskWinKind::SystemFolder));
+            } else if (act == "calculator") {
+                openOrFocusWindow(DeskWinKind::Calculator, "Calculator", {66, 330, 240, 456});
+            } else if (act == "keycaps") {
+                openOrFocusWindow(DeskWinKind::KeyCaps, "Key Caps", defaultRectForKind(DeskWinKind::KeyCaps));
+            } else if (act.rfind("ppc:", 0) == 0) {
+                launchBuiltinPPCApp(act.substr(4));
+            } else if (act.rfind("68k:", 0) == 0) {
+                launchBuiltin68kApp(act.substr(4));
+            }
+            return;
+        }
     }
 }
 

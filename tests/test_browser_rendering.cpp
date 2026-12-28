@@ -2874,3 +2874,272 @@ TEST_F(BrowserRenderingFixture, FullXmlHttpRequestAndIntlFormatters) {
     EXPECT_EQ(web.evalConsole("window.dtTime"), "14:05");
     EXPECT_EQ(web.evalConsole("window.dtParts"), "month,literal,day,literal,year");
 }
+
+TEST_F(BrowserRenderingFixture, CssKeyframesAnimationsDirectionsFillModeAndEvents) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:keyframes_s9",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; position:relative; }"
+        "@keyframes pulseBar {"
+        "  from { width: 40px; background-color: #ff0000; opacity: 1; }"
+        "  50%  { width: 120px; background-color: #00cc00; opacity: 0.9; }"
+        "  to   { width: 200px; background-color: #0000ff; opacity: 1; }"
+        "}"
+        "@keyframes revSlide {"
+        "  0%   { width: 50px; background-color: #00aa00; }"
+        "  100% { width: 180px; background-color: #cc00cc; }"
+        "}"
+        "#kbox { position:absolute; left:10px; top:10px; height:36px; width:40px; background-color:#ff0000;"
+        "  animation: pulseBar 55ms linear 2 normal forwards; }"
+        "#rbox { position:absolute; left:10px; top:60px; height:36px; width:180px; background-color:#cc00cc;"
+        "  animation-name: revSlide; animation-duration: 50ms; animation-timing-function: linear;"
+        "  animation-direction: reverse; animation-fill-mode: forwards; }"
+        "</style></head><body>"
+        "<div id='kbox'></div>"
+        "<div id='rbox'></div>"
+        "<script>\n"
+        "window.aEvs = [];\n"
+        "window.aNames = [];\n"
+        "var kb = document.getElementById('kbox');\n"
+        "kb.addEventListener('animationstart', function(e){ window.aEvs.push('start'); window.aNames.push(e.animationName); });\n"
+        "kb.addEventListener('animationiteration', function(e){ window.aEvs.push('iter'); });\n"
+        "kb.addEventListener('animationend', function(e){ window.aEvs.push('end'); window.endTime = e.elapsedTime; });\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+
+    // Pump at ~60Hz through 2 iterations of 55ms (~110ms total) + safety margin
+    bool sawMidGreen = false;
+    for (int i = 0; i < 16; ++i) {
+        web.poll();
+        web.render(vp, false);
+        auto midPx = readRGB(qd, 30, 28);
+        if (midPx.g > 90 && midPx.g > midPx.r) sawMidGreen = true;
+        if (web.evalConsole("window.aEvs.indexOf('end') >= 0") == "true") break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+    web.poll();
+    web.render(vp, false);
+
+    // 1. Dispatched animationstart, animationiteration, animationend with correct animationName & elapsedTime!
+    std::string evs = web.evalConsole("window.aEvs.join(',')");
+    EXPECT_NE(evs.find("start"), std::string::npos) << "evs=" << evs;
+    EXPECT_NE(evs.find("iter"), std::string::npos) << "evs=" << evs;
+    EXPECT_NE(evs.find("end"), std::string::npos) << "evs=" << evs;
+    EXPECT_EQ(web.evalConsole("window.aNames[0]"), "pulseBar");
+    EXPECT_GT(std::atof(web.evalConsole("window.endTime").c_str()), 0.08);
+    EXPECT_TRUE(sawMidGreen);
+
+    // 2. fill-mode: forwards holds final 100% state on #kbox (width=200px blue at x=180, y=28)!
+    auto endK = readRGB(qd, 180, 28);
+    EXPECT_GT(endK.b, 200); EXPECT_LT(endK.r, 40);
+
+    // 3. animation-direction: reverse + fill-mode: forwards finishes at 0% keyframe on #rbox (width=50px green at x=30, white past x=75)!
+    auto endRIn = readRGB(qd, 30, 78);
+    auto endROut = readRGB(qd, 120, 78);
+    EXPECT_GT(endRIn.g, 130); EXPECT_LT(endRIn.r, 40);
+    EXPECT_GT(endROut.r, 235); EXPECT_GT(endROut.g, 235); EXPECT_GT(endROut.b, 235);
+}
+
+TEST_F(BrowserRenderingFixture, CssLogicalPropertiesColorMixAndIsWhereSelectors) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:css_s9",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; position:relative; }"
+        ".logbox { position:absolute; inset-block-start:12px; inset-inline-start:16px;"
+        "  inline-size:90px; block-size:44px; padding-inline:10px; padding-block:6px;"
+        "  border-inline-start:6px solid #00aa00; border-block-end:6px solid #0000ee;"
+        "  background: color-mix(in srgb, #ff0000 50%, #0000ff); }"
+        ".mix2 { position:absolute; inset: 12px 0 0 130px; inline-size:60px; block-size:44px;"
+        "  background: color-mix(in srgb, #00ff00 25%, #0000ff); }"
+        ".card :is(.alpha, .beta) { background:#2e7d32; color:#ffffff; }"
+        ":where(section, article) .note { background:#6a1b9a; color:#ffffff; }"
+        "</style></head><body>"
+        "<div class='logbox'></div>"
+        "<div class='mix2'></div>"
+        "<div class='card' style='position:absolute;inset-block-start:80px;inset-inline-start:16px;'>"
+        "  <div class='alpha' style='inline-size:60px;block-size:28px;'>A</div>"
+        "  <div class='beta' style='margin-block-start:6px;inline-size:60px;block-size:28px;'>B</div>"
+        "</div>"
+        "<article style='position:absolute;inset-block-start:80px;inset-inline-start:110px;'>"
+        "  <div class='note' style='inline-size:80px;block-size:28px;'>Note</div>"
+        "</article>"
+        "</body></html>", false);
+    web.render(vp, false);
+
+    // 1. Logical positioning + sizing + border-inline-start (left green) + border-block-end (bottom blue) + color-mix 50/50 purple!
+    auto bLeft = readRGB(qd, 18, 34);
+    auto bMix  = readRGB(qd, 60, 34);
+    auto bBot  = readRGB(qd, 60, 68);
+    EXPECT_GT(bLeft.g, 140); EXPECT_LT(bLeft.r, 40);
+    EXPECT_NEAR(bMix.r, 128, 12); EXPECT_LE(bMix.g, 12); EXPECT_NEAR(bMix.b, 128, 12);
+    EXPECT_GT(bBot.b, 180); EXPECT_LT(bBot.r, 40);
+
+    // 2. color-mix(in srgb, #00ff00 25%, #0000ff) -> (0, 64, 191) at (155, 34)!
+    auto m2 = readRGB(qd, 155, 34);
+    EXPECT_LE(m2.r, 12); EXPECT_NEAR(m2.g, 64, 12); EXPECT_NEAR(m2.b, 191, 12);
+
+    // 3. :is(.alpha, .beta) painted both green (#2e7d32) AND :where(section, article) .note painted purple (#6a1b9a)!
+    auto pAlpha = readRGB(qd, 40, 94);
+    auto pBeta  = readRGB(qd, 40, 128);
+    auto pNote  = readRGB(qd, 150, 94);
+    EXPECT_NEAR(pAlpha.g, 125, 18); EXPECT_LT(pAlpha.r, 70);
+    EXPECT_NEAR(pBeta.g, 125, 18); EXPECT_LT(pBeta.r, 70);
+    EXPECT_NEAR(pNote.r, 106, 18); EXPECT_NEAR(pNote.b, 154, 18);
+}
+
+TEST_F(BrowserRenderingFixture, Html5TemplateAndShadowDomSlotProjection) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:tpl_shadow_s9",
+        "<!DOCTYPE html><html><body style='margin:0;padding:8px;background:#ffffff;color:#111111;'>"
+        "<template id='cardTpl'><div class='item' style='background:#e3f2fd;padding:6px;'><b class='ttl'>Inert Title</b>: <span class='val'>0</span></div></template>"
+        "<div id='mount'></div>"
+        "<div id='host'><span slot='hdr'>Projected Header</span>Main Slotted Content</div>"
+        "<div id='closedHost'>Hidden Shadow</div>"
+        "<script>\n"
+        "// 1. Verify <template> content query + deep clone + append into live DOM\n"
+        "var tpl = document.getElementById('cardTpl');\n"
+        "window.tplInitial = tpl.content.querySelector('.ttl').textContent;\n"
+        "var frag = tpl.content.cloneNode(true);\n"
+        "frag.querySelector('.ttl').textContent = 'PowerPC 604e';\n"
+        "frag.querySelector('.val').textContent = '200 MHz';\n"
+        "document.getElementById('mount').appendChild(frag);\n"
+        "// 2. Attach open Shadow DOM with named <slot>, default <slot>, fallback <slot>, and :host styling!\n"
+        "var host = document.getElementById('host');\n"
+        "var sr = host.attachShadow({ mode: 'open' });\n"
+        "window.openRefMatch = (host.shadowRoot === sr);\n"
+        "sr.innerHTML = '<style>:host { background:#fff3e0; padding:6px; }</style>'\n"
+        "             + '<div class=\"sh-h\"><slot name=\"hdr\">FallbackHdr</slot></div>'\n"
+        "             + '<div class=\"sh-b\"><slot>FallbackBody</slot></div>'\n"
+        "             + '<div class=\"sh-f\"><slot name=\"missing\">DefaultFallback</slot></div>';\n"
+        "window.srQueryOk = !!sr.querySelector('.sh-h');\n"
+        "// 3. Closed shadow root keeps host.shadowRoot === null\n"
+        "var ch = document.getElementById('closedHost');\n"
+        "var csr = ch.attachShadow({ mode: 'closed' });\n"
+        "window.closedIsNull = (ch.shadowRoot === null && csr !== null);\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+
+    EXPECT_EQ(web.evalConsole("window.tplInitial"), "Inert Title");
+    EXPECT_EQ(web.evalConsole("window.openRefMatch"), "true");
+    EXPECT_EQ(web.evalConsole("window.srQueryOk"), "true");
+    EXPECT_EQ(web.evalConsole("window.closedIsNull"), "true");
+
+    web.selectAllText();
+    std::string txt = web.selectedText();
+    // Inert template text was NOT rendered, cloned/mutated text WAS rendered!
+    EXPECT_EQ(txt.find("Inert Title"), std::string::npos);
+    EXPECT_NE(txt.find("PowerPC 604e"), std::string::npos);
+    EXPECT_NE(txt.find("200 MHz"), std::string::npos);
+    // Shadow DOM projected named slot, default slot, and fallback slot cleanly!
+    EXPECT_NE(txt.find("Projected Header"), std::string::npos);
+    EXPECT_NE(txt.find("Main Slotted Content"), std::string::npos);
+    EXPECT_NE(txt.find("DefaultFallback"), std::string::npos);
+    // Template light blue background (#e3f2fd) and :host warm cream (#fff3e0) both painted!
+    EXPECT_TRUE(hasRGBNear(qd, 8, 8, 300, 120, 227, 242, 253, 18));
+    EXPECT_TRUE(hasRGBNear(qd, 8, 20, 300, 180, 255, 243, 224, 18));
+}
+
+TEST_F(BrowserRenderingFixture, SessionStorageBroadcastChannelAndFetchHeadersRequestResponse) {
+    mac::WebEngine::clearWebStorage();
+    mac::WebEngine web(qd);
+    web.loadHtml("https://alpha.example/s9-apis",
+        "<!DOCTYPE html><html><body><script>\n"
+        "// 1. sessionStorage full CRUD\n"
+        "sessionStorage.setItem('theme', 'platinum');\n"
+        "sessionStorage.setItem('tab', '3');\n"
+        "window.ssLen = sessionStorage.length;\n"
+        "window.ssTheme = sessionStorage.getItem('theme');\n"
+        "sessionStorage.removeItem('tab');\n"
+        "window.ssAfterRem = sessionStorage.length;\n"
+        "// 2. BroadcastChannel pub/sub (delivers to peers, never self, respects channel name & close())\n"
+        "var bc1 = new BroadcastChannel('mac-sync');\n"
+        "var bc2 = new BroadcastChannel('mac-sync');\n"
+        "var bcOther = new BroadcastChannel('other-chan');\n"
+        "window.bcLog = [];\n"
+        "bc1.onmessage = function(e) { window.bcLog.push('self:' + e.data.v); };\n"
+        "bc2.addEventListener('message', function(e) { window.bcLog.push('peer:' + e.data.v); });\n"
+        "bcOther.onmessage = function(e) { window.bcLog.push('other:' + e.data.v); };\n"
+        "bc1.postMessage({ v: 42 });\n"
+        "bc2.close();\n"
+        "bc1.postMessage({ v: 99 });\n"
+        "// 3. Fetch Headers, Request, Response & fetch(Request)\n"
+        "var h = new Headers([['X-One', '1']]);\n"
+        "h.append('X-One', '2');\n"
+        "h.set('Accept', 'application/json');\n"
+        "window.hdrCheck = h.get('x-one') + '|' + h.has('accept') + '|' + h.keys().sort().join(',');\n"
+        "var rJson = Response.json({ milestone: 13 }, { status: 201 });\n"
+        "window.rJsonMeta = (rJson instanceof Response) + ':' + rJson.status + ':' + rJson.ok + ':' + rJson.headers.get('content-type');\n"
+        "rJson.clone().json().then(function(o){ window.rJsonVal = o.milestone; });\n"
+        "var rRedir = Response.redirect('https://macweb.org/', 301);\n"
+        "window.rRedirMeta = rRedir.status + ':' + rRedir.headers.get('location');\n"
+        "var bUrl = URL.createObjectURL(new Blob([JSON.stringify({ ok: 'yes' })], { type: 'application/json' }));\n"
+        "var req = new Request(bUrl, { method: 'GET', headers: { 'X-Req': 'ok' } });\n"
+        "window.reqInfo = (req instanceof Request) + ':' + req.method + ':' + req.clone().headers.get('x-req');\n"
+        "fetch(req).then(function(resp) {\n"
+        "  window.fetchIsResp = (resp instanceof Response);\n"
+        "  return resp.json();\n"
+        "}).then(function(d) { window.fetchJsonOk = d.ok; });\n"
+        "</script></body></html>", true);
+
+    EXPECT_EQ(web.evalConsole("window.ssLen"), "2");
+    EXPECT_EQ(web.evalConsole("window.ssTheme"), "platinum");
+    EXPECT_EQ(web.evalConsole("window.ssAfterRem"), "1");
+    EXPECT_EQ(web.evalConsole("window.bcLog.join(',')"), "peer:42");
+    EXPECT_EQ(web.evalConsole("window.hdrCheck"), "1, 2|true|accept,x-one");
+    EXPECT_EQ(web.evalConsole("window.rJsonMeta"), "true:201:true:application/json");
+    EXPECT_EQ(web.evalConsole("window.rJsonVal"), "13");
+    EXPECT_EQ(web.evalConsole("window.rRedirMeta"), "301:https://macweb.org/");
+    EXPECT_EQ(web.evalConsole("window.reqInfo"), "true:GET:ok");
+    EXPECT_EQ(web.evalConsole("window.fetchIsResp"), "true");
+    EXPECT_EQ(web.evalConsole("window.fetchJsonOk"), "yes");
+
+    // Verify per-origin isolation on sessionStorage!
+    web.loadHtml("https://beta.example/other", "<!DOCTYPE html><html><body></body></html>", true);
+    EXPECT_EQ(web.evalConsole("sessionStorage.getItem('theme')"), "null");
+    web.loadHtml("https://alpha.example/back", "<!DOCTYPE html><html><body></body></html>", true);
+    EXPECT_EQ(web.evalConsole("sessionStorage.getItem('theme')"), "platinum");
+}
+
+TEST_F(BrowserRenderingFixture, ReaderModeExtractsArticleStripsChromeAndTogglesCleanly) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/post",
+        "<!DOCTYPE html><html><head><title>PowerPC 604 History</title></head>"
+        "<body style='margin:0;background:#101010;color:#eeeeee;'>"
+        "<nav>NOISY_NAV_MENU_LINKS</nav>"
+        "<aside>SIDEBAR_AD_BANNER</aside>"
+        "<article>"
+        "  <h2>Inside the PowerPC 604</h2>"
+        "  <p>The PowerPC 604 brought superscalar execution to Classic Macintosh desktops.</p>"
+        "  <blockquote>Speed and elegance in System 7.5.5.</blockquote>"
+        "</article>"
+        "<footer>COPYRIGHT_NOISE_FOOTER</footer>"
+        "</body></html>", false);
+    web.render(vp, false);
+    EXPECT_FALSE(web.isReaderMode());
+    web.selectAllText();
+    EXPECT_NE(web.selectedText().find("NOISY_NAV_MENU_LINKS"), std::string::npos);
+
+    // Toggle Reader Mode ON -> extracts <article>, strips <nav>/<aside>/<footer>, renders warm paper background!
+    EXPECT_TRUE(web.toggleReaderMode());
+    EXPECT_TRUE(web.isReaderMode());
+    web.render(vp, false);
+    auto bgPx = readRGB(qd, 4, 4);
+    EXPECT_NEAR(bgPx.r, 253, 8); EXPECT_NEAR(bgPx.g, 251, 8); EXPECT_NEAR(bgPx.b, 245, 8);
+    web.selectAllText();
+    std::string rTxt = web.selectedText();
+    EXPECT_NE(rTxt.find("Reader Mode"), std::string::npos);
+    EXPECT_NE(rTxt.find("PowerPC 604 History"), std::string::npos);
+    EXPECT_NE(rTxt.find("superscalar execution"), std::string::npos);
+    EXPECT_EQ(rTxt.find("NOISY_NAV_MENU_LINKS"), std::string::npos);
+    EXPECT_EQ(rTxt.find("SIDEBAR_AD_BANNER"), std::string::npos);
+    EXPECT_EQ(rTxt.find("COPYRIGHT_NOISE_FOOTER"), std::string::npos);
+
+    // Toggle Reader Mode OFF -> restores exact original dark page!
+    EXPECT_TRUE(web.toggleReaderMode());
+    EXPECT_FALSE(web.isReaderMode());
+    web.render(vp, false);
+    auto origBg = readRGB(qd, 4, 4);
+    EXPECT_LE(origBg.r, 30); EXPECT_LE(origBg.g, 30); EXPECT_LE(origBg.b, 30);
+    web.selectAllText();
+    EXPECT_NE(web.selectedText().find("NOISY_NAV_MENU_LINKS"), std::string::npos);
+}

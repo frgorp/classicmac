@@ -223,6 +223,8 @@ void PPCCPU::reset() {
     lastError.clear();
     for (auto& e : traceBuf) e = {};
     tracePos = 0;
+    profileSamples_.clear();
+    profileTotalSamples_ = 0;
     gpr[1] = STACK_TOP - 64u; // Default 16-byte aligned stack pointer with linkage area
 }
 
@@ -592,7 +594,7 @@ void PPCCPU::execOp31Cold(uint32_t insn, uint32_t& curPc, uint32_t& curCr,
         }
         case 339: { // mfspr
             uint32_t spr = ((insn >> 16) & 0x1Fu) | (((insn >> 11) & 0x1Fu) << 5);
-            uint64_t curTb = tbr + totalInstructions + executedSoFar;
+            uint64_t curTb = tbr + executedSoFar;
             switch (spr) {
                 case 0:   g[rD] = mq; break;
                 case 1:   g[rD] = curXer; break;
@@ -616,13 +618,25 @@ void PPCCPU::execOp31Cold(uint32_t insn, uint32_t& curPc, uint32_t& curCr,
                 case 8:   curLr = g[rD]; break;
                 case 9:   curCtr = g[rD]; break;
                 case 256: vrsave = g[rD]; break;
+                case 284: { // mttbl (write lower 32 bits of 64-bit timebase)
+                    uint64_t curTb = tbr + executedSoFar;
+                    uint64_t nextTb = (curTb & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(g[rD]);
+                    tbr = nextTb - executedSoFar;
+                    break;
+                }
+                case 285: { // mttbu (write upper 32 bits of 64-bit timebase)
+                    uint64_t curTb = tbr + executedSoFar;
+                    uint64_t nextTb = (curTb & 0x00000000FFFFFFFFULL) | (static_cast<uint64_t>(g[rD]) << 32);
+                    tbr = nextTb - executedSoFar;
+                    break;
+                }
                 default:  break;
             }
             break;
         }
-        case 371: { // mftb
+        case 371: { // mftb / mftbu
             uint32_t tb = ((insn >> 16) & 0x1Fu) | (((insn >> 11) & 0x1Fu) << 5);
-            uint64_t curTb = tbr + totalInstructions + executedSoFar;
+            uint64_t curTb = tbr + executedSoFar;
             if (tb == 268u)      g[rD] = static_cast<uint32_t>(curTb & 0xFFFFFFFFu);
             else if (tb == 269u) g[rD] = static_cast<uint32_t>(curTb >> 32);
             else                 g[rD] = 0u;
@@ -989,7 +1003,11 @@ void PPCCPU::execFloatSingle(uint32_t insn, uint32_t& curCr) {
         case 20: res = static_cast<double>(static_cast<float>(fpr[frA] - fpr[frB])); break; // fsubs
         case 21: res = static_cast<double>(static_cast<float>(fpr[frA] + fpr[frB])); break; // fadds
         case 22: res = static_cast<double>(static_cast<float>(std::sqrt(fpr[frB]))); break; // fsqrts
-        case 24: res = static_cast<double>(static_cast<float>(1.0 / fpr[frB]));      break; // fres
+        case 24: { // fres (single-precision reciprocal estimate)
+            if (fpr[frB] == 0.0) fpscr |= (ppc_fpscr::FX | ppc_fpscr::ZX);
+            res = static_cast<double>(static_cast<float>(1.0 / fpr[frB]));
+            break;
+        }
         case 25: res = static_cast<double>(static_cast<float>(fpr[frA] * fpr[frC])); break; // fmuls
         case 28: res = static_cast<double>(static_cast<float>(fpr[frA] * fpr[frC] - fpr[frB])); break; // fmsubs
         case 29: res = static_cast<double>(static_cast<float>(fpr[frA] * fpr[frC] + fpr[frB])); break; // fmadds
@@ -1021,7 +1039,12 @@ void PPCCPU::execFloatDouble(uint32_t insn, uint32_t& curCr) {
         case 22: fpr[frD] = std::sqrt(fpr[frB]); goto check_rc; // fsqrt
         case 23: fpr[frD] = (fpr[frA] >= 0.0) ? fpr[frC] : fpr[frB]; goto check_rc; // fsel (NaN -> frB!)
         case 25: fpr[frD] = fpr[frA] * fpr[frC]; goto check_rc; // fmul
-        case 26: fpr[frD] = 1.0 / std::sqrt(fpr[frB]); goto check_rc; // frsqrte
+        case 26: { // frsqrte (double-precision reciprocal sqrt estimate)
+            if (fpr[frB] == 0.0) fpscr |= (ppc_fpscr::FX | ppc_fpscr::ZX);
+            else if (fpr[frB] < 0.0) fpscr |= (ppc_fpscr::FX | ppc_fpscr::VX);
+            fpr[frD] = 1.0 / std::sqrt(fpr[frB]);
+            goto check_rc;
+        }
         case 28: fpr[frD] = fpr[frA] * fpr[frC] - fpr[frB]; goto check_rc; // fmsub
         case 29: fpr[frD] = fpr[frA] * fpr[frC] + fpr[frB]; goto check_rc; // fmadd
         case 30: fpr[frD] = -(fpr[frA] * fpr[frC] - fpr[frB]); goto check_rc; // fnmsub
@@ -1285,6 +1308,10 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 }                                                             \
             }                                                                 \
             firstInsn = false;                                                \
+            if (PPC_UNLIKELY(profilerEnabled_)) {                             \
+                ++profileSamples_[curPc];                                     \
+                ++profileTotalSamples_;                                       \
+            }                                                                 \
         }                                                                     \
         if (PPC_UNLIKELY(curPc >= RAM_SIZE + ROM_SIZE - 3u)) {                \
             curPc &= 0x00FFFFFFu;                                             \
@@ -1342,6 +1369,10 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 }
             }
             firstInsn = false;
+            if (profilerEnabled_) {
+                ++profileSamples_[curPc];
+                ++profileTotalSamples_;
+            }
         }
         uint32_t _fetchAddr = curPc & 0x00FFFFFFu;
         if (_fetchAddr >= RAM_SIZE + ROM_SIZE - 3u) {
@@ -2097,6 +2128,11 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
             else if (xo5 == 18u) { f[frD] = static_cast<double>(static_cast<float>(f[frA] / f[frB])); PPC_BREAK(); }
             else if (xo5 == 31u) { f[frD] = static_cast<double>(static_cast<float>(-(f[frA] * f[frC] + f[frB]))); PPC_BREAK(); }
             else if (xo5 == 30u) { f[frD] = static_cast<double>(static_cast<float>(-(f[frA] * f[frC] - f[frB]))); PPC_BREAK(); }
+            else if (xo5 == 24u) {
+                if (PPC_UNLIKELY(f[frB] == 0.0)) fpscr |= (ppc_fpscr::FX | ppc_fpscr::ZX);
+                f[frD] = static_cast<double>(static_cast<float>(1.0 / f[frB]));
+                PPC_BREAK();
+            }
         }
         this->pc = curPc - 4u;
         execFloatSingle(insn, curCr);
@@ -2121,6 +2157,13 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
             else if (xo5 == 18u)  { f[frD] = f[frA] / f[frB]; PPC_BREAK(); }
             else if (xo5 == 31u)  { f[frD] = -(f[frA] * f[frC] + f[frB]); PPC_BREAK(); }
             else if (xo5 == 30u)  { f[frD] = -(f[frA] * f[frC] - f[frB]); PPC_BREAK(); }
+            else if (xo5 == 23u)  { f[frD] = (f[frA] >= 0.0) ? f[frC] : f[frB]; PPC_BREAK(); }
+            else if (xo5 == 26u)  {
+                if (PPC_UNLIKELY(f[frB] == 0.0)) fpscr |= (ppc_fpscr::FX | ppc_fpscr::ZX);
+                else if (PPC_UNLIKELY(f[frB] < 0.0)) fpscr |= (ppc_fpscr::FX | ppc_fpscr::VX);
+                f[frD] = 1.0 / std::sqrt(f[frB]);
+                PPC_BREAK();
+            }
             else if (xo10 == 0u || xo10 == 32u) { // fcmpu / fcmpo (hot Mandelbrot & 3D branch compare!)
                 double a = f[frA], b = f[frB];
                 uint32_t c;
@@ -2200,7 +2243,7 @@ uint32_t PPCCPU::step() {
     yieldRequested = false;
     hitBreakpoint = false;
     hitWatchpoint = false;
-    if (!watchpoints_.empty()) {
+    if (!watchpoints_.empty() || profilerEnabled_) {
         return runLoop<false, true, true>(1u, 0u);
     }
     return runLoop<false, true, false>(1u, 0u);
@@ -2269,7 +2312,7 @@ uint32_t PPCCPU::run(uint32_t maxCycles) {
     yieldRequested = false;
     hitBreakpoint = false;
     hitWatchpoint = false;
-    bool hasDbg = (!breakpoints_.empty() || tempBreakpoint_ != 0u || !watchpoints_.empty());
+    bool hasDbg = (!breakpoints_.empty() || tempBreakpoint_ != 0u || !watchpoints_.empty() || profilerEnabled_);
     if (hasDbg) {
         return traceEnabled ? runLoop<false, true, true>(maxCycles, 0u)
                             : runLoop<false, false, true>(maxCycles, 0u);
@@ -2284,7 +2327,7 @@ uint32_t PPCCPU::runUntil(uint32_t stopPc, uint32_t maxCycles) {
     yieldRequested = false;
     hitBreakpoint = false;
     hitWatchpoint = false;
-    bool hasDbg = (!breakpoints_.empty() || tempBreakpoint_ != 0u || !watchpoints_.empty());
+    bool hasDbg = (!breakpoints_.empty() || tempBreakpoint_ != 0u || !watchpoints_.empty() || profilerEnabled_);
     if (hasDbg) {
         return traceEnabled ? runLoop<true, true, true>(maxCycles, stopPc)
                             : runLoop<true, false, true>(maxCycles, stopPc);
@@ -2293,6 +2336,18 @@ uint32_t PPCCPU::runUntil(uint32_t stopPc, uint32_t maxCycles) {
         return runLoop<true, true, false>(maxCycles, stopPc);
     }
     return runLoop<true, false, false>(maxCycles, stopPc);
+}
+
+std::vector<std::pair<uint32_t, uint64_t>> PPCCPU::topHotspots(size_t maxCount) const {
+    std::vector<std::pair<uint32_t, uint64_t>> out;
+    out.reserve(profileSamples_.size());
+    for (const auto& kv : profileSamples_) out.push_back(kv);
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+        if (a.second != b.second) return a.second > b.second;
+        return a.first < b.first;
+    });
+    if (out.size() > maxCount) out.resize(maxCount);
+    return out;
 }
 
 uint32_t PPCCPU::callTVector(uint32_t tvecAddr,
@@ -2479,7 +2534,13 @@ std::string PPCCPU::disassemble(uint32_t insn, uint32_t pc) {
                     else                std::snprintf(buf, sizeof(buf), "mfspr r%u, %u", rD, spr);
                     return buf;
                 }
-                case 371: std::snprintf(buf, sizeof(buf), "mftb r%u, %u", rD, rA | (rB << 5)); return buf;
+                case 371: {
+                    uint32_t tb = rA | (rB << 5);
+                    if (tb == 268u)      std::snprintf(buf, sizeof(buf), "mftb r%u", rD);
+                    else if (tb == 269u) std::snprintf(buf, sizeof(buf), "mftbu r%u", rD);
+                    else                 std::snprintf(buf, sizeof(buf), "mftb r%u, %u", rD, tb);
+                    return buf;
+                }
                 case 444:
                     if (rD == rB) std::snprintf(buf, sizeof(buf), "mr%s r%u, r%u", dot, rA, rD);
                     else          std::snprintf(buf, sizeof(buf), "or%s r%u, r%u, r%u", dot, rA, rD, rB);
@@ -2487,20 +2548,27 @@ std::string PPCCPU::disassemble(uint32_t insn, uint32_t pc) {
                 case 459: std::snprintf(buf, sizeof(buf), "divwu%s r%u, r%u, r%u", dot, rD, rA, rB); return buf;
                 case 467: {
                     uint32_t spr = rA | (rB << 5);
-                    if (spr == 8u)      std::snprintf(buf, sizeof(buf), "mtlr r%u", rD);
-                    else if (spr == 9u) std::snprintf(buf, sizeof(buf), "mtctr r%u", rD);
-                    else if (spr == 1u) std::snprintf(buf, sizeof(buf), "mtxer r%u", rD);
-                    else                std::snprintf(buf, sizeof(buf), "mtspr %u, r%u", spr, rD);
+                    if (spr == 8u)       std::snprintf(buf, sizeof(buf), "mtlr r%u", rD);
+                    else if (spr == 9u)  std::snprintf(buf, sizeof(buf), "mtctr r%u", rD);
+                    else if (spr == 1u)  std::snprintf(buf, sizeof(buf), "mtxer r%u", rD);
+                    else if (spr == 284u) std::snprintf(buf, sizeof(buf), "mttbl r%u", rD);
+                    else if (spr == 285u) std::snprintf(buf, sizeof(buf), "mttbu r%u", rD);
+                    else                 std::snprintf(buf, sizeof(buf), "mtspr %u, r%u", spr, rD);
                     return buf;
                 }
                 case 491: std::snprintf(buf, sizeof(buf), "divw%s r%u, r%u, r%u", dot, rD, rA, rB); return buf;
+                case 533: std::snprintf(buf, sizeof(buf), "lswx r%u, r%u, r%u", rD, rA, rB); return buf;
                 case 534: std::snprintf(buf, sizeof(buf), "lwbrx r%u, r%u, r%u", rD, rA, rB); return buf;
                 case 536: std::snprintf(buf, sizeof(buf), "srw%s r%u, r%u, r%u", dot, rA, rD, rB); return buf;
+                case 597: std::snprintf(buf, sizeof(buf), "lswi r%u, r%u, %u", rD, rA, rB); return buf;
+                case 661: std::snprintf(buf, sizeof(buf), "stswx r%u, r%u, r%u", rD, rA, rB); return buf;
                 case 662: std::snprintf(buf, sizeof(buf), "stwbrx r%u, r%u, r%u", rD, rA, rB); return buf;
+                case 725: std::snprintf(buf, sizeof(buf), "stswi r%u, r%u, %u", rD, rA, rB); return buf;
                 case 792: std::snprintf(buf, sizeof(buf), "sraw%s r%u, r%u, r%u", dot, rA, rD, rB); return buf;
                 case 824: std::snprintf(buf, sizeof(buf), "srawi%s r%u, r%u, %u", dot, rA, rD, rB); return buf;
                 case 922: std::snprintf(buf, sizeof(buf), "extsh%s r%u, r%u", dot, rA, rD); return buf;
                 case 954: std::snprintf(buf, sizeof(buf), "extsb%s r%u, r%u", dot, rA, rD); return buf;
+                case 983: std::snprintf(buf, sizeof(buf), "stfiwx f%u, r%u, r%u", rD, rA, rB); return buf;
                 case 1014: std::snprintf(buf, sizeof(buf), "dcbz r%u, r%u", rA, rB); return buf;
                 default:  std::snprintf(buf, sizeof(buf), "op31(%u) r%u, r%u, r%u", xo, rD, rA, rB); return buf;
             }
@@ -2532,33 +2600,39 @@ std::string PPCCPU::disassemble(uint32_t insn, uint32_t pc) {
         case 59: {
             uint32_t xo5 = (insn >> 1) & 31u;
             uint32_t frC = (insn >> 6) & 31u;
-            const char* mn = "fp59";
             switch (xo5) {
-                case 18: mn = "fdivs"; break; case 20: mn = "fsubs"; break;
-                case 21: mn = "fadds"; break; case 22: mn = "fsqrts"; break;
-                case 24: mn = "fres";  break; case 25: mn = "fmuls"; break;
-                case 28: mn = "fmsubs"; break; case 29: mn = "fmadds"; break;
-                case 30: mn = "fnmsubs"; break; case 31: mn = "fnmadds"; break;
+                case 18: std::snprintf(buf, sizeof(buf), "fdivs%s f%u, f%u, f%u", dot, rD, rA, rB); return buf;
+                case 20: std::snprintf(buf, sizeof(buf), "fsubs%s f%u, f%u, f%u", dot, rD, rA, rB); return buf;
+                case 21: std::snprintf(buf, sizeof(buf), "fadds%s f%u, f%u, f%u", dot, rD, rA, rB); return buf;
+                case 22: std::snprintf(buf, sizeof(buf), "fsqrts%s f%u, f%u", dot, rD, rB); return buf;
+                case 24: std::snprintf(buf, sizeof(buf), "fres%s f%u, f%u", dot, rD, rB); return buf;
+                case 25: std::snprintf(buf, sizeof(buf), "fmuls%s f%u, f%u, f%u", dot, rD, rA, frC); return buf;
+                case 28: std::snprintf(buf, sizeof(buf), "fmsubs%s f%u, f%u, f%u, f%u", dot, rD, rA, frC, rB); return buf;
+                case 29: std::snprintf(buf, sizeof(buf), "fmadds%s f%u, f%u, f%u, f%u", dot, rD, rA, frC, rB); return buf;
+                case 30: std::snprintf(buf, sizeof(buf), "fnmsubs%s f%u, f%u, f%u, f%u", dot, rD, rA, frC, rB); return buf;
+                case 31: std::snprintf(buf, sizeof(buf), "fnmadds%s f%u, f%u, f%u, f%u", dot, rD, rA, frC, rB); return buf;
+                default: std::snprintf(buf, sizeof(buf), "fp59(%u) f%u, f%u, f%u", xo5, rD, rA, rB); return buf;
             }
-            std::snprintf(buf, sizeof(buf), "%s%s f%u, f%u, f%u, f%u", mn, dot, rD, rA, frC, rB);
-            return buf;
         }
         case 63: {
             uint32_t xo5 = (insn >> 1) & 31u;
             uint32_t xo10 = (insn >> 1) & 0x3FFu;
             uint32_t frC = (insn >> 6) & 31u;
             if (xo5 >= 18u && xo5 <= 31u) {
-                const char* mn = "fp63";
                 switch (xo5) {
-                    case 18: mn = "fdiv"; break; case 20: mn = "fsub"; break;
-                    case 21: mn = "fadd"; break; case 22: mn = "fsqrt"; break;
-                    case 23: mn = "fsel"; break; case 25: mn = "fmul"; break;
-                    case 26: mn = "frsqrte"; break; case 28: mn = "fmsub"; break;
-                    case 29: mn = "fmadd"; break; case 30: mn = "fnmsub"; break;
-                    case 31: mn = "fnmadd"; break;
+                    case 18: std::snprintf(buf, sizeof(buf), "fdiv%s f%u, f%u, f%u", dot, rD, rA, rB); return buf;
+                    case 20: std::snprintf(buf, sizeof(buf), "fsub%s f%u, f%u, f%u", dot, rD, rA, rB); return buf;
+                    case 21: std::snprintf(buf, sizeof(buf), "fadd%s f%u, f%u, f%u", dot, rD, rA, rB); return buf;
+                    case 22: std::snprintf(buf, sizeof(buf), "fsqrt%s f%u, f%u", dot, rD, rB); return buf;
+                    case 23: std::snprintf(buf, sizeof(buf), "fsel%s f%u, f%u, f%u, f%u", dot, rD, rA, frC, rB); return buf;
+                    case 25: std::snprintf(buf, sizeof(buf), "fmul%s f%u, f%u, f%u", dot, rD, rA, frC); return buf;
+                    case 26: std::snprintf(buf, sizeof(buf), "frsqrte%s f%u, f%u", dot, rD, rB); return buf;
+                    case 28: std::snprintf(buf, sizeof(buf), "fmsub%s f%u, f%u, f%u, f%u", dot, rD, rA, frC, rB); return buf;
+                    case 29: std::snprintf(buf, sizeof(buf), "fmadd%s f%u, f%u, f%u, f%u", dot, rD, rA, frC, rB); return buf;
+                    case 30: std::snprintf(buf, sizeof(buf), "fnmsub%s f%u, f%u, f%u, f%u", dot, rD, rA, frC, rB); return buf;
+                    case 31: std::snprintf(buf, sizeof(buf), "fnmadd%s f%u, f%u, f%u, f%u", dot, rD, rA, frC, rB); return buf;
+                    default: std::snprintf(buf, sizeof(buf), "fp63(%u) f%u, f%u, f%u", xo5, rD, rA, rB); return buf;
                 }
-                std::snprintf(buf, sizeof(buf), "%s%s f%u, f%u, f%u, f%u", mn, dot, rD, rA, frC, rB);
-                return buf;
             }
             switch (xo10) {
                 case 0:   std::snprintf(buf, sizeof(buf), "fcmpu cr%u, f%u, f%u", (insn >> 23) & 7u, rA, rB); return buf;

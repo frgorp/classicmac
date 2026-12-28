@@ -555,10 +555,42 @@ private:
     void tickVBLTasks();
     uint32_t invokeAsyncTVector(uint32_t tvecAddr, const uint32_t* args, uint32_t argCount);
 
-    // DrawSprocket context state
+    // DrawSprocketLib rich context state (front/back CGrafPorts, gamma fade CLUT snapshot)
+    struct DSpContextObj {
+        uint32_t ref          = 0;
+        uint32_t width        = 640;
+        uint32_t height       = 480;
+        uint32_t backDepth    = 8;
+        uint32_t displayDepth = 8;
+        uint32_t pageCount    = 2;
+        uint32_t state        = 2; // 0=Active, 1=Paused, 2=Inactive
+        bool     reserved     = false;
+        uint32_t backPortPtr  = 0;
+        uint32_t backPixMapH  = 0;
+        uint32_t backPixels   = 0;
+        uint32_t backRowBytes = 0;
+        int32_t  gammaPercent = 100;
+        bool     hasSavedClut = false;
+        std::array<MacRGB16, 256> savedClut{};
+    };
+    bool dspStarted_ = false;
+    std::unordered_map<uint32_t, DSpContextObj> dspContexts_;
     uint32_t dspContextPtr_ = 0;
     uint32_t dspBackBufGWorld_ = 0;
-    uint32_t dspState_ = 0; // 0=active, 1=paused, 2=inactive
+    uint32_t dspState_ = 2; // 0=active, 1=paused, 2=inactive
+
+    // OpenTransportLib / OpenTptInternetLib state
+    struct OTEndpointObj {
+        uint32_t ref         = 0;
+        std::string config;
+        int32_t  state       = 1; // 1=T_UNBND, 2=T_IDLE, 5=T_DATAXFER
+        bool     synchronous = true;
+        bool     blocking    = false;
+        bool     isInetSvc   = false;
+    };
+    bool otInitialized_ = false;
+    std::unordered_map<uint32_t, OTEndpointObj> otProviders_;
+    std::unordered_map<uint32_t, std::string>   otConfigs_;
 
     // Extended Time Manager task tracking (for high-precision InsTime/PrimeTime/RmvTime)
     struct PPCTMTask {

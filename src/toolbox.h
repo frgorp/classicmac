@@ -968,10 +968,55 @@ private:
     };
     SerialPortConfig serialPorts_[2]{}; // 0 = Modem (.AIn/.AOut), 1 = Printer (.BIn/.BOut)
 
+    // Offscreen GWorld (_QDExtensions / 0xAB1D) state (1/2/4/8/16/32-bit depths)
+    struct HLEGWorld {
+        uint32_t gwPtr = 0;
+        uint32_t pmHandle = 0;
+        uint32_t gdHandle = 0;
+        bool ownsGDevice = false;
+        uint32_t pixBuf = 0;
+        int16_t pixelDepth = 8;
+        uint32_t rowBytes = 0;
+        MacRect bounds{};
+    };
+    std::unordered_map<uint32_t, HLEGWorld> gworlds_;
+    std::unordered_map<uint32_t, uint32_t> pixMapStates_;
+
+    // Text Services Manager (_TSMDispatch / 0xAA54) state
+    struct TSMDocumentRecord {
+        uint32_t id = 0;
+        bool active = false;
+        bool useInputWindow = false;
+        uint32_t refCon = 0;
+    };
+    bool tsmAwareApp_ = false;
+    std::unordered_map<uint32_t, TSMDocumentRecord> tsmDocs_;
+    uint32_t activeTsmDocId_ = 0;
+    uint32_t nextTsmDocId_ = 0x00700001u;
+    int16_t tsmScript_ = 0;
+    int16_t tsmLang_ = 0;
+
+    // MacTCP .IPP (-10), Slot Manager (0xA06E), & .Display_Video (-49) state
+    struct MacTCPStream {
+        uint32_t streamPtr = 0;
+        uint8_t state = 0; // 0 = closed, 2 = listen
+        uint32_t remoteHost = 0;
+        uint16_t remotePort = 0;
+        uint16_t localPort = 0;
+    };
+    std::unordered_map<uint32_t, MacTCPStream> tcpStreams_;
+    uint16_t videoDriverMode_ = 131; // 128=1bpp..131=8bpp, 132=16bpp, 133=32bpp
+    bool videoDriverGray_ = false;
+    uint32_t videoDriverGammaPtr_ = 0;
+    uint32_t slotVideoRsrcPtr_ = 0;
+
     bool isAppleMenu(const HLEMenu& m) const;
     HLEMenu effectiveMenuForDisplay(const HLEMenu& m) const;
 
     // Specialized dispatcher helpers
+    bool handleQDExtensions();
+    bool handleTSMDispatch();
+    bool handleSlotManager();
     bool handleAliasDispatch();
     bool handleDisplayDispatch();
     bool handleDragDispatch();

@@ -133,6 +133,19 @@ void Toolbox::reset() {
     resetThreadsState();
     serialPorts_[0] = {};
     serialPorts_[1] = {};
+    gworlds_.clear();
+    pixMapStates_.clear();
+    tsmAwareApp_ = false;
+    tsmDocs_.clear();
+    activeTsmDocId_ = 0;
+    nextTsmDocId_ = 0x00700001u;
+    tsmScript_ = 0;
+    tsmLang_ = 0;
+    tcpStreams_.clear();
+    videoDriverMode_ = 131;
+    videoDriverGray_ = false;
+    videoDriverGammaPtr_ = 0;
+    slotVideoRsrcPtr_ = 0;
     classicGrafPorts_.clear();
     menuTrack_ = {};
     growTrack_ = {};
@@ -325,6 +338,19 @@ void Toolbox::stopApplication() {
     resetThreadsState();
     serialPorts_[0] = {};
     serialPorts_[1] = {};
+    gworlds_.clear();
+    pixMapStates_.clear();
+    tsmAwareApp_ = false;
+    tsmDocs_.clear();
+    activeTsmDocId_ = 0;
+    nextTsmDocId_ = 0x00700001u;
+    tsmScript_ = 0;
+    tsmLang_ = 0;
+    tcpStreams_.clear();
+    videoDriverMode_ = 131;
+    videoDriverGray_ = false;
+    videoDriverGammaPtr_ = 0;
+    slotVideoRsrcPtr_ = 0;
     classicGrafPorts_.clear();
     menuTrack_ = {};
     growTrack_ = {};
@@ -980,6 +1006,7 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA952: return "_DeleteMenuItem";
         case 0xA82D: return "_EditionMgr";
         case 0xA9ED: return "_Pack6 (IntlUtils)";
+        case 0xAA54: return "_TSMDispatch";
         case 0xAAAA: return "_MovieToolbox";
         case 0xABEB: return "_DisplayDispatch";
         case 0xABED: return "_DragDispatch";
@@ -2715,8 +2742,9 @@ bool Toolbox::handleOSTrap(uint16_t op) {
                 else if (low == ".aout")  refNum = -7;
                 else if (low == ".bin")   refNum = -8;
                 else if (low == ".bout")  refNum = -9;
-                else if (low == ".mpp")   refNum = -10;
+                else if (low == ".mpp" || low == ".ipp") refNum = -10;
                 else if (low == ".atp")   refNum = -11;
+                else if (low == ".display_video" || low.rfind(".display", 0) == 0 || low.rfind(".video", 0) == 0) refNum = -49;
                 mem_.write16(pb + 24, static_cast<uint16_t>(refNum));
                 mem_.write16(pb + 16, 0);
                 cpu_.d[0] = 0;
@@ -3083,6 +3111,7 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             else if (sel == fourCC("qtim")) resp = 0x02508000u; // QuickTime 2.5.0
             else if (sel == fourCC("edtn")) resp = 0x00000001u; // Edition Manager present
             else if (sel == fourCC("thds")) resp = 0x00000001u; // Threads Manager present
+            else if (sel == fourCC("tsmv")) resp = 0x00000150u; // Text Services Manager 1.5 (Mac OS 7.5.5)
             else if (sel == fourCC("pop!")) resp = 1u; // gestaltPopupAttr
             else if (sel == fourCC("icon")) resp = 1u; // gestaltIconUtilitiesPresent
             else if (sel == fourCC("rsrc")) resp = 1u; // gestaltPartialRsrcs
@@ -3297,8 +3326,9 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             cpu_.d[0] = 0;
             return true;
         }
-        case 0xA004: { // Device Manager _Control (supports Serial Drivers .AIn=-6/.AOut=-7/.BIn=-8/.BOut=-9!)
+        case 0xA004: { // Device Manager _Control (Serial -6..-9, MacTCP .IPP -10, .Display_Video -49)
             uint32_t pb = cpu_.a[0] & 0x00FFFFFFu;
+            int16_t err = 0;
             if (pb && pb + 28u <= RAM_SIZE) {
                 int16_t refNum = static_cast<int16_t>(mem_.read16(pb + 24));
                 uint16_t csCode = mem_.read16(pb + 26);
@@ -3320,14 +3350,186 @@ bool Toolbox::handleOSTrap(uint16_t op) {
                     } else if (csCode == 18) { // DTR negate
                         sp.dtrAsserted = false;
                     }
+                } else if (refNum == -10) {
+                    // MacTCP .IPP Driver Control calls
+                    switch (csCode) {
+                        case 15: { // ipctlGetAddr
+                            if (pb + 36u <= RAM_SIZE) {
+                                mem_.write32(pb + 28, 0x7F000001u); // ourAddress = 127.0.0.1
+                                mem_.write32(pb + 32, 0xFF000000u); // ourNetMask = 255.0.0.0
+                            }
+                            err = 0;
+                            break;
+                        }
+                        case 30: { // TCPCreate
+                            uint32_t sp = mem_.newPtr(64, true);
+                            if (!sp) {
+                                err = -23003; // insufficientResources
+                            } else {
+                                MacTCPStream st;
+                                st.streamPtr = sp;
+                                st.state = 0;
+                                tcpStreams_[sp] = st;
+                                if (pb + 32u <= RAM_SIZE) mem_.write32(pb + 28, sp);
+                                err = 0;
+                            }
+                            break;
+                        }
+                        case 31:   // TCPPassiveOpen
+                        case 32: { // TCPActiveOpen
+                            uint32_t sp = (pb + 32u <= RAM_SIZE) ? (mem_.read32(pb + 28) & 0x00FFFFFFu) : 0u;
+                            auto it = tcpStreams_.find(sp);
+                            if (it == tcpStreams_.end()) {
+                                err = -23002; // invalidStreamPtr
+                            } else {
+                                if (pb + 48u <= RAM_SIZE) {
+                                    it->second.remoteHost = mem_.read32(pb + 36);
+                                    it->second.remotePort = mem_.read16(pb + 40);
+                                    it->second.localPort  = mem_.read16(pb + 46);
+                                }
+                                it->second.state = (csCode == 31) ? 2 : 0;
+                                err = -23015; // openFailed (offline clean error without crashing)
+                            }
+                            break;
+                        }
+                        case 34:   // TCPSend
+                        case 36: { // TCPRcv
+                            uint32_t sp = (pb + 32u <= RAM_SIZE) ? (mem_.read32(pb + 28) & 0x00FFFFFFu) : 0u;
+                            if (tcpStreams_.find(sp) == tcpStreams_.end()) {
+                                err = -23002; // invalidStreamPtr
+                            } else {
+                                if (csCode == 36 && pb + 40u <= RAM_SIZE) mem_.write16(pb + 38, 0); // rcvBuffLen = 0
+                                err = -23008; // connectionDoesntExist
+                            }
+                            break;
+                        }
+                        case 38:   // TCPClose
+                        case 39: { // TCPAbort
+                            uint32_t sp = (pb + 32u <= RAM_SIZE) ? (mem_.read32(pb + 28) & 0x00FFFFFFu) : 0u;
+                            auto it = tcpStreams_.find(sp);
+                            if (it == tcpStreams_.end()) {
+                                err = -23002;
+                            } else {
+                                it->second.state = 0;
+                                err = 0;
+                            }
+                            break;
+                        }
+                        case 40: { // TCPStatus
+                            uint32_t sp = (pb + 32u <= RAM_SIZE) ? (mem_.read32(pb + 28) & 0x00FFFFFFu) : 0u;
+                            auto it = tcpStreams_.find(sp);
+                            if (it == tcpStreams_.end()) {
+                                err = -23002;
+                            } else {
+                                // TCPStatusPB starts at pb + 32 (remoteHost+0, remotePort+4, localHost+6, localPort+10,
+                                // tosFlags+12, precedence+13, connectionState+14, sendWindow+16, rcvWindow+18, ...)
+                                if (pb + 72u <= RAM_SIZE) {
+                                    mem_.zeroBytes(pb + 32, 40);
+                                    mem_.write32(pb + 32, it->second.remoteHost);
+                                    mem_.write16(pb + 36, it->second.remotePort);
+                                    mem_.write32(pb + 38, 0x7F000001u); // localHost = 127.0.0.1
+                                    mem_.write16(pb + 42, it->second.localPort);
+                                    mem_.write8(pb + 46, it->second.state);
+                                    mem_.write16(pb + 48, 4096); // sendWindow
+                                    mem_.write16(pb + 50, 4096); // rcvWindow
+                                }
+                                err = 0;
+                            }
+                            break;
+                        }
+                        case 42: { // TCPRelease
+                            uint32_t sp = (pb + 32u <= RAM_SIZE) ? (mem_.read32(pb + 28) & 0x00FFFFFFu) : 0u;
+                            auto it = tcpStreams_.find(sp);
+                            if (it == tcpStreams_.end()) {
+                                err = -23002;
+                            } else {
+                                tcpStreams_.erase(it);
+                                mem_.disposePtr(sp);
+                                err = 0;
+                            }
+                            break;
+                        }
+                        default:
+                            err = 0;
+                            break;
+                    }
+                } else if (refNum == -49) {
+                    // Video Driver .Display_Video Control calls (csParam at pb + 28 holds param struct Ptr)
+                    uint32_t paramPtr = (pb + 32u <= RAM_SIZE) ? (mem_.read32(pb + 28) & 0x00FFFFFFu) : 0u;
+                    switch (csCode) {
+                        case 0: { // cscReset
+                            videoDriverMode_ = 128;
+                            colorQD_.setDepth(colorQD_.mainGDevice(), 1, 0, 0);
+                            if (paramPtr && paramPtr + 12u <= RAM_SIZE) {
+                                mem_.write16(paramPtr + 0, videoDriverMode_);
+                                mem_.write16(paramPtr + 6, 0);
+                                mem_.write32(paramPtr + 8, mem_.screenBase());
+                            }
+                            break;
+                        }
+                        case 2: { // cscSetMode (VDPageInfo*)
+                            if (paramPtr && paramPtr + 12u <= RAM_SIZE) {
+                                uint16_t mode = mem_.read16(paramPtr + 0);
+                                if (mode >= 128 && mode <= 133) {
+                                    videoDriverMode_ = mode;
+                                    int16_t depth = (mode == 128) ? 1 : (mode == 129 ? 2 : (mode == 130 ? 4 : (mode == 131 ? 8 : (mode == 132 ? 16 : 32))));
+                                    colorQD_.setDepth(colorQD_.mainGDevice(), std::min<int16_t>(depth, 8), 0, 0);
+                                    mem_.write16(paramPtr + 6, 0);
+                                    mem_.write32(paramPtr + 8, mem_.screenBase());
+                                } else {
+                                    err = -17; // controlErr
+                                }
+                            }
+                            break;
+                        }
+                        case 3:   // cscSetEntries (VDSetEntryRecord*)
+                        case 8: { // cscDirectSetEntries
+                            if (paramPtr && paramPtr + 8u <= RAM_SIZE) {
+                                uint32_t tbl = mem_.read32(paramPtr + 0) & 0x00FFFFFFu;
+                                int16_t start = static_cast<int16_t>(mem_.read16(paramPtr + 4));
+                                int16_t count = static_cast<int16_t>(mem_.read16(paramPtr + 6));
+                                if (tbl && count >= 0) colorQD_.setEntries(start, count, tbl);
+                            }
+                            break;
+                        }
+                        case 4: { // cscSetGamma (VDGammaRecord*)
+                            if (paramPtr && paramPtr + 4u <= RAM_SIZE) {
+                                videoDriverGammaPtr_ = mem_.read32(paramPtr + 0);
+                            }
+                            break;
+                        }
+                        case 5: { // cscGrayPage (VDPageInfo*)
+                            PortSurface savedSurf = qd_.targetSurface();
+                            qd_.clearTargetSurface();
+                            GrafState saved = qd_.state();
+                            qd_.resetClip();
+                            qd_.setOrigin(0, 0);
+                            qd_.fillRect({0, 0, static_cast<int16_t>(qd_.screenHeight()), static_cast<int16_t>(qd_.screenWidth())},
+                                         QuickDraw::PAT_GRAY);
+                            qd_.state() = saved;
+                            qd_.setTargetSurface(savedSurf);
+                            mem_.markDisplayDirty();
+                            break;
+                        }
+                        case 6: { // cscSetGray (VDGrayRecord*)
+                            if (paramPtr && paramPtr < RAM_SIZE) {
+                                videoDriverGray_ = (mem_.read8(paramPtr) != 0);
+                            }
+                            break;
+                        }
+                        default:
+                            break;
+                    }
                 }
-                mem_.write16(pb + 16, 0); // ioResult = noErr
+                mem_.write16(pb + 16, static_cast<uint16_t>(err)); // ioResult
             }
-            cpu_.d[0] = 0;
+            cpu_.d[0] = static_cast<uint32_t>(static_cast<int32_t>(err));
+            cpu_.setNZ(cpu_.d[0], 2);
             return true;
         }
-        case 0xA005: { // Device Manager _Status (supports Serial Drivers .AIn=-6/.AOut=-7/.BIn=-8/.BOut=-9!)
+        case 0xA005: { // Device Manager _Status (Serial -6..-9, MacTCP .IPP -10, .Display_Video -49)
             uint32_t pb = cpu_.a[0] & 0x00FFFFFFu;
+            int16_t err = 0;
             if (pb && pb + 28u <= RAM_SIZE) {
                 int16_t refNum = static_cast<int16_t>(mem_.read16(pb + 24));
                 uint16_t csCode = mem_.read16(pb + 26);
@@ -3337,17 +3539,87 @@ bool Toolbox::handleOSTrap(uint16_t op) {
                     } else if (csCode == 8) { // SerStatus -> 6-byte SerStaRec (idle, no errors)
                         if (pb + 34u <= RAM_SIZE) mem_.zeroBytes(pb + 28, 6);
                     }
+                } else if (refNum == -10) {
+                    if (csCode == 15 && pb + 36u <= RAM_SIZE) { // ipctlGetAddr via Status
+                        mem_.write32(pb + 28, 0x7F000001u);
+                        mem_.write32(pb + 32, 0xFF000000u);
+                    }
+                } else if (refNum == -49) {
+                    // Video Driver .Display_Video Status calls
+                    uint32_t paramPtr = (pb + 32u <= RAM_SIZE) ? (mem_.read32(pb + 28) & 0x00FFFFFFu) : 0u;
+                    switch (csCode) {
+                        case 2: { // cscGetMode (VDPageInfo*)
+                            if (paramPtr && paramPtr + 12u <= RAM_SIZE) {
+                                mem_.write16(paramPtr + 0, videoDriverMode_);
+                                mem_.write32(paramPtr + 2, 0u);
+                                mem_.write16(paramPtr + 6, 0u);
+                                mem_.write32(paramPtr + 8, mem_.screenBase());
+                            }
+                            break;
+                        }
+                        case 3: { // cscGetEntries (VDSetEntryRecord*)
+                            if (paramPtr && paramPtr + 8u <= RAM_SIZE) {
+                                uint32_t tbl = mem_.read32(paramPtr + 0) & 0x00FFFFFFu;
+                                int16_t start = static_cast<int16_t>(mem_.read16(paramPtr + 4));
+                                int16_t count = static_cast<int16_t>(mem_.read16(paramPtr + 6));
+                                if (tbl && count >= 0) {
+                                    int n = std::min<int>(count + 1, 256);
+                                    for (int i = 0; i < n; ++i) {
+                                        uint32_t ep = tbl + static_cast<uint32_t>(i) * 8u;
+                                        if (ep + 8u > RAM_SIZE) break;
+                                        uint32_t idx = (start >= 0)
+                                            ? static_cast<uint32_t>((start + i) & 0xFF)
+                                            : static_cast<uint32_t>(mem_.read16(ep) & 0xFFu);
+                                        MacRGB16 rgb = colorQD_.index2Color(idx);
+                                        if (start >= 0) mem_.write16(ep + 0, static_cast<uint16_t>(idx));
+                                        mem_.write16(ep + 2, rgb.r);
+                                        mem_.write16(ep + 4, rgb.g);
+                                        mem_.write16(ep + 6, rgb.b);
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        case 4: { // cscGetPageCnt (VDPageInfo*)
+                            if (paramPtr && paramPtr + 8u <= RAM_SIZE) {
+                                mem_.write16(paramPtr + 6, 1u); // csPage = 1 page
+                            }
+                            break;
+                        }
+                        case 5: { // cscGetBaseAddr (VDPageInfo*)
+                            if (paramPtr && paramPtr + 12u <= RAM_SIZE) {
+                                mem_.write32(paramPtr + 8, mem_.screenBase());
+                            }
+                            break;
+                        }
+                        case 6: { // cscGetGray (VDGrayRecord*)
+                            if (paramPtr && paramPtr < RAM_SIZE) {
+                                mem_.write8(paramPtr, videoDriverGray_ ? 1u : 0u);
+                            }
+                            break;
+                        }
+                        case 8: { // cscGetGamma (VDGammaRecord*)
+                            if (paramPtr && paramPtr + 4u <= RAM_SIZE) {
+                                mem_.write32(paramPtr + 0, videoDriverGammaPtr_);
+                            }
+                            break;
+                        }
+                        default:
+                            break;
+                    }
                 }
-                mem_.write16(pb + 16, 0); // ioResult = noErr
+                mem_.write16(pb + 16, static_cast<uint16_t>(err)); // ioResult
             }
-            cpu_.d[0] = 0;
+            cpu_.d[0] = static_cast<uint32_t>(static_cast<int32_t>(err));
+            cpu_.setNZ(cpu_.d[0], 2);
             return true;
         }
         case 0xA051: // _ReadXPRam
         case 0xA052: // _WriteXPRam
-        case 0xA06E: // _SlotManager
             cpu_.d[0] = 0;
             return true;
+        case 0xA06E: // _SlotManager
+            return handleSlotManager();
         case 0xA028: { // _RecoverHandle(A0=ptr) -> A0=handle
             uint32_t ptr = cpu_.a[0] & 0x00FFFFFFu;
             uint32_t found = 0;
@@ -4367,88 +4639,8 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             mem_.write16(cpu_.a[7], static_cast<uint16_t>(colorQD_.qdError()));
             return true;
         }
-        case 0xAB1D: { // _QDExtensions (Offscreen GWorld): D0 high word = param bytes, low word = selector
-            uint16_t paramBytes = static_cast<uint16_t>((cpu_.d[0] >> 16) & 0xFFFFu);
-            uint16_t sel = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
-            switch (sel) {
-                case 0x0000: { // NewGWorld(VAR offscreenGWorld, pixelDepth, boundsRect, cTable, aGDevice, flags) -> QDErr
-                    cpu_.pop32(); cpu_.pop32();
-                    uint32_t cTabH = cpu_.pop32();
-                    uint32_t rectPtr = cpu_.pop32();
-                    int16_t depth = static_cast<int16_t>(cpu_.pop16());
-                    uint32_t gwPtrOut = cpu_.pop32();
-                    MacRect bounds = rectPtr ? mem_.readRect(rectPtr) : MacRect{0, 0, 342, 512};
-                    int w = std::max(1, bounds.width());
-                    int h = std::max(1, bounds.height());
-                    int bpp = (depth > 0) ? depth : (qd_.colorMode() ? 8 : 1);
-                    uint32_t rowBytes = static_cast<uint32_t>(((w * bpp + 31) / 32) * 4);
-                    uint32_t pixBuf = mem_.newPtr(rowBytes * static_cast<uint32_t>(h), true);
-                    uint32_t pmH = colorQD_.newPixMap();
-                    if (pmH) {
-                        uint32_t pm = mem_.derefHandle(pmH);
-                        mem_.write32(pm + 0, pixBuf);
-                        mem_.write16(pm + 4, static_cast<uint16_t>(0x8000u | (rowBytes & 0x3FFFu)));
-                        mem_.writeRect(pm + 6, bounds);
-                        mem_.write16(pm + 30, (bpp >= 16) ? 16 : 0);
-                        mem_.write16(pm + 32, static_cast<uint16_t>(bpp));
-                        mem_.write16(pm + 34, (bpp >= 16) ? 3 : 1);
-                        mem_.write16(pm + 36, static_cast<uint16_t>(bpp == 16 ? 5 : (bpp == 32 ? 8 : bpp)));
-                        if (cTabH) mem_.write32(pm + 42, cTabH);
-                    }
-                    uint32_t gw = mem_.newPtr(108, true);
-                    if (gw) {
-                        colorQD_.initCGrafPort(gw, bounds, bounds, pmH);
-                    }
-                    if (gwPtrOut) mem_.write32(gwPtrOut, gw);
-                    mem_.write16(cpu_.a[7], gw ? 0 : static_cast<uint16_t>(-108));
-                    break;
-                }
-                case 0x0001: { cpu_.pop32(); mem_.write16(cpu_.a[7], 0x0100u); break; } // LockPixels -> true
-                case 0x0002: { cpu_.pop32(); break; }                                   // UnlockPixels
-                case 0x0003: { cpu_.a[7] += paramBytes; mem_.write32(cpu_.a[7], 0); break; } // UpdateGWorld -> 0
-                case 0x0004: { uint32_t gw = cpu_.pop32(); if (gw) { colorQD_.closeCGrafPort(gw); mem_.disposePtr(gw); } break; } // DisposeGWorld
-                case 0x0005: { // GetGWorld(VAR port, VAR gdh)
-                    uint32_t gdhOut = cpu_.pop32();
-                    uint32_t portOut = cpu_.pop32();
-                    if (portOut) mem_.write32(portOut, currentPort_);
-                    if (gdhOut) mem_.write32(gdhOut, colorQD_.currentGDevice());
-                    break;
-                }
-                case 0x0006: { // SetGWorld(port, gdh)
-                    uint32_t gdh = cpu_.pop32();
-                    uint32_t port = cpu_.pop32();
-                    if (gdh) { colorQD_.setGDevice(gdh); mem_.write32(0x08A4, colorQD_.currentGDevice()); }
-                    if (port) {
-                        currentPort_ = port;
-                        if (qdGlobalsPtr_) mem_.write32(qdGlobalsPtr_, currentPort_);
-                        syncQuickDrawFromPort(currentPort_);
-                    }
-                    break;
-                }
-                case 0x000D: { cpu_.pop32(); mem_.write32(cpu_.a[7], 0x00800000u); break; } // GetPixelsState
-                case 0x000F: { // GetPixBaseAddr(pm) -> Ptr
-                    uint32_t pm = cpu_.pop32();
-                    uint32_t base = pm ? mem_.read32(mem_.derefHandle(pm)) : 0;
-                    mem_.write32(cpu_.a[7], base);
-                    break;
-                }
-                case 0x0012: { cpu_.pop32(); mem_.write32(cpu_.a[7], colorQD_.mainGDevice()); break; } // GetGWorldDevice
-                case 0x0013: { cpu_.pop32(); mem_.write16(cpu_.a[7], 0x0100u); break; }            // QDDone -> true
-                case 0x0014: { mem_.write32(cpu_.a[7], 0x00000130u); break; }                      // OffscreenVersion
-                case 0x0016: { cpu_.pop32(); mem_.write16(cpu_.a[7], 0x0000u); break; }            // PixMap32Bit -> false
-                case 0x0017: { // GetGWorldPixMap(gw) -> PixMapHandle
-                    uint32_t gw = cpu_.pop32();
-                    uint32_t pm = (gw && colorQD_.isColorPort(gw)) ? mem_.read32(gw + 2) : colorQD_.mainPixMap();
-                    mem_.write32(cpu_.a[7], pm);
-                    break;
-                }
-                default: {
-                    cpu_.a[7] += paramBytes;
-                    break;
-                }
-            }
-            return true;
-        }
+        case 0xAB1D: // _QDExtensions (Offscreen GWorld: 1/2/4/8/16/32-bit depths!)
+            return handleQDExtensions();
         // Mac OS 7.5.5 HLE Web Browser Extension Traps (0xAE00..0xAE0A — non-conflicting!)
         case 0xAE00: { // _WebNavigate(urlPStringPtr)
             webUsedInApp_ = true;
@@ -9208,6 +9400,7 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
         case 0xA9EC: return sane_.handleElems68K(cpu_, mem_); // _Pack5 (Apple SANE Elems68K!)
         case 0xA9ED: return handlePack6Intl();    // _Pack6 (International Utilities!)
         case 0xA82D: return handleEditionMgr();   // _EditionMgr (Publish & Subscribe!)
+        case 0xAA54: return handleTSMDispatch();  // _TSMDispatch (Text Services Manager!)
         case 0xAAAA: return handleMovieToolbox(); // _MovieToolbox (QuickTime!)
         case 0xABEB: return handleDisplayDispatch(); // _DisplayDispatch (Display Manager!)
         case 0xABED: return handleDragDispatch();    // _DragDispatch (Drag Manager!)
@@ -14302,6 +14495,730 @@ bool Toolbox::handleThreadDispatch() {
             return true;
         }
     }
+}
+
+bool Toolbox::handleQDExtensions() {
+    // _QDExtensions (0xAB1D): Offscreen GWorld Manager supporting 1/2/4/8/16/32-bit depths
+    uint16_t paramBytes = static_cast<uint16_t>((cpu_.d[0] >> 16) & 0xFFFFu);
+    uint16_t sel = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+
+    auto validDepth = [](int16_t d) -> bool {
+        return d == 1 || d == 2 || d == 4 || d == 8 || d == 16 || d == 32;
+    };
+    auto computeRowBytes = [](int width, int bpp) -> uint32_t {
+        uint64_t bits = static_cast<uint64_t>(std::max(1, width)) * static_cast<uint64_t>(bpp);
+        return static_cast<uint32_t>(((bits + 31u) / 32u) * 4u);
+    };
+    auto configurePixMap = [&](uint32_t pmH, uint32_t pixBuf, uint32_t rowBytes,
+                               const MacRect& bounds, int16_t bpp, uint32_t cTabH) {
+        uint32_t pm = pmH ? mem_.derefHandle(pmH) : 0;
+        if (!pm) return;
+        mem_.write32(pm + 0, pixBuf);
+        mem_.write16(pm + 4, static_cast<uint16_t>(0x8000u | (rowBytes & 0x3FFFu)));
+        mem_.writeRect(pm + 6, bounds);
+        mem_.write16(pm + 14, 4u); // pmVersion = 4 (32-bit clean baseAddr)
+        mem_.write16(pm + 16, 0u); // packType
+        mem_.write32(pm + 18, 0u); // packSize
+        mem_.write32(pm + 22, 0x00480000u); // hRes = 72 dpi
+        mem_.write32(pm + 26, 0x00480000u); // vRes = 72 dpi
+        mem_.write16(pm + 30, (bpp >= 16) ? 16u : 0u); // pixelType: 16=RGBDirect, 0=chunky
+        mem_.write16(pm + 32, static_cast<uint16_t>(bpp));
+        mem_.write16(pm + 34, (bpp >= 16) ? 3u : 1u); // cmpCount
+        mem_.write16(pm + 36, static_cast<uint16_t>(bpp == 16 ? 5 : (bpp == 32 ? 8 : bpp))); // cmpSize
+        mem_.write32(pm + 38, 0u); // planeBytes
+        if (cTabH) {
+            mem_.write32(pm + 42, cTabH);
+        } else if (bpp <= 8) {
+            uint32_t ct = colorQD_.getCTable(bpp);
+            mem_.write32(pm + 42, ct ? ct : colorQD_.mainClut());
+        } else {
+            // Direct 16/32-bit PixMap uses minimal dummy CTabHandle
+            if (mem_.read32(pm + 42) == 0) {
+                uint32_t dummyCt = mem_.newHandle(8, true);
+                mem_.write32(pm + 42, dummyCt);
+            }
+        }
+    };
+    auto createOffscreenGWorld = [&](int16_t depthReq, const MacRect& bounds,
+                                     uint32_t cTabH, uint32_t aGDevice, uint32_t flags,
+                                     uint32_t& outGw) -> int16_t {
+        int16_t bpp = depthReq;
+        if (bpp == 0) {
+            uint32_t refGd = aGDevice ? aGDevice : colorQD_.mainGDevice();
+            uint32_t gd = refGd ? mem_.derefHandle(refGd) : 0;
+            uint32_t pmH = gd ? mem_.read32(gd + 22) : 0;
+            uint32_t pm = pmH ? mem_.derefHandle(pmH) : 0;
+            int16_t gdDepth = pm ? static_cast<int16_t>(mem_.read16(pm + 32)) : 0;
+            bpp = validDepth(gdDepth) ? gdDepth : (qd_.colorMode() ? 8 : 1);
+        }
+        if (!validDepth(bpp)) return -150; // cDepthErr
+        int w = std::max(1, bounds.width());
+        int h = std::max(1, bounds.height());
+        uint32_t rowBytes = computeRowBytes(w, bpp);
+        if (rowBytes > 0x3FFCu) return -147; // cTempMemErr / rowBytes overflow
+        uint32_t bufSize = rowBytes * static_cast<uint32_t>(h);
+        uint32_t pixBuf = mem_.newPtr(bufSize, true);
+        if (!pixBuf) return -108; // memFullErr
+        uint32_t pmH = colorQD_.newPixMap();
+        if (!pmH) {
+            mem_.disposePtr(pixBuf);
+            return -108;
+        }
+        configurePixMap(pmH, pixBuf, rowBytes, bounds, bpp, cTabH);
+        uint32_t gw = mem_.newPtr(108, true);
+        if (!gw) {
+            colorQD_.disposePixMap(pmH);
+            mem_.disposePtr(pixBuf);
+            return -108;
+        }
+        colorQD_.initCGrafPort(gw, bounds, bounds, pmH);
+
+        uint32_t gdH = 0;
+        bool ownsGd = false;
+        if ((flags & 0x00000002u /*noNewDevice*/) && aGDevice) {
+            gdH = aGDevice & 0x00FFFFFFu;
+        } else {
+            gdH = mem_.newHandle(62, true);
+            if (gdH) {
+                ownsGd = true;
+                if (uint32_t gd = mem_.derefHandle(gdH)) {
+                    mem_.write16(gd + 4, (bpp >= 16) ? 2u /*directType*/ : 0u /*clutType*/);
+                    mem_.write16(gd + 10, 4u);
+                    mem_.write16(gd + 20, (bpp > 1) ? 0x0001u : 0x0000u); // gdFlags: color
+                    mem_.write32(gd + 22, pmH);
+                    mem_.writeRect(gd + 34, bounds);
+                }
+            } else {
+                gdH = colorQD_.mainGDevice();
+            }
+        }
+        HLEGWorld rec;
+        rec.gwPtr = gw & 0x00FFFFFFu;
+        rec.pmHandle = pmH & 0x00FFFFFFu;
+        rec.gdHandle = gdH & 0x00FFFFFFu;
+        rec.ownsGDevice = ownsGd;
+        rec.pixBuf = pixBuf & 0x00FFFFFFu;
+        rec.pixelDepth = bpp;
+        rec.rowBytes = rowBytes;
+        rec.bounds = bounds;
+        gworlds_[rec.gwPtr] = rec;
+        pixMapStates_[rec.pmHandle] = (flags & 0x00000001u /*pixPurge*/) ? 0x00000040u : 0x00000000u;
+        outGw = gw;
+        return 0;
+    };
+
+    switch (sel) {
+        case 0x0000u: { // NewGWorld(VAR offscreenGWorld, pixelDepth, boundsRect, cTable, aGDevice, flags) -> QDErr
+            uint32_t flags   = cpu_.pop32();
+            uint32_t aGDev   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t cTabH   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t rectPtr = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t  depth   = static_cast<int16_t>(cpu_.pop16());
+            uint32_t gwOut   = cpu_.pop32() & 0x00FFFFFFu;
+            MacRect bounds = (rectPtr && rectPtr + 8u <= RAM_SIZE) ? mem_.readRect(rectPtr) : MacRect{0, 0, 342, 512};
+            uint32_t gw = 0;
+            int16_t err = createOffscreenGWorld(depth, bounds, cTabH, aGDev, flags, gw);
+            if (gwOut && gwOut + 4u <= RAM_SIZE) mem_.write32(gwOut, gw);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
+            return true;
+        }
+        case 0x0001u: { // LockPixels(pm:4) -> Boolean(2)
+            uint32_t pmH = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t pm = pmH ? mem_.derefHandle(pmH) : 0;
+            bool ok = (pm && mem_.read32(pm) != 0);
+            if (ok) pixMapStates_[pmH] |= 0x00000080u; // pixelsLocked
+            mem_.write16(cpu_.a[7], ok ? 0x0100u : 0x0000u);
+            return true;
+        }
+        case 0x0002u: { // UnlockPixels(pm:4)
+            uint32_t pmH = cpu_.pop32() & 0x00FFFFFFu;
+            if (pmH) pixMapStates_[pmH] &= ~0x00000080u;
+            return true;
+        }
+        case 0x0003u: { // UpdateGWorld(VAR offscreenGWorld, pixelDepth, boundsRect, cTable, aGDevice, flags) -> GWorldFlags(4)
+            uint32_t flags   = cpu_.pop32();
+            uint32_t aGDev   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t cTabH   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t rectPtr = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t  depth   = static_cast<int16_t>(cpu_.pop16());
+            uint32_t gwPtrP  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t gw = (gwPtrP && gwPtrP + 4u <= RAM_SIZE) ? (mem_.read32(gwPtrP) & 0x00FFFFFFu) : 0u;
+            auto it = gworlds_.find(gw);
+            if (it == gworlds_.end()) {
+                MacRect bounds = (rectPtr && rectPtr + 8u <= RAM_SIZE) ? mem_.readRect(rectPtr) : MacRect{0, 0, 342, 512};
+                uint32_t newGw = 0;
+                int16_t err = createOffscreenGWorld(depth, bounds, cTabH, aGDev, flags, newGw);
+                if (err != 0) {
+                    mem_.write32(cpu_.a[7], 0x80000000u | static_cast<uint16_t>(err));
+                } else {
+                    if (gwPtrP && gwPtrP + 4u <= RAM_SIZE) mem_.write32(gwPtrP, newGw);
+                    mem_.write32(cpu_.a[7], (1u << 17) | (1u << 19) | (1u << 20)); // newDepth|newRowBytes|reallocPix
+                }
+                return true;
+            }
+            HLEGWorld& rec = it->second;
+            int16_t newBpp = (depth > 0) ? depth : rec.pixelDepth;
+            if (!validDepth(newBpp)) {
+                mem_.write32(cpu_.a[7], 0x80000000u | static_cast<uint16_t>(static_cast<int16_t>(-150)));
+                return true;
+            }
+            MacRect newBounds = (rectPtr && rectPtr + 8u <= RAM_SIZE) ? mem_.readRect(rectPtr) : rec.bounds;
+            int newW = std::max(1, newBounds.width());
+            int newH = std::max(1, newBounds.height());
+            uint32_t newRB = computeRowBytes(newW, newBpp);
+            if (newRB > 0x3FFCu) {
+                mem_.write32(cpu_.a[7], 0x80000000u | static_cast<uint16_t>(static_cast<int16_t>(-147)));
+                return true;
+            }
+            uint32_t resFlags = 0;
+            bool depthChanged = (newBpp != rec.pixelDepth);
+            bool rbChanged = (newRB != rec.rowBytes);
+            bool sizeChanged = (newBounds.width() != rec.bounds.width() || newBounds.height() != rec.bounds.height() ||
+                                newBounds.top != rec.bounds.top || newBounds.left != rec.bounds.left);
+            if (depthChanged) resFlags |= (1u << 17); // newDepth
+            if (rbChanged)    resFlags |= (1u << 19); // newRowBytes
+            if (cTabH != 0)   resFlags |= (1u << 16); // mapPix
+
+            if (depthChanged || rbChanged || sizeChanged) {
+                uint32_t newBuf = mem_.newPtr(newRB * static_cast<uint32_t>(newH), true);
+                if (!newBuf) {
+                    mem_.write32(cpu_.a[7], 0x80000000u | static_cast<uint16_t>(static_cast<int16_t>(-108)));
+                    return true;
+                }
+                if ((flags & (1u << 28) /*clipPix*/) && !depthChanged && rec.pixBuf) {
+                    int copyH = std::min(std::max(1, rec.bounds.height()), newH);
+                    uint32_t copyBytes = std::min(rec.rowBytes, newRB);
+                    for (int row = 0; row < copyH; ++row) {
+                        mem_.blockMove(rec.pixBuf + static_cast<uint32_t>(row) * rec.rowBytes,
+                                       newBuf + static_cast<uint32_t>(row) * newRB, copyBytes);
+                    }
+                }
+                if (rec.pixBuf) mem_.disposePtr(rec.pixBuf);
+                rec.pixBuf = newBuf & 0x00FFFFFFu;
+                rec.pixelDepth = newBpp;
+                rec.rowBytes = newRB;
+                rec.bounds = newBounds;
+                resFlags |= (1u << 20); // reallocPix
+            }
+            configurePixMap(rec.pmHandle, rec.pixBuf, rec.rowBytes, rec.bounds, rec.pixelDepth, cTabH);
+            mem_.writeRect(rec.gwPtr + 16, rec.bounds); // CGrafPort.portRect
+            if (uint32_t vis = mem_.read32(rec.gwPtr + 24)) setRegionRect(vis, rec.bounds);
+            if (uint32_t clp = mem_.read32(rec.gwPtr + 28)) setRegionRect(clp, rec.bounds);
+            if (rec.ownsGDevice && rec.gdHandle) {
+                if (uint32_t gd = mem_.derefHandle(rec.gdHandle)) {
+                    mem_.write16(gd + 4, (rec.pixelDepth >= 16) ? 2u : 0u);
+                    mem_.write16(gd + 20, (rec.pixelDepth > 1) ? 0x0001u : 0x0000u);
+                    mem_.writeRect(gd + 34, rec.bounds);
+                }
+            }
+            if ((currentPort_ & 0x00FFFFFFu) == rec.gwPtr) {
+                syncQuickDrawFromPort(currentPort_);
+            }
+            mem_.write32(cpu_.a[7], resFlags);
+            return true;
+        }
+        case 0x0004u: { // DisposeGWorld(offscreenGWorld:4)
+            uint32_t gw = cpu_.pop32() & 0x00FFFFFFu;
+            if (gw) {
+                if (auto it = gworlds_.find(gw); it != gworlds_.end()) {
+                    if (it->second.pixBuf) mem_.disposePtr(it->second.pixBuf);
+                    pixMapStates_.erase(it->second.pmHandle);
+                    if (it->second.ownsGDevice && it->second.gdHandle) {
+                        colorQD_.disposeGDevice(it->second.gdHandle);
+                    }
+                    gworlds_.erase(it);
+                }
+                if ((currentPort_ & 0x00FFFFFFu) == gw) {
+                    currentPort_ = screenPort_;
+                    if (qdGlobalsPtr_) mem_.write32(qdGlobalsPtr_, currentPort_);
+                    if (currentPort_) syncQuickDrawFromPort(currentPort_);
+                }
+                colorQD_.closeCGrafPort(gw);
+                mem_.disposePtr(gw);
+            }
+            return true;
+        }
+        case 0x0005u: { // GetGWorld(VAR port:4, VAR gdh:4)
+            uint32_t gdhOut  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t portOut = cpu_.pop32() & 0x00FFFFFFu;
+            if (portOut && portOut + 4u <= RAM_SIZE) mem_.write32(portOut, currentPort_);
+            if (gdhOut && gdhOut + 4u <= RAM_SIZE)   mem_.write32(gdhOut, colorQD_.currentGDevice());
+            return true;
+        }
+        case 0x0006u: { // SetGWorld(port:4, gdh:4)
+            uint32_t gdh  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t port = cpu_.pop32() & 0x00FFFFFFu;
+            if (!gdh && port) {
+                if (auto it = gworlds_.find(port); it != gworlds_.end() && it->second.gdHandle) {
+                    gdh = it->second.gdHandle;
+                }
+            }
+            if (gdh) {
+                colorQD_.setGDevice(gdh);
+                mem_.write32(0x08A4, colorQD_.currentGDevice());
+            }
+            if (port) {
+                currentPort_ = port;
+                if (qdGlobalsPtr_) mem_.write32(qdGlobalsPtr_, currentPort_);
+                syncQuickDrawFromPort(currentPort_);
+            }
+            return true;
+        }
+        case 0x0007u: // CTabChanged(ctab:4)
+        case 0x0008u: // PixPatChanged(ppat:4)
+        case 0x0009u: // PortChanged(port:4)
+        case 0x000Au: { // GDeviceChanged(gdh:4)
+            cpu_.pop32();
+            return true;
+        }
+        case 0x000Bu: { // AllowPurgePixels(pm:4)
+            uint32_t pmH = cpu_.pop32() & 0x00FFFFFFu;
+            if (pmH) pixMapStates_[pmH] |= 0x00000040u; // pixelsPurgeable
+            return true;
+        }
+        case 0x000Cu: { // NoPurgePixels(pm:4)
+            uint32_t pmH = cpu_.pop32() & 0x00FFFFFFu;
+            if (pmH) pixMapStates_[pmH] &= ~0x00000040u;
+            return true;
+        }
+        case 0x000Du: { // GetPixelsState(pm:4) -> GWorldFlags(4)
+            uint32_t pmH = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = pixMapStates_.find(pmH);
+            uint32_t state = (it != pixMapStates_.end()) ? it->second : 0x00000080u;
+            mem_.write32(cpu_.a[7], state);
+            return true;
+        }
+        case 0x000Eu: { // SetPixelsState(pm:4, state:4)
+            uint32_t state = cpu_.pop32();
+            uint32_t pmH   = cpu_.pop32() & 0x00FFFFFFu;
+            if (pmH) pixMapStates_[pmH] = state & (0x00000040u | 0x00000080u | 0x00000008u);
+            return true;
+        }
+        case 0x000Fu: { // GetPixBaseAddr(pm:4) -> Ptr(4)
+            uint32_t pmH = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t pm = pmH ? mem_.derefHandle(pmH) : 0;
+            uint32_t base = pm ? mem_.read32(pm) : 0;
+            mem_.write32(cpu_.a[7], base);
+            return true;
+        }
+        case 0x0012u: { // GetGWorldDevice(offscreenGWorld:4) -> GDHandle(4)
+            uint32_t gw = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = gworlds_.find(gw);
+            uint32_t gdH = (it != gworlds_.end() && it->second.gdHandle) ? it->second.gdHandle : colorQD_.mainGDevice();
+            mem_.write32(cpu_.a[7], gdH);
+            return true;
+        }
+        case 0x0013u: { // QDDone(port:4) -> Boolean(2)
+            cpu_.pop32();
+            mem_.write16(cpu_.a[7], 0x0100u);
+            return true;
+        }
+        case 0x0014u: { // OffscreenVersion() -> long(4)
+            mem_.write32(cpu_.a[7], 0x00000130u);
+            return true;
+        }
+        case 0x0016u: { // PixMap32Bit(pmHandle:4) -> Boolean(2)
+            uint32_t pmH = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t pm = pmH ? mem_.derefHandle(pmH) : 0;
+            bool is32 = pm && (mem_.read16(pm + 14) == 4u || mem_.read16(pm + 32) == 32u);
+            mem_.write16(cpu_.a[7], is32 ? 0x0100u : 0x0000u);
+            return true;
+        }
+        case 0x0017u: { // GetGWorldPixMap(offscreenGWorld:4) -> PixMapHandle(4)
+            uint32_t gw = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t pmH = 0;
+            if (auto it = gworlds_.find(gw); it != gworlds_.end()) {
+                pmH = it->second.pmHandle;
+            } else if (gw && colorQD_.isColorPort(gw)) {
+                pmH = mem_.read32(gw + 2);
+            } else {
+                pmH = colorQD_.mainPixMap();
+            }
+            mem_.write32(cpu_.a[7], pmH);
+            return true;
+        }
+        case 0x0018u: { // GetPixRowBytes(pm:4) -> long(4)
+            uint32_t pmH = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t pm = pmH ? mem_.derefHandle(pmH) : 0;
+            uint32_t rb = pm ? static_cast<uint32_t>(mem_.read16(pm + 4) & 0x3FFFu) : 0u;
+            mem_.write32(cpu_.a[7], rb);
+            return true;
+        }
+        default: {
+            cpu_.a[7] += paramBytes;
+            return true;
+        }
+    }
+}
+
+bool Toolbox::handleTSMDispatch() {
+    // Mac OS 7.5.5 Text Services Manager (_TSMDispatch / 0xAA54)
+    // Selector in D0.W (from Universal Interfaces TextServices.h)
+    uint16_t sel = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+    constexpr int16_t tsmInvalidDocIDErr = -2505;
+
+    switch (sel) {
+        case 0x0000u: { // NewTSMDocument(numOfInterface:2, supportedTypes:4, VAR idocID:4, refcon:4) -> OSErr(2)
+            uint32_t refCon  = cpu_.pop32();
+            uint32_t docOut  = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32(); // supportedInterfaceTypes
+            cpu_.pop16(); // numOfInterface
+            if (!docOut || docOut + 4u > RAM_SIZE) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-50))); // paramErr
+                return true;
+            }
+            TSMDocumentRecord rec;
+            rec.id = nextTsmDocId_++;
+            rec.active = false;
+            rec.useInputWindow = false;
+            rec.refCon = refCon;
+            uint32_t id = rec.id;
+            tsmDocs_[id] = rec;
+            mem_.write32(docOut, id);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0001u: { // DeleteTSMDocument(idocID:4) -> OSErr(2)
+            uint32_t id = cpu_.pop32();
+            auto it = tsmDocs_.find(id);
+            if (it == tsmDocs_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(tsmInvalidDocIDErr));
+                return true;
+            }
+            if (activeTsmDocId_ == id) activeTsmDocId_ = 0;
+            tsmDocs_.erase(it);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0002u: { // ActivateTSMDocument(idocID:4) -> OSErr(2)
+            uint32_t id = cpu_.pop32();
+            auto it = tsmDocs_.find(id);
+            if (it == tsmDocs_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(tsmInvalidDocIDErr));
+                return true;
+            }
+            if (activeTsmDocId_ && activeTsmDocId_ != id) {
+                if (auto prev = tsmDocs_.find(activeTsmDocId_); prev != tsmDocs_.end()) prev->second.active = false;
+            }
+            it->second.active = true;
+            activeTsmDocId_ = id;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0003u: { // DeactivateTSMDocument(idocID:4) -> OSErr(2)
+            uint32_t id = cpu_.pop32();
+            auto it = tsmDocs_.find(id);
+            if (it == tsmDocs_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(tsmInvalidDocIDErr));
+                return true;
+            }
+            it->second.active = false;
+            if (activeTsmDocId_ == id) activeTsmDocId_ = 0;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0004u: { // TSMEvent(event:4) -> Boolean(2)
+            cpu_.pop32();
+            mem_.write16(cpu_.a[7], 0x0000u); // false: not consumed by an IME
+            return true;
+        }
+        case 0x0005u: { // TSMMenuSelect(menuResult:4) -> Boolean(2)
+            cpu_.pop32();
+            mem_.write16(cpu_.a[7], 0x0000u);
+            return true;
+        }
+        case 0x0006u: { // SetTSMCursor(mousePos:4) -> Boolean(2)
+            cpu_.pop32();
+            mem_.write16(cpu_.a[7], 0x0000u);
+            return true;
+        }
+        case 0x0007u: { // FixTSMDocument(idocID:4) -> OSErr(2)
+            uint32_t id = cpu_.pop32();
+            int16_t err = (tsmDocs_.find(id) != tsmDocs_.end()) ? 0 : tsmInvalidDocIDErr;
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
+            return true;
+        }
+        case 0x0008u: { // GetServiceList(num:2, types:4, VAR list:4, VAR seed:4) -> OSErr(2)
+            uint32_t seedOut = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t listOut = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32(); // types
+            cpu_.pop16(); // num
+            if (listOut && listOut + 4u <= RAM_SIZE) {
+                uint32_t h = mem_.newHandle(2, true);
+                mem_.write32(listOut, h);
+            }
+            if (seedOut && seedOut + 4u <= RAM_SIZE) mem_.write32(seedOut, 1u);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0009u: { // OpenTextService(idocID:4, comp:4, VAR inst:4) -> OSErr(2)
+            uint32_t instOut = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32();
+            cpu_.pop32();
+            if (instOut && instOut + 4u <= RAM_SIZE) mem_.write32(instOut, 0);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-2508))); // tsmCantOpenComponentErr
+            return true;
+        }
+        case 0x000Au: { // CloseTextService(idocID:4, inst:4) -> OSErr(2)
+            cpu_.pop32(); cpu_.pop32();
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x000Eu: { // SetTextServiceLanguage(slPtr:4) -> OSErr(2)
+            uint32_t p = cpu_.pop32() & 0x00FFFFFFu;
+            if (p && p + 4u <= RAM_SIZE) {
+                tsmScript_ = static_cast<int16_t>(mem_.read16(p + 0));
+                tsmLang_   = static_cast<int16_t>(mem_.read16(p + 2));
+            }
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x000Fu: { // GetTextServiceLanguage(slPtr:4) -> OSErr(2)
+            uint32_t p = cpu_.pop32() & 0x00FFFFFFu;
+            if (p && p + 4u <= RAM_SIZE) {
+                mem_.write16(p + 0, static_cast<uint16_t>(tsmScript_));
+                mem_.write16(p + 2, static_cast<uint16_t>(tsmLang_));
+            }
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0010u: { // UseInputWindow(idocID:4, useWindow:2) -> OSErr(2)
+            bool useWin = (cpu_.pop16() != 0);
+            uint32_t id = cpu_.pop32();
+            if (id != 0) {
+                auto it = tsmDocs_.find(id);
+                if (it == tsmDocs_.end()) {
+                    mem_.write16(cpu_.a[7], static_cast<uint16_t>(tsmInvalidDocIDErr));
+                    return true;
+                }
+                it->second.useInputWindow = useWin;
+            }
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0014u: { // InitTSMAwareApplication() -> OSErr(2)
+            tsmAwareApp_ = true;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0015u: { // CloseTSMAwareApplication() -> OSErr(2)
+            tsmAwareApp_ = false;
+            tsmDocs_.clear();
+            activeTsmDocId_ = 0;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        default: {
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+    }
+}
+
+bool Toolbox::handleSlotManager() {
+    // Mac OS 7.5.5 Slot Manager (_SlotManager / 0xA06E, A0 = SpBlockPtr, D0.W = selector)
+    // Exposes ClassicMac's built-in display card in Slot 0x09, sRsrcID 0x80 (catDisplay=3, typeVideo=1, refNum=-49).
+    uint32_t sp = cpu_.a[0] & 0x00FFFFFFu;
+    uint16_t sel = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+    constexpr int16_t smEmptySlot    = -300;
+    constexpr int16_t smNoMoresRsrcs = -344;
+    constexpr uint8_t kVideoSlot     = 0x09u;
+    constexpr uint8_t kVideoRsrcID   = 0x80u;
+    constexpr uint16_t kCatDisplay   = 0x0003u;
+    constexpr uint16_t kTypeVideo    = 0x0001u;
+    constexpr uint16_t kDrSwApple    = 0x0001u;
+    constexpr uint16_t kDrHwTFB      = 0x0001u;
+
+    if (!slotVideoRsrcPtr_) {
+        slotVideoRsrcPtr_ = mem_.newPtr(64, true);
+        if (slotVideoRsrcPtr_) {
+            // Minimal VPBlock-compatible data at slotVideoRsrcPtr_
+            mem_.write32(slotVideoRsrcPtr_ + 0, 0); // vpBaseOffset
+            mem_.write16(slotVideoRsrcPtr_ + 4, static_cast<uint16_t>(mem_.screenWidth()));
+            mem_.writeRect(slotVideoRsrcPtr_ + 6, {0, 0, static_cast<int16_t>(mem_.screenHeight()),
+                                                   static_cast<int16_t>(mem_.screenWidth())});
+            mem_.write16(slotVideoRsrcPtr_ + 22, 0); // vpPixelType
+            mem_.write16(slotVideoRsrcPtr_ + 24, qd_.colorMode() ? 8u : 1u);
+        }
+    }
+
+    auto fillVideoSRsrc = [&](uint32_t blk) {
+        mem_.write32(blk + 4, slotVideoRsrcPtr_);                // spsPointer
+        mem_.write16(blk + 36, 0);                               // spIOReserved
+        mem_.write16(blk + 38, static_cast<uint16_t>(static_cast<int16_t>(-49))); // spRefNum (.Display_Video)
+        mem_.write16(blk + 40, kCatDisplay);                     // spCategory
+        mem_.write16(blk + 42, kTypeVideo);                      // spCType
+        mem_.write16(blk + 44, kDrSwApple);                      // spDrvrSW
+        mem_.write16(blk + 46, kDrHwTFB);                        // spDrvrHW
+        mem_.write8(blk + 49, kVideoSlot);                       // spSlot
+        mem_.write8(blk + 50, kVideoRsrcID);                     // spID
+        mem_.write8(blk + 51, 0);                                // spExtDev
+        mem_.write8(blk + 52, 0);                                // spHwDev
+        mem_.write8(blk + 53, 0x0Fu);                            // spByteLanes
+        mem_.write8(blk + 54, 0);                                // spFlags
+    };
+
+    auto typeMatches = [&](uint32_t blk) -> bool {
+        uint8_t mask = mem_.read8(blk + 48); // spTBMask: bit 3=ignore cat, 2=ignore cType, 1=ignore drvrSW, 0=ignore drvrHW
+        if ((mask & 0x08u) == 0 && mem_.read16(blk + 40) != kCatDisplay) return false;
+        if ((mask & 0x04u) == 0 && mem_.read16(blk + 42) != kTypeVideo)  return false;
+        if ((mask & 0x02u) == 0 && mem_.read16(blk + 44) != kDrSwApple)  return false;
+        if ((mask & 0x01u) == 0 && mem_.read16(blk + 46) != kDrHwTFB)    return false;
+        return true;
+    };
+
+    int16_t err = 0;
+    if (!sp || sp + 56u > RAM_SIZE) {
+        err = -50; // paramErr
+    } else {
+        switch (sel) {
+            case 0x0005u: { // SGetBlock
+                uint32_t sz = mem_.read32(sp + 8);
+                if (sz == 0 || sz > 65536u) sz = 44u; // default VPBlock size
+                uint32_t blk = mem_.newPtr(sz, true);
+                if (blk && sz >= 32u) {
+                    mem_.write32(blk + 0, 0);
+                    mem_.write16(blk + 4, static_cast<uint16_t>(mem_.screenWidth()));
+                    mem_.writeRect(blk + 6, {0, 0, static_cast<int16_t>(mem_.screenHeight()),
+                                             static_cast<int16_t>(mem_.screenWidth())});
+                }
+                mem_.write32(sp + 0, blk); // spResult
+                mem_.write32(sp + 8, blk ? sz : 0u);
+                err = blk ? 0 : -108;
+                break;
+            }
+            case 0x0006u: { // SFindStruct
+                mem_.write32(sp + 4, slotVideoRsrcPtr_); // spsPointer
+                err = 0;
+                break;
+            }
+            case 0x0008u: { // SVersion
+                mem_.write32(sp + 0, 0x00000002u); // Slot Manager v2 (32-bit clean Mac OS 7.5.5)
+                mem_.write32(sp + 4, 0u);
+                err = 0;
+                break;
+            }
+            case 0x000Bu: { // SGetSRsrc
+                uint32_t pdata = mem_.read32(sp + 24);
+                bool wantNext = (pdata & 0x00000001u) != 0; // fNext
+                bool oneSlot  = (pdata & 0x00000004u) != 0; // fOneSlot
+                uint8_t curSlot = mem_.read8(sp + 49);
+                uint8_t curID   = mem_.read8(sp + 50);
+                bool hit = false;
+                if (wantNext) {
+                    if (oneSlot) hit = (curSlot == kVideoSlot && curID < kVideoRsrcID);
+                    else hit = (curSlot < kVideoSlot) || (curSlot == kVideoSlot && curID < kVideoRsrcID);
+                } else {
+                    hit = (curSlot == kVideoSlot && curID == kVideoRsrcID);
+                }
+                if (hit) { fillVideoSRsrc(sp); err = 0; }
+                else     { err = smNoMoresRsrcs; }
+                break;
+            }
+            case 0x000Cu: { // SGetTypeSRsrc
+                uint32_t pdata = mem_.read32(sp + 24);
+                bool wantNext = (pdata & 0x00000001u) != 0;
+                uint8_t curSlot = mem_.read8(sp + 49);
+                uint8_t curID   = mem_.read8(sp + 50);
+                bool posOk = wantNext
+                    ? ((curSlot < kVideoSlot) || (curSlot == kVideoSlot && curID < kVideoRsrcID))
+                    : (curSlot == kVideoSlot && curID == kVideoRsrcID);
+                if (posOk && typeMatches(sp)) { fillVideoSRsrc(sp); err = 0; }
+                else                          { err = smNoMoresRsrcs; }
+                break;
+            }
+            case 0x0010u: { // SReadInfo(spBlk: spResult -> caller's SInfoRecPtr)
+                uint8_t slot = mem_.read8(sp + 49);
+                uint32_t dst = mem_.read32(sp + 0) & 0x00FFFFFFu;
+                if (slot != kVideoSlot && slot != 0u) {
+                    err = smEmptySlot;
+                } else {
+                    if (dst && dst + 24u <= RAM_SIZE) {
+                        mem_.zeroBytes(dst, 24);
+                        mem_.write32(dst + 0, slotVideoRsrcPtr_); // siDirPtr
+                        mem_.write16(dst + 4, 0);                 // siInitStatusA
+                        mem_.write16(dst + 6, 0);                 // siInitStatusV
+                        mem_.write8(dst + 8, 1);                  // siState = initialized
+                        mem_.write8(dst + 9, 0x0Fu);              // siCPUByteLanes
+                        mem_.write32(dst + 16, slotVideoRsrcPtr_); // siROMAddr
+                        mem_.write8(dst + 20, kVideoSlot);        // siSlot
+                    }
+                    err = 0;
+                }
+                break;
+            }
+            case 0x0011u: { // SReadPRAMRec(spBlk: spResult -> caller's SPRAMRecord 8B)
+                uint8_t slot = mem_.read8(sp + 49);
+                uint32_t dst = mem_.read32(sp + 0) & 0x00FFFFFFu;
+                if (slot != kVideoSlot && slot != 0u) {
+                    err = smEmptySlot;
+                } else {
+                    if (dst && dst + 8u <= RAM_SIZE) {
+                        mem_.zeroBytes(dst, 8);
+                        mem_.write16(dst + 0, 0x0001u); // boardID
+                    }
+                    err = 0;
+                }
+                break;
+            }
+            case 0x0014u: { // SNextSRsrc
+                uint8_t curSlot = mem_.read8(sp + 49);
+                uint8_t curID   = mem_.read8(sp + 50);
+                if (curSlot < kVideoSlot || (curSlot == kVideoSlot && curID < kVideoRsrcID)) {
+                    fillVideoSRsrc(sp);
+                    err = 0;
+                } else {
+                    err = smNoMoresRsrcs;
+                }
+                break;
+            }
+            case 0x0015u: { // SNextTypeSRsrc
+                uint8_t curSlot = mem_.read8(sp + 49);
+                uint8_t curID   = mem_.read8(sp + 50);
+                if ((curSlot < kVideoSlot || (curSlot == kVideoSlot && curID < kVideoRsrcID)) && typeMatches(sp)) {
+                    fillVideoSRsrc(sp);
+                    err = 0;
+                } else {
+                    err = smNoMoresRsrcs;
+                }
+                break;
+            }
+            case 0x0016u: { // SRsrcInfo
+                uint8_t slot = mem_.read8(sp + 49);
+                uint8_t id   = mem_.read8(sp + 50);
+                if (slot == kVideoSlot && (id == kVideoRsrcID || id == 0)) {
+                    fillVideoSRsrc(sp);
+                    err = 0;
+                } else {
+                    err = smNoMoresRsrcs;
+                }
+                break;
+            }
+            case 0x0019u: { // SReadDrvrName(spBlk: spResult -> caller's Str255 buffer)
+                uint8_t slot = mem_.read8(sp + 49);
+                uint32_t dst = mem_.read32(sp + 0) & 0x00FFFFFFu;
+                if (slot != kVideoSlot && slot != 0u) {
+                    err = smNoMoresRsrcs;
+                } else {
+                    if (dst && dst + 16u <= RAM_SIZE) mem_.writePString(dst, ".Display_Video");
+                    err = 0;
+                }
+                break;
+            }
+            case 0x001Bu:   // SFindDevBase
+            case 0x001Cu: { // SFindBigDevBase
+                mem_.write32(sp + 0, mem_.screenBase());
+                err = 0;
+                break;
+            }
+            default:
+                err = 0;
+                break;
+        }
+    }
+    cpu_.d[0] = static_cast<uint32_t>(static_cast<int32_t>(err));
+    cpu_.setNZ(cpu_.d[0], 2);
+    return true;
 }
 
 bool Toolbox::handleScriptUtil() {

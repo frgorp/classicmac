@@ -416,6 +416,8 @@ void M68kCPU::reset() {
     lastZeroInsn_ = ~0ull;
     tracePos = 0;
     for (auto& e : traceBuf) e = TraceEntry{};
+    profileSamples_.clear();
+    profileTotalSamples_ = 0;
     lastError.clear();
 }
 
@@ -1468,6 +1470,10 @@ int M68kCPU::step() {
     if (halted) return 0;
     hitBreakpoint = false;
     hitWatchpoint = false;
+    if (CM_UNLIKELY(profilerEnabled_)) {
+        ++profileSamples_[pc & 0x00FFFFFFu];
+        ++profileTotalSamples_;
+    }
     int ran = runHot(1);
     if (ran > 0 && CM_UNLIKELY(!watchpoints_.empty())) {
         checkWatchpoints();
@@ -1481,18 +1487,25 @@ int M68kCPU::runWithDebugTraps(int maxInstructions) {
     hitBreakpoint = false;
     hitWatchpoint = false;
     const uint32_t startPc = pc & 0x00FFFFFFu;
+    const bool hasBps = !breakpoints_.empty();
+    const bool hasWps = !watchpoints_.empty();
+    const bool doProf = profilerEnabled_;
     int totalRan = 0;
     for (int i = 0; i < maxInstructions && !halted && !yieldRequested; ++i) {
         uint32_t curPc = pc & 0x00FFFFFFu;
-        if ((i > 0 || curPc != startPc) && !breakpoints_.empty() && breakpoints_.count(curPc) != 0u) {
+        if (hasBps && (i > 0 || curPc != startPc) && breakpoints_.count(curPc) != 0u) {
             hitBreakpoint = true;
             lastBreakpointPc = curPc;
             break;
         }
+        if (doProf) {
+            ++profileSamples_[curPc];
+            ++profileTotalSamples_;
+        }
         int ran = runHot(1);
         totalRan += ran;
         if (ran == 0) break;
-        if (!watchpoints_.empty() && checkWatchpoints()) {
+        if (hasWps && checkWatchpoints()) {
             break;
         }
     }
@@ -1501,10 +1514,22 @@ int M68kCPU::runWithDebugTraps(int maxInstructions) {
 
 int M68kCPU::run(int maxInstructions) {
     if (halted || maxInstructions <= 0) return 0;
-    if (CM_UNLIKELY(!breakpoints_.empty() || !watchpoints_.empty())) {
+    if (CM_UNLIKELY(!breakpoints_.empty() || !watchpoints_.empty() || profilerEnabled_)) {
         return runWithDebugTraps(maxInstructions);
     }
     return runHot(maxInstructions);
+}
+
+std::vector<std::pair<uint32_t, uint64_t>> M68kCPU::topHotspots(size_t maxCount) const {
+    std::vector<std::pair<uint32_t, uint64_t>> out;
+    out.reserve(profileSamples_.size());
+    for (const auto& kv : profileSamples_) out.push_back(kv);
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+        if (a.second != b.second) return a.second > b.second;
+        return a.first < b.first;
+    });
+    if (out.size() > maxCount) out.resize(maxCount);
+    return out;
 }
 
 int M68kCPU::runHot(int maxInstructions) {

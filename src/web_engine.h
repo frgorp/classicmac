@@ -129,6 +129,13 @@ public:
     const std::string& pageHtml() const { return currentHtml_; }
     static void clearWebStorage();
 
+    // Reader Mode: clean typography-focused article/main extraction for Classic Macs & desktop!
+    static std::string extractReaderModeHtml(const std::string& url,
+                                             const std::string& html,
+                                             const std::string& title = {});
+    bool toggleReaderMode();
+    bool isReaderMode() const { return readerMode_; }
+
     // Pluggable UI Widget Framework Adapter
     void setWidgetFramework(std::unique_ptr<IWidgetFramework> fw);
     void setWidgetBackend(MacWebWidgetBackend kind);
@@ -168,6 +175,9 @@ private:
     std::string hoveredUrl_;
     bool overSelectableText_ = false;
     std::string currentHtml_;
+    bool readerMode_ = false;
+    std::string preReaderHtml_;
+    std::string preReaderTitle_;
     std::vector<std::string> history_;
     int historyIdx_ = -1;
 

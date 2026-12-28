@@ -44,6 +44,32 @@ inline MacRGB16 unpackRGB555_16(uint16_t v) {
     return toRGB16({r, g, b});
 }
 
+// Symmetric zero-mean 4x4 Bayer ordered dithering calibrated to the 6x6x6 Macintosh 256-color CLUT cube:
+// Exact destination CLUT colors (within +/-4 per channel) stay 100% noise-free (authentic QuickDraw ditherCopy!),
+// while intermediate true-color gradient tones dither smoothly across neighboring CLUT entries.
+inline uint8_t ditheredLookup444(const uint8_t inv444[4096], const MacRGB16* dstClut, int dstClutCount,
+                                 MacRGB16 sc, int gx, int gy) {
+    uint8_t exactIdx = inv444[((sc.r >> 12) << 8) | ((sc.g >> 12) << 4) | (sc.b >> 12)];
+    if (dstClut && static_cast<int>(exactIdx) < dstClutCount) {
+        int r0 = sc.r >> 8, g0 = sc.g >> 8, b0 = sc.b >> 8;
+        int cr = dstClut[exactIdx].r >> 8, cg = dstClut[exactIdx].g >> 8, cb = dstClut[exactIdx].b >> 8;
+        if (std::abs(r0 - cr) <= 4 && std::abs(g0 - cg) <= 4 && std::abs(b0 - cb) <= 4) {
+            return exactIdx;
+        }
+    }
+    static constexpr int8_t kBayer4x4[4][4] = {
+        { -22,   1, -16,   7 },
+        {  13, -10,  19,  -4 },
+        { -13,  10, -19,   4 },
+        {  22,  -1,  16,  -7 }
+    };
+    int d = kBayer4x4[gy & 3][gx & 3];
+    int r = std::clamp(static_cast<int>(sc.r >> 8) + d, 0, 255);
+    int g = std::clamp(static_cast<int>(sc.g >> 8) + d, 0, 255);
+    int b = std::clamp(static_cast<int>(sc.b >> 8) + d, 0, 255);
+    return inv444[((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)];
+}
+
 inline uint32_t fourCCLocal(const char s[4]) {
     return (static_cast<uint32_t>(static_cast<uint8_t>(s[0])) << 24) |
            (static_cast<uint32_t>(static_cast<uint8_t>(s[1])) << 16) |
@@ -2073,7 +2099,8 @@ void ColorQD::blitCore(uint32_t currentPort,
         }
     }
 
-    // Strip ditherCopy (0x40) flag and decide upfront whether destination CLUT / inverse table is needed
+    // Extract ditherCopy (0x40) flag and base transfer mode
+    const bool useDither = (mode & 0x40) != 0;
     int baseMode = mode & ~0x40;
     bool deepMaskBlend = (hasMaskBits && maskPixelSize > 1);
     bool isColorCurPort = (currentPort && isColorPort(currentPort));
@@ -2567,6 +2594,96 @@ void ColorQD::blitCore(uint32_t currentPort,
         return;
     }
 
+    // =====================================================================
+    // FAST PATH: Direct 16->16 / 32->32 unscaled srcCopy memmove!
+    // =====================================================================
+    if ((srcPixelSize == 16 || srcPixelSize == 32) && dst.pixelSize == srcPixelSize &&
+        unscaled && !hasMaskBits && srcHost && dstHost && !useRgnMask && baseMode == srcCopy) {
+        int bpp = srcPixelSize >> 3;
+        int srcBaseX = srcRect.left + dx0 - srcBounds.left;
+        int srcBaseY = srcRect.top  + dy0 - srcBounds.top;
+        int dstBaseX = dstOffX + dx0;
+        int dstBaseY = dstOffY + dy0;
+        int srcMaxW  = srcRowBytes / bpp;
+        int dstMaxW  = dst.rowBytes / bpp;
+        if (srcBaseX < 0) { int d = -srcBaseX; srcBaseX = 0; dstBaseX += d; cw -= d; }
+        if (srcBaseY < 0) { int d = -srcBaseY; srcBaseY = 0; dstBaseY += d; ch -= d; }
+        if (dstBaseX < 0) { int d = -dstBaseX; dstBaseX = 0; srcBaseX += d; cw -= d; }
+        if (dstBaseY < 0) { int d = -dstBaseY; dstBaseY = 0; srcBaseY += d; ch -= d; }
+        if (srcBaseX + cw > srcMaxW) cw = srcMaxW - srcBaseX;
+        if (dstBaseX + cw > dstMaxW) cw = dstMaxW - dstBaseX;
+        if (srcBaseY + ch > srcSurfH) ch = srcSurfH - srcBaseY;
+        if (dstBaseY + ch > dstSurfH) ch = dstSurfH - dstBaseY;
+        if (cw <= 0 || ch <= 0) return;
+
+        bool reverseY = sameBuffer && (dstBaseY > srcBaseY);
+        size_t copyBytes = static_cast<size_t>(cw) * static_cast<size_t>(bpp);
+        for (int i = 0; i < ch; ++i) {
+            int ry = reverseY ? (ch - 1 - i) : i;
+            std::memmove(dstHost + (dstBaseY + ry) * dst.rowBytes + dstBaseX * bpp,
+                         srcHost + (srcBaseY + ry) * srcRowBytes + srcBaseX * bpp,
+                         copyBytes);
+        }
+        if (dst.baseAddr >= COLOR_VRAM_BASE && dst.baseAddr < COLOR_VRAM_BASE + mem_.vramMappedSize()) {
+            mem_.markVramDirty();
+        }
+        return;
+    }
+
+    // =====================================================================
+    // FAST PATH: Direct 32->8 & 16->8 unscaled srcCopy / ditherCopy / transparent!
+    // =====================================================================
+    if ((srcPixelSize == 32 || srcPixelSize == 16) && dst.pixelSize == 8 &&
+        unscaled && !hasMaskBits && srcHost && dstHost && !useRgnMask && !sameBuffer &&
+        (baseMode == srcCopy || baseMode == transparent)) {
+        int bpp = srcPixelSize >> 3;
+        int srcBaseX = srcRect.left + dx0 - srcBounds.left;
+        int srcBaseY = srcRect.top  + dy0 - srcBounds.top;
+        int dstBaseX = dstOffX + dx0;
+        int dstBaseY = dstOffY + dy0;
+        int srcMaxW  = srcRowBytes / bpp;
+        if (srcBaseX < 0) { int d = -srcBaseX; srcBaseX = 0; dstBaseX += d; cw -= d; }
+        if (srcBaseY < 0) { int d = -srcBaseY; srcBaseY = 0; dstBaseY += d; ch -= d; }
+        if (srcBaseX + cw > srcMaxW) cw = srcMaxW - srcBaseX;
+        if (srcBaseY + ch > srcSurfH) ch = srcSurfH - srcBaseY;
+        if (cw <= 0 || ch <= 0) return;
+
+        uint8_t bkR = static_cast<uint8_t>(portBk16.r >> 8);
+        uint8_t bkG = static_cast<uint8_t>(portBk16.g >> 8);
+        uint8_t bkB = static_cast<uint8_t>(portBk16.b >> 8);
+        for (int ry = 0; ry < ch; ++ry) {
+            const uint8_t* sRow = srcHost + (srcBaseY + ry) * srcRowBytes + srcBaseX * bpp;
+            uint8_t* dRow = dstHost + (dstBaseY + ry) * dst.rowBytes + dstBaseX;
+            int gy = dstBaseY + ry;
+            if (srcPixelSize == 32) {
+                for (int rx = 0; rx < cw; ++rx) {
+                    uint8_t r = sRow[rx * 4 + 1];
+                    uint8_t g = sRow[rx * 4 + 2];
+                    uint8_t b = sRow[rx * 4 + 3];
+                    if (baseMode == transparent && r == bkR && g == bkG && b == bkB) continue;
+                    if (useDither) {
+                        dRow[rx] = ditheredLookup444(dstInv444, dstClut, dstClutCount, toRGB16({r, g, b}), dstBaseX + rx, gy);
+                    } else {
+                        dRow[rx] = dstInv444[((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)];
+                    }
+                }
+            } else {
+                for (int rx = 0; rx < cw; ++rx) {
+                    uint16_t v = rd16be(sRow + rx * 2);
+                    MacRGB16 sc = unpackRGB555_16(v);
+                    if (baseMode == transparent &&
+                        (sc.r >> 8) == bkR && (sc.g >> 8) == bkG && (sc.b >> 8) == bkB) continue;
+                    dRow[rx] = useDither ? ditheredLookup444(dstInv444, dstClut, dstClutCount, sc, dstBaseX + rx, gy)
+                                         : lookupInvTable444(dstInv444, sc);
+                }
+            }
+        }
+        if (dst.baseAddr >= COLOR_VRAM_BASE && dst.baseAddr < COLOR_VRAM_BASE + mem_.vramMappedSize()) {
+            mem_.markVramDirty();
+        }
+        return;
+    }
+
 general_path:
     // Handle overlapping self-blit safely for general path
     const uint8_t* effSrcHost = srcHost;
@@ -2750,7 +2867,7 @@ general_path:
                 continue;
             }
 
-            // General RGB conversion path (16/32-bit direct RGB <-> 1/2/4/8/16/32-bit)
+            // General RGB conversion path (16/32-bit direct RGB <-> 1/2/4/8/16/32-bit, all transfer modes!)
             MacRGB16 sc{};
             if (srcPixelSize == 16) {
                 sc = unpackRGB555_16(static_cast<uint16_t>(spix));
@@ -2773,21 +2890,73 @@ general_path:
                 continue;
             }
 
+            auto readDstRGB16 = [&]() -> MacRGB16 {
+                uint32_t dpix = readPixelFromRow(mem_, dRowHost, dRowAddr, gx, dst.pixelSize);
+                if (dst.pixelSize == 16) return unpackRGB555_16(static_cast<uint16_t>(dpix));
+                if (dst.pixelSize == 32) {
+                    return toRGB16({static_cast<uint8_t>((dpix >> 16) & 0xFF),
+                                    static_cast<uint8_t>((dpix >> 8) & 0xFF),
+                                    static_cast<uint8_t>(dpix & 0xFF)});
+                }
+                if (dst.pixelSize == 1) return dpix ? MacRGB16{0, 0, 0} : MacRGB16{0xFFFF, 0xFFFF, 0xFFFF};
+                if (static_cast<int>(dpix) < dstClutCount) return dstClut[dpix];
+                return MacRGB16{0, 0, 0};
+            };
+
+            // Apply Classic Mac transfer modes on direct/multi-depth RGB pixels (when dst != 1-bit)
+            if (dst.pixelSize > 1) {
+                int effMode = baseMode;
+                if (effMode >= notSrcCopy && effMode <= notSrcBic) {
+                    invertColor(sc);
+                    effMode -= 4;
+                }
+                if (effMode == srcOr) {
+                    if ((srcPixelSize == 1 && spix == 0 && baseMode == srcOr) ||
+                        (srcPixelSize == 1 && spix != 0 && baseMode == notSrcOr) ||
+                        (srcPixelSize > 1 && (sc.r >> 8) == 255 && (sc.g >> 8) == 255 && (sc.b >> 8) == 255)) {
+                        continue;
+                    }
+                } else if (effMode == srcBic) {
+                    bool isBg = (srcPixelSize == 1)
+                                    ? ((baseMode == srcBic) ? (spix == 0) : (spix != 0))
+                                    : ((sc.r >> 8) == 255 && (sc.g >> 8) == 255 && (sc.b >> 8) == 255);
+                    if (isBg) continue;
+                    sc = portBk16;
+                } else if (effMode == srcXor) {
+                    MacRGB16 dc = readDstRGB16();
+                    if (srcPixelSize == 1) {
+                        bool bit = (baseMode == srcXor) ? (spix != 0) : (spix == 0);
+                        if (!bit) continue;
+                        sc = {static_cast<uint16_t>(~dc.r), static_cast<uint16_t>(~dc.g), static_cast<uint16_t>(~dc.b)};
+                    } else {
+                        sc = {static_cast<uint16_t>(sc.r ^ dc.r),
+                              static_cast<uint16_t>(sc.g ^ dc.g),
+                              static_cast<uint16_t>(sc.b ^ dc.b)};
+                    }
+                } else if (effMode == blend || effMode == addPin || effMode == addOver ||
+                           effMode == subPin || effMode == subOver || effMode == adMax || effMode == adMin) {
+                    MacRGB16 dc = readDstRGB16();
+                    auto arith = [&](uint16_t s, uint16_t d, uint16_t op) -> uint16_t {
+                        switch (effMode) {
+                            case blend:   return static_cast<uint16_t>((static_cast<uint32_t>(s) * op + static_cast<uint32_t>(d) * (0xFFFFu - op)) / 0xFFFFu);
+                            case addPin:  return static_cast<uint16_t>(std::min<uint32_t>(op, static_cast<uint32_t>(s) + d));
+                            case addOver: return static_cast<uint16_t>((static_cast<uint32_t>(s) + d) & 0xFFFFu);
+                            case subPin:  return static_cast<uint16_t>(d > s ? std::max<uint32_t>(op, d - s) : op);
+                            case subOver: return static_cast<uint16_t>((static_cast<uint32_t>(d) - s) & 0xFFFFu);
+                            case adMax:   return std::max(s, d);
+                            case adMin:   return std::min(s, d);
+                            default:      return s;
+                        }
+                    };
+                    sc = {arith(sc.r, dc.r, opColor_.r),
+                          arith(sc.g, dc.g, opColor_.g),
+                          arith(sc.b, dc.b, opColor_.b)};
+                }
+            }
+
             if (partialDeepMask) {
                 // Blend source RGB with destination RGB per channel using maskRGB (0=100% src, 0xFFFF=100% dst)
-                uint32_t dpix = readPixelFromRow(mem_, dRowHost, dRowAddr, gx, dst.pixelSize);
-                MacRGB16 dc{};
-                if (dst.pixelSize == 16) {
-                    dc = unpackRGB555_16(static_cast<uint16_t>(dpix));
-                } else if (dst.pixelSize == 32) {
-                    dc = toRGB16({static_cast<uint8_t>((dpix >> 16) & 0xFF),
-                                  static_cast<uint8_t>((dpix >> 8) & 0xFF),
-                                  static_cast<uint8_t>(dpix & 0xFF)});
-                } else if (dst.pixelSize == 1) {
-                    dc = dpix ? MacRGB16{0, 0, 0} : MacRGB16{0xFFFF, 0xFFFF, 0xFFFF};
-                } else if (static_cast<int>(dpix) < dstClutCount) {
-                    dc = dstClut[dpix];
-                }
+                MacRGB16 dc = readDstRGB16();
                 auto blendCh = [](uint16_t s, uint16_t d, uint16_t m) -> uint16_t {
                     return static_cast<uint16_t>(
                         (static_cast<uint32_t>(s) * (0xFFFFu - m) + static_cast<uint32_t>(d) * m) / 0xFFFFu);
@@ -2812,7 +2981,7 @@ general_path:
                 writePixelToRow(mem_, dRowHost, dRowAddr, gx, 1, outBit ? 1u : 0u);
                 if (dst.baseAddr == mem_.screenBase() && !mem_.indexedColorMode() && qd_.colorMode()) {
                     RGBColor rgb = toRGB8(sc);
-                    if (baseMode == srcCopy || baseMode == ditherCopy || baseMode == transparent) {
+                    if (baseMode == srcCopy || baseMode == transparent) {
                         qd_.setPixelRGBGlobal(gx, gy, rgb);
                     } else if (baseMode == srcOr && (rgb.r != 255 || rgb.g != 255 || rgb.b != 255)) {
                         qd_.setPixelRGBGlobal(gx, gy, rgb);
@@ -2823,11 +2992,14 @@ general_path:
                     }
                 }
             } else if (dst.pixelSize == 8) {
-                uint8_t idx = lookupInvTable444(dstInv444, sc);
-                if (baseMode == srcOr && (sc.r >> 8) == 255 && (sc.g >> 8) == 255 && (sc.b >> 8) == 255) continue;
+                uint8_t idx = (useDither && srcPixelSize >= 16)
+                                  ? ditheredLookup444(dstInv444, dstClut, dstClutCount, sc, gx, gy)
+                                  : lookupInvTable444(dstInv444, sc);
                 writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, idx);
             } else if (dst.pixelSize == 4 || dst.pixelSize == 2) {
-                uint8_t idx = lookupInvTable444(dstInv444, sc);
+                uint8_t idx = (useDither && srcPixelSize >= 16)
+                                  ? ditheredLookup444(dstInv444, dstClut, dstClutCount, sc, gx, gy)
+                                  : lookupInvTable444(dstInv444, sc);
                 writePixelToRow(mem_, dRowHost, dRowAddr, gx, dst.pixelSize, idx);
             } else if (dst.pixelSize == 16) {
                 writePixelToRow(mem_, dRowHost, dRowAddr, gx, 16, packRGB555_16(sc));

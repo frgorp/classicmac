@@ -138,6 +138,12 @@ bool EmulatorConfig::parseString(const std::string& content) {
             else if (key == "small_icons" || key == "view_small_icons") view_small_icons = parseBool(val, view_small_icons);
             else if (key == "calc_folder_sizes" || key == "view_calc_folder_sizes") view_calc_folder_sizes = parseBool(val, view_calc_folder_sizes);
         }
+        if (section == "datetime" || section == "clock" || section == "system" || section.empty()) {
+            if (key == "clock_24h" || key == "24h" || key == "use_24h") clock_24h = parseBool(val, clock_24h);
+            else if (key == "show_seconds") show_seconds = parseBool(val, show_seconds);
+            else if (key == "show_day_of_week") show_day_of_week = parseBool(val, show_day_of_week);
+            else if (key == "flash_separators") flash_separators = parseBool(val, flash_separators);
+        }
     }
     return true;
 }
@@ -204,7 +210,12 @@ std::string EmulatorConfig::serialize() const {
         << "show_date = " << (view_show_date ? "true" : "false") << "\n"
         << "snap_to_grid = " << (view_snap_to_grid ? "true" : "false") << "\n"
         << "small_icons = " << (view_small_icons ? "true" : "false") << "\n"
-        << "calc_folder_sizes = " << (view_calc_folder_sizes ? "true" : "false") << "\n";
+        << "calc_folder_sizes = " << (view_calc_folder_sizes ? "true" : "false") << "\n\n"
+        << "[datetime]\n"
+        << "clock_24h = " << (clock_24h ? "true" : "false") << "\n"
+        << "show_seconds = " << (show_seconds ? "true" : "false") << "\n"
+        << "show_day_of_week = " << (show_day_of_week ? "true" : "false") << "\n"
+        << "flash_separators = " << (flash_separators ? "true" : "false") << "\n";
     return oss.str();
 }
 

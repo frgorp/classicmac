@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <set>
 #include <vector>
 
 namespace mac {
@@ -1865,6 +1866,205 @@ TEST_F(ColorQDFixture, Arbitrary4KDynamicResolutionsAndZeroHeap2Corruption) {
     EXPECT_EQ(mem.screenBase(), SCREEN_BASE);
     EXPECT_FALSE(mem.isExtMonoFramebuffer());
     verifyHeap2Intact();
+}
+
+// =========================================================================
+// 22. 16-bit (RGB555) & 32-bit (xRGB8888) Direct Color QuickDraw CopyBits,
+//     Ordered Dithering, Transfer Modes, Offscreen Drawing & PICT v2 DirectBits
+// =========================================================================
+
+TEST_F(ColorQDFixture, DirectColor16And32BitCopyBitsModesDitherAndPictV2) {
+    qd.setDisplayMode(640, 480, 8);
+    cqd.initMainDevice(640, 480, 8);
+    uint32_t winPort = mem.newPtr(156, true);
+    cqd.initCGrafPort(winPort, {0, 0, 480, 640}, {0, 0, 480, 640});
+    cqd.syncQuickDrawFromPort(winPort);
+    qd.clearScreen(false);
+
+    auto makeDirectPM = [&](int w, int h, int depth, uint32_t& outPixels) -> uint32_t {
+        int bpp = depth / 8;
+        int rb = w * bpp;
+        outPixels = mem.newPtr(static_cast<uint32_t>(rb * h), true);
+        uint32_t pm = mem.newPtr(50, true);
+        mem.write32(pm + 0, outPixels);
+        mem.write16(pm + 4, static_cast<uint16_t>(0x8000u | (rb & 0x3FFFu)));
+        mem.writeRect(pm + 6, {0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)});
+        mem.write32(pm + 22, 0x00480000u);
+        mem.write32(pm + 26, 0x00480000u);
+        mem.write16(pm + 30, 16u); // RGBDirect
+        mem.write16(pm + 32, static_cast<uint16_t>(depth));
+        mem.write16(pm + 34, 3u);
+        mem.write16(pm + 36, static_cast<uint16_t>(depth == 32 ? 8 : 5));
+        mem.write32(pm + 42, 0u);
+        return pm;
+    };
+
+    uint32_t px16A = 0, px16B = 0, px32A = 0, px32B = 0;
+    uint32_t pm16A = makeDirectPM(16, 16, 16, px16A);
+    uint32_t pm16B = makeDirectPM(16, 16, 16, px16B);
+    uint32_t pm32A = makeDirectPM(16, 16, 32, px32A);
+    uint32_t pm32B = makeDirectPM(16, 16, 32, px32B);
+
+    // Fill 32-bit pm32A: left half = intermediate mid-gray (128,128,128), right half = pure red (255,0,0)
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            uint32_t v = (x < 8) ? 0x00808080u : 0x00FF0000u;
+            mem.write32(px32A + static_cast<uint32_t>((y * 16 + x) * 4), v);
+        }
+    }
+
+    // 1) 32->8 srcCopy (nearest) vs 32->8 (srcCopy | ditherCopy) Bayer 4x4 ordered dither!
+    cqd.copyBits(winPort, pm32A, winPort + 2, {0, 0, 16, 16}, {10, 10, 26, 26}, srcCopy);
+    cqd.copyBits(winPort, pm32A, winPort + 2, {0, 0, 16, 16}, {10, 40, 26, 56}, static_cast<int16_t>(srcCopy | ditherCopy));
+    uint8_t redIdx = static_cast<uint8_t>(cqd.color2Index({0xFFFF, 0x0000, 0x0000}));
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 15 * 640 + 22), redIdx); // Pure red exact
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 15 * 640 + 52), redIdx); // Pure red stays noise-free under ditherCopy!
+    // Mid-gray (128,128,128) under Bayer 4x4 dither should emit >= 2 distinct neighboring gray CLUT indices!
+    std::set<uint8_t> ditherSet;
+    for (int y = 10; y < 18; ++y) {
+        for (int x = 40; x < 48; ++x) ditherSet.insert(mem.read8(COLOR_VRAM_BASE + y * 640 + x));
+    }
+    EXPECT_GE(ditherSet.size(), 2u);
+
+    // 2) 32->32 srcCopy, 32->16, 16->16, 16->32, 8->16, 8->32!
+    cqd.copyBits(winPort, pm32A, pm32B, {0, 0, 16, 16}, {0, 0, 16, 16}, srcCopy);
+    EXPECT_EQ(mem.read32(px32B + (5 * 16 + 12) * 4), 0x00FF0000u);
+
+    cqd.copyBits(winPort, pm32A, pm16A, {0, 0, 16, 16}, {0, 0, 16, 16}, srcCopy);
+    EXPECT_EQ(mem.read16(px16A + (5 * 16 + 12) * 2), 0x7C00u); // RGB555 pure red
+
+    cqd.copyBits(winPort, pm16A, pm16B, {0, 0, 16, 16}, {0, 0, 16, 16}, srcCopy);
+    EXPECT_EQ(mem.read16(px16B + (5 * 16 + 12) * 2), 0x7C00u);
+
+    cqd.copyBits(winPort, pm16B, pm32B, {0, 0, 16, 16}, {0, 0, 16, 16}, srcCopy);
+    EXPECT_EQ(mem.read32(px32B + (5 * 16 + 12) * 4), 0x00FF0000u);
+
+    // 8->32 and 8->16 from 8-bit screen red block (10..26, 20..26)
+    cqd.copyBits(winPort, winPort + 2, pm32B, {10, 18, 26, 26}, {0, 0, 16, 8}, srcCopy);
+    EXPECT_EQ(mem.read32(px32B + (2 * 16 + 2) * 4), 0x00FF0000u);
+    cqd.copyBits(winPort, winPort + 2, pm16B, {10, 18, 26, 26}, {0, 0, 16, 8}, srcCopy);
+    EXPECT_EQ(mem.read16(px16B + (2 * 16 + 2) * 2), 0x7C00u);
+
+    // 3) Direct 32->32 blend (50/50 red + blue -> purple), addPin, subPin, transparent!
+    for (int i = 0; i < 16 * 16; ++i) {
+        mem.write32(px32A + static_cast<uint32_t>(i * 4), 0x00FF0000u); // pure red
+        mem.write32(px32B + static_cast<uint32_t>(i * 4), 0x000000FFu); // pure blue
+    }
+    cqd.setOpColor(winPort, {0x8000, 0x8000, 0x8000});
+    cqd.copyBits(winPort, pm32A, pm32B, {0, 0, 4, 4}, {0, 0, 4, 4}, blend);
+    uint32_t blended = mem.read32(px32B + 0);
+    EXPECT_NEAR((blended >> 16) & 0xFFu, 128u, 2u);
+    EXPECT_EQ((blended >> 8) & 0xFFu, 0u);
+    EXPECT_NEAR(blended & 0xFFu, 127u, 2u);
+
+    // addPin: red (255,0,0) + blue (0,0,255) pinned to opColor (200,200,200) -> (200, 0, 200)
+    cqd.setOpColor(winPort, {static_cast<uint16_t>(200 * 257), static_cast<uint16_t>(200 * 257), static_cast<uint16_t>(200 * 257)});
+    cqd.copyBits(winPort, pm32A, pm32B, {0, 0, 4, 4}, {0, 4, 4, 8}, addPin);
+    uint32_t added = mem.read32(px32B + 4 * 4);
+    EXPECT_EQ((added >> 16) & 0xFFu, 200u);
+    EXPECT_EQ((added >> 8) & 0xFFu, 0u);
+    EXPECT_EQ(added & 0xFFu, 200u);
+
+    // subPin: dst (0,0,255) - src (0,0,100) pinned at floor (0,0,180) -> (0,0,180)
+    mem.write32(px32A + 0, 0x00000064u); // 100 blue
+    mem.write32(px32B + 8 * 4, 0x000000FFu);
+    cqd.setOpColor(winPort, {0, 0, static_cast<uint16_t>(180 * 257)});
+    cqd.copyBits(winPort, pm32A, pm32B, {0, 0, 1, 1}, {0, 8, 1, 9}, subPin);
+    EXPECT_EQ(mem.read32(px32B + 8 * 4) & 0xFFu, 180u);
+
+    // transparent: skip white pixels (portBkColor = white), draw green pixel onto 8-bit screen
+    cqd.setRGBBackColor(winPort, {0xFFFF, 0xFFFF, 0xFFFF});
+    mem.write16(px16A + 0, 0x7FFFu); // white -> skipped
+    mem.write16(px16A + 2, 0x03E0u); // pure green -> drawn
+    uint8_t greenIdx = static_cast<uint8_t>(cqd.color2Index({0x0000, 0xFFFF, 0x0000}));
+    mem.write8(COLOR_VRAM_BASE + 50 * 640 + 50, redIdx);
+    mem.write8(COLOR_VRAM_BASE + 50 * 640 + 51, redIdx);
+    cqd.copyBits(winPort, pm16A, winPort + 2, {0, 0, 1, 2}, {50, 50, 51, 52}, transparent);
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 50 * 640 + 50), redIdx);   // preserved!
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 50 * 640 + 51), greenIdx); // drawn!
+
+    // 4) QuickDraw direct PaintRect + InvertRect onto 32-bit offscreen CGrafPort!
+    uint32_t off32Port = mem.newPtr(156, true);
+    uint32_t off32PMH = cqd.newPixMap();
+    mem.blockMove(pm32B, mem.derefHandle(off32PMH), 50);
+    cqd.initCGrafPort(off32Port, {0, 0, 16, 16}, {0, 0, 16, 16}, off32PMH);
+    cqd.syncQuickDrawFromPort(off32Port);
+    cqd.setRGBForeColor(off32Port, {0x0000, 0xFFFF, 0x0000}); // green
+    qd.paintRect({0, 0, 8, 8});
+    EXPECT_EQ(mem.read32(px32B + (2 * 16 + 2) * 4), 0x0000FF00u);
+    qd.invertRect({0, 0, 4, 4});
+    EXPECT_EQ(mem.read32(px32B + (2 * 16 + 2) * 4), 0x00FF00FFu); // inverted green -> magenta!
+    cqd.syncQuickDrawFromPort(winPort);
+
+    // 5) PICT v2 DirectBitsRect (0x009A) 32-bit planar PackBits (packType=4) AND 16-bit word PackBits (packType=3)!
+    {
+        BigEndianWriter p;
+        p.u16(0); p.rect({0, 0, 4, 4});
+        p.u16(0x0011); p.u16(0x02FF);
+        p.u16(0x0C00); for (int i = 0; i < 6; ++i) p.u32(0);
+        // 32-bit DirectBitsRect (4x4, rowBytes=16, packType=4, 3 planes R/G/B of blue {0,0,255})
+        p.u16(0x009A);
+        p.u32(0x000000FFu);
+        p.u16(0x8000u | 16u);
+        p.rect({0, 0, 4, 4});
+        p.u16(0); p.u16(4); p.u32(0); // packType = 4 (32-bit planar PackBits)
+        p.u32(0x00480000); p.u32(0x00480000);
+        p.u16(16); p.u16(32); p.u16(3); p.u16(8);
+        p.u32(0); p.u32(0); p.u32(0);
+        p.rect({0, 0, 4, 4}); p.rect({0, 0, 4, 4});
+        p.u16(srcCopy);
+        for (int y = 0; y < 4; ++y) {
+            // Each packed row: 6 bytes = R run(4x0x00), G run(4x0x00), B run(4x0xFF)
+            p.u8(6);
+            p.u8(0xFD); p.u8(0x00); // 4x R=0
+            p.u8(0xFD); p.u8(0x00); // 4x G=0
+            p.u8(0xFD); p.u8(0xFF); // 4x B=255
+        }
+        p.padEven();
+        p.u16(0x00FF);
+
+        uint8_t blueIdx = static_cast<uint8_t>(cqd.color2Index({0x0000, 0x0000, 0xFFFF}));
+        ASSERT_TRUE(PictDecoder::drawPictureBytes(mem, qd, cqd, winPort,
+                                                  p.buf.data(), p.buf.size(), {80, 80, 84, 84}));
+        EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 82 * 640 + 82), blueIdx);
+    }
+    {
+        BigEndianWriter p;
+        p.u16(0); p.rect({0, 0, 4, 4});
+        p.u16(0x0011); p.u16(0x02FF);
+        p.u16(0x0C00); for (int i = 0; i < 6; ++i) p.u32(0);
+        // 16-bit DirectBitsRect (4x4, rowBytes=8, packType=3 word PackBits, RGB555 pure green 0x03E0)
+        p.u16(0x009A);
+        p.u32(0x000000FFu);
+        p.u16(0x8000u | 8u);
+        p.rect({0, 0, 4, 4});
+        p.u16(0); p.u16(3); p.u32(0); // packType = 3 (16-bit word PackBits)
+        p.u32(0x00480000); p.u32(0x00480000);
+        p.u16(16); p.u16(16); p.u16(3); p.u16(5);
+        p.u32(0); p.u32(0); p.u32(0);
+        p.rect({0, 0, 4, 4}); p.rect({0, 0, 4, 4});
+        p.u16(srcCopy);
+        for (int y = 0; y < 4; ++y) {
+            p.u8(3); // byteCount = 3: flag -3 (repeat 4 words) + 0x03, 0xE0
+            p.u8(0xFD); p.u8(0x03); p.u8(0xE0);
+        }
+        p.padEven();
+        p.u16(0x00FF);
+
+        ASSERT_TRUE(PictDecoder::drawPictureBytes(mem, qd, cqd, winPort,
+                                                  p.buf.data(), p.buf.size(), {90, 90, 94, 94}));
+        EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 92 * 640 + 92), greenIdx);
+    }
+
+    cqd.closeCGrafPort(off32Port);
+    cqd.disposePixMap(off32PMH);
+    mem.disposePtr(off32Port);
+    mem.disposePtr(pm16A); mem.disposePtr(px16A);
+    mem.disposePtr(pm16B); mem.disposePtr(px16B);
+    mem.disposePtr(pm32A); mem.disposePtr(px32A);
+    mem.disposePtr(pm32B); mem.disposePtr(px32B);
+    cqd.closeCGrafPort(winPort);
+    mem.disposePtr(winPort);
 }
 
 } // namespace

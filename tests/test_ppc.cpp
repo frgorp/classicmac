@@ -4147,5 +4147,266 @@ TEST(PPCToolboxTest, GraphingCalculatorPPC3DSurfaceRotationAndThreadsQuickTimeSp
     }
 }
 
+// =========================================================================
+// Sprint 9: PowerPC Opcodes (mftb/mftbu, fsel, fres, frsqrte, fnmadd*,
+//           fnmsub*, lswi/stswi/lswx/stswx) + Opt-in Hotspot Profiler
+// =========================================================================
+
+TEST(PPCCPUTest, TimebaseFselFresFrsqrteFnmaddStringOpsAndProfiler) {
+    using namespace ppc_asm;
+    Memory mem;
+    PPCCPU cpu(mem);
+    cpu.reset();
+
+    auto encOp31 = [](uint32_t rD, uint32_t rA, uint32_t rB, uint32_t xo, uint32_t rc = 0) -> uint32_t {
+        return (31u << 26) | ((rD & 31u) << 21) | ((rA & 31u) << 16) | ((rB & 31u) << 11) | ((xo & 0x3FFu) << 1) | (rc & 1u);
+    };
+    auto encFP = [](uint32_t op, uint32_t frD, uint32_t frA, uint32_t frB, uint32_t frC, uint32_t xo5, uint32_t rc = 0) -> uint32_t {
+        return (op << 26) | ((frD & 31u) << 21) | ((frA & 31u) << 16) | ((frB & 31u) << 11) | ((frC & 31u) << 6) | ((xo5 & 31u) << 1) | (rc & 1u);
+    };
+    auto mftbInsn  = [&](uint32_t rD, uint32_t tbr) { return encOp31(rD, tbr & 31u, (tbr >> 5) & 31u, 371u); };
+    auto mtsprInsn = [&](uint32_t spr, uint32_t rS) { return encOp31(rS, spr & 31u, (spr >> 5) & 31u, 467u); };
+
+    // Verify canonical disassembler mnemonics for all Sprint 9 opcodes!
+    EXPECT_EQ(PPCCPU::disassemble(mftbInsn(3, 268)), "mftb r3");
+    EXPECT_EQ(PPCCPU::disassemble(mftbInsn(4, 269)), "mftbu r4");
+    EXPECT_EQ(PPCCPU::disassemble(encOp31(5, 6, 7, 597u)), "lswi r5, r6, 7");
+    EXPECT_EQ(PPCCPU::disassemble(encOp31(5, 6, 7, 725u)), "stswi r5, r6, 7");
+    EXPECT_EQ(PPCCPU::disassemble(encOp31(5, 6, 7, 533u)), "lswx r5, r6, r7");
+    EXPECT_EQ(PPCCPU::disassemble(encOp31(5, 6, 7, 661u)), "stswx r5, r6, r7");
+    EXPECT_EQ(PPCCPU::disassemble(encFP(63, 1, 2, 4, 3, 23)), "fsel f1, f2, f3, f4");
+    EXPECT_EQ(PPCCPU::disassemble(encFP(59, 1, 0, 2, 0, 24)), "fres f1, f2");
+    EXPECT_EQ(PPCCPU::disassemble(encFP(63, 1, 0, 2, 0, 26)), "frsqrte f1, f2");
+    EXPECT_EQ(PPCCPU::disassemble(encFP(63, 1, 2, 4, 3, 31)), "fnmadd f1, f2, f3, f4");
+    EXPECT_EQ(PPCCPU::disassemble(encFP(59, 1, 2, 4, 3, 30)), "fnmsubs f1, f2, f3, f4");
+
+    // 1. 64-bit Timebase (mftb / mftbu + 32-bit wraparound via mttbl / mttbu!)
+    uint32_t code = 0x050000u;
+    emitProgram(mem, code, {
+        mtsprInsn(285, 10),     // mttbu r10 (0x00000005)
+        mtsprInsn(284, 11),     // mttbl r11 (0xFFFFFFFE)
+        mftbInsn(3, 268),       // +1 insn -> 0xFFFFFFFF
+        mftbInsn(4, 269),       // +2 insn -> wrapped! TBU == 6
+        mftbInsn(5, 268),       // +3 insn -> TBL == 1
+        // FP ops: fsel, fres, frsqrte, fnmadd, fnmadds, fnmsub, fnmsubs
+        encFP(63, 10, 1, 3, 2, 23), // f10 = fsel(f1=+1.0, f2=11, f3=22) -> 11.0
+        encFP(63, 11, 4, 3, 2, 23), // f11 = fsel(f4=-1.0, f2=11, f3=22) -> 22.0
+        encFP(63, 12, 5, 3, 2, 23), // f12 = fsel(f5=NaN,  f2=11, f3=22) -> 22.0
+        encFP(59, 13, 0, 6, 0, 24), // f13 = fres(0.25) -> 4.0
+        encFP(63, 14, 0, 7, 0, 26), // f14 = frsqrte(4.0) -> 0.5
+        encFP(63, 15, 6, 8, 7, 31), // f15 = fnmadd(0.25, 4.0, 2.0) = -(0.25*4.0 + 2.0) = -3.0
+        encFP(63, 16, 6, 8, 7, 30), // f16 = fnmsub(0.25, 4.0, 2.0) = -(0.25*4.0 - 2.0) = +1.0
+        encFP(59, 17, 6, 8, 7, 31), // f17 = fnmadds = -3.0f
+        encFP(59, 18, 6, 8, 7, 30, 1), // f18 = fnmsubs. (Rc=1 cold path!) = +1.0f
+        // String ops: lswi (7 bytes from r20 into r31..r0 wrapping!), stswi into r21, lswx/stswx via XER
+        encOp31(31, 20, 7, 597u),   // lswi r31, r20, 7 -> r31=bytes[0..3], r0=bytes[4..6]<<8
+        encOp31(31, 21, 7, 725u),   // stswi r31, r21, 7
+        mtsprInsn(1, 22),           // mtxer r22 (byteCount = 5)
+        encOp31(24, 20, 23, 533u),  // lswx r24, r20, r23 (ea = r20 + 2, 5 bytes -> r24, r25)
+        encOp31(24, 21, 23, 661u),  // stswx r24, r21, r23 (write 5 bytes at r21 + 2)
+        blr()
+    });
+    uint32_t srcBuf = mem.newPtr(32, true);
+    uint32_t dstBuf = mem.newPtr(32, true);
+    const uint8_t pat[7] = {'P', 'o', 'w', 'e', 'r', 'P', 'C'};
+    mem.writeBytes(srcBuf, pat, 7);
+
+    cpu.gpr[10] = 5u;
+    cpu.gpr[11] = 0xFFFFFFFEu;
+    cpu.gpr[20] = srcBuf;
+    cpu.gpr[21] = dstBuf;
+    cpu.gpr[22] = 5u; // XER byte count
+    cpu.gpr[23] = 2u; // index offset +2
+    cpu.fpr[1] = 1.0;
+    cpu.fpr[2] = 11.0;
+    cpu.fpr[3] = 22.0;
+    cpu.fpr[4] = -1.0;
+    cpu.fpr[5] = std::numeric_limits<double>::quiet_NaN();
+    cpu.fpr[6] = 0.25;
+    cpu.fpr[7] = 4.0;
+    cpu.fpr[8] = 2.0;
+    cpu.pc = code;
+    cpu.lr = 0x050200u;
+    cpu.runUntil(0x050200u, 1000u);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+
+    EXPECT_EQ(cpu.gpr[3], 0xFFFFFFFFu);
+    EXPECT_EQ(cpu.gpr[4], 6u);
+    EXPECT_EQ(cpu.gpr[5], 1u);
+    EXPECT_DOUBLE_EQ(cpu.fpr[10], 11.0);
+    EXPECT_DOUBLE_EQ(cpu.fpr[11], 22.0);
+    EXPECT_DOUBLE_EQ(cpu.fpr[12], 22.0);
+    EXPECT_NEAR(cpu.fpr[13], 4.0, 1e-5);
+    EXPECT_NEAR(cpu.fpr[14], 0.5, 1e-6);
+    EXPECT_DOUBLE_EQ(cpu.fpr[15], -3.0);
+    EXPECT_DOUBLE_EQ(cpu.fpr[16], 1.0);
+    EXPECT_DOUBLE_EQ(cpu.fpr[17], -3.0);
+    EXPECT_DOUBLE_EQ(cpu.fpr[18], 1.0);
+    EXPECT_EQ(cpu.gpr[31], 0x506F7765u); // "Powe"
+    EXPECT_EQ(cpu.gpr[0],  0x72504300u); // "rPC\0" (wrapped to r0, low byte zeroed!)
+    for (int i = 0; i < 7; ++i) EXPECT_EQ(mem.read8(dstBuf + static_cast<uint32_t>(i)), pat[i]);
+    // stswx wrote bytes [2..6] ("werPC") at dstBuf+2..dstBuf+6
+    EXPECT_EQ(cpu.gpr[24], 0x77657250u); // "werP"
+    EXPECT_EQ(cpu.gpr[25], 0x43000000u); // "C\0\0\0"
+
+    // 2. Opt-in Live Execution Profiler (0 samples when disabled; exact hotspot ranking when enabled!)
+    uint32_t loopPc = 0x050400u;
+    emitProgram(mem, loopPc, {
+        addi(3, 3, 1),          // loopPc + 0
+        addi(4, 4, -1),         // loopPc + 4
+        cmpwi(0, 4, 0),         // loopPc + 8
+        bc(4, 2, -12),          // loopPc + 12 (bne loopPc)
+        blr()                   // loopPc + 16
+    });
+    EXPECT_FALSE(cpu.profilerEnabled());
+    cpu.gpr[3] = 0; cpu.gpr[4] = 40;
+    cpu.pc = loopPc; cpu.lr = 0x050500u;
+    cpu.runUntil(0x050500u, 1000u);
+    EXPECT_EQ(cpu.gpr[3], 40u);
+    EXPECT_EQ(cpu.profileTotalSamples(), 0u);
+    EXPECT_TRUE(cpu.topHotspots().empty());
+
+    cpu.setProfilerEnabled(true);
+    cpu.gpr[3] = 0; cpu.gpr[4] = 50;
+    cpu.pc = loopPc; cpu.lr = 0x050500u;
+    cpu.runUntil(0x050500u, 1000u);
+    EXPECT_EQ(cpu.gpr[3], 50u);
+    EXPECT_EQ(cpu.profileTotalSamples(), 201u); // 50 * 4 loop insns + 1 blr
+    auto spots = cpu.topHotspots(15);
+    ASSERT_GE(spots.size(), 5u);
+    EXPECT_EQ(spots[0].first, loopPc);
+    EXPECT_EQ(spots[0].second, 50u);
+    cpu.clearProfileSamples();
+    cpu.setProfilerEnabled(false);
+    EXPECT_EQ(cpu.profileTotalSamples(), 0u);
+}
+
+// =========================================================================
+// Sprint 9: DrawSprocketLib Back-Buffer Swap & Gamma Fade + OpenTransportLib
+// =========================================================================
+
+TEST(PPCToolboxTest, DrawSprocketBackBufferSwapGammaFadeAndOpenTransport) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+
+    auto stub = [&](const char* lib, const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub(lib, sym, nullptr, &tv);
+        return tv;
+    };
+
+    // Init Toolbox + main screen CGrafPort
+    uint32_t qdPortAddr = tb.qdGlobalsAddr() + 202u;
+    cpu.callTVector(stub("InterfaceLib", "InitGraf"), &qdPortAddr, 1);
+    cpu.callTVector(stub("InterfaceLib", "InitWindows"), nullptr, 0);
+
+    // 1. DrawSprocketLib: Startup -> FindBestContext (32-bit back-buffer!) -> Reserve -> SetState -> GetFront/Back -> SwapBuffers!
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("DrawSprocketLib", "DSpStartup"), nullptr, 0)), 0);
+    uint32_t reqAttr = mem.newPtr(72, true);
+    mem.write32(reqAttr + 4u,  320u); // displayWidth
+    mem.write32(reqAttr + 8u,  240u); // displayHeight
+    mem.write32(reqAttr + 40u, 32u);  // backBufferBestDepth = 32-bit RGBDirect!
+    mem.write32(reqAttr + 44u, 8u);   // displayBestDepth = 8-bit
+    mem.write32(reqAttr + 48u, 2u);   // pageCount = 2
+    uint32_t ctxOut = mem.newPtr(4, true);
+    uint32_t fbcArgs[2] = {reqAttr, ctxOut};
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("DrawSprocketLib", "DSpFindBestContext"), fbcArgs, 2)), 0);
+    uint32_t ctxRef = mem.read32(ctxOut);
+    ASSERT_NE(ctxRef, 0u);
+
+    uint32_t resArgs[2] = {ctxRef, reqAttr};
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("DrawSprocketLib", "DSpContext_Reserve"), resArgs, 2)), 0);
+    uint32_t setStArgs[2] = {ctxRef, 0u}; // Active
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("DrawSprocketLib", "DSpContext_SetState"), setStArgs, 2)), 0);
+
+    uint32_t frontOut = mem.newPtr(4, true), backOut = mem.newPtr(4, true);
+    uint32_t gfbArgs[2] = {ctxRef, frontOut};
+    uint32_t gbbArgs[3] = {ctxRef, 0u, backOut};
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("DrawSprocketLib", "DSpContext_GetFrontBuffer"), gfbArgs, 2)), 0);
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("DrawSprocketLib", "DSpContext_GetBackBuffer"), gbbArgs, 3)), 0);
+    uint32_t frontPort = mem.read32(frontOut);
+    uint32_t backPort  = mem.read32(backOut);
+    ASSERT_NE(frontPort, 0u);
+    ASSERT_NE(backPort, 0u);
+    EXPECT_NE(backPort, frontPort); // Real distinct offscreen CGrafPort!
+
+    // Paint pure red (0x00FF0000) directly into 32-bit back-buffer PixMap at (10..30, 10..30)
+    ResolvedPixMap bpm = tb.colorQD().resolveBitOrPixMap(backPort + 2u);
+    ASSERT_EQ(bpm.pixelSize, 32);
+    ASSERT_EQ(bpm.pixelType, 16);
+    for (int y = 10; y < 30; ++y) {
+        for (int x = 10; x < 30; ++x) {
+            mem.write32(bpm.baseAddr + static_cast<uint32_t>(y * bpm.rowBytes + x * 4), 0x00FF0000u);
+        }
+    }
+
+    // Screen is still white before SwapBuffers; becomes red immediately after SwapBuffers!
+    uint8_t redIdx = static_cast<uint8_t>(tb.colorQD().color2Index({0xFFFF, 0x0000, 0x0000}));
+    EXPECT_NE(mem.read8(COLOR_VRAM_BASE + 20 * 640 + 20), redIdx);
+    uint32_t swpArgs[3] = {ctxRef, 0u, 0u};
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("DrawSprocketLib", "DSpContext_SwapBuffers"), swpArgs, 3)), 0);
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 20 * 640 + 20), redIdx);
+
+    // Smooth Gamma Fading: 50% dims CLUT[0] (white) to ~0x8000, FadeGammaOut -> 0, FadeGammaIn -> 0xFFFF!
+    uint32_t fg50Args[3] = {ctxRef, 50u, 0u};
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("DrawSprocketLib", "DSpContext_FadeGamma"), fg50Args, 3)), 0);
+    MacRGB16 cMid = tb.colorQD().index2Color(0);
+    EXPECT_NEAR(cMid.r, 0x8000, 512);
+    uint32_t fgoArgs[2] = {ctxRef, 0u};
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("DrawSprocketLib", "DSpContext_FadeGammaOut"), fgoArgs, 2)), 0);
+    MacRGB16 cBlk = tb.colorQD().index2Color(0);
+    EXPECT_EQ(cBlk.r, 0u);
+    EXPECT_EQ(cBlk.g, 0u);
+    EXPECT_EQ(cBlk.b, 0u);
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("DrawSprocketLib", "DSpContext_FadeGammaIn"), fgoArgs, 2)), 0);
+    MacRGB16 cRest = tb.colorQD().index2Color(0);
+    EXPECT_EQ(cRest.r, 0xFFFFu);
+
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("DrawSprocketLib", "DSpContext_Release"), &ctxRef, 1)), 0);
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("DrawSprocketLib", "DSpShutdown"), nullptr, 0)), 0);
+
+    // 2. OpenTransportLib / OpenTptInternetLib + Gestalt 'otan'
+    uint32_t gOut = mem.newPtr(4, true);
+    uint32_t gArgs[2] = {fourCC("otan"), gOut};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("InterfaceLib", "Gestalt"), gArgs, 2)), 0);
+    EXPECT_EQ(mem.read32(gOut), 0x01110000u);
+
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("OpenTransportLib", "InitOpenTransport"), nullptr, 0)), 0);
+    uint32_t tcpStr = mem.newPtr(16, true);
+    mem.writeBytes(tcpStr, reinterpret_cast<const uint8_t*>("tcp\0"), 4);
+    uint32_t cfg = cpu.callTVector(stub("OpenTransportLib", "OTCreateConfiguration"), &tcpStr, 1);
+    ASSERT_NE(cfg, 0u);
+
+    uint32_t epInfo = mem.newPtr(32, true), epErr = mem.newPtr(4, true);
+    uint32_t oeArgs[4] = {cfg, 0u, epInfo, epErr};
+    uint32_t ep = cpu.callTVector(stub("OpenTransportLib", "OTOpenEndpoint"), oeArgs, 4);
+    ASSERT_NE(ep, 0u);
+    EXPECT_EQ(mem.read32(epErr), 0u);
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("OpenTransportLib", "OTGetEndpointState"), &ep, 1)), 1); // T_UNBND
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("OpenTransportLib", "OTSetSynchronous"), &ep, 1)), 0);
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("OpenTransportLib", "OTSetBlocking"), &ep, 1)), 0);
+    EXPECT_EQ(cpu.callTVector(stub("OpenTransportLib", "OTIsBlocking"), &ep, 1), 1u);
+    uint32_t bindArgs[3] = {ep, 0u, 0u};
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("OpenTransportLib", "OTBind"), bindArgs, 3)), 0);
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("OpenTransportLib", "OTGetEndpointState"), &ep, 1)), 2); // T_IDLE
+
+    // OTInetStringToAddress + OTInetHostToString round-trip!
+    uint32_t ipStr = mem.newPtr(32, true), hInfo = mem.newPtr(300, true), outIpStr = mem.newPtr(32, true);
+    mem.writeBytes(ipStr, reinterpret_cast<const uint8_t*>("192.168.7.55\0"), 13);
+    uint32_t s2aArgs[3] = {0u, ipStr, hInfo};
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("OpenTptInternetLib", "OTInetStringToAddress"), s2aArgs, 3)), 0);
+    uint32_t hostAddr = mem.read32(hInfo + 256u);
+    EXPECT_EQ(hostAddr, 0xC0A80737u);
+    uint32_t h2sArgs[2] = {hostAddr, outIpStr};
+    cpu.callTVector(stub("OpenTptInternetLib", "OTInetHostToString"), h2sArgs, 2);
+    EXPECT_EQ(tb.readCString(outIpStr, 32), "192.168.7.55");
+
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("OpenTransportLib", "OTCloseProvider"), &ep, 1)), 0);
+    cpu.callTVector(stub("OpenTransportLib", "CloseOpenTransport"), nullptr, 0);
+}
+
 } // namespace
 } // namespace mac

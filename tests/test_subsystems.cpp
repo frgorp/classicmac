@@ -1738,5 +1738,176 @@ TEST(MacVFSTest, ResourceManagerWriteBackPersistenceAndReadOnlyGuards) {
     fs::remove_all(tmpDir, ec);
 }
 
+TEST(MacVFSTest, VirtualHFSCatalogAndForkHardening) {
+    // Verifies Sprint 9 Virtual HFS hardening:
+    // PBHGetVInfo (real file/dir/free-block counts, blessed System Folder, nsvErr checks),
+    // PBGetCatInfo (indexed iteration ioFDirIndex>0, ioFlAttrib 0x10 for dirs & open-fork bits 0x88 for files,
+    // ioDrNmFls, fork lengths, live timestamps, dirNFErr on non-dir), PBDirCreate (name bounds),
+    // PBCatMove (cycle detection badMovErr, same-parent no-op, root protection), PBHRename (trailing colon,
+    // lock protection), PBHDelete (open-file & non-empty dir fBsyErr protection)!
+    Memory mem;
+    M68kCPU cpu(mem);
+    MacVFS vfs;
+    vfs.initApplication("CatalogApp", ResourceFork::createEmpty(), {}, fourCC("CATA"));
+
+    uint32_t pb = mem.newPtr(128, true);
+    uint32_t nameBuf = mem.newPtr(64, true);
+    uint32_t nameBuf2 = mem.newPtr(64, true);
+    ASSERT_NE(pb, 0u);
+
+    auto callHFS = [&](uint16_t op, uint16_t sel = 0) -> int16_t {
+        cpu.a[0] = pb;
+        cpu.d[0] = sel;
+        EXPECT_TRUE(vfs.handleOSTrap(op, cpu, mem));
+        return static_cast<int16_t>(cpu.d[0] & 0xFFFFu);
+    };
+
+    // 1. PBHGetVInfo (0xA207) on valid volume + invalid vRefNum / volIndex
+    mem.zeroBytes(pb, 128);
+    mem.write32(pb + 18, nameBuf);
+    mem.write16(pb + 22, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    mem.write16(pb + 28, 1); // ioVolIndex = 1
+    ASSERT_EQ(callHFS(0xA207), MacVFS::noErr);
+    EXPECT_EQ(mem.readPString(nameBuf), "Macintosh HD");
+    EXPECT_EQ(mem.read16(pb + 64), 0x4244u); // HFS signature 'BD'
+    EXPECT_GT(mem.read32(pb + 82), 0u);      // ioVFilCnt > 0
+    EXPECT_GT(mem.read32(pb + 86), 4u);      // ioVDirCnt > 4 (standard Mac OS folders)
+    EXPECT_EQ(mem.read32(pb + 90), static_cast<uint32_t>(MacVFS::SYS_DIR_ID)); // blessed System Folder
+
+    mem.write16(pb + 28, 2); // volIdx 2 -> nsvErr
+    EXPECT_EQ(callHFS(0xA207), MacVFS::nsvErr);
+    mem.write16(pb + 28, 0);
+    mem.write16(pb + 22, static_cast<uint16_t>(-99)); // bogus vRefNum -> nsvErr
+    EXPECT_EQ(callHFS(0xA207), MacVFS::nsvErr);
+
+    // 2. PBDirCreate (parent "Work" + child "Sub") + reject >31-char name (bdNamErr)
+    mem.zeroBytes(pb, 128);
+    mem.writePString(nameBuf, "Work");
+    mem.write32(pb + 18, nameBuf);
+    mem.write16(pb + 22, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    mem.write32(pb + 48, static_cast<uint32_t>(vfs.appDirID()));
+    ASSERT_EQ(callHFS(0xA260, 0x0006), MacVFS::noErr);
+    int32_t workDirId = static_cast<int32_t>(mem.read32(pb + 48));
+    EXPECT_GT(workDirId, 0);
+
+    mem.writePString(nameBuf, "Sub");
+    mem.write32(pb + 48, static_cast<uint32_t>(workDirId));
+    ASSERT_EQ(callHFS(0xA260, 0x0006), MacVFS::noErr);
+    int32_t subDirId = static_cast<int32_t>(mem.read32(pb + 48));
+
+    mem.writePString(nameBuf, "ThisDirectoryNameExceedsThirtyOneChars");
+    mem.write32(pb + 48, static_cast<uint32_t>(workDirId));
+    EXPECT_EQ(callHFS(0xA260, 0x0006), MacVFS::bdNamErr);
+
+    // Create a file inside Work, write data & resource forks, and keep data fork open during PBGetCatInfo
+    int32_t fileId = 0;
+    ASSERT_EQ(vfs.createFile(MacVFS::DEFAULT_VREFNUM, workDirId, "Notes.txt", fourCC("TEXT"), fourCC("ttxt"), &fileId),
+              MacVFS::noErr);
+    int16_t dRef = 0, rRef = 0;
+    uint32_t act = 0, newPos = 0;
+    ASSERT_EQ(vfs.openFork(MacVFS::DEFAULT_VREFNUM, workDirId, "Notes.txt", false, 3, dRef), MacVFS::noErr);
+    ASSERT_EQ(vfs.writeFork(dRef, reinterpret_cast<const uint8_t*>("HelloHFS!"), 9, 0, 0, act, newPos), MacVFS::noErr);
+    ASSERT_EQ(vfs.openFork(MacVFS::DEFAULT_VREFNUM, workDirId, "Notes.txt", true, 3, rRef), MacVFS::noErr);
+    ASSERT_EQ(vfs.writeFork(rRef, reinterpret_cast<const uint8_t*>("RSRC"), 4, 0, 0, act, newPos), MacVFS::noErr);
+    ASSERT_EQ(vfs.closeFork(rRef), MacVFS::noErr);
+
+    // 3. PBGetCatInfo indexed loop over Work (2 items: Sub dir + Notes.txt file)
+    bool sawSub = false, sawNotes = false;
+    for (int16_t idx = 1; ; ++idx) {
+        mem.zeroBytes(pb, 128);
+        mem.write32(pb + 18, nameBuf);
+        mem.write16(pb + 22, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+        mem.write16(pb + 28, static_cast<uint16_t>(idx));
+        mem.write32(pb + 48, static_cast<uint32_t>(workDirId));
+        int16_t err = callHFS(0xA260, 0x0009);
+        if (err == MacVFS::fnfErr) break;
+        ASSERT_EQ(err, MacVFS::noErr);
+        std::string nm = mem.readPString(nameBuf);
+        uint8_t attr = mem.read8(pb + 30);
+        if (nm == "Sub") {
+            sawSub = true;
+            EXPECT_NE(attr & 0x10u, 0u); // directory bit
+            EXPECT_EQ(mem.read16(pb + 52), 0u); // ioDrNmFls == 0
+            EXPECT_GT(mem.read32(pb + 72), 0xA8B00000u); // live Mac timestamp
+        } else if (nm == "Notes.txt") {
+            sawNotes = true;
+            EXPECT_EQ(attr & 0x10u, 0u);
+            EXPECT_EQ(attr & 0x88u, 0x88u); // data fork open (0x08) + file open (0x80)!
+            EXPECT_EQ(mem.read32(pb + 54), 9u); // data fork len
+            EXPECT_EQ(mem.read32(pb + 64), 4u); // res fork len
+            EXPECT_GT(mem.read32(pb + 72), 0xA8B00000u);
+        }
+    }
+    EXPECT_TRUE(sawSub);
+    EXPECT_TRUE(sawNotes);
+
+    // Indexing into a file (not a directory) must return dirNFErr
+    mem.zeroBytes(pb, 128);
+    mem.write16(pb + 22, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    mem.write16(pb + 28, 1);
+    mem.write32(pb + 48, static_cast<uint32_t>(fileId));
+    EXPECT_EQ(callHFS(0xA260, 0x0009), MacVFS::dirNFErr);
+
+    // 4. PBHDelete rejects busy open file & non-empty directory with fBsyErr (-47)!
+    mem.zeroBytes(pb, 128);
+    mem.writePString(nameBuf, "Notes.txt");
+    mem.write32(pb + 18, nameBuf);
+    mem.write16(pb + 22, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    mem.write32(pb + 48, static_cast<uint32_t>(workDirId));
+    EXPECT_EQ(callHFS(0xA209), MacVFS::fBsyErr);
+    ASSERT_EQ(vfs.closeFork(dRef), MacVFS::noErr);
+
+    mem.writePString(nameBuf, "Work");
+    mem.write32(pb + 48, static_cast<uint32_t>(vfs.appDirID()));
+    EXPECT_EQ(callHFS(0xA209), MacVFS::fBsyErr); // non-empty dir
+
+    // 5. PBCatMove: cycle prevention (Work -> Sub == badMovErr), same-parent no-op, move Notes.txt -> Sub
+    mem.zeroBytes(pb, 128);
+    mem.writePString(nameBuf, "Work");
+    mem.write32(pb + 18, nameBuf);
+    mem.write16(pb + 22, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    mem.write32(pb + 36, static_cast<uint32_t>(subDirId)); // ioNewDirID = child!
+    mem.write32(pb + 48, static_cast<uint32_t>(vfs.appDirID()));
+    EXPECT_EQ(callHFS(0xA260, 0x0005), MacVFS::badMovErr);
+
+    // Move Notes.txt into its own current parent (Work) -> noErr no-op!
+    mem.zeroBytes(pb, 128);
+    mem.writePString(nameBuf, "Notes.txt");
+    mem.write32(pb + 18, nameBuf);
+    mem.write16(pb + 22, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    mem.write32(pb + 36, static_cast<uint32_t>(workDirId));
+    mem.write32(pb + 48, static_cast<uint32_t>(workDirId));
+    EXPECT_EQ(callHFS(0xA260, 0x0005), MacVFS::noErr);
+
+    // Move Notes.txt into Sub -> noErr!
+    mem.write32(pb + 36, static_cast<uint32_t>(subDirId));
+    ASSERT_EQ(callHFS(0xA260, 0x0005), MacVFS::noErr);
+
+    // 6. PBHRename: rename folder with trailing colon ("Sub:" -> "Archive:") and rename file
+    mem.zeroBytes(pb, 128);
+    mem.writePString(nameBuf, "Sub:");
+    mem.writePString(nameBuf2, "Archive:");
+    mem.write32(pb + 18, nameBuf);
+    mem.write16(pb + 22, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    mem.write32(pb + 28, nameBuf2);
+    mem.write32(pb + 48, static_cast<uint32_t>(workDirId));
+    ASSERT_EQ(callHFS(0xA20B), MacVFS::noErr);
+    EXPECT_NE(vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, workDirId, ":Archive:Notes.txt"), nullptr);
+
+    // Delete file then empty directories cleanly!
+    mem.zeroBytes(pb, 128);
+    mem.writePString(nameBuf, "Notes.txt");
+    mem.write32(pb + 18, nameBuf);
+    mem.write16(pb + 22, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    mem.write32(pb + 48, static_cast<uint32_t>(subDirId));
+    ASSERT_EQ(callHFS(0xA209), MacVFS::noErr);
+    mem.writePString(nameBuf, "Archive");
+    mem.write32(pb + 48, static_cast<uint32_t>(workDirId));
+    ASSERT_EQ(callHFS(0xA209), MacVFS::noErr);
+    mem.writePString(nameBuf, "Work");
+    mem.write32(pb + 48, static_cast<uint32_t>(vfs.appDirID()));
+    ASSERT_EQ(callHFS(0xA209), MacVFS::noErr);
+}
+
 } // namespace
 } // namespace mac

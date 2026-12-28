@@ -6,7 +6,9 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace mac {
@@ -97,6 +99,13 @@ public:
     }
     void clearWatchpoints() { watchpoints_.clear(); hitWatchpoint = false; }
     const std::vector<Watchpoint>& watchpoints() const { return watchpoints_; }
+
+    // Opt-in Live Execution Hotspot Profiler (0% overhead in hot runLoop when disabled!)
+    void setProfilerEnabled(bool enabled) { profilerEnabled_ = enabled; }
+    bool profilerEnabled() const { return profilerEnabled_; }
+    void clearProfileSamples() { profileSamples_.clear(); profileTotalSamples_ = 0; }
+    uint64_t profileTotalSamples() const { return profileTotalSamples_; }
+    std::vector<std::pair<uint32_t, uint64_t>> topHotspots(size_t maxCount = 15) const;
 
     // Execute up to maxCycles instructions in high-speed threaded dispatch loop.
     // Stops early on halt, yieldRequested, or error. Returns instructions executed.
@@ -220,6 +229,9 @@ private:
     std::unordered_set<uint32_t> breakpoints_;
     std::vector<Watchpoint> watchpoints_;
     uint32_t tempBreakpoint_ = 0;
+    bool profilerEnabled_ = false;
+    uint64_t profileTotalSamples_ = 0;
+    std::unordered_map<uint32_t, uint64_t> profileSamples_;
 };
 
 } // namespace mac

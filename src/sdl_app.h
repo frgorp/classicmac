@@ -429,6 +429,13 @@ private:
     // 68000 Debugger breakpoints, watchpoints & previous-step register snapshot for amber diff highlighting
     char m68kBpAddrHex_[32] = "";
     char m68kWpAddrHex_[32] = "";
+    bool m68kDisasmPin_ = false;
+    uint32_t m68kDisasmAddr_ = 0;
+    bool ppcDisasmPin_ = false;
+    uint32_t ppcDisasmAddr_ = 0;
+    bool ppcFocusDisasmTab_ = false;
+    std::string screenshotNotice_;
+    uint64_t screenshotNoticeUntilMs_ = 0;
     bool m68kPrevValid_ = false;
     std::array<uint32_t, 8> m68kPrevD_{};
     std::array<uint32_t, 8> m68kPrevA_{};
@@ -495,6 +502,7 @@ private:
     void triggerMountHostFolder();
     void triggerLoadShaderFile();
     void triggerSaveScreenshot();
+    bool saveQuickScreenshotPNG();
     void executeFileAction(int mode, const std::string& path);
     void saveConfigNow(bool showNotice = false);
     bool launchBuiltinPPCDemo(const std::string& name);

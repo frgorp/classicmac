@@ -469,7 +469,7 @@ bool PictDecoder::drawPictureBytes(Memory& mem, QuickDraw& qd, ColorQD& cqd,
                         dstRow[x * 4 + 2] = scanBuf[static_cast<size_t>(gOff + x)];
                         dstRow[x * 4 + 3] = scanBuf[static_cast<size_t>(bOff + x)];
                     }
-                } else if (packType == 2) {
+                } else if (packType == 2 || (pixelSize == 24 && rowBytes == width * 3)) {
                     size_t row24 = static_cast<size_t>(width) * 3u;
                     if (!br.ok(row24)) return false;
                     const uint8_t* s = br.data + br.pos;

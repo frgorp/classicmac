@@ -40,6 +40,12 @@ struct EmulatorConfig {
     bool view_small_icons = false;
     bool view_calc_folder_sizes = false;
 
+    // [datetime] (Mac OS 7.5.5 Date & Time Control Panel + Menu Bar Clock)
+    bool clock_24h = false;
+    bool show_seconds = false;
+    bool show_day_of_week = false;
+    bool flash_separators = false;
+
     // [cpu]
     bool turboSpeed = true;
     std::string cpuArch = "auto"; // "auto" | "ppc" | "68k"

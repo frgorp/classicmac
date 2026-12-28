@@ -162,7 +162,7 @@ static ClassicMenus setupClassicMenus() {
     InsertMenu(mEdit, 0);
 
     MenuHandle mView = NewMenu(kMenuView, tView);
-    addMenuStr(mView, "Zoom In/=;Zoom Out/-;Actual Size/0");
+    addMenuStr(mView, "Zoom In/=;Zoom Out/-;Actual Size/0;(-;Reader Mode");
     InsertMenu(mView, 0);
 
     MenuHandle mGo = NewMenu(kMenuGo, tGo);
@@ -174,6 +174,7 @@ static ClassicMenus setupClassicMenus() {
     InsertMenu(mBook, 0);
 
     MenuHandle mHistory = NewMenu(kMenuHistory, tHist);
+    addMenuStr(mHistory, "Clear History;(-");
     InsertMenu(mHistory, 0);
 
     MenuHandle mDebug = NewMenu(kMenuDebug, tDebug);
@@ -456,7 +457,7 @@ int main() {
         if (!visitedHistory.empty() && visitedHistory.back() == cur) return;
         if (visitedHistory.size() >= 16) {
             visitedHistory.erase(visitedHistory.begin());
-            if (mHistory) DeleteMenuItem(mHistory, 1);
+            if (mHistory) DeleteMenuItem(mHistory, 3);
         }
         visitedHistory.push_back(cur);
         if (mHistory) {
@@ -467,6 +468,14 @@ int main() {
             copyStrToPStr(sanitizeMenuLabel(label), ps);
             AppendMenu(mHistory, ps);
         }
+    };
+    auto clearVisitedHistory = [&]() {
+        if (mHistory) {
+            for (size_t i = 0; i < visitedHistory.size(); ++i) {
+                DeleteMenuItem(mHistory, 3);
+            }
+        }
+        visitedHistory.clear();
     };
     recordHistory();
 
@@ -679,6 +688,9 @@ int main() {
                 zoomLevel = 1.0f;
                 prefs.zoomLevel = zoomLevel;
                 saveClassicPrefs(prefs);
+            } else if (item == 5) {
+                web.toggleReaderMode();
+                syncCurrentTabMeta();
             }
         } else if (menuId == kMenuEdit) {
             if (item == 6) {
@@ -735,9 +747,14 @@ int main() {
                 }
             }
         } else if (menuId == kMenuHistory) {
-            if (item >= 1 && static_cast<size_t>(item) <= visitedHistory.size()) {
-                web.navigate(visitedHistory[static_cast<size_t>(item - 1)], true);
-                syncUrlBar();
+            if (item == 1) {
+                clearVisitedHistory();
+            } else if (item >= 3) {
+                size_t hIdx = static_cast<size_t>(item - 3);
+                if (hIdx < visitedHistory.size()) {
+                    web.navigate(visitedHistory[hIdx], true);
+                    syncUrlBar();
+                }
             }
         } else if (menuId == kMenuDebug) {
             if (item == 1) {
@@ -885,9 +902,10 @@ int main() {
         bool loadingNow = web.isLoading();
         int zoomPct = static_cast<int>(std::lround(zoomLevel * 100.0f));
         std::string zoomTag = (zoomPct != 100) ? (" | " + std::to_string(zoomPct) + "%") : "";
+        std::string readerTag = web.isReaderMode() ? " | Reader" : "";
         std::string st = !web.hoveredUrl().empty()
             ? ("Link: " + web.hoveredUrl())
-            : (web.statusText() + " | " + uaShortTag + zoomTag + " | " + web.buildInfo().modeShortLabel());
+            : (web.statusText() + " | " + uaShortTag + zoomTag + readerTag + " | " + web.buildInfo().modeShortLabel());
         Str255 stP;
         copyStrToPStr(st, stP);
         DrawString(stP);
@@ -1074,6 +1092,13 @@ int main() {
                     char ch = static_cast<char>(ev.message & charCodeMask);
                     bool cmd = (ev.modifiers & cmdKey) != 0;
                     if (cmd) {
+                        bool shift = (ev.modifiers & shiftKey) != 0;
+                        if (shift && (ch == 'r' || ch == 'R')) {
+                            web.toggleReaderMode();
+                            syncCurrentTabMeta();
+                            needRedraw = true;
+                            break;
+                        }
                         if (ch == 't' || ch == 'T') {
                             openNewTab(prefs.homeUrl);
                             needRedraw = true;
