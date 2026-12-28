@@ -64,6 +64,10 @@ struct EmulatorConfig {
     int menu_blink = 1;                  // 0 = Off, 1..3 blinks
     int caret_blink = 1;                 // 0 = Slow, 1 = Medium, 2 = Fast
     bool show_launcher_at_startup = false;
+    bool protectSystemFolder = false;
+    bool protectAppsFolder = false;
+    bool warnImproperShutdown = false;
+    bool showDesktopInBackground = true;
 
     // [input] (Mouse & Keyboard control panel)
     int double_click_speed = 1;          // 0 = Slow, 1 = Medium, 2 = Fast

@@ -6783,3 +6783,107 @@ TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint29) {
     web.navigate("https://smoke29.classic.example/#dest", true);
     EXPECT_GT(web.scrollY(), 0);
 }
+
+TEST_F(BrowserRenderingFixture, TextWrapEllipticalRadiusDashedDoubleOutlineAndMediaQueries) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s30-css",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; }"
+        ".ell { width:140px; height:40px; margin:8px 14px; background:#eff6ff; border:2px solid #2563eb; border-radius:40px / 16px; outline:3px dashed #f59e0b; outline-offset:4px; }"
+        ".dbl { width:140px; height:30px; margin:14px 14px; background:#fef2f2; outline:4px double #dc2626; outline-offset:2px; }"
+        ".mq { width:120px; height:18px; margin:6px 14px; background:#94a3b8; }"
+        "@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) { .mq { background:#10b981; } }"
+        ".tw { text-wrap: balance; font-size:14px; }"
+        "</style></head><body>"
+        "<div class='ell'></div>"
+        "<div class='dbl'></div>"
+        "<div class='mq'></div>"
+        "<h2 class='tw'>Balanced Classic MacWeb Headline Typography</h2>"
+        "<script>window.twSup = CSS.supports('text-wrap', 'balance');</script>"
+        "</body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.twSup"), "true");
+    // Rounded amber dashed outline around .ell (contains both amber and white gaps)
+    EXPECT_TRUE(hasRGBNear(qd, 30, 0, 130, 10, 0xf5, 0x9e, 0x0b, 24));
+    EXPECT_TRUE(hasRGBNear(qd, 30, 1, 130, 6, 0xff, 0xff, 0xff, 10));
+    // Double crimson outline around .dbl
+    EXPECT_TRUE(hasRGBNear(qd, 20, 56, 140, 68, 0xdc, 0x26, 0x26, 24));
+    // @media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) turns .mq emerald
+    EXPECT_TRUE(hasRGBNear(qd, 20, 104, 120, 128, 0x10, 0xb9, 0x81, 20));
+}
+
+TEST_F(BrowserRenderingFixture, WebCryptoGenerateExportImportJwkAndRawRoundTrip) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s30-crypto",
+        "<!DOCTYPE html><html><body><script>"
+        "crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']).then(function(k) {"
+        "  return Promise.all([crypto.subtle.exportKey('raw', k), crypto.subtle.exportKey('jwk', k)]);"
+        "}).then(function(res) {"
+        "  var rawLen = res[0].byteLength;"
+        "  var jwk = res[1];"
+        "  return crypto.subtle.importKey('jwk', jwk, { name: 'AES-GCM' }, true, ['encrypt', 'decrypt']).then(function(k2) {"
+        "    return crypto.subtle.exportKey('raw', k2).then(function(r2) {"
+        "      var u1 = new Uint8Array(res[0]), u2 = new Uint8Array(r2);"
+        "      var same = (u1.length === u2.length);"
+        "      for (var i = 0; i < u1.length; i++) if (u1[i] !== u2[i]) same = false;"
+        "      window.out = [rawLen, jwk.kty, jwk.alg, jwk.ext, same].join('|');"
+        "    });"
+        "  });"
+        "});"
+        "crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, true, ['sign', 'verify']).then(function(hk) {"
+        "  return crypto.subtle.exportKey('jwk', hk);"
+        "}).then(function(hj) {"
+        "  window.hmacAlg = hj.kty + ':' + hj.alg;"
+        "});"
+        "</script></body></html>", true);
+    web.poll();
+    EXPECT_EQ(web.evalConsole("window.out"), "32|oct|A256GCM|true|true");
+    EXPECT_EQ(web.evalConsole("window.hmacAlg"), "oct:HS256");
+}
+
+TEST_F(BrowserRenderingFixture, DomExceptionCodesAbortSignalReasonAndDialogRequestClose) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s30-domex",
+        "<!DOCTYPE html><html><body><dialog id='d'>Hi</dialog><script>"
+        "var de1 = new DOMException('missing', 'NotFoundError');"
+        "var de2 = new DOMException('aborted', 'AbortError');"
+        "var de3 = new DOMException('dup', 'HierarchyRequestError');"
+        "var s = AbortSignal.abort('user-stop');"
+        "var c = new AbortController(); c.abort('timeout-hit');"
+        "var d = document.getElementById('d');"
+        "d.showModal();"
+        "var block = true;"
+        "d.addEventListener('cancel', function(e) { if (block) e.preventDefault(); });"
+        "d.requestClose('nope');"
+        "var stillOpen = d.open;"
+        "block = false;"
+        "d.requestClose('done');"
+        "window.out = ["
+        "  de1.code, DOMException.NOT_FOUND_ERR, de2.code, DOMException.ABORT_ERR, de3.code,"
+        "  s.aborted, s.reason, c.signal.aborted, c.signal.reason,"
+        "  stillOpen, d.open, d.returnValue"
+        "].join('|');"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("window.out"),
+              "8|8|20|20|3|true|user-stop|true|timeout-hit|true|false|done");
+}
+
+TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint30) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://smoke30.classic.example/",
+        "<!DOCTYPE html><html><head><style>"
+        ".ok { width:140px; height:24px; background:#22c55e; border-radius:20px / 10px; text-wrap:balance; }"
+        "</style></head><body style='visibility:hidden;'>"
+        "<div class='ok'></div>"
+        "<form action='/search'><textarea rows='1' name='q'>mac</textarea></form>"
+        "<div style='height:480px;'></div><h2 id='dest'>Dest</h2>"
+        "<script>"
+        "var s = document.createElement('style'); s.textContent = 'body { visibility: visible !important; }';"
+        "document.getElementsByTagName('HEAD')[0].appendChild(s);"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 30, 8, 120, 20, 0x22, 0xc5, 0x5e, 16));
+    EXPECT_GT(web.findFragmentY("dest"), 420);
+    web.navigate("https://smoke30.classic.example/#dest", true);
+    EXPECT_GT(web.scrollY(), 0);
+}

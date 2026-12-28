@@ -8,6 +8,8 @@
 #include "m68k_asm.h"
 #include "../apps/macpaint/src/macpaint_core.h"
 #include "../apps/simpletext/src/simpletext_core.h"
+#include "../apps/calculator/src/calculator_core.h"
+#include "../apps/movieplayer/src/movieplayer_core.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -11950,6 +11952,252 @@ TEST(ToolboxAppsTest, ToolboxStopApplicationRestoresColorCLUTOriginAndClipS29) {
     EXPECT_EQ(qd.state().clipRect.top, 0);
     EXPECT_EQ(qd.state().clipRect.right, static_cast<int16_t>(mem.screenWidth()));
     EXPECT_EQ(qd.state().clipRect.bottom, static_cast<int16_t>(mem.screenHeight()));
+}
+
+TEST(ToolboxAppsTest, StandaloneCalculatorCoreModesMemoryTapeAndRegionalS30) {
+    calculator_app::CalculatorEngine calc;
+    calc.inputDigit('1'); calc.inputDigit('2'); calc.inputDigit('3'); calc.inputDigit('4');
+    calc.inputDecimal(); calc.inputDigit('5'); calc.inputDigit('6');
+    EXPECT_EQ(calc.formattedDisplay(), "1,234.56");
+    calc.setRegionalFormat({',', '.'});
+    EXPECT_EQ(calc.formattedDisplay(), "1.234,56");
+    calc.setRegionalFormat({'.', ','});
+
+    calc.memoryAdd();
+    calc.resetAll();
+    calc.memoryRecall();
+    EXPECT_NEAR(calc.value(), 1234.56, 1e-6);
+    EXPECT_TRUE(calc.hasMemory());
+    calc.memorySub();
+    EXPECT_FALSE(calc.hasMemory());
+
+    // Scientific trig, power, factorial & Paper Tape
+    calc.setMode(calculator_app::CalcMode::Scientific);
+    calc.setDegrees(true);
+    calc.clearEntry(); calc.inputDigit('3'); calc.inputDigit('0'); calc.applyUnary("sin");
+    EXPECT_NEAR(calc.value(), 0.5, 1e-9);
+    calc.clearEntry(); calc.inputDigit('2'); calc.inputOp('^'); calc.inputDigit('1'); calc.inputDigit('0'); calc.equals();
+    EXPECT_NEAR(calc.value(), 1024.0, 1e-9);
+    calc.clearEntry(); calc.inputDigit('5'); calc.applyUnary("fact");
+    EXPECT_NEAR(calc.value(), 120.0, 1e-9);
+    EXPECT_GE(calc.tape().size(), 3u);
+
+    // Divide-by-zero error & clear
+    calc.clearEntry(); calc.inputDigit('9'); calc.inputOp('/'); calc.inputDigit('0'); calc.equals();
+    EXPECT_TRUE(calc.hasError());
+    calc.clearEntry();
+    EXPECT_FALSE(calc.hasError());
+
+    // UI render check
+    calc.populateDemoSession();
+    std::vector<uint8_t> rgba;
+    int uw = 0, uh = 0;
+    calc.renderUI(rgba, uw, uh);
+    EXPECT_EQ(uw, calculator_app::CalculatorEngine::kWinW);
+    EXPECT_EQ(uh, calculator_app::CalculatorEngine::kWinH);
+    EXPECT_EQ(rgba.size(), static_cast<size_t>(uw * uh * 4));
+}
+
+TEST(ToolboxAppsTest, StandaloneMoviePlayerCoreClipsScrubberLoopAndQualityS30) {
+    movieplayer_app::MoviePlayerEngine player;
+    player.setClip(movieplayer_app::ClipKind::BoingGlobe);
+    player.setQuality(movieplayer_app::Quality::Best);
+    player.setLoop(true);
+    player.seekFraction(0.5);
+    int mid = player.frame();
+    EXPECT_GT(mid, 50);
+    EXPECT_LT(mid, 70);
+    player.stepForward();
+    EXPECT_EQ(player.frame(), mid + 1);
+    player.stepBack();
+    EXPECT_EQ(player.frame(), mid);
+
+    // Loop wrap at end
+    player.setFrame(player.totalFrames() - 1);
+    player.setPlaying(true);
+    player.advanceFrame();
+    EXPECT_EQ(player.frame(), 0);
+
+    // Non-looping stops at last frame
+    player.setLoop(false);
+    player.setFrame(player.totalFrames() - 1);
+    player.advanceFrame();
+    EXPECT_EQ(player.frame(), player.totalFrames() - 1);
+    EXPECT_FALSE(player.isPlaying());
+
+    // All 3 procedural clips render valid non-empty RGB frames
+    for (int c = 0; c < 3; ++c) {
+        player.setClip(static_cast<movieplayer_app::ClipKind>(c));
+        std::vector<uint8_t> rgb;
+        int vw = 0, vh = 0;
+        player.renderVideoFrame(rgb, vw, vh);
+        EXPECT_EQ(vw, movieplayer_app::MoviePlayerEngine::kVideoW);
+        EXPECT_EQ(vh, movieplayer_app::MoviePlayerEngine::kVideoH);
+        EXPECT_EQ(rgb.size(), static_cast<size_t>(vw * vh * 3));
+    }
+
+    // Play/Pause UI click toggle + UI render check
+    player.populateDemoState();
+    std::vector<uint8_t> rgba;
+    int uw = 0, uh = 0;
+    player.renderUI(rgba, uw, uh);
+    EXPECT_EQ(uw, movieplayer_app::MoviePlayerEngine::kWinW);
+    EXPECT_EQ(uh, movieplayer_app::MoviePlayerEngine::kWinH);
+    EXPECT_TRUE(player.handleUIClick(24, 336)); // Play/Pause button
+    EXPECT_FALSE(player.isPlaying());
+}
+
+TEST(ToolboxAppsTest, DragManagerFullLifecycleAndBoundsS30) {
+    // Verifies 68k Drag Manager (_DragDispatch 0xABED) full lifecycle:
+    // NewDrag, AddDragItemFlavor, CountDragItems, GetDragItemReferenceNumber,
+    // GetFlavorType, GetFlavorFlags, GetFlavorDataSize, GetFlavorData,
+    // SetDragItemBounds, GetDragItemBounds, TrackDrag, DisposeDrag, badDragRefErr (-1850).
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t DRAG = -300, CNT = -304, IREF = -308, FTYPE = -312, FFLAGS = -316;
+    constexpr int16_t FSIZE = -320, GSIZE = -324, B_IN = -336, B_OUT = -348;
+    constexpr int16_t EV = -372, ATTRS = -376, ERR_NEW = -380, ERR_DISP = -382, ERR_BAD = -384;
+    constexpr int16_t OUT_DATA = -420;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+
+    // NewDrag(&DRAG)
+    a.clrW_to_sp(); a.pea_a5(DRAG); a.moveq(0x05, 0); a.trap(0xABED);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_NEW);
+
+    // AddDragItemFlavor(DRAG, 0x42, 'TEXT', "DragS30!", 8, 0x05)
+    a.clrW_to_sp(); a.moveL_a5_to_sp(DRAG); a.moveL_imm_to_sp(0x42u);
+    a.moveL_imm_to_sp(fourCC("TEXT")); a.pea_pc("drag_payload");
+    a.moveL_imm_to_sp(8u); a.moveL_imm_to_sp(0x05u);
+    a.moveq(0x07, 0); a.trap(0xABED); a.moveW_from_sp(0);
+
+    // CountDragItems & GetDragItemReferenceNumber(1)
+    a.clrW_to_sp(); a.moveL_a5_to_sp(DRAG); a.pea_a5(CNT);
+    a.moveq(0x0E, 0); a.trap(0xABED); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(DRAG); a.moveW_imm_to_sp(1); a.pea_a5(IREF);
+    a.moveq(0x0F, 0); a.trap(0xABED); a.moveW_from_sp(0);
+
+    // GetFlavorType(1), GetFlavorFlags, GetFlavorDataSize, GetFlavorData
+    a.clrW_to_sp(); a.moveL_a5_to_sp(DRAG); a.moveL_a5_to_sp(IREF); a.moveW_imm_to_sp(1); a.pea_a5(FTYPE);
+    a.moveq(0x11, 0); a.trap(0xABED); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(DRAG); a.moveL_a5_to_sp(IREF); a.moveL_imm_to_sp(fourCC("TEXT")); a.pea_a5(FFLAGS);
+    a.moveq(0x12, 0); a.trap(0xABED); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(DRAG); a.moveL_a5_to_sp(IREF); a.moveL_imm_to_sp(fourCC("TEXT")); a.pea_a5(FSIZE);
+    a.moveq(0x13, 0); a.trap(0xABED); a.moveW_from_sp(0);
+    a.moveL_imm_d(16u, 0); a.moveL_d_a5(0, GSIZE);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(DRAG); a.moveL_a5_to_sp(IREF); a.moveL_imm_to_sp(fourCC("TEXT"));
+    a.pea_a5(OUT_DATA); a.pea_a5(GSIZE); a.clrL_to_sp();
+    a.moveq(0x14, 0); a.trap(0xABED); a.moveW_from_sp(0);
+
+    // SetDragItemBounds / GetDragItemBounds
+    a.moveW_imm_a5(10, B_IN + 0); a.moveW_imm_a5(20, B_IN + 2);
+    a.moveW_imm_a5(50, B_IN + 4); a.moveW_imm_a5(90, B_IN + 6);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(DRAG); a.moveL_a5_to_sp(IREF); a.pea_a5(B_IN);
+    a.moveq(0x16, 0); a.trap(0xABED); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(DRAG); a.moveL_a5_to_sp(IREF); a.pea_a5(B_OUT);
+    a.moveq(0x15, 0); a.trap(0xABED); a.moveW_from_sp(0);
+
+    // TrackDrag + GetDragAttributes
+    a.moveW_imm_a5(120, EV + 10); a.moveW_imm_a5(240, EV + 12);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(DRAG); a.pea_a5(EV); a.clrL_to_sp();
+    a.moveq(0x0D, 0); a.trap(0xABED); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(DRAG); a.pea_a5(ATTRS);
+    a.moveq(0x19, 0); a.trap(0xABED); a.moveW_from_sp(0);
+
+    // DisposeDrag -> second DisposeDrag returns kBadDragRefErr (-1850)
+    a.clrW_to_sp(); a.moveL_a5_to_sp(DRAG); a.moveq(0x06, 0); a.trap(0xABED);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_DISP);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(DRAG); a.moveq(0x06, 0); a.trap(0xABED);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_BAD);
+
+    a.trap(0xA9F4);
+    a.label("drag_payload");
+    a.emitBytes("DragS30!", 8);
+    a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("DragS30Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_NEW))), 0);
+    EXPECT_EQ(mem.read16(at(CNT)), 1u);
+    EXPECT_EQ(mem.read32(at(IREF)), 0x42u);
+    EXPECT_EQ(mem.read32(at(FTYPE)), fourCC("TEXT"));
+    EXPECT_EQ(mem.read32(at(FFLAGS)), 0x05u);
+    EXPECT_EQ(mem.read32(at(FSIZE)), 8u);
+    EXPECT_EQ(mem.read32(at(GSIZE)), 8u);
+    std::string got;
+    for (int i = 0; i < 8; ++i) got.push_back(static_cast<char>(mem.read8(at(OUT_DATA + i))));
+    EXPECT_EQ(got, "DragS30!");
+    MacRect rb = mem.readRect(at(B_OUT));
+    EXPECT_EQ(rb.top, 10); EXPECT_EQ(rb.left, 20); EXPECT_EQ(rb.bottom, 50); EXPECT_EQ(rb.right, 90);
+    EXPECT_NE(mem.read32(at(ATTRS)) & 0x0001u, 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_DISP))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_BAD))), -1850);
+}
+
+TEST(ToolboxAppsTest, FindFolderAllSystem755ConstantsS30) {
+    // Verifies 68k FindFolder (0xA823 sel=0) resolves all standard Mac OS 7.5.5 folder constants
+    // including Sprint 30 additions 'asup' (Application Support), 'cont'/'cmnu', and 'empt'.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    static const uint32_t kTypes[] = {
+        fourCC("asup"), fourCC("cont"), fourCC("cmnu"), fourCC("shdf"),
+        fourCC("strt"), fourCC("font"), fourCC("desk"), fourCC("trsh"),
+        fourCC("pref"), fourCC("extn"), fourCC("ctrl"), fourCC("amnu"),
+        fourCC("prnt"), fourCC("empt"), fourCC("macs")
+    };
+    constexpr int kCount = static_cast<int>(sizeof(kTypes) / sizeof(kTypes[0]));
+    constexpr int16_t OUT_VREF = -300;
+    constexpr int16_t OUT_BASE = -500; // err(2), dirID(4) per entry -> 8 bytes stride
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+    for (int i = 0; i < kCount; ++i) {
+        int16_t off = static_cast<int16_t>(OUT_BASE + i * 8);
+        a.clrW_to_sp();
+        a.moveW_imm_to_sp(static_cast<int16_t>(-32768)); // kOnSystemDisk
+        a.moveL_imm_to_sp(kTypes[i]);
+        a.moveW_imm_to_sp(0x0000); // createFolder = false (must be pre-created!)
+        a.pea_a5(OUT_VREF);
+        a.pea_a5(static_cast<int16_t>(off + 2));
+        a.moveq(0, 0); a.trap(0xA823);
+        a.moveW_from_sp(0); a.moveW_d_a5(0, off);
+    }
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("FoldS30Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    for (int i = 0; i < kCount; ++i) {
+        uint32_t base = a5 + static_cast<uint32_t>(OUT_BASE + i * 8);
+        EXPECT_EQ(static_cast<int16_t>(mem.read16(base)), 0) << "index=" << i;
+        EXPECT_GT(static_cast<int32_t>(mem.read32(base + 2)), 0) << "index=" << i;
+    }
+    // 'cont' (1) and 'cmnu' (2) map to the same Contextual Menu Items directory
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(OUT_BASE + 1 * 8 + 2)),
+              mem.read32(a5 + static_cast<uint32_t>(OUT_BASE + 2 * 8 + 2)));
+    // 'empt' (13) and 'trsh' (7) map to Trash
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(OUT_BASE + 13 * 8 + 2)),
+              mem.read32(a5 + static_cast<uint32_t>(OUT_BASE + 7 * 8 + 2)));
 }
 
 } // namespace

@@ -603,10 +603,12 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     };
     desktop_.onAppExited = [this]() {
         texDirty_ = true;
+        lastAutoFitW_ = 0;
+        lastAutoFitH_ = 0;
         if (window_ && autoFitResolution_ && !immersiveMode_) {
             int cw = 0, ch = 0;
             SDL_GetWindowSize(window_, &cw, &ch);
-            syncAutoFitResolution(cw, ch);
+            syncAutoFitResolution(cw, ch, /*force=*/true);
         }
     };
     if (!opts_.sharedDir.empty()) {
@@ -645,6 +647,10 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     desktop_.setMenuBlinkCount(cfg.menu_blink);
     desktop_.setCaretBlinkRate(cfg.caret_blink);
     desktop_.setShowLauncherAtStartup(cfg.show_launcher_at_startup);
+    desktop_.setProtectSystemFolder(cfg.protectSystemFolder);
+    desktop_.setProtectAppsFolder(cfg.protectAppsFolder);
+    desktop_.setWarnImproperShutdown(cfg.warnImproperShutdown);
+    desktop_.setShowDesktopInBackground(cfg.showDesktopInBackground);
     // [input] Mouse & Keyboard control panel: double-click speed, key repeat rate / delay
     desktop_.setDoubleClickSpeed(cfg.double_click_speed);
     desktop_.setKeyRepeatRate(cfg.key_repeat_rate);
@@ -1245,9 +1251,9 @@ bool ClassicMacApp::currentAppNeedsAspectLock() const {
     return desktop_.isRunning68kApp() || desktop_.isRunningPPCApp();
 }
 
-void ClassicMacApp::syncAutoFitResolution(int winW, int winH) {
+void ClassicMacApp::syncAutoFitResolution(int winW, int winH, bool force) {
     if (!autoFitResolution_ || immersiveMode_) return;
-    if (currentAppNeedsAspectLock()) return;
+    if (!force && currentAppNeedsAspectLock()) return;
     int pad = bezel_ ? 24 : 0;
     int targetW = std::clamp((winW - pad) & ~1, 512, static_cast<int>(MAX_DISPLAY_WIDTH));
     int targetH = std::clamp(winH - menuBarH_ - statusBarH_ - pad, 342, static_cast<int>(MAX_DISPLAY_HEIGHT));
@@ -1400,6 +1406,10 @@ void ClassicMacApp::saveConfigNow(bool showNotice) {
     cfg.menu_blink = desktop_.menuBlinkCount();
     cfg.caret_blink = desktop_.caretBlinkRate();
     cfg.show_launcher_at_startup = desktop_.showLauncherAtStartup();
+    cfg.protectSystemFolder = desktop_.protectSystemFolder();
+    cfg.protectAppsFolder = desktop_.protectAppsFolder();
+    cfg.warnImproperShutdown = desktop_.warnImproperShutdown();
+    cfg.showDesktopInBackground = desktop_.showDesktopInBackground();
     cfg.double_click_speed = desktop_.doubleClickSpeed();
     cfg.key_repeat_rate = desktop_.keyRepeatRate();
     cfg.key_repeat_delay = desktop_.keyRepeatDelay();

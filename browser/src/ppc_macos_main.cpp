@@ -504,6 +504,131 @@ static bool saveTextViaStandardPutFile(const std::string& promptText, const std:
     return true;
 }
 
+static bool openFindModalDialog(const std::string& initialQuery, std::string& outQuery, bool& matchCase) {
+    short sw = static_cast<short>(qd.screenBits.bounds.right - qd.screenBits.bounds.left);
+    short sh = static_cast<short>(qd.screenBits.bounds.bottom - qd.screenBits.bounds.top);
+    const short dw = 380;
+    const short dh = 128;
+    short dl = static_cast<short>(std::max<int>(16, (sw - dw) / 2));
+    short dt = static_cast<short>(std::max<int>(40, (sh - dh) / 3));
+    Rect dBounds = {dt, dl, static_cast<short>(dt + dh), static_cast<short>(dl + dw)};
+    Str255 dTitle;
+    copyStrToPStr("Find", dTitle);
+    short procId = documentProc;
+#if defined(TARGET_OS_MAC) || defined(__RETRO68__) || defined(macintosh)
+    procId = dBoxProc;
+#endif
+    WindowPtr dlg = NewCWindow(nullptr, &dBounds, dTitle, true, procId,
+                               reinterpret_cast<WindowPtr>(-1L), false, 0);
+    if (!dlg) return false;
+
+    GrafPtr savedPort = nullptr;
+    GetPort(&savedPort);
+    SetPort(dlg);
+
+    Rect rField = {38, 16, 54, static_cast<short>(dw - 16)};
+    Rect rFieldFrame = {36, 14, 56, static_cast<short>(dw - 14)};
+    TEHandle te = TENew(&rField, &rField);
+    if (te && !initialQuery.empty()) {
+        TESetText(initialQuery.data(), static_cast<long>(initialQuery.size()), te);
+        TESetSelect(0, (*te)->teLength, te);
+    }
+    if (te) TEActivate(te);
+
+    Rect rCase   = {64, 14, 80, 140};
+    Rect rCancel = {92, static_cast<short>(dw - 170), 112, static_cast<short>(dw - 96)};
+    Rect rFind   = {92, static_cast<short>(dw - 84),  112, static_cast<short>(dw - 14)};
+    Str255 tCase, tCancel, tFind;
+    copyStrToPStr("Match Case", tCase);
+    copyStrToPStr("Cancel", tCancel);
+    copyStrToPStr("Find", tFind);
+    ControlHandle cCase   = NewControl(dlg, &rCase,   tCase,   true, matchCase ? 1 : 0, 0, 1, checkBoxProc, 0);
+    ControlHandle cCancel = NewControl(dlg, &rCancel, tCancel, true, 0, 0, 1, pushButProc, 0);
+    ControlHandle cFind   = NewControl(dlg, &rFind,   tFind,   true, 0, 0, 1, pushButProc, 0);
+
+    auto drawDlg = [&]() {
+        SetPort(dlg);
+        Rect full = dlg->portRect;
+        EraseRect(&full);
+        Str255 prompt;
+        copyStrToPStr("Find text on page:", prompt);
+        MoveTo(16, 24);
+        DrawString(prompt);
+        FrameRect(&rFieldFrame);
+        if (te) TEUpdate(&rField, te);
+        DrawControls(dlg);
+        Rect ring = {static_cast<short>(rFind.top - 3), static_cast<short>(rFind.left - 3),
+                     static_cast<short>(rFind.bottom + 3), static_cast<short>(rFind.right + 3)};
+        FrameRect(&ring);
+    };
+    drawDlg();
+
+    bool accepted = false;
+    bool done = false;
+    EventRecord dev;
+    while (!done) {
+        if (WaitNextEvent(everyEvent, &dev, 2, nullptr)) {
+            if (dev.what == updateEvt) {
+                WindowPtr uw = reinterpret_cast<WindowPtr>(dev.message);
+                BeginUpdate(uw);
+                if (uw == dlg) drawDlg();
+                EndUpdate(uw);
+            } else if (dev.what == mouseDown) {
+                WindowPtr hitW = nullptr;
+                short part = FindWindow(dev.where, &hitW);
+                if (hitW == dlg && part == inContent) {
+                    Point local = dev.where;
+                    SetPort(dlg);
+                    GlobalToLocal(&local);
+                    ControlHandle hitC = nullptr;
+                    if (FindControl(local, dlg, &hitC)) {
+                        if (TrackControl(hitC, local, nullptr)) {
+                            if (hitC == cCase) {
+                                short nv = GetControlValue(cCase) ? 0 : 1;
+                                SetControlValue(cCase, nv);
+                                matchCase = (nv != 0);
+                            } else if (hitC == cFind) {
+                                accepted = true;
+                                done = true;
+                            } else if (hitC == cCancel) {
+                                accepted = false;
+                                done = true;
+                            }
+                        }
+                    } else if (te && PtInRect(local, &rFieldFrame)) {
+                        TEClick(local, (dev.modifiers & shiftKey) != 0, te);
+                    }
+                }
+            } else if (dev.what == keyDown || dev.what == autoKey) {
+                char ch = static_cast<char>(dev.message & charCodeMask);
+                if (ch == '\r' || ch == '\n' || ch == 3) {
+                    accepted = true;
+                    done = true;
+                } else if (ch == 27 || ((dev.modifiers & cmdKey) != 0 && ch == '.')) {
+                    accepted = false;
+                    done = true;
+                } else if (te) {
+                    SetPort(dlg);
+                    TEKey(ch, te);
+                    EraseRect(&rField);
+                    TEUpdate(&rField, te);
+                }
+            }
+        }
+    }
+
+    if (accepted && te) {
+        Handle ch = TEGetText(te);
+        short len = (*te)->teLength;
+        if (ch && *ch && len > 0) outQuery.assign(*ch, static_cast<size_t>(len));
+        else outQuery.clear();
+    }
+    if (te) TEDispose(te);
+    DisposeWindow(dlg);
+    if (savedPort) SetPort(savedPort);
+    return accepted;
+}
+
 static void printCurrentPage(GWorldPtr pageGw, int renderW, int renderH) {
     if (!pageGw || renderW <= 0 || renderH <= 0) return;
     PrOpen();
@@ -1035,7 +1160,13 @@ int main() {
             }
         } else if (menuId == kMenuEdit) {
             if (item == 6) {
-                openFindBar();
+                std::string q;
+                bool matchCase = false;
+                if (openFindModalDialog(getFindText(), q, matchCase) && !q.empty()) {
+                    if (teFind) TESetText(q.data(), static_cast<long>(q.size()), teFind);
+                    web.findInPage(q);
+                    needRedraw = true;
+                }
             } else if (item == 7) {
                 if (web.findMatchCount() > 0) web.findNext();
                 else openFindBar();

@@ -913,8 +913,8 @@ public:
     // Mac OS 7.5.5 Centered Window Placement (menu bar + title bar + Control Strip aware)
     MacPoint centeredWindowPos(int w, int h, int cascadeIdx = 0) const;
 
-    // Mac OS 7.5.5 Desktop Pictures / Wallpapers (6 clean-room procedural presets + custom image)
-    static constexpr int wallpaperPresetCount() { return 7; }
+    // Mac OS 7.5.5 Desktop Pictures / Wallpapers (8 clean-room procedural presets + custom image)
+    static constexpr int wallpaperPresetCount() { return 9; }
     static const char* wallpaperPresetIdAt(int idx);
     static const char* wallpaperPresetNameAt(int idx);
     const std::string& wallpaper() const { return wallpaper_; }
@@ -926,6 +926,17 @@ public:
     int desktopPatternsTab() const { return patternsTab_; }
     void setDesktopPatternsTab(int tab);
     int wallpaperBrowserIndex() const { return wallpaperBrowserIdx_; }
+
+    // Mac OS 7.5.5 General Controls Folder Protection & Preferences
+    bool protectSystemFolder() const { return protectSystemFolder_; }
+    void setProtectSystemFolder(bool on) { protectSystemFolder_ = on; dirty_ = true; }
+    bool protectAppsFolder() const { return protectAppsFolder_; }
+    void setProtectAppsFolder(bool on) { protectAppsFolder_ = on; dirty_ = true; }
+    bool warnImproperShutdown() const { return warnImproperShutdown_; }
+    void setWarnImproperShutdown(bool on) { warnImproperShutdown_ = on; dirty_ = true; }
+    bool showDesktopInBackground() const { return showDesktopInBackground_; }
+    void setShowDesktopInBackground(bool on) { showDesktopInBackground_ = on; dirty_ = true; }
+    std::vector<std::string> contextMenuLabels() const;
 
     // Mac OS 7.5.5 Speech Control Panel (PlainTalk Voice, Speaking Rate & Talking Alerts)
     void openSpeechPanel();
@@ -1508,6 +1519,10 @@ private:
     int savedAppDisplayW_ = 512;
     int savedAppDisplayH_ = 342;
     bool savedAppColorMode_ = true;
+    bool protectSystemFolder_ = false;
+    bool protectAppsFolder_ = false;
+    bool warnImproperShutdown_ = false;
+    bool showDesktopInBackground_ = true;
     bool confirmEmptyTrash_ = true;
 
     // Speech control panel state

@@ -227,6 +227,9 @@ void PPCToolbox::reset() {
     balloonShowing_ = false;
     lastSpokenText_.clear();
     speechChannels_.clear();
+    smFontForce_ = 0;
+    smIntlForce_ = 0;
+    smKeyScript_ = 0;
     outputVolume_ = 0x01000100u;
     sysBeepVolume_ = 0x01000100u;
     sysBeepState_ = 1;
@@ -5185,6 +5188,43 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("DisposeCTable",  [](PPCToolbox& tb) { tb.cqd_.disposeCTable(tb.argU32(0)); });
     reg("Color2Index",    [](PPCToolbox& tb) { tb.retU32(tb.cqd_.color2Index(readMacRGB(tb.mem_, tb.argU32(0)))); });
     reg("Index2Color",    [](PPCToolbox& tb) { writeMacRGB(tb.mem_, tb.argU32(1), tb.cqd_.index2Color(tb.argU32(0))); });
+    reg("InvertColor",    [](PPCToolbox& tb) {
+        uint32_t ptr = tb.argU32(0);
+        if (!ptr) return;
+        MacRGB16 c = readMacRGB(tb.mem_, ptr);
+        tb.cqd_.invertColor(c);
+        writeMacRGB(tb.mem_, ptr, c);
+    });
+    reg("RealColor",      [](PPCToolbox& tb) { tb.retBool(tb.cqd_.realColor(readMacRGB(tb.mem_, tb.argU32(0)))); });
+    reg("GetSubTable",    [](PPCToolbox& tb) {
+        uint32_t myH = tb.argU32(0), targetH = tb.argU32(2);
+        if (!myH || !targetH) return;
+        uint32_t mp = tb.mem_.derefHandle(myH), tp = tb.mem_.derefHandle(targetH);
+        uint32_t mSz = tb.mem_.getHandleSize(myH), tSz = tb.mem_.getHandleSize(targetH);
+        if (!mp || !tp || mSz < 8u || tSz < 8u) return;
+        int mCnt = std::min<int>(static_cast<int>(tb.mem_.read16(mp + 6u)) + 1, 256);
+        int tCnt = std::min<int>(static_cast<int>(tb.mem_.read16(tp + 6u)) + 1, 256);
+        mCnt = std::min<int>(mCnt, static_cast<int>((mSz - 8u) / 8u));
+        tCnt = std::min<int>(tCnt, static_cast<int>((tSz - 8u) / 8u));
+        for (int i = 0; i < mCnt; ++i) {
+            uint32_t me = mp + 8u + static_cast<uint32_t>(i) * 8u;
+            int mr = static_cast<int>(tb.mem_.read16(me + 2u) >> 8);
+            int mg = static_cast<int>(tb.mem_.read16(me + 4u) >> 8);
+            int mb = static_cast<int>(tb.mem_.read16(me + 6u) >> 8);
+            uint32_t bestDist = 0xFFFFFFFFu;
+            uint16_t bestVal = 0;
+            for (int j = 0; j < tCnt; ++j) {
+                uint32_t te = tp + 8u + static_cast<uint32_t>(j) * 8u;
+                int tr = static_cast<int>(tb.mem_.read16(te + 2u) >> 8);
+                int tg = static_cast<int>(tb.mem_.read16(te + 4u) >> 8);
+                int tbb = static_cast<int>(tb.mem_.read16(te + 6u) >> 8);
+                int dr = mr - tr, dg = mg - tg, db = mb - tbb;
+                uint32_t dist = static_cast<uint32_t>(dr * dr + dg * dg + db * db);
+                if (dist < bestDist) { bestDist = dist; bestVal = tb.mem_.read16(te + 0u); }
+            }
+            tb.mem_.write16(me + 0u, bestVal);
+        }
+    });
     reg("MakeITable",     [](PPCToolbox& tb) { tb.cqd_.makeITable(tb.argU32(0), tb.argU32(1), tb.argI16(2)); });
     reg("SetEntries",     [](PPCToolbox& tb) { tb.cqd_.setEntries(tb.argI16(0), tb.argI16(1), tb.argU32(2)); });
     reg("QDError",        [](PPCToolbox& tb) { tb.retI16(tb.cqd_.qdError()); });
@@ -6249,6 +6289,164 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         if (uint32_t outP = tb.argU32(2)) tb.mem_.write32(outP, static_cast<uint32_t>(std::max<int32_t>(0, len)));
         tb.retU32(0u); // ScriptRunStatus {script=smRoman(0), variant=0}
     });
+    // ---- Script Manager & Text Utilities (parity with 68k Sprint 28) ----
+    reg("GetScriptManagerVariable", [](PPCToolbox& tb) {
+        int16_t varSel = tb.argI16(0);
+        int32_t val = 0;
+        switch (varSel) {
+            case 0:  val = 0x0755; break;                  // smVersion (System 7.5.5)
+            case 4:  val = 1; break;                       // smEnabled (Roman)
+            case 8:  val = tb.smFontForce_; break;         // smFontForce
+            case 10: val = tb.smIntlForce_; break;         // smIntlForce
+            case 22: val = tb.smKeyScript_; break;         // smKeyScript
+            case 24: val = MacVFS::SYS_RES_REFNUM; break;  // smSysRef
+            case 34: val = 0x00001000; break;              // smCharPortion (0.1 Fixed)
+            default: val = 0; break;
+        }
+        tb.retU32(static_cast<uint32_t>(val));
+    });
+    reg("SetScriptManagerVariable", [](PPCToolbox& tb) {
+        int16_t varSel = tb.argI16(0);
+        int32_t param = tb.argI32(1);
+        if (varSel == 8)       tb.smFontForce_ = param ? -1 : 0;
+        else if (varSel == 10) tb.smIntlForce_ = param ? -1 : 0;
+        else if (varSel == 22) tb.smKeyScript_ = param;
+        tb.retI16(0);
+    });
+    reg("GetScriptVariable", [](PPCToolbox& tb) {
+        int16_t script = tb.argI16(0);
+        int16_t varSel = tb.argI16(1);
+        int16_t eff = (script < 0) ? 0 : script;
+        int32_t val = 0;
+        switch (varSel) {
+            case 0:  val = 0x0755; break;                   // smScriptVersion
+            case 4:  val = (eff == 0) ? 1 : 0; break;       // smScriptEnabled
+            case 12: val = 0; break;                        // smScriptSysFond (Chicago)
+            case 14: val = 3; break;                        // smScriptAppFond (Geneva)
+            case 78: val = (4 << 16) | 9; break;            // smScriptMonoFondSize (Monaco 9)
+            case 82: val = (3 << 16) | 9; break;            // smScriptSmallFondSize (Geneva 9)
+            case 84: val = (0 << 16) | 12; break;           // smScriptSysFondSize (Chicago 12)
+            case 86: val = (3 << 16) | 12; break;           // smScriptAppFondSize (Geneva 12)
+            case 88: val = (3 << 16) | 9; break;            // smScriptHelpFondSize (Geneva 9)
+            case 90: val = 0x7F; break;                     // smScriptValidStyles
+            case 92: val = 0x02; break;                     // smScriptAliasStyle (italic)
+            default: val = 0; break;
+        }
+        tb.retU32(static_cast<uint32_t>(val));
+    });
+    reg("CharacterByteType", [](PPCToolbox& tb) { tb.retI16(0); }); // smSingleByte (Roman)
+    reg("CharacterType", [](PPCToolbox& tb) {
+        uint32_t buf = tb.argU32(0);
+        int16_t off = tb.argI16(1);
+        uint8_t ch = (buf && off >= 0) ? tb.mem_.read8(buf + static_cast<uint32_t>(off)) : 0u;
+        uint16_t ctype = 0;
+        if (ch >= 'A' && ch <= 'Z') {
+            ctype = 0x2001u;
+        } else if (ch >= 'a' && ch <= 'z') {
+            ctype = 0x0001u;
+        } else if (ch >= '0' && ch <= '9') {
+            ctype = 0x0100u;
+        } else if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == 0xCAu) {
+            ctype = 0x0300u;
+        } else if ((ch >= 0x80u && ch <= 0x86u) || ch == 0xAEu || ch == 0xAFu ||
+                   (ch >= 0xCBu && ch <= 0xCEu) || ch == 0xD9u ||
+                   (ch >= 0xE5u && ch <= 0xEFu) || (ch >= 0xF1u && ch <= 0xF4u)) {
+            ctype = 0x2007u; // smCharUpper | smCharEuro
+        } else if ((ch >= 0x87u && ch <= 0x9Fu) || ch == 0xBEu || ch == 0xBFu ||
+                   ch == 0xCFu || ch == 0xD8u) {
+            ctype = 0x0007u; // smCharLower | smCharEuro
+        } else if (ch == '$' || ch == '+' || ch == '<' || ch == '=' || ch == '>' ||
+                   ch == '^' || ch == '`' || ch == '|' || ch == '~' || (ch >= 0xA0u && ch <= 0xBFu)) {
+            ctype = 0x0200u;
+        }
+        tb.retI16(static_cast<int16_t>(ctype));
+    });
+    reg("FindWordBreaks", [](PPCToolbox& tb) {
+        uint32_t textPtr = tb.argU32(0);
+        int16_t textLen = tb.argI16(1);
+        int16_t offset = tb.argI16(2);
+        bool leadingEdge = tb.argBool(3);
+        uint32_t offsetsPtr = tb.argU32(5);
+        if (!offsetsPtr) return;
+        tb.mem_.zeroBytes(offsetsPtr, 12u); // 3 OffsetPairs (offFirst, offSecond)
+        if (!textPtr || textLen <= 0) return;
+        auto isWordChar = [](uint8_t c) -> bool {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                   c == '_' || (c >= 0x80u && c <= 0x9Fu) || c == 0xAEu || c == 0xAFu ||
+                   c == 0xBEu || c == 0xBFu || (c >= 0xCBu && c <= 0xCFu) ||
+                   c == 0xD8u || c == 0xD9u || (c >= 0xE5u && c <= 0xEFu) || (c >= 0xF1u && c <= 0xF4u);
+        };
+        int idx = std::clamp<int>(leadingEdge ? offset : (offset - 1), 0, textLen - 1);
+        bool targetWord = isWordChar(tb.mem_.read8(textPtr + static_cast<uint32_t>(idx)));
+        int lo = idx, hi = idx + 1;
+        while (lo > 0 && isWordChar(tb.mem_.read8(textPtr + static_cast<uint32_t>(lo - 1))) == targetWord) --lo;
+        while (hi < textLen && isWordChar(tb.mem_.read8(textPtr + static_cast<uint32_t>(hi))) == targetWord) ++hi;
+        tb.mem_.write16(offsetsPtr + 0u, static_cast<uint16_t>(lo));
+        tb.mem_.write16(offsetsPtr + 2u, static_cast<uint16_t>(hi));
+    });
+    reg("StyledLineBreak", [](PPCToolbox& tb) {
+        uint32_t textPtr = tb.argU32(0);
+        int32_t textLen = tb.argI32(1);
+        int32_t textStart = tb.argI32(2);
+        int32_t textEnd = tb.argI32(3);
+        uint32_t widPtr = tb.argU32(5);
+        uint32_t offPtr = tb.argU32(6);
+        const auto& st = tb.qd_.state();
+        bool firstRun = offPtr ? (tb.mem_.read32(offPtr) != 0u) : true;
+        int32_t widFix = widPtr ? static_cast<int32_t>(tb.mem_.read32(widPtr)) : (512 << 16);
+        double maxW = widFix / 65536.0;
+        int32_t start = std::max<int32_t>(0, textStart);
+        int32_t endOff = std::min<int32_t>(textLen, textEnd);
+        double cur = 0.0;
+        int32_t lastBreak = -1;
+        int32_t breakOff = endOff;
+        uint8_t breakCode = 2u; // smBreakOverflow
+        for (int32_t i = start; i < endOff; ++i) {
+            uint8_t ch = textPtr ? tb.mem_.read8(textPtr + static_cast<uint32_t>(i)) : 0u;
+            if (ch == '\r') { breakOff = i + 1; breakCode = 0u; break; }
+            double cw = static_cast<double>(QuickDraw::styledCharWidth(st.txFont, ch, st.txFace));
+            if (ch != ' ' && cur + cw > maxW) {
+                if (lastBreak > start) { breakOff = lastBreak; breakCode = 0u; }
+                else if (firstRun) { breakOff = (i > start) ? i : i + 1; breakCode = 1u; }
+                else { breakOff = start; breakCode = 0u; }
+                break;
+            }
+            cur += cw;
+            if (ch == ' ') lastBreak = i + 1;
+        }
+        if (offPtr) tb.mem_.write32(offPtr, static_cast<uint32_t>(breakOff));
+        if (widPtr && breakCode == 2u) {
+            tb.mem_.write32(widPtr, static_cast<uint32_t>(widFix - static_cast<int32_t>(std::lround(cur * 65536.0))));
+        }
+        tb.retU32(breakCode);
+    });
+
+    // ---- Power Manager (parity with 68k Sprint 28) ----
+    reg("BatteryStatus", [](PPCToolbox& tb) {
+        if (uint32_t sp = tb.argU32(0)) tb.mem_.write8(sp, 0x05u); // AC connected + battery present
+        if (uint32_t pp = tb.argU32(1)) tb.mem_.write8(pp, 0xFFu); // 100%
+        tb.retI16(0);
+    });
+    reg("ModemStatus", [](PPCToolbox& tb) {
+        if (uint32_t sp = tb.argU32(0)) tb.mem_.write8(sp, 0x00u);
+        tb.retI16(0);
+    });
+    reg("GetBatteryInfo", [](PPCToolbox& tb) {
+        if (uint32_t ip = tb.argU32(1)) {
+            tb.mem_.write8(ip + 0u, 0x01u); // AC connected
+            tb.mem_.write8(ip + 1u, 0x20u); // warningLevel
+            tb.mem_.write8(ip + 2u, 0x00u); // reserved
+            tb.mem_.write8(ip + 3u, 0xFFu); // batteryLevel = 100%
+        }
+        tb.retI16(0);
+    });
+    reg("CurrentProcessorSpeed", [](PPCToolbox& tb) { tb.retI16(33); });
+    reg("MaximumProcessorSpeed", [](PPCToolbox& tb) { tb.retI16(33); });
+    reg("MinimumProcessorSpeed", [](PPCToolbox& tb) { tb.retI16(16); });
+    reg("FullProcessorSpeed",    [](PPCToolbox& tb) { tb.retBool(true); });
+    reg("BatteryCount",          [](PPCToolbox& tb) { tb.retI16(1); });
+    reg("GetBatteryVoltage",     [](PPCToolbox& tb) { tb.retI16(7200); });
+    reg("NumBatteriesInstalled", [](PPCToolbox& tb) { tb.retI16(1); });
 
     // ---- QuickTime Image Compression Manager (QuickTimeLib / InterfaceLib) ----
     reg("CodecManagerVersion", [](PPCToolbox& tb) {

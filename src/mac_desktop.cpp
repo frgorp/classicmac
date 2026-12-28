@@ -1219,6 +1219,10 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     savedAppDisplayW_ = qd_.screenWidth();
     savedAppDisplayH_ = qd_.screenHeight();
     savedAppColorMode_ = qd_.colorMode();
+    protectSystemFolder_ = false;
+    protectAppsFolder_ = false;
+    warnImproperShutdown_ = false;
+    showDesktopInBackground_ = true;
     confirmEmptyTrash_ = true;
     speakingTicks_ = 0;
     lastSpokenText_.clear();
@@ -1547,7 +1551,7 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
         case DeskWinKind::FinderTrash:
             return hi ? MacRect{92, 84, 340, 480} : MacRect{78, 56, 286, 404};
         case DeskWinKind::ControlPanel:
-            return hi ? MacRect{68, 120, 396, 566} : MacRect{24, 32, 336, 478};
+            return hi ? MacRect{52, 120, 404, 566} : MacRect{24, 32, 336, 478};
         case DeskWinKind::JigsawPuzzle:
             return hi ? MacRect{80, 440, 376, 808} : MacRect{34, 72, 316, 440};
         case DeskWinKind::Launcher:
@@ -1745,11 +1749,11 @@ void MacDesktop::applyDisplayResolution(int width, int height) {
             w.zoomed = false;
         } else {
             int maxW = std::max(140, sw - 40);
-            int maxH = std::max(96, sh - 56);
+            int maxH = std::max(96, sh - 68);
             int ww = std::min(w.rect.width(), maxW);
             int wh = std::min(w.rect.height(), maxH);
-            int nx = std::clamp<int>(w.rect.left, 8, std::max(8, sw - ww - 16));
-            int ny = std::clamp<int>(w.rect.top, 42, std::max(42, sh - wh - 24));
+            int nx = std::clamp<int>(w.rect.left, 4, std::max(4, sw - ww - 4));
+            int ny = std::clamp<int>(w.rect.top, 40, std::max(40, sh - wh - 26));
             w.rect = {static_cast<int16_t>(ny), static_cast<int16_t>(nx),
                       static_cast<int16_t>(ny + wh), static_cast<int16_t>(nx + ww)};
         }
@@ -1760,6 +1764,8 @@ void MacDesktop::applyDisplayResolution(int width, int height) {
         getWindowHScrollMetrics(w, hPos, maxHS, hPage);
         setWindowScrollX(w, hPos);
     }
+    wallpaperCacheKey_.clear();
+    if (isUsingWallpaper()) rebuildWallpaperCacheIfNeeded();
 
     mousePos_.h = static_cast<int16_t>(std::clamp<int>(mousePos_.h, 0, std::max(0, sw - 1)));
     mousePos_.v = static_cast<int16_t>(std::clamp<int>(mousePos_.v, 0, std::max(0, sh - 1)));
@@ -5857,7 +5863,7 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
         qd_.moveTo(10, 204); qd_.lineTo(static_cast<int16_t>(width - 12), 204);
         qd_.drawCheckbox(14, 212, "Color Macintosh", qd_.colorMode());
         qd_.drawCheckbox(156, 212, "HiRes 1024x684", qd_.hiResMode());
-        qd_.drawButton({206, 302, 223, 374}, "Startup Disk...", false);
+        qd_.drawButton({206, 302, 223, 374}, "Startup...", false);
         qd_.drawButton({206, 378, 223, static_cast<int16_t>(std::min(width - 10, 434))}, "Users...", false);
         qd_.drawCheckbox(14, 230, "Show Balloon Help", balloonHelpEnabled_);
         qd_.drawButton({226, 178, 245, 312}, "Extensions...", false);
@@ -5899,9 +5905,14 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
             qd_.moveTo(static_cast<int16_t>(std::min(width - 8, 440)), 274);
             qd_.lineTo(static_cast<int16_t>(std::min(width - 8, 440)), 290);
         }
-        qd_.drawCheckbox(14, 300, "Show Launcher at system startup", showLauncherAtStartup_);
+        qd_.drawCheckbox(14, 300, "Show Launcher at startup", showLauncherAtStartup_);
         qd_.drawButton({296, 214, 314, 294}, "Sharing...", false);
         qd_.drawButton({296, 300, 314, static_cast<int16_t>(std::min(width - 10, 436))}, "Mouse & Keys...", false);
+        if (w.rect.height() >= 340) {
+            qd_.moveTo(10, 319); qd_.lineTo(static_cast<int16_t>(width - 12), 319);
+            qd_.drawCheckbox(14, 326, "Protect System Folder", protectSystemFolder_);
+            qd_.drawCheckbox(214, 326, "Protect Applications Folder", protectAppsFolder_);
+        }
     } else if (controlPanelTab_ == 1) {
         // Tab 1: Monitors & Sound
         qd_.state().txFont = FONT_CHICAGO;
@@ -8155,10 +8166,28 @@ void MacDesktop::onRightClick(int x, int y) {
             contextMenu_.items.push_back({"Open Volume", "open_vol", true, false});
             contextMenu_.items.push_back({"Eject", "eject_vol", true, false});
         } else {
-            contextMenu_.items.push_back({"Extract Archive (.sit/.hqx)...", "extract_host", true, false});
-            contextMenu_.items.push_back({"Mount Host Folder...", "mount_host_dir", true, true});
-            contextMenu_.items.push_back({"Open Mac App or Disk...", "open_host", true, false});
-            contextMenu_.items.push_back({"Clean Up Desktop", "cleanup", true, false});
+            bool hiDesktop = (qd_.screenWidth() > static_cast<int>(SCREEN_WIDTH) ||
+                              qd_.screenHeight() > static_cast<int>(SCREEN_HEIGHT));
+            if (hiDesktop) {
+                contextMenu_.items.push_back({"Change Desktop Background...", "change_wallpaper", true, true});
+                contextMenu_.items.push_back({"New Folder", "new_folder", true, false});
+                contextMenu_.items.push_back({"Clean Up Desktop", "cleanup", true, true});
+                contextMenu_.items.push_back({"Get Info", "get_info_desktop", true, false});
+                contextMenu_.items.push_back({"Desktop Preferences...", "desktop_prefs", true, true});
+                contextMenu_.items.push_back({"Extract Archive (.sit/.hqx)...", "extract_host", true, false});
+                contextMenu_.items.push_back({"Mount Host Folder...", "mount_host_dir", true, false});
+                contextMenu_.items.push_back({"Open Mac App or Disk...", "open_host", true, false});
+            } else {
+                // Classic 512x342 keeps Extract Archive at slot 0 for legacy workflow compatibility
+                contextMenu_.items.push_back({"Extract Archive (.sit/.hqx)...", "extract_host", true, false});
+                contextMenu_.items.push_back({"Mount Host Folder...", "mount_host_dir", true, false});
+                contextMenu_.items.push_back({"Open Mac App or Disk...", "open_host", true, true});
+                contextMenu_.items.push_back({"Change Desktop Background...", "change_wallpaper", true, false});
+                contextMenu_.items.push_back({"New Folder", "new_folder", true, false});
+                contextMenu_.items.push_back({"Clean Up Desktop", "cleanup", true, false});
+                contextMenu_.items.push_back({"Get Info", "get_info_desktop", true, false});
+                contextMenu_.items.push_back({"Desktop Preferences...", "desktop_prefs", true, false});
+            }
         }
     }
 
@@ -8311,7 +8340,27 @@ void MacDesktop::executeContextMenuAction(const ContextMenuItem& item) {
     } else if (item.action == "cleanup") {
         repositionDesktopIconsForScreen();
         showToast("Desktop icons cleaned up.");
+    } else if (item.action == "change_wallpaper") {
+        openDesktopPatterns();
+        setDesktopPatternsTab(1);
+    } else if (item.action == "new_folder") {
+        createNewFolderInActiveFinder();
+    } else if (item.action == "get_info_desktop") {
+        bool anySel = false;
+        for (const auto& ic : desktopIcons_) if (ic.selected) { anySel = true; break; }
+        if (!anySel && !desktopIcons_.empty()) desktopIcons_[0].selected = true;
+        openGetInfoForSelection();
+    } else if (item.action == "desktop_prefs") {
+        controlPanelTab_ = 0;
+        openOrFocusWindow(DeskWinKind::ControlPanel, "Control Panels", defaultRectForKind(DeskWinKind::ControlPanel));
     }
+}
+
+std::vector<std::string> MacDesktop::contextMenuLabels() const {
+    std::vector<std::string> out;
+    out.reserve(contextMenu_.items.size());
+    for (const auto& it : contextMenu_.items) out.push_back(it.label);
+    return out;
 }
 
 void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClick) {
@@ -12486,6 +12535,18 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
             showToast(showLauncherAtStartup_ ? "Launcher will open at startup." : "Launcher will not open at startup.");
             return;
         }
+        if (w.rect.height() >= 340 && ly >= 322 && ly <= 344) {
+            if (lx >= 14 && lx <= 206) {
+                protectSystemFolder_ = !protectSystemFolder_;
+                showToast(protectSystemFolder_ ? "System Folder protection enabled." : "System Folder protection disabled.");
+                return;
+            }
+            if (lx >= 214 && lx <= 436) {
+                protectAppsFolder_ = !protectAppsFolder_;
+                showToast(protectAppsFolder_ ? "Applications Folder protection enabled." : "Applications Folder protection disabled.");
+                return;
+            }
+        }
     } else if (controlPanelTab_ == 1) {
         if (lx >= 16 && lx <= 290 && ly >= 46 && ly <= 61) { qd_.setColorMode(true); return; }
         if (lx >= 16 && lx <= 290 && ly >= 62 && ly <= 77) { qd_.setColorMode(false); return; }
@@ -13436,6 +13497,17 @@ bool MacDesktop::isPointOverTrash(int x, int y) const {
 
 bool MacDesktop::moveFinderItemToTrash(DeskWindow& w, int itemIdx) {
     if (w.kind == DeskWinKind::FinderHD && itemIdx >= 0 && itemIdx < static_cast<int>(hdItems_.size())) {
+        const auto& checkIt = hdItems_[static_cast<size_t>(itemIdx)];
+        if (protectSystemFolder_ && (checkIt.name == "System Folder" || checkIt.actionId == "sysfolder")) {
+            showToast("The item 'System Folder' is protected by General Controls and cannot be moved to the Trash.");
+            if (onBeep) onBeep();
+            return false;
+        }
+        if (protectAppsFolder_ && (checkIt.name == "Applications" || checkIt.name == "Applications Folder")) {
+            showToast("The item '" + checkIt.name + "' is protected by General Controls and cannot be moved to the Trash.");
+            if (onBeep) onBeep();
+            return false;
+        }
         std::string mkey = metaKeyForHDItem(itemIdx);
         if (itemLocked(mkey)) {
             showToast("Cannot move locked item '" + hdItems_[static_cast<size_t>(itemIdx)].name + "' to the Trash.");
@@ -13466,6 +13538,18 @@ bool MacDesktop::moveFinderItemToTrash(DeskWindow& w, int itemIdx) {
         w.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
         auto& mv = mountedVolumes_[static_cast<size_t>(w.volumeIndex)];
         if (itemIdx < 0 || itemIdx >= static_cast<int>(mv.files.size())) return false;
+        const auto& checkF = mv.files[static_cast<size_t>(itemIdx)];
+        if (protectSystemFolder_ && checkF.isFolder && checkF.name == "System Folder") {
+            showToast("The item 'System Folder' is protected by General Controls and cannot be moved to the Trash.");
+            if (onBeep) onBeep();
+            return false;
+        }
+        if (protectAppsFolder_ && checkF.isFolder &&
+            (checkF.name == "Applications" || checkF.name == "Applications Folder")) {
+            showToast("The item '" + checkF.name + "' is protected by General Controls and cannot be moved to the Trash.");
+            if (onBeep) onBeep();
+            return false;
+        }
         std::string mkey = metaKeyForVolumeFile(w.volumeIndex, itemIdx);
         if (itemLocked(mkey)) {
             showToast("Cannot move locked item '" + mv.files[static_cast<size_t>(itemIdx)].name + "' to the Trash.");
@@ -22697,7 +22781,7 @@ struct WallpaperPresetInfo {
     const char* name;
 };
 
-static const WallpaperPresetInfo kWallpaperPresets[7] = {
+static const WallpaperPresetInfo kWallpaperPresets[9] = {
     {"none",          "None (Pattern)"},
     {"retro_stripes", "Retro Stripes"},
     {"platinum_grid", "Platinum Grid"},
@@ -22705,6 +22789,8 @@ static const WallpaperPresetInfo kWallpaperPresets[7] = {
     {"tahoe_ripples", "Tahoe Ripples"},
     {"deep_space",    "Deep Space"},
     {"happy_mosaic",  "Happy Mosaic"},
+    {"bondi_wave",    "Bondi Wave"},
+    {"vintage_linen", "Vintage Linen"},
 };
 
 static const char* kWallpaperModeIds[4] = {"fill", "fit", "center", "tile"};
@@ -22727,7 +22813,7 @@ static int findWallpaperPresetIndex(const std::string& idOrName) {
     k.reserve(idOrName.size());
     for (char c : idOrName) k.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
     if (k.empty() || k == "none") return 0;
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 9; ++i) {
         if (k == kWallpaperPresets[i].id) return i;
         std::string nm;
         for (const char* p = kWallpaperPresets[i].name; *p; ++p) {
@@ -22962,6 +23048,54 @@ static RGBColor evalProceduralWallpaper(int presetIdx, int x, int y, int w, int 
             }
             return bg;
         }
+        case 7: { // Bondi Wave: luminous translucent cyan-blue layered waves
+            RGBColor bg = lerpRGB({6, 46, 88}, {22, 146, 182}, v * 0.82f + u * 0.18f);
+            float glow = std::exp(-((u - 0.68f) * (u - 0.68f) * 3.5f + (v - 0.28f) * (v - 0.28f) * 5.0f));
+            bg = lerpRGB(bg, {120, 232, 244}, glow * 0.35f);
+            struct WaveDef { float base; float amp; float freq; float phase; RGBColor fill; RGBColor crest; float alpha; };
+            static const WaveDef kWaves[4] = {
+                {0.44f, 0.085f, 3.8f, 0.3f,  {16, 134, 176}, {168, 242, 250}, 0.52f},
+                {0.58f, 0.095f, 3.2f, 1.8f,  {14, 108, 156}, {140, 228, 246}, 0.58f},
+                {0.72f, 0.080f, 4.4f, 3.1f,  {10, 82,  134}, {116, 214, 240}, 0.66f},
+                {0.84f, 0.060f, 5.1f, 0.9f,  {6,  52,  98},  {102, 200, 234}, 0.78f},
+            };
+            for (const auto& wv : kWaves) {
+                float wy = wv.base + wv.amp * std::sin(u * wv.freq + wv.phase)
+                                   + 0.024f * std::cos(u * (wv.freq * 1.9f) - wv.phase);
+                if (v >= wy) {
+                    float depthT = std::clamp((v - wy) / 0.24f, 0.0f, 1.0f);
+                    RGBColor wCol = lerpRGB(wv.crest, wv.fill, std::clamp(depthT * 1.6f, 0.0f, 1.0f));
+                    bg = lerpRGB(bg, wCol, wv.alpha);
+                }
+                float crestDist = std::fabs(v - wy);
+                if (crestDist < 0.022f) {
+                    float highlight = 1.0f - crestDist / 0.022f;
+                    bg = lerpRGB(bg, {236, 252, 255}, highlight * highlight * 0.62f);
+                }
+            }
+            return bg;
+        }
+        case 8: { // Vintage Linen: warm oatmeal woven textile with warp/weft grain
+            RGBColor base{224, 212, 188};
+            int wx = x & 3;
+            int wy = y & 3;
+            bool over = (((x >> 2) + (y >> 2)) & 1) == 0;
+            int warp = static_cast<int>(wpHash(static_cast<uint32_t>(x >> 1), static_cast<uint32_t>(y >> 3)) & 15u) - 7;
+            int weft = static_cast<int>(wpHash(static_cast<uint32_t>(x >> 3), static_cast<uint32_t>(y >> 1)) & 15u) - 7;
+            int delta = 0;
+            if (over) {
+                delta = (wx == 0 ? -9 : (wx == 2 ? 7 : 2)) + warp / 2;
+                if (wy == 0) delta -= 5;
+            } else {
+                delta = (wy == 0 ? -9 : (wy == 2 ? 7 : 2)) + weft / 2;
+                if (wx == 0) delta -= 5;
+            }
+            float vig = (u - 0.5f) * (u - 0.5f) + (v - 0.5f) * (v - 0.5f);
+            RGBColor c = lerpRGB(base, {190, 174, 148}, std::clamp(vig * 0.85f, 0.0f, 0.45f));
+            return {clampU8(static_cast<int>(c.r) + delta),
+                    clampU8(static_cast<int>(c.g) + delta),
+                    clampU8(static_cast<int>(c.b) + delta - 1)};
+        }
         default:
             return {192, 200, 212};
     }
@@ -23113,11 +23247,11 @@ static void renderRGBBufferRunBatched(QuickDraw& qd, const uint8_t* rgb, int buf
 } // namespace
 
 const char* MacDesktop::wallpaperPresetIdAt(int idx) {
-    return kWallpaperPresets[std::clamp(idx, 0, 6)].id;
+    return kWallpaperPresets[std::clamp(idx, 0, 8)].id;
 }
 
 const char* MacDesktop::wallpaperPresetNameAt(int idx) {
-    return kWallpaperPresets[std::clamp(idx, 0, 6)].name;
+    return kWallpaperPresets[std::clamp(idx, 0, 8)].name;
 }
 
 bool MacDesktop::loadCustomWallpaperImage(const std::string& path) {
@@ -23453,16 +23587,16 @@ void MacDesktop::renderDesktopPatterns(const DeskWindow& w) {
         return;
     }
 
-    // Wallpapers tab (7-preset list on left, live preview + Fill/Fit/Center/Tile on right)
-    MacRect listBox = {54, 22, 222, 182};
+    // Wallpapers tab (9-preset list on left, live preview + Fill/Fit/Center/Tile on right)
+    MacRect listBox = {54, 22, 226, 182};
     if (qd_.colorMode()) qd_.fillRectRGB(listBox, {255, 255, 255});
     else qd_.fillRect(listBox, QuickDraw::PAT_WHITE);
     qd_.frameRect(listBox);
 
     int activePresetIdx = isUsingWallpaper() ? findWallpaperPresetIndex(wallpaper_) : 0;
-    for (int i = 0; i < 7; ++i) {
-        int ry0 = 54 + i * 24;
-        MacRect rowR = {static_cast<int16_t>(ry0 + 1), 23, static_cast<int16_t>(ry0 + 23), 181};
+    for (int i = 0; i < 9; ++i) {
+        int ry0 = 54 + i * 19;
+        MacRect rowR = {static_cast<int16_t>(ry0 + 1), 23, static_cast<int16_t>(ry0 + 18), 181};
         bool sel = (i == wallpaperBrowserIdx_);
         if (sel) {
             if (qd_.colorMode()) qd_.fillRectRGB(rowR, highlightColorRGB());
@@ -23474,7 +23608,7 @@ void MacDesktop::renderDesktopPatterns(const DeskWindow& w) {
         qd_.state().txFont = FONT_GENEVA;
         std::string nm = kWallpaperPresets[i].name;
         if (i == activePresetIdx) nm += " *";
-        qd_.drawStringAt(30, static_cast<int16_t>(ry0 + 16), nm);
+        qd_.drawStringAt(30, static_cast<int16_t>(ry0 + 14), nm);
     }
     qd_.setForeColor({0, 0, 0});
 
@@ -23583,8 +23717,8 @@ void MacDesktop::handleDesktopPatternsClick(const DeskWindow& w, int lx, int ly)
     }
 
     // Wallpapers tab clicks
-    if (lx >= 22 && lx <= 182 && ly >= 54 && ly < 54 + 7 * 24) {
-        wallpaperBrowserIdx_ = (ly - 54) / 24;
+    if (lx >= 22 && lx <= 182 && ly >= 54 && ly < 54 + 9 * 19) {
+        wallpaperBrowserIdx_ = (ly - 54) / 19;
         dirty_ = true;
         return;
     }
@@ -23632,7 +23766,7 @@ void MacDesktop::handleDesktopPatternsClick(const DeskWindow& w, int lx, int ly)
             if (wallpaperBrowserIdx_ == 0) {
                 clearWallpaper();
                 showToast("Wallpaper cleared.");
-            } else if (wallpaperBrowserIdx_ > 0 && wallpaperBrowserIdx_ < 7) {
+            } else if (wallpaperBrowserIdx_ > 0 && wallpaperBrowserIdx_ < 9) {
                 setWallpaper(kWallpaperPresets[wallpaperBrowserIdx_].id);
                 showToast(std::string("Wallpaper set to ") + kWallpaperPresets[wallpaperBrowserIdx_].name + ".");
             } else if (!customWallpaperPath_.empty()) {
@@ -23648,15 +23782,15 @@ void MacDesktop::handleDesktopPatternsKey(uint8_t ascii, int keyCode) {
     if (patternsTab_ == 1) {
         if (keyCode == 0x7E || ascii == 30) {
             int cur = (wallpaperBrowserIdx_ < 0) ? 0 : wallpaperBrowserIdx_;
-            wallpaperBrowserIdx_ = (cur + 6) % 7;
+            wallpaperBrowserIdx_ = (cur + 8) % 9;
             dirty_ = true;
         } else if (keyCode == 0x7D || ascii == 31) {
             int cur = (wallpaperBrowserIdx_ < 0) ? 0 : wallpaperBrowserIdx_;
-            wallpaperBrowserIdx_ = (cur + 1) % 7;
+            wallpaperBrowserIdx_ = (cur + 1) % 9;
             dirty_ = true;
         } else if (ascii == '\r' || ascii == '\n') {
             if (wallpaperBrowserIdx_ == 0) clearWallpaper();
-            else if (wallpaperBrowserIdx_ > 0 && wallpaperBrowserIdx_ < 7) {
+            else if (wallpaperBrowserIdx_ > 0 && wallpaperBrowserIdx_ < 9) {
                 setWallpaper(kWallpaperPresets[wallpaperBrowserIdx_].id);
                 showToast(std::string("Wallpaper set to ") + kWallpaperPresets[wallpaperBrowserIdx_].name + ".");
             }

@@ -2,6 +2,7 @@
 #include "pef_loader.h"
 #include "ppc_toolbox.h"
 #include "ppc_demo_apps.h"
+#include "../apps/ppc_sdk/classicmac_ppc_sdk.h"
 #include "web_engine.h"
 #include "memory.h"
 #include "quickdraw.h"
@@ -9898,6 +9899,202 @@ TEST(PPCToolboxTest, PPCCenteredDemoPreserves640x480AndCentersSynthAt1024x684) {
     EXPECT_EQ(qd.state().origin.v, 162);
     tb.stopApplication();
     EXPECT_FALSE(mem.indexedColorMode());
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCScriptManagerAndTextUtilsParityCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    EXPECT_EQ(call("GetScriptManagerVariable", {cm_smVersion}), 0x0755u);
+    EXPECT_EQ(call("GetScriptManagerVariable", {cm_smEnabled}), 1u);
+    EXPECT_EQ(s16(call("SetScriptManagerVariable", {cm_smKeyScript, 3u})), 0);
+    EXPECT_EQ(call("GetScriptManagerVariable", {cm_smKeyScript}), 3u);
+    EXPECT_EQ(call("GetScriptVariable", {static_cast<uint32_t>(-1), cm_smScriptEnabled}), 1u);
+    EXPECT_EQ(call("GetScriptVariable", {0u, cm_smScriptSysFondSize}), (0u << 16) | 12u);
+    EXPECT_EQ(call("GetScriptVariable", {0u, cm_smScriptAppFond}), 3u);
+    EXPECT_EQ(s16(call("CharacterByteType", {0u, 0u, 0u})), 0);
+
+    // CharacterType incl. MacRoman Euro letters (AE/AF/D9 upper, BF/D8 lower)
+    uint32_t txtP = mem.newPtr(64u, true);
+    const uint8_t sample[] = {'A', 'z', '5', ' ', 0xAE, 0xBF, 0xD9, 0xD8, '$'};
+    mem.writeBytes(txtP, sample, sizeof(sample));
+    EXPECT_EQ(call("CharacterType", {txtP, 0u, 0u}) & 0xFFFFu, static_cast<uint32_t>(cm_smCharUpper | cm_smCharAscii));
+    EXPECT_EQ(call("CharacterType", {txtP, 1u, 0u}) & 0xFFFFu, static_cast<uint32_t>(cm_smCharLower | cm_smCharAscii));
+    EXPECT_EQ(call("CharacterType", {txtP, 2u, 0u}) & 0xFFFFu, static_cast<uint32_t>(cm_smPunctNumber));
+    EXPECT_EQ(call("CharacterType", {txtP, 3u, 0u}) & 0xFFFFu, static_cast<uint32_t>(cm_smPunctBlank));
+    EXPECT_EQ(call("CharacterType", {txtP, 4u, 0u}) & 0xFFFFu, static_cast<uint32_t>(cm_smCharUpper | cm_smCharEuro));
+    EXPECT_EQ(call("CharacterType", {txtP, 5u, 0u}) & 0xFFFFu, static_cast<uint32_t>(cm_smCharLower | cm_smCharEuro));
+    EXPECT_EQ(call("CharacterType", {txtP, 6u, 0u}) & 0xFFFFu, static_cast<uint32_t>(cm_smCharUpper | cm_smCharEuro));
+    EXPECT_EQ(call("CharacterType", {txtP, 7u, 0u}) & 0xFFFFu, static_cast<uint32_t>(cm_smCharLower | cm_smCharEuro));
+    EXPECT_EQ(call("CharacterType", {txtP, 8u, 0u}) & 0xFFFFu, static_cast<uint32_t>(cm_smPunctSymbol));
+
+    // LowercaseText / UppercaseText / StripDiacritics round-trip
+    const uint8_t cafe[] = {'C', 'a', 'f', 0x8E}; // "Café" in MacRoman
+    mem.writeBytes(txtP, cafe, 4u);
+    call("UppercaseText", {txtP, 4u, 0u});
+    EXPECT_EQ(mem.read8(txtP + 3u), 0x83u); // 'É'
+    call("StripDiacritics", {txtP, 4u, 0u});
+    EXPECT_EQ(mem.read8(txtP + 3u), 'E');
+    call("LowercaseText", {txtP, 4u, 0u});
+    EXPECT_EQ(mem.read8(txtP + 0u), 'c');
+    EXPECT_EQ(mem.read8(txtP + 3u), 'e');
+
+    // FindWordBreaks & StyledLineBreak
+    const std::string sent = "Classic MacOS PowerPC rocks";
+    mem.writeBytes(txtP, reinterpret_cast<const uint8_t*>(sent.data()), static_cast<uint32_t>(sent.size()));
+    uint32_t offsP = mem.newPtr(16u, true);
+    call("FindWordBreaks", {txtP, static_cast<uint32_t>(sent.size()), 9u, 1u, 0u, offsP, 0u});
+    EXPECT_EQ(mem.read16(offsP + 0u), 8u);
+    EXPECT_EQ(mem.read16(offsP + 2u), 13u);
+
+    uint32_t widP = mem.newPtr(4u, true), outOffP = mem.newPtr(4u, true);
+    mem.write32(widP, 90u << 16); // narrow width forces word break
+    mem.write32(outOffP, 1u);
+    uint32_t code = call("StyledLineBreak", {txtP, static_cast<uint32_t>(sent.size()), 0u, static_cast<uint32_t>(sent.size()), 0u, widP, outOffP});
+    EXPECT_EQ(code & 0xFFu, static_cast<uint32_t>(cm_smBreakWord));
+    EXPECT_GT(mem.read32(outOffP), 0u);
+    EXPECT_LT(mem.read32(outOffP), sent.size());
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCColorQDInvertRealColorGetSubTableAndPaletteCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+
+    uint32_t rgbP = mem.newPtr(8u, true);
+    mem.write16(rgbP + 0u, 0xFFFFu); mem.write16(rgbP + 2u, 0x0000u); mem.write16(rgbP + 4u, 0xFFFFu);
+    uint32_t idx = call("Color2Index", {rgbP});
+    uint32_t outRgb = mem.newPtr(8u, true);
+    call("Index2Color", {idx, outRgb});
+    EXPECT_EQ(mem.read16(outRgb + 0u), 0xFFFFu);
+    EXPECT_EQ(mem.read16(outRgb + 2u), 0x0000u);
+    EXPECT_EQ(mem.read16(outRgb + 4u), 0xFFFFu);
+    EXPECT_TRUE(call("RealColor", {rgbP}) & 0xFFu);
+
+    call("InvertColor", {rgbP});
+    EXPECT_EQ(mem.read16(rgbP + 0u), 0x0000u);
+    EXPECT_EQ(mem.read16(rgbP + 2u), 0xFFFFu);
+    EXPECT_EQ(mem.read16(rgbP + 4u), 0x0000u);
+
+    // Build 2-entry target ColorTable (idx 10=red, idx 20=blue) and match 2 source colors
+    uint32_t tgtH = mem.newHandle(8u + 16u, true), myH = mem.newHandle(8u + 16u, true);
+    uint32_t tp = mem.derefHandle(tgtH), mp = mem.derefHandle(myH);
+    mem.write16(tp + 6u, 1u); // count-1 = 1 (2 entries)
+    mem.write16(tp + 8u, 10u); mem.write16(tp + 10u, 0xFFFFu); mem.write16(tp + 12u, 0u); mem.write16(tp + 14u, 0u);
+    mem.write16(tp + 16u, 20u); mem.write16(tp + 18u, 0u); mem.write16(tp + 20u, 0u); mem.write16(tp + 22u, 0xFFFFu);
+    mem.write16(mp + 6u, 1u);
+    mem.write16(mp + 8u, 0u); mem.write16(mp + 10u, 0x1000u); mem.write16(mp + 12u, 0x0800u); mem.write16(mp + 14u, 0xF000u); // near blue
+    mem.write16(mp + 16u, 0u); mem.write16(mp + 18u, 0xF000u); mem.write16(mp + 20u, 0x0500u); mem.write16(mp + 22u, 0x0500u); // near red
+    call("GetSubTable", {myH, 0u, tgtH});
+    EXPECT_EQ(mem.read16(mp + 8u), 20u);
+    EXPECT_EQ(mem.read16(mp + 16u), 10u);
+
+    uint32_t iTabH = mem.newHandle(16u, true);
+    call("MakeITable", {tgtH, iTabH, 3u});
+    uint32_t palH = call("NewPalette", {2u, tgtH, 0u, 0u});
+    ASSERT_NE(palH, 0u);
+    call("CTab2Palette", {tgtH, palH, 0u, 0u});
+    call("Palette2CTab", {palH, myH});
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCPowerManagerParityCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    uint32_t stP = mem.newPtr(4u, true), pwrP = mem.newPtr(4u, true), infoP = mem.newPtr(8u, true);
+    ASSERT_EQ(s16(call("BatteryStatus", {stP, pwrP})), 0);
+    EXPECT_EQ(mem.read8(stP), 0x05u);
+    EXPECT_EQ(mem.read8(pwrP), 0xFFu);
+    ASSERT_EQ(s16(call("ModemStatus", {stP})), 0);
+    EXPECT_EQ(mem.read8(stP), 0x00u);
+    ASSERT_EQ(s16(call("GetBatteryInfo", {0u, infoP})), 0);
+    EXPECT_EQ(mem.read32(infoP), 0x012000FFu);
+    EXPECT_EQ(s16(call("CurrentProcessorSpeed", {})), 33);
+    EXPECT_EQ(s16(call("MaximumProcessorSpeed", {})), 33);
+    EXPECT_EQ(s16(call("MinimumProcessorSpeed", {})), 16);
+    EXPECT_EQ(s16(call("NumBatteriesInstalled", {})), 1);
+    EXPECT_EQ(s16(call("BatteryCount", {})), 1);
+    EXPECT_EQ(s16(call("GetBatteryVoltage", {0u})), 7200);
+    EXPECT_TRUE(call("FullProcessorSpeed", {}) & 0xFFu);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, ExternalPPCSdkAppExecutionAndCleanExitRestoration) {
+    // Exercise classicmac_ppc_sdk.h geometry & constants in an external Joy!peff guest app
+    CMRect r = cmCenterRect(500, 340, 1400, 800);
+    EXPECT_EQ(r.left, 450);
+    EXPECT_EQ(r.right, 950);
+    EXPECT_EQ(r.top, 240);
+    EXPECT_EQ(r.bottom, 580);
+    EXPECT_EQ(CM_FOURCC('c', 'f', 'r', 'g'), fourCC("cfrg"));
+
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(1400, 800, 1);
+    PPCToolbox tb(mem, cpu, qd);
+    const uint32_t origClut0 = mem.clutRGBA()[0];
+
+    // Minimal external PEF app using ExitToShell
+    std::vector<uint8_t> dataFork;
+    ResourceFork rsrc;
+    ASSERT_TRUE(buildBouncePPCApp(dataFork, rsrc));
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("ExternalSDKApp", dataFork, rsrc, err, nullptr)) << err;
+    // Simulate app switching to 8-bit 640x480 and mutating CLUT entry 0
+    qd.setDisplayMode(640, 480, 8);
+    mem.setClutEntry(0, 0xFE, 0x10, 0x20);
+    uint32_t spdTV = 0, exitTV = 0;
+    tb.registerImportStub("InterfaceLib", "CurrentProcessorSpeed", nullptr, &spdTV);
+    tb.registerImportStub("InterfaceLib", "ExitToShell", nullptr, &exitTV);
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(spdTV, nullptr, 0u) & 0xFFFFu), 33);
+    cpu.callTVector(exitTV, nullptr, 0u);
+
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(mem.indexedColorMode());
+    EXPECT_EQ(mem.screenWidth(), 1400u);
+    EXPECT_EQ(mem.screenHeight(), 800u);
+    EXPECT_EQ(mem.clutRGBA()[0], origClut0);
     EXPECT_TRUE(tb.missingImports().empty());
 }
 

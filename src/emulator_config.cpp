@@ -169,6 +169,10 @@ bool EmulatorConfig::parseString(const std::string& content) {
                 else if (val == "fast") caret_blink = 2;
                 else caret_blink = std::clamp(std::atoi(val.c_str()), 0, 2);
             } else if (key == "show_launcher_at_startup") show_launcher_at_startup = parseBool(val, show_launcher_at_startup);
+            else if (key == "protect_system_folder") protectSystemFolder = parseBool(val, protectSystemFolder);
+            else if (key == "protect_apps_folder") protectAppsFolder = parseBool(val, protectAppsFolder);
+            else if (key == "warn_improper_shutdown") warnImproperShutdown = parseBool(val, warnImproperShutdown);
+            else if (key == "show_desktop_in_background") showDesktopInBackground = parseBool(val, showDesktopInBackground);
         }
         if (section == "macweb" || section == "browser") {
             if (key == "prefer_dark_mode" || key == "dark_mode") prefer_dark_mode = parseBool(val, prefer_dark_mode);
@@ -396,7 +400,11 @@ std::string EmulatorConfig::serialize() const {
         << "[general]\n"
         << "menu_blink = " << std::clamp(menu_blink, 0, 3) << "\n"
         << "caret_blink = " << (caret_blink <= 0 ? "slow" : (caret_blink == 1 ? "medium" : "fast")) << "\n"
-        << "show_launcher_at_startup = " << (show_launcher_at_startup ? "true" : "false") << "\n\n"
+        << "show_launcher_at_startup = " << (show_launcher_at_startup ? "true" : "false") << "\n"
+        << "protect_system_folder = " << (protectSystemFolder ? "true" : "false") << "\n"
+        << "protect_apps_folder = " << (protectAppsFolder ? "true" : "false") << "\n"
+        << "warn_improper_shutdown = " << (warnImproperShutdown ? "true" : "false") << "\n"
+        << "show_desktop_in_background = " << (showDesktopInBackground ? "true" : "false") << "\n\n"
         << "[input]\n"
         << "double_click_speed = " << (double_click_speed <= 0 ? "slow" : (double_click_speed == 1 ? "medium" : "fast")) << "\n"
         << "key_repeat_rate = " << (key_repeat_rate <= 0 ? "slow" : (key_repeat_rate == 1 ? "medium" : "fast")) << "\n"

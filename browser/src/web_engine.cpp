@@ -3019,7 +3019,7 @@ static bool evaluateCssSupportsDeclaration(const std::string& rawProp, const std
         "line-height", "letter-spacing", "word-spacing", "text-align", "text-decoration",
         "text-decoration-line", "text-decoration-color", "text-decoration-style",
         "text-transform", "text-indent", "text-overflow", "white-space",
-        "word-break", "overflow-wrap", "word-wrap",
+        "word-break", "overflow-wrap", "word-wrap", "text-wrap",
         "list-style", "list-style-type", "list-style-position", "list-style-image",
         "tab-size", "-moz-tab-size", "-o-tab-size", "scroll-margin-top", "scroll-padding-top",
         "scroll-snap-type", "scroll-snap-align", "caret-color", "text-emphasis",
@@ -4685,7 +4685,8 @@ static std::string resolveCssCascadeLayers(const std::string& css) {
 // replacing each `(feature: value)` with an always-true `(min-width: 0px)` or always-false `(max-width: 0px)`.
 static std::string resolveUserPreferenceMediaFeatures(const std::string& text) {
     std::string low = toLowerASCII(text);
-    if (low.find("prefers-") == std::string::npos && low.find("forced-colors") == std::string::npos) return text;
+    if (low.find("prefers-") == std::string::npos && low.find("forced-colors") == std::string::npos &&
+        low.find("hover") == std::string::npos && low.find("pointer") == std::string::npos) return text;
     struct Feat { const char* name; const char* matchVal; };
     const char* schemeVal = s_cssPrefersDark ? "dark" : "light";
     const Feat feats[] = {
@@ -4695,6 +4696,10 @@ static std::string resolveUserPreferenceMediaFeatures(const std::string& text) {
         {"prefers-reduced-data", "no-preference"},
         {"prefers-contrast", "no-preference"},
         {"forced-colors", "none"},
+        {"any-hover", "hover"},
+        {"hover", "hover"},
+        {"any-pointer", "fine"},
+        {"pointer", "fine"},
     };
     std::string out;
     out.reserve(text.size());
@@ -4704,6 +4709,13 @@ static std::string resolveUserPreferenceMediaFeatures(const std::string& text) {
         const Feat* bf = nullptr;
         for (const auto& f : feats) {
             size_t p = low.find(f.name, pos);
+            while (p != std::string::npos) {
+                bool okL = (p == 0 || !(std::isalnum(static_cast<unsigned char>(low[p - 1])) || low[p - 1] == '-' || low[p - 1] == '_'));
+                size_t pe = p + std::strlen(f.name);
+                bool okR = (pe >= low.size() || !(std::isalnum(static_cast<unsigned char>(low[pe])) || low[pe] == '-' || low[pe] == '_'));
+                if (okL && okR) break;
+                p = low.find(f.name, p + 1);
+            }
             if (p != std::string::npos && (best == std::string::npos || p < best)) { best = p; bf = &f; }
         }
         if (best == std::string::npos) { out.append(text, pos, std::string::npos); break; }
@@ -9783,6 +9795,113 @@ static std::string applyMathMlTransforms(const std::string& html) {
     return out;
 }
 
+static std::string applyCssTextWrapBalance(const std::string& html) {
+    std::string lhtml = toLowerASCII(html);
+    if (lhtml.find("text-wrap") == std::string::npos) return html;
+    std::vector<std::string> balSels;
+    auto collectCss = [&](const std::string& css) {
+        size_t i = 0;
+        while (i < css.size()) {
+            size_t ps = skipCssWsAndComments(css, i);
+            if (ps >= css.size()) break;
+            size_t pe = findCssPreludeEnd(css, ps);
+            if (pe == std::string::npos) break;
+            std::string prelude = trimASCII(css.substr(ps, pe - ps));
+            if (css[pe] == ';') { i = pe + 1; continue; }
+            size_t cb = findMatchingCssBrace(css, pe);
+            if (cb == std::string::npos) break;
+            std::string body = css.substr(pe + 1, cb - pe - 1);
+            if (!prelude.empty() && prelude[0] != '@') {
+                std::string lb = toLowerASCII(body);
+                if (lb.find("text-wrap") != std::string::npos) {
+                    for (const auto& d : splitCssDeclarations(body)) {
+                        size_t cp = d.find(':');
+                        if (cp == std::string::npos) continue;
+                        std::string p = toLowerASCII(trimASCII(d.substr(0, cp)));
+                        std::string v = toLowerASCII(trimASCII(d.substr(cp + 1)));
+                        if (p == "text-wrap" && (v == "balance" || v == "pretty")) {
+                            for (const auto& sel : splitCssTopLevelList(prelude)) balSels.push_back(trimASCII(sel));
+                        }
+                    }
+                }
+            }
+            i = cb + 1;
+        }
+    };
+    size_t sp = 0;
+    while ((sp = lhtml.find("<style", sp)) != std::string::npos) {
+        size_t gt = html.find('>', sp);
+        size_t en = (gt != std::string::npos) ? lhtml.find("</style>", gt + 1) : std::string::npos;
+        if (gt == std::string::npos || en == std::string::npos) break;
+        collectCss(html.substr(gt + 1, en - gt - 1));
+        sp = en + 8;
+    }
+    if (balSels.empty()) return html;
+    // Mark matching elements with balanced 2-line width hint via inline style if no inline max-width
+    std::string out;
+    out.reserve(html.size() + 64);
+    std::vector<HtmlTagFrame> stack;
+    size_t i = 0;
+    while (i < html.size()) {
+        if (html[i] == '<') {
+            if (html.compare(i, 4, "<!--") == 0) {
+                size_t ce = html.find("-->", i + 4);
+                if (ce == std::string::npos) { out.append(html, i, std::string::npos); break; }
+                out.append(html, i, ce + 3 - i);
+                i = ce + 3;
+                continue;
+            }
+            size_t gt = html.find('>', i + 1);
+            if (gt == std::string::npos) { out.append(html, i, std::string::npos); break; }
+            std::string tagStr = html.substr(i, gt - i + 1);
+            if (tagStr.size() >= 3 && tagStr[1] == '/') {
+                size_t ns = 2, ne = 2;
+                while (ne < tagStr.size() && (std::isalnum(static_cast<unsigned char>(tagStr[ne])) || tagStr[ne] == '-')) ++ne;
+                std::string ct = toLowerASCII(tagStr.substr(ns, ne - ns));
+                for (int k = static_cast<int>(stack.size()) - 1; k >= 0; --k) {
+                    if (stack[static_cast<size_t>(k)].tag == ct) { stack.resize(static_cast<size_t>(k)); break; }
+                }
+                out += tagStr; i = gt + 1; continue;
+            }
+            if (tagStr.size() >= 2 && (tagStr[1] == '!' || tagStr[1] == '?')) { out += tagStr; i = gt + 1; continue; }
+            size_t ne = 1;
+            while (ne < tagStr.size() && (std::isalnum(static_cast<unsigned char>(tagStr[ne])) || tagStr[ne] == '-')) ++ne;
+            std::string ot = toLowerASCII(tagStr.substr(1, ne - 1));
+            bool selfClose = (tagStr.size() >= 3 && tagStr[tagStr.size() - 2] == '/') || isVoidHtmlTag(ot);
+            svg::SvgAttrMap am = svg::parseTagAttrs(tagStr.substr(1, tagStr.size() - 2));
+            HtmlTagFrame f; f.tag = ot; f.id = am.get("id"); f.cls = am.get("class"); f.attrs = am;
+            stack.push_back(f);
+            bool matched = false;
+            for (const auto& s : balSels) if (matchSimpleSelectorOnStack(s, stack)) { matched = true; break; }
+            if (matched && !selfClose && (ot == "h1" || ot == "h2" || ot == "h3" || ot == "p" || ot == "div")) {
+                size_t ce = lhtml.find("</" + ot + ">", gt + 1);
+                if (ce != std::string::npos && ce - gt < 600) {
+                    std::string innerTxt;
+                    bool inT = false;
+                    for (size_t k = gt + 1; k < ce; ++k) {
+                        if (html[k] == '<') inT = true;
+                        else if (html[k] == '>') inT = false;
+                        else if (!inT) innerTxt.push_back(html[k]);
+                    }
+                    innerTxt = trimASCII(innerTxt);
+                    if (innerTxt.size() >= 18) {
+                        tagStr.insert(tagStr.size() - 1, " data-mw-tw=\"balance\"");
+                    }
+                }
+            }
+            if (selfClose) stack.pop_back();
+            out += tagStr;
+            i = gt + 1;
+        } else {
+            size_t nlt = html.find('<', i);
+            if (nlt == std::string::npos) nlt = html.size();
+            out.append(html, i, nlt - i);
+            i = nlt;
+        }
+    }
+    return out;
+}
+
 static std::string preprocessHtmlCssForLitehtml(const std::string& html, int viewportW, int viewportH) {
     std::string lhtml = toLowerASCII(html);
     bool hasStyleTag = (lhtml.find("<style") != std::string::npos);
@@ -9848,7 +9967,9 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         lhtml.find("field-sizing") != std::string::npos ||
                         hasCssColor4Syntax(lhtml));
     bool hasPrefMedia = (lhtml.find("prefers-") != std::string::npos ||
-                         lhtml.find("forced-colors") != std::string::npos);
+                         lhtml.find("forced-colors") != std::string::npos ||
+                         lhtml.find("hover") != std::string::npos ||
+                         lhtml.find("pointer") != std::string::npos);
     bool hasMathML = (lhtml.find("<math") != std::string::npos);
     bool hasScope = (lhtml.find("@scope") != std::string::npos);
     bool hasStyleNeeds = hasStyleTag && (hasMathOrLs || hasPrefMedia || hasScope ||
@@ -10059,6 +10180,9 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
     if (toLowerASCII(work).find("background-clip") != std::string::npos ||
         toLowerASCII(work).find("text-stroke") != std::string::npos) {
         work = applyBgClipTextTransforms(work);
+    }
+    if (toLowerASCII(work).find("text-wrap") != std::string::npos) {
+        work = applyCssTextWrapBalance(work);
     }
     return work;
 }
@@ -15311,14 +15435,28 @@ public:
                     }
                     float ring = std::clamp(covOut - covIn, 0.0f, 1.0f);
                     if (ring <= 0.005f) continue;
-                    if (needRoundClip) ring *= cb.coverage(gx, gy);
-                    // Pick nearest side color
+                    // Pick nearest side + border style (supports dashed / dotted / double on rounded borders & outlines!)
                     float dTop = fy - by, dBot = (by + bh) - fy, dLeft = fx - bx, dRight = (bx + bw) - fx;
                     const litehtml::border* sb = &borders.top;
                     float best = dTop;
-                    if (dBot < best)   { best = dBot;   sb = &borders.bottom; }
-                    if (dLeft < best)  { best = dLeft;  sb = &borders.left; }
-                    if (dRight < best) { sb = &borders.right; }
+                    bool onHoriz = true;
+                    if (dBot < best)   { best = dBot;   sb = &borders.bottom; onHoriz = true; }
+                    if (dLeft < best)  { best = dLeft;  sb = &borders.left;   onHoriz = false; }
+                    if (dRight < best) { sb = &borders.right; onHoriz = false; }
+                    int bwPx = std::max(1, static_cast<int>(std::lround(sb->width.value())));
+                    if (sb->style == litehtml::border_style_dashed) {
+                        int seg = std::max(5, bwPx * 3);
+                        int perim = static_cast<int>(std::lround((onHoriz ? fx : fy) + (onHoriz ? fy : fx) * 0.5f));
+                        if (((perim / seg) & 1) != 0) continue;
+                    } else if (sb->style == litehtml::border_style_dotted) {
+                        int seg = std::max(2, bwPx * 2);
+                        int perim = static_cast<int>(std::lround((onHoriz ? fx : fy) + (onHoriz ? fy : fx) * 0.5f));
+                        if (((perim / seg) & 1) != 0) continue;
+                    } else if (sb->style == litehtml::border_style_double && bwPx >= 3) {
+                        float band = std::max(1.0f, static_cast<float>(bwPx) / 3.0f);
+                        if (sdOut < -(band - 0.5f) && sdOut > -(static_cast<float>(bwPx) - band + 0.5f)) continue;
+                    }
+                    if (needRoundClip) ring *= cb.coverage(gx, gy);
                     uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(ring * sb->color.alpha * op)), 0, 255));
                     RGBColor bc{sb->color.red, sb->color.green, sb->color.blue};
                     if (hasActiveFilter()) applyActiveFilters(bc, a);
@@ -23059,10 +23197,18 @@ static const char* kWebApiPolyfillJS = R"JS(
   };
   g.AbortController = AbortController;
 
-  // DOMException (used by AbortSignal.timeout, User Timing, customElements)
+  // DOMException (full legacy WebIDL .code table & static constants)
   if (typeof g.DOMException !== 'function') {
-    var __domExCodes = { IndexSizeError: 1, NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11,
-                         SyntaxError: 12, InvalidAccessError: 15, TimeoutError: 23, AbortError: 20, DataCloneError: 25 };
+    var __domExCodes = {
+      IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4,
+      InvalidCharacterError: 5, NoModificationAllowedError: 7, NotFoundError: 8,
+      NotSupportedError: 9, InUseAttributeError: 10, InvalidStateError: 11,
+      SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14,
+      InvalidAccessError: 15, TypeMismatchError: 17, SecurityError: 18,
+      NetworkError: 19, AbortError: 20, URLMismatchError: 21,
+      QuotaExceededError: 22, TimeoutError: 23, InvalidNodeTypeError: 24,
+      DataCloneError: 25
+    };
     g.DOMException = function DOMException(message, name) {
       this.message = String(message === undefined ? '' : message);
       this.name = String(name === undefined ? 'Error' : name);
@@ -23071,6 +23217,17 @@ static const char* kWebApiPolyfillJS = R"JS(
     g.DOMException.prototype = Object.create(Error.prototype);
     g.DOMException.prototype.constructor = g.DOMException;
     g.DOMException.prototype.toString = function() { return this.name + ': ' + this.message; };
+    var __deConst = {
+      INDEX_SIZE_ERR: 1, HIERARCHY_REQUEST_ERR: 3, WRONG_DOCUMENT_ERR: 4,
+      INVALID_CHARACTER_ERR: 5, NO_MODIFICATION_ALLOWED_ERR: 7, NOT_FOUND_ERR: 8,
+      NOT_SUPPORTED_ERR: 9, INUSE_ATTRIBUTE_ERR: 10, INVALID_STATE_ERR: 11,
+      SYNTAX_ERR: 12, INVALID_MODIFICATION_ERR: 13, NAMESPACE_ERR: 14,
+      INVALID_ACCESS_ERR: 15, TYPE_MISMATCH_ERR: 17, SECURITY_ERR: 18,
+      NETWORK_ERR: 19, ABORT_ERR: 20, URL_MISMATCH_ERR: 21,
+      QUOTA_EXCEEDED_ERR: 22, TIMEOUT_ERR: 23, INVALID_NODE_TYPE_ERR: 24,
+      DATA_CLONE_ERR: 25
+    };
+    for (var ck in __deConst) g.DOMException[ck] = __deConst[ck];
   }
 
   // AbortSignal.timeout(ms) & AbortSignal.any(signals) (lazy wall-clock deadline + setTimeout pump)
@@ -24664,6 +24821,12 @@ static const char* kWebApiPolyfillJS = R"JS(
         if (doc.__modalStack) { var mci = doc.__modalStack.indexOf(this); if (mci >= 0) doc.__modalStack.splice(mci, 1); }
         notifyMutation(this, 'attributes', { attributeName: 'open', oldValue: '' });
         this.dispatchEvent(new g.Event('close', { bubbles: false }));
+      },
+      requestClose: function(retVal) {
+        if (!this.open) return;
+        var ce = new g.Event('cancel', { bubbles: false, cancelable: true });
+        this.dispatchEvent(ce);
+        if (!ce.defaultPrevented) this.close(retVal);
       },
       showPopover: function() {
         if (this.__popoverOpen) return;
@@ -28085,7 +28248,19 @@ static const char* kWebApiPolyfillJS = R"JS(
         if (format === 'raw') return key._raw.slice(0).buffer;
         if (format === 'jwk') {
           var s = ''; for (var i = 0; i < key._raw.length; i++) s += String.fromCharCode(key._raw[i]);
-          return { kty: 'oct', k: g.btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''), ext: true, key_ops: key.usages.slice() };
+          var jwkAlg = '';
+          var an = key.algorithm && key.algorithm.name ? String(key.algorithm.name).toUpperCase() : '';
+          var bits = (key.algorithm && key.algorithm.length) ? Number(key.algorithm.length) : (key._raw.length * 8);
+          if (an === 'AES-GCM') jwkAlg = 'A' + bits + 'GCM';
+          else if (an === 'AES-CBC') jwkAlg = 'A' + bits + 'CBC';
+          else if (an === 'AES-CTR') jwkAlg = 'A' + bits + 'CTR';
+          else if (an === 'HMAC' && key.algorithm.hash) {
+            var hn = String(key.algorithm.hash.name || '').replace('SHA-', '');
+            if (hn) jwkAlg = 'HS' + hn;
+          }
+          var obj = { kty: 'oct', k: g.btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''), ext: true, key_ops: key.usages.slice() };
+          if (jwkAlg) obj.alg = jwkAlg;
+          return obj;
         }
         throw cErr('NotSupportedError', 'Unsupported export format: ' + format);
       });

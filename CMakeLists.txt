@@ -304,6 +304,8 @@ add_executable(test_classicmac
     tests/test_desktop_os755.cpp
     apps/macpaint/src/macpaint_core.cpp
     apps/simpletext/src/simpletext_core.cpp
+    apps/calculator/src/calculator_core.cpp
+    apps/movieplayer/src/movieplayer_core.cpp
 )
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(test_classicmac PRIVATE -Wall -Wextra -Wno-unused-parameter)

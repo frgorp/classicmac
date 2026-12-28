@@ -515,7 +515,7 @@ private:
     void zoomWindowBy(double factor);
     void applyDisplayResolution(int width, int height, bool resizeWindow = true, bool persist = true);
     void setImmersiveMode(bool active);
-    void syncAutoFitResolution(int winW, int winH);
+    void syncAutoFitResolution(int winW, int winH, bool force = false);
     bool currentAppNeedsAspectLock() const;
     void triggerOpenMacFile();
     void triggerExtractArchive();

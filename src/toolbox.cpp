@@ -15301,7 +15301,7 @@ bool Toolbox::handleDragDispatch() {
             rec.mousePt = mousePos_;
             uint32_t id = rec.id;
             dragSessions_[id] = std::move(rec);
-            if (outPtr) mem_.write32(outPtr, id);
+            if (outPtr && outPtr + 4u <= RAM_SIZE) mem_.write32(outPtr, id);
             mem_.write16(cpu_.a[7], 0);
             return true;
         }
@@ -15395,6 +15395,7 @@ bool Toolbox::handleDragDispatch() {
             } else {
                 sess->mousePt = mousePos_;
             }
+            sess->attrs |= 0x0001u; // kDragHasLeftSenderWindow
             mem_.write16(cpu_.a[7], 0);
             return true;
         }
@@ -15403,7 +15404,7 @@ bool Toolbox::handleDragDispatch() {
             uint32_t dragRef = cpu_.pop32();
             auto* sess = findSession(dragRef);
             if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
-            if (numPtr) mem_.write16(numPtr, static_cast<uint16_t>(sess->items.size()));
+            if (numPtr && numPtr + 2u <= RAM_SIZE) mem_.write16(numPtr, static_cast<uint16_t>(sess->items.size()));
             mem_.write16(cpu_.a[7], 0);
             return true;
         }
@@ -15417,7 +15418,7 @@ bool Toolbox::handleDragDispatch() {
                 mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragItemErr));
                 return true;
             }
-            if (outPtr) mem_.write32(outPtr, sess->items[index - 1].itemRef);
+            if (outPtr && outPtr + 4u <= RAM_SIZE) mem_.write32(outPtr, sess->items[index - 1].itemRef);
             mem_.write16(cpu_.a[7], 0);
             return true;
         }
@@ -15429,7 +15430,7 @@ bool Toolbox::handleDragDispatch() {
             if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
             auto* item = findItem(*sess, itemRef);
             if (!item) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragItemErr)); return true; }
-            if (numPtr) mem_.write16(numPtr, static_cast<uint16_t>(item->flavors.size()));
+            if (numPtr && numPtr + 2u <= RAM_SIZE) mem_.write16(numPtr, static_cast<uint16_t>(item->flavors.size()));
             mem_.write16(cpu_.a[7], 0);
             return true;
         }
@@ -15446,7 +15447,7 @@ bool Toolbox::handleDragDispatch() {
                 mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragFlavorErr));
                 return true;
             }
-            if (typePtr) mem_.write32(typePtr, item->flavors[index - 1].flavorType);
+            if (typePtr && typePtr + 4u <= RAM_SIZE) mem_.write32(typePtr, item->flavors[index - 1].flavorType);
             mem_.write16(cpu_.a[7], 0);
             return true;
         }
@@ -15461,7 +15462,7 @@ bool Toolbox::handleDragDispatch() {
             if (!item) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragItemErr)); return true; }
             auto* fl = findFlavor(*item, flavorType);
             if (!fl) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragFlavorErr)); return true; }
-            if (flagsPtr) mem_.write32(flagsPtr, fl->flags);
+            if (flagsPtr && flagsPtr + 4u <= RAM_SIZE) mem_.write32(flagsPtr, fl->flags);
             mem_.write16(cpu_.a[7], 0);
             return true;
         }
@@ -15476,7 +15477,7 @@ bool Toolbox::handleDragDispatch() {
             if (!item) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragItemErr)); return true; }
             auto* fl = findFlavor(*item, flavorType);
             if (!fl) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragFlavorErr)); return true; }
-            if (sizePtr) mem_.write32(sizePtr, static_cast<uint32_t>(fl->data.size()));
+            if (sizePtr && sizePtr + 4u <= RAM_SIZE) mem_.write32(sizePtr, static_cast<uint32_t>(fl->data.size()));
             mem_.write16(cpu_.a[7], 0);
             return true;
         }
@@ -15493,13 +15494,13 @@ bool Toolbox::handleDragDispatch() {
             if (!item) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragItemErr)); return true; }
             auto* fl = findFlavor(*item, flavorType);
             if (!fl) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragFlavorErr)); return true; }
-            uint32_t req = sizePtr ? mem_.read32(sizePtr) : 0u;
+            uint32_t req = (sizePtr && sizePtr + 4u <= RAM_SIZE) ? mem_.read32(sizePtr) : 0u;
             uint32_t avail = (dataOffset < fl->data.size()) ? static_cast<uint32_t>(fl->data.size() - dataOffset) : 0u;
             uint32_t toCopy = std::min(req, avail);
             if (dataPtr && toCopy > 0 && dataPtr + toCopy <= RAM_SIZE) {
                 mem_.writeBytes(dataPtr, fl->data.data() + dataOffset, toCopy);
             }
-            if (sizePtr) mem_.write32(sizePtr, toCopy);
+            if (sizePtr && sizePtr + 4u <= RAM_SIZE) mem_.write32(sizePtr, toCopy);
             mem_.write16(cpu_.a[7], 0);
             return true;
         }
@@ -15511,7 +15512,7 @@ bool Toolbox::handleDragDispatch() {
             if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
             auto* item = findItem(*sess, itemRef);
             if (!item) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragItemErr)); return true; }
-            if (rPtr) mem_.writeRect(rPtr, item->bounds);
+            if (rPtr && rPtr + 8u <= RAM_SIZE) mem_.writeRect(rPtr, item->bounds);
             mem_.write16(cpu_.a[7], 0);
             return true;
         }
@@ -15523,7 +15524,7 @@ bool Toolbox::handleDragDispatch() {
             if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
             auto* item = findItem(*sess, itemRef);
             if (!item) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragItemErr)); return true; }
-            if (rPtr) item->bounds = mem_.readRect(rPtr);
+            if (rPtr && rPtr + 8u <= RAM_SIZE) item->bounds = mem_.readRect(rPtr);
             mem_.write16(cpu_.a[7], 0);
             return true;
         }

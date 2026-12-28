@@ -80,6 +80,8 @@ void MacVFS::reset() {
     addDirNode(SYS_DIR_ID, "Startup Items");
     addDirNode(SYS_DIR_ID, "Shutdown Items");
     addDirNode(SYS_DIR_ID, "PrintMonitor Documents");
+    addDirNode(SYS_DIR_ID, "Application Support");
+    addDirNode(SYS_DIR_ID, "Contextual Menu Items");
     addDirNode(ROOT_DIR_ID, "Applications", APP_DIR_ID);
 
     // Built-in Mac OS 7.5.5 System file (refNum = 1) at the bottom of the Resource Manager search chain
@@ -735,6 +737,14 @@ int16_t MacVFS::findFolder(int16_t vRefNum, uint32_t folderType, bool createFold
             return findOrCreateSysSubdir("Shutdown Items");
         case 0x70726E74u: // 'prnt' (kPrintMonitorDocsFolderType)
             return findOrCreateSysSubdir("PrintMonitor Documents");
+        case 0x61737570u: // 'asup' (kApplicationSupportFolderType)
+            return findOrCreateSysSubdir("Application Support");
+        case 0x636F6E74u: // 'cont' (requested alias for Contextual Menu Items)
+        case 0x636D6E75u: // 'cmnu' (kContextualMenuItemsFolderType)
+            return findOrCreateSysSubdir("Contextual Menu Items");
+        case 0x656D7074u: // 'empt' (kWhereToEmptyTrashFolderType)
+            outDirID = TRASH_DIR_ID;
+            return noErr;
         case 0x6170706Cu: // 'appl'
             outDirID = APP_DIR_ID;
             return noErr;

@@ -14,6 +14,10 @@ BUILD_MACPAINT_LINUX   ?= build-macpaint-linux
 BUILD_MACPAINT_WIN64   ?= build-macpaint-win64
 BUILD_SIMPLETEXT_LINUX ?= build-simpletext-linux
 BUILD_SIMPLETEXT_WIN64 ?= build-simpletext-win64
+BUILD_CALC_LINUX       ?= build-calculator-linux
+BUILD_CALC_WIN64       ?= build-calculator-win64
+BUILD_MOVIE_LINUX      ?= build-movieplayer-linux
+BUILD_MOVIE_WIN64      ?= build-movieplayer-win64
 MACWEB_PROXY_URL   ?= http://127.0.0.1:8080
 MACWEB_MODE        ?= STANDALONE
 MACWEB_WIDGETS     ?= TOOLBOX_EMU
@@ -21,7 +25,8 @@ JOBS               ?= $(shell nproc 2>/dev/null || echo 4)
 
 .PHONY: all linux win64 macweb-linux macweb-proxy macweb-win64 macweb-ppc \
         macweb-m68k-linux macweb-ppc-linux macpaint-linux macpaint-win64 \
-        simpletext-linux simpletext-win64 apps test check-all clean
+        simpletext-linux simpletext-win64 calculator-linux calculator-win64 \
+        movieplayer-linux movieplayer-win64 apps test check-all clean
 
 all: linux win64
 
@@ -110,7 +115,30 @@ simpletext-win64:
 	$(CMAKE) --build $(BUILD_SIMPLETEXT_WIN64) -j$(JOBS)
 	@ls -lh $(BUILD_SIMPLETEXT_WIN64)/simpletext.exe
 
-apps: macpaint-linux macpaint-win64 simpletext-linux simpletext-win64
+calculator-linux:
+	$(CMAKE) -S apps/calculator -B $(BUILD_CALC_LINUX) -DCMAKE_BUILD_TYPE=Release
+	$(CMAKE) --build $(BUILD_CALC_LINUX) -j$(JOBS)
+	@ls -lh $(BUILD_CALC_LINUX)/calculator
+
+calculator-win64:
+	$(CMAKE) -S apps/calculator -B $(BUILD_CALC_WIN64) -DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-mingw64.cmake
+	$(CMAKE) --build $(BUILD_CALC_WIN64) -j$(JOBS)
+	@ls -lh $(BUILD_CALC_WIN64)/calculator.exe
+
+movieplayer-linux:
+	$(CMAKE) -S apps/movieplayer -B $(BUILD_MOVIE_LINUX) -DCMAKE_BUILD_TYPE=Release
+	$(CMAKE) --build $(BUILD_MOVIE_LINUX) -j$(JOBS)
+	@ls -lh $(BUILD_MOVIE_LINUX)/movieplayer
+
+movieplayer-win64:
+	$(CMAKE) -S apps/movieplayer -B $(BUILD_MOVIE_WIN64) -DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-mingw64.cmake
+	$(CMAKE) --build $(BUILD_MOVIE_WIN64) -j$(JOBS)
+	@ls -lh $(BUILD_MOVIE_WIN64)/movieplayer.exe
+
+apps: macpaint-linux macpaint-win64 simpletext-linux simpletext-win64 \
+      calculator-linux calculator-win64 movieplayer-linux movieplayer-win64
 
 test: linux
 	$(CTEST) --test-dir $(BUILD_LINUX) --output-on-failure
@@ -121,4 +149,5 @@ check-all: test macweb-linux macweb-proxy win64 macweb-win64 macweb-m68k-linux m
 clean:
 	rm -rf $(BUILD_LINUX) $(BUILD_WIN64) $(BUILD_MACWEB_LINUX) $(BUILD_MACWEB_PROXY) \
 		$(BUILD_MACWEB_WIN64) $(BUILD_MACWEB_PPC) $(BUILD_MACWEB_M68K) $(BUILD_MACWEB_PPCL) \
-		$(BUILD_MACPAINT_LINUX) $(BUILD_MACPAINT_WIN64) $(BUILD_SIMPLETEXT_LINUX) $(BUILD_SIMPLETEXT_WIN64) build
+		$(BUILD_MACPAINT_LINUX) $(BUILD_MACPAINT_WIN64) $(BUILD_SIMPLETEXT_LINUX) $(BUILD_SIMPLETEXT_WIN64) \
+		$(BUILD_CALC_LINUX) $(BUILD_CALC_WIN64) $(BUILD_MOVIE_LINUX) $(BUILD_MOVIE_WIN64) build

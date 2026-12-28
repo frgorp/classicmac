@@ -7268,10 +7268,12 @@ TEST_F(DesktopOS755Fixture, WallpapersPresetsCustomImageModesAndPersistence) {
     ASSERT_NE(dp, nullptr);
     ASSERT_EQ(dp->kind, DeskWinKind::DesktopPatterns);
     ASSERT_EQ(dp->title, "Desktop Patterns & Pictures");
-    EXPECT_EQ(MacDesktop::wallpaperPresetCount(), 7);
+    EXPECT_EQ(MacDesktop::wallpaperPresetCount(), 9);
     EXPECT_STREQ(MacDesktop::wallpaperPresetIdAt(1), "retro_stripes");
     EXPECT_STREQ(MacDesktop::wallpaperPresetIdAt(3), "sierra_sunset");
     EXPECT_STREQ(MacDesktop::wallpaperPresetIdAt(6), "happy_mosaic");
+    EXPECT_STREQ(MacDesktop::wallpaperPresetIdAt(7), "bondi_wave");
+    EXPECT_STREQ(MacDesktop::wallpaperPresetIdAt(8), "vintage_linen");
 
     // Click Wallpapers tab in top-right header
     desktop.onMouseDown(dp->rect.right - 50, dp->rect.top + 20, false, false, false);
@@ -7300,8 +7302,8 @@ TEST_F(DesktopOS755Fixture, WallpapersPresetsCustomImageModesAndPersistence) {
     EXPECT_GE(distinct, 5);
 
     // 3. Apply Sierra Sunset via clicking row 3 + Apply Wallpaper button, verify monochrome fallback
-    desktop.onMouseDown(dp->rect.left + 80, dp->rect.top + 54 + 3 * 24 + 10, false, false, false);
-    desktop.onMouseUp(dp->rect.left + 80, dp->rect.top + 54 + 3 * 24 + 10);
+    desktop.onMouseDown(dp->rect.left + 80, dp->rect.top + 54 + 3 * 19 + 9, false, false, false);
+    desktop.onMouseUp(dp->rect.left + 80, dp->rect.top + 54 + 3 * 19 + 9);
     EXPECT_EQ(desktop.wallpaperBrowserIndex(), 3);
     desktop.onMouseDown(dp->rect.right - 90, dp->rect.bottom - 22, false, false, false);
     desktop.onMouseUp(dp->rect.right - 90, dp->rect.bottom - 22);
@@ -7460,6 +7462,155 @@ TEST_F(DesktopOS755Fixture, AppExitRestoresDesktopColorsDepthOriginAndFiresCallb
     EXPECT_EQ(mem.screenDepth(), 24);
     EXPECT_EQ(qd.state().origin.h, 0);
     EXPECT_EQ(qd.state().origin.v, 0);
+}
+
+TEST_F(DesktopOS755Fixture, DesktopRightClickContextMenuActions) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1280, 800);
+
+    // 1. Right-click empty desktop shows Change Desktop Background..., New Folder, Clean Up, Get Info, Desktop Preferences...
+    desktop.onRightClick(900, 120);
+    ASSERT_TRUE(desktop.isContextMenuOpen());
+    auto labels = desktop.contextMenuLabels();
+    ASSERT_GE(labels.size(), 5u);
+    EXPECT_EQ(labels[0], "Change Desktop Background...");
+    EXPECT_EQ(labels[1], "New Folder");
+    EXPECT_EQ(labels[2], "Clean Up Desktop");
+    EXPECT_EQ(labels[3], "Get Info");
+    EXPECT_EQ(labels[4], "Desktop Preferences...");
+
+    // Click item 0 ("Change Desktop Background...") -> opens Desktop Patterns & Pictures on Wallpapers tab!
+    desktop.onMouseDown(920, 122 + 8, false, false, false);
+    EXPECT_FALSE(desktop.isContextMenuOpen());
+    const DeskWindow* dp = findTopWin(desktop);
+    ASSERT_NE(dp, nullptr);
+    EXPECT_EQ(dp->kind, DeskWinKind::DesktopPatterns);
+    EXPECT_EQ(desktop.desktopPatternsTab(), 1);
+
+    // 2. Right-click empty desktop -> "Desktop Preferences..." opens Control Panels General tab
+    desktop.onRightClick(900, 120);
+    ASSERT_TRUE(desktop.isContextMenuOpen());
+    // Item 0 (16+7=23), 1 (16), 2 (16+7=23), 3 (16), 4 = y + 2 + 78 + 8 = 208
+    desktop.onMouseDown(920, 120 + 2 + 23 + 16 + 23 + 16 + 8, false, false, false);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    EXPECT_EQ(cp->kind, DeskWinKind::ControlPanel);
+}
+
+TEST_F(DesktopOS755Fixture, GeneralControlsFolderProtectionAndIniRoundtrip) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 684);
+
+    // 1. Open Control Panels -> General and toggle Protect System Folder & Protect Applications Folder
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    ASSERT_EQ(cp->kind, DeskWinKind::ControlPanel);
+    EXPECT_GE(cp->rect.height(), 340);
+    EXPECT_FALSE(desktop.protectSystemFolder());
+    EXPECT_FALSE(desktop.protectAppsFolder());
+
+    desktop.onMouseDown(cp->rect.left + 80, cp->rect.top + 332, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 80, cp->rect.top + 332);
+    EXPECT_TRUE(desktop.protectSystemFolder());
+
+    desktop.onMouseDown(cp->rect.left + 260, cp->rect.top + 332, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 260, cp->rect.top + 332);
+    EXPECT_TRUE(desktop.protectAppsFolder());
+
+    // 2. Attempting to move System Folder to Trash is blocked with an authentic protection alert!
+    int sysIdx = -1;
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "System Folder") sysIdx = idx;
+    }
+    ASSERT_GE(sysIdx, 0);
+    // Bring FinderHD to front, select System Folder, and press Cmd+Backspace (Put in Trash)
+    desktop.onMouseDown(hd->rect.left + 60, hd->rect.top - 10, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 60, hd->rect.top - 10);
+    int trashBefore = desktop.trashItemCount();
+    // Directly invoke via UI keyboard / type-select + Cmd+Delete
+    desktop.onKeyDown('S', 0, false, false);
+    desktop.onKeyDown('y', 0, false, false);
+    desktop.onKeyDown('s', 0, false, false);
+    desktop.onKeyDown(8, 0x33, false, true);
+    EXPECT_EQ(desktop.trashItemCount(), trashBefore);
+    EXPECT_NE(desktop.statusText().find("protected"), std::string::npos);
+
+    // 3. [general] INI roundtrip
+    EmulatorConfig cfg;
+    cfg.protectSystemFolder = true;
+    cfg.protectAppsFolder = true;
+    cfg.warnImproperShutdown = true;
+    cfg.showDesktopInBackground = false;
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("protect_system_folder = true"), std::string::npos);
+    EXPECT_NE(ini.find("protect_apps_folder = true"), std::string::npos);
+    EXPECT_NE(ini.find("warn_improper_shutdown = true"), std::string::npos);
+    EXPECT_NE(ini.find("show_desktop_in_background = false"), std::string::npos);
+
+    EmulatorConfig loaded;
+    ASSERT_TRUE(loaded.parseString(ini));
+    EXPECT_TRUE(loaded.protectSystemFolder);
+    EXPECT_TRUE(loaded.protectAppsFolder);
+    EXPECT_TRUE(loaded.warnImproperShutdown);
+    EXPECT_FALSE(loaded.showDesktopInBackground);
+}
+
+TEST_F(DesktopOS755Fixture, UnlockedResizeReflowClampsWindowsAndIcons) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1600, 960);
+    desktop.setWallpaper("bondi_wave");
+    desktop.openDesktopPatterns();
+    const DeskWindow* dp = findTopWin(desktop);
+    ASSERT_NE(dp, nullptr);
+    EXPECT_GT(dp->rect.left, 400);
+    EXPECT_GT(dp->rect.top, 200);
+
+    // Shrink dramatically to 640x480: every open window stays cleanly clamped inside visible bounds!
+    desktop.applyDisplayResolution(640, 480);
+    for (const auto& w : desktop.windows()) {
+        if (!w.visible) continue;
+        EXPECT_GE(w.rect.left, 4);
+        EXPECT_GE(w.rect.top, 40);
+        EXPECT_LE(w.rect.right, 640 - 4);
+        EXPECT_LE(w.rect.bottom, 480 - 26);
+    }
+    EXPECT_EQ(qd.screenWidth(), 640);
+    EXPECT_EQ(qd.screenHeight(), 480);
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, BonusWallpapersBondiWaveAndVintageLinen) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 684);
+
+    auto samplePixel = [&](int x, int y) -> uint32_t {
+        const uint8_t* fb = qd.colorFramebuffer();
+        size_t idx = (static_cast<size_t>(y) * qd.screenWidth() + x) * 3;
+        return (uint32_t(fb[idx]) << 16) | (uint32_t(fb[idx + 1]) << 8) | uint32_t(fb[idx + 2]);
+    };
+
+    ASSERT_TRUE(desktop.setWallpaper("bondi_wave"));
+    uint32_t bw = samplePixel(760, 40);
+    // Bondi Wave upper-right is luminous cyan-blue (B > R)
+    EXPECT_GT(bw & 0xFFu, (bw >> 16) & 0xFFu);
+
+    ASSERT_TRUE(desktop.setWallpaper("vintage_linen"));
+    uint32_t vl = samplePixel(760, 40);
+    // Vintage Linen is warm oatmeal parchment (R > B, bright)
+    EXPECT_GT((vl >> 16) & 0xFFu, vl & 0xFFu);
+    EXPECT_GT((vl >> 16) & 0xFFu, 150u);
+
+    // Monochrome Bayer dither fallback also renders cleanly
+    qd.setColorMode(false);
+    desktop.render();
 }
 
 } // namespace

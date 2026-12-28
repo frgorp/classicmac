@@ -755,6 +755,9 @@ private:
     bool     balloonShowing_ = false;
     std::string lastSpokenText_;
     std::unordered_map<uint32_t, bool> speechChannels_;
+    int32_t  smFontForce_ = 0;
+    int32_t  smIntlForce_ = 0;
+    int32_t  smKeyScript_ = 0;
     bool     hasSavedDesktopState_ = false;
     int      savedDesktopW_ = 640;
     int      savedDesktopH_ = 480;
