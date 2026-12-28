@@ -5246,5 +5246,332 @@ TEST(ToolboxAppsTest, PictUtilsAppleTalkAndCommToolbox68kRoundTrip) {
     EXPECT_EQ(mem.read32(a5 - 1016), a5 - 940);                 // CRMSearch found CRMRec #2 (id=20)
 }
 
+TEST(ToolboxAppsTest, VerticalRetraceManagerVBLTasksSlotVInstallAndVBLQueue68k) {
+    // Verifies Sprint 11 68k Vertical Retrace Manager: _VInstall (0xA033), _VRemove (0xA034),
+    // _SlotVInstall (0xA06F), real 60 Hz vblCount decrement + guest vblAddr callbacks (A0 = task),
+    // periodic tasks that reload vblCount, one-shot removal, vTypErr/qErr, and low-memory VBLQueue (0x0160)!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    for (int16_t off : {-400, -402, -404, -410, -412}) a.moveW_imm_a5(0, off);
+
+    auto buildTask = [&](int16_t base, const char* proc, int16_t qType, int16_t count) {
+        a.moveL_imm_d(0, 0); a.moveL_d_a5(0, base);           // qLink
+        a.moveW_imm_a5(qType, static_cast<int16_t>(base + 4)); // qType (1 = vType)
+        a.lea_pc(proc, 1); a.moveL_a_a5(1, static_cast<int16_t>(base + 6)); // vblAddr
+        a.moveW_imm_a5(count, static_cast<int16_t>(base + 10)); // vblCount
+        a.moveW_imm_a5(0, static_cast<int16_t>(base + 12));     // vblPhase
+    };
+    buildTask(-300, "vbl_proc", 1, 3); // periodic: reloads vblCount = 3 every callback
+    buildTask(-340, "vbl_once", 1, 2); // one-shot: removed after firing
+    buildTask(-360, "vbl_once", 5, 1); // invalid qType -> vTypErr
+    buildTask(-380, "vbl_slot", 1, 1); // SlotVInstall one-shot (slot 9)
+
+    a.lea_a5(-300, 0); a.trap(0xA033); a.moveW_d_a5(0, -320); // _VInstall
+    a.lea_a5(-340, 0); a.trap(0xA033); a.moveW_d_a5(0, -326); // _VInstall
+    a.lea_a5(-360, 0); a.trap(0xA033); a.moveW_d_a5(0, -322); // _VInstall -> vTypErr (-2)
+    a.lea_a5(-380, 0); a.moveq(9, 0); a.trap(0xA06F); a.moveW_d_a5(0, -324); // _SlotVInstall(slot 9)
+
+    a.label("wait");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-240);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait");
+
+    a.lea_a5(-300, 0); a.trap(0xA034); a.moveW_d_a5(0, -410); // _VRemove -> noErr
+    a.lea_a5(-300, 0); a.trap(0xA034); a.moveW_d_a5(0, -412); // _VRemove again -> qErr (-1)
+    a.trap(0xA9F4);
+
+    a.label("vbl_proc");
+    a.addqW_a5(1, -400);
+    a.emit16(0x317C); a.emit16(3); a.emit16(10); // MOVE.W #3,10(A0) -> reload vblCount
+    a.rts();
+    a.label("vbl_once"); a.addqW_a5(1, -402); a.rts();
+    a.label("vbl_slot"); a.addqW_a5(1, -404); a.rts();
+
+    ResourceFork rf = a.buildMacApp();
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("VBLTest", rf, err)) << err;
+    tb.tickFrame(50000); // frame 1
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 320)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 326)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 322)), -2); // vTypErr
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 324)), 0);
+    EXPECT_EQ(mem.read16(a5 - 404), 1u);  // slot task fired on frame 1 and was removed
+    EXPECT_EQ(mem.read16(a5 - 402), 0u);
+    EXPECT_EQ(mem.read16(a5 - 400), 0u);
+    EXPECT_EQ(tb.vblTaskCount(), 2u);
+    EXPECT_EQ(mem.read32(0x0162), a5 - 300); // VBLQueue.qHead
+    EXPECT_EQ(mem.read32(0x0166), a5 - 340); // VBLQueue.qTail
+    EXPECT_EQ(mem.read32(a5 - 300), a5 - 340); // task1.qLink -> task2
+
+    for (int f = 1; f < 30; ++f) tb.tickFrame(50000); // frames 2..30
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    EXPECT_EQ(mem.read16(a5 - 400), 10u);  // periodic task fired at frames 3, 6, ..., 30
+    EXPECT_EQ(mem.read16(a5 - 402), 1u);   // one-shot fired once on frame 2
+    EXPECT_EQ(mem.read16(a5 - 290), 3u);   // vblCount reloaded by callback
+    EXPECT_EQ(tb.vblTaskCount(), 1u);
+    EXPECT_EQ(tb.vblCallbackCount(), 12u);
+    EXPECT_EQ(mem.read32(0x0162), a5 - 300);
+    EXPECT_EQ(mem.read32(0x0166), a5 - 300);
+
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 410)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 412)), -1); // qErr
+    EXPECT_EQ(tb.vblTaskCount(), 0u);
+    EXPECT_EQ(mem.read32(0x0162), 0u);
+}
+
+TEST(ToolboxAppsTest, SpeechManagerMacinTalkVoicesChannelsRatePitchAndBusy68k) {
+    // Verifies Sprint 11 68k Speech Synthesis Manager (_SoundDispatch 0xA800, D0.low = 0x000C):
+    // SpeechManagerVersion, CountVoices, GetIndVoice, GetVoiceDescription (Fred/Victoria/Zarvox/Trinoids),
+    // NewSpeechChannel, Set/GetSpeechRate, Set/GetSpeechPitch, SpeakText, SpeakString, SpeechBusy,
+    // GetSpeechInfo('stat'), PauseSpeechAt, ContinueSpeech, StopSpeech, DisposeSpeechChannel + Gestalt 'ttsc'!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    auto sp = [&](uint32_t d0) { a.moveL_imm_d(d0, 0); a.trap(0xA800); };
+
+    a.clrL_to_sp(); sp(0x0000000Cu); a.moveL_from_sp(0); a.moveL_d_a5(0, -200);              // SpeechManagerVersion
+    a.clrW_to_sp(); a.pea_a5(-204); sp(0x0108000Cu); a.moveW_from_sp(0); a.moveW_d_a5(0, -206); // CountVoices
+    a.clrW_to_sp(); a.moveW_imm_to_sp(2); a.pea_a5(-216); sp(0x030C000Cu);                     // GetIndVoice(2)
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -218);
+    a.clrW_to_sp(); a.moveW_imm_to_sp(9); a.pea_a5(-560); sp(0x030C000Cu);                     // GetIndVoice(9)
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -220);
+    a.clrW_to_sp(); a.pea_a5(-216); a.pea_a5(-1000); a.moveL_imm_to_sp(362); sp(0x0610000Cu);  // GetVoiceDescription
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -222);
+    a.clrW_to_sp(); a.pea_a5(-216); a.pea_a5(-226); sp(0x0418000Cu);                           // NewSpeechChannel
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -228);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-226); a.moveL_imm_to_sp(0x00F00000u); sp(0x0444000Cu);   // SetSpeechRate(240)
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -230);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-226); a.pea_a5(-236); sp(0x0448000Cu);                   // GetSpeechRate
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -238);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-226); a.moveL_imm_to_sp(0x003C0000u); sp(0x044C000Cu);   // SetSpeechPitch(60)
+    a.tstW_from_sp();
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-226); a.pea_a5(-244); sp(0x0450000Cu); a.tstW_from_sp(); // GetSpeechPitch
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-226); a.pea_pc("txt"); a.moveL_imm_to_sp(44); sp(0x0624000Cu); // SpeakText
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -246);
+    a.clrW_to_sp(); sp(0x003C000Cu); a.moveW_from_sp(0); a.moveW_d_a5(0, -248);                // SpeechBusy -> 1
+    a.clrW_to_sp(); a.pea_pc("hello"); sp(0x0220000Cu); a.moveW_from_sp(0); a.moveW_d_a5(0, -250); // SpeakString
+    a.clrW_to_sp(); sp(0x003C000Cu); a.moveW_from_sp(0); a.moveW_d_a5(0, -252);                // SpeechBusy -> 2
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-226); a.moveL_imm_to_sp(fourCC("stat")); a.pea_a5(-320); sp(0x0658000Cu);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -254);                                                  // GetSpeechInfo('stat')
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-226); a.moveL_imm_to_sp(0); sp(0x0434000Cu);             // PauseSpeechAt
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -256);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-226); a.moveL_imm_to_sp(fourCC("stat")); a.pea_a5(-330); sp(0x0658000Cu);
+    a.tstW_from_sp();
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-226); sp(0x0238000Cu); a.moveW_from_sp(0); a.moveW_d_a5(0, -258); // ContinueSpeech
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-226); sp(0x022C000Cu); a.moveW_from_sp(0); a.moveW_d_a5(0, -260); // StopSpeech(chan)
+    a.clrW_to_sp(); a.clrL_to_sp(); sp(0x022C000Cu); a.moveW_from_sp(0); a.moveW_d_a5(0, -262);         // StopSpeech(system)
+    a.clrW_to_sp(); sp(0x003C000Cu); a.moveW_from_sp(0); a.moveW_d_a5(0, -266);                         // SpeechBusy -> 0
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-226); sp(0x021C000Cu); a.moveW_from_sp(0); a.moveW_d_a5(0, -268); // Dispose
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-226); sp(0x021C000Cu); a.moveW_from_sp(0); a.moveW_d_a5(0, -270); // Dispose again
+    a.moveL_imm_d(fourCC("ttsc"), 0); a.trap(0xA1AD); a.moveW_d_a5(0, -280); a.moveL_a_a5(0, -284);   // Gestalt('ttsc')
+    a.clrW_to_sp(); a.pea_pc("hi"); sp(0x0220000Cu); a.moveW_from_sp(0); a.moveW_d_a5(0, -276);        // SpeakString("Hi")
+    a.clrW_to_sp(); sp(0x003C000Cu); a.moveW_from_sp(0); a.moveW_d_a5(0, -272);                         // busy -> 1
+
+    a.label("wait");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait");
+    a.clrW_to_sp(); sp(0x003C000Cu); a.moveW_from_sp(0); a.moveW_d_a5(0, -274);                         // busy -> 0
+    a.trap(0xA9F4);
+
+    a.align2();
+    a.label("txt");   a.emitBytes("Welcome to Macintosh System seven point five", 44); a.align2();
+    a.label("hello"); a.emitPString("Hello Macintosh"); a.align2();
+    a.label("hi");    a.emitPString("Hi"); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1200);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("SpeechTest", rf, err)) << err;
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+
+    EXPECT_EQ(mem.read32(a5 - 200), 0x01508000u);                 // Speech Manager 1.5
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 206)), 0);
+    EXPECT_EQ(mem.read16(a5 - 204), 4u);                          // 4 MacinTalk voices
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 218)), 0);
+    EXPECT_EQ(mem.read32(a5 - 216), fourCC("gala"));
+    EXPECT_EQ(mem.read32(a5 - 212), 2u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 220)), -244);  // voiceNotFound
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 222)), 0);
+    EXPECT_EQ(mem.read32(a5 - 1000), 362u);                       // VoiceDescription.length
+    EXPECT_EQ(mem.readPString(a5 - 1000 + 16), "Victoria");
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 1000 + 336)), 2); // kFemale
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 228)), 0);
+    EXPECT_NE(mem.read32(a5 - 226), 0u);                          // SpeechChannel
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 230)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 238)), 0);
+    EXPECT_EQ(mem.read32(a5 - 236), 0x00F00000u);                 // rate == 240 wpm
+    EXPECT_EQ(mem.read32(a5 - 244), 0x003C0000u);                 // pitch == 60.0
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 246)), 0);
+    EXPECT_EQ(mem.read16(a5 - 248), 1u);                          // 1 channel speaking
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 250)), 0);
+    EXPECT_EQ(mem.read16(a5 - 252), 2u);                          // channel + SpeakString
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 254)), 0);
+    EXPECT_EQ(mem.read8(a5 - 320), 1u);                           // outputBusy
+    EXPECT_EQ(mem.read8(a5 - 319), 0u);                           // outputPaused
+    EXPECT_GT(mem.read32(a5 - 318), 0u);                          // inputBytesLeft
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 256)), 0);
+    EXPECT_EQ(mem.read8(a5 - 330), 1u);                           // paused channel still busy
+    EXPECT_EQ(mem.read8(a5 - 329), 1u);                           // outputPaused
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 258)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 260)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 262)), 0);
+    EXPECT_EQ(mem.read16(a5 - 266), 0u);                          // nothing speaking after StopSpeech
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 268)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 270)), -50);   // already disposed
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 280)), 0);
+    EXPECT_EQ(mem.read32(a5 - 284), 1u);                          // gestaltSpeechMgrPresent
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 276)), 0);
+    EXPECT_EQ(mem.read16(a5 - 272), 1u);
+    EXPECT_EQ(tb.lastSpokenText(), "Hi");
+    EXPECT_EQ(tb.speechUtteranceCount(), 3u);
+
+    for (int f = 0; f < 120; ++f) tb.tickFrame(50000); // 2 seconds: "Hi" finishes speaking
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_EQ(mem.read16(a5 - 274), 0u);                          // speech completed over time
+}
+
+TEST(ToolboxAppsTest, ShutdownManagerPowerManagerAndGestaltSelectors68k) {
+    // Verifies Sprint 11 68k Shutdown Manager (_ShutDown 0xA895: ShutDwnInstall/Remove/Power/Start),
+    // Power Manager (_PMgrOp 0xA085 batteryRead/modemRead, IdleUpdate 0xA285, GetCPUSpeed/Enable/DisableIdle 0xA485,
+    // SerialPower 0xA685, SleepQInstall/Remove 0xA28A/0xA48A, _PowerDispatch 0xA09E) + Gestalt selectors!
+    auto runApp = [](bool restart, Memory& mem, M68kCPU& cpu, Toolbox& tb) {
+        M68kAsm a;
+        a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+        for (int16_t off : {-460, -462, -464, -466, -468, -470, -500}) a.moveW_imm_a5(0, off);
+        auto gestalt = [&](const char* sel, int16_t off) {
+            a.moveL_imm_d(fourCC(sel), 0); a.trap(0xA1AD); a.moveL_a_a5(0, off);
+        };
+        gestalt("powr", -204); gestalt("ttsc", -208); gestalt("pgsz", -212); gestalt("vmm ", -216);
+        gestalt("lram", -220); gestalt("ram ", -224); gestalt("fpu ", -228);
+
+        a.trap(0xA285); a.moveL_d_a5(0, -232);                    // IdleUpdate -> Ticks
+        a.moveq(-1, 0); a.trap(0xA485); a.moveL_d_a5(0, -236);    // GetCPUSpeed
+        a.moveq(1, 0); a.trap(0xA485);                            // DisableIdle
+        a.moveq(0, 0); a.trap(0xA485);                            // EnableIdle
+        a.moveq(static_cast<int8_t>(0x84), 0); a.trap(0xA685);    // AOff
+        a.moveq(4, 0); a.trap(0xA685);                            // AOn
+
+        // PMgrOp batteryRead (0x68) -> -420(A5)
+        a.moveW_imm_a5(0x68, -400); a.moveW_imm_a5(0, -398);
+        a.moveL_imm_d(0, 1); a.moveL_d_a5(1, -396);
+        a.lea_a5(-420, 1); a.moveL_a_a5(1, -392);
+        a.lea_a5(-400, 0); a.trap(0xA085); a.moveW_d_a5(0, -240);
+        // PMgrOp modemRead (0x58) -> -424(A5)
+        a.moveW_imm_a5(-1, -424);
+        a.moveW_imm_a5(0x58, -400);
+        a.lea_a5(-424, 1); a.moveL_a_a5(1, -392);
+        a.lea_a5(-400, 0); a.trap(0xA085); a.moveW_d_a5(0, -242);
+
+        // SleepQInstall + SleepQRemove
+        a.lea_a5(-440, 0); a.trap(0xA28A); a.moveW_d_a5(0, -244);
+        a.lea_a5(-440, 0); a.trap(0xA48A); a.moveW_d_a5(0, -266);
+
+        // _PowerDispatch: PMSelectorCount, GetSleepTimeout, SetSleepTimeout(30), GetSleepTimeout, HardDiskPowered
+        a.moveq(0, 0); a.trap(0xA09E); a.moveL_d_a5(0, -248);
+        a.moveq(2, 0); a.trap(0xA09E); a.moveL_d_a5(0, -252);
+        a.moveL_imm_d(0x001E0003u, 0); a.trap(0xA09E);
+        a.moveq(2, 0); a.trap(0xA09E); a.moveL_d_a5(0, -256);
+        a.moveq(6, 0); a.trap(0xA09E); a.moveL_d_a5(0, -260);
+
+        // Shutdown Manager procs: sd_proc (flags = sdOnPowerOff|sdOnRestart = 3), sd_removed (removed),
+        // sd_drv (sdOnDrivers = 8), sd_power_only (sdOnPowerOff = 1)
+        a.pea_pc("sd_proc");       a.moveW_imm_to_sp(3); a.moveW_imm_to_sp(3); a.trap(0xA895);
+        a.pea_pc("sd_removed");    a.moveW_imm_to_sp(3); a.moveW_imm_to_sp(3); a.trap(0xA895);
+        a.pea_pc("sd_removed");    a.moveW_imm_to_sp(4); a.trap(0xA895);
+        a.pea_pc("sd_drv");        a.moveW_imm_to_sp(8); a.moveW_imm_to_sp(3); a.trap(0xA895);
+        a.pea_pc("sd_power_only"); a.moveW_imm_to_sp(1); a.moveW_imm_to_sp(3); a.trap(0xA895);
+        a.moveW_imm_to_sp(restart ? 2 : 1); a.trap(0xA895); // ShutDwnStart / ShutDwnPower
+        a.moveW_imm_a5(0x7777, -500); // must never execute
+        a.trap(0xA9F4);
+
+        a.label("sd_proc");       a.moveW_d_a5(0, -460); a.addqW_a5(1, -462); a.rts();
+        a.label("sd_removed");    a.addqW_a5(1, -464); a.rts();
+        a.label("sd_drv");        a.moveW_d_a5(0, -466); a.addqW_a5(1, -468); a.rts();
+        a.label("sd_power_only"); a.addqW_a5(1, -470); a.rts();
+
+        ResourceFork rf = a.buildMacApp();
+        std::string err;
+        bool ok = tb.launchApplication(restart ? "RestartTest" : "ShutdownTest", rf, err);
+        for (int f = 0; f < 5 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+        (void)mem; (void)cpu;
+        return ok;
+    };
+
+    {
+        Memory mem;
+        M68kCPU cpu(mem);
+        QuickDraw qd(mem);
+        Toolbox tb(mem, cpu, qd);
+        ASSERT_TRUE(runApp(false, mem, cpu, tb));
+        EXPECT_FALSE(tb.isAppRunning());
+        EXPECT_EQ(tb.shutdownRequested(), 1); // ShutDwnPower
+        uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+
+        EXPECT_EQ(mem.read32(a5 - 204), 0x00000013u); // 'powr'
+        EXPECT_EQ(mem.read32(a5 - 208), 1u);          // 'ttsc'
+        EXPECT_EQ(mem.read32(a5 - 212), 4096u);       // 'pgsz'
+        EXPECT_EQ(mem.read32(a5 - 216), 0u);          // 'vmm ' (VM off)
+        EXPECT_GT(mem.read32(a5 - 220), 0u);          // 'lram'
+        EXPECT_GT(mem.read32(a5 - 224), 0u);          // 'ram '
+        EXPECT_EQ(mem.read32(a5 - 228), 0u);          // 'fpu ' (SANE)
+        EXPECT_GT(mem.read32(a5 - 232), 0u);          // IdleUpdate -> Ticks
+        EXPECT_EQ(mem.read32(a5 - 236), 16u);         // GetCPUSpeed (16 MHz)
+        EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 240)), 0);
+        EXPECT_EQ(mem.read8(a5 - 420), 0x01u);        // charger connected
+        EXPECT_EQ(mem.read8(a5 - 419), 0xFFu);        // full battery
+        EXPECT_EQ(mem.read8(a5 - 418), 0x80u);        // nominal temperature
+        EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 242)), 0);
+        EXPECT_EQ(mem.read8(a5 - 424), 0u);           // no internal modem
+        EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 244)), 0);
+        EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 266)), 0);
+        EXPECT_EQ(mem.read32(a5 - 248), 0x2Fu);       // PMSelectorCount
+        EXPECT_EQ(mem.read32(a5 - 252), 15u);         // default sleep timeout
+        EXPECT_EQ(mem.read32(a5 - 256), 30u);         // updated sleep timeout
+        EXPECT_EQ(mem.read32(a5 - 260), 1u);          // HardDiskPowered
+        EXPECT_EQ(mem.read16(a5 - 462), 1u);          // sd_proc ran once (power-off stage)
+        EXPECT_EQ(mem.read16(a5 - 460), 1u);          // stage == sdOnPowerOff
+        EXPECT_EQ(mem.read16(a5 - 464), 0u);          // removed proc never runs
+        EXPECT_EQ(mem.read16(a5 - 468), 1u);          // sdOnDrivers proc ran
+        EXPECT_EQ(mem.read16(a5 - 466), 8u);
+        EXPECT_EQ(mem.read16(a5 - 470), 1u);          // power-only proc ran on ShutDwnPower
+        EXPECT_NE(mem.read16(a5 - 500), 0x7777u);     // code after ShutDwnPower never ran
+        tb.clearShutdownRequest();
+        EXPECT_EQ(tb.shutdownRequested(), 0);
+    }
+    {
+        Memory mem;
+        M68kCPU cpu(mem);
+        QuickDraw qd(mem);
+        Toolbox tb(mem, cpu, qd);
+        ASSERT_TRUE(runApp(true, mem, cpu, tb));
+        EXPECT_FALSE(tb.isAppRunning());
+        EXPECT_EQ(tb.shutdownRequested(), 2); // ShutDwnStart (restart)
+        uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+        EXPECT_EQ(mem.read16(a5 - 462), 1u);
+        EXPECT_EQ(mem.read16(a5 - 460), 2u);  // stage == sdOnRestart
+        EXPECT_EQ(mem.read16(a5 - 470), 0u);  // power-only proc skipped on restart
+        EXPECT_NE(mem.read16(a5 - 500), 0x7777u);
+    }
+}
+
 } // namespace
 } // namespace mac

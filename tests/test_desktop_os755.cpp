@@ -3097,5 +3097,334 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebReaderModeBookmarksDropdownAndConfigPe
     EXPECT_EQ(desktop.webBookmarks()[3].url, "https://classic.test/dispatch");
 }
 
+TEST_F(DesktopOS755Fixture, MapDeskAccessoryFindCitiesHomeDistanceTimeZonesAndLauncher) {
+    desktop.setHiResMode(true);
+    auto typeText = [&](const std::string& s) {
+        for (char c : s) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    };
+    auto clearQuery = [&]() {
+        for (int i = 0; i < 32; ++i) desktop.onKeyDown(8, 0x33, false, false);
+    };
+
+    // 1. Open Map via Apple Menu item 28 (23 regular items + 5 separators above index 28)
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    int mapY = 21 + 23 * 16 + 5 * 9 + 8;
+    desktop.onMouseDown(40, mapY, false, false, false);
+    desktop.onMouseUp(40, mapY);
+    const DeskWindow* mw = desktop.activeWindow();
+    ASSERT_NE(mw, nullptr);
+    ASSERT_EQ(mw->kind, DeskWinKind::MapDA);
+    EXPECT_EQ(desktop.mapCityCount(), 12);
+    EXPECT_EQ(desktop.mapLocationName(), "Cupertino");
+    EXPECT_EQ(desktop.mapHomeCityName(), "Cupertino");
+    EXPECT_NEAR(desktop.mapDistanceFromHome(false), 0.0, 0.01);
+    int mx = mw->rect.left;
+    int my = mw->rect.top;
+
+    // 2. Click the New York dot on the equirectangular world map (lx=130, ly=65)
+    desktop.onMouseDown(mx + 130, my + 65, false, false, false);
+    desktop.onMouseUp(mx + 130, my + 65);
+    EXPECT_EQ(desktop.mapSelectedCity(), 2);
+    EXPECT_EQ(desktop.mapLocationName(), "New York");
+    EXPECT_EQ(desktop.mapUtcOffsetHours(), -5);
+    EXPECT_NEAR(desktop.mapLatitude(), 40.7128, 0.001);
+    EXPECT_NEAR(desktop.mapLongitude(), -74.0060, 0.001);
+
+    // 3. Type "san f" + Return -> Find San Francisco, click [Set Home] (lx=335, ly=227)
+    clearQuery();
+    typeText("san f");
+    desktop.onKeyDown('\r', 0x24, false, false);
+    EXPECT_EQ(desktop.mapLocationName(), "San Francisco");
+    desktop.onMouseDown(mx + 335, my + 227, false, false, false);
+    desktop.onMouseUp(mx + 335, my + 227);
+    EXPECT_EQ(desktop.mapHomeCityName(), "San Francisco");
+
+    // 4. Find "New York" via [Find] button (lx=263, ly=227) -> Great-Circle distance SF -> NY ~2,565 mi / 4,129 km
+    clearQuery();
+    typeText("new york");
+    desktop.onMouseDown(mx + 263, my + 227, false, false, false);
+    desktop.onMouseUp(mx + 263, my + 227);
+    EXPECT_EQ(desktop.mapLocationName(), "New York");
+    EXPECT_NEAR(desktop.mapDistanceFromHome(false), 2565.0, 15.0);
+    EXPECT_NEAR(desktop.mapDistanceFromHome(true), 4129.0, 25.0);
+
+    // Toggle mi -> km unit button (lx=396, ly=227)
+    EXPECT_FALSE(desktop.mapUseKm());
+    desktop.onMouseDown(mx + 396, my + 227, false, false, false);
+    desktop.onMouseUp(mx + 396, my + 227);
+    EXPECT_TRUE(desktop.mapUseKm());
+
+    // 5. Tokyo (UTC+9) live Local Time, Sao Paulo (UTF-8 query), and London -> Paris ~214 mi
+    clearQuery();
+    typeText("tok");
+    desktop.onKeyDown('\r', 0x24, false, false);
+    EXPECT_EQ(desktop.mapLocationName(), "Tokyo");
+    EXPECT_EQ(desktop.mapUtcOffsetHours(), 9);
+    std::string lt = desktop.mapLocalTimeString();
+    EXPECT_NE(lt.find(':'), std::string::npos);
+    EXPECT_TRUE(desktop.mapFindCity("S\xC3\xA3o Paulo"));
+    EXPECT_EQ(desktop.mapSelectedCity(), 11);
+    EXPECT_EQ(desktop.mapUtcOffsetHours(), -3);
+    EXPECT_FALSE(desktop.mapFindCity("Atlantis"));
+    EXPECT_TRUE(desktop.mapFindCity("london"));
+    desktop.mapSetHomeToSelected();
+    EXPECT_TRUE(desktop.mapFindCity("Paris"));
+    EXPECT_NEAR(desktop.mapDistanceFromHome(false), 214.0, 10.0);
+
+    // 6. Click open Pacific Ocean (lon -150, lat 0) -> arbitrary Lat/Long point with UTC-10 zone
+    desktop.onMouseDown(mx + 45, my + 110, false, false, false);
+    desktop.onMouseUp(mx + 45, my + 110);
+    EXPECT_EQ(desktop.mapSelectedCity(), -1);
+    EXPECT_EQ(desktop.mapLocationName(), "Lat/Long Point");
+    EXPECT_NEAR(desktop.mapLongitude(), -150.0, 1.5);
+    EXPECT_NEAR(desktop.mapLatitude(), 0.0, 1.5);
+    EXPECT_EQ(desktop.mapUtcOffsetHours(), -10);
+    for (int i = 0; i < 31; ++i) desktop.tick(); // Blinking crosshair renders cleanly
+    desktop.render();
+
+    // 7. Launcher -> Utilities -> "Map" tile (col=0, row=2) re-focuses the Map DA
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    int lnchY = 21 + 20 * 16 + 5 * 9 + 8;
+    desktop.onMouseDown(40, lnchY, false, false, false);
+    desktop.onMouseUp(40, lnchY);
+    const DeskWindow* lw = desktop.activeWindow();
+    ASSERT_NE(lw, nullptr);
+    ASSERT_EQ(lw->kind, DeskWinKind::Launcher);
+    int catW = (lw->rect.width() - 20) / 4;
+    desktop.onMouseDown(lw->rect.left + 8 + 3 * (catW + 1) + 20, lw->rect.top + 16, false, false, false);
+    desktop.onMouseUp(lw->rect.left + 8 + 3 * (catW + 1) + 20, lw->rect.top + 16);
+    desktop.onMouseDown(lw->rect.left + 16 + 50, lw->rect.top + 44 + 2 * 86 + 40, false, false, false);
+    desktop.onMouseUp(lw->rect.left + 16 + 50, lw->rect.top + 44 + 2 * 86 + 40);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::MapDA);
+}
+
+TEST_F(DesktopOS755Fixture, MacintoshGuideTopicsIndexLookForAndShowMeCoachMarks) {
+    desktop.setHiResMode(true);
+    int sw = qd.screenWidth();
+
+    // 1. Help (?) menu -> item 5 "Macintosh Guide" (3 regular items + 2 separators above index 5)
+    desktop.onMouseDown(sw - 35, 10, false, false, false);
+    ASSERT_EQ(desktop.openMenu(), 6);
+    int guideItemY = 21 + 3 * 16 + 2 * 9 + 8;
+    desktop.onMouseDown(sw - 60, guideItemY, false, false, false);
+    desktop.onMouseUp(sw - 60, guideItemY);
+    const DeskWindow* gw = desktop.activeWindow();
+    ASSERT_NE(gw, nullptr);
+    ASSERT_EQ(gw->kind, DeskWinKind::MacGuide);
+    EXPECT_EQ(desktop.guideTab(), 0);
+    EXPECT_EQ(desktop.guideArticle(), -1);
+    EXPECT_EQ(desktop.guideArticleCount(), 11);
+    int gl = gw->rect.left;
+    int gt = gw->rect.top;
+    int gwW = gw->rect.width();
+    int gwH = gw->rect.height();
+
+    // 2. Topics: click "PowerPC & 68k Software" (row 2) then first question -> article 5
+    desktop.onMouseDown(gl + 60, gt + 54 + 2 * 18 + 9, false, false, false);
+    desktop.onMouseUp(gl + 60, gt + 54 + 2 * 18 + 9);
+    EXPECT_EQ(desktop.guideTopic(), 2);
+    desktop.onMouseDown(gl + 60, gt + 174 + 9, false, false, false);
+    desktop.onMouseUp(gl + 60, gt + 174 + 9);
+    EXPECT_EQ(desktop.guideArticle(), 5);
+    EXPECT_EQ(desktop.guideArticleTitle(5), "How do I run PowerPC software?");
+    desktop.render();
+
+    // 3. [Show Me] -> opens Launcher on PowerPC tab + red Apple Guide coach mark (fades after 150 ticks)
+    desktop.onMouseDown(gl + gwW - 60, gt + gwH - 24, false, false, false);
+    desktop.onMouseUp(gl + gwW - 60, gt + gwH - 24);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::Launcher);
+    EXPECT_EQ(desktop.launcherCategory(), 2);
+    EXPECT_TRUE(desktop.guideCoachMarkActive());
+    desktop.render();
+    for (int i = 0; i < 151; ++i) desktop.tick();
+    EXPECT_FALSE(desktop.guideCoachMarkActive());
+
+    // 4. Cmd+? re-focuses Macintosh Guide; Index tab -> "Trash, emptying" (row 11) -> article 2
+    desktop.onKeyDown('?', 0x2C, true, true);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    ASSERT_EQ(desktop.activeWindow()->kind, DeskWinKind::MacGuide);
+    desktop.onMouseDown(gl + 8 + 120 + 40, gt + 16, false, false, false);
+    desktop.onMouseUp(gl + 8 + 120 + 40, gt + 16);
+    EXPECT_EQ(desktop.guideTab(), 1);
+    desktop.onMouseDown(gl + 60, gt + 54 + 11 * 16 + 8, false, false, false);
+    desktop.onMouseUp(gl + 60, gt + 54 + 11 * 16 + 8);
+    EXPECT_EQ(desktop.guideArticle(), 2);
+    EXPECT_EQ(desktop.guideTopic(), 0);
+
+    // [Topics] back button returns to the list
+    desktop.onMouseDown(gl + 60, gt + gwH - 24, false, false, false);
+    desktop.onMouseUp(gl + 60, gt + gwH - 24);
+    EXPECT_EQ(desktop.guideArticle(), -1);
+
+    // 5. Look For tab: search "zzz" (no hits), then "reader" -> MacWeb shortcuts article (8)
+    desktop.onMouseDown(gl + 8 + 240 + 40, gt + 16, false, false, false);
+    desktop.onMouseUp(gl + 8 + 240 + 40, gt + 16);
+    EXPECT_EQ(desktop.guideTab(), 2);
+    for (char c : std::string("zzz")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    desktop.onKeyDown('\r', 0x24, false, false);
+    EXPECT_TRUE(desktop.guideSearchResults().empty());
+    for (int i = 0; i < 3; ++i) desktop.onKeyDown(8, 0x33, false, false);
+    for (char c : std::string("reader")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    EXPECT_EQ(desktop.guideQuery(), "reader");
+    desktop.onMouseDown(gl + gwW - 40, gt + 47, false, false, false); // [Search]
+    desktop.onMouseUp(gl + gwW - 40, gt + 47);
+    auto res = desktop.guideSearchResults();
+    ASSERT_FALSE(res.empty());
+    EXPECT_EQ(res[0], 8);
+    desktop.render();
+    desktop.onMouseDown(gl + 60, gt + 68 + 9, false, false, false);
+    desktop.onMouseUp(gl + 60, gt + 68 + 9);
+    EXPECT_EQ(desktop.guideArticle(), 8);
+
+    // Return key == [Show Me] -> launches embedded MacWeb 7.5 with coach mark
+    desktop.onKeyDown('\r', 0x24, false, false);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::WebBrowser);
+    EXPECT_TRUE(desktop.guideCoachMarkActive());
+}
+
+TEST_F(DesktopOS755Fixture, EmbeddedMacWebViewSourcePageInfoTabsAndHistoryDropdown) {
+    desktop.setHiResMode(true);
+    int sh = qd.screenHeight();
+
+    // Open embedded MacWeb 7.5 via Control Strip 'Web'
+    desktop.onMouseDown(4 + 3 * 48 + 16, sh - 15, false, false, false);
+    desktop.onMouseUp(4 + 3 * 48 + 16, sh - 15);
+    const DeskWindow* wb = desktop.activeWindow();
+    ASSERT_NE(wb, nullptr);
+    ASSERT_EQ(wb->kind, DeskWinKind::WebBrowser);
+    desktop.tick();
+
+    // 1. Visit about:jstest and a loaded article -> History records most-recent-first
+    tb.webEngine().navigate("about:jstest");
+    desktop.tick();
+    tb.webEngine().loadHtml("https://classic.test/article",
+                            "<html><head><title>History Article</title></head><body><p>Hello</p></body></html>");
+    desktop.tick();
+    ASSERT_GE(desktop.webHistory().size(), 2u);
+    EXPECT_EQ(desktop.webHistory()[0].url, "https://classic.test/article");
+    EXPECT_EQ(desktop.webHistory()[0].title, "History Article");
+    EXPECT_EQ(desktop.webHistory()[1].url, "about:jstest");
+
+    // 2. Click [Hist] (lx=395, ly=11) -> dropdown opens; click row 1 -> revisits about:jstest
+    desktop.onMouseDown(wb->rect.left + 395, wb->rect.top + 11, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 395, wb->rect.top + 11);
+    EXPECT_TRUE(desktop.isWebHistoryOpen());
+    desktop.render();
+    int hx = wb->rect.left + 400;
+    int hy = wb->rect.top + 20 + 2 + 1 * 16 + 8;
+    desktop.onMouseMove(hx, hy, false);
+    desktop.onMouseDown(hx, hy, false, false, false);
+    desktop.onMouseUp(hx, hy);
+    EXPECT_FALSE(desktop.isWebHistoryOpen());
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:jstest");
+    EXPECT_EQ(desktop.webHistory()[0].url, "about:jstest");
+
+    // 3. Cmd+U -> syntax-highlighted View Page Source opens in a NEW tab
+    int tabsBefore = desktop.webTabCount();
+    desktop.onKeyDown('u', 0x20, false, true);
+    EXPECT_EQ(desktop.webTabCount(), tabsBefore + 1);
+    EXPECT_EQ(tb.webEngine().currentUrl(), "view-source:about:jstest");
+    EXPECT_NE(tb.webEngine().pageTitle().find("View Source"), std::string::npos);
+    const auto& srcTab = desktop.webTabs()[static_cast<size_t>(desktop.activeWebTabIndex())];
+    EXPECT_NE(srcTab.customHtml.find("hl-tag"), std::string::npos);
+    desktop.render();
+
+    // Cmd+U / Cmd+I on a generated page is refused cleanly (no extra tabs)
+    desktop.onKeyDown('u', 0x20, false, true);
+    desktop.onKeyDown('i', 0x22, false, true);
+    EXPECT_EQ(desktop.webTabCount(), tabsBefore + 1);
+
+    // 4. Back to Tab 1 -> Cmd+I opens Page Info in a NEW tab (preserving Finder Get Info elsewhere)
+    ASSERT_TRUE(desktop.switchWebTab(0));
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:jstest");
+    desktop.onKeyDown('i', 0x22, false, true);
+    EXPECT_EQ(desktop.webTabCount(), tabsBefore + 2);
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:pageinfo?about:jstest");
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::WebBrowser);
+    desktop.render();
+
+    // 5. Switching back to the View Source tab restores the generated page from its tab state
+    ASSERT_TRUE(desktop.switchWebTab(1));
+    EXPECT_EQ(tb.webEngine().currentUrl(), "view-source:about:jstest");
+    EXPECT_NE(tb.webEngine().pageTitle().find("View Source"), std::string::npos);
+    desktop.tick();
+
+    // Generated pages never pollute History
+    for (const auto& h : desktop.webHistory()) {
+        EXPECT_NE(h.url.rfind("view-source:", 0), 0u);
+        EXPECT_NE(h.url.rfind("about:pageinfo", 0), 0u);
+    }
+
+    // 6. Hist dropdown -> "Clear History" (below the separator) empties History
+    size_t n = std::min<size_t>(desktop.webHistory().size(), 12u);
+    ASSERT_GT(n, 0u);
+    desktop.onMouseDown(wb->rect.left + 395, wb->rect.top + 11, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 395, wb->rect.top + 11);
+    ASSERT_TRUE(desktop.isWebHistoryOpen());
+    int clearY = wb->rect.top + 20 + 2 + static_cast<int>(n) * 16 + 9 + 8;
+    desktop.onMouseDown(hx, clearY, false, false, false);
+    desktop.onMouseUp(hx, clearY);
+    EXPECT_FALSE(desktop.isWebHistoryOpen());
+    EXPECT_TRUE(desktop.webHistory().empty());
+}
+
+TEST_F(DesktopOS755Fixture, RaytracerPPCOnMacintoshHDLauncherAndRunDemoRouting) {
+    desktop.setHiResMode(true);
+
+    // 1. "Raytracer (PPC)" icon lives on Macintosh HD
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+    bool foundIcon = false;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "Raytracer (PPC)") {
+            foundIcon = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(foundIcon);
+
+    // 2. Launcher -> PowerPC tab -> "Raytracer" tile (col=1, row=1) requests "raytrace-ppc"
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    int lnchY = 21 + 20 * 16 + 5 * 9 + 8;
+    desktop.onMouseDown(40, lnchY, false, false, false);
+    desktop.onMouseUp(40, lnchY);
+    const DeskWindow* lw = desktop.activeWindow();
+    ASSERT_NE(lw, nullptr);
+    ASSERT_EQ(lw->kind, DeskWinKind::Launcher);
+    int lLeft = lw->rect.left;
+    int lTop = lw->rect.top;
+    int catW = (lw->rect.width() - 20) / 4;
+    desktop.onMouseDown(lLeft + 8 + 2 * (catW + 1) + 20, lTop + 16, false, false, false);
+    desktop.onMouseUp(lLeft + 8 + 2 * (catW + 1) + 20, lTop + 16);
+    EXPECT_EQ(desktop.launcherCategory(), 2);
+    desktop.render();
+    desktop.onMouseDown(lLeft + 16 + 114 + 50, lTop + 44 + 86 + 40, false, false, false);
+    desktop.onMouseUp(lLeft + 16 + 114 + 50, lTop + 44 + 86 + 40);
+    EXPECT_EQ(desktop.lastBuiltinPPCRequest(), "raytrace-ppc");
+    if (desktop.isRunningPPCApp()) {
+        for (int f = 0; f < 3; ++f) desktop.tick();
+        EXPECT_FALSE(desktop.ppcToolbox().isAppCrashed());
+        desktop.forceQuitApp();
+    }
+    EXPECT_FALSE(desktop.isRunningPPCApp());
+
+    // 3. --run-demo routing: launchBuiltin68kApp forwards "raytrace" / "raytracer" aliases to PowerPC
+    desktop.launchBuiltinPPCApp("graphcalc-ppc");
+    EXPECT_EQ(desktop.lastBuiltinPPCRequest(), "graphcalc-ppc");
+    desktop.forceQuitApp();
+    desktop.launchBuiltin68kApp("raytracer");
+    EXPECT_EQ(desktop.lastBuiltinPPCRequest(), "raytrace-ppc");
+    if (desktop.isRunningPPCApp()) desktop.forceQuitApp();
+    EXPECT_FALSE(desktop.isRunningPPCApp());
+}
+
 } // namespace
 } // namespace mac

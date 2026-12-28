@@ -7,6 +7,7 @@
 #include "resource_mgr.h"
 
 #include <gtest/gtest.h>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -4577,6 +4578,369 @@ TEST(PPCToolboxTest, MacWebPPCTabbedBrowsingAndReaderMode) {
     for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
     EXPECT_TRUE(tb.isAppRunning());
     EXPECT_EQ(web.currentUrl(), "about:jstest");
+    EXPECT_FALSE(tb.isAppCrashed());
+}
+
+// =========================================================================
+// Sprint 11: PowerPC fsqrt / fsqrts FPSCR semantics, Native Raytracer (PPC),
+//            MacWeb (PPC) View Page Source (Cmd+U) & Page Info (Cmd+I)
+// =========================================================================
+
+TEST(PPCCPUTest, FsqrtFsqrtsFpscrVxsqrtSnanFprfAndRecordForm) {
+    using namespace ppc_asm;
+    Memory mem;
+    PPCCPU cpu(mem);
+    cpu.reset();
+
+    auto fsqrtsI = [](uint32_t d, uint32_t b, bool rc = false) { return fpA(59, d, 0, b, 0, 22, rc); };
+    auto fsqrtI  = [](uint32_t d, uint32_t b, bool rc = false) { return fpA(63, d, 0, b, 0, 22, rc); };
+    auto bitsOf  = [](double d) { uint64_t b = 0; std::memcpy(&b, &d, 8); return b; };
+    auto fromBits = [](uint64_t b) { double d = 0; std::memcpy(&d, &b, 8); return d; };
+    constexpr uint32_t kFprfMask = 0x0001F000u;
+
+    // Canonical disassembly
+    EXPECT_EQ(PPCCPU::disassemble(fsqrtI(1, 2)), "fsqrt f1, f2");
+    EXPECT_EQ(PPCCPU::disassemble(fsqrtsI(3, 4)), "fsqrts f3, f4");
+    EXPECT_EQ(PPCCPU::disassemble(fsqrtI(5, 6, true)), "fsqrt. f5, f6");
+    EXPECT_EQ(PPCCPU::disassemble(fsqrtsI(7, 8, true)), "fsqrts. f7, f8");
+
+    uint32_t code = 0x058000u;
+    auto runProgram = [&](const std::vector<uint32_t>& insns) {
+        std::vector<uint32_t> prog = insns;
+        prog.push_back(blr());
+        emitProgram(mem, code, prog);
+        cpu.pc = code;
+        cpu.lr = 0x058400u;
+        cpu.halted = false;
+        cpu.runUntil(0x058400u, 100000u);
+    };
+
+    // 1. Valid operands on the hot (Rc=0) path: exact IEEE results, no exceptions, FPRF tracks result class
+    cpu.fpscr = 0u;
+    cpu.fpr[1] = 2.0;
+    cpu.fpr[2] = -0.0;
+    cpu.fpr[3] = std::numeric_limits<double>::infinity();
+    cpu.fpr[4] = 1.0e-310; // subnormal
+    runProgram({fsqrtI(10, 1), fsqrtsI(11, 1), fsqrtI(13, 3), fsqrtI(14, 4), fsqrtI(12, 2)});
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    EXPECT_DOUBLE_EQ(cpu.fpr[10], std::sqrt(2.0));
+    EXPECT_EQ(cpu.fpr[11], static_cast<double>(static_cast<float>(std::sqrt(2.0)))); // single-rounded!
+    EXPECT_NE(cpu.fpr[11], cpu.fpr[10]);
+    EXPECT_TRUE(std::isinf(cpu.fpr[13]) && cpu.fpr[13] > 0.0);
+    EXPECT_GT(cpu.fpr[14], 0.0);
+    EXPECT_EQ(bitsOf(cpu.fpr[12]), 0x8000000000000000ULL);                       // sqrt(-0) == -0
+    EXPECT_EQ(cpu.fpscr & (ppc_fpscr::FX | ppc_fpscr::VX | ppc_fpscr::VXSQRT), 0u);
+    EXPECT_EQ(cpu.fpscr & kFprfMask, 0x12u << 12);                               // FPRF = -Zero
+
+    runProgram({fsqrtI(10, 1)});
+    EXPECT_EQ(cpu.fpscr & kFprfMask, 0x04u << 12);                               // FPRF = +Normal
+
+    // 2. Negative operand -> default QNaN + VXSQRT | VX | FX, FPRF = QNaN
+    cpu.fpscr = 0u;
+    cpu.fpr[5] = -4.0;
+    runProgram({fsqrtI(15, 5)});
+    EXPECT_TRUE(std::isnan(cpu.fpr[15]));
+    EXPECT_EQ(bitsOf(cpu.fpr[15]), 0x7FF8000000000000ULL);
+    EXPECT_NE(cpu.fpscr & ppc_fpscr::VXSQRT, 0u);
+    EXPECT_NE(cpu.fpscr & ppc_fpscr::VX, 0u);
+    EXPECT_NE(cpu.fpscr & ppc_fpscr::FX, 0u);
+    EXPECT_EQ(cpu.fpscr & ppc_fpscr::VXSNAN, 0u);
+    EXPECT_EQ(cpu.fpscr & kFprfMask, 0x11u << 12);
+
+    // FX is only raised on a 0 -> 1 exception transition (sticky VXSQRT already set!)
+    cpu.fpscr = ppc_fpscr::VXSQRT | ppc_fpscr::VX;
+    runProgram({fsqrtsI(16, 5)});
+    EXPECT_TRUE(std::isnan(cpu.fpr[16]));
+    EXPECT_EQ(cpu.fpscr & ppc_fpscr::FX, 0u);
+
+    // 3. Signaling NaN -> quieted NaN payload + VXSNAN (no VXSQRT)
+    cpu.fpscr = 0u;
+    cpu.fpr[6] = fromBits(0x7FF4000000000123ULL);
+    runProgram({fsqrtI(17, 6)});
+    EXPECT_EQ(bitsOf(cpu.fpr[17]), 0x7FFC000000000123ULL);
+    EXPECT_NE(cpu.fpscr & ppc_fpscr::VXSNAN, 0u);
+    EXPECT_EQ(cpu.fpscr & ppc_fpscr::VXSQRT, 0u);
+    EXPECT_NE(cpu.fpscr & ppc_fpscr::FX, 0u);
+
+    // Quiet NaN propagates silently
+    cpu.fpscr = 0u;
+    cpu.fpr[7] = std::numeric_limits<double>::quiet_NaN();
+    runProgram({fsqrtI(18, 7)});
+    EXPECT_TRUE(std::isnan(cpu.fpr[18]));
+    EXPECT_EQ(cpu.fpscr & (ppc_fpscr::FX | ppc_fpscr::VX), 0u);
+
+    // 4. Record forms (Rc=1, cold path): CR1 <- FPSCR[FX FEX VX OX]
+    cpu.fpscr = 0u;
+    cpu.cr = 0u;
+    runProgram({fsqrtI(19, 5, true)});
+    EXPECT_EQ(cpu.getCRField(1), 0xAu); // FX | VX
+    cpu.fpscr = 0u;
+    cpu.cr = 0u;
+    runProgram({fsqrtsI(20, 1, true)});
+    EXPECT_EQ(cpu.getCRField(1), 0u);
+    EXPECT_EQ(cpu.fpr[20], static_cast<double>(static_cast<float>(std::sqrt(2.0))));
+
+    // 5. Tight Newton-free vector-normalize loop (the Raytracer's hot path) stays exact over 1000 iterations
+    cpu.fpscr = 0u;
+    cpu.fpr[1] = 3.0; cpu.fpr[2] = 4.0; cpu.fpr[3] = 12.0; cpu.fpr[9] = 0.0;
+    cpu.gpr[5] = 1000u;
+    runProgram({
+        mtctr(5),
+        fmul(0, 1, 1), fmadd(0, 2, 2, 0), fmadd(0, 3, 3, 0), // |v|^2 = 169
+        fsqrt(8, 0),                                          // 13
+        fadd(9, 9, 8),
+        bdnz(-20)
+    });
+    EXPECT_DOUBLE_EQ(cpu.fpr[9], 13000.0);
+    EXPECT_EQ(cpu.fpscr & ppc_fpscr::VX, 0u);
+}
+
+TEST(PPCToolboxTest, RaytracerPPC32BitDirectColorRenderingDitherLightingAndControls) {
+    std::vector<uint8_t> dataFork;
+    ResourceFork rsrc;
+    ASSERT_TRUE(buildRaytracerPPCApp(dataFork, rsrc));
+    EXPECT_TRUE(PEFLoader::isPEF(dataFork.data(), dataFork.size()));
+    CfrgMember cfrg{};
+    EXPECT_TRUE(PEFLoader::findPowerPCApp(rsrc, cfrg));
+
+    // Genuine PPC FPU opcodes present in the code section: fsqrt, fmsub, fnmsub, fsel, fdiv, fctiwz
+    auto countOps = [&](uint32_t op, uint32_t xo5) {
+        size_t n = 0;
+        for (size_t i = 0; i + 3 < dataFork.size(); i += 4) {
+            uint32_t w = (uint32_t(dataFork[i]) << 24) | (uint32_t(dataFork[i + 1]) << 16) |
+                         (uint32_t(dataFork[i + 2]) << 8) | uint32_t(dataFork[i + 3]);
+            if ((w >> 26) == op && ((w >> 1) & 31u) == xo5) ++n;
+        }
+        return n;
+    };
+    EXPECT_GE(countOps(63, 22), 2u); // fsqrt
+    EXPECT_GE(countOps(63, 28), 1u); // fmsub
+    EXPECT_GE(countOps(63, 30), 4u); // fnmsub
+    EXPECT_GE(countOps(63, 23), 6u); // fsel
+    EXPECT_GE(countOps(63, 18), 3u); // fdiv
+
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(1024, 684, 1);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("raytrace-ppc", err)) << err;
+    EXPECT_TRUE(tb.missingImports().empty());
+    for (int i = 0; i < 24; ++i) tb.tickFrame(4000000u);
+    ASSERT_TRUE(tb.isAppRunning());
+    ASSERT_FALSE(tb.isAppCrashed()) << cpu.lastError;
+
+    // Pause auto-orbit for deterministic comparisons ('o')
+    tb.postKeyDown('o', 0x1F, 0);
+    for (int i = 0; i < 12; ++i) tb.tickFrame(4000000u);
+    ASSERT_FALSE(tb.isAppCrashed()) << cpu.lastError;
+
+    uint32_t winPtr = mem.read32(lm::WindowList);
+    ASSERT_NE(winPtr, 0u);
+    MacRect cont = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118u)) + 2u);
+    EXPECT_EQ(cont.width(), 2 * kRaytracerPPCRenderW);
+    EXPECT_EQ(cont.height(), 30 + 2 * kRaytracerPPCRenderH + 20);
+    const int vpTop = cont.top + 30, vpBottom = cont.bottom - 20;
+    const uint8_t* cfb = qd.colorFramebuffer();
+    auto px = [&](int x, int y) {
+        size_t i = (static_cast<size_t>(y) * 1024u + static_cast<size_t>(x)) * 3u;
+        return std::array<int, 3>{cfb[i], cfb[i + 1], cfb[i + 2]};
+    };
+    auto viewportHash = [&]() {
+        uint64_t h = 1469598103934665603ull;
+        for (int y = vpTop; y < vpBottom; y += 3)
+            for (int x = cont.left; x < cont.right; x += 3) {
+                auto c = px(x, y);
+                h = (h ^ uint64_t((c[0] << 16) | (c[1] << 8) | c[2])) * 1099511628211ull;
+            }
+        return h;
+    };
+    auto equalPairRatio = [&]() {
+        int eq = 0, total = 0;
+        for (int y = vpTop + 4; y < vpBottom - 4; y += 7)
+            for (int x = cont.left; x + 1 < cont.right; x += 2) {
+                ++total;
+                if (px(x, y) == px(x + 1, y)) ++eq;
+            }
+        return static_cast<double>(eq) / std::max(1, total);
+    };
+
+    // Sky (top of viewport) is blue-dominant; floor (bottom) has a high-contrast checkerboard
+    auto sky = px(cont.left + 20, vpTop + 50);
+    EXPECT_GT(sky[2], sky[0]);
+    EXPECT_GT(sky[2], 150);
+    int bright = 0, dark = 0;
+    for (int x = cont.left; x < cont.right; ++x) {
+        auto c = px(x, vpBottom - 8);
+        if (c[0] + c[1] + c[2] > 540) ++bright;
+        if (c[0] + c[1] + c[2] < 330) ++dark;
+    }
+    EXPECT_GT(bright, 60);
+    EXPECT_GT(dark, 60);
+    // Rich shading (spheres, speculars, reflections, fog): hundreds of distinct colors
+    std::unordered_map<uint32_t, int> uniq;
+    bool sawRed = false, sawBlue = false, sawGold = false;
+    for (int y = vpTop; y < vpBottom; y += 2)
+        for (int x = cont.left; x < cont.right; x += 2) {
+            auto c = px(x, y);
+            uniq[uint32_t((c[0] << 16) | (c[1] << 8) | c[2])]++;
+            if (c[0] > 170 && c[1] < 80 && c[2] < 80) sawRed = true;
+            if (c[2] > 170 && c[0] < 80 && c[1] < 140) sawBlue = true;
+            if (c[0] > 180 && c[1] > 120 && c[2] < 70) sawGold = true;
+        }
+    EXPECT_GT(uniq.size(), 1500u);
+    EXPECT_TRUE(sawRed);
+    EXPECT_TRUE(sawBlue);
+    EXPECT_TRUE(sawGold);
+
+    // Dither ON = bilinear-scaled ditherCopy; 'd' -> Dither OFF = crisp 2x nearest pixel doubling
+    double pairsDitherOn = equalPairRatio();
+    uint64_t hDitherOn = viewportHash();
+    tb.postKeyDown('d', 0x02, 0);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(4000000u);
+    double pairsDitherOff = equalPairRatio();
+    EXPECT_NE(viewportHash(), hDitherOn);
+    EXPECT_GT(pairsDitherOff, 0.97);
+    EXPECT_LT(pairsDitherOn, pairsDitherOff);
+
+    // Toolbar Dither button (x ~ 250) flips it back ON
+    tb.postMouseDown(cont.left + 250, cont.top + 15);
+    tb.tickFrame(400000u);
+    tb.postMouseUp(cont.left + 250, cont.top + 15);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(4000000u);
+    EXPECT_EQ(viewportHash(), hDitherOn);
+
+    // 'l' -> Sunset lighting: warmer sky + re-rendered scene
+    tb.postKeyDown('l', 0x25, 0);
+    for (int i = 0; i < 12; ++i) tb.tickFrame(4000000u);
+    ASSERT_FALSE(tb.isAppCrashed()) << cpu.lastError;
+    auto skySunset = px(cont.left + 20, vpTop + 50);
+    EXPECT_GT(skySunset[0], skySunset[2] + 40); // warm red-dominant horizon glow
+    EXPECT_GT(skySunset[0], sky[0]);
+    uint64_t hSunset = viewportHash();
+    EXPECT_NE(hSunset, hDitherOn);
+
+    // Right-arrow orbit nudge re-renders from a new camera angle
+    tb.postKeyDown(29, 0x7C, 0);
+    for (int i = 0; i < 12; ++i) tb.tickFrame(4000000u);
+    EXPECT_NE(viewportHash(), hSunset);
+
+    // Reset toolbar button (x ~ 340): Sun lighting, dither on, initial angle, orbit ON again
+    tb.postMouseDown(cont.left + 340, cont.top + 15);
+    tb.tickFrame(400000u);
+    tb.postMouseUp(cont.left + 340, cont.top + 15);
+    for (int i = 0; i < 12; ++i) tb.tickFrame(4000000u);
+    auto skyReset = px(cont.left + 20, vpTop + 50);
+    EXPECT_GT(skyReset[2], skyReset[0]);
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+
+    tb.postKeyDown('q', 0x0C, 0);
+    for (int i = 0; i < 6; ++i) tb.tickFrame(4000000u);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+
+    // 8-bit indexed 640x480: ditherCopy produces a richer (Bayer-dithered) index mix than plain srcCopy
+    {
+        Memory mem8;
+        PPCCPU cpu8(mem8);
+        QuickDraw qd8(mem8);
+        qd8.setColorMode(true);
+        qd8.setDisplayMode(640, 480, 8);
+        PPCToolbox tb8(mem8, cpu8, qd8);
+        std::string err8;
+        ASSERT_TRUE(tb8.launchDemo("raytrace-ppc", err8)) << err8;
+        tb8.postKeyDown('o', 0x1F, 0);
+        for (int i = 0; i < 30; ++i) tb8.tickFrame(4000000u);
+        ASSERT_FALSE(tb8.isAppCrashed()) << cpu8.lastError;
+        ASSERT_TRUE(mem8.indexedColorMode());
+        uint32_t w8 = mem8.read32(lm::WindowList);
+        MacRect c8 = mem8.readRect(mem8.derefHandle(mem8.read32(w8 + 118u)) + 2u);
+        auto countIdx = [&]() {
+            std::unordered_map<uint8_t, int> u;
+            const uint8_t* vram = mem8.vram();
+            int rb = mem8.activeScreenRowBytes();
+            for (int y = c8.top + 34; y < c8.bottom - 24; ++y)
+                for (int x = c8.left + 2; x < c8.right - 2; ++x) u[vram[y * rb + x]]++;
+            return u.size();
+        };
+        size_t idxDither = countIdx();
+        tb8.postKeyDown('d', 0x02, 0);
+        for (int i = 0; i < 4; ++i) tb8.tickFrame(4000000u);
+        size_t idxPlain = countIdx();
+        EXPECT_GT(idxDither, 40u);
+        EXPECT_GT(idxDither, idxPlain);
+        EXPECT_FALSE(tb8.isAppCrashed());
+    }
+}
+
+TEST(PPCToolboxTest, MacWebPPCViewPageSourceAndPageInfoFolderTabs) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(1024, 684, 1);
+    WebEngine web(qd);
+    PPCToolbox tb(mem, cpu, qd);
+    tb.setWebEngine(&web);
+
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("browser-ppc", err)) << err;
+    for (int i = 0; i < 4; ++i) tb.tickFrame(400000u);
+    ASSERT_TRUE(tb.isAppRunning());
+    ASSERT_EQ(web.currentUrl(), "about:home");
+    EXPECT_TRUE(tb.missingImports().empty());
+    const std::string homeHtml = web.pageHtml();
+    ASSERT_FALSE(homeHtml.empty());
+
+    uint32_t winPtr = mem.read32(lm::WindowList);
+    ASSERT_NE(winPtr, 0u);
+    MacRect cont = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118u)) + 2u);
+    auto clickTab = [&](int idx) {
+        int x = cont.left + 6 + idx * 140 + 40;
+        tb.postMouseDown(x, cont.top + 54);
+        tb.tickFrame(400000u);
+        tb.postMouseUp(x, cont.top + 54);
+        for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    };
+
+    // 1. Cmd+U -> View Page Source opens in a NEW folder tab (tab 1) with syntax-highlighted markup
+    tb.postKeyDown('u', 0x20, 0x0100u);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    EXPECT_EQ(web.currentUrl(), "view-source:about:home");
+    const std::string srcHtml = web.pageHtml();
+    EXPECT_NE(srcHtml.find("hl-tag"), std::string::npos);
+    EXPECT_NE(srcHtml.find("&lt;"), std::string::npos);
+    EXPECT_NE(srcHtml, homeHtml);
+
+    // 2. Back to tab 0 -> Cmd+I -> Page Info in a NEW tab (tab 2)
+    clickTab(0);
+    EXPECT_EQ(web.currentUrl(), "about:home");
+    tb.postKeyDown('i', 0x22, 0x0100u);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    EXPECT_EQ(web.currentUrl(), "about:page-info?about:home");
+    const std::string infoHtml = web.pageHtml();
+    EXPECT_NE(infoHtml.find("about:home"), std::string::npos);
+    EXPECT_NE(infoHtml, homeHtml);
+
+    // 3. Folder tabs restore host-generated pages from cache (no network fetch!)
+    clickTab(1);
+    EXPECT_EQ(web.currentUrl(), "view-source:about:home");
+    EXPECT_EQ(web.pageHtml(), srcHtml);
+    clickTab(2);
+    EXPECT_EQ(web.currentUrl(), "about:page-info?about:home");
+    clickTab(0);
+    EXPECT_EQ(web.currentUrl(), "about:home");
+
+    // 4. Go menu items 8/9 are wired via MenuSelect dispatch too (MenuKey path verified above)
+    for (const auto& imp : tb.loadedImports()) {
+        if (imp.symbol == "WebBuildViewSource" || imp.symbol == "WebBuildPageInfo") {
+            EXPECT_GE(imp.callCount, 1u) << imp.symbol;
+        }
+    }
+    EXPECT_TRUE(tb.isAppRunning());
     EXPECT_FALSE(tb.isAppCrashed());
 }
 

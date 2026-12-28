@@ -2636,6 +2636,49 @@ static std::string expandCssPlaceShorthands(const std::string& css) {
     return out;
 }
 
+// Forward CSS `accent-color: <color>` via an inherited CSS custom property (`--mw-accent-color`)
+// so checkboxes, radios, range sliders, and <progress> pick up author tint through litehtml inheritance!
+static std::string rewriteCssAccentColor(const std::string& css) {
+    std::string lcss = toLowerASCII(css);
+    if (lcss.find("accent-color") == std::string::npos) return css;
+    std::string out;
+    out.reserve(css.size() + 64);
+    size_t pos = 0;
+    while (pos < css.size()) {
+        size_t fp = lcss.find("accent-color", pos);
+        if (fp == std::string::npos) {
+            out.append(css, pos, css.size() - pos);
+            break;
+        }
+        bool okBefore = (fp == 0 || css[fp - 1] == '{' || css[fp - 1] == ';' ||
+                         std::isspace(static_cast<unsigned char>(css[fp - 1])));
+        size_t after = fp + 12;
+        while (after < css.size() && std::isspace(static_cast<unsigned char>(css[after]))) ++after;
+        if (!okBefore || after >= css.size() || css[after] != ':') {
+            out.append(css, pos, fp + 12 - pos);
+            pos = fp + 12;
+            continue;
+        }
+        size_t valStart = after + 1;
+        size_t valEnd = valStart;
+        int paren = 0;
+        while (valEnd < css.size()) {
+            char ch = css[valEnd];
+            if (ch == '(') ++paren;
+            else if (ch == ')' && paren > 0) --paren;
+            else if (paren == 0 && (ch == ';' || ch == '}')) break;
+            ++valEnd;
+        }
+        std::string val = trimASCII(css.substr(valStart, valEnd - valStart));
+        out.append(css, pos, valEnd - pos);
+        if (!val.empty()) {
+            out += ";--mw-accent-color:" + val;
+        }
+        pos = valEnd;
+    }
+    return out;
+}
+
 // Forward CSS `font-variant: small-caps` via litehtml's inherited `text-emphasis-style`
 static std::string rewriteCssFontVariantSmallCaps(const std::string& css) {
     std::string lcss = toLowerASCII(css);
@@ -4014,6 +4057,7 @@ static std::string preprocessCssForLitehtml(const std::string& rawCss, int viewp
     css = stripCssContentAltText(css);
     css = resolveCssMathFunctions(css, vw, vh);
     css = rewriteCssFontVariantSmallCaps(css);
+    css = rewriteCssAccentColor(css);
     css = rewriteCssLetterSpacing(css);
     css = expandCssPlaceShorthands(css);
     if (css.find("calc(") == std::string::npos || css.find("@media") == std::string::npos) {
@@ -4092,6 +4136,7 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         lhtml.find("max(") != std::string::npos ||
                         lhtml.find("clamp(") != std::string::npos ||
                         lhtml.find("color-mix(") != std::string::npos ||
+                        lhtml.find("accent-color") != std::string::npos ||
                         lhtml.find("-inline") != std::string::npos ||
                         lhtml.find("-block") != std::string::npos ||
                         lhtml.find("inline-size") != std::string::npos ||
@@ -4198,6 +4243,7 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
             std::string lval = toLowerASCII(val);
             if (lval.find("min(") != std::string::npos || lval.find("max(") != std::string::npos ||
                 lval.find("clamp(") != std::string::npos || lval.find("color-mix(") != std::string::npos ||
+                lval.find("accent-color") != std::string::npos ||
                 lval.find("-inline") != std::string::npos || lval.find("-block") != std::string::npos ||
                 lval.find("inline-size") != std::string::npos || lval.find("block-size") != std::string::npos ||
                 lval.find("inset") != std::string::npos || lval.find("letter-spacing") != std::string::npos ||
@@ -8805,6 +8851,81 @@ public:
                     am.img = std::move(snap);
                     am.valid = true;
                 }
+            } else if (ml.source.type == litehtml::image::type_gradient && am.originW > 0 && am.originH > 0) {
+                // CSS mask-image: linear/radial/conic gradients rasterized into an alpha mask image!
+                litehtml::background bg;
+                bg.m_image.push_back(ml.source);
+                litehtml::background_layer bl;
+                litehtml::position lb{0_px, 0_px, litehtml::pixel_t(am.originW), litehtml::pixel_t(am.originH)};
+                bl.border_box = lb;
+                bl.clip_box = lb;
+                bl.origin_box = lb;
+                bl.repeat = litehtml::background_repeat_no_repeat;
+                const int imgW = std::min(am.originW, 512);
+                const int imgH = std::min(am.originH, 512);
+                const float scX = static_cast<float>(am.originW) / static_cast<float>(imgW);
+                const float scY = static_cast<float>(am.originH) / static_cast<float>(imgH);
+                auto dec = std::make_shared<DecodedImage>();
+                dec->width = imgW;
+                dec->height = imgH;
+                dec->rgba.assign(static_cast<size_t>(imgW) * static_cast<size_t>(imgH) * 4u, 0);
+                bool ok = false;
+                auto writePx = [&](int ix, int iy, const litehtml::web_color& c) {
+                    uint8_t* p = dec->rgba.data() + (static_cast<size_t>(iy) * static_cast<size_t>(imgW) + static_cast<size_t>(ix)) * 4u;
+                    p[0] = c.red; p[1] = c.green; p[2] = c.blue; p[3] = c.alpha;
+                };
+                const auto& gr = ml.source.m_gradient;
+                if (gr.is_linear()) {
+                    litehtml::background_layer::linear_gradient lg;
+                    if (bg.get_linear_gradient_layer(0, bl, lg) && !lg.color_points.empty()) {
+                        float vx = lg.end.x - lg.start.x, vy = lg.end.y - lg.start.y;
+                        float len2 = vx * vx + vy * vy;
+                        for (int iy = 0; iy < imgH; ++iy) {
+                            float fy = (static_cast<float>(iy) + 0.5f) * scY;
+                            for (int ix = 0; ix < imgW; ++ix) {
+                                float fx = (static_cast<float>(ix) + 0.5f) * scX;
+                                float t = (len2 > 1e-6f) ? ((fx - lg.start.x) * vx + (fy - lg.start.y) * vy) / len2 : 0.0f;
+                                writePx(ix, iy, sampleGradientStops(lg.color_points, t));
+                            }
+                        }
+                        ok = true;
+                    }
+                } else if (gr.is_radial()) {
+                    litehtml::background_layer::radial_gradient rg;
+                    if (bg.get_radial_gradient_layer(0, bl, rg) && !rg.color_points.empty()) {
+                        float rx = std::max(1.0f, rg.radius.x), ry = std::max(1.0f, rg.radius.y);
+                        for (int iy = 0; iy < imgH; ++iy) {
+                            float fy = (static_cast<float>(iy) + 0.5f) * scY;
+                            for (int ix = 0; ix < imgW; ++ix) {
+                                float fx = (static_cast<float>(ix) + 0.5f) * scX;
+                                float dxn = (fx - rg.position.x) / rx, dyn = (fy - rg.position.y) / ry;
+                                writePx(ix, iy, sampleGradientStops(rg.color_points, std::sqrt(dxn * dxn + dyn * dyn)));
+                            }
+                        }
+                        ok = true;
+                    }
+                } else if (gr.is_conic()) {
+                    litehtml::background_layer::conic_gradient cg;
+                    if (bg.get_conic_gradient_layer(0, bl, cg) && !cg.color_points.empty()) {
+                        float startRad = cg.angle * (kPi / 180.0f);
+                        for (int iy = 0; iy < imgH; ++iy) {
+                            float fy = (static_cast<float>(iy) + 0.5f) * scY;
+                            for (int ix = 0; ix < imgW; ++ix) {
+                                float fx = (static_cast<float>(ix) + 0.5f) * scX;
+                                float ang = std::atan2(fx - cg.position.x, -(fy - cg.position.y)) - startRad;
+                                while (ang < 0.0f) ang += 2.0f * kPi;
+                                while (ang >= 2.0f * kPi) ang -= 2.0f * kPi;
+                                writePx(ix, iy, sampleGradientStops(cg.color_points, ang / (2.0f * kPi)));
+                            }
+                        }
+                        ok = true;
+                    }
+                }
+                if (ok) {
+                    dec->ready = true;
+                    am.img = std::move(dec);
+                    am.valid = true;
+                }
             }
             group.push_back(std::move(am));
         }
@@ -9147,6 +9268,22 @@ void FormControlElement::get_content_size(litehtml::size& sz, litehtml::pixel_t 
     sz.height = litehtml::pixel_t(h);
 }
 
+// CSS accent-color lookup via inherited `--mw-accent-color` custom property (see rewriteCssAccentColor)
+static bool lookupCssAccentColor(const litehtml::element* el, RGBColor& out) {
+    if (!el) return false;
+    static const litehtml::string_id kAccentId = litehtml::_id("--mw-accent-color");
+    litehtml::css_token_vector toks;
+    if (!el->get_custom_property(kAccentId, toks) || toks.empty()) return false;
+    std::string s = trimASCII(litehtml::get_repr(toks, 0, -1, false));
+    std::string ls = toLowerASCII(s);
+    if (s.empty() || ls == "auto" || ls == "initial" || ls == "inherit" || ls == "unset") return false;
+    svg::RGBA c{};
+    svg::RGBA black{0, 0, 0, 255, false, false, false, {}};
+    if (!svg::parseSvgColor(s, c, black) || c.none || c.isUrl || c.a == 0) return false;
+    out = {c.r, c.g, c.b};
+    return true;
+}
+
 void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y,
                               const litehtml::position* clip, const litehtml::clipping* clip_chain,
                               const std::shared_ptr<litehtml::render_item>& ri) {
@@ -9207,6 +9344,9 @@ void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, liteh
         int thumbX = trackX0 + static_cast<int>(std::lround(frac * static_cast<double>(std::max(1, trackX1 - trackX0))));
         RGBColor trackCol = qd.colorMode() ? RGBColor{206, 212, 222} : RGBColor{180, 180, 180};
         RGBColor fillCol  = qd.colorMode() ? RGBColor{26, 115, 232}  : RGBColor{0, 0, 0};
+        RGBColor accentRange{0, 0, 0};
+        bool hasAccentRange = qd.colorMode() && lookupCssAccentColor(this, accentRange);
+        if (hasAccentRange) fillCol = accentRange;
         RGBColor borderCol = qd.colorMode() ? RGBColor{128, 138, 156} : RGBColor{0, 0, 0};
         for (int gy = trackY - 2; gy <= trackY + 2; ++gy) {
             if (gy < cb.y0 || gy >= cb.y1) continue;
@@ -9222,6 +9362,7 @@ void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, liteh
         int ky0 = std::max(cb.y0, trackY - 8), ky1 = std::min(cb.y1, trackY + 9);
         RGBColor thumbFill = {255, 255, 255};
         RGBColor thumbRing = qd.colorMode() ? RGBColor{26, 115, 232} : RGBColor{0, 0, 0};
+        if (hasAccentRange) thumbRing = accentRange;
         for (int gy = ky0; gy < ky1; ++gy) {
             for (int gx = kx0; gx < kx1; ++gx) {
                 float d = std::hypot(static_cast<float>(gx - thumbX), static_cast<float>(gy - trackY));
@@ -9263,6 +9404,71 @@ void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, liteh
         }
         qd.state() = saved;
         return;
+    }
+
+    // CSS accent-color tinted checkboxes & radio buttons (crisp anti-aliased Platinum-modern glyphs)!
+    if (kind == Kind::Checkbox || kind == Kind::Radio) {
+        RGBColor accent{0, 0, 0};
+        if (qd.colorMode() && lookupCssAccentColor(this, accent)) {
+            const int gx0 = saved.origin.h + lx;
+            const int gy0 = saved.origin.v + ly;
+            const int side = std::max(10, std::min(w, h));
+            const int bx = gx0 + (w - side) / 2;
+            const int by = gy0 + (h - side) / 2;
+            const float half = static_cast<float>(side) * 0.5f;
+            const float cxf = static_cast<float>(bx) + half;
+            const float cyf = static_cast<float>(by) + half;
+            const RGBColor white{255, 255, 255};
+            const RGBColor border{118, 126, 142};
+            const float thick = std::max(1.6f, static_cast<float>(side) * 0.13f);
+            auto segDist = [](float px, float py, float ax, float ay, float bx2, float by2) {
+                float vx = bx2 - ax, vy = by2 - ay;
+                float l2 = vx * vx + vy * vy;
+                float t = (l2 > 1e-6f) ? std::clamp(((px - ax) * vx + (py - ay) * vy) / l2, 0.0f, 1.0f) : 0.0f;
+                float qx = ax + vx * t - px, qy = ay + vy * t - py;
+                return std::sqrt(qx * qx + qy * qy);
+            };
+            for (int py = by; py < by + side; ++py) {
+                if (py < cb.y0 || py >= cb.y1) continue;
+                const float fy = static_cast<float>(py) + 0.5f;
+                for (int px = bx; px < bx + side; ++px) {
+                    if (px < cb.x0 || px >= cb.x1) continue;
+                    const float fx = static_cast<float>(px) + 0.5f;
+                    float sd = 0.0f;
+                    if (kind == Kind::Radio) {
+                        sd = std::hypot(fx - cxf, fy - cyf) - half;
+                    } else {
+                        const float rad = std::max(2.0f, static_cast<float>(side) * 0.2f);
+                        const float qx = std::max(std::fabs(fx - cxf) - (half - rad), 0.0f);
+                        const float qy = std::max(std::fabs(fy - cyf) - (half - rad), 0.0f);
+                        sd = std::hypot(qx, qy) - rad;
+                    }
+                    if (sd > 0.5f) continue;
+                    const float edgeA = std::clamp(0.5f - sd, 0.0f, 1.0f);
+                    RGBColor c = white;
+                    if (checked) {
+                        c = accent;
+                        if (kind == Kind::Radio) {
+                            const float d = std::hypot(fx - cxf, fy - cyf);
+                            const float ringIn = half - std::max(1.8f, static_cast<float>(side) * 0.16f);
+                            const float dotR = static_cast<float>(side) * 0.24f;
+                            if (d < ringIn && d > dotR) c = white;
+                        } else {
+                            const float rx0 = static_cast<float>(bx), ry0 = static_cast<float>(by), s = static_cast<float>(side);
+                            const float d1 = segDist(fx, fy, rx0 + s * 0.24f, ry0 + s * 0.52f, rx0 + s * 0.42f, ry0 + s * 0.70f);
+                            const float d2 = segDist(fx, fy, rx0 + s * 0.42f, ry0 + s * 0.70f, rx0 + s * 0.78f, ry0 + s * 0.30f);
+                            if (std::min(d1, d2) <= thick * 0.5f) c = white;
+                        }
+                    } else if (sd > -1.25f) {
+                        c = border;
+                    }
+                    const uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(edgeA * 255.0f)), 0, 255));
+                    if (a > 0) blendPixelFast(qd, px, py, c, a);
+                }
+            }
+            qd.state() = saved;
+            return;
+        }
     }
 
     WidgetPaintState st;
@@ -9405,6 +9611,10 @@ void ProgressMeterElement::draw(litehtml::uint_ptr, litehtml::pixel_t x, litehtm
     RGBColor trackBg{232, 236, 244};
     RGBColor borderCol{154, 164, 182};
     RGBColor fillCol{26, 115, 232}; // Progress blue
+    if (!isMeter_) {
+        RGBColor accentProg{0, 0, 0};
+        if (qd.colorMode() && lookupCssAccentColor(this, accentProg)) fillCol = accentProg;
+    }
 
     double frac = 0.0;
     bool indeterminate = (!isMeter_ && !hasValue_);
@@ -13533,6 +13743,326 @@ static const char* kWebApiPolyfillJS = R"JS(
   };
   g.AbortController = AbortController;
 
+  // DOMException (used by AbortSignal.timeout, User Timing, customElements)
+  if (typeof g.DOMException !== 'function') {
+    var __domExCodes = { IndexSizeError: 1, NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11,
+                         SyntaxError: 12, InvalidAccessError: 15, TimeoutError: 23, AbortError: 20, DataCloneError: 25 };
+    g.DOMException = function DOMException(message, name) {
+      this.message = String(message === undefined ? '' : message);
+      this.name = String(name === undefined ? 'Error' : name);
+      this.code = __domExCodes[this.name] || 0;
+    };
+    g.DOMException.prototype = Object.create(Error.prototype);
+    g.DOMException.prototype.constructor = g.DOMException;
+    g.DOMException.prototype.toString = function() { return this.name + ': ' + this.message; };
+  }
+
+  // AbortSignal.timeout(ms) & AbortSignal.any(signals) (lazy wall-clock deadline + setTimeout pump)
+  AbortSignal.timeout = function(ms) {
+    var ctl = new AbortController();
+    var sig = ctl.signal;
+    var d = Math.max(0, Number(ms) || 0);
+    var deadline = g.performance.now() + d;
+    var firing = false;
+    sig.__ab = false;
+    function fire() {
+      if (sig.__ab || firing) return;
+      firing = true;
+      ctl.abort(new g.DOMException('The operation timed out.', 'TimeoutError'));
+      firing = false;
+    }
+    Object.defineProperty(sig, 'aborted', {
+      enumerable: true, configurable: true,
+      get: function() { if (!sig.__ab && !firing && g.performance.now() >= deadline) fire(); return !!sig.__ab; },
+      set: function(v) { sig.__ab = !!v; }
+    });
+    if (typeof g.setTimeout === 'function') g.setTimeout(fire, d);
+    return sig;
+  };
+  AbortSignal.any = function(signals) {
+    var ctl = new AbortController();
+    var sig = ctl.signal;
+    var list = Array.prototype.slice.call(signals || []);
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].aborted) { ctl.abort(list[i].reason); return sig; }
+    }
+    var checking = false;
+    sig.__ab = false;
+    Object.defineProperty(sig, 'aborted', {
+      enumerable: true, configurable: true,
+      get: function() {
+        if (!sig.__ab && !checking) {
+          checking = true;
+          for (var k = 0; k < list.length; k++) {
+            if (list[k] && list[k].aborted) { ctl.abort(list[k].reason); break; }
+          }
+          checking = false;
+        }
+        return !!sig.__ab;
+      },
+      set: function(v) { sig.__ab = !!v; }
+    });
+    list.forEach(function(s) {
+      if (s && typeof s.addEventListener === 'function') {
+        s.addEventListener('abort', function() { if (!sig.__ab) ctl.abort(s.reason); });
+      }
+    });
+    return sig;
+  };
+
+  // User Timing API: performance.mark / measure / getEntries* / clearMarks / clearMeasures
+  (function() {
+    var perf = g.performance;
+    var entries = [];
+    perf.timeOrigin = Date.now() - perf.now();
+    function mkEntry(name, type, start, dur, detail) {
+      var e = { name: String(name), entryType: type, startTime: start, duration: dur, detail: detail };
+      e.toJSON = function() {
+        return { name: e.name, entryType: e.entryType, startTime: e.startTime, duration: e.duration, detail: e.detail };
+      };
+      return e;
+    }
+    function resolveTime(v) {
+      if (typeof v === 'number') {
+        if (!(v >= 0)) throw new TypeError('Timestamp must be non-negative');
+        return v;
+      }
+      var s = String(v);
+      for (var i = entries.length - 1; i >= 0; i--) {
+        if (entries[i].entryType === 'mark' && entries[i].name === s) return entries[i].startTime;
+      }
+      if (s === 'navigationStart' || s === 'fetchStart' || s === 'timeOrigin') return 0;
+      throw new g.DOMException("The mark '" + s + "' does not exist.", 'SyntaxError');
+    }
+    perf.mark = function(name, opts) {
+      if (name === undefined) throw new TypeError('performance.mark requires a name');
+      var st = (opts && opts.startTime !== undefined) ? Number(opts.startTime) : perf.now();
+      if (!(st >= 0)) throw new TypeError('startTime must be non-negative');
+      var detail = (opts && opts.detail !== undefined) ? g.structuredClone(opts.detail) : null;
+      var e = mkEntry(name, 'mark', st, 0, detail);
+      entries.push(e);
+      return e;
+    };
+    perf.measure = function(name, startOrOpts, endMark) {
+      if (name === undefined) throw new TypeError('performance.measure requires a name');
+      var start = 0, end = perf.now(), detail = null;
+      if (startOrOpts && typeof startOrOpts === 'object') {
+        var o = startOrOpts;
+        if (o.detail !== undefined) detail = g.structuredClone(o.detail);
+        if (o.start !== undefined) start = resolveTime(o.start);
+        if (o.end !== undefined) end = resolveTime(o.end);
+        if (o.duration !== undefined) {
+          var du = Number(o.duration);
+          if (o.start !== undefined) end = start + du;
+          else if (o.end !== undefined) start = end - du;
+          else end = start + du;
+        }
+      } else {
+        if (startOrOpts !== undefined && startOrOpts !== null) start = resolveTime(startOrOpts);
+        if (endMark !== undefined && endMark !== null) end = resolveTime(endMark);
+      }
+      var e = mkEntry(name, 'measure', start, end - start, detail);
+      entries.push(e);
+      return e;
+    };
+    function sorted(arr) { return arr.slice().sort(function(a, b) { return a.startTime - b.startTime; }); }
+    perf.getEntries = function() { return sorted(entries); };
+    perf.getEntriesByType = function(type) {
+      var t = String(type);
+      return sorted(entries.filter(function(e) { return e.entryType === t; }));
+    };
+    perf.getEntriesByName = function(name, type) {
+      var n = String(name);
+      return sorted(entries.filter(function(e) { return e.name === n && (type === undefined || e.entryType === String(type)); }));
+    };
+    perf.clearMarks = function(name) {
+      entries = entries.filter(function(e) { return !(e.entryType === 'mark' && (name === undefined || e.name === String(name))); });
+    };
+    perf.clearMeasures = function(name) {
+      entries = entries.filter(function(e) { return !(e.entryType === 'measure' && (name === undefined || e.name === String(name))); });
+    };
+    perf.toJSON = function() { return { timeOrigin: perf.timeOrigin }; };
+  })();
+
+  // Basic URLPattern (named :params with optional (regex) + ?/*/+ modifiers, * wildcards, {} groups)
+  (function() {
+    var COMPONENTS = ['protocol', 'username', 'password', 'hostname', 'port', 'pathname', 'search', 'hash'];
+    function escRe(ch) { return /[.*+?^${}()|[\]\\\/]/.test(ch) ? ('\\' + ch) : ch; }
+    function compileComponent(pattern, comp) {
+      var p = String(pattern);
+      var segChar = (comp === 'pathname') ? '[^/]' : (comp === 'hostname' ? '[^.]' : '.');
+      var names = [];
+      var anon = 0;
+      var out = '';
+      var i = 0;
+      function readModifier() {
+        var c = p.charAt(i);
+        if (c === '?' || c === '*' || c === '+') { i++; return c; }
+        return '';
+      }
+      function readParenRegex() {
+        var depth = 1, start = i + 1, j = i + 1;
+        while (j < p.length && depth > 0) {
+          if (p.charAt(j) === '\\') { j += 2; continue; }
+          if (p.charAt(j) === '(') depth++;
+          else if (p.charAt(j) === ')') depth--;
+          j++;
+        }
+        var re = p.slice(start, j - 1);
+        i = j;
+        return re;
+      }
+      function emitGroup(inner, mod, prefixSlash) {
+        var grp = '(' + inner + ')';
+        if (prefixSlash) {
+          if (mod === '?') return '(?:\\/' + grp + ')?';
+          if (mod === '*') return '(?:\\/((?:' + inner + ')(?:\\/(?:' + inner + '))*))?';
+          if (mod === '+') return '\\/((?:' + inner + ')(?:\\/(?:' + inner + '))*)';
+          return '\\/' + grp;
+        }
+        if (mod === '?') return grp + '?';
+        if (mod === '*') return '((?:' + inner + ')*)';
+        if (mod === '+') return '((?:' + inner + ')+)';
+        return grp;
+      }
+      while (i < p.length) {
+        var ch = p.charAt(i);
+        if (ch === '\\' && i + 1 < p.length) {
+          out += escRe(p.charAt(i + 1));
+          i += 2;
+        } else if (ch === ':') {
+          var m = p.slice(i + 1).match(/^[A-Za-z_$][A-Za-z0-9_$]*/);
+          if (!m) { out += escRe(ch); i++; continue; }
+          i += 1 + m[0].length;
+          var inner = segChar + '+?';
+          if (p.charAt(i) === '(') inner = readParenRegex();
+          var mod = readModifier();
+          var prefixSlash = false;
+          if (comp === 'pathname' && out.slice(-2) === '\\/' && mod) { out = out.slice(0, -2); prefixSlash = true; }
+          names.push(m[0]);
+          out += emitGroup(inner, mod, prefixSlash);
+        } else if (ch === '*') {
+          i++;
+          names.push(String(anon++));
+          out += '(.*)';
+        } else if (ch === '(') {
+          var reg = readParenRegex();
+          var mod2 = readModifier();
+          names.push(String(anon++));
+          out += emitGroup(reg, mod2, false);
+        } else if (ch === '{') {
+          var close = p.indexOf('}', i + 1);
+          if (close < 0) { out += escRe(ch); i++; continue; }
+          var sub = compileComponent(p.slice(i + 1, close), comp);
+          i = close + 1;
+          var mod3 = readModifier();
+          for (var k = 0; k < sub.names.length; k++) names.push(/^\d+$/.test(sub.names[k]) ? String(anon++) : sub.names[k]);
+          out += '(?:' + sub.source + ')' + (mod3 === '+' ? '+' : (mod3 === '*' ? '*' : (mod3 === '?' ? '?' : '')));
+        } else {
+          out += escRe(ch);
+          i++;
+        }
+      }
+      return { source: out, names: names };
+    }
+    function splitPatternString(s, baseURL) {
+      var res = {};
+      var m = s.match(/^([a-z*][a-z0-9+.*-]*):\/\/([^\/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i);
+      if (m) {
+        res.protocol = m[1];
+        var hp = m[2];
+        var pm = hp.match(/^(.*):(\d+|\*)$/);
+        if (pm) { res.hostname = pm[1]; res.port = pm[2]; }
+        else { res.hostname = hp; res.port = ''; }
+        res.pathname = m[3] || '/';
+        res.search = (m[4] !== undefined) ? m[4].slice(1) : '*';
+        res.hash = (m[5] !== undefined) ? m[5].slice(1) : '*';
+        return res;
+      }
+      if (baseURL !== undefined && baseURL !== null) {
+        var b = new g.URL(String(baseURL));
+        res.protocol = b.protocol.replace(/:$/, '');
+        res.hostname = b.hostname;
+        res.port = b.port;
+      }
+      var q = s.indexOf('?'), h = s.indexOf('#');
+      var pathEnd = (q >= 0) ? q : (h >= 0 ? h : s.length);
+      res.pathname = s.slice(0, pathEnd) || '/';
+      res.search = (q >= 0) ? s.slice(q + 1, h >= 0 ? h : s.length) : '*';
+      res.hash = (h >= 0) ? s.slice(h + 1) : '*';
+      return res;
+    }
+    function URLPattern(input, baseURL) {
+      if (!(this instanceof URLPattern)) throw new TypeError("Failed to construct 'URLPattern': Please use the 'new' operator.");
+      var parts = {};
+      if (input === undefined || input === null) input = {};
+      if (typeof input === 'string') {
+        parts = splitPatternString(input, baseURL);
+      } else if (typeof input === 'object') {
+        for (var c = 0; c < COMPONENTS.length; c++) {
+          if (input[COMPONENTS[c]] !== undefined) parts[COMPONENTS[c]] = String(input[COMPONENTS[c]]);
+        }
+        if (input.baseURL) {
+          var b = new g.URL(String(input.baseURL));
+          if (parts.protocol === undefined) parts.protocol = b.protocol.replace(/:$/, '');
+          if (parts.hostname === undefined) parts.hostname = b.hostname;
+          if (parts.port === undefined) parts.port = b.port;
+        }
+      } else {
+        throw new TypeError('Invalid URLPattern input');
+      }
+      var self = this;
+      self.__compiled = {};
+      for (var k = 0; k < COMPONENTS.length; k++) {
+        var nm = COMPONENTS[k];
+        var pat = (parts[nm] !== undefined) ? parts[nm] : '*';
+        if (nm === 'protocol') pat = pat.replace(/:$/, '');
+        if (nm === 'search') pat = pat.replace(/^\?/, '');
+        if (nm === 'hash') pat = pat.replace(/^#/, '');
+        var cmp = compileComponent(pat, nm);
+        var flags = (nm === 'protocol' || nm === 'hostname') ? 'i' : '';
+        self.__compiled[nm] = { pattern: pat, re: new RegExp('^' + cmp.source + '$', flags), names: cmp.names };
+        (function(n2, p2) { Object.defineProperty(self, n2, { enumerable: true, get: function() { return p2; } }); })(nm, pat);
+      }
+    }
+    function urlComponents(input, baseURL) {
+      if (typeof input === 'string') {
+        var u;
+        try { u = (baseURL !== undefined && baseURL !== null) ? new g.URL(input, baseURL) : new g.URL(input); }
+        catch (e) { return null; }
+        return {
+          protocol: u.protocol.replace(/:$/, ''), username: u.username, password: u.password,
+          hostname: u.hostname, port: u.port, pathname: u.pathname,
+          search: u.search.replace(/^\?/, ''), hash: u.hash.replace(/^#/, '')
+        };
+      }
+      if (input && typeof input === 'object') {
+        var o = {};
+        for (var i = 0; i < COMPONENTS.length; i++) o[COMPONENTS[i]] = (input[COMPONENTS[i]] !== undefined) ? String(input[COMPONENTS[i]]) : '';
+        return o;
+      }
+      return null;
+    }
+    URLPattern.prototype.exec = function(input, baseURL) {
+      var comps = urlComponents(input, baseURL);
+      if (!comps) return null;
+      var result = { inputs: (baseURL !== undefined) ? [input, baseURL] : [input] };
+      for (var k = 0; k < COMPONENTS.length; k++) {
+        var nm = COMPONENTS[k];
+        var c = this.__compiled[nm];
+        var val = comps[nm];
+        var mm = c.re.exec(val);
+        if (!mm) return null;
+        var groups = {};
+        for (var gi = 0; gi < c.names.length; gi++) groups[c.names[gi]] = (mm[gi + 1] !== undefined) ? mm[gi + 1] : undefined;
+        result[nm] = { input: val, groups: groups };
+      }
+      return result;
+    };
+    URLPattern.prototype.test = function(input, baseURL) { return this.exec(input, baseURL) !== null; };
+    g.URLPattern = URLPattern;
+  })();
+
   // Real setTimeout + dedicated requestAnimationFrame/cancelAnimationFrame queue (pumped via WebEngine::poll!)
   var __timers = [];
   var __nextTimerId = 1;
@@ -14059,6 +14589,13 @@ static const char* kWebApiPolyfillJS = R"JS(
   }
   var __voidTagSet = { AREA:1, BASE:1, BR:1, COL:1, EMBED:1, HR:1, IMG:1, INPUT:1, LINK:1, META:1, PARAM:1, SOURCE:1, TRACK:1, WBR:1 };
 
+  // Propagate a JS-appended child's re-render (e.g. custom element attributeChangedCallback) into its tracked parent!
+  function refreshChildInTrackedParent(node) {
+    var p = node ? node.parentNode : null;
+    if (!p || !p.__trackedPageEl || !node.__insertedHtml || typeof p.__replaceChildHtml !== 'function') return;
+    p.__replaceChildHtml(node.__insertedHtml, serializeNodeToHtml(node), node);
+  }
+
   function serializeStyleObj(st) {
     if (!st || typeof st !== 'object') return '';
     var ks = Object.keys(st), parts = [];
@@ -14252,6 +14789,7 @@ static const char* kWebApiPolyfillJS = R"JS(
         else if (lk === 'style') { applyInlineStyleString(this.style, sv); this.__dirtyStyle = true; }
         else if (lk.indexOf('data-') === 0) { this.dataset[cssPropToCamel(lk.slice(5))] = sv; this.__dirtyDataset = true; }
         notifyMutation(this, 'attributes', { attributeName: lk, oldValue: oldVal });
+        if (this.__ceDefined) ceAttrChanged(this, lk, oldVal, sv);
       },
       getAttribute: function(k) {
         var lk = String(k || '').toLowerCase();
@@ -14287,6 +14825,7 @@ static const char* kWebApiPolyfillJS = R"JS(
         else if (lk === 'open') { this.open = false; this.__isModal = false; this.__dirtyOpen = true; }
         else if (lk.indexOf('data-') === 0) { delete this.dataset[cssPropToCamel(lk.slice(5))]; this.__dirtyDataset = true; }
         notifyMutation(this, 'attributes', { attributeName: lk, oldValue: oldVal });
+        if (this.__ceDefined && oldVal !== null) ceAttrChanged(this, lk, oldVal, null);
       },
       show: function() {
         this.open = true;
@@ -14354,6 +14893,16 @@ static const char* kWebApiPolyfillJS = R"JS(
         return true;
       },
       cloneNode: function(deep) { return cloneDomNode(this, !!deep); },
+      __replaceChildHtml: function(oldS, newS, node) {
+        if (!oldS || oldS === newS) return;
+        var idx = _innerHTML.indexOf(oldS);
+        if (idx < 0) return;
+        _innerHTML = _innerHTML.slice(0, idx) + newS + _innerHTML.slice(idx + oldS.length);
+        _textContent = _innerHTML.replace(/<[^>]*>/g, '');
+        if (node) node.__insertedHtml = newS;
+        this.__dirtyHtml = true;
+        this.__dirtyText = false;
+      },
       attachShadow: function(init) {
         var mode = (init && init.mode === 'closed') ? 'closed' : 'open';
         var host = this;
@@ -14386,15 +14935,18 @@ static const char* kWebApiPolyfillJS = R"JS(
           this.children.push(c);
           if (c.id) doc.__elementsById[c.id] = c;
         }
+        if (__ceActive && c.nodeType === 1 && !this.__isShadowRoot && ceIsConnected(this)) ceConnectTree(c);
         if (this.__isShadowRoot && typeof this.__syncToHost === 'function') {
           this.__syncToHost();
         } else if (this.__trackedPageEl && this.tagName !== 'HEAD' && this.tagName !== 'HTML' &&
                    c.tagName !== 'LINK' && c.tagName !== 'STYLE') {
           var addedHtml = serializeNodeToHtml(c);
           if (addedHtml) {
-            if (!_innerHTML && this.__lightDomHtml && !this.__dirtyHtml) _innerHTML = this.__lightDomHtml;
-            _innerHTML = (_innerHTML || '') + addedHtml;
+            var baseHtml = (!this.__jsChildManaged && !this.__dirtyHtml && this.__lightDomHtml) ? this.__lightDomHtml : (_innerHTML || '');
+            _innerHTML = baseHtml + addedHtml;
             _textContent = _innerHTML.replace(/<[^>]*>/g, '');
+            this.__jsChildManaged = true;
+            if (c.nodeType === 1) c.__insertedHtml = addedHtml;
             this.__dirtyHtml = true;
             this.__dirtyText = false;
           }
@@ -14408,6 +14960,17 @@ static const char* kWebApiPolyfillJS = R"JS(
         var ni = this.childNodes.indexOf(c);
         if (ni >= 0) this.childNodes.splice(ni, 1);
         if (c) { c.parentNode = null; c.parentElement = null; }
+        if (__ceActive && c && c.nodeType === 1) ceDisconnectTree(c);
+        if (this.__trackedPageEl && !this.__isShadowRoot && c && c.nodeType === 1 && c.__insertedHtml) {
+          var remIdx = _innerHTML.lastIndexOf(c.__insertedHtml);
+          if (remIdx >= 0) {
+            _innerHTML = _innerHTML.slice(0, remIdx) + _innerHTML.slice(remIdx + c.__insertedHtml.length);
+            _textContent = _innerHTML.replace(/<[^>]*>/g, '');
+            this.__dirtyHtml = true;
+            this.__dirtyText = false;
+          }
+          c.__insertedHtml = '';
+        }
         if (this.__isShadowRoot && typeof this.__syncToHost === 'function') {
           this.__syncToHost();
         }
@@ -14433,6 +14996,7 @@ static const char* kWebApiPolyfillJS = R"JS(
           else this.children.push(c);
           if (c.id) doc.__elementsById[c.id] = c;
         }
+        if (__ceActive && c.nodeType === 1 && !this.__isShadowRoot && ceIsConnected(this)) ceConnectTree(c);
         if (this.__isShadowRoot && typeof this.__syncToHost === 'function') {
           this.__syncToHost();
         } else if (this.__trackedPageEl && this.tagName !== 'HEAD' && this.tagName !== 'HTML' &&
@@ -14584,6 +15148,7 @@ static const char* kWebApiPolyfillJS = R"JS(
         this.childNodes = [];
         this.children = [];
         this.__dirtyHtml = true; this.__dirtyText = false;
+        refreshChildInTrackedParent(this);
         notifyMutation(this, 'childList', { addedNodes: [] });
       }
     });
@@ -14611,6 +15176,7 @@ static const char* kWebApiPolyfillJS = R"JS(
         for (var sd = 0; sd < 8 && sp; sd++, sp = sp.parentNode) {
           if (sp.__isShadowRoot && typeof sp.__syncToHost === 'function') { sp.__syncToHost(); break; }
         }
+        refreshChildInTrackedParent(this);
         notifyMutation(this, 'characterData', { oldValue: oldT });
       }
     });
@@ -15021,8 +15587,22 @@ static const char* kWebApiPolyfillJS = R"JS(
     var s = String(htmlStr || '');
     var stack = [body];
     var i = 0;
+    var __namedEnts = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00A0', middot: '\u00B7', bull: '\u2022',
+                        hellip: '\u2026', mdash: '\u2014', ndash: '\u2013', copy: '\u00A9', reg: '\u00AE', trade: '\u2122',
+                        laquo: '\u00AB', raquo: '\u00BB', deg: '\u00B0', times: '\u00D7', divide: '\u00F7', euro: '\u20AC',
+                        pound: '\u00A3', yen: '\u00A5', cent: '\u00A2', sect: '\u00A7', para: '\u00B6', lsquo: '\u2018',
+                        rsquo: '\u2019', ldquo: '\u201C', rdquo: '\u201D', larr: '\u2190', rarr: '\u2192', uarr: '\u2191',
+                        darr: '\u2193', hearts: '\u2665', check: '\u2713', plusmn: '\u00B1', frac12: '\u00BD' };
     function decEnt(t) {
-      return t.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+      return t.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z][a-z0-9]*);/gi, function(m, body) {
+        if (body.charAt(0) === '#') {
+          var cp = (body.charAt(1) === 'x' || body.charAt(1) === 'X') ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+          if (!(cp > 0) || cp > 0x10FFFF) return m;
+          try { return String.fromCodePoint(cp); } catch (e) { return m; }
+        }
+        var key = body.toLowerCase();
+        return Object.prototype.hasOwnProperty.call(__namedEnts, key) ? __namedEnts[key] : m;
+      });
     }
     function appendText(parent, txt) {
       if (!txt) return;
@@ -15990,7 +16570,151 @@ static const char* kWebApiPolyfillJS = R"JS(
   doc.createElement = function(tag) {
     var el = makeElement(tag);
     doc.__created.push(el);
+    if (__ceActive) {
+      var def = __ceRegistry[String(tag || '').toLowerCase()];
+      if (def) ceUpgrade(el, def);
+    }
     return el;
+  };
+
+  // Web Components: HTMLElement base class + CustomElementRegistry (define/get/getName/whenDefined/upgrade)
+  var __ceActive = false;
+  var __ceUpgradeTarget = null;
+  var __ceRegistry = Object.create(null);
+  var __ceWhenDefined = Object.create(null);
+  function HTMLElement() {
+    var t = __ceUpgradeTarget;
+    if (t) { __ceUpgradeTarget = null; return t; }
+    var nt = new.target;
+    var tagName = (nt && nt.__ceTagName) ? nt.__ceTagName : 'div';
+    var el = makeElement(tagName);
+    if (nt && nt.prototype) Object.setPrototypeOf(el, nt.prototype);
+    if (nt && nt.__ceTagName) el.__ceDefined = true;
+    return el;
+  }
+  HTMLElement.prototype = Object.create(Object.prototype);
+  HTMLElement.prototype.constructor = HTMLElement;
+  g.HTMLElement = HTMLElement;
+  function ceIsConnected(node) {
+    var cur = node, depth = 0;
+    while (cur && depth < 64) {
+      if (cur === doc.body || cur === doc.documentElement || cur === doc.head || cur.__trackedPageEl) return true;
+      if (cur.__isShadowRoot) { cur = cur.host; depth++; continue; }
+      cur = cur.parentNode;
+      depth++;
+    }
+    return false;
+  }
+  function ceCall(el, name, args) {
+    if (!el || typeof el[name] !== 'function') return;
+    try { el[name].apply(el, args || []); } catch (e) { g.console.error('[customElements] ' + name + ': ' + e); }
+  }
+  function ceUpgrade(el, def) {
+    if (!el || el.__ceDefined) return el;
+    Object.setPrototypeOf(el, def.ctor.prototype);
+    __ceUpgradeTarget = el;
+    try { new def.ctor(); } catch (e) { g.console.error('[customElements] constructor: ' + e); }
+    __ceUpgradeTarget = null;
+    el.__ceDefined = true;
+    for (var i = 0; i < def.observed.length; i++) {
+      var an = def.observed[i];
+      if (Object.prototype.hasOwnProperty.call(el.attributes, an)) {
+        ceCall(el, 'attributeChangedCallback', [an, null, el.attributes[an]]);
+      }
+    }
+    if (!el.__ceConnected && ceIsConnected(el)) {
+      el.__ceConnected = true;
+      ceCall(el, 'connectedCallback');
+    }
+    return el;
+  }
+  function ceConnectTree(node) {
+    if (!node || node.nodeType !== 1) return;
+    if (node.__ceDefined) {
+      if (!node.__ceConnected) { node.__ceConnected = true; ceCall(node, 'connectedCallback'); }
+    } else {
+      var def = __ceRegistry[String(node.tagName || '').toLowerCase()];
+      if (def) ceUpgrade(node, def);
+    }
+    var kids = node.children ? node.children.slice() : [];
+    for (var i = 0; i < kids.length; i++) ceConnectTree(kids[i]);
+  }
+  function ceDisconnectTree(node) {
+    if (!node || node.nodeType !== 1) return;
+    if (node.__ceDefined && node.__ceConnected) {
+      node.__ceConnected = false;
+      ceCall(node, 'disconnectedCallback');
+    }
+    var kids = node.children ? node.children.slice() : [];
+    for (var i = 0; i < kids.length; i++) ceDisconnectTree(kids[i]);
+  }
+  function ceAttrChanged(el, name, oldVal, newVal) {
+    var def = __ceRegistry[String(el.tagName || '').toLowerCase()];
+    if (!def || def.observed.indexOf(name) < 0) return;
+    ceCall(el, 'attributeChangedCallback', [name, oldVal, newVal]);
+  }
+  g.customElements = {
+    define: function(name, ctor, opts) {
+      var n = String(name || '').toLowerCase();
+      if (!/^[a-z][a-z0-9._]*-[a-z0-9._-]*$/.test(n)) {
+        throw new g.DOMException("'" + name + "' is not a valid custom element name", 'SyntaxError');
+      }
+      if (__ceRegistry[n]) {
+        throw new g.DOMException("'" + n + "' has already been defined as a custom element", 'NotSupportedError');
+      }
+      if (typeof ctor !== 'function') throw new TypeError('Custom element constructor must be a function');
+      var observed = [];
+      try {
+        var oa = ctor.observedAttributes;
+        if (oa && typeof oa.length === 'number') {
+          for (var i = 0; i < oa.length; i++) observed.push(String(oa[i]).toLowerCase());
+        }
+      } catch (e) {}
+      ctor.__ceTagName = n;
+      var def = { name: n, ctor: ctor, observed: observed };
+      __ceRegistry[n] = def;
+      __ceActive = true;
+      var upper = n.toUpperCase();
+      var cands = [];
+      var ids = Object.keys(doc.__elementsById);
+      for (var j = 0; j < ids.length; j++) {
+        var e1 = doc.__elementsById[ids[j]];
+        if (e1 && e1.tagName === upper && cands.indexOf(e1) < 0) cands.push(e1);
+      }
+      for (var k = 0; k < doc.__created.length; k++) {
+        var e2 = doc.__created[k];
+        if (e2 && e2.tagName === upper && cands.indexOf(e2) < 0) cands.push(e2);
+      }
+      for (var m = 0; m < cands.length; m++) ceUpgrade(cands[m], def);
+      var waiters = __ceWhenDefined[n];
+      if (waiters) {
+        delete __ceWhenDefined[n];
+        for (var q = 0; q < waiters.length; q++) waiters[q](ctor);
+      }
+    },
+    get: function(name) {
+      var d = __ceRegistry[String(name || '').toLowerCase()];
+      return d ? d.ctor : undefined;
+    },
+    getName: function(ctor) {
+      for (var k in __ceRegistry) if (__ceRegistry[k].ctor === ctor) return k;
+      return null;
+    },
+    whenDefined: function(name) {
+      var n = String(name || '').toLowerCase();
+      if (__ceRegistry[n]) return Promise.resolve(__ceRegistry[n].ctor);
+      return new Promise(function(resolve) {
+        if (!__ceWhenDefined[n]) __ceWhenDefined[n] = [];
+        __ceWhenDefined[n].push(resolve);
+      });
+    },
+    upgrade: function(root) {
+      if (!root) return;
+      var def = __ceRegistry[String(root.tagName || '').toLowerCase()];
+      if (def) ceUpgrade(root, def);
+      var kids = root.children ? root.children.slice() : [];
+      for (var i = 0; i < kids.length; i++) this.upgrade(kids[i]);
+    }
   };
   doc.createTextNode = function(t) {
     var s = String(t || '');
@@ -17338,6 +18062,79 @@ static void replaceOrInsertTagAttr(std::string& tag, const std::string& attrName
     tag.insert(ins, " " + attrName + "=\"" + escapeHtml(newVal) + "\"");
 }
 
+// Give every autonomous custom element (<my-widget>) a stable id so customElements upgrades,
+// Shadow DOM renders, and attributeChangedCallback re-renders can be patched back into the live HTML!
+static std::string injectCustomElementIds(const std::string& html) {
+    std::string low = toLowerASCII(html);
+    if (low.find('-') == std::string::npos) return html;
+    std::string out;
+    out.reserve(html.size() + 128);
+    size_t pos = 0;
+    int counter = 0;
+    while (pos < html.size()) {
+        size_t lt = html.find('<', pos);
+        if (lt == std::string::npos || lt + 1 >= html.size()) {
+            out.append(html, pos, html.size() - pos);
+            break;
+        }
+        out.append(html, pos, lt - pos);
+        // Skip comments, <script>, <style>, and <template> bodies verbatim
+        if (low.compare(lt, 4, "<!--") == 0) {
+            size_t ce = low.find("-->", lt + 4);
+            size_t end = (ce == std::string::npos) ? html.size() : ce + 3;
+            out.append(html, lt, end - lt);
+            pos = end;
+            continue;
+        }
+        bool skipped = false;
+        for (const char* rawTag : {"script", "style"}) {
+            std::string openN = std::string("<") + rawTag;
+            if (low.compare(lt, openN.size(), openN) == 0) {
+                size_t af = lt + openN.size();
+                if (af < low.size() && (low[af] == '>' || std::isspace(static_cast<unsigned char>(low[af])))) {
+                    std::string closeN = std::string("</") + rawTag;
+                    size_t ce = low.find(closeN, af);
+                    size_t cgt = (ce == std::string::npos) ? std::string::npos : low.find('>', ce);
+                    size_t end = (cgt == std::string::npos) ? html.size() : cgt + 1;
+                    out.append(html, lt, end - lt);
+                    pos = end;
+                    skipped = true;
+                    break;
+                }
+            }
+        }
+        if (skipped) continue;
+        size_t gt = html.find('>', lt + 1);
+        if (gt == std::string::npos) {
+            out.append(html, lt, html.size() - lt);
+            break;
+        }
+        size_t tnStart = lt + 1;
+        size_t tnEnd = tnStart;
+        while (tnEnd < gt && (std::isalnum(static_cast<unsigned char>(low[tnEnd])) || low[tnEnd] == '-' ||
+                              low[tnEnd] == '_' || low[tnEnd] == '.')) ++tnEnd;
+        std::string tn = low.substr(tnStart, tnEnd - tnStart);
+        bool isCustom = !tn.empty() && std::isalpha(static_cast<unsigned char>(tn[0])) &&
+                        tn.find('-') != std::string::npos && counter < 512;
+        if (isCustom) {
+            std::string rawInner = html.substr(lt + 1, gt - lt - 1);
+            svg::SvgAttrMap a = svg::parseTagAttrs(rawInner);
+            if (a.get("id").empty()) {
+                bool selfClose = (gt > lt && html[gt - 1] == '/');
+                size_t insAt = selfClose ? (gt - 1) : gt;
+                out.append(html, lt, insAt - lt);
+                out += " id=\"__mw_ce_" + std::to_string(counter++) + "\"";
+                out.append(html, insAt, gt + 1 - insAt);
+                pos = gt + 1;
+                continue;
+            }
+        }
+        out.append(html, lt, gt + 1 - lt);
+        pos = gt + 1;
+    }
+    return out;
+}
+
 static bool closeSiblingDetailsWithNameInHtml(std::string& html, const std::string& groupName, int keepIdx) {
     if (groupName.empty()) return false;
     std::string low = toLowerASCII(html);
@@ -18401,6 +19198,7 @@ std::string WebEngine::executePageScripts(const std::string& html) {
         bool isChecked = false;
         bool hasPopover = false;
         std::string popoverVal;
+        std::vector<std::pair<std::string, std::string>> customAttrs;
         bool syntheticId = false;
         int mediaIdx = -1;
         int w = 0, h = 0;
@@ -18496,6 +19294,9 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                     if (hasTagBooleanAttr(fullOpenTag, "popover") || a.has("popover")) {
                         ide.hasPopover = true;
                         ide.popoverVal = a.get("popover");
+                    }
+                    if (tn.find('-') != std::string::npos) {
+                        ide.customAttrs.assign(a.attrs.begin(), a.attrs.end());
                     }
                     if (isFormCtrl) {
                         ide.inputType = a.get("type");
@@ -18731,6 +19532,17 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                     }
                     if (JS_IsObject(elVal) && ide.hasPopover) {
                         JS_SetPropertyStr(ctx, elVal, "popover", JS_NewString(ctx, ide.popoverVal.c_str()));
+                    }
+                    if (JS_IsObject(elVal) && !ide.customAttrs.empty()) {
+                        // Custom elements: expose ALL author attributes (for observedAttributes / getAttribute)!
+                        JSValue attrsObj = JS_GetPropertyStr(ctx, elVal, "attributes");
+                        if (JS_IsObject(attrsObj)) {
+                            for (const auto& kv : ide.customAttrs) {
+                                if (kv.first == "style") continue;
+                                JS_SetPropertyStr(ctx, attrsObj, kv.first.c_str(), JS_NewString(ctx, kv.second.c_str()));
+                            }
+                        }
+                        JS_FreeValue(ctx, attrsObj);
                     }
                     if (JS_IsObject(elVal) && (ide.tag == "input" || ide.tag == "textarea" || ide.tag == "select")) {
                         JSValue attrsObj = JS_GetPropertyStr(ctx, elVal, "attributes");
@@ -19965,7 +20777,9 @@ bool WebEngine::toggleReaderMode() {
             std::string restoreTitle = std::move(preReaderTitle_);
             preReaderHtml_.clear();
             preReaderTitle_.clear();
+            std::string keepSrc = originalSourceHtml_;
             loadHtml(currentUrl_, restoreHtml, true);
+            originalSourceHtml_ = std::move(keepSrc);
             if (!restoreTitle.empty()) pageTitle_ = restoreTitle;
             statusText_ = "Original Page";
             return true;
@@ -19976,7 +20790,9 @@ bool WebEngine::toggleReaderMode() {
     std::string savedHtml = currentHtml_;
     std::string savedTitle = pageTitle_;
     std::string readerHtml = extractReaderModeHtml(currentUrl_, savedHtml, savedTitle);
+    std::string keepSrc = originalSourceHtml_;
     loadHtml(currentUrl_, readerHtml, false);
+    originalSourceHtml_ = std::move(keepSrc);
     readerMode_ = true;
     preReaderHtml_ = std::move(savedHtml);
     preReaderTitle_ = std::move(savedTitle);
@@ -19985,7 +20801,10 @@ bool WebEngine::toggleReaderMode() {
 }
 
 std::string WebEngine::buildViewSourceHtml() const {
-    const std::string& src = (readerMode_ && !preReaderHtml_.empty()) ? preReaderHtml_ : currentHtml_;
+    // Like real browsers, View Source shows the ORIGINAL document source (inline <script> intact), not the post-script DOM!
+    const std::string& src = !originalSourceHtml_.empty()
+        ? originalSourceHtml_
+        : ((readerMode_ && !preReaderHtml_.empty()) ? preReaderHtml_ : currentHtml_);
     // Syntax-highlight HTML with line numbers (bounded safely for huge documents on 68k/PPC!)
     constexpr size_t kMaxBytes = 128 * 1024;
     const size_t limit = std::min(src.size(), kMaxBytes);
@@ -20208,9 +21027,11 @@ void WebEngine::loadHtml(const std::string& url, const std::string& html, bool r
     // Decode ISO-8859-1 / Windows-1252 HTML payloads to clean UTF-8 automatically!
     std::vector<uint8_t> rawBytes(html.begin(), html.end());
     std::string utf8Html = HttpClient::decodeHtmlToUtf8(rawBytes);
+    originalSourceHtml_ = utf8Html;
 
     std::string processed = preprocessModernHtml(url, utf8Html, layoutWidth_);
     if (runScripts && jsEnabled_) {
+        processed = injectCustomElementIds(processed);
         processed = executePageScripts(processed);
     } else if (!jsEnabled_) {
         jsConsole_.clear();

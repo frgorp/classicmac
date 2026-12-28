@@ -408,6 +408,7 @@ private:
     int ppcEditGprIdx_ = 0;
     char ppcEditGprHex_[32] = "00000000";
     int ppcEditFprIdx_ = 0;
+    int ppcFprViewMode_ = 0; // 0 = Double, 1 = Float (single), 2 = Raw Hex
     char ppcEditFprVal_[64] = "0.0";
     char ppcBpAddrHex_[32] = "";
     char ppcWpAddrHex_[32] = "";

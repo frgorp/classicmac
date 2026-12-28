@@ -105,7 +105,8 @@ bool ResourceFork::parse(const std::vector<uint8_t>& raw) {
 
         for (int i = 0; i < count; ++i) {
             size_t re = refBase + static_cast<size_t>(i) * 12;
-            if (re + 12 > raw.size()) break;
+            // Reference list entries must lie entirely inside the resource map (corrupt-map hardening)
+            if (re + 12 > mapEnd || re + 12 > raw.size()) break;
             ResourceEntry entry;
             entry.type = type;
             entry.id = static_cast<int16_t>(rd16be(raw, re));
@@ -115,9 +116,9 @@ bool ResourceFork::parse(const std::vector<uint8_t>& raw) {
                                   (static_cast<uint32_t>(raw[re + 6]) << 8)  |
                                    static_cast<uint32_t>(raw[re + 7]);
 
-            if (nameOff != 0xFFFF && nameListOff + nameOff < raw.size()) {
+            if (nameOff != 0xFFFF && nameListOff + nameOff < mapEnd && nameListOff + nameOff < raw.size()) {
                 uint8_t nlen = raw[nameListOff + nameOff];
-                if (nameListOff + nameOff + 1 + nlen <= raw.size()) {
+                if (nameListOff + nameOff + 1 + nlen <= mapEnd && nameListOff + nameOff + 1 + nlen <= raw.size()) {
                     entry.name.assign(reinterpret_cast<const char*>(&raw[nameListOff + nameOff + 1]), nlen);
                 }
             }

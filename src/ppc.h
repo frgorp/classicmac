@@ -30,6 +30,8 @@ namespace ppc_fpscr {
     static constexpr uint32_t UX   = 0x08000000u; // Underflow
     static constexpr uint32_t ZX   = 0x04000000u; // Zero Divide
     static constexpr uint32_t XX   = 0x02000000u; // Inexact
+    static constexpr uint32_t VXSNAN = 0x01000000u; // Invalid Operation: Signaling NaN
+    static constexpr uint32_t VXSQRT = 0x00000200u; // Invalid Operation: Square Root of negative
     static constexpr uint32_t FL   = 0x00008000u; // FPCC Less Than (<)
     static constexpr uint32_t FG   = 0x00004000u; // FPCC Greater Than (>)
     static constexpr uint32_t FE   = 0x00002000u; // FPCC Equal (=)

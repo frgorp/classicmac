@@ -671,6 +671,8 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
             launchBuiltinPPCDemo("quickdraw-ppc");
         } else if (opts_.runDemo == "bounce-ppc") {
             launchBuiltinPPCDemo("bounce-ppc");
+        } else if (opts_.runDemo == "raytrace-ppc" || opts_.runDemo == "raytracer-ppc") {
+            launchBuiltinPPCDemo("raytrace-ppc");
         } else {
             desktop_.launchBuiltin68kApp(opts_.runDemo);
         }
@@ -1721,6 +1723,7 @@ void ClassicMacApp::renderMainMenuBar() {
             if (ImGui::MenuItem("Mandelbrot (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("mandelbrot-ppc"); }
             if (ImGui::MenuItem("QuickDraw (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("quickdraw-ppc"); }
             if (ImGui::MenuItem("Bounce (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("bounce-ppc"); }
+            if (ImGui::MenuItem("Raytracer (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("raytrace-ppc"); }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Launch 68k Demo")) {
@@ -2513,6 +2516,8 @@ void ClassicMacApp::renderDebuggerWindow() {
             if (ImGui::SmallButton("Bounce (PPC)"))     { cpuPaused_ = false; launchBuiltinPPCDemo("bounce-ppc"); }
             ImGui::SameLine();
             if (ImGui::SmallButton("QuickDraw (PPC)"))  { cpuPaused_ = false; launchBuiltinPPCDemo("quickdraw-ppc"); }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Raytracer (PPC)"))  { cpuPaused_ = false; launchBuiltinPPCDemo("raytrace-ppc"); }
             ImGui::Separator();
 
             // Execution Control Toolbar
@@ -2648,17 +2653,27 @@ void ClassicMacApp::renderDebuggerWindow() {
             }
             ImGui::SameLine();
             sprText("   CR=$%08X", ppc.cr != ppcPrevCr_, ppc.cr);
-            // Decode CR0..CR7 individually as LT/GT/EQ/SO
-            std::string crLine;
+            // Clickable CR0..CR7 bit toggles (LT / GT / EQ / SO) -- click a bit to flip it live!
             for (uint32_t cf = 0; cf < 8u; ++cf) {
+                if (cf != 0u && cf != 4u) ImGui::SameLine(0.0f, 10.0f);
                 uint32_t v = ppc.getCRField(cf);
-                char seg[24];
-                std::snprintf(seg, sizeof(seg), "CR%u[%c%c%c%c] ", cf,
-                              (v & 8u) ? 'L' : '.', (v & 4u) ? 'G' : '.',
-                              (v & 2u) ? 'E' : '.', (v & 1u) ? 'S' : '.');
-                crLine += seg;
+                ImGui::TextDisabled("CR%u", cf);
+                static const char kCrBitNames[4] = {'L', 'G', 'E', 'S'};
+                for (uint32_t bit = 0; bit < 4u; ++bit) {
+                    ImGui::SameLine(0.0f, 2.0f);
+                    bool set = (v & (8u >> bit)) != 0u;
+                    char lbl[16];
+                    std::snprintf(lbl, sizeof(lbl), "%c##cr%u_%u", set ? kCrBitNames[bit] : '.', cf, bit);
+                    if (set) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.55f, 0.10f, 1.0f));
+                    if (ImGui::SmallButton(lbl)) {
+                        ppc.cr ^= (1u << (31u - (cf * 4u + bit)));
+                        char msg[64];
+                        std::snprintf(msg, sizeof(msg), "Toggled CR%u.%c -> CR=$%08X", cf, kCrBitNames[bit], ppc.cr);
+                        ppcDbgStatus_ = msg;
+                    }
+                    if (set) ImGui::PopStyleColor();
+                }
             }
-            ImGui::TextDisabled("%s", crLine.c_str());
             ImGui::Separator();
 
             // Split panes: Left (Registers + Disassembly/Breakpoints), Right (Call Stack + PEF/Imports + Trace)
@@ -2847,16 +2862,34 @@ void ClassicMacApp::renderDebuggerWindow() {
                         }
                     }
                     ImGui::Separator();
+                    ImGui::TextDisabled("View:");
+                    ImGui::SameLine(); ImGui::RadioButton("Double##fprv", &ppcFprViewMode_, 0);
+                    ImGui::SameLine(); ImGui::RadioButton("Float##fprv",  &ppcFprViewMode_, 1);
+                    ImGui::SameLine(); ImGui::RadioButton("Raw Hex##fprv", &ppcFprViewMode_, 2);
+                    ImGui::SameLine(); ImGui::TextDisabled("  FPSCR=$%08X%s%s", ppc.fpscr,
+                                                           (ppc.fpscr & ppc_fpscr::VXSQRT) ? " VXSQRT" : "",
+                                                           (ppc.fpscr & ppc_fpscr::VXSNAN) ? " VXSNAN" : "");
+                    ImGui::Separator();
                     for (int i = 0; i < 32; ++i) {
                         uint64_t bits = ppc.fprBits(static_cast<uint32_t>(i));
                         bool chF = ppcPrevValid_ && (bits != ppcPrevFprBits_[static_cast<size_t>(i)]);
-                        if (chF) {
-                            ImGui::TextColored(kAmber, "f%-2d = %-14.6g  [$%016llX]", i, ppc.fpr[i],
-                                               static_cast<unsigned long long>(bits));
+                        char line[96];
+                        if (ppcFprViewMode_ == 1) {
+                            float fv = static_cast<float>(ppc.fpr[i]);
+                            uint32_t fb = 0;
+                            std::memcpy(&fb, &fv, sizeof(fb));
+                            std::snprintf(line, sizeof(line), "f%-2d = %-14.7g  [single $%08X]", i,
+                                          static_cast<double>(fv), fb);
+                        } else if (ppcFprViewMode_ == 2) {
+                            std::snprintf(line, sizeof(line), "f%-2d = $%08X_%08X", i,
+                                          static_cast<unsigned>(bits >> 32),
+                                          static_cast<unsigned>(bits & 0xFFFFFFFFu));
                         } else {
-                            ImGui::Text("f%-2d = %-14.6g  [$%016llX]", i, ppc.fpr[i],
-                                        static_cast<unsigned long long>(bits));
+                            std::snprintf(line, sizeof(line), "f%-2d = %-14.6g  [$%016llX]", i, ppc.fpr[i],
+                                          static_cast<unsigned long long>(bits));
                         }
+                        if (chF) ImGui::TextColored(kAmber, "%s", line);
+                        else     ImGui::TextUnformatted(line);
                     }
                     ImGui::EndTabItem();
                 }

@@ -122,6 +122,47 @@ inline double bitsToDouble(uint64_t b) {
     return d;
 }
 
+// PowerPC FPSCR FPRF result class (C|FL|FG|FE|FU at FPSCR bits 15..19 -> mask 0x0001F000)
+inline uint32_t fprfClassBits(double v) {
+    uint32_t c;
+    if (std::isnan(v))          c = 0x11u;                          // Quiet NaN
+    else if (std::isinf(v))     c = std::signbit(v) ? 0x09u : 0x05u; // -Inf / +Inf
+    else if (v == 0.0)          c = std::signbit(v) ? 0x12u : 0x02u; // -0 / +0
+    else if (std::fpclassify(v) == FP_SUBNORMAL) c = (v < 0.0) ? 0x18u : 0x14u;
+    else                        c = (v < 0.0) ? 0x08u : 0x04u;       // -Normal / +Normal
+    return c << 12;
+}
+
+// Genuine PowerPC fsqrt / fsqrts semantics (PPC 603e/604e/750 G3 User ISA):
+//   - SNaN operand  -> VXSNAN, result = quieted NaN
+//   - QNaN operand  -> propagated unchanged
+//   - -0            -> -0 (no exception)
+//   - negative < 0  -> VXSQRT, result = default QNaN (0x7FF8000000000000)
+// FX is raised only when a new exception bit transitions 0 -> 1, and VX summarises all VX* bits.
+// FPRF is updated to classify the delivered result.
+inline double ppcFsqrt(double b, uint32_t& fpscr, bool singlePrecision) {
+    constexpr uint32_t kFprfMask = 0x0001F000u;
+    double res;
+    if (std::isnan(b)) {
+        uint64_t bits = doubleToBits(b);
+        if ((bits & 0x0008000000000000ULL) == 0u) { // Signaling NaN
+            if ((fpscr & ppc_fpscr::VXSNAN) == 0u) fpscr |= ppc_fpscr::FX;
+            fpscr |= ppc_fpscr::VXSNAN | ppc_fpscr::VX;
+            bits |= 0x0008000000000000ULL;
+        }
+        res = bitsToDouble(bits);
+    } else if (b < 0.0) {
+        if ((fpscr & ppc_fpscr::VXSQRT) == 0u) fpscr |= ppc_fpscr::FX;
+        fpscr |= ppc_fpscr::VXSQRT | ppc_fpscr::VX;
+        res = bitsToDouble(0x7FF8000000000000ULL);
+    } else {
+        res = std::sqrt(b); // sqrt(-0) == -0, sqrt(+Inf) == +Inf (IEEE-754 exact)
+        if (singlePrecision) res = static_cast<double>(static_cast<float>(res));
+    }
+    fpscr = (fpscr & ~kFprfMask) | fprfClassBits(res);
+    return res;
+}
+
 inline double roundNearestEven(double v) {
     double fl = std::floor(v);
     double diff = v - fl;
@@ -1010,7 +1051,7 @@ void PPCCPU::execFloatSingle(uint32_t insn, uint32_t& curCr) {
         case 18: res = static_cast<double>(static_cast<float>(fpr[frA] / fpr[frB])); break; // fdivs
         case 20: res = static_cast<double>(static_cast<float>(fpr[frA] - fpr[frB])); break; // fsubs
         case 21: res = static_cast<double>(static_cast<float>(fpr[frA] + fpr[frB])); break; // fadds
-        case 22: res = static_cast<double>(static_cast<float>(std::sqrt(fpr[frB]))); break; // fsqrts
+        case 22: res = ppcFsqrt(fpr[frB], fpscr, true); break; // fsqrts (VXSQRT/VXSNAN + FPRF)
         case 24: { // fres (single-precision reciprocal estimate)
             if (fpr[frB] == 0.0) fpscr |= (ppc_fpscr::FX | ppc_fpscr::ZX);
             res = static_cast<double>(static_cast<float>(1.0 / fpr[frB]));
@@ -1044,7 +1085,7 @@ void PPCCPU::execFloatDouble(uint32_t insn, uint32_t& curCr) {
         case 18: fpr[frD] = fpr[frA] / fpr[frB]; goto check_rc; // fdiv
         case 20: fpr[frD] = fpr[frA] - fpr[frB]; goto check_rc; // fsub
         case 21: fpr[frD] = fpr[frA] + fpr[frB]; goto check_rc; // fadd
-        case 22: fpr[frD] = std::sqrt(fpr[frB]); goto check_rc; // fsqrt
+        case 22: fpr[frD] = ppcFsqrt(fpr[frB], fpscr, false); goto check_rc; // fsqrt (VXSQRT/VXSNAN + FPRF)
         case 23: fpr[frD] = (fpr[frA] >= 0.0) ? fpr[frC] : fpr[frB]; goto check_rc; // fsel (NaN -> frB!)
         case 25: fpr[frD] = fpr[frA] * fpr[frC]; goto check_rc; // fmul
         case 26: { // frsqrte (double-precision reciprocal sqrt estimate)
@@ -2141,6 +2182,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 f[frD] = static_cast<double>(static_cast<float>(1.0 / f[frB]));
                 PPC_BREAK();
             }
+            else if (xo5 == 22u) { f[frD] = ppcFsqrt(f[frB], fpscr, true); PPC_BREAK(); } // fsqrts (hot!)
         }
         this->pc = curPc - 4u;
         execFloatSingle(insn, curCr);
@@ -2166,6 +2208,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
             else if (xo5 == 31u)  { f[frD] = -(f[frA] * f[frC] + f[frB]); PPC_BREAK(); }
             else if (xo5 == 30u)  { f[frD] = -(f[frA] * f[frC] - f[frB]); PPC_BREAK(); }
             else if (xo5 == 23u)  { f[frD] = (f[frA] >= 0.0) ? f[frC] : f[frB]; PPC_BREAK(); }
+            else if (xo5 == 22u)  { f[frD] = ppcFsqrt(f[frB], fpscr, false); PPC_BREAK(); } // fsqrt (hot raytracer!)
             else if (xo5 == 26u)  {
                 if (PPC_UNLIKELY(f[frB] == 0.0)) fpscr |= (ppc_fpscr::FX | ppc_fpscr::ZX);
                 else if (PPC_UNLIKELY(f[frB] < 0.0)) fpscr |= (ppc_fpscr::FX | ppc_fpscr::VX);

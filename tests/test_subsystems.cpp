@@ -1984,5 +1984,205 @@ TEST_F(SaneFPFixture, TranscendentalsFinancialNextAfterCopySignAndParkMillerGold
     EXPECT_NE(sane.environment() & (SaneFP::EXC_INEXACT << 8), 0);
 }
 
+TEST(MacAudioPCMTest, MacinTalkSpeechSynthesisVoicesCadenceAndDeterminism) {
+    // Verifies Sprint 11 retro MacinTalk-style speech synthesis used by the 68k Speech Manager:
+    // rate-dependent cadence, bounded non-silent output, distinct voices, determinism, and channel playback!
+    const std::string phrase = "Hello, Macintosh!";
+    double secs180 = MacAudio::estimateSpeechSeconds(phrase, 180.0);
+    double secs90  = MacAudio::estimateSpeechSeconds(phrase, 90.0);
+    double secs360 = MacAudio::estimateSpeechSeconds(phrase, 360.0);
+    EXPECT_GT(secs180, 0.2);
+    EXPECT_GT(secs90, secs180);   // slower rate -> longer utterance
+    EXPECT_LT(secs360, secs180);  // faster rate -> shorter utterance
+    EXPECT_DOUBLE_EQ(MacAudio::estimateSpeechSeconds("", 180.0), 0.0);
+
+    std::vector<float> fred = MacAudio::synthesizeSpeech(phrase, 0, 180.0, 46.0);
+    ASSERT_FALSE(fred.empty());
+    double expectedSamples = secs180 * MacAudio::SPEECH_SAMPLE_RATE;
+    EXPECT_NEAR(static_cast<double>(fred.size()), expectedSamples, expectedSamples * 0.02 + 32.0);
+    double energy = 0.0;
+    float peak = 0.0f;
+    for (float s : fred) {
+        energy += static_cast<double>(s) * s;
+        peak = std::max(peak, std::fabs(s));
+    }
+    double rms = std::sqrt(energy / static_cast<double>(fred.size()));
+    EXPECT_GT(rms, 0.005);
+    EXPECT_LE(peak, 1.0f);
+
+    // Deterministic synthesis (identical buffers for identical input)
+    EXPECT_EQ(MacAudio::synthesizeSpeech(phrase, 0, 180.0, 46.0), fred);
+    // Distinct voices: Victoria, Zarvox, Trinoids differ from Fred
+    for (int v = 1; v <= 3; ++v) {
+        std::vector<float> other = MacAudio::synthesizeSpeech(phrase, v, 180.0, 46.0);
+        ASSERT_EQ(other.size(), fred.size());
+        EXPECT_NE(other, fred) << "voice " << v;
+    }
+    EXPECT_TRUE(MacAudio::synthesizeSpeech("", 0, 180.0, 46.0).empty());
+
+    // Channel playback through the mixer (headless)
+    MacAudio audio;
+    double played = audio.playSpeech("Hi there", 1, 200.0, 56.0);
+    EXPECT_GT(played, 0.0);
+    EXPECT_TRUE(audio.isChannelBusy(MacAudio::SPEECH_CHANNEL));
+    std::vector<float> mix(2048, 0.0f);
+    audio.mixSamples(mix.data(), static_cast<int>(mix.size()));
+    audio.stopChannel(MacAudio::SPEECH_CHANNEL);
+    EXPECT_FALSE(audio.isChannelBusy(MacAudio::SPEECH_CHANNEL));
+}
+
+TEST(MacVFSTest, ResourceRmveDetachUpdateRoundTripAndCorruptMapHardening) {
+    // Verifies Sprint 11 Resource Manager write-back round-trip: AddResource, RmveResource (incl. protected,
+    // read-only System file & double-remove guards), DetachResource, ChangedResource/WriteResource,
+    // re-adding a removed ID, UpdateResFile + CloseResFile host persistence, and corrupt resource map hardening!
+    namespace fs = std::filesystem;
+    fs::path tmpDir = fs::temp_directory_path() / "classicmac_sprint11_res_rmve_test";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    int16_t prefVRef = 0;
+    int32_t prefDir = 0;
+
+    {
+        Memory mem;
+        MacVFS vfs;
+        vfs.setHostPersistDir(tmpDir.string());
+        vfs.initApplication("RmveApp", ResourceFork::createEmpty(), {}, fourCC("RMVE"));
+        ASSERT_EQ(vfs.findFolder(MacVFS::DEFAULT_VREFNUM, fourCC("pref"), true, prefVRef, prefDir), MacVFS::noErr);
+        vfs.hCreateResFile(prefVRef, prefDir, "Rmve.rsrc", &mem);
+        ASSERT_EQ(vfs.resError(), MacVFS::noErr);
+        int16_t ref = vfs.hOpenResFile(prefVRef, prefDir, "Rmve.rsrc", 3, &mem);
+        ASSERT_GT(ref, 2);
+        vfs.useResFile(ref, &mem);
+
+        auto mk = [&](const std::string& s) {
+            uint32_t h = mem.newHandle(static_cast<uint32_t>(s.size()), true);
+            mem.writeBytes(mem.derefHandle(h), reinterpret_cast<const uint8_t*>(s.data()), static_cast<uint32_t>(s.size()));
+            return h;
+        };
+        uint32_t h1 = mk(std::string("\x05" "Alpha"));
+        uint32_t h2 = mk(std::string("\x04" "Beta"));
+        uint32_t h3 = mk("ICONDATA");
+        vfs.addResource(mem, h1, fourCC("STR "), 128, "First");
+        vfs.addResource(mem, h2, fourCC("STR "), 129, "Second");
+        vfs.addResource(mem, h3, fourCC("ICN#"), 200, "");
+        ASSERT_EQ(vfs.resError(), MacVFS::noErr);
+        vfs.updateResFile(ref, &mem);
+        ASSERT_EQ(vfs.resError(), MacVFS::noErr);
+        EXPECT_EQ(vfs.countResources(fourCC("STR "), true), 2);
+
+        // RmveResource + guards
+        vfs.rmveResource(mem, h2);
+        EXPECT_EQ(vfs.resError(), MacVFS::noErr);
+        EXPECT_EQ(vfs.countResources(fourCC("STR "), true), 1);
+        EXPECT_EQ(vfs.loadResourceHandle(mem, fourCC("STR "), 129, true), 0u);
+        vfs.rmveResource(mem, h2);
+        EXPECT_EQ(vfs.resError(), MacVFS::rmvResFailed);
+        vfs.rmveResource(mem, 0);
+        EXPECT_EQ(vfs.resError(), MacVFS::rmvResFailed);
+        vfs.setResAttrs(h1, 0x08u /* resProtected */, &mem);
+        vfs.rmveResource(mem, h1);
+        EXPECT_EQ(vfs.resError(), MacVFS::rmvResFailed);
+        vfs.setResAttrs(h1, 0x00u, &mem);
+        uint32_t sysCurs = vfs.loadResourceHandle(mem, fourCC("CURS"), 1, false);
+        ASSERT_NE(sysCurs, 0u);
+        vfs.rmveResource(mem, sysCurs);
+        EXPECT_EQ(vfs.resError(), MacVFS::mapReadOnly);
+
+        // DetachResource: handle stays valid; resource remains in file (fresh handle on next load)
+        vfs.detachResource(mem, h1);
+        EXPECT_EQ(vfs.resError(), MacVFS::noErr);
+        EXPECT_EQ(mem.readPString(mem.derefHandle(h1)), "Alpha");
+        uint32_t h1b = vfs.loadResourceHandle(mem, fourCC("STR "), 128, true);
+        ASSERT_NE(h1b, 0u);
+        EXPECT_NE(h1b, h1);
+
+        // ChangedResource + WriteResource on ICN#
+        ASSERT_TRUE(mem.setHandleSize(h3, 4));
+        mem.writeBytes(mem.derefHandle(h3), reinterpret_cast<const uint8_t*>("NEW!"), 4);
+        vfs.changedResource(mem, h3);
+        EXPECT_EQ(vfs.resError(), MacVFS::noErr);
+        vfs.writeResource(mem, h3);
+        EXPECT_EQ(vfs.resError(), MacVFS::noErr);
+
+        // Re-add a resource reusing the removed ID 129
+        uint32_t h4 = mk(std::string("\x05" "Gamma"));
+        vfs.addResource(mem, h4, fourCC("STR "), 129, "Third");
+        EXPECT_EQ(vfs.resError(), MacVFS::noErr);
+        vfs.updateResFile(ref, &mem);
+        EXPECT_EQ(vfs.resError(), MacVFS::noErr);
+        vfs.closeResFile(ref, &mem);
+        EXPECT_EQ(vfs.resError(), MacVFS::noErr);
+    }
+
+    {
+        Memory mem2;
+        MacVFS vfs2;
+        vfs2.setHostPersistDir(tmpDir.string());
+        vfs2.initApplication("RmveApp", ResourceFork::createEmpty(), {}, fourCC("RMVE"));
+        int16_t ref2 = vfs2.hOpenResFile(prefVRef, prefDir, "Rmve.rsrc", 3, &mem2);
+        ASSERT_GT(ref2, 2);
+        vfs2.useResFile(ref2, &mem2);
+        EXPECT_EQ(vfs2.countResources(fourCC("STR "), true), 2);
+
+        uint32_t r128 = vfs2.loadResourceHandle(mem2, fourCC("STR "), 128, true);
+        ASSERT_NE(r128, 0u);
+        EXPECT_EQ(mem2.readPString(mem2.derefHandle(r128)), "Alpha");
+        uint32_t r129 = vfs2.loadResourceHandle(mem2, fourCC("STR "), 129, true);
+        ASSERT_NE(r129, 0u);
+        EXPECT_EQ(mem2.readPString(mem2.derefHandle(r129)), "Gamma");
+        int16_t rid = 0;
+        uint32_t rtype = 0;
+        std::string rname;
+        ASSERT_TRUE(vfs2.getResInfo(r129, rid, rtype, rname, &mem2));
+        EXPECT_EQ(rname, "Third");
+        uint32_t ricn = vfs2.loadResourceHandle(mem2, fourCC("ICN#"), 200, true);
+        ASSERT_NE(ricn, 0u);
+        ASSERT_EQ(mem2.getHandleSize(ricn), 4u);
+        std::string icn(4, '\0');
+        mem2.readBytes(mem2.derefHandle(ricn), icn.data(), 4);
+        EXPECT_EQ(icn, "NEW!");
+        vfs2.closeResFile(ref2, &mem2);
+    }
+    fs::remove_all(tmpDir, ec);
+
+    // Corrupt resource map hardening
+    ResourceFork rf;
+    rf.addResource(fourCC("TEXT"), 1, {1, 2, 3}, "Hi");
+    std::vector<uint8_t> raw = rf.serialize();
+    ResourceFork parsed;
+    ASSERT_TRUE(parsed.parse(raw));
+    ASSERT_EQ(parsed.countResources(fourCC("TEXT")), 1u);
+
+    std::vector<uint8_t> trunc(raw.begin(), raw.begin() + 100);
+    EXPECT_FALSE(parsed.parse(trunc));
+
+    std::vector<uint8_t> badMapOff = raw;
+    badMapOff[4] = 0x7F; badMapOff[5] = 0xFF; badMapOff[6] = 0xFF; badMapOff[7] = 0x00;
+    EXPECT_FALSE(parsed.parse(badMapOff));
+
+    auto rd16 = [](const std::vector<uint8_t>& b, size_t off) -> uint16_t {
+        return static_cast<uint16_t>((b[off] << 8) | b[off + 1]);
+    };
+    uint32_t mapOff = (static_cast<uint32_t>(rd16(raw, 4)) << 16) | rd16(raw, 6);
+    size_t typeListOff = mapOff + rd16(raw, mapOff + 24);
+    size_t refRelPos = typeListOff + 2 + 6;
+    size_t refBase = typeListOff + rd16(raw, refRelPos);
+
+    // Name offset pointing outside the map -> resource survives with an empty name
+    std::vector<uint8_t> badName = raw;
+    badName[refBase + 2] = 0x7F; badName[refBase + 3] = 0xF0;
+    ASSERT_TRUE(parsed.parse(badName));
+    ASSERT_NE(parsed.find(fourCC("TEXT"), 1), nullptr);
+    EXPECT_TRUE(parsed.find(fourCC("TEXT"), 1)->name.empty());
+    EXPECT_EQ(parsed.find(fourCC("TEXT"), 1)->data, (std::vector<uint8_t>{1, 2, 3}));
+
+    // Reference list offset beyond the map end (into trailing padding) -> entry skipped, no garbage resources
+    std::vector<uint8_t> badRef = raw;
+    badRef.resize(raw.size() + 0x8000, 0);
+    badRef[refRelPos] = 0x7F; badRef[refRelPos + 1] = 0x00;
+    ASSERT_TRUE(parsed.parse(badRef));
+    EXPECT_EQ(parsed.countResources(fourCC("TEXT")), 0u);
+}
+
 } // namespace
 } // namespace mac

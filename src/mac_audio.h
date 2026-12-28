@@ -89,6 +89,19 @@ public:
     void mixSamples(float* out, int numSamples);
     void renderSamples(float* out, int numSamples) { mixSamples(out, numSamples); }
 
+    // Retro MacinTalk-style Speech Synthesis (Mac OS 7.5.5 Speech Manager voices):
+    //   voice 0 = Fred (buzzy male), 1 = Victoria (bright female + vibrato),
+    //   voice 2 = Zarvox (monotone robotic ring-modulated), 3 = Trinoids (3-voice detuned chorus).
+    // `wordsPerMinute` controls cadence; `pitchMidi` is the baseline pitch as a MIDI note number (60 = middle C).
+    static constexpr int SPEECH_CHANNEL = 4100;
+    static constexpr double SPEECH_SAMPLE_RATE = 22050.0;
+    static double estimateSpeechSeconds(const std::string& text, double wordsPerMinute);
+    static std::vector<float> synthesizeSpeech(const std::string& text, int voice,
+                                               double wordsPerMinute, double pitchMidi);
+    // Synthesizes + enqueues speech on `channelId`, returning its duration in seconds.
+    double playSpeech(const std::string& text, int voice, double wordsPerMinute, double pitchMidi,
+                      int channelId = SPEECH_CHANNEL);
+
 private:
     struct Voice {
         float freq = 440.0f;

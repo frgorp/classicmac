@@ -31,6 +31,7 @@ Toolbox::Toolbox(Memory& mem, M68kCPU& cpu, QuickDraw& qd)
 }
 
 void Toolbox::reset() {
+    shutdownRequested_ = 0;
     appRunning_ = false;
     appCrashed_ = false;
     crashDialogDrawn_ = false;
@@ -72,6 +73,9 @@ void Toolbox::reset() {
     aeFinishTramp_ = 0;
     nmFinishTramp_ = 0;
     ldefFinishTramp_ = 0;
+    guestProcFinishTramp_ = 0;
+    guestProcDepth_ = 0;
+    guestProcReturned_ = false;
     mixedModeActive_ = false;
     cdefDepth_ = 0;
     cdefReturned_ = false;
@@ -157,6 +161,22 @@ void Toolbox::reset() {
     cmInited_ = false;
     tmInited_ = false;
     ftInited_ = false;
+    vblTasks_.clear();
+    vblCallbackCount_ = 0;
+    mem_.write16(0x0160, 0);   // VBLQueue.qFlags
+    mem_.write32(0x0162, 0);   // VBLQueue.qHead
+    mem_.write32(0x0166, 0);   // VBLQueue.qTail
+    speechChannels_.clear();
+    systemSpeech_ = {};
+    nextSpeechAudioIndex_ = 1;
+    shutdownProcs_.clear();
+    sleepQueue_.clear();
+    cpuIdleEnabled_ = true;
+    lastIdleUpdateTick_ = 0;
+    serialPowerA_ = true;
+    serialPowerB_ = true;
+    sleepTimeout_ = 15;
+    hardDiskTimeout_ = 10;
     classicGrafPorts_.clear();
     menuTrack_ = {};
     growTrack_ = {};
@@ -288,6 +308,9 @@ void Toolbox::stopApplication() {
     aeFinishTramp_ = 0;
     nmFinishTramp_ = 0;
     ldefFinishTramp_ = 0;
+    guestProcFinishTramp_ = 0;
+    guestProcDepth_ = 0;
+    guestProcReturned_ = false;
     mixedModeActive_ = false;
     cdefDepth_ = 0;
     cdefReturned_ = false;
@@ -373,6 +396,22 @@ void Toolbox::stopApplication() {
     cmInited_ = false;
     tmInited_ = false;
     ftInited_ = false;
+    vblTasks_.clear();
+    vblCallbackCount_ = 0;
+    mem_.write16(0x0160, 0);   // VBLQueue.qFlags
+    mem_.write32(0x0162, 0);   // VBLQueue.qHead
+    mem_.write32(0x0166, 0);   // VBLQueue.qTail
+    speechChannels_.clear();
+    systemSpeech_ = {};
+    nextSpeechAudioIndex_ = 1;
+    shutdownProcs_.clear();
+    sleepQueue_.clear();
+    cpuIdleEnabled_ = true;
+    lastIdleUpdateTick_ = 0;
+    serialPowerA_ = true;
+    serialPowerB_ = true;
+    sleepTimeout_ = 15;
+    hardDiskTimeout_ = 10;
     classicGrafPorts_.clear();
     menuTrack_ = {};
     growTrack_ = {};
@@ -524,6 +563,10 @@ const char* Toolbox::trapName(uint16_t op) {
             case 0xA032: return "_FlushEvents";
             case 0xA033: return "_VInstall";
             case 0xA034: return "_VRemove";
+            case 0xA06F: return "_SlotVInstall";
+            case 0xA070: return "_SlotVRemove";
+            case 0xA08A: return "_SleepQInstall/Remove";
+            case 0xA09E: return "_PowerDispatch";
             case 0xA036: return "_MoreMasters";
             case 0xA039: return "_ReadDateTime";
             case 0xA03B: return "_Delay";
@@ -692,6 +735,7 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA823: return "_AliasDispatch";
         case 0xA830: return "_Pack14 (HelpMgr)";
         case 0xA831: return "_PictUtilDispatch";
+        case 0xA895: return "_ShutDown";
         case 0xA83D: return "_TEDispatch";
         case 0xA83E: return "_TEStyleNew";
         case 0xA83F: return "_Long2Fix";
@@ -1395,6 +1439,8 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     mem_.write16(nmFinishTramp_, 0xAE75);
     ldefFinishTramp_ = mem_.newPtr(4, true);
     mem_.write16(ldefFinishTramp_, 0xAE74);
+    guestProcFinishTramp_ = mem_.newPtr(4, true);
+    mem_.write16(guestProcFinishTramp_, 0xAE73);
 
     // Entry point is jump table entry 0 + 2 (either 0x3F3C ... _LoadSeg or patched 0x4EF9 JMP target)
     cpu_.pc = jtAddr_ + 2;
@@ -2206,6 +2252,9 @@ void Toolbox::tickFrame(int maxInstructions) {
     if (appRunning_ && !cpu_.halted && !tmTasks_.empty()) {
         pumpTimeManagerTasks();
     }
+    if (appRunning_ && !cpu_.halted && !vblTasks_.empty()) {
+        pumpVBLTasks();
+    }
     if (appRunning_ && !cpu_.halted && !nmQueue_.empty()) {
         pumpNotifications();
     }
@@ -2629,6 +2678,13 @@ void Toolbox::handleTrap(uint16_t op) {
         return;
     }
 
+    // Internal completion trap for synchronous register-based guest procs (VBL tasks, Shutdown procs)
+    if (op == 0xAE73 && guestProcDepth_ > 0) {
+        guestProcReturned_ = true;
+        cpu_.requestYield();
+        return;
+    }
+
     // Reverse Mixed Mode (68k -> PPC): RoutineDescriptor (0xAAFE _MixedModeMagic)
     if (op == 0xAAFE && onInvokePPCDescriptor) {
         uint32_t rdAddr = trapPC;
@@ -2921,12 +2977,125 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             events_.clear();
             cpu_.d[0] = 0;
             return true;
-        case 0xA033: // _VInstall
-        case 0xA034: // _VRemove
+        case 0xA033:   // _VInstall(A0 = VBLTaskPtr) -> D0 = OSErr
+        case 0xA06F: { // _SlotVInstall(A0 = VBLTaskPtr, D0.W = theSlot) -> D0 = OSErr
+            uint32_t tp = cpu_.a[0] & 0x00FFFFFFu;
+            int16_t slot = (base == 0xA06F) ? static_cast<int16_t>(cpu_.d[0] & 0xFFFFu) : static_cast<int16_t>(-1);
+            int16_t err = 0;
+            if (!tp || tp + 14u > RAM_SIZE) {
+                err = -2; // vTypErr
+            } else if (static_cast<int16_t>(mem_.read16(tp + 4)) != 1 /*vType*/) {
+                err = -2; // vTypErr
+            } else {
+                bool present = false;
+                for (const auto& e : vblTasks_) {
+                    if (e.taskPtr == tp) { present = true; break; }
+                }
+                if (!present) vblTasks_.push_back({tp, slot});
+                syncVBLQueueHeader();
+            }
+            cpu_.d[0] = static_cast<uint32_t>(static_cast<int32_t>(err));
+            return true;
+        }
+        case 0xA034:   // _VRemove(A0 = VBLTaskPtr) -> D0 = OSErr
+        case 0xA070: { // _SlotVRemove(A0 = VBLTaskPtr, D0.W = theSlot) -> D0 = OSErr
+            uint32_t tp = cpu_.a[0] & 0x00FFFFFFu;
+            auto it = std::find_if(vblTasks_.begin(), vblTasks_.end(),
+                                   [tp](const VBLTaskEntry& e) { return e.taskPtr == tp; });
+            int16_t err = 0;
+            if (it == vblTasks_.end()) {
+                err = -1; // qErr
+            } else {
+                vblTasks_.erase(it);
+                if (tp + 4u <= RAM_SIZE) mem_.write32(tp + 0, 0); // clear qLink
+                syncVBLQueueHeader();
+            }
+            cpu_.d[0] = static_cast<uint32_t>(static_cast<int32_t>(err));
+            return true;
+        }
         case 0xA036: // _MoreMasters (OS trap)
-        case 0xA085: // _PMgrOp / PowerBook IdleState
             cpu_.d[0] = 0;
             return true;
+        case 0xA085: { // _PMgrOp (0xA085) / IdleUpdate (0xA285) / IdleState (0xA485) / SerialPower (0xA685)
+            uint16_t mod = op & 0x0600u;
+            if (mod == 0x0200u) { // IdleUpdate() -> D0 = Ticks
+                lastIdleUpdateTick_ = ticks_;
+                cpu_.d[0] = ticks_;
+                return true;
+            }
+            if (mod == 0x0400u) { // IdleState: D0 = -1 GetCPUSpeed, 0 EnableIdle, 1 DisableIdle
+                int8_t s = static_cast<int8_t>(cpu_.d[0] & 0xFFu);
+                if (s == -1) {
+                    cpu_.d[0] = (isSpeedUnlocked() || turboSpeed_) ? 33u : 16u; // CPU speed in MHz
+                } else {
+                    if (s == 0) cpuIdleEnabled_ = true;
+                    else if (s == 1) cpuIdleEnabled_ = false;
+                    cpu_.d[0] = 0;
+                }
+                return true;
+            }
+            if (mod == 0x0600u) { // SerialPower: D0.B = 0x04/0x05 AOn, 0x00 BOn, 0x84 AOff, 0x80 BOff
+                uint8_t c = static_cast<uint8_t>(cpu_.d[0] & 0xFFu);
+                if (c == 0x04u || c == 0x05u) serialPowerA_ = true;
+                else if (c == 0x00u) serialPowerB_ = true;
+                else if (c == 0x84u) serialPowerA_ = false;
+                else if (c == 0x80u) serialPowerB_ = false;
+                cpu_.d[0] = 0;
+                return true;
+            }
+            // PMgrOp(A0 = PMgrPBRec: pmCommand(2), pmLength(2), pmSBuffer(4), pmRBuffer(4), pmData(4))
+            uint32_t pb = cpu_.a[0] & 0x00FFFFFFu;
+            if (pb && pb + 16u <= RAM_SIZE) {
+                uint16_t cmd = mem_.read16(pb + 0);
+                uint32_t rBuf = mem_.read32(pb + 8) & 0x00FFFFFFu;
+                switch (cmd) {
+                    case 0x68: // batteryRead -> status, power, temperature
+                    case 0x69: // batteryNow
+                        if (rBuf && rBuf + 3u <= RAM_SIZE) {
+                            mem_.write8(rBuf + 0, 0x01u); // chargerConnected (desktop AC power)
+                            mem_.write8(rBuf + 1, 0xFFu); // full battery level
+                            mem_.write8(rBuf + 2, 0x80u); // nominal temperature
+                        }
+                        mem_.write16(pb + 2, 3u);
+                        break;
+                    case 0x58: // modemRead -> modem status byte (no internal modem installed)
+                        if (rBuf && rBuf < RAM_SIZE) mem_.write8(rBuf, 0x00u);
+                        mem_.write16(pb + 2, 1u);
+                        break;
+                    default:
+                        mem_.write16(pb + 2, 0u);
+                        break;
+                }
+            }
+            cpu_.d[0] = 0;
+            return true;
+        }
+        case 0xA08A: { // _SleepQInstall (0xA28A) / _SleepQRemove (0xA48A): A0 = SleepQRecPtr
+            uint32_t rec = cpu_.a[0] & 0x00FFFFFFu;
+            auto it = std::find(sleepQueue_.begin(), sleepQueue_.end(), rec);
+            if ((op & 0x0400u) != 0) {
+                if (it != sleepQueue_.end()) sleepQueue_.erase(it);
+            } else if (rec && it == sleepQueue_.end()) {
+                sleepQueue_.push_back(rec);
+            }
+            cpu_.d[0] = 0;
+            return true;
+        }
+        case 0xA09E: { // _PowerDispatch: D0.W = selector (high word = optional byte param)
+            uint16_t sel = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+            uint8_t param = static_cast<uint8_t>((cpu_.d[0] >> 16) & 0xFFu);
+            switch (sel) {
+                case 0x0000: cpu_.d[0] = 0x0000002Fu; break;        // PMSelectorCount
+                case 0x0001: cpu_.d[0] = 0x00000000u; break;        // PMFeatures
+                case 0x0002: cpu_.d[0] = sleepTimeout_; break;      // GetSleepTimeout
+                case 0x0003: sleepTimeout_ = param; cpu_.d[0] = 0; break; // SetSleepTimeout
+                case 0x0004: cpu_.d[0] = hardDiskTimeout_; break;   // GetHardDiskTimeout
+                case 0x0005: hardDiskTimeout_ = param; cpu_.d[0] = 0; break; // SetHardDiskTimeout
+                case 0x0006: cpu_.d[0] = 1u; break;                 // HardDiskPowered
+                default:     cpu_.d[0] = 0u; break;
+            }
+            return true;
+        }
         case 0xA058: { // _InsTime (0xA058) / _InsXTime (0xA458): A0 = tmTaskPtr
             uint32_t ptr = cpu_.a[0] & 0x00FFFFFFu;
             bool isExt = (op & 0x0400u) != 0;
@@ -3147,7 +3316,10 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             else if (sel == fourCC("ditl")) resp = 1u; // gestaltDITLExtPresent
             else if (sel == fourCC("nmgr")) resp = 1u; // gestaltNotificationPresent
             else if (sel == fourCC("ser ")) resp = 0u;
-            else if (sel == fourCC("powr")) resp = 0u;
+            else if (sel == fourCC("powr")) resp = 0x00000013u; // PMgrExists | PMgrCPUIdle | PMgrDispatchExists
+            else if (sel == fourCC("ttsc")) resp = 0x00000001u; // gestaltSpeechMgrPresent
+            else if (sel == fourCC("pgsz")) resp = 4096u;       // logical page size
+            else if (sel == fourCC("vmm ")) resp = 0u;          // Virtual Memory off
             else if (sel == fourCC("hres")) resp = (mem_.screenWidth() << 16) | (mem_.screenHeight() & 0xFFFFu);
             else if (sel == fourCC("clk ")) resp = (isSpeedUnlocked() || turboSpeed_) ? 0xFFFFFFFFu : 16000000u;
             else known = false;
@@ -9629,6 +9801,7 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
         case 0xAA80: return handleGetColorCommon(false); // _GetColor direct trap alias
         case 0xA830: return handlePack14Help();   // _Pack14 (Balloon Help Manager!)
         case 0xA831: return handlePictUtilDispatch(); // _PictUtilDispatch (Picture Utilities!)
+        case 0xA895: return handleShutDown();         // _ShutDown (Shutdown Manager!)
         case 0xA823: { // _AliasDispatch / _FolderDispatch (FindFolder + Alias Manager!)
             return handleAliasDispatch();
         }
@@ -11611,6 +11784,8 @@ void Toolbox::initBuiltinComponents() {
                "ClassicMac Color Picker", "Mac OS 7.5.5 Standard Color Picker");
     addBuiltin(fourCC("imdc"), fourCC("raw "), fourCC("appl"), 0x00020000,
                "QuickDraw Raw Codec", "ClassicMac QuickDraw Image Decompressor");
+    addBuiltin(fourCC("ttsc"), fourCC("gala"), fourCC("appl"), 0x00010500,
+               "MacinTalk", "Mac OS 7.5.5 MacinTalk Speech Synthesizer");
 }
 
 bool Toolbox::handleComponentDispatch() {
@@ -15899,6 +16074,521 @@ bool Toolbox::handleCommToolboxDispatch() {
     return true;
 }
 
+bool Toolbox::callGuestRegisterProc(uint32_t procAddr, uint32_t a0, uint32_t d0, int budget) {
+    procAddr &= 0x00FFFFFFu;
+    if (procAddr < 0x000400u || procAddr + 2u > RAM_SIZE || mem_.read16(procAddr) == 0 ||
+        !guestProcFinishTramp_ || guestProcDepth_ >= 2 || cpu_.halted) {
+        return false;
+    }
+    if (cpu_.a[7] < 0x000800u || cpu_.a[7] > RAM_SIZE - 64u) return false;
+
+    uint32_t savedD[8], savedA[8];
+    for (int i = 0; i < 8; ++i) { savedD[i] = cpu_.d[i]; savedA[i] = cpu_.a[i]; }
+    uint32_t savedPC = cpu_.pc;
+    uint16_t savedSR = cpu_.sr;
+    bool savedYield  = cpu_.yieldRequested;
+    bool savedIdle   = idleYieldFrame_;
+    bool savedHalted = cpu_.halted;
+    std::string savedErr = cpu_.lastError;
+    uint32_t savedTrampRet = trampolineReturnPC_;
+    uint32_t savedPort = currentPort_;
+    uint32_t savedCurrentA5 = mem_.read32(lm::CurrentA5);
+
+    if (cpu_.a[5] == 0 && savedCurrentA5) cpu_.a[5] = savedCurrentA5;
+    if (cpu_.a[5]) mem_.write32(lm::CurrentA5, cpu_.a[5]);
+
+    // Register-based interrupt-style ABI: A0 = task/record pointer, D0 = selector/stage; returns via RTS
+    cpu_.a[0] = a0 & 0x00FFFFFFu;
+    cpu_.d[0] = d0;
+    cpu_.push32(guestProcFinishTramp_);
+    cpu_.pc = procAddr;
+    cpu_.yieldRequested = false;
+    cpu_.lastError.clear();
+    guestProcDepth_++;
+    bool prevReturned = guestProcReturned_;
+    guestProcReturned_ = false;
+
+    int remaining = std::max(1000, budget);
+    while (!guestProcReturned_ && !cpu_.halted && remaining > 0) {
+        int ran = cpu_.run(std::min(remaining, 8192));
+        remaining -= ran;
+        if (ran == 0) break;
+    }
+
+    bool ok = guestProcReturned_ && !cpu_.halted && cpu_.lastError.empty();
+    guestProcReturned_ = prevReturned;
+    guestProcDepth_--;
+
+    for (int i = 0; i < 8; ++i) { cpu_.d[i] = savedD[i]; cpu_.a[i] = savedA[i]; }
+    cpu_.pc = savedPC;
+    cpu_.sr = savedSR;
+    cpu_.yieldRequested = savedYield;
+    idleYieldFrame_ = savedIdle;
+    cpu_.halted = savedHalted;
+    cpu_.lastError = savedErr;
+    trampolineReturnPC_ = savedTrampRet;
+    mem_.write32(lm::CurrentA5, savedCurrentA5);
+    if (currentPort_ != savedPort) {
+        currentPort_ = savedPort;
+        if (qdGlobalsPtr_ && currentPort_) mem_.write32(qdGlobalsPtr_, currentPort_);
+        if (currentPort_) syncQuickDrawFromPort(currentPort_);
+    }
+    return ok;
+}
+
+void Toolbox::syncVBLQueueHeader() {
+    // Low-memory VBLQueue (0x0160): QHdr { qFlags:2, qHead:4, qTail:4 } + linked VBLTask.qLink chain
+    for (size_t i = 0; i < vblTasks_.size(); ++i) {
+        uint32_t tp = vblTasks_[i].taskPtr;
+        if (tp + 4u > RAM_SIZE) continue;
+        uint32_t next = (i + 1 < vblTasks_.size()) ? vblTasks_[i + 1].taskPtr : 0u;
+        mem_.write32(tp + 0, next);
+    }
+    mem_.write16(0x0160, 0);
+    mem_.write32(0x0162, vblTasks_.empty() ? 0u : vblTasks_.front().taskPtr);
+    mem_.write32(0x0166, vblTasks_.empty() ? 0u : vblTasks_.back().taskPtr);
+}
+
+void Toolbox::pumpVBLTasks() {
+    if (vblTasks_.empty() || guestProcDepth_ > 0 || cpu_.halted) return;
+    std::vector<uint32_t> snapshot;
+    snapshot.reserve(vblTasks_.size());
+    for (const auto& e : vblTasks_) snapshot.push_back(e.taskPtr);
+
+    std::vector<uint32_t> toRemove;
+    for (uint32_t tp : snapshot) {
+        if (!appRunning_ || cpu_.halted) break;
+        bool stillQueued = std::any_of(vblTasks_.begin(), vblTasks_.end(),
+                                       [tp](const VBLTaskEntry& e) { return e.taskPtr == tp; });
+        if (!stillQueued) continue; // removed by an earlier callback via _VRemove
+        if (tp + 14u > RAM_SIZE) { toRemove.push_back(tp); continue; }
+        int16_t cnt = static_cast<int16_t>(mem_.read16(tp + 10));
+        if (cnt <= 0) { toRemove.push_back(tp); continue; }
+        cnt = static_cast<int16_t>(cnt - 1);
+        mem_.write16(tp + 10, static_cast<uint16_t>(cnt));
+        if (cnt != 0) continue;
+
+        uint32_t vblAddr = mem_.read32(tp + 6) & 0x00FFFFFFu;
+        bool ok = callGuestRegisterProc(vblAddr, tp, 0);
+        if (ok) vblCallbackCount_++;
+        // Completed tasks that did not reload vblCount (or faulted) are removed from the VBL queue
+        if (!ok || static_cast<int16_t>(mem_.read16(tp + 10)) <= 0) toRemove.push_back(tp);
+    }
+    if (!toRemove.empty()) {
+        vblTasks_.erase(std::remove_if(vblTasks_.begin(), vblTasks_.end(),
+                                       [&](const VBLTaskEntry& e) {
+                                           return std::find(toRemove.begin(), toRemove.end(), e.taskPtr) != toRemove.end();
+                                       }),
+                        vblTasks_.end());
+        for (uint32_t tp : toRemove) {
+            if (tp + 4u <= RAM_SIZE) mem_.write32(tp + 0, 0);
+        }
+        syncVBLQueueHeader();
+    }
+}
+
+bool Toolbox::isSpeechActive(const SpeechChannelRec& ch) const {
+    return ch.paused || (ch.busyUntilTick > ticks_);
+}
+
+void Toolbox::stopSpeaking(SpeechChannelRec& ch) {
+    ch.busyUntilTick = 0;
+    ch.paused = false;
+    ch.pausedRemainTicks = 0;
+    if (audio_) audio_->stopChannel(MacAudio::SPEECH_CHANNEL + ch.audioIndex);
+}
+
+void Toolbox::startSpeaking(SpeechChannelRec& ch, const std::string& text) {
+    stopSpeaking(ch);
+    ch.text = text;
+    ch.startTick = ticks_;
+    double wpm = static_cast<double>(ch.rate) / 65536.0;
+    double pitch = static_cast<double>(ch.pitch) / 65536.0;
+    double secs = MacAudio::estimateSpeechSeconds(text, wpm);
+    uint32_t durTicks = (secs > 0.0) ? std::max<uint32_t>(1u, static_cast<uint32_t>(std::ceil(secs * 60.0))) : 0u;
+    ch.busyUntilTick = durTicks ? (ticks_ + durTicks) : 0u;
+    lastSpokenText_ = text;
+    speechUtteranceCount_++;
+    if (audio_ && durTicks) {
+        audio_->playSpeech(text, ch.voiceIdx, wpm, pitch, MacAudio::SPEECH_CHANNEL + ch.audioIndex);
+    }
+}
+
+bool Toolbox::handleSpeechManager() {
+    // Mac OS 7.5.5 Speech Synthesis Manager (_SoundDispatch 0xA800, D0 = (paramWords<<24)|(sel<<16)|0x000C)
+    uint8_t sel = static_cast<uint8_t>((cpu_.d[0] >> 16) & 0xFFu);
+    constexpr int16_t kVoiceNotFound = -244;
+    constexpr int16_t kSiUnknownInfoType = -231;
+    constexpr uint32_t kGala = 0x67616C61u; // 'gala' MacinTalk synthesizer creator
+
+    struct VoiceDef { const char* name; int16_t gender; int16_t age; double pitch; const char* comment; };
+    static const VoiceDef kVoices[4] = {
+        {"Fred",     1, 30, 46.0, "I sure like being inside this fancy computer."},
+        {"Victoria", 2, 35, 56.0, "Isn't it nice to have a computer that will talk to you?"},
+        {"Zarvox",   0,  1, 40.0, "That looks like a peaceful planet."},
+        {"Trinoids", 0,  1, 48.0, "We cannot communicate with these carbon units."},
+    };
+
+    auto resolveVoice = [&](uint32_t voicePtr) -> int {
+        voicePtr &= 0x00FFFFFFu;
+        if (!voicePtr) return 0; // system default voice (Fred)
+        if (voicePtr + 8u > RAM_SIZE) return -1;
+        uint32_t creator = mem_.read32(voicePtr + 0);
+        uint32_t id = mem_.read32(voicePtr + 4);
+        if (creator == kGala && id >= 1u && id <= 4u) return static_cast<int>(id - 1u);
+        return -1;
+    };
+    auto writeVoiceDesc = [&](int vi, uint32_t dst, uint32_t maxLen) {
+        if (!dst || vi < 0 || vi > 3) return;
+        constexpr uint32_t kDescLen = 362;
+        uint32_t n = std::min<uint32_t>(maxLen ? maxLen : kDescLen, kDescLen);
+        if (dst + n > RAM_SIZE) return;
+        std::vector<uint8_t> buf(kDescLen, 0);
+        auto put32 = [&](uint32_t off, uint32_t v) {
+            buf[off] = static_cast<uint8_t>(v >> 24); buf[off + 1] = static_cast<uint8_t>(v >> 16);
+            buf[off + 2] = static_cast<uint8_t>(v >> 8); buf[off + 3] = static_cast<uint8_t>(v);
+        };
+        auto put16 = [&](uint32_t off, int16_t v) {
+            buf[off] = static_cast<uint8_t>(static_cast<uint16_t>(v) >> 8);
+            buf[off + 1] = static_cast<uint8_t>(static_cast<uint16_t>(v) & 0xFFu);
+        };
+        auto putP = [&](uint32_t off, const std::string& s, size_t maxChars) {
+            size_t len = std::min(s.size(), maxChars);
+            buf[off] = static_cast<uint8_t>(len);
+            for (size_t i = 0; i < len; ++i) buf[off + 1 + i] = static_cast<uint8_t>(s[i]);
+        };
+        put32(0, kDescLen);                         // length
+        put32(4, kGala);                            // voice.creator
+        put32(8, static_cast<uint32_t>(vi + 1));    // voice.id
+        put32(12, 0x00010500u);                     // version
+        putP(16, kVoices[vi].name, 63);             // name (Str63)
+        putP(80, kVoices[vi].comment, 255);         // comment (Str255)
+        put16(336, kVoices[vi].gender);             // gender
+        put16(338, kVoices[vi].age);                // age
+        put16(340, 0);                              // script (smRoman)
+        put16(342, 0);                              // language (langEnglish)
+        put16(344, 0);                              // region (verUS)
+        mem_.writeBytes(dst, buf.data(), n);
+    };
+    auto findCh = [&](uint32_t id) -> SpeechChannelRec* {
+        id &= 0x00FFFFFFu;
+        if (id == 0) return &systemSpeech_;
+        auto it = speechChannels_.find(id);
+        return (it != speechChannels_.end()) ? &it->second : nullptr;
+    };
+    auto readText = [&](uint32_t buf, uint32_t bytes) -> std::string {
+        buf &= 0x00FFFFFFu;
+        uint32_t n = std::min<uint32_t>(bytes, 32768u);
+        if (!buf || buf >= RAM_SIZE) return std::string();
+        n = std::min<uint32_t>(n, RAM_SIZE - buf);
+        std::string s(n, '\0');
+        if (n) mem_.readBytes(buf, s.data(), n);
+        return s;
+    };
+    auto retErr = [&](int16_t e) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(e)); };
+
+    switch (sel) {
+        case 0x00: { // SpeechManagerVersion() -> NumVersion(4)
+            mem_.write32(cpu_.a[7], 0x01508000u); // Speech Manager 1.5 (Mac OS 7.5.5)
+            return true;
+        }
+        case 0x04: { // MakeVoiceSpec(creator:4, id:4, VAR voice:4) -> OSErr
+            uint32_t vp = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t id = cpu_.pop32();
+            uint32_t creator = cpu_.pop32();
+            if (vp && vp + 8u <= RAM_SIZE) {
+                mem_.write32(vp + 0, creator);
+                mem_.write32(vp + 4, id);
+                retErr(0);
+            } else {
+                retErr(-50);
+            }
+            return true;
+        }
+        case 0x08: { // CountVoices(VAR numVoices:4) -> OSErr
+            uint32_t p = cpu_.pop32() & 0x00FFFFFFu;
+            if (p && p + 2u <= RAM_SIZE) mem_.write16(p, 4u);
+            retErr(0);
+            return true;
+        }
+        case 0x0C: { // GetIndVoice(index:2, VAR voice:4) -> OSErr
+            uint32_t vp = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t idx = static_cast<int16_t>(cpu_.pop16());
+            if (idx < 1 || idx > 4) { retErr(kVoiceNotFound); return true; }
+            if (vp && vp + 8u <= RAM_SIZE) {
+                mem_.write32(vp + 0, kGala);
+                mem_.write32(vp + 4, static_cast<uint32_t>(idx));
+            }
+            retErr(0);
+            return true;
+        }
+        case 0x10: { // GetVoiceDescription(voice:4, VAR info:4, infoLength:4) -> OSErr
+            uint32_t len = cpu_.pop32();
+            uint32_t info = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t vp = cpu_.pop32();
+            int vi = resolveVoice(vp);
+            if (vi < 0) { retErr(kVoiceNotFound); return true; }
+            writeVoiceDesc(vi, info, len);
+            retErr(0);
+            return true;
+        }
+        case 0x14: { // GetVoiceInfo(voice:4, selector:4, voiceInfo:4) -> OSErr
+            uint32_t info = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t selector = cpu_.pop32();
+            uint32_t vp = cpu_.pop32();
+            int vi = resolveVoice(vp);
+            if (vi < 0) { retErr(kVoiceNotFound); return true; }
+            if (selector == fourCC("desc")) {
+                writeVoiceDesc(vi, info, 362u);
+                retErr(0);
+            } else {
+                retErr(kSiUnknownInfoType);
+            }
+            return true;
+        }
+        case 0x18: { // NewSpeechChannel(voice:4, VAR chan:4) -> OSErr
+            uint32_t chOut = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t vp = cpu_.pop32();
+            int vi = resolveVoice(vp);
+            if (vi < 0) { retErr(kVoiceNotFound); return true; }
+            uint32_t id = mem_.newPtr(8, true);
+            if (!id) { retErr(-108); return true; }
+            SpeechChannelRec rec;
+            rec.id = id & 0x00FFFFFFu;
+            rec.audioIndex = nextSpeechAudioIndex_++;
+            rec.voiceIdx = vi;
+            rec.pitch = static_cast<uint32_t>(kVoices[vi].pitch * 65536.0);
+            speechChannels_[rec.id] = rec;
+            if (chOut && chOut + 4u <= RAM_SIZE) mem_.write32(chOut, rec.id);
+            retErr(0);
+            return true;
+        }
+        case 0x1C: { // DisposeSpeechChannel(chan:4) -> OSErr
+            uint32_t id = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = speechChannels_.find(id);
+            if (it == speechChannels_.end()) { retErr(-50); return true; }
+            stopSpeaking(it->second);
+            speechChannels_.erase(it);
+            mem_.disposePtr(id);
+            retErr(0);
+            return true;
+        }
+        case 0x20: { // SpeakString(textToBeSpoken:4 Str255) -> OSErr
+            uint32_t sp = cpu_.pop32() & 0x00FFFFFFu;
+            std::string text = (sp && sp < RAM_SIZE) ? mem_.readPString(sp) : std::string();
+            if (text.empty()) stopSpeaking(systemSpeech_);
+            else startSpeaking(systemSpeech_, text);
+            retErr(0);
+            return true;
+        }
+        case 0x24:   // SpeakText(chan:4, textBuf:4, textBytes:4) -> OSErr
+        case 0x28: { // SpeakBuffer(chan:4, textBuf:4, textBytes:4, controlFlags:4) -> OSErr
+            if (sel == 0x28) cpu_.pop32(); // controlFlags
+            uint32_t bytes = cpu_.pop32();
+            uint32_t buf = cpu_.pop32();
+            uint32_t id = cpu_.pop32();
+            SpeechChannelRec* ch = findCh(id);
+            if (!ch || (id & 0x00FFFFFFu) == 0) { retErr(-50); return true; }
+            startSpeaking(*ch, readText(buf, bytes));
+            retErr(0);
+            return true;
+        }
+        case 0x2C: { // StopSpeech(chan:4) -> OSErr
+            uint32_t id = cpu_.pop32();
+            SpeechChannelRec* ch = findCh(id);
+            if (!ch) { retErr(-50); return true; }
+            stopSpeaking(*ch);
+            retErr(0);
+            return true;
+        }
+        case 0x30: { // StopSpeechAt(chan:4, whereToStop:4) -> OSErr
+            cpu_.pop32();
+            uint32_t id = cpu_.pop32();
+            SpeechChannelRec* ch = findCh(id);
+            if (!ch) { retErr(-50); return true; }
+            stopSpeaking(*ch);
+            retErr(0);
+            return true;
+        }
+        case 0x34: { // PauseSpeechAt(chan:4, whereToPause:4) -> OSErr
+            cpu_.pop32();
+            uint32_t id = cpu_.pop32();
+            SpeechChannelRec* ch = findCh(id);
+            if (!ch) { retErr(-50); return true; }
+            if (!ch->paused && ch->busyUntilTick > ticks_) {
+                ch->pausedRemainTicks = ch->busyUntilTick - ticks_;
+                ch->paused = true;
+                ch->busyUntilTick = 0;
+                if (audio_) audio_->stopChannel(MacAudio::SPEECH_CHANNEL + ch->audioIndex);
+            }
+            retErr(0);
+            return true;
+        }
+        case 0x38: { // ContinueSpeech(chan:4) -> OSErr
+            uint32_t id = cpu_.pop32();
+            SpeechChannelRec* ch = findCh(id);
+            if (!ch) { retErr(-50); return true; }
+            if (ch->paused) {
+                uint32_t remain = std::max<uint32_t>(1u, ch->pausedRemainTicks);
+                double wpm = static_cast<double>(ch->rate) / 65536.0;
+                double total = MacAudio::estimateSpeechSeconds(ch->text, wpm) * 60.0;
+                double frac = (total > 0.0) ? std::clamp(static_cast<double>(remain) / total, 0.0, 1.0) : 0.0;
+                size_t startChar = static_cast<size_t>(static_cast<double>(ch->text.size()) * (1.0 - frac));
+                ch->paused = false;
+                ch->pausedRemainTicks = 0;
+                ch->busyUntilTick = ticks_ + remain;
+                if (audio_ && startChar < ch->text.size()) {
+                    audio_->playSpeech(ch->text.substr(startChar), ch->voiceIdx, wpm,
+                                       static_cast<double>(ch->pitch) / 65536.0,
+                                       MacAudio::SPEECH_CHANNEL + ch->audioIndex);
+                }
+            }
+            retErr(0);
+            return true;
+        }
+        case 0x3C:   // SpeechBusy() -> short
+        case 0x40: { // SpeechBusySystemWide() -> short
+            int16_t n = isSpeechActive(systemSpeech_) ? 1 : 0;
+            for (const auto& kv : speechChannels_) {
+                if (isSpeechActive(kv.second)) n++;
+            }
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(n));
+            return true;
+        }
+        case 0x44:   // SetSpeechRate(chan:4, rate:4 Fixed) -> OSErr
+        case 0x4C: { // SetSpeechPitch(chan:4, pitch:4 Fixed) -> OSErr
+            uint32_t v = cpu_.pop32();
+            uint32_t id = cpu_.pop32();
+            SpeechChannelRec* ch = findCh(id);
+            if (!ch) { retErr(-50); return true; }
+            if (sel == 0x44) ch->rate = std::clamp<uint32_t>(v, 0x00280000u, 0x01F40000u); // 40..500 wpm
+            else ch->pitch = std::clamp<uint32_t>(v, 0x00140000u, 0x00640000u);           // MIDI 20..100
+            retErr(0);
+            return true;
+        }
+        case 0x48:   // GetSpeechRate(chan:4, VAR rate:4) -> OSErr
+        case 0x50: { // GetSpeechPitch(chan:4, VAR pitch:4) -> OSErr
+            uint32_t outP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t id = cpu_.pop32();
+            SpeechChannelRec* ch = findCh(id);
+            if (!ch) { retErr(-50); return true; }
+            if (outP && outP + 4u <= RAM_SIZE) mem_.write32(outP, (sel == 0x48) ? ch->rate : ch->pitch);
+            retErr(0);
+            return true;
+        }
+        case 0x54:   // SetSpeechInfo(chan:4, selector:4, speechInfo:4) -> OSErr
+        case 0x58: { // GetSpeechInfo(chan:4, selector:4, VAR speechInfo:4) -> OSErr
+            uint32_t info = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t selector = cpu_.pop32();
+            uint32_t id = cpu_.pop32();
+            SpeechChannelRec* ch = findCh(id);
+            if (!ch) { retErr(-50); return true; }
+            bool isGet = (sel == 0x58);
+            if (info && info + 4u > RAM_SIZE) { retErr(-50); return true; }
+            if (selector == fourCC("stat")) { // soStatus -> SpeechStatusInfo
+                if (!isGet) { retErr(kSiUnknownInfoType); return true; }
+                if (info && info + 8u <= RAM_SIZE) {
+                    bool busy = isSpeechActive(*ch);
+                    uint32_t left = 0;
+                    if (busy && !ch->text.empty()) {
+                        double wpm = static_cast<double>(ch->rate) / 65536.0;
+                        double total = std::max(1.0, MacAudio::estimateSpeechSeconds(ch->text, wpm) * 60.0);
+                        uint32_t rem = ch->paused ? ch->pausedRemainTicks
+                                                  : (ch->busyUntilTick > ticks_ ? ch->busyUntilTick - ticks_ : 0u);
+                        left = static_cast<uint32_t>(std::ceil(static_cast<double>(ch->text.size()) *
+                                                               std::clamp(static_cast<double>(rem) / total, 0.0, 1.0)));
+                    }
+                    mem_.write8(info + 0, busy ? 1u : 0u);       // outputBusy
+                    mem_.write8(info + 1, ch->paused ? 1u : 0u); // outputPaused
+                    mem_.write32(info + 2, left);                // inputBytesLeft
+                    mem_.write16(info + 6, 0);                   // phonemeCode
+                }
+                retErr(0);
+            } else if (selector == fourCC("rate")) { // soRate
+                if (isGet) { if (info) mem_.write32(info, ch->rate); }
+                else if (info) ch->rate = std::clamp<uint32_t>(mem_.read32(info), 0x00280000u, 0x01F40000u);
+                retErr(0);
+            } else if (selector == fourCC("pbas")) { // soPitchBase
+                if (isGet) { if (info) mem_.write32(info, ch->pitch); }
+                else if (info) ch->pitch = std::clamp<uint32_t>(mem_.read32(info), 0x00140000u, 0x00640000u);
+                retErr(0);
+            } else if (selector == fourCC("refc")) { // soRefCon
+                if (isGet) { if (info) mem_.write32(info, ch->refCon); }
+                else ch->refCon = info;
+                retErr(0);
+            } else if (selector == fourCC("cvox")) { // soCurrentVoice
+                if (isGet) {
+                    if (info && info + 8u <= RAM_SIZE) {
+                        mem_.write32(info + 0, kGala);
+                        mem_.write32(info + 4, static_cast<uint32_t>(ch->voiceIdx + 1));
+                    }
+                    retErr(0);
+                } else {
+                    int vi = resolveVoice(info);
+                    if (vi < 0) { retErr(kVoiceNotFound); return true; }
+                    ch->voiceIdx = vi;
+                    retErr(0);
+                }
+            } else {
+                retErr(kSiUnknownInfoType);
+            }
+            return true;
+        }
+        default: {
+            uint32_t paramWords = (cpu_.d[0] >> 24) & 0xFFu;
+            cpu_.a[7] += paramWords * 2u;
+            retErr(0);
+            return true;
+        }
+    }
+}
+
+bool Toolbox::handleShutDown() {
+    // Mac OS 7.5.5 Shutdown Manager (_ShutDown 0xA895): selector word on top of stack
+    //   1 = ShutDwnPower, 2 = ShutDwnStart, 3 = ShutDwnInstall(proc, flags), 4 = ShutDwnRemove(proc)
+    uint16_t sel = cpu_.pop16();
+    switch (sel) {
+        case 3: { // ShutDwnInstall(shutDownProc:4, flags:2)
+            uint16_t flags = cpu_.pop16();
+            uint32_t proc = cpu_.pop32() & 0x00FFFFFFu;
+            if (proc) {
+                shutdownProcs_.erase(std::remove_if(shutdownProcs_.begin(), shutdownProcs_.end(),
+                                                    [proc](const ShutdownProcEntry& e) { return e.proc == proc; }),
+                                     shutdownProcs_.end());
+                shutdownProcs_.push_back({proc, flags});
+            }
+            return true;
+        }
+        case 4: { // ShutDwnRemove(shutDownProc:4)
+            uint32_t proc = cpu_.pop32() & 0x00FFFFFFu;
+            shutdownProcs_.erase(std::remove_if(shutdownProcs_.begin(), shutdownProcs_.end(),
+                                                [proc](const ShutdownProcEntry& e) { return e.proc == proc; }),
+                                 shutdownProcs_.end());
+            return true;
+        }
+        case 1:   // ShutDwnPower
+        case 2: { // ShutDwnStart (restart)
+            bool restart = (sel == 2);
+            const uint16_t stages[3] = {0x0008u /*sdOnDrivers*/, 0x0004u /*sdOnUnmount*/,
+                                        static_cast<uint16_t>(restart ? 0x0002u /*sdOnRestart*/ : 0x0001u /*sdOnPowerOff*/)};
+            std::vector<ShutdownProcEntry> procs = shutdownProcs_;
+            for (uint16_t stage : stages) {
+                for (const auto& p : procs) {
+                    if ((p.flags & stage) != 0 && appRunning_) {
+                        callGuestRegisterProc(p.proc, 0, stage);
+                    }
+                }
+            }
+            stopApplication();
+            shutdownRequested_ = restart ? 2 : 1;
+            if (onExitToShell) onExitToShell();
+            return true;
+        }
+        default:
+            return true;
+    }
+}
+
 bool Toolbox::handleScriptUtil() {
     // _ScriptUtil (0xA8B5): 32-bit selector popped from stack;
     // bits 16..21 = legacy paramBytes, bit 30 (0x40000000) = extra explicit ScriptCode(2) on stack!
@@ -16885,6 +17575,9 @@ void Toolbox::pumpDoubleBufferAudio() {
 
 bool Toolbox::handleSoundDispatch() {
     uint32_t d0 = cpu_.d[0];
+    if ((d0 & 0xFFFFu) == 0x000Cu) {
+        return handleSpeechManager(); // Speech Synthesis Manager (MacinTalk)
+    }
     switch (d0) {
         case 0x00040004u: { // MIDISignIn(clientID:4, refCon:4, icon:4, name:4) -> OSErr(2)
             cpu_.a[7] += 16;

@@ -174,6 +174,14 @@ public:
                            uint32_t creator = 0);
     void stopApplication();
     bool isAppRunning() const { return appRunning_; }
+    // Shutdown Manager (_ShutDown 0xA895): 0 = none, 1 = ShutDwnPower requested, 2 = ShutDwnStart (restart) requested
+    int shutdownRequested() const { return shutdownRequested_; }
+    void clearShutdownRequest() { shutdownRequested_ = 0; }
+    // Vertical Retrace Manager & Speech Manager introspection (diagnostics / tests)
+    size_t vblTaskCount() const { return vblTasks_.size(); }
+    uint64_t vblCallbackCount() const { return vblCallbackCount_; }
+    const std::string& lastSpokenText() const { return lastSpokenText_; }
+    uint64_t speechUtteranceCount() const { return speechUtteranceCount_; }
     bool isAppCrashed() const { return appCrashed_; }
     bool currentAppSupportsHiRes() const { return appHasHiResHeader_; }
     bool isResolutionFallbackActive() const { return resolutionFallbackActive_; }
@@ -396,6 +404,9 @@ private:
     uint32_t aeFinishTramp_ = 0;
     uint32_t nmFinishTramp_ = 0;
     uint32_t ldefFinishTramp_ = 0;
+    uint32_t guestProcFinishTramp_ = 0; // 0xAE73: generic register-based guest proc (VBL / Shutdown / Sleep)
+    int guestProcDepth_ = 0;
+    bool guestProcReturned_ = false;
     bool mixedModeActive_ = false;
     int cdefDepth_ = 0;
     bool cdefReturned_ = false;
@@ -1053,6 +1064,57 @@ private:
     bool cmInited_ = false;
     bool tmInited_ = false;
     bool ftInited_ = false;
+
+    // Vertical Retrace Manager (_VInstall/_VRemove/_SlotVInstall/_SlotVRemove, VBLQueue @ 0x0160)
+    struct VBLTaskEntry {
+        uint32_t taskPtr = 0;
+        int16_t slot = -1; // -1 = system VBL queue
+    };
+    std::vector<VBLTaskEntry> vblTasks_;
+    uint64_t vblCallbackCount_ = 0;
+    void pumpVBLTasks();
+    void syncVBLQueueHeader();
+    bool callGuestRegisterProc(uint32_t procAddr, uint32_t a0, uint32_t d0, int budget = 250000);
+
+    // Speech Synthesis Manager (_SoundDispatch 0xA800, D0.low = 0x000C)
+    struct SpeechChannelRec {
+        uint32_t id = 0;            // SpeechChannel pointer (0 = system channel used by SpeakString)
+        int audioIndex = 0;
+        int voiceIdx = 0;
+        uint32_t rate = 0x00B40000u;  // Fixed words-per-minute (180.0)
+        uint32_t pitch = 0x002E0000u; // Fixed MIDI pitch (46.0)
+        uint32_t busyUntilTick = 0;
+        uint32_t startTick = 0;
+        bool paused = false;
+        uint32_t pausedRemainTicks = 0;
+        std::string text;
+        uint32_t refCon = 0;
+    };
+    std::unordered_map<uint32_t, SpeechChannelRec> speechChannels_;
+    SpeechChannelRec systemSpeech_{};
+    int nextSpeechAudioIndex_ = 1;
+    std::string lastSpokenText_;
+    uint64_t speechUtteranceCount_ = 0;
+    bool handleSpeechManager();
+    void startSpeaking(SpeechChannelRec& ch, const std::string& text);
+    void stopSpeaking(SpeechChannelRec& ch);
+    bool isSpeechActive(const SpeechChannelRec& ch) const;
+
+    // Shutdown Manager (_ShutDown 0xA895) & Power Manager (_PMgrOp 0xA085, _SleepQ 0xA08A, _PowerDispatch 0xA09E)
+    struct ShutdownProcEntry {
+        uint32_t proc = 0;
+        uint16_t flags = 0;
+    };
+    std::vector<ShutdownProcEntry> shutdownProcs_;
+    int shutdownRequested_ = 0;
+    std::vector<uint32_t> sleepQueue_;
+    bool cpuIdleEnabled_ = true;
+    uint32_t lastIdleUpdateTick_ = 0;
+    bool serialPowerA_ = true;
+    bool serialPowerB_ = true;
+    uint8_t sleepTimeout_ = 15;
+    uint8_t hardDiskTimeout_ = 10;
+    bool handleShutDown();
 
     bool isAppleMenu(const HLEMenu& m) const;
     HLEMenu effectiveMenuForDisplay(const HLEMenu& m) const;

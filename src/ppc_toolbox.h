@@ -441,6 +441,8 @@ private:
     bool                    webViewportHovered_ = false;
     bool                    webUrlBarFocused_   = false;
     std::string             webLastUrl_;
+    // Host-generated pages (View Page Source / Page Info) keyed by pseudo-URL so folder tabs can restore them
+    std::unordered_map<std::string, std::string> webCustomPages_;
     size_t                  webLastHtmlHash_    = 0;
     int                     webLastScrollY_     = 0;
     std::string             scrapText_;
@@ -756,5 +758,12 @@ bool buildMandelbrotPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outR
 bool buildQuickDrawPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 bool buildBouncePPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 bool buildGraphingCalcPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
+
+// Built-in genuine PowerPC G3 IEEE-754 FPU Raytracer (PPC): reflective spheres, shadows, 1-bounce
+// reflections, checkerboard floor + sky rendered into a 32-bit xRGB8888 GWorld (kRaytracerPPCRenderW x
+// kRaytracerPPCRenderH) and blitted via CopyBits (optional ditherCopy). launchDemo("raytrace-ppc").
+constexpr int kRaytracerPPCRenderW = 320;
+constexpr int kRaytracerPPCRenderH = 200;
+bool buildRaytracerPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 
 } // namespace mac

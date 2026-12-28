@@ -1,6 +1,7 @@
 #include "mac_audio.h"
 #include <SDL.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 
@@ -946,6 +947,172 @@ void MacAudio::sdlAudioCallback(void* userdata, uint8_t* stream, int len) {
     auto* self = static_cast<MacAudio*>(userdata);
     int numSamples = len / static_cast<int>(sizeof(float));
     self->mixSamples(reinterpret_cast<float*>(stream), numSamples);
+}
+
+// =========================================================================
+// Retro MacinTalk-style Speech Synthesis (Speech Manager voices)
+// =========================================================================
+
+namespace {
+
+struct SpeechSegment {
+    int kind = 0;      // 0 = silence, 1 = vowel, 2 = fricative, 3 = plosive, 4 = voiced consonant
+    double dur = 0.0;  // seconds
+    char ch = ' ';
+};
+
+constexpr double kMaxSpeechSeconds = 30.0;
+
+std::vector<SpeechSegment> planSpeechSegments(const std::string& text, double wordsPerMinute) {
+    double wpm = std::clamp(wordsPerMinute, 40.0, 500.0);
+    double charDur = 60.0 / (wpm * 6.0); // ~6 characters per spoken word (incl. space)
+    std::vector<SpeechSegment> segs;
+    segs.reserve(text.size());
+    double total = 0.0;
+    for (unsigned char raw : text) {
+        char c = static_cast<char>(std::tolower(raw));
+        SpeechSegment s;
+        s.ch = c;
+        if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y') {
+            s.kind = 1; s.dur = charDur * 1.35;
+        } else if (c == 's' || c == 'f' || c == 'h' || c == 'z' || c == 'x' || c == 'c' || c == 'j' || c == 'v') {
+            s.kind = 2; s.dur = charDur * 0.85;
+        } else if (c == 'p' || c == 't' || c == 'k' || c == 'b' || c == 'd' || c == 'g' || c == 'q') {
+            s.kind = 3; s.dur = charDur * 0.55;
+        } else if (c >= 'a' && c <= 'z') {
+            s.kind = 4; s.dur = charDur * 0.9;
+        } else if (c >= '0' && c <= '9') {
+            s.kind = 1; s.dur = charDur * 2.0;
+        } else if (c == ',' || c == ';' || c == ':') {
+            s.kind = 0; s.dur = 0.22;
+        } else if (c == '.' || c == '!' || c == '?') {
+            s.kind = 0; s.dur = 0.38;
+        } else {
+            s.kind = 0; s.dur = charDur * 0.6;
+        }
+        if (total + s.dur > kMaxSpeechSeconds) break;
+        total += s.dur;
+        segs.push_back(s);
+    }
+    return segs;
+}
+
+void vowelFormants(char c, double& f1, double& f2) {
+    switch (c) {
+        case 'a': f1 = 730.0; f2 = 1090.0; break;
+        case 'e': f1 = 530.0; f2 = 1840.0; break;
+        case 'i': f1 = 270.0; f2 = 2290.0; break;
+        case 'o': f1 = 570.0; f2 = 840.0;  break;
+        case 'u': f1 = 300.0; f2 = 870.0;  break;
+        case 'y': f1 = 300.0; f2 = 2000.0; break;
+        default:  f1 = 500.0; f2 = 1500.0; break;
+    }
+}
+
+double formantGain(double f, double f1, double f2) {
+    double a = (f - f1) / 110.0;
+    double b = (f - f2) / 160.0;
+    return 1.0 / (1.0 + a * a) + 0.7 / (1.0 + b * b) + 0.04;
+}
+
+} // namespace
+
+double MacAudio::estimateSpeechSeconds(const std::string& text, double wordsPerMinute) {
+    double total = 0.0;
+    for (const auto& s : planSpeechSegments(text, wordsPerMinute)) total += s.dur;
+    return total;
+}
+
+std::vector<float> MacAudio::synthesizeSpeech(const std::string& text, int voice,
+                                              double wordsPerMinute, double pitchMidi) {
+    std::vector<float> out;
+    std::vector<SpeechSegment> segs = planSpeechSegments(text, wordsPerMinute);
+    if (segs.empty()) return out;
+
+    const double sr = SPEECH_SAMPLE_RATE;
+    size_t totalSamples = 0;
+    for (const auto& s : segs) totalSamples += static_cast<size_t>(s.dur * sr);
+    if (totalSamples == 0) return out;
+    out.reserve(totalSamples);
+
+    voice = std::clamp(voice, 0, 3);
+    double f0Base = 440.0 * std::pow(2.0, (std::clamp(pitchMidi, 20.0, 100.0) - 69.0) / 12.0);
+    f0Base = std::clamp(f0Base, 50.0, 600.0);
+    bool question = text.find('?') != std::string::npos;
+
+    const int chorusCount = (voice == 3) ? 3 : 1;
+    const double detune[3] = {1.0, 1.059, 0.944};
+    double phase[3] = {0.0, 0.0, 0.0};
+    uint32_t lcg = 0x2545F491u;
+    float prevNoise = 0.0f;
+    size_t pos = 0;
+
+    for (const auto& seg : segs) {
+        size_t len = static_cast<size_t>(seg.dur * sr);
+        if (len == 0) continue;
+        double f1 = 500.0, f2 = 1500.0;
+        if (seg.kind == 1) vowelFormants(seg.ch, f1, f2);
+        else if (seg.kind == 4) { f1 = 300.0; f2 = 1200.0; }
+        double rampLen = std::max(1.0, 0.004 * sr);
+
+        for (size_t s = 0; s < len; ++s) {
+            double t = static_cast<double>(pos + s) / sr;
+            double progress = static_cast<double>(pos + s) / static_cast<double>(totalSamples);
+            double env = std::min({1.0, static_cast<double>(s) / rampLen,
+                                   static_cast<double>(len - s) / rampLen});
+            double f0 = f0Base;
+            if (voice != 2) f0 *= 1.0 + 0.08 * (0.5 - progress);         // natural declination
+            if (question && progress > 0.75) f0 *= 1.0 + (progress - 0.75) * 1.6; // rising question
+            if (voice == 1) f0 *= 1.0 + 0.012 * std::sin(2.0 * 3.14159265358979 * 5.5 * t); // vibrato
+
+            double sample = 0.0;
+            if (seg.kind == 1 || seg.kind == 4) {
+                for (int v = 0; v < chorusCount; ++v) {
+                    double fv = f0 * detune[v];
+                    phase[v] += fv / sr;
+                    phase[v] -= std::floor(phase[v]);
+                    int harmonics = std::clamp(static_cast<int>(3800.0 / fv), 1, (voice == 0) ? 16 : 12);
+                    double acc = 0.0, norm = 0.0;
+                    for (int k = 1; k <= harmonics; ++k) {
+                        double g = formantGain(k * fv, f1, f2);
+                        acc += g * std::sin(2.0 * 3.14159265358979 * k * phase[v]);
+                        norm += g;
+                    }
+                    sample += (norm > 0.0) ? (acc / norm) * 2.2 : 0.0;
+                }
+                sample /= chorusCount;
+                if (seg.kind == 4) sample *= 0.6;
+            } else if (seg.kind == 2) {
+                lcg = lcg * 1664525u + 1013904223u;
+                float noise = static_cast<float>(static_cast<int32_t>(lcg >> 1) - 0x40000000) / 1073741824.0f;
+                sample = 0.45 * static_cast<double>(noise - prevNoise); // high-passed hiss
+                prevNoise = noise;
+            } else if (seg.kind == 3) {
+                size_t burstLen = std::max<size_t>(1, len * 3 / 10);
+                if (s < burstLen) {
+                    lcg = lcg * 1664525u + 1013904223u;
+                    float noise = static_cast<float>(static_cast<int32_t>(lcg >> 1) - 0x40000000) / 1073741824.0f;
+                    sample = 0.6 * static_cast<double>(noise) * (1.0 - static_cast<double>(s) / static_cast<double>(burstLen));
+                }
+            }
+            if (voice == 2) { // Zarvox: robotic 30 Hz ring/gate modulation
+                sample *= (std::sin(2.0 * 3.14159265358979 * 30.0 * t) >= 0.0) ? 1.0 : 0.35;
+            }
+            out.push_back(static_cast<float>(std::clamp(sample * env * 0.3, -1.0, 1.0)));
+        }
+        pos += len;
+    }
+    return out;
+}
+
+double MacAudio::playSpeech(const std::string& text, int voice, double wordsPerMinute, double pitchMidi,
+                            int channelId) {
+    std::vector<float> samples = synthesizeSpeech(text, voice, wordsPerMinute, pitchMidi);
+    double secs = static_cast<double>(samples.size()) / SPEECH_SAMPLE_RATE;
+    if (!samples.empty()) {
+        enqueuePcm(std::move(samples), SPEECH_SAMPLE_RATE, channelId);
+    }
+    return secs;
 }
 
 } // namespace mac

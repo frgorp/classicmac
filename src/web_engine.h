@@ -179,6 +179,7 @@ private:
     std::string hoveredUrl_;
     bool overSelectableText_ = false;
     std::string currentHtml_;
+    std::string originalSourceHtml_;
     bool readerMode_ = false;
     std::string preReaderHtml_;
     std::string preReaderTitle_;

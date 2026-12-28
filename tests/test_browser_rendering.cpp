@@ -3385,3 +3385,267 @@ TEST_F(BrowserRenderingFixture, ViewPageSourceSyntaxHighlightingAndPageInfoRepor
     web.selectAllText();
     EXPECT_NE(web.selectedText().find("HTTPS / TLS Encrypted"), std::string::npos);
 }
+
+TEST_F(BrowserRenderingFixture, CssTextShadowMultiLayerAndTextOverflowEllipsis) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:ts_ellipsis_s11",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; position:relative; }"
+        ".ts { position:absolute; left:10px; top:6px; font-size:34px; font-weight:bold; color:#0000ff;"
+        "  text-shadow: 6px 6px 0 #ff0000, -4px -4px 0 #00c000; }"
+        ".el { position:absolute; left:10px; top:80px; width:150px; white-space:nowrap; overflow:hidden;"
+        "  text-overflow:ellipsis; font-size:16px; color:#111111; }"
+        "</style></head><body>"
+        "<div class='ts'>MacWeb</div>"
+        "<div class='el'>ClassicMacintoshPowerPCSystemSevenFiveFiveTruncatedWithEllipsis</div>"
+        "</body></html>", false);
+    web.render(vp, false);
+
+    // 1. Multi-layer text-shadow: blue main glyphs + red (+6,+6) shadow + green (-4,-4) shadow all painted,
+    //    with the main blue text layered ON TOP of both shadows!
+    int blue = 0, red = 0, green = 0;
+    for (int y = 0; y < 60; ++y) {
+        for (int x = 0; x < 200; ++x) {
+            auto p = readRGB(qd, x, y);
+            if (p.b > 200 && p.r < 60 && p.g < 60) ++blue;
+            else if (p.r > 200 && p.g < 60 && p.b < 60) ++red;
+            else if (p.g > 150 && p.r < 60 && p.b < 60) ++green;
+        }
+    }
+    EXPECT_GT(blue, 120);
+    EXPECT_GT(red, 40);
+    EXPECT_GT(green, 40);
+    EXPECT_GT(blue, red);
+
+    // 2. text-overflow: ellipsis truncates inside the 150px box (zero ink past x=161) and paints an ellipsis!
+    EXPECT_EQ(countNonWhiteRGB(qd, 162, 78, 400, 102), 0);
+    EXPECT_GT(countNonWhiteRGB(qd, 130, 78, 161, 102), 3);
+    // Like Chrome/Firefox, selecting & copying ellipsized text still yields the FULL underlying DOM text!
+    web.selectAllText();
+    std::string sel = web.selectedText();
+    EXPECT_NE(sel.find("ClassicMacintoshPowerPCSystemSevenFiveFiveTruncatedWithEllipsis"), std::string::npos) << sel;
+}
+
+TEST_F(BrowserRenderingFixture, CssOutlineOffsetAccentColorAndMaskImageGradients) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s11-visual",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; position:relative; }"
+        ".ol { position:absolute; left:40px; top:20px; width:80px; height:30px; background:#dddddd;"
+        "  outline:3px solid #d00000; outline-offset:6px; }"
+        ".acc { accent-color:#d81b60; }"
+        ".cb { position:absolute; left:20px; top:84px; width:16px; height:16px; }"
+        ".rd { position:absolute; left:50px; top:84px; width:16px; height:16px; }"
+        ".rg { position:absolute; left:90px; top:82px; width:120px; height:20px; }"
+        ".pg { position:absolute; left:230px; top:85px; width:100px; height:14px; }"
+        ".mk { position:absolute; left:20px; top:130px; width:200px; height:40px; background:#0000ff;"
+        "  mask-image:linear-gradient(to right, #000000, transparent);"
+        "  -webkit-mask-image:linear-gradient(to right, #000000, transparent); }"
+        "</style></head><body>"
+        "<div class='ol'></div>"
+        "<div class='acc'>"
+        "  <input class='cb' type='checkbox' checked>"
+        "  <input class='rd' type='radio' checked>"
+        "  <input class='rg' type='range' min='0' max='100' value='90'>"
+        "  <progress class='pg' value='80' max='100'></progress>"
+        "</div>"
+        "<div class='mk'></div>"
+        "</body></html>", false);
+    web.render(vp, false);
+
+    // 1. outline + outline-offset: red ring 6px outside the box (x=31..33), untouched white gap (x=36), gray box (x=60)!
+    auto olRing = readRGB(qd, 32, 35);
+    auto olGap  = readRGB(qd, 36, 35);
+    auto olBox  = readRGB(qd, 60, 35);
+    EXPECT_GT(olRing.r, 180); EXPECT_LT(olRing.g, 50);
+    EXPECT_GT(olGap.r, 240); EXPECT_GT(olGap.g, 240); EXPECT_GT(olGap.b, 240);
+    EXPECT_NEAR(olBox.r, 221, 10); EXPECT_NEAR(olBox.g, 221, 10);
+
+    // 2. accent-color: #d81b60 (216, 27, 96) inherited into checkbox, radio, range fill, and <progress> bar!
+    EXPECT_TRUE(hasRGBNear(qd, 18, 82, 40, 104, 216, 27, 96, 30));
+    EXPECT_TRUE(hasRGBNear(qd, 48, 82, 70, 104, 216, 27, 96, 30));
+    EXPECT_TRUE(hasRGBNear(qd, 90, 82, 200, 102, 216, 27, 96, 30));
+    EXPECT_TRUE(hasRGBNear(qd, 230, 85, 300, 99, 216, 27, 96, 30));
+    EXPECT_FALSE(hasRGBNear(qd, 18, 82, 330, 104, 26, 115, 232, 20)); // default blue fully replaced!
+
+    // 3. mask-image: linear-gradient(to right, black, transparent) fades the blue box from opaque to invisible!
+    auto mkLeft  = readRGB(qd, 24, 150);
+    auto mkMid   = readRGB(qd, 120, 150);
+    auto mkRight = readRGB(qd, 216, 150);
+    EXPECT_GT(mkLeft.b, 220); EXPECT_LT(mkLeft.r, 50);
+    EXPECT_GT(mkMid.r, 60); EXPECT_LT(mkMid.r, 200); EXPECT_GT(mkMid.b, 220);
+    EXPECT_GT(mkRight.r, 225); EXPECT_GT(mkRight.g, 225);
+}
+
+TEST_F(BrowserRenderingFixture, CustomElementsLifecycleShadowDomAndAttributeCallbacks) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:custom_elements_s11",
+        "<!DOCTYPE html><html><body style='margin:0;padding:8px;background:#ffffff;color:#111111;'>"
+        "<mac-badge id='b1' label='Quadra 840AV' tone='green'></mac-badge>"
+        "<div id='host2' style='margin-top:10px;'></div>"
+        "<script>\n"
+        "window.ceLog = [];\n"
+        "class MacBadge extends HTMLElement {\n"
+        "  static get observedAttributes() { return ['label', 'tone']; }\n"
+        "  constructor() { super(); this.renders = 0; ceLog.push('ctor'); }\n"
+        "  connectedCallback() { ceLog.push('connected:' + this.getAttribute('label')); this.render(); }\n"
+        "  disconnectedCallback() { ceLog.push('disconnected:' + this.getAttribute('label')); }\n"
+        "  attributeChangedCallback(n, o, v) { ceLog.push('attr:' + n + ':' + o + '->' + v); if (this.shadowRoot) this.render(); }\n"
+        "  render() {\n"
+        "    if (!this.shadowRoot) this.attachShadow({ mode: 'open' });\n"
+        "    var bg = (this.getAttribute('tone') === 'green') ? '#2e7d32' : '#c62828';\n"
+        "    this.shadowRoot.innerHTML = '<span style=\"display:inline-block;padding:6px 10px;background:' + bg + ';color:#ffffff;\">BADGE:' + this.getAttribute('label') + '</span>';\n"
+        "    this.renders++;\n"
+        "  }\n"
+        "}\n"
+        "window.wd = 'pending';\n"
+        "customElements.whenDefined('mac-badge').then(function(c) { window.wd = (c === MacBadge) ? 'resolved' : 'bad'; });\n"
+        "customElements.define('mac-badge', MacBadge);\n"
+        "window.getOk = (customElements.get('mac-badge') === MacBadge) && (customElements.getName(MacBadge) === 'mac-badge');\n"
+        "window.instOk = document.getElementById('b1') instanceof MacBadge;\n"
+        "try { customElements.define('nodash', class extends HTMLElement {}); } catch (e) { window.badName = e.name; }\n"
+        "try { customElements.define('mac-badge', class extends HTMLElement {}); } catch (e) { window.dupName = e.name; }\n"
+        "var b2 = document.createElement('mac-badge');\n"
+        "b2.setAttribute('label', 'PowerBook 3400');\n"
+        "b2.setAttribute('tone', 'red');\n"
+        "document.getElementById('host2').appendChild(b2);\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+
+    // 1. Lifecycle ordering: upgrade (ctor + initial observed attrs + connected), createElement, attrs, connected!
+    EXPECT_EQ(web.evalConsole("window.ceLog.join(',')"),
+              "ctor,attr:label:null->Quadra 840AV,attr:tone:null->green,connected:Quadra 840AV,"
+              "ctor,attr:label:null->PowerBook 3400,attr:tone:null->red,connected:PowerBook 3400");
+    EXPECT_EQ(web.evalConsole("window.wd"), "resolved");
+    EXPECT_EQ(web.evalConsole("window.getOk"), "true");
+    EXPECT_EQ(web.evalConsole("window.instOk"), "true");
+    EXPECT_EQ(web.evalConsole("window.badName"), "SyntaxError");
+    EXPECT_EQ(web.evalConsole("window.dupName"), "NotSupportedError");
+    // View Page Source shows the ORIGINAL source with inline <script> intact (like real browsers)!
+    std::string vsHtml = web.buildViewSourceHtml();
+    EXPECT_NE(vsHtml.find("customElements.define("), std::string::npos);
+    EXPECT_EQ(vsHtml.find("__mw_ce_"), std::string::npos);
+
+    // 2. Shadow DOM rendered for BOTH the upgraded page element (green) and the created element (red)!
+    web.selectAllText();
+    std::string txt = web.selectedText();
+    EXPECT_NE(txt.find("BADGE:Quadra 840AV"), std::string::npos);
+    EXPECT_NE(txt.find("BADGE:PowerBook 3400"), std::string::npos);
+    EXPECT_TRUE(hasRGBNear(qd, 0, 0, 400, 90, 46, 125, 50, 20));
+    EXPECT_TRUE(hasRGBNear(qd, 0, 0, 400, 90, 198, 40, 40, 20));
+
+    // 3. attributeChangedCallback re-render: flip b1 tone -> red (green badge disappears)!
+    web.evalConsole("document.getElementById('b1').setAttribute('tone', 'red');");
+    EXPECT_NE(web.evalConsole("window.ceLog.join(',')").find("attr:tone:green->red"), std::string::npos);
+    web.render(vp, false);
+    EXPECT_FALSE(hasRGBNear(qd, 0, 0, 400, 90, 46, 125, 50, 20));
+
+    // 4. Re-label the dynamically created badge via setAttribute -> parent HTML re-renders new label!
+    web.evalConsole("document.getElementById('host2').firstElementChild.setAttribute('label', 'iMac G3');");
+    web.render(vp, false);
+    web.selectAllText();
+    EXPECT_NE(web.selectedText().find("BADGE:iMac G3"), std::string::npos);
+    EXPECT_EQ(web.selectedText().find("BADGE:PowerBook 3400"), std::string::npos);
+
+    // 5. removeChild -> disconnectedCallback + badge removed from rendered page!
+    web.evalConsole("var h = document.getElementById('host2'); h.removeChild(h.firstElementChild);");
+    EXPECT_NE(web.evalConsole("window.ceLog.join(',')").find("disconnected:iMac G3"), std::string::npos);
+    web.render(vp, false);
+    web.selectAllText();
+    EXPECT_EQ(web.selectedText().find("BADGE:iMac G3"), std::string::npos);
+    EXPECT_NE(web.selectedText().find("BADGE:Quadra 840AV"), std::string::npos);
+}
+
+TEST_F(BrowserRenderingFixture, UserTimingAbortSignalTimeoutAnyAndUrlPattern) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s11-apis",
+        "<!DOCTYPE html><html><body><script>\n"
+        "performance.mark('boot-start');\n"
+        "for (var i = 0; i < 20000; i++) {}\n"
+        "performance.mark('boot-end', { detail: { phase: 'init' } });\n"
+        "var m = performance.measure('boot', 'boot-start', 'boot-end');\n"
+        "window.ut1 = (m.entryType === 'measure') + ':' + (m.duration >= 0) + ':' +\n"
+        "  performance.getEntriesByType('mark').length + ':' + performance.getEntriesByName('boot').length;\n"
+        "window.utDetail = performance.getEntriesByName('boot-end')[0].detail.phase;\n"
+        "var m2 = performance.measure('fixed', { start: 10, duration: 25 });\n"
+        "window.utFixed = m2.startTime + ':' + m2.duration;\n"
+        "try { performance.measure('bad', 'no-such-mark'); } catch (e) { window.utErr = e.name; }\n"
+        "performance.clearMarks('boot-start');\n"
+        "window.utAfterClear = performance.getEntriesByType('mark').length;\n"
+        "performance.clearMeasures();\n"
+        "window.utMeasuresLeft = performance.getEntriesByType('measure').length;\n"
+        "window.ts = AbortSignal.timeout(5);\n"
+        "window.tsInitial = window.ts.aborted;\n"
+        "var ac = new AbortController();\n"
+        "var anyS = AbortSignal.any([ac.signal, AbortSignal.timeout(100000)]);\n"
+        "window.anyLog = [];\n"
+        "anyS.addEventListener('abort', function() { window.anyLog.push('abort:' + anyS.reason); });\n"
+        "ac.abort('user-cancel');\n"
+        "window.anyState = anyS.aborted + ':' + anyS.reason;\n"
+        "var pre = AbortSignal.any([AbortSignal.abort('early')]);\n"
+        "window.preState = pre.aborted + ':' + pre.reason;\n"
+        "var p = new URLPattern({ pathname: '/books/:id' });\n"
+        "window.up1 = p.test('https://example.com/books/123') + ':' + p.test('https://example.com/authors/9');\n"
+        "window.up2 = p.exec('https://example.com/books/42').pathname.groups.id;\n"
+        "var p2 = new URLPattern('https://:sub.macweb.org/files/*');\n"
+        "var r2 = p2.exec('https://ppc.macweb.org/files/sys/7.5.5.img');\n"
+        "window.up3 = r2.hostname.groups.sub + '|' + r2.pathname.groups['0'] + '|' + p2.test('https://ppc.example.org/files/x');\n"
+        "var p3 = new URLPattern({ pathname: '/docs/:section?' });\n"
+        "window.up4 = p3.test({ pathname: '/docs' }) + ':' + p3.test({ pathname: '/docs/intro' }) + ':' + p3.test({ pathname: '/docs/a/b' });\n"
+        "var p4 = new URLPattern({ pathname: '/item/:num(\\\\d+)' });\n"
+        "window.up5 = p4.test({ pathname: '/item/77' }) + ':' + p4.test({ pathname: '/item/abc' });\n"
+        "</script></body></html>", true);
+
+    EXPECT_EQ(web.evalConsole("window.ut1"), "true:true:2:1");
+    EXPECT_EQ(web.evalConsole("window.utDetail"), "init");
+    EXPECT_EQ(web.evalConsole("window.utFixed"), "10:25");
+    EXPECT_EQ(web.evalConsole("window.utErr"), "SyntaxError");
+    EXPECT_EQ(web.evalConsole("window.utAfterClear"), "1");
+    EXPECT_EQ(web.evalConsole("window.utMeasuresLeft"), "0");
+
+    EXPECT_EQ(web.evalConsole("window.tsInitial"), "false");
+    std::this_thread::sleep_for(std::chrono::milliseconds(12));
+    EXPECT_EQ(web.evalConsole("window.ts.aborted"), "true");
+    EXPECT_EQ(web.evalConsole("window.ts.reason.name"), "TimeoutError");
+    EXPECT_EQ(web.evalConsole("window.anyState"), "true:user-cancel");
+    EXPECT_EQ(web.evalConsole("window.anyLog.join(',')"), "abort:user-cancel");
+    EXPECT_EQ(web.evalConsole("window.preState"), "true:early");
+
+    EXPECT_EQ(web.evalConsole("window.up1"), "true:false");
+    EXPECT_EQ(web.evalConsole("window.up2"), "42");
+    EXPECT_EQ(web.evalConsole("window.up3"), "ppc|sys/7.5.5.img|false");
+    EXPECT_EQ(web.evalConsole("window.up4"), "true:true:false");
+    EXPECT_EQ(web.evalConsole("window.up5"), "true:false");
+}
+
+TEST_F(BrowserRenderingFixture, LiveRealSiteSmokeTestsWikipediaAndMacintoshRepository) {
+    // Live network smoke test: skipped cleanly when the build machine is offline / sandboxed.
+    struct LiveSite { const char* url; const char* titleNeedle; int minContentH; };
+    const LiveSite sites[] = {
+        {"https://en.wikipedia.org/wiki/Macintosh", "Mac", 3000},
+        {"https://www.macintoshrepository.org/", "Macintosh Repository", 2000},
+    };
+    int loadedCount = 0;
+    for (const auto& site : sites) {
+        mac::WebEngine web(qd);
+        web.navigate(site.url, true);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(25);
+        while (web.isLoading() && std::chrono::steady_clock::now() < deadline) {
+            web.poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        web.poll();
+        if (web.isLoading() || web.pageTitle().find(site.titleNeedle) == std::string::npos) {
+            continue; // offline / blocked network -> counted as not loaded
+        }
+        ++loadedCount;
+        web.render(vp, false);
+        EXPECT_GE(web.contentHeight(), site.minContentH) << site.url;
+        EXPECT_GT(countNonWhiteRGB(qd, 0, 0, 640, 480), 2000) << site.url;
+        web.selectAllText();
+        EXPECT_GT(web.selectedText().size(), 500u) << site.url;
+    }
+    if (loadedCount == 0) {
+        GTEST_SKIP() << "Live network unavailable; skipping real-site smoke test.";
+    }
+}

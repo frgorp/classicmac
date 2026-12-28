@@ -996,7 +996,7 @@ MacDesktop::MacDesktop(Memory& mem, M68kCPU& cpu, QuickDraw& qd, Toolbox& tb)
         mountedVolumes_.push_back(std::move(vol));
         desktopIcons_.push_back({mountedVolumes_.back().name, qd_.screenWidth() - 56, 98 + idx * 62, 2, idx, -1, false});
         if (isArch) {
-            showToast("Downloaded " + mountedVolumes_.back().name + " — right-click to Extract!");
+            showToast("Downloaded " + mountedVolumes_.back().name + " - right-click to Extract!");
         } else {
             showToast("Downloaded & mounted: " + mountedVolumes_.back().name);
         }
@@ -1046,7 +1046,7 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     menuBarShowDate_ = false;
     webTabs_.clear();
     webTabs_.reserve(8);
-    webTabs_.push_back(WebBrowserTab{"about:home", "Home", 0});
+    webTabs_.push_back(WebBrowserTab{"about:home", "Home", 0, {}});
     activeWebTab_ = 0;
     if (webBookmarks_.empty()) seedDefaultBookmarks();
     webBookmarksOpen_ = false;
@@ -1061,6 +1061,21 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     dfaLog_.clear();
     dfaStatus_ = "Ready";
     dfaLogScroll_ = 0;
+    webHistory_.clear();
+    webHistoryOpen_ = false;
+    webHistoryHover_ = -1;
+    lastPPCRequest_.clear();
+    mapHomeIdx_ = 0;
+    mapUseKm_ = false;
+    mapQuery_.clear();
+    mapSelectCity(0);
+    guideTab_ = 0;
+    guideTopic_ = 0;
+    guideArticle_ = -1;
+    guideQuery_.clear();
+    guideSearched_ = false;
+    guideCoachTimer_ = 0;
+    guideCoachRect_ = {0, 0, 0, 0};
     tb_.setImmersiveMode(immersiveMode_);
     ppcTb_.setImmersiveMode(immersiveMode_);
     dragPatternEditor_ = false;
@@ -1163,6 +1178,7 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     hdItems_.push_back(mkHD("System Folder",    5, "sysfolder",      fourCC("fldr"), fourCC("MACS"), 393216, true));
     hdItems_.push_back(mkHD("Graphing Calculator (PPC)", 3, "ppc:graphcalc", fourCC("APPL"), fourCC("GRPH"), 245760, false));
     hdItems_.push_back(mkHD("Launcher",         4, "launcher",       fourCC("APPL"), fourCC("LNCH"),  65536, false));
+    hdItems_.push_back(mkHD("Raytracer (PPC)",  3, "ppc:raytrace",   fourCC("APPL"), fourCC("RAYT"), 196608, false));
 
     webUrlInput_ = "about:home";
     webUrlCursor_ = webUrlInput_.size();
@@ -1306,11 +1322,15 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
         case DeskWinKind::JigsawPuzzle:
             return hi ? MacRect{80, 440, 376, 808} : MacRect{34, 72, 316, 440};
         case DeskWinKind::Launcher:
-            return hi ? MacRect{160, 480, 390, 852} : MacRect{64, 70, 294, 442};
+            return hi ? MacRect{150, 480, 462, 852} : MacRect{36, 70, 338, 442};
         case DeskWinKind::SimpleSound:
             return hi ? MacRect{86, 140, 370, 524} : MacRect{32, 64, 316, 448};
         case DeskWinKind::DiskFirstAid:
             return hi ? MacRect{86, 540, 394, 960} : MacRect{26, 46, 334, 466};
+        case DeskWinKind::MapDA:
+            return hi ? MacRect{72, 96, 406, 520} : MacRect{26, 44, 338, 468};
+        case DeskWinKind::MacGuide:
+            return hi ? MacRect{64, 600, 400, 980} : MacRect{28, 100, 336, 480};
         case DeskWinKind::TextClipping:
             return hi ? MacRect{112, 260, 312, 560} : MacRect{70, 92, 254, 392};
         case DeskWinKind::AudioCDPlayer:
@@ -1729,7 +1749,8 @@ bool MacDesktop::launchBuiltin68kApp(const std::string& id) {
     if (id == "browser-ppc" || id == "macweb-ppc" || id == "ppc-browser" ||
         id == "mandelbrot-ppc" || id == "mandelbrot" ||
         id == "quickdraw-ppc" || id == "qd-ppc" || id == "bounce-ppc" ||
-        id == "graphcalc-ppc" || id == "graphcalc") {
+        id == "graphcalc-ppc" || id == "graphcalc" ||
+        id == "raytrace-ppc" || id == "raytrace" || id == "raytracer-ppc" || id == "raytracer") {
         return launchBuiltinPPCApp(id);
     }
     bootPhase_ = 2;
@@ -1766,6 +1787,26 @@ bool MacDesktop::launchBuiltin68kApp(const std::string& id) {
 }
 
 bool MacDesktop::launchBuiltinPPCApp(const std::string& id) {
+    lastPPCRequest_ = id;
+    if (id == "raytrace-ppc" || id == "raytrace" || id == "raytracer-ppc" || id == "raytracer") {
+        lastPPCRequest_ = "raytrace-ppc";
+        bootPhase_ = 2;
+        if (tb_.isAppRunning()) tb_.stopApplication();
+        ppcTb_.setAudio(tb_.audio());
+        ppcTb_.setWebEngine(&tb_.webEngine());
+        if (!vfsPersistDir_.empty()) {
+            ppcTb_.vfs().setHostPersistDir(vfsPersistDir_);
+        }
+        std::string err;
+        bool ok = ppcTb_.launchDemo("raytrace-ppc", err);
+        if (ok) {
+            recordRecentApp({"Raytracer (PPC)", "builtin_ppc", "raytrace-ppc", -1, -1, -1});
+            showToast("Launched PowerPC native 32-bit Raytracer (PPC).");
+        } else {
+            showToast(err.empty() ? "Failed to launch Raytracer (PPC)." : ("Raytracer (PPC): " + err));
+        }
+        return ok;
+    }
     std::string appName;
     std::string canonicalId;
     std::vector<uint8_t> dataFork;
@@ -2118,6 +2159,7 @@ void MacDesktop::tick() {
             }
         }
         if (polled || stateChanged) {
+            noteWebHistoryVisit();
             if (!webUrlFocused_) {
                 webUrlInput_ = web.currentUrl();
                 webUrlCursor_ = webUrlInput_.size();
@@ -2165,6 +2207,18 @@ void MacDesktop::tick() {
         if (soundKeyFlashTimer_ == 0) {
             soundLastKeyIdx_ = -1;
             dirty_ = true;
+        }
+    }
+    if (guideCoachTimer_ > 0) {
+        guideCoachTimer_--;
+        if ((guideCoachTimer_ % 10) == 0) dirty_ = true; // Pulse Apple Guide coach mark
+    }
+    if ((frameCount_ % 15) == 0) {
+        for (const auto& mw : windows_) {
+            if (mw.kind == DeskWinKind::MapDA && mw.visible && !mw.shaded) {
+                dirty_ = true; // Blink Map DA city crosshair
+                break;
+            }
         }
     }
 
@@ -2248,6 +2302,12 @@ void MacDesktop::render() {
     }
     if (webBookmarksOpen_) {
         renderWebBookmarksDropdown();
+    }
+    if (webHistoryOpen_) {
+        renderWebHistoryDropdown();
+    }
+    if (guideCoachTimer_ > 0) {
+        renderGuideCoachMark();
     }
 
     // 5. Top Menu Bar, open dropdown, cascading submenu, and right-click context menu
@@ -2580,13 +2640,13 @@ std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
     }
 
     return {
-        {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File...", "Key Caps", "Alarm Clock", "Scrapbook", "-", "Recent Applications", "Recent Documents", "Chooser", "Extensions Manager", "-", immersiveMode_ ? "Exit Immersive Mode" : "Enter Immersive Mode", "-", "AppleCD Audio Player", "Graphing Calculator", "Jigsaw Puzzle", "Launcher", "SimpleSound", "Disk First Aid"}, false},
+        {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File...", "Key Caps", "Alarm Clock", "Scrapbook", "-", "Recent Applications", "Recent Documents", "Chooser", "Extensions Manager", "-", immersiveMode_ ? "Exit Immersive Mode" : "Enter Immersive Mode", "-", "AppleCD Audio Player", "Graphing Calculator", "Jigsaw Puzzle", "Launcher", "SimpleSound", "Disk First Aid", "Map"}, false},
         {"File",    36, 36, {"New SimpleText Doc", "New Folder", "New Sticky Note", "Open Selected", "Close Window", "-", "Get Info", "Duplicate", "Make Alias", "Find...", "-", "Launch Bounce (68k)", "Launch QuickDraw (68k)", "Launch MacWeb (PPC)", "Launch Mandelbrot (PPC)"}, false},
         {"Edit",    74, 36, {"Undo", "-", "Cut", "Copy", "Paste", "Clear", "-", "Select All", "-", "Create Text Clipping"}, false},
         {"View",    112, 42, {"by Icon", "by Name", "by Size", "by Kind", "by Label", "-", "Clean Up by Name", "Clean Up Selection"}, false},
         {"Label",   156, 46, {"None", "Essential", "Hot", "In Progress", "Cool", "Personal", "Project 1", "Project 2"}, false},
         {"Special", 204, 56, {"Clean Up Window", "Clean Up Desktop", "Empty Trash...", "-", "Restart...", "Shut Down...", "-", "Eject", "Erase Disk..."}, false},
-        {"?",       sw - 44, 18, {"About Balloon Help...", "-", balloonHelpEnabled_ ? "Hide Balloons" : "Show Balloons", "Finder Shortcuts"}, true},
+        {"?",       sw - 44, 18, {"About Balloon Help...", "-", balloonHelpEnabled_ ? "Hide Balloons" : "Show Balloons", "Finder Shortcuts", "-", "Macintosh Guide"}, true},
         {"App",     sw - 25, 23, std::move(appItems), true}
     };
 }
@@ -3087,6 +3147,12 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
             break;
         case DeskWinKind::DiskFirstAid:
             renderDiskFirstAid(w);
+            break;
+        case DeskWinKind::MapDA:
+            renderMapDA(w);
+            break;
+        case DeskWinKind::MacGuide:
+            renderMacGuide(w);
             break;
     }
 
@@ -3822,6 +3888,7 @@ void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
     if (vw >= 360) drawBtn(250, 298, "Reader", web.isReaderMode());
     if (vw >= 406) drawBtn(301, 345, "Bkmk", webBookmarksOpen_);
     if (vw >= 436) drawBtn(348, 376, "+Bm", false);
+    if (vw >= 470) drawBtn(379, 411, "Hist", webHistoryOpen_);
     drawBtn(vw - 54, vw - 30, "Up");
     drawBtn(vw - 28, vw - 4,  "Dn");
 
@@ -6059,6 +6126,10 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
             openOrFocusWindow(DeskWinKind::DiskFirstAid, "Disk First Aid", defaultRectForKind(DeskWinKind::DiskFirstAid));
             recordRecentApp({"Disk First Aid", "desk_win", "diskfirstaid", -1, -1, static_cast<int>(DeskWinKind::DiskFirstAid)});
         }
+        else if (itemIdx == 28) {
+            openOrFocusWindow(DeskWinKind::MapDA, "Map", defaultRectForKind(DeskWinKind::MapDA));
+            recordRecentApp({"Map", "desk_win", "map", -1, -1, static_cast<int>(DeskWinKind::MapDA)});
+        }
     } else if (menuIdx == 1) { // File Menu
         if (itemIdx == 0) {
             textDocTitle_ = "Untitled";
@@ -6210,6 +6281,8 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
             showToast(balloonHelpEnabled_ ? "Balloon Help enabled." : "Balloon Help disabled.");
         } else if (itemIdx == 3) {
             showToast("Shortcuts: Cmd+I Info, Cmd+F Find, Cmd+N Folder, Cmd+O Open, Cmd+A All, Cmd+W Close");
+        } else if (itemIdx == 5) {
+            openMacintoshGuide();
         }
     } else if (menuIdx == 7) { // Application Menu
         if (itemIdx == 0) {
@@ -6897,6 +6970,16 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
         return;
     }
 
+    // 0.55 If MacWeb History dropdown is open, handle click or dismiss it
+    if (webHistoryOpen_) {
+        if (!handleWebHistoryClick(x, y)) {
+            webHistoryOpen_ = false;
+            webHistoryHover_ = -1;
+        }
+        render();
+        return;
+    }
+
     // 0.6 If MacWeb Bookmarks dropdown is open, handle click or dismiss it
     if (webBookmarksOpen_) {
         if (handleWebBookmarksClick(x, y)) {
@@ -7190,6 +7273,12 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             case DeskWinKind::DiskFirstAid:
                 handleDiskFirstAidClick(*fw, lx, ly);
                 break;
+            case DeskWinKind::MapDA:
+                handleMapClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::MacGuide:
+                handleMacGuideClick(*fw, lx, ly);
+                break;
         }
         render();
         return;
@@ -7286,6 +7375,15 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
 
     if (contextMenu_.open) {
         updateContextMenuHover(x, y);
+        return;
+    }
+
+    if (webHistoryOpen_) {
+        int newHov = webHistoryItemAt(x, y);
+        if (newHov != webHistoryHover_) {
+            webHistoryHover_ = newHov;
+            render();
+        }
         return;
     }
 
@@ -7879,7 +7977,24 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         render();
         return;
     }
+    if (cmd && (ascii == '?' || (ascii == '/' && shift))) {
+        openMacintoshGuide();
+        render();
+        return;
+    }
+    if (cmd && (ascii == 'u' || ascii == 'U')) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
+            openWebViewSource();
+            render();
+            return;
+        }
+    }
     if (cmd && (ascii == 'i' || ascii == 'I')) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
+            openWebPageInfo();
+            render();
+            return;
+        }
         openGetInfoForSelection();
         render();
         return;
@@ -8424,6 +8539,12 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         }
     } else if (tw->kind == DeskWinKind::Calculator) {
         handleCalculatorKey(static_cast<char>(ascii));
+    } else if (tw->kind == DeskWinKind::MapDA) {
+        if (ascii == 27) closeWindow(tw->id);
+        else handleMapKey(ascii);
+    } else if (tw->kind == DeskWinKind::MacGuide) {
+        if (ascii == 27) closeWindow(tw->id);
+        else handleMacGuideKey(ascii);
     } else if (tw->kind == DeskWinKind::JigsawPuzzle || tw->kind == DeskWinKind::Launcher ||
                tw->kind == DeskWinKind::SimpleSound || tw->kind == DeskWinKind::DiskFirstAid) {
         if (ascii == 27) closeWindow(tw->id);
@@ -9316,6 +9437,13 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool
         webFindFocused_ = false;
         if (lx >= 4 && lx <= 20) { web.goBack(); webUrlInput_ = web.currentUrl(); webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size(); }
         else if (lx >= 22 && lx <= 38) { web.goForward(); webUrlInput_ = web.currentUrl(); webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size(); }
+        else if (lx >= 41 && lx <= 81 && activeWebTab_ >= 0 && activeWebTab_ < static_cast<int>(webTabs_.size()) &&
+                 !webTabs_[static_cast<size_t>(activeWebTab_)].customHtml.empty()) {
+            const auto& gt = webTabs_[static_cast<size_t>(activeWebTab_)];
+            web.loadHtml(gt.url, gt.customHtml, false);
+            webUrlInput_ = gt.url;
+            webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
+        }
         else if (lx >= 41 && lx <= 81) {
             web.reload();
             webUrlInput_ = web.currentUrl();
@@ -9330,8 +9458,15 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool
         else if (vw >= 406 && lx >= 301 && lx <= 345) {
             webBookmarksOpen_ = !webBookmarksOpen_;
             webBookmarkHover_ = -1;
+            webHistoryOpen_ = false;
         }
         else if (vw >= 436 && lx >= 348 && lx <= 376) { addCurrentWebBookmark(); }
+        else if (vw >= 470 && lx >= 379 && lx <= 411) {
+            noteWebHistoryVisit();
+            webHistoryOpen_ = !webHistoryOpen_;
+            webHistoryHover_ = -1;
+            webBookmarksOpen_ = false;
+        }
         else if (lx >= vw - 54 && lx <= vw - 30) { web.scrollBy(-64); }
         else if (lx >= vw - 28 && lx <= vw - 4)  { web.scrollBy(64); }
         return;
@@ -11485,6 +11620,8 @@ void MacDesktop::relaunchRecentEntry(const RecentEntry& entry) {
         else if (k == DeskWinKind::Launcher) openOrFocusWindow(k, "Launcher", defaultRectForKind(k));
         else if (k == DeskWinKind::SimpleSound) openOrFocusWindow(k, "SimpleSound", defaultRectForKind(k));
         else if (k == DeskWinKind::DiskFirstAid) openOrFocusWindow(k, "Disk First Aid", defaultRectForKind(k));
+        else if (k == DeskWinKind::MapDA) openOrFocusWindow(k, "Map", defaultRectForKind(k));
+        else if (k == DeskWinKind::MacGuide) openMacintoshGuide();
         recordRecentApp(entry);
         return;
     }
@@ -13188,17 +13325,19 @@ static std::string deriveWebTabTitle(const std::string& pageTitle, const std::st
 
 void MacDesktop::syncActiveWebTabFromEngine() {
     if (webTabs_.empty()) {
-        webTabs_.push_back(WebBrowserTab{"about:home", "Home", 0});
+        webTabs_.push_back(WebBrowserTab{"about:home", "Home", 0, {}});
         activeWebTab_ = 0;
     }
     activeWebTab_ = std::clamp(activeWebTab_, 0, static_cast<int>(webTabs_.size()) - 1);
     auto& tab = webTabs_[static_cast<size_t>(activeWebTab_)];
     const auto& web = tb_.webEngine();
     if (!web.currentUrl().empty()) {
+        if (web.currentUrl() != tab.url) tab.customHtml.clear(); // Navigated away from generated page
         tab.url = web.currentUrl();
     }
     tab.title = deriveWebTabTitle(web.pageTitle(), tab.url);
     tab.scrollY = web.scrollY();
+    noteWebHistoryVisit();
 }
 
 int MacDesktop::newWebTab(const std::string& url) {
@@ -13231,7 +13370,12 @@ bool MacDesktop::switchWebTab(int index) {
     activeWebTab_ = index;
     const auto tab = webTabs_[static_cast<size_t>(activeWebTab_)];
     auto& web = tb_.webEngine();
-    if (web.currentUrl() != tab.url) {
+    if (!tab.customHtml.empty()) {
+        web.loadHtml(tab.url, tab.customHtml, false);
+        if (!webLastVp_.empty()) {
+            web.render(webLastVp_);
+        }
+    } else if (web.currentUrl() != tab.url) {
         web.navigate(tab.url);
         if (!webLastVp_.empty()) {
             web.render(webLastVp_);
@@ -13255,7 +13399,12 @@ bool MacDesktop::closeWebTab(int index) {
     }
     const auto tab = webTabs_[static_cast<size_t>(activeWebTab_)];
     auto& web = tb_.webEngine();
-    if (web.currentUrl() != tab.url) {
+    if (!tab.customHtml.empty()) {
+        web.loadHtml(tab.url, tab.customHtml, false);
+        if (!webLastVp_.empty()) {
+            web.render(webLastVp_);
+        }
+    } else if (web.currentUrl() != tab.url) {
         web.navigate(tab.url);
         if (!webLastVp_.empty()) {
             web.render(webLastVp_);
@@ -13604,6 +13753,7 @@ static std::vector<LauncherTileSpec> launcherTilesForTab(int tab) {
         out.push_back({"Mandelbrot",     "ppc:mandelbrot", 3});
         out.push_back({"QuickDraw PPC",  "ppc:quickdraw",  3});
         out.push_back({"MacWeb (PPC)",   "ppc:browser",    3});
+        out.push_back({"Raytracer",      "ppc:raytrace",   3});
     } else { // Utilities
         out.push_back({"Control Panels", "controlpanel", 0});
         out.push_back({"Extensions Mgr", "extmgr",       0});
@@ -13611,6 +13761,7 @@ static std::vector<LauncherTileSpec> launcherTilesForTab(int tab) {
         out.push_back({"System Folder",  "sysfolder",    4});
         out.push_back({"Calculator",     "calculator",   0});
         out.push_back({"Disk First Aid", "diskfirstaid", 0});
+        out.push_back({"Map",            "map",          0});
     }
     return out;
 }
@@ -13733,6 +13884,8 @@ void MacDesktop::handleLauncherClick(const DeskWindow& w, int lx, int ly) {
                 openOrFocusWindow(DeskWinKind::KeyCaps, "Key Caps", defaultRectForKind(DeskWinKind::KeyCaps));
             } else if (act == "diskfirstaid") {
                 openOrFocusWindow(DeskWinKind::DiskFirstAid, "Disk First Aid", defaultRectForKind(DeskWinKind::DiskFirstAid));
+            } else if (act == "map") {
+                openOrFocusWindow(DeskWinKind::MapDA, "Map", defaultRectForKind(DeskWinKind::MapDA));
             } else if (act.rfind("ppc:", 0) == 0) {
                 launchBuiltinPPCApp(act.substr(4));
             } else if (act.rfind("68k:", 0) == 0) {
@@ -14389,6 +14542,950 @@ void MacDesktop::handleDiskFirstAidClick(const DeskWindow& w, int lx, int ly) {
             dfaStatus_ = "Ready";
         }
     }
+}
+
+// =========================================================================
+// Embedded MacWeb 7.5 View Page Source (Cmd+U), Page Info (Cmd+I) & History
+// =========================================================================
+
+void MacDesktop::noteWebHistoryVisit() {
+    const auto& web = tb_.webEngine();
+    const std::string& url = web.currentUrl();
+    if (url.empty() || url.rfind("view-source:", 0) == 0 || url.rfind("about:pageinfo", 0) == 0) return;
+    std::string title = web.pageTitle();
+    if (title.rfind("Reader: ", 0) == 0 && title.size() > 8) title = title.substr(8);
+    title = deriveWebTabTitle(title == url ? std::string() : title, url);
+
+    if (!webHistory_.empty() && webHistory_.front().url == url) {
+        if (webHistory_.front().title != title) {
+            webHistory_.front().title = title;
+            dirty_ = true;
+        }
+        return;
+    }
+    webHistory_.erase(std::remove_if(webHistory_.begin(), webHistory_.end(),
+                                     [&](const WebBookmark& h) { return h.url == url; }),
+                      webHistory_.end());
+    webHistory_.insert(webHistory_.begin(), WebBookmark{title, url});
+    if (webHistory_.size() > 15) webHistory_.resize(15);
+    dirty_ = true;
+}
+
+bool MacDesktop::openWebGeneratedTab(const std::string& url, const std::string& html) {
+    syncActiveWebTabFromEngine();
+    if (webTabs_.size() >= 8) {
+        showToast("Maximum of 8 MacWeb tabs reached.");
+        return false;
+    }
+    WebBrowserTab nt;
+    nt.url = url;
+    nt.customHtml = html;
+    nt.scrollY = 0;
+    webTabs_.push_back(std::move(nt));
+    activeWebTab_ = static_cast<int>(webTabs_.size()) - 1;
+
+    auto& web = tb_.webEngine();
+    web.loadHtml(url, html, false);
+    if (!webLastVp_.empty()) {
+        web.render(webLastVp_);
+    }
+    web.scrollTo(0);
+    webUrlFocused_ = false;
+    webFindFocused_ = false;
+    webBookmarksOpen_ = false;
+    webHistoryOpen_ = false;
+    webUrlInput_ = url;
+    webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
+    syncActiveWebTabFromEngine();
+    dirty_ = true;
+    return true;
+}
+
+bool MacDesktop::openWebViewSource() {
+    auto& web = tb_.webEngine();
+    std::string src = web.currentUrl();
+    if (src.rfind("view-source:", 0) == 0 || src.rfind("about:pageinfo", 0) == 0) {
+        showToast("Page source is not available for generated pages.");
+        return false;
+    }
+    std::string html = web.buildViewSourceHtml();
+    bool ok = openWebGeneratedTab("view-source:" + src, html);
+    if (ok) showToast("View Page Source: " + src);
+    return ok;
+}
+
+bool MacDesktop::openWebPageInfo() {
+    auto& web = tb_.webEngine();
+    std::string src = web.currentUrl();
+    if (src.rfind("view-source:", 0) == 0 || src.rfind("about:pageinfo", 0) == 0) {
+        showToast("Page Info is not available for generated pages.");
+        return false;
+    }
+    std::string html = web.buildPageInfoHtml();
+    bool ok = openWebGeneratedTab("about:pageinfo?" + src, html);
+    if (ok) showToast("Page Info: " + src);
+    return ok;
+}
+
+MacRect MacDesktop::webHistoryDropdownRect() const {
+    if (!webHistoryOpen_) return {0, 0, 0, 0};
+    const DeskWindow* wb = nullptr;
+    for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+        const auto& cw = windows_[static_cast<size_t>(i)];
+        if (cw.kind == DeskWinKind::WebBrowser && cw.visible && !cw.shaded) {
+            wb = &cw;
+            break;
+        }
+    }
+    if (!wb) return {0, 0, 0, 0};
+    int popW = 220;
+    size_t shown = std::min<size_t>(webHistory_.size(), 12u);
+    for (size_t i = 0; i < shown; ++i) {
+        popW = std::max(popW, std::min(320, BitmapFonts::stringWidth(FONT_CHICAGO, webHistory_[i].title) + 28));
+    }
+    int rows = std::max<int>(1, static_cast<int>(shown));
+    int totalH = 4 + rows * 16 + 9 + 16;
+    int left = std::clamp<int>(wb->rect.left + 379, 4, std::max(4, qd_.screenWidth() - popW - 4));
+    int top = wb->rect.top + 20;
+    return {static_cast<int16_t>(top), static_cast<int16_t>(left),
+            static_cast<int16_t>(std::min(qd_.screenHeight() - 4, top + totalH)),
+            static_cast<int16_t>(left + popW)};
+}
+
+int MacDesktop::webHistoryItemAt(int x, int y) const {
+    MacRect r = webHistoryDropdownRect();
+    if (r.empty() || !r.contains(x, y)) return -1;
+    size_t shown = std::min<size_t>(webHistory_.size(), 12u);
+    int yy = r.top + 2;
+    for (size_t i = 0; i < shown; ++i) {
+        if (y >= yy && y < yy + 16) return static_cast<int>(i);
+        yy += 16;
+    }
+    if (shown == 0) yy += 16; // "(No pages visited yet)" placeholder row
+    yy += 9;                  // Separator
+    if (y >= yy && y < yy + 16) return 1000; // "Clear History"
+    return -1;
+}
+
+void MacDesktop::renderWebHistoryDropdown() {
+    MacRect r = webHistoryDropdownRect();
+    if (r.empty()) return;
+
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+
+    qd_.fillRect({static_cast<int16_t>(r.top + 2), r.right, static_cast<int16_t>(r.bottom + 2), static_cast<int16_t>(r.right + 2)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect({r.bottom, static_cast<int16_t>(r.left + 2), static_cast<int16_t>(r.bottom + 2), static_cast<int16_t>(r.right + 2)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect(r, QuickDraw::PAT_WHITE);
+    qd_.frameRect(r);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    int y = r.top + 2;
+    auto drawRow = [&](int idx, const std::string& lbl, bool enabled) {
+        MacRect ir = {static_cast<int16_t>(y), static_cast<int16_t>(r.left + 1),
+                      static_cast<int16_t>(y + 16), static_cast<int16_t>(r.right - 1)};
+        bool hov = enabled && (webHistoryHover_ == idx);
+        if (hov) {
+            if (qd_.colorMode()) qd_.fillRectRGB(ir, {51, 102, 204});
+            else qd_.fillRect(ir, QuickDraw::PAT_BLACK);
+            qd_.state().txMode = srcBic;
+        } else {
+            qd_.state().txMode = srcOr;
+            if (!enabled && qd_.colorMode()) qd_.setForeColor({140, 140, 150});
+        }
+        std::string shownLbl = lbl;
+        int maxW = (r.right - r.left) - 18;
+        while (shownLbl.size() > 3 && BitmapFonts::stringWidth(FONT_CHICAGO, shownLbl) > maxW) {
+            shownLbl.pop_back();
+        }
+        qd_.drawStringAt(static_cast<int16_t>(r.left + 10), static_cast<int16_t>(y + 12), shownLbl);
+        qd_.setForeColor({0, 0, 0});
+        qd_.state().txMode = srcOr;
+        y += 16;
+    };
+
+    size_t shown = std::min<size_t>(webHistory_.size(), 12u);
+    for (size_t i = 0; i < shown; ++i) {
+        drawRow(static_cast<int>(i), webHistory_[i].title, true);
+    }
+    if (shown == 0) drawRow(-2, "(No pages visited yet)", false);
+    qd_.fillRect({static_cast<int16_t>(y + 4), static_cast<int16_t>(r.left + 1),
+                  static_cast<int16_t>(y + 5), static_cast<int16_t>(r.right - 1)}, QuickDraw::PAT_GRAY);
+    y += 9;
+    drawRow(1000, "Clear History", !webHistory_.empty());
+}
+
+bool MacDesktop::handleWebHistoryClick(int x, int y) {
+    MacRect r = webHistoryDropdownRect();
+    if (r.empty() || !r.contains(x, y)) return false;
+    int idx = webHistoryItemAt(x, y);
+    webHistoryOpen_ = false;
+    webHistoryHover_ = -1;
+    if (idx >= 0 && idx < static_cast<int>(webHistory_.size()) && idx < 12) {
+        WebBookmark h = webHistory_[static_cast<size_t>(idx)];
+        auto& web = tb_.webEngine();
+        web.navigate(h.url);
+        webUrlInput_ = h.url;
+        webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
+        syncActiveWebTabFromEngine();
+        showToast("Revisited: " + h.title);
+    } else if (idx == 1000) {
+        webHistory_.clear();
+        showToast("MacWeb history cleared.");
+    }
+    dirty_ = true;
+    return true;
+}
+
+// =========================================================================
+// Classic Mac Map Desk Accessory (cities, lat/long, time zones, distance)
+// =========================================================================
+
+namespace {
+
+struct MapCityDef {
+    const char* name;
+    double lat;
+    double lon;
+    int tz;
+};
+
+const MapCityDef kMapCities[] = {
+    {"Cupertino",     37.3230, -122.0322, -8},
+    {"San Francisco", 37.7749, -122.4194, -8},
+    {"New York",      40.7128,  -74.0060, -5},
+    {"London",        51.5074,   -0.1278,  0},
+    {"Paris",         48.8566,    2.3522,  1},
+    {"Tokyo",         35.6895,  139.6917,  9},
+    {"Sydney",       -33.8688,  151.2093, 10},
+    {"Toronto",       43.6532,  -79.3832, -5},
+    {"Berlin",        52.5200,   13.4050,  1},
+    {"Singapore",      1.3521,  103.8198,  8},
+    {"Seoul",         37.5665,  126.9780,  9},
+    {"Sao Paulo",    -23.5505,  -46.6333, -3},
+};
+constexpr int kMapCityCount = static_cast<int>(sizeof(kMapCities) / sizeof(kMapCities[0]));
+
+// Map DA world view geometry (equirectangular, local window coordinates)
+constexpr int kMapX = 12;
+constexpr int kMapY = 10;
+constexpr int kMapW = 400;
+constexpr int kMapH = 200;
+
+int mapLonToX(double lon) { return kMapX + static_cast<int>(std::lround((lon + 180.0) / 360.0 * kMapW)); }
+int mapLatToY(double lat) { return kMapY + static_cast<int>(std::lround((90.0 - lat) / 180.0 * kMapH)); }
+
+bool mapIsLand(double lat, double lon) {
+    struct Blob { double lon, lat, rx, ry; };
+    static const Blob kLand[] = {
+        {-100, 47, 30, 20}, {-85, 30, 15, 10}, {-92, 16, 8, 8}, {-152, 63, 14, 7},
+        {-95, 64, 30, 10},  {-42, 72, 12, 8},                          // North America + Greenland
+        {-60, -12, 17, 22}, {-68, -40, 8, 14},                         // South America
+        {15, 50, 18, 9},    {18, 63, 8, 7},   {-2, 54, 3, 5},          // Europe + Scandinavia + UK
+        {20, 2, 20, 28},    {12, 20, 24, 12}, {47, 24, 9, 8},          // Africa + Arabia
+        {90, 50, 50, 17},   {78, 20, 10, 10}, {105, 15, 10, 10},       // Asia, India, SE Asia
+        {140, 62, 22, 9},   {138, 37, 3, 6},  {115, -3, 14, 4},        // Siberia, Japan, Indonesia
+        {134, -25, 16, 11}, {172, -42, 3, 6},                          // Australia, New Zealand
+    };
+    if (lat < -72.0) return true; // Antarctica
+    for (const auto& b : kLand) {
+        double dx = (lon - b.lon) / b.rx;
+        double dy = (lat - b.lat) / b.ry;
+        if (dx * dx + dy * dy <= 1.0) return true;
+    }
+    return false;
+}
+
+double haversineDistance(double lat1, double lon1, double lat2, double lon2, double radius) {
+    constexpr double kPi = 3.14159265358979323846;
+    auto rad = [](double d) { return d * kPi / 180.0; };
+    double dLat = rad(lat2 - lat1);
+    double dLon = rad(lon2 - lon1);
+    double a = std::sin(dLat / 2) * std::sin(dLat / 2) +
+               std::cos(rad(lat1)) * std::cos(rad(lat2)) * std::sin(dLon / 2) * std::sin(dLon / 2);
+    double c = 2.0 * std::atan2(std::sqrt(a), std::sqrt(std::max(0.0, 1.0 - a)));
+    return radius * c;
+}
+
+std::string mapNormalizeQuery(const std::string& q) {
+    std::string out;
+    out.reserve(q.size());
+    for (size_t i = 0; i < q.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(q[i]);
+        if (c == 0xC3 && i + 1 < q.size()) {
+            unsigned char n = static_cast<unsigned char>(q[i + 1]);
+            if (n == 0xA3 || n == 0xA1 || n == 0xA0 || n == 0xA2) { out.push_back('a'); ++i; continue; } // a-tilde/acute/grave/circumflex
+            if (n == 0xA9 || n == 0xA8) { out.push_back('e'); ++i; continue; }
+        }
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    size_t s = out.find_first_not_of(' ');
+    size_t e = out.find_last_not_of(' ');
+    return (s == std::string::npos) ? std::string() : out.substr(s, e - s + 1);
+}
+
+std::string mapFormatCoord(double v, char pos, char neg) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.2f %c", std::fabs(v), v >= 0.0 ? pos : neg);
+    return buf;
+}
+
+} // namespace
+
+int MacDesktop::mapCityCount() const { return kMapCityCount; }
+
+std::string MacDesktop::mapCityName(int idx) const {
+    if (idx < 0 || idx >= kMapCityCount) return "";
+    return kMapCities[idx].name;
+}
+
+void MacDesktop::mapSelectCity(int idx) {
+    idx = std::clamp(idx, 0, kMapCityCount - 1);
+    const auto& c = kMapCities[idx];
+    mapCityIdx_ = idx;
+    mapLat_ = c.lat;
+    mapLon_ = c.lon;
+    mapTzOffset_ = c.tz;
+    mapLocName_ = c.name;
+    dirty_ = true;
+}
+
+bool MacDesktop::mapFindCity(const std::string& query) {
+    std::string q = mapNormalizeQuery(query);
+    if (q.empty()) {
+        showToast("Map: Type a city name, then click Find.");
+        return false;
+    }
+    int found = -1;
+    for (int pass = 0; pass < 2 && found < 0; ++pass) {
+        for (int i = 0; i < kMapCityCount; ++i) {
+            std::string nm = mapNormalizeQuery(kMapCities[i].name);
+            bool hit = (pass == 0) ? (nm.rfind(q, 0) == 0) : (nm.find(q) != std::string::npos);
+            if (hit) { found = i; break; }
+        }
+    }
+    if (found < 0) {
+        showToast("Map: \"" + query + "\" was not found.");
+        return false;
+    }
+    mapSelectCity(found);
+    mapQuery_ = kMapCities[found].name;
+    showToast(std::string("Map: Found ") + kMapCities[found].name + ".");
+    return true;
+}
+
+void MacDesktop::mapSetHomeToSelected() {
+    if (mapCityIdx_ < 0 || mapCityIdx_ >= kMapCityCount) {
+        showToast("Map: Select a known city to set as Home.");
+        return;
+    }
+    mapHomeIdx_ = mapCityIdx_;
+    showToast(std::string("Map: Home city set to ") + kMapCities[mapHomeIdx_].name + ".");
+    dirty_ = true;
+}
+
+double MacDesktop::mapDistanceFromHome(bool km) const {
+    int h = std::clamp(mapHomeIdx_, 0, kMapCityCount - 1);
+    return haversineDistance(kMapCities[h].lat, kMapCities[h].lon, mapLat_, mapLon_, km ? 6371.0 : 3958.8);
+}
+
+std::string MacDesktop::mapLocalTimeString() const {
+    std::time_t now = std::time(nullptr) + static_cast<std::time_t>(mapTzOffset_) * 3600;
+    std::tm* g = std::gmtime(&now);
+    if (!g) return "--:--";
+    static const char* kDays[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    const char* day = kDays[std::clamp(g->tm_wday, 0, 6)];
+    char buf[32];
+    if (dt24Hour_) {
+        std::snprintf(buf, sizeof(buf), "%s %02d:%02d", day, g->tm_hour, g->tm_min);
+    } else {
+        int h12 = g->tm_hour % 12;
+        if (h12 == 0) h12 = 12;
+        std::snprintf(buf, sizeof(buf), "%s %d:%02d %s", day, h12, g->tm_min, g->tm_hour < 12 ? "AM" : "PM");
+    }
+    return buf;
+}
+
+void MacDesktop::renderMapDA(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {226, 228, 240});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    // 1. Iconic pixel world map (100 x 50 blocks of 4x4 px)
+    MacRect mapR = {kMapY, kMapX, kMapY + kMapH, kMapX + kMapW};
+    if (qd_.colorMode()) qd_.fillRectRGB(mapR, {58, 132, 196});
+    else qd_.fillRect(mapR, QuickDraw::PAT_WHITE);
+    if (qd_.colorMode()) {
+        // Graticule every 30 degrees
+        for (int lon = -150; lon <= 150; lon += 30) {
+            int gx = mapLonToX(lon);
+            qd_.fillRectRGB({kMapY, static_cast<int16_t>(gx), kMapY + kMapH, static_cast<int16_t>(gx + 1)}, {84, 154, 212});
+        }
+        for (int lat = -60; lat <= 60; lat += 30) {
+            int gy = mapLatToY(lat);
+            qd_.fillRectRGB({static_cast<int16_t>(gy), kMapX, static_cast<int16_t>(gy + 1), kMapX + kMapW}, {84, 154, 212});
+        }
+    }
+    for (int v = 0; v < kMapH / 4; ++v) {
+        double lat = 90.0 - (v + 0.5) * (180.0 / (kMapH / 4));
+        for (int u = 0; u < kMapW / 4; ++u) {
+            double lon = -180.0 + (u + 0.5) * (360.0 / (kMapW / 4));
+            if (!mapIsLand(lat, lon)) continue;
+            MacRect cell = {static_cast<int16_t>(kMapY + v * 4), static_cast<int16_t>(kMapX + u * 4),
+                            static_cast<int16_t>(kMapY + v * 4 + 4), static_cast<int16_t>(kMapX + u * 4 + 4)};
+            if (qd_.colorMode()) {
+                RGBColor c = (lat < -66.0) ? RGBColor{236, 240, 246}
+                           : (((u + v) & 1) ? RGBColor{92, 176, 84} : RGBColor{104, 188, 94});
+                qd_.fillRectRGB(cell, c);
+            } else {
+                qd_.fillRect(cell, QuickDraw::PAT_GRAY);
+            }
+        }
+    }
+    qd_.frameRect(mapR);
+
+    // City dots, Home marker, and blinking selection crosshair
+    for (int i = 0; i < kMapCityCount; ++i) {
+        int cx = mapLonToX(kMapCities[i].lon);
+        int cy = mapLatToY(kMapCities[i].lat);
+        MacRect dot = {static_cast<int16_t>(cy - 1), static_cast<int16_t>(cx - 1),
+                       static_cast<int16_t>(cy + 2), static_cast<int16_t>(cx + 2)};
+        if (qd_.colorMode()) qd_.fillRectRGB(dot, {28, 28, 36});
+        else qd_.fillRect(dot, QuickDraw::PAT_BLACK);
+        if (i == mapHomeIdx_) {
+            MacRect home = {static_cast<int16_t>(cy - 4), static_cast<int16_t>(cx - 4),
+                            static_cast<int16_t>(cy + 5), static_cast<int16_t>(cx + 5)};
+            if (qd_.colorMode()) qd_.setForeColor({252, 220, 64});
+            qd_.frameRect(home);
+            qd_.setForeColor({0, 0, 0});
+        }
+    }
+    bool blinkOn = ((frameCount_ / 15) & 1) == 0;
+    if (blinkOn) {
+        int sx = mapLonToX(mapLon_);
+        int sy = mapLatToY(mapLat_);
+        if (qd_.colorMode()) qd_.setForeColor({232, 36, 36});
+        qd_.moveTo(static_cast<int16_t>(std::max(kMapX + 1, sx - 9)), static_cast<int16_t>(sy));
+        qd_.lineTo(static_cast<int16_t>(std::min(kMapX + kMapW - 2, sx + 9)), static_cast<int16_t>(sy));
+        qd_.moveTo(static_cast<int16_t>(sx), static_cast<int16_t>(std::max(kMapY + 1, sy - 9)));
+        qd_.lineTo(static_cast<int16_t>(sx), static_cast<int16_t>(std::min(kMapY + kMapH - 2, sy + 9)));
+        qd_.frameOval({static_cast<int16_t>(sy - 5), static_cast<int16_t>(sx - 5),
+                       static_cast<int16_t>(sy + 6), static_cast<int16_t>(sx + 6)});
+        qd_.setForeColor({0, 0, 0});
+    }
+
+    // 2. City search field + Find / Set Home / unit toggle (y = 218..236)
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.state().txMode = srcOr;
+    qd_.drawStringAt(12, 231, "City:");
+    MacRect field = {218, 50, 236, 230};
+    qd_.fillRect(field, QuickDraw::PAT_WHITE);
+    qd_.frameRect(field);
+    std::string shownQ = mapQuery_;
+    const DeskWindow* top = nullptr;
+    for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+        if (windows_[static_cast<size_t>(i)].visible) { top = &windows_[static_cast<size_t>(i)]; break; }
+    }
+    if (top && top->id == w.id && ((frameCount_ / 20) & 1) == 0) shownQ += "|";
+    qd_.drawStringAt(55, 231, shownQ);
+    qd_.drawButton({218, 236, 236, 290}, "Find", true);
+    qd_.drawButton({218, 296, 236, 374}, "Set Home", false);
+    qd_.drawButton({218, 380, 236, 412}, mapUseKm_ ? "km" : "mi", false);
+
+    // 3. Location info panel (y = 244..324)
+    MacRect info = {244, 12, 324, 412};
+    if (qd_.colorMode()) qd_.fillRectRGB(info, {246, 248, 254});
+    else qd_.fillRect(info, QuickDraw::PAT_WHITE);
+    qd_.frameRect(info);
+    qd_.moveTo(212, 250); qd_.lineTo(212, 318);
+
+    char tzBuf[24];
+    std::snprintf(tzBuf, sizeof(tzBuf), "UTC%s%d", mapTzOffset_ >= 0 ? "+" : "-", std::abs(mapTzOffset_));
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(22, 262, mapLocName_);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(22, 280, "Latitude:   " + mapFormatCoord(mapLat_, 'N', 'S'));
+    qd_.drawStringAt(22, 296, "Longitude: " + mapFormatCoord(mapLon_, 'E', 'W'));
+    qd_.drawStringAt(22, 312, std::string("Time Zone: ") + tzBuf);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(222, 262, mapLocalTimeString());
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(222, 280, "Home City: " + mapHomeCityName());
+    qd_.drawStringAt(222, 296, "Distance from Home:");
+    double mi = mapDistanceFromHome(false);
+    double km = mapDistanceFromHome(true);
+    std::string miStr = formatWithCommas(static_cast<uint64_t>(std::llround(mi))) + " mi";
+    std::string kmStr = formatWithCommas(static_cast<uint64_t>(std::llround(km))) + " km";
+    if (qd_.colorMode()) qd_.setForeColor({28, 84, 168});
+    qd_.drawStringAt(222, 312, mapUseKm_ ? (kmStr + "  (" + miStr + ")") : (miStr + "  (" + kmStr + ")"));
+    qd_.setForeColor({0, 0, 0});
+}
+
+void MacDesktop::handleMapClick(const DeskWindow& w, int lx, int ly) {
+    (void)w;
+    // World map area: select nearest city (within 8 px) or an arbitrary Lat/Long point
+    if (lx >= kMapX && lx < kMapX + kMapW && ly >= kMapY && ly < kMapY + kMapH) {
+        int best = -1;
+        int bestD2 = 8 * 8 + 1;
+        for (int i = 0; i < kMapCityCount; ++i) {
+            int dx = mapLonToX(kMapCities[i].lon) - lx;
+            int dy = mapLatToY(kMapCities[i].lat) - ly;
+            int d2 = dx * dx + dy * dy;
+            if (d2 < bestD2) { bestD2 = d2; best = i; }
+        }
+        if (best >= 0) {
+            mapSelectCity(best);
+            mapQuery_ = kMapCities[best].name;
+        } else {
+            mapCityIdx_ = -1;
+            mapLon_ = std::clamp(-180.0 + (lx - kMapX + 0.5) * 360.0 / kMapW, -180.0, 180.0);
+            mapLat_ = std::clamp(90.0 - (ly - kMapY + 0.5) * 180.0 / kMapH, -90.0, 90.0);
+            mapTzOffset_ = std::clamp(static_cast<int>(std::lround(mapLon_ / 15.0)), -12, 12);
+            mapLocName_ = "Lat/Long Point";
+        }
+        dirty_ = true;
+        return;
+    }
+    if (ly >= 218 && ly <= 236) {
+        if (lx >= 236 && lx <= 290) mapFindCity(mapQuery_);
+        else if (lx >= 296 && lx <= 374) mapSetHomeToSelected();
+        else if (lx >= 380 && lx <= 412) mapUseKm_ = !mapUseKm_;
+    }
+}
+
+void MacDesktop::handleMapKey(uint8_t ascii) {
+    if (ascii == 8) {
+        if (!mapQuery_.empty()) mapQuery_.pop_back();
+    } else if (ascii == '\r' || ascii == '\n' || ascii == 3) {
+        mapFindCity(mapQuery_);
+    } else if (ascii >= 32 && ascii < 127 && mapQuery_.size() < 24) {
+        mapQuery_.push_back(static_cast<char>(ascii));
+    }
+    dirty_ = true;
+}
+
+// =========================================================================
+// Mac OS 7.5.5 Macintosh Guide (Apple Guide) Interactive Help Viewer
+// =========================================================================
+
+namespace {
+
+const char* const kGuideTopics[5] = {
+    "Finder & Desktop",
+    "Extensions & Control Strip",
+    "PowerPC & 68k Software",
+    "MacWeb Browser & Shortcuts",
+    "Display Resolutions & Immersive Mode",
+};
+
+struct GuideArticleDef {
+    int topic;
+    const char* title;
+    const char* body;   // '\n'-separated, pre-wrapped ASCII lines
+    const char* action; // "Show Me" target
+};
+
+const GuideArticleDef kGuideArticles[] = {
+    {0, "How do I open a disk or folder?",
+     "Disks and folders open into Finder windows.\n"
+     "Double-click the Macintosh HD icon at the top\n"
+     "right of the desktop, then double-click any\n"
+     "folder inside. Press Cmd+O to open a selection.", "finder_hd"},
+    {0, "How do I find a file?",
+     "Find File searches Macintosh HD and every\n"
+     "mounted disk by name.\n"
+     "Choose Find... from the File menu or press\n"
+     "Cmd+F, type part of a name, then press Return.", "findfile"},
+    {0, "How do I empty the Trash?",
+     "Drag unwanted icons onto the Trash at the\n"
+     "bottom right of the desktop.\n"
+     "Choose Empty Trash... from the Special menu and\n"
+     "click OK to permanently delete the items.", "trash"},
+    {1, "How do I turn extensions on or off?",
+     "Extensions Manager lists every System Extension\n"
+     "and Control Strip Module. Click a checkbox or\n"
+     "pick a preset set, then restart.\n"
+     "Hold Shift during startup for Extensions Off.", "extmgr"},
+    {1, "How do I use the Control Strip?",
+     "The Control Strip floats at the bottom left of\n"
+     "the screen. Click any tile to open its popup for\n"
+     "color depth, volume, resolution, AppleTalk, and\n"
+     "CPU speed. Click the end tab to collapse it.", "controlstrip"},
+    {2, "How do I run PowerPC software?",
+     "ClassicMac runs native PowerPC PEF/CFM apps and\n"
+     "classic 68k apps side by side.\n"
+     "Open the Launcher, click the PowerPC tab, then\n"
+     "click a tile such as Raytracer or Graphing Calc.", "launcher_ppc"},
+    {2, "How do I choose 68k or PowerPC?",
+     "Fat binaries contain both 68k and PowerPC code.\n"
+     "Open Control Panels and click the Memory tab to\n"
+     "choose Auto, PowerPC Only, or 68k Only, and to\n"
+     "switch between Turbo and Classic 16 MHz.", "cp_memory"},
+    {3, "How do I browse the Web?",
+     "MacWeb 7.5 renders modern pages with litehtml\n"
+     "and QuickJS.\n"
+     "Type an address in the URL bar and press Return.\n"
+     "Press Cmd+T for a new tab and Cmd+W to close it.", "web"},
+    {3, "What are the MacWeb shortcuts?",
+     "Cmd+L focus URL bar, Cmd+F find in page.\n"
+     "Cmd+D add bookmark, Cmd+U view page source.\n"
+     "Cmd+I page info, Cmd+Shift+R Reader Mode.\n"
+     "Click Bkmk for bookmarks or Hist for history.", "web"},
+    {4, "How do I change screen resolution?",
+     "Open Control Panels and click Monitors & Sound\n"
+     "to switch Color or Black & White, and HiRes\n"
+     "1024x684 or Classic 512x342. The Res tile on the\n"
+     "Control Strip offers 640x480 up to 1920x1080.", "cp_monitors"},
+    {4, "How do I use Immersive Mode?",
+     "Immersive Mode fills the whole host display with\n"
+     "the Mac OS desktop, without a bezel.\n"
+     "Choose Enter Immersive Mode from the Apple menu\n"
+     "or the Res Control Strip tile to toggle it.", "controlstrip"},
+};
+constexpr int kGuideArticleCount = static_cast<int>(sizeof(kGuideArticles) / sizeof(kGuideArticles[0]));
+
+struct GuideIndexDef {
+    const char* term;
+    int article;
+};
+
+const GuideIndexDef kGuideIndex[] = {
+    {"68k vs PowerPC",      6},
+    {"Bookmarks",           8},
+    {"Control Strip",       4},
+    {"Disks, opening",      0},
+    {"Extensions",          3},
+    {"Find File",           1},
+    {"Folders, opening",    0},
+    {"Immersive Mode",     10},
+    {"Keyboard shortcuts",  8},
+    {"PowerPC software",    5},
+    {"Resolution, screen",  9},
+    {"Trash, emptying",     2},
+    {"Web browsing",        7},
+};
+constexpr int kGuideIndexCount = static_cast<int>(sizeof(kGuideIndex) / sizeof(kGuideIndex[0]));
+
+std::vector<std::string> guideSplitLines(const char* body) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (const char* p = body; *p; ++p) {
+        if (*p == '\n') { out.push_back(cur); cur.clear(); }
+        else cur.push_back(*p);
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+std::string guideLower(const std::string& s) {
+    std::string out(s);
+    for (auto& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+std::vector<int> guideArticlesForTopic(int topic) {
+    std::vector<int> out;
+    for (int i = 0; i < kGuideArticleCount; ++i) {
+        if (kGuideArticles[i].topic == topic) out.push_back(i);
+    }
+    return out;
+}
+
+} // namespace
+
+void MacDesktop::openMacintoshGuide() {
+    openOrFocusWindow(DeskWinKind::MacGuide, "Macintosh Guide", defaultRectForKind(DeskWinKind::MacGuide));
+    guideArticle_ = -1;
+    dirty_ = true;
+}
+
+int MacDesktop::guideArticleCount() const { return kGuideArticleCount; }
+
+std::string MacDesktop::guideArticleTitle(int idx) const {
+    if (idx < 0 || idx >= kGuideArticleCount) return "";
+    return kGuideArticles[idx].title;
+}
+
+std::vector<int> MacDesktop::guideSearchResults() const {
+    std::vector<int> out;
+    std::string q = guideLower(guideQuery_);
+    size_t s = q.find_first_not_of(' ');
+    if (s == std::string::npos) return out;
+    q = q.substr(s, q.find_last_not_of(' ') - s + 1);
+    std::vector<bool> hit(static_cast<size_t>(kGuideArticleCount), false);
+    for (int i = 0; i < kGuideArticleCount; ++i) {
+        if (guideLower(kGuideArticles[i].title).find(q) != std::string::npos ||
+            guideLower(kGuideArticles[i].body).find(q) != std::string::npos) {
+            hit[static_cast<size_t>(i)] = true;
+        }
+    }
+    for (int i = 0; i < kGuideIndexCount; ++i) {
+        if (guideLower(kGuideIndex[i].term).find(q) != std::string::npos) {
+            hit[static_cast<size_t>(kGuideIndex[i].article)] = true;
+        }
+    }
+    for (int i = 0; i < kGuideArticleCount; ++i) {
+        if (hit[static_cast<size_t>(i)]) out.push_back(i);
+    }
+    return out;
+}
+
+bool MacDesktop::guideShowMe() {
+    if (guideArticle_ < 0 || guideArticle_ >= kGuideArticleCount) return false;
+    std::string act = kGuideArticles[guideArticle_].action;
+    int sw = qd_.screenWidth();
+    int sh = qd_.screenHeight();
+
+    if (act == "finder_hd") {
+        openOrFocusWindow(DeskWinKind::FinderHD, "Macintosh HD", defaultRectForKind(DeskWinKind::FinderHD));
+    } else if (act == "findfile") {
+        openFindFile();
+    } else if (act == "trash") {
+        openOrFocusWindow(DeskWinKind::FinderTrash, "Trash", defaultRectForKind(DeskWinKind::FinderTrash));
+    } else if (act == "extmgr") {
+        openOrFocusWindow(DeskWinKind::ExtensionsManager, "Extensions Manager", defaultRectForKind(DeskWinKind::ExtensionsManager));
+    } else if (act == "launcher_ppc") {
+        launcherTab_ = 2;
+        openOrFocusWindow(DeskWinKind::Launcher, "Launcher", defaultRectForKind(DeskWinKind::Launcher));
+    } else if (act == "cp_memory" || act == "cp_monitors") {
+        controlPanelTab_ = (act == "cp_memory") ? 2 : 1;
+        openOrFocusWindow(DeskWinKind::ControlPanel, "Control Panels", defaultRectForKind(DeskWinKind::ControlPanel));
+    } else if (act == "web") {
+        webUrlInput_ = tb_.webEngine().currentUrl();
+        webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
+        openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", defaultRectForKind(DeskWinKind::WebBrowser));
+    } else if (act == "controlstrip") {
+        controlStripExpanded_ = true;
+    }
+
+    // Classic Apple Guide red coach mark circling the relevant UI element
+    if (act == "controlstrip") {
+        int mods = static_cast<int>(visibleControlStripModuleIds().size());
+        int right = std::min(sw - 2, 4 + mods * 48 + 40);
+        guideCoachRect_ = {static_cast<int16_t>(sh - 36), 2, static_cast<int16_t>(sh - 1), static_cast<int16_t>(right)};
+    } else if (const DeskWindow* tw = topWindow()) {
+        int cx = (tw->rect.left + tw->rect.right) / 2;
+        int halfW = std::min(150, std::max(60, tw->rect.width() / 2 - 10));
+        int ty = tw->rect.top - 10; // Title bar center
+        guideCoachRect_ = {static_cast<int16_t>(std::max(20, ty - 18)), static_cast<int16_t>(std::max(2, cx - halfW)),
+                           static_cast<int16_t>(ty + 18), static_cast<int16_t>(std::min(sw - 2, cx + halfW))};
+    }
+    guideCoachTimer_ = 150;
+    showToast("Macintosh Guide: Look for the red coach mark.");
+    dirty_ = true;
+    return true;
+}
+
+void MacDesktop::renderGuideCoachMark() {
+    if (guideCoachRect_.empty()) return;
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+    if (qd_.colorMode()) qd_.setForeColor({214, 28, 36});
+    int rings = (guideCoachTimer_ > 120 || ((guideCoachTimer_ / 10) & 1) == 0) ? 3 : 2;
+    for (int i = 0; i < rings; ++i) {
+        qd_.frameOval({static_cast<int16_t>(guideCoachRect_.top - i), static_cast<int16_t>(guideCoachRect_.left - i),
+                       static_cast<int16_t>(guideCoachRect_.bottom + i), static_cast<int16_t>(guideCoachRect_.right + i)});
+    }
+    qd_.setForeColor({0, 0, 0});
+}
+
+void MacDesktop::renderMacGuide(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {232, 232, 242});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    // Topics | Index | Look For tabs (y = 6..26)
+    static const char* kTabs[3] = {"Topics", "Index", "Look For"};
+    for (int t = 0; t < 3; ++t) {
+        int x0 = 8 + t * 120;
+        MacRect tr = {6, static_cast<int16_t>(x0), 26, static_cast<int16_t>(std::min(width - 8, x0 + 116))};
+        bool sel = (guideTab_ == t);
+        if (qd_.colorMode()) qd_.fillRectRGB(tr, sel ? RGBColor{255, 255, 255} : RGBColor{208, 210, 226});
+        else qd_.fillRect(tr, sel ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+        qd_.frameRoundRect(tr, 6, 6);
+        qd_.state().txFont = FONT_CHICAGO;
+        qd_.state().txMode = (!qd_.colorMode() && sel) ? srcBic : srcOr;
+        qd_.drawCenteredString(tr, kTabs[t]);
+        qd_.state().txMode = srcOr;
+    }
+
+    auto drawListRow = [&](int y, int h, const std::string& label, bool sel) {
+        MacRect rr = {static_cast<int16_t>(y), 11, static_cast<int16_t>(y + h), static_cast<int16_t>(width - 11)};
+        if (sel) {
+            if (qd_.colorMode()) qd_.fillRectRGB(rr, {51, 102, 204});
+            else qd_.fillRect(rr, QuickDraw::PAT_BLACK);
+            qd_.state().txMode = srcBic;
+        }
+        qd_.state().txFont = FONT_GENEVA;
+        std::string shown = label;
+        while (shown.size() > 3 && BitmapFonts::stringWidth(FONT_GENEVA, shown) > width - 40) shown.pop_back();
+        qd_.drawStringAt(20, static_cast<int16_t>(y + h - 5), shown);
+        qd_.state().txMode = srcOr;
+    };
+
+    if (guideArticle_ >= 0 && guideArticle_ < kGuideArticleCount) {
+        const auto& art = kGuideArticles[guideArticle_];
+        MacRect card = {32, 10, static_cast<int16_t>(height - 44), static_cast<int16_t>(width - 10)};
+        qd_.fillRect(card, QuickDraw::PAT_WHITE);
+        qd_.frameRect(card);
+        qd_.state().txFont = FONT_GENEVA;
+        if (qd_.colorMode()) qd_.setForeColor({90, 96, 120});
+        qd_.drawStringAt(20, 46, kGuideTopics[std::clamp(art.topic, 0, 4)]);
+        qd_.setForeColor({0, 0, 0});
+        qd_.state().txFont = FONT_CHICAGO;
+        qd_.drawStringAt(20, 64, art.title);
+        qd_.moveTo(18, 71); qd_.lineTo(static_cast<int16_t>(width - 18), 71);
+        qd_.state().txFont = FONT_GENEVA;
+        auto lines = guideSplitLines(art.body);
+        for (size_t i = 0; i < lines.size(); ++i) {
+            qd_.drawStringAt(20, static_cast<int16_t>(90 + static_cast<int>(i) * 16), lines[i]);
+        }
+        if (qd_.colorMode()) qd_.setForeColor({170, 24, 32});
+        qd_.drawStringAt(20, static_cast<int16_t>(height - 56), "Click Show Me to see it on your screen.");
+        qd_.setForeColor({0, 0, 0});
+        qd_.drawButton({static_cast<int16_t>(height - 36), 12, static_cast<int16_t>(height - 12), 112}, "Topics", false);
+        qd_.drawButton({static_cast<int16_t>(height - 36), static_cast<int16_t>(width - 122),
+                        static_cast<int16_t>(height - 12), static_cast<int16_t>(width - 12)}, "Show Me", true);
+        return;
+    }
+
+    if (guideTab_ == 0) {
+        qd_.state().txFont = FONT_CHICAGO;
+        qd_.drawStringAt(14, 46, "Topic Areas:");
+        MacRect topicBox = {52, 10, 146, static_cast<int16_t>(width - 10)};
+        qd_.fillRect(topicBox, QuickDraw::PAT_WHITE);
+        qd_.frameRect(topicBox);
+        for (int i = 0; i < 5; ++i) drawListRow(54 + i * 18, 18, kGuideTopics[i], i == guideTopic_);
+
+        qd_.state().txFont = FONT_CHICAGO;
+        qd_.drawStringAt(14, 166, "Questions:");
+        MacRect qBox = {172, 10, static_cast<int16_t>(height - 12), static_cast<int16_t>(width - 10)};
+        qd_.fillRect(qBox, QuickDraw::PAT_WHITE);
+        qd_.frameRect(qBox);
+        auto arts = guideArticlesForTopic(guideTopic_);
+        for (size_t j = 0; j < arts.size(); ++j) {
+            drawListRow(174 + static_cast<int>(j) * 18, 18, kGuideArticles[arts[j]].title, false);
+        }
+    } else if (guideTab_ == 1) {
+        qd_.state().txFont = FONT_CHICAGO;
+        qd_.drawStringAt(14, 46, "Index:");
+        MacRect idxBox = {52, 10, static_cast<int16_t>(height - 12), static_cast<int16_t>(width - 10)};
+        qd_.fillRect(idxBox, QuickDraw::PAT_WHITE);
+        qd_.frameRect(idxBox);
+        for (int i = 0; i < kGuideIndexCount; ++i) {
+            int ry = 54 + i * 16;
+            if (ry + 16 > height - 12) break;
+            drawListRow(ry, 16, kGuideIndex[i].term, false);
+        }
+    } else {
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(14, 51, "Look for:");
+        MacRect field = {38, 72, 56, 280};
+        qd_.fillRect(field, QuickDraw::PAT_WHITE);
+        qd_.frameRect(field);
+        std::string shownQ = guideQuery_;
+        if (((frameCount_ / 20) & 1) == 0) shownQ += "|";
+        qd_.drawStringAt(77, 51, shownQ);
+        qd_.drawButton({37, 288, 57, static_cast<int16_t>(width - 12)}, "Search", true);
+
+        MacRect resBox = {66, 10, static_cast<int16_t>(height - 12), static_cast<int16_t>(width - 10)};
+        qd_.fillRect(resBox, QuickDraw::PAT_WHITE);
+        qd_.frameRect(resBox);
+        if (!guideSearched_) {
+            qd_.drawStringAt(20, 86, "Type a word or phrase, then click Search.");
+        } else {
+            auto res = guideSearchResults();
+            if (res.empty()) {
+                qd_.drawStringAt(20, 86, "No articles match \"" + guideQuery_ + "\".");
+            }
+            for (size_t i = 0; i < res.size(); ++i) {
+                int ry = 68 + static_cast<int>(i) * 18;
+                if (ry + 18 > height - 12) break;
+                drawListRow(ry, 18, kGuideArticles[res[i]].title, false);
+            }
+        }
+    }
+}
+
+void MacDesktop::handleMacGuideClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    if (ly >= 6 && ly <= 26) {
+        for (int t = 0; t < 3; ++t) {
+            int x0 = 8 + t * 120;
+            if (lx >= x0 && lx <= std::min(width - 8, x0 + 116)) {
+                guideTab_ = t;
+                guideArticle_ = -1;
+                return;
+            }
+        }
+        return;
+    }
+    if (guideArticle_ >= 0) {
+        if (ly >= height - 36 && ly <= height - 12) {
+            if (lx >= 12 && lx <= 112) guideArticle_ = -1;
+            else if (lx >= width - 122 && lx <= width - 12) guideShowMe();
+        }
+        return;
+    }
+    if (lx < 10 || lx > width - 10) return;
+    if (guideTab_ == 0) {
+        if (ly >= 54 && ly < 54 + 5 * 18) {
+            guideTopic_ = (ly - 54) / 18;
+        } else if (ly >= 174) {
+            auto arts = guideArticlesForTopic(guideTopic_);
+            int j = (ly - 174) / 18;
+            if (j >= 0 && j < static_cast<int>(arts.size())) guideArticle_ = arts[static_cast<size_t>(j)];
+        }
+    } else if (guideTab_ == 1) {
+        if (ly >= 54) {
+            int i = (ly - 54) / 16;
+            if (i >= 0 && i < kGuideIndexCount) {
+                guideArticle_ = kGuideIndex[i].article;
+                guideTopic_ = kGuideArticles[guideArticle_].topic;
+            }
+        }
+    } else {
+        if (ly >= 37 && ly <= 57 && lx >= 288) {
+            guideSearched_ = true;
+        } else if (ly >= 68 && guideSearched_) {
+            auto res = guideSearchResults();
+            int i = (ly - 68) / 18;
+            if (i >= 0 && i < static_cast<int>(res.size())) {
+                guideArticle_ = res[static_cast<size_t>(i)];
+                guideTopic_ = kGuideArticles[guideArticle_].topic;
+            }
+        }
+    }
+}
+
+void MacDesktop::handleMacGuideKey(uint8_t ascii) {
+    if (guideArticle_ >= 0) {
+        if (ascii == '\r' || ascii == '\n' || ascii == 3) guideShowMe();
+        else if (ascii == 8) guideArticle_ = -1;
+        dirty_ = true;
+        return;
+    }
+    if (guideTab_ != 2) return;
+    if (ascii == 8) {
+        if (!guideQuery_.empty()) guideQuery_.pop_back();
+        guideSearched_ = false;
+    } else if (ascii == '\r' || ascii == '\n' || ascii == 3) {
+        guideSearched_ = true;
+    } else if (ascii >= 32 && ascii < 127 && guideQuery_.size() < 30) {
+        guideQuery_.push_back(static_cast<char>(ascii));
+        guideSearched_ = false;
+    }
+    dirty_ = true;
 }
 
 } // namespace mac

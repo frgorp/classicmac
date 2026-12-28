@@ -158,7 +158,7 @@ static ClassicMenus setupClassicMenus() {
     InsertMenu(mFile, 0);
 
     MenuHandle mEdit = NewMenu(kMenuEdit, tEdit);
-    addMenuStr(mEdit, "Cut/X;Copy/C;Paste/V;Select All/A;(-;Find.../F;Find Again/G;Find Previous");
+    addMenuStr(mEdit, "Cut/X;Copy/C;Paste/V;Select All/A;(-;Find.../F;Find Next/G;Find Previous");
     InsertMenu(mEdit, 0);
 
     MenuHandle mView = NewMenu(kMenuView, tView);
@@ -1120,6 +1120,25 @@ int main() {
                     bool cmd = (ev.modifiers & cmdKey) != 0;
                     if (cmd) {
                         bool shift = (ev.modifiers & shiftKey) != 0;
+                        // Cmd+Left / Cmd+Right arrows -> Back / Forward (Classic Mac browser convention)!
+                        if (ch == 0x1C && !urlActive && !findActive && !web.hasFocusedInput()) {
+                            web.goBack();
+                            syncUrlBar();
+                            needRedraw = true;
+                            break;
+                        }
+                        if (ch == 0x1D && !urlActive && !findActive && !web.hasFocusedInput()) {
+                            web.goForward();
+                            syncUrlBar();
+                            needRedraw = true;
+                            break;
+                        }
+                        if (shift && (ch == 'g' || ch == 'G')) {
+                            if (web.findMatchCount() > 0) web.findPrev();
+                            else openFindBar();
+                            needRedraw = true;
+                            break;
+                        }
                         if (shift && (ch == 'r' || ch == 'R')) {
                             web.toggleReaderMode();
                             syncCurrentTabMeta();
@@ -1222,9 +1241,18 @@ int main() {
                         }
                         needRedraw = true;
                     } else {
+                        // Classic Mac page keyboard navigation: Page Up/Down, Home/End, Space/Shift+Space, arrows
+                        mac::MacRect kvp = scaledPageViewport();
+                        int pageStep = std::max(36, kvp.height() - 24);
+                        bool shiftDown = (ev.modifiers & shiftKey) != 0;
                         if (ch == 27 && findOpen) { closeFindBar(); needRedraw = true; }
                         else if (ch == 30) { web.scrollBy(-36); needRedraw = true; }
                         else if (ch == 31) { web.scrollBy(36); needRedraw = true; }
+                        else if (ch == 0x0B) { web.scrollBy(-pageStep); needRedraw = true; }          // Page Up
+                        else if (ch == 0x0C) { web.scrollBy(pageStep); needRedraw = true; }           // Page Down
+                        else if (ch == 0x01) { web.scrollTo(0); needRedraw = true; }                  // Home
+                        else if (ch == 0x04) { web.scrollTo(web.contentHeight()); needRedraw = true; } // End
+                        else if (ch == ' ') { web.scrollBy(shiftDown ? -pageStep : pageStep); needRedraw = true; }
                     }
                     break;
                 }

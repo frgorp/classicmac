@@ -48,7 +48,9 @@ enum class DeskWinKind {
     JigsawPuzzle,      // Mac OS 7.5.5 Jigsaw Puzzle Desk Accessory
     Launcher,          // Mac OS 7.5.5 1-Click Floating Launcher Palette
     SimpleSound,       // Mac OS 7.5.5 SimpleSound Alert Selector & Recorder
-    DiskFirstAid       // Mac OS 7.5.5 Disk First Aid HFS Volume Verifier/Repair
+    DiskFirstAid,      // Mac OS 7.5.5 Disk First Aid HFS Volume Verifier/Repair
+    MapDA,             // Classic Mac Map Desk Accessory (cities, lat/long, time zones, distance)
+    MacGuide           // Mac OS 7.5.5 Macintosh Guide (Apple Guide) interactive help viewer
 };
 
 struct AlertSoundEntry {
@@ -82,6 +84,7 @@ struct WebBrowserTab {
     std::string url = "about:home";
     std::string title = "Home";
     int scrollY = 0;
+    std::string customHtml; // Generated page (View Source / Page Info) restored on tab switch
 };
 
 struct SystemExtensionInfo {
@@ -531,6 +534,43 @@ public:
     void addWebBookmark(const std::string& title, const std::string& url);
     void setWebBookmarks(const std::vector<std::pair<std::string, std::string>>& items);
     std::vector<std::pair<std::string, std::string>> exportWebBookmarks() const;
+    bool openWebViewSource();   // Cmd+U: syntax-highlighted page source in a new tab
+    bool openWebPageInfo();     // Cmd+I (in MacWeb): Page Info report in a new tab
+    bool isWebHistoryOpen() const { return webHistoryOpen_; }
+    const std::vector<WebBookmark>& webHistory() const { return webHistory_; }
+    void clearWebHistory() { webHistory_.clear(); dirty_ = true; }
+
+    // Classic Mac Map Desk Accessory
+    int mapCityCount() const;
+    std::string mapCityName(int idx) const;
+    int mapSelectedCity() const { return mapCityIdx_; }
+    int mapHomeCity() const { return mapHomeIdx_; }
+    std::string mapLocationName() const { return mapLocName_; }
+    std::string mapHomeCityName() const { return mapCityName(mapHomeIdx_); }
+    double mapLatitude() const { return mapLat_; }
+    double mapLongitude() const { return mapLon_; }
+    int mapUtcOffsetHours() const { return mapTzOffset_; }
+    std::string mapLocalTimeString() const;
+    double mapDistanceFromHome(bool km) const;
+    bool mapUseKm() const { return mapUseKm_; }
+    const std::string& mapQuery() const { return mapQuery_; }
+    bool mapFindCity(const std::string& query);
+    void mapSetHomeToSelected();
+
+    // Mac OS 7.5.5 Macintosh Guide (Apple Guide)
+    void openMacintoshGuide();
+    int guideTab() const { return guideTab_; }
+    int guideTopic() const { return guideTopic_; }
+    int guideArticle() const { return guideArticle_; }
+    int guideArticleCount() const;
+    std::string guideArticleTitle(int idx) const;
+    const std::string& guideQuery() const { return guideQuery_; }
+    std::vector<int> guideSearchResults() const;
+    bool guideShowMe();
+    bool guideCoachMarkActive() const { return guideCoachTimer_ > 0; }
+
+    // Last built-in PowerPC launch request (e.g. "raytrace-ppc")
+    const std::string& lastBuiltinPPCRequest() const { return lastPPCRequest_; }
 
     // Mac OS 7.5.5 SimpleSound App inspection & controls
     const std::vector<AlertSoundEntry>& simpleSounds() const { return simpleSounds_; }
@@ -846,6 +886,29 @@ private:
     std::vector<WebBookmark> webBookmarks_;
     bool webBookmarksOpen_ = false;
     int webBookmarkHover_ = -1;
+    std::vector<WebBookmark> webHistory_; // Most-recent-first
+    bool webHistoryOpen_ = false;
+    int webHistoryHover_ = -1;
+    std::string lastPPCRequest_;
+
+    // Classic Mac Map DA state
+    int mapCityIdx_ = 0;      // -1 = arbitrary clicked location
+    int mapHomeIdx_ = 0;      // Cupertino
+    double mapLat_ = 0.0;
+    double mapLon_ = 0.0;
+    int mapTzOffset_ = 0;
+    std::string mapLocName_;
+    bool mapUseKm_ = false;
+    std::string mapQuery_;
+
+    // Macintosh Guide state
+    int guideTab_ = 0;        // 0 = Topics, 1 = Index, 2 = Look For
+    int guideTopic_ = 0;
+    int guideArticle_ = -1;   // -1 = browsing lists
+    std::string guideQuery_;
+    bool guideSearched_ = false;
+    int guideCoachTimer_ = 0;
+    MacRect guideCoachRect_{};
 
     // Mac OS 7.5.5 SimpleSound App state
     std::vector<AlertSoundEntry> simpleSounds_;
@@ -972,6 +1035,10 @@ private:
     void renderSimpleSound(const DeskWindow& w);
     void renderDiskFirstAid(const DeskWindow& w);
     void renderWebBookmarksDropdown();
+    void renderWebHistoryDropdown();
+    void renderMapDA(const DeskWindow& w);
+    void renderMacGuide(const DeskWindow& w);
+    void renderGuideCoachMark();
     void renderControlStripPopup();
     void renderOpenSubmenu();
     void renderWindowDragOutline();
@@ -1039,6 +1106,16 @@ private:
     void handleDiskFirstAidClick(const DeskWindow& w, int lx, int ly);
     MacRect webBookmarksDropdownRect() const;
     bool handleWebBookmarksClick(int x, int y);
+    MacRect webHistoryDropdownRect() const;
+    bool handleWebHistoryClick(int x, int y);
+    int webHistoryItemAt(int x, int y) const;
+    void noteWebHistoryVisit();
+    bool openWebGeneratedTab(const std::string& url, const std::string& html);
+    void handleMapClick(const DeskWindow& w, int lx, int ly);
+    void handleMapKey(uint8_t ascii);
+    void mapSelectCity(int idx);
+    void handleMacGuideClick(const DeskWindow& w, int lx, int ly);
+    void handleMacGuideKey(uint8_t ascii);
     void seedSimpleSounds();
     void seedDefaultBookmarks();
     void syncActiveWebTabFromEngine();
