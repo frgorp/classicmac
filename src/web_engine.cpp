@@ -87,10 +87,18 @@ dialog {
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
   z-index: 10000;
 }
-source, track { display: none; }
+source, track, datalist { display: none !important; }
 picture { display: inline; }
 textarea[rows="1"] { height: auto; }
-main, nav, header, footer, section, article, aside, figure, figcaption, hgroup, search { display: block; }
+figure { display: block; margin: 12px 20px; }
+figcaption { display: block; font-size: 0.9em; color: #525c70; margin-top: 4px; }
+blockquote { display: block; margin: 12px 24px; padding: 6px 12px; border-left: 3px solid #6b7fa3; color: #2b3446; background-color: #f6f8fc; }
+dl { display: block; margin: 10px 0; }
+dt { display: block; font-weight: bold; }
+dd { display: block; margin: 0 0 6px 28px; }
+output { display: inline; font-weight: 600; }
+time { display: inline; }
+main, nav, header, footer, section, article, aside, hgroup, search { display: block; }
 [hidden] { display: none !important; }
 )CSS";
 
@@ -129,10 +137,18 @@ dialog {
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
   z-index: 10000;
 }
-source, track { display: none; }
+source, track, datalist { display: none !important; }
 picture { display: inline; }
 textarea[rows="1"] { height: auto; }
-main, nav, header, footer, section, article, aside, figure, figcaption, hgroup, search { display: block; }
+figure { display: block; margin: 12px 20px; }
+figcaption { display: block; font-size: 0.9em; color: #525c70; margin-top: 4px; }
+blockquote { display: block; margin: 12px 24px; padding: 6px 12px; border-left: 3px solid #6b7fa3; color: #2b3446; background-color: #f6f8fc; }
+dl { display: block; margin: 10px 0; }
+dt { display: block; font-weight: bold; }
+dd { display: block; margin: 0 0 6px 28px; }
+output { display: inline; font-weight: 600; }
+time { display: inline; }
+main, nav, header, footer, section, article, aside, hgroup, search { display: block; }
 [hidden] { display: none !important; }
 )CSS";
 
@@ -1260,10 +1276,9 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
         if (shapeTag == "line") {
             SubPath sp;
             sp.closed = false;
-            sp.pts = {
-                {parseSvgLength(a.get("x1"), vbW, 0.0f), parseSvgLength(a.get("y1"), vbH, 0.0f)},
-                {parseSvgLength(a.get("x2"), vbW, 0.0f), parseSvgLength(a.get("y2"), vbH, 0.0f)}
-            };
+            sp.pts.reserve(2);
+            sp.pts.push_back({parseSvgLength(a.get("x1"), vbW, 0.0f), parseSvgLength(a.get("y1"), vbH, 0.0f)});
+            sp.pts.push_back({parseSvgLength(a.get("x2"), vbW, 0.0f), parseSvgLength(a.get("y2"), vbH, 0.0f)});
             return {std::move(sp)};
         }
         return {};
@@ -1835,11 +1850,312 @@ static std::string stripCssContentAltText(const std::string& css) {
     return out;
 }
 
-// Resolve simple calc(Apx +/- Bpx) expressions inside @media queries (used heavily by
-// Wikipedia/Wikimedia Vector 2022 e.g. `@media screen and (max-width: calc(1120px - 1px))`)
-// AND strip CSS Generated Content Level 3 alt-text (`/ "alt"`) so litehtml matches Chromium!
-static std::string preprocessCssMediaCalc(const std::string& rawCss) {
+// Recursive CSS math expression evaluator for min(...), max(...), clamp(min, val, max), and calc(...)
+// Resolving px, vw, vh, vmin, vmax, em, rem, pt, and % cleanly for litehtml.
+struct CssMathVal {
+    double num = 0.0;
+    bool isPercent = false;
+    bool valid = false;
+};
+
+static bool evalCssMathExpression(const std::string& expr, double vw, double vh, bool keepPercent, CssMathVal& out);
+
+static std::vector<std::string> splitCssTopLevelCommas(const std::string& s) {
+    std::vector<std::string> parts;
+    int depth = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '(') ++depth;
+        else if (s[i] == ')' && depth > 0) --depth;
+        else if (s[i] == ',' && depth == 0) {
+            parts.push_back(trimASCII(s.substr(start, i - start)));
+            start = i + 1;
+        }
+    }
+    parts.push_back(trimASCII(s.substr(start)));
+    return parts;
+}
+
+static bool parseCssMathNumber(const std::string& s, size_t& pos, double vw, double vh, bool keepPercent, CssMathVal& out) {
+    while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+    if (pos >= s.size()) return false;
+
+    // Handle nested min(...), max(...), clamp(...), calc(...)
+    if (std::isalpha(static_cast<unsigned char>(s[pos]))) {
+        size_t fStart = pos;
+        while (pos < s.size() && (std::isalnum(static_cast<unsigned char>(s[pos])) || s[pos] == '-')) ++pos;
+        std::string fname = toLowerASCII(s.substr(fStart, pos - fStart));
+        if (pos >= s.size() || s[pos] != '(') return false;
+        int depth = 1;
+        size_t argStart = pos + 1;
+        ++pos;
+        while (pos < s.size() && depth > 0) {
+            if (s[pos] == '(') ++depth;
+            else if (s[pos] == ')') --depth;
+            ++pos;
+        }
+        if (depth != 0) return false;
+        std::string inner = s.substr(argStart, (pos - 1) - argStart);
+        if (fname == "calc") {
+            return evalCssMathExpression(inner, vw, vh, keepPercent, out);
+        }
+        auto args = splitCssTopLevelCommas(inner);
+        if (args.empty()) return false;
+        // Check if every argument evaluates as pure percentage
+        bool allPct = true;
+        std::vector<CssMathVal> vals;
+        vals.reserve(args.size());
+        for (const auto& a : args) {
+            CssMathVal v;
+            if (!evalCssMathExpression(a, vw, vh, true, v)) return false;
+            if (!v.isPercent) allPct = false;
+            vals.push_back(v);
+        }
+        if (!allPct) {
+            vals.clear();
+            for (const auto& a : args) {
+                CssMathVal v;
+                if (!evalCssMathExpression(a, vw, vh, false, v)) return false;
+                vals.push_back(v);
+            }
+        }
+        out.isPercent = allPct && keepPercent;
+        out.valid = true;
+        if (fname == "min") {
+            double best = vals[0].num;
+            for (size_t i = 1; i < vals.size(); ++i) best = std::min(best, vals[i].num);
+            out.num = best;
+            return true;
+        }
+        if (fname == "max") {
+            double best = vals[0].num;
+            for (size_t i = 1; i < vals.size(); ++i) best = std::max(best, vals[i].num);
+            out.num = best;
+            return true;
+        }
+        if (fname == "clamp" && vals.size() == 3) {
+            out.num = std::max(vals[0].num, std::min(vals[1].num, vals[2].num));
+            return true;
+        }
+        return false;
+    }
+
+    if (s[pos] == '(') {
+        int depth = 1;
+        size_t innerStart = pos + 1;
+        ++pos;
+        while (pos < s.size() && depth > 0) {
+            if (s[pos] == '(') ++depth;
+            else if (s[pos] == ')') --depth;
+            ++pos;
+        }
+        if (depth != 0) return false;
+        return evalCssMathExpression(s.substr(innerStart, (pos - 1) - innerStart), vw, vh, keepPercent, out);
+    }
+
+    const char* startPtr = s.c_str() + pos;
+    char* endPtr = nullptr;
+    double val = std::strtod(startPtr, &endPtr);
+    if (endPtr == startPtr) return false;
+    pos = static_cast<size_t>(endPtr - s.c_str());
+
+    size_t uStart = pos;
+    if (pos < s.size() && s[pos] == '%') {
+        ++pos;
+    } else {
+        while (pos < s.size() && std::isalpha(static_cast<unsigned char>(s[pos]))) ++pos;
+    }
+    std::string unit = toLowerASCII(s.substr(uStart, pos - uStart));
+    out.valid = true;
+    out.isPercent = false;
+    if (unit.empty() || unit == "px") {
+        out.num = val;
+    } else if (unit == "%") {
+        if (keepPercent) { out.num = val; out.isPercent = true; }
+        else { out.num = val * (vw / 100.0); }
+    } else if (unit == "vw") {
+        out.num = val * (vw / 100.0);
+    } else if (unit == "vh") {
+        out.num = val * (vh / 100.0);
+    } else if (unit == "vmin") {
+        out.num = val * (std::min(vw, vh) / 100.0);
+    } else if (unit == "vmax") {
+        out.num = val * (std::max(vw, vh) / 100.0);
+    } else if (unit == "rem" || unit == "em") {
+        out.num = val * 16.0;
+    } else if (unit == "pt") {
+        out.num = val * (96.0 / 72.0);
+    } else if (unit == "ch") {
+        out.num = val * 8.0;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static bool evalCssMathExpression(const std::string& expr, double vw, double vh, bool keepPercent, CssMathVal& out) {
+    size_t pos = 0;
+    auto parseTerm = [&](CssMathVal& termOut) -> bool {
+        if (!parseCssMathNumber(expr, pos, vw, vh, keepPercent, termOut)) return false;
+        while (true) {
+            while (pos < expr.size() && std::isspace(static_cast<unsigned char>(expr[pos]))) ++pos;
+            if (pos >= expr.size() || (expr[pos] != '*' && expr[pos] != '/')) break;
+            char op = expr[pos++];
+            CssMathVal rhs;
+            if (!parseCssMathNumber(expr, pos, vw, vh, keepPercent, rhs)) return false;
+            if (op == '*') termOut.num *= rhs.num;
+            else {
+                if (std::fabs(rhs.num) < 1e-9) return false;
+                termOut.num /= rhs.num;
+            }
+            termOut.isPercent = termOut.isPercent || rhs.isPercent;
+        }
+        return true;
+    };
+    if (!parseTerm(out)) return false;
+    while (true) {
+        while (pos < expr.size() && std::isspace(static_cast<unsigned char>(expr[pos]))) ++pos;
+        if (pos >= expr.size() || (expr[pos] != '+' && expr[pos] != '-')) break;
+        char op = expr[pos++];
+        CssMathVal rhs;
+        if (!parseTerm(rhs)) return false;
+        if (out.isPercent != rhs.isPercent) {
+            if (keepPercent) return false;
+        }
+        out.num = (op == '+') ? (out.num + rhs.num) : (out.num - rhs.num);
+    }
+    while (pos < expr.size() && std::isspace(static_cast<unsigned char>(expr[pos]))) ++pos;
+    return pos == expr.size();
+}
+
+static std::string resolveCssMathFunctions(const std::string& css, double vw, double vh) {
+    std::string lcss = toLowerASCII(css);
+    if (lcss.find("min(") == std::string::npos &&
+        lcss.find("max(") == std::string::npos &&
+        lcss.find("clamp(") == std::string::npos) {
+        return css;
+    }
+    std::string out;
+    out.reserve(css.size());
+    size_t pos = 0;
+    while (pos < css.size()) {
+        // Find earliest min(, max(, or clamp(
+        size_t best = std::string::npos;
+        size_t nameLen = 0;
+        for (const char* kw : {"min(", "max(", "clamp("}) {
+            size_t kwLen = std::strlen(kw);
+            size_t f = lcss.find(kw, pos);
+            while (f != std::string::npos) {
+                bool okBefore = (f == 0);
+                if (!okBefore) {
+                    char prev = css[f - 1];
+                    okBefore = !(std::isalnum(static_cast<unsigned char>(prev)) || prev == '-' || prev == '_');
+                }
+                if (okBefore) {
+                    if (best == std::string::npos || f < best) { best = f; nameLen = kwLen; }
+                    break;
+                }
+                f = lcss.find(kw, f + 1);
+            }
+        }
+        if (best == std::string::npos) {
+            out.append(css, pos, css.size() - pos);
+            break;
+        }
+        out.append(css, pos, best - pos);
+        int depth = 1;
+        size_t j = best + nameLen;
+        while (j < css.size() && depth > 0) {
+            if (css[j] == '(') ++depth;
+            else if (css[j] == ')') --depth;
+            ++j;
+        }
+        if (depth != 0) {
+            out.append(css, best, css.size() - best);
+            break;
+        }
+        std::string fullCall = css.substr(best, j - best);
+        CssMathVal res;
+        size_t p0 = 0;
+        if (parseCssMathNumber(fullCall, p0, vw, vh, true, res) && p0 == fullCall.size() && res.valid) {
+            char buf[48];
+            const char* unit = res.isPercent ? "%" : "px";
+            if (std::fabs(res.num - std::round(res.num)) < 0.01) {
+                std::snprintf(buf, sizeof(buf), "%d%s", static_cast<int>(std::lround(res.num)), unit);
+            } else {
+                std::snprintf(buf, sizeof(buf), "%.2f%s", res.num, unit);
+            }
+            out += buf;
+        } else {
+            out += fullCall;
+        }
+        pos = j;
+    }
+    return out;
+}
+
+// Forward CSS `letter-spacing: <val>` via litehtml's inherited `text-emphasis-style` property
+// (`text-emphasis-style: "__mwls:<val>"`) so both text_width() and draw_text() honor exact letter spacing!
+static std::string rewriteCssLetterSpacing(const std::string& css) {
+    std::string lcss = toLowerASCII(css);
+    if (lcss.find("letter-spacing") == std::string::npos) return css;
+    std::string out;
+    out.reserve(css.size() + 64);
+    size_t pos = 0;
+    while (pos < css.size()) {
+        size_t lp = lcss.find("letter-spacing", pos);
+        if (lp == std::string::npos) {
+            out.append(css, pos, css.size() - pos);
+            break;
+        }
+        bool okBefore = (lp == 0);
+        if (!okBefore) {
+            char prev = css[lp - 1];
+            okBefore = (prev == '{' || prev == ';' || std::isspace(static_cast<unsigned char>(prev)));
+        }
+        size_t after = lp + 14;
+        while (after < css.size() && std::isspace(static_cast<unsigned char>(css[after]))) ++after;
+        if (!okBefore || after >= css.size() || css[after] != ':') {
+            out.append(css, pos, lp + 14 - pos);
+            pos = lp + 14;
+            continue;
+        }
+        size_t valStart = after + 1;
+        size_t valEnd = valStart;
+        while (valEnd < css.size() && css[valEnd] != ';' && css[valEnd] != '}') ++valEnd;
+        std::string rawVal = trimASCII(css.substr(valStart, valEnd - valStart));
+        std::string lowVal = toLowerASCII(rawVal);
+        bool imp = false;
+        size_t impPos = lowVal.find("!important");
+        if (impPos != std::string::npos) {
+            imp = true;
+            rawVal = trimASCII(rawVal.substr(0, impPos));
+        }
+        // Sanitize token to safe identifier characters
+        std::string token;
+        for (char ch : rawVal) {
+            if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '.' || ch == '-' || ch == '+') {
+                token.push_back(ch);
+            }
+        }
+        out.append(css, pos, lp - pos);
+        if (!token.empty()) {
+            out += "text-emphasis-style:__mwls_" + token + (imp ? " !important" : "");
+        } else {
+            out.append(css, lp, valEnd - lp);
+        }
+        pos = valEnd;
+    }
+    return out;
+}
+
+// Resolve @media calc(...), CSS Generated Content alt-text, min()/max()/clamp(), and letter-spacing!
+static std::string preprocessCssForLitehtml(const std::string& rawCss, int viewportW = 1024, int viewportH = 768) {
+    double vw = static_cast<double>(std::max(160, viewportW));
+    double vh = static_cast<double>(std::max(120, viewportH));
     std::string css = stripCssContentAltText(rawCss);
+    css = resolveCssMathFunctions(css, vw, vh);
+    css = rewriteCssLetterSpacing(css);
     if (css.find("calc(") == std::string::npos || css.find("@media") == std::string::npos) {
         return css;
     }
@@ -1859,7 +2175,6 @@ static std::string preprocessCssMediaCalc(const std::string& rawCss) {
             break;
         }
         std::string hdr = css.substr(mpos, brace - mpos);
-        // Resolve calc(Apx +/- Bpx) or calc(Aem +/- Bem) inside @media header
         std::string fixedHdr;
         size_t hi = 0;
         while (hi < hdr.size()) {
@@ -1869,7 +2184,6 @@ static std::string preprocessCssMediaCalc(const std::string& rawCss) {
                 break;
             }
             fixedHdr.append(hdr, hi, cpos - hi);
-            // Find matching ')'
             int depth = 1;
             size_t j = cpos + 5;
             while (j < hdr.size() && depth > 0) {
@@ -1904,6 +2218,97 @@ static std::string preprocessCssMediaCalc(const std::string& rawCss) {
         pos = brace + 1;
     }
     return out;
+}
+
+static std::string preprocessCssMediaCalc(const std::string& rawCss) {
+    return preprocessCssForLitehtml(rawCss, 1024, 768);
+}
+
+// Preprocess <style> blocks and inline style="..." attributes against live viewport (vw, vh)
+static std::string preprocessHtmlCssForLitehtml(const std::string& html, int viewportW, int viewportH) {
+    std::string lhtml = toLowerASCII(html);
+    bool hasStyleTag = (lhtml.find("<style") != std::string::npos);
+    bool hasMathOrLs = (lhtml.find("min(") != std::string::npos ||
+                        lhtml.find("max(") != std::string::npos ||
+                        lhtml.find("clamp(") != std::string::npos ||
+                        lhtml.find("letter-spacing") != std::string::npos);
+    bool hasStyleNeeds = hasStyleTag && (hasMathOrLs ||
+                        (lhtml.find("@media") != std::string::npos && lhtml.find("calc(") != std::string::npos) ||
+                        lhtml.find("content:") != std::string::npos);
+    if (!hasStyleNeeds && !hasMathOrLs) return html;
+
+    std::string work = html;
+    if (hasStyleNeeds) {
+        std::string fixed;
+        fixed.reserve(work.size() + 64);
+        size_t sp = 0;
+        while (sp < work.size()) {
+            size_t st = lhtml.find("<style", sp);
+            if (st == std::string::npos) {
+                fixed.append(work, sp, work.size() - sp);
+                break;
+            }
+            size_t gt = work.find('>', st);
+            if (gt == std::string::npos) {
+                fixed.append(work, sp, work.size() - sp);
+                break;
+            }
+            size_t en = lhtml.find("</style>", gt + 1);
+            if (en == std::string::npos) {
+                fixed.append(work, sp, work.size() - sp);
+                break;
+            }
+            fixed.append(work, sp, gt + 1 - sp);
+            fixed += preprocessCssForLitehtml(work.substr(gt + 1, en - (gt + 1)), viewportW, viewportH);
+            fixed.append(work, en, 8);
+            sp = en + 8;
+        }
+        work = std::move(fixed);
+        lhtml = toLowerASCII(work);
+    }
+
+    // Rewrite inline style="..." attributes containing min()/max()/clamp()/letter-spacing
+    if (lhtml.find("style=") != std::string::npos &&
+        (lhtml.find("min(") != std::string::npos || lhtml.find("max(") != std::string::npos ||
+         lhtml.find("clamp(") != std::string::npos || lhtml.find("letter-spacing") != std::string::npos)) {
+        std::string out;
+        out.reserve(work.size() + 64);
+        size_t p = 0;
+        while (p < work.size()) {
+            size_t stPos = lhtml.find("style=", p);
+            if (stPos == std::string::npos) {
+                out.append(work, p, work.size() - p);
+                break;
+            }
+            bool okBefore = (stPos == 0 || std::isspace(static_cast<unsigned char>(work[stPos - 1])));
+            size_t vs = stPos + 6;
+            if (!okBefore || vs >= work.size() || (work[vs] != '"' && work[vs] != '\'')) {
+                out.append(work, p, vs - p);
+                p = vs;
+                continue;
+            }
+            char q = work[vs];
+            size_t ve = work.find(q, vs + 1);
+            if (ve == std::string::npos) {
+                out.append(work, p, work.size() - p);
+                break;
+            }
+            std::string val = work.substr(vs + 1, ve - (vs + 1));
+            std::string lval = toLowerASCII(val);
+            if (lval.find("min(") != std::string::npos || lval.find("max(") != std::string::npos ||
+                lval.find("clamp(") != std::string::npos || lval.find("letter-spacing") != std::string::npos) {
+                std::string rewritten = preprocessCssForLitehtml(val, viewportW, viewportH);
+                out.append(work, p, vs + 1 - p);
+                out += rewritten;
+                out.push_back(q);
+            } else {
+                out.append(work, p, ve + 1 - p);
+            }
+            p = ve + 1;
+        }
+        work = std::move(out);
+    }
+    return work;
 }
 
 static bool hasAnyRadius(const litehtml::border_radiuses& r) {
@@ -3026,6 +3431,7 @@ public:
     Kind kind = Kind::Text;
     bool nativeCssButton = false;
     std::string ctrlName;
+    std::string listId;
     std::string value;
     std::string defaultValue;
     std::string placeholder;
@@ -3135,10 +3541,47 @@ public:
         return best;
     }
 
+    std::vector<SelectOption> datalistSuggestions(const std::shared_ptr<litehtml::document>& doc) const {
+        std::vector<SelectOption> out;
+        if (listId.empty() || !doc || !doc->root()) return out;
+        auto dl = doc->root()->select_one("#" + listId);
+        if (!dl) return out;
+        std::string needle = toLowerASCII(trimASCII(value));
+        std::function<void(const std::shared_ptr<litehtml::element>&)> walk =
+            [&](const std::shared_ptr<litehtml::element>& node) {
+                if (!node || out.size() >= 12) return;
+                for (const auto& ch : node->children()) {
+                    if (!ch || ch->is_text()) continue;
+                    const char* tn = ch->get_tagName();
+                    if (tn && toLowerASCII(tn) == "option") {
+                        std::string optVal = ch->get_attr("value", "");
+                        std::string rawTxt;
+                        ch->get_text(rawTxt);
+                        std::string optLbl = cleanOptionText(rawTxt);
+                        if (optVal.empty()) optVal = optLbl;
+                        if (optLbl.empty()) optLbl = optVal;
+                        if (!optVal.empty()) {
+                            std::string lv = toLowerASCII(optVal);
+                            std::string ll = toLowerASCII(optLbl);
+                            if (needle.empty() || lv.find(needle) != std::string::npos || ll.find(needle) != std::string::npos) {
+                                out.push_back({optVal, (optLbl != optVal) ? (optVal + " - " + optLbl) : optVal});
+                            }
+                        }
+                    } else {
+                        walk(ch);
+                    }
+                }
+            };
+        walk(dl);
+        return out;
+    }
+
     void parse_attributes() override {
         litehtml::html_tag::parse_attributes();
         const char* nm = get_attr("name");
         if (nm) ctrlName = nm;
+        const char* li = get_attr("list");
+        if (li) listId = li;
         const char* ph = get_attr("placeholder");
         if (ph) placeholder = ph;
         else {
@@ -3881,6 +4324,34 @@ private:
     QuickDrawHtmlContainer* owner_ = nullptr;
 };
 
+class ContentEditableElement : public litehtml::html_tag {
+public:
+    ContentEditableElement(const std::shared_ptr<litehtml::document>& doc,
+                           QuickDrawHtmlContainer* owner,
+                           const std::string& tagName,
+                           int idx)
+        : litehtml::html_tag(doc), editableIdx(idx), owner_(owner), tagName_(tagName) {}
+
+    int editableIdx = 0;
+    std::string text;
+    size_t cursor = 0;
+    bool focused = false;
+    bool edited = false;
+    bool textInitialized = false;
+    litehtml::position lastDocPos{0_px, 0_px, 0_px, 0_px};
+
+    void ensureTextInitialized();
+
+    void draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y, const litehtml::position* clip,
+              const litehtml::clipping* clip_chain, const std::shared_ptr<litehtml::render_item>& ri) override;
+
+    std::string dump_get_name() override { return tagName_; }
+
+private:
+    QuickDrawHtmlContainer* owner_ = nullptr;
+    std::string tagName_;
+};
+
 // =========================================================================
 // litehtml HEAD document_container backed by QuickDraw + TrueType + SVG
 // =========================================================================
@@ -3890,6 +4361,7 @@ struct WebFontHandle {
     int16_t bmpFontId = FONT_GENEVA;
     uint8_t bmpStyle  = STYLE_PLAIN;
     int decorationLine = 0;
+    litehtml::text_decoration_style decorationStyle = litehtml::text_decoration_style_solid;
     litehtml::web_color decorationColor = litehtml::web_color::current_color;
     float decorationThickness = 1.0f;
     TTFontMetrics cachedMetrics;
@@ -4117,19 +4589,27 @@ public:
     bool hasSpatialMask() const { return !maskStack.empty() || !clipPathStack.empty(); }
 
     std::vector<std::weak_ptr<FormControlElement>> formControls;
+    std::vector<std::weak_ptr<ContentEditableElement>> contentEditables;
     std::vector<std::weak_ptr<MediaElement>> mediaElements;
     std::vector<std::weak_ptr<DetailsElement>> detailsElements;
     std::vector<std::weak_ptr<SummaryElement>> summaryElements;
     int nextCanvasIdx = 0;
     int nextDetailsIdx = 0;
+    int nextEditableIdx = 0;
+    std::unordered_map<int, std::string> editableTexts;
     std::unordered_map<std::string, CanvasSurface> canvasSurfaces;
     std::weak_ptr<FormControlElement> focusedControl;
+    std::weak_ptr<ContentEditableElement> focusedEditable;
     std::weak_ptr<FormControlElement> openSelect;
     int openSelectScroll = 0;
     MacRect openSelectMenuVpRect{0, 0, 0, 0};
     int openSelectVisibleRows = 0;
     bool openSelectHasTopArrow = false;
     bool openSelectHasBotArrow = false;
+    int datalistSelIdx = -1;
+    bool datalistDismissed = false;
+    MacRect datalistMenuVpRect{0, 0, 0, 0};
+    std::vector<FormControlElement::SelectOption> activeDatalistItems;
     const IWidgetFramework* widgets = nullptr;
     std::function<void(const int16_t*, size_t, int, int)>* onAudioPcmRef = nullptr;
 
@@ -4375,8 +4855,25 @@ public:
         fh->ttSpec.italic = (descr.style == litehtml::font_style_italic);
 
         fh->decorationLine = descr.decoration_line;
+        fh->decorationStyle = descr.decoration_style;
         fh->decorationColor = descr.decoration_color;
         fh->decorationThickness = std::max(1.0f, sz / 14.0f);
+
+        // Parse CSS letter-spacing forwarded via text-emphasis-style: __mwls_<val>
+        if (descr.emphasis_style.rfind("__mwls_", 0) == 0) {
+            std::string raw = toLowerASCII(descr.emphasis_style.substr(7));
+            if (raw != "normal") {
+                char* ep = nullptr;
+                float v = std::strtof(raw.c_str(), &ep);
+                if (ep && ep != raw.c_str()) {
+                    std::string u(ep);
+                    if (u.empty() || u == "px") fh->ttSpec.letterSpacingPx = v;
+                    else if (u == "em")         fh->ttSpec.letterSpacingPx = v * sz;
+                    else if (u == "rem")        fh->ttSpec.letterSpacingPx = v * 16.0f;
+                    else if (u == "pt")         fh->ttSpec.letterSpacingPx = v * (96.0f / 72.0f);
+                }
+            }
+        }
 
         // Classic bitmap fallback mapping
         if (fh->ttSpec.family == TTFontFamily::Mono) fh->bmpFontId = FONT_MONACO;
@@ -4412,7 +4909,11 @@ public:
         if (fh->useTrueType) {
             return litehtml::pixel_t(TrueTypeFonts::instance().measureText(fh->ttSpec, text, std::strlen(text)));
         }
-        return litehtml::pixel_t(BitmapFonts::stringWidth(fh->bmpFontId, text, fh->bmpStyle));
+        float w = static_cast<float>(BitmapFonts::stringWidth(fh->bmpFontId, text, fh->bmpStyle));
+        if (std::fabs(fh->ttSpec.letterSpacingPx) > 0.01f) {
+            w = std::max(0.0f, w + fh->ttSpec.letterSpacingPx * static_cast<float>(std::strlen(text)));
+        }
+        return litehtml::pixel_t(w);
     }
 
     void draw_text(litehtml::uint_ptr, const char* text, const litehtml::draw_text_opt& opt) override {
@@ -4554,12 +5055,47 @@ public:
                 int gx0 = curSt.origin.h + static_cast<int>(std::lround(lx));
                 int gx1 = curSt.origin.h + static_cast<int>(std::lround(lx + w));
                 auto drawDecoLine = [&](int lineGy) {
-                    for (int dy = 0; dy < thick; ++dy) {
-                        int y = lineGy + dy;
-                        if (y < clipY0 || y >= clipY1) continue;
-                        int a = std::max(gx0, clipX0);
-                        int b = std::min(gx1, clipX1);
-                        for (int x = a; x < b; ++x) blendPixelFast(qd_, x, y, dcol, effAlpha);
+                    int a = std::max(gx0, clipX0);
+                    int b = std::min(gx1, clipX1);
+                    if (a >= b) return;
+                    auto putThickPx = [&](int x, int yBase) {
+                        for (int dy = 0; dy < thick; ++dy) {
+                            int y = yBase + dy;
+                            if (y >= clipY0 && y < clipY1) blendPixelFast(qd_, x, y, dcol, effAlpha);
+                        }
+                    };
+                    if (fh->decorationStyle == litehtml::text_decoration_style_dotted) {
+                        int step = std::max(2, thick);
+                        for (int x = a; x < b; ++x) {
+                            if (((x - gx0) / step) % 2 == 0) putThickPx(x, lineGy);
+                        }
+                    } else if (fh->decorationStyle == litehtml::text_decoration_style_dashed) {
+                        int dash = std::max(5, thick * 3);
+                        int period = dash + std::max(3, thick * 2);
+                        for (int x = a; x < b; ++x) {
+                            if (((x - gx0) % period) < dash) putThickPx(x, lineGy);
+                        }
+                    } else if (fh->decorationStyle == litehtml::text_decoration_style_double) {
+                        int gap = std::max(2, thick + 1);
+                        for (int x = a; x < b; ++x) {
+                            putThickPx(x, lineGy - 1);
+                            putThickPx(x, lineGy - 1 + gap);
+                        }
+                    } else if (fh->decorationStyle == litehtml::text_decoration_style_wavy) {
+                        // Smooth crisp triangular/sinusoidal wave for text-decoration-style: wavy
+                        constexpr float kWavePeriod = 6.0f;
+                        float amp = std::max(1.2f, static_cast<float>(thick) * 1.1f);
+                        for (int x = a; x < b; ++x) {
+                            float ph = static_cast<float>(x - gx0) * (2.0f * kPi / kWavePeriod);
+                            int wy = lineGy + static_cast<int>(std::lround(std::sin(ph) * amp));
+                            putThickPx(x, wy);
+                        }
+                    } else {
+                        for (int dy = 0; dy < thick; ++dy) {
+                            int y = lineGy + dy;
+                            if (y < clipY0 || y >= clipY1) continue;
+                            for (int x = a; x < b; ++x) blendPixelFast(qd_, x, y, dcol, effAlpha);
+                        }
                     }
                 };
                 if (fh->decorationLine & litehtml::text_decoration_line_underline) {
@@ -4584,8 +5120,21 @@ public:
             qd_.state().txMode = srcOr;
             qd_.setForeColor(col);
             int asc = BitmapFonts::fontAscent(qd_.state().txFont);
-            qd_.drawStringAt(static_cast<int16_t>(std::lround(lx)),
-                             static_cast<int16_t>(std::lround(ly + asc)), text);
+            if (fh && std::fabs(fh->ttSpec.letterSpacingPx) > 0.01f) {
+                float px = lx;
+                int16_t by = static_cast<int16_t>(std::lround(ly + asc));
+                for (const char* p = text; *p; ++p) {
+                    uint8_t ch = static_cast<uint8_t>(*p);
+                    if (ch < 32u) continue;
+                    std::string one(1, static_cast<char>(ch));
+                    qd_.drawStringAt(static_cast<int16_t>(std::lround(px)), by, one);
+                    px += static_cast<float>(BitmapFonts::charWidth(qd_.state().txFont, ch, qd_.state().txFace))
+                        + fh->ttSpec.letterSpacingPx;
+                }
+            } else {
+                qd_.drawStringAt(static_cast<int16_t>(std::lround(lx)),
+                                 static_cast<int16_t>(std::lround(ly + asc)), text);
+            }
             qd_.state() = saved;
         }
     }
@@ -5609,7 +6158,7 @@ public:
                 }
             }
         } else {
-            // Inset shadow paints inside the element's box
+            // Inset shadow paints inside the element's border box with shrunk inner radius & fast erfc LUT
             int x0 = std::max(cb.x0, static_cast<int>(std::floor(bx)));
             int y0 = std::max(cb.y0, static_cast<int>(std::floor(by)));
             int x1 = std::min(cb.x1, static_cast<int>(std::ceil(bx + bw)));
@@ -5619,7 +6168,31 @@ public:
             float sy = by + shadow.y.value() + spread;
             float sw = std::max(0.0f, bw - spread * 2.0f);
             float sh = std::max(0.0f, bh - spread * 2.0f);
+            litehtml::border_radiuses inRad = radius;
+            if (spread != 0.0f && hasAnyRadius(inRad)) {
+                auto adj = [spread](litehtml::pixel_t v) { return litehtml::pixel_t(std::max(0.0f, v.value() - spread)); };
+                inRad.top_left_x = adj(inRad.top_left_x); inRad.top_left_y = adj(inRad.top_left_y);
+                inRad.top_right_x = adj(inRad.top_right_x); inRad.top_right_y = adj(inRad.top_right_y);
+                inRad.bottom_left_x = adj(inRad.bottom_left_x); inRad.bottom_left_y = adj(inRad.bottom_left_y);
+                inRad.bottom_right_x = adj(inRad.bottom_right_x); inRad.bottom_right_y = adj(inRad.bottom_right_y);
+            }
+            static const std::array<float, 512> kInsetErfcLut = []() {
+                std::array<float, 512> lut{};
+                for (int i = 0; i < 512; ++i) {
+                    float u = -3.5f + (7.0f * static_cast<float>(i)) / 511.0f;
+                    lut[i] = 0.5f * std::erfc(u);
+                }
+                return lut;
+            }();
+            auto fastInsetErfc = [&](float u) -> float {
+                if (u <= -3.5f) return 1.0f;
+                if (u >= 3.5f)  return 0.0f;
+                return kInsetErfcLut[static_cast<size_t>((u + 3.5f) * (511.0f / 7.0f))];
+            };
+            float invSqrt2Sigma = 1.0f / (1.41421356f * sigma);
             bool needRoundClip = cb.hasRoundedClips() && !cb.isRectFullyInsideRoundedClips(x0, y0, x1, y1);
+            bool masked = hasSpatialMask();
+            bool hasFlt = hasActiveFilter();
             for (int gy = y0; gy < y1; ++gy) {
                 float fy = static_cast<float>(gy) + 0.5f;
                 for (int gx = x0; gx < x1; ++gx) {
@@ -5627,13 +6200,18 @@ public:
                     float sdBox = roundedRectSDF(fx, fy, bx, by, bw, bh, radius);
                     if (sdBox >= 0.5f) continue;
                     float insideMask = std::clamp(0.5f - sdBox, 0.0f, 1.0f);
-                    float sdIn = roundedRectSDF(fx, fy, sx, sy, sw, sh, radius);
+                    float sdIn = (sw <= 0.0f || sh <= 0.0f) ? 100.0f
+                                                            : roundedRectSDF(fx, fy, sx, sy, sw, sh, inRad);
                     float falloff = (blur < 0.5f) ? std::clamp(sdIn + 0.5f, 0.0f, 1.0f)
-                                                  : (0.5f * std::erfc(-sdIn / (1.41421356f * sigma)));
+                                                  : fastInsetErfc(-sdIn * invSqrt2Sigma);
                     float a = falloff * insideMask * maxAlpha;
                     if (a > 0.004f) {
                         if (needRoundClip) a *= cb.coverage(gx, gy);
-                        blendPixelFast(qd_, gx, gy, col, static_cast<uint8_t>(std::clamp(static_cast<int>(a * 255.0f + 0.5f), 0, 255)));
+                        if (masked) a *= sampleMaskStack(gx, gy);
+                        RGBColor c = col;
+                        uint8_t ea = static_cast<uint8_t>(std::clamp(static_cast<int>(a * 255.0f + 0.5f), 0, 255));
+                        if (hasFlt) applyActiveFilters(c, ea);
+                        if (ea > 0) blendPixelFast(qd_, gx, gy, c, ea);
                     }
                 }
             }
@@ -5873,7 +6451,7 @@ public:
         if (onNetworkEvent) onNetworkEvent("GET", resolved, resp, durMs);
         if (!resp.ok || resp.body.empty()) return;
         if (resp.body.size() > 2 * 1024 * 1024) return;
-        text = preprocessCssMediaCalc(resp.bodyAsString());
+        text = preprocessCssForLitehtml(resp.bodyAsString(), clientRect.width(), clientRect.height());
         baseurl = resp.finalUrl.empty() ? resolved : resp.finalUrl;
     }
 
@@ -5922,6 +6500,15 @@ public:
         }
         if (t == "fieldset") {
             return std::make_shared<FieldsetElement>(doc, this);
+        }
+        auto itCe = attributes.find("contenteditable");
+        if (itCe != attributes.end()) {
+            std::string ceVal = toLowerASCII(trimASCII(itCe->second));
+            if (ceVal.empty() || ceVal == "true" || ceVal == "plaintext-only") {
+                auto el = std::make_shared<ContentEditableElement>(doc, this, t, nextEditableIdx++);
+                contentEditables.push_back(el);
+                return el;
+            }
         }
         // Check for CSS `filter:` or `clip-path:` (inline style or propagated attributes)
         bool hasFx = false;
@@ -6663,6 +7250,161 @@ void FieldsetElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml
     paintBar(bdr.bottom, bw, bx0, by1 - bw, bx1, by1);
     paintBar(bdr.left,   lw, bx0, by0, bx0 + lw, by1);
     paintBar(bdr.right,  rw, bx1 - rw, by0, bx1, by1);
+}
+
+void ContentEditableElement::ensureTextInitialized() {
+    if (textInitialized) return;
+    textInitialized = true;
+    if (owner_) {
+        auto it = owner_->editableTexts.find(editableIdx);
+        if (it != owner_->editableTexts.end()) {
+            text = it->second;
+            edited = true;
+            cursor = text.size();
+            return;
+        }
+    }
+    std::string raw;
+    get_text(raw);
+    std::string out;
+    bool prevSpace = false;
+    for (char c : raw) {
+        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+        if (c == ' ') {
+            if (!out.empty() && !prevSpace) out.push_back(' ');
+            prevSpace = true;
+        } else {
+            out.push_back(c);
+            prevSpace = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    text = std::move(out);
+    cursor = text.size();
+}
+
+void ContentEditableElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y,
+                                  const litehtml::position* clip, const litehtml::clipping* clip_chain,
+                                  const std::shared_ptr<litehtml::render_item>& ri) {
+    if (!owner_ || !ri) return;
+    ensureTextInitialized();
+    litehtml::position bpos = ri->pos();
+    bpos.x += x - ri->padding_left() - ri->border_left();
+    bpos.y += y - ri->padding_top() - ri->border_top();
+    bpos.width += ri->padding_left() + ri->padding_right() + ri->border_left() + ri->border_right();
+    bpos.height += ri->padding_top() + ri->padding_bottom() + ri->border_top() + ri->border_bottom();
+    lastDocPos = bpos;
+    lastDocPos.y += litehtml::pixel_t(owner_->currentScrollY);
+
+    if (!edited) {
+        litehtml::html_tag::draw(hdc, x, y, clip, clip_chain, ri);
+    } else {
+        draw_background(hdc, x, y, clip, clip_chain, ri);
+        litehtml::borders bdr = css().get_borders();
+        if (bdr.is_visible()) {
+            owner_->draw_borders(hdc, bdr, bpos, false, clip_chain);
+        }
+        if (!owner_->skipPaint) {
+            int tdx = 0, tdy = 0;
+            owner_->currentTranslate(tdx, tdy);
+            ActiveClipBox cb = computeClipBox(owner_->qd(), owner_->originOffsetX + tdx, owner_->originOffsetY + tdy, clip_chain);
+            float cx = static_cast<float>(owner_->originOffsetX + tdx) + ri->pos().x.value() + x.value();
+            float cy = static_cast<float>(owner_->originOffsetY + tdy) + ri->pos().y.value() + y.value();
+            float cw = std::max(16.0f, ri->pos().width.value());
+            float ch = std::max(16.0f, ri->pos().height.value());
+            auto colW = css().get_color();
+            RGBColor fg = owner_->qd().colorMode() ? RGBColor{colW.red, colW.green, colW.blue} : RGBColor{0, 0, 0};
+            auto* fh = reinterpret_cast<WebFontHandle*>(css().get_font());
+            float lineH = fh ? std::max(14.0f, fh->cachedMetrics.height) : 16.0f;
+            float asc = fh ? fh->cachedMetrics.ascent : 12.0f;
+
+            std::vector<std::pair<std::string, size_t>> lines;
+            size_t i = 0;
+            while (i <= text.size()) {
+                size_t nl = text.find('\n', i);
+                if (nl == std::string::npos) nl = text.size();
+                lines.push_back({text.substr(i, nl - i), i});
+                if (nl == text.size()) break;
+                i = nl + 1;
+            }
+
+            GrafState saved = owner_->qd().state();
+            int gx0 = std::max(cb.x0, saved.origin.h + static_cast<int>(std::floor(cx)));
+            int gy0 = std::max(cb.y0, saved.origin.v + static_cast<int>(std::floor(cy)));
+            int gx1 = std::min(cb.x1, saved.origin.h + static_cast<int>(std::ceil(cx + cw)));
+            int gy1 = std::min(cb.y1, saved.origin.v + static_cast<int>(std::ceil(cy + ch)));
+            if (gx0 < gx1 && gy0 < gy1) {
+                owner_->qd().setClipRect({static_cast<int16_t>(gy0), static_cast<int16_t>(gx0),
+                                          static_cast<int16_t>(gy1), static_cast<int16_t>(gx1)});
+                auto& tt = TrueTypeFonts::instance();
+                for (size_t li = 0; li < lines.size(); ++li) {
+                    const std::string& ln = lines[li].first;
+                    float ly = cy + static_cast<float>(li) * lineH;
+                    if (!ln.empty()) {
+                        if (fh && fh->useTrueType) {
+                            tt.drawText(owner_->qd(), fh->ttSpec, ln.data(), ln.size(), cx, ly + asc, fg, 255);
+                        } else {
+                            owner_->qd().state().txFont = fh ? fh->bmpFontId : static_cast<int16_t>(FONT_GENEVA);
+                            owner_->qd().state().txFace = fh ? fh->bmpStyle : static_cast<uint8_t>(STYLE_PLAIN);
+                            owner_->qd().state().txMode = srcOr;
+                            owner_->qd().setForeColor(fg);
+                            owner_->qd().drawStringAt(static_cast<int16_t>(std::lround(cx)),
+                                                      static_cast<int16_t>(std::lround(ly + BitmapFonts::fontAscent(owner_->qd().state().txFont))), ln);
+                        }
+                        if (owner_->textRuns.size() < 4096) {
+                            QuickDrawHtmlContainer::RenderedTextRun rr;
+                            rr.text = ln;
+                            rr.vpX = ri->pos().x.value() + x.value();
+                            rr.vpY = ri->pos().y.value() + y.value() + static_cast<float>(li) * lineH;
+                            rr.docX = rr.vpX;
+                            rr.docY = rr.vpY + static_cast<float>(owner_->currentScrollY);
+                            rr.width = (fh && fh->useTrueType)
+                                ? tt.measureText(fh->ttSpec, ln.data(), ln.size())
+                                : static_cast<float>(BitmapFonts::stringWidth(fh ? fh->bmpFontId : static_cast<int16_t>(FONT_GENEVA), ln));
+                            rr.height = lineH;
+                            rr.useTrueType = (fh && fh->useTrueType);
+                            if (fh) { rr.ttSpec = fh->ttSpec; rr.bmpFontId = fh->bmpFontId; rr.bmpStyle = fh->bmpStyle; }
+                            owner_->textRuns.push_back(std::move(rr));
+                        }
+                    }
+                    if (focused && cursor >= lines[li].second && cursor <= lines[li].second + ln.size()) {
+                        size_t colOff = cursor - lines[li].second;
+                        float caretOff = (fh && fh->useTrueType)
+                            ? tt.measureText(fh->ttSpec, ln.data(), colOff)
+                            : static_cast<float>(BitmapFonts::stringWidth(fh ? fh->bmpFontId : static_cast<int16_t>(FONT_GENEVA), ln.substr(0, colOff)));
+                        int cgx = saved.origin.h + static_cast<int>(std::lround(cx + caretOff));
+                        int cgy0 = saved.origin.v + static_cast<int>(std::lround(ly));
+                        int cgy1 = std::min(gy1, cgy0 + static_cast<int>(std::lround(lineH)));
+                        for (int py = std::max(gy0, cgy0); py < cgy1; ++py) {
+                            if (cgx >= gx0 && cgx < gx1) blendPixelFast(owner_->qd(), cgx, py, {26, 115, 232}, 255);
+                        }
+                    }
+                }
+            }
+            owner_->qd().state() = saved;
+        }
+    }
+
+    if (focused && !owner_->skipPaint) {
+        int tdx = 0, tdy = 0;
+        owner_->currentTranslate(tdx, tdy);
+        ActiveClipBox cb = computeClipBox(owner_->qd(), owner_->originOffsetX + tdx, owner_->originOffsetY + tdy, clip_chain);
+        int gxOff = owner_->qd().state().origin.h + owner_->originOffsetX + tdx;
+        int gyOff = owner_->qd().state().origin.v + owner_->originOffsetY + tdy;
+        int rx0 = gxOff + static_cast<int>(std::lround(bpos.x.value())) - 1;
+        int ry0 = gyOff + static_cast<int>(std::lround(bpos.y.value())) - 1;
+        int rx1 = gxOff + static_cast<int>(std::lround(bpos.x.value() + bpos.width.value())) + 1;
+        int ry1 = gyOff + static_cast<int>(std::lround(bpos.y.value() + bpos.height.value())) + 1;
+        RGBColor fcol = owner_->qd().colorMode() ? RGBColor{26, 115, 232} : RGBColor{0, 0, 0};
+        for (int gx = std::max(cb.x0, rx0); gx < std::min(cb.x1, rx1); ++gx) {
+            if (ry0 >= cb.y0 && ry0 < cb.y1) blendPixelFast(owner_->qd(), gx, ry0, fcol, 255);
+            if (ry1 - 1 >= cb.y0 && ry1 - 1 < cb.y1) blendPixelFast(owner_->qd(), gx, ry1 - 1, fcol, 255);
+        }
+        for (int gy = std::max(cb.y0, ry0); gy < std::min(cb.y1, ry1); ++gy) {
+            if (rx0 >= cb.x0 && rx0 < cb.x1) blendPixelFast(owner_->qd(), rx0, gy, fcol, 255);
+            if (rx1 - 1 >= cb.x0 && rx1 - 1 < cb.x1) blendPixelFast(owner_->qd(), rx1 - 1, gy, fcol, 255);
+        }
+    }
 }
 
 // =========================================================================
@@ -8134,55 +8876,205 @@ static const char* kWebApiPolyfillJS = R"JS(
   g.btoa = function(s) { return g.__macweb_btoa(String(s)); };
   g.atob = function(s) { return g.__macweb_atob(String(s)); };
   g.performance = { now: function() { return g.__macweb_perf_now(); } };
+  g.queueMicrotask = function(fn) {
+    if (typeof fn !== 'function') throw new TypeError('queueMicrotask callback must be a function');
+    Promise.resolve().then(fn);
+  };
+  g.structuredClone = function(val) {
+    var seenK = [], seenV = [];
+    function clone(x) {
+      if (x === null || typeof x !== 'object') return x;
+      var idx = seenK.indexOf(x);
+      if (idx >= 0) return seenV[idx];
+      if (x instanceof Date) return new Date(x.getTime());
+      if (x instanceof RegExp) return new RegExp(x.source, x.flags);
+      if (x instanceof ArrayBuffer) {
+        var ab = new ArrayBuffer(x.byteLength);
+        new Uint8Array(ab).set(new Uint8Array(x));
+        return ab;
+      }
+      if (ArrayBuffer.isView(x)) {
+        var cAb = clone(x.buffer);
+        return new x.constructor(cAb, x.byteOffset, x.length);
+      }
+      if (Array.isArray(x)) {
+        var arr = [];
+        seenK.push(x); seenV.push(arr);
+        for (var i = 0; i < x.length; i++) arr[i] = clone(x[i]);
+        return arr;
+      }
+      if (typeof Map === 'function' && x instanceof Map) {
+        var mp = new Map();
+        seenK.push(x); seenV.push(mp);
+        x.forEach(function(v, k) { mp.set(clone(k), clone(v)); });
+        return mp;
+      }
+      if (typeof Set === 'function' && x instanceof Set) {
+        var st = new Set();
+        seenK.push(x); seenV.push(st);
+        x.forEach(function(v) { st.add(clone(v)); });
+        return st;
+      }
+      var obj = {};
+      seenK.push(x); seenV.push(obj);
+      var ks = Object.keys(x);
+      for (var j = 0; j < ks.length; j++) obj[ks[j]] = clone(x[ks[j]]);
+      return obj;
+    }
+    return clone(val);
+  };
 
-  function URLSearchParams(init) {
+  function URLSearchParams(init, onChange) {
     this._pairs = [];
+    this._onChange = typeof onChange === 'function' ? onChange : null;
     if (typeof init === 'string') {
       var s = init.charAt(0) === '?' ? init.slice(1) : init;
       if (s) s.split('&').forEach(function(p) {
+        if (!p) return;
         var idx = p.indexOf('=');
-        var k = idx >= 0 ? decodeURIComponent(p.slice(0, idx).replace(/\+/g, ' ')) : decodeURIComponent(p);
+        var k = idx >= 0 ? decodeURIComponent(p.slice(0, idx).replace(/\+/g, ' ')) : decodeURIComponent(p.replace(/\+/g, ' '));
         var v = idx >= 0 ? decodeURIComponent(p.slice(idx + 1).replace(/\+/g, ' ')) : '';
         this._pairs.push([k, v]);
       }, this);
+    } else if (init instanceof URLSearchParams) {
+      for (var i = 0; i < init._pairs.length; i++) this._pairs.push([init._pairs[i][0], init._pairs[i][1]]);
+    } else if (Array.isArray(init)) {
+      for (var j = 0; j < init.length; j++) if (init[j] && init[j].length >= 2) this._pairs.push([String(init[j][0]), String(init[j][1])]);
+    } else if (init && typeof init === 'object') {
+      var ks = Object.keys(init);
+      for (var m = 0; m < ks.length; m++) this._pairs.push([ks[m], String(init[ks[m]])]);
     }
   }
+  URLSearchParams.prototype._notify = function() { if (this._onChange) this._onChange(); };
   URLSearchParams.prototype.get = function(k) {
-    for (var i = 0; i < this._pairs.length; i++) if (this._pairs[i][0] === k) return this._pairs[i][1];
+    var sk = String(k);
+    for (var i = 0; i < this._pairs.length; i++) if (this._pairs[i][0] === sk) return this._pairs[i][1];
     return null;
   };
+  URLSearchParams.prototype.getAll = function(k) {
+    var out = [], sk = String(k);
+    for (var i = 0; i < this._pairs.length; i++) if (this._pairs[i][0] === sk) out.push(this._pairs[i][1]);
+    return out;
+  };
   URLSearchParams.prototype.set = function(k, v) {
-    for (var i = 0; i < this._pairs.length; i++) if (this._pairs[i][0] === k) { this._pairs[i][1] = String(v); return; }
-    this._pairs.push([String(k), String(v)]);
+    var sk = String(k), sv = String(v), found = false, next = [];
+    for (var i = 0; i < this._pairs.length; i++) {
+      if (this._pairs[i][0] === sk) {
+        if (!found) { next.push([sk, sv]); found = true; }
+      } else {
+        next.push(this._pairs[i]);
+      }
+    }
+    if (!found) next.push([sk, sv]);
+    this._pairs = next;
+    this._notify();
   };
-  URLSearchParams.prototype.append = function(k, v) { this._pairs.push([String(k), String(v)]); };
-  URLSearchParams.prototype.delete = function(k) {
-    this._pairs = this._pairs.filter(function(p) { return p[0] !== k; });
+  URLSearchParams.prototype.append = function(k, v) { this._pairs.push([String(k), String(v)]); this._notify(); };
+  URLSearchParams.prototype.delete = function(k, val) {
+    var sk = String(k);
+    this._pairs = this._pairs.filter(function(p) {
+      if (p[0] !== sk) return true;
+      return val !== undefined ? (p[1] !== String(val)) : false;
+    });
+    this._notify();
   };
-  URLSearchParams.prototype.has = function(k) { return this.get(k) !== null; };
+  URLSearchParams.prototype.has = function(k, val) {
+    var sk = String(k);
+    for (var i = 0; i < this._pairs.length; i++) {
+      if (this._pairs[i][0] === sk && (val === undefined || this._pairs[i][1] === String(val))) return true;
+    }
+    return false;
+  };
+  URLSearchParams.prototype.keys = function() { return this._pairs.map(function(p) { return p[0]; }); };
+  URLSearchParams.prototype.values = function() { return this._pairs.map(function(p) { return p[1]; }); };
+  URLSearchParams.prototype.entries = function() { return this._pairs.map(function(p) { return [p[0], p[1]]; }); };
+  URLSearchParams.prototype.forEach = function(cb) {
+    for (var i = 0; i < this._pairs.length; i++) cb(this._pairs[i][1], this._pairs[i][0], this);
+  };
+  URLSearchParams.prototype.sort = function() {
+    this._pairs.sort(function(a, b) { return a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0); });
+    this._notify();
+  };
   URLSearchParams.prototype.toString = function() {
-    return this._pairs.map(function(p) { return encodeURIComponent(p[0]) + '=' + encodeURIComponent(p[1]); }).join('&');
+    return this._pairs.map(function(p) {
+      return encodeURIComponent(p[0]).replace(/%20/g, '+') + '=' + encodeURIComponent(p[1]).replace(/%20/g, '+');
+    }).join('&');
   };
+  Object.defineProperty(URLSearchParams.prototype, 'size', { get: function() { return this._pairs.length; } });
   g.URLSearchParams = URLSearchParams;
 
-  g.URL = function(href, base) {
-    var s = String(href || '');
-    if (base && s.indexOf('://') < 0) {
-      var m = String(base).match(/^([a-z]+:\/\/[^\/]+)/i);
-      if (m) s = (s.charAt(0) === '/') ? (m[1] + s) : (m[1] + '/' + s);
+  function normalizePathSegments(p) {
+    var segs = p.split('/');
+    var out = [];
+    for (var i = 0; i < segs.length; i++) {
+      var seg = segs[i];
+      if (seg === '' && i === 0) continue;
+      if (seg === '.') continue;
+      if (seg === '..') { if (out.length > 0) out.pop(); continue; }
+      out.push(seg);
     }
-    this.href = s;
-    var parts = s.match(/^([a-z]+:)\/\/([^\/?#]+)([^?#]*)(\?[^#]*)?(#.*)?$/i) || [];
-    this.protocol = parts[1] || 'https:';
-    this.host = parts[2] || '';
-    this.hostname = this.host.split(':')[0];
-    this.port = this.host.split(':')[1] || '';
-    this.pathname = parts[3] || '/';
-    this.search = parts[4] || '';
-    this.hash = parts[5] || '';
-    this.origin = this.protocol + '//' + this.host;
-    this.searchParams = new URLSearchParams(this.search);
-    this.toString = function() { return this.href; };
+    return '/' + out.join('/');
+  }
+
+  g.URL = function(href, base) {
+    var self = this;
+    var s = String(href === undefined ? '' : href).trim();
+    if (base !== undefined && base !== null && !/^[a-z][a-z0-9+.-]*:/i.test(s)) {
+      var b = (base instanceof g.URL) ? base : new g.URL(String(base));
+      if (s.indexOf('//') === 0) {
+        s = b.protocol + s;
+      } else if (s.charAt(0) === '/') {
+        s = b.origin + s;
+      } else if (s.charAt(0) === '?') {
+        s = b.origin + b.pathname + s;
+      } else if (s.charAt(0) === '#') {
+        s = b.origin + b.pathname + b.search + s;
+      } else if (s === '') {
+        s = b.href;
+      } else {
+        var dir = b.pathname.replace(/[^\/]*$/, '');
+        s = b.origin + normalizePathSegments(dir + s);
+      }
+    }
+    var m = s.match(/^([a-z][a-z0-9+.-]*:)(?:\/\/(?:([^:@\/?#]*)(?::([^@\/?#]*))?@)?([^\/?#]*))?([^?#]*)(\?[^#]*)?(#.*)?$/i);
+    if (!m) throw new TypeError('Invalid URL: ' + s);
+    var _protocol = m[1].toLowerCase();
+    var _username = m[2] || '';
+    var _password = m[3] || '';
+    var _hostPort = m[4] || '';
+    var hpIdx = _hostPort.lastIndexOf(':');
+    var _hostname = (hpIdx >= 0) ? _hostPort.slice(0, hpIdx).toLowerCase() : _hostPort.toLowerCase();
+    var _port = (hpIdx >= 0) ? _hostPort.slice(hpIdx + 1) : '';
+    if ((_protocol === 'http:' && _port === '80') || (_protocol === 'https:' && _port === '443')) _port = '';
+    var _pathname = m[5] || (_hostPort ? '/' : '');
+    if (_hostPort && _pathname.indexOf('/.') >= 0) _pathname = normalizePathSegments(_pathname);
+    var _search = m[6] || '';
+    var _hash = m[7] || '';
+    var _sp = new URLSearchParams(_search, function() {
+      var q = _sp.toString();
+      _search = q ? ('?' + q) : '';
+    });
+    function buildHref() {
+      var auth = _username ? (_username + (_password ? ':' + _password : '') + '@') : '';
+      var hostPart = _hostname ? ('//' + auth + _hostname + (_port ? ':' + _port : '')) : '';
+      return _protocol + hostPart + _pathname + _search + _hash;
+    }
+    Object.defineProperties(self, {
+      protocol: { enumerable: true, get: function() { return _protocol; }, set: function(v) { var sv = String(v).toLowerCase(); _protocol = sv.slice(-1) === ':' ? sv : (sv + ':'); } },
+      username: { enumerable: true, get: function() { return _username; }, set: function(v) { _username = String(v); } },
+      password: { enumerable: true, get: function() { return _password; }, set: function(v) { _password = String(v); } },
+      hostname: { enumerable: true, get: function() { return _hostname; }, set: function(v) { _hostname = String(v).toLowerCase(); } },
+      port:     { enumerable: true, get: function() { return _port; }, set: function(v) { _port = String(v).replace(/[^0-9]/g, ''); } },
+      host:     { enumerable: true, get: function() { return _hostname + (_port ? ':' + _port : ''); }, set: function(v) { var sv = String(v); var i = sv.lastIndexOf(':'); _hostname = (i >= 0 ? sv.slice(0, i) : sv).toLowerCase(); _port = i >= 0 ? sv.slice(i + 1) : ''; } },
+      pathname: { enumerable: true, get: function() { return _pathname; }, set: function(v) { var sv = String(v); _pathname = sv.charAt(0) === '/' ? sv : ('/' + sv); } },
+      search:   { enumerable: true, get: function() { return _search; }, set: function(v) { var sv = String(v || ''); _search = sv ? (sv.charAt(0) === '?' ? sv : ('?' + sv)) : ''; _sp._pairs = new URLSearchParams(_search)._pairs; } },
+      hash:     { enumerable: true, get: function() { return _hash; }, set: function(v) { var sv = String(v || ''); _hash = sv ? (sv.charAt(0) === '#' ? sv : ('#' + sv)) : ''; } },
+      origin:   { enumerable: true, get: function() { return _hostname ? (_protocol + '//' + _hostname + (_port ? ':' + _port : '')) : 'null'; } },
+      searchParams: { enumerable: true, get: function() { return _sp; } },
+      href:     { enumerable: true, get: buildHref, set: function(v) { var nu = new g.URL(v); _protocol = nu.protocol; _username = nu.username; _password = nu.password; _hostname = nu.hostname; _port = nu.port; _pathname = nu.pathname; _search = nu.search; _hash = nu.hash; _sp._pairs = new URLSearchParams(_search)._pairs; } }
+    });
+    self.toString = buildHref;
+    self.toJSON = buildHref;
   };
 
   if (g.location && g.location.href) {
@@ -8367,23 +9259,28 @@ static const char* kWebApiPolyfillJS = R"JS(
   };
   g.TextDecoder = TextDecoder;
 
-  // Real Event / CustomEvent + EventTarget mixin (addEventListener / removeEventListener / dispatchEvent)
+  // Real Event / CustomEvent + EventTarget mixin (addEventListener / removeEventListener / dispatchEvent bubbling!)
   g.Event = function(type, opts) {
     this.type = String(type || '');
     this.bubbles = !!(opts && opts.bubbles);
     this.cancelable = !!(opts && opts.cancelable);
     this.defaultPrevented = false;
     this._stopped = false;
+    this._stoppedImmediate = false;
     this.target = null;
     this.currentTarget = null;
-    this.preventDefault = function() { this.defaultPrevented = true; };
+    this.eventPhase = 0;
+    this.timeStamp = g.performance.now();
+    this.preventDefault = function() { if (this.cancelable) this.defaultPrevented = true; };
     this.stopPropagation = function() { this._stopped = true; };
-    this.stopImmediatePropagation = function() { this._stopped = true; };
+    this.stopImmediatePropagation = function() { this._stopped = true; this._stoppedImmediate = true; };
   };
   g.CustomEvent = function(type, opts) {
     g.Event.call(this, type, opts);
     this.detail = opts ? opts.detail : null;
   };
+  g.CustomEvent.prototype = Object.create(g.Event.prototype);
+  g.CustomEvent.prototype.constructor = g.CustomEvent;
 
   function attachEventTarget(obj) {
     obj.__listeners = Object.create(null);
@@ -8406,23 +9303,26 @@ static const char* kWebApiPolyfillJS = R"JS(
       if (!ev.target) ev.target = this;
       var cur = this;
       var depth = 0;
-      while (cur && depth < 16) {
+      while (cur && depth < 32) {
         ev.currentTarget = cur;
+        ev.eventPhase = (cur === ev.target) ? 2 : 3;
         var onProp = cur['on' + t];
         if (typeof onProp === 'function') {
           try { onProp.call(cur, ev); } catch (e) { g.console.error('[Event] ' + e); }
         }
         var arr = cur.__listeners && cur.__listeners[t] ? cur.__listeners[t].slice() : null;
-        if (arr) {
+        if (arr && !ev._stoppedImmediate) {
           for (var i = 0; i < arr.length; i++) {
             try { arr[i].call(cur, ev); } catch (e) { g.console.error('[Event] ' + e); }
+            if (ev._stoppedImmediate) break;
           }
         }
-        if (ev._stopped || !ev.bubbles) break;
+        if (ev._stopped || ev._stoppedImmediate || !ev.bubbles) break;
         if (cur === g) break;
         cur = cur.parentNode || (cur === g.document ? g : g.document);
         depth++;
       }
+      ev.eventPhase = 0;
       return !ev.defaultPrevented;
     };
   }
@@ -8768,6 +9668,105 @@ static const char* kWebApiPolyfillJS = R"JS(
     }
   }
 
+  function matchCompoundSelector(el, comp) {
+    if (!el || el.nodeType !== 1 || !comp) return false;
+    var s = comp.trim();
+    if (!s || s === '*') return true;
+    var idx = 0;
+    if (/^[a-z0-9_-]/i.test(s)) {
+      var tm = s.match(/^([a-z0-9_-]+)/i);
+      if (tm) {
+        if (el.tagName !== tm[1].toUpperCase()) return false;
+        idx = tm[1].length;
+      }
+    }
+    while (idx < s.length) {
+      var ch = s.charAt(idx);
+      if (ch === '#') {
+        var im = s.slice(idx + 1).match(/^([a-z0-9_-]+)/i);
+        if (!im || el.id !== im[1]) return false;
+        idx += 1 + im[1].length;
+      } else if (ch === '.') {
+        var cm = s.slice(idx + 1).match(/^([a-z0-9_-]+)/i);
+        if (!cm || !el.classList || !el.classList.contains(cm[1])) return false;
+        idx += 1 + cm[1].length;
+      } else if (ch === '[') {
+        var closeB = s.indexOf(']', idx + 1);
+        if (closeB < 0) return false;
+        var inside = s.slice(idx + 1, closeB).trim();
+        var eq = inside.indexOf('=');
+        if (eq < 0) {
+          if (!el.hasAttribute || !el.hasAttribute(inside)) return false;
+        } else {
+          var ak = inside.slice(0, eq).trim();
+          var av = inside.slice(eq + 1).trim().replace(/^["']|["']$/g, '');
+          if (!el.getAttribute || el.getAttribute(ak) !== av) return false;
+        }
+        idx = closeB + 1;
+      } else {
+        idx++;
+      }
+    }
+    return true;
+  }
+
+  function matchSingleSelector(el, sel) {
+    var tokens = sel.trim().replace(/\s*>\s*/g, ' > ').split(/\s+/).filter(Boolean);
+    if (!tokens.length) return false;
+    var ti = tokens.length - 1;
+    if (!matchCompoundSelector(el, tokens[ti])) return false;
+    ti--;
+    var cur = el;
+    while (ti >= 0) {
+      var direct = false;
+      if (tokens[ti] === '>') { direct = true; ti--; if (ti < 0) return false; }
+      var want = tokens[ti];
+      if (direct) {
+        cur = cur.parentNode;
+        if (!cur || cur.nodeType !== 1 || !matchCompoundSelector(cur, want)) return false;
+      } else {
+        var found = null;
+        var p = cur.parentNode;
+        while (p && p.nodeType === 1) {
+          if (matchCompoundSelector(p, want)) { found = p; break; }
+          p = p.parentNode;
+        }
+        if (!found) return false;
+        cur = found;
+      }
+      ti--;
+    }
+    return true;
+  }
+
+  function matchSelector(el, selStr) {
+    if (!el || el.nodeType !== 1 || typeof selStr !== 'string') return false;
+    var parts = selStr.split(',');
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i].trim();
+      if (p && matchSingleSelector(el, p)) return true;
+    }
+    return false;
+  }
+
+  function querySubtree(root, sel, all) {
+    var out = [];
+    function walk(n) {
+      if (!n || !n.children) return false;
+      for (var i = 0; i < n.children.length; i++) {
+        var ch = n.children[i];
+        if (matchSelector(ch, sel)) {
+          out.push(ch);
+          if (!all) return true;
+        }
+        if (walk(ch) && !all) return true;
+      }
+      return false;
+    }
+    walk(root);
+    return all ? out : (out[0] || null);
+  }
+
   function makeElement(tag) {
     var upper = String(tag || 'DIV').toUpperCase();
     var _innerHTML = '';
@@ -8941,8 +9940,43 @@ static const char* kWebApiPolyfillJS = R"JS(
           this.insertBefore(typeof a === 'string' ? doc.createTextNode(a) : a, first);
         }
       },
-      querySelector: function(sel) { return doc.querySelector(sel); },
-      querySelectorAll: function(sel) { return doc.querySelectorAll(sel); },
+      matches: function(sel) { return matchSelector(this, sel); },
+      closest: function(sel) {
+        var cur = this;
+        var depth = 0;
+        while (cur && cur.nodeType === 1 && depth < 64) {
+          if (matchSelector(cur, sel)) return cur;
+          cur = cur.parentNode;
+          depth++;
+        }
+        return null;
+      },
+      insertAdjacentHTML: function(position, htmlStr) {
+        var pos = String(position || '').toLowerCase();
+        var hs = String(htmlStr === undefined || htmlStr === null ? '' : htmlStr);
+        if (pos === 'afterbegin') {
+          this.innerHTML = hs + this.innerHTML;
+        } else if (pos === 'beforeend') {
+          this.innerHTML = this.innerHTML + hs;
+        } else if (pos === 'beforebegin' && this.parentNode) {
+          this.parentNode.innerHTML = hs + this.parentNode.innerHTML;
+        } else if (pos === 'afterend' && this.parentNode) {
+          this.parentNode.innerHTML = this.parentNode.innerHTML + hs;
+        }
+      },
+      querySelector: function(sel) {
+        var sub = querySubtree(this, sel, false);
+        return sub || (this === doc.body || this === doc.documentElement ? doc.querySelector(sel) : null);
+      },
+      querySelectorAll: function(sel) {
+        var sub = querySubtree(this, sel, true);
+        if (sub.length > 0) return sub;
+        return (this === doc.body || this === doc.documentElement) ? doc.querySelectorAll(sel) : [];
+      },
+      getElementsByClassName: function(cls) {
+        var want = String(cls || '').trim();
+        return want ? querySubtree(this, '.' + want.split(/\s+/).join('.'), true) : [];
+      },
       getElementsByTagName: function(tag) {
         var want = String(tag || '').toUpperCase();
         var out = [];
@@ -9014,8 +10048,111 @@ static const char* kWebApiPolyfillJS = R"JS(
       }
     });
     el.classList = makeClassList(el);
+    if (upper === 'OUTPUT') {
+      var _outVal = '';
+      Object.defineProperty(el, 'value', {
+        enumerable: true,
+        get: function() { return _outVal || _textContent; },
+        set: function(v) { _outVal = String(v === undefined || v === null ? '' : v); el.textContent = _outVal; }
+      });
+    }
     return el;
   }
+
+  // Real HTML/XML DOMParser (parseFromString) producing full queryable element trees!
+  function parseHtmlIntoTree(htmlStr) {
+    var root = makeElement('HTML');
+    var head = makeElement('HEAD');
+    var body = makeElement('BODY');
+    root.appendChild(head);
+    root.appendChild(body);
+    var pDoc = {
+      nodeType: 9,
+      documentElement: root,
+      head: head,
+      body: body,
+      title: '',
+      getElementById: function(id) { return querySubtree(root, '#' + String(id || ''), false); },
+      querySelector: function(sel) { return querySubtree(root, sel, false); },
+      querySelectorAll: function(sel) { return querySubtree(root, sel, true); },
+      getElementsByTagName: function(tag) {
+        var t = String(tag || '').toUpperCase();
+        if (t === 'HTML') return [root];
+        if (t === 'HEAD') return [head];
+        if (t === 'BODY') return [body];
+        return root.getElementsByTagName(t);
+      },
+      getElementsByClassName: function(cls) { return root.getElementsByClassName(cls); }
+    };
+    var voidTags = { AREA:1, BASE:1, BR:1, COL:1, EMBED:1, HR:1, IMG:1, INPUT:1, LINK:1, META:1, PARAM:1, SOURCE:1, TRACK:1, WBR:1 };
+    var s = String(htmlStr || '');
+    var stack = [body];
+    var i = 0;
+    function decEnt(t) {
+      return t.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+    }
+    function appendText(parent, txt) {
+      if (!txt) return;
+      var tn = { nodeType: 3, textContent: txt, nodeValue: txt, parentNode: parent };
+      parent.childNodes.push(tn);
+      var p = parent;
+      while (p && p.nodeType === 1) {
+        p.textContent = (p.textContent || '') + txt;
+        p.__dirtyText = false; p.__dirtyHtml = false;
+        p = p.parentNode;
+      }
+      if (parent.tagName === 'TITLE') pDoc.title += txt;
+    }
+    while (i < s.length) {
+      var lt = s.indexOf('<', i);
+      if (lt < 0) { appendText(stack[stack.length - 1], decEnt(s.slice(i))); break; }
+      if (lt > i) appendText(stack[stack.length - 1], decEnt(s.slice(i, lt)));
+      if (s.slice(lt, lt + 4) === '<!--') {
+        var ce = s.indexOf('-->', lt + 4);
+        i = ce < 0 ? s.length : ce + 3;
+        continue;
+      }
+      var gt = s.indexOf('>', lt + 1);
+      if (gt < 0) break;
+      var raw = s.slice(lt + 1, gt).trim();
+      i = gt + 1;
+      if (!raw || raw.charAt(0) === '!' || raw.charAt(0) === '?') continue;
+      if (raw.charAt(0) === '/') {
+        var closeName = raw.slice(1).trim().toUpperCase();
+        for (var k = stack.length - 1; k >= 1; k--) {
+          if (stack[k].tagName === closeName) { stack.length = k; break; }
+        }
+        continue;
+      }
+      var selfClose = raw.slice(-1) === '/';
+      if (selfClose) raw = raw.slice(0, -1).trim();
+      var tm = raw.match(/^([a-z0-9:_-]+)/i);
+      if (!tm) continue;
+      var tname = tm[1].toUpperCase();
+      var attrPart = raw.slice(tm[1].length);
+      if (tname === 'HTML') continue;
+      if (tname === 'HEAD') { stack = [head]; continue; }
+      if (tname === 'BODY') { stack = [body]; continue; }
+      var node = makeElement(tname);
+      var re = /([a-z0-9:_-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/gi;
+      var am;
+      while ((am = re.exec(attrPart)) !== null) {
+        var ak = am[1];
+        var av = am[2] !== undefined ? am[2] : (am[3] !== undefined ? am[3] : (am[4] !== undefined ? am[4] : ''));
+        node.setAttribute(ak, decEnt(av));
+      }
+      node.__dirtyClass = false; node.__dirtyStyle = false; node.__dirtyDataset = false; node.__dirtyOpen = false;
+      var parent = stack[stack.length - 1];
+      parent.appendChild(node);
+      if (!selfClose && !voidTags[tname]) stack.push(node);
+    }
+    return pDoc;
+  }
+
+  g.DOMParser = function() {};
+  g.DOMParser.prototype.parseFromString = function(str, mimeType) {
+    return parseHtmlIntoTree(str);
+  };
 
   // Functional MutationObserver
   g.MutationObserver = function(cb) {
@@ -10861,6 +11998,7 @@ std::string WebEngine::executePageScripts(const std::string& html) {
     struct InitialDomEl {
         std::string tag;
         std::string id;
+        std::string parentId;
         std::string cls;
         std::string style;
         std::string text;
@@ -10873,17 +12011,30 @@ std::string WebEngine::executePageScripts(const std::string& html) {
     };
     std::vector<InitialDomEl> initialEls;
     {
+        struct OpenTagFrame { std::string tag; std::string id; };
+        std::vector<OpenTagFrame> openStack;
         int canvasIdx = 0;
         size_t scan = 0;
         while (scan < html.size() && initialEls.size() < 256) {
             size_t lt = html.find('<', scan);
             if (lt == std::string::npos) break;
-            if (lt + 1 >= html.size() || html[lt + 1] == '/' || html[lt + 1] == '!' || html[lt + 1] == '?') {
+            if (lt + 1 >= html.size() || html[lt + 1] == '!' || html[lt + 1] == '?') {
                 scan = lt + 1;
                 continue;
             }
             size_t gt = html.find('>', lt + 1);
             if (gt == std::string::npos) break;
+            if (html[lt + 1] == '/') {
+                std::string closeName = trimASCII(low.substr(lt + 2, gt - (lt + 2)));
+                for (int si = static_cast<int>(openStack.size()) - 1; si >= 0; --si) {
+                    if (openStack[static_cast<size_t>(si)].tag == closeName) {
+                        openStack.resize(static_cast<size_t>(si));
+                        break;
+                    }
+                }
+                scan = gt + 1;
+                continue;
+            }
             std::string raw = html.substr(lt + 1, gt - lt - 1);
             std::string lraw = low.substr(lt + 1, gt - lt - 1);
             size_t tnEnd = 0;
@@ -10894,15 +12045,24 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                 scan = (ce == std::string::npos) ? html.size() : ce + tn.size() + 3;
                 continue;
             }
+            bool selfClosed = isHtmlVoidTag(tn) || (gt > lt && html[gt - 1] == '/');
             bool isCanvas = (tn == "canvas");
             bool hasIdToken = (lraw.find("id=") != std::string::npos || lraw.find("id ") != std::string::npos);
+            std::string curId;
             if ((isCanvas || hasIdToken) && tn != "link" && tn != "html" && tn != "head" && tn != "body") {
                 svg::SvgAttrMap a = svg::parseTagAttrs(raw);
                 std::string eid = a.get("id");
                 if (isCanvas || !eid.empty()) {
+                    curId = eid;
                     InitialDomEl ide;
                     ide.tag = tn;
                     ide.id = eid;
+                    for (int si = static_cast<int>(openStack.size()) - 1; si >= 0; --si) {
+                        if (!openStack[static_cast<size_t>(si)].id.empty()) {
+                            ide.parentId = openStack[static_cast<size_t>(si)].id;
+                            break;
+                        }
+                    }
                     ide.cls = a.get("class");
                     ide.style = a.get("style");
                     ide.value = a.get("value");
@@ -10921,8 +12081,7 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                             ide.dataAttrs.push_back(kv);
                         }
                     }
-                    // Extract short direct inner text for convenience
-                    if (!isHtmlVoidTag(tn) && html[gt - 1] != '/') {
+                    if (!selfClosed) {
                         size_t nextTag = html.find('<', gt + 1);
                         if (nextTag != std::string::npos && nextTag > gt + 1 && nextTag - (gt + 1) < 512) {
                             ide.text = decodeHtmlEntitiesSimple(html.substr(gt + 1, nextTag - (gt + 1)));
@@ -10933,6 +12092,9 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                     }
                     initialEls.push_back(std::move(ide));
                 }
+            }
+            if (!selfClosed && !tn.empty() && openStack.size() < 64) {
+                openStack.push_back({tn, curId});
             }
             scan = gt + 1;
         }
@@ -11029,6 +12191,32 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                     }
                     JS_FreeValue(ctx, elVal);
                 }
+                // Link nested #id parentNode relationships so closest() and event bubbling match real DOM!
+                JSValue byIdObj = JS_GetPropertyStr(ctx, docObj, "__elementsById");
+                if (JS_IsObject(byIdObj)) {
+                    for (const auto& ide : initialEls) {
+                        if (ide.id.empty() || ide.parentId.empty()) continue;
+                        JSValue childVal = JS_GetPropertyStr(ctx, byIdObj, ide.id.c_str());
+                        JSValue parentVal = JS_GetPropertyStr(ctx, byIdObj, ide.parentId.c_str());
+                        if (JS_IsObject(childVal) && JS_IsObject(parentVal)) {
+                            JS_SetPropertyStr(ctx, childVal, "parentNode", JS_DupValue(ctx, parentVal));
+                            JS_SetPropertyStr(ctx, childVal, "parentElement", JS_DupValue(ctx, parentVal));
+                            JSValue chArr = JS_GetPropertyStr(ctx, parentVal, "children");
+                            if (JS_IsArray(ctx, chArr)) {
+                                JSValue pushFn = JS_GetPropertyStr(ctx, chArr, "push");
+                                if (JS_IsFunction(ctx, pushFn)) {
+                                    JSValue r = JS_Call(ctx, pushFn, chArr, 1, &childVal);
+                                    JS_FreeValue(ctx, r);
+                                }
+                                JS_FreeValue(ctx, pushFn);
+                            }
+                            JS_FreeValue(ctx, chArr);
+                        }
+                        JS_FreeValue(ctx, childVal);
+                        JS_FreeValue(ctx, parentVal);
+                    }
+                }
+                JS_FreeValue(ctx, byIdObj);
             }
             JS_FreeValue(ctx, regElFn);
         }
@@ -11714,6 +12902,14 @@ void WebEngine::loadHtml(const std::string& url, const std::string& html, bool r
     container_->baseUrl = url;
     container_->clickedUrl.clear();
     container_->formControls.clear();
+    container_->contentEditables.clear();
+    container_->editableTexts.clear();
+    container_->nextEditableIdx = 0;
+    container_->focusedEditable.reset();
+    container_->datalistSelIdx = -1;
+    container_->datalistDismissed = false;
+    container_->datalistMenuVpRect = {0, 0, 0, 0};
+    container_->activeDatalistItems.clear();
 
     // Prefetch external <link rel="stylesheet"> in parallel so litehtml::createFromString hits RAM cache!
     prefetchStylesheets(currentHtml_, url);
@@ -11763,16 +12959,22 @@ void WebEngine::rebuildDocument(int width) {
     }
 
     container_->formControls.clear();
+    container_->contentEditables.clear();
     container_->mediaElements.clear();
     container_->detailsElements.clear();
     container_->summaryElements.clear();
     container_->nextCanvasIdx = 0;
     container_->nextDetailsIdx = 0;
+    container_->nextEditableIdx = 0;
     container_->svgEntries.clear();
     container_->nextSvgId = 1;
     container_->focusedControl.reset();
+    container_->focusedEditable.reset();
     container_->openSelect.reset();
     container_->openSelectScroll = 0;
+    container_->datalistSelIdx = -1;
+    container_->datalistMenuVpRect = {0, 0, 0, 0};
+    container_->activeDatalistItems.clear();
     container_->opacityStack.clear();
     container_->transformStack.clear();
     container_->maskStack.clear();
@@ -11785,7 +12987,9 @@ void WebEngine::rebuildDocument(int width) {
     static const std::string kCombinedMasterCSSNoScript =
         std::string(litehtml::master_css) + "\n" + kExtraUserAgentCSSNoScriptVisible;
     const std::string& masterCss = (!jsEnabled_ || jsFallbackActive_) ? kCombinedMasterCSSNoScript : kCombinedMasterCSS;
-    doc_ = litehtml::document::createFromString(currentHtml_, container_.get(), masterCss);
+    int cssVpH = std::max(120, container_->clientRect.height() > 0 ? container_->clientRect.height() : qd_.screenHeight());
+    std::string renderHtml = preprocessHtmlCssForLitehtml(currentHtml_, layoutWidth_, cssVpH);
+    doc_ = litehtml::document::createFromString(renderHtml, container_.get(), masterCss);
     if (doc_) {
         if (!savedControls.empty() && savedControls.size() == container_->formControls.size()) {
             for (size_t i = 0; i < savedControls.size(); ++i) {
@@ -12282,6 +13486,10 @@ static std::string extractVisibleDocumentText(const std::shared_ptr<litehtml::do
             }
             std::string trimmed = trimASCII(clean);
             if (!trimmed.empty()) {
+                auto tt = el->css().get_text_transform();
+                if (tt != litehtml::text_transform_none && doc->container()) {
+                    doc->container()->transform_text(trimmed, tt);
+                }
                 if (needNewline && !out.empty()) {
                     if (out.back() != '\n') out.push_back('\n');
                 } else if (needSpace && !out.empty() && out.back() != ' ' && out.back() != '\n') {
@@ -12623,6 +13831,77 @@ void WebEngine::render(const MacRect& viewport, bool drawScrollbar) {
         }
     }
 
+    // Draw <datalist> autocomplete suggestion dropdown for focused <input list="...">!
+    container_->datalistMenuVpRect = {0, 0, 0, 0};
+    container_->activeDatalistItems.clear();
+    if (auto fc = container_->focusedControl.lock();
+        fc && fc->focused && fc->isTextEditable() && !fc->listId.empty() && !container_->datalistDismissed && doc_) {
+        auto sugg = fc->datalistSuggestions(doc_);
+        if (!sugg.empty()) {
+            constexpr int kRowH = 17;
+            int total = static_cast<int>(sugg.size());
+            int menuW = std::max(static_cast<int>(fc->lastDocPos.width.value()), 140);
+            for (const auto& s : sugg) {
+                int sw2 = BitmapFonts::stringWidth(FONT_GENEVA, s.label) + 18;
+                if (sw2 > menuW) menuW = sw2;
+            }
+            menuW = std::min(menuW, std::max(140, vw - 12));
+            int menuH = total * kRowH + 4;
+            int anchorVx = static_cast<int>(fc->lastDocPos.x.value());
+            int anchorVy = static_cast<int>(fc->lastDocPos.y.value()) - scrollY_;
+            int menuVx = std::clamp(anchorVx, 2, std::max(2, vw - menuW - 4));
+            int menuVy = anchorVy + static_cast<int>(fc->lastDocPos.height.value()) + 1;
+            if (menuVy + menuH > vh - 2) {
+                int aboveVy = anchorVy - menuH - 1;
+                menuVy = (aboveVy >= 2) ? aboveVy : std::max(2, vh - menuH - 2);
+            }
+            container_->datalistMenuVpRect = {
+                static_cast<int16_t>(menuVy), static_cast<int16_t>(menuVx),
+                static_cast<int16_t>(menuVy + menuH), static_cast<int16_t>(menuVx + menuW)
+            };
+            container_->activeDatalistItems = sugg;
+            MacRect mr = {
+                static_cast<int16_t>(contentVp.top + menuVy),
+                static_cast<int16_t>(contentVp.left + menuVx),
+                static_cast<int16_t>(contentVp.top + menuVy + menuH),
+                static_cast<int16_t>(contentVp.left + menuVx + menuW)
+            };
+            qd_.penNormal();
+            qd_.fillRect({static_cast<int16_t>(mr.top + 2), mr.right,
+                          static_cast<int16_t>(mr.bottom + 2), static_cast<int16_t>(mr.right + 2)}, QuickDraw::PAT_BLACK);
+            qd_.fillRect({mr.bottom, static_cast<int16_t>(mr.left + 2),
+                          static_cast<int16_t>(mr.bottom + 2), static_cast<int16_t>(mr.right + 2)}, QuickDraw::PAT_BLACK);
+            qd_.fillRect(mr, QuickDraw::PAT_WHITE);
+            qd_.frameRect(mr);
+            qd_.state().txFont = FONT_GENEVA;
+            qd_.state().txFace = STYLE_PLAIN;
+            qd_.state().txMode = srcOr;
+            int curY = mr.top + 2;
+            for (int r = 0; r < total; ++r) {
+                bool isSel = (r == container_->datalistSelIdx);
+                MacRect rr = {static_cast<int16_t>(curY), static_cast<int16_t>(mr.left + 1),
+                              static_cast<int16_t>(curY + kRowH), static_cast<int16_t>(mr.right - 1)};
+                if (isSel) {
+                    if (qd_.colorMode()) {
+                        qd_.fillRectRGB(rr, {44, 92, 196});
+                        qd_.setForeColor({255, 255, 255});
+                    } else {
+                        qd_.fillRect(rr, QuickDraw::PAT_BLACK);
+                        qd_.state().txMode = notSrcBic;
+                    }
+                } else {
+                    qd_.setForeColor({24, 30, 44});
+                    qd_.state().txMode = srcOr;
+                }
+                int textY = curY + BitmapFonts::fontAscent(FONT_GENEVA) + 2;
+                qd_.drawStringAt(static_cast<int16_t>(mr.left + 6), static_cast<int16_t>(textY), sugg[static_cast<size_t>(r)].label);
+                qd_.setForeColor({0, 0, 0});
+                qd_.state().txMode = srcOr;
+                curY += kRowH;
+            }
+        }
+    }
+
     qd_.state() = saved;
 
     if (drawScrollbar) {
@@ -12662,25 +13941,45 @@ static std::shared_ptr<litehtml::element> findEnclosingForm(
 
 bool WebEngine::hasFocusedInput() const {
     if (!container_->openSelect.expired()) return true;
+    if (auto ed = container_->focusedEditable.lock(); ed && ed->focused) return true;
     auto fc = container_->focusedControl.lock();
     return fc && fc->focused;
 }
 
 void WebEngine::blurFocusedInput() {
     container_->openSelect.reset();
+    container_->datalistSelIdx = -1;
+    container_->datalistDismissed = false;
+    container_->datalistMenuVpRect = {0, 0, 0, 0};
+    container_->activeDatalistItems.clear();
     if (auto fc = container_->focusedControl.lock()) {
         fc->focused = false;
     }
     container_->focusedControl.reset();
+    if (auto ed = container_->focusedEditable.lock()) {
+        ed->focused = false;
+    }
+    container_->focusedEditable.reset();
 }
 
 std::string WebEngine::copyFocusedInput() const {
+    if (auto ed = container_->focusedEditable.lock(); ed && ed->focused) {
+        return ed->text;
+    }
     auto fc = container_->focusedControl.lock();
     if (!fc || !fc->focused || fc->kind == FormControlElement::Kind::Password) return {};
     return fc->value;
 }
 
 std::string WebEngine::cutFocusedInput() {
+    if (auto ed = container_->focusedEditable.lock(); ed && ed->focused) {
+        std::string out = ed->text;
+        ed->text.clear();
+        ed->cursor = 0;
+        ed->edited = true;
+        container_->editableTexts[ed->editableIdx] = ed->text;
+        return out;
+    }
     auto fc = container_->focusedControl.lock();
     if (!fc || !fc->focused || fc->kind == FormControlElement::Kind::Password) return {};
     std::string out = fc->value;
@@ -12690,6 +13989,25 @@ std::string WebEngine::cutFocusedInput() {
 }
 
 bool WebEngine::pasteIntoFocusedInput(const std::string& text) {
+    if (auto ed = container_->focusedEditable.lock(); ed && ed->focused) {
+        ed->ensureTextInitialized();
+        std::string clean;
+        clean.reserve(text.size());
+        for (size_t i = 0; i < text.size(); ++i) {
+            unsigned char c = static_cast<unsigned char>(text[i]);
+            if (c == '\r') { if (i + 1 < text.size() && text[i + 1] == '\n') ++i; clean.push_back('\n'); }
+            else if (c == '\n') clean.push_back('\n');
+            else if (c == '\t') clean.push_back(' ');
+            else if (c >= 32 && c < 127) clean.push_back(static_cast<char>(c));
+        }
+        if (clean.empty()) return false;
+        size_t pos = std::min(ed->cursor, ed->text.size());
+        ed->text.insert(pos, clean);
+        ed->cursor = pos + clean.size();
+        ed->edited = true;
+        container_->editableTexts[ed->editableIdx] = ed->text;
+        return true;
+    }
     auto fc = container_->focusedControl.lock();
     if (!fc || !fc->focused || !fc->isTextEditable()) return false;
     bool multiline = (fc->kind == FormControlElement::Kind::Textarea);
@@ -12757,8 +14075,79 @@ bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
         return true;
     }
 
+    // Handle focused contenteditable="true" inline editing
+    if (auto ed = container_->focusedEditable.lock(); ed && ed->focused) {
+        ed->ensureTextInitialized();
+        if (ascii == 27) {
+            blurFocusedInput();
+            return true;
+        }
+        bool handled = widgetFw_->handleTextKey(ed->text, ed->cursor, ascii, true);
+        if (handled) {
+            ed->edited = true;
+            container_->editableTexts[ed->editableIdx] = ed->text;
+            const char* eid = ed->get_attr("id");
+            const char* oin = ed->get_attr("oninput");
+            if (jsEnabled_ && pageJs_ && pageJs_->ctx && eid && *eid) {
+                JSValue glob = JS_GetGlobalObject(pageJs_->ctx);
+                JSValue docObj = JS_GetPropertyStr(pageJs_->ctx, glob, "document");
+                JSValue byId = JS_GetPropertyStr(pageJs_->ctx, docObj, "__elementsById");
+                JSValue jsEl = JS_GetPropertyStr(pageJs_->ctx, byId, eid);
+                if (JS_IsObject(jsEl)) {
+                    JS_SetPropertyStr(pageJs_->ctx, jsEl, "textContent", JS_NewString(pageJs_->ctx, ed->text.c_str()));
+                    JS_SetPropertyStr(pageJs_->ctx, jsEl, "__dirtyText", JS_NewBool(pageJs_->ctx, 0));
+                }
+                JS_FreeValue(pageJs_->ctx, jsEl);
+                JS_FreeValue(pageJs_->ctx, byId);
+                JS_FreeValue(pageJs_->ctx, docObj);
+                JS_FreeValue(pageJs_->ctx, glob);
+            }
+            if (jsEnabled_ && ((eid && *eid) || (oin && *oin))) {
+                dispatchJsElementEvent(eid ? eid : "", oin ? oin : "", "input", ed->text);
+            }
+        }
+        return handled;
+    }
+
     auto fc = container_->focusedControl.lock();
     if (!fc || !fc->focused) return false;
+
+    // Handle <datalist> keyboard navigation (Up/Down/Enter/Esc) on focused <input list="...">
+    if (!fc->listId.empty() && !container_->datalistDismissed) {
+        if (container_->activeDatalistItems.empty() && doc_) {
+            container_->activeDatalistItems = fc->datalistSuggestions(doc_);
+        }
+        int dcnt = static_cast<int>(container_->activeDatalistItems.size());
+        if (dcnt > 0) {
+            if (ascii == 31) {
+                container_->datalistSelIdx = (container_->datalistSelIdx + 1) % dcnt;
+                return true;
+            }
+            if (ascii == 30) {
+                container_->datalistSelIdx = (container_->datalistSelIdx <= 0) ? (dcnt - 1) : (container_->datalistSelIdx - 1);
+                return true;
+            }
+            if ((ascii == '\r' || ascii == '\n') && container_->datalistSelIdx >= 0 && container_->datalistSelIdx < dcnt) {
+                fc->value = container_->activeDatalistItems[static_cast<size_t>(container_->datalistSelIdx)].value;
+                fc->cursor = fc->value.size();
+                container_->datalistDismissed = true;
+                container_->datalistSelIdx = -1;
+                const char* cid = fc->get_attr("id");
+                const char* oin = fc->get_attr("oninput");
+                const char* och = fc->get_attr("onchange");
+                if (jsEnabled_ && ((cid && *cid) || (oin && *oin) || (och && *och))) {
+                    dispatchJsElementEvent(cid ? cid : "", oin ? oin : "", "input", fc->value);
+                    dispatchJsElementEvent(cid ? cid : "", och ? och : "", "change", fc->value);
+                }
+                return true;
+            }
+            if (ascii == 27) {
+                container_->datalistDismissed = true;
+                container_->datalistSelIdx = -1;
+                return true;
+            }
+        }
+    }
 
     if (ascii == 27) {
         blurFocusedInput();
@@ -12839,7 +14228,12 @@ bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
         }
         return true;
     }
-    return widgetFw_->handleTextKey(fc->value, fc->cursor, ascii, multiline);
+    bool keyRes = widgetFw_->handleTextKey(fc->value, fc->cursor, ascii, multiline);
+    if (keyRes && !fc->listId.empty()) {
+        container_->datalistDismissed = false;
+        container_->datalistSelIdx = -1;
+    }
+    return keyRes;
 }
 
 bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScrollbar) {
@@ -12944,6 +14338,28 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
         }
     }
 
+    // 0b. Open <datalist> autocomplete suggestion click hit-test
+    if (!container_->datalistMenuVpRect.empty() && container_->datalistMenuVpRect.contains(vx, vy)) {
+        if (auto fc = container_->focusedControl.lock(); fc && fc->focused && !container_->activeDatalistItems.empty()) {
+            constexpr int kRowH = 17;
+            int row = (vy - (container_->datalistMenuVpRect.top + 2)) / kRowH;
+            if (row >= 0 && row < static_cast<int>(container_->activeDatalistItems.size())) {
+                fc->value = container_->activeDatalistItems[static_cast<size_t>(row)].value;
+                fc->cursor = fc->value.size();
+                container_->datalistDismissed = true;
+                container_->datalistSelIdx = -1;
+                const char* cid = fc->get_attr("id");
+                const char* oin = fc->get_attr("oninput");
+                const char* och = fc->get_attr("onchange");
+                if (jsEnabled_ && ((cid && *cid) || (oin && *oin) || (och && *och))) {
+                    dispatchJsElementEvent(cid ? cid : "", oin ? oin : "", "input", fc->value);
+                    dispatchJsElementEvent(cid ? cid : "", och ? och : "", "change", fc->value);
+                }
+                return true;
+            }
+        }
+    }
+
     // 1. HTML5 <video> / <audio> player controls hit-test!
     for (const auto& wp : container_->mediaElements) {
         auto m = wp.lock();
@@ -12995,6 +14411,8 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                     c->cursor = c->value.size();
                 }
                 container_->focusedControl = c;
+                container_->datalistDismissed = false;
+                container_->datalistSelIdx = -1;
                 return true;
             }
             if (c->kind == FormControlElement::Kind::Range) {
@@ -13149,6 +14567,24 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                 }
                 return true;
             }
+        }
+    }
+
+    // 2.25 HTML5 contenteditable="true" inline editing focus hit-test!
+    for (auto it = container_->contentEditables.rbegin(); it != container_->contentEditables.rend(); ++it) {
+        auto ed = it->lock();
+        if (!ed) continue;
+        const auto& r = ed->lastDocPos;
+        if (r.width.value() <= 0 || r.height.value() <= 0) continue;
+        if (docX >= r.x.value() && docX < r.x.value() + r.width.value() &&
+            docY >= r.y.value() && docY < r.y.value() + r.height.value()) {
+            clearTextSelection();
+            blurFocusedInput();
+            ed->ensureTextInitialized();
+            ed->focused = true;
+            ed->cursor = ed->text.size();
+            container_->focusedEditable = ed;
+            return true;
         }
     }
 

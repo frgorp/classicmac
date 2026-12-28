@@ -75,7 +75,12 @@ static std::string sanitizeMenuLabel(const std::string& raw) {
     return out.empty() ? std::string("Page") : out;
 }
 
-static MenuHandle setupClassicMenus() {
+struct ClassicMenus {
+    MenuHandle bookmarks = nullptr;
+    MenuHandle history = nullptr;
+};
+
+static ClassicMenus setupClassicMenus() {
     Str255 tFile, tEdit, tGo, tBook, tHist, tDebug;
     copyStrToPStr("File",      tFile);
     copyStrToPStr("Edit",      tEdit);
@@ -97,18 +102,18 @@ static MenuHandle setupClassicMenus() {
     InsertMenu(mGo, 0);
 
     MenuHandle mBook = NewMenu(kMenuBookmarks, tBook);
-    addMenuStr(mBook, "Macintosh Repository;Wikipedia (Macintosh);Hacker News;Google Search;(-;QuickJS Demo");
+    addMenuStr(mBook, "Add Bookmark.../D;(-;Macintosh Repository;Wikipedia (Macintosh);Hacker News;Google Search;QuickJS Demo");
     InsertMenu(mBook, 0);
 
     MenuHandle mHistory = NewMenu(kMenuHistory, tHist);
     InsertMenu(mHistory, 0);
 
     MenuHandle mDebug = NewMenu(kMenuDebug, tDebug);
-    addMenuStr(mDebug, "DevTools Console (about:console)/K;Toggle JavaScript;Clear Console");
+    addMenuStr(mDebug, "DevTools Console (about:console)/K;Toggle JavaScript;Clear Console;(-;UA: Classic Mac PPC;UA: Classic Mac 68k");
     InsertMenu(mDebug, 0);
 
     DrawMenuBar();
-    return mHistory;
+    return {mBook, mHistory};
 }
 
 // Blit our software QuickDraw 24-bit RGB framebuffer into a native 32-bit ARGB GWorld
@@ -156,7 +161,9 @@ int main() {
     TEInit();
     InitDialogs(nullptr);
     InitCursor();
-    MenuHandle mHistory = setupClassicMenus();
+    ClassicMenus menus = setupClassicMenus();
+    MenuHandle mBookmarks = menus.bookmarks;
+    MenuHandle mHistory   = menus.history;
 
     // Offscreen MacWeb rendering engine (Hi-Res 1024x684 backing store for smooth resizing)
     mac::Memory emuMem;
@@ -216,6 +223,34 @@ int main() {
     Rect rFindNext = {57, 274, 75, 298};
     Rect rFindClose = {57, static_cast<short>(winW - 28), 75, static_cast<short>(winW - 8)};
     TEHandle teFind = TENew(&rFind, &rFind);
+
+    std::vector<std::string> bookmarkUrls = {
+        "https://www.macintoshrepository.org/",
+        "https://en.wikipedia.org/wiki/Macintosh",
+        "https://news.ycombinator.com/",
+        "https://www.google.ca/",
+        "about:jstest"
+    };
+    auto addCurrentBookmark = [&]() {
+        const std::string& cur = web.currentUrl();
+        if (cur.empty()) return;
+        for (const auto& existing : bookmarkUrls) {
+            if (existing == cur) return;
+        }
+        if (bookmarkUrls.size() >= 32) return;
+        bookmarkUrls.push_back(cur);
+        if (mBookmarks) {
+            std::string titleStr = web.pageTitle();
+            std::string label = (!titleStr.empty() && titleStr != cur)
+                ? (titleStr + " - " + cur) : cur;
+            Str255 ps;
+            copyStrToPStr(sanitizeMenuLabel(label), ps);
+            AppendMenu(mBookmarks, ps);
+        }
+    };
+
+    std::string uaShortTag = "PPC";
+    int loadAnimPhase = 0;
 
     std::vector<std::string> visitedHistory;
     auto recordHistory = [&]() {
@@ -385,11 +420,15 @@ int main() {
             else if (item == 3) { web.goHome(); syncUrlBar(); }
             else if (item == 5) { web.navigate("about:version", true); syncUrlBar(); }
         } else if (menuId == kMenuBookmarks) {
-            if (item == 1)      { web.navigate("https://www.macintoshrepository.org/", true); syncUrlBar(); }
-            else if (item == 2) { web.navigate("https://en.wikipedia.org/wiki/Macintosh", true); syncUrlBar(); }
-            else if (item == 3) { web.navigate("https://news.ycombinator.com/", true); syncUrlBar(); }
-            else if (item == 4) { web.navigate("https://www.google.ca/", true); syncUrlBar(); }
-            else if (item == 6) { web.navigate("about:jstest", true); syncUrlBar(); }
+            if (item == 1) {
+                addCurrentBookmark();
+            } else if (item >= 3) {
+                size_t bIdx = static_cast<size_t>(item - 3);
+                if (bIdx < bookmarkUrls.size()) {
+                    web.navigate(bookmarkUrls[bIdx], true);
+                    syncUrlBar();
+                }
+            }
         } else if (menuId == kMenuHistory) {
             if (item >= 1 && static_cast<size_t>(item) <= visitedHistory.size()) {
                 web.navigate(visitedHistory[static_cast<size_t>(item - 1)], true);
@@ -405,6 +444,14 @@ int main() {
             } else if (item == 3) {
                 web.clearConsole();
                 if (web.currentUrl() == "about:console") web.reload();
+            } else if (item == 5) {
+                mac::HttpClient::setUserAgent("MacWeb/7.5.5 (Macintosh; PPC; Mac OS 7.5.5) litehtml+QuickJS");
+                uaShortTag = "PPC";
+                web.reload();
+            } else if (item == 6) {
+                mac::HttpClient::setUserAgent("MacWeb/7.5.5 (Macintosh; 68K; Mac OS 7.5.5) litehtml+QuickJS");
+                uaShortTag = "68k";
+                web.reload();
             }
         }
         HiliteMenu(0);
@@ -469,17 +516,32 @@ int main() {
         web.render(vp, true);
         if (pageGw) blitBufferToWindow(win, pageGw, emuQd, pageDst);
 
-        // Bottom status bar with hover preview / Mode 1 / Mode 3 identification + real GrowIcon!
+        // Bottom status bar with hover preview / UA / loading progress bar + real GrowIcon!
         Rect stRect = {static_cast<short>(winH - statusH), 0, winH, static_cast<short>(winW - 16)};
         MoveTo(0, stRect.top);
         LineTo(winW, stRect.top);
         MoveTo(6, static_cast<short>(winH - 4));
+        bool loadingNow = web.isLoading();
         std::string st = !web.hoveredUrl().empty()
             ? ("Link: " + web.hoveredUrl())
-            : (web.statusText() + " | " + web.buildInfo().modeShortLabel());
+            : (web.statusText() + " | " + uaShortTag + " | " + web.buildInfo().modeShortLabel());
         Str255 stP;
         copyStrToPStr(st, stP);
         DrawString(stP);
+
+        if (loadingNow && winW >= 320) {
+            Rect progBox = {static_cast<short>(winH - 13), static_cast<short>(winW - 116),
+                            static_cast<short>(winH - 3),  static_cast<short>(winW - 22)};
+            EraseRect(&progBox);
+            FrameRect(&progBox);
+            // Animated Classic Mac OS 7.5.5 diagonal barber-pole loading stripes
+            for (short px = static_cast<short>(progBox.left + 2); px < static_cast<short>(progBox.right - 2); ++px) {
+                if (((px + loadAnimPhase) & 7) < 4) {
+                    MoveTo(px, static_cast<short>(progBox.top + 2));
+                    LineTo(px, static_cast<short>(progBox.bottom - 3));
+                }
+            }
+        }
         DrawGrowIcon(win);
     };
 
@@ -487,6 +549,10 @@ int main() {
     while (running) {
         if (web.poll()) {
             if (!urlActive) syncUrlBar();
+            needRedraw = true;
+        }
+        if (web.isLoading()) {
+            loadAnimPhase = (loadAnimPhase + 1) & 15;
             needRedraw = true;
         }
         if (needRedraw) {

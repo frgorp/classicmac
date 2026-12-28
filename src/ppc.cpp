@@ -1241,7 +1241,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
         writeMem64(mem_, ram, ea, val);
     };
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(PPC_FORCE_SWITCH_LOOP)
 #define PPC_THREADED 1
     __extension__ static const void* const kOpTable[64] = {
         &&op_ill, &&op_ill, &&op_ill, &&op_3,   &&op_ill, &&op_ill, &&op_ill, &&op_7,
@@ -1255,6 +1255,21 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
     };
 #define PPC_DISPATCH_NEXT()                                                   \
     do {                                                                      \
+        if constexpr (CheckBreakpoints) {                                     \
+            if (PPC_UNLIKELY(!firstInsn && !watchpoints_.empty())) {          \
+                for (auto& wp_ : watchpoints_) {                              \
+                    uint32_t curV_ = mem_.read32(wp_.addr);                   \
+                    if (PPC_UNLIKELY(curV_ != wp_.lastVal)) {                 \
+                        hitWatchpoint        = true;                          \
+                        lastWatchpointAddr   = wp_.addr;                      \
+                        lastWatchpointOldVal = wp_.lastVal;                   \
+                        lastWatchpointNewVal = curV_;                         \
+                        wp_.lastVal          = curV_;                         \
+                        goto loop_done;                                       \
+                    }                                                         \
+                }                                                             \
+            }                                                                 \
+        }                                                                     \
         if (PPC_UNLIKELY(remaining == 0u)) goto loop_done;                    \
         if constexpr (CheckStopPc) {                                          \
             if (PPC_UNLIKELY(curPc == stopPc)) goto loop_done;                \
@@ -1296,7 +1311,23 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
 #if PPC_THREADED
     PPC_DISPATCH_NEXT();
 #else
-    while (remaining > 0u && !halted && !yieldRequested) {
+    while (!halted && !yieldRequested) {
+        if constexpr (CheckBreakpoints) {
+            if (!firstInsn && !watchpoints_.empty()) {
+                for (auto& wp_ : watchpoints_) {
+                    uint32_t curV_ = mem_.read32(wp_.addr);
+                    if (curV_ != wp_.lastVal) {
+                        hitWatchpoint        = true;
+                        lastWatchpointAddr   = wp_.addr;
+                        lastWatchpointOldVal = wp_.lastVal;
+                        lastWatchpointNewVal = curV_;
+                        wp_.lastVal          = curV_;
+                        goto loop_done;
+                    }
+                }
+            }
+        }
+        if (remaining == 0u) break;
         if constexpr (CheckStopPc) {
             if (curPc == stopPc) break;
         }
@@ -1455,6 +1486,15 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
         curCtr = this->ctr;
         curXer = this->xer;
         tPos   = this->tracePos;
+        // If a CFM import stub [sc; blr; 'STUB'; id] requested a cooperative frame yield
+        // (e.g. WaitNextEvent), complete the synthetic `blr` immediately so PC always returns
+        // cleanly to the real PowerPC application code instead of parking on the stub's `blr`!
+        if (PPC_UNLIKELY(yieldRequested && !halted &&
+                         curPc + 8u <= RAM_SIZE + ROM_SIZE &&
+                         mem_.read32(curPc) == 0x4E800020u &&
+                         mem_.read32(curPc + 4u) == STUB_MAGIC)) {
+            curPc = curLr & ~3u;
+        }
         if (PPC_UNLIKELY(halted || yieldRequested)) goto loop_done;
         PPC_BREAK();
     }
@@ -2156,7 +2196,13 @@ bool PPCCPU::isCallInstruction(uint32_t insn) {
 }
 
 uint32_t PPCCPU::step() {
+    if (halted) return 0u;
+    yieldRequested = false;
     hitBreakpoint = false;
+    hitWatchpoint = false;
+    if (!watchpoints_.empty()) {
+        return runLoop<false, true, true>(1u, 0u);
+    }
     return runLoop<false, true, false>(1u, 0u);
 }
 
@@ -2166,19 +2212,65 @@ uint32_t PPCCPU::stepOver(uint32_t maxCycles) {
     if (!isCallInstruction(curInsn)) {
         return step();
     }
+    uint32_t target = (pc + 4u) & 0x00FFFFFCu;
+    yieldRequested = false;
     hitBreakpoint = false;
-    tempBreakpoint_ = pc + 4u;
-    uint32_t executed = traceEnabled ? runLoop<false, true, true>(maxCycles, 0u)
-                                     : runLoop<false, false, true>(maxCycles, 0u);
+    hitWatchpoint = false;
+    tempBreakpoint_ = target;
+    uint32_t totalExec = 0u;
+    uint32_t budget = maxCycles;
+    while (budget > 0u && !halted) {
+        yieldRequested = false;
+        uint32_t ran = traceEnabled ? runLoop<false, true, true>(budget, 0u)
+                                    : runLoop<false, false, true>(budget, 0u);
+        totalExec += ran;
+        budget = (ran < budget) ? (budget - ran) : 0u;
+        if ((pc & 0x00FFFFFCu) == target || hitBreakpoint || hitWatchpoint || halted) break;
+        if (!yieldRequested && ran == 0u) break;
+    }
     tempBreakpoint_ = 0u;
-    return executed;
+    if ((pc & 0x00FFFFFCu) == target && hitBreakpoint &&
+        lastBreakpointPc == target && !hasBreakpoint(target)) {
+        hitBreakpoint = false;
+    }
+    return totalExec;
+}
+
+uint32_t PPCCPU::stepOut(uint32_t maxCycles) {
+    if (halted) return 0u;
+    uint32_t target = lr & 0x00FFFFFCu;
+    if (target < 0x100u || target >= RAM_SIZE + ROM_SIZE - 3u || target == (pc & 0x00FFFFFCu)) {
+        return step();
+    }
+    yieldRequested = false;
+    hitBreakpoint = false;
+    hitWatchpoint = false;
+    tempBreakpoint_ = target;
+    uint32_t totalExec = 0u;
+    uint32_t budget = maxCycles;
+    while (budget > 0u && !halted) {
+        yieldRequested = false;
+        uint32_t ran = traceEnabled ? runLoop<false, true, true>(budget, 0u)
+                                    : runLoop<false, false, true>(budget, 0u);
+        totalExec += ran;
+        budget = (ran < budget) ? (budget - ran) : 0u;
+        if ((pc & 0x00FFFFFCu) == target || hitBreakpoint || hitWatchpoint || halted) break;
+        if (!yieldRequested && ran == 0u) break;
+    }
+    tempBreakpoint_ = 0u;
+    if ((pc & 0x00FFFFFCu) == target && hitBreakpoint &&
+        lastBreakpointPc == target && !hasBreakpoint(target)) {
+        hitBreakpoint = false;
+    }
+    return totalExec;
 }
 
 uint32_t PPCCPU::run(uint32_t maxCycles) {
     yieldRequested = false;
     hitBreakpoint = false;
-    bool hasBp = (!breakpoints_.empty() || tempBreakpoint_ != 0u);
-    if (hasBp) {
+    hitWatchpoint = false;
+    bool hasDbg = (!breakpoints_.empty() || tempBreakpoint_ != 0u || !watchpoints_.empty());
+    if (hasDbg) {
         return traceEnabled ? runLoop<false, true, true>(maxCycles, 0u)
                             : runLoop<false, false, true>(maxCycles, 0u);
     }
@@ -2191,8 +2283,9 @@ uint32_t PPCCPU::run(uint32_t maxCycles) {
 uint32_t PPCCPU::runUntil(uint32_t stopPc, uint32_t maxCycles) {
     yieldRequested = false;
     hitBreakpoint = false;
-    bool hasBp = (!breakpoints_.empty() || tempBreakpoint_ != 0u);
-    if (hasBp) {
+    hitWatchpoint = false;
+    bool hasDbg = (!breakpoints_.empty() || tempBreakpoint_ != 0u || !watchpoints_.empty());
+    if (hasDbg) {
         return traceEnabled ? runLoop<true, true, true>(maxCycles, stopPc)
                             : runLoop<true, false, true>(maxCycles, stopPc);
     }
@@ -2205,7 +2298,8 @@ uint32_t PPCCPU::runUntil(uint32_t stopPc, uint32_t maxCycles) {
 uint32_t PPCCPU::callTVector(uint32_t tvecAddr,
                              const uint32_t* args,
                              uint32_t argCount,
-                             uint32_t maxCycles) {
+                             uint32_t maxCycles,
+                             uint32_t* outR4) {
     if (!tvecAddr) return 0u;
     uint32_t codeAddr = mem_.read32(tvecAddr);
     uint32_t tocPtr   = mem_.read32(tvecAddr + 4u);
@@ -2246,6 +2340,7 @@ uint32_t PPCCPU::callTVector(uint32_t tvecAddr,
 
     runUntil(CALLBACK_RETURN_ADDR, maxCycles);
     uint32_t retVal = gpr[3];
+    if (outR4) *outR4 = gpr[4];
 
     // Restore caller state (keep halted if callback actually faulted!)
     bool cbFault = halted && !lastError.empty();

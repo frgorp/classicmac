@@ -116,9 +116,17 @@ struct HLEList {
     MacRect rView;
     MacRect dataBounds; // left..right = cols, top..bottom = rows
     MacPoint cellSize = {16, 100};
+    int16_t scrollRow = 0;
+    int16_t scrollCol = 0;
+    bool hasVScroll = false;
+    bool hasHScroll = false;
+    bool hasGrow = false;
+    bool active = true;
     bool doDraw = true;
+    uint8_t selFlags = 0;
     int16_t lastClickRow = -1;
     int16_t lastClickCol = -1;
+    uint32_t lastClickTick = 0;
     // Key = (uint32_t(uint16_t(row)) << 16) | uint16_t(col)
     std::unordered_map<uint32_t, std::vector<uint8_t>> cells;
     std::unordered_map<uint32_t, bool> selected;
@@ -266,6 +274,12 @@ public:
         cpOverrideAccept_ = accept;
         cpOverrideColor_ = chosenColor;
     }
+    void setPrintDialogAcceptOverride(bool enabled, bool accept = true) {
+        prDialogOverrideEnabled_ = enabled;
+        prDialogOverrideAccept_ = accept;
+    }
+    int16_t printError() const { return prErr_; }
+    int printPagesClosed() const { return prPagesClosed_; }
 
 private:
     Memory& mem_;
@@ -303,11 +317,13 @@ private:
     uint32_t mainPixMapHandle_  = 0;
     bool resLoadEnabled_   = true;
 
-    // Active custom 68k Mac cursor state
+    // Active custom 68k Mac cursor state (debounced hide eliminates mid-blit cursor flicker!)
+    static constexpr int kCursorHideDebounceFrames = 5;
     MacCursor customCursor_{};
     bool hasCustomCursor_ = false;
     bool cursorHidden_ = false;
     int cursorHideLevel_ = 0;
+    int cursorHiddenConsecutiveFrames_ = 0;
 
     // Live keyboard bitmap (lm::KeyMap, 128 bits = 16 bytes)
     std::array<uint8_t, 16> keyMap_{};
@@ -606,6 +622,47 @@ private:
     bool cpOverrideAccept_ = true;
     MacRGB16 cpOverrideColor_{0, 0, 0};
 
+    // Printing Manager (_PrGlue / 0xA8FD) state
+    bool prOpen_ = false;
+    bool prDocOpen_ = false;
+    int16_t prErr_ = 0;
+    uint32_t prActivePort_ = 0;
+    uint32_t prSavedPort_ = 0;
+    bool prOwnedPort_ = false;
+    int prPagesOpened_ = 0;
+    int prPagesClosed_ = 0;
+    bool prDialogOverrideEnabled_ = false;
+    bool prDialogOverrideAccept_ = false;
+
+    // Component Manager (_ComponentDispatch / 0xA82A) state
+    struct MacComponentRecord {
+        uint32_t id = 0;
+        uint32_t type = 0;
+        uint32_t subType = 0;
+        uint32_t manufacturer = 0;
+        uint32_t flags = 0;
+        uint32_t flagsMask = 0;
+        uint32_t entryPoint = 0;
+        int32_t refCon = 0;
+        int32_t version = 0x00010000;
+        std::string name;
+        std::string info;
+        bool builtin = false;
+    };
+    struct MacComponentInstance {
+        uint32_t id = 0;
+        uint32_t componentId = 0;
+        uint32_t storageHandle = 0;
+        uint32_t a5 = 0;
+        int16_t lastError = 0;
+    };
+    std::vector<MacComponentRecord> components_;
+    std::vector<MacComponentInstance> componentInstances_;
+    uint32_t nextComponentId_ = 0x00010001u;
+    uint32_t nextComponentInstId_ = 0x00020001u;
+    int32_t componentListModSeed_ = 1;
+    void initBuiltinComponents();
+
     // Event queue & input state
     std::deque<MacEvent> events_;
     MacPoint mousePos_ = {171, 256};
@@ -638,6 +695,8 @@ private:
     void drawControl(HLEControl& c);
     void drawWindowChrome(HLEWindow& w, bool active, bool eraseContent);
     void drawGrowIcon(HLEWindow& w, bool active);
+    void syncListRecordToRam(const HLEList& lst);
+    void clampListScroll(HLEList& lst);
     void drawList(const HLEList& lst);
 
     // Font Manager metrics & lookup helpers
@@ -725,6 +784,7 @@ private:
     // Specialized dispatcher helpers
     bool handlePack0ListMgr();
     bool handlePrGlue();
+    bool handleComponentDispatch();
     bool handleAppleEvents();
     bool handleScriptUtil();
     bool handleSoundDispatch();

@@ -1694,5 +1694,100 @@ TEST_F(ColorQDFixture, QuickDrawBottleneckQDProcsAndCQDProcs) {
     mem.disposePtr(winPort);
 }
 
+// =========================================================================
+// 20. QuickDraw PICT v2 Recording (OpenPicture / OpenCPicture / ClosePicture)
+// =========================================================================
+
+TEST_F(ColorQDFixture, PictV2RecordingAndReplayRoundTrip) {
+    uint32_t winPort = mem.newPtr(156, true);
+    cqd.initCGrafPort(winPort, {0, 0, 480, 640}, {0, 0, 480, 640});
+    cqd.syncQuickDrawFromPort(winPort);
+    qd.clearScreen(false);
+
+    uint8_t redIdx    = static_cast<uint8_t>(cqd.color2Index({0xFFFF, 0x0000, 0x0000}));
+    uint8_t blueIdx   = static_cast<uint8_t>(cqd.color2Index({0x0000, 0x0000, 0xFFFF}));
+    uint8_t greenIdx  = static_cast<uint8_t>(cqd.color2Index({0x0000, 0xCC00, 0x0000}));
+    uint8_t yellowIdx = static_cast<uint8_t>(cqd.color2Index({0xFFFF, 0xFFFF, 0x0000}));
+
+    // Build an 8-bit 16x16 red/yellow checkerboard source PixMap for CopyBits recording
+    uint32_t cbBuf = mem.newPtr(16 * 16, true);
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 16; ++x)
+            mem.write8(cbBuf + static_cast<uint32_t>(y * 16 + x), ((x ^ y) & 1) ? yellowIdx : redIdx);
+    uint32_t cbPM = mem.newPtr(50, true);
+    mem.write32(cbPM + 0u, cbBuf);
+    mem.write16(cbPM + 4u, static_cast<uint16_t>(0x8000u | 16u));
+    mem.writeRect(cbPM + 6u, {0, 0, 16, 16});
+    mem.write16(cbPM + 32u, 8u);
+    mem.write32(cbPM + 42u, cqd.mainClut());
+
+    int16_t origPnVis = qd.state().pnVis;
+    uint32_t picH = cqd.openPicture({0, 0, 160, 240});
+    ASSERT_NE(picH, 0u);
+    EXPECT_TRUE(cqd.isRecordingPicture());
+    EXPECT_EQ(qd.state().pnVis, origPnVis - 1);
+
+    // Record blue rect, red oval, green diagonal line, styled bold text, and 8-bit CopyBits!
+    cqd.picRecordRGBForeColor({0x0000, 0x0000, 0xFFFF});
+    cqd.picRecordRect(ColorQD::kQDGrafPaint, {10, 10, 50, 90});
+
+    cqd.picRecordRGBForeColor({0xFFFF, 0x0000, 0x0000});
+    cqd.picRecordOval(ColorQD::kQDGrafPaint, {10, 110, 60, 190});
+
+    cqd.picRecordRGBForeColor({0x0000, 0xCC00, 0x0000});
+    cqd.picRecordPenSize(2, 2);
+    cqd.picRecordLine({80, 10}, {80, 200});
+
+    cqd.picRecordRGBForeColor({0x0000, 0x0000, 0x0000});
+    cqd.picRecordText(FONT_CHICAGO, 12, STYLE_BOLD, srcOr, {115, 16}, "PICT v2 Recorded");
+
+    cqd.picRecordCopyBits(winPort, cbPM, {0, 0, 16, 16}, {120, 180, 136, 196}, srcCopy);
+    const uint8_t cmt[4] = {'T', 'E', 'S', 'T'};
+    cqd.picRecordComment(150, 4, cmt);
+
+    cqd.closePicture();
+    EXPECT_FALSE(cqd.isRecordingPicture());
+    EXPECT_EQ(qd.state().pnVis, origPnVis);
+
+    // Verify valid PICT v2 binary header + OpEndPic trailer
+    uint32_t pSz = mem.getHandleSize(picH);
+    ASSERT_GT(pSz, 100u);
+    uint32_t pp = mem.derefHandle(picH);
+    EXPECT_EQ(mem.read16(pp + 10u), 0x0011u);
+    EXPECT_EQ(mem.read16(pp + 12u), 0x02FFu);
+    EXPECT_EQ(mem.read16(pp + 14u), 0x0C00u);
+    EXPECT_EQ(mem.read16(pp + pSz - 2u), 0x00FFu);
+
+    // Replay translated to {40, 60, 200, 300}
+    qd.clearScreen(false);
+    ASSERT_TRUE(PictDecoder::drawPicture(mem, qd, cqd, winPort, picH, {40, 60, 200, 300}));
+
+    // Blue painted rect at local {50..90, 70..150}
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 70 * 640 + 100), blueIdx);
+    // Red painted oval center at (210, 75)
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 75 * 640 + 210), redIdx);
+    // Green horizontal line at y = 120, x = 140
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 120 * 640 + 140), greenIdx);
+    // Recorded 8-bit CopyBits checkerboard at {160..176, 240..256}
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 160 * 640 + 240), redIdx);
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 160 * 640 + 241), yellowIdx);
+    // Recorded text painted black foreground pixels around y=145..156, x=76..180
+    int textPx = 0;
+    for (int y = 142; y <= 158; ++y)
+        for (int x = 76; x < 180; ++x)
+            if (mem.read8(COLOR_VRAM_BASE + static_cast<uint32_t>(y * 640 + x)) == 255u) ++textPx;
+    EXPECT_GT(textPx, 40);
+
+    // Also verify 0.5x scaled replay at {240, 60, 320, 180}
+    ASSERT_TRUE(PictDecoder::drawPicture(mem, qd, cqd, winPort, picH, {240, 60, 320, 180}));
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 255 * 640 + 80), blueIdx);
+
+    mem.disposeHandle(picH);
+    mem.disposePtr(cbPM);
+    mem.disposePtr(cbBuf);
+    cqd.closeCGrafPort(winPort);
+    mem.disposePtr(winPort);
+}
+
 } // namespace
 } // namespace mac

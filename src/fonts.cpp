@@ -1670,7 +1670,17 @@ float TrueTypeFonts::measureText(const TTFontSpec& spec, const char* utf8, size_
         int16_t fid = (spec.family == TTFontFamily::Mono) ? FONT_MONACO
                     : ((spec.sizePx >= 13.0f || spec.bold) ? FONT_CHICAGO : FONT_GENEVA);
         uint8_t style = (spec.bold && fid != FONT_CHICAGO) ? STYLE_BOLD : STYLE_PLAIN;
-        return static_cast<float>(BitmapFonts::stringWidth(fid, std::string(utf8, len), style));
+        float w = static_cast<float>(BitmapFonts::stringWidth(fid, std::string(utf8, len), style));
+        if (std::fabs(spec.letterSpacingPx) > 0.01f) {
+            int glyphs = 0;
+            size_t bi = 0;
+            while (bi < len) {
+                uint32_t cp = nextUtf8(utf8, len, bi);
+                if (cp >= 32u) ++glyphs;
+            }
+            w = std::max(0.0f, w + spec.letterSpacingPx * static_cast<float>(glyphs));
+        }
+        return w;
     }
     float sz = std::clamp(spec.sizePx, 6.0f, 144.0f);
     AsciiFontPage* asciiPage = st.getAsciiPage(primary, sz);
@@ -1689,7 +1699,7 @@ float TrueTypeFonts::measureText(const TTFontSpec& spec, const char* utf8, size_
             if (primaryFace.hasKern && prevGlyph != 0 && prevSlot == primary && cg.glyphIdx != 0) {
                 total += static_cast<float>(stbtt_GetGlyphKernAdvance(&primaryFace.info, prevGlyph, cg.glyphIdx)) * primaryScale;
             }
-            total += cg.advance;
+            total += cg.advance + spec.letterSpacingPx;
             prevGlyph = cg.glyphIdx;
             prevSlot = primary;
             continue;
@@ -1708,11 +1718,11 @@ float TrueTypeFonts::measureText(const TTFontSpec& spec, const char* utf8, size_
             total += static_cast<float>(stbtt_GetGlyphKernAdvance(&st.faces[slot].info, prevGlyph, gidx)) * sc;
         }
         const CachedGlyph& cg = st.getGlyph(slot, gidx, sz, cp);
-        total += cg.advance;
+        total += cg.advance + spec.letterSpacingPx;
         prevGlyph = gidx;
         prevSlot = slot;
     }
-    return total;
+    return std::max(0.0f, total);
 }
 
 float TrueTypeFonts::measureText(const TTFontSpec& spec, const std::string& utf8) {
@@ -1734,9 +1744,21 @@ void TrueTypeFonts::drawText(QuickDraw& qd, const TTFontSpec& spec, const char* 
         qd.state().txMode = srcOr;
         if (qd.colorMode()) qd.setForeColor(color);
         else qd.setForeColor({0, 0, 0});
-        qd.drawStringAt(static_cast<int16_t>(std::lround(localX)),
-                        static_cast<int16_t>(std::lround(localBaselineY)),
-                        std::string(utf8, len));
+        if (std::fabs(spec.letterSpacingPx) > 0.01f) {
+            float px = localX;
+            int16_t by = static_cast<int16_t>(std::lround(localBaselineY));
+            for (size_t bi = 0; bi < len; ++bi) {
+                uint8_t ch = static_cast<uint8_t>(utf8[bi]);
+                if (ch < 32u) continue;
+                std::string one(1, static_cast<char>(ch));
+                qd.drawStringAt(static_cast<int16_t>(std::lround(px)), by, one);
+                px += static_cast<float>(BitmapFonts::charWidth(fid, ch, qd.state().txFace)) + spec.letterSpacingPx;
+            }
+        } else {
+            qd.drawStringAt(static_cast<int16_t>(std::lround(localX)),
+                            static_cast<int16_t>(std::lround(localBaselineY)),
+                            std::string(utf8, len));
+        }
         qd.state() = saved;
         return;
     }
@@ -1881,7 +1903,7 @@ void TrueTypeFonts::drawText(QuickDraw& qd, const TTFontSpec& spec, const char* 
             }
         }
 
-        penX += cg.advance;
+        penX += cg.advance + spec.letterSpacingPx;
         prevGlyph = curGlyph;
         prevSlot = curSlot;
         if (penX > static_cast<float>(clipR) + 16.0f) break;

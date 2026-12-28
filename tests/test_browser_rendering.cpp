@@ -1443,3 +1443,268 @@ TEST_F(BrowserRenderingFixture, Rfc6265CookiesMultipartFormFetchHeadersAndClassi
     EXPECT_NE(web.lastPostBody().find("Content-Disposition: form-data; name=\"mode\""), std::string::npos);
     EXPECT_NE(web.lastPostBody().find("sprint4"), std::string::npos);
 }
+
+TEST_F(BrowserRenderingFixture, Css3MathMinMaxClampAspectRatioAndInsetBoxShadow) {
+    mac::WebEngine web(qd);
+    // Viewport is 640x480:
+    //   min(90%, 240px)          -> 240px
+    //   max(80px, 10vw)          -> max(80, 64) = 80px
+    //   clamp(40px, 50vw, 180px) -> clamp(40, 320, 180) = 180px
+    //   aspect-ratio: 16 / 9 on width 160px -> height 90px
+    //   aspect-ratio: 1 / 1  on width 64px <img> -> height 64px
+    const std::string svgSq =
+        "data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20width%3D%27200%27%20height%3D%27100%27%20preserveAspectRatio%3D%27none%27%3E"
+        "%3Crect%20width%3D%27200%27%20height%3D%27100%27%20fill%3D%27%2300897b%27%2F%3E%3C%2Fsvg%3E";
+
+    web.loadHtml("about:css3_s5_math",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin: 0; padding: 8px; background: #ffffff; }"
+        ".b1 { width: min(90%, 240px); height: 24px; background: #1e88e5; margin-bottom: 6px; }"
+        ".b2 { width: max(80px, 10vw); height: 24px; background: #43a047; margin-bottom: 6px; }"
+        ".b3 { width: clamp(40px, 50vw, 180px); height: 24px; background: #fb8c00; margin-bottom: 10px; }"
+        ".ar-row { display: flex; gap: 12px; align-items: flex-start; }"
+        ".ar-box { width: 160px; aspect-ratio: 16 / 9; background: #6a1b9a; }"
+        ".ar-img { width: 64px; aspect-ratio: 1 / 1; display: block; background: #00897b; }"
+        ".in-sh { width: 100px; height: 80px; background: #ffffff; box-shadow: inset 10px 10px 0px #d32f2f; }"
+        "</style></head><body>"
+        "<div class='b1'></div>"
+        "<div class='b2'></div>"
+        "<div class='b3'></div>"
+        "<div class='ar-row'>"
+        "<div class='ar-box'></div>"
+        "<img class='ar-img' src=\"" + svgSq + "\">"
+        "<div class='in-sh'></div>"
+        "</div></body></html>", false);
+    web.render(vp, false);
+
+    // 1. min(90%, 240px) = 240px at x=8..248, y=8..32
+    EXPECT_NEAR(readRGB(qd, 240, 20).b, 229, 15);
+    EXPECT_GE(readRGB(qd, 260, 20).r, 245); // white past 248px!
+
+    // 2. max(80px, 10vw) = 80px at x=8..88, y=38..62
+    EXPECT_NEAR(readRGB(qd, 80, 50).g, 160, 15);
+    EXPECT_GE(readRGB(qd, 100, 50).r, 245); // white past 88px!
+
+    // 3. clamp(40px, 50vw, 180px) = 180px at x=8..188, y=68..92
+    EXPECT_NEAR(readRGB(qd, 180, 80).r, 251, 15);
+    EXPECT_GE(readRGB(qd, 200, 80).r, 245);
+    EXPECT_GE(readRGB(qd, 200, 80).b, 245);
+
+    // 4. aspect-ratio: 16 / 9 on 160px box -> 90px tall (y=102..192)
+    EXPECT_NEAR(readRGB(qd, 80, 184).r, 106, 15);
+    EXPECT_NEAR(readRGB(qd, 80, 184).b, 154, 15);
+    EXPECT_GE(readRGB(qd, 80, 202).r, 245); // white below 192px!
+
+    // 5. aspect-ratio: 1 / 1 on 64px <img> -> 64px tall (x=180..244, y=102..166)
+    EXPECT_NEAR(readRGB(qd, 212, 160).g, 137, 15);
+    EXPECT_GE(readRGB(qd, 212, 174).r, 245); // white below 166px!
+
+    // 6. box-shadow: inset 10px 10px 0px #d32f2f (x=256..356, y=102..182):
+    //    inner top-left (260, 106) is red, center (306, 142) is white, outside top-left (252, 106) is white!
+    auto inEdge = readRGB(qd, 260, 106);
+    auto inMid  = readRGB(qd, 306, 142);
+    auto outSh  = readRGB(qd, 252, 106);
+    EXPECT_NEAR(inEdge.r, 211, 15); EXPECT_LE(inEdge.g, 70);
+    EXPECT_GE(inMid.r, 245); EXPECT_GE(inMid.g, 245); EXPECT_GE(inMid.b, 245);
+    EXPECT_GE(outSh.r, 245); EXPECT_GE(outSh.g, 245); EXPECT_GE(outSh.b, 245);
+}
+
+TEST_F(BrowserRenderingFixture, Css3TextTransformLetterSpacingAndDecorationStyles) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:css3_s5_typo",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin: 0; padding: 10px; background: #ffffff; color: #111111; font-size: 16px; line-height: 28px; }"
+        ".up { text-transform: uppercase; }"
+        ".lo { text-transform: lowercase; }"
+        ".cap { text-transform: capitalize; }"
+        ".ls-norm { letter-spacing: 0px; }"
+        ".ls-wide { letter-spacing: 8px; }"
+        ".dec-wavy { text-decoration: underline wavy #e53935; }"
+        ".dec-dash { text-decoration: underline dashed #1e88e5; }"
+        ".dec-dot  { text-decoration: underline dotted #2e7d32; }"
+        ".dec-dbl  { text-decoration: underline double #8e24aa; }"
+        "</style></head><body>"
+        "<div class='up'>classic mac</div>"
+        "<div class='lo'>POWERPC</div>"
+        "<div class='cap'>mac os seven</div>"
+        "<div class='ls-norm'>MMMMMM</div>"
+        "<div class='ls-wide'>MMMMMM</div>"
+        "<div><span class='dec-wavy'>WavyRed</span> <span class='dec-dash'>DashBlue</span> "
+        "<span class='dec-dot'>DotGreen</span> <span class='dec-dbl'>DoublePurp</span></div>"
+        "</body></html>", false);
+    web.render(vp, false);
+
+    // 1. text-transform: uppercase / lowercase / capitalize
+    web.selectAllText();
+    std::string allTxt = web.selectedText();
+    EXPECT_NE(allTxt.find("CLASSIC MAC"), std::string::npos);
+    EXPECT_NE(allTxt.find("powerpc"), std::string::npos);
+    EXPECT_NE(allTxt.find("Mac Os Seven"), std::string::npos);
+    web.clearTextSelection();
+
+    // 2. letter-spacing: 8px spreads "MMMMMM" at least 30px wider than letter-spacing: 0px!
+    auto rightmostDarkX = [&](int y0, int y1) -> int {
+        const uint8_t* fb = qd.colorFramebuffer();
+        int w = qd.screenWidth();
+        int maxX = 0;
+        for (int y = y0; y < y1; ++y) {
+            for (int x = 0; x < w; ++x) {
+                size_t o = static_cast<size_t>((y * w + x) * 3);
+                if (fb[o] < 180 || fb[o + 1] < 180 || fb[o + 2] < 180) {
+                    if (x > maxX) maxX = x;
+                }
+            }
+        }
+        return maxX;
+    };
+    int normMaxX = rightmostDarkX(94, 122);
+    int wideMaxX = rightmostDarkX(122, 150);
+    EXPECT_GT(normMaxX, 40);
+    EXPECT_GT(wideMaxX, normMaxX + 30) << "normMaxX=" << normMaxX << " wideMaxX=" << wideMaxX;
+
+    // 3. text-decoration-color + wavy / dashed / dotted / double all paint their distinct colors!
+    EXPECT_TRUE(hasRGBNear(qd, 8, 150, 500, 190, 229, 57, 53, 35));   // wavy red
+    EXPECT_TRUE(hasRGBNear(qd, 8, 150, 500, 190, 30, 136, 229, 35));  // dashed blue
+    EXPECT_TRUE(hasRGBNear(qd, 8, 150, 500, 190, 46, 125, 50, 35));   // dotted green
+    EXPECT_TRUE(hasRGBNear(qd, 8, 150, 500, 190, 142, 36, 170, 35));  // double purple
+}
+
+TEST_F(BrowserRenderingFixture, Html5DatalistAutocompleteContentEditableAndSemantics) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:html5_s5",
+        "<!DOCTYPE html><html><body style='margin:0;padding:10px;background:#ffffff;color:#111111;'>"
+        "<form action='about:dl_done' method='get'>"
+        "<input id='macIn' name='model' list='macList' type='text' style='width:180px;'>"
+        "<datalist id='macList'>"
+        "<option value='Macintosh 128K'>"
+        "<option value='PowerBook G3'>"
+        "<option value='iMac G3'>"
+        "</datalist>"
+        "</form>"
+        "<div id='edBox' contenteditable='true' style='margin-top:8px;padding:6px;border:1px solid #999;width:240px;height:36px;'>Hello</div>"
+        "<figure><figcaption>System 7.5.5 Caption</figcaption></figure>"
+        "<blockquote>Classic Macintosh Quote</blockquote>"
+        "<dl><dt>CPU</dt><dd>PowerPC 604</dd></dl>"
+        "<p>Result: <output id='outVal'>42</output> on <time datetime='1996'>1996</time></p>"
+        "<script>document.getElementById('outVal').value = '99';</script>"
+        "</body></html>", true);
+    web.render(vp, false);
+
+    // 1. Focus <input list="macList">, type "g3", navigate with Down + Enter to pick "PowerBook G3"!
+    EXPECT_TRUE(web.handleClick(60, 20, vp, false));
+    EXPECT_TRUE(web.hasFocusedInput());
+    EXPECT_TRUE(web.handleKeyDown('g', false, false));
+    EXPECT_TRUE(web.handleKeyDown('3', false, false));
+    web.render(vp, false); // opens & renders filtered <datalist> popup!
+    EXPECT_TRUE(web.handleKeyDown(31, false, false)); // Down arrow highlights first match ("PowerBook G3")
+    web.render(vp, false);
+    // Highlighted dropdown row paints Mac blue (#2C5CC4)
+    EXPECT_TRUE(hasRGBNear(qd, 10, 30, 220, 100, 44, 92, 196, 15));
+    EXPECT_TRUE(web.handleKeyDown('\r', false, false)); // Enter selects "PowerBook G3" (does NOT submit yet!)
+    EXPECT_EQ(web.copyFocusedInput(), "PowerBook G3");
+    EXPECT_EQ(web.currentUrl(), "about:html5_s5");
+
+    // 2. Click contenteditable="true" box, type " Mac", backspace, type "OS" -> live inline editing!
+    bool clickedEd = false;
+    for (int y = 46; y <= 96 && !clickedEd; y += 6) {
+        web.blurFocusedInput();
+        if (web.handleClick(60, y, vp, false) && web.hasFocusedInput() && web.copyFocusedInput() == "Hello") {
+            clickedEd = true;
+        }
+    }
+    EXPECT_TRUE(clickedEd);
+    web.handleKeyDown(' ', false, false);
+    web.handleKeyDown('M', false, false);
+    web.handleKeyDown('a', false, false);
+    web.handleKeyDown('c', false, false);
+    web.handleKeyDown(8, false, false); // Backspace deletes 'c'
+    web.handleKeyDown('O', false, false);
+    web.handleKeyDown('S', false, false);
+    EXPECT_EQ(web.copyFocusedInput(), "Hello MaOS");
+    EXPECT_EQ(web.evalConsole("document.getElementById('edBox').textContent"), "Hello MaOS");
+    web.render(vp, false);
+    // Blue focus outline (#1a73e8) painted around active contenteditable box
+    EXPECT_TRUE(hasRGBNear(qd, 4, 36, 270, 110, 26, 115, 232, 15));
+
+    // 3. Semantic elements (<figure>/<figcaption>, <blockquote> left border, <dl>/<dt>/<dd>, <output> value, <time>)
+    web.blurFocusedInput();
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 10, 90, 60, 260, 107, 127, 163, 20)); // blockquote left border #6b7fa3
+    web.selectAllText();
+    std::string bodyTxt = web.selectedText();
+    EXPECT_NE(bodyTxt.find("System 7.5.5 Caption"), std::string::npos);
+    EXPECT_NE(bodyTxt.find("Classic Macintosh Quote"), std::string::npos);
+    EXPECT_NE(bodyTxt.find("PowerPC 604"), std::string::npos);
+    EXPECT_NE(bodyTxt.find("99"), std::string::npos);
+    EXPECT_NE(bodyTxt.find("1996"), std::string::npos);
+}
+
+TEST_F(BrowserRenderingFixture, QuickJsSprint5UrlDomParserEventsClosestCloneMicrotaskPerf) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/app/start",
+        "<!DOCTYPE html><html><body>"
+        "<section id='outer' class='card hero' data-role='main'>"
+        "  <div id='mid'><button id='btn' class='act'>Go</button></div>"
+        "</section>"
+        "<script>\n"
+        "window.s5 = {};\n"
+        "// 1. Spec-compliant URL & live-synced URLSearchParams\n"
+        "var u = new URL('../docs/guide.html?a=1&b=2#intro', 'https://classic.example:8080/apps/macweb/index.html');\n"
+        "u.searchParams.set('b', '99');\n"
+        "u.searchParams.append('tag', 'ppc');\n"
+        "u.searchParams.delete('a');\n"
+        "u.hash = '#top';\n"
+        "window.s5.urlHref = u.href;\n"
+        "window.s5.urlParts = [u.protocol, u.hostname, u.port, u.pathname, u.search, u.hash, u.searchParams.get('b'), u.searchParams.get('tag')].join('|');\n"
+        "// 2. DOMParser parseFromString('text/html')\n"
+        "var pdoc = new DOMParser().parseFromString('<article id=\"art\"><h2 class=\"ttl\">Mac OS</h2><p data-v=\"755\">Hello &amp; World</p></article>', 'text/html');\n"
+        "window.s5.dpTitle = pdoc.querySelector('article > h2.ttl').textContent;\n"
+        "window.s5.dpBody = pdoc.querySelector('p[data-v=\"755\"]').textContent;\n"
+        "window.s5.dpCount = pdoc.querySelectorAll('.ttl, p').length;\n"
+        "// 3. Event / CustomEvent bubbling + closest() + matches() + insertAdjacentHTML()\n"
+        "var btn = document.getElementById('btn');\n"
+        "var mid = document.getElementById('mid');\n"
+        "var outer = document.getElementById('outer');\n"
+        "window.s5.matchesOk = btn.matches('button#btn.act') && !btn.matches('.missing');\n"
+        "window.s5.closestId = btn.closest('.card[data-role=\"main\"]').id;\n"
+        "var log = [];\n"
+        "btn.addEventListener('ping', function(e) { log.push('btn:' + e.detail.n + ':' + e.eventPhase); });\n"
+        "mid.addEventListener('ping', function(e) { log.push('mid:' + e.target.id + ':' + e.eventPhase); });\n"
+        "outer.addEventListener('ping', function(e) { log.push('outer'); e.stopPropagation(); });\n"
+        "document.addEventListener('ping', function() { log.push('doc-should-not-run'); });\n"
+        "btn.dispatchEvent(new CustomEvent('ping', { bubbles: true, cancelable: true, detail: { n: 755 } }));\n"
+        "window.s5.bubbleLog = log.join(',');\n"
+        "mid.insertAdjacentHTML('beforeend', '<span id=\"added\">Extra</span>');\n"
+        "window.s5.adjHtml = mid.innerHTML;\n"
+        "// 4. atob / btoa\n"
+        "window.s5.b64 = btoa('MacWeb 7.5.5') + '|' + atob('TWFjV2ViIDcuNS41');\n"
+        "// 5. structuredClone with Date, Uint8Array, Map, Set & circular reference\n"
+        "var orig = { d: new Date(1700000000000), bytes: new Uint8Array([1, 2, 3]), m: new Map([['k', 7]]), s: new Set([9]) };\n"
+        "orig.self = orig;\n"
+        "var copy = structuredClone(orig);\n"
+        "copy.bytes[0] = 99; copy.m.set('k', 42);\n"
+        "window.s5.cloneOk = (copy !== orig) && (copy.self === copy) && (copy.d.getTime() === 1700000000000) && (orig.bytes[0] === 1) && (orig.m.get('k') === 7) && copy.s.has(9);\n"
+        "// 6. queueMicrotask ordering before setTimeout(0) + performance.now()\n"
+        "window.s5.order = [];\n"
+        "setTimeout(function() { window.s5.order.push('timeout'); }, 0);\n"
+        "queueMicrotask(function() { window.s5.order.push('microtask'); });\n"
+        "window.s5.order.push('sync');\n"
+        "var t0 = performance.now(); var t1 = performance.now();\n"
+        "window.s5.perfOk = (typeof t0 === 'number' && t0 >= 0 && t1 >= t0);\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+
+    EXPECT_EQ(web.evalConsole("window.s5.urlHref"), "https://classic.example:8080/apps/docs/guide.html?b=99&tag=ppc#top");
+    EXPECT_EQ(web.evalConsole("window.s5.urlParts"), "https:|classic.example|8080|/apps/docs/guide.html|?b=99&tag=ppc|#top|99|ppc");
+    EXPECT_EQ(web.evalConsole("window.s5.dpTitle"), "Mac OS");
+    EXPECT_EQ(web.evalConsole("window.s5.dpBody"), "Hello & World");
+    EXPECT_EQ(web.evalConsole("window.s5.dpCount"), "2");
+    EXPECT_EQ(web.evalConsole("window.s5.matchesOk"), "true");
+    EXPECT_EQ(web.evalConsole("window.s5.closestId"), "outer");
+    EXPECT_EQ(web.evalConsole("window.s5.bubbleLog"), "btn:755:2,mid:btn:3,outer");
+    EXPECT_NE(web.evalConsole("window.s5.adjHtml").find("Extra"), std::string::npos);
+    EXPECT_EQ(web.evalConsole("window.s5.b64"), "TWFjV2ViIDcuNS41|MacWeb 7.5.5");
+    EXPECT_EQ(web.evalConsole("window.s5.cloneOk"), "true");
+    EXPECT_EQ(web.evalConsole("window.s5.order.join(',')"), "sync,microtask,timeout");
+    EXPECT_EQ(web.evalConsole("window.s5.perfOk"), "true");
+}

@@ -677,8 +677,11 @@ void ClassicMacApp::ensureShaderProgram() {
 }
 
 void ClassicMacApp::uploadFramebufferTexture(bool useLinear) {
+    const PPCColorCursor* rawColorCurPtr = nullptr;
+    const MacCursor* rawCurPtr = resolveActiveCursor(desktop_, tb_, &rawColorCurPtr);
     const PPCColorCursor* colorCurPtr = nullptr;
-    const MacCursor* curPtr = resolveActiveCursor(desktop_, tb_, &colorCurPtr);
+    const MacCursor* curPtr = cursorGuard_.filter(desktop_.isBooting(), desktop_.isCursorHidden(),
+                                                  rawCurPtr, rawColorCurPtr, &colorCurPtr);
     const MacPoint curPos = desktop_.cursorPos();
     const int sw = static_cast<int>(mem_.screenWidth());
     const int sh = static_cast<int>(mem_.screenHeight());
@@ -1147,15 +1150,36 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
                 if (sym == SDLK_MINUS || sym == SDLK_KP_MINUS) { zoomWindowBy(0.8); return; }
             }
             if (sym == SDLK_F5) { cpuPaused_ = !cpuPaused_; return; }
-            if (showDebugWin_ && desktop_.isRunning68kApp()) {
-                if (sym == SDLK_F8 && desktop_.isRunningPPCApp()) {
-                    cpuPaused_ = true;
-                    desktop_.ppcCpu().stepOver();
-                    texDirty_ = true;
-                    return;
+            if (showDebugWin_ && (desktop_.isRunning68kApp() || desktop_.isRunningPPCApp())) {
+                if (desktop_.isRunningPPCApp()) {
+                    auto& ppc = desktop_.ppcCpu();
+                    if (sym == SDLK_F8) {
+                        cpuPaused_ = true;
+                        if (!ppc.halted) {
+                            if (mod & KMOD_SHIFT) ppc.stepOut();
+                            else ppc.stepOver();
+                            texDirty_ = true;
+                        }
+                        return;
+                    }
+                    if (sym == SDLK_F10) {
+                        cpuPaused_ = true;
+                        if (!ppc.halted) { ppc.step(); texDirty_ = true; }
+                        return;
+                    }
+                    if (sym == SDLK_F11) {
+                        cpuPaused_ = true;
+                        for (int si = 0; si < 10 && !ppc.halted; ++si) {
+                            ppc.step();
+                            if (si > 0 && (ppc.hitBreakpoint || ppc.hitWatchpoint)) break;
+                        }
+                        texDirty_ = true;
+                        return;
+                    }
+                } else {
+                    if (sym == SDLK_F10) { cpuPaused_ = true; desktop_.stepDebugCPU(1); texDirty_ = true; return; }
+                    if (sym == SDLK_F11) { cpuPaused_ = true; desktop_.stepDebugCPU(10); texDirty_ = true; return; }
                 }
-                if (sym == SDLK_F10) { cpuPaused_ = true; desktop_.stepDebugCPU(1); texDirty_ = true; return; }
-                if (sym == SDLK_F11) { cpuPaused_ = true; desktop_.stepDebugCPU(10); texDirty_ = true; return; }
             }
         }
 
@@ -1807,7 +1831,13 @@ void ClassicMacApp::renderDebuggerWindow() {
             ImGui::SameLine();
             if (ImGui::Button("Step 10 (F11)##ppc")) {
                 cpuPaused_ = true;
-                if (ppcRunning && !ppc.halted) { for (int i = 0; i < 10 && !ppc.halted; ++i) ppc.step(); texDirty_ = true; }
+                if (ppcRunning && !ppc.halted) {
+                    for (int i = 0; i < 10 && !ppc.halted; ++i) {
+                        ppc.step();
+                        if (i > 0 && (ppc.hitBreakpoint || ppc.hitWatchpoint)) break;
+                    }
+                    texDirty_ = true;
+                }
             }
             ImGui::SameLine();
             if (ImGui::Button("Step Over (F8)##ppc")) {
@@ -1815,18 +1845,16 @@ void ClassicMacApp::renderDebuggerWindow() {
                 if (ppcRunning && !ppc.halted) { ppc.stepOver(); texDirty_ = true; }
             }
             ImGui::SameLine();
+            if (ImGui::Button("Step Out (Shift+F8)##ppc")) {
+                cpuPaused_ = true;
+                if (ppcRunning && !ppc.halted) { ppc.stepOut(); texDirty_ = true; }
+            }
+            ImGui::SameLine();
             if (ImGui::Button("Reset PPC")) {
                 ppcTb.stopApplication();
                 ppc.reset();
                 cpuPaused_ = false;
                 ppcDbgStatus_ = "PowerPC CPU reset";
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Mem @ PC##ppc")) {
-                memViewAddr_ = (ppc.pc & 0x00FFFFFFu) & ~0xFu;
-                std::snprintf(memJumpHex_, sizeof(memJumpHex_), "%06X", memViewAddr_);
-                showMemWin_ = true;
-                focusMemWin_ = true;
             }
             ImGui::SameLine();
             ImGui::Checkbox("Trace", &ppc.traceEnabled);
@@ -1848,12 +1876,30 @@ void ClassicMacApp::renderDebuggerWindow() {
                 ppcDbgStatus_ = "Copied PowerPC debug report";
             }
 
+            // Quick Jump-to-Memory Bar for PC, r1 (sp), r2 (rtoc), r3 (arg0/ret)
+            ImGui::TextDisabled("Jump Memory:");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("PC##jmppc"))     jumpMemoryTo(ppc.pc);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("r1 (sp)##jmpr1"))   jumpMemoryTo(ppc.gpr[1]);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("r2 (rtoc)##jmpr2")) jumpMemoryTo(ppc.gpr[2]);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("r3##jmpr3"))        jumpMemoryTo(ppc.gpr[3]);
+
             // Live SPR & Decoded CR/XER Banner
             const char* ppcState = !ppcRunning ? "IDLE"
                                  : (cpuPaused_ ? "PAUSED" : (ppc.halted ? "HALTED" : "RUNNING"));
-            ImGui::Text("State: %s | App: %s | Instrs: %llu | Live: %.1f MIPS",
-                        ppcState, ppcRunning ? ppcTb.currentAppName().c_str() : "(none)",
-                        static_cast<unsigned long long>(ppc.totalInstructions), ppcLiveMips_);
+            if (ppcRunning && !cpuPaused_ && !ppc.halted) {
+                ImGui::Text("State: %s (+%llu insns/f) | App: %s | Instrs: %llu | Live: %.1f MIPS",
+                            ppcState, static_cast<unsigned long long>(ppcFrameInsnsDelta_),
+                            ppcTb.currentAppName().c_str(),
+                            static_cast<unsigned long long>(ppc.totalInstructions), ppcLiveMips_);
+            } else {
+                ImGui::Text("State: %s | App: %s | Instrs: %llu | Live: %.1f MIPS",
+                            ppcState, ppcRunning ? ppcTb.currentAppName().c_str() : "(none)",
+                            static_cast<unsigned long long>(ppc.totalInstructions), ppcLiveMips_);
+            }
             if (!ppc.lastError.empty()) {
                 ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "PPC Fault: %s", ppc.lastError.c_str());
             } else if (!ppcDbgStatus_.empty()) {
@@ -1909,6 +1955,55 @@ void ClassicMacApp::renderDebuggerWindow() {
                     ImGui::TextDisabled("Active BPs: %zu", ppc.breakpoints().size());
                     ImGui::Separator();
 
+                    // Build CFM import symbol lookup table for live disassembler annotations
+                    const auto& frag = ppcTb.loadedFragment();
+                    std::unordered_map<uint32_t, std::string> symByAddr;
+                    std::unordered_map<uint32_t, std::string> symById;
+                    symByAddr.reserve(frag.importedSymbols.size() * 2u + 2u);
+                    if (frag.entryCodeAddr) symByAddr[frag.entryCodeAddr & 0x00FFFFFFu] = frag.name + "::main";
+                    for (const auto& imp : frag.importedSymbols) {
+                        std::string label = imp.libraryName + "::" + imp.symbolName;
+                        if (imp.stubAddr) symByAddr[imp.stubAddr & 0x00FFFFFFu] = label;
+                        if (imp.tvecAddr) symByAddr[imp.tvecAddr & 0x00FFFFFFu] = label;
+                        if (imp.stubId)   symById[imp.stubId] = label;
+                    }
+                    auto annotatePpcInsn = [&](uint32_t addr, uint32_t w) -> std::string {
+                        auto direct = symByAddr.find(addr & 0x00FFFFFFu);
+                        if (direct != symByAddr.end()) return " ; " + direct->second;
+                        uint32_t op = w >> 26;
+                        // Direct branch (b/bl/ba/bla): resolve target address against CFM stubs/entry
+                        if (op == 18u) {
+                            int32_t li = static_cast<int32_t>((w & 0x03FFFFFCu) << 6) >> 6;
+                            uint32_t tgt = ((w & 2u) ? static_cast<uint32_t>(li) : (addr + static_cast<uint32_t>(li))) & 0x00FFFFFFu;
+                            auto it = symByAddr.find(tgt);
+                            if (it != symByAddr.end()) return " ; -> " + it->second;
+                            // Check if target is a Classic Mac CFM glue stub (lwz r12, d(r2) ... bctr)
+                            if (tgt + 8u < RAM_SIZE + ROM_SIZE) {
+                                uint32_t gw = mem_.read32(tgt);
+                                if ((gw >> 26) == 32u && ((gw >> 21) & 31u) == 12u && ((gw >> 16) & 31u) == 2u) {
+                                    int16_t d = static_cast<int16_t>(gw & 0xFFFFu);
+                                    uint32_t slot = (ppc.gpr[2] + static_cast<int32_t>(d)) & 0x00FFFFFFu;
+                                    uint32_t tv = (slot + 4u <= RAM_SIZE) ? mem_.read32(slot) : 0u;
+                                    auto it2 = symByAddr.find(tv & 0x00FFFFFFu);
+                                    if (it2 != symByAddr.end()) return " ; -> " + it2->second;
+                                }
+                            }
+                        } else if (op == 32u && ((w >> 21) & 31u) == 12u && ((w >> 16) & 31u) == 2u) {
+                            // lwz r12, d(r2): CFM TVector load from TOC!
+                            int16_t d = static_cast<int16_t>(w & 0xFFFFu);
+                            uint32_t slot = (ppc.gpr[2] + static_cast<int32_t>(d)) & 0x00FFFFFFu;
+                            uint32_t tv = (slot + 4u <= RAM_SIZE) ? mem_.read32(slot) : 0u;
+                            auto it = symByAddr.find(tv & 0x00FFFFFFu);
+                            if (it != symByAddr.end()) return " ; TVec " + it->second;
+                        } else if (op == 17u && addr + 16u <= RAM_SIZE + ROM_SIZE &&
+                                   mem_.read32(addr + 8u) == PPCCPU::STUB_MAGIC) {
+                            uint32_t sid = mem_.read32(addr + 12u);
+                            auto it = symById.find(sid);
+                            if (it != symById.end()) return " ; CFM " + it->second;
+                        }
+                        return {};
+                    };
+
                     uint32_t curPc = ppc.pc & 0x00FFFFFCu;
                     uint32_t startAddr = (curPc >= 16u) ? (curPc - 16u) : 0u;
                     for (int i = 0; i < 18; ++i) {
@@ -1925,7 +2020,18 @@ void ClassicMacApp::renderDebuggerWindow() {
                         ImGui::PopID();
                         ImGui::SameLine();
                         uint32_t w = mem_.read32(addr);
-                        std::string dis = PPCCPU::disassemble(w, addr);
+                        std::string dis;
+                        if (w == PPCCPU::STUB_MAGIC && addr + 8u <= RAM_SIZE + ROM_SIZE) {
+                            uint32_t sid = mem_.read32(addr + 4u);
+                            auto sit = symById.find(sid);
+                            dis = (sit != symById.end()) ? ("[CFM Stub: " + sit->second + "]") : "[CFM Stub Magic 'STUB']";
+                        } else if (addr >= 4u && mem_.read32(addr - 4u) == PPCCPU::STUB_MAGIC) {
+                            auto sit = symById.find(w);
+                            dis = (sit != symById.end()) ? ("[CFM Stub ID #" + std::to_string(w) + ": " + sit->second + "]")
+                                                         : ("[CFM Stub ID #" + std::to_string(w) + "]");
+                        } else {
+                            dis = PPCCPU::disassemble(w, addr) + annotatePpcInsn(addr, w);
+                        }
                         if (isPc) {
                             ImGui::TextColored(ImVec4(1.0f, 0.92f, 0.32f, 1.0f),
                                                "> $%06X: %08X  %s", addr, w, dis.c_str());
@@ -2058,6 +2164,47 @@ void ClassicMacApp::renderDebuggerWindow() {
                                         static_cast<unsigned long long>(imp.callCount));
                         }
                     }
+                    ImGui::EndTabItem();
+                }
+
+                if (ImGui::BeginTabItem("Watchpoints")) {
+                    ImGui::TextDisabled("Break when 32-bit emulated RAM word changes (0 overhead when empty):");
+                    ImGui::SetNextItemWidth(100.0f);
+                    bool wpEnter = ImGui::InputText("##wphex", ppcWpAddrHex_, sizeof(ppcWpAddrHex_),
+                                                    ImGuiInputTextFlags_EnterReturnsTrue);
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Add WP") || wpEnter) {
+                        uint32_t addr = 0;
+                        if (MemInspector::parseHexU32(ppcWpAddrHex_, addr)) {
+                            ppc.addWatchpoint(addr);
+                            char msg[64];
+                            std::snprintf(msg, sizeof(msg), "Added watchpoint at $%06X", addr & 0x00FFFFFCu);
+                            ppcDbgStatus_ = msg;
+                        }
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Clear WPs")) {
+                        ppc.clearWatchpoints();
+                        ppcDbgStatus_ = "Cleared all PowerPC watchpoints";
+                    }
+                    ImGui::Separator();
+                    uint32_t removeAddr = 0xFFFFFFFFu;
+                    const auto& wps = ppc.watchpoints();
+                    if (wps.empty()) {
+                        ImGui::TextDisabled("(no active data watchpoints)");
+                    }
+                    for (size_t wi = 0; wi < wps.size(); ++wi) {
+                        const auto& wp = wps[wi];
+                        uint32_t curV = mem_.read32(wp.addr);
+                        ImGui::PushID(static_cast<int>(wi));
+                        if (ImGui::SmallButton("X")) removeAddr = wp.addr;
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Mem")) jumpMemoryTo(wp.addr);
+                        ImGui::SameLine();
+                        ImGui::Text("$%06X = $%08X", wp.addr, curV);
+                        ImGui::PopID();
+                    }
+                    if (removeAddr != 0xFFFFFFFFu) ppc.removeWatchpoint(removeAddr);
                     ImGui::EndTabItem();
                 }
 
@@ -2633,6 +2780,69 @@ void ClassicMacApp::renderAlertModal() {
     ImGui::EndPopup();
 }
 
+void ClassicMacApp::jumpMemoryTo(uint32_t addr) {
+    if ((addr >= ROM_BASE && addr < ROM_BASE + ROM_SIZE) ||
+        (addr >= COLOR_VRAM_BASE && addr < COLOR_VRAM_BASE + COLOR_VRAM_SIZE)) {
+        memViewAddr_ = addr & ~0xFu;
+    } else {
+        memViewAddr_ = ((addr & 0x00FFFFFFu) % RAM_SIZE) & ~0xFu;
+    }
+    std::snprintf(memJumpHex_, sizeof(memJumpHex_), "%06X", memViewAddr_);
+    showMemWin_ = true;
+    focusMemWin_ = true;
+}
+
+void ClassicMacApp::initHostCursors() {
+    static constexpr SDL_SystemCursor kSysMap[9] = {
+        SDL_SYSTEM_CURSOR_ARROW,     // ImGuiMouseCursor_Arrow
+        SDL_SYSTEM_CURSOR_IBEAM,     // ImGuiMouseCursor_TextInput
+        SDL_SYSTEM_CURSOR_SIZEALL,   // ImGuiMouseCursor_ResizeAll
+        SDL_SYSTEM_CURSOR_SIZENS,    // ImGuiMouseCursor_ResizeNS
+        SDL_SYSTEM_CURSOR_SIZEWE,    // ImGuiMouseCursor_ResizeEW
+        SDL_SYSTEM_CURSOR_SIZENESW,  // ImGuiMouseCursor_ResizeNESW
+        SDL_SYSTEM_CURSOR_SIZENWSE,  // ImGuiMouseCursor_ResizeNWSE
+        SDL_SYSTEM_CURSOR_HAND,      // ImGuiMouseCursor_Hand
+        SDL_SYSTEM_CURSOR_NO         // ImGuiMouseCursor_NotAllowed
+    };
+    for (int i = 0; i < 9; ++i) {
+        hostCursors_[static_cast<size_t>(i)] = SDL_CreateSystemCursor(kSysMap[i]);
+    }
+    lastHostCursorShape_ = -1;
+}
+
+void ClassicMacApp::freeHostCursors() {
+    for (void*& c : hostCursors_) {
+        if (c) {
+            SDL_FreeCursor(static_cast<SDL_Cursor*>(c));
+            c = nullptr;
+        }
+    }
+    lastHostCursorShape_ = -1;
+}
+
+void ClassicMacApp::updateHostMouseCursor(bool hideHostCursor, int imguiCursor) {
+    // Single authoritative host cursor control point (ImGuiConfigFlags_NoMouseCursorChange is set,
+    // so ImGui_ImplSDL2 never fights SDL_ShowCursor / WM_SETCURSOR on Win64 or Linux!).
+    if (hideHostCursor) {
+        if (!hostCursorHidden_) {
+            SDL_ShowCursor(SDL_DISABLE);
+            hostCursorHidden_ = true;
+        }
+        return;
+    }
+    if (hostCursorHidden_) {
+        SDL_ShowCursor(SDL_ENABLE);
+        hostCursorHidden_ = false;
+    }
+    int shape = (imguiCursor >= 0 && imguiCursor < 9) ? imguiCursor : 0;
+    if (shape != lastHostCursorShape_) {
+        if (hostCursors_[static_cast<size_t>(shape)]) {
+            SDL_SetCursor(static_cast<SDL_Cursor*>(hostCursors_[static_cast<size_t>(shape)]));
+        }
+        lastHostCursorShape_ = shape;
+    }
+}
+
 void ClassicMacApp::renderImGui(int winW, int winH) {
     ImGui_ImplOpenGL2_NewFrame();
     ImGui_ImplSDL2_NewFrame();
@@ -2647,7 +2857,7 @@ void ClassicMacApp::renderImGui(int winW, int winH) {
     renderFileModal();
     renderAlertModal();
 
-    // Hide host OS cursor whenever hovering the Mac screen (prevents ImGui/Win32 white arrow overlay!)
+    // Hide host OS cursor whenever hovering the Mac screen (managed in ONE place per frame!)
     ImGuiIO& io = ImGui::GetIO();
     int curWx = 0, curWy = 0;
     SDL_GetMouseState(&curWx, &curWy);
@@ -2655,13 +2865,7 @@ void ClassicMacApp::renderImGui(int winW, int winH) {
     bool insideMac = (curWx >= dispX_ && curWx < dispX_ + dispW_ &&
                       curWy >= dispY_ && curWy < dispY_ + dispH_);
     bool hideHostCursor = overMainWin && insideMac && !io.WantCaptureMouse;
-    if (hideHostCursor) {
-        ImGui::SetMouseCursor(ImGuiMouseCursor_None);
-    }
-    if (hideHostCursor != hostCursorHidden_) {
-        SDL_ShowCursor(hideHostCursor ? SDL_DISABLE : SDL_ENABLE);
-        hostCursorHidden_ = hideHostCursor;
-    }
+    updateHostMouseCursor(hideHostCursor, static_cast<int>(ImGui::GetMouseCursor()));
 
     ImGui::Render();
     ImGui_ImplOpenGL2_RenderDrawData(ImGui::GetDrawData());
@@ -2737,7 +2941,9 @@ int ClassicMacApp::run() {
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
+    io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange; // ClassicMac owns SDL_ShowCursor/SDL_SetCursor (zero Win64 flicker!)
     io.IniFilename = nullptr; // Keep workspace clean without imgui.ini clutter
+    initHostCursors();
 
     ImGui::StyleColorsDark();
     ImGuiStyle& st = ImGui::GetStyle();
@@ -2777,19 +2983,31 @@ int ClassicMacApp::run() {
 
         int ticksRan = 0;
         while (tickAccumMs >= kFrameMs && ticksRan < kMaxCatchupTicks) {
-            if (!cpuPaused_ || !desktop_.isRunning68kApp()) {
+            const bool appCpuRunning = desktop_.isRunning68kApp() || desktop_.isRunningPPCApp();
+            if (!cpuPaused_ || !appCpuRunning) {
+                uint64_t ppcInsnsBefore = desktop_.ppcCpu().totalInstructions;
                 desktop_.tick();
-                if (desktop_.ppcCpu().hitBreakpoint) {
+                ppcFrameInsnsDelta_ = desktop_.ppcCpu().totalInstructions - ppcInsnsBefore;
+                ppcPrevFrameInsns_  = desktop_.ppcCpu().totalInstructions;
+                if (desktop_.ppcCpu().hitBreakpoint || desktop_.ppcCpu().hitWatchpoint) {
                     cpuPaused_ = true;
                     showDebugWin_ = true;
                     debugArchTab_ = 1;
                     debugRequestTabSwitch_ = true;
                     focusDebugWin_ = true;
-                    char msg[64];
-                    std::snprintf(msg, sizeof(msg), "Paused at PowerPC breakpoint $%08X",
-                                  desktop_.ppcCpu().lastBreakpointPc);
+                    char msg[96];
+                    if (desktop_.ppcCpu().hitWatchpoint) {
+                        std::snprintf(msg, sizeof(msg), "Watchpoint $%06X: $%08X -> $%08X",
+                                      desktop_.ppcCpu().lastWatchpointAddr,
+                                      desktop_.ppcCpu().lastWatchpointOldVal,
+                                      desktop_.ppcCpu().lastWatchpointNewVal);
+                        desktop_.ppcCpu().hitWatchpoint = false;
+                    } else {
+                        std::snprintf(msg, sizeof(msg), "Paused at PowerPC breakpoint $%08X",
+                                      desktop_.ppcCpu().lastBreakpointPc);
+                        desktop_.ppcCpu().hitBreakpoint = false;
+                    }
                     ppcDbgStatus_ = msg;
-                    desktop_.ppcCpu().hitBreakpoint = false;
                     texDirty_ = true;
                     break;
                 }
@@ -2832,6 +3050,7 @@ int ClassicMacApp::run() {
         SDL_ShowCursor(SDL_ENABLE);
         hostCursorHidden_ = false;
     }
+    freeHostCursors();
 
     ImGui_ImplOpenGL2_Shutdown();
     ImGui_ImplSDL2_Shutdown();

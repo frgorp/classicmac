@@ -182,6 +182,14 @@ void PPCToolbox::reset() {
     dragTrackHandlers_.clear();
     dragReceiveHandlers_.clear();
     stdProcTvecs_.fill(0u);
+    outputVolume_ = 0x01000100u;
+    sysBeepVolume_ = 0x01000100u;
+    sysBeepState_ = 1;
+    prOpen_ = false;
+    prLastErr_ = 0;
+    componentInstances_.clear();
+    nextComponentInstId_ = 0x00810001u;
+    initBuiltinComponents();
 
     qdGlobalsAddr_ = 0;
     errnoAddr_ = 0;
@@ -291,6 +299,32 @@ void PPCToolbox::initDataExports() {
     }
 
     initStdQDProcs();
+}
+
+void PPCToolbox::initBuiltinComponents() {
+    components_.clear();
+    components_.reserve(8u);
+    auto add = [&](uint32_t id, const char t[4], const char st[4], const char mf[4],
+                   uint32_t ver, const char* name, const char* info) {
+        PPCComponentDesc d;
+        d.id = id;
+        d.type = fourCC(t);
+        d.subType = fourCC(st);
+        d.manufacturer = fourCC(mf);
+        d.flags = 0u;
+        d.version = ver;
+        d.name = name;
+        d.info = info;
+        components_.push_back(std::move(d));
+    };
+    add(0x00800001u, "sdec", "raw ", "appl", 0x00030000u, "Raw Sound Decompressor",      "ClassicMac 8-bit raw PCM audio");
+    add(0x00800002u, "sdec", "twos", "appl", 0x00030000u, "PCM Sound Decompressor",      "ClassicMac 16-bit big-endian PCM audio");
+    add(0x00800003u, "sdec", "ima4", "appl", 0x00030000u, "IMA4 Sound Decompressor",     "ClassicMac Apple IMA 4:1 ADPCM");
+    add(0x00800004u, "scom", "sift", "appl", 0x00030000u, "ClassicMac Sound Mixer",      "ClassicMac multi-channel mixer");
+    add(0x00800005u, "imco", "raw ", "appl", 0x00020000u, "QuickDraw Raw Codec",         "ClassicMac Color QuickDraw raw compressor");
+    add(0x00800006u, "imdc", "jpeg", "appl", 0x00020000u, "QuickDraw JPEG Decompressor", "ClassicMac stb JPEG decompressor");
+    add(0x00800007u, "imdc", "png ", "appl", 0x00020000u, "QuickDraw PNG Decompressor",  "ClassicMac stb PNG decompressor");
+    add(0x00800008u, "clok", "tick", "appl", 0x00010000u, "Tick Clock Component",        "ClassicMac 60 Hz TickCount clock");
 }
 
 void PPCToolbox::initStdQDProcs() {
@@ -3231,17 +3265,29 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         }
     });
     reg("PenNormal", [](PPCToolbox& tb) { tb.qd_.penNormal(); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
-    reg("PenSize",   [](PPCToolbox& tb) { tb.qd_.state().penW = tb.argI16(0); tb.qd_.state().penH = tb.argI16(1); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
-    reg("PenMode",   [](PPCToolbox& tb) { tb.qd_.state().penMode = tb.argI16(0); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
+    reg("PenSize",   [](PPCToolbox& tb) {
+        int16_t w = tb.argI16(0), h = tb.argI16(1);
+        tb.qd_.state().penW = w; tb.qd_.state().penH = h;
+        tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
+        if (tb.cqd_.isRecordingPicture()) tb.cqd_.picRecordPenSize(w, h);
+    });
+    reg("PenMode",   [](PPCToolbox& tb) {
+        int16_t m = tb.argI16(0);
+        tb.qd_.state().penMode = m;
+        tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
+        if (tb.cqd_.isRecordingPicture()) tb.cqd_.picRecordPenMode(m);
+    });
     reg("PenPat",    [](PPCToolbox& tb) {
         Pattern p{}; tb.mem_.readBytes(tb.argU32(0), p.data(), 8);
         tb.qd_.state().penPat = p;
         tb.cqd_.setPortPenPat(tb.currentPort_, p);
+        if (tb.cqd_.isRecordingPicture()) tb.cqd_.picRecordPenPat(p);
     });
     reg("BackPat",   [](PPCToolbox& tb) {
         Pattern p{}; tb.mem_.readBytes(tb.argU32(0), p.data(), 8);
         tb.qd_.state().backPat = p;
         tb.cqd_.setPortBackPat(tb.currentPort_, p);
+        if (tb.cqd_.isRecordingPicture()) tb.cqd_.picRecordBackPat(p);
     });
     reg("HidePen",   [](PPCToolbox& tb) { --tb.qd_.state().pnVis; });
     reg("ShowPen",   [](PPCToolbox& tb) { ++tb.qd_.state().pnVis; });
@@ -3276,19 +3322,34 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
     });
     reg("LineTo",    [](PPCToolbox& tb) {
+        MacPoint from = tb.qd_.state().penLoc;
+        MacPoint to   = {tb.argI16(1), tb.argI16(0)};
         if (tb.openPolyHandle_) {
-            if (tb.polyPoints_.empty()) tb.polyPoints_.push_back(tb.qd_.state().penLoc);
-            tb.polyPoints_.push_back({tb.argI16(1), tb.argI16(0)});
+            if (tb.polyPoints_.empty()) tb.polyPoints_.push_back(from);
+            tb.polyPoints_.push_back(to);
         }
-        tb.qd_.lineTo(tb.argI16(0), tb.argI16(1));
+        if (tb.cqd_.isRecordingPicture()) {
+            tb.cqd_.picRecordLine(from, to);
+            tb.qd_.moveTo(to.h, to.v);
+            tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
+            return;
+        }
+        tb.qd_.lineTo(to.h, to.v);
         tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
     });
     reg("Line",      [](PPCToolbox& tb) {
+        MacPoint from = tb.qd_.state().penLoc;
+        MacPoint to   = {static_cast<int16_t>(from.v + tb.argI16(1)),
+                         static_cast<int16_t>(from.h + tb.argI16(0))};
         if (tb.openPolyHandle_) {
-            if (tb.polyPoints_.empty()) tb.polyPoints_.push_back(tb.qd_.state().penLoc);
-            MacPoint np = {static_cast<int16_t>(tb.qd_.state().penLoc.v + tb.argI16(1)),
-                           static_cast<int16_t>(tb.qd_.state().penLoc.h + tb.argI16(0))};
-            tb.polyPoints_.push_back(np);
+            if (tb.polyPoints_.empty()) tb.polyPoints_.push_back(from);
+            tb.polyPoints_.push_back(to);
+        }
+        if (tb.cqd_.isRecordingPicture()) {
+            tb.cqd_.picRecordLine(from, to);
+            tb.qd_.moveTo(to.h, to.v);
+            tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
+            return;
         }
         tb.qd_.line(tb.argI16(0), tb.argI16(1));
         tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
@@ -3411,22 +3472,30 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("FrameRect",  [](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; uint32_t a[2] = {0u, rp};
         if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::Rect, a, 2, ret)) return;
-        tb.qd_.frameRect(tb.mem_.readRect(rp));
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordRect(ColorQD::kQDGrafFrame, r); return; }
+        tb.qd_.frameRect(r);
     });
     reg("PaintRect",  [](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; uint32_t a[2] = {1u, rp};
         if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::Rect, a, 2, ret)) return;
-        tb.qd_.paintRect(tb.mem_.readRect(rp));
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordRect(ColorQD::kQDGrafPaint, r); return; }
+        tb.qd_.paintRect(r);
     });
     reg("EraseRect",  [](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; uint32_t a[2] = {2u, rp};
         if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::Rect, a, 2, ret)) return;
-        tb.qd_.eraseRect(tb.mem_.readRect(rp));
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordRect(ColorQD::kQDGrafErase, r); return; }
+        tb.qd_.eraseRect(r);
     });
     reg("InvertRect", [](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; uint32_t a[2] = {3u, rp};
         if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::Rect, a, 2, ret)) return;
-        tb.qd_.invertRect(tb.mem_.readRect(rp));
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordRect(ColorQD::kQDGrafInvert, r); return; }
+        tb.qd_.invertRect(r);
     });
     reg("FillRect",   [](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; uint32_t a[2] = {4u, rp};
@@ -3437,7 +3506,9 @@ void PPCToolbox::registerInterfaceLibHandlers() {
             tb.qd_.state().penPat = old;
             if (ok) return;
         }
-        tb.qd_.fillRect(tb.mem_.readRect(rp), p);
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordRect(ColorQD::kQDGrafFill, r, &p); return; }
+        tb.qd_.fillRect(r, p);
     });
     reg("FillCRect",  [](PPCToolbox& tb) {
         tb.cqd_.fillCRect(tb.currentPort_, tb.mem_.readRect(tb.argU32(0)), tb.argU32(1));
@@ -3467,25 +3538,33 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         uint32_t rp = tb.argU32(0), ret = 0u; int16_t ow = tb.argI16(1), oh = tb.argI16(2);
         uint32_t a[4] = {0u, rp, static_cast<uint16_t>(ow), static_cast<uint16_t>(oh)};
         if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::RRect, a, 4, ret)) return;
-        tb.qd_.frameRoundRect(tb.mem_.readRect(rp), ow, oh);
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordRRect(ColorQD::kQDGrafFrame, r, ow, oh); return; }
+        tb.qd_.frameRoundRect(r, ow, oh);
     });
     reg("PaintRoundRect", [](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; int16_t ow = tb.argI16(1), oh = tb.argI16(2);
         uint32_t a[4] = {1u, rp, static_cast<uint16_t>(ow), static_cast<uint16_t>(oh)};
         if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::RRect, a, 4, ret)) return;
-        tb.qd_.paintRoundRect(tb.mem_.readRect(rp), ow, oh);
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordRRect(ColorQD::kQDGrafPaint, r, ow, oh); return; }
+        tb.qd_.paintRoundRect(r, ow, oh);
     });
     reg("EraseRoundRect", [](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; int16_t ow = tb.argI16(1), oh = tb.argI16(2);
         uint32_t a[4] = {2u, rp, static_cast<uint16_t>(ow), static_cast<uint16_t>(oh)};
         if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::RRect, a, 4, ret)) return;
-        tb.qd_.eraseRoundRect(tb.mem_.readRect(rp), ow, oh);
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordRRect(ColorQD::kQDGrafErase, r, ow, oh); return; }
+        tb.qd_.eraseRoundRect(r, ow, oh);
     });
     reg("InvertRoundRect",[](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; int16_t ow = tb.argI16(1), oh = tb.argI16(2);
         uint32_t a[4] = {3u, rp, static_cast<uint16_t>(ow), static_cast<uint16_t>(oh)};
         if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::RRect, a, 4, ret)) return;
-        tb.qd_.invertRoundRect(tb.mem_.readRect(rp), ow, oh);
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordRRect(ColorQD::kQDGrafInvert, r, ow, oh); return; }
+        tb.qd_.invertRoundRect(r, ow, oh);
     });
     reg("FillRoundRect",  [](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; int16_t ow = tb.argI16(1), oh = tb.argI16(2);
@@ -3497,27 +3576,37 @@ void PPCToolbox::registerInterfaceLibHandlers() {
             tb.qd_.state().penPat = old;
             if (ok) return;
         }
-        tb.qd_.fillRoundRect(tb.mem_.readRect(rp), ow, oh, p);
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordRRect(ColorQD::kQDGrafFill, r, ow, oh, &p); return; }
+        tb.qd_.fillRoundRect(r, ow, oh, p);
     });
     reg("FrameOval",  [](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; uint32_t a[2] = {0u, rp};
         if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::Oval, a, 2, ret)) return;
-        tb.qd_.frameOval(tb.mem_.readRect(rp));
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordOval(ColorQD::kQDGrafFrame, r); return; }
+        tb.qd_.frameOval(r);
     });
     reg("PaintOval",  [](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; uint32_t a[2] = {1u, rp};
         if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::Oval, a, 2, ret)) return;
-        tb.qd_.paintOval(tb.mem_.readRect(rp));
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordOval(ColorQD::kQDGrafPaint, r); return; }
+        tb.qd_.paintOval(r);
     });
     reg("EraseOval",  [](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; uint32_t a[2] = {2u, rp};
         if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::Oval, a, 2, ret)) return;
-        tb.qd_.eraseOval(tb.mem_.readRect(rp));
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordOval(ColorQD::kQDGrafErase, r); return; }
+        tb.qd_.eraseOval(r);
     });
     reg("InvertOval", [](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; uint32_t a[2] = {3u, rp};
         if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::Oval, a, 2, ret)) return;
-        tb.qd_.invertOval(tb.mem_.readRect(rp));
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordOval(ColorQD::kQDGrafInvert, r); return; }
+        tb.qd_.invertOval(r);
     });
     reg("FillOval",   [](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; uint32_t a[2] = {4u, rp};
@@ -3528,31 +3617,41 @@ void PPCToolbox::registerInterfaceLibHandlers() {
             tb.qd_.state().penPat = old;
             if (ok) return;
         }
-        tb.qd_.fillOval(tb.mem_.readRect(rp), p);
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordOval(ColorQD::kQDGrafFill, r, &p); return; }
+        tb.qd_.fillOval(r, p);
     });
     reg("FrameArc",   [](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; int16_t sa = tb.argI16(1), aa = tb.argI16(2);
         uint32_t a[4] = {0u, rp, static_cast<uint16_t>(sa), static_cast<uint16_t>(aa)};
         if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::Arc, a, 4, ret)) return;
-        tb.qd_.frameArc(tb.mem_.readRect(rp), sa, aa);
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordArc(ColorQD::kQDGrafFrame, r, sa, aa); return; }
+        tb.qd_.frameArc(r, sa, aa);
     });
     reg("PaintArc",   [](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; int16_t sa = tb.argI16(1), aa = tb.argI16(2);
         uint32_t a[4] = {1u, rp, static_cast<uint16_t>(sa), static_cast<uint16_t>(aa)};
         if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::Arc, a, 4, ret)) return;
-        tb.qd_.paintArc(tb.mem_.readRect(rp), sa, aa);
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordArc(ColorQD::kQDGrafPaint, r, sa, aa); return; }
+        tb.qd_.paintArc(r, sa, aa);
     });
     reg("EraseArc",   [](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; int16_t sa = tb.argI16(1), aa = tb.argI16(2);
         uint32_t a[4] = {2u, rp, static_cast<uint16_t>(sa), static_cast<uint16_t>(aa)};
         if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::Arc, a, 4, ret)) return;
-        tb.qd_.eraseArc(tb.mem_.readRect(rp), sa, aa);
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordArc(ColorQD::kQDGrafErase, r, sa, aa); return; }
+        tb.qd_.eraseArc(r, sa, aa);
     });
     reg("InvertArc",  [](PPCToolbox& tb) {
         uint32_t rp = tb.argU32(0), ret = 0u; int16_t sa = tb.argI16(1), aa = tb.argI16(2);
         uint32_t a[4] = {3u, rp, static_cast<uint16_t>(sa), static_cast<uint16_t>(aa)};
         if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::Arc, a, 4, ret)) return;
-        tb.qd_.invertArc(tb.mem_.readRect(rp), sa, aa);
+        MacRect r = tb.mem_.readRect(rp);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordArc(ColorQD::kQDGrafInvert, r, sa, aa); return; }
+        tb.qd_.invertArc(r, sa, aa);
     });
 
     // QuickDraw Bottleneck QDProcs / CQDProcs standard routines
@@ -3576,10 +3675,21 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("StdPutPic",    [](PPCToolbox&) {});
     reg("StdOpcode",    [](PPCToolbox&) {});
     reg("PicComment",   [](PPCToolbox& tb) {
-        uint32_t ret = 0u;
-        uint32_t a[3] = {static_cast<uint16_t>(tb.argI16(0)), static_cast<uint16_t>(tb.argI16(1)), tb.argU32(2)};
+        int16_t kind = tb.argI16(0), dSz = tb.argI16(1);
+        uint32_t dH = tb.argU32(2), ret = 0u;
+        uint32_t a[3] = {static_cast<uint16_t>(kind), static_cast<uint16_t>(dSz), dH};
         if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::Comment, a, 3, ret)) return;
-        tb.cqd_.stdComment(tb.argI16(0), tb.argI16(1), tb.argU32(2));
+        if (tb.cqd_.isRecordingPicture()) {
+            std::vector<uint8_t> tmp;
+            if (dH && dSz > 0) {
+                tmp.resize(static_cast<size_t>(dSz));
+                uint32_t p = tb.mem_.derefHandle(dH);
+                if (p) tb.mem_.readBytes(p, tmp.data(), static_cast<uint32_t>(dSz));
+            }
+            tb.cqd_.picRecordComment(kind, dSz, tmp.empty() ? nullptr : tmp.data());
+            return;
+        }
+        tb.cqd_.stdComment(kind, dSz, dH);
     });
 
     // Authentic Complex Mac Regions & Polygons
@@ -3660,7 +3770,17 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("TextFace", [](PPCToolbox& tb) { tb.qd_.state().txFace = static_cast<uint8_t>(tb.argU32(0)); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
     reg("TextMode", [](PPCToolbox& tb) { tb.qd_.state().txMode = tb.argI16(0); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
     reg("TextSize", [](PPCToolbox& tb) { tb.qd_.state().txSize = tb.argI16(0); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
-    reg("DrawChar", [](PPCToolbox& tb) { tb.qd_.drawChar(static_cast<uint8_t>(tb.argU32(0))); });
+    reg("DrawChar", [](PPCToolbox& tb) {
+        uint8_t ch = static_cast<uint8_t>(tb.argU32(0));
+        if (tb.cqd_.isRecordingPicture()) {
+            const auto& st = tb.qd_.state();
+            std::string s(1u, static_cast<char>(ch));
+            tb.cqd_.picRecordText(st.txFont, st.txSize, st.txFace, st.txMode, st.penLoc, s);
+            tb.qd_.move(static_cast<int16_t>(tb.qd_.charWidth(ch)), 0);
+            return;
+        }
+        tb.qd_.drawChar(ch);
+    });
     reg("DrawString", [](PPCToolbox& tb) {
         uint32_t sPtr = tb.argU32(0);
         if (sPtr && tb.cqd_.customPortProc(tb.currentPort_, ColorQD::QDProcSlot::Text)) {
@@ -3668,7 +3788,14 @@ void PPCToolbox::registerInterfaceLibHandlers() {
             uint32_t a[4] = {len, sPtr + 1u, 0x00010001u, 0x00010001u}, ret = 0u;
             if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::Text, a, 4, ret)) return;
         }
-        tb.qd_.drawString(tb.mem_.readPString(sPtr));
+        std::string s = tb.mem_.readPString(sPtr);
+        if (tb.cqd_.isRecordingPicture()) {
+            const auto& st = tb.qd_.state();
+            tb.cqd_.picRecordText(st.txFont, st.txSize, st.txFace, st.txMode, st.penLoc, s);
+            tb.qd_.move(static_cast<int16_t>(tb.qd_.stringWidth(s)), 0);
+            return;
+        }
+        tb.qd_.drawString(s);
     });
     reg("DrawText", [](PPCToolbox& tb) {
         uint32_t buf = tb.argU32(0); int16_t first = tb.argI16(1), count = tb.argI16(2);
@@ -3679,6 +3806,12 @@ void PPCToolbox::registerInterfaceLibHandlers() {
             }
             std::string s(static_cast<size_t>(count), '\0');
             tb.mem_.readBytes(buf + static_cast<uint32_t>(first), &s[0], static_cast<uint32_t>(count));
+            if (tb.cqd_.isRecordingPicture()) {
+                const auto& st = tb.qd_.state();
+                tb.cqd_.picRecordText(st.txFont, st.txSize, st.txFace, st.txMode, st.penLoc, s);
+                tb.qd_.move(static_cast<int16_t>(tb.qd_.stringWidth(s)), 0);
+                return;
+            }
             tb.qd_.drawString(s);
         }
     });
@@ -3729,12 +3862,26 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     });
 
     // Color, Blit, PICT, Cursors, GWorlds, GDevices, Palettes
-    reg("RGBForeColor", [](PPCToolbox& tb) { tb.cqd_.setRGBForeColor(tb.currentPort_, readMacRGB(tb.mem_, tb.argU32(0))); });
-    reg("RGBBackColor", [](PPCToolbox& tb) { tb.cqd_.setRGBBackColor(tb.currentPort_, readMacRGB(tb.mem_, tb.argU32(0))); });
+    reg("RGBForeColor", [](PPCToolbox& tb) {
+        MacRGB16 rgb = readMacRGB(tb.mem_, tb.argU32(0));
+        tb.cqd_.setRGBForeColor(tb.currentPort_, rgb);
+        if (tb.cqd_.isRecordingPicture()) tb.cqd_.picRecordRGBForeColor(rgb);
+    });
+    reg("RGBBackColor", [](PPCToolbox& tb) {
+        MacRGB16 rgb = readMacRGB(tb.mem_, tb.argU32(0));
+        tb.cqd_.setRGBBackColor(tb.currentPort_, rgb);
+        if (tb.cqd_.isRecordingPicture()) tb.cqd_.picRecordRGBBackColor(rgb);
+    });
     reg("GetForeColor", [](PPCToolbox& tb) { writeMacRGB(tb.mem_, tb.argU32(0), tb.cqd_.getRGBForeColor(tb.currentPort_)); });
     reg("GetBackColor", [](PPCToolbox& tb) { writeMacRGB(tb.mem_, tb.argU32(0), tb.cqd_.getRGBBackColor(tb.currentPort_)); });
-    reg("ForeColor",    [](PPCToolbox& tb) { tb.cqd_.setOldForeColor(tb.currentPort_, tb.argI32(0)); });
-    reg("BackColor",    [](PPCToolbox& tb) { tb.cqd_.setOldBackColor(tb.currentPort_, tb.argI32(0)); });
+    reg("ForeColor",    [](PPCToolbox& tb) {
+        tb.cqd_.setOldForeColor(tb.currentPort_, tb.argI32(0));
+        if (tb.cqd_.isRecordingPicture()) tb.cqd_.picRecordRGBForeColor(tb.cqd_.getRGBForeColor(tb.currentPort_));
+    });
+    reg("BackColor",    [](PPCToolbox& tb) {
+        tb.cqd_.setOldBackColor(tb.currentPort_, tb.argI32(0));
+        if (tb.cqd_.isRecordingPicture()) tb.cqd_.picRecordRGBBackColor(tb.cqd_.getRGBBackColor(tb.currentPort_));
+    });
     reg("OpColor",      [](PPCToolbox& tb) { tb.cqd_.setOpColor(tb.currentPort_, readMacRGB(tb.mem_, tb.argU32(0))); });
     reg("SetCPixel", [](PPCToolbox& tb) {
         MacRGB16 rgb = readMacRGB(tb.mem_, tb.argU32(2));
@@ -3753,9 +3900,12 @@ void PPCToolbox::registerInterfaceLibHandlers() {
             uint32_t a[5] = {srcB, srcRP, dstRP, static_cast<uint16_t>(mode), mRgn}, ret = 0u;
             if (tb.cqd_.dispatchBottleneck(tb.currentPort_, ColorQD::QDProcSlot::Bits, a, 5, ret)) return;
         }
-        tb.cqd_.copyBits(tb.currentPort_, srcB, dstB,
-                         tb.mem_.readRect(srcRP), tb.mem_.readRect(dstRP),
-                         mode, mRgn);
+        MacRect sr = tb.mem_.readRect(srcRP), dr = tb.mem_.readRect(dstRP);
+        if (tb.cqd_.isRecordingPicture()) {
+            tb.cqd_.picRecordCopyBits(tb.currentPort_, srcB, sr, dr, mode);
+            return;
+        }
+        tb.cqd_.copyBits(tb.currentPort_, srcB, dstB, sr, dr, mode, mRgn);
     });
     reg("CopyMask", [](PPCToolbox& tb) {
         tb.cqd_.copyMask(tb.currentPort_, tb.argU32(0), tb.argU32(1), tb.argU32(2),
@@ -3859,18 +4009,14 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         }
     });
     reg("OpenPicture", [](PPCToolbox& tb) {
-        MacRect frame = tb.mem_.readRect(tb.argU32(0));
-        uint32_t h = tb.mem_.newHandle(16u, true);
-        if (h) {
-            uint32_t p = tb.mem_.derefHandle(h);
-            tb.mem_.write16(p + 0u, 14u);
-            tb.mem_.writeRect(p + 2u, frame);
-            tb.mem_.write16(p + 10u, 0x1101u);
-            tb.mem_.write16(p + 12u, 0x00FFu);
-        }
-        tb.retU32(h);
+        tb.retU32(tb.cqd_.openPicture(tb.mem_.readRect(tb.argU32(0))));
     });
-    reg("ClosePicture", [](PPCToolbox&) {});
+    reg("OpenCPicture", [](PPCToolbox& tb) {
+        tb.retU32(tb.cqd_.openCPicture(tb.argU32(0)));
+    });
+    reg("ClosePicture", [](PPCToolbox& tb) {
+        tb.cqd_.closePicture();
+    });
     reg("KillPicture",  [](PPCToolbox& tb) { tb.mem_.disposeHandle(tb.argU32(0)); });
     reg("NewPixMap",    [](PPCToolbox& tb) { tb.retU32(tb.cqd_.newPixMap()); });
     reg("DisposePixMap",[](PPCToolbox& tb) { tb.cqd_.disposePixMap(tb.argU32(0)); });
@@ -4854,26 +5000,198 @@ void PPCToolbox::registerInterfaceLibHandlers() {
             tb.web_->blurFocusedInput();
         }
     });
-    // Printing Manager (no-op stubs returning clean status)
-    reg("PrOpen",       [](PPCToolbox&) {});
-    reg("PrClose",      [](PPCToolbox&) {});
+    // ---- Mac OS 7.5.5 Printing Manager (LaserWriter 8 / PrintRecord 120B) ----
+    reg("PrOpen",       [](PPCToolbox& tb) { tb.prOpen_ = true; tb.prLastErr_ = 0; });
+    reg("PrClose",      [](PPCToolbox& tb) { tb.prOpen_ = false; tb.prLastErr_ = 0; });
     reg("PrintDefault", [](PPCToolbox& tb) {
         uint32_t h = tb.argU32(0);
         if (h && tb.mem_.getHandleSize(h) >= 120u) {
             uint32_t p = tb.mem_.derefHandle(h);
             tb.mem_.zeroBytes(p, 120u);
-            tb.mem_.write16(p + 2u, 72u); tb.mem_.write16(p + 4u, 72u);
-            tb.mem_.writeRect(p + 6u, {0, 0, 730, 552});
+            tb.mem_.write16(p + 0u, 3u);                          // iPrVersion
+            tb.mem_.write16(p + 2u, 72u); tb.mem_.write16(p + 4u, 72u); // prInfo iHRes/iVRes
+            tb.mem_.writeRect(p + 6u, {0, 0, 730, 552});          // rPage (US Letter @ 72 dpi)
+            tb.mem_.writeRect(p + 16u, {-31, -30, 761, 582});     // rPaper
+            tb.mem_.write16(p + 62u, 1u);                         // prJob.iFstPage
+            tb.mem_.write16(p + 64u, 9999u);                      // prJob.iLstPage
+            tb.mem_.write16(p + 66u, 1u);                         // prJob.iCopies
         }
+        tb.prLastErr_ = 0;
     });
-    reg("PrStlDialog",  [](PPCToolbox& tb) { tb.retBool(false); });
-    reg("PrJobDialog",  [](PPCToolbox& tb) { tb.retBool(false); });
-    reg("PrOpenDoc",    [](PPCToolbox& tb) { tb.retU32(tb.screenPort_); });
-    reg("PrCloseDoc",   [](PPCToolbox&) {});
-    reg("PrOpenPage",   [](PPCToolbox&) {});
-    reg("PrClosePage",  [](PPCToolbox&) {});
-    reg("PrPicFile",    [](PPCToolbox&) {});
-    reg("PrError",      [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("PrValidate",   [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        bool changed = false;
+        if (h && tb.mem_.getHandleSize(h) >= 120u) {
+            uint32_t p = tb.mem_.derefHandle(h);
+            if (p && tb.mem_.read16(p + 2u) == 0u) {
+                tb.mem_.write16(p + 2u, 72u);
+                tb.mem_.write16(p + 4u, 72u);
+                tb.mem_.writeRect(p + 6u, {0, 0, 730, 552});
+                changed = true;
+            }
+        }
+        tb.prLastErr_ = 0;
+        tb.retBool(changed);
+    });
+    reg("PrStlDialog",  [](PPCToolbox& tb) { tb.prLastErr_ = 0; tb.retBool(true); });
+    reg("PrJobDialog",  [](PPCToolbox& tb) { tb.prLastErr_ = 0; tb.retBool(true); });
+    reg("PrOpenDoc",    [](PPCToolbox& tb) {
+        uint32_t pPrPort = tb.argU32(1);
+        uint32_t port = pPrPort ? pPrPort : tb.screenPort_;
+        if (!port) port = tb.mem_.newPtr(108u, true);
+        if (port && (pPrPort || port != tb.screenPort_)) {
+            MacRect r{0, 0, 730, 552};
+            tb.cqd_.initCGrafPort(port, r, r, tb.cqd_.mainPixMap());
+        }
+        tb.prLastErr_ = 0;
+        tb.retU32(port);
+    });
+    reg("PrCloseDoc",   [](PPCToolbox& tb) { tb.prLastErr_ = 0; });
+    reg("PrOpenPage",   [](PPCToolbox& tb) { tb.prLastErr_ = 0; });
+    reg("PrClosePage",  [](PPCToolbox& tb) { tb.prLastErr_ = 0; });
+    reg("PrPicFile",    [](PPCToolbox& tb) { tb.prLastErr_ = 0; });
+    reg("PrGeneral",    [](PPCToolbox& tb) { tb.prLastErr_ = 0; });
+    reg("PrError",      [](PPCToolbox& tb) { tb.retI16(tb.prLastErr_); });
+    reg("PrSetError",   [](PPCToolbox& tb) { tb.prLastErr_ = tb.argI16(0); });
+    reg("PMCreateSession", [](PPCToolbox& tb) { if (tb.argU32(0)) tb.mem_.write32(tb.argU32(0), 0x00820001u); tb.retI32(0); });
+    reg("PMRelease",    [](PPCToolbox& tb) { tb.retI32(0); });
+
+    // ---- Mac OS 7.5.5 Component Manager ----
+    auto matchComponent = [](const PPCComponentDesc& c, const Memory& mem, uint32_t lookingPtr) -> bool {
+        if (!lookingPtr) return true;
+        uint32_t wantType = mem.read32(lookingPtr + 0u);
+        uint32_t wantSub  = mem.read32(lookingPtr + 4u);
+        uint32_t wantMan  = mem.read32(lookingPtr + 8u);
+        uint32_t wantFl   = mem.read32(lookingPtr + 12u);
+        uint32_t wantMask = mem.read32(lookingPtr + 16u);
+        if (wantType && c.type != wantType) return false;
+        if (wantSub  && c.subType != wantSub) return false;
+        if (wantMan  && c.manufacturer != wantMan) return false;
+        if ((c.flags & wantMask) != (wantFl & wantMask)) return false;
+        return true;
+    };
+    (void)matchComponent;
+    reg("CountComponents", [](PPCToolbox& tb) {
+        uint32_t looking = tb.argU32(0);
+        int32_t cnt = 0;
+        for (const auto& c : tb.components_) {
+            if (!looking) { ++cnt; continue; }
+            uint32_t wt = tb.mem_.read32(looking + 0u), ws = tb.mem_.read32(looking + 4u),
+                     wm = tb.mem_.read32(looking + 8u), wf = tb.mem_.read32(looking + 12u),
+                     wmk = tb.mem_.read32(looking + 16u);
+            if ((!wt || c.type == wt) && (!ws || c.subType == ws) &&
+                (!wm || c.manufacturer == wm) && ((c.flags & wmk) == (wf & wmk))) {
+                ++cnt;
+            }
+        }
+        tb.retI32(cnt);
+    });
+    reg("FindNextComponent", [](PPCToolbox& tb) {
+        uint32_t prev = tb.argU32(0), looking = tb.argU32(1);
+        bool passed = (prev == 0u);
+        for (const auto& c : tb.components_) {
+            if (!passed) {
+                if (c.id == prev) passed = true;
+                continue;
+            }
+            if (looking) {
+                uint32_t wt = tb.mem_.read32(looking + 0u), ws = tb.mem_.read32(looking + 4u),
+                         wm = tb.mem_.read32(looking + 8u), wf = tb.mem_.read32(looking + 12u),
+                         wmk = tb.mem_.read32(looking + 16u);
+                if ((wt && c.type != wt) || (ws && c.subType != ws) ||
+                    (wm && c.manufacturer != wm) || ((c.flags & wmk) != (wf & wmk))) {
+                    continue;
+                }
+            }
+            tb.retU32(c.id);
+            return;
+        }
+        tb.retU32(0u);
+    });
+    reg("OpenComponent", [](PPCToolbox& tb) {
+        uint32_t compId = tb.argU32(0);
+        for (const auto& c : tb.components_) {
+            if (c.id == compId) {
+                uint32_t iid = tb.nextComponentInstId_++;
+                tb.componentInstances_[iid] = {iid, compId, 0u, 0};
+                tb.retU32(iid);
+                return;
+            }
+        }
+        tb.retU32(0u);
+    });
+    reg("OpenDefaultComponent", [](PPCToolbox& tb) {
+        uint32_t wt = tb.argU32(0), ws = tb.argU32(1);
+        for (const auto& c : tb.components_) {
+            if ((!wt || c.type == wt) && (!ws || c.subType == ws)) {
+                uint32_t iid = tb.nextComponentInstId_++;
+                tb.componentInstances_[iid] = {iid, c.id, 0u, 0};
+                tb.retU32(iid);
+                return;
+            }
+        }
+        tb.retU32(0u);
+    });
+    reg("CloseComponent", [](PPCToolbox& tb) {
+        auto it = tb.componentInstances_.find(tb.argU32(0));
+        if (it == tb.componentInstances_.end()) { tb.retI16(-3000); return; } // invalidComponentID
+        tb.componentInstances_.erase(it);
+        tb.retI16(0);
+    });
+    reg("GetComponentInfo", [](PPCToolbox& tb) {
+        uint32_t cid = tb.argU32(0), cdPtr = tb.argU32(1), nameH = tb.argU32(2), infoH = tb.argU32(3);
+        // Allow passing either Component or ComponentInstance
+        auto iit = tb.componentInstances_.find(cid);
+        if (iit != tb.componentInstances_.end()) cid = iit->second.compId;
+        for (const auto& c : tb.components_) {
+            if (c.id != cid) continue;
+            if (cdPtr) {
+                tb.mem_.write32(cdPtr + 0u,  c.type);
+                tb.mem_.write32(cdPtr + 4u,  c.subType);
+                tb.mem_.write32(cdPtr + 8u,  c.manufacturer);
+                tb.mem_.write32(cdPtr + 12u, c.flags);
+                tb.mem_.write32(cdPtr + 16u, 0u);
+            }
+            if (nameH && tb.mem_.setHandleSize(nameH, static_cast<uint32_t>(c.name.size() + 1u))) {
+                tb.mem_.writePString(tb.mem_.derefHandle(nameH), c.name);
+            }
+            if (infoH && tb.mem_.setHandleSize(infoH, static_cast<uint32_t>(c.info.size() + 1u))) {
+                tb.mem_.writePString(tb.mem_.derefHandle(infoH), c.info);
+            }
+            tb.retI16(0);
+            return;
+        }
+        tb.retI16(-3000);
+    });
+    reg("ComponentFunctionImplemented", [](PPCToolbox& tb) {
+        int16_t sel = tb.argI16(1);
+        bool exists = tb.componentInstances_.count(tb.argU32(0)) != 0u;
+        // Standard Component Manager selectors (-6..0: Open/Close/CanDo/Version/Register/Target/Unregister)
+        tb.retI32((exists && sel >= -6 && sel <= 0) ? 1 : 0);
+    });
+    reg("GetComponentVersion", [](PPCToolbox& tb) {
+        uint32_t cid = tb.argU32(0);
+        auto iit = tb.componentInstances_.find(cid);
+        if (iit != tb.componentInstances_.end()) cid = iit->second.compId;
+        for (const auto& c : tb.components_) if (c.id == cid) { tb.retI32(static_cast<int32_t>(c.version)); return; }
+        tb.retI32(0);
+    });
+    reg("GetComponentInstanceStorage", [](PPCToolbox& tb) {
+        auto it = tb.componentInstances_.find(tb.argU32(0));
+        tb.retU32(it != tb.componentInstances_.end() ? it->second.storage : 0u);
+    });
+    reg("SetComponentInstanceStorage", [](PPCToolbox& tb) {
+        auto it = tb.componentInstances_.find(tb.argU32(0));
+        if (it != tb.componentInstances_.end()) it->second.storage = tb.argU32(1);
+    });
+    reg("GetComponentInstanceError", [](PPCToolbox& tb) {
+        auto it = tb.componentInstances_.find(tb.argU32(0));
+        tb.retI16(it != tb.componentInstances_.end() ? static_cast<int16_t>(it->second.lastErr) : -3000);
+    });
+    reg("SetComponentInstanceError", [](PPCToolbox& tb) {
+        auto it = tb.componentInstances_.find(tb.argU32(0));
+        if (it != tb.componentInstances_.end()) it->second.lastErr = tb.argI16(1);
+    });
 
     // ---- Complete Mac OS 7.5.5 List Manager ----
     reg("LNew", [](PPCToolbox& tb) {
@@ -6923,8 +7241,34 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.retI16(0);
     });
     reg("SndSoundManagerVersion", [](PPCToolbox& tb) { tb.retU32(0x03208000u); }); // 3.2
-    reg("GetDefaultOutputVolume", [](PPCToolbox& tb) { if (tb.argU32(0)) tb.mem_.write32(tb.argU32(0), tb.outputVolume_); tb.retI16(0); });
-    reg("SetDefaultOutputVolume", [](PPCToolbox& tb) { tb.outputVolume_ = tb.argU32(0); tb.retI16(0); });
+    reg("SndGetSysBeepState", [](PPCToolbox& tb) {
+        if (tb.argU32(0)) tb.mem_.write16(tb.argU32(0), static_cast<uint16_t>(tb.sysBeepState_));
+    });
+    reg("SndSetSysBeepState", [](PPCToolbox& tb) {
+        tb.sysBeepState_ = tb.argI16(0);
+        tb.retI16(0);
+    });
+    reg("GetDefaultOutputVolume", [](PPCToolbox& tb) {
+        if (tb.argU32(0)) tb.mem_.write32(tb.argU32(0), tb.outputVolume_);
+        tb.retI16(0);
+    });
+    reg("SetDefaultOutputVolume", [](PPCToolbox& tb) {
+        tb.outputVolume_ = tb.argU32(0);
+        if (tb.audio_) {
+            float l = static_cast<float>(tb.outputVolume_ & 0xFFFFu) / 256.0f;
+            float r = static_cast<float>((tb.outputVolume_ >> 16) & 0xFFFFu) / 256.0f;
+            tb.audio_->setVolume(std::clamp(0.5f * (l + r), 0.0f, 1.0f));
+        }
+        tb.retI16(0);
+    });
+    reg("GetSysBeepVolume", [](PPCToolbox& tb) {
+        if (tb.argU32(0)) tb.mem_.write32(tb.argU32(0), tb.sysBeepVolume_);
+        tb.retI16(0);
+    });
+    reg("SetSysBeepVolume", [](PPCToolbox& tb) {
+        tb.sysBeepVolume_ = tb.argU32(0);
+        tb.retI16(0);
+    });
 
     // ---- AppearanceLib Platinum Controls, Theme Drawing & Window/Control 2.0 ----
     reg("RegisterAppearanceClient", [](PPCToolbox& tb) { tb.appearanceRegistered_ = true; tb.retI16(0); });
@@ -7673,6 +8017,35 @@ void PPCToolbox::registerStdCLibHandlers() {
         if (endPtr) tb.mem_.write32(endPtr, strPtr + static_cast<uint32_t>(ep - s.c_str()));
         tb.retF64(v);
     });
+    reg("strtof", [](PPCToolbox& tb) {
+        uint32_t strPtr = tb.argU32(0), endPtr = tb.argU32(1);
+        std::string s = tb.readCString(strPtr);
+        char* ep = nullptr;
+        float v = std::strtof(s.c_str(), &ep);
+        if (endPtr) tb.mem_.write32(endPtr, strPtr + static_cast<uint32_t>(ep - s.c_str()));
+        tb.retF32(v);
+    });
+    reg("strtoll", [](PPCToolbox& tb) {
+        uint32_t strPtr = tb.argU32(0), endPtr = tb.argU32(1);
+        int base = tb.argI32(2);
+        std::string s = tb.readCString(strPtr);
+        char* ep = nullptr;
+        long long v = std::strtoll(s.c_str(), &ep, base);
+        if (endPtr) tb.mem_.write32(endPtr, strPtr + static_cast<uint32_t>(ep - s.c_str()));
+        tb.retI64(static_cast<int64_t>(v));
+    });
+    reg("strtoull", [](PPCToolbox& tb) {
+        uint32_t strPtr = tb.argU32(0), endPtr = tb.argU32(1);
+        int base = tb.argI32(2);
+        std::string s = tb.readCString(strPtr);
+        char* ep = nullptr;
+        unsigned long long v = std::strtoull(s.c_str(), &ep, base);
+        if (endPtr) tb.mem_.write32(endPtr, strPtr + static_cast<uint32_t>(ep - s.c_str()));
+        tb.retU64(static_cast<uint64_t>(v));
+    });
+    reg("atoll", [](PPCToolbox& tb) {
+        tb.retI64(static_cast<int64_t>(std::strtoll(tb.readCString(tb.argU32(0)).c_str(), nullptr, 10)));
+    });
 
     // qsort & bsearch with REAL re-entrant PowerPC TVector callbacks!
     reg("qsort", [](PPCToolbox& tb) {
@@ -7881,6 +8254,10 @@ void PPCToolbox::registerMathLibHandlers() {
     reg("sinh",  [](PPCToolbox& tb) { tb.retF64(std::sinh(tb.argF64(0))); });
     reg("cosh",  [](PPCToolbox& tb) { tb.retF64(std::cosh(tb.argF64(0))); });
     reg("tanh",  [](PPCToolbox& tb) { tb.retF64(std::tanh(tb.argF64(0))); });
+    reg("asinh", [](PPCToolbox& tb) { tb.retF64(std::asinh(tb.argF64(0))); });
+    reg("acosh", [](PPCToolbox& tb) { tb.retF64(std::acosh(tb.argF64(0))); });
+    reg("atanh", [](PPCToolbox& tb) { tb.retF64(std::atanh(tb.argF64(0))); });
+    reg("exp2",  [](PPCToolbox& tb) { tb.retF64(std::exp2(tb.argF64(0))); });
     reg("sqrt",  [](PPCToolbox& tb) { tb.retF64(std::sqrt(tb.argF64(0))); });
     reg("cbrt",  [](PPCToolbox& tb) { tb.retF64(std::cbrt(tb.argF64(0))); });
     reg("pow",   [](PPCToolbox& tb) { tb.retF64(std::pow(tb.argF64(0), tb.argF64(1))); });
@@ -7956,8 +8333,17 @@ void PPCToolbox::registerMathLibHandlers() {
     reg("expf",   [](PPCToolbox& tb) { tb.retF32(std::exp(tb.argF32(0))); });
     reg("logf",   [](PPCToolbox& tb) { tb.retF32(std::log(tb.argF32(0))); });
     reg("log10f", [](PPCToolbox& tb) { tb.retF32(std::log10(tb.argF32(0))); });
-    reg("floorf", [](PPCToolbox& tb) { tb.retF32(std::floor(tb.argF32(0))); });
-    reg("ceilf",  [](PPCToolbox& tb) { tb.retF32(std::ceil(tb.argF32(0))); });
+    reg("floorf",    [](PPCToolbox& tb) { tb.retF32(std::floor(tb.argF32(0))); });
+    reg("ceilf",     [](PPCToolbox& tb) { tb.retF32(std::ceil(tb.argF32(0))); });
+    reg("truncf",    [](PPCToolbox& tb) { tb.retF32(std::trunc(tb.argF32(0))); });
+    reg("roundf",    [](PPCToolbox& tb) { tb.retF32(std::round(tb.argF32(0))); });
+    reg("fmodf",     [](PPCToolbox& tb) { tb.retF32(std::fmod(tb.argF32(0), tb.argF32(1))); });
+    reg("hypotf",    [](PPCToolbox& tb) { tb.retF32(std::hypot(tb.argF32(0), tb.argF32(1))); });
+    reg("cbrtf",     [](PPCToolbox& tb) { tb.retF32(std::cbrt(tb.argF32(0))); });
+    reg("sinhf",     [](PPCToolbox& tb) { tb.retF32(std::sinh(tb.argF32(0))); });
+    reg("coshf",     [](PPCToolbox& tb) { tb.retF32(std::cosh(tb.argF32(0))); });
+    reg("tanhf",     [](PPCToolbox& tb) { tb.retF32(std::tanh(tb.argF32(0))); });
+    reg("copysignf", [](PPCToolbox& tb) { tb.retF32(std::copysign(tb.argF32(0), tb.argF32(1))); });
     reg("fabsf",  [](PPCToolbox& tb) { tb.retF32(std::fabs(tb.argF32(0))); });
     reg("fmodf",  [](PPCToolbox& tb) { tb.retF32(std::fmod(tb.argF32(0), tb.argF32(1))); });
 

@@ -140,6 +140,16 @@ void Toolbox::reset() {
     hasCustomCursor_ = false;
     cursorHidden_ = false;
     cursorHideLevel_ = 0;
+    cursorHiddenConsecutiveFrames_ = 0;
+    prOpen_ = false;
+    prDocOpen_ = false;
+    prErr_ = 0;
+    prActivePort_ = 0;
+    prSavedPort_ = 0;
+    prOwnedPort_ = false;
+    prPagesOpened_ = 0;
+    prPagesClosed_ = 0;
+    initBuiltinComponents();
     keyMap_.fill(0);
     hilitedMenuID_ = 0;
     openMenuIdx_ = -1;
@@ -158,6 +168,8 @@ void Toolbox::reset() {
     cpOverrideEnabled_ = false;
     cpOverrideAccept_ = true;
     cpOverrideColor_ = {0, 0, 0};
+    prDialogOverrideEnabled_ = false;
+    prDialogOverrideAccept_ = false;
 }
 
 void Toolbox::stopApplication() {
@@ -263,6 +275,16 @@ void Toolbox::stopApplication() {
     hasCustomCursor_ = false;
     cursorHidden_ = false;
     cursorHideLevel_ = 0;
+    cursorHiddenConsecutiveFrames_ = 0;
+    prOpen_ = false;
+    prDocOpen_ = false;
+    prErr_ = 0;
+    prActivePort_ = 0;
+    prSavedPort_ = 0;
+    prOwnedPort_ = false;
+    prPagesOpened_ = 0;
+    prPagesClosed_ = 0;
+    initBuiltinComponents();
     keyMap_.fill(0);
     lastModalDrawTick_ = 0xFFFFFFFFu;
     lastModalDialogPtr_ = 0;
@@ -401,6 +423,7 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA862: return "_ForeColor";
         case 0xA863: return "_BackColor";
         case 0xA865: return "_GetPixel";
+        case 0xA82A: return "_ComponentDispatch";
         case 0xA82E: return "_Pack12";
         case 0xA834: return "_SetFScaleDisable";
         case 0xA836: return "_GetMaskTable";
@@ -1051,6 +1074,16 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     hasCustomCursor_ = false;
     cursorHidden_ = false;
     cursorHideLevel_ = 0;
+    cursorHiddenConsecutiveFrames_ = 0;
+    prOpen_ = false;
+    prDocOpen_ = false;
+    prErr_ = 0;
+    prActivePort_ = 0;
+    prSavedPort_ = 0;
+    prOwnedPort_ = false;
+    prPagesOpened_ = 0;
+    prPagesClosed_ = 0;
+    initBuiltinComponents();
     keyMap_.fill(0);
     mem_.zeroBytes(lm::KeyMap, 16);
 
@@ -1578,6 +1611,34 @@ void Toolbox::tickFrame(int maxInstructions) {
             remaining -= ran;
             if (ran == 0) break;
         }
+    }
+
+    // Eliminate mid-blit cursor flicker (e.g. DinoPark Tycoon's _HideCursor -> software blit -> _ShowCursor):
+    // 1. If the app just entered _HideCursor during this frame (cursorHiddenConsecutiveFrames_ == 0), grant
+    //    a bounded 24,000-insn completion grace slice so split blits finish & reach _ShowCursor on the same frame.
+    // 2. Require kCursorHideDebounceFrames (3) consecutive frames ending with cursorHideLevel_ < 0 before hiding
+    //    the non-destructive overlay cursor; _ShowCursor/_InitCursor restores visibility immediately (0 latency).
+    if (appRunning_ && !cpu_.halted && cursorHideLevel_ < 0) {
+        if (cursorHiddenConsecutiveFrames_ == 0 && !idleYieldFrame_) {
+            int grace = 24000;
+            while (grace > 0 && appRunning_ && !cpu_.halted && !idleYieldFrame_ && cursorHideLevel_ < 0) {
+                int ran = cpu_.run(std::min(grace, 2048));
+                grace -= ran;
+                if (ran == 0) break;
+            }
+        }
+        if (cursorHideLevel_ < 0) {
+            cursorHiddenConsecutiveFrames_++;
+            if (cursorHiddenConsecutiveFrames_ >= kCursorHideDebounceFrames) {
+                cursorHidden_ = true;
+            }
+        } else {
+            cursorHiddenConsecutiveFrames_ = 0;
+            cursorHidden_ = false;
+        }
+    } else {
+        cursorHiddenConsecutiveFrames_ = 0;
+        cursorHidden_ = false;
     }
 
     if (appRunning_ && !cpu_.halted && !tmTasks_.empty()) {
@@ -3803,16 +3864,19 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             hasCustomCursor_ = false;
             cursorHidden_ = false;
             cursorHideLevel_ = 0;
+            cursorHiddenConsecutiveFrames_ = 0;
             return true;
         }
         case 0xA852: { // _HideCursor
             cursorHideLevel_--;
-            cursorHidden_ = (cursorHideLevel_ < 0);
             return true;
         }
         case 0xA853: { // _ShowCursor
             if (cursorHideLevel_ < 0) cursorHideLevel_++;
-            cursorHidden_ = (cursorHideLevel_ < 0);
+            if (cursorHideLevel_ >= 0) {
+                cursorHiddenConsecutiveFrames_ = 0;
+                cursorHidden_ = false;
+            }
             return true;
         }
         case 0xA856: // _ObscureCursor
@@ -4051,7 +4115,25 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             return true;
         }
         case 0xAA1B: { int16_t id = static_cast<int16_t>(cpu_.pop16()); mem_.write32(cpu_.a[7], loadResourceHandle(fourCC("crsr"), id)); return true; } // _GetCCursor
-        case 0xAA1C: { cpu_.pop32(); return true; } // _SetCCursor
+        case 0xAA1C: { // _SetCCursor(cCrsr: CCrsrHandle) — decode 68k 'crsr' 1-bit data/mask/hotspot!
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            if (h) {
+                uint32_t p = mem_.derefHandle(h) & 0x00FFFFFFu;
+                uint32_t sz = mem_.getHandleSize(h);
+                if (p && sz >= 88u && p + 88u <= RAM_SIZE) {
+                    // Authentic Inside Macintosh CCrsr layout:
+                    // +0 crsrType (0x8001/0x8000), +20 crsr1Data[16], +52 crsrMask[16], +84 crsrHotSpot(v,h)
+                    for (int r = 0; r < 16; ++r) {
+                        customCursor_.data[r] = mem_.read16(p + 20u + static_cast<uint32_t>(r * 2));
+                        customCursor_.mask[r] = mem_.read16(p + 52u + static_cast<uint32_t>(r * 2));
+                    }
+                    customCursor_.hotV = static_cast<int16_t>(mem_.read16(p + 84u));
+                    customCursor_.hotH = static_cast<int16_t>(mem_.read16(p + 86u));
+                    hasCustomCursor_ = true;
+                }
+            }
+            return true;
+        }
         case 0xAA1E: { int16_t id = static_cast<int16_t>(cpu_.pop16()); mem_.write32(cpu_.a[7], loadResourceHandle(fourCC("cicn"), id)); return true; } // _GetCIcon
         case 0xAA1F: { // _PlotCIcon(theRect, theIcon)
             uint32_t iconH = cpu_.pop32();
@@ -6301,7 +6383,9 @@ bool Toolbox::handleEventTrap(uint16_t op) {
             mem_.write32(cpu_.a[7], ticks_);
             // Yield frame early when an app busy-waits in a tight TickCount() loop
             // (e.g. Shufflepuck Café / MacPaint 2.0 splash/animation delays: ~100x lower host CPU!)
-            if ((isSpeedUnlocked() || turboSpeed_) && cdefDepth_ == 0 && dbBackDepth_ == 0 && userItemDepth_ == 0) {
+            if ((isSpeedUnlocked() || turboSpeed_) &&
+                (cursorHideLevel_ >= 0 || cursorHiddenConsecutiveFrames_ >= 1) &&
+                cdefDepth_ == 0 && dbBackDepth_ == 0 && userItemDepth_ == 0) {
                 if (++consecutiveTickPolls_ >= 16) {
                     idleYieldFrame_ = true;
                     cpu_.requestYield();
@@ -8245,6 +8329,7 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
         case 0xA9EB: return sane_.handleFP68K(cpu_, mem_);    // _Pack4 (Apple SANE FP68K!)
         case 0xA9EC: return sane_.handleElems68K(cpu_, mem_); // _Pack5 (Apple SANE Elems68K!)
         case 0xA816: return handleAppleEvents();  // _Pack8 (Apple Events!)
+        case 0xA82A: return handleComponentDispatch(); // _ComponentDispatch (Component Manager!)
         case 0xA82E: return handlePack12ColorPicker(); // _Pack12 (Color Picker!)
         case 0xAA80: return handleGetColorCommon(false); // _GetColor direct trap alias
         case 0xA830: { // _Pack14 (Help Manager): D0.W high byte = param word count, low byte = selector
@@ -9169,46 +9254,149 @@ HLEList* Toolbox::findListByHandle(uint32_t h) {
     return nullptr;
 }
 
+void Toolbox::syncListRecordToRam(const HLEList& lst) {
+    uint32_t p = lst.handle ? (mem_.derefHandle(lst.handle) & 0x00FFFFFFu) : 0;
+    if (!p || p + 88u > RAM_SIZE) return;
+    int cellH = std::max<int>(1, lst.cellSize.v);
+    int cellW = std::max<int>(1, lst.cellSize.h);
+    int visRows = std::max(1, (lst.rView.height() + cellH - 1) / cellH);
+    int visCols = std::max(1, (lst.rView.width() + cellW - 1) / cellW);
+    MacRect vis = {
+        static_cast<int16_t>(lst.dataBounds.top + lst.scrollRow),
+        static_cast<int16_t>(lst.dataBounds.left + lst.scrollCol),
+        static_cast<int16_t>(std::min<int>(lst.dataBounds.bottom, lst.dataBounds.top + lst.scrollRow + visRows)),
+        static_cast<int16_t>(std::min<int>(lst.dataBounds.right, lst.dataBounds.left + lst.scrollCol + visCols))
+    };
+    // Authentic Inside Macintosh ListRec layout:
+    // +0 rView(8), +8 port(4), +12 indent(4), +16 cellSize(4), +20 visible(8),
+    // +36 selFlags(1), +37 lActive(1), +39 listFlags(1), +40 clikTime(4), +56 lastClick(4), +72 dataBounds(8)
+    mem_.writeRect(p + 0, lst.rView);
+    mem_.write32(p + 8, lst.windowPtr);
+    mem_.writePoint(p + 16, lst.cellSize);
+    mem_.writeRect(p + 20, vis);
+    mem_.write8(p + 36, lst.selFlags);
+    mem_.write8(p + 37, lst.active ? 0xFFu : 0x00u);
+    mem_.write8(p + 39, lst.doDraw ? 0x08u : 0x00u);
+    mem_.write32(p + 40, lst.lastClickTick);
+    mem_.writePoint(p + 56, {lst.lastClickRow, lst.lastClickCol});
+    mem_.writeRect(p + 72, lst.dataBounds);
+}
+
+void Toolbox::clampListScroll(HLEList& lst) {
+    int cellH = std::max<int>(1, lst.cellSize.v);
+    int cellW = std::max<int>(1, lst.cellSize.h);
+    int totalRows = std::max(0, static_cast<int>(lst.dataBounds.bottom) - static_cast<int>(lst.dataBounds.top));
+    int totalCols = std::max(0, static_cast<int>(lst.dataBounds.right) - static_cast<int>(lst.dataBounds.left));
+    int fullRows  = std::max(1, lst.rView.height() / cellH);
+    int fullCols  = std::max(1, lst.rView.width() / cellW);
+    int maxRowScroll = std::max(0, totalRows - fullRows);
+    int maxColScroll = std::max(0, totalCols - fullCols);
+    lst.scrollRow = static_cast<int16_t>(std::clamp<int>(lst.scrollRow, 0, maxRowScroll));
+    lst.scrollCol = static_cast<int16_t>(std::clamp<int>(lst.scrollCol, 0, maxColScroll));
+}
+
 void Toolbox::drawList(const HLEList& lst) {
     if (!lst.doDraw) return;
     HLEWindow* w = findWindowByPtr(lst.windowPtr);
     if (!w || !w->visible) return;
+    PortSurface savedSurf = qd_.targetSurface();
+    qd_.clearTargetSurface();
     GrafState saved = qd_.state();
-    qd_.resetClip();
     qd_.setOrigin(w->contentRect.left, w->contentRect.top);
     qd_.penNormal();
+    qd_.setForeColor({0, 0, 0});
+    qd_.setBackColor({255, 255, 255});
+
+    MacRect gClip = {
+        static_cast<int16_t>(lst.rView.top + w->contentRect.top),
+        static_cast<int16_t>(lst.rView.left + w->contentRect.left),
+        static_cast<int16_t>(lst.rView.bottom + w->contentRect.top),
+        static_cast<int16_t>(lst.rView.right + w->contentRect.left)
+    };
+    qd_.setClipRect(gClip);
     qd_.fillRect(lst.rView, QuickDraw::PAT_WHITE);
-    qd_.frameRect(lst.rView);
     qd_.state().txFont = FONT_GENEVA;
-    int cellH = std::max<int>(12, lst.cellSize.v);
-    for (int r = lst.dataBounds.top; r < lst.dataBounds.bottom; ++r) {
-        int y = lst.rView.top + (r - lst.dataBounds.top) * cellH;
-        if (y + cellH > lst.rView.bottom) break;
-        uint32_t key = (static_cast<uint32_t>(static_cast<uint16_t>(r)) << 16);
-        auto it = lst.cells.find(key);
-        auto sit = lst.selected.find(key);
-        bool sel = (sit != lst.selected.end() && sit->second);
-        MacRect cr = {static_cast<int16_t>(y), static_cast<int16_t>(lst.rView.left + 1),
-                      static_cast<int16_t>(y + cellH), static_cast<int16_t>(lst.rView.right - 1)};
-        if (sel) qd_.fillRect(cr, QuickDraw::PAT_BLACK);
-        if (it != lst.cells.end() && !it->second.empty()) {
-            std::string s(reinterpret_cast<const char*>(it->second.data()), it->second.size());
-            qd_.state().txMode = sel ? srcBic : srcOr;
-            qd_.drawStringAt(static_cast<int16_t>(cr.left + 4), static_cast<int16_t>(y + cellH - 3), s);
+    qd_.state().txFace = STYLE_PLAIN;
+
+    int cellH = std::max<int>(10, lst.cellSize.v);
+    int cellW = std::max<int>(12, lst.cellSize.h);
+    int startRow = lst.dataBounds.top + lst.scrollRow;
+    int startCol = lst.dataBounds.left + lst.scrollCol;
+    for (int r = startRow; r < lst.dataBounds.bottom; ++r) {
+        int y = lst.rView.top + (r - startRow) * cellH;
+        if (y >= lst.rView.bottom) break;
+        for (int c = startCol; c < lst.dataBounds.right; ++c) {
+            int x = lst.rView.left + (c - startCol) * cellW;
+            if (x >= lst.rView.right) break;
+            uint32_t key = (static_cast<uint32_t>(static_cast<uint16_t>(r)) << 16) |
+                            static_cast<uint16_t>(c);
+            auto it = lst.cells.find(key);
+            auto sit = lst.selected.find(key);
+            bool sel = (sit != lst.selected.end() && sit->second);
+            MacRect cr = {
+                static_cast<int16_t>(y),
+                static_cast<int16_t>(x),
+                static_cast<int16_t>(std::min<int>(lst.rView.bottom, y + cellH)),
+                static_cast<int16_t>(std::min<int>(lst.rView.right, x + cellW))
+            };
+            if (sel) {
+                if (lst.active) {
+                    if (qd_.colorMode()) qd_.fillRectRGB(cr, {176, 210, 255});
+                    else qd_.fillRect(cr, QuickDraw::PAT_BLACK);
+                } else {
+                    qd_.frameRect(cr);
+                }
+            }
+            if (it != lst.cells.end() && !it->second.empty()) {
+                std::string s(reinterpret_cast<const char*>(it->second.data()), it->second.size());
+                qd_.state().txMode = (sel && lst.active && !qd_.colorMode()) ? srcBic : srcOr;
+                qd_.drawStringAt(static_cast<int16_t>(cr.left + 4),
+                                 static_cast<int16_t>(y + std::max(9, cellH - 3)), s);
+            }
         }
     }
+
+    // Frame outer border + optional classic vertical & horizontal scrollbars
+    qd_.resetClip();
+    qd_.frameRect({static_cast<int16_t>(lst.rView.top - 1), static_cast<int16_t>(lst.rView.left - 1),
+                   static_cast<int16_t>(lst.rView.bottom + 1), static_cast<int16_t>(lst.rView.right + 1)});
+    if (lst.hasVScroll) {
+        MacRect vsb = {static_cast<int16_t>(lst.rView.top - 1), lst.rView.right,
+                       static_cast<int16_t>(lst.rView.bottom + 1), static_cast<int16_t>(lst.rView.right + 16)};
+        int totalRows = std::max(0, static_cast<int>(lst.dataBounds.bottom) - static_cast<int>(lst.dataBounds.top));
+        int pageRows  = std::max(1, lst.rView.height() / cellH);
+        int maxS = std::max(0, totalRows - pageRows);
+        qd_.drawVScrollBar(vsb, lst.scrollRow, maxS, pageRows, lst.active);
+    }
+    if (lst.hasHScroll) {
+        MacRect hsb = {lst.rView.bottom, static_cast<int16_t>(lst.rView.left - 1),
+                       static_cast<int16_t>(lst.rView.bottom + 16), static_cast<int16_t>(lst.rView.right + 1)};
+        qd_.fillRect(hsb, QuickDraw::PAT_WHITE);
+        qd_.frameRect(hsb);
+    }
+
     qd_.state() = saved;
+    qd_.setTargetSurface(savedSurf);
+    mem_.markDisplayDirty();
 }
 
 bool Toolbox::handlePack0ListMgr() {
     int16_t sel = static_cast<int16_t>(cpu_.pop16());
-    auto cellKey = [](uint32_t cellVal) -> uint32_t {
-        // Point/Cell: high word = v (row), low word = h (col)
-        return cellVal;
+    auto makeKey = [](int16_t r, int16_t c) -> uint32_t {
+        return (static_cast<uint32_t>(static_cast<uint16_t>(r)) << 16) | static_cast<uint16_t>(c);
     };
+    auto keyRow = [](uint32_t k) -> int16_t { return static_cast<int16_t>((k >> 16) & 0xFFFFu); };
+    auto keyCol = [](uint32_t k) -> int16_t { return static_cast<int16_t>(k & 0xFFFFu); };
+
     switch (sel) {
         case 0x0000: { // LActivate(act:2, lHandle:4)
-            cpu_.pop32(); cpu_.pop16();
+            uint32_t lh = cpu_.pop32();
+            bool act = (cpu_.pop16() & 0xFF00u) != 0;
+            if (auto* l = findListByHandle(lh)) {
+                l->active = act;
+                syncListRecordToRam(*l);
+                drawList(*l);
+            }
             return true;
         }
         case 0x0004: { // LAddColumn(count:2, colNum:2, lHandle:4) -> int16
@@ -9216,10 +9404,28 @@ bool Toolbox::handlePack0ListMgr() {
             int16_t colNum = static_cast<int16_t>(cpu_.pop16());
             int16_t count  = static_cast<int16_t>(cpu_.pop16());
             int16_t added = colNum;
-            if (auto* l = findListByHandle(lh)) {
+            if (auto* l = findListByHandle(lh); l && count > 0) {
                 added = std::clamp<int16_t>(colNum, l->dataBounds.left, l->dataBounds.right);
+                if (added < l->dataBounds.right) {
+                    std::unordered_map<uint32_t, std::vector<uint8_t>> shiftedCells;
+                    for (auto& kv : l->cells) {
+                        int16_t r = keyRow(kv.first), c = keyCol(kv.first);
+                        if (c >= added) c = static_cast<int16_t>(c + count);
+                        shiftedCells[makeKey(r, c)] = std::move(kv.second);
+                    }
+                    l->cells = std::move(shiftedCells);
+                    std::unordered_map<uint32_t, bool> shiftedSel;
+                    for (const auto& kv : l->selected) {
+                        int16_t r = keyRow(kv.first), c = keyCol(kv.first);
+                        if (c >= added) c = static_cast<int16_t>(c + count);
+                        shiftedSel[makeKey(r, c)] = kv.second;
+                    }
+                    l->selected = std::move(shiftedSel);
+                }
                 l->dataBounds.right = static_cast<int16_t>(l->dataBounds.right + count);
-                if (uint32_t p = mem_.derefHandle(l->handle)) mem_.writeRect(p + 32, l->dataBounds);
+                clampListScroll(*l);
+                syncListRecordToRam(*l);
+                if (l->doDraw) drawList(*l);
             }
             mem_.write16(cpu_.a[7], static_cast<uint16_t>(added));
             return true;
@@ -9229,10 +9435,28 @@ bool Toolbox::handlePack0ListMgr() {
             int16_t rowNum = static_cast<int16_t>(cpu_.pop16());
             int16_t count  = static_cast<int16_t>(cpu_.pop16());
             int16_t added = rowNum;
-            if (auto* l = findListByHandle(lh)) {
+            if (auto* l = findListByHandle(lh); l && count > 0) {
                 added = std::clamp<int16_t>(rowNum, l->dataBounds.top, l->dataBounds.bottom);
+                if (added < l->dataBounds.bottom) {
+                    std::unordered_map<uint32_t, std::vector<uint8_t>> shiftedCells;
+                    for (auto& kv : l->cells) {
+                        int16_t r = keyRow(kv.first), c = keyCol(kv.first);
+                        if (r >= added) r = static_cast<int16_t>(r + count);
+                        shiftedCells[makeKey(r, c)] = std::move(kv.second);
+                    }
+                    l->cells = std::move(shiftedCells);
+                    std::unordered_map<uint32_t, bool> shiftedSel;
+                    for (const auto& kv : l->selected) {
+                        int16_t r = keyRow(kv.first), c = keyCol(kv.first);
+                        if (r >= added) r = static_cast<int16_t>(r + count);
+                        shiftedSel[makeKey(r, c)] = kv.second;
+                    }
+                    l->selected = std::move(shiftedSel);
+                }
                 l->dataBounds.bottom = static_cast<int16_t>(l->dataBounds.bottom + count);
-                if (uint32_t p = mem_.derefHandle(l->handle)) mem_.writeRect(p + 32, l->dataBounds);
+                clampListScroll(*l);
+                syncListRecordToRam(*l);
+                if (l->doDraw) drawList(*l);
             }
             mem_.write16(cpu_.a[7], static_cast<uint16_t>(added));
             return true;
@@ -9241,70 +9465,210 @@ bool Toolbox::handlePack0ListMgr() {
             uint32_t lh = cpu_.pop32();
             uint32_t cell = cpu_.pop32();
             int16_t dlen = static_cast<int16_t>(cpu_.pop16());
-            uint32_t dptr = cpu_.pop32();
+            uint32_t dptr = cpu_.pop32() & 0x00FFFFFFu;
             if (auto* l = findListByHandle(lh); l && dptr && dlen > 0) {
-                auto& vec = l->cells[cellKey(cell)];
+                auto& vec = l->cells[cell];
                 size_t oldSz = vec.size();
                 vec.resize(oldSz + static_cast<size_t>(dlen));
                 mem_.readBytes(dptr, vec.data() + oldSz, static_cast<uint32_t>(dlen));
+                if (l->doDraw) drawList(*l);
             }
             return true;
         }
-        case 0x0010: { cpu_.pop32(); return true; } // LAutoScroll(lHandle:4)
+        case 0x0010: { // LAutoScroll(lHandle:4) — scroll first selected cell into view!
+            uint32_t lh = cpu_.pop32();
+            if (auto* l = findListByHandle(lh)) {
+                bool found = false;
+                int16_t selR = l->dataBounds.top, selC = l->dataBounds.left;
+                for (int r = l->dataBounds.top; r < l->dataBounds.bottom && !found; ++r) {
+                    for (int c = l->dataBounds.left; c < l->dataBounds.right; ++c) {
+                        auto sit = l->selected.find(makeKey(static_cast<int16_t>(r), static_cast<int16_t>(c)));
+                        if (sit != l->selected.end() && sit->second) {
+                            selR = static_cast<int16_t>(r);
+                            selC = static_cast<int16_t>(c);
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if (found) {
+                    int cellH = std::max<int>(1, l->cellSize.v);
+                    int cellW = std::max<int>(1, l->cellSize.h);
+                    int visRows = std::max(1, l->rView.height() / cellH);
+                    int visCols = std::max(1, l->rView.width() / cellW);
+                    int relR = selR - l->dataBounds.top;
+                    int relC = selC - l->dataBounds.left;
+                    if (relR < l->scrollRow) l->scrollRow = static_cast<int16_t>(relR);
+                    else if (relR >= l->scrollRow + visRows) l->scrollRow = static_cast<int16_t>(relR - visRows + 1);
+                    if (relC < l->scrollCol) l->scrollCol = static_cast<int16_t>(relC);
+                    else if (relC >= l->scrollCol + visCols) l->scrollCol = static_cast<int16_t>(relC - visCols + 1);
+                    clampListScroll(*l);
+                    syncListRecordToRam(*l);
+                    if (l->doDraw) drawList(*l);
+                }
+            }
+            return true;
+        }
         case 0x0014: { // LCellSize(cSize:4, lHandle:4)
             uint32_t lh = cpu_.pop32();
             uint32_t sz = cpu_.pop32();
             if (auto* l = findListByHandle(lh)) {
-                l->cellSize.v = static_cast<int16_t>((sz >> 16) & 0xFFFF);
-                l->cellSize.h = static_cast<int16_t>(sz & 0xFFFF);
+                int16_t ch = static_cast<int16_t>((sz >> 16) & 0xFFFF);
+                int16_t cw = static_cast<int16_t>(sz & 0xFFFF);
+                if (ch > 0) l->cellSize.v = ch;
+                if (cw > 0) l->cellSize.h = cw;
+                clampListScroll(*l);
+                syncListRecordToRam(*l);
+                if (l->doDraw) drawList(*l);
             }
             return true;
         }
-        case 0x0018: { // LClick(pt:4, modifiers:2, lHandle:4) -> Boolean
+        case 0x0018: { // LClick(pt:4, modifiers:2, lHandle:4) -> Boolean (true = double-click!)
             uint32_t lh = cpu_.pop32();
-            cpu_.pop16(); // modifiers
+            uint16_t mods = cpu_.pop16();
             uint32_t ptVal = cpu_.pop32();
             int16_t v = static_cast<int16_t>((ptVal >> 16) & 0xFFFF);
             int16_t h = static_cast<int16_t>(ptVal & 0xFFFF);
-            if (auto* l = findListByHandle(lh); l && l->rView.contains(h, v)) {
-                int cellH = std::max<int>(12, l->cellSize.v);
-                int row = l->dataBounds.top + (v - l->rView.top) / cellH;
-                if (row >= l->dataBounds.top && row < l->dataBounds.bottom) {
-                    l->selected.clear();
-                    l->selected[static_cast<uint32_t>(static_cast<uint16_t>(row)) << 16] = true;
-                    l->lastClickRow = static_cast<int16_t>(row);
-                    l->lastClickCol = 0;
-                    drawList(*l);
+            bool isDblClick = false;
+            if (auto* l = findListByHandle(lh)) {
+                // Sync selFlags from RAM in case app modified (**lHandle).selFlags
+                if (uint32_t lp = mem_.derefHandle(l->handle)) l->selFlags = mem_.read8(lp + 36);
+                int cellH = std::max<int>(10, l->cellSize.v);
+                int cellW = std::max<int>(12, l->cellSize.h);
+                if (l->hasVScroll && h >= l->rView.right && h < l->rView.right + 16 &&
+                    v >= l->rView.top - 1 && v <= l->rView.bottom + 1) {
+                    int pageRows = std::max(1, l->rView.height() / cellH);
+                    if (v < l->rView.top + 16) l->scrollRow--;
+                    else if (v >= l->rView.bottom - 16) l->scrollRow++;
+                    else if (v < (l->rView.top + l->rView.bottom) / 2) l->scrollRow = static_cast<int16_t>(l->scrollRow - pageRows);
+                    else l->scrollRow = static_cast<int16_t>(l->scrollRow + pageRows);
+                    clampListScroll(*l);
+                    syncListRecordToRam(*l);
+                    if (l->doDraw) drawList(*l);
+                } else if (l->hasHScroll && v >= l->rView.bottom && v < l->rView.bottom + 16 &&
+                           h >= l->rView.left - 1 && h <= l->rView.right + 1) {
+                    if (h < (l->rView.left + l->rView.right) / 2) l->scrollCol--;
+                    else l->scrollCol++;
+                    clampListScroll(*l);
+                    syncListRecordToRam(*l);
+                    if (l->doDraw) drawList(*l);
+                } else if (l->rView.contains(h, v)) {
+                    int row = l->dataBounds.top + l->scrollRow + (v - l->rView.top) / cellH;
+                    int col = l->dataBounds.left + l->scrollCol + (h - l->rView.left) / cellW;
+                    if (row >= l->dataBounds.top && row < l->dataBounds.bottom &&
+                        col >= l->dataBounds.left && col < l->dataBounds.right) {
+                        bool onlyOne = (l->selFlags & 0x80u) != 0;
+                        bool shift = (mods & 0x0200u) != 0 && !onlyOne;
+                        bool cmd   = (mods & 0x0100u) != 0 && !onlyOne;
+                        uint32_t k = makeKey(static_cast<int16_t>(row), static_cast<int16_t>(col));
+                        if (cmd) {
+                            l->selected[k] = !l->selected[k];
+                        } else if (shift && l->lastClickRow >= l->dataBounds.top && l->lastClickCol >= l->dataBounds.left) {
+                            int r0 = std::min<int>(l->lastClickRow, row), r1 = std::max<int>(l->lastClickRow, row);
+                            int c0 = std::min<int>(l->lastClickCol, col), c1 = std::max<int>(l->lastClickCol, col);
+                            l->selected.clear();
+                            for (int rr = r0; rr <= r1; ++rr) {
+                                for (int cc = c0; cc <= c1; ++cc) {
+                                    l->selected[makeKey(static_cast<int16_t>(rr), static_cast<int16_t>(cc))] = true;
+                                }
+                            }
+                        } else {
+                            if (l->lastClickRow == row && l->lastClickCol == col &&
+                                (ticks_ - l->lastClickTick) <= 30u && l->lastClickTick != 0) {
+                                isDblClick = true;
+                            }
+                            l->selected.clear();
+                            l->selected[k] = true;
+                        }
+                        l->lastClickRow = static_cast<int16_t>(row);
+                        l->lastClickCol = static_cast<int16_t>(col);
+                        l->lastClickTick = ticks_;
+                        syncListRecordToRam(*l);
+                        if (l->doDraw) drawList(*l);
+                    }
                 }
             }
-            mem_.write16(cpu_.a[7], 0x0000); // false = single click
+            mem_.write16(cpu_.a[7], isDblClick ? 0x0100 : 0x0000);
             return true;
         }
         case 0x001C: { // LClrCell(theCell:4, lHandle:4)
             uint32_t lh = cpu_.pop32();
             uint32_t cell = cpu_.pop32();
-            if (auto* l = findListByHandle(lh)) l->cells.erase(cellKey(cell));
+            if (auto* l = findListByHandle(lh)) {
+                l->cells.erase(cell);
+                if (l->doDraw) drawList(*l);
+            }
             return true;
         }
         case 0x0020: { // LDelColumn(count:2, colNum:2, lHandle:4)
             uint32_t lh = cpu_.pop32();
-            cpu_.pop16();
-            int16_t count = static_cast<int16_t>(cpu_.pop16());
+            int16_t colNum = static_cast<int16_t>(cpu_.pop16());
+            int16_t count  = static_cast<int16_t>(cpu_.pop16());
             if (auto* l = findListByHandle(lh)) {
-                if (count == 0) { l->dataBounds.right = l->dataBounds.left; l->cells.clear(); }
-                else l->dataBounds.right = std::max<int16_t>(l->dataBounds.left, static_cast<int16_t>(l->dataBounds.right - count));
-                if (uint32_t p = mem_.derefHandle(l->handle)) mem_.writeRect(p + 32, l->dataBounds);
+                if (count == 0) {
+                    l->dataBounds.right = l->dataBounds.left;
+                    l->cells.clear();
+                    l->selected.clear();
+                } else if (count > 0) {
+                    int16_t startC = std::clamp<int16_t>(colNum, l->dataBounds.left, l->dataBounds.right);
+                    int16_t rem = std::min<int16_t>(count, static_cast<int16_t>(l->dataBounds.right - startC));
+                    std::unordered_map<uint32_t, std::vector<uint8_t>> keptCells;
+                    for (auto& kv : l->cells) {
+                        int16_t r = keyRow(kv.first), c = keyCol(kv.first);
+                        if (c >= startC && c < startC + rem) continue;
+                        if (c >= startC + rem) c = static_cast<int16_t>(c - rem);
+                        keptCells[makeKey(r, c)] = std::move(kv.second);
+                    }
+                    l->cells = std::move(keptCells);
+                    std::unordered_map<uint32_t, bool> keptSel;
+                    for (const auto& kv : l->selected) {
+                        int16_t r = keyRow(kv.first), c = keyCol(kv.first);
+                        if (c >= startC && c < startC + rem) continue;
+                        if (c >= startC + rem) c = static_cast<int16_t>(c - rem);
+                        keptSel[makeKey(r, c)] = kv.second;
+                    }
+                    l->selected = std::move(keptSel);
+                    l->dataBounds.right = static_cast<int16_t>(l->dataBounds.right - rem);
+                }
+                clampListScroll(*l);
+                syncListRecordToRam(*l);
+                if (l->doDraw) drawList(*l);
             }
             return true;
         }
         case 0x0024: { // LDelRow(count:2, rowNum:2, lHandle:4)
             uint32_t lh = cpu_.pop32();
-            cpu_.pop16();
-            int16_t count = static_cast<int16_t>(cpu_.pop16());
+            int16_t rowNum = static_cast<int16_t>(cpu_.pop16());
+            int16_t count  = static_cast<int16_t>(cpu_.pop16());
             if (auto* l = findListByHandle(lh)) {
-                if (count == 0) { l->dataBounds.bottom = l->dataBounds.top; l->cells.clear(); l->selected.clear(); }
-                else l->dataBounds.bottom = std::max<int16_t>(l->dataBounds.top, static_cast<int16_t>(l->dataBounds.bottom - count));
-                if (uint32_t p = mem_.derefHandle(l->handle)) mem_.writeRect(p + 32, l->dataBounds);
+                if (count == 0) {
+                    l->dataBounds.bottom = l->dataBounds.top;
+                    l->cells.clear();
+                    l->selected.clear();
+                } else if (count > 0) {
+                    int16_t startR = std::clamp<int16_t>(rowNum, l->dataBounds.top, l->dataBounds.bottom);
+                    int16_t rem = std::min<int16_t>(count, static_cast<int16_t>(l->dataBounds.bottom - startR));
+                    std::unordered_map<uint32_t, std::vector<uint8_t>> keptCells;
+                    for (auto& kv : l->cells) {
+                        int16_t r = keyRow(kv.first), c = keyCol(kv.first);
+                        if (r >= startR && r < startR + rem) continue;
+                        if (r >= startR + rem) r = static_cast<int16_t>(r - rem);
+                        keptCells[makeKey(r, c)] = std::move(kv.second);
+                    }
+                    l->cells = std::move(keptCells);
+                    std::unordered_map<uint32_t, bool> keptSel;
+                    for (const auto& kv : l->selected) {
+                        int16_t r = keyRow(kv.first), c = keyCol(kv.first);
+                        if (r >= startR && r < startR + rem) continue;
+                        if (r >= startR + rem) r = static_cast<int16_t>(r - rem);
+                        keptSel[makeKey(r, c)] = kv.second;
+                    }
+                    l->selected = std::move(keptSel);
+                    l->dataBounds.bottom = static_cast<int16_t>(l->dataBounds.bottom - rem);
+                }
+                clampListScroll(*l);
+                syncListRecordToRam(*l);
+                if (l->doDraw) drawList(*l);
             }
             return true;
         }
@@ -9316,10 +9680,13 @@ bool Toolbox::handlePack0ListMgr() {
             if (lh) mem_.disposeHandle(lh);
             return true;
         }
-        case 0x002C: { // LDoDraw(drawIt:2, lHandle:4)
+        case 0x002C: { // LDoDraw / LSetDrawingMode(drawIt:2, lHandle:4)
             uint32_t lh = cpu_.pop32();
-            bool draw = (cpu_.pop16() & 0xFF00) != 0;
-            if (auto* l = findListByHandle(lh)) l->doDraw = draw;
+            bool draw = (cpu_.pop16() & 0xFF00u) != 0;
+            if (auto* l = findListByHandle(lh)) {
+                l->doDraw = draw;
+                syncListRecordToRam(*l);
+            }
             return true;
         }
         case 0x0030: { // LDraw(theCell:4, lHandle:4)
@@ -9328,23 +9695,29 @@ bool Toolbox::handlePack0ListMgr() {
             if (auto* l = findListByHandle(lh)) drawList(*l);
             return true;
         }
-        case 0x0034: { // LFind(offset:4, len:4, theCell:4, lHandle:4)
-            cpu_.pop32(); cpu_.pop32();
-            uint32_t lenP = cpu_.pop32();
-            uint32_t offP = cpu_.pop32();
+        case 0x0034: { // LFind(VAR offset:4, VAR len:4, theCell:4, lHandle:4)
+            uint32_t lh = cpu_.pop32();
+            uint32_t cell = cpu_.pop32();
+            uint32_t lenP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t offP = cpu_.pop32() & 0x00FFFFFFu;
+            uint16_t len = 0;
+            if (auto* l = findListByHandle(lh)) {
+                auto it = l->cells.find(cell);
+                if (it != l->cells.end()) len = static_cast<uint16_t>(std::min<size_t>(it->second.size(), 32767u));
+            }
             if (offP) mem_.write16(offP, 0);
-            if (lenP) mem_.write16(lenP, 0);
+            if (lenP) mem_.write16(lenP, len);
             return true;
         }
         case 0x0038: { // LGetCell(dataPtr:4, VAR dataLen:4, theCell:4, lHandle:4)
             uint32_t lh = cpu_.pop32();
             uint32_t cell = cpu_.pop32();
-            uint32_t lenPtr = cpu_.pop32();
-            uint32_t dataPtr = cpu_.pop32();
+            uint32_t lenPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t dataPtr = cpu_.pop32() & 0x00FFFFFFu;
             int16_t maxLen = lenPtr ? static_cast<int16_t>(mem_.read16(lenPtr)) : 0;
             int16_t copied = 0;
             if (auto* l = findListByHandle(lh)) {
-                auto it = l->cells.find(cellKey(cell));
+                auto it = l->cells.find(cell);
                 if (it != l->cells.end() && dataPtr && maxLen > 0) {
                     copied = static_cast<int16_t>(std::min<size_t>(static_cast<size_t>(maxLen), it->second.size()));
                     if (copied > 0) mem_.writeBytes(dataPtr, it->second.data(), static_cast<uint32_t>(copied));
@@ -9355,23 +9728,19 @@ bool Toolbox::handlePack0ListMgr() {
         }
         case 0x003C: { // LGetSelect(next:2, VAR theCell:4, lHandle:4) -> Boolean
             uint32_t lh = cpu_.pop32();
-            uint32_t cellPtr = cpu_.pop32();
-            bool next = (cpu_.pop16() & 0xFF00) != 0;
+            uint32_t cellPtr = cpu_.pop32() & 0x00FFFFFFu;
+            bool next = (cpu_.pop16() & 0xFF00u) != 0;
             bool found = false;
             if (auto* l = findListByHandle(lh); l && cellPtr) {
                 MacPoint cur = mem_.readPoint(cellPtr);
                 if (!next) {
-                    uint32_t key = (static_cast<uint32_t>(static_cast<uint16_t>(cur.v)) << 16) |
-                                    static_cast<uint16_t>(cur.h);
-                    auto sit = l->selected.find(key);
+                    auto sit = l->selected.find(makeKey(cur.v, cur.h));
                     found = (sit != l->selected.end() && sit->second);
                 } else {
-                    for (int r = cur.v; r < l->dataBounds.bottom && !found; ++r) {
-                        int cStart = (r == cur.v) ? cur.h : l->dataBounds.left;
+                    for (int r = std::max<int>(cur.v, l->dataBounds.top); r < l->dataBounds.bottom && !found; ++r) {
+                        int cStart = (r == cur.v) ? std::max<int>(cur.h, l->dataBounds.left) : l->dataBounds.left;
                         for (int c = cStart; c < l->dataBounds.right; ++c) {
-                            uint32_t key = (static_cast<uint32_t>(static_cast<uint16_t>(r)) << 16) |
-                                            static_cast<uint16_t>(c);
-                            auto sit = l->selected.find(key);
+                            auto sit = l->selected.find(makeKey(static_cast<int16_t>(r), static_cast<int16_t>(c)));
                             if (sit != l->selected.end() && sit->second) {
                                 mem_.writePoint(cellPtr, {static_cast<int16_t>(r), static_cast<int16_t>(c)});
                                 found = true;
@@ -9388,54 +9757,58 @@ bool Toolbox::handlePack0ListMgr() {
             uint32_t lh = cpu_.pop32();
             uint32_t res = 0xFFFFFFFFu;
             if (auto* l = findListByHandle(lh)) {
-                res = (static_cast<uint32_t>(static_cast<uint16_t>(l->lastClickRow)) << 16) |
-                       static_cast<uint16_t>(l->lastClickCol);
+                res = makeKey(l->lastClickRow, l->lastClickCol);
             }
             mem_.write32(cpu_.a[7], res);
             return true;
         }
         case 0x0044: { // LNew(rView:4, dataBounds:4, cSize:4, theProc:2, theWindow:4, drawIt:2, hasGrow:2, scrollH:2, scrollV:2) -> ListHandle(4)
-            cpu_.pop16(); // scrollV
-            cpu_.pop16(); // scrollH
-            cpu_.pop16(); // hasGrow
-            bool drawIt = (cpu_.pop16() & 0xFF00) != 0;
-            uint32_t winPtr = cpu_.pop32();
+            bool scrollV = (cpu_.pop16() & 0xFF00u) != 0;
+            bool scrollH = (cpu_.pop16() & 0xFF00u) != 0;
+            bool hasGrow = (cpu_.pop16() & 0xFF00u) != 0;
+            bool drawIt  = (cpu_.pop16() & 0xFF00u) != 0;
+            uint32_t winPtr = cpu_.pop32() & 0x00FFFFFFu;
             cpu_.pop16(); // theProc
             uint32_t cSize = cpu_.pop32();
-            uint32_t dbPtr = cpu_.pop32();
-            uint32_t rvPtr = cpu_.pop32();
+            uint32_t dbPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t rvPtr = cpu_.pop32() & 0x00FFFFFFu;
             uint32_t lh = mem_.newHandle(108, true);
             HLEList l;
             l.handle = lh;
             l.windowPtr = winPtr;
             l.doDraw = drawIt;
+            l.hasVScroll = scrollV;
+            l.hasHScroll = scrollH;
+            l.hasGrow = hasGrow;
+            l.active = true;
             if (rvPtr) l.rView = mem_.readRect(rvPtr);
             if (dbPtr) l.dataBounds = mem_.readRect(dbPtr);
             l.cellSize.v = static_cast<int16_t>((cSize >> 16) & 0xFFFF);
             l.cellSize.h = static_cast<int16_t>(cSize & 0xFFFF);
             if (l.cellSize.v <= 0) l.cellSize.v = 16;
             if (l.cellSize.h <= 0) l.cellSize.h = static_cast<int16_t>(std::max(16, l.rView.width()));
-            if (uint32_t p = mem_.derefHandle(lh)) {
-                mem_.writeRect(p + 0, l.rView);
-                mem_.write32(p + 8, winPtr);
-                mem_.writePoint(p + 20, l.cellSize);
-                mem_.writeRect(p + 24, l.dataBounds); // visible
-                mem_.writeRect(p + 32, l.dataBounds); // dataBounds
-            }
             lists_.push_back(std::move(l));
+            syncListRecordToRam(lists_.back());
+            if (lists_.back().doDraw) drawList(lists_.back());
             mem_.write32(cpu_.a[7], lh);
             return true;
         }
         case 0x0048: { // LNextCell(hNext:2, vNext:2, VAR theCell:4, lHandle:4) -> Boolean
             uint32_t lh = cpu_.pop32();
-            uint32_t cellPtr = cpu_.pop32();
-            bool vNext = (cpu_.pop16() & 0xFF00) != 0;
-            bool hNext = (cpu_.pop16() & 0xFF00) != 0;
+            uint32_t cellPtr = cpu_.pop32() & 0x00FFFFFFu;
+            bool vNext = (cpu_.pop16() & 0xFF00u) != 0;
+            bool hNext = (cpu_.pop16() & 0xFF00u) != 0;
             bool ok = false;
             if (auto* l = findListByHandle(lh); l && cellPtr) {
                 MacPoint pt = mem_.readPoint(cellPtr);
-                if (hNext && pt.h + 1 < l->dataBounds.right) { pt.h++; ok = true; }
-                else if (vNext && pt.v + 1 < l->dataBounds.bottom) { pt.v++; if (hNext) pt.h = l->dataBounds.left; ok = true; }
+                if (hNext && pt.h + 1 < l->dataBounds.right) {
+                    pt.h++;
+                    ok = true;
+                } else if (vNext && pt.v + 1 < l->dataBounds.bottom) {
+                    pt.v++;
+                    if (hNext) pt.h = l->dataBounds.left;
+                    ok = true;
+                }
                 if (ok) mem_.writePoint(cellPtr, pt);
             }
             mem_.write16(cpu_.a[7], ok ? 0x0100 : 0x0000);
@@ -9444,33 +9817,44 @@ bool Toolbox::handlePack0ListMgr() {
         case 0x004C: { // LRect(VAR cellRect:4, theCell:4, lHandle:4)
             uint32_t lh = cpu_.pop32();
             uint32_t cell = cpu_.pop32();
-            uint32_t rPtr = cpu_.pop32();
+            uint32_t rPtr = cpu_.pop32() & 0x00FFFFFFu;
             if (auto* l = findListByHandle(lh); l && rPtr) {
-                int16_t row = static_cast<int16_t>((cell >> 16) & 0xFFFF);
-                int16_t col = static_cast<int16_t>(cell & 0xFFFF);
-                int16_t top = static_cast<int16_t>(l->rView.top + (row - l->dataBounds.top) * l->cellSize.v);
-                int16_t left = static_cast<int16_t>(l->rView.left + (col - l->dataBounds.left) * l->cellSize.h);
+                int16_t row = keyRow(cell);
+                int16_t col = keyCol(cell);
+                int16_t top  = static_cast<int16_t>(l->rView.top + (row - (l->dataBounds.top + l->scrollRow)) * l->cellSize.v);
+                int16_t left = static_cast<int16_t>(l->rView.left + (col - (l->dataBounds.left + l->scrollCol)) * l->cellSize.h);
                 mem_.writeRect(rPtr, {top, left, static_cast<int16_t>(top + l->cellSize.v), static_cast<int16_t>(left + l->cellSize.h)});
             }
             return true;
         }
-        case 0x0050: { cpu_.pop32(); cpu_.pop16(); cpu_.pop16(); return true; } // LScroll(dCols:2, dRows:2, lHandle:4)
+        case 0x0050: { // LScroll(dCols:2, dRows:2, lHandle:4)
+            uint32_t lh = cpu_.pop32();
+            int16_t dRows = static_cast<int16_t>(cpu_.pop16());
+            int16_t dCols = static_cast<int16_t>(cpu_.pop16());
+            if (auto* l = findListByHandle(lh)) {
+                l->scrollRow = static_cast<int16_t>(l->scrollRow + dRows);
+                l->scrollCol = static_cast<int16_t>(l->scrollCol + dCols);
+                clampListScroll(*l);
+                syncListRecordToRam(*l);
+                if (l->doDraw) drawList(*l);
+            }
+            return true;
+        }
         case 0x0054: { // LSearch(dataPtr:4, dataLen:2, searchProc:4, VAR theCell:4, lHandle:4) -> Boolean
             uint32_t lh = cpu_.pop32();
-            uint32_t cellPtr = cpu_.pop32();
+            uint32_t cellPtr = cpu_.pop32() & 0x00FFFFFFu;
             cpu_.pop32(); // searchProc
             int16_t dlen = static_cast<int16_t>(cpu_.pop16());
-            uint32_t dptr = cpu_.pop32();
+            uint32_t dptr = cpu_.pop32() & 0x00FFFFFFu;
             bool found = false;
             if (auto* l = findListByHandle(lh); l && cellPtr && dptr && dlen >= 0) {
                 std::vector<uint8_t> needle(static_cast<size_t>(dlen));
                 if (dlen > 0) mem_.readBytes(dptr, needle.data(), static_cast<uint32_t>(dlen));
                 MacPoint start = mem_.readPoint(cellPtr);
-                for (int r = start.v; r < l->dataBounds.bottom && !found; ++r) {
-                    int c0 = (r == start.v) ? start.h : l->dataBounds.left;
+                for (int r = std::max<int>(start.v, l->dataBounds.top); r < l->dataBounds.bottom && !found; ++r) {
+                    int c0 = (r == start.v) ? std::max<int>(start.h, l->dataBounds.left) : l->dataBounds.left;
                     for (int c = c0; c < l->dataBounds.right; ++c) {
-                        uint32_t key = (static_cast<uint32_t>(static_cast<uint16_t>(r)) << 16) | static_cast<uint16_t>(c);
-                        auto it = l->cells.find(key);
+                        auto it = l->cells.find(makeKey(static_cast<int16_t>(r), static_cast<int16_t>(c)));
                         if (it != l->cells.end() && it->second == needle) {
                             mem_.writePoint(cellPtr, {static_cast<int16_t>(r), static_cast<int16_t>(c)});
                             found = true;
@@ -9486,22 +9870,26 @@ bool Toolbox::handlePack0ListMgr() {
             uint32_t lh = cpu_.pop32();
             uint32_t cell = cpu_.pop32();
             int16_t dlen = static_cast<int16_t>(cpu_.pop16());
-            uint32_t dptr = cpu_.pop32();
+            uint32_t dptr = cpu_.pop32() & 0x00FFFFFFu;
             if (auto* l = findListByHandle(lh)) {
                 std::vector<uint8_t> v;
                 if (dptr && dlen > 0) {
                     v.resize(static_cast<size_t>(dlen));
                     mem_.readBytes(dptr, v.data(), static_cast<uint32_t>(dlen));
                 }
-                l->cells[cellKey(cell)] = std::move(v);
+                l->cells[cell] = std::move(v);
+                if (l->doDraw) drawList(*l);
             }
             return true;
         }
         case 0x005C: { // LSetSelect(setIt:2, theCell:4, lHandle:4)
             uint32_t lh = cpu_.pop32();
             uint32_t cell = cpu_.pop32();
-            bool setIt = (cpu_.pop16() & 0xFF00) != 0;
-            if (auto* l = findListByHandle(lh)) l->selected[cellKey(cell)] = setIt;
+            bool setIt = (cpu_.pop16() & 0xFF00u) != 0;
+            if (auto* l = findListByHandle(lh)) {
+                l->selected[cell] = setIt;
+                if (l->doDraw) drawList(*l);
+            }
             return true;
         }
         case 0x0060: { // LSize(listW:2, listH:2, lHandle:4)
@@ -9509,8 +9897,11 @@ bool Toolbox::handlePack0ListMgr() {
             int16_t h = static_cast<int16_t>(cpu_.pop16());
             int16_t w = static_cast<int16_t>(cpu_.pop16());
             if (auto* l = findListByHandle(lh)) {
-                l->rView.right = static_cast<int16_t>(l->rView.left + w);
-                l->rView.bottom = static_cast<int16_t>(l->rView.top + h);
+                l->rView.right = static_cast<int16_t>(l->rView.left + std::max<int16_t>(1, w));
+                l->rView.bottom = static_cast<int16_t>(l->rView.top + std::max<int16_t>(1, h));
+                clampListScroll(*l);
+                syncListRecordToRam(*l);
+                if (l->doDraw) drawList(*l);
             }
             return true;
         }
@@ -9526,34 +9917,561 @@ bool Toolbox::handlePack0ListMgr() {
 }
 
 bool Toolbox::handlePrGlue() {
-    // Classic Mac _PrGlue (0xA8FD): 32-bit selector popped from stack; bits 8..15 = exact param bytes!
+    // Classic Mac OS 7.5.5 Printing Manager (_PrGlue / 0xA8FD):
+    // 32-bit selector popped from stack; bits 8..15 = exact param bytes on stack!
     uint32_t sel = cpu_.pop32();
     uint32_t paramBytes = (sel >> 8) & 0xFFu;
-    uint32_t hPrint = (paramBytes >= 4) ? mem_.read32(cpu_.a[7] + paramBytes - 4) : 0;
-    cpu_.a[7] += paramBytes;
+    uint32_t spBase = cpu_.a[7];
+
+    auto writeDefaultTPrint = [&](uint32_t hPrint) {
+        if (!hPrint) return;
+        if (mem_.getHandleSize(hPrint) < 120u) mem_.setHandleSize(hPrint, 120u);
+        uint32_t p = mem_.derefHandle(hPrint) & 0x00FFFFFFu;
+        if (!p || p + 120u > RAM_SIZE) return;
+        mem_.zeroBytes(p, 120u);
+        mem_.write16(p + 0, 3);                      // iPrVersion = 3
+        // prInfo (+2, 14 bytes): iDev=0, iVRes=72, iHRes=72, rPage={0, 0, 730, 552}
+        mem_.write16(p + 2, 0);
+        mem_.write16(p + 4, 72);
+        mem_.write16(p + 6, 72);
+        mem_.writeRect(p + 8, {0, 0, 730, 552});
+        // rPaper (+16, 8 bytes): US Letter 8.5" x 11" @ 72 dpi
+        mem_.writeRect(p + 16, {-31, -30, 761, 582});
+        // prStl (+24, 8 bytes): wDev=0x0300 (LaserWriter), iPageV=1320, iPageH=1020
+        mem_.write16(p + 24, 0x0300);
+        mem_.write16(p + 26, 1320);
+        mem_.write16(p + 28, 1020);
+        mem_.write8(p + 30, 0);
+        mem_.write8(p + 31, 0);
+        // prInfoPT (+32, 14 bytes): mirror prInfo
+        mem_.write16(p + 32, 0);
+        mem_.write16(p + 34, 72);
+        mem_.write16(p + 36, 72);
+        mem_.writeRect(p + 38, {0, 0, 730, 552});
+        // prJob (+62, 16 bytes): iFstPage=1, iLstPage=9999, iCopies=1, bJDocLoop=0 (bDraftLoop), fFromUsr=1
+        mem_.write16(p + 62, 1);
+        mem_.write16(p + 64, 9999);
+        mem_.write16(p + 66, 1);
+        mem_.write8(p + 68, 0);
+        mem_.write8(p + 69, 1);
+    };
+
     switch (sel) {
-        case 0xBA000000u: // PrError() -> int16
-            mem_.write16(cpu_.a[7], 0);
-            break;
-        case 0x04000C00u: // PrOpenDoc(...) -> TPPrPort
-            mem_.write32(cpu_.a[7], 0);
-            break;
-        case 0x20040480u: // PrintDefault(hPrint)
+        case 0xC8000000u: { // PrOpen()
+            prOpen_ = true;
+            prErr_ = 0;
+            return true;
+        }
+        case 0xD0000000u: { // PrClose()
+            prOpen_ = false;
+            prErr_ = 0;
+            return true;
+        }
+        case 0x80000000u: // PrDrvrOpen()
+        case 0x88000000u: { // PrDrvrClose()
+            prErr_ = 0;
+            return true;
+        }
+        case 0x9A000000u: { // PrDrvrVers() -> int16
+            mem_.write16(cpu_.a[7], 0x0075); // LaserWriter 7.5
+            return true;
+        }
+        case 0xBA000000u: { // PrError() -> int16
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(prErr_));
+            return true;
+        }
+        case 0xC0000200u: { // PrSetError(iErr:2)
+            prErr_ = static_cast<int16_t>(cpu_.pop16());
+            return true;
+        }
+        case 0x20040480u: { // PrintDefault(hPrint:4)
+            uint32_t hPrint = cpu_.pop32() & 0x00FFFFFFu;
+            writeDefaultTPrint(hPrint);
+            prErr_ = 0;
+            return true;
+        }
+        case 0x52040498u: { // PrValidate(hPrint:4) -> Boolean (true if record had to be defaulted/fixed)
+            uint32_t hPrint = cpu_.pop32() & 0x00FFFFFFu;
+            bool changed = false;
             if (hPrint) {
-                uint32_t p = mem_.derefHandle(hPrint);
+                uint32_t p = mem_.derefHandle(hPrint) & 0x00FFFFFFu;
                 uint32_t sz = mem_.getHandleSize(hPrint);
-                if (p && sz >= 120) mem_.zeroBytes(p, 120);
+                if (!p || sz < 120u || mem_.read16(p + 4) == 0 || mem_.read16(p + 6) == 0 ||
+                    mem_.readRect(p + 8).empty()) {
+                    writeDefaultTPrint(hPrint);
+                    changed = true;
+                }
             }
-            break;
-        case 0x2A040484u: // PrStlDialog(hPrint) -> Boolean (false = cancelled)
-        case 0x32040488u: // PrJobDialog(hPrint) -> Boolean (false = cancelled)
-        case 0x52040498u: // PrValidate(hPrint) -> Boolean (false = unchanged)
-            mem_.write16(cpu_.a[7], 0x0000);
-            break;
-        default:
-            break;
+            prErr_ = 0;
+            mem_.write16(cpu_.a[7], changed ? 0x0100 : 0x0000);
+            return true;
+        }
+        case 0x2A040484u: // PrStlDialog(hPrint:4) -> Boolean
+        case 0x32040488u: { // PrJobDialog(hPrint:4) -> Boolean
+            uint32_t hPrint = cpu_.pop32() & 0x00FFFFFFu;
+            bool accept = prDialogOverrideEnabled_ ? prDialogOverrideAccept_ : false;
+            if (hPrint) {
+                uint32_t p = mem_.derefHandle(hPrint) & 0x00FFFFFFu;
+                if (!p || mem_.getHandleSize(hPrint) < 120u || mem_.readRect(p + 8).empty()) {
+                    writeDefaultTPrint(hPrint);
+                }
+            }
+            prErr_ = 0;
+            mem_.write16(cpu_.a[7], accept ? 0x0100 : 0x0000);
+            return true;
+        }
+        case 0x3C04040Cu: // PrStlInit(hPrint:4) -> TPPrDlg
+        case 0x44040410u: { // PrJobInit(hPrint:4) -> TPPrDlg
+            cpu_.pop32();
+            prErr_ = 0;
+            mem_.write32(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x4A040894u: { // PrDlgMain(hPrint:4, pDlgInit:4) -> Boolean
+            cpu_.pop32();
+            uint32_t hPrint = cpu_.pop32() & 0x00FFFFFFu;
+            bool accept = prDialogOverrideEnabled_ ? prDialogOverrideAccept_ : false;
+            if (hPrint && mem_.getHandleSize(hPrint) < 120u) writeDefaultTPrint(hPrint);
+            prErr_ = 0;
+            mem_.write16(cpu_.a[7], accept ? 0x0100 : 0x0000);
+            return true;
+        }
+        case 0x5804089Cu: { // PrJobMerge(hPrintSrc:4, hPrintDst:4)
+            uint32_t dstH = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t srcH = cpu_.pop32() & 0x00FFFFFFu;
+            if (srcH && dstH && mem_.getHandleSize(srcH) >= 78u && mem_.getHandleSize(dstH) >= 78u) {
+                uint32_t sp = mem_.derefHandle(srcH), dp = mem_.derefHandle(dstH);
+                if (sp && dp) {
+                    uint8_t jobBytes[16];
+                    mem_.readBytes(sp + 62u, jobBytes, 16u);
+                    mem_.writeBytes(dp + 62u, jobBytes, 16u);
+                }
+            }
+            prErr_ = 0;
+            return true;
+        }
+        case 0x04000C00u: { // PrOpenDoc(hPrint:4, pPrPort:4, pIOBuf:4) -> TPPrPort
+            cpu_.pop32(); // pIOBuf
+            uint32_t pPrPort = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t hPrint  = cpu_.pop32() & 0x00FFFFFFu;
+            MacRect rPage = {0, 0, 730, 552};
+            if (hPrint && mem_.getHandleSize(hPrint) >= 16u) {
+                uint32_t hp = mem_.derefHandle(hPrint) & 0x00FFFFFFu;
+                if (hp) {
+                    MacRect rp = mem_.readRect(hp + 8u);
+                    if (!rp.empty()) rPage = rp;
+                }
+            }
+            bool owned = (pPrPort == 0);
+            if (owned) pPrPort = mem_.newPtr(178, true);
+            if (pPrPort) {
+                initGrafPortStruct(pPrPort, rPage, rPage, false);
+                prSavedPort_ = currentPort_;
+                prActivePort_ = pPrPort;
+                prOwnedPort_ = owned;
+                prDocOpen_ = true;
+                prPagesOpened_ = 0;
+                prPagesClosed_ = 0;
+                currentPort_ = pPrPort;
+                if (qdGlobalsPtr_) mem_.write32(qdGlobalsPtr_, currentPort_);
+                syncQuickDrawFromPort(currentPort_);
+            }
+            prErr_ = pPrPort ? 0 : -108;
+            mem_.write32(cpu_.a[7], pPrPort);
+            return true;
+        }
+        case 0x10000808u: { // PrOpenPage(pPrPort:4, pPageFrame:4)
+            cpu_.pop32(); // pPageFrame
+            uint32_t pPrPort = cpu_.pop32() & 0x00FFFFFFu;
+            if (pPrPort) {
+                currentPort_ = pPrPort;
+                if (qdGlobalsPtr_) mem_.write32(qdGlobalsPtr_, currentPort_);
+                syncQuickDrawFromPort(currentPort_);
+            }
+            prPagesOpened_++;
+            prErr_ = 0;
+            return true;
+        }
+        case 0x1800040Cu: { // PrClosePage(pPrPort:4)
+            cpu_.pop32();
+            prPagesClosed_++;
+            prErr_ = 0;
+            return true;
+        }
+        case 0x08000484u: { // PrCloseDoc(pPrPort:4)
+            uint32_t pPrPort = cpu_.pop32() & 0x00FFFFFFu;
+            if (prSavedPort_ && (currentPort_ & 0x00FFFFFFu) == pPrPort) {
+                currentPort_ = prSavedPort_;
+                if (qdGlobalsPtr_) mem_.write32(qdGlobalsPtr_, currentPort_);
+                syncQuickDrawFromPort(currentPort_);
+            }
+            if (prOwnedPort_ && prActivePort_ == pPrPort && pPrPort != 0) {
+                mem_.disposePtr(pPrPort);
+            }
+            prDocOpen_ = false;
+            prActivePort_ = 0;
+            prOwnedPort_ = false;
+            prErr_ = 0;
+            return true;
+        }
+        case 0x60051480u: { // PrPicFile(hPrint:4, pPrPort:4, pIOBuf:4, pDevBuf:4, VAR prStatus:4)
+            uint32_t statusPtr = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32(); // pDevBuf
+            cpu_.pop32(); // pIOBuf
+            uint32_t pPrPort = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t hPrint  = cpu_.pop32() & 0x00FFFFFFu;
+            if (statusPtr && statusPtr + 26u <= RAM_SIZE) {
+                uint16_t pages = static_cast<uint16_t>(std::max(1, prPagesClosed_));
+                mem_.write16(statusPtr + 0, pages); // iTotPages
+                mem_.write16(statusPtr + 2, pages); // iCurPage
+                mem_.write16(statusPtr + 4, 1);     // iTotCopies
+                mem_.write16(statusPtr + 6, 1);     // iCurCopy
+                mem_.write16(statusPtr + 8, 1);     // iTotBands
+                mem_.write16(statusPtr + 10, 1);    // iCurBand
+                mem_.write8(statusPtr + 12, 0);     // fPgDirty
+                mem_.write8(statusPtr + 13, 0);     // fImaging
+                mem_.write32(statusPtr + 14, hPrint);
+                mem_.write32(statusPtr + 18, pPrPort);
+                mem_.write16(statusPtr + 22, 0);    // iError
+                mem_.write16(statusPtr + 24, 0);    // lReserved
+            }
+            prErr_ = 0;
+            return true;
+        }
+        case 0x70070480u: { // PrGeneral(pData:4)
+            uint32_t pData = cpu_.pop32() & 0x00FFFFFFu;
+            if (pData && pData + 8u <= RAM_SIZE) {
+                int16_t opCode = static_cast<int16_t>(mem_.read16(pData + 0));
+                mem_.write16(pData + 2, 0); // iError = noErr
+                if (opCode == 4 /*getRslDataOp*/ && pData + 28u <= RAM_SIZE) {
+                    mem_.write16(pData + 8, 0);   // iRslRecCnt = 0 / discrete
+                    mem_.write16(pData + 10, 72); // rgRslRec[0].iXRsl = 72
+                    mem_.write16(pData + 12, 72); // rgRslRec[0].iYRsl = 72
+                }
+            }
+            prErr_ = 0;
+            return true;
+        }
+        default: {
+            cpu_.a[7] = spBase + paramBytes;
+            prErr_ = 0;
+            return true;
+        }
     }
-    return true;
+}
+
+void Toolbox::initBuiltinComponents() {
+    components_.clear();
+    componentInstances_.clear();
+    nextComponentId_ = 0x00010001u;
+    nextComponentInstId_ = 0x00020001u;
+    componentListModSeed_ = 1;
+
+    components_.reserve(8);
+    auto addBuiltin = [&](uint32_t type, uint32_t subType, uint32_t mfr,
+                          int32_t ver, const char* name, const char* info) {
+        MacComponentRecord rec;
+        rec.id = nextComponentId_++;
+        rec.type = type;
+        rec.subType = subType;
+        rec.manufacturer = mfr;
+        rec.version = ver;
+        rec.name = name;
+        rec.info = info;
+        rec.builtin = true;
+        components_.push_back(std::move(rec));
+    };
+    addBuiltin(fourCC("sift"), fourCC("mixr"), fourCC("appl"), 0x00030000,
+               "ClassicMac Sound Mixer", "Mac OS 7.5.5 Sound Manager Mixer Component");
+    addBuiltin(fourCC("sdec"), fourCC("MAC3"), fourCC("appl"), 0x00030000,
+               "MACE 3:1 Decompressor", "Mac OS 7.5.5 MACE Sound Decompressor");
+    addBuiltin(fourCC("cpkr"), fourCC("std "), fourCC("appl"), 0x00020000,
+               "ClassicMac Color Picker", "Mac OS 7.5.5 Standard Color Picker");
+    addBuiltin(fourCC("imdc"), fourCC("raw "), fourCC("appl"), 0x00020000,
+               "QuickDraw Raw Codec", "ClassicMac QuickDraw Image Decompressor");
+}
+
+bool Toolbox::handleComponentDispatch() {
+    // Classic Mac OS 7.5.5 Component Manager (_ComponentDispatch / 0xA82A):
+    // D0.W = selector (positive 1..0x21 for Component Manager calls; negative -3/-4 for component calls!)
+    int16_t sel = static_cast<int16_t>(cpu_.d[0] & 0xFFFFu);
+    constexpr int16_t kInvalidComponentID = -3000;
+    constexpr int16_t kBadComponentInstance = static_cast<int16_t>(0x80008001u & 0xFFFFu); // -32767
+    constexpr int16_t kBadComponentSelector = static_cast<int16_t>(0x80008002u & 0xFFFFu); // -32766
+
+    auto matchesDesc = [&](const MacComponentRecord& c, uint32_t descPtr) -> bool {
+        if (!descPtr || descPtr + 20u > RAM_SIZE) return true;
+        uint32_t wantType = mem_.read32(descPtr + 0);
+        uint32_t wantSub  = mem_.read32(descPtr + 4);
+        uint32_t wantMfr  = mem_.read32(descPtr + 8);
+        uint32_t wantFlg  = mem_.read32(descPtr + 12);
+        uint32_t wantMask = mem_.read32(descPtr + 16);
+        if (wantType != 0 && c.type != wantType) return false;
+        if (wantSub  != 0 && c.subType != wantSub) return false;
+        if (wantMfr  != 0 && c.manufacturer != wantMfr) return false;
+        if (wantMask != 0 && (c.flags & wantMask) != (wantFlg & wantMask)) return false;
+        return true;
+    };
+    auto findComponent = [&](uint32_t id) -> MacComponentRecord* {
+        for (auto& c : components_) {
+            if (c.id == id) return &c;
+        }
+        return nullptr;
+    };
+    auto findInstance = [&](uint32_t id) -> MacComponentInstance* {
+        for (auto& inst : componentInstances_) {
+            if (inst.id == id) return &inst;
+        }
+        return nullptr;
+    };
+
+    switch (sel) {
+        case 0x0001: { // RegisterComponent(cd*, entryPoint, global, nameH, infoH, iconH) -> Component
+            cpu_.pop32(); // iconH
+            uint32_t infoH  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t nameH  = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop16(); // global
+            uint32_t entry  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t cdPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            MacComponentRecord rec;
+            rec.id = nextComponentId_++;
+            rec.entryPoint = entry;
+            if (cdPtr && cdPtr + 20u <= RAM_SIZE) {
+                rec.type         = mem_.read32(cdPtr + 0);
+                rec.subType      = mem_.read32(cdPtr + 4);
+                rec.manufacturer = mem_.read32(cdPtr + 8);
+                rec.flags        = mem_.read32(cdPtr + 12);
+                rec.flagsMask    = mem_.read32(cdPtr + 16);
+            }
+            if (nameH) {
+                uint32_t p = mem_.derefHandle(nameH);
+                if (p) rec.name = mem_.readPString(p);
+            }
+            if (infoH) {
+                uint32_t p = mem_.derefHandle(infoH);
+                if (p) rec.info = mem_.readPString(p);
+            }
+            uint32_t id = rec.id;
+            components_.push_back(std::move(rec));
+            componentListModSeed_++;
+            mem_.write32(cpu_.a[7], id);
+            return true;
+        }
+        case 0x0002: { // UnregisterComponent(aComponent) -> OSErr
+            uint32_t cid = cpu_.pop32();
+            int16_t err = kInvalidComponentID;
+            for (auto it = components_.begin(); it != components_.end(); ++it) {
+                if (it->id == cid) {
+                    components_.erase(it);
+                    componentListModSeed_++;
+                    err = 0;
+                    break;
+                }
+            }
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
+            return true;
+        }
+        case 0x0003: { // CountComponents(looking: ComponentDescription*) -> long
+            uint32_t cdPtr = cpu_.pop32() & 0x00FFFFFFu;
+            int32_t cnt = 0;
+            for (const auto& c : components_) {
+                if (matchesDesc(c, cdPtr)) cnt++;
+            }
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(cnt));
+            return true;
+        }
+        case 0x0004: { // FindNextComponent(aComponent, looking: ComponentDescription*) -> Component
+            uint32_t cdPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t prevId = cpu_.pop32();
+            size_t startIdx = 0;
+            if (prevId != 0) {
+                startIdx = components_.size();
+                for (size_t i = 0; i < components_.size(); ++i) {
+                    if (components_[i].id == prevId) { startIdx = i + 1; break; }
+                }
+            }
+            uint32_t foundId = 0;
+            for (size_t i = startIdx; i < components_.size(); ++i) {
+                if (matchesDesc(components_[i], cdPtr)) {
+                    foundId = components_[i].id;
+                    break;
+                }
+            }
+            mem_.write32(cpu_.a[7], foundId);
+            return true;
+        }
+        case 0x0005: { // GetComponentInfo(aComponent, cd*, nameH, infoH, iconH) -> OSErr
+            cpu_.pop32(); // iconH
+            uint32_t infoH = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t nameH = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t cdPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t cid   = cpu_.pop32();
+            // Accept either Component ID or ComponentInstance ID (Inside Macintosh!)
+            if (auto* inst = findInstance(cid)) cid = inst->componentId;
+            int16_t err = kInvalidComponentID;
+            if (auto* c = findComponent(cid)) {
+                if (cdPtr && cdPtr + 20u <= RAM_SIZE) {
+                    mem_.write32(cdPtr + 0, c->type);
+                    mem_.write32(cdPtr + 4, c->subType);
+                    mem_.write32(cdPtr + 8, c->manufacturer);
+                    mem_.write32(cdPtr + 12, c->flags);
+                    mem_.write32(cdPtr + 16, c->flagsMask);
+                }
+                auto writeStrHandle = [&](uint32_t h, const std::string& s) {
+                    if (!h) return;
+                    size_t n = std::min<size_t>(s.size(), 255u);
+                    if (mem_.setHandleSize(h, static_cast<uint32_t>(n + 1u))) {
+                        uint32_t p = mem_.derefHandle(h);
+                        if (p) mem_.writePString(p, s, 255);
+                    }
+                };
+                writeStrHandle(nameH, c->name);
+                writeStrHandle(infoH, c->info);
+                err = 0;
+            }
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
+            return true;
+        }
+        case 0x0006: { // GetComponentListModSeed() -> long
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(componentListModSeed_));
+            return true;
+        }
+        case 0x0007: { // OpenComponent(aComponent) -> ComponentInstance
+            uint32_t cid = cpu_.pop32();
+            uint32_t instId = 0;
+            if (findComponent(cid)) {
+                MacComponentInstance inst;
+                inst.id = nextComponentInstId_++;
+                inst.componentId = cid;
+                inst.a5 = cpu_.a[5];
+                instId = inst.id;
+                componentInstances_.push_back(inst);
+            }
+            mem_.write32(cpu_.a[7], instId);
+            return true;
+        }
+        case 0x0008: { // CloseComponent(aComponentInstance) -> OSErr
+            uint32_t instId = cpu_.pop32();
+            int16_t err = kBadComponentInstance;
+            for (auto it = componentInstances_.begin(); it != componentInstances_.end(); ++it) {
+                if (it->id == instId) {
+                    componentInstances_.erase(it);
+                    err = 0;
+                    break;
+                }
+            }
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
+            return true;
+        }
+        case 0x000A: { // GetComponentInstanceError(ci) -> OSErr
+            uint32_t instId = cpu_.pop32();
+            int16_t err = kBadComponentInstance;
+            if (auto* inst = findInstance(instId)) {
+                err = inst->lastError;
+                inst->lastError = 0;
+            }
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
+            return true;
+        }
+        case 0x000B: { // SetComponentInstanceError(ci, theError)
+            int16_t err = static_cast<int16_t>(cpu_.pop16());
+            uint32_t instId = cpu_.pop32();
+            if (auto* inst = findInstance(instId)) inst->lastError = err;
+            return true;
+        }
+        case 0x000C: { // GetComponentInstanceStorage(ci) -> Handle
+            uint32_t instId = cpu_.pop32();
+            auto* inst = findInstance(instId);
+            mem_.write32(cpu_.a[7], inst ? inst->storageHandle : 0u);
+            return true;
+        }
+        case 0x000D: { // SetComponentInstanceStorage(ci, theStorage)
+            uint32_t h = cpu_.pop32();
+            uint32_t instId = cpu_.pop32();
+            if (auto* inst = findInstance(instId)) inst->storageHandle = h;
+            return true;
+        }
+        case 0x000E: { // GetComponentInstanceA5(ci) -> long
+            uint32_t instId = cpu_.pop32();
+            auto* inst = findInstance(instId);
+            mem_.write32(cpu_.a[7], inst ? inst->a5 : 0u);
+            return true;
+        }
+        case 0x000F: { // SetComponentInstanceA5(ci, theA5)
+            uint32_t a5v = cpu_.pop32();
+            uint32_t instId = cpu_.pop32();
+            if (auto* inst = findInstance(instId)) inst->a5 = a5v;
+            return true;
+        }
+        case 0x0010: { // GetComponentRefcon(aComponent) -> long
+            uint32_t cid = cpu_.pop32();
+            auto* c = findComponent(cid);
+            mem_.write32(cpu_.a[7], c ? static_cast<uint32_t>(c->refCon) : 0u);
+            return true;
+        }
+        case 0x0011: { // SetComponentRefcon(aComponent, theRefcon)
+            int32_t rc = static_cast<int32_t>(cpu_.pop32());
+            uint32_t cid = cpu_.pop32();
+            if (auto* c = findComponent(cid)) c->refCon = rc;
+            return true;
+        }
+        case 0x0013: { // CountComponentInstances(aComponent) -> long
+            uint32_t cid = cpu_.pop32();
+            int32_t cnt = 0;
+            for (const auto& inst : componentInstances_) {
+                if (inst.componentId == cid) cnt++;
+            }
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(cnt));
+            return true;
+        }
+        case 0x0021: { // OpenDefaultComponent(componentType, componentSubType) -> ComponentInstance
+            uint32_t subType = cpu_.pop32();
+            uint32_t type    = cpu_.pop32();
+            uint32_t instId = 0;
+            for (const auto& c : components_) {
+                if ((type == 0 || c.type == type) && (subType == 0 || c.subType == subType)) {
+                    MacComponentInstance inst;
+                    inst.id = nextComponentInstId_++;
+                    inst.componentId = c.id;
+                    inst.a5 = cpu_.a[5];
+                    instId = inst.id;
+                    componentInstances_.push_back(inst);
+                    break;
+                }
+            }
+            mem_.write32(cpu_.a[7], instId);
+            return true;
+        }
+        case -3: { // ComponentFunctionImplemented(ci, ftnNumber) -> long (kComponentCanDoSelect = 0xFFFD)
+            int16_t ftn = static_cast<int16_t>(cpu_.pop16());
+            uint32_t instId = cpu_.pop32();
+            int32_t ok = 0;
+            if (auto* inst = findInstance(instId)) {
+                if (findComponent(inst->componentId)) {
+                    // Built-in standard selectors: Open(-1), Close(-2), CanDo(-3), Version(-4)
+                    ok = (ftn >= -4 && ftn <= -1) ? 1 : 0;
+                }
+            }
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(ok));
+            return true;
+        }
+        case -4: { // GetComponentVersion(ci) -> long (kComponentVersionSelect = 0xFFFC)
+            uint32_t instId = cpu_.pop32();
+            int32_t ver = 0;
+            if (auto* inst = findInstance(instId)) {
+                if (auto* c = findComponent(inst->componentId)) ver = c->version;
+            }
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(ver));
+            return true;
+        }
+        default: {
+            // Unhandled component-specific call: pop (paramSize + 4 bytes ci) from D0 high word
+            uint32_t pBytes = ((cpu_.d[0] >> 16) & 0xFFFFu);
+            if (sel < 0) cpu_.a[7] += pBytes + 4u;
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(static_cast<int32_t>(kBadComponentSelector)));
+            return true;
+        }
+    }
 }
 
 bool Toolbox::handleAppleEvents() {

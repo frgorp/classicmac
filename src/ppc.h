@@ -7,6 +7,7 @@
 #include <functional>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 namespace mac {
 
@@ -56,9 +57,16 @@ public:
     // Execute one instruction, or if at a call instruction (bl/bctrl/bcl/blrl),
     // run until control returns to pc + 4 (returns instructions executed)
     uint32_t stepOver(uint32_t maxCycles = 2000000u);
+    // Run until control returns to caller (pc == (lr & ~3u))
+    uint32_t stepOut(uint32_t maxCycles = 2000000u);
     static bool isCallInstruction(uint32_t insn);
 
-    // Zero-overhead PC breakpoint API (0 cycles overhead in run() when empty!)
+    // Zero-overhead PC breakpoint & 32-bit Data Watchpoint API (0 cycles overhead in run() when empty!)
+    struct Watchpoint {
+        uint32_t addr    = 0;
+        uint32_t lastVal = 0;
+    };
+
     void addBreakpoint(uint32_t addr)    { breakpoints_.insert(addr & ~3u); }
     void removeBreakpoint(uint32_t addr) { breakpoints_.erase(addr & ~3u); }
     void toggleBreakpoint(uint32_t addr) {
@@ -69,6 +77,27 @@ public:
     void clearBreakpoints() { breakpoints_.clear(); tempBreakpoint_ = 0u; hitBreakpoint = false; }
     const std::unordered_set<uint32_t>& breakpoints() const { return breakpoints_; }
 
+    void addWatchpoint(uint32_t addr) {
+        uint32_t a = addr & 0x00FFFFFCu;
+        for (auto& w : watchpoints_) {
+            if (w.addr == a) { w.lastVal = mem_.read32(a); return; }
+        }
+        watchpoints_.push_back({a, mem_.read32(a)});
+    }
+    void removeWatchpoint(uint32_t addr) {
+        uint32_t a = addr & 0x00FFFFFCu;
+        for (auto it = watchpoints_.begin(); it != watchpoints_.end(); ++it) {
+            if (it->addr == a) { watchpoints_.erase(it); return; }
+        }
+    }
+    bool hasWatchpoint(uint32_t addr) const {
+        uint32_t a = addr & 0x00FFFFFCu;
+        for (const auto& w : watchpoints_) if (w.addr == a) return true;
+        return false;
+    }
+    void clearWatchpoints() { watchpoints_.clear(); hitWatchpoint = false; }
+    const std::vector<Watchpoint>& watchpoints() const { return watchpoints_; }
+
     // Execute up to maxCycles instructions in high-speed threaded dispatch loop.
     // Stops early on halt, yieldRequested, or error. Returns instructions executed.
     uint32_t run(uint32_t maxCycles);
@@ -78,11 +107,12 @@ public:
 
     // Re-entrantly invoke a Classic Mac CFM Transition Vector {codeAddr, tocPtr}
     // passing up to 8 integer arguments in r3..r10. Restores caller PC/LR/R2/R1.
-    // Returns r3.
+    // Returns r3 (and optionally writes r4 into *outR4 for 64-bit returns).
     uint32_t callTVector(uint32_t tvecAddr,
                          const uint32_t* args = nullptr,
                          uint32_t argCount = 0,
-                         uint32_t maxCycles = 5000000u);
+                         uint32_t maxCycles = 5000000u,
+                         uint32_t* outR4 = nullptr);
 
     // -------------------------------------------------------------------------
     // User-mode Architectural State (PowerPC 601/603/604/G3)
@@ -109,8 +139,12 @@ public:
     bool     halted            = false;
     bool     yieldRequested    = false;
     bool     traceEnabled      = false; // Optional per-insn ring buffer inside fast run()
-    bool     hitBreakpoint     = false;
-    uint32_t lastBreakpointPc  = 0;
+    bool     hitBreakpoint        = false;
+    uint32_t lastBreakpointPc     = 0;
+    bool     hitWatchpoint        = false;
+    uint32_t lastWatchpointAddr   = 0;
+    uint32_t lastWatchpointOldVal = 0;
+    uint32_t lastWatchpointNewVal = 0;
     std::string lastError;
 
     // Ring buffer execution trace (always updated in step(), and in run() when traceEnabled)
@@ -184,6 +218,7 @@ private:
     uint32_t runLoop(uint32_t maxCycles, uint32_t stopPc);
 
     std::unordered_set<uint32_t> breakpoints_;
+    std::vector<Watchpoint> watchpoints_;
     uint32_t tempBreakpoint_ = 0;
 };
 

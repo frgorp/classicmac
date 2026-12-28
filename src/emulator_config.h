@@ -38,6 +38,12 @@ struct EmulatorConfig {
     std::string hostVolumeDir;              // Host directory bound as a persistent Classic Mac volume
     std::string hostVolumeName = "Shared HD";
 
+    // [network] (Chooser & AppleTalk identity)
+    std::string userName = "Macintosh User";
+    bool appleTalkActive = true;
+    std::string chooserDriver = "LaserWriter 8";
+    std::string chooserDevice = "LaserWriter Pro 630";
+
     // Load settings from an INI file. Returns true if the file existed and was parsed.
     bool loadFromFile(const std::string& path);
 

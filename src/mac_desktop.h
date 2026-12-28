@@ -35,7 +35,9 @@ enum class DeskWinKind {
     EmptyTrashConfirm, // Authentic Empty Trash confirmation dialog
     KeyCaps,           // Classic Mac OS 7.5.5 Key Caps Desk Accessory
     AlarmClock,        // Classic Mac OS 7.5.5 Alarm Clock Desk Accessory
-    Scrapbook          // Classic Mac OS 7.5.5 Scrapbook Desk Accessory
+    Scrapbook,         // Classic Mac OS 7.5.5 Scrapbook Desk Accessory
+    Chooser,           // Classic Mac OS 7.5.5 Chooser Desk Accessory
+    StickyCloseConfirm // Mac OS 7.5.5 Stickies close-note confirmation dialog
 };
 
 struct FinderListRow {
@@ -117,7 +119,9 @@ struct DeskWindow {
     bool zoomed = false;
     int volumeIndex = -1; // For FinderVolume
     int selectedItem = -1;
+    std::unordered_set<int> selectedItems; // Multi-select set (Marquee & Shift+Click)
     bool selectedAll = false; // Cmd+A multi-select in Finder windows
+    int stickyNoteId = 0; // Backing StickyNote id for DeskWinKind::Stickies
     int scrollY = 0;      // Vertical scroll offset (px) for Finder, SimpleText, Stickies
     int scrollX = 0;      // Horizontal scroll offset (px) for resizable Finder/document windows
 };
@@ -320,6 +324,32 @@ public:
     std::vector<std::string> recentApplicationNames() const;
     std::vector<std::string> recentDocumentNames() const;
 
+    // Finder multi-select (Marquee & Shift+Click) inspection
+    bool isFinderItemSelected(const DeskWindow& w, int itemIdx) const;
+    std::vector<int> selectedFinderItems(const DeskWindow& w) const;
+    int selectedFinderItemCount(const DeskWindow& w) const;
+    bool isMarqueeSelecting() const { return marqueeWinId_ >= 0 && marqueeActive_; }
+    MacRect marqueeRect() const;
+
+    // Chooser Desk Accessory inspection & persistence helpers
+    int chooserDriverIndex() const { return chooserDriverIdx_; }
+    std::string chooserDriverName() const;
+    std::string chooserSelectedDevice() const;
+    bool appleTalkActive() const { return appleTalkActive_; }
+    void setAppleTalkActive(bool active) { appleTalkActive_ = active; }
+    const std::string& chooserUserName() const { return chooserUserName_; }
+    void setChooserUserName(const std::string& name) { chooserUserName_ = name; chooserUserCursor_ = chooserUserName_.size(); }
+
+    // Stickies 6-color & multi-note management
+    int stickyNoteCount() const { return static_cast<int>(stickyNotes_.size()); }
+    int activeStickyColor() const;
+    static const char* stickyColorName(int colorIdx);
+    DeskWindow* createNewStickyNote(const std::string& initialText = "", int colorIdx = -1);
+
+    // Embedded MacWeb Find-in-Page state inspection
+    bool isWebFindOpen() const { return webFindOpen_; }
+    const std::string& webFindQuery() const { return webFindInput_; }
+
     // Monitors & Sound Alert Volume (0..7) & Classic Alert Sounds
     void setAlertVolume(int level);
     int alertVolume() const { return alertVolume_; }
@@ -383,6 +413,12 @@ private:
     int dragFinderStartX_ = 0;
     int dragFinderStartY_ = 0;
     bool dragFinderActive_ = false;
+    int marqueeWinId_ = -1;
+    int marqueeStartX_ = 0;
+    int marqueeStartY_ = 0;
+    int marqueeCurX_ = 0;
+    int marqueeCurY_ = 0;
+    bool marqueeActive_ = false;
     int dragScrollWinId_ = -1;
     int dragScrollGrabY_ = 0;
     int holdScrollWinId_ = -1;
@@ -521,12 +557,26 @@ private:
     bool noteSelecting_ = false;
     int notePage_ = 0;
 
-    // Mac OS 7.5.5 Stickies
-    std::string stickyText_;
-    size_t stickyCursor_ = 0;
-    size_t stickySelAnchor_ = 0;
+    // Mac OS 7.5.5 Stickies (6 classic pastel colors + multi-note management)
+    struct StickyNote {
+        int id = 1;
+        std::string text;
+        size_t cursor = 0;
+        size_t selAnchor = 0;
+        int color = 0; // 0=Yellow, 1=Blue, 2=Green, 3=Pink, 4=Purple, 5=Gray
+    };
+    std::vector<StickyNote> stickyNotes_;
+    int nextStickyNoteId_ = 1;
     bool stickySelecting_ = false;
-    int stickyColor_ = 0; // 0=Yellow, 1=Blue, 2=Green, 3=Pink
+    int pendingCloseStickyWinId_ = -1;
+
+    // Mac OS 7.5.5 Chooser Desk Accessory
+    int chooserDriverIdx_ = 0; // 0=LaserWriter 8, 1=StyleWriter II, 2=ImageWriter, 3=AppleShare, 4=MacWeb Proxy
+    std::array<int, 5> chooserDeviceIdx_{0, 0, 0, 0, 0};
+    bool appleTalkActive_ = true;
+    std::string chooserUserName_ = "Macintosh User";
+    size_t chooserUserCursor_ = 14;
+    bool chooserUserFocused_ = false;
 
     // Mac OS 7.5.5 Key Caps Desk Accessory
     std::string keyCapsText_;
@@ -551,10 +601,13 @@ private:
     // Mac OS 7.5.5 Control Strip (bottom-left collapsible bar)
     bool controlStripExpanded_ = true;
 
-    // Embedded MacWeb 7.5 URL bar & text selection state (backed by tb_.webEngine())
+    // Embedded MacWeb 7.5 URL bar, Find-in-Page bar & text selection state (backed by tb_.webEngine())
     std::string webUrlInput_ = "about:home";
     size_t webUrlCursor_ = 10;
     bool webUrlFocused_ = false;
+    bool webFindOpen_ = false;
+    std::string webFindInput_;
+    size_t webFindCursor_ = 0;
     bool webSelecting_ = false;
     MacRect webLastVp_{};
 
@@ -616,6 +669,8 @@ private:
     void renderKeyCaps(const DeskWindow& w, bool active);
     void renderAlarmClock(const DeskWindow& w);
     void renderScrapbook(const DeskWindow& w);
+    void renderChooser(const DeskWindow& w, bool active);
+    void renderStickyCloseConfirm(const DeskWindow& w);
     void renderOpenSubmenu();
     void renderWindowDragOutline();
     void renderDragPreview();
@@ -642,7 +697,7 @@ private:
     void seedScrapbookDefaults();
 
     // App interactions
-    void handleFinderClick(DeskWindow& w, int lx, int ly, bool dbl);
+    void handleFinderClick(DeskWindow& w, int lx, int ly, bool shift, bool dbl);
     void handleMacPaintDown(const DeskWindow& w, int lx, int ly);
     void handleMacPaintDrag(const DeskWindow& w, int lx, int ly);
     void handleMacPaintUp(const DeskWindow& w, int lx, int ly);
@@ -661,8 +716,16 @@ private:
     void handleKeyCapsClick(const DeskWindow& w, int lx, int ly);
     void handleAlarmClockClick(const DeskWindow& w, int lx, int ly);
     void handleScrapbookClick(const DeskWindow& w, int lx, int ly);
+    void handleChooserClick(const DeskWindow& w, int lx, int ly);
+    void handleStickyCloseConfirmClick(const DeskWindow& w, int lx, int ly);
     void handleTeachTextClick(const DeskWindow& w, int lx, int ly, bool shift, bool dbl);
     void updateControlPanelAlertVolumeAt(int lx);
+    void requestCloseWindow(int id);
+    StickyNote* stickyNoteForWindow(const DeskWindow& w);
+    const StickyNote* stickyNoteForWindow(const DeskWindow& w) const;
+    void updateMarqueeSelection(DeskWindow& w);
+    bool moveSelectedFinderItemsToTrash(DeskWindow& w);
+    static std::vector<std::string> chooserDevicesForDriver(int driverIdx);
 
     // Mac OS 7.5.5 Finder metadata, labels, sorting, trash & folders
     std::string metaKeyForHDItem(int idx) const;

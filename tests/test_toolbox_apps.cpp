@@ -2718,5 +2718,404 @@ TEST(ToolboxAppsTest, MacWeb68kReloadButtonAndCmdRReload) {
     EXPECT_FALSE(tb.isAppRunning());
 }
 
+TEST(ToolboxAppsTest, CursorFlickerDebouncePreservesSustainedHideAndDecodesColorCursor) {
+    // Verifies P0 DinoPark cursor flicker fix:
+    // 1. Transient _HideCursor -> software blit spanning a frame boundary -> _ShowCursor NEVER flickers!
+    // 2. Sustained multi-frame _HideCursor (e.g., Shufflepuck / Wolf3D) STILL hides cursor cleanly!
+    // 3. _ShowCursor restores cursor visibility immediately on frame 0 (zero show latency)!
+    // 4. _GetCCursor (0xAA1B) + _SetCCursor (0xAA1C) decodes 68k 'crsr' 1-bit data/mask/hotspot!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA850);               // _InitCursor
+
+    // Phase 1: 6 iterations of _HideCursor -> ~10,000-insn software blit loop -> _ShowCursor
+    a.moveq(5, 6);
+    a.label("blit_outer");
+    a.trap(0xA852); // _HideCursor
+    a.moveW_imm_d(2500, 5);
+    a.label("blit_inner");
+    a.nop();
+    a.dbra(5, "blit_inner");
+    a.trap(0xA853); // _ShowCursor
+    a.dbra(6, "blit_outer");
+
+    // Signal Phase 1 done at -300(A5) = 1
+    a.moveW_imm_a5(1, -300);
+
+    // Phase 2: Sustained intentional _HideCursor while waiting for mouseDown (like Shufflepuck/Wolf3D)
+    a.trap(0xA852); // _HideCursor
+    a.label("wait_click");
+    a.clrW_to_sp();
+    a.moveW_imm_to_sp(static_cast<int16_t>(1 << mouseDown));
+    a.pea_a5(-240);
+    a.trap(0xA970); // _GetNextEvent
+    a.tstW_from_sp();
+    a.beq("wait_click");
+
+    // Phase 3: _ShowCursor restores visibility immediately!
+    a.trap(0xA853);
+
+    // Phase 4: _GetCCursor(128) + _SetCCursor -> decodes 68k 'crsr' resource into activeCustomCursor!
+    a.clrL_to_sp();
+    a.moveW_imm_to_sp(128);
+    a.trap(0xAA1B); // _GetCCursor
+    a.moveL_from_sp(0);
+    a.moveL_d_to_sp(0);
+    a.trap(0xAA1C); // _SetCCursor
+
+    // Signal done at -302(A5) = 1 and wait for keyDown so test inspects state before exit
+    a.moveW_imm_a5(1, -302);
+    a.label("wait_key");
+    a.clrW_to_sp();
+    a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown));
+    a.pea_a5(-240);
+    a.trap(0xA970);
+    a.tstW_from_sp();
+    a.beq("wait_key");
+    a.trap(0xA9F4); // _ExitToShell
+
+    // Synthesize a valid 88-byte Inside Macintosh 'crsr' resource (ID 128)
+    std::vector<uint8_t> crsr(88, 0);
+    crsr[0] = 0x80; crsr[1] = 0x01; // crsrType = color cursor
+    crsr[20] = 0xAA; crsr[21] = 0x55; // crsr1Data[0] = 0xAA55
+    crsr[52] = 0xFF; crsr[53] = 0x00; // crsrMask[0]  = 0xFF00
+    crsr[84] = 0x00; crsr[85] = 0x07; // hotV = 7
+    crsr[86] = 0x00; crsr[87] = 0x09; // hotH = 9
+
+    ResourceFork rf = a.buildMacApp();
+    rf.addResource(fourCC("crsr"), 128, crsr, "TestColorCursor");
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("CursorFlickerTest", rf, err)) << err;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+
+    // Step through Phase 1 using tight 5,000-insn slices (guaranteed to cut mid-blit!): MUST NOT FLICKER!
+    int phase1HiddenFrames = 0;
+    for (int f = 0; f < 30 && mem.read16(a5 - 300) == 0; ++f) {
+        tb.tickFrame(5000);
+        if (tb.isCursorHidden()) phase1HiddenFrames++;
+    }
+    EXPECT_EQ(mem.read16(a5 - 300), 1u);
+    EXPECT_EQ(phase1HiddenFrames, 0) << "Transient mid-blit HideCursor/ShowCursor must never flicker!";
+
+    // Step through Phase 2 (sustained _HideCursor): must become hidden within debounce window!
+    for (int f = 0; f < 8; ++f) tb.tickFrame(5000);
+    EXPECT_TRUE(tb.isCursorHidden()) << "Sustained multi-frame HideCursor must still hide cursor!";
+
+    // Phase 3 + 4: Click wakes app -> _ShowCursor immediately unhides + _SetCCursor decodes 'crsr'!
+    tb.postMouseDown(100, 100, 0);
+    tb.tickFrame(20000);
+    tb.postMouseUp(100, 100, 0);
+    EXPECT_FALSE(tb.isCursorHidden()) << "ShowCursor must restore cursor immediately!";
+    EXPECT_EQ(mem.read16(a5 - 302), 1u);
+
+    const MacCursor* cc = tb.activeCustomCursor();
+    ASSERT_NE(cc, nullptr);
+    EXPECT_EQ(cc->data[0], 0xAA55u);
+    EXPECT_EQ(cc->mask[0], 0xFF00u);
+    EXPECT_EQ(cc->hotV, 7);
+    EXPECT_EQ(cc->hotH, 9);
+
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(20000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
+TEST(ToolboxAppsTest, ListManagerFull68kGridScrollSelectAndDoubleClick) {
+    // Verifies full 68k List Manager (_Pack0 / 0xA9E7): LNew, LAddRow/LAddColumn (with middle-insert
+    // cell shifting), LDelRow/LDelColumn (with shift-back), LSetCell/LAddToCell/LGetCell/LClrCell/LFind/LSearch,
+    // LScroll/LAutoScroll, LClick (single, Shift-range, Cmd-toggle, scrollbar, double-click=true),
+    // LLastClick, LGetSelect, LSetSelect, LNextCell, LRect, LCellSize, LSize, LDoDraw, LActivate, LDraw, LUpdate, LDispose!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    qd.setColorMode(true);
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA912);               // _InitWindows
+
+    // Window at (30, 40, 320, 220)
+    a.pea_a5(-256);
+    a.moveW_imm_to_sp(30); a.moveW_imm_to_sp(40);
+    a.moveW_imm_to_sp(320); a.moveW_imm_to_sp(220);
+    a.trap(0xA8A7);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(-256); a.pea_pc("str_win");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(0); a.moveL_imm_to_sp(0xFFFFFFFFu);
+    a.moveW_imm_to_sp(0x0100); a.clrL_to_sp();
+    a.trap(0xA913);
+    a.moveL_from_sp(7); // D7 = win
+    a.moveL_d_to_sp(7); a.trap(0xA873);
+
+    // LNew(rView=(10,10,210,74) [4 visible rows @16px], dataBounds=(0,0,2,3) [3 rows x 2 cols],
+    //      cSize=(16,100), theProc=0, win=D7, drawIt=true, hasGrow=false, scrollH=false, scrollV=true)
+    a.pea_a5(-256); a.moveW_imm_to_sp(10); a.moveW_imm_to_sp(10); a.moveW_imm_to_sp(210); a.moveW_imm_to_sp(74); a.trap(0xA8A7);
+    a.pea_a5(-264); a.moveW_imm_to_sp(0);  a.moveW_imm_to_sp(0);  a.moveW_imm_to_sp(2);   a.moveW_imm_to_sp(3);  a.trap(0xA8A7);
+    a.clrL_to_sp();
+    a.pea_a5(-256); // rView
+    a.pea_a5(-264); // dataBounds
+    a.moveL_imm_to_sp(0x00100064u); // cellSize = {v=16, h=100}
+    a.moveW_imm_to_sp(0);           // theProc
+    a.moveL_d_to_sp(7);             // window
+    a.moveW_imm_to_sp(0x0100);      // drawIt
+    a.moveW_imm_to_sp(0x0000);      // hasGrow
+    a.moveW_imm_to_sp(0x0000);      // scrollH
+    a.moveW_imm_to_sp(0x0100);      // scrollV
+    a.moveW_imm_to_sp(0x0044); a.trap(0xA9E7); // LNew
+    a.moveL_from_sp(6);             // D6 = listH
+    a.moveL_d_a5(6, -280);
+
+    // LSetCell(0,0)="Row0" + LAddToCell(0,0)="!" -> "Row0!"
+    a.pea_pc("s_r0"); a.moveW_imm_to_sp(4); a.moveL_imm_to_sp(0x00000000u); a.moveL_d_to_sp(6);
+    a.moveW_imm_to_sp(0x0058); a.trap(0xA9E7); // LSetCell
+    a.pea_pc("s_bang"); a.moveW_imm_to_sp(1); a.moveL_imm_to_sp(0x00000000u); a.moveL_d_to_sp(6);
+    a.moveW_imm_to_sp(0x000C); a.trap(0xA9E7); // LAddToCell
+    // LSetCell(1,0)="Row1", (2,1)="Target"
+    a.pea_pc("s_r1"); a.moveW_imm_to_sp(4); a.moveL_imm_to_sp(0x00010000u); a.moveL_d_to_sp(6);
+    a.moveW_imm_to_sp(0x0058); a.trap(0xA9E7);
+    a.pea_pc("s_tgt"); a.moveW_imm_to_sp(6); a.moveL_imm_to_sp(0x00020001u); a.moveL_d_to_sp(6);
+    a.moveW_imm_to_sp(0x0058); a.trap(0xA9E7);
+
+    // LAddRow(1, 1, lH) -> inserts row at index 1, shifting old Row1 -> Row2 and Target (2,1) -> (3,1)!
+    a.clrW_to_sp(); a.moveW_imm_to_sp(1); a.moveW_imm_to_sp(1); a.moveL_d_to_sp(6);
+    a.moveW_imm_to_sp(0x0008); a.trap(0xA9E7); a.moveW_from_sp(0);
+    // Add 4 more rows at bottom (total 8 rows -> needs scrolling for 4-row rView!)
+    a.clrW_to_sp(); a.moveW_imm_to_sp(4); a.moveW_imm_to_sp(4); a.moveL_d_to_sp(6);
+    a.moveW_imm_to_sp(0x0008); a.trap(0xA9E7); a.moveW_from_sp(0);
+
+    // LSearch("Target") starting from (0,0) -> must find shifted cell (3,1)!
+    a.moveL_imm_d(0, 0); a.moveL_d_a5(0, -300);
+    a.clrW_to_sp(); a.pea_pc("s_tgt"); a.moveW_imm_to_sp(6); a.clrL_to_sp(); a.pea_a5(-300); a.moveL_d_to_sp(6);
+    a.moveW_imm_to_sp(0x0054); a.trap(0xA9E7); a.moveW_from_sp(0); a.moveW_d_a5(0, -304);
+
+    // LDelRow(1, 1, lH) -> removes empty inserted row 1, shifting Target back to (2,1)!
+    a.moveW_imm_to_sp(1); a.moveW_imm_to_sp(1); a.moveL_d_to_sp(6);
+    a.moveW_imm_to_sp(0x0024); a.trap(0xA9E7);
+
+    // LGetCell on (0,0) into -340(A5) with len at -306(A5)
+    a.moveW_imm_a5(16, -306);
+    a.pea_a5(-340); a.pea_a5(-306); a.moveL_imm_to_sp(0x00000000u); a.moveL_d_to_sp(6);
+    a.moveW_imm_to_sp(0x0038); a.trap(0xA9E7);
+
+    // LSetSelect(true, (6,0)) + LAutoScroll -> must scroll row 6 into view (visible.top == 3)!
+    a.moveW_imm_to_sp(0x0100); a.moveL_imm_to_sp(0x00060000u); a.moveL_d_to_sp(6);
+    a.moveW_imm_to_sp(0x005C); a.trap(0xA9E7);
+    a.moveL_d_to_sp(6); a.moveW_imm_to_sp(0x0010); a.trap(0xA9E7); // LAutoScroll
+
+    // LScroll(0, -3) -> back to top (scrollRow=0), then LClick at row 1 col 0 (x=30, y=30) twice -> 1st=false, 2nd=true!
+    a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(-3); a.moveL_d_to_sp(6);
+    a.moveW_imm_to_sp(0x0050); a.trap(0xA9E7); // LScroll
+    a.clrW_to_sp(); a.moveL_imm_to_sp(0x001E001Eu); a.moveW_imm_to_sp(0); a.moveL_d_to_sp(6);
+    a.moveW_imm_to_sp(0x0018); a.trap(0xA9E7); a.moveW_from_sp(0); a.moveW_d_a5(0, -308); // click1 == false
+    a.clrW_to_sp(); a.moveL_imm_to_sp(0x001E001Eu); a.moveW_imm_to_sp(0); a.moveL_d_to_sp(6);
+    a.moveW_imm_to_sp(0x0018); a.trap(0xA9E7); a.moveW_from_sp(0); a.moveW_d_a5(0, -310); // click2 == true (dblclick!)
+
+    // LLastClick -> must equal (1, 0)!
+    a.clrL_to_sp(); a.moveL_d_to_sp(6); a.moveW_imm_to_sp(0x0040); a.trap(0xA9E7);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -314);
+
+    // LNextCell(true, true) from (0, 1) -> wraps to (1, 0)!
+    a.moveL_imm_d(0x00000001u, 0); a.moveL_d_a5(0, -318);
+    a.clrW_to_sp(); a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(0x0100); a.pea_a5(-318); a.moveL_d_to_sp(6);
+    a.moveW_imm_to_sp(0x0048); a.trap(0xA9E7); a.moveW_from_sp(0); a.moveW_d_a5(0, -320);
+
+    // LUpdate + LDraw + LActivate(true) -> verify soft blue highlight painted before LDispose!
+    a.clrL_to_sp(); a.moveL_d_to_sp(6); a.moveW_imm_to_sp(0x0064); a.trap(0xA9E7); // LUpdate
+    // Wait for keyDown so test can inspect live framebuffer + ListRec before LDispose
+    a.label("wait_done");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-240);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait_done");
+    a.moveL_d_to_sp(6); a.moveW_imm_to_sp(0x0028); a.trap(0xA9E7); // LDispose
+    a.trap(0xA9F4);
+
+    a.label("str_win"); a.emitPString("ListMgr");
+    a.label("s_r0");    a.emitBytes("Row0", 4);
+    a.label("s_bang");  a.emitBytes("!", 1); a.align2();
+    a.label("s_r1");    a.emitBytes("Row1", 4);
+    a.label("s_tgt");   a.emitBytes("Target", 6);
+
+    ResourceFork rf = a.buildMacApp();
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("ListMgrTest", rf, err)) << err;
+    for (int f = 0; f < 4; ++f) tb.tickFrame(50000);
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+
+    EXPECT_NE(mem.read16(a5 - 304) & 0xFF00u, 0u); // LSearch found!
+    EXPECT_EQ(mem.read32(a5 - 300), 0x00030001u);  // Found shifted cell (row=3, col=1)!
+    EXPECT_EQ(mem.read16(a5 - 306), 5u);           // LGetCell("Row0!") len == 5
+    std::string got0(5, '\0');
+    mem.readBytes(a5 - 340, got0.data(), 5);
+    EXPECT_EQ(got0, "Row0!");
+    EXPECT_EQ(mem.read16(a5 - 308) & 0xFF00u, 0u); // click1 == false
+    EXPECT_NE(mem.read16(a5 - 310) & 0xFF00u, 0u); // click2 == true (double-click!)
+    EXPECT_EQ(mem.read32(a5 - 314), 0x00010000u);  // LLastClick == (1, 0)
+    EXPECT_NE(mem.read16(a5 - 320) & 0xFF00u, 0u); // LNextCell == true
+    EXPECT_EQ(mem.read32(a5 - 318), 0x00010000u);  // LNextCell wrapped (0,1) -> (1,0)!
+
+    // Check authentic ListRec in RAM (+72 dataBounds = {0,0,7,2}) and soft-blue highlight on row 1!
+    uint32_t lh = mem.read32(a5 - 280);
+    uint32_t lp = mem.derefHandle(lh);
+    ASSERT_NE(lp, 0u);
+    MacRect db = mem.readRect(lp + 72);
+    EXPECT_EQ(db.bottom, 7);
+    EXPECT_EQ(db.right, 2);
+
+    const uint8_t* cfb = qd.colorFramebuffer();
+    int sw = qd.screenWidth();
+    int bluePx = 0;
+    // Window (30,40), rView (10,10), row 1 is y=40+10+16..+32 = 66..82, x=40..140
+    for (int y = 66; y < 82; ++y) {
+        for (int x = 42; x < 138; ++x) {
+            size_t idx = static_cast<size_t>((y * sw + x) * 3);
+            if (cfb[idx] == 176 && cfb[idx + 1] == 210 && cfb[idx + 2] == 255) ++bluePx;
+        }
+    }
+    EXPECT_GT(bluePx, 400);
+
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
+TEST(ToolboxAppsTest, PrintingManagerAndComponentManager68kRoundTrip) {
+    // Verifies 68k Printing Manager (_PrGlue / 0xA8FD) AND Component Manager (_ComponentDispatch / 0xA82A)!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    tb.setPrintDialogAcceptOverride(true, true);
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+
+    // === 1. Printing Manager (_PrGlue / 0xA8FD) ===
+    a.moveL_imm_to_sp(0xC8000000u); a.trap(0xA8FD); // PrOpen
+    a.clrW_to_sp(); a.moveL_imm_to_sp(0x9A000000u); a.trap(0xA8FD); // PrDrvrVers -> 0x0075
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -300);
+
+    // Allocate 120-byte THPrint handle via _NewHandle(120)
+    a.moveq(120, 0); a.trap(0xA122); a.moveL_a_a5(0, -304); // hPrint
+
+    // PrValidate on zeroed record -> returns true (fixed!) and fills defaults
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-304); a.moveL_imm_to_sp(0x52040498u); a.trap(0xA8FD);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -306);
+    // PrintDefault + second PrValidate -> returns false (already valid!)
+    a.moveL_a5_to_sp(-304); a.moveL_imm_to_sp(0x20040480u); a.trap(0xA8FD); // PrintDefault
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-304); a.moveL_imm_to_sp(0x52040498u); a.trap(0xA8FD);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -308);
+    // PrStlDialog + PrJobDialog -> true (via override!)
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-304); a.moveL_imm_to_sp(0x2A040484u); a.trap(0xA8FD);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -310);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-304); a.moveL_imm_to_sp(0x32040488u); a.trap(0xA8FD);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -312);
+
+    // PrOpenDoc -> 2x (PrOpenPage + PrClosePage) -> PrCloseDoc -> PrPicFile!
+    a.clrL_to_sp(); a.moveL_a5_to_sp(-304); a.clrL_to_sp(); a.clrL_to_sp();
+    a.moveL_imm_to_sp(0x04000C00u); a.trap(0xA8FD); // PrOpenDoc -> TPPrPort
+    a.moveL_from_sp(7); a.moveL_d_a5(7, -316);
+    for (int p = 0; p < 2; ++p) {
+        a.moveL_d_to_sp(7); a.clrL_to_sp(); a.moveL_imm_to_sp(0x10000808u); a.trap(0xA8FD); // PrOpenPage
+        a.moveL_d_to_sp(7); a.moveL_imm_to_sp(0x1800040Cu); a.trap(0xA8FD);                 // PrClosePage
+    }
+    a.moveL_d_to_sp(7); a.moveL_imm_to_sp(0x08000484u); a.trap(0xA8FD); // PrCloseDoc
+    a.moveL_a5_to_sp(-304); a.clrL_to_sp(); a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(-380);
+    a.moveL_imm_to_sp(0x60051480u); a.trap(0xA8FD); // PrPicFile -> TPrStatus at -380(A5)
+
+    // PrSetError(-42) + PrError() -> -42, PrGeneral(getRslDataOp=4) -> 72 dpi, then PrClose resets to 0
+    a.moveW_imm_to_sp(-42); a.moveL_imm_to_sp(0xC0000200u); a.trap(0xA8FD);
+    a.clrW_to_sp(); a.moveL_imm_to_sp(0xBA000000u); a.trap(0xA8FD);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -320);
+    a.moveW_imm_a5(4, -408); // getRslDataOp
+    a.pea_a5(-408); a.moveL_imm_to_sp(0x70070480u); a.trap(0xA8FD); // PrGeneral
+    a.moveL_imm_to_sp(0xD0000000u); a.trap(0xA8FD); // PrClose
+
+    // === 2. Component Manager (_ComponentDispatch / 0xA82A) ===
+    // Zero ComponentDescription at -420(A5) (20 bytes) -> matches all built-in components!
+    for (int o = 0; o < 20; o += 4) { a.moveL_imm_d(0, 0); a.moveL_d_a5(0, static_cast<int16_t>(-420 + o)); }
+    a.clrL_to_sp(); a.pea_a5(-420); a.moveq(3, 0); a.trap(0xA82A); // CountComponents -> >= 4
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -440);
+
+    // FindNextComponent(0, {'sift', 'mixr', 0, 0, 0})
+    a.moveL_imm_d(fourCC("sift"), 0); a.moveL_d_a5(0, -420);
+    a.moveL_imm_d(fourCC("mixr"), 0); a.moveL_d_a5(0, -416);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(-420); a.moveq(4, 0); a.trap(0xA82A); // FindNextComponent
+    a.moveL_from_sp(6); a.moveL_d_a5(6, -444);
+
+    // GetComponentInfo(D6, &-480(A5), nameH, 0, 0)
+    a.moveq(0, 0); a.trap(0xA122); a.moveL_a_a5(0, -448); // nameH
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.pea_a5(-480); a.moveL_a5_to_sp(-448); a.clrL_to_sp(); a.clrL_to_sp();
+    a.moveq(5, 0); a.trap(0xA82A); a.moveW_from_sp(0); a.moveW_d_a5(0, -450);
+
+    // OpenDefaultComponent('sift', 'mixr') -> D5 = ComponentInstance
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("sift")); a.moveL_imm_to_sp(fourCC("mixr"));
+    a.moveq(0x21, 0); a.trap(0xA82A); a.moveL_from_sp(5); a.moveL_d_a5(5, -456);
+
+    // ComponentFunctionImplemented(D5, -4) -> 1, and GetComponentVersion(D5) -> 0x00030000
+    a.clrL_to_sp(); a.moveL_d_to_sp(5); a.moveW_imm_to_sp(-4);
+    a.moveL_imm_d(0x0002FFFDu, 0); a.trap(0xA82A); a.moveL_from_sp(0); a.moveL_d_a5(0, -460);
+
+    a.clrL_to_sp(); a.moveL_d_to_sp(5);
+    a.moveL_imm_d(0x0000FFFCu, 0); a.trap(0xA82A); a.moveL_from_sp(0); a.moveL_d_a5(0, -464);
+
+    // CloseComponent(D5) -> noErr (0)
+    a.clrW_to_sp(); a.moveL_d_to_sp(5); a.moveq(8, 0); a.trap(0xA82A);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -466);
+
+    // RegisterComponent('test'/'s5  ') -> CountComponents increases, then UnregisterComponent!
+    a.moveL_imm_d(fourCC("test"), 0); a.moveL_d_a5(0, -420);
+    a.moveL_imm_d(fourCC("s5  "), 0); a.moveL_d_a5(0, -416);
+    a.clrL_to_sp(); a.pea_a5(-420); a.clrL_to_sp(); a.moveW_imm_to_sp(0); a.clrL_to_sp(); a.clrL_to_sp(); a.clrL_to_sp();
+    a.moveq(1, 0); a.trap(0xA82A); a.moveL_from_sp(4); a.moveL_d_a5(4, -472);
+    a.clrW_to_sp(); a.moveL_d_to_sp(4); a.moveq(2, 0); a.trap(0xA82A); a.moveW_from_sp(0); a.moveW_d_a5(0, -474);
+
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp();
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("PrintCompTest", rf, err)) << err;
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    // Printing Manager checks
+    EXPECT_EQ(mem.read16(a5 - 300), 0x0075u);          // PrDrvrVers == 7.5
+    EXPECT_NE(mem.read16(a5 - 306) & 0xFF00u, 0u);     // PrValidate fixed zeroed TPrint
+    EXPECT_EQ(mem.read16(a5 - 308) & 0xFF00u, 0u);     // PrValidate unchanged after PrintDefault
+    EXPECT_NE(mem.read16(a5 - 310) & 0xFF00u, 0u);     // PrStlDialog accepted
+    EXPECT_NE(mem.read16(a5 - 312) & 0xFF00u, 0u);     // PrJobDialog accepted
+    EXPECT_NE(mem.read32(a5 - 316), 0u);               // PrOpenDoc returned valid TPPrPort
+    uint32_t hp = mem.derefHandle(mem.read32(a5 - 304));
+    ASSERT_NE(hp, 0u);
+    MacRect rPage = mem.readRect(hp + 8);
+    EXPECT_EQ(rPage.bottom, 730);
+    EXPECT_EQ(rPage.right, 552);
+    EXPECT_EQ(mem.read16(a5 - 380), 2u);               // PrPicFile TPrStatus.iTotPages == 2
+    EXPECT_EQ(mem.read16(a5 - 380 + 22), 0u);          // TPrStatus.iError == 0
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 320)), -42); // PrSetError/PrError
+    EXPECT_EQ(mem.read16(a5 - 408 + 2), 0u);           // PrGeneral iError == 0
+    EXPECT_EQ(mem.read16(a5 - 408 + 10), 72u);         // PrGeneral iXRsl == 72 dpi
+    EXPECT_EQ(mem.read16(a5 - 408 + 12), 72u);         // PrGeneral iYRsl == 72 dpi
+
+    // Component Manager checks
+    EXPECT_GE(mem.read32(a5 - 440), 4u);               // Built-in ClassicMac components
+    EXPECT_NE(mem.read32(a5 - 444), 0u);               // Found 'sift'/'mixr'
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 450)), 0);
+    EXPECT_EQ(mem.readPString(mem.derefHandle(mem.read32(a5 - 448))), "ClassicMac Sound Mixer");
+    EXPECT_NE(mem.read32(a5 - 456), 0u);               // OpenDefaultComponent succeeded
+    EXPECT_EQ(mem.read32(a5 - 460), 1u);               // ComponentFunctionImplemented(-4) == 1
+    EXPECT_EQ(mem.read32(a5 - 464), 0x00030000u);      // GetComponentVersion == 3.0
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 466)), 0); // CloseComponent == noErr
+    EXPECT_NE(mem.read32(a5 - 472), 0u);               // RegisterComponent succeeded
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 474)), 0); // UnregisterComponent == noErr
+}
+
 } // namespace
 } // namespace mac

@@ -3112,5 +3112,373 @@ TEST(PPCToolboxTest, MandelbrotPPCFPUShowcaseZoomPaletteResetAndQuickDrawBounceD
     }
 }
 
+// =========================================================================
+// Sprint 5 Tests: PPC Data Watchpoints, OpenCPicture Recording & Replay,
+//                 Component Manager, Printing Manager, Sound & StdC/MathLib
+// =========================================================================
+
+TEST(PPCToolboxTest, PPCCPUDataWatchpointsAndZeroOverhead) {
+    using namespace ppc_asm;
+    Memory mem;
+    PPCCPU cpu(mem);
+    const uint32_t base  = 0x050000u;
+    const uint32_t watch = 0x060200u;
+    mem.write32(watch, 0x11112222u);
+
+    // +0:  lis r4, 0x0006
+    // +4:  ori r4, r4, 0x0200       (r4 = 0x060200)
+    // +8:  lis r5, 0xCAFE
+    // +12: ori r5, r5, 0xBABE       (r5 = 0xCAFEBABE)
+    // +16: stw r5, 0(r4)            <-- mutates watched word!
+    // +20: li r3, 77                <-- CPU must pause right here BEFORE executing li r3, 77!
+    // +24: addi r5, r5, 1
+    // +28: stw r5, 0(r4)            <-- 2nd mutation tested via single-step!
+    // +32: blr
+    emitProgram(mem, base, {
+        lis(4, 0x0006),
+        ori(4, 4, 0x0200),
+        lis(5, static_cast<int16_t>(0xCAFE)),
+        ori(5, 5, 0xBABE),
+        stw(5, 0, 4),
+        li(3, 77),
+        addi(5, 5, 1),
+        stw(5, 0, 4),
+        blr()
+    });
+    cpu.pc = base;
+    cpu.lr = PPCCPU::CALLBACK_RETURN_ADDR;
+    cpu.gpr[3] = 0u;
+    cpu.addWatchpoint(watch);
+    ASSERT_TRUE(cpu.hasWatchpoint(watch));
+    ASSERT_EQ(cpu.watchpoints().size(), 1u);
+
+    cpu.run(1000u);
+    EXPECT_TRUE(cpu.hitWatchpoint);
+    EXPECT_EQ(cpu.lastWatchpointAddr, watch);
+    EXPECT_EQ(cpu.lastWatchpointOldVal, 0x11112222u);
+    EXPECT_EQ(cpu.lastWatchpointNewVal, 0xCAFEBABEu);
+    EXPECT_EQ(cpu.pc, base + 20u);
+    EXPECT_EQ(cpu.gpr[3], 0u); // Stopped BEFORE executing li r3, 77!
+
+    // Step over li r3, 77 and addi r5, r5, 1 -> no watchpoint hit yet
+    cpu.step();
+    EXPECT_FALSE(cpu.hitWatchpoint);
+    EXPECT_EQ(cpu.gpr[3], 77u);
+    cpu.step();
+    EXPECT_FALSE(cpu.hitWatchpoint);
+
+    // Step over second stw r5, 0(r4) -> watchpoint fires on step() too!
+    cpu.step();
+    EXPECT_TRUE(cpu.hitWatchpoint);
+    EXPECT_EQ(cpu.lastWatchpointOldVal, 0xCAFEBABEu);
+    EXPECT_EQ(cpu.lastWatchpointNewVal, 0xCAFEBABFu);
+
+    // Removing watchpoint lets program finish cleanly via fast zero-overhead path
+    cpu.removeWatchpoint(watch);
+    EXPECT_TRUE(cpu.watchpoints().empty());
+    cpu.runUntil(PPCCPU::CALLBACK_RETURN_ADDR, 1000u);
+    EXPECT_FALSE(cpu.hitWatchpoint);
+    EXPECT_EQ(cpu.pc, PPCCPU::CALLBACK_RETURN_ADDR);
+}
+
+TEST(PPCToolboxTest, PPCOpenCPictureRecordingAndDrawPictureReplay) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setDisplayMode(640, 480, 8);
+    qd.setColorMode(true);
+    PPCToolbox tb(mem, cpu, qd);
+    cpu.setImportHandler([&](PPCCPU&, uint32_t id) { tb.handleImportCall(id); });
+    cpu.gpr[1] = STACK_TOP - 256u;
+
+    auto stub = [&](const char* sym) -> uint32_t {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+
+    uint32_t wRect = mem.newPtr(8, true), wTitle = mem.newPtr(16, true);
+    mem.writeRect(wRect, {20, 20, 420, 520});
+    mem.writePString(wTitle, "PicRec");
+    uint32_t nwArgs[8] = {0, wRect, wTitle, 1, 0, 0xFFFFFFFFu, 1, 0};
+    uint32_t winPtr = cpu.callTVector(stub("NewCWindow"), nwArgs, 8);
+    ASSERT_NE(winPtr, 0u);
+    cpu.callTVector(stub("SetPort"), &winPtr, 1);
+    qd.clearScreen(false);
+
+    // OpenCPicture with OpenCPicParams {srcRect={0,0,120,200}, hRes=72, vRes=72, version=-2}
+    uint32_t params = mem.newPtr(24, true);
+    mem.writeRect(params + 0u, {0, 0, 120, 200});
+    mem.write32(params + 8u, 0x00480000u);
+    mem.write32(params + 12u, 0x00480000u);
+    mem.write16(params + 16u, 0xFFFEu);
+    uint32_t picH = cpu.callTVector(stub("OpenCPicture"), &params, 1);
+    ASSERT_NE(picH, 0u);
+
+    uint32_t rgbPtr = mem.newPtr(6, true), rPtr = mem.newPtr(8, true), sPtr = mem.newPtr(32, true);
+    // Paint red rect inside picture (must NOT paint directly to screen during recording!)
+    mem.write16(rgbPtr + 0u, 0xFFFFu); mem.write16(rgbPtr + 2u, 0x0000u); mem.write16(rgbPtr + 4u, 0x0000u);
+    cpu.callTVector(stub("RGBForeColor"), &rgbPtr, 1);
+    mem.writeRect(rPtr, {10, 10, 50, 80});
+    cpu.callTVector(stub("PaintRect"), &rPtr, 1);
+
+    // Paint blue oval inside picture
+    mem.write16(rgbPtr + 0u, 0x0000u); mem.write16(rgbPtr + 2u, 0x0000u); mem.write16(rgbPtr + 4u, 0xFFFFu);
+    cpu.callTVector(stub("RGBForeColor"), &rgbPtr, 1);
+    mem.writeRect(rPtr, {10, 100, 60, 170});
+    cpu.callTVector(stub("PaintOval"), &rPtr, 1);
+
+    // Draw bold text inside picture
+    mem.write16(rgbPtr + 0u, 0u); mem.write16(rgbPtr + 2u, 0u); mem.write16(rgbPtr + 4u, 0u);
+    cpu.callTVector(stub("RGBForeColor"), &rgbPtr, 1);
+    uint32_t tfBold = STYLE_BOLD;
+    cpu.callTVector(stub("TextFace"), &tfBold, 1);
+    uint32_t mvArgs[2] = {16u, 90u};
+    cpu.callTVector(stub("MoveTo"), mvArgs, 2);
+    mem.writePString(sPtr, "PPC OpenCPicture!");
+    cpu.callTVector(stub("DrawString"), &sPtr, 1);
+
+    cpu.callTVector(stub("ClosePicture"), nullptr, 0);
+
+    // Screen at local (30,30) -> global (50,50) must still be untouched white (0) before DrawPicture!
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 50 * 640 + 50), 0u);
+
+    // Now replay recorded PICT v2 at local {80, 60, 200, 260} -> global {100, 80, 220, 280}!
+    uint32_t dstR = mem.newPtr(8, true);
+    mem.writeRect(dstR, {80, 60, 200, 260});
+    uint32_t dpArgs[2] = {picH, dstR};
+    cpu.callTVector(stub("DrawPicture"), dpArgs, 2);
+
+    uint8_t redIdx  = static_cast<uint8_t>(tb.colorQD().color2Index({0xFFFF, 0x0000, 0x0000}));
+    uint8_t blueIdx = static_cast<uint8_t>(tb.colorQD().color2Index({0x0000, 0x0000, 0xFFFF}));
+    // Red rect maps to global y=110..150, x=90..160
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 125 * 640 + 115), redIdx);
+    // Blue oval center maps to global y=135, x=215
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 135 * 640 + 215), blueIdx);
+
+    cpu.callTVector(stub("KillPicture"), &picH, 1);
+}
+
+TEST(PPCToolboxTest, PPCComponentManagerPrintingManagerSoundVolumeAndStdCMathLib) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    cpu.setImportHandler([&](PPCCPU&, uint32_t id) { tb.handleImportCall(id); });
+    cpu.gpr[1] = STACK_TOP - 256u;
+
+    auto stub = [&](const char* lib, const char* sym) -> uint32_t {
+        uint32_t tv = 0;
+        tb.registerImportStub(lib, sym, nullptr, &tv);
+        return tv;
+    };
+
+    // 1. Component Manager
+    uint32_t zeroArg = 0u;
+    int32_t allCnt = static_cast<int32_t>(cpu.callTVector(stub("InterfaceLib", "CountComponents"), &zeroArg, 1));
+    EXPECT_GE(allCnt, 8);
+
+    uint32_t cdFilter = mem.newPtr(20, true);
+    mem.write32(cdFilter + 0u, fourCC("sdec"));
+    int32_t sdecCnt = static_cast<int32_t>(cpu.callTVector(stub("InterfaceLib", "CountComponents"), &cdFilter, 1));
+    EXPECT_GE(sdecCnt, 3);
+
+    uint32_t fnArgs[2] = {0u, cdFilter};
+    uint32_t comp1 = cpu.callTVector(stub("InterfaceLib", "FindNextComponent"), fnArgs, 2);
+    ASSERT_NE(comp1, 0u);
+    fnArgs[0] = comp1;
+    uint32_t comp2 = cpu.callTVector(stub("InterfaceLib", "FindNextComponent"), fnArgs, 2);
+    EXPECT_NE(comp2, 0u);
+    EXPECT_NE(comp2, comp1);
+
+    uint32_t odcArgs[2] = {fourCC("sdec"), fourCC("ima4")};
+    uint32_t inst = cpu.callTVector(stub("InterfaceLib", "OpenDefaultComponent"), odcArgs, 2);
+    ASSERT_NE(inst, 0u);
+
+    uint32_t outCd = mem.newPtr(20, true);
+    uint32_t nameH = mem.newHandle(4, true), infoH = mem.newHandle(4, true);
+    uint32_t gciArgs[5] = {inst, outCd, nameH, infoH, 0u};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("InterfaceLib", "GetComponentInfo"), gciArgs, 5)), 0);
+    EXPECT_EQ(mem.read32(outCd + 0u), fourCC("sdec"));
+    EXPECT_EQ(mem.read32(outCd + 4u), fourCC("ima4"));
+    EXPECT_EQ(mem.readPString(mem.derefHandle(nameH)), "IMA4 Sound Decompressor");
+
+    uint32_t stoArgs[2] = {inst, 0x00123456u};
+    cpu.callTVector(stub("InterfaceLib", "SetComponentInstanceStorage"), stoArgs, 2);
+    EXPECT_EQ(cpu.callTVector(stub("InterfaceLib", "GetComponentInstanceStorage"), &inst, 1), 0x00123456u);
+
+    uint32_t cfiArgs[2] = {inst, static_cast<uint32_t>(static_cast<int32_t>(-3))}; // kComponentCanDoSelect
+    EXPECT_EQ(cpu.callTVector(stub("InterfaceLib", "ComponentFunctionImplemented"), cfiArgs, 2), 1u);
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("InterfaceLib", "CloseComponent"), &inst, 1)), 0);
+
+    // 2. Printing Manager
+    cpu.callTVector(stub("InterfaceLib", "PrOpen"), nullptr, 0);
+    uint32_t prH = mem.newHandle(120u, true);
+    cpu.callTVector(stub("InterfaceLib", "PrintDefault"), &prH, 1);
+    EXPECT_EQ(mem.read16(mem.derefHandle(prH) + 2u), 72u);
+    EXPECT_EQ(cpu.callTVector(stub("InterfaceLib", "PrValidate"), &prH, 1), 0u);
+    EXPECT_EQ(cpu.callTVector(stub("InterfaceLib", "PrStlDialog"), &prH, 1), 1u);
+    EXPECT_EQ(cpu.callTVector(stub("InterfaceLib", "PrJobDialog"), &prH, 1), 1u);
+    uint32_t docArgs[3] = {prH, 0u, 0u};
+    uint32_t prPort = cpu.callTVector(stub("InterfaceLib", "PrOpenDoc"), docArgs, 3);
+    EXPECT_NE(prPort, 0u);
+    uint32_t pgArgs[2] = {prPort, 0u};
+    cpu.callTVector(stub("InterfaceLib", "PrOpenPage"), pgArgs, 2);
+    cpu.callTVector(stub("InterfaceLib", "PrClosePage"), &prPort, 1);
+    cpu.callTVector(stub("InterfaceLib", "PrCloseDoc"), &prPort, 1);
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("InterfaceLib", "PrError"), nullptr, 0)), 0);
+    cpu.callTVector(stub("InterfaceLib", "PrClose"), nullptr, 0);
+
+    // 3. Sound Volume & SysBeep State
+    uint32_t volOut = mem.newPtr(4, true), beepOut = mem.newPtr(2, true);
+    uint32_t newVol = 0x00800080u;
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("InterfaceLib", "SetDefaultOutputVolume"), &newVol, 1)), 0);
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("InterfaceLib", "GetDefaultOutputVolume"), &volOut, 1)), 0);
+    EXPECT_EQ(mem.read32(volOut), 0x00800080u);
+
+    uint32_t beepOff = 0u;
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("InterfaceLib", "SndSetSysBeepState"), &beepOff, 1)), 0);
+    cpu.callTVector(stub("InterfaceLib", "SndGetSysBeepState"), &beepOut, 1);
+    EXPECT_EQ(mem.read16(beepOut), 0u);
+
+    // 4. Expanded StdCLib (strtoll / strtoull / strtod / snprintf / sscanf) & MathLib
+    uint32_t sBuf = mem.newPtr(64, true), endPtr = mem.newPtr(4, true);
+    tb.writeCString(sBuf, "-9876543210987");
+    uint32_t sllArgs[3] = {sBuf, endPtr, 10u};
+    uint32_t r4Lo = 0u;
+    uint32_t r3Hi = cpu.callTVector(stub("StdCLib", "strtoll"), sllArgs, 3, 5000000u, &r4Lo);
+    int64_t gotSigned64 = static_cast<int64_t>((static_cast<uint64_t>(r3Hi) << 32) | r4Lo);
+    EXPECT_EQ(gotSigned64, -9876543210987LL);
+
+    tb.writeCString(sBuf, "0x123456789ABCDEF0");
+    uint32_t sullArgs[3] = {sBuf, endPtr, 16u};
+    r4Lo = 0u;
+    r3Hi = cpu.callTVector(stub("StdCLib", "strtoull"), sullArgs, 3, 5000000u, &r4Lo);
+    uint64_t gotUnsigned64 = (static_cast<uint64_t>(r3Hi) << 32) | r4Lo;
+    EXPECT_EQ(gotUnsigned64, 0x123456789ABCDEF0ULL);
+
+    tb.writeCString(sBuf, "3.14159265");
+    uint32_t sdArgs[2] = {sBuf, endPtr};
+    cpu.callTVector(stub("StdCLib", "strtod"), sdArgs, 2);
+    EXPECT_NEAR(cpu.fpr[1], 3.14159265, 1e-8);
+
+    // MathLib double ops (f1, f2 -> f1)
+    auto callMath1 = [&](const char* sym, double x) -> double {
+        uint32_t tv = stub("MathLib", sym);
+        cpu.fpr[1] = x;
+        cpu.callTVector(tv, nullptr, 0);
+        return cpu.fpr[1];
+    };
+    auto callMath2 = [&](const char* sym, double x, double y) -> double {
+        uint32_t tv = stub("MathLib", sym);
+        cpu.fpr[1] = x;
+        cpu.fpr[2] = y;
+        cpu.callTVector(tv, nullptr, 0);
+        return cpu.fpr[1];
+    };
+    EXPECT_NEAR(callMath2("fmod", 5.5, 2.0), 1.5, 1e-9);
+    EXPECT_NEAR(callMath2("hypot", 3.0, 4.0), 5.0, 1e-9);
+    EXPECT_NEAR(callMath1("cbrt", 27.0), 3.0, 1e-9);
+    EXPECT_NEAR(callMath2("atan2", 1.0, 1.0), 0.78539816339, 1e-6);
+    EXPECT_NEAR(callMath1("sinh", 0.0), 0.0, 1e-9);
+    EXPECT_NEAR(callMath1("cosh", 0.0), 1.0, 1e-9);
+    EXPECT_NEAR(callMath1("tanh", 1.0), std::tanh(1.0), 1e-9);
+    EXPECT_NEAR(callMath1("exp2", 10.0), 1024.0, 1e-9);
+}
+
+TEST(PPCToolboxTest, PPCCPUDebuggerStepYieldStepOverStepOutAndStubReturn) {
+    using namespace ppc_asm;
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    cpu.setImportHandler([&](PPCCPU&, uint32_t id) { tb.handleImportCall(id); });
+
+    // Register a yielding WaitNextEvent CFM stub [sc; blr; 'STUB'; id]
+    uint32_t wneStub = 0u, wneTV = 0u;
+    tb.registerImportStub("InterfaceLib", "WaitNextEvent", &wneStub, &wneTV);
+    ASSERT_NE(wneStub, 0u);
+    ASSERT_EQ(mem.read32(wneStub + 4u), 0x4E800020u); // blr
+    ASSERT_EQ(mem.read32(wneStub + 8u), PPCCPU::STUB_MAGIC);
+
+    // Program layout at 0x050000:
+    //   +0:  mflr r20
+    //   +4:  li r3, 0xFFFF        (eventMask)
+    //   +8:  lis r4, 0x0006       (evtPtr = 0x060000)
+    //   +12: li r5, 1             (sleep = 1 -> triggers WaitNextEvent cooperative yield!)
+    //   +16: li r6, 0
+    //   +20: lis r12, hi(wneStub)
+    //   +24: ori r12, r12, lo(wneStub)
+    //   +28: mtctr r12
+    //   +32: bctrl                <-- calls WaitNextEvent stub (yields!)
+    //   +36: addi r21, r21, 1     <-- app code right after WaitNextEvent!
+    //   +40: bl +16 (sub at +56)
+    //   +44: addi r21, r21, 10
+    //   +48: mtlr r20
+    //   +52: blr
+    //   sub (+56):
+    //   +56: addi r21, r21, 100
+    //   +60: addi r21, r21, 200
+    //   +64: blr
+    const uint32_t base = 0x050000u;
+    emitProgram(mem, base, {
+        mflr(20),
+        li(3, -1),
+        lis(4, 0x0006),
+        li(5, 1),
+        li(6, 0),
+        lis(12, static_cast<int16_t>(wneStub >> 16)),
+        ori(12, 12, static_cast<uint16_t>(wneStub & 0xFFFFu)),
+        mtctr(12),
+        bctrl(),
+        addi(21, 21, 1),
+        b(16, true),
+        addi(21, 21, 10),
+        mtlr(20),
+        blr(),
+        addi(21, 21, 100),
+        addi(21, 21, 200),
+        blr()
+    });
+
+    // (a) Run until WaitNextEvent yields: PC MUST return cleanly to app code (base+36),
+    //     NOT remain stranded at synthetic stub `blr` (wneStub+4)!
+    cpu.pc = base;
+    cpu.lr = PPCCPU::CALLBACK_RETURN_ADDR;
+    cpu.gpr[21] = 0u;
+    cpu.run(1000u);
+    EXPECT_TRUE(cpu.yieldRequested);
+    EXPECT_EQ(cpu.pc, base + 36u); // Cleanly back in real app code!
+
+    // (b) Even with yieldRequested == true (post-WaitNextEvent frame boundary),
+    //     PPCCPU::step() MUST clear yieldRequested and advance PC by 1 instruction!
+    uint32_t stepped = cpu.step();
+    EXPECT_EQ(stepped, 1u);
+    EXPECT_EQ(cpu.pc, base + 40u);
+    EXPECT_EQ(cpu.gpr[21], 1u);
+
+    // (c) PPCCPU::stepOver() across `bctrl` calling a yielding WaitNextEvent stub
+    //     MUST complete and land cleanly at callPc + 4 (never hang inside the stub)!
+    cpu.pc = base + 32u; // parked on `bctrl` (with CTR == wneStub, r3..r6 intact)
+    cpu.yieldRequested = true; // Even if previously yielded!
+    uint32_t ov = cpu.stepOver(10000u);
+    EXPECT_GT(ov, 0u);
+    EXPECT_EQ(cpu.pc, base + 36u);
+    EXPECT_FALSE(cpu.hitBreakpoint);
+
+    // (d) Step into `bl sub` (base + 40 -> base + 56), then stepOut() returns cleanly to base + 44!
+    cpu.pc = base + 40u;
+    EXPECT_EQ(cpu.step(), 1u);
+    EXPECT_EQ(cpu.pc, base + 56u); // Inside sub
+    EXPECT_EQ(cpu.step(), 1u);
+    EXPECT_EQ(cpu.pc, base + 60u);
+    EXPECT_EQ(cpu.gpr[21], 101u);
+    uint32_t outInsns = cpu.stepOut(1000u);
+    EXPECT_GE(outInsns, 2u);
+    EXPECT_EQ(cpu.pc, base + 44u); // Returned cleanly to caller!
+    EXPECT_EQ(cpu.gpr[21], 301u);
+    EXPECT_FALSE(cpu.hitBreakpoint);
+}
+
 } // namespace
 } // namespace mac

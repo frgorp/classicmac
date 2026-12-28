@@ -1413,5 +1413,288 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebReloadButtonAndKeyboardShortcuts) {
     EXPECT_NE(desktop.statusText().find("Reloading"), std::string::npos);
 }
 
+TEST_F(DesktopOS755Fixture, ChooserDeskAccessoryDriversDevicesAppleTalkUserNameAndConfig) {
+    // Open Chooser via Apple Menu item 17 (14 regular items + 3 separators before index 17)
+    desktop.onMouseDown(16, 10, false, false, false);
+    int chooserY = 21 + 14 * 16 + 3 * 9 + 8;
+    desktop.onMouseDown(24, chooserY, false, false, false);
+    desktop.onMouseUp(24, chooserY);
+
+    const DeskWindow* ch = desktop.activeWindow();
+    ASSERT_NE(ch, nullptr);
+    EXPECT_EQ(ch->kind, DeskWinKind::Chooser);
+    EXPECT_EQ(desktop.chooserDriverName(), "LaserWriter 8");
+    EXPECT_EQ(desktop.chooserSelectedDevice(), "LaserWriter Pro 630");
+    EXPECT_TRUE(desktop.appleTalkActive());
+
+    // Select AppleShare (driver index 3 -> ly = 13 + 3*34 + 12 = 127)
+    desktop.onMouseDown(ch->rect.left + 60, ch->rect.top + 127, false, false, false);
+    desktop.onMouseUp(ch->rect.left + 60, ch->rect.top + 127);
+    EXPECT_EQ(desktop.chooserDriverName(), "AppleShare");
+    // Select 2nd device ("ClassicMac Shared HD", ly = 32 + 20 + 8 = 60)
+    desktop.onMouseDown(ch->rect.left + 220, ch->rect.top + 60, false, false, false);
+    desktop.onMouseUp(ch->rect.left + 220, ch->rect.top + 60);
+    EXPECT_EQ(desktop.chooserSelectedDevice(), "ClassicMac Shared HD");
+
+    // Select MacWeb Proxy (driver index 4 -> ly = 13 + 4*34 + 12 = 161)
+    desktop.onMouseDown(ch->rect.left + 60, ch->rect.top + 161, false, false, false);
+    desktop.onMouseUp(ch->rect.left + 60, ch->rect.top + 161);
+    EXPECT_EQ(desktop.chooserDriverName(), "MacWeb Proxy");
+    EXPECT_EQ(desktop.chooserSelectedDevice(), "Standalone TLS (Mode 3)");
+
+    // Toggle AppleTalk Inactive -> Active
+    desktop.onMouseDown(ch->rect.left + 320, ch->rect.top + 224, false, false, false);
+    desktop.onMouseUp(ch->rect.left + 320, ch->rect.top + 224);
+    EXPECT_FALSE(desktop.appleTalkActive());
+    desktop.onMouseDown(ch->rect.left + 252, ch->rect.top + 224, false, false, false);
+    desktop.onMouseUp(ch->rect.left + 252, ch->rect.top + 224);
+    EXPECT_TRUE(desktop.appleTalkActive());
+
+    // Edit User Name field (lx=120, ly=212)
+    desktop.onMouseDown(ch->rect.left + 120, ch->rect.top + 212, false, false, false);
+    desktop.onMouseUp(ch->rect.left + 120, ch->rect.top + 212);
+    for (int i = 0; i < 20; ++i) desktop.onKeyDown(8, 0, false, false); // clear
+    for (char c : std::string("Ada")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    EXPECT_EQ(desktop.chooserUserName(), "Ada");
+
+    // Verify EmulatorConfig persistence for Chooser / User Name / AppleTalk
+    EmulatorConfig cfg;
+    cfg.userName = "Ada";
+    cfg.appleTalkActive = false;
+    cfg.chooserDriver = "AppleShare";
+    cfg.chooserDevice = "ClassicMac Shared HD";
+    std::string ini = cfg.serialize();
+    EmulatorConfig loaded;
+    ASSERT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.userName, "Ada");
+    EXPECT_FALSE(loaded.appleTalkActive);
+    EXPECT_EQ(loaded.chooserDriver, "AppleShare");
+    EXPECT_EQ(loaded.chooserDevice, "ClassicMac Shared HD");
+}
+
+TEST_F(DesktopOS755Fixture, FinderMarqueeDragAndShiftClickMultiSelectLabelDuplicateAndTrash) {
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+
+    // 1. Icon View rubber-band marquee drag over first two icons!
+    int startX = hd->rect.left + 6;
+    int startY = hd->rect.top + 24;
+    int endX = hd->rect.left + 210;
+    int endY = hd->rect.top + 86;
+    desktop.onMouseDown(startX, startY, false, false, false);
+    desktop.onMouseMove(endX, endY, true);
+    EXPECT_TRUE(desktop.isMarqueeSelecting());
+    EXPECT_FALSE(desktop.marqueeRect().empty());
+    hd = desktop.activeWindow();
+    EXPECT_GE(desktop.selectedFinderItemCount(*hd), 2);
+    desktop.onMouseUp(endX, endY);
+    EXPECT_FALSE(desktop.isMarqueeSelecting());
+    hd = desktop.activeWindow();
+    EXPECT_GE(desktop.selectedFinderItemCount(*hd), 2);
+
+    // 2. Switch to List View (View -> by Name) and test Shift+Click toggle!
+    desktop.onMouseDown(124, 10, false, false, false);
+    desktop.onMouseDown(124, 21 + 16 + 8, false, false, false);
+    desktop.onMouseUp(124, 21 + 16 + 8);
+    hd = desktop.activeWindow();
+    ASSERT_TRUE(desktop.listView());
+
+    // Click row 0, then Shift+Click row 2 -> 2 selected; Shift+Click row 0 -> 1 selected; Shift+Click row 1 -> 2 selected!
+    desktop.onMouseDown(hd->rect.left + 40, hd->rect.top + 38 + 8, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 40, hd->rect.top + 38 + 8);
+    EXPECT_EQ(desktop.selectedFinderItemCount(*desktop.activeWindow()), 1);
+
+    desktop.onMouseDown(hd->rect.left + 40, hd->rect.top + 38 + 2 * 16 + 8, true, false, false);
+    desktop.onMouseUp(hd->rect.left + 40, hd->rect.top + 38 + 2 * 16 + 8);
+    EXPECT_EQ(desktop.selectedFinderItemCount(*desktop.activeWindow()), 2);
+
+    desktop.onMouseDown(hd->rect.left + 40, hd->rect.top + 38 + 8, true, false, false);
+    desktop.onMouseUp(hd->rect.left + 40, hd->rect.top + 38 + 8);
+    EXPECT_EQ(desktop.selectedFinderItemCount(*desktop.activeWindow()), 1);
+
+    desktop.onMouseDown(hd->rect.left + 40, hd->rect.top + 38 + 1 * 16 + 8, true, false, false);
+    desktop.onMouseUp(hd->rect.left + 40, hd->rect.top + 38 + 1 * 16 + 8);
+    hd = desktop.activeWindow();
+    ASSERT_EQ(desktop.selectedFinderItemCount(*hd), 2);
+
+    // 3. Apply Label 1 ("Essential") to BOTH multi-selected items via Label menu!
+    auto selBefore = desktop.selectedFinderItems(*hd);
+    desktop.onMouseDown(168, 10, false, false, false);
+    desktop.onMouseDown(172, 21 + 1 * 16 + 8, false, false, false);
+    desktop.onMouseUp(172, 21 + 1 * 16 + 8);
+    for (int idx : selBefore) {
+        EXPECT_EQ(desktop.itemLabel("HD:" + desktop.finderItemNameAt(*desktop.activeWindow(), idx)), 1);
+    }
+
+    // 4. Duplicate (Cmd+D) BOTH selected items -> creates 2 new duplicates and selects both!
+    int countBefore = static_cast<int>(desktop.sortedFinderIndicesForWindow(*desktop.activeWindow()).size());
+    desktop.onKeyDown('d', 0, false, true);
+    hd = desktop.activeWindow();
+    int countAfter = static_cast<int>(desktop.sortedFinderIndicesForWindow(*hd).size());
+    EXPECT_EQ(countAfter, countBefore + 2);
+    EXPECT_EQ(desktop.selectedFinderItemCount(*hd), 2);
+
+    // 5. Delete (Cmd+Backspace) moves BOTH multi-selected duplicates to Trash!
+    int trashBefore = desktop.trashItemCount();
+    desktop.onKeyDown(8, 0, false, true);
+    EXPECT_EQ(desktop.trashItemCount(), trashBefore + 2);
+    EXPECT_EQ(static_cast<int>(desktop.sortedFinderIndicesForWindow(*desktop.activeWindow()).size()), countBefore);
+}
+
+TEST_F(DesktopOS755Fixture, StickiesSixPastelColorsMultiNoteAndCloseConfirmationDialog) {
+    // Open default Stickies via Control Strip slot 2
+    int sh = qd.screenHeight();
+    desktop.onMouseDown(4 + 2 * 48 + 16, sh - 15, false, false, false);
+    desktop.onMouseUp(4 + 2 * 48 + 16, sh - 15);
+    const DeskWindow* st = desktop.activeWindow();
+    ASSERT_NE(st, nullptr);
+    ASSERT_EQ(st->kind, DeskWinKind::Stickies);
+    EXPECT_EQ(desktop.stickyNoteCount(), 1);
+    EXPECT_EQ(desktop.activeStickyColor(), 0); // Yellow
+
+    // Click Purple swatch (index 4 -> lx = 6 + 4*16 + 4 = 74, ly = height - 10)
+    int swY = st->rect.bottom - 10;
+    desktop.onMouseDown(st->rect.left + 74, swY, false, false, false);
+    desktop.onMouseUp(st->rect.left + 74, swY);
+    EXPECT_EQ(desktop.activeStickyColor(), 4);
+    EXPECT_STREQ(MacDesktop::stickyColorName(desktop.activeStickyColor()), "Purple");
+
+    // Click Gray swatch (index 5 -> lx = 6 + 5*16 + 4 = 90)
+    desktop.onMouseDown(st->rect.left + 90, swY, false, false, false);
+    desktop.onMouseUp(st->rect.left + 90, swY);
+    EXPECT_EQ(desktop.activeStickyColor(), 5);
+    EXPECT_STREQ(MacDesktop::stickyColorName(desktop.activeStickyColor()), "Gray");
+
+    // Click Color cycle button -> wraps cleanly back to Yellow (0)!
+    desktop.onMouseDown(st->rect.right - 28, swY, false, false, false);
+    desktop.onMouseUp(st->rect.right - 28, swY);
+    EXPECT_EQ(desktop.activeStickyColor(), 0);
+
+    // Create a second sticky note via File -> New Sticky Note (File menu item 2)
+    desktop.onMouseDown(42, 10, false, false, false);
+    desktop.onMouseDown(45, 21 + 2 * 16 + 8, false, false, false);
+    desktop.onMouseUp(45, 21 + 2 * 16 + 8);
+    EXPECT_EQ(desktop.stickyNoteCount(), 2);
+    ASSERT_EQ(desktop.activeWindow()->kind, DeskWinKind::Stickies);
+
+    // Closing an EMPTY sticky note with Cmd+W closes immediately without confirmation
+    desktop.onKeyDown('w', 0, false, true);
+    EXPECT_EQ(desktop.stickyNoteCount(), 1);
+    EXPECT_NE(desktop.activeWindow()->kind, DeskWinKind::StickyCloseConfirm);
+
+    // Create a non-empty sticky note, press Cmd+W -> triggers StickyCloseConfirm dialog!
+    desktop.createNewStickyNote("Important Note!", 2);
+    EXPECT_EQ(desktop.stickyNoteCount(), 2);
+    desktop.onKeyDown('w', 0, false, true);
+    const DeskWindow* dlg = desktop.activeWindow();
+    ASSERT_NE(dlg, nullptr);
+    ASSERT_EQ(dlg->kind, DeskWinKind::StickyCloseConfirm);
+
+    // Click Cancel (right button) -> keeps note open!
+    desktop.onMouseDown(dlg->rect.right - 40, dlg->rect.bottom - 22, false, false, false);
+    desktop.onMouseUp(dlg->rect.right - 40, dlg->rect.bottom - 22);
+    EXPECT_EQ(desktop.stickyNoteCount(), 2);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::Stickies);
+
+    // Press Cmd+W again, click "Save..." (left button) -> closes note & opens SimpleText!
+    desktop.onKeyDown('w', 0, false, true);
+    dlg = desktop.activeWindow();
+    ASSERT_EQ(dlg->kind, DeskWinKind::StickyCloseConfirm);
+    desktop.onMouseDown(dlg->rect.left + 50, dlg->rect.bottom - 22, false, false, false);
+    desktop.onMouseUp(dlg->rect.left + 50, dlg->rect.bottom - 22);
+    EXPECT_EQ(desktop.stickyNoteCount(), 1);
+    ASSERT_EQ(desktop.activeWindow()->kind, DeskWinKind::TeachText);
+}
+
+TEST_F(DesktopOS755Fixture, EmbeddedMacWebFindInPageCmdFCmdGAndFindBarButtons) {
+    tb.webEngine().loadHtml(
+        "about:findtest",
+        "<html><body><h1>ClassicMac</h1><p>Welcome to ClassicMac OS 7.5.5.</p>"
+        "<p>Find-in-page highlights ClassicMac everywhere!</p></body></html>",
+        false);
+    int sh = qd.screenHeight();
+    desktop.onMouseDown(4 + 3 * 48 + 16, sh - 15, false, false, false);
+    desktop.onMouseUp(4 + 3 * 48 + 16, sh - 15);
+    desktop.render();
+
+    const DeskWindow* wb = desktop.activeWindow();
+    ASSERT_NE(wb, nullptr);
+    ASSERT_EQ(wb->kind, DeskWinKind::WebBrowser);
+    EXPECT_FALSE(desktop.isWebFindOpen());
+
+    // Press Cmd+F while WebBrowser is active -> opens inline Find bar (NOT Finder FindFile!)
+    desktop.onKeyDown('f', 0, false, true);
+    EXPECT_TRUE(desktop.isWebFindOpen());
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::WebBrowser);
+
+    // Type "classicmac" -> finds all 3 matches!
+    for (char c : std::string("classicmac")) {
+        desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    }
+    EXPECT_EQ(desktop.webFindQuery(), "classicmac");
+    EXPECT_EQ(tb.webEngine().findMatchCount(), 3);
+    EXPECT_EQ(tb.webEngine().findCurrentIndex(), 0);
+
+    // Cmd+G steps Next, Shift+Cmd+G steps Prev
+    desktop.onKeyDown('g', 0, false, true);
+    EXPECT_EQ(tb.webEngine().findCurrentIndex(), 1);
+    desktop.onKeyDown('\r', 0, false, false);
+    EXPECT_EQ(tb.webEngine().findCurrentIndex(), 2);
+    desktop.onKeyDown('g', 0, true, true);
+    EXPECT_EQ(tb.webEngine().findCurrentIndex(), 1);
+
+    // Click '>' Next and '<' Prev buttons on the inline Find bar (y = 53)
+    wb = desktop.activeWindow();
+    int vw = wb->rect.width() - 16;
+    desktop.onMouseDown(wb->rect.left + vw - 40, wb->rect.top + 53, false, false, false);
+    desktop.onMouseUp(wb->rect.left + vw - 40, wb->rect.top + 53);
+    EXPECT_EQ(tb.webEngine().findCurrentIndex(), 2);
+
+    desktop.onMouseDown(wb->rect.left + vw - 62, wb->rect.top + 53, false, false, false);
+    desktop.onMouseUp(wb->rect.left + vw - 62, wb->rect.top + 53);
+    EXPECT_EQ(tb.webEngine().findCurrentIndex(), 1);
+
+    // Press Esc -> closes Find bar & clears matches!
+    desktop.onKeyDown(27, 0, false, false);
+    EXPECT_FALSE(desktop.isWebFindOpen());
+    EXPECT_EQ(tb.webEngine().findMatchCount(), 0);
+}
+
+TEST_F(DesktopOS755Fixture, MandelbrotAndQuickDrawPPCIconsOnHDAndBuiltinLaunch) {
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+    bool foundMandel = false, foundQDPPC = false;
+    for (int i = 0; i < 20; ++i) {
+        std::string nm = desktop.finderItemNameAt(*hd, i);
+        if (nm == "Mandelbrot (PPC)") foundMandel = true;
+        if (nm == "QuickDraw (PPC)") foundQDPPC = true;
+    }
+    EXPECT_TRUE(foundMandel);
+    EXPECT_TRUE(foundQDPPC);
+
+    // Launch Mandelbrot (PPC) via both launchBuiltinPPCApp and launchBuiltin68kApp delegation
+    ASSERT_TRUE(desktop.launchBuiltinPPCApp("mandelbrot-ppc"));
+    EXPECT_TRUE(desktop.isRunningPPCApp());
+    for (int f = 0; f < 4; ++f) desktop.tick();
+    EXPECT_GT(desktop.ppcCpu().totalInstructions, 50u);
+    desktop.forceQuitApp();
+    EXPECT_FALSE(desktop.isRunningPPCApp());
+
+    ASSERT_TRUE(desktop.launchBuiltin68kApp("mandelbrot-ppc"));
+    EXPECT_TRUE(desktop.isRunningPPCApp());
+    desktop.forceQuitApp();
+
+    // Verify QuickDraw (PPC) and Bounce (PPC) demos also launch & exit cleanly
+    ASSERT_TRUE(desktop.launchBuiltinPPCApp("quickdraw-ppc"));
+    EXPECT_TRUE(desktop.isRunningPPCApp());
+    desktop.forceQuitApp();
+
+    ASSERT_TRUE(desktop.launchBuiltinPPCApp("bounce-ppc"));
+    EXPECT_TRUE(desktop.isRunningPPCApp());
+    desktop.forceQuitApp();
+}
+
 } // namespace
 } // namespace mac

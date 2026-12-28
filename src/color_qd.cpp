@@ -313,6 +313,9 @@ void ColorQD::reset() {
     for (auto& e : clutCache_) e = ClutCacheEntry{};
     opColor_     = {0x8000, 0x8000, 0x8000};
     hiliteColor_ = {0x9999, 0xCCCC, 0xFFFF};
+    picRecording_ = false;
+    picHandle_ = 0u;
+    picBuf_.clear();
     fillStandardMacCLUT(8, activeClut_.data(), activeClutCount_);
     buildInvTable444(activeClut_.data(), activeClutCount_, invTable444_.data());
     invTableValid_ = true;
@@ -3918,6 +3921,410 @@ int16_t ColorQD::stdTxMeas(int16_t byteCount, uint32_t textAddr, uint32_t infoPt
         mem_.write16(infoPtr + 6u, static_cast<uint16_t>(leading));
     }
     return w;
+}
+
+// =========================================================================
+// QuickDraw PICT v2 Recording (OpenPicture / OpenCPicture / ClosePicture)
+// =========================================================================
+
+void ColorQD::picAlign2() {
+    if (picBuf_.size() & 1u) picBuf_.push_back(0u);
+}
+
+void ColorQD::picU8(uint8_t v) {
+    picBuf_.push_back(v);
+}
+
+void ColorQD::picU16(uint16_t v) {
+    picBuf_.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    picBuf_.push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+void ColorQD::picU32(uint32_t v) {
+    picU16(static_cast<uint16_t>((v >> 16) & 0xFFFFu));
+    picU16(static_cast<uint16_t>(v & 0xFFFFu));
+}
+
+void ColorQD::picRect(const MacRect& r) {
+    picU16(static_cast<uint16_t>(r.top));
+    picU16(static_cast<uint16_t>(r.left));
+    picU16(static_cast<uint16_t>(r.bottom));
+    picU16(static_cast<uint16_t>(r.right));
+}
+
+void ColorQD::picPoint(MacPoint pt) {
+    picU16(static_cast<uint16_t>(pt.v));
+    picU16(static_cast<uint16_t>(pt.h));
+}
+
+void ColorQD::picBytes(const void* data, size_t len) {
+    if (!data || len == 0u) return;
+    const auto* p = static_cast<const uint8_t*>(data);
+    picBuf_.insert(picBuf_.end(), p, p + len);
+}
+
+uint32_t ColorQD::openPicture(const MacRect& picFrame) {
+    if (picRecording_) closePicture();
+    picHandle_ = mem_.newHandle(48u, true);
+    if (!picHandle_) return 0u;
+    picFrame_ = picFrame;
+    picBuf_.clear();
+    picBuf_.reserve(512u);
+
+    // 10-byte Picture header (picSize filled in closePicture())
+    picU16(0u);
+    picRect(picFrame_);
+    // PICT v2 VersionOp (0x0011 0x02FF)
+    picU16(0x0011u);
+    picU16(0x02FFu);
+    // PICT v2 Extended HeaderOp (0x0C00, 24 bytes: version=-2, 72x72 dpi, srcRect)
+    picU16(0x0C00u);
+    picU16(0xFFFEu);
+    picU16(0x0000u);
+    picU32(0x00480000u);
+    picU32(0x00480000u);
+    picRect(picFrame_);
+    picU32(0u);
+    // Initial Clip region = picFrame (opcode 0x0001 + 10-byte rect region)
+    picU16(0x0001u);
+    picU16(10u);
+    picRect(picFrame_);
+
+    picRecording_ = true;
+    --qd_.state().pnVis; // Inside Macintosh: HidePen while recording picture!
+    return picHandle_;
+}
+
+uint32_t ColorQD::openCPicture(uint32_t openCPicParamsPtr) {
+    MacRect frame{0, 0, 100, 100};
+    if (openCPicParamsPtr) {
+        frame = mem_.readRect(openCPicParamsPtr + 0u); // OpenCPicParams.srcRect
+    }
+    return openPicture(frame);
+}
+
+void ColorQD::closePicture() {
+    if (!picRecording_) return;
+    picAlign2();
+    picU16(0x00FFu); // OpEndPic
+
+    // Store low 16 bits of total byte length in picSize header
+    uint16_t sz16 = static_cast<uint16_t>(picBuf_.size() & 0xFFFFu);
+    if (picBuf_.size() >= 2u) {
+        picBuf_[0] = static_cast<uint8_t>((sz16 >> 8) & 0xFFu);
+        picBuf_[1] = static_cast<uint8_t>(sz16 & 0xFFu);
+    }
+
+    if (picHandle_ && mem_.setHandleSize(picHandle_, static_cast<uint32_t>(picBuf_.size()))) {
+        uint32_t p = mem_.derefHandle(picHandle_);
+        if (p) mem_.writeBytes(p, picBuf_.data(), static_cast<uint32_t>(picBuf_.size()));
+    }
+    ++qd_.state().pnVis; // Restore pen visibility
+    picRecording_ = false;
+    picHandle_ = 0u;
+    picBuf_.clear();
+}
+
+void ColorQD::picRecordRGBForeColor(MacRGB16 rgb) {
+    if (!picRecording_) return;
+    picAlign2();
+    picU16(0x001Au);
+    picU16(rgb.r); picU16(rgb.g); picU16(rgb.b);
+}
+
+void ColorQD::picRecordRGBBackColor(MacRGB16 rgb) {
+    if (!picRecording_) return;
+    picAlign2();
+    picU16(0x001Bu);
+    picU16(rgb.r); picU16(rgb.g); picU16(rgb.b);
+}
+
+void ColorQD::picRecordPenSize(int16_t w, int16_t h) {
+    if (!picRecording_) return;
+    picAlign2();
+    picU16(0x0007u);
+    picPoint({h, w});
+}
+
+void ColorQD::picRecordPenMode(int16_t mode) {
+    if (!picRecording_) return;
+    picAlign2();
+    picU16(0x0008u);
+    picU16(static_cast<uint16_t>(mode));
+}
+
+void ColorQD::picRecordPenPat(const Pattern& pat) {
+    if (!picRecording_) return;
+    picAlign2();
+    picU16(0x0009u);
+    picBytes(pat.data(), 8u);
+}
+
+void ColorQD::picRecordBackPat(const Pattern& pat) {
+    if (!picRecording_) return;
+    picAlign2();
+    picU16(0x0002u);
+    picBytes(pat.data(), 8u);
+}
+
+void ColorQD::picRecordRect(uint8_t verb, const MacRect& r, const Pattern* fillPat) {
+    if (!picRecording_ || verb > 4u) return;
+    if (verb == kQDGrafFill && fillPat) {
+        picAlign2();
+        picU16(0x000Au);
+        picBytes(fillPat->data(), 8u);
+    }
+    picAlign2();
+    picU16(static_cast<uint16_t>(0x0030u + verb));
+    picRect(r);
+}
+
+void ColorQD::picRecordRRect(uint8_t verb, const MacRect& r, int16_t ovalW, int16_t ovalH, const Pattern* fillPat) {
+    if (!picRecording_ || verb > 4u) return;
+    picAlign2();
+    picU16(0x000Bu);
+    picPoint({ovalH, ovalW});
+    if (verb == kQDGrafFill && fillPat) {
+        picAlign2();
+        picU16(0x000Au);
+        picBytes(fillPat->data(), 8u);
+    }
+    picAlign2();
+    picU16(static_cast<uint16_t>(0x0040u + verb));
+    picRect(r);
+}
+
+void ColorQD::picRecordOval(uint8_t verb, const MacRect& r, const Pattern* fillPat) {
+    if (!picRecording_ || verb > 4u) return;
+    if (verb == kQDGrafFill && fillPat) {
+        picAlign2();
+        picU16(0x000Au);
+        picBytes(fillPat->data(), 8u);
+    }
+    picAlign2();
+    picU16(static_cast<uint16_t>(0x0050u + verb));
+    picRect(r);
+}
+
+void ColorQD::picRecordArc(uint8_t verb, const MacRect& r, int16_t startAngle, int16_t arcAngle) {
+    if (!picRecording_ || verb > 4u) return;
+    picAlign2();
+    picU16(static_cast<uint16_t>(0x0060u + verb));
+    picRect(r);
+    picU16(static_cast<uint16_t>(startAngle));
+    picU16(static_cast<uint16_t>(arcAngle));
+}
+
+void ColorQD::picRecordLine(MacPoint fromPt, MacPoint toPt) {
+    if (!picRecording_) return;
+    picAlign2();
+    picU16(0x0020u);
+    picPoint(fromPt);
+    picPoint(toPt);
+}
+
+void ColorQD::picRecordText(int16_t txFont, int16_t txSize, uint8_t txFace, int16_t txMode,
+                            MacPoint penLoc, const std::string& text) {
+    if (!picRecording_ || text.empty()) return;
+    picAlign2();
+    picU16(0x0003u); picU16(static_cast<uint16_t>(txFont));
+    picAlign2();
+    picU16(0x0004u); picU8(txFace);
+    picAlign2();
+    picU16(0x0005u); picU16(static_cast<uint16_t>(txMode));
+    picAlign2();
+    picU16(0x000Du); picU16(static_cast<uint16_t>(txSize));
+
+    size_t off = 0u;
+    int16_t curX = penLoc.h;
+    while (off < text.size()) {
+        size_t chunk = std::min<size_t>(255u, text.size() - off);
+        picAlign2();
+        picU16(0x0028u); // LongText
+        picPoint({penLoc.v, curX});
+        picU8(static_cast<uint8_t>(chunk));
+        picBytes(text.data() + off, chunk);
+        curX = static_cast<int16_t>(curX + QuickDraw::styledStringWidth(txFont, text.substr(off, chunk), txFace));
+        off += chunk;
+    }
+}
+
+void ColorQD::picRecordCopyBits(uint32_t currentPort, uint32_t srcBitsPtr,
+                                const MacRect& srcRect, const MacRect& dstRect, int16_t mode) {
+    (void)currentPort;
+    if (!picRecording_ || !srcBitsPtr || srcRect.empty() || dstRect.empty()) return;
+    ResolvedPixMap src = resolveBitOrPixMap(srcBitsPtr);
+    if (!src.baseAddr || src.rowBytes <= 0 || src.bounds.empty()) return;
+
+    // Intersect srcRect with src.bounds to capture only the copied sub-image
+    MacRect crop{
+        std::max(srcRect.top, src.bounds.top),
+        std::max(srcRect.left, src.bounds.left),
+        std::min(srcRect.bottom, src.bounds.bottom),
+        std::min(srcRect.right, src.bounds.right)
+    };
+    if (crop.empty()) return;
+    int w = crop.width(), h = crop.height();
+    if (w <= 0 || h <= 0 || w > 2048 || h > 2048) return;
+
+    auto packBitsRow = [](const uint8_t* in, int len, std::vector<uint8_t>& out) {
+        out.clear();
+        int i = 0;
+        while (i < len) {
+            int run = 1;
+            while (i + run < len && run < 128 && in[i + run] == in[i]) ++run;
+            if (run >= 3) {
+                out.push_back(static_cast<uint8_t>(257 - run));
+                out.push_back(in[i]);
+                i += run;
+            } else {
+                int litStart = i;
+                int litLen = 0;
+                while (i < len && litLen < 128) {
+                    int r2 = 1;
+                    while (i + r2 < len && r2 < 3 && in[i + r2] == in[i]) ++r2;
+                    if (r2 >= 3 && litLen > 0) break;
+                    ++i;
+                    ++litLen;
+                }
+                out.push_back(static_cast<uint8_t>(litLen - 1));
+                out.insert(out.end(), in + litStart, in + litStart + litLen);
+            }
+        }
+    };
+
+    if (!src.isPixMap && src.pixelSize == 1) {
+        // 1-bit BitMap -> Opcode 0x0090 (BitsRect, uncompressed)
+        int rb = ((w + 7) / 8 + 1) & ~1;
+        if (rb < 2) rb = 2;
+        picAlign2();
+        picU16(0x0090u);
+        picU16(static_cast<uint16_t>(rb));
+        picRect({0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)});
+        picRect({0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)});
+        picRect(dstRect);
+        picU16(static_cast<uint16_t>(mode));
+        std::vector<uint8_t> row(static_cast<size_t>(rb), 0u);
+        for (int y = 0; y < h; ++y) {
+            std::fill(row.begin(), row.end(), 0u);
+            int sy = (crop.top + y) - src.bounds.top;
+            for (int x = 0; x < w; ++x) {
+                int sx = (crop.left + x) - src.bounds.left;
+                uint8_t b = mem_.read8(src.baseAddr + static_cast<uint32_t>(sy * src.rowBytes + (sx >> 3)));
+                if (b & (0x80u >> (sx & 7))) row[static_cast<size_t>(x >> 3)] |= static_cast<uint8_t>(0x80u >> (x & 7));
+            }
+            picBytes(row.data(), row.size());
+        }
+        return;
+    }
+
+    if (src.pixelSize == 16 || src.pixelSize == 32) {
+        // Direct color PixMap -> Opcode 0x009A (DirectBitsRect, packType=0 raw rows)
+        int bpp = src.pixelSize / 8;
+        int rb = w * bpp;
+        picAlign2();
+        picU16(0x009Au);
+        picU32(0x000000FFu); // dummy baseAddr
+        picU16(static_cast<uint16_t>(0x8000u | (rb & 0x3FFFu)));
+        picRect({0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)});
+        picU16(0u); picU16(0u); picU32(0u); // pmVersion, packType=0 (unpacked), packSize
+        picU32(0x00480000u); picU32(0x00480000u);
+        picU16(16u); picU16(static_cast<uint16_t>(src.pixelSize));
+        picU16(3u); picU16(src.pixelSize == 16 ? 5u : 8u);
+        picU32(0u); picU32(0u); picU32(0u);
+        picRect({0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)});
+        picRect(dstRect);
+        picU16(static_cast<uint16_t>(mode));
+        std::vector<uint8_t> row(static_cast<size_t>(rb), 0u);
+        for (int y = 0; y < h; ++y) {
+            int sy = (crop.top + y) - src.bounds.top;
+            int sxByte = ((crop.left - src.bounds.left) * bpp);
+            mem_.readBytes(src.baseAddr + static_cast<uint32_t>(sy * src.rowBytes + sxByte),
+                           row.data(), static_cast<uint32_t>(rb));
+            picBytes(row.data(), row.size());
+        }
+        return;
+    }
+
+    // Indexed color PixMap (8-bit or promoted 1/2/4-bit -> 8-bit PackBitsRect 0x0098)
+    const MacRGB16* clut = activeClut_.data();
+    int clutCnt = activeClutCount_;
+    if (src.pmTable) {
+        const MacRGB16* cached = nullptr;
+        int cCnt = 0;
+        const uint8_t* dummyInv = nullptr;
+        if (resolveCachedColorTable(src.pmTable, false, cached, cCnt, dummyInv) && cached && cCnt > 0) {
+            clut = cached;
+            clutCnt = cCnt;
+        }
+    }
+    if (clutCnt <= 0) clutCnt = 256;
+    if (clutCnt > 256) clutCnt = 256;
+
+    int rb = (w + 1) & ~1;
+    if (rb < 2) rb = 2;
+    picAlign2();
+    picU16(0x0098u); // PackBitsRect
+    picU16(static_cast<uint16_t>(0x8000u | (rb & 0x3FFFu)));
+    picRect({0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)});
+    picU16(0u); picU16(0u); picU32(0u);
+    picU32(0x00480000u); picU32(0x00480000u);
+    picU16(0u); picU16(8u); picU16(1u); picU16(8u);
+    picU32(0u); picU32(0u); picU32(0u);
+    // ColorTable
+    picU32(0u); picU16(0u); picU16(static_cast<uint16_t>(clutCnt - 1));
+    for (int i = 0; i < clutCnt; ++i) {
+        picU16(static_cast<uint16_t>(i));
+        picU16(clut[i].r); picU16(clut[i].g); picU16(clut[i].b);
+    }
+    picRect({0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)});
+    picRect(dstRect);
+    picU16(static_cast<uint16_t>(mode));
+
+    std::vector<uint8_t> row(static_cast<size_t>(rb), 0u);
+    std::vector<uint8_t> packed;
+    packed.reserve(static_cast<size_t>(rb + 16));
+    for (int y = 0; y < h; ++y) {
+        std::fill(row.begin(), row.end(), 0u);
+        int sy = (crop.top + y) - src.bounds.top;
+        if (src.pixelSize == 8) {
+            int sx = crop.left - src.bounds.left;
+            mem_.readBytes(src.baseAddr + static_cast<uint32_t>(sy * src.rowBytes + sx),
+                           row.data(), static_cast<uint32_t>(w));
+        } else {
+            int ppb = 8 / std::max(1, src.pixelSize);
+            int shiftBase = 8 - src.pixelSize;
+            uint8_t mask = static_cast<uint8_t>((1u << src.pixelSize) - 1u);
+            for (int x = 0; x < w; ++x) {
+                int sx = (crop.left + x) - src.bounds.left;
+                uint8_t b = mem_.read8(src.baseAddr + static_cast<uint32_t>(sy * src.rowBytes + (sx / ppb)));
+                int sh = shiftBase - (sx % ppb) * src.pixelSize;
+                row[static_cast<size_t>(x)] = static_cast<uint8_t>((b >> sh) & mask);
+            }
+        }
+        if (rb < 8) {
+            picBytes(row.data(), row.size());
+        } else {
+            packBitsRow(row.data(), rb, packed);
+            if (rb > 250) picU16(static_cast<uint16_t>(packed.size()));
+            else picU8(static_cast<uint8_t>(packed.size()));
+            picBytes(packed.data(), packed.size());
+        }
+    }
+}
+
+void ColorQD::picRecordComment(int16_t kind, int16_t dataSize, const uint8_t* data) {
+    if (!picRecording_) return;
+    picAlign2();
+    if (!data || dataSize <= 0) {
+        picU16(0x00A0u);
+        picU16(static_cast<uint16_t>(kind));
+    } else {
+        picU16(0x00A1u);
+        picU16(static_cast<uint16_t>(kind));
+        picU16(static_cast<uint16_t>(dataSize));
+        picBytes(data, static_cast<size_t>(dataSize));
+    }
 }
 
 } // namespace mac

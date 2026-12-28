@@ -212,6 +212,67 @@ struct LaunchOptions {
     bool cliSetScale = false;
 };
 
+// Debounces transient 1-2 frame HideCursor/ShowCursor blips (e.g. DinoPark Tycoon CopyBits blits)
+// while honoring immediate hides during boot and sustained hides (Shufflepuck Cafe, Wolfenstein 3D).
+struct CursorFlickerGuard {
+    static constexpr int kHideDebounceFrames = 3;
+    int consecutiveHiddenFrames = 0;
+    bool cursorVisible = true;
+    bool hasLastCursor = false;
+    MacCursor lastCursor{};
+    bool hasLastColorCursor = false;
+    PPCColorCursor lastColorCursor{};
+
+    void reset() {
+        consecutiveHiddenFrames = 0;
+        cursorVisible = true;
+        hasLastCursor = false;
+        hasLastColorCursor = false;
+    }
+
+    const MacCursor* filter(bool isBooting, bool isHidden,
+                            const MacCursor* rawCursor,
+                            const PPCColorCursor* rawColorCursor,
+                            const PPCColorCursor** outColorCursor = nullptr) {
+        if (outColorCursor) *outColorCursor = nullptr;
+        if (isBooting) {
+            consecutiveHiddenFrames = kHideDebounceFrames;
+            cursorVisible = false;
+            return nullptr;
+        }
+        if (isHidden) {
+            if (consecutiveHiddenFrames < kHideDebounceFrames) {
+                ++consecutiveHiddenFrames;
+            }
+            if (consecutiveHiddenFrames >= kHideDebounceFrames) {
+                cursorVisible = false;
+                return nullptr;
+            }
+            // Hold last visible cursor across 1-2 frame transient Hide/Show blit blips!
+            if (hasLastColorCursor) {
+                if (outColorCursor) *outColorCursor = &lastColorCursor;
+                return hasLastCursor ? &lastCursor : &QuickDraw::standardCursor(CURSOR_ARROW);
+            }
+            return hasLastCursor ? &lastCursor : &QuickDraw::standardCursor(CURSOR_ARROW);
+        }
+        consecutiveHiddenFrames = 0;
+        cursorVisible = true;
+        if (rawColorCursor) {
+            lastColorCursor = *rawColorCursor;
+            hasLastColorCursor = true;
+            if (outColorCursor) *outColorCursor = &lastColorCursor;
+        } else {
+            hasLastColorCursor = false;
+        }
+        if (rawCursor) {
+            lastCursor = *rawCursor;
+            hasLastCursor = true;
+            return rawCursor;
+        }
+        return nullptr;
+    }
+};
+
 // Save the 512x342 Mac screen (monochrome or Color QuickDraw) as a crisp PPM image
 bool saveFramebufferPPM(const Memory& mem, const QuickDraw& qd, const std::string& path,
                         int scale = 2, PhosphorMode phosphor = PhosphorMode::ClassicCRT,
@@ -241,6 +302,9 @@ private:
     bool running_ = false;
     bool cpuPaused_ = false;
     bool hostCursorHidden_ = false;
+    int lastHostCursorShape_ = -1;
+    std::array<void*, 9> hostCursors_{}; // Cached SDL_Cursor* per ImGuiMouseCursor shape
+    CursorFlickerGuard cursorGuard_{};
     bool macMouseCaptured_ = false;
     std::array<bool, 128> heldMacKeys_{};
     int lastKeyDownMacVk_ = -1;
@@ -327,11 +391,14 @@ private:
     int ppcEditFprIdx_ = 0;
     char ppcEditFprVal_[64] = "0.0";
     char ppcBpAddrHex_[32] = "";
+    char ppcWpAddrHex_[32] = "";
     char ppcImportFilter_[64] = "";
     std::string ppcDbgStatus_;
     uint64_t ppcMipsLastInsns_ = 0;
     double ppcMipsLastSec_ = 0.0;
     double ppcLiveMips_ = 0.0;
+    uint64_t ppcPrevFrameInsns_ = 0;
+    uint64_t ppcFrameInsnsDelta_ = 0;
 
     // Memory viewer/editor state
     uint32_t memViewAddr_ = 0x000000;
@@ -379,6 +446,10 @@ private:
     void executeFileAction(int mode, const std::string& path);
     void saveConfigNow(bool showNotice = false);
     bool launchBuiltinPPCDemo(const std::string& name);
+    void jumpMemoryTo(uint32_t addr);
+    void initHostCursors();
+    void freeHostCursors();
+    void updateHostMouseCursor(bool hideHostCursor, int imguiCursor);
 
     // ImGui UI panels
     void renderImGui(int winW, int winH);

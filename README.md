@@ -12,6 +12,30 @@ Just build and run `./classicmac` (Linux) or `classicmac.exe` (Windows x64) to b
 | :---: | :---: |
 | ![Mac OS 7.5.5 Boot](docs/screenshots/boot_os755.png) | ![Mac OS 7.5.5 Hi-Res Desktop](docs/screenshots/desktop_hires_1024x684.png) |
 
+| Key Caps, Alarm Clock, 3-Tab Control Panels & Text Highlighting | Scrapbook, Recent Apps Submenu, Finder Tree & Sound Controls |
+| :---: | :---: |
+| ![Mac OS 7.5.5 Desk Accessories](docs/screenshots/os755_desk_accessories.png) | ![Scrapbook, Finder Outline & Sound](docs/screenshots/os755_scrapbook_finder_tree.png) |
+
+| Chooser, Marquee Multi-Select, 6-Color Stickies & PPC Apps | Embedded MacWeb 7.5 (`Reload` + Inline Find-in-Page `Cmd+F`) |
+| :---: | :---: |
+| ![Chooser, Marquee & Stickies](docs/screenshots/os755_chooser_marquee_stickies.png) | ![Embedded MacWeb Find-in-Page](docs/screenshots/os755_embedded_web_find.png) |
+
+| Native PowerPC `MacWeb (PPC)` (CFM/PEF, 24-bit TrueColor) | Native PowerPC `Mandelbrot (PPC)` (IEEE-754 FPU Showcase) |
+| :---: | :---: |
+| ![MacWeb PPC Native](docs/screenshots/macweb_ppc_native.png) | ![Mandelbrot PPC](docs/screenshots/mandelbrot_ppc.png) |
+
+| QuickDraw Styled Text (Bold, Italic, Outline, Drop Shadow) | QuickDraw PICT v2 Recording (`OpenCPicture` → `DrawPicture`) |
+| :---: | :---: |
+| ![Styled QuickDraw Text](docs/screenshots/styled_quickdraw_ppc.png) | ![PICT v2 Recording Replay](docs/screenshots/pict_v2_recording_ppc.png) |
+
+| Macintosh Repository (Classic Mac Detection + Full Tiled Pattern) | Live Wikipedia in MacWeb (`litehtml` + `QuickJS` + TrueType) |
+| :---: | :---: |
+| ![Macintosh Repository Classic Mac](docs/screenshots/macweb_macrepo_classic.png) | ![Wikipedia in MacWeb](docs/screenshots/macweb_wikipedia.png) |
+
+| MacWeb Standards: Find Bar, `<iframe>`, Canvas 2D `toDataURL` & SVG | MacWeb Standards: CSS `clamp()`, `aspect-ratio`, Wavy Underlines & `<datalist>` |
+| :---: | :---: |
+| ![MacWeb Canvas & SVG](docs/screenshots/macweb_standards_canvas_svg.png) | ![MacWeb CSS3 & DOM APIs](docs/screenshots/macweb_standards_css_dom.png) |
+
 | Classic `512×342` Color Mode | Classic `512×342` 1-bit Monochrome Mode |
 | :---: | :---: |
 | ![Mac OS 7.5.5 Desktop](docs/screenshots/desktop_os755.png) | ![Monochrome Desktop](docs/screenshots/desktop_mono.png) |
@@ -58,16 +82,19 @@ ClassicMac uses **clean-room High-Level Emulation (HLE)** for both Motorola 68k 
 
 - **Zero ROM / Zero Setup**: Launch straight into Mac OS 7.5.5, or pass `--open <archive-or-disk>` to boot directly into a classic Mac app.
 - **MacWeb Modern Retro Browser (`litehtml` + `QuickJS-ng` + TrueType/MacRoman Fonts)**:
-  - Renders modern HTTPS pages (Wikipedia, GitHub, DuckDuckGo, Google, Internet Archive, 68k.news) with TrueType anti-aliased fonts (`stb_truetype`) + full MacRoman bitmap fallback, inline SVG rasterization, 2D affine CSS `transform`, CSS `mask-image`, smooth scrollbars with thumb drag & hold-to-repeat, PNG/JPEG/GIF/WebP images, HTML5 `<video>`/`<audio>` playback, and `QuickJS-ng` DOM scripting.
-  - Available **OS-Embedded (`MacWeb 7.5`)**, as a **Native 68000 App (`MacWeb 68k`)**, and as a **Standalone Browser (`browser/`)** cross-compiled for **Linux x64**, **Windows x64**, **Motorola m68k**, and **PowerPC 32-bit BE**.
+  - Renders modern HTTPS pages (Macintosh Repository in authentic Classic Mac mode, Wikipedia, Google, Hacker News, Wikimedia video) with TrueType anti-aliased fonts (`stb_truetype`) + full MacRoman bitmap fallback, inline SVG (`<radialGradient>`, `<clipPath>`, `<use>`, `<text>`), HTML5 `<canvas>` 2D (`createLinearGradient`, `drawImage`, `toDataURL`), `<iframe>`, `<dialog>`, `<datalist>`, `contenteditable`, CSS `min()`/`max()`/`clamp()`, `aspect-ratio`, `position: fixed`/`sticky`, `filter`, `clip-path`, `box-shadow: inset`, interactive text highlighting & copy, Find-in-Page (`Ctrl+F`/`Cmd+F`), Chrome-style **DevTools (`F12` / `about:console`)**, RFC 6265 cookies, and live `QuickJS-ng` DOM scripting (`URL`, `DOMParser`, `CustomEvent`, `fetch`, `localStorage`, `MutationObserver`, `ResizeObserver`, `structuredClone`).
+  - Available **OS-Embedded (`MacWeb 7.5`)**, as a **Native 68000 App (`MacWeb (68k)`)**, as a **Native PowerPC App (`MacWeb (PPC)`)**, and as a **Standalone Browser (`browser/`)** cross-compiled for **Linux x64**, **Windows x64**, **Motorola m68k**, **PowerPC 32-bit BE**, and **real Classic Mac OS (`MACWEB_REAL_MACOS=1`)**.
+- **Authentic Mac OS 7.5.5 Desktop & Desk Accessories**:
+  - Live dotted gray XOR window drag outlines, grow boxes, marquee rubber-band multi-select (`Shift+Click`), List View subfolder disclosure triangles, Get Info (`Cmd+I`), 7-color Labels, Duplicate (`Cmd+D`), italic Aliases (`Cmd+M`), Find File (`Cmd+F`), Balloon Help, Application Menu, Recent Apps/Docs submenus, **Chooser**, **Scrapbook**, **Key Caps**, **Alarm Clock**, 6-color **Stickies**, **SimpleText**, **Note Pad**, and 3-tab **Control Panels** (`General`, `Monitors & Sound`, `Memory`).
 - **Archive & Disk Loader**: Drag-and-drop or `--open` `.sit` (StuffIt 1–5), `.sea`, `.hqx` (BinHex), `.bin` (MacBinary), `.dsk`/`.img`/`.hfv` (HFS/MFS/DC42), and `.rsrc`, plus `--shared-dir` for persistent host folder volumes.
 - **High-Resolution Daily-Driver Mode (`1024×684`) & Mac II `640×480` 256-Color Mode**:
-  - Automatic mode selection (`1024×684` Hi-Res desktop, `640×480×8` Color QuickDraw for color apps, or `512×342` classic fallback), live Color/Monochrome toggle (`Ctrl+M`), and full-speed Turbo vs vintage 16 MHz Classic Speed modes.
+  - Automatic mode selection (`1024×684` Hi-Res desktop, `640×480×8` Color QuickDraw for color apps, or `512×342` classic fallback), live Color/Monochrome toggle (`Ctrl+M`), and persistent full-speed Turbo vs vintage 16 MHz Classic Speed modes (`classicmac.ini`).
 - **Hardware-Accelerated OpenGL Shader Pipeline (`Ctrl+G`)**:
   - 7 stackable GLSL CRT/phosphor shader modifiers + custom `.frag` loading (`shaders/example_night_phosphor.frag`).
-- **Multi-Viewport Debugger & Hex Memory Inspector (Dear ImGui Docking)**:
-  - **CPU & Registers Debugger (`Ctrl+D`)**: Live 68020 **and** PowerPC (`GPR0–31`, `PC/LR/CTR/CR/XER`) register view, disassembly, A-line/CFM trace, and `F10`/`F11` single/multi-instruction stepping.
+- **Multi-Viewport Dual-CPU Debugger, Browser DevTools & Hex Memory Inspector (Dear ImGui Docking)**:
+  - **68000 & PowerPC G3/604 Debugger (`Ctrl+D` / `Ctrl+P`)**: Tabbed 68k + PowerPC debugger with editable 32 GPRs & 32 FPRs, decoded `CR0..7`/`XER`/`LR`/`CTR`/`FPSCR`/`MSR`, live MIPS & `insns/f`, live disassembly with CFM import annotations & clickable PC breakpoints, zero-overhead 32-bit **Data Watchpoints**, `r1` call stack backchain, Jump-to-Memory buttons, and `F5`/`F8`/`Shift+F8`/`F10`/`F11` stepping.
   - **Main Memory Inspector (`Ctrl+E`)**: Live hex/ASCII viewer, search, and live memory editor across RAM/VRAM/ROM.
+  - **Browser DevTools (`F12`)**: Live Console JS REPL, Network inspector, and Elements DOM tree viewer.
 
 ---
 
@@ -77,7 +104,7 @@ Dependencies (`SDL2`, `Dear ImGui`, `GoogleTest`, `litehtml`, `QuickJS-ng`) are 
 
 ```bash
 make linux             # -> build-linux/classicmac (Linux x64)
-make test              # -> builds & runs all 115+ GoogleTest unit & emulator tests
+make test              # -> builds & runs all 213+ GoogleTest unit & emulator tests
 make win64             # -> build-win64/classicmac.exe (static MinGW-w64 x64 binary)
 make macweb-linux      # -> build-macweb-linux/macweb (Standalone TLS browser)
 make macweb-proxy      # -> build-macweb-proxy/macweb (Companion proxy browser)
@@ -110,7 +137,7 @@ CLI options:
 - `--shared-dir <folder>` — mount a host directory as a persistent Classic Mac volume
 - `--config <classicmac.ini>` — load/save emulator settings from a custom INI file
 - `--crt` / `--shader <file.frag>` / `--scanlines` / `--no-bezel` / `--scale <1|2|3>` / `--mute`
-- `--run-demo <browser|bounce|qd|moire|hello>` — boot directly into a built-in native 68000 app
+- `--run-demo <browser-ppc|mandelbrot-ppc|quickdraw-ppc|bounce-ppc|browser|bounce|qd|moire|hello>` — boot directly into a built-in native PowerPC or 68000 app
 - `--headless-screenshot <out.ppm> --frames <N>` — render headlessly to a PPM image
 
 ---

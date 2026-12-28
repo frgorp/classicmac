@@ -261,6 +261,28 @@ public:
     void stdComment(int16_t kind, int16_t dataSize, uint32_t dataHandle);
     int16_t stdTxMeas(int16_t byteCount, uint32_t textAddr, uint32_t infoPtr);
 
+    // --- QuickDraw PICT v2 Recording (OpenPicture / OpenCPicture / ClosePicture) ---
+    uint32_t openPicture(const MacRect& picFrame);
+    uint32_t openCPicture(uint32_t openCPicParamsPtr);
+    void closePicture();
+    bool isRecordingPicture() const { return picRecording_; }
+    void picRecordRGBForeColor(MacRGB16 rgb);
+    void picRecordRGBBackColor(MacRGB16 rgb);
+    void picRecordPenSize(int16_t w, int16_t h);
+    void picRecordPenMode(int16_t mode);
+    void picRecordPenPat(const Pattern& pat);
+    void picRecordBackPat(const Pattern& pat);
+    void picRecordRect(uint8_t verb, const MacRect& r, const Pattern* fillPat = nullptr);
+    void picRecordRRect(uint8_t verb, const MacRect& r, int16_t ovalW, int16_t ovalH, const Pattern* fillPat = nullptr);
+    void picRecordOval(uint8_t verb, const MacRect& r, const Pattern* fillPat = nullptr);
+    void picRecordArc(uint8_t verb, const MacRect& r, int16_t startAngle, int16_t arcAngle);
+    void picRecordLine(MacPoint fromPt, MacPoint toPt);
+    void picRecordText(int16_t txFont, int16_t txSize, uint8_t txFace, int16_t txMode,
+                       MacPoint penLoc, const std::string& text);
+    void picRecordCopyBits(uint32_t currentPort, uint32_t srcBitsPtr,
+                           const MacRect& srcRect, const MacRect& dstRect, int16_t mode);
+    void picRecordComment(int16_t kind, int16_t dataSize, const uint8_t* data);
+
     int16_t qdError() const { return lastQDErr_; }
     void setQDError(int16_t err) { lastQDErr_ = err; }
 
@@ -323,6 +345,19 @@ private:
     };
     BottleneckCallback bottleneckCb_;
     int bottleneckDepth_ = 0;
+
+    // PICT v2 Recording buffer state (OpenPicture / OpenCPicture / ClosePicture)
+    bool picRecording_ = false;
+    uint32_t picHandle_ = 0;
+    MacRect picFrame_{};
+    std::vector<uint8_t> picBuf_;
+    void picAlign2();
+    void picU8(uint8_t v);
+    void picU16(uint16_t v);
+    void picU32(uint32_t v);
+    void picRect(const MacRect& r);
+    void picPoint(MacPoint pt);
+    void picBytes(const void* data, size_t len);
 
     uint32_t createRectRegion(const MacRect& r);
     MacRect regionBBox(uint32_t rgnHandle) const;

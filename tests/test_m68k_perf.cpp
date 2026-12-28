@@ -842,5 +842,43 @@ TEST(M68kPerfTest, M68kPerfBenchmark) {
     }
 }
 
+TEST(M68kPerfTest, CursorFlickerGuardDebouncesBlitHidesPreservesSustainedAndBoot) {
+    CursorFlickerGuard guard;
+    const MacCursor& arrow = QuickDraw::standardCursor(CURSOR_ARROW);
+    const MacCursor& cross = QuickDraw::standardCursor(CURSOR_CROSS);
+    const PPCColorCursor* outCC = nullptr;
+
+    // Normal visible frame records last cursor
+    EXPECT_EQ(guard.filter(false, false, &cross, nullptr, &outCC), &cross);
+    EXPECT_TRUE(guard.cursorVisible);
+
+    // 1-frame and 2-frame transient HideCursor blips (DinoPark CopyBits blit) must NOT blink out!
+    const MacCursor* f1 = guard.filter(false, true, nullptr, nullptr, &outCC);
+    ASSERT_NE(f1, nullptr);
+    EXPECT_EQ(std::memcmp(f1, &cross, sizeof(MacCursor)), 0);
+    const MacCursor* f2 = guard.filter(false, true, nullptr, nullptr, &outCC);
+    ASSERT_NE(f2, nullptr);
+    EXPECT_EQ(std::memcmp(f2, &cross, sizeof(MacCursor)), 0);
+
+    // Returning to visible resets debounce counter cleanly
+    EXPECT_EQ(guard.filter(false, false, &arrow, nullptr, &outCC), &arrow);
+    EXPECT_EQ(guard.consecutiveHiddenFrames, 0);
+
+    // Sustained 3+ frame hide (Shufflepuck Cafe / Wolfenstein 3D) hides cursor cleanly!
+    EXPECT_NE(guard.filter(false, true, nullptr, nullptr, &outCC), nullptr);
+    EXPECT_NE(guard.filter(false, true, nullptr, nullptr, &outCC), nullptr);
+    EXPECT_EQ(guard.filter(false, true, nullptr, nullptr, &outCC), nullptr);
+    EXPECT_FALSE(guard.cursorVisible);
+    EXPECT_EQ(guard.filter(false, true, nullptr, nullptr, &outCC), nullptr);
+
+    // Reappears immediately on first unhidden frame
+    EXPECT_EQ(guard.filter(false, false, &arrow, nullptr, &outCC), &arrow);
+    EXPECT_TRUE(guard.cursorVisible);
+
+    // Booting always hides immediately with zero debounce
+    EXPECT_EQ(guard.filter(true, false, &arrow, nullptr, &outCC), nullptr);
+    EXPECT_FALSE(guard.cursorVisible);
+}
+
 } // namespace
 } // namespace mac

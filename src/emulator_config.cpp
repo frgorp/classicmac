@@ -104,6 +104,12 @@ bool EmulatorConfig::parseString(const std::string& content) {
                 if (!val.empty()) hostVolumeName = val;
             }
         }
+        if (section == "network" || section == "system" || section == "chooser" || section.empty()) {
+            if (key == "user_name" || key == "owner_name") userName = val;
+            else if (key == "appletalk_active" || key == "appletalk") appleTalkActive = parseBool(val, appleTalkActive);
+            else if (key == "chooser_driver") { if (!val.empty()) chooserDriver = val; }
+            else if (key == "chooser_device") { if (!val.empty()) chooserDevice = val; }
+        }
     }
     return true;
 }
@@ -148,7 +154,12 @@ std::string EmulatorConfig::serialize() const {
         << "[storage]\n"
         << "# Host directory bound as a persistent Classic Mac volume (leave empty to disable)\n"
         << "host_volume_dir = " << hostVolumeDir << "\n"
-        << "host_volume_name = " << (hostVolumeName.empty() ? "Shared HD" : hostVolumeName) << "\n";
+        << "host_volume_name = " << (hostVolumeName.empty() ? "Shared HD" : hostVolumeName) << "\n\n"
+        << "[network]\n"
+        << "user_name = " << userName << "\n"
+        << "appletalk_active = " << (appleTalkActive ? "true" : "false") << "\n"
+        << "chooser_driver = " << (chooserDriver.empty() ? "LaserWriter 8" : chooserDriver) << "\n"
+        << "chooser_device = " << (chooserDevice.empty() ? "LaserWriter Pro 630" : chooserDevice) << "\n";
     return oss.str();
 }
 

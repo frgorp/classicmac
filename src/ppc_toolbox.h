@@ -297,6 +297,8 @@ public:
     inline void retI32(int32_t v)  { cpu_.gpr[3] = static_cast<uint32_t>(v); }
     inline void retI16(int16_t v)  { cpu_.gpr[3] = static_cast<uint32_t>(static_cast<int32_t>(v)); }
     inline void retBool(bool v)    { cpu_.gpr[3] = v ? 1u : 0u; }
+    inline void retU64(uint64_t v) { cpu_.gpr[3] = static_cast<uint32_t>(v >> 32); cpu_.gpr[4] = static_cast<uint32_t>(v & 0xFFFFFFFFu); }
+    inline void retI64(int64_t v)  { retU64(static_cast<uint64_t>(v)); }
     inline void retF64(double d)   { cpu_.fpr[1] = d; }
     inline void retF32(float f)    { cpu_.fpr[1] = static_cast<double>(f); }
 
@@ -482,6 +484,34 @@ private:
     std::unordered_map<uint32_t, uint32_t> sndCallbacks_;
     std::unordered_map<uint32_t, PPCDoubleBufStream> doubleBufStreams_;
     uint32_t outputVolume_ = 0x01000100u;
+    uint32_t sysBeepVolume_ = 0x01000100u;
+    int16_t  sysBeepState_ = 1; // sysBeepEnable = 1
+
+    // Printing Manager state
+    bool     prOpen_    = false;
+    int16_t  prLastErr_ = 0;
+
+    // Component Manager built-in registry & open instances
+    struct PPCComponentDesc {
+        uint32_t id           = 0;
+        uint32_t type         = 0;
+        uint32_t subType      = 0;
+        uint32_t manufacturer = 0;
+        uint32_t flags        = 0;
+        uint32_t version      = 0x00010000u;
+        std::string name;
+        std::string info;
+    };
+    struct PPCComponentInstance {
+        uint32_t instId  = 0;
+        uint32_t compId  = 0;
+        uint32_t storage = 0;
+        int32_t  lastErr = 0;
+    };
+    std::vector<PPCComponentDesc> components_;
+    std::unordered_map<uint32_t, PPCComponentInstance> componentInstances_;
+    uint32_t nextComponentInstId_ = 0x00810001u;
+    void initBuiltinComponents();
 
     void pumpDoubleBufferStream(PPCDoubleBufStream& stream);
     void pumpDoubleBufferStreams();
