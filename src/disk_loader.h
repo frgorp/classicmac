@@ -35,17 +35,19 @@ struct MountedVolume {
 class DiskLoader {
 public:
     // Auto-detect and load a StuffIt (.sit/.sea), BinHex (.hqx), MacBinary (.bin),
-    // HFS/MFS disk image (.dsk/.img/.hfv/.image), or raw Resource Fork (.rsrc) from host disk.
+    // HFS/MFS/APM/DiskCopy 4.2 disk image (.dsk/.img/.hfv/.image), or raw Resource Fork (.rsrc).
     static bool loadFile(const std::string& path, MountedVolume& outVol, std::string& errorMsg);
 
     // Same auto-detection on an in-memory byte buffer.
     static bool loadBuffer(const std::vector<uint8_t>& raw, const std::string& filename,
                            MountedVolume& outVol, std::string& errorMsg);
 
-    // Individual parsers (also directly testable)
+    // Individual parsers (also directly testable).
+    // parseHFS and parseMFS transparently unwrap Disk Copy 4.2 headers and APM partitions.
     static bool parseMacBinary(const std::vector<uint8_t>& raw, MacFileRecord& outFile);
     static bool parseHFS(const std::vector<uint8_t>& raw, MountedVolume& outVol);
     static bool parseMFS(const std::vector<uint8_t>& raw, MountedVolume& outVol);
+    static bool unwrapDiskCopy42(const std::vector<uint8_t>& raw, std::vector<uint8_t>& outDiskData);
 };
 
 } // namespace mac

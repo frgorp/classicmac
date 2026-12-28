@@ -25,6 +25,7 @@ set_property(CACHE MACWEB_WIDGET_BACKEND PROPERTY STRINGS TOOLBOX_EMU QD_FLAT NA
 
 option(MACWEB_REAL_MACOS "Build native Classic Mac OS (Retro68 PowerPC / 68k) executable" OFF)
 option(MACWEB_HAS_MBEDTLS "Link mbedTLS for on-device Mode 3 HTTPS on Classic Mac OS (PPC)" OFF)
+option(MACWEB_HEADLESS_ONLY "Build standalone MacWeb without SDL2/OpenGL (headless CLI/cross targets)" OFF)
 
 set(CLASSICMAC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 
@@ -54,9 +55,10 @@ message(STATUS "  Widget Backend : ${MACWEB_WIDGET_BACKEND}")
 message(STATUS "  Real Mac OS    : ${MACWEB_REAL_MACOS}")
 message(STATUS "============================================================")
 
-# --- litehtml v0.9 (HTML/CSS layout + gumbo) ---
+# --- litehtml (Modern HTML/CSS layout: Grid, Flexbox, var(), calc(), SVG, gradients, shadows + gumbo) ---
 if(NOT TARGET litehtml)
     set(LITEHTML_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+    set(LITEHTML_ENABLE_LINT OFF CACHE BOOL "" FORCE)
     set(EXTERNAL_GUMBO OFF CACHE BOOL "" FORCE)
     if(EXISTS "${CLASSICMAC_ROOT}/.deps/litehtml/CMakeLists.txt")
         set(FETCHCONTENT_SOURCE_DIR_LITEHTML "${CLASSICMAC_ROOT}/.deps/litehtml" CACHE PATH "" FORCE)
@@ -64,7 +66,7 @@ if(NOT TARGET litehtml)
     FetchContent_Declare(
         litehtml
         GIT_REPOSITORY https://github.com/litehtml/litehtml.git
-        GIT_TAG        v0.9
+        GIT_TAG        13a32c7e366eb5cabf024e831be34b4047003777
         GIT_SHALLOW    TRUE
     )
     FetchContent_MakeAvailable(litehtml)
@@ -150,6 +152,10 @@ elseif(WIN32)
 else()
     find_package(Threads REQUIRED)
     target_link_libraries(macweb_core PUBLIC ${CMAKE_DL_LIBS} m Threads::Threads)
+    # 32-bit targets (m68k, 32-bit PowerPC, ARM, MIPS) need libatomic for 64-bit std::atomic / QuickJS Atomics
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(m68k|powerpc|ppc|arm|mips)")
+        target_link_libraries(macweb_core PUBLIC atomic)
+    endif()
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -167,6 +173,15 @@ if(MACWEB_REAL_MACOS)
         add_executable(macweb "${CMAKE_CURRENT_SOURCE_DIR}/ppc_macos_main.cpp")
     endif()
     target_link_libraries(macweb PRIVATE macweb_core)
+elseif(MACWEB_HEADLESS_ONLY)
+    add_executable(macweb "${CMAKE_CURRENT_SOURCE_DIR}/macweb_main.cpp")
+    target_include_directories(macweb PRIVATE "${STB_INC_DIR}")
+    target_link_libraries(macweb PRIVATE macweb_core)
+    target_compile_definitions(macweb PRIVATE MACWEB_HEADLESS_ONLY=1)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(macweb PRIVATE -Wall -Wextra -Wno-unused-parameter -ffunction-sections -fdata-sections)
+        target_link_options(macweb PRIVATE -Wl,--gc-sections)
+    endif()
 else()
     # Static SDL2 for desktop standalone MacWeb
     if(NOT TARGET SDL2::SDL2-static)
@@ -175,7 +190,7 @@ else()
         set(SDL_TEST OFF CACHE BOOL "" FORCE)
         set(SDL2_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
         set(SDL2_DISABLE_UNINSTALL ON CACHE BOOL "" FORCE)
-        set(SDL_AUDIO OFF CACHE BOOL "" FORCE)
+        set(SDL_AUDIO ON CACHE BOOL "" FORCE)
         set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
         set(SDL_JOYSTICK OFF CACHE BOOL "" FORCE)
         set(SDL_VIRTUAL_JOYSTICK OFF CACHE BOOL "" FORCE)
@@ -210,6 +225,7 @@ else()
     endif()
 
     add_executable(macweb "${CMAKE_CURRENT_SOURCE_DIR}/macweb_main.cpp")
+    target_include_directories(macweb PRIVATE "${STB_INC_DIR}")
     target_link_libraries(macweb PRIVATE macweb_core SDL2::SDL2-static)
     target_compile_definitions(macweb PRIVATE SDL_MAIN_HANDLED)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

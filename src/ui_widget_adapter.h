@@ -30,18 +30,24 @@ struct WidgetPaintState {
     bool checked = false;
     bool enabled = true;
     bool pressed = false;
+
+    // Optional CSS author styling hints (defaults preserve Classic Mac chrome & all tests!)
+    bool hasAuthorStyle = false;
+    bool hasBgColor = false;
+    RGBColor bgColor{255, 255, 255};
+    uint8_t bgAlpha = 255;
+    bool hasBorder = true;
+    RGBColor borderColor{118, 118, 118};
+    int borderWidth = 1;
+    int borderRadius = 0;
+    bool hasTextColor = false;
+    RGBColor textColor{0, 0, 0};
+    float fontSizePx = 13.0f;
 };
 
 // =========================================================================
 // Pluggable UI Widget Framework Adapter (IWidgetFramework)
 // =========================================================================
-// Allows switching UI widget rendering/input toolkits at compile-time OR
-// runtime without changing HTML/CSS layout or browser form logic:
-//   - MacToolboxWidgetAdapter    (Mac OS Control Manager + TextEdit emulation;
-//                                 same API/records as the real Toolbox)
-//   - QuickDrawFlatWidgetAdapter (minimal flat theme, proves the seam works)
-//   - Your own: subclass IWidgetFramework and call
-//     WebEngine::setWidgetFramework(std::make_unique<MyAdapter>()).
 class IWidgetFramework {
 public:
     virtual ~IWidgetFramework() = default;
@@ -92,7 +98,6 @@ public:
     bool handleTextKey(std::string& value, size_t& cursor, uint8_t ascii, bool multiline) const override;
 };
 
-// Factory helpers. parseWidgetBackend() accepts "toolbox" or "flat" (used by --widgets=).
 std::unique_ptr<IWidgetFramework> createWidgetFramework(MacWebWidgetBackend kind);
 std::unique_ptr<IWidgetFramework> createDefaultWidgetFramework();
 bool parseWidgetBackend(const std::string& name, MacWebWidgetBackend& out);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "memory.h"
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -18,6 +19,42 @@ namespace sr {
     static constexpr uint16_t T = 0x8000; // Trace
 }
 
+namespace detail {
+constexpr std::array<uint8_t, 256> makeM68kCondTable() {
+    std::array<uint8_t, 256> t{};
+    for (int cc = 0; cc < 16; ++cc) {
+        for (int f = 0; f < 16; ++f) {
+            bool c = (f & 1) != 0;
+            bool v = (f & 2) != 0;
+            bool z = (f & 4) != 0;
+            bool n = (f & 8) != 0;
+            bool r = false;
+            switch (cc) {
+                case 0x0: r = true; break;                  // T
+                case 0x1: r = false; break;                 // F
+                case 0x2: r = !c && !z; break;              // HI
+                case 0x3: r = c || z; break;                // LS
+                case 0x4: r = !c; break;                    // CC / HS
+                case 0x5: r = c; break;                     // CS / LO
+                case 0x6: r = !z; break;                    // NE
+                case 0x7: r = z; break;                     // EQ
+                case 0x8: r = !v; break;                    // VC
+                case 0x9: r = v; break;                     // VS
+                case 0xA: r = !n; break;                    // PL
+                case 0xB: r = n; break;                     // MI
+                case 0xC: r = (n == v); break;              // GE
+                case 0xD: r = (n != v); break;              // LT
+                case 0xE: r = !z && (n == v); break;        // GT
+                case 0xF: r = z || (n != v); break;         // LE
+            }
+            t[static_cast<size_t>((cc << 4) | f)] = r ? 1 : 0;
+        }
+    }
+    return t;
+}
+inline constexpr std::array<uint8_t, 256> kM68kCondTable = makeM68kCondTable();
+} // namespace detail
+
 class M68kCPU {
 public:
     using TrapHandler = std::function<void(uint16_t opcode, M68kCPU& cpu)>;
@@ -30,8 +67,11 @@ public:
     // Execute a single 68000 instruction; returns approximate cycle count
     int step();
 
-    // Execute up to maxInstructions (stops early if halted or stopped)
+    // Execute up to maxInstructions (stops immediately if halted or yieldRequested)
     int run(int maxInstructions);
+
+    // Cooperative yield hook for Toolbox idle traps (_WaitNextEvent/_GetNextEvent/_ModalDialog)
+    void requestYield() { yieldRequested = true; }
 
     // Registers
     uint32_t d[8] = {};
@@ -42,9 +82,11 @@ public:
     uint32_t ssp = 0;
 
     bool halted = false;
+    bool yieldRequested = false;
     uint64_t totalInstructions = 0;
     uint64_t totalCycles = 0;
     uint32_t zeroOpRun_ = 0;
+    uint64_t lastZeroInsn_ = ~0ull;
     std::string lastError;
 
     // Ring buffer of last 16 executed (PC, opcode) pairs for instant fault diagnosis
@@ -53,21 +95,40 @@ public:
     uint32_t tracePos = 0;
     std::string formatRecentTrace(int maxEntries = 6) const;
 
-    // Stack helpers (big-endian on A7)
-    void push16(uint16_t val);
-    void push32(uint32_t val);
-    uint16_t pop16();
-    uint32_t pop32();
+    // Inline stack helpers (big-endian on A7 — hot in every Pascal Toolbox trap!)
+    inline void push16(uint16_t val) {
+        a[7] -= 2;
+        mem_.write16(a[7], val);
+    }
 
-    // Condition code helpers
-    bool flagC() const { return (sr & sr::C) != 0; }
-    bool flagV() const { return (sr & sr::V) != 0; }
-    bool flagZ() const { return (sr & sr::Z) != 0; }
-    bool flagN() const { return (sr & sr::N) != 0; }
-    bool flagX() const { return (sr & sr::X) != 0; }
-    void setFlag(uint16_t mask, bool v) { if (v) sr |= mask; else sr &= ~mask; }
+    inline void push32(uint32_t val) {
+        a[7] -= 4;
+        mem_.write32(a[7], val);
+    }
+
+    inline uint16_t pop16() {
+        uint16_t v = mem_.read16(a[7]);
+        a[7] += 2;
+        return v;
+    }
+
+    inline uint32_t pop32() {
+        uint32_t v = mem_.read32(a[7]);
+        a[7] += 4;
+        return v;
+    }
+
+    // Condition code helpers (branchless 256-byte LUT for evalCond!)
+    inline bool flagC() const { return (sr & sr::C) != 0; }
+    inline bool flagV() const { return (sr & sr::V) != 0; }
+    inline bool flagZ() const { return (sr & sr::Z) != 0; }
+    inline bool flagN() const { return (sr & sr::N) != 0; }
+    inline bool flagX() const { return (sr & sr::X) != 0; }
+    inline void setFlag(uint16_t mask, bool v) { if (v) sr |= mask; else sr &= static_cast<uint16_t>(~mask); }
     void setNZ(uint32_t val, int size); // size: 1, 2, 4
-    bool evalCond(uint8_t cc) const;
+    inline bool evalCond(uint8_t cc) const {
+        return detail::kM68kCondTable[((cc & 0xFu) << 4) | (sr & 0xFu)] != 0;
+    }
 
     // Disassembler for live 68000 debugger
     std::string disassemble(uint32_t addr, uint32_t* nextAddr = nullptr) const;
@@ -89,8 +150,17 @@ private:
         uint32_t immVal = 0;
     };
 
-    uint16_t fetch16();
-    uint32_t fetch32();
+    inline uint16_t fetch16() {
+        uint16_t v = mem_.read16(pc);
+        pc = (pc + 2u) & 0x00FFFFFFu;
+        return v;
+    }
+
+    inline uint32_t fetch32() {
+        uint32_t v = mem_.read32(pc);
+        pc = (pc + 4u) & 0x00FFFFFFu;
+        return v;
+    }
 
     EA decodeEA(uint8_t mode, uint8_t reg, int size);
     uint32_t readEA(const EA& ea, int size);
@@ -100,18 +170,18 @@ private:
     uint32_t doAdd(uint32_t dst, uint32_t src, int size, bool withX);
     uint32_t doSub(uint32_t dst, uint32_t src, int size, bool withX, bool setX = true);
 
-    void execGroup0(uint16_t op); // Bit manipulation / MOVEP / Immediate
-    void execMove(uint16_t op, int size);
-    void execGroup4(uint16_t op); // Miscellaneous
-    void execGroup5(uint16_t op); // ADDQ / SUBQ / Scc / DBcc
-    void execGroup6(uint16_t op); // Bcc / BRA / BSR
-    void execGroup7(uint16_t op); // MOVEQ
-    void execGroup8(uint16_t op); // OR / DIV / SBCD
-    void execGroup9(uint16_t op); // SUB / SUBX / SUBA
-    void execGroupB(uint16_t op); // CMP / EOR / CMPA / CMPM
-    void execGroupC(uint16_t op); // AND / MUL / ABCD / EXG
-    void execGroupD(uint16_t op); // ADD / ADDX / ADDA
-    void execGroupE(uint16_t op); // Shift / Rotate
+    // Cold/rare instruction helpers (kept out of hot run() loop frame!)
+    void faultInvalidPC(uint32_t opPC);
+    void faultZeroRun(uint32_t opPC);
+    void faultFLine(uint16_t op, uint32_t opPC);
+    void execSlow(uint16_t op, uint32_t opPC);
+    void execGroup0Misc(uint16_t op);
+    void execGroup4Misc(uint16_t op);
+    void execGroup8Misc(uint16_t op);
+    void execBitfield(uint16_t op);
+    void execMovem(uint16_t op);
+    void execMovep(uint16_t op);
+    void execAbcd(uint16_t op);
 };
 
 } // namespace mac

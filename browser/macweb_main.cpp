@@ -7,13 +7,29 @@
 #include "http_client.h"
 #include "web_engine.h"
 
-#include <SDL.h>
-#include <SDL_opengl.h>
+#if !defined(MACWEB_HEADLESS_ONLY)
+#  include <SDL.h>
+#  include <SDL_opengl.h>
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include <stb_image_write.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -27,12 +43,25 @@ static void printUsage(const char* argv0) {
 #if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
     std::printf("  --proxy <url>            Override Mode 1 companion proxy URL (default: %s)\n", MACWEB_DEFAULT_PROXY_URL);
 #endif
+    std::printf("  --url <url>              Initial URL to navigate to\n");
+    std::printf("  --width <px>             Viewport / window width (default: 1024)\n");
+    std::printf("  --height <px>            Viewport / window height (default: 768 headless, 684 GUI)\n");
+    std::printf("  --wait-ms <ms>           Headless wait budget for page/images/media (default: 4000)\n");
+    std::printf("  --screenshot <file>      Headless mode: render page and save PNG or PPM screenshot\n");
+    std::printf("  --chrome                 Include MacWeb toolbar & status bar in headless screenshot\n");
+    std::printf("  --scroll <px>            Scroll vertically by <px> before capturing headless screenshot\n");
+    std::printf("  --click <x,y>            Click at viewport coordinate (x,y) before final screenshot\n");
+    std::printf("  --type <text>            Type text into focused input before final screenshot\n");
+    std::printf("  --enter                  Press Enter after --type and wait for navigation\n");
+    std::printf("  --play-video             Start playback of first <video> and wait for decoded frames\n");
     std::printf("  --widgets toolbox|flat   Select UI widget framework adapter at startup\n");
     std::printf("  --mono                   Start in 1-bit Classic Monochrome mode\n");
     std::printf("  --classic-res            Start in Classic 512x342 resolution (default: 1024x684 Hi-Res)\n");
+    std::printf("  --no-js                  Disable embedded QuickJS JavaScript engine\n");
     std::printf("  --help                   Show this help message\n");
 }
 
+#if !defined(MACWEB_HEADLESS_ONLY)
 static uint8_t sdlKeyToMacAscii(SDL_Keycode sym) {
     switch (sym) {
         case SDLK_BACKSPACE: return 8;
@@ -52,6 +81,7 @@ static uint8_t sdlKeyToMacAscii(SDL_Keycode sym) {
         default:             return 0;
     }
 }
+#endif
 
 struct MacWebToolbar {
     mac::toolbox_ui::ControlRef btnBack;
@@ -97,6 +127,101 @@ struct MacWebToolbar {
     }
 };
 
+static bool saveScreenshotFile(const std::string& path, int w, int h, const uint8_t* rgb) {
+    if (path.size() >= 4 &&
+        (path.compare(path.size() - 4, 4, ".ppm") == 0 || path.compare(path.size() - 4, 4, ".PPM") == 0)) {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f) return false;
+        std::fprintf(f, "P6\n%d %d\n255\n", w, h);
+        std::fwrite(rgb, 1, static_cast<size_t>(w) * h * 3, f);
+        std::fclose(f);
+        return true;
+    }
+    return stbi_write_png(path.c_str(), w, h, 3, rgb, w * 3) != 0;
+}
+
+static void extractFramebufferRGB(const mac::Memory& mem, const mac::QuickDraw& qd,
+                                  int fbW, int fbH, std::vector<uint8_t>& rgbBuf) {
+    rgbBuf.resize(static_cast<size_t>(fbW) * fbH * 3);
+    if (qd.colorMode()) {
+        std::memcpy(rgbBuf.data(), qd.colorFramebuffer(), rgbBuf.size());
+    } else {
+        const uint8_t* fb = mem.framebuffer();
+        int rb = static_cast<int>(mem.screenRowBytes());
+        for (int y = 0; y < fbH; ++y) {
+            for (int x = 0; x < fbW; ++x) {
+                uint8_t v = (fb[y * rb + (x >> 3)] & (0x80u >> (x & 7))) ? 0 : 255;
+                size_t o = static_cast<size_t>((y * fbW + x) * 3);
+                rgbBuf[o] = rgbBuf[o + 1] = rgbBuf[o + 2] = v;
+            }
+        }
+    }
+}
+
+static void paintChrome(mac::QuickDraw& qd, MacWebToolbar& bar, mac::WebEngine& web,
+                        int fbW, int fbH, int toolbarH, int statusH, const mac::MacRect& vp) {
+    qd.resetClip();
+    qd.setOrigin(0, 0);
+    qd.penNormal();
+    qd.clearScreen(false);
+
+    mac::MacRect topR = {0, 0, static_cast<int16_t>(toolbarH), static_cast<int16_t>(fbW)};
+    if (qd.colorMode()) qd.fillRectRGB(topR, {226, 228, 238});
+    else qd.fillRect(topR, mac::QuickDraw::PAT_WHITE);
+    qd.setForeColor({0, 0, 0});
+    qd.moveTo(0, static_cast<int16_t>(toolbarH - 1));
+    qd.lineTo(static_cast<int16_t>(fbW), static_cast<int16_t>(toolbarH - 1));
+
+    using namespace mac::toolbox_ui;
+    Draw1Control(qd, bar.btnBack);
+    Draw1Control(qd, bar.btnFwd);
+    Draw1Control(qd, bar.btnReload);
+    Draw1Control(qd, bar.btnHome);
+    Draw1Control(qd, bar.btnAbout);
+    Draw1Control(qd, bar.btnJs);
+    if (bar.btnWidgets) Draw1Control(qd, bar.btnWidgets);
+    Draw1Control(qd, bar.btnGo);
+
+    qd.state().txFont = mac::FONT_CHICAGO;
+    qd.state().txFace = mac::STYLE_PLAIN;
+    qd.state().txMode = mac::srcOr;
+    qd.drawStringAt(8, 39, "URL:");
+    TEUpdate(qd, bar.urlEdit, "Enter URL (e.g. https://www.google.ca/)");
+
+    web.render(vp, true);
+
+    mac::MacRect stR = {static_cast<int16_t>(fbH - statusH), 0,
+                        static_cast<int16_t>(fbH), static_cast<int16_t>(fbW)};
+    if (qd.colorMode()) qd.fillRectRGB(stR, {226, 228, 238});
+    else qd.fillRect(stR, mac::QuickDraw::PAT_WHITE);
+    qd.setForeColor({0, 0, 0});
+    qd.moveTo(0, static_cast<int16_t>(fbH - statusH));
+    qd.lineTo(static_cast<int16_t>(fbW), static_cast<int16_t>(fbH - statusH));
+    qd.state().txFont = mac::FONT_GENEVA;
+    auto info = web.buildInfo();
+    std::string statusLine = web.statusText() + "   |   " + info.modeShortLabel() +
+                             "   |   Widgets: " + info.activeWidgetBackend;
+    qd.drawStringAt(6, static_cast<int16_t>(fbH - 5), statusLine);
+}
+
+static void waitForPageAndResources(mac::WebEngine& web, int maxMs) {
+    auto start = std::chrono::steady_clock::now();
+    auto deadline = start + std::chrono::milliseconds(std::max(200, maxMs));
+    // Phase 1: wait for main document HTTP navigation to finish
+    while (web.isLoading() && std::chrono::steady_clock::now() < deadline) {
+        web.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    web.poll();
+    // Phase 2: wait for images / subresources
+    int remaining = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now()).count());
+    if (remaining > 50) {
+        web.waitForImages(remaining);
+    }
+    web.poll();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -109,7 +234,18 @@ int main(int argc, char** argv) {
 #endif
     bool colorMode = true;
     bool hiRes = true;
+    bool jsEnabled = true;
     std::string startUrl = "about:home";
+    std::string screenshotPath;
+    bool showChromeInHeadless = false;
+    int reqWidth = 0;
+    int reqHeight = 0;
+    int waitMs = 4000;
+    int scrollOffset = 0;
+    std::vector<std::pair<int, int>> clicks;
+    std::string typeText;
+    bool pressEnter = false;
+    bool playVideo = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -131,12 +267,41 @@ int main(int argc, char** argv) {
         }
         if (arg == "--proxy" && i + 1 < argc) {
             startProxy = argv[++i];
+        } else if (arg == "--url" && i + 1 < argc) {
+            startUrl = argv[++i];
+        } else if (arg == "--width" && i + 1 < argc) {
+            reqWidth = std::clamp(std::atoi(argv[++i]), 320, 2048);
+        } else if (arg == "--height" && i + 1 < argc) {
+            reqHeight = std::clamp(std::atoi(argv[++i]), 240, 2048);
+        } else if (arg == "--wait-ms" && i + 1 < argc) {
+            waitMs = std::clamp(std::atoi(argv[++i]), 100, 60000);
+        } else if (arg == "--screenshot" && i + 1 < argc) {
+            screenshotPath = argv[++i];
+        } else if (arg == "--chrome") {
+            showChromeInHeadless = true;
+        } else if (arg == "--no-chrome") {
+            showChromeInHeadless = false;
+        } else if (arg == "--scroll" && i + 1 < argc) {
+            scrollOffset = std::max(0, std::atoi(argv[++i]));
+        } else if (arg == "--click" && i + 1 < argc) {
+            int cx = 0, cy = 0;
+            if (std::sscanf(argv[++i], "%d,%d", &cx, &cy) == 2) {
+                clicks.push_back({cx, cy});
+            }
+        } else if (arg == "--type" && i + 1 < argc) {
+            typeText = argv[++i];
+        } else if (arg == "--enter") {
+            pressEnter = true;
+        } else if (arg == "--play-video") {
+            playVideo = true;
         } else if (arg == "--widgets" && i + 1 < argc) {
             mac::parseWidgetBackend(argv[++i], startWidgets);
         } else if (arg == "--mono") {
             colorMode = false;
         } else if (arg == "--classic-res") {
             hiRes = false;
+        } else if (arg == "--no-js") {
+            jsEnabled = false;
         } else if (!arg.empty() && arg[0] != '-') {
             startUrl = arg;
         }
@@ -144,18 +309,140 @@ int main(int argc, char** argv) {
 
     mac::HttpClient::setProxyUrl(startProxy);
 
-    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
-        std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
-        return 1;
+    // =========================================================================
+    // Pure Headless Screenshot Mode (zero SDL2 / OpenGL / X11 required!)
+    // =========================================================================
+    if (!screenshotPath.empty()) {
+        int fbW = (reqWidth > 0) ? reqWidth : (hiRes ? 1024 : 512);
+        int fbH = (reqHeight > 0) ? reqHeight : (hiRes ? 768 : 342);
+
+        mac::Memory mem;
+        mac::QuickDraw qd(mem);
+        qd.setDisplayMode(fbW, fbH, colorMode ? 24 : 1);
+        qd.setColorMode(colorMode);
+
+        mac::WebEngine web(qd);
+        web.setJsEnabled(jsEnabled);
+        web.setWidgetBackend(startWidgets);
+
+        const int TOOLBAR_H = 48;
+        const int STATUS_H  = 18;
+        mac::MacRect vp = showChromeInHeadless
+            ? mac::MacRect{static_cast<int16_t>(TOOLBAR_H), 0,
+                           static_cast<int16_t>(fbH - STATUS_H), static_cast<int16_t>(fbW)}
+            : mac::MacRect{0, 0, static_cast<int16_t>(fbH), static_cast<int16_t>(fbW)};
+
+        web.navigate(startUrl, true);
+        waitForPageAndResources(web, waitMs);
+
+        // Initial render so layout & hitboxes are computed
+        qd.resetClip();
+        qd.setOrigin(0, 0);
+        qd.clearScreen(false);
+        web.render(vp, showChromeInHeadless);
+
+        // Replay optional headless interactions (--click / --type / --enter / --scroll)
+        for (const auto& pt : clicks) {
+            web.handleClick(pt.first, pt.second, vp, showChromeInHeadless);
+            waitForPageAndResources(web, std::min(waitMs, 2500));
+            web.render(vp, showChromeInHeadless);
+        }
+        if (!typeText.empty()) {
+            for (char ch : typeText) {
+                web.handleKeyDown(static_cast<uint8_t>(ch), false, false);
+            }
+            if (pressEnter) {
+                web.handleKeyDown('\r', false, false);
+                waitForPageAndResources(web, waitMs);
+            }
+        }
+        if (scrollOffset > 0) {
+            web.scrollTo(scrollOffset);
+        }
+        if (playVideo) {
+            bool gotFrame = web.playFirstVideo(std::max(waitMs, 5000));
+            std::printf("Video playback start: gotFrame=%s (mediaElements=%d)\n",
+                        gotFrame ? "true" : "false", web.mediaElementCount());
+            // Let a few frames advance so we capture a rich mid-video frame!
+            if (gotFrame) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            }
+        }
+
+        // Wait one more brief beat if any late images or video frames arrived after click/scroll
+        web.poll();
+        if (showChromeInHeadless) {
+            MacWebToolbar bar;
+            std::string widLbl = (web.widgetFramework().backendKind() == mac::MacWebWidgetBackend::QuickDrawFlat)
+                                     ? "UI: Flat QD" : "UI: Toolbox";
+            bar.layout(fbW, web.jsEnabled(), widLbl);
+            mac::toolbox_ui::TESetText(bar.urlEdit, web.currentUrl());
+            paintChrome(qd, bar, web, fbW, fbH, TOOLBAR_H, STATUS_H, vp);
+        } else {
+            qd.resetClip();
+            qd.setOrigin(0, 0);
+            qd.penNormal();
+            qd.clearScreen(false);
+            web.render(vp, false);
+        }
+
+        std::vector<uint8_t> rgbBuf;
+        extractFramebufferRGB(mem, qd, fbW, fbH, rgbBuf);
+        if (!saveScreenshotFile(screenshotPath, fbW, fbH, rgbBuf.data())) {
+            std::fprintf(stderr, "Failed to save screenshot to %s\n", screenshotPath.c_str());
+            return 1;
+        }
+        std::printf("Saved %dx%d screenshot: %s | title=\"%s\" | images=%d | contentH=%d | status=\"%s\"\n",
+                    fbW, fbH, screenshotPath.c_str(), web.pageTitle().c_str(),
+                    web.loadedImageCount(), web.contentHeight(), web.statusText().c_str());
+        return 0;
+    }
+
+#if defined(MACWEB_HEADLESS_ONLY)
+    std::fprintf(stderr, "This MacWeb build was compiled with MACWEB_HEADLESS_ONLY=ON.\n"
+                         "Pass --screenshot <out.png> --url <url> or --version.\n");
+    return 1;
+#else
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) != 0) {
+        if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+            std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+            return 1;
+        }
     }
 
     mac::Memory mem;
     mac::QuickDraw qd(mem);
+    if (reqWidth > 0 || reqHeight > 0) {
+        int w = (reqWidth > 0) ? reqWidth : (hiRes ? 1024 : 512);
+        int h = (reqHeight > 0) ? reqHeight : (hiRes ? 684 : 342);
+        qd.setDisplayMode(w, h, colorMode ? 24 : 1);
+    } else {
+        qd.setHiResMode(hiRes);
+    }
     qd.setColorMode(colorMode);
-    qd.setHiResMode(hiRes);
 
     mac::WebEngine web(qd);
+    web.setJsEnabled(jsEnabled);
     web.setWidgetBackend(startWidgets);
+
+    SDL_AudioDeviceID audioDev = 0;
+    if (SDL_WasInit(SDL_INIT_AUDIO) != 0) {
+        SDL_AudioSpec want{}, have{};
+        want.freq = 44100;
+        want.format = AUDIO_S16SYS;
+        want.channels = 2;
+        want.samples = 2048;
+        audioDev = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+        if (audioDev != 0) {
+            SDL_PauseAudioDevice(audioDev, 0);
+            web.onAudioPcm = [audioDev](const int16_t* samples, size_t count, int, int) {
+                if (samples && count > 0 && SDL_GetQueuedAudioSize(audioDev) < 44100 * 4) {
+                    SDL_QueueAudio(audioDev, samples, static_cast<Uint32>(count * sizeof(int16_t)));
+                }
+            };
+        }
+    }
+
     web.navigate(startUrl, true);
 
     int fbW = qd.screenWidth();
@@ -211,8 +498,13 @@ int main(int argc, char** argv) {
     auto mapWindowToFB = [&](int wx, int wy, int& fx, int& fy) {
         int ww = fbW, wh = fbH;
         SDL_GetWindowSize(win, &ww, &wh);
-        fx = (ww > 0) ? (wx * fbW) / ww : wx;
-        fy = (wh > 0) ? (wy * fbH) / wh : wy;
+        if (ww > 0 && wh > 0) {
+            fx = std::clamp(static_cast<int>(((static_cast<double>(wx) + 0.5) * fbW) / ww), 0, fbW - 1);
+            fy = std::clamp(static_cast<int>(((static_cast<double>(wy) + 0.5) * fbH) / wh), 0, fbH - 1);
+        } else {
+            fx = std::clamp(wx, 0, fbW - 1);
+            fy = std::clamp(wy, 0, fbH - 1);
+        }
     };
 
     while (running) {
@@ -387,66 +679,8 @@ int main(int argc, char** argv) {
 
         if (dirty) {
             dirty = false;
-            qd.resetClip();
-            qd.setOrigin(0, 0);
-            qd.penNormal();
-            qd.clearScreen(false);
-
-            // Top Classic Mac OS 7.5.5 toolbar strip rendered via MacToolbox UI emulation!
-            mac::MacRect topR = {0, 0, static_cast<int16_t>(TOOLBAR_H), static_cast<int16_t>(fbW)};
-            if (qd.colorMode()) qd.fillRectRGB(topR, {226, 228, 238});
-            else qd.fillRect(topR, mac::QuickDraw::PAT_WHITE);
-            qd.setForeColor({0, 0, 0});
-            qd.moveTo(0, static_cast<int16_t>(TOOLBAR_H - 1));
-            qd.lineTo(static_cast<int16_t>(fbW), static_cast<int16_t>(TOOLBAR_H - 1));
-
-            using namespace mac::toolbox_ui;
-            Draw1Control(qd, bar.btnBack);
-            Draw1Control(qd, bar.btnFwd);
-            Draw1Control(qd, bar.btnReload);
-            Draw1Control(qd, bar.btnHome);
-            Draw1Control(qd, bar.btnAbout);
-            Draw1Control(qd, bar.btnJs);
-            if (bar.btnWidgets) Draw1Control(qd, bar.btnWidgets);
-            Draw1Control(qd, bar.btnGo);
-
-            qd.state().txFont = mac::FONT_CHICAGO;
-            qd.state().txFace = mac::STYLE_PLAIN;
-            qd.state().txMode = mac::srcOr;
-            qd.drawStringAt(8, 39, "URL:");
-            TEUpdate(qd, bar.urlEdit, "Enter URL (e.g. https://www.google.ca/)");
-
-            // Render web page + scrollbar
-            web.render(pageViewport(), true);
-
-            // Bottom status strip showing active Mode (1 or 3) & widget adapter
-            mac::MacRect stR = {static_cast<int16_t>(fbH - STATUS_H), 0,
-                                static_cast<int16_t>(fbH), static_cast<int16_t>(fbW)};
-            if (qd.colorMode()) qd.fillRectRGB(stR, {226, 228, 238});
-            else qd.fillRect(stR, mac::QuickDraw::PAT_WHITE);
-            qd.setForeColor({0, 0, 0});
-            qd.moveTo(0, static_cast<int16_t>(fbH - STATUS_H));
-            qd.lineTo(static_cast<int16_t>(fbW), static_cast<int16_t>(fbH - STATUS_H));
-            qd.state().txFont = mac::FONT_GENEVA;
-            auto info = web.buildInfo();
-            std::string statusLine = web.statusText() + "   |   " + info.modeShortLabel() +
-                                     "   |   Widgets: " + info.activeWidgetBackend;
-            qd.drawStringAt(6, static_cast<int16_t>(fbH - 5), statusLine);
-
-            // Present framebuffer to OpenGL quad
-            if (qd.colorMode()) {
-                std::memcpy(rgbBuf.data(), qd.colorFramebuffer(), rgbBuf.size());
-            } else {
-                const uint8_t* fb = mem.framebuffer();
-                int rb = static_cast<int>(mem.screenRowBytes());
-                for (int y = 0; y < fbH; ++y) {
-                    for (int x = 0; x < fbW; ++x) {
-                        uint8_t v = (fb[y * rb + (x >> 3)] & (0x80u >> (x & 7))) ? 0 : 255;
-                        size_t o = static_cast<size_t>((y * fbW + x) * 3);
-                        rgbBuf[o] = rgbBuf[o + 1] = rgbBuf[o + 2] = v;
-                    }
-                }
-            }
+            paintChrome(qd, bar, web, fbW, fbH, TOOLBAR_H, STATUS_H, pageViewport());
+            extractFramebufferRGB(mem, qd, fbW, fbH, rgbBuf);
 
             int dw = fbW, dh = fbH;
             SDL_GL_GetDrawableSize(win, &dw, &dh);
@@ -472,10 +706,13 @@ int main(int argc, char** argv) {
         }
     }
 
+    web.stopAllMedia();
+    if (audioDev != 0) SDL_CloseAudioDevice(audioDev);
     glDeleteTextures(1, &tex);
     SDL_StopTextInput();
     SDL_GL_DeleteContext(glCtx);
     SDL_DestroyWindow(win);
     SDL_Quit();
     return 0;
+#endif
 }

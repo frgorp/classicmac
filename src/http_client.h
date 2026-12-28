@@ -30,9 +30,16 @@ public:
     static void setProxyUrl(const std::string& proxyUrl);
     static std::string proxyUrl();
 
+    // Active browser User-Agent string (modern desktop Chrome UA by default on desktop builds)
+    static const std::string& userAgent();
+    static void setUserAgent(const std::string& ua);
+
     // Perform an HTTP/HTTPS GET or POST (application/x-www-form-urlencoded) request
     // (automatically retains cookies across navigations & redirects)
     static HttpResponse get(const std::string& url, int timeoutSec = 15);
+    static HttpResponse getWithReferer(const std::string& url, const std::string& referer, int timeoutSec = 15);
+    static HttpResponse getCached(const std::string& url, const std::string& referer = {}, int timeoutSec = 12);
+    static void clearCache();
     static HttpResponse post(const std::string& url, const std::string& formBody, int timeoutSec = 25);
 
     // Cross-platform session Cookie Jar (RFC 6265 subset)
@@ -40,7 +47,7 @@ public:
     static std::string cookieHeaderForUrl(const std::string& requestUrl);
     static void clearCookies();
 
-    // Resolve a relative href against a base URL (handles absolute, //proto, /root, relative)
+    // Resolve a relative href against a base URL (handles absolute, //proto, /root, relative, ../, ./)
     static std::string resolveUrl(const std::string& baseUrl, const std::string& href);
 
     // Extract filename from a Content-Disposition header if present

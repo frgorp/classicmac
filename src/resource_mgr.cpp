@@ -1,31 +1,72 @@
 #include "resource_mgr.h"
 #include <algorithm>
+#include <cctype>
 #include <map>
 
 namespace mac {
 
-static uint16_t rd16be(const std::vector<uint8_t>& b, size_t off) {
+namespace {
+
+uint16_t rd16be(const std::vector<uint8_t>& b, size_t off) {
     if (off + 2 > b.size()) return 0;
-    return (static_cast<uint16_t>(b[off]) << 8) | b[off + 1];
+    return static_cast<uint16_t>((static_cast<uint16_t>(b[off]) << 8) | b[off + 1]);
 }
 
-static uint32_t rd32be(const std::vector<uint8_t>& b, size_t off) {
+uint32_t rd32be(const std::vector<uint8_t>& b, size_t off) {
     if (off + 4 > b.size()) return 0;
     return (static_cast<uint32_t>(rd16be(b, off)) << 16) | rd16be(b, off + 2);
 }
 
-static void wr16be(std::vector<uint8_t>& b, uint16_t v) {
+void wr16be(std::vector<uint8_t>& b, uint16_t v) {
     b.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
     b.push_back(static_cast<uint8_t>(v & 0xFF));
 }
 
-static void wr32be(std::vector<uint8_t>& b, uint32_t v) {
+void wr32be(std::vector<uint8_t>& b, uint32_t v) {
     wr16be(b, static_cast<uint16_t>((v >> 16) & 0xFFFF));
     wr16be(b, static_cast<uint16_t>(v & 0xFFFF));
 }
 
-bool ResourceFork::parse(const std::vector<uint8_t>& raw) {
+bool equalsIgnoreCase(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+void ResourceFork::clear() {
     entries_.clear();
+    index_.clear();
+    typeIndex_.clear();
+    typeOrder_.clear();
+}
+
+void ResourceFork::rebuildIndex() {
+    index_.clear();
+    typeIndex_.clear();
+    typeOrder_.clear();
+    index_.reserve(entries_.size() * 2 + 8);
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        const auto& e = entries_[i];
+        index_[makeKey(e.type, e.id)] = i;
+        auto& vec = typeIndex_[e.type];
+        if (vec.empty()) {
+            typeOrder_.push_back(e.type);
+        }
+        vec.push_back(i);
+    }
+}
+
+bool ResourceFork::parse(const std::vector<uint8_t>& raw) {
+    clear();
+    // 0-byte resource fork is valid (empty fork on newly created Mac files)
+    if (raw.empty()) return true;
     if (raw.size() < 256) return false;
 
     uint32_t dataOff = rd32be(raw, 0);
@@ -33,18 +74,26 @@ bool ResourceFork::parse(const std::vector<uint8_t>& raw) {
     uint32_t dataLen = rd32be(raw, 8);
     uint32_t mapLen  = rd32be(raw, 12);
 
-    if (dataOff + dataLen > raw.size() || mapOff + mapLen > raw.size() || mapLen < 30) {
+    if (dataOff < 16 || mapOff < 16 || mapLen < 30 ||
+        static_cast<uint64_t>(dataOff) + dataLen > raw.size() ||
+        static_cast<uint64_t>(mapOff) + mapLen > raw.size()) {
         return false;
     }
 
     uint16_t typeListRel = rd16be(raw, mapOff + 24);
     uint16_t nameListRel = rd16be(raw, mapOff + 26);
-    size_t typeListOff = mapOff + typeListRel;
-    size_t nameListOff = mapOff + nameListRel;
-    if (typeListOff + 2 > raw.size()) return false;
+    if (typeListRel < 28) return false;
+
+    size_t typeListOff = static_cast<size_t>(mapOff) + typeListRel;
+    size_t nameListOff = static_cast<size_t>(mapOff) + nameListRel;
+    size_t mapEnd      = static_cast<size_t>(mapOff) + mapLen;
+    if (typeListOff + 2 > mapEnd) return false;
 
     uint16_t numTypesMinus1 = rd16be(raw, typeListOff);
     int numTypes = (numTypesMinus1 == 0xFFFF) ? 0 : (static_cast<int>(numTypesMinus1) + 1);
+    if (typeListOff + 2 + static_cast<size_t>(numTypes) * 8 > mapEnd) {
+        return false;
+    }
 
     for (int t = 0; t < numTypes; ++t) {
         size_t te = typeListOff + 2 + static_cast<size_t>(t) * 8;
@@ -73,7 +122,7 @@ bool ResourceFork::parse(const std::vector<uint8_t>& raw) {
                 }
             }
 
-            size_t dPos = dataOff + resDataRel;
+            size_t dPos = static_cast<size_t>(dataOff) + resDataRel;
             if (dPos + 4 <= raw.size()) {
                 uint32_t rlen = rd32be(raw, dPos);
                 if (dPos + 4 + rlen <= raw.size()) {
@@ -84,7 +133,10 @@ bool ResourceFork::parse(const std::vector<uint8_t>& raw) {
             entries_.push_back(std::move(entry));
         }
     }
-    return !entries_.empty();
+
+    rebuildIndex();
+    // Valid empty resource forks (numTypes == 0, mapLen >= 30) succeed!
+    return true;
 }
 
 std::vector<uint8_t> ResourceFork::serialize() const {
@@ -168,49 +220,208 @@ std::vector<uint8_t> ResourceFork::serialize() const {
     return out;
 }
 
-void ResourceFork::addResource(uint32_t type, int16_t id, const std::vector<uint8_t>& data, const std::string& name) {
-    for (auto& e : entries_) {
-        if (e.type == type && e.id == id) {
-            e.data = data;
-            e.name = name;
-            return;
-        }
+ResourceEntry& ResourceFork::addOrReplaceResource(uint32_t type, int16_t id,
+                                                  const std::vector<uint8_t>& data,
+                                                  const std::string& name,
+                                                  uint8_t attrs, uint32_t handle) {
+    uint64_t key = makeKey(type, id);
+    auto it = index_.find(key);
+    if (it != index_.end() && it->second < entries_.size() &&
+        entries_[it->second].type == type && entries_[it->second].id == id) {
+        ResourceEntry& e = entries_[it->second];
+        e.data = data;
+        e.name = name;
+        e.attrs = attrs;
+        if (handle != 0) e.handle = handle;
+        return e;
     }
+
+    size_t idx = entries_.size();
     ResourceEntry e;
     e.type = type;
     e.id = id;
     e.name = name;
+    e.attrs = attrs;
     e.data = data;
+    e.handle = handle;
     entries_.push_back(std::move(e));
+    index_[key] = idx;
+    auto& vec = typeIndex_[type];
+    if (vec.empty()) {
+        typeOrder_.push_back(type);
+    }
+    vec.push_back(idx);
+    return entries_.back();
+}
+
+void ResourceFork::addResource(uint32_t type, int16_t id, const std::vector<uint8_t>& data, const std::string& name) {
+    uint64_t key = makeKey(type, id);
+    auto it = index_.find(key);
+    if (it != index_.end() && it->second < entries_.size() &&
+        entries_[it->second].type == type && entries_[it->second].id == id) {
+        entries_[it->second].data = data;
+        entries_[it->second].name = name;
+        return;
+    }
+    addOrReplaceResource(type, id, data, name, 0, 0);
+}
+
+bool ResourceFork::removeResource(uint32_t type, int16_t id) {
+    uint64_t key = makeKey(type, id);
+    auto it = index_.find(key);
+    if (it == index_.end() || it->second >= entries_.size() ||
+        entries_[it->second].type != type || entries_[it->second].id != id) {
+        return false;
+    }
+    entries_.erase(entries_.begin() + static_cast<ptrdiff_t>(it->second));
+    rebuildIndex();
+    return true;
 }
 
 const ResourceEntry* ResourceFork::find(uint32_t type, int16_t id) const {
-    for (const auto& e : entries_) {
-        if (e.type == type && e.id == id) return &e;
+    auto it = index_.find(makeKey(type, id));
+    if (it != index_.end()) {
+        size_t idx = it->second;
+        if (idx < entries_.size() && entries_[idx].type == type && entries_[idx].id == id) {
+            return &entries_[idx];
+        }
+    }
+    // Defensive fallback if caller mutated entries() vector directly
+    if (index_.size() != entries_.size()) {
+        for (const auto& e : entries_) {
+            if (e.type == type && e.id == id) return &e;
+        }
     }
     return nullptr;
 }
 
 ResourceEntry* ResourceFork::find(uint32_t type, int16_t id) {
-    for (auto& e : entries_) {
-        if (e.type == type && e.id == id) return &e;
+    auto it = index_.find(makeKey(type, id));
+    if (it != index_.end()) {
+        size_t idx = it->second;
+        if (idx < entries_.size() && entries_[idx].type == type && entries_[idx].id == id) {
+            return &entries_[idx];
+        }
+    }
+    if (index_.size() != entries_.size()) {
+        rebuildIndex();
+        auto it2 = index_.find(makeKey(type, id));
+        if (it2 != index_.end() && it2->second < entries_.size()) {
+            return &entries_[it2->second];
+        }
     }
     return nullptr;
 }
 
 const ResourceEntry* ResourceFork::findNamed(uint32_t type, const std::string& name) const {
+    auto it = typeIndex_.find(type);
+    if (it == typeIndex_.end()) return nullptr;
+    for (size_t idx : it->second) {
+        if (idx < entries_.size() && entries_[idx].name == name) {
+            return &entries_[idx];
+        }
+    }
+    return nullptr;
+}
+
+ResourceEntry* ResourceFork::findNamed(uint32_t type, const std::string& name) {
+    auto it = typeIndex_.find(type);
+    if (it == typeIndex_.end()) return nullptr;
+    for (size_t idx : it->second) {
+        if (idx < entries_.size() && entries_[idx].name == name) {
+            return &entries_[idx];
+        }
+    }
+    return nullptr;
+}
+
+const ResourceEntry* ResourceFork::findNamedIgnoreCase(uint32_t type, const std::string& name) const {
+    auto it = typeIndex_.find(type);
+    if (it == typeIndex_.end()) return nullptr;
+    for (size_t idx : it->second) {
+        if (idx < entries_.size() && equalsIgnoreCase(entries_[idx].name, name)) {
+            return &entries_[idx];
+        }
+    }
+    return nullptr;
+}
+
+ResourceEntry* ResourceFork::findNamedIgnoreCase(uint32_t type, const std::string& name) {
+    auto it = typeIndex_.find(type);
+    if (it == typeIndex_.end()) return nullptr;
+    for (size_t idx : it->second) {
+        if (idx < entries_.size() && equalsIgnoreCase(entries_[idx].name, name)) {
+            return &entries_[idx];
+        }
+    }
+    return nullptr;
+}
+
+const ResourceEntry* ResourceFork::findByHandle(uint32_t handle) const {
+    if (handle == 0) return nullptr;
     for (const auto& e : entries_) {
-        if (e.type == type && e.name == name) return &e;
+        if (e.handle == handle) return &e;
+    }
+    return nullptr;
+}
+
+ResourceEntry* ResourceFork::findByHandle(uint32_t handle) {
+    if (handle == 0) return nullptr;
+    for (auto& e : entries_) {
+        if (e.handle == handle) return &e;
     }
     return nullptr;
 }
 
 std::vector<const ResourceEntry*> ResourceFork::listType(uint32_t type) const {
     std::vector<const ResourceEntry*> res;
-    for (const auto& e : entries_) {
-        if (e.type == type) res.push_back(&e);
+    auto it = typeIndex_.find(type);
+    if (it == typeIndex_.end()) return res;
+    res.reserve(it->second.size());
+    for (size_t idx : it->second) {
+        if (idx < entries_.size()) res.push_back(&entries_[idx]);
     }
     return res;
+}
+
+size_t ResourceFork::countResources(uint32_t type) const {
+    auto it = typeIndex_.find(type);
+    return (it != typeIndex_.end()) ? it->second.size() : 0;
+}
+
+const ResourceEntry* ResourceFork::getIndResource(uint32_t type, int16_t index1Based) const {
+    if (index1Based < 1) return nullptr;
+    auto it = typeIndex_.find(type);
+    if (it == typeIndex_.end()) return nullptr;
+    size_t pos = static_cast<size_t>(index1Based - 1);
+    if (pos >= it->second.size()) return nullptr;
+    size_t idx = it->second[pos];
+    return (idx < entries_.size()) ? &entries_[idx] : nullptr;
+}
+
+ResourceEntry* ResourceFork::getIndResource(uint32_t type, int16_t index1Based) {
+    if (index1Based < 1) return nullptr;
+    auto it = typeIndex_.find(type);
+    if (it == typeIndex_.end()) return nullptr;
+    size_t pos = static_cast<size_t>(index1Based - 1);
+    if (pos >= it->second.size()) return nullptr;
+    size_t idx = it->second[pos];
+    return (idx < entries_.size()) ? &entries_[idx] : nullptr;
+}
+
+uint32_t ResourceFork::getIndType(int16_t index1Based) const {
+    if (index1Based < 1) return 0;
+    size_t pos = static_cast<size_t>(index1Based - 1);
+    return (pos < typeOrder_.size()) ? typeOrder_[pos] : 0;
+}
+
+int16_t ResourceFork::uniqueID(uint32_t type) const {
+    for (int32_t id = 128; id <= 32767; ++id) {
+        if (index_.find(makeKey(type, static_cast<int16_t>(id))) == index_.end()) {
+            return static_cast<int16_t>(id);
+        }
+    }
+    return 128;
 }
 
 std::vector<uint8_t> HiResHeader::serialize() const {

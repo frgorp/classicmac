@@ -16,6 +16,7 @@
 #include "imgui_impl_opengl2.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -139,13 +140,21 @@ void getPhosphorColors(PhosphorMode m, uint8_t& wr, uint8_t& wg, uint8_t& wb,
     }
 }
 
+const MacCursor* resolveActiveCursor(const MacDesktop& desktop) {
+    if (desktop.isBooting() || desktop.isCursorHidden()) return nullptr;
+    if (const MacCursor* custom = desktop.activeCustomCursor()) return custom;
+    return &QuickDraw::standardCursor(desktop.activeCursor());
+}
+
 void buildRGBFramebuffer(const Memory& mem, const QuickDraw& qd, PhosphorMode phosphor,
                          const MacCursor* cursor, MacPoint cursorPos, std::vector<uint8_t>& outRGB) {
     int sw = static_cast<int>(mem.screenWidth());
     int sh = static_cast<int>(mem.screenHeight());
     int rowBytes = static_cast<int>(mem.screenRowBytes());
     outRGB.resize(static_cast<size_t>(sw) * sh * 3);
-    if (qd.colorMode()) {
+    if (mem.indexedColorMode()) {
+        qd.renderIndexedToRGB(outRGB.data());
+    } else if (qd.colorMode()) {
         const uint8_t* cfb = qd.colorFramebuffer();
         if (cfb) {
             std::memcpy(outRGB.data(), cfb, outRGB.size());
@@ -186,6 +195,80 @@ void buildRGBFramebuffer(const Memory& mem, const QuickDraw& qd, PhosphorMode ph
                 } else {
                     outRGB[dst + 0] = 255; outRGB[dst + 1] = 255; outRGB[dst + 2] = 255;
                 }
+            }
+        }
+    }
+}
+
+void buildRGBAFramebuffer(const Memory& mem, const QuickDraw& qd, PhosphorMode phosphor,
+                          const MacCursor* cursor, MacPoint cursorPos, std::vector<uint32_t>& outRGBA) {
+    int sw = static_cast<int>(mem.screenWidth());
+    int sh = static_cast<int>(mem.screenHeight());
+    int rowBytes = static_cast<int>(mem.screenRowBytes());
+    outRGBA.resize(static_cast<size_t>(sw) * sh);
+
+    if (mem.indexedColorMode()) {
+        qd.renderIndexedToRGBA(outRGBA.data());
+    } else if (qd.colorMode()) {
+        const uint8_t* cfb = qd.colorFramebuffer();
+        if (cfb) {
+            const size_t n = static_cast<size_t>(sw) * sh;
+            uint32_t* dst = outRGBA.data();
+            for (size_t i = 0; i < n; ++i) {
+                dst[i] = detail::packRGBA(cfb[0], cfb[1], cfb[2]);
+                cfb += 3;
+            }
+        } else {
+            std::fill(outRGBA.begin(), outRGBA.end(), detail::packRGBA(255, 255, 255));
+        }
+    } else {
+        uint8_t wr, wg, wb, br, bg, bb;
+        getPhosphorColors(phosphor, wr, wg, wb, br, bg, bb);
+        const uint32_t whitePx = detail::packRGBA(wr, wg, wb);
+        const uint32_t blackPx = detail::packRGBA(br, bg, bb);
+        const uint8_t* fb = mem.framebuffer();
+        const int fullBytes = sw >> 3;
+        for (int y = 0; y < sh; ++y) {
+            const uint8_t* srcRow = fb + static_cast<size_t>(y) * rowBytes;
+            uint32_t* dstRow = outRGBA.data() + static_cast<size_t>(y) * sw;
+            for (int bx = 0; bx < fullBytes; ++bx) {
+                uint8_t b = srcRow[bx];
+                uint32_t* p = dstRow + (bx << 3);
+                p[0] = (b & 0x80u) ? blackPx : whitePx;
+                p[1] = (b & 0x40u) ? blackPx : whitePx;
+                p[2] = (b & 0x20u) ? blackPx : whitePx;
+                p[3] = (b & 0x10u) ? blackPx : whitePx;
+                p[4] = (b & 0x08u) ? blackPx : whitePx;
+                p[5] = (b & 0x04u) ? blackPx : whitePx;
+                p[6] = (b & 0x02u) ? blackPx : whitePx;
+                p[7] = (b & 0x01u) ? blackPx : whitePx;
+            }
+            for (int x = fullBytes << 3; x < sw; ++x) {
+                bool black = (srcRow[x >> 3] & (0x80u >> (x & 7))) != 0;
+                dstRow[x] = black ? blackPx : whitePx;
+            }
+        }
+    }
+
+    if (cursor) {
+        const uint32_t blackPx = detail::packRGBA(0, 0, 0);
+        const uint32_t whitePx = detail::packRGBA(255, 255, 255);
+        int baseX = cursorPos.h - cursor->hotH;
+        int baseY = cursorPos.v - cursor->hotV;
+        for (int r = 0; r < 16; ++r) {
+            int gy = baseY + r;
+            if (gy < 0 || gy >= sh) continue;
+            uint16_t dRow = cursor->data[r];
+            uint16_t mRow = cursor->mask[r];
+            uint32_t* dstRow = outRGBA.data() + static_cast<size_t>(gy) * sw;
+            for (int c = 0; c < 16; ++c) {
+                int gx = baseX + c;
+                if (gx < 0 || gx >= sw) continue;
+                uint16_t bit = static_cast<uint16_t>(0x8000u >> c);
+                bool d = (dRow & bit) != 0;
+                bool m = (mRow & bit) != 0;
+                if (!m && !d) continue;
+                dstRow[gx] = d ? blackPx : whitePx;
             }
         }
     }
@@ -239,8 +322,11 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
       desktop_(mem_, cpu_, qd_, tb_),
       scale_(std::clamp(opts.scale, 1, 3)),
       bezel_(opts.bezel),
-      srcRGB_(SCREEN_WIDTH * SCREEN_HEIGHT * 3, 255),
+      srcRGBA_(SCREEN_WIDTH * SCREEN_HEIGHT, 0xFFFFFFFFu),
       configPath_(opts.configFile.empty() ? "classicmac.ini" : opts.configFile) {
+    tb_.setAudio(&audio_);
+    desktop_.setTurboSpeed(opts_.turboSpeed);
+    desktop_.setForce640x480(opts_.force640x480);
     desktop_.onBeep = [this]() { audio_.playBeep(); };
     desktop_.onRequestExtractArchive = [this]() { triggerExtractArchive(); };
     desktop_.onRequestOpenFile = [this]() { triggerOpenMacFile(); };
@@ -338,14 +424,16 @@ bool ClassicMacApp::initGL() {
 
     glGenTextures(1, &texId_);
     glBindTexture(GL_TEXTURE_2D, texId_);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    lastTexFilter_ = GL_NEAREST;
     texW_ = static_cast<int>(mem_.screenWidth());
     texH_ = static_cast<int>(mem_.screenHeight());
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, texW_, texH_, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, texW_, texH_, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    texDirty_ = true;
 
     glslReady_ = gGL.load();
     ensureShaderProgram();
@@ -357,6 +445,7 @@ void ClassicMacApp::shutdownGL() {
         gGL.DeleteProgram(shaderProg_);
         shaderProg_ = 0;
     }
+    locTex_ = locMac_ = locRes_ = locSrc_ = locOut_ = locTim_ = locSharp_ = locEn_ = locInt_ = -1;
     if (texId_) {
         GLuint t = texId_;
         glDeleteTextures(1, &t);
@@ -372,6 +461,7 @@ void ClassicMacApp::ensureShaderProgram() {
         gGL.DeleteProgram(shaderProg_);
         shaderProg_ = 0;
     }
+    locTex_ = locMac_ = locRes_ = locSrc_ = locOut_ = locTim_ = locSharp_ = locEn_ = locInt_ = -1;
     lastShaderError_.clear();
 
     std::string vsSrc = shaders_.generateVertexShader();
@@ -418,26 +508,73 @@ void ClassicMacApp::ensureShaderProgram() {
 
     shaderProg_ = prog;
     compiledShaderVersion_ = shaders_.sourceVersion();
+    locTex_   = gGL.GetUniformLocation(shaderProg_, "uTex");
+    locMac_   = gGL.GetUniformLocation(shaderProg_, "uMacSize");
+    locRes_   = gGL.GetUniformLocation(shaderProg_, "uResolution");
+    locSrc_   = gGL.GetUniformLocation(shaderProg_, "uSrcSize");
+    locOut_   = gGL.GetUniformLocation(shaderProg_, "uOutSize");
+    locTim_   = gGL.GetUniformLocation(shaderProg_, "uTime");
+    locSharp_ = gGL.GetUniformLocation(shaderProg_, "uSharpScale");
+    locEn_    = gGL.GetUniformLocation(shaderProg_, "uModEnabled");
+    locInt_   = gGL.GetUniformLocation(shaderProg_, "uModIntensity");
 }
 
 void ClassicMacApp::uploadFramebufferTexture(bool useLinear) {
-    const MacCursor& cur = QuickDraw::standardCursor(desktop_.activeCursor());
-    const MacCursor* curPtr = desktop_.isBooting() ? nullptr : &cur;
-    buildRGBFramebuffer(mem_, qd_, phosphor_, curPtr, desktop_.cursorPos(), srcRGB_);
+    const MacCursor* curPtr = resolveActiveCursor(desktop_);
+    const MacPoint curPos = desktop_.cursorPos();
+    const int sw = static_cast<int>(mem_.screenWidth());
+    const int sh = static_cast<int>(mem_.screenHeight());
+    const bool colorMode = qd_.colorMode();
+    const bool indexedMode = mem_.indexedColorMode();
 
-    int sw = static_cast<int>(mem_.screenWidth());
-    int sh = static_cast<int>(mem_.screenHeight());
+    bool cursorChanged = (curPtr != lastUploadedCursor_);
+    if (!cursorChanged && curPtr != nullptr) {
+        if (curPos.h != lastUploadedCursorPos_.h || curPos.v != lastUploadedCursorPos_.v) {
+            cursorChanged = true;
+        } else if (curPtr == desktop_.activeCustomCursor() &&
+                   std::memcmp(&lastUploadedCursorData_, curPtr, sizeof(MacCursor)) != 0) {
+            cursorChanged = true;
+        }
+    }
+
+    bool cpuDirectRamChanged = (!indexedMode && desktop_.isRunning68kApp() &&
+                                cpu_.totalInstructions != lastUploadedCpuInsns_);
+    bool needUpload = texDirty_ || mem_.displayDirty() ||
+                      sw != texW_ || sh != texH_ ||
+                      colorMode != lastUploadedColor_ ||
+                      indexedMode != lastUploadedIndexed_ ||
+                      phosphor_ != lastUploadedPhosphor_ ||
+                      cursorChanged || cpuDirectRamChanged;
+
     glBindTexture(GL_TEXTURE_2D, texId_);
     GLint filt = useLinear ? GL_LINEAR : GL_NEAREST;
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
+    if (filt != lastTexFilter_) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
+        lastTexFilter_ = filt;
+    }
+
+    if (!needUpload) return;
+
+    buildRGBAFramebuffer(mem_, qd_, phosphor_, curPtr, curPos, srcRGBA_);
+
     if (sw != texW_ || sh != texH_) {
         texW_ = sw;
         texH_ = sh;
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, texW_, texH_, 0, GL_RGB, GL_UNSIGNED_BYTE, srcRGB_.data());
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, texW_, texH_, 0, GL_RGBA, GL_UNSIGNED_BYTE, srcRGBA_.data());
     } else {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, texW_, texH_, GL_RGB, GL_UNSIGNED_BYTE, srcRGB_.data());
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, texW_, texH_, GL_RGBA, GL_UNSIGNED_BYTE, srcRGBA_.data());
     }
+
+    texDirty_ = false;
+    mem_.clearDisplayDirty();
+    lastUploadedColor_ = colorMode;
+    lastUploadedIndexed_ = indexedMode;
+    lastUploadedPhosphor_ = phosphor_;
+    lastUploadedCursor_ = curPtr;
+    if (curPtr) lastUploadedCursorData_ = *curPtr;
+    lastUploadedCursorPos_ = curPos;
+    lastUploadedCpuInsns_ = cpu_.totalInstructions;
 }
 
 void ClassicMacApp::computeDisplayRect(int winW, int winH, int fbW, int fbH) {
@@ -447,24 +584,25 @@ void ClassicMacApp::computeDisplayRect(int winW, int winH, int fbW, int fbH) {
     int aw = std::max(64, winW - pad);
     int ah = std::max(64, areaH - pad);
 
-    int srcW = static_cast<int>(mem_.screenWidth());
-    int srcH = static_cast<int>(mem_.screenHeight());
+    int srcW = std::max(1, static_cast<int>(mem_.screenWidth()));
+    int srcH = std::max(1, static_cast<int>(mem_.screenHeight()));
     double dpiX = (winW > 0) ? (static_cast<double>(fbW) / static_cast<double>(winW)) : 1.0;
     double dpiY = (winH > 0) ? (static_cast<double>(fbH) / static_cast<double>(winH)) : 1.0;
 
     if (dynamicScale_) {
-        double sx = static_cast<double>(aw) / static_cast<double>(SCREEN_WIDTH);
-        double sy = static_cast<double>(ah) / static_cast<double>(SCREEN_HEIGHT);
+        // Fit active Mac framebuffer aspect ratio (512:342 Classic/HiRes OR 4:3 for 640x480 Mac II!)
+        double sx = static_cast<double>(aw) / static_cast<double>(srcW);
+        double sy = static_cast<double>(ah) / static_cast<double>(srcH);
         double s = std::max(0.25, std::min(sx, sy));
-        dispW_ = static_cast<int>(std::round(SCREEN_WIDTH * s));
-        dispH_ = static_cast<int>(std::round(SCREEN_HEIGHT * s));
+        dispW_ = static_cast<int>(std::round(srcW * s));
+        dispH_ = static_cast<int>(std::round(srcH * s));
 
-        // Snap to exact 1:1 or integer physical pixels whenever we're within ~3% of an integer
+        // Snap to exact 1:1 or integer physical pixels whenever we're within ~3.5% of an integer
         // multiple of the active Mac framebuffer (prevents 1.008x shimmer on 1px bitmap fonts!).
         if (sharpScale_) {
             double physW = dispW_ * dpiX;
             double physH = dispH_ * dpiY;
-            int intK = std::max(1, static_cast<int>(std::round(physW / std::max(1, srcW))));
+            int intK = std::max(1, static_cast<int>(std::round(physW / srcW)));
             double targetPhysW = static_cast<double>(srcW * intK);
             double targetPhysH = static_cast<double>(srcH * intK);
             if (std::abs(physW - targetPhysW) / targetPhysW < 0.035 &&
@@ -474,9 +612,13 @@ void ClassicMacApp::computeDisplayRect(int winW, int winH, int fbW, int fbH) {
                 dispH_ = static_cast<int>(std::round(targetPhysH / dpiY));
             }
         }
-    } else {
+    } else if (srcW == static_cast<int>(SCREEN_WIDTH) ||
+               (srcW == static_cast<int>(HIRES_SCREEN_WIDTH) && srcH == static_cast<int>(HIRES_SCREEN_HEIGHT))) {
         dispW_ = static_cast<int>(SCREEN_WIDTH) * scale_;
         dispH_ = static_cast<int>(SCREEN_HEIGHT) * scale_;
+    } else {
+        dispW_ = srcW * scale_;
+        dispH_ = srcH * scale_;
     }
     dispX_ = (winW - dispW_) / 2;
     dispY_ = areaTop + (areaH - dispH_) / 2;
@@ -542,25 +684,16 @@ void ClassicMacApp::renderMacDisplayGL(int winW, int winH, int fbW, int fbH) {
 
     if (useGLSL) {
         gGL.UseProgram(shaderProg_);
-        GLint locTex   = gGL.GetUniformLocation(shaderProg_, "uTex");
-        GLint locMac   = gGL.GetUniformLocation(shaderProg_, "uMacSize");
-        GLint locRes   = gGL.GetUniformLocation(shaderProg_, "uResolution");
-        GLint locSrc   = gGL.GetUniformLocation(shaderProg_, "uSrcSize");
-        GLint locOut   = gGL.GetUniformLocation(shaderProg_, "uOutSize");
-        GLint locTim   = gGL.GetUniformLocation(shaderProg_, "uTime");
-        GLint locSharp = gGL.GetUniformLocation(shaderProg_, "uSharpScale");
-        GLint locEn    = gGL.GetUniformLocation(shaderProg_, "uModEnabled");
-        GLint locInt   = gGL.GetUniformLocation(shaderProg_, "uModIntensity");
-
-        if (locTex >= 0)   gGL.Uniform1i(locTex, 0);
-        if (locMac >= 0)   gGL.Uniform2f(locMac, static_cast<float>(srcW), static_cast<float>(srcH));
-        if (locRes >= 0)   gGL.Uniform2f(locRes, static_cast<float>(physDispW), static_cast<float>(physDispH));
-        if (locSrc >= 0)   gGL.Uniform2f(locSrc, static_cast<float>(srcW), static_cast<float>(srcH));
-        if (locOut >= 0)   gGL.Uniform2f(locOut, static_cast<float>(physDispW), static_cast<float>(physDispH));
-        if (locSharp >= 0) gGL.Uniform1i(locSharp, needSharpShader ? 1 : 0);
-        if (locTim >= 0) {
-            double nowSec = static_cast<double>(SDL_GetTicks64()) * 0.001;
-            gGL.Uniform1f(locTim, static_cast<float>(nowSec - startTimeSec_));
+        if (locTex_ >= 0)   gGL.Uniform1i(locTex_, 0);
+        if (locMac_ >= 0)   gGL.Uniform2f(locMac_, static_cast<float>(srcW), static_cast<float>(srcH));
+        if (locRes_ >= 0)   gGL.Uniform2f(locRes_, static_cast<float>(physDispW), static_cast<float>(physDispH));
+        if (locSrc_ >= 0)   gGL.Uniform2f(locSrc_, static_cast<float>(srcW), static_cast<float>(srcH));
+        if (locOut_ >= 0)   gGL.Uniform2f(locOut_, static_cast<float>(physDispW), static_cast<float>(physDispH));
+        if (locSharp_ >= 0) gGL.Uniform1i(locSharp_, needSharpShader ? 1 : 0);
+        if (locTim_ >= 0) {
+            double nowSec = std::chrono::duration<double>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            gGL.Uniform1f(locTim_, static_cast<float>(nowSec - startTimeSec_));
         }
 
         const auto& mods = shaders_.modifiers();
@@ -571,8 +704,8 @@ void ClassicMacApp::renderMacDisplayGL(int winW, int winH, int fbW, int fbH) {
             enArr[i] = mods[i].enabled ? 1 : 0;
             intArr[i] = mods[i].intensity;
         }
-        if (locEn >= 0) gGL.Uniform1iv(locEn, n, enArr);
-        if (locInt >= 0) gGL.Uniform1fv(locInt, n, intArr);
+        if (locEn_ >= 0) gGL.Uniform1iv(locEn_, n, enArr);
+        if (locInt_ >= 0) gGL.Uniform1fv(locInt_, n, intArr);
     } else if (glslReady_ && gGL.UseProgram) {
         gGL.UseProgram(0);
     }
@@ -592,8 +725,10 @@ bool ClassicMacApp::windowToMacCoords(int wx, int wy, int& mx, int& my) const {
     int sw = static_cast<int>(mem_.screenWidth());
     int sh = static_cast<int>(mem_.screenHeight());
     bool inside = (wx >= dispX_ && wx < dispX_ + dispW_ && wy >= dispY_ && wy < dispY_ + dispH_);
-    mx = static_cast<int>(std::floor((static_cast<double>(wx - dispX_) * sw) / std::max(1, dispW_)));
-    my = static_cast<int>(std::floor((static_cast<double>(wy - dispY_) * sh) / std::max(1, dispH_)));
+    // Sample at the OpenGL pixel center (wx + 0.5, wy + 0.5) so fractional scales map
+    // to the exact Mac pixel rendered under the pointer (zero 1px left/up bias!).
+    mx = static_cast<int>(std::floor(((static_cast<double>(wx - dispX_) + 0.5) * sw) / std::max(1, dispW_)));
+    my = static_cast<int>(std::floor(((static_cast<double>(wy - dispY_) + 0.5) * sh) / std::max(1, dispH_)));
     mx = std::clamp(mx, 0, sw - 1);
     my = std::clamp(my, 0, sh - 1);
     return inside;
@@ -602,8 +737,10 @@ bool ClassicMacApp::windowToMacCoords(int wx, int wy, int& mx, int& my) const {
 void ClassicMacApp::snapWindowToScale(int s) {
     scale_ = std::clamp(s, 1, 3);
     int pad = bezel_ ? 24 : 0;
-    int w = static_cast<int>(SCREEN_WIDTH) * scale_ + pad;
-    int h = static_cast<int>(SCREEN_HEIGHT) * scale_ + pad + menuBarH_ + statusBarH_;
+    int baseW = mem_.indexedColorMode() ? static_cast<int>(mem_.screenWidth()) : static_cast<int>(SCREEN_WIDTH);
+    int baseH = mem_.indexedColorMode() ? static_cast<int>(mem_.screenHeight()) : static_cast<int>(SCREEN_HEIGHT);
+    int w = baseW * scale_ + pad;
+    int h = baseH * scale_ + pad + menuBarH_ + statusBarH_;
     if (window_) SDL_SetWindowSize(window_, w, h);
 }
 
@@ -612,8 +749,10 @@ void ClassicMacApp::zoomWindowBy(double factor) {
     int curW = 1024, curH = 720;
     SDL_GetWindowSize(window_, &curW, &curH);
     int pad = bezel_ ? 24 : 0;
+    int srcW = std::max(1, static_cast<int>(mem_.screenWidth()));
+    int srcH = std::max(1, static_cast<int>(mem_.screenHeight()));
     int newContentW = std::clamp(static_cast<int>(std::round(std::max(256, curW - pad) * factor)), 512, 2048);
-    int newContentH = static_cast<int>(std::round(newContentW * (static_cast<double>(SCREEN_HEIGHT) / SCREEN_WIDTH)));
+    int newContentH = static_cast<int>(std::round(newContentW * (static_cast<double>(srcH) / srcW)));
     SDL_SetWindowSize(window_, newContentW + pad, newContentH + pad + menuBarH_ + statusBarH_);
 }
 
@@ -722,10 +861,10 @@ void ClassicMacApp::executeFileAction(int mode, const std::string& path) {
         if (shaders_.loadCustomFragmentFile(path, err)) customShaderPath_ = path;
         else alertMsg_ = err;
     } else if (mode == 2) {
-        const MacCursor& cur = QuickDraw::standardCursor(desktop_.activeCursor());
+        const MacCursor* curPtr = resolveActiveCursor(desktop_);
         const auto* scanMod = shaders_.findModifier("scanlines");
         bool scanOn = scanMod && scanMod->enabled;
-        if (!saveFramebufferPPM(mem_, qd_, path, scale_, phosphor_, scanOn, &cur, desktop_.cursorPos())) {
+        if (!saveFramebufferPPM(mem_, qd_, path, scale_, phosphor_, scanOn, curPtr, desktop_.cursorPos())) {
             alertMsg_ = "Failed to save screenshot to " + path;
         }
     } else if (mode == 3) {
@@ -866,7 +1005,7 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
     if (ev.type == SDL_MOUSEMOTION && ev.motion.windowID == mainId) {
         int mx = 0, my = 0;
         windowToMacCoords(ev.motion.x, ev.motion.y, mx, my);
-        if (!io.WantCaptureMouse) {
+        if (macMouseCaptured_ || !io.WantCaptureMouse) {
             bool down = (ev.motion.state & SDL_BUTTON_LMASK) != 0;
             desktop_.onMouseMove(mx, my, down);
         }
@@ -877,6 +1016,7 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
         if (io.WantCaptureMouse) return;
         int mx = 0, my = 0;
         if (!windowToMacCoords(ev.button.x, ev.button.y, mx, my)) return;
+        macMouseCaptured_ = true;
         SDL_Keymod mod = SDL_GetModState();
         bool shift = (mod & KMOD_SHIFT) != 0;
         bool cmd   = (mod & (KMOD_CTRL | KMOD_GUI | KMOD_ALT)) != 0;
@@ -894,7 +1034,9 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
     }
 
     if (ev.type == SDL_MOUSEBUTTONUP && ev.button.windowID == mainId && ev.button.button == SDL_BUTTON_LEFT) {
-        if (io.WantCaptureMouse) return;
+        bool wasCaptured = macMouseCaptured_;
+        macMouseCaptured_ = false;
+        if (!wasCaptured && io.WantCaptureMouse) return;
         int mx = 0, my = 0;
         windowToMacCoords(ev.button.x, ev.button.y, mx, my);
         desktop_.onMouseUp(mx, my);
@@ -941,6 +1083,10 @@ void ClassicMacApp::renderMainMenuBar() {
             cpuPaused_ = false;
             audio_.playStartupChime();
         }
+        bool turbo = desktop_.turboSpeed();
+        if (ImGui::MenuItem("Turbo 68k CPU (Full Speed)", nullptr, &turbo)) {
+            desktop_.setTurboSpeed(turbo);
+        }
         ImGui::Separator();
         if (ImGui::MenuItem("Copy to Host Clipboard", "Ctrl+C")) desktop_.copyToHostClipboard();
         if (ImGui::MenuItem("Cut to Host Clipboard", "Ctrl+X")) desktop_.cutToHostClipboard();
@@ -961,6 +1107,10 @@ void ClassicMacApp::renderMainMenuBar() {
         bool hiRes = desktop_.hiResMode();
         if (ImGui::MenuItem("High-Resolution Mode (1024x684 Daily Driver)", "Ctrl+H", &hiRes, !desktop_.isRunning68kApp())) {
             desktop_.setHiResMode(hiRes);
+        }
+        bool force640 = tb_.force640x480();
+        if (ImGui::MenuItem("Force 640x480 256-Color Mode (Mac II)", nullptr, &force640)) {
+            desktop_.setForce640x480(force640);
         }
         ImGui::Separator();
         if (ImGui::MenuItem("GPU Shader Modifiers...", "Ctrl+G", &showShaderWin_) && showShaderWin_) {
@@ -1248,9 +1398,11 @@ void ClassicMacApp::renderDebuggerWindow() {
                 stateStr,
                 static_cast<unsigned long long>(cpu_.totalInstructions));
     if (appActive) {
+        const char* clockStr = tb_.isSpeedUnlocked() ? "HRES Unlocked"
+                             : (tb_.turboSpeed() ? "Turbo (Full Speed)" : "16 MHz Classic");
         ImGui::TextDisabled("App: %s  |  Clock: %s",
                             tb_.currentAppName().c_str(),
-                            tb_.isSpeedUnlocked() ? "HRES Unlocked" : "16 MHz Classic");
+                            clockStr);
     }
     ImGui::Text("PC = $%06X   SR = $%04X  [%c%c%c%c%c%c]",
                 cpu_.pc & 0x00FFFFFFu, cpu_.sr,
@@ -1307,14 +1459,18 @@ void ClassicMacApp::renderMemoryWindow() {
         ImGui::SetNextWindowFocus();
         focusMemWin_ = false;
     }
-    if (!ImGui::Begin("Main Memory Viewer & Live Editor (4 MB Mac RAM)", &showMemWin_)) {
+    if (!ImGui::Begin("Main Memory Viewer & Live Editor (8 MB Mac RAM)", &showMemWin_)) {
         ImGui::End();
         return;
     }
 
     auto jumpTo = [&](uint32_t addr) {
-        if (addr >= ROM_BASE && addr < ROM_BASE + ROM_SIZE) memViewAddr_ = addr & ~0xFu;
-        else memViewAddr_ = (addr & 0x00FFFFFFu) % RAM_SIZE & ~0xFu;
+        if ((addr >= ROM_BASE && addr < ROM_BASE + ROM_SIZE) ||
+            (addr >= COLOR_VRAM_BASE && addr < COLOR_VRAM_BASE + COLOR_VRAM_SIZE)) {
+            memViewAddr_ = addr & ~0xFu;
+        } else {
+            memViewAddr_ = (addr & 0x00FFFFFFu) % RAM_SIZE & ~0xFu;
+        }
         std::snprintf(memJumpHex_, sizeof(memJumpHex_), "%06X", memViewAddr_);
     };
 
@@ -1344,9 +1500,11 @@ void ClassicMacApp::renderMemoryWindow() {
     ImGui::SameLine();
     if (ImGui::Button("A5")) jumpTo(cpu_.a[5]);
     ImGui::SameLine();
-    if (ImGui::Button("ScrnBase")) jumpTo(mem_.screenBase());
+    if (ImGui::Button("ScrnBase")) jumpTo(mem_.activeScreenBase());
     ImGui::SameLine();
     if (ImGui::Button("ROM")) jumpTo(ROM_BASE);
+    ImGui::SameLine();
+    if (ImGui::Button("VRAM")) jumpTo(COLOR_VRAM_BASE);
 
     // Search row
     ImGui::SetNextItemWidth(220.0f);
@@ -1371,7 +1529,7 @@ void ClassicMacApp::renderMemoryWindow() {
             std::snprintf(msg, sizeof(msg), "Match found at $%06X (%zu bytes).", found, pat.size());
             memStatus_ = msg;
         } else {
-            memStatus_ = "Pattern not found in 4 MB RAM.";
+            memStatus_ = "Pattern not found in 8 MB RAM.";
         }
     };
     if (ImGui::Button("Find ASCII")) doSearch(false);
@@ -1426,6 +1584,8 @@ void ClassicMacApp::renderMemoryWindow() {
                 if (addr < memViewAddr_ || addr >= memViewAddr_ + 22 * 16) {
                     jumpTo(addr);
                 }
+                mem_.markDisplayDirty();
+                texDirty_ = true;
             }
         }
     }
@@ -1546,8 +1706,7 @@ int ClassicMacApp::run() {
         for (int i = 0; i < opts_.headlessFrames; ++i) {
             desktop_.tick();
         }
-        const MacCursor& cur = QuickDraw::standardCursor(desktop_.activeCursor());
-        const MacCursor* curPtr = desktop_.isBooting() ? nullptr : &cur;
+        const MacCursor* curPtr = resolveActiveCursor(desktop_);
         bool ok = saveFramebufferPPM(mem_, qd_, opts_.headlessScreenshot, scale_,
                                      PhosphorMode::ClassicCRT, opts_.scanlines,
                                      curPtr, desktop_.cursorPos());
@@ -1588,7 +1747,7 @@ int ClassicMacApp::run() {
         return 1;
     }
     SDL_GL_MakeCurrent(window_, glContext_);
-    SDL_GL_SetSwapInterval(1); // Smooth 60 Hz VSync
+    bool vsyncActive = (SDL_GL_SetSwapInterval(1) == 0 && SDL_GL_GetSwapInterval() != 0); // Smooth 60 Hz VSync
 
     initGL();
     audio_.init();
@@ -1616,28 +1775,39 @@ int ClassicMacApp::run() {
     ImGui_ImplOpenGL2_Init();
     SDL_StartTextInput();
 
-    startTimeSec_ = static_cast<double>(SDL_GetTicks64()) * 0.001;
+    using Clock = std::chrono::steady_clock;
+    auto startClock = Clock::now();
+    startTimeSec_ = std::chrono::duration<double>(startClock.time_since_epoch()).count();
     running_ = true;
 
-    uint64_t lastTickMs = SDL_GetTicks64();
+    auto lastTickClock = startClock;
     double tickAccumMs = 0.0;
     constexpr double kFrameMs = 1000.0 / 60.0;
+    constexpr int kMaxCatchupTicks = 2;
 
     while (running_) {
+        auto frameStart = Clock::now();
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             handleSDLEvent(&ev);
         }
 
-        uint64_t nowMs = SDL_GetTicks64();
-        double dtMs = std::min(100.0, static_cast<double>(nowMs - lastTickMs));
-        lastTickMs = nowMs;
+        auto now = Clock::now();
+        double dtMs = std::chrono::duration<double, std::milli>(now - lastTickClock).count();
+        lastTickClock = now;
+        if (dtMs < 0.0) dtMs = 0.0;
+        if (dtMs > 100.0) dtMs = 100.0;
         tickAccumMs += dtMs;
 
-        if (tickAccumMs >= kFrameMs) {
+        int ticksRan = 0;
+        while (tickAccumMs >= kFrameMs && ticksRan < kMaxCatchupTicks) {
             if (!cpuPaused_ || !desktop_.isRunning68kApp()) {
                 desktop_.tick();
             }
+            tickAccumMs -= kFrameMs;
+            ++ticksRan;
+        }
+        if (ticksRan == kMaxCatchupTicks && tickAccumMs >= kFrameMs) {
             tickAccumMs = std::fmod(tickAccumMs, kFrameMs);
         }
 
@@ -1650,10 +1820,16 @@ int ClassicMacApp::run() {
         renderImGui(winW, winH);
         SDL_GL_SwapWindow(window_);
 
-        // Avoid busy-spinning if VSync is disabled on headless/remote X11
-        uint64_t frameEndMs = SDL_GetTicks64();
-        if (frameEndMs - nowMs < 8) {
-            SDL_Delay(4);
+        // Precise 60 Hz pacing when VSync is disabled or ignored by driver (headless/remote X11)
+        auto frameEnd = Clock::now();
+        double elapsedMs = std::chrono::duration<double, std::milli>(frameEnd - frameStart).count();
+        double remainMs = kFrameMs - elapsedMs;
+        if (!vsyncActive) {
+            if (remainMs > 2.0) {
+                SDL_Delay(static_cast<Uint32>(remainMs - 1.0));
+            }
+        } else if (elapsedMs < 2.0 && remainMs > 2.0) {
+            SDL_Delay(static_cast<Uint32>(remainMs - 1.0));
         }
     }
 

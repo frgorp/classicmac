@@ -1,16 +1,19 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace mac {
 
 // Classic Macintosh Audio Engine powered by SDL2 Audio (with runtime PulseAudio fallback on minimal Linux builds).
-// Synthesizes the iconic warm Macintosh startup chime chord and Classic Mac SysBeep in real time.
+// Synthesizes the iconic warm Macintosh startup chime chord, Classic Mac SysBeep, and mixes multi-channel
+// PCM audio from Macintosh 'snd ' (Format 1 / Format 2) resources and SoundHeader buffers in real time.
 class MacAudio {
 public:
     MacAudio() = default;
@@ -22,6 +25,24 @@ public:
     void playStartupChime();
     void playBeep();
     void playTone(float freqHz, float durationSec, float gain = 0.25f);
+
+    // Classic Mac Sound Manager PCM Playback ('snd ' Format 1 & 2, stdSH / extSH / cmpSH)
+    bool playSndResource(const uint8_t* data, size_t len, int channelId = 0);
+    bool playSoundHeader(const uint8_t* hdrData, size_t maxLen, int channelId = 0);
+    bool playPcm8(const uint8_t* samples, size_t count, double sampleRate, int channelId = 0);
+    void stopChannel(int channelId); // channelId < 0 stops all PCM channels
+    bool isChannelBusy(int channelId);
+    void setChannelVolume(int channelId, float vol);
+    float channelVolume(int channelId) const;
+
+    // Advance PCM playback clock deterministically when running headless without an audio callback thread
+    void advancePlayback(float dtSec);
+
+    // Standalone decoders for 'snd ' resources and Mac SoundHeader structures (returns mono [-1, 1] floats)
+    static bool decodeSndResource(const uint8_t* data, size_t len,
+                                  std::vector<float>& outSamples, double& outSampleRate);
+    static bool decodeSoundHeader(const uint8_t* hdrData, size_t maxLen,
+                                  std::vector<float>& outSamples, double& outSampleRate);
 
     void setMuted(bool muted) { muted_.store(muted); }
     bool isMuted() const { return muted_.load(); }
@@ -46,6 +67,16 @@ private:
         int wave = 0; // 0=sine, 1=warm organ/chime (fundamental+2nd+3rd), 2=soft square
     };
 
+    struct PcmVoice {
+        int channelId = 0;
+        std::vector<float> samples;
+        double srcRate = 22254.54545;
+        double readPos = 0.0;
+        double step = 22254.54545 / 44100.0;
+        float volume = 1.0f;
+        std::chrono::steady_clock::time_point endTime{};
+    };
+
     static constexpr int SAMPLE_RATE = 44100;
 
     bool initialized_ = false;
@@ -54,13 +85,16 @@ private:
 
     std::atomic<bool> muted_{false};
     std::atomic<float> volume_{0.65f};
-    std::mutex voiceMutex_;
+    mutable std::mutex voiceMutex_;
     std::vector<Voice> voices_;
+    std::vector<PcmVoice> pcmVoices_;
+    std::unordered_map<int, float> channelVolumes_;
 
     // Optional runtime dlopen("libpulse-simple.so.0") fallback on Linux containers without ALSA/Pulse dev headers
     std::atomic<bool> pulseRunning_{false};
     std::thread pulseThread_;
 
+    void enqueuePcm(std::vector<float>&& samples, double srcRate, int channelId);
     static void sdlAudioCallback(void* userdata, uint8_t* stream, int len);
     bool tryStartLinuxPulseFallback();
 };

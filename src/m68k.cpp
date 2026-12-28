@@ -1,9 +1,11 @@
 #include "m68k.h"
+#include <algorithm>
 #include <cstdio>
-#include <sstream>
-#include <iomanip>
+#include <cstring>
 
 namespace mac {
+
+namespace {
 
 static inline uint32_t maskForSize(int size) {
     if (size == 1) return 0xFFu;
@@ -32,7 +34,299 @@ static inline int decodeSize2(uint8_t bits) {
     }
 }
 
+static inline int ctz16(uint16_t m) {
+#if defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, static_cast<unsigned long>(m));
+    return static_cast<int>(idx);
+#else
+    return __builtin_ctz(m);
+#endif
+}
+
+static inline uint16_t setNZ_B(uint16_t lsr, uint8_t v) {
+    return static_cast<uint16_t>((lsr & ~0x0Fu) | (v == 0 ? sr::Z : 0u) | ((v >> 4) & sr::N));
+}
+static inline uint16_t setNZ_W(uint16_t lsr, uint16_t v) {
+    return static_cast<uint16_t>((lsr & ~0x0Fu) | (v == 0 ? sr::Z : 0u) | ((v >> 12) & sr::N));
+}
+static inline uint16_t setNZ_L(uint16_t lsr, uint32_t v) {
+    return static_cast<uint16_t>((lsr & ~0x0Fu) | (v == 0 ? sr::Z : 0u) | ((v >> 28) & sr::N));
+}
+
+template <int Sz>
+static inline uint32_t addFast(uint32_t dst, uint32_t src, uint16_t& lsr) {
+    if constexpr (Sz == 1) {
+        uint32_t a = dst & 0xFFu, b = src & 0xFFu;
+        uint32_t r = a + b;
+        uint8_t res = static_cast<uint8_t>(r);
+        uint16_t cx = (r > 0xFFu) ? (sr::C | sr::X) : 0u;
+        uint16_t ov = (((~(a ^ b)) & (a ^ res)) >> 6) & sr::V;
+        lsr = static_cast<uint16_t>((lsr & ~0x1Fu) | cx | ov | (res == 0 ? sr::Z : 0u) | ((res >> 4) & sr::N));
+        return res;
+    } else if constexpr (Sz == 2) {
+        uint32_t a = dst & 0xFFFFu, b = src & 0xFFFFu;
+        uint32_t r = a + b;
+        uint16_t res = static_cast<uint16_t>(r);
+        uint16_t cx = (r > 0xFFFFu) ? (sr::C | sr::X) : 0u;
+        uint16_t ov = (((~(a ^ b)) & (a ^ res)) >> 14) & sr::V;
+        lsr = static_cast<uint16_t>((lsr & ~0x1Fu) | cx | ov | (res == 0 ? sr::Z : 0u) | ((res >> 12) & sr::N));
+        return res;
+    } else {
+        uint32_t res = dst + src;
+        uint16_t cx = (res < dst) ? (sr::C | sr::X) : 0u;
+        uint16_t ov = (((~(dst ^ src)) & (dst ^ res)) >> 30) & sr::V;
+        lsr = static_cast<uint16_t>((lsr & ~0x1Fu) | cx | ov | (res == 0 ? sr::Z : 0u) | ((res >> 28) & sr::N));
+        return res;
+    }
+}
+
+template <int Sz, bool SetX>
+static inline uint32_t subFast(uint32_t dst, uint32_t src, uint16_t& lsr) {
+    constexpr uint16_t clrMask = SetX ? 0x1Fu : 0x0Fu;
+    if constexpr (Sz == 1) {
+        uint32_t a = dst & 0xFFu, b = src & 0xFFu;
+        uint8_t res = static_cast<uint8_t>(a - b);
+        uint16_t c = (a < b) ? (SetX ? (sr::C | sr::X) : sr::C) : 0u;
+        uint16_t ov = (((a ^ b) & (a ^ res)) >> 6) & sr::V;
+        lsr = static_cast<uint16_t>((lsr & ~clrMask) | c | ov | (res == 0 ? sr::Z : 0u) | ((res >> 4) & sr::N));
+        return res;
+    } else if constexpr (Sz == 2) {
+        uint32_t a = dst & 0xFFFFu, b = src & 0xFFFFu;
+        uint16_t res = static_cast<uint16_t>(a - b);
+        uint16_t c = (a < b) ? (SetX ? (sr::C | sr::X) : sr::C) : 0u;
+        uint16_t ov = (((a ^ b) & (a ^ res)) >> 14) & sr::V;
+        lsr = static_cast<uint16_t>((lsr & ~clrMask) | c | ov | (res == 0 ? sr::Z : 0u) | ((res >> 12) & sr::N));
+        return res;
+    } else {
+        uint32_t res = dst - src;
+        uint16_t c = (dst < src) ? (SetX ? (sr::C | sr::X) : sr::C) : 0u;
+        uint16_t ov = (((dst ^ src) & (dst ^ res)) >> 30) & sr::V;
+        lsr = static_cast<uint16_t>((lsr & ~clrMask) | c | ov | (res == 0 ? sr::Z : 0u) | ((res >> 28) & sr::N));
+        return res;
+    }
+}
+
+// Lean ~56-entry hot dispatch table: keeps computed-goto CFG small so GCC/Clang
+// holds all hot CPU state in registers with ZERO stack spills and L1i-resident loop!
+enum FastOp : uint8_t {
+    FOP_SLOW = 0, // Out-of-line execSlow() for rare ops & complex EAs
+    FOP_NOP,
+    FOP_RTS,
+    FOP_ATRAP,
+
+    // Hot MOVE / MOVEA specializations (zero EA struct construction, zero calls!)
+    FOP_MOVE_B_D_D,
+    FOP_MOVE_W_D_D,
+    FOP_MOVE_L_D_D,
+    FOP_MOVE_B_POST_POST,
+    FOP_MOVE_W_POST_POST,
+    FOP_MOVE_L_POST_POST,
+    FOP_MOVE_B_POST_D,
+    FOP_MOVE_W_POST_D,
+    FOP_MOVE_L_POST_D,
+    FOP_MOVE_B_IND_D,
+    FOP_MOVE_W_IND_D,
+    FOP_MOVE_L_IND_D,
+    FOP_MOVE_B_D_IND,
+    FOP_MOVE_W_D_IND,
+    FOP_MOVE_L_D_IND,
+    FOP_MOVE_B_D_POST,
+    FOP_MOVE_W_D_POST,
+    FOP_MOVE_L_D_POST,
+    FOP_MOVE_W_D_PRE,
+    FOP_MOVE_L_D_PRE,
+    FOP_MOVE_B_DISP_D,
+    FOP_MOVE_W_DISP_D,
+    FOP_MOVE_L_DISP_D,
+    FOP_MOVE_B_D_DISP,
+    FOP_MOVE_W_D_DISP,
+    FOP_MOVE_L_D_DISP,
+    FOP_MOVE_W_IMM_D,
+    FOP_MOVE_L_IMM_D,
+    FOP_MOVE_W_IMM_PUSH,
+    FOP_MOVE_L_IMM_PUSH,
+    FOP_MOVEA_L_IMM,
+    FOP_MOVEA_L_DISP,
+
+    // Branches, loops, quick ops
+    FOP_MOVEQ,
+    FOP_ADDQ_SUBQ_A,
+    FOP_ADDQ_SUBQ_D,
+    FOP_DBRA,
+    FOP_DBCC,
+    FOP_BRA_S,
+    FOP_BRA_W,
+    FOP_BSR,
+    FOP_BCC_S,
+    FOP_BCC_W,
+
+    // Hot Group 4 (C calls, frames, unary reg ops)
+    FOP_LEA_DISP,
+    FOP_PEA_DISP,
+    FOP_LINK_W,
+    FOP_UNLK,
+    FOP_JSR_ABS_L,
+    FOP_JSR_PC,
+    FOP_EXT,
+    FOP_SWAP,
+    FOP_TST_D,
+    FOP_CLR_D,
+    FOP_NEG_D,
+    FOP_NOT_D,
+
+    // Hot ALU & O(1) shifts
+    FOP_CMPI_D,
+    FOP_ADD_DD,
+    FOP_SUB_DD,
+    FOP_CMP_DD,
+    FOP_AND_DD,
+    FOP_OR_DD,
+    FOP_MULS_DD,
+    FOP_SHIFT_REG,
+
+    FOP_COUNT
+};
+
+static uint8_t gFastOp[65536];
+static bool gFastOpReady = false;
+
+static void initFastOpTable() {
+    if (gFastOpReady) return;
+    std::memset(gFastOp, FOP_SLOW, sizeof(gFastOp));
+    for (uint32_t op32 = 0; op32 < 65536u; ++op32) {
+        uint16_t op = static_cast<uint16_t>(op32);
+        uint8_t grp  = (op >> 12) & 0xFu;
+        uint8_t mode = (op >> 3) & 7u;
+        uint8_t reg  = op & 7u;
+        uint8_t dreg = (op >> 9) & 7u;
+        uint8_t opm  = (op >> 6) & 7u;
+        uint8_t cls  = FOP_SLOW;
+
+        switch (grp) {
+            case 0x0:
+                if (op != 0x0000 && !(op & 0x0100u) && (op & 0x0F00u) == 0x0C00u &&
+                    mode == 0 && decodeSize2((op >> 6) & 3u) != 0) {
+                    cls = FOP_CMPI_D;
+                }
+                break;
+            case 0x1:
+            case 0x2:
+            case 0x3: {
+                int sz = (grp == 1) ? 1 : (grp == 3 ? 2 : 4);
+                uint8_t dstMode = opm;
+                if (dstMode == 1) {
+                    if (sz == 4 && mode == 7 && reg == 4) cls = FOP_MOVEA_L_IMM;
+                    else if (sz == 4 && mode == 5) cls = FOP_MOVEA_L_DISP;
+                } else {
+                    bool safePostSrc = !(sz == 1 && reg == 7);
+                    bool safePostDst = !(sz == 1 && dreg == 7);
+                    if (mode == 0 && dstMode == 0) {
+                        cls = (sz == 1) ? FOP_MOVE_B_D_D : (sz == 2 ? FOP_MOVE_W_D_D : FOP_MOVE_L_D_D);
+                    } else if (mode == 3 && dstMode == 3 && safePostSrc && safePostDst) {
+                        cls = (sz == 1) ? FOP_MOVE_B_POST_POST : (sz == 2 ? FOP_MOVE_W_POST_POST : FOP_MOVE_L_POST_POST);
+                    } else if (mode == 3 && dstMode == 0 && safePostSrc) {
+                        cls = (sz == 1) ? FOP_MOVE_B_POST_D : (sz == 2 ? FOP_MOVE_W_POST_D : FOP_MOVE_L_POST_D);
+                    } else if (mode == 2 && dstMode == 0) {
+                        cls = (sz == 1) ? FOP_MOVE_B_IND_D : (sz == 2 ? FOP_MOVE_W_IND_D : FOP_MOVE_L_IND_D);
+                    } else if (mode == 0 && dstMode == 2) {
+                        cls = (sz == 1) ? FOP_MOVE_B_D_IND : (sz == 2 ? FOP_MOVE_W_D_IND : FOP_MOVE_L_D_IND);
+                    } else if (mode == 0 && dstMode == 3 && safePostDst) {
+                        cls = (sz == 1) ? FOP_MOVE_B_D_POST : (sz == 2 ? FOP_MOVE_W_D_POST : FOP_MOVE_L_D_POST);
+                    } else if (mode == 0 && dstMode == 4 && sz != 1) {
+                        cls = (sz == 2) ? FOP_MOVE_W_D_PRE : FOP_MOVE_L_D_PRE;
+                    } else if (mode == 5 && dstMode == 0) {
+                        cls = (sz == 1) ? FOP_MOVE_B_DISP_D : (sz == 2 ? FOP_MOVE_W_DISP_D : FOP_MOVE_L_DISP_D);
+                    } else if (mode == 0 && dstMode == 5) {
+                        cls = (sz == 1) ? FOP_MOVE_B_D_DISP : (sz == 2 ? FOP_MOVE_W_D_DISP : FOP_MOVE_L_D_DISP);
+                    } else if (mode == 7 && reg == 4 && dstMode == 0 && sz != 1) {
+                        cls = (sz == 2) ? FOP_MOVE_W_IMM_D : FOP_MOVE_L_IMM_D;
+                    } else if (mode == 7 && reg == 4 && dstMode == 4 && dreg == 7 && sz != 1) {
+                        cls = (sz == 2) ? FOP_MOVE_W_IMM_PUSH : FOP_MOVE_L_IMM_PUSH;
+                    }
+                }
+                break;
+            }
+            case 0x4: {
+                if ((op & 0x01C0u) == 0x01C0u && mode == 5) cls = FOP_LEA_DISP;
+                else if ((op & 0xFFF8u) == 0x4E50u) cls = FOP_LINK_W;
+                else if ((op & 0xFFF8u) == 0x4E58u) cls = FOP_UNLK;
+                else if (op == 0x4E71u) cls = FOP_NOP;
+                else if (op == 0x4E75u) cls = FOP_RTS;
+                else if (op == 0x4EB9u) cls = FOP_JSR_ABS_L;
+                else if (op == 0x4EBAu) cls = FOP_JSR_PC;
+                else if ((op & 0xFFB8u) == 0x4880u && mode == 0) cls = FOP_EXT;
+                else if ((op & 0xFFF8u) == 0x4840u) cls = FOP_SWAP;
+                else if ((op & 0xFFF8u) == 0x4868u) cls = FOP_PEA_DISP;
+                else if (mode == 0 && decodeSize2((op >> 6) & 3u) != 0) {
+                    uint8_t sub = (op >> 8) & 0xFu;
+                    if (sub == 0xAu) cls = FOP_TST_D;
+                    else if (sub == 0x2u) cls = FOP_CLR_D;
+                    else if (sub == 0x4u) cls = FOP_NEG_D;
+                    else if (sub == 0x6u) cls = FOP_NOT_D;
+                }
+                break;
+            }
+            case 0x5:
+                if (((op >> 6) & 3u) == 3u) {
+                    if (mode == 1) cls = (((op >> 8) & 0xFu) == 1u) ? FOP_DBRA : FOP_DBCC;
+                } else if (mode == 1) {
+                    cls = FOP_ADDQ_SUBQ_A;
+                } else if (mode == 0) {
+                    cls = FOP_ADDQ_SUBQ_D;
+                }
+                break;
+            case 0x6: {
+                uint8_t cc = (op >> 8) & 0xFu;
+                uint8_t d8 = static_cast<uint8_t>(op & 0xFFu);
+                if (cc == 0u) {
+                    if (d8 == 0u) cls = FOP_BRA_W;
+                    else if (d8 != 0xFFu) cls = FOP_BRA_S;
+                } else if (cc == 1u) {
+                    cls = FOP_BSR;
+                } else {
+                    if (d8 == 0u) cls = FOP_BCC_W;
+                    else if (d8 != 0xFFu) cls = FOP_BCC_S;
+                }
+                break;
+            }
+            case 0x7:
+                cls = FOP_MOVEQ;
+                break;
+            case 0x8:
+                if (opm < 3 && mode == 0) cls = FOP_OR_DD;
+                break;
+            case 0x9:
+                if (opm < 3 && mode == 0) cls = FOP_SUB_DD;
+                break;
+            case 0xA:
+                cls = FOP_ATRAP;
+                break;
+            case 0xB:
+                if (opm < 3 && mode == 0) cls = FOP_CMP_DD;
+                break;
+            case 0xC:
+                if (opm == 7 && mode == 0) cls = FOP_MULS_DD;
+                else if (opm < 3 && mode == 0) cls = FOP_AND_DD;
+                break;
+            case 0xD:
+                if (opm < 3 && mode == 0) cls = FOP_ADD_DD;
+                break;
+            case 0xE:
+                if (((op >> 6) & 3u) != 3u) cls = FOP_SHIFT_REG;
+                break;
+            default:
+                break;
+        }
+        gFastOp[op32] = cls;
+    }
+    gFastOpReady = true;
+}
+
+} // namespace
+
 M68kCPU::M68kCPU(Memory& mem) : mem_(mem) {
+    initFastOpTable();
     reset();
 }
 
@@ -45,9 +339,11 @@ void M68kCPU::reset() {
     pc = 0;
     sr = 0x2000;
     halted = true;
+    yieldRequested = false;
     totalInstructions = 0;
     totalCycles = 0;
     zeroOpRun_ = 0;
+    lastZeroInsn_ = ~0ull;
     tracePos = 0;
     for (auto& e : traceBuf) e = TraceEntry{};
     lastError.clear();
@@ -65,68 +361,40 @@ std::string M68kCPU::formatRecentTrace(int maxEntries) const {
     return out;
 }
 
-void M68kCPU::push16(uint16_t val) {
-    a[7] -= 2;
-    mem_.write16(a[7], val);
-}
-
-void M68kCPU::push32(uint32_t val) {
-    a[7] -= 4;
-    mem_.write32(a[7], val);
-}
-
-uint16_t M68kCPU::pop16() {
-    uint16_t v = mem_.read16(a[7]);
-    a[7] += 2;
-    return v;
-}
-
-uint32_t M68kCPU::pop32() {
-    uint32_t v = mem_.read32(a[7]);
-    a[7] += 4;
-    return v;
-}
-
-uint16_t M68kCPU::fetch16() {
-    uint16_t v = mem_.read16(pc);
-    pc = (pc + 2) & 0x00FFFFFFu;
-    return v;
-}
-
-uint32_t M68kCPU::fetch32() {
-    uint32_t v = mem_.read32(pc);
-    pc = (pc + 4) & 0x00FFFFFFu;
-    return v;
-}
-
 void M68kCPU::setNZ(uint32_t val, int size) {
-    uint32_t m = maskForSize(size);
-    uint32_t sb = signBitForSize(size);
-    val &= m;
-    setFlag(sr::Z, val == 0);
-    setFlag(sr::N, (val & sb) != 0);
+    if (size == 1) sr = setNZ_B(sr, static_cast<uint8_t>(val));
+    else if (size == 2) sr = setNZ_W(sr, static_cast<uint16_t>(val));
+    else sr = setNZ_L(sr, val);
 }
 
-bool M68kCPU::evalCond(uint8_t cc) const {
-    switch (cc & 0xF) {
-        case 0x0: return true;                              // T
-        case 0x1: return false;                             // F
-        case 0x2: return !flagC() && !flagZ();              // HI
-        case 0x3: return flagC() || flagZ();                // LS
-        case 0x4: return !flagC();                          // CC / HS
-        case 0x5: return flagC();                           // CS / LO
-        case 0x6: return !flagZ();                          // NE
-        case 0x7: return flagZ();                           // EQ
-        case 0x8: return !flagV();                          // VC
-        case 0x9: return flagV();                           // VS
-        case 0xA: return !flagN();                          // PL
-        case 0xB: return flagN();                           // MI
-        case 0xC: return flagN() == flagV();                // GE
-        case 0xD: return flagN() != flagV();                // LT
-        case 0xE: return !flagZ() && (flagN() == flagV());  // GT
-        case 0xF: return flagZ() || (flagN() != flagV());   // LE
-    }
-    return false;
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((cold, noinline))
+#endif
+void M68kCPU::faultInvalidPC(uint32_t opPC) {
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "Invalid PC $%06X (bus/address fault)", opPC);
+    lastError = buf;
+    halted = true;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((cold, noinline))
+#endif
+void M68kCPU::faultZeroRun(uint32_t opPC) {
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "Runaway zero-memory execution at PC $%06X", opPC);
+    lastError = buf;
+    halted = true;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((cold, noinline))
+#endif
+void M68kCPU::faultFLine(uint16_t op, uint32_t opPC) {
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "Invalid/F-line opcode $%04X at PC $%06X", op, opPC);
+    lastError = buf;
+    halted = true;
 }
 
 uint32_t M68kCPU::calcEffectiveAddr(uint8_t mode, uint8_t reg) {
@@ -145,11 +413,9 @@ uint32_t M68kCPU::calcEffectiveAddr(uint8_t mode, uint8_t reg) {
             uint32_t xval = isA ? a[xreg] : d[xreg];
             int32_t idx = (isLong ? static_cast<int32_t>(xval) : static_cast<int16_t>(xval & 0xFFFF)) << scale;
             if ((ext & 0x0100) == 0) {
-                // 68000/68020 Brief Extension Word
                 int8_t disp = static_cast<int8_t>(ext & 0xFF);
                 return a[reg] + static_cast<int32_t>(disp) + idx;
             }
-            // 68020 Full Extension Word (base displacement + optional memory indirect + outer displacement)
             bool bs = (ext & 0x0080) != 0;
             bool is = (ext & 0x0040) != 0;
             int bdSize = (ext >> 4) & 3;
@@ -165,11 +431,9 @@ uint32_t M68kCPU::calcEffectiveAddr(uint8_t mode, uint8_t reg) {
             if (iis == 0) {
                 return base + static_cast<uint32_t>(bd) + static_cast<uint32_t>(indexVal);
             } else if (iis <= 3) {
-                // Pre-indexed memory indirect: ([bd, An, Xn], od)
                 uint32_t ptr = mem_.read32(base + static_cast<uint32_t>(bd) + static_cast<uint32_t>(indexVal));
                 return ptr + static_cast<uint32_t>(od);
             } else {
-                // Post-indexed memory indirect: ([bd, An], Xn, od)
                 uint32_t ptr = mem_.read32(base + static_cast<uint32_t>(bd));
                 return ptr + static_cast<uint32_t>(indexVal) + static_cast<uint32_t>(od);
             }
@@ -228,30 +492,24 @@ uint32_t M68kCPU::calcEffectiveAddr(uint8_t mode, uint8_t reg) {
 M68kCPU::EA M68kCPU::decodeEA(uint8_t mode, uint8_t reg, int size) {
     EA ea;
     switch (mode) {
-        case 0:
-            ea.isRegD = true;
-            ea.reg = reg;
-            break;
-        case 1:
-            ea.isRegA = true;
-            ea.reg = reg;
-            break;
-        case 2:
-            ea.addr = a[reg];
-            break;
+        case 0: ea.isRegD = true; ea.reg = reg; break;
+        case 1: ea.isRegA = true; ea.reg = reg; break;
+        case 2: ea.addr = a[reg]; break;
         case 3: {
             ea.addr = a[reg];
-            uint32_t inc = (size == 1 && reg == 7) ? 2u : static_cast<uint32_t>(size);
-            a[reg] += inc;
+            a[reg] += (size == 1 && reg == 7) ? 2u : static_cast<uint32_t>(size);
             break;
         }
         case 4: {
-            uint32_t dec = (size == 1 && reg == 7) ? 2u : static_cast<uint32_t>(size);
-            a[reg] -= dec;
+            a[reg] -= (size == 1 && reg == 7) ? 2u : static_cast<uint32_t>(size);
             ea.addr = a[reg];
             break;
         }
-        case 5:
+        case 5: {
+            int16_t disp = static_cast<int16_t>(fetch16());
+            ea.addr = a[reg] + static_cast<int32_t>(disp);
+            break;
+        }
         case 6:
             ea.addr = calcEffectiveAddr(mode, reg);
             break;
@@ -280,8 +538,9 @@ uint32_t M68kCPU::readEA(const EA& ea, int size) {
 
 void M68kCPU::writeEA(const EA& ea, int size, uint32_t val) {
     if (ea.isRegD) {
-        uint32_t m = maskForSize(size);
-        d[ea.reg] = (d[ea.reg] & ~m) | (val & m);
+        if (size == 4) d[ea.reg] = val;
+        else if (size == 2) d[ea.reg] = (d[ea.reg] & 0xFFFF0000u) | (val & 0xFFFFu);
+        else d[ea.reg] = (d[ea.reg] & 0xFFFFFF00u) | (val & 0xFFu);
         return;
     }
     if (ea.isRegA) {
@@ -290,17 +549,22 @@ void M68kCPU::writeEA(const EA& ea, int size, uint32_t val) {
         return;
     }
     if (ea.isImm) return;
-    if (size == 1) mem_.write8(ea.addr, static_cast<uint8_t>(val & 0xFF));
-    else if (size == 2) mem_.write16(ea.addr, static_cast<uint16_t>(val & 0xFFFF));
+    if (size == 1) mem_.write8(ea.addr, static_cast<uint8_t>(val));
+    else if (size == 2) mem_.write16(ea.addr, static_cast<uint16_t>(val));
     else mem_.write32(ea.addr, val);
 }
 
 uint32_t M68kCPU::doAdd(uint32_t dst, uint32_t src, int size, bool withX) {
+    if (!withX) {
+        if (size == 4) return addFast<4>(dst, src, sr);
+        if (size == 2) return addFast<2>(dst, src, sr);
+        return addFast<1>(dst, src, sr);
+    }
     uint32_t m = maskForSize(size);
     uint32_t sb = signBitForSize(size);
     uint64_t a64 = dst & m;
     uint64_t b64 = src & m;
-    uint64_t cin = (withX && flagX()) ? 1u : 0u;
+    uint64_t cin = flagX() ? 1u : 0u;
     uint64_t res64 = a64 + b64 + cin;
     uint32_t res = static_cast<uint32_t>(res64 & m);
 
@@ -310,20 +574,27 @@ uint32_t M68kCPU::doAdd(uint32_t dst, uint32_t src, int size, bool withX) {
     setFlag(sr::X, carry);
     setFlag(sr::V, ovf);
     setFlag(sr::N, (res & sb) != 0);
-    if (withX) {
-        if (res != 0) setFlag(sr::Z, false);
-    } else {
-        setFlag(sr::Z, res == 0);
-    }
+    if (res != 0) setFlag(sr::Z, false);
     return res;
 }
 
 uint32_t M68kCPU::doSub(uint32_t dst, uint32_t src, int size, bool withX, bool setX) {
+    if (!withX) {
+        if (setX) {
+            if (size == 4) return subFast<4, true>(dst, src, sr);
+            if (size == 2) return subFast<2, true>(dst, src, sr);
+            return subFast<1, true>(dst, src, sr);
+        } else {
+            if (size == 4) return subFast<4, false>(dst, src, sr);
+            if (size == 2) return subFast<2, false>(dst, src, sr);
+            return subFast<1, false>(dst, src, sr);
+        }
+    }
     uint32_t m = maskForSize(size);
     uint32_t sb = signBitForSize(size);
     uint64_t a64 = dst & m;
     uint64_t b64 = src & m;
-    uint64_t bin = (withX && flagX()) ? 1u : 0u;
+    uint64_t bin = flagX() ? 1u : 0u;
     uint64_t res64 = a64 - b64 - bin;
     uint32_t res = static_cast<uint32_t>(res64 & m);
 
@@ -333,181 +604,41 @@ uint32_t M68kCPU::doSub(uint32_t dst, uint32_t src, int size, bool withX, bool s
     if (setX) setFlag(sr::X, borrow);
     setFlag(sr::V, ovf);
     setFlag(sr::N, (res & sb) != 0);
-    if (withX) {
-        if (res != 0) setFlag(sr::Z, false);
-    } else {
-        setFlag(sr::Z, res == 0);
-    }
+    if (res != 0) setFlag(sr::Z, false);
     return res;
 }
 
-int M68kCPU::step() {
-    if (halted) return 0;
-
-    uint32_t opPC = pc;
-    if (opPC < 0x100 || opPC >= RAM_SIZE + ROM_SIZE || (opPC & 1u) != 0) {
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "Invalid PC $%06X (bus/address fault)", opPC);
-        lastError = buf;
-        halted = true;
-        return 0;
-    }
-
-    uint16_t op = fetch16();
-    traceBuf[tracePos++ & 15u] = {opPC, op};
-    if (op == 0x0000) {
-        if (++zeroOpRun_ >= 32) {
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), "Runaway zero-memory execution at PC $%06X", opPC);
-            lastError = buf;
-            halted = true;
-            return 0;
-        }
-    } else {
-        zeroOpRun_ = 0;
-    }
-    totalInstructions++;
-    uint8_t group = (op >> 12) & 0xF;
-
-    switch (group) {
-        case 0x0: execGroup0(op); break;
-        case 0x1: execMove(op, 1); break;
-        case 0x2: execMove(op, 4); break;
-        case 0x3: execMove(op, 2); break;
-        case 0x4: execGroup4(op); break;
-        case 0x5: execGroup5(op); break;
-        case 0x6: execGroup6(op); break;
-        case 0x7: execGroup7(op); break;
-        case 0x8: execGroup8(op); break;
-        case 0x9: execGroup9(op); break;
-        case 0xA: // Macintosh A-Line Toolbox / OS Trap!
-            if (trapHandler_) {
-                trapHandler_(op, *this);
-            } else {
-                lastError = "Unhandled A-line trap";
-                halted = true;
-            }
-            break;
-        case 0xB: execGroupB(op); break;
-        case 0xC: execGroupC(op); break;
-        case 0xD: execGroupD(op); break;
-        case 0xE: execGroupE(op); break;
-        case 0xF: {
-            // F-line opcode (68881 FPU / PMMU / non-68000 data) — never route to A-line Toolbox!
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), "Invalid/F-line opcode $%04X at PC $%06X", op, opPC);
-            lastError = buf;
-            halted = true;
-            break;
-        }
-    }
-
-    int cycles = 8;
-    totalCycles += cycles;
-    return cycles;
-}
-
-int M68kCPU::run(int maxInstructions) {
-    int count = 0;
-    while (!halted && count < maxInstructions) {
-        step();
-        count++;
-    }
-    return count;
-}
-
-void M68kCPU::execMove(uint16_t op, int size) {
-    uint8_t srcMode = (op >> 3) & 7;
-    uint8_t srcReg  = op & 7;
-    uint8_t dstReg  = (op >> 9) & 7;
-    uint8_t dstMode = (op >> 6) & 7;
-
-    EA src = decodeEA(srcMode, srcReg, size);
-    uint32_t val = readEA(src, size);
-
-    if (dstMode == 1) {
-        // MOVEA (does not affect flags; sign-extends word to 32-bit)
-        if (size == 2) {
-            a[dstReg] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(val & 0xFFFF)));
-        } else {
-            a[dstReg] = val;
-        }
-    } else {
-        EA dst = decodeEA(dstMode, dstReg, size);
-        writeEA(dst, size, val);
-        setNZ(val, size);
-        setFlag(sr::V, false);
-        setFlag(sr::C, false);
+void M68kCPU::execMovep(uint16_t op) {
+    uint8_t reg    = op & 7;
+    uint8_t dreg   = (op >> 9) & 7;
+    uint8_t opmode = (op >> 6) & 7;
+    int16_t disp = static_cast<int16_t>(fetch16());
+    uint32_t addr = a[reg] + disp;
+    if (opmode == 4) {
+        uint16_t v = (static_cast<uint16_t>(mem_.read8(addr)) << 8) | mem_.read8(addr + 2);
+        d[dreg] = (d[dreg] & 0xFFFF0000u) | v;
+    } else if (opmode == 5) {
+        d[dreg] = (static_cast<uint32_t>(mem_.read8(addr)) << 24) |
+                  (static_cast<uint32_t>(mem_.read8(addr + 2)) << 16) |
+                  (static_cast<uint32_t>(mem_.read8(addr + 4)) << 8) |
+                  mem_.read8(addr + 6);
+    } else if (opmode == 6) {
+        mem_.write8(addr, static_cast<uint8_t>((d[dreg] >> 8) & 0xFF));
+        mem_.write8(addr + 2, static_cast<uint8_t>(d[dreg] & 0xFF));
+    } else if (opmode == 7) {
+        mem_.write8(addr, static_cast<uint8_t>((d[dreg] >> 24) & 0xFF));
+        mem_.write8(addr + 2, static_cast<uint8_t>((d[dreg] >> 16) & 0xFF));
+        mem_.write8(addr + 4, static_cast<uint8_t>((d[dreg] >> 8) & 0xFF));
+        mem_.write8(addr + 6, static_cast<uint8_t>(d[dreg] & 0xFF));
     }
 }
 
-void M68kCPU::execGroup0(uint16_t op) {
-    uint8_t mode = (op >> 3) & 7;
-    uint8_t reg  = op & 7;
-
-    // Dynamic bit ops & MOVEP: bit 8 = 1
-    if (op & 0x0100) {
-        if (mode == 1) {
-            // MOVEP
-            uint8_t dreg = (op >> 9) & 7;
-            uint8_t opmode = (op >> 6) & 7;
-            int16_t disp = static_cast<int16_t>(fetch16());
-            uint32_t addr = a[reg] + disp;
-            if (opmode == 4) { // word mem -> reg
-                uint16_t v = (static_cast<uint16_t>(mem_.read8(addr)) << 8) | mem_.read8(addr + 2);
-                d[dreg] = (d[dreg] & 0xFFFF0000u) | v;
-            } else if (opmode == 5) { // long mem -> reg
-                d[dreg] = (static_cast<uint32_t>(mem_.read8(addr)) << 24) |
-                          (static_cast<uint32_t>(mem_.read8(addr + 2)) << 16) |
-                          (static_cast<uint32_t>(mem_.read8(addr + 4)) << 8) |
-                          mem_.read8(addr + 6);
-            } else if (opmode == 6) { // word reg -> mem
-                mem_.write8(addr, static_cast<uint8_t>((d[dreg] >> 8) & 0xFF));
-                mem_.write8(addr + 2, static_cast<uint8_t>(d[dreg] & 0xFF));
-            } else if (opmode == 7) { // long reg -> mem
-                mem_.write8(addr, static_cast<uint8_t>((d[dreg] >> 24) & 0xFF));
-                mem_.write8(addr + 2, static_cast<uint8_t>((d[dreg] >> 16) & 0xFF));
-                mem_.write8(addr + 4, static_cast<uint8_t>((d[dreg] >> 8) & 0xFF));
-                mem_.write8(addr + 6, static_cast<uint8_t>(d[dreg] & 0xFF));
-            }
-            return;
-        }
-        // Dynamic BTST/BCHG/BCLR/BSET
-        uint8_t bitReg = (op >> 9) & 7;
-        uint8_t bitOp  = (op >> 6) & 3;
-        int sz = (mode == 0) ? 4 : 1;
-        uint32_t bitNum = d[bitReg] & ((sz == 4) ? 31u : 7u);
-        EA ea = decodeEA(mode, reg, sz);
-        uint32_t val = readEA(ea, sz);
-        uint32_t mask = 1u << bitNum;
-        setFlag(sr::Z, (val & mask) == 0);
-        if (bitOp == 1) writeEA(ea, sz, val ^ mask);      // BCHG
-        else if (bitOp == 2) writeEA(ea, sz, val & ~mask); // BCLR
-        else if (bitOp == 3) writeEA(ea, sz, val | mask);  // BSET
-        return;
-    }
-
-    // Static BTST/BCHG/BCLR/BSET (0x0800 - 0x08FF)
-    if ((op & 0x0F00) == 0x0800) {
-        uint8_t bitOp = (op >> 6) & 3;
-        uint16_t imm = fetch16();
-        int sz = (mode == 0) ? 4 : 1;
-        uint32_t bitNum = imm & ((sz == 4) ? 31u : 7u);
-        EA ea = decodeEA(mode, reg, sz);
-        uint32_t val = readEA(ea, sz);
-        uint32_t mask = 1u << bitNum;
-        setFlag(sr::Z, (val & mask) == 0);
-        if (bitOp == 1) writeEA(ea, sz, val ^ mask);
-        else if (bitOp == 2) writeEA(ea, sz, val & ~mask);
-        else if (bitOp == 3) writeEA(ea, sz, val | mask);
-        return;
-    }
-
-    // Immediate ops: ORI, ANDI, SUBI, ADDI, EORI, CMPI — plus 68020 MOVES / CAS / CAS2 / CMP2 / CHK2
+void M68kCPU::execGroup0Misc(uint16_t op) {
+    uint8_t mode  = (op >> 3) & 7;
+    uint8_t reg   = op & 7;
     uint8_t subop = (op >> 8) & 0xF;
     int sz = decodeSize2((op >> 6) & 3);
 
-    // 68010/68020 MOVES (0x0E00..0x0EBF)
     if (subop == 0xE && sz != 0) {
         uint16_t ext = fetch16();
         EA ea = decodeEA(mode, reg, sz);
@@ -524,9 +655,8 @@ void M68kCPU::execGroup0(uint16_t op) {
         return;
     }
 
-    // 68020 sz == 0 (bits 7..6 == 11): CMP2/CHK2 (subop 0,2,4), CAS (subop A,C,E), CAS2 (0x0CFC, 0x0EFC)
     if (sz == 0) {
-        if ((op == 0x0CFC || op == 0x0EFC)) { // CAS2.W / CAS2.L
+        if (op == 0x0CFC || op == 0x0EFC) {
             int csz = (op == 0x0CFC) ? 2 : 4;
             uint16_t e1 = fetch16();
             uint16_t e2 = fetch16();
@@ -550,7 +680,7 @@ void M68kCPU::execGroup0(uint16_t op) {
             d[dc2] = (d[dc2] & ~m) | (v2 & m);
             return;
         }
-        if (subop == 0xA || subop == 0xC || subop == 0xE) { // CAS.B / CAS.W / CAS.L
+        if (subop == 0xA || subop == 0xC || subop == 0xE) {
             int csz = (subop == 0xA) ? 1 : (subop == 0xC ? 2 : 4);
             uint16_t ext = fetch16();
             int du = (ext >> 6) & 7;
@@ -566,7 +696,7 @@ void M68kCPU::execGroup0(uint16_t op) {
             }
             return;
         }
-        if (subop == 0x0 || subop == 0x2 || subop == 0x4) { // CMP2 / CHK2
+        if (subop == 0x0 || subop == 0x2 || subop == 0x4) {
             int csz = (subop == 0x0) ? 1 : (subop == 0x2 ? 2 : 4);
             uint16_t ext = fetch16();
             uint32_t addr = calcEffectiveAddr(mode, reg);
@@ -583,70 +713,93 @@ void M68kCPU::execGroup0(uint16_t op) {
         return;
     }
 
-    // Special CCR/SR forms
     if (mode == 7 && reg == 4) {
         uint16_t imm = fetch16();
-        if (sz == 1) { // CCR
+        if (sz == 1) {
             uint8_t ccr = sr & 0xFF;
-            if (subop == 0x0) ccr |= (imm & 0xFF);       // ORI to CCR
-            else if (subop == 0x2) ccr &= (imm & 0xFF);  // ANDI to CCR
-            else if (subop == 0xA) ccr ^= (imm & 0xFF);  // EORI to CCR
+            if (subop == 0x0) ccr |= (imm & 0xFF);
+            else if (subop == 0x2) ccr &= (imm & 0xFF);
+            else if (subop == 0xA) ccr ^= (imm & 0xFF);
             sr = (sr & 0xFF00) | (ccr & 0x1F);
-        } else { // SR
+        } else {
             if (subop == 0x0) sr |= imm;
             else if (subop == 0x2) sr &= imm;
             else if (subop == 0xA) sr ^= imm;
         }
-        return;
-    }
-
-    uint32_t imm = (sz == 4) ? fetch32() : (fetch16() & maskForSize(sz));
-    EA ea = decodeEA(mode, reg, sz);
-    uint32_t val = readEA(ea, sz);
-    uint32_t res = 0;
-
-    switch (subop) {
-        case 0x0: // ORI
-            res = (val | imm) & maskForSize(sz);
-            writeEA(ea, sz, res);
-            setNZ(res, sz); setFlag(sr::V, false); setFlag(sr::C, false);
-            break;
-        case 0x2: // ANDI
-            res = (val & imm) & maskForSize(sz);
-            writeEA(ea, sz, res);
-            setNZ(res, sz); setFlag(sr::V, false); setFlag(sr::C, false);
-            break;
-        case 0x4: // SUBI
-            res = doSub(val, imm, sz, false);
-            writeEA(ea, sz, res);
-            break;
-        case 0x6: // ADDI
-            res = doAdd(val, imm, sz, false);
-            writeEA(ea, sz, res);
-            break;
-        case 0xA: // EORI
-            res = (val ^ imm) & maskForSize(sz);
-            writeEA(ea, sz, res);
-            setNZ(res, sz); setFlag(sr::V, false); setFlag(sr::C, false);
-            break;
-        case 0xC: // CMPI
-            doSub(val, imm, sz, false, false);
-            break;
     }
 }
 
-void M68kCPU::execGroup4(uint16_t op) {
+void M68kCPU::execMovem(uint16_t op) {
+    uint8_t mode = (op >> 3) & 7;
+    uint8_t reg  = op & 7;
+    bool toReg   = (op & 0x0400) != 0;
+    int sz       = (op & 0x0040) ? 4 : 2;
+    uint16_t mask = fetch16();
+
+    if (!toReg) {
+        if (mode == 4) {
+            uint32_t addr = a[reg];
+            if (sz == 4) {
+                for (uint16_t m = mask; m; m &= static_cast<uint16_t>(m - 1)) {
+                    int i = ctz16(m);
+                    addr -= 4;
+                    int r = 15 - i;
+                    mem_.write32(addr, (r < 8) ? d[r] : a[r - 8]);
+                }
+            } else {
+                for (uint16_t m = mask; m; m &= static_cast<uint16_t>(m - 1)) {
+                    int i = ctz16(m);
+                    addr -= 2;
+                    int r = 15 - i;
+                    mem_.write16(addr, static_cast<uint16_t>((r < 8) ? d[r] : a[r - 8]));
+                }
+            }
+            a[reg] = addr;
+        } else {
+            uint32_t addr = calcEffectiveAddr(mode, reg);
+            if (sz == 4) {
+                for (uint16_t m = mask; m; m &= static_cast<uint16_t>(m - 1)) {
+                    int i = ctz16(m);
+                    mem_.write32(addr, (i < 8) ? d[i] : a[i - 8]);
+                    addr += 4;
+                }
+            } else {
+                for (uint16_t m = mask; m; m &= static_cast<uint16_t>(m - 1)) {
+                    int i = ctz16(m);
+                    mem_.write16(addr, static_cast<uint16_t>((i < 8) ? d[i] : a[i - 8]));
+                    addr += 2;
+                }
+            }
+        }
+    } else {
+        uint32_t addr = (mode == 3) ? a[reg] : calcEffectiveAddr(mode, reg);
+        if (sz == 4) {
+            for (uint16_t m = mask; m; m &= static_cast<uint16_t>(m - 1)) {
+                int i = ctz16(m);
+                uint32_t val = mem_.read32(addr);
+                if (i < 8) d[i] = val; else a[i - 8] = val;
+                addr += 4;
+            }
+        } else {
+            for (uint16_t m = mask; m; m &= static_cast<uint16_t>(m - 1)) {
+                int i = ctz16(m);
+                uint32_t val = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(mem_.read16(addr))));
+                if (i < 8) d[i] = val; else a[i - 8] = val;
+                addr += 2;
+            }
+        }
+        if (mode == 3) a[reg] = addr;
+    }
+}
+
+void M68kCPU::execGroup4Misc(uint16_t op) {
     uint8_t mode = (op >> 3) & 7;
     uint8_t reg  = op & 7;
 
-    // LEA <ea>, An (control addressing modes only: mode != 0, 1, 3, 4)
     if ((op & 0x01C0) == 0x01C0 && mode != 0 && mode != 1 && mode != 3 && mode != 4) {
-        uint8_t areg = (op >> 9) & 7;
-        a[areg] = calcEffectiveAddr(mode, reg);
+        a[(op >> 9) & 7] = calcEffectiveAddr(mode, reg);
         return;
     }
-
-    // CHK.W <ea>, Dn (0x4180) and 68020 CHK.L <ea>, Dn (0x4100)
     if ((op & 0x01C0) == 0x0180 || (op & 0x01C0) == 0x0100) {
         uint8_t dreg = (op >> 9) & 7;
         int csz = ((op & 0x01C0) == 0x0180) ? 2 : 4;
@@ -657,138 +810,36 @@ void M68kCPU::execGroup4(uint16_t op) {
         else if (val > bound) setFlag(sr::N, false);
         return;
     }
-
-    // Single-word fixed opcodes in 0x4E40 - 0x4E7F
-    if ((op & 0xFFF0) == 0x4E40) { // TRAP #vector
-        return;
-    }
-    if ((op & 0xFFF8) == 0x4E50) { // LINK An, #disp
-        int16_t disp = static_cast<int16_t>(fetch16());
-        push32(a[reg]);
-        a[reg] = a[7];
-        a[7] += static_cast<int32_t>(disp);
-        return;
-    }
-    if ((op & 0xFFF8) == 0x4E58) { // UNLK An
-        a[7] = a[reg];
-        a[reg] = pop32();
-        return;
-    }
-    if ((op & 0xFFF8) == 0x4E60) { usp = a[reg]; return; } // MOVE An, USP
-    if ((op & 0xFFF8) == 0x4E68) { a[reg] = usp; return; } // MOVE USP, An
-    if (op == 0x4E70) { return; } // RESET
-    if (op == 0x4E71) { return; } // NOP
-    if (op == 0x4E72) { sr = fetch16(); halted = true; return; } // STOP
-    if (op == 0x4E73) { sr = pop16(); pc = pop32() & 0x00FFFFFFu; return; } // RTE
-    if (op == 0x4E74) { // RTD #disp16 (68010/68020)
-        int16_t disp = static_cast<int16_t>(fetch16());
-        uint32_t ret = pop32();
-        a[7] += static_cast<int32_t>(disp);
-        pc = ret & 0x00FFFFFFu;
-        return;
-    }
-    if (op == 0x4E75) { pc = pop32() & 0x00FFFFFFu; return; } // RTS
-    if (op == 0x4E76) { return; } // TRAPV
-    if (op == 0x4E77) { uint16_t c = pop16(); sr = (sr & 0xFF00) | (c & 0x1F); pc = pop32() & 0x00FFFFFFu; return; } // RTR
-    if (op == 0x4E7A || op == 0x4E7B) { (void)fetch16(); return; } // MOVEC (68010/68020)
-
-    // JSR / JMP
-    if ((op & 0xFFC0) == 0x4E80) {
-        uint32_t target = calcEffectiveAddr(mode, reg);
-        push32(pc);
-        pc = target & 0x00FFFFFFu;
-        return;
-    }
-    if ((op & 0xFFC0) == 0x4EC0) {
-        pc = calcEffectiveAddr(mode, reg) & 0x00FFFFFFu;
-        return;
-    }
-
-    // MOVEM
-    if ((op & 0xFB80) == 0x4880 && mode != 0) {
-        bool toReg = (op & 0x0400) != 0;
-        int sz = (op & 0x0040) ? 4 : 2;
-        uint16_t mask = fetch16();
-
-        if (!toReg) { // Registers -> Memory
-            if (mode == 4) { // Predecrement -(An): mask bits 0..15 correspond to A7..A0, D7..D0
-                uint32_t addr = a[reg];
-                for (int i = 0; i < 16; ++i) {
-                    if (mask & (1u << i)) {
-                        addr -= sz;
-                        int r = 15 - i;
-                        uint32_t val = (r < 8) ? d[r] : a[r - 8];
-                        if (sz == 2) mem_.write16(addr, static_cast<uint16_t>(val));
-                        else mem_.write32(addr, val);
-                    }
-                }
-                a[reg] = addr;
-            } else {
-                uint32_t addr = calcEffectiveAddr(mode, reg);
-                for (int i = 0; i < 16; ++i) {
-                    if (mask & (1u << i)) {
-                        uint32_t val = (i < 8) ? d[i] : a[i - 8];
-                        if (sz == 2) mem_.write16(addr, static_cast<uint16_t>(val));
-                        else mem_.write32(addr, val);
-                        addr += sz;
-                    }
-                }
-            }
-        } else { // Memory -> Registers
-            uint32_t addr = (mode == 3) ? a[reg] : calcEffectiveAddr(mode, reg);
-            for (int i = 0; i < 16; ++i) {
-                if (mask & (1u << i)) {
-                    uint32_t val = (sz == 2)
-                        ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(mem_.read16(addr))))
-                        : mem_.read32(addr);
-                    if (i < 8) d[i] = val;
-                    else a[i - 8] = val;
-                    addr += sz;
-                }
-            }
-            if (mode == 3) a[reg] = addr;
-        }
-        return;
-    }
-
-    // EXT.W / EXT.L / EXTB.L (68020)
-    if ((op & 0xFFB8) == 0x4880 && mode == 0) {
-        if (op & 0x0040) { // EXT.L
-            uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(d[reg] & 0xFFFF)));
-            d[reg] = v;
-            setNZ(v, 4);
-        } else { // EXT.W
-            uint16_t v = static_cast<uint16_t>(static_cast<int16_t>(static_cast<int8_t>(d[reg] & 0xFF)));
-            d[reg] = (d[reg] & 0xFFFF0000u) | v;
-            setNZ(v, 2);
-        }
-        setFlag(sr::V, false);
-        setFlag(sr::C, false);
-        return;
-    }
-    if ((op & 0xFFF8) == 0x49C0) { // EXTB.L Dn (68020)
+    if ((op & 0xFFF0) == 0x4E40) return;
+    if ((op & 0xFFF8) == 0x4E60) { usp = a[reg]; return; }
+    if ((op & 0xFFF8) == 0x4E68) { a[reg] = usp; return; }
+    if (op == 0x4E70 || op == 0x4E71 || op == 0x4E76) return;
+    if (op == 0x4E72) { sr = fetch16(); halted = true; return; }
+    if (op == 0x4E73) { sr = pop16(); pc = pop32() & 0x00FFFFFFu; return; }
+    if (op == 0x4E74) { int16_t disp = static_cast<int16_t>(fetch16()); uint32_t ret = pop32(); a[7] += disp; pc = ret & 0x00FFFFFFu; return; }
+    if (op == 0x4E75) { pc = pop32() & 0x00FFFFFFu; return; }
+    if (op == 0x4E77) { uint16_t c = pop16(); sr = (sr & 0xFF00) | (c & 0x1F); pc = pop32() & 0x00FFFFFFu; return; }
+    if (op == 0x4E7A || op == 0x4E7B) { (void)fetch16(); return; }
+    if ((op & 0xFFC0) == 0x4E80) { uint32_t t = calcEffectiveAddr(mode, reg); push32(pc); pc = t & 0x00FFFFFFu; return; }
+    if ((op & 0xFFC0) == 0x4EC0) { pc = calcEffectiveAddr(mode, reg) & 0x00FFFFFFu; return; }
+    if ((op & 0xFB80) == 0x4880 && mode != 0) { execMovem(op); return; }
+    if ((op & 0xFFF8) == 0x49C0) {
         uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(d[reg] & 0xFF)));
         d[reg] = v;
-        setNZ(v, 4);
-        setFlag(sr::V, false);
-        setFlag(sr::C, false);
+        sr = setNZ_L(sr, v);
         return;
     }
-    if ((op & 0xFFF8) == 0x4808) { // LINK.L An, #disp32 (68020)
+    if ((op & 0xFFF8) == 0x4808) {
         int32_t disp = static_cast<int32_t>(fetch32());
-        push32(a[reg]);
-        a[reg] = a[7];
-        a[7] += disp;
+        push32(a[reg]); a[reg] = a[7]; a[7] += disp;
         return;
     }
-    if ((op & 0xFFC0) == 0x4C00) { // MULS.L / MULU.L (68020)
+    if ((op & 0xFFC0) == 0x4C00) {
         uint16_t ext = fetch16();
         EA ea = decodeEA(mode, reg, 4);
         uint32_t src = readEA(ea, 4);
-        int dl = (ext >> 12) & 7;
-        int dh = ext & 7;
-        bool isSigned = (ext & 0x0800) != 0;
-        bool is64 = (ext & 0x0400) != 0;
+        int dl = (ext >> 12) & 7, dh = ext & 7;
+        bool isSigned = (ext & 0x0800) != 0, is64 = (ext & 0x0400) != 0;
         if (isSigned) {
             int64_t r = static_cast<int64_t>(static_cast<int32_t>(d[dl])) * static_cast<int64_t>(static_cast<int32_t>(src));
             d[dl] = static_cast<uint32_t>(r & 0xFFFFFFFFull);
@@ -807,14 +858,12 @@ void M68kCPU::execGroup4(uint16_t op) {
         setFlag(sr::C, false);
         return;
     }
-    if ((op & 0xFFC0) == 0x4C40) { // DIVS.L / DIVU.L (68020)
+    if ((op & 0xFFC0) == 0x4C40) {
         uint16_t ext = fetch16();
         EA ea = decodeEA(mode, reg, 4);
         uint32_t divisor = readEA(ea, 4);
-        int dq = (ext >> 12) & 7;
-        int dr = ext & 7;
-        bool isSigned = (ext & 0x0800) != 0;
-        bool is64 = (ext & 0x0400) != 0;
+        int dq = (ext >> 12) & 7, dr = ext & 7;
+        bool isSigned = (ext & 0x0800) != 0, is64 = (ext & 0x0400) != 0;
         setFlag(sr::C, false);
         if (divisor == 0) { setFlag(sr::V, true); return; }
         if (isSigned) {
@@ -826,249 +875,62 @@ void M68kCPU::execGroup4(uint16_t op) {
             if (q < INT32_MIN || q > INT32_MAX) { setFlag(sr::V, true); return; }
             if (dr != dq) d[dr] = static_cast<uint32_t>(static_cast<int32_t>(r));
             d[dq] = static_cast<uint32_t>(static_cast<int32_t>(q));
-            setNZ(d[dq], 4); setFlag(sr::V, false);
+            setNZ(d[dq], 4);
         } else {
-            uint64_t dividend = is64
-                ? ((static_cast<uint64_t>(d[dr]) << 32) | d[dq])
-                : static_cast<uint64_t>(d[dq]);
-            uint64_t q = dividend / divisor;
-            uint64_t r = dividend % divisor;
+            uint64_t dividend = is64 ? ((static_cast<uint64_t>(d[dr]) << 32) | d[dq]) : static_cast<uint64_t>(d[dq]);
+            uint64_t q = dividend / divisor, r = dividend % divisor;
             if (q > 0xFFFFFFFFull) { setFlag(sr::V, true); return; }
             if (dr != dq) d[dr] = static_cast<uint32_t>(r);
             d[dq] = static_cast<uint32_t>(q);
-            setNZ(d[dq], 4); setFlag(sr::V, false);
+            setNZ(d[dq], 4);
         }
         return;
     }
-
-    // SWAP Dn (0x4840..0x4847) / BKPT #vec (0x4848..0x484F)
-    if ((op & 0xFFF8) == 0x4840) {
-        d[reg] = ((d[reg] & 0xFFFFu) << 16) | ((d[reg] >> 16) & 0xFFFFu);
-        setNZ(d[reg], 4);
-        setFlag(sr::V, false);
-        setFlag(sr::C, false);
-        return;
-    }
-    if ((op & 0xFFF8) == 0x4848) { return; } // BKPT (68010+)
-
-    // PEA <ea>
-    if ((op & 0xFFC0) == 0x4840) {
-        push32(calcEffectiveAddr(mode, reg));
-        return;
-    }
-
-    // NBCD
-    if ((op & 0xFFC0) == 0x4800) {
+    if ((op & 0xFFF8) == 0x4848) return; // BKPT
+    if ((op & 0xFFC0) == 0x4840) { push32(calcEffectiveAddr(mode, reg)); return; } // PEA
+    if ((op & 0xFFC0) == 0x4800) { // NBCD
         EA ea = decodeEA(mode, reg, 1);
         uint8_t v = static_cast<uint8_t>(readEA(ea, 1));
         int res = 0 - (v & 0xF) - (flagX() ? 1 : 0);
-        int borrow = 0;
-        if (res < 0) { res += 10; borrow = 1; }
+        int borrow = 0; if (res < 0) { res += 10; borrow = 1; }
         int hi = 0 - ((v >> 4) & 0xF) - borrow;
-        bool c = false;
-        if (hi < 0) { hi += 10; c = true; }
+        bool c = false; if (hi < 0) { hi += 10; c = true; }
         uint8_t out = static_cast<uint8_t>(((hi & 0xF) << 4) | (res & 0xF));
         writeEA(ea, 1, out);
         setFlag(sr::C, c); setFlag(sr::X, c);
         if (out != 0) setFlag(sr::Z, false);
         return;
     }
-
-    // MOVE from SR (0x40C0) / MOVE from CCR (0x42C0, 68010+)
-    if ((op & 0xFFC0) == 0x40C0) {
-        EA ea = decodeEA(mode, reg, 2);
-        writeEA(ea, 2, sr);
-        return;
-    }
-    if ((op & 0xFFC0) == 0x42C0) {
-        EA ea = decodeEA(mode, reg, 2);
-        writeEA(ea, 2, sr & 0x00FFu);
-        return;
-    }
-    // MOVE to CCR (0x44C0)
-    if ((op & 0xFFC0) == 0x44C0) {
-        EA ea = decodeEA(mode, reg, 2);
-        uint16_t v = static_cast<uint16_t>(readEA(ea, 2));
-        sr = (sr & 0xFF00) | (v & 0x1F);
-        return;
-    }
-    // MOVE to SR (0x46C0)
-    if ((op & 0xFFC0) == 0x46C0) {
-        EA ea = decodeEA(mode, reg, 2);
-        sr = static_cast<uint16_t>(readEA(ea, 2));
-        return;
-    }
-
-    // ILLEGAL (0x4AFC)
-    if (op == 0x4AFC) {
-        lastError = "ILLEGAL instruction";
-        halted = true;
-        return;
-    }
-
-    // TAS (0x4AC0)
+    if ((op & 0xFFC0) == 0x40C0) { EA ea = decodeEA(mode, reg, 2); writeEA(ea, 2, sr); return; }
+    if ((op & 0xFFC0) == 0x42C0) { EA ea = decodeEA(mode, reg, 2); writeEA(ea, 2, sr & 0x00FFu); return; }
+    if ((op & 0xFFC0) == 0x44C0) { EA ea = decodeEA(mode, reg, 2); sr = (sr & 0xFF00) | (static_cast<uint16_t>(readEA(ea, 2)) & 0x1F); return; }
+    if ((op & 0xFFC0) == 0x46C0) { EA ea = decodeEA(mode, reg, 2); sr = static_cast<uint16_t>(readEA(ea, 2)); return; }
+    if (op == 0x4AFC) { lastError = "ILLEGAL instruction"; halted = true; return; }
     if ((op & 0xFFC0) == 0x4AC0) {
         EA ea = decodeEA(mode, reg, 1);
         uint8_t v = static_cast<uint8_t>(readEA(ea, 1));
-        setNZ(v, 1); setFlag(sr::V, false); setFlag(sr::C, false);
+        sr = setNZ_B(sr, v);
         writeEA(ea, 1, v | 0x80u);
         return;
     }
-
-    // NEGX (0x4000), CLR (0x4200), NEG (0x4400), NOT (0x4600), TST (0x4A00)
     int sz = decodeSize2((op >> 6) & 3);
     if (sz == 0) return;
     uint8_t sub = (op >> 8) & 0xF;
     EA ea = decodeEA(mode, reg, sz);
-
-    if (sub == 0x0) { // NEGX
-        uint32_t v = readEA(ea, sz);
-        writeEA(ea, sz, doSub(0, v, sz, true));
-    } else if (sub == 0x2) { // CLR
-        writeEA(ea, sz, 0);
-        setFlag(sr::N, false); setFlag(sr::Z, true);
-        setFlag(sr::V, false); setFlag(sr::C, false);
-    } else if (sub == 0x4) { // NEG
-        uint32_t v = readEA(ea, sz);
-        writeEA(ea, sz, doSub(0, v, sz, false));
-    } else if (sub == 0x6) { // NOT
-        uint32_t v = (~readEA(ea, sz)) & maskForSize(sz);
-        writeEA(ea, sz, v);
-        setNZ(v, sz); setFlag(sr::V, false); setFlag(sr::C, false);
-    } else if (sub == 0xA) { // TST
-        uint32_t v = readEA(ea, sz);
-        setNZ(v, sz); setFlag(sr::V, false); setFlag(sr::C, false);
-    }
+    if (sub == 0x0) writeEA(ea, sz, doSub(0, readEA(ea, sz), sz, true));
+    else if (sub == 0x2) { writeEA(ea, sz, 0); sr = static_cast<uint16_t>((sr & ~0x0Fu) | sr::Z); }
+    else if (sub == 0x4) writeEA(ea, sz, doSub(0, readEA(ea, sz), sz, false));
+    else if (sub == 0x6) { uint32_t v = (~readEA(ea, sz)) & maskForSize(sz); writeEA(ea, sz, v); setNZ(v, sz); }
+    else if (sub == 0xA) { setNZ(readEA(ea, sz), sz); }
 }
 
-void M68kCPU::execGroup5(uint16_t op) {
-    uint8_t mode = (op >> 3) & 7;
-    uint8_t reg  = op & 7;
-
-    // Scc / DBcc
-    if (((op >> 6) & 3) == 3) {
-        uint8_t cc = (op >> 8) & 0xF;
-        if (mode == 1) {
-            // DBcc Dn, disp
-            uint32_t dispPC = pc;
-            int16_t disp = static_cast<int16_t>(fetch16());
-            if (!evalCond(cc)) {
-                uint16_t cnt = static_cast<uint16_t>((d[reg] & 0xFFFF) - 1);
-                d[reg] = (d[reg] & 0xFFFF0000u) | cnt;
-                if (cnt != 0xFFFF) {
-                    pc = (dispPC + static_cast<int32_t>(disp)) & 0x00FFFFFFu;
-                }
-            }
-        } else if (mode == 7 && (reg == 2 || reg == 3 || reg == 4)) {
-            // 68020 TRAPcc / TRAPcc.W #imm16 / TRAPcc.L #imm32
-            if (reg == 2) (void)fetch16();
-            else if (reg == 3) (void)fetch32();
-        } else {
-            // Scc <ea>
-            EA ea = decodeEA(mode, reg, 1);
-            writeEA(ea, 1, evalCond(cc) ? 0xFFu : 0x00u);
-        }
-        return;
-    }
-
-    // ADDQ / SUBQ
-    int sz = decodeSize2((op >> 6) & 3);
-    uint32_t imm = (op >> 9) & 7;
-    if (imm == 0) imm = 8;
-    bool isSub = (op & 0x0100) != 0;
-
-    if (mode == 1) {
-        // Address register: always 32-bit, no flags modified
-        a[reg] = isSub ? (a[reg] - imm) : (a[reg] + imm);
-    } else {
-        EA ea = decodeEA(mode, reg, sz);
-        uint32_t val = readEA(ea, sz);
-        uint32_t res = isSub ? doSub(val, imm, sz, false) : doAdd(val, imm, sz, false);
-        writeEA(ea, sz, res);
-    }
-}
-
-void M68kCPU::execGroup6(uint16_t op) {
-    uint8_t cc = (op >> 8) & 0xF;
-    uint32_t basePC = pc;
-    int32_t disp = static_cast<int8_t>(op & 0xFF);
-    if (disp == 0) {
-        disp = static_cast<int16_t>(fetch16());
-    } else if (disp == -1) {
-        disp = static_cast<int32_t>(fetch32());
-    }
-
-    if (cc == 0x0) { // BRA
-        pc = (basePC + disp) & 0x00FFFFFFu;
-    } else if (cc == 0x1) { // BSR
-        push32(pc);
-        pc = (basePC + disp) & 0x00FFFFFFu;
-    } else { // Bcc
-        if (evalCond(cc)) {
-            pc = (basePC + disp) & 0x00FFFFFFu;
-        }
-    }
-}
-
-void M68kCPU::execGroup7(uint16_t op) {
-    // MOVEQ #imm8, Dn
-    uint8_t reg = (op >> 9) & 7;
-    uint32_t val = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(op & 0xFF)));
-    d[reg] = val;
-    setNZ(val, 4);
-    setFlag(sr::V, false);
-    setFlag(sr::C, false);
-}
-
-void M68kCPU::execGroup8(uint16_t op) {
+void M68kCPU::execGroup8Misc(uint16_t op) {
     uint8_t dreg   = (op >> 9) & 7;
     uint8_t opmode = (op >> 6) & 7;
     uint8_t mode   = (op >> 3) & 7;
     uint8_t reg    = op & 7;
 
-    if (opmode == 3) { // DIVU <ea>, Dn
-        EA ea = decodeEA(mode, reg, 2);
-        uint16_t divisor = static_cast<uint16_t>(readEA(ea, 2));
-        if (divisor == 0) {
-            setFlag(sr::V, true); setFlag(sr::C, false);
-            return;
-        }
-        uint32_t quot = d[dreg] / divisor;
-        uint32_t rem  = d[dreg] % divisor;
-        setFlag(sr::C, false);
-        if (quot > 0xFFFFu) {
-            setFlag(sr::V, true);
-        } else {
-            d[dreg] = (rem << 16) | (quot & 0xFFFFu);
-            setNZ(quot, 2);
-            setFlag(sr::V, false);
-        }
-        return;
-    }
-
-    if (opmode == 7) { // DIVS <ea>, Dn
-        EA ea = decodeEA(mode, reg, 2);
-        int16_t divisor = static_cast<int16_t>(readEA(ea, 2));
-        if (divisor == 0) {
-            setFlag(sr::V, true); setFlag(sr::C, false);
-            return;
-        }
-        int32_t dividend = static_cast<int32_t>(d[dreg]);
-        int32_t quot = dividend / divisor;
-        int32_t rem  = dividend % divisor;
-        setFlag(sr::C, false);
-        if (quot < -32768 || quot > 32767) {
-            setFlag(sr::V, true);
-        } else {
-            d[dreg] = ((static_cast<uint32_t>(rem) & 0xFFFFu) << 16) | (static_cast<uint32_t>(quot) & 0xFFFFu);
-            setNZ(static_cast<uint32_t>(quot), 2);
-            setFlag(sr::V, false);
-        }
-        return;
-    }
-
-    // SBCD
-    if (opmode == 4 && (mode == 0 || mode == 1)) {
+    if (opmode == 4) {
         uint8_t s, t;
         if (mode == 0) { s = d[reg] & 0xFF; t = d[dreg] & 0xFF; }
         else { a[reg] -= (reg == 7 ? 2 : 1); a[dreg] -= (dreg == 7 ? 2 : 1); s = mem_.read8(a[reg]); t = mem_.read8(a[dreg]); }
@@ -1083,431 +945,1178 @@ void M68kCPU::execGroup8(uint16_t op) {
         if (out != 0) setFlag(sr::Z, false);
         return;
     }
+    uint16_t adj = fetch16();
+    if (opmode == 5) {
+        uint16_t src = (mode == 0) ? static_cast<uint16_t>(d[reg] & 0xFFFFu) : (a[reg] -= 2, mem_.read16(a[reg]));
+        uint16_t sum = static_cast<uint16_t>(src + adj);
+        uint8_t packed = static_cast<uint8_t>(((sum >> 4) & 0xF0u) | (sum & 0x0Fu));
+        if (mode == 0) d[dreg] = (d[dreg] & ~0xFFu) | packed;
+        else { a[dreg] -= (dreg == 7 ? 2 : 1); mem_.write8(a[dreg], packed); }
+    } else {
+        uint8_t src = (mode == 0) ? static_cast<uint8_t>(d[reg] & 0xFFu) : (a[reg] -= (reg == 7 ? 2 : 1), mem_.read8(a[reg]));
+        uint16_t unp = static_cast<uint16_t>((((static_cast<uint16_t>(src) & 0xF0u) << 4) | (src & 0x0Fu)) + adj);
+        if (mode == 0) d[dreg] = (d[dreg] & 0xFFFF0000u) | unp;
+        else { a[dreg] -= 2; mem_.write16(a[dreg], unp); }
+    }
+}
 
-    // 68020 PACK (opmode=5, mode=0/1) and UNPK (opmode=6, mode=0/1) — fetch 16-bit adjustment word!
-    if ((opmode == 5 || opmode == 6) && (mode == 0 || mode == 1)) {
-        uint16_t adj = fetch16();
-        if (opmode == 5) { // PACK
-            uint16_t src = 0;
-            if (mode == 0) {
-                src = static_cast<uint16_t>(d[reg] & 0xFFFFu);
-            } else {
-                a[reg] -= 2;
-                src = mem_.read16(a[reg]);
-            }
-            uint16_t sum = static_cast<uint16_t>(src + adj);
-            uint8_t packed = static_cast<uint8_t>(((sum >> 4) & 0xF0u) | (sum & 0x0Fu));
-            if (mode == 0) {
-                d[dreg] = (d[dreg] & ~0xFFu) | packed;
-            } else {
-                a[dreg] -= (dreg == 7 ? 2 : 1);
-                mem_.write8(a[dreg], packed);
-            }
-        } else { // UNPK
-            uint8_t src = 0;
-            if (mode == 0) {
-                src = static_cast<uint8_t>(d[reg] & 0xFFu);
-            } else {
-                a[reg] -= (reg == 7 ? 2 : 1);
-                src = mem_.read8(a[reg]);
-            }
-            uint16_t unp = static_cast<uint16_t>((((static_cast<uint16_t>(src) & 0xF0u) << 4) | (src & 0x0Fu)) + adj);
-            if (mode == 0) {
-                d[dreg] = (d[dreg] & 0xFFFF0000u) | unp;
-            } else {
-                a[dreg] -= 2;
-                mem_.write16(a[dreg], unp);
-            }
+void M68kCPU::execAbcd(uint16_t op) {
+    uint8_t dreg = (op >> 9) & 7;
+    uint8_t mode = (op >> 3) & 7;
+    uint8_t reg  = op & 7;
+    uint8_t s, t;
+    if (mode == 0) { s = d[reg] & 0xFF; t = d[dreg] & 0xFF; }
+    else { a[reg] -= (reg == 7 ? 2 : 1); a[dreg] -= (dreg == 7 ? 2 : 1); s = mem_.read8(a[reg]); t = mem_.read8(a[dreg]); }
+    int lo = (t & 0xF) + (s & 0xF) + (flagX() ? 1 : 0);
+    int c0 = 0; if (lo > 9) { lo -= 10; c0 = 1; }
+    int hi = ((t >> 4) & 0xF) + ((s >> 4) & 0xF) + c0;
+    bool c = false; if (hi > 9) { hi -= 10; c = true; }
+    uint8_t out = static_cast<uint8_t>(((hi & 0xF) << 4) | (lo & 0xF));
+    if (mode == 0) d[dreg] = (d[dreg] & ~0xFFu) | out;
+    else mem_.write8(a[dreg], out);
+    setFlag(sr::C, c); setFlag(sr::X, c);
+    if (out != 0) setFlag(sr::Z, false);
+}
+
+void M68kCPU::execBitfield(uint16_t op) {
+    uint16_t ext = fetch16();
+    uint8_t bfOp = (op >> 8) & 7;
+    uint8_t mode = (op >> 3) & 7;
+    uint8_t reg  = op & 7;
+    uint8_t dreg = (ext >> 12) & 7;
+    int32_t offset = (ext & 0x0800) ? static_cast<int32_t>(d[(ext >> 6) & 7])
+                                    : static_cast<int32_t>((ext >> 6) & 31);
+    int width = (ext & 0x0020) ? static_cast<int>(d[ext & 7] & 31u) : static_cast<int>(ext & 31u);
+    if (width == 0) width = 32;
+
+    uint32_t fieldVal = 0;
+    if (mode == 0) {
+        int bitOff = ((offset % 32) + 32) % 32;
+        uint32_t rv = d[reg];
+        for (int i = 0; i < width; ++i) {
+            int b = (bitOff + i) & 31;
+            fieldVal = (fieldVal << 1) | ((rv >> (31 - b)) & 1u);
         }
-        return;
-    }
-
-    // OR
-    int sz = decodeSize2(opmode & 3);
-    EA ea = decodeEA(mode, reg, sz);
-    uint32_t m = maskForSize(sz);
-    uint32_t res = (readEA(ea, sz) | (d[dreg] & m)) & m;
-    if (opmode < 4) {
-        d[dreg] = (d[dreg] & ~m) | res;
-    } else {
-        writeEA(ea, sz, res);
-    }
-    setNZ(res, sz);
-    setFlag(sr::V, false);
-    setFlag(sr::C, false);
-}
-
-void M68kCPU::execGroup9(uint16_t op) {
-    uint8_t dreg   = (op >> 9) & 7;
-    uint8_t opmode = (op >> 6) & 7;
-    uint8_t mode   = (op >> 3) & 7;
-    uint8_t reg    = op & 7;
-
-    if (opmode == 3 || opmode == 7) { // SUBA
-        int sz = (opmode == 3) ? 2 : 4;
-        EA ea = decodeEA(mode, reg, sz);
-        uint32_t src = readEA(ea, sz);
-        if (sz == 2) src = static_cast<uint32_t>(signExtend(src, 2));
-        a[dreg] -= src;
-        return;
-    }
-
-    if ((op & 0x0130) == 0x0100 && (mode == 0 || mode == 1)) { // SUBX
-        int sz = decodeSize2(opmode & 3);
-        uint32_t src, dst;
-        if (mode == 0) {
-            src = d[reg]; dst = d[dreg];
-            uint32_t res = doSub(dst, src, sz, true);
-            uint32_t m = maskForSize(sz);
-            d[dreg] = (d[dreg] & ~m) | res;
-        } else {
-            uint32_t step = (sz == 1 && reg == 7) ? 2u : static_cast<uint32_t>(sz);
-            a[reg] -= step;
-            uint32_t stepD = (sz == 1 && dreg == 7) ? 2u : static_cast<uint32_t>(sz);
-            a[dreg] -= stepD;
-            src = (sz == 1) ? mem_.read8(a[reg]) : (sz == 2 ? mem_.read16(a[reg]) : mem_.read32(a[reg]));
-            dst = (sz == 1) ? mem_.read8(a[dreg]) : (sz == 2 ? mem_.read16(a[dreg]) : mem_.read32(a[dreg]));
-            uint32_t res = doSub(dst, src, sz, true);
-            if (sz == 1) mem_.write8(a[dreg], static_cast<uint8_t>(res));
-            else if (sz == 2) mem_.write16(a[dreg], static_cast<uint16_t>(res));
-            else mem_.write32(a[dreg], res);
-        }
-        return;
-    }
-
-    int sz = decodeSize2(opmode & 3);
-    EA ea = decodeEA(mode, reg, sz);
-    uint32_t m = maskForSize(sz);
-    if (opmode < 4) {
-        uint32_t res = doSub(d[dreg], readEA(ea, sz), sz, false);
-        d[dreg] = (d[dreg] & ~m) | res;
-    } else {
-        uint32_t res = doSub(readEA(ea, sz), d[dreg], sz, false);
-        writeEA(ea, sz, res);
-    }
-}
-
-void M68kCPU::execGroupB(uint16_t op) {
-    uint8_t dreg   = (op >> 9) & 7;
-    uint8_t opmode = (op >> 6) & 7;
-    uint8_t mode   = (op >> 3) & 7;
-    uint8_t reg    = op & 7;
-
-    if (opmode == 3 || opmode == 7) { // CMPA
-        int sz = (opmode == 3) ? 2 : 4;
-        EA ea = decodeEA(mode, reg, sz);
-        uint32_t src = readEA(ea, sz);
-        if (sz == 2) src = static_cast<uint32_t>(signExtend(src, 2));
-        doSub(a[dreg], src, 4, false, false);
-        return;
-    }
-
-    if (opmode < 3) { // CMP <ea>, Dn
-        int sz = decodeSize2(opmode);
-        EA ea = decodeEA(mode, reg, sz);
-        doSub(d[dreg], readEA(ea, sz), sz, false, false);
-        return;
-    }
-
-    if (mode == 1) { // CMPM (Ay)+, (Ax)+
-        int sz = decodeSize2(opmode & 3);
-        uint32_t src = (sz == 1) ? mem_.read8(a[reg]) : (sz == 2 ? mem_.read16(a[reg]) : mem_.read32(a[reg]));
-        a[reg] += (sz == 1 && reg == 7) ? 2 : sz;
-        uint32_t dst = (sz == 1) ? mem_.read8(a[dreg]) : (sz == 2 ? mem_.read16(a[dreg]) : mem_.read32(a[dreg]));
-        a[dreg] += (sz == 1 && dreg == 7) ? 2 : sz;
-        doSub(dst, src, sz, false, false);
-        return;
-    }
-
-    // EOR Dn, <ea>
-    int sz = decodeSize2(opmode & 3);
-    EA ea = decodeEA(mode, reg, sz);
-    uint32_t m = maskForSize(sz);
-    uint32_t res = (readEA(ea, sz) ^ (d[dreg] & m)) & m;
-    writeEA(ea, sz, res);
-    setNZ(res, sz);
-    setFlag(sr::V, false);
-    setFlag(sr::C, false);
-}
-
-void M68kCPU::execGroupC(uint16_t op) {
-    uint8_t dreg   = (op >> 9) & 7;
-    uint8_t opmode = (op >> 6) & 7;
-    uint8_t mode   = (op >> 3) & 7;
-    uint8_t reg    = op & 7;
-
-    if (opmode == 3) { // MULU
-        EA ea = decodeEA(mode, reg, 2);
-        uint32_t res = (d[dreg] & 0xFFFFu) * (readEA(ea, 2) & 0xFFFFu);
-        d[dreg] = res;
-        setNZ(res, 4); setFlag(sr::V, false); setFlag(sr::C, false);
-        return;
-    }
-    if (opmode == 7) { // MULS
-        EA ea = decodeEA(mode, reg, 2);
-        int32_t a16 = static_cast<int16_t>(d[dreg] & 0xFFFF);
-        int32_t b16 = static_cast<int16_t>(readEA(ea, 2) & 0xFFFF);
-        uint32_t res = static_cast<uint32_t>(a16 * b16);
-        d[dreg] = res;
-        setNZ(res, 4); setFlag(sr::V, false); setFlag(sr::C, false);
-        return;
-    }
-
-    // EXG
-    if ((op & 0x01F8) == 0x0140) { std::swap(d[dreg], d[reg]); return; }
-    if ((op & 0x01F8) == 0x0148) { std::swap(a[dreg], a[reg]); return; }
-    if ((op & 0x01F8) == 0x0188) { std::swap(d[dreg], a[reg]); return; }
-
-    // ABCD
-    if (opmode == 4 && (mode == 0 || mode == 1)) {
-        uint8_t s, t;
-        if (mode == 0) { s = d[reg] & 0xFF; t = d[dreg] & 0xFF; }
-        else { a[reg] -= (reg == 7 ? 2 : 1); a[dreg] -= (dreg == 7 ? 2 : 1); s = mem_.read8(a[reg]); t = mem_.read8(a[dreg]); }
-        int lo = (t & 0xF) + (s & 0xF) + (flagX() ? 1 : 0);
-        int c0 = 0; if (lo > 9) { lo -= 10; c0 = 1; }
-        int hi = ((t >> 4) & 0xF) + ((s >> 4) & 0xF) + c0;
-        bool c = false; if (hi > 9) { hi -= 10; c = true; }
-        uint8_t out = static_cast<uint8_t>(((hi & 0xF) << 4) | (lo & 0xF));
-        if (mode == 0) d[dreg] = (d[dreg] & ~0xFFu) | out;
-        else mem_.write8(a[dreg], out);
-        setFlag(sr::C, c); setFlag(sr::X, c);
-        if (out != 0) setFlag(sr::Z, false);
-        return;
-    }
-
-    // AND
-    int sz = decodeSize2(opmode & 3);
-    EA ea = decodeEA(mode, reg, sz);
-    uint32_t m = maskForSize(sz);
-    uint32_t res = (readEA(ea, sz) & (d[dreg] & m)) & m;
-    if (opmode < 4) {
-        d[dreg] = (d[dreg] & ~m) | res;
-    } else {
-        writeEA(ea, sz, res);
-    }
-    setNZ(res, sz); setFlag(sr::V, false); setFlag(sr::C, false);
-}
-
-void M68kCPU::execGroupD(uint16_t op) {
-    uint8_t dreg   = (op >> 9) & 7;
-    uint8_t opmode = (op >> 6) & 7;
-    uint8_t mode   = (op >> 3) & 7;
-    uint8_t reg    = op & 7;
-
-    if (opmode == 3 || opmode == 7) { // ADDA
-        int sz = (opmode == 3) ? 2 : 4;
-        EA ea = decodeEA(mode, reg, sz);
-        uint32_t src = readEA(ea, sz);
-        if (sz == 2) src = static_cast<uint32_t>(signExtend(src, 2));
-        a[dreg] += src;
-        return;
-    }
-
-    if ((op & 0x0130) == 0x0100 && (mode == 0 || mode == 1)) { // ADDX
-        int sz = decodeSize2(opmode & 3);
-        if (mode == 0) {
-            uint32_t res = doAdd(d[dreg], d[reg], sz, true);
-            uint32_t m = maskForSize(sz);
-            d[dreg] = (d[dreg] & ~m) | res;
-        } else {
-            a[reg] -= (sz == 1 && reg == 7) ? 2 : sz;
-            a[dreg] -= (sz == 1 && dreg == 7) ? 2 : sz;
-            uint32_t src = (sz == 1) ? mem_.read8(a[reg]) : (sz == 2 ? mem_.read16(a[reg]) : mem_.read32(a[reg]));
-            uint32_t dst = (sz == 1) ? mem_.read8(a[dreg]) : (sz == 2 ? mem_.read16(a[dreg]) : mem_.read32(a[dreg]));
-            uint32_t res = doAdd(dst, src, sz, true);
-            if (sz == 1) mem_.write8(a[dreg], static_cast<uint8_t>(res));
-            else if (sz == 2) mem_.write16(a[dreg], static_cast<uint16_t>(res));
-            else mem_.write32(a[dreg], res);
-        }
-        return;
-    }
-
-    int sz = decodeSize2(opmode & 3);
-    EA ea = decodeEA(mode, reg, sz);
-    uint32_t m = maskForSize(sz);
-    if (opmode < 4) {
-        uint32_t res = doAdd(d[dreg], readEA(ea, sz), sz, false);
-        d[dreg] = (d[dreg] & ~m) | res;
-    } else {
-        uint32_t res = doAdd(readEA(ea, sz), d[dreg], sz, false);
-        writeEA(ea, sz, res);
-    }
-}
-
-void M68kCPU::execGroupE(uint16_t op) {
-    bool isLeft = (op & 0x0100) != 0;
-    uint8_t sizeBits = (op >> 6) & 3;
-    uint8_t type = 0;
-    int sz = 2;
-    uint32_t count = 1;
-    EA ea;
-
-    if (sizeBits == 3 && (op & 0x0800) != 0) {
-        // 68020 Bitfield instructions: BFTST(0), BFEXTU(1), BFCHG(2), BFEXTS(3), BFCLR(4), BFFFO(5), BFSET(6), BFINS(7)
-        uint16_t ext = fetch16();
-        uint8_t bfOp = (op >> 8) & 7;
-        uint8_t mode = (op >> 3) & 7;
-        uint8_t reg  = op & 7;
-        uint8_t dreg = (ext >> 12) & 7;
-        int32_t offset = (ext & 0x0800) ? static_cast<int32_t>(d[(ext >> 6) & 7])
-                                        : static_cast<int32_t>((ext >> 6) & 31);
-        int width = (ext & 0x0020) ? static_cast<int>(d[ext & 7] & 31u) : static_cast<int>(ext & 31u);
-        if (width == 0) width = 32;
-
-        uint32_t fieldVal = 0;
-        uint32_t eaAddr = 0;
-        if (mode == 0) {
-            int bitOff = ((offset % 32) + 32) % 32;
-            uint32_t rv = d[reg];
+        if (bfOp == 2 || bfOp == 4 || bfOp == 6 || bfOp == 7) {
+            uint32_t insVal = (bfOp == 7) ? d[dreg] : 0;
             for (int i = 0; i < width; ++i) {
                 int b = (bitOff + i) & 31;
-                fieldVal = (fieldVal << 1) | ((rv >> (31 - b)) & 1u);
-            }
-            if (bfOp == 2 || bfOp == 4 || bfOp == 6 || bfOp == 7) {
-                uint32_t insVal = (bfOp == 7) ? d[dreg] : 0;
-                for (int i = 0; i < width; ++i) {
-                    int b = (bitOff + i) & 31;
-                    uint32_t mask = 1u << (31 - b);
-                    if (bfOp == 2) rv ^= mask;
-                    else if (bfOp == 4) rv &= ~mask;
-                    else if (bfOp == 6) rv |= mask;
-                    else {
-                        bool bit = ((insVal >> (width - 1 - i)) & 1u) != 0;
-                        if (bit) rv |= mask; else rv &= ~mask;
-                    }
+                uint32_t mask = 1u << (31 - b);
+                if (bfOp == 2) rv ^= mask;
+                else if (bfOp == 4) rv &= ~mask;
+                else if (bfOp == 6) rv |= mask;
+                else {
+                    bool bit = ((insVal >> (width - 1 - i)) & 1u) != 0;
+                    if (bit) rv |= mask; else rv &= ~mask;
                 }
-                d[reg] = rv;
             }
-        } else {
-            eaAddr = calcEffectiveAddr(mode, reg);
-            int32_t byteOff = (offset >= 0) ? (offset >> 3) : -(((-offset) + 7) >> 3);
-            int bitInByte = offset - byteOff * 8;
-            uint32_t base = eaAddr + static_cast<uint32_t>(byteOff);
+            d[reg] = rv;
+        }
+    } else {
+        uint32_t eaAddr = calcEffectiveAddr(mode, reg);
+        int32_t byteOff = (offset >= 0) ? (offset >> 3) : -(((-offset) + 7) >> 3);
+        int bitInByte = offset - byteOff * 8;
+        uint32_t base = eaAddr + static_cast<uint32_t>(byteOff);
+        for (int i = 0; i < width; ++i) {
+            int pos = bitInByte + i;
+            uint8_t bv = mem_.read8(base + static_cast<uint32_t>(pos >> 3));
+            fieldVal = (fieldVal << 1) | ((bv >> (7 - (pos & 7))) & 1u);
+        }
+        if (bfOp == 2 || bfOp == 4 || bfOp == 6 || bfOp == 7) {
+            uint32_t insVal = (bfOp == 7) ? d[dreg] : 0;
             for (int i = 0; i < width; ++i) {
                 int pos = bitInByte + i;
-                uint8_t bv = mem_.read8(base + static_cast<uint32_t>(pos >> 3));
-                fieldVal = (fieldVal << 1) | ((bv >> (7 - (pos & 7))) & 1u);
+                uint32_t addr = base + static_cast<uint32_t>(pos >> 3);
+                uint8_t mask = static_cast<uint8_t>(0x80u >> (pos & 7));
+                uint8_t bv = mem_.read8(addr);
+                if (bfOp == 2) bv ^= mask;
+                else if (bfOp == 4) bv &= static_cast<uint8_t>(~mask);
+                else if (bfOp == 6) bv |= mask;
+                else {
+                    bool bit = ((insVal >> (width - 1 - i)) & 1u) != 0;
+                    if (bit) bv |= mask; else bv &= static_cast<uint8_t>(~mask);
+                }
+                mem_.write8(addr, bv);
             }
-            if (bfOp == 2 || bfOp == 4 || bfOp == 6 || bfOp == 7) {
-                uint32_t insVal = (bfOp == 7) ? d[dreg] : 0;
-                for (int i = 0; i < width; ++i) {
-                    int pos = bitInByte + i;
-                    uint32_t addr = base + static_cast<uint32_t>(pos >> 3);
-                    uint8_t mask = static_cast<uint8_t>(0x80u >> (pos & 7));
-                    uint8_t bv = mem_.read8(addr);
-                    if (bfOp == 2) bv ^= mask;
-                    else if (bfOp == 4) bv &= static_cast<uint8_t>(~mask);
-                    else if (bfOp == 6) bv |= mask;
-                    else {
-                        bool bit = ((insVal >> (width - 1 - i)) & 1u) != 0;
-                        if (bit) bv |= mask; else bv &= static_cast<uint8_t>(~mask);
+        }
+    }
+
+    uint32_t signBit = 1u << (width - 1);
+    setFlag(sr::N, (fieldVal & signBit) != 0);
+    setFlag(sr::Z, fieldVal == 0);
+    setFlag(sr::V, false);
+    setFlag(sr::C, false);
+
+    if (bfOp == 1) d[dreg] = fieldVal;
+    else if (bfOp == 3) {
+        if ((fieldVal & signBit) != 0 && width < 32) fieldVal |= (~0u << width);
+        d[dreg] = fieldVal;
+    } else if (bfOp == 5) {
+        int found = width;
+        for (int i = 0; i < width; ++i) {
+            if ((fieldVal & (1u << (width - 1 - i))) != 0) { found = i; break; }
+        }
+        d[dreg] = static_cast<uint32_t>(offset + found);
+    }
+}
+
+// Unified out-of-line slow path for all complex EAs & rare 68000/68020 ops.
+// Keeping this `noinline` ensures zero stack spills in the hot threaded run() loop!
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void M68kCPU::execSlow(uint16_t op, uint32_t opPC) {
+    uint8_t grp  = (op >> 12) & 0xFu;
+    uint8_t dreg = (op >> 9) & 7u;
+    uint8_t opm  = (op >> 6) & 7u;
+    uint8_t mode = (op >> 3) & 7u;
+    uint8_t reg  = op & 7u;
+
+    switch (grp) {
+        case 0x0: {
+            if (op == 0x0000) {
+                uint64_t curInsn = totalInstructions;
+                if (lastZeroInsn_ + 1u == curInsn) {
+                    if (++zeroOpRun_ >= 32u) {
+                        faultZeroRun(opPC);
+                        return;
                     }
-                    mem_.write8(addr, bv);
+                } else {
+                    zeroOpRun_ = 1u;
+                }
+                lastZeroInsn_ = curInsn;
+            }
+            if (op & 0x0100u) {
+                if (mode == 1) { execMovep(op); return; }
+                uint8_t bitOp = (op >> 6) & 3u;
+                int sz = (mode == 0) ? 4 : 1;
+                uint32_t mask = 1u << (d[dreg] & ((sz == 4) ? 31u : 7u));
+                EA ea = decodeEA(mode, reg, sz);
+                uint32_t val = readEA(ea, sz);
+                setFlag(sr::Z, (val & mask) == 0);
+                if (bitOp == 1) writeEA(ea, sz, val ^ mask);
+                else if (bitOp == 2) writeEA(ea, sz, val & ~mask);
+                else if (bitOp == 3) writeEA(ea, sz, val | mask);
+                return;
+            }
+            if ((op & 0x0F00u) == 0x0800u) {
+                uint8_t bitOp = (op >> 6) & 3u;
+                uint16_t imm = fetch16();
+                int sz = (mode == 0) ? 4 : 1;
+                uint32_t mask = 1u << (imm & ((sz == 4) ? 31u : 7u));
+                EA ea = decodeEA(mode, reg, sz);
+                uint32_t val = readEA(ea, sz);
+                setFlag(sr::Z, (val & mask) == 0);
+                if (bitOp == 1) writeEA(ea, sz, val ^ mask);
+                else if (bitOp == 2) writeEA(ea, sz, val & ~mask);
+                else if (bitOp == 3) writeEA(ea, sz, val | mask);
+                return;
+            }
+            uint8_t subop = (op >> 8) & 0xFu;
+            int sz = decodeSize2((op >> 6) & 3u);
+            if ((subop == 0xE && sz != 0) || sz == 0 || (mode == 7 && reg == 4)) {
+                execGroup0Misc(op);
+                return;
+            }
+            uint32_t imm = (sz == 4) ? fetch32() : (fetch16() & maskForSize(sz));
+            EA ea = decodeEA(mode, reg, sz);
+            uint32_t val = readEA(ea, sz);
+            if (subop == 0x0) { uint32_t r = (val | imm) & maskForSize(sz); writeEA(ea, sz, r); setNZ(r, sz); }
+            else if (subop == 0x2) { uint32_t r = (val & imm) & maskForSize(sz); writeEA(ea, sz, r); setNZ(r, sz); }
+            else if (subop == 0x4) { writeEA(ea, sz, doSub(val, imm, sz, false)); }
+            else if (subop == 0x6) { writeEA(ea, sz, doAdd(val, imm, sz, false)); }
+            else if (subop == 0xA) { uint32_t r = (val ^ imm) & maskForSize(sz); writeEA(ea, sz, r); setNZ(r, sz); }
+            else if (subop == 0xC) { doSub(val, imm, sz, false, false); }
+            return;
+        }
+        case 0x1:
+        case 0x2:
+        case 0x3: {
+            int sz = (grp == 1) ? 1 : (grp == 3 ? 2 : 4);
+            EA src = decodeEA(mode, reg, sz);
+            uint32_t val = readEA(src, sz);
+            if (opm == 1) {
+                a[dreg] = (sz == 2) ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(val & 0xFFFF))) : val;
+            } else {
+                EA dst = decodeEA(opm, dreg, sz);
+                writeEA(dst, sz, val);
+                setNZ(val, sz);
+            }
+            return;
+        }
+        case 0x4:
+            execGroup4Misc(op);
+            return;
+        case 0x5: {
+            if (((op >> 6) & 3u) == 3u) {
+                if (mode == 7 && (reg == 2 || reg == 3 || reg == 4)) {
+                    if (reg == 2) (void)fetch16();
+                    else if (reg == 3) (void)fetch32();
+                } else {
+                    EA ea = decodeEA(mode, reg, 1);
+                    writeEA(ea, 1, evalCond((op >> 8) & 0xFu) ? 0xFFu : 0x00u);
+                }
+                return;
+            }
+            int sz = decodeSize2((op >> 6) & 3u);
+            uint32_t imm = (dreg == 0) ? 8u : dreg;
+            EA ea = decodeEA(mode, reg, sz);
+            uint32_t val = readEA(ea, sz);
+            writeEA(ea, sz, (op & 0x0100u) ? doSub(val, imm, sz, false) : doAdd(val, imm, sz, false));
+            return;
+        }
+        case 0x6: {
+            uint8_t cc = (op >> 8) & 0xFu;
+            uint32_t basePC = pc;
+            int32_t disp = static_cast<int32_t>(fetch32()); // only disp==-1 reaches slow path
+            if (cc == 0u || evalCond(cc)) {
+                pc = (basePC + disp) & 0x00FFFFFFu;
+            }
+            return;
+        }
+        case 0x8: {
+            if (opm == 3) {
+                EA ea = decodeEA(mode, reg, 2);
+                uint16_t divisor = static_cast<uint16_t>(readEA(ea, 2));
+                setFlag(sr::C, false);
+                if (divisor == 0) { setFlag(sr::V, true); return; }
+                uint32_t q = d[dreg] / divisor, r = d[dreg] % divisor;
+                if (q > 0xFFFFu) { setFlag(sr::V, true); return; }
+                d[dreg] = (r << 16) | (q & 0xFFFFu);
+                sr = setNZ_W(sr, static_cast<uint16_t>(q));
+                return;
+            }
+            if (opm == 7) {
+                EA ea = decodeEA(mode, reg, 2);
+                int16_t divisor = static_cast<int16_t>(readEA(ea, 2));
+                setFlag(sr::C, false);
+                if (divisor == 0) { setFlag(sr::V, true); return; }
+                int32_t dividend = static_cast<int32_t>(d[dreg]);
+                int32_t q = dividend / divisor, r = dividend % divisor;
+                if (q < -32768 || q > 32767) { setFlag(sr::V, true); return; }
+                d[dreg] = ((static_cast<uint32_t>(r) & 0xFFFFu) << 16) | (static_cast<uint32_t>(q) & 0xFFFFu);
+                sr = setNZ_W(sr, static_cast<uint16_t>(q));
+                return;
+            }
+            if ((opm == 4 || opm == 5 || opm == 6) && (mode == 0 || mode == 1)) {
+                execGroup8Misc(op);
+                return;
+            }
+            int sz = decodeSize2(opm & 3u);
+            EA ea = decodeEA(mode, reg, sz);
+            uint32_t m = maskForSize(sz);
+            uint32_t res = (readEA(ea, sz) | (d[dreg] & m)) & m;
+            if (opm < 4) d[dreg] = (d[dreg] & ~m) | res;
+            else writeEA(ea, sz, res);
+            setNZ(res, sz);
+            return;
+        }
+        case 0x9: {
+            if (opm == 3 || opm == 7) {
+                int sz = (opm == 3) ? 2 : 4;
+                EA ea = decodeEA(mode, reg, sz);
+                uint32_t src = readEA(ea, sz);
+                if (sz == 2) src = static_cast<uint32_t>(signExtend(src, 2));
+                a[dreg] -= src;
+                return;
+            }
+            if ((op & 0x0130u) == 0x0100u && (mode == 0 || mode == 1)) {
+                int sz = decodeSize2(opm & 3u);
+                if (mode == 0) {
+                    uint32_t m = maskForSize(sz);
+                    d[dreg] = (d[dreg] & ~m) | doSub(d[dreg], d[reg], sz, true);
+                } else {
+                    a[reg] -= (sz == 1 && reg == 7) ? 2u : static_cast<uint32_t>(sz);
+                    a[dreg] -= (sz == 1 && dreg == 7) ? 2u : static_cast<uint32_t>(sz);
+                    uint32_t s = (sz == 1) ? mem_.read8(a[reg]) : (sz == 2 ? mem_.read16(a[reg]) : mem_.read32(a[reg]));
+                    uint32_t t = (sz == 1) ? mem_.read8(a[dreg]) : (sz == 2 ? mem_.read16(a[dreg]) : mem_.read32(a[dreg]));
+                    uint32_t r = doSub(t, s, sz, true);
+                    if (sz == 1) mem_.write8(a[dreg], static_cast<uint8_t>(r));
+                    else if (sz == 2) mem_.write16(a[dreg], static_cast<uint16_t>(r));
+                    else mem_.write32(a[dreg], r);
+                }
+                return;
+            }
+            int sz = decodeSize2(opm & 3u);
+            EA ea = decodeEA(mode, reg, sz);
+            uint32_t m = maskForSize(sz);
+            if (opm < 4) d[dreg] = (d[dreg] & ~m) | doSub(d[dreg], readEA(ea, sz), sz, false);
+            else writeEA(ea, sz, doSub(readEA(ea, sz), d[dreg], sz, false));
+            return;
+        }
+        case 0xB: {
+            if (opm == 3 || opm == 7) {
+                int sz = (opm == 3) ? 2 : 4;
+                EA ea = decodeEA(mode, reg, sz);
+                uint32_t src = readEA(ea, sz);
+                if (sz == 2) src = static_cast<uint32_t>(signExtend(src, 2));
+                subFast<4, false>(a[dreg], src, sr);
+                return;
+            }
+            if (opm < 3) {
+                int sz = decodeSize2(opm);
+                EA ea = decodeEA(mode, reg, sz);
+                doSub(d[dreg], readEA(ea, sz), sz, false, false);
+                return;
+            }
+            if (mode == 1) {
+                int sz = decodeSize2(opm & 3u);
+                uint32_t s = (sz == 1) ? mem_.read8(a[reg]) : (sz == 2 ? mem_.read16(a[reg]) : mem_.read32(a[reg]));
+                a[reg] += (sz == 1 && reg == 7) ? 2u : static_cast<uint32_t>(sz);
+                uint32_t t = (sz == 1) ? mem_.read8(a[dreg]) : (sz == 2 ? mem_.read16(a[dreg]) : mem_.read32(a[dreg]));
+                a[dreg] += (sz == 1 && dreg == 7) ? 2u : static_cast<uint32_t>(sz);
+                doSub(t, s, sz, false, false);
+                return;
+            }
+            int sz = decodeSize2(opm & 3u);
+            EA ea = decodeEA(mode, reg, sz);
+            uint32_t m = maskForSize(sz);
+            uint32_t res = (readEA(ea, sz) ^ (d[dreg] & m)) & m;
+            writeEA(ea, sz, res);
+            setNZ(res, sz);
+            return;
+        }
+        case 0xC: {
+            if (opm == 3) {
+                EA ea = decodeEA(mode, reg, 2);
+                uint32_t res = (d[dreg] & 0xFFFFu) * (readEA(ea, 2) & 0xFFFFu);
+                d[dreg] = res;
+                sr = setNZ_L(sr, res);
+                return;
+            }
+            if (opm == 7) {
+                EA ea = decodeEA(mode, reg, 2);
+                uint32_t res = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(d[dreg] & 0xFFFF)) *
+                                                     static_cast<int32_t>(static_cast<int16_t>(readEA(ea, 2) & 0xFFFF)));
+                d[dreg] = res;
+                sr = setNZ_L(sr, res);
+                return;
+            }
+            if ((op & 0x01F8u) == 0x0140u) { std::swap(d[dreg], d[reg]); return; }
+            if ((op & 0x01F8u) == 0x0148u) { std::swap(a[dreg], a[reg]); return; }
+            if ((op & 0x01F8u) == 0x0188u) { std::swap(d[dreg], a[reg]); return; }
+            if (opm == 4 && (mode == 0 || mode == 1)) { execAbcd(op); return; }
+            int sz = decodeSize2(opm & 3u);
+            EA ea = decodeEA(mode, reg, sz);
+            uint32_t m = maskForSize(sz);
+            uint32_t res = (readEA(ea, sz) & (d[dreg] & m)) & m;
+            if (opm < 4) d[dreg] = (d[dreg] & ~m) | res;
+            else writeEA(ea, sz, res);
+            setNZ(res, sz);
+            return;
+        }
+        case 0xD: {
+            if (opm == 3 || opm == 7) {
+                int sz = (opm == 3) ? 2 : 4;
+                EA ea = decodeEA(mode, reg, sz);
+                uint32_t src = readEA(ea, sz);
+                if (sz == 2) src = static_cast<uint32_t>(signExtend(src, 2));
+                a[dreg] += src;
+                return;
+            }
+            if ((op & 0x0130u) == 0x0100u && (mode == 0 || mode == 1)) {
+                int sz = decodeSize2(opm & 3u);
+                if (mode == 0) {
+                    uint32_t m = maskForSize(sz);
+                    d[dreg] = (d[dreg] & ~m) | doAdd(d[dreg], d[reg], sz, true);
+                } else {
+                    a[reg] -= (sz == 1 && reg == 7) ? 2u : static_cast<uint32_t>(sz);
+                    a[dreg] -= (sz == 1 && dreg == 7) ? 2u : static_cast<uint32_t>(sz);
+                    uint32_t s = (sz == 1) ? mem_.read8(a[reg]) : (sz == 2 ? mem_.read16(a[reg]) : mem_.read32(a[reg]));
+                    uint32_t t = (sz == 1) ? mem_.read8(a[dreg]) : (sz == 2 ? mem_.read16(a[dreg]) : mem_.read32(a[dreg]));
+                    uint32_t r = doAdd(t, s, sz, true);
+                    if (sz == 1) mem_.write8(a[dreg], static_cast<uint8_t>(r));
+                    else if (sz == 2) mem_.write16(a[dreg], static_cast<uint16_t>(r));
+                    else mem_.write32(a[dreg], r);
+                }
+                return;
+            }
+            int sz = decodeSize2(opm & 3u);
+            EA ea = decodeEA(mode, reg, sz);
+            uint32_t m = maskForSize(sz);
+            if (opm < 4) d[dreg] = (d[dreg] & ~m) | doAdd(d[dreg], readEA(ea, sz), sz, false);
+            else writeEA(ea, sz, doAdd(readEA(ea, sz), d[dreg], sz, false));
+            return;
+        }
+        case 0xE: {
+            if (op & 0x0800u) { execBitfield(op); return; }
+            bool isLeft = (op & 0x0100u) != 0;
+            uint8_t type = (op >> 9) & 3u;
+            EA ea = decodeEA(mode, reg, 2);
+            uint16_t val = static_cast<uint16_t>(readEA(ea, 2));
+            uint16_t res = val;
+            bool lastOut = false, ovf = false;
+            if (type == 0) {
+                if (isLeft) { bool os = (val & 0x8000u) != 0; lastOut = os; res = static_cast<uint16_t>(val << 1); ovf = (((res & 0x8000u) != 0) != os); }
+                else { lastOut = (val & 1u) != 0; res = static_cast<uint16_t>(static_cast<int16_t>(val) >> 1); }
+            } else if (type == 1) {
+                if (isLeft) { lastOut = (val & 0x8000u) != 0; res = static_cast<uint16_t>(val << 1); }
+                else { lastOut = (val & 1u) != 0; res = static_cast<uint16_t>(val >> 1); }
+            } else if (type == 2) {
+                bool ox = (sr & sr::X) != 0;
+                if (isLeft) { lastOut = (val & 0x8000u) != 0; res = static_cast<uint16_t>((val << 1) | (ox ? 1u : 0u)); }
+                else { lastOut = (val & 1u) != 0; res = static_cast<uint16_t>((val >> 1) | (ox ? 0x8000u : 0u)); }
+            } else {
+                if (isLeft) { lastOut = (val & 0x8000u) != 0; res = static_cast<uint16_t>((val << 1) | (lastOut ? 1u : 0u)); }
+                else { lastOut = (val & 1u) != 0; res = static_cast<uint16_t>((val >> 1) | (lastOut ? 0x8000u : 0u)); }
+            }
+            writeEA(ea, 2, res);
+            uint16_t cxMask = (type == 3) ? 0x0Fu : 0x1Fu;
+            uint16_t cxVal  = lastOut ? ((type == 3) ? sr::C : (sr::C | sr::X)) : 0u;
+            sr = static_cast<uint16_t>((sr & ~cxMask) | cxVal | (ovf ? sr::V : 0u) |
+                                       (res == 0 ? sr::Z : 0u) | ((res >> 12) & sr::N));
+            return;
+        }
+        case 0xF:
+            faultFLine(op, opPC);
+            return;
+    }
+}
+
+// =========================================================================
+// Lean, Zero-Spill Threaded Execution Loop (run & step)
+// =========================================================================
+
+int M68kCPU::step() {
+    if (halted) return 0;
+    int ran = run(1);
+    return ran > 0 ? 8 : 0;
+}
+
+int M68kCPU::run(int maxInstructions) {
+    if (halted || maxInstructions <= 0) return 0;
+    yieldRequested = false;
+
+    const uint8_t* const ram = mem_.rawRam();
+    static constexpr uint32_t kCodeLimit = RAM_SIZE + ROM_SIZE;
+
+    uint32_t lpc = pc & 0x00FFFFFFu;
+    uint16_t lsr = sr;
+    uint32_t ltp = tracePos;
+    int rem = maxInstructions;
+    int flushRem = maxInstructions;
+
+    #define M68K_VALIDATE_PC_OR_RET() do { \
+        if (__builtin_expect((lpc - 0x100u) >= (kCodeLimit - 0x100u) || (lpc & 1u) != 0u, 0)) { \
+            int done_ = flushRem - rem; \
+            pc = lpc; sr = lsr; tracePos = ltp; \
+            totalInstructions += static_cast<uint64_t>(done_); \
+            totalCycles += static_cast<uint64_t>(done_) * 8u; \
+            faultInvalidPC(lpc); \
+            return maxInstructions - rem; \
+        } \
+    } while (0)
+
+    #define M68K_FETCH16(dst) do { uint16_t raw16_; std::memcpy(&raw16_, ram + lpc, 2); lpc += 2u; (dst) = detail::be16(raw16_); } while (0)
+    #define M68K_FETCH32(dst) do { uint32_t raw32_; std::memcpy(&raw32_, ram + lpc, 4); lpc += 4u; (dst) = detail::be32(raw32_); } while (0)
+
+    M68K_VALIDATE_PC_OR_RET();
+
+    uint16_t op = 0;
+    uint32_t opPC = 0;
+
+#if defined(__GNUC__) || defined(__clang__)
+    static const void* const kJumpTable[FOP_COUNT] = {
+        &&L_SLOW, &&L_NOP, &&L_RTS, &&L_ATRAP,
+        &&L_MOVE_B_D_D, &&L_MOVE_W_D_D, &&L_MOVE_L_D_D,
+        &&L_MOVE_B_POST_POST, &&L_MOVE_W_POST_POST, &&L_MOVE_L_POST_POST,
+        &&L_MOVE_B_POST_D, &&L_MOVE_W_POST_D, &&L_MOVE_L_POST_D,
+        &&L_MOVE_B_IND_D, &&L_MOVE_W_IND_D, &&L_MOVE_L_IND_D,
+        &&L_MOVE_B_D_IND, &&L_MOVE_W_D_IND, &&L_MOVE_L_D_IND,
+        &&L_MOVE_B_D_POST, &&L_MOVE_W_D_POST, &&L_MOVE_L_D_POST,
+        &&L_MOVE_W_D_PRE, &&L_MOVE_L_D_PRE,
+        &&L_MOVE_B_DISP_D, &&L_MOVE_W_DISP_D, &&L_MOVE_L_DISP_D,
+        &&L_MOVE_B_D_DISP, &&L_MOVE_W_D_DISP, &&L_MOVE_L_D_DISP,
+        &&L_MOVE_W_IMM_D, &&L_MOVE_L_IMM_D,
+        &&L_MOVE_W_IMM_PUSH, &&L_MOVE_L_IMM_PUSH,
+        &&L_MOVEA_L_IMM, &&L_MOVEA_L_DISP,
+        &&L_MOVEQ, &&L_ADDQ_SUBQ_A, &&L_ADDQ_SUBQ_D,
+        &&L_DBRA, &&L_DBCC, &&L_BRA_S, &&L_BRA_W, &&L_BSR, &&L_BCC_S, &&L_BCC_W,
+        &&L_LEA_DISP, &&L_PEA_DISP, &&L_LINK_W, &&L_UNLK, &&L_JSR_ABS_L, &&L_JSR_PC,
+        &&L_EXT, &&L_SWAP, &&L_TST_D, &&L_CLR_D, &&L_NEG_D, &&L_NOT_D,
+        &&L_CMPI_D, &&L_ADD_DD, &&L_SUB_DD, &&L_CMP_DD, &&L_AND_DD, &&L_OR_DD,
+        &&L_MULS_DD, &&L_SHIFT_REG
+    };
+
+    #define M68K_DISPATCH() do { \
+        if (__builtin_expect(rem <= 0, 0)) goto L_DONE; \
+        opPC = lpc; \
+        if (__builtin_expect(lpc >= kCodeLimit - 1u, 0)) { M68K_VALIDATE_PC_OR_RET(); } \
+        uint16_t raw_; \
+        std::memcpy(&raw_, ram + lpc, 2); \
+        lpc += 2u; \
+        op = detail::be16(raw_); \
+        traceBuf[ltp++ & 15u] = {opPC, op}; \
+        rem--; \
+        goto *kJumpTable[gFastOp[op]]; \
+    } while (0)
+
+    #define M68K_DISPATCH_CHECK_PC() do { \
+        if (__builtin_expect((lpc - 0x100u) >= (kCodeLimit - 0x100u) || (lpc & 1u) != 0u, 0)) { \
+            if (rem <= 0) goto L_DONE; \
+            M68K_VALIDATE_PC_OR_RET(); \
+        } \
+        M68K_DISPATCH(); \
+    } while (0)
+
+    #define M68K_CASE(name) L_##name:
+    M68K_DISPATCH();
+#else
+    #define M68K_DISPATCH() goto L_LOOP_NEXT
+    #define M68K_DISPATCH_CHECK_PC() goto L_LOOP_CHECK_PC
+    #define M68K_CASE(name) case FOP_##name:
+L_LOOP_CHECK_PC:
+    M68K_VALIDATE_PC_OR_RET();
+L_LOOP_NEXT:
+    if (rem <= 0) goto L_DONE;
+    opPC = lpc;
+    if (lpc >= kCodeLimit - 1u) { M68K_VALIDATE_PC_OR_RET(); }
+    { uint16_t raw_; std::memcpy(&raw_, ram + lpc, 2); lpc += 2u; op = detail::be16(raw_); }
+    traceBuf[ltp++ & 15u] = {opPC, op};
+    rem--;
+    switch (gFastOp[op]) {
+#endif
+
+    M68K_CASE(SLOW) {
+        int done_ = flushRem - rem;
+        pc = lpc;
+        sr = lsr;
+        tracePos = ltp;
+        totalInstructions += static_cast<uint64_t>(done_);
+        totalCycles += static_cast<uint64_t>(done_) * 8u;
+        flushRem = rem;
+        execSlow(op, opPC);
+        lpc = pc & 0x00FFFFFFu;
+        lsr = sr;
+        if (halted) goto L_DONE;
+        M68K_DISPATCH_CHECK_PC();
+    }
+
+    M68K_CASE(NOP) { M68K_DISPATCH(); }
+
+    M68K_CASE(RTS) {
+        lpc = mem_.read32(a[7]) & 0x00FFFFFFu;
+        a[7] += 4u;
+        M68K_DISPATCH_CHECK_PC();
+    }
+
+    M68K_CASE(ATRAP) {
+        if (__builtin_expect(static_cast<bool>(trapHandler_), 1)) {
+            int done_ = flushRem - rem;
+            pc = lpc;
+            sr = lsr;
+            tracePos = ltp;
+            totalInstructions += static_cast<uint64_t>(done_);
+            totalCycles += static_cast<uint64_t>(done_) * 8u;
+            flushRem = rem;
+            trapHandler_(op, *this);
+            lpc = pc & 0x00FFFFFFu;
+            lsr = sr;
+            ltp = tracePos;
+            if (halted || yieldRequested) goto L_DONE;
+            M68K_DISPATCH_CHECK_PC();
+        } else {
+            lastError = "Unhandled A-line trap";
+            halted = true;
+            goto L_DONE;
+        }
+    }
+
+    // Hot MOVE specializations
+    M68K_CASE(MOVE_B_D_D) {
+        uint8_t v = static_cast<uint8_t>(d[op & 7]);
+        int dr = (op >> 9) & 7;
+        d[dr] = (d[dr] & 0xFFFFFF00u) | v;
+        lsr = setNZ_B(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_W_D_D) {
+        uint16_t v = static_cast<uint16_t>(d[op & 7]);
+        int dr = (op >> 9) & 7;
+        d[dr] = (d[dr] & 0xFFFF0000u) | v;
+        lsr = setNZ_W(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_L_D_D) {
+        uint32_t v = d[op & 7];
+        d[(op >> 9) & 7] = v;
+        lsr = setNZ_L(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_B_POST_POST) {
+        int s = op & 7, dr = (op >> 9) & 7;
+        uint32_t sa = a[s]; a[s] = sa + 1u;
+        uint8_t v = mem_.read8(sa);
+        uint32_t da = a[dr]; a[dr] = da + 1u;
+        mem_.write8(da, v);
+        lsr = setNZ_B(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_W_POST_POST) {
+        int s = op & 7, dr = (op >> 9) & 7;
+        uint32_t sa = a[s]; a[s] = sa + 2u;
+        uint16_t v = mem_.read16(sa);
+        uint32_t da = a[dr]; a[dr] = da + 2u;
+        mem_.write16(da, v);
+        lsr = setNZ_W(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_L_POST_POST) {
+        int s = op & 7, dr = (op >> 9) & 7;
+        uint32_t sa = a[s]; a[s] = sa + 4u;
+        uint32_t v = mem_.read32(sa);
+        uint32_t da = a[dr]; a[dr] = da + 4u;
+        mem_.write32(da, v);
+        lsr = setNZ_L(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_B_POST_D) {
+        int s = op & 7, dr = (op >> 9) & 7;
+        uint32_t sa = a[s]; a[s] = sa + 1u;
+        uint8_t v = mem_.read8(sa);
+        d[dr] = (d[dr] & 0xFFFFFF00u) | v;
+        lsr = setNZ_B(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_W_POST_D) {
+        int s = op & 7, dr = (op >> 9) & 7;
+        uint32_t sa = a[s]; a[s] = sa + 2u;
+        uint16_t v = mem_.read16(sa);
+        d[dr] = (d[dr] & 0xFFFF0000u) | v;
+        lsr = setNZ_W(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_L_POST_D) {
+        int s = op & 7, dr = (op >> 9) & 7;
+        uint32_t sa = a[s]; a[s] = sa + 4u;
+        uint32_t v = mem_.read32(sa);
+        d[dr] = v;
+        lsr = setNZ_L(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_B_IND_D) {
+        uint8_t v = mem_.read8(a[op & 7]);
+        int dr = (op >> 9) & 7;
+        d[dr] = (d[dr] & 0xFFFFFF00u) | v;
+        lsr = setNZ_B(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_W_IND_D) {
+        uint16_t v = mem_.read16(a[op & 7]);
+        int dr = (op >> 9) & 7;
+        d[dr] = (d[dr] & 0xFFFF0000u) | v;
+        lsr = setNZ_W(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_L_IND_D) {
+        uint32_t v = mem_.read32(a[op & 7]);
+        d[(op >> 9) & 7] = v;
+        lsr = setNZ_L(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_B_D_IND) {
+        uint8_t v = static_cast<uint8_t>(d[op & 7]);
+        mem_.write8(a[(op >> 9) & 7], v);
+        lsr = setNZ_B(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_W_D_IND) {
+        uint16_t v = static_cast<uint16_t>(d[op & 7]);
+        mem_.write16(a[(op >> 9) & 7], v);
+        lsr = setNZ_W(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_L_D_IND) {
+        uint32_t v = d[op & 7];
+        mem_.write32(a[(op >> 9) & 7], v);
+        lsr = setNZ_L(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_B_D_POST) {
+        uint8_t v = static_cast<uint8_t>(d[op & 7]);
+        int dr = (op >> 9) & 7;
+        uint32_t da = a[dr]; a[dr] = da + 1u;
+        mem_.write8(da, v);
+        lsr = setNZ_B(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_W_D_POST) {
+        uint16_t v = static_cast<uint16_t>(d[op & 7]);
+        int dr = (op >> 9) & 7;
+        uint32_t da = a[dr]; a[dr] = da + 2u;
+        mem_.write16(da, v);
+        lsr = setNZ_W(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_L_D_POST) {
+        uint32_t v = d[op & 7];
+        int dr = (op >> 9) & 7;
+        uint32_t da = a[dr]; a[dr] = da + 4u;
+        mem_.write32(da, v);
+        lsr = setNZ_L(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_W_D_PRE) {
+        uint16_t v = static_cast<uint16_t>(d[op & 7]);
+        int dr = (op >> 9) & 7;
+        a[dr] -= 2u;
+        mem_.write16(a[dr], v);
+        lsr = setNZ_W(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_L_D_PRE) {
+        uint32_t v = d[op & 7];
+        int dr = (op >> 9) & 7;
+        a[dr] -= 4u;
+        mem_.write32(a[dr], v);
+        lsr = setNZ_L(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_B_DISP_D) {
+        uint16_t dw; M68K_FETCH16(dw);
+        int16_t disp = static_cast<int16_t>(dw);
+        uint8_t v = mem_.read8(a[op & 7] + static_cast<int32_t>(disp));
+        int dr = (op >> 9) & 7;
+        d[dr] = (d[dr] & 0xFFFFFF00u) | v;
+        lsr = setNZ_B(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_W_DISP_D) {
+        uint16_t dw; M68K_FETCH16(dw);
+        int16_t disp = static_cast<int16_t>(dw);
+        uint16_t v = mem_.read16(a[op & 7] + static_cast<int32_t>(disp));
+        int dr = (op >> 9) & 7;
+        d[dr] = (d[dr] & 0xFFFF0000u) | v;
+        lsr = setNZ_W(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_L_DISP_D) {
+        uint16_t dw; M68K_FETCH16(dw);
+        int16_t disp = static_cast<int16_t>(dw);
+        uint32_t v = mem_.read32(a[op & 7] + static_cast<int32_t>(disp));
+        d[(op >> 9) & 7] = v;
+        lsr = setNZ_L(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_B_D_DISP) {
+        uint16_t dw; M68K_FETCH16(dw);
+        int16_t disp = static_cast<int16_t>(dw);
+        uint8_t v = static_cast<uint8_t>(d[op & 7]);
+        mem_.write8(a[(op >> 9) & 7] + static_cast<int32_t>(disp), v);
+        lsr = setNZ_B(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_W_D_DISP) {
+        uint16_t dw; M68K_FETCH16(dw);
+        int16_t disp = static_cast<int16_t>(dw);
+        uint16_t v = static_cast<uint16_t>(d[op & 7]);
+        mem_.write16(a[(op >> 9) & 7] + static_cast<int32_t>(disp), v);
+        lsr = setNZ_W(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_L_D_DISP) {
+        uint16_t dw; M68K_FETCH16(dw);
+        int16_t disp = static_cast<int16_t>(dw);
+        uint32_t v = d[op & 7];
+        mem_.write32(a[(op >> 9) & 7] + static_cast<int32_t>(disp), v);
+        lsr = setNZ_L(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_W_IMM_D) {
+        uint16_t v; M68K_FETCH16(v);
+        int dr = (op >> 9) & 7;
+        d[dr] = (d[dr] & 0xFFFF0000u) | v;
+        lsr = setNZ_W(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_L_IMM_D) {
+        uint32_t v; M68K_FETCH32(v);
+        d[(op >> 9) & 7] = v;
+        lsr = setNZ_L(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_W_IMM_PUSH) {
+        uint16_t v; M68K_FETCH16(v);
+        a[7] -= 2u;
+        mem_.write16(a[7], v);
+        lsr = setNZ_W(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_L_IMM_PUSH) {
+        uint32_t v; M68K_FETCH32(v);
+        a[7] -= 4u;
+        mem_.write32(a[7], v);
+        lsr = setNZ_L(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVEA_L_IMM) {
+        uint32_t v; M68K_FETCH32(v);
+        a[(op >> 9) & 7] = v;
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVEA_L_DISP) {
+        uint16_t dw; M68K_FETCH16(dw);
+        int16_t disp = static_cast<int16_t>(dw);
+        a[(op >> 9) & 7] = mem_.read32(a[op & 7] + static_cast<int32_t>(disp));
+        M68K_DISPATCH();
+    }
+
+    // Branches, loops, quick ops
+    M68K_CASE(MOVEQ) {
+        uint32_t val = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(op & 0xFF)));
+        d[(op >> 9) & 7] = val;
+        lsr = setNZ_L(lsr, val);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(ADDQ_SUBQ_A) {
+        uint32_t imm = (op >> 9) & 7; if (!imm) imm = 8;
+        if (op & 0x0100u) a[op & 7] -= imm; else a[op & 7] += imm;
+        M68K_DISPATCH();
+    }
+    M68K_CASE(ADDQ_SUBQ_D) {
+        uint32_t imm = (op >> 9) & 7; if (!imm) imm = 8;
+        int r = op & 7;
+        uint8_t sb = (op >> 6) & 3;
+        if (op & 0x0100u) {
+            if (sb == 2) d[r] = subFast<4, true>(d[r], imm, lsr);
+            else if (sb == 1) d[r] = (d[r] & 0xFFFF0000u) | subFast<2, true>(d[r], imm, lsr);
+            else d[r] = (d[r] & 0xFFFFFF00u) | subFast<1, true>(d[r], imm, lsr);
+        } else {
+            if (sb == 2) d[r] = addFast<4>(d[r], imm, lsr);
+            else if (sb == 1) d[r] = (d[r] & 0xFFFF0000u) | addFast<2>(d[r], imm, lsr);
+            else d[r] = (d[r] & 0xFFFFFF00u) | addFast<1>(d[r], imm, lsr);
+        }
+        M68K_DISPATCH();
+    }
+    M68K_CASE(DBRA) {
+        uint32_t dispPC = lpc;
+        uint16_t dw; M68K_FETCH16(dw);
+        int16_t disp = static_cast<int16_t>(dw);
+        int r = op & 7;
+        uint16_t cnt = static_cast<uint16_t>(d[r] - 1u);
+        d[r] = (d[r] & 0xFFFF0000u) | cnt;
+        if (cnt != 0xFFFFu) {
+            lpc = (dispPC + static_cast<int32_t>(disp)) & 0x00FFFFFFu;
+            M68K_DISPATCH_CHECK_PC();
+        }
+        M68K_DISPATCH();
+    }
+    M68K_CASE(DBCC) {
+        uint32_t dispPC = lpc;
+        uint16_t dw; M68K_FETCH16(dw);
+        int16_t disp = static_cast<int16_t>(dw);
+        if (!detail::kM68kCondTable[(((op >> 8) & 0xFu) << 4) | (lsr & 0xFu)]) {
+            int r = op & 7;
+            uint16_t cnt = static_cast<uint16_t>(d[r] - 1u);
+            d[r] = (d[r] & 0xFFFF0000u) | cnt;
+            if (cnt != 0xFFFFu) {
+                lpc = (dispPC + static_cast<int32_t>(disp)) & 0x00FFFFFFu;
+                M68K_DISPATCH_CHECK_PC();
+            }
+        }
+        M68K_DISPATCH();
+    }
+    M68K_CASE(BRA_S) {
+        lpc = (lpc + static_cast<int32_t>(static_cast<int8_t>(op & 0xFF))) & 0x00FFFFFFu;
+        M68K_DISPATCH_CHECK_PC();
+    }
+    M68K_CASE(BRA_W) {
+        uint32_t basePC = lpc;
+        uint16_t dw; M68K_FETCH16(dw);
+        int16_t disp = static_cast<int16_t>(dw);
+        lpc = (basePC + static_cast<int32_t>(disp)) & 0x00FFFFFFu;
+        M68K_DISPATCH_CHECK_PC();
+    }
+    M68K_CASE(BSR) {
+        uint32_t basePC = lpc;
+        int32_t disp = static_cast<int8_t>(op & 0xFF);
+        if (disp == 0) { uint16_t dw; M68K_FETCH16(dw); disp = static_cast<int16_t>(dw); }
+        else if (disp == -1) { uint32_t dl; M68K_FETCH32(dl); disp = static_cast<int32_t>(dl); }
+        a[7] -= 4u;
+        mem_.write32(a[7], lpc);
+        lpc = (basePC + disp) & 0x00FFFFFFu;
+        M68K_DISPATCH_CHECK_PC();
+    }
+    M68K_CASE(BCC_S) {
+        if (detail::kM68kCondTable[(((op >> 8) & 0xFu) << 4) | (lsr & 0xFu)]) {
+            lpc = (lpc + static_cast<int32_t>(static_cast<int8_t>(op & 0xFF))) & 0x00FFFFFFu;
+            M68K_DISPATCH_CHECK_PC();
+        }
+        M68K_DISPATCH();
+    }
+    M68K_CASE(BCC_W) {
+        uint32_t basePC = lpc;
+        uint16_t dw; M68K_FETCH16(dw);
+        int16_t disp = static_cast<int16_t>(dw);
+        if (detail::kM68kCondTable[(((op >> 8) & 0xFu) << 4) | (lsr & 0xFu)]) {
+            lpc = (basePC + static_cast<int32_t>(disp)) & 0x00FFFFFFu;
+            M68K_DISPATCH_CHECK_PC();
+        }
+        M68K_DISPATCH();
+    }
+
+    // Hot Group 4
+    M68K_CASE(LEA_DISP) {
+        uint16_t dw; M68K_FETCH16(dw);
+        int16_t disp = static_cast<int16_t>(dw);
+        a[(op >> 9) & 7] = a[op & 7] + static_cast<int32_t>(disp);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(PEA_DISP) {
+        uint16_t dw; M68K_FETCH16(dw);
+        int16_t disp = static_cast<int16_t>(dw);
+        a[7] -= 4u;
+        mem_.write32(a[7], a[op & 7] + static_cast<int32_t>(disp));
+        M68K_DISPATCH();
+    }
+    M68K_CASE(LINK_W) {
+        uint16_t dw; M68K_FETCH16(dw);
+        int16_t disp = static_cast<int16_t>(dw);
+        int r = op & 7;
+        a[7] -= 4u;
+        mem_.write32(a[7], a[r]);
+        a[r] = a[7];
+        a[7] += static_cast<int32_t>(disp);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(UNLK) {
+        int r = op & 7;
+        a[7] = a[r];
+        a[r] = mem_.read32(a[7]);
+        a[7] += 4u;
+        M68K_DISPATCH();
+    }
+    M68K_CASE(JSR_ABS_L) {
+        uint32_t target; M68K_FETCH32(target);
+        a[7] -= 4u;
+        mem_.write32(a[7], lpc);
+        lpc = target & 0x00FFFFFFu;
+        M68K_DISPATCH_CHECK_PC();
+    }
+    M68K_CASE(JSR_PC) {
+        uint32_t basePC = lpc;
+        uint16_t dw; M68K_FETCH16(dw);
+        int16_t disp = static_cast<int16_t>(dw);
+        a[7] -= 4u;
+        mem_.write32(a[7], lpc);
+        lpc = (basePC + static_cast<int32_t>(disp)) & 0x00FFFFFFu;
+        M68K_DISPATCH_CHECK_PC();
+    }
+    M68K_CASE(EXT) {
+        int r = op & 7;
+        if (op & 0x0040u) {
+            uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(d[r] & 0xFFFF)));
+            d[r] = v;
+            lsr = setNZ_L(lsr, v);
+        } else {
+            uint16_t v = static_cast<uint16_t>(static_cast<int16_t>(static_cast<int8_t>(d[r] & 0xFF)));
+            d[r] = (d[r] & 0xFFFF0000u) | v;
+            lsr = setNZ_W(lsr, v);
+        }
+        M68K_DISPATCH();
+    }
+    M68K_CASE(SWAP) {
+        int r = op & 7;
+        uint32_t v = (d[r] << 16) | (d[r] >> 16);
+        d[r] = v;
+        lsr = setNZ_L(lsr, v);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(TST_D) {
+        int r = op & 7;
+        uint8_t sb = (op >> 6) & 3;
+        if (sb == 2) lsr = setNZ_L(lsr, d[r]);
+        else if (sb == 1) lsr = setNZ_W(lsr, static_cast<uint16_t>(d[r]));
+        else lsr = setNZ_B(lsr, static_cast<uint8_t>(d[r]));
+        M68K_DISPATCH();
+    }
+    M68K_CASE(CLR_D) {
+        int r = op & 7;
+        uint8_t sb = (op >> 6) & 3;
+        if (sb == 2) d[r] = 0;
+        else if (sb == 1) d[r] &= 0xFFFF0000u;
+        else d[r] &= 0xFFFFFF00u;
+        lsr = static_cast<uint16_t>((lsr & ~0x0Fu) | sr::Z);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(NEG_D) {
+        int r = op & 7;
+        uint8_t sb = (op >> 6) & 3;
+        if (sb == 2) d[r] = subFast<4, true>(0u, d[r], lsr);
+        else if (sb == 1) d[r] = (d[r] & 0xFFFF0000u) | subFast<2, true>(0u, d[r], lsr);
+        else d[r] = (d[r] & 0xFFFFFF00u) | subFast<1, true>(0u, d[r], lsr);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(NOT_D) {
+        int r = op & 7;
+        uint8_t sb = (op >> 6) & 3;
+        if (sb == 2) { uint32_t v = ~d[r]; d[r] = v; lsr = setNZ_L(lsr, v); }
+        else if (sb == 1) { uint16_t v = static_cast<uint16_t>(~d[r]); d[r] = (d[r] & 0xFFFF0000u) | v; lsr = setNZ_W(lsr, v); }
+        else { uint8_t v = static_cast<uint8_t>(~d[r]); d[r] = (d[r] & 0xFFFFFF00u) | v; lsr = setNZ_B(lsr, v); }
+        M68K_DISPATCH();
+    }
+
+    // Hot ALU & O(1) Shifts
+    M68K_CASE(CMPI_D) {
+        uint8_t sb = (op >> 6) & 3;
+        int r = op & 7;
+        if (sb == 2) { uint32_t imm; M68K_FETCH32(imm); subFast<4, false>(d[r], imm, lsr); }
+        else if (sb == 1) { uint16_t imm; M68K_FETCH16(imm); subFast<2, false>(d[r], imm, lsr); }
+        else { uint16_t imm; M68K_FETCH16(imm); subFast<1, false>(d[r], static_cast<uint8_t>(imm & 0xFFu), lsr); }
+        M68K_DISPATCH();
+    }
+    M68K_CASE(ADD_DD) {
+        int dr = (op >> 9) & 7, srR = op & 7;
+        uint8_t sb = (op >> 6) & 3;
+        if (sb == 2) d[dr] = addFast<4>(d[dr], d[srR], lsr);
+        else if (sb == 1) d[dr] = (d[dr] & 0xFFFF0000u) | addFast<2>(d[dr], d[srR], lsr);
+        else d[dr] = (d[dr] & 0xFFFFFF00u) | addFast<1>(d[dr], d[srR], lsr);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(SUB_DD) {
+        int dr = (op >> 9) & 7, srR = op & 7;
+        uint8_t sb = (op >> 6) & 3;
+        if (sb == 2) d[dr] = subFast<4, true>(d[dr], d[srR], lsr);
+        else if (sb == 1) d[dr] = (d[dr] & 0xFFFF0000u) | subFast<2, true>(d[dr], d[srR], lsr);
+        else d[dr] = (d[dr] & 0xFFFFFF00u) | subFast<1, true>(d[dr], d[srR], lsr);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(CMP_DD) {
+        int dr = (op >> 9) & 7, srR = op & 7;
+        uint8_t sb = (op >> 6) & 3;
+        if (sb == 2) subFast<4, false>(d[dr], d[srR], lsr);
+        else if (sb == 1) subFast<2, false>(d[dr], d[srR], lsr);
+        else subFast<1, false>(d[dr], d[srR], lsr);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(AND_DD) {
+        int dr = (op >> 9) & 7, srR = op & 7;
+        uint8_t sb = (op >> 6) & 3;
+        if (sb == 2) { uint32_t res = d[dr] & d[srR]; d[dr] = res; lsr = setNZ_L(lsr, res); }
+        else if (sb == 1) { uint16_t res = static_cast<uint16_t>(d[dr] & d[srR]); d[dr] = (d[dr] & 0xFFFF0000u) | res; lsr = setNZ_W(lsr, res); }
+        else { uint8_t res = static_cast<uint8_t>(d[dr] & d[srR]); d[dr] = (d[dr] & 0xFFFFFF00u) | res; lsr = setNZ_B(lsr, res); }
+        M68K_DISPATCH();
+    }
+    M68K_CASE(OR_DD) {
+        int dr = (op >> 9) & 7, srR = op & 7;
+        uint8_t sb = (op >> 6) & 3;
+        if (sb == 2) { uint32_t res = d[dr] | d[srR]; d[dr] = res; lsr = setNZ_L(lsr, res); }
+        else if (sb == 1) { uint16_t res = static_cast<uint16_t>(d[dr] | d[srR]); d[dr] = (d[dr] & 0xFFFF0000u) | res; lsr = setNZ_W(lsr, res); }
+        else { uint8_t res = static_cast<uint8_t>(d[dr] | d[srR]); d[dr] = (d[dr] & 0xFFFFFF00u) | res; lsr = setNZ_B(lsr, res); }
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MULS_DD) {
+        int dr = (op >> 9) & 7, srR = op & 7;
+        uint32_t res = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(d[dr] & 0xFFFF)) *
+                                             static_cast<int32_t>(static_cast<int16_t>(d[srR] & 0xFFFF)));
+        d[dr] = res;
+        lsr = setNZ_L(lsr, res);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(SHIFT_REG) {
+        bool isLeft = (op & 0x0100u) != 0;
+        uint8_t sb  = (op >> 6) & 3u;
+        int sz      = (sb == 2) ? 4 : (sb == 1 ? 2 : 1);
+        uint32_t bits = static_cast<uint32_t>(sz * 8);
+        uint32_t m  = (sz == 4) ? 0xFFFFFFFFu : (sz == 2 ? 0xFFFFu : 0xFFu);
+        uint32_t sbit = 1u << (bits - 1u);
+        uint8_t type = (op >> 3) & 3u;
+        uint8_t cntField = (op >> 9) & 7u;
+        uint32_t count = (op & 0x0020u) ? (d[cntField] & 63u) : (cntField == 0 ? 8u : cntField);
+        int r = op & 7;
+        uint32_t val = d[r] & m;
+
+        if (count == 0) {
+            uint16_t c = (type == 2 && (lsr & sr::X)) ? sr::C : 0u;
+            lsr = static_cast<uint16_t>((lsr & ~0x0Fu) | c | (val == 0 ? sr::Z : 0u) | ((val & sbit) ? sr::N : 0u));
+            M68K_DISPATCH();
+        }
+
+        uint32_t res = val;
+        bool lastOut = false;
+        bool ovf = false;
+
+        if (type == 1) {
+            if (isLeft) {
+                if (count < bits) { lastOut = ((val >> (bits - count)) & 1u) != 0; res = (val << count) & m; }
+                else if (count == bits) { lastOut = (val & 1u) != 0; res = 0; }
+                else { lastOut = false; res = 0; }
+            } else {
+                if (count < bits) { lastOut = ((val >> (count - 1u)) & 1u) != 0; res = val >> count; }
+                else if (count == bits) { lastOut = (val & sbit) != 0; res = 0; }
+                else { lastOut = false; res = 0; }
+            }
+        } else if (type == 0) {
+            if (isLeft) {
+                if (count < bits) {
+                    lastOut = ((val >> (bits - count)) & 1u) != 0;
+                    uint32_t topMask = m & (~0u << (bits - 1u - count));
+                    uint32_t topBits = val & topMask;
+                    ovf = (topBits != 0u && topBits != topMask);
+                    res = (val << count) & m;
+                } else if (count == bits) {
+                    lastOut = (val & 1u) != 0; ovf = (val != 0u); res = 0;
+                } else {
+                    lastOut = false; ovf = (val != 0u); res = 0;
+                }
+            } else {
+                if (count < bits) {
+                    lastOut = ((val >> (count - 1u)) & 1u) != 0;
+                    res = static_cast<uint32_t>(signExtend(val, sz) >> count) & m;
+                } else {
+                    lastOut = (val & sbit) != 0; res = lastOut ? m : 0u;
                 }
             }
+        } else if (type == 3) {
+            uint32_t s = count & (bits - 1u);
+            if (isLeft) {
+                res = s ? (((val << s) | (val >> (bits - s))) & m) : val;
+                lastOut = (res & 1u) != 0;
+            } else {
+                res = s ? (((val >> s) | (val << (bits - s))) & m) : val;
+                lastOut = (res & sbit) != 0;
+            }
+        } else {
+            bool x = (lsr & sr::X) != 0;
+            uint32_t eff = count % (bits + 1u);
+            for (uint32_t i = 0; i < eff; ++i) {
+                if (isLeft) { bool out = (res & sbit) != 0; res = ((res << 1) | (x ? 1u : 0u)) & m; x = out; }
+                else { bool out = (res & 1u) != 0; res = (res >> 1) | (x ? sbit : 0u); x = out; }
+            }
+            lastOut = x;
         }
 
-        uint32_t signBit = 1u << (width - 1);
-        setFlag(sr::N, (fieldVal & signBit) != 0);
-        setFlag(sr::Z, fieldVal == 0);
-        setFlag(sr::V, false);
-        setFlag(sr::C, false);
+        if (sz == 4) d[r] = res;
+        else d[r] = (d[r] & ~m) | res;
 
-        if (bfOp == 1) { // BFEXTU
-            d[dreg] = fieldVal;
-        } else if (bfOp == 3) { // BFEXTS
-            if ((fieldVal & signBit) != 0 && width < 32) {
-                fieldVal |= (~0u << width);
-            }
-            d[dreg] = fieldVal;
-        } else if (bfOp == 5) { // BFFFO
-            int found = width;
-            for (int i = 0; i < width; ++i) {
-                if ((fieldVal & (1u << (width - 1 - i))) != 0) { found = i; break; }
-            }
-            d[dreg] = static_cast<uint32_t>(offset + found);
-        }
-        return;
+        uint16_t cxMask = (type == 3) ? 0x0Fu : 0x1Fu;
+        uint16_t cxVal  = lastOut ? ((type == 3) ? sr::C : (sr::C | sr::X)) : 0u;
+        lsr = static_cast<uint16_t>((lsr & ~cxMask) | cxVal | (ovf ? sr::V : 0u) |
+                                    (res == 0 ? sr::Z : 0u) | ((res & sbit) ? sr::N : 0u));
+        M68K_DISPATCH();
     }
 
-    if (sizeBits == 3) {
-        // Memory shift/rotate by 1 (word)
-        type = (op >> 9) & 3;
-        sz = 2;
-        ea = decodeEA((op >> 3) & 7, op & 7, 2);
-    } else {
-        // Register shift/rotate
-        sz = decodeSize2(sizeBits);
-        type = (op >> 3) & 3;
-        bool isRegCount = (op & 0x0020) != 0;
-        uint8_t cntField = (op >> 9) & 7;
-        count = isRegCount ? (d[cntField] & 63u) : (cntField == 0 ? 8u : cntField);
-        ea.isRegD = true;
-        ea.reg = op & 7;
+#if !(defined(__GNUC__) || defined(__clang__))
     }
+#endif
 
-    uint32_t m = maskForSize(sz);
-    uint32_t sb = signBitForSize(sz);
-    uint32_t val = readEA(ea, sz) & m;
-    int bits = sz * 8;
+    #undef M68K_DISPATCH
+    #undef M68K_DISPATCH_CHECK_PC
+    #undef M68K_CASE
+    #undef M68K_VALIDATE_PC_OR_RET
+    #undef M68K_FETCH16
+    #undef M68K_FETCH32
 
-    if (count == 0) {
-        setNZ(val, sz);
-        setFlag(sr::V, false);
-        setFlag(sr::C, (type == 2) ? flagX() : false);
-        return;
+L_DONE:
+    {
+        int done_ = flushRem - rem;
+        pc = lpc;
+        sr = lsr;
+        tracePos = ltp;
+        totalInstructions += static_cast<uint64_t>(done_);
+        totalCycles += static_cast<uint64_t>(done_) * 8u;
+        return maxInstructions - rem;
     }
-
-    bool lastOut = false;
-    bool ovf = false;
-
-    for (uint32_t i = 0; i < count; ++i) {
-        if (type == 0) { // ASL / ASR
-            if (isLeft) {
-                bool oldSign = (val & sb) != 0;
-                lastOut = oldSign;
-                val = (val << 1) & m;
-                if (((val & sb) != 0) != oldSign) ovf = true;
-            } else {
-                lastOut = (val & 1u) != 0;
-                uint32_t sign = val & sb;
-                val = (val >> 1) | sign;
-            }
-        } else if (type == 1) { // LSL / LSR
-            if (isLeft) {
-                lastOut = (val & sb) != 0;
-                val = (val << 1) & m;
-            } else {
-                lastOut = (val & 1u) != 0;
-                val >>= 1;
-            }
-        } else if (type == 2) { // ROXL / ROXR
-            bool oldX = flagX();
-            if (isLeft) {
-                lastOut = (val & sb) != 0;
-                val = ((val << 1) | (oldX ? 1u : 0u)) & m;
-            } else {
-                lastOut = (val & 1u) != 0;
-                val = (val >> 1) | (oldX ? sb : 0u);
-            }
-            setFlag(sr::X, lastOut);
-        } else { // ROL / ROR
-            if (isLeft) {
-                lastOut = (val & sb) != 0;
-                val = ((val << 1) | (lastOut ? 1u : 0u)) & m;
-            } else {
-                lastOut = (val & 1u) != 0;
-                val = (val >> 1) | (lastOut ? sb : 0u);
-            }
-        }
-        (void)bits;
-    }
-
-    writeEA(ea, sz, val);
-    setNZ(val, sz);
-    setFlag(sr::C, lastOut);
-    if (type != 3) setFlag(sr::X, lastOut);
-    setFlag(sr::V, (type == 0 && isLeft) ? ovf : false);
 }
 
 std::string M68kCPU::formatSR() const {

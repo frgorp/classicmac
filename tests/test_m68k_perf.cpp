@@ -1,0 +1,529 @@
+#include "memory.h"
+#include "m68k.h"
+#include "mem_inspector.h"
+
+#include <gtest/gtest.h>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace mac {
+namespace {
+
+static void emit16(Memory& mem, uint32_t& pc, uint16_t w) {
+    mem.write16(pc, w);
+    pc += 2;
+}
+
+static void emit32(Memory& mem, uint32_t& pc, uint32_t l) {
+    mem.write32(pc, l);
+    pc += 4;
+}
+
+static void emitStop(Memory& mem, uint32_t& pc) {
+    emit16(mem, pc, 0x4E72);
+    emit16(mem, pc, 0x2000);
+}
+
+// =========================================================================
+// 1. Big-Endian Portability & Memory Bus Layout (8 MB RAM + ROM + VRAM)
+// =========================================================================
+
+TEST(MemoryPerfTest, LayoutAndBigEndianPortability) {
+    Memory mem;
+    EXPECT_EQ(RAM_SIZE, 0x800000u);
+    EXPECT_EQ(ROM_BASE, 0x800000u);
+    EXPECT_EQ(COLOR_VRAM_BASE, 0x900000u);
+    EXPECT_EQ(SCREEN_BASE, 0x3FA700u);
+    EXPECT_EQ(HIRES_SCREEN_BASE, 0x3E4000u);
+
+    // Verify big-endian wire format directly in raw RAM bytes
+    const uint32_t addr = 0x050000u;
+    mem.write32(addr, 0x12345678u);
+    const uint8_t* raw = mem.rawRam() + addr;
+    EXPECT_EQ(raw[0], 0x12u);
+    EXPECT_EQ(raw[1], 0x34u);
+    EXPECT_EQ(raw[2], 0x56u);
+    EXPECT_EQ(raw[3], 0x78u);
+    EXPECT_EQ(mem.read16(addr), 0x1234u);
+    EXPECT_EQ(mem.read16(addr + 2), 0x5678u);
+    EXPECT_EQ(mem.read32(addr), 0x12345678u);
+
+    // Unaligned big-endian read/write
+    mem.write16(addr + 1, 0xABCDu);
+    EXPECT_EQ(mem.read8(addr + 1), 0xABu);
+    EXPECT_EQ(mem.read8(addr + 2), 0xCDu);
+    EXPECT_EQ(mem.read16(addr + 1), 0xABCDu);
+
+    // Portable packRGBA stores [R, G, B, 0xFF] in memory byte order on both LE and BE hosts
+    uint32_t packed = detail::packRGBA(0x11, 0x22, 0x33);
+    uint8_t bytes[4];
+    std::memcpy(bytes, &packed, 4);
+    EXPECT_EQ(bytes[0], 0x11u);
+    EXPECT_EQ(bytes[1], 0x22u);
+    EXPECT_EQ(bytes[2], 0x33u);
+    EXPECT_EQ(bytes[3], 0xFFu);
+
+    // 24-bit address masking
+    mem.write32(0xFF050010u, 0xCAFEBABEu);
+    EXPECT_EQ(mem.read32(0x00050010u), 0xCAFEBABEu);
+
+    // Synthetic ROM is readable (including trap trampolines) and strictly read-only
+    EXPECT_EQ(mem.read32(ROM_BASE), 0x434D4143u); // "CMAC"
+    EXPECT_EQ(mem.read16(ROM_BASE + 0x10000u + 0x9A0u * 4u), 0xA9A0u);
+    EXPECT_EQ(mem.read16(ROM_BASE + 0x10000u + 0x9A0u * 4u + 2u), 0x4E75u); // RTS
+    mem.write32(ROM_BASE, 0xDEADBEEFu);
+    EXPECT_EQ(mem.read32(ROM_BASE), 0x434D4143u);
+    std::string msg;
+    EXPECT_EQ(MemInspector::writeMemory(mem, ROM_BASE, MemWriteKind::Word16BE, "1234", msg), 0u);
+}
+
+TEST(MemoryPerfTest, DualPoolHeapCompactPurgeMoveHHiAndSetPtrSize) {
+    Memory mem;
+    EXPECT_GT(mem.freeMem(), 7u * 1024u * 1024u);
+    EXPECT_EQ(mem.usedMem(), 0u);
+
+    // Allocate across Pool 1 (3.375 MB) into Pool 2 (HEAP2_BASE..HEAP2_END)
+    uint32_t big1 = mem.newPtr(2u * 1024u * 1024u, true);
+    uint32_t big2 = mem.newPtr(2u * 1024u * 1024u, true);
+    ASSERT_NE(big1, 0u);
+    ASSERT_NE(big2, 0u);
+    EXPECT_GE(big1, HEAP_BASE);
+    EXPECT_LT(big1, HEAP_END);
+    EXPECT_GE(big2, HEAP2_BASE);
+    EXPECT_LT(big2, HEAP2_END);
+    EXPECT_EQ(mem.getPtrSize(big1), 2u * 1024u * 1024u);
+    EXPECT_EQ(mem.getPtrSize(big2), 2u * 1024u * 1024u);
+    mem.disposePtr(big1);
+    mem.disposePtr(big2);
+    EXPECT_EQ(mem.usedMem(), 0u);
+
+    // setPtrSize: shrink, grow in-place, and relocate preserving contents
+    uint32_t p = mem.newPtr(128, false);
+    ASSERT_NE(p, 0u);
+    for (uint32_t i = 0; i < 128; ++i) mem.write8(p + i, static_cast<uint8_t>(i ^ 0x5Au));
+    EXPECT_TRUE(mem.setPtrSize(p, 64));
+    EXPECT_EQ(mem.getPtrSize(p), 64u);
+    EXPECT_TRUE(mem.setPtrSize(p, 256));
+    EXPECT_EQ(mem.getPtrSize(p), 256u);
+    for (uint32_t i = 0; i < 64; ++i) EXPECT_EQ(mem.read8(p + i), static_cast<uint8_t>(i ^ 0x5Au));
+    mem.disposePtr(p);
+
+    // Fragment heap with alternating free/relocatable handles, then compactMem & moveHHi
+    uint32_t hA = mem.newHandle(4096, true);
+    uint32_t hB = mem.newHandle(4096, true);
+    uint32_t hC = mem.newHandle(4096, true);
+    ASSERT_NE(hA, 0u);
+    ASSERT_NE(hB, 0u);
+    ASSERT_NE(hC, 0u);
+    EXPECT_EQ(mem.getHandleSize(hB), 4096u);
+
+    // Stamp signature in hB and hC to verify contents survive compaction & moveHHi
+    mem.write32(mem.derefHandle(hB), 0x11223344u);
+    mem.write32(mem.derefHandle(hC), 0x55667788u);
+
+    // Lock hC, leave hB unlocked, free hA -> compactMem slides hB down
+    mem.hLock(hC);
+    uint32_t oldB = mem.derefHandle(hB);
+    uint32_t oldC = mem.derefHandle(hC);
+    mem.disposeHandle(hA);
+    uint32_t maxAfterCompact = mem.compactMem(1024u * 1024u);
+    EXPECT_GE(maxAfterCompact, mem.maxBlock() - 4096u);
+    EXPECT_LE(mem.derefHandle(hB), oldB);
+    EXPECT_EQ(mem.derefHandle(hC), oldC); // locked handle MUST NOT move
+    EXPECT_EQ(mem.read32(mem.derefHandle(hB)), 0x11223344u);
+    EXPECT_EQ(mem.read32(mem.derefHandle(hC)), 0x55667788u);
+
+    // moveHHi moves unlocked handle toward high memory while preserving data
+    mem.hUnlock(hC);
+    mem.moveHHi(hB);
+    EXPECT_EQ(mem.read32(mem.derefHandle(hB)), 0x11223344u);
+
+    // hPurge / hNoPurge / purgeMem / emptyHandle
+    mem.hPurge(hB);
+    EXPECT_NE(mem.hGetState(hB) & 0x40u, 0u);
+    mem.hNoPurge(hB);
+    EXPECT_EQ(mem.hGetState(hB) & 0x40u, 0u);
+
+    mem.hPurge(hB);
+    mem.purgeMem(8192);
+    EXPECT_EQ(mem.derefHandle(hB), 0u);
+    EXPECT_EQ(mem.getHandleSize(hB), 0u);
+
+    mem.emptyHandle(hC);
+    EXPECT_EQ(mem.derefHandle(hC), 0u);
+    EXPECT_EQ(mem.getHandleSize(hC), 0u);
+
+    mem.disposeHandle(hB);
+    mem.disposeHandle(hC);
+    EXPECT_EQ(mem.usedMem(), 0u);
+
+    // Overlapping BlockMove (both forward and backward overlap!)
+    const uint32_t bm = 0x060000u;
+    for (uint32_t i = 0; i < 64; ++i) mem.write8(bm + i, static_cast<uint8_t>(i + 1));
+    mem.blockMove(bm, bm + 16, 48); // overlapping upward shift
+    for (uint32_t i = 0; i < 48; ++i) EXPECT_EQ(mem.read8(bm + 16 + i), static_cast<uint8_t>(i + 1));
+    mem.blockMove(bm + 16, bm + 8, 48); // overlapping downward shift
+    for (uint32_t i = 0; i < 48; ++i) EXPECT_EQ(mem.read8(bm + 8 + i), static_cast<uint8_t>(i + 1));
+}
+
+TEST(MemoryPerfTest, ColorVramDirtyTrackingAndClut) {
+    Memory mem;
+    mem.setDisplayMode(640, 480, 8);
+    EXPECT_TRUE(mem.indexedColorMode());
+    EXPECT_EQ(mem.screenWidth(), 640u);
+    EXPECT_EQ(mem.screenHeight(), 480u);
+    EXPECT_EQ(mem.screenDepth(), 8);
+    EXPECT_EQ(mem.activeScreenBase(), COLOR_VRAM_BASE);
+    EXPECT_EQ(mem.activeScreenRowBytes(), 640);
+    EXPECT_EQ(mem.read32(lm::ScrnBase), COLOR_VRAM_BASE);
+    EXPECT_EQ(mem.read16(lm::ScreenRow), 640u);
+
+    // Authentic Mac II CLUT invariants: index 0 = white, index 255 = black
+    EXPECT_EQ(mem.clutRGBA()[0], detail::packRGBA(255, 255, 255));
+    EXPECT_EQ(mem.clutRGBA()[255], detail::packRGBA(0, 0, 0));
+
+    mem.clearDisplayDirty();
+    EXPECT_FALSE(mem.vramDirty());
+    EXPECT_FALSE(mem.displayDirty());
+
+    // Direct 8/16/32-bit VRAM writes set vramDirty_ and displayDirty_
+    mem.write8(COLOR_VRAM_BASE + 7, 0x33u);
+    EXPECT_TRUE(mem.vramDirty());
+    EXPECT_TRUE(mem.displayDirty());
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 7), 0x33u);
+
+    mem.clearDisplayDirty();
+    mem.write16(COLOR_VRAM_BASE + 16, 0xA1B2u);
+    EXPECT_TRUE(mem.vramDirty());
+    EXPECT_EQ(mem.read16(COLOR_VRAM_BASE + 16), 0xA1B2u);
+
+    mem.clearDisplayDirty();
+    mem.write32(COLOR_VRAM_BASE + 32, 0x11223344u);
+    EXPECT_TRUE(mem.vramDirty());
+    EXPECT_EQ(mem.read32(COLOR_VRAM_BASE + 32), 0x11223344u);
+
+    // CLUT mutation sets dirty flag
+    mem.clearDisplayDirty();
+    mem.setClutEntry(42, 0x10, 0x20, 0x30);
+    EXPECT_TRUE(mem.vramDirty());
+    EXPECT_EQ(mem.clutRGBA()[42], detail::packRGBA(0x10, 0x20, 0x30));
+
+    // Re-writing same CLUT entry is a no-op (doesn't spuriously dirty)
+    mem.clearDisplayDirty();
+    mem.setClutEntry(42, 0x10, 0x20, 0x30);
+    EXPECT_FALSE(mem.vramDirty());
+
+    // Switch back to classic 1-bit mode
+    mem.setDisplayMode(SCREEN_WIDTH, SCREEN_HEIGHT, 1);
+    EXPECT_FALSE(mem.indexedColorMode());
+    EXPECT_EQ(mem.activeScreenBase(), SCREEN_BASE);
+}
+
+// =========================================================================
+// 2. M68k 64K-LUT Fast Ops, O(1) Shifts/Rotates, MOVEM, EvalCond & Yield
+// =========================================================================
+
+TEST(M68kPerfTest, ExhaustiveBranchlessEvalCond256) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    for (uint8_t cc = 0; cc < 16; ++cc) {
+        for (uint16_t nzvc = 0; nzvc < 16; ++nzvc) {
+            cpu.sr = static_cast<uint16_t>(0x2000u | nzvc);
+            bool n = (nzvc & sr::N) != 0;
+            bool z = (nzvc & sr::Z) != 0;
+            bool v = (nzvc & sr::V) != 0;
+            bool c = (nzvc & sr::C) != 0;
+            bool expected = false;
+            switch (cc) {
+                case 0x0: expected = true; break;
+                case 0x1: expected = false; break;
+                case 0x2: expected = !c && !z; break;
+                case 0x3: expected = c || z; break;
+                case 0x4: expected = !c; break;
+                case 0x5: expected = c; break;
+                case 0x6: expected = !z; break;
+                case 0x7: expected = z; break;
+                case 0x8: expected = !v; break;
+                case 0x9: expected = v; break;
+                case 0xA: expected = !n; break;
+                case 0xB: expected = n; break;
+                case 0xC: expected = (n == v); break;
+                case 0xD: expected = (n != v); break;
+                case 0xE: expected = !z && (n == v); break;
+                case 0xF: expected = z || (n != v); break;
+            }
+            EXPECT_EQ(cpu.evalCond(cc), expected) << "cc=" << int(cc) << " nzvc=" << nzvc;
+        }
+    }
+}
+
+TEST(M68kPerfTest, HotMovePostPostIncludingSelfOverlapAndDispOps) {
+    Memory mem;
+    M68kCPU cpu(mem);
+
+    // Populate source buffer at 0x080000
+    for (uint32_t i = 0; i < 16; ++i) mem.write8(0x080000 + i, static_cast<uint8_t>(0xA0 + i));
+
+    uint32_t base = 0x040000, pc = base;
+    // MOVEA.L #$080000, A0; MOVEA.L #$090000, A1
+    emit16(mem, pc, 0x207C); emit32(mem, pc, 0x080000);
+    emit16(mem, pc, 0x227C); emit32(mem, pc, 0x090000);
+    // MOVE.B (A0)+,(A1)+ (0x12D8), MOVE.W (A0)+,(A1)+ (0x32D8), MOVE.L (A0)+,(A1)+ (0x22D8)
+    emit16(mem, pc, 0x12D8);
+    emit16(mem, pc, 0x32D8);
+    emit16(mem, pc, 0x22D8);
+    // Self-register MOVE.B (A2)+,(A2)+ (0x14DA): reads (A2), A2+=1, writes (A2), A2+=1
+    emit16(mem, pc, 0x247C); emit32(mem, pc, 0x091000);
+    emit16(mem, pc, 0x14DA);
+    // MOVE.L 4(A0), D3 (0x2628 0004); MOVE.L D3, 8(A1) (0x2343 0008)
+    emit16(mem, pc, 0x2628); emit16(mem, pc, 0x0004);
+    emit16(mem, pc, 0x2343); emit16(mem, pc, 0x0008);
+    emitStop(mem, pc);
+
+    mem.write8(0x091000, 0x77);
+    mem.write8(0x091001, 0x00);
+
+    cpu.pc = base;
+    cpu.halted = false;
+    cpu.run(100);
+    ASSERT_TRUE(cpu.halted);
+    EXPECT_TRUE(cpu.lastError.empty());
+
+    EXPECT_EQ(cpu.a[0], 0x080007u);
+    EXPECT_EQ(cpu.a[1], 0x090007u);
+    for (uint32_t i = 0; i < 7; ++i) {
+        EXPECT_EQ(mem.read8(0x090000 + i), static_cast<uint8_t>(0xA0 + i));
+    }
+    EXPECT_EQ(cpu.a[2], 0x091002u);
+    EXPECT_EQ(mem.read8(0x091001), 0x77u);
+    EXPECT_EQ(cpu.d[3], 0xABACADAEu);
+    EXPECT_EQ(mem.read32(0x09000Fu), 0xABACADAEu);
+}
+
+TEST(M68kPerfTest, O1ShiftsAndRotatesEdgeCases) {
+    Memory mem;
+    M68kCPU cpu(mem);
+
+    auto runShift = [&](uint16_t op, uint32_t initD0, uint32_t initD1, uint16_t initSR) {
+        cpu.reset();
+        cpu.d[0] = initD0;
+        cpu.d[1] = initD1;
+        cpu.sr = initSR;
+        uint32_t pc = 0x040100;
+        emit16(mem, pc, op);
+        emit16(mem, pc, 0x4E71); // NOP (not executed; STOP would overwrite SR!)
+        cpu.pc = 0x040100;
+        cpu.halted = false;
+        EXPECT_EQ(cpu.run(1), 1);
+        EXPECT_FALSE(cpu.halted);
+        EXPECT_TRUE(cpu.lastError.empty());
+    };
+
+    // Count == 0 (via register D1=0): LSL.L D1, D0 (0xE3A8) clears C/V, preserves X!
+    runShift(0xE3A8, 0x80000001u, 0, static_cast<uint16_t>(0x2000u | sr::X | sr::C | sr::V));
+    EXPECT_EQ(cpu.d[0], 0x80000001u);
+    EXPECT_TRUE(cpu.flagX());
+    EXPECT_FALSE(cpu.flagC());
+    EXPECT_FALSE(cpu.flagV());
+    EXPECT_TRUE(cpu.flagN());
+    EXPECT_FALSE(cpu.flagZ());
+
+    // ROXL.L D1, D0 (0xE3B0) with count==0 sets C = X!
+    runShift(0xE3B0, 0x12345678u, 0, static_cast<uint16_t>(0x2000u | sr::X));
+    EXPECT_EQ(cpu.d[0], 0x12345678u);
+    EXPECT_TRUE(cpu.flagX());
+    EXPECT_TRUE(cpu.flagC());
+
+    // ASL.L #1, D0 (0xE380) on 0x40000000 -> 0x80000000, N=1, V=1, C=0, X=0
+    runShift(0xE380, 0x40000000u, 0, 0x2000u);
+    EXPECT_EQ(cpu.d[0], 0x80000000u);
+    EXPECT_TRUE(cpu.flagN());
+    EXPECT_TRUE(cpu.flagV());
+    EXPECT_FALSE(cpu.flagC());
+    EXPECT_FALSE(cpu.flagX());
+
+    // ASL.B D1, D0 (0xE320) with count=8 on 0x01 -> res=0x00, C=1, X=1, V=1, Z=1
+    runShift(0xE320, 0xAABBCC01u, 8, 0x2000u);
+    EXPECT_EQ(cpu.d[0], 0xAABBCC00u);
+    EXPECT_TRUE(cpu.flagC());
+    EXPECT_TRUE(cpu.flagX());
+    EXPECT_TRUE(cpu.flagV());
+    EXPECT_TRUE(cpu.flagZ());
+
+    // ASL.B D1, D0 with count=9 (>width) on 0x01 -> res=0x00, C=0, X=0, V=1, Z=1
+    runShift(0xE320, 0xAABBCC01u, 9, 0x2000u);
+    EXPECT_EQ(cpu.d[0], 0xAABBCC00u);
+    EXPECT_FALSE(cpu.flagC());
+    EXPECT_FALSE(cpu.flagX());
+    EXPECT_TRUE(cpu.flagV());
+    EXPECT_TRUE(cpu.flagZ());
+
+    // ASR.W D1, D0 (0xE260) with count=20 (>=16) on negative 0x8000 -> 0xFFFF, C=1, X=1, N=1
+    runShift(0xE260, 0x12348000u, 20, 0x2000u);
+    EXPECT_EQ(cpu.d[0], 0x1234FFFFu);
+    EXPECT_TRUE(cpu.flagC());
+    EXPECT_TRUE(cpu.flagX());
+    EXPECT_TRUE(cpu.flagN());
+    EXPECT_FALSE(cpu.flagV());
+
+    // LSR.L D1, D0 (0xE2A8) with count=32 on 0x80000000 -> 0, C=1, X=1, Z=1
+    runShift(0xE2A8, 0x80000000u, 32, 0x2000u);
+    EXPECT_EQ(cpu.d[0], 0u);
+    EXPECT_TRUE(cpu.flagC());
+    EXPECT_TRUE(cpu.flagX());
+    EXPECT_TRUE(cpu.flagZ());
+
+    // LSR.L D1, D0 with count=33 on 0xFFFFFFFF -> 0, C=0, X=0, Z=1
+    runShift(0xE2A8, 0xFFFFFFFFu, 33, 0x2000u);
+    EXPECT_EQ(cpu.d[0], 0u);
+    EXPECT_FALSE(cpu.flagC());
+    EXPECT_FALSE(cpu.flagX());
+    EXPECT_TRUE(cpu.flagZ());
+
+    // ROL.L D1, D0 (0xE3B8) by 4 on 0x12345678 -> 0x23456781, C=1, X unchanged!
+    runShift(0xE3B8, 0x12345678u, 4, 0x2000u);
+    EXPECT_EQ(cpu.d[0], 0x23456781u);
+    EXPECT_TRUE(cpu.flagC());
+    EXPECT_FALSE(cpu.flagX());
+
+    // ROR.W D1, D0 (0xE278) by 16 on 0x00008001 -> 0x00008001, C=1 (MSB), X unchanged!
+    runShift(0xE278, 0x55558001u, 16, static_cast<uint16_t>(0x2000u | sr::X));
+    EXPECT_EQ(cpu.d[0], 0x55558001u);
+    EXPECT_TRUE(cpu.flagC());
+    EXPECT_TRUE(cpu.flagX());
+
+    // ROXL.B D1, D0 (0xE330) by 9 (full 9-bit ring) restores value and X!
+    runShift(0xE330, 0x000000A5u, 9, static_cast<uint16_t>(0x2000u | sr::X));
+    EXPECT_EQ(cpu.d[0], 0x000000A5u);
+    EXPECT_TRUE(cpu.flagX());
+    EXPECT_TRUE(cpu.flagC());
+
+    // ROXR.B D1, D0 (0xE230) by 1 with X=1 on 0x02 -> 0x81, X=0, C=0
+    runShift(0xE230, 0x00000002u, 1, static_cast<uint16_t>(0x2000u | sr::X));
+    EXPECT_EQ(cpu.d[0], 0x00000081u);
+    EXPECT_FALSE(cpu.flagX());
+    EXPECT_FALSE(cpu.flagC());
+    EXPECT_TRUE(cpu.flagN());
+}
+
+TEST(M68kPerfTest, MovemCtz16AndSubroutineFrameFlow) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    cpu.a[7] = STACK_TOP;
+    cpu.d[2] = 0x22222222u;
+    cpu.d[5] = 0x55555555u;
+    cpu.a[2] = 0x000A2222u;
+    cpu.a[4] = 0x000A4444u;
+
+    uint32_t sub = 0x040300u;
+    {
+        uint32_t pc = sub;
+        // LINK A6, #-8
+        emit16(mem, pc, 0x4E56); emit16(mem, pc, 0xFFF8);
+        // MOVEM.L D2/D5/A2/A4, -(SP) -> predec reversed mask: bit15=D0..bit8=D7, bit7=A0..bit0=A7
+        // D2=bit13, D5=bit10, A2=bit5, A4=bit3 => 0x2428
+        emit16(mem, pc, 0x48E7); emit16(mem, pc, 0x2428);
+        // Clobber D2/D5/A2/A4, compute D0 = 8(A6) * 12(A6)
+        emit16(mem, pc, 0x7400); // MOVEQ #0, D2
+        emit16(mem, pc, 0x7A00); // MOVEQ #0, D5
+        emit16(mem, pc, 0x202E); emit16(mem, pc, 0x0008); // MOVE.L 8(A6), D0
+        emit16(mem, pc, 0x242E); emit16(mem, pc, 0x000C); // MOVE.L 12(A6), D2
+        emit16(mem, pc, 0xC1C2); // MULS.W D2, D0
+        // MOVEM.L (SP)+, D2/D5/A2/A4 -> normal mask: D2=bit2, D5=bit5, A2=bit10, A4=bit12 => 0x1424
+        emit16(mem, pc, 0x4CDF); emit16(mem, pc, 0x1424);
+        emit16(mem, pc, 0x4E5E); // UNLK A6
+        emit16(mem, pc, 0x4E75); // RTS
+    }
+
+    uint32_t mainPc = 0x040200u, pc = mainPc;
+    emit16(mem, pc, 0x2F3C); emit32(mem, pc, 0xFFFFFFFB); // MOVE.L #-5, -(SP)
+    emit16(mem, pc, 0x2F3C); emit32(mem, pc, 0x00000009); // MOVE.L #9, -(SP)
+    emit16(mem, pc, 0x4EB9); emit32(mem, pc, sub);        // JSR sub
+    emit16(mem, pc, 0x508F);                              // ADDQ.L #8, SP
+    emitStop(mem, pc);
+
+    cpu.pc = mainPc;
+    cpu.halted = false;
+    cpu.run(200);
+    ASSERT_TRUE(cpu.halted);
+    EXPECT_TRUE(cpu.lastError.empty());
+    EXPECT_EQ(static_cast<int32_t>(cpu.d[0]), -45);
+    EXPECT_EQ(cpu.d[2], 0x22222222u);
+    EXPECT_EQ(cpu.d[5], 0x55555555u);
+    EXPECT_EQ(cpu.a[2], 0x000A2222u);
+    EXPECT_EQ(cpu.a[4], 0x000A4444u);
+    EXPECT_EQ(cpu.a[7], STACK_TOP);
+}
+
+TEST(M68kPerfTest, CooperativeYieldAfterATrapPreservesCounts) {
+    Memory mem;
+    M68kCPU cpu(mem);
+
+    int traps = 0;
+    cpu.setTrapHandler([&](uint16_t op, M68kCPU& c) {
+        EXPECT_EQ(op, 0xA970u);
+        ++traps;
+        c.requestYield();
+    });
+
+    uint32_t base = 0x040400u, pc = base;
+    emit16(mem, pc, 0x4E71); // NOP
+    emit16(mem, pc, 0xA970); // _GetNextEvent
+    emit16(mem, pc, 0x60FA); // BRA.S -6 (back to NOP)
+
+    cpu.pc = base;
+    cpu.halted = false;
+    int ran1 = cpu.run(50000);
+    EXPECT_EQ(traps, 1);
+    EXPECT_EQ(ran1, 2);
+    EXPECT_EQ(cpu.totalInstructions, 2u);
+    EXPECT_FALSE(cpu.halted);
+    EXPECT_TRUE(cpu.yieldRequested);
+
+    // Next slice clears yieldRequested on entry and runs BRA + NOP + TRAP = 3 instructions
+    int ran2 = cpu.run(50000);
+    EXPECT_EQ(traps, 2);
+    EXPECT_EQ(ran2, 3);
+    EXPECT_EQ(cpu.totalInstructions, 5u);
+}
+
+TEST(M68kPerfTest, Group4UnaryAnd68020SlowFallbackAndTrace) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    cpu.d[0] = 0x00000005u;
+
+    uint32_t base = 0x040500u, pc = base;
+    emit16(mem, pc, 0x4480); // NEG.L D0 -> -5 (0xFFFFFFFB)
+    emit16(mem, pc, 0x4680); // NOT.L D0 -> 4
+    emit16(mem, pc, 0x4840); // SWAP D0  -> 0x00040000
+    emit16(mem, pc, 0x4A80); // TST.L D0 -> Z=0, N=0
+    emit16(mem, pc, 0x4240); // CLR.W D0 -> 0x00040000, Z=1
+    // 68020 EXTB.L D1 (0x49C1) via execSlow
+    cpu.d[1] = 0x123456FEu;
+    emit16(mem, pc, 0x49C1);
+    emitStop(mem, pc);
+
+    cpu.pc = base;
+    cpu.halted = false;
+    cpu.run(50);
+    ASSERT_TRUE(cpu.halted);
+    EXPECT_TRUE(cpu.lastError.empty());
+    EXPECT_EQ(cpu.d[0], 0x00040000u);
+    EXPECT_EQ(cpu.d[1], 0xFFFFFFFEu);
+    EXPECT_FALSE(cpu.formatRecentTrace(8).empty());
+
+    // Zero-opcode runaway guard still halts cleanly
+    mem.zeroBytes(0x041000u, 256);
+    cpu.pc = 0x041000u;
+    cpu.halted = false;
+    cpu.lastError.clear();
+    cpu.run(1000);
+    EXPECT_TRUE(cpu.halted);
+    EXPECT_FALSE(cpu.lastError.empty());
+}
+
+} // namespace
+} // namespace mac

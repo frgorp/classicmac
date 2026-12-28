@@ -125,6 +125,11 @@ public:
     std::string statusText() const;
     MacPoint cursorPos() const { return mousePos_; }
     CursorType activeCursor() const;
+    const MacCursor* activeCustomCursor() const { return tb_.isAppRunning() ? tb_.activeCustomCursor() : nullptr; }
+    bool isCursorHidden() const { return tb_.isAppRunning() && tb_.isCursorHidden(); }
+    void setTurboSpeed(bool enabled) { tb_.setTurboSpeed(enabled); }
+    bool turboSpeed() const { return tb_.turboSpeed(); }
+    void setForce640x480(bool enabled) { tb_.setForce640x480(enabled); }
 
     // Host notification callbacks
     std::function<void()> onBeep;
@@ -322,7 +327,7 @@ private:
     void paintFloodFill(int x, int y);
     void shufflePuzzle();
     void launchHDItem(const HDItem& item);
-    void launchVolumeFile(const MacFileRecord& f);
+    void launchVolumeFile(const MacFileRecord& f, const MountedVolume* vol = nullptr);
     bool handleContextMenuClick(int x, int y);
     void updateContextMenuHover(int x, int y);
     void executeContextMenuAction(const ContextMenuItem& item);

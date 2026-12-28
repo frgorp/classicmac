@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <unordered_map>
 #include "macweb_sync.h"
 
 #if defined(MACWEB_REAL_MACOS)
@@ -28,6 +29,12 @@ struct HttpProxyConfig {
     sync::mutex mu;
     std::string proxyUrl = MACWEB_DEFAULT_PROXY_URL;
     bool envChecked = false;
+    std::string userAgent =
+#if defined(MACWEB_REAL_MACOS)
+        "MacWeb/7.5.5 (Macintosh; PPC; Mac OS 7.5.5) litehtml+QuickJS";
+#else
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+#endif
 
     void ensureEnv() {
         if (envChecked) return;
@@ -44,6 +51,19 @@ static HttpProxyConfig& proxyCfg() {
     static HttpProxyConfig cfg;
     return cfg;
 }
+
+struct HttpCacheState {
+    sync::mutex mu;
+    std::unordered_map<std::string, HttpResponse> entries;
+    size_t totalBytes = 0;
+    static constexpr size_t kMaxCacheBytes = 48 * 1024 * 1024;
+    static constexpr size_t kMaxCacheEntries = 512;
+};
+
+static HttpCacheState& httpCache() {
+    static HttpCacheState cache;
+    return cache;
+}
 } // namespace
 
 void HttpClient::setProxyUrl(const std::string& proxyUrl) {
@@ -58,6 +78,45 @@ std::string HttpClient::proxyUrl() {
     sync::lock_guard<sync::mutex> lk(cfg.mu);
     cfg.ensureEnv();
     return cfg.proxyUrl;
+}
+
+const std::string& HttpClient::userAgent() {
+    return proxyCfg().userAgent;
+}
+
+void HttpClient::setUserAgent(const std::string& ua) {
+    auto& cfg = proxyCfg();
+    sync::lock_guard<sync::mutex> lk(cfg.mu);
+    if (!ua.empty()) cfg.userAgent = ua;
+}
+
+void HttpClient::clearCache() {
+    auto& c = httpCache();
+    sync::lock_guard<sync::mutex> lk(c.mu);
+    c.entries.clear();
+    c.totalBytes = 0;
+}
+
+HttpResponse HttpClient::getCached(const std::string& url, const std::string& referer, int timeoutSec) {
+    {
+        auto& c = httpCache();
+        sync::lock_guard<sync::mutex> lk(c.mu);
+        auto it = c.entries.find(url);
+        if (it != c.entries.end()) return it->second;
+    }
+    HttpResponse resp = referer.empty() ? get(url, timeoutSec) : getWithReferer(url, referer, timeoutSec);
+    if (resp.ok && resp.body.size() <= 4 * 1024 * 1024) {
+        auto& c = httpCache();
+        sync::lock_guard<sync::mutex> lk(c.mu);
+        if (c.entries.size() >= HttpCacheState::kMaxCacheEntries ||
+            c.totalBytes + resp.body.size() > HttpCacheState::kMaxCacheBytes) {
+            c.entries.clear();
+            c.totalBytes = 0;
+        }
+        c.totalBytes += resp.body.size();
+        c.entries[url] = resp;
+    }
+    return resp;
 }
 
 static std::string toLowerCopy(std::string s) {
@@ -152,7 +211,6 @@ static bool pathMatches(const std::string& reqPath, const std::string& cookiePat
 }
 
 static bool parseHttpExpiresPast(const std::string& dateStr, std::time_t& outTime) {
-    // Parse standard RFC 1123 / RFC 850 HTTP dates (e.g. "Thu, 01 Jan 1970 00:00:00 GMT")
     static const char* kMonths[12] = {"jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"};
     std::string low = toLowerCopy(dateStr);
     int day = -1, month = -1, year = -1, hh = 0, mm = 0, ss = 0;
@@ -162,13 +220,11 @@ static bool parseHttpExpiresPast(const std::string& dateStr, std::time_t& outTim
     }
     if (month < 0) return false;
 
-    // Extract numeric tokens (day, year, hh:mm:ss)
     for (size_t i = 0; i < low.size(); ) {
         if (std::isdigit(static_cast<unsigned char>(low[i]))) {
             size_t j = i;
             while (j < low.size() && std::isdigit(static_cast<unsigned char>(low[j]))) ++j;
             if (j < low.size() && low[j] == ':') {
-                // HH:MM:SS
                 hh = std::atoi(low.substr(i, j - i).c_str());
                 size_t k = j + 1;
                 while (k < low.size() && std::isdigit(static_cast<unsigned char>(low[k]))) ++k;
@@ -198,7 +254,6 @@ static bool parseHttpExpiresPast(const std::string& dateStr, std::time_t& outTim
         return false;
     }
 
-    // Civil-from-days UTC epoch conversion (portable across Windows & Linux without timegm!)
     int y = year - (month < 2 ? 1 : 0);
     int era = (y >= 0 ? y : y - 399) / 400;
     unsigned yoe = static_cast<unsigned>(y - era * 400);
@@ -210,13 +265,43 @@ static bool parseHttpExpiresPast(const std::string& dateStr, std::time_t& outTim
     return true;
 }
 
+static std::string normalizeDotSegments(const std::string& pathWithQuery) {
+    size_t qPos = pathWithQuery.find_first_of("?#");
+    std::string path = (qPos == std::string::npos) ? pathWithQuery : pathWithQuery.substr(0, qPos);
+    std::string suffix = (qPos == std::string::npos) ? std::string() : pathWithQuery.substr(qPos);
+
+    if (path.find("/.") == std::string::npos) return pathWithQuery;
+    bool trailingSlash = (!path.empty() && path.back() == '/');
+    std::vector<std::string> segs;
+    size_t i = 0;
+    while (i < path.size()) {
+        while (i < path.size() && path[i] == '/') ++i;
+        if (i >= path.size()) break;
+        size_t j = path.find('/', i);
+        std::string seg = (j == std::string::npos) ? path.substr(i) : path.substr(i, j - i);
+        if (seg == "..") {
+            if (!segs.empty()) segs.pop_back();
+        } else if (seg != ".") {
+            segs.push_back(std::move(seg));
+        }
+        if (j == std::string::npos) break;
+        i = j + 1;
+    }
+    std::string out = "/";
+    for (size_t k = 0; k < segs.size(); ++k) {
+        if (k > 0) out.push_back('/');
+        out += segs[k];
+    }
+    if (trailingSlash && out.size() > 1) out.push_back('/');
+    return out + suffix;
+}
+
 } // namespace
 
 void HttpClient::storeSetCookie(const std::string& requestUrl, const std::string& setCookieHeader) {
     std::string scheme, reqHost, reqPath;
     if (!parseUrlComponents(requestUrl, scheme, reqHost, reqPath)) return;
 
-    // Split Set-Cookie header on ';'
     std::vector<std::string> parts;
     size_t start = 0;
     while (start <= setCookieHeader.size()) {
@@ -297,7 +382,6 @@ std::string HttpClient::cookieHeaderForUrl(const std::string& requestUrl) {
     auto& jar = cookieJar();
     sync::lock_guard<sync::mutex> lk(jar.mu);
 
-    // Purge expired cookies
     jar.cookies.erase(std::remove_if(jar.cookies.begin(), jar.cookies.end(),
         [now](const StoredCookie& c) { return c.hasExpiry && c.expiresAt <= now; }),
         jar.cookies.end());
@@ -329,9 +413,10 @@ static std::string encodeUrlSpaces(const std::string& url) {
     return out;
 }
 
-std::string HttpClient::resolveUrl(const std::string& baseUrl, const std::string& href) {
+std::string HttpClient::resolveUrl(const std::string& baseUrl, const std::string& rawHref) {
+    std::string href = trimWS(rawHref);
     if (href.empty()) return baseUrl;
-    if (href.rfind("data:", 0) == 0 || href.rfind("about:", 0) == 0) {
+    if (href.rfind("data:", 0) == 0 || href.rfind("about:", 0) == 0 || href.rfind("javascript:", 0) == 0) {
         return href;
     }
     if (href.rfind("http://", 0) == 0 || href.rfind("https://", 0) == 0) {
@@ -344,7 +429,6 @@ std::string HttpClient::resolveUrl(const std::string& baseUrl, const std::string
     }
     if (href[0] == '#') return baseUrl;
 
-    // Extract scheme + host from baseUrl
     size_t schemeEnd = baseUrl.find("://");
     if (schemeEnd == std::string::npos) return encodeUrlSpaces(href);
     size_t hostStart = schemeEnd + 3;
@@ -352,20 +436,19 @@ std::string HttpClient::resolveUrl(const std::string& baseUrl, const std::string
     std::string origin = (pathStart == std::string::npos) ? baseUrl : baseUrl.substr(0, pathStart);
 
     if (href[0] == '/') {
-        return encodeUrlSpaces(origin + href);
+        return encodeUrlSpaces(origin + normalizeDotSegments(href));
     }
     if (href[0] == '?') {
         size_t q = baseUrl.find('?');
         return encodeUrlSpaces((q == std::string::npos ? baseUrl : baseUrl.substr(0, q)) + href);
     }
 
-    // Relative to directory of baseUrl
     std::string path = (pathStart == std::string::npos) ? "/" : baseUrl.substr(pathStart);
-    size_t q = path.find('?');
+    size_t q = path.find_first_of("?#");
     if (q != std::string::npos) path.resize(q);
     size_t slash = path.find_last_of('/');
     std::string dir = (slash == std::string::npos) ? "/" : path.substr(0, slash + 1);
-    return encodeUrlSpaces(origin + dir + href);
+    return encodeUrlSpaces(origin + normalizeDotSegments(dir + href));
 }
 
 std::string HttpClient::parseContentDispositionFilename(const std::string& headerValue) {
@@ -418,16 +501,9 @@ bool HttpClient::isMacDownload(const std::string& url, const std::string& conten
 
 #if defined(MACWEB_REAL_MACOS)
 
-// =========================================================================
-// PowerPC / 68k Classic Mac OS Open Transport Transport (Mode 1 & Mode 3)
-// =========================================================================
-// - Mode 1 (Proxy): Connects over plain TCP via Open Transport to the
-//   companion proxy (host:port) and issues standard HTTP/1.0 proxy requests.
-// - Mode 3 (Standalone TLS): Connects directly to the origin server over
-//   Open Transport TCP and wraps the endpoint in mbedTLS (TLS 1.2/1.3) for
-//   https:// URLs (when built with -DMACWEB_HAS_MBEDTLS=ON).
 static HttpResponse macosHttpRequest(bool isPost, const std::string& url,
-                                     const std::string& postBody, int timeoutSec) {
+                                     const std::string& postBody,
+                                     const std::string& referer, int timeoutSec) {
     (void)timeoutSec;
     HttpResponse res;
     res.finalUrl = url;
@@ -520,20 +596,21 @@ static HttpResponse macosHttpRequest(bool isPost, const std::string& url,
                                : url.substr(origHostS, origPathS - origHostS);
     std::string cookieHdr = HttpClient::cookieHeaderForUrl(url);
     std::string cookieLine = cookieHdr.empty() ? std::string() : ("Cookie: " + cookieHdr + "\r\n");
+    std::string refLine = referer.empty() ? std::string() : ("Referer: " + referer + "\r\n");
     std::string req;
     if (isPost) {
         req = "POST " + reqTarget + " HTTP/1.0\r\n"
               "Host: " + origHost + "\r\n"
-              "User-Agent: MacWeb/7.5.5 (Macintosh; PPC; Mac OS 7.5.5) litehtml+QuickJS\r\n"
-              + cookieLine +
+              "User-Agent: " + HttpClient::userAgent() + "\r\n"
+              + refLine + cookieLine +
               "Content-Type: application/x-www-form-urlencoded\r\n"
               "Content-Length: " + std::to_string(postBody.size()) + "\r\n"
               "Connection: close\r\n\r\n" + postBody;
     } else {
         req = "GET " + reqTarget + " HTTP/1.0\r\n"
               "Host: " + origHost + "\r\n"
-              "User-Agent: MacWeb/7.5.5 (Macintosh; PPC; Mac OS 7.5.5) litehtml+QuickJS\r\n"
-              + cookieLine +
+              "User-Agent: " + HttpClient::userAgent() + "\r\n"
+              + refLine + cookieLine +
               "Connection: close\r\n\r\n";
     }
 
@@ -607,7 +684,6 @@ static HttpResponse macosHttpRequest(bool isPost, const std::string& url,
         if (sp1 != std::string::npos) {
             try { res.statusCode = std::stoi(hdrs.substr(sp1 + 1)); } catch (...) {}
         }
-        // Parse Set-Cookie headers into Cookie Jar
         size_t pos = 0;
         while (pos < hdrs.size()) {
             size_t eol = hdrs.find("\r\n", pos);
@@ -627,11 +703,15 @@ static HttpResponse macosHttpRequest(bool isPost, const std::string& url,
 }
 
 HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
-    return macosHttpRequest(false, url, {}, timeoutSec);
+    return macosHttpRequest(false, url, {}, {}, timeoutSec);
+}
+
+HttpResponse HttpClient::getWithReferer(const std::string& url, const std::string& referer, int timeoutSec) {
+    return macosHttpRequest(false, url, {}, referer, timeoutSec);
 }
 
 HttpResponse HttpClient::post(const std::string& url, const std::string& formBody, int timeoutSec) {
-    return macosHttpRequest(true, url, formBody, timeoutSec);
+    return macosHttpRequest(true, url, formBody, {}, timeoutSec);
 }
 
 #elif defined(_WIN32)
@@ -653,11 +733,13 @@ static std::string wideToUtf8(const std::wstring& w) {
 }
 
 static HttpResponse winHttpRequest(bool isPost, const std::string& url,
-                                   const std::string& postBody, int timeoutSec) {
+                                   const std::string& postBody,
+                                   const std::string& referer, int timeoutSec) {
     HttpResponse res;
     std::string currentUrl = url;
     res.finalUrl = currentUrl;
     bool sendAsPost = isPost;
+    std::wstring wUa = utf8ToWide(HttpClient::userAgent());
 
 #if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
     std::string pUrl = HttpClient::proxyUrl();
@@ -675,13 +757,9 @@ static HttpResponse winHttpRequest(bool isPost, const std::string& url,
             proxyName = wProxy.c_str();
         }
     }
-    HINTERNET hSession = WinHttpOpen(
-        L"ClassicMac/7.5.5 (Macintosh; 68K; Mac OS 7.5.5) litehtml+QuickJS",
-        accessType, proxyName, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET hSession = WinHttpOpen(wUa.c_str(), accessType, proxyName, WINHTTP_NO_PROXY_BYPASS, 0);
 #else
-    HINTERNET hSession = WinHttpOpen(
-        L"ClassicMac/7.5.5 (Macintosh; 68K; Mac OS 7.5.5) litehtml+QuickJS",
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET hSession = WinHttpOpen(wUa.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 #endif
     if (!hSession) {
         res.error = "WinHttpOpen failed.";
@@ -691,8 +769,6 @@ static HttpResponse winHttpRequest(bool isPost, const std::string& url,
     DWORD ms = static_cast<DWORD>(timeoutSec * 1000);
     WinHttpSetTimeouts(hSession, ms, ms, ms, ms);
 
-    // Follow up to 8 redirects manually as well as via WinHTTP so HTTPS -> HTTP redirects
-    // (such as macintoshrepository.org's classic Mac redirect) ALWAYS succeed cleanly on Windows!
     for (int hop = 0; hop < 8; ++hop) {
         res.finalUrl = currentUrl;
         res.body.clear();
@@ -735,16 +811,15 @@ static HttpResponse winHttpRequest(bool isPost, const std::string& url,
             return res;
         }
 
-        // Disable WinHTTP's built-in redirect blocker & per-session cookies so our Cookie Jar handles all hops cleanly!
         DWORD redirPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirPolicy, sizeof(redirPolicy));
         DWORD disableCookies = WINHTTP_DISABLE_COOKIES;
         WinHttpSetOption(hRequest, WINHTTP_OPTION_DISABLE_FEATURE, &disableCookies, sizeof(disableCookies));
-
         DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
         WinHttpSetOption(hRequest, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
 
-        std::string hdrStr;
+        std::string hdrStr = "Accept-Language: en-US,en;q=0.9\r\n";
+        if (!referer.empty()) hdrStr += "Referer: " + referer + "\r\n";
         if (sendAsPost) hdrStr += "Content-Type: application/x-www-form-urlencoded\r\n";
         std::string cookieHdr = HttpClient::cookieHeaderForUrl(currentUrl);
         if (!cookieHdr.empty()) hdrStr += "Cookie: " + cookieHdr + "\r\n";
@@ -765,7 +840,6 @@ static HttpResponse winHttpRequest(bool isPost, const std::string& url,
             return res;
         }
 
-        // Capture ALL Set-Cookie response headers (including on 302 login/download redirects!)
         for (DWORD ckIdx = 0; ; ) {
             wchar_t ckBuf[4096] = {};
             DWORD ckSize = sizeof(ckBuf);
@@ -781,7 +855,6 @@ static HttpResponse winHttpRequest(bool isPost, const std::string& url,
                             WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
         res.statusCode = static_cast<int>(statusCode);
 
-        // Handle 301 / 302 / 303 / 307 / 308 redirects explicitly (including HTTPS -> HTTP!)
         if (statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308) {
             wchar_t locBuf[2048] = {};
             DWORD locSize = sizeof(locBuf);
@@ -793,7 +866,7 @@ static HttpResponse winHttpRequest(bool isPost, const std::string& url,
                 if (!loc.empty()) {
                     currentUrl = HttpClient::resolveUrl(currentUrl, loc);
                     if (statusCode == 301 || statusCode == 302 || statusCode == 303) {
-                        sendAsPost = false; // Standard Post/Redirect/Get switch
+                        sendAsPost = false;
                     }
                     continue;
                 }
@@ -841,46 +914,55 @@ static HttpResponse winHttpRequest(bool isPost, const std::string& url,
 }
 
 HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
-    return winHttpRequest(false, url, {}, timeoutSec);
+    return winHttpRequest(false, url, {}, {}, timeoutSec);
+}
+
+HttpResponse HttpClient::getWithReferer(const std::string& url, const std::string& referer, int timeoutSec) {
+    return winHttpRequest(false, url, {}, referer, timeoutSec);
 }
 
 HttpResponse HttpClient::post(const std::string& url, const std::string& formBody, int timeoutSec) {
-    return winHttpRequest(true, url, formBody, timeoutSec);
+    return winHttpRequest(true, url, formBody, {}, timeoutSec);
 }
 
-#else // Linux: self-contained dlopen("libcurl.so.4") — zero dev-header dependency!
+#else // Linux (x64, m68k, ppc): self-contained dlopen("libcurl.so.4") — zero dev-header dependency!
 
 namespace {
 
 using CURL = void;
 using CURLcode = int;
-using PFN_curl_easy_init     = CURL* (*)();
-using PFN_curl_easy_setopt   = CURLcode (*)(CURL*, int, ...);
-using PFN_curl_easy_perform  = CURLcode (*)(CURL*);
-using PFN_curl_easy_getinfo  = CURLcode (*)(CURL*, int, ...);
-using PFN_curl_easy_cleanup  = void (*)(CURL*);
-using PFN_curl_easy_strerror = const char* (*)(CURLcode);
+struct curl_slist;
+using PFN_curl_easy_init       = CURL* (*)();
+using PFN_curl_easy_setopt     = CURLcode (*)(CURL*, int, ...);
+using PFN_curl_easy_perform    = CURLcode (*)(CURL*);
+using PFN_curl_easy_getinfo    = CURLcode (*)(CURL*, int, ...);
+using PFN_curl_easy_cleanup    = void (*)(CURL*);
+using PFN_curl_easy_strerror   = const char* (*)(CURLcode);
+using PFN_curl_slist_append    = curl_slist* (*)(curl_slist*, const char*);
+using PFN_curl_slist_free_all  = void (*)(curl_slist*);
+using PFN_curl_global_init     = CURLcode (*)(long);
 
-// Standard stable libcurl option / info IDs
-static constexpr int CM_CURLOPT_URL            = 10002;
-static constexpr int CM_CURLOPT_PROXY          = 10004;
-static constexpr int CM_CURLOPT_WRITEDATA      = 10001;
-static constexpr int CM_CURLOPT_POSTFIELDS     = 10015;
-static constexpr int CM_CURLOPT_USERAGENT      = 10018;
-static constexpr int CM_CURLOPT_COOKIE         = 10022;
-static constexpr int CM_CURLOPT_HEADERDATA     = 10029;
-static constexpr int CM_CURLOPT_ACCEPT_ENCODING= 10102;
-static constexpr int CM_CURLOPT_WRITEFUNCTION  = 20011;
-static constexpr int CM_CURLOPT_HEADERFUNCTION = 20079;
-static constexpr int CM_CURLOPT_POSTFIELDSIZE  = 60;
-static constexpr int CM_CURLOPT_FOLLOWLOCATION = 52;
-static constexpr int CM_CURLOPT_MAXREDIRS      = 68;
-static constexpr int CM_CURLOPT_TIMEOUT        = 13;
-static constexpr int CM_CURLINFO_RESPONSE_CODE = 0x200002;
-static constexpr int CM_CURLINFO_EFFECTIVE_URL = 0x100001;
-static constexpr int CM_CURLINFO_CONTENT_TYPE  = 0x100012;
+static constexpr int CM_CURLOPT_URL             = 10002;
+static constexpr int CM_CURLOPT_PROXY           = 10004;
+static constexpr int CM_CURLOPT_WRITEDATA       = 10001;
+static constexpr int CM_CURLOPT_POSTFIELDS      = 10015;
+static constexpr int CM_CURLOPT_REFERER         = 10016;
+static constexpr int CM_CURLOPT_USERAGENT       = 10018;
+static constexpr int CM_CURLOPT_COOKIE          = 10022;
+static constexpr int CM_CURLOPT_HTTPHEADER      = 10023;
+static constexpr int CM_CURLOPT_HEADERDATA      = 10029;
+static constexpr int CM_CURLOPT_ACCEPT_ENCODING = 10102;
+static constexpr int CM_CURLOPT_WRITEFUNCTION   = 20011;
+static constexpr int CM_CURLOPT_HEADERFUNCTION  = 20079;
+static constexpr int CM_CURLOPT_POSTFIELDSIZE   = 60;
+static constexpr int CM_CURLOPT_FOLLOWLOCATION  = 52;
+static constexpr int CM_CURLOPT_TIMEOUT         = 13;
+static constexpr int CM_CURLOPT_NOSIGNAL        = 99;
+static constexpr int CM_CURLINFO_RESPONSE_CODE  = 0x200002;
+static constexpr int CM_CURLINFO_CONTENT_TYPE   = 0x100012;
 
 struct DynCurl {
+    sync::mutex mu;
     void* handle = nullptr;
     PFN_curl_easy_init init = nullptr;
     PFN_curl_easy_setopt setopt = nullptr;
@@ -888,9 +970,12 @@ struct DynCurl {
     PFN_curl_easy_getinfo getinfo = nullptr;
     PFN_curl_easy_cleanup cleanup = nullptr;
     PFN_curl_easy_strerror strerror = nullptr;
+    PFN_curl_slist_append slistAppend = nullptr;
+    PFN_curl_slist_free_all slistFree = nullptr;
     bool tried = false;
 
     bool load() {
+        sync::lock_guard<sync::mutex> lk(mu);
         if (tried) return init != nullptr;
         tried = true;
         const char* libs[] = {"libcurl.so.4", "libcurl-gnutls.so.4", "libcurl.so"};
@@ -899,12 +984,16 @@ struct DynCurl {
             if (handle) break;
         }
         if (!handle) return false;
-        init     = reinterpret_cast<PFN_curl_easy_init>(dlsym(handle, "curl_easy_init"));
-        setopt   = reinterpret_cast<PFN_curl_easy_setopt>(dlsym(handle, "curl_easy_setopt"));
-        perform  = reinterpret_cast<PFN_curl_easy_perform>(dlsym(handle, "curl_easy_perform"));
-        getinfo  = reinterpret_cast<PFN_curl_easy_getinfo>(dlsym(handle, "curl_easy_getinfo"));
-        cleanup  = reinterpret_cast<PFN_curl_easy_cleanup>(dlsym(handle, "curl_easy_cleanup"));
-        strerror = reinterpret_cast<PFN_curl_easy_strerror>(dlsym(handle, "curl_easy_strerror"));
+        auto ginit = reinterpret_cast<PFN_curl_global_init>(dlsym(handle, "curl_global_init"));
+        if (ginit) ginit(3L); // CURL_GLOBAL_DEFAULT
+        init        = reinterpret_cast<PFN_curl_easy_init>(dlsym(handle, "curl_easy_init"));
+        setopt      = reinterpret_cast<PFN_curl_easy_setopt>(dlsym(handle, "curl_easy_setopt"));
+        perform     = reinterpret_cast<PFN_curl_easy_perform>(dlsym(handle, "curl_easy_perform"));
+        getinfo     = reinterpret_cast<PFN_curl_easy_getinfo>(dlsym(handle, "curl_easy_getinfo"));
+        cleanup     = reinterpret_cast<PFN_curl_easy_cleanup>(dlsym(handle, "curl_easy_cleanup"));
+        strerror    = reinterpret_cast<PFN_curl_easy_strerror>(dlsym(handle, "curl_easy_strerror"));
+        slistAppend = reinterpret_cast<PFN_curl_slist_append>(dlsym(handle, "curl_slist_append"));
+        slistFree   = reinterpret_cast<PFN_curl_slist_free_all>(dlsym(handle, "curl_slist_free_all"));
         if (!init || !setopt || !perform || !getinfo || !cleanup) {
             init = nullptr;
             return false;
@@ -951,7 +1040,8 @@ static size_t curlHeaderCB(char* ptr, size_t size, size_t nmemb, void* userdata)
 } // namespace
 
 static HttpResponse curlHttpRequest(bool isPost, const std::string& url,
-                                    const std::string& postBody, int timeoutSec) {
+                                    const std::string& postBody,
+                                    const std::string& referer, int timeoutSec) {
     HttpResponse res;
     std::string currentUrl = url;
     res.finalUrl = currentUrl;
@@ -962,8 +1052,8 @@ static HttpResponse curlHttpRequest(bool isPost, const std::string& url,
         return res;
     }
 
-    // Handle up to 8 redirect hops explicitly so Set-Cookie headers on 3xx redirects
-    // are always stored in our Cookie Jar and sent on the redirected request!
+    std::string ua = HttpClient::userAgent();
+
     for (int hop = 0; hop < 8; ++hop) {
         res.finalUrl = currentUrl;
         res.body.clear();
@@ -981,6 +1071,13 @@ static HttpResponse curlHttpRequest(bool isPost, const std::string& url,
         CurlHeaderState hdrState;
         hdrState.requestUrl = currentUrl;
 
+        curl_slist* headers = nullptr;
+        if (gCurl.slistAppend) {
+            headers = gCurl.slistAppend(headers, "Accept-Language: en-US,en;q=0.9");
+            headers = gCurl.slistAppend(headers, "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/png,image/svg+xml,*/*;q=0.8");
+            if (headers) gCurl.setopt(c, CM_CURLOPT_HTTPHEADER, headers);
+        }
+
         gCurl.setopt(c, CM_CURLOPT_URL, currentUrl.c_str());
 #if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
         std::string pUrl = HttpClient::proxyUrl();
@@ -988,10 +1085,14 @@ static HttpResponse curlHttpRequest(bool isPost, const std::string& url,
             gCurl.setopt(c, CM_CURLOPT_PROXY, pUrl.c_str());
         }
 #endif
-        gCurl.setopt(c, CM_CURLOPT_USERAGENT, "ClassicMac/7.5.5 (Macintosh; 68K; Mac OS 7.5.5) litehtml+QuickJS");
-        gCurl.setopt(c, CM_CURLOPT_ACCEPT_ENCODING, ""); // Enable gzip/deflate automatically
+        gCurl.setopt(c, CM_CURLOPT_USERAGENT, ua.c_str());
+        if (!referer.empty()) {
+            gCurl.setopt(c, CM_CURLOPT_REFERER, referer.c_str());
+        }
+        gCurl.setopt(c, CM_CURLOPT_ACCEPT_ENCODING, ""); // Enable gzip/deflate/br/zstd automatically
         gCurl.setopt(c, CM_CURLOPT_FOLLOWLOCATION, 0L);
         gCurl.setopt(c, CM_CURLOPT_TIMEOUT, static_cast<long>(timeoutSec));
+        gCurl.setopt(c, CM_CURLOPT_NOSIGNAL, 1L); // Thread-safe timeouts across parallel workers!
         gCurl.setopt(c, CM_CURLOPT_WRITEFUNCTION, reinterpret_cast<void*>(&curlWriteCB));
         gCurl.setopt(c, CM_CURLOPT_WRITEDATA, &res.body);
         gCurl.setopt(c, CM_CURLOPT_HEADERFUNCTION, reinterpret_cast<void*>(&curlHeaderCB));
@@ -1009,6 +1110,7 @@ static HttpResponse curlHttpRequest(bool isPost, const std::string& url,
         CURLcode rc = gCurl.perform(c);
         if (rc != 0) {
             res.error = gCurl.strerror ? gCurl.strerror(rc) : ("curl error " + std::to_string(rc));
+            if (headers && gCurl.slistFree) gCurl.slistFree(headers);
             gCurl.cleanup(c);
             return res;
         }
@@ -1022,6 +1124,7 @@ static HttpResponse curlHttpRequest(bool isPost, const std::string& url,
             res.contentType = ct;
         }
         res.suggestedFilename = hdrState.suggestedFilename;
+        if (headers && gCurl.slistFree) gCurl.slistFree(headers);
         gCurl.cleanup(c);
 
         if ((res.statusCode == 301 || res.statusCode == 302 || res.statusCode == 303 ||
@@ -1041,11 +1144,15 @@ static HttpResponse curlHttpRequest(bool isPost, const std::string& url,
 }
 
 HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
-    return curlHttpRequest(false, url, {}, timeoutSec);
+    return curlHttpRequest(false, url, {}, {}, timeoutSec);
+}
+
+HttpResponse HttpClient::getWithReferer(const std::string& url, const std::string& referer, int timeoutSec) {
+    return curlHttpRequest(false, url, {}, referer, timeoutSec);
 }
 
 HttpResponse HttpClient::post(const std::string& url, const std::string& formBody, int timeoutSec) {
-    return curlHttpRequest(true, url, formBody, timeoutSec);
+    return curlHttpRequest(true, url, formBody, {}, timeoutSec);
 }
 
 #endif

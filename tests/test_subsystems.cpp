@@ -1,0 +1,1133 @@
+#include "sane_fp.h"
+#include "resource_mgr.h"
+#include "mac_vfs.h"
+#include "mac_audio.h"
+#include "disk_loader.h"
+#include "archive_extractor.h"
+#include "memory.h"
+#include "m68k.h"
+
+#include <gtest/gtest.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace mac {
+namespace {
+
+// =========================================================================
+// Apple SANE (_Pack4 FP68K & _Pack5 Elems68K) Tests
+// =========================================================================
+
+class SaneFPFixture : public ::testing::Test {
+protected:
+    Memory mem;
+    M68kCPU cpu{mem};
+    SaneFP sane;
+
+    static constexpr uint32_t kSP0   = 0x050000;
+    static constexpr uint32_t kAddrA = 0x030000;
+    static constexpr uint32_t kAddrB = 0x030020;
+    static constexpr uint32_t kAddrC = 0x030040;
+    static constexpr uint32_t kAddrD = 0x030060;
+
+    void SetUp() override {
+        cpu.a[7] = kSP0;
+        sane.reset();
+    }
+
+    void putExt(uint32_t addr, long double v) {
+        SaneFP::writeExt80(mem, addr, SaneFP::longDoubleToExt80(v));
+    }
+
+    long double getExt(uint32_t addr) const {
+        return SaneFP::ext80ToLongDouble(SaneFP::readExt80(mem, addr));
+    }
+
+    void callFP1(uint16_t opw, uint32_t dst) {
+        uint32_t before = cpu.a[7];
+        cpu.push32(dst);
+        cpu.push16(opw);
+        ASSERT_TRUE(sane.handleFP68K(cpu, mem));
+        EXPECT_EQ(cpu.a[7], before);
+    }
+
+    void callFP2(uint16_t opw, uint32_t src, uint32_t dst) {
+        uint32_t before = cpu.a[7];
+        cpu.push32(src);
+        cpu.push32(dst);
+        cpu.push16(opw);
+        ASSERT_TRUE(sane.handleFP68K(cpu, mem));
+        EXPECT_EQ(cpu.a[7], before);
+    }
+
+    void callFP3(uint16_t opw, uint32_t p1, uint32_t p2, uint32_t p3) {
+        uint32_t before = cpu.a[7];
+        cpu.push32(p1);
+        cpu.push32(p2);
+        cpu.push32(p3);
+        cpu.push16(opw);
+        ASSERT_TRUE(sane.handleFP68K(cpu, mem));
+        EXPECT_EQ(cpu.a[7], before);
+    }
+
+    void callEl1(uint16_t opw, uint32_t dst) {
+        uint32_t before = cpu.a[7];
+        cpu.push32(dst);
+        cpu.push16(opw);
+        ASSERT_TRUE(sane.handleElems68K(cpu, mem));
+        EXPECT_EQ(cpu.a[7], before);
+    }
+
+    void callEl2(uint16_t opw, uint32_t src, uint32_t dst) {
+        uint32_t before = cpu.a[7];
+        cpu.push32(src);
+        cpu.push32(dst);
+        cpu.push16(opw);
+        ASSERT_TRUE(sane.handleElems68K(cpu, mem));
+        EXPECT_EQ(cpu.a[7], before);
+    }
+
+    void callEl3(uint16_t opw, uint32_t r, uint32_t n, uint32_t dst) {
+        uint32_t before = cpu.a[7];
+        cpu.push32(r);
+        cpu.push32(n);
+        cpu.push32(dst);
+        cpu.push16(opw);
+        ASSERT_TRUE(sane.handleElems68K(cpu, mem));
+        EXPECT_EQ(cpu.a[7], before);
+    }
+};
+
+TEST_F(SaneFPFixture, Ext80RoundTripAndSpecialValues) {
+    auto e1 = SaneFP::longDoubleToExt80(1.0L);
+    EXPECT_EQ(e1.signExp, 0x3FFFu);
+    EXPECT_EQ(e1.sig, 0x8000000000000000ULL);
+    EXPECT_EQ(SaneFP::ext80ToLongDouble(e1), 1.0L);
+
+    auto eNegZero = SaneFP::longDoubleToExt80(-0.0L);
+    EXPECT_EQ(eNegZero.signExp, 0x8000u);
+    EXPECT_EQ(eNegZero.sig, 0ULL);
+    EXPECT_TRUE(std::signbit(SaneFP::ext80ToLongDouble(eNegZero)));
+
+    // 68k SANE Infinity accepts both integer bit 0 and integer bit 1
+    SaneFP::Ext80 infBit0{0x7FFF, 0x0000000000000000ULL};
+    EXPECT_TRUE(std::isinf(SaneFP::ext80ToLongDouble(infBit0)));
+    EXPECT_GT(SaneFP::ext80ToLongDouble(infBit0), 0.0L);
+
+    SaneFP::Ext80 negInf{0xFFFF, 0x8000000000000000ULL};
+    EXPECT_TRUE(std::isinf(SaneFP::ext80ToLongDouble(negInf)));
+    EXPECT_LT(SaneFP::ext80ToLongDouble(negInf), 0.0L);
+
+    SaneFP::Ext80 qnan{0x7FFF, 0xC000000000000001ULL};
+    EXPECT_TRUE(std::isnan(SaneFP::ext80ToLongDouble(qnan)));
+
+    // Subnormal preservation on 80-bit long double hosts
+    SaneFP::Ext80 sub{0x0000, 1ULL};
+    long double subV = SaneFP::ext80ToLongDouble(sub);
+    EXPECT_FALSE(std::isnan(subV));
+    if (std::numeric_limits<long double>::digits == 64) {
+        EXPECT_GT(subV, 0.0L);
+        auto rt = SaneFP::longDoubleToExt80(subV);
+        EXPECT_EQ(rt.signExp, 0u);
+        EXPECT_EQ(rt.sig, 1ULL);
+    }
+
+    const long double pi = 3.14159265358979323846L;
+    putExt(kAddrA, pi);
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrA)), static_cast<double>(pi), 1e-15);
+}
+
+TEST_F(SaneFPFixture, CoreArithmeticAndAllOperandFormats) {
+    putExt(kAddrA, 10.5L);
+    putExt(kAddrB, 2.5L);
+    callFP2(0x0000, kAddrB, kAddrA); // FADD: 10.5 + 2.5 = 13.0
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 13.0);
+
+    callFP2(0x0002, kAddrB, kAddrA); // FSUB: dst - src = 10.5
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 10.5);
+
+    callFP2(0x0004, kAddrB, kAddrA); // FMUL: 26.25
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 26.25);
+
+    callFP2(0x0006, kAddrB, kAddrA); // FDIV: dst / src = 10.5
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 10.5);
+
+    // int16 (0x2000) and int32 (0x2800) conversions & mixed arithmetic
+    mem.write16(kAddrB, static_cast<uint16_t>(-1234));
+    callFP2(0x200E, kAddrB, kAddrA); // FZ2X int16 -> ext80
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), -1234.0);
+
+    mem.write32(kAddrB, 1000000u);
+    callFP2(0x2800, kAddrB, kAddrA); // FADD int32
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 998766.0);
+
+    callFP2(0x2810, kAddrA, kAddrC); // FX2Z -> int32
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(kAddrC)), 998766);
+
+    // THINK C integer cast idiom: FTINT then FX2I
+    putExt(kAddrA, -3.75L);
+    callFP1(0x0016, kAddrA); // FTINT
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), -3.0);
+    callFP2(0x2010, kAddrA, kAddrC); // FX2Z -> int16
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(kAddrC)), -3);
+
+    // Out-of-range int16 saturation sets Invalid exception and writes -32768 (0x8000)
+    putExt(kAddrA, 99999.0L);
+    callFP2(0x2010, kAddrA, kAddrC);
+    EXPECT_EQ(mem.read16(kAddrC), 0x8000u);
+    EXPECT_NE(sane.environment() & (SaneFP::EXC_INVALID << 8), 0);
+
+    // Single (0x1000) & Double (0x0800) round-trip
+    putExt(kAddrA, 42.125L);
+    callFP2(0x1010, kAddrA, kAddrB);
+    callFP2(0x100E, kAddrB, kAddrC);
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrC)), 42.125, 1e-6);
+
+    callFP2(0x0810, kAddrA, kAddrB);
+    callFP2(0x080E, kAddrB, kAddrC);
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrC)), 42.125, 1e-14);
+
+    // Comp (0x3000): 64-bit signed integer with INT64_MIN sentinel for NaN
+    mem.write32(kAddrB, 0x80000000u);
+    mem.write32(kAddrB + 4, 0x00000000u);
+    callFP2(0x300E, kAddrB, kAddrA);
+    EXPECT_TRUE(std::isnan(getExt(kAddrA)));
+    callFP2(0x3010, kAddrA, kAddrC);
+    EXPECT_EQ(mem.read32(kAddrC), 0x80000000u);
+    EXPECT_EQ(mem.read32(kAddrC + 4), 0x00000000u);
+
+    putExt(kAddrA, 123456789012345.0L);
+    callFP2(0x3010, kAddrA, kAddrC);
+    callFP2(0x300E, kAddrC, kAddrD);
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrD)), 123456789012345.0);
+}
+
+TEST_F(SaneFPFixture, CompareCCRFlagsAnd68kBranches) {
+    // Less: dst=5 < src=10 -> N=1, X=1, Z=0, V=0, C=0
+    putExt(kAddrA, 5.0L);
+    putExt(kAddrB, 10.0L);
+    callFP2(0x0008, kAddrB, kAddrA);
+    EXPECT_TRUE(cpu.flagN());
+    EXPECT_TRUE(cpu.flagX());
+    EXPECT_FALSE(cpu.flagZ());
+    EXPECT_FALSE(cpu.flagV());
+    EXPECT_FALSE(cpu.flagC());
+    EXPECT_TRUE(cpu.evalCond(13));  // BLT
+    EXPECT_TRUE(cpu.evalCond(15));  // BLE
+    EXPECT_TRUE(cpu.evalCond(11));  // BMI
+    EXPECT_FALSE(cpu.evalCond(14)); // BGT
+    EXPECT_FALSE(cpu.evalCond(12)); // BGE
+
+    // Equal: -0.0 == +0.0 -> Z=1, others 0
+    putExt(kAddrA, -0.0L);
+    putExt(kAddrB, +0.0L);
+    callFP2(0x0008, kAddrB, kAddrA);
+    EXPECT_TRUE(cpu.flagZ());
+    EXPECT_FALSE(cpu.flagN());
+    EXPECT_FALSE(cpu.flagV());
+    EXPECT_FALSE(cpu.flagC());
+    EXPECT_FALSE(cpu.flagX());
+    EXPECT_TRUE(cpu.evalCond(7));   // BEQ
+    EXPECT_TRUE(cpu.evalCond(12));  // BGE
+    EXPECT_TRUE(cpu.evalCond(15));  // BLE
+
+    // Greater: dst=20 > src=10 -> all 5 CCR flags 0
+    putExt(kAddrA, 20.0L);
+    putExt(kAddrB, 10.0L);
+    callFP2(0x0008, kAddrB, kAddrA);
+    EXPECT_FALSE(cpu.flagZ());
+    EXPECT_FALSE(cpu.flagN());
+    EXPECT_FALSE(cpu.flagV());
+    EXPECT_FALSE(cpu.flagC());
+    EXPECT_FALSE(cpu.flagX());
+    EXPECT_TRUE(cpu.evalCond(14));  // BGT
+    EXPECT_TRUE(cpu.evalCond(12));  // BGE
+    EXPECT_FALSE(cpu.evalCond(13)); // BLT
+
+    // Unordered: FCMP quiet vs FCPX invalid signal -> V=1, others 0
+    putExt(kAddrA, std::numeric_limits<long double>::quiet_NaN());
+    putExt(kAddrB, 1.0L);
+    sane.reset();
+    callFP2(0x0008, kAddrB, kAddrA); // FCMP does not signal on qNaN
+    EXPECT_TRUE(cpu.flagV());
+    EXPECT_TRUE(cpu.evalCond(9));    // BVS
+    EXPECT_EQ(sane.environment() & (SaneFP::EXC_INVALID << 8), 0);
+
+    callFP2(0x000A, kAddrB, kAddrA); // FCPX signals Invalid on NaN
+    EXPECT_TRUE(cpu.flagV());
+    EXPECT_NE(sane.environment() & (SaneFP::EXC_INVALID << 8), 0);
+}
+
+TEST_F(SaneFPFixture, RemainderRoundingUnaryAndClass) {
+    // FREM: positive & negative quotient in D0.W (preserving upper 16 bits of D0)
+    putExt(kAddrA, 17.0L);
+    putExt(kAddrB, 5.0L);
+    cpu.d[0] = 0xCAFE0000u;
+    callFP2(0x000C, kAddrB, kAddrA);
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 2.0);
+    EXPECT_EQ(static_cast<int16_t>(cpu.d[0] & 0xFFFFu), 3);
+    EXPECT_EQ(cpu.d[0] >> 16, 0xCAFEu);
+
+    putExt(kAddrA, -17.0L);
+    putExt(kAddrB, 5.0L);
+    callFP2(0x000C, kAddrB, kAddrA);
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), -2.0);
+    EXPECT_EQ(static_cast<int16_t>(cpu.d[0] & 0xFFFFu), -3);
+
+    // FSQRT
+    putExt(kAddrA, 81.0L);
+    callFP1(0x0012, kAddrA);
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 9.0);
+
+    // FRINT across rounding modes (nearest-even, upward, downward, toward-zero)
+    sane.setEnvironment(0);
+    putExt(kAddrA, 2.5L);
+    callFP1(0x0014, kAddrA);
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 2.0);
+    putExt(kAddrA, 3.5L);
+    callFP1(0x0014, kAddrA);
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 4.0);
+
+    sane.setEnvironment(1u << 13); // upward
+    putExt(kAddrA, 2.1L);
+    callFP1(0x0014, kAddrA);
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 3.0);
+
+    sane.setEnvironment(2u << 13); // downward
+    putExt(kAddrA, -2.1L);
+    callFP1(0x0014, kAddrA);
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), -3.0);
+
+    sane.setEnvironment(3u << 13); // toward zero
+    putExt(kAddrA, -2.9L);
+    callFP1(0x0014, kAddrA);
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), -2.0);
+    sane.setEnvironment(0);
+
+    // FSCALB, FLOGB, FNEG, FABS, FCPYSGN
+    putExt(kAddrA, 3.0L);
+    mem.write16(kAddrB, 4);
+    callFP2(0x0018, kAddrB, kAddrA); // 3 * 2^4 = 48
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 48.0);
+    callFP1(0x001A, kAddrA); // FLOGB(48) = 5
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 5.0);
+    callFP1(0x000D, kAddrA); // FNEG -> -5
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), -5.0);
+    callFP1(0x000F, kAddrA); // FABS -> +5
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 5.0);
+    putExt(kAddrB, -1.0L);
+    callFP2(0x0011, kAddrB, kAddrA); // FCPYSGN -> -5
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), -5.0);
+
+    // FNEXT ext80
+    putExt(kAddrA, 1.0L);
+    putExt(kAddrB, 2.0L);
+    callFP2(0x0013, kAddrB, kAddrA);
+    auto next1 = SaneFP::readExt80(mem, kAddrA);
+    EXPECT_EQ(next1.signExp, 0x3FFFu);
+    EXPECT_EQ(next1.sig, 0x8000000000000001ULL);
+
+    // FCLASS
+    putExt(kAddrA, -0.0L);
+    callFP2(0x001C, kAddrA, kAddrB);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(kAddrB)), -SaneFP::FC_ZERO);
+    putExt(kAddrA, std::numeric_limits<long double>::infinity());
+    callFP2(0x001C, kAddrA, kAddrB);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(kAddrB)), SaneFP::FC_INF);
+}
+
+TEST_F(SaneFPFixture, EnvironmentProcEntryExitAndDecimalConversion) {
+    // FSETHV / FGETHV
+    mem.write32(kAddrA, 0x00123456u);
+    callFP1(0x0005, kAddrA);
+    callFP1(0x0007, kAddrB);
+    EXPECT_EQ(mem.read32(kAddrB), 0x00123456u);
+
+    // FSETXCP / FTESTXCP / FPROCENTRY / FPROCEXIT
+    mem.write16(kAddrA, SaneFP::EXC_OVERFLOW);
+    callFP1(0x0015, kAddrA);
+    mem.write16(kAddrB, SaneFP::EXC_OVERFLOW);
+    callFP1(0x001B, kAddrB);
+    EXPECT_EQ(mem.read8(kAddrB), 1u);
+
+    callFP1(0x0017, kAddrC); // FPROCENTRY
+    EXPECT_EQ(sane.environment(), 0u);
+    mem.write16(kAddrA, SaneFP::EXC_INEXACT);
+    callFP1(0x0015, kAddrA);
+    callFP1(0x0019, kAddrC); // FPROCEXIT merges accrued exceptions
+    uint16_t expectedExc = static_cast<uint16_t>((SaneFP::EXC_OVERFLOW | SaneFP::EXC_INEXACT) << 8);
+    EXPECT_EQ(static_cast<uint16_t>(sane.environment() & expectedExc), expectedExc);
+
+    // FDEC2X (-12345 * 10^-2 = -123.45) and FX2DEC FIXEDDECIMAL
+    mem.write8(kAddrA + 0, 1);
+    mem.write8(kAddrA + 1, 0);
+    mem.write16(kAddrA + 2, static_cast<uint16_t>(-2));
+    mem.write8(kAddrA + 4, 5);
+    mem.writeBytes(kAddrA + 5, "12345", 5);
+    callFP2(0x0009, kAddrA, kAddrB);
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrB)), -123.45, 1e-12);
+
+    mem.write16(kAddrC + 0, 1); // FIXEDDECIMAL
+    mem.write16(kAddrC + 2, 2); // 2 fractional digits
+    callFP3(0x000B, kAddrC, kAddrB, kAddrD);
+    EXPECT_EQ(mem.read8(kAddrD), 1u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(kAddrD + 2)), -2);
+    EXPECT_EQ(mem.read8(kAddrD + 4), 5u);
+    char sigOut[6] = {};
+    mem.readBytes(kAddrD + 5, sigOut, 5);
+    EXPECT_EQ(std::string(sigOut), "12345");
+}
+
+TEST_F(SaneFPFixture, Elems68KTranscendentalsFinancialAndPRNG) {
+    putExt(kAddrA, 1.0L);
+    callEl1(0x0008, kAddrA); // FEXPX(1) = e
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrA)), std::exp(1.0), 1e-14);
+    callEl1(0x0000, kAddrA); // FLNX(e) = 1
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrA)), 1.0, 1e-14);
+
+    putExt(kAddrA, 8.0L);
+    callEl1(0x0002, kAddrA); // FLOG2X(8) = 3
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrA)), 3.0, 1e-14);
+    callEl1(0x000A, kAddrA); // FEXP2X(3) = 8
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrA)), 8.0, 1e-14);
+
+    // FXPWRI: 3^-2 = 1/9 and NaN^0 = 1
+    putExt(kAddrA, 3.0L);
+    mem.write16(kAddrB, static_cast<uint16_t>(-2));
+    callEl2(0x8010, kAddrB, kAddrA);
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrA)), 1.0 / 9.0, 1e-14);
+
+    putExt(kAddrA, std::numeric_limits<long double>::quiet_NaN());
+    mem.write16(kAddrB, 0);
+    callEl2(0x8010, kAddrB, kAddrA);
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 1.0);
+
+    // FXPWRY (both 0x0012 and DinoPark's 0x8012 opword)
+    putExt(kAddrA, 2.0L);
+    putExt(kAddrB, 10.0L);
+    callEl2(0x8012, kAddrB, kAddrA);
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrA)), 1024.0, 1e-11);
+
+    // FCOMPOUND (0xC014) and FANNUITY (0xC016)
+    putExt(kAddrA, 0.05L);
+    putExt(kAddrB, 10.0L);
+    callEl3(0xC014, kAddrA, kAddrB, kAddrC);
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrC)), std::pow(1.05, 10.0), 1e-13);
+
+    callEl3(0xC016, kAddrA, kAddrB, kAddrC);
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrC)), (1.0 - std::pow(1.05, -10.0)) / 0.05, 1e-13);
+
+    // Trig: sin, cos, tan, atan
+    const long double kPi = 3.14159265358979323846L;
+    putExt(kAddrA, kPi / 6.0L);
+    callEl1(0x0018, kAddrA);
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrA)), 0.5, 1e-14);
+    putExt(kAddrA, 0.0L);
+    callEl1(0x001A, kAddrA);
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrA)), 1.0, 1e-14);
+    putExt(kAddrA, kPi / 4.0L);
+    callEl1(0x001C, kAddrA);
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrA)), 1.0, 1e-13);
+    callEl1(0x001E, kAddrA);
+    EXPECT_NEAR(static_cast<double>(getExt(kAddrA)), static_cast<double>(kPi / 4.0L), 1e-14);
+
+    // FRANDX: Park-Miller LCG (1 -> 16807 -> 282475249)
+    putExt(kAddrA, 1.0L);
+    callEl1(0x0020, kAddrA);
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 16807.0);
+    callEl1(0x0020, kAddrA);
+    EXPECT_DOUBLE_EQ(static_cast<double>(getExt(kAddrA)), 282475249.0);
+}
+
+// =========================================================================
+// O(1) Mutable ResourceFork Tests
+// =========================================================================
+
+TEST(ResourceForkSubsysTest, EmptyForkO1LookupAndMutations) {
+    ResourceFork emptyRf = ResourceFork::createEmpty();
+    EXPECT_TRUE(emptyRf.empty());
+    EXPECT_TRUE(emptyRf.parse({}));
+
+    auto emptyBin = emptyRf.serialize();
+    ASSERT_GE(emptyBin.size(), 256u);
+    ResourceFork parsedEmpty;
+    ASSERT_TRUE(parsedEmpty.parse(emptyBin));
+    EXPECT_TRUE(parsedEmpty.empty());
+    EXPECT_EQ(parsedEmpty.countTypes(), 0u);
+
+    // Populate 1,000 resources across multiple types, mutate, remove, and round-trip
+    ResourceFork rf;
+    for (int16_t id = 128; id < 628; ++id) {
+        rf.addResource(fourCC("XMap"), id, {static_cast<uint8_t>(id & 0xFF), 0x42}, "Map" + std::to_string(id));
+    }
+    rf.addResource(fourCC("PREF"), 128, {1, 2, 3}, "UserSettings");
+    rf.addResource(fourCC("PREF"), 129, {4, 5}, "Scores");
+
+    EXPECT_EQ(rf.countTypes(), 2u);
+    EXPECT_EQ(rf.countResources(fourCC("XMap")), 500u);
+    EXPECT_EQ(rf.countResources(fourCC("PREF")), 2u);
+    EXPECT_NE(rf.find(fourCC("XMap"), 500), nullptr);
+    EXPECT_NE(rf.findNamedIgnoreCase(fourCC("PREF"), "usersettings"), nullptr);
+    EXPECT_EQ(rf.uniqueID(fourCC("PREF")), 130);
+
+    rf.addOrReplaceResource(fourCC("PREF"), 128, {9, 8, 7, 6}, "UserSettings", 0x04);
+    ASSERT_NE(rf.find(fourCC("PREF"), 128), nullptr);
+    EXPECT_EQ(rf.find(fourCC("PREF"), 128)->data, (std::vector<uint8_t>{9, 8, 7, 6}));
+    EXPECT_TRUE(rf.removeResource(fourCC("PREF"), 129));
+    EXPECT_EQ(rf.find(fourCC("PREF"), 129), nullptr);
+    EXPECT_EQ(rf.countResources(fourCC("PREF")), 1u);
+
+    auto raw = rf.serialize();
+    ResourceFork rf2;
+    ASSERT_TRUE(rf2.parse(raw));
+    EXPECT_EQ(rf2.countResources(fourCC("XMap")), 500u);
+    ASSERT_NE(rf2.find(fourCC("PREF"), 128), nullptr);
+    EXPECT_EQ(rf2.find(fourCC("PREF"), 128)->data, (std::vector<uint8_t>{9, 8, 7, 6}));
+}
+
+// =========================================================================
+// Virtual HFS (MacVFS) & Multi-File Resource Manager Tests
+// =========================================================================
+
+TEST(MacVFSTest, FindFolderWorkingDirsAndCatInfo) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    MacVFS vfs;
+
+    ResourceFork appRf;
+    appRf.addResource(fourCC("STR "), 128, {4, 'D', 'i', 'n', 'o'}, "Title");
+    vfs.initApplication("DinoPark-Tycoon-01/DinoPark Tycoon", appRf, {}, fourCC("DiNo"));
+
+    // FindFolder('pref') and FindFolder('macs')
+    int16_t fVol = 0;
+    int32_t fDir = 0;
+    EXPECT_EQ(vfs.findFolder(-32767, fourCC("pref"), true, fVol, fDir), MacVFS::noErr);
+    EXPECT_EQ(fVol, MacVFS::DEFAULT_VREFNUM);
+    EXPECT_EQ(fDir, MacVFS::PREFS_DIR_ID);
+
+    EXPECT_EQ(vfs.findFolder(-32767, fourCC("macs"), false, fVol, fDir), MacVFS::noErr);
+    EXPECT_EQ(fDir, MacVFS::SYS_DIR_ID);
+
+    // _HFSDispatch(0xA260, D0=0x0007 = PBGetWDInfo) with SysEnvirons sysVRefNum (-32767)
+    uint32_t pb = 0x030000;
+    uint32_t nameBuf = 0x030200;
+    mem.zeroBytes(pb, 128);
+    mem.write32(pb + 18, nameBuf);
+    mem.write16(pb + 22, static_cast<uint16_t>(MacVFS::SYS_WD_REFNUM));
+    cpu.a[0] = pb;
+    cpu.d[0] = 0x0007;
+    ASSERT_TRUE(vfs.handleOSTrap(0xA260, cpu, mem));
+    EXPECT_EQ(static_cast<int16_t>(cpu.d[0] & 0xFFFFu), MacVFS::noErr);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(pb + 16)), MacVFS::noErr);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(pb + 32)), MacVFS::DEFAULT_VREFNUM);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(pb + 48)), MacVFS::SYS_DIR_ID);
+    EXPECT_EQ(mem.readPString(nameBuf), "Macintosh HD");
+
+    // PBGetFCBInfo on app CurResFile (2)
+    mem.zeroBytes(pb, 128);
+    mem.write32(pb + 18, nameBuf);
+    mem.write16(pb + 24, MacVFS::APP_RES_REFNUM);
+    cpu.a[0] = pb;
+    cpu.d[0] = 0x0008;
+    ASSERT_TRUE(vfs.handleOSTrap(0xA260, cpu, mem));
+    EXPECT_EQ(static_cast<int16_t>(cpu.d[0] & 0xFFFFu), MacVFS::noErr);
+    EXPECT_EQ(mem.readPString(nameBuf), "DinoPark Tycoon");
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(pb + 58)), vfs.appDirID());
+
+    // PBDirCreate + PBOpenWD + PBGetCatInfo (case-insensitive colon path) + PBHGetVolParms
+    mem.zeroBytes(pb, 128);
+    mem.writePString(nameBuf, "Saves");
+    mem.write32(pb + 18, nameBuf);
+    mem.write16(pb + 22, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    mem.write32(pb + 48, static_cast<uint32_t>(MacVFS::PREFS_DIR_ID));
+    cpu.a[0] = pb;
+    cpu.d[0] = 0x0006; // PBDirCreate
+    ASSERT_TRUE(vfs.handleOSTrap(0xA260, cpu, mem));
+    EXPECT_EQ(static_cast<int16_t>(cpu.d[0] & 0xFFFFu), MacVFS::noErr);
+    int32_t savesDirID = static_cast<int32_t>(mem.read32(pb + 48));
+    EXPECT_GE(savesDirID, 100);
+
+    mem.zeroBytes(pb, 128);
+    mem.writePString(nameBuf, "macintosh hd:system folder:preferences:saves");
+    mem.write32(pb + 18, nameBuf);
+    cpu.a[0] = pb;
+    cpu.d[0] = 0x0009; // PBGetCatInfo
+    ASSERT_TRUE(vfs.handleOSTrap(0xA260, cpu, mem));
+    EXPECT_EQ(static_cast<int16_t>(cpu.d[0] & 0xFFFFu), MacVFS::noErr);
+    EXPECT_NE(mem.read8(pb + 30) & 0x10u, 0u);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(pb + 48)), savesDirID);
+
+    // PBHGetVolParms
+    uint32_t vpBuf = 0x030300;
+    mem.zeroBytes(pb, 128);
+    mem.write32(pb + 32, vpBuf);
+    mem.write32(pb + 36, 20);
+    cpu.a[0] = pb;
+    cpu.d[0] = 0x0030;
+    ASSERT_TRUE(vfs.handleOSTrap(0xA260, cpu, mem));
+    EXPECT_EQ(static_cast<int16_t>(cpu.d[0] & 0xFFFFu), MacVFS::noErr);
+    EXPECT_EQ(mem.read32(pb + 40), 20u);
+    EXPECT_EQ(mem.read16(vpBuf), 2u);
+}
+
+TEST(MacVFSTest, FileForkIOAndMultiFileResourceManager) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    MacVFS vfs;
+
+    ResourceFork appRf;
+    appRf.addResource(fourCC("STR "), 128, {3, 'A', 'p', 'p'}, "AppStr");
+    appRf.addResource(fourCC("PREF"), 128, {0xAA, 0xBB}, "DefaultPref");
+    vfs.initApplication("DinoPark Tycoon", appRf, {}, fourCC("DiNo"));
+
+    // Data fork create, open, write, getEOF, seek, read, close, rename, delete
+    uint32_t pb = 0x030000;
+    uint32_t nameBuf = 0x030200;
+    uint32_t dataBuf = 0x030400;
+    uint32_t readBuf = 0x030500;
+
+    mem.zeroBytes(pb, 128);
+    mem.writePString(nameBuf, "Park.dat");
+    mem.write32(pb + 18, nameBuf);
+    mem.write16(pb + 22, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    mem.write32(pb + 48, static_cast<uint32_t>(MacVFS::PREFS_DIR_ID));
+    cpu.a[0] = pb;
+    ASSERT_TRUE(vfs.handleOSTrap(0xA208, cpu, mem)); // _HCreate
+    EXPECT_EQ(static_cast<int16_t>(cpu.d[0] & 0xFFFFu), MacVFS::noErr);
+
+    cpu.d[0] = 0x001A; // OpenDF
+    ASSERT_TRUE(vfs.handleOSTrap(0xA260, cpu, mem));
+    EXPECT_EQ(static_cast<int16_t>(cpu.d[0] & 0xFFFFu), MacVFS::noErr);
+    int16_t fref = static_cast<int16_t>(mem.read16(pb + 24));
+    EXPECT_GE(fref, 10);
+
+    const std::string payload = "Triceratops $25000";
+    mem.writeBytes(dataBuf, payload.data(), static_cast<uint32_t>(payload.size()));
+    mem.zeroBytes(pb, 128);
+    mem.write16(pb + 24, static_cast<uint16_t>(fref));
+    mem.write32(pb + 32, dataBuf);
+    mem.write32(pb + 36, static_cast<uint32_t>(payload.size()));
+    ASSERT_TRUE(vfs.handleOSTrap(0xA003, cpu, mem)); // _Write
+    EXPECT_EQ(mem.read32(pb + 40), payload.size());
+
+    ASSERT_TRUE(vfs.handleOSTrap(0xA011, cpu, mem)); // _GetEOF
+    EXPECT_EQ(mem.read32(pb + 28), payload.size());
+
+    mem.zeroBytes(readBuf, 64);
+    mem.write32(pb + 32, readBuf);
+    mem.write32(pb + 36, static_cast<uint32_t>(payload.size()));
+    mem.write16(pb + 44, 1); // fsFromStart
+    mem.write32(pb + 46, 0);
+    ASSERT_TRUE(vfs.handleOSTrap(0xA002, cpu, mem)); // _Read
+    EXPECT_EQ(static_cast<int16_t>(cpu.d[0] & 0xFFFFu), MacVFS::noErr);
+    std::string got(payload.size(), '\0');
+    mem.readBytes(readBuf, got.data(), static_cast<uint32_t>(got.size()));
+    EXPECT_EQ(got, payload);
+    ASSERT_TRUE(vfs.handleOSTrap(0xA001, cpu, mem)); // _Close
+
+    // Multi-file Resource Manager: HCreateResFile -> HOpenResFile -> Add/Write -> Close -> Reopen
+    bool resLoad = true;
+    vfs.hCreateResFile(MacVFS::DEFAULT_VREFNUM, MacVFS::PREFS_DIR_ID, "DinoPark Prefs", &mem);
+    EXPECT_EQ(vfs.resError(), MacVFS::noErr);
+
+    int16_t prefRef = vfs.hOpenResFile(MacVFS::DEFAULT_VREFNUM, MacVFS::PREFS_DIR_ID, "DinoPark Prefs", 3, &mem);
+    ASSERT_GT(prefRef, 2);
+    EXPECT_EQ(vfs.curResFile(), prefRef);
+
+    uint32_t hNew = mem.newHandle(4, false);
+    mem.write32(mem.derefHandle(hNew), 0x11223344u);
+    vfs.addResource(mem, hNew, fourCC("PREF"), 128, "UserPrefs");
+    EXPECT_EQ(vfs.homeResFile(hNew, &mem), prefRef);
+    vfs.writeResource(mem, hNew);
+    EXPECT_EQ(vfs.resError(), MacVFS::noErr);
+
+    // Get1Resource searches curResFile only; GetResource falls through chain to app
+    EXPECT_EQ(vfs.loadResourceHandle(mem, fourCC("STR "), 128, true, resLoad), 0u);
+    uint32_t hApp = vfs.loadResourceHandle(mem, fourCC("STR "), 128, false, resLoad);
+    ASSERT_NE(hApp, 0u);
+    EXPECT_EQ(vfs.homeResFile(hApp, &mem), MacVFS::APP_RES_REFNUM);
+
+    // Override from prefs file wins over app's PREF 128
+    uint32_t hPref = vfs.loadResourceHandle(mem, fourCC("PREF"), 128, false, resLoad);
+    EXPECT_EQ(hPref, hNew);
+
+    // Close & reopen verifies serialization into VFS resFork
+    vfs.closeResFile(prefRef, &mem);
+    EXPECT_EQ(vfs.curResFile(), MacVFS::APP_RES_REFNUM);
+
+    int16_t prefRef2 = vfs.hOpenResFile(MacVFS::DEFAULT_VREFNUM, MacVFS::PREFS_DIR_ID, "dinopark prefs", 3, &mem);
+    ASSERT_GT(prefRef2, 2);
+    uint32_t hReloaded = vfs.loadResourceHandle(mem, fourCC("PREF"), 128, true, resLoad);
+    ASSERT_NE(hReloaded, 0u);
+    EXPECT_EQ(mem.read32(mem.derefHandle(hReloaded)), 0x11223344u);
+
+    // RmveResource removes prefs override so GetResource falls back to app's PREF 128
+    vfs.rmveResource(mem, hReloaded);
+    EXPECT_EQ(vfs.resError(), MacVFS::noErr);
+    EXPECT_EQ(vfs.loadResourceHandle(mem, fourCC("PREF"), 128, true, resLoad), 0u);
+    uint32_t hFallback = vfs.loadResourceHandle(mem, fourCC("PREF"), 128, false, resLoad);
+    ASSERT_NE(hFallback, 0u);
+    EXPECT_EQ(mem.read16(mem.derefHandle(hFallback)), 0xAABBu);
+}
+
+// =========================================================================
+// MacAudio Multi-Channel PCM 'snd ' Mixer Tests
+// =========================================================================
+
+TEST(MacAudioPCMTest, Format1And2StdExtCmpDecodersAndMixer) {
+    auto push16 = [](std::vector<uint8_t>& b, uint16_t v) {
+        b.push_back(static_cast<uint8_t>(v >> 8));
+        b.push_back(static_cast<uint8_t>(v & 0xFF));
+    };
+    auto push32 = [&](std::vector<uint8_t>& b, uint32_t v) {
+        push16(b, static_cast<uint16_t>(v >> 16));
+        push16(b, static_cast<uint16_t>(v & 0xFFFF));
+    };
+
+    // 1. Format 1 'snd ' (stdSH, 22254.5 Hz 8-bit unsigned PCM)
+    std::vector<uint8_t> snd1;
+    push16(snd1, 1);           // Format 1
+    push16(snd1, 1);           // 1 synth
+    push16(snd1, 5);           // sampledSynth
+    push32(snd1, 0);           // init
+    push16(snd1, 1);           // 1 command
+    push16(snd1, 0x8051);      // bufferCmd | dataOffsetFlag
+    push16(snd1, 0);
+    push32(snd1, 20);          // offset to SoundHeader
+    push32(snd1, 0);           // samplePtr = inline
+    push32(snd1, 200);         // 200 samples (~9 ms)
+    push32(snd1, 0x56EE8BA3u); // 22254.545 Hz
+    push32(snd1, 0);
+    push32(snd1, 0);
+    snd1.push_back(0x00);      // stdSH
+    snd1.push_back(60);        // baseFrequency
+    for (int i = 0; i < 200; ++i) {
+        snd1.push_back(((i / 8) & 1) ? 224 : 32);
+    }
+
+    MacAudio audio;
+    audio.setVolume(0.8f);
+    audio.setMuted(false);
+    ASSERT_TRUE(audio.playSndResource(snd1.data(), snd1.size(), 1));
+    EXPECT_TRUE(audio.isChannelBusy(1));
+
+    float buf[512] = {};
+    audio.mixSamples(buf, 256); // ~5.8 ms
+    float peak = 0.0f;
+    for (int i = 0; i < 256; ++i) peak = std::max(peak, std::fabs(buf[i]));
+    EXPECT_GT(peak, 0.1f);
+    EXPECT_LE(peak, 1.0f);
+    EXPECT_TRUE(audio.isChannelBusy(1));
+
+    audio.mixSamples(buf, 256); // finishes remaining ~3.2 ms
+    EXPECT_FALSE(audio.isChannelBusy(1));
+
+    // 2. Format 2 'snd ' (extSH, 16-bit big-endian stereo PCM)
+    std::vector<uint8_t> snd2;
+    push16(snd2, 2);           // Format 2
+    push16(snd2, 0);           // refCount
+    push16(snd2, 1);           // 1 command
+    push16(snd2, 0x8051);      // bufferCmd | dataOffsetFlag
+    push16(snd2, 0);
+    push32(snd2, 14);          // offset to extSH
+    // 64-byte extSH header
+    size_t hdrStart = snd2.size();
+    snd2.resize(hdrStart + 64, 0);
+    auto wr16At = [&](size_t off, uint16_t v) {
+        snd2[off] = static_cast<uint8_t>(v >> 8);
+        snd2[off + 1] = static_cast<uint8_t>(v & 0xFF);
+    };
+    auto wr32At = [&](size_t off, uint32_t v) {
+        wr16At(off, static_cast<uint16_t>(v >> 16));
+        wr16At(off + 2, static_cast<uint16_t>(v & 0xFFFF));
+    };
+    wr32At(hdrStart + 4, 2);           // numChannels = 2
+    wr32At(hdrStart + 8, 0x2B7745D1u); // 11127.27 Hz
+    snd2[hdrStart + 20] = 0xFF;        // extSH
+    wr32At(hdrStart + 22, 64);         // 64 stereo frames
+    wr16At(hdrStart + 48, 16);         // 16-bit samples
+    for (int i = 0; i < 64; ++i) {
+        int16_t s = (i & 1) ? 16384 : -16384;
+        push16(snd2, static_cast<uint16_t>(s)); // L
+        push16(snd2, static_cast<uint16_t>(s)); // R
+    }
+
+    std::vector<float> decoded;
+    double rate = 0.0;
+    ASSERT_TRUE(MacAudio::decodeSndResource(snd2.data(), snd2.size(), decoded, rate));
+    EXPECT_EQ(decoded.size(), 64u);
+    EXPECT_NEAR(rate, 11127.27, 1.0);
+    EXPECT_NEAR(decoded[1], 0.5f, 1e-3f);
+
+    // 3. Headless advancePlayback & stopChannel never hang
+    audio.setChannelVolume(2, 0.5f);
+    EXPECT_FLOAT_EQ(audio.channelVolume(2), 0.5f);
+    ASSERT_TRUE(audio.playSndResource(snd1.data(), snd1.size(), 2));
+    EXPECT_TRUE(audio.isChannelBusy(2));
+    audio.advancePlayback(0.05f);
+    EXPECT_FALSE(audio.isChannelBusy(2));
+
+    ASSERT_TRUE(audio.playSndResource(snd1.data(), snd1.size(), 3));
+    audio.stopChannel(3);
+    EXPECT_FALSE(audio.isChannelBusy(3));
+}
+
+// =========================================================================
+// DiskLoader HFS (Extents Overflow + Folders + APM + DC42) & MFS Tests
+// =========================================================================
+
+TEST(DiskLoaderSubsysTest, HFSMultiExtentOverflowSubfoldersDC42AndAPM) {
+    // Build a minimal valid HFS disk image (64 KB = 128 sectors, alBlkSiz = 512, alBlSt = 4)
+    constexpr size_t kBlkSize = 512;
+    constexpr uint16_t kAlBlSt = 4; // allocation block 0 starts at byte 2048
+    std::vector<uint8_t> img(64 * 1024, 0);
+
+    auto wr16 = [&](size_t off, uint16_t v) {
+        img[off] = static_cast<uint8_t>(v >> 8);
+        img[off + 1] = static_cast<uint8_t>(v & 0xFF);
+    };
+    auto wr32 = [&](size_t off, uint32_t v) {
+        wr16(off, static_cast<uint16_t>(v >> 16));
+        wr16(off + 2, static_cast<uint16_t>(v & 0xFFFF));
+    };
+    auto blkOff = [&](uint16_t blk) -> size_t {
+        return static_cast<size_t>(kAlBlSt) * 512u + static_cast<size_t>(blk) * kBlkSize;
+    };
+
+    // MDB at offset 1024
+    wr16(1024 + 0, 0x4244u); // 'BD' HFS signature
+    wr16(1024 + 18, 120);    // drNmAlBlks
+    wr32(1024 + 20, kBlkSize);
+    wr16(1024 + 28, kAlBlSt);
+    wr16(1024 + 34, 80);     // drFreeBks
+    const std::string volName = "MacPaint Disk";
+    img[1024 + 36] = static_cast<uint8_t>(volName.size());
+    std::memcpy(&img[1024 + 37], volName.data(), volName.size());
+
+    // Extents Overflow B-Tree: 2 blocks at alloc blocks 0..1 (header node 0, leaf node 1)
+    wr32(1024 + 130, 1024); // drXTFlSize
+    wr16(1024 + 134, 0);    // startBlk = 0
+    wr16(1024 + 136, 2);    // blkCnt = 2
+
+    // Catalog B-Tree: 2 blocks at alloc blocks 2..3 (header node 0, leaf node 1)
+    wr32(1024 + 146, 1024); // drCTFlSize
+    wr16(1024 + 150, 2);    // startBlk = 2
+    wr16(1024 + 152, 2);    // blkCnt = 2
+
+    // Populate Extents Overflow Header Node (blk 0) & Leaf Node (blk 1)
+    size_t xt0 = blkOff(0);
+    wr32(xt0 + 14 + 10, 1);   // firstLeaf = 1
+    wr16(xt0 + 14 + 18, 512); // nodeSize = 512
+
+    size_t xt1 = blkOff(1);
+    img[xt1 + 8] = 0xFF;      // leaf node
+    wr16(xt1 + 10, 1);        // 1 overflow record
+    size_t xtRec = xt1 + 14;
+    img[xtRec + 0] = 7;       // keyLen = 7
+    img[xtRec + 1] = 0xFF;    // resource fork overflow
+    wr32(xtRec + 2, 42);      // fileID = 42
+    wr16(xtRec + 6, 3);       // startFABN = 3 (after first 3 single-block extents!)
+    // Overflow extent #4 lives at alloc block 20 (1 block)
+    wr16(xtRec + 8, 20);
+    wr16(xtRec + 10, 1);
+    wr16(xt1 + 510, 14);      // record 0 offset
+
+    // Populate Catalog Header Node (blk 2) & Leaf Node (blk 3)
+    size_t ct0 = blkOff(2);
+    wr32(ct0 + 14 + 10, 1);   // firstLeaf = 1
+    wr16(ct0 + 14 + 18, 512); // nodeSize = 512
+
+    size_t ct1 = blkOff(3);
+    img[ct1 + 8] = 0xFF;      // leaf node
+    wr16(ct1 + 10, 2);        // 2 records: directory "MacPaint 2.0" (ID 16) + file "MacPaint" (ID 42)
+
+    // Record 0: Directory "MacPaint 2.0" (parentId=2, dirId=16)
+    size_t r0 = ct1 + 14;
+    const std::string dirName = "MacPaint 2.0";
+    img[r0 + 0] = static_cast<uint8_t>(6 + dirName.size());
+    wr32(r0 + 2, 2); // parentId = root (2)
+    img[r0 + 6] = static_cast<uint8_t>(dirName.size());
+    std::memcpy(&img[r0 + 7], dirName.data(), dirName.size());
+    size_t r0Data = r0 + 1 + img[r0];
+    if (r0Data & 1u) r0Data++;
+    img[r0Data + 0] = 1; // cdrType = Directory
+    wr32(r0Data + 6, 16); // dirDirID = 16
+    wr16(ct1 + 510, static_cast<uint16_t>(r0 - ct1));
+
+    // Record 1: File "MacPaint" (parentId=16, fileId=42, APPL/MPNT)
+    // Data fork: 100 bytes at block 10
+    // Resource fork: 1800 bytes fragmented across 4 NON-CONTIGUOUS blocks: 12, 14, 16 (inline) + 20 (overflow!)
+    size_t r1 = r0Data + 70;
+    const std::string appName = "MacPaint";
+    img[r1 + 0] = static_cast<uint8_t>(6 + appName.size());
+    wr32(r1 + 2, 16); // parentId = 16 ("MacPaint 2.0")
+    img[r1 + 6] = static_cast<uint8_t>(appName.size());
+    std::memcpy(&img[r1 + 7], appName.data(), appName.size());
+    size_t r1Data = r1 + 1 + img[r1];
+    if (r1Data & 1u) r1Data++;
+    img[r1Data + 0] = 2; // cdrType = File
+    wr32(r1Data + 4, fourCC("APPL"));
+    wr32(r1Data + 8, fourCC("MPNT"));
+    wr32(r1Data + 20, 42);   // fileID
+    wr32(r1Data + 26, 100);  // data fork logical len
+    wr32(r1Data + 36, 1800); // resource fork logical len (3.5 blocks -> requires 4th overflow extent!)
+    // Data fork extent: block 10, count 1
+    wr16(r1Data + 74, 10); wr16(r1Data + 76, 1);
+    // Resource fork inline 3 extents: blocks 12(1), 14(1), 16(1)
+    wr16(r1Data + 86, 12); wr16(r1Data + 88, 1);
+    wr16(r1Data + 90, 14); wr16(r1Data + 92, 1);
+    wr16(r1Data + 94, 16); wr16(r1Data + 96, 1);
+    wr16(ct1 + 508, static_cast<uint16_t>(r1 - ct1));
+
+    // Fill fork payload bytes with distinctive markers per fragment
+    std::memset(&img[blkOff(10)], 0x5A, 100);
+    std::memset(&img[blkOff(12)], 0x11, 512);
+    std::memset(&img[blkOff(14)], 0x22, 512);
+    std::memset(&img[blkOff(16)], 0x33, 512);
+    std::memset(&img[blkOff(20)], 0x44, 512);
+
+    // 1. Parse raw HFS image
+    MountedVolume vol;
+    ASSERT_TRUE(DiskLoader::parseHFS(img, vol));
+    EXPECT_EQ(vol.format, "HFS");
+    EXPECT_EQ(vol.name, "MacPaint Disk");
+    ASSERT_EQ(vol.files.size(), 1u);
+    const auto& f = vol.files[0];
+    EXPECT_EQ(f.name, "MacPaint 2.0/MacPaint");
+    EXPECT_EQ(f.fileType, fourCC("APPL"));
+    EXPECT_EQ(f.creator, fourCC("MPNT"));
+    EXPECT_TRUE(f.executable);
+    ASSERT_EQ(f.dataFork.size(), 100u);
+    EXPECT_EQ(f.dataFork[0], 0x5Au);
+    ASSERT_EQ(f.resourceFork.size(), 1800u);
+    EXPECT_EQ(f.resourceFork[0], 0x11u);
+    EXPECT_EQ(f.resourceFork[512], 0x22u);
+    EXPECT_EQ(f.resourceFork[1024], 0x33u);
+    EXPECT_EQ(f.resourceFork[1536], 0x44u); // Came from Extents Overflow B-Tree!
+    EXPECT_EQ(f.resourceFork[1799], 0x44u);
+
+    // 2. Wrap the exact same HFS image inside an 84-byte Disk Copy 4.2 header
+    std::vector<uint8_t> dc42(84 + img.size(), 0);
+    dc42[0] = 4;
+    std::memcpy(&dc42[1], "Test", 4);
+    uint32_t dsz = static_cast<uint32_t>(img.size());
+    dc42[64] = static_cast<uint8_t>(dsz >> 24);
+    dc42[65] = static_cast<uint8_t>(dsz >> 16);
+    dc42[66] = static_cast<uint8_t>(dsz >> 8);
+    dc42[67] = static_cast<uint8_t>(dsz & 0xFF);
+    dc42[82] = 0x01;
+    dc42[83] = 0x00;
+    std::memcpy(&dc42[84], img.data(), img.size());
+
+    MountedVolume dcVol;
+    ASSERT_TRUE(DiskLoader::parseHFS(dc42, dcVol));
+    EXPECT_EQ(dcVol.name, "MacPaint Disk");
+    ASSERT_EQ(dcVol.files.size(), 1u);
+    EXPECT_EQ(dcVol.files[0].resourceFork.size(), 1800u);
+
+    // 3. Wrap the HFS image inside an Apple Partition Map (APM: 'ER' + 'PM' Apple_HFS at sector 4)
+    std::vector<uint8_t> apm(4 * 512 + img.size(), 0);
+    apm[0] = 'E'; apm[1] = 'R';
+    apm[2] = 0x02; apm[3] = 0x00; // 512-byte sectors
+    size_t pm = 512;
+    apm[pm + 0] = 'P'; apm[pm + 1] = 'M';
+    apm[pm + 7] = 1;  // mapBlkCnt = 1
+    apm[pm + 11] = 4; // partStart = sector 4
+    uint32_t partSectors = static_cast<uint32_t>(img.size() / 512u);
+    apm[pm + 12] = static_cast<uint8_t>(partSectors >> 24);
+    apm[pm + 13] = static_cast<uint8_t>(partSectors >> 16);
+    apm[pm + 14] = static_cast<uint8_t>(partSectors >> 8);
+    apm[pm + 15] = static_cast<uint8_t>(partSectors & 0xFF);
+    std::memcpy(&apm[pm + 48], "Apple_HFS", 10);
+    std::memcpy(&apm[4 * 512], img.data(), img.size());
+
+    MountedVolume apmVol;
+    ASSERT_TRUE(DiskLoader::parseHFS(apm, apmVol));
+    EXPECT_EQ(apmVol.name, "MacPaint Disk");
+    ASSERT_EQ(apmVol.files.size(), 1u);
+    EXPECT_EQ(apmVol.files[0].resourceFork[1799], 0x44u);
+}
+
+TEST(DiskLoaderSubsysTest, MFS12BitFATMultiBlockForks) {
+    // Build a synthetic 400K-style MFS disk image (alBlkSiz = 1024, dirStart = 4, dirBlocks = 2, alBlSt = 6)
+    std::vector<uint8_t> img(32 * 1024, 0);
+    auto wr16 = [&](size_t off, uint16_t v) {
+        img[off] = static_cast<uint8_t>(v >> 8);
+        img[off + 1] = static_cast<uint8_t>(v & 0xFF);
+    };
+    auto wr32 = [&](size_t off, uint32_t v) {
+        wr16(off, static_cast<uint16_t>(v >> 16));
+        wr16(off + 2, static_cast<uint16_t>(v & 0xFFFF));
+    };
+    auto setFat12 = [&](uint16_t blk, uint16_t val) {
+        size_t idx = static_cast<size_t>(blk - 2);
+        size_t bo = 1024 + 64 + (idx * 3) / 2;
+        if ((idx & 1u) == 0) {
+            img[bo] = static_cast<uint8_t>((val >> 4) & 0xFF);
+            img[bo + 1] = static_cast<uint8_t>((img[bo + 1] & 0x0F) | ((val & 0x0F) << 4));
+        } else {
+            img[bo] = static_cast<uint8_t>((img[bo] & 0xF0) | ((val >> 8) & 0x0F));
+            img[bo + 1] = static_cast<uint8_t>(val & 0xFF);
+        }
+    };
+    auto mfsBlkOff = [&](uint16_t blk) -> size_t {
+        return 6u * 512u + static_cast<size_t>(blk - 2u) * 1024u;
+    };
+
+    wr16(1024 + 0, 0xD2D7u); // MFS signature
+    wr16(1024 + 14, 4);      // dirStart = sector 4
+    wr16(1024 + 16, 2);      // dirBlocks = 2
+    wr16(1024 + 18, 24);     // numAllocBlocks
+    wr32(1024 + 20, 1024);   // allocBlockSize
+    wr16(1024 + 28, 6);      // firstAllocBlock = sector 6
+    wr16(1024 + 34, 19);     // freeBlocks
+    const std::string vn = "MacPaint 1.0";
+    img[1024 + 36] = static_cast<uint8_t>(vn.size());
+    std::memcpy(&img[1024 + 37], vn.data(), vn.size());
+
+    // Chain data fork: blk 2 -> blk 4 -> 0x001 (EOF) (1500 bytes)
+    setFat12(2, 4);
+    setFat12(4, 1);
+    // Chain resource fork: blk 3 -> blk 5 -> 0x001 (EOF) (1200 bytes)
+    setFat12(3, 5);
+    setFat12(5, 1);
+
+    std::memset(&img[mfsBlkOff(2)], 0xA1, 1024);
+    std::memset(&img[mfsBlkOff(4)], 0xA2, 1024);
+    std::memset(&img[mfsBlkOff(3)], 0xB1, 1024);
+    std::memset(&img[mfsBlkOff(5)], 0xB2, 1024);
+
+    // Directory entry at sector 4 (byte 2048)
+    size_t d = 4 * 512;
+    img[d + 0] = 0x80; // in use
+    wr32(d + 2, fourCC("APPL"));
+    wr32(d + 6, fourCC("MPNT"));
+    wr32(d + 18, 7);    // nodeId
+    wr16(d + 22, 2);    // data start blk = 2
+    wr32(d + 24, 1500); // data len
+    wr16(d + 32, 3);    // rsrc start blk = 3
+    wr32(d + 34, 1200); // rsrc len
+    const std::string fn = "MacPaint";
+    img[d + 50] = static_cast<uint8_t>(fn.size());
+    std::memcpy(&img[d + 51], fn.data(), fn.size());
+
+    MountedVolume vol;
+    ASSERT_TRUE(DiskLoader::parseMFS(img, vol));
+    EXPECT_EQ(vol.format, "MFS");
+    EXPECT_EQ(vol.name, "MacPaint 1.0");
+    EXPECT_EQ(vol.freeBytes, 19u * 1024u);
+    ASSERT_EQ(vol.files.size(), 1u);
+    const auto& f = vol.files[0];
+    EXPECT_EQ(f.name, "MacPaint");
+    EXPECT_TRUE(f.executable);
+    EXPECT_EQ(f.nodeId, 7u);
+    ASSERT_EQ(f.dataFork.size(), 1500u);
+    EXPECT_EQ(f.dataFork[0], 0xA1u);
+    EXPECT_EQ(f.dataFork[1024], 0xA2u);
+    ASSERT_EQ(f.resourceFork.size(), 1200u);
+    EXPECT_EQ(f.resourceFork[0], 0xB1u);
+    EXPECT_EQ(f.resourceFork[1024], 0xB2u);
+}
+
+TEST(DiskLoaderSubsysTest, AladdinInstallerMakerMultiSegmentStitch) {
+    // Helper to build a minimal valid uncompressed StuffIt Classic ('SIT!'/'rLau') archive
+    auto makeSitClassic = [](const std::vector<std::tuple<std::string, uint32_t, uint32_t, std::vector<uint8_t>>>& entries) {
+        std::vector<uint8_t> body;
+        auto push16 = [](std::vector<uint8_t>& b, uint16_t v) {
+            b.push_back(static_cast<uint8_t>(v >> 8));
+            b.push_back(static_cast<uint8_t>(v & 0xFF));
+        };
+        auto push32 = [&](std::vector<uint8_t>& b, uint32_t v) {
+            push16(b, static_cast<uint16_t>(v >> 16));
+            push16(b, static_cast<uint16_t>(v & 0xFFFF));
+        };
+        for (const auto& [name, ftype, creator, data] : entries) {
+            std::vector<uint8_t> hdr(112, 0);
+            hdr[0] = 0; // rsrcMethod = stored
+            hdr[1] = 0; // dataMethod = stored
+            uint8_t nlen = static_cast<uint8_t>(std::min<size_t>(name.size(), 63));
+            hdr[2] = nlen;
+            std::memcpy(&hdr[3], name.data(), nlen);
+            auto wr32h = [&](size_t o, uint32_t v) {
+                hdr[o] = static_cast<uint8_t>(v >> 24);
+                hdr[o + 1] = static_cast<uint8_t>(v >> 16);
+                hdr[o + 2] = static_cast<uint8_t>(v >> 8);
+                hdr[o + 3] = static_cast<uint8_t>(v & 0xFF);
+            };
+            auto wr16h = [&](size_t o, uint16_t v) {
+                hdr[o] = static_cast<uint8_t>(v >> 8);
+                hdr[o + 1] = static_cast<uint8_t>(v & 0xFF);
+            };
+            wr32h(66, ftype);
+            wr32h(70, creator);
+            uint32_t dlen = static_cast<uint32_t>(data.size());
+            wr32h(88, dlen); // dataLen
+            wr32h(96, dlen); // dataCompLen
+            wr16h(102, ArchiveExtractor::crc16Arc(data.data(), data.size()));
+            wr16h(110, ArchiveExtractor::crc16Arc(hdr.data(), 110));
+            body.insert(body.end(), hdr.begin(), hdr.end());
+            body.insert(body.end(), data.begin(), data.end());
+        }
+        std::vector<uint8_t> sit;
+        sit.insert(sit.end(), {'S', 'I', 'T', '!'});
+        push16(sit, static_cast<uint16_t>(entries.size()));
+        push32(sit, static_cast<uint32_t>(22 + body.size()));
+        sit.insert(sit.end(), {'r', 'L', 'a', 'u'});
+        sit.push_back(1);
+        sit.resize(22, 0);
+        sit.insert(sit.end(), body.begin(), body.end());
+        return sit;
+    };
+
+    // Inner payload archive containing the actual game file
+    const std::string gameBytes = "Wolf3D-Payload-Data-1234567890";
+    auto innerSit = makeSitClassic({
+        {"Wolfenstein 3D", fourCC("APPL"), fourCC("WOLF"),
+         std::vector<uint8_t>(gameBytes.begin(), gameBytes.end())}
+    });
+
+    // Split innerSit into 2 Aladdin InstallerMaker 0x41A7/"STinSTin" segments (put seg 2 before seg 1 to test sorting!)
+    size_t mid = innerSit.size() / 2;
+    auto makeSeg = [&](uint16_t segNum, const uint8_t* ptr, size_t len) {
+        std::vector<uint8_t> seg(100 + len, 0);
+        seg[0] = 0x41; seg[1] = 0xA7;
+        seg[2] = static_cast<uint8_t>(segNum >> 8);
+        seg[3] = static_cast<uint8_t>(segNum & 0xFF);
+        const std::string bn = "Wolf3D Installer";
+        seg[4] = static_cast<uint8_t>(bn.size());
+        std::memcpy(&seg[5], bn.data(), bn.size());
+        std::memcpy(&seg[68], "STinSTin", 8);
+        uint32_t tot = static_cast<uint32_t>(innerSit.size());
+        seg[90] = static_cast<uint8_t>(tot >> 24);
+        seg[91] = static_cast<uint8_t>(tot >> 16);
+        seg[92] = static_cast<uint8_t>(tot >> 8);
+        seg[93] = static_cast<uint8_t>(tot & 0xFF);
+        std::memcpy(&seg[100], ptr, len);
+        return seg;
+    };
+
+    auto seg2 = makeSeg(2, innerSit.data() + mid, innerSit.size() - mid);
+    auto seg1 = makeSeg(1, innerSit.data(), mid);
+    auto outerSit = makeSitClassic({
+        {"Installer.2", fourCC("Seg2"), fourCC("STi1"), seg2},
+        {"Installer",   fourCC("APPL"), fourCC("STi1"), seg1}
+    });
+
+    MountedVolume vol;
+    std::string err;
+    ASSERT_TRUE(ArchiveExtractor::extract(outerSit, "Wolf3D.sit", vol, err)) << err;
+    ASSERT_EQ(vol.files.size(), 1u);
+    EXPECT_EQ(vol.files[0].name, "Wolfenstein 3D");
+    EXPECT_EQ(vol.files[0].fileType, fourCC("APPL"));
+    EXPECT_EQ(vol.files[0].creator, fourCC("WOLF"));
+    EXPECT_EQ(std::string(vol.files[0].dataFork.begin(), vol.files[0].dataFork.end()), gameBytes);
+}
+
+} // namespace
+} // namespace mac

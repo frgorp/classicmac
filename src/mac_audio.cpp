@@ -11,8 +11,18 @@
 namespace mac {
 
 namespace {
+
 constexpr float kTwoPi = 6.28318530717958647692f;
+
+uint16_t rd16be(const uint8_t* p) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
 }
+
+uint32_t rd32be(const uint8_t* p) {
+    return (static_cast<uint32_t>(rd16be(p)) << 16) | rd16be(p + 2);
+}
+
+} // namespace
 
 MacAudio::~MacAudio() {
     shutdown();
@@ -185,17 +195,311 @@ void MacAudio::playTone(float freqHz, float durationSec, float gain) {
     voices_.push_back(v);
 }
 
+bool MacAudio::decodeSoundHeader(const uint8_t* hdr, size_t maxLen,
+                                 std::vector<float>& outSamples, double& outSampleRate) {
+    outSamples.clear();
+    outSampleRate = 22254.54545;
+    if (!hdr || maxLen < 22) return false;
+
+    uint32_t fieldLen   = rd32be(hdr + 4);
+    uint32_t fixedRate  = rd32be(hdr + 8);
+    uint8_t  encode     = hdr[20];
+
+    double rate = static_cast<double>(fixedRate) / 65536.0;
+    if (rate < 1000.0 || rate > 96000.0) {
+        rate = 22254.54545; // Authentic Mac 22 kHz fallback
+    }
+    outSampleRate = rate;
+
+    if (encode == 0x00) {
+        // Standard SoundHeader (stdSH): 22-byte header followed by 8-bit unsigned mono PCM
+        size_t avail = maxLen - 22;
+        size_t count = std::min<size_t>(fieldLen, avail);
+        if (count == 0) return false;
+        outSamples.resize(count);
+        const uint8_t* pcm = hdr + 22;
+        for (size_t i = 0; i < count; ++i) {
+            outSamples[i] = (static_cast<float>(pcm[i]) - 128.0f) * (1.0f / 128.0f);
+        }
+        return true;
+    }
+
+    if (encode == 0xFF) {
+        // Extended SoundHeader (extSH): 64-byte header
+        if (maxLen < 64) return false;
+        uint32_t numChannels = std::max<uint32_t>(1u, std::min<uint32_t>(fieldLen, 2u));
+        uint32_t numFrames   = rd32be(hdr + 22);
+        uint16_t sampleSize  = rd16be(hdr + 48);
+        if (sampleSize == 0) sampleSize = 8;
+
+        size_t bytesPerSample = (sampleSize == 16) ? 2u : 1u;
+        size_t frameBytes = static_cast<size_t>(numChannels) * bytesPerSample;
+        size_t maxFrames = (maxLen - 64) / frameBytes;
+        size_t frames = std::min<size_t>(numFrames, maxFrames);
+        if (frames == 0) return false;
+
+        outSamples.resize(frames);
+        const uint8_t* pcm = hdr + 64;
+        for (size_t f = 0; f < frames; ++f) {
+            float acc = 0.0f;
+            for (uint32_t ch = 0; ch < numChannels; ++ch) {
+                size_t off = f * frameBytes + ch * bytesPerSample;
+                if (sampleSize == 16) {
+                    int16_t s = static_cast<int16_t>(rd16be(pcm + off));
+                    acc += static_cast<float>(s) * (1.0f / 32768.0f);
+                } else {
+                    acc += (static_cast<float>(pcm[off]) - 128.0f) * (1.0f / 128.0f);
+                }
+            }
+            outSamples[f] = acc / static_cast<float>(numChannels);
+        }
+        return true;
+    }
+
+    if (encode == 0xFE) {
+        // Compressed SoundHeader (cmpSH): 64-byte header
+        if (maxLen < 64) return false;
+        uint32_t numChannels = std::max<uint32_t>(1u, std::min<uint32_t>(fieldLen, 2u));
+        uint32_t numFrames   = rd32be(hdr + 22);
+        uint32_t fmt         = rd32be(hdr + 40);
+        int16_t  compID      = static_cast<int16_t>(rd16be(hdr + 56));
+        uint16_t sampleSize  = rd16be(hdr + 62);
+        if (sampleSize == 0) sampleSize = 8;
+
+        constexpr uint32_t kRaw  = 0x72617720u; // 'raw '
+        constexpr uint32_t kNone = 0x4E4F4E45u; // 'NONE'
+        constexpr uint32_t kTwos = 0x74776F73u; // 'twos'
+
+        if (compID == 0 || fmt == kRaw || fmt == kNone || fmt == kTwos) {
+            bool isSigned = (fmt == kTwos) || (sampleSize == 16);
+            size_t bytesPerSample = (sampleSize == 16) ? 2u : 1u;
+            size_t frameBytes = static_cast<size_t>(numChannels) * bytesPerSample;
+            size_t maxFrames = (maxLen - 64) / frameBytes;
+            size_t frames = std::min<size_t>(numFrames, maxFrames);
+            if (frames == 0) return false;
+
+            outSamples.resize(frames);
+            const uint8_t* pcm = hdr + 64;
+            for (size_t f = 0; f < frames; ++f) {
+                float acc = 0.0f;
+                for (uint32_t ch = 0; ch < numChannels; ++ch) {
+                    size_t off = f * frameBytes + ch * bytesPerSample;
+                    if (sampleSize == 16) {
+                        int16_t s = static_cast<int16_t>(rd16be(pcm + off));
+                        acc += static_cast<float>(s) * (1.0f / 32768.0f);
+                    } else if (isSigned) {
+                        int8_t s = static_cast<int8_t>(pcm[off]);
+                        acc += static_cast<float>(s) * (1.0f / 128.0f);
+                    } else {
+                        acc += (static_cast<float>(pcm[off]) - 128.0f) * (1.0f / 128.0f);
+                    }
+                }
+                outSamples[f] = acc / static_cast<float>(numChannels);
+            }
+            return true;
+        }
+
+        // Unsupported compressed codec (e.g. MACE 3:1/6:1): graceful silent stub of matching short duration
+        size_t stubFrames = std::min<size_t>(numFrames, static_cast<size_t>(rate * 0.25));
+        if (stubFrames == 0) stubFrames = 256;
+        outSamples.assign(stubFrames, 0.0f);
+        return true;
+    }
+
+    return false;
+}
+
+bool MacAudio::decodeSndResource(const uint8_t* data, size_t len,
+                                 std::vector<float>& outSamples, double& outSampleRate) {
+    outSamples.clear();
+    outSampleRate = 22254.54545;
+    if (!data || len < 6) return false;
+
+    uint16_t format = rd16be(data);
+    size_t pos = 2;
+
+    if (format == 1) {
+        if (pos + 2 > len) return false;
+        uint16_t numDataTypes = rd16be(data + pos);
+        pos += 2;
+        if (pos + static_cast<size_t>(numDataTypes) * 6 + 2 > len) return false;
+        pos += static_cast<size_t>(numDataTypes) * 6;
+    } else if (format == 2) {
+        if (pos + 4 > len) return false;
+        pos += 2; // refCount
+    } else {
+        return false;
+    }
+
+    if (pos + 2 > len) return false;
+    uint16_t numCommands = rd16be(data + pos);
+    pos += 2;
+
+    float ampScale = 1.0f;
+    for (uint16_t i = 0; i < numCommands; ++i) {
+        if (pos + 8 > len) break;
+        uint16_t rawCmd = rd16be(data + pos);
+        uint16_t param1 = rd16be(data + pos + 2);
+        uint32_t param2 = rd32be(data + pos + 4);
+        pos += 8;
+
+        bool hasDataOffset = (rawCmd & 0x8000u) != 0;
+        uint16_t cmd = rawCmd & 0x7FFFu;
+
+        if (cmd == 43 /* ampCmd */) {
+            ampScale = std::clamp(static_cast<float>(param1) / 255.0f, 0.0f, 1.0f);
+        } else if ((cmd == 80 /* soundCmd */ || cmd == 81 /* bufferCmd */) && hasDataOffset) {
+            if (param2 < len) {
+                if (decodeSoundHeader(data + param2, len - param2, outSamples, outSampleRate)) {
+                    if (ampScale != 1.0f) {
+                        for (float& s : outSamples) s *= ampScale;
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+void MacAudio::enqueuePcm(std::vector<float>&& samples, double srcRate, int channelId) {
+    if (samples.empty() || srcRate <= 0.0) return;
+
+    double durSec = static_cast<double>(samples.size()) / srcRate;
+    auto durUs = static_cast<int64_t>(std::max(1000.0, durSec * 1000000.0));
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(durUs);
+
+    std::lock_guard<std::mutex> lk(voiceMutex_);
+    float chVol = 1.0f;
+    auto it = channelVolumes_.find(channelId);
+    if (it != channelVolumes_.end()) chVol = it->second;
+
+    // Limit total concurrent voices to keep mixing crisp and bounded
+    if (pcmVoices_.size() >= 32) {
+        pcmVoices_.erase(pcmVoices_.begin());
+    }
+
+    PcmVoice pv;
+    pv.channelId = channelId;
+    pv.samples = std::move(samples);
+    pv.srcRate = srcRate;
+    pv.readPos = 0.0;
+    pv.step = srcRate / static_cast<double>(SAMPLE_RATE);
+    pv.volume = chVol;
+    pv.endTime = deadline;
+    pcmVoices_.push_back(std::move(pv));
+}
+
+bool MacAudio::playSndResource(const uint8_t* data, size_t len, int channelId) {
+    std::vector<float> samples;
+    double srcRate = 22254.54545;
+    if (!decodeSndResource(data, len, samples, srcRate)) {
+        return false;
+    }
+    enqueuePcm(std::move(samples), srcRate, channelId);
+    return true;
+}
+
+bool MacAudio::playSoundHeader(const uint8_t* hdrData, size_t maxLen, int channelId) {
+    std::vector<float> samples;
+    double srcRate = 22254.54545;
+    if (!decodeSoundHeader(hdrData, maxLen, samples, srcRate)) {
+        return false;
+    }
+    enqueuePcm(std::move(samples), srcRate, channelId);
+    return true;
+}
+
+bool MacAudio::playPcm8(const uint8_t* samples, size_t count, double sampleRate, int channelId) {
+    if (!samples || count == 0 || sampleRate <= 0.0) return false;
+    std::vector<float> pcm(count);
+    for (size_t i = 0; i < count; ++i) {
+        pcm[i] = (static_cast<float>(samples[i]) - 128.0f) * (1.0f / 128.0f);
+    }
+    enqueuePcm(std::move(pcm), sampleRate, channelId);
+    return true;
+}
+
+void MacAudio::stopChannel(int channelId) {
+    std::lock_guard<std::mutex> lk(voiceMutex_);
+    if (channelId < 0) {
+        pcmVoices_.clear();
+        return;
+    }
+    pcmVoices_.erase(
+        std::remove_if(pcmVoices_.begin(), pcmVoices_.end(),
+                       [channelId](const PcmVoice& pv) { return pv.channelId == channelId; }),
+        pcmVoices_.end());
+}
+
+bool MacAudio::isChannelBusy(int channelId) {
+    std::lock_guard<std::mutex> lk(voiceMutex_);
+    auto now = std::chrono::steady_clock::now();
+
+    // Expire finished voices — including wall-clock fallback when no audio thread is active
+    // so apps polling SndChannelStatus (scChannelBusy) in headless mode never hang!
+    pcmVoices_.erase(
+        std::remove_if(pcmVoices_.begin(), pcmVoices_.end(),
+                       [&](const PcmVoice& pv) {
+                           if (pv.readPos >= static_cast<double>(pv.samples.size())) return true;
+                           if (!initialized_ && now >= pv.endTime) return true;
+                           return false;
+                       }),
+        pcmVoices_.end());
+
+    for (const auto& pv : pcmVoices_) {
+        if (channelId < 0 || pv.channelId == channelId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void MacAudio::setChannelVolume(int channelId, float vol) {
+    float clamped = std::clamp(vol, 0.0f, 2.0f);
+    std::lock_guard<std::mutex> lk(voiceMutex_);
+    channelVolumes_[channelId] = clamped;
+    for (auto& pv : pcmVoices_) {
+        if (pv.channelId == channelId) pv.volume = clamped;
+    }
+}
+
+float MacAudio::channelVolume(int channelId) const {
+    std::lock_guard<std::mutex> lk(voiceMutex_);
+    auto it = channelVolumes_.find(channelId);
+    return (it != channelVolumes_.end()) ? it->second : 1.0f;
+}
+
+void MacAudio::advancePlayback(float dtSec) {
+    if (dtSec <= 0.0f) return;
+    std::lock_guard<std::mutex> lk(voiceMutex_);
+    if (pcmVoices_.empty()) return;
+
+    double outFrames = static_cast<double>(dtSec) * static_cast<double>(SAMPLE_RATE);
+    for (auto& pv : pcmVoices_) {
+        pv.readPos += pv.step * outFrames;
+    }
+    pcmVoices_.erase(
+        std::remove_if(pcmVoices_.begin(), pcmVoices_.end(),
+                       [](const PcmVoice& pv) {
+                           return pv.readPos >= static_cast<double>(pv.samples.size());
+                       }),
+        pcmVoices_.end());
+}
+
 void MacAudio::mixSamples(float* out, int numSamples) {
     std::memset(out, 0, static_cast<size_t>(numSamples) * sizeof(float));
     bool muted = muted_.load();
     float masterVol = muted ? 0.0f : volume_.load();
 
     std::lock_guard<std::mutex> lk(voiceMutex_);
-    if (voices_.empty()) return;
+    if (voices_.empty() && pcmVoices_.empty()) return;
 
     const float dt = 1.0f / static_cast<float>(SAMPLE_RATE);
     for (int i = 0; i < numSamples; ++i) {
         float mix = 0.0f;
+
+        // 1. Synthesized voices (startup chime, SysBeep, tones)
         for (auto& v : voices_) {
             if (v.elapsed >= v.duration) continue;
             float env = 1.0f;
@@ -227,13 +531,32 @@ void MacAudio::mixSamples(float* out, int numSamples) {
             if (v.phase >= kTwoPi) v.phase -= kTwoPi;
             v.elapsed += dt;
         }
-        // Soft limiter prevents clipping on full chords
+
+        // 2. Multi-channel PCM Sound Manager voices (linearly resampled to 44.1 kHz)
+        for (auto& pv : pcmVoices_) {
+            size_t total = pv.samples.size();
+            if (pv.readPos >= static_cast<double>(total)) continue;
+            size_t idx0 = static_cast<size_t>(pv.readPos);
+            double frac = pv.readPos - static_cast<double>(idx0);
+            float s0 = pv.samples[idx0];
+            float s1 = (idx0 + 1 < total) ? pv.samples[idx0 + 1] : 0.0f;
+            float sample = s0 + static_cast<float>(frac) * (s1 - s0);
+            mix += sample * pv.volume * 0.65f;
+            pv.readPos += pv.step;
+        }
+
+        // Soft limiter prevents clipping on full chords / layered SFX
         out[i] = std::tanh(mix * masterVol);
     }
 
     voices_.erase(std::remove_if(voices_.begin(), voices_.end(),
                                  [](const Voice& v) { return v.elapsed >= v.duration; }),
                   voices_.end());
+    pcmVoices_.erase(std::remove_if(pcmVoices_.begin(), pcmVoices_.end(),
+                                    [](const PcmVoice& pv) {
+                                        return pv.readPos >= static_cast<double>(pv.samples.size());
+                                    }),
+                     pcmVoices_.end());
 }
 
 void MacAudio::sdlAudioCallback(void* userdata, uint8_t* stream, int len) {

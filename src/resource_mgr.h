@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mac {
@@ -35,22 +36,51 @@ struct ResourceEntry {
 
 class ResourceFork {
 public:
+    static ResourceFork createEmpty() { return ResourceFork{}; }
+
+    // Parses a Macintosh Resource Fork binary buffer.
+    // Handles empty (0-byte) forks and valid empty serialized forks (0 types) gracefully.
     bool parse(const std::vector<uint8_t>& raw);
     std::vector<uint8_t> serialize() const;
 
     void addResource(uint32_t type, int16_t id, const std::vector<uint8_t>& data, const std::string& name = "");
+    ResourceEntry& addOrReplaceResource(uint32_t type, int16_t id, const std::vector<uint8_t>& data,
+                                        const std::string& name = "", uint8_t attrs = 0, uint32_t handle = 0);
+    bool removeResource(uint32_t type, int16_t id);
+
+    // O(1) lookup by (type, id)
     const ResourceEntry* find(uint32_t type, int16_t id) const;
     ResourceEntry* find(uint32_t type, int16_t id);
     const ResourceEntry* findNamed(uint32_t type, const std::string& name) const;
+    ResourceEntry* findNamed(uint32_t type, const std::string& name);
+    const ResourceEntry* findNamedIgnoreCase(uint32_t type, const std::string& name) const;
+    ResourceEntry* findNamedIgnoreCase(uint32_t type, const std::string& name);
+    const ResourceEntry* findByHandle(uint32_t handle) const;
+    ResourceEntry* findByHandle(uint32_t handle);
+
     std::vector<const ResourceEntry*> listType(uint32_t type) const;
+    size_t countResources(uint32_t type) const;
+    const ResourceEntry* getIndResource(uint32_t type, int16_t index1Based) const;
+    ResourceEntry* getIndResource(uint32_t type, int16_t index1Based);
+    size_t countTypes() const { return typeOrder_.size(); }
+    uint32_t getIndType(int16_t index1Based) const;
+    int16_t uniqueID(uint32_t type) const;
 
     const std::vector<ResourceEntry>& entries() const { return entries_; }
     std::vector<ResourceEntry>& entries() { return entries_; }
-    void clear() { entries_.clear(); }
+    void rebuildIndex();
+    void clear();
     bool empty() const { return entries_.empty(); }
 
 private:
+    static uint64_t makeKey(uint32_t type, int16_t id) {
+        return (static_cast<uint64_t>(type) << 16) | static_cast<uint16_t>(id);
+    }
+
     std::vector<ResourceEntry> entries_;
+    std::unordered_map<uint64_t, size_t> index_;
+    std::unordered_map<uint32_t, std::vector<size_t>> typeIndex_;
+    std::vector<uint32_t> typeOrder_;
 };
 
 // Hidden ClassicMac High-Resolution Capability Header ('HRES', 16 bytes big-endian).

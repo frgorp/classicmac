@@ -1,17 +1,77 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
-#include <unordered_map>
+
+#if defined(_MSC_VER)
+#include <cstdlib>
+#endif
 
 namespace mac {
 
-// Classic 4MB Macintosh Plus memory layout (24-bit address space)
-static constexpr uint32_t RAM_SIZE          = 4 * 1024 * 1024; // 0x000000 - 0x3FFFFF
-static constexpr uint32_t ROM_BASE          = 0x400000;        // Clean-room synthetic ROM stub
+namespace detail {
+inline uint16_t bswap16(uint16_t v) {
+#if defined(_MSC_VER)
+    return _byteswap_ushort(v);
+#else
+    return __builtin_bswap16(v);
+#endif
+}
+
+inline uint32_t bswap32(uint32_t v) {
+#if defined(_MSC_VER)
+    return _byteswap_ulong(v);
+#else
+    return __builtin_bswap32(v);
+#endif
+}
+
+// Host <-> Big-Endian conversion (no-op on big-endian m68k/PowerPC hosts!)
+inline uint16_t be16(uint16_t v) {
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return v;
+#else
+    return bswap16(v);
+#endif
+}
+
+inline uint32_t be32(uint32_t v) {
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return v;
+#else
+    return bswap32(v);
+#endif
+}
+
+// Pack RGBA bytes in memory order [R, G, B, 0xFF] for direct GL_RGBA upload on any endianness
+inline uint32_t packRGBA(uint8_t r, uint8_t g, uint8_t b) {
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return (static_cast<uint32_t>(r) << 24) |
+           (static_cast<uint32_t>(g) << 16) |
+           (static_cast<uint32_t>(b) << 8) |
+           0x000000FFu;
+#else
+    return static_cast<uint32_t>(r) |
+           (static_cast<uint32_t>(g) << 8) |
+           (static_cast<uint32_t>(b) << 16) |
+           0xFF000000u;
+#endif
+}
+} // namespace detail
+
+// 8 MB Macintosh II / ClassicMac 24-bit memory layout
+// Preserves all Classic 4 MB Mac Plus fixed addresses (SCREEN_BASE, HIRES_SCREEN_BASE,
+// HEAP_BASE..HEAP_END, STACK_TOP, A5_DEFAULT) while adding a second 3.8 MB heap pool,
+// contiguous read-only synthetic ROM right above 8 MB RAM, and 1 MB 8-bit Color VRAM.
+static constexpr uint32_t RAM_SIZE          = 8 * 1024 * 1024; // 0x000000 - 0x7FFFFF (8 MB writable RAM)
+static constexpr uint32_t ROM_BASE          = 0x800000;        // 0x800000 - 0x81FFFF (128 KB synthetic ROM, contiguous!)
 static constexpr uint32_t ROM_SIZE          = 128 * 1024;      // 128 KB
+static constexpr uint32_t COLOR_VRAM_BASE   = 0x900000;        // 0x900000 - 0x9FFFFF (1 MB 8-bit Color VRAM)
+static constexpr uint32_t COLOR_VRAM_SIZE   = 1024 * 1024;     // 1 MB
+
 static constexpr uint32_t SCREEN_WIDTH       = 512;
 static constexpr uint32_t SCREEN_HEIGHT      = 342;
 static constexpr uint32_t SCREEN_ROW_BYTES   = SCREEN_WIDTH / 8; // 64
@@ -26,10 +86,12 @@ static constexpr uint32_t HIRES_SCREEN_BASE   = 0x3E4000;        // 0x3E4000..0x
 // Memory regions in RAM
 static constexpr uint32_t MASTER_PTR_BASE   = 0x010000; // 16384 Handle master pointers (64 KB)
 static constexpr uint32_t MASTER_PTR_COUNT  = 16384;
-static constexpr uint32_t HEAP_BASE         = 0x020000; // Application & System heap (~3.375 MB)
+static constexpr uint32_t HEAP_BASE         = 0x020000; // Pool 1: Application & System heap (~3.375 MB)
 static constexpr uint32_t HEAP_END          = 0x380000;
 static constexpr uint32_t STACK_TOP         = 0x3B0000; // Initial A7 stack pointer
 static constexpr uint32_t A5_DEFAULT        = 0x3D0000; // A5 world (globals below, jump table above)
+static constexpr uint32_t HEAP2_BASE        = 0x420000; // Pool 2: Extended Mac II heap (~3.81 MB)
+static constexpr uint32_t HEAP2_END         = 0x7F0000;
 
 // Classic Macintosh Low-Memory Globals ($0000 - $0FFF)
 namespace lm {
@@ -41,7 +103,7 @@ namespace lm {
     static constexpr uint32_t KeyMap        = 0x0174; // 16 bytes
     static constexpr uint32_t Time          = 0x020C;
     static constexpr uint32_t MemErr        = 0x0220;
-    static constexpr uint32_t ROM85         = 0x028E; // $7FFF on Mac Plus+ (128K ROM+)
+    static constexpr uint32_t ROM85         = 0x028E; // $7FFF on Mac Plus+, $3FFF on Mac II Color QD
     static constexpr uint32_t ApplZone      = 0x02AA;
     static constexpr uint32_t ROMBase       = 0x02AE;
     static constexpr uint32_t RAMBase       = 0x02B2;
@@ -62,7 +124,7 @@ namespace lm {
     static constexpr uint32_t DeskPattern   = 0x0A3C; // 8 bytes
     static constexpr uint32_t ScrHRes       = 0x0102; // 72 dpi
     static constexpr uint32_t ScrVRes       = 0x0104; // 72 dpi
-    static constexpr uint32_t ScreenRow     = 0x0106; // 64 bytes
+    static constexpr uint32_t ScreenRow     = 0x0106; // bytes per screen row
 }
 
 struct MacRect {
@@ -94,36 +156,109 @@ struct HeapBlock {
 class Memory {
 public:
     Memory();
+    Memory(const Memory&) = delete;
+    Memory& operator=(const Memory&) = delete;
+
     void reset();
 
-    // 24-bit big-endian memory access
-    uint8_t  read8(uint32_t addr) const;
-    uint16_t read16(uint32_t addr) const;
-    uint32_t read32(uint32_t addr) const;
+    // Fast inline 24-bit big-endian memory access (zero ROM branch on reads!)
+    inline uint8_t read8(uint32_t addr) const {
+        addr &= 0x00FFFFFFu;
+        if (__builtin_expect(addr < RAM_SIZE + ROM_SIZE, 1)) {
+            return ramPtr_[addr];
+        }
+        return read8Slow(addr);
+    }
 
-    void write8(uint32_t addr, uint8_t val);
-    void write16(uint32_t addr, uint16_t val);
-    void write32(uint32_t addr, uint32_t val);
+    inline uint16_t read16(uint32_t addr) const {
+        addr &= 0x00FFFFFFu;
+        if (__builtin_expect(addr < RAM_SIZE + ROM_SIZE - 1u, 1)) {
+            uint16_t v;
+            std::memcpy(&v, ramPtr_ + addr, 2);
+            return detail::be16(v);
+        }
+        return read16Slow(addr);
+    }
 
-    // Raw block helpers
+    inline uint32_t read32(uint32_t addr) const {
+        addr &= 0x00FFFFFFu;
+        if (__builtin_expect(addr < RAM_SIZE + ROM_SIZE - 3u, 1)) {
+            uint32_t v;
+            std::memcpy(&v, ramPtr_ + addr, 4);
+            return detail::be32(v);
+        }
+        return read32Slow(addr);
+    }
+
+    inline void write8(uint32_t addr, uint8_t val) {
+        addr &= 0x00FFFFFFu;
+        if (__builtin_expect(addr < RAM_SIZE, 1)) {
+            ramPtr_[addr] = val;
+            return;
+        }
+        write8Slow(addr, val);
+    }
+
+    inline void write16(uint32_t addr, uint16_t val) {
+        addr &= 0x00FFFFFFu;
+        if (__builtin_expect(addr < RAM_SIZE - 1u, 1)) {
+            uint16_t be = detail::be16(val);
+            std::memcpy(ramPtr_ + addr, &be, 2);
+            return;
+        }
+        write16Slow(addr, val);
+    }
+
+    inline void write32(uint32_t addr, uint32_t val) {
+        addr &= 0x00FFFFFFu;
+        if (__builtin_expect(addr < RAM_SIZE - 3u, 1)) {
+            uint32_t be = detail::be32(val);
+            std::memcpy(ramPtr_ + addr, &be, 4);
+            return;
+        }
+        write32Slow(addr, val);
+    }
+
+    // Raw block helpers (memcpy/memset/memmove fast paths)
     void readBytes(uint32_t addr, void* dst, uint32_t len) const;
     void writeBytes(uint32_t addr, const void* src, uint32_t len);
     void zeroBytes(uint32_t addr, uint32_t len);
 
-    // Direct pointers for fast framebuffer & debug access
-    uint8_t* rawRam() { return ram_.data(); }
-    const uint8_t* rawRam() const { return ram_.data(); }
-    uint8_t* framebuffer() { return ram_.data() + screenBase_; }
-    const uint8_t* framebuffer() const { return ram_.data() + screenBase_; }
+    // Direct pointers for fast framebuffer, VRAM, CPU fetch & debug access
+    uint8_t* rawRam() { return ramPtr_; }
+    const uint8_t* rawRam() const { return ramPtr_; }
+    uint8_t* framebuffer() { return ramPtr_ + screenBase_; }
+    const uint8_t* framebuffer() const { return ramPtr_ + screenBase_; }
 
-    // Dynamic Display Resolution (Classic 512x342 or HiRes 1024x684)
+    // 8-bit Color VRAM & CLUT (Mac II / Color QuickDraw)
+    uint8_t* vram() { return vramPtr_; }
+    const uint8_t* vram() const { return vramPtr_; }
+    bool vramDirty() const { return vramDirty_; }
+    void markVramDirty() { vramDirty_ = true; }
+    void clearVramDirty() { vramDirty_ = false; }
+
+    // General display dirty flag (for SDL texture upload skipping)
+    bool displayDirty() const { return displayDirty_ || vramDirty_; }
+    void markDisplayDirty() { displayDirty_ = true; }
+    void clearDisplayDirty() { displayDirty_ = false; vramDirty_ = false; }
+
+    void setClutRGBA(const uint32_t rgba[256]);
+    void setClutEntry(uint8_t idx, uint8_t r, uint8_t g, uint8_t b);
+    const uint32_t* clutRGBA() const { return clutRGBA_.data(); }
+
+    // Dynamic Display Resolution & Color Depth (Classic 512x342, HiRes 1024x684, Mac II 640x480 8-bit)
     void setScreenMode(bool hiRes);
-    bool isHiRes() const { return screenWidth_ > SCREEN_WIDTH; }
+    void setDisplayMode(int width, int height, int depth);
+    bool isHiRes() const { return screenWidth_ > SCREEN_WIDTH && screenDepth_ != 8; }
     uint32_t screenWidth() const { return screenWidth_; }
     uint32_t screenHeight() const { return screenHeight_; }
     uint32_t screenRowBytes() const { return screenRowBytes_; }
     uint32_t screenSize() const { return screenRowBytes_ * screenHeight_; }
     uint32_t screenBase() const { return screenBase_; }
+    int screenDepth() const { return screenDepth_; }
+    bool indexedColorMode() const { return screenDepth_ == 8; }
+    uint32_t activeScreenBase() const { return activeScreenBase_; }
+    int activeScreenRowBytes() const { return activeScreenRowBytes_; }
 
     // Macintosh Pascal string & geometry helpers
     std::string readPString(uint32_t addr) const;
@@ -133,10 +268,11 @@ public:
     MacPoint readPoint(uint32_t addr) const;
     void writePoint(uint32_t addr, const MacPoint& p);
 
-    // Macintosh Memory Manager (Ptr & Handle heap)
+    // Macintosh Memory Manager (Ptr & Handle heap across Pool 1 + Pool 2)
     uint32_t newPtr(uint32_t size, bool clear = false);
     void     disposePtr(uint32_t ptr);
     uint32_t getPtrSize(uint32_t ptr) const;
+    bool     setPtrSize(uint32_t ptr, uint32_t newSize);
 
     uint32_t newHandle(uint32_t size, bool clear = false);
     uint32_t newEmptyHandle();
@@ -145,6 +281,10 @@ public:
     bool     setHandleSize(uint32_t handle, uint32_t newSize);
     void     hLock(uint32_t handle);
     void     hUnlock(uint32_t handle);
+    void     hPurge(uint32_t handle);
+    void     hNoPurge(uint32_t handle);
+    void     emptyHandle(uint32_t handle);
+    void     moveHHi(uint32_t handle);
     uint8_t  hGetState(uint32_t handle) const;
     void     hSetState(uint32_t handle, uint8_t state);
     uint32_t derefHandle(uint32_t handle) const;
@@ -152,6 +292,8 @@ public:
     uint32_t freeMem() const;
     uint32_t maxBlock() const;
     uint32_t usedMem() const;
+    uint32_t compactMem(uint32_t cbNeeded);
+    uint32_t purgeMem(uint32_t cbNeeded);
 
     void blockMove(uint32_t src, uint32_t dst, uint32_t count);
 
@@ -162,24 +304,46 @@ public:
     void resetAppHeap();
 
 private:
-    std::vector<uint8_t> ram_;
-    std::vector<uint8_t> rom_;
+    std::vector<uint8_t> ram_;  // Contiguous [0..RAM_SIZE-1] RAM + [ROM_BASE..ROM_BASE+ROM_SIZE-1] ROM
+    uint8_t* ramPtr_ = nullptr;
+    std::vector<uint8_t> vram_; // 1 MB 8-bit Color VRAM mapped at COLOR_VRAM_BASE
+    uint8_t* vramPtr_ = nullptr;
+    bool vramDirty_ = true;
+    bool displayDirty_ = true;
+    std::array<uint32_t, 256> clutRGBA_{};
+
     std::vector<HeapBlock> blocks_;
-    std::vector<bool> masterPtrUsed_;
+    std::vector<uint8_t> masterPtrUsed_;
     std::vector<uint8_t> masterPtrFlags_;
+    std::vector<uint32_t> masterPtrReqSize_; // O(1) getHandleSize side-table!
+    uint32_t nextMasterPtr_ = 0;
+    uint32_t freeMemBytes_ = 0;
 
-    uint32_t screenWidth_    = SCREEN_WIDTH;
-    uint32_t screenHeight_   = SCREEN_HEIGHT;
-    uint32_t screenRowBytes_ = SCREEN_ROW_BYTES;
-    uint32_t screenBase_     = SCREEN_BASE;
+    uint32_t screenWidth_        = SCREEN_WIDTH;
+    uint32_t screenHeight_       = SCREEN_HEIGHT;
+    uint32_t screenRowBytes_     = SCREEN_ROW_BYTES;
+    uint32_t screenBase_         = SCREEN_BASE;
+    int      screenDepth_        = 1;
+    uint32_t activeScreenBase_   = SCREEN_BASE;
+    int      activeScreenRowBytes_ = static_cast<int>(SCREEN_ROW_BYTES);
 
+    uint8_t  read8Slow(uint32_t addr) const;
+    uint16_t read16Slow(uint32_t addr) const;
+    uint32_t read32Slow(uint32_t addr) const;
+    void write8Slow(uint32_t addr, uint8_t val);
+    void write16Slow(uint32_t addr, uint16_t val);
+    void write32Slow(uint32_t addr, uint32_t val);
+
+    size_t findBlockIndex(uint32_t addr) const;
+    uint32_t allocBlockNoCompact(uint32_t size, uint32_t handleAddr, bool clear);
     uint32_t allocBlock(uint32_t size, uint32_t handleAddr, bool clear);
     void freeBlockByAddr(uint32_t addr);
-    void coalesceFreeBlocks();
+    void coalesceAround(size_t idx);
     uint32_t allocMasterPtr();
     void freeMasterPtr(uint32_t mpAddr);
     void initSyntheticRom();
     void initLowMemory();
+    void initDefaultClut();
 };
 
 } // namespace mac

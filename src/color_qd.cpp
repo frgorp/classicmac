@@ -1,0 +1,2596 @@
+#include "color_qd.h"
+#include <algorithm>
+#include <cstring>
+
+namespace mac {
+
+namespace {
+
+inline uint32_t packRGBA(uint8_t r, uint8_t g, uint8_t b) {
+    return detail::packRGBA(r, g, b);
+}
+
+inline uint32_t packRGBA16(MacRGB16 c) {
+    return packRGBA(static_cast<uint8_t>(c.r >> 8),
+                    static_cast<uint8_t>(c.g >> 8),
+                    static_cast<uint8_t>(c.b >> 8));
+}
+
+inline RGBColor toRGB8(MacRGB16 c) {
+    return {static_cast<uint8_t>(c.r >> 8),
+            static_cast<uint8_t>(c.g >> 8),
+            static_cast<uint8_t>(c.b >> 8)};
+}
+
+inline MacRGB16 toRGB16(RGBColor c) {
+    return {static_cast<uint16_t>(c.r * 257u),
+            static_cast<uint16_t>(c.g * 257u),
+            static_cast<uint16_t>(c.b * 257u)};
+}
+
+inline uint16_t packRGB555_16(MacRGB16 c) {
+    return static_cast<uint16_t>(((c.r >> 11) << 10) | ((c.g >> 11) << 5) | (c.b >> 11));
+}
+
+inline MacRGB16 unpackRGB555_16(uint16_t v) {
+    uint8_t r = static_cast<uint8_t>((v >> 10) & 0x1F);
+    uint8_t g = static_cast<uint8_t>((v >> 5) & 0x1F);
+    uint8_t b = static_cast<uint8_t>(v & 0x1F);
+    r = static_cast<uint8_t>((r << 3) | (r >> 2));
+    g = static_cast<uint8_t>((g << 3) | (g >> 2));
+    b = static_cast<uint8_t>((b << 3) | (b >> 2));
+    return toRGB16({r, g, b});
+}
+
+inline uint32_t fourCCLocal(const char s[4]) {
+    return (static_cast<uint32_t>(static_cast<uint8_t>(s[0])) << 24) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(s[1])) << 16) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(s[2])) << 8)  |
+            static_cast<uint32_t>(static_cast<uint8_t>(s[3]));
+}
+
+inline uint16_t rd16be(const uint8_t* p) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+inline uint32_t rd32be(const uint8_t* p) {
+    return (static_cast<uint32_t>(rd16be(p)) << 16) | rd16be(p + 2);
+}
+
+// Read pixel from an arbitrary packed depth row (host pointer or Memory fallback)
+inline uint32_t readPixelFromRow(const Memory& mem, const uint8_t* hostRow, uint32_t rowAddr,
+                                 int x, int pixelSize) {
+    if (hostRow) {
+        switch (pixelSize) {
+            case 8: return hostRow[x];
+            case 1: return (hostRow[x >> 3] & (0x80u >> (x & 7))) ? 1u : 0u;
+            case 4: return (x & 1) ? (hostRow[x >> 1] & 0x0Fu) : (hostRow[x >> 1] >> 4);
+            case 2: return (hostRow[x >> 2] >> (6 - 2 * (x & 3))) & 0x03u;
+            case 16: return rd16be(hostRow + x * 2);
+            case 32: return rd32be(hostRow + x * 4);
+            default: return hostRow[x];
+        }
+    }
+    switch (pixelSize) {
+        case 8: return mem.read8(rowAddr + static_cast<uint32_t>(x));
+        case 1: return (mem.read8(rowAddr + static_cast<uint32_t>(x >> 3)) & (0x80u >> (x & 7))) ? 1u : 0u;
+        case 4: {
+            uint8_t b = mem.read8(rowAddr + static_cast<uint32_t>(x >> 1));
+            return (x & 1) ? (b & 0x0Fu) : (b >> 4);
+        }
+        case 2: {
+            uint8_t b = mem.read8(rowAddr + static_cast<uint32_t>(x >> 2));
+            return (b >> (6 - 2 * (x & 3))) & 0x03u;
+        }
+        case 16: return mem.read16(rowAddr + static_cast<uint32_t>(x * 2));
+        case 32: return mem.read32(rowAddr + static_cast<uint32_t>(x * 4));
+        default: return 0;
+    }
+}
+
+inline void writePixelToRow(Memory& mem, uint8_t* hostRow, uint32_t rowAddr,
+                            int x, int pixelSize, uint32_t val) {
+    if (hostRow) {
+        switch (pixelSize) {
+            case 8: hostRow[x] = static_cast<uint8_t>(val); return;
+            case 1: {
+                uint8_t m = static_cast<uint8_t>(0x80u >> (x & 7));
+                if (val) hostRow[x >> 3] |= m; else hostRow[x >> 3] &= static_cast<uint8_t>(~m);
+                return;
+            }
+            case 4: {
+                uint8_t& b = hostRow[x >> 1];
+                if (x & 1) b = static_cast<uint8_t>((b & 0xF0u) | (val & 0x0Fu));
+                else       b = static_cast<uint8_t>((b & 0x0Fu) | ((val & 0x0Fu) << 4));
+                return;
+            }
+            case 2: {
+                uint8_t& b = hostRow[x >> 2];
+                int shift = 6 - 2 * (x & 3);
+                b = static_cast<uint8_t>((b & ~(0x03u << shift)) | ((val & 0x03u) << shift));
+                return;
+            }
+            case 16:
+                hostRow[x * 2 + 0] = static_cast<uint8_t>((val >> 8) & 0xFF);
+                hostRow[x * 2 + 1] = static_cast<uint8_t>(val & 0xFF);
+                return;
+            case 32:
+                hostRow[x * 4 + 0] = static_cast<uint8_t>((val >> 24) & 0xFF);
+                hostRow[x * 4 + 1] = static_cast<uint8_t>((val >> 16) & 0xFF);
+                hostRow[x * 4 + 2] = static_cast<uint8_t>((val >> 8) & 0xFF);
+                hostRow[x * 4 + 3] = static_cast<uint8_t>(val & 0xFF);
+                return;
+            default: return;
+        }
+    }
+    switch (pixelSize) {
+        case 8: mem.write8(rowAddr + static_cast<uint32_t>(x), static_cast<uint8_t>(val)); return;
+        case 1: {
+            uint32_t a = rowAddr + static_cast<uint32_t>(x >> 3);
+            uint8_t m = static_cast<uint8_t>(0x80u >> (x & 7));
+            uint8_t b = mem.read8(a);
+            if (val) b |= m; else b &= static_cast<uint8_t>(~m);
+            mem.write8(a, b);
+            return;
+        }
+        case 4: {
+            uint32_t a = rowAddr + static_cast<uint32_t>(x >> 1);
+            uint8_t b = mem.read8(a);
+            if (x & 1) b = static_cast<uint8_t>((b & 0xF0u) | (val & 0x0Fu));
+            else       b = static_cast<uint8_t>((b & 0x0Fu) | ((val & 0x0Fu) << 4));
+            mem.write8(a, b);
+            return;
+        }
+        case 2: {
+            uint32_t a = rowAddr + static_cast<uint32_t>(x >> 2);
+            int shift = 6 - 2 * (x & 3);
+            uint8_t b = mem.read8(a);
+            b = static_cast<uint8_t>((b & ~(0x03u << shift)) | ((val & 0x03u) << shift));
+            mem.write8(a, b);
+            return;
+        }
+        case 16: mem.write16(rowAddr + static_cast<uint32_t>(x * 2), static_cast<uint16_t>(val)); return;
+        case 32: mem.write32(rowAddr + static_cast<uint32_t>(x * 4), val); return;
+        default: return;
+    }
+}
+
+} // namespace
+
+// =========================================================================
+// Standard Macintosh System CLUTs (Apple 1/2/4/8-bit + Grayscale)
+// =========================================================================
+
+void ColorQD::fillStandardMacCLUT(int depth, MacRGB16 outRGB[256], int& outCount) {
+    if (depth == 1) {
+        outCount = 2;
+        outRGB[0] = {0xFFFF, 0xFFFF, 0xFFFF};
+        outRGB[1] = {0x0000, 0x0000, 0x0000};
+        return;
+    }
+    if (depth == 2) {
+        outCount = 4;
+        outRGB[0] = {0xFFFF, 0xFFFF, 0xFFFF};
+        outRGB[1] = {0xAAAA, 0xAAAA, 0xAAAA};
+        outRGB[2] = {0x5555, 0x5555, 0x5555};
+        outRGB[3] = {0x0000, 0x0000, 0x0000};
+        return;
+    }
+    if (depth == 4) {
+        outCount = 16;
+        static const MacRGB16 kMac16[16] = {
+            {0xFFFF, 0xFFFF, 0xFFFF}, // 0  White
+            {0xFC00, 0xF37D, 0x052F}, // 1  Yellow
+            {0xFFFF, 0x648A, 0x028C}, // 2  Orange
+            {0xDD6B, 0x08C2, 0x06A2}, // 3  Red
+            {0xF2D7, 0x0856, 0x84EC}, // 4  Magenta
+            {0x46E3, 0x0000, 0xA53E}, // 5  Purple
+            {0x0000, 0x0000, 0xD400}, // 6  Blue
+            {0x0241, 0xAB54, 0xEAFF}, // 7  Cyan
+            {0x1F21, 0xB793, 0x1431}, // 8  Green
+            {0x0000, 0x64AF, 0x11B0}, // 9  Dark Green
+            {0x5600, 0x2C9D, 0x0524}, // 10 Brown
+            {0x90D7, 0x7160, 0x3A34}, // 11 Tan
+            {0xC000, 0xC000, 0xC000}, // 12 Light Gray
+            {0x8000, 0x8000, 0x8000}, // 13 Medium Gray
+            {0x4000, 0x4000, 0x4000}, // 14 Dark Gray
+            {0x0000, 0x0000, 0x0000}, // 15 Black
+        };
+        for (int i = 0; i < 16; ++i) outRGB[i] = kMac16[i];
+        return;
+    }
+
+    // Authentic Apple 256-color Mac System CLUT (ctID 8 / 72):
+    // 0..214: 6x6x6 RGB cube (excluding 0,0,0)
+    // 215..224: 10-step red ramp
+    // 225..234: 10-step green ramp
+    // 235..244: 10-step blue ramp
+    // 245..254: 10-step gray ramp
+    // 255: Black (0,0,0)
+    outCount = 256;
+    int idx = 0;
+    for (int r = 5; r >= 0; --r) {
+        for (int g = 5; g >= 0; --g) {
+            for (int b = 5; b >= 0; --b) {
+                if (r == 0 && g == 0 && b == 0) continue;
+                outRGB[idx++] = {
+                    static_cast<uint16_t>(r * 0x3333u),
+                    static_cast<uint16_t>(g * 0x3333u),
+                    static_cast<uint16_t>(b * 0x3333u)
+                };
+            }
+        }
+    }
+    static const uint16_t kRamp[10] = {
+        0xEEEE, 0xDDDD, 0xBBBB, 0xAAAA, 0x8888,
+        0x7777, 0x5555, 0x4444, 0x2222, 0x1111
+    };
+    for (int i = 0; i < 10; ++i) outRGB[idx++] = {kRamp[i], 0, 0};
+    for (int i = 0; i < 10; ++i) outRGB[idx++] = {0, kRamp[i], 0};
+    for (int i = 0; i < 10; ++i) outRGB[idx++] = {0, 0, kRamp[i]};
+    for (int i = 0; i < 10; ++i) outRGB[idx++] = {kRamp[i], kRamp[i], kRamp[i]};
+    outRGB[255] = {0x0000, 0x0000, 0x0000};
+}
+
+void ColorQD::fillGrayscaleCLUT(int depth, MacRGB16 outRGB[256], int& outCount) {
+    outCount = (depth == 1) ? 2 : (depth == 2 ? 4 : (depth == 4 ? 16 : 256));
+    for (int i = 0; i < outCount; ++i) {
+        uint16_t v = static_cast<uint16_t>(0xFFFFu - (static_cast<uint32_t>(i) * 0xFFFFu) / static_cast<uint32_t>(outCount - 1));
+        outRGB[i] = {v, v, v};
+    }
+}
+
+void ColorQD::buildInvTable444(const MacRGB16* colors, int count, uint8_t out444[4096]) {
+    if (!colors || count <= 0) {
+        std::memset(out444, 0, 4096);
+        return;
+    }
+    int n = std::min(count, 256);
+    int cr[256], cg[256], cb[256];
+    for (int i = 0; i < n; ++i) {
+        cr[i] = static_cast<int>(colors[i].r >> 8);
+        cg[i] = static_cast<int>(colors[i].g >> 8);
+        cb[i] = static_cast<int>(colors[i].b >> 8);
+    }
+
+    int dr2[256];
+    int drg2[256];
+    for (int r4 = 0; r4 < 16; ++r4) {
+        int r = r4 * 17;
+        for (int i = 0; i < n; ++i) {
+            int d = r - cr[i];
+            dr2[i] = d * d;
+        }
+        for (int g4 = 0; g4 < 16; ++g4) {
+            int g = g4 * 17;
+            for (int i = 0; i < n; ++i) {
+                int d = g - cg[i];
+                drg2[i] = dr2[i] + d * d;
+            }
+            int rowBase = (r4 << 8) | (g4 << 4);
+            for (int b4 = 0; b4 < 16; ++b4) {
+                int b = b4 * 17;
+                int bestDist = 0x7FFFFFFF;
+                uint8_t bestIdx = 0;
+                for (int i = 0; i < n; ++i) {
+                    int d = b - cb[i];
+                    int dist = drg2[i] + d * d;
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        bestIdx = static_cast<uint8_t>(i);
+                        if (dist == 0) break;
+                    }
+                }
+                out444[rowBase | b4] = bestIdx;
+            }
+        }
+    }
+}
+
+// =========================================================================
+// ColorQD Lifecycle
+// =========================================================================
+
+ColorQD::ColorQD(Memory& mem, QuickDraw& qd) : mem_(mem), qd_(qd) {
+    reset();
+}
+
+void ColorQD::reset() {
+    mainGDeviceHandle_ = 0;
+    curGDeviceHandle_  = 0;
+    mainPixMapHandle_  = 0;
+    mainClutHandle_    = 0;
+    mainITableHandle_  = 0;
+    ctSeedCounter_     = 0x00000401u;
+    lastQDErr_         = 0;
+    activeClutSeed_    = 0;
+    invTableValid_     = false;
+    windowPalettes_.clear();
+    activePaletteHandle_ = 0;
+    opColor_     = {0x8000, 0x8000, 0x8000};
+    hiliteColor_ = {0x9999, 0xCCCC, 0xFFFF};
+    fillStandardMacCLUT(8, activeClut_.data(), activeClutCount_);
+    buildInvTable444(activeClut_.data(), activeClutCount_, invTable444_.data());
+    invTableValid_ = true;
+}
+
+uint8_t* ColorQD::resolveHostPtr(uint32_t addr, uint32_t byteLen) const {
+    addr &= 0x00FFFFFFu;
+    if (addr < RAM_SIZE && byteLen <= RAM_SIZE - addr) {
+        return mem_.rawRam() + addr;
+    }
+    if (addr >= COLOR_VRAM_BASE && addr < COLOR_VRAM_BASE + COLOR_VRAM_SIZE &&
+        byteLen <= (COLOR_VRAM_BASE + COLOR_VRAM_SIZE) - addr) {
+        return mem_.vram() + (addr - COLOR_VRAM_BASE);
+    }
+    return nullptr;
+}
+
+uint32_t ColorQD::createRectRegion(const MacRect& r) {
+    uint32_t h = mem_.newHandle(10, true);
+    if (h) {
+        uint32_t p = mem_.derefHandle(h);
+        mem_.write16(p + 0, 10);
+        mem_.writeRect(p + 2, r);
+    }
+    return h;
+}
+
+MacRect ColorQD::regionBBox(uint32_t rgnHandle) const {
+    if (!rgnHandle) return {0, 0, static_cast<int16_t>(mem_.screenHeight()), static_cast<int16_t>(mem_.screenWidth())};
+    uint32_t p = mem_.derefHandle(rgnHandle);
+    if (!p) return {0, 0, 0, 0};
+    return mem_.readRect(p + 2);
+}
+
+// =========================================================================
+// ColorTable Operations
+// =========================================================================
+
+uint32_t ColorQD::createColorTableFromRGB(const MacRGB16* colors, int count, uint16_t ctFlags) {
+    count = std::clamp(count, 1, 256);
+    uint32_t sz = 8u + static_cast<uint32_t>(count) * 8u;
+    uint32_t h = mem_.newHandle(sz, true);
+    if (!h) { lastQDErr_ = -108; return 0; }
+    uint32_t p = mem_.derefHandle(h);
+    mem_.write32(p + 0, nextCTSeed());
+    mem_.write16(p + 4, ctFlags);
+    mem_.write16(p + 6, static_cast<uint16_t>(count - 1));
+    for (int i = 0; i < count; ++i) {
+        uint32_t e = p + 8u + static_cast<uint32_t>(i) * 8u;
+        MacRGB16 c = colors ? colors[i] : MacRGB16{0, 0, 0};
+        mem_.write16(e + 0, static_cast<uint16_t>(i));
+        mem_.write16(e + 2, c.r);
+        mem_.write16(e + 4, c.g);
+        mem_.write16(e + 6, c.b);
+    }
+    return h;
+}
+
+uint32_t ColorQD::getCTable(int16_t ctID) {
+    // Try 'clut' resource first for custom IDs (or if present in app resources)
+    if (resLoader_) {
+        std::vector<uint8_t> raw;
+        if (resLoader_(fourCCLocal("clut"), ctID, raw) && raw.size() >= 16) {
+            uint32_t h = mem_.newHandle(static_cast<uint32_t>(raw.size()), false);
+            if (h) {
+                uint32_t p = mem_.derefHandle(h);
+                mem_.writeBytes(p, raw.data(), static_cast<uint32_t>(raw.size()));
+                mem_.write32(p + 0, nextCTSeed());
+                return h;
+            }
+        }
+    }
+
+    MacRGB16 rgb[256];
+    int count = 256;
+    if (ctID == 33 || ctID == 34 || ctID == 36 || ctID == 40) {
+        fillGrayscaleCLUT(ctID - 32, rgb, count);
+    } else if (ctID == 65 || ctID == 66 || ctID == 68 || ctID == 72) {
+        fillStandardMacCLUT(ctID - 64, rgb, count);
+    } else if (ctID == 1 || ctID == 2 || ctID == 4 || ctID == 8) {
+        fillStandardMacCLUT(ctID, rgb, count);
+    } else {
+        fillStandardMacCLUT(8, rgb, count);
+    }
+    return createColorTableFromRGB(rgb, count, 0);
+}
+
+void ColorQD::disposeCTable(uint32_t cTabH) {
+    if (cTabH && cTabH != mainClutHandle_) {
+        mem_.disposeHandle(cTabH);
+    }
+}
+
+bool ColorQD::readColorTable(uint32_t cTabH, MacRGB16 outRGB[256], int& outCount, uint32_t* outSeed) const {
+    if (!cTabH) return false;
+    uint32_t p = mem_.derefHandle(cTabH);
+    if (!p) return false;
+    uint32_t seed  = mem_.read32(p + 0);
+    uint16_t flags = mem_.read16(p + 4);
+    int16_t ctSize = static_cast<int16_t>(mem_.read16(p + 6));
+    if (ctSize < 0) ctSize = 0;
+    int n = std::min<int>(256, static_cast<int>(ctSize) + 1);
+    if (outSeed) *outSeed = seed;
+
+    // Pre-fill defaults in case of sparse PixMap CLUT
+    int dummy = 256;
+    fillStandardMacCLUT(8, outRGB, dummy);
+
+    bool isDeviceTable = (flags & 0x8000u) != 0;
+    bool allZeroVal = (n > 1);
+    if (!isDeviceTable && allZeroVal) {
+        for (int i = 0; i < n; ++i) {
+            if (mem_.read16(p + 8u + static_cast<uint32_t>(i) * 8u) != 0) {
+                allZeroVal = false;
+                break;
+            }
+        }
+    }
+
+    int maxIdx = n - 1;
+    for (int i = 0; i < n; ++i) {
+        uint32_t e = p + 8u + static_cast<uint32_t>(i) * 8u;
+        uint16_t val = mem_.read16(e + 0);
+        MacRGB16 c{mem_.read16(e + 2), mem_.read16(e + 4), mem_.read16(e + 6)};
+        int slot = (isDeviceTable || allZeroVal) ? i : static_cast<int>(val);
+        if (slot >= 0 && slot < 256) {
+            outRGB[slot] = c;
+            if (slot > maxIdx) maxIdx = slot;
+        }
+    }
+    outCount = std::max(n, maxIdx + 1);
+    return true;
+}
+
+// =========================================================================
+// Main GDevice & Depth Management
+// =========================================================================
+
+void ColorQD::initMainDevice(int width, int height, int depth) {
+    if (depth != 1 && depth != 2 && depth != 4 && depth != 8) depth = 8;
+    mem_.setDisplayMode(width, height, depth);
+    qd_.syncResolution();
+
+    MacRGB16 sysClut[256];
+    int clutCount = 256;
+    fillStandardMacCLUT(depth, sysClut, clutCount);
+
+    if (mainClutHandle_) mem_.disposeHandle(mainClutHandle_);
+    mainClutHandle_ = createColorTableFromRGB(sysClut, clutCount, 0x8000u); // Device CLUT flag
+
+    if (mainITableHandle_) mem_.disposeHandle(mainITableHandle_);
+    mainITableHandle_ = mem_.newHandle(6u + 4096u, true);
+
+    if (mainPixMapHandle_) mem_.disposeHandle(mainPixMapHandle_);
+    mainPixMapHandle_ = mem_.newHandle(50, true);
+    if (mainPixMapHandle_) {
+        uint32_t pm = mem_.derefHandle(mainPixMapHandle_);
+        uint32_t base = (depth == 8) ? COLOR_VRAM_BASE : mem_.activeScreenBase();
+        int rb = (depth == 8) ? mem_.activeScreenRowBytes()
+                              : (((width * depth + 15) / 16) * 2);
+        mem_.write32(pm + 0, base);                                   // baseAddr
+        mem_.write16(pm + 4, static_cast<uint16_t>(0x8000u | (rb & 0x3FFFu))); // rowBytes
+        mem_.writeRect(pm + 6, {0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}); // bounds
+        mem_.write16(pm + 14, 0);                                     // pmVersion
+        mem_.write16(pm + 16, 0);                                     // packType
+        mem_.write32(pm + 18, 0);                                     // packSize
+        mem_.write32(pm + 22, 0x00480000u);                           // hRes (72 dpi Fixed)
+        mem_.write32(pm + 26, 0x00480000u);                           // vRes (72 dpi Fixed)
+        mem_.write16(pm + 30, 0);                                     // pixelType (0 = chunky indexed)
+        mem_.write16(pm + 32, static_cast<uint16_t>(depth));          // pixelSize
+        mem_.write16(pm + 34, 1);                                     // cmpCount
+        mem_.write16(pm + 36, static_cast<uint16_t>(depth));          // cmpSize
+        mem_.write32(pm + 38, 0);                                     // planeBytes
+        mem_.write32(pm + 42, mainClutHandle_);                       // pmTable
+        mem_.write32(pm + 46, 0);                                     // pmReserved
+    }
+
+    if (mainGDeviceHandle_) mem_.disposeHandle(mainGDeviceHandle_);
+    mainGDeviceHandle_ = mem_.newHandle(62, true);
+    if (mainGDeviceHandle_) {
+        uint32_t gd = mem_.derefHandle(mainGDeviceHandle_);
+        int32_t gdMode = (depth == 8) ? 0x83 : (depth == 4 ? 0x82 : (depth == 2 ? 0x81 : 0x80));
+        uint16_t gdFlags = (depth > 1 || qd_.colorMode()) ? 0xB801u : 0xB800u;
+        mem_.write16(gd + 0, static_cast<uint16_t>(-50));             // gdRefNum
+        mem_.write16(gd + 2, 0);                                      // gdID
+        mem_.write16(gd + 4, 0);                                      // gdType (clutType)
+        mem_.write32(gd + 6, mainITableHandle_);                      // gdITable
+        mem_.write16(gd + 10, 4);                                     // gdResPref
+        mem_.write32(gd + 12, 0);                                     // gdSearchProc
+        mem_.write32(gd + 16, 0);                                     // gdCompProc
+        mem_.write16(gd + 20, gdFlags);                               // gdFlags (exact Mac offset +20!)
+        mem_.write32(gd + 22, mainPixMapHandle_);                     // gdPMap
+        mem_.write32(gd + 26, 0);                                     // gdRefCon
+        mem_.write32(gd + 30, 0);                                     // gdNextGD
+        mem_.writeRect(gd + 34, {0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}); // gdRect
+        mem_.write32(gd + 42, static_cast<uint32_t>(gdMode));         // gdMode
+    }
+    curGDeviceHandle_ = mainGDeviceHandle_;
+
+    // Update Classic Macintosh low-memory GDevice globals so 68k apps reading
+    // LMGetMainDevice ($08A4), LMGetDeviceList ($08A8), LMGetTheGDevice ($0CC8)
+    // directly without traps see valid handles!
+    mem_.write32(0x08A4, mainGDeviceHandle_); // MainDevice
+    mem_.write32(0x08A8, mainGDeviceHandle_); // DeviceList
+    mem_.write32(0x0CC8, curGDeviceHandle_);  // TheGDevice
+
+    syncClutToMemory(true);
+}
+
+void ColorQD::setGDevice(uint32_t gdH) {
+    curGDeviceHandle_ = gdH ? (gdH & 0x00FFFFFFu) : mainGDeviceHandle_;
+    mem_.write32(0x0CC8, curGDeviceHandle_); // TheGDevice
+    activeClutSeed_ = 0; // Force lazy re-sync on next Color2Index if switching GDevice
+}
+
+bool ColorQD::testDeviceAttribute(uint32_t gdH, int16_t attr) const {
+    if (!gdH) gdH = mainGDeviceHandle_;
+    if (gdH) {
+        uint32_t gd = mem_.derefHandle(gdH);
+        if (gd) {
+            uint16_t flags = mem_.read16(gd + 20);
+            if (attr >= 0 && attr < 16) {
+                return (flags & (1u << attr)) != 0;
+            }
+        }
+    }
+    return (attr == 0 && qd_.colorMode()) || attr == 11 || attr == 12 || attr == 13 || attr == 15;
+}
+
+void ColorQD::setDeviceAttribute(uint32_t gdH, int16_t attr, bool value) {
+    if (!gdH) gdH = mainGDeviceHandle_;
+    if (!gdH || attr < 0 || attr >= 16) return;
+    uint32_t gd = mem_.derefHandle(gdH);
+    if (!gd) return;
+    uint16_t flags = mem_.read16(gd + 20);
+    if (value) flags |= static_cast<uint16_t>(1u << attr);
+    else       flags &= static_cast<uint16_t>(~(1u << attr));
+    mem_.write16(gd + 20, flags);
+}
+
+uint32_t ColorQD::newGDevice(int16_t refNum, int32_t mode) {
+    uint32_t gdH = mem_.newHandle(62, true);
+    if (gdH) initGDevice(refNum, mode, gdH);
+    return gdH;
+}
+
+void ColorQD::initGDevice(int16_t refNum, int32_t mode, uint32_t gdH) {
+    if (!gdH) return;
+    uint32_t gd = mem_.derefHandle(gdH);
+    if (!gd) return;
+    mem_.write16(gd + 0, static_cast<uint16_t>(refNum));
+    mem_.write16(gd + 4, 0); // clutType
+    mem_.write16(gd + 10, 4);
+    mem_.write16(gd + 20, 0x0001u); // gdDevType = color
+    mem_.write32(gd + 42, static_cast<uint32_t>(mode));
+    if (mem_.read32(gd + 22) == 0) {
+        uint32_t pmH = newPixMap();
+        mem_.write32(gd + 22, pmH);
+    }
+    if (mem_.read32(gd + 6) == 0) {
+        mem_.write32(gd + 6, mem_.newHandle(6u + 4096u, true));
+    }
+}
+
+void ColorQD::disposeGDevice(uint32_t gdH) {
+    gdH &= 0x00FFFFFFu;
+    if (!gdH || gdH == mainGDeviceHandle_) return;
+    if (curGDeviceHandle_ == gdH) curGDeviceHandle_ = mainGDeviceHandle_;
+    mem_.disposeHandle(gdH);
+}
+
+int16_t ColorQD::hasDepth(uint32_t gdH, int16_t newDepth, int16_t whichFlags, int16_t flags) const {
+    (void)gdH; (void)whichFlags; (void)flags;
+    // Accept either explicit bit depth (1,2,4,8) or Mac mode ID (0x80..0x83)
+    if (newDepth == 1 || newDepth == 0x80) return 0x80;
+    if (newDepth == 2 || newDepth == 0x81) return 0x81;
+    if (newDepth == 4 || newDepth == 0x82) return 0x82;
+    if (newDepth == 8 || newDepth == 0x83) return 0x83;
+    return 0; // Unsupported depth (e.g., 16/32-bit -> returns 0 so 256-color games pick 8-bit!)
+}
+
+int16_t ColorQD::setDepth(uint32_t gdH, int16_t newDepth, int16_t whichFlags, int16_t flags) {
+    int depth = newDepth;
+    if (depth == 0x80) depth = 1;
+    else if (depth == 0x81) depth = 2;
+    else if (depth == 0x82) depth = 4;
+    else if (depth == 0x83) depth = 8;
+    if (depth != 1 && depth != 2 && depth != 4 && depth != 8) return -147; // cDepthErr
+
+    if (!gdH) gdH = mainGDeviceHandle_;
+    bool isColor = true;
+    if (whichFlags & 1) isColor = (flags & 1) != 0;
+
+    int w = static_cast<int>(mem_.screenWidth());
+    int h = static_cast<int>(mem_.screenHeight());
+    if (depth == 8 && w < 640) {
+        w = 640; h = 480;
+    }
+
+    // Keep COLOR_VRAM_BASE backing for 8-bit mode; update GDevice & PixMap in place
+    mem_.setDisplayMode(w, h, depth == 8 ? 8 : (depth > 1 ? 8 : 1));
+    if (gdH) {
+        uint32_t gd = mem_.derefHandle(gdH);
+        if (gd) {
+            int32_t gdMode = (depth == 8) ? 0x83 : (depth == 4 ? 0x82 : (depth == 2 ? 0x81 : 0x80));
+            uint16_t gdFlags = mem_.read16(gd + 20);
+            if (isColor) gdFlags |= 0x0001u; else gdFlags &= static_cast<uint16_t>(~0x0001u);
+            mem_.write16(gd + 20, gdFlags);
+            mem_.write32(gd + 42, static_cast<uint32_t>(gdMode));
+            mem_.writeRect(gd + 34, {0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)});
+
+            uint32_t pmH = mem_.read32(gd + 22);
+            if (pmH) {
+                uint32_t pm = mem_.derefHandle(pmH);
+                if (pm) {
+                    int rb = (depth == 8) ? mem_.activeScreenRowBytes()
+                                          : (((w * depth + 15) / 16) * 2);
+                    mem_.write32(pm + 0, (depth == 8) ? COLOR_VRAM_BASE : mem_.screenBase());
+                    mem_.write16(pm + 4, static_cast<uint16_t>(0x8000u | (rb & 0x3FFFu)));
+                    mem_.writeRect(pm + 6, {0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)});
+                    mem_.write16(pm + 32, static_cast<uint16_t>(depth));
+                    mem_.write16(pm + 36, static_cast<uint16_t>(depth));
+                }
+            }
+        }
+    }
+
+    MacRGB16 rgb[256];
+    int cnt = 256;
+    if (isColor) fillStandardMacCLUT(depth, rgb, cnt);
+    else         fillGrayscaleCLUT(depth, rgb, cnt);
+
+    if (mainClutHandle_) {
+        uint32_t sz = 8u + static_cast<uint32_t>(cnt) * 8u;
+        if (mem_.setHandleSize(mainClutHandle_, sz)) {
+            uint32_t p = mem_.derefHandle(mainClutHandle_);
+            mem_.write32(p + 0, nextCTSeed());
+            mem_.write16(p + 4, 0x8000u);
+            mem_.write16(p + 6, static_cast<uint16_t>(cnt - 1));
+            for (int i = 0; i < cnt; ++i) {
+                uint32_t e = p + 8u + static_cast<uint32_t>(i) * 8u;
+                mem_.write16(e + 0, static_cast<uint16_t>(i));
+                mem_.write16(e + 2, rgb[i].r);
+                mem_.write16(e + 4, rgb[i].g);
+                mem_.write16(e + 6, rgb[i].b);
+            }
+        }
+    }
+    syncClutToMemory(true);
+    return 0; // noErr
+}
+
+void ColorQD::restoreDeviceClut(uint32_t gdH) {
+    if (!gdH) gdH = mainGDeviceHandle_;
+    MacRGB16 rgb[256];
+    int cnt = 256;
+    fillStandardMacCLUT(8, rgb, cnt);
+    uint32_t cTabH = mainClutHandle_;
+    if (gdH) {
+        uint32_t gd = mem_.derefHandle(gdH);
+        if (gd) {
+            uint32_t pmH = mem_.read32(gd + 22);
+            if (pmH) {
+                uint32_t pm = mem_.derefHandle(pmH);
+                if (pm && mem_.read32(pm + 42)) cTabH = mem_.read32(pm + 42);
+            }
+        }
+    }
+    if (cTabH && mem_.setHandleSize(cTabH, 8u + 256u * 8u)) {
+        uint32_t p = mem_.derefHandle(cTabH);
+        mem_.write32(p + 0, nextCTSeed());
+        mem_.write16(p + 4, 0x8000u);
+        mem_.write16(p + 6, 255);
+        for (int i = 0; i < 256; ++i) {
+            uint32_t e = p + 8u + static_cast<uint32_t>(i) * 8u;
+            mem_.write16(e + 0, static_cast<uint16_t>(i));
+            mem_.write16(e + 2, rgb[i].r);
+            mem_.write16(e + 4, rgb[i].g);
+            mem_.write16(e + 6, rgb[i].b);
+        }
+    }
+    syncClutToMemory(true);
+}
+
+// =========================================================================
+// Color Manager (ITable / Color2Index / Index2Color / SetEntries)
+// =========================================================================
+
+void ColorQD::pushActiveClutToMemory() {
+    uint32_t rgba[256];
+    for (int i = 0; i < 256; ++i) {
+        if (i < activeClutCount_) rgba[i] = packRGBA16(activeClut_[i]);
+        else                      rgba[i] = packRGBA(0, 0, 0);
+    }
+    mem_.setClutRGBA(rgba);
+    mem_.markVramDirty();
+}
+
+void ColorQD::updateGDITableInRam() {
+    uint32_t gdH = currentGDevice();
+    if (!gdH) return;
+    uint32_t gd = mem_.derefHandle(gdH);
+    if (!gd) return;
+    uint32_t itH = mem_.read32(gd + 6);
+    if (!itH) return;
+    if (mem_.getHandleSize(itH) < 6u + 4096u) {
+        if (!mem_.setHandleSize(itH, 6u + 4096u)) return;
+    }
+    uint32_t p = mem_.derefHandle(itH);
+    if (!p) return;
+    mem_.write32(p + 0, activeClutSeed_);
+    mem_.write16(p + 4, 4); // 4-bit resolution (4096 entries)
+    mem_.writeBytes(p + 6, invTable444_.data(), 4096);
+}
+
+void ColorQD::syncClutToMemory(bool force) {
+    uint32_t gdH = currentGDevice();
+    uint32_t cTabH = mainClutHandle_;
+    if (gdH) {
+        uint32_t gd = mem_.derefHandle(gdH);
+        if (gd) {
+            uint32_t pmH = mem_.read32(gd + 22);
+            if (pmH) {
+                uint32_t pm = mem_.derefHandle(pmH);
+                if (pm && mem_.read32(pm + 42)) cTabH = mem_.read32(pm + 42);
+            }
+        }
+    }
+    if (!cTabH) {
+        if (force) pushActiveClutToMemory();
+        return;
+    }
+    uint32_t p = mem_.derefHandle(cTabH);
+    if (!p) return;
+    uint32_t seed = mem_.read32(p + 0);
+    if (!force && invTableValid_ && seed == activeClutSeed_) return;
+
+    readColorTable(cTabH, activeClut_.data(), activeClutCount_, &activeClutSeed_);
+    buildInvTable444(activeClut_.data(), activeClutCount_, invTable444_.data());
+    invTableValid_ = true;
+    updateGDITableInRam();
+    if (gdH == mainGDeviceHandle_ || cTabH == mainClutHandle_) {
+        pushActiveClutToMemory();
+    }
+}
+
+void ColorQD::ensureActiveClutSynced() {
+    syncClutToMemory(false);
+}
+
+void ColorQD::makeITable(uint32_t cTabH, uint32_t iTabH, int16_t res) {
+    if (!cTabH || !iTabH) return;
+    MacRGB16 clut[256];
+    int count = 256;
+    uint32_t seed = 0;
+    if (!readColorTable(cTabH, clut, count, &seed)) return;
+
+    int rBits = std::clamp<int>(res, 3, 5);
+    if (rBits == 4) {
+        uint8_t tbl[4096];
+        buildInvTable444(clut, count, tbl);
+        if (mem_.setHandleSize(iTabH, 6u + 4096u)) {
+            uint32_t p = mem_.derefHandle(iTabH);
+            mem_.write32(p + 0, seed);
+            mem_.write16(p + 4, 4);
+            mem_.writeBytes(p + 6, tbl, 4096);
+        }
+    } else {
+        int dim = 1 << rBits;
+        uint32_t total = static_cast<uint32_t>(dim * dim * dim);
+        if (!mem_.setHandleSize(iTabH, 6u + total)) return;
+        uint32_t p = mem_.derefHandle(iTabH);
+        mem_.write32(p + 0, seed);
+        mem_.write16(p + 4, static_cast<uint16_t>(rBits));
+        std::vector<uint8_t> tbl(total);
+        int cr[256], cg[256], cb[256];
+        for (int i = 0; i < count; ++i) {
+            cr[i] = clut[i].r >> 8; cg[i] = clut[i].g >> 8; cb[i] = clut[i].b >> 8;
+        }
+        int scale = 255 / (dim - 1);
+        for (int r = 0; r < dim; ++r) {
+            int rv = r * scale;
+            for (int g = 0; g < dim; ++g) {
+                int gv = g * scale;
+                for (int b = 0; b < dim; ++b) {
+                    int bv = b * scale;
+                    int bestD = 0x7FFFFFFF;
+                    uint8_t bestI = 0;
+                    for (int i = 0; i < count; ++i) {
+                        int dr = rv - cr[i], dg = gv - cg[i], db = bv - cb[i];
+                        int d = dr * dr + dg * dg + db * db;
+                        if (d < bestD) { bestD = d; bestI = static_cast<uint8_t>(i); if (d == 0) break; }
+                    }
+                    tbl[static_cast<size_t>((r << (2 * rBits)) | (g << rBits) | b)] = bestI;
+                }
+            }
+        }
+        mem_.writeBytes(p + 6, tbl.data(), total);
+    }
+    lastQDErr_ = 0;
+}
+
+uint32_t ColorQD::color2Index(MacRGB16 rgb) {
+    ensureActiveClutSynced();
+    return lookupInvTable444(invTable444_.data(), rgb);
+}
+
+MacRGB16 ColorQD::index2Color(uint32_t index) {
+    ensureActiveClutSynced();
+    if (index < static_cast<uint32_t>(activeClutCount_)) {
+        return activeClut_[index];
+    }
+    return {0, 0, 0};
+}
+
+bool ColorQD::realColor(MacRGB16 rgb) {
+    uint32_t idx = color2Index(rgb);
+    MacRGB16 got = activeClut_[idx];
+    return (got.r >> 12) == (rgb.r >> 12) &&
+           (got.g >> 12) == (rgb.g >> 12) &&
+           (got.b >> 12) == (rgb.b >> 12);
+}
+
+void ColorQD::invertColor(MacRGB16& rgb) {
+    rgb.r = static_cast<uint16_t>(0xFFFFu - rgb.r);
+    rgb.g = static_cast<uint16_t>(0xFFFFu - rgb.g);
+    rgb.b = static_cast<uint16_t>(0xFFFFu - rgb.b);
+}
+
+void ColorQD::setEntries(int16_t start, int16_t count, uint32_t aTablePtr) {
+    if (!aTablePtr || count < 0) return;
+    uint32_t gdH = currentGDevice();
+    uint32_t cTabH = mainClutHandle_;
+    if (gdH) {
+        uint32_t gd = mem_.derefHandle(gdH);
+        if (gd) {
+            uint32_t pmH = mem_.read32(gd + 22);
+            if (pmH) {
+                uint32_t pm = mem_.derefHandle(pmH);
+                if (pm && mem_.read32(pm + 42)) cTabH = mem_.read32(pm + 42);
+            }
+        }
+    }
+    if (!cTabH) return;
+    uint32_t cp = mem_.derefHandle(cTabH);
+    if (!cp) return;
+    int ctMax = static_cast<int>(static_cast<int16_t>(mem_.read16(cp + 6))) + 1;
+    if (ctMax <= 0) return;
+
+    int n = static_cast<int>(count) + 1;
+    for (int i = 0; i < n; ++i) {
+        uint32_t src = aTablePtr + static_cast<uint32_t>(i) * 8u;
+        int16_t specVal = static_cast<int16_t>(mem_.read16(src + 0));
+        uint16_t r = mem_.read16(src + 2);
+        uint16_t g = mem_.read16(src + 4);
+        uint16_t b = mem_.read16(src + 6);
+        int dstSlot = (start >= 0) ? (start + i) : specVal;
+        if (dstSlot >= 0 && dstSlot < ctMax) {
+            uint32_t dst = cp + 8u + static_cast<uint32_t>(dstSlot) * 8u;
+            mem_.write16(dst + 0, static_cast<uint16_t>(dstSlot));
+            mem_.write16(dst + 2, r);
+            mem_.write16(dst + 4, g);
+            mem_.write16(dst + 6, b);
+        }
+    }
+    mem_.write32(cp + 0, nextCTSeed());
+    syncClutToMemory(true);
+    lastQDErr_ = 0;
+}
+
+void ColorQD::saveEntries(uint32_t srcTableH, uint32_t resultTableH, uint32_t selectionPtr) {
+    if (!resultTableH) return;
+    if (!srcTableH) srcTableH = mainClutHandle_;
+    if (!srcTableH) return;
+    uint32_t sp = mem_.derefHandle(srcTableH);
+    uint32_t dp = mem_.derefHandle(resultTableH);
+    if (!sp || !dp) return;
+    int srcCount = static_cast<int>(static_cast<int16_t>(mem_.read16(sp + 6))) + 1;
+    int dstCount = static_cast<int>(static_cast<int16_t>(mem_.read16(dp + 6))) + 1;
+    int n = std::min(srcCount, dstCount);
+    for (int i = 0; i < n; ++i) {
+        uint32_t se = sp + 8u + static_cast<uint32_t>(i) * 8u;
+        uint32_t de = dp + 8u + static_cast<uint32_t>(i) * 8u;
+        mem_.write16(de + 0, static_cast<uint16_t>(i));
+        mem_.write16(de + 2, mem_.read16(se + 2));
+        mem_.write16(de + 4, mem_.read16(se + 4));
+        mem_.write16(de + 6, mem_.read16(se + 6));
+    }
+    (void)selectionPtr;
+    lastQDErr_ = 0;
+}
+
+void ColorQD::restoreEntries(uint32_t srcTableH, uint32_t dstTableH, uint32_t selectionPtr) {
+    if (!srcTableH) return;
+    if (!dstTableH) dstTableH = mainClutHandle_;
+    if (!dstTableH) return;
+    uint32_t sp = mem_.derefHandle(srcTableH);
+    uint32_t dp = mem_.derefHandle(dstTableH);
+    if (!sp || !dp) return;
+    int srcCount = static_cast<int>(static_cast<int16_t>(mem_.read16(sp + 6))) + 1;
+    int dstCount = static_cast<int>(static_cast<int16_t>(mem_.read16(dp + 6))) + 1;
+    int n = std::min(srcCount, dstCount);
+    for (int i = 0; i < n; ++i) {
+        uint32_t se = sp + 8u + static_cast<uint32_t>(i) * 8u;
+        uint32_t de = dp + 8u + static_cast<uint32_t>(i) * 8u;
+        mem_.write16(de + 2, mem_.read16(se + 2));
+        mem_.write16(de + 4, mem_.read16(se + 4));
+        mem_.write16(de + 6, mem_.read16(se + 6));
+    }
+    mem_.write32(dp + 0, nextCTSeed());
+    if (dstTableH == mainClutHandle_) syncClutToMemory(true);
+    (void)selectionPtr;
+    lastQDErr_ = 0;
+}
+
+// =========================================================================
+// CGrafPort / PixMap / PixPat Lifecycle & Sync
+// =========================================================================
+
+bool ColorQD::isColorPort(uint32_t portPtr) const {
+    if (!portPtr) return false;
+    return (mem_.read16(portPtr + 6) & 0xC000u) == 0xC000u;
+}
+
+uint32_t ColorQD::newPixMap() {
+    uint32_t h = mem_.newHandle(50, true);
+    if (!h) { lastQDErr_ = -108; return 0; }
+    if (mainPixMapHandle_) {
+        copyPixMap(mainPixMapHandle_, h);
+    } else {
+        uint32_t pm = mem_.derefHandle(h);
+        int w = static_cast<int>(mem_.screenWidth());
+        int sh = static_cast<int>(mem_.screenHeight());
+        mem_.write32(pm + 0, mem_.activeScreenBase());
+        mem_.write16(pm + 4, static_cast<uint16_t>(0x8000u | (mem_.activeScreenRowBytes() & 0x3FFFu)));
+        mem_.writeRect(pm + 6, {0, 0, static_cast<int16_t>(sh), static_cast<int16_t>(w)});
+        mem_.write32(pm + 22, 0x00480000u);
+        mem_.write32(pm + 26, 0x00480000u);
+        mem_.write16(pm + 30, 0);
+        mem_.write16(pm + 32, static_cast<uint16_t>(mem_.indexedColorMode() ? 8 : 1));
+        mem_.write16(pm + 34, 1);
+        mem_.write16(pm + 36, static_cast<uint16_t>(mem_.indexedColorMode() ? 8 : 1));
+        mem_.write32(pm + 42, mainClutHandle_);
+    }
+    return h;
+}
+
+void ColorQD::disposePixMap(uint32_t pmH) {
+    pmH &= 0x00FFFFFFu;
+    if (!pmH || pmH == mainPixMapHandle_) return;
+    mem_.disposeHandle(pmH);
+}
+
+void ColorQD::copyPixMap(uint32_t srcPMH, uint32_t dstPMH) {
+    uint32_t sp = mem_.derefHandle(srcPMH);
+    uint32_t dp = mem_.derefHandle(dstPMH);
+    if (sp && dp) mem_.blockMove(sp, dp, 50);
+}
+
+uint32_t ColorQD::newPixPat() {
+    uint32_t h = mem_.newHandle(28, true);
+    if (h) {
+        uint32_t p = mem_.derefHandle(h);
+        mem_.write16(p + 0, 0); // patType = old 1-bit pattern
+        mem_.writeBytes(p + 20, QuickDraw::PAT_BLACK.data(), 8);
+    }
+    return h;
+}
+
+void ColorQD::disposePixPat(uint32_t ppH) {
+    if (ppH) mem_.disposeHandle(ppH);
+}
+
+void ColorQD::makeRGBPat(uint32_t ppH, MacRGB16 rgb) {
+    if (!ppH) return;
+    uint32_t p = mem_.derefHandle(ppH);
+    if (!p) return;
+    mem_.write16(p + 0, 2); // RGB dither PixPat
+    uint32_t pmH = mem_.read32(p + 2);
+    if (!pmH) {
+        pmH = newPixMap();
+        mem_.write32(p + 2, pmH);
+    }
+    if (pmH) {
+        uint32_t cTabH = createColorTableFromRGB(&rgb, 1, 0);
+        mem_.write32(mem_.derefHandle(pmH) + 42, cTabH);
+    }
+    mem_.writeBytes(p + 20, QuickDraw::PAT_BLACK.data(), 8);
+}
+
+void ColorQD::penPixPat(uint32_t portPtr, uint32_t ppH) {
+    if (!portPtr || !isColorPort(portPtr)) return;
+    mem_.write32(portPtr + 58, ppH);
+    if (ppH) {
+        uint32_t p = mem_.derefHandle(ppH);
+        if (p) mem_.readBytes(p + 20, qd_.state().penPat.data(), 8);
+    }
+}
+
+void ColorQD::backPixPat(uint32_t portPtr, uint32_t ppH) {
+    if (!portPtr || !isColorPort(portPtr)) return;
+    mem_.write32(portPtr + 32, ppH);
+    if (ppH) {
+        uint32_t p = mem_.derefHandle(ppH);
+        if (p) mem_.readBytes(p + 20, qd_.state().backPat.data(), 8);
+    }
+}
+
+void ColorQD::initCGrafPort(uint32_t portPtr, const MacRect& bounds, const MacRect& portRect,
+                            uint32_t pixMapH) {
+    if (!portPtr) return;
+    mem_.zeroBytes(portPtr, 108);
+
+    uint32_t pmH = pixMapH ? pixMapH : newPixMap();
+    if (pmH) {
+        uint32_t pm = mem_.derefHandle(pmH);
+        if (pm) {
+            mem_.writeRect(pm + 6, bounds);
+        }
+    }
+
+    uint32_t grafVarsH = mem_.newHandle(30, true);
+    if (grafVarsH) {
+        uint32_t gv = mem_.derefHandle(grafVarsH);
+        mem_.write16(gv + 0, opColor_.r);
+        mem_.write16(gv + 2, opColor_.g);
+        mem_.write16(gv + 4, opColor_.b);
+        mem_.write16(gv + 6, hiliteColor_.r);
+        mem_.write16(gv + 8, hiliteColor_.g);
+        mem_.write16(gv + 10, hiliteColor_.b);
+    }
+
+    uint32_t bkPP   = newPixPat();
+    uint32_t pnPP   = newPixPat();
+    uint32_t fillPP = newPixPat();
+    if (bkPP) mem_.writeBytes(mem_.derefHandle(bkPP) + 20, QuickDraw::PAT_WHITE.data(), 8);
+    if (pnPP) mem_.writeBytes(mem_.derefHandle(pnPP) + 20, QuickDraw::PAT_BLACK.data(), 8);
+    if (fillPP) mem_.writeBytes(mem_.derefHandle(fillPP) + 20, QuickDraw::PAT_BLACK.data(), 8);
+
+    mem_.write16(portPtr + 0, 0);          // device
+    mem_.write32(portPtr + 2, pmH);        // portPixMap
+    mem_.write16(portPtr + 6, 0xC000u);    // portVersion = CGrafPort!
+    mem_.write32(portPtr + 8, grafVarsH);  // grafVars
+    mem_.write16(portPtr + 14, 0x8000u);   // pnLocHFrac
+    mem_.writeRect(portPtr + 16, portRect);
+    mem_.write32(portPtr + 24, createRectRegion(portRect));
+    mem_.write32(portPtr + 28, createRectRegion({-32000, -32000, 32000, 32000}));
+    mem_.write32(portPtr + 32, bkPP);
+    // rgbFgColor (+36) = Black (0,0,0), rgbBkColor (+42) = White (0xFFFF,0xFFFF,0xFFFF)
+    mem_.write16(portPtr + 36, 0);
+    mem_.write16(portPtr + 38, 0);
+    mem_.write16(portPtr + 40, 0);
+    mem_.write16(portPtr + 42, 0xFFFFu);
+    mem_.write16(portPtr + 44, 0xFFFFu);
+    mem_.write16(portPtr + 46, 0xFFFFu);
+    // pnSize (+52) = (1,1), pnMode (+56) = patCopy(8)
+    mem_.write16(portPtr + 52, 1);
+    mem_.write16(portPtr + 54, 1);
+    mem_.write16(portPtr + 56, patCopy);
+    mem_.write32(portPtr + 58, pnPP);
+    mem_.write32(portPtr + 62, fillPP);
+    // txFont (+68) = Chicago, txMode (+72) = srcOr, txSize (+74) = 12
+    mem_.write16(portPtr + 68, FONT_CHICAGO);
+    mem_.write16(portPtr + 72, srcOr);
+    mem_.write16(portPtr + 74, 12);
+    // fgColor (+80) = 255 (black index), bkColor (+84) = 0 (white index)
+    mem_.write32(portPtr + 80, mem_.indexedColorMode() ? 255u : 33u);
+    mem_.write32(portPtr + 84, mem_.indexedColorMode() ? 0u : 30u);
+}
+
+void ColorQD::closeCGrafPort(uint32_t portPtr) {
+    if (!portPtr || !isColorPort(portPtr)) return;
+    uint32_t pmH = mem_.read32(portPtr + 2);
+    uint32_t gvH = mem_.read32(portPtr + 8);
+    uint32_t vis = mem_.read32(portPtr + 24);
+    uint32_t clp = mem_.read32(portPtr + 28);
+    uint32_t bkP = mem_.read32(portPtr + 32);
+    uint32_t pnP = mem_.read32(portPtr + 58);
+    uint32_t flP = mem_.read32(portPtr + 62);
+    if (pmH && pmH != mainPixMapHandle_) mem_.disposeHandle(pmH);
+    if (gvH) mem_.disposeHandle(gvH);
+    if (vis) mem_.disposeHandle(vis);
+    if (clp) mem_.disposeHandle(clp);
+    if (bkP) mem_.disposeHandle(bkP);
+    if (pnP) mem_.disposeHandle(pnP);
+    if (flP) mem_.disposeHandle(flP);
+}
+
+void ColorQD::setCPortPix(uint32_t portPtr, uint32_t pmH) {
+    if (!portPtr || !isColorPort(portPtr)) return;
+    mem_.write32(portPtr + 2, pmH);
+    syncQuickDrawFromPort(portPtr);
+}
+
+MacRect ColorQD::getPortBounds(uint32_t portPtr) const {
+    if (!portPtr) return {0, 0, static_cast<int16_t>(mem_.screenHeight()), static_cast<int16_t>(mem_.screenWidth())};
+    if (isColorPort(portPtr)) {
+        uint32_t pmH = mem_.read32(portPtr + 2);
+        uint32_t pm = mem_.derefHandle(pmH);
+        if (pm) return mem_.readRect(pm + 6);
+        return {0, 0, static_cast<int16_t>(mem_.screenHeight()), static_cast<int16_t>(mem_.screenWidth())};
+    }
+    return mem_.readRect(portPtr + 8);
+}
+
+void ColorQD::setPortBounds(uint32_t portPtr, const MacRect& bounds) {
+    if (!portPtr) return;
+    if (isColorPort(portPtr)) {
+        uint32_t pmH = mem_.read32(portPtr + 2);
+        uint32_t pm = mem_.derefHandle(pmH);
+        if (pm) mem_.writeRect(pm + 6, bounds);
+    } else {
+        mem_.writeRect(portPtr + 8, bounds);
+    }
+}
+
+void ColorQD::setPortPenPat(uint32_t portPtr, const Pattern& pat) {
+    qd_.state().penPat = pat;
+    if (!portPtr) return;
+    if (isColorPort(portPtr)) {
+        uint32_t pnPP = mem_.read32(portPtr + 58);
+        if (!pnPP) { pnPP = newPixPat(); mem_.write32(portPtr + 58, pnPP); }
+        uint32_t p = mem_.derefHandle(pnPP);
+        if (p) {
+            mem_.write16(p + 0, 0);
+            mem_.writeBytes(p + 20, pat.data(), 8);
+        }
+    } else {
+        mem_.writeBytes(portPtr + 58, pat.data(), 8);
+    }
+}
+
+void ColorQD::setPortBackPat(uint32_t portPtr, const Pattern& pat) {
+    qd_.state().backPat = pat;
+    if (!portPtr) return;
+    if (isColorPort(portPtr)) {
+        uint32_t bkPP = mem_.read32(portPtr + 32);
+        if (!bkPP) { bkPP = newPixPat(); mem_.write32(portPtr + 32, bkPP); }
+        uint32_t p = mem_.derefHandle(bkPP);
+        if (p) {
+            mem_.write16(p + 0, 0);
+            mem_.writeBytes(p + 20, pat.data(), 8);
+        }
+    } else {
+        mem_.writeBytes(portPtr + 32, pat.data(), 8);
+    }
+}
+
+void ColorQD::syncQuickDrawFromPort(uint32_t portPtr) {
+    if (!portPtr) return;
+    bool colorPort = isColorPort(portPtr);
+    MacRect bounds{};
+    int surfW = static_cast<int>(mem_.screenWidth());
+    int surfH = static_cast<int>(mem_.screenHeight());
+
+    if (colorPort) {
+        uint32_t pmH = mem_.read32(portPtr + 2);
+        uint32_t pm  = mem_.derefHandle(pmH);
+        if (pm) {
+            uint32_t baseAddr = mem_.read32(pm + 0) & 0x00FFFFFFu;
+            int rb = static_cast<int>(mem_.read16(pm + 4) & 0x3FFFu);
+            bounds = mem_.readRect(pm + 6);
+            int pSize = static_cast<int>(mem_.read16(pm + 32));
+            if (pSize != 1 && pSize != 2 && pSize != 4 && pSize != 8 && pSize != 16 && pSize != 32) {
+                pSize = mem_.indexedColorMode() ? 8 : 1;
+            }
+            surfW = std::max(1, bounds.width());
+            surfH = std::max(1, bounds.height());
+            bool isScr = (baseAddr == COLOR_VRAM_BASE || baseAddr == mem_.screenBase());
+            if (baseAddr != 0 && rb > 0) {
+                qd_.setTargetSurface({true, baseAddr, rb, pSize, bounds, isScr});
+            } else {
+                qd_.clearTargetSurface();
+            }
+        } else {
+            bounds = {0, 0, static_cast<int16_t>(surfH), static_cast<int16_t>(surfW)};
+            qd_.clearTargetSurface();
+        }
+    } else {
+        uint32_t baseAddr = mem_.read32(portPtr + 2) & 0x00FFFFFFu;
+        int rb = static_cast<int>(mem_.read16(portPtr + 6) & 0x3FFFu);
+        bounds = mem_.readRect(portPtr + 8);
+        bool isOffscreen = (baseAddr != 0 && baseAddr != mem_.screenBase() &&
+                            baseAddr != COLOR_VRAM_BASE && rb > 0);
+        if (isOffscreen) {
+            surfW = std::max(1, bounds.width());
+            surfH = std::max(1, bounds.height());
+            qd_.setTargetSurface({true, baseAddr, rb, 1, bounds, false});
+        } else {
+            qd_.clearTargetSurface();
+        }
+    }
+
+    MacRect portRect = mem_.readRect(portPtr + 16);
+    qd_.setOrigin(static_cast<int16_t>(-bounds.left), static_cast<int16_t>(-bounds.top));
+
+    MacRect gPort = {
+        static_cast<int16_t>(portRect.top - bounds.top),
+        static_cast<int16_t>(portRect.left - bounds.left),
+        static_cast<int16_t>(portRect.bottom - bounds.top),
+        static_cast<int16_t>(portRect.right - bounds.left)
+    };
+    MacRect clip = {
+        std::max<int16_t>(0, gPort.top),
+        std::max<int16_t>(0, gPort.left),
+        std::min<int16_t>(static_cast<int16_t>(surfH), gPort.bottom),
+        std::min<int16_t>(static_cast<int16_t>(surfW), gPort.right)
+    };
+
+    auto intersectRgnBBox = [&](uint32_t rgnH) {
+        if (!rgnH) return;
+        MacRect r = regionBBox(rgnH);
+        MacRect gr = {
+            static_cast<int16_t>(r.top - bounds.top),
+            static_cast<int16_t>(r.left - bounds.left),
+            static_cast<int16_t>(r.bottom - bounds.top),
+            static_cast<int16_t>(r.right - bounds.left)
+        };
+        clip.top    = std::max(clip.top, gr.top);
+        clip.left   = std::max(clip.left, gr.left);
+        clip.bottom = std::min(clip.bottom, gr.bottom);
+        clip.right  = std::min(clip.right, gr.right);
+    };
+    intersectRgnBBox(mem_.read32(portPtr + 24)); // visRgn
+    intersectRgnBBox(mem_.read32(portPtr + 28)); // clipRgn
+    qd_.setClipRect(clip);
+
+    GrafState& s = qd_.state();
+    if (colorPort) {
+        uint32_t bkPP = mem_.read32(portPtr + 32);
+        uint32_t pnPP = mem_.read32(portPtr + 58);
+        if (bkPP && mem_.derefHandle(bkPP)) mem_.readBytes(mem_.derefHandle(bkPP) + 20, s.backPat.data(), 8);
+        else s.backPat = QuickDraw::PAT_WHITE;
+        if (pnPP && mem_.derefHandle(pnPP)) mem_.readBytes(mem_.derefHandle(pnPP) + 20, s.penPat.data(), 8);
+        else s.penPat = QuickDraw::PAT_BLACK;
+
+        MacRGB16 fg16{mem_.read16(portPtr + 36), mem_.read16(portPtr + 38), mem_.read16(portPtr + 40)};
+        MacRGB16 bk16{mem_.read16(portPtr + 42), mem_.read16(portPtr + 44), mem_.read16(portPtr + 46)};
+        s.foreColor = toRGB8(fg16);
+        s.backColor = toRGB8(bk16);
+        s.foreIndex = static_cast<uint8_t>(mem_.read32(portPtr + 80) & 0xFFu);
+        s.backIndex = static_cast<uint8_t>(mem_.read32(portPtr + 84) & 0xFFu);
+    } else {
+        mem_.readBytes(portPtr + 32, s.backPat.data(), 8);
+        mem_.readBytes(portPtr + 58, s.penPat.data(), 8);
+    }
+
+    s.penLoc = mem_.readPoint(portPtr + 48);
+    s.penH = static_cast<int16_t>(mem_.read16(portPtr + 52));
+    s.penW = static_cast<int16_t>(mem_.read16(portPtr + 54));
+    if (s.penW <= 0) s.penW = 1;
+    if (s.penH <= 0) s.penH = 1;
+    s.penMode = static_cast<int16_t>(mem_.read16(portPtr + 56));
+    s.pnVis  = static_cast<int16_t>(mem_.read16(portPtr + 66));
+    s.txFont = static_cast<int16_t>(mem_.read16(portPtr + 68));
+    s.txFace = mem_.read8(portPtr + 70);
+    s.txMode = static_cast<int16_t>(mem_.read16(portPtr + 72));
+    s.txSize = static_cast<int16_t>(mem_.read16(portPtr + 74));
+}
+
+void ColorQD::syncPortFromQuickDraw(uint32_t portPtr) {
+    if (!portPtr) return;
+    const GrafState& s = qd_.state();
+    if (isColorPort(portPtr)) {
+        uint32_t bkPP = mem_.read32(portPtr + 32);
+        uint32_t pnPP = mem_.read32(portPtr + 58);
+        if (bkPP && mem_.derefHandle(bkPP)) mem_.writeBytes(mem_.derefHandle(bkPP) + 20, s.backPat.data(), 8);
+        if (pnPP && mem_.derefHandle(pnPP)) mem_.writeBytes(mem_.derefHandle(pnPP) + 20, s.penPat.data(), 8);
+    } else {
+        mem_.writeBytes(portPtr + 32, s.backPat.data(), 8);
+        mem_.writeBytes(portPtr + 58, s.penPat.data(), 8);
+    }
+    mem_.writePoint(portPtr + 48, s.penLoc);
+    mem_.write16(portPtr + 52, static_cast<uint16_t>(s.penH));
+    mem_.write16(portPtr + 54, static_cast<uint16_t>(s.penW));
+    mem_.write16(portPtr + 56, static_cast<uint16_t>(s.penMode));
+    mem_.write16(portPtr + 66, static_cast<uint16_t>(s.pnVis));
+    mem_.write16(portPtr + 68, static_cast<uint16_t>(s.txFont));
+    mem_.write8(portPtr + 70, s.txFace);
+    mem_.write16(portPtr + 72, static_cast<uint16_t>(s.txMode));
+    mem_.write16(portPtr + 74, static_cast<uint16_t>(s.txSize));
+}
+
+void ColorQD::setRGBForeColor(uint32_t portPtr, MacRGB16 rgb) {
+    uint32_t idx = color2Index(rgb);
+    qd_.state().foreColor = toRGB8(rgb);
+    qd_.state().foreIndex = static_cast<uint8_t>(idx);
+    if (portPtr && isColorPort(portPtr)) {
+        mem_.write16(portPtr + 36, rgb.r);
+        mem_.write16(portPtr + 38, rgb.g);
+        mem_.write16(portPtr + 40, rgb.b);
+        mem_.write32(portPtr + 80, idx);
+    }
+}
+
+void ColorQD::setRGBBackColor(uint32_t portPtr, MacRGB16 rgb) {
+    uint32_t idx = color2Index(rgb);
+    qd_.state().backColor = toRGB8(rgb);
+    qd_.state().backIndex = static_cast<uint8_t>(idx);
+    if (portPtr && isColorPort(portPtr)) {
+        mem_.write16(portPtr + 42, rgb.r);
+        mem_.write16(portPtr + 44, rgb.g);
+        mem_.write16(portPtr + 46, rgb.b);
+        mem_.write32(portPtr + 84, idx);
+    }
+}
+
+MacRGB16 ColorQD::getRGBForeColor(uint32_t portPtr) const {
+    if (portPtr && isColorPort(portPtr)) {
+        return {mem_.read16(portPtr + 36), mem_.read16(portPtr + 38), mem_.read16(portPtr + 40)};
+    }
+    return toRGB16(qd_.state().foreColor);
+}
+
+MacRGB16 ColorQD::getRGBBackColor(uint32_t portPtr) const {
+    if (portPtr && isColorPort(portPtr)) {
+        return {mem_.read16(portPtr + 42), mem_.read16(portPtr + 44), mem_.read16(portPtr + 46)};
+    }
+    return toRGB16(qd_.state().backColor);
+}
+
+void ColorQD::setOldForeColor(uint32_t portPtr, int32_t qdColorId) {
+    RGBColor c = QuickDraw::quickDrawOldColor(qdColorId);
+    setRGBForeColor(portPtr, toRGB16(c));
+}
+
+void ColorQD::setOldBackColor(uint32_t portPtr, int32_t qdColorId) {
+    RGBColor c = QuickDraw::quickDrawOldColor(qdColorId);
+    setRGBBackColor(portPtr, toRGB16(c));
+}
+
+void ColorQD::setOpColor(uint32_t portPtr, MacRGB16 rgb) {
+    opColor_ = rgb;
+    if (portPtr && isColorPort(portPtr)) {
+        uint32_t gvH = mem_.read32(portPtr + 8);
+        uint32_t gv = mem_.derefHandle(gvH);
+        if (gv) {
+            mem_.write16(gv + 0, rgb.r);
+            mem_.write16(gv + 2, rgb.g);
+            mem_.write16(gv + 4, rgb.b);
+        }
+    }
+}
+
+void ColorQD::setHiliteColor(uint32_t portPtr, MacRGB16 rgb) {
+    hiliteColor_ = rgb;
+    if (portPtr && isColorPort(portPtr)) {
+        uint32_t gvH = mem_.read32(portPtr + 8);
+        uint32_t gv = mem_.derefHandle(gvH);
+        if (gv) {
+            mem_.write16(gv + 6, rgb.r);
+            mem_.write16(gv + 8, rgb.g);
+            mem_.write16(gv + 10, rgb.b);
+        }
+    }
+}
+
+// =========================================================================
+// Palette Manager (0xAA90..0xAAA2)
+// =========================================================================
+
+void ColorQD::initPalettes() {
+    windowPalettes_.clear();
+    activePaletteHandle_ = 0;
+}
+
+uint32_t ColorQD::newPalette(int16_t entries, uint32_t srcColorsCTabH, int16_t srcUsage, int16_t srcTolerance) {
+    int n = std::clamp<int>(entries, 0, 256);
+    uint32_t sz = 16u + static_cast<uint32_t>(n) * 16u;
+    uint32_t h = mem_.newHandle(sz, true);
+    if (!h) { lastQDErr_ = -108; return 0; }
+    uint32_t p = mem_.derefHandle(h);
+    mem_.write16(p + 0, static_cast<uint16_t>(n));
+    if (srcColorsCTabH) {
+        cTab2Palette(srcColorsCTabH, h, srcUsage, srcTolerance);
+    } else {
+        for (int i = 0; i < n; ++i) {
+            uint32_t ci = p + 16u + static_cast<uint32_t>(i) * 16u;
+            mem_.write16(ci + 6, static_cast<uint16_t>(srcUsage));
+            mem_.write16(ci + 8, static_cast<uint16_t>(srcTolerance));
+            mem_.write16(ci + 10, static_cast<uint16_t>(i));
+        }
+    }
+    return h;
+}
+
+uint32_t ColorQD::getNewPalette(int16_t paletteID) {
+    if (resLoader_) {
+        std::vector<uint8_t> raw;
+        if (resLoader_(fourCCLocal("pltt"), paletteID, raw) && raw.size() >= 16) {
+            uint32_t h = mem_.newHandle(static_cast<uint32_t>(raw.size()), false);
+            if (h) {
+                mem_.writeBytes(mem_.derefHandle(h), raw.data(), static_cast<uint32_t>(raw.size()));
+                return h;
+            }
+        }
+    }
+    return newPalette(256, mainClutHandle_, 2, 0);
+}
+
+void ColorQD::disposePalette(uint32_t palH) {
+    palH &= 0x00FFFFFFu;
+    if (!palH) return;
+    if (activePaletteHandle_ == palH) activePaletteHandle_ = 0;
+    for (auto it = windowPalettes_.begin(); it != windowPalettes_.end(); ) {
+        if (it->second == palH) it = windowPalettes_.erase(it);
+        else ++it;
+    }
+    mem_.disposeHandle(palH);
+}
+
+void ColorQD::setPalette(uint32_t winPtr, uint32_t palH, bool cUpdates) {
+    (void)cUpdates;
+    winPtr &= 0x00FFFFFFu;
+    palH &= 0x00FFFFFFu;
+    if (winPtr) {
+        if (palH) windowPalettes_[winPtr] = palH;
+        else      windowPalettes_.erase(winPtr);
+    }
+    if (palH) {
+        uint32_t p = mem_.derefHandle(palH);
+        if (p) mem_.write32(p + 2, winPtr);
+    }
+}
+
+void ColorQD::nSetPalette(uint32_t winPtr, uint32_t palH, int16_t nCUpdates) {
+    setPalette(winPtr, palH, nCUpdates != 0);
+}
+
+uint32_t ColorQD::getPalette(uint32_t winPtr) const {
+    auto it = windowPalettes_.find(winPtr & 0x00FFFFFFu);
+    return (it != windowPalettes_.end()) ? it->second : 0;
+}
+
+void ColorQD::applyPaletteToMainDevice(uint32_t palH) {
+    if (!palH || !mainClutHandle_) return;
+    uint32_t pp = mem_.derefHandle(palH);
+    uint32_t cp = mem_.derefHandle(mainClutHandle_);
+    if (!pp || !cp) return;
+
+    int pmEntries = static_cast<int>(mem_.read16(pp + 0));
+    int ctMax = static_cast<int>(static_cast<int16_t>(mem_.read16(cp + 6))) + 1;
+    int n = std::min(pmEntries, std::min(ctMax, 256));
+    if (n <= 0) return;
+
+    for (int i = 0; i < n; ++i) {
+        uint32_t ci = pp + 16u + static_cast<uint32_t>(i) * 16u;
+        uint16_t r = mem_.read16(ci + 0);
+        uint16_t g = mem_.read16(ci + 2);
+        uint16_t b = mem_.read16(ci + 4);
+        uint16_t usage = mem_.read16(ci + 6);
+        // Skip entries explicitly inhibited for 8-bit color (pmInhibitC8 = 0x0400)
+        if (usage & 0x0400u) continue;
+        // Write into CLUT slot i (record assigned slot in ciDataFields[0])
+        mem_.write16(ci + 10, static_cast<uint16_t>(i));
+        uint32_t de = cp + 8u + static_cast<uint32_t>(i) * 8u;
+        mem_.write16(de + 0, static_cast<uint16_t>(i));
+        mem_.write16(de + 2, r);
+        mem_.write16(de + 4, g);
+        mem_.write16(de + 6, b);
+    }
+    mem_.write32(cp + 0, nextCTSeed());
+    activePaletteHandle_ = palH;
+    syncClutToMemory(true);
+}
+
+void ColorQD::activatePalette(uint32_t winPtr) {
+    uint32_t palH = getPalette(winPtr);
+    if (palH) {
+        applyPaletteToMainDevice(palH);
+    }
+}
+
+void ColorQD::pmForeColor(uint32_t portPtr, int16_t dstEntry) {
+    uint32_t palH = getPalette(portPtr);
+    if (!palH) palH = activePaletteHandle_;
+    if (palH) {
+        uint32_t pp = mem_.derefHandle(palH);
+        int n = pp ? static_cast<int>(mem_.read16(pp + 0)) : 0;
+        if (pp && dstEntry >= 0 && dstEntry < n) {
+            uint32_t ci = pp + 16u + static_cast<uint32_t>(dstEntry) * 16u;
+            MacRGB16 rgb{mem_.read16(ci + 0), mem_.read16(ci + 2), mem_.read16(ci + 4)};
+            uint8_t idx = static_cast<uint8_t>(dstEntry & 0xFF);
+            qd_.state().foreColor = toRGB8(rgb);
+            qd_.state().foreIndex = idx;
+            if (portPtr && isColorPort(portPtr)) {
+                mem_.write16(portPtr + 36, rgb.r);
+                mem_.write16(portPtr + 38, rgb.g);
+                mem_.write16(portPtr + 40, rgb.b);
+                mem_.write32(portPtr + 80, idx);
+                uint32_t gvH = mem_.read32(portPtr + 8);
+                if (uint32_t gv = mem_.derefHandle(gvH)) {
+                    mem_.write16(gv + 16, static_cast<uint16_t>(dstEntry));
+                }
+            }
+            return;
+        }
+    }
+    // Fallback: direct CLUT entry
+    uint8_t idx = static_cast<uint8_t>(dstEntry & 0xFF);
+    MacRGB16 rgb = index2Color(idx);
+    qd_.state().foreColor = toRGB8(rgb);
+    qd_.state().foreIndex = idx;
+    if (portPtr && isColorPort(portPtr)) {
+        mem_.write16(portPtr + 36, rgb.r);
+        mem_.write16(portPtr + 38, rgb.g);
+        mem_.write16(portPtr + 40, rgb.b);
+        mem_.write32(portPtr + 80, idx);
+    }
+}
+
+void ColorQD::pmBackColor(uint32_t portPtr, int16_t dstEntry) {
+    uint32_t palH = getPalette(portPtr);
+    if (!palH) palH = activePaletteHandle_;
+    if (palH) {
+        uint32_t pp = mem_.derefHandle(palH);
+        int n = pp ? static_cast<int>(mem_.read16(pp + 0)) : 0;
+        if (pp && dstEntry >= 0 && dstEntry < n) {
+            uint32_t ci = pp + 16u + static_cast<uint32_t>(dstEntry) * 16u;
+            MacRGB16 rgb{mem_.read16(ci + 0), mem_.read16(ci + 2), mem_.read16(ci + 4)};
+            uint8_t idx = static_cast<uint8_t>(dstEntry & 0xFF);
+            qd_.state().backColor = toRGB8(rgb);
+            qd_.state().backIndex = idx;
+            if (portPtr && isColorPort(portPtr)) {
+                mem_.write16(portPtr + 42, rgb.r);
+                mem_.write16(portPtr + 44, rgb.g);
+                mem_.write16(portPtr + 46, rgb.b);
+                mem_.write32(portPtr + 84, idx);
+                uint32_t gvH = mem_.read32(portPtr + 8);
+                if (uint32_t gv = mem_.derefHandle(gvH)) {
+                    mem_.write16(gv + 22, static_cast<uint16_t>(dstEntry));
+                }
+            }
+            return;
+        }
+    }
+    uint8_t idx = static_cast<uint8_t>(dstEntry & 0xFF);
+    MacRGB16 rgb = index2Color(idx);
+    qd_.state().backColor = toRGB8(rgb);
+    qd_.state().backIndex = idx;
+    if (portPtr && isColorPort(portPtr)) {
+        mem_.write16(portPtr + 42, rgb.r);
+        mem_.write16(portPtr + 44, rgb.g);
+        mem_.write16(portPtr + 46, rgb.b);
+        mem_.write32(portPtr + 84, idx);
+    }
+}
+
+void ColorQD::animateEntry(uint32_t winPtr, int16_t dstEntry, MacRGB16 srcRGB) {
+    uint32_t palH = getPalette(winPtr);
+    if (palH) setEntryColor(palH, dstEntry, srcRGB);
+    if (dstEntry >= 0 && dstEntry < 256 && mainClutHandle_) {
+        uint32_t cp = mem_.derefHandle(mainClutHandle_);
+        int ctMax = cp ? (static_cast<int>(static_cast<int16_t>(mem_.read16(cp + 6))) + 1) : 0;
+        if (cp && dstEntry < ctMax) {
+            uint32_t de = cp + 8u + static_cast<uint32_t>(dstEntry) * 8u;
+            mem_.write16(de + 2, srcRGB.r);
+            mem_.write16(de + 4, srcRGB.g);
+            mem_.write16(de + 6, srcRGB.b);
+            mem_.write32(cp + 0, nextCTSeed());
+        }
+        activeClut_[dstEntry] = srcRGB;
+        mem_.setClutEntry(static_cast<uint8_t>(dstEntry),
+                          static_cast<uint8_t>(srcRGB.r >> 8),
+                          static_cast<uint8_t>(srcRGB.g >> 8),
+                          static_cast<uint8_t>(srcRGB.b >> 8));
+        invTableValid_ = false;
+    }
+}
+
+void ColorQD::animatePalette(uint32_t winPtr, uint32_t srcCTabH, int16_t srcIndex,
+                             int16_t dstEntry, int16_t dstLength) {
+    if (!srcCTabH || dstLength <= 0) return;
+    uint32_t sp = mem_.derefHandle(srcCTabH);
+    if (!sp) return;
+    int srcCount = static_cast<int>(static_cast<int16_t>(mem_.read16(sp + 6))) + 1;
+    uint32_t palH = getPalette(winPtr);
+    uint32_t cp = mainClutHandle_ ? mem_.derefHandle(mainClutHandle_) : 0;
+    int ctMax = cp ? (static_cast<int>(static_cast<int16_t>(mem_.read16(cp + 6))) + 1) : 0;
+
+    for (int i = 0; i < dstLength; ++i) {
+        int si = srcIndex + i;
+        int di = dstEntry + i;
+        if (si < 0 || si >= srcCount || di < 0 || di >= 256) continue;
+        uint32_t se = sp + 8u + static_cast<uint32_t>(si) * 8u;
+        MacRGB16 rgb{mem_.read16(se + 2), mem_.read16(se + 4), mem_.read16(se + 6)};
+        if (palH) setEntryColor(palH, static_cast<int16_t>(di), rgb);
+        if (cp && di < ctMax) {
+            uint32_t de = cp + 8u + static_cast<uint32_t>(di) * 8u;
+            mem_.write16(de + 2, rgb.r);
+            mem_.write16(de + 4, rgb.g);
+            mem_.write16(de + 6, rgb.b);
+        }
+        activeClut_[di] = rgb;
+    }
+    if (cp) mem_.write32(cp + 0, nextCTSeed());
+    pushActiveClutToMemory();
+    invTableValid_ = false;
+}
+
+MacRGB16 ColorQD::getEntryColor(uint32_t palH, int16_t entry) const {
+    if (!palH) return {0, 0, 0};
+    uint32_t p = mem_.derefHandle(palH);
+    if (!p) return {0, 0, 0};
+    int n = static_cast<int>(mem_.read16(p + 0));
+    if (entry < 0 || entry >= n) return {0, 0, 0};
+    uint32_t ci = p + 16u + static_cast<uint32_t>(entry) * 16u;
+    return {mem_.read16(ci + 0), mem_.read16(ci + 2), mem_.read16(ci + 4)};
+}
+
+void ColorQD::setEntryColor(uint32_t palH, int16_t entry, MacRGB16 rgb) {
+    if (!palH) return;
+    uint32_t p = mem_.derefHandle(palH);
+    if (!p) return;
+    int n = static_cast<int>(mem_.read16(p + 0));
+    if (entry < 0 || entry >= n) return;
+    uint32_t ci = p + 16u + static_cast<uint32_t>(entry) * 16u;
+    mem_.write16(ci + 0, rgb.r);
+    mem_.write16(ci + 2, rgb.g);
+    mem_.write16(ci + 4, rgb.b);
+}
+
+void ColorQD::getEntryUsage(uint32_t palH, int16_t entry, int16_t& usage, int16_t& tolerance) const {
+    usage = 0; tolerance = 0;
+    if (!palH) return;
+    uint32_t p = mem_.derefHandle(palH);
+    if (!p) return;
+    int n = static_cast<int>(mem_.read16(p + 0));
+    if (entry < 0 || entry >= n) return;
+    uint32_t ci = p + 16u + static_cast<uint32_t>(entry) * 16u;
+    usage     = static_cast<int16_t>(mem_.read16(ci + 6));
+    tolerance = static_cast<int16_t>(mem_.read16(ci + 8));
+}
+
+void ColorQD::setEntryUsage(uint32_t palH, int16_t entry, int16_t usage, int16_t tolerance) {
+    if (!palH) return;
+    uint32_t p = mem_.derefHandle(palH);
+    if (!p) return;
+    int n = static_cast<int>(mem_.read16(p + 0));
+    if (entry < 0 || entry >= n) return;
+    uint32_t ci = p + 16u + static_cast<uint32_t>(entry) * 16u;
+    mem_.write16(ci + 6, static_cast<uint16_t>(usage));
+    mem_.write16(ci + 8, static_cast<uint16_t>(tolerance));
+}
+
+void ColorQD::cTab2Palette(uint32_t srcCTabH, uint32_t dstPalH, int16_t srcUsage, int16_t srcTolerance) {
+    if (!srcCTabH || !dstPalH) return;
+    MacRGB16 rgb[256];
+    int count = 0;
+    if (!readColorTable(srcCTabH, rgb, count)) return;
+    uint32_t sz = 16u + static_cast<uint32_t>(count) * 16u;
+    if (!mem_.setHandleSize(dstPalH, sz)) return;
+    uint32_t p = mem_.derefHandle(dstPalH);
+    mem_.write16(p + 0, static_cast<uint16_t>(count));
+    for (int i = 0; i < count; ++i) {
+        uint32_t ci = p + 16u + static_cast<uint32_t>(i) * 16u;
+        mem_.write16(ci + 0, rgb[i].r);
+        mem_.write16(ci + 2, rgb[i].g);
+        mem_.write16(ci + 4, rgb[i].b);
+        mem_.write16(ci + 6, static_cast<uint16_t>(srcUsage));
+        mem_.write16(ci + 8, static_cast<uint16_t>(srcTolerance));
+        mem_.write16(ci + 10, static_cast<uint16_t>(i));
+        mem_.write32(ci + 12, 0);
+    }
+}
+
+void ColorQD::palette2CTab(uint32_t srcPalH, uint32_t dstCTabH) {
+    if (!srcPalH || !dstCTabH) return;
+    uint32_t pp = mem_.derefHandle(srcPalH);
+    if (!pp) return;
+    int n = std::clamp<int>(static_cast<int>(mem_.read16(pp + 0)), 1, 256);
+    if (!mem_.setHandleSize(dstCTabH, 8u + static_cast<uint32_t>(n) * 8u)) return;
+    uint32_t cp = mem_.derefHandle(dstCTabH);
+    mem_.write32(cp + 0, nextCTSeed());
+    mem_.write16(cp + 4, 0);
+    mem_.write16(cp + 6, static_cast<uint16_t>(n - 1));
+    for (int i = 0; i < n; ++i) {
+        uint32_t ci = pp + 16u + static_cast<uint32_t>(i) * 16u;
+        uint32_t ce = cp + 8u + static_cast<uint32_t>(i) * 8u;
+        mem_.write16(ce + 0, static_cast<uint16_t>(i));
+        mem_.write16(ce + 2, mem_.read16(ci + 0));
+        mem_.write16(ce + 4, mem_.read16(ci + 2));
+        mem_.write16(ce + 6, mem_.read16(ci + 4));
+    }
+}
+
+void ColorQD::copyPalette(uint32_t srcPalH, uint32_t dstPalH, int16_t srcEntry,
+                          int16_t dstEntry, int16_t dstLength) {
+    if (!srcPalH || !dstPalH || dstLength <= 0) return;
+    uint32_t sp = mem_.derefHandle(srcPalH);
+    uint32_t dp = mem_.derefHandle(dstPalH);
+    if (!sp || !dp) return;
+    int sN = static_cast<int>(mem_.read16(sp + 0));
+    int dN = static_cast<int>(mem_.read16(dp + 0));
+    for (int i = 0; i < dstLength; ++i) {
+        int si = srcEntry + i, di = dstEntry + i;
+        if (si < 0 || si >= sN || di < 0 || di >= dN) continue;
+        mem_.blockMove(sp + 16u + static_cast<uint32_t>(si) * 16u,
+                       dp + 16u + static_cast<uint32_t>(di) * 16u, 16);
+    }
+}
+
+void ColorQD::saveFore(uint32_t portPtr, uint32_t colorSpecPtr) {
+    if (!colorSpecPtr) return;
+    MacRGB16 rgb = getRGBForeColor(portPtr);
+    uint16_t val = qd_.state().foreIndex;
+    if (portPtr && isColorPort(portPtr)) {
+        uint32_t gvH = mem_.read32(portPtr + 8);
+        if (uint32_t gv = mem_.derefHandle(gvH)) val = mem_.read16(gv + 16);
+    }
+    mem_.write16(colorSpecPtr + 0, val);
+    mem_.write16(colorSpecPtr + 2, rgb.r);
+    mem_.write16(colorSpecPtr + 4, rgb.g);
+    mem_.write16(colorSpecPtr + 6, rgb.b);
+}
+
+void ColorQD::restoreFore(uint32_t portPtr, uint32_t colorSpecPtr) {
+    if (!colorSpecPtr) return;
+    MacRGB16 rgb{mem_.read16(colorSpecPtr + 2), mem_.read16(colorSpecPtr + 4), mem_.read16(colorSpecPtr + 6)};
+    setRGBForeColor(portPtr, rgb);
+}
+
+void ColorQD::saveBack(uint32_t portPtr, uint32_t colorSpecPtr) {
+    if (!colorSpecPtr) return;
+    MacRGB16 rgb = getRGBBackColor(portPtr);
+    uint16_t val = qd_.state().backIndex;
+    if (portPtr && isColorPort(portPtr)) {
+        uint32_t gvH = mem_.read32(portPtr + 8);
+        if (uint32_t gv = mem_.derefHandle(gvH)) val = mem_.read16(gv + 22);
+    }
+    mem_.write16(colorSpecPtr + 0, val);
+    mem_.write16(colorSpecPtr + 2, rgb.r);
+    mem_.write16(colorSpecPtr + 4, rgb.g);
+    mem_.write16(colorSpecPtr + 6, rgb.b);
+}
+
+void ColorQD::restoreBack(uint32_t portPtr, uint32_t colorSpecPtr) {
+    if (!colorSpecPtr) return;
+    MacRGB16 rgb{mem_.read16(colorSpecPtr + 2), mem_.read16(colorSpecPtr + 4), mem_.read16(colorSpecPtr + 6)};
+    setRGBBackColor(portPtr, rgb);
+}
+
+// =========================================================================
+// Multi-Depth CopyBits / CopyMask / CopyDeepMask / PlotCIcon Engine
+// =========================================================================
+
+ResolvedPixMap ColorQD::resolveBitOrPixMap(uint32_t bitsPtr) const {
+    ResolvedPixMap out;
+    bitsPtr &= 0x00FFFFFFu;
+    if (!bitsPtr) return out;
+
+    uint16_t rbWord = mem_.read16(bitsPtr + 4);
+    if ((rbWord & 0xC000u) == 0xC000u) {
+        // CGrafPort->portBits passed by address: first 4 bytes are PixMapHandle!
+        uint32_t pmH = mem_.read32(bitsPtr) & 0x00FFFFFFu;
+        uint32_t pm  = mem_.derefHandle(pmH);
+        if (!pm) return out;
+        out.handle = pmH;
+        bitsPtr = pm;
+        rbWord = mem_.read16(bitsPtr + 4);
+    }
+
+    if ((rbWord & 0x8000u) != 0) {
+        out.isPixMap  = true;
+        out.baseAddr  = mem_.read32(bitsPtr + 0) & 0x00FFFFFFu;
+        out.rowBytes  = static_cast<int>(rbWord & 0x3FFFu);
+        out.bounds    = mem_.readRect(bitsPtr + 6);
+        out.pixelType = static_cast<int>(mem_.read16(bitsPtr + 30));
+        out.pixelSize = static_cast<int>(mem_.read16(bitsPtr + 32));
+        out.cmpCount  = static_cast<int>(mem_.read16(bitsPtr + 34));
+        out.cmpSize   = static_cast<int>(mem_.read16(bitsPtr + 36));
+        out.pmTable   = mem_.read32(bitsPtr + 42) & 0x00FFFFFFu;
+        if (out.pixelSize != 1 && out.pixelSize != 2 && out.pixelSize != 4 &&
+            out.pixelSize != 8 && out.pixelSize != 16 && out.pixelSize != 32) {
+            out.pixelSize = 8;
+        }
+    } else {
+        out.isPixMap  = false;
+        out.baseAddr  = mem_.read32(bitsPtr + 0) & 0x00FFFFFFu;
+        out.rowBytes  = static_cast<int>(rbWord & 0x3FFFu);
+        out.bounds    = mem_.readRect(bitsPtr + 6);
+        out.pixelType = 0;
+        out.pixelSize = 1;
+        out.cmpCount  = 1;
+        out.cmpSize   = 1;
+        out.pmTable   = 0;
+    }
+    return out;
+}
+
+void ColorQD::blitCore(uint32_t currentPort,
+                       const uint8_t* srcHostPtr, uint32_t srcBaseAddr, int srcRowBytes, int srcPixelSize,
+                       const MacRect& srcBounds,
+                       const MacRGB16* srcClut, int srcClutCount, bool srcClutIdentity,
+                       const ResolvedPixMap& dst,
+                       const MacRect& srcRect, const MacRect& dstRect,
+                       int16_t mode,
+                       uint32_t maskRgnH, const uint8_t* maskRgnBytes, size_t maskRgnLen,
+                       const uint8_t* maskHostPtr, uint32_t maskBaseAddr, int maskRowBytes, int maskPixelSize,
+                       const MacRect& maskBounds, const MacRect& maskRect, bool hasMaskBits) {
+    if (srcRect.empty() || dstRect.empty() || srcRowBytes <= 0 || dst.rowBytes <= 0) return;
+    if (!srcHostPtr && srcBaseAddr == 0) return;
+    if (dst.baseAddr == 0) return;
+
+    // Legacy 1-bit -> 1-bit screen path when NOT in 8-bit indexed mode
+    if (!mem_.indexedColorMode() && !dst.isPixMap && srcPixelSize == 1 && dst.pixelSize == 1 &&
+        !srcHostPtr && !hasMaskBits && !maskRgnH && !maskRgnBytes &&
+        dst.baseAddr == mem_.screenBase()) {
+        syncQuickDrawFromPort(currentPort);
+        qd_.copyBits(srcBaseAddr, static_cast<int16_t>(srcRowBytes), srcBounds,
+                     dst.baseAddr, static_cast<int16_t>(dst.rowBytes), dst.bounds,
+                     srcRect, dstRect, mode);
+        return;
+    }
+
+    ensureActiveClutSynced();
+
+    int sw = srcRect.width();
+    int sh = srcRect.height();
+    int dw = dstRect.width();
+    int dh = dstRect.height();
+    int mw = hasMaskBits ? maskRect.width() : 0;
+    int mh = hasMaskBits ? maskRect.height() : 0;
+
+    int dstSurfW = dst.bounds.width();
+    int dstSurfH = dst.bounds.height();
+    if (dstSurfW <= 0) dstSurfW = (dst.rowBytes * 8) / std::max(1, dst.pixelSize);
+    if (dstSurfH <= 0) dstSurfH = std::max(1, dstRect.bottom - dst.bounds.top);
+
+    // Destination clip rect in destination surface coordinates [0..dstSurfW, 0..dstSurfH]
+    int clipL = 0, clipT = 0, clipR = dstSurfW, clipB = dstSurfH;
+
+    // If destination is the current port's surface, intersect with portRect, visRgn, clipRgn!
+    uint32_t curClipRgnH = 0, curVisRgnH = 0;
+    bool dstMatchesCurPort = false;
+    if (currentPort) {
+        ResolvedPixMap curPM = resolveBitOrPixMap(currentPort + 2);
+        if (curPM.baseAddr == dst.baseAddr) {
+            dstMatchesCurPort = true;
+            MacRect pr = mem_.readRect(currentPort + 16);
+            clipL = std::max<int>(clipL, pr.left - dst.bounds.left);
+            clipT = std::max<int>(clipT, pr.top - dst.bounds.top);
+            clipR = std::min<int>(clipR, pr.right - dst.bounds.left);
+            clipB = std::min<int>(clipB, pr.bottom - dst.bounds.top);
+
+            curVisRgnH = mem_.read32(currentPort + 24);
+            if (curVisRgnH) {
+                MacRect vr = regionBBox(curVisRgnH);
+                clipL = std::max<int>(clipL, vr.left - dst.bounds.left);
+                clipT = std::max<int>(clipT, vr.top - dst.bounds.top);
+                clipR = std::min<int>(clipR, vr.right - dst.bounds.left);
+                clipB = std::min<int>(clipB, vr.bottom - dst.bounds.top);
+            }
+            curClipRgnH = mem_.read32(currentPort + 28);
+            if (curClipRgnH) {
+                MacRect cr = regionBBox(curClipRgnH);
+                clipL = std::max<int>(clipL, cr.left - dst.bounds.left);
+                clipT = std::max<int>(clipT, cr.top - dst.bounds.top);
+                clipR = std::min<int>(clipR, cr.right - dst.bounds.left);
+                clipB = std::min<int>(clipB, cr.bottom - dst.bounds.top);
+            }
+        }
+    }
+
+    // Intersect maskRgn bbox (in destination local coords)
+    bool complexMaskRgn = false;
+    if (maskRgnH) {
+        uint32_t rp = mem_.derefHandle(maskRgnH);
+        if (rp) {
+            MacRect mr = mem_.readRect(rp + 2);
+            clipL = std::max<int>(clipL, mr.left - dst.bounds.left);
+            clipT = std::max<int>(clipT, mr.top - dst.bounds.top);
+            clipR = std::min<int>(clipR, mr.right - dst.bounds.left);
+            clipB = std::min<int>(clipB, mr.bottom - dst.bounds.top);
+            if (mem_.read16(rp) > 10) complexMaskRgn = true;
+        }
+    }
+    if (maskRgnBytes && maskRgnLen >= 10) {
+        MacRect mr{
+            static_cast<int16_t>(rd16be(maskRgnBytes + 2)),
+            static_cast<int16_t>(rd16be(maskRgnBytes + 4)),
+            static_cast<int16_t>(rd16be(maskRgnBytes + 6)),
+            static_cast<int16_t>(rd16be(maskRgnBytes + 8))
+        };
+        clipL = std::max<int>(clipL, mr.left - dst.bounds.left);
+        clipT = std::max<int>(clipT, mr.top - dst.bounds.top);
+        clipR = std::min<int>(clipR, mr.right - dst.bounds.left);
+        clipB = std::min<int>(clipB, mr.bottom - dst.bounds.top);
+        if (rd16be(maskRgnBytes) > 10) complexMaskRgn = true;
+    }
+
+    int dstOffX = dstRect.left - dst.bounds.left;
+    int dstOffY = dstRect.top  - dst.bounds.top;
+    int dx0 = std::max(0, clipL - dstOffX);
+    int dy0 = std::max(0, clipT - dstOffY);
+    int dx1 = std::min(dw, clipR - dstOffX);
+    int dy1 = std::min(dh, clipB - dstOffY);
+    if (dx0 >= dx1 || dy0 >= dy1) return;
+
+    int cw = dx1 - dx0;
+    int ch = dy1 - dy0;
+
+    // Check if currentPort has complex non-rectangular clip/vis regions
+    bool complexCurClip = false;
+    if (dstMatchesCurPort) {
+        if (curClipRgnH && mem_.derefHandle(curClipRgnH) && mem_.read16(mem_.derefHandle(curClipRgnH)) > 10)
+            complexCurClip = true;
+        if (curVisRgnH && mem_.derefHandle(curVisRgnH) && mem_.read16(mem_.derefHandle(curVisRgnH)) > 10)
+            complexCurClip = true;
+    }
+
+    // Build reusable pixel mask buffer ONLY when a non-rectangular region is active
+    bool useRgnMask = complexMaskRgn || complexCurClip;
+    if (useRgnMask) {
+        size_t msz = static_cast<size_t>(cw * ch);
+        rgnMaskBuf_.assign(msz, 1);
+        auto applyRgnFilter = [&](auto rasterFn) {
+            // Intersect rgnMaskBuf_ with rasterized region (use bit 2 as temp mark)
+            int baseLocalX = dstRect.left + dx0;
+            int baseLocalY = dstRect.top  + dy0;
+            rasterFn([&](int ly, int lx0, int lx1) {
+                int ry = ly - baseLocalY;
+                if (ry < 0 || ry >= ch) return;
+                int rx0 = std::max(0, lx0 - baseLocalX);
+                int rx1 = std::min(cw, lx1 - baseLocalX);
+                uint8_t* row = rgnMaskBuf_.data() + static_cast<size_t>(ry * cw);
+                for (int rx = rx0; rx < rx1; ++rx) row[rx] |= 2u;
+            });
+            for (size_t i = 0; i < msz; ++i) {
+                rgnMaskBuf_[i] = ((rgnMaskBuf_[i] & 3u) == 3u) ? 1u : 0u;
+            }
+        };
+        if (complexMaskRgn && maskRgnH) {
+            applyRgnFilter([&](auto&& fn) { qd_.rasterizeRegion(maskRgnH, fn); });
+        }
+        if (complexMaskRgn && maskRgnBytes) {
+            applyRgnFilter([&](auto&& fn) { QuickDraw::rasterizeRegionBytes(maskRgnBytes, maskRgnLen, fn); });
+        }
+        if (complexCurClip && curClipRgnH && mem_.read16(mem_.derefHandle(curClipRgnH)) > 10) {
+            applyRgnFilter([&](auto&& fn) { qd_.rasterizeRegion(curClipRgnH, fn); });
+        }
+        if (complexCurClip && curVisRgnH && mem_.read16(mem_.derefHandle(curVisRgnH)) > 10) {
+            applyRgnFilter([&](auto&& fn) { qd_.rasterizeRegion(curVisRgnH, fn); });
+        }
+    }
+
+    // Read destination CLUT & build inverse table if destination has a non-active custom CLUT
+    MacRGB16 dstClutStorage[256];
+    const MacRGB16* dstClut = activeClut_.data();
+    int dstClutCount = activeClutCount_;
+    uint8_t dstInvStorage[4096];
+    const uint8_t* dstInv444 = invTable444_.data();
+
+    if (dst.pixelSize <= 8 && dst.pmTable != 0 && dst.pmTable != mainClutHandle_) {
+        uint32_t seed = 0;
+        if (readColorTable(dst.pmTable, dstClutStorage, dstClutCount, &seed)) {
+            dstClut = dstClutStorage;
+            if (seed != activeClutSeed_) {
+                buildInvTable444(dstClutStorage, dstClutCount, dstInvStorage);
+                dstInv444 = dstInvStorage;
+            }
+        }
+    }
+
+    // Current port foreground/background colors (for 1-bit colorization & transparent mode!)
+    MacRGB16 portFg16 = getRGBForeColor(currentPort);
+    MacRGB16 portBk16 = getRGBBackColor(currentPort);
+    uint8_t portFgIdx = (currentPort && isColorPort(currentPort))
+                            ? static_cast<uint8_t>(mem_.read32(currentPort + 80) & 0xFFu)
+                            : lookupInvTable444(dstInv444, portFg16);
+    uint8_t portBkIdx = (currentPort && isColorPort(currentPort))
+                            ? static_cast<uint8_t>(mem_.read32(currentPort + 84) & 0xFFu)
+                            : lookupInvTable444(dstInv444, portBk16);
+
+    // Strip ditherCopy (0x40) flag
+    int baseMode = mode & ~0x40;
+
+    // Precompute 256-entry CLUT remap & transparent/white masks (zero work per pixel!)
+    uint8_t remap[256];
+    uint8_t isTrans[256];
+    uint8_t isWhite[256];
+    bool effectiveIdentity = srcClutIdentity;
+
+    if (srcPixelSize <= 8 && dst.pixelSize <= 8) {
+        if (srcPixelSize == 1) {
+            remap[0] = portBkIdx;
+            remap[1] = portFgIdx;
+            isTrans[0] = 1; isTrans[1] = 0;
+            isWhite[0] = 1; isWhite[1] = 0;
+            effectiveIdentity = false;
+        } else {
+            int maxEntries = (1 << srcPixelSize);
+            if (effectiveIdentity || !srcClut || srcClutCount <= 0) {
+                for (int i = 0; i < maxEntries; ++i) remap[i] = static_cast<uint8_t>(i);
+                effectiveIdentity = true;
+            } else {
+                effectiveIdentity = true;
+                for (int i = 0; i < maxEntries; ++i) {
+                    MacRGB16 c = (i < srcClutCount) ? srcClut[i] : MacRGB16{0, 0, 0};
+                    uint8_t mapped = lookupInvTable444(dstInv444, c);
+                    remap[i] = mapped;
+                    if (mapped != static_cast<uint8_t>(i)) effectiveIdentity = false;
+                }
+            }
+            for (int i = 0; i < maxEntries; ++i) {
+                MacRGB16 c = (!effectiveIdentity && srcClut && i < srcClutCount)
+                                 ? srcClut[i]
+                                 : (i < dstClutCount ? dstClut[i] : MacRGB16{0, 0, 0});
+                bool eqBk = (remap[i] == portBkIdx) ||
+                            ((c.r >> 8) == (portBk16.r >> 8) &&
+                             (c.g >> 8) == (portBk16.g >> 8) &&
+                             (c.b >> 8) == (portBk16.b >> 8));
+                isTrans[i] = eqBk ? 1 : 0;
+                isWhite[i] = ((c.r >> 8) == 255 && (c.g >> 8) == 255 && (c.b >> 8) == 255) ? 1 : 0;
+            }
+        }
+    }
+
+    // Resolve host pointers for ultra-fast row access
+    int srcSurfH = std::max(1, std::max(srcBounds.height(), srcRect.bottom - srcBounds.top));
+    const uint8_t* srcHost = srcHostPtr ? srcHostPtr
+                                        : resolveHostPtr(srcBaseAddr, static_cast<uint32_t>(srcSurfH * srcRowBytes));
+    uint8_t* dstHost = resolveHostPtr(dst.baseAddr, static_cast<uint32_t>(dstSurfH * dst.rowBytes));
+
+    int maskSurfH = hasMaskBits ? std::max(1, std::max(maskBounds.height(), maskRect.bottom - maskBounds.top)) : 0;
+    const uint8_t* maskHost = hasMaskBits
+                                  ? (maskHostPtr ? maskHostPtr
+                                                 : resolveHostPtr(maskBaseAddr, static_cast<uint32_t>(maskSurfH * maskRowBytes)))
+                                  : nullptr;
+
+    bool unscaled = (sw == dw && sh == dh);
+    bool unscaledMask = (!hasMaskBits) || (mw == dw && mh == dh);
+    bool sameBuffer = (!srcHostPtr) && (srcBaseAddr == dst.baseAddr);
+
+    // =====================================================================
+    // ULTRA-FAST PATH: 8-bit -> 8-bit Unscaled Blit (DinoPark main path!)
+    // =====================================================================
+    if (srcPixelSize == 8 && dst.pixelSize == 8 && unscaled && unscaledMask &&
+        srcHost && dstHost && !useRgnMask &&
+        (baseMode == srcCopy || baseMode == transparent || baseMode == srcOr)) {
+
+        int srcBaseX = srcRect.left + dx0 - srcBounds.left;
+        int srcBaseY = srcRect.top  + dy0 - srcBounds.top;
+        int dstBaseX = dstOffX + dx0;
+        int dstBaseY = dstOffY + dy0;
+
+        // Clip source bounds cleanly
+        if (srcBaseX < 0) { int d = -srcBaseX; srcBaseX = 0; dstBaseX += d; cw -= d; dx0 += d; }
+        if (srcBaseY < 0) { int d = -srcBaseY; srcBaseY = 0; dstBaseY += d; ch -= d; dy0 += d; }
+        int srcMaxW = std::min(srcRowBytes, srcBounds.width() > 0 ? srcBounds.width() : srcRowBytes);
+        if (srcBaseX + cw > srcMaxW) cw = srcMaxW - srcBaseX;
+        if (srcBaseY + ch > srcSurfH) ch = srcSurfH - srcBaseY;
+        if (cw <= 0 || ch <= 0) return;
+
+        bool reverseY = sameBuffer && (dstBaseY > srcBaseY);
+
+        if (!hasMaskBits && baseMode == srcCopy && effectiveIdentity) {
+            // Pure memmove per row (~10 microseconds for fullscreen 640x480!)
+            for (int i = 0; i < ch; ++i) {
+                int ry = reverseY ? (ch - 1 - i) : i;
+                const uint8_t* sRow = srcHost + (srcBaseY + ry) * srcRowBytes + srcBaseX;
+                uint8_t* dRow = dstHost + (dstBaseY + ry) * dst.rowBytes + dstBaseX;
+                std::memmove(dRow, sRow, static_cast<size_t>(cw));
+            }
+            if (dst.baseAddr >= COLOR_VRAM_BASE && dst.baseAddr < COLOR_VRAM_BASE + COLOR_VRAM_SIZE) {
+                mem_.markVramDirty();
+            }
+            return;
+        }
+
+        // If overlapping horizontally in same buffer with non-identity/transparent, copy source to scratch first
+        const uint8_t* sBuf = srcHost;
+        int sStride = srcRowBytes;
+        int sOffX = srcBaseX;
+        int sOffY = srcBaseY;
+        if (sameBuffer) {
+            size_t need = static_cast<size_t>(cw * ch);
+            if (copyTmpBuf_.size() < need) copyTmpBuf_.resize(need);
+            for (int ry = 0; ry < ch; ++ry) {
+                std::memcpy(copyTmpBuf_.data() + static_cast<size_t>(ry * cw),
+                            srcHost + (srcBaseY + ry) * srcRowBytes + srcBaseX,
+                            static_cast<size_t>(cw));
+            }
+            sBuf = copyTmpBuf_.data();
+            sStride = cw;
+            sOffX = 0;
+            sOffY = 0;
+        }
+
+        if (!hasMaskBits) {
+            for (int ry = 0; ry < ch; ++ry) {
+                const uint8_t* sRow = sBuf + (sOffY + ry) * sStride + sOffX;
+                uint8_t* dRow = dstHost + (dstBaseY + ry) * dst.rowBytes + dstBaseX;
+                if (baseMode == srcCopy) {
+                    for (int rx = 0; rx < cw; ++rx) dRow[rx] = remap[sRow[rx]];
+                } else if (baseMode == transparent) {
+                    for (int rx = 0; rx < cw; ++rx) {
+                        uint8_t p = sRow[rx];
+                        if (!isTrans[p]) dRow[rx] = remap[p];
+                    }
+                } else { // srcOr
+                    for (int rx = 0; rx < cw; ++rx) {
+                        uint8_t p = sRow[rx];
+                        if (!isWhite[p]) dRow[rx] = remap[p];
+                    }
+                }
+            }
+        } else if (maskHost && maskPixelSize == 1) {
+            int mBaseX = maskRect.left + dx0 - maskBounds.left;
+            int mBaseY = maskRect.top  + dy0 - maskBounds.top;
+            for (int ry = 0; ry < ch; ++ry) {
+                int my = mBaseY + ry;
+                if (my < 0 || my >= maskSurfH) continue;
+                const uint8_t* sRow = sBuf + (sOffY + ry) * sStride + sOffX;
+                const uint8_t* mRow = maskHost + my * maskRowBytes;
+                uint8_t* dRow = dstHost + (dstBaseY + ry) * dst.rowBytes + dstBaseX;
+                for (int rx = 0; rx < cw; ++rx) {
+                    int mx = mBaseX + rx;
+                    if (mx < 0 || mx >= maskRowBytes * 8) continue;
+                    if ((mRow[mx >> 3] & (0x80u >> (mx & 7))) == 0) continue;
+                    uint8_t p = sRow[rx];
+                    if (baseMode == transparent && isTrans[p]) continue;
+                    if (baseMode == srcOr && isWhite[p]) continue;
+                    dRow[rx] = remap[p];
+                }
+            }
+        } else {
+            // Fall through to general path if mask is unusual depth
+            goto general_path;
+        }
+
+        if (dst.baseAddr >= COLOR_VRAM_BASE && dst.baseAddr < COLOR_VRAM_BASE + COLOR_VRAM_SIZE) {
+            mem_.markVramDirty();
+        }
+        return;
+    }
+
+general_path:
+    // Handle overlapping self-blit safely for general path
+    const uint8_t* effSrcHost = srcHost;
+    uint32_t effSrcBase = srcBaseAddr;
+    int effSrcRB = srcRowBytes;
+    MacRect effSrcBounds = srcBounds;
+    if (sameBuffer) {
+        int sTop = std::max<int>(0, srcRect.top - srcBounds.top);
+        int sBot = std::min<int>(srcSurfH, srcRect.bottom - srcBounds.top);
+        int rows = std::max(0, sBot - sTop);
+        size_t need = static_cast<size_t>(rows) * static_cast<size_t>(srcRowBytes);
+        if (copyTmpBuf_.size() < need) copyTmpBuf_.resize(need);
+        if (srcHost && need > 0) {
+            std::memcpy(copyTmpBuf_.data(), srcHost + sTop * srcRowBytes, need);
+        } else {
+            for (int r = 0; r < rows; ++r) {
+                mem_.readBytes(srcBaseAddr + static_cast<uint32_t>((sTop + r) * srcRowBytes),
+                               copyTmpBuf_.data() + static_cast<size_t>(r * srcRowBytes),
+                               static_cast<uint32_t>(srcRowBytes));
+            }
+        }
+        effSrcHost = copyTmpBuf_.data();
+        effSrcBase = 0;
+        effSrcBounds.top = static_cast<int16_t>(srcBounds.top + sTop);
+        effSrcBounds.bottom = static_cast<int16_t>(srcBounds.top + sBot);
+        srcSurfH = rows;
+    }
+
+    int srcMaxPxW = (srcRowBytes * 8) / std::max(1, srcPixelSize);
+    int maskMaxPxW = hasMaskBits ? ((maskRowBytes * 8) / std::max(1, maskPixelSize)) : 0;
+
+    for (int ry = 0; ry < ch; ++ry) {
+        int dy = dy0 + ry;
+        int sy = unscaled ? (srcRect.top + dy - effSrcBounds.top)
+                          : (srcRect.top + (dy * sh) / dh - effSrcBounds.top);
+        if (sy < 0 || sy >= srcSurfH) continue;
+
+        int my = 0;
+        const uint8_t* mRowHost = nullptr;
+        uint32_t mRowAddr = 0;
+        if (hasMaskBits) {
+            my = unscaledMask ? (maskRect.top + dy - maskBounds.top)
+                              : (maskRect.top + (dy * mh) / dh - maskBounds.top);
+            if (my < 0 || my >= maskSurfH) continue;
+            mRowHost = maskHost ? (maskHost + my * maskRowBytes) : nullptr;
+            mRowAddr = maskBaseAddr + static_cast<uint32_t>(my * maskRowBytes);
+        }
+
+        const uint8_t* sRowHost = effSrcHost ? (effSrcHost + sy * effSrcRB) : nullptr;
+        uint32_t sRowAddr = effSrcBase + static_cast<uint32_t>(sy * effSrcRB);
+
+        int gy = dstOffY + dy;
+        uint8_t* dRowHost = dstHost ? (dstHost + gy * dst.rowBytes) : nullptr;
+        uint32_t dRowAddr = dst.baseAddr + static_cast<uint32_t>(gy * dst.rowBytes);
+        const uint8_t* rgnRow = useRgnMask ? (rgnMaskBuf_.data() + static_cast<size_t>(ry * cw)) : nullptr;
+
+        for (int rx = 0; rx < cw; ++rx) {
+            if (rgnRow && !rgnRow[rx]) continue;
+            int dx = dx0 + rx;
+            int gx = dstOffX + dx;
+
+            if (hasMaskBits) {
+                int mx = unscaledMask ? (maskRect.left + dx - maskBounds.left)
+                                      : (maskRect.left + (dx * mw) / dw - maskBounds.left);
+                if (mx < 0 || mx >= maskMaxPxW) continue;
+                uint32_t mv = readPixelFromRow(mem_, mRowHost, mRowAddr, mx, maskPixelSize);
+                if (mv == 0) continue;
+            }
+
+            int sx = unscaled ? (srcRect.left + dx - effSrcBounds.left)
+                              : (srcRect.left + (dx * sw) / dw - effSrcBounds.left);
+            if (sx < 0 || sx >= srcMaxPxW) continue;
+
+            uint32_t spix = readPixelFromRow(mem_, sRowHost, sRowAddr, sx, srcPixelSize);
+
+            // Fast indexed -> indexed / 1-bit handling
+            if (srcPixelSize <= 8 && dst.pixelSize == 8) {
+                uint8_t p = static_cast<uint8_t>(spix);
+                if (baseMode == srcCopy) {
+                    writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, remap[p]);
+                } else if (baseMode == srcOr) {
+                    if (srcPixelSize == 1) {
+                        if (p) writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, portFgIdx);
+                    } else {
+                        if (!isWhite[p]) writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, remap[p]);
+                    }
+                } else if (baseMode == transparent) {
+                    if (!isTrans[p]) writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, remap[p]);
+                } else if (baseMode == srcXor) {
+                    if (srcPixelSize == 1) {
+                        if (p) {
+                            uint32_t cur = readPixelFromRow(mem_, dRowHost, dRowAddr, gx, 8);
+                            writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, cur ^ 0xFFu);
+                        }
+                    } else {
+                        uint32_t cur = readPixelFromRow(mem_, dRowHost, dRowAddr, gx, 8);
+                        writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, cur ^ remap[p]);
+                    }
+                } else if (baseMode == srcBic) {
+                    if ((srcPixelSize == 1 && p) || (srcPixelSize > 1 && !isWhite[p])) {
+                        writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, portBkIdx);
+                    }
+                } else if (baseMode >= notSrcCopy && baseMode <= notSrcBic) {
+                    int m = baseMode - 4;
+                    if (srcPixelSize == 1) {
+                        bool bit = (p == 0);
+                        if (m == 0) writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, bit ? portFgIdx : portBkIdx);
+                        else if (m == 1 && bit) writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, portFgIdx);
+                        else if (m == 2 && bit) {
+                            uint32_t cur = readPixelFromRow(mem_, dRowHost, dRowAddr, gx, 8);
+                            writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, cur ^ 0xFFu);
+                        } else if (m == 3 && bit) writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, portBkIdx);
+                    } else {
+                        MacRGB16 sc = (srcClut && p < srcClutCount) ? srcClut[p] : dstClut[remap[p]];
+                        invertColor(sc);
+                        uint8_t inv = lookupInvTable444(dstInv444, sc);
+                        if (m == 0) writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, inv);
+                        else if (m == 1) { if (inv != 0) writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, inv); }
+                        else if (m == 2) {
+                            uint32_t cur = readPixelFromRow(mem_, dRowHost, dRowAddr, gx, 8);
+                            writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, cur ^ inv);
+                        } else if (m == 3) { if (inv != 0) writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, portBkIdx); }
+                    }
+                } else {
+                    // Arithmetic transfer modes: blend(32), addPin(33), addOver(34), subPin(35), adMax(37), subOver(38), adMin(39)
+                    uint32_t cur = readPixelFromRow(mem_, dRowHost, dRowAddr, gx, 8);
+                    MacRGB16 sc = (srcPixelSize == 1) ? (p ? portFg16 : portBk16)
+                                  : ((srcClut && p < srcClutCount) ? srcClut[p] : dstClut[remap[p]]);
+                    MacRGB16 dc = (cur < static_cast<uint32_t>(dstClutCount)) ? dstClut[cur] : MacRGB16{0, 0, 0};
+                    auto arith = [&](uint16_t s, uint16_t d, uint16_t op) -> uint16_t {
+                        switch (baseMode) {
+                            case blend:   return static_cast<uint16_t>((static_cast<uint32_t>(s) * op + static_cast<uint32_t>(d) * (0xFFFFu - op)) / 0xFFFFu);
+                            case addPin:  return static_cast<uint16_t>(std::min<uint32_t>(op, static_cast<uint32_t>(s) + d));
+                            case addOver: return static_cast<uint16_t>((static_cast<uint32_t>(s) + d) & 0xFFFFu);
+                            case subPin:  return static_cast<uint16_t>(d > s ? std::max<uint32_t>(op, d - s) : op);
+                            case subOver: return static_cast<uint16_t>((static_cast<uint32_t>(d) - s) & 0xFFFFu);
+                            case adMax:   return std::max(s, d);
+                            case adMin:   return std::min(s, d);
+                            default:      return s;
+                        }
+                    };
+                    MacRGB16 outC{arith(sc.r, dc.r, opColor_.r),
+                                  arith(sc.g, dc.g, opColor_.g),
+                                  arith(sc.b, dc.b, opColor_.b)};
+                    writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, lookupInvTable444(dstInv444, outC));
+                }
+                continue;
+            }
+
+            // General RGB conversion path (16/32-bit direct RGB <-> 1/2/4/8/16/32-bit)
+            MacRGB16 sc{};
+            if (srcPixelSize == 16) {
+                sc = unpackRGB555_16(static_cast<uint16_t>(spix));
+            } else if (srcPixelSize == 32) {
+                sc = toRGB16({static_cast<uint8_t>((spix >> 16) & 0xFF),
+                              static_cast<uint8_t>((spix >> 8) & 0xFF),
+                              static_cast<uint8_t>(spix & 0xFF)});
+            } else if (srcPixelSize == 1) {
+                sc = spix ? portFg16 : portBk16;
+            } else if (srcClut && static_cast<int>(spix) < srcClutCount) {
+                sc = srcClut[spix];
+            } else if (static_cast<int>(spix) < dstClutCount) {
+                sc = dstClut[spix];
+            }
+
+            if (baseMode == transparent &&
+                (sc.r >> 8) == (portBk16.r >> 8) &&
+                (sc.g >> 8) == (portBk16.g >> 8) &&
+                (sc.b >> 8) == (portBk16.b >> 8)) {
+                continue;
+            }
+
+            if (dst.pixelSize == 1) {
+                bool srcBit = (srcPixelSize == 1)
+                                  ? (spix != 0)
+                                  : (((sc.r >> 8) * 3 + (sc.g >> 8) * 6 + (sc.b >> 8)) / 10 < 140);
+                int m = baseMode & 7;
+                if (m >= 4) { srcBit = !srcBit; m -= 4; }
+                bool curBit = readPixelFromRow(mem_, dRowHost, dRowAddr, gx, 1) != 0;
+                bool outBit = curBit;
+                if (m == 0) outBit = srcBit;
+                else if (m == 1) outBit = curBit || srcBit;
+                else if (m == 2) outBit = curBit != srcBit;
+                else if (m == 3) outBit = curBit && !srcBit;
+                writePixelToRow(mem_, dRowHost, dRowAddr, gx, 1, outBit ? 1u : 0u);
+            } else if (dst.pixelSize == 8) {
+                uint8_t idx = lookupInvTable444(dstInv444, sc);
+                if (baseMode == srcOr && (sc.r >> 8) == 255 && (sc.g >> 8) == 255 && (sc.b >> 8) == 255) continue;
+                writePixelToRow(mem_, dRowHost, dRowAddr, gx, 8, idx);
+            } else if (dst.pixelSize == 4 || dst.pixelSize == 2) {
+                uint8_t idx = lookupInvTable444(dstInv444, sc);
+                writePixelToRow(mem_, dRowHost, dRowAddr, gx, dst.pixelSize, idx);
+            } else if (dst.pixelSize == 16) {
+                writePixelToRow(mem_, dRowHost, dRowAddr, gx, 16, packRGB555_16(sc));
+            } else if (dst.pixelSize == 32) {
+                uint32_t v = (static_cast<uint32_t>(sc.r >> 8) << 16) |
+                             (static_cast<uint32_t>(sc.g >> 8) << 8) |
+                             static_cast<uint32_t>(sc.b >> 8);
+                writePixelToRow(mem_, dRowHost, dRowAddr, gx, 32, v);
+            }
+        }
+    }
+
+    if (dst.baseAddr >= COLOR_VRAM_BASE && dst.baseAddr < COLOR_VRAM_BASE + COLOR_VRAM_SIZE) {
+        mem_.markVramDirty();
+    } else if (dst.baseAddr == mem_.screenBase()) {
+        mem_.markDisplayDirty();
+    }
+}
+
+void ColorQD::copyBits(uint32_t currentPort, uint32_t srcBitsPtr, uint32_t dstBitsPtr,
+                       const MacRect& srcRect, const MacRect& dstRect,
+                       int16_t mode, uint32_t maskRgnH) {
+    ResolvedPixMap src = resolveBitOrPixMap(srcBitsPtr);
+    ResolvedPixMap dst = resolveBitOrPixMap(dstBitsPtr);
+    if (src.baseAddr == 0 || dst.baseAddr == 0 || src.rowBytes <= 0 || dst.rowBytes <= 0) return;
+
+    MacRGB16 srcClutBuf[256];
+    const MacRGB16* srcClut = nullptr;
+    int srcClutCount = 0;
+    bool srcIdentity = false;
+
+    if (src.pixelSize > 1 && src.pixelSize <= 8) {
+        if (src.pmTable == 0 || src.pmTable == dst.pmTable) {
+            srcIdentity = true;
+        } else {
+            uint32_t srcSeed = 0;
+            if (readColorTable(src.pmTable, srcClutBuf, srcClutCount, &srcSeed)) {
+                uint32_t dstSeed = activeClutSeed_;
+                if (dst.pmTable) dstSeed = mem_.read32(mem_.derefHandle(dst.pmTable));
+                if (srcSeed == dstSeed && srcSeed != 0) srcIdentity = true;
+                else srcClut = srcClutBuf;
+            } else {
+                srcIdentity = true;
+            }
+        }
+    }
+
+    blitCore(currentPort,
+             nullptr, src.baseAddr, src.rowBytes, src.pixelSize, src.bounds,
+             srcClut, srcClutCount, srcIdentity,
+             dst, srcRect, dstRect, mode,
+             maskRgnH, nullptr, 0,
+             nullptr, 0, 0, 1, {}, {}, false);
+}
+
+void ColorQD::copyMask(uint32_t currentPort, uint32_t srcBitsPtr, uint32_t maskBitsPtr, uint32_t dstBitsPtr,
+                       const MacRect& srcRect, const MacRect& maskRect, const MacRect& dstRect,
+                       int16_t mode, uint32_t maskRgnH) {
+    ResolvedPixMap src  = resolveBitOrPixMap(srcBitsPtr);
+    ResolvedPixMap mask = resolveBitOrPixMap(maskBitsPtr);
+    ResolvedPixMap dst  = resolveBitOrPixMap(dstBitsPtr);
+    if (src.baseAddr == 0 || dst.baseAddr == 0 || src.rowBytes <= 0 || dst.rowBytes <= 0) return;
+
+    MacRGB16 srcClutBuf[256];
+    const MacRGB16* srcClut = nullptr;
+    int srcClutCount = 0;
+    bool srcIdentity = false;
+
+    if (src.pixelSize > 1 && src.pixelSize <= 8) {
+        if (src.pmTable == 0 || src.pmTable == dst.pmTable) {
+            srcIdentity = true;
+        } else {
+            uint32_t srcSeed = 0;
+            if (readColorTable(src.pmTable, srcClutBuf, srcClutCount, &srcSeed)) {
+                uint32_t dstSeed = activeClutSeed_;
+                if (dst.pmTable) dstSeed = mem_.read32(mem_.derefHandle(dst.pmTable));
+                if (srcSeed == dstSeed && srcSeed != 0) srcIdentity = true;
+                else srcClut = srcClutBuf;
+            } else {
+                srcIdentity = true;
+            }
+        }
+    }
+
+    bool hasMask = (mask.baseAddr != 0 && mask.rowBytes > 0 && !maskRect.empty());
+    blitCore(currentPort,
+             nullptr, src.baseAddr, src.rowBytes, src.pixelSize, src.bounds,
+             srcClut, srcClutCount, srcIdentity,
+             dst, srcRect, dstRect, mode,
+             maskRgnH, nullptr, 0,
+             nullptr, mask.baseAddr, mask.rowBytes, mask.pixelSize, mask.bounds, maskRect, hasMask);
+}
+
+void ColorQD::blitHostBufferToPort(uint32_t currentPort,
+                                   const uint8_t* srcData, int srcRowBytes, int srcPixelSize,
+                                   const MacRect& srcBounds,
+                                   const MacRGB16* srcClut, int srcClutCount, bool srcClutIsIdentity,
+                                   const MacRect& srcRect, const MacRect& dstRect,
+                                   int16_t mode,
+                                   const uint8_t* maskRgnBytes, size_t maskRgnLen,
+                                   const uint8_t* maskBits1Bit, int maskRowBytes,
+                                   const MacRect* maskBounds) {
+    if (!srcData || srcRowBytes <= 0 || srcRect.empty() || dstRect.empty()) return;
+
+    ResolvedPixMap dst;
+    if (currentPort) {
+        dst = resolveBitOrPixMap(currentPort + 2);
+    }
+    // If legacy screen or uninitialized port, target active screen
+    if (dst.baseAddr == 0 || dst.rowBytes <= 0) {
+        dst.isPixMap  = mem_.indexedColorMode();
+        dst.baseAddr  = mem_.activeScreenBase();
+        dst.rowBytes  = mem_.activeScreenRowBytes();
+        dst.bounds    = {0, 0, static_cast<int16_t>(mem_.screenHeight()), static_cast<int16_t>(mem_.screenWidth())};
+        dst.pixelSize = mem_.indexedColorMode() ? 8 : 1;
+        dst.pmTable   = mainClutHandle_;
+    }
+
+    // Special case: if running in legacy RGB Desktop mode (!indexedColorMode and dst is 1-bit screen),
+    // paint RGB directly to QuickDraw's colorFB_ so PICT previews work in Desktop 24-bit mode too!
+    if (!mem_.indexedColorMode() && !dst.isPixMap && dst.baseAddr == mem_.screenBase()) {
+        syncQuickDrawFromPort(currentPort);
+        int sw = srcRect.width(), sh = srcRect.height();
+        int dw = dstRect.width(), dh = dstRect.height();
+        int srcMaxPxW = (srcRowBytes * 8) / std::max(1, srcPixelSize);
+        MacRect mBounds = maskBounds ? *maskBounds : srcBounds;
+        for (int dy = 0; dy < dh; ++dy) {
+            int sy = srcRect.top + (dy * sh) / dh - srcBounds.top;
+            if (sy < 0 || sy >= srcBounds.height()) continue;
+            const uint8_t* sRow = srcData + sy * srcRowBytes;
+            int gy = dstRect.top + dy - dst.bounds.top;
+            for (int dx = 0; dx < dw; ++dx) {
+                int sx = srcRect.left + (dx * sw) / dw - srcBounds.left;
+                if (sx < 0 || sx >= srcMaxPxW) continue;
+                if (maskBits1Bit && maskRowBytes > 0) {
+                    int mx = srcRect.left + (dx * sw) / dw - mBounds.left;
+                    int my = srcRect.top  + (dy * sh) / dh - mBounds.top;
+                    if (mx < 0 || my < 0 || mx >= maskRowBytes * 8 || my >= mBounds.height()) continue;
+                    if ((maskBits1Bit[my * maskRowBytes + (mx >> 3)] & (0x80u >> (mx & 7))) == 0) continue;
+                }
+                uint32_t spix = readPixelFromRow(mem_, sRow, 0, sx, srcPixelSize);
+                RGBColor c{0, 0, 0};
+                if (srcPixelSize == 1) {
+                    if ((mode & 7) == srcOr && spix == 0) continue;
+                    c = spix ? qd_.state().foreColor : qd_.state().backColor;
+                } else if (srcPixelSize == 16) {
+                    c = toRGB8(unpackRGB555_16(static_cast<uint16_t>(spix)));
+                } else if (srcPixelSize == 32) {
+                    c = {static_cast<uint8_t>((spix >> 16) & 0xFF),
+                         static_cast<uint8_t>((spix >> 8) & 0xFF),
+                         static_cast<uint8_t>(spix & 0xFF)};
+                } else if (srcClut && static_cast<int>(spix) < srcClutCount) {
+                    c = toRGB8(srcClut[spix]);
+                } else {
+                    c = toRGB8(activeClut_[spix & 0xFFu]);
+                }
+                int gx = dstRect.left + dx - dst.bounds.left;
+                qd_.setPixelRGBGlobal(gx, gy, c);
+            }
+        }
+        return;
+    }
+
+    MacRect mBounds = maskBounds ? *maskBounds : srcBounds;
+    bool hasMask = (maskBits1Bit != nullptr && maskRowBytes > 0);
+    blitCore(currentPort,
+             srcData, 0, srcRowBytes, srcPixelSize, srcBounds,
+             srcClut, srcClutCount, srcClutIsIdentity,
+             dst, srcRect, dstRect, mode,
+             0, maskRgnBytes, maskRgnLen,
+             maskBits1Bit, 0, maskRowBytes, 1, mBounds, srcRect, hasMask);
+}
+
+void ColorQD::plotCIcon(uint32_t currentPort, const MacRect& dstRect, uint32_t cIconHandle) {
+    if (!cIconHandle || dstRect.empty()) return;
+    uint32_t sz = mem_.getHandleSize(cIconHandle);
+    uint32_t p = mem_.derefHandle(cIconHandle);
+    if (!p || sz < 82) return;
+
+    std::vector<uint8_t> buf(sz);
+    mem_.readBytes(p, buf.data(), sz);
+
+    // Mac 'cicn' resource layout:
+    //   0..49: iconPMap (PixMap, 50 bytes)
+    //  50..63: iconMask (BitMap, 14 bytes)
+    //  64..77: iconBMap (BitMap, 14 bytes)
+    //  78..81: iconData (Handle placeholder, 4 bytes)
+    //  82..  : maskData, bmapData, ColorTable, pixData
+    uint16_t pmRB = rd16be(buf.data() + 4) & 0x3FFFu;
+    MacRect pmBounds{
+        static_cast<int16_t>(rd16be(buf.data() + 6)),
+        static_cast<int16_t>(rd16be(buf.data() + 8)),
+        static_cast<int16_t>(rd16be(buf.data() + 10)),
+        static_cast<int16_t>(rd16be(buf.data() + 12))
+    };
+    int pixelSize = rd16be(buf.data() + 32);
+    if (pixelSize != 1 && pixelSize != 2 && pixelSize != 4 && pixelSize != 8) pixelSize = 8;
+
+    uint16_t maskRB = rd16be(buf.data() + 54) & 0x3FFFu;
+    MacRect maskBounds{
+        static_cast<int16_t>(rd16be(buf.data() + 56)),
+        static_cast<int16_t>(rd16be(buf.data() + 58)),
+        static_cast<int16_t>(rd16be(buf.data() + 60)),
+        static_cast<int16_t>(rd16be(buf.data() + 62))
+    };
+
+    uint16_t bmapRB = rd16be(buf.data() + 68) & 0x3FFFu;
+    MacRect bmapBounds{
+        static_cast<int16_t>(rd16be(buf.data() + 70)),
+        static_cast<int16_t>(rd16be(buf.data() + 72)),
+        static_cast<int16_t>(rd16be(buf.data() + 74)),
+        static_cast<int16_t>(rd16be(buf.data() + 76))
+    };
+
+    size_t pos = 82;
+    size_t maskBytes = static_cast<size_t>(maskRB) * static_cast<size_t>(std::max(0, maskBounds.height()));
+    size_t bmapBytes = static_cast<size_t>(bmapRB) * static_cast<size_t>(std::max(0, bmapBounds.height()));
+    if (pos + maskBytes + bmapBytes + 8 > buf.size()) return;
+
+    const uint8_t* maskData = (maskBytes > 0) ? (buf.data() + pos) : nullptr;
+    pos += maskBytes + bmapBytes;
+
+    // ColorTable
+    uint16_t ctFlags = rd16be(buf.data() + pos + 4);
+    int16_t ctSize = static_cast<int16_t>(rd16be(buf.data() + pos + 6));
+    int ctCount = std::clamp<int>(ctSize + 1, 1, 256);
+    pos += 8;
+    if (pos + static_cast<size_t>(ctCount) * 8u > buf.size()) return;
+
+    MacRGB16 clut[256];
+    int dummy = 256;
+    fillStandardMacCLUT(8, clut, dummy);
+    for (int i = 0; i < ctCount; ++i) {
+        uint16_t val = rd16be(buf.data() + pos + static_cast<size_t>(i) * 8u);
+        int slot = (ctFlags & 0x8000u) ? i : static_cast<int>(val);
+        if (slot >= 0 && slot < 256) {
+            clut[slot] = {
+                rd16be(buf.data() + pos + static_cast<size_t>(i) * 8u + 2),
+                rd16be(buf.data() + pos + static_cast<size_t>(i) * 8u + 4),
+                rd16be(buf.data() + pos + static_cast<size_t>(i) * 8u + 6)
+            };
+        }
+    }
+    pos += static_cast<size_t>(ctCount) * 8u;
+
+    size_t pixBytes = static_cast<size_t>(pmRB) * static_cast<size_t>(std::max(0, pmBounds.height()));
+    if (pos + pixBytes > buf.size() || pmRB == 0 || pmBounds.empty()) return;
+
+    blitHostBufferToPort(currentPort,
+                         buf.data() + pos, pmRB, pixelSize, pmBounds,
+                         clut, 256, false,
+                         pmBounds, dstRect, srcCopy,
+                         nullptr, 0,
+                         maskData, maskRB, &maskBounds);
+}
+
+} // namespace mac

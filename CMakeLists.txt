@@ -5,6 +5,12 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 
+set(_CLASSICMAC_IPO_OK FALSE)
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT _CLASSICMAC_IPO_OK OUTPUT _CLASSICMAC_IPO_ERR)
+endif()
+
 include(FetchContent)
 
 # =========================================================================
@@ -81,9 +87,10 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 # =========================================================================
-# litehtml v0.9 (BSD-3-Clause HTML/CSS layout engine + bundled gumbo parser)
+# litehtml (Modern HTML/CSS layout: Grid, Flexbox, var(), calc(), SVG, gradients + gumbo)
 # =========================================================================
 set(LITEHTML_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(LITEHTML_ENABLE_LINT OFF CACHE BOOL "" FORCE)
 set(EXTERNAL_GUMBO OFF CACHE BOOL "" FORCE)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.deps/litehtml/CMakeLists.txt")
     set(FETCHCONTENT_SOURCE_DIR_LITEHTML "${CMAKE_CURRENT_SOURCE_DIR}/.deps/litehtml" CACHE PATH "" FORCE)
@@ -91,7 +98,7 @@ endif()
 FetchContent_Declare(
     litehtml
     GIT_REPOSITORY https://github.com/litehtml/litehtml.git
-    GIT_TAG        v0.9
+    GIT_TAG        13a32c7e366eb5cabf024e831be34b4047003777
     GIT_SHALLOW    TRUE
 )
 FetchContent_MakeAvailable(litehtml)
@@ -191,6 +198,10 @@ add_library(classicmac_core STATIC
     src/m68k.cpp
     src/fonts.cpp
     src/quickdraw.cpp
+    src/color_qd.cpp
+    src/pict_decoder.cpp
+    src/sane_fp.cpp
+    src/mac_vfs.cpp
     src/mac_toolbox_ui.cpp
     src/ui_widget_adapter.cpp
     src/resource_mgr.cpp
@@ -236,6 +247,9 @@ add_executable(classicmac
 )
 target_include_directories(classicmac PRIVATE src)
 target_link_libraries(classicmac PRIVATE classicmac_core imgui SDL2::SDL2-static)
+if(_CLASSICMAC_IPO_OK)
+    set_property(TARGET classicmac_core classicmac PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(classicmac PRIVATE -Wall -Wextra -Wno-unused-parameter -ffunction-sections -fdata-sections)
@@ -256,7 +270,12 @@ endif()
 # Unit & Integration Tests (GoogleTest)
 # =========================================================================
 enable_testing()
-add_executable(test_classicmac tests/test_classicmac.cpp)
+add_executable(test_classicmac
+    tests/test_classicmac.cpp
+    tests/test_subsystems.cpp
+    tests/test_m68k_perf.cpp
+    tests/test_color_qd.cpp
+)
 target_link_libraries(test_classicmac PRIVATE classicmac_core GTest::gtest_main)
 if(WIN32)
     if(MINGW)

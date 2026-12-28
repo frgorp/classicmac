@@ -3,12 +3,19 @@
 #include "memory.h"
 #include "m68k.h"
 #include "quickdraw.h"
+#include "color_qd.h"
+#include "pict_decoder.h"
 #include "resource_mgr.h"
+#include "sane_fp.h"
+#include "mac_vfs.h"
+#include "mac_audio.h"
 #include "web_engine.h"
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mac {
@@ -57,6 +64,8 @@ struct HLEWindow {
     int16_t procID = 0;
     uint32_t refCon = 0;
     bool needsUpdate = true;
+    bool isColorPort = false;
+    bool frameDrawn = false;
 };
 
 struct HLEMenuItem {
@@ -84,7 +93,24 @@ struct HLEControl {
     int16_t minVal = 0;
     int16_t maxVal = 1;
     int16_t procID = 0; // 0=pushButton, 1=checkBox, 2=radioButton, 16=scrollBar
+    uint8_t hilite = 0;
     uint32_t refCon = 0;
+    uint32_t actionProc = 0;
+    uint32_t defProcHandle = 0;
+};
+
+struct HLEList {
+    uint32_t handle = 0;
+    uint32_t windowPtr = 0;
+    MacRect rView;
+    MacRect dataBounds; // left..right = cols, top..bottom = rows
+    MacPoint cellSize = {16, 100};
+    bool doDraw = true;
+    int16_t lastClickRow = -1;
+    int16_t lastClickCol = -1;
+    // Key = (uint32_t(uint16_t(row)) << 16) | uint16_t(col)
+    std::unordered_map<uint32_t, std::vector<uint8_t>> cells;
+    std::unordered_map<uint32_t, bool> selected;
 };
 
 struct HLEDialogItem {
@@ -119,14 +145,35 @@ public:
     void reset();
 
     // Launch a 68000 Macintosh application from a ResourceFork (CODE 0 + CODE 1 + resources)
-    bool launchApplication(const std::string& appName, const ResourceFork& rsrc, std::string& errorMsg);
+    bool launchApplication(const std::string& appName, const ResourceFork& rsrc, std::string& errorMsg,
+                           const MountedVolume* volume = nullptr,
+                           const std::vector<uint8_t>& dataFork = {},
+                           uint32_t creator = 0);
     void stopApplication();
     bool isAppRunning() const { return appRunning_; }
     bool isAppCrashed() const { return appCrashed_; }
     bool currentAppSupportsHiRes() const { return appHasHiResHeader_; }
     bool isResolutionFallbackActive() const { return resolutionFallbackActive_; }
     bool isSpeedUnlocked() const { return appRunning_ && qd_.hiResMode() && appHasHiResHeader_; }
+    void setTurboSpeed(bool enabled) { turboSpeed_ = enabled; }
+    bool turboSpeed() const { return turboSpeed_; }
+    void setForce640x480(bool enabled) { force640x480_ = enabled; }
+    bool force640x480() const { return force640x480_; }
+    bool isColorQD640Active() const { return colorQD640Active_; }
     const std::string& currentAppName() const { return appName_; }
+
+    // Wire host audio mixer (for Sound Manager PCM 'snd ' playback) & inspect subsystems
+    void setAudio(MacAudio* audio) { audio_ = audio; }
+    MacAudio* audio() const { return audio_; }
+    MacVFS& vfs() { return vfs_; }
+    const MacVFS& vfs() const { return vfs_; }
+    SaneFP& sane() { return sane_; }
+    ColorQD& colorQD() { return colorQD_; }
+    const ColorQD& colorQD() const { return colorQD_; }
+
+    // Active custom 16x16 Macintosh CURS bitmap (set via _SetCursor) and visibility (_HideCursor/_ShowCursor)
+    const MacCursor* activeCustomCursor() const { return hasCustomCursor_ ? &customCursor_ : nullptr; }
+    bool isCursorHidden() const { return cursorHidden_; }
 
     // Advance one frame (60 Hz): update Ticks, run 68k CPU slice (full unlocked speed in HRES mode,
     // or classic ~16 MHz cap otherwise), and composite desktop corners
@@ -145,9 +192,9 @@ public:
     // Human-readable name of any A-line trap
     static const char* trapName(uint16_t opcode);
 
-    // Inspect state for debugger
-    const std::deque<TrapLogEntry>& trapLog() const { return trapLog_; }
-    void clearTrapLog() { trapLog_.clear(); }
+    // Inspect state for debugger (lazily materialized from zero-alloc POD ring buffer)
+    const std::deque<TrapLogEntry>& trapLog() const;
+    void clearTrapLog();
     std::string formatCrashDiagnostics() const;
     uint32_t ticks() const { return ticks_; }
     bool beepRequested() { bool b = beepPending_; beepPending_ = false; return b; }
@@ -179,9 +226,12 @@ private:
     Memory& mem_;
     M68kCPU& cpu_;
     QuickDraw& qd_;
+    ColorQD colorQD_;
+    SaneFP sane_;
+    MacVFS vfs_;
+    MacAudio* audio_ = nullptr;
     WebEngine web_;
 
-    ResourceFork appResources_;
     std::string appName_;
     bool appRunning_ = false;
     bool appCrashed_ = false;
@@ -189,10 +239,15 @@ private:
     bool appHasHiResHeader_ = false;
     bool savedDesktopHiRes_ = false;
     bool resolutionFallbackActive_ = false;
+    bool turboSpeed_ = false;
+    bool force640x480_ = false;
+    bool colorQD640Active_ = false;
     int consecutiveNullEvents_ = 0;
     bool idleYieldFrame_ = false;
     bool beepPending_ = false;
     uint32_t ticks_ = 0;
+    uint32_t lastModalDrawTick_ = 0xFFFFFFFFu;
+    uint32_t lastModalDialogPtr_ = 0;
 
     // QuickDraw globals & current GrafPort pointer in emulated RAM
     uint32_t qdGlobalsPtr_ = 0; // Address of thePort (A5-relative usually)
@@ -202,17 +257,42 @@ private:
     uint32_t mainPixMapHandle_  = 0;
     bool resLoadEnabled_   = true;
 
-    // Window / Menu / Control / Dialog tables
+    // Active custom 68k Mac cursor state
+    MacCursor customCursor_{};
+    bool hasCustomCursor_ = false;
+    bool cursorHidden_ = false;
+    int cursorHideLevel_ = 0;
+
+    // Live keyboard bitmap (lm::KeyMap, 128 bits = 16 bytes)
+    std::array<uint8_t, 16> keyMap_{};
+
+    // Window / Menu / Control / Dialog / List tables
     std::vector<HLEWindow> windows_;
     std::vector<HLEMenu> menus_;
     std::vector<HLEControl> controls_;
     std::vector<HLEDialog> dialogs_;
+    std::vector<HLEList> lists_;
     std::string paramText_[4];
     int16_t hilitedMenuID_ = 0;
     int openMenuIdx_ = -1;
+    uint32_t outputVolume_ = 0x01000100u;
 
-    // Segment loader table (segID -> loaded code address in RAM)
+    // Segment loader & runtime trap patching tables (_SetTrapAddress / _NSetTrapAddress)
     std::unordered_map<int16_t, uint32_t> loadedSegments_;
+    std::unordered_map<uint16_t, uint32_t> patchedTraps_;
+    uint32_t trampolineReturnPC_ = 0;
+    uint32_t loadSegFinishTramp_ = 0;
+    uint32_t cdefFinishTramp_ = 0;
+    int cdefDepth_ = 0;
+    bool cdefReturned_ = false;
+    struct PendingLoadSeg {
+        bool active = false;
+        int16_t segID = 0;
+        uint32_t jtEntry = 0;
+        bool fromJT = false;
+        uint32_t callerPC = 0;
+    };
+    PendingLoadSeg pendingLoadSeg_{};
     uint32_t jtAddr_ = 0;
     uint32_t jtSize_ = 0;
 
@@ -227,25 +307,46 @@ private:
     bool mouseBtnDown_ = false;
     uint16_t curModifiers_ = 0x0080;
 
-    // Trap history for live debugger
-    std::deque<TrapLogEntry> trapLog_;
+    // Zero-allocation POD trap history ring buffer (materialized lazily in trapLog())
+    struct RawTrapLogEntry {
+        uint32_t pc = 0;
+        uint16_t trap = 0;
+    };
+    static constexpr size_t kTrapLogCap = 200;
+    std::array<RawTrapLogEntry, kTrapLogCap> rawTrapLog_{};
+    size_t rawTrapHead_ = 0;
+    size_t rawTrapCount_ = 0;
+    mutable std::deque<TrapLogEntry> trapLogCache_;
+    mutable bool trapLogDirty_ = true;
 
     // Sync GrafPort structs between emulated RAM and QuickDraw engine
-    void initGrafPortStruct(uint32_t portPtr, const MacRect& bounds, const MacRect& portRect);
+    void initGrafPortStruct(uint32_t portPtr, const MacRect& bounds, const MacRect& portRect, bool isColor = false);
     void syncQuickDrawFromPort(uint32_t portPtr);
     void syncPortFromQuickDraw(uint32_t portPtr);
+    void syncControlRecordToRam(const HLEControl& c);
+    void syncControlRecordFromRam(HLEControl& c);
+    int32_t callControlDefProc(HLEControl& c, int16_t message, uint32_t param);
+    void drawControl(HLEControl& c);
+    void drawWindowChrome(const HLEWindow& w, bool active, bool eraseContent);
+    void drawList(const HLEList& lst);
 
     HLEWindow* findWindowByPtr(uint32_t ptr);
     HLEWindow* frontWindow();
     HLEDialog* findDialogByPtr(uint32_t ptr);
+    HLEList* findListByHandle(uint32_t h);
     uint32_t createDialogInternal(uint32_t dStorage, const MacRect& bounds, const std::string& title,
                                   bool visible, int16_t procID, bool goAway, uint32_t refCon,
                                   uint32_t itemsHandle, const std::vector<uint8_t>* rawDitl);
     void parseDitlItems(HLEDialog& dlg, const uint8_t* data, size_t len);
     void drawDialog(uint32_t dlgPtr);
     void redrawDesktopAndWindows();
+    const ResourceEntry* findAppResource(uint32_t type, int16_t id) const;
     uint32_t loadCodeSegment(int16_t segID);
+    uint32_t finalizeLoadedCodeSegment(int16_t segID, uint32_t codeHandle);
     uint32_t loadResourceHandle(uint32_t type, int16_t id);
+    uint16_t resolveGetSetTrapKey(uint16_t op, uint16_t d0) const;
+    static uint32_t romTrampolineForTrap(uint16_t fullOp);
+    void dispatchSoundCommand(uint32_t chan, uint32_t cmdPtr);
 
     // Helper to convert QuickDraw Region handle -> bounding MacRect
     MacRect regionToRect(uint32_t rgnHandle) const;
@@ -261,6 +362,16 @@ private:
     bool handleResourceTrap(uint16_t op);
     bool handleControlDialogTrap(uint16_t op);
     bool handleUtilityTrap(uint16_t op);
+
+    // Specialized dispatcher helpers
+    bool handlePack0ListMgr();
+    bool handlePrGlue();
+    bool handleAppleEvents();
+    bool handleScriptUtil();
+    bool handleSoundDispatch();
+    bool handlePaletteDispatch();
+    bool handlePack3StdFile();
+    bool handleTEDispatch();
 };
 
 } // namespace mac

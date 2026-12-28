@@ -4,6 +4,7 @@
 #include "fonts.h"
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -19,24 +20,35 @@ struct RGBColor {
     bool operator!=(const RGBColor& o) const { return !(*this == o); }
 };
 
-// Classic QuickDraw transfer modes
+// Classic & Color QuickDraw transfer modes
 enum QDMode : int16_t {
-    srcCopy    = 0,
-    srcOr      = 1,
-    srcXor     = 2,
-    srcBic     = 3,
-    notSrcCopy = 4,
-    notSrcOr   = 5,
-    notSrcXor  = 6,
-    notSrcBic  = 7,
-    patCopy    = 8,
-    patOr      = 9,
-    patXor     = 10,
-    patBic     = 11,
-    notPatCopy = 12,
-    notPatOr   = 13,
-    notPatXor  = 14,
-    notPatBic  = 15
+    srcCopy     = 0,
+    srcOr       = 1,
+    srcXor      = 2,
+    srcBic      = 3,
+    notSrcCopy  = 4,
+    notSrcOr    = 5,
+    notSrcXor   = 6,
+    notSrcBic   = 7,
+    patCopy     = 8,
+    patOr       = 9,
+    patXor      = 10,
+    patBic      = 11,
+    notPatCopy  = 12,
+    notPatOr    = 13,
+    notPatXor   = 14,
+    notPatBic   = 15,
+    // Color QuickDraw arithmetic & transparent transfer modes
+    blend       = 32,
+    addPin      = 33,
+    addOver     = 34,
+    subPin      = 35,
+    transparent = 36,
+    adMax       = 37,
+    subOver     = 38,
+    adMin       = 39,
+    hilite      = 50,
+    ditherCopy  = 64
 };
 
 // Classic Mac text styles
@@ -49,8 +61,8 @@ enum TextStyleFlags : uint8_t {
 };
 
 struct GrafState {
-    MacRect clipRect   = {0, 0, SCREEN_HEIGHT, SCREEN_WIDTH};
-    MacPoint origin    = {0, 0}; // Global offset of port's (0,0)
+    MacRect  clipRect  = {0, 0, SCREEN_HEIGHT, SCREEN_WIDTH};
+    MacPoint origin    = {0, 0}; // Global/surface offset of port's (0,0) = (-bounds.top, -bounds.left)
     MacPoint penLoc    = {0, 0};
     int16_t  penW      = 1;
     int16_t  penH      = 1;
@@ -64,6 +76,18 @@ struct GrafState {
     int16_t  pnVis     = 0;
     RGBColor foreColor = {0, 0, 0};
     RGBColor backColor = {255, 255, 255};
+    uint8_t  foreIndex = 255; // Mac System CLUT black
+    uint8_t  backIndex = 0;   // Mac System CLUT white
+};
+
+// Active drawing target surface (screen COLOR_VRAM_BASE, offscreen CGrafPort PixMap, or offscreen BitMap)
+struct PortSurface {
+    bool     active    = false; // false => legacy screen (mem_.framebuffer() + colorFB_, or COLOR_VRAM when indexedColorMode)
+    uint32_t baseAddr  = 0;     // Emulated RAM or COLOR_VRAM_BASE address
+    int      rowBytes  = 0;     // Byte stride (positive)
+    int      pixelSize = 1;     // 1, 2, 4, 8, 16, or 32
+    MacRect  bounds{};          // BitMap/PixMap bounds
+    bool     isScreen  = false; // true if writing to active screen VRAM/framebuffer
 };
 
 // Classic 16x16 Macintosh hardware/QuickDraw cursor
@@ -89,15 +113,26 @@ public:
     void reset();
     void clearScreen(bool black = false);
 
-    // Color Macintosh (Mac II / Color QuickDraw) & Hi-Res (1024x684) mode toggles
-    void setColorMode(bool enabled) { colorMode_ = enabled; }
+    // Color Macintosh (Mac II / Color QuickDraw) & Display mode toggles
+    void setColorMode(bool enabled) { colorMode_ = enabled; mem_.markDisplayDirty(); }
     bool colorMode() const { return colorMode_; }
     void setHiResMode(bool hiRes);
+    void setDisplayMode(int width, int height, int depth);
     void syncResolution();
     bool hiResMode() const { return mem_.isHiRes(); }
     int screenWidth() const { return static_cast<int>(mem_.screenWidth()); }
     int screenHeight() const { return static_cast<int>(mem_.screenHeight()); }
     const uint8_t* colorFramebuffer() const { return colorFB_.data(); }
+
+    // 8-bit indexed COLOR_VRAM -> RGB24 / RGBA32 presentation helpers (using mem_.clutRGBA())
+    void renderIndexedToRGB(uint8_t* dstRGB) const;
+    void renderIndexedToRGBA(uint32_t* dstRGBA) const;
+
+    // Active target surface for offscreen PixMap/BitMap or 8-bit screen VRAM
+    void setTargetSurface(const PortSurface& surf) { target_ = surf; }
+    void clearTargetSurface() { target_ = PortSurface{}; }
+    const PortSurface& targetSurface() const { return target_; }
+    bool isTargetingOffscreen() const { return target_.active && !target_.isScreen; }
 
     // Classic Macintosh 16-color palette (System 7 / Mac II)
     static RGBColor macColor(int idx);
@@ -121,17 +156,28 @@ public:
         st_.clipRect = {0, 0, static_cast<int16_t>(mem_.screenHeight()), static_cast<int16_t>(mem_.screenWidth())};
     }
     void setOrigin(int16_t x, int16_t y) { st_.origin = {y, x}; }
-    void setForeColor(RGBColor c) { st_.foreColor = c; }
-    void setBackColor(RGBColor c) { st_.backColor = c; }
+    void setForeColor(RGBColor c);
+    void setBackColor(RGBColor c);
+    void setForeIndex(uint8_t idx);
+    void setBackIndex(uint8_t idx);
+    uint8_t foreIndex() const { return st_.foreIndex; }
+    uint8_t backIndex() const { return st_.backIndex; }
+    uint8_t nearestClutIndex(RGBColor c) const;
     void penNormal();
 
-    // Pixel access (global screen coordinates, 0 = white, 1 = black)
+    // Pixel access (global/surface coordinates, 0 = white, 1 = black)
     bool getPixelGlobal(int x, int y) const;
     void setPixelGlobal(int x, int y, bool black);
     void setPixelRGBGlobal(int x, int y, RGBColor c);
     void plotPixelLocal(int x, int y, const Pattern& pat, int16_t mode);
 
-    // Direct RGB helpers (automatically fall back to 1-bit B&W when !colorMode_)
+    // Color QuickDraw direct pixel access (local coordinates)
+    void setCPixelLocal(int x, int y, RGBColor c, uint8_t colorIdx);
+    RGBColor getCPixelLocal(int x, int y) const;
+    uint8_t getPixelIndexSurface(int px, int py) const;
+    void setPixelIndexSurface(int px, int py, uint8_t idx);
+
+    // Direct RGB helpers (automatically fall back to 1-bit B&W when !colorMode_, or map to CLUT in 8-bit mode)
     void fillRectRGB(const MacRect& r, RGBColor c);
     void fillPatternColor(const MacRect& r, const Pattern& pat, RGBColor fg, RGBColor bg);
     void drawRainbowApple(int x, int y);
@@ -157,12 +203,38 @@ public:
     void invertRoundRect(const MacRect& r, int16_t ovalW, int16_t ovalH);
     void fillRoundRect(const MacRect& r, int16_t ovalW, int16_t ovalH, const Pattern& pat);
 
-    // Oval primitives
+    // Oval primitives (fast integer scanline algorithm)
     void frameOval(const MacRect& r);
     void paintOval(const MacRect& r);
     void eraseOval(const MacRect& r);
     void invertOval(const MacRect& r);
     void fillOval(const MacRect& r, const Pattern& pat);
+
+    // Arc primitives (Classic Mac degrees: 0 = 12 o'clock, clockwise)
+    void frameArc(const MacRect& r, int16_t startAngle, int16_t arcAngle);
+    void paintArc(const MacRect& r, int16_t startAngle, int16_t arcAngle);
+    void eraseArc(const MacRect& r, int16_t startAngle, int16_t arcAngle);
+    void invertArc(const MacRect& r, int16_t startAngle, int16_t arcAngle);
+    void fillArc(const MacRect& r, int16_t startAngle, int16_t arcAngle, const Pattern& pat);
+
+    // Region primitives (handles both 10-byte rect and full Mac inversion-point regions!)
+    void frameRgn(uint32_t rgnHandle);
+    void paintRgn(uint32_t rgnHandle);
+    void eraseRgn(uint32_t rgnHandle);
+    void invertRgn(uint32_t rgnHandle);
+    void fillRgn(uint32_t rgnHandle, const Pattern& pat);
+
+    void rasterizeRegion(uint32_t rgnHandle, const std::function<void(int y, int x0, int x1)>& emitSpan) const;
+    static void rasterizeRegionBytes(const uint8_t* rgnData, size_t rgnLen,
+                                     const std::function<void(int y, int x0, int x1)>& emitSpan);
+
+    // Polygon primitives (reads Classic Mac PolyHandle or raw point arrays)
+    void framePoly(uint32_t polyHandle);
+    void paintPoly(uint32_t polyHandle);
+    void erasePoly(uint32_t polyHandle);
+    void invertPoly(uint32_t polyHandle);
+    void fillPoly(uint32_t polyHandle, const Pattern& pat);
+    void drawPolyPoints(const MacPoint* pts, size_t count, bool frameOnly, const Pattern& pat, int16_t mode);
 
     // Text drawing
     void drawChar(uint8_t ch);
@@ -177,16 +249,19 @@ public:
                     int dstX, int dstY, bool inverted = false);
     void drawIcon16(const uint16_t* iconData, int dstX, int dstY, int16_t mode = srcOr);
 
-    // CopyBits directly between emulated RAM BitMaps
+    // CopyBits directly between emulated RAM BitMaps (zero-alloc fast 1-bit path)
     void copyBits(uint32_t srcBaseAddr, int16_t srcRowBytes, const MacRect& srcBounds,
                   uint32_t dstBaseAddr, int16_t dstRowBytes, const MacRect& dstBounds,
                   const MacRect& srcRect, const MacRect& dstRect, int16_t mode);
 
-    // Scroll rectangle in screen buffer
+    // Scroll rectangle in active surface
     void scrollRect(const MacRect& r, int16_t dh, int16_t dv);
 
     // Flood fill inside a local bounding rect (used by MacPaint)
     void floodFill(const MacRect& bounds, int startX, int startY, const Pattern& pat);
+
+    // Fast clipped horizontal span filler (surface/local coordinates) — also usable by ColorQD/PictDecoder
+    void fillSpanLocal(int ly, int lx0, int lx1, const Pattern& pat, int16_t mode);
 
     // Classic Macintosh UI helpers
     struct ScrollBarGeom {
@@ -208,18 +283,31 @@ public:
     void drawCheckbox(int x, int y, const std::string& label, bool checked);
     void drawWindowFrame(const MacRect& bounds, const std::string& title, bool active,
                          bool hasCloseBox = true, bool hasGrowBox = false,
-                         bool hasZoomBox = false, bool shaded = false);
+                         bool hasZoomBox = false, bool shaded = false,
+                         int16_t procID = 0, bool clearContent = true);
 
 private:
     Memory& mem_;
     GrafState st_;
+    PortSurface target_;
     bool colorMode_ = false;
-    std::vector<uint8_t> colorFB_; // 512 * 342 * 3 RGB buffer for Color Macintosh mode
+    std::vector<uint8_t> colorFB_;     // RGB24 buffer for legacy Desktop Color Macintosh mode
+    std::vector<uint8_t> copyScratch_; // Reusable scratch buffer for zero-alloc copyBits / scrollRect
+
+    // Resolve active surface (explicit target_ if set, else automatic 8-bit COLOR_VRAM when indexedColorMode())
+    bool activeSurface(uint32_t& baseAddr, int& rowBytes, int& pixelSize, int& surfW, int& surfH, bool& isScreen) const;
+    uint8_t* resolveHostPtr(uint32_t addr, uint32_t byteLen) const;
 
     void applyPixelMode(int gx, int gy, bool srcBit, int16_t mode);
+    void fillSpanSurface(int gy, int gx0, int gx1, const Pattern& pat, int16_t mode);
     void stampPen(int lx, int ly);
-    bool pointInRoundRect(int x, int y, const MacRect& r, int rx, int ry) const;
-    bool pointInOval(int x, int y, const MacRect& r) const;
+    void drawOvalImpl(const MacRect& r, const Pattern& pat, int16_t mode);
+    void drawRoundRectImpl(const MacRect& r, int16_t ovalW, int16_t ovalH, const Pattern& pat, int16_t mode);
+    void drawArcImpl(const MacRect& r, int16_t startAngle, int16_t arcAngle,
+                     bool frameOnly, const Pattern& pat, int16_t mode);
+    void drawRgnImpl(uint32_t rgnHandle, const Pattern& pat, int16_t mode);
+    static bool ovalSpanForRow(int y, const MacRect& r, int& x0, int& x1);
+    static bool roundRectSpanForRow(int y, const MacRect& r, int rx, int ry, int& x0, int& x1);
 };
 
 } // namespace mac

@@ -26,6 +26,8 @@ struct LaunchOptions {
     bool fastBoot = false;
     bool colorMode = true;   // Default to Color Mac OS 7.5.5 (Color QuickDraw)
     bool hiResMode = true;   // Default to 1024x684 Daily-Driver Hi-Res Mode (auto-falls back to 512x342 for legacy 68k apps!)
+    bool turboSpeed = true;  // Default to full-speed uncapped 68k CPU in interactive mode (--classic-speed for 16 MHz cap)
+    bool force640x480 = false; // Force 640x480 256-color Mac II Color QuickDraw mode for 68k apps
     bool crtPreset = false;
     bool bezel = true;
     bool scanlines = false;
@@ -43,6 +45,8 @@ struct LaunchOptions {
     bool cliSetFastBoot = false;
     bool cliSetColorMode = false;
     bool cliSetHiResMode = false;
+    bool cliSetTurboSpeed = false;
+    bool cliSetForce640x480 = false;
     bool cliSetCrtPreset = false;
     bool cliSetBezel = false;
     bool cliSetScanlines = false;
@@ -79,6 +83,7 @@ private:
     bool running_ = false;
     bool cpuPaused_ = false;
     bool hostCursorHidden_ = false;
+    bool macMouseCaptured_ = false;
 
     // Display / OpenGL state
     int scale_ = 2;
@@ -87,13 +92,32 @@ private:
     bool smoothFilter_ = false;
     bool bezel_ = true;
     PhosphorMode phosphor_ = PhosphorMode::ClassicCRT;
-    std::vector<uint8_t> srcRGB_;
+    std::vector<uint32_t> srcRGBA_;
     uint32_t texId_ = 0;
     int texW_ = 0;
     int texH_ = 0;
+    int lastTexFilter_ = 0;
+    bool texDirty_ = true;
+    bool lastUploadedColor_ = false;
+    bool lastUploadedIndexed_ = false;
+    PhosphorMode lastUploadedPhosphor_ = PhosphorMode::ClassicCRT;
+    const MacCursor* lastUploadedCursor_ = nullptr;
+    MacCursor lastUploadedCursorData_{};
+    MacPoint lastUploadedCursorPos_ = {-1, -1};
+    uint64_t lastUploadedCpuInsns_ = 0;
+
     uint32_t shaderProg_ = 0;
     uint64_t compiledShaderVersion_ = 0;
     bool glslReady_ = false;
+    int locTex_   = -1;
+    int locMac_   = -1;
+    int locRes_   = -1;
+    int locSrc_   = -1;
+    int locOut_   = -1;
+    int locTim_   = -1;
+    int locSharp_ = -1;
+    int locEn_    = -1;
+    int locInt_   = -1;
     std::string glRendererInfo_;
     std::string lastShaderError_;
     double startTimeSec_ = 0.0;
@@ -123,7 +147,7 @@ private:
     char memWriteVal_[256] = "4E 71";
     int memWriteKind_ = 0;
     char memSearchBuf_[256] = "";
-    std::string memStatus_ = "Viewing 4 MB Classic Mac RAM & Synthetic ROM.";
+    std::string memStatus_ = "Viewing 8 MB Classic Mac RAM, Synthetic ROM & 1 MB Color VRAM.";
 
     // Fallback in-app File Picker modal (used if native dialog unavailable on minimal Linux)
     bool showFileModal_ = false;

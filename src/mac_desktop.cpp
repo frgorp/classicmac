@@ -894,16 +894,27 @@ bool MacDesktop::mountExternalFile(const std::string& path, std::string& statusM
     // Add floppy/disk icon to desktop
     desktopIcons_.push_back({mv.name, qd_.screenWidth() - 56, 98 + idx * 62, 2, idx, false});
 
-    // If it's a single MacBinary or ResourceFork app, offer immediate launch!
-    if ((mv.format == "MacBinary" || mv.format == "ResourceFork") &&
-        mv.files.size() == 1 && !mv.files[0].resourceFork.empty()) {
-        ResourceFork rf;
-        if (rf.parse(mv.files[0].resourceFork) && rf.find(fourCC("CODE"), 0)) {
-            bootPhase_ = 2;
-            std::string launchErr;
-            if (tb_.launchApplication(mv.files[0].name, rf, launchErr)) {
-                statusMsg = "Launched 68k app: " + mv.files[0].name;
-                return true;
+    // If it's a MacBinary, ResourceFork, StuffIt, or BinHex archive containing a single APPL, launch immediately!
+    if (mv.format == "MacBinary" || mv.format == "ResourceFork" ||
+        mv.format == "StuffIt" || mv.format == "StuffIt 5" || mv.format == "BinHex 4.0") {
+        const MacFileRecord* singleApp = nullptr;
+        int appCount = 0;
+        for (const auto& f : mv.files) {
+            if (f.isFolder || f.resourceFork.empty()) continue;
+            if (f.fileType == fourCC("APPL") || mv.files.size() == 1) {
+                singleApp = &f;
+                appCount++;
+            }
+        }
+        if (appCount == 1 && singleApp) {
+            ResourceFork rf;
+            if (rf.parse(singleApp->resourceFork) && rf.find(fourCC("CODE"), 0)) {
+                bootPhase_ = 2;
+                std::string launchErr;
+                if (tb_.launchApplication(singleApp->name, rf, launchErr, &mv, singleApp->dataFork, singleApp->creator)) {
+                    statusMsg = "Launched 68k app: " + singleApp->name;
+                    return true;
+                }
             }
         }
     }
@@ -1101,9 +1112,12 @@ std::string MacDesktop::statusText() const {
     if (bootPhase_ < 2) return "Starting Mac OS 7.5.5...";
     if (tb_.isAppRunning()) {
         char buf[192];
-        const char* resTag = tb_.isResolutionFallbackActive()
-            ? "512x342 Fallback | 16MHz"
-            : (tb_.isSpeedUnlocked() ? "1024x684 Hi-Res | Full Speed" : "512x342 Classic | 16MHz");
+        const char* resTag = tb_.isColorQD640Active()
+            ? (tb_.turboSpeed() ? "640x480 256c | Turbo" : "640x480 256c | 16MHz")
+            : (tb_.isResolutionFallbackActive()
+                ? (tb_.turboSpeed() ? "512x342 Fallback | Turbo" : "512x342 Fallback | 16MHz")
+                : (tb_.isSpeedUnlocked() ? "1024x684 Hi-Res | Full Speed"
+                    : (tb_.turboSpeed() ? "512x342 Classic | Turbo" : "512x342 Classic | 16MHz")));
         std::snprintf(buf, sizeof(buf), "Mac OS 7.5.5 | 68k App: %s [%s] | PC=$%06X | Insns=%llu",
                       tb_.currentAppName().c_str(), resTag, cpu_.pc,
                       static_cast<unsigned long long>(cpu_.totalInstructions));
@@ -1111,7 +1125,7 @@ std::string MacDesktop::statusText() const {
     }
     if (toastTimer_ > 0 && !toastMsg_.empty()) return toastMsg_;
     char buf[128];
-    std::snprintf(buf, sizeof(buf), "Mac OS 7.5.5 Finder (%dx%d %s) | 4 MB RAM | ROM-Free 68000",
+    std::snprintf(buf, sizeof(buf), "Mac OS 7.5.5 Finder (%dx%d %s) | 8 MB RAM | ROM-Free 68000",
                   qd_.screenWidth(), qd_.screenHeight(),
                   qd_.colorMode() ? "Color QD" : "Mono");
     return buf;
@@ -2339,13 +2353,13 @@ void MacDesktop::launchHDItem(const HDItem& item) {
     }
 }
 
-void MacDesktop::launchVolumeFile(const MacFileRecord& f) {
+void MacDesktop::launchVolumeFile(const MacFileRecord& f, const MountedVolume* vol) {
     auto tryLaunchRF = [&](const std::vector<uint8_t>& buf) -> bool {
         if (buf.empty()) return false;
         ResourceFork rf;
         if (rf.parse(buf) && rf.find(fourCC("CODE"), 0)) {
             std::string err;
-            if (!tb_.launchApplication(f.name, rf, err)) {
+            if (!tb_.launchApplication(f.name, rf, err, vol, f.dataFork, f.creator)) {
                 showToast(err);
                 if (onBeep) onBeep();
             }
@@ -2719,7 +2733,7 @@ void MacDesktop::executeContextMenuAction(const ContextMenuItem& item) {
         if (vIdx >= 0 && vIdx < static_cast<int>(mountedVolumes_.size()) &&
             fIdx >= 0 && fIdx < static_cast<int>(mountedVolumes_[vIdx].files.size())) {
             MacFileRecord copy = mountedVolumes_[vIdx].files[fIdx];
-            launchVolumeFile(copy);
+            launchVolumeFile(copy, &mountedVolumes_[vIdx]);
         }
     } else if (item.action == "get_info") {
         if (vIdx >= 0 && vIdx < static_cast<int>(mountedVolumes_.size()) &&
@@ -3217,7 +3231,7 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         } else if ((ascii == '\r' || ascii == '\n') && tw->selectedItem >= 0 && tw->selectedItem < count) {
             if (tw->kind == DeskWinKind::FinderHD) launchHDItem(hdItems_[tw->selectedItem]);
             else if (tw->volumeIndex >= 0 && tw->volumeIndex < static_cast<int>(mountedVolumes_.size())) {
-                launchVolumeFile(mountedVolumes_[tw->volumeIndex].files[tw->selectedItem]);
+                launchVolumeFile(mountedVolumes_[tw->volumeIndex].files[tw->selectedItem], &mountedVolumes_[tw->volumeIndex]);
             }
         }
     } else if (tw->kind == DeskWinKind::WebBrowser) {
@@ -3507,7 +3521,7 @@ void MacDesktop::handleFinderClick(DeskWindow& w, int lx, int ly, bool dbl) {
         if (w.kind == DeskWinKind::FinderHD) {
             launchHDItem(hdItems_[hit]);
         } else if (w.volumeIndex >= 0 && w.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
-            launchVolumeFile(mountedVolumes_[w.volumeIndex].files[hit]);
+            launchVolumeFile(mountedVolumes_[w.volumeIndex].files[hit], &mountedVolumes_[w.volumeIndex]);
         }
     }
 }
@@ -4065,7 +4079,7 @@ void MacDesktop::handleVScrollBarDrag(DeskWindow& w, int gy) {
     int desiredThumbTop = std::clamp(gy - dragScrollGrabY_, static_cast<int>(g.track.top),
                                      static_cast<int>(g.track.top) + g.thumbRange);
     int rel = desiredThumbTop - g.track.top;
-    int newScroll = (rel * maxS + g.thumbRange / 2) / g.thumbRange;
+    int newScroll = static_cast<int>((static_cast<int64_t>(rel) * maxS + g.thumbRange / 2) / g.thumbRange);
     setWindowScrollY(w, newScroll);
 }
 

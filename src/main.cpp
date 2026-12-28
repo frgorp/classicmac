@@ -13,6 +13,9 @@ static void printUsage(const char* prog) {
         "  --mono                       Start in 1-bit Monochrome Macintosh Plus mode\n"
         "  --hires                      Start in High-Resolution 1024x684 mode (default)\n"
         "  --classic-res                Start in Classic 512x342 Macintosh Plus resolution\n"
+        "  --640x480                    Force Mac II 640x480 256-color mode for launched 68k apps\n"
+        "  --turbo                      Unlock 68k CPU to full host speed (default)\n"
+        "  --classic-speed              Cap 68k CPU to vintage ~16 MHz speed\n"
         "  --crt                        Enable Classic CRT GPU shader preset (Curvature+Scanlines+Bloom+Vignette)\n"
         "  --shader <file.frag>         Load a custom GLSL fragment shader modifier at startup\n"
         "  --scale <1|2|3>              Display scale factor (default: 2 -> 1024x684)\n"
@@ -47,6 +50,12 @@ int main(int argc, char** argv) {
             opts.hiResMode = true; opts.cliSetHiResMode = true;
         } else if (arg == "--classic-res" || arg == "--lowres") {
             opts.hiResMode = false; opts.cliSetHiResMode = true;
+        } else if (arg == "--640x480") {
+            opts.force640x480 = true; opts.cliSetForce640x480 = true;
+        } else if (arg == "--turbo") {
+            opts.turboSpeed = true; opts.cliSetTurboSpeed = true;
+        } else if (arg == "--classic-speed") {
+            opts.turboSpeed = false; opts.cliSetTurboSpeed = true;
         } else if (arg == "--crt") {
             opts.crtPreset = true; opts.cliSetCrtPreset = true;
         } else if (arg == "--shader" && i + 1 < argc) {

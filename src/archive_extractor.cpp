@@ -1683,6 +1683,72 @@ bool ArchiveExtractor::extractStuffIt5(const std::vector<uint8_t>& raw, size_t b
 }
 
 // =========================================================================
+// Aladdin StuffIt InstallerMaker Multi-Segment (0x41A7 / "STinSTin") Stitching
+// =========================================================================
+
+static bool isAladdinSegment(const std::vector<uint8_t>& data, uint16_t& outSegNum,
+                             uint32_t& outTotalSize, std::string& outBaseName) {
+    if (data.size() <= 100) return false;
+    if (data[0] != 0x41u || data[1] != 0xA7u) return false;
+    if (std::memcmp(data.data() + 68, "STinSTin", 8) != 0) return false;
+    outSegNum = static_cast<uint16_t>((static_cast<uint16_t>(data[2]) << 8) | data[3]);
+    outTotalSize = (static_cast<uint32_t>(data[90]) << 24) |
+                   (static_cast<uint32_t>(data[91]) << 16) |
+                   (static_cast<uint32_t>(data[92]) << 8)  |
+                    static_cast<uint32_t>(data[93]);
+    uint8_t nameLen = data[4];
+    if (nameLen > 63) nameLen = 63;
+    outBaseName.assign(reinterpret_cast<const char*>(data.data() + 5), nameLen);
+    return outSegNum >= 1;
+}
+
+static bool tryStitchAladdinSegments(const MountedVolume& vol,
+                                     std::vector<uint8_t>& outStitched,
+                                     std::string& outBaseName,
+                                     std::vector<bool>& outIsSegFile) {
+    struct SegInfo {
+        size_t fileIdx = 0;
+        uint16_t segNum = 0;
+        uint32_t totalSize = 0;
+        std::string baseName;
+    };
+    std::vector<SegInfo> segs;
+    outIsSegFile.assign(vol.files.size(), false);
+
+    for (size_t i = 0; i < vol.files.size(); ++i) {
+        uint16_t segNum = 0;
+        uint32_t totalSize = 0;
+        std::string baseName;
+        if (isAladdinSegment(vol.files[i].dataFork, segNum, totalSize, baseName)) {
+            segs.push_back({i, segNum, totalSize, std::move(baseName)});
+            outIsSegFile[i] = true;
+        }
+    }
+    if (segs.empty()) return false;
+
+    std::sort(segs.begin(), segs.end(), [](const SegInfo& a, const SegInfo& b) {
+        return a.segNum < b.segNum;
+    });
+    if (segs.front().segNum != 1) return false;
+
+    size_t totalPayloads = 0;
+    for (const auto& s : segs) {
+        totalPayloads += vol.files[s.fileIdx].dataFork.size() - 100u;
+    }
+    outStitched.clear();
+    outStitched.reserve(totalPayloads);
+    for (const auto& s : segs) {
+        const auto& df = vol.files[s.fileIdx].dataFork;
+        outStitched.insert(outStitched.end(), df.begin() + 100, df.end());
+    }
+    if (segs.front().totalSize > 0 && segs.front().totalSize < outStitched.size()) {
+        outStitched.resize(segs.front().totalSize);
+    }
+    outBaseName = segs.front().baseName.empty() ? vol.name : segs.front().baseName;
+    return !outStitched.empty();
+}
+
+// =========================================================================
 // Unified Recursive Extractor (.sit, .hqx, .sea, .sit.hqx, .sit.bin, etc.)
 // =========================================================================
 
@@ -1701,6 +1767,45 @@ bool ArchiveExtractor::extract(const std::vector<uint8_t>& raw, const std::strin
         bool ok = isSit5 ? extractStuffIt5(raw, sitOff, filename, vol, errorMsg)
                          : extractStuffItClassic(raw, sitOff, filename, vol, errorMsg);
         if (!ok) return false;
+
+        // Check for Aladdin StuffIt InstallerMaker multi-segment archives (0x41A7 / "STinSTin")!
+        {
+            std::vector<uint8_t> stitched;
+            std::string stitchedName;
+            std::vector<bool> isSegFile;
+            if (tryStitchAladdinSegments(vol, stitched, stitchedName, isSegFile)) {
+                MountedVolume inner;
+                std::string innerErr;
+                if (isArchiveBuffer(stitched, stitchedName) &&
+                    extract(stitched, stitchedName, inner, innerErr, depth + 1)) {
+                    // Append any non-segment sibling files from the outer archive (skipping identical duplicates)
+                    auto leafOf = [](const std::string& s) -> std::string {
+                        size_t p = s.find_last_of('/');
+                        return (p == std::string::npos) ? s : s.substr(p + 1);
+                    };
+                    for (size_t i = 0; i < vol.files.size(); ++i) {
+                        if (isSegFile[i]) continue;
+                        std::string leaf = leafOf(vol.files[i].name);
+                        bool dup = false;
+                        for (const auto& inf : inner.files) {
+                            if (leafOf(inf.name) == leaf &&
+                                inf.dataFork.size() == vol.files[i].dataFork.size() &&
+                                inf.resourceFork.size() == vol.files[i].resourceFork.size()) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            inner.totalBytes += static_cast<uint32_t>(
+                                vol.files[i].dataFork.size() + vol.files[i].resourceFork.size());
+                            inner.files.push_back(std::move(vol.files[i]));
+                        }
+                    }
+                    outVol = std::move(inner);
+                    return true;
+                }
+            }
+        }
 
         // If the archive contained a single inner disk image (.dsk/.img) or nested archive,
         // keep all files if >1, or unwrap if single nested archive/disk image!

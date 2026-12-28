@@ -22,10 +22,8 @@ namespace mac {
 
 class QuickDrawHtmlContainer;
 
-// Complete LiteHTML + QuickJS Web Browser Engine rendered via ClassicMac QuickDraw.
-// Shared cleanly by BOTH:
-//   1. The OS-embedded MacWeb 7.5 browser window (MacDesktop), AND
-//   2. The native Motorola 68000 MacWeb app via HLE A-line traps ($A8F0-$A8F6)!
+// Complete LiteHTML + QuickJS + TrueType + SVG + WebP + HTML5 Media Web Browser Engine
+// rendered via ClassicMac QuickDraw (portable across Linux x64, Windows, m68k, PowerPC & Retro68).
 class WebEngine {
 public:
     explicit WebEngine(QuickDraw& qd);
@@ -40,12 +38,18 @@ public:
     void reload();
     void goHome() { navigate("about:home"); }
 
-    // Poll async HTTP fetches & decoded images on the main 60Hz loop; returns true if redraw/relayout occurred
+    // Poll async HTTP fetches, decoded images, and live video frames on the main loop
     bool poll();
 
     // Wait for any in-flight background image fetches (helpful for headless rendering/tests)
     void waitForImages(int maxMs = 4000);
     int loadedImageCount() const;
+
+    // HTML5 <video>/<audio> controls (desktop playback via ffmpeg when !MACWEB_REAL_MACOS)
+    bool playFirstVideo(int waitFrameMs = 4000);
+    void stopAllMedia();
+    bool hasPlayingMedia() const;
+    int mediaElementCount() const;
 
     // Layout & Rendering into the currently active QuickDraw GrafPort at local rect `viewport`
     void render(const MacRect& viewport, bool drawScrollbar = false);
@@ -70,12 +74,12 @@ public:
     std::string evalJsSnippet(const std::string& code, std::string* errorOut = nullptr);
     const std::vector<std::string>& consoleLog() const { return jsConsole_; }
 
-    // Pluggable UI Widget Framework Adapter (switch between MacToolbox emulation, Flat QD, or custom adapters!)
+    // Pluggable UI Widget Framework Adapter
     void setWidgetFramework(std::unique_ptr<IWidgetFramework> fw);
     void setWidgetBackend(MacWebWidgetBackend kind);
     const IWidgetFramework& widgetFramework() const;
 
-    // Build-time network mode & widget adapter metadata (shown on about:version & about:home)
+    // Build-time network mode & widget adapter metadata
     MacWebBuildInfo buildInfo() const;
 
     // State queries
@@ -89,8 +93,12 @@ public:
     int scrollY() const { return scrollY_; }
     int contentHeight() const { return contentHeight_; }
 
-    // Callback invoked when user clicks a downloadable Classic Mac file (.bin/.dsk/.img/.rsrc)
+    // Callback invoked when user clicks a downloadable Classic Mac file (.bin/.dsk/.img/.rsrc/.sit)
     std::function<void(const std::string& filename, const std::vector<uint8_t>& data)> onDownloadFile;
+
+    // Optional callback receiving decoded stereo PCM16 audio samples from playing <video>/<audio>
+    // (wired by browser/macweb_main.cpp to SDL_QueueAudio without coupling macweb_core to SDL2!)
+    std::function<void(const int16_t* samples, size_t sampleCount, int sampleRate, int channels)> onAudioPcm;
 
 private:
     QuickDraw& qd_;
@@ -111,7 +119,7 @@ private:
     bool jsEnabled_ = true;
     std::vector<std::string> jsConsole_;
 
-    // Built-in scrollbar drag state (used by native 68k MacWeb)
+    // Built-in scrollbar drag state
     bool draggingScrollbar_ = false;
     int sbGrabOffsetY_ = 0;
     MacRect lastGlobalSbRect_{};
@@ -130,21 +138,22 @@ private:
     std::thread fetchThread_;
 #endif
 
-    // Async image fetch & decode state (PNG / JPEG / GIF / BMP via stb_image)
+    // Async parallel image/SVG/WebP fetch & decode worker pool
     struct ImageJob {
         std::string url;
-        uint64_t generation = 0;
+        std::string referer;
+        uint32_t generation = 0;
     };
     mutable sync::mutex imgQueueMutex_;
     sync::condition_variable imgQueueCv_;
     std::deque<ImageJob> imgQueue_;
     std::atomic<bool> imgStop_{false};
-    std::atomic<uint64_t> pageGen_{1};
+    std::atomic<uint32_t> pageGen_{1};
     std::atomic<bool> imagesDirty_{false};
     std::atomic<int> imgInFlight_{0};
     int pageQueuedImages_ = 0;
 #if !defined(MACWEB_NO_THREADS)
-    std::thread imgWorker_;
+    std::vector<std::thread> imgWorkers_;
 #else
     void processOneImageJobSync();
 #endif
@@ -152,6 +161,7 @@ private:
     void startImageWorker();
     void stopImageWorker();
     void enqueueImageFetch(const std::string& resolvedUrl);
+    void prefetchStylesheets(const std::string& html, const std::string& baseUrl);
     void joinFetchThread();
     std::string executePageScripts(const std::string& html);
     void runElementEventJs(const std::string& code, const std::string& elValue, int selectedIndex);
