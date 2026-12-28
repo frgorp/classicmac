@@ -9965,5 +9965,323 @@ TEST(ToolboxAppsTest, ComponentManagerBuiltinsRegisterStorageAndLifecycle68k) {
     EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_UNREG))), 0);
 }
 
+TEST(ToolboxAppsTest, RelStringCmpUpperPack7AndHandleUtils68k) {
+    // Verifies Sprint 24:
+    // _RelString (0xA050/A250/A450/A650), _CmpString (0xA03C/A43C), _UprString (0xA054/A254),
+    // _Pack7 (0xA9EE) NumToString/StringToNum (incl. INT32_MIN/INT32_MAX),
+    // _PtrToHand/_PtrToXHand/_HandToHand/_HandAndHand/_PtrAndHand.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t REL_0 = -12, REL_D = -16, REL_C = -20, REL_AB = -24, REL_BA = -28;
+    constexpr int16_t CMP_I = -32, CMP_C = -36;
+    constexpr int16_t UPR_STRIP = -44, UPR_KEEP = -52;
+    constexpr int16_t S_MIN = -72, S_MAX = -92, S_ZERO = -100;
+    constexpr int16_t N_MIN = -108, N_MAX = -112, N_WS = -116;
+    constexpr int16_t H1 = -120, H2 = -124, H3 = -128;
+    constexpr int16_t E_PTH = -130, E_PTX = -132, E_HTH = -134, E_HAH = -136, E_PAH = -138;
+    constexpr int16_t OUT_BUF = -170, OUT_LEN = -174;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+
+    auto relCmp = [&](uint16_t trap, const char* l1, uint16_t n1, const char* l2, uint16_t n2, int16_t out) {
+        a.lea_pc(l1, 0); a.lea_pc(l2, 1);
+        a.moveL_imm_d((static_cast<uint32_t>(n1) << 16) | n2, 0);
+        a.trap(trap); a.moveL_d_a5(0, out);
+    };
+    relCmp(0xA050, "s_Cafe", 4, "s_cafe_e", 4, REL_0);  // case/diac insens -> 0
+    relCmp(0xA250, "s_Cafe", 4, "s_cafe_e", 4, REL_D);  // diac sens -> -1
+    relCmp(0xA450, "s_Cafe", 4, "s_cafe_e", 4, REL_C);  // case sens -> -1
+    relCmp(0xA050, "s_al",   5, "s_be",     4, REL_AB); // -1
+    relCmp(0xA050, "s_be",   4, "s_al",     5, REL_BA); // +1
+    relCmp(0xA03C, "s_Mac",  3, "s_mac",    3, CMP_I);  // 0
+    relCmp(0xA43C, "s_Mac",  3, "s_mac",    3, CMP_C);  // 1
+
+    // _UprString: copy "caf\x8E" twice, strip vs keep diacritics
+    a.lea_pc("s_cafe_e", 0); a.moveL_a5_d(0, 0);
+    a.emit16(0x2B50); a.emit16(static_cast<uint16_t>(UPR_STRIP)); // MOVE.L (A0),UPR_STRIP(A5)
+    a.emit16(0x2B50); a.emit16(static_cast<uint16_t>(UPR_KEEP));  // MOVE.L (A0),UPR_KEEP(A5)
+    a.lea_a5(UPR_STRIP, 0); a.moveq(4, 0); a.trap(0xA054); // -> "CAFE"
+    a.lea_a5(UPR_KEEP, 0);  a.moveq(4, 0); a.trap(0xA254); // -> "CAF\x83"
+
+    // _Pack7 NumToString (sel 0) & StringToNum (sel 1)
+    a.moveL_imm_d(0x80000000u, 0); a.lea_a5(S_MIN, 0); a.moveW_imm_to_sp(0); a.trap(0xA9EE);
+    a.moveL_imm_d(2147483647u, 0); a.lea_a5(S_MAX, 0); a.moveW_imm_to_sp(0); a.trap(0xA9EE);
+    a.moveL_imm_d(0u, 0);          a.lea_a5(S_ZERO, 0); a.moveW_imm_to_sp(0); a.trap(0xA9EE);
+    a.lea_a5(S_MIN, 0); a.moveW_imm_to_sp(1); a.trap(0xA9EE); a.moveL_d_a5(0, N_MIN);
+    a.lea_a5(S_MAX, 0); a.moveW_imm_to_sp(1); a.trap(0xA9EE); a.moveL_d_a5(0, N_MAX);
+    a.lea_pc("s_ws42", 0); a.moveW_imm_to_sp(1); a.trap(0xA9EE); a.moveL_d_a5(0, N_WS);
+
+    // Handle utils: PtrToHand("AB") -> H1, HandToHand(H1) -> H2, PtrToXHand("CD", H2) -> H2,
+    // HandAndHand(H2, H1) -> "ABCD", PtrAndHand("EF", H1) -> "ABCDEF"
+    a.lea_pc("s_ab", 0); a.moveq(2, 0); a.trap(0xA9E3); a.moveW_d_a5(0, E_PTH); a.moveL_a_a5(0, H1);
+    a.moveL_a5_a(H1, 0); a.trap(0xA9E1); a.moveW_d_a5(0, E_HTH); a.moveL_a_a5(0, H2);
+    a.lea_pc("s_cd", 0); a.moveL_a5_a(H2, 1); a.moveq(2, 0); a.trap(0xA9E2); a.moveW_d_a5(0, E_PTX);
+    a.moveL_a5_a(H2, 0); a.moveL_a5_a(H1, 1); a.trap(0xA9E4); a.moveW_d_a5(0, E_HAH);
+    a.lea_pc("s_ef", 0); a.moveL_a5_a(H1, 1); a.moveq(2, 0); a.trap(0xA9EF); a.moveW_d_a5(0, E_PAH);
+    // GetHandleSize(H1) & copy 6 bytes to OUT_BUF
+    a.moveL_a5_a(H1, 0); a.trap(0xA025); a.moveL_d_a5(0, OUT_LEN);
+    a.moveL_a5_a(H1, 0); a.emit16(0x2050); a.lea_a5(OUT_BUF, 1);
+    a.moveq(5, 1); a.label("cp_hu"); a.emit16(0x12D8); a.dbra(1, "cp_hu");
+    a.trap(0xA9F4);
+    (void)H3;
+
+    a.align2();
+    a.label("s_Cafe");   a.emitBytes("Cafe", 4); a.align2();
+    a.label("s_cafe_e"); a.emitBytes("caf\x8E", 4); a.align2();
+    a.label("s_al");     a.emitBytes("Alpha", 5); a.align2();
+    a.label("s_be");     a.emitBytes("Beta", 4); a.align2();
+    a.label("s_Mac");    a.emitBytes("Mac", 3); a.align2();
+    a.label("s_mac");    a.emitBytes("mac", 3); a.align2();
+    a.label("s_ws42");   a.emitPString(" \t-42"); a.align2();
+    a.label("s_ab");     a.emitBytes("AB", 2); a.align2();
+    a.label("s_cd");     a.emitBytes("CD", 2); a.align2();
+    a.label("s_ef");     a.emitBytes("EF", 2); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("StrPackHandS24Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(at(REL_0))), 0);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(at(REL_D))), -1);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(at(REL_C))), -1);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(at(REL_AB))), -1);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(at(REL_BA))), 1);
+    EXPECT_EQ(mem.read32(at(CMP_I)), 0u);
+    EXPECT_EQ(mem.read32(at(CMP_C)), 1u);
+
+    char b1[5] = {}, b2[5] = {};
+    mem.readBytes(at(UPR_STRIP), reinterpret_cast<uint8_t*>(b1), 4);
+    mem.readBytes(at(UPR_KEEP),  reinterpret_cast<uint8_t*>(b2), 4);
+    EXPECT_EQ(std::string(b1, 4), "CAFE");
+    EXPECT_EQ(std::string(b2, 4), std::string("CAF\x83", 4));
+
+    EXPECT_EQ(mem.readPString(at(S_MIN)), "-2147483648");
+    EXPECT_EQ(mem.readPString(at(S_MAX)), "2147483647");
+    EXPECT_EQ(mem.readPString(at(S_ZERO)), "0");
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(at(N_MIN))), -2147483647 - 1);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(at(N_MAX))), 2147483647);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(at(N_WS))), -42);
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_PTH))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_HTH))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_PTX))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_HAH))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_PAH))), 0);
+    EXPECT_EQ(mem.read32(at(OUT_LEN)), 6u);
+    char ob[7] = {};
+    mem.readBytes(at(OUT_BUF), reinterpret_cast<uint8_t*>(ob), 6);
+    EXPECT_EQ(std::string(ob, 6), "ABCDEF");
+}
+
+TEST(ToolboxAppsTest, QuickDrawRandomLCGAndFixedFractMath68k) {
+    // Verifies Sprint 24:
+    // Authentic 64-bit Park-Miller _Random (0xA861) synced with qd.randSeed & $0156 + reproducibility,
+    // and _FixRatio/_FixMul/_FixDiv/_FracSqrt/_FracSin/_FracCos/_FixATan2.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t R1 = -20, R2 = -32; // 5 words each
+    constexpr int16_t SEED_QD = -40, SEED_LM = -44;
+    constexpr int16_t F_RATIO = -48, F_MUL = -52, F_DIV = -56, FR_SQRT = -60, FR_SIN = -64, FR_COS = -68, F_ATAN = -72;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // sets qd.randSeed = 1 & $0156 = 1
+
+    for (int i = 0; i < 5; ++i) {
+        a.clrW_to_sp(); a.trap(0xA861); a.moveW_from_sp(0); a.moveW_d_a5(0, static_cast<int16_t>(R1 + i * 2));
+    }
+    a.moveL_a5_d(-130, 0); a.moveL_d_a5(0, SEED_QD); // qdGlobals = a5-4, randSeed = a5-130
+    a.emit16(0x2B78); a.emit16(0x0156); a.emit16(static_cast<uint16_t>(SEED_LM));
+
+    // Reseed qd.randSeed = 1 and confirm exact reproduction
+    a.moveL_imm_d(1u, 0); a.moveL_d_a5(0, -130);
+    for (int i = 0; i < 5; ++i) {
+        a.clrW_to_sp(); a.trap(0xA861); a.moveW_from_sp(0); a.moveW_d_a5(0, static_cast<int16_t>(R2 + i * 2));
+    }
+
+    // Fixed & Fract math
+    a.clrL_to_sp(); a.moveW_imm_to_sp(3); a.moveW_imm_to_sp(2); a.trap(0xA869); a.moveL_from_sp(0); a.moveL_d_a5(0, F_RATIO);
+    a.clrL_to_sp(); a.moveL_imm_to_sp(0x00018000u); a.moveL_imm_to_sp(0x00020000u); a.trap(0xA868); a.moveL_from_sp(0); a.moveL_d_a5(0, F_MUL);
+    a.clrL_to_sp(); a.moveL_imm_to_sp(0x00030000u); a.moveL_imm_to_sp(0x00020000u); a.trap(0xA84D); a.moveL_from_sp(0); a.moveL_d_a5(0, F_DIV);
+    a.clrL_to_sp(); a.moveL_imm_to_sp(0x40000000u); a.trap(0xA849); a.moveL_from_sp(0); a.moveL_d_a5(0, FR_SQRT);
+    a.clrL_to_sp(); a.moveL_imm_to_sp(0u);          a.trap(0xA848); a.moveL_from_sp(0); a.moveL_d_a5(0, FR_SIN);
+    a.clrL_to_sp(); a.moveL_imm_to_sp(0u);          a.trap(0xA847); a.moveL_from_sp(0); a.moveL_d_a5(0, FR_COS);
+    a.clrL_to_sp(); a.moveL_imm_to_sp(0x00010000u); a.moveL_imm_to_sp(0x00010000u); a.trap(0xA818); a.moveL_from_sp(0); a.moveL_d_a5(0, F_ATAN);
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("RandomMathS24Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    uint64_t seed = 1;
+    for (int i = 0; i < 5; ++i) {
+        seed = (seed * 16807ULL) % 2147483647ULL;
+        int16_t want = static_cast<int16_t>(seed & 0xFFFFu);
+        if (want == -32768) want = 0;
+        EXPECT_EQ(static_cast<int16_t>(mem.read16(at(R1 + i * 2))), want) << "step " << i;
+        EXPECT_EQ(static_cast<int16_t>(mem.read16(at(R2 + i * 2))), want) << "reseed step " << i;
+    }
+    EXPECT_EQ(mem.read32(at(SEED_QD)), static_cast<uint32_t>(seed));
+    EXPECT_EQ(mem.read32(at(SEED_LM)), static_cast<uint32_t>(seed));
+
+    EXPECT_EQ(mem.read32(at(F_RATIO)), 0x00018000u);
+    EXPECT_EQ(mem.read32(at(F_MUL)),   0x00030000u);
+    EXPECT_EQ(mem.read32(at(F_DIV)),   0x00018000u);
+    EXPECT_EQ(mem.read32(at(FR_SQRT)), 0x40000000u);
+    EXPECT_EQ(mem.read32(at(FR_SIN)),  0u);
+    EXPECT_EQ(mem.read32(at(FR_COS)),  0x40000000u);
+    EXPECT_NEAR(static_cast<double>(static_cast<int32_t>(mem.read32(at(F_ATAN)))), 51472.0, 256.0);
+}
+
+TEST(ToolboxAppsTest, WorkingDirFileLockAndPBHGetVInfo68k) {
+    // Verifies Sprint 24:
+    // OpenWD/GetWDInfo/CloseWD round-trip, FSpSetFLock/FSpRstFLock with fLckdErr (-45) on delete & write,
+    // and PBHGetVInfoSync (0xA207) allocation blocks, signature, and file/dir counts.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t PB = -140, SPEC = -216, REF = -220;
+    constexpr int16_t E_OWD = -222, WD_REF = -224, E_GWD1 = -226, GWD_VREF = -228;
+    constexpr int16_t GWD_DIR = -232, GWD_PROC = -236, E_CWD = -238, E_GWD2 = -240;
+    constexpr int16_t E_CR = -242, E_LCK = -244, E_DEL_LCK = -246, E_OPN = -248, E_WR_LCK = -250;
+    constexpr int16_t E_ULK = -252, E_WR_OK = -254, E_CL = -256, E_DEL_OK = -258;
+    constexpr int16_t E_VI = -260, VI_SIG = -262, VI_TOT = -264, VI_FREE = -266;
+    constexpr int16_t VI_BLKSZ = -272, VI_FIL = -276, VI_DIR = -280;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+
+    int zSeq = 0;
+    auto zeroPB = [&]() {
+        std::string zl = "zpb_" + std::to_string(++zSeq);
+        a.lea_a5(PB, 0); a.moveq(60, 1);
+        a.label(zl); a.emit16(0x4258); a.dbra(1, zl);
+    };
+
+    // OpenWD on PREFS_DIR_ID with procID='TEST'
+    zeroPB();
+    a.moveW_imm_a5(MacVFS::DEFAULT_VREFNUM, PB + 22);
+    a.moveL_imm_d(fourCC("TEST"), 0); a.moveL_d_a5(0, PB + 28);
+    a.moveL_imm_d(MacVFS::PREFS_DIR_ID, 0); a.moveL_d_a5(0, PB + 48);
+    a.lea_a5(PB, 0); a.moveq(1, 0); a.trap(0xA260);
+    a.moveW_d_a5(0, E_OWD);
+    a.moveW_a5_d(PB + 22, 6); a.moveW_d_a5(6, WD_REF);
+
+    // GetWDInfo verifies dirID, procID, vRefNum
+    zeroPB();
+    a.moveW_d_a5(6, PB + 22);
+    a.lea_a5(PB, 0); a.moveq(7, 0); a.trap(0xA260);
+    a.moveW_d_a5(0, E_GWD1);
+    a.moveW_a5_d(PB + 32, 0); a.moveW_d_a5(0, GWD_VREF);
+    a.moveL_a5_d(PB + 48, 0); a.moveL_d_a5(0, GWD_DIR);
+    a.moveL_a5_d(PB + 28, 0); a.moveL_d_a5(0, GWD_PROC);
+
+    // Create & lock "LockMe" in PREFS_DIR_ID
+    a.moveW_imm_a5(MacVFS::DEFAULT_VREFNUM, SPEC + 0);
+    a.moveL_imm_d(MacVFS::PREFS_DIR_ID, 0); a.moveL_d_a5(0, SPEC + 2);
+    a.lea_pc("s_lock", 0); a.lea_a5(SPEC + 6, 1); a.moveq(15, 1);
+    a.label("cp_lk"); a.emit16(0x12D8); a.dbra(1, "cp_lk");
+
+    a.clrW_to_sp(); a.pea_a5(SPEC); a.moveL_imm_to_sp(fourCC("TEST")); a.moveL_imm_to_sp(fourCC("TEXT"));
+    a.moveW_imm_to_sp(0); a.moveq(4, 0); a.trap(0xAA52); a.moveW_from_sp(0); a.moveW_d_a5(0, E_CR);
+    a.clrW_to_sp(); a.pea_a5(SPEC); a.moveq(9, 0); a.trap(0xAA52); a.moveW_from_sp(0); a.moveW_d_a5(0, E_LCK);
+
+    // Delete & Write while locked -> fLckdErr (-45)
+    a.clrW_to_sp(); a.pea_a5(SPEC); a.moveq(6, 0); a.trap(0xAA52); a.moveW_from_sp(0); a.moveW_d_a5(0, E_DEL_LCK);
+    a.clrW_to_sp(); a.pea_a5(SPEC); a.moveW_imm_to_sp(0x0300); a.pea_a5(REF);
+    a.moveq(2, 0); a.trap(0xAA52); a.moveW_from_sp(0); a.moveW_d_a5(0, E_OPN);
+    zeroPB();
+    a.moveW_a5_d(REF, 0); a.moveW_d_a5(0, PB + 24);
+    a.lea_pc("s_payload", 0); a.moveL_a_a5(0, PB + 32);
+    a.moveL_imm_d(16u, 0); a.moveL_d_a5(0, PB + 36);
+    a.lea_a5(PB, 0); a.trap(0xA003); a.moveW_d_a5(0, E_WR_LCK);
+
+    // Unlock, write, close, delete -> all 0
+    a.clrW_to_sp(); a.pea_a5(SPEC); a.moveq(10, 0); a.trap(0xAA52); a.moveW_from_sp(0); a.moveW_d_a5(0, E_ULK);
+    a.lea_a5(PB, 0); a.trap(0xA003); a.moveW_d_a5(0, E_WR_OK);
+    a.lea_a5(PB, 0); a.trap(0xA001); a.moveW_d_a5(0, E_CL);
+    a.clrW_to_sp(); a.pea_a5(SPEC); a.moveq(6, 0); a.trap(0xAA52); a.moveW_from_sp(0); a.moveW_d_a5(0, E_DEL_OK);
+
+    // CloseWD + verify GetWDInfo returns nsvErr (-35)
+    zeroPB();
+    a.moveW_d_a5(6, PB + 22);
+    a.lea_a5(PB, 0); a.moveq(2, 0); a.trap(0xA260); a.moveW_d_a5(0, E_CWD);
+    a.lea_a5(PB, 0); a.moveq(7, 0); a.trap(0xA260); a.moveW_d_a5(0, E_GWD2);
+
+    // PBHGetVInfoSync (0xA207)
+    zeroPB();
+    a.moveW_imm_a5(MacVFS::DEFAULT_VREFNUM, PB + 22);
+    a.lea_a5(PB, 0); a.trap(0xA207); a.moveW_d_a5(0, E_VI);
+    a.moveW_a5_d(PB + 46, 0); a.moveW_d_a5(0, VI_TOT);
+    a.moveL_a5_d(PB + 48, 0); a.moveL_d_a5(0, VI_BLKSZ);
+    a.moveW_a5_d(PB + 62, 0); a.moveW_d_a5(0, VI_FREE);
+    a.moveW_a5_d(PB + 64, 0); a.moveW_d_a5(0, VI_SIG);
+    a.moveL_a5_d(PB + 82, 0); a.moveL_d_a5(0, VI_FIL);
+    a.moveL_a5_d(PB + 86, 0); a.moveL_d_a5(0, VI_DIR);
+    a.trap(0xA9F4);
+
+    a.align2();
+    a.label("s_lock");    a.emitPString("LockMe"); a.align2();
+    a.label("s_payload"); a.emitBytes("0123456789ABCDEF", 16); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("WdLockVInfoS24Test", rf, err)) << err;
+    for (int f = 0; f < 6 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_OWD))), 0);
+    EXPECT_LT(static_cast<int16_t>(mem.read16(at(WD_REF))), -1);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_GWD1))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(GWD_VREF))), MacVFS::DEFAULT_VREFNUM);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(at(GWD_DIR))), MacVFS::PREFS_DIR_ID);
+    EXPECT_EQ(mem.read32(at(GWD_PROC)), fourCC("TEST"));
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_CR))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_LCK))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_DEL_LCK))), MacVFS::fLckdErr);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_OPN))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_WR_LCK))), MacVFS::fLckdErr);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_ULK))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_WR_OK))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_CL))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_DEL_OK))), 0);
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_CWD))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_GWD2))), MacVFS::nsvErr);
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_VI))), 0);
+    EXPECT_EQ(mem.read16(at(VI_SIG)), 0x4244u);
+    EXPECT_EQ(mem.read16(at(VI_TOT)), 32768u);
+    EXPECT_LE(mem.read16(at(VI_FREE)), 32768u);
+    EXPECT_EQ(mem.read32(at(VI_BLKSZ)), 512u);
+    EXPECT_GT(mem.read32(at(VI_FIL)), 0u);
+    EXPECT_GT(mem.read32(at(VI_DIR)), 0u);
+}
+
 } // namespace
 } // namespace mac

@@ -226,7 +226,11 @@ void PPCToolbox::reset() {
     prOpen_ = false;
     prLastErr_ = 0;
     componentInstances_.clear();
+    nextComponentId_ = 0x00800100u;
     nextComponentInstId_ = 0x00810001u;
+    componentModSeed_ = 1u;
+    fractEnable_ = false;
+    widthTabHandle_ = 0u;
     initBuiltinComponents();
 
     qdGlobalsAddr_ = 0;
@@ -529,6 +533,9 @@ bool PPCToolbox::launchDemo(const std::string& name, std::string& errorMsg) {
     } else if (name == "maze3d-ppc" || name == "maze-ppc" || name == "maze3d") {
         built = buildMaze3DPPCApp(dataFork, rsrc);
         appLabel = "3D Maze Explorer (PPC)";
+    } else if (name == "breakout-ppc" || name == "breakout") {
+        built = buildBreakoutPPCApp(dataFork, rsrc);
+        appLabel = "Brick Breaker Arcade (PPC)";
     } else {
         errorMsg = "Unknown PowerPC demo: " + name;
         return false;
@@ -5745,6 +5752,63 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         uint8_t b = tb.mem_.read8(ptr + static_cast<uint32_t>(bit >> 3));
         tb.retBool((b & (0x80u >> (bit & 7))) != 0u);
     });
+    reg("BitSet", [](PPCToolbox& tb) {
+        uint32_t ptr = tb.argU32(0); int32_t bit = tb.argI32(1);
+        if (!ptr || bit < 0) return;
+        uint32_t a = ptr + static_cast<uint32_t>(bit >> 3);
+        tb.mem_.write8(a, static_cast<uint8_t>(tb.mem_.read8(a) | (0x80u >> (bit & 7))));
+    });
+    reg("BitClr", [](PPCToolbox& tb) {
+        uint32_t ptr = tb.argU32(0); int32_t bit = tb.argI32(1);
+        if (!ptr || bit < 0) return;
+        uint32_t a = ptr + static_cast<uint32_t>(bit >> 3);
+        tb.mem_.write8(a, static_cast<uint8_t>(tb.mem_.read8(a) & ~(0x80u >> (bit & 7))));
+    });
+    reg("BitAnd",   [](PPCToolbox& tb) { tb.retU32(tb.argU32(0) & tb.argU32(1)); });
+    reg("BitOr",    [](PPCToolbox& tb) { tb.retU32(tb.argU32(0) | tb.argU32(1)); });
+    reg("BitXor",   [](PPCToolbox& tb) { tb.retU32(tb.argU32(0) ^ tb.argU32(1)); });
+    reg("BitNot",   [](PPCToolbox& tb) { tb.retU32(~tb.argU32(0)); });
+    reg("BitShift", [](PPCToolbox& tb) {
+        uint32_t v = tb.argU32(0);
+        int s = tb.argI16(1) % 32;
+        tb.retU32(s >= 0 ? (v << s) : (v >> (-s)));
+    });
+    reg("Enqueue", [](PPCToolbox& tb) {
+        uint32_t elem = tb.argU32(0), hdr = tb.argU32(1);
+        if (elem && hdr) {
+            tb.mem_.write32(elem + 0u, 0u);
+            uint32_t head = tb.mem_.read32(hdr + 2u);
+            uint32_t tail = tb.mem_.read32(hdr + 6u);
+            if (!head) {
+                tb.mem_.write32(hdr + 2u, elem);
+                tb.mem_.write32(hdr + 6u, elem);
+            } else if (tail) {
+                tb.mem_.write32(tail + 0u, elem);
+                tb.mem_.write32(hdr + 6u, elem);
+            }
+        }
+    });
+    reg("Dequeue", [](PPCToolbox& tb) {
+        uint32_t elem = tb.argU32(0), hdr = tb.argU32(1);
+        int16_t err = -1; // qErr
+        if (elem && hdr) {
+            uint32_t prev = 0u, cur = tb.mem_.read32(hdr + 2u);
+            for (int guard = 0; cur && guard < 1024; ++guard) {
+                uint32_t next = tb.mem_.read32(cur + 0u);
+                if (cur == elem) {
+                    if (!prev) tb.mem_.write32(hdr + 2u, next);
+                    else tb.mem_.write32(prev + 0u, next);
+                    if (tb.mem_.read32(hdr + 6u) == elem) tb.mem_.write32(hdr + 6u, prev);
+                    tb.mem_.write32(elem + 0u, 0u);
+                    err = 0;
+                    break;
+                }
+                prev = cur;
+                cur = next;
+            }
+        }
+        tb.retI16(err);
+    });
     reg("InsTime", [](PPCToolbox& tb) {
         uint32_t qElem = tb.argU32(0);
         if (!qElem) return;
@@ -6925,6 +6989,42 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         auto it = tb.componentInstances_.find(tb.argU32(0));
         if (it != tb.componentInstances_.end()) it->second.lastErr = tb.argI16(1);
     });
+    reg("RegisterComponent", [](PPCToolbox& tb) {
+        uint32_t cdPtr = tb.argU32(0);
+        uint32_t nameH = tb.argU32(3), infoH = tb.argU32(4);
+        if (!cdPtr) { tb.retU32(0u); return; }
+        PPCComponentDesc d;
+        d.id = tb.nextComponentId_++;
+        d.type = tb.mem_.read32(cdPtr + 0u);
+        d.subType = tb.mem_.read32(cdPtr + 4u);
+        d.manufacturer = tb.mem_.read32(cdPtr + 8u);
+        d.flags = tb.mem_.read32(cdPtr + 12u);
+        d.version = 0x00010000u;
+        if (nameH && tb.mem_.derefHandle(nameH)) d.name = tb.mem_.readPString(tb.mem_.derefHandle(nameH));
+        if (infoH && tb.mem_.derefHandle(infoH)) d.info = tb.mem_.readPString(tb.mem_.derefHandle(infoH));
+        tb.components_.push_back(std::move(d));
+        ++tb.componentModSeed_;
+        tb.retU32(tb.components_.back().id);
+    });
+    reg("UnregisterComponent", [](PPCToolbox& tb) {
+        uint32_t cid = tb.argU32(0);
+        for (auto it = tb.components_.begin(); it != tb.components_.end(); ++it) {
+            if (it->id == cid) {
+                tb.components_.erase(it);
+                for (auto iit = tb.componentInstances_.begin(); iit != tb.componentInstances_.end(); ) {
+                    if (iit->second.compId == cid) iit = tb.componentInstances_.erase(iit);
+                    else ++iit;
+                }
+                ++tb.componentModSeed_;
+                tb.retI16(0);
+                return;
+            }
+        }
+        tb.retI16(-3000);
+    });
+    reg("GetComponentListModSeed", [](PPCToolbox& tb) {
+        tb.retU32(tb.componentModSeed_);
+    });
 
     // ---- Complete Mac OS 7.5.5 List Manager ----
     reg("LNew", [](PPCToolbox& tb) {
@@ -7621,10 +7721,88 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     });
     reg("SysBeep", [](PPCToolbox& tb) { if (tb.audio_) tb.audio_->playBeep(); });
     reg("InitFonts",   [](PPCToolbox&) {});
-    reg("GetFNum",     [](PPCToolbox& tb) { if (tb.argU32(1)) tb.mem_.write16(tb.argU32(1), FONT_CHICAGO); });
-    reg("GetFontName", [](PPCToolbox& tb) { if (tb.argU32(1)) tb.mem_.writePString(tb.argU32(1), "Chicago"); });
-    reg("RealFont",    [](PPCToolbox& tb) { tb.retBool(true); });
-    reg("SetFractEnable", [](PPCToolbox&) {});
+    reg("GetFNum",     [](PPCToolbox& tb) {
+        uint32_t out = tb.argU32(1);
+        if (!out) return;
+        std::string n = tb.mem_.readPString(tb.argU32(0));
+        std::transform(n.begin(), n.end(), n.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        int16_t id = FONT_CHICAGO;
+        if      (n == "chicago")   id = 0;
+        else if (n == "new york")  id = 2;
+        else if (n == "geneva")    id = 3;
+        else if (n == "monaco")    id = 4;
+        else if (n == "times")     id = 20;
+        else if (n == "helvetica") id = 21;
+        else if (n == "courier")   id = 22;
+        else if (n == "symbol")    id = 23;
+        tb.mem_.write16(out, static_cast<uint16_t>(id));
+    });
+    reg("GetFontName", [](PPCToolbox& tb) {
+        uint32_t out = tb.argU32(1);
+        if (!out) return;
+        int16_t id = tb.argI16(0);
+        const char* name = "Chicago";
+        switch (id) {
+            case 2:  name = "New York"; break;
+            case 3:  name = "Geneva"; break;
+            case 4:  name = "Monaco"; break;
+            case 20: name = "Times"; break;
+            case 21: name = "Helvetica"; break;
+            case 22: name = "Courier"; break;
+            case 23: name = "Symbol"; break;
+            default: name = "Chicago"; break;
+        }
+        tb.mem_.writePString(out, name);
+    });
+    reg("RealFont",    [](PPCToolbox& tb) {
+        int16_t fnum = tb.argI16(0), sz = tb.argI16(1);
+        if (fnum == 20 || fnum == 21 || fnum == 22) {
+            tb.retBool(sz >= 6 && sz <= 72);
+            return;
+        }
+        tb.retBool(sz == 9 || sz == 10 || sz == 12 || sz == 14 || sz == 18 || sz == 24);
+    });
+    reg("SetFractEnable", [](PPCToolbox& tb) {
+        tb.fractEnable_ = tb.argBool(0);
+        tb.mem_.write8(0x0BF4u, tb.fractEnable_ ? 1u : 0u);
+    });
+    reg("MeasureText", [](PPCToolbox& tb) {
+        int16_t count = tb.argI16(0);
+        uint32_t textPtr = tb.argU32(1), locsPtr = tb.argU32(2);
+        if (!locsPtr || count < 0) return;
+        const auto& st = tb.qd_.state();
+        int16_t x = 0;
+        tb.mem_.write16(locsPtr, 0u);
+        for (int16_t i = 0; i < count; ++i) {
+            uint8_t ch = textPtr ? tb.mem_.read8(textPtr + static_cast<uint32_t>(i)) : 0u;
+            x = static_cast<int16_t>(x + QuickDraw::styledCharWidth(st.txFont, ch, st.txFace));
+            tb.mem_.write16(locsPtr + static_cast<uint32_t>(i + 1) * 2u, static_cast<uint16_t>(x));
+        }
+    });
+    reg("FontMetrics", [](PPCToolbox& tb) {
+        uint32_t mPtr = tb.argU32(0);
+        if (!mPtr) return;
+        const auto& st = tb.qd_.state();
+        int16_t asc  = static_cast<int16_t>(BitmapFonts::fontAscent(st.txFont));
+        int16_t desc = static_cast<int16_t>(BitmapFonts::fontDescent(st.txFont));
+        int16_t widMax = static_cast<int16_t>(QuickDraw::styledCharWidth(st.txFont, 'W', st.txFace));
+        int16_t lead = 2;
+        if (!tb.widthTabHandle_) tb.widthTabHandle_ = tb.mem_.newHandle(256u * 4u, true);
+        if (tb.widthTabHandle_) {
+            uint32_t wp = tb.mem_.derefHandle(tb.widthTabHandle_);
+            if (wp) {
+                for (uint32_t ch = 0; ch < 256u; ++ch) {
+                    int cw = QuickDraw::styledCharWidth(st.txFont, static_cast<uint8_t>(ch), st.txFace);
+                    tb.mem_.write32(wp + ch * 4u, static_cast<uint32_t>(cw) << 16);
+                }
+            }
+        }
+        tb.mem_.write32(mPtr + 0u,  static_cast<uint32_t>(asc) << 16);
+        tb.mem_.write32(mPtr + 4u,  static_cast<uint32_t>(desc) << 16);
+        tb.mem_.write32(mPtr + 8u,  static_cast<uint32_t>(lead) << 16);
+        tb.mem_.write32(mPtr + 12u, static_cast<uint32_t>(widMax) << 16);
+        tb.mem_.write32(mPtr + 16u, tb.widthTabHandle_);
+    });
     reg("Gestalt", [](PPCToolbox& tb) {
         uint32_t sel = tb.argU32(0);
         uint32_t out = tb.argU32(1);
@@ -23949,6 +24127,941 @@ bool buildMaze3DPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
 
     if (!a.resolve()) return false;
     return packageSimplePPCApp("3D Maze Explorer (PPC)", a.code, data, imps, outDataFork, outRsrc);
+}
+
+// =============================================================================
+// Built-in PowerPC Brick Breaker Arcade (PPC)
+// 288x192 32-bit GWorld scaled 2x via CopyBits: 6 rainbow rows of beveled 3D
+// bricks (multi-hit silver + glowing gold bonus), mouse/arrow paddle, glowing
+// ball with 8-sample phosphor trail, 48-particle exploding sparks, SysBeep SFX,
+// 3 levels (Classic, Fortress, Diamond), Auto-Demo AI (A), Space Pause, R Reset.
+// =============================================================================
+bool buildBreakoutPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc) {
+    const std::vector<std::pair<const char*, uint8_t>> imps = {
+        {"InitGraf",        kPEFTVectorSymbol}, // 0
+        {"InitFonts",       kPEFTVectorSymbol}, // 1
+        {"InitWindows",     kPEFTVectorSymbol}, // 2
+        {"InitMenus",       kPEFTVectorSymbol}, // 3
+        {"TEInit",          kPEFTVectorSymbol}, // 4
+        {"NewMenu",         kPEFTVectorSymbol}, // 5
+        {"AppendMenu",      kPEFTVectorSymbol}, // 6
+        {"InsertMenu",      kPEFTVectorSymbol}, // 7
+        {"DrawMenuBar",     kPEFTVectorSymbol}, // 8
+        {"MenuSelect",      kPEFTVectorSymbol}, // 9
+        {"MenuKey",         kPEFTVectorSymbol}, // 10
+        {"HiliteMenu",      kPEFTVectorSymbol}, // 11
+        {"NewCWindow",      kPEFTVectorSymbol}, // 12
+        {"SetPort",         kPEFTVectorSymbol}, // 13
+        {"SetRect",         kPEFTVectorSymbol}, // 14
+        {"EraseRect",       kPEFTVectorSymbol}, // 15
+        {"PaintRect",       kPEFTVectorSymbol}, // 16
+        {"FrameRect",       kPEFTVectorSymbol}, // 17
+        {"MoveTo",          kPEFTVectorSymbol}, // 18
+        {"LineTo",          kPEFTVectorSymbol}, // 19
+        {"RGBForeColor",    kPEFTVectorSymbol}, // 20
+        {"TextFont",        kPEFTVectorSymbol}, // 21
+        {"TextSize",        kPEFTVectorSymbol}, // 22
+        {"DrawString",      kPEFTVectorSymbol}, // 23
+        {"WaitNextEvent",   kPEFTVectorSymbol}, // 24
+        {"BeginUpdate",     kPEFTVectorSymbol}, // 25
+        {"EndUpdate",       kPEFTVectorSymbol}, // 26
+        {"FindWindow",      kPEFTVectorSymbol}, // 27
+        {"GlobalToLocal",   kPEFTVectorSymbol}, // 28
+        {"DragWindow",      kPEFTVectorSymbol}, // 29
+        {"TrackGoAway",     kPEFTVectorSymbol}, // 30
+        {"ExitToShell",     kPEFTVectorSymbol}, // 31
+        {"NewGWorld",       kPEFTVectorSymbol}, // 32
+        {"GetGWorldPixMap", kPEFTVectorSymbol}, // 33
+        {"GetPixBaseAddr",  kPEFTVectorSymbol}, // 34
+        {"CopyBits",        kPEFTVectorSymbol}, // 35
+        {"Microseconds",    kPEFTVectorSymbol}, // 36
+        {"sprintf",         kPEFTVectorSymbol}, // 37
+        {"strlen",          kPEFTVectorSymbol}, // 38
+        {"GetMouse",        kPEFTVectorSymbol}, // 39
+        {"SysBeep",         kPEFTVectorSymbol}, // 40
+        {"qd",              kPEFDataSymbol},    // 41
+    };
+    auto impOff = [](int idx) -> int16_t { return static_cast<int16_t>(8 + idx * 4); };
+
+    constexpr int16_t kW    = 288;
+    constexpr int16_t kH    = 192;
+    constexpr int16_t kWinW = 592;
+    constexpr int16_t kWinH = 436;
+    constexpr int16_t kCanX = 8;
+    constexpr int16_t kCanY = 34;
+    constexpr int16_t kCanW = 576;
+    constexpr int16_t kCanH = 384;
+
+    constexpr int16_t kCols     = 10;
+    constexpr int16_t kRows     = 6;
+    constexpr int16_t kBrickW   = 25;
+    constexpr int16_t kBrickH   = 10;
+    constexpr int16_t kBrickGap = 2;
+    constexpr int16_t kGridX0   = 10;
+    constexpr int16_t kGridY0   = 18;
+    constexpr int16_t kPadY     = 172;
+    constexpr int16_t kPadH     = 8;
+    constexpr int16_t kPadHalfW = 22;
+    constexpr int16_t kTrailN   = 8;
+    constexpr int16_t kSparkN   = 48;
+
+    // ---- RTOC Data Layout ----
+    constexpr int16_t kBiasPos      = 176;
+    constexpr int16_t kInsnPerFrame = 184;
+    constexpr int16_t kLastMips     = 192;
+    constexpr int16_t kUs0          = 200;
+    constexpr int16_t kUs1          = 208;
+    constexpr int16_t kTmpDbl       = 216;
+    constexpr int16_t kBallX        = 224;
+    constexpr int16_t kBallY        = 232;
+    constexpr int16_t kBallVX       = 240;
+    constexpr int16_t kBallVY       = 248;
+    constexpr int16_t kPadX         = 256;
+    constexpr int16_t kZero         = 264;
+    constexpr int16_t kHalf         = 272;
+    constexpr int16_t kGravity      = 280;
+    constexpr int16_t kMinX         = 288;
+    constexpr int16_t kMaxX         = 296;
+    constexpr int16_t kMinY         = 304;
+    constexpr int16_t kPadLeft      = 312;
+    constexpr int16_t kPadRight     = 320;
+    constexpr int16_t kPadStep      = 328;
+    constexpr int16_t kMaxBallVX    = 336;
+    constexpr int16_t kPadTopF      = 344;
+    constexpr int16_t kPadBotF      = 352;
+    constexpr int16_t kPadHalfF     = 360;
+    constexpr int16_t kBotOutF      = 368;
+    constexpr int16_t kEnglish      = 376;
+    constexpr int16_t kBallSpeed    = 384;
+    constexpr int16_t kWobble       = 392;
+    constexpr int16_t kOne          = 400;
+    constexpr int16_t kSparkDrag    = 408;
+
+    constexpr int16_t kCurLv        = 416;
+    constexpr int16_t kAutoDemo     = 420;
+    constexpr int16_t kPaused       = 424;
+    constexpr int16_t kScore        = 428;
+    constexpr int16_t kLives        = 432;
+    constexpr int16_t kBricksLeft   = 436;
+    constexpr int16_t kFrameCnt     = 440;
+    constexpr int16_t kSfxCool      = 444;
+    constexpr int16_t kRngState     = 448;
+    constexpr int16_t kTrailHead    = 452;
+    constexpr int16_t kSparkHead    = 456;
+    constexpr int16_t kWinPtr       = 460;
+    constexpr int16_t kGwPtr        = 464;
+    constexpr int16_t kGwRowBytes   = 468;
+    constexpr int16_t kGwBase       = 472;
+    constexpr int16_t kOutWin       = 476;
+    constexpr int16_t kEvt          = 480; // 16B
+    constexpr int16_t kRect         = 496; // 8B
+    constexpr int16_t kSrcRect      = 504; // 8B
+    constexpr int16_t kRGB          = 512; // 6B
+    constexpr int16_t kMousePt      = 520; // 4B
+    constexpr int16_t kCStr         = 528; // 80B
+    constexpr int16_t kPStr         = 608; // 84B
+
+    constexpr int16_t kStrTitle     = 696;
+    constexpr int16_t kStrApple     = 728;
+    constexpr int16_t kStrAppleIt   = 736;
+    constexpr int16_t kStrFile      = 768;
+    constexpr int16_t kStrFileIt    = 776;
+    constexpr int16_t kStrLevel     = 792;
+    constexpr int16_t kStrLevelIt   = 800; // 56B
+    constexpr int16_t kStrPlay      = 856;
+    constexpr int16_t kStrPlayIt    = 864; // 48B
+    constexpr int16_t kStrHudFmt    = 912; // 64B
+    constexpr int16_t kBtnStr       = 976; // 6 x 12B = 72B
+    constexpr int16_t kLvNameC      = 1048; // 3 x 12B = 36B
+    constexpr int16_t kStrOnC       = 1088;
+    constexpr int16_t kStrOffC      = 1096;
+
+    constexpr int16_t kRowBodyCol   = 1104; // 6 x 4 = 24B
+    constexpr int16_t kRowHiCol     = 1128; // 6 x 4 = 24B
+    constexpr int16_t kRowShCol     = 1152; // 6 x 4 = 24B
+    constexpr int16_t kLvlMaps      = 1184; // 3 x 60 = 180B -> 1364
+    constexpr int16_t kBricks       = 1376; // 60B -> 1436
+    constexpr int16_t kTrailX       = 1440; // 8 x 4 = 32B (int32)
+    constexpr int16_t kTrailY       = 1472; // 8 x 4 = 32B (int32)
+    constexpr int16_t kTrailCol     = 1504; // 8 x 4 = 32B
+    // Sparks: 48 x 40B = 1920B: +0=x(f64), +8=y(f64), +16=vx(f64), +24=vy(f64), +32=rgb(u32), +36=life(u32)
+    constexpr int16_t kSparks       = 1536;
+    constexpr int16_t kDataSize     = 3488;
+
+    std::vector<uint8_t> data(static_cast<size_t>(kDataSize), 0u);
+    auto putBE32 = [&](int16_t off, uint32_t v) {
+        data[off]     = static_cast<uint8_t>(v >> 24);
+        data[off + 1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        data[off + 2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        data[off + 3] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto putF64 = [&](int16_t off, double d) {
+        uint64_t u = 0; std::memcpy(&u, &d, 8);
+        putBE32(off, static_cast<uint32_t>(u >> 32));
+        putBE32(static_cast<int16_t>(off + 4), static_cast<uint32_t>(u & 0xFFFFFFFFu));
+    };
+    auto putPStr = [&](int16_t off, const std::string& s) {
+        data[off] = static_cast<uint8_t>(s.size());
+        std::memcpy(data.data() + off + 1, s.data(), s.size());
+    };
+    auto putCStr = [&](int16_t off, const std::string& s) {
+        std::memcpy(data.data() + off, s.data(), s.size());
+        data[off + static_cast<int16_t>(s.size())] = 0;
+    };
+
+    putF64(kBiasPos,      4503599627370496.0);
+    putF64(kInsnPerFrame, 280000.0);
+    putF64(kLastMips,     0.0);
+    putF64(kBallX,        144.0);
+    putF64(kBallY,        132.0);
+    putF64(kBallVX,       1.35);
+    putF64(kBallVY,       -2.15);
+    putF64(kPadX,         144.0);
+    putF64(kZero,         0.0);
+    putF64(kHalf,         0.5);
+    putF64(kGravity,      0.065);
+    putF64(kMinX,         4.0);
+    putF64(kMaxX,         283.0);
+    putF64(kMinY,         4.0);
+    putF64(kPadLeft,      24.0);
+    putF64(kPadRight,     264.0);
+    putF64(kPadStep,      8.0);
+    putF64(kMaxBallVX,    2.15);
+    putF64(kPadTopF,      168.0);
+    putF64(kPadBotF,      176.0);
+    putF64(kPadHalfF,     24.0);
+    putF64(kBotOutF,      191.0);
+    putF64(kEnglish,      0.092);
+    putF64(kBallSpeed,    2.25);
+    putF64(kWobble,       0.0);
+    putF64(kOne,          1.0);
+    putF64(kSparkDrag,    0.96);
+
+    putBE32(kCurLv,     0u);
+    putBE32(kAutoDemo,  1u); // ON by default!
+    putBE32(kPaused,    0u);
+    putBE32(kScore,     0u);
+    putBE32(kLives,     3u);
+    putBE32(kRngState,  0x517CC1B7u);
+
+    putPStr(kStrTitle,   "Brick Breaker Arcade (PPC)");
+    putPStr(kStrApple,   "\x14");
+    putPStr(kStrAppleIt, "About Brick Breaker (PPC)...");
+    putPStr(kStrFile,    "File");
+    putPStr(kStrFileIt,  "Quit/Q");
+    putPStr(kStrLevel,   "Level");
+    putPStr(kStrLevelIt, "1: Classic/1;2: Fortress/2;3: Diamond/3");
+    putPStr(kStrPlay,    "Play");
+    putPStr(kStrPlayIt,  "Auto-Demo/A;Pause/ ;Reset/R");
+    putCStr(kStrHudFmt,  "Score:%u Lives:%u Lv:%s Auto:%s %.0f MIPS");
+    static const char* const kBtns[6]    = {"1:Class", "2:Fort", "3:Diam", "Auto", "Pause", "Reset"};
+    static const char* const kLvNames[3] = {"Classic", "Fortress", "Diamond"};
+    for (int i = 0; i < 6; ++i) putPStr(static_cast<int16_t>(kBtnStr + i * 12), kBtns[i]);
+    for (int i = 0; i < 3; ++i) putCStr(static_cast<int16_t>(kLvNameC + i * 12), kLvNames[i]);
+    putCStr(kStrOnC, "ON"); putCStr(kStrOffC, "OFF");
+
+    // 6 rainbow row palettes (body, specular top/left bevel, shadow bottom/right bevel)
+    static const uint32_t kBody[6] = {0x00E83848u, 0x00F87828u, 0x00F8C428u, 0x0030C868u, 0x0028A8F0u, 0x009858F0u};
+    static const uint32_t kHi[6]   = {0x00FF9AA8u, 0x00FFC080u, 0x00FFF098u, 0x0098F8B8u, 0x0098E8FFu, 0x00D8B4FFu};
+    static const uint32_t kSh[6]   = {0x00801420u, 0x008C3408u, 0x008C6008u, 0x00106030u, 0x00104C80u, 0x00441C80u};
+    for (int r = 0; r < 6; ++r) {
+        putBE32(static_cast<int16_t>(kRowBodyCol + r * 4), kBody[r]);
+        putBE32(static_cast<int16_t>(kRowHiCol   + r * 4), kHi[r]);
+        putBE32(static_cast<int16_t>(kRowShCol   + r * 4), kSh[r]);
+    }
+    static const uint32_t kTCol[kTrailN] = {
+        0x00103048u, 0x00184868u, 0x00206890u, 0x002890B8u,
+        0x0038B8E0u, 0x0060D8FFu, 0x00A0F0FFu, 0x00E0FFFFu
+    };
+    for (int i = 0; i < kTrailN; ++i) putBE32(static_cast<int16_t>(kTrailCol + i * 4), kTCol[i]);
+
+    // 3 levels (0=empty, 1=rainbow brick, 2=metallic silver 2-HP, 3=glowing gold bonus 3-HP)
+    static const uint8_t kLevels[3][6][10] = {
+        // 0: Classic
+        {{2,2,2,3,3,3,3,2,2,2},
+         {1,1,1,1,1,1,1,1,1,1},
+         {1,1,1,1,1,1,1,1,1,1},
+         {1,1,1,1,1,1,1,1,1,1},
+         {1,1,1,1,1,1,1,1,1,1},
+         {1,1,1,1,1,1,1,1,1,1}},
+        // 1: Fortress
+        {{2,2,0,2,3,3,2,0,2,2},
+         {2,1,1,2,1,1,2,1,1,2},
+         {2,1,3,1,1,1,1,3,1,2},
+         {2,1,1,1,2,2,1,1,1,2},
+         {2,2,1,1,1,1,1,1,2,2},
+         {0,2,2,1,0,0,1,2,2,0}},
+        // 2: Diamond
+        {{0,0,0,0,3,3,0,0,0,0},
+         {0,0,0,2,1,1,2,0,0,0},
+         {0,0,2,1,3,3,1,2,0,0},
+         {0,2,1,1,1,1,1,1,2,0},
+         {0,0,2,1,1,1,1,2,0,0},
+         {0,0,0,2,1,1,2,0,0,0}},
+    };
+    for (int l = 0; l < 3; ++l) {
+        std::memcpy(data.data() + kLvlMaps + l * 60, &kLevels[l][0][0], 60);
+    }
+
+    PPCAsm a;
+    auto lbzx  = [&](uint32_t d, uint32_t ra, uint32_t rb) { a.emit((31u << 26) | (d << 21) | (ra << 16) | (rb << 11) | (87u << 1)); };
+    auto stwx  = [&](uint32_t s, uint32_t ra, uint32_t rb) { a.emit((31u << 26) | (s << 21) | (ra << 16) | (rb << 11) | (151u << 1)); };
+    auto mullw = [&](uint32_t d, uint32_t ra, uint32_t rb) { a.emit((31u << 26) | (d << 21) | (ra << 16) | (rb << 11) | (235u << 1)); };
+    auto fabs_ = [&](uint32_t d, uint32_t b) { a.emit((63u << 26) | (d << 21) | (b << 11) | (264u << 1)); };
+    auto mtlr0 = [&]() { a.emit((31u << 26) | (0u << 21) | (8u << 16) | (467u << 1)); };
+    auto i2dP  = [&](uint32_t fd, uint32_t rVal, uint32_t rScr) {
+        a.lis(rScr, 0x4330); a.stw(rScr, kTmpDbl, 2);
+        a.stw(rVal, static_cast<int16_t>(kTmpDbl + 4), 2);
+        a.lfd(fd, kTmpDbl, 2); a.lfd(0, kBiasPos, 2); a.fsub(fd, fd, 0);
+    };
+    auto d2i = [&](uint32_t rDst, uint32_t fSrc) {
+        a.fctiwz(0, fSrc); a.stfd(0, kTmpDbl, 2);
+        a.lwz(rDst, static_cast<int16_t>(kTmpDbl + 4), 2);
+    };
+    auto setRGB = [&](uint16_t r, uint16_t g, uint16_t b) {
+        a.li(0, static_cast<int16_t>(r)); a.sth(0, kRGB, 2);
+        a.li(0, static_cast<int16_t>(g)); a.sth(0, static_cast<int16_t>(kRGB + 2), 2);
+        a.li(0, static_cast<int16_t>(b)); a.sth(0, static_cast<int16_t>(kRGB + 4), 2);
+        a.addi(3, 2, kRGB); a.callTVector(impOff(20));
+    };
+    auto setRect = [&](int16_t l, int16_t t, int16_t r, int16_t b) {
+        a.addi(3, 2, kRect); a.li(4, l); a.li(5, t); a.li(6, r); a.li(7, b);
+        a.callTVector(impOff(14));
+    };
+    auto paintRect = [&](int16_t l, int16_t t, int16_t r, int16_t b) {
+        setRect(l, t, r, b); a.addi(3, 2, kRect); a.callTVector(impOff(16));
+    };
+    auto frameRect = [&](int16_t l, int16_t t, int16_t r, int16_t b) {
+        setRect(l, t, r, b); a.addi(3, 2, kRect); a.callTVector(impOff(17));
+    };
+
+    // =========================================================================
+    // main()
+    // =========================================================================
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -128, 1);
+    a.lwz(3, impOff(41), 2); a.addi(3, 3, 202);
+    a.callTVector(impOff(0)); a.callTVector(impOff(1)); a.callTVector(impOff(2));
+    a.callTVector(impOff(3)); a.callTVector(impOff(4));
+
+    auto addMenu = [&](int16_t id, int16_t titleOff, int16_t itemsOff) {
+        a.li(3, id); a.addi(4, 2, titleOff); a.callTVector(impOff(5));
+        a.mr(14, 3);
+        a.mr(3, 14); a.addi(4, 2, itemsOff); a.callTVector(impOff(6));
+        a.mr(3, 14); a.li(4, 0); a.callTVector(impOff(7));
+    };
+    addMenu(1, kStrApple, kStrAppleIt);
+    addMenu(2, kStrFile,  kStrFileIt);
+    addMenu(3, kStrLevel, kStrLevelIt);
+    addMenu(4, kStrPlay,  kStrPlayIt);
+    a.callTVector(impOff(8));
+
+    a.addi(3, 2, kSrcRect); a.li(4, 0); a.li(5, 0); a.li(6, kW); a.li(7, kH);
+    a.callTVector(impOff(14));
+    a.addi(3, 2, kGwPtr); a.li(4, 32); a.addi(5, 2, kSrcRect); a.li(6, 0); a.li(7, 0); a.li(8, 0);
+    a.callTVector(impOff(32));
+    a.lwz(3, kGwPtr, 2); a.callTVector(impOff(33)); a.mr(14, 3);
+    a.lwz(4, 0, 14); a.lhz(4, 4, 4); a.andi_(4, 4, 0x3FFF); a.stw(4, kGwRowBytes, 2);
+    a.mr(3, 14); a.callTVector(impOff(34)); a.stw(3, kGwBase, 2);
+
+    setRect(24, 34, static_cast<int16_t>(24 + kWinW), static_cast<int16_t>(34 + kWinH));
+    a.li(3, 0); a.addi(4, 2, kRect); a.addi(5, 2, kStrTitle);
+    a.li(6, 1); a.li(7, 0); a.li(8, -1); a.li(9, 1); a.li(10, 0);
+    a.callTVector(impOff(12));
+    a.stw(3, kWinPtr, 2); a.callTVector(impOff(13));
+    a.bl("load_level");
+    a.bl("draw_ui");
+
+    a.label("ev_loop");
+    a.li(3, -1); a.addi(4, 2, kEvt); a.li(5, 1); a.li(6, 0);
+    a.callTVector(impOff(24));
+    a.cmpwi(3, 0); a.beq("ev_idle");
+    a.lhz(3, kEvt, 2);
+    a.cmpwi(3, 1); a.beq("ev_mousedown");
+    a.cmpwi(3, 3); a.beq("ev_keydown");
+    a.cmpwi(3, 5); a.beq("ev_keydown");
+    a.cmpwi(3, 6); a.beq("ev_update");
+    a.b("ev_loop");
+
+    a.label("ev_idle");
+    a.lwz(3, kPaused, 2); a.cmpwi(3, 0); a.bne("ev_loop");
+    a.bl("step_game");
+    a.bl("render_and_hud");
+    a.b("ev_loop");
+
+    a.label("ev_update");
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(13));
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(25));
+    a.bl("draw_ui");
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(26));
+    a.b("ev_loop");
+
+    a.label("ev_mousedown");
+    a.lwz(3, static_cast<int16_t>(kEvt + 10), 2);
+    a.addi(4, 2, kOutWin); a.callTVector(impOff(27));
+    a.cmpwi(3, 1); a.beq("md_menu");
+    a.cmpwi(3, 3); a.beq("md_content");
+    a.cmpwi(3, 4); a.beq("md_drag");
+    a.cmpwi(3, 6); a.beq("md_goaway");
+    a.b("ev_loop");
+
+    a.label("md_drag");
+    a.lwz(3, kOutWin, 2); a.lwz(4, static_cast<int16_t>(kEvt + 10), 2);
+    a.addi(5, 2, kRect); a.li(6, 0); a.stw(6, kRect, 2);
+    a.li(6, 1024); a.sth(6, static_cast<int16_t>(kRect + 4), 2); a.sth(6, static_cast<int16_t>(kRect + 6), 2);
+    a.callTVector(impOff(29));
+    a.b("ev_loop");
+
+    a.label("md_goaway");
+    a.lwz(3, kOutWin, 2); a.lwz(4, static_cast<int16_t>(kEvt + 10), 2);
+    a.callTVector(impOff(30)); a.cmpwi(3, 0); a.beq("ev_loop");
+    a.b("do_quit");
+
+    a.label("md_menu");
+    a.lwz(3, static_cast<int16_t>(kEvt + 10), 2); a.callTVector(impOff(9));
+    a.bl("handle_menu");
+    a.b("ev_loop");
+
+    a.label("handle_menu");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.mr(14, 3); a.srwi(15, 14, 16); a.andi_(16, 14, 0xFFFF);
+    a.li(3, 0); a.callTVector(impOff(11));
+    a.cmpwi(15, 2); a.bne("hm_notf");
+    a.cmpwi(16, 1); a.beq("do_quit");
+    a.label("hm_notf");
+    a.cmpwi(15, 3); a.bne("hm_notl");
+    a.addi(16, 16, -1); a.cmpwi(16, 0); a.blt("hm_done"); a.cmpwi(16, 2); a.bgt("hm_done");
+    a.stw(16, kCurLv, 2); a.bl("load_level"); a.bl("draw_ui"); a.b("hm_done");
+    a.label("hm_notl");
+    a.cmpwi(15, 4); a.bne("hm_done");
+    a.cmpwi(16, 1); a.beq("hm_auto");
+    a.cmpwi(16, 2); a.beq("hm_pause");
+    a.cmpwi(16, 3); a.beq("hm_reset");
+    a.b("hm_done");
+    a.label("hm_auto");  a.bl("toggle_auto");  a.b("hm_done");
+    a.label("hm_pause"); a.bl("toggle_pause"); a.b("hm_done");
+    a.label("hm_reset"); a.bl("reset_game");   a.b("hm_done");
+    a.label("hm_done");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("do_quit");
+    a.callTVector(impOff(31));
+    a.b("do_quit");
+
+    // Button bar hits
+    static const int16_t kBL[6] = {8, 72, 136, 200, 260, 320};
+    static const int16_t kBR[6] = {68, 132, 196, 256, 316, 376};
+    a.label("md_content");
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(13));
+    a.lwz(3, static_cast<int16_t>(kEvt + 10), 2); a.stw(3, kMousePt, 2);
+    a.addi(3, 2, kMousePt); a.callTVector(impOff(28));
+    a.lhz(14, static_cast<int16_t>(kMousePt + 2), 2);
+    a.lhz(15, kMousePt, 2);
+    a.cmpwi(15, 4); a.blt("ev_loop"); a.cmpwi(15, 28); a.bgt("md_canvas");
+    for (int i = 0; i < 6; ++i) {
+        std::string nxt = "mbn" + std::to_string(i);
+        a.cmpwi(14, kBL[i]); a.blt(nxt); a.cmpwi(14, kBR[i]); a.bgt(nxt);
+        if (i < 3) {
+            a.li(3, static_cast<int16_t>(i)); a.stw(3, kCurLv, 2);
+            a.bl("load_level"); a.bl("draw_ui");
+        } else if (i == 3) {
+            a.bl("toggle_auto");
+        } else if (i == 4) {
+            a.bl("toggle_pause");
+        } else {
+            a.bl("reset_game");
+        }
+        a.b("ev_loop");
+        a.label(nxt);
+    }
+    a.b("ev_loop");
+
+    // Clicking canvas moves paddle to click X & disables auto-demo
+    a.label("md_canvas");
+    a.li(3, 0); a.stw(3, kAutoDemo, 2);
+    a.addi(14, 14, static_cast<int16_t>(-kCanX)); a.srwi(14, 14, 1);
+    i2dP(1, 14, 5);
+    a.lfd(0, kPadLeft, 2); a.fcmpu(0, 1, 0); a.bge("mc_lo"); a.fmr(1, 0); a.label("mc_lo");
+    a.lfd(0, kPadRight, 2); a.fcmpu(0, 1, 0); a.ble("mc_hi"); a.fmr(1, 0); a.label("mc_hi");
+    a.stfd(1, kPadX, 2);
+    a.bl("draw_ui");
+    a.b("ev_loop");
+
+    a.label("ev_keydown");
+    a.lwz(14, static_cast<int16_t>(kEvt + 2), 2); a.andi_(14, 14, 0xFF);
+    a.lhz(15, static_cast<int16_t>(kEvt + 14), 2); a.andi_(15, 15, 0x0100);
+    a.cmpwi(15, 0); a.beq("kd_plain");
+    a.mr(3, 14); a.callTVector(impOff(10)); a.bl("handle_menu"); a.b("ev_loop");
+
+    a.label("kd_plain");
+    a.cmpwi(14, 'q'); a.beq("do_quit"); a.cmpwi(14, 'Q'); a.beq("do_quit"); a.cmpwi(14, 27); a.beq("do_quit");
+    a.cmpwi(14, 'a'); a.beq("kd_auto"); a.cmpwi(14, 'A'); a.beq("kd_auto");
+    a.cmpwi(14, ' '); a.beq("kd_pause");
+    a.cmpwi(14, 'r'); a.beq("kd_reset"); a.cmpwi(14, 'R'); a.beq("kd_reset");
+    a.cmpwi(14, 'j'); a.beq("kd_left"); a.cmpwi(14, 'J'); a.beq("kd_left"); a.cmpwi(14, 0x1C); a.beq("kd_left");
+    a.cmpwi(14, 'l'); a.beq("kd_right"); a.cmpwi(14, 'L'); a.beq("kd_right"); a.cmpwi(14, 0x1D); a.beq("kd_right");
+    for (int i = 0; i < 3; ++i) { a.cmpwi(14, static_cast<int16_t>('1' + i)); a.beq("kd_lv" + std::to_string(i)); }
+    a.b("ev_loop");
+
+    a.label("kd_auto");  a.bl("toggle_auto");  a.b("ev_loop");
+    a.label("kd_pause"); a.bl("toggle_pause"); a.b("ev_loop");
+    a.label("kd_reset"); a.bl("reset_game");   a.b("ev_loop");
+    a.label("kd_left");
+    a.lfd(1, kPadX, 2); a.lfd(0, kPadStep, 2); a.fsub(1, 1, 0);
+    a.lfd(0, kPadLeft, 2); a.fcmpu(0, 1, 0); a.bge("kl_ok"); a.fmr(1, 0); a.label("kl_ok");
+    a.stfd(1, kPadX, 2); a.bl("render_and_hud"); a.b("ev_loop");
+    a.label("kd_right");
+    a.lfd(1, kPadX, 2); a.lfd(0, kPadStep, 2); a.fadd(1, 1, 0);
+    a.lfd(0, kPadRight, 2); a.fcmpu(0, 1, 0); a.ble("kr_ok"); a.fmr(1, 0); a.label("kr_ok");
+    a.stfd(1, kPadX, 2); a.bl("render_and_hud"); a.b("ev_loop");
+    for (int i = 0; i < 3; ++i) {
+        a.label("kd_lv" + std::to_string(i));
+        a.li(3, static_cast<int16_t>(i)); a.stw(3, kCurLv, 2);
+        a.bl("load_level"); a.bl("draw_ui"); a.b("ev_loop");
+    }
+
+    a.label("toggle_auto");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lwz(3, kAutoDemo, 2); a.cmpwi(3, 0); a.bne("ta0"); a.li(3, 1); a.b("tas"); a.label("ta0"); a.li(3, 0);
+    a.label("tas"); a.stw(3, kAutoDemo, 2); a.bl("draw_ui");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("toggle_pause");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lwz(3, kPaused, 2); a.cmpwi(3, 0); a.bne("tp0"); a.li(3, 1); a.b("tps"); a.label("tp0"); a.li(3, 0);
+    a.label("tps"); a.stw(3, kPaused, 2); a.bl("draw_ui");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("reset_game");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.li(3, 0); a.stw(3, kScore, 2); a.stw(3, kPaused, 2);
+    a.li(3, 3); a.stw(3, kLives, 2);
+    a.bl("load_level"); a.bl("draw_ui");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // load_level(): copy 60 bytes from kLvlMaps + curLv*60 into kBricks, count non-zero, reset ball/sparks/trail
+    a.label("load_level");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lwz(3, kCurLv, 2); a.mulli(3, 3, 60);
+    a.addi(4, 2, kLvlMaps); a.add(4, 4, 3);
+    a.addi(5, 2, kBricks);
+    a.li(6, 0); a.li(7, 0);
+    a.label("ll_cp");
+    lbzx(8, 4, 6); a.stbx(8, 5, 6);
+    a.cmpwi(8, 0); a.beq("ll_z"); a.addi(7, 7, 1); a.label("ll_z");
+    a.addi(6, 6, 1); a.cmpwi(6, 60); a.blt("ll_cp");
+    a.stw(7, kBricksLeft, 2);
+    a.bl("reset_ball");
+    // clear sparks
+    a.addi(4, 2, kSparks); a.li(5, 0); a.li(6, 0);
+    a.label("ll_sc"); a.stw(6, 36, 4); a.addi(4, 4, 40); a.addi(5, 5, 1); a.cmpwi(5, kSparkN); a.blt("ll_sc");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // reset_ball(): place ball at (144, 132) aimed up-right into rainbow wall, clear trail
+    a.label("reset_ball");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.li(3, 144); i2dP(1, 3, 5); a.stfd(1, kBallX, 2); a.stfd(1, kPadX, 2);
+    a.li(3, 132); i2dP(1, 3, 5); a.stfd(1, kBallY, 2);
+    a.li(3, 135); i2dP(1, 3, 5); a.li(4, 100); i2dP(2, 4, 5); a.fdiv(1, 1, 2); a.stfd(1, kBallVX, 2);
+    a.li(3, 215); i2dP(1, 3, 5); a.fneg(1, 1); a.fdiv(1, 1, 2); a.stfd(1, kBallVY, 2);
+    a.li(3, 144); a.li(4, 132); a.li(5, 0);
+    a.label("rb_tr");
+    a.slwi(6, 5, 2); a.addi(7, 2, kTrailX); stwx(3, 7, 6);
+    a.addi(7, 2, kTrailY); stwx(4, 7, 6);
+    a.addi(5, 5, 1); a.cmpwi(5, kTrailN); a.blt("rb_tr");
+    a.li(3, 0); a.stw(3, kTrailHead, 2);
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // spawn_sparks(r3=px, r4=py, r5=rgb)
+    a.label("spawn_sparks");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.mr(20, 3); a.mr(21, 4); a.mr(22, 5);
+    a.li(23, 0);
+    a.label("ss_loop");
+    a.lwz(6, kSparkHead, 2); a.mulli(7, 6, 40); a.addi(8, 2, kSparks); a.add(8, 8, 7);
+    a.addi(6, 6, 1); a.cmpwi(6, kSparkN); a.blt("ss_w"); a.li(6, 0); a.label("ss_w"); a.stw(6, kSparkHead, 2);
+    i2dP(1, 20, 9); a.stfd(1, 0, 8);
+    i2dP(1, 21, 9); a.stfd(1, 8, 8);
+    // Simple LCG RNG for radial spark velocities (keep i2dP inputs non-negative!)
+    a.lwz(9, kRngState, 2); a.mulli(9, 9, 16645); a.addi(9, 9, 10139); a.stw(9, kRngState, 2);
+    a.srwi(10, 9, 16); a.andi_(10, 10, 0xFF);
+    i2dP(1, 10, 11); a.li(11, 128); i2dP(2, 11, 12); a.fsub(1, 1, 2);
+    a.li(11, 52); i2dP(3, 11, 12); a.fdiv(1, 1, 3); a.stfd(1, 16, 8);
+    a.lwz(9, kRngState, 2); a.mulli(9, 9, 16645); a.addi(9, 9, 10139); a.stw(9, kRngState, 2);
+    a.srwi(10, 9, 16); a.andi_(10, 10, 0xFF);
+    i2dP(1, 10, 11); a.li(11, 175); i2dP(2, 11, 12); a.fsub(1, 1, 2);
+    a.fdiv(1, 1, 3); a.stfd(1, 24, 8);
+    a.stw(22, 32, 8);
+    a.li(9, 26); a.stw(9, 36, 8);
+    a.addi(23, 23, 1); a.cmpwi(23, 8); a.blt("ss_loop");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // step_game()
+    a.label("step_game");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lwz(3, kFrameCnt, 2); a.addi(3, 3, 1); a.stw(3, kFrameCnt, 2);
+    a.lwz(3, kSfxCool, 2); a.cmpwi(3, 0); a.ble("sg_nc"); a.addi(3, 3, -1); a.stw(3, kSfxCool, 2); a.label("sg_nc");
+
+    // Paddle input: Auto-Demo AI OR mouse X when outside demo
+    a.lwz(3, kAutoDemo, 2); a.cmpwi(3, 0); a.beq("sg_mouse");
+    // AI tracks ballX with gentle wobble so shots sweep across bricks (keep i2dP input >= 0!)
+    a.lfd(1, kBallX, 2);
+    a.lwz(4, kFrameCnt, 2); a.andi_(4, 4, 31);
+    i2dP(2, 4, 5); a.li(4, 16); i2dP(3, 4, 5); a.fsub(2, 2, 3);
+    a.lfd(0, kHalf, 2); a.fmadd(1, 2, 0, 1);
+    a.lfd(0, kPadLeft, 2); a.fcmpu(0, 1, 0); a.bge("ai_lo"); a.fmr(1, 0); a.label("ai_lo");
+    a.lfd(0, kPadRight, 2); a.fcmpu(0, 1, 0); a.ble("ai_hi"); a.fmr(1, 0); a.label("ai_hi");
+    a.stfd(1, kPadX, 2);
+    a.b("sg_sub");
+
+    a.label("sg_mouse");
+    a.addi(3, 2, kMousePt); a.callTVector(impOff(39));
+    a.lhz(4, static_cast<int16_t>(kMousePt + 2), 2);
+    a.lhz(5, kMousePt, 2);
+    a.cmpwi(5, kCanY); a.blt("sg_sub"); a.cmpwi(5, static_cast<int16_t>(kCanY + kCanH)); a.bgt("sg_sub");
+    a.cmpwi(4, kCanX); a.blt("sg_sub"); a.cmpwi(4, static_cast<int16_t>(kCanX + kCanW)); a.bgt("sg_sub");
+    a.addi(4, 4, static_cast<int16_t>(-kCanX)); a.srwi(4, 4, 1);
+    i2dP(1, 4, 6);
+    a.lfd(0, kPadLeft, 2); a.fcmpu(0, 1, 0); a.bge("ms_lo"); a.fmr(1, 0); a.label("ms_lo");
+    a.lfd(0, kPadRight, 2); a.fcmpu(0, 1, 0); a.ble("ms_hi"); a.fmr(1, 0); a.label("ms_hi");
+    a.stfd(1, kPadX, 2);
+
+    // 2 physics substeps per frame for rock-solid collision
+    a.label("sg_sub");
+    a.li(25, 0);
+    a.label("sub_loop");
+    a.lfd(1, kBallX, 2); a.lfd(2, kBallVX, 2); a.fadd(1, 1, 2);
+    a.lfd(3, kBallY, 2); a.lfd(4, kBallVY, 2); a.fadd(3, 3, 4);
+    // Wall bounces
+    a.lfd(0, kMinX, 2); a.fcmpu(0, 1, 0); a.bge("wb_l"); a.fmr(1, 0); a.fneg(2, 2); a.label("wb_l");
+    a.lfd(0, kMaxX, 2); a.fcmpu(0, 1, 0); a.ble("wb_r"); a.fmr(1, 0); a.fneg(2, 2); a.label("wb_r");
+    a.lfd(0, kMinY, 2); a.fcmpu(0, 3, 0); a.bge("wb_t"); a.fmr(3, 0); a.fneg(4, 4); a.label("wb_t");
+    // Paddle bounce
+    a.lfd(0, kZero, 2); a.fcmpu(0, 4, 0); a.ble("pb_skip");
+    a.lfd(0, kPadTopF, 2); a.fcmpu(0, 3, 0); a.blt("pb_skip");
+    a.lfd(0, kPadBotF, 2); a.fcmpu(0, 3, 0); a.bgt("pb_skip");
+    a.lfd(5, kPadX, 2); a.fsub(6, 1, 5); fabs_(7, 6);
+    a.lfd(0, kPadHalfF, 2); a.fcmpu(0, 7, 0); a.bgt("pb_skip");
+    a.lfd(3, kPadTopF, 2);
+    fabs_(4, 4); a.fneg(4, 4);
+    a.lfd(0, kEnglish, 2); a.fmul(2, 6, 0);
+    a.lfd(0, kMaxBallVX, 2); a.fcmpu(0, 2, 0); a.ble("pb_vp"); a.fmr(2, 0); a.label("pb_vp");
+    a.fneg(0, 0); a.fcmpu(0, 2, 0); a.bge("pb_vn"); a.fmr(2, 0); a.label("pb_vn");
+    a.label("pb_skip");
+    a.stfd(1, kBallX, 2); a.stfd(2, kBallVX, 2);
+    a.stfd(3, kBallY, 2); a.stfd(4, kBallVY, 2);
+
+    // Brick collision check (convert ballX, ballY to col/row)
+    d2i(14, 1); d2i(15, 3);
+    a.addi(16, 14, static_cast<int16_t>(-kGridX0));
+    a.addi(17, 15, static_cast<int16_t>(-kGridY0));
+    a.cmpwi(16, 0); a.blt("bc_done"); a.cmpwi(17, 0); a.blt("bc_done");
+    a.li(18, static_cast<int16_t>(kBrickW + kBrickGap)); a.divw(19, 16, 18); // col
+    a.li(18, static_cast<int16_t>(kBrickH + kBrickGap)); a.divw(20, 17, 18); // row
+    a.cmpwi(19, kCols); a.bge("bc_done"); a.cmpwi(20, kRows); a.bge("bc_done");
+    a.mulli(21, 20, kCols); a.add(21, 21, 19);
+    a.addi(22, 2, kBricks); lbzx(23, 22, 21);
+    a.cmpwi(23, 0); a.beq("bc_done");
+    // Hit brick! Reflect VY, decrement HP, award score, spawn sparks!
+    a.lfd(4, kBallVY, 2); a.fneg(4, 4); a.stfd(4, kBallVY, 2);
+    a.addi(23, 23, -1); a.stbx(23, 22, 21);
+    // Score: +10 normal, +25 silver/bonus hit, +50 bonus break
+    a.lwz(24, kScore, 2);
+    a.cmpwi(23, 0); a.bne("bc_dmg");
+    a.addi(24, 24, 20);
+    a.lwz(26, kBricksLeft, 2); a.addi(26, 26, -1); a.stw(26, kBricksLeft, 2);
+    a.b("bc_sc");
+    a.label("bc_dmg");
+    a.addi(24, 24, 15);
+    a.label("bc_sc");
+    a.stw(24, kScore, 2);
+    // Spark color from row palette (or gold/silver)
+    a.cmpwi(23, 2); a.bne("bc_cs"); a.lis(5, 0x00FF); a.ori(5, 5, 0xD840); a.b("bc_sp");
+    a.label("bc_cs");
+    a.cmpwi(23, 1); a.bne("bc_cr"); a.lis(5, 0x00E0); a.ori(5, 5, 0xECFF); a.b("bc_sp");
+    a.label("bc_cr");
+    a.slwi(27, 20, 2); a.addi(28, 2, kRowHiCol); a.lwzx(5, 28, 27);
+    a.label("bc_sp");
+    a.mr(3, 14); a.mr(4, 15); a.bl("spawn_sparks");
+    // Throttled retro SysBeep SFX
+    a.lwz(27, kSfxCool, 2); a.cmpwi(27, 0); a.bgt("bc_nosfx");
+    a.li(3, 1); a.callTVector(impOff(40));
+    a.li(27, 16); a.stw(27, kSfxCool, 2);
+    a.label("bc_nosfx");
+    // Level cleared?
+    a.lwz(26, kBricksLeft, 2); a.cmpwi(26, 0); a.bgt("bc_done");
+    a.lwz(27, kCurLv, 2); a.addi(27, 27, 1); a.cmpwi(27, 3); a.blt("bc_nlv"); a.li(27, 0); a.label("bc_nlv");
+    a.stw(27, kCurLv, 2); a.bl("load_level"); a.bl("draw_ui"); a.b("sg_sparks");
+    a.label("bc_done");
+
+    // Bottom out check
+    a.lfd(3, kBallY, 2); a.lfd(0, kBotOutF, 2); a.fcmpu(0, 3, 0); a.blt("sub_next");
+    a.lwz(27, kLives, 2); a.addi(27, 27, -1);
+    a.cmpwi(27, 0); a.bgt("bo_ok");
+    a.li(27, 3); a.stw(27, kLives, 2); a.li(28, 0); a.stw(28, kScore, 2);
+    a.bl("load_level"); a.b("sg_sparks");
+    a.label("bo_ok");
+    a.stw(27, kLives, 2); a.bl("reset_ball"); a.b("sg_sparks");
+
+    a.label("sub_next");
+    a.addi(25, 25, 1); a.cmpwi(25, 2); a.blt("sub_loop");
+
+    // Push ball into phosphor trail ring buffer
+    a.lfd(1, kBallX, 2); d2i(3, 1);
+    a.lfd(1, kBallY, 2); d2i(4, 1);
+    a.lwz(5, kTrailHead, 2); a.slwi(6, 5, 2);
+    a.addi(7, 2, kTrailX); stwx(3, 7, 6);
+    a.addi(7, 2, kTrailY); stwx(4, 7, 6);
+    a.addi(5, 5, 1); a.cmpwi(5, kTrailN); a.blt("tr_ok"); a.li(5, 0); a.label("tr_ok");
+    a.stw(5, kTrailHead, 2);
+
+    // Update 48 sparks (gravity + drag + life decay)
+    a.label("sg_sparks");
+    a.addi(8, 2, kSparks); a.li(9, 0);
+    a.label("sp_loop");
+    a.lwz(10, 36, 8); a.cmpwi(10, 0); a.ble("sp_nxt");
+    a.addi(10, 10, -1); a.stw(10, 36, 8);
+    a.lfd(1, 0, 8); a.lfd(2, 16, 8); a.lfd(0, kSparkDrag, 2); a.fmul(2, 2, 0); a.fadd(1, 1, 2);
+    a.stfd(1, 0, 8); a.stfd(2, 16, 8);
+    a.lfd(3, 8, 8); a.lfd(4, 24, 8); a.lfd(0, kGravity, 2); a.fadd(4, 4, 0); a.fadd(3, 3, 4);
+    a.stfd(3, 8, 8); a.stfd(4, 24, 8);
+    a.label("sp_nxt");
+    a.addi(8, 8, 40); a.addi(9, 9, 1); a.cmpwi(9, kSparkN); a.blt("sp_loop");
+
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // render_and_hud()
+    a.label("render_and_hud");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.addi(3, 2, kUs0); a.callTVector(impOff(36));
+
+    a.lwz(14, kGwBase, 2); a.lwz(15, kGwRowBytes, 2);
+
+    // 1. Deep arcade gradient backdrop + subtle horizontal scan grid lines
+    a.li(16, 0);
+    a.label("bg_y");
+    mullw(17, 16, 15); a.add(17, 14, 17);
+    a.srwi(18, 16, 4); // subtle blue gradient 0..11
+    a.lis(19, 0x000A); a.ori(19, 19, 0x1028);
+    a.add(19, 19, 18); a.slwi(20, 18, 8); a.add(19, 19, 20);
+    a.andi_(21, 16, 15); a.cmpwi(21, 0); a.bne("bg_nl");
+    a.lis(19, 0x0014); a.ori(19, 19, 0x244Cu);
+    a.label("bg_nl");
+    a.li(22, 0);
+    a.label("bg_x");
+    a.slwi(23, 22, 2); stwx(19, 17, 23);
+    a.addi(22, 22, 1); a.cmpwi(22, kW); a.blt("bg_x");
+    a.addi(16, 16, 1); a.cmpwi(16, kH); a.blt("bg_y");
+
+    // 2. Crisp arena border (top/left/right glowing cyan neon rail)
+    a.lis(19, 0x0030); a.ori(19, 19, 0xB8F0);
+    a.li(22, 0);
+    a.label("br_t"); a.slwi(23, 22, 2); stwx(19, 14, 23); a.addi(22, 22, 1); a.cmpwi(22, kW); a.blt("br_t");
+    a.li(16, 0);
+    a.label("br_s");
+    mullw(17, 16, 15); a.add(17, 14, 17);
+    a.stw(19, 0, 17); a.stw(19, static_cast<int16_t>((kW - 1) * 4), 17);
+    a.addi(16, 16, 1); a.cmpwi(16, kH); a.blt("br_s");
+
+    // 3. Draw 6x10 beveled 3D bricks (1=rainbow, 2=metallic silver, 3=glowing gold bonus)
+    a.li(20, 0); // row
+    a.label("dr_r");
+    a.li(19, 0); // col
+    a.label("dr_c");
+    a.mulli(21, 20, kCols); a.add(21, 21, 19);
+    a.addi(22, 2, kBricks); lbzx(23, 22, 21);
+    a.cmpwi(23, 0); a.beq("dr_next");
+    // Colors in r26=body, r27=hi, r28=sh
+    a.cmpwi(23, 1); a.bne("dr_m2");
+    a.slwi(24, 20, 2);
+    a.addi(25, 2, kRowBodyCol); a.lwzx(26, 25, 24);
+    a.addi(25, 2, kRowHiCol);   a.lwzx(27, 25, 24);
+    a.addi(25, 2, kRowShCol);   a.lwzx(28, 25, 24);
+    a.b("dr_fill");
+    a.label("dr_m2");
+    a.cmpwi(23, 2); a.bne("dr_m3");
+    a.lis(26, 0x00B4); a.ori(26, 26, 0xC2D4);
+    a.lis(27, 0x00F4); a.ori(27, 27, 0xFAFF);
+    a.lis(28, 0x004C); a.ori(28, 28, 0x586C);
+    a.b("dr_fill");
+    a.label("dr_m3");
+    a.lis(26, 0x00F8); a.ori(26, 26, 0xB818);
+    a.lis(27, 0x00FF); a.ori(27, 27, 0xF498);
+    a.lis(28, 0x0088); a.ori(28, 28, 0x5000);
+    a.label("dr_fill");
+    a.mulli(24, 19, static_cast<int16_t>(kBrickW + kBrickGap)); a.addi(24, 24, kGridX0); // bx0
+    a.mulli(25, 20, static_cast<int16_t>(kBrickH + kBrickGap)); a.addi(25, 25, kGridY0); // by0
+    a.li(29, 0);
+    a.label("dr_py");
+    a.add(30, 25, 29); mullw(30, 30, 15); a.add(30, 14, 30);
+    a.li(31, 0);
+    a.label("dr_px");
+    a.mr(3, 26); // body
+    a.cmpwi(29, 0); a.beq("bp_hi"); a.cmpwi(31, 0); a.beq("bp_hi");
+    a.cmpwi(29, static_cast<int16_t>(kBrickH - 1)); a.beq("bp_sh");
+    a.cmpwi(31, static_cast<int16_t>(kBrickW - 1)); a.beq("bp_sh");
+    a.cmpwi(29, 2); a.bne("bp_go"); a.mr(3, 27); a.b("bp_go"); // inner glossy stripe
+    a.label("bp_hi"); a.mr(3, 27); a.b("bp_go");
+    a.label("bp_sh"); a.mr(3, 28);
+    a.label("bp_go");
+    a.add(4, 24, 31); a.slwi(4, 4, 2); stwx(3, 30, 4);
+    a.addi(31, 31, 1); a.cmpwi(31, kBrickW); a.blt("dr_px");
+    a.addi(29, 29, 1); a.cmpwi(29, kBrickH); a.blt("dr_py");
+    a.label("dr_next");
+    a.addi(19, 19, 1); a.cmpwi(19, kCols); a.blt("dr_c");
+    a.addi(20, 20, 1); a.cmpwi(20, kRows); a.blt("dr_r");
+
+    // 4. Metallic cyan-to-white beveled paddle
+    a.lfd(1, kPadX, 2); d2i(24, 1); a.addi(24, 24, static_cast<int16_t>(-kPadHalfW));
+    a.li(29, 0);
+    a.label("pd_y");
+    a.addi(30, 29, kPadY); mullw(30, 30, 15); a.add(30, 14, 30);
+    a.li(31, 0);
+    a.label("pd_x");
+    a.add(4, 24, 31);
+    a.cmpwi(4, 1); a.blt("pd_sk"); a.cmpwi(4, static_cast<int16_t>(kW - 2)); a.bgt("pd_sk");
+    a.lis(3, 0x0040); a.ori(3, 3, 0xC8F8);
+    a.cmpwi(29, 1); a.bgt("pd_c1"); a.lis(3, 0x00F0); a.ori(3, 3, 0xFCFF); a.b("pd_pt");
+    a.label("pd_c1");
+    a.cmpwi(29, 6); a.blt("pd_c2"); a.lis(3, 0x0018); a.ori(3, 3, 0x5888); a.b("pd_pt");
+    a.label("pd_c2");
+    a.cmpwi(31, 4); a.blt("pd_cap"); a.cmpwi(31, static_cast<int16_t>(kPadHalfW * 2 - 4)); a.blt("pd_pt");
+    a.label("pd_cap"); a.lis(3, 0x00FF); a.ori(3, 3, 0x8830);
+    a.label("pd_pt"); a.slwi(4, 4, 2); stwx(3, 30, 4);
+    a.label("pd_sk");
+    a.addi(31, 31, 1); a.cmpwi(31, static_cast<int16_t>(kPadHalfW * 2)); a.blt("pd_x");
+    a.addi(29, 29, 1); a.cmpwi(29, kPadH); a.blt("pd_y");
+
+    // 5. Glowing 8-sample phosphor ball trail
+    a.lwz(19, kTrailHead, 2);
+    a.li(20, 0);
+    a.label("tr_loop");
+    a.add(21, 19, 20); a.cmpwi(21, kTrailN); a.blt("tr_w"); a.addi(21, 21, -kTrailN); a.label("tr_w");
+    a.slwi(22, 21, 2);
+    a.addi(23, 2, kTrailX); a.lwzx(24, 23, 22);
+    a.addi(23, 2, kTrailY); a.lwzx(25, 23, 22);
+    a.slwi(26, 20, 2); a.addi(23, 2, kTrailCol); a.lwzx(27, 23, 26);
+    a.li(29, -2);
+    a.label("tr_py");
+    a.add(30, 25, 29); a.cmpwi(30, 1); a.blt("tr_ny"); a.cmpwi(30, static_cast<int16_t>(kH - 2)); a.bgt("tr_ny");
+    mullw(30, 30, 15); a.add(30, 14, 30);
+    a.li(31, -2);
+    a.label("tr_px");
+    a.add(4, 24, 31); a.cmpwi(4, 1); a.blt("tr_nx"); a.cmpwi(4, static_cast<int16_t>(kW - 2)); a.bgt("tr_nx");
+    a.slwi(4, 4, 2); stwx(27, 30, 4);
+    a.label("tr_nx"); a.addi(31, 31, 1); a.cmpwi(31, 2); a.ble("tr_px");
+    a.label("tr_ny"); a.addi(29, 29, 1); a.cmpwi(29, 2); a.ble("tr_py");
+    a.addi(20, 20, 1); a.cmpwi(20, kTrailN); a.blt("tr_loop");
+
+    // 6. Crisp glowing ball core on top (cyan halo + white center)
+    a.lfd(1, kBallX, 2); d2i(24, 1);
+    a.lfd(1, kBallY, 2); d2i(25, 1);
+    a.li(29, -3);
+    a.label("bl_py");
+    a.add(30, 25, 29); a.cmpwi(30, 1); a.blt("bl_ny"); a.cmpwi(30, static_cast<int16_t>(kH - 2)); a.bgt("bl_ny");
+    mullw(30, 30, 15); a.add(30, 14, 30);
+    a.li(31, -3);
+    a.label("bl_px");
+    mullw(5, 29, 29); mullw(6, 31, 31); a.add(5, 5, 6);
+    a.cmpwi(5, 11); a.bgt("bl_nx");
+    a.add(4, 24, 31); a.cmpwi(4, 1); a.blt("bl_nx"); a.cmpwi(4, static_cast<int16_t>(kW - 2)); a.bgt("bl_nx");
+    a.lis(3, 0x0040); a.ori(3, 3, 0xE8FF);
+    a.cmpwi(5, 4); a.bgt("bl_p"); a.lis(3, 0x00FF); a.ori(3, 3, 0xFFFF);
+    a.label("bl_p"); a.slwi(4, 4, 2); stwx(3, 30, 4);
+    a.label("bl_nx"); a.addi(31, 31, 1); a.cmpwi(31, 3); a.ble("bl_px");
+    a.label("bl_ny"); a.addi(29, 29, 1); a.cmpwi(29, 3); a.ble("bl_py");
+
+    // 7. Exploding colored brick sparks (2x2 glowing pixels)
+    a.addi(19, 2, kSparks); a.li(20, 0);
+    a.label("ds_loop");
+    a.lwz(21, 36, 19); a.cmpwi(21, 0); a.ble("ds_nxt");
+    a.lfd(1, 0, 19); d2i(24, 1);
+    a.lfd(1, 8, 19); d2i(25, 1);
+    a.cmpwi(24, 1); a.blt("ds_nxt"); a.cmpwi(24, static_cast<int16_t>(kW - 3)); a.bgt("ds_nxt");
+    a.cmpwi(25, 1); a.blt("ds_nxt"); a.cmpwi(25, static_cast<int16_t>(kH - 3)); a.bgt("ds_nxt");
+    a.lwz(26, 32, 19);
+    mullw(30, 25, 15); a.add(30, 14, 30); a.slwi(4, 24, 2); stwx(26, 30, 4);
+    a.addi(4, 4, 4); stwx(26, 30, 4);
+    a.add(30, 30, 15); stwx(26, 30, 4);
+    a.addi(4, 4, -4); stwx(26, 30, 4);
+    a.label("ds_nxt");
+    a.addi(19, 19, 40); a.addi(20, 20, 1); a.cmpwi(20, kSparkN); a.blt("ds_loop");
+
+    // 8. Blit GWorld 2x to window via CopyBits
+    setRect(kCanX, kCanY, static_cast<int16_t>(kCanX + kCanW), static_cast<int16_t>(kCanY + kCanH));
+    a.lwz(3, kGwPtr, 2); a.addi(3, 3, 2);
+    a.lwz(4, kWinPtr, 2); a.addi(4, 4, 2);
+    a.addi(5, 2, kSrcRect); a.addi(6, 2, kRect);
+    a.li(7, 0); a.li(8, 0);
+    a.callTVector(impOff(35));
+
+    // Measure MIPS & render live HUD
+    a.addi(3, 2, kUs1); a.callTVector(impOff(36));
+    a.lwz(3, static_cast<int16_t>(kUs0 + 4), 2); a.lwz(4, static_cast<int16_t>(kUs1 + 4), 2);
+    a.subf(3, 3, 4); a.cmpwi(3, 1); a.bge("bk_us"); a.li(3, 1); a.label("bk_us");
+    i2dP(1, 3, 5); a.lfd(0, kInsnPerFrame, 2); a.fdiv(1, 0, 1); a.stfd(1, kLastMips, 2);
+
+    // sprintf(kCStr, "Score:%u Lives:%u Lv:%s Auto:%s %.0f MIPS", score(r5), lives(r6), lv(r7), auto(r8), mips(f1))
+    setRGB(0x1400, 0x1800, 0x2800);
+    paintRect(0, 418, kWinW, kWinH);
+    a.addi(3, 2, kCStr); a.addi(4, 2, kStrHudFmt);
+    a.lwz(5, kScore, 2);
+    a.lwz(6, kLives, 2);
+    a.lwz(7, kCurLv, 2); a.mulli(7, 7, 12); a.addi(9, 2, kLvNameC); a.add(7, 9, 7);
+    a.lwz(8, kAutoDemo, 2); a.cmpwi(8, 0); a.bne("bk_aon");
+    a.addi(8, 2, kStrOffC); a.b("bk_ago");
+    a.label("bk_aon"); a.addi(8, 2, kStrOnC);
+    a.label("bk_ago");
+    a.lfd(1, kLastMips, 2);
+    a.callTVector(impOff(37));
+
+    a.addi(3, 2, kCStr); a.callTVector(impOff(38));
+    a.cmpwi(3, 76); a.ble("bkh_ok"); a.li(3, 76); a.label("bkh_ok");
+    a.stb(3, kPStr, 2);
+    a.li(4, 0); a.addi(5, 2, kCStr); a.addi(6, 2, static_cast<int16_t>(kPStr + 1));
+    a.label("bkh_cp"); a.cmpw(4, 3); a.bge("bkh_dr");
+    a.add(7, 5, 4); a.lbz(8, 0, 7); a.stbx(8, 6, 4); a.addi(4, 4, 1); a.b("bkh_cp");
+    a.label("bkh_dr");
+    a.li(3, 3); a.callTVector(impOff(21)); a.li(3, 10); a.callTVector(impOff(22));
+    setRGB(0xF000, 0xD800, 0x8000);
+    a.li(3, 10); a.li(4, 431); a.callTVector(impOff(18));
+    a.addi(3, 2, kPStr); a.callTVector(impOff(23));
+
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // draw_ui()
+    a.label("draw_ui");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    setRGB(0x1400, 0x1800, 0x2A00);
+    paintRect(0, 0, kWinW, kWinH);
+    a.li(3, 3); a.callTVector(impOff(21)); a.li(3, 10); a.callTVector(impOff(22));
+    a.lwz(18, kCurLv, 2);
+    for (int i = 0; i < 6; ++i) {
+        if (i < 3) {
+            std::string offLbl = "bkb_off" + std::to_string(i), txtLbl = "bkb_txt" + std::to_string(i);
+            a.cmpwi(18, static_cast<int16_t>(i)); a.bne(offLbl);
+            setRGB(0xF000, 0xB800, 0x2800); paintRect(kBL[i], 5, kBR[i], 24);
+            setRGB(0x1000, 0x0C00, 0x0400); a.b(txtLbl);
+            a.label(offLbl);
+            setRGB(0x2800, 0x3000, 0x4800); paintRect(kBL[i], 5, kBR[i], 24);
+            setRGB(0xE800, 0xEE00, 0xFF00);
+            a.label(txtLbl);
+        } else {
+            setRGB(0x2800, 0x3600, 0x4E00); paintRect(kBL[i], 5, kBR[i], 24);
+            setRGB(0x5000, 0xE800, 0xFF00);
+        }
+        a.li(3, static_cast<int16_t>(kBL[i] + 8)); a.li(4, 18); a.callTVector(impOff(18));
+        a.addi(3, 2, static_cast<int16_t>(kBtnStr + i * 12)); a.callTVector(impOff(23));
+        setRGB(0x5200, 0x6400, 0x8800);
+        frameRect(kBL[i], 5, kBR[i], 24);
+    }
+    setRGB(0x3800, 0x8800, 0xC800);
+    frameRect(static_cast<int16_t>(kCanX - 1), static_cast<int16_t>(kCanY - 1),
+              static_cast<int16_t>(kCanX + kCanW + 1), static_cast<int16_t>(kCanY + kCanH + 1));
+    a.bl("render_and_hud");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    if (!a.resolve()) return false;
+    return packageSimplePPCApp("Brick Breaker Arcade (PPC)", a.code, data, imps, outDataFork, outRsrc);
 }
 
 } // namespace mac

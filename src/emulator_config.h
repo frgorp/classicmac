@@ -148,6 +148,16 @@ struct EmulatorConfig {
     int recentAppsMax = 10;            // 5 | 10 | 15 | 20
     int recentDocsMax = 10;            // 5 | 10 | 15 | 20
 
+    // [quicktime] (Mac OS 7.5.5 QuickTime 2.5 MoviePlayer)
+    bool qtAutoPlay = true;
+    bool qtLoopMovies = false;
+    int qtPlaybackQuality = 2;         // 0 = Low, 1 = Normal, 2 = High
+
+    // [windowshade] (Mac OS 7.5.5 WindowShade control panel)
+    bool wsEnabled = true;
+    int wsClickCount = 2;              // 2 or 3 clicks on title bar
+    bool wsPlaySound = true;
+
     // [sharing] (Mac OS 7.5.5 Sharing Setup control panel)
     std::string owner_name = "Macintosh User";
     std::string macintosh_name = "Macintosh";

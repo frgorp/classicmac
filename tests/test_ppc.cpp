@@ -8662,5 +8662,241 @@ TEST(PPCToolboxTest, PPCMultiFileResourceChainAndDetachCFM) {
     EXPECT_TRUE(tb.missingImports().empty());
 }
 
+TEST(PPCToolboxTest, BreakoutPPCDemoLevelsPhysicsBrickBreakSparksAndAI) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("breakout-ppc", err)) << err;
+    ASSERT_TRUE(tb.isAppRunning());
+    EXPECT_EQ(tb.currentAppName(), "Brick Breaker Arcade (PPC)");
+
+    std::vector<uint8_t> rgb(640 * 480 * 3);
+    auto hashView = [&]() -> uint64_t {
+        qd.renderIndexedToRGB(rgb.data());
+        uint64_t h = 14695981039346656037ULL;
+        for (int y = 60; y < 440; y += 2) {
+            for (int x = 32; x < 608; x += 2) {
+                size_t i = static_cast<size_t>(y * 640 + x) * 3;
+                h = (h ^ rgb[i]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 1]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 2]) * 1099511628211ULL;
+            }
+        }
+        return h;
+    };
+    auto tickN = [&](int n) {
+        for (int i = 0; i < n; ++i) tb.tickFrame(5000000u);
+    };
+
+    tickN(3);
+    uint64_t hStart = hashView();
+    // Auto-Demo AI is ON; advancing frames moves ball, breaks rainbow bricks & emits sparks
+    tickN(20);
+    uint64_t hPlay = hashView();
+    EXPECT_NE(hPlay, hStart);
+
+    // Pause (' ') freezes animation
+    tb.postKeyDown(' ', 0x31, 0); tickN(2);
+    uint64_t hPaused0 = hashView();
+    tickN(6);
+    EXPECT_EQ(hashView(), hPaused0);
+    tb.postKeyDown(' ', 0x31, 0); tickN(2);
+
+    // Switch levels: 2 (Fortress), 3 (Diamond)
+    tb.postKeyDown('2', 0x13, 0); tickN(4);
+    uint64_t hFort = hashView();
+    EXPECT_NE(hFort, hPlay);
+
+    tb.postKeyDown('3', 0x14, 0); tickN(4);
+    uint64_t hDiam = hashView();
+    EXPECT_NE(hDiam, hFort);
+
+    // Toggle Auto-Demo off ('a'), move paddle right ('l') and reset ('r')
+    tb.postKeyDown('a', 0x00, 0); tickN(2);
+    uint64_t hMan0 = hashView();
+    tb.postKeyDown('l', 0x25, 0); tickN(2);
+    tb.postKeyDown('l', 0x25, 0); tickN(2);
+    EXPECT_NE(hashView(), hMan0);
+    tb.postKeyDown('r', 0x0F, 0); tickN(2);
+
+    tb.postKeyDown('q', 0x0C, 0); tickN(2);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCFontMetricsMeasureTextRealFontAndFractEnableCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+
+    uint32_t nameP = mem.newPtr(64u, true), outId = mem.newPtr(8u, true);
+    mem.writePString(nameP, "Geneva");
+    call("GetFNum", {nameP, outId});
+    EXPECT_EQ(mem.read16(outId), 3u);
+    mem.writePString(nameP, "Times");
+    call("GetFNum", {nameP, outId});
+    EXPECT_EQ(mem.read16(outId), 20u);
+
+    call("GetFontName", {21u, nameP});
+    EXPECT_EQ(mem.readPString(nameP), "Helvetica");
+    call("GetFontName", {4u, nameP});
+    EXPECT_EQ(mem.readPString(nameP), "Monaco");
+
+    EXPECT_TRUE(call("RealFont", {0u, 12u}) & 0xFFu);
+    EXPECT_FALSE(call("RealFont", {0u, 13u}) & 0xFFu);
+    EXPECT_TRUE(call("RealFont", {20u, 13u}) & 0xFFu); // scalable TrueType
+
+    call("SetFractEnable", {1u});
+    EXPECT_EQ(mem.read8(0x0BF4u), 1u);
+    call("SetFractEnable", {0u});
+    EXPECT_EQ(mem.read8(0x0BF4u), 0u);
+
+    // MeasureText fills count+1 cumulative positions
+    uint32_t txtP = mem.newPtr(16u, true), locsP = mem.newPtr(32u, true);
+    mem.writeBytes(txtP, reinterpret_cast<const uint8_t*>("Hi!"), 3u);
+    call("MeasureText", {3u, txtP, locsP});
+    EXPECT_EQ(mem.read16(locsP + 0u), 0u);
+    EXPECT_GT(mem.read16(locsP + 2u), 0u);
+    EXPECT_GT(mem.read16(locsP + 4u), mem.read16(locsP + 2u));
+    EXPECT_GT(mem.read16(locsP + 6u), mem.read16(locsP + 4u));
+
+    // FontMetrics fills Fixed 16.16 fields + 256-entry wTabHandle
+    uint32_t mP = mem.newPtr(24u, true);
+    call("FontMetrics", {mP});
+    EXPECT_GT(mem.read32(mP + 0u), 0u);  // ascent
+    EXPECT_GT(mem.read32(mP + 12u), 0u); // widMax
+    uint32_t wTabH = mem.read32(mP + 16u);
+    ASSERT_NE(wTabH, 0u);
+    EXPECT_GT(mem.read32(mem.derefHandle(wTabH) + static_cast<uint32_t>('W') * 4u), 0u);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCOSQueueBitOpsAndDelayCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    // OS Queue Enqueue / Dequeue (qErr = -1 when missing)
+    uint32_t qHdr = mem.newPtr(12u, true), e1 = mem.newPtr(16u, true), e2 = mem.newPtr(16u, true), e3 = mem.newPtr(16u, true);
+    call("Enqueue", {e1, qHdr});
+    call("Enqueue", {e2, qHdr});
+    EXPECT_EQ(mem.read32(qHdr + 2u), e1);
+    EXPECT_EQ(mem.read32(qHdr + 6u), e2);
+    EXPECT_EQ(mem.read32(e1 + 0u), e2);
+    EXPECT_EQ(s16(call("Dequeue", {e3, qHdr})), -1); // qErr
+    EXPECT_EQ(s16(call("Dequeue", {e1, qHdr})), 0);
+    EXPECT_EQ(mem.read32(qHdr + 2u), e2);
+    EXPECT_EQ(s16(call("Dequeue", {e2, qHdr})), 0);
+    EXPECT_EQ(mem.read32(qHdr + 2u), 0u);
+    EXPECT_EQ(mem.read32(qHdr + 6u), 0u);
+
+    // Big-endian BitTst / BitSet / BitClr + BitAnd/Or/Xor/Not/Shift
+    uint32_t buf = mem.newPtr(4u, true);
+    mem.write32(buf, 0u);
+    call("BitSet", {buf, 0u});  // MSB of byte 0 -> 0x80
+    call("BitSet", {buf, 15u}); // LSB of byte 1 -> 0x01
+    EXPECT_EQ(mem.read8(buf + 0u), 0x80u);
+    EXPECT_EQ(mem.read8(buf + 1u), 0x01u);
+    EXPECT_TRUE(call("BitTst", {buf, 0u}) & 0xFFu);
+    EXPECT_TRUE(call("BitTst", {buf, 15u}) & 0xFFu);
+    EXPECT_FALSE(call("BitTst", {buf, 1u}) & 0xFFu);
+    call("BitClr", {buf, 0u});
+    EXPECT_FALSE(call("BitTst", {buf, 0u}) & 0xFFu);
+
+    EXPECT_EQ(call("BitAnd",   {0xF0F0u, 0x0FF0u}), 0x00F0u);
+    EXPECT_EQ(call("BitOr",    {0xF000u, 0x000Fu}), 0xF00Fu);
+    EXPECT_EQ(call("BitXor",   {0xAAAAu, 0xFFFFu}), 0x5555u);
+    EXPECT_EQ(call("BitNot",   {0x12345678u}), 0xEDCBA987u);
+    EXPECT_EQ(call("BitShift", {0x00000003u, 4u}), 0x00000030u);
+    EXPECT_EQ(call("BitShift", {0x00000030u, static_cast<uint32_t>(-4)}), 0x00000003u);
+
+    // Delay advances Ticks by requested amount
+    uint32_t finalTicks = mem.newPtr(8u, true);
+    uint32_t t0 = call("TickCount", {});
+    call("Delay", {7u, finalTicks});
+    EXPECT_EQ(mem.read32(finalTicks), t0 + 7u);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCComponentManagerBuiltinsStorageAndRegisterCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    uint32_t baseCount = call("CountComponents", {0u});
+    EXPECT_GE(baseCount, 8u);
+    uint32_t seed0 = call("GetComponentListModSeed", {});
+
+    // Open built-in 'imco'/'raw ' component and check version/info/storage
+    uint32_t inst = call("OpenDefaultComponent", {fourCC("imco"), fourCC("raw ")});
+    ASSERT_NE(inst, 0u);
+    EXPECT_EQ(call("GetComponentVersion", {inst}), 0x00020000u);
+    call("SetComponentInstanceStorage", {inst, 0xCAFEBABEu});
+    EXPECT_EQ(call("GetComponentInstanceStorage", {inst}), 0xCAFEBABEu);
+    uint32_t cdP = mem.newPtr(24u, true), nameH = mem.newHandle(4u, true), infoH = mem.newHandle(4u, true);
+    EXPECT_EQ(s16(call("GetComponentInfo", {inst, cdP, nameH, infoH})), 0);
+    EXPECT_EQ(mem.read32(cdP + 0u), fourCC("imco"));
+    EXPECT_EQ(mem.read32(cdP + 4u), fourCC("raw "));
+    EXPECT_EQ(s16(call("CloseComponent", {inst})), 0);
+    EXPECT_EQ(s16(call("CloseComponent", {inst})), -3000);
+
+    // Register custom component, verify FindNextComponent + mod seed + UnregisterComponent
+    mem.write32(cdP + 0u, fourCC("test"));
+    mem.write32(cdP + 4u, fourCC("s24 "));
+    mem.write32(cdP + 8u, fourCC("cmac"));
+    mem.write32(cdP + 12u, 0u);
+    mem.write32(cdP + 16u, 0u);
+    mem.setHandleSize(nameH, 16u);
+    mem.writePString(mem.derefHandle(nameH), "S24Test");
+    uint32_t cid = call("RegisterComponent", {cdP, 0u, 0u, nameH, 0u, 0u});
+    ASSERT_NE(cid, 0u);
+    EXPECT_EQ(call("CountComponents", {0u}), baseCount + 1u);
+    EXPECT_GT(call("GetComponentListModSeed", {}), seed0);
+    EXPECT_EQ(call("FindNextComponent", {0u, cdP}), cid);
+    uint32_t cInst = call("OpenComponent", {cid});
+    ASSERT_NE(cInst, 0u);
+    EXPECT_EQ(s16(call("UnregisterComponent", {cid})), 0);
+    EXPECT_EQ(call("CountComponents", {0u}), baseCount);
+    EXPECT_EQ(s16(call("CloseComponent", {cInst})), -3000); // auto-closed on unregister
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
 } // namespace
 } // namespace mac

@@ -599,7 +599,11 @@ private:
     };
     std::vector<PPCComponentDesc> components_;
     std::unordered_map<uint32_t, PPCComponentInstance> componentInstances_;
+    uint32_t nextComponentId_     = 0x00800100u;
     uint32_t nextComponentInstId_ = 0x00810001u;
+    uint32_t componentModSeed_    = 1u;
+    bool     fractEnable_         = false;
+    uint32_t widthTabHandle_      = 0u;
     void initBuiltinComponents();
 
     void pumpDoubleBufferStream(PPCDoubleBufStream& stream);
@@ -895,5 +899,11 @@ bool buildParticlesPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRs
 // Blue Tech Panel, Gold Exit Portal), N/S vs E/W lighting + depth fog, twilight ceiling & floor,
 // live corner 2D minimap (M toggle), Auto-Pilot explorer (A), 3 maze maps (1-3), WASD/Arrows.
 bool buildMaze3DPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
+
+// Built-in genuine 32-bit Big-Endian PowerPC Brick Breaker Arcade (PPC):
+// 6 rainbow rows of beveled 3D bricks (metallic multi-hit silver + glowing bonus gold),
+// smooth mouse/arrow paddle, glowing ball with phosphor motion trail, exploding colored sparks,
+// SysBeep bounce/break SFX, 3 levels (Classic, Fortress, Diamond), Auto-Demo AI (A), Space/R.
+bool buildBreakoutPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 
 } // namespace mac

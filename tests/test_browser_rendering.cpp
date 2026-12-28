@@ -5994,3 +5994,118 @@ TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint23) {
     web.navigate("https://smoke23.classic.example/#dest", true);
     EXPECT_GT(web.scrollY(), 0);
 }
+
+TEST_F(BrowserRenderingFixture, ContainerStyleQueriesTextDecorationsInitialLetterAndContentVis) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s24-css",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; color:#0f172a; }"
+        ".card { --theme: dark; width:160px; height:28px; background:#e2e8f0; }"
+        "@container style(--theme: dark) { .inner { background:#1e293b; color:#f8fafc; height:28px; } }"
+        ".hid { content-visibility: hidden; width:120px; height:32px; background:#06b6d4; }"
+        ".drop::first-letter { initial-letter: 2; color:#dc2626; }"
+        ".dec-d { text-decoration: underline double #2563eb; }"
+        ".dec-dot { text-decoration: underline dotted #16a34a; }"
+        ".dec-dash { text-decoration: underline dashed #d97706; }"
+        "</style></head><body>"
+        "<div class='card'><div class='inner'>DarkStyled</div></div>"
+        "<div class='hid'>ShouldHide</div>"
+        "<p class='drop' style='margin:4px 0;'>Classic Mac</p>"
+        "<div class='dec-d'>Double</div><div class='dec-dot'>Dotted</div><div class='dec-dash'>Dashed</div>"
+        "</body></html>", true);
+    web.render(vp, false);
+    // @container style(--theme: dark) turned .inner slate-dark (#1e293b)
+    EXPECT_TRUE(hasRGBNear(qd, 110, 8, 150, 22, 0x1e, 0x29, 0x3b, 14));
+    // content-visibility: hidden hid cyan box completely
+    EXPECT_FALSE(hasRGBNear(qd, 4, 28, 110, 62, 0x06, 0xb6, 0xd4, 14));
+    // initial-letter: 2 rendered red drop cap 'C'
+    EXPECT_TRUE(hasRGBNear(qd, 0, 28, 40, 68, 0xdc, 0x26, 0x26, 20));
+    // double blue, dotted green, dashed amber underlines rendered
+    EXPECT_TRUE(hasRGBNear(qd, 0, 50, 80, 120, 0x25, 0x63, 0xeb, 24));
+    EXPECT_TRUE(hasRGBNear(qd, 0, 70, 80, 140, 0x16, 0xa3, 0x4a, 24));
+    EXPECT_TRUE(hasRGBNear(qd, 0, 90, 80, 160, 0xd9, 0x77, 0x06, 24));
+}
+
+TEST_F(BrowserRenderingFixture, CssCustomHighlightApiLiveRangeOverlay) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s24-hl",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; color:#0f172a; font-size:16px; }"
+        "::highlight(hit) { background-color:#fde047; color:#991b1b; }"
+        "</style></head><body>"
+        "<p id='p' style='margin:8px;'>Hello MacWeb World</p>"
+        "<script>"
+        "var r = document.createRange();"
+        "var el = document.getElementById('p');"
+        "var tn = el.firstChild || document.createTextNode(el.textContent);"
+        "r.setStart(tn, 6); r.setEnd(tn, 12);"
+        "var hl = new Highlight(r);"
+        "CSS.highlights.set('hit', hl);"
+        "window.hlInfo = hl.size + '|' + CSS.highlights.has('hit') + '|' + r.toString();"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.hlInfo"), "1|true|MacWeb");
+    // Highlighted yellow ribbon (#fde047) and crimson text (#991b1b) painted over "MacWeb" without mutating DOM
+    EXPECT_TRUE(hasRGBNear(qd, 35, 8, 140, 30, 0xfd, 0xe0, 0x47, 14));
+}
+
+TEST_F(BrowserRenderingFixture, HistoryPushReplacePopstateAndCreateElementNsSvgGetBBox) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s24-hist",
+        "<!DOCTYPE html><html><body><script>"
+        "window.pops = [];"
+        "window.addEventListener('popstate', function(e) { window.pops.push((e.state && e.state.page) + ':' + location.pathname); });"
+        "history.pushState({ page: 1 }, 'P1', '/step1');"
+        "history.pushState({ page: 2 }, 'P2', '/step2');"
+        "history.replaceState({ page: 22 }, 'P2b', '/step2b');"
+        "var curState = history.state.page;"
+        "history.back();"
+        "history.forward();"
+        "var r = document.createElementNS('http://www.w3.org/2000/svg', 'rect');"
+        "r.setAttribute('x', '10'); r.setAttribute('y', '20'); r.setAttribute('width', '50'); r.setAttribute('height', '30');"
+        "var bb = r.getBBox();"
+        "var c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');"
+        "c.setAttribute('cx', '10'); c.setAttribute('cy', '10'); c.setAttribute('r', '5');"
+        "var cb = c.getBBox();"
+        "window.out = [curState, history.length, window.pops.join(','), r.namespaceURI.indexOf('svg')>=0, bb.x, bb.y, bb.width, bb.height, cb.x, cb.width].join('|');"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("window.out"), "22|3|1:/step1,22:/step2b|true|10|20|50|30|5|10");
+}
+
+TEST_F(BrowserRenderingFixture, Es2025Float16ArrayAndMathF16Round) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s24-f16",
+        "<!DOCTYPE html><html><body><script>"
+        "var f = new Float16Array([1.0, 1.337, 65504, 70000, -0, 0.000000059604644775390625]);"
+        "var sub = f.subarray(0, 2);"
+        "window.out = ["
+        "  f.length, f.BYTES_PER_ELEMENT, f.byteLength,"
+        "  f[0], Math.abs(f[1] - 1.3369140625) < 1e-6,"
+        "  f[2], f[3] === Infinity, Object.is(f[4], -0),"
+        "  Math.f16round(1.337) === f[1],"
+        "  sub.length, f.reduce(function(a, b) { return isFinite(b) ? a + (b > 0 && b < 2 ? 1 : 0) : a; }, 0)"
+        "].join('|');"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("window.out"), "6|2|12|1|true|65504|true|true|true|2|3");
+}
+
+TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint24) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://smoke24.classic.example/",
+        "<!DOCTYPE html><html><head><style>"
+        ".panel { --mode: ok; width:120px; height:24px; background:#e2e8f0; }"
+        "@container style(--mode: ok) { .flag { background:#22c55e; height:24px; } }"
+        "</style></head><body style='visibility:hidden;'>"
+        "<div class='panel'><div class='flag'>OK</div></div>"
+        "<form action='/search'><textarea rows='1' name='q'>mac</textarea></form>"
+        "<div style='height:480px;'></div><h2 id='dest'>Dest</h2>"
+        "<script>"
+        "var s = document.createElement('style'); s.textContent = 'body { visibility: visible !important; }';"
+        "document.getElementsByTagName('HEAD')[0].appendChild(s);"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 80, 8, 115, 20, 0x22, 0xc5, 0x5e, 14));
+    EXPECT_GT(web.findFragmentY("dest"), 420);
+    web.navigate("https://smoke24.classic.example/#dest", true);
+    EXPECT_GT(web.scrollY(), 0);
+}

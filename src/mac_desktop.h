@@ -72,7 +72,9 @@ enum class DeskWinKind {
     SpeechCP,          // Mac OS 7.5.5 Speech control panel (PlainTalk voice, rate, talking alerts)
     AppleMenuOpt,      // Mac OS 7.5.5 Apple Menu Options control panel (submenus & recent limits)
     EasyAccessCP,      // Mac OS 7.5.5 Easy Access control panel (Sticky/Slow/Mouse Keys & CloseView 2x)
-    FontSuitcase       // Classic Mac Font Suitcase specimen viewer
+    FontSuitcase,      // Classic Mac Font Suitcase specimen viewer
+    WindowShadeCP,     // Mac OS 7.5.5 WindowShade control panel (enable, clicks, sound)
+    MoviePlayer        // Mac OS 7.5.5 QuickTime 2.5 MoviePlayer (3 clean-room animated clips)
 };
 
 struct PrintJobInfo {
@@ -932,6 +934,33 @@ public:
     void setFontSuitcaseSelectedIndex(int idx);
     static const char* fontSuitcaseNameAt(int idx);
 
+    // Mac OS 7.5.5 WindowShade Control Panel
+    void openWindowShadePanel();
+    bool windowShadeEnabled() const { return wsEnabled_; }
+    void setWindowShadeEnabled(bool on) { wsEnabled_ = on; dirty_ = true; }
+    int windowShadeClickCount() const { return wsClickCount_; }
+    void setWindowShadeClickCount(int count) { wsClickCount_ = (count >= 3) ? 3 : 2; dirty_ = true; }
+
+    // Mac OS 7.5.5 QuickTime 2.5 MoviePlayer
+    void openMoviePlayer();
+    bool isMoviePlaying() const { return qtPlaying_; }
+    void setMoviePlaying(bool on) { qtPlaying_ = on; dirty_ = true; }
+    int movieClipIndex() const { return qtClipIdx_; }
+    void setMovieClipIndex(int idx);
+    static const char* movieClipNameAt(int idx);
+    int movieFrame() const { return qtFrame_; }
+    void setMovieFrame(int frame);
+    static constexpr int movieTotalFrames() { return 300; }
+    bool movieLoopEnabled() const { return qtLoopMovies_; }
+    void setMovieLoopEnabled(bool on) { qtLoopMovies_ = on; dirty_ = true; }
+    bool movieMuted() const { return qtMuted_; }
+    void setMovieMuted(bool on) { qtMuted_ = on; dirty_ = true; }
+    int movieQuality() const { return qtQuality_; }
+    void setMovieQuality(int q) { qtQuality_ = std::clamp(q, 0, 2); dirty_ = true; }
+    bool movieAutoPlayEnabled() const { return qtAutoPlay_; }
+    void setMovieAutoPlayEnabled(bool on) { qtAutoPlay_ = on; dirty_ = true; }
+    std::string formatMovieTimecode() const;
+
     // Mac OS 7.5.5 Color Control Panel (Highlight & Window tint + WindowShade sound toggle)
     void openColorPanel();
     const std::string& highlightColorName() const { return highlightColorName_; }
@@ -1369,6 +1398,23 @@ private:
 
     // Font Suitcase viewer state
     int fontSuitcaseSel_ = 0;
+
+    // WindowShade control panel state
+    bool wsEnabled_ = true;
+    int wsClickCount_ = 2;
+    int wsLastWinId_ = -1;
+    int wsClickStreak_ = 0;
+    uint64_t wsLastClickFrame_ = 0;
+
+    // QuickTime 2.5 MoviePlayer state
+    bool qtAutoPlay_ = true;
+    bool qtPlaying_ = false;
+    bool qtLoopMovies_ = false;
+    bool qtMuted_ = false;
+    int qtQuality_ = 2;
+    int qtClipIdx_ = 0;
+    int qtFrame_ = 0;
+    bool qtScrubDragging_ = false;
     bool webHistoryOpen_ = false;
     int webHistoryHover_ = -1;
     std::string lastPPCRequest_;
@@ -1666,6 +1712,12 @@ private:
     void handleEasyAccessPanelClick(const DeskWindow& w, int lx, int ly);
     void renderFontSuitcase(const DeskWindow& w);
     void handleFontSuitcaseClick(const DeskWindow& w, int lx, int ly);
+    void renderWindowShadePanel(const DeskWindow& w);
+    void handleWindowShadePanelClick(const DeskWindow& w, int lx, int ly);
+    void renderMoviePlayer(const DeskWindow& w);
+    void handleMoviePlayerClick(const DeskWindow& w, int lx, int ly);
+    void handleMoviePlayerKey(uint8_t ascii, int keyCode);
+    void updateMovieScrubberAt(int lx, int width);
     void renderCloseViewLens();
     bool printableSourceForTopWindow(std::string& docName, std::string& source, int& pages) const;
     void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);

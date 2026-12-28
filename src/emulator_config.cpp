@@ -238,6 +238,16 @@ bool EmulatorConfig::parseString(const std::string& content) {
             else if (key == "recent_apps_max") recentAppsMax = std::clamp(std::atoi(val.c_str()), 5, 20);
             else if (key == "recent_docs_max") recentDocsMax = std::clamp(std::atoi(val.c_str()), 5, 20);
         }
+        if (section == "quicktime") {
+            if (key == "auto_play") qtAutoPlay = parseBool(val, qtAutoPlay);
+            else if (key == "loop_movies") qtLoopMovies = parseBool(val, qtLoopMovies);
+            else if (key == "playback_quality") qtPlaybackQuality = std::clamp(std::atoi(val.c_str()), 0, 2);
+        }
+        if (section == "windowshade") {
+            if (key == "enabled") wsEnabled = parseBool(val, wsEnabled);
+            else if (key == "click_count") wsClickCount = (std::atoi(val.c_str()) >= 3) ? 3 : 2;
+            else if (key == "play_sound") wsPlaySound = parseBool(val, wsPlaySound);
+        }
         if (section == "screensaver") {
             if (key == "screensaver_mode" || key == "mode") {
                 if (val == "paper_planes" || val == "starfield" || val == "bouncing_macs") screensaver_mode = val;
@@ -401,6 +411,14 @@ std::string EmulatorConfig::serialize() const {
         << "apple_submenus = " << (appleSubmenus ? "true" : "false") << "\n"
         << "recent_apps_max = " << std::clamp(recentAppsMax, 5, 20) << "\n"
         << "recent_docs_max = " << std::clamp(recentDocsMax, 5, 20) << "\n"
+        << "\n[quicktime]\n"
+        << "auto_play = " << (qtAutoPlay ? "true" : "false") << "\n"
+        << "loop_movies = " << (qtLoopMovies ? "true" : "false") << "\n"
+        << "playback_quality = " << std::clamp(qtPlaybackQuality, 0, 2) << "\n"
+        << "\n[windowshade]\n"
+        << "enabled = " << (wsEnabled ? "true" : "false") << "\n"
+        << "click_count = " << ((wsClickCount >= 3) ? 3 : 2) << "\n"
+        << "play_sound = " << (wsPlaySound ? "true" : "false") << "\n"
         << "\n[bookmarks]\n";
     for (size_t i = 0; i < bookmarks.size(); ++i) {
         oss << "bookmark_" << i << " = " << bookmarks[i].first << "|" << bookmarks[i].second << "\n";

@@ -1118,6 +1118,7 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     speechRate_ = 180;
     speakAlerts_ = false;
     dragSpeechRateSlider_ = false;
+    qtScrubDragging_ = false;
     spokenAlertCount_ = 0;
     appleSubmenus_ = true;
     recentAppsMax_ = 8;
@@ -1131,6 +1132,19 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     mouseKeys_ = false;
     closeView2x_ = false;
     fontSuitcaseSel_ = 0;
+    wsEnabled_ = true;
+    wsClickCount_ = 2;
+    wsLastWinId_ = -1;
+    wsClickStreak_ = 0;
+    wsLastClickFrame_ = 0;
+    qtAutoPlay_ = true;
+    qtPlaying_ = false;
+    qtLoopMovies_ = false;
+    qtMuted_ = false;
+    qtQuality_ = 2;
+    qtClipIdx_ = 0;
+    qtFrame_ = 0;
+    qtScrubDragging_ = false;
     useDesktopPatternPreset_ = false;
     desktopPatternPresetIdx_ = 0;
     patternBrowserIdx_ = 0;
@@ -1204,6 +1218,7 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     dragIconStartY_ = 0;
     dragAlertVolSlider_ = false;
     dragSpeechRateSlider_ = false;
+    qtScrubDragging_ = false;
     dragFinderWinId_ = -1;
     dragFinderItemIdx_ = -1;
     dragFinderStartX_ = 0;
@@ -1285,6 +1300,8 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     hdItems_.push_back(mkHD("Plasma & Fire (PPC)", 3, "ppc:plasma",  fourCC("APPL"), fourCC("PLSM"), 131072, false));
     hdItems_.push_back(mkHD("Particle Physics (PPC)", 3, "ppc:particles", fourCC("APPL"), fourCC("PRTC"), 131072, false));
     hdItems_.push_back(mkHD("3D Maze (PPC)",          3, "ppc:maze3d",    fourCC("APPL"), fourCC("MZ3D"), 131072, false));
+    hdItems_.push_back(mkHD("Brick Breaker (PPC)",    3, "ppc:breakout",  fourCC("APPL"), fourCC("BRKT"), 131072, false));
+    hdItems_.push_back(mkHD("MoviePlayer",            0, "movieplayer",   fourCC("APPL"), fourCC("TVOD"),  98304, false));
 
     webUrlInput_ = "about:home";
     webUrlCursor_ = webUrlInput_.size();
@@ -1519,6 +1536,10 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             return hi ? MacRect{76, 464, 382, 864} : MacRect{26, 56, 332, 456};
         case DeskWinKind::FontSuitcase:
             return hi ? MacRect{400, 120, 668, 700} : MacRect{42, 16, 310, 496};
+        case DeskWinKind::WindowShadeCP:
+            return hi ? MacRect{64, 520, 324, 920} : MacRect{36, 56, 296, 456};
+        case DeskWinKind::MoviePlayer:
+            return hi ? MacRect{64, 84, 376, 484} : MacRect{26, 56, 338, 456};
         case DeskWinKind::Calculator: {
             int16_t cw = calcTapeOpen_ ? 312 : 126;
             return {66, 330, 260, static_cast<int16_t>(330 + cw)};
@@ -1947,7 +1968,8 @@ bool MacDesktop::launchBuiltin68kApp(const std::string& id) {
         id == "cube3d-ppc" || id == "cube3d" || id == "3d-ppc" ||
         id == "plasma-ppc" || id == "plasma" ||
         id == "particles-ppc" || id == "particles" ||
-        id == "maze3d-ppc" || id == "maze-ppc" || id == "maze3d") {
+        id == "maze3d-ppc" || id == "maze-ppc" || id == "maze3d" ||
+        id == "breakout-ppc" || id == "breakout") {
         return launchBuiltinPPCApp(id);
     }
     bootPhase_ = 2;
@@ -2115,6 +2137,25 @@ bool MacDesktop::launchBuiltinPPCApp(const std::string& id) {
             showToast("Launched PowerPC native 32-bit 3D Maze (PPC).");
         } else {
             showToast(err.empty() ? "Failed to launch 3D Maze (PPC)." : ("3D Maze (PPC): " + err));
+        }
+        return ok;
+    }
+    if (id == "breakout-ppc" || id == "breakout") {
+        lastPPCRequest_ = "breakout-ppc";
+        bootPhase_ = 2;
+        if (tb_.isAppRunning()) tb_.stopApplication();
+        ppcTb_.setAudio(tb_.audio());
+        ppcTb_.setWebEngine(&tb_.webEngine());
+        if (!vfsPersistDir_.empty()) {
+            ppcTb_.vfs().setHostPersistDir(vfsPersistDir_);
+        }
+        std::string err;
+        bool ok = ppcTb_.launchDemo("breakout-ppc", err);
+        if (ok) {
+            recordRecentApp({"Brick Breaker (PPC)", "builtin_ppc", "breakout-ppc", -1, -1, -1});
+            showToast("Launched PowerPC native 32-bit Brick Breaker (PPC).");
+        } else {
+            showToast(err.empty() ? "Failed to launch Brick Breaker (PPC)." : ("Brick Breaker (PPC): " + err));
         }
         return ok;
     }
@@ -2539,6 +2580,23 @@ void MacDesktop::tick() {
     }
 
     if (slowKeysCooldown_ > 0) slowKeysCooldown_--;
+
+    if (qtPlaying_ && !sleeping_ && !screenSaverActive_) {
+        bool hasMovie = false;
+        for (const auto& w : windows_) {
+            if (w.kind == DeskWinKind::MoviePlayer && w.visible && !w.shaded) { hasMovie = true; break; }
+        }
+        if (hasMovie) {
+            if (qtFrame_ + 1 < movieTotalFrames()) {
+                qtFrame_++;
+            } else if (qtLoopMovies_) {
+                qtFrame_ = 0;
+            } else {
+                qtPlaying_ = false;
+            }
+            dirty_ = true;
+        }
+    }
 
     // Only trigger a blink redraw when a text/URL/Find/Chooser caret is active!
     int blinkPhase = static_cast<int>((frameCount_ / 20) & 1);
@@ -3059,7 +3117,7 @@ std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
     }
 
     return {
-        {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File...", "Key Caps", "Alarm Clock", "Scrapbook", "-", "Recent Applications", "Recent Documents", "Chooser", "Extensions Manager", "-", immersiveMode_ ? "Exit Immersive Mode" : "Enter Immersive Mode", "-", "AppleCD Audio Player", "Graphing Calculator", "Jigsaw Puzzle", "Launcher", "SimpleSound", "Disk First Aid", "Map", "Script Editor", "Apple System Profiler"}, false},
+        {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File...", "Key Caps", "Alarm Clock", "Scrapbook", "-", "Recent Applications", "Recent Documents", "Chooser", "Extensions Manager", "-", immersiveMode_ ? "Exit Immersive Mode" : "Enter Immersive Mode", "-", "AppleCD Audio Player", "Graphing Calculator", "Jigsaw Puzzle", "Launcher", "SimpleSound", "Disk First Aid", "Map", "Script Editor", "Apple System Profiler", "MoviePlayer"}, false},
         {"File",    36, 36, {"New SimpleText Doc", "New Folder", "New Sticky Note", "Open Selected", "Close Window", "-", "Get Info", "Duplicate", "Make Alias", "Find...", "-", "Launch Bounce (68k)", "Launch QuickDraw (68k)", "Launch MacWeb (PPC)", "Launch Mandelbrot (PPC)", "-", "Page Setup...", "Print...", "Put Away"}, false},
         {"Edit",    74, 36, {"Undo", "-", "Cut", "Copy", "Paste", "Clear", "-", "Select All", "-", "Create Text Clipping"}, false},
         {"View",    112, 42, {"by Small Icon", "by Icon", "by Name", "by Size", "by Kind", "by Label", "by Date", "-", "Clean Up by Name", "Clean Up Selection"}, false},
@@ -3653,6 +3711,12 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
             break;
         case DeskWinKind::FontSuitcase:
             renderFontSuitcase(w);
+            break;
+        case DeskWinKind::WindowShadeCP:
+            renderWindowShadePanel(w);
+            break;
+        case DeskWinKind::MoviePlayer:
+            renderMoviePlayer(w);
             break;
     }
 
@@ -5300,9 +5364,11 @@ void MacDesktop::renderSystemFolder(const DeskWindow& w) {
         qd_.drawButton({r1y0, 438, r1y1, static_cast<int16_t>(std::max(490, width - 10))}, "Speech", false);
         int16_t r2y0 = static_cast<int16_t>(height - 22);
         int16_t r2y1 = static_cast<int16_t>(height - 4);
-        qd_.drawButton({r2y0, 10,  r2y1, 174}, "Apple Menu Options", false);
-        qd_.drawButton({r2y0, 180, r2y1, 326}, "Easy Access", false);
-        qd_.drawButton({r2y0, 332, r2y1, static_cast<int16_t>(std::max(490, width - 10))}, "Fonts", false);
+        qd_.drawButton({r2y0, 10,  r2y1, 114}, "Apple Menu", false);
+        qd_.drawButton({r2y0, 118, r2y1, 218}, "Easy Access", false);
+        qd_.drawButton({r2y0, 222, r2y1, 326}, "WindowShade", false);
+        qd_.drawButton({r2y0, 330, r2y1, 396}, "Fonts", false);
+        qd_.drawButton({r2y0, 400, r2y1, static_cast<int16_t>(std::max(490, width - 10))}, "MoviePlayer", false);
     }
 }
 
@@ -5458,6 +5524,7 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
                                  : (useCustomDesktopPattern_ ? "Active: Custom 8x8" : ("Preset #" + std::to_string(deskPatternIdx_ + 1))));
         qd_.drawButton({44, 326, 66, static_cast<int16_t>(std::min(width - 10, 434))}, "Apple Menu...", false);
         qd_.drawButton({70, 326, 92, static_cast<int16_t>(std::min(width - 10, 434))}, "Easy Access...", false);
+        qd_.drawButton({98, 326, 120, static_cast<int16_t>(std::min(width - 10, 434))}, "WindowShade...", false);
         qd_.drawButton({130, 326, 152, static_cast<int16_t>(std::min(width - 10, 434))}, "Patterns...", false);
         qd_.drawButton({158, 326, 180, static_cast<int16_t>(std::min(width - 10, 434))}, "Speech...", false);
 
@@ -5704,6 +5771,7 @@ MemoryReport MacDesktop::computeMemoryReport() const {
             case DeskWinKind::SpeechCP:
             case DeskWinKind::AppleMenuOpt:
             case DeskWinKind::EasyAccessCP:
+            case DeskWinKind::WindowShadeCP:
             case DeskWinKind::NumbersCP:
             case DeskWinKind::EnergySaver:
             case DeskWinKind::SharingSetup:
@@ -5715,6 +5783,9 @@ MemoryReport MacDesktop::computeMemoryReport() const {
             case DeskWinKind::NotePad:
             case DeskWinKind::Puzzle:
                 addUniqueApp("Desk Accessories", 256u, 160u);
+                break;
+            case DeskWinKind::MoviePlayer:
+                addUniqueApp("MoviePlayer", 512u, 320u);
                 break;
             default:
                 break;
@@ -7076,6 +7147,10 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
             openSystemProfiler();
             recordRecentApp({"Apple System Profiler", "desk_win", "sysprofiler", -1, -1, static_cast<int>(DeskWinKind::SystemProfiler)});
         }
+        else if (itemIdx == 31) {
+            openMoviePlayer();
+            recordRecentApp({"MoviePlayer", "desk_win", "movieplayer", -1, -1, static_cast<int>(DeskWinKind::MoviePlayer)});
+        }
     } else if (menuIdx == 1) { // File Menu
         if (itemIdx == 16) {
             openPageSetup();
@@ -7374,6 +7449,9 @@ void MacDesktop::launchHDItem(const HDItem& item) {
     } else if (item.actionId == "launcher") {
         openOrFocusWindow(DeskWinKind::Launcher, "Launcher", defaultRectForKind(DeskWinKind::Launcher));
         recordRecentApp({item.name, "desk_win", "launcher", -1, -1, static_cast<int>(DeskWinKind::Launcher)});
+    } else if (item.actionId == "movieplayer") {
+        openMoviePlayer();
+        recordRecentApp({"MoviePlayer", "desk_win", "movieplayer", -1, -1, static_cast<int>(DeskWinKind::MoviePlayer)});
     } else if (item.actionId.rfind("stdoc:", 0) == 0) {
         openSavedSimpleTextDoc(item.actionId.substr(6));
     } else if (item.actionId.rfind("bookmarks:", 0) == 0 && !lastExportedBookmarksHtml_.empty()) {
@@ -8136,20 +8214,43 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
                 int hPos = 0, maxHS = 0, hPage = 1;
                 getWindowHScrollMetrics(*fw, hPos, maxHS, hPage);
                 setWindowScrollX(*fw, hPos);
-            } else if (doubleClick && fw->kind != DeskWinKind::Calculator) {
-                if (!extensionsOffBoot_ && isExtensionEnabled("windowshade")) {
-                    // Iconic Mac OS 7.5.5 WindowShade: double-click title bar to roll up / unroll!
-                    fw->shaded = !fw->shaded;
-                    windowShadeSoundCount_++;
-                    if (windowShadeSoundEnabled_) {
-                        if (auto* aud = tb_.audio()) {
-                            aud->playTone(fw->shaded ? 420.0f : 240.0f, 0.025f, 0.10f);
-                            aud->playTone(fw->shaded ? 240.0f : 420.0f, 0.025f, 0.08f);
-                        }
-                    }
-                    showToast(fw->shaded ? "WindowShade: collapsed window." : "WindowShade: expanded window.");
+            } else if (fw->kind != DeskWinKind::Calculator) {
+                bool wsTriggered = false;
+                if (wsLastWinId_ == wid && (frameCount_ - wsLastClickFrame_ <= 45)) {
+                    wsClickStreak_++;
                 } else {
-                    showToast("WindowShade extension is disabled.");
+                    wsLastWinId_ = wid;
+                    wsClickStreak_ = doubleClick ? 2 : 1;
+                }
+                wsLastClickFrame_ = frameCount_;
+                if (doubleClick && wsClickStreak_ < 2) wsClickStreak_ = 2;
+                if (wsClickCount_ == 2 && (doubleClick || wsClickStreak_ >= 2)) wsTriggered = true;
+                else if (wsClickCount_ == 3 && wsClickStreak_ >= 3) wsTriggered = true;
+
+                if (wsTriggered) {
+                    wsClickStreak_ = 0;
+                    if (!wsEnabled_) {
+                        showToast("WindowShade is disabled in WindowShade control panel.");
+                    } else if (!extensionsOffBoot_ && isExtensionEnabled("windowshade")) {
+                        // Iconic Mac OS 7.5.5 WindowShade: double/triple-click title bar to roll up / unroll!
+                        fw->shaded = !fw->shaded;
+                        windowShadeSoundCount_++;
+                        if (windowShadeSoundEnabled_) {
+                            if (auto* aud = tb_.audio()) {
+                                aud->playTone(fw->shaded ? 420.0f : 240.0f, 0.025f, 0.10f);
+                                aud->playTone(fw->shaded ? 240.0f : 420.0f, 0.025f, 0.08f);
+                            }
+                        }
+                        showToast(fw->shaded ? "WindowShade: collapsed window." : "WindowShade: expanded window.");
+                    } else {
+                        showToast("WindowShade extension is disabled.");
+                    }
+                } else {
+                    dragWinId_ = wid;
+                    dragOffX_ = x - fw->rect.left;
+                    dragOffY_ = y - fw->rect.top;
+                    dragOutlineActive_ = true;
+                    dragOutlineRect_ = fw->rect;
                 }
             } else {
                 dragWinId_ = wid;
@@ -8345,6 +8446,12 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
                 break;
             case DeskWinKind::FontSuitcase:
                 handleFontSuitcaseClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::WindowShadeCP:
+                handleWindowShadePanelClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::MoviePlayer:
+                handleMoviePlayerClick(*fw, lx, ly);
                 break;
         }
         render();
@@ -8568,6 +8675,14 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
     if (dragSpeechRateSlider_ && buttonDown) {
         if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::SpeechCP) {
             updateSpeechRateSliderAt(x - tw->rect.left);
+            render();
+        }
+        return;
+    }
+
+    if (qtScrubDragging_ && buttonDown) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::MoviePlayer) {
+            updateMovieScrubberAt(x - tw->rect.left, tw->rect.width());
             render();
         }
         return;
@@ -9064,6 +9179,7 @@ void MacDesktop::onMouseUp(int x, int y) {
     dragIconOutlineActive_ = false;
     dragAlertVolSlider_ = false;
     dragSpeechRateSlider_ = false;
+    qtScrubDragging_ = false;
     dragPatternEditor_ = false;
     dragScrollWinId_ = -1;
     dragScrollGrabY_ = 0;
@@ -9992,8 +10108,11 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         handleLabelsPanelKey(ascii);
     } else if (tw->kind == DeskWinKind::NumbersCP || tw->kind == DeskWinKind::StartupItems ||
                tw->kind == DeskWinKind::ColorCP || tw->kind == DeskWinKind::SpeechCP ||
-               tw->kind == DeskWinKind::AppleMenuOpt || tw->kind == DeskWinKind::EasyAccessCP) {
+               tw->kind == DeskWinKind::AppleMenuOpt || tw->kind == DeskWinKind::EasyAccessCP ||
+               tw->kind == DeskWinKind::WindowShadeCP) {
         if (ascii == 27) closeWindow(tw->id);
+    } else if (tw->kind == DeskWinKind::MoviePlayer) {
+        handleMoviePlayerKey(ascii, macKeyCode);
     } else if (tw->kind == DeskWinKind::FontSuitcase) {
         if (macKeyCode == 0x7E || ascii == 30) setFontSuitcaseSelectedIndex(fontSuitcaseSel_ + 6);
         else if (macKeyCode == 0x7D || ascii == 31) setFontSuitcaseSelectedIndex(fontSuitcaseSel_ + 1);
@@ -11733,9 +11852,11 @@ void MacDesktop::handleSystemFolderClick(const DeskWindow& w, int lx, int ly, bo
         if (lx >= 438 && lx <= std::max(490, width - 10)) { openSpeechPanel(); return; }
     }
     if (height >= 200 && ly >= height - 22 && ly <= height - 4) {
-        if (lx >= 10 && lx <= 174) { openAppleMenuOptions(); return; }
-        if (lx >= 180 && lx <= 326) { openEasyAccessPanel(); return; }
-        if (lx >= 332 && lx <= std::max(490, width - 10)) { openFontSuitcase(); return; }
+        if (lx >= 10 && lx <= 114) { openAppleMenuOptions(); return; }
+        if (lx >= 118 && lx <= 218) { openEasyAccessPanel(); return; }
+        if (lx >= 222 && lx <= 326) { openWindowShadePanel(); return; }
+        if (lx >= 330 && lx <= 396) { openFontSuitcase(); return; }
+        if (lx >= 400 && lx <= std::max(490, width - 10)) { openMoviePlayer(); return; }
     }
     int hit = -1;
     for (int i = 0; i < 4; ++i) {
@@ -11875,6 +11996,10 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
         }
         if (lx >= 326 && lx <= 434 && ly >= 70 && ly <= 92) {
             openEasyAccessPanel();
+            return;
+        }
+        if (lx >= 326 && lx <= 434 && ly >= 98 && ly <= 120) {
+            openWindowShadePanel();
             return;
         }
         if (lx >= 326 && lx <= 434 && ly >= 130 && ly <= 152) {
@@ -15702,6 +15827,7 @@ static std::vector<LauncherTileSpec> launcherTilesForTab(int tab) {
         out.push_back({"Plasma & Fire",  "ppc:plasma",     3});
         out.push_back({"Particles",      "ppc:particles",  3});
         out.push_back({"3D Maze (PPC)",  "ppc:maze3d",     3});
+        out.push_back({"Brick Breaker",  "ppc:breakout",   3});
     } else { // Utilities
         out.push_back({"Control Panels", "controlpanel", 0});
         out.push_back({"Extensions Mgr", "extmgr",       0});
@@ -22847,6 +22973,416 @@ void MacDesktop::handleFontSuitcaseClick(const DeskWindow& w, int lx, int ly) {
     if (lx >= 14 && lx <= 142 && ly >= 46 && ly <= 46 + 7 * 26) {
         int idx = (ly - 46) / 26;
         if (idx >= 0 && idx < 7) setFontSuitcaseSelectedIndex(idx);
+    }
+}
+
+// =========================================================================
+// Sprint 24: WindowShade Control Panel & QuickTime 2.5 MoviePlayer
+// =========================================================================
+
+void MacDesktop::openWindowShadePanel() {
+    openOrFocusWindow(DeskWinKind::WindowShadeCP, "WindowShade", defaultRectForKind(DeskWinKind::WindowShadeCP));
+}
+
+void MacDesktop::renderWindowShadePanel(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, windowColorRGB());
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    // Header mini WindowShade title bar icon
+    MacRect badge = {10, 14, 34, 42};
+    qd_.fillRect(badge, QuickDraw::PAT_WHITE);
+    qd_.frameRect(badge);
+    qd_.fillRect({12, 16, 20, 40}, QuickDraw::PAT_LTGRAY);
+    for (int yy = 14; yy <= 18; yy += 2) {
+        qd_.moveTo(18, static_cast<int16_t>(yy)); qd_.lineTo(38, static_cast<int16_t>(yy));
+    }
+    qd_.frameRect({12, 16, 20, 40});
+    qd_.moveTo(28, 22); qd_.lineTo(28, 30);
+    qd_.moveTo(25, 27); qd_.lineTo(28, 30); qd_.lineTo(31, 27);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
+    qd_.drawStringAt(52, 22, "WindowShade");
+    qd_.setForeColor({0, 0, 0});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(52, 35, "Title-Bar Roll-Up Collapse Preferences");
+
+    MacRect card = {46, 12, static_cast<int16_t>(height - 44), static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) qd_.fillRectRGB(card, {250, 251, 255});
+    else qd_.fillRect(card, QuickDraw::PAT_WHITE);
+    qd_.frameRect(card);
+
+    qd_.drawCheckbox(24, 62, "Enable WindowShade", wsEnabled_);
+
+    auto drawRadio = [&](int x, int y, const std::string& label, bool on) {
+        MacRect cr = {static_cast<int16_t>(y), static_cast<int16_t>(x),
+                      static_cast<int16_t>(y + 11), static_cast<int16_t>(x + 11)};
+        qd_.fillOval(cr, QuickDraw::PAT_WHITE);
+        qd_.frameOval(cr);
+        if (on) {
+            qd_.fillOval({static_cast<int16_t>(y + 3), static_cast<int16_t>(x + 3),
+                          static_cast<int16_t>(y + 8), static_cast<int16_t>(x + 8)}, QuickDraw::PAT_BLACK);
+        }
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(static_cast<int16_t>(x + 16), static_cast<int16_t>(y + 9), label);
+    };
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(24, 96, "Clicks on title bar to collapse / expand:");
+    drawRadio(28, 108, "2 clicks (Double-click)", wsClickCount_ == 2);
+    drawRadio(28, 128, "3 clicks (Triple-click)", wsClickCount_ == 3);
+
+    qd_.moveTo(22, 150); qd_.lineTo(static_cast<int16_t>(width - 22), 150);
+
+    qd_.drawCheckbox(24, 162, "Play sound when collapsing / expanding", windowShadeSoundEnabled_);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(40, 192, "Synced live with the Color control panel.");
+
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 90),
+                    static_cast<int16_t>(height - 10), static_cast<int16_t>(width - 14)}, "OK", true);
+}
+
+void MacDesktop::handleWindowShadePanelClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+
+    if (ly >= 58 && ly <= 80 && lx >= 20 && lx <= width - 20) {
+        wsEnabled_ = !wsEnabled_;
+        showToast(wsEnabled_ ? "WindowShade enabled." : "WindowShade disabled.");
+        dirty_ = true;
+        return;
+    }
+    if (ly >= 104 && ly <= 124 && lx >= 24 && lx <= width - 20) {
+        wsClickCount_ = 2;
+        wsClickStreak_ = 0;
+        dirty_ = true;
+        return;
+    }
+    if (ly >= 124 && ly <= 144 && lx >= 24 && lx <= width - 20) {
+        wsClickCount_ = 3;
+        wsClickStreak_ = 0;
+        dirty_ = true;
+        return;
+    }
+    if (ly >= 158 && ly <= 180 && lx >= 20 && lx <= width - 20) {
+        setWindowShadeSoundEnabled(!windowShadeSoundEnabled_);
+        return;
+    }
+    if (ly >= height - 34 && ly <= height - 10 && lx >= width - 90 && lx <= width - 14) {
+        closeWindow(w.id);
+    }
+}
+
+static const char* kMovieClipNames[3] = {
+    "Mac Boing Globe",
+    "Rainbow Sine Ribbon",
+    "Starfield Flyby"
+};
+
+void MacDesktop::openMoviePlayer() {
+    openOrFocusWindow(DeskWinKind::MoviePlayer, "MoviePlayer - " + std::string(kMovieClipNames[std::clamp(qtClipIdx_, 0, 2)]),
+                      defaultRectForKind(DeskWinKind::MoviePlayer));
+    if (qtAutoPlay_) qtPlaying_ = true;
+}
+
+void MacDesktop::setMovieClipIndex(int idx) {
+    qtClipIdx_ = ((idx % 3) + 3) % 3;
+    qtFrame_ = 0;
+    for (auto& win : windows_) {
+        if (win.kind == DeskWinKind::MoviePlayer) {
+            win.title = std::string("MoviePlayer - ") + kMovieClipNames[qtClipIdx_];
+        }
+    }
+    dirty_ = true;
+}
+
+const char* MacDesktop::movieClipNameAt(int idx) {
+    return kMovieClipNames[std::clamp(idx, 0, 2)];
+}
+
+void MacDesktop::setMovieFrame(int frame) {
+    qtFrame_ = std::clamp(frame, 0, movieTotalFrames() - 1);
+    dirty_ = true;
+}
+
+std::string MacDesktop::formatMovieTimecode() const {
+    int totalSec = qtFrame_ / 30;
+    int secs = totalSec % 60;
+    int ff = qtFrame_ % 30;
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "00:%02d:%02d", secs, ff);
+    return std::string(buf);
+}
+
+void MacDesktop::updateMovieScrubberAt(int lx, int width) {
+    int x0 = 114;
+    int x1 = std::max(x0 + 60, width - 118);
+    int rel = std::clamp(lx - x0, 0, x1 - x0);
+    qtFrame_ = (rel * (movieTotalFrames() - 1)) / (x1 - x0);
+    dirty_ = true;
+}
+
+void MacDesktop::renderMoviePlayer(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {216, 220, 232});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_LTGRAY);
+
+    // Clip selector strip + Quality pill (y=4..24)
+    static const char* kShortClips[3] = {"1: Boing Globe", "2: Sine Ribbon", "3: Starfield"};
+    for (int i = 0; i < 3; ++i) {
+        MacRect cb = {4, static_cast<int16_t>(10 + i * 102), 24, static_cast<int16_t>(108 + i * 102)};
+        bool sel = (qtClipIdx_ == i);
+        if (qd_.colorMode()) qd_.fillRectRGB(cb, sel ? highlightColorRGB() : RGBColor{244, 246, 252});
+        else qd_.fillRect(cb, sel ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+        qd_.frameRect(cb);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txMode = (!qd_.colorMode() && sel) ? srcBic : srcOr;
+        qd_.drawCenteredString(cb, kShortClips[i]);
+        qd_.state().txMode = srcOr;
+    }
+    static const char* kQualNames[3] = {"Low", "Normal", "High"};
+    MacRect qb = {4, static_cast<int16_t>(width - 72), 24, static_cast<int16_t>(width - 10)};
+    if (qd_.colorMode()) qd_.fillRectRGB(qb, {236, 240, 250});
+    else qd_.fillRect(qb, QuickDraw::PAT_WHITE);
+    qd_.frameRect(qb);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawCenteredString(qb, kQualNames[std::clamp(qtQuality_, 0, 2)]);
+
+    // Procedural animated clip viewport (376x204)
+    MacRect vp = {28, 12, 232, static_cast<int16_t>(width - 12)};
+    int vw = vp.right - vp.left;
+    int vh = vp.bottom - vp.top;
+    qd_.fillRect(vp, QuickDraw::PAT_BLACK);
+    double t = static_cast<double>(qtFrame_) * 0.12;
+    int step = (qtQuality_ == 0) ? 4 : ((qtQuality_ == 1) ? 2 : 1);
+
+    if (qtClipIdx_ == 0) {
+        // Clip 1: Mac Boing Globe (checkered perspective floor + glossy red/white bouncing sphere!)
+        if (qd_.colorMode()) {
+            qd_.fillRectRGB({vp.top, vp.left, static_cast<int16_t>(vp.top + 116), vp.right}, {64, 96, 152});
+            qd_.fillRectRGB({static_cast<int16_t>(vp.top + 116), vp.left, vp.bottom, vp.right}, {122, 126, 138});
+        }
+        // Perspective checkered floor
+        for (int row = 0; row < 6; ++row) {
+            int y0 = vp.top + 116 + row * 15;
+            int y1 = std::min<int>(vp.bottom, y0 + 15);
+            for (int col = 0; col < 10; ++col) {
+                int x0 = vp.left + col * 38;
+                int x1 = std::min<int>(vp.right, x0 + 38);
+                bool dark = ((row + col) & 1) != 0;
+                if (qd_.colorMode()) {
+                    qd_.fillRectRGB({static_cast<int16_t>(y0), static_cast<int16_t>(x0),
+                                     static_cast<int16_t>(y1), static_cast<int16_t>(x1)},
+                                    dark ? RGBColor{168, 174, 192} : RGBColor{216, 222, 236});
+                } else if (dark) {
+                    qd_.fillRect({static_cast<int16_t>(y0), static_cast<int16_t>(x0),
+                                  static_cast<int16_t>(y1), static_cast<int16_t>(x1)}, QuickDraw::PAT_GRAY);
+                }
+            }
+        }
+        // Bouncing position
+        double bx = vp.left + vw * 0.5 + std::sin(t * 0.65) * 112.0;
+        double bounce = std::abs(std::sin(t * 1.15));
+        double by = vp.top + 148.0 - bounce * 88.0;
+        double rad = 36.0;
+        // Contact shadow
+        int sw2 = static_cast<int>(rad * (0.95 - bounce * 0.35));
+        MacRect shR = {static_cast<int16_t>(vp.top + 174), static_cast<int16_t>(bx - sw2),
+                       static_cast<int16_t>(vp.top + 190), static_cast<int16_t>(bx + sw2)};
+        if (qd_.colorMode()) qd_.setForeColor({54, 58, 72});
+        qd_.fillOval(shR, QuickDraw::PAT_DKGRAY);
+        qd_.setForeColor({0, 0, 0});
+        // Checkered rotating glossy sphere
+        for (int dy = -36; dy <= 36; dy += step) {
+            for (int dx = -36; dx <= 36; dx += step) {
+                double r2 = static_cast<double>(dx * dx + dy * dy);
+                if (r2 > rad * rad) continue;
+                double nz = std::sqrt(rad * rad - r2) / rad;
+                double lon = std::atan2(static_cast<double>(dx), nz * rad) + t * 0.85;
+                double lat = std::asin(std::clamp(static_cast<double>(dy) / rad, -1.0, 1.0));
+                int u = static_cast<int>(std::floor((lon + 6.28318) * 2.5));
+                int v = static_cast<int>(std::floor((lat + 3.14159) * 2.5));
+                bool red = ((u + v) & 1) == 0;
+                if (qd_.colorMode()) {
+                    double lx = -0.35, ly = -0.45, lz = 0.82;
+                    double dot = std::clamp((dx / rad) * lx + (dy / rad) * ly + nz * lz, 0.25, 1.0);
+                    double spec = (dot > 0.90) ? (dot - 0.90) * 8.0 : 0.0;
+                    RGBColor base = red ? RGBColor{224, 54, 48} : RGBColor{246, 246, 252};
+                    RGBColor lit = {
+                        static_cast<uint8_t>(std::clamp<int>(static_cast<int>(base.r * dot + spec * 255), 0, 255)),
+                        static_cast<uint8_t>(std::clamp<int>(static_cast<int>(base.g * dot + spec * 255), 0, 255)),
+                        static_cast<uint8_t>(std::clamp<int>(static_cast<int>(base.b * dot + spec * 255), 0, 255))
+                    };
+                    qd_.fillRectRGB({static_cast<int16_t>(by + dy), static_cast<int16_t>(bx + dx),
+                                     static_cast<int16_t>(by + dy + step), static_cast<int16_t>(bx + dx + step)}, lit);
+                } else {
+                    qd_.fillRect({static_cast<int16_t>(by + dy), static_cast<int16_t>(bx + dx),
+                                  static_cast<int16_t>(by + dy + step), static_cast<int16_t>(bx + dx + step)},
+                                 red ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+                }
+            }
+        }
+    } else if (qtClipIdx_ == 1) {
+        // Clip 2: Rainbow Sine Ribbon over midnight grid
+        if (qd_.colorMode()) qd_.fillRectRGB(vp, {14, 18, 42});
+        static const RGBColor kRib[7] = {
+            {238, 68, 68}, {246, 148, 46}, {248, 224, 72},
+            {78, 212, 118}, {68, 178, 246}, {112, 108, 238}, {212, 92, 224}
+        };
+        for (int b = 0; b < 7; ++b) {
+            for (int x = 0; x < vw; x += 2) {
+                double yy = vp.top + 102.0 + (b - 3) * 14.0 +
+                            std::sin(x * 0.032 + t * 1.1 + b * 0.35) * 32.0 +
+                            std::cos(x * 0.015 - t * 0.7) * 14.0;
+                int iy = std::clamp(static_cast<int>(yy), static_cast<int>(vp.top), static_cast<int>(vp.bottom - 10));
+                if (qd_.colorMode()) {
+                    qd_.fillRectRGB({static_cast<int16_t>(iy), static_cast<int16_t>(vp.left + x),
+                                     static_cast<int16_t>(iy + 9), static_cast<int16_t>(vp.left + x + 2)}, kRib[b]);
+                } else {
+                    qd_.fillRect({static_cast<int16_t>(iy), static_cast<int16_t>(vp.left + x),
+                                  static_cast<int16_t>(iy + 6), static_cast<int16_t>(vp.left + x + 2)}, QuickDraw::PAT_WHITE);
+                }
+            }
+        }
+    } else {
+        // Clip 3: Starfield Flyby
+        if (qd_.colorMode()) qd_.fillRectRGB(vp, {8, 10, 26});
+        int cx = vp.left + vw / 2;
+        int cy = vp.top + vh / 2;
+        for (int i = 0; i < 64; ++i) {
+            double ang = i * 2.3999632;
+            double z = std::fmod(i * 0.17 + t * 0.22, 1.0);
+            double r = z * z * 210.0;
+            int sx = cx + static_cast<int>(std::cos(ang) * r);
+            int sy = cy + static_cast<int>(std::sin(ang) * r * 0.65);
+            if (sx < vp.left + 2 || sx >= vp.right - 3 || sy < vp.top + 2 || sy >= vp.bottom - 3) continue;
+            int sz = (z > 0.7) ? 3 : ((z > 0.4) ? 2 : 1);
+            RGBColor sc = (i % 5 == 0) ? RGBColor{255, 226, 128} : ((i % 3 == 0) ? RGBColor{146, 212, 255} : RGBColor{246, 248, 255});
+            if (qd_.colorMode()) {
+                qd_.fillRectRGB({static_cast<int16_t>(sy), static_cast<int16_t>(sx),
+                                 static_cast<int16_t>(sy + sz), static_cast<int16_t>(sx + sz)}, sc);
+            } else {
+                qd_.fillRect({static_cast<int16_t>(sy), static_cast<int16_t>(sx),
+                              static_cast<int16_t>(sy + sz), static_cast<int16_t>(sx + sz)}, QuickDraw::PAT_WHITE);
+            }
+        }
+    }
+    qd_.frameRect(vp);
+
+    // QuickTime 2.5 Controller Bar (y = 236..264)
+    MacRect ctrl = {236, 12, 264, static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) qd_.fillRectRGB(ctrl, {228, 232, 242});
+    else qd_.fillRect(ctrl, QuickDraw::PAT_WHITE);
+    qd_.frameRect(ctrl);
+
+    auto drawCtrlBtn = [&](int x0, int x1, const char* lbl, bool active) {
+        MacRect br = {239, static_cast<int16_t>(x0), 261, static_cast<int16_t>(x1)};
+        if (qd_.colorMode()) qd_.fillRectRGB(br, active ? highlightColorRGB() : RGBColor{246, 248, 254});
+        else qd_.fillRect(br, active ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+        qd_.frameRect(br);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txMode = (!qd_.colorMode() && active) ? srcBic : srcOr;
+        qd_.drawCenteredString(br, lbl);
+        qd_.state().txMode = srcOr;
+    };
+
+    drawCtrlBtn(15, 39, qtMuted_ ? "M" : "V", qtMuted_);
+    drawCtrlBtn(41, 67, qtPlaying_ ? "||" : ">", qtPlaying_);
+    drawCtrlBtn(69, 89, "<|", false);
+    drawCtrlBtn(91, 111, "|>", false);
+
+    // Scrubber groove (x = 114 .. width - 118)
+    int scX0 = 114;
+    int scX1 = std::max(scX0 + 60, width - 118);
+    MacRect groove = {245, static_cast<int16_t>(scX0), 255, static_cast<int16_t>(scX1)};
+    if (qd_.colorMode()) qd_.fillRectRGB(groove, {188, 194, 210});
+    else qd_.fillRect(groove, QuickDraw::PAT_LTGRAY);
+    qd_.frameRect(groove);
+    int thumbX = scX0 + (qtFrame_ * (scX1 - scX0)) / std::max(1, movieTotalFrames() - 1);
+    if (qd_.colorMode() && thumbX > scX0) {
+        qd_.fillRectRGB({246, static_cast<int16_t>(scX0 + 1), 254, static_cast<int16_t>(thumbX)}, {78, 128, 216});
+    }
+    MacRect thumb = {240, static_cast<int16_t>(thumbX - 4), 260, static_cast<int16_t>(thumbX + 4)};
+    if (qd_.colorMode()) qd_.fillRectRGB(thumb, {248, 250, 255});
+    else qd_.fillRect(thumb, QuickDraw::PAT_WHITE);
+    qd_.frameRect(thumb);
+
+    drawCtrlBtn(scX1 + 5, scX1 + 31, "Lp", qtLoopMovies_);
+    qd_.state().txFont = FONT_MONACO;
+    qd_.drawStringAt(static_cast<int16_t>(scX1 + 36), 254, formatMovieTimecode());
+
+    // Status strip (y = 270..304)
+    qd_.state().txFont = FONT_GENEVA;
+    char info[128];
+    std::snprintf(info, sizeof(info), "QuickTime 2.5  |  %s  |  Frame %d / %d  |  %s",
+                  kMovieClipNames[std::clamp(qtClipIdx_, 0, 2)],
+                  qtFrame_ + 1, movieTotalFrames(),
+                  qtPlaying_ ? "Playing" : "Paused");
+    qd_.drawStringAt(14, 286, info);
+    qd_.drawStringAt(14, 300, "Space: Play/Pause  Left/Right: Step  L: Loop  1-3: Clips");
+}
+
+void MacDesktop::handleMoviePlayerClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+
+    // Clip selector strip
+    if (ly >= 4 && ly <= 24) {
+        for (int i = 0; i < 3; ++i) {
+            if (lx >= 10 + i * 102 && lx <= 108 + i * 102) {
+                setMovieClipIndex(i);
+                return;
+            }
+        }
+        if (lx >= width - 72 && lx <= width - 10) {
+            setMovieQuality((qtQuality_ + 1) % 3);
+            return;
+        }
+    }
+
+    // Controller bar
+    if (ly >= 236 && ly <= 264) {
+        int scX0 = 114;
+        int scX1 = std::max(scX0 + 60, width - 118);
+        if (lx >= 15 && lx <= 39) { setMovieMuted(!qtMuted_); return; }
+        if (lx >= 41 && lx <= 67) {
+            if (!qtPlaying_ && qtFrame_ >= movieTotalFrames() - 1) qtFrame_ = 0;
+            setMoviePlaying(!qtPlaying_);
+            return;
+        }
+        if (lx >= 69 && lx <= 89) { setMoviePlaying(false); setMovieFrame(qtFrame_ - 1); return; }
+        if (lx >= 91 && lx <= 111) { setMoviePlaying(false); setMovieFrame(qtFrame_ + 1); return; }
+        if (lx >= scX0 - 4 && lx <= scX1 + 4) {
+            qtScrubDragging_ = true;
+            updateMovieScrubberAt(lx, width);
+            return;
+        }
+        if (lx >= scX1 + 5 && lx <= scX1 + 31) { setMovieLoopEnabled(!qtLoopMovies_); return; }
+    }
+}
+
+void MacDesktop::handleMoviePlayerKey(uint8_t ascii, int keyCode) {
+    if (ascii == ' ') {
+        if (!qtPlaying_ && qtFrame_ >= movieTotalFrames() - 1) qtFrame_ = 0;
+        setMoviePlaying(!qtPlaying_);
+    } else if (keyCode == 0x7B || ascii == 28) {
+        setMoviePlaying(false);
+        setMovieFrame(qtFrame_ - 1);
+    } else if (keyCode == 0x7C || ascii == 29) {
+        setMoviePlaying(false);
+        setMovieFrame(qtFrame_ + 1);
+    } else if (ascii == 'l' || ascii == 'L') {
+        setMovieLoopEnabled(!qtLoopMovies_);
+    } else if (ascii >= '1' && ascii <= '3') {
+        setMovieClipIndex(ascii - '1');
+    } else if (ascii == 27) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::MoviePlayer) closeWindow(tw->id);
     }
 }
 

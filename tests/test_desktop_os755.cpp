@@ -6366,5 +6366,182 @@ TEST_F(DesktopOS755Fixture, Maze3DPPCLauncherIntegration) {
     desktop.render();
 }
 
+TEST_F(DesktopOS755Fixture, WindowShadeControlPanelConfigAndLiveCollapseBehavior) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // 1. Open WindowShade CP from Control Panels -> General -> WindowShade...
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    desktop.onMouseDown(cp->rect.left + 360, cp->rect.top + 108, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 360, cp->rect.top + 108);
+    const DeskWindow* ws = findTopWin(desktop);
+    ASSERT_NE(ws, nullptr);
+    ASSERT_EQ(ws->kind, DeskWinKind::WindowShadeCP);
+    EXPECT_TRUE(desktop.windowShadeEnabled());
+    EXPECT_EQ(desktop.windowShadeClickCount(), 2);
+    EXPECT_TRUE(desktop.windowShadeSoundEnabled());
+
+    // 2. Disable WindowShade -> double-click title bar does NOT collapse
+    desktop.onMouseDown(ws->rect.left + 40, ws->rect.top + 68, false, false, false);
+    desktop.onMouseUp(ws->rect.left + 40, ws->rect.top + 68);
+    EXPECT_FALSE(desktop.windowShadeEnabled());
+    desktop.onMouseDown(ws->rect.left + 120, ws->rect.top - 10, false, false, true);
+    desktop.onMouseUp(ws->rect.left + 120, ws->rect.top - 10);
+    EXPECT_FALSE(ws->shaded);
+
+    // 3. Re-enable & switch to 3 clicks (Triple-click)
+    desktop.onMouseDown(ws->rect.left + 40, ws->rect.top + 68, false, false, false);
+    desktop.onMouseUp(ws->rect.left + 40, ws->rect.top + 68);
+    desktop.onMouseDown(ws->rect.left + 60, ws->rect.top + 132, false, false, false);
+    desktop.onMouseUp(ws->rect.left + 60, ws->rect.top + 132);
+    EXPECT_EQ(desktop.windowShadeClickCount(), 3);
+
+    // Two clicks do NOT collapse; third click DOES collapse!
+    desktop.onMouseDown(ws->rect.left + 120, ws->rect.top - 10, false, false, false);
+    desktop.onMouseUp(ws->rect.left + 120, ws->rect.top - 10);
+    desktop.onMouseDown(ws->rect.left + 120, ws->rect.top - 10, false, false, false);
+    desktop.onMouseUp(ws->rect.left + 120, ws->rect.top - 10);
+    EXPECT_FALSE(ws->shaded);
+    desktop.onMouseDown(ws->rect.left + 120, ws->rect.top - 10, false, false, false);
+    desktop.onMouseUp(ws->rect.left + 120, ws->rect.top - 10);
+    EXPECT_TRUE(ws->shaded);
+
+    // 4. Toggle sound off & check sync with [windowshade] EmulatorConfig roundtrip
+    desktop.setWindowShadeSoundEnabled(false);
+    EmulatorConfig cfg;
+    cfg.wsEnabled = desktop.windowShadeEnabled();
+    cfg.wsClickCount = desktop.windowShadeClickCount();
+    cfg.wsPlaySound = desktop.windowShadeSoundEnabled();
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[windowshade]"), std::string::npos);
+    EXPECT_NE(ini.find("click_count = 3"), std::string::npos);
+    EXPECT_NE(ini.find("play_sound = false"), std::string::npos);
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_TRUE(loaded.wsEnabled);
+    EXPECT_EQ(loaded.wsClickCount, 3);
+    EXPECT_FALSE(loaded.wsPlaySound);
+}
+
+TEST_F(DesktopOS755Fixture, QuickTimeMoviePlayerControllerScrubClipsAndLoop) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // 1. Open MoviePlayer via Apple menu item 31
+    desktop.onMouseDown(16, 10, false, false, false);
+    int y = 21;
+    for (int i = 0; i < 31; ++i) y += (i == 1 || i == 8 || i == 14 || i == 19 || i == 21) ? 9 : 16;
+    desktop.onMouseDown(24, y + 8, false, false, false);
+    desktop.onMouseUp(24, y + 8);
+    const DeskWindow* mp = findTopWin(desktop);
+    ASSERT_NE(mp, nullptr);
+    ASSERT_EQ(mp->kind, DeskWinKind::MoviePlayer);
+    EXPECT_TRUE(desktop.isMoviePlaying());
+    EXPECT_EQ(desktop.movieClipIndex(), 0);
+
+    // 2. Advance frames via tick(), verify timecode updates
+    int f0 = desktop.movieFrame();
+    for (int i = 0; i < 12; ++i) desktop.tick();
+    EXPECT_EQ(desktop.movieFrame(), f0 + 12);
+    EXPECT_EQ(desktop.formatMovieTimecode().substr(0, 3), "00:");
+
+    // 3. Switch clips (2: Sine Ribbon, 3: Starfield), scrub bar drag, mute & loop
+    desktop.onKeyDown('2', 0x13, false, false);
+    EXPECT_EQ(desktop.movieClipIndex(), 1);
+    EXPECT_STREQ(MacDesktop::movieClipNameAt(1), "Rainbow Sine Ribbon");
+    desktop.render();
+    desktop.onKeyDown('3', 0x14, false, false);
+    EXPECT_EQ(desktop.movieClipIndex(), 2);
+    desktop.render();
+
+    desktop.onMouseDown(mp->rect.left + 200, mp->rect.top + 250, false, false, false);
+    desktop.onMouseMove(mp->rect.left + 260, mp->rect.top + 250, true);
+    desktop.onMouseUp(mp->rect.left + 260, mp->rect.top + 250);
+    EXPECT_GT(desktop.movieFrame(), 200);
+
+    desktop.setMovieFrame(MacDesktop::movieTotalFrames() - 1);
+    desktop.setMovieLoopEnabled(true);
+    desktop.setMoviePlaying(true);
+    desktop.tick();
+    EXPECT_EQ(desktop.movieFrame(), 0);
+
+    desktop.setMovieFrame(MacDesktop::movieTotalFrames() - 1);
+    desktop.setMovieLoopEnabled(false);
+    desktop.tick();
+    EXPECT_FALSE(desktop.isMoviePlaying());
+
+    // 4. [quicktime] EmulatorConfig INI roundtrip
+    EmulatorConfig cfg;
+    cfg.qtAutoPlay = false;
+    cfg.qtLoopMovies = true;
+    cfg.qtPlaybackQuality = 1;
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[quicktime]"), std::string::npos);
+    EXPECT_NE(ini.find("auto_play = false"), std::string::npos);
+    EXPECT_NE(ini.find("loop_movies = true"), std::string::npos);
+    EXPECT_NE(ini.find("playback_quality = 1"), std::string::npos);
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_FALSE(loaded.qtAutoPlay);
+    EXPECT_TRUE(loaded.qtLoopMovies);
+    EXPECT_EQ(loaded.qtPlaybackQuality, 1);
+}
+
+TEST_F(DesktopOS755Fixture, SpecialCleanUpDesktopIconAlignment) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    ASSERT_GE(desktop.desktopIcons().size(), 2u);
+    int origHdX = desktop.desktopIcons()[0].x;
+    int origHdY = desktop.desktopIcons()[0].y;
+    int origTrX = desktop.desktopIcons()[1].x;
+    int origTrY = desktop.desktopIcons()[1].y;
+
+    // Drag Macintosh HD & Trash far off-grid
+    desktop.onMouseDown(origHdX + 16, origHdY + 16, false, false, false);
+    desktop.onMouseMove(180, 260, true);
+    desktop.onMouseUp(180, 260);
+    EXPECT_NE(desktop.desktopIcons()[0].x, origHdX);
+
+    desktop.onMouseDown(origTrX + 16, origTrY + 16, false, false, false);
+    desktop.onMouseMove(340, 420, true);
+    desktop.onMouseUp(340, 420);
+    EXPECT_NE(desktop.desktopIcons()[1].x, origTrX);
+
+    // Special -> Clean Up Desktop (menu item 1 at x=220, y=21 + 16 + 8)
+    desktop.onMouseDown(220, 10, false, false, false);
+    desktop.onMouseDown(220, 21 + 16 + 8, false, false, false);
+    desktop.onMouseUp(220, 21 + 16 + 8);
+    EXPECT_EQ(desktop.desktopIcons()[0].x, origHdX);
+    EXPECT_EQ(desktop.desktopIcons()[0].y, origHdY);
+    EXPECT_EQ(desktop.desktopIcons()[1].x, origTrX);
+    EXPECT_EQ(desktop.desktopIcons()[1].y, origTrY);
+}
+
+TEST_F(DesktopOS755Fixture, BreakoutPPCLauncherIntegration) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    bool breakoutOnHD = false;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "Brick Breaker (PPC)") breakoutOnHD = true;
+    }
+    EXPECT_TRUE(breakoutOnHD);
+
+    desktop.launchBuiltin68kApp("breakout-ppc");
+    EXPECT_EQ(desktop.lastBuiltinPPCRequest(), "breakout-ppc");
+    if (desktop.isRunningPPCApp()) desktop.ppcToolbox().stopApplication();
+    desktop.render();
+}
+
 } // namespace
 } // namespace mac

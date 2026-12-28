@@ -4446,8 +4446,9 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             mem_.write32(qdGlobalsPtr_ - 122, mem_.screenBase());
             mem_.write16(qdGlobalsPtr_ - 118, static_cast<uint16_t>(mem_.screenRowBytes()));
             mem_.writeRect(qdGlobalsPtr_ - 116, {0, 0, scrH, scrW});
-            // randSeed at -126
+            // randSeed at -126 (mirrored to low-memory RndSeed @ $0156)
             mem_.write32(qdGlobalsPtr_ - 126, 1);
+            mem_.write32(lm::RndSeed, 1);
             currentPort_ = screenPort_;
             syncQuickDrawFromPort(currentPort_);
             return true;
@@ -6478,12 +6479,15 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             if (ptr) mem_.write32(ptr, screenPort_);
             return true;
         }
-        case 0xA861: { // _Random() -> int16
-            uint32_t seed = mem_.read32(lm::RndSeed);
-            if (seed == 0) seed = 1;
-            seed = seed * 16807u % 2147483647u;
-            mem_.write32(lm::RndSeed, seed);
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(seed & 0xFFFF));
+        case 0xA861: { // _Random() -> int16 (authentic Macintosh Park-Miller LCG via 64-bit math)
+            uint32_t seed = (qdGlobalsPtr_ >= 126u) ? mem_.read32(qdGlobalsPtr_ - 126u) : mem_.read32(lm::RndSeed);
+            if (seed == 0 || seed >= 2147483647u) seed = 1;
+            uint32_t next = static_cast<uint32_t>((static_cast<uint64_t>(seed) * 16807ULL) % 2147483647ULL);
+            if (qdGlobalsPtr_ >= 126u) mem_.write32(qdGlobalsPtr_ - 126u, next);
+            mem_.write32(lm::RndSeed, next);
+            int16_t r = static_cast<int16_t>(next & 0xFFFFu);
+            if (r == -32768) r = 0; // Per Inside Macintosh: QuickDraw, -32768 maps to 0
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(r));
             return true;
         }
         case 0xA862: { // _ForeColor(color: LongInt)
