@@ -1786,5 +1786,67 @@ TEST_F(EmulatorFixture, M68020CasCmp2ChkLPackAndUnpkInstructions) {
     EXPECT_FALSE(cpu.flagC());                    // CMP2.W in bounds!
 }
 
+TEST_F(EmulatorFixture, Clean32BitHLockExactSizesAndResourceDetachLifecycle) {
+    // 1. Verify 32-bit clean HLock does NOT pollute bit 31 of master pointer, and exact byte size is preserved
+    uint32_t h = mem.newHandle(101, true);
+    ASSERT_NE(h, 0u);
+    EXPECT_EQ(mem.getHandleSize(h), 101u); // Exact unpadded size!
+    uint32_t ptrBefore = mem.read32(h);
+    EXPECT_EQ(ptrBefore & 0xFF000000u, 0u);
+
+    mem.hLock(h);
+    EXPECT_EQ(mem.read32(h), ptrBefore); // 32-bit clean: top byte untouched!
+    EXPECT_NE(mem.hGetState(h) & 0x80u, 0u);
+    mem.hUnlock(h);
+    EXPECT_EQ(mem.hGetState(h) & 0x80u, 0u);
+
+    // 2. Build a minimal app with a 101-byte 'DATA' 0 resource (attrs = 0x10 resLocked)
+    ResourceFork rf;
+    std::vector<uint8_t> code0(24, 0);
+    code0[3] = 0x20; code0[11] = 0x08; code0[15] = 0x20;
+    code0[18] = 0x3F; code0[19] = 0x3C; code0[21] = 0x01; code0[22] = 0xA9; code0[23] = 0xF0;
+    std::vector<uint8_t> code1 = {0x00, 0x00, 0x00, 0x01, 0x4E, 0x72, 0x20, 0x00}; // header + STOP
+    std::vector<uint8_t> data0(101, 0x5A);
+    rf.addResource(fourCC("CODE"), 0, code0);
+    rf.addResource(fourCC("CODE"), 1, code1);
+    rf.addResource(fourCC("DATA"), 0, data0);
+    rf.find(fourCC("DATA"), 0)->attrs = 0x10; // resLocked
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("ResTest", rf, err)) << err;
+    EXPECT_EQ(mem.read16(0x0934), 0x0020u); // CurJTOffset initialized!
+
+    // Simulate SetResLoad(false) -> GetResource -> SizeResource -> GetResAttrs -> LoadResource -> DetachResource -> HLock
+    cpu.a[7] = STACK_TOP;
+    cpu.push16(0x0000); tb.handleTrap(0xA99B); // _SetResLoad(false)
+
+    cpu.push32(0); cpu.push32(fourCC("DATA")); cpu.push16(0); tb.handleTrap(0xA9A0); // _GetResource
+    uint32_t h1 = cpu.pop32();
+    ASSERT_NE(h1, 0u);
+    EXPECT_EQ(mem.derefHandle(h1), 0u); // Empty until LoadResource!
+
+    cpu.push32(0); cpu.push32(h1); tb.handleTrap(0xA9A5); // _SizeResource
+    EXPECT_EQ(cpu.pop32(), 101u); // Exact resource size even before LoadResource!
+
+    cpu.push16(0); cpu.push32(h1); tb.handleTrap(0xA9A6); // _GetResAttrs
+    EXPECT_EQ(cpu.pop16(), 0x0010u);
+
+    cpu.push32(h1); tb.handleTrap(0xA9A2); // _LoadResource
+    uint32_t dataPtr = mem.derefHandle(h1);
+    ASSERT_NE(dataPtr, 0u);
+    EXPECT_EQ(mem.read8(dataPtr + 100), 0x5Au);
+
+    cpu.push32(h1); tb.handleTrap(0xA992); // _DetachResource
+    cpu.a[0] = h1; tb.handleTrap(0xA029);  // _HLock
+    EXPECT_EQ(mem.read32(h1) & 0xFF000000u, 0u); // Clean 32-bit pointer!
+
+    // Second GetResource after DetachResource must allocate a brand-new handle!
+    cpu.push16(0x0100); tb.handleTrap(0xA99B); // _SetResLoad(true)
+    cpu.push32(0); cpu.push32(fourCC("DATA")); cpu.push16(0); tb.handleTrap(0xA9A0);
+    uint32_t h2 = cpu.pop32();
+    ASSERT_NE(h2, 0u);
+    EXPECT_NE(h2, h1);
+}
+
 } // namespace
 } // namespace mac

@@ -1211,6 +1211,29 @@ void ClassicMacApp::renderDebuggerWindow() {
         ImGui::SameLine();
         ImGui::TextDisabled("%s", regEditStatus_.c_str());
     }
+    ImGui::SameLine();
+    if (ImGui::Button("Copy Debug Report")) {
+        std::string rep;
+        char b[256];
+        std::snprintf(b, sizeof(b), "App: %s | PC=$%06X SR=$%04X | Error: %s\n",
+                      tb_.currentAppName().c_str(), cpu_.pc & 0x00FFFFFFu, cpu_.sr,
+                      cpu_.lastError.empty() ? "(none)" : cpu_.lastError.c_str());
+        rep += b;
+        for (int i = 0; i < 8; ++i) {
+            std::snprintf(b, sizeof(b), "D%d=$%08X  A%d=$%08X\n", i, cpu_.d[i], i, cpu_.a[i]);
+            rep += b;
+        }
+        rep += "Recent: " + cpu_.formatRecentTrace(16) + "\nTraps (recent first):\n";
+        const auto& tlog = tb_.trapLog();
+        int shown = 0;
+        for (auto it = tlog.rbegin(); it != tlog.rend() && shown < 30; ++it, ++shown) {
+            std::snprintf(b, sizeof(b), "  $%06X [$%04X] %s %s\n",
+                          it->pc & 0x00FFFFFFu, it->trap, it->name.c_str(), it->detail.c_str());
+            rep += b;
+        }
+        SDL_SetClipboardText(rep.c_str());
+        regEditStatus_ = "Copied debug report to clipboard";
+    }
     if (!cpu_.lastError.empty()) {
         ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "CPU Notice: %s", cpu_.lastError.c_str());
     }
@@ -1261,7 +1284,11 @@ void ClassicMacApp::renderDebuggerWindow() {
     ImGui::Separator();
     const auto& log = tb_.trapLog();
     for (auto it = log.rbegin(); it != log.rend(); ++it) {
-        ImGui::Text("$%06X  [$%04X]  %s", it->pc & 0x00FFFFFFu, it->trap, it->name.c_str());
+        if (it->detail.empty()) {
+            ImGui::Text("$%06X  [$%04X]  %s", it->pc & 0x00FFFFFFu, it->trap, it->name.c_str());
+        } else {
+            ImGui::Text("$%06X  [$%04X]  %s  %s", it->pc & 0x00FFFFFFu, it->trap, it->name.c_str(), it->detail.c_str());
+        }
     }
     ImGui::EndChild();
 

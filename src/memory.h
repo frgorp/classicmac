@@ -84,10 +84,11 @@ struct MacPoint {
 
 struct HeapBlock {
     uint32_t addr = 0;
-    uint32_t size = 0;
+    uint32_t size = 0;          // 4-byte aligned allocated block size
+    uint32_t requestedSize = 0; // Exact byte size requested by caller
     bool free = true;
-    uint32_t handleAddr = 0; // 0 if Ptr, else Master Pointer address
-    uint8_t flags = 0;       // bit 7 = locked, bit 6 = purgeable, bit 5 = resource
+    uint32_t handleAddr = 0;    // 0 if Ptr, else Master Pointer address
+    uint8_t flags = 0;          // bit 7 = locked, bit 6 = purgeable, bit 5 = resource
 };
 
 class Memory {
@@ -138,6 +139,7 @@ public:
     uint32_t getPtrSize(uint32_t ptr) const;
 
     uint32_t newHandle(uint32_t size, bool clear = false);
+    uint32_t newEmptyHandle();
     void     disposeHandle(uint32_t handle);
     uint32_t getHandleSize(uint32_t handle) const;
     bool     setHandleSize(uint32_t handle, uint32_t newSize);
@@ -164,6 +166,7 @@ private:
     std::vector<uint8_t> rom_;
     std::vector<HeapBlock> blocks_;
     std::vector<bool> masterPtrUsed_;
+    std::vector<uint8_t> masterPtrFlags_;
 
     uint32_t screenWidth_    = SCREEN_WIDTH;
     uint32_t screenHeight_   = SCREEN_HEIGHT;

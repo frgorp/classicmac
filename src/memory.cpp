@@ -7,7 +7,8 @@ namespace mac {
 Memory::Memory()
     : ram_(RAM_SIZE, 0),
       rom_(ROM_SIZE, 0),
-      masterPtrUsed_(MASTER_PTR_COUNT, false) {
+      masterPtrUsed_(MASTER_PTR_COUNT, false),
+      masterPtrFlags_(MASTER_PTR_COUNT, 0) {
     reset();
 }
 
@@ -21,11 +22,13 @@ void Memory::reset() {
 
 void Memory::resetAppHeap() {
     std::fill(masterPtrUsed_.begin(), masterPtrUsed_.end(), false);
+    std::fill(masterPtrFlags_.begin(), masterPtrFlags_.end(), 0);
     zeroBytes(MASTER_PTR_BASE, MASTER_PTR_COUNT * 4);
     blocks_.clear();
     HeapBlock initial;
     initial.addr = HEAP_BASE;
     initial.size = HEAP_END - HEAP_BASE;
+    initial.requestedSize = 0;
     initial.free = true;
     blocks_.push_back(initial);
     setMemErr(0);
@@ -215,6 +218,7 @@ uint32_t Memory::allocMasterPtr() {
     for (uint32_t i = 0; i < MASTER_PTR_COUNT; ++i) {
         if (!masterPtrUsed_[i]) {
             masterPtrUsed_[i] = true;
+            masterPtrFlags_[i] = 0;
             uint32_t mp = MASTER_PTR_BASE + i * 4;
             write32(mp, 0);
             return mp;
@@ -228,6 +232,7 @@ void Memory::freeMasterPtr(uint32_t mpAddr) {
     if (mpAddr >= MASTER_PTR_BASE && mpAddr < MASTER_PTR_BASE + MASTER_PTR_COUNT * 4) {
         uint32_t idx = (mpAddr - MASTER_PTR_BASE) / 4;
         masterPtrUsed_[idx] = false;
+        masterPtrFlags_[idx] = 0;
         write32(mpAddr, 0);
     }
 }
@@ -239,6 +244,7 @@ uint32_t Memory::allocBlock(uint32_t size, uint32_t handleAddr, bool clear) {
             uint32_t addr = blocks_[i].addr;
             uint32_t rem = blocks_[i].size - aligned;
             blocks_[i].size = aligned;
+            blocks_[i].requestedSize = size;
             blocks_[i].free = false;
             blocks_[i].handleAddr = handleAddr;
             blocks_[i].flags = 0;
@@ -298,7 +304,7 @@ void Memory::disposePtr(uint32_t ptr) {
 uint32_t Memory::getPtrSize(uint32_t ptr) const {
     ptr &= 0x00FFFFFFu;
     for (const auto& b : blocks_) {
-        if (!b.free && b.addr == ptr) return b.size;
+        if (!b.free && b.addr == ptr) return b.requestedSize;
     }
     return 0;
 }
@@ -315,6 +321,17 @@ uint32_t Memory::newHandle(uint32_t size, bool clear) {
         return 0;
     }
     write32(mp, dataAddr);
+    return mp;
+}
+
+uint32_t Memory::newEmptyHandle() {
+    uint32_t mp = allocMasterPtr();
+    if (!mp) {
+        setMemErr(-108);
+        return 0;
+    }
+    write32(mp, 0);
+    setMemErr(0);
     return mp;
 }
 
@@ -338,7 +355,7 @@ uint32_t Memory::getHandleSize(uint32_t handle) const {
     uint32_t dataAddr = derefHandle(handle);
     if (!dataAddr) return 0;
     for (const auto& b : blocks_) {
-        if (!b.free && b.addr == dataAddr) return b.size;
+        if (!b.free && b.addr == dataAddr) return b.requestedSize;
     }
     return 0;
 }
@@ -347,7 +364,7 @@ bool Memory::setHandleSize(uint32_t handle, uint32_t newSize) {
     handle &= 0x00FFFFFFu;
     if (handle == 0) return false;
     uint32_t oldAddr = derefHandle(handle);
-    uint32_t oldSize = getHandleSize(handle);
+    uint32_t oldReqSize = getHandleSize(handle);
     if (oldAddr == 0) {
         uint32_t dataAddr = allocBlock(newSize, handle, true);
         if (!dataAddr) return false;
@@ -355,46 +372,59 @@ bool Memory::setHandleSize(uint32_t handle, uint32_t newSize) {
         return true;
     }
     uint32_t alignedNew = (newSize == 0) ? 4 : ((newSize + 3u) & ~3u);
-    if (alignedNew <= oldSize) {
-        return true;
+    for (auto& b : blocks_) {
+        if (!b.free && b.addr == oldAddr) {
+            if (alignedNew <= b.size) {
+                b.requestedSize = newSize;
+                setMemErr(0);
+                return true;
+            }
+            break;
+        }
     }
     uint32_t newAddr = allocBlock(newSize, handle, true);
     if (!newAddr) return false;
-    uint32_t copyLen = std::min(oldSize, newSize);
+    uint32_t copyLen = std::min(oldReqSize, newSize);
     blockMove(oldAddr, newAddr, copyLen);
     freeBlockByAddr(oldAddr);
-    uint8_t flags = static_cast<uint8_t>((read32(handle) >> 24) & 0xFF);
-    write32(handle, (static_cast<uint32_t>(flags) << 24) | (newAddr & 0x00FFFFFFu));
+    write32(handle, newAddr & 0x00FFFFFFu);
     return true;
 }
 
 void Memory::hLock(uint32_t handle) {
     handle &= 0x00FFFFFFu;
-    if (!handle) return;
-    uint32_t val = read32(handle);
-    write32(handle, val | 0x80000000u);
+    if (handle >= MASTER_PTR_BASE && handle < MASTER_PTR_BASE + MASTER_PTR_COUNT * 4) {
+        uint32_t idx = (handle - MASTER_PTR_BASE) / 4;
+        masterPtrFlags_[idx] |= 0x80u;
+    }
     setMemErr(0);
 }
 
 void Memory::hUnlock(uint32_t handle) {
     handle &= 0x00FFFFFFu;
-    if (!handle) return;
-    uint32_t val = read32(handle);
-    write32(handle, val & ~0x80000000u);
+    if (handle >= MASTER_PTR_BASE && handle < MASTER_PTR_BASE + MASTER_PTR_COUNT * 4) {
+        uint32_t idx = (handle - MASTER_PTR_BASE) / 4;
+        masterPtrFlags_[idx] &= static_cast<uint8_t>(~0x80u);
+    }
     setMemErr(0);
 }
 
 uint8_t Memory::hGetState(uint32_t handle) const {
     handle &= 0x00FFFFFFu;
-    if (!handle) return 0;
-    return static_cast<uint8_t>((read32(handle) >> 24) & 0xFF);
+    if (handle >= MASTER_PTR_BASE && handle < MASTER_PTR_BASE + MASTER_PTR_COUNT * 4) {
+        uint32_t idx = (handle - MASTER_PTR_BASE) / 4;
+        return masterPtrFlags_[idx];
+    }
+    return 0;
 }
 
 void Memory::hSetState(uint32_t handle, uint8_t state) {
     handle &= 0x00FFFFFFu;
-    if (!handle) return;
-    uint32_t val = read32(handle) & 0x00FFFFFFu;
-    write32(handle, (static_cast<uint32_t>(state) << 24) | val);
+    if (handle >= MASTER_PTR_BASE && handle < MASTER_PTR_BASE + MASTER_PTR_COUNT * 4) {
+        uint32_t idx = (handle - MASTER_PTR_BASE) / 4;
+        masterPtrFlags_[idx] = state;
+    }
+    setMemErr(0);
 }
 
 uint32_t Memory::freeMem() const {

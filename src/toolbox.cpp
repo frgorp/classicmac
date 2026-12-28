@@ -68,33 +68,81 @@ void Toolbox::stopApplication() {
 }
 
 const char* Toolbox::trapName(uint16_t op) {
+    // OS Traps (bit 11 == 0): mask modifier bits (9=clear, 10=sys, 8=a0/auto)
+    if ((op & 0x0800) == 0) {
+        switch (op & 0xF0FFu) {
+            case 0xA000: return "_Open";
+            case 0xA001: return "_Close";
+            case 0xA002: return "_Read";
+            case 0xA003: return "_Write";
+            case 0xA004: return "_Control";
+            case 0xA005: return "_Status";
+            case 0xA007: return "_GetVInfo";
+            case 0xA011: return "_GetEOF";
+            case 0xA012: return "_SetEOF";
+            case 0xA018: return "_GetFPos";
+            case 0xA01A: return "_GetZone";
+            case 0xA01B: return "_SetZone";
+            case 0xA01C: return "_FreeMem";
+            case 0xA01D: return "_MaxMem";
+            case 0xA01E: return "_NewPtr";
+            case 0xA01F: return "_DisposPtr";
+            case 0xA020: return "_SetPtrSize";
+            case 0xA021: return "_GetPtrSize";
+            case 0xA022: return "_NewHandle";
+            case 0xA023: return "_DisposHandle";
+            case 0xA024: return "_SetHandleSize";
+            case 0xA025: return "_GetHandleSize";
+            case 0xA027: return "_ReallocHandle";
+            case 0xA028: return "_RecoverHandle";
+            case 0xA029: return "_HLock";
+            case 0xA02A: return "_HUnlock";
+            case 0xA02B: return "_EmptyHandle";
+            case 0xA02C: return "_InitApplZone";
+            case 0xA02D: return "_SetApplLimit";
+            case 0xA02E: return "_BlockMove";
+            case 0xA02F: return "_PostEvent";
+            case 0xA032: return "_FlushEvents";
+            case 0xA039: return "_ReadDateTime";
+            case 0xA03B: return "_Delay";
+            case 0xA03C: return "_CmpString";
+            case 0xA040: return "_ResrvMem";
+            case 0xA044: return "_SetFPos";
+            case 0xA046: return "_GetTrapAddress";
+            case 0xA047: return "_SetTrapAddress";
+            case 0xA049: return "_HPurge";
+            case 0xA04A: return "_HNoPurge";
+            case 0xA04C: return "_CompactMem";
+            case 0xA04D: return "_PurgeMem";
+            case 0xA051: return "_ReadXPRam";
+            case 0xA052: return "_WriteXPRam";
+            case 0xA054: return "_UprString";
+            case 0xA055: return "_StripAddress";
+            case 0xA05D: return "_SwapMMUMode";
+            case 0xA060: return "_HFSDispatch";
+            case 0xA062: return "_PurgeSpace";
+            case 0xA063: return "_MaxApplZone";
+            case 0xA064: return "_MoveHHi";
+            case 0xA065: return "_StackSpace";
+            case 0xA066: return "_NewEmptyHandle";
+            case 0xA069: return "_HGetState";
+            case 0xA06A: return "_HSetState";
+            case 0xA06E: return "_SlotManager";
+            case 0xA090: return "_SysEnvirons";
+            case 0xA092: return "_NSetTrapAddress";
+            case 0xA093: return "_NGetTrapAddress";
+            case 0xA098: return "_HWPriv";
+            case 0xA0AD: return "_Gestalt";
+            default: break;
+        }
+    }
     switch (op) {
-        // OS Traps
-        case 0xA01C: return "_FreeMem";
-        case 0xA11D: return "_MaxMem";
-        case 0xA11E: case 0xA31E: case 0xA51E: case 0xA71E: return "_NewPtr";
-        case 0xA01F: return "_DisposPtr";
-        case 0xA021: return "_GetPtrSize";
-        case 0xA122: case 0xA322: case 0xA522: case 0xA722: return "_NewHandle";
-        case 0xA023: return "_DisposHandle";
-        case 0xA024: return "_SetHandleSize";
-        case 0xA025: return "_GetHandleSize";
-        case 0xA029: return "_HLock";
-        case 0xA02A: return "_HUnlock";
-        case 0xA02E: case 0xA22E: return "_BlockMove";
-        case 0xA02F: return "_PostEvent";
-        case 0xA032: return "_FlushEvents";
-        case 0xA03B: return "_Delay";
-        case 0xA063: return "_MaxApplZone";
-        case 0xA069: return "_HGetState";
-        case 0xA06A: return "_HSetState";
-        case 0xA1AD: return "_Gestalt";
-        case 0xA090: return "_SysEnvirons";
         // QuickDraw
         case 0xA850: return "_InitCursor";
         case 0xA851: return "_SetCursor";
         case 0xA852: return "_HideCursor";
         case 0xA853: return "_ShowCursor";
+        case 0xA854: return "_ShieldCursor";
         case 0xA856: return "_ObscureCursor";
         case 0xA861: return "_Random";
         case 0xA862: return "_ForeColor";
@@ -164,16 +212,23 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA8BB: return "_FillOval";
         case 0xA8D8: return "_NewRgn";
         case 0xA8D9: return "_DisposRgn";
+        case 0xA8DA: return "_OpenRgn";
+        case 0xA8DB: return "_CloseRgn";
         case 0xA8DD: return "_SetEmptyRgn";
         case 0xA8DE: return "_SetRectRgn";
         case 0xA8DF: return "_RectRgn";
         case 0xA8DC: return "_CopyRgn";
         case 0xA8E0: return "_OffsetRgn";
         case 0xA8E1: return "_InsetRgn";
+        case 0xA8E2: return "_MapRgn";
+        case 0xA8E3: return "_XorRgn";
         case 0xA8E4: return "_SectRgn";
         case 0xA8E5: return "_UnionRgn";
         case 0xA8E6: return "_DiffRgn";
         case 0xA8E8: return "_PtInRgn";
+        case 0xA8E9: return "_RectInRgn";
+        case 0xA8EA: return "_EqualRgn";
+        case 0xA8EB: return "_EmptyRgn";
         case 0xA8EC: return "_CopyBits";
         case 0xA8EF: return "_ScrollRect";
         case 0xA8F3: return "_OpenPicture";
@@ -291,29 +346,66 @@ const char* Toolbox::trapName(uint16_t op) {
         // TextEdit
         case 0xA9CC: return "_TEInit";
         // Resources & Segment Loader
+        case 0xA992: return "_DetachResource";
         case 0xA994: return "_CurResFile";
+        case 0xA997: return "_OpenResFile";
         case 0xA998: return "_UseResFile";
+        case 0xA999: return "_UpdateResFile";
+        case 0xA99A: return "_CloseResFile";
+        case 0xA99B: return "_SetResLoad";
+        case 0xA99C: return "_CountResources";
+        case 0xA99D: return "_GetIndResource";
         case 0xA9A0: return "_GetResource";
         case 0xA81F: return "_Get1Resource";
         case 0xA9A1: return "_GetNamedResource";
+        case 0xA820: return "_Get1NamedResource";
         case 0xA9A2: return "_LoadResource";
         case 0xA9A3: return "_ReleaseResource";
-        case 0xA99C: return "_CountResources";
-        case 0xA99D: return "_GetIndResource";
+        case 0xA9A4: return "_HomeResFile";
+        case 0xA9A5: return "_SizeResource";
+        case 0xA9A6: return "_GetResAttrs";
+        case 0xA9A7: return "_SetResAttrs";
+        case 0xA9A8: return "_GetResInfo";
+        case 0xA9A9: return "_SetResInfo";
+        case 0xA9AA: return "_ChangedResource";
+        case 0xA9AB: return "_AddResource";
+        case 0xA9AC: return "_RmveResource";
         case 0xA9AF: return "_ResError";
+        case 0xA9B8: return "_GetPattern";
+        case 0xA9B9: return "_GetCursor";
+        case 0xA9BA: return "_GetString";
+        case 0xA9BB: return "_GetIcon";
+        case 0xA9BC: return "_GetPicture";
+        case 0xA9C1: return "_UniqueID";
+        case 0xA80D: return "_Count1Resources";
+        case 0xA80E: return "_Get1IndResource";
+        case 0xA810: return "_Unique1ID";
+        case 0xA81A: return "_HOpenResFile";
         case 0xA9F0: return "_LoadSeg";
         case 0xA9F1: return "_UnloadSeg";
         case 0xA9F4: return "_ExitToShell";
+        case 0xA9F6: return "_GetResFileAttrs";
+        case 0xA9F7: return "_SetResFileAttrs";
         // Utilities / Sound / Packs
+        case 0xA96E: return "_Dequeue";
+        case 0xA96F: return "_Enqueue";
+        case 0xA9C2: return "_SysEdit";
+        case 0xA9C6: return "_Secs2Date";
+        case 0xA9C7: return "_Date2Secs";
         case 0xA9C8: return "_SysBeep";
+        case 0xA9C9: return "_SysError";
         case 0xA9E1: return "_HandToHand";
+        case 0xA9E2: return "_PtrToXHand";
         case 0xA9E3: return "_PtrToHand";
+        case 0xA9E4: return "_HandAndHand";
         case 0xA9E7: return "_MoreMasters";
         case 0xA9EE: return "_Pack7 (NumToString)";
+        case 0xA9EF: return "_PtrAndHand";
         case 0xA9F9: return "_InfoScrap";
         case 0xA9FC: return "_ZeroScrap";
         case 0xA9FD: return "_GetScrap";
         case 0xA9FE: return "_PutScrap";
+        case 0xA9FF: case 0xABFF: return "_DebugStr";
         case 0xA94A: return "_PlotIcon";
         default:     return "_UnknownTrap";
     }
@@ -526,6 +618,8 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
 
     mem_.resetAppHeap();
     cpu_.reset();
+    trapLog_.clear();
+    resLoadEnabled_ = true;
     appResources_ = rsrc;
     appName_ = appName;
     mem_.writePString(lm::CurApName, appName, 31);
@@ -587,11 +681,16 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
 
     // Set essential low-memory globals for System 7 apps
     mem_.write16(lm::ROM85, qd_.colorMode() ? 0x3FFF : 0x7FFF);
+    mem_.write32(0x02A6, HEAP_BASE);   // SysZone
     mem_.write32(0x031A, 0x00FFFFFFu); // Lo3Bytes
     mem_.write16(0x0900, 2);           // CurApRefNum
+    mem_.write16(0x0934, static_cast<uint16_t>(jtOff)); // CurJTOffset
+    mem_.write16(0x0936, 0);           // CurPageOption
     mem_.write16(lm::CurMap, 2);       // CurMap
     mem_.write32(0x0130, HEAP_END);    // ApplLimit
     mem_.write32(0x0114, HEAP_END);    // HeapEnd
+    uint32_t appParmH = mem_.newHandle(4, true); // AppParmHandle (0 Finder files)
+    mem_.write32(0x0AEC, appParmH);
 
     // Preload CODE 1 so first jump table entry is ready immediately (and LoadSeg still works for any other segment!)
     uint32_t seg1 = loadCodeSegment(1);
@@ -901,7 +1000,7 @@ void Toolbox::handleTrap(uint16_t op) {
     // Log trap for live 68000 debugger (keep last 200 entries)
     uint32_t trapPC = (cpu_.pc - 2) & 0x00FFFFFFu;
     if (trapLog_.size() >= 200) trapLog_.pop_front();
-    trapLog_.push_back({trapPC, op, trapName(op)});
+    trapLog_.push_back({trapPC, op, trapName(op), {}});
 
     // If invoked via our synthetic ROM trap trampoline table (ROM_BASE + 0x10000..0x13FFF)
     // by an app doing _GetTrapAddress + JSR (A0), pop the JSR return address before running
@@ -982,6 +1081,11 @@ bool Toolbox::handleOSTrap(uint16_t op) {
         case 0xA029: // _HLock
             mem_.hLock(cpu_.a[0]);
             cpu_.d[0] = 0;
+            if (!trapLog_.empty()) {
+                char db[64];
+                std::snprintf(db, sizeof(db), "h=$%06X (*=$%06X)", cpu_.a[0] & 0xFFFFFFu, mem_.derefHandle(cpu_.a[0]));
+                trapLog_.back().detail = db;
+            }
             return true;
         case 0xA02A: // _HUnlock
             mem_.hUnlock(cpu_.a[0]);
@@ -1046,6 +1150,7 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             else if (sel == fourCC("fpu ")) resp = 0; // No FPU
             else if (sel == fourCC("snd ")) resp = 0x0001; // Basic sound
             else if (sel == fourCC("os  ")) resp = 0x0000;
+            else if (sel == fourCC("addr")) resp = 0x00000007; // 32-bit addressing active & capable
             else if (sel == fourCC("fs  ")) resp = 0x0003;
             else if (sel == fourCC("kbd ")) resp = 1;
             else if (sel == fourCC("hres")) resp = (mem_.screenWidth() << 16) | (mem_.screenHeight() & 0xFFFFu);
@@ -1107,7 +1212,7 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             cpu_.d[0] = mem_.setHandleSize(cpu_.a[0], cpu_.d[0]) ? 0 : static_cast<uint32_t>(-108);
             return true;
         case 0xA066: // _NewEmptyHandle
-            cpu_.a[0] = mem_.newHandle(0, true);
+            cpu_.a[0] = mem_.newEmptyHandle();
             cpu_.d[0] = 0;
             return true;
         case 0xA065: // _StackSpace -> D0
@@ -2401,8 +2506,18 @@ uint32_t Toolbox::loadResourceHandle(uint32_t type, int16_t id) {
         return 0;
     }
     if (!e->handle) {
-        e->handle = mem_.newHandle(static_cast<uint32_t>(e->data.size()), false);
-        if (e->handle) {
+        if (!resLoadEnabled_) {
+            e->handle = mem_.newEmptyHandle();
+            if (e->handle) mem_.hSetState(e->handle, 0x20u); // resource bit
+        } else {
+            e->handle = mem_.newHandle(static_cast<uint32_t>(e->data.size()), false);
+            if (e->handle) {
+                mem_.writeBytes(mem_.derefHandle(e->handle), e->data.data(), static_cast<uint32_t>(e->data.size()));
+                mem_.hSetState(e->handle, 0x20u); // resource bit
+            }
+        }
+    } else if (resLoadEnabled_ && mem_.derefHandle(e->handle) == 0) {
+        if (mem_.setHandleSize(e->handle, static_cast<uint32_t>(e->data.size()))) {
             mem_.writeBytes(mem_.derefHandle(e->handle), e->data.data(), static_cast<uint32_t>(e->data.size()));
         }
     }
@@ -2442,6 +2557,13 @@ bool Toolbox::handleResourceTrap(uint16_t op) {
             uint32_t type = cpu_.pop32();
             uint32_t h = loadResourceHandle(type, id);
             mem_.write32(cpu_.a[7], h);
+            if (!trapLog_.empty()) {
+                char db[96];
+                std::string ts = fourCCToString(type);
+                std::snprintf(db, sizeof(db), "'%s' #%d -> $%06X (*=$%06X, sz=%u)",
+                              ts.c_str(), id, h, h ? mem_.derefHandle(h) : 0u, h ? mem_.getHandleSize(h) : 0u);
+                trapLog_.back().detail = db;
+            }
             return true;
         }
         case 0xA9A1: // _GetNamedResource(theType, name) -> Handle
@@ -2481,15 +2603,58 @@ bool Toolbox::handleResourceTrap(uint16_t op) {
             mem_.write32(cpu_.a[7], loadResourceHandle(fourCC("STR "), id));
             return true;
         }
-        case 0xA992: { cpu_.pop32(); return true; } // _DetachResource(theResource)
+        case 0xA992: { // _DetachResource(theResource)
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            if (h) {
+                for (auto& e : appResources_.entries()) {
+                    if (e.handle == h) { e.handle = 0; break; }
+                }
+                mem_.hSetState(h, mem_.hGetState(h) & static_cast<uint8_t>(~0x20u));
+                mem_.write16(lm::ResErr, 0);
+            }
+            if (!trapLog_.empty()) {
+                char db[48];
+                std::snprintf(db, sizeof(db), "h=$%06X", h);
+                trapLog_.back().detail = db;
+            }
+            return true;
+        }
         case 0xA9A5: { // _SizeResource(theResource) -> long
-            uint32_t h = cpu_.pop32();
-            mem_.write32(cpu_.a[7], h ? mem_.getHandleSize(h) : static_cast<uint32_t>(-1));
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t sz = static_cast<uint32_t>(-1);
+            if (h) {
+                bool found = false;
+                for (const auto& e : appResources_.entries()) {
+                    if (e.handle == h) { sz = static_cast<uint32_t>(e.data.size()); found = true; break; }
+                }
+                if (!found) sz = mem_.getHandleSize(h);
+                mem_.write16(lm::ResErr, 0);
+            } else {
+                mem_.write16(lm::ResErr, static_cast<uint16_t>(-192));
+            }
+            mem_.write32(cpu_.a[7], sz);
+            if (!trapLog_.empty()) {
+                char db[48];
+                std::snprintf(db, sizeof(db), "h=$%06X -> %u", h, sz);
+                trapLog_.back().detail = db;
+            }
             return true;
         }
         case 0xA9A6: { // _GetResAttrs(theResource) -> int16
-            cpu_.pop32();
-            mem_.write16(cpu_.a[7], 0);
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            uint16_t attrs = 0;
+            if (h) {
+                for (const auto& e : appResources_.entries()) {
+                    if (e.handle == h) { attrs = e.attrs; break; }
+                }
+            }
+            mem_.write16(lm::ResErr, 0);
+            mem_.write16(cpu_.a[7], attrs);
+            if (!trapLog_.empty()) {
+                char db[48];
+                std::snprintf(db, sizeof(db), "h=$%06X -> $%04X", h, attrs);
+                trapLog_.back().detail = db;
+            }
             return true;
         }
         case 0xA9A8: { // _GetResInfo(theResource, VAR theID, VAR theType, VAR name)
@@ -2514,7 +2679,17 @@ bool Toolbox::handleResourceTrap(uint16_t op) {
             return true;
         }
         case 0xA999: { cpu_.pop16(); return true; } // _UpdateResFile(refNum)
-        case 0xA9A7: { cpu_.pop16(); cpu_.pop32(); return true; } // _SetResAttrs(theResource, attrs)
+        case 0xA9A7: { // _SetResAttrs(theResource, attrs)
+            uint16_t attrs = cpu_.pop16();
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            if (h) {
+                for (auto& e : appResources_.entries()) {
+                    if (e.handle == h) { e.attrs = static_cast<uint8_t>(attrs & 0xFFu); break; }
+                }
+            }
+            mem_.write16(lm::ResErr, 0);
+            return true;
+        }
         case 0xA9A9: { cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); return true; } // _SetResInfo(theResource, theID, name)
         case 0xA9AA: { cpu_.pop32(); return true; } // _ChangedResource(theResource)
         case 0xA9AB: { cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); cpu_.pop32(); return true; } // _AddResource
@@ -2525,8 +2700,39 @@ bool Toolbox::handleResourceTrap(uint16_t op) {
         case 0xA9F6: { cpu_.pop16(); mem_.write16(cpu_.a[7], 0); return true; } // _GetResFileAttrs
         case 0xA9F7: { cpu_.pop16(); cpu_.pop16(); return true; } // _SetResFileAttrs
         case 0xA99A: { cpu_.pop16(); return true; } // _CloseResFile(refNum)
-        case 0xA9A2: { cpu_.pop32(); return true; } // _LoadResource
-        case 0xA9A3: { cpu_.pop32(); return true; } // _ReleaseResource
+        case 0xA9A2: { // _LoadResource(theResource)
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            if (h) {
+                for (auto& e : appResources_.entries()) {
+                    if (e.handle == h) {
+                        if (mem_.derefHandle(h) == 0) {
+                            if (mem_.setHandleSize(h, static_cast<uint32_t>(e.data.size()))) {
+                                mem_.writeBytes(mem_.derefHandle(h), e.data.data(), static_cast<uint32_t>(e.data.size()));
+                            }
+                        }
+                        mem_.write16(lm::ResErr, 0);
+                        break;
+                    }
+                }
+            }
+            if (!trapLog_.empty()) {
+                char db[48];
+                std::snprintf(db, sizeof(db), "h=$%06X (*=$%06X)", h, h ? mem_.derefHandle(h) : 0u);
+                trapLog_.back().detail = db;
+            }
+            return true;
+        }
+        case 0xA9A3: { // _ReleaseResource(theResource)
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            if (h) {
+                for (auto& e : appResources_.entries()) {
+                    if (e.handle == h) { e.handle = 0; break; }
+                }
+                mem_.disposeHandle(h);
+                mem_.write16(lm::ResErr, 0);
+            }
+            return true;
+        }
         case 0xA9AF: { // _ResError() -> int16
             mem_.write16(cpu_.a[7], mem_.read16(lm::ResErr));
             return true;

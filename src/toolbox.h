@@ -91,6 +91,7 @@ struct TrapLogEntry {
     uint32_t pc = 0;
     uint16_t trap = 0;
     std::string name;
+    std::string detail;
 };
 
 class Toolbox {
