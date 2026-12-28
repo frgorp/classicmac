@@ -330,6 +330,16 @@ private:
     uint32_t openRgnHandle_  = 0;
     uint32_t openPolyHandle_ = 0;
     std::vector<MacPoint> polyPoints_;
+
+    // Interactive GrowWindow cooperative drag-tracking state
+    struct GrowTrackState {
+        bool     active       = false;
+        uint32_t windowPtr    = 0;
+        int16_t  procID       = 0;
+        MacRect  outlineRect{};
+        bool     outlineDrawn = false;
+    };
+    GrowTrackState growTrack_{};
     int nextSndChannelId_ = 1;
     std::unordered_map<uint32_t, int> sndChannels_;
     std::unordered_map<uint32_t, uint32_t> sndCallbacks_;
@@ -383,7 +393,12 @@ private:
     PPCWindow* findWindow(uint32_t ptr);
     PPCWindow* frontWindow();
     PPCDialog* findDialog(uint32_t ptr);
+    static bool windowHasGrowBox(int16_t procID);
     void     drawWindowChrome(const PPCWindow& w, bool active, bool eraseContent);
+    void     drawGrowOutlineXOR(const MacRect& contentRect, int16_t procID);
+    void     drawGrowIconInternal(uint32_t winPtr);
+    void     sizeWindowInternal(uint32_t winPtr, int16_t newW, int16_t newH, bool fUpdate);
+    void     handleGrowWindow();
     void     drawControl(const PPCControl& c);
     void     drawDialog(uint32_t dlgPtr);
     void     parseDitlItems(PPCDialog& dlg, const uint8_t* data, size_t len);

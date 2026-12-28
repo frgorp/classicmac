@@ -57,6 +57,7 @@ bool EmulatorConfig::parseString(const std::string& content) {
         if (section == "display" || section.empty()) {
             if (key == "color_mode") colorMode = parseBool(val, colorMode);
             else if (key == "hires_mode") hiResMode = parseBool(val, hiResMode);
+            else if (key == "force_640x480") force640x480 = parseBool(val, force640x480);
             else if (key == "scale") scale = std::clamp(std::atoi(val.c_str()), 1, 3);
             else if (key == "dynamic_scale") dynamicScale = parseBool(val, dynamicScale);
             else if (key == "sharp_scale") sharpScale = parseBool(val, sharpScale);
@@ -70,6 +71,16 @@ bool EmulatorConfig::parseString(const std::string& content) {
             } else if (key == "crt_preset") crtPreset = parseBool(val, crtPreset);
             else if (key == "scanlines") scanlines = parseBool(val, scanlines);
             else if (key == "custom_shader") customShaderFile = val;
+        }
+        if (section == "cpu" || section == "emulator" || section == "display" || section == "boot" || section.empty()) {
+            if (key == "turbo_speed") turboSpeed = parseBool(val, turboSpeed);
+            else if (key == "force_640x480") force640x480 = parseBool(val, force640x480);
+            else if (key == "cpu_arch") {
+                std::string a = toLowerStr(val);
+                if (a == "ppc" || a == "powerpc") cpuArch = "ppc";
+                else if (a == "68k" || a == "m68k") cpuArch = "68k";
+                else if (a == "auto") cpuArch = "auto";
+            }
         }
         if (section == "audio" || section.empty()) {
             if (key == "muted") muteAudio = parseBool(val, muteAudio);
@@ -92,12 +103,15 @@ std::string EmulatorConfig::serialize() const {
     char volBuf[32];
     std::snprintf(volBuf, sizeof(volBuf), "%.2f", std::clamp(volume, 0.0f, 1.0f));
 
+    std::string normArch = (cpuArch == "ppc" || cpuArch == "68k") ? cpuArch : "auto";
+
     std::ostringstream oss;
     oss << "# ClassicMac Configuration (classicmac.ini)\n"
         << "# Saved automatically on exit or via Emulator -> Save Settings\n\n"
         << "[display]\n"
         << "color_mode = " << (colorMode ? "true" : "false") << "\n"
         << "hires_mode = " << (hiResMode ? "true" : "false") << "\n"
+        << "force_640x480 = " << (force640x480 ? "true" : "false") << "\n"
         << "scale = " << std::clamp(scale, 1, 3) << "\n"
         << "dynamic_scale = " << (dynamicScale ? "true" : "false") << "\n"
         << "sharp_scale = " << (sharpScale ? "true" : "false") << "\n"
@@ -108,6 +122,9 @@ std::string EmulatorConfig::serialize() const {
         << "crt_preset = " << (crtPreset ? "true" : "false") << "\n"
         << "scanlines = " << (scanlines ? "true" : "false") << "\n"
         << "custom_shader = " << customShaderFile << "\n\n"
+        << "[cpu]\n"
+        << "turbo_speed = " << (turboSpeed ? "true" : "false") << "\n"
+        << "cpu_arch = " << normArch << "\n\n"
         << "[audio]\n"
         << "muted = " << (muteAudio ? "true" : "false") << "\n"
         << "volume = " << volBuf << "\n\n"

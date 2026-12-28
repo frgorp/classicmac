@@ -102,9 +102,14 @@ HttpResponse HttpClient::getCached(const std::string& url, const std::string& re
         auto& c = httpCache();
         sync::lock_guard<sync::mutex> lk(c.mu);
         auto it = c.entries.find(url);
-        if (it != c.entries.end()) return it->second;
+        if (it != c.entries.end()) {
+            HttpResponse hit = it->second;
+            hit.fromCache = true;
+            return hit;
+        }
     }
     HttpResponse resp = referer.empty() ? get(url, timeoutSec) : getWithReferer(url, referer, timeoutSec);
+    resp.fromCache = false;
     if (resp.ok && resp.body.size() <= 4 * 1024 * 1024) {
         auto& c = httpCache();
         sync::lock_guard<sync::mutex> lk(c.mu);

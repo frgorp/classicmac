@@ -88,6 +88,7 @@ public:
     void tstL_d(int dreg) { emit16(0x4A80 | (dreg & 7)); }
     void lsrW_imm_d(uint8_t cnt, int dreg) { emit16(0xE048 | ((cnt & 7) << 9) | (dreg & 7)); }
     void lslW_imm_d(uint8_t cnt, int dreg) { emit16(0xE148 | ((cnt & 7) << 9) | (dreg & 7)); }
+    void swap(int dreg) { emit16(0x4840 | (dreg & 7)); }
     void extL(int dreg) { emit16(0x48C0 | (dreg & 7)); }
 
     // Package assembled 68000 machine code into a genuine Macintosh ResourceFork (CODE 0 + CODE 1)

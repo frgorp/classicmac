@@ -291,9 +291,27 @@ private:
     bool showShaderWin_ = false;
     bool showDebugWin_ = false;
     bool showMemWin_ = false;
+    bool showDevToolsWin_ = false;
     bool focusShaderWin_ = false;
     bool focusDebugWin_ = false;
     bool focusMemWin_ = false;
+    bool focusDevToolsWin_ = false;
+
+    // Browser DevTools window state
+    char devConsoleFilter_[128] = "";
+    char devConsoleInput_[512] = "";
+    bool devShowLog_ = true;
+    bool devShowWarn_ = true;
+    bool devShowErr_ = true;
+    bool devAutoScroll_ = true;
+    bool devRefocusRepl_ = false;
+    bool devShowRawHtml_ = false;
+    size_t devLastConsoleCount_ = 0;
+    std::vector<std::string> devReplHistory_;
+    int devReplHistIdx_ = -1;
+    std::string devCachedDomUrl_;
+    size_t devCachedDomHtmlLen_ = 0;
+    std::string devCachedDomSummary_;
 
     // Debugger window state
     int editRegIdx_ = 0;
@@ -353,6 +371,7 @@ private:
     void renderShaderWindow();
     void renderDebuggerWindow();
     void renderMemoryWindow();
+    void renderDevToolsWindow();
     void renderFileModal();
     void renderAlertModal();
 };

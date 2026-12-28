@@ -333,6 +333,22 @@ private:
         std::vector<uint8_t> savedVram;
     };
     MenuTrackState menuTrack_{};
+    struct GrowTrackState {
+        bool active = false;
+        uint32_t windowPtr = 0;
+        MacRect origRect{};
+        MacPoint startPt{};
+        int16_t titleH = 19;
+        int16_t minW = 64;
+        int16_t minH = 64;
+        int16_t maxW = SCREEN_WIDTH;
+        int16_t maxH = SCREEN_HEIGHT;
+        int16_t curW = 0;
+        int16_t curH = 0;
+        bool outlineDrawn = false;
+        MacRect drawnRect{};
+    };
+    GrowTrackState growTrack_{};
     struct DoubleBufferStream {
         bool active = false;
         uint32_t chan = 0;
@@ -389,6 +405,7 @@ private:
     int32_t callControlDefProc(HLEControl& c, int16_t message, uint32_t param);
     void drawControl(HLEControl& c);
     void drawWindowChrome(const HLEWindow& w, bool active, bool eraseContent);
+    void drawGrowIcon(const HLEWindow& w, bool active);
     void drawList(const HLEList& lst);
 
     HLEWindow* findWindowByPtr(uint32_t ptr);

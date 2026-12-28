@@ -388,3 +388,165 @@ TEST_F(BrowserRenderingFixture, HeavyRoundedCardsAndTypographyScrollsSmoothly) {
     // Final scrolled frame must still render visible card content (non-blank)
     EXPECT_GT(countNonWhiteRGB(qd, 0, 0, 624, 480), 5000);
 }
+
+TEST_F(BrowserRenderingFixture, DynamicJsHeadLinkAndStyleRevealHiddenBody) {
+    // Regression for https://www.macintoshrepository.org/:
+    // <body style="visibility:hidden;"> + inline JS creating <link rel="stylesheet"> and <style>
+    // via document.createElement + getElementsByTagName('HEAD')[0].appendChild(...)
+    mac::WebEngine web(qd);
+    const std::string hiddenStyleHtml =
+        "<!DOCTYPE html><html><head><title>Dynamic CSS Reveal</title>"
+        "<script>"
+        "var l = document.createElement('link');"
+        "l.rel = 'stylesheet'; l.type = 'text/css';"
+        "l.href = 'https://example.invalid/assets/main.css';"
+        "document.getElementsByTagName('HEAD')[0].appendChild(l);"
+        "var s = document.createElement('style');"
+        "s.textContent = 'body { visibility: visible !important; } .hero { width: 160px; height: 80px; background: #1e6091; }';"
+        "document.querySelector('head').appendChild(s);"
+        "</script>"
+        "</head><body style='margin:0;background:#ffffff;visibility:hidden;'>"
+        "<div class='hero'>Macintosh Repository</div>"
+        "</body></html>";
+
+    web.loadHtml("about:dynhead", hiddenStyleHtml, true);
+    web.render(vp, false);
+    // Injected <link> must be persisted into <head> and injected <style> must reveal hidden body!
+    EXPECT_NE(web.pageHtml().find("https://example.invalid/assets/main.css"), std::string::npos);
+    EXPECT_TRUE(hasRGBNear(qd, 10, 10, 150, 70, 30, 96, 145, 15));
+
+    // Also test direct document.body.style.visibility = 'visible' writeback
+    web.loadHtml("about:bodystyle",
+        "<!DOCTYPE html><html><head><script>"
+        "document.body.style.visibility = 'visible';"
+        "</script></head><body style='margin:0;visibility:hidden;'>"
+        "<div style='width:120px;height:60px;background:#2a9d8f;'></div>"
+        "</body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 10, 10, 110, 50, 42, 157, 143, 15));
+
+    // Also verify JS:Off gracefully reveals <body style="visibility:hidden;"> instead of blank screen
+    web.setJsEnabled(false);
+    web.loadHtml("about:jsoffvisible",
+        "<!DOCTYPE html><html><head></head>"
+        "<body style='margin:0;visibility:hidden;'>"
+        "<div style='width:120px;height:60px;background:#e76f51;'></div>"
+        "</body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 10, 10, 110, 50, 231, 111, 81, 15));
+}
+
+TEST_F(BrowserRenderingFixture, SingleRowTextareaEnterAndSubmitInputClick) {
+    mac::WebEngine web(qd);
+    const std::string googleStyleForm =
+        "<!DOCTYPE html><html><head><title>Search</title><style>"
+        "body { margin: 0; padding: 10px; background: #fff; }"
+        ".qbox { width: 260px; height: 32px; display: block; margin-bottom: 12px; }"
+        ".gNO89b { height: 36px; padding: 0 16px; background: #f8f9fa; border: 1px solid #dadce0; }"
+        "</style></head><body>"
+        "<form action='about:search' method='GET'>"
+        "<input type='hidden' name='source' value='hp'>"
+        "<textarea class='qbox' name='q' role='combobox' rows='1'></textarea>"
+        "<input type='submit' class='gNO89b' name='btnK' value='Google Search'>"
+        "</form>"
+        "<form action='about:notes' method='GET'>"
+        "<textarea style='width:200px;height:60px;display:block;margin-top:20px;' name='body' rows='4'></textarea>"
+        "</form>"
+        "</body></html>";
+
+    // 1. Single-row <textarea rows="1" role="combobox"> submits on Enter, inserts newline on Shift+Enter!
+    web.loadHtml("about:formtest", googleStyleForm, false);
+    web.render(vp, false);
+    ASSERT_TRUE(web.handleClick(60, 24, vp, false));
+    ASSERT_TRUE(web.hasFocusedInput());
+    for (char c : std::string("mac")) web.handleKeyDown(static_cast<uint8_t>(c), false, false);
+    // Shift+Enter inserts a newline instead of submitting
+    EXPECT_TRUE(web.handleKeyDown('\r', true, false));
+    EXPECT_EQ(web.currentUrl(), "about:formtest");
+    EXPECT_NE(web.copyFocusedInput().find('\n'), std::string::npos);
+
+    // Reload, type "classic", press Enter -> submits form!
+    web.loadHtml("about:formtest", googleStyleForm, false);
+    web.render(vp, false);
+    ASSERT_TRUE(web.handleClick(60, 24, vp, false));
+    for (char c : std::string("classic")) web.handleKeyDown(static_cast<uint8_t>(c), false, false);
+    EXPECT_TRUE(web.handleKeyDown('\r', false, false));
+    EXPECT_EQ(web.currentUrl(), "about:search?source=hp&q=classic");
+
+    // 2. Clicking <input type="submit" class="gNO89b" value="Google Search"> submits with typed text + btnK!
+    web.loadHtml("about:formtest", googleStyleForm, false);
+    web.render(vp, false);
+    ASSERT_TRUE(web.handleClick(60, 24, vp, false));
+    for (char c : std::string("macweb")) web.handleKeyDown(static_cast<uint8_t>(c), false, false);
+    EXPECT_TRUE(web.handleClick(60, 68, vp, false));
+    EXPECT_EQ(web.currentUrl(), "about:search?source=hp&q=macweb&btnK=Google+Search");
+
+    // 3. Multi-row <textarea rows="4"> still inserts newline on plain Enter (does NOT submit)
+    web.loadHtml("about:formtest", googleStyleForm, false);
+    web.render(vp, false);
+    ASSERT_TRUE(web.handleClick(60, 130, vp, false));
+    ASSERT_TRUE(web.hasFocusedInput());
+    web.handleKeyDown('a', false, false);
+    web.handleKeyDown('\r', false, false);
+    web.handleKeyDown('b', false, false);
+    EXPECT_EQ(web.currentUrl(), "about:formtest");
+    EXPECT_EQ(web.copyFocusedInput(), "a\nb");
+}
+
+TEST_F(BrowserRenderingFixture, EmptyBodyNoscriptFallbackDisplaysHelpfulNotice) {
+    mac::WebEngine web(qd);
+    const std::string jsGatedHtml =
+        "<!DOCTYPE html><html><head><title>Google Search</title></head><body>"
+        "<noscript><style>table,div,span,p{display:none}</style>"
+        "<meta http-equiv=\"refresh\" content=\"0;url=/httpservice/retry/enablejs?sei=abc\">"
+        "<div style=\"display:block\">Please click <a href=\"/httpservice/retry/enablejs?sei=abc\">here</a>.</div>"
+        "</noscript>"
+        "<div id=\"yvlrue\" style=\"display:none\">If you're having trouble accessing Google Search, click here.</div>"
+        "<script>/* js-only gate that produces no static DOM */</script>"
+        "</body></html>";
+
+    web.loadHtml("https://www.google.ca/search?q=classic+macintosh", jsGatedHtml, true);
+    web.render(vp, false);
+
+    // Must NOT render an empty 16px white page; must reveal <noscript> and fallback search links!
+    EXPECT_GT(web.contentHeight(), 100);
+    EXPECT_GT(countNonWhiteRGB(qd, 0, 0, 640, 400), 1500);
+    EXPECT_NE(web.pageHtml().find("frogfind.com/?q=classic+macintosh"), std::string::npos);
+    EXPECT_NE(web.pageHtml().find("macintoshrepository.org/software_search.php?s=classic+macintosh"), std::string::npos);
+}
+
+TEST_F(BrowserRenderingFixture, DevToolsConsoleNetworkAndDomTreeSummary) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:devtools",
+        "<!DOCTYPE html><html><head><title>DevTools Page</title>"
+        "<script>"
+        "console.log('hello log');"
+        "console.warn('watch out');"
+        "console.error('oops');"
+        "</script></head>"
+        "<body><main id='app' class='shell'><h1>Hello</h1><a href='about:home'>Home</a></main></body></html>",
+        true);
+    web.render(vp, false);
+
+    ASSERT_GE(web.consoleEntries().size(), 3u);
+    EXPECT_EQ(web.consoleEntries()[0].level, mac::WebEngine::ConsoleEntry::Level::Log);
+    EXPECT_EQ(web.consoleEntries()[0].text, "hello log");
+    EXPECT_EQ(web.consoleEntries()[1].level, mac::WebEngine::ConsoleEntry::Level::Warn);
+    EXPECT_EQ(web.consoleEntries()[2].level, mac::WebEngine::ConsoleEntry::Level::Error);
+
+    // Live REPL evaluation against page globals & DOM
+    EXPECT_EQ(web.evalConsole("1 + 2"), "3");
+    EXPECT_EQ(web.evalConsole("document.title"), "DevTools Page");
+    EXPECT_EQ(web.evalConsole("document.querySelectorAll('a').length"), "1");
+
+    // DOM tree summary includes key tags, ids, and classes
+    std::string tree = web.domTreeSummary(64);
+    EXPECT_NE(tree.find("<main id=\"app\" class=\"shell\">"), std::string::npos);
+    EXPECT_NE(tree.find("<a href=\"about:home\">"), std::string::npos);
+
+    // Clear APIs work cleanly
+    web.clearConsole();
+    EXPECT_TRUE(web.consoleEntries().empty());
+    web.clearNetworkLog();
+    EXPECT_TRUE(web.networkEntries().empty());
+}

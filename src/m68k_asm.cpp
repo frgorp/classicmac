@@ -675,7 +675,7 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     M68kAsm a;
     // MacWeb (68000 Native): Genuine 68000 machine-code Mac browser invoking HLE Web Extension traps!
     // Embeds the hidden 'HRES' resource header and dynamically adapts to 512x342 OR 1024x684 via qd.screenBits.bounds!
-    emitStandardMacInit(a, "str_title", 44, 20, 328, 492, 4, /*fillScreen=*/true);
+    emitStandardMacInit(a, "str_title", 44, 20, 328, 492, 0, /*fillScreen=*/true);
 
     // Compute dynamic content dimensions from qd.screenBits.bounds (-114(A5)=W, -116(A5)=H):
     //   -360(A5) = winW (screenW - 40: 472 or 984)
@@ -770,6 +770,10 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.moveW_imm_to_sp(6); a.moveW_a5_to_sp(-372); a.trap(0xA893);
     a.pea_a5(-340); a.trap(0xA884);
 
+    // Draw classic bottom-right 16x16 resize grow box!
+    a.moveL_a5_to_sp(-220);
+    a.trap(0xA904); // _DrawGrowIcon
+
     // Main 68000 Event Loop
     a.label("ev_loop");
     a.clrW_to_sp();
@@ -783,7 +787,15 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.moveW_a5_d(-240, 0);
     a.cmpW_imm_d(1, 0); a.beq("ev_mousedown");
     a.cmpW_imm_d(3, 0); a.beq("ev_keydown");
+    a.cmpW_imm_d(6, 0); a.beq("ev_update");
     a.bra("check_refresh");
+
+    a.label("ev_update");
+    a.moveL_a5_to_sp(-220);
+    a.trap(0xA922); // _BeginUpdate
+    a.moveL_a5_to_sp(-220);
+    a.trap(0xA923); // _EndUpdate
+    a.bra("redraw");
 
     a.label("ev_keydown");
     a.moveL_a5_d(-238, 0);
@@ -819,6 +831,8 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.moveW_from_sp(0);
     a.cmpW_imm_d(6, 0); a.beq("do_exit");
     a.cmpW_imm_d(1, 0); a.beq("do_exit");
+    a.cmpW_imm_d(4, 0); a.beq("do_drag");
+    a.cmpW_imm_d(5, 0); a.beq("do_grow");
     a.cmpW_imm_d(3, 0); a.bne("ev_loop");
 
     // Convert global click to local coords in -230(A5)
@@ -847,6 +861,46 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.moveL_a5_to_sp(-230);
     a.pea_a5(-256);
     a.trap(0xAE02); // _WebClick(localPt, &viewport)
+    a.bra("redraw");
+
+    a.label("do_drag");
+    a.moveL_a5_to_sp(-264);       // hitWin
+    a.moveL_a5_to_sp(-230);       // event.where
+    a.pea_a5(-120);               // &qd.screenBits.bounds
+    a.trap(0xA925);               // _DragWindow
+    a.bra("redraw");
+
+    a.label("do_grow");
+    // bBox = {minH=120, minW=240, maxH=screenH, maxW=screenW}
+    a.pea_a5(-256);
+    a.moveW_imm_to_sp(240);       // left = minW
+    a.moveW_imm_to_sp(120);       // top  = minH
+    a.moveW_a5_to_sp(-114);       // right = screenW
+    a.moveW_a5_to_sp(-116);       // bottom = screenH
+    a.trap(0xA8A7);               // _SetRect
+    a.clrL_to_sp();               // LongInt result
+    a.moveL_a5_to_sp(-264);       // hitWin
+    a.moveL_a5_to_sp(-230);       // event.where (startPt)
+    a.pea_a5(-256);               // &bBox
+    a.trap(0xA92B);               // _GrowWindow -> (newH << 16) | newW
+    a.moveL_from_sp(0);           // D0 = newSize
+    a.tstL_d(0);
+    a.beq("ev_loop");
+    a.moveL_d_d(0, 1);
+    a.swap(1);                    // D0.W = newW, D1.W = newH
+    a.moveL_a5_to_sp(-220);       // win
+    a.moveW_d_to_sp(0);           // w = newW
+    a.moveW_d_to_sp(1);           // h = newH
+    a.moveW_imm_to_sp(0x0100);    // fUpdate = true
+    a.trap(0xA91D);               // _SizeWindow
+    // Update layout dimensions for the new window size!
+    a.moveW_d_a5(0, -360);        // winW
+    a.moveW_d_a5(1, -362);        // winH
+    a.moveW_d_d(1, 2); a.addW_imm_d(-18, 2); a.moveW_d_a5(2, -364); // vpBottom
+    a.moveW_d_d(0, 2); a.addW_imm_d(-4,  2); a.moveW_d_a5(2, -366); // urlRight
+    a.moveW_d_d(0, 2); a.addW_imm_d(-1,  2); a.moveW_d_a5(2, -368); // vpRight
+    a.moveW_d_d(1, 2); a.addW_imm_d(-17, 2); a.moveW_d_a5(2, -370); // stTop
+    a.moveW_d_d(1, 2); a.addW_imm_d(-6,  2); a.moveW_d_a5(2, -372); // stTextY
     a.bra("redraw");
 
     a.label("go_back");   a.pea_pc("str_cmd_back"); a.trap(0xAE00); a.bra("redraw");

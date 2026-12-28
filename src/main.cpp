@@ -80,6 +80,7 @@ int main(int argc, char** argv) {
             } else {
                 mac::MacDesktop::setDefaultArchPref(mac::ArchPref::Auto);
             }
+            mac::MacDesktop::setDefaultArchPrefFromCli(true);
         } else if (arg == "--shared-dir" && i + 1 < argc) {
             opts.sharedDir = argv[++i];
         } else if (arg == "--config" && i + 1 < argc) {

@@ -1376,6 +1376,371 @@ TEST(PPCCPUTest, Wolf3DHotFastPathOpsCarryMulExtAndHalfIndexed) {
     EXPECT_EQ(static_cast<int16_t>(mem.read16(data + 6)), -224);
 }
 
+TEST(PPCToolboxTest, GrowWindowFindWindowSizeWindowAndDrawGrowIcon) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setDisplayMode(640, 480, 8);
+    qd.setColorMode(true);
+    PPCToolbox tb(mem, cpu, qd);
+    using namespace ppc_asm;
+
+    // -------------------------------------------------------------------------
+    // Part A: FindWindow(inGrow) discrimination across window procIDs & z-order
+    // -------------------------------------------------------------------------
+    {
+        uint32_t newCWinTvec = 0, findWinTvec = 0, growWinTvec = 0, sizeWinTvec = 0, wneTvec = 0;
+        tb.registerImportStub("InterfaceLib", "NewCWindow",    nullptr, &newCWinTvec);
+        tb.registerImportStub("InterfaceLib", "FindWindow",    nullptr, &findWinTvec);
+        tb.registerImportStub("InterfaceLib", "GrowWindow",    nullptr, &growWinTvec);
+        tb.registerImportStub("InterfaceLib", "SizeWindow",    nullptr, &sizeWinTvec);
+        tb.registerImportStub("InterfaceLib", "WaitNextEvent", nullptr, &wneTvec);
+
+        uint32_t boundsAddr = mem.newPtr(16, true);
+        uint32_t titleAddr  = mem.newPtr(32, true);
+        uint32_t winOutAddr = mem.newPtr(8, true);
+        uint32_t bBoxAddr   = mem.newPtr(16, true);
+        uint32_t evtAddr    = mem.newPtr(32, true);
+        mem.writePString(titleAddr, "Win");
+
+        auto makeWin = [&](MacRect r, int16_t procID) -> uint32_t {
+            mem.writeRect(boundsAddr, r);
+            uint32_t a[8] = {0u, boundsAddr, titleAddr, 1u,
+                             static_cast<uint32_t>(static_cast<uint16_t>(procID)),
+                             0xFFFFFFFFu, 1u, 0u};
+            return cpu.callTVector(newCWinTvec, a, 8);
+        };
+        auto findAt = [&](int16_t h, int16_t v, uint32_t& outW) -> int16_t {
+            uint32_t pt = (static_cast<uint32_t>(static_cast<uint16_t>(v)) << 16) |
+                           static_cast<uint32_t>(static_cast<uint16_t>(h));
+            uint32_t a[2] = {pt, winOutAddr};
+            int16_t part = static_cast<int16_t>(cpu.callTVector(findWinTvec, a, 2) & 0xFFFFu);
+            outW = mem.read32(winOutAddr);
+            return part;
+        };
+
+        // 1. noGrowDocProc (procID=4) must NEVER return inGrow (5)
+        uint32_t noGrowWin = makeWin({40, 40, 200, 240}, 4);
+        ASSERT_NE(noGrowWin, 0u);
+        uint32_t hit = 0;
+        EXPECT_EQ(findAt(232, 192, hit), 3); // inContent, NOT inGrow
+        EXPECT_EQ(hit, noGrowWin);
+
+        // 2. Dialog dBoxProc (procID=1) must NEVER return inGrow (5) or inDrag (4)
+        uint32_t dlgWin = makeWin({60, 60, 220, 260}, 1);
+        ASSERT_NE(dlgWin, 0u);
+        EXPECT_EQ(findAt(252, 212, hit), 3); // inContent
+        EXPECT_EQ(hit, dlgWin);
+
+        // 3. Growable documentProc (procID=0) returns inGrow (5) inside bottom-right 16x16 box
+        uint32_t docWin = makeWin({40, 40, 240, 320}, 0);
+        ASSERT_NE(docWin, 0u);
+        EXPECT_EQ(findAt(312, 232, hit), 5); // inGrow!
+        EXPECT_EQ(hit, docWin);
+        EXPECT_EQ(findAt(304, 224, hit), 5); // top-left pixel of 16x16 grow box
+        EXPECT_EQ(findAt(303, 232, hit), 3); // 1px left of grow box -> inContent
+        EXPECT_EQ(findAt(312, 223, hit), 3); // 1px above grow box -> inContent
+
+        // 4. Growable zoomDocProc (procID=8) in front returns inGrow (5); background docWin returns inContent (3)
+        uint32_t zoomWin = makeWin({50, 340, 250, 560}, 8);
+        ASSERT_NE(zoomWin, 0u);
+        EXPECT_EQ(findAt(552, 242, hit), 5); // zoomWin is front -> inGrow
+        EXPECT_EQ(hit, zoomWin);
+        EXPECT_EQ(findAt(312, 232, hit), 3); // docWin is inactive behind zoomWin -> inContent
+        EXPECT_EQ(hit, docWin);
+
+        // 5. Synchronous GrowWindow bBox clamping & unchanged-size == 0 checks
+        // zoomWin is 220x200 at (left=340, top=50); bBox = {minH=80, minW=100, maxH=260, maxW=280}
+        mem.writeRect(bBoxAddr, {80, 100, 260, 280});
+        uint32_t startPt = (static_cast<uint32_t>(242u) << 16) | 552u;
+
+        // Unchanged position -> returns 0
+        tb.postMouseUp(552, 242);
+        uint32_t gArgs[3] = {zoomWin, startPt, bBoxAddr};
+        EXPECT_EQ(cpu.callTVector(growWinTvec, gArgs, 3), 0u);
+
+        // Drag far beyond maxW/maxH -> clamped to bBox max (280x260)
+        tb.postMouseUp(900, 900);
+        uint32_t maxRes = cpu.callTVector(growWinTvec, gArgs, 3);
+        EXPECT_EQ(maxRes & 0xFFFFu, 280u);
+        EXPECT_EQ((maxRes >> 16) & 0xFFFFu, 260u);
+
+        // Drag far below minW/minH -> clamped to bBox min (100x80)
+        tb.postMouseUp(100, 100);
+        uint32_t minRes = cpu.callTVector(growWinTvec, gArgs, 3);
+        EXPECT_EQ(minRes & 0xFFFFu, 100u);
+        EXPECT_EQ((minRes >> 16) & 0xFFFFu, 80u);
+
+        // SizeWindow with fUpdate=false does NOT queue an updateEvt after initial updates are drained
+        uint32_t wneArgs[4] = {0xFFFFu, evtAddr, 0u, 0u};
+        for (int i = 0; i < 8; ++i) cpu.callTVector(wneTvec, wneArgs, 4); // drain initial updateEvts
+        uint32_t swNoUpd[4] = {zoomWin, 250u, 210u, 0u};
+        cpu.callTVector(sizeWinTvec, swNoUpd, 4);
+        EXPECT_EQ(cpu.callTVector(wneTvec, wneArgs, 4), 0u);
+        EXPECT_EQ(mem.readRect(zoomWin + 16u).width(), 250);
+        EXPECT_EQ(mem.readRect(zoomWin + 16u).height(), 210);
+    }
+
+    // -------------------------------------------------------------------------
+    // Part B: End-to-End Interactive Cooperative Multi-Frame GrowWindow Drag,
+    //         XOR Preview Outline & Clean Restoration, SizeWindow Regions,
+    //         updateEvt Delivery, and DrawGrowIcon Pixel Rendering!
+    // -------------------------------------------------------------------------
+    tb.reset();
+    mem.resetAppHeap();
+    cpu.reset();
+    qd.setDisplayMode(640, 480, 8);
+    qd.setColorMode(true);
+
+    // Data section layout (relative to TOC r2):
+    //   +0:   main TVector {codeOff=0, tocOff=0}
+    //   +8..+64: 15 imports (TOC offsets +8, +12, ..., +64)
+    //   +80:  window bounds {40, 40, 240, 320} (280x200)
+    //   +88:  Pascal title "\pGrowApp"
+    //   +104: bBox {80, 100, 360, 460} (minH=80, minW=100, maxH=360, maxW=460)
+    //   +112: EventRecord (16 bytes: +112 what, +114 msg, +118 when, +122 where, +126 mods)
+    //   +132: whichWin (4 bytes)
+    //   +136: savedWinPtr (4 bytes)
+    //   +140: lastGrowRes (4 bytes)
+    //   +144: updateCount (4 bytes)
+    //   +148: lastFindPart (4 bytes)
+    SyntheticPEFSpec spec;
+    spec.imports = {
+        {"InterfaceLib", "InitGraf",      kPEFTVectorSymbol}, // +8
+        {"InterfaceLib", "InitWindows",   kPEFTVectorSymbol}, // +12
+        {"InterfaceLib", "NewCWindow",    kPEFTVectorSymbol}, // +16
+        {"InterfaceLib", "SetPort",       kPEFTVectorSymbol}, // +20
+        {"InterfaceLib", "WaitNextEvent", kPEFTVectorSymbol}, // +24
+        {"InterfaceLib", "FindWindow",    kPEFTVectorSymbol}, // +28
+        {"InterfaceLib", "GrowWindow",    kPEFTVectorSymbol}, // +32
+        {"InterfaceLib", "SizeWindow",    kPEFTVectorSymbol}, // +36
+        {"InterfaceLib", "BeginUpdate",   kPEFTVectorSymbol}, // +40
+        {"InterfaceLib", "EraseRect",     kPEFTVectorSymbol}, // +44
+        {"InterfaceLib", "DrawGrowIcon",  kPEFTVectorSymbol}, // +48
+        {"InterfaceLib", "EndUpdate",     kPEFTVectorSymbol}, // +52
+        {"InterfaceLib", "qd",            kPEFDataSymbol}     // +56
+    };
+    spec.dataBytes.resize(256, 0);
+    auto put16Data = [&](size_t off, uint16_t v) {
+        spec.dataBytes[off]     = static_cast<uint8_t>(v >> 8);
+        spec.dataBytes[off + 1] = static_cast<uint8_t>(v & 0xFF);
+    };
+    // +80: bounds {40, 40, 240, 320}
+    put16Data(80, 40); put16Data(82, 40); put16Data(84, 240); put16Data(86, 320);
+    // +88: "\pGrowApp"
+    const char* title = "GrowApp";
+    spec.dataBytes[88] = static_cast<uint8_t>(std::strlen(title));
+    std::memcpy(&spec.dataBytes[89], title, std::strlen(title));
+    // +104: bBox {80, 100, 360, 460}
+    put16Data(104, 80); put16Data(106, 100); put16Data(108, 360); put16Data(110, 460);
+
+    spec.dataRelocs = {0x4600u, 0x4A0Cu}; // +0 DSC2, +8..+56 SYMR count=13 (0x4A00 | 12)
+
+    // Assemble PPC event loop with branch patching
+    std::vector<uint32_t> code = {
+        mflr(0), stw(0, 8, 1), stwu(1, -64, 1),
+        // InitGraf(&qd.thePort)
+        lwz(3, 56, 2), addi(3, 3, 202),
+    };
+    emitCallImport(code, 8);  // InitGraf
+    emitCallImport(code, 12); // InitWindows
+    // win = NewCWindow(0, r2+80, r2+88, true, 0, -1, true, 0)
+    code.push_back(li(3, 0));
+    code.push_back(addi(4, 2, 80));
+    code.push_back(addi(5, 2, 88));
+    code.push_back(li(6, 1));
+    code.push_back(li(7, 0));
+    code.push_back(li(8, -1));
+    code.push_back(li(9, 1));
+    code.push_back(li(10, 0));
+    emitCallImport(code, 16); // NewCWindow -> r3 = winPtr
+    code.push_back(stw(3, 136, 2)); // savedWinPtr = r3
+    emitCallImport(code, 20); // SetPort(winPtr)
+
+    // eventLoop:
+    size_t loopIdx = code.size();
+    code.push_back(li(3, -1));          // everyEvent (0xFFFF)
+    code.push_back(addi(4, 2, 112));    // &evt
+    code.push_back(li(5, 10));          // sleep = 10
+    code.push_back(li(6, 0));           // mouseRgn = NULL
+    emitCallImport(code, 24);           // WaitNextEvent -> r3 = bool
+    code.push_back(cmpwi(0, 3, 0));
+    size_t brLoopIfNull = code.size();
+    code.push_back(nop());              // beq eventLoop
+
+    // r20 = evt.what (uint16 at r2+112)
+    code.push_back(lhz(20, 112, 2));
+    // Check mouseDown (1)
+    code.push_back(cmpwi(0, 20, 1));
+    size_t brCheckUpdate = code.size();
+    code.push_back(nop());              // bne checkUpdate
+
+    // mouseDown: part = FindWindow(evt.where, &whichWin)
+    code.push_back(lwz(3, 122, 2));
+    code.push_back(addi(4, 2, 132));
+    emitCallImport(code, 28);           // FindWindow
+    code.push_back(stw(3, 148, 2));     // lastFindPart = part
+    code.push_back(cmpwi(0, 3, 5));     // inGrow (5)?
+    size_t brLoopAfterFind = code.size();
+    code.push_back(nop());              // bne eventLoop
+
+    // inGrow: growRes = GrowWindow(whichWin, evt.where, &bBox)
+    code.push_back(lwz(3, 132, 2));
+    code.push_back(lwz(4, 122, 2));
+    code.push_back(addi(5, 2, 104));
+    emitCallImport(code, 32);           // GrowWindow -> r3 = (newH<<16)|newW
+    code.push_back(stw(3, 140, 2));     // lastGrowRes = r3
+    code.push_back(cmpwi(0, 3, 0));
+    size_t brLoopIfZeroGrow = code.size();
+    code.push_back(nop());              // beq eventLoop
+
+    // SizeWindow(whichWin, r3 & 0xFFFF, r3 >> 16, true)
+    code.push_back(mr(21, 3));
+    code.push_back(lwz(3, 132, 2));
+    code.push_back(andi_(4, 21, 0xFFFFu));
+    code.push_back(rlwinm(5, 21, 16, 16, 31));
+    code.push_back(li(6, 1));           // fUpdate = true
+    emitCallImport(code, 36);           // SizeWindow
+    size_t brBackFromGrow = code.size();
+    code.push_back(nop());              // b eventLoop
+
+    // checkUpdate:
+    size_t checkUpdateIdx = code.size();
+    code.push_back(cmpwi(0, 20, 6));    // updateEvt (6)?
+    size_t brLoopNotUpd = code.size();
+    code.push_back(nop());              // bne eventLoop
+
+    // BeginUpdate(win); SetPort(win); EraseRect(&win->portRect); DrawGrowIcon(win); EndUpdate(win); ++updateCount
+    code.push_back(lwz(22, 114, 2));    // r22 = evt.message (winPtr)
+    code.push_back(mr(3, 22));
+    emitCallImport(code, 40);           // BeginUpdate
+    code.push_back(mr(3, 22));
+    emitCallImport(code, 20);           // SetPort
+    code.push_back(addi(3, 22, 16));    // &win->portRect
+    emitCallImport(code, 44);           // EraseRect
+    code.push_back(mr(3, 22));
+    emitCallImport(code, 48);           // DrawGrowIcon
+    code.push_back(mr(3, 22));
+    emitCallImport(code, 52);           // EndUpdate
+    code.push_back(lwz(23, 144, 2));
+    code.push_back(addi(23, 23, 1));
+    code.push_back(stw(23, 144, 2));    // ++updateCount
+    size_t brBackFromUpd = code.size();
+    code.push_back(nop());              // b eventLoop
+
+    // Patch branches
+    auto relOff = [](size_t from, size_t to) -> int16_t {
+        return static_cast<int16_t>((static_cast<int32_t>(to) - static_cast<int32_t>(from)) * 4);
+    };
+    code[brLoopIfNull]     = beq(relOff(brLoopIfNull, loopIdx));
+    code[brCheckUpdate]    = bne(relOff(brCheckUpdate, checkUpdateIdx));
+    code[brLoopAfterFind]  = bne(relOff(brLoopAfterFind, loopIdx));
+    code[brLoopIfZeroGrow] = beq(relOff(brLoopIfZeroGrow, loopIdx));
+    code[brBackFromGrow]   = b(relOff(brBackFromGrow, loopIdx));
+    code[brLoopNotUpd]     = bne(relOff(brLoopNotUpd, loopIdx));
+    code[brBackFromUpd]    = b(relOff(brBackFromUpd, loopIdx));
+
+    spec.codeInsns = std::move(code);
+    std::vector<uint8_t> pef = buildSyntheticPEF(spec);
+    ResourceFork rsrc;
+    rsrc.addResource(fourCC("cfrg"), 0, buildCfrgResource(0u, static_cast<uint32_t>(pef.size()), "GrowApp"));
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("GrowApp", pef, rsrc, err)) << err;
+    uint32_t dataBase = tb.loadedFragment().sections[1].loadedAddr;
+
+    // Frame 0: boot, create window, handle initial updateEvt + DrawGrowIcon
+    tb.tickFrame(200000);
+    ASSERT_FALSE(tb.isAppCrashed()) << tb.formatDiagnostics();
+    ASSERT_TRUE(tb.isAppRunning());
+    uint32_t winPtr = mem.read32(dataBase + 136u);
+    ASSERT_NE(winPtr, 0u);
+    EXPECT_EQ(mem.read32(dataBase + 144u), 1u); // Initial updateEvt delivered
+
+    // Snapshot VRAM outside the window (at x=419, y=100 where the resized right edge will appear)
+    std::vector<uint8_t> vramBeforeDrag(mem.vram(), mem.vram() + 640u * 480u);
+
+    // Frame 1: Mouse down in 16x16 bottom-right grow box (312, 232) -> cooperatively yields inside GrowWindow!
+    tb.postMouseDown(312, 232);
+    tb.tickFrame(200000);
+    EXPECT_FALSE(tb.isAppCrashed()) << tb.formatDiagnostics();
+    EXPECT_EQ(mem.read32(dataBase + 148u), 5u); // FindWindow returned inGrow (5)!
+    EXPECT_EQ(mem.read32(dataBase + 140u), 0u); // Still dragging (GrowWindow has not returned yet!)
+
+    // Verify XOR outline was drawn while button is held
+    int xorDiffsFrame1 = 0;
+    for (size_t i = 0; i < vramBeforeDrag.size(); ++i) {
+        if (mem.vram()[i] != vramBeforeDrag[i]) ++xorDiffsFrame1;
+    }
+    EXPECT_GT(xorDiffsFrame1, 100);
+
+    // Frame 2: Drag +100px right, +80px down -> preview moves to 380x280 ({40, 40, 320, 420})!
+    tb.postMouseMove(412, 312, true);
+    tb.tickFrame(200000);
+    EXPECT_EQ(mem.read32(dataBase + 140u), 0u); // Still holding mouse button
+    // Verify pixels along the new right preview edge (x=419, y=40..319) have XOR marks
+    int newEdgeXorCount = 0;
+    for (int y = 40; y < 320; ++y) {
+        if (mem.vram()[y * 640 + 419] != vramBeforeDrag[y * 640 + 419]) ++newEdgeXorCount;
+    }
+    EXPECT_GT(newEdgeXorCount, 50);
+
+    // Frame 3: Release mouse at (412, 312) -> GrowWindow erases XOR outline & returns (280<<16)|380,
+    // app calls SizeWindow(win, 380, 280, true) -> next frame delivers updateEvt & calls DrawGrowIcon!
+    tb.postMouseUp(412, 312);
+    tb.tickFrame(200000);
+    tb.tickFrame(200000);
+    EXPECT_FALSE(tb.isAppCrashed()) << tb.formatDiagnostics();
+    EXPECT_EQ(mem.read32(dataBase + 140u), (280u << 16) | 380u);
+
+    // Verify SizeWindow updated portRect, PixMap bounds, visRgn, strucRgn, contRgn, and queued updateEvt!
+    MacRect pr = mem.readRect(winPtr + 16u);
+    EXPECT_EQ(pr.top, 0);
+    EXPECT_EQ(pr.left, 0);
+    EXPECT_EQ(pr.bottom, 280);
+    EXPECT_EQ(pr.right, 380);
+
+    uint32_t pm = mem.derefHandle(mem.read32(winPtr + 2u));
+    ASSERT_NE(pm, 0u);
+    MacRect pmBounds = mem.readRect(pm + 6u);
+    EXPECT_EQ(pmBounds.top, -40);
+    EXPECT_EQ(pmBounds.left, -40);
+    EXPECT_EQ(pmBounds.bottom, 440);
+    EXPECT_EQ(pmBounds.right, 600);
+
+    auto readRgnBBox = [&](uint32_t rgnH) -> MacRect {
+        uint32_t p = mem.derefHandle(rgnH);
+        return p ? mem.readRect(p + 2u) : MacRect{};
+    };
+    MacRect visBBox   = readRgnBBox(mem.read32(winPtr + 24u));
+    MacRect strucBBox = readRgnBBox(mem.read32(winPtr + 114u));
+    MacRect contBBox  = readRgnBBox(mem.read32(winPtr + 118u));
+    EXPECT_EQ(visBBox.width(), 380);
+    EXPECT_EQ(visBBox.height(), 280);
+    EXPECT_EQ(contBBox.top, 40);
+    EXPECT_EQ(contBBox.left, 40);
+    EXPECT_EQ(contBBox.bottom, 320);
+    EXPECT_EQ(contBBox.right, 420);
+    EXPECT_EQ(strucBBox.top, 21);
+    EXPECT_EQ(strucBBox.left, 39);
+    EXPECT_EQ(strucBBox.bottom, 321);
+    EXPECT_EQ(strucBBox.right, 421);
+
+    // Verify SizeWindow(fUpdate=true) delivered a second updateEvt and DrawGrowIcon rendered
+    // the 16x16 grow box + scrollbar separator lines at the new corner (global x=404..419, y=304..319)!
+    EXPECT_GE(mem.read32(dataBase + 144u), 2u);
+    // Vertical scrollbar separator line at global x = 40 + 380 - 16 = 404, y = 100 -> black (index 255)
+    EXPECT_EQ(mem.vram()[100 * 640 + 404], 255u);
+    // Horizontal scrollbar separator line at global y = 40 + 280 - 16 = 304, x = 100 -> black (index 255)
+    EXPECT_EQ(mem.vram()[304 * 640 + 100], 255u);
+    // Inner overlapping grow-box square pixel at global (404+3, 304+3) = (407, 307) -> black (index 255)
+    EXPECT_EQ(mem.vram()[307 * 640 + 407], 255u);
+    // Interior of front square at global (404+7, 304+7) = (411, 311) -> white (index 0)
+    EXPECT_EQ(mem.vram()[311 * 640 + 411], 0u);
+    // Bottom-right corner of front square at global (404+12, 304+12) = (416, 316) -> black (index 255)
+    EXPECT_EQ(mem.vram()[316 * 640 + 416], 255u);
+}
+
 // =========================================================================
 // 4. PowerPC Performance Benchmark Harness (MIPS across 5 workloads)
 // =========================================================================

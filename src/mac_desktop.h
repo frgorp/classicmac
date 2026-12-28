@@ -43,6 +43,7 @@ struct DeskWindow {
     int volumeIndex = -1; // For FinderVolume
     int selectedItem = -1;
     int scrollY = 0;      // Vertical scroll offset (px) for Finder, SimpleText, Stickies
+    int scrollX = 0;      // Horizontal scroll offset (px) for resizable Finder/document windows
 };
 
 struct DesktopIcon {
@@ -146,6 +147,19 @@ public:
     ArchPref archPref() const { return archPref_; }
     static void setDefaultArchPref(ArchPref pref);
     static ArchPref defaultArchPref();
+    static void setDefaultArchPrefFromCli(bool fromCli);
+    static bool defaultArchPrefFromCli();
+
+    // Window state & geometry inspection (for UI & tests)
+    const std::vector<DeskWindow>& windows() const { return windows_; }
+    const DeskWindow* activeWindow() const { return windows_.empty() ? nullptr : &windows_.back(); }
+    bool isResizingWindow() const { return resizeWinId_ >= 0; }
+    bool windowHasGrowBox(const DeskWindow& w) const;
+    MacRect windowGrowRect(const DeskWindow& w) const;
+    bool windowHasVScrollBar(const DeskWindow& w) const;
+    MacRect windowVScrollRect(const DeskWindow& w) const;
+    bool windowHasHScrollBar(const DeskWindow& w) const;
+    MacRect windowHScrollRect(const DeskWindow& w) const;
     void setColorMode(bool enabled) { qd_.setColorMode(enabled); render(); }
     bool colorMode() const { return qd_.colorMode(); }
     void setHiResMode(bool hiRes);
@@ -193,16 +207,24 @@ private:
     int openMenu_ = -1;     // -1=none, 0=Apple, 1=File, 2=Edit, 3=View, 4=Special
     int hoverMenuItem_ = -1;
 
-    // Window & scrollbar dragging state
+    // Window, resize & scrollbar dragging state
     int dragWinId_ = -1;
     int dragOffX_ = 0;
     int dragOffY_ = 0;
+    int resizeWinId_ = -1;
+    int resizeOffX_ = 0;
+    int resizeOffY_ = 0;
     int dragIconIdx_ = -1;
     int dragScrollWinId_ = -1;
     int dragScrollGrabY_ = 0;
     int holdScrollWinId_ = -1;
     int holdScrollPart_ = 0; // 1=upArrow, 2=downArrow, 3=pageUp, 4=pageDown
     int holdScrollTimer_ = 0;
+    int dragHScrollWinId_ = -1;
+    int dragHScrollGrabX_ = 0;
+    int holdHScrollWinId_ = -1;
+    int holdHScrollPart_ = 0; // 1=leftArrow, 2=rightArrow, 3=pageLeft, 4=pageRight
+    int holdHScrollTimer_ = 0;
 
     std::vector<DesktopIcon> desktopIcons_;
     std::vector<DeskWindow> windows_;
@@ -349,14 +371,17 @@ private:
     void handleAboutClick(const DeskWindow& w, int lx, int ly);
     void handleTeachTextClick(const DeskWindow& w, int lx, int ly);
 
-    // Scrollbar & text layout helpers
-    bool windowHasVScrollBar(const DeskWindow& w) const;
-    MacRect windowVScrollRect(const DeskWindow& w) const;
+    // Scrollbar, resize & text layout helpers
+    void getWindowMinSize(const DeskWindow& w, int& minW, int& minH) const;
     void getWindowScrollMetrics(const DeskWindow& w, int& scrollPos, int& maxScroll, int& pageSize) const;
     void setWindowScrollY(DeskWindow& w, int newScrollY);
     void scrollWindowBy(DeskWindow& w, int deltaY);
     bool handleVScrollBarDown(DeskWindow& w, int gx, int gy);
     void handleVScrollBarDrag(DeskWindow& w, int gy);
+    void getWindowHScrollMetrics(const DeskWindow& w, int& scrollPos, int& maxScroll, int& pageSize) const;
+    void setWindowScrollX(DeskWindow& w, int newScrollX);
+    bool handleHScrollBarDown(DeskWindow& w, int gx, int gy);
+    void handleHScrollBarDrag(DeskWindow& w, int gx);
     int computeWrappedTextHeight(const std::string& text, int16_t fontId, int maxX) const;
     size_t moveTextCursorVertically(const std::string& text, size_t cursor, int dir, int16_t fontId, int maxX) const;
     size_t hitTestTextCursor(const std::string& text, int clickX, int clickY, int16_t fontId, int startY, int maxX, int scrollY) const;

@@ -9,6 +9,7 @@ struct EmulatorConfig {
     // [display]
     bool colorMode = true;
     bool hiResMode = true;
+    bool force640x480 = false;
     int scale = 2;
     bool dynamicScale = true;
     bool sharpScale = true;
@@ -19,6 +20,10 @@ struct EmulatorConfig {
     bool crtPreset = false;
     bool scanlines = false;
     std::string customShaderFile;
+
+    // [cpu]
+    bool turboSpeed = true;
+    std::string cpuArch = "auto"; // "auto" | "ppc" | "68k"
 
     // [audio]
     bool muteAudio = false;

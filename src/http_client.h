@@ -9,6 +9,7 @@ namespace mac {
 
 struct HttpResponse {
     bool ok = false;
+    bool fromCache = false;
     int statusCode = 0;
     std::string finalUrl;
     std::string contentType;

@@ -280,6 +280,7 @@ add_executable(test_classicmac
     tests/test_ppc.cpp
     tests/test_browser_rendering.cpp
     tests/test_toolbox_apps.cpp
+    tests/test_desktop_os755.cpp
 )
 target_link_libraries(test_classicmac PRIVATE classicmac_core GTest::gtest_main)
 if(WIN32)

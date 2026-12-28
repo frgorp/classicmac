@@ -7,6 +7,7 @@
 #include "mac_audio.h"
 #include "m68k_asm.h"
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <vector>
 
@@ -605,6 +606,365 @@ TEST(ToolboxAppsTest, KeyMapBitVfsPersistenceAndStandardFileRoundTrip) {
     }
 
     fs::remove_all(tmpDir, ec);
+}
+
+TEST(ToolboxAppsTest, FindWindowGrowBoxHitTesting) {
+    // Verifies _FindWindow (0xA92C) returns inGrow (5) on the bottom-right 16x16 grow box
+    // for procID=0 (documentProc) & procID=8 (zoomDocProc), and inContent (3) outside the
+    // grow box or for non-growable procIDs (4=noGrowDocProc, 1=dBoxProc, 2=plainDBox).
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    auto runCase = [&](int16_t procID, int16_t clickH, int16_t clickV, uint32_t& outHitWin) -> int16_t {
+        tb.reset();
+        mem.reset();
+        M68kAsm a;
+        // Bounds: top=40, left=40, bottom=200, right=240 (200x160)
+        a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+        a.trap(0xA912);               // _InitWindows
+        a.pea_a5(-256);
+        a.moveW_imm_to_sp(40); a.moveW_imm_to_sp(40);
+        a.moveW_imm_to_sp(240); a.moveW_imm_to_sp(200);
+        a.trap(0xA8A7); // _SetRect
+        a.clrL_to_sp();
+        a.clrL_to_sp();               // wStorage = nil
+        a.pea_a5(-256);               // boundsRect
+        a.pea_pc("str_w");            // title
+        a.moveW_imm_to_sp(0x0100);    // visible = true
+        a.moveW_imm_to_sp(procID);    // procID
+        a.moveL_imm_to_sp(0xFFFFFFFFu);
+        a.moveW_imm_to_sp(0x0100);    // goAway = true
+        a.clrL_to_sp();               // refCon
+        a.trap(0xA913);               // _NewWindow
+        a.moveL_from_sp(6);           // D6 = winPtr
+
+        a.clrW_to_sp();
+        uint32_t pt = (static_cast<uint32_t>(static_cast<uint16_t>(clickV)) << 16) |
+                      static_cast<uint16_t>(clickH);
+        a.moveL_imm_to_sp(pt);
+        a.pea_a5(-264);
+        a.trap(0xA92C);               // _FindWindow
+        a.moveW_from_sp(5);           // D5 = partCode
+        a.moveL_a5_d(-264, 4);        // D4 = hitWin
+        a.trap(0xA9F4);               // _ExitToShell
+        a.label("str_w"); a.emitPString("Test");
+
+        ResourceFork rf = a.buildMacApp();
+        std::string err;
+        EXPECT_TRUE(tb.launchApplication("FindWinGrow", rf, err)) << err;
+        for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(20000);
+        EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+        outHitWin = cpu.d[4];
+        EXPECT_EQ(cpu.d[4], cpu.d[6]);
+        return static_cast<int16_t>(cpu.d[5] & 0xFFFFu);
+    };
+
+    uint32_t hit = 0;
+    // Growable documentProc (0): inside grow box [224..240] x [184..200]
+    EXPECT_EQ(runCase(0, 232, 192, hit), inGrow);
+    EXPECT_EQ(runCase(0, 224, 184, hit), inGrow);
+    EXPECT_EQ(runCase(0, 240, 200, hit), inGrow);
+    // Just outside grow box -> inContent
+    EXPECT_EQ(runCase(0, 223, 192, hit), inContent);
+    EXPECT_EQ(runCase(0, 232, 183, hit), inContent);
+    // Growable zoomDocProc (8) -> inGrow
+    EXPECT_EQ(runCase(8, 235, 195, hit), inGrow);
+    // Non-growable windows -> inContent even inside bottom-right 16x16 corner
+    EXPECT_EQ(runCase(4, 232, 192, hit), inContent); // noGrowDocProc
+    EXPECT_EQ(runCase(1, 232, 192, hit), inContent); // dBoxProc
+    EXPECT_EQ(runCase(2, 232, 192, hit), inContent); // plainDBox
+    EXPECT_EQ(runCase(12, 232, 192, hit), inContent); // zoomNoGrow
+}
+
+TEST(ToolboxAppsTest, GrowWindowLiveDragClampingAndSizeWindowRegions) {
+    // Exercises live multi-frame _GrowWindow (0xA92B) drag tracking, XOR preview outline & clean restore,
+    // bBox min/max clamping, unchanged-click returning 0, _SizeWindow (0xA91D) CGrafPort/PixMap + region
+    // updates (+114/+118/+122) + fUpdate updateEvt semantics, and _DrawGrowIcon (0xA904).
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    qd.setColorMode(true);
+
+    // Build a 68k app that creates a Color window at (40,40)-(240,200) (200x160),
+    // runs 4 interactive _GrowWindow drags in sequence storing results into D1..D4,
+    // then exercises _SizeWindow(fUpdate=true) -> _GetNextEvent(updateEvt),
+    // _SizeWindow(fUpdate=false) -> _EventAvail(updateEvt), and _DrawGrowIcon!
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA912);               // _InitWindows
+    a.pea_a5(-256);
+    a.moveW_imm_to_sp(40); a.moveW_imm_to_sp(40);
+    a.moveW_imm_to_sp(240); a.moveW_imm_to_sp(200);
+    a.trap(0xA8A7); // _SetRect
+    a.clrL_to_sp();
+    a.clrL_to_sp();               // wStorage
+    a.pea_a5(-256);               // boundsRect
+    a.pea_pc("str_w");            // title
+    a.moveW_imm_to_sp(0x0100);    // visible
+    a.moveW_imm_to_sp(0);         // procID = documentProc
+    a.moveL_imm_to_sp(0xFFFFFFFFu);
+    a.moveW_imm_to_sp(0x0100);    // goAway
+    a.clrL_to_sp();
+    a.trap(0xAA45);               // _NewCWindow
+    a.moveL_from_sp(7);           // D7 = winPtr
+    a.moveL_d_a5(7, -220);
+    a.moveL_d_to_sp(7);
+    a.trap(0xA873);               // _SetPort(win)
+
+    // Consume initial updateEvt so update state starts clean
+    a.clrW_to_sp();
+    a.moveW_imm_to_sp(static_cast<int16_t>(1 << updateEvt));
+    a.pea_a5(-240);
+    a.trap(0xA970); // _GetNextEvent
+    a.tstW_from_sp();
+
+    // Prepare bBox at -300(A5): minW(left)=100, minH(top)=80, maxW(right)=340, maxH(bottom)=250
+    a.pea_a5(-300);
+    a.moveW_imm_to_sp(100); a.moveW_imm_to_sp(80);
+    a.moveW_imm_to_sp(340); a.moveW_imm_to_sp(250);
+    a.trap(0xA8A7); // _SetRect
+
+    auto emitWaitAndGrow = [&](const char* lbl, int dstReg) {
+        a.label(lbl);
+        a.clrW_to_sp();
+        a.moveW_imm_to_sp(static_cast<int16_t>(1 << mouseDown));
+        a.pea_a5(-240);
+        a.trap(0xA970); // _GetNextEvent
+        a.tstW_from_sp();
+        a.beq(lbl);
+        a.clrL_to_sp();
+        a.moveL_a5_to_sp(-220); // win
+        a.moveL_a5_to_sp(-230); // event.where
+        a.pea_a5(-300);         // &bBox
+        a.trap(0xA92B);         // _GrowWindow
+        a.moveL_from_sp(dstReg);
+    };
+
+    emitWaitAndGrow("wait_g1", 1); // D1 = normal drag (+60, +40) -> 260x200
+    emitWaitAndGrow("wait_g2", 2); // D2 = clamp max -> 340x250
+    emitWaitAndGrow("wait_g3", 3); // D3 = clamp min -> 100x80
+    emitWaitAndGrow("wait_g4", 4); // D4 = no-move click -> 0
+
+    // Apply _SizeWindow(win, 260, 200, fUpdate=true)
+    a.moveL_a5_to_sp(-220);
+    a.moveW_imm_to_sp(260);
+    a.moveW_imm_to_sp(200);
+    a.moveW_imm_to_sp(0x0100);
+    a.trap(0xA91D); // _SizeWindow
+    // Check that updateEvt is queued!
+    a.clrW_to_sp();
+    a.moveW_imm_to_sp(static_cast<int16_t>(1 << updateEvt));
+    a.pea_a5(-240);
+    a.trap(0xA970); // _GetNextEvent -> -240(A5) gets updateEvt
+    a.moveW_from_sp(5); // D5 = gotUpdateAfterTrue (0x0100)
+    a.moveL_a5_d(-238, 6); // D6 = updateEvt.message (should == winPtr)
+
+    // Store snapshot of updateRgn & contRgn after fUpdate=true, then wait for a mouseDown
+    // trigger before calling _SizeWindow(fUpdate=false) so host test can inspect RAM cleanly!
+    a.label("wait_sz2");
+    a.clrW_to_sp();
+    a.moveW_imm_to_sp(static_cast<int16_t>(1 << mouseDown));
+    a.pea_a5(-240);
+    a.trap(0xA970);
+    a.tstW_from_sp();
+    a.beq("wait_sz2");
+
+    // Apply _SizeWindow(win, 220, 170, fUpdate=false)
+    a.moveL_a5_to_sp(-220);
+    a.moveW_imm_to_sp(220);
+    a.moveW_imm_to_sp(170);
+    a.moveW_imm_to_sp(0x0000);
+    a.trap(0xA91D); // _SizeWindow
+    // Check _EventAvail(updateMask): must be false (0x0000)!
+    a.clrW_to_sp();
+    a.moveW_imm_to_sp(static_cast<int16_t>(1 << updateEvt));
+    a.pea_a5(-240);
+    a.trap(0xA971); // _EventAvail
+    a.moveW_from_sp(0); // D0 = gotUpdateAfterFalse (0x0000)
+
+    // Exercise _DrawGrowIcon(win)
+    a.moveL_a5_to_sp(-220);
+    a.trap(0xA904); // _DrawGrowIcon
+    a.trap(0xA9F4); // _ExitToShell
+    a.label("str_w"); a.emitPString("GrowTest");
+
+    ResourceFork rf = a.buildMacApp();
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("GrowWindowTest", rf, err)) << err;
+    for (int f = 0; f < 3; ++f) tb.tickFrame(20000);
+
+    // Drag 1: Live multi-frame resize from (232,192) -> (292,232) (+60, +40) => 260x200
+    std::vector<uint8_t> fbBefore(mem.framebuffer(), mem.framebuffer() + mem.screenRowBytes() * mem.screenHeight());
+    tb.postMouseDown(232, 192, 0);
+    tb.tickFrame(20000); // enters _GrowWindow & draws initial XOR outline
+    tb.postMouseMove(292, 232, true);
+    tb.tickFrame(20000); // updates XOR outline at 260x200
+    // Verify XOR preview modified screen pixels during drag
+    bool outlineVisible = false;
+    for (size_t i = 0; i < fbBefore.size(); ++i) {
+        if (mem.framebuffer()[i] != fbBefore[i]) { outlineVisible = true; break; }
+    }
+    EXPECT_TRUE(outlineVisible);
+    tb.postMouseUp(292, 232, 0);
+    tb.tickFrame(20000); // finishes drag & erases XOR outline cleanly!
+    EXPECT_EQ(std::memcmp(mem.framebuffer(), fbBefore.data(), fbBefore.size()), 0);
+    EXPECT_EQ(cpu.d[1], (200u << 16) | 260u);
+
+    // Drag 2: Exceed max bBox (drag to 500, 340) -> clamped to maxW=340, maxH=250
+    tb.postMouseDown(232, 192, 0);
+    tb.tickFrame(20000);
+    tb.postMouseMove(500, 340, true);
+    tb.tickFrame(20000);
+    tb.postMouseUp(500, 340, 0);
+    tb.tickFrame(20000);
+    EXPECT_EQ(cpu.d[2], (250u << 16) | 340u);
+
+    // Drag 3: Below min bBox (drag to 50, 50) -> clamped to minW=100, minH=80
+    tb.postMouseDown(232, 192, 0);
+    tb.tickFrame(20000);
+    tb.postMouseMove(50, 50, true);
+    tb.tickFrame(20000);
+    tb.postMouseUp(50, 50, 0);
+    tb.tickFrame(20000);
+    EXPECT_EQ(cpu.d[3], (80u << 16) | 100u);
+
+    // Drag 4: Click and release without moving -> returns 0
+    tb.postMouseDown(232, 192, 0);
+    tb.tickFrame(20000);
+    tb.postMouseUp(232, 192, 0);
+    for (int f = 0; f < 3; ++f) tb.tickFrame(20000);
+    EXPECT_EQ(cpu.d[4], 0u);
+
+    // Verify _SizeWindow(win, 260, 200, true) updated CGrafPort, PixMap bounds, regions, and queued updateEvt!
+    uint32_t winPtr = cpu.d[7] & 0x00FFFFFFu;
+    ASSERT_NE(winPtr, 0u);
+    EXPECT_EQ(cpu.d[5] & 0xFF00u, 0x0100u);
+    EXPECT_EQ(cpu.d[6] & 0x00FFFFFFu, winPtr);
+
+    MacRect portR = mem.readRect(winPtr + 16);
+    EXPECT_EQ(portR.top, 0); EXPECT_EQ(portR.left, 0);
+    EXPECT_EQ(portR.bottom, 200); EXPECT_EQ(portR.right, 260);
+
+    uint32_t visRgn = mem.read32(winPtr + 24);
+    MacRect vr = mem.readRect(mem.derefHandle(visRgn) + 2);
+    EXPECT_EQ(vr.bottom, 200); EXPECT_EQ(vr.right, 260);
+
+    // CGrafPort portPixMap->bounds updated
+    ASSERT_EQ(mem.read16(winPtr + 6) & 0xC000u, 0xC000u);
+    uint32_t pm = mem.derefHandle(mem.read32(winPtr + 2));
+    ASSERT_NE(pm, 0u);
+    MacRect pmBounds = mem.readRect(pm + 6);
+    EXPECT_EQ(pmBounds.top, -40);
+    EXPECT_EQ(pmBounds.left, -40);
+    EXPECT_EQ(pmBounds.bottom, static_cast<int16_t>(mem.screenHeight() - 40));
+    EXPECT_EQ(pmBounds.right, static_cast<int16_t>(mem.screenWidth() - 40));
+
+    // WindowRecord strucRgn (+114), contRgn (+118), updateRgn (+122)
+    MacRect strucR = mem.readRect(mem.derefHandle(mem.read32(winPtr + 114)) + 2);
+    EXPECT_EQ(strucR.top, 21); EXPECT_EQ(strucR.left, 39);
+    EXPECT_EQ(strucR.bottom, 241); EXPECT_EQ(strucR.right, 301);
+
+    MacRect contR = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118)) + 2);
+    EXPECT_EQ(contR.top, 40); EXPECT_EQ(contR.left, 40);
+    EXPECT_EQ(contR.bottom, 240); EXPECT_EQ(contR.right, 300);
+
+    MacRect updR = mem.readRect(mem.derefHandle(mem.read32(winPtr + 122)) + 2);
+    EXPECT_EQ(updR.top, 40); EXPECT_EQ(updR.left, 40);
+    EXPECT_EQ(updR.bottom, 240); EXPECT_EQ(updR.right, 300);
+
+    // Trigger second _SizeWindow(220, 170, fUpdate=false) + _DrawGrowIcon
+    tb.postMouseDown(100, 100, 0);
+    tb.postMouseUp(100, 100, 0);
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(20000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_EQ(cpu.d[0] & 0xFF00u, 0x0000u); // fUpdate=false did NOT queue updateEvt!
+
+    MacRect portR2 = mem.readRect(winPtr + 16);
+    EXPECT_EQ(portR2.right, 220);
+    EXPECT_EQ(portR2.bottom, 170);
+    MacRect contR2 = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118)) + 2);
+    EXPECT_EQ(contR2.right, 260);
+    EXPECT_EQ(contR2.bottom, 210);
+
+    // Verify _DrawGrowIcon rendered pixels in the bottom-right 16x16 grow box (244..260, 194..210)
+    int growDarkPixels = 0;
+    for (int y = 194; y < 210; ++y) {
+        for (int x = 244; x < 260; ++x) {
+            if (qd.getPixelGlobal(x, y)) ++growDarkPixels;
+        }
+    }
+    EXPECT_GT(growDarkPixels, 30);
+}
+
+TEST(ToolboxAppsTest, MacWeb68kGrowBoxInteractiveResize) {
+    // End-to-end test of 68k MacWeb (--run-demo browser) bottom-right grow-box resizing:
+    // Verifies FindWindow -> inGrow -> GrowWindow live drag -> SizeWindow -> dynamic layout & redraw!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    MacDesktop desktop(mem, cpu, qd, tb);
+    desktop.reset(true);
+
+    ASSERT_TRUE(desktop.launchBuiltin68kApp("browser"));
+    ASSERT_TRUE(tb.isAppRunning());
+    for (int f = 0; f < 6; ++f) desktop.tick();
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+
+    uint32_t winPtr = mem.read32(lm::WindowList) & 0x00FFFFFFu;
+    ASSERT_NE(winPtr, 0u);
+    MacRect initPort = mem.readRect(winPtr + 16);
+    MacRect initCont = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118)) + 2);
+    ASSERT_GT(initPort.width(), 400);
+    ASSERT_GT(initPort.height(), 250);
+
+    // Click MacWeb's bottom-right grow box and drag inward (-120, -80)
+    int startX = initCont.right - 6;
+    int startY = initCont.bottom - 6;
+    int dragX  = startX - 120;
+    int dragY  = startY - 80;
+    desktop.onMouseDown(startX, startY, false, false, false);
+    desktop.tick();
+    desktop.onMouseMove(dragX, dragY, true);
+    desktop.tick();
+    desktop.onMouseUp(dragX, dragY);
+    for (int f = 0; f < 6; ++f) desktop.tick();
+    ASSERT_TRUE(tb.isAppRunning());
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+
+    MacRect shrunkPort = mem.readRect(winPtr + 16);
+    MacRect shrunkCont = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118)) + 2);
+    EXPECT_EQ(shrunkPort.width(), initPort.width() - 120);
+    EXPECT_EQ(shrunkPort.height(), initPort.height() - 80);
+    EXPECT_EQ(shrunkCont.right, initCont.right - 120);
+    EXPECT_EQ(shrunkCont.bottom, initCont.bottom - 80);
+
+    // Now drag outward (+70, +50) from the new bottom-right grow box!
+    int start2X = shrunkCont.right - 6;
+    int start2Y = shrunkCont.bottom - 6;
+    int drag2X  = start2X + 70;
+    int drag2Y  = start2Y + 50;
+    desktop.onMouseDown(start2X, start2Y, false, false, false);
+    desktop.tick();
+    desktop.onMouseMove(drag2X, drag2Y, true);
+    desktop.tick();
+    desktop.onMouseUp(drag2X, drag2Y);
+    for (int f = 0; f < 6; ++f) desktop.tick();
+    ASSERT_TRUE(tb.isAppRunning());
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+
+    MacRect grownPort = mem.readRect(winPtr + 16);
+    EXPECT_EQ(grownPort.width(), shrunkPort.width() + 70);
+    EXPECT_EQ(grownPort.height(), shrunkPort.height() + 50);
+
+    // Exit cleanly via 'q'
+    desktop.onKeyDown('q', 12, false, false);
+    for (int f = 0; f < 6 && tb.isAppRunning(); ++f) desktop.tick();
+    EXPECT_FALSE(tb.isAppRunning());
 }
 
 } // namespace

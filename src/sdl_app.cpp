@@ -378,9 +378,16 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     // Load persisted user settings from classicmac.ini (if present), then apply explicit CLI overrides
     EmulatorConfig cfg;
     if (cfg.loadFromFile(configPath_)) {
-        if (!opts_.cliSetFastBoot)  opts_.fastBoot  = cfg.fastBoot;
-        if (!opts_.cliSetColorMode) opts_.colorMode = cfg.colorMode;
-        if (!opts_.cliSetHiResMode) opts_.hiResMode = cfg.hiResMode;
+        if (!opts_.cliSetFastBoot)     opts_.fastBoot     = cfg.fastBoot;
+        if (!opts_.cliSetColorMode)    opts_.colorMode    = cfg.colorMode;
+        if (!opts_.cliSetHiResMode)    opts_.hiResMode    = cfg.hiResMode;
+        if (!opts_.cliSetTurboSpeed)   opts_.turboSpeed   = cfg.turboSpeed;
+        if (!opts_.cliSetForce640x480) opts_.force640x480 = cfg.force640x480;
+        if (!MacDesktop::defaultArchPrefFromCli()) {
+            if (cfg.cpuArch == "ppc")      desktop_.setArchPref(ArchPref::PPC);
+            else if (cfg.cpuArch == "68k") desktop_.setArchPref(ArchPref::M68k);
+            else                           desktop_.setArchPref(ArchPref::Auto);
+        }
         if (!opts_.cliSetScale)     scale_          = std::clamp(cfg.scale, 1, 3);
         if (!opts_.cliSetBezel)     bezel_          = cfg.bezel;
         if (!opts_.cliSetCrtPreset) opts_.crtPreset = cfg.crtPreset;
@@ -400,6 +407,8 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
         hostVolumeDir_  = cfg.hostVolumeDir;
         hostVolumeName_ = cfg.hostVolumeName;
     }
+    desktop_.setTurboSpeed(opts_.turboSpeed);
+    desktop_.setForce640x480(opts_.force640x480);
     if (!opts_.sharedDir.empty()) {
         hostVolumeDir_ = opts_.sharedDir;
     }
@@ -843,6 +852,7 @@ void ClassicMacApp::saveConfigNow(bool showNotice) {
     EmulatorConfig cfg;
     cfg.colorMode = desktop_.colorMode();
     cfg.hiResMode = desktop_.hiResMode();
+    cfg.force640x480 = tb_.force640x480();
     cfg.scale = scale_;
     cfg.dynamicScale = dynamicScale_;
     cfg.sharpScale = sharpScale_;
@@ -857,6 +867,10 @@ void ClassicMacApp::saveConfigNow(bool showNotice) {
     cfg.scanlines = scanMod && scanMod->enabled;
     cfg.crtPreset = curvMod && curvMod->enabled;
     cfg.customShaderFile = customShaderPath_;
+    cfg.turboSpeed = desktop_.turboSpeed();
+    cfg.cpuArch = (desktop_.archPref() == ArchPref::PPC)  ? "ppc"
+                : (desktop_.archPref() == ArchPref::M68k) ? "68k"
+                                                          : "auto";
     cfg.muteAudio = audio_.isMuted();
     cfg.volume = audio_.volume();
     cfg.fastBoot = opts_.fastBoot;
@@ -979,6 +993,13 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
         bool alt   = (mod & KMOD_ALT) != 0;
         bool shift = (mod & KMOD_SHIFT) != 0;
         bool gui   = (mod & KMOD_GUI) != 0;
+
+        // Browser DevTools toggle (F12 or Ctrl+Shift+I works globally, even from console input!)
+        if (sym == SDLK_F12 || (ctrl && shift && !alt && sym == SDLK_i)) {
+            showDevToolsWin_ = !showDevToolsWin_;
+            if (showDevToolsWin_) focusDevToolsWin_ = true;
+            return;
+        }
 
         // Global Host & Debug Shortcuts (active from ANY window — main or popped-out tool window —
         // whenever not typing inside an ImGui text input!)
@@ -1195,12 +1216,22 @@ void ClassicMacApp::renderMainMenuBar() {
         bool turbo = desktop_.turboSpeed();
         if (ImGui::MenuItem("Turbo 68k CPU (Full Speed)", nullptr, &turbo)) {
             desktop_.setTurboSpeed(turbo);
+            saveConfigNow(false);
         }
         if (ImGui::BeginMenu("CPU Architecture (Fat Apps)")) {
             ArchPref ap = desktop_.archPref();
-            if (ImGui::MenuItem("Auto (Prefer PowerPC)", nullptr, ap == ArchPref::Auto)) desktop_.setArchPref(ArchPref::Auto);
-            if (ImGui::MenuItem("PowerPC (G3 / PEF)", nullptr, ap == ArchPref::PPC)) desktop_.setArchPref(ArchPref::PPC);
-            if (ImGui::MenuItem("Motorola 68000 / 68020", nullptr, ap == ArchPref::M68k)) desktop_.setArchPref(ArchPref::M68k);
+            if (ImGui::MenuItem("Auto (Prefer PowerPC)", nullptr, ap == ArchPref::Auto)) {
+                desktop_.setArchPref(ArchPref::Auto);
+                saveConfigNow(false);
+            }
+            if (ImGui::MenuItem("PowerPC (G3 / PEF)", nullptr, ap == ArchPref::PPC)) {
+                desktop_.setArchPref(ArchPref::PPC);
+                saveConfigNow(false);
+            }
+            if (ImGui::MenuItem("Motorola 68000 / 68020", nullptr, ap == ArchPref::M68k)) {
+                desktop_.setArchPref(ArchPref::M68k);
+                saveConfigNow(false);
+            }
             ImGui::EndMenu();
         }
         ImGui::Separator();
@@ -1227,10 +1258,14 @@ void ClassicMacApp::renderMainMenuBar() {
         bool force640 = tb_.force640x480();
         if (ImGui::MenuItem("Force 640x480 256-Color Mode (Mac II)", nullptr, &force640)) {
             desktop_.setForce640x480(force640);
+            saveConfigNow(false);
         }
         ImGui::Separator();
         if (ImGui::MenuItem("GPU Shader Modifiers...", "Ctrl+G", &showShaderWin_) && showShaderWin_) {
             focusShaderWin_ = true;
+        }
+        if (ImGui::MenuItem("Browser DevTools...", "F12", &showDevToolsWin_) && showDevToolsWin_) {
+            focusDevToolsWin_ = true;
         }
         if (ImGui::MenuItem("Classic CRT Shader Preset")) shaders_.applyClassicCRTPreset();
         if (ImGui::MenuItem("Clean (No Shaders)")) shaders_.resetAll();
@@ -1278,6 +1313,9 @@ void ClassicMacApp::renderMainMenuBar() {
         }
         if (ImGui::MenuItem("Main Memory Viewer & Editor...", "Ctrl+E", &showMemWin_) && showMemWin_) {
             focusMemWin_ = true;
+        }
+        if (ImGui::MenuItem("Browser DevTools...", "F12", &showDevToolsWin_) && showDevToolsWin_) {
+            focusDevToolsWin_ = true;
         }
         ImGui::Separator();
         ImGui::MenuItem("Pause 68k CPU", "F5", &cpuPaused_);
@@ -1749,6 +1787,348 @@ void ClassicMacApp::renderMemoryWindow() {
     ImGui::End();
 }
 
+void ClassicMacApp::renderDevToolsWindow() {
+    if (!showDevToolsWin_) return;
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    float initW = std::min(760.0f, std::max(480.0f, vp->Size.x - 48.0f));
+    float initH = std::min(460.0f, std::max(300.0f, vp->Size.y - 72.0f));
+    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + 48.0f, vp->Pos.y + 64.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(initW, initH), ImGuiCond_FirstUseEver);
+    if (focusDevToolsWin_) {
+        ImGui::SetNextWindowFocus();
+        focusDevToolsWin_ = false;
+    }
+    if (!ImGui::Begin("Browser DevTools (MacWeb)", &showDevToolsWin_)) {
+        ImGui::End();
+        return;
+    }
+
+    WebEngine& web = tb_.webEngine();
+
+    // Top summary bar (URL, title, JS toggle, reload)
+    if (ImGui::SmallButton("Reload")) {
+        web.reload();
+        devCachedDomUrl_.clear();
+    }
+    ImGui::SameLine();
+    bool jsOn = web.jsEnabled();
+    if (ImGui::Checkbox("JS", &jsOn)) {
+        web.setJsEnabled(jsOn);
+    }
+    ImGui::SameLine();
+    if (web.isLoading()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.35f, 1.0f), "[Loading]");
+        ImGui::SameLine();
+    }
+    ImGui::TextDisabled("%s", web.currentUrl().c_str());
+    ImGui::Separator();
+
+    const auto& consoleList = web.consoleEntries();
+    std::vector<WebEngine::NetworkEntry> netList = web.networkEntries();
+
+    int errCount = 0;
+    for (const auto& ce : consoleList) {
+        if (ce.level == WebEngine::ConsoleEntry::Level::Error) ++errCount;
+    }
+
+    char consoleTabLabel[64];
+    if (errCount > 0) {
+        std::snprintf(consoleTabLabel, sizeof(consoleTabLabel), "Console (%zu, %d err)###ConsoleTab",
+                      consoleList.size(), errCount);
+    } else {
+        std::snprintf(consoleTabLabel, sizeof(consoleTabLabel), "Console (%zu)###ConsoleTab",
+                      consoleList.size());
+    }
+    char netTabLabel[64];
+    std::snprintf(netTabLabel, sizeof(netTabLabel), "Network (%zu)###NetworkTab", netList.size());
+
+    if (ImGui::BeginTabBar("##DevToolsTabs")) {
+        // =====================================================================
+        // Tab 1: Console (color-coded output, filter, and live QuickJS REPL)
+        // =====================================================================
+        if (ImGui::BeginTabItem(consoleTabLabel)) {
+            if (ImGui::SmallButton("Clear")) {
+                web.clearConsole();
+                devLastConsoleCount_ = 0;
+            }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(180.0f);
+            ImGui::InputTextWithHint("##ConFilter", "Filter...", devConsoleFilter_, sizeof(devConsoleFilter_));
+            ImGui::SameLine();
+            ImGui::Checkbox("Log", &devShowLog_);
+            ImGui::SameLine();
+            ImGui::Checkbox("Warn", &devShowWarn_);
+            ImGui::SameLine();
+            ImGui::Checkbox("Err", &devShowErr_);
+            ImGui::SameLine();
+            ImGui::Checkbox("Auto-scroll", &devAutoScroll_);
+
+            // Case-insensitive filter helper
+            std::string filterLower(devConsoleFilter_);
+            for (char& ch : filterLower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+
+            float footerH = ImGui::GetFrameHeightWithSpacing() + 6.0f;
+            ImGui::BeginChild("##ConsoleScroll", ImVec2(0.0f, -footerH), true,
+                              ImGuiWindowFlags_HorizontalScrollbar);
+
+            if (ImGui::BeginPopupContextWindow("##ConsoleCtx")) {
+                if (ImGui::MenuItem("Copy All Console Text")) {
+                    std::string dump;
+                    for (const auto& ce : consoleList) {
+                        dump += ce.text;
+                        dump.push_back('\n');
+                    }
+                    SDL_SetClipboardText(dump.c_str());
+                }
+                if (ImGui::MenuItem("Clear Console")) {
+                    web.clearConsole();
+                    devLastConsoleCount_ = 0;
+                }
+                ImGui::EndPopup();
+            }
+
+            for (size_t i = 0; i < consoleList.size(); ++i) {
+                const auto& ce = consoleList[i];
+                using Lvl = WebEngine::ConsoleEntry::Level;
+                if ((ce.level == Lvl::Log || ce.level == Lvl::Info) && !devShowLog_) continue;
+                if (ce.level == Lvl::Warn && !devShowWarn_) continue;
+                if (ce.level == Lvl::Error && !devShowErr_) continue;
+
+                if (!filterLower.empty()) {
+                    std::string low = ce.text;
+                    for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (low.find(filterLower) == std::string::npos) continue;
+                }
+
+                ImVec4 col(0.92f, 0.92f, 0.95f, 1.0f);
+                const char* prefix = "";
+                switch (ce.level) {
+                    case Lvl::Log:    col = ImVec4(0.92f, 0.92f, 0.95f, 1.0f); break;
+                    case Lvl::Info:   col = ImVec4(0.55f, 0.82f, 1.00f, 1.0f); prefix = "[info] "; break;
+                    case Lvl::Warn:   col = ImVec4(1.00f, 0.84f, 0.35f, 1.0f); prefix = "[warn] "; break;
+                    case Lvl::Error:  col = ImVec4(1.00f, 0.42f, 0.42f, 1.0f); prefix = "[err] ";  break;
+                    case Lvl::Input:  col = ImVec4(0.50f, 0.95f, 0.85f, 1.0f); break;
+                    case Lvl::Result: col = ImVec4(0.62f, 0.95f, 0.62f, 1.0f); prefix = "<- ";     break;
+                }
+                ImGui::PushStyleColor(ImGuiCol_Text, col);
+                if (prefix[0] != '\0') {
+                    ImGui::TextUnformatted(prefix);
+                    ImGui::SameLine(0.0f, 0.0f);
+                }
+                ImGui::TextUnformatted(ce.text.c_str());
+                ImGui::PopStyleColor();
+            }
+
+            if (devAutoScroll_ && consoleList.size() != devLastConsoleCount_) {
+                ImGui::SetScrollHereY(1.0f);
+            }
+            devLastConsoleCount_ = consoleList.size();
+            ImGui::EndChild();
+
+            // Live QuickJS REPL input with Up/Down history recall
+            ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), ">");
+            ImGui::SameLine();
+            if (devRefocusRepl_) {
+                ImGui::SetKeyboardFocusHere();
+                devRefocusRepl_ = false;
+            }
+            struct ReplHistCtx {
+                std::vector<std::string>* hist;
+                int* idx;
+            } histCtx{&devReplHistory_, &devReplHistIdx_};
+
+            auto histCb = [](ImGuiInputTextCallbackData* data) -> int {
+                auto* ctx = static_cast<ReplHistCtx*>(data->UserData);
+                if (!ctx || ctx->hist->empty()) return 0;
+                int n = static_cast<int>(ctx->hist->size());
+                if (data->EventKey == ImGuiKey_UpArrow) {
+                    if (*ctx->idx < 0) *ctx->idx = n - 1;
+                    else if (*ctx->idx > 0) --(*ctx->idx);
+                } else if (data->EventKey == ImGuiKey_DownArrow) {
+                    if (*ctx->idx >= 0) {
+                        if (*ctx->idx + 1 < n) ++(*ctx->idx);
+                        else *ctx->idx = -1;
+                    }
+                } else {
+                    return 0;
+                }
+                const char* src = (*ctx->idx >= 0 && *ctx->idx < n) ? (*ctx->hist)[static_cast<size_t>(*ctx->idx)].c_str() : "";
+                data->DeleteChars(0, data->BufTextLen);
+                data->InsertChars(0, src);
+                return 0;
+            };
+
+            ImGui::SetNextItemWidth(-56.0f);
+            bool submitRepl = ImGui::InputTextWithHint(
+                "##DevReplInput", "Evaluate QuickJS (e.g. document.title, 1 + 2)...",
+                devConsoleInput_, sizeof(devConsoleInput_),
+                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory,
+                histCb, &histCtx);
+            ImGui::SameLine();
+            if (ImGui::Button("Run", ImVec2(48.0f, 0.0f))) submitRepl = true;
+
+            if (submitRepl && devConsoleInput_[0] != '\0') {
+                std::string expr(devConsoleInput_);
+                if (devReplHistory_.empty() || devReplHistory_.back() != expr) {
+                    devReplHistory_.push_back(expr);
+                    if (devReplHistory_.size() > 64u) devReplHistory_.erase(devReplHistory_.begin());
+                }
+                devReplHistIdx_ = -1;
+                web.evalConsole(expr);
+                devConsoleInput_[0] = '\0';
+                devRefocusRepl_ = true;
+            }
+            ImGui::EndTabItem();
+        }
+
+        // =====================================================================
+        // Tab 2: Network (sortable request waterfall table)
+        // =====================================================================
+        if (ImGui::BeginTabItem(netTabLabel)) {
+            if (ImGui::SmallButton("Clear")) {
+                web.clearNetworkLog();
+                netList.clear();
+            }
+            size_t totalBytes = 0;
+            int cachedCount = 0;
+            int failCount = 0;
+            for (const auto& ne : netList) {
+                totalBytes += ne.bytes;
+                if (ne.cached) ++cachedCount;
+                if (!ne.error.empty() || ne.statusCode >= 400 || ne.statusCode == 0) ++failCount;
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("%zu requests | %.1f KB | %d cached | %d failed",
+                                netList.size(), static_cast<double>(totalBytes) / 1024.0,
+                                cachedCount, failCount);
+
+            ImGuiTableFlags tblFlags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                       ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY |
+                                       ImGuiTableFlags_Sortable | ImGuiTableFlags_SizingStretchProp;
+            if (ImGui::BeginTable("##NetTable", 7, tblFlags)) {
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableSetupColumn("Method", ImGuiTableColumnFlags_WidthFixed, 54.0f, 0);
+                ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, 56.0f, 1);
+                ImGui::TableSetupColumn("Type",   ImGuiTableColumnFlags_WidthFixed, 108.0f, 2);
+                ImGui::TableSetupColumn("Size",   ImGuiTableColumnFlags_WidthFixed, 72.0f, 3);
+                ImGui::TableSetupColumn("Time",   ImGuiTableColumnFlags_WidthFixed, 62.0f, 4);
+                ImGui::TableSetupColumn("Cache",  ImGuiTableColumnFlags_WidthFixed, 52.0f, 5);
+                ImGui::TableSetupColumn("URL",    ImGuiTableColumnFlags_WidthStretch, 1.0f, 6);
+                ImGui::TableHeadersRow();
+
+                if (ImGuiTableSortSpecs* specs = ImGui::TableGetSortSpecs(); specs && specs->SpecsCount > 0) {
+                    const ImGuiTableColumnSortSpecs& s = specs->Specs[0];
+                    bool asc = (s.SortDirection == ImGuiSortDirection_Ascending);
+                    std::stable_sort(netList.begin(), netList.end(),
+                        [&](const WebEngine::NetworkEntry& a, const WebEngine::NetworkEntry& b) {
+                            int cmp = 0;
+                            switch (s.ColumnUserID) {
+                                case 0: cmp = a.method.compare(b.method); break;
+                                case 1: cmp = (a.statusCode < b.statusCode) ? -1 : (a.statusCode > b.statusCode ? 1 : 0); break;
+                                case 2: cmp = a.contentType.compare(b.contentType); break;
+                                case 3: cmp = (a.bytes < b.bytes) ? -1 : (a.bytes > b.bytes ? 1 : 0); break;
+                                case 4: cmp = (a.durationMs < b.durationMs) ? -1 : (a.durationMs > b.durationMs ? 1 : 0); break;
+                                case 5: cmp = (int(a.cached) < int(b.cached)) ? -1 : (int(a.cached) > int(b.cached) ? 1 : 0); break;
+                                case 6: cmp = a.url.compare(b.url); break;
+                            }
+                            return asc ? (cmp < 0) : (cmp > 0);
+                        });
+                }
+
+                for (size_t i = 0; i < netList.size(); ++i) {
+                    const auto& ne = netList[i];
+                    ImGui::TableNextRow();
+                    ImGui::PushID(static_cast<int>(i));
+
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::TextUnformatted(ne.method.empty() ? "GET" : ne.method.c_str());
+
+                    ImGui::TableSetColumnIndex(1);
+                    ImVec4 stCol = (ne.statusCode >= 200 && ne.statusCode < 300) ? ImVec4(0.45f, 0.92f, 0.50f, 1.0f)
+                                 : (ne.statusCode >= 300 && ne.statusCode < 400) ? ImVec4(0.55f, 0.80f, 1.00f, 1.0f)
+                                                                                 : ImVec4(1.00f, 0.42f, 0.42f, 1.0f);
+                    if (ne.statusCode > 0) ImGui::TextColored(stCol, "%d", ne.statusCode);
+                    else                   ImGui::TextColored(stCol, "ERR");
+
+                    ImGui::TableSetColumnIndex(2);
+                    ImGui::TextUnformatted(ne.contentType.empty() ? "-" : ne.contentType.c_str());
+
+                    ImGui::TableSetColumnIndex(3);
+                    if (ne.bytes >= 1024u) ImGui::Text("%.1f KB", static_cast<double>(ne.bytes) / 1024.0);
+                    else                   ImGui::Text("%zu B", ne.bytes);
+
+                    ImGui::TableSetColumnIndex(4);
+                    ImGui::Text("%d ms", ne.durationMs);
+
+                    ImGui::TableSetColumnIndex(5);
+                    ImGui::TextUnformatted(ne.cached ? "hit" : "net");
+
+                    ImGui::TableSetColumnIndex(6);
+                    if (ImGui::Selectable(ne.url.c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) {
+                        SDL_SetClipboardText(ne.url.c_str());
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::BeginTooltip();
+                        ImGui::TextUnformatted(ne.url.c_str());
+                        if (!ne.error.empty()) {
+                            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "Error: %s", ne.error.c_str());
+                        }
+                        ImGui::TextDisabled("(Click row to copy URL)");
+                        ImGui::EndTooltip();
+                    }
+
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            ImGui::EndTabItem();
+        }
+
+        // =====================================================================
+        // Tab 3: Elements (DOM tree summary + Raw HTML Source toggle)
+        // =====================================================================
+        if (ImGui::BeginTabItem("Elements")) {
+            const std::string& curUrl = web.currentUrl();
+            const std::string& rawHtml = web.pageHtml();
+            bool needRefresh = (devCachedDomUrl_ != curUrl || devCachedDomHtmlLen_ != rawHtml.size());
+
+            if (ImGui::RadioButton("DOM Tree", !devShowRawHtml_)) devShowRawHtml_ = false;
+            ImGui::SameLine();
+            if (ImGui::RadioButton("Raw HTML Source", devShowRawHtml_)) devShowRawHtml_ = true;
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Refresh")) needRefresh = true;
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Copy")) {
+                SDL_SetClipboardText(devShowRawHtml_ ? rawHtml.c_str() : devCachedDomSummary_.c_str());
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("%zu bytes HTML", rawHtml.size());
+
+            if (needRefresh) {
+                devCachedDomUrl_     = curUrl;
+                devCachedDomHtmlLen_ = rawHtml.size();
+                devCachedDomSummary_ = web.domTreeSummary(240);
+            }
+
+            const std::string& displayStr = devShowRawHtml_ ? rawHtml : devCachedDomSummary_;
+            if (displayStr.empty()) {
+                ImGui::TextDisabled("(No document loaded yet — open MacWeb to inspect its DOM)");
+            } else {
+                ImGui::InputTextMultiline("##ElementsView",
+                                          const_cast<char*>(displayStr.c_str()),
+                                          displayStr.size() + 1u,
+                                          ImVec2(-1.0f, -1.0f),
+                                          ImGuiInputTextFlags_ReadOnly);
+            }
+            ImGui::EndTabItem();
+        }
+
+        ImGui::EndTabBar();
+    }
+
+    ImGui::End();
+}
+
 void ClassicMacApp::renderFileModal() {
     if (showFileModal_) {
         ImGui::OpenPopup("Select File");
@@ -1824,6 +2204,7 @@ void ClassicMacApp::renderImGui(int winW, int winH) {
     renderShaderWindow();
     renderDebuggerWindow();
     renderMemoryWindow();
+    renderDevToolsWindow();
     renderFileModal();
     renderAlertModal();
 

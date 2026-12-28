@@ -681,9 +681,12 @@ static void desktopPatternColors(int idx, RGBColor& fg, RGBColor& bg) {
 } // namespace
 
 static ArchPref gDefaultArchPref = ArchPref::Auto;
+static bool gDefaultArchPrefFromCli = false;
 
 void MacDesktop::setDefaultArchPref(ArchPref pref) { gDefaultArchPref = pref; }
 ArchPref MacDesktop::defaultArchPref() { return gDefaultArchPref; }
+void MacDesktop::setDefaultArchPrefFromCli(bool fromCli) { gDefaultArchPrefFromCli = fromCli; }
+bool MacDesktop::defaultArchPrefFromCli() { return gDefaultArchPrefFromCli; }
 
 MacDesktop::MacDesktop(Memory& mem, M68kCPU& cpu, QuickDraw& qd, Toolbox& tb)
     : mem_(mem), cpu_(cpu), qd_(qd), tb_(tb),
@@ -752,12 +755,22 @@ void MacDesktop::reset(bool fastBoot) {
     hoverMenuItem_ = -1;
     contextMenu_ = ContextMenuState{};
     dragWinId_ = -1;
+    dragOffX_ = 0;
+    dragOffY_ = 0;
+    resizeWinId_ = -1;
+    resizeOffX_ = 0;
+    resizeOffY_ = 0;
     dragIconIdx_ = -1;
     dragScrollWinId_ = -1;
     dragScrollGrabY_ = 0;
     holdScrollWinId_ = -1;
     holdScrollPart_ = 0;
     holdScrollTimer_ = 0;
+    dragHScrollWinId_ = -1;
+    dragHScrollGrabX_ = 0;
+    holdHScrollWinId_ = -1;
+    holdHScrollPart_ = 0;
+    holdHScrollTimer_ = 0;
     windows_.clear();
     nextWinId_ = 1;
 
@@ -1227,8 +1240,15 @@ CursorType MacDesktop::activeCursor() const {
     if (tb_.isAppRunning() || ppcTb_.isAppRunning()) return CURSOR_ARROW;
     if (!windows_.empty()) {
         const auto& w = windows_.back();
-        if (w.rect.contains(mousePos_.h, mousePos_.v)) {
-            if (w.kind == DeskWinKind::TeachText || w.kind == DeskWinKind::NotePad) return CURSOR_IBEAM;
+        if (!w.shaded && w.rect.contains(mousePos_.h, mousePos_.v)) {
+            if (w.kind == DeskWinKind::TeachText) {
+                if (mousePos_.h < w.rect.right - 16 && mousePos_.v < w.rect.bottom - 16 &&
+                    mousePos_.v >= w.rect.top + 19) {
+                    return CURSOR_IBEAM;
+                }
+                return CURSOR_ARROW;
+            }
+            if (w.kind == DeskWinKind::NotePad) return CURSOR_IBEAM;
             if (w.kind == DeskWinKind::MacPaint && mousePos_.h >= w.rect.left + 44) return CURSOR_CROSS;
         }
     }
@@ -1285,6 +1305,12 @@ void MacDesktop::bringToFront(int id) {
 }
 
 void MacDesktop::closeWindow(int id) {
+    if (dragWinId_ == id) dragWinId_ = -1;
+    if (resizeWinId_ == id) { resizeWinId_ = -1; resizeOffX_ = 0; resizeOffY_ = 0; }
+    if (dragScrollWinId_ == id) { dragScrollWinId_ = -1; dragScrollGrabY_ = 0; }
+    if (holdScrollWinId_ == id) { holdScrollWinId_ = -1; holdScrollPart_ = 0; holdScrollTimer_ = 0; }
+    if (dragHScrollWinId_ == id) { dragHScrollWinId_ = -1; dragHScrollGrabX_ = 0; }
+    if (holdHScrollWinId_ == id) { holdHScrollWinId_ = -1; holdHScrollPart_ = 0; holdHScrollTimer_ = 0; }
     windows_.erase(std::remove_if(windows_.begin(), windows_.end(),
         [id](const DeskWindow& w) { return w.id == id; }), windows_.end());
 }
@@ -1333,6 +1359,24 @@ void MacDesktop::tick() {
                 else if (holdScrollPart_ == 2) setWindowScrollY(*w, sPos + lineStep);
                 else if (holdScrollPart_ == 3) setWindowScrollY(*w, sPos - pageStep);
                 else if (holdScrollPart_ == 4) setWindowScrollY(*w, sPos + pageStep);
+                dirty_ = true;
+            }
+        }
+    }
+
+    // Horizontal scrollbar arrow / page-track hold-to-repeat while mouse button is held down!
+    if (mouseDown_ && holdHScrollWinId_ >= 0 && holdHScrollPart_ > 0) {
+        holdHScrollTimer_++;
+        if (holdHScrollTimer_ >= 18 && ((holdHScrollTimer_ - 18) % 3) == 0) {
+            if (auto* w = findWindowById(holdHScrollWinId_); w && windowHasHScrollBar(*w)) {
+                int hPos = 0, maxHS = 0, hPage = 1;
+                getWindowHScrollMetrics(*w, hPos, maxHS, hPage);
+                int colStep = 24;
+                int pageStep = std::max(colStep, hPage - 18);
+                if (holdHScrollPart_ == 1) setWindowScrollX(*w, hPos - colStep);
+                else if (holdHScrollPart_ == 2) setWindowScrollX(*w, hPos + colStep);
+                else if (holdHScrollPart_ == 3) setWindowScrollX(*w, hPos - pageStep);
+                else if (holdHScrollPart_ == 4) setWindowScrollX(*w, hPos + pageStep);
                 dirty_ = true;
             }
         }
@@ -1720,8 +1764,7 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
         qd_.drawCenteredString({full.top, full.left, w.rect.top, full.right}, w.title);
         qd_.state().txMode = srcOr;
     } else {
-        bool hasGrow = (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
-                        w.kind == DeskWinKind::TeachText || w.kind == DeskWinKind::WebBrowser);
+        bool hasGrow = windowHasGrowBox(w);
         qd_.drawWindowFrame(w.rect, w.title, active, w.hasClose, hasGrow, w.hasZoom, w.shaded);
     }
 
@@ -1732,11 +1775,9 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
     }
 
     // Clip to window content area and set origin to window top-left
-    int rightInset = (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
-                      w.kind == DeskWinKind::TeachText || w.kind == DeskWinKind::WebBrowser) ? 16
-                   : (w.kind == DeskWinKind::Stickies ? 14 : 1);
-    int botInset   = (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
-                      w.kind == DeskWinKind::TeachText || w.kind == DeskWinKind::WebBrowser) ? 16 : 1;
+    bool hasGrow = windowHasGrowBox(w);
+    int rightInset = hasGrow ? 16 : (w.kind == DeskWinKind::Stickies ? 14 : 1);
+    int botInset   = hasGrow ? 16 : 1;
     MacRect clip = {
         static_cast<int16_t>(std::max<int>(20, w.rect.top + 1)),
         static_cast<int16_t>(std::max<int>(0, w.rect.left + 1)),
@@ -1783,11 +1824,16 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
     qd_.resetClip();
     qd_.setOrigin(0, 0);
 
-    // Draw live interactive Mac OS 7.5.5 vertical scrollbar over the right gutter!
+    // Draw live interactive Mac OS 7.5.5 vertical & horizontal scrollbars cleanly around the grow box!
     if (windowHasVScrollBar(w)) {
         int sPos = 0, maxS = 0, pageS = 1;
         getWindowScrollMetrics(w, sPos, maxS, pageS);
         qd_.drawVScrollBar(windowVScrollRect(w), sPos, maxS, pageS, active);
+    }
+    if (windowHasHScrollBar(w)) {
+        int hPos = 0, maxHS = 0, hPage = 1;
+        getWindowHScrollMetrics(w, hPos, maxHS, hPage);
+        qd_.drawHScrollBar(windowHScrollRect(w), hPos, maxHS, hPage, active);
     }
 }
 
@@ -1866,8 +1912,8 @@ void MacDesktop::renderFinderWindow(const DeskWindow& w, bool active) {
                 qd_.fillRect(rowR, QuickDraw::PAT_BLACK);
                 qd_.state().txMode = srcBic;
             }
-            qd_.drawStringAt(14, static_cast<int16_t>(ry + 11), name);
-            qd_.drawStringAt(190, static_cast<int16_t>(ry + 11), kindLabel);
+            qd_.drawStringAt(static_cast<int16_t>(14 - w.scrollX), static_cast<int16_t>(ry + 11), name);
+            qd_.drawStringAt(static_cast<int16_t>(190 - w.scrollX), static_cast<int16_t>(ry + 11), kindLabel);
             qd_.state().txMode = srcOr;
         }
     };
@@ -2207,10 +2253,10 @@ void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
     };
     drawBtn(4,   24,  "<");
     drawBtn(26,  46,  ">");
-    drawBtn(50,  86,  "Home");
-    drawBtn(90,  146, "MacRepo");
-    drawBtn(150, 198, "JS Test");
-    drawBtn(202, 250, web.jsEnabled() ? "JS:On" : "JS:Off", web.jsEnabled());
+    drawBtn(50,  84,  "Home");
+    drawBtn(88,  142, "MacRepo");
+    drawBtn(146, 192, "JS Test");
+    drawBtn(196, 242, web.jsEnabled() ? "JS:On" : "JS:Off", web.jsEnabled());
     drawBtn(vw - 56, vw - 30, "Up");
     drawBtn(vw - 28, vw - 4,  "Dn");
 
@@ -3031,6 +3077,15 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
                     fw->rect = fw->savedRect;
                     fw->zoomed = false;
                 }
+                if (fw->kind == DeskWinKind::WebBrowser) {
+                    render();
+                }
+                int sPos = 0, maxS = 0, pageS = 1;
+                getWindowScrollMetrics(*fw, sPos, maxS, pageS);
+                setWindowScrollY(*fw, sPos);
+                int hPos = 0, maxHS = 0, hPage = 1;
+                getWindowHScrollMetrics(*fw, hPos, maxHS, hPage);
+                setWindowScrollX(*fw, hPos);
             } else if (doubleClick && fw->kind != DeskWinKind::Calculator) {
                 // Iconic Mac OS 7.5.5 WindowShade: double-click title bar to roll up / unroll!
                 fw->shaded = !fw->shaded;
@@ -3044,8 +3099,24 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             return;
         }
 
+        // Bottom-right grow box live resize (must precede scrollbars & content clicks!)
+        if (!fw->shaded && windowHasGrowBox(*fw) && windowGrowRect(*fw).contains(x, y)) {
+            resizeWinId_ = wid;
+            resizeOffX_ = fw->rect.right - x;
+            resizeOffY_ = fw->rect.bottom - y;
+            fw->zoomed = false;
+            render();
+            return;
+        }
+
         // Interactive Mac OS 7.5.5 vertical scrollbar click / thumb drag?
         if (!fw->shaded && handleVScrollBarDown(*fw, x, y)) {
+            render();
+            return;
+        }
+
+        // Interactive Mac OS 7.5.5 horizontal scrollbar click / thumb drag?
+        if (!fw->shaded && handleHScrollBarDown(*fw, x, y)) {
             render();
             return;
         }
@@ -3175,9 +3246,55 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
         return;
     }
 
+    if (resizeWinId_ >= 0 && buttonDown) {
+        if (auto* w = findWindowById(resizeWinId_)) {
+            int minW = 180, minH = 120;
+            getWindowMinSize(*w, minW, minH);
+            int maxR = qd_.screenWidth() - 2;
+            int maxB = qd_.screenHeight() - 2;
+            int minR = std::min(maxR, static_cast<int>(w->rect.left) + minW);
+            int minB = std::min(maxB, static_cast<int>(w->rect.top) + minH);
+            int newR = std::clamp(x + resizeOffX_, minR, maxR);
+            int newB = std::clamp(y + resizeOffY_, minB, maxB);
+            if (newR != w->rect.right || newB != w->rect.bottom) {
+                w->rect.right = static_cast<int16_t>(newR);
+                w->rect.bottom = static_cast<int16_t>(newB);
+                w->zoomed = false;
+                if (w->kind == DeskWinKind::WebBrowser) {
+                    // Reflow WebEngine first so contentHeight reflects the new width before clamping scrollY
+                    render();
+                    int beforeY = tb_.webEngine().scrollY();
+                    int sPos = 0, maxS = 0, pageS = 1;
+                    getWindowScrollMetrics(*w, sPos, maxS, pageS);
+                    setWindowScrollY(*w, sPos);
+                    if (tb_.webEngine().scrollY() != beforeY) {
+                        render();
+                    }
+                } else {
+                    int sPos = 0, maxS = 0, pageS = 1;
+                    getWindowScrollMetrics(*w, sPos, maxS, pageS);
+                    setWindowScrollY(*w, sPos);
+                    int hPos = 0, maxHS = 0, hPage = 1;
+                    getWindowHScrollMetrics(*w, hPos, maxHS, hPage);
+                    setWindowScrollX(*w, hPos);
+                    render();
+                }
+            }
+        }
+        return;
+    }
+
     if (dragScrollWinId_ >= 0 && buttonDown) {
         if (auto* w = findWindowById(dragScrollWinId_)) {
             handleVScrollBarDrag(*w, y);
+            render();
+        }
+        return;
+    }
+
+    if (dragHScrollWinId_ >= 0 && buttonDown) {
+        if (auto* w = findWindowById(dragHScrollWinId_)) {
+            handleHScrollBarDrag(*w, x);
             render();
         }
         return;
@@ -3238,12 +3355,22 @@ void MacDesktop::onMouseUp(int x, int y) {
         paintDrawing_ = false;
     }
     dragWinId_ = -1;
+    dragOffX_ = 0;
+    dragOffY_ = 0;
+    resizeWinId_ = -1;
+    resizeOffX_ = 0;
+    resizeOffY_ = 0;
     dragIconIdx_ = -1;
     dragScrollWinId_ = -1;
     dragScrollGrabY_ = 0;
     holdScrollWinId_ = -1;
     holdScrollPart_ = 0;
     holdScrollTimer_ = 0;
+    dragHScrollWinId_ = -1;
+    dragHScrollGrabX_ = 0;
+    holdHScrollWinId_ = -1;
+    holdHScrollPart_ = 0;
+    holdHScrollTimer_ = 0;
 }
 
 void MacDesktop::onMouseWheel(int deltaY) {
@@ -4059,10 +4186,10 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly) {
         webUrlFocused_ = false;
         if (lx >= 4 && lx <= 24) { web.goBack(); webUrlInput_ = web.currentUrl(); }
         else if (lx >= 26 && lx <= 46) { web.goForward(); webUrlInput_ = web.currentUrl(); }
-        else if (lx >= 50 && lx <= 86) { web.goHome(); webUrlInput_ = web.currentUrl(); }
-        else if (lx >= 90 && lx <= 146) { web.navigate("https://www.macintoshrepository.org/"); webUrlInput_ = web.currentUrl(); }
-        else if (lx >= 150 && lx <= 198) { web.navigate("about:jstest"); webUrlInput_ = web.currentUrl(); }
-        else if (lx >= 202 && lx <= 250) { web.setJsEnabled(!web.jsEnabled()); web.reload(); }
+        else if (lx >= 50 && lx <= 84) { web.goHome(); webUrlInput_ = web.currentUrl(); }
+        else if (lx >= 88 && lx <= 142) { web.navigate("https://www.macintoshrepository.org/"); webUrlInput_ = web.currentUrl(); }
+        else if (lx >= 146 && lx <= 192) { web.navigate("about:jstest"); webUrlInput_ = web.currentUrl(); }
+        else if (lx >= 196 && lx <= 242) { web.setJsEnabled(!web.jsEnabled()); web.reload(); }
         else if (lx >= vw - 56 && lx <= vw - 30) { web.scrollBy(-64); }
         else if (lx >= vw - 28 && lx <= vw - 4)  { web.scrollBy(64); }
         return;
@@ -4153,8 +4280,30 @@ void MacDesktop::handleAboutClick(const DeskWindow& w, int lx, int ly) {
 }
 
 // =========================================================================
-// Mac OS 7.5.5 Interactive Scrollbar & Text Cursor Navigation Helpers
+// Mac OS 7.5.5 Grow Box, Interactive Scrollbar & Text Cursor Navigation Helpers
 // =========================================================================
+
+bool MacDesktop::windowHasGrowBox(const DeskWindow& w) const {
+    return (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
+            w.kind == DeskWinKind::TeachText || w.kind == DeskWinKind::WebBrowser);
+}
+
+MacRect MacDesktop::windowGrowRect(const DeskWindow& w) const {
+    return {static_cast<int16_t>(w.rect.bottom - 16),
+            static_cast<int16_t>(w.rect.right - 16),
+            w.rect.bottom,
+            w.rect.right};
+}
+
+void MacDesktop::getWindowMinSize(const DeskWindow& w, int& minW, int& minH) const {
+    if (w.kind == DeskWinKind::WebBrowser) {
+        minW = 320;
+        minH = 180;
+    } else {
+        minW = 180;
+        minH = 120;
+    }
+}
 
 bool MacDesktop::windowHasVScrollBar(const DeskWindow& w) const {
     return (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
@@ -4167,8 +4316,121 @@ MacRect MacDesktop::windowVScrollRect(const DeskWindow& w) const {
         return {w.rect.top, static_cast<int16_t>(w.rect.right - 14),
                 w.rect.bottom, w.rect.right};
     }
+    // Stops cleanly above the 16x16 grow box (shares the 1px border row at bottom - 16)
     return {w.rect.top, static_cast<int16_t>(w.rect.right - 16),
             static_cast<int16_t>(w.rect.bottom - 15), w.rect.right};
+}
+
+bool MacDesktop::windowHasHScrollBar(const DeskWindow& w) const {
+    return windowHasGrowBox(w);
+}
+
+MacRect MacDesktop::windowHScrollRect(const DeskWindow& w) const {
+    // Stops cleanly to the left of the 16x16 grow box (shares the 1px border col at right - 16)
+    return {static_cast<int16_t>(w.rect.bottom - 16), w.rect.left,
+            w.rect.bottom, static_cast<int16_t>(w.rect.right - 15)};
+}
+
+void MacDesktop::getWindowHScrollMetrics(const DeskWindow& w, int& scrollPos, int& maxScroll, int& pageSize) const {
+    scrollPos = 0;
+    maxScroll = 0;
+    pageSize = std::max(24, w.rect.width() - 16);
+    if ((w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume) && listView_) {
+        pageSize = std::max(24, w.rect.width() - 18);
+        constexpr int kListContentWidth = 310;
+        maxScroll = std::max(0, kListContentWidth - pageSize);
+        scrollPos = std::clamp(w.scrollX, 0, maxScroll);
+    }
+}
+
+void MacDesktop::setWindowScrollX(DeskWindow& w, int newScrollX) {
+    int hPos = 0, maxHS = 0, hPage = 1;
+    getWindowHScrollMetrics(w, hPos, maxHS, hPage);
+    w.scrollX = std::clamp(newScrollX, 0, maxHS);
+}
+
+bool MacDesktop::handleHScrollBarDown(DeskWindow& w, int gx, int gy) {
+    if (!windowHasHScrollBar(w)) return false;
+    MacRect bar = windowHScrollRect(w);
+    if (!bar.contains(gx, gy)) return false;
+    // Never steal clicks from the 16x16 grow box
+    if (windowHasGrowBox(w) && windowGrowRect(w).contains(gx, gy)) return false;
+
+    int hPos = 0, maxHS = 0, hPage = 1;
+    getWindowHScrollMetrics(w, hPos, maxHS, hPage);
+    if (maxHS <= 0) return true; // Consume click inside disabled H-scrollbar strip cleanly
+
+    int bw = bar.width();
+    int arrowW = std::min(16, std::max(8, bw / 3));
+    MacRect leftBtn  = {bar.top, bar.left, bar.bottom, static_cast<int16_t>(bar.left + arrowW)};
+    MacRect rightBtn = {bar.top, static_cast<int16_t>(bar.right - arrowW), bar.bottom, bar.right};
+    MacRect track    = {bar.top, leftBtn.right, bar.bottom, rightBtn.left};
+
+    int colStep = 24;
+    int pageStep = std::max(colStep, hPage - 18);
+
+    if (leftBtn.contains(gx, gy)) {
+        setWindowScrollX(w, hPos - colStep);
+        holdHScrollWinId_ = w.id; holdHScrollPart_ = 1; holdHScrollTimer_ = 0;
+        return true;
+    }
+    if (rightBtn.contains(gx, gy)) {
+        setWindowScrollX(w, hPos + colStep);
+        holdHScrollWinId_ = w.id; holdHScrollPart_ = 2; holdHScrollTimer_ = 0;
+        return true;
+    }
+
+    int trackW = track.width();
+    if (trackW >= 16) {
+        int64_t totalW = std::max<int64_t>(1, static_cast<int64_t>(hPage) + maxHS);
+        int maxThumbW = std::min(trackW, std::max(16, trackW - 2));
+        int thumbW = static_cast<int>(std::clamp<int64_t>((static_cast<int64_t>(trackW) * std::max(16, hPage)) / totalW,
+                                                          16, maxThumbW));
+        int range = std::max(0, trackW - thumbW);
+        int thumbLeft = track.left + (range > 0
+            ? static_cast<int>((static_cast<int64_t>(hPos) * range + maxHS / 2) / maxHS)
+            : 0);
+        MacRect thumb = {bar.top, static_cast<int16_t>(thumbLeft),
+                         bar.bottom, static_cast<int16_t>(thumbLeft + thumbW)};
+        if (thumb.contains(gx, gy)) {
+            dragHScrollWinId_ = w.id;
+            dragHScrollGrabX_ = gx - thumb.left;
+        } else if (gx < thumb.left) {
+            setWindowScrollX(w, hPos - pageStep);
+            holdHScrollWinId_ = w.id; holdHScrollPart_ = 3; holdHScrollTimer_ = 0;
+        } else if (gx >= thumb.right) {
+            setWindowScrollX(w, hPos + pageStep);
+            holdHScrollWinId_ = w.id; holdHScrollPart_ = 4; holdHScrollTimer_ = 0;
+        }
+    }
+    return true;
+}
+
+void MacDesktop::handleHScrollBarDrag(DeskWindow& w, int gx) {
+    if (!windowHasHScrollBar(w)) return;
+    int hPos = 0, maxHS = 0, hPage = 1;
+    getWindowHScrollMetrics(w, hPos, maxHS, hPage);
+    if (maxHS <= 0) return;
+
+    MacRect bar = windowHScrollRect(w);
+    int bw = bar.width();
+    int arrowW = std::min(16, std::max(8, bw / 3));
+    int trackLeft = bar.left + arrowW;
+    int trackRight = bar.right - arrowW;
+    int trackW = trackRight - trackLeft;
+    if (trackW < 16) return;
+
+    int64_t totalW = std::max<int64_t>(1, static_cast<int64_t>(hPage) + maxHS);
+    int maxThumbW = std::min(trackW, std::max(16, trackW - 2));
+    int thumbW = static_cast<int>(std::clamp<int64_t>((static_cast<int64_t>(trackW) * std::max(16, hPage)) / totalW,
+                                                      16, maxThumbW));
+    int range = std::max(0, trackW - thumbW);
+    if (range <= 0) return;
+
+    int desiredLeft = std::clamp(gx - dragHScrollGrabX_, trackLeft, trackLeft + range);
+    int rel = desiredLeft - trackLeft;
+    int newScroll = static_cast<int>((static_cast<int64_t>(rel) * maxHS + range / 2) / range);
+    setWindowScrollX(w, newScroll);
 }
 
 int MacDesktop::computeWrappedTextHeight(const std::string& text, int16_t fontId, int maxX) const {
@@ -4250,6 +4512,7 @@ void MacDesktop::scrollWindowBy(DeskWindow& w, int deltaY) {
 
 bool MacDesktop::handleVScrollBarDown(DeskWindow& w, int gx, int gy) {
     if (!windowHasVScrollBar(w)) return false;
+    if (windowHasGrowBox(w) && windowGrowRect(w).contains(gx, gy)) return false;
     MacRect bar = windowVScrollRect(w);
     if (!bar.contains(gx, gy)) return false;
 

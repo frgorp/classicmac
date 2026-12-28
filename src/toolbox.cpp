@@ -76,6 +76,7 @@ void Toolbox::reset() {
     mixedModeReturned_ = false;
     classicGrafPorts_.clear();
     menuTrack_ = {};
+    growTrack_ = {};
     dbStream_ = {};
     soundDriverAsyncPB_ = 0;
     pendingLoadSeg_ = {};
@@ -145,6 +146,7 @@ void Toolbox::stopApplication() {
     mixedModeReturned_ = false;
     classicGrafPorts_.clear();
     menuTrack_ = {};
+    growTrack_ = {};
     dbStream_ = {};
     soundDriverAsyncPB_ = 0;
     pendingLoadSeg_ = {};
@@ -1272,12 +1274,51 @@ void Toolbox::drawWindowChrome(const HLEWindow& w, bool active, bool eraseConten
     } else {
         // Standard document window (0=documentProc, 4=noGrowDocProc, 8=zoomDocProc, 12=zoomNoGrow).
         // Always delegate to QuickDraw::drawWindowFrame so custom-CLUT games get crisp B&W chrome!
-        bool hasGrow = (baseProc == 0 || baseProc == 8);
-        bool hasZoom = (baseProc == 8 || baseProc == 12);
+        bool hasGrow = (w.procID == 0 || w.procID == 8);
+        bool hasZoom = (w.procID == 8 || w.procID == 12);
         qd_.drawWindowFrame(r, w.title, active, w.hasGoAway, hasGrow, hasZoom, false, w.procID, eraseContent);
     }
     qd_.state() = saved;
     qd_.setTargetSurface(savedSurf);
+}
+
+void Toolbox::drawGrowIcon(const HLEWindow& w, bool active) {
+    if (!w.visible || (w.procID != 0 && w.procID != 8)) return;
+    const MacRect& r = w.contentRect;
+    if (r.width() < 16 || r.height() < 16) return;
+
+    PortSurface savedSurf = qd_.targetSurface();
+    qd_.clearTargetSurface();
+    GrafState saved = qd_.state();
+    qd_.setClipRect(r);
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+    qd_.setForeColor({0, 0, 0});
+    qd_.setBackColor({255, 255, 255});
+
+    bool usePlatinum = qd_.colorMode() && !mem_.indexedColorMode();
+    int gx = r.right - 16;
+    int gy = r.bottom - 16;
+    MacRect gbox = {static_cast<int16_t>(gy), static_cast<int16_t>(gx), r.bottom, r.right};
+    if (usePlatinum) qd_.fillRectRGB(gbox, {228, 228, 238});
+    else qd_.fillRect(gbox, QuickDraw::PAT_WHITE);
+    qd_.frameRect(gbox);
+
+    if (active) {
+        if (usePlatinum) qd_.setForeColor({60, 64, 104});
+        qd_.frameRect({static_cast<int16_t>(gy + 3), static_cast<int16_t>(gx + 3),
+                       static_cast<int16_t>(gy + 10), static_cast<int16_t>(gx + 10)});
+        MacRect inner = {static_cast<int16_t>(gy + 5), static_cast<int16_t>(gx + 5),
+                         static_cast<int16_t>(gy + 13), static_cast<int16_t>(gx + 13)};
+        if (usePlatinum) qd_.fillRectRGB(inner, {204, 206, 226});
+        else qd_.fillRect(inner, QuickDraw::PAT_WHITE);
+        qd_.frameRect(inner);
+        qd_.setForeColor({0, 0, 0});
+    }
+
+    qd_.state() = saved;
+    qd_.setTargetSurface(savedSurf);
+    mem_.markDisplayDirty();
 }
 
 void Toolbox::redrawDesktopAndWindows() {
@@ -3937,6 +3978,7 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
         case 0xA914: // _DisposWindow
         case 0xA92D: { // _CloseWindow
             uint32_t wPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (growTrack_.active && growTrack_.windowPtr == wPtr) growTrack_ = {};
             windows_.erase(std::remove_if(windows_.begin(), windows_.end(),
                 [wPtr](const HLEWindow& w) { return w.ptr == wPtr; }), windows_.end());
             if (op == 0xA914) mem_.disposePtr(wPtr);
@@ -4021,22 +4063,229 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             return true;
         }
         case 0xA91D: { // _SizeWindow(win, w, h, fUpdate)
-            cpu_.pop16(); // fUpdate
+            bool fUpdate = (cpu_.pop16() & 0xFF00u) != 0;
             int16_t nh = static_cast<int16_t>(cpu_.pop16());
             int16_t nw = static_cast<int16_t>(cpu_.pop16());
-            uint32_t wPtr = cpu_.pop32();
+            uint32_t wPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (nw == 0 && nh == 0) return true; // Inside Macintosh: (0,0) is a no-op
+            nw = std::max<int16_t>(1, nw);
+            nh = std::max<int16_t>(1, nh);
             if (auto* w = findWindowByPtr(wPtr)) {
+                uint32_t wp = w->ptr;
+                bool prevNeedsUpdate = w->needsUpdate;
                 w->contentRect.right = static_cast<int16_t>(w->contentRect.left + nw);
                 w->contentRect.bottom = static_cast<int16_t>(w->contentRect.top + nh);
-                mem_.writeRect(wPtr + 16, {0, 0, nh, nw});
-                if (auto* d = findDialogByPtr(wPtr)) d->bounds = w->contentRect;
-                redrawDesktopAndWindows();
+
+                // Preserve local origin of portRect while updating its dimensions
+                MacRect oldPortRect = mem_.readRect(wp + 16);
+                MacRect newPortRect = {
+                    oldPortRect.top,
+                    oldPortRect.left,
+                    static_cast<int16_t>(oldPortRect.top + nh),
+                    static_cast<int16_t>(oldPortRect.left + nw)
+                };
+                mem_.writeRect(wp + 16, newPortRect);
+                if (uint32_t vr = mem_.read32(wp + 24)) setRegionRect(vr, newPortRect);
+
+                // Sync CGrafPort PixMap bounds or classic GrafPort portBits bounds
+                MacRect portBounds = {
+                    static_cast<int16_t>(oldPortRect.top - w->contentRect.top),
+                    static_cast<int16_t>(oldPortRect.left - w->contentRect.left),
+                    static_cast<int16_t>(oldPortRect.top + static_cast<int>(mem_.screenHeight()) - w->contentRect.top),
+                    static_cast<int16_t>(oldPortRect.left + static_cast<int>(mem_.screenWidth()) - w->contentRect.left)
+                };
+                if ((mem_.read16(wp + 6) & 0xC000u) == 0xC000u) {
+                    uint32_t pm = mem_.derefHandle(mem_.read32(wp + 2));
+                    if (pm) mem_.writeRect(pm + 6, portBounds);
+                } else {
+                    mem_.writeRect(wp + 8, portBounds);
+                }
+
+                // Update WindowRecord strucRgn (+114), contRgn (+118), updateRgn (+122)
+                int16_t bp = static_cast<int16_t>(w->procID & 0x000Fu);
+                int16_t th = (w->procID >= 2048 || w->procID == 544) ? 11 : ((bp == 1 || bp == 2 || bp == 3) ? 0 : 19);
+                MacRect strucR = {
+                    static_cast<int16_t>(w->contentRect.top - th),
+                    static_cast<int16_t>(w->contentRect.left - 1),
+                    static_cast<int16_t>(w->contentRect.bottom + 1),
+                    static_cast<int16_t>(w->contentRect.right + 1)
+                };
+                if (uint32_t sr = mem_.read32(wp + 114)) setRegionRect(sr, strucR);
+                if (uint32_t cr = mem_.read32(wp + 118)) setRegionRect(cr, w->contentRect);
+                if (fUpdate) {
+                    if (uint32_t ur = mem_.read32(wp + 122)) setRegionRect(ur, w->contentRect);
+                }
+
+                if (auto* d = findDialogByPtr(wp)) d->bounds = w->contentRect;
+                if (w->visible) redrawDesktopAndWindows();
+
+                // Re-lookup in case vector untouched, and honor fUpdate for updateEvt queueing
+                if (auto* w2 = findWindowByPtr(wp)) {
+                    w2->needsUpdate = fUpdate ? true : prevNeedsUpdate;
+                }
+                if ((currentPort_ & 0x00FFFFFFu) == wp) {
+                    syncQuickDrawFromPort(currentPort_);
+                }
             }
             return true;
         }
         case 0xA92B: { // _GrowWindow(win, startPt, bBox) -> long
-            cpu_.pop32(); cpu_.pop32(); cpu_.pop32();
-            mem_.write32(cpu_.a[7], 0);
+            auto drawGrowOutline = [&](const MacRect& contentR, int16_t titleH) {
+                PortSurface savedSurf = qd_.targetSurface();
+                qd_.clearTargetSurface();
+                GrafState saved = qd_.state();
+                qd_.resetClip();
+                qd_.setOrigin(0, 0);
+                qd_.penNormal();
+                qd_.state().penMode = patXor;
+                qd_.state().penPat = QuickDraw::PAT_GRAY;
+                MacRect outer = {
+                    static_cast<int16_t>(contentR.top - titleH),
+                    contentR.left,
+                    contentR.bottom,
+                    contentR.right
+                };
+                qd_.frameRect(outer);
+                if (titleH > 0 && contentR.width() > 2) {
+                    qd_.paintRect({static_cast<int16_t>(contentR.top - 1),
+                                   static_cast<int16_t>(contentR.left + 1),
+                                   contentR.top,
+                                   static_cast<int16_t>(contentR.right - 1)});
+                }
+                if (contentR.width() > 32 && contentR.height() > 32) {
+                    int16_t vx = static_cast<int16_t>(contentR.right - 16);
+                    int16_t hy = static_cast<int16_t>(contentR.bottom - 16);
+                    qd_.paintRect({contentR.top, vx,
+                                   static_cast<int16_t>(contentR.bottom - 1),
+                                   static_cast<int16_t>(vx + 1)});
+                    qd_.paintRect({hy, static_cast<int16_t>(contentR.left + 1),
+                                   static_cast<int16_t>(hy + 1), vx});
+                    qd_.paintRect({hy, static_cast<int16_t>(vx + 1),
+                                   static_cast<int16_t>(hy + 1),
+                                   static_cast<int16_t>(contentR.right - 1)});
+                }
+                qd_.state() = saved;
+                qd_.setTargetSurface(savedSurf);
+            };
+
+            if (!growTrack_.active) {
+                uint32_t bBoxPtr = mem_.read32(cpu_.a[7] + 0) & 0x00FFFFFFu;
+                uint32_t startPt = mem_.read32(cpu_.a[7] + 4);
+                uint32_t wPtr    = mem_.read32(cpu_.a[7] + 8) & 0x00FFFFFFu;
+                HLEWindow* w = findWindowByPtr(wPtr);
+                if (!w) {
+                    cpu_.pop32(); cpu_.pop32(); cpu_.pop32();
+                    mem_.write32(cpu_.a[7], 0);
+                    return true;
+                }
+                int16_t sv = static_cast<int16_t>((startPt >> 16) & 0xFFFF);
+                int16_t sh = static_cast<int16_t>(startPt & 0xFFFF);
+                int scrW = static_cast<int>(mem_.screenWidth());
+                int scrH = static_cast<int>(mem_.screenHeight());
+                int minW = 64;
+                int minH = 64;
+                int screenMaxW = std::max(minW, scrW - static_cast<int>(w->contentRect.left));
+                int screenMaxH = std::max(minH, scrH - static_cast<int>(w->contentRect.top));
+                int maxW = screenMaxW;
+                int maxH = screenMaxH;
+                if (bBoxPtr != 0 && bBoxPtr + 8u <= RAM_SIZE) {
+                    MacRect bb = mem_.readRect(bBoxPtr);
+                    if (bb.left > 0) minW = std::max<int>(16, bb.left);
+                    if (bb.top > 0)  minH = std::max<int>(16, bb.top);
+                    screenMaxW = std::max(minW, scrW - static_cast<int>(w->contentRect.left));
+                    screenMaxH = std::max(minH, scrH - static_cast<int>(w->contentRect.top));
+                    maxW = (bb.right > 0)  ? std::min<int>(bb.right, screenMaxW)  : screenMaxW;
+                    maxH = (bb.bottom > 0) ? std::min<int>(bb.bottom, screenMaxH) : screenMaxH;
+                    if (maxW < minW) maxW = minW;
+                    if (maxH < minH) maxH = minH;
+                }
+                int16_t bp = static_cast<int16_t>(w->procID & 0x000Fu);
+                int16_t th = (w->procID >= 2048 || w->procID == 544) ? 11 : ((bp == 1 || bp == 2 || bp == 3) ? 0 : 19);
+
+                growTrack_ = {};
+                growTrack_.active = true;
+                growTrack_.windowPtr = w->ptr;
+                growTrack_.origRect = w->contentRect;
+                growTrack_.startPt = {sv, sh};
+                growTrack_.titleH = th;
+                growTrack_.minW = static_cast<int16_t>(minW);
+                growTrack_.minH = static_cast<int16_t>(minH);
+                growTrack_.maxW = static_cast<int16_t>(maxW);
+                growTrack_.maxH = static_cast<int16_t>(maxH);
+                growTrack_.curW = static_cast<int16_t>(w->contentRect.width());
+                growTrack_.curH = static_cast<int16_t>(w->contentRect.height());
+                growTrack_.outlineDrawn = false;
+            }
+
+            // Consume queued mouseUp/nullEvent while tracking resize drag
+            bool done = !mouseBtnDown_;
+            while (!events_.empty()) {
+                MacEvent ev = events_.front();
+                if (ev.what == MacEventWhat::mouseUp) {
+                    events_.pop_front();
+                    mousePos_ = ev.where;
+                    mouseBtnDown_ = false;
+                    done = true;
+                    break;
+                } else if (ev.what == MacEventWhat::nullEvent) {
+                    events_.pop_front();
+                } else {
+                    break;
+                }
+            }
+
+            int rawW = static_cast<int>(growTrack_.origRect.width()) +
+                       (static_cast<int>(mousePos_.h) - static_cast<int>(growTrack_.startPt.h));
+            int rawH = static_cast<int>(growTrack_.origRect.height()) +
+                       (static_cast<int>(mousePos_.v) - static_cast<int>(growTrack_.startPt.v));
+            int16_t newW = static_cast<int16_t>(std::clamp(rawW, static_cast<int>(growTrack_.minW), static_cast<int>(growTrack_.maxW)));
+            int16_t newH = static_cast<int16_t>(std::clamp(rawH, static_cast<int>(growTrack_.minH), static_cast<int>(growTrack_.maxH)));
+            MacRect previewR = {
+                growTrack_.origRect.top,
+                growTrack_.origRect.left,
+                static_cast<int16_t>(growTrack_.origRect.top + newH),
+                static_cast<int16_t>(growTrack_.origRect.left + newW)
+            };
+
+            if (!done) {
+                if (!growTrack_.outlineDrawn ||
+                    previewR.right != growTrack_.drawnRect.right ||
+                    previewR.bottom != growTrack_.drawnRect.bottom) {
+                    if (growTrack_.outlineDrawn) {
+                        drawGrowOutline(growTrack_.drawnRect, growTrack_.titleH);
+                    }
+                    drawGrowOutline(previewR, growTrack_.titleH);
+                    growTrack_.outlineDrawn = true;
+                    growTrack_.drawnRect = previewR;
+                }
+                growTrack_.curW = newW;
+                growTrack_.curH = newH;
+                cpu_.pc = (cpu_.pc - 2) & 0x00FFFFFFu;
+                idleYieldFrame_ = true;
+                cpu_.requestYield();
+                return true;
+            }
+
+            // Mouse released: erase XOR outline cleanly before returning!
+            if (growTrack_.outlineDrawn) {
+                drawGrowOutline(growTrack_.drawnRect, growTrack_.titleH);
+                growTrack_.outlineDrawn = false;
+            }
+
+            int16_t origW = static_cast<int16_t>(growTrack_.origRect.width());
+            int16_t origH = static_cast<int16_t>(growTrack_.origRect.height());
+            bool moved = (mousePos_.h != growTrack_.startPt.h || mousePos_.v != growTrack_.startPt.v);
+            growTrack_.active = false;
+
+            cpu_.pop32(); // bBox
+            cpu_.pop32(); // startPt
+            cpu_.pop32(); // win
+            uint32_t result = 0;
+            if (moved && (newW != origW || newH != origH)) {
+                result = (static_cast<uint32_t>(static_cast<uint16_t>(newH)) << 16) |
+                         static_cast<uint16_t>(newW);
+            }
+            mem_.write32(cpu_.a[7], result);
             return true;
         }
         case 0xA91F: // _SelectWindow
@@ -4096,6 +4345,19 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
                         }
                         if (titleBar.contains(h, v)) {
                             part = inDrag;
+                            hitWin = it->ptr;
+                            break;
+                        }
+                    }
+                    bool hasGrowBox = (it->procID == 0 || it->procID == 8);
+                    if (hasGrowBox) {
+                        int16_t growLeft = std::max<int16_t>(it->contentRect.left,
+                                                             static_cast<int16_t>(it->contentRect.right - 16));
+                        int16_t growTop  = std::max<int16_t>(it->contentRect.top,
+                                                             static_cast<int16_t>(it->contentRect.bottom - 16));
+                        if (h >= growLeft && h <= it->contentRect.right &&
+                            v >= growTop && v <= it->contentRect.bottom) {
+                            part = inGrow;
                             hitWin = it->ptr;
                             break;
                         }
@@ -4199,7 +4461,10 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             return true;
         }
         case 0xA904: { // _DrawGrowIcon(win)
-            cpu_.pop32();
+            uint32_t wPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (auto* w = findWindowByPtr(wPtr)) {
+                drawGrowIcon(*w, w == frontWindow());
+            }
             return true;
         }
         case 0xA91C: { // _HiliteWindow(win, fHilite)

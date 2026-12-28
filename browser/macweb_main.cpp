@@ -49,10 +49,11 @@ static void printUsage(const char* argv0) {
     std::printf("  --wait-ms <ms>           Headless wait budget for page/images/media (default: 4000)\n");
     std::printf("  --screenshot <file>      Headless mode: render page and save PNG or PPM screenshot\n");
     std::printf("  --chrome                 Include MacWeb toolbar & status bar in headless screenshot\n");
+    std::printf("  --devtools               Open Chrome-style bottom DevTools panel (Console/Network/Elements)\n");
     std::printf("  --scroll <px>            Scroll vertically by <px> before capturing headless screenshot\n");
     std::printf("  --click <x,y>            Click at viewport coordinate (x,y) before final screenshot\n");
     std::printf("  --type <text>            Type text into focused input before final screenshot\n");
-    std::printf("  --enter                  Press Enter after --type and wait for navigation\n");
+    std::printf("  --enter                  Press Enter and wait for navigation\n");
     std::printf("  --play-video             Start playback of first <video> and wait for decoded frames\n");
     std::printf("  --widgets toolbox|flat   Select UI widget framework adapter at startup\n");
     std::printf("  --mono                   Start in 1-bit Classic Monochrome mode\n");
@@ -90,11 +91,12 @@ struct MacWebToolbar {
     mac::toolbox_ui::ControlRef btnHome;
     mac::toolbox_ui::ControlRef btnAbout;
     mac::toolbox_ui::ControlRef btnJs;
+    mac::toolbox_ui::ControlRef btnDev;
     mac::toolbox_ui::ControlRef btnWidgets;
     mac::toolbox_ui::ControlRef btnGo;
     mac::toolbox_ui::TERef urlEdit;
 
-    void layout(int screenW, bool jsOn, const std::string& widgetLabel) {
+    void layout(int screenW, bool jsOn, bool devOpen, const std::string& widgetLabel) {
         using namespace mac::toolbox_ui;
         btnBack    = NewControl({4,   6, 22,  52}, "Back",   true, 0, 0, 1, pushButProc);
         btnFwd     = NewControl({4,  56, 22,  96}, "Fwd",    true, 0, 0, 1, pushButProc);
@@ -102,6 +104,7 @@ struct MacWebToolbar {
         btnHome    = NewControl({4, 158, 22, 206}, "Home",   true, 0, 0, 1, pushButProc);
         btnAbout   = NewControl({4, 210, 22, 268}, "About",  true, 0, 0, 1, pushButProc);
         btnJs      = NewControl({4, 272, 22, 326}, jsOn ? "JS:On" : "JS:Off", true, 0, 0, 1, pushButProc);
+        btnDev     = NewControl({4, 330, 22, 376}, devOpen ? "Dev-" : "Dev", true, 0, 0, 1, pushButProc);
 
         int rightX = screenW - 6;
         int widW = 116;
@@ -158,7 +161,188 @@ static void extractFramebufferRGB(const mac::Memory& mem, const mac::QuickDraw& 
     }
 }
 
-static void paintChrome(mac::QuickDraw& qd, MacWebToolbar& bar, mac::WebEngine& web,
+struct DevToolsPanel {
+    enum class Tab { Console = 0, Network = 1, Elements = 2 };
+    bool open = false;
+    Tab tab = Tab::Console;
+    int height = 210;
+    int scrollLine = 0;
+    mac::toolbox_ui::TERef replEdit;
+    mac::MacRect panelRect{};
+    mac::MacRect tabConsoleRect{};
+    mac::MacRect tabNetworkRect{};
+    mac::MacRect tabElementsRect{};
+    mac::MacRect clearBtnRect{};
+    mac::MacRect closeBtnRect{};
+    mac::MacRect replRect{};
+
+    void layout(int fbW, int fbH, int statusH) {
+        int h = std::clamp(height, 120, std::max(120, fbH / 2));
+        int top = std::max(48 + 80, fbH - statusH - h);
+        panelRect = {static_cast<int16_t>(top), 0, static_cast<int16_t>(fbH - statusH), static_cast<int16_t>(fbW)};
+        int16_t ty0 = static_cast<int16_t>(top + 2);
+        int16_t ty1 = static_cast<int16_t>(top + 20);
+        tabConsoleRect  = {ty0, 6,   ty1, 78};
+        tabNetworkRect  = {ty0, 82,  ty1, 154};
+        tabElementsRect = {ty0, 158, ty1, 234};
+        clearBtnRect    = {ty0, static_cast<int16_t>(std::max(244, fbW - 86)), ty1, static_cast<int16_t>(std::max(284, fbW - 34))};
+        closeBtnRect    = {ty0, static_cast<int16_t>(std::max(290, fbW - 26)), ty1, static_cast<int16_t>(fbW - 6)};
+        replRect = {static_cast<int16_t>(panelRect.bottom - 20), 20,
+                    static_cast<int16_t>(panelRect.bottom - 2), static_cast<int16_t>(fbW - 6)};
+        if (!replEdit) {
+            replEdit = mac::toolbox_ui::TENew(replRect, replRect, false, false);
+        } else {
+            replEdit->destRect = replRect;
+            replEdit->viewRect = replRect;
+        }
+    }
+
+    static std::string clipToWidth(const std::string& s, int maxChars) {
+        if (static_cast<int>(s.size()) <= maxChars) return s;
+        if (maxChars <= 3) return s.substr(0, static_cast<size_t>(std::max(0, maxChars)));
+        return s.substr(0, static_cast<size_t>(maxChars - 3)) + "...";
+    }
+
+    void paint(mac::QuickDraw& qd, const mac::WebEngine& web, int fbW) {
+        if (!open) return;
+        qd.resetClip();
+        qd.setOrigin(0, 0);
+        qd.penNormal();
+
+        // Background & top divider
+        if (qd.colorMode()) qd.fillRectRGB(panelRect, {245, 246, 250});
+        else qd.fillRect(panelRect, mac::QuickDraw::PAT_WHITE);
+        qd.setForeColor({64, 72, 92});
+        qd.moveTo(panelRect.left, panelRect.top);
+        qd.lineTo(panelRect.right, panelRect.top);
+
+        // Header bar
+        mac::MacRect hdr = {static_cast<int16_t>(panelRect.top + 1), panelRect.left,
+                            static_cast<int16_t>(panelRect.top + 22), panelRect.right};
+        if (qd.colorMode()) qd.fillRectRGB(hdr, {226, 229, 238});
+        qd.setForeColor({120, 126, 144});
+        qd.moveTo(panelRect.left, static_cast<int16_t>(panelRect.top + 22));
+        qd.lineTo(panelRect.right, static_cast<int16_t>(panelRect.top + 22));
+
+        auto drawTab = [&](const mac::MacRect& r, const char* label, bool active) {
+            if (qd.colorMode()) {
+                qd.fillRectRGB(r, active ? mac::RGBColor{255, 255, 255} : mac::RGBColor{212, 216, 228});
+            } else {
+                qd.fillRect(r, active ? mac::QuickDraw::PAT_WHITE : mac::QuickDraw::PAT_LTGRAY);
+            }
+            qd.setForeColor(active ? mac::RGBColor{26, 58, 122} : mac::RGBColor{40, 44, 56});
+            qd.frameRect(r);
+            qd.state().txFont = mac::FONT_GENEVA;
+            qd.state().txFace = active ? mac::STYLE_BOLD : mac::STYLE_PLAIN;
+            qd.state().txMode = mac::srcOr;
+            qd.drawCenteredString(r, label);
+        };
+        drawTab(tabConsoleRect,  "Console",  tab == Tab::Console);
+        drawTab(tabNetworkRect,  "Network",  tab == Tab::Network);
+        drawTab(tabElementsRect, "Elements", tab == Tab::Elements);
+        drawTab(clearBtnRect,    "Clear",    false);
+        drawTab(closeBtnRect,    "X",        false);
+
+        int contentTop = panelRect.top + 25;
+        int contentBot = (tab == Tab::Console) ? (panelRect.bottom - 24) : (panelRect.bottom - 3);
+        int lineH = 13;
+        int visLines = std::max(1, (contentBot - contentTop) / lineH);
+        int maxChars = std::max(32, (fbW - 16) / 6);
+
+        qd.setClipRect({static_cast<int16_t>(contentTop), 0,
+                        static_cast<int16_t>(contentBot), static_cast<int16_t>(fbW)});
+        qd.state().txFont = mac::FONT_MONACO;
+        qd.state().txFace = mac::STYLE_PLAIN;
+        qd.state().txMode = mac::srcOr;
+
+        if (tab == Tab::Console) {
+            const auto& entries = web.consoleEntries();
+            int total = static_cast<int>(entries.size());
+            int maxSc = std::max(0, total - visLines);
+            scrollLine = std::clamp(scrollLine, 0, maxSc);
+            int y = contentTop + 10;
+            if (entries.empty()) {
+                qd.setForeColor({120, 126, 140});
+                qd.drawStringAt(8, static_cast<int16_t>(y), "(Console empty - type JS below and press Enter)");
+            } else {
+                for (int i = scrollLine; i < total && (i - scrollLine) < visLines; ++i) {
+                    const auto& e = entries[static_cast<size_t>(i)];
+                    const char* prefix = "  ";
+                    mac::RGBColor col{32, 36, 44};
+                    switch (e.level) {
+                        case mac::WebEngine::ConsoleEntry::Level::Info:   prefix = "[i] "; col = {24, 92, 180}; break;
+                        case mac::WebEngine::ConsoleEntry::Level::Warn:   prefix = "[!] "; col = {168, 102, 0}; break;
+                        case mac::WebEngine::ConsoleEntry::Level::Error:  prefix = "[x] "; col = {196, 28, 28}; break;
+                        case mac::WebEngine::ConsoleEntry::Level::Input:  prefix = "> ";   col = {20, 52, 128}; break;
+                        case mac::WebEngine::ConsoleEntry::Level::Result: prefix = "< ";   col = {16, 118, 92}; break;
+                        default: prefix = "  "; col = {32, 36, 44}; break;
+                    }
+                    qd.setForeColor(col);
+                    qd.drawStringAt(6, static_cast<int16_t>(y), clipToWidth(std::string(prefix) + e.text, maxChars));
+                    y += lineH;
+                }
+            }
+            qd.resetClip();
+            qd.setForeColor({160, 166, 182});
+            qd.moveTo(panelRect.left, static_cast<int16_t>(panelRect.bottom - 22));
+            qd.lineTo(panelRect.right, static_cast<int16_t>(panelRect.bottom - 22));
+            qd.setForeColor({26, 58, 122});
+            qd.state().txFont = mac::FONT_MONACO;
+            qd.drawStringAt(6, static_cast<int16_t>(panelRect.bottom - 7), ">");
+            mac::toolbox_ui::TEUpdate(qd, replEdit, "Eval JS (e.g. document.title, 1+2, document.querySelectorAll('a').length)");
+        } else if (tab == Tab::Network) {
+            auto nets = web.networkEntries();
+            int total = static_cast<int>(nets.size());
+            int maxSc = std::max(0, total - visLines);
+            scrollLine = std::clamp(scrollLine, 0, maxSc);
+            int y = contentTop + 10;
+            if (nets.empty()) {
+                qd.setForeColor({120, 126, 140});
+                qd.drawStringAt(8, static_cast<int16_t>(y), "(No HTTP requests recorded yet)");
+            } else {
+                for (int i = scrollLine; i < total && (i - scrollLine) < visLines; ++i) {
+                    const auto& n = nets[static_cast<size_t>(i)];
+                    bool bad = (n.statusCode == 0 || n.statusCode >= 400 || !n.error.empty());
+                    qd.setForeColor(bad ? mac::RGBColor{196, 28, 28}
+                                        : (n.cached ? mac::RGBColor{80, 96, 128} : mac::RGBColor{28, 36, 48}));
+                    char buf[96];
+                    std::snprintf(buf, sizeof(buf), "%3d %-4s %5uB %4dms %s ",
+                                  n.statusCode, n.method.c_str(),
+                                  static_cast<unsigned>(n.bytes), n.durationMs,
+                                  n.cached ? "[C]" : "   ");
+                    std::string line = std::string(buf) + n.url;
+                    if (!n.error.empty()) line += " (" + n.error + ")";
+                    qd.drawStringAt(6, static_cast<int16_t>(y), clipToWidth(line, maxChars));
+                    y += lineH;
+                }
+            }
+        } else {
+            std::string tree = web.domTreeSummary(200);
+            std::vector<std::string> lines;
+            size_t p = 0;
+            while (p < tree.size()) {
+                size_t nl = tree.find('\n', p);
+                if (nl == std::string::npos) nl = tree.size();
+                lines.push_back(tree.substr(p, nl - p));
+                p = nl + 1;
+            }
+            int total = static_cast<int>(lines.size());
+            int maxSc = std::max(0, total - visLines);
+            scrollLine = std::clamp(scrollLine, 0, maxSc);
+            int y = contentTop + 10;
+            qd.setForeColor({28, 52, 92});
+            for (int i = scrollLine; i < total && (i - scrollLine) < visLines; ++i) {
+                qd.drawStringAt(6, static_cast<int16_t>(y), clipToWidth(lines[static_cast<size_t>(i)], maxChars));
+                y += lineH;
+            }
+        }
+        qd.resetClip();
+        qd.setForeColor({0, 0, 0});
+    }
+};
+
+static void paintChrome(mac::QuickDraw& qd, MacWebToolbar& bar, DevToolsPanel& devtools,
+                        mac::WebEngine& web,
                         int fbW, int fbH, int toolbarH, int statusH, const mac::MacRect& vp) {
     qd.resetClip();
     qd.setOrigin(0, 0);
@@ -179,6 +363,7 @@ static void paintChrome(mac::QuickDraw& qd, MacWebToolbar& bar, mac::WebEngine& 
     Draw1Control(qd, bar.btnHome);
     Draw1Control(qd, bar.btnAbout);
     Draw1Control(qd, bar.btnJs);
+    Draw1Control(qd, bar.btnDev);
     if (bar.btnWidgets) Draw1Control(qd, bar.btnWidgets);
     Draw1Control(qd, bar.btnGo);
 
@@ -189,6 +374,10 @@ static void paintChrome(mac::QuickDraw& qd, MacWebToolbar& bar, mac::WebEngine& 
     TEUpdate(qd, bar.urlEdit, "Enter URL (e.g. https://www.google.ca/)");
 
     web.render(vp, true);
+    if (devtools.open) {
+        devtools.layout(fbW, fbH, statusH);
+        devtools.paint(qd, web, fbW);
+    }
 
     mac::MacRect stR = {static_cast<int16_t>(fbH - statusH), 0,
                         static_cast<int16_t>(fbH), static_cast<int16_t>(fbW)};
@@ -238,13 +427,18 @@ int main(int argc, char** argv) {
     std::string startUrl = "about:home";
     std::string screenshotPath;
     bool showChromeInHeadless = false;
+    bool startDevTools = false;
     int reqWidth = 0;
     int reqHeight = 0;
     int waitMs = 4000;
-    int scrollOffset = 0;
-    std::vector<std::pair<int, int>> clicks;
-    std::string typeText;
-    bool pressEnter = false;
+    struct HeadlessStep {
+        enum class Kind { Click, Type, Enter, Scroll };
+        Kind kind = Kind::Click;
+        int x = 0;
+        int y = 0;
+        std::string text;
+    };
+    std::vector<HeadlessStep> steps;
     bool playVideo = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -281,17 +475,32 @@ int main(int argc, char** argv) {
             showChromeInHeadless = true;
         } else if (arg == "--no-chrome") {
             showChromeInHeadless = false;
+        } else if (arg == "--devtools") {
+            startDevTools = true;
+            showChromeInHeadless = true;
         } else if (arg == "--scroll" && i + 1 < argc) {
-            scrollOffset = std::max(0, std::atoi(argv[++i]));
+            HeadlessStep st;
+            st.kind = HeadlessStep::Kind::Scroll;
+            st.y = std::max(0, std::atoi(argv[++i]));
+            steps.push_back(std::move(st));
         } else if (arg == "--click" && i + 1 < argc) {
             int cx = 0, cy = 0;
             if (std::sscanf(argv[++i], "%d,%d", &cx, &cy) == 2) {
-                clicks.push_back({cx, cy});
+                HeadlessStep st;
+                st.kind = HeadlessStep::Kind::Click;
+                st.x = cx;
+                st.y = cy;
+                steps.push_back(std::move(st));
             }
         } else if (arg == "--type" && i + 1 < argc) {
-            typeText = argv[++i];
+            HeadlessStep st;
+            st.kind = HeadlessStep::Kind::Type;
+            st.text = argv[++i];
+            steps.push_back(std::move(st));
         } else if (arg == "--enter") {
-            pressEnter = true;
+            HeadlessStep st;
+            st.kind = HeadlessStep::Kind::Enter;
+            steps.push_back(std::move(st));
         } else if (arg == "--play-video") {
             playVideo = true;
         } else if (arg == "--widgets" && i + 1 < argc) {
@@ -327,9 +536,15 @@ int main(int argc, char** argv) {
 
         const int TOOLBAR_H = 48;
         const int STATUS_H  = 18;
+        DevToolsPanel devtools;
+        devtools.open = startDevTools;
+        if (devtools.open) devtools.layout(fbW, fbH, STATUS_H);
+        int vpBottom = showChromeInHeadless
+            ? (devtools.open ? static_cast<int>(devtools.panelRect.top) : (fbH - STATUS_H))
+            : fbH;
         mac::MacRect vp = showChromeInHeadless
             ? mac::MacRect{static_cast<int16_t>(TOOLBAR_H), 0,
-                           static_cast<int16_t>(fbH - STATUS_H), static_cast<int16_t>(fbW)}
+                           static_cast<int16_t>(vpBottom), static_cast<int16_t>(fbW)}
             : mac::MacRect{0, 0, static_cast<int16_t>(fbH), static_cast<int16_t>(fbW)};
 
         web.navigate(startUrl, true);
@@ -341,23 +556,24 @@ int main(int argc, char** argv) {
         qd.clearScreen(false);
         web.render(vp, showChromeInHeadless);
 
-        // Replay optional headless interactions (--click / --type / --enter / --scroll)
-        for (const auto& pt : clicks) {
-            web.handleClick(pt.first, pt.second, vp, showChromeInHeadless);
-            waitForPageAndResources(web, std::min(waitMs, 2500));
-            web.render(vp, showChromeInHeadless);
-        }
-        if (!typeText.empty()) {
-            for (char ch : typeText) {
-                web.handleKeyDown(static_cast<uint8_t>(ch), false, false);
-            }
-            if (pressEnter) {
+        // Replay optional headless interactions in EXACT CLI order (--click / --type / --enter / --scroll)!
+        for (const auto& st : steps) {
+            if (st.kind == HeadlessStep::Kind::Click) {
+                web.handleClick(st.x, st.y, vp, showChromeInHeadless);
+                waitForPageAndResources(web, std::min(waitMs, 3500));
+                web.render(vp, showChromeInHeadless);
+            } else if (st.kind == HeadlessStep::Kind::Type) {
+                for (char ch : st.text) {
+                    web.handleKeyDown(static_cast<uint8_t>(ch), false, false);
+                }
+                web.render(vp, showChromeInHeadless);
+            } else if (st.kind == HeadlessStep::Kind::Enter) {
                 web.handleKeyDown('\r', false, false);
                 waitForPageAndResources(web, waitMs);
+                web.render(vp, showChromeInHeadless);
+            } else if (st.kind == HeadlessStep::Kind::Scroll) {
+                web.scrollTo(st.y);
             }
-        }
-        if (scrollOffset > 0) {
-            web.scrollTo(scrollOffset);
         }
         if (playVideo) {
             bool gotFrame = web.playFirstVideo(std::max(waitMs, 5000));
@@ -375,9 +591,9 @@ int main(int argc, char** argv) {
             MacWebToolbar bar;
             std::string widLbl = (web.widgetFramework().backendKind() == mac::MacWebWidgetBackend::QuickDrawFlat)
                                      ? "UI: Flat QD" : "UI: Toolbox";
-            bar.layout(fbW, web.jsEnabled(), widLbl);
+            bar.layout(fbW, web.jsEnabled(), devtools.open, widLbl);
             mac::toolbox_ui::TESetText(bar.urlEdit, web.currentUrl());
-            paintChrome(qd, bar, web, fbW, fbH, TOOLBAR_H, STATUS_H, vp);
+            paintChrome(qd, bar, devtools, web, fbW, fbH, TOOLBAR_H, STATUS_H, vp);
         } else {
             qd.resetClip();
             qd.setOrigin(0, 0);
@@ -392,8 +608,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Failed to save screenshot to %s\n", screenshotPath.c_str());
             return 1;
         }
-        std::printf("Saved %dx%d screenshot: %s | title=\"%s\" | images=%d | contentH=%d | status=\"%s\"\n",
-                    fbW, fbH, screenshotPath.c_str(), web.pageTitle().c_str(),
+        std::printf("Saved %dx%d screenshot: %s | url=\"%s\" | title=\"%s\" | images=%d | contentH=%d | status=\"%s\"\n",
+                    fbW, fbH, screenshotPath.c_str(), web.currentUrl().c_str(), web.pageTitle().c_str(),
                     web.loadedImageCount(), web.contentHeight(), web.statusText().c_str());
         return 0;
     }
@@ -476,19 +692,23 @@ int main(int argc, char** argv) {
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
     MacWebToolbar bar;
+    DevToolsPanel devtools;
+    devtools.open = startDevTools;
+    const int TOOLBAR_H = 48;
+    const int STATUS_H  = 18;
     auto relayoutBar = [&]() {
         std::string widLbl = (web.widgetFramework().backendKind() == mac::MacWebWidgetBackend::QuickDrawFlat)
                                  ? "UI: Flat QD" : "UI: Toolbox";
-        bar.layout(fbW, web.jsEnabled(), widLbl);
+        bar.layout(fbW, web.jsEnabled(), devtools.open, widLbl);
+        devtools.layout(fbW, fbH, STATUS_H);
     };
     relayoutBar();
     mac::toolbox_ui::TESetText(bar.urlEdit, web.currentUrl());
 
-    const int TOOLBAR_H = 48;
-    const int STATUS_H  = 18;
     auto pageViewport = [&]() -> mac::MacRect {
+        int vpBot = devtools.open ? static_cast<int>(devtools.panelRect.top) : (fbH - STATUS_H);
         return {static_cast<int16_t>(TOOLBAR_H), 0,
-                static_cast<int16_t>(fbH - STATUS_H), static_cast<int16_t>(fbW)};
+                static_cast<int16_t>(vpBot), static_cast<int16_t>(fbW)};
     };
 
     bool running = true;
@@ -527,7 +747,15 @@ int main(int argc, char** argv) {
             } else if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                 releaseCapture();
             } else if (ev.type == SDL_MOUSEWHEEL) {
-                web.scrollBy(-ev.wheel.y * 36);
+                int mx = 0, my = 0;
+                SDL_GetMouseState(&mx, &my);
+                int fx = 0, fy = 0;
+                mapWindowToFB(mx, my, fx, fy);
+                if (devtools.open && devtools.panelRect.contains(fx, fy)) {
+                    devtools.scrollLine = std::max(0, devtools.scrollLine - ev.wheel.y * 2);
+                } else {
+                    web.scrollBy(-ev.wheel.y * 36);
+                }
                 dirty = true;
             } else if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) {
                 int fx = 0, fy = 0;
@@ -538,26 +766,35 @@ int main(int argc, char** argv) {
                 if (TestControl(bar.btnBack, hx, hy) != kControlNoPart) {
                     web.goBack();
                     TEDeactivate(bar.urlEdit);
+                    if (devtools.replEdit) TEDeactivate(devtools.replEdit);
                     TESetText(bar.urlEdit, web.currentUrl());
                 } else if (TestControl(bar.btnFwd, hx, hy) != kControlNoPart) {
                     web.goForward();
                     TEDeactivate(bar.urlEdit);
+                    if (devtools.replEdit) TEDeactivate(devtools.replEdit);
                     TESetText(bar.urlEdit, web.currentUrl());
                 } else if (TestControl(bar.btnReload, hx, hy) != kControlNoPart) {
                     web.reload();
                     TEDeactivate(bar.urlEdit);
+                    if (devtools.replEdit) TEDeactivate(devtools.replEdit);
                 } else if (TestControl(bar.btnHome, hx, hy) != kControlNoPart) {
                     web.goHome();
                     TEDeactivate(bar.urlEdit);
+                    if (devtools.replEdit) TEDeactivate(devtools.replEdit);
                     TESetText(bar.urlEdit, web.currentUrl());
                 } else if (TestControl(bar.btnAbout, hx, hy) != kControlNoPart) {
                     web.navigate("about:version", true);
                     TEDeactivate(bar.urlEdit);
+                    if (devtools.replEdit) TEDeactivate(devtools.replEdit);
                     TESetText(bar.urlEdit, web.currentUrl());
                 } else if (TestControl(bar.btnJs, hx, hy) != kControlNoPart) {
                     web.setJsEnabled(!web.jsEnabled());
                     relayoutBar();
                     web.reload();
+                } else if (TestControl(bar.btnDev, hx, hy) != kControlNoPart) {
+                    devtools.open = !devtools.open;
+                    if (!devtools.open && devtools.replEdit) TEDeactivate(devtools.replEdit);
+                    relayoutBar();
                 } else if (TestControl(bar.btnWidgets, hx, hy) != kControlNoPart) {
                     auto next = (web.widgetFramework().backendKind() == mac::MacWebWidgetBackend::QuickDrawFlat)
                                     ? mac::MacWebWidgetBackend::MacToolboxEmu
@@ -570,13 +807,43 @@ int main(int argc, char** argv) {
                     }
                 } else if (TestControl(bar.btnGo, hx, hy) != kControlNoPart) {
                     TEDeactivate(bar.urlEdit);
+                    if (devtools.replEdit) TEDeactivate(devtools.replEdit);
                     web.navigate(TEGetText(bar.urlEdit), true);
                 } else if (bar.urlEdit && bar.urlEdit->viewRect.contains(fx, fy)) {
                     web.blurFocusedInput();
+                    if (devtools.replEdit) TEDeactivate(devtools.replEdit);
                     TEActivate(bar.urlEdit);
                     TEClick(bar.urlEdit, hx, hy);
+                } else if (devtools.open && devtools.panelRect.contains(fx, fy)) {
+                    TEDeactivate(bar.urlEdit);
+                    web.blurFocusedInput();
+                    if (devtools.tabConsoleRect.contains(fx, fy)) {
+                        devtools.tab = DevToolsPanel::Tab::Console;
+                        devtools.scrollLine = 0;
+                    } else if (devtools.tabNetworkRect.contains(fx, fy)) {
+                        devtools.tab = DevToolsPanel::Tab::Network;
+                        devtools.scrollLine = 0;
+                        if (devtools.replEdit) TEDeactivate(devtools.replEdit);
+                    } else if (devtools.tabElementsRect.contains(fx, fy)) {
+                        devtools.tab = DevToolsPanel::Tab::Elements;
+                        devtools.scrollLine = 0;
+                        if (devtools.replEdit) TEDeactivate(devtools.replEdit);
+                    } else if (devtools.clearBtnRect.contains(fx, fy)) {
+                        if (devtools.tab == DevToolsPanel::Tab::Console) web.clearConsole();
+                        else if (devtools.tab == DevToolsPanel::Tab::Network) web.clearNetworkLog();
+                        devtools.scrollLine = 0;
+                    } else if (devtools.closeBtnRect.contains(fx, fy)) {
+                        devtools.open = false;
+                        if (devtools.replEdit) TEDeactivate(devtools.replEdit);
+                        relayoutBar();
+                    } else if (devtools.tab == DevToolsPanel::Tab::Console &&
+                               devtools.replEdit && devtools.replRect.contains(fx, fy)) {
+                        TEActivate(devtools.replEdit);
+                        TEClick(devtools.replEdit, hx, hy);
+                    }
                 } else {
                     TEDeactivate(bar.urlEdit);
+                    if (devtools.replEdit) TEDeactivate(devtools.replEdit);
                     auto vp = pageViewport();
                     if (vp.contains(fx, fy)) {
                         if (web.handleClick(fx - vp.left, fy - vp.top, vp, true)) {
@@ -603,8 +870,16 @@ int main(int argc, char** argv) {
                 bool shift = (ev.key.keysym.mod & KMOD_SHIFT) != 0;
                 bool cmd   = (ev.key.keysym.mod & (KMOD_CTRL | KMOD_GUI)) != 0;
                 if (cmd && sym == SDLK_q) { running = false; break; }
+                if (sym == SDLK_F12 || (cmd && shift && sym == SDLK_i)) {
+                    devtools.open = !devtools.open;
+                    if (!devtools.open && devtools.replEdit) mac::toolbox_ui::TEDeactivate(devtools.replEdit);
+                    relayoutBar();
+                    dirty = true;
+                    continue;
+                }
                 if (cmd && sym == SDLK_l) {
                     web.blurFocusedInput();
+                    if (devtools.replEdit) mac::toolbox_ui::TEDeactivate(devtools.replEdit);
                     mac::toolbox_ui::TEActivate(bar.urlEdit);
                     mac::toolbox_ui::TESetSelect(bar.urlEdit, 0, mac::toolbox_ui::TEGetText(bar.urlEdit).size());
                     dirty = true;
@@ -647,7 +922,21 @@ int main(int argc, char** argv) {
                 }
                 uint8_t ascii = sdlKeyToMacAscii(sym);
                 if (ascii != 0) {
-                    if (bar.urlEdit && bar.urlEdit->active) {
+                    if (devtools.open && devtools.replEdit && devtools.replEdit->active) {
+                        if (ascii == '\r') {
+                            std::string expr = mac::toolbox_ui::TEGetText(devtools.replEdit);
+                            if (!expr.empty()) {
+                                web.evalConsole(expr);
+                                mac::toolbox_ui::TESetText(devtools.replEdit, "");
+                                devtools.scrollLine = std::max(0, static_cast<int>(web.consoleEntries().size()) - 6);
+                                mac::toolbox_ui::TESetText(bar.urlEdit, web.currentUrl());
+                            }
+                        } else if (ascii == 27) {
+                            mac::toolbox_ui::TEDeactivate(devtools.replEdit);
+                        } else {
+                            mac::toolbox_ui::TEKey(devtools.replEdit, ascii);
+                        }
+                    } else if (bar.urlEdit && bar.urlEdit->active) {
                         if (ascii == '\r') {
                             mac::toolbox_ui::TEDeactivate(bar.urlEdit);
                             web.navigate(mac::toolbox_ui::TEGetText(bar.urlEdit), true);
@@ -675,7 +964,9 @@ int main(int argc, char** argv) {
                 for (const char* p = ev.text.text; *p; ++p) {
                     uint8_t ch = static_cast<uint8_t>(*p);
                     if (ch < 32 || ch >= 127) continue;
-                    if (bar.urlEdit && bar.urlEdit->active) {
+                    if (devtools.open && devtools.replEdit && devtools.replEdit->active) {
+                        mac::toolbox_ui::TEKey(devtools.replEdit, ch);
+                    } else if (bar.urlEdit && bar.urlEdit->active) {
                         mac::toolbox_ui::TEKey(bar.urlEdit, ch);
                     } else if (web.hasFocusedInput()) {
                         web.handleKeyDown(ch, false, false);
@@ -703,7 +994,7 @@ int main(int argc, char** argv) {
 
         if (dirty) {
             dirty = false;
-            paintChrome(qd, bar, web, fbW, fbH, TOOLBAR_H, STATUS_H, pageViewport());
+            paintChrome(qd, bar, devtools, web, fbW, fbH, TOOLBAR_H, STATUS_H, pageViewport());
             extractFramebufferRGB(mem, qd, fbW, fbH, rgbBuf);
 
             int dw = fbW, dh = fbH;

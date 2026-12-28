@@ -76,6 +76,32 @@ public:
     std::string evalJsSnippet(const std::string& code, std::string* errorOut = nullptr);
     const std::vector<std::string>& consoleLog() const { return jsConsole_; }
 
+    // Chrome-style DevTools Console, Network Log, and DOM Inspector APIs
+    struct ConsoleEntry {
+        enum class Level { Log, Info, Warn, Error, Input, Result };
+        Level level = Level::Log;
+        std::string text;
+    };
+
+    struct NetworkEntry {
+        std::string method;
+        std::string url;
+        std::string contentType;
+        std::string error;
+        int statusCode = 0;
+        size_t bytes = 0;
+        int durationMs = 0;
+        bool cached = false;
+    };
+
+    const std::vector<ConsoleEntry>& consoleEntries() const { return consoleEntries_; }
+    void clearConsole();
+    std::vector<NetworkEntry> networkEntries() const;
+    void clearNetworkLog();
+    std::string evalConsole(const std::string& expr);
+    std::string domTreeSummary(int maxLines = 160) const;
+    const std::string& pageHtml() const { return currentHtml_; }
+
     // Pluggable UI Widget Framework Adapter
     void setWidgetFramework(std::unique_ptr<IWidgetFramework> fw);
     void setWidgetBackend(MacWebWidgetBackend kind);
@@ -119,7 +145,11 @@ private:
     int scrollY_ = 0;
     int contentHeight_ = 0;
     bool jsEnabled_ = true;
+    bool jsFallbackActive_ = false;
     std::vector<std::string> jsConsole_;
+    std::vector<ConsoleEntry> consoleEntries_;
+    mutable sync::mutex netLogMutex_;
+    std::vector<NetworkEntry> networkEntries_;
 
     // Built-in scrollbar drag & hold-to-repeat state
     enum class ScrollbarHoldPart { None, UpArrow, DownArrow, PageUp, PageDown, Thumb };
@@ -141,6 +171,7 @@ private:
     bool fetchIsPost_ = false;
     std::string lastPostBody_;
     HttpResponse fetchResult_;
+    int fetchDurationMs_ = 0;
 #if !defined(MACWEB_NO_THREADS)
     std::thread fetchThread_;
 #endif
@@ -173,6 +204,10 @@ private:
     std::string executePageScripts(const std::string& html);
     void runElementEventJs(const std::string& code, const std::string& elValue, int selectedIndex);
     void rebuildDocument(int width);
+    void recordConsole(ConsoleEntry::Level level, const std::string& text);
+    void recordNetwork(const NetworkEntry& entry);
+    void recordNetworkFromResponse(const std::string& method, const std::string& reqUrl,
+                                   const HttpResponse& resp, int durationMs);
 
     static std::string builtinHomeHtml(const MacWebBuildInfo& info);
     static std::string builtinVersionHtml(const MacWebBuildInfo& info);
