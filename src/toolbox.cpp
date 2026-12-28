@@ -977,7 +977,11 @@ void Toolbox::redrawDesktopAndWindows() {
     HLEWindow* fw = frontWindow();
     for (auto& w : windows_) {
         if (!w.visible) continue;
-        qd_.drawWindowFrame(w.contentRect, w.title, (&w == fw), w.hasGoAway, (w.procID == 0 || w.procID == 8));
+        if (findDialogByPtr(w.ptr)) {
+            drawDialog(w.ptr);
+        } else {
+            qd_.drawWindowFrame(w.contentRect, w.title, (&w == fw), w.hasGoAway, (w.procID == 0 || w.procID == 8));
+        }
         w.needsUpdate = true;
     }
     drawAppMenuBar();
@@ -1184,10 +1188,12 @@ void Toolbox::postKeyUp(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers) {
 }
 
 void Toolbox::handleTrap(uint16_t op) {
-    // Log trap for live 68000 debugger (keep last 200 entries)
+    // Log trap for live 68000 debugger (keep last 200 entries; deduplicate idle _ModalDialog re-polls)
     uint32_t trapPC = (cpu_.pc - 2) & 0x00FFFFFFu;
-    if (trapLog_.size() >= 200) trapLog_.pop_front();
-    trapLog_.push_back({trapPC, op, trapName(op), {}});
+    if (!(op == 0xA991 && !trapLog_.empty() && trapLog_.back().trap == 0xA991 && trapLog_.back().pc == trapPC)) {
+        if (trapLog_.size() >= 200) trapLog_.pop_front();
+        trapLog_.push_back({trapPC, op, trapName(op), {}});
+    }
 
     // If invoked via our synthetic ROM trap trampoline table (ROM_BASE + 0x10000..0x13FFF)
     // by an app doing _GetTrapAddress + JSR (A0), pop the JSR return address before running
@@ -2608,11 +2614,13 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
 
         case 0xA915: { // _ShowWindow
             uint32_t wPtr = cpu_.pop32();
+            if (auto* d = findDialogByPtr(wPtr)) d->visible = true;
             if (auto* w = findWindowByPtr(wPtr)) { w->visible = true; redrawDesktopAndWindows(); }
             return true;
         }
         case 0xA916: { // _HideWindow
             uint32_t wPtr = cpu_.pop32();
+            if (auto* d = findDialogByPtr(wPtr)) d->visible = false;
             if (auto* w = findWindowByPtr(wPtr)) { w->visible = false; redrawDesktopAndWindows(); }
             return true;
         }
@@ -3442,7 +3450,7 @@ void Toolbox::parseDitlItems(HLEDialog& dlg, const uint8_t* data, size_t len) {
         if (baseType == 4 || baseType == 5 || baseType == 6 || baseType == 8 || baseType == 16) {
             it.text.assign(reinterpret_cast<const char*>(data + pos), dlen);
         }
-        // Allocate a real Handle for item text or control so _GetDItem / _SetIText / _GetIText work cleanly!
+        // Allocate a real Handle for item text or control so _GetDItem / _SetIText / _GetIText / _SetCtlValue work cleanly!
         if (baseType == 8 || baseType == 16) {
             it.handle = mem_.newHandle(static_cast<uint32_t>(it.text.size()), true);
             if (it.handle && !it.text.empty()) {
@@ -3451,6 +3459,30 @@ void Toolbox::parseDitlItems(HLEDialog& dlg, const uint8_t* data, size_t len) {
             }
         } else if (baseType == 4 || baseType == 5 || baseType == 6 || baseType == 7) {
             it.handle = mem_.newHandle(40, true);
+            HLEControl ctl;
+            ctl.handle = it.handle;
+            ctl.windowPtr = dlg.ptr;
+            ctl.rect = it.box;
+            ctl.title = it.text;
+            ctl.procID = (baseType == 4) ? 0 : (baseType == 5 ? 1 : (baseType == 6 ? 2 : 0));
+            if (baseType == 7 && dlen >= 2) {
+                int16_t resID = static_cast<int16_t>((static_cast<uint16_t>(data[pos]) << 8) | data[pos + 1]);
+                if (const ResourceEntry* cr = appResources_.find(fourCC("CNTL"), resID); cr && cr->data.size() >= 23) {
+                    ctl.value  = static_cast<int16_t>((static_cast<uint16_t>(cr->data[8]) << 8) | cr->data[9]);
+                    ctl.maxVal = static_cast<int16_t>((static_cast<uint16_t>(cr->data[12]) << 8) | cr->data[13]);
+                    ctl.minVal = static_cast<int16_t>((static_cast<uint16_t>(cr->data[14]) << 8) | cr->data[15]);
+                    ctl.procID = static_cast<int16_t>((static_cast<uint16_t>(cr->data[16]) << 8) | cr->data[17]);
+                    uint8_t tlen = cr->data[22];
+                    if (23u + tlen <= cr->data.size()) {
+                        it.text.assign(reinterpret_cast<const char*>(&cr->data[23]), tlen);
+                        ctl.title = it.text;
+                    }
+                }
+            }
+            controls_.push_back(ctl);
+        } else if (baseType == 32 && dlen >= 2) {
+            int16_t resID = static_cast<int16_t>((static_cast<uint16_t>(data[pos]) << 8) | data[pos + 1]);
+            it.handle = loadResourceHandle(fourCC("ICON"), resID);
         }
         pos += dlen;
         if (dlen & 1u) pos += 1; // Word-aligned
@@ -3559,14 +3591,47 @@ void Toolbox::drawDialog(uint32_t dlgPtr) {
             static_cast<int16_t>(r.left + it.box.right)
         };
         int baseType = it.itemType & 0x7F;
-        if (baseType == 4) { // Push button
-            qd_.drawButton(gr, it.text.empty() ? "OK" : it.text, i == 0);
-        } else if (baseType == 5 || baseType == 6) { // CheckBox / RadioButton
+        const HLEControl* ctl = nullptr;
+        if (it.handle && (baseType == 4 || baseType == 5 || baseType == 6 || baseType == 7)) {
+            for (const auto& c : controls_) {
+                if (c.handle == it.handle) { ctl = &c; break; }
+            }
+        }
+        int effType = baseType;
+        if (baseType == 7 && ctl) {
+            effType = (ctl->procID == 1) ? 5 : (ctl->procID == 2 ? 6 : 4);
+        }
+        if (effType == 4) { // Push button
+            std::string lbl = it.text.empty() ? (ctl && !ctl->title.empty() ? ctl->title : "OK") : it.text;
+            qd_.drawButton(gr, lbl, i == 0);
+        } else if (effType == 5 || effType == 6) { // CheckBox / RadioButton
             MacRect cb = {static_cast<int16_t>(gr.top + 2), gr.left,
                           static_cast<int16_t>(gr.top + 14), static_cast<int16_t>(gr.left + 12)};
-            if (baseType == 5) qd_.frameRect(cb); else qd_.frameOval(cb);
+            if (effType == 5) {
+                qd_.frameRect(cb);
+                if (ctl && ctl->value != 0) {
+                    qd_.moveTo(static_cast<int16_t>(cb.left + 1), static_cast<int16_t>(cb.top + 1));
+                    qd_.lineTo(static_cast<int16_t>(cb.right - 2), static_cast<int16_t>(cb.bottom - 2));
+                    qd_.moveTo(static_cast<int16_t>(cb.right - 2), static_cast<int16_t>(cb.top + 1));
+                    qd_.lineTo(static_cast<int16_t>(cb.left + 1), static_cast<int16_t>(cb.bottom - 2));
+                }
+            } else {
+                qd_.frameOval(cb);
+                if (ctl && ctl->value != 0) {
+                    qd_.fillOval({static_cast<int16_t>(cb.top + 3), static_cast<int16_t>(cb.left + 3),
+                                  static_cast<int16_t>(cb.bottom - 3), static_cast<int16_t>(cb.right - 3)},
+                                 QuickDraw::PAT_BLACK);
+                }
+            }
             qd_.drawStringAt(static_cast<int16_t>(gr.left + 18), static_cast<int16_t>(gr.top + 12), it.text);
-        } else if (baseType == 8 || baseType == 16) { // StaticText / EditText
+        } else if (effType == 32 && it.handle) { // ICON
+            uint32_t ip = mem_.derefHandle(it.handle);
+            if (ip && mem_.getHandleSize(it.handle) >= 128) {
+                uint8_t iconBits[128];
+                mem_.readBytes(ip, iconBits, 128);
+                qd_.drawIcon32(iconBits, nullptr, gr.left, gr.top, false);
+            }
+        } else if (effType == 8 || effType == 16) { // StaticText / EditText
             if (baseType == 16) qd_.frameRect(gr);
             std::string txt = substParams(it.text);
             int maxW = std::max(24, gr.width() - 4);
@@ -3678,7 +3743,11 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
         }
         case 0xA991: { // _ModalDialog(filterProc, VAR itemHit)
             HLEDialog* dlg = dialogs_.empty() ? nullptr : &dialogs_.back();
-            if (dlg) drawDialog(dlg->ptr);
+            if (dlg) {
+                dlg->visible = true;
+                if (auto* w = findWindowByPtr(dlg->ptr)) w->visible = true;
+                drawDialog(dlg->ptr);
+            }
             // Wait non-blockingly for user click or Return/Enter/Esc so the user can read & interact with the dialog!
             int16_t hitItem = 0;
             while (!events_.empty()) {
@@ -3695,7 +3764,7 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                         for (size_t i = 0; i < dlg->items.size(); ++i) {
                             const auto& it = dlg->items[i];
                             int baseType = it.itemType & 0x7F;
-                            if (!it.hidden && (baseType == 4 || baseType == 5 || baseType == 6) &&
+                            if (!it.hidden && (baseType == 4 || baseType == 5 || baseType == 6 || baseType == 7) &&
                                 it.box.contains(lx, ly)) {
                                 hitItem = static_cast<int16_t>(i + 1);
                                 break;
