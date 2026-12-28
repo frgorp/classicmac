@@ -165,7 +165,9 @@ struct PPCTERec {
                    color.r == o.color.r && color.g == o.color.g && color.b == o.color.b;
         }
     };
-    bool               styled = false;
+    bool     styled = false;
+    bool     autoView = false;
+    uint16_t featureFlags = 0;
     std::vector<Style> charStyles;   // parallel to text when styled
     Style              nullStyle{};
     bool               hasNullStyle = false;
@@ -865,5 +867,11 @@ bool buildSynthPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 // 5 presets (Glider Gun, Pulsar, R-Pentomino, Random Soup, Acorn), click-to-paint, Space/S/C,
 // live HUD (Gen, Pop, Preset, Rule B3/S23, PPC MIPS). launchDemo("life-ppc").
 bool buildLifePPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
+
+// Built-in genuine 32-bit Big-Endian PowerPC 3D Solid Renderer (PPC):
+// IEEE-754 FPU perspective projection, backface culling, painter's algorithm depth sort,
+// flat-shaded Lambertian diffuse + specular rim rasterizer + wireframe mode into a 32-bit GWorld.
+// 4 meshes (Cube, Octahedron, Icosahedron, Torus), mouse drag trackball, +/- zoom, W/Space.
+bool buildCube3DPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 
 } // namespace mac

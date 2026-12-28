@@ -7584,5 +7584,286 @@ TEST(PPCToolboxTest, PPCLifeHeatmapAndMultiGenEvolution) {
     EXPECT_TRUE(hasWarmOrMagenta);
 }
 
+TEST(PPCToolboxTest, Cube3DPPCDemoMeshesShadingWireframeAndTrackball) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("cube3d-ppc", err)) << err;
+    ASSERT_TRUE(tb.isAppRunning());
+    EXPECT_EQ(tb.currentAppName(), "3D Solid Renderer (PPC)");
+
+    std::vector<uint8_t> rgb(640 * 480 * 3);
+    auto hashView = [&]() -> uint64_t {
+        qd.renderIndexedToRGB(rgb.data());
+        uint64_t h = 1469598103934665603ULL;
+        for (int y = 68; y < 452; y += 2) {
+            for (int x = 32; x < 608; x += 2) {
+                size_t i = static_cast<size_t>((y * 640 + x) * 3);
+                h = (h ^ rgb[i + 0]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 1]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 2]) * 1099511628211ULL;
+            }
+        }
+        return h;
+    };
+    auto tickN = [&](int n) {
+        for (int i = 0; i < n; ++i) tb.tickFrame(3000000u);
+    };
+
+    tickN(2);
+    const uint64_t torusA = hashView();
+    tickN(3);
+    const uint64_t torusB = hashView();
+    EXPECT_NE(torusA, torusB); // auto-spin rotates mesh!
+
+    // Pause auto-spin so comparisons test exact mesh/mode/trackball/zoom deltas
+    tb.postKeyDown(' ', 0x31, 0); tickN(3);
+    const uint64_t mTorus = hashView();
+    tb.postKeyDown('1', 0x12, 0); tickN(3);
+    const uint64_t mCube = hashView();
+    tb.postKeyDown('2', 0x13, 0); tickN(3);
+    const uint64_t mOcta = hashView();
+    tb.postKeyDown('3', 0x14, 0); tickN(3);
+    const uint64_t mIcosa = hashView();
+    EXPECT_NE(mTorus, mCube);
+    EXPECT_NE(mCube, mOcta);
+    EXPECT_NE(mOcta, mIcosa);
+    EXPECT_NE(mTorus, mIcosa);
+
+    // Wireframe toggle ('w')
+    tb.postKeyDown('w', 0x0D, 0); tickN(3);
+    const uint64_t mIcosaWire = hashView();
+    EXPECT_NE(mIcosaWire, mIcosa);
+
+    // Zoom in ('+')
+    tb.postKeyDown('+', 0x18, 0); tickN(3);
+    const uint64_t mIcosaZoom = hashView();
+    EXPECT_NE(mIcosaZoom, mIcosaWire);
+
+    // Click-drag trackball rotation inside viewport (hold button across tick so Button() stays true)
+    tb.postMouseDown(300, 260, 0);
+    tb.postMouseMove(380, 210, true);
+    tickN(2);
+    tb.postMouseUp(380, 210, 0);
+    tickN(2);
+    const uint64_t mIcosaDrag = hashView();
+    EXPECT_NE(mIcosaDrag, mIcosaZoom);
+
+    tb.postKeyDown('q', 0x0C, 0); tickN(3);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCListManagerAndGuestSearchCallbackCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+
+    call("InitGraf", {tb.qdGlobalsAddr() + 202u});
+    call("InitWindows", {});
+    uint32_t rP = mem.newPtr(16u, true);
+    mem.writeRect(rP, {40, 40, 240, 340});
+    uint32_t titleP = mem.newPtr(32u, true);
+    mem.writePString(titleP, "ListTest");
+    uint32_t win = call("NewCWindow", {0u, rP, titleP, 1u, 0u, 0xFFFFFFFFu, 1u, 0u});
+    ASSERT_NE(win, 0u);
+    call("SetPort", {win});
+
+    uint32_t rViewP = mem.newPtr(8u, true), boundsP = mem.newPtr(8u, true), cSizeP = mem.newPtr(4u, true);
+    mem.writeRect(rViewP, {10, 10, 110, 210});
+    mem.writeRect(boundsP, {0, 0, 0, 2}); // 0 rows, 2 cols
+    mem.writePoint(cSizeP, {20, 100});
+    uint32_t lH = call("LNew", {rViewP, boundsP, mem.read32(cSizeP), 0u, win, 1u, 0u, 0u, 1u});
+    ASSERT_NE(lH, 0u);
+    EXPECT_EQ(static_cast<int16_t>(call("LAddRow", {4u, 0u, lH}) & 0xFFFFu), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("LAddColumn", {1u, 2u, lH}) & 0xFFFFu), 2);
+    call("LCellSize", {mem.read32(cSizeP), lH});
+
+    auto putCell = [&](int16_t r, int16_t c, const std::string& s) {
+        uint32_t p = mem.newPtr(32u, true);
+        mem.writeBytes(p, s.data(), static_cast<uint32_t>(s.size()));
+        MacPoint cell{r, c};
+        call("LSetCell", {p, static_cast<uint32_t>(s.size()), (static_cast<uint32_t>(static_cast<uint16_t>(cell.v)) << 16) | static_cast<uint16_t>(cell.h), lH});
+    };
+    putCell(0, 0, "Alpha");
+    putCell(1, 0, "Beta");
+    putCell(2, 0, "Gamma");
+    putCell(2, 1, "Target");
+
+    uint32_t outBuf = mem.newPtr(32u, true), lenP = mem.newPtr(4u, true);
+    mem.write16(lenP, 32u);
+    call("LGetCell", {outBuf, lenP, (2u << 16) | 1u, lH});
+    EXPECT_EQ(mem.read16(lenP), 6u);
+    EXPECT_EQ(mem.read8(outBuf), 'T');
+
+    // Selection & LAutoScroll
+    call("LSetSelect", {1u, (2u << 16) | 0u, lH});
+    uint32_t cellP = mem.newPtr(4u, true);
+    mem.writePoint(cellP, {0, 0});
+    EXPECT_EQ(call("LGetSelect", {1u, cellP, lH}) & 0xFFu, 1u);
+    EXPECT_EQ(mem.readPoint(cellP).v, 2);
+    call("LAutoScroll", {lH});
+    call("LScroll", {0u, 1u, lH});
+    call("LActivate", {1u, lH});
+    call("LUpdate", {0u, lH});
+
+    // Default memcmp LSearch finds "Target" at (2, 1)
+    uint32_t needleP = mem.newPtr(16u, true);
+    mem.writeBytes(needleP, "Target", 6u);
+    mem.writePoint(cellP, {0, 0});
+    EXPECT_EQ(call("LSearch", {needleP, 6u, 0u, cellP, lH}) & 0xFFu, 1u);
+    EXPECT_EQ(mem.readPoint(cellP).v, 2);
+    EXPECT_EQ(mem.readPoint(cellP).h, 1);
+
+    // Guest 32-bit BE PPC ListSearchUPP (matches cell whose length == 5 -> "Alpha" at (0,0), "Gamma" at (2,0))
+    uint32_t codeP = mem.newPtr(32u, true), tvP = mem.newPtr(16u, true), uppP = mem.newPtr(32u, true);
+    // subfic r3, r5, 5; (Wait: 5 - cellLen -> 0 iff cellLen == 5!) blr
+    mem.write32(codeP + 0u, 0x20650005u); // subfic r3, r5, 5
+    mem.write32(codeP + 4u, 0x4E800020u); // blr
+    mem.write32(tvP + 0u, codeP); mem.write32(tvP + 4u, 0u);
+    mem.write16(uppP + 0u, 0xAAFEu); mem.write16(uppP + 10u, 0u);
+    mem.write8(uppP + 17u, 1u); mem.write32(uppP + 20u, tvP);
+    mem.writePoint(cellP, {1, 0});
+    EXPECT_EQ(call("LSearch", {0u, 0u, uppP, cellP, lH}) & 0xFFu, 1u);
+    EXPECT_EQ(mem.readPoint(cellP).v, 2);
+    EXPECT_EQ(mem.readPoint(cellP).h, 0);
+
+    call("LDelRow", {1u, 0u, lH});
+    call("LDelColumn", {1u, 0u, lH});
+    call("LDispose", {lH});
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCTextEditAutoScrollAndSysEnvironsFindFolderCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    call("InitGraf", {tb.qdGlobalsAddr() + 202u});
+    call("InitWindows", {});
+    uint32_t rP = mem.newPtr(16u, true), tP = mem.newPtr(32u, true);
+    mem.writeRect(rP, {40, 40, 200, 320});
+    mem.writePString(tP, "TETest");
+    uint32_t win = call("NewCWindow", {0u, rP, tP, 1u, 0u, 0xFFFFFFFFu, 1u, 0u});
+    call("SetPort", {win});
+
+    uint32_t dR = mem.newPtr(8u, true), vR = mem.newPtr(8u, true);
+    mem.writeRect(dR, {10, 10, 50, 240});
+    mem.writeRect(vR, {10, 10, 50, 240}); // 40px tall view
+    uint32_t hTE = call("TENew", {dR, vR});
+    ASSERT_NE(hTE, 0u);
+    std::string multi = "Line01\rLine02\rLine03\rLine04\rLine05\rLine06\rLine07\rLine08\rLine09\rLine10";
+    uint32_t txtP = mem.newPtr(128u, true);
+    mem.writeBytes(txtP, multi.data(), static_cast<uint32_t>(multi.size()));
+    call("TEInsert", {txtP, static_cast<uint32_t>(multi.size()), hTE});
+    call("TECalText", {hTE});
+
+    // TEFeatureFlag sets/tests teFAutoScroll (bit 0)
+    EXPECT_EQ(s16(call("TEFeatureFlag", {0u, 1u /*teBitSet*/, hTE})), 0);
+    EXPECT_EQ(s16(call("TEFeatureFlag", {0u, 0xFFFFu /*teBitTest*/, hTE})), 1);
+    call("TEAutoView", {1u, hTE});
+    call("TESetSelect", {static_cast<uint32_t>(multi.size()), static_cast<uint32_t>(multi.size()), hTE});
+    call("TESelView", {hTE});
+    EXPECT_LT(mem.readRect(mem.derefHandle(hTE) + 0u).top, 10); // scrolled up!
+
+    // TEPinScroll(+9999) clamps destRect.top cleanly to viewRect.top (10)
+    call("TEPinScroll", {0u, 9999u, hTE});
+    EXPECT_EQ(mem.readRect(mem.derefHandle(hTE) + 0u).top, 10);
+
+    // TEGetPoint (baseline v) & TEGetOffset (v - 1 inside glyph line) round-trip
+    uint32_t ptPacked = call("TEGetPoint", {10u, hTE});
+    int16_t ptV = static_cast<int16_t>((ptPacked >> 16) & 0xFFFFu);
+    uint32_t insidePt = (static_cast<uint32_t>(static_cast<uint16_t>(ptV - 1)) << 16) | (ptPacked & 0xFFFFu);
+    EXPECT_EQ(s16(call("TEGetOffset", {insidePt, hTE})), 10);
+
+    // SysEnvirons 7.5.5
+    uint32_t envP = mem.newPtr(32u, true);
+    EXPECT_EQ(s16(call("SysEnvirons", {2u, envP})), 0);
+    EXPECT_EQ(mem.read16(envP + 2u), 67u);      // PowerMac
+    EXPECT_EQ(mem.read16(envP + 4u), 0x0755u);  // System 7.5.5
+    EXPECT_EQ(mem.read8(envP + 8u), 1u);        // hasFPU
+    EXPECT_EQ(mem.read8(envP + 9u), 1u);        // hasColorQD
+
+    // FindFolder across all 12 standard Mac OS 7.5.5 folders
+    static const char* const kFolders[12] = {
+        "syst", "pref", "extn", "ctrl", "amnu", "font",
+        "trsh", "desk", "temp", "strt", "shdf", "prnt"
+    };
+    uint32_t outVP = mem.newPtr(4u, true), outDP = mem.newPtr(8u, true);
+    std::set<int32_t> dirs;
+    for (const char* f : kFolders) {
+        int16_t err = s16(call("FindFolder", {static_cast<uint32_t>(static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM)),
+                                              fourCC(f), 1u, outVP, outDP}));
+        EXPECT_EQ(err, 0) << "FindFolder failed for " << f;
+        int32_t did = static_cast<int32_t>(mem.read32(outDP));
+        EXPECT_NE(did, 0);
+        dirs.insert(did);
+    }
+    EXPECT_EQ(dirs.size(), 12u);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, Cube3DPPCTorusAndIcosahedronProjection) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("3d-ppc", err)) << err; // alias check!
+    for (int i = 0; i < 6; ++i) tb.tickFrame(3000000u);
+    ASSERT_TRUE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+    EXPECT_TRUE(tb.missingImports().empty());
+
+    std::vector<uint8_t> rgb(640 * 480 * 3);
+    auto countColors = [&]() -> size_t {
+        qd.renderIndexedToRGB(rgb.data());
+        std::set<uint32_t> c;
+        for (int y = 68; y < 452; y += 2) {
+            for (int x = 32; x < 608; x += 2) {
+                size_t i = static_cast<size_t>((y * 640 + x) * 3);
+                c.insert((static_cast<uint32_t>(rgb[i]) << 16) | (static_cast<uint32_t>(rgb[i + 1]) << 8) | rgb[i + 2]);
+            }
+        }
+        return c.size();
+    };
+    EXPECT_GE(countColors(), 8u); // Rich Lambertian shaded Torus facets + rim!
+    tb.postKeyDown('3', 0x14, 0); // Switch to Icosahedron
+    for (int i = 0; i < 4; ++i) tb.tickFrame(3000000u);
+    EXPECT_GE(countColors(), 8u);
+}
+
 } // namespace
 } // namespace mac

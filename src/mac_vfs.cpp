@@ -1054,6 +1054,9 @@ int16_t MacVFS::openFork(int16_t vRefNum, int32_t dirID, const std::string& macP
     VfsNode* node = resolveNode(vRefNum, dirID, macPath, &err);
     if (!node) return err;
     if (node->isDir) return fnfErr;
+    if (resFork && node->resFork.empty() && node->id == appNodeID_) {
+        if (auto* rf = appResourceFork()) node->resFork = rf->serialize();
+    }
 
     OpenFile f;
     f.refNum = nextFileRefNum_;
@@ -2348,6 +2351,138 @@ int16_t MacVFS::pbCatMove(uint32_t pb, Memory& mem) {
                    newNamePtr ? mem.readPString(newNamePtr) : "");
 }
 
+int16_t MacVFS::pbCatSearch(uint32_t pb, Memory& mem) {
+    uint32_t matchPtr    = mem.read32(pb + 24) & 0x00FFFFFFu;
+    int32_t  reqMatches  = static_cast<int32_t>(mem.read32(pb + 28));
+    uint32_t searchBits  = mem.read32(pb + 36);
+    uint32_t info1       = mem.read32(pb + 40) & 0x00FFFFFFu;
+    uint32_t info2       = mem.read32(pb + 44) & 0x00FFFFFFu;
+    uint32_t catInit     = mem.read32(pb + 52);
+    uint32_t startIdx    = (catInit != 0) ? mem.read32(pb + 56) : 0u;
+
+    mem.write32(pb + 32, 0); // ioActMatchCount
+    if (!info1 || reqMatches < 0 || (reqMatches > 0 && !matchPtr)) {
+        return paramErr;
+    }
+
+    auto toLowerAscii = [](const std::string& s) {
+        std::string out = s;
+        for (char& c : out) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return out;
+    };
+
+    std::string targetName;
+    if (searchBits & (1u | 2u)) { // fsSBPartialName | fsSBFullName
+        uint32_t np = mem.read32(info1 + 18) & 0x00FFFFFFu;
+        targetName = np ? toLowerAscii(mem.readPString(np)) : "";
+    }
+
+    // Deterministic node order by id so ioCatPosition resumes cleanly across calls
+    std::vector<const VfsNode*> sorted;
+    sorted.reserve(nodes_.size());
+    for (const auto& [id, node] : nodes_) {
+        if (id == ROOT_DIR_ID) continue;
+        sorted.push_back(&node);
+    }
+    std::sort(sorted.begin(), sorted.end(),
+              [](const VfsNode* a, const VfsNode* b) { return a->id < b->id; });
+
+    auto matchesNode = [&](const VfsNode& n) -> bool {
+        bool ok = true;
+        std::string lowerName;
+        if (searchBits & (1u | 2u)) lowerName = toLowerAscii(n.name);
+
+        if (ok && (searchBits & 1u)) { // fsSBPartialName
+            ok = (lowerName.find(targetName) != std::string::npos);
+        }
+        if (ok && (searchBits & 2u)) { // fsSBFullName
+            ok = (lowerName == targetName);
+        }
+        if (ok && (searchBits & 4u)) { // fsSBFlAttrib (masked compare via info2)
+            uint8_t attrib = n.isDir ? 0x10u : (n.locked ? 0x01u : 0x00u);
+            if (!n.isDir) {
+                bool dOpen = false, rOpen = false;
+                for (const auto& f : openFiles_) {
+                    if (f.nodeId == n.id) {
+                        if (f.isResFork) rOpen = true;
+                        else dOpen = true;
+                    }
+                }
+                if (rOpen) attrib |= 0x04u;
+                if (dOpen) attrib |= 0x08u;
+                if (rOpen || dOpen) attrib |= 0x80u;
+            }
+            uint8_t want = mem.read8(info1 + 30);
+            uint8_t mask = info2 ? mem.read8(info2 + 30) : 0xFFu;
+            ok = ((attrib & mask) == (want & mask));
+        }
+        if (ok && (searchBits & 8u)) { // fsSBFlFndrInfo / fsSBDrUsrWds (16B masked compare at +32)
+            if (n.isDir) {
+                ok = false;
+            } else {
+                uint8_t fndr[16] = {};
+                auto put32 = [&](size_t o, uint32_t v) {
+                    fndr[o]     = static_cast<uint8_t>((v >> 24) & 0xFFu);
+                    fndr[o + 1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+                    fndr[o + 2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+                    fndr[o + 3] = static_cast<uint8_t>(v & 0xFFu);
+                };
+                put32(0, n.fileType);
+                put32(4, n.creator);
+                fndr[8] = static_cast<uint8_t>((n.finderFlags >> 8) & 0xFFu);
+                fndr[9] = static_cast<uint8_t>(n.finderFlags & 0xFFu);
+                for (size_t i = 0; i < 16; ++i) {
+                    uint8_t want = mem.read8(info1 + 32 + static_cast<uint32_t>(i));
+                    uint8_t mask = info2 ? mem.read8(info2 + 32 + static_cast<uint32_t>(i)) : 0xFFu;
+                    if ((fndr[i] & mask) != (want & mask)) { ok = false; break; }
+                }
+            }
+        }
+        auto inRange = [&](uint32_t val, uint32_t off) -> bool {
+            uint32_t lo = mem.read32(info1 + off);
+            uint32_t hi = info2 ? mem.read32(info2 + off) : 0xFFFFFFFFu;
+            return val >= lo && val <= hi;
+        };
+        uint32_t dLen = n.isDir ? 0u : static_cast<uint32_t>(n.dataFork.size());
+        uint32_t rLen = n.isDir ? 0u : nodeResForkLength(n);
+        if (ok && (searchBits & 32u))   ok = !n.isDir && inRange(dLen, 54);                       // fsSBFlLgLen
+        if (ok && (searchBits & 64u))   ok = !n.isDir && inRange((dLen + 511u) & ~511u, 58);      // fsSBFlPyLen
+        if (ok && (searchBits & 128u))  ok = !n.isDir && inRange(rLen, 64);                       // fsSBFlRLgLen
+        if (ok && (searchBits & 256u))  ok = !n.isDir && inRange((rLen + 511u) & ~511u, 68);      // fsSBFlRPyLen
+        if (ok && (searchBits & 512u))  ok = inRange(n.createDate, 72);                           // fsSBFlCrDat
+        if (ok && (searchBits & 1024u)) ok = inRange(n.modDate, 76);                              // fsSBFlMdDat
+        if (ok && (searchBits & 8192u)) ok = inRange(static_cast<uint32_t>(n.parentId), 100);     // fsSBFlParID
+
+        if (searchBits & 16384u) ok = !ok; // fsSBNegate
+        return ok;
+    };
+
+    uint32_t actCount = 0;
+    size_t idx = startIdx;
+    for (; idx < sorted.size() && static_cast<int32_t>(actCount) < reqMatches; ++idx) {
+        const VfsNode* n = sorted[idx];
+        if (!matchesNode(*n)) continue;
+        uint32_t dst = matchPtr + actCount * 70u; // sizeof(FSSpec) = 2 + 4 + 64
+        if (dst + 70u > RAM_SIZE) break;
+        mem.write16(dst + 0, static_cast<uint16_t>(DEFAULT_VREFNUM));
+        mem.write32(dst + 2, static_cast<uint32_t>(n->parentId));
+        mem.writePString(dst + 6, n->name, 63);
+        actCount++;
+    }
+
+    mem.write32(pb + 32, actCount);
+    if (idx < sorted.size() && static_cast<int32_t>(actCount) == reqMatches) {
+        mem.write32(pb + 52, 1u);                        // ioCatPosition.initialize != 0
+        mem.write32(pb + 56, static_cast<uint32_t>(idx)); // priv[0] = resume index
+        return noErr;
+    }
+    mem.write32(pb + 52, 0u);
+    mem.write32(pb + 56, 0u);
+    return eofErr; // Entire catalog scanned
+}
+
 int16_t MacVFS::exchangeFiles(int16_t vRef1, int32_t dir1, const std::string& path1,
                               int16_t vRef2, int32_t dir2, const std::string& path2) {
     int16_t err = noErr;
@@ -2640,6 +2775,7 @@ int16_t MacVFS::handleHFSDispatch(M68kCPU& cpu, Memory& mem) {
         case 0x000A: return pbSetCatInfo(pb, mem);
         case 0x000B: return noErr; // PBSetVolInfo
         case 0x001A: return pbOpenFork(pb, true, false, mem); // PBHOpenDF
+        case 0x0018: return pbCatSearch(pb, mem);             // PBCatSearch
         case 0x001B: return pbMakeFSSpec(pb, mem);            // FSMakeFSSpec
         case 0x0030: return pbGetVolParms(pb, mem);           // PBHGetVolParms
         case 0x0060: return pbOpenFork(pb, true, false, mem); // PBHOpenDeny

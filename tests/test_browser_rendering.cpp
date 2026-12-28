@@ -5358,3 +5358,205 @@ TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint19) {
     EXPECT_EQ(web.currentUrl(), "https://smoke19.classic.example/#dest");
     EXPECT_GT(web.scrollY(), 0);
 }
+
+TEST_F(BrowserRenderingFixture, CssHasRelationalPseudoClassLiveCheckedAndNthChildOf) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s20-has",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; }"
+        ".card { width:100px; height:24px; background:#e2e8f0; }"
+        ".card:has(img) { background:#22c55e; }"
+        ".wrap { width:100px; height:20px; background:#e2e8f0; }"
+        ".wrap:has(> p) { background:#2563eb; }"
+        ".wrap:has(+ .note) { background:#f59e0b; }"
+        "tr { height:18px; background:#e2e8f0; }"
+        "tr:has(.badge) { background:#d946ef; }"
+        ".pick { width:80px; height:14px; background:#e2e8f0; }"
+        ".pick:nth-child(2n of .pick) { background:#dc2626; }"
+        "label.opt { display:block; width:160px; height:28px; padding:4px; background:#cbd5e1; }"
+        "label.opt:has(input:checked) { background:#16a34a; }"
+        "</style></head><body>"
+        "<div class='card'><img src='data:image/gif;base64,R0lGODlhAQABAAAAACw=' width='8' height='8'></div>"
+        "<div class='card'>Plain</div>"
+        "<div class='wrap'><p style='margin:0;height:4px;'></p></div>"
+        "<div class='wrap'>NoDirectP</div>"
+        "<div class='note' style='height:4px;'></div>"
+        "<table cellspacing='0' cellpadding='0' style='width:100px;border-collapse:collapse;'>"
+        "<tr><td><span class='badge'>B</span></td></tr>"
+        "<tr><td>Plain</td></tr>"
+        "</table>"
+        "<div id='list'>"
+        "<div class='skip' style='height:6px;'></div>"
+        "<div class='pick'>1</div>"
+        "<div class='skip' style='height:6px;'></div>"
+        "<div class='pick'>2</div>"
+        "<div class='pick'>3</div>"
+        "<div class='pick'>4</div>"
+        "</div>"
+        "<label class='opt'><input type='checkbox' id='chk'> Toggle</label>"
+        "</body></html>", true);
+    web.render(vp, false);
+    // .card:has(img) green vs plain gray
+    EXPECT_TRUE(hasRGBNear(qd, 50, 12, 95, 20, 0x22, 0xc5, 0x5e, 14));
+    EXPECT_TRUE(hasRGBNear(qd, 50, 32, 95, 42, 0xe2, 0xe8, 0xf0, 14));
+    // .wrap:has(> p) blue vs .wrap:has(+ .note) amber
+    EXPECT_TRUE(hasRGBNear(qd, 50, 52, 95, 64, 0x25, 0x63, 0xeb, 14));
+    EXPECT_TRUE(hasRGBNear(qd, 50, 72, 95, 84, 0xf5, 0x9e, 0x0b, 14));
+    // tr:has(.badge) magenta vs plain row gray
+    EXPECT_TRUE(hasRGBNear(qd, 50, 94, 95, 102, 0xd9, 0x46, 0xef, 18));
+    EXPECT_TRUE(hasRGBNear(qd, 50, 112, 95, 120, 0xe2, 0xe8, 0xf0, 18));
+    // :nth-child(2n of .pick) highlights 2nd and 4th .pick in red, 1st and 3rd stay gray
+    EXPECT_TRUE(hasRGBNear(qd, 50, 134, 75, 142, 0xe2, 0xe8, 0xf0, 14)); // 1st pick
+    EXPECT_TRUE(hasRGBNear(qd, 50, 154, 75, 162, 0xdc, 0x26, 0x26, 14)); // 2nd pick
+    EXPECT_TRUE(hasRGBNear(qd, 50, 168, 75, 176, 0xe2, 0xe8, 0xf0, 14)); // 3rd pick
+    EXPECT_TRUE(hasRGBNear(qd, 50, 182, 75, 190, 0xdc, 0x26, 0x26, 14)); // 4th pick
+    // Label starts gray, then clicking checkbox toggles label:has(input:checked) green live!
+    EXPECT_TRUE(hasRGBNear(qd, 110, 200, 150, 215, 0xcb, 0xd5, 0xe1, 16));
+    EXPECT_FALSE(hasRGBNear(qd, 110, 200, 150, 215, 0x16, 0xa3, 0x4a, 16));
+    // Checkbox sits near left inside label (around y=205..218, x=6..20)
+    bool clicked = false;
+    for (int cy = 198; cy <= 220 && !clicked; cy += 3) {
+        for (int cx = 6; cx <= 20 && !clicked; cx += 3) {
+            if (web.handleClick(cx, cy, vp)) {
+                web.render(vp, false);
+                if (hasRGBNear(qd, 110, 200, 150, 215, 0x16, 0xa3, 0x4a, 16)) clicked = true;
+            }
+        }
+    }
+    EXPECT_TRUE(clicked);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 110, 200, 150, 215, 0x16, 0xa3, 0x4a, 16));
+}
+
+TEST_F(BrowserRenderingFixture, MeterProgressVisualGaugesDomPropertiesAndCssTabSize) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s20-meter",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; }"
+        "meter, progress { display:block; width:160px; height:16px; margin:0 0 8px 0; }"
+        "pre { margin:0; height:24px; line-height:24px; font-family:monospace; font-size:12px; color:#000000; }"
+        ".t2 { tab-size: 2; } .t4 { tab-size: 4; }"
+        "</style></head><body>"
+        "<meter id='mOpt' value='0.9' min='0' max='1' low='0.3' high='0.7' optimum='0.9'></meter>"
+        "<meter id='mSub' value='0.5' min='0' max='1' low='0.3' high='0.7' optimum='0.9'></meter>"
+        "<meter id='mCrit' value='0.15' min='0' max='1' low='0.3' high='0.7' optimum='0.9'></meter>"
+        "<progress id='pDet' value='60' max='100'></progress>"
+        "<progress id='pInd'></progress>"
+        "<pre class='t2'>A\tB</pre>"
+        "<pre class='t4'>A\tB</pre>"
+        "<script>"
+        "var m = document.getElementById('mOpt');"
+        "var pd = document.getElementById('pDet'), pi = document.getElementById('pInd');"
+        "window.dom = [m.min, m.max, m.low, m.high, m.optimum, m.value, m.position, pd.position, pi.position].join('|');"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.dom"), "0|1|0.3|0.7|0.9|0.9|0.9|0.6|-1");
+    // Optimal green, suboptimal amber, critical red, progress blue
+    EXPECT_TRUE(hasRGBNear(qd, 10, 4, 40, 12, 46, 158, 79, 10));
+    EXPECT_TRUE(hasRGBNear(qd, 10, 28, 40, 36, 224, 159, 31, 10));
+    EXPECT_TRUE(hasRGBNear(qd, 10, 52, 22, 60, 217, 48, 37, 10));
+    EXPECT_TRUE(hasRGBNear(qd, 10, 76, 60, 84, 26, 115, 232, 10));
+    // Mutate mCrit.value -> 0.95 via JS and confirm gauge repaints green!
+    web.evalConsole("document.getElementById('mCrit').value = 0.95;");
+    web.poll();
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 10, 52, 60, 60, 46, 158, 79, 10));
+    // Verify tab-size: 4 renders the trailing 'B' further right than tab-size: 2
+    auto findRightmostDarkX = [&](int y0, int y1) {
+        int maxX = -1;
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = 0; x < 200; ++x) {
+                auto c = readRGB(qd, x, y);
+                if (c.r < 100 && c.g < 100 && c.b < 100) maxX = std::max(maxX, x);
+            }
+        }
+        return maxX;
+    };
+    int rx2 = findRightmostDarkX(124, 140);
+    int rx4 = findRightmostDarkX(148, 164);
+    EXPECT_GT(rx4, rx2 + 4);
+}
+
+TEST_F(BrowserRenderingFixture, CssSupportsAndCssEscapeStandardsCompliance) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s20-css-api",
+        "<!DOCTYPE html><html><body><script>"
+        "window.res = ["
+        "  CSS.supports('display', 'grid'),"
+        "  CSS.supports('tab-size', '4'),"
+        "  CSS.supports('(display: flex) and (position: sticky)'),"
+        "  CSS.supports('not (display: bogus)'),"
+        "  CSS.supports('selector(:has(img))'),"
+        "  CSS.supports('selector(:nth-child(2n of .x))'),"
+        "  CSS.supports('selector(:not-a-real-pseudo)'),"
+        "  CSS.supports('fake-prop', '123'),"
+        "  CSS.escape('123'),"
+        "  CSS.escape('-9x'),"
+        "  CSS.escape('-'),"
+        "  CSS.escape('a.b:c#d'),"
+        "  CSS.escape('plain_ok-1')"
+        "].join('|');"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("window.res"),
+              "true|true|true|true|true|true|false|false|\\31 23|-\\39 x|\\-|a\\.b\\:c\\#d|plain_ok-1");
+}
+
+TEST_F(BrowserRenderingFixture, DomMatrixDomPointDomRectAndEs2024PromiseGroupBy) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s20-geom-es2024",
+        "<!DOCTYPE html><html><body><canvas id='c' width='64' height='64'></canvas><script>"
+        "var ctx = document.getElementById('c').getContext('2d');"
+        "ctx.translate(12, 34);"
+        "var cm = ctx.getTransform();"
+        "var m = new DOMMatrix().translate(10, 5).rotate(90).scale(2, 3);"
+        "var p = m.transformPoint(new DOMPoint(1, 0));"
+        "var inv = m.multiply(m.inverse());"
+        "var ms = new DOMMatrix('matrix(1, 0, 0, 1, 7, 9)');"
+        "var rc = DOMRect.fromRect({ x: 10, y: 20, width: -30, height: 40 });"
+        "var gObj = Object.groupBy([1, 2, 3, 4], function(n) { return n % 2 ? 'odd' : 'even'; });"
+        "var kOdd = { k: 1 }, kEven = { k: 2 };"
+        "var gMap = Map.groupBy([1, 2, 3, 4], function(n) { return n % 2 ? kOdd : kEven; });"
+        "var wr1 = Promise.withResolvers(), wr2 = Promise.withResolvers();"
+        "window.pRes = ''; window.pRej = '';"
+        "wr1.promise.then(function(v) { window.pRes = v; });"
+        "wr2.promise.catch(function(e) { window.pRej = e; });"
+        "wr1.resolve('ok'); wr2.reject('boom');"
+        "window.out = ["
+        "  cm instanceof DOMMatrix, cm.e, cm.f,"
+        "  Math.round(p.x), Math.round(p.y),"
+        "  Math.abs(inv.a - 1) < 1e-9 && Math.abs(inv.d - 1) < 1e-9 && Math.abs(inv.e) < 1e-9,"
+        "  ms.e, ms.f,"
+        "  rc.left, rc.right, rc.top, rc.bottom,"
+        "  Object.getPrototypeOf(gObj) === null, gObj.odd.join(','), gMap.get(kEven).join(',')"
+        "].join('|');"
+        "</script></body></html>", true);
+    for (int i = 0; i < 4 && web.evalConsole("window.pRes") != "ok"; ++i) web.poll();
+    EXPECT_EQ(web.evalConsole("window.out"),
+              "true|12|34|10|7|true|7|9|-20|10|20|60|true|1,3|2,4");
+    EXPECT_EQ(web.evalConsole("window.pRes"), "ok");
+    EXPECT_EQ(web.evalConsole("window.pRej"), "boom");
+}
+
+TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint20) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://smoke20.classic.example/",
+        "<!DOCTYPE html><html><head><style>"
+        ".panel { width:160px; height:32px; background:#e2e8f0; }"
+        ".panel:has(.flag) { background:#22c55e; }"
+        "pre { margin:0; tab-size:4; font-family:monospace; }"
+        "</style></head><body style='visibility:hidden;'>"
+        "<div class='panel'><span class='flag'>OK</span></div>"
+        "<pre>1\t2</pre>"
+        "<form action='/search'><textarea rows='1' name='q'>mac</textarea></form>"
+        "<div style='height:480px;'></div>"
+        "<h2 id='dest'>Dest</h2>"
+        "<script>"
+        "var s = document.createElement('style'); s.textContent = 'body { visibility: visible !important; }';"
+        "document.getElementsByTagName('HEAD')[0].appendChild(s);"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 120, 12, 150, 24, 0x22, 0xc5, 0x5e, 14));
+    EXPECT_GT(web.findFragmentY("dest"), 420);
+    web.navigate("https://smoke20.classic.example/#dest", true);
+    EXPECT_GT(web.scrollY(), 0);
+}

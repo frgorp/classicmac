@@ -514,6 +514,9 @@ bool PPCToolbox::launchDemo(const std::string& name, std::string& errorMsg) {
     } else if (name == "life-ppc" || name == "life") {
         built = buildLifePPCApp(dataFork, rsrc);
         appLabel = "Conway's Life Lab (PPC)";
+    } else if (name == "cube3d-ppc" || name == "3d-ppc" || name == "cube3d") {
+        built = buildCube3DPPCApp(dataFork, rsrc);
+        appLabel = "3D Solid Renderer (PPC)";
     } else {
         errorMsg = "Unknown PowerPC demo: " + name;
         return false;
@@ -6957,6 +6960,48 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.mem_.writePoint(cp, c);
         tb.retBool(true);
     });
+    reg("LSearch", [](PPCToolbox& tb) {
+        uint32_t dataPtr = tb.argU32(0);
+        int16_t  dataLen = tb.argI16(1);
+        uint32_t searchProc = tb.argU32(2);
+        uint32_t cellPtr = tb.argU32(3);
+        PPCList* l = tb.findList(tb.argU32(4));
+        if (!l || !cellPtr || dataLen < 0) { tb.retBool(false); return; }
+        MacPoint start = tb.mem_.readPoint(cellPtr);
+        int16_t r0 = std::max<int16_t>(l->dataBounds.top, start.v);
+        int16_t c0 = std::max<int16_t>(l->dataBounds.left, start.h);
+        uint32_t tv = tb.resolveUPPToTVector(searchProc);
+        std::vector<uint8_t> needle(static_cast<size_t>(dataLen));
+        if (dataPtr && dataLen > 0) tb.mem_.readBytes(dataPtr, needle.data(), static_cast<uint32_t>(dataLen));
+        for (int16_t r = r0; r < l->dataBounds.bottom; ++r) {
+            int16_t cs = (r == r0) ? c0 : l->dataBounds.left;
+            for (int16_t c = cs; c < l->dataBounds.right; ++c) {
+                uint32_t key = (static_cast<uint32_t>(static_cast<uint16_t>(r)) << 16) | static_cast<uint16_t>(c);
+                auto it = l->cells.find(key);
+                const uint8_t* cData = (it != l->cells.end()) ? it->second.data() : nullptr;
+                uint32_t cLen = (it != l->cells.end()) ? static_cast<uint32_t>(it->second.size()) : 0u;
+                bool matched = false;
+                if (tv) {
+                    uint32_t tmpLen = std::max<uint32_t>(1u, cLen);
+                    uint32_t tmpBuf = tb.mem_.newPtr(tmpLen, true);
+                    if (tmpBuf && cData && cLen > 0u) tb.mem_.writeBytes(tmpBuf, cData, cLen);
+                    uint32_t args[4] = {tmpBuf, dataPtr, cLen, static_cast<uint32_t>(dataLen)};
+                    int16_t cmp = static_cast<int16_t>(tb.cpu_.callTVector(tv, args, 4u) & 0xFFFFu);
+                    if (tmpBuf) tb.mem_.disposePtr(tmpBuf);
+                    matched = (cmp == 0);
+                } else {
+                    matched = (cLen == static_cast<uint32_t>(dataLen)) &&
+                              (dataLen == 0 || (cData && std::memcmp(cData, needle.data(), static_cast<size_t>(dataLen)) == 0));
+                }
+                if (matched) {
+                    tb.mem_.writePoint(cellPtr, {r, c});
+                    tb.retBool(true);
+                    return;
+                }
+            }
+        }
+        tb.retBool(false);
+    });
     reg("LClick", [](PPCToolbox& tb) {
         MacPoint pt = unpackPoint(tb.argU32(0));
         uint16_t mods = static_cast<uint16_t>(tb.argU32(1) & 0xFFFFu);
@@ -8372,7 +8417,73 @@ void PPCToolbox::registerInterfaceLibHandlers() {
             tb.teDraw(*te);
         }
     });
-    reg("TEAutoView",    [](PPCToolbox&) {});
+    reg("TEAutoView",    [](PPCToolbox& tb) {
+        if (PPCTERec* te = tb.findTE(tb.argU32(1))) te->autoView = tb.argBool(0);
+    });
+    reg("TEPinScroll",   [](PPCToolbox& tb) {
+        int16_t dh = tb.argI16(0), dv = tb.argI16(1);
+        if (PPCTERec* te = tb.findTE(tb.argU32(2))) {
+            int16_t curOffY = static_cast<int16_t>(te->destRect.top - te->viewRect.top);
+            int32_t totalH  = static_cast<int32_t>(te->lineStarts.size()) * std::max<int16_t>(1, te->lineHeight);
+            int32_t minOffY = std::min<int32_t>(0, te->viewRect.height() - totalH);
+            int16_t newOffY = static_cast<int16_t>(std::clamp<int32_t>(curOffY + dv, minOffY, 0));
+            int16_t actDv   = static_cast<int16_t>(newOffY - curOffY);
+            int16_t curOffX = static_cast<int16_t>(te->destRect.left - te->viewRect.left);
+            int16_t newOffX = static_cast<int16_t>(std::min<int32_t>(0, curOffX + dh));
+            int16_t actDh   = static_cast<int16_t>(newOffX - curOffX);
+            te->destRect.left   = static_cast<int16_t>(te->destRect.left   + actDh);
+            te->destRect.right  = static_cast<int16_t>(te->destRect.right  + actDh);
+            te->destRect.top    = static_cast<int16_t>(te->destRect.top    + actDv);
+            te->destRect.bottom = static_cast<int16_t>(te->destRect.bottom + actDv);
+            tb.teSyncToRam(*te);
+            tb.teDraw(*te);
+        }
+    });
+    reg("TESelView",     [](PPCToolbox& tb) {
+        if (PPCTERec* te = tb.findTE(tb.argU32(0))) {
+            if (!te->autoView) return;
+            size_t li = 0;
+            for (size_t i = 1; i < te->lineStarts.size(); ++i) {
+                if (te->lineStarts[i] <= te->selStart) li = i;
+                else break;
+            }
+            int lineY = tb.teLineTop(*te, li);
+            int lh = te->lineHeight;
+            int16_t dv = 0;
+            if (lineY < te->viewRect.top) {
+                dv = static_cast<int16_t>(te->viewRect.top - lineY);
+            } else if (lineY + lh > te->viewRect.bottom) {
+                dv = static_cast<int16_t>(te->viewRect.bottom - (lineY + lh));
+            }
+            if (dv != 0) {
+                int16_t curOffY = static_cast<int16_t>(te->destRect.top - te->viewRect.top);
+                int32_t totalH  = static_cast<int32_t>(te->lineStarts.size()) * std::max<int16_t>(1, te->lineHeight);
+                int32_t minOffY = std::min<int32_t>(0, te->viewRect.height() - totalH);
+                int16_t newOffY = static_cast<int16_t>(std::clamp<int32_t>(curOffY + dv, minOffY, 0));
+                int16_t actDv   = static_cast<int16_t>(newOffY - curOffY);
+                te->destRect.top    = static_cast<int16_t>(te->destRect.top    + actDv);
+                te->destRect.bottom = static_cast<int16_t>(te->destRect.bottom + actDv);
+                tb.teSyncToRam(*te);
+                tb.teDraw(*te);
+            }
+        }
+    });
+    reg("TEFeatureFlag", [](PPCToolbox& tb) {
+        int16_t feature = tb.argI16(0);
+        int16_t action  = tb.argI16(1);
+        PPCTERec* te = tb.findTE(tb.argU32(2));
+        if (!te || feature < 0 || feature >= 16) { tb.retI16(0); return; }
+        uint16_t bit = static_cast<uint16_t>(1u << feature);
+        int16_t prev = (te->featureFlags & bit) ? 1 : 0;
+        if (action == 1) { // teBitSet
+            te->featureFlags |= bit;
+            if (feature == 0) te->autoView = true; // teFAutoScroll
+        } else if (action == 0) { // teBitClear
+            te->featureFlags &= static_cast<uint16_t>(~bit);
+            if (feature == 0) te->autoView = false;
+        }
+        tb.retI16(prev);
+    });
     reg("TESetSelect",   [](PPCToolbox& tb) {
         int32_t s0 = tb.argI32(0), s1 = tb.argI32(1);
         if (PPCTERec* te = tb.findTE(tb.argU32(2))) {
@@ -20191,6 +20302,1036 @@ bool buildLifePPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc) {
 
     if (!a.resolve()) return false;
     return packageSimplePPCApp("Conway's Life Lab (PPC)", a.code, data, imps, outDataFork, outRsrc);
+}
+
+// =============================================================================
+// Built-in PowerPC 3D Solid Renderer (PPC): FPU Perspective + Backface Cull +
+// Painter's Algorithm Flat-Shaded Lambertian/Specular Rim + Wireframe GWorld
+// =============================================================================
+bool buildCube3DPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc) {
+    const std::vector<std::pair<const char*, uint8_t>> imps = {
+        {"InitGraf",        kPEFTVectorSymbol}, // 0
+        {"InitFonts",       kPEFTVectorSymbol}, // 1
+        {"InitWindows",     kPEFTVectorSymbol}, // 2
+        {"InitMenus",       kPEFTVectorSymbol}, // 3
+        {"InitCursor",      kPEFTVectorSymbol}, // 4
+        {"NewMenu",         kPEFTVectorSymbol}, // 5
+        {"AppendMenu",      kPEFTVectorSymbol}, // 6
+        {"InsertMenu",      kPEFTVectorSymbol}, // 7
+        {"DrawMenuBar",     kPEFTVectorSymbol}, // 8
+        {"MenuSelect",      kPEFTVectorSymbol}, // 9
+        {"MenuKey",         kPEFTVectorSymbol}, // 10
+        {"HiliteMenu",      kPEFTVectorSymbol}, // 11
+        {"NewCWindow",      kPEFTVectorSymbol}, // 12
+        {"SetPort",         kPEFTVectorSymbol}, // 13
+        {"SetRect",         kPEFTVectorSymbol}, // 14
+        {"EraseRect",       kPEFTVectorSymbol}, // 15
+        {"PaintRect",       kPEFTVectorSymbol}, // 16
+        {"FrameRect",       kPEFTVectorSymbol}, // 17
+        {"MoveTo",          kPEFTVectorSymbol}, // 18
+        {"LineTo",          kPEFTVectorSymbol}, // 19
+        {"RGBForeColor",    kPEFTVectorSymbol}, // 20
+        {"TextFont",        kPEFTVectorSymbol}, // 21
+        {"TextSize",        kPEFTVectorSymbol}, // 22
+        {"DrawString",      kPEFTVectorSymbol}, // 23
+        {"WaitNextEvent",   kPEFTVectorSymbol}, // 24
+        {"BeginUpdate",     kPEFTVectorSymbol}, // 25
+        {"EndUpdate",       kPEFTVectorSymbol}, // 26
+        {"FindWindow",      kPEFTVectorSymbol}, // 27
+        {"GlobalToLocal",   kPEFTVectorSymbol}, // 28
+        {"DragWindow",      kPEFTVectorSymbol}, // 29
+        {"TrackGoAway",     kPEFTVectorSymbol}, // 30
+        {"ExitToShell",     kPEFTVectorSymbol}, // 31
+        {"NewGWorld",       kPEFTVectorSymbol}, // 32
+        {"GetGWorldPixMap", kPEFTVectorSymbol}, // 33
+        {"GetPixBaseAddr",  kPEFTVectorSymbol}, // 34
+        {"CopyBits",        kPEFTVectorSymbol}, // 35
+        {"Microseconds",    kPEFTVectorSymbol}, // 36
+        {"sprintf",         kPEFTVectorSymbol}, // 37
+        {"strlen",          kPEFTVectorSymbol}, // 38
+        {"sin",             kPEFTVectorSymbol}, // 39
+        {"cos",             kPEFTVectorSymbol}, // 40
+        {"GetMouse",        kPEFTVectorSymbol}, // 41
+        {"Button",          kPEFTVectorSymbol}, // 42
+        {"qd",              kPEFDataSymbol},    // 43
+    };
+    auto impOff = [](int idx) -> int16_t { return static_cast<int16_t>(8 + idx * 4); };
+
+    constexpr int16_t kRtW  = 320;
+    constexpr int16_t kRtH  = 216;
+    constexpr int16_t kWinW = 592;
+    constexpr int16_t kWinH = 436;
+    constexpr int16_t kCanX = 8;
+    constexpr int16_t kCanY = 34;
+    constexpr int16_t kCanW = 576;
+    constexpr int16_t kCanH = 384;
+
+    // Build all 4 parametric 3D meshes with mathematically guaranteed outward CCW winding!
+    struct Vec3 { double x, y, z; };
+    struct Tri  { uint16_t a, b, c; uint8_t r, g, bcol; };
+    struct MeshData { std::vector<Vec3> verts; std::vector<Tri> tris; };
+
+    auto fixWinding = [](MeshData& m, size_t ti, const Vec3& outDir) {
+        Tri& t = m.tris[ti];
+        const Vec3& A = m.verts[t.a];
+        const Vec3& B = m.verts[t.b];
+        const Vec3& C = m.verts[t.c];
+        Vec3 e1{B.x - A.x, B.y - A.y, B.z - A.z};
+        Vec3 e2{C.x - A.x, C.y - A.y, C.z - A.z};
+        Vec3 n{e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
+        if (n.x * outDir.x + n.y * outDir.y + n.z * outDir.z < 0.0) std::swap(t.b, t.c);
+    };
+    auto hsvRgb = [](double h, double s, double v, uint8_t& r, uint8_t& g, uint8_t& b) {
+        h = std::fmod(std::fmod(h, 1.0) + 1.0, 1.0) * 6.0;
+        int i = static_cast<int>(h);
+        double f = h - i;
+        double p = v * (1.0 - s), q = v * (1.0 - s * f), t = v * (1.0 - s * (1.0 - f));
+        double rr = 0, gg = 0, bb = 0;
+        switch (i % 6) {
+            case 0: rr = v; gg = t; bb = p; break;
+            case 1: rr = q; gg = v; bb = p; break;
+            case 2: rr = p; gg = v; bb = t; break;
+            case 3: rr = p; gg = q; bb = v; break;
+            case 4: rr = t; gg = p; bb = v; break;
+            default: rr = v; gg = p; bb = q; break;
+        }
+        r = static_cast<uint8_t>(std::clamp(static_cast<int>(rr * 255.0), 0, 255));
+        g = static_cast<uint8_t>(std::clamp(static_cast<int>(gg * 255.0), 0, 255));
+        b = static_cast<uint8_t>(std::clamp(static_cast<int>(bb * 255.0), 0, 255));
+    };
+
+    std::array<MeshData, 4> meshes;
+    // Mesh 0: Cube (8 verts, 12 tris)
+    {
+        auto& m = meshes[0];
+        m.verts = {
+            {-0.95,-0.95,-0.95},{ 0.95,-0.95,-0.95},{ 0.95, 0.95,-0.95},{-0.95, 0.95,-0.95},
+            {-0.95,-0.95, 0.95},{ 0.95,-0.95, 0.95},{ 0.95, 0.95, 0.95},{-0.95, 0.95, 0.95}
+        };
+        const uint16_t q[6][4] = {{0,3,2,1},{4,5,6,7},{0,1,5,4},{2,3,7,6},{1,2,6,5},{0,4,7,3}};
+        const uint8_t col[6][3] = {{0x20,0xD8,0xFF},{0xFF,0x68,0x58},{0x38,0xE8,0x88},{0xFF,0xCC,0x38},{0xA8,0x78,0xFF},{0xFF,0x70,0xC8}};
+        for (int f = 0; f < 6; ++f) {
+            m.tris.push_back({q[f][0], q[f][1], q[f][2], col[f][0], col[f][1], col[f][2]});
+            m.tris.push_back({q[f][0], q[f][2], q[f][3], col[f][0], col[f][1], col[f][2]});
+            Vec3 ctr{0, 0, 0};
+            for (int k = 0; k < 4; ++k) {
+                ctr.x += m.verts[q[f][k]].x; ctr.y += m.verts[q[f][k]].y; ctr.z += m.verts[q[f][k]].z;
+            }
+            fixWinding(m, m.tris.size() - 2, ctr);
+            fixWinding(m, m.tris.size() - 1, ctr);
+        }
+    }
+    // Mesh 1: Octahedron (6 verts, 8 tris)
+    {
+        auto& m = meshes[1];
+        m.verts = {{1.35,0,0},{-1.35,0,0},{0,1.35,0},{0,-1.35,0},{0,0,1.35},{0,0,-1.35}};
+        const uint16_t fs[8][3] = {{2,4,0},{2,0,5},{2,5,1},{2,1,4},{3,0,4},{3,5,0},{3,1,5},{3,4,1}};
+        for (int i = 0; i < 8; ++i) {
+            uint8_t r, g, b; hsvRgb(0.50 + i * 0.08, 0.78, 0.98, r, g, b);
+            m.tris.push_back({fs[i][0], fs[i][1], fs[i][2], r, g, b});
+            Vec3 ctr{m.verts[fs[i][0]].x + m.verts[fs[i][1]].x + m.verts[fs[i][2]].x,
+                     m.verts[fs[i][0]].y + m.verts[fs[i][1]].y + m.verts[fs[i][2]].y,
+                     m.verts[fs[i][0]].z + m.verts[fs[i][1]].z + m.verts[fs[i][2]].z};
+            fixWinding(m, m.tris.size() - 1, ctr);
+        }
+    }
+    // Mesh 2: Icosahedron (12 verts, 20 tris)
+    {
+        auto& m = meshes[2];
+        const double phi = (1.0 + std::sqrt(5.0)) * 0.5;
+        const double s = 1.25 / std::sqrt(1.0 + phi * phi);
+        m.verts = {
+            {-s, phi*s, 0},{s, phi*s, 0},{-s,-phi*s, 0},{s,-phi*s, 0},
+            {0,-s, phi*s},{0, s, phi*s},{0,-s,-phi*s},{0, s,-phi*s},
+            {phi*s, 0,-s},{phi*s, 0, s},{-phi*s, 0,-s},{-phi*s, 0, s}
+        };
+        const uint16_t fs[20][3] = {
+            {0,11,5},{0,5,1},{0,1,7},{0,7,10},{0,10,11},
+            {1,5,9},{5,11,4},{11,10,2},{10,7,6},{7,1,8},
+            {3,9,4},{3,4,2},{3,2,6},{3,6,8},{3,8,9},
+            {4,9,5},{2,4,11},{6,2,10},{8,6,7},{9,8,1}
+        };
+        for (int i = 0; i < 20; ++i) {
+            uint8_t r, g, b; hsvRgb(i / 20.0, 0.72, 0.98, r, g, b);
+            m.tris.push_back({fs[i][0], fs[i][1], fs[i][2], r, g, b});
+            Vec3 ctr{m.verts[fs[i][0]].x + m.verts[fs[i][1]].x + m.verts[fs[i][2]].x,
+                     m.verts[fs[i][0]].y + m.verts[fs[i][1]].y + m.verts[fs[i][2]].y,
+                     m.verts[fs[i][0]].z + m.verts[fs[i][1]].z + m.verts[fs[i][2]].z};
+            fixWinding(m, m.tris.size() - 1, ctr);
+        }
+    }
+    // Mesh 3: Parametric Torus (14 x 10 = 140 verts, 280 tris)
+    {
+        auto& m = meshes[3];
+        constexpr int kU = 14, kV = 10;
+        constexpr double kR = 0.92, kr = 0.38;
+        constexpr double k2Pi = 6.28318530717958647692;
+        for (int u = 0; u < kU; ++u) {
+            double tu = u * k2Pi / kU;
+            double cu = std::cos(tu), su = std::sin(tu);
+            for (int v = 0; v < kV; ++v) {
+                double tv = v * k2Pi / kV;
+                double cv = std::cos(tv), sv = std::sin(tv);
+                double rr = kR + kr * cv;
+                m.verts.push_back({rr * cu, kr * sv, rr * su});
+            }
+        }
+        for (int u = 0; u < kU; ++u) {
+            int u1 = (u + 1) % kU;
+            double tu = (u + 0.5) * k2Pi / kU;
+            Vec3 ringCtr{kR * std::cos(tu), 0.0, kR * std::sin(tu)};
+            for (int v = 0; v < kV; ++v) {
+                int v1 = (v + 1) % kV;
+                uint16_t i00 = static_cast<uint16_t>(u * kV + v);
+                uint16_t i10 = static_cast<uint16_t>(u1 * kV + v);
+                uint16_t i11 = static_cast<uint16_t>(u1 * kV + v1);
+                uint16_t i01 = static_cast<uint16_t>(u * kV + v1);
+                uint8_t r, g, b; hsvRgb(static_cast<double>(u) / kU + 0.15 * v / kV, 0.78, 0.98, r, g, b);
+                Vec3 mid{(m.verts[i00].x + m.verts[i11].x) * 0.5 - ringCtr.x,
+                         (m.verts[i00].y + m.verts[i11].y) * 0.5 - ringCtr.y,
+                         (m.verts[i00].z + m.verts[i11].z) * 0.5 - ringCtr.z};
+                m.tris.push_back({i00, i10, i11, r, g, b});
+                fixWinding(m, m.tris.size() - 1, mid);
+                m.tris.push_back({i00, i11, i01, r, g, b});
+                fixWinding(m, m.tris.size() - 1, mid);
+            }
+        }
+    }
+
+    // ---- RTOC Data Layout (all offsets < 21000, safe for int16_t displacement!) ----
+    constexpr int16_t kBiasPos      = 184;
+    constexpr int16_t kBiasSigned   = 192;
+    constexpr int16_t kZero         = 200;
+    constexpr int16_t kOne          = 208;
+    constexpr int16_t kHalf         = 216;
+    constexpr int16_t k255          = 224;
+    constexpr int16_t kFov          = 232;
+    constexpr int16_t kCx           = 240;
+    constexpr int16_t kCy           = 248;
+    constexpr int16_t kCamDist      = 256;
+    constexpr int16_t kMinDist      = 264;
+    constexpr int16_t kMaxDist      = 272;
+    constexpr int16_t kDistStep     = 280;
+    constexpr int16_t kYaw          = 288;
+    constexpr int16_t kPitch        = 296;
+    constexpr int16_t kYawStep      = 304;
+    constexpr int16_t kPitchStep    = 312;
+    constexpr int16_t kDragScale    = 320;
+    constexpr int16_t kAmb          = 328;
+    constexpr int16_t kDiffW        = 336;
+    constexpr int16_t kSpecW        = 344;
+    constexpr int16_t kLx           = 352;
+    constexpr int16_t kLy           = 360;
+    constexpr int16_t kLz           = 368;
+    constexpr int16_t kEps          = 376;
+    constexpr int16_t kInsnPerFrame = 384;
+    constexpr int16_t kLastMips     = 392;
+    constexpr int16_t kCosY         = 400;
+    constexpr int16_t kSinY         = 408;
+    constexpr int16_t kCosX         = 416;
+    constexpr int16_t kSinX         = 424;
+    constexpr int16_t kUs0          = 432;
+    constexpr int16_t kUs1          = 440;
+    constexpr int16_t kTmpDbl       = 448;
+    constexpr int16_t kThree        = 456;
+
+    constexpr int16_t kCurMesh      = 464;
+    constexpr int16_t kWireMode     = 468;
+    constexpr int16_t kAutoSpin     = 472;
+    constexpr int16_t kVisCount     = 476;
+    constexpr int16_t kTotTris      = 480;
+    constexpr int16_t kWinPtr       = 484;
+    constexpr int16_t kGwPtr        = 488;
+    constexpr int16_t kGwRowBytes   = 492;
+    constexpr int16_t kGwBase       = 496;
+    constexpr int16_t kOutWin       = 500;
+    constexpr int16_t kEvt          = 504; // 16B
+    constexpr int16_t kRect         = 520; // 8B
+    constexpr int16_t kSrcRect      = 528; // 8B
+    constexpr int16_t kRGB          = 536; // 6B
+    constexpr int16_t kPt           = 544; // 4B
+    constexpr int16_t kPrevPt       = 548; // 4B
+    constexpr int16_t kCStr         = 552; // 80B
+    constexpr int16_t kPStr         = 632; // 84B
+
+    constexpr int16_t kStrTitle     = 720; // 32B
+    constexpr int16_t kStrApple     = 752;
+    constexpr int16_t kStrAppleIt   = 760;
+    constexpr int16_t kStrFile      = 792;
+    constexpr int16_t kStrFileIt    = 800;
+    constexpr int16_t kStrMesh      = 816;
+    constexpr int16_t kStrMeshIt    = 824; // 64B
+    constexpr int16_t kStrView      = 888;
+    constexpr int16_t kStrViewIt    = 896; // 64B
+    constexpr int16_t kStrHudFmt    = 960; // 64B C
+    constexpr int16_t kBtnStr       = 1024; // 8 x 12B Pascal (96B)
+    constexpr int16_t kMeshNameC    = 1120; // 4 x 16B C (64B)
+    constexpr int16_t kStrShadedC   = 1184;
+    constexpr int16_t kStrWireC     = 1192;
+    constexpr int16_t kStrBtnWire   = 1200;
+    constexpr int16_t kStrBtnShade  = 1212;
+    constexpr int16_t kStrBtnSpin   = 1224;
+    constexpr int16_t kStrBtnHold   = 1236;
+    constexpr int16_t kMeshDesc     = 1248; // 4 x 16B (vertOff, triOff, nVerts, nTris)
+    constexpr int16_t kVertsBase    = 1312; // 166 * 24B = 3984B -> 5296
+    constexpr int16_t kTrisBase     = 5296; // 320 * 12B = 3840B -> 9136 (a,b,c u16 + pad u16 + r,g,b,0)
+    constexpr int16_t kXformBase    = 9136; // 140 * 40B = 5600B -> 14736 (rx,ry,rz,sx,sy doubles)
+    constexpr int16_t kVisBase      = 14736; // 280 * 16B = 4480B -> 19216 (avgZ dbl@0, rgb u32@8, triIdx u32@12)
+    constexpr int16_t kDataSize     = 19232;
+
+    std::vector<uint8_t> data(static_cast<size_t>(kDataSize), 0u);
+    auto putBE16 = [&](int16_t off, uint16_t v) {
+        data[off]     = static_cast<uint8_t>(v >> 8);
+        data[off + 1] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto putBE32 = [&](int16_t off, uint32_t v) {
+        data[off]     = static_cast<uint8_t>(v >> 24);
+        data[off + 1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        data[off + 2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        data[off + 3] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto putF64 = [&](int16_t off, double d) {
+        uint64_t u = 0; std::memcpy(&u, &d, 8);
+        putBE32(off, static_cast<uint32_t>(u >> 32));
+        putBE32(static_cast<int16_t>(off + 4), static_cast<uint32_t>(u & 0xFFFFFFFFu));
+    };
+    auto putPStr = [&](int16_t off, const std::string& s) {
+        data[off] = static_cast<uint8_t>(s.size());
+        std::memcpy(data.data() + off + 1, s.data(), s.size());
+    };
+    auto putCStr = [&](int16_t off, const std::string& s) {
+        std::memcpy(data.data() + off, s.data(), s.size());
+        data[off + static_cast<int16_t>(s.size())] = 0;
+    };
+
+    putF64(kBiasPos,      4503599627370496.0);
+    putF64(kBiasSigned,   4503601774854144.0);
+    putF64(kZero,         0.0);
+    putF64(kOne,          1.0);
+    putF64(kHalf,         0.5);
+    putF64(kThree,        3.0);
+    putF64(k255,          255.0);
+    putF64(kFov,          270.0);
+    putF64(kCx,           160.0);
+    putF64(kCy,           108.0);
+    putF64(kCamDist,      3.7);
+    putF64(kMinDist,      2.2);
+    putF64(kMaxDist,      7.5);
+    putF64(kDistStep,     0.35);
+    putF64(kYaw,          0.55);
+    putF64(kPitch,        0.62); // dramatic 3/4 view showing Torus hole & full shaded ring!
+    putF64(kYawStep,      0.045);
+    putF64(kPitchStep,    0.018);
+    putF64(kDragScale,    0.014);
+    putF64(kAmb,          0.22);
+    putF64(kDiffW,        0.78);
+    putF64(kSpecW,        0.52);
+    putF64(kLx,          -0.45);
+    putF64(kLy,           0.72);
+    putF64(kLz,          -0.53);
+    putF64(kEps,          1e-6);
+    putF64(kInsnPerFrame, 420000.0);
+    putF64(kLastMips,     0.0);
+
+    putBE32(kCurMesh,  3u); // Start on Torus!
+    putBE32(kWireMode, 0u); // Flat-shaded Lambertian + specular rim
+    putBE32(kAutoSpin, 1u); // Auto-spin ON
+
+    putPStr(kStrTitle,    "3D Solid Renderer (PPC)");
+    putPStr(kStrApple,    "\x14");
+    putPStr(kStrAppleIt,  "About 3D Solid (PPC)...");
+    putPStr(kStrFile,     "File");
+    putPStr(kStrFileIt,   "Quit/Q");
+    putPStr(kStrMesh,     "Mesh");
+    putPStr(kStrMeshIt,   "1: Cube/1;2: Octahedron/2;3: Icosahedron/3;4: Torus/4");
+    putPStr(kStrView,     "View");
+    putPStr(kStrViewIt,   "Wireframe/W;Auto-Spin/ ;Zoom In/+;Zoom Out/-");
+    putCStr(kStrHudFmt,   "Mesh: %s  Faces: %u/%u  %s  %.0f MIPS");
+    static const char* const kBtns[8] = {"1:Cube", "2:Octa", "3:Icosa", "4:Torus", "Wire", "Hold", "-", "+"};
+    for (int i = 0; i < 8; ++i) putPStr(static_cast<int16_t>(kBtnStr + i * 12), kBtns[i]);
+    static const char* const kMNames[4] = {"Cube", "Octahedron", "Icosahedron", "Torus"};
+    for (int i = 0; i < 4; ++i) putCStr(static_cast<int16_t>(kMeshNameC + i * 16), kMNames[i]);
+    putCStr(kStrShadedC, "SHADED");
+    putCStr(kStrWireC,   "WIRE");
+    putPStr(kStrBtnWire,  "Wire");
+    putPStr(kStrBtnShade, "Shade");
+    putPStr(kStrBtnSpin,  "Spin");
+    putPStr(kStrBtnHold,  "Hold");
+
+    // Pack meshes
+    int16_t vCursor = kVertsBase, tCursor = kTrisBase;
+    for (int mi = 0; mi < 4; ++mi) {
+        putBE32(static_cast<int16_t>(kMeshDesc + mi * 16 + 0), static_cast<uint32_t>(vCursor));
+        putBE32(static_cast<int16_t>(kMeshDesc + mi * 16 + 4), static_cast<uint32_t>(tCursor));
+        putBE32(static_cast<int16_t>(kMeshDesc + mi * 16 + 8), static_cast<uint32_t>(meshes[mi].verts.size()));
+        putBE32(static_cast<int16_t>(kMeshDesc + mi * 16 + 12), static_cast<uint32_t>(meshes[mi].tris.size()));
+        for (const auto& v : meshes[mi].verts) {
+            putF64(vCursor, v.x); putF64(static_cast<int16_t>(vCursor + 8), v.y);
+            putF64(static_cast<int16_t>(vCursor + 16), v.z);
+            vCursor = static_cast<int16_t>(vCursor + 24);
+        }
+        for (const auto& t : meshes[mi].tris) {
+            putBE16(tCursor, t.a);
+            putBE16(static_cast<int16_t>(tCursor + 2), t.b);
+            putBE16(static_cast<int16_t>(tCursor + 4), t.c);
+            putBE16(static_cast<int16_t>(tCursor + 6), 0);
+            data[tCursor + 8]  = t.r;
+            data[tCursor + 9]  = t.g;
+            data[tCursor + 10] = t.bcol;
+            data[tCursor + 11] = 0;
+            tCursor = static_cast<int16_t>(tCursor + 12);
+        }
+    }
+
+    PPCAsm a;
+    auto stwx  = [&](uint32_t s, uint32_t ra, uint32_t rb) { a.emit((31u << 26) | (s << 21) | (ra << 16) | (rb << 11) | (151u << 1)); };
+    auto fabs_ = [&](uint32_t d, uint32_t b) { a.emit((63u << 26) | (d << 21) | (b << 11) | (264u << 1)); };
+    auto mtlr0 = [&]() { a.emit((31u << 26) | (0u << 21) | (8u << 16) | (467u << 1)); };
+    auto i2dS  = [&](uint32_t fd, uint32_t rVal, uint32_t rScr) {
+        a.lis(rScr, 0x4330); a.stw(rScr, kTmpDbl, 2);
+        a.xoris(rScr, rVal, 0x8000); a.stw(rScr, static_cast<int16_t>(kTmpDbl + 4), 2);
+        a.lfd(fd, kTmpDbl, 2); a.lfd(0, kBiasSigned, 2); a.fsub(fd, fd, 0);
+    };
+    auto i2dP = [&](uint32_t fd, uint32_t rVal, uint32_t rScr) {
+        a.lis(rScr, 0x4330); a.stw(rScr, kTmpDbl, 2);
+        a.stw(rVal, static_cast<int16_t>(kTmpDbl + 4), 2);
+        a.lfd(fd, kTmpDbl, 2); a.lfd(0, kBiasPos, 2); a.fsub(fd, fd, 0);
+    };
+    auto d2i = [&](uint32_t rDst, uint32_t fSrc) {
+        a.fctiwz(0, fSrc); a.stfd(0, kTmpDbl, 2);
+        a.lwz(rDst, static_cast<int16_t>(kTmpDbl + 4), 2);
+    };
+    auto setRGB = [&](uint16_t r, uint16_t g, uint16_t b) {
+        a.li(0, static_cast<int16_t>(r)); a.sth(0, kRGB, 2);
+        a.li(0, static_cast<int16_t>(g)); a.sth(0, static_cast<int16_t>(kRGB + 2), 2);
+        a.li(0, static_cast<int16_t>(b)); a.sth(0, static_cast<int16_t>(kRGB + 4), 2);
+        a.addi(3, 2, kRGB); a.callTVector(impOff(20));
+    };
+    auto setRect = [&](int16_t l, int16_t t, int16_t r, int16_t b) {
+        a.addi(3, 2, kRect); a.li(4, l); a.li(5, t); a.li(6, r); a.li(7, b);
+        a.callTVector(impOff(14));
+    };
+    auto paintRect = [&](int16_t l, int16_t t, int16_t r, int16_t b) {
+        setRect(l, t, r, b); a.addi(3, 2, kRect); a.callTVector(impOff(16));
+    };
+    auto frameRect = [&](int16_t l, int16_t t, int16_t r, int16_t b) {
+        setRect(l, t, r, b); a.addi(3, 2, kRect); a.callTVector(impOff(17));
+    };
+
+    // =========================================================================
+    // main()
+    // =========================================================================
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -128, 1);
+    a.lwz(3, impOff(43), 2); a.addi(3, 3, 202);
+    a.callTVector(impOff(0)); a.callTVector(impOff(1)); a.callTVector(impOff(2));
+    a.callTVector(impOff(3)); a.callTVector(impOff(4));
+
+    auto addMenu = [&](int16_t id, int16_t titleOff, int16_t itemsOff) {
+        a.li(3, id); a.addi(4, 2, titleOff); a.callTVector(impOff(5));
+        a.mr(14, 3);
+        a.mr(3, 14); a.addi(4, 2, itemsOff); a.callTVector(impOff(6));
+        a.mr(3, 14); a.li(4, 0); a.callTVector(impOff(7));
+    };
+    addMenu(1, kStrApple, kStrAppleIt);
+    addMenu(2, kStrFile,  kStrFileIt);
+    addMenu(3, kStrMesh,  kStrMeshIt);
+    addMenu(4, kStrView,  kStrViewIt);
+    a.callTVector(impOff(8));
+
+    // 320 x 216 32-bit GWorld
+    a.addi(3, 2, kSrcRect); a.li(4, 0); a.li(5, 0); a.li(6, kRtW); a.li(7, kRtH);
+    a.callTVector(impOff(14));
+    a.addi(3, 2, kGwPtr); a.li(4, 32); a.addi(5, 2, kSrcRect); a.li(6, 0); a.li(7, 0); a.li(8, 0);
+    a.callTVector(impOff(32));
+    a.lwz(3, kGwPtr, 2); a.callTVector(impOff(33)); a.mr(14, 3);
+    a.lwz(4, 0, 14); a.lhz(4, 4, 4); a.andi_(4, 4, 0x3FFF); a.stw(4, kGwRowBytes, 2);
+    a.mr(3, 14); a.callTVector(impOff(34)); a.stw(3, kGwBase, 2);
+
+    setRect(24, 34, static_cast<int16_t>(24 + kWinW), static_cast<int16_t>(34 + kWinH));
+    a.li(3, 0); a.addi(4, 2, kRect); a.addi(5, 2, kStrTitle);
+    a.li(6, 1); a.li(7, 0); a.li(8, -1); a.li(9, 1); a.li(10, 0);
+    a.callTVector(impOff(12));
+    a.stw(3, kWinPtr, 2); a.callTVector(impOff(13));
+    a.bl("draw_ui");
+
+    // Event loop
+    a.label("ev_loop");
+    a.li(3, -1); a.addi(4, 2, kEvt); a.li(5, 1); a.li(6, 0);
+    a.callTVector(impOff(24));
+    a.cmpwi(3, 0); a.beq("ev_idle");
+    a.lhz(3, kEvt, 2);
+    a.cmpwi(3, 1); a.beq("ev_mousedown");
+    a.cmpwi(3, 3); a.beq("ev_keydown");
+    a.cmpwi(3, 5); a.beq("ev_keydown");
+    a.cmpwi(3, 6); a.beq("ev_update");
+    a.b("ev_loop");
+
+    a.label("ev_idle");
+    a.lwz(3, kAutoSpin, 2); a.cmpwi(3, 0); a.beq("ev_loop");
+    a.lfd(1, kYaw, 2); a.lfd(0, kYawStep, 2); a.fadd(1, 1, 0); a.stfd(1, kYaw, 2);
+    a.bl("render_3d_and_hud");
+    a.b("ev_loop");
+
+    a.label("ev_update");
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(13));
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(25));
+    a.bl("draw_ui");
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(26));
+    a.b("ev_loop");
+
+    a.label("ev_mousedown");
+    a.lwz(3, static_cast<int16_t>(kEvt + 10), 2);
+    a.addi(4, 2, kOutWin); a.callTVector(impOff(27));
+    a.cmpwi(3, 1); a.beq("md_menu");
+    a.cmpwi(3, 3); a.beq("md_content");
+    a.cmpwi(3, 4); a.beq("md_drag");
+    a.cmpwi(3, 6); a.beq("md_goaway");
+    a.b("ev_loop");
+
+    a.label("md_drag");
+    a.lwz(3, kOutWin, 2); a.lwz(4, static_cast<int16_t>(kEvt + 10), 2);
+    setRect(0, 20, 640, 480); a.addi(5, 2, kRect); a.callTVector(impOff(29));
+    a.b("ev_loop");
+
+    a.label("md_goaway");
+    a.lwz(3, kOutWin, 2); a.lwz(4, static_cast<int16_t>(kEvt + 10), 2);
+    a.callTVector(impOff(30)); a.cmpwi(3, 0); a.bne("do_quit");
+    a.b("ev_loop");
+
+    a.label("md_menu");
+    a.lwz(3, static_cast<int16_t>(kEvt + 10), 2);
+    a.callTVector(impOff(9)); a.bl("handle_menu");
+    a.b("ev_loop");
+
+    a.label("md_content");
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(13));
+    a.lwz(3, static_cast<int16_t>(kEvt + 10), 2);
+    a.stw(3, kPt, 2); a.addi(3, 2, kPt); a.callTVector(impOff(28));
+    a.lha(14, kPt, 2);
+    a.lha(15, static_cast<int16_t>(kPt + 2), 2);
+    static const int16_t kBL[8] = {8, 70, 128, 194, 260, 320, 380, 412};
+    static const int16_t kBR[8] = {66, 124, 190, 254, 316, 376, 408, 440};
+    a.cmpwi(14, 5); a.blt("md_trackball");
+    a.cmpwi(14, 24); a.bgt("md_trackball");
+    for (int i = 0; i < 8; ++i) {
+        std::string nxt = "c3_nb" + std::to_string(i);
+        a.cmpwi(15, kBL[i]); a.blt(nxt);
+        a.cmpwi(15, kBR[i]); a.bgt(nxt);
+        if (i < 4) { a.li(3, static_cast<int16_t>(i)); a.stw(3, kCurMesh, 2); a.bl("draw_ui"); }
+        else if (i == 4) { a.bl("toggle_wire"); }
+        else if (i == 5) { a.bl("toggle_spin"); }
+        else if (i == 6) { a.bl("zoom_out"); }
+        else             { a.bl("zoom_in"); }
+        a.b("ev_loop");
+        a.label(nxt);
+    }
+    a.b("ev_loop");
+
+    // Live click-drag 3D trackball rotation
+    a.label("md_trackball");
+    a.lwz(3, kPt, 2); a.stw(3, kPrevPt, 2);
+    a.label("tb_loop");
+    a.callTVector(impOff(42)); // Button()
+    a.cmpwi(3, 0); a.beq("ev_loop");
+    a.addi(3, 2, kPt); a.callTVector(impOff(41)); // GetMouse(&pt)
+    a.lha(14, kPt, 2); a.lha(15, static_cast<int16_t>(kPt + 2), 2);
+    a.lha(16, kPrevPt, 2); a.lha(17, static_cast<int16_t>(kPrevPt + 2), 2);
+    a.subf(18, 17, 15); // dx
+    a.subf(19, 16, 14); // dy
+    a.cmpwi(18, 0); a.bne("tb_upd");
+    a.cmpwi(19, 0); a.beq("tb_loop");
+    a.label("tb_upd");
+    a.lwz(3, kPt, 2); a.stw(3, kPrevPt, 2);
+    i2dS(1, 18, 5); a.lfd(0, kDragScale, 2); a.lfd(2, kYaw, 2); a.fmadd(2, 1, 0, 2); a.stfd(2, kYaw, 2);
+    i2dS(1, 19, 5); a.lfd(0, kDragScale, 2); a.lfd(2, kPitch, 2); a.fmadd(2, 1, 0, 2); a.stfd(2, kPitch, 2);
+    a.bl("render_3d_and_hud");
+    a.b("tb_loop");
+
+    a.label("ev_keydown");
+    a.lwz(14, static_cast<int16_t>(kEvt + 2), 2); a.andi_(14, 14, 0xFF);
+    a.lhz(15, static_cast<int16_t>(kEvt + 14), 2); a.andi_(15, 15, 0x0100);
+    a.cmpwi(15, 0); a.beq("kd_plain");
+    a.mr(3, 14); a.callTVector(impOff(10)); a.bl("handle_menu"); a.b("ev_loop");
+
+    a.label("kd_plain");
+    a.cmpwi(14, 'q'); a.beq("do_quit");
+    a.cmpwi(14, 'Q'); a.beq("do_quit");
+    a.cmpwi(14, 27);  a.beq("do_quit");
+    a.cmpwi(14, 'w'); a.beq("kd_wire");
+    a.cmpwi(14, 'W'); a.beq("kd_wire");
+    a.cmpwi(14, ' '); a.beq("kd_spin");
+    a.cmpwi(14, '+'); a.beq("kd_zin");
+    a.cmpwi(14, '='); a.beq("kd_zin");
+    a.cmpwi(14, '-'); a.beq("kd_zout");
+    for (int i = 0; i < 4; ++i) {
+        a.cmpwi(14, static_cast<int16_t>('1' + i)); a.beq("kd_m" + std::to_string(i));
+    }
+    a.b("ev_loop");
+    a.label("kd_wire"); a.bl("toggle_wire"); a.b("ev_loop");
+    a.label("kd_spin"); a.bl("toggle_spin"); a.b("ev_loop");
+    a.label("kd_zin");  a.bl("zoom_in"); a.b("ev_loop");
+    a.label("kd_zout"); a.bl("zoom_out"); a.b("ev_loop");
+    for (int i = 0; i < 4; ++i) {
+        a.label("kd_m" + std::to_string(i));
+        a.li(3, static_cast<int16_t>(i)); a.stw(3, kCurMesh, 2); a.bl("draw_ui"); a.b("ev_loop");
+    }
+
+    a.label("toggle_wire");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lwz(3, kWireMode, 2); a.cmpwi(3, 0); a.bne("tw0"); a.li(3, 1); a.b("tws");
+    a.label("tw0"); a.li(3, 0);
+    a.label("tws"); a.stw(3, kWireMode, 2); a.bl("draw_ui");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("toggle_spin");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lwz(3, kAutoSpin, 2); a.cmpwi(3, 0); a.bne("ts0"); a.li(3, 1); a.b("tss");
+    a.label("ts0"); a.li(3, 0);
+    a.label("tss"); a.stw(3, kAutoSpin, 2); a.bl("draw_ui");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("zoom_in");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lfd(1, kCamDist, 2); a.lfd(0, kDistStep, 2); a.fsub(1, 1, 0);
+    a.lfd(0, kMinDist, 2); a.fcmpu(0, 1, 0); a.bge("zi_ok"); a.fmr(1, 0);
+    a.label("zi_ok"); a.stfd(1, kCamDist, 2); a.bl("render_3d_and_hud");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("zoom_out");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lfd(1, kCamDist, 2); a.lfd(0, kDistStep, 2); a.fadd(1, 1, 0);
+    a.lfd(0, kMaxDist, 2); a.fcmpu(0, 1, 0); a.ble("zo_ok"); a.fmr(1, 0);
+    a.label("zo_ok"); a.stfd(1, kCamDist, 2); a.bl("render_3d_and_hud");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("handle_menu");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.srwi16(14, 3); a.andi_(15, 3, 0xFFFF);
+    a.cmpwi(14, 2); a.bne("hm_m"); a.cmpwi(15, 1); a.beq("do_quit"); a.b("hm_d");
+    a.label("hm_m"); a.cmpwi(14, 3); a.bne("hm_v");
+    a.cmpwi(15, 1); a.blt("hm_d"); a.cmpwi(15, 4); a.bgt("hm_d");
+    a.addi(3, 15, -1); a.stw(3, kCurMesh, 2); a.bl("draw_ui"); a.b("hm_d");
+    a.label("hm_v"); a.cmpwi(14, 4); a.bne("hm_d");
+    a.cmpwi(15, 1); a.beq("hmv_w"); a.cmpwi(15, 2); a.beq("hmv_s");
+    a.cmpwi(15, 3); a.beq("hmv_i"); a.cmpwi(15, 4); a.beq("hmv_o"); a.b("hm_d");
+    a.label("hmv_w"); a.bl("toggle_wire"); a.b("hm_d");
+    a.label("hmv_s"); a.bl("toggle_spin"); a.b("hm_d");
+    a.label("hmv_i"); a.bl("zoom_in"); a.b("hm_d");
+    a.label("hmv_o"); a.bl("zoom_out");
+    a.label("hm_d"); a.li(3, 0); a.callTVector(impOff(11));
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("do_quit");
+    a.callTVector(impOff(31));
+    a.addi(1, 1, 128); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // =========================================================================
+    // render_3d_and_hud()
+    // =========================================================================
+    a.label("render_3d_and_hud");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.addi(3, 2, kUs0); a.callTVector(impOff(36));
+
+    // Clear 320x216 GWorld to clean deep midnight-blue backdrop (zero 8-bit CLUT banding)
+    a.lwz(14, kGwBase, 2);
+    a.lwz(15, kGwRowBytes, 2);
+    a.lis(5, 0x000A); a.ori(5, 5, 0x1028);
+    a.li(16, 0);
+    a.label("cl_y");
+    a.li(17, 0);
+    a.label("cl_x");
+    a.slwi(6, 17, 2);
+    stwx(5, 14, 6);
+    a.addi(17, 17, 1); a.cmpwi(17, kRtW); a.blt("cl_x");
+    a.add(14, 14, 15);
+    a.addi(16, 16, 1); a.cmpwi(16, kRtH); a.blt("cl_y");
+
+    // Precompute sin/cos(yaw), sin/cos(pitch) via MathLib
+    a.lfd(1, kYaw, 2); a.callTVector(impOff(40)); a.stfd(1, kCosY, 2);
+    a.lfd(1, kYaw, 2); a.callTVector(impOff(39)); a.stfd(1, kSinY, 2);
+    a.lfd(1, kPitch, 2); a.callTVector(impOff(40)); a.stfd(1, kCosX, 2);
+    a.lfd(1, kPitch, 2); a.callTVector(impOff(39)); a.stfd(1, kSinX, 2);
+
+    // Load active mesh descriptor
+    a.lwz(3, kCurMesh, 2); a.slwi(3, 3, 4); a.addi(4, 2, kMeshDesc); a.add(4, 4, 3);
+    a.lwz(14, 0, 4); a.add(14, 2, 14); // verts ptr
+    a.lwz(15, 4, 4); a.add(15, 2, 15); // tris ptr
+    a.lwz(16, 8, 4);                   // nVerts
+    a.lwz(17, 12, 4);                  // nTris
+    a.stw(17, kTotTris, 2);
+
+    // Transform & perspective-project all vertices into kXformBase (stride 40: rx,ry,rz,sx,sy)
+    a.lfd(14, kCosY, 2); a.lfd(15, kSinY, 2); a.lfd(16, kCosX, 2); a.lfd(17, kSinX, 2);
+    a.lfd(18, kCamDist, 2); a.lfd(19, kFov, 2); a.lfd(20, kCx, 2); a.lfd(21, kCy, 2);
+    a.addi(18, 2, kXformBase);
+    a.li(19, 0);
+    a.label("xf_loop");
+    a.lfd(1, 0, 14); a.lfd(2, 8, 14); a.lfd(3, 16, 14); // vx, vy, vz
+    a.fmul(4, 1, 14); a.fmadd(4, 3, 15, 4);             // x1 = vx*cy + vz*sy
+    a.fmul(5, 3, 14); a.fnmsub(5, 1, 15, 5);            // z1 = vz*cy - vx*sy
+    a.fmul(6, 2, 16); a.fnmsub(6, 5, 17, 6);            // y2 = vy*cx - z1*sx
+    a.fmul(7, 5, 16); a.fmadd(7, 2, 17, 7);             // z2 = z1*cx + vy*sx
+    a.stfd(4, 0, 18); a.stfd(6, 8, 18); a.stfd(7, 16, 18);
+    a.fadd(8, 7, 18); a.fdiv(8, 19, 8);                 // scale = fov / (z2 + camDist)
+    a.fmadd(9, 4, 8, 20);                               // sx = cx + x1*scale
+    a.fnmsub(10, 6, 8, 21);                             // sy = cy - y2*scale
+    a.stfd(9, 24, 18); a.stfd(10, 32, 18);
+    a.addi(14, 14, 24); a.addi(18, 18, 40);
+    a.addi(19, 19, 1); a.cmpw(19, 16); a.blt("xf_loop");
+
+    // Build visible face list: backface cull + Lambertian diffuse + Fresnel specular rim
+    a.li(20, 0); // visCount
+    a.addi(21, 2, kVisBase);
+    a.addi(22, 2, kXformBase);
+    a.li(23, 0); // ti
+    a.label("fc_loop");
+    a.lhz(3, 0, 15); a.lhz(4, 2, 15); a.lhz(5, 4, 15);
+    a.mulli(3, 3, 40); a.add(3, 22, 3); // ptr A
+    a.mulli(4, 4, 40); a.add(4, 22, 4); // ptr B
+    a.mulli(5, 5, 40); a.add(5, 22, 5); // ptr C
+
+    // View-space edge vectors e1 = B - A, e2 = C - A
+    a.lfd(1, 0, 3); a.lfd(2, 8, 3); a.lfd(3, 16, 3);
+    a.lfd(4, 0, 4); a.lfd(5, 8, 4); a.lfd(6, 16, 4);
+    a.lfd(7, 0, 5); a.lfd(8, 8, 5); a.lfd(9, 16, 5);
+    a.fsub(4, 4, 1); a.fsub(5, 5, 2); a.fsub(6, 6, 3); // e1 = (f4,f5,f6)
+    a.fsub(7, 7, 1); a.fsub(8, 8, 2); a.fsub(9, 9, 3); // e2 = (f7,f8,f9)
+    // Cross product N = e1 x e2 -> (f10, f11, f12)
+    a.fmul(10, 5, 9); a.fnmsub(10, 6, 8, 10);
+    a.fmul(11, 6, 7); a.fnmsub(11, 4, 9, 11);
+    a.fmul(12, 4, 8); a.fnmsub(12, 5, 7, 12);
+
+    // Backface cull in shaded mode (skip if N.z >= 0; keep all edges in wireframe? cull backfaces too for clean CAD look!)
+    a.lfd(0, kZero, 2);
+    a.fcmpu(0, 12, 0);
+    a.bge("fc_next");
+
+    // Normalize N
+    a.fmul(13, 10, 10); a.fmadd(13, 11, 11, 13); a.fmadd(13, 12, 12, 13);
+    a.lfd(0, kEps, 2); a.fcmpu(0, 13, 0); a.ble("fc_next");
+    a.fsqrt(13, 13);
+    a.fdiv(10, 10, 13); a.fdiv(11, 11, 13); a.fdiv(12, 12, 13);
+
+    // Lambertian diffuse = max(0, dot(N, L))
+    a.lfd(0, kLx, 2); a.fmul(13, 10, 0);
+    a.lfd(0, kLy, 2); a.fmadd(13, 11, 0, 13);
+    a.lfd(0, kLz, 2); a.fmadd(13, 12, 0, 13);
+    a.lfd(0, kZero, 2); a.fcmpu(0, 13, 0); a.bge("fc_dok"); a.fmr(13, 0);
+    a.label("fc_dok");
+    // shade = kAmb + kDiffW * diff
+    a.lfd(0, kDiffW, 2); a.lfd(1, kAmb, 2); a.fmadd(13, 13, 0, 1);
+
+    // Fresnel specular rim: t = 1 - fabs(nz); spec = kSpecW * t^4
+    fabs_(12, 12);
+    a.lfd(0, kOne, 2); a.fsub(12, 0, 12);
+    a.fmul(12, 12, 12); a.fmul(12, 12, 12);
+    a.lfd(0, kSpecW, 2); a.fmul(12, 12, 0);
+
+    // Shade RGB channels and pack 0x00RRGGBB into r24
+    auto shadeCh = [&](int16_t chOff, uint32_t shift) {
+        a.lbz(6, chOff, 15);
+        i2dP(1, 6, 7);
+        a.lfd(0, k255, 2);
+        a.fmul(1, 1, 13);   // base * shade
+        a.fmadd(1, 12, 0, 1); // + spec * 255
+        a.lfd(0, kZero, 2); a.fcmpu(0, 1, 0); a.bge("sc0_" + std::to_string(chOff)); a.fmr(1, 0);
+        a.label("sc0_" + std::to_string(chOff));
+        a.lfd(0, k255, 2); a.fcmpu(0, 1, 0); a.ble("sc1_" + std::to_string(chOff)); a.fmr(1, 0);
+        a.label("sc1_" + std::to_string(chOff));
+        d2i(6, 1);
+        if (shift) a.slwi(6, 6, shift);
+        if (shift == 16) a.mr(24, 6);
+        else a.add(24, 24, 6);
+    };
+    shadeCh(8, 16);
+    shadeCh(9, 8);
+    shadeCh(10, 0);
+
+    // avgZ = (za + zb + zc)
+    a.lfd(1, 16, 3); a.lfd(2, 16, 4); a.lfd(3, 16, 5);
+    a.fadd(1, 1, 2); a.fadd(1, 1, 3);
+    a.stfd(1, 0, 21);
+    a.stw(24, 8, 21);
+    a.stw(23, 12, 21);
+    a.addi(21, 21, 16);
+    a.addi(20, 20, 1);
+
+    a.label("fc_next");
+    a.addi(15, 15, 12);
+    a.addi(23, 23, 1);
+    a.cmpw(23, 17); a.blt("fc_loop");
+    a.stw(20, kVisCount, 2);
+
+    // Painter's Algorithm insertion sort: descending avgZ (farthest back first!)
+    a.addi(21, 2, kVisBase);
+    a.li(3, 1);
+    a.label("ps_outer");
+    a.cmpw(3, 20); a.bge("ps_done");
+    a.slwi(4, 3, 4); a.add(4, 21, 4);
+    a.lfd(1, 0, 4); a.lwz(5, 8, 4); a.lwz(6, 12, 4);
+    a.addi(7, 3, -1);
+    a.label("ps_inner");
+    a.cmpwi(7, 0); a.blt("ps_ins");
+    a.slwi(8, 7, 4); a.add(8, 21, 8);
+    a.lfd(2, 0, 8);
+    a.fcmpu(0, 2, 1); a.bge("ps_ins");
+    // shift slot[j] -> slot[j+1]
+    a.stfd(2, 16, 8);
+    a.lwz(9, 8, 8); a.stw(9, 24, 8);
+    a.lwz(9, 12, 8); a.stw(9, 28, 8);
+    a.addi(7, 7, -1);
+    a.b("ps_inner");
+    a.label("ps_ins");
+    a.addi(7, 7, 1); a.slwi(8, 7, 4); a.add(8, 21, 8);
+    a.stfd(1, 0, 8); a.stw(5, 8, 8); a.stw(6, 12, 8);
+    a.addi(3, 3, 1);
+    a.b("ps_outer");
+    a.label("ps_done");
+
+    // Rasterize sorted visible faces
+    a.lwz(3, kCurMesh, 2); a.slwi(3, 3, 4); a.addi(4, 2, kMeshDesc); a.add(4, 4, 3);
+    a.lwz(15, 4, 4); a.add(15, 2, 15); // tris base
+    a.addi(21, 2, kVisBase);
+    a.addi(22, 2, kXformBase);
+    a.li(23, 0);
+    a.label("rs_loop");
+    a.cmpw(23, 20); a.bge("rs_done");
+    a.lwz(24, 8, 21);  // shaded RGB
+    a.lwz(3, 12, 21);  // triIdx
+    a.mulli(3, 3, 12); a.add(3, 15, 3);
+    a.lhz(4, 0, 3); a.lhz(5, 2, 3); a.lhz(6, 4, 3);
+    a.mulli(4, 4, 40); a.add(4, 22, 4);
+    a.mulli(5, 5, 40); a.add(5, 22, 5);
+    a.mulli(6, 6, 40); a.add(6, 22, 6);
+    // Use r25..r30 for (x0,y0,x1,y1,x2,y2)!
+    a.lfd(1, 24, 4); d2i(25, 1); a.lfd(1, 32, 4); d2i(26, 1);
+    a.lfd(1, 24, 5); d2i(27, 1); a.lfd(1, 32, 5); d2i(28, 1);
+    a.lfd(1, 24, 6); d2i(29, 1); a.lfd(1, 32, 6); d2i(30, 1);
+    a.lwz(3, kWireMode, 2);
+    a.cmpwi(3, 0); a.bne("rs_wire");
+    a.bl("fill_tri");
+    a.b("rs_next");
+    a.label("rs_wire");
+    a.lis(24, 0x0038); a.ori(24, 24, 0xF0FF); // electric cyan wireframe
+    a.mr(3, 25); a.mr(4, 26); a.mr(5, 27); a.mr(6, 28); a.bl("draw_line");
+    a.mr(3, 27); a.mr(4, 28); a.mr(5, 29); a.mr(6, 30); a.bl("draw_line");
+    a.mr(3, 29); a.mr(4, 30); a.mr(5, 25); a.mr(6, 26); a.bl("draw_line");
+    a.label("rs_next");
+    a.addi(21, 21, 16);
+    a.addi(23, 23, 1);
+    a.b("rs_loop");
+    a.label("rs_done");
+
+    // Blit 320x216 -> 576x384 at (8, 34)
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(13));
+    setRect(kCanX, kCanY, static_cast<int16_t>(kCanX + kCanW), static_cast<int16_t>(kCanY + kCanH));
+    a.lwz(3, kGwPtr, 2); a.addi(3, 3, 2);
+    a.lwz(4, kWinPtr, 2); a.addi(4, 4, 2);
+    a.addi(5, 2, kSrcRect); a.addi(6, 2, kRect);
+    a.li(7, 0); a.li(8, 0);
+    a.callTVector(impOff(35));
+
+    // Measure MIPS & draw bottom HUD
+    a.addi(3, 2, kUs1); a.callTVector(impOff(36));
+    a.lwz(3, static_cast<int16_t>(kUs0 + 4), 2);
+    a.lwz(4, static_cast<int16_t>(kUs1 + 4), 2);
+    a.subf(3, 3, 4);
+    a.cmpwi(3, 1); a.bge("c3_us_ok"); a.li(3, 1);
+    a.label("c3_us_ok");
+    i2dP(1, 3, 5); a.lfd(0, kInsnPerFrame, 2); a.fdiv(1, 0, 1); a.stfd(1, kLastMips, 2);
+
+    setRGB(0x1600, 0x1B00, 0x2800);
+    paintRect(0, 418, kWinW, kWinH);
+    a.addi(3, 2, kCStr);
+    a.addi(4, 2, kStrHudFmt);
+    a.lwz(5, kCurMesh, 2); a.slwi(5, 5, 4); a.addi(6, 2, kMeshNameC); a.add(5, 6, 5);
+    a.lwz(6, kVisCount, 2);
+    a.lwz(7, kTotTris, 2);
+    a.lwz(8, kWireMode, 2); a.cmpwi(8, 0); a.bne("c3_hw");
+    a.addi(8, 2, kStrShadedC); a.b("c3_hf");
+    a.label("c3_hw"); a.addi(8, 2, kStrWireC);
+    a.label("c3_hf");
+    a.lfd(1, kLastMips, 2);
+    a.callTVector(impOff(37));
+
+    a.addi(3, 2, kCStr); a.callTVector(impOff(38));
+    a.cmpwi(3, 76); a.ble("c3_hl"); a.li(3, 76);
+    a.label("c3_hl"); a.stb(3, kPStr, 2);
+    a.li(4, 0); a.addi(5, 2, kCStr); a.addi(6, 2, static_cast<int16_t>(kPStr + 1));
+    a.label("c3_hc"); a.cmpw(4, 3); a.bge("c3_hd");
+    a.add(7, 5, 4); a.lbz(8, 0, 7); a.stbx(8, 6, 4); a.addi(4, 4, 1); a.b("c3_hc");
+    a.label("c3_hd");
+    a.li(3, 3); a.callTVector(impOff(21));
+    a.li(3, 10); a.callTVector(impOff(22));
+    setRGB(0x8800, 0xE800, 0xFF00);
+    a.li(3, 10); a.li(4, 431); a.callTVector(impOff(18));
+    a.addi(3, 2, kPStr); a.callTVector(impOff(23));
+
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // =========================================================================
+    // fill_tri(): flat-shaded scanline rasterizer (r25..r30 = x0,y0,x1,y1,x2,y2; r24 = rgb)
+    // Preserves r15, r20, r21, r22, r23
+    // =========================================================================
+    a.label("fill_tri");
+    a.stwu(1, -64, 1);
+    a.stw(15, 24, 1); a.stw(20, 28, 1); a.stw(21, 32, 1); a.stw(22, 36, 1); a.stw(23, 40, 1);
+    // Sort by y ascending: (25,26), (27,28), (29,30)
+    a.cmpw(26, 28); a.ble("ft_s1"); a.mr(3, 25); a.mr(25, 27); a.mr(27, 3); a.mr(3, 26); a.mr(26, 28); a.mr(28, 3);
+    a.label("ft_s1");
+    a.cmpw(28, 30); a.ble("ft_s2"); a.mr(3, 27); a.mr(27, 29); a.mr(29, 3); a.mr(3, 28); a.mr(28, 30); a.mr(30, 3);
+    a.label("ft_s2");
+    a.cmpw(26, 28); a.ble("ft_s3"); a.mr(3, 25); a.mr(25, 27); a.mr(27, 3); a.mr(3, 26); a.mr(26, 28); a.mr(28, 3);
+    a.label("ft_s3");
+    a.cmpw(26, 30); a.beq("ft_ret");
+    a.cmpwi(30, 0); a.blt("ft_ret");
+    a.cmpwi(26, kRtH); a.bge("ft_ret");
+
+    a.lwz(15, kGwBase, 2);
+    a.lwz(20, kGwRowBytes, 2);
+    // Precompute long-edge slope dxL = (x2-x0)/(y2-y0) -> f10
+    a.subf(3, 25, 29); i2dS(1, 3, 5);
+    a.subf(3, 26, 30); i2dS(2, 3, 5);
+    a.fdiv(10, 1, 2);
+    i2dS(11, 25, 5); // f11 = x0
+
+    // Scanline y from max(0,y0) to min(kRtH-1,y2)
+    a.mr(21, 26); a.cmpwi(21, 0); a.bge("ft_y0"); a.li(21, 0);
+    a.label("ft_y0");
+    a.mr(22, 30); a.cmpwi(22, static_cast<int16_t>(kRtH - 1)); a.ble("ft_y1"); a.li(22, static_cast<int16_t>(kRtH - 1));
+    a.label("ft_y1");
+    // Short slopes: top f12 = (x1-x0)/(y1-y0), bot f13 = (x2-x1)/(y2-y1)
+    a.lfd(12, kZero, 2); a.lfd(13, kZero, 2);
+    a.cmpw(26, 28); a.beq("ft_no_top");
+    a.subf(3, 25, 27); i2dS(1, 3, 5); a.subf(3, 26, 28); i2dS(2, 3, 5); a.fdiv(12, 1, 2);
+    a.label("ft_no_top");
+    a.cmpw(28, 30); a.beq("ft_no_bot");
+    a.subf(3, 27, 29); i2dS(1, 3, 5); a.subf(3, 28, 30); i2dS(2, 3, 5); a.fdiv(13, 1, 2);
+    a.label("ft_no_bot");
+
+    a.mr(23, 15);
+    a.li(3, 0); a.cmpwi(21, 0); a.beq("ft_rp_ok");
+    a.label("ft_rp_m"); a.add(23, 23, 20); a.addi(3, 3, 1); a.cmpw(3, 21); a.blt("ft_rp_m");
+    a.label("ft_rp_ok");
+
+    a.label("ft_yloop");
+    a.cmpw(21, 22); a.bgt("ft_ret");
+    // xL = x0 + (y - y0) * f10
+    a.subf(3, 26, 21); i2dS(1, 3, 5); a.fmadd(1, 1, 10, 11); d2i(4, 1);
+    a.cmpw(21, 28); a.bge("ft_bot");
+    a.subf(3, 26, 21); i2dS(1, 3, 5); a.fmadd(1, 1, 12, 11); d2i(6, 1); a.b("ft_span");
+    a.label("ft_bot");
+    a.subf(3, 28, 21); i2dS(1, 3, 5); i2dS(2, 27, 5); a.fmadd(1, 1, 13, 2); d2i(6, 1);
+    a.label("ft_span");
+    a.cmpw(4, 6); a.ble("ft_lr_ok"); a.mr(3, 4); a.mr(4, 6); a.mr(6, 3);
+    a.label("ft_lr_ok");
+    a.cmpwi(4, 0); a.bge("ft_cl"); a.li(4, 0);
+    a.label("ft_cl");
+    a.cmpwi(6, static_cast<int16_t>(kRtW - 1)); a.ble("ft_cr"); a.li(6, static_cast<int16_t>(kRtW - 1));
+    a.label("ft_cr");
+    a.label("ft_xloop");
+    a.cmpw(4, 6); a.bgt("ft_xnext");
+    a.slwi(7, 4, 2); stwx(24, 23, 7);
+    a.addi(4, 4, 1); a.b("ft_xloop");
+    a.label("ft_xnext");
+    a.add(23, 23, 20);
+    a.addi(21, 21, 1);
+    a.b("ft_yloop");
+
+    a.label("ft_ret");
+    a.lwz(15, 24, 1); a.lwz(20, 28, 1); a.lwz(21, 32, 1); a.lwz(22, 36, 1); a.lwz(23, 40, 1);
+    a.addi(1, 1, 64); a.blr();
+
+    // =========================================================================
+    // draw_line(r3=x0, r4=y0, r5=x1, r6=y1; r24=rgb)
+    // =========================================================================
+    a.label("draw_line");
+    a.stwu(1, -64, 1);
+    a.stw(15, 24, 1); a.stw(20, 28, 1);
+    a.subf(7, 3, 5); a.cmpwi(7, 0); a.bge("dl_ax"); a.neg(7, 7); a.label("dl_ax");
+    a.subf(8, 4, 6); a.cmpwi(8, 0); a.bge("dl_ay"); a.neg(8, 8); a.label("dl_ay");
+    a.cmpw(7, 8); a.bge("dl_st"); a.mr(7, 8); a.label("dl_st");
+    a.cmpwi(7, 0); a.beq("dl_ret");
+    a.subf(8, 3, 5); i2dS(1, 8, 9); i2dP(2, 7, 9); a.fdiv(10, 1, 2); // dx
+    a.subf(8, 4, 6); i2dS(1, 8, 9); a.fdiv(11, 1, 2);                // dy
+    i2dS(12, 3, 9); i2dS(13, 4, 9);                                  // fx, fy
+    a.lwz(15, kGwBase, 2);
+    a.lwz(20, kGwRowBytes, 2);
+    a.li(8, 0);
+    a.label("dl_loop");
+    a.cmpw(8, 7); a.bgt("dl_ret");
+    d2i(3, 12); d2i(4, 13);
+    a.cmpwi(3, 0); a.blt("dl_sk"); a.cmpwi(3, kRtW); a.bge("dl_sk");
+    a.cmpwi(4, 0); a.blt("dl_sk"); a.cmpwi(4, kRtH); a.bge("dl_sk");
+    a.mulli(4, 4, static_cast<int16_t>(kRtW * 4));
+    // Wait: kRtW * 4 = 1280 fits in int16_t! Use exact gwRowBytes loop? No, 1280 == kGwRowBytes!
+    a.add(4, 15, 4); a.slwi(3, 3, 2); stwx(24, 4, 3);
+    a.label("dl_sk");
+    a.fadd(12, 12, 10); a.fadd(13, 13, 11);
+    a.addi(8, 8, 1); a.b("dl_loop");
+    a.label("dl_ret");
+    a.lwz(15, 24, 1); a.lwz(20, 28, 1);
+    a.addi(1, 1, 64); a.blr();
+
+    // =========================================================================
+    // draw_ui(): Toolbar + frame + 3D render + HUD
+    // =========================================================================
+    a.label("draw_ui");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    setRGB(0x1800, 0x1D00, 0x2A00);
+    paintRect(0, 0, kWinW, kWinH);
+    a.li(3, 3); a.callTVector(impOff(21));
+    a.li(3, 10); a.callTVector(impOff(22));
+
+    a.lwz(18, kCurMesh, 2);
+    for (int i = 0; i < 8; ++i) {
+        if (i < 4) {
+            std::string offLbl = "c3_boff" + std::to_string(i);
+            std::string txtLbl = "c3_btxt" + std::to_string(i);
+            a.cmpwi(18, static_cast<int16_t>(i)); a.bne(offLbl);
+            setRGB(0x1800, 0xA800, 0xFF00);
+            paintRect(kBL[i], 5, kBR[i], 24);
+            setRGB(0x0800, 0x1000, 0x1C00);
+            a.b(txtLbl);
+            a.label(offLbl);
+            setRGB(0x2A00, 0x3200, 0x4600);
+            paintRect(kBL[i], 5, kBR[i], 24);
+            setRGB(0xE800, 0xF000, 0xFF00);
+            a.label(txtLbl);
+            a.li(3, static_cast<int16_t>(kBL[i] + 7)); a.li(4, 18); a.callTVector(impOff(18));
+            a.addi(3, 2, static_cast<int16_t>(kBtnStr + i * 12)); a.callTVector(impOff(23));
+        } else {
+            setRGB(0x3200, 0x2C00, 0x4800);
+            paintRect(kBL[i], 5, kBR[i], 24);
+            setRGB(0xFF00, 0xDC00, 0x7000);
+            a.li(3, static_cast<int16_t>(kBL[i] + 9)); a.li(4, 18); a.callTVector(impOff(18));
+            if (i == 4) {
+                a.lwz(3, kWireMode, 2); a.cmpwi(3, 0); a.bne("c3_bw");
+                a.addi(3, 2, kStrBtnWire); a.b("c3_bd");
+                a.label("c3_bw"); a.addi(3, 2, kStrBtnShade);
+                a.label("c3_bd"); a.callTVector(impOff(23));
+            } else if (i == 5) {
+                a.lwz(3, kAutoSpin, 2); a.cmpwi(3, 0); a.bne("c3_bs");
+                a.addi(3, 2, kStrBtnSpin); a.b("c3_bs2");
+                a.label("c3_bs"); a.addi(3, 2, kStrBtnHold);
+                a.label("c3_bs2"); a.callTVector(impOff(23));
+            } else {
+                a.addi(3, 2, static_cast<int16_t>(kBtnStr + i * 12)); a.callTVector(impOff(23));
+            }
+        }
+        setRGB(0x5200, 0x6200, 0x8000);
+        frameRect(kBL[i], 5, kBR[i], 24);
+    }
+
+    setRGB(0x3800, 0x4800, 0x6800);
+    frameRect(static_cast<int16_t>(kCanX - 1), static_cast<int16_t>(kCanY - 1),
+              static_cast<int16_t>(kCanX + kCanW + 1), static_cast<int16_t>(kCanY + kCanH + 1));
+
+    a.bl("render_3d_and_hud");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    if (!a.resolve()) return false;
+    return packageSimplePPCApp("3D Solid Renderer (PPC)", a.code, data, imps, outDataFork, outRsrc);
 }
 
 } // namespace mac

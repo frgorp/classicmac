@@ -108,6 +108,17 @@ struct EmulatorConfig {
     // [recent] (Recent files / documents, max 8)
     std::vector<std::string> recentFiles;
 
+    // [numbers] (Mac OS 7.5.5 Numbers control panel)
+    std::string numFormatRegion = "U.S."; // "U.S." | "U.K." | "France" | "Germany" | "Japan" | "Custom"
+    char numDecimalSep = '.';
+    char numThousandsSep = ',';
+    std::string numCurrencySym = "$";
+    bool numCurrencyPrefix = true;
+    bool numMetricUnits = false;
+
+    // [startup] (Mac OS 7.5.5 Startup Items auto-launched on normal boot)
+    std::vector<std::string> startupItems;
+
     // [sharing] (Mac OS 7.5.5 Sharing Setup control panel)
     std::string owner_name = "Macintosh User";
     std::string macintosh_name = "Macintosh";

@@ -64,7 +64,9 @@ enum class DeskWinKind {
     SharingSetup,      // Mac OS 7.5.5 Sharing Setup control panel
     EnergySaver,       // Mac OS 7.5.5 Energy Saver control panel
     TcpIp,             // Mac OS 7.5.5 Open Transport TCP/IP control panel
-    LabelsCP           // Mac OS 7.5.5 Labels control panel (7 custom names & colors)
+    LabelsCP,          // Mac OS 7.5.5 Labels control panel (7 custom names & colors)
+    NumbersCP,         // Mac OS 7.5.5 Numbers control panel (region/decimal/currency/units)
+    StartupItems       // Mac OS 7.5.5 Startup Items auto-launch manager
 };
 
 struct PrintJobInfo {
@@ -841,6 +843,36 @@ public:
     void addRecentFile(const std::string& path);
     void setRecentFiles(const std::vector<std::string>& files);
 
+    // Mac OS 7.5.5 Numbers Control Panel (live-synced to Calculator & System Profiler)
+    void openNumbersPanel();
+    const std::string& numFormatRegion() const { return numFormatRegion_; }
+    char numDecimalSep() const { return numDecimalSep_; }
+    char numThousandsSep() const { return numThousandsSep_; }
+    const std::string& numCurrencySym() const { return numCurrencySym_; }
+    bool numCurrencyPrefix() const { return numCurrencyPrefix_; }
+    bool numMetricUnits() const { return numMetricUnits_; }
+    void applyNumberRegionPreset(const std::string& region);
+    void setNumberFormat(const std::string& region, char decSep, char thouSep,
+                         const std::string& currSym, bool prefix, bool metric);
+    std::string formatLocalizedNumber(double value, int decimals = 2) const;
+    std::string formatLocalizedCurrency(double value) const;
+    std::string formatCalcDisplayLocalized() const;
+
+    // Mac OS 7.5.5 Startup Items Manager (auto-launch on boot, skipped with Shift / Extensions Off)
+    void openStartupItems();
+    const std::vector<std::string>& startupItems() const { return startupItems_; }
+    void setStartupItems(const std::vector<std::string>& items);
+    bool isStartupItemEnabled(const std::string& name) const;
+    void setStartupItemEnabled(const std::string& name, bool enabled);
+    int runStartupItemsIfAllowed(); // Returns number of items launched (0 if Extensions Off / Shift)
+
+    // Finder Put Away (Cmd+Y) restoring trashed items to original location
+    bool putAwaySelectedTrash();
+
+    // Embedded MacWeb 7.5 Reopen Closed Tab (Cmd+Shift+T)
+    bool reopenClosedWebTab();
+    size_t closedWebTabCount() const { return webClosedTabs_.size(); }
+
     // Mac OS 7.5.5 SimpleSound App inspection & controls
     const std::vector<AlertSoundEntry>& simpleSounds() const { return simpleSounds_; }
     bool isSoundRecording() const { return soundRecording_; }
@@ -1218,6 +1250,20 @@ private:
 
     // Persistent recent files list (max 8)
     std::vector<std::string> recentFiles_;
+
+    // Numbers control panel state
+    std::string numFormatRegion_ = "U.S.";
+    char numDecimalSep_ = '.';
+    char numThousandsSep_ = ',';
+    std::string numCurrencySym_ = "$";
+    bool numCurrencyPrefix_ = true;
+    bool numMetricUnits_ = false;
+
+    // Startup Items auto-launch list
+    std::vector<std::string> startupItems_;
+
+    // Embedded MacWeb 7.5 closed-tab stack for Cmd+Shift+T
+    std::vector<WebBrowserTab> webClosedTabs_;
     bool webHistoryOpen_ = false;
     int webHistoryHover_ = -1;
     std::string lastPPCRequest_;
@@ -1497,6 +1543,10 @@ private:
     void handleLabelsPanelClick(const DeskWindow& w, int lx, int ly);
     void handleLabelsPanelKey(uint8_t ascii);
     void handleGetInfoKey(uint8_t ascii);
+    void renderNumbersPanel(const DeskWindow& w);
+    void handleNumbersPanelClick(const DeskWindow& w, int lx, int ly);
+    void renderStartupItems(const DeskWindow& w);
+    void handleStartupItemsClick(const DeskWindow& w, int lx, int ly);
     bool printableSourceForTopWindow(std::string& docName, std::string& source, int& pages) const;
     void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);
     void renderScreenSaverCP(const DeskWindow& w);

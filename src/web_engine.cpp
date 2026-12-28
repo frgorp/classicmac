@@ -2872,7 +2872,8 @@ static bool evaluateCssSupportsDeclaration(const std::string& rawProp, const std
         "text-decoration-line", "text-decoration-color", "text-decoration-style",
         "text-transform", "text-indent", "text-overflow", "white-space",
         "word-break", "overflow-wrap", "word-wrap",
-        "list-style", "list-style-type", "list-style-position", "list-style-image"
+        "list-style", "list-style-type", "list-style-position", "list-style-image",
+        "tab-size", "-moz-tab-size", "-o-tab-size", "scroll-margin-top", "scroll-padding-top"
     };
     if (kSupportedProps.find(prop) == kSupportedProps.end()) return false;
 
@@ -3006,7 +3007,38 @@ static bool evaluateCssSupportsCondition(const std::string& rawCond, int depth =
     // Optional selector(...) function query
     if (low.rfind("selector(", 0) == 0 && s.back() == ')') {
         std::string inner = trimASCII(s.substr(9, s.size() - 10));
-        return !inner.empty() && inner.find(":has(") == std::string::npos;
+        if (inner.empty()) return false;
+        int pd = 0;
+        for (char ch : inner) {
+            if (ch == '(') ++pd;
+            else if (ch == ')') { if (--pd < 0) return false; }
+        }
+        if (pd != 0) return false;
+        std::string li = toLowerASCII(inner);
+        static const char* const kKnownPseudos[] = {
+            ":hover", ":active", ":focus", ":focus-visible", ":focus-within", ":visited", ":link",
+            ":checked", ":disabled", ":enabled", ":required", ":optional", ":valid", ":invalid",
+            ":open", ":modal", ":root", ":empty", ":target", ":first-child", ":last-child",
+            ":only-child", ":first-of-type", ":last-of-type", ":nth-child(", ":nth-of-type(",
+            ":not(", ":is(", ":where(", ":has(", "::before", "::after", "::first-letter",
+            "::backdrop", "::selection", "::placeholder", "::marker"
+        };
+        for (size_t pi = 0; pi < li.size(); ++pi) {
+            if (li[pi] != ':') continue;
+            bool isDouble = (pi + 1 < li.size() && li[pi + 1] == ':');
+            size_t st = pi;
+            size_t en = st + (isDouble ? 2 : 1);
+            while (en < li.size() && (std::isalnum(static_cast<unsigned char>(li[en])) || li[en] == '-' || li[en] == '_')) ++en;
+            if (en < li.size() && li[en] == '(') ++en;
+            std::string tok = li.substr(st, en - st);
+            bool ok = false;
+            for (const char* kp : kKnownPseudos) {
+                if (tok == kp) { ok = true; break; }
+            }
+            if (!ok) return false;
+            pi = (en > pi) ? (en - 1) : pi;
+        }
+        return true;
     }
 
     // Leaf `prop: value` declaration
@@ -5888,6 +5920,807 @@ static std::string applyCssCounters(const std::string& html) {
     return out;
 }
 
+static bool rawTagHasBooleanAttr(const std::string& rawInner, const char* attrName) {
+    std::string lraw = toLowerASCII(rawInner);
+    std::string want = toLowerASCII(attrName);
+    size_t i = 0;
+    while (i < lraw.size() && !std::isspace(static_cast<unsigned char>(lraw[i]))) ++i;
+    while (i < lraw.size()) {
+        while (i < lraw.size() && (std::isspace(static_cast<unsigned char>(lraw[i])) || lraw[i] == '/')) ++i;
+        size_t ks = i;
+        while (i < lraw.size() && !std::isspace(static_cast<unsigned char>(lraw[i])) && lraw[i] != '=' && lraw[i] != '/') ++i;
+        std::string key = lraw.substr(ks, i - ks);
+        while (i < lraw.size() && std::isspace(static_cast<unsigned char>(lraw[i]))) ++i;
+        if (i < lraw.size() && lraw[i] == '=') {
+            ++i;
+            while (i < lraw.size() && std::isspace(static_cast<unsigned char>(lraw[i]))) ++i;
+            if (i < lraw.size() && (lraw[i] == '"' || lraw[i] == '\'')) {
+                char q = lraw[i++];
+                while (i < lraw.size() && lraw[i] != q) ++i;
+                if (i < lraw.size()) ++i;
+            } else {
+                while (i < lraw.size() && !std::isspace(static_cast<unsigned char>(lraw[i]))) ++i;
+            }
+        }
+        if (key == want) return true;
+    }
+    return false;
+}
+
+static bool matchAnPlusB(const std::string& exprRaw, int idx1) {
+    std::string s;
+    for (char c : toLowerASCII(exprRaw)) {
+        if (!std::isspace(static_cast<unsigned char>(c))) s.push_back(c);
+    }
+    if (s.empty() || idx1 < 1) return false;
+    if (s == "odd") return (idx1 % 2) == 1;
+    if (s == "even") return (idx1 % 2) == 0;
+    size_t np = s.find('n');
+    if (np == std::string::npos) {
+        char* ep = nullptr;
+        long b = std::strtol(s.c_str(), &ep, 10);
+        return ep && *ep == '\0' && idx1 == b;
+    }
+    std::string aStr = s.substr(0, np);
+    std::string bStr = s.substr(np + 1);
+    long a = 1;
+    if (aStr.empty() || aStr == "+") a = 1;
+    else if (aStr == "-") a = -1;
+    else {
+        char* ep = nullptr;
+        a = std::strtol(aStr.c_str(), &ep, 10);
+        if (!ep || *ep != '\0') return false;
+    }
+    long b = 0;
+    if (!bStr.empty()) {
+        char* ep = nullptr;
+        b = std::strtol(bStr.c_str(), &ep, 10);
+        if (!ep || *ep != '\0') return false;
+    }
+    if (a == 0) return idx1 == b;
+    long diff = static_cast<long>(idx1) - b;
+    if (diff % a != 0) return false;
+    return (diff / a) >= 0;
+}
+
+static size_t findMatchingCssParen(const std::string& s, size_t openPos) {
+    if (openPos >= s.size() || s[openPos] != '(') return std::string::npos;
+    int d = 0;
+    char quote = 0;
+    for (size_t i = openPos; i < s.size(); ++i) {
+        char c = s[i];
+        if (quote) {
+            if (c == '\\' && i + 1 < s.size()) { ++i; continue; }
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') { quote = c; continue; }
+        if (c == '(') ++d;
+        else if (c == ')') { if (--d == 0) return i; }
+    }
+    return std::string::npos;
+}
+
+static std::string applyHasAndNthChildOfSelectors(const std::string& html) {
+    std::string lhtml = toLowerASCII(html);
+    bool hasHas = (lhtml.find(":has(") != std::string::npos);
+    bool hasNthOf = (lhtml.find(":nth-child(") != std::string::npos && lhtml.find(" of ") != std::string::npos);
+    if (!hasHas && !hasNthOf) return html;
+
+    struct MiniNode {
+        std::string tag;
+        std::string id;
+        std::string cls;
+        std::string typeLow;
+        svg::SvgAttrMap attrs;
+        bool hasChecked = false;
+        bool hasDisabled = false;
+        bool hasOpen = false;
+        bool hasRequired = false;
+        bool hasNonWsText = false;
+        int parent = -1;
+        std::vector<int> children;
+        size_t insertPos = 0; // Right before '>' or '/>' of open tag
+    };
+
+    std::vector<MiniNode> nodes;
+    auto parseMiniDom = [&](const std::string& src) {
+        nodes.clear();
+        std::vector<int> stk;
+        bool inRaw = false;
+        std::string rawName;
+        size_t i = 0;
+        while (i < src.size()) {
+            if (src[i] == '<') {
+                if (src.compare(i, 4, "<!--") == 0) {
+                    size_t ce = src.find("-->", i + 4);
+                    if (ce == std::string::npos) break;
+                    i = ce + 3;
+                    continue;
+                }
+                size_t gt = src.find('>', i + 1);
+                if (gt == std::string::npos) break;
+                std::string tagStr = src.substr(i, gt - i + 1);
+                if (tagStr.size() >= 3 && tagStr[1] == '/') {
+                    size_t ns = 2;
+                    while (ns < tagStr.size() && std::isspace(static_cast<unsigned char>(tagStr[ns]))) ++ns;
+                    size_t ne = ns;
+                    while (ne < tagStr.size() && (std::isalnum(static_cast<unsigned char>(tagStr[ne])) || tagStr[ne] == '-' || tagStr[ne] == '_')) ++ne;
+                    std::string ct = toLowerASCII(tagStr.substr(ns, ne - ns));
+                    if (inRaw && ct == rawName) { inRaw = false; rawName.clear(); }
+                    for (int k = static_cast<int>(stk.size()) - 1; k >= 0; --k) {
+                        if (nodes[static_cast<size_t>(stk[static_cast<size_t>(k)])].tag == ct) {
+                            stk.resize(static_cast<size_t>(k));
+                            break;
+                        }
+                    }
+                    i = gt + 1;
+                    continue;
+                }
+                if (inRaw || (tagStr.size() >= 2 && (tagStr[1] == '!' || tagStr[1] == '?'))) {
+                    i = gt + 1;
+                    continue;
+                }
+                size_t ns = 1, ne = 1;
+                while (ne < tagStr.size() && (std::isalnum(static_cast<unsigned char>(tagStr[ne])) || tagStr[ne] == '-' || tagStr[ne] == '_')) ++ne;
+                std::string ot = toLowerASCII(tagStr.substr(ns, ne - ns));
+                if (ot.empty()) { i = gt + 1; continue; }
+                bool selfClose = (tagStr.size() >= 3 && tagStr[tagStr.size() - 2] == '/') || isVoidHtmlTag(ot);
+                std::string inner = tagStr.substr(1, tagStr.size() - 2);
+                MiniNode n;
+                n.tag = ot;
+                n.attrs = svg::parseTagAttrs(inner);
+                n.id = n.attrs.get("id");
+                n.cls = n.attrs.get("class");
+                n.typeLow = toLowerASCII(n.attrs.get("type"));
+                n.hasChecked = rawTagHasBooleanAttr(inner, "checked");
+                n.hasDisabled = rawTagHasBooleanAttr(inner, "disabled");
+                n.hasOpen = rawTagHasBooleanAttr(inner, "open");
+                n.hasRequired = rawTagHasBooleanAttr(inner, "required");
+                n.insertPos = (gt > i && src[gt - 1] == '/') ? (gt - 1) : gt;
+                n.parent = stk.empty() ? -1 : stk.back();
+                int idx = static_cast<int>(nodes.size());
+                nodes.push_back(std::move(n));
+                if (!stk.empty()) nodes[static_cast<size_t>(stk.back())].children.push_back(idx);
+                if (ot == "script" || ot == "style" || ot == "textarea" || ot == "title") {
+                    if (!selfClose) { inRaw = true; rawName = ot; }
+                    i = gt + 1;
+                    continue;
+                }
+                if (!selfClose) stk.push_back(idx);
+                i = gt + 1;
+            } else {
+                if (!inRaw && !stk.empty() && !std::isspace(static_cast<unsigned char>(src[i]))) {
+                    nodes[static_cast<size_t>(stk.back())].hasNonWsText = true;
+                }
+                ++i;
+            }
+        }
+    };
+
+    auto matchAttrSel = [](const MiniNode& n, const std::string& exprRaw) -> bool {
+        std::string e = trimASCII(exprRaw);
+        if (e.empty()) return false;
+        size_t eq = e.find('=');
+        if (eq == std::string::npos) {
+            std::string k = toLowerASCII(e);
+            if (k == "checked") return n.hasChecked;
+            if (k == "disabled") return n.hasDisabled;
+            if (k == "open") return n.hasOpen;
+            if (k == "required") return n.hasRequired;
+            return n.attrs.has(k.c_str());
+        }
+        char op = 0;
+        size_t kEnd = eq;
+        if (eq > 0 && (e[eq - 1] == '^' || e[eq - 1] == '$' || e[eq - 1] == '*' || e[eq - 1] == '~')) {
+            op = e[eq - 1];
+            kEnd = eq - 1;
+        }
+        std::string k = toLowerASCII(trimASCII(e.substr(0, kEnd)));
+        std::string v = trimASCII(e.substr(eq + 1));
+        if (v.size() >= 2 && ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\''))) {
+            v = v.substr(1, v.size() - 2);
+        }
+        if (!n.attrs.has(k.c_str())) return false;
+        std::string av = n.attrs.get(k.c_str());
+        if (op == 0) return av == v;
+        if (op == '^') return av.rfind(v, 0) == 0;
+        if (op == '$') return av.size() >= v.size() && av.compare(av.size() - v.size(), v.size(), v) == 0;
+        if (op == '*') return av.find(v) != std::string::npos;
+        if (op == '~') return hasClassInAttr(av, v);
+        return false;
+    };
+
+    std::function<bool(int, const std::string&, int)> matchSelectorList;
+    std::function<bool(int, const std::string&, int)> matchComplex;
+    std::function<bool(int, const std::string&, int)> matchCompound;
+    std::function<bool(int, const std::string&, int)> matchRelativeHas;
+
+    matchCompound = [&](int ni, const std::string& compRaw, int depth) -> bool {
+        if (depth > 10 || ni < 0 || ni >= static_cast<int>(nodes.size())) return false;
+        const MiniNode& n = nodes[static_cast<size_t>(ni)];
+        std::string s = trimASCII(compRaw);
+        if (s.empty()) return false;
+        size_t p = 0;
+        while (p < s.size()) {
+            char c = s[p];
+            if (c == '*') { ++p; continue; }
+            if (c == '#') {
+                size_t st = ++p;
+                while (p < s.size() && s[p] != '.' && s[p] != '#' && s[p] != '[' && s[p] != ':') ++p;
+                if (n.id != s.substr(st, p - st)) return false;
+            } else if (c == '.') {
+                size_t st = ++p;
+                while (p < s.size() && s[p] != '.' && s[p] != '#' && s[p] != '[' && s[p] != ':') ++p;
+                if (!hasClassInAttr(n.cls, s.substr(st, p - st))) return false;
+            } else if (c == '[') {
+                size_t br = s.find(']', p + 1);
+                if (br == std::string::npos) return false;
+                if (!matchAttrSel(n, s.substr(p + 1, br - p - 1))) return false;
+                p = br + 1;
+            } else if (c == ':') {
+                if (p + 1 < s.size() && s[p + 1] == ':') {
+                    p += 2;
+                    while (p < s.size() && (std::isalnum(static_cast<unsigned char>(s[p])) || s[p] == '-')) ++p;
+                    continue;
+                }
+                size_t st = ++p;
+                while (p < s.size() && (std::isalnum(static_cast<unsigned char>(s[p])) || s[p] == '-')) ++p;
+                std::string pname = toLowerASCII(s.substr(st, p - st));
+                std::string parg;
+                if (p < s.size() && s[p] == '(') {
+                    size_t cp = findMatchingCssParen(s, p);
+                    if (cp == std::string::npos) return false;
+                    parg = s.substr(p + 1, cp - p - 1);
+                    p = cp + 1;
+                }
+                if (pname == "checked") {
+                    if (!n.hasChecked) return false;
+                } else if (pname == "disabled") {
+                    if (!n.hasDisabled) return false;
+                } else if (pname == "enabled") {
+                    if (n.hasDisabled) return false;
+                } else if (pname == "open") {
+                    if (!n.hasOpen) return false;
+                } else if (pname == "required") {
+                    if (!n.hasRequired) return false;
+                } else if (pname == "empty") {
+                    if (!n.children.empty() || n.hasNonWsText) return false;
+                } else if (pname == "first-child") {
+                    if (n.parent < 0 || nodes[static_cast<size_t>(n.parent)].children.empty() ||
+                        nodes[static_cast<size_t>(n.parent)].children.front() != ni) return false;
+                } else if (pname == "last-child") {
+                    if (n.parent < 0 || nodes[static_cast<size_t>(n.parent)].children.empty() ||
+                        nodes[static_cast<size_t>(n.parent)].children.back() != ni) return false;
+                } else if (pname == "only-child") {
+                    if (n.parent < 0 || nodes[static_cast<size_t>(n.parent)].children.size() != 1) return false;
+                } else if (pname == "not") {
+                    if (matchSelectorList(ni, parg, depth + 1)) return false;
+                } else if (pname == "is" || pname == "where") {
+                    if (!matchSelectorList(ni, parg, depth + 1)) return false;
+                } else if (pname == "has") {
+                    if (!matchRelativeHas(ni, parg, depth + 1)) return false;
+                } else if (pname == "nth-child") {
+                    std::string lp = toLowerASCII(parg);
+                    size_t ofPos = lp.find(" of ");
+                    if (ofPos != std::string::npos) {
+                        std::string anb = trimASCII(parg.substr(0, ofPos));
+                        std::string filt = trimASCII(parg.substr(ofPos + 4));
+                        if (n.parent < 0 || !matchSelectorList(ni, filt, depth + 1)) return false;
+                        int pos1 = 0;
+                        for (int sib : nodes[static_cast<size_t>(n.parent)].children) {
+                            if (matchSelectorList(sib, filt, depth + 1)) {
+                                ++pos1;
+                                if (sib == ni) break;
+                            }
+                        }
+                        if (!matchAnPlusB(anb, pos1)) return false;
+                    } else if (n.parent >= 0) {
+                        int pos1 = 0;
+                        const auto& sibs = nodes[static_cast<size_t>(n.parent)].children;
+                        for (size_t si = 0; si < sibs.size(); ++si) {
+                            if (sibs[si] == ni) { pos1 = static_cast<int>(si) + 1; break; }
+                        }
+                        if (!matchAnPlusB(parg, pos1)) return false;
+                    } else {
+                        return false;
+                    }
+                } else {
+                    // Non-static dynamic pseudo-classes (e.g. :hover) are ignored for static pre-pass
+                }
+            } else {
+                size_t st = p;
+                while (p < s.size() && s[p] != '.' && s[p] != '#' && s[p] != '[' && s[p] != ':') ++p;
+                if (n.tag != toLowerASCII(s.substr(st, p - st))) return false;
+            }
+        }
+        return true;
+    };
+
+    auto tokenizeComplex = [](const std::string& selRaw) -> std::vector<std::pair<std::string, char>> {
+        std::vector<std::pair<std::string, char>> parts; // (compound, combinator from previous: ' ', '>', '+', '~')
+        char pendingComb = ' ';
+        size_t i = 0;
+        while (i < selRaw.size()) {
+            while (i < selRaw.size() && std::isspace(static_cast<unsigned char>(selRaw[i]))) ++i;
+            if (i >= selRaw.size()) break;
+            if (selRaw[i] == '>' || selRaw[i] == '+' || selRaw[i] == '~') {
+                pendingComb = selRaw[i++];
+                continue;
+            }
+            size_t st = i;
+            int pd = 0, bd = 0;
+            char q = 0;
+            while (i < selRaw.size()) {
+                char ch = selRaw[i];
+                if (q) { if (ch == '\\' && i + 1 < selRaw.size()) { ++i; } else if (ch == q) q = 0; ++i; continue; }
+                if (ch == '"' || ch == '\'') { q = ch; ++i; continue; }
+                if (ch == '(') ++pd;
+                else if (ch == ')' && pd > 0) --pd;
+                else if (ch == '[') ++bd;
+                else if (ch == ']' && bd > 0) --bd;
+                else if (pd == 0 && bd == 0 && (std::isspace(static_cast<unsigned char>(ch)) || ch == '>' || ch == '+' || ch == '~')) break;
+                ++i;
+            }
+            if (i > st) {
+                parts.push_back({selRaw.substr(st, i - st), pendingComb});
+                pendingComb = ' ';
+            }
+        }
+        return parts;
+    };
+
+    matchComplex = [&](int ni, const std::string& selRaw, int depth) -> bool {
+        if (depth > 10 || ni < 0 || ni >= static_cast<int>(nodes.size())) return false;
+        auto parts = tokenizeComplex(selRaw);
+        if (parts.empty()) return false;
+        std::function<bool(int, int)> rec = [&](int cur, int pi) -> bool {
+            if (!matchCompound(cur, parts[static_cast<size_t>(pi)].first, depth + 1)) return false;
+            if (pi == 0) return true;
+            char comb = parts[static_cast<size_t>(pi)].second;
+            int par = nodes[static_cast<size_t>(cur)].parent;
+            if (comb == '>') {
+                return par >= 0 && rec(par, pi - 1);
+            }
+            if (comb == ' ') {
+                for (int anc = par; anc >= 0; anc = nodes[static_cast<size_t>(anc)].parent) {
+                    if (rec(anc, pi - 1)) return true;
+                }
+                return false;
+            }
+            if (par < 0) return false;
+            const auto& sibs = nodes[static_cast<size_t>(par)].children;
+            int pos = -1;
+            for (size_t k = 0; k < sibs.size(); ++k) {
+                if (sibs[k] == cur) { pos = static_cast<int>(k); break; }
+            }
+            if (pos <= 0) return false;
+            if (comb == '+') return rec(sibs[static_cast<size_t>(pos - 1)], pi - 1);
+            if (comb == '~') {
+                for (int k = pos - 1; k >= 0; --k) {
+                    if (rec(sibs[static_cast<size_t>(k)], pi - 1)) return true;
+                }
+            }
+            return false;
+        };
+        return rec(ni, static_cast<int>(parts.size()) - 1);
+    };
+
+    matchSelectorList = [&](int ni, const std::string& listRaw, int depth) -> bool {
+        if (depth > 10) return false;
+        for (const auto& branch : splitCssTopLevelList(listRaw)) {
+            if (matchComplex(ni, branch, depth + 1)) return true;
+        }
+        return false;
+    };
+
+    matchRelativeHas = [&](int anchor, const std::string& relListRaw, int depth) -> bool {
+        if (depth > 10 || anchor < 0 || anchor >= static_cast<int>(nodes.size())) return false;
+        auto matchBranchFrom = [&](int anc, const std::string& branchRaw) -> bool {
+            std::string b = trimASCII(branchRaw);
+            if (b.empty()) return false;
+            char lead = ' ';
+            if (b[0] == '>' || b[0] == '+' || b[0] == '~') {
+                lead = b[0];
+                b = trimASCII(b.substr(1));
+            }
+            auto parts = tokenizeComplex(b);
+            if (parts.empty()) return false;
+            // Match parts forward starting from anchor with leading combinator
+            std::function<bool(int, size_t, char)> step = [&](int cur, size_t pi, char comb) -> bool {
+                auto testCand = [&](int cand) -> bool {
+                    if (!matchCompound(cand, parts[pi].first, depth + 1)) return false;
+                    if (pi + 1 >= parts.size()) return true;
+                    return step(cand, pi + 1, parts[pi + 1].second);
+                };
+                if (comb == '>') {
+                    for (int ch : nodes[static_cast<size_t>(cur)].children) {
+                        if (testCand(ch)) return true;
+                    }
+                    return false;
+                }
+                if (comb == ' ') {
+                    std::vector<int> q = nodes[static_cast<size_t>(cur)].children;
+                    for (size_t qi = 0; qi < q.size() && qi < 2048; ++qi) {
+                        int ch = q[qi];
+                        if (testCand(ch)) return true;
+                        for (int gc : nodes[static_cast<size_t>(ch)].children) q.push_back(gc);
+                    }
+                    return false;
+                }
+                int par = nodes[static_cast<size_t>(cur)].parent;
+                if (par < 0) return false;
+                const auto& sibs = nodes[static_cast<size_t>(par)].children;
+                int pos = -1;
+                for (size_t k = 0; k < sibs.size(); ++k) {
+                    if (sibs[k] == cur) { pos = static_cast<int>(k); break; }
+                }
+                if (pos < 0 || pos + 1 >= static_cast<int>(sibs.size())) return false;
+                if (comb == '+') return testCand(sibs[static_cast<size_t>(pos + 1)]);
+                for (size_t k = static_cast<size_t>(pos + 1); k < sibs.size(); ++k) {
+                    if (testCand(sibs[k])) return true;
+                }
+                return false;
+            };
+            return step(anc, 0, lead);
+        };
+        for (const auto& br : splitCssTopLevelList(relListRaw)) {
+            if (matchBranchFrom(anchor, br)) return true;
+        }
+        return false;
+    };
+
+    struct MarkerRule {
+        std::string attrName;
+        std::string arg;
+        bool isNthOf = false;
+        bool negateHas = false;
+    };
+    std::vector<MarkerRule> markerRules;
+    int nextMarkerId = 0;
+
+    auto rewriteOneSelector = [&](const std::string& selRaw) -> std::string {
+        std::string outSel;
+        outSel.reserve(selRaw.size() + 16);
+        size_t p = 0;
+        while (p < selRaw.size()) {
+            std::string remLow = toLowerASCII(selRaw.substr(p));
+            if (remLow.rfind(":not(", 0) == 0) {
+                size_t cp = findMatchingCssParen(selRaw, p + 4);
+                if (cp != std::string::npos) {
+                    std::string inner = trimASCII(selRaw.substr(p + 5, cp - (p + 5)));
+                    std::string innerLow = toLowerASCII(inner);
+                    if (innerLow.rfind(":has(", 0) == 0 && findMatchingCssParen(inner, 4) == inner.size() - 1) {
+                        std::string attr = "data-mw-has-" + std::to_string(nextMarkerId++);
+                        markerRules.push_back({attr, inner.substr(5, inner.size() - 6), false, true});
+                        outSel += "[" + attr + "=\"1\"]";
+                        p = cp + 1;
+                        continue;
+                    }
+                }
+            }
+            if (remLow.rfind(":has(", 0) == 0) {
+                size_t cp = findMatchingCssParen(selRaw, p + 4);
+                if (cp != std::string::npos) {
+                    std::string attr = "data-mw-has-" + std::to_string(nextMarkerId++);
+                    markerRules.push_back({attr, selRaw.substr(p + 5, cp - (p + 5)), false, false});
+                    outSel += "[" + attr + "=\"1\"]";
+                    p = cp + 1;
+                    continue;
+                }
+            }
+            if (remLow.rfind(":nth-child(", 0) == 0) {
+                size_t cp = findMatchingCssParen(selRaw, p + 10);
+                if (cp != std::string::npos) {
+                    std::string arg = selRaw.substr(p + 11, cp - (p + 11));
+                    if (toLowerASCII(arg).find(" of ") != std::string::npos) {
+                        std::string attr = "data-mw-nth-" + std::to_string(nextMarkerId++);
+                        markerRules.push_back({attr, arg, true, false});
+                        outSel += "[" + attr + "=\"1\"]";
+                        p = cp + 1;
+                        continue;
+                    }
+                }
+            }
+            outSel.push_back(selRaw[p++]);
+        }
+        return outSel;
+    };
+
+    std::function<std::string(const std::string&)> rewriteStyleBlock;
+    rewriteStyleBlock = [&](const std::string& css) -> std::string {
+        std::string outCss;
+        outCss.reserve(css.size() + 32);
+        size_t i = 0;
+        while (i < css.size()) {
+            size_t ps = skipCssWsAndComments(css, i);
+            outCss.append(css, i, ps - i);
+            if (ps >= css.size()) break;
+            size_t pe = findCssPreludeEnd(css, ps);
+            if (pe == std::string::npos) { outCss.append(css, ps, std::string::npos); break; }
+            std::string prelude = trimASCII(css.substr(ps, pe - ps));
+            if (css[pe] == ';') {
+                outCss.append(css, ps, pe - ps + 1);
+                i = pe + 1;
+                continue;
+            }
+            size_t closeB = findMatchingCssBrace(css, pe);
+            if (closeB == std::string::npos) { outCss.append(css, ps, std::string::npos); break; }
+            std::string body = css.substr(pe + 1, closeB - pe - 1);
+            if (!prelude.empty() && prelude[0] == '@') {
+                outCss += prelude + " {" + rewriteStyleBlock(body) + "}";
+            } else {
+                std::string pLow = toLowerASCII(prelude);
+                if (pLow.find(":has(") != std::string::npos ||
+                    (pLow.find(":nth-child(") != std::string::npos && pLow.find(" of ") != std::string::npos)) {
+                    auto sels = splitCssTopLevelList(prelude);
+                    std::string newPrelude;
+                    for (size_t si = 0; si < sels.size(); ++si) {
+                        if (si > 0) newPrelude += ", ";
+                        newPrelude += rewriteOneSelector(sels[si]);
+                    }
+                    outCss += newPrelude + " {" + body + "}";
+                } else {
+                    outCss.append(css, ps, closeB - ps + 1);
+                }
+            }
+            i = closeB + 1;
+        }
+        return outCss;
+    };
+
+    std::string work;
+    work.reserve(html.size() + 64);
+    size_t sp = 0;
+    while (sp < html.size()) {
+        size_t st = lhtml.find("<style", sp);
+        if (st == std::string::npos) { work.append(html, sp, html.size() - sp); break; }
+        size_t gt = html.find('>', st);
+        size_t en = (gt != std::string::npos) ? lhtml.find("</style>", gt + 1) : std::string::npos;
+        if (gt == std::string::npos || en == std::string::npos) { work.append(html, sp, html.size() - sp); break; }
+        work.append(html, sp, gt + 1 - sp);
+        work += rewriteStyleBlock(html.substr(gt + 1, en - (gt + 1)));
+        work.append(html, en, 8);
+        sp = en + 8;
+    }
+
+    if (markerRules.empty()) return work;
+
+    parseMiniDom(work);
+    std::vector<std::pair<size_t, std::string>> injections;
+    for (int ni = 0; ni < static_cast<int>(nodes.size()); ++ni) {
+        std::string attrsToAdd;
+        for (const auto& mr : markerRules) {
+            bool matched = false;
+            if (mr.isNthOf) {
+                std::string lp = toLowerASCII(mr.arg);
+                size_t ofPos = lp.find(" of ");
+                if (ofPos != std::string::npos && nodes[static_cast<size_t>(ni)].parent >= 0) {
+                    std::string anb = trimASCII(mr.arg.substr(0, ofPos));
+                    std::string filt = trimASCII(mr.arg.substr(ofPos + 4));
+                    if (matchSelectorList(ni, filt, 0)) {
+                        int pos1 = 0;
+                        const auto& sibs = nodes[static_cast<size_t>(nodes[static_cast<size_t>(ni)].parent)].children;
+                        for (int sib : sibs) {
+                            if (matchSelectorList(sib, filt, 0)) {
+                                ++pos1;
+                                if (sib == ni) break;
+                            }
+                        }
+                        matched = matchAnPlusB(anb, pos1);
+                    }
+                }
+            } else {
+                bool rawMatch = matchRelativeHas(ni, mr.arg, 0);
+                matched = mr.negateHas ? !rawMatch : rawMatch;
+            }
+            if (matched) attrsToAdd += " " + mr.attrName + "=\"1\"";
+        }
+        if (!attrsToAdd.empty()) {
+            injections.push_back({nodes[static_cast<size_t>(ni)].insertPos, std::move(attrsToAdd)});
+        }
+    }
+    std::sort(injections.begin(), injections.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& inj : injections) {
+        if (inj.first <= work.size()) work.insert(inj.first, inj.second);
+    }
+    return work;
+}
+
+static std::string applyCssTabSize(const std::string& html) {
+    std::string lhtml = toLowerASCII(html);
+    if (lhtml.find("tab-size") == std::string::npos) return html;
+
+    auto parseTabSizeValue = [](const std::string& valRaw, int& outSz) -> bool {
+        std::string v = trimASCII(toLowerASCII(valRaw));
+        if (v.empty()) return false;
+        size_t imp = v.rfind("!important");
+        if (imp != std::string::npos && imp + 10 == v.size()) v = trimASCII(v.substr(0, imp));
+        char* ep = nullptr;
+        double d = std::strtod(v.c_str(), &ep);
+        if (!ep || ep == v.c_str() || !std::isfinite(d)) return false;
+        outSz = std::clamp(static_cast<int>(std::lround(d)), 0, 32);
+        return true;
+    };
+
+    std::vector<std::pair<std::string, int>> tabRules;
+    std::function<void(const std::string&)> scanCss = [&](const std::string& css) {
+        size_t i = 0;
+        while (i < css.size()) {
+            size_t ps = skipCssWsAndComments(css, i);
+            if (ps >= css.size()) break;
+            size_t pe = findCssPreludeEnd(css, ps);
+            if (pe == std::string::npos) break;
+            std::string prelude = trimASCII(css.substr(ps, pe - ps));
+            if (css[pe] == ';') { i = pe + 1; continue; }
+            size_t closeB = findMatchingCssBrace(css, pe);
+            if (closeB == std::string::npos) break;
+            std::string body = css.substr(pe + 1, closeB - pe - 1);
+            if (!prelude.empty() && prelude[0] == '@') {
+                scanCss(body);
+            } else {
+                for (const auto& d : splitCssDeclarations(body)) {
+                    size_t colPos = d.find(':');
+                    if (colPos == std::string::npos) continue;
+                    std::string p = toLowerASCII(trimASCII(d.substr(0, colPos)));
+                    if (p == "tab-size" || p == "-moz-tab-size" || p == "-o-tab-size") {
+                        int sz = 8;
+                        if (parseTabSizeValue(d.substr(colPos + 1), sz)) {
+                            for (const auto& sel : splitCssTopLevelList(prelude)) {
+                                tabRules.push_back({trimASCII(sel), sz});
+                            }
+                        }
+                    }
+                }
+            }
+            i = closeB + 1;
+        }
+    };
+
+    size_t sp = 0;
+    while (sp < html.size()) {
+        size_t st = lhtml.find("<style", sp);
+        if (st == std::string::npos) break;
+        size_t gt = html.find('>', st);
+        size_t en = (gt != std::string::npos) ? lhtml.find("</style>", gt + 1) : std::string::npos;
+        if (gt == std::string::npos || en == std::string::npos) break;
+        scanCss(html.substr(gt + 1, en - (gt + 1)));
+        sp = en + 8;
+    }
+
+    std::string out;
+    out.reserve(html.size() + 64);
+    std::vector<HtmlTagFrame> stack;
+    std::vector<int> tabStack;
+    std::vector<bool> expandStack;
+    int col = 0;
+    bool inRawTag = false;
+    std::string rawTagName;
+    size_t i = 0;
+    while (i < html.size()) {
+        if (html[i] == '<') {
+            if (html.compare(i, 4, "<!--") == 0) {
+                size_t ce = html.find("-->", i + 4);
+                if (ce == std::string::npos) { out.append(html, i, std::string::npos); break; }
+                out.append(html, i, ce + 3 - i);
+                i = ce + 3;
+                continue;
+            }
+            size_t gt = html.find('>', i + 1);
+            if (gt == std::string::npos) { out.append(html, i, std::string::npos); break; }
+            std::string tagStr = html.substr(i, gt - i + 1);
+            if (tagStr.size() >= 3 && tagStr[1] == '/') {
+                size_t ns = 2;
+                while (ns < tagStr.size() && std::isspace(static_cast<unsigned char>(tagStr[ns]))) ++ns;
+                size_t ne = ns;
+                while (ne < tagStr.size() && (std::isalnum(static_cast<unsigned char>(tagStr[ne])) || tagStr[ne] == '-' || tagStr[ne] == '_')) ++ne;
+                std::string ct = toLowerASCII(tagStr.substr(ns, ne - ns));
+                if (inRawTag && ct == rawTagName) { inRawTag = false; rawTagName.clear(); }
+                for (int k = static_cast<int>(stack.size()) - 1; k >= 0; --k) {
+                    if (stack[static_cast<size_t>(k)].tag == ct) {
+                        stack.resize(static_cast<size_t>(k));
+                        tabStack.resize(static_cast<size_t>(k));
+                        expandStack.resize(static_cast<size_t>(k));
+                        break;
+                    }
+                }
+                if (ct == "pre") col = 0;
+                out += tagStr;
+                i = gt + 1;
+                continue;
+            }
+            if (inRawTag || (tagStr.size() >= 2 && (tagStr[1] == '!' || tagStr[1] == '?'))) {
+                out += tagStr;
+                i = gt + 1;
+                continue;
+            }
+            size_t ns = 1, ne = 1;
+            while (ne < tagStr.size() && (std::isalnum(static_cast<unsigned char>(tagStr[ne])) || tagStr[ne] == '-' || tagStr[ne] == '_')) ++ne;
+            std::string ot = toLowerASCII(tagStr.substr(ns, ne - ns));
+            bool selfClose = (tagStr.size() >= 3 && tagStr[tagStr.size() - 2] == '/') || isVoidHtmlTag(ot);
+            if (ot == "script" || ot == "style" || ot == "textarea" || ot == "title") {
+                if (!selfClose) { inRawTag = true; rawTagName = ot; }
+                out += tagStr;
+                i = gt + 1;
+                continue;
+            }
+            svg::SvgAttrMap am = svg::parseTagAttrs(tagStr.substr(1, tagStr.size() - 2));
+            HtmlTagFrame f;
+            f.tag = ot;
+            f.id = am.get("id");
+            f.cls = am.get("class");
+            int curTab = tabStack.empty() ? 8 : tabStack.back();
+            bool curExpand = expandStack.empty() ? false : expandStack.back();
+            if (ot == "pre") { curExpand = true; col = 0; }
+            stack.push_back(f);
+            bool explicitTab = false;
+            for (const auto& tr : tabRules) {
+                if (matchSimpleSelectorOnStack(tr.first, stack)) { curTab = tr.second; explicitTab = true; }
+            }
+            if (am.has("style")) {
+                std::string stVal = am.get("style");
+                for (const auto& d : splitCssDeclarations(stVal)) {
+                    size_t colPos = d.find(':');
+                    if (colPos == std::string::npos) continue;
+                    std::string p = toLowerASCII(trimASCII(d.substr(0, colPos)));
+                    std::string dv = d.substr(colPos + 1);
+                    if (p == "tab-size" || p == "-moz-tab-size" || p == "-o-tab-size") {
+                        int sz = 8;
+                        if (parseTabSizeValue(dv, sz)) { curTab = sz; explicitTab = true; }
+                    } else if (p == "white-space") {
+                        std::string wv = toLowerASCII(trimASCII(dv));
+                        if (wv == "pre" || wv == "pre-wrap" || wv == "break-spaces") curExpand = true;
+                    }
+                }
+            }
+            if (ot == "code" && explicitTab) curExpand = true;
+            if (selfClose) {
+                stack.pop_back();
+            } else {
+                tabStack.push_back(curTab);
+                expandStack.push_back(curExpand);
+            }
+            out += tagStr;
+            i = gt + 1;
+        } else {
+            size_t nextLt = html.find('<', i);
+            if (nextLt == std::string::npos) nextLt = html.size();
+            bool doExp = !inRawTag && !expandStack.empty() && expandStack.back();
+            int tabSz = tabStack.empty() ? 8 : tabStack.back();
+            if (!doExp) {
+                out.append(html, i, nextLt - i);
+            } else {
+                for (size_t k = i; k < nextLt; ++k) {
+                    char ch = html[k];
+                    if (ch == '\t') {
+                        int spaces = (tabSz <= 0) ? 0 : (tabSz - (col % tabSz));
+                        out.append(static_cast<size_t>(spaces), ' ');
+                        col += spaces;
+                    } else if (ch == '\n' || ch == '\r') {
+                        out.push_back(ch);
+                        col = 0;
+                    } else if (ch == '&') {
+                        size_t semi = html.find(';', k + 1);
+                        if (semi != std::string::npos && semi < nextLt && semi - k <= 10) {
+                            out.append(html, k, semi - k + 1);
+                            k = semi;
+                            ++col;
+                        } else {
+                            out.push_back(ch);
+                            ++col;
+                        }
+                    } else {
+                        out.push_back(ch);
+                        if ((static_cast<unsigned char>(ch) & 0xC0) != 0x80) ++col;
+                    }
+                }
+            }
+            i = nextLt;
+        }
+    }
+    return out;
+}
+
 static std::string preprocessHtmlCssForLitehtml(const std::string& html, int viewportW, int viewportH) {
     std::string lhtml = toLowerASCII(html);
     bool hasStyleTag = (lhtml.find("<style") != std::string::npos);
@@ -5913,6 +6746,7 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         lhtml.find("underline-offset") != std::string::npos ||
                         lhtml.find("list-style") != std::string::npos ||
                         lhtml.find("border-image") != std::string::npos ||
+                        lhtml.find("tab-size") != std::string::npos ||
                         hasCssColor4Syntax(lhtml));
     bool hasPrefMedia = (lhtml.find("prefers-") != std::string::npos ||
                          lhtml.find("forced-colors") != std::string::npos);
@@ -5923,6 +6757,8 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         lhtml.find("&") != std::string::npos ||
                         lhtml.find(":is(") != std::string::npos ||
                         lhtml.find(":where(") != std::string::npos ||
+                        lhtml.find(":has(") != std::string::npos ||
+                        lhtml.find(":nth-child(") != std::string::npos ||
                         (lhtml.find("@media") != std::string::npos && lhtml.find("calc(") != std::string::npos) ||
                         lhtml.find("content:") != std::string::npos ||
                         lhtml.find("first-letter") != std::string::npos ||
@@ -6070,6 +6906,10 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
         }
         work = std::move(out);
     }
+    if (lhtml.find(":has(") != std::string::npos ||
+        (lhtml.find(":nth-child(") != std::string::npos && lhtml.find(" of ") != std::string::npos)) {
+        work = applyHasAndNthChildOfSelectors(work);
+    }
     if (lhtml.find("first-letter") != std::string::npos || lhtml.find("::backdrop") != std::string::npos ||
         lhtml.find("::selection") != std::string::npos || lhtml.find("scroll-margin-top") != std::string::npos ||
         lhtml.find("scroll-padding-top") != std::string::npos) {
@@ -6078,6 +6918,9 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
     if (lhtml.find("counter-reset") != std::string::npos || lhtml.find("counter-increment") != std::string::npos ||
         lhtml.find("counter(") != std::string::npos || lhtml.find("counters(") != std::string::npos) {
         work = applyCssCounters(work);
+    }
+    if (lhtml.find("tab-size") != std::string::npos) {
+        work = applyCssTabSize(work);
     }
     return work;
 }
@@ -20457,27 +21300,140 @@ static const char* kWebApiPolyfillJS = R"JS(
         get: function() { return _outVal || _textContent; },
         set: function(v) { _outVal = String(v === undefined || v === null ? '' : v); el.textContent = _outVal; }
       });
-    } else if (upper === 'PROGRESS' || upper === 'METER') {
+    } else if (upper === 'PROGRESS') {
+      var _pmHasVal = false;
       var _pmVal = 0;
       var _pmMax = 1;
       Object.defineProperty(el, 'value', {
         enumerable: true,
-        get: function() { return _pmVal; },
+        get: function() {
+          if (_pmHasVal) return _pmVal;
+          var av = this.attributes && this.attributes['value'];
+          if (av !== undefined && av !== '') {
+            var n = Number(av);
+            return isNaN(n) ? 0 : Math.max(0, n);
+          }
+          return 0;
+        },
         set: function(v) {
           var n = Number(v);
-          _pmVal = isNaN(n) ? 0 : n;
+          _pmVal = (isNaN(n) || n < 0) ? 0 : n;
+          _pmHasVal = true;
           this.attributes['value'] = String(_pmVal);
           this.__dirtyValue = true;
         }
       });
       Object.defineProperty(el, 'max', {
         enumerable: true,
-        get: function() { return _pmMax; },
+        get: function() {
+          if (this.__pmMaxSet) return _pmMax;
+          var av = this.attributes && this.attributes['max'];
+          if (av !== undefined && av !== '') {
+            var n = Number(av);
+            if (!isNaN(n) && n > 0) return n;
+          }
+          return _pmMax;
+        },
         set: function(v) {
           var n = Number(v);
           _pmMax = (isNaN(n) || n <= 0) ? 1 : n;
+          this.__pmMaxSet = true;
           this.attributes['max'] = String(_pmMax);
           this.__dirtyMax = true;
+        }
+      });
+      Object.defineProperty(el, 'position', {
+        enumerable: true,
+        get: function() {
+          var hasV = _pmHasVal || (this.attributes && Object.prototype.hasOwnProperty.call(this.attributes, 'value') && this.attributes['value'] !== '');
+          if (!hasV) return -1;
+          var mx = this.max;
+          return mx > 0 ? Math.max(0, Math.min(1, this.value / mx)) : 0;
+        }
+      });
+    } else if (upper === 'METER') {
+      var _mReadNum = function(obj, key, fallback) {
+        var av = obj.attributes && obj.attributes[key];
+        if (av === undefined || av === '') return fallback;
+        var n = Number(av);
+        return isNaN(n) ? fallback : n;
+      };
+      Object.defineProperty(el, 'min', {
+        enumerable: true,
+        get: function() { return _mReadNum(this, 'min', 0); },
+        set: function(v) {
+          var n = Number(v);
+          this.attributes['min'] = String(isNaN(n) ? 0 : n);
+          this.__dirtyMin = true;
+        }
+      });
+      Object.defineProperty(el, 'max', {
+        enumerable: true,
+        get: function() {
+          var mn = this.min;
+          var mx = _mReadNum(this, 'max', 1);
+          return mx < mn ? mn : mx;
+        },
+        set: function(v) {
+          var n = Number(v);
+          this.attributes['max'] = String(isNaN(n) ? 1 : n);
+          this.__dirtyMax = true;
+        }
+      });
+      Object.defineProperty(el, 'value', {
+        enumerable: true,
+        get: function() {
+          var mn = this.min, mx = this.max;
+          var v = _mReadNum(this, 'value', mn);
+          return Math.max(mn, Math.min(mx, v));
+        },
+        set: function(v) {
+          var n = Number(v);
+          this.attributes['value'] = String(isNaN(n) ? 0 : n);
+          this.__dirtyValue = true;
+        }
+      });
+      Object.defineProperty(el, 'low', {
+        enumerable: true,
+        get: function() {
+          var mn = this.min, mx = this.max;
+          return Math.max(mn, Math.min(mx, _mReadNum(this, 'low', mn)));
+        },
+        set: function(v) {
+          var n = Number(v);
+          this.attributes['low'] = String(isNaN(n) ? this.min : n);
+          this.__dirtyLow = true;
+        }
+      });
+      Object.defineProperty(el, 'high', {
+        enumerable: true,
+        get: function() {
+          var lo = this.low, mx = this.max;
+          return Math.max(lo, Math.min(mx, _mReadNum(this, 'high', mx)));
+        },
+        set: function(v) {
+          var n = Number(v);
+          this.attributes['high'] = String(isNaN(n) ? this.max : n);
+          this.__dirtyHigh = true;
+        }
+      });
+      Object.defineProperty(el, 'optimum', {
+        enumerable: true,
+        get: function() {
+          var mn = this.min, mx = this.max;
+          return Math.max(mn, Math.min(mx, _mReadNum(this, 'optimum', (mn + mx) * 0.5)));
+        },
+        set: function(v) {
+          var n = Number(v);
+          this.attributes['optimum'] = String(isNaN(n) ? (this.min + this.max) * 0.5 : n);
+          this.__dirtyOptimum = true;
+        }
+      });
+      Object.defineProperty(el, 'position', {
+        enumerable: true,
+        get: function() {
+          var mn = this.min, mx = this.max;
+          return mx > mn ? Math.max(0, Math.min(1, (this.value - mn) / (mx - mn))) : 0;
         }
       });
     } else if (upper === 'DETAILS') {
@@ -23352,14 +24308,343 @@ static const char* kWebApiPolyfillJS = R"JS(
     resp.ok = !!(r && r.ok);
     return Promise.resolve(resp);
   };
-  // CSS.supports(prop, val) / CSS.supports(conditionText)
+  // CSS.supports(prop, val) / CSS.supports(conditionText) + CSS.escape(ident)
   g.CSS = {
     supports: function(a, b) {
       if (typeof g.__macweb_css_supports !== 'function') return false;
       return arguments.length >= 2 ? !!g.__macweb_css_supports(String(a), String(b))
                                    : !!g.__macweb_css_supports(String(a));
+    },
+    escape: function(value) {
+      if (arguments.length === 0) throw new TypeError('CSS.escape requires 1 argument');
+      var str = String(value);
+      var len = str.length;
+      var res = '';
+      var firstCode = len > 0 ? str.charCodeAt(0) : 0;
+      for (var i = 0; i < len; i++) {
+        var ch = str.charCodeAt(i);
+        if (ch === 0x0000) { res += '\uFFFD'; continue; }
+        if ((ch >= 0x0001 && ch <= 0x001F) || ch === 0x007F ||
+            (i === 0 && ch >= 0x0030 && ch <= 0x0039) ||
+            (i === 1 && ch >= 0x0030 && ch <= 0x0039 && firstCode === 0x002D)) {
+          res += '\\' + ch.toString(16) + ' ';
+          continue;
+        }
+        if (i === 0 && len === 1 && ch === 0x002D) { res += '\\' + str.charAt(i); continue; }
+        if (ch >= 0x0080 || ch === 0x002D || ch === 0x005F ||
+            (ch >= 0x0030 && ch <= 0x0039) ||
+            (ch >= 0x0041 && ch <= 0x005A) ||
+            (ch >= 0x0061 && ch <= 0x007A)) {
+          res += str.charAt(i);
+          continue;
+        }
+        res += '\\' + str.charAt(i);
+      }
+      return res;
     }
   };
+
+  // Geometry Interfaces: DOMPoint, DOMRect, DOMMatrix
+  function DOMPoint(x, y, z, w) {
+    if (!(this instanceof DOMPoint)) return new DOMPoint(x, y, z, w);
+    this.x = (x === undefined) ? 0 : Number(x);
+    this.y = (y === undefined) ? 0 : Number(y);
+    this.z = (z === undefined) ? 0 : Number(z);
+    this.w = (w === undefined) ? 1 : Number(w);
+  }
+  DOMPoint.fromPoint = function(init) {
+    init = init || {};
+    return new DOMPoint(init.x, init.y, init.z, init.w === undefined ? 1 : init.w);
+  };
+  DOMPoint.prototype.matrixTransform = function(matrix) {
+    var m = (matrix instanceof DOMMatrix) ? matrix : new DOMMatrix(matrix);
+    return m.transformPoint(this);
+  };
+  DOMPoint.prototype.toJSON = function() {
+    return { x: this.x, y: this.y, z: this.z, w: this.w };
+  };
+  g.DOMPoint = DOMPoint;
+
+  function DOMRect(x, y, width, height) {
+    if (!(this instanceof DOMRect)) return new DOMRect(x, y, width, height);
+    this.x = (x === undefined) ? 0 : Number(x);
+    this.y = (y === undefined) ? 0 : Number(y);
+    this.width = (width === undefined) ? 0 : Number(width);
+    this.height = (height === undefined) ? 0 : Number(height);
+  }
+  Object.defineProperty(DOMRect.prototype, 'top', { enumerable: true, get: function() { return Math.min(this.y, this.y + this.height); } });
+  Object.defineProperty(DOMRect.prototype, 'bottom', { enumerable: true, get: function() { return Math.max(this.y, this.y + this.height); } });
+  Object.defineProperty(DOMRect.prototype, 'left', { enumerable: true, get: function() { return Math.min(this.x, this.x + this.width); } });
+  Object.defineProperty(DOMRect.prototype, 'right', { enumerable: true, get: function() { return Math.max(this.x, this.x + this.width); } });
+  DOMRect.fromRect = function(init) {
+    init = init || {};
+    return new DOMRect(init.x, init.y, init.width, init.height);
+  };
+  DOMRect.prototype.toJSON = function() {
+    return { x: this.x, y: this.y, width: this.width, height: this.height, top: this.top, right: this.right, bottom: this.bottom, left: this.left };
+  };
+  g.DOMRect = DOMRect;
+
+  function _dmMul4(a, b) {
+    var out = new Array(16);
+    for (var col = 0; col < 4; col++) {
+      for (var row = 0; row < 4; row++) {
+        out[col * 4 + row] =
+          a[0 * 4 + row] * b[col * 4 + 0] +
+          a[1 * 4 + row] * b[col * 4 + 1] +
+          a[2 * 4 + row] * b[col * 4 + 2] +
+          a[3 * 4 + row] * b[col * 4 + 3];
+      }
+    }
+    return out;
+  }
+  function _dmInv4(m) {
+    var a = [];
+    for (var r = 0; r < 4; r++) {
+      a.push([m[r], m[4 + r], m[8 + r], m[12 + r], r === 0 ? 1 : 0, r === 1 ? 1 : 0, r === 2 ? 1 : 0, r === 3 ? 1 : 0]);
+    }
+    for (var i = 0; i < 4; i++) {
+      var piv = i;
+      for (var r2 = i + 1; r2 < 4; r2++) {
+        if (Math.abs(a[r2][i]) > Math.abs(a[piv][i])) piv = r2;
+      }
+      if (Math.abs(a[piv][i]) < 1e-12) {
+        return [NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN];
+      }
+      var tmp = a[i]; a[i] = a[piv]; a[piv] = tmp;
+      var div = a[i][i];
+      for (var c = 0; c < 8; c++) a[i][c] /= div;
+      for (var r3 = 0; r3 < 4; r3++) {
+        if (r3 === i) continue;
+        var f = a[r3][i];
+        for (var c2 = 0; c2 < 8; c2++) a[r3][c2] -= f * a[i][c2];
+      }
+    }
+    var res = new Array(16);
+    for (var rr = 0; rr < 4; rr++) {
+      for (var cc = 0; cc < 4; cc++) res[cc * 4 + rr] = a[rr][4 + cc];
+    }
+    return res;
+  }
+  function DOMMatrix(init) {
+    if (!(this instanceof DOMMatrix)) return new DOMMatrix(init);
+    this._m = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    this._is2D = true;
+    if (init === undefined || init === null || init === '' || init === 'none') return;
+    if (typeof init === 'string') {
+      var s = init.trim();
+      var mm = s.match(/^matrix\s*\(([^)]+)\)$/i);
+      if (mm) {
+        var nums = mm[1].split(',').map(function(v) { return Number(v.trim()); });
+        if (nums.length === 6) {
+          this._m = [nums[0], nums[1], 0, 0, nums[2], nums[3], 0, 0, 0, 0, 1, 0, nums[4], nums[5], 0, 1];
+        }
+        return;
+      }
+      var mm3 = s.match(/^matrix3d\s*\(([^)]+)\)$/i);
+      if (mm3) {
+        var nums3 = mm3[1].split(',').map(function(v) { return Number(v.trim()); });
+        if (nums3.length === 16) { this._m = nums3.slice(); this._is2D = false; }
+      }
+      return;
+    }
+    if (Array.isArray(init) || (typeof init.length === 'number' && !init.m11 && init.a === undefined)) {
+      if (init.length === 6) {
+        this._m = [Number(init[0]), Number(init[1]), 0, 0, Number(init[2]), Number(init[3]), 0, 0, 0, 0, 1, 0, Number(init[4]), Number(init[5]), 0, 1];
+        this._is2D = true;
+      } else if (init.length === 16) {
+        for (var k = 0; k < 16; k++) this._m[k] = Number(init[k]);
+        this._is2D = false;
+      }
+      return;
+    }
+    if (typeof init === 'object') {
+      var has3d = (init.m13 !== undefined || init.m14 !== undefined || init.m23 !== undefined || init.m24 !== undefined ||
+                   init.m31 !== undefined || init.m32 !== undefined || init.m33 !== undefined || init.m34 !== undefined ||
+                   init.m43 !== undefined || init.m44 !== undefined || init.is2D === false);
+      this._m[0]  = Number(init.a  !== undefined ? init.a  : (init.m11 !== undefined ? init.m11 : 1));
+      this._m[1]  = Number(init.b  !== undefined ? init.b  : (init.m12 !== undefined ? init.m12 : 0));
+      this._m[2]  = Number(init.m13 !== undefined ? init.m13 : 0);
+      this._m[3]  = Number(init.m14 !== undefined ? init.m14 : 0);
+      this._m[4]  = Number(init.c  !== undefined ? init.c  : (init.m21 !== undefined ? init.m21 : 0));
+      this._m[5]  = Number(init.d  !== undefined ? init.d  : (init.m22 !== undefined ? init.m22 : 1));
+      this._m[6]  = Number(init.m23 !== undefined ? init.m23 : 0);
+      this._m[7]  = Number(init.m24 !== undefined ? init.m24 : 0);
+      this._m[8]  = Number(init.m31 !== undefined ? init.m31 : 0);
+      this._m[9]  = Number(init.m32 !== undefined ? init.m32 : 0);
+      this._m[10] = Number(init.m33 !== undefined ? init.m33 : 1);
+      this._m[11] = Number(init.m34 !== undefined ? init.m34 : 0);
+      this._m[12] = Number(init.e  !== undefined ? init.e  : (init.m41 !== undefined ? init.m41 : 0));
+      this._m[13] = Number(init.f  !== undefined ? init.f  : (init.m42 !== undefined ? init.m42 : 0));
+      this._m[14] = Number(init.m43 !== undefined ? init.m43 : 0);
+      this._m[15] = Number(init.m44 !== undefined ? init.m44 : 1);
+      if (has3d && !(this._m[2] === 0 && this._m[3] === 0 && this._m[6] === 0 && this._m[7] === 0 &&
+                     this._m[8] === 0 && this._m[9] === 0 && this._m[10] === 1 && this._m[11] === 0 &&
+                     this._m[14] === 0 && this._m[15] === 1)) {
+        this._is2D = false;
+      } else if (init.is2D === false) {
+        this._is2D = false;
+      }
+    }
+  }
+  (function() {
+    var map2 = [['a', 0], ['b', 1], ['c', 4], ['d', 5], ['e', 12], ['f', 13]];
+    map2.forEach(function(pair) {
+      Object.defineProperty(DOMMatrix.prototype, pair[0], {
+        enumerable: true,
+        get: function() { return this._m[pair[1]]; },
+        set: function(v) { this._m[pair[1]] = Number(v); }
+      });
+    });
+    for (var col = 0; col < 4; col++) {
+      for (var row = 0; row < 4; row++) {
+        (function(c, r, idx) {
+          Object.defineProperty(DOMMatrix.prototype, 'm' + (c + 1) + (r + 1), {
+            enumerable: true,
+            get: function() { return this._m[idx]; },
+            set: function(v) {
+              var n = Number(v);
+              this._m[idx] = n;
+              if (c === 2 || r === 2 || idx === 3 || idx === 7) {
+                var def = (c === r) ? 1 : 0;
+                if (n !== def) this._is2D = false;
+              }
+            }
+          });
+        })(col, row, col * 4 + row);
+      }
+    }
+  })();
+  Object.defineProperty(DOMMatrix.prototype, 'is2D', {
+    enumerable: true,
+    get: function() { return this._is2D; }
+  });
+  Object.defineProperty(DOMMatrix.prototype, 'isIdentity', {
+    enumerable: true,
+    get: function() {
+      var m = this._m;
+      return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 0 &&
+             m[4] === 0 && m[5] === 1 && m[6] === 0 && m[7] === 0 &&
+             m[8] === 0 && m[9] === 0 && m[10] === 1 && m[11] === 0 &&
+             m[12] === 0 && m[13] === 0 && m[14] === 0 && m[15] === 1;
+    }
+  });
+  DOMMatrix.fromMatrix = function(other) { return new DOMMatrix(other); };
+  DOMMatrix.prototype._clone = function() {
+    var out = new DOMMatrix();
+    out._m = this._m.slice();
+    out._is2D = this._is2D;
+    return out;
+  };
+  DOMMatrix.prototype.multiplySelf = function(other) {
+    var o = (other instanceof DOMMatrix) ? other : new DOMMatrix(other);
+    this._m = _dmMul4(this._m, o._m);
+    if (!o._is2D) this._is2D = false;
+    return this;
+  };
+  DOMMatrix.prototype.multiply = function(other) { return this._clone().multiplySelf(other); };
+  DOMMatrix.prototype.translateSelf = function(tx, ty, tz) {
+    tx = Number(tx) || 0; ty = Number(ty) || 0; tz = Number(tz) || 0;
+    var t = new DOMMatrix([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, tx, ty, tz, 1]);
+    t._is2D = (tz === 0);
+    return this.multiplySelf(t);
+  };
+  DOMMatrix.prototype.translate = function(tx, ty, tz) { return this._clone().translateSelf(tx, ty, tz); };
+  DOMMatrix.prototype.scaleSelf = function(sx, sy, sz, ox, oy, oz) {
+    sx = (sx === undefined) ? 1 : Number(sx);
+    sy = (sy === undefined) ? sx : Number(sy);
+    sz = (sz === undefined) ? 1 : Number(sz);
+    ox = Number(ox) || 0; oy = Number(oy) || 0; oz = Number(oz) || 0;
+    if (ox || oy || oz) this.translateSelf(ox, oy, oz);
+    var sc = new DOMMatrix([sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, sz, 0, 0, 0, 0, 1]);
+    sc._is2D = (sz === 1);
+    this.multiplySelf(sc);
+    if (ox || oy || oz) this.translateSelf(-ox, -oy, -oz);
+    return this;
+  };
+  DOMMatrix.prototype.scale = function(sx, sy, sz, ox, oy, oz) { return this._clone().scaleSelf(sx, sy, sz, ox, oy, oz); };
+  DOMMatrix.prototype.rotateSelf = function(rx, ry, rz) {
+    var deg;
+    if (ry === undefined && rz === undefined) {
+      deg = Number(rx) || 0;
+      var rad = deg * Math.PI / 180;
+      var co = Math.cos(rad), si = Math.sin(rad);
+      return this.multiplySelf(new DOMMatrix([co, si, -si, co, 0, 0]));
+    }
+    rx = (Number(rx) || 0) * Math.PI / 180;
+    ry = (Number(ry) || 0) * Math.PI / 180;
+    rz = (Number(rz) || 0) * Math.PI / 180;
+    var cx = Math.cos(rx), sx = Math.sin(rx);
+    var cy = Math.cos(ry), sy = Math.sin(ry);
+    var cz = Math.cos(rz), sz = Math.sin(rz);
+    if (rz) this.multiplySelf(new DOMMatrix([cz, sz, -sz, cz, 0, 0]));
+    if (ry) { var my = new DOMMatrix([cy, 0, -sy, 0, 0, 1, 0, 0, sy, 0, cy, 0, 0, 0, 0, 1]); my._is2D = false; this.multiplySelf(my); }
+    if (rx) { var mx = new DOMMatrix([1, 0, 0, 0, 0, cx, sx, 0, 0, -sx, cx, 0, 0, 0, 0, 1]); mx._is2D = false; this.multiplySelf(mx); }
+    return this;
+  };
+  DOMMatrix.prototype.rotate = function(rx, ry, rz) { return this._clone().rotateSelf(rx, ry, rz); };
+  DOMMatrix.prototype.invertSelf = function() {
+    this._m = _dmInv4(this._m);
+    return this;
+  };
+  DOMMatrix.prototype.inverse = function() { return this._clone().invertSelf(); };
+  DOMMatrix.prototype.transformPoint = function(pt) {
+    pt = pt || {};
+    var x = Number(pt.x) || 0;
+    var y = Number(pt.y) || 0;
+    var z = Number(pt.z) || 0;
+    var w = (pt.w === undefined) ? 1 : Number(pt.w);
+    var m = this._m;
+    return new DOMPoint(
+      m[0] * x + m[4] * y + m[8]  * z + m[12] * w,
+      m[1] * x + m[5] * y + m[9]  * z + m[13] * w,
+      m[2] * x + m[6] * y + m[10] * z + m[14] * w,
+      m[3] * x + m[7] * y + m[11] * z + m[15] * w
+    );
+  };
+  DOMMatrix.prototype.toFloat32Array = function() { return new Float32Array(this._m); };
+  DOMMatrix.prototype.toFloat64Array = function() { return new Float64Array(this._m); };
+  DOMMatrix.prototype.toString = function() {
+    var m = this._m;
+    if (this._is2D) return 'matrix(' + [m[0], m[1], m[4], m[5], m[12], m[13]].join(', ') + ')';
+    return 'matrix3d(' + m.join(', ') + ')';
+  };
+  g.DOMMatrix = DOMMatrix;
+
+  // ES2024 Helpers: Promise.withResolvers, Object.groupBy, Map.groupBy
+  if (typeof Promise.withResolvers !== 'function') {
+    Promise.withResolvers = function() {
+      var resolve, reject;
+      var promise = new Promise(function(res, rej) { resolve = res; reject = rej; });
+      return { promise: promise, resolve: resolve, reject: reject };
+    };
+  }
+  if (typeof Object.groupBy !== 'function') {
+    Object.groupBy = function(items, callbackFn) {
+      if (typeof callbackFn !== 'function') throw new TypeError('callbackFn must be a function');
+      var out = Object.create(null);
+      var idx = 0;
+      for (var item of items) {
+        var key = String(callbackFn(item, idx++));
+        if (!Object.prototype.hasOwnProperty.call(out, key)) out[key] = [];
+        out[key].push(item);
+      }
+      return out;
+    };
+  }
+  if (typeof Map.groupBy !== 'function') {
+    Map.groupBy = function(items, callbackFn) {
+      if (typeof callbackFn !== 'function') throw new TypeError('callbackFn must be a function');
+      var out = new Map();
+      var idx = 0;
+      for (var item of items) {
+        var key = callbackFn(item, idx++);
+        if (!out.has(key)) out.set(key, []);
+        out.get(key).push(item);
+      }
+      return out;
+    };
+  }
 
   // Full HTML5 XMLHttpRequest (HTTP/HTTPS + data: + blob: + headers + abort + events)
   function XMLHttpRequest() {
@@ -27388,7 +28673,12 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                         ide.customAttrs.assign(a.attrs.begin(), a.attrs.end());
                     } else {
                         for (const auto& kv : a.attrs) {
-                            if (kv.first.rfind("data-", 0) == 0) ide.customAttrs.push_back(kv);
+                            if (kv.first.rfind("data-", 0) == 0 ||
+                                ((tn == "meter" || tn == "progress") &&
+                                 (kv.first == "min" || kv.first == "max" || kv.first == "low" ||
+                                  kv.first == "high" || kv.first == "optimum" || kv.first == "value"))) {
+                                ide.customAttrs.push_back(kv);
+                            }
                         }
                     }
                     if (isFormCtrl) {
@@ -27882,6 +29172,14 @@ bool WebEngine::syncJsDomMutationsToHtml() {
         std::string newValue;
         bool hasMax = false;
         std::string newMax;
+        bool hasMin = false;
+        std::string newMin;
+        bool hasLow = false;
+        std::string newLow;
+        bool hasHigh = false;
+        std::string newHigh;
+        bool hasOptimum = false;
+        std::string newOptimum;
     };
     std::vector<ElementPatch> patches;
 
@@ -28103,6 +29401,10 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                     bool dVal  = readBool("__dirtyValue");
                     bool dInVal = readBool("__dirtyInputValue");
                     bool dMax  = readBool("__dirtyMax");
+                    bool dMin  = readBool("__dirtyMin");
+                    bool dLow  = readBool("__dirtyLow");
+                    bool dHigh = readBool("__dirtyHigh");
+                    bool dOpt  = readBool("__dirtyOptimum");
                     bool dHref = readBool("__dirtyHref");
                     std::string curSrc = jsReadPropOrAttr(ctx, el, "src");
                     bool dSrc = !curSrc.empty();
@@ -28158,7 +29460,7 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                         }
                     }
 
-                    if (dHtml || dText || dClass || dStyle || dData || dOpen || dPopover || dSrc || dVal || dMax || dHref) {
+                    if (dHtml || dText || dClass || dStyle || dData || dOpen || dPopover || dSrc || dVal || dMax || dMin || dLow || dHigh || dOpt || dHref) {
                         ElementPatch ep;
                         ep.id = eid;
                         if (dPopover) {
@@ -28184,6 +29486,26 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                             ep.hasMax = true;
                             ep.newMax = jsReadPropOrAttr(ctx, el, "max");
                             JS_SetPropertyStr(ctx, el, "__dirtyMax", JS_NewBool(ctx, 0));
+                        }
+                        if (dMin) {
+                            ep.hasMin = true;
+                            ep.newMin = jsReadPropOrAttr(ctx, el, "min");
+                            JS_SetPropertyStr(ctx, el, "__dirtyMin", JS_NewBool(ctx, 0));
+                        }
+                        if (dLow) {
+                            ep.hasLow = true;
+                            ep.newLow = jsReadPropOrAttr(ctx, el, "low");
+                            JS_SetPropertyStr(ctx, el, "__dirtyLow", JS_NewBool(ctx, 0));
+                        }
+                        if (dHigh) {
+                            ep.hasHigh = true;
+                            ep.newHigh = jsReadPropOrAttr(ctx, el, "high");
+                            JS_SetPropertyStr(ctx, el, "__dirtyHigh", JS_NewBool(ctx, 0));
+                        }
+                        if (dOpt) {
+                            ep.hasOptimum = true;
+                            ep.newOptimum = jsReadPropOrAttr(ctx, el, "optimum");
+                            JS_SetPropertyStr(ctx, el, "__dirtyOptimum", JS_NewBool(ctx, 0));
                         }
                         if (dOpen) {
                             ep.hasOpen = true;
@@ -28407,6 +29729,10 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                 replaceOrInsertTagAttr(newOpen, "max", ep.newMax);
             }
         }
+        if (ep.hasMin && origAttrs.get("min") != ep.newMin) replaceOrInsertTagAttr(newOpen, "min", ep.newMin);
+        if (ep.hasLow && origAttrs.get("low") != ep.newLow) replaceOrInsertTagAttr(newOpen, "low", ep.newLow);
+        if (ep.hasHigh && origAttrs.get("high") != ep.newHigh) replaceOrInsertTagAttr(newOpen, "high", ep.newHigh);
+        if (ep.hasOptimum && origAttrs.get("optimum") != ep.newOptimum) replaceOrInsertTagAttr(newOpen, "optimum", ep.newOptimum);
         if (ep.hasStyle || ep.hasClass) {
             auto curStyleMap = parseInlineStyleMap(origAttrs.get("style"));
             // Gather transition specs & target animatable property values from <style> rules + inline styles!
@@ -31904,6 +33230,79 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                 }
                 return true;
             }
+            auto syncCheckedToHtmlForHas = [&]() {
+                std::string lcur = toLowerASCII(currentHtml_);
+                if (lcur.find(":has(") == std::string::npos || !container_) return;
+                std::vector<std::shared_ptr<FormControlElement>> liveChecks;
+                for (const auto& owp : container_->formControls) {
+                    if (auto oc = owp.lock()) {
+                        if (oc->kind == FormControlElement::Kind::Checkbox ||
+                            oc->kind == FormControlElement::Kind::Radio) {
+                            liveChecks.push_back(oc);
+                        }
+                    }
+                }
+                size_t li = 0, scan = 0;
+                bool htmlChanged = false;
+                while (scan < currentHtml_.size() && li < liveChecks.size()) {
+                    size_t lt = lcur.find("<input", scan);
+                    if (lt == std::string::npos) break;
+                    size_t after = lt + 6;
+                    if (after < lcur.size() && !std::isspace(static_cast<unsigned char>(lcur[after])) && lcur[after] != '>' && lcur[after] != '/') {
+                        scan = after;
+                        continue;
+                    }
+                    size_t gt = currentHtml_.find('>', after);
+                    if (gt == std::string::npos) break;
+                    std::string tag = currentHtml_.substr(lt, gt - lt + 1);
+                    std::string inner = tag.substr(1, tag.size() - 2);
+                    svg::SvgAttrMap am = svg::parseTagAttrs(inner);
+                    std::string tp = toLowerASCII(am.get("type"));
+                    if (tp == "checkbox" || tp == "radio") {
+                        bool wantChecked = liveChecks[li++]->checked;
+                        bool hasChk = rawTagHasBooleanAttr(inner, "checked");
+                        if (wantChecked != hasChk) {
+                            if (wantChecked) {
+                                size_t ins = (tag.size() >= 3 && tag[tag.size() - 2] == '/') ? (tag.size() - 2) : (tag.size() - 1);
+                                tag.insert(ins, " checked");
+                            } else {
+                                // Remove checked attribute (checked, checked="", checked="checked")
+                                std::string ltag = toLowerASCII(tag);
+                                size_t cp = ltag.find("checked");
+                                while (cp != std::string::npos) {
+                                    bool okL = (cp > 0 && std::isspace(static_cast<unsigned char>(ltag[cp - 1])));
+                                    size_t ce = cp + 7;
+                                    bool okR = (ce < ltag.size() && (std::isspace(static_cast<unsigned char>(ltag[ce])) || ltag[ce] == '=' || ltag[ce] == '>' || ltag[ce] == '/'));
+                                    if (okL && okR) {
+                                        size_t delS = cp - 1;
+                                        while (delS > 0 && std::isspace(static_cast<unsigned char>(ltag[delS - 1]))) --delS;
+                                        size_t delE = ce;
+                                        if (delE < ltag.size() && ltag[delE] == '=') {
+                                            ++delE;
+                                            if (delE < ltag.size() && (ltag[delE] == '"' || ltag[delE] == '\'')) {
+                                                char q = ltag[delE++];
+                                                while (delE < ltag.size() && ltag[delE] != q) ++delE;
+                                                if (delE < ltag.size()) ++delE;
+                                            } else {
+                                                while (delE < ltag.size() && !std::isspace(static_cast<unsigned char>(ltag[delE])) && ltag[delE] != '>' && ltag[delE] != '/') ++delE;
+                                            }
+                                        }
+                                        tag.erase(delS, delE - delS);
+                                        break;
+                                    }
+                                    cp = ltag.find("checked", cp + 1);
+                                }
+                            }
+                            currentHtml_.replace(lt, gt - lt + 1, tag);
+                            lcur = toLowerASCII(currentHtml_);
+                            gt = lt + tag.size() - 1;
+                            htmlChanged = true;
+                        }
+                    }
+                    scan = gt + 1;
+                }
+                if (htmlChanged) rebuildDocument(layoutWidth_);
+            };
             if (c->kind == FormControlElement::Kind::Checkbox) {
                 c->checked = !c->checked;
                 const char* cid = c->get_attr("id");
@@ -31912,6 +33311,7 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                 if (jsEnabled_ && ((cid && *cid) || (och && *och) || (ocl && *ocl))) {
                     dispatchJsElementEvent(cid ? cid : "", ocl ? ocl : (och ? och : ""), "change", c->value, 0, c->checked);
                 }
+                syncCheckedToHtmlForHas();
                 return true;
             }
             if (c->kind == FormControlElement::Kind::Radio) {
@@ -31924,6 +33324,7 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                     }
                 }
                 c->checked = true;
+                syncCheckedToHtmlForHas();
                 return true;
             }
             if (c->kind == FormControlElement::Kind::Select) {

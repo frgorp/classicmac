@@ -317,6 +317,10 @@ public:
     bool requestQuitViaAppleEvent();
     size_t activeNotificationCount() const { return nmQueue_.size(); }
     const std::string& lastNotificationText() const { return lastNotificationText_; }
+    int16_t lastNotificationMark() const { return lastNotificationMark_; }
+    uint32_t lastNotificationIcon() const { return lastNotificationIcon_; }
+    size_t deferredTaskCount() const { return dtQueue_.size(); }
+    uint64_t deferredTaskRunCount() const { return dtRunCount_; }
     void setColorPickerOverride(bool enabled, bool accept, MacRGB16 chosenColor = {0, 0, 0}) {
         cpOverrideEnabled_ = enabled;
         cpOverrideAccept_ = accept;
@@ -729,10 +733,14 @@ private:
         uint32_t recPtr = 0;
         uint32_t respProc = 0;
         std::string message;
+        int16_t mark = 0;
+        uint32_t iconHandle = 0;
         bool fired = false;
     };
     std::vector<NMQueueEntry> nmQueue_;
     std::string lastNotificationText_;
+    int16_t lastNotificationMark_ = 0;
+    uint32_t lastNotificationIcon_ = 0;
 
     // Color Picker (_Pack12 0xA82E / GetColor 0xAA80) state
     struct ColorPickerTrackState {
@@ -1231,6 +1239,18 @@ private:
     void pumpVBLTasks();
     void syncVBLQueueHeader();
     bool callGuestRegisterProc(uint32_t procAddr, uint32_t a0, uint32_t d0, int budget = 250000);
+
+    // Deferred Task Manager (_DTInstall 0xA082, DTQueue @ 0x0D92)
+    struct DeferredTaskEntry {
+        uint32_t taskPtr = 0;
+        uint32_t dtAddr = 0;
+        uint32_t dtParam = 0;
+    };
+    std::vector<DeferredTaskEntry> dtQueue_;
+    uint64_t dtRunCount_ = 0;
+    void syncDTQueueHeader();
+    void pumpDeferredTasks();
+    bool callDeferredTaskProc(uint32_t procAddr, uint32_t dtParam, int budget = 250000);
 
     // Speech Synthesis Manager (_SoundDispatch 0xA800, D0.low = 0x000C)
     struct SpeechChannelRec {

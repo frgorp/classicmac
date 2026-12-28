@@ -5628,5 +5628,188 @@ TEST_F(DesktopOS755Fixture, LifePPCLauncherAndRecentFilesConfig) {
     EXPECT_EQ(loaded.recentFiles[7], "/docs/file_2.txt");
 }
 
+TEST_F(DesktopOS755Fixture, NumbersControlPanelPresetsCalculatorFormatAndPersistence) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // Open via Control Panels -> General -> Numbers... (lx=204..280, ly=246..263)
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    desktop.onMouseDown(cp->rect.left + 242, cp->rect.top + 255, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 242, cp->rect.top + 255);
+    const DeskWindow* np = findTopWin(desktop);
+    ASSERT_NE(np, nullptr);
+    EXPECT_EQ(np->kind, DeskWinKind::NumbersCP);
+
+    // Default U.S. formatting
+    EXPECT_EQ(desktop.numFormatRegion(), "U.S.");
+    EXPECT_EQ(desktop.formatLocalizedNumber(1234567.89, 2), "1,234,567.89");
+    EXPECT_EQ(desktop.formatLocalizedCurrency(1234.56), "$1,234.56");
+
+    // Apply Germany preset -> '.' thousands, ',' decimal, suffix Euro, metric units
+    desktop.applyNumberRegionPreset("Germany");
+    EXPECT_EQ(desktop.formatLocalizedNumber(1234567.89, 2), "1.234.567,89");
+    EXPECT_EQ(desktop.formatLocalizedCurrency(1234.56), "1.234,56 \xDB");
+    EXPECT_TRUE(desktop.numMetricUnits());
+
+    // Synced live into Calculator display formatting!
+    clickAppleMenuItem(desktop, 3);
+    for (char ch : std::string("1234.5+0=")) desktop.onKeyDown(static_cast<uint8_t>(ch), 0, false, false);
+    EXPECT_EQ(desktop.formatCalcDisplayLocalized(), "1.234,5");
+
+    // Also reflected in System Profiler report
+    std::string rep = desktop.buildSystemProfilerReport();
+    EXPECT_NE(rep.find("Number Format: Germany"), std::string::npos);
+    EXPECT_NE(rep.find("Metric"), std::string::npos);
+
+    // Persistence round-trip under [numbers]
+    EmulatorConfig cfg;
+    cfg.numFormatRegion = desktop.numFormatRegion();
+    cfg.numDecimalSep = desktop.numDecimalSep();
+    cfg.numThousandsSep = desktop.numThousandsSep();
+    cfg.numCurrencySym = desktop.numCurrencySym();
+    cfg.numCurrencyPrefix = desktop.numCurrencyPrefix();
+    cfg.numMetricUnits = desktop.numMetricUnits();
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[numbers]"), std::string::npos);
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.numFormatRegion, "Germany");
+    EXPECT_EQ(loaded.numDecimalSep, ',');
+    EXPECT_EQ(loaded.numThousandsSep, '.');
+    EXPECT_FALSE(loaded.numCurrencyPrefix);
+    EXPECT_TRUE(loaded.numMetricUnits);
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, StartupItemsAutoLaunchAndShiftBypass) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // Open Startup Items and toggle Stickies + Calculator on
+    desktop.openStartupItems();
+    const DeskWindow* si = findTopWin(desktop);
+    ASSERT_NE(si, nullptr);
+    EXPECT_EQ(si->kind, DeskWinKind::StartupItems);
+    desktop.onMouseDown(si->rect.left + 60, si->rect.top + 92, false, false, false); // Stickies checkbox
+    desktop.onMouseUp(si->rect.left + 60, si->rect.top + 92);
+    desktop.onMouseDown(si->rect.left + 60, si->rect.top + 124, false, false, false); // Calculator checkbox
+    desktop.onMouseUp(si->rect.left + 60, si->rect.top + 124);
+    EXPECT_TRUE(desktop.isStartupItemEnabled("Stickies"));
+    EXPECT_TRUE(desktop.isStartupItemEnabled("Calculator"));
+
+    // Persistence round-trip under [startup]
+    EmulatorConfig cfg;
+    cfg.startupItems = desktop.startupItems();
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[startup]"), std::string::npos);
+    EXPECT_NE(ini.find("Stickies"), std::string::npos);
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    ASSERT_EQ(loaded.startupItems.size(), 2u);
+
+    // Normal boot launches both Startup Items
+    desktop.reset(false, false);
+    for (int i = 0; i < 120 && desktop.isBooting(); ++i) desktop.tick();
+    bool sawStickies = false, sawCalc = false;
+    for (const auto& w : desktop.windows()) {
+        if (w.kind == DeskWinKind::Stickies) sawStickies = true;
+        if (w.kind == DeskWinKind::Calculator) sawCalc = true;
+    }
+    EXPECT_TRUE(sawStickies);
+    EXPECT_TRUE(sawCalc);
+
+    // Shift / Extensions Off boot skips Startup Items cleanly
+    desktop.reset(false, true);
+    for (int i = 0; i < 120 && desktop.isBooting(); ++i) desktop.tick();
+    bool sawStickiesOff = false, sawCalcOff = false;
+    for (const auto& w : desktop.windows()) {
+        if (w.kind == DeskWinKind::Stickies) sawStickiesOff = true;
+        if (w.kind == DeskWinKind::Calculator) sawCalcOff = true;
+    }
+    EXPECT_FALSE(sawStickiesOff);
+    EXPECT_FALSE(sawCalcOff);
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, FinderPutAwayFromTrashAndMacWebReopenClosedTab) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // 1. Create a user folder on Macintosh HD, trash it, open Trash, and Put Away via Cmd+Y!
+    desktop.onKeyDown('n', 0x2D, false, true); // Cmd+N -> "untitled folder"
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    int newIdx = -1;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "untitled folder") newIdx = idx;
+    }
+    ASSERT_GE(newIdx, 0);
+    // Cmd+Backspace moves the newly created & selected "untitled folder" to the Trash
+    desktop.onKeyDown(8, 0x33, false, true);
+    ASSERT_EQ(desktop.trashItemCount(), 1);
+
+    // Open Trash window, select the item, and press Cmd+Y (Put Away)
+    int trashX = desktop.desktopIcons()[1].x + 16;
+    int trashY = desktop.desktopIcons()[1].y + 16;
+    desktop.onMouseDown(trashX, trashY, false, false, true);
+    desktop.onMouseUp(trashX, trashY);
+    const DeskWindow* tr = findTopWin(desktop);
+    ASSERT_NE(tr, nullptr);
+    ASSERT_EQ(tr->kind, DeskWinKind::FinderTrash);
+    desktop.onMouseDown(tr->rect.left + 40, tr->rect.top + 52, false, false, false);
+    desktop.onMouseUp(tr->rect.left + 40, tr->rect.top + 52);
+    desktop.onKeyDown('y', 0x10, false, true); // Cmd+Y -> Put Away
+    EXPECT_EQ(desktop.trashItemCount(), 0);
+
+    bool restoredOnHD = false;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "untitled folder") restoredOnHD = true;
+    }
+    EXPECT_TRUE(restoredOnHD);
+
+    // 2. Embedded MacWeb 7.5: close tab -> Cmd+Shift+T reopens exact URL & tab!
+    clickAppleMenuItem(desktop, 2);
+    ASSERT_EQ(findTopWin(desktop)->kind, DeskWinKind::WebBrowser);
+    desktop.newWebTab("about:jstest");
+    desktop.tick();
+    ASSERT_EQ(desktop.webTabCount(), 2);
+    desktop.closeWebTab(1);
+    EXPECT_EQ(desktop.webTabCount(), 1);
+    EXPECT_EQ(desktop.closedWebTabCount(), 1u);
+
+    desktop.onKeyDown('t', 0x11, true, true); // Cmd+Shift+T
+    EXPECT_EQ(desktop.webTabCount(), 2);
+    EXPECT_EQ(desktop.closedWebTabCount(), 0u);
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:jstest");
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, Cube3DPPCLauncherIntegration) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    bool cubeOnHD = false;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "3D Solid (PPC)") cubeOnHD = true;
+    }
+    EXPECT_TRUE(cubeOnHD);
+
+    desktop.launchBuiltin68kApp("cube3d-ppc");
+    EXPECT_EQ(desktop.lastBuiltinPPCRequest(), "cube3d-ppc");
+    if (desktop.isRunningPPCApp()) desktop.ppcToolbox().stopApplication();
+    desktop.render();
+}
+
 } // namespace
 } // namespace mac

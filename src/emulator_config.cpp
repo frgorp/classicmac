@@ -198,6 +198,17 @@ bool EmulatorConfig::parseString(const std::string& content) {
                 recentFiles.push_back(val);
             }
         }
+        if (section == "numbers") {
+            if (key == "region" && !val.empty()) numFormatRegion = val;
+            else if (key == "decimal_sep" && !val.empty()) numDecimalSep = (val == "space") ? ' ' : val[0];
+            else if (key == "thousands_sep" && !val.empty()) numThousandsSep = (val == "space") ? ' ' : (val == "none" ? '\0' : val[0]);
+            else if (key == "currency_sym" && !val.empty()) numCurrencySym = val;
+            else if (key == "currency_prefix") numCurrencyPrefix = parseBool(val, numCurrencyPrefix);
+            else if (key == "metric_units") numMetricUnits = parseBool(val, numMetricUnits);
+        }
+        if (section == "startup") {
+            if (key.rfind("item_", 0) == 0 && !val.empty()) startupItems.push_back(val);
+        }
         if (section == "screensaver") {
             if (key == "screensaver_mode" || key == "mode") {
                 if (val == "paper_planes" || val == "starfield" || val == "bouncing_macs") screensaver_mode = val;
@@ -326,6 +337,17 @@ std::string EmulatorConfig::serialize() const {
     oss << "\n[recent]\n";
     for (size_t i = 0; i < recentFiles.size() && i < 8; ++i) {
         oss << "recent_" << i << " = " << recentFiles[i] << "\n";
+    }
+    oss << "\n[numbers]\n"
+        << "region = " << numFormatRegion << "\n"
+        << "decimal_sep = " << (numDecimalSep == ' ' ? std::string("space") : std::string(1, numDecimalSep)) << "\n"
+        << "thousands_sep = " << (numThousandsSep == ' ' ? std::string("space") : (numThousandsSep == '\0' ? std::string("none") : std::string(1, numThousandsSep))) << "\n"
+        << "currency_sym = " << numCurrencySym << "\n"
+        << "currency_prefix = " << (numCurrencyPrefix ? "true" : "false") << "\n"
+        << "metric_units = " << (numMetricUnits ? "true" : "false") << "\n"
+        << "\n[startup]\n";
+    for (size_t i = 0; i < startupItems.size(); ++i) {
+        oss << "item_" << i << " = " << startupItems[i] << "\n";
     }
     oss << "\n[bookmarks]\n";
     for (size_t i = 0; i < bookmarks.size(); ++i) {

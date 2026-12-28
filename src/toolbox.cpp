@@ -319,6 +319,8 @@ void Toolbox::reset() {
     oappAutoQueued_ = false;
     nmQueue_.clear();
     lastNotificationText_.clear();
+    lastNotificationMark_ = 0;
+    lastNotificationIcon_ = 0;
     colorPicker_ = {};
     dragSessions_.clear();
     nextDragRef_ = 0x00400001u;
@@ -376,6 +378,11 @@ void Toolbox::reset() {
     mem_.write16(0x0160, 0);   // VBLQueue.qFlags
     mem_.write32(0x0162, 0);   // VBLQueue.qHead
     mem_.write32(0x0166, 0);   // VBLQueue.qTail
+    dtQueue_.clear();
+    dtRunCount_ = 0;
+    mem_.write16(0x0D92, 0);   // DTQueue.qFlags
+    mem_.write32(0x0D94, 0);   // DTQueue.qHead
+    mem_.write32(0x0D98, 0);   // DTQueue.qTail
     speechChannels_.clear();
     systemSpeech_ = {};
     nextSpeechAudioIndex_ = 1;
@@ -576,6 +583,8 @@ void Toolbox::stopApplication() {
     oappAutoQueued_ = false;
     nmQueue_.clear();
     lastNotificationText_.clear();
+    lastNotificationMark_ = 0;
+    lastNotificationIcon_ = 0;
     colorPicker_ = {};
     dragSessions_.clear();
     nextDragRef_ = 0x00400001u;
@@ -633,6 +642,11 @@ void Toolbox::stopApplication() {
     mem_.write16(0x0160, 0);   // VBLQueue.qFlags
     mem_.write32(0x0162, 0);   // VBLQueue.qHead
     mem_.write32(0x0166, 0);   // VBLQueue.qTail
+    dtQueue_.clear();
+    dtRunCount_ = 0;
+    mem_.write16(0x0D92, 0);   // DTQueue.qFlags
+    mem_.write32(0x0D94, 0);   // DTQueue.qHead
+    mem_.write32(0x0D98, 0);   // DTQueue.qTail
     speechChannels_.clear();
     systemSpeech_ = {};
     nextSpeechAudioIndex_ = 1;
@@ -842,6 +856,7 @@ const char* Toolbox::trapName(uint16_t op) {
             case 0xA069: return "_HGetState";
             case 0xA06A: return "_HSetState";
             case 0xA06E: return "_SlotManager";
+            case 0xA082: return "_DTInstall";
             case 0xA085: return "_PMgrOp";
             case 0xA090: return "_SysEnvirons";
             case 0xA092: return "_NSetTrapAddress";
@@ -2528,6 +2543,9 @@ void Toolbox::tickFrame(int maxInstructions) {
     if (appRunning_ && !cpu_.halted && !vblTasks_.empty()) {
         pumpVBLTasks();
     }
+    if (appRunning_ && !cpu_.halted && !dtQueue_.empty()) {
+        pumpDeferredTasks();
+    }
     if (appRunning_ && !cpu_.halted && !nmQueue_.empty()) {
         pumpNotifications();
     }
@@ -3427,6 +3445,7 @@ bool Toolbox::handleOSTrap(uint16_t op) {
                 mem_.write32(ptr + 10, 0); // tmCount = 0
                 if (isExt && ptr + 22u <= RAM_SIZE) {
                     mem_.write32(ptr + 14, 0); // tmWakeUp = 0
+                    mem_.write32(ptr + 18, 0); // tmReserved = 0
                 }
                 bool found = false;
                 for (auto& t : tmTasks_) {
@@ -3460,11 +3479,17 @@ bool Toolbox::handleOSTrap(uint16_t op) {
                 bool inMicros = (count < 0);
                 int64_t delayUs = inMicros ? -static_cast<int64_t>(count)
                                            : static_cast<int64_t>(count) * 1000LL;
-                if (task->extended && task->remainingUs < 0) {
-                    // Drift-free periodic InsXTime re-prime
+                uint32_t wakeUp = (task->extended && ptr + 22u <= RAM_SIZE) ? mem_.read32(ptr + 14) : 0u;
+                if (task->extended && wakeUp != 0 && task->remainingUs < 0) {
+                    // Drift-free periodic InsXTime re-prime relative to prior wake-up
                     task->remainingUs = std::max<int64_t>(1, task->remainingUs + delayUs);
                 } else {
                     task->remainingUs = std::max<int64_t>(0, delayUs);
+                }
+                if (task->extended && ptr + 22u <= RAM_SIZE) {
+                    uint32_t nowLo = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count());
+                    mem_.write32(ptr + 14, nowLo ? nowLo : 1u); // tmWakeUp != 0 once primed
                 }
                 task->primedInMicros = inMicros;
                 task->active = true;
@@ -3497,6 +3522,35 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             cpu_.d[0] = 0;
             return true;
         }
+        case 0xA082: { // _DTInstall(A0 = DeferredTaskPtr) -> D0.W = OSErr
+            uint32_t ptr = cpu_.a[0] & 0x00FFFFFFu;
+            if (!ptr || ptr + 20u > RAM_SIZE) {
+                cpu_.d[0] = static_cast<uint32_t>(static_cast<uint16_t>(-50)); // paramErr
+                return true;
+            }
+            int16_t qType = static_cast<int16_t>(mem_.read16(ptr + 4));
+            if (qType != 7 /*dtQType*/) {
+                cpu_.d[0] = static_cast<uint32_t>(static_cast<uint16_t>(-2)); // vTypErr
+                return true;
+            }
+            uint32_t dtAddr = mem_.read32(ptr + 8) & 0x00FFFFFFu;
+            uint32_t dtParam = mem_.read32(ptr + 12);
+            bool exists = false;
+            for (auto& e : dtQueue_) {
+                if (e.taskPtr == ptr) {
+                    e.dtAddr = dtAddr;
+                    e.dtParam = dtParam;
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                dtQueue_.push_back({ptr, dtAddr, dtParam});
+            }
+            syncDTQueueHeader();
+            cpu_.d[0] = 0; // noErr
+            return true;
+        }
         case 0xA05E: { // _NMInstall(A0 = NMRecPtr) -> D0.W = OSErr
             uint32_t ptr = cpu_.a[0] & 0x00FFFFFFu;
             if (!ptr || ptr + 36u > RAM_SIZE) {
@@ -3504,6 +3558,8 @@ bool Toolbox::handleOSTrap(uint16_t op) {
                 return true;
             }
             mem_.write16(ptr + 4, 8); // nmType = 8
+            int16_t nmMark   = static_cast<int16_t>(mem_.read16(ptr + 14));
+            uint32_t nmIcon  = mem_.read32(ptr + 16);
             uint32_t nmSound = mem_.read32(ptr + 20);
             uint32_t nmStr   = mem_.read32(ptr + 24) & 0x00FFFFFFu;
             uint32_t nmResp  = mem_.read32(ptr + 28);
@@ -3520,19 +3576,27 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             }
             std::string msg = (nmStr != 0 && nmStr < RAM_SIZE) ? mem_.readPString(nmStr) : "";
             if (!msg.empty()) lastNotificationText_ = msg;
+            if (nmMark != 0) lastNotificationMark_ = nmMark;
+            if (nmIcon != 0) lastNotificationIcon_ = nmIcon;
 
             bool exists = false;
             for (auto& e : nmQueue_) {
                 if (e.recPtr == ptr) {
                     e.respProc = nmResp;
                     e.message = msg;
+                    e.mark = nmMark;
+                    e.iconHandle = nmIcon;
                     e.fired = false;
                     exists = true;
                     break;
                 }
             }
             if (!exists) {
-                nmQueue_.push_back({ptr, nmResp, msg, false});
+                nmQueue_.push_back({ptr, nmResp, msg, nmMark, nmIcon, false});
+            }
+            for (size_t i = 0; i < nmQueue_.size(); ++i) {
+                uint32_t next = (i + 1 < nmQueue_.size()) ? nmQueue_[i + 1].recPtr : 0u;
+                if (nmQueue_[i].recPtr + 4u <= RAM_SIZE) mem_.write32(nmQueue_[i].recPtr, next);
             }
             cpu_.d[0] = 0; // noErr
             return true;
@@ -3547,9 +3611,14 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             for (auto it = nmQueue_.begin(); it != nmQueue_.end(); ++it) {
                 if (it->recPtr == ptr) {
                     nmQueue_.erase(it);
+                    if (ptr + 4u <= RAM_SIZE) mem_.write32(ptr, 0);
                     removed = true;
                     break;
                 }
+            }
+            for (size_t i = 0; i < nmQueue_.size(); ++i) {
+                uint32_t next = (i + 1 < nmQueue_.size()) ? nmQueue_[i + 1].recPtr : 0u;
+                if (nmQueue_[i].recPtr + 4u <= RAM_SIZE) mem_.write32(nmQueue_[i].recPtr, next);
             }
             cpu_.d[0] = removed ? 0u : static_cast<uint32_t>(static_cast<uint16_t>(-1)); // qErr
             return true;
@@ -17416,6 +17485,96 @@ void Toolbox::pumpVBLTasks() {
     }
 }
 
+void Toolbox::syncDTQueueHeader() {
+    for (size_t i = 0; i < dtQueue_.size(); ++i) {
+        uint32_t tp = dtQueue_[i].taskPtr;
+        if (tp + 4u > RAM_SIZE) continue;
+        uint32_t next = (i + 1 < dtQueue_.size()) ? dtQueue_[i + 1].taskPtr : 0u;
+        mem_.write32(tp + 0, next);
+    }
+    mem_.write16(0x0D92, 0);
+    mem_.write32(0x0D94, dtQueue_.empty() ? 0u : dtQueue_.front().taskPtr);
+    mem_.write32(0x0D98, dtQueue_.empty() ? 0u : dtQueue_.back().taskPtr);
+}
+
+bool Toolbox::callDeferredTaskProc(uint32_t procAddr, uint32_t dtParam, int budget) {
+    procAddr &= 0x00FFFFFFu;
+    if (procAddr < 0x000400u || procAddr + 2u > RAM_SIZE || mem_.read16(procAddr) == 0 ||
+        !guestProcFinishTramp_ || guestProcDepth_ >= 2 || cpu_.halted) {
+        return false;
+    }
+    if (cpu_.a[7] < 0x000800u || cpu_.a[7] > RAM_SIZE - 64u) return false;
+
+    uint32_t savedD[8], savedA[8];
+    for (int i = 0; i < 8; ++i) { savedD[i] = cpu_.d[i]; savedA[i] = cpu_.a[i]; }
+    uint32_t savedPC = cpu_.pc;
+    uint16_t savedSR = cpu_.sr;
+    bool savedYield  = cpu_.yieldRequested;
+    bool savedIdle   = idleYieldFrame_;
+    bool savedHalted = cpu_.halted;
+    std::string savedErr = cpu_.lastError;
+    uint32_t savedTrampRet = trampolineReturnPC_;
+    uint32_t savedPort = currentPort_;
+    uint32_t savedCurrentA5 = mem_.read32(lm::CurrentA5);
+
+    if (cpu_.a[5] == 0 && savedCurrentA5) cpu_.a[5] = savedCurrentA5;
+    if (cpu_.a[5]) mem_.write32(lm::CurrentA5, cpu_.a[5]);
+
+    // Classic Mac OS DeferredTaskProcPtr ABI: A0 = dtAddr, A1 = dtParam; returns via RTS
+    cpu_.a[0] = procAddr;
+    cpu_.a[1] = dtParam;
+    cpu_.push32(guestProcFinishTramp_);
+    cpu_.pc = procAddr;
+    cpu_.yieldRequested = false;
+    cpu_.lastError.clear();
+    guestProcDepth_++;
+    bool prevReturned = guestProcReturned_;
+    guestProcReturned_ = false;
+
+    int remaining = std::max(1000, budget);
+    while (!guestProcReturned_ && !cpu_.halted && remaining > 0) {
+        int ran = cpu_.run(std::min(remaining, 8192));
+        remaining -= ran;
+        if (ran == 0) break;
+    }
+
+    bool ok = guestProcReturned_ && !cpu_.halted && cpu_.lastError.empty();
+    guestProcReturned_ = prevReturned;
+    guestProcDepth_--;
+
+    for (int i = 0; i < 8; ++i) { cpu_.d[i] = savedD[i]; cpu_.a[i] = savedA[i]; }
+    cpu_.pc = savedPC;
+    cpu_.sr = savedSR;
+    cpu_.yieldRequested = savedYield;
+    idleYieldFrame_ = savedIdle;
+    cpu_.halted = savedHalted;
+    cpu_.lastError = savedErr;
+    trampolineReturnPC_ = savedTrampRet;
+    mem_.write32(lm::CurrentA5, savedCurrentA5);
+    if (currentPort_ != savedPort) {
+        currentPort_ = savedPort;
+        if (qdGlobalsPtr_ && currentPort_) mem_.write32(qdGlobalsPtr_, currentPort_);
+        if (currentPort_) syncQuickDrawFromPort(currentPort_);
+    }
+    return ok;
+}
+
+void Toolbox::pumpDeferredTasks() {
+    if (dtQueue_.empty() || guestProcDepth_ > 0 || cpu_.halted) return;
+    std::vector<DeferredTaskEntry> snapshot;
+    snapshot.swap(dtQueue_);
+    for (const auto& e : snapshot) {
+        if (e.taskPtr + 4u <= RAM_SIZE) mem_.write32(e.taskPtr, 0);
+    }
+    syncDTQueueHeader();
+    for (const auto& e : snapshot) {
+        if (!appRunning_ || cpu_.halted) break;
+        if (callDeferredTaskProc(e.dtAddr, e.dtParam)) {
+            dtRunCount_++;
+        }
+    }
+}
+
 bool Toolbox::isSpeechActive(const SpeechChannelRec& ch) const {
     return ch.paused || (ch.busyUntilTick > ticks_);
 }
@@ -19233,7 +19392,9 @@ void Toolbox::callControlActionProc(uint32_t procAddr, uint32_t ctrlHandle, int1
 
 void Toolbox::callTimeMgrProc(uint32_t procAddr, uint32_t tmTaskPtr) {
     procAddr &= 0x00FFFFFFu;
-    if (!procAddr || !tmFinishTramp_ || tmDepth_ > 0 || cpu_.halted) return;
+    if (procAddr < 0x000400u || procAddr + 2u > RAM_SIZE || mem_.read16(procAddr) == 0 ||
+        !tmFinishTramp_ || tmDepth_ > 0 || cpu_.halted) return;
+    if (cpu_.a[7] < 0x000800u || cpu_.a[7] > RAM_SIZE - 64u) return;
 
     uint32_t savedD[8], savedA[8];
     for (int i = 0; i < 8; ++i) { savedD[i] = cpu_.d[i]; savedA[i] = cpu_.a[i]; }
@@ -19241,13 +19402,21 @@ void Toolbox::callTimeMgrProc(uint32_t procAddr, uint32_t tmTaskPtr) {
     uint16_t savedSR = cpu_.sr;
     bool savedYield = cpu_.yieldRequested;
     bool savedIdle = idleYieldFrame_;
+    bool savedHalted = cpu_.halted;
+    std::string savedErr = cpu_.lastError;
     uint32_t savedTrampRet = trampolineReturnPC_;
+    uint32_t savedPort = currentPort_;
+    uint32_t savedCurrentA5 = mem_.read32(lm::CurrentA5);
+
+    if (cpu_.a[5] == 0 && savedCurrentA5) cpu_.a[5] = savedCurrentA5;
+    if (cpu_.a[5]) mem_.write32(lm::CurrentA5, cpu_.a[5]);
 
     // Classic Mac OS Time Manager interrupt routine ABI: A1 = pointer to TMTask record, returns via RTS!
     cpu_.a[1] = tmTaskPtr & 0x00FFFFFFu;
     cpu_.push32(tmFinishTramp_);
     cpu_.pc = procAddr;
     cpu_.yieldRequested = false;
+    cpu_.lastError.clear();
     tmDepth_++;
     tmReturned_ = false;
 
@@ -19264,7 +19433,15 @@ void Toolbox::callTimeMgrProc(uint32_t procAddr, uint32_t tmTaskPtr) {
     cpu_.sr = savedSR;
     cpu_.yieldRequested = savedYield;
     idleYieldFrame_ = savedIdle;
+    cpu_.halted = savedHalted;
+    cpu_.lastError = savedErr;
     trampolineReturnPC_ = savedTrampRet;
+    mem_.write32(lm::CurrentA5, savedCurrentA5);
+    if (currentPort_ != savedPort) {
+        currentPort_ = savedPort;
+        if (qdGlobalsPtr_ && currentPort_) mem_.write32(qdGlobalsPtr_, currentPort_);
+        if (currentPort_) syncQuickDrawFromPort(currentPort_);
+    }
 }
 
 void Toolbox::pumpTimeManagerTasks() {
@@ -19273,6 +19450,10 @@ void Toolbox::pumpTimeManagerTasks() {
     std::vector<uint32_t> due;
     for (auto& t : tmTasks_) {
         if (!t.active) continue;
+        if (!t.taskPtr || t.taskPtr + 14u > RAM_SIZE) {
+            t.active = false;
+            continue;
+        }
         t.remainingUs -= kFrameUs;
         if (t.remainingUs <= 0) {
             t.active = false;
@@ -23062,7 +23243,9 @@ int16_t Toolbox::invokeAEHandlerProc(uint32_t procAddr, uint32_t aePtr, uint32_t
 // --- Notification Manager helpers ---
 void Toolbox::invokeNMResponseProc(uint32_t procAddr, uint32_t nmRecPtr) {
     procAddr &= 0x00FFFFFFu;
-    if (!procAddr || !nmFinishTramp_ || nmDepth_ > 0 || cpu_.halted) return;
+    if (procAddr < 0x000400u || procAddr + 2u > RAM_SIZE || mem_.read16(procAddr) == 0 ||
+        !nmFinishTramp_ || nmDepth_ > 0 || cpu_.halted) return;
+    if (cpu_.a[7] < 0x000800u || cpu_.a[7] > RAM_SIZE - 64u) return;
 
     uint32_t savedD[8], savedA[8];
     for (int i = 0; i < 8; ++i) { savedD[i] = cpu_.d[i]; savedA[i] = cpu_.a[i]; }
@@ -23070,7 +23253,14 @@ void Toolbox::invokeNMResponseProc(uint32_t procAddr, uint32_t nmRecPtr) {
     uint16_t savedSR = cpu_.sr;
     bool savedYield = cpu_.yieldRequested;
     bool savedIdle  = idleYieldFrame_;
+    bool savedHalted = cpu_.halted;
+    std::string savedErr = cpu_.lastError;
     uint32_t savedTrampRet = trampolineReturnPC_;
+    uint32_t savedPort = currentPort_;
+    uint32_t savedCurrentA5 = mem_.read32(lm::CurrentA5);
+
+    if (cpu_.a[5] == 0 && savedCurrentA5) cpu_.a[5] = savedCurrentA5;
+    if (cpu_.a[5]) mem_.write32(lm::CurrentA5, cpu_.a[5]);
 
     // Pascal ABI: PROCEDURE MyResponse(nmReqPtr: NMRecPtr);
     cpu_.push32(nmRecPtr & 0x00FFFFFFu);
@@ -23078,6 +23268,7 @@ void Toolbox::invokeNMResponseProc(uint32_t procAddr, uint32_t nmRecPtr) {
 
     cpu_.pc = procAddr;
     cpu_.yieldRequested = false;
+    cpu_.lastError.clear();
     nmDepth_++;
     nmReturned_ = false;
 
@@ -23094,7 +23285,15 @@ void Toolbox::invokeNMResponseProc(uint32_t procAddr, uint32_t nmRecPtr) {
     cpu_.sr = savedSR;
     cpu_.yieldRequested = savedYield;
     idleYieldFrame_ = savedIdle;
+    cpu_.halted = savedHalted;
+    cpu_.lastError = savedErr;
     trampolineReturnPC_ = savedTrampRet;
+    mem_.write32(lm::CurrentA5, savedCurrentA5);
+    if (currentPort_ != savedPort) {
+        currentPort_ = savedPort;
+        if (qdGlobalsPtr_ && currentPort_) mem_.write32(qdGlobalsPtr_, currentPort_);
+        if (currentPort_) syncQuickDrawFromPort(currentPort_);
+    }
 }
 
 void Toolbox::pumpNotifications() {

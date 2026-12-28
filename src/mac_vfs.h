@@ -285,6 +285,7 @@ private:
     int16_t pbGetCatInfo(uint32_t pb, Memory& mem);
     int16_t pbSetCatInfo(uint32_t pb, Memory& mem);
     int16_t pbCatMove(uint32_t pb, Memory& mem);
+    int16_t pbCatSearch(uint32_t pb, Memory& mem);
     int16_t pbOpenFork(uint32_t pb, bool isHFS, bool isResFork, Memory& mem);
     int16_t pbGetVolParms(uint32_t pb, Memory& mem);
     int16_t pbMakeFSSpec(uint32_t pb, Memory& mem);

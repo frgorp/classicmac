@@ -179,6 +179,7 @@ static std::string sanitizeMenuLabel(const std::string& raw) {
 struct ClassicMenus {
     MenuHandle bookmarks = nullptr;
     MenuHandle history = nullptr;
+    MenuHandle window = nullptr;
 };
 
 static ClassicMenus setupClassicMenus() {
@@ -225,7 +226,7 @@ static ClassicMenus setupClassicMenus() {
     InsertMenu(mWindow, 0);
 
     DrawMenuBar();
-    return {mBook, mHistory};
+    return {mBook, mHistory, mWindow};
 }
 
 // Blit our software QuickDraw 24-bit RGB framebuffer into a native 32-bit ARGB GWorld
@@ -406,6 +407,7 @@ int main() {
     ClassicMenus menus = setupClassicMenus();
     MenuHandle mBookmarks = menus.bookmarks;
     MenuHandle mHistory   = menus.history;
+    MenuHandle mWindow    = menus.window;
 
     // Offscreen MacWeb rendering engine (Hi-Res 1024x684 backing store for smooth resizing)
     mac::Memory emuMem;
@@ -611,6 +613,28 @@ int main() {
     short unzoomedW = winW;
     short unzoomedH = winH;
 
+    int windowTabMenuItems = 0;
+    auto rebuildWindowMenu = [&]() {
+        if (!mWindow) return;
+        for (int i = 0; i < windowTabMenuItems; ++i) {
+            DeleteMenuItem(mWindow, 3);
+        }
+        windowTabMenuItems = 0;
+        if (tabs.empty()) return;
+        Str255 sep;
+        copyStrToPStr("(-", sep);
+        AppendMenu(mWindow, sep);
+        ++windowTabMenuItems;
+        for (size_t i = 0; i < tabs.size(); ++i) {
+            std::string prefix = (static_cast<int>(i) == activeTab) ? "* " : "  ";
+            std::string label = prefix + std::to_string(i + 1) + ". " + tabs[i].title;
+            Str255 ps;
+            copyStrToPStr(sanitizeMenuLabel(label), ps);
+            AppendMenu(mWindow, ps);
+            ++windowTabMenuItems;
+        }
+    };
+
     auto syncCurrentTabMeta = [&]() {
         if (activeTab >= 0 && activeTab < static_cast<int>(tabs.size())) {
             tabs[static_cast<size_t>(activeTab)].url = web.currentUrl();
@@ -620,7 +644,9 @@ int main() {
             tabs[static_cast<size_t>(activeTab)].scrollY = web.scrollY();
             tabs[static_cast<size_t>(activeTab)].zoom = zoomLevel;
         }
+        rebuildWindowMenu();
     };
+    rebuildWindowMenu();
 
     auto syncUrlBar = [&]() {
         const std::string& u = web.currentUrl();
@@ -949,6 +975,11 @@ int main() {
             } else if (item == 2) {
                 applyWindowSize(720, 520);
                 windowZoomed = false;
+            } else if (item >= 4) {
+                int tabIdx = static_cast<int>(item) - 4;
+                if (tabIdx >= 0 && tabIdx < static_cast<int>(tabs.size())) {
+                    switchToTab(tabIdx);
+                }
             }
         }
         HiliteMenu(0);
