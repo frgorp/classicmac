@@ -255,6 +255,12 @@ TEST(MemInspectorTest, HexDumpWriteAndSearch) {
     ASSERT_TRUE(MemInspector::parseHexAddress("0x000910", addr));
     EXPECT_EQ(addr, 0x000910u);
 
+    uint32_t regVal = 0;
+    ASSERT_TRUE(MemInspector::parseHexU32("DEADBEEF", regVal));
+    EXPECT_EQ(regVal, 0xDEADBEEFu);
+    ASSERT_TRUE(MemInspector::parseHexU32("$CAFEBABE", regVal));
+    EXPECT_EQ(regVal, 0xCAFEBABEu);
+
     std::string msg;
     EXPECT_EQ(MemInspector::writeMemory(mem, 0x030000, MemWriteKind::HexBytes, "DE AD BE EF", msg), 4u);
     EXPECT_EQ(mem.read32(0x030000), 0xDEADBEEFu);

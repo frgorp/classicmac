@@ -612,7 +612,7 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
     // Only route mouse/keyboard to the emulated Mac when targeted at our main window
     uint32_t mainId = window_ ? SDL_GetWindowID(window_) : 0;
 
-    if (ev.type == SDL_KEYDOWN && ev.key.windowID == mainId) {
+    if (ev.type == SDL_KEYDOWN) {
         SDL_Keycode sym = ev.key.keysym.sym;
         Uint16 mod = ev.key.keysym.mod;
         bool ctrl  = (mod & KMOD_CTRL) != 0;
@@ -620,13 +620,14 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
         bool shift = (mod & KMOD_SHIFT) != 0;
         bool gui   = (mod & KMOD_GUI) != 0;
 
-        // Global Host Shortcuts (always active unless typing inside an ImGui text field!)
+        // Global Host & Debug Shortcuts (active from ANY window — main or popped-out tool window —
+        // whenever not typing inside an ImGui text input!)
         if (!io.WantTextInput) {
             if (ctrl && !alt) {
                 if (sym == SDLK_o) { triggerOpenMacFile(); return; }
                 if (sym == SDLK_q) { running_ = false; return; }
-                if (sym == SDLK_k) { desktop_.forceQuitApp(); return; }
-                if (sym == SDLK_r) { desktop_.reset(false); audio_.playStartupChime(); return; }
+                if (sym == SDLK_k) { desktop_.forceQuitApp(); cpuPaused_ = false; return; }
+                if (sym == SDLK_r) { desktop_.reset(false); cpuPaused_ = false; audio_.playStartupChime(); return; }
                 if (sym == SDLK_m) {
                     desktop_.setColorMode(!desktop_.colorMode());
                     if (desktop_.isRunning68kApp()) tb_.drawAppChrome();
@@ -636,15 +637,20 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
                     if (!desktop_.isRunning68kApp()) desktop_.setHiResMode(!desktop_.hiResMode());
                     return;
                 }
-                if (sym == SDLK_g) { showShaderWin_ = !showShaderWin_; return; }
-                if (sym == SDLK_d) { showDebugWin_ = !showDebugWin_; return; }
-                if (sym == SDLK_e) { showMemWin_ = !showMemWin_; return; }
+                if (sym == SDLK_g) { showShaderWin_ = !showShaderWin_; if (showShaderWin_) focusShaderWin_ = true; return; }
+                if (sym == SDLK_d) { showDebugWin_ = !showDebugWin_; if (showDebugWin_) focusDebugWin_ = true; return; }
+                if (sym == SDLK_e) { showMemWin_ = !showMemWin_; if (showMemWin_) focusMemWin_ = true; return; }
                 if (sym == SDLK_EQUALS || sym == SDLK_PLUS || sym == SDLK_KP_PLUS) { zoomWindowBy(1.25); return; }
                 if (sym == SDLK_MINUS || sym == SDLK_KP_MINUS) { zoomWindowBy(0.8); return; }
             }
             if (sym == SDLK_F5) { cpuPaused_ = !cpuPaused_; return; }
+            if (showDebugWin_ && desktop_.isRunning68kApp() && !cpu_.halted) {
+                if (sym == SDLK_F10) { cpuPaused_ = true; cpu_.step(); qd_.drawDesktopCorners(); return; }
+                if (sym == SDLK_F11) { cpuPaused_ = true; cpu_.run(10); qd_.drawDesktopCorners(); return; }
+            }
         }
 
+        if (ev.key.windowID != mainId) return;
         if (io.WantCaptureKeyboard) return;
 
         // Special & navigation keys -> exact Classic Macintosh ASCII codes!
@@ -747,11 +753,11 @@ void ClassicMacApp::renderMainMenuBar() {
     if (ImGui::BeginMenu("Emulator")) {
         if (ImGui::MenuItem("Open Mac App or Disk Image...", "Ctrl+O")) triggerOpenMacFile();
         if (ImGui::BeginMenu("Launch 68k Demo")) {
-            if (ImGui::MenuItem("MacWeb Browser (68000)")) desktop_.launchBuiltin68kApp("browser");
-            if (ImGui::MenuItem("Bounce (68000)")) desktop_.launchBuiltin68kApp("bounce");
-            if (ImGui::MenuItem("QuickDraw Showcase (68000)")) desktop_.launchBuiltin68kApp("qd");
-            if (ImGui::MenuItem("Moire Art (68000)")) desktop_.launchBuiltin68kApp("moire");
-            if (ImGui::MenuItem("Hello Macintosh (68000)")) desktop_.launchBuiltin68kApp("hello");
+            if (ImGui::MenuItem("MacWeb Browser (68000)")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("browser"); }
+            if (ImGui::MenuItem("Bounce (68000)")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("bounce"); }
+            if (ImGui::MenuItem("QuickDraw Showcase (68000)")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("qd"); }
+            if (ImGui::MenuItem("Moire Art (68000)")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("moire"); }
+            if (ImGui::MenuItem("Hello Macintosh (68000)")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("hello"); }
             ImGui::EndMenu();
         }
         if (ImGui::MenuItem("Force Quit 68k App", "Ctrl+K", false, desktop_.isRunning68kApp())) {
@@ -779,7 +785,9 @@ void ClassicMacApp::renderMainMenuBar() {
             desktop_.setHiResMode(hiRes);
         }
         ImGui::Separator();
-        ImGui::MenuItem("GPU Shader Modifiers...", "Ctrl+G", &showShaderWin_);
+        if (ImGui::MenuItem("GPU Shader Modifiers...", "Ctrl+G", &showShaderWin_) && showShaderWin_) {
+            focusShaderWin_ = true;
+        }
         if (ImGui::MenuItem("Classic CRT Shader Preset")) shaders_.applyClassicCRTPreset();
         if (ImGui::MenuItem("Clean (No Shaders)")) shaders_.resetAll();
         ImGui::Separator();
@@ -820,8 +828,12 @@ void ClassicMacApp::renderMainMenuBar() {
     }
 
     if (ImGui::BeginMenu("Debug")) {
-        ImGui::MenuItem("68000 CPU & Registers...", "Ctrl+D", &showDebugWin_);
-        ImGui::MenuItem("Main Memory Viewer & Editor...", "Ctrl+E", &showMemWin_);
+        if (ImGui::MenuItem("68000 CPU & Registers...", "Ctrl+D", &showDebugWin_) && showDebugWin_) {
+            focusDebugWin_ = true;
+        }
+        if (ImGui::MenuItem("Main Memory Viewer & Editor...", "Ctrl+E", &showMemWin_) && showMemWin_) {
+            focusMemWin_ = true;
+        }
         ImGui::Separator();
         ImGui::MenuItem("Pause 68k CPU", "F5", &cpuPaused_);
         ImGui::EndMenu();
@@ -852,7 +864,15 @@ void ClassicMacApp::renderStatusBar(int winW, int winH) {
 
 void ClassicMacApp::renderShaderWindow() {
     if (!showShaderWin_) return;
-    ImGui::SetNextWindowSize(ImVec2(500, 400), ImGuiCond_FirstUseEver);
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    float initW = std::min(500.0f, std::max(360.0f, vp->Size.x - 48.0f));
+    float initH = std::min(400.0f, std::max(280.0f, vp->Size.y - 72.0f));
+    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + 28.0f, vp->Pos.y + 38.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(initW, initH), ImGuiCond_FirstUseEver);
+    if (focusShaderWin_) {
+        ImGui::SetNextWindowFocus();
+        focusShaderWin_ = false;
+    }
     if (!ImGui::Begin("GPU Shader Modifiers (OpenGL GLSL)", &showShaderWin_)) {
         ImGui::End();
         return;
@@ -909,23 +929,78 @@ void ClassicMacApp::renderShaderWindow() {
 
 void ClassicMacApp::renderDebuggerWindow() {
     if (!showDebugWin_) return;
-    ImGui::SetNextWindowSize(ImVec2(760, 520), ImGuiCond_FirstUseEver);
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    float initW = std::min(760.0f, std::max(460.0f, vp->Size.x - 48.0f));
+    float initH = std::min(540.0f, std::max(320.0f, vp->Size.y - 72.0f));
+    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + 24.0f, vp->Pos.y + 36.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(initW, initH), ImGuiCond_FirstUseEver);
+    if (focusDebugWin_) {
+        ImGui::SetNextWindowFocus();
+        focusDebugWin_ = false;
+    }
     if (!ImGui::Begin("68000 CPU State, Registers & Trap Monitor", &showDebugWin_)) {
         ImGui::End();
         return;
     }
 
-    if (ImGui::Button(cpuPaused_ ? "Resume" : "Pause")) cpuPaused_ = !cpuPaused_;
+    bool appActive = desktop_.isRunning68kApp();
+    if (!appActive) {
+        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.35f, 1.0f),
+                           "Mac OS 7.5.5 HLE Desktop active (68000 CPU is idle until a 68k app runs).");
+        ImGui::TextDisabled("Quick-launch a 68000 app to inspect live registers, stepping, and A-line traps:");
+        if (ImGui::SmallButton("Launch Bounce")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("bounce"); }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Launch MacWeb (68k)")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("browser"); }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Launch QuickDraw")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("qd"); }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Launch Moire")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("moire"); }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Launch Hello")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("hello"); }
+        ImGui::Separator();
+    }
+
+    if (ImGui::Button(cpuPaused_ ? "Resume (F5)" : "Pause (F5)")) cpuPaused_ = !cpuPaused_;
     ImGui::SameLine();
-    if (ImGui::Button("Step 1")) { cpuPaused_ = true; if (!cpu_.halted) cpu_.step(); }
+    if (ImGui::Button("Step 1 (F10)")) {
+        cpuPaused_ = true;
+        if (appActive && !cpu_.halted) { cpu_.step(); qd_.drawDesktopCorners(); }
+    }
     ImGui::SameLine();
-    if (ImGui::Button("Step 10")) { cpuPaused_ = true; if (!cpu_.halted) cpu_.run(10); }
+    if (ImGui::Button("Step 10 (F11)")) {
+        cpuPaused_ = true;
+        if (appActive && !cpu_.halted) { cpu_.run(10); qd_.drawDesktopCorners(); }
+    }
     ImGui::SameLine();
-    if (ImGui::Button("Step 100")) { cpuPaused_ = true; if (!cpu_.halted) cpu_.run(100); }
+    if (ImGui::Button("Step 100")) {
+        cpuPaused_ = true;
+        if (appActive && !cpu_.halted) { cpu_.run(100); qd_.drawDesktopCorners(); }
+    }
     ImGui::SameLine();
-    if (ImGui::Button("Force Quit App")) desktop_.forceQuitApp();
+    if (ImGui::Button("Next Trap")) {
+        cpuPaused_ = true;
+        if (appActive && !cpu_.halted) {
+            size_t before = tb_.trapLog().size();
+            uint32_t lastPc = before ? tb_.trapLog().back().pc : 0xFFFFFFFFu;
+            for (int i = 0; i < 4096 && !cpu_.halted && desktop_.isRunning68kApp(); ++i) {
+                cpu_.step();
+                if (tb_.trapLog().size() != before ||
+                    (!tb_.trapLog().empty() && tb_.trapLog().back().pc != lastPc)) {
+                    break;
+                }
+            }
+            qd_.drawDesktopCorners();
+        }
+    }
     ImGui::SameLine();
-    if (ImGui::Button("Memory Viewer...")) showMemWin_ = true;
+    if (ImGui::Button("Force Quit App")) { desktop_.forceQuitApp(); cpuPaused_ = false; }
+    ImGui::SameLine();
+    if (ImGui::Button("Mem @ PC")) {
+        memViewAddr_ = (cpu_.pc & 0x00FFFFFFu) & ~0xFu;
+        std::snprintf(memJumpHex_, sizeof(memJumpHex_), "%06X", memViewAddr_);
+        showMemWin_ = true;
+        focusMemWin_ = true;
+    }
     ImGui::SameLine();
     if (ImGui::Button("Clear Log")) tb_.clearTrapLog();
 
@@ -937,11 +1012,11 @@ void ClassicMacApp::renderDebuggerWindow() {
     ImGui::Combo("Reg", &editRegIdx_, kRegNames, 18);
     ImGui::SameLine();
     ImGui::SetNextItemWidth(110.0f);
-    ImGui::InputText("Hex", editRegHex_, sizeof(editRegHex_));
+    bool regEnter = ImGui::InputText("Hex", editRegHex_, sizeof(editRegHex_), ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
-    if (ImGui::Button("Set Reg")) {
+    if (ImGui::Button("Set Reg") || regEnter) {
         uint32_t v = 0;
-        if (MemInspector::parseHexAddress(editRegHex_, v)) {
+        if (MemInspector::parseHexU32(editRegHex_, v)) {
             if (editRegIdx_ < 8) cpu_.d[editRegIdx_] = v;
             else if (editRegIdx_ < 16) cpu_.a[editRegIdx_ - 8] = v;
             else if (editRegIdx_ == 16) cpu_.pc = v & 0x00FFFFFFu;
@@ -957,13 +1032,23 @@ void ClassicMacApp::renderDebuggerWindow() {
         ImGui::SameLine();
         ImGui::TextDisabled("%s", regEditStatus_.c_str());
     }
+    if (!cpu_.lastError.empty()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "CPU Notice: %s", cpu_.lastError.c_str());
+    }
     ImGui::Separator();
 
     // Left column: Registers + Live Disassembly; Right column: A-Line Trap Log
     ImGui::BeginChild("##DbgLeft", ImVec2(ImGui::GetContentRegionAvail().x * 0.52f, 0), true);
+    const char* stateStr = !appActive ? "IDLE (HLE Desktop)"
+                         : (cpuPaused_ ? "PAUSED" : (cpu_.halted ? "HALTED" : "RUNNING"));
     ImGui::Text("State: %s   |   Instrs: %llu",
-                cpuPaused_ ? "PAUSED" : (cpu_.halted ? "HALTED" : "RUNNING"),
+                stateStr,
                 static_cast<unsigned long long>(cpu_.totalInstructions));
+    if (appActive) {
+        ImGui::TextDisabled("App: %s  |  Clock: %s",
+                            tb_.currentAppName().c_str(),
+                            tb_.isSpeedUnlocked() ? "HRES Unlocked" : "16 MHz Classic");
+    }
     ImGui::Text("PC = $%06X   SR = $%04X  [%c%c%c%c%c%c]",
                 cpu_.pc & 0x00FFFFFFu, cpu_.sr,
                 (cpu_.sr & sr::S) ? 'S' : 'U',
@@ -1002,7 +1087,15 @@ void ClassicMacApp::renderDebuggerWindow() {
 
 void ClassicMacApp::renderMemoryWindow() {
     if (!showMemWin_) return;
-    ImGui::SetNextWindowSize(ImVec2(780, 520), ImGuiCond_FirstUseEver);
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    float initW = std::min(780.0f, std::max(480.0f, vp->Size.x - 48.0f));
+    float initH = std::min(520.0f, std::max(320.0f, vp->Size.y - 72.0f));
+    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + 44.0f, vp->Pos.y + 52.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(initW, initH), ImGuiCond_FirstUseEver);
+    if (focusMemWin_) {
+        ImGui::SetNextWindowFocus();
+        focusMemWin_ = false;
+    }
     if (!ImGui::Begin("Main Memory Viewer & Live Editor (4 MB Mac RAM)", &showMemWin_)) {
         ImGui::End();
         return;
@@ -1100,8 +1193,28 @@ void ClassicMacApp::renderMemoryWindow() {
             auto kind = static_cast<MemWriteKind>(std::clamp(memWriteKind_, 0, 4));
             size_t n = MemInspector::writeMemory(mem_, addr, kind, memWriteVal_, msg);
             memStatus_ = msg;
-            if (n > 0 && (addr < memViewAddr_ || addr >= memViewAddr_ + 22 * 16)) {
-                jumpTo(addr);
+            if (n > 0) {
+                // Mirror direct writes into ScrnBase RAM onto the Color QuickDraw buffer too
+                // so live framebuffer edits appear immediately in Color mode!
+                uint32_t fbStart = mem_.screenBase();
+                uint32_t fbEnd = fbStart + mem_.screenSize();
+                uint32_t rowBytes = mem_.screenRowBytes();
+                for (size_t i = 0; i < n; ++i) {
+                    uint32_t curA = (addr + static_cast<uint32_t>(i)) & 0x00FFFFFFu;
+                    if (curA >= fbStart && curA < fbEnd && rowBytes > 0) {
+                        uint32_t off = curA - fbStart;
+                        int y = static_cast<int>(off / rowBytes);
+                        int xBase = static_cast<int>((off % rowBytes) * 8);
+                        uint8_t byteVal = mem_.read8(curA);
+                        for (int bit = 0; bit < 8; ++bit) {
+                            bool black = (byteVal & (0x80u >> bit)) != 0;
+                            qd_.setPixelRGBGlobal(xBase + bit, y, black ? RGBColor{0, 0, 0} : RGBColor{255, 255, 255});
+                        }
+                    }
+                }
+                if (addr < memViewAddr_ || addr >= memViewAddr_ + 22 * 16) {
+                    jumpTo(addr);
+                }
             }
         }
     }
@@ -1237,6 +1350,7 @@ int ClassicMacApp::run() {
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+    SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
 
     int pad = bezel_ ? 32 : 0;
     int initW = static_cast<int>(SCREEN_WIDTH) * scale_ + pad;

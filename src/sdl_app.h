@@ -89,10 +89,13 @@ private:
     int menuBarH_ = 22;
     int statusBarH_ = 22;
 
-    // Separate ImGui tool window visibility
+    // Separate ImGui tool window visibility & focus requests
     bool showShaderWin_ = false;
     bool showDebugWin_ = false;
     bool showMemWin_ = false;
+    bool focusShaderWin_ = false;
+    bool focusDebugWin_ = false;
+    bool focusMemWin_ = false;
 
     // Debugger window state
     int editRegIdx_ = 0;

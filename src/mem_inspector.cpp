@@ -5,7 +5,7 @@
 
 namespace mac {
 
-bool MemInspector::parseHexAddress(const std::string& text, uint32_t& outAddr) {
+bool MemInspector::parseHexU32(const std::string& text, uint32_t& outVal) {
     size_t i = 0;
     while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
     if (i >= text.size()) return false;
@@ -28,6 +28,13 @@ bool MemInspector::parseHexAddress(const std::string& text, uint32_t& outAddr) {
         ++i;
     }
     if (!any) return false;
+    outVal = val;
+    return true;
+}
+
+bool MemInspector::parseHexAddress(const std::string& text, uint32_t& outAddr) {
+    uint32_t val = 0;
+    if (!parseHexU32(text, val)) return false;
     outAddr = val & 0x00FFFFFFu;
     return true;
 }
@@ -135,26 +142,11 @@ size_t MemInspector::writeMemory(Memory& mem, uint32_t addr, MemWriteKind kind,
             return 2;
         }
         case MemWriteKind::Long32BE: {
-            // Allow full 32-bit hex value
-            std::vector<uint8_t> tmp;
             uint32_t val = 0;
-            size_t i = 0;
-            while (i < valueText.size() && std::isspace(static_cast<unsigned char>(valueText[i]))) ++i;
-            if (i < valueText.size() && valueText[i] == '$') ++i;
-            else if (i + 1 < valueText.size() && valueText[i] == '0' && (valueText[i + 1] == 'x' || valueText[i + 1] == 'X')) i += 2;
-            if (i >= valueText.size()) { statusMsg = "Invalid 32-bit hex value."; return 0; }
-            bool any = false;
-            while (i < valueText.size() && !std::isspace(static_cast<unsigned char>(valueText[i]))) {
-                unsigned char ch = static_cast<unsigned char>(valueText[i]);
-                int d = (ch >= '0' && ch <= '9') ? (ch - '0')
-                      : (ch >= 'a' && ch <= 'f') ? (10 + ch - 'a')
-                      : (ch >= 'A' && ch <= 'F') ? (10 + ch - 'A') : -1;
-                if (d < 0) { statusMsg = "Invalid 32-bit hex value."; return 0; }
-                val = (val << 4) | static_cast<uint32_t>(d);
-                any = true;
-                ++i;
+            if (!parseHexU32(valueText, val)) {
+                statusMsg = "Invalid 32-bit hex value.";
+                return 0;
             }
-            if (!any) { statusMsg = "Invalid 32-bit hex value."; return 0; }
             mem.write32(addr, val);
             std::snprintf(buf, sizeof(buf), "Wrote long $%08X (BE) to $%06X.", val, addr);
             statusMsg = buf;

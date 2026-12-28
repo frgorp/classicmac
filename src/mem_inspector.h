@@ -17,8 +17,11 @@ enum class MemWriteKind {
 
 class MemInspector {
 public:
-    // Parse a hex address string (accepts optional "0x" or "$")
+    // Parse a 24-bit hex address string (accepts optional "0x" or "$")
     static bool parseHexAddress(const std::string& text, uint32_t& outAddr);
+
+    // Parse a full 32-bit hex integer (accepts optional "0x" or "$", does not mask to 24 bits)
+    static bool parseHexU32(const std::string& text, uint32_t& outVal);
 
     // Parse space/comma separated hex bytes (e.g. "4E 71 FF 00" or "4E71FF00")
     static bool parseHexBytes(const std::string& text, std::vector<uint8_t>& outBytes);
