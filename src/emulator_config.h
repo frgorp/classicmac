@@ -91,6 +91,12 @@ struct EmulatorConfig {
     std::string chooserDriver = "LaserWriter 8";
     std::string chooserDevice = "LaserWriter Pro 630";
 
+    // [sharing] (Mac OS 7.5.5 Sharing Setup control panel)
+    std::string owner_name = "Macintosh User";
+    std::string macintosh_name = "Macintosh";
+    bool file_sharing = false;
+    bool program_linking = false;
+
     // Load settings from an INI file. Returns true if the file existed and was parsed.
     bool loadFromFile(const std::string& path);
 

@@ -7404,5 +7404,396 @@ TEST(ToolboxAppsTest, MultiFlavorScrapManagerRoundTrip68k) {
     EXPECT_EQ(mem.readPString(mem.read32(mem.read32(at(INFO2)) + 12)), "Clipboard File");
 }
 
+TEST(ToolboxAppsTest, DialogManagerExtendedControlsAndGuestModalFilter68k) {
+    // Verifies Sprint 17 Dialog Manager (_DialogDispatch 0xAA68 & _ModalDialog 0xA991):
+    // CountDITL, AppendDITL (appendDITLBottom), ShortenDITL, GetStdFilterProc,
+    // SetDialogDefaultItem, SetDialogCancelItem, SetDialogTracksCursor, FindDItem,
+    // StdFilterProc (Return->defaultItem, Cmd+.->cancelItem), and guest 68k ModalFilterProc!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t DLG = -100, CNT1 = -104, CNT2 = -106, CNT3 = -108;
+    constexpr int16_t STDF = -114, E_STDF = -116, E_DEF = -118, E_CAN = -120, E_TRK = -122;
+    constexpr int16_t HIT1 = -124, HIT2 = -126, HIT3 = -128, FITEM1 = -130, FITEM2 = -132;
+    constexpr int16_t EXTRA_H = -138, WIN_H1 = -140, WIN_H2 = -142;
+
+    M68kAsm a;
+    auto dd = [&](uint16_t d0) { a.moveW_imm_d(static_cast<int16_t>(d0), 0); a.trap(0xAA68); };
+    a.pea_a5(-4); a.trap(0xA86E);
+    a.trap(0xA912); // _InitWindows
+
+    // GetNewDialog(128, 0, -1)
+    a.clrL_to_sp(); a.moveW_imm_to_sp(128); a.clrL_to_sp(); a.moveL_imm_to_sp(0xFFFFFFFFu);
+    a.trap(0xA97C); a.moveL_from_sp(6); a.moveL_d_a5(6, DLG); // D6 = dlgPtr
+
+    // Initial CountDITL (2) & window height
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); dd(0x0200); a.moveW_from_sp(0); a.moveW_d_a5(0, CNT1);
+    a.moveL_d_to_sp(6); a.moveL_from_sp(0); // dummy? No, read portRect.bottom at +20(A0)
+    a.emit16(0x2046); // MOVEA.L D6,A0
+    a.emit16(0x3B68); a.emit16(20); a.emit16(static_cast<uint16_t>(WIN_H1));
+
+    // Load DITL 129 handle and AppendDITL(dlg, h, appendDITLBottom=2)
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("DITL")); a.moveW_imm_to_sp(129); a.trap(0xA9A0);
+    a.moveL_from_sp(5); a.moveL_d_a5(5, EXTRA_H);
+    a.moveL_d_to_sp(6); a.moveL_d_to_sp(5); a.moveW_imm_to_sp(2); dd(0x0502);
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); dd(0x0200); a.moveW_from_sp(0); a.moveW_d_a5(0, CNT2); // 4
+    a.emit16(0x2046);
+    a.emit16(0x3B68); a.emit16(20); a.emit16(static_cast<uint16_t>(WIN_H2));
+
+    // ShortenDITL(dlg, 1) -> 3
+    a.moveL_d_to_sp(6); a.moveW_imm_to_sp(1); dd(0x0301);
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); dd(0x0200); a.moveW_from_sp(0); a.moveW_d_a5(0, CNT3); // 3
+
+    // GetStdFilterProc, SetDialogDefaultItem(3), SetDialogCancelItem(2), SetDialogTracksCursor(true)
+    a.clrW_to_sp(); a.pea_a5(STDF); dd(0x0203); a.moveW_from_sp(0); a.moveW_d_a5(0, E_STDF);
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.moveW_imm_to_sp(3); dd(0x0304); a.moveW_from_sp(0); a.moveW_d_a5(0, E_DEF);
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.moveW_imm_to_sp(2); dd(0x0305); a.moveW_from_sp(0); a.moveW_d_a5(0, E_CAN);
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.moveW_imm_to_sp(0x0100); dd(0x0306); a.moveW_from_sp(0); a.moveW_d_a5(0, E_TRK);
+
+    // FindDItem: item 3 was appended at bottom (old height = 100, item box local {10,10,30,90} -> {110,10,130,90})
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.moveL_imm_to_sp((120u << 16) | 30u); a.trap(0xA984);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, FITEM1); // 0-based index 2
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.moveL_imm_to_sp((5u << 16) | 5u); a.trap(0xA984);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, FITEM2); // -1
+
+    // ModalDialog #1 with StdFilterProc (host sends Return -> item 3!)
+    a.moveL_a5_to_sp(STDF); a.pea_a5(HIT1); a.trap(0xA991);
+    // ModalDialog #2 with StdFilterProc (host sends Cmd+. -> item 2!)
+    a.moveL_a5_to_sp(STDF); a.pea_a5(HIT2); a.trap(0xA991);
+    // ModalDialog #3 with guest filter proc (ignores 'a', returns item 3 on 'x'!)
+    a.pea_pc("my_filter"); a.pea_a5(HIT3); a.trap(0xA991);
+
+    a.trap(0xA9F4);
+
+    // Pascal Boolean my_filter(DialogPtr dlg, EventRecord* ev, short* itemHit)
+    // Stack at entry: +0 ret(4), +4 itemHit*(4), +8 ev*(4), +12 dlg(4), +16 result(2)
+    a.align2();
+    a.label("my_filter");
+    a.emit16(0x206F); a.emit16(8);       // MOVEA.L 8(SP),A0 (ev*)
+    a.emit16(0x0C68); a.emit16(3); a.emit16(0); // CMPI.W #3,(A0) (keyDown)
+    a.bne("filt_false");
+    a.emit16(0x0C28); a.emit16('x'); a.emit16(5); // CMPI.B #'x',5(A0) (low byte of message at +2..+5)
+    a.bne("filt_false");
+    a.emit16(0x226F); a.emit16(4);       // MOVEA.L 4(SP),A1 (itemHit*)
+    a.emit16(0x32BC); a.emit16(3);       // MOVE.W #3,(A1)
+    a.emit16(0x3F7C); a.emit16(0x0100); a.emit16(16); // MOVE.W #$0100,16(SP)
+    a.bra("filt_ret");
+    a.label("filt_false");
+    a.emit16(0x426F); a.emit16(16);      // CLR.W 16(SP)
+    a.label("filt_ret");
+    a.emit16(0x205F);                    // MOVEA.L (SP)+,A0 (ret addr)
+    a.emit16(0xDEFC); a.emit16(12);      // ADDA.W #12,SP
+    a.emit16(0x4ED0);                    // JMP (A0)
+
+    ResourceFork rf = a.buildMacApp(1400);
+    // DLOG 128: bounds {40,50,140,250} (200x100), procID=1, visible=1, goAway=0, refCon=0, itemsID=128
+    std::vector<uint8_t> dlog = {
+        0x00, 40, 0x00, 50, 0x00, 140, 0x00, 250,
+        0x00, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0
+    };
+    auto appendItem = [](std::vector<uint8_t>& v, int16_t t, int16_t l, int16_t b, int16_t r,
+                         uint8_t type, const char* s) {
+        auto w16 = [&](int16_t x) { v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF)); v.push_back(static_cast<uint8_t>(x & 0xFF)); };
+        v.insert(v.end(), {0, 0, 0, 0});
+        w16(t); w16(l); w16(b); w16(r);
+        v.push_back(type);
+        uint8_t n = static_cast<uint8_t>(std::strlen(s));
+        v.push_back(n);
+        v.insert(v.end(), s, s + n);
+        if (n & 1u) v.push_back(0);
+    };
+    std::vector<uint8_t> ditl128 = {0, 1}; // 2 items
+    appendItem(ditl128, 60, 120, 80, 180, 4, "OK");
+    appendItem(ditl128, 60, 20,  80, 100, 4, "Cancel");
+    std::vector<uint8_t> ditl129 = {0, 1}; // 2 items
+    appendItem(ditl129, 10, 10, 30, 90, 4, "Apply");
+    appendItem(ditl129, 10, 100, 30, 180, 4, "Help");
+    rf.addResource(fourCC("DLOG"), 128, dlog, "TestDlog");
+    rf.addResource(fourCC("DITL"), 128, ditl128, "TestDitl");
+    rf.addResource(fourCC("DITL"), 129, ditl129, "ExtraDitl");
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("DialogExtTest", rf, err)) << err;
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(CNT1))), 2);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(CNT2))), 4);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(CNT3))), 3);
+    EXPECT_GT(static_cast<int16_t>(mem.read16(at(WIN_H2))), static_cast<int16_t>(mem.read16(at(WIN_H1))));
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_STDF))), 0);
+    EXPECT_NE(mem.read32(at(STDF)), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_DEF))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_CAN))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_TRK))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(FITEM1))), 2);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(FITEM2))), -1);
+
+    // Send Return -> defaultItem (3)
+    tb.postKeyDown('\r', 36, 0);
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(HIT1))), 3);
+
+    // Send Cmd+. -> cancelItem (2)
+    tb.postKeyDown('.', 47, 0x0100);
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(HIT2))), 2);
+
+    // Send 'a' (ignored by guest filter) then 'x' (guest filter returns item 3)
+    tb.postKeyDown('a', 0, 0);
+    tb.tickFrame(50000);
+    EXPECT_TRUE(tb.isAppRunning());
+    tb.postKeyDown('x', 7, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(HIT3))), 3);
+}
+
+TEST(ToolboxAppsTest, WindowManagerZoomColorTablesAndRegionInvalidation68k) {
+    // Verifies Sprint 17 Window Manager:
+    // ZoomWindow (0xA83A) toggling userState <-> stdState in WStateData (wPtr+130),
+    // GetAuxWin (0xAA42) default & custom, SetWinColor (0xAA41), SetDeskCPat (0xAA47),
+    // GetCWMgrPort (0xAA48), and InvalRect/InvalRgn/ValidRect/ValidRgn updateRgn exact math!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    qd.setColorMode(true);
+
+    constexpr int16_t WIN = -100, BOUNDS = -112, AW_DEF = -116, AW_CUS = -120;
+    constexpr int16_t B_DEF = -122, B_CUS = -124, CWPORT = -128;
+    constexpr int16_t ZR_OUT = -140, ZR_IN = -152, R1 = -164, R2 = -176, R3 = -188;
+    constexpr int16_t UR1 = -200, UR2 = -212, UR3 = -224, UR4 = -236;
+    constexpr int16_t CTAB_H = -244, RGN_H = -248, AWTAB_DEF = -252, AWTAB_CUS = -256;
+
+    M68kAsm a;
+    auto saveWinRect = [&](int16_t dstOff, uint16_t rgnOff) {
+        a.emit16(0x2046);                       // MOVEA.L D6,A0 (win)
+        a.emit16(0x2068); a.emit16(rgnOff);     // MOVEA.L rgnOff(A0),A0 (RgnHandle)
+        a.emit16(0x2050);                       // MOVEA.L (A0),A0 (RgnPtr)
+        a.emit16(0x2B68); a.emit16(2); a.emit16(static_cast<uint16_t>(dstOff));     // top,left
+        a.emit16(0x2B68); a.emit16(6); a.emit16(static_cast<uint16_t>(dstOff + 4)); // bottom,right
+    };
+
+    a.pea_a5(-4); a.trap(0xA86E);
+    a.trap(0xA912); // _InitWindows
+
+    // NewCWindow(0, {50,40,200,300}, "ZoomWin", true, 8, -1, true, 0)
+    a.moveW_imm_a5(50, BOUNDS + 0); a.moveW_imm_a5(40, BOUNDS + 2);
+    a.moveW_imm_a5(200, BOUNDS + 4); a.moveW_imm_a5(300, BOUNDS + 6);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(BOUNDS); a.pea_pc("w_title");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(8); a.moveL_imm_to_sp(0xFFFFFFFFu);
+    a.moveW_imm_to_sp(0x0100); a.clrL_to_sp();
+    a.trap(0xAA45); a.moveL_from_sp(6); a.moveL_d_a5(6, WIN);
+    a.moveL_d_to_sp(6); a.trap(0xA873); // _SetPort(win)
+
+    // ZoomWindow(win, inZoomOut=8, true) -> record contRgn (+118)
+    a.moveL_d_to_sp(6); a.moveW_imm_to_sp(8); a.moveW_imm_to_sp(0x0100); a.trap(0xA83A);
+    saveWinRect(ZR_OUT, 118);
+
+    // ZoomWindow(win, inZoomIn=7, true) -> restore {50,40,200,300}
+    a.moveL_d_to_sp(6); a.moveW_imm_to_sp(7); a.moveW_imm_to_sp(0x0100); a.trap(0xA83A);
+    saveWinRect(ZR_IN, 118);
+
+    // GetAuxWin (default) -> false, non-null awHndl with default WinCTab
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.pea_a5(AW_DEF); a.trap(0xAA42);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, B_DEF);
+    a.emit16(0x206D); a.emit16(static_cast<uint16_t>(AW_DEF)); // MOVEA.L AW_DEF(A5),A0
+    a.emit16(0x2050);                                          // MOVEA.L (A0),A0
+    a.emit16(0x2B68); a.emit16(8); a.emit16(static_cast<uint16_t>(AWTAB_DEF));
+
+    // Allocate custom WCTabHandle (48B), SetWinColor(win, ctabH), GetAuxWin -> true
+    a.moveq(48, 0); a.trap(0xA122); a.moveL_a_a5(0, CTAB_H);
+    a.moveL_d_to_sp(6); a.moveL_a5_to_sp(CTAB_H); a.trap(0xAA41);
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.pea_a5(AW_CUS); a.trap(0xAA42);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, B_CUS);
+    a.emit16(0x206D); a.emit16(static_cast<uint16_t>(AW_CUS));
+    a.emit16(0x2050);
+    a.emit16(0x2B68); a.emit16(8); a.emit16(static_cast<uint16_t>(AWTAB_CUS));
+
+    // SetDeskCPat(0) + GetCWMgrPort(&CWPORT)
+    a.clrL_to_sp(); a.trap(0xAA47);
+    a.pea_a5(CWPORT); a.trap(0xAA48);
+
+    // Region invalidation math (window content at global {50,40,200,300}, local {0,0,150,260})
+    a.moveW_imm_a5(0, R1 + 0); a.moveW_imm_a5(0, R1 + 2); a.moveW_imm_a5(150, R1 + 4); a.moveW_imm_a5(260, R1 + 6);
+    a.pea_a5(R1); a.trap(0xA92A); // _ValidRect(full) -> empty
+    saveWinRect(UR1, 122);
+
+    // InvalRect({10,20,40,60}) -> global {60,60,90,100}
+    a.moveW_imm_a5(10, R2 + 0); a.moveW_imm_a5(20, R2 + 2); a.moveW_imm_a5(40, R2 + 4); a.moveW_imm_a5(60, R2 + 6);
+    a.pea_a5(R2); a.trap(0xA928);
+    saveWinRect(UR2, 122);
+
+    // InvalRgn({20,30,80,120}) -> union global {60,60,130,160}
+    a.clrL_to_sp(); a.trap(0xA8D8); a.moveL_from_sp(5); a.moveL_d_a5(5, RGN_H);
+    a.moveL_d_to_sp(5); a.moveW_imm_to_sp(30); a.moveW_imm_to_sp(20); a.moveW_imm_to_sp(120); a.moveW_imm_to_sp(80); a.trap(0xA8DE);
+    a.moveL_d_to_sp(5); a.trap(0xA927); // _InvalRgn
+    saveWinRect(UR3, 122);
+
+    // ValidRgn({10,20,30,120}) -> trims top strip -> global {80,60,130,160}
+    a.moveL_d_to_sp(5); a.moveW_imm_to_sp(20); a.moveW_imm_to_sp(10); a.moveW_imm_to_sp(120); a.moveW_imm_to_sp(30); a.trap(0xA8DE);
+    a.moveL_d_to_sp(5); a.trap(0xA929); // _ValidRgn
+    saveWinRect(UR4, 122);
+
+    (void)R3;
+    a.trap(0xA9F4);
+    a.align2();
+    a.label("w_title"); a.emitPString("ZoomWin"); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("WinMgrTest", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    MacRect zrOut = mem.readRect(at(ZR_OUT));
+    MacRect zrIn  = mem.readRect(at(ZR_IN));
+    EXPECT_GT(zrOut.width(), 260);
+    EXPECT_GT(zrOut.height(), 150);
+    EXPECT_EQ(zrIn.top, 50); EXPECT_EQ(zrIn.left, 40); EXPECT_EQ(zrIn.bottom, 200); EXPECT_EQ(zrIn.right, 300);
+
+    EXPECT_EQ(mem.read16(at(B_DEF)), 0x0000u);
+    EXPECT_NE(mem.read32(at(AWTAB_DEF)), 0u);
+    EXPECT_EQ(mem.read16(at(B_CUS)), 0x0100u);
+    EXPECT_EQ(mem.read32(at(AWTAB_CUS)), mem.read32(at(CTAB_H)));
+    EXPECT_NE(mem.read32(at(CWPORT)), 0u);
+
+    EXPECT_TRUE(mem.readRect(at(UR1)).empty());
+    MacRect u2 = mem.readRect(at(UR2));
+    EXPECT_EQ(u2.top, 60); EXPECT_EQ(u2.left, 60); EXPECT_EQ(u2.bottom, 90); EXPECT_EQ(u2.right, 100);
+    MacRect u3 = mem.readRect(at(UR3));
+    EXPECT_EQ(u3.top, 60); EXPECT_EQ(u3.left, 60); EXPECT_EQ(u3.bottom, 130); EXPECT_EQ(u3.right, 160);
+    MacRect u4 = mem.readRect(at(UR4));
+    EXPECT_EQ(u4.top, 80); EXPECT_EQ(u4.left, 60); EXPECT_EQ(u4.bottom, 130); EXPECT_EQ(u4.right, 160);
+}
+
+TEST(ToolboxAppsTest, MultiFileResourceChainReadOnlyAndUnique1ID68k) {
+    // Verifies Sprint 17 Multi-File Resource Manager chain hardening:
+    // UseResFile, CurResFile, HomeResFile, OpenRFPerm (fsRdPerm=1 read-only enforcement!),
+    // Count1Resources, Get1IndResource, Get1Resource, Get1NamedResource vs full-chain GetResource,
+    // Unique1ID vs UniqueID!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t REF_RW = -100, REF_RO = -102, CUR1 = -104, CUR2 = -106;
+    constexpr int16_t CNT1 = -108, ERR_ADD = -110, ERR_G1 = -112;
+    constexpr int16_t H_G1_129 = -116, H_G_129 = -120, HOME_129 = -122;
+    constexpr int16_t H_G1_128 = -126, HOME_128 = -128;
+    constexpr int16_t H_N_OK = -132, H_N_MISS = -136;
+    constexpr int16_t H_I1 = -140, H_I2 = -144, H_I3 = -148;
+    constexpr int16_t UID1 = -150, UID_ALL = -152;
+    constexpr int16_t H_APP_128 = -156, HOME_APP_128 = -158, H_APP_130 = -162;
+
+    M68kAsm a;
+    auto resErr = [&](int16_t off) { a.clrW_to_sp(); a.trap(0xA9AF); a.moveW_from_sp(0); a.moveW_d_a5(0, off); };
+    a.pea_a5(-4); a.trap(0xA86E);
+
+    // Create "PrefsRO" resource file, open RW, add 'TEST' 128 ("DocOne") & 130 ("DocThree"), close
+    a.pea_pc("f_name"); a.trap(0xA9B1); // _CreateResFile
+    a.clrW_to_sp(); a.pea_pc("f_name"); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0x0300); a.trap(0xA9C4); // _OpenRFPerm(rdWr)
+    a.moveW_from_sp(5); a.moveW_d_a5(5, REF_RW);
+    a.moveq(4, 0); a.trap(0xA122); a.moveL_a_to_sp(0); a.moveL_imm_to_sp(fourCC("TEST")); a.moveW_imm_to_sp(128); a.pea_pc("n_d1"); a.trap(0xA9AB);
+    a.moveq(4, 0); a.trap(0xA122); a.moveL_a_to_sp(0); a.moveL_imm_to_sp(fourCC("TEST")); a.moveW_imm_to_sp(130); a.pea_pc("n_d3"); a.trap(0xA9AB);
+    a.moveW_d_to_sp(5); a.trap(0xA99A); // _CloseResFile(REF_RW)
+
+    // Reopen "PrefsRO" read-only (perm = 1)
+    a.clrW_to_sp(); a.pea_pc("f_name"); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0x0100); a.trap(0xA9C4);
+    a.moveW_from_sp(6); a.moveW_d_a5(6, REF_RO);
+    a.clrW_to_sp(); a.trap(0xA994); a.moveW_from_sp(0); a.moveW_d_a5(0, CUR1); // CurResFile == REF_RO
+
+    // Attempt AddResource on read-only map -> mapReadOnly (-199)
+    a.moveq(4, 0); a.trap(0xA122); a.moveL_a_to_sp(0); a.moveL_imm_to_sp(fourCC("TEST")); a.moveW_imm_to_sp(200); a.pea_pc("n_d1"); a.trap(0xA9AB);
+    resErr(ERR_ADD);
+
+    // Count1Resources('TEST') == 2
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("TEST")); a.trap(0xA80D); a.moveW_from_sp(0); a.moveW_d_a5(0, CNT1);
+    // Get1Resource('TEST', 129) == 0 (-192), GetResource('TEST', 129) -> app (HomeResFile == 2)
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("TEST")); a.moveW_imm_to_sp(129); a.trap(0xA81F); a.moveL_from_sp(0); a.moveL_d_a5(0, H_G1_129);
+    resErr(ERR_G1);
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("TEST")); a.moveW_imm_to_sp(129); a.trap(0xA9A0); a.moveL_from_sp(0); a.moveL_d_a5(0, H_G_129);
+    a.clrW_to_sp(); a.moveL_d_to_sp(0); a.trap(0xA9A4); a.moveW_from_sp(0); a.moveW_d_a5(0, HOME_129);
+
+    // Get1Resource('TEST', 128) -> PrefsRO (HomeResFile == REF_RO)
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("TEST")); a.moveW_imm_to_sp(128); a.trap(0xA81F); a.moveL_from_sp(0); a.moveL_d_a5(0, H_G1_128);
+    a.clrW_to_sp(); a.moveL_d_to_sp(0); a.trap(0xA9A4); a.moveW_from_sp(0); a.moveW_d_a5(0, HOME_128);
+
+    // Get1NamedResource
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("TEST")); a.pea_pc("n_d3"); a.trap(0xA820); a.moveL_from_sp(0); a.moveL_d_a5(0, H_N_OK);
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("TEST")); a.pea_pc("n_a2"); a.trap(0xA820); a.moveL_from_sp(0); a.moveL_d_a5(0, H_N_MISS);
+
+    // Get1IndResource (1, 2, 3)
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("TEST")); a.moveW_imm_to_sp(1); a.trap(0xA80E); a.moveL_from_sp(0); a.moveL_d_a5(0, H_I1);
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("TEST")); a.moveW_imm_to_sp(2); a.trap(0xA80E); a.moveL_from_sp(0); a.moveL_d_a5(0, H_I2);
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("TEST")); a.moveW_imm_to_sp(3); a.trap(0xA80E); a.moveL_from_sp(0); a.moveL_d_a5(0, H_I3);
+
+    // Unique1ID (129) vs UniqueID (131)
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("TEST")); a.trap(0xA810); a.moveW_from_sp(0); a.moveW_d_a5(0, UID1);
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("TEST")); a.trap(0xA9C1); a.moveW_from_sp(0); a.moveW_d_a5(0, UID_ALL);
+
+    // Switch back to App (refNum=2)
+    a.moveW_imm_to_sp(2); a.trap(0xA998);
+    a.clrW_to_sp(); a.trap(0xA994); a.moveW_from_sp(0); a.moveW_d_a5(0, CUR2);
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("TEST")); a.moveW_imm_to_sp(128); a.trap(0xA81F); a.moveL_from_sp(0); a.moveL_d_a5(0, H_APP_128);
+    a.clrW_to_sp(); a.moveL_d_to_sp(0); a.trap(0xA9A4); a.moveW_from_sp(0); a.moveW_d_a5(0, HOME_APP_128);
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("TEST")); a.moveW_imm_to_sp(130); a.trap(0xA81F); a.moveL_from_sp(0); a.moveL_d_a5(0, H_APP_130);
+    a.moveW_d_to_sp(6); a.trap(0xA99A); // _CloseResFile(REF_RO)
+
+    a.trap(0xA9F4);
+    a.align2();
+    a.label("f_name"); a.emitPString("PrefsRO"); a.align2();
+    a.label("n_d1"); a.emitPString("DocOne"); a.align2();
+    a.label("n_d3"); a.emitPString("DocThree"); a.align2();
+    a.label("n_a2"); a.emitPString("AppTwo"); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    rf.addResource(fourCC("TEST"), 128, {1, 2}, "AppOne");
+    rf.addResource(fourCC("TEST"), 129, {3, 4}, "AppTwo");
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("ResChainTest", rf, err)) << err;
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+    int16_t roRef = static_cast<int16_t>(mem.read16(at(REF_RO)));
+    EXPECT_GT(roRef, 2);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(CUR1))), roRef);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_ADD))), -199); // mapReadOnly
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(CNT1))), 2);
+    EXPECT_EQ(mem.read32(at(H_G1_129)), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_G1))), -192);  // resNotFound
+    EXPECT_NE(mem.read32(at(H_G_129)), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(HOME_129))), 2);
+    EXPECT_NE(mem.read32(at(H_G1_128)), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(HOME_128))), roRef);
+    EXPECT_NE(mem.read32(at(H_N_OK)), 0u);
+    EXPECT_EQ(mem.read32(at(H_N_MISS)), 0u);
+    EXPECT_NE(mem.read32(at(H_I1)), 0u);
+    EXPECT_NE(mem.read32(at(H_I2)), 0u);
+    EXPECT_EQ(mem.read32(at(H_I3)), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(UID1))), 129);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(UID_ALL))), 131);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(CUR2))), 2);
+    EXPECT_NE(mem.read32(at(H_APP_128)), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(HOME_APP_128))), 2);
+    EXPECT_EQ(mem.read32(at(H_APP_130)), 0u);
+}
+
 } // namespace
 } // namespace mac

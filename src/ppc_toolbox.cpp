@@ -143,7 +143,10 @@ void PPCToolbox::reset() {
     webLastUrl_.clear();
     webLastHtmlHash_ = 0;
     webLastScrollY_ = 0;
+    lastWebCursorName_ = "default";
     scrapText_.clear();
+    scrapFlavors_.clear();
+    scrapHandle_ = 0;
     scrapCount_ = 1;
     scrapInfoPtr_ = 0;
 
@@ -854,19 +857,84 @@ void PPCToolbox::postMouseMove(int x, int y, bool buttonDown) {
             } else if (webViewportHovered_) {
                 int vx = lx - webLastViewport_.left;
                 int vy = ly - webLastViewport_.top;
+                updateWebCursorAt(vx, vy);
                 if (web_->handleMouseMove(vx, vy, webLastViewport_, webLastHasScrollbar_)) {
                     webNeedsRepaint_ = true;
                     fw->needsUpdate = true;
                 }
+            } else {
+                lastWebCursorName_ = "default";
+                hasCustomCursor_ = false;
+                hasColorCursor_ = false;
             }
         } else {
             webUrlBarHovered_ = false;
             webViewportHovered_ = false;
+            lastWebCursorName_ = "default";
+            hasCustomCursor_ = false;
+            hasColorCursor_ = false;
         }
     } else {
         webUrlBarHovered_ = false;
         webViewportHovered_ = false;
     }
+}
+
+int PPCToolbox::updateWebCursorAt(int vx, int vy) {
+    if (!web_ || !webHasRendered_) {
+        lastWebCursorName_ = "default";
+        hasCustomCursor_ = false;
+        hasColorCursor_ = false;
+        return 0;
+    }
+    static const MacCursor kHandCursor = {
+        {0x0C00, 0x1200, 0x1200, 0x1200, 0x1360, 0x1298, 0x7296, 0x9249,
+         0x8801, 0x4801, 0x4001, 0x2002, 0x2002, 0x1004, 0x1004, 0x0FF8},
+        {0x0C00, 0x1E00, 0x1E00, 0x1E00, 0x1FE0, 0x1FF8, 0x7FFE, 0xFFFF,
+         0xFFFF, 0x7FFF, 0x7FFF, 0x3FFE, 0x3FFE, 0x1FFC, 0x1FFC, 0x0FF8},
+        1, 5
+    };
+    static const MacCursor kMoveCursor = {
+        {0x0100, 0x0380, 0x07C0, 0x0100, 0x0100, 0x2108, 0x610C, 0xFFFE,
+         0x610C, 0x2108, 0x0100, 0x0100, 0x07C0, 0x0380, 0x0100, 0x0000},
+        {0x0380, 0x07C0, 0x0FE0, 0x0FE0, 0x2388, 0x739C, 0xFFFF, 0xFFFF,
+         0xFFFF, 0x739C, 0x2388, 0x0FE0, 0x0FE0, 0x07C0, 0x0380, 0x0000},
+        7, 7
+    };
+    static const MacCursor kNotAllowedCursor = {
+        {0x07E0, 0x1818, 0x2004, 0x400A, 0x4012, 0x8021, 0x8041, 0x8081,
+         0x8101, 0x8201, 0x4402, 0x4802, 0x2004, 0x1818, 0x07E0, 0x0000},
+        {0x07E0, 0x1FF8, 0x3FFC, 0x7FFE, 0x7FFE, 0xFFFF, 0xFFFF, 0xFFFF,
+         0xFFFF, 0xFFFF, 0x7FFE, 0x7FFE, 0x3FFC, 0x1FF8, 0x07E0, 0x0000},
+        7, 7
+    };
+    std::string c = web_->cursorAt(vx, vy);
+    if (c.empty() || c == "auto") c = "default";
+    lastWebCursorName_ = c;
+    hasColorCursor_ = false;
+    if (c == "pointer" || c == "grab" || c == "grabbing") {
+        customCursor_ = kHandCursor; hasCustomCursor_ = true; return 5;
+    }
+    if (c == "move" || c == "all-scroll") {
+        customCursor_ = kMoveCursor; hasCustomCursor_ = true; return 6;
+    }
+    if (c == "not-allowed" || c == "no-drop") {
+        customCursor_ = kNotAllowedCursor; hasCustomCursor_ = true; return 7;
+    }
+    if (c == "text" || c == "vertical-text") {
+        customCursor_ = QuickDraw::standardCursor(CURSOR_IBEAM); hasCustomCursor_ = true; return 1;
+    }
+    if (c == "wait" || c == "progress") {
+        customCursor_ = QuickDraw::standardCursor(CURSOR_WATCH); hasCustomCursor_ = true; return 2;
+    }
+    if (c == "crosshair") {
+        customCursor_ = QuickDraw::standardCursor(CURSOR_CROSS); hasCustomCursor_ = true; return 3;
+    }
+    if (c == "cell" || c == "copy") {
+        customCursor_ = QuickDraw::standardCursor(CURSOR_PLUS); hasCustomCursor_ = true; return 4;
+    }
+    hasCustomCursor_ = false;
+    return 0;
 }
 
 void PPCToolbox::postMouseWheel(int deltaY) {
@@ -5125,42 +5193,398 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     });
     reg("EnableIdle",  [](PPCToolbox&) {});
     reg("DisableIdle", [](PPCToolbox&) {});
-    reg("ZeroScrap",   [](PPCToolbox& tb) { tb.scrapText_.clear(); ++tb.scrapCount_; tb.retI32(0); });
+    // ---- Multi-Flavor Scrap Manager (ZeroScrap/PutScrap/GetScrap/InfoScrap/LoadScrap/UnloadScrap) ----
+    struct ScrapHelper {
+        static void syncHandle(PPCToolbox& tb) {
+            size_t total = 0;
+            for (const auto& kv : tb.scrapFlavors_) total += 8u + kv.second.size() + (kv.second.size() & 1u);
+            if (!tb.scrapHandle_) tb.scrapHandle_ = tb.mem_.newHandle(static_cast<uint32_t>(total), false);
+            else tb.mem_.setHandleSize(tb.scrapHandle_, static_cast<uint32_t>(total));
+            uint32_t p = tb.scrapHandle_ ? tb.mem_.derefHandle(tb.scrapHandle_) : 0u;
+            if (!p) return;
+            uint32_t off = 0;
+            for (const auto& kv : tb.scrapFlavors_) {
+                tb.mem_.write32(p + off, kv.first);
+                tb.mem_.write32(p + off + 4u, static_cast<uint32_t>(kv.second.size()));
+                if (!kv.second.empty()) tb.mem_.writeBytes(p + off + 8u, kv.second.data(), static_cast<uint32_t>(kv.second.size()));
+                off += 8u + static_cast<uint32_t>(kv.second.size() + (kv.second.size() & 1u));
+            }
+        }
+    };
+    reg("ZeroScrap",   [](PPCToolbox& tb) {
+        tb.scrapText_.clear();
+        tb.scrapFlavors_.clear();
+        ++tb.scrapCount_;
+        ScrapHelper::syncHandle(tb);
+        tb.retI32(0);
+    });
     reg("PutScrap",    [](PPCToolbox& tb) {
         int32_t len = tb.argI32(0); uint32_t type = tb.argU32(1); uint32_t src = tb.argU32(2);
-        if (type == fourCC("TEXT") && src && len > 0) {
-            tb.scrapText_.resize(static_cast<size_t>(len));
-            tb.mem_.readBytes(src, &tb.scrapText_[0], static_cast<uint32_t>(len));
-            ++tb.scrapCount_;
+        if (len < 0) { tb.retI32(-50); return; }
+        std::vector<uint8_t> bytes(static_cast<size_t>(len));
+        if (src && len > 0) tb.mem_.readBytes(src, bytes.data(), static_cast<uint32_t>(len));
+        tb.scrapFlavors_[type] = bytes;
+        if (type == fourCC("TEXT")) {
+            tb.scrapText_.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
             if (tb.onSetClipboard) tb.onSetClipboard(tb.scrapText_);
         }
+        ++tb.scrapCount_;
+        ScrapHelper::syncHandle(tb);
         tb.retI32(0);
     });
     reg("GetScrap",    [](PPCToolbox& tb) {
         uint32_t hDest = tb.argU32(0); uint32_t type = tb.argU32(1); uint32_t offsetPtr = tb.argU32(2);
-        if (type != fourCC("TEXT")) { tb.retI32(-102); return; }
-        std::string txt = tb.scrapText_;
-        if (tb.onGetClipboard) {
+        if (type == fourCC("TEXT") && tb.onGetClipboard) {
             std::string host = tb.onGetClipboard();
-            if (!host.empty()) txt = host;
-        }
-        if (offsetPtr) tb.mem_.write32(offsetPtr, 0u);
-        if (hDest) {
-            tb.mem_.setHandleSize(hDest, static_cast<uint32_t>(txt.size()));
-            if (!txt.empty()) {
-                tb.mem_.writeBytes(tb.mem_.derefHandle(hDest), txt.data(), static_cast<uint32_t>(txt.size()));
+            if (!host.empty() && host != tb.scrapText_) {
+                tb.scrapText_ = host;
+                tb.scrapFlavors_[fourCC("TEXT")].assign(host.begin(), host.end());
+                ++tb.scrapCount_;
+                ScrapHelper::syncHandle(tb);
             }
         }
-        tb.retI32(static_cast<int32_t>(txt.size()));
+        auto it = tb.scrapFlavors_.find(type);
+        if (it == tb.scrapFlavors_.end()) {
+            if (type == fourCC("TEXT") && !tb.scrapText_.empty()) {
+                tb.scrapFlavors_[fourCC("TEXT")].assign(tb.scrapText_.begin(), tb.scrapText_.end());
+                it = tb.scrapFlavors_.find(type);
+            } else {
+                tb.retI32(-102); // noTypeErr
+                return;
+            }
+        }
+        uint32_t off = 0;
+        for (const auto& kv : tb.scrapFlavors_) {
+            if (kv.first == type) break;
+            off += 8u + static_cast<uint32_t>(kv.second.size() + (kv.second.size() & 1u));
+        }
+        if (offsetPtr) tb.mem_.write32(offsetPtr, off + 8u);
+        const auto& bytes = it->second;
+        if (hDest) {
+            if (!tb.mem_.setHandleSize(hDest, static_cast<uint32_t>(bytes.size()))) {
+                tb.retI32(-108); // memFullErr
+                return;
+            }
+            if (!bytes.empty()) tb.mem_.writeBytes(tb.mem_.derefHandle(hDest), bytes.data(), static_cast<uint32_t>(bytes.size()));
+        }
+        tb.retI32(static_cast<int32_t>(bytes.size()));
     });
     reg("InfoScrap",   [](PPCToolbox& tb) {
+        ScrapHelper::syncHandle(tb);
+        uint32_t total = tb.scrapHandle_ ? tb.mem_.getHandleSize(tb.scrapHandle_) : 0u;
         if (!tb.scrapInfoPtr_) tb.scrapInfoPtr_ = tb.mem_.newPtr(16u, true);
         if (tb.scrapInfoPtr_) {
-            tb.mem_.write32(tb.scrapInfoPtr_ + 0u, static_cast<uint32_t>(tb.scrapText_.size()));
+            tb.mem_.write32(tb.scrapInfoPtr_ + 0u, total);
+            tb.mem_.write32(tb.scrapInfoPtr_ + 4u, tb.scrapHandle_);
             tb.mem_.write16(tb.scrapInfoPtr_ + 8u, static_cast<uint16_t>(tb.scrapCount_));
-            tb.mem_.write16(tb.scrapInfoPtr_ + 10u, 1u);
+            tb.mem_.write16(tb.scrapInfoPtr_ + 10u, 1u); // scrapState = positive (in memory)
+            tb.mem_.write32(tb.scrapInfoPtr_ + 12u, 0u); // scrapName = nil
         }
         tb.retU32(tb.scrapInfoPtr_);
+    });
+    reg("LoadScrap",   [](PPCToolbox& tb) { tb.retI32(0); });
+    reg("UnloadScrap", [](PPCToolbox& tb) { tb.retI32(0); });
+
+    // ---- Date/Time (1904-epoch DateTimeRec & 64-bit LongDateRec) & MacRoman Text Utilities ----
+    struct DateTextHelper {
+        static int64_t floorDiv(int64_t a, int64_t b) {
+            int64_t q = a / b, r = a % b;
+            return (r != 0 && ((r < 0) != (b < 0))) ? q - 1 : q;
+        }
+        static int64_t daysFromCivil(int64_t y, int m, int d) {
+            int64_t adjM = m - 1, dy = floorDiv(adjM, 12);
+            y += dy; m = static_cast<int>(adjM - dy * 12) + 1;
+            int64_t yy = y - (m <= 2 ? 1 : 0);
+            int64_t era = (yy >= 0 ? yy : yy - 399) / 400;
+            int64_t yoe = yy - era * 400;
+            int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+            return era * 146097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719468 + 24107;
+        }
+        static void civilFromDays(int64_t z, int64_t& y, int& m, int& d, int& dow1, int& doy1, int& week1) {
+            int64_t z70 = z - 24107 + 719468;
+            int64_t era = (z70 >= 0 ? z70 : z70 - 146096) / 146097;
+            int64_t doe = z70 - era * 146097;
+            int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+            y = yoe + era * 400;
+            int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            int64_t mp = (5 * doy + 2) / 153;
+            d = static_cast<int>(doy - (153 * mp + 2) / 5 + 1);
+            m = static_cast<int>(mp + (mp < 10 ? 3 : -9));
+            if (m <= 2) y += 1;
+            int64_t mod7 = (z + 5) % 7; if (mod7 < 0) mod7 += 7;
+            dow1 = static_cast<int>(mod7 + 1);
+            int64_t jan1 = daysFromCivil(y, 1, 1);
+            doy1 = static_cast<int>(z - jan1 + 1);
+            int64_t jan1Dow0 = (jan1 + 5) % 7; if (jan1Dow0 < 0) jan1Dow0 += 7;
+            week1 = static_cast<int>(((doy1 - 1 + jan1Dow0) / 7) + 1);
+        }
+        static uint8_t toUpper(uint8_t c) {
+            if (c >= 'a' && c <= 'z') return static_cast<uint8_t>(c - 32);
+            switch (c) {
+                case 0x8A: return 0x80; case 0x8C: return 0x81; case 0x8D: return 0x82; case 0x8E: return 0x83;
+                case 0x96: return 0x84; case 0x9A: return 0x85; case 0x9F: return 0x86; case 0x87: return 0xE7;
+                case 0x88: return 0xCB; case 0x89: return 0xE5; case 0x8B: return 0xCC; case 0x8F: return 0xE9;
+                case 0x90: return 0xE6; case 0x91: return 0xE8; case 0x92: return 0xEA; case 0x93: return 0xED;
+                case 0x94: return 0xEB; case 0x95: return 0xEC; case 0x97: return 0xEE; case 0x98: return 0xF1;
+                case 0x99: return 0xEF; case 0x9B: return 0xCD; case 0x9C: return 0xF2; case 0x9D: return 0xF4;
+                case 0x9E: return 0xF3; case 0xBE: return 0xAE; case 0xBF: return 0xAF; case 0xCF: return 0xCE;
+                case 0xD8: return 0xD9; default: return c;
+            }
+        }
+        static uint8_t toLower(uint8_t c) {
+            if (c >= 'A' && c <= 'Z') return static_cast<uint8_t>(c + 32);
+            switch (c) {
+                case 0x80: return 0x8A; case 0x81: return 0x8C; case 0x82: return 0x8D; case 0x83: return 0x8E;
+                case 0x84: return 0x96; case 0x85: return 0x9A; case 0x86: return 0x9F; case 0xE7: return 0x87;
+                case 0xCB: return 0x88; case 0xE5: return 0x89; case 0xCC: return 0x8B; case 0xE9: return 0x8F;
+                case 0xE6: return 0x90; case 0xE8: return 0x91; case 0xEA: return 0x92; case 0xED: return 0x93;
+                case 0xEB: return 0x94; case 0xEC: return 0x95; case 0xEE: return 0x97; case 0xF1: return 0x98;
+                case 0xEF: return 0x99; case 0xCD: return 0x9B; case 0xF2: return 0x9C; case 0xF4: return 0x9D;
+                case 0xF3: return 0x9E; case 0xAE: return 0xBE; case 0xAF: return 0xBF; case 0xCE: return 0xCF;
+                case 0xD9: return 0xD8; default: return c;
+            }
+        }
+        static uint8_t stripDiac(uint8_t c) {
+            switch (c) {
+                case 0x80: case 0x81: case 0xCB: case 0xCC: case 0xE5: case 0xE7: return 'A';
+                case 0x87: case 0x88: case 0x89: case 0x8A: case 0x8B: case 0x8C: return 'a';
+                case 0x82: return 'C'; case 0x8D: return 'c';
+                case 0x83: case 0xE6: case 0xE8: case 0xE9: return 'E';
+                case 0x8E: case 0x8F: case 0x90: case 0x91: return 'e';
+                case 0xEA: case 0xEB: case 0xEC: case 0xED: return 'I';
+                case 0x92: case 0x93: case 0x94: case 0x95: return 'i';
+                case 0x84: return 'N'; case 0x96: return 'n';
+                case 0x85: case 0xCD: case 0xEE: case 0xEF: case 0xF1: return 'O';
+                case 0x97: case 0x98: case 0x99: case 0x9A: case 0x9B: return 'o';
+                case 0x86: case 0xF2: case 0xF3: case 0xF4: return 'U';
+                case 0x9C: case 0x9D: case 0x9E: case 0x9F: return 'u';
+                case 0xD9: return 'Y'; case 0xD8: return 'y';
+                default: return c;
+            }
+        }
+    };
+    reg("SecondsToDate", [](PPCToolbox& tb) {
+        uint32_t secs = tb.argU32(0), p = tb.argU32(1);
+        if (!p) return;
+        int64_t y = 0; int m = 0, d = 0, dow = 0, doy = 0, wk = 0;
+        DateTextHelper::civilFromDays(static_cast<int64_t>(secs / 86400u), y, m, d, dow, doy, wk);
+        uint32_t rem = secs % 86400u;
+        tb.mem_.write16(p + 0u, static_cast<uint16_t>(y));
+        tb.mem_.write16(p + 2u, static_cast<uint16_t>(m));
+        tb.mem_.write16(p + 4u, static_cast<uint16_t>(d));
+        tb.mem_.write16(p + 6u, static_cast<uint16_t>(rem / 3600u));
+        tb.mem_.write16(p + 8u, static_cast<uint16_t>((rem % 3600u) / 60u));
+        tb.mem_.write16(p + 10u, static_cast<uint16_t>(rem % 60u));
+        tb.mem_.write16(p + 12u, static_cast<uint16_t>(dow));
+    });
+    reg("DateToSeconds", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0), outP = tb.argU32(1);
+        if (!p || !outP) return;
+        int64_t days = DateTextHelper::daysFromCivil(static_cast<int16_t>(tb.mem_.read16(p)),
+                                                     static_cast<int16_t>(tb.mem_.read16(p + 2u)),
+                                                     static_cast<int16_t>(tb.mem_.read16(p + 4u)));
+        int64_t s = days * 86400ll + static_cast<int16_t>(tb.mem_.read16(p + 6u)) * 3600ll +
+                    static_cast<int16_t>(tb.mem_.read16(p + 8u)) * 60ll +
+                    static_cast<int16_t>(tb.mem_.read16(p + 10u));
+        tb.mem_.write32(outP, static_cast<uint32_t>(s));
+    });
+    reg("LongDateToSeconds", [](PPCToolbox& tb) {
+        uint32_t ld = tb.argU32(0), ls = tb.argU32(1);
+        if (!ld || !ls) return;
+        int64_t y = static_cast<int16_t>(tb.mem_.read16(ld + 2u));
+        int64_t days = DateTextHelper::daysFromCivil(y, static_cast<int16_t>(tb.mem_.read16(ld + 4u)),
+                                                     static_cast<int16_t>(tb.mem_.read16(ld + 6u)));
+        int64_t s = days * 86400ll + static_cast<int16_t>(tb.mem_.read16(ld + 8u)) * 3600ll +
+                    static_cast<int16_t>(tb.mem_.read16(ld + 10u)) * 60ll +
+                    static_cast<int16_t>(tb.mem_.read16(ld + 12u));
+        tb.mem_.write32(ls + 0u, static_cast<uint32_t>(static_cast<uint64_t>(s) >> 32));
+        tb.mem_.write32(ls + 4u, static_cast<uint32_t>(static_cast<uint64_t>(s) & 0xFFFFFFFFu));
+    });
+    reg("LongSecondsToDate", [](PPCToolbox& tb) {
+        uint32_t ls = tb.argU32(0), ld = tb.argU32(1);
+        if (!ls || !ld) return;
+        int64_t s = static_cast<int64_t>((static_cast<uint64_t>(tb.mem_.read32(ls)) << 32) | tb.mem_.read32(ls + 4u));
+        int64_t days = DateTextHelper::floorDiv(s, 86400ll);
+        int64_t rem  = s - days * 86400ll;
+        int64_t y = 0; int m = 0, d = 0, dow = 0, doy = 0, wk = 0;
+        DateTextHelper::civilFromDays(days, y, m, d, dow, doy, wk);
+        tb.mem_.zeroBytes(ld, 28u);
+        tb.mem_.write16(ld + 0u, static_cast<uint16_t>(y < 0 ? -1 : 0));
+        tb.mem_.write16(ld + 2u, static_cast<uint16_t>(y));
+        tb.mem_.write16(ld + 4u, static_cast<uint16_t>(m));
+        tb.mem_.write16(ld + 6u, static_cast<uint16_t>(d));
+        int hr = static_cast<int>(rem / 3600ll);
+        tb.mem_.write16(ld + 8u, static_cast<uint16_t>(hr));
+        tb.mem_.write16(ld + 10u, static_cast<uint16_t>((rem % 3600ll) / 60ll));
+        tb.mem_.write16(ld + 12u, static_cast<uint16_t>(rem % 60ll));
+        tb.mem_.write16(ld + 14u, static_cast<uint16_t>(dow));
+        tb.mem_.write16(ld + 16u, static_cast<uint16_t>(doy));
+        tb.mem_.write16(ld + 18u, static_cast<uint16_t>(wk));
+        tb.mem_.write16(ld + 20u, static_cast<uint16_t>(hr >= 12 ? 1 : 0));
+    });
+    struct TextXform {
+        static void apply(PPCToolbox& tb, bool toUpper, bool stripD) {
+            uint32_t ptr = tb.argU32(0); int32_t len = tb.argI32(1);
+            if (!ptr || len <= 0) return;
+            for (int32_t i = 0; i < len; ++i) {
+                uint8_t c = tb.mem_.read8(ptr + static_cast<uint32_t>(i));
+                if (stripD) c = DateTextHelper::stripDiac(c);
+                c = toUpper ? DateTextHelper::toUpper(c) : DateTextHelper::toLower(c);
+                tb.mem_.write8(ptr + static_cast<uint32_t>(i), c);
+            }
+        }
+    };
+    reg("LowercaseText",   [](PPCToolbox& tb) { TextXform::apply(tb, false, false); });
+    reg("UppercaseText",   [](PPCToolbox& tb) { TextXform::apply(tb, true,  false); });
+    reg("StripDiacritics", [](PPCToolbox& tb) {
+        uint32_t ptr = tb.argU32(0); int32_t len = tb.argI32(1);
+        if (!ptr || len <= 0) return;
+        for (int32_t i = 0; i < len; ++i) {
+            uint8_t c = tb.mem_.read8(ptr + static_cast<uint32_t>(i));
+            tb.mem_.write8(ptr + static_cast<uint32_t>(i), DateTextHelper::stripDiac(c));
+        }
+    });
+    reg("LowerText",      handlerTable_["LowercaseText"]);
+    reg("UpperText",      handlerTable_["UppercaseText"]);
+    reg("StripText",      handlerTable_["StripDiacritics"]);
+    reg("StripUpperText", [](PPCToolbox& tb) { TextXform::apply(tb, true, true); });
+    reg("FindScriptRun",  [](PPCToolbox& tb) {
+        int32_t len = tb.argI32(1);
+        if (uint32_t outP = tb.argU32(2)) tb.mem_.write32(outP, static_cast<uint32_t>(std::max<int32_t>(0, len)));
+        tb.retU32(0u); // ScriptRunStatus {script=smRoman(0), variant=0}
+    });
+
+    // ---- QuickTime Image Compression Manager (QuickTimeLib / InterfaceLib) ----
+    reg("CodecManagerVersion", [](PPCToolbox& tb) {
+        uint32_t vp = tb.argU32(0);
+        if (!vp) { tb.retI16(-50); return; }
+        tb.mem_.write32(vp, 0x00020500u); // QuickTime 2.5 ICM
+        tb.retI16(0);
+    });
+    reg("GetCodecNameList", [](PPCToolbox& tb) {
+        uint32_t outP = tb.argU32(0);
+        if (!outP) { tb.retI16(-50); return; }
+        uint32_t listP = tb.mem_.newPtr(46u, true);
+        if (!listP) { tb.mem_.write32(outP, 0u); tb.retI16(-108); return; }
+        uint32_t nameH = tb.mem_.newHandle(32u, true);
+        if (nameH) tb.mem_.writePString(tb.mem_.derefHandle(nameH), "None");
+        tb.mem_.write16(listP + 0u, 1u);
+        tb.mem_.write32(listP + 2u, 0x00010004u);
+        tb.mem_.write32(listP + 6u, fourCC("raw "));
+        tb.mem_.writePString(listP + 10u, "None");
+        tb.mem_.write32(listP + 42u, nameH);
+        tb.mem_.write32(outP, listP);
+        tb.retI16(0);
+    });
+    reg("DisposeCodecNameList", [](PPCToolbox& tb) {
+        uint32_t listP = tb.argU32(0);
+        if (listP) {
+            uint32_t nameH = tb.mem_.read32(listP + 42u);
+            if (nameH) tb.mem_.disposeHandle(nameH);
+            tb.mem_.disposePtr(listP);
+        }
+        tb.retI16(0);
+    });
+    reg("GetCodecInfo", [](PPCToolbox& tb) {
+        uint32_t infoP = tb.argU32(0), cType = tb.argU32(1), codec = tb.argU32(2);
+        if (!infoP) { tb.retI16(-50); return; }
+        bool isRaw = (cType == fourCC("raw ")) || (cType == 0u && (codec <= 3u || codec == 0x00010004u));
+        tb.mem_.zeroBytes(infoP, 72u);
+        if (!isRaw) { tb.retI16(-8961); return; } // noCodecErr
+        tb.mem_.writePString(infoP + 0u, "None");
+        tb.mem_.write16(infoP + 32u, 1u);
+        tb.mem_.write16(infoP + 34u, 1u);
+        tb.mem_.write32(infoP + 36u, fourCC("appl"));
+        tb.mem_.write32(infoP + 40u, 0x000000B8u);
+        tb.mem_.write32(infoP + 44u, 0x00000030u);
+        tb.mem_.write32(infoP + 48u, 0x00000038u);
+        tb.mem_.write8(infoP + 52u, 255u);
+        tb.mem_.write8(infoP + 53u, 255u);
+        tb.mem_.write16(infoP + 54u, 10u);
+        tb.mem_.write16(infoP + 56u, 10u);
+        tb.mem_.write16(infoP + 60u, 1u);
+        tb.mem_.write16(infoP + 62u, 1u);
+        tb.retI16(0);
+    });
+    reg("FindCodec", [](PPCToolbox& tb) {
+        uint32_t cType = tb.argU32(0);
+        uint32_t compOut = tb.argU32(2), decompOut = tb.argU32(3);
+        if (cType != fourCC("raw ")) {
+            if (compOut) tb.mem_.write32(compOut, 0u);
+            if (decompOut) tb.mem_.write32(decompOut, 0u);
+            tb.retI16(-8961); return;
+        }
+        if (compOut) tb.mem_.write32(compOut, 0x00010004u);
+        if (decompOut) tb.mem_.write32(decompOut, 0x00010004u);
+        tb.retI16(0);
+    });
+    reg("GetMaxCompressionSize", [](PPCToolbox& tb) {
+        uint32_t srcH = tb.argU32(0), rectP = tb.argU32(1);
+        int16_t depth = tb.argI16(2);
+        uint32_t cType = tb.argU32(4), sizeP = tb.argU32(6);
+        if (!sizeP) { tb.retI16(-50); return; }
+        if (cType != 0u && cType != fourCC("raw ")) { tb.mem_.write32(sizeP, 0u); tb.retI16(-8961); return; }
+        uint32_t srcPm = srcH ? tb.mem_.derefHandle(srcH) : 0u;
+        MacRect r = rectP ? tb.mem_.readRect(rectP) : (srcPm ? tb.mem_.readRect(srcPm + 6u) : MacRect{0, 0, 0, 0});
+        if (depth <= 0 && srcPm) depth = static_cast<int16_t>(tb.mem_.read16(srcPm + 32u));
+        if (depth <= 0) depth = 32;
+        int32_t w = std::max<int32_t>(0, r.right - r.left), h = std::max<int32_t>(0, r.bottom - r.top);
+        uint64_t rb = ((static_cast<uint64_t>(w) * static_cast<uint64_t>(depth) + 31u) / 32u) * 4u;
+        tb.mem_.write32(sizeP, static_cast<uint32_t>(std::min<uint64_t>(rb * static_cast<uint64_t>(h) + 256u, 0x7FFFFFFFu)));
+        tb.retI16(0);
+    });
+    reg("DecompressImage", [](PPCToolbox& tb) {
+        uint32_t dataPtr = tb.argU32(0), descH = tb.argU32(1), dstH = tb.argU32(2);
+        uint32_t srcRectP = tb.argU32(3), dstRectP = tb.argU32(4);
+        if (!dataPtr || !descH || !dstH) { tb.retI16(-50); return; }
+        uint32_t descP = tb.mem_.derefHandle(descH), dstPm = tb.mem_.derefHandle(dstH);
+        if (!descP || !dstPm) { tb.retI16(-50); return; }
+        if (tb.mem_.read32(descP + 4u) != fourCC("raw ")) { tb.retI16(-8961); return; }
+        int32_t dw0 = static_cast<int16_t>(tb.mem_.read16(descP + 32u));
+        int32_t dh0 = static_cast<int16_t>(tb.mem_.read16(descP + 34u));
+        int16_t sDepth = static_cast<int16_t>(tb.mem_.read16(descP + 82u));
+        if (dw0 <= 0 || dh0 <= 0 || (sDepth != 16 && sDepth != 32)) { tb.retI16(-8969); return; }
+        uint32_t dstBase = tb.mem_.read32(dstPm + 0u), dstRB = tb.mem_.read16(dstPm + 4u) & 0x3FFFu;
+        MacRect dstB = tb.mem_.readRect(dstPm + 6u);
+        int16_t dDepth = static_cast<int16_t>(tb.mem_.read16(dstPm + 32u));
+        if (!dstBase || dstRB == 0u || (dDepth != 8 && dDepth != 16 && dDepth != 32)) { tb.retI16(-50); return; }
+        MacRect sr = srcRectP ? tb.mem_.readRect(srcRectP) : MacRect{0, 0, static_cast<int16_t>(dh0), static_cast<int16_t>(dw0)};
+        MacRect dr = dstRectP ? tb.mem_.readRect(dstRectP) : dstB;
+        int32_t sw = sr.right - sr.left, sh = sr.bottom - sr.top, dw = dr.right - dr.left, dh = dr.bottom - dr.top;
+        if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) { tb.retI16(0); return; }
+        uint32_t sRB = static_cast<uint32_t>(dw0) * static_cast<uint32_t>(sDepth / 8);
+        for (int32_t dy = 0; dy < dh; ++dy) {
+            int32_t py = dr.top + dy;
+            if (py < dstB.top || py >= dstB.bottom) continue;
+            int32_t sy = std::clamp<int32_t>(sr.top + (dy * sh) / dh, 0, dh0 - 1);
+            uint32_t dRow = dstBase + static_cast<uint32_t>(py - dstB.top) * dstRB;
+            uint32_t sRow = dataPtr + static_cast<uint32_t>(sy) * sRB;
+            for (int32_t dx = 0; dx < dw; ++dx) {
+                int32_t px = dr.left + dx;
+                if (px < dstB.left || px >= dstB.right) continue;
+                int32_t sx = std::clamp<int32_t>(sr.left + (dx * sw) / dw, 0, dw0 - 1);
+                uint8_t r = 0, g = 0, b = 0;
+                if (sDepth == 32) {
+                    uint32_t sp = sRow + static_cast<uint32_t>(sx) * 4u;
+                    r = tb.mem_.read8(sp + 1u); g = tb.mem_.read8(sp + 2u); b = tb.mem_.read8(sp + 3u);
+                } else {
+                    uint16_t v = tb.mem_.read16(sRow + static_cast<uint32_t>(sx) * 2u);
+                    r = static_cast<uint8_t>((((v >> 10) & 0x1Fu) * 255u) / 31u);
+                    g = static_cast<uint8_t>((((v >> 5)  & 0x1Fu) * 255u) / 31u);
+                    b = static_cast<uint8_t>(((v         & 0x1Fu) * 255u) / 31u);
+                }
+                int32_t lx = px - dstB.left;
+                if (dDepth == 32) {
+                    tb.mem_.write32(dRow + static_cast<uint32_t>(lx) * 4u, (uint32_t(r) << 16) | (uint32_t(g) << 8) | b);
+                } else if (dDepth == 16) {
+                    tb.mem_.write16(dRow + static_cast<uint32_t>(lx) * 2u,
+                                    static_cast<uint16_t>(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)));
+                } else {
+                    tb.mem_.write8(dRow + static_cast<uint32_t>(lx), tb.qd_.nearestClutIndex({r, g, b}));
+                }
+            }
+        }
+        tb.retI16(0);
     });
 
     // =========================================================================
@@ -5487,6 +5911,9 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         bool dirty = tb.web_->poll() || tb.webNeedsRepaint_;
         tb.webNeedsRepaint_ = false;
         tb.retI32(dirty ? 1 : 0);
+    });
+    reg("WebCursorAt", [](PPCToolbox& tb) {
+        tb.retI32(tb.updateWebCursorAt(tb.argI32(0), tb.argI32(1)));
     });
     reg("WebScroll", [](PPCToolbox& tb) {
         if (!tb.web_) return;
@@ -12185,6 +12612,7 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
         {"WebSetLoadImages",      kPEFTVectorSymbol}, // 83
         {"WebLoadImages",         kPEFTVectorSymbol}, // 84
         {"WebBuildStorageInspector", kPEFTVectorSymbol}, // 85
+        {"WebCursorAt",              kPEFTVectorSymbol}, // 86
     };
     auto impOff = [](int idx) -> int16_t { return static_cast<int16_t>(8 + idx * 4); };
 
@@ -12203,41 +12631,41 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     //   [976..2895]: 6 Tab Slots * 320 B each (urlC[256] + titleP[48] + scrollY[4] + readerOn[4] + pad[8])
     //   [2896..3087]: Find bar (open flag, query, status) + Bookmarks menu handle & title scratch
     //   [3088..]:   Constant Pascal & C strings
-    constexpr int16_t kEvtOff         = 352;
-    constexpr int16_t kRectOff        = 368;
-    constexpr int16_t kPtOff          = 376;
-    constexpr int16_t kHitWinOff      = 380;
-    constexpr int16_t kBBoxOff        = 384;
-    constexpr int16_t kUrlBufOff      = 396;
-    constexpr int16_t kStBufOff       = 656;
-    constexpr int16_t kRgbBlueOff     = 912;
-    constexpr int16_t kRgbSelBgOff    = 920;
-    constexpr int16_t kRgbBlackOff    = 928;
-    constexpr int16_t kRgbWhiteOff    = 936;
-    constexpr int16_t kRgbTabBgOff    = 944;
-    constexpr int16_t kRgbTabInactOff = 952;
-    constexpr int16_t kRgbReaderOnOff = 960;
-    constexpr int16_t kTabCountOff    = 968;
-    constexpr int16_t kActiveTabOff   = 972;
-    constexpr int16_t kTabSlotsOff    = 976;
+    constexpr int16_t kEvtOff         = 416;
+    constexpr int16_t kRectOff        = 432;
+    constexpr int16_t kPtOff          = 440;
+    constexpr int16_t kHitWinOff      = 444;
+    constexpr int16_t kBBoxOff        = 448;
+    constexpr int16_t kUrlBufOff      = 460;
+    constexpr int16_t kStBufOff       = 720;
+    constexpr int16_t kRgbBlueOff     = 976;
+    constexpr int16_t kRgbSelBgOff    = 984;
+    constexpr int16_t kRgbBlackOff    = 992;
+    constexpr int16_t kRgbWhiteOff    = 1000;
+    constexpr int16_t kRgbTabBgOff    = 1008;
+    constexpr int16_t kRgbTabInactOff = 1016;
+    constexpr int16_t kRgbReaderOnOff = 1024;
+    constexpr int16_t kTabCountOff    = 1032;
+    constexpr int16_t kActiveTabOff   = 1036;
+    constexpr int16_t kTabSlotsOff    = 1040;
     constexpr int16_t kTabStride      = 320;
     constexpr int16_t kMaxTabs        = 6;
     constexpr int16_t kVpTopY         = 65;
-    constexpr int16_t kFindOpenOff    = 2896; // 4 B: inline Find bar visible
-    constexpr int16_t kBkMenuOff      = 2900; // 4 B: Bookmarks MenuHandle
-    constexpr int16_t kFindQueryOff   = 2904; // 64 B Pascal string (max 60 chars + NUL)
-    constexpr int16_t kFindStatusOff  = 2968; // 48 B Pascal string ("3 of 12" / "Not found")
-    constexpr int16_t kBkTitleOff     = 3016; // 64 B Pascal scratch for bookmark menu titles
-    constexpr int16_t kRgbFindBgOff   = 3080; // 8 B Find bar platinum backdrop
-    constexpr int16_t kGoMenuOff      = 3088; // 4 B Go MenuHandle (Prefer Dark Mode checkmark)
+    constexpr int16_t kFindOpenOff    = 2960; // 4 B: inline Find bar visible
+    constexpr int16_t kBkMenuOff      = 2964; // 4 B: Bookmarks MenuHandle
+    constexpr int16_t kFindQueryOff   = 2968; // 64 B Pascal string (max 60 chars + NUL)
+    constexpr int16_t kFindStatusOff  = 3032; // 48 B Pascal string ("3 of 12" / "Not found")
+    constexpr int16_t kBkTitleOff     = 3080; // 64 B Pascal scratch for bookmark menu titles
+    constexpr int16_t kRgbFindBgOff   = 3144; // 8 B Find bar platinum backdrop
+    constexpr int16_t kGoMenuOff      = 3152; // 4 B Go MenuHandle (Prefer Dark Mode checkmark)
     constexpr int16_t kGoDarkItem     = 13;   // Go -> Prefer Dark Mode
     constexpr int16_t kGoImgItem      = 14;   // Go -> Load Images (Cmd+Shift+I)
     constexpr int16_t kGoStorageItem  = 15;   // Go -> Cookies & Storage... (about:storage)
     constexpr int16_t kFindH          = 22;   // Find bar height (sits between viewport and status bar)
-    static_assert(8 + 86 * 4 <= kEvtOff, "import slots overlap EventRecord");
+    static_assert(8 + 87 * 4 <= kEvtOff, "import slots overlap EventRecord");
     static_assert(kTabSlotsOff + kMaxTabs * kTabStride <= kFindOpenOff, "tab slots overlap find state");
 
-    std::vector<uint8_t> data(3096, 0);
+    std::vector<uint8_t> data(3160, 0);
     auto setRGBData = [&](int16_t off, uint8_t r, uint8_t g, uint8_t b) {
         data[static_cast<size_t>(off + 0)] = r; data[static_cast<size_t>(off + 1)] = r;
         data[static_cast<size_t>(off + 2)] = g; data[static_cast<size_t>(off + 3)] = g;
@@ -13117,6 +13545,8 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.li(18, 0);
     a.li(3, 0); a.callTVector(impOff(51)); // WebSetUrlFocus(0)
     a.label("click_vp_do");
+    a.mr(3, 29); a.addi(4, 30, static_cast<int16_t>(-kVpTopY));
+    a.callTVector(impOff(86)); // WebCursorAt(vx, vy)
     emitVpRect(); // SetRect(&vpRect) honoring the Find bar
     a.mr(3, 29); a.mr(4, 30); a.addi(5, 2, kRectOff); a.li(6, 0);
     a.callTVector(impOff(38)); // WebClick(localX, localY, &vpRect, 0)

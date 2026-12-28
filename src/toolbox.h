@@ -149,6 +149,9 @@ struct HLEDialog {
     std::string title;
     bool visible = true;
     uint32_t itemsHandle = 0;
+    int16_t defaultItem = 1;
+    int16_t cancelItem = 0;
+    bool tracksCursor = false;
     std::vector<HLEDialogItem> items;
 };
 
@@ -415,7 +418,11 @@ private:
     uint32_t aeFinishTramp_ = 0;
     uint32_t nmFinishTramp_ = 0;
     uint32_t ldefFinishTramp_ = 0;
-    uint32_t guestProcFinishTramp_ = 0; // 0xAE73: generic register-based guest proc (VBL / Shutdown / Sleep)
+    uint32_t guestProcFinishTramp_ = 0;
+    uint32_t stdFilterStub_ = 0;
+    std::unordered_map<uint32_t, uint32_t> auxWinHandles_;
+    uint32_t defaultAuxWinH_ = 0;
+    uint32_t deskCPatHandle_ = 0; // 0xAE73: generic register-based guest proc (VBL / Shutdown / Sleep)
     int guestProcDepth_ = 0;
     bool guestProcReturned_ = false;
     bool mixedModeActive_ = false;
@@ -843,7 +850,14 @@ private:
     uint32_t createDialogInternal(uint32_t dStorage, const MacRect& bounds, const std::string& title,
                                   bool visible, int16_t procID, bool goAway, uint32_t refCon,
                                   uint32_t itemsHandle, const std::vector<uint8_t>* rawDitl);
-    void parseDitlItems(HLEDialog& dlg, const uint8_t* data, size_t len);
+    void parseDitlItems(HLEDialog& dlg, const uint8_t* data, size_t len,
+                        bool append = false, int16_t dx = 0, int16_t dy = 0);
+    bool callStdFilterProc(uint32_t dlgPtr, uint32_t evPtr, uint32_t itemHitPtr);
+    bool handleDialogDispatch();
+    void initWindowStateData(const HLEWindow& w);
+    void applyWindowResize(uint32_t wPtr, const MacRect& newContent, bool fUpdate, bool bringToFront);
+    void invalWindowRect(HLEWindow& w, const MacRect& r, bool isLocal);
+    void validWindowRect(HLEWindow& w, const MacRect& r, bool isLocal);
     void drawDialog(uint32_t dlgPtr);
     void redrawDesktopAndWindows();
     const ResourceEntry* findAppResource(uint32_t type, int16_t id) const;

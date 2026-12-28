@@ -298,6 +298,7 @@ public:
     const MacCursor* activeCustomCursor() const { return hasCustomCursor_ ? &customCursor_ : nullptr; }
     const PPCColorCursor* activeColorCursor() const { return hasColorCursor_ ? &colorCursor_ : nullptr; }
     bool isOverSelectableText() const;
+    const std::string& lastWebCursorName() const { return lastWebCursorName_; }
     bool isCursorHidden() const { return cursorHidden_; }
 
     // Cross-host <-> PowerPC clipboard callbacks
@@ -461,6 +462,8 @@ private:
     bool                    webLastHasScrollbar_ = true;
     bool                    webHasRendered_     = false;
     bool                    webNeedsRepaint_    = false;
+    std::string             lastWebCursorName_  = "default";
+    int                     updateWebCursorAt(int vx, int vy);
     bool                    webUrlBarHovered_   = false;
     bool                    webViewportHovered_ = false;
     bool                    webUrlBarFocused_   = false;
@@ -475,6 +478,8 @@ private:
     size_t                  webLastHtmlHash_    = 0;
     int                     webLastScrollY_     = 0;
     std::string             scrapText_;
+    std::unordered_map<uint32_t, std::vector<uint8_t>> scrapFlavors_;
+    uint32_t                scrapHandle_ = 0;
     int16_t                 scrapCount_      = 1;
     uint32_t                scrapInfoPtr_    = 0;
 

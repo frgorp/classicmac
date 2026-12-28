@@ -319,6 +319,7 @@ private:
     uint32_t keyFirstDownMs_ = 0;
     uint32_t keyLastRepeatMs_ = 0;
     bool dropTextRepeat_ = false;
+    std::string lastWindowTitle_;
 
     // Display / OpenGL state
     int scale_ = 2;

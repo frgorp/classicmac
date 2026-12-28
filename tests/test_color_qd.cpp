@@ -2928,5 +2928,96 @@ TEST_F(ColorQDFixture, OpenCPictureDirectBitsAndPolygonsRoundTripReplay) {
     mem.disposePtr(winPort);
 }
 
+// =========================================================================
+// Direct-Color CopyBits Fast-Path Verification: unscaled 8->8 & 32->8 srcCopy/ditherCopy/transparent
+// =========================================================================
+TEST_F(ColorQDFixture, ColorQDFastPath8BitAnd32BitDirectBlitExactnessAndThroughput) {
+    qd.setDisplayMode(640, 480, 8);
+    cqd.initMainDevice(640, 480, 8);
+    uint32_t winPort = mem.newPtr(156, true);
+    cqd.initCGrafPort(winPort, {0, 0, 480, 640}, {0, 0, 480, 640});
+    cqd.syncQuickDrawFromPort(winPort);
+    qd.clearScreen(false);
+
+    // 1. Unscaled 8->8 identity srcCopy + transparent exactness (256x128)
+    constexpr int kW = 256, kH = 128;
+    uint32_t src8Px = mem.newPtr(kW * kH, true);
+    uint32_t src8PM = mem.newPtr(50, true);
+    mem.write32(src8PM, src8Px);
+    mem.write16(src8PM + 4u, static_cast<uint16_t>(0x8000u | kW));
+    mem.writeRect(src8PM + 6u, {0, 0, kH, kW});
+    mem.write16(src8PM + 30u, 0u);
+    mem.write16(src8PM + 32u, 8u);
+    mem.write16(src8PM + 34u, 1u);
+    mem.write16(src8PM + 36u, 8u);
+    mem.write32(src8PM + 42u, cqd.mainClut());
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            mem.write8(src8Px + static_cast<uint32_t>(y * kW + x), static_cast<uint8_t>((x + y) & 0xFF));
+        }
+    }
+    cqd.copyBits(winPort, src8PM, winPort + 2, {0, 0, kH, kW}, {10, 20, 10 + kH, 20 + kW}, srcCopy);
+    const uint8_t* vram = mem.vram();
+    int mismatches = 0;
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            if (vram[(10 + y) * 640 + (20 + x)] != static_cast<uint8_t>((x + y) & 0xFF)) ++mismatches;
+        }
+    }
+    EXPECT_EQ(mismatches, 0);
+
+    // 2. Unscaled 32->8 srcCopy, ditherCopy (mode 64), and transparent (mode 36)
+    uint32_t src32Px = mem.newPtr(kW * kH * 4, true);
+    uint32_t src32PM = mem.newPtr(50, true);
+    mem.write32(src32PM, src32Px);
+    mem.write16(src32PM + 4u, static_cast<uint16_t>(0x8000u | (kW * 4)));
+    mem.writeRect(src32PM + 6u, {0, 0, kH, kW});
+    mem.write16(src32PM + 30u, 16u);
+    mem.write16(src32PM + 32u, 32u);
+    mem.write16(src32PM + 34u, 3u);
+    mem.write16(src32PM + 36u, 8u);
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            uint32_t argb = (y == 0 && x < 16) ? 0x00FFFFFFu // white transparent stripe
+                          : ((uint32_t(x) << 16) | (uint32_t((y * 2) & 0xFF) << 8) | 0x80u);
+            mem.write32(src32Px + static_cast<uint32_t>((y * kW + x) * 4), argb);
+        }
+    }
+    // srcCopy
+    cqd.copyBits(winPort, src32PM, winPort + 2, {0, 0, kH, kW}, {150, 20, 150 + kH, 20 + kW}, srcCopy);
+    const uint8_t redRef = static_cast<uint8_t>(cqd.color2Index({0xFFFF, 0x0000, 0x8080}));
+    EXPECT_EQ(vram[(150 + 0) * 640 + (20 + 255)], redRef);
+
+    // ditherCopy: mid-gray/blue region produces >= 2 distinct palette indices
+    cqd.copyBits(winPort, src32PM, winPort + 2, {0, 0, kH, kW}, {300, 20, 300 + kH, 20 + kW}, srcCopy | 64);
+    std::set<uint8_t> ditherSet;
+    for (int y = 32; y < 48; ++y) {
+        for (int x = 120; x < 136; ++x) {
+            ditherSet.insert(vram[(300 + y) * 640 + (20 + x)]);
+        }
+    }
+    EXPECT_GE(ditherSet.size(), 2u);
+
+    // transparent skips pure white (port back color)
+    cqd.setRGBBackColor(winPort, {0xFFFF, 0xFFFF, 0xFFFF});
+    mem.vram()[300 * 640 + 305] = 77u;
+    cqd.copyBits(winPort, src32PM, winPort + 2, {0, 0, 16, 16}, {300, 300, 316, 316}, transparent);
+    EXPECT_EQ(vram[300 * 640 + 305], 77u);
+    EXPECT_NE(vram[305 * 640 + 305], 77u);
+
+    // 3. Throughput sanity: 8 repeated 32->8 unscaled srcCopy blits (256x128 each = 262k pixels) finish cleanly
+    for (int i = 0; i < 8; ++i) {
+        cqd.copyBits(winPort, src32PM, winPort + 2, {0, 0, kH, kW}, {150, 20, 150 + kH, 20 + kW}, srcCopy);
+    }
+    EXPECT_EQ(vram[(150 + 0) * 640 + (20 + 255)], redRef);
+
+    mem.disposePtr(src32PM);
+    mem.disposePtr(src32Px);
+    mem.disposePtr(src8PM);
+    mem.disposePtr(src8Px);
+    cqd.closeCGrafPort(winPort);
+    mem.disposePtr(winPort);
+}
+
 } // namespace
 } // namespace mac

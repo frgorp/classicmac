@@ -4820,3 +4820,204 @@ TEST_F(BrowserRenderingFixture, CryptoSubtleHkdfRfc5869TestCasesAndDeriveKey) {
     EXPECT_EQ(web.evalConsole("r.dkHex"), "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf");
     EXPECT_EQ(web.evalConsole("r.extErr"), "SyntaxError");
 }
+
+// =========================================================================
+// Sprint 17: ::selection, scroll-margin-top/scroll-padding-top, @property, AES-CBC & AES-CTR
+// (NIST SP 800-38A), HTMLSelectElement / Option, ResizeObserver / MutationObserver oldValue, cursorAt
+// =========================================================================
+TEST_F(BrowserRenderingFixture, CssSelectionColorsScrollMarginTopAndAtPropertyFallback) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s17-css#target",
+        "<!DOCTYPE html><html><head><style>"
+        "@property --accent { syntax: '<color>'; inherits: true; initial-value: #d946ef; }"
+        "@property --box-w { syntax: '<length>'; inherits: true; initial-value: 90px; }"
+        "html { scroll-padding-top: 40px; }"
+        "body { margin:0; padding:0; background:#ffffff; font-size:16px; }"
+        "::selection { background-color: #1d4ed8; color: #ffffff; }"
+        "#swatch { position:absolute; left:10px; top:10px; height:24px; width: var(--box-w); background: var(--accent); }"
+        "#over { position:absolute; left:120px; top:10px; height:24px; width:40px; --accent: #16a34a; background: var(--accent); }"
+        ".sp { height:400px; }"
+        "#target { scroll-margin-top: 60px; margin:0; height:30px; }"
+        "#selp { position:absolute; left:10px; top:60px; margin:0; color:#111111; }"
+        "</style></head><body>"
+        "<div id='swatch'></div><div id='over'></div>"
+        "<p id='selp'>Select me</p>"
+        "<div class='sp'>Spacer</div>"
+        "<h2 id='target'>Target Heading</h2>"
+        "<div class='sp'>Bottom</div>"
+        "</body></html>", false);
+    web.render(vp, false);
+    // scroll-margin-top (60px) + scroll-padding-top (40px) shifts jump target 100px above raw element Y
+    int targetRawY = 400; // .sp height
+    EXPECT_EQ(web.findFragmentY("target"), targetRawY - 60 - 40);
+    EXPECT_EQ(web.scrollY(), targetRawY - 60 - 40);
+
+    // Scroll back to top to inspect @property swatches and ::selection highlight
+    web.scrollTo(0);
+    web.render(vp, false);
+    // @property initial-value resolves when unset (#d946ef, width 90px), while local override wins (#16a34a)
+    EXPECT_TRUE(hasRGBNear(qd, 20, 20, 95, 28, 0xd9, 0x46, 0xef, 8));
+    EXPECT_FALSE(hasRGBNear(qd, 102, 20, 112, 28, 0xd9, 0x46, 0xef, 8));
+    EXPECT_TRUE(hasRGBNear(qd, 130, 20, 150, 28, 0x16, 0xa3, 0x4a, 8));
+
+    // ::selection background (#1d4ed8) and foreground (#ffffff) paint cleanly over selected text
+    web.selectAllText();
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 12, 62, 70, 78, 0x1d, 0x4e, 0xd8, 12));
+    EXPECT_TRUE(hasRGBNear(qd, 12, 62, 70, 78, 0xff, 0xff, 0xff, 20));
+}
+
+TEST_F(BrowserRenderingFixture, CryptoSubtleAesCbcAndAesCtrNistVectorsAndPaddingReject) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s17-crypto",
+        "<!DOCTYPE html><html><body><script>\n"
+        "function hex(buf) { return Array.prototype.map.call(new Uint8Array(buf), function(b) { return (b < 16 ? '0' : '') + b.toString(16); }).join(''); }\n"
+        "function fh(h) { var u = new Uint8Array(h.length / 2); for (var i = 0; i < u.length; i++) u[i] = parseInt(h.substr(i * 2, 2), 16); return u; }\n"
+        "var PT = fh('6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710');\n"
+        "var IV = fh('000102030405060708090a0b0c0d0e0f');\n"
+        "var CTR = fh('f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff');\n"
+        "var K128 = fh('2b7e151628aed2a6abf7158809cf4f3c');\n"
+        "var K192 = fh('8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b');\n"
+        "var K256 = fh('603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4');\n"
+        "window.r = {};\n"
+        "function testCbc(tag, k) {\n"
+        "  return crypto.subtle.importKey('raw', k, 'AES-CBC', false, ['encrypt', 'decrypt']).then(function(ck) {\n"
+        "    return crypto.subtle.encrypt({ name: 'AES-CBC', iv: IV }, ck, PT).then(function(ct) {\n"
+        "      window.r[tag] = hex(ct);\n"
+        "      return crypto.subtle.decrypt({ name: 'AES-CBC', iv: IV }, ck, ct).then(function(back) {\n"
+        "        window.r[tag + '_rt'] = (hex(back) === hex(PT));\n"
+        "        var bad = new Uint8Array(ct); bad[bad.length - 1] ^= 0x55;\n"
+        "        return crypto.subtle.decrypt({ name: 'AES-CBC', iv: IV }, ck, bad).then(\n"
+        "          function() { window.r[tag + '_bad'] = 'accepted'; },\n"
+        "          function(e) { window.r[tag + '_bad'] = e.name; });\n"
+        "      });\n"
+        "    });\n"
+        "  });\n"
+        "}\n"
+        "function testCtr(tag, k) {\n"
+        "  return crypto.subtle.importKey('raw', k, 'AES-CTR', false, ['encrypt', 'decrypt']).then(function(ck) {\n"
+        "    return crypto.subtle.encrypt({ name: 'AES-CTR', counter: CTR, length: 64 }, ck, PT).then(function(ct) {\n"
+        "      window.r[tag] = hex(ct);\n"
+        "      return crypto.subtle.decrypt({ name: 'AES-CTR', counter: CTR, length: 64 }, ck, ct).then(function(back) {\n"
+        "        window.r[tag + '_rt'] = (hex(back) === hex(PT));\n"
+        "      });\n"
+        "    });\n"
+        "  });\n"
+        "}\n"
+        "testCbc('cbc128', K128); testCbc('cbc192', K192); testCbc('cbc256', K256);\n"
+        "testCtr('ctr128', K128); testCtr('ctr192', K192); testCtr('ctr256', K256);\n"
+        "crypto.subtle.importKey('raw', new Uint8Array(22).fill(0x0b), 'HKDF', false, ['deriveKey']).then(function(hk) {\n"
+        "  return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: new Uint8Array(0) },\n"
+        "                                 hk, { name: 'AES-CBC', length: 128 }, false, ['encrypt', 'decrypt']);\n"
+        "}).then(function(dk) { window.r.hkdfCbc = dk.algorithm.name + ':' + dk.algorithm.length; });\n"
+        "</script></body></html>", true);
+    for (int i = 0; i < 6 && web.evalConsole("window.r.hkdfCbc !== undefined && window.r.cbc256_bad !== undefined && window.r.ctr256_rt !== undefined") != "true"; ++i) web.poll();
+    EXPECT_EQ(web.evalConsole("r.cbc128"),
+              "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b273bed6b8e3c1743b7116e69e22229516"
+              "3ff1caa1681fac09120eca307586e1a78cb82807230e1321d3fae00d18cc2012");
+    EXPECT_EQ(web.evalConsole("r.cbc192"),
+              "4f021db243bc633d7178183a9fa071e8b4d9ada9ad7dedf4e5e738763f69145a571b242012fb7ae07fa9baac3df102e0"
+              "08b0e27988598881d920a9e64f5615cd612ccd79224b350935d45dd6a98f8176");
+    EXPECT_EQ(web.evalConsole("r.cbc256"),
+              "f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d39f23369a9d9bacfa530e26304231461"
+              "b2eb05e2c39be9fcda6c19078c6a9d1b3f461796d6b0d6b2e0c2a72b4d80e644");
+    EXPECT_EQ(web.evalConsole("r.ctr128"),
+              "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff5ae4df3edbd5d35e5b4f09020db03eab"
+              "1e031dda2fbe03d1792170a0f3009cee");
+    EXPECT_EQ(web.evalConsole("r.ctr192"),
+              "1abc932417521ca24f2b0459fe7e6e0b090339ec0aa6faefd5ccc2c6f4ce8e941e36b26bd1ebc670d1bd1d665620abf7"
+              "4f78a7f6d29809585a97daec58c6b050");
+    EXPECT_EQ(web.evalConsole("r.ctr256"),
+              "601ec313775789a5b7a7f504bbf3d228f443e3ca4d62b59aca84e990cacaf5c52b0930daa23de94ce87017ba2d84988d"
+              "dfc9c58db67aada613c2dd08457941a6");
+    for (const char* t : {"cbc128", "cbc192", "cbc256"}) {
+        EXPECT_EQ(web.evalConsole(std::string("r.") + t + "_rt"), "true") << t;
+        EXPECT_EQ(web.evalConsole(std::string("r.") + t + "_bad"), "OperationError") << t;
+    }
+    for (const char* t : {"ctr128", "ctr192", "ctr256"}) {
+        EXPECT_EQ(web.evalConsole(std::string("r.") + t + "_rt"), "true") << t;
+    }
+    EXPECT_EQ(web.evalConsole("r.hkdfCbc"), "AES-CBC:128");
+}
+
+TEST_F(BrowserRenderingFixture, HtmlSelectElementOptionConstructorAndEvents) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s17-select",
+        "<!DOCTYPE html><html><body>"
+        "<select id='arch'><option value='68k'>68040</option><option value='ppc' selected>PowerPC</option></select>"
+        "<script>"
+        "var s = document.getElementById('arch');"
+        "window.s0 = s.options.length + ':' + s.selectedIndex + ':' + s.value + ':' + s.selectedOptions[0].text;\n"
+        "var opt = new Option('x86_64', 'x64', false, true);\n"
+        "s.add(opt, 1);\n"
+        "window.s1 = s.options.length + ':' + s.selectedIndex + ':' + s.value + ':' + s.options[1].text;\n"
+        "s.remove(0);\n"
+        "window.s2 = s.options.length + ':' + s.selectedIndex + ':' + s.options[0].value;\n"
+        "s.selectedIndex = 1;\n"
+        "window.s3 = s.value + ':' + s.selectedOptions[0].value;\n"
+        "window.ev = [];\n"
+        "s.addEventListener('input', function() { window.ev.push('input:' + this.value); });\n"
+        "s.addEventListener('change', function() { window.ev.push('change:' + this.value); });\n"
+        "s.dispatchEvent(new Event('input')); s.dispatchEvent(new Event('change'));\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.s0"), "2:1:ppc:PowerPC");
+    EXPECT_EQ(web.evalConsole("window.s1"), "3:1:x64:x86_64");
+    EXPECT_EQ(web.evalConsole("window.s2"), "2:0:x64");
+    EXPECT_EQ(web.evalConsole("window.s3"), "ppc:ppc");
+    EXPECT_EQ(web.evalConsole("window.ev.join(',')"), "input:ppc,change:ppc");
+}
+
+TEST_F(BrowserRenderingFixture, ResizeObserverBoxSizesAndMutationObserverAttributeOldValue) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s17-obs",
+        "<!DOCTYPE html><html><body>"
+        "<div id='box' data-mode='init' style='width:120px; height:40px; padding-left:10px; padding-right:10px;'></div>"
+        "<script>"
+        "var box = document.getElementById('box');\n"
+        "window.roLog = [];\n"
+        "var ro = new ResizeObserver(function(entries) {\n"
+        "  entries.forEach(function(e) {\n"
+        "    window.roLog.push(e.contentRect.width + 'x' + e.contentRect.height + '|' + e.contentBoxSize[0].inlineSize + '|' + e.borderBoxSize[0].inlineSize);\n"
+        "  });\n"
+        "});\n"
+        "ro.observe(box);\n"
+        "window.moOld = [];\n"
+        "var moNoOld = new MutationObserver(function(recs) { window.moNoOld = recs.map(function(r) { return r.attributeName + ':' + String(r.oldValue); }); });\n"
+        "moNoOld.observe(box, { attributes: true });\n"
+        "var moWithOld = new MutationObserver(function(recs) { window.moOld = recs.map(function(r) { return r.attributeName + ':' + r.oldValue; }); });\n"
+        "moWithOld.observe(box, { attributeOldValue: true });\n"
+        "box.setAttribute('data-mode', 'dark');\n"
+        "box.setAttribute('data-mode', 'classic');\n"
+        "</script></body></html>", true);
+    for (int i = 0; i < 4 && web.evalConsole("window.roLog.length >= 1 && window.moOld.length >= 2") != "true"; ++i) web.poll();
+    EXPECT_EQ(web.evalConsole("window.roLog[0]"), "120x40|120|140");
+    EXPECT_EQ(web.evalConsole("window.moNoOld.join(',')"), "data-mode:null,data-mode:null");
+    EXPECT_EQ(web.evalConsole("window.moOld.join(',')"), "data-mode:init,data-mode:dark");
+    // Resizing the box triggers ResizeObserver with updated contentBoxSize & borderBoxSize
+    web.evalConsole("document.getElementById('box').style.width = '200px'; document.__checkResizeObservers();");
+    EXPECT_EQ(web.evalConsole("window.roLog.length"), "2");
+    EXPECT_EQ(web.evalConsole("window.roLog[1]"), "200x40|200|220");
+    // Viewport resize triggers __checkResizeObservers automatically during render()
+    web.render({0, 0, 480, 720}, false);
+    EXPECT_EQ(web.evalConsole("window.innerWidth"), "720");
+}
+
+TEST_F(BrowserRenderingFixture, LiveCssCursorIntegrationForRealMacAndDesktop) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s17-cur",
+        "<!DOCTYPE html><html><body style='margin:0; padding:0;'>"
+        "<a href='https://example.com' style='position:absolute; left:10px; top:10px;'>Link</a>"
+        "<input type='text' style='position:absolute; left:10px; top:40px; width:120px; height:22px;' value='Hello'>"
+        "<div style='position:absolute; left:10px; top:80px; width:40px; height:30px; cursor:crosshair;'></div>"
+        "<div style='position:absolute; left:60px; top:80px; width:40px; height:30px; cursor:wait;'></div>"
+        "<div style='position:absolute; left:110px; top:80px; width:40px; height:30px; cursor:not-allowed;'></div>"
+        "</body></html>", false);
+    web.render(vp, false);
+    EXPECT_EQ(web.cursorAt(20, 16), "pointer");
+    EXPECT_EQ(web.cursorAt(40, 50), "text");
+    EXPECT_EQ(web.cursorAt(25, 95), "crosshair");
+    EXPECT_EQ(web.cursorAt(75, 95), "wait");
+    EXPECT_EQ(web.cursorAt(125, 95), "not-allowed");
+    EXPECT_EQ(web.cursorAt(500, 350), "default");
+}

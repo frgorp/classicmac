@@ -182,6 +182,7 @@ const MacCursor* resolveActiveCursor(const MacDesktop& desktop, const Toolbox& t
         if (const PPCColorCursor* cc = desktop.ppcToolbox().activeColorCursor()) {
             if (outColorCursor) *outColorCursor = cc;
         }
+        if (const MacCursor* custom = desktop.ppcToolbox().activeCustomCursor()) return custom;
         if (const MacCursor* custom = desktop.activeCustomCursor()) return custom;
         if (desktop.ppcToolbox().isOverSelectableText()) {
             return &QuickDraw::standardCursor(CURSOR_IBEAM);
@@ -634,6 +635,11 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     desktop_.setDoubleClickSpeed(cfg.double_click_speed);
     desktop_.setKeyRepeatRate(cfg.key_repeat_rate);
     desktop_.setKeyRepeatDelay(cfg.key_repeat_delay);
+    // [sharing] Sharing Setup control panel: Owner Name, Macintosh Name, File Sharing, Program Linking
+    desktop_.setOwnerName(cfg.owner_name);
+    desktop_.setMacintoshName(cfg.macintosh_name);
+    desktop_.setFileSharingActive(cfg.file_sharing);
+    desktop_.setProgramLinkingActive(cfg.program_linking);
     desktop_.reset(opts_.fastBoot);
     // Classic Mac Screen Saver preferences ([screensaver] in classicmac.ini; defaults when absent)
     desktop_.setScreenSaverModeById(cfg.screensaver_mode);
@@ -1280,6 +1286,10 @@ void ClassicMacApp::saveConfigNow(bool showNotice) {
     cfg.double_click_speed = desktop_.doubleClickSpeed();
     cfg.key_repeat_rate = desktop_.keyRepeatRate();
     cfg.key_repeat_delay = desktop_.keyRepeatDelay();
+    cfg.owner_name = desktop_.ownerName();
+    cfg.macintosh_name = desktop_.macintoshName();
+    cfg.file_sharing = desktop_.isFileSharingActive();
+    cfg.program_linking = desktop_.isProgramLinkingActive();
 
     if (cfg.saveToFile(configPath_)) {
         if (showNotice) alertMsg_ = "Saved settings to " + configPath_;
@@ -4333,6 +4343,26 @@ int ClassicMacApp::run() {
         }
 
         SDL_GL_MakeCurrent(window_, glContext_);
+        {
+            char titleBuf[192];
+            int mw = static_cast<int>(mem_.screenWidth());
+            int mh = static_cast<int>(mem_.screenHeight());
+            if (desktop_.isRunningPPCApp()) {
+                const std::string& an = desktop_.ppcToolbox().currentAppName();
+                std::snprintf(titleBuf, sizeof(titleBuf), "ClassicMac - %s (%dx%d)",
+                              an.empty() ? "PowerPC App" : an.c_str(), mw, mh);
+            } else if (tb_.isAppRunning()) {
+                const std::string& an = tb_.currentAppName();
+                std::snprintf(titleBuf, sizeof(titleBuf), "ClassicMac - %s (68k, %dx%d)",
+                              an.empty() ? "68k App" : an.c_str(), mw, mh);
+            } else {
+                std::snprintf(titleBuf, sizeof(titleBuf), "ClassicMac - Mac OS 7.5.5 (%dx%d)", mw, mh);
+            }
+            if (lastWindowTitle_ != titleBuf) {
+                lastWindowTitle_ = titleBuf;
+                SDL_SetWindowTitle(window_, lastWindowTitle_.c_str());
+            }
+        }
         renderMacDisplayGL(winW, winH, fbW, fbH);
         renderImGui(winW, winH);
         SDL_GL_SwapWindow(window_);

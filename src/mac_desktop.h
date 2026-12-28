@@ -60,7 +60,8 @@ enum class DeskWinKind {
     PrintDialog,       // File -> Print... (copies, page range, destination)
     PrintMonitor,      // Background print spooler (progress + waiting queue)
     MouseKeyboardCP,   // Mouse & Keyboard control panel (double-click speed, key repeat)
-    SystemProfiler     // Mac OS 7.5.5 Apple System Profiler live diagnostic utility
+    SystemProfiler,    // Mac OS 7.5.5 Apple System Profiler live diagnostic utility
+    SharingSetup       // Mac OS 7.5.5 Sharing Setup control panel
 };
 
 struct PrintJobInfo {
@@ -401,10 +402,8 @@ public:
     std::string statusText() const;
     MacPoint cursorPos() const { return mousePos_; }
     CursorType activeCursor() const;
-    const MacCursor* activeCustomCursor() const {
-        if (ppcTb_.isAppRunning()) return ppcTb_.activeCustomCursor();
-        return tb_.isAppRunning() ? tb_.activeCustomCursor() : nullptr;
-    }
+    const MacCursor* activeCustomCursor() const;
+    std::string webCursorName() const;
     bool isCursorHidden() const {
         if (ppcTb_.isAppRunning()) return ppcTb_.isCursorHidden();
         return tb_.isAppRunning() && tb_.isCursorHidden();
@@ -761,6 +760,23 @@ public:
     std::string exportWebBookmarksToHD();
     const std::string& lastExportedBookmarksHtml() const { return lastExportedBookmarksHtml_; }
 
+    // Mac OS 7.5.5 Sharing Setup Control Panel
+    void openSharingSetup();
+    const std::string& ownerName() const { return chooserUserName_; }
+    void setOwnerName(const std::string& name);
+    const std::string& macintoshName() const { return sharingMacName_; }
+    void setMacintoshName(const std::string& name);
+    const std::string& ownerPassword() const { return sharingOwnerPassword_; }
+    bool isFileSharingActive() const { return fileSharingActive_; }
+    void setFileSharingActive(bool on);
+    bool isProgramLinkingActive() const { return programLinkingActive_; }
+    void setProgramLinkingActive(bool on);
+    int sharingFocusField() const { return sharingFocusField_; }
+
+    // Window cycling (Cmd+` / Cmd+~) & WindowShade audio feedback counter
+    int cycleWindows(bool forward = true);
+    int windowShadeSoundCount() const { return windowShadeSoundCount_; }
+
     // Mac OS 7.5.5 SimpleSound App inspection & controls
     const std::vector<AlertSoundEntry>& simpleSounds() const { return simpleSounds_; }
     bool isSoundRecording() const { return soundRecording_; }
@@ -1088,6 +1104,14 @@ private:
     // Apple System Profiler state
     int sysProfTab_ = 0; // 0=System Overview, 1=Memory & Display, 2=Volumes & Printers, 3=Extensions
     int sysProfScroll_ = 0;
+
+    // Sharing Setup Control Panel state (Owner Name shares chooserUserName_ with Chooser)
+    std::string sharingMacName_ = "Macintosh";
+    std::string sharingOwnerPassword_;
+    bool fileSharingActive_ = false;
+    bool programLinkingActive_ = false;
+    int sharingFocusField_ = 0; // 0=Owner Name, 1=Owner Password, 2=Macintosh Name
+    int windowShadeSoundCount_ = 0;
     bool webHistoryOpen_ = false;
     int webHistoryHover_ = -1;
     std::string lastPPCRequest_;
@@ -1354,6 +1378,9 @@ private:
     void handleMouseKeyboardClick(const DeskWindow& w, int lx, int ly);
     void renderSystemProfiler(const DeskWindow& w);
     void handleSystemProfilerClick(const DeskWindow& w, int lx, int ly);
+    void renderSharingSetup(const DeskWindow& w, bool active);
+    void handleSharingSetupClick(const DeskWindow& w, int lx, int ly);
+    void handleSharingSetupKey(uint8_t ascii);
     bool printableSourceForTopWindow(std::string& docName, std::string& source, int& pages) const;
     void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);
     void renderScreenSaverCP(const DeskWindow& w);

@@ -4831,11 +4831,64 @@ static std::string rewriteModernLayoutCss(const std::string& css) {
     return rewriteModernLayoutRules(css);
 }
 
+// Parse CSS `@property --name { ... initial-value: ... }` blocks, emit lowest-priority `:root`
+// defaults so unset `var(--name)` resolves cleanly, and strip `@property` blocks for litehtml.
+static std::string resolveCssAtProperty(const std::string& css) {
+    std::string lcss = toLowerASCII(css);
+    if (lcss.find("@property") == std::string::npos) return css;
+    std::string out;
+    out.reserve(css.size());
+    std::string rootDefaults;
+    size_t i = 0;
+    while (i < css.size()) {
+        size_t pos = lcss.find("@property", i);
+        if (pos == std::string::npos) {
+            out.append(css, i, css.size() - i);
+            break;
+        }
+        out.append(css, i, pos - i);
+        size_t nameStart = pos + 9;
+        while (nameStart < css.size() && std::isspace(static_cast<unsigned char>(css[nameStart]))) ++nameStart;
+        size_t brace = css.find('{', nameStart);
+        if (brace == std::string::npos) {
+            out.append(css, pos, css.size() - pos);
+            break;
+        }
+        size_t close = findMatchingCssBrace(css, brace);
+        if (close == std::string::npos) {
+            out.append(css, pos, css.size() - pos);
+            break;
+        }
+        std::string propName = trimASCII(css.substr(nameStart, brace - nameStart));
+        std::string body = css.substr(brace + 1, close - brace - 1);
+        if (propName.rfind("--", 0) == 0) {
+            std::vector<std::string> decls = splitCssDeclarations(body);
+            for (const auto& d : decls) {
+                size_t col = d.find(':');
+                if (col == std::string::npos) continue;
+                std::string k = toLowerASCII(trimASCII(d.substr(0, col)));
+                if (k == "initial-value") {
+                    std::string v = trimASCII(d.substr(col + 1));
+                    if (!v.empty()) {
+                        rootDefaults += propName + ":" + v + ";";
+                    }
+                }
+            }
+        }
+        i = close + 1;
+    }
+    if (!rootDefaults.empty()) {
+        return ":root{" + rootDefaults + "}\n" + out;
+    }
+    return out;
+}
+
 // Resolve @supports, CSS Nesting, :is()/:where(), logical properties, color-mix(), @media calc(...), CSS Generated Content alt-text, min()/max()/clamp(), letter-spacing, small-caps, and place-*!
 static std::string preprocessCssForLitehtml(const std::string& rawCss, int viewportW = 1024, int viewportH = 768) {
     double vw = static_cast<double>(std::max(160, viewportW));
     double vh = static_cast<double>(std::max(120, viewportH));
-    std::string css = resolveCssSupportsRules(rawCss);
+    std::string css = resolveCssAtProperty(rawCss);
+    css = resolveCssSupportsRules(css);
     css = resolveUserPreferenceMediaFeatures(css);
     css = resolveCssCascadeLayers(css);
     css = resolveCssLightDark(css);
@@ -5129,17 +5182,39 @@ static bool isVoidHtmlTag(const std::string& tag) {
            tag == "param" || tag == "source" || tag == "track" || tag == "wbr";
 }
 
+// Parse CSS length token (px / em / rem / pt) to integer pixels for scroll-margin-top / scroll-padding-top.
+static int parseCssScrollPx(const std::string& valRaw) {
+    std::string v = toLowerASCII(trimASCII(valRaw));
+    size_t imp = v.find("!important");
+    if (imp != std::string::npos) v = trimASCII(v.substr(0, imp));
+    if (v.empty() || v == "auto" || v == "none") return 0;
+    char* ep = nullptr;
+    double n = std::strtod(v.c_str(), &ep);
+    if (!ep || ep == v.c_str()) return 0;
+    std::string u = trimASCII(std::string(ep));
+    if (u == "em" || u == "rem") n *= 16.0;
+    else if (u == "pt") n *= (96.0 / 72.0);
+    return std::max(0, static_cast<int>(std::lround(n)));
+}
+
 // Rewrites `SEL::first-letter` / `SEL:first-letter` rules into `SEL .__mw-fl` and wraps the
 // first visible UTF-8 character/entity of each matching element in `<span class="__mw-fl">`.
-// Also parses `SEL::backdrop` rules and attaches `data-mw-backdrop="r,g,b,a"` onto matching <dialog>.
+// Also parses `SEL::backdrop` (`data-mw-backdrop`), `::selection` (`data-mw-sel-bg`/`-fg`),
+// and `scroll-margin-top` / `scroll-padding-top` (`data-mw-scroll-mt`/`-pt`).
 static std::string applyFirstLetterAndBackdropPseudos(const std::string& html) {
     std::string lhtml = toLowerASCII(html);
     bool hasFL = (lhtml.find("first-letter") != std::string::npos);
     bool hasBD = (lhtml.find("::backdrop") != std::string::npos);
-    if (!hasFL && !hasBD) return html;
+    bool hasSEL = (lhtml.find("::selection") != std::string::npos);
+    bool hasSM = (lhtml.find("scroll-margin-top") != std::string::npos ||
+                  lhtml.find("scroll-padding-top") != std::string::npos);
+    if (!hasFL && !hasBD && !hasSEL && !hasSM) return html;
 
     std::vector<std::string> flSelectors;
     std::vector<std::pair<std::string, std::string>> bdRules; // (baseSel, "r,g,b,a")
+    std::vector<std::pair<std::string, int>> smRules;         // (baseSel, px)
+    std::vector<std::pair<std::string, int>> spRules;         // (baseSel, px)
+    std::string selBgAttr, selFgAttr;
 
     auto rewriteStyleBlock = [&](const std::string& css) -> std::string {
         std::string out;
@@ -5170,6 +5245,30 @@ static std::string applyFirstLetterAndBackdropPseudos(const std::string& html) {
             for (const auto& rawS : sels) {
                 std::string st = trimASCII(rawS);
                 std::string lst = toLowerASCII(st);
+                size_t selPos = lst.find("::selection");
+                if (selPos != std::string::npos) {
+                    std::vector<std::string> decls = splitCssDeclarations(body);
+                    for (const auto& d : decls) {
+                        size_t col = d.find(':');
+                        if (col == std::string::npos) continue;
+                        std::string nm = toLowerASCII(trimASCII(d.substr(0, col)));
+                        std::string val = trimASCII(d.substr(col + 1));
+                        size_t imp = toLowerASCII(val).find("!important");
+                        if (imp != std::string::npos) val = trimASCII(val.substr(0, imp));
+                        uint8_t r = 0, g = 0, b = 0, a = 0;
+                        if ((nm == "background" || nm == "background-color") && parseCssBackdropRgba(val, r, g, b, a)) {
+                            char buf[48];
+                            std::snprintf(buf, sizeof(buf), "%u,%u,%u,%u", r, g, b, a);
+                            selBgAttr = buf;
+                        } else if (nm == "color" && parseCssBackdropRgba(val, r, g, b, a)) {
+                            char buf[48];
+                            std::snprintf(buf, sizeof(buf), "%u,%u,%u,%u", r, g, b, a);
+                            selFgAttr = buf;
+                        }
+                    }
+                    touched = true;
+                    continue;
+                }
                 size_t flPos = lst.find("::first-letter");
                 size_t flLen = 14;
                 if (flPos == std::string::npos) {
@@ -5210,6 +5309,19 @@ static std::string applyFirstLetterAndBackdropPseudos(const std::string& html) {
                     touched = true;
                     continue;
                 }
+                if (hasSM && !st.empty()) {
+                    std::vector<std::string> decls = splitCssDeclarations(body);
+                    for (const auto& d : decls) {
+                        size_t col = d.find(':');
+                        if (col == std::string::npos) continue;
+                        std::string nm = toLowerASCII(trimASCII(d.substr(0, col)));
+                        if (nm == "scroll-margin-top") {
+                            smRules.push_back({st, parseCssScrollPx(d.substr(col + 1))});
+                        } else if (nm == "scroll-padding-top") {
+                            spRules.push_back({st, parseCssScrollPx(d.substr(col + 1))});
+                        }
+                    }
+                }
                 if (!newSel.empty()) newSel += ", ";
                 newSel += st;
             }
@@ -5239,7 +5351,8 @@ static std::string applyFirstLetterAndBackdropPseudos(const std::string& html) {
         sp = en + 8;
     }
 
-    if (flSelectors.empty() && bdRules.empty()) return work;
+    if (flSelectors.empty() && bdRules.empty() && selBgAttr.empty() && selFgAttr.empty() &&
+        smRules.empty() && spRules.empty()) return work;
 
     // Pass 2: walk HTML tags to wrap first visible letter and attach data-mw-backdrop on <dialog>
     std::string out;
@@ -5317,6 +5430,39 @@ static std::string applyFirstLetterAndBackdropPseudos(const std::string& html) {
                     size_t ins = tagStr.size() - 1;
                     if (ins > 0 && tagStr[ins - 1] == '/') --ins;
                     tagStr.insert(ins, " data-mw-backdrop=\"" + matchedRgba + "\"");
+                }
+            }
+            if ((!selBgAttr.empty() || !selFgAttr.empty()) && openTag == "body") {
+                size_t ins = tagStr.size() - 1;
+                if (ins > 0 && tagStr[ins - 1] == '/') --ins;
+                if (!selBgAttr.empty()) tagStr.insert(ins, " data-mw-sel-bg=\"" + selBgAttr + "\"");
+                if (!selFgAttr.empty()) {
+                    ins = tagStr.size() - 1;
+                    if (ins > 0 && tagStr[ins - 1] == '/') --ins;
+                    tagStr.insert(ins, " data-mw-sel-fg=\"" + selFgAttr + "\"");
+                }
+            }
+            if (!smRules.empty()) {
+                int mtPx = -1;
+                for (const auto& sr : smRules) {
+                    if (matchSimpleSelectorOnStack(sr.first, stack)) mtPx = sr.second;
+                }
+                if (mtPx >= 0) {
+                    size_t ins = tagStr.size() - 1;
+                    if (ins > 0 && tagStr[ins - 1] == '/') --ins;
+                    tagStr.insert(ins, " data-mw-scroll-mt=\"" + std::to_string(mtPx) + "\"");
+                }
+            }
+            if (!spRules.empty() && (openTag == "html" || openTag == "body")) {
+                int spPx = -1;
+                for (const auto& sr : spRules) {
+                    if (sr.first == ":root" && openTag == "html") spPx = sr.second;
+                    else if (matchSimpleSelectorOnStack(sr.first, stack)) spPx = sr.second;
+                }
+                if (spPx >= 0) {
+                    size_t ins = tagStr.size() - 1;
+                    if (ins > 0 && tagStr[ins - 1] == '/') --ins;
+                    tagStr.insert(ins, " data-mw-scroll-pt=\"" + std::to_string(spPx) + "\"");
                 }
             }
             if (!flSelectors.empty() && !f.skipFirstLetter) {
@@ -5413,7 +5559,11 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         (lhtml.find("@media") != std::string::npos && lhtml.find("calc(") != std::string::npos) ||
                         lhtml.find("content:") != std::string::npos ||
                         lhtml.find("first-letter") != std::string::npos ||
-                        lhtml.find("::backdrop") != std::string::npos);
+                        lhtml.find("::backdrop") != std::string::npos ||
+                        lhtml.find("::selection") != std::string::npos ||
+                        lhtml.find("@property") != std::string::npos ||
+                        lhtml.find("scroll-margin-top") != std::string::npos ||
+                        lhtml.find("scroll-padding-top") != std::string::npos);
     // Also check for nested CSS blocks (brace depth >= 2) inside <style> without '&' (e.g. `.parent { .child { ... } }`)
     if (hasStyleTag && !hasStyleNeeds) {
         size_t sp = 0;
@@ -5548,7 +5698,9 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
         }
         work = std::move(out);
     }
-    if (lhtml.find("first-letter") != std::string::npos || lhtml.find("::backdrop") != std::string::npos) {
+    if (lhtml.find("first-letter") != std::string::npos || lhtml.find("::backdrop") != std::string::npos ||
+        lhtml.find("::selection") != std::string::npos || lhtml.find("scroll-margin-top") != std::string::npos ||
+        lhtml.find("scroll-padding-top") != std::string::npos) {
         work = applyFirstLetterAndBackdropPseudos(work);
     }
     return work;
@@ -8660,6 +8812,12 @@ public:
     bool datalistDismissed = false;
     MacRect datalistMenuVpRect{0, 0, 0, 0};
     std::vector<FormControlElement::SelectOption> activeDatalistItems;
+    bool hasCustomSelBg = false;
+    RGBColor selBgColor{176, 210, 255};
+    uint8_t selBgAlpha = 255;
+    bool hasCustomSelFg = false;
+    RGBColor selFgColor{0, 0, 0};
+    int scrollPaddingTopPx = 0;
     const IWidgetFramework* widgets = nullptr;
     std::function<void(const int16_t*, size_t, int, int)>* onAudioPcmRef = nullptr;
 
@@ -14661,6 +14819,157 @@ static JSValue jsAesGcm(JSContext* ctx, JSValueConst, int argc, JSValueConst* ar
     return JS_NewArrayBufferCopy(ctx, out.empty() ? kEmptyAb : out.data(), out.size());
 }
 
+// Inverse S-box (FIPS-197) and byte-oriented AES inverse cipher for endian-safe AES-CBC decrypt.
+static const uint8_t kAesInvSbox[256] = {
+    0x52,0x09,0x6a,0xd5,0x30,0x36,0xa5,0x38,0xbf,0x40,0xa3,0x9e,0x81,0xf3,0xd7,0xfb,0x7c,0xe3,0x39,0x82,0x9b,0x2f,0xff,0x87,
+    0x34,0x8e,0x43,0x44,0xc4,0xde,0xe9,0xcb,0x54,0x7b,0x94,0x32,0xa6,0xc2,0x23,0x3d,0xee,0x4c,0x95,0x0b,0x42,0xfa,0xc3,0x4e,
+    0x08,0x2e,0xa1,0x66,0x28,0xd9,0x24,0xb2,0x76,0x5b,0xa2,0x49,0x6d,0x8b,0xd1,0x25,0x72,0xf8,0xf6,0x64,0x86,0x68,0x98,0x16,
+    0xd4,0xa4,0x5c,0xcc,0x5d,0x65,0xb6,0x92,0x6c,0x70,0x48,0x50,0xfd,0xed,0xb9,0xda,0x5e,0x15,0x46,0x57,0xa7,0x8d,0x9d,0x84,
+    0x90,0xd8,0xab,0x00,0x8c,0xbc,0xd3,0x0a,0xf7,0xe4,0x58,0x05,0xb8,0xb3,0x45,0x06,0xd0,0x2c,0x1e,0x8f,0xca,0x3f,0x0f,0x02,
+    0xc1,0xaf,0xbd,0x03,0x01,0x13,0x8a,0x6b,0x3a,0x91,0x11,0x41,0x4f,0x67,0xdc,0xea,0x97,0xf2,0xcf,0xce,0xf0,0xb4,0xe6,0x73,
+    0x96,0xac,0x74,0x22,0xe7,0xad,0x35,0x85,0xe2,0xf9,0x37,0xe8,0x1c,0x75,0xdf,0x6e,0x47,0xf1,0x1a,0x71,0x1d,0x29,0xc5,0x89,
+    0x6f,0xb7,0x62,0x0e,0xaa,0x18,0xbe,0x1b,0xfc,0x56,0x3e,0x4b,0xc6,0xd2,0x79,0x20,0x9a,0xdb,0xc0,0xfe,0x78,0xcd,0x5a,0xf4,
+    0x1f,0xdd,0xa8,0x33,0x88,0x07,0xc7,0x31,0xb1,0x12,0x10,0x59,0x27,0x80,0xec,0x5f,0x60,0x51,0x7f,0xa9,0x19,0xb5,0x4a,0x0d,
+    0x2d,0xe5,0x7a,0x9f,0x93,0xc9,0x9c,0xef,0xa0,0xe0,0x3b,0x4d,0xae,0x2a,0xf5,0xb0,0xc8,0xeb,0xbb,0x3c,0x83,0x53,0x99,0x61,
+    0x17,0x2b,0x04,0x7e,0xba,0x77,0xd6,0x26,0xe1,0x69,0x14,0x63,0x55,0x21,0x0c,0x7d};
+
+static inline uint8_t aesGfMulByte(uint8_t a, uint8_t b) {
+    uint8_t res = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (b & 1u) res ^= a;
+        a = aesXtime(a);
+        b >>= 1;
+    }
+    return res;
+}
+
+static void aesDecryptBlock(const AesKeySchedule& ks, const uint8_t in[16], uint8_t out[16]) {
+    uint8_t s[16];
+    for (int i = 0; i < 16; ++i) s[i] = static_cast<uint8_t>(in[i] ^ ks.rk[ks.rounds * 16 + i]);
+    for (int r = ks.rounds - 1; r >= 0; --r) {
+        uint8_t t[16];
+        // InvShiftRows + InvSubBytes
+        for (int c = 0; c < 4; ++c) {
+            for (int row = 0; row < 4; ++row) {
+                t[c * 4 + row] = kAesInvSbox[s[((c - row + 4) & 3) * 4 + row]];
+            }
+        }
+        for (int i = 0; i < 16; ++i) t[i] = static_cast<uint8_t>(t[i] ^ ks.rk[r * 16 + i]);
+        if (r != 0) {
+            for (int c = 0; c < 4; ++c) {
+                uint8_t* col = t + c * 4;
+                uint8_t a0 = col[0], a1 = col[1], a2 = col[2], a3 = col[3];
+                col[0] = static_cast<uint8_t>(aesGfMulByte(a0, 14) ^ aesGfMulByte(a1, 11) ^ aesGfMulByte(a2, 13) ^ aesGfMulByte(a3, 9));
+                col[1] = static_cast<uint8_t>(aesGfMulByte(a0, 9)  ^ aesGfMulByte(a1, 14) ^ aesGfMulByte(a2, 11) ^ aesGfMulByte(a3, 13));
+                col[2] = static_cast<uint8_t>(aesGfMulByte(a0, 13) ^ aesGfMulByte(a1, 9)  ^ aesGfMulByte(a2, 14) ^ aesGfMulByte(a3, 11));
+                col[3] = static_cast<uint8_t>(aesGfMulByte(a0, 11) ^ aesGfMulByte(a1, 13) ^ aesGfMulByte(a2, 9)  ^ aesGfMulByte(a3, 14));
+            }
+        }
+        std::memcpy(s, t, 16);
+    }
+    std::memcpy(out, s, 16);
+}
+
+// AES-CBC (NIST SP 800-38A) with PKCS#7 padding and constant-time unpadding validation.
+static bool aesCbcCrypt(bool encrypt, const std::vector<uint8_t>& key, const std::vector<uint8_t>& iv,
+                        const std::vector<uint8_t>& input, std::vector<uint8_t>& output) {
+    AesKeySchedule ks;
+    if (!aesExpandKey(key, ks) || iv.size() != 16) return false;
+    uint8_t prev[16];
+    std::memcpy(prev, iv.data(), 16);
+    if (encrypt) {
+        size_t pad = 16 - (input.size() % 16);
+        std::vector<uint8_t> padded = input;
+        padded.resize(input.size() + pad, static_cast<uint8_t>(pad));
+        output.resize(padded.size());
+        for (size_t off = 0; off < padded.size(); off += 16) {
+            uint8_t blk[16];
+            for (int k = 0; k < 16; ++k) blk[k] = static_cast<uint8_t>(padded[off + k] ^ prev[k]);
+            aesEncryptBlock(ks, blk, output.data() + off);
+            std::memcpy(prev, output.data() + off, 16);
+        }
+        return true;
+    }
+    if (input.empty() || (input.size() % 16) != 0) return false;
+    std::vector<uint8_t> plain(input.size());
+    for (size_t off = 0; off < input.size(); off += 16) {
+        uint8_t dec[16];
+        aesDecryptBlock(ks, input.data() + off, dec);
+        for (int k = 0; k < 16; ++k) plain[off + k] = static_cast<uint8_t>(dec[k] ^ prev[k]);
+        std::memcpy(prev, input.data() + off, 16);
+    }
+    uint8_t padByte = plain.back();
+    uint8_t bad = (padByte == 0 || padByte > 16 || padByte > plain.size()) ? 1u : 0u;
+    for (size_t k = 0; k < 16; ++k) {
+        uint8_t b = plain[plain.size() - 1u - k];
+        if (k < padByte) bad |= static_cast<uint8_t>(b ^ padByte);
+    }
+    if (bad != 0) return false;
+    plain.resize(plain.size() - padByte);
+    output = std::move(plain);
+    return true;
+}
+
+// AES-CTR (NIST SP 800-38A): increments the rightmost `lengthBits` (1..128) bits of the big-endian counter.
+static bool aesCtrCrypt(const std::vector<uint8_t>& key, const std::vector<uint8_t>& counterInit,
+                        int lengthBits, const std::vector<uint8_t>& input, std::vector<uint8_t>& output) {
+    AesKeySchedule ks;
+    if (!aesExpandKey(key, ks) || counterInit.size() != 16 || lengthBits < 1 || lengthBits > 128) return false;
+    uint8_t ctr[16];
+    std::memcpy(ctr, counterInit.data(), 16);
+    output.resize(input.size());
+    for (size_t off = 0; off < input.size(); off += 16) {
+        uint8_t ksb[16];
+        aesEncryptBlock(ks, ctr, ksb);
+        for (size_t k = 0; k < 16 && off + k < input.size(); ++k) {
+            output[off + k] = static_cast<uint8_t>(input[off + k] ^ ksb[k]);
+        }
+        // Increment rightmost `lengthBits` bits big-endian with wrap within `lengthBits`.
+        int bitsLeft = lengthBits;
+        uint8_t carry = 1;
+        for (int idx = 15; idx >= 0 && bitsLeft > 0 && carry; --idx) {
+            int take = std::min(8, bitsLeft);
+            uint8_t mask = (take == 8) ? 0xFFu : static_cast<uint8_t>((1u << take) - 1u);
+            uint16_t low = static_cast<uint16_t>(ctr[idx] & mask) + carry;
+            ctr[idx] = static_cast<uint8_t>((ctr[idx] & static_cast<uint8_t>(~mask)) | (low & mask));
+            carry = (low > mask) ? 1u : 0u;
+            bitsLeft -= take;
+        }
+    }
+    return true;
+}
+
+// __macweb_aes_cbc(encrypt, keyAB, ivAB, dataAB) -> ArrayBuffer
+static JSValue jsAesCbc(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 4) return JS_ThrowTypeError(ctx, "aes-cbc requires 4 arguments");
+    bool encrypt = JS_ToBool(ctx, argv[0]) > 0;
+    std::vector<uint8_t> key = jsArrayBufferBytes(ctx, argv[1]);
+    std::vector<uint8_t> iv = jsArrayBufferBytes(ctx, argv[2]);
+    std::vector<uint8_t> data = jsArrayBufferBytes(ctx, argv[3]);
+    std::vector<uint8_t> out;
+    if (!aesCbcCrypt(encrypt, key, iv, data, out)) {
+        return JS_ThrowInternalError(ctx, encrypt ? "AES-CBC encryption failed" : "AES-CBC decryption failed");
+    }
+    static const uint8_t kEmptyAb[1] = {0};
+    return JS_NewArrayBufferCopy(ctx, out.empty() ? kEmptyAb : out.data(), out.size());
+}
+
+// __macweb_aes_ctr(keyAB, counterAB, lengthBits, dataAB) -> ArrayBuffer
+static JSValue jsAesCtr(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 4) return JS_ThrowTypeError(ctx, "aes-ctr requires 4 arguments");
+    std::vector<uint8_t> key = jsArrayBufferBytes(ctx, argv[0]);
+    std::vector<uint8_t> ctr = jsArrayBufferBytes(ctx, argv[1]);
+    int32_t lenBits = 64;
+    JS_ToInt32(ctx, &lenBits, argv[2]);
+    std::vector<uint8_t> data = jsArrayBufferBytes(ctx, argv[3]);
+    std::vector<uint8_t> out;
+    if (!aesCtrCrypt(key, ctr, lenBits, data, out)) {
+        return JS_ThrowInternalError(ctx, "AES-CTR operation failed");
+    }
+    static const uint8_t kEmptyAb[1] = {0};
+    return JS_NewArrayBufferCopy(ctx, out.empty() ? kEmptyAb : out.data(), out.size());
+}
+
 // __macweb_selection_text() -> the user's current native text selection (window.getSelection fallback)
 static JSValue jsSelectionText(JSContext* ctx, JSValueConst, int, JSValueConst*) {
     auto* jctx = static_cast<JsExecContext*>(JS_GetContextOpaque(ctx));
@@ -17566,7 +17875,11 @@ static const char* kWebApiPolyfillJS = R"JS(
           addedNodes: (detail && detail.addedNodes) || [],
           removedNodes: (detail && detail.removedNodes) || [],
           attributeName: (detail && detail.attributeName) || null,
-          oldValue: (detail && detail.oldValue !== undefined) ? detail.oldValue : null
+          oldValue: (type === 'attributes' && cfg.opts.attributeOldValue && detail && detail.oldValue !== undefined)
+              ? detail.oldValue
+              : ((type === 'characterData' && cfg.opts.characterDataOldValue && detail && detail.oldValue !== undefined)
+                  ? detail.oldValue
+                  : null)
         };
         obs._records.push(rec);
         if (!obs._scheduled) {
@@ -18842,6 +19155,156 @@ static const char* kWebApiPolyfillJS = R"JS(
         this.value = String(cur);
       };
       el.stepDown = function(n) { this.stepUp(-((n === undefined) ? 1 : (Number(n) || 1))); };
+      if (upper === 'SELECT') {
+        function __selOpts(sel) {
+          var arr = [];
+          for (var i = 0; i < sel.children.length; i++) {
+            var ch = sel.children[i];
+            if (ch.tagName === 'OPTION') arr.push(ch);
+            else if (ch.tagName === 'OPTGROUP' && ch.children) {
+              for (var j = 0; j < ch.children.length; j++) {
+                if (ch.children[j].tagName === 'OPTION') arr.push(ch.children[j]);
+              }
+            }
+          }
+          return arr;
+        }
+        function __selSync(sel) {
+          var savedCN = sel.childNodes;
+          var savedC = sel.children;
+          var parts = [];
+          for (var i = 0; i < sel.children.length; i++) parts.push(serializeNodeToHtml(sel.children[i]));
+          sel.innerHTML = parts.join('');
+          sel.childNodes = savedCN;
+          sel.children = savedC;
+          sel.__dirtyHtml = true;
+        }
+        Object.defineProperty(el, 'multiple', {
+          enumerable: true,
+          get: function() { return Object.prototype.hasOwnProperty.call(this.attributes, 'multiple'); },
+          set: function(v) { if (v) this.attributes['multiple'] = ''; else delete this.attributes['multiple']; }
+        });
+        Object.defineProperty(el, 'options', {
+          enumerable: true,
+          get: function() {
+            var sel = this;
+            var list = __selOpts(sel);
+            list.add = function(opt, before) { sel.add(opt, before); };
+            list.remove = function(idx) { sel.remove(idx); };
+            return list;
+          }
+        });
+        Object.defineProperty(el, 'selectedIndex', {
+          enumerable: true,
+          get: function() {
+            var opts = __selOpts(this);
+            for (var i = 0; i < opts.length; i++) if (opts[i].selected) return i;
+            return opts.length > 0 && !this.multiple ? 0 : -1;
+          },
+          set: function(idx) {
+            var opts = __selOpts(this);
+            var n = Number(idx);
+            for (var i = 0; i < opts.length; i++) {
+              var on = (i === n);
+              opts[i].selected = on;
+              if (on) opts[i].attributes['selected'] = ''; else delete opts[i].attributes['selected'];
+            }
+            if (n >= 0 && n < opts.length) _fVal = String(opts[n].value);
+            else _fVal = '';
+            __selSync(this);
+          }
+        });
+        Object.defineProperty(el, 'selectedOptions', {
+          enumerable: true,
+          get: function() {
+            var opts = __selOpts(this), out = [];
+            for (var i = 0; i < opts.length; i++) if (opts[i].selected) out.push(opts[i]);
+            if (out.length === 0 && opts.length > 0 && !this.multiple) out.push(opts[0]);
+            return out;
+          }
+        });
+        Object.defineProperty(el, 'value', {
+          enumerable: true, configurable: true,
+          get: function() {
+            var so = this.selectedOptions;
+            return so.length > 0 ? String(so[0].value) : String(_fVal || '');
+          },
+          set: function(v) {
+            var sv = String(v);
+            var opts = __selOpts(this);
+            var matched = false;
+            for (var i = 0; i < opts.length; i++) {
+              var on = (!matched && String(opts[i].value) === sv);
+              if (on) matched = true;
+              opts[i].selected = on;
+              if (on) opts[i].attributes['selected'] = ''; else delete opts[i].attributes['selected'];
+            }
+            _fVal = matched ? sv : '';
+            this.__dirtyInputValue = true;
+            __selSync(this);
+          }
+        });
+        el.add = function(opt, before) {
+          if (!opt) return;
+          var ref = null;
+          if (typeof before === 'number') {
+            var opts = __selOpts(this);
+            ref = (before >= 0 && before < opts.length) ? opts[before] : null;
+          } else if (before && before.nodeType === 1) {
+            ref = before;
+          }
+          if (ref) this.insertBefore(opt, ref);
+          else this.appendChild(opt);
+          if (opt.selected && !this.multiple) {
+            var all = __selOpts(this);
+            for (var i = 0; i < all.length; i++) {
+              if (all[i] !== opt) { all[i].selected = false; delete all[i].attributes['selected']; }
+            }
+          }
+          __selSync(this);
+        };
+        var _origSelRemove = el.remove;
+        el.remove = function(idx) {
+          if (arguments.length === 0) { if (_origSelRemove) return _origSelRemove.call(this); return; }
+          var opts = __selOpts(this);
+          var n = Number(idx);
+          if (n >= 0 && n < opts.length) {
+            this.removeChild(opts[n]);
+            __selSync(this);
+          }
+        };
+      }
+    } else if (upper === 'OPTION') {
+      var _optSel = false;
+      var _optDefSel = false;
+      var _optVal = null;
+      Object.defineProperty(el, 'text', {
+        enumerable: true,
+        get: function() { return this.textContent; },
+        set: function(v) { this.textContent = String(v === undefined || v === null ? '' : v); }
+      });
+      Object.defineProperty(el, 'value', {
+        enumerable: true, configurable: true,
+        get: function() {
+          if (_optVal !== null) return _optVal;
+          if (Object.prototype.hasOwnProperty.call(this.attributes, 'value')) return this.attributes['value'];
+          return this.textContent;
+        },
+        set: function(v) { _optVal = String(v); this.attributes['value'] = _optVal; }
+      });
+      Object.defineProperty(el, 'defaultSelected', {
+        enumerable: true,
+        get: function() { return _optDefSel; },
+        set: function(v) { _optDefSel = !!v; }
+      });
+      Object.defineProperty(el, 'selected', {
+        enumerable: true,
+        get: function() { return _optSel; },
+        set: function(v) {
+          _optSel = !!v;
+          if (_optSel) this.attributes['selected'] = ''; else delete this.attributes['selected'];
+        }
+      });
     } else if (upper === 'FORM') {
       Object.defineProperty(el, 'elements', {
         enumerable: true,
@@ -18997,12 +19460,16 @@ static const char* kWebApiPolyfillJS = R"JS(
     this.observe = function(target, opts) {
       if (!target) return;
       var o = opts || {};
+      var attrOld = !!o.attributeOldValue;
+      var cdOld = !!o.characterDataOldValue;
       this._targets.push({
         target: target,
         opts: {
           childList: !!o.childList,
-          attributes: !!o.attributes || (!o.childList && !o.characterData),
-          characterData: !!o.characterData,
+          attributes: !!o.attributes || attrOld || (!o.childList && !o.characterData && !cdOld),
+          characterData: !!o.characterData || cdOld,
+          attributeOldValue: attrOld,
+          characterDataOldValue: cdOld,
           subtree: !!o.subtree
         }
       });
@@ -19021,21 +19488,75 @@ static const char* kWebApiPolyfillJS = R"JS(
     };
   };
 
-  // Functional ResizeObserver
+  // Functional ResizeObserver with borderBoxSize / contentBoxSize / contentRect change tracking
+  var __resizeObservers = [];
+  function __roMeasure(target) {
+    var rect = (typeof target.getBoundingClientRect === 'function')
+        ? target.getBoundingClientRect()
+        : { x: 0, y: 0, top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 };
+    var cw = Number(rect.width) || 0;
+    var ch = Number(rect.height) || 0;
+    var padX = 0, padY = 0;
+    if (target.style) {
+      var pl = parseFloat(target.style.paddingLeft) || parseFloat(target.style.padding) || 0;
+      var pr = parseFloat(target.style.paddingRight) || parseFloat(target.style.padding) || 0;
+      var pt = parseFloat(target.style.paddingTop) || parseFloat(target.style.padding) || 0;
+      var pb = parseFloat(target.style.paddingBottom) || parseFloat(target.style.padding) || 0;
+      var bl = parseFloat(target.style.borderLeftWidth) || parseFloat(target.style.borderWidth) || 0;
+      var br = parseFloat(target.style.borderRightWidth) || parseFloat(target.style.borderWidth) || 0;
+      var bt = parseFloat(target.style.borderTopWidth) || parseFloat(target.style.borderWidth) || 0;
+      var bb = parseFloat(target.style.borderBottomWidth) || parseFloat(target.style.borderWidth) || 0;
+      padX = pl + pr + bl + br;
+      padY = pt + pb + bt + bb;
+    }
+    var bsz = { inlineSize: cw + padX, blockSize: ch + padY };
+    var csz = { inlineSize: cw, blockSize: ch };
+    return {
+      target: target,
+      contentRect: { x: rect.x || 0, y: rect.y || 0, top: rect.top || 0, left: rect.left || 0,
+                     width: cw, height: ch, right: (rect.left || 0) + cw, bottom: (rect.top || 0) + ch },
+      borderBoxSize: [bsz],
+      contentBoxSize: [csz],
+      _w: cw, _h: ch, _bw: bsz.inlineSize, _bh: bsz.blockSize
+    };
+  }
+  doc.__checkResizeObservers = function() {
+    for (var oi = 0; oi < __resizeObservers.length; oi++) {
+      var obs = __resizeObservers[oi];
+      if (!obs || typeof obs._cb !== 'function') continue;
+      var changed = [];
+      for (var ti = 0; ti < obs._entries.length; ti++) {
+        var slot = obs._entries[ti];
+        var m = __roMeasure(slot.target);
+        if (m._w !== slot.w || m._h !== slot.h || m._bw !== slot.bw || m._bh !== slot.bh) {
+          slot.w = m._w; slot.h = m._h; slot.bw = m._bw; slot.bh = m._bh;
+          changed.push({ target: m.target, contentRect: m.contentRect,
+                         borderBoxSize: m.borderBoxSize, contentBoxSize: m.contentBoxSize });
+        }
+      }
+      if (changed.length > 0) {
+        try { obs._cb(changed, obs); } catch (e) { g.console.error('[ResizeObserver] ' + e); }
+      }
+    }
+  };
   g.ResizeObserver = function(cb) {
     this._cb = cb;
     this._targets = [];
+    this._entries = [];
     this.observe = function(target) {
       if (!target || this._targets.indexOf(target) >= 0) return;
       this._targets.push(target);
+      var slot = { target: target, w: -1, h: -1, bw: -1, bh: -1 };
+      this._entries.push(slot);
+      if (__resizeObservers.indexOf(this) < 0) __resizeObservers.push(this);
       var self = this;
       Promise.resolve().then(function() {
         if (self._targets.indexOf(target) < 0 || typeof self._cb !== 'function') return;
-        var rect = (typeof target.getBoundingClientRect === 'function')
-            ? target.getBoundingClientRect()
-            : { x: 0, y: 0, top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 };
+        var m = __roMeasure(target);
+        slot.w = m._w; slot.h = m._h; slot.bw = m._bw; slot.bh = m._bh;
         try {
-          self._cb([{ target: target, contentRect: rect }], self);
+          self._cb([{ target: target, contentRect: m.contentRect,
+                      borderBoxSize: m.borderBoxSize, contentBoxSize: m.contentBoxSize }], self);
         } catch (e) {
           g.console.error('[ResizeObserver] ' + e);
         }
@@ -19043,10 +19564,13 @@ static const char* kWebApiPolyfillJS = R"JS(
     };
     this.unobserve = function(target) {
       var idx = this._targets.indexOf(target);
-      if (idx >= 0) this._targets.splice(idx, 1);
+      if (idx >= 0) { this._targets.splice(idx, 1); this._entries.splice(idx, 1); }
     };
     this.disconnect = function() {
       this._targets = [];
+      this._entries = [];
+      var idx = __resizeObservers.indexOf(this);
+      if (idx >= 0) __resizeObservers.splice(idx, 1);
     };
   };
   // Functional IntersectionObserver
@@ -21574,6 +22098,83 @@ static const char* kWebApiPolyfillJS = R"JS(
     subtle.decrypt = function(alg, key, data) { return gcm(false, alg, key, data); };
   })();
 
+  // ===== crypto.subtle AES-CBC (PKCS#7) & AES-CTR (128/192/256) =====
+  (function() {
+    var subtle = g.crypto && g.crypto.subtle;
+    if (!subtle || typeof g.CryptoKey !== 'function') return;
+    var CK = g.CryptoKey;
+    function cErr(name, msg) {
+      if (typeof g.DOMException === 'function') return new g.DOMException(msg, name);
+      var e = new Error(msg); e.name = name; return e;
+    }
+    function bytesOf(data) {
+      if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(0));
+      if (ArrayBuffer.isView(data)) { var s = new Uint8Array(data.buffer, data.byteOffset, data.byteLength); var c = new Uint8Array(s.length); c.set(s); return c; }
+      return null;
+    }
+    function algNameOf(alg) { return String((alg && typeof alg === 'object') ? alg.name : alg).toUpperCase(); }
+    function isCbcCtr(alg) { var n = algNameOf(alg); return n === 'AES-CBC' || n === 'AES-CTR'; }
+    var prevImport = subtle.importKey, prevGen = subtle.generateKey, prevEnc = subtle.encrypt, prevDec = subtle.decrypt;
+    subtle.importKey = function(format, keyData, alg, extractable, usages) {
+      if (!isCbcCtr(alg)) return prevImport.apply(this, arguments);
+      var an = algNameOf(alg);
+      return new Promise(function(res, rej) {
+        var raw = null;
+        if (format === 'raw') raw = bytesOf(keyData);
+        else if (format === 'jwk' && keyData && keyData.kty === 'oct' && typeof keyData.k === 'string') {
+          var b64 = keyData.k.replace(/-/g, '+').replace(/_/g, '/');
+          while (b64.length % 4) b64 += '=';
+          var bin = g.atob(b64); raw = new Uint8Array(bin.length);
+          for (var i = 0; i < bin.length; i++) raw[i] = bin.charCodeAt(i) & 255;
+        } else { rej(cErr('NotSupportedError', 'Unsupported key format: ' + format)); return; }
+        if (!raw) { rej(new TypeError('keyData must be a BufferSource')); return; }
+        if (raw.length !== 16 && raw.length !== 24 && raw.length !== 32) { rej(cErr('DataError', 'AES key data must be 128, 192 or 256 bits')); return; }
+        res(new CK('secret', { name: an, length: raw.length * 8 }, extractable, usages, raw));
+      });
+    };
+    subtle.generateKey = function(alg, extractable, usages) {
+      if (!isCbcCtr(alg)) return prevGen.apply(this, arguments);
+      var an = algNameOf(alg);
+      return new Promise(function(res, rej) {
+        var bits = Number(alg.length);
+        if (bits !== 128 && bits !== 192 && bits !== 256) { rej(cErr('OperationError', 'AES key length must be 128, 192 or 256')); return; }
+        var raw = new Uint8Array(bits / 8); g.crypto.getRandomValues(raw);
+        res(new CK('secret', { name: an, length: bits }, extractable, usages, raw));
+      });
+    };
+    function runCbcCtr(encrypt, alg, key, data) {
+      var an = algNameOf(alg);
+      return new Promise(function(res, rej) {
+        if (!(key instanceof CK) || key.algorithm.name !== an) { rej(cErr('InvalidAccessError', 'Key algorithm mismatch')); return; }
+        var use = encrypt ? 'encrypt' : 'decrypt';
+        if (key.usages.indexOf(use) < 0) { rej(cErr('InvalidAccessError', 'Key usages do not include ' + use)); return; }
+        var bytes = bytesOf(data);
+        if (!bytes) { rej(new TypeError('data must be a BufferSource')); return; }
+        if (an === 'AES-CBC') {
+          var iv = bytesOf(alg.iv);
+          if (!iv || iv.length !== 16) { rej(cErr('OperationError', 'AES-CBC iv must be 16 bytes')); return; }
+          try { res(g.__macweb_aes_cbc(encrypt, key._raw.slice(0).buffer, iv.buffer, bytes.buffer)); }
+          catch (e) { rej(cErr('OperationError', encrypt ? 'AES-CBC encryption failed' : 'Invalid AES-CBC padding or ciphertext')); }
+        } else {
+          var ctr = bytesOf(alg.counter);
+          var len = Number(alg.length);
+          if (!ctr || ctr.length !== 16) { rej(cErr('OperationError', 'AES-CTR counter must be 16 bytes')); return; }
+          if (!(len >= 1 && len <= 128)) { rej(cErr('OperationError', 'AES-CTR length must be 1..128')); return; }
+          try { res(g.__macweb_aes_ctr(key._raw.slice(0).buffer, ctr.buffer, len, bytes.buffer)); }
+          catch (e) { rej(cErr('OperationError', 'AES-CTR operation failed')); }
+        }
+      });
+    }
+    subtle.encrypt = function(alg, key, data) {
+      if (!isCbcCtr(alg)) return prevEnc.apply(this, arguments);
+      return runCbcCtr(true, alg, key, data);
+    };
+    subtle.decrypt = function(alg, key, data) {
+      if (!isCbcCtr(alg)) return prevDec.apply(this, arguments);
+      return runCbcCtr(false, alg, key, data);
+    };
+  })();
+
   // ===== crypto.subtle HKDF (RFC 5869) importKey / deriveBits / deriveKey =====
   (function() {
     var subtle = g.crypto && g.crypto.subtle;
@@ -21634,7 +22235,7 @@ static const char* kWebApiPolyfillJS = R"JS(
           if (!key || key.usages.indexOf('deriveKey') < 0) throw cErr('InvalidAccessError', 'Key usages do not include deriveKey');
           var dName = String((derivedAlg && typeof derivedAlg === 'object') ? derivedAlg.name : derivedAlg).toUpperCase();
           var bits = 0;
-          if (dName === 'AES-GCM') {
+          if (dName === 'AES-GCM' || dName === 'AES-CBC' || dName === 'AES-CTR') {
             bits = Number(derivedAlg.length);
             if (bits !== 128 && bits !== 192 && bits !== 256) throw cErr('OperationError', 'AES key length must be 128, 192 or 256');
           } else if (dName === 'HMAC') {
@@ -22000,6 +22601,15 @@ static const char* kWebApiPolyfillJS = R"JS(
   doc.__applyInlineStyle = function(el, cssText) {
     if (el && el.style) applyInlineStyleString(el.style, cssText);
   };
+  g.Option = function Option(text, value, defaultSelected, selected) {
+    var opt = doc.createElement('option');
+    var t = (text === undefined || text === null) ? '' : String(text);
+    opt.text = t;
+    opt.value = (value === undefined) ? t : String(value);
+    opt.defaultSelected = !!defaultSelected;
+    opt.selected = !!(selected || defaultSelected);
+    return opt;
+  };
   doc.__registerPageElement = function(tag, id, cls, styleStr, textVal, valueVal, w, h, canvasKey, isOpen, srcVal, maxVal, hrefVal, mediaIdx, rawInnerHtml) {
     var el = makeElement(tag);
     el.id = String(id || '');
@@ -22016,6 +22626,21 @@ static const char* kWebApiPolyfillJS = R"JS(
       }
       if (!doc.__templates) doc.__templates = [];
       doc.__templates.push(el);
+    } else if (el.tagName === 'SELECT' && rawInnerHtml) {
+      var selDoc = parseHtmlIntoTree(String(rawInnerHtml));
+      var scn = selDoc.body.childNodes.slice();
+      for (var si = 0; si < scn.length; si++) {
+        var sn = scn[si];
+        if (sn.tagName === 'OPTION') {
+          if (Object.prototype.hasOwnProperty.call(sn.attributes, 'selected')) {
+            sn.defaultSelected = true;
+            sn.selected = true;
+          }
+          el.appendChild(sn);
+        }
+      }
+      el.__lightDomHtml = String(rawInnerHtml);
+      el.__dirtyHtml = false;
     } else {
       if (rawInnerHtml) el.__lightDomHtml = String(rawInnerHtml);
       if (textVal) { el.textContent = String(textVal); el.__dirtyText = false; el.__dirtyHtml = false; }
@@ -22430,6 +23055,8 @@ static void setupBrowserGlobals(JSContext* ctx, const std::string& url, const st
     JS_SetPropertyStr(ctx, global, "__macweb_pbkdf2", JS_NewCFunction(ctx, jsPbkdf2, "__macweb_pbkdf2", 5));
     JS_SetPropertyStr(ctx, global, "__macweb_hkdf", JS_NewCFunction(ctx, jsHkdf, "__macweb_hkdf", 5));
     JS_SetPropertyStr(ctx, global, "__macweb_aes_gcm", JS_NewCFunction(ctx, jsAesGcm, "__macweb_aes_gcm", 6));
+    JS_SetPropertyStr(ctx, global, "__macweb_aes_cbc", JS_NewCFunction(ctx, jsAesCbc, "__macweb_aes_cbc", 4));
+    JS_SetPropertyStr(ctx, global, "__macweb_aes_ctr", JS_NewCFunction(ctx, jsAesCtr, "__macweb_aes_ctr", 4));
     JS_SetPropertyStr(ctx, global, "__macweb_selection_text", JS_NewCFunction(ctx, jsSelectionText, "__macweb_selection_text", 0));
     JS_FreeValue(ctx, global);
 
@@ -24984,6 +25611,10 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                     }
                     if (tn.find('-') != std::string::npos) {
                         ide.customAttrs.assign(a.attrs.begin(), a.attrs.end());
+                    } else {
+                        for (const auto& kv : a.attrs) {
+                            if (kv.first.rfind("data-", 0) == 0) ide.customAttrs.push_back(kv);
+                        }
                     }
                     if (isFormCtrl) {
                         ide.inputType = a.get("type");
@@ -27092,6 +27723,34 @@ void WebEngine::rebuildDocument(int width) {
     int cssVpH = std::max(120, container_->clientRect.height() > 0 ? container_->clientRect.height() : qd_.screenHeight());
     std::string renderHtml = preprocessHtmlCssForLitehtml(currentHtml_, layoutWidth_, cssVpH);
     if (!loadImages_) renderHtml = replaceImagesWithAltBoxes(renderHtml);
+    container_->hasCustomSelBg = false;
+    container_->selBgColor = {176, 210, 255};
+    container_->selBgAlpha = 255;
+    container_->hasCustomSelFg = false;
+    container_->selFgColor = {0, 0, 0};
+    container_->scrollPaddingTopPx = 0;
+    {
+        auto readRgbaMarker = [&](const char* attr, bool& hasOut, RGBColor& colOut, uint8_t& aOut) {
+            size_t p = renderHtml.find(attr);
+            if (p == std::string::npos) return;
+            p += std::strlen(attr);
+            int r = 0, g = 0, b = 0, a = 255;
+            if (std::sscanf(renderHtml.c_str() + p, "%d,%d,%d,%d", &r, &g, &b, &a) == 4) {
+                hasOut = true;
+                colOut = {static_cast<uint8_t>(std::clamp(r, 0, 255)),
+                          static_cast<uint8_t>(std::clamp(g, 0, 255)),
+                          static_cast<uint8_t>(std::clamp(b, 0, 255))};
+                aOut = static_cast<uint8_t>(std::clamp(a, 0, 255));
+            }
+        };
+        uint8_t dummyFgA = 255;
+        readRgbaMarker("data-mw-sel-bg=\"", container_->hasCustomSelBg, container_->selBgColor, container_->selBgAlpha);
+        readRgbaMarker("data-mw-sel-fg=\"", container_->hasCustomSelFg, container_->selFgColor, dummyFgA);
+        size_t spPos = renderHtml.find("data-mw-scroll-pt=\"");
+        if (spPos != std::string::npos) {
+            container_->scrollPaddingTopPx = std::max(0, std::atoi(renderHtml.c_str() + spPos + 19));
+        }
+    }
     doc_ = litehtml::document::createFromString(renderHtml, container_.get(), masterCss);
     if (doc_) {
         if (!savedControls.empty() && savedControls.size() == container_->formControls.size()) {
@@ -27937,7 +28596,27 @@ int WebEngine::findFragmentY(const std::string& fragment) const {
     std::string decoded = percentDecodeFragment(want);
 
     int foundIdY = -1;
+    int foundIdScrollMargin = 0;
     int foundNameY = -1;
+    int foundNameScrollMargin = 0;
+    auto readScrollMarginTop = [](const litehtml::element::ptr& el) -> int {
+        if (!el) return 0;
+        if (const char* mt = el->get_attr("data-mw-scroll-mt"); mt && *mt) {
+            return std::max(0, std::atoi(mt));
+        }
+        if (const char* st = el->get_attr("style"); st && *st) {
+            std::string lst = toLowerASCII(st);
+            size_t p = lst.find("scroll-margin-top");
+            if (p != std::string::npos) {
+                size_t col = lst.find(':', p + 17);
+                if (col != std::string::npos) {
+                    size_t end = lst.find(';', col + 1);
+                    return parseCssScrollPx(lst.substr(col + 1, end == std::string::npos ? std::string::npos : end - col - 1));
+                }
+            }
+        }
+        return 0;
+    };
     std::function<void(const std::shared_ptr<litehtml::render_item>&, float)> walk;
     walk = [&](const std::shared_ptr<litehtml::render_item>& ri, float parentAbsY) {
         if (!ri || foundIdY >= 0) return;
@@ -27947,6 +28626,7 @@ int WebEngine::findFragmentY(const std::string& fragment) const {
             const char* idAttr = el->get_attr("id");
             if (idAttr && (decoded == idAttr || want == idAttr)) {
                 foundIdY = std::max(0, static_cast<int>(std::floor(myAbsY)));
+                foundIdScrollMargin = readScrollMarginTop(el);
                 return;
             }
             if (foundNameY < 0) {
@@ -27955,6 +28635,7 @@ int WebEngine::findFragmentY(const std::string& fragment) const {
                     const char* nmAttr = el->get_attr("name");
                     if (nmAttr && (decoded == nmAttr || want == nmAttr)) {
                         foundNameY = std::max(0, static_cast<int>(std::floor(myAbsY)));
+                        foundNameScrollMargin = readScrollMarginTop(el);
                     }
                 }
             }
@@ -27965,7 +28646,13 @@ int WebEngine::findFragmentY(const std::string& fragment) const {
         }
     };
     walk(doc_->root_render(), 0.0f);
-    return (foundIdY >= 0) ? foundIdY : foundNameY;
+    if (foundIdY >= 0) {
+        return std::max(0, foundIdY - foundIdScrollMargin - container_->scrollPaddingTopPx);
+    }
+    if (foundNameY >= 0) {
+        return std::max(0, foundNameY - foundNameScrollMargin - container_->scrollPaddingTopPx);
+    }
+    return -1;
 }
 
 std::string WebEngine::cursorAt(int vx, int vy) const {
@@ -28231,13 +28918,30 @@ void WebEngine::render(const MacRect& viewport, bool drawScrollbar) {
     bool heightChanged = (std::abs(vh - container_->clientRect.height()) > 4);
     container_->clientRect = {0, 0, static_cast<int16_t>(vh), static_cast<int16_t>(vw)};
 
-    if (!doc_ || std::abs(vw - layoutWidth_) > 4) {
+    bool widthChanged = (!doc_ || std::abs(vw - layoutWidth_) > 4);
+    if (widthChanged) {
         rebuildDocument(vw);
     } else if (heightChanged && doc_) {
         doc_->media_changed();
         doc_->render(litehtml::pixel_t(layoutWidth_));
         contentHeight_ = static_cast<int>(std::ceil(doc_->height().value()));
         container_->collectStickyItems(doc_);
+    }
+    if ((widthChanged || heightChanged) && jsEnabled_ && pageJs_ && pageJs_->ctx && pageJs_->rt) {
+        JSContext* ctx = pageJs_->ctx;
+        JSValue glob = JS_GetGlobalObject(ctx);
+        JS_SetPropertyStr(ctx, glob, "innerWidth", JS_NewInt32(ctx, vw));
+        JS_SetPropertyStr(ctx, glob, "innerHeight", JS_NewInt32(ctx, vh));
+        JSValue docObj = JS_GetPropertyStr(ctx, glob, "document");
+        JSValue roFn = JS_GetPropertyStr(ctx, docObj, "__checkResizeObservers");
+        if (JS_IsFunction(ctx, roFn)) {
+            JSValue rr = JS_Call(ctx, roFn, docObj, 0, nullptr);
+            JS_FreeValue(ctx, rr);
+        }
+        JS_FreeValue(ctx, roFn);
+        JS_FreeValue(ctx, docObj);
+        JS_FreeValue(ctx, glob);
+        drainJsJobs(pageJs_->rt, pageJs_->jctx);
     }
 
     GrafState saved = qd_.state();
@@ -28394,15 +29098,63 @@ void WebEngine::render(const MacRect& viewport, bool drawScrollbar) {
                     int gy1 = std::min(clipY1, saved.origin.v + contentVp.top + static_cast<int>(std::ceil(run.vpY + run.height)));
                     if (gx0 >= gx1 || gy0 >= gy1) continue;
                     if (qd_.colorMode()) {
-                        for (int gy = gy0; gy < gy1; ++gy) {
-                            const uint8_t* row = cfb + static_cast<size_t>(gy * sw) * 3;
-                            for (int gx = gx0; gx < gx1; ++gx) {
-                                const uint8_t* p = row + static_cast<size_t>(gx) * 3;
-                                qd_.setPixelRGBGlobal(gx, gy, {
-                                    static_cast<uint8_t>((static_cast<uint32_t>(p[0]) * 176u + 127u) / 255u),
-                                    static_cast<uint8_t>((static_cast<uint32_t>(p[1]) * 210u + 127u) / 255u),
-                                    static_cast<uint8_t>((static_cast<uint32_t>(p[2]) * 255u + 127u) / 255u)
-                                });
+                        if (container_->hasCustomSelBg) {
+                            const RGBColor sbg = container_->selBgColor;
+                            const uint32_t sa = container_->selBgAlpha;
+                            const uint32_t inv = 255u - sa;
+                            for (int gy = gy0; gy < gy1; ++gy) {
+                                const uint8_t* row = cfb + static_cast<size_t>(gy * sw) * 3;
+                                for (int gx = gx0; gx < gx1; ++gx) {
+                                    if (sa >= 253u) {
+                                        qd_.setPixelRGBGlobal(gx, gy, sbg);
+                                    } else {
+                                        const uint8_t* p = row + static_cast<size_t>(gx) * 3;
+                                        qd_.setPixelRGBGlobal(gx, gy, {
+                                            static_cast<uint8_t>((sbg.r * sa + p[0] * inv + 127u) / 255u),
+                                            static_cast<uint8_t>((sbg.g * sa + p[1] * inv + 127u) / 255u),
+                                            static_cast<uint8_t>((sbg.b * sa + p[2] * inv + 127u) / 255u)
+                                        });
+                                    }
+                                }
+                            }
+                            if (container_->hasCustomSelFg) {
+                                std::string slice = run.text.substr(sc, ec - sc);
+                                if (!slice.empty()) {
+                                    MacRect prevClip = qd_.state().clipRect;
+                                    qd_.setClipRect({static_cast<int16_t>(gy0), static_cast<int16_t>(gx0),
+                                                     static_cast<int16_t>(gy1), static_cast<int16_t>(gx1)});
+                                    if (run.useTrueType) {
+                                        TTFontMetrics fm = TrueTypeFonts::instance().metrics(run.ttSpec);
+                                        TrueTypeFonts::instance().drawText(
+                                            qd_, run.ttSpec, slice.data(), slice.size(),
+                                            static_cast<float>(contentVp.left) + run.vpX + x0,
+                                            static_cast<float>(contentVp.top) + run.vpY + fm.ascent,
+                                            container_->selFgColor, 255);
+                                    } else {
+                                        GrafState st = qd_.state();
+                                        qd_.state().txFont = run.bmpFontId;
+                                        qd_.state().txFace = run.bmpStyle;
+                                        qd_.setForeColor(container_->selFgColor);
+                                        qd_.drawStringAt(
+                                            static_cast<int16_t>(contentVp.left + static_cast<int>(std::lround(run.vpX + x0))),
+                                            static_cast<int16_t>(contentVp.top + static_cast<int>(std::lround(run.vpY)) + BitmapFonts::fontAscent(run.bmpFontId)),
+                                            slice);
+                                        qd_.state() = st;
+                                    }
+                                    qd_.setClipRect(prevClip);
+                                }
+                            }
+                        } else {
+                            for (int gy = gy0; gy < gy1; ++gy) {
+                                const uint8_t* row = cfb + static_cast<size_t>(gy * sw) * 3;
+                                for (int gx = gx0; gx < gx1; ++gx) {
+                                    const uint8_t* p = row + static_cast<size_t>(gx) * 3;
+                                    qd_.setPixelRGBGlobal(gx, gy, {
+                                        static_cast<uint8_t>((static_cast<uint32_t>(p[0]) * 176u + 127u) / 255u),
+                                        static_cast<uint8_t>((static_cast<uint32_t>(p[1]) * 210u + 127u) / 255u),
+                                        static_cast<uint8_t>((static_cast<uint32_t>(p[2]) * 255u + 127u) / 255u)
+                                    });
+                                }
                             }
                         }
                     } else {
@@ -28809,6 +29561,7 @@ bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
             std::string idStr = sid ? sid : "";
             container_->openSelect.reset();
             if (jsEnabled_ && (!js.empty() || !idStr.empty())) {
+                dispatchJsElementEvent(idStr, "", "input", val, idx);
                 dispatchJsElementEvent(idStr, js, "change", val, idx);
             }
             return true;
@@ -29180,6 +29933,7 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                 std::string selVal = sel->value;
                 container_->openSelect.reset();
                 if (jsEnabled_ && (!js.empty() || !idStr.empty())) {
+                    dispatchJsElementEvent(idStr, "", "input", selVal, optIdx);
                     dispatchJsElementEvent(idStr, js, "change", selVal, optIdx);
                 }
                 return true;

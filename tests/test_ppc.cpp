@@ -6728,5 +6728,239 @@ TEST(PPCToolboxTest, QuickDrawPPCUpgradedDirectColorAndPolygonsShowcase) {
     EXPECT_FALSE(tb.isAppCrashed());
 }
 
+// =========================================================================
+// Sprint 17 Tests: Date/LongDate & MacRoman, ICM & Multi-Flavor Scrap,
+//                  MacWeb (PPC) live CSS cursorAt
+// =========================================================================
+
+TEST(PPCToolboxTest, PPCDateTimeLongDateAndMacRomanTextCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    cpu.setImportHandler([&](PPCCPU&, uint32_t id) { tb.handleImportCall(id); });
+    cpu.gpr[1] = STACK_TOP - 256u;
+    auto stub = [&](const char* sym) { uint32_t tv = 0; tb.registerImportStub("InterfaceLib", sym, nullptr, &tv); return tv; };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> a(args);
+        return cpu.callTVector(stub(sym), a.data(), static_cast<uint32_t>(a.size()));
+    };
+
+    // 1. 1904-epoch Date2Secs / Secs2Date (leap year 2000-02-29 + epoch day 0 = Friday)
+    uint32_t dt = mem.newPtr(16, true), secsP = mem.newPtr(8, true);
+    call("SecondsToDate", {0u, dt});
+    EXPECT_EQ(mem.read16(dt + 0u), 1904u);
+    EXPECT_EQ(mem.read16(dt + 2u), 1u);
+    EXPECT_EQ(mem.read16(dt + 4u), 1u);
+    EXPECT_EQ(mem.read16(dt + 12u), 6u); // Friday
+
+    mem.write16(dt + 0u, 2000u); mem.write16(dt + 2u, 2u); mem.write16(dt + 4u, 29u);
+    mem.write16(dt + 6u, 14u);   mem.write16(dt + 8u, 30u); mem.write16(dt + 10u, 45u);
+    call("DateToSeconds", {dt, secsP});
+    uint32_t s2000 = mem.read32(secsP);
+    mem.zeroBytes(dt, 14u);
+    call("SecondsToDate", {s2000, dt});
+    EXPECT_EQ(mem.read16(dt + 0u), 2000u);
+    EXPECT_EQ(mem.read16(dt + 2u), 2u);
+    EXPECT_EQ(mem.read16(dt + 4u), 29u);
+    EXPECT_EQ(mem.read16(dt + 6u), 14u);
+    EXPECT_EQ(mem.read16(dt + 8u), 30u);
+    EXPECT_EQ(mem.read16(dt + 10u), 45u);
+    EXPECT_EQ(mem.read16(dt + 12u), 3u); // Tuesday
+
+    // 2. 64-bit LongDateToSeconds / LongSecondsToDate (pre-1904 negative timestamp)
+    uint32_t ld = mem.newPtr(32, true), ls = mem.newPtr(8, true);
+    mem.zeroBytes(ld, 28u);
+    mem.write16(ld + 2u, 1899u); mem.write16(ld + 4u, 12u); mem.write16(ld + 6u, 31u);
+    mem.write16(ld + 8u, 23u);   mem.write16(ld + 10u, 59u); mem.write16(ld + 12u, 59u);
+    call("LongDateToSeconds", {ld, ls});
+    EXPECT_NE(mem.read32(ls) & 0x80000000u, 0u); // negative 64-bit timestamp
+    mem.zeroBytes(ld, 28u);
+    call("LongSecondsToDate", {ls, ld});
+    EXPECT_EQ(mem.read16(ld + 2u), 1899u);
+    EXPECT_EQ(mem.read16(ld + 4u), 12u);
+    EXPECT_EQ(mem.read16(ld + 6u), 31u);
+    EXPECT_EQ(mem.read16(ld + 8u), 23u);
+    EXPECT_EQ(mem.read16(ld + 20u), 1u); // pm = 1
+
+    // 3. MacRoman UppercaseText / LowercaseText / StripDiacritics / FindScriptRun
+    uint32_t buf = mem.newPtr(32, true), lenUsed = mem.newPtr(4, true);
+    const uint8_t sample[8] = {0x8E /* é */, 0x9F /* ü */, 0x96 /* ñ */, 0x8D /* ç */, 0xBE /* æ */, 0xD8 /* ÿ */, 'a', 'B'};
+    mem.writeBytes(buf, sample, 8u);
+    call("UppercaseText", {buf, 8u, 0u});
+    EXPECT_EQ(mem.read8(buf + 0u), 0x83u); // É
+    EXPECT_EQ(mem.read8(buf + 1u), 0x86u); // Ü
+    EXPECT_EQ(mem.read8(buf + 2u), 0x84u); // Ñ
+    EXPECT_EQ(mem.read8(buf + 3u), 0x82u); // Ç
+    EXPECT_EQ(mem.read8(buf + 4u), 0xAEu); // Æ
+    EXPECT_EQ(mem.read8(buf + 5u), 0xD9u); // Ÿ
+    EXPECT_EQ(mem.read8(buf + 6u), 'A');
+    EXPECT_EQ(mem.read8(buf + 7u), 'B');
+    call("LowercaseText", {buf, 8u, 0u});
+    EXPECT_EQ(mem.read8(buf + 0u), 0x8Eu);
+    EXPECT_EQ(mem.read8(buf + 5u), 0xD8u);
+    EXPECT_EQ(mem.read8(buf + 7u), 'b');
+    call("StripDiacritics", {buf, 8u, 0u});
+    EXPECT_EQ(mem.read8(buf + 0u), 'e');
+    EXPECT_EQ(mem.read8(buf + 1u), 'u');
+    EXPECT_EQ(mem.read8(buf + 2u), 'n');
+    EXPECT_EQ(mem.read8(buf + 3u), 'c');
+    EXPECT_EQ(mem.read8(buf + 4u), 0xBEu); // ligature æ preserved
+    EXPECT_EQ(mem.read8(buf + 5u), 'y');
+    EXPECT_EQ(call("FindScriptRun", {buf, 8u, lenUsed}), 0u);
+    EXPECT_EQ(mem.read32(lenUsed), 8u);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCImageCompressionManagerAndMultiFlavorScrapCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    cpu.setImportHandler([&](PPCCPU&, uint32_t id) { tb.handleImportCall(id); });
+    cpu.gpr[1] = STACK_TOP - 256u;
+    auto stub = [&](const char* lib, const char* sym) { uint32_t tv = 0; tb.registerImportStub(lib, sym, nullptr, &tv); return tv; };
+    auto callL = [&](const char* lib, const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> a(args);
+        return cpu.callTVector(stub(lib, sym), a.data(), static_cast<uint32_t>(a.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v); };
+    auto s32 = [](uint32_t v) { return static_cast<int32_t>(v); };
+
+    // 1. QuickTimeLib ICM: CodecManagerVersion, GetCodecNameList, GetCodecInfo, FindCodec, GetMaxCompressionSize, DecompressImage
+    uint32_t verP = mem.newPtr(4, true), listOut = mem.newPtr(4, true), infoP = mem.newPtr(72, true);
+    EXPECT_EQ(s16(callL("QuickTimeLib", "CodecManagerVersion", {verP})), 0);
+    EXPECT_EQ(mem.read32(verP), 0x00020500u);
+    EXPECT_EQ(s16(callL("QuickTimeLib", "GetCodecNameList", {listOut, 1u})), 0);
+    uint32_t listP = mem.read32(listOut);
+    ASSERT_NE(listP, 0u);
+    EXPECT_EQ(mem.read16(listP), 1u);
+    EXPECT_EQ(mem.read32(listP + 6u), fourCC("raw "));
+    EXPECT_EQ(s16(callL("QuickTimeLib", "DisposeCodecNameList", {listP})), 0);
+
+    EXPECT_EQ(s16(callL("QuickTimeLib", "GetCodecInfo", {infoP, fourCC("raw "), 0u})), 0);
+    EXPECT_EQ(mem.readPString(infoP), "None");
+    EXPECT_EQ(s16(callL("QuickTimeLib", "GetCodecInfo", {infoP, fourCC("xxxx"), 0u})), -8961); // noCodecErr
+    uint32_t compP = mem.newPtr(4, true), decompP = mem.newPtr(4, true);
+    EXPECT_EQ(s16(callL("QuickTimeLib", "FindCodec", {fourCC("raw "), 0u, compP, decompP})), 0);
+    EXPECT_NE(mem.read32(decompP), 0u);
+    EXPECT_EQ(s16(callL("QuickTimeLib", "FindCodec", {fourCC("jpeg"), 0u, compP, decompP})), -8961);
+
+    uint32_t rectP = mem.newPtr(8, true), sizeP = mem.newPtr(4, true);
+    mem.writeRect(rectP, {0, 0, 4, 4});
+    EXPECT_EQ(s16(callL("QuickTimeLib", "GetMaxCompressionSize", {0u, rectP, 32u, 0u, fourCC("raw "), 0u, sizeP})), 0);
+    EXPECT_GE(mem.read32(sizeP), 64u);
+
+    // DecompressImage: 4x4 raw 32-bit xRGB -> 32-bit PixMap
+    uint32_t rawSrc = mem.newPtr(4 * 4 * 4, true), dstPx = mem.newPtr(4 * 4 * 4, true);
+    for (int i = 0; i < 16; ++i) mem.write32(rawSrc + static_cast<uint32_t>(i * 4), 0x00112233u + static_cast<uint32_t>(i));
+    uint32_t descH = mem.newHandle(86, true), dstPmH = mem.newHandle(50, true);
+    uint32_t descP = mem.derefHandle(descH), dstPm = mem.derefHandle(dstPmH);
+    mem.write32(descP + 4u, fourCC("raw "));
+    mem.write16(descP + 32u, 4u); mem.write16(descP + 34u, 4u); mem.write16(descP + 82u, 32u);
+    mem.write32(dstPm + 0u, dstPx); mem.write16(dstPm + 4u, 0x8000u | 16u);
+    mem.writeRect(dstPm + 6u, {0, 0, 4, 4}); mem.write16(dstPm + 32u, 32u);
+    EXPECT_EQ(s16(callL("QuickTimeLib", "DecompressImage", {rawSrc, descH, dstPmH, rectP, rectP, 0u, 0u})), 0);
+    EXPECT_EQ(mem.read32(dstPx + 0u), 0x00112233u);
+    EXPECT_EQ(mem.read32(dstPx + 15u * 4u), 0x00112233u + 15u);
+
+    // 2. Multi-flavor Scrap Manager (TEXT, PICT, styl coexist without clobbering!)
+    EXPECT_EQ(s32(callL("InterfaceLib", "ZeroScrap", {})), 0);
+    uint32_t pTxt = mem.newPtr(16, true), pStyl = mem.newPtr(16, true), pPict = mem.newPtr(16, true);
+    mem.writeBytes(pTxt, "Hello", 5u);
+    mem.writeBytes(pStyl, "\x00\x01\xAA\xBB", 4u);
+    mem.writeBytes(pPict, "\x11\x22\x33\x44\x55\x66", 6u);
+    EXPECT_EQ(s32(callL("InterfaceLib", "PutScrap", {5u, fourCC("TEXT"), pTxt})), 0);
+    EXPECT_EQ(s32(callL("InterfaceLib", "PutScrap", {4u, fourCC("styl"), pStyl})), 0);
+    EXPECT_EQ(s32(callL("InterfaceLib", "PutScrap", {6u, fourCC("PICT"), pPict})), 0);
+    uint32_t info = callL("InterfaceLib", "InfoScrap", {});
+    ASSERT_NE(info, 0u);
+    EXPECT_GE(mem.read32(info + 0u), 39u); // 3 flavor headers (24B) + 5 + 4 + 6 = 39B
+    EXPECT_EQ(mem.read16(info + 10u), 1u); // scrapState > 0 (in memory)
+
+    uint32_t hOut = mem.newHandle(0, true), offP = mem.newPtr(4, true);
+    EXPECT_EQ(s32(callL("InterfaceLib", "GetScrap", {hOut, fourCC("TEXT"), offP})), 5);
+    EXPECT_EQ(mem.getHandleSize(hOut), 5u);
+    EXPECT_EQ(mem.read8(mem.derefHandle(hOut) + 0u), 'H');
+    EXPECT_EQ(s32(callL("InterfaceLib", "GetScrap", {hOut, fourCC("styl"), offP})), 4);
+    EXPECT_EQ(mem.read8(mem.derefHandle(hOut) + 2u), 0xAAu);
+    EXPECT_EQ(s32(callL("InterfaceLib", "GetScrap", {0u, fourCC("PICT"), offP})), 6); // size probe
+    EXPECT_EQ(s32(callL("InterfaceLib", "GetScrap", {hOut, fourCC("NOPE"), offP})), -102); // noTypeErr
+    EXPECT_EQ(s32(callL("InterfaceLib", "ZeroScrap", {})), 0);
+    EXPECT_EQ(s32(callL("InterfaceLib", "GetScrap", {hOut, fourCC("PICT"), offP})), -102);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, MacWebPPCLiveCssCursorAtReflection) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(1024, 684, 1);
+    WebEngine web(qd);
+    PPCToolbox tb(mem, cpu, qd);
+    tb.setWebEngine(&web);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("browser-ppc", err)) << err;
+    for (int i = 0; i < 4; ++i) tb.tickFrame(400000u);
+    ASSERT_TRUE(tb.isAppRunning());
+    EXPECT_TRUE(tb.missingImports().empty());
+
+    // Load a page with explicit CSS cursor zones + hyperlink
+    const std::string html =
+        "<!doctype html><html><body style='margin:0'>"
+        "<div style='height:40px;background:#eef'><a href='https://example.com' style='display:block;height:40px'>Link</a></div>"
+        "<div style='height:40px;cursor:crosshair'>Cross</div>"
+        "<div style='height:40px;cursor:move'>Move</div>"
+        "<div style='height:40px;cursor:not-allowed'>Blocked</div>"
+        "<div style='height:40px;cursor:wait'>Wait</div>"
+        "</body></html>";
+    web.loadHtml("https://cursor.test/", html, false);
+    for (int i = 0; i < 4; ++i) tb.tickFrame(400000u);
+
+    uint32_t winPtr = mem.read32(lm::WindowList);
+    ASSERT_NE(winPtr, 0u);
+    MacRect cont = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118u)) + 2u);
+    int vx = cont.left + 40;
+    int vpTop = cont.top + 65;
+
+    // Hover link -> pointer hand custom cursor
+    tb.postMouseMove(vx, vpTop + 20, false);
+    EXPECT_EQ(tb.lastWebCursorName(), "pointer");
+    ASSERT_NE(tb.activeCustomCursor(), nullptr);
+    const uint16_t handRow0 = tb.activeCustomCursor()->data[0];
+    EXPECT_NE(handRow0, 0u);
+
+    // Hover crosshair -> CURSOR_CROSS
+    tb.postMouseMove(vx, vpTop + 60, false);
+    EXPECT_EQ(tb.lastWebCursorName(), "crosshair");
+    ASSERT_NE(tb.activeCustomCursor(), nullptr);
+    EXPECT_EQ(tb.activeCustomCursor()->data[7], QuickDraw::standardCursor(CURSOR_CROSS).data[7]);
+
+    // Hover move -> 4-way move cursor (distinct from hand)
+    tb.postMouseMove(vx, vpTop + 100, false);
+    EXPECT_EQ(tb.lastWebCursorName(), "move");
+    ASSERT_NE(tb.activeCustomCursor(), nullptr);
+    EXPECT_NE(tb.activeCustomCursor()->data[0], handRow0);
+
+    // Hover not-allowed -> crossed-circle custom cursor
+    tb.postMouseMove(vx, vpTop + 140, false);
+    EXPECT_EQ(tb.lastWebCursorName(), "not-allowed");
+    ASSERT_NE(tb.activeCustomCursor(), nullptr);
+
+    // Hover wait -> CURSOR_WATCH
+    tb.postMouseMove(vx, vpTop + 180, false);
+    EXPECT_EQ(tb.lastWebCursorName(), "wait");
+    ASSERT_NE(tb.activeCustomCursor(), nullptr);
+    EXPECT_EQ(tb.activeCustomCursor()->data[0], QuickDraw::standardCursor(CURSOR_WATCH).data[0]);
+
+    // Leaving viewport clears custom cursor back to default arrow
+    tb.postMouseMove(cont.left + 40, cont.top + 8, false);
+    EXPECT_EQ(tb.lastWebCursorName(), "default");
+    EXPECT_EQ(tb.activeCustomCursor(), nullptr);
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+}
+
 } // namespace
 } // namespace mac

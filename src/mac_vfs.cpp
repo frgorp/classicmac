@@ -1229,7 +1229,7 @@ int16_t MacVFS::hOpenResFile(int16_t vRefNum, int32_t dirID, const std::string& 
     rf.nodeId = node->id;
     rf.fork = std::move(parsed);
     rf.dirty = false;
-    rf.attrs = 0;
+    rf.attrs = (perm == 1 /*fsRdPerm*/ || node->locked) ? 0x0080u : 0u;
     openResFiles_.push_back(std::move(rf));
 
     OpenFile fcb;
@@ -1877,7 +1877,7 @@ void MacVFS::setResFileAttrs(int16_t refNum, uint16_t attrs, Memory* mem) {
         setResErr(resFNotFound, mem);
         return;
     }
-    rf->attrs = attrs;
+    rf->attrs = (rf->refNum == SYS_RES_REFNUM) ? static_cast<uint16_t>(attrs | 0x0080u) : attrs;
     setResErr(noErr, mem);
 }
 

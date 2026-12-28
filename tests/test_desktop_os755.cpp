@@ -5045,5 +5045,208 @@ TEST_F(DesktopOS755Fixture, AppleSystemProfilerReflectsExtensionsAndResolutionCh
     desktop.render();
 }
 
+TEST_F(DesktopOS755Fixture, SharingSetupOwnerMacNameToggleAndConfigPersistence) {
+    // Open via Control Panels -> General -> Sharing... button
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+    clickAppleMenuItem(desktop, 9); // Control Panels
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    ASSERT_EQ(cp->kind, DeskWinKind::ControlPanel);
+
+    // Click Sharing... button (lx=214..294, ly=296..314)
+    desktop.onMouseDown(cp->rect.left + 254, cp->rect.top + 305, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 254, cp->rect.top + 305);
+    const DeskWindow* ss = findTopWin(desktop);
+    ASSERT_NE(ss, nullptr);
+    EXPECT_EQ(ss->kind, DeskWinKind::SharingSetup);
+    EXPECT_FALSE(desktop.isFileSharingActive());
+    EXPECT_FALSE(desktop.isProgramLinkingActive());
+
+    // Edit Owner Name via keyboard after clearing default
+    desktop.onMouseDown(ss->rect.left + 200, ss->rect.top + 65, false, false, false);
+    desktop.onMouseUp(ss->rect.left + 200, ss->rect.top + 65);
+    for (int i = 0; i < 24; ++i) desktop.onKeyDown(8, 0x33, false, false);
+    for (char c : std::string("Ada Lovelace")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    EXPECT_EQ(desktop.ownerName(), "Ada Lovelace");
+    EXPECT_EQ(desktop.chooserUserName(), "Ada Lovelace");
+
+    // Tab to Owner Password (masked, never written to INI)
+    desktop.onKeyDown('\t', 0x30, false, false);
+    EXPECT_EQ(desktop.sharingFocusField(), 1);
+    for (char c : std::string("secret")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    EXPECT_EQ(desktop.ownerPassword(), "secret");
+
+    // Tab to Macintosh Name
+    desktop.onKeyDown('\t', 0x30, false, false);
+    EXPECT_EQ(desktop.sharingFocusField(), 2);
+    for (int i = 0; i < 16; ++i) desktop.onKeyDown(8, 0x33, false, false);
+    for (char c : std::string("Quadra 840AV")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    EXPECT_EQ(desktop.macintoshName(), "Quadra 840AV");
+
+    // Click File Sharing Start and Program Linking Start
+    int btnX = ss->rect.left + ss->rect.width() - 60;
+    desktop.onMouseDown(btnX, ss->rect.top + 178, false, false, false);
+    desktop.onMouseUp(btnX, ss->rect.top + 178);
+    desktop.onMouseDown(btnX, ss->rect.top + 252, false, false, false);
+    desktop.onMouseUp(btnX, ss->rect.top + 252);
+    EXPECT_TRUE(desktop.isFileSharingActive());
+    EXPECT_TRUE(desktop.isProgramLinkingActive());
+    desktop.render();
+
+    // Config persistence round-trip under [sharing] (and password never serialized!)
+    EmulatorConfig cfg;
+    cfg.owner_name = desktop.ownerName();
+    cfg.macintosh_name = desktop.macintoshName();
+    cfg.file_sharing = desktop.isFileSharingActive();
+    cfg.program_linking = desktop.isProgramLinkingActive();
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[sharing]"), std::string::npos);
+    EXPECT_NE(ini.find("owner_name = Ada Lovelace"), std::string::npos);
+    EXPECT_NE(ini.find("macintosh_name = Quadra 840AV"), std::string::npos);
+    EXPECT_NE(ini.find("file_sharing = true"), std::string::npos);
+    EXPECT_NE(ini.find("program_linking = true"), std::string::npos);
+    EXPECT_EQ(ini.find("secret"), std::string::npos);
+
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.owner_name, "Ada Lovelace");
+    EXPECT_EQ(loaded.userName, "Ada Lovelace");
+    EXPECT_EQ(loaded.macintosh_name, "Quadra 840AV");
+    EXPECT_TRUE(loaded.file_sharing);
+    EXPECT_TRUE(loaded.program_linking);
+
+    // Also verify Esc closes Sharing Setup and openSharingSetup() re-opens it
+    desktop.onKeyDown(27, 0x35, false, false);
+    desktop.openSharingSetup();
+    ASSERT_NE(findTopWin(desktop), nullptr);
+    EXPECT_EQ(findTopWin(desktop)->kind, DeskWinKind::SharingSetup);
+}
+
+TEST_F(DesktopOS755Fixture, EmbeddedMacWebLiveCssCursorReflection) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+    clickAppleMenuItem(desktop, 2); // MacWeb 7.5
+    const DeskWindow* wb = findTopWin(desktop);
+    ASSERT_NE(wb, nullptr);
+    ASSERT_EQ(wb->kind, DeskWinKind::WebBrowser);
+
+    // Render explicit CSS cursor bands directly in the top viewport
+    tb.webEngine().loadHtml("https://classic.test/cursors",
+        "<html><body style='margin:0;padding:0;'>"
+        "<div style='width:600px;height:60px;cursor:pointer;'><a href='https://classic.test/next'>Link</a></div>"
+        "<div style='width:600px;height:60px;cursor:crosshair;'>Crosshair Zone</div>"
+        "<div style='width:600px;height:60px;cursor:move;'>Move Zone</div>"
+        "<div style='width:600px;height:60px;cursor:not-allowed;'>Disabled Zone</div>"
+        "<div style='width:600px;height:60px;cursor:wait;'>Wait Zone</div>"
+        "<div style='width:600px;height:60px;cursor:text;'>Text Zone</div>"
+        "</body></html>");
+    desktop.render();
+
+    int vpLeft = wb->rect.left;
+    int vpTop = wb->rect.top + 63; // toolbar (42) + tab bar (20) + border (1)
+
+    auto hover = [&](int vy) {
+        desktop.onMouseMove(vpLeft + 80, vpTop + vy, false);
+    };
+
+    hover(24);
+    EXPECT_EQ(desktop.webCursorName(), "pointer");
+    EXPECT_NE(desktop.activeCustomCursor(), nullptr);
+
+    hover(84);
+    EXPECT_EQ(desktop.webCursorName(), "crosshair");
+    EXPECT_EQ(desktop.activeCursor(), CURSOR_CROSS);
+    EXPECT_EQ(desktop.activeCustomCursor(), nullptr);
+
+    hover(144);
+    EXPECT_EQ(desktop.webCursorName(), "move");
+    EXPECT_NE(desktop.activeCustomCursor(), nullptr);
+    EXPECT_EQ(desktop.activeCursor(), CURSOR_PLUS);
+
+    hover(204);
+    EXPECT_EQ(desktop.webCursorName(), "not-allowed");
+    EXPECT_NE(desktop.activeCustomCursor(), nullptr);
+
+    hover(264);
+    EXPECT_EQ(desktop.webCursorName(), "wait");
+    EXPECT_EQ(desktop.activeCursor(), CURSOR_WATCH);
+
+    hover(324);
+    EXPECT_EQ(desktop.webCursorName(), "text");
+    EXPECT_EQ(desktop.activeCursor(), CURSOR_IBEAM);
+}
+
+TEST_F(DesktopOS755Fixture, CycleWindowsCmdTildeAndWindowShadeAudioFeedback) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    clickAppleMenuItem(desktop, 3);  // Calculator
+    clickAppleMenuItem(desktop, 11); // Key Caps
+    desktop.openSystemProfiler();    // Apple System Profiler (frontmost)
+    ASSERT_GE(desktop.windows().size(), 3u);
+
+    int id0 = findTopWin(desktop)->id;
+    desktop.onKeyDown('`', 0x32, false, true); // Cmd+`
+    int id1 = findTopWin(desktop)->id;
+    EXPECT_NE(id1, id0);
+
+    desktop.onKeyDown('~', 0x32, true, true);  // Cmd+Shift+~ (reverse cycle)
+    EXPECT_EQ(findTopWin(desktop)->id, id0);
+
+    // Cycle forward through all open windows and verify wrap-around
+    std::vector<int> seen;
+    size_t n = desktop.windows().size();
+    for (size_t i = 0; i < n; ++i) {
+        seen.push_back(findTopWin(desktop)->id);
+        desktop.onKeyDown('`', 0x32, false, true);
+    }
+    EXPECT_EQ(findTopWin(desktop)->id, id0);
+
+    // WindowShade double-click title bar plays mechanical click feedback (collapse + expand)
+    const DeskWindow* tw = findTopWin(desktop);
+    ASSERT_NE(tw, nullptr);
+    ASSERT_NE(tw->kind, DeskWinKind::Calculator);
+    EXPECT_FALSE(tw->shaded);
+    int clicksBefore = desktop.windowShadeSoundCount();
+
+    int tx = tw->rect.left + 120;
+    int ty = tw->rect.top - 10;
+    desktop.onMouseDown(tx, ty, false, false, true);
+    desktop.onMouseUp(tx, ty);
+    EXPECT_TRUE(findTopWin(desktop)->shaded);
+    EXPECT_EQ(desktop.windowShadeSoundCount(), clicksBefore + 1);
+
+    desktop.onMouseDown(tx, ty, false, false, true);
+    desktop.onMouseUp(tx, ty);
+    EXPECT_FALSE(findTopWin(desktop)->shaded);
+    EXPECT_EQ(desktop.windowShadeSoundCount(), clicksBefore + 2);
+}
+
+TEST_F(DesktopOS755Fixture, SystemProfilerReflectsUpdatedMacAndOwnerName) {
+    desktop.setOwnerName("Grace Hopper");
+    desktop.setMacintoshName("Power Mac 8500");
+    desktop.setFileSharingActive(true);
+    desktop.setProgramLinkingActive(true);
+    desktop.openSystemProfiler();
+
+    std::string rep = desktop.buildSystemProfilerReport();
+    EXPECT_NE(rep.find("Owner Name: Grace Hopper"), std::string::npos);
+    EXPECT_NE(rep.find("Macintosh Name: Power Mac 8500"), std::string::npos);
+    EXPECT_NE(rep.find("File Sharing: On (Active)"), std::string::npos);
+    EXPECT_NE(rep.find("Program Linking: On (Active)"), std::string::npos);
+    EXPECT_EQ(desktop.chooserUserName(), "Grace Hopper");
+
+    desktop.setFileSharingActive(false);
+    desktop.setProgramLinkingActive(false);
+    std::string rep2 = desktop.buildSystemProfilerReport();
+    EXPECT_NE(rep2.find("File Sharing: Off"), std::string::npos);
+    EXPECT_NE(rep2.find("Program Linking: Off"), std::string::npos);
+    desktop.render();
+}
+
 } // namespace
 } // namespace mac

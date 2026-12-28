@@ -167,6 +167,15 @@ bool EmulatorConfig::parseString(const std::string& content) {
         if (section == "macweb" || section == "browser") {
             if (key == "prefer_dark_mode" || key == "dark_mode") prefer_dark_mode = parseBool(val, prefer_dark_mode);
         }
+        if (section == "sharing") {
+            if (key == "owner_name" && !val.empty()) {
+                owner_name = val;
+                if (val != "Macintosh User" || userName == "Macintosh User") userName = val;
+            }
+            else if (key == "macintosh_name" && !val.empty()) macintosh_name = val;
+            else if (key == "file_sharing") file_sharing = parseBool(val, file_sharing);
+            else if (key == "program_linking") program_linking = parseBool(val, program_linking);
+        }
         if (section == "screensaver") {
             if (key == "screensaver_mode" || key == "mode") {
                 if (val == "paper_planes" || val == "starfield" || val == "bouncing_macs") screensaver_mode = val;
@@ -272,6 +281,11 @@ std::string EmulatorConfig::serialize() const {
         << "double_click_speed = " << (double_click_speed <= 0 ? "slow" : (double_click_speed == 1 ? "medium" : "fast")) << "\n"
         << "key_repeat_rate = " << (key_repeat_rate <= 0 ? "slow" : (key_repeat_rate == 1 ? "medium" : "fast")) << "\n"
         << "key_repeat_delay = " << (key_repeat_delay <= 0 ? "long" : (key_repeat_delay == 1 ? "medium" : "short")) << "\n\n"
+        << "[sharing]\n"
+        << "owner_name = " << ((owner_name == "Macintosh User" && userName != "Macintosh User") ? userName : owner_name) << "\n"
+        << "macintosh_name = " << macintosh_name << "\n"
+        << "file_sharing = " << (file_sharing ? "true" : "false") << "\n"
+        << "program_linking = " << (program_linking ? "true" : "false") << "\n\n"
         << "[bookmarks]\n";
     for (size_t i = 0; i < bookmarks.size(); ++i) {
         oss << "bookmark_" << i << " = " << bookmarks[i].first << "|" << bookmarks[i].second << "\n";

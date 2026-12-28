@@ -1362,6 +1362,8 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     calcTapeScroll_ = 0;
     sysProfTab_ = 0;
     sysProfScroll_ = 0;
+    sharingFocusField_ = 0;
+    windowShadeSoundCount_ = 0;
     lastExportedBookmarksHtml_.clear();
     alarmExpanded_ = false;
     alarmEnabled_ = false;
@@ -1447,6 +1449,8 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             return hi ? MacRect{100, 300, 390, 690} : MacRect{36, 60, 326, 450};
         case DeskWinKind::SystemProfiler:
             return hi ? MacRect{62, 70, 412, 560} : MacRect{26, 22, 332, 488};
+        case DeskWinKind::SharingSetup:
+            return hi ? MacRect{96, 80, 404, 510} : MacRect{32, 40, 332, 470};
         case DeskWinKind::Calculator: {
             int16_t cw = calcTapeOpen_ ? 312 : 126;
             return {66, 330, 260, static_cast<int16_t>(330 + cw)};
@@ -2068,7 +2072,22 @@ CursorType MacDesktop::activeCursor() const {
                 int ly = mousePos_.v - w->rect.top;
                 if (ly >= 22 && ly <= 38 && lx >= 4 && lx <= w->rect.width() - 52) return CURSOR_IBEAM;
                 if (webFindOpen_ && ly >= 45 && ly <= 61 && lx >= 36 && lx <= w->rect.width() - 150) return CURSOR_IBEAM;
-                if (!webLastVp_.empty() && webLastVp_.contains(lx, ly) && tb_.webEngine().isOverSelectableText()) {
+                std::string cur = webCursorName();
+                if (cur == "text" || cur == "vertical-text") return CURSOR_IBEAM;
+                if (cur == "crosshair") return CURSOR_CROSS;
+                if (cur == "wait" || cur == "progress") return CURSOR_WATCH;
+                if (cur == "move" || cur == "grab" || cur == "grabbing") return CURSOR_PLUS;
+                if (cur.empty() && !webLastVp_.empty() && webLastVp_.contains(lx, ly) &&
+                    tb_.webEngine().isOverSelectableText()) {
+                    return CURSOR_IBEAM;
+                }
+                return CURSOR_ARROW;
+            }
+            if (w->kind == DeskWinKind::SharingSetup) {
+                int lx = mousePos_.h - w->rect.left;
+                int ly = mousePos_.v - w->rect.top;
+                if (lx >= 134 && lx <= w->rect.width() - 22 &&
+                    ((ly >= 56 && ly <= 74) || (ly >= 82 && ly <= 100) || (ly >= 108 && ly <= 126))) {
                     return CURSOR_IBEAM;
                 }
                 return CURSOR_ARROW;
@@ -3354,6 +3373,9 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
             break;
         case DeskWinKind::SystemProfiler:
             renderSystemProfiler(w);
+            break;
+        case DeskWinKind::SharingSetup:
+            renderSharingSetup(w, active);
             break;
     }
 
@@ -4986,6 +5008,11 @@ void MacDesktop::renderSystemFolder(const DeskWindow& w) {
         int sw2 = BitmapFonts::stringWidth(FONT_GENEVA, kFolders[i].sub);
         qd_.drawStringAt(static_cast<int16_t>(ix + 16 - sw2 / 2), static_cast<int16_t>(iy + 60), kFolders[i].sub);
     }
+    if (height >= 200) {
+        qd_.drawButton({static_cast<int16_t>(height - 22), static_cast<int16_t>(width - 122),
+                        static_cast<int16_t>(height - 4), static_cast<int16_t>(width - 12)},
+                       "Sharing Setup...", false);
+    }
 }
 
 void MacDesktop::renderControlPanel(const DeskWindow& w) {
@@ -5178,6 +5205,7 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
             qd_.lineTo(static_cast<int16_t>(std::min(width - 8, 440)), 290);
         }
         qd_.drawCheckbox(14, 300, "Show Launcher at system startup", showLauncherAtStartup_);
+        qd_.drawButton({296, 214, 314, 294}, "Sharing...", false);
         qd_.drawButton({296, 300, 314, static_cast<int16_t>(std::min(width - 10, 436))}, "Mouse & Keys...", false);
     } else if (controlPanelTab_ == 1) {
         // Tab 1: Monitors & Sound
@@ -7556,6 +7584,11 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
                 if (!extensionsOffBoot_ && isExtensionEnabled("windowshade")) {
                     // Iconic Mac OS 7.5.5 WindowShade: double-click title bar to roll up / unroll!
                     fw->shaded = !fw->shaded;
+                    windowShadeSoundCount_++;
+                    if (auto* aud = tb_.audio()) {
+                        aud->playTone(fw->shaded ? 420.0f : 240.0f, 0.025f, 0.10f);
+                        aud->playTone(fw->shaded ? 240.0f : 420.0f, 0.025f, 0.08f);
+                    }
                     showToast(fw->shaded ? "WindowShade: collapsed window." : "WindowShade: expanded window.");
                 } else {
                     showToast("WindowShade extension is disabled.");
@@ -7718,6 +7751,9 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
                 break;
             case DeskWinKind::SystemProfiler:
                 handleSystemProfilerClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::SharingSetup:
+                handleSharingSetupClick(*fw, lx, ly);
                 break;
         }
         render();
@@ -8524,6 +8560,13 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         return;
     }
 
+    if (cmd && (ascii == '`' || ascii == '~')) {
+        if (windows_.size() > 1) {
+            cycleWindows(!shift);
+            render();
+        }
+        return;
+    }
     if (cmd && (ascii == 't' || ascii == 'T')) {
         if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
             newWebTab("about:home");
@@ -9234,6 +9277,8 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
             int maxS = std::max(0, static_cast<int>(extensions_.size()) - 10);
             if (sysProfScroll_ < maxS) sysProfScroll_++;
         }
+    } else if (tw->kind == DeskWinKind::SharingSetup) {
+        handleSharingSetupKey(ascii);
     } else if (tw->kind == DeskWinKind::FinderFolder) {
         if ((ascii == '\r' || ascii == '\n') && tw->selectedItem >= 0) {
             const auto* items = folderItems(tw->volumeIndex);
@@ -10945,7 +10990,12 @@ void MacDesktop::handleExtensionsManagerClick(const DeskWindow& w, int lx, int l
 }
 
 void MacDesktop::handleSystemFolderClick(const DeskWindow& w, int lx, int ly, bool dbl) {
-    (void)w;
+    int width = w.rect.width();
+    int height = w.rect.height();
+    if (height >= 200 && ly >= height - 22 && ly <= height - 4 && lx >= width - 122 && lx <= width - 12) {
+        openSharingSetup();
+        return;
+    }
     int hit = -1;
     for (int i = 0; i < 4; ++i) {
         int col = i % 2;
@@ -11077,11 +11127,15 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
             }
             return;
         }
+        if (lx >= 214 && lx <= 294 && ly >= 296 && ly <= 314) {
+            openSharingSetup();
+            return;
+        }
         if (lx >= 300 && lx <= 436 && ly >= 296 && ly <= 314) {
             openMouseKeyboardPanel();
             return;
         }
-        if (lx >= 14 && lx <= 260 && ly >= 296 && ly <= 314) {
+        if (lx >= 14 && lx <= 206 && ly >= 296 && ly <= 314) {
             showLauncherAtStartup_ = !showLauncherAtStartup_;
             showToast(showLauncherAtStartup_ ? "Launcher will open at startup." : "Launcher will not open at startup.");
             return;
@@ -19371,7 +19425,10 @@ std::string MacDesktop::buildSystemProfilerReport() const {
     std::string out;
     out += "=== Apple System Profiler Report ===\n";
     out += "System Software: Mac OS 7.5.5 (ROM-Free 68k + PowerPC HLE)\n";
+    out += "Macintosh Name: " + sharingMacName_ + "\n";
     out += "Owner Name: " + chooserUserName_ + "\n";
+    out += "File Sharing: " + std::string(fileSharingActive_ ? "On (Active)" : "Off") + "\n";
+    out += "Program Linking: " + std::string(programLinkingActive_ ? "On (Active)" : "Off") + "\n";
     out += "CPU Architecture: " + archPrefStr + "\n";
     out += "Active Engine: " + cpuRunStr + "\n";
     out += "CPU Speed Mode: " + speedStr + "\n";
@@ -19485,16 +19542,19 @@ void MacDesktop::renderSystemProfiler(const DeskWindow& w) {
         std::string cpuRunStr = ppcTb_.isAppRunning() ? "PowerPC 603e/G3 Active"
                               : tb_.isAppRunning() ? "Motorola 68000/68020 Active"
                               : "Dual 68k + PowerPC Ready";
-        int y = box.top + 18;
-        drawKV(y, "System Software:", "Mac OS 7.5.5 (ROM-Free HLE)"); y += 20;
-        drawKV(y, "CPU Architecture:", archPrefStr); y += 20;
-        drawKV(y, "Active Engine:", cpuRunStr); y += 20;
-        drawKV(y, "CPU Speed Mode:", tb_.turboSpeed() ? "Turbo" : "Classic 16 MHz"); y += 20;
+        int y = box.top + 16;
+        drawKV(y, "System Software:", "Mac OS 7.5.5 (ROM-Free HLE)"); y += 18;
+        drawKV(y, "CPU Architecture:", archPrefStr); y += 18;
+        drawKV(y, "Active Engine:", cpuRunStr); y += 18;
+        drawKV(y, "CPU Speed Mode:", tb_.turboSpeed() ? "Turbo" : "Classic 16 MHz"); y += 18;
         drawKV(y, "Display Mode:", std::to_string(qd_.screenWidth()) + " x " + std::to_string(qd_.screenHeight()) +
-               (qd_.colorMode() ? "  (Color)" : "  (1-bit B&W)")); y += 20;
-        drawKV(y, "Owner Name:", chooserUserName_); y += 20;
-        drawKV(y, "Active Printer:", chooserDriverName() + " / " + chooserSelectedDevice()); y += 20;
-        drawKV(y, "System Extensions:", std::to_string(extOn) + " enabled / " + std::to_string(extTotal) + " total"); y += 20;
+               (qd_.colorMode() ? "  (Color)" : "  (1-bit B&W)")); y += 18;
+        drawKV(y, "Macintosh Name:", sharingMacName_); y += 18;
+        drawKV(y, "Owner Name:", chooserUserName_); y += 18;
+        drawKV(y, "File Sharing:", std::string(fileSharingActive_ ? "On (Active)" : "Off") +
+               (programLinkingActive_ ? "  + Linking" : "")); y += 18;
+        drawKV(y, "Active Printer:", chooserDriverName() + " / " + chooserSelectedDevice()); y += 18;
+        drawKV(y, "System Extensions:", std::to_string(extOn) + " enabled / " + std::to_string(extTotal) + " total"); y += 18;
         drawKV(y, "Input Timing:", "DblClick " + std::to_string(doubleClickTicks()) + "t  Repeat " + std::to_string(keyRepeatIntervalMs()) + "ms");
     } else if (sysProfTab_ == 1) {
         MemoryReport rep = computeMemoryReport();
@@ -19575,9 +19635,11 @@ void MacDesktop::renderSystemProfiler(const DeskWindow& w) {
         static const char* kPapers[3] = {"US Letter", "A4", "US Legal"};
         drawKV(y, "Chooser Printer:", chooserDriverName()); y += 20;
         drawKV(y, "Selected Device:", chooserSelectedDevice()); y += 20;
-        drawKV(y, "AppleTalk:", appleTalkActive_ ? "Active" : "Inactive"); y += 20;
+        drawKV(y, "AppleTalk:", appleTalkActive_ ? "Active" : "Inactive"); y += 18;
+        drawKV(y, "File Sharing:", std::string(fileSharingActive_ ? "On (Active)" : "Off") +
+               "  |  Linking: " + (programLinkingActive_ ? "On" : "Off")); y += 18;
         drawKV(y, "Page Setup:", std::string(kPapers[std::clamp(paperSize_, 0, 2)]) + " / " +
-               (pageLandscape_ ? "Landscape" : "Portrait") + " / " + std::to_string(printScale_) + "%"); y += 20;
+               (pageLandscape_ ? "Landscape" : "Portrait") + " / " + std::to_string(printScale_) + "%"); y += 18;
         drawKV(y, "PrintMonitor:", std::to_string(printQueue_.size()) + " queued, " + std::to_string(printJobsCompleted_) + " completed");
     } else {
         int y = box.top + 16;
@@ -19668,6 +19730,238 @@ void MacDesktop::handleSystemProfilerClick(const DeskWindow& w, int lx, int ly) 
             closeWindow(w.id);
         }
     }
+}
+
+// =========================================================================
+// Sprint 17: Sharing Setup, Live CSS Cursors & Window Cycling (Cmd+` / ~)
+// =========================================================================
+
+std::string MacDesktop::webCursorName() const {
+    if (bootPhase_ < 2 || ppcTb_.isAppRunning() || tb_.isAppRunning()) return {};
+    const auto* w = activeWindow();
+    if (!w || w->shaded || w->kind != DeskWinKind::WebBrowser) return {};
+    if (!w->rect.contains(mousePos_.h, mousePos_.v) || webLastVp_.empty()) return {};
+    int lx = mousePos_.h - w->rect.left;
+    int ly = mousePos_.v - w->rect.top;
+    if (!webLastVp_.contains(lx, ly)) return {};
+    return tb_.webEngine().cursorAt(lx - webLastVp_.left, ly - webLastVp_.top);
+}
+
+const MacCursor* MacDesktop::activeCustomCursor() const {
+    if (ppcTb_.isAppRunning()) return ppcTb_.activeCustomCursor();
+    if (tb_.isAppRunning()) return tb_.activeCustomCursor();
+
+    // Original clean-room 16x16 Classic Mac cursors for CSS pointer / move / not-allowed
+    static const MacCursor kHandCursor = {
+        {0x0C00, 0x0C00, 0x0C00, 0x0C00, 0x0C00, 0x0DB0, 0x0FFE, 0x0FFF,
+         0x6FFF, 0x7FFF, 0x3FFE, 0x3FFE, 0x1FFC, 0x1FFC, 0x0FF8, 0x07F0},
+        {0x1E00, 0x1E00, 0x1E00, 0x1E00, 0x1FB8, 0x1FFC, 0x1FFE, 0xF7FF,
+         0xFFFF, 0xFFFF, 0x7FFF, 0x7FFF, 0x3FFE, 0x3FFE, 0x1FFC, 0x0FF8},
+        0, 5
+    };
+    static const MacCursor kMoveCursor = {
+        {0x0100, 0x0380, 0x07C0, 0x0100, 0x0100, 0x1110, 0x3118, 0x7FFC,
+         0x3118, 0x1110, 0x0100, 0x0100, 0x07C0, 0x0380, 0x0100, 0x0000},
+        {0x0380, 0x07C0, 0x0FE0, 0x0FE0, 0x1390, 0x3938, 0x7FFE, 0xFFFF,
+         0x7FFE, 0x3938, 0x1390, 0x0FE0, 0x0FE0, 0x07C0, 0x0380, 0x0100},
+        7, 7
+    };
+    static const MacCursor kNotAllowedCursor = {
+        {0x07C0, 0x1830, 0x2008, 0x4C04, 0x4604, 0x8302, 0x8182, 0x80C2,
+         0x8062, 0x8032, 0x401C, 0x4004, 0x2008, 0x1830, 0x07C0, 0x0000},
+        {0x0FE0, 0x3FF8, 0x7FFC, 0xFE3E, 0xFF0E, 0xFF86, 0xFFC6, 0xFFE6,
+         0xFFF6, 0xFFFE, 0x7FFE, 0x7FFE, 0x3FFC, 0x1FF8, 0x0FE0, 0x0000},
+        7, 7
+    };
+
+    std::string cur = webCursorName();
+    if (cur == "pointer") return &kHandCursor;
+    if (cur == "move" || cur == "grab" || cur == "grabbing") return &kMoveCursor;
+    if (cur == "not-allowed") return &kNotAllowedCursor;
+    return nullptr;
+}
+
+int MacDesktop::cycleWindows(bool forward) {
+    if (windows_.empty()) return -1;
+    if (windows_.size() == 1) return windows_.back().id;
+    if (forward) {
+        // Move front window to back so next window rises to front
+        DeskWindow front = std::move(windows_.back());
+        windows_.pop_back();
+        windows_.insert(windows_.begin(), std::move(front));
+    } else {
+        // Bring back window to front
+        DeskWindow back = std::move(windows_.front());
+        windows_.erase(windows_.begin());
+        windows_.push_back(std::move(back));
+    }
+    dirty_ = true;
+    return windows_.back().id;
+}
+
+void MacDesktop::openSharingSetup() {
+    openOrFocusWindow(DeskWinKind::SharingSetup, "Sharing Setup", defaultRectForKind(DeskWinKind::SharingSetup));
+}
+
+void MacDesktop::setOwnerName(const std::string& name) {
+    chooserUserName_ = name;
+    chooserUserCursor_ = chooserUserName_.size();
+    dirty_ = true;
+}
+
+void MacDesktop::setMacintoshName(const std::string& name) {
+    sharingMacName_ = name;
+    dirty_ = true;
+}
+
+void MacDesktop::setFileSharingActive(bool on) {
+    fileSharingActive_ = on;
+    if (auto* aud = tb_.audio()) aud->playTone(on ? 520.0f : 330.0f, 0.04f, 0.12f);
+    showToast(on ? ("File Sharing is now on for '" + sharingMacName_ + "'.")
+                 : "File Sharing has been stopped.");
+    dirty_ = true;
+}
+
+void MacDesktop::setProgramLinkingActive(bool on) {
+    programLinkingActive_ = on;
+    showToast(on ? "Program Linking is now on." : "Program Linking has been stopped.");
+    dirty_ = true;
+}
+
+void MacDesktop::renderSharingSetup(const DeskWindow& w, bool active) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {224, 226, 238});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    // Header badge + title
+    if (qd_.colorMode()) qd_.drawColorIcon32(colorArtFolder(), 14, 7, false);
+    else qd_.drawIcon32(iconFolder().img, iconFolder().mask, 14, 7, false);
+    qd_.state().txFont = FONT_CHICAGO;
+    if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
+    qd_.drawStringAt(54, 20, "Sharing Setup");
+    qd_.setForeColor({0, 0, 0});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(54, 34, "Network Identity, File Sharing & Program Linking");
+
+    // 1. Network Identity card (y=46..136)
+    MacRect idBox = {46, 12, 136, static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) qd_.fillRectRGB(idBox, {248, 249, 255});
+    else qd_.fillRect(idBox, QuickDraw::PAT_WHITE);
+    qd_.frameRect(idBox);
+
+    auto drawField = [&](int idx, int y, const char* label, const std::string& val, bool masked) {
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(22, static_cast<int16_t>(y + 12), label);
+        MacRect fr = {static_cast<int16_t>(y), 134, static_cast<int16_t>(y + 18), static_cast<int16_t>(width - 22)};
+        qd_.fillRect(fr, QuickDraw::PAT_WHITE);
+        qd_.frameRect(fr);
+        bool foc = active && (sharingFocusField_ == idx);
+        if (foc && qd_.colorMode()) {
+            qd_.setForeColor({44, 92, 196});
+            qd_.frameRect({static_cast<int16_t>(fr.top - 1), static_cast<int16_t>(fr.left - 1),
+                           static_cast<int16_t>(fr.bottom + 1), static_cast<int16_t>(fr.right + 1)});
+            qd_.setForeColor({0, 0, 0});
+        }
+        std::string shown = masked ? std::string(val.size(), static_cast<char>(0xA5)) : val;
+        if (foc && caretVisible()) shown.push_back('|');
+        int maxW = (fr.right - fr.left) - 10;
+        while (shown.size() > 3 && BitmapFonts::stringWidth(FONT_GENEVA, shown) > maxW) shown.erase(shown.begin());
+        qd_.drawStringAt(static_cast<int16_t>(fr.left + 5), static_cast<int16_t>(y + 12), shown);
+    };
+
+    drawField(0, 56,  "Owner Name:",     chooserUserName_,     false);
+    drawField(1, 82,  "Owner Password:", sharingOwnerPassword_, true);
+    drawField(2, 108, "Macintosh Name:", sharingMacName_,       false);
+
+    // 2. File Sharing card (y=146..210)
+    MacRect fsBox = {146, 12, 210, static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) qd_.fillRectRGB(fsBox, {248, 249, 255});
+    else qd_.fillRect(fsBox, QuickDraw::PAT_WHITE);
+    qd_.frameRect(fsBox);
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(22, 164, "File Sharing");
+    MacRect fsDot = {174, 22, 184, 32};
+    if (qd_.colorMode()) {
+        qd_.setForeColor(fileSharingActive_ ? RGBColor{40, 176, 72} : RGBColor{164, 168, 178});
+        qd_.fillOval(fsDot, QuickDraw::PAT_BLACK);
+        qd_.setForeColor({0, 0, 0});
+    } else {
+        qd_.fillOval(fsDot, fileSharingActive_ ? QuickDraw::PAT_BLACK : QuickDraw::PAT_LTGRAY);
+    }
+    qd_.frameOval(fsDot);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(38, 183, fileSharingActive_
+        ? "File sharing is on. Others can access shared items."
+        : "File sharing is off. Click Start to enable sharing.");
+    qd_.drawButton({168, static_cast<int16_t>(width - 98), 188, static_cast<int16_t>(width - 22)},
+                   fileSharingActive_ ? "Stop" : "Start", false);
+
+    // 3. Program Linking card (y=220..284)
+    MacRect plBox = {220, 12, 284, static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) qd_.fillRectRGB(plBox, {248, 249, 255});
+    else qd_.fillRect(plBox, QuickDraw::PAT_WHITE);
+    qd_.frameRect(plBox);
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(22, 238, "Program Linking");
+    MacRect plDot = {248, 22, 258, 32};
+    if (qd_.colorMode()) {
+        qd_.setForeColor(programLinkingActive_ ? RGBColor{40, 176, 72} : RGBColor{164, 168, 178});
+        qd_.fillOval(plDot, QuickDraw::PAT_BLACK);
+        qd_.setForeColor({0, 0, 0});
+    } else {
+        qd_.fillOval(plDot, programLinkingActive_ ? QuickDraw::PAT_BLACK : QuickDraw::PAT_LTGRAY);
+    }
+    qd_.frameOval(plDot);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(38, 257, programLinkingActive_
+        ? "Program linking is on. Remote apps can link."
+        : "Program linking is off.");
+    qd_.drawButton({242, static_cast<int16_t>(width - 98), 262, static_cast<int16_t>(width - 22)},
+                   programLinkingActive_ ? "Stop" : "Start", false);
+}
+
+void MacDesktop::handleSharingSetupClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    if (lx >= 134 && lx <= width - 22) {
+        if (ly >= 56 && ly <= 74) { sharingFocusField_ = 0; return; }
+        if (ly >= 82 && ly <= 100) { sharingFocusField_ = 1; return; }
+        if (ly >= 108 && ly <= 126) { sharingFocusField_ = 2; return; }
+    }
+    if (lx >= width - 98 && lx <= width - 22) {
+        if (ly >= 168 && ly <= 188) {
+            setFileSharingActive(!fileSharingActive_);
+            return;
+        }
+        if (ly >= 242 && ly <= 262) {
+            setProgramLinkingActive(!programLinkingActive_);
+            return;
+        }
+    }
+}
+
+void MacDesktop::handleSharingSetupKey(uint8_t ascii) {
+    if (ascii == 27) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::SharingSetup) closeWindow(tw->id);
+        return;
+    }
+    if (ascii == '\t' || ascii == '\r' || ascii == '\n') {
+        sharingFocusField_ = (sharingFocusField_ + 1) % 3;
+        dirty_ = true;
+        return;
+    }
+    std::string* target = (sharingFocusField_ == 0) ? &chooserUserName_
+                        : (sharingFocusField_ == 1) ? &sharingOwnerPassword_
+                        : &sharingMacName_;
+    if (ascii == 8) {
+        if (!target->empty()) target->pop_back();
+    } else if (ascii >= 32 && ascii < 127 && target->size() < 31) {
+        target->push_back(static_cast<char>(ascii));
+    }
+    if (sharingFocusField_ == 0) chooserUserCursor_ = chooserUserName_.size();
+    dirty_ = true;
 }
 
 } // namespace mac

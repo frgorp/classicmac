@@ -2656,25 +2656,53 @@ void ColorQD::blitCore(uint32_t currentPort,
             uint8_t* dRow = dstHost + (dstBaseY + ry) * dst.rowBytes + dstBaseX;
             int gy = dstBaseY + ry;
             if (srcPixelSize == 32) {
-                for (int rx = 0; rx < cw; ++rx) {
-                    uint8_t r = sRow[rx * 4 + 1];
-                    uint8_t g = sRow[rx * 4 + 2];
-                    uint8_t b = sRow[rx * 4 + 3];
-                    if (baseMode == transparent && r == bkR && g == bkG && b == bkB) continue;
-                    if (useDither) {
-                        dRow[rx] = ditheredLookup444(dstInv444, dstClut, dstClutCount, toRGB16({r, g, b}), dstBaseX + rx, gy);
-                    } else {
-                        dRow[rx] = dstInv444[((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)];
+                if (baseMode == srcCopy && !useDither) {
+                    for (int rx = 0; rx < cw; ++rx) {
+                        const uint8_t* sp = sRow + rx * 4;
+                        dRow[rx] = dstInv444[((sp[1] >> 4) << 8) | ((sp[2] >> 4) << 4) | (sp[3] >> 4)];
+                    }
+                } else if (baseMode == srcCopy) {
+                    for (int rx = 0; rx < cw; ++rx) {
+                        const uint8_t* sp = sRow + rx * 4;
+                        MacRGB16 sc{static_cast<uint16_t>(sp[1] * 257u),
+                                    static_cast<uint16_t>(sp[2] * 257u),
+                                    static_cast<uint16_t>(sp[3] * 257u)};
+                        dRow[rx] = ditheredLookup444(dstInv444, dstClut, dstClutCount, sc, dstBaseX + rx, gy);
+                    }
+                } else if (!useDither) {
+                    for (int rx = 0; rx < cw; ++rx) {
+                        const uint8_t* sp = sRow + rx * 4;
+                        if (sp[1] == bkR && sp[2] == bkG && sp[3] == bkB) continue;
+                        dRow[rx] = dstInv444[((sp[1] >> 4) << 8) | ((sp[2] >> 4) << 4) | (sp[3] >> 4)];
+                    }
+                } else {
+                    for (int rx = 0; rx < cw; ++rx) {
+                        const uint8_t* sp = sRow + rx * 4;
+                        if (sp[1] == bkR && sp[2] == bkG && sp[3] == bkB) continue;
+                        MacRGB16 sc{static_cast<uint16_t>(sp[1] * 257u),
+                                    static_cast<uint16_t>(sp[2] * 257u),
+                                    static_cast<uint16_t>(sp[3] * 257u)};
+                        dRow[rx] = ditheredLookup444(dstInv444, dstClut, dstClutCount, sc, dstBaseX + rx, gy);
                     }
                 }
             } else {
-                for (int rx = 0; rx < cw; ++rx) {
-                    uint16_t v = rd16be(sRow + rx * 2);
-                    MacRGB16 sc = unpackRGB555_16(v);
-                    if (baseMode == transparent &&
-                        (sc.r >> 8) == bkR && (sc.g >> 8) == bkG && (sc.b >> 8) == bkB) continue;
-                    dRow[rx] = useDither ? ditheredLookup444(dstInv444, dstClut, dstClutCount, sc, dstBaseX + rx, gy)
-                                         : lookupInvTable444(dstInv444, sc);
+                if (baseMode == srcCopy && !useDither) {
+                    for (int rx = 0; rx < cw; ++rx) {
+                        MacRGB16 sc = unpackRGB555_16(rd16be(sRow + rx * 2));
+                        dRow[rx] = lookupInvTable444(dstInv444, sc);
+                    }
+                } else if (baseMode == srcCopy) {
+                    for (int rx = 0; rx < cw; ++rx) {
+                        MacRGB16 sc = unpackRGB555_16(rd16be(sRow + rx * 2));
+                        dRow[rx] = ditheredLookup444(dstInv444, dstClut, dstClutCount, sc, dstBaseX + rx, gy);
+                    }
+                } else {
+                    for (int rx = 0; rx < cw; ++rx) {
+                        MacRGB16 sc = unpackRGB555_16(rd16be(sRow + rx * 2));
+                        if ((sc.r >> 8) == bkR && (sc.g >> 8) == bkG && (sc.b >> 8) == bkB) continue;
+                        dRow[rx] = useDither ? ditheredLookup444(dstInv444, dstClut, dstClutCount, sc, dstBaseX + rx, gy)
+                                             : lookupInvTable444(dstInv444, sc);
+                    }
                 }
             }
         }

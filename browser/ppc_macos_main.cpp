@@ -1067,6 +1067,49 @@ int main() {
     };
 
     EventRecord ev;
+    std::string lastCssCursor = "default";
+    auto updateMacCursor = [&]() {
+        if (urlActive || findActive) {
+#if defined(TARGET_OS_MAC) || defined(__RETRO68__) || defined(macintosh)
+            CursHandle ch = GetCursor(iBeamCursor);
+            if (ch && *ch) SetCursor(*ch);
+#endif
+            lastCssCursor = "text";
+            return;
+        }
+        Point curPt;
+        GetMouse(&curPt);
+        if (!PtInRect(curPt, &pageDst)) {
+            if (lastCssCursor != "default") {
+                lastCssCursor = "default";
+#if defined(TARGET_OS_MAC) || defined(__RETRO68__) || defined(macintosh)
+                InitCursor();
+#endif
+            }
+            return;
+        }
+        mac::MacRect vp = scaledPageViewport();
+        int dstW = std::max(1, static_cast<int>(pageDst.right - pageDst.left));
+        int dstH = std::max(1, static_cast<int>(pageDst.bottom - pageDst.top));
+        int vx = ((curPt.h - pageDst.left) * vp.width()) / dstW;
+        int vy = ((curPt.v - pageDst.top) * vp.height()) / dstH;
+        if (web.handleMouseMove(vx, vy, vp, true)) needRedraw = true;
+        std::string cssCur = web.cursorAt(vx, vy);
+        if (cssCur == lastCssCursor) return;
+        lastCssCursor = cssCur;
+#if defined(TARGET_OS_MAC) || defined(__RETRO68__) || defined(macintosh)
+        short curId = 0;
+        if (cssCur == "text") curId = iBeamCursor;
+        else if (cssCur == "crosshair") curId = crossCursor;
+        else if (cssCur == "wait" || cssCur == "progress") curId = watchCursor;
+        else if (cssCur == "pointer" || cssCur == "grab" || cssCur == "grabbing" || cssCur == "move") curId = plusCursor;
+        if (curId == 0) InitCursor();
+        else {
+            CursHandle ch = GetCursor(curId);
+            if (ch && *ch) SetCursor(*ch);
+        }
+#endif
+    };
     while (running) {
         if (web.poll()) {
             if (!urlActive) syncUrlBar();
@@ -1076,6 +1119,7 @@ int main() {
             loadAnimPhase = (loadAnimPhase + 1) & 15;
             needRedraw = true;
         }
+        updateMacCursor();
         if (needRedraw) {
             paintAll();
             needRedraw = false;

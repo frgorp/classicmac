@@ -217,6 +217,10 @@ void Toolbox::reset() {
     nmFinishTramp_ = 0;
     ldefFinishTramp_ = 0;
     guestProcFinishTramp_ = 0;
+    stdFilterStub_ = 0;
+    auxWinHandles_.clear();
+    defaultAuxWinH_ = 0;
+    deskCPatHandle_ = 0;
     guestProcDepth_ = 0;
     guestProcReturned_ = false;
     mixedModeActive_ = false;
@@ -468,6 +472,10 @@ void Toolbox::stopApplication() {
     nmFinishTramp_ = 0;
     ldefFinishTramp_ = 0;
     guestProcFinishTramp_ = 0;
+    stdFilterStub_ = 0;
+    auxWinHandles_.clear();
+    defaultAuxWinH_ = 0;
+    deskCPatHandle_ = 0;
     guestProcDepth_ = 0;
     guestProcReturned_ = false;
     mixedModeActive_ = false;
@@ -1012,10 +1020,13 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xAA30: return "_DisposGDevice";
         case 0xAA31: return "_SetGDevice";
         case 0xAA32: return "_GetGDevice";
-        case 0xAA42: return "_GetCTable";
+        case 0xAA41: return "_SetWinColor";
+        case 0xAA42: return "_GetAuxWin";
         case 0xAA45: return "_NewCWindow";
         case 0xAA46: return "_GetNewCWindow";
+        case 0xAA47: return "_SetDeskCPat";
         case 0xAA48: return "_GetCWMgrPort";
+        case 0xAA68: return "_DialogDispatch";
         case 0xAA90: return "_InitPalettes";
         case 0xAA91: return "_NewPalette";
         case 0xAA92: return "_GetNewPalette";
@@ -1636,6 +1647,9 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     mem_.write16(ldefFinishTramp_, 0xAE74);
     guestProcFinishTramp_ = mem_.newPtr(4, true);
     mem_.write16(guestProcFinishTramp_, 0xAE73);
+    stdFilterStub_ = mem_.newPtr(4, true);
+    mem_.write16(stdFilterStub_, 0xAE72);
+    mem_.write16(stdFilterStub_ + 2, 0x4E75); // RTS
 
     // Entry point is jump table entry 0 + 2 (either 0x3F3C ... _LoadSeg or patched 0x4EF9 JMP target)
     cpu_.pc = jtAddr_ + 2;
@@ -2877,6 +2891,16 @@ void Toolbox::handleTrap(uint16_t op) {
     if (op == 0xAE73 && guestProcDepth_ > 0) {
         guestProcReturned_ = true;
         cpu_.requestYield();
+        return;
+    }
+
+    // Standard Dialog Manager filter proc stub: StdFilterProc(dlg, ev, itemHit*) -> Boolean
+    if (op == 0xAE72) {
+        uint32_t itemHitPtr = cpu_.pop32() & 0x00FFFFFFu;
+        uint32_t evPtr      = cpu_.pop32() & 0x00FFFFFFu;
+        uint32_t dlgPtr     = cpu_.pop32() & 0x00FFFFFFu;
+        bool handled = callStdFilterProc(dlgPtr, evPtr, itemHitPtr);
+        mem_.write16(cpu_.a[7], handled ? 0x0100u : 0x0000u);
         return;
     }
 
@@ -5747,10 +5771,81 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             mem_.write16(cpu_.a[7], colorQD_.realColor(rgb) ? 0x0100 : 0x0000);
             return true;
         }
-        case 0xAA18: // _GetCTable(ctID) -> CTabHandle (authentic trap number!)
-        case 0xAA42: { // legacy alias
+        case 0xAA18: { // _GetCTable(ctID) -> CTabHandle (authentic trap number!)
             int16_t ctID = static_cast<int16_t>(cpu_.pop16());
             mem_.write32(cpu_.a[7], colorQD_.getCTable(ctID));
+            return true;
+        }
+        case 0xAA41: { // _SetWinColor(theWindow, newColorTable: WCTabHandle)
+            uint32_t wcTabH = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t wPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t& slot = (wPtr == 0) ? defaultAuxWinH_ : auxWinHandles_[wPtr];
+            if (!slot) {
+                slot = mem_.newHandle(28, true); // sizeof(AuxWinRec) == 28
+            }
+            if (slot) {
+                uint32_t aw = mem_.derefHandle(slot);
+                if (aw && aw + 28u <= RAM_SIZE) {
+                    mem_.write32(aw + 4, wPtr);   // awOwner
+                    mem_.write32(aw + 8, wcTabH); // awCTable
+                }
+            }
+            return true;
+        }
+        case 0xAA42: { // _GetAuxWin(theWindow, VAR awHndl: AuxWinHandle) -> Boolean
+            uint32_t awOutPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t wPtr     = cpu_.pop32() & 0x00FFFFFFu;
+            auto ensureDefaultAux = [&]() -> uint32_t {
+                if (!defaultAuxWinH_) {
+                    defaultAuxWinH_ = mem_.newHandle(28, true);
+                    if (defaultAuxWinH_) {
+                        uint32_t ctabH = mem_.newHandle(8 + 5 * 8, true); // WinCTab with 5 ColorSpecs
+                        if (ctabH) {
+                            uint32_t cp = mem_.derefHandle(ctabH);
+                            if (cp) {
+                                mem_.write32(cp + 0, 0); // wCSeed
+                                mem_.write16(cp + 4, 0); // wCReserved
+                                mem_.write16(cp + 6, 4); // ctSize (5 entries)
+                                // Default System 7 window part colors (white content, black frame/text, gray hilite)
+                                static const uint16_t kDef[5][4] = {
+                                    {0, 0xFFFF, 0xFFFF, 0xFFFF}, // wContentColor
+                                    {1, 0x0000, 0x0000, 0x0000}, // wFrameColor
+                                    {2, 0x0000, 0x0000, 0x0000}, // wTextColor
+                                    {3, 0x8000, 0x8000, 0x8000}, // wHiliteColor
+                                    {4, 0x0000, 0x0000, 0x0000}, // wTitleBarColor
+                                };
+                                for (int i = 0; i < 5; ++i) {
+                                    uint32_t off = cp + 8u + static_cast<uint32_t>(i) * 8u;
+                                    mem_.write16(off + 0, kDef[i][0]);
+                                    mem_.write16(off + 2, kDef[i][1]);
+                                    mem_.write16(off + 4, kDef[i][2]);
+                                    mem_.write16(off + 6, kDef[i][3]);
+                                }
+                            }
+                        }
+                        uint32_t aw = mem_.derefHandle(defaultAuxWinH_);
+                        if (aw) {
+                            mem_.write32(aw + 4, 0);
+                            mem_.write32(aw + 8, ctabH);
+                        }
+                    }
+                }
+                return defaultAuxWinH_;
+            };
+            auto it = auxWinHandles_.find(wPtr);
+            if (it != auxWinHandles_.end() && it->second != 0) {
+                if (awOutPtr && awOutPtr + 4u <= RAM_SIZE) mem_.write32(awOutPtr, it->second);
+                mem_.write16(cpu_.a[7], 0x0100u); // true: custom aux record found
+            } else {
+                uint32_t defH = ensureDefaultAux();
+                if (awOutPtr && awOutPtr + 4u <= RAM_SIZE) mem_.write32(awOutPtr, defH);
+                mem_.write16(cpu_.a[7], 0x0000u); // false: default aux record returned
+            }
+            return true;
+        }
+        case 0xAA47: { // _SetDeskCPat(deskPixPat: PixPatHandle)
+            deskCPatHandle_ = cpu_.pop32() & 0x00FFFFFFu;
+            redrawDesktopAndWindows();
             return true;
         }
         case 0xAA48: { // _GetCWMgrPort(VAR wMgrCPort)
@@ -5976,9 +6071,11 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
         }
         case 0xA927: // _InvalRgn(badRgn)
         case 0xA929: { // _ValidRgn(goodRgn)
-            cpu_.pop32();
-            if (op == 0xA927) {
-                if (auto* w = findWindowByPtr(currentPort_)) w->needsUpdate = true;
+            uint32_t rgnH = cpu_.pop32() & 0x00FFFFFFu;
+            if (auto* w = findWindowByPtr(currentPort_)) {
+                MacRect r = rgnH ? regionToRect(rgnH) : MacRect{0, 0, 0, 0};
+                if (op == 0xA927) invalWindowRect(*w, r, true);
+                else              validWindowRect(*w, r, true);
             }
             return true;
         }
@@ -6034,6 +6131,7 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
 
             for (auto& existing : windows_) existing.hilited = false;
             windows_.push_back(w);
+            initWindowStateData(windows_.back());
             initWindowDefProc(windows_.back());
             mem_.write32(lm::WindowList, wPtr);
 
@@ -6148,6 +6246,7 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
 
             for (auto& existing : windows_) existing.hilited = false;
             windows_.push_back(w);
+            initWindowStateData(windows_.back());
             initWindowDefProc(windows_.back());
             mem_.write32(lm::WindowList, wPtr);
             if (visible) {
@@ -6614,7 +6713,30 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             return true;
         }
         case 0xA83A: { // _ZoomWindow(theWindow, partCode, front)
-            cpu_.pop16(); cpu_.pop16(); cpu_.pop32();
+            bool front = (cpu_.pop16() & 0xFF00u) != 0;
+            int16_t partCode = static_cast<int16_t>(cpu_.pop16());
+            uint32_t wPtr = cpu_.pop32() & 0x00FFFFFFu;
+            HLEWindow* w = findWindowByPtr(wPtr);
+            if (!w) return true;
+            uint32_t stateH = mem_.read32(wPtr + 130) & 0x00FFFFFFu;
+            if (!stateH) {
+                initWindowStateData(*w);
+                stateH = mem_.read32(wPtr + 130) & 0x00FFFFFFu;
+            }
+            uint32_t sp = stateH ? (mem_.derefHandle(stateH) & 0x00FFFFFFu) : 0u;
+            if (!sp || sp + 16u > RAM_SIZE) return true;
+            MacRect userState = mem_.readRect(sp + 0);
+            MacRect stdState  = mem_.readRect(sp + 8);
+            bool eqStd = (w->contentRect.top == stdState.top && w->contentRect.left == stdState.left &&
+                          w->contentRect.bottom == stdState.bottom && w->contentRect.right == stdState.right);
+            if (partCode == 8 /*inZoomOut*/ && !eqStd) {
+                mem_.writeRect(sp + 0, w->contentRect);
+                userState = w->contentRect;
+            }
+            MacRect target = (partCode == 7 /*inZoomIn*/) ? userState : stdState;
+            if (!target.empty()) {
+                applyWindowResize(wPtr, target, true, front);
+            }
             return true;
         }
         case 0xA925: { // _DragWindow(win, startPt, boundsRect) — live dotted gray XOR drop outline!
@@ -6803,12 +6925,17 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             return true;
         }
         case 0xA928: { // _InvalRect(r)
-            cpu_.pop32();
-            if (auto* w = findWindowByPtr(currentPort_)) w->needsUpdate = true;
+            uint32_t rPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (auto* w = findWindowByPtr(currentPort_); w && rPtr && rPtr + 8u <= RAM_SIZE) {
+                invalWindowRect(*w, mem_.readRect(rPtr), true);
+            }
             return true;
         }
         case 0xA92A: { // _ValidRect(r)
-            cpu_.pop32();
+            uint32_t rPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (auto* w = findWindowByPtr(currentPort_); w && rPtr && rPtr + 8u <= RAM_SIZE) {
+                validWindowRect(*w, mem_.readRect(rPtr), true);
+            }
             return true;
         }
         case 0xA904: { // _DrawGrowIcon(win)
@@ -8173,8 +8300,9 @@ HLEDialog* Toolbox::findDialogByPtr(uint32_t ptr) {
     return nullptr;
 }
 
-void Toolbox::parseDitlItems(HLEDialog& dlg, const uint8_t* data, size_t len) {
-    dlg.items.clear();
+void Toolbox::parseDitlItems(HLEDialog& dlg, const uint8_t* data, size_t len,
+                             bool append, int16_t dx, int16_t dy) {
+    if (!append) dlg.items.clear();
     if (!data || len < 2) return;
     uint16_t cntMinus1 = static_cast<uint16_t>((static_cast<uint16_t>(data[0]) << 8) | data[1]);
     if (cntMinus1 == 0xFFFF) return;
@@ -8185,10 +8313,10 @@ void Toolbox::parseDitlItems(HLEDialog& dlg, const uint8_t* data, size_t len) {
         auto rd16 = [&](size_t o) -> int16_t {
             return static_cast<int16_t>((static_cast<uint16_t>(data[o]) << 8) | data[o + 1]);
         };
-        it.box.top    = rd16(pos + 4);
-        it.box.left   = rd16(pos + 6);
-        it.box.bottom = rd16(pos + 8);
-        it.box.right  = rd16(pos + 10);
+        it.box.top    = static_cast<int16_t>(rd16(pos + 4) + dy);
+        it.box.left   = static_cast<int16_t>(rd16(pos + 6) + dx);
+        it.box.bottom = static_cast<int16_t>(rd16(pos + 8) + dy);
+        it.box.right  = static_cast<int16_t>(rd16(pos + 10) + dx);
         it.itemType   = static_cast<int16_t>(data[pos + 12]);
         uint8_t dlen  = data[pos + 13];
         pos += 14;
@@ -8565,8 +8693,10 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
             redrawDesktopAndWindows();
             return true;
         }
+        case 0xAA68: return handleDialogDispatch();
         case 0xA991: { // _ModalDialog(filterProc, VAR itemHit)
             HLEDialog* dlg = dialogs_.empty() ? nullptr : &dialogs_.back();
+            uint32_t filterProc = mem_.read32(cpu_.a[7] + 4) & 0x00FFFFFFu;
             if (dlg) {
                 dlg->visible = true;
                 if (auto* w = findWindowByPtr(dlg->ptr)) {
@@ -8582,13 +8712,51 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
             }
             // Wait non-blockingly for user click or Return/Enter/Esc so the user can read & interact with the dialog!
             int16_t hitItem = 0;
+            bool filterHandled = false;
             while (!events_.empty()) {
                 MacEvent ev = events_.front();
                 events_.pop_front();
+                if (filterProc != 0) {
+                    uint32_t scratch = mem_.newPtr(20, true);
+                    if (scratch) {
+                        mem_.write16(scratch + 0, static_cast<uint16_t>(ev.what));
+                        mem_.write32(scratch + 2, ev.message);
+                        mem_.write32(scratch + 6, ev.when);
+                        mem_.writePoint(scratch + 10, ev.where);
+                        mem_.write16(scratch + 14, ev.modifiers);
+                        mem_.write16(scratch + 16, 0);
+                        uint32_t dlgPtr = dlg ? dlg->ptr : 0u;
+                        bool handled = false;
+                        if (filterProc == stdFilterStub_) {
+                            handled = callStdFilterProc(dlgPtr, scratch, scratch + 16);
+                        } else {
+                            bool ok = false;
+                            int32_t ret = callGuestPascalFunction(
+                                filterProc,
+                                {{dlgPtr, 4}, {scratch, 4}, {scratch + 16, 4}},
+                                2, &ok);
+                            handled = ok && ((static_cast<uint32_t>(ret) & 0xFF00u) != 0);
+                        }
+                        if (handled) {
+                            hitItem = static_cast<int16_t>(mem_.read16(scratch + 16));
+                            filterHandled = true;
+                        }
+                        mem_.disposePtr(scratch);
+                        if (filterHandled) break;
+                    }
+                }
                 if (ev.what == MacEventWhat::keyDown) {
                     uint8_t ch = static_cast<uint8_t>(ev.message & 0xFF);
-                    if (ch == '\r' || ch == '\n' || ch == 0x03) { hitItem = 1; break; }
-                    if (ch == 0x1B) { hitItem = (dlg && dlg->items.size() >= 2) ? 2 : 1; break; }
+                    bool cmdDown = (ev.modifiers & 0x0100u) != 0;
+                    if (ch == '\r' || ch == '\n' || ch == 0x03) {
+                        hitItem = (dlg && dlg->defaultItem > 0) ? dlg->defaultItem : 1;
+                        break;
+                    }
+                    if (ch == 0x1B || (cmdDown && ch == '.')) {
+                        if (dlg && dlg->cancelItem > 0) hitItem = dlg->cancelItem;
+                        else hitItem = (dlg && dlg->items.size() >= 2) ? 2 : 1;
+                        break;
+                    }
                 } else if (ev.what == MacEventWhat::mouseDown) {
                     if (dlg) {
                         int lx = ev.where.h - dlg->bounds.left;
@@ -8622,7 +8790,7 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                     if (hitItem > 0) break;
                 }
             }
-            if (hitItem == 0) {
+            if (!filterHandled && hitItem == 0) {
                 // No user click/key yet: rewind PC to re-enter _ModalDialog on next 60Hz frame and yield cleanly!
                 cpu_.pc = (cpu_.pc - 2) & 0x00FFFFFFu;
                 idleYieldFrame_ = true;
@@ -8630,9 +8798,11 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                 return true;
             }
             lastModalDialogPtr_ = 0;
-            uint32_t itemHitPtr = cpu_.pop32();
+            uint32_t itemHitPtr = cpu_.pop32() & 0x00FFFFFFu;
             cpu_.pop32(); // filterProc
-            if (itemHitPtr) mem_.write16(itemHitPtr, static_cast<uint16_t>(hitItem));
+            if (itemHitPtr && itemHitPtr + 2u <= RAM_SIZE) {
+                mem_.write16(itemHitPtr, static_cast<uint16_t>(hitItem));
+            }
             return true;
         }
         case 0xA978: { // _UpdtDialog(theDialog, updateRgn)
@@ -8646,9 +8816,21 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
         case 0xA989: // _CouldAlert
         case 0xA98A: { cpu_.pop16(); return true; } // _FreeAlert
         case 0xA98C: { cpu_.pop32(); return true; } // _ErrorSound(soundProc)
-        case 0xA984: { // _FindDItem(theDialog, thePt) -> int16 (-1 = none)
-            cpu_.pop32(); cpu_.pop32();
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(-1));
+        case 0xA984: { // _FindDItem(theDialog, thePt) -> int16 (0-based index, -1 = none)
+            uint32_t ptVal = cpu_.pop32();
+            uint32_t dlgPtr = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t v = static_cast<int16_t>((ptVal >> 16) & 0xFFFFu);
+            int16_t h = static_cast<int16_t>(ptVal & 0xFFFFu);
+            int16_t found = -1;
+            if (HLEDialog* dlg = findDialogByPtr(dlgPtr)) {
+                for (size_t i = 0; i < dlg->items.size(); ++i) {
+                    if (!dlg->items[i].hidden && dlg->items[i].box.contains(h, v)) {
+                        found = static_cast<int16_t>(i);
+                        break;
+                    }
+                }
+            }
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(found));
             return true;
         }
         case 0xA98B: { // _ParamText(p0, p1, p2, p3)
@@ -19448,6 +19630,300 @@ bool Toolbox::handleSoundDispatch() {
             return true;
         }
     }
+}
+
+bool Toolbox::callStdFilterProc(uint32_t dlgPtr, uint32_t evPtr, uint32_t itemHitPtr) {
+    if (!evPtr || evPtr + 16u > RAM_SIZE) return false;
+    uint16_t what = mem_.read16(evPtr + 0);
+    if (what != static_cast<uint16_t>(MacEventWhat::keyDown)) return false;
+    uint32_t msg = mem_.read32(evPtr + 2);
+    uint16_t mods = mem_.read16(evPtr + 14);
+    uint8_t ch = static_cast<uint8_t>(msg & 0xFFu);
+    bool cmdDown = (mods & 0x0100u) != 0;
+    HLEDialog* dlg = findDialogByPtr(dlgPtr);
+    if (ch == '\r' || ch == '\n' || ch == 0x03) {
+        int16_t defItem = dlg ? dlg->defaultItem : 1;
+        if (defItem >= 1 && (!dlg || defItem <= static_cast<int16_t>(dlg->items.size()))) {
+            if (itemHitPtr && itemHitPtr + 2u <= RAM_SIZE) mem_.write16(itemHitPtr, static_cast<uint16_t>(defItem));
+            return true;
+        }
+    } else if (ch == 0x1B || (cmdDown && ch == '.')) {
+        int16_t cancelItem = dlg ? dlg->cancelItem : 0;
+        if (cancelItem >= 1 && (!dlg || cancelItem <= static_cast<int16_t>(dlg->items.size()))) {
+            if (itemHitPtr && itemHitPtr + 2u <= RAM_SIZE) mem_.write16(itemHitPtr, static_cast<uint16_t>(cancelItem));
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Toolbox::handleDialogDispatch() {
+    // _DialogDispatch (0xAA68): D0.W = (paramWords << 8) | selector
+    constexpr int16_t kParamErr = -50;
+    uint16_t d0 = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+    uint8_t sel = static_cast<uint8_t>(d0 & 0xFFu);
+    uint8_t paramWords = static_cast<uint8_t>((d0 >> 8) & 0xFFu);
+    switch (sel) {
+        case 0x00: { // CountDITL(theDialog) -> short
+            uint32_t dlgPtr = cpu_.pop32() & 0x00FFFFFFu;
+            HLEDialog* dlg = findDialogByPtr(dlgPtr);
+            int16_t cnt = dlg ? static_cast<int16_t>(dlg->items.size()) : 0;
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(cnt));
+            return true;
+        }
+        case 0x01: { // ShortenDITL(theDialog, numberItems)
+            int16_t num = static_cast<int16_t>(cpu_.pop16());
+            uint32_t dlgPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (HLEDialog* dlg = findDialogByPtr(dlgPtr); dlg && num > 0) {
+                size_t removeCnt = std::min<size_t>(static_cast<size_t>(num), dlg->items.size());
+                for (size_t i = 0; i < removeCnt; ++i) {
+                    const auto& it = dlg->items.back();
+                    if (it.handle) {
+                        controls_.erase(std::remove_if(controls_.begin(), controls_.end(),
+                                                       [&](const HLEControl& c) { return c.handle == it.handle; }),
+                                        controls_.end());
+                    }
+                    dlg->items.pop_back();
+                }
+            }
+            return true;
+        }
+        case 0x02: { // AppendDITL(theDialog, theHandle, method)
+            int16_t method = static_cast<int16_t>(cpu_.pop16());
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t dlgPtr = cpu_.pop32() & 0x00FFFFFFu;
+            HLEDialog* dlg = findDialogByPtr(dlgPtr);
+            if (!dlg || !h) return true;
+            uint32_t p = mem_.derefHandle(h) & 0x00FFFFFFu;
+            uint32_t sz = mem_.getHandleSize(h);
+            if (!p || sz < 2 || sz > 65536) return true;
+            std::vector<uint8_t> buf(sz);
+            mem_.readBytes(p, buf.data(), sz);
+            int16_t dx = 0, dy = 0;
+            if (method == 1 /*appendDITLRight*/)       dx = static_cast<int16_t>(dlg->bounds.width());
+            else if (method == 2 /*appendDITLBottom*/) dy = static_cast<int16_t>(dlg->bounds.height());
+            else if (method < 0) {
+                size_t refIdx = static_cast<size_t>(-method - 1);
+                if (refIdx < dlg->items.size()) {
+                    dx = dlg->items[refIdx].box.left;
+                    dy = dlg->items[refIdx].box.top;
+                }
+            }
+            size_t oldCount = dlg->items.size();
+            parseDitlItems(*dlg, buf.data(), buf.size(), true, dx, dy);
+            if (method == 1 || method == 2) {
+                MacRect nb = dlg->bounds;
+                for (size_t i = oldCount; i < dlg->items.size(); ++i) {
+                    const MacRect& ib = dlg->items[i].box;
+                    if (method == 1) nb.right = std::max<int16_t>(nb.right, static_cast<int16_t>(dlg->bounds.left + ib.right + 8));
+                    if (method == 2) nb.bottom = std::max<int16_t>(nb.bottom, static_cast<int16_t>(dlg->bounds.top + ib.bottom + 8));
+                }
+                applyWindowResize(dlgPtr, nb, true, false);
+            }
+            return true;
+        }
+        case 0x03: { // GetStdFilterProc(ModalFilterUPP* theProc) -> OSErr (0x0203)
+            uint32_t outPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (!outPtr || outPtr + 4u > RAM_SIZE) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kParamErr));
+                return true;
+            }
+            mem_.write32(outPtr, stdFilterStub_);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x04: { // SetDialogDefaultItem(theDialog, newItem) -> OSErr (0x0304)
+            int16_t newItem = static_cast<int16_t>(cpu_.pop16());
+            uint32_t dlgPtr = cpu_.pop32() & 0x00FFFFFFu;
+            HLEDialog* dlg = findDialogByPtr(dlgPtr);
+            if (!dlg || newItem < 0 || newItem > static_cast<int16_t>(dlg->items.size())) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kParamErr));
+                return true;
+            }
+            dlg->defaultItem = newItem;
+            mem_.write16(dlgPtr + 168, static_cast<uint16_t>(newItem));
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x05: { // SetDialogCancelItem(theDialog, newItem) -> OSErr (0x0305)
+            int16_t newItem = static_cast<int16_t>(cpu_.pop16());
+            uint32_t dlgPtr = cpu_.pop32() & 0x00FFFFFFu;
+            HLEDialog* dlg = findDialogByPtr(dlgPtr);
+            if (!dlg || newItem < 0 || newItem > static_cast<int16_t>(dlg->items.size())) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kParamErr));
+                return true;
+            }
+            dlg->cancelItem = newItem;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x06: { // SetDialogTracksCursor(theDialog, Boolean) -> OSErr (0x0306)
+            bool tracks = (cpu_.pop16() & 0xFF00u) != 0;
+            uint32_t dlgPtr = cpu_.pop32() & 0x00FFFFFFu;
+            HLEDialog* dlg = findDialogByPtr(dlgPtr);
+            if (!dlg) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kParamErr));
+                return true;
+            }
+            dlg->tracksCursor = tracks;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        default: {
+            if (paramWords > 0) cpu_.a[7] += static_cast<uint32_t>(paramWords) * 2u;
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(kParamErr));
+            return true;
+        }
+    }
+}
+
+void Toolbox::initWindowStateData(const HLEWindow& w) {
+    uint32_t wp = w.ptr & 0x00FFFFFFu;
+    if (!wp || wp + 134u > RAM_SIZE) return;
+    uint32_t h = mem_.newHandle(16, true);
+    if (!h) return;
+    int16_t bp = static_cast<int16_t>(w.procID & 0x000Fu);
+    int16_t th = (w.procID >= 2048 || w.procID == 544) ? 11 : ((bp == 1 || bp == 2 || bp == 3) ? 0 : 19);
+    int16_t mbarH = static_cast<int16_t>(mem_.read16(lm::MBarHeight));
+    MacRect stdState = {
+        static_cast<int16_t>(mbarH + th + 2),
+        4,
+        static_cast<int16_t>(std::max<int>(mbarH + th + 40, static_cast<int>(mem_.screenHeight()) - 4)),
+        static_cast<int16_t>(std::max<int>(80, static_cast<int>(mem_.screenWidth()) - 4))
+    };
+    uint32_t p = mem_.derefHandle(h);
+    if (p) {
+        mem_.writeRect(p + 0, w.contentRect);
+        mem_.writeRect(p + 8, stdState);
+    }
+    mem_.write32(wp + 130, h); // WindowRecord.dataHandle = WStateDataHandle
+}
+
+void Toolbox::applyWindowResize(uint32_t wPtr, const MacRect& newContent, bool fUpdate, bool bringToFront) {
+    uint32_t wp = wPtr & 0x00FFFFFFu;
+    HLEWindow* w = findWindowByPtr(wp);
+    if (!w) return;
+    bool prevNeedsUpdate = w->needsUpdate;
+    w->contentRect = newContent;
+    MacRect oldPortRect = mem_.readRect(wp + 16);
+    MacRect newPortRect = {
+        oldPortRect.top,
+        oldPortRect.left,
+        static_cast<int16_t>(oldPortRect.top + newContent.height()),
+        static_cast<int16_t>(oldPortRect.left + newContent.width())
+    };
+    mem_.writeRect(wp + 16, newPortRect);
+    if (uint32_t vr = mem_.read32(wp + 24)) setRegionRect(vr, newPortRect);
+    MacRect portBounds = {
+        static_cast<int16_t>(oldPortRect.top - w->contentRect.top),
+        static_cast<int16_t>(oldPortRect.left - w->contentRect.left),
+        static_cast<int16_t>(oldPortRect.top + static_cast<int>(mem_.screenHeight()) - w->contentRect.top),
+        static_cast<int16_t>(oldPortRect.left + static_cast<int>(mem_.screenWidth()) - w->contentRect.left)
+    };
+    if ((mem_.read16(wp + 6) & 0xC000u) == 0xC000u) {
+        uint32_t pm = mem_.derefHandle(mem_.read32(wp + 2));
+        if (pm) mem_.writeRect(pm + 6, portBounds);
+    } else {
+        mem_.writeRect(wp + 8, portBounds);
+    }
+    int16_t bp = static_cast<int16_t>(w->procID & 0x000Fu);
+    int16_t th = (w->procID >= 2048 || w->procID == 544) ? 11 : ((bp == 1 || bp == 2 || bp == 3) ? 0 : 19);
+    MacRect strucR = {
+        static_cast<int16_t>(w->contentRect.top - th),
+        static_cast<int16_t>(w->contentRect.left - 1),
+        static_cast<int16_t>(w->contentRect.bottom + 1),
+        static_cast<int16_t>(w->contentRect.right + 1)
+    };
+    if (uint32_t sr = mem_.read32(wp + 114)) setRegionRect(sr, strucR);
+    if (uint32_t cr = mem_.read32(wp + 118)) setRegionRect(cr, w->contentRect);
+    if (w->wdefHandle && !w->wdefFailed && wdefDepth_ == 0) {
+        callWindowDefProc(*w, 2 /*wCalcRgns*/, 0);
+    }
+    if (fUpdate) {
+        if (uint32_t ur = mem_.read32(wp + 122)) setRegionRect(ur, w->contentRect);
+    }
+    if (auto* d = findDialogByPtr(wp)) d->bounds = w->contentRect;
+    if (bringToFront) {
+        HLEWindow copy = *w;
+        windows_.erase(std::remove_if(windows_.begin(), windows_.end(),
+                                      [wp](const HLEWindow& x) { return x.ptr == wp; }),
+                       windows_.end());
+        windows_.push_back(copy);
+        for (size_t i = 0; i < windows_.size(); ++i) windows_[i].hilited = (i + 1 == windows_.size());
+        mem_.write32(lm::WindowList, wp);
+    }
+    if (auto* w2 = findWindowByPtr(wp)) {
+        w2->needsUpdate = fUpdate ? true : prevNeedsUpdate;
+        if (w2->visible) redrawDesktopAndWindows();
+    }
+    if ((currentPort_ & 0x00FFFFFFu) == wp) syncQuickDrawFromPort(currentPort_);
+}
+
+void Toolbox::invalWindowRect(HLEWindow& w, const MacRect& r, bool isLocal) {
+    if (r.empty()) return;
+    MacRect gr = r;
+    if (isLocal) {
+        MacRect pr = mem_.readRect(w.ptr + 16);
+        int16_t dx = static_cast<int16_t>(w.contentRect.left - pr.left);
+        int16_t dy = static_cast<int16_t>(w.contentRect.top - pr.top);
+        gr = {static_cast<int16_t>(r.top + dy), static_cast<int16_t>(r.left + dx),
+              static_cast<int16_t>(r.bottom + dy), static_cast<int16_t>(r.right + dx)};
+    }
+    // Clip to window contentRect
+    gr.top = std::max(gr.top, w.contentRect.top);
+    gr.left = std::max(gr.left, w.contentRect.left);
+    gr.bottom = std::min(gr.bottom, w.contentRect.bottom);
+    gr.right = std::min(gr.right, w.contentRect.right);
+    if (gr.empty()) return;
+    uint32_t ur = mem_.read32(w.ptr + 122) & 0x00FFFFFFu;
+    if (!ur) {
+        ur = createRectRegion(gr);
+        mem_.write32(w.ptr + 122, ur);
+    } else {
+        MacRect cur = regionToRect(ur);
+        MacRect uni = cur.empty() ? gr : MacRect{
+            std::min(cur.top, gr.top), std::min(cur.left, gr.left),
+            std::max(cur.bottom, gr.bottom), std::max(cur.right, gr.right)
+        };
+        setRegionRect(ur, uni);
+    }
+    w.needsUpdate = true;
+}
+
+void Toolbox::validWindowRect(HLEWindow& w, const MacRect& r, bool isLocal) {
+    if (r.empty()) return;
+    uint32_t ur = mem_.read32(w.ptr + 122) & 0x00FFFFFFu;
+    if (!ur) { w.needsUpdate = false; return; }
+    MacRect cur = regionToRect(ur);
+    if (cur.empty()) { w.needsUpdate = false; return; }
+    MacRect gr = r;
+    if (isLocal) {
+        MacRect pr = mem_.readRect(w.ptr + 16);
+        int16_t dx = static_cast<int16_t>(w.contentRect.left - pr.left);
+        int16_t dy = static_cast<int16_t>(w.contentRect.top - pr.top);
+        gr = {static_cast<int16_t>(r.top + dy), static_cast<int16_t>(r.left + dx),
+              static_cast<int16_t>(r.bottom + dy), static_cast<int16_t>(r.right + dx)};
+    }
+    // Check intersection
+    if (gr.right <= cur.left || gr.left >= cur.right || gr.bottom <= cur.top || gr.top >= cur.bottom) {
+        return;
+    }
+    // Full cover clears updateRgn completely
+    if (gr.left <= cur.left && gr.top <= cur.top && gr.right >= cur.right && gr.bottom >= cur.bottom) {
+        setRegionRect(ur, {0, 0, 0, 0});
+        w.needsUpdate = false;
+        return;
+    }
+    // Exact edge trim when validated rect spans one full axis of cur
+    if (gr.left <= cur.left && gr.right >= cur.right) {
+        if (gr.top <= cur.top && gr.bottom < cur.bottom) cur.top = gr.bottom;
+        else if (gr.bottom >= cur.bottom && gr.top > cur.top) cur.bottom = gr.top;
+    } else if (gr.top <= cur.top && gr.bottom >= cur.bottom) {
+        if (gr.left <= cur.left && gr.right < cur.right) cur.left = gr.right;
+        else if (gr.right >= cur.right && gr.left > cur.left) cur.right = gr.left;
+    }
+    setRegionRect(ur, cur);
+    w.needsUpdate = !cur.empty();
 }
 
 bool Toolbox::handleCompressionDispatch() {
