@@ -111,17 +111,55 @@ HttpResponse HttpClient::getCached(const std::string& url, const std::string& re
     HttpResponse resp = referer.empty() ? get(url, timeoutSec) : getWithReferer(url, referer, timeoutSec);
     resp.fromCache = false;
     if (resp.ok && resp.body.size() <= 4 * 1024 * 1024) {
-        auto& c = httpCache();
-        sync::lock_guard<sync::mutex> lk(c.mu);
-        if (c.entries.size() >= HttpCacheState::kMaxCacheEntries ||
-            c.totalBytes + resp.body.size() > HttpCacheState::kMaxCacheBytes) {
-            c.entries.clear();
-            c.totalBytes = 0;
-        }
-        c.totalBytes += resp.body.size();
-        c.entries[url] = resp;
+        seedCacheEntry(url, resp);
     }
     return resp;
+}
+
+void HttpClient::seedCacheEntry(const std::string& url, const HttpResponse& resp) {
+    if (url.empty() || resp.body.size() > 4 * 1024 * 1024) return;
+    auto& c = httpCache();
+    sync::lock_guard<sync::mutex> lk(c.mu);
+    auto it = c.entries.find(url);
+    if (it != c.entries.end()) {
+        if (c.totalBytes >= it->second.body.size()) c.totalBytes -= it->second.body.size();
+        c.entries.erase(it);
+    }
+    if (c.entries.size() >= HttpCacheState::kMaxCacheEntries ||
+        c.totalBytes + resp.body.size() > HttpCacheState::kMaxCacheBytes) {
+        c.entries.clear();
+        c.totalBytes = 0;
+    }
+    c.totalBytes += resp.body.size();
+    c.entries[url] = resp;
+}
+
+bool HttpClient::lookupCachedValidators(const std::string& url, std::string& outEtag, std::string& outLastModified) {
+    outEtag.clear();
+    outLastModified.clear();
+    auto& c = httpCache();
+    sync::lock_guard<sync::mutex> lk(c.mu);
+    auto it = c.entries.find(url);
+    if (it == c.entries.end()) return false;
+    outEtag = it->second.etag;
+    outLastModified = it->second.lastModified;
+    return !outEtag.empty() || !outLastModified.empty();
+}
+
+HttpResponse HttpClient::resolveNotModified(const std::string& url, const HttpResponse& resp304) {
+    if (resp304.statusCode != 304) return resp304;
+    auto& c = httpCache();
+    sync::lock_guard<sync::mutex> lk(c.mu);
+    auto it = c.entries.find(url);
+    if (it == c.entries.end()) return resp304;
+    if (!resp304.etag.empty()) it->second.etag = resp304.etag;
+    if (!resp304.lastModified.empty()) it->second.lastModified = resp304.lastModified;
+    HttpResponse merged = it->second;
+    merged.statusCode = 304;
+    merged.ok = true;
+    merged.fromCache = true;
+    merged.error.clear();
+    return merged;
 }
 
 static std::string toLowerCopy(std::string s) {
@@ -504,11 +542,126 @@ bool HttpClient::isMacDownload(const std::string& url, const std::string& conten
     return false;
 }
 
+static void appendUtf8Codepoint(std::string& out, uint32_t cp) {
+    if (cp < 0x80u) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800u) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+static bool isValidUtf8Bytes(const uint8_t* data, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        uint8_t b = data[i];
+        if (b < 0x80u) { ++i; continue; }
+        size_t need = 0;
+        uint32_t minCp = 0;
+        uint32_t cp = 0;
+        if ((b & 0xE0u) == 0xC0u) { need = 1; cp = b & 0x1Fu; minCp = 0x80u; }
+        else if ((b & 0xF0u) == 0xE0u) { need = 2; cp = b & 0x0Fu; minCp = 0x800u; }
+        else if ((b & 0xF8u) == 0xF0u) { need = 3; cp = b & 0x07u; minCp = 0x10000u; }
+        else return false;
+        if (i + need >= len) return false;
+        for (size_t k = 1; k <= need; ++k) {
+            if ((data[i + k] & 0xC0u) != 0x80u) return false;
+            cp = (cp << 6) | (data[i + k] & 0x3Fu);
+        }
+        if (cp < minCp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+        i += need + 1;
+    }
+    return true;
+}
+
+static std::string extractCharsetToken(const std::string& headerOrMeta) {
+    std::string low = toLowerCopy(headerOrMeta);
+    size_t pos = low.find("charset");
+    if (pos == std::string::npos) return {};
+    pos += 7;
+    while (pos < low.size() && (std::isspace(static_cast<unsigned char>(low[pos])) || low[pos] == '=' || low[pos] == '"' || low[pos] == '\'')) {
+        ++pos;
+    }
+    size_t end = pos;
+    while (end < low.size() && (std::isalnum(static_cast<unsigned char>(low[end])) || low[end] == '-' || low[end] == '_')) {
+        ++end;
+    }
+    return low.substr(pos, end - pos);
+}
+
+std::string HttpClient::decodeHtmlToUtf8(const std::vector<uint8_t>& body, const std::string& contentType) {
+    if (body.empty()) return {};
+    // Strip UTF-8 BOM if present
+    size_t offset = 0;
+    if (body.size() >= 3 && body[0] == 0xEF && body[1] == 0xBB && body[2] == 0xBF) {
+        offset = 3;
+        return std::string(reinterpret_cast<const char*>(body.data() + offset), body.size() - offset);
+    }
+
+    std::string cs = extractCharsetToken(contentType);
+    if (cs.empty()) {
+        size_t scanLen = std::min<size_t>(body.size(), 4096);
+        std::string head(reinterpret_cast<const char*>(body.data()), scanLen);
+        std::string lhead = toLowerCopy(head);
+        size_t mp = 0;
+        while ((mp = lhead.find("<meta", mp)) != std::string::npos) {
+            size_t gt = lhead.find('>', mp);
+            if (gt == std::string::npos) break;
+            std::string tag = lhead.substr(mp, gt - mp + 1);
+            if (tag.find("charset") != std::string::npos) {
+                cs = extractCharsetToken(tag);
+                if (!cs.empty()) break;
+            }
+            mp = gt + 1;
+        }
+    }
+
+    bool forceWin1252 = (cs == "iso-8859-1" || cs == "iso8859-1" || cs == "iso_8859-1" ||
+                         cs == "latin1" || cs == "latin-1" || cs == "l1" ||
+                         cs == "windows-1252" || cs == "cp1252" || cs == "x-cp1252" || cs == "ansi");
+    bool declaredUtf8 = (cs == "utf-8" || cs == "utf8");
+
+    if (!forceWin1252 && (declaredUtf8 || isValidUtf8Bytes(body.data(), body.size()))) {
+        return std::string(reinterpret_cast<const char*>(body.data()), body.size());
+    }
+
+    // WHATWG Encoding Standard: ISO-8859-1 / Windows-1252 -> UTF-8 table for 0x80..0x9F
+    static constexpr uint16_t kWin1252[32] = {
+        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+        0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+        0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+        0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178
+    };
+    std::string out;
+    out.reserve(body.size() + body.size() / 8);
+    for (uint8_t b : body) {
+        if (b < 0x80u) {
+            out.push_back(static_cast<char>(b));
+        } else if (b < 0xA0u) {
+            appendUtf8Codepoint(out, kWin1252[b - 0x80u]);
+        } else {
+            appendUtf8Codepoint(out, b);
+        }
+    }
+    return out;
+}
+
 #if defined(MACWEB_REAL_MACOS)
 
 static HttpResponse macosHttpRequest(bool isPost, const std::string& url,
                                      const std::string& postBody,
-                                     const std::string& referer, int timeoutSec) {
+                                     const std::string& referer, int timeoutSec,
+                                     const std::string& ifNoneMatch = {},
+                                     const std::string& ifModifiedSince = {}) {
     (void)timeoutSec;
     HttpResponse res;
     res.finalUrl = url;
@@ -602,6 +755,9 @@ static HttpResponse macosHttpRequest(bool isPost, const std::string& url,
     std::string cookieHdr = HttpClient::cookieHeaderForUrl(url);
     std::string cookieLine = cookieHdr.empty() ? std::string() : ("Cookie: " + cookieHdr + "\r\n");
     std::string refLine = referer.empty() ? std::string() : ("Referer: " + referer + "\r\n");
+    std::string condLines;
+    if (!ifNoneMatch.empty()) condLines += "If-None-Match: " + ifNoneMatch + "\r\n";
+    if (!ifModifiedSince.empty()) condLines += "If-Modified-Since: " + ifModifiedSince + "\r\n";
     std::string req;
     if (isPost) {
         req = "POST " + reqTarget + " HTTP/1.0\r\n"
@@ -615,7 +771,7 @@ static HttpResponse macosHttpRequest(bool isPost, const std::string& url,
         req = "GET " + reqTarget + " HTTP/1.0\r\n"
               "Host: " + origHost + "\r\n"
               "User-Agent: " + HttpClient::userAgent() + "\r\n"
-              + refLine + cookieLine +
+              + refLine + cookieLine + condLines +
               "Connection: close\r\n\r\n";
     }
 
@@ -693,8 +849,15 @@ static HttpResponse macosHttpRequest(bool isPost, const std::string& url,
         while (pos < hdrs.size()) {
             size_t eol = hdrs.find("\r\n", pos);
             std::string line = (eol == std::string::npos) ? hdrs.substr(pos) : hdrs.substr(pos, eol - pos);
-            if (toLowerCopy(line).rfind("set-cookie:", 0) == 0) {
+            std::string lline = toLowerCopy(line);
+            if (lline.rfind("set-cookie:", 0) == 0) {
                 HttpClient::storeSetCookie(url, trimWS(line.substr(11)));
+            } else if (lline.rfind("content-type:", 0) == 0) {
+                res.contentType = trimWS(line.substr(13));
+            } else if (lline.rfind("etag:", 0) == 0) {
+                res.etag = trimWS(line.substr(5));
+            } else if (lline.rfind("last-modified:", 0) == 0) {
+                res.lastModified = trimWS(line.substr(14));
             }
             if (eol == std::string::npos) break;
             pos = eol + 2;
@@ -713,6 +876,15 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
 
 HttpResponse HttpClient::getWithReferer(const std::string& url, const std::string& referer, int timeoutSec) {
     return macosHttpRequest(false, url, {}, referer, timeoutSec);
+}
+
+HttpResponse HttpClient::getConditional(const std::string& url, const std::string& referer, int timeoutSec) {
+    std::string etag, lm;
+    lookupCachedValidators(url, etag, lm);
+    HttpResponse resp = macosHttpRequest(false, url, {}, referer, timeoutSec, etag, lm);
+    if (resp.statusCode == 304) return resolveNotModified(url, resp);
+    if (resp.ok && resp.body.size() <= 4 * 1024 * 1024) seedCacheEntry(url, resp);
+    return resp;
 }
 
 HttpResponse HttpClient::post(const std::string& url, const std::string& formBody, int timeoutSec) {
@@ -739,7 +911,9 @@ static std::string wideToUtf8(const std::wstring& w) {
 
 static HttpResponse winHttpRequest(bool isPost, const std::string& url,
                                    const std::string& postBody,
-                                   const std::string& referer, int timeoutSec) {
+                                   const std::string& referer, int timeoutSec,
+                                   const std::string& ifNoneMatch = {},
+                                   const std::string& ifModifiedSince = {}) {
     HttpResponse res;
     std::string currentUrl = url;
     res.finalUrl = currentUrl;
@@ -826,6 +1000,10 @@ static HttpResponse winHttpRequest(bool isPost, const std::string& url,
         std::string hdrStr = "Accept-Language: en-US,en;q=0.9\r\n";
         if (!referer.empty()) hdrStr += "Referer: " + referer + "\r\n";
         if (sendAsPost) hdrStr += "Content-Type: application/x-www-form-urlencoded\r\n";
+        if (!sendAsPost && hop == 0) {
+            if (!ifNoneMatch.empty()) hdrStr += "If-None-Match: " + ifNoneMatch + "\r\n";
+            if (!ifModifiedSince.empty()) hdrStr += "If-Modified-Since: " + ifModifiedSince + "\r\n";
+        }
         std::string cookieHdr = HttpClient::cookieHeaderForUrl(currentUrl);
         if (!cookieHdr.empty()) hdrStr += "Cookie: " + cookieHdr + "\r\n";
         std::wstring wHdrs = utf8ToWide(hdrStr);
@@ -892,6 +1070,20 @@ static HttpResponse winHttpRequest(bool isPost, const std::string& url,
             res.suggestedFilename = HttpClient::parseContentDispositionFilename(wideToUtf8(cdBuf));
         }
 
+        wchar_t etBuf[256] = {};
+        DWORD etSize = sizeof(etBuf);
+        if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_ETAG,
+                                WINHTTP_HEADER_NAME_BY_INDEX, etBuf, &etSize, WINHTTP_NO_HEADER_INDEX)) {
+            res.etag = trimWS(wideToUtf8(etBuf));
+        }
+
+        wchar_t lmBuf[256] = {};
+        DWORD lmSize = sizeof(lmBuf);
+        if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_LAST_MODIFIED,
+                                WINHTTP_HEADER_NAME_BY_INDEX, lmBuf, &lmSize, WINHTTP_NO_HEADER_INDEX)) {
+            res.lastModified = trimWS(wideToUtf8(lmBuf));
+        }
+
         constexpr size_t MAX_BODY = 32 * 1024 * 1024;
         DWORD avail = 0;
         while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0 && res.body.size() < MAX_BODY) {
@@ -924,6 +1116,15 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
 
 HttpResponse HttpClient::getWithReferer(const std::string& url, const std::string& referer, int timeoutSec) {
     return winHttpRequest(false, url, {}, referer, timeoutSec);
+}
+
+HttpResponse HttpClient::getConditional(const std::string& url, const std::string& referer, int timeoutSec) {
+    std::string etag, lm;
+    lookupCachedValidators(url, etag, lm);
+    HttpResponse resp = winHttpRequest(false, url, {}, referer, timeoutSec, etag, lm);
+    if (resp.statusCode == 304) return resolveNotModified(url, resp);
+    if (resp.ok && resp.body.size() <= 4 * 1024 * 1024) seedCacheEntry(url, resp);
+    return resp;
 }
 
 HttpResponse HttpClient::post(const std::string& url, const std::string& formBody, int timeoutSec) {
@@ -1023,6 +1224,8 @@ struct CurlHeaderState {
     std::string requestUrl;
     std::string suggestedFilename;
     std::string redirectLocation;
+    std::string etag;
+    std::string lastModified;
 };
 
 static size_t curlHeaderCB(char* ptr, size_t size, size_t nmemb, void* userdata) {
@@ -1038,6 +1241,10 @@ static size_t curlHeaderCB(char* ptr, size_t size, size_t nmemb, void* userdata)
         HttpClient::storeSetCookie(st->requestUrl, trimWS(line.substr(11)));
     } else if (low.rfind("location:", 0) == 0) {
         st->redirectLocation = trimWS(line.substr(9));
+    } else if (low.rfind("etag:", 0) == 0) {
+        st->etag = trimWS(line.substr(5));
+    } else if (low.rfind("last-modified:", 0) == 0) {
+        st->lastModified = trimWS(line.substr(14));
     }
     return total;
 }
@@ -1046,7 +1253,9 @@ static size_t curlHeaderCB(char* ptr, size_t size, size_t nmemb, void* userdata)
 
 static HttpResponse curlHttpRequest(bool isPost, const std::string& url,
                                     const std::string& postBody,
-                                    const std::string& referer, int timeoutSec) {
+                                    const std::string& referer, int timeoutSec,
+                                    const std::string& ifNoneMatch = {},
+                                    const std::string& ifModifiedSince = {}) {
     HttpResponse res;
     std::string currentUrl = url;
     res.finalUrl = currentUrl;
@@ -1080,6 +1289,16 @@ static HttpResponse curlHttpRequest(bool isPost, const std::string& url,
         if (gCurl.slistAppend) {
             headers = gCurl.slistAppend(headers, "Accept-Language: en-US,en;q=0.9");
             headers = gCurl.slistAppend(headers, "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/png,image/svg+xml,*/*;q=0.8");
+            if (!sendAsPost && hop == 0) {
+                if (!ifNoneMatch.empty()) {
+                    std::string h = "If-None-Match: " + ifNoneMatch;
+                    headers = gCurl.slistAppend(headers, h.c_str());
+                }
+                if (!ifModifiedSince.empty()) {
+                    std::string h = "If-Modified-Since: " + ifModifiedSince;
+                    headers = gCurl.slistAppend(headers, h.c_str());
+                }
+            }
             if (headers) gCurl.setopt(c, CM_CURLOPT_HTTPHEADER, headers);
         }
 
@@ -1129,6 +1348,8 @@ static HttpResponse curlHttpRequest(bool isPost, const std::string& url,
             res.contentType = ct;
         }
         res.suggestedFilename = hdrState.suggestedFilename;
+        res.etag = hdrState.etag;
+        res.lastModified = hdrState.lastModified;
         if (headers && gCurl.slistFree) gCurl.slistFree(headers);
         gCurl.cleanup(c);
 
@@ -1154,6 +1375,15 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
 
 HttpResponse HttpClient::getWithReferer(const std::string& url, const std::string& referer, int timeoutSec) {
     return curlHttpRequest(false, url, {}, referer, timeoutSec);
+}
+
+HttpResponse HttpClient::getConditional(const std::string& url, const std::string& referer, int timeoutSec) {
+    std::string etag, lm;
+    lookupCachedValidators(url, etag, lm);
+    HttpResponse resp = curlHttpRequest(false, url, {}, referer, timeoutSec, etag, lm);
+    if (resp.statusCode == 304) return resolveNotModified(url, resp);
+    if (resp.ok && resp.body.size() <= 4 * 1024 * 1024) seedCacheEntry(url, resp);
+    return resp;
 }
 
 HttpResponse HttpClient::post(const std::string& url, const std::string& formBody, int timeoutSec) {

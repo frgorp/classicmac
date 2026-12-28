@@ -42,14 +42,18 @@ struct PPCWindow {
     bool     needsUpdate = true;
     bool     isColorPort = false;
     bool     frameDrawn  = false;
+    bool     zoomed      = false;
+    bool     collapsed   = false;
+    uint32_t rootControl = 0;
 };
 
 struct PPCMenuItem {
     std::string text;
-    char cmdKey = 0;
-    bool enabled = true;
-    bool checked = false;
-    bool isSeparator = false;
+    char    cmdKey      = 0;
+    uint8_t markChar    = 0;
+    bool    enabled     = true;
+    bool    checked     = false;
+    bool    isSeparator = false;
 };
 
 struct PPCMenu {
@@ -60,18 +64,20 @@ struct PPCMenu {
 };
 
 struct PPCControl {
-    uint32_t handle    = 0;
-    uint32_t windowPtr = 0;
+    uint32_t handle        = 0;
+    uint32_t windowPtr     = 0;
+    uint32_t parentControl = 0;
     MacRect  rect{};
     std::string title;
-    bool     visible    = true;
-    int16_t  value      = 0;
-    int16_t  minVal     = 0;
-    int16_t  maxVal     = 1;
-    int16_t  procID     = 0;
-    uint8_t  hilite     = 0;
-    uint32_t refCon     = 0;
-    uint32_t actionProc = 0;
+    bool     visible       = true;
+    bool     active        = true;
+    int16_t  value         = 0;
+    int16_t  minVal        = 0;
+    int16_t  maxVal        = 1;
+    int16_t  procID        = 0;
+    uint8_t  hilite        = 0;
+    uint32_t refCon        = 0;
+    uint32_t actionProc    = 0;
 };
 
 struct PPCDialogItem {
@@ -331,7 +337,7 @@ private:
     uint32_t openPolyHandle_ = 0;
     std::vector<MacPoint> polyPoints_;
 
-    // Interactive GrowWindow cooperative drag-tracking state
+    // Interactive GrowWindow / DragWindow / MenuSelect / TrackControl / TrackBox state
     struct GrowTrackState {
         bool     active       = false;
         uint32_t windowPtr    = 0;
@@ -340,6 +346,40 @@ private:
         bool     outlineDrawn = false;
     };
     GrowTrackState growTrack_{};
+    GrowTrackState dragTrack_{};
+
+    struct MenuTrackState {
+        bool     active      = false;
+        bool     isPopup     = false;
+        int16_t  openMenuID  = 0;
+        uint32_t openMenuH   = 0;
+        MacRect  popupRect{};
+        int      hoverItem   = 0;
+        MacRect  savedRect{};
+        std::vector<uint8_t> savedPixels;
+        std::vector<uint8_t> savedBits1;
+    };
+    MenuTrackState menuTrack_{};
+    int16_t hilitedMenuID_ = 0;
+
+    struct ControlTrackState {
+        bool     active      = false;
+        uint32_t ctrlHandle  = 0;
+        int16_t  initialPart = 0;
+        int      thumbGrabOff = 0;
+        int      tickCount   = 0;
+    };
+    ControlTrackState ctrlTrack_{};
+
+    struct BoxTrackState {
+        bool     active    = false;
+        uint32_t windowPtr = 0;
+        int16_t  partCode  = 0;
+    };
+    BoxTrackState boxTrack_{};
+
+    bool appearanceRegistered_ = false;
+    std::unordered_map<uint64_t, uint32_t> sysResCache_; // ((uint64_t(type)<<16)|uint16_t(id)) -> Handle
     int nextSndChannelId_ = 1;
     std::unordered_map<uint32_t, int> sndChannels_;
     std::unordered_map<uint32_t, uint32_t> sndCallbacks_;
@@ -394,11 +434,37 @@ private:
     PPCWindow* frontWindow();
     PPCDialog* findDialog(uint32_t ptr);
     static bool windowHasGrowBox(int16_t procID);
+    static bool windowHasZoomBox(int16_t procID);
+    static MacRect windowZoomRect(const PPCWindow& w);
+    static bool isScrollbarControl(const PPCControl& c);
     void     drawWindowChrome(const PPCWindow& w, bool active, bool eraseContent);
     void     drawGrowOutlineXOR(const MacRect& contentRect, int16_t procID);
     void     drawGrowIconInternal(uint32_t winPtr);
+    void     moveWindowInternal(uint32_t winPtr, int16_t hGlobal, int16_t vGlobal, bool bringFront);
     void     sizeWindowInternal(uint32_t winPtr, int16_t newW, int16_t newH, bool fUpdate);
+    void     zoomWindowInternal(uint32_t winPtr, int16_t partCode, bool bringFront);
     void     handleGrowWindow();
+    void     handleDragWindow();
+    void     handleTrackBox();
+    void     saveScreenRect(const MacRect& r, MacRect& outClamped,
+                            std::vector<uint8_t>& outPixels, std::vector<uint8_t>& outBits1);
+    void     restoreScreenRect(const MacRect& r, const std::vector<uint8_t>& pixels,
+                               const std::vector<uint8_t>& bits1);
+    struct MenuBarSlot { uint32_t handle = 0; int16_t menuID = 0; MacRect rect{}; std::string label; };
+    std::vector<MenuBarSlot> computeMenuBarSlots() const;
+    PPCMenu* findMenuByHandle(uint32_t h);
+    PPCMenu* findMenuByID(int16_t id);
+    MacRect  computeDropdownRect(const PPCMenu& m, int16_t left, int16_t top) const;
+    void     drawMenuDropdown(const PPCMenu& m, const MacRect& box, int hoverItem);
+    int      hitTestMenuItem(const PPCMenu& m, const MacRect& box, MacPoint pt) const;
+    void     handleMenuSelect();
+    void     handlePopUpMenuSelect();
+    PPCControl* findControlByHandle(uint32_t h);
+    void     syncControlRecordToRam(const PPCControl& c);
+    int16_t  hitTestControlPart(const PPCControl& c, MacPoint localPt) const;
+    void     handleTrackControl();
+    uint32_t loadSystemFallbackResource(uint32_t type, int16_t id);
+    bool     isSystemFallbackHandle(uint32_t h) const;
     void     drawControl(const PPCControl& c);
     void     drawDialog(uint32_t dlgPtr);
     void     parseDitlItems(PPCDialog& dlg, const uint8_t* data, size_t len);

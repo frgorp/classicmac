@@ -50,11 +50,13 @@ public:
     static constexpr int32_t FONTS_DIR_ID     = 15;
     static constexpr int32_t EXT_DIR_ID       = 16;
     static constexpr int32_t CTRL_DIR_ID      = 17;
+    static constexpr int32_t SYS_FILE_NODE_ID = 18;
     static constexpr int32_t APP_DIR_ID       = 20;
 
     static constexpr int16_t SYS_WD_REFNUM    = -32767; // Returned by _SysEnvirons (sysVRefNum)
     static constexpr int16_t APP_WD_REFNUM    = -32766; // Default app directory WD
     static constexpr int16_t PREFS_WD_REFNUM  = -32765; // Preferences folder WD
+    static constexpr int16_t SYS_RES_REFNUM   = 1;      // Built-in Mac OS 7.5.5 System Resource File
     static constexpr int16_t APP_RES_REFNUM   = 2;      // Launched app's CurMap/ResFile refNum
 
     struct VfsNode {
@@ -102,6 +104,10 @@ public:
     // Reset virtual filesystem to a fresh Macintosh HD with standard folders & WDs
     void reset();
 
+    // Build the authentic Mac OS 7.5.5 built-in System Resource File (refNum = 1):
+    // CURS 1..4, PAT# 0 (38 patterns), ICON 0/1/2 (Stop/Note/Caution), STR# -16395, clut 8/4/1.
+    static ResourceFork buildSystemResourceFork();
+
     // Optional host persistence directory for Preferences/saved files (empty = purely in-memory/hermetic)
     void setHostPersistDir(const std::string& dirPath);
     const std::string& hostPersistDir() const { return hostPersistDir_; }
@@ -137,6 +143,7 @@ public:
     // Virtual filesystem node operations (case-insensitive Mac path resolution)
     VfsNode* findNodeById(int32_t id);
     const VfsNode* findNodeById(int32_t id) const;
+    std::vector<const VfsNode*> listChildren(int32_t parentId) const;
     VfsNode* resolveNode(int16_t vRefNum, int32_t dirID, const std::string& macPath, int16_t* outErr = nullptr);
     const VfsNode* resolveNode(int16_t vRefNum, int32_t dirID, const std::string& macPath, int16_t* outErr = nullptr) const;
     int16_t resolveParentAndName(int16_t vRefNum, int32_t dirID, const std::string& macPath,
@@ -241,7 +248,6 @@ private:
     int32_t addDirNode(int32_t parentId, const std::string& name, int32_t forcedId = 0);
     VfsNode* findChild(int32_t parentId, const std::string& name);
     const VfsNode* findChild(int32_t parentId, const std::string& name) const;
-    std::vector<const VfsNode*> listChildren(int32_t parentId) const;
     int32_t ensureSubdirChain(int32_t baseDirId, const std::string& slashPath, std::string& outLeafName);
 
     OpenFile* findOpenFile(int16_t refNum);

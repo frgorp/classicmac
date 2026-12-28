@@ -14,6 +14,8 @@ struct HttpResponse {
     std::string finalUrl;
     std::string contentType;
     std::string suggestedFilename;
+    std::string etag;
+    std::string lastModified;
     std::vector<uint8_t> body;
     std::string error;
 
@@ -40,8 +42,17 @@ public:
     static HttpResponse get(const std::string& url, int timeoutSec = 15);
     static HttpResponse getWithReferer(const std::string& url, const std::string& referer, int timeoutSec = 15);
     static HttpResponse getCached(const std::string& url, const std::string& referer = {}, int timeoutSec = 12);
+    // Conditional HTTP GET using cached ETag (If-None-Match) / Last-Modified (If-Modified-Since);
+    // transparently resolves HTTP 304 Not Modified against the cached entry!
+    static HttpResponse getConditional(const std::string& url, const std::string& referer = {}, int timeoutSec = 12);
+    static void seedCacheEntry(const std::string& url, const HttpResponse& resp);
+    static bool lookupCachedValidators(const std::string& url, std::string& outEtag, std::string& outLastModified);
+    static HttpResponse resolveNotModified(const std::string& url, const HttpResponse& resp304);
     static void clearCache();
     static HttpResponse post(const std::string& url, const std::string& formBody, int timeoutSec = 25);
+
+    // Convert ISO-8859-1 / Windows-1252 / Latin-1 HTML payloads to clean UTF-8
+    static std::string decodeHtmlToUtf8(const std::vector<uint8_t>& body, const std::string& contentType = {});
 
     // Cross-platform session Cookie Jar (RFC 6265 subset)
     static void storeSetCookie(const std::string& requestUrl, const std::string& setCookieHeader);

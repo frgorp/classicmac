@@ -140,6 +140,13 @@ void PPCToolbox::reset() {
     openPolyHandle_ = 0;
     polyPoints_.clear();
     growTrack_ = GrowTrackState{};
+    dragTrack_ = GrowTrackState{};
+    menuTrack_ = MenuTrackState{};
+    hilitedMenuID_ = 0;
+    ctrlTrack_ = ControlTrackState{};
+    boxTrack_ = BoxTrackState{};
+    appearanceRegistered_ = false;
+    sysResCache_.clear();
     nextSndChannelId_ = 1;
     sndChannels_.clear();
     sndCallbacks_.clear();
@@ -784,30 +791,88 @@ PPCDialog* PPCToolbox::findDialog(uint32_t ptr) {
     return nullptr;
 }
 
-void PPCToolbox::drawAppMenuBar() {
+std::vector<PPCToolbox::MenuBarSlot> PPCToolbox::computeMenuBarSlots() const {
+    std::vector<MenuBarSlot> slots;
     uint16_t mbarH = mem_.read16(lm::MBarHeight);
-    if (mbarH == 0u) return;
-    qd_.clearTargetSurface();
-    qd_.resetClip();
-    qd_.setOrigin(0, 0);
-    MacRect bar = {0, 0, static_cast<int16_t>(mbarH), static_cast<int16_t>(mem_.screenWidth())};
-    qd_.fillRect(bar, QuickDraw::PAT_WHITE);
-    qd_.moveTo(0, static_cast<int16_t>(mbarH - 1));
-    qd_.lineTo(static_cast<int16_t>(mem_.screenWidth() - 1), static_cast<int16_t>(mbarH - 1));
+    if (mbarH == 0u) return slots;
     int x = 14;
-    qd_.state().txFont = FONT_CHICAGO;
-    qd_.state().txSize = 12;
-    qd_.state().txMode = srcOr;
     for (uint32_t mh : menuBar_) {
         for (const auto& m : menus_) {
             if (m.handle == mh) {
                 std::string label = (m.title == "\x14" || m.title == "@") ? "*" : m.title;
-                qd_.drawStringAt(static_cast<int16_t>(x), 14, label);
-                x += BitmapFonts::stringWidth(FONT_CHICAGO, label, 0) + 14;
+                int tw = BitmapFonts::stringWidth(FONT_CHICAGO, label, 0);
+                MacRect r = {0, static_cast<int16_t>(x - 6),
+                             static_cast<int16_t>(mbarH - 1), static_cast<int16_t>(x + tw + 8)};
+                slots.push_back({mh, m.menuID, r, label});
+                x += tw + 14;
                 break;
             }
         }
     }
+    return slots;
+}
+
+PPCMenu* PPCToolbox::findMenuByHandle(uint32_t h) {
+    for (auto& m : menus_) if (m.handle == h) return &m;
+    return nullptr;
+}
+
+PPCMenu* PPCToolbox::findMenuByID(int16_t id) {
+    for (auto& m : menus_) if (m.menuID == id) return &m;
+    return nullptr;
+}
+
+PPCControl* PPCToolbox::findControlByHandle(uint32_t h) {
+    for (auto& c : controls_) if (c.handle == h) return &c;
+    return nullptr;
+}
+
+void PPCToolbox::syncControlRecordToRam(const PPCControl& c) {
+    if (!c.handle) return;
+    uint32_t p = mem_.derefHandle(c.handle);
+    if (!p) return;
+    mem_.write32(p + 4u, c.windowPtr);
+    mem_.writeRect(p + 8u, c.rect);
+    mem_.write8 (p + 16u, c.visible ? 0xFFu : 0x00u);
+    mem_.write8 (p + 17u, c.active ? c.hilite : 255u);
+    mem_.write16(p + 20u, static_cast<uint16_t>(c.value));
+    mem_.write16(p + 22u, static_cast<uint16_t>(c.minVal));
+    mem_.write16(p + 24u, static_cast<uint16_t>(c.maxVal));
+    mem_.write32(p + 28u, c.actionProc);
+    mem_.write32(p + 32u, c.refCon);
+}
+
+void PPCToolbox::drawAppMenuBar() {
+    uint16_t mbarH = mem_.read16(lm::MBarHeight);
+    if (mbarH == 0u) return;
+    GrafState saved = qd_.state();
+    PortSurface savedSurf = qd_.targetSurface();
+    qd_.clearTargetSurface();
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+    qd_.setForeColor({0, 0, 0});
+    qd_.setBackColor({255, 255, 255});
+    MacRect bar = {0, 0, static_cast<int16_t>(mbarH), static_cast<int16_t>(mem_.screenWidth())};
+    qd_.fillRect(bar, QuickDraw::PAT_WHITE);
+    qd_.moveTo(0, static_cast<int16_t>(mbarH - 1));
+    qd_.lineTo(static_cast<int16_t>(mem_.screenWidth() - 1), static_cast<int16_t>(mbarH - 1));
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txSize = 12;
+    qd_.state().txMode = srcOr;
+    auto slots = computeMenuBarSlots();
+    for (const auto& sl : slots) {
+        if (hilitedMenuID_ != 0 && sl.menuID == hilitedMenuID_) {
+            qd_.fillRect(sl.rect, QuickDraw::PAT_BLACK);
+            qd_.setForeColor({255, 255, 255});
+            qd_.drawStringAt(static_cast<int16_t>(sl.rect.left + 6), 14, sl.label);
+            qd_.setForeColor({0, 0, 0});
+        } else {
+            qd_.drawStringAt(static_cast<int16_t>(sl.rect.left + 6), 14, sl.label);
+        }
+    }
+    qd_.setTargetSurface(savedSurf);
+    qd_.state() = saved;
     if (currentPort_) cqd_.syncQuickDrawFromPort(currentPort_);
 }
 
@@ -819,14 +884,31 @@ bool PPCToolbox::windowHasGrowBox(int16_t procID) {
     return procID == 0 || procID == 8;
 }
 
+bool PPCToolbox::windowHasZoomBox(int16_t procID) {
+    return procID == 8 || procID == 12;
+}
+
+MacRect PPCToolbox::windowZoomRect(const PPCWindow& w) {
+    return {
+        static_cast<int16_t>(w.contentRect.top - 16),
+        static_cast<int16_t>(w.contentRect.right - 20),
+        static_cast<int16_t>(w.contentRect.top - 3),
+        static_cast<int16_t>(w.contentRect.right - 7)
+    };
+}
+
+bool PPCToolbox::isScrollbarControl(const PPCControl& c) {
+    return c.procID == 16 || c.procID == 384 || c.procID == 385 || c.procID == 386;
+}
+
 void PPCToolbox::drawWindowChrome(const PPCWindow& w, bool active, bool eraseContent) {
     qd_.clearTargetSurface();
     qd_.resetClip();
     qd_.setOrigin(0, 0);
     bool hasClose = w.hasGoAway && (w.procID == 0 || w.procID == 8);
     bool hasGrow  = windowHasGrowBox(w.procID);
-    bool hasZoom  = (w.procID == 8 || w.procID == 12);
-    qd_.drawWindowFrame(w.contentRect, w.title, active, hasClose, hasGrow, hasZoom, false, w.procID, eraseContent);
+    bool hasZoom  = windowHasZoomBox(w.procID);
+    qd_.drawWindowFrame(w.contentRect, w.title, active, hasClose, hasGrow, hasZoom, w.collapsed, w.procID, eraseContent);
     if (currentPort_) cqd_.syncQuickDrawFromPort(currentPort_);
 }
 
@@ -1141,6 +1223,948 @@ void PPCToolbox::handleGrowWindow() {
     }
 }
 
+void PPCToolbox::moveWindowInternal(uint32_t winPtr, int16_t h, int16_t v, bool bringFront) {
+    PPCWindow* w = findWindow(winPtr);
+    if (!w) return;
+    MacRect oldContent = w->contentRect;
+    int16_t ww = static_cast<int16_t>(w->contentRect.width());
+    int16_t wh = static_cast<int16_t>(w->contentRect.height());
+    int bp = w->procID & 0x0F;
+    int16_t titleH = (w->procID < 16 && (bp == 1 || bp == 2 || bp == 3)) ? 0 : 19;
+
+    w->contentRect = {v, h, static_cast<int16_t>(v + wh), static_cast<int16_t>(h + ww)};
+    if (auto* d = findDialog(winPtr)) d->bounds = w->contentRect;
+
+    MacRect pr = mem_.readRect(w->ptr + 16u);
+    MacRect lb = {
+        static_cast<int16_t>(pr.top  - v),
+        static_cast<int16_t>(pr.left - h),
+        static_cast<int16_t>(pr.top  - v + static_cast<int>(mem_.screenHeight())),
+        static_cast<int16_t>(pr.left - h + static_cast<int>(mem_.screenWidth()))
+    };
+    cqd_.setPortBounds(w->ptr, lb);
+
+    MacRect strucRect = {
+        static_cast<int16_t>(w->contentRect.top - titleH),
+        static_cast<int16_t>(w->contentRect.left - 1),
+        static_cast<int16_t>(w->contentRect.bottom + 1),
+        static_cast<int16_t>(w->contentRect.right + 1)
+    };
+    if (uint32_t sr = mem_.read32(w->ptr + 114u)) setRegionRect(sr, strucRect);
+    if (uint32_t cr = mem_.read32(w->ptr + 118u)) setRegionRect(cr, w->contentRect);
+
+    if (bringFront) {
+        for (size_t i = 0; i < windows_.size(); ++i) {
+            if (windows_[i].ptr == winPtr && i + 1u < windows_.size()) {
+                for (auto it = windows_.rbegin(); it != windows_.rend(); ++it) {
+                    if (it->visible && it->hilited && it->ptr != winPtr) {
+                        it->hilited = false;
+                        mem_.write8(it->ptr + 111u, 0u);
+                        break;
+                    }
+                }
+                PPCWindow tmp = windows_[i];
+                tmp.hilited = true;
+                mem_.write8(tmp.ptr + 111u, 1u);
+                windows_.erase(windows_.begin() + static_cast<ptrdiff_t>(i));
+                windows_.push_back(tmp);
+                mem_.write32(lm::WindowList, windows_.back().ptr);
+                break;
+            }
+        }
+        w = findWindow(winPtr);
+    }
+
+    if (w && w->visible) {
+        qd_.clearTargetSurface();
+        uint16_t mbarH = mem_.read16(lm::MBarHeight);
+        qd_.setClipRect({static_cast<int16_t>(mbarH), 0,
+                         static_cast<int16_t>(mem_.screenHeight()),
+                         static_cast<int16_t>(mem_.screenWidth())});
+        qd_.setOrigin(0, 0);
+        qd_.setForeColor({0, 0, 0});
+        qd_.setBackColor({255, 255, 255});
+        MacRect oldOuter = {
+            std::max<int16_t>(static_cast<int16_t>(mbarH), static_cast<int16_t>(oldContent.top - titleH - 1)),
+            static_cast<int16_t>(oldContent.left - 2),
+            static_cast<int16_t>(oldContent.bottom + 3),
+            static_cast<int16_t>(oldContent.right + 3)
+        };
+        qd_.fillRect(oldOuter, QuickDraw::PAT_GRAY);
+        PPCWindow* fw = frontWindow();
+        for (const auto& ow : windows_) {
+            if (!ow.visible || ow.ptr == w->ptr) continue;
+            drawWindowChrome(ow, &ow == fw, false);
+        }
+        w->needsUpdate = true;
+        drawWindowChrome(*w, fw == w, true);
+        w->frameDrawn = true;
+    }
+    if (currentPort_) cqd_.syncQuickDrawFromPort(currentPort_);
+}
+
+void PPCToolbox::handleDragWindow() {
+    uint32_t winPtr    = argU32(0);
+    MacPoint startPt   = unpackPoint(argU32(1));
+    uint32_t boundsPtr = argU32(2);
+
+    PPCWindow* w = findWindow(winPtr);
+    if (!w) {
+        if (dragTrack_.active && dragTrack_.outlineDrawn) {
+            drawGrowOutlineXOR(dragTrack_.outlineRect, dragTrack_.procID);
+        }
+        dragTrack_ = GrowTrackState{};
+        return;
+    }
+
+    if (mouseBtnDown_) {
+        for (auto it = events_.begin(); it != events_.end(); ++it) {
+            if (it->what == 2u) {
+                mousePos_ = it->where;
+                mouseBtnDown_ = false;
+                events_.erase(it);
+                break;
+            }
+        }
+    }
+
+    int bp = w->procID & 0x0F;
+    int16_t titleH = (w->procID < 16 && (bp == 1 || bp == 2 || bp == 3)) ? 0 : 19;
+    int16_t mbarH  = static_cast<int16_t>(mem_.read16(lm::MBarHeight));
+    int scrW = static_cast<int>(mem_.screenWidth());
+    int scrH = static_cast<int>(mem_.screenHeight());
+
+    int dh = static_cast<int>(mousePos_.h) - static_cast<int>(startPt.h);
+    int dv = static_cast<int>(mousePos_.v) - static_cast<int>(startPt.v);
+    int newLeft = static_cast<int>(w->contentRect.left) + dh;
+    int newTop  = static_cast<int>(w->contentRect.top)  + dv;
+
+    int minTop = mbarH + titleH;
+    int maxTop = scrH - 16;
+    int minLeft = -(w->contentRect.width() - 24);
+    int maxLeft = scrW - 24;
+    if (boundsPtr != 0u) {
+        MacRect b = mem_.readRect(boundsPtr);
+        if (!b.empty()) {
+            minTop  = std::max<int>(minTop, b.top + titleH);
+            maxTop  = std::min<int>(maxTop, b.bottom);
+            minLeft = std::max<int>(minLeft, b.left - w->contentRect.width() + 24);
+            maxLeft = std::min<int>(maxLeft, b.right);
+        }
+    }
+    if (maxTop < minTop) maxTop = minTop;
+    if (maxLeft < minLeft) maxLeft = minLeft;
+    newLeft = std::clamp(newLeft, minLeft, maxLeft);
+    newTop  = std::clamp(newTop,  minTop,  maxTop);
+
+    MacRect previewRect = {
+        static_cast<int16_t>(newTop),
+        static_cast<int16_t>(newLeft),
+        static_cast<int16_t>(newTop  + w->contentRect.height()),
+        static_cast<int16_t>(newLeft + w->contentRect.width())
+    };
+
+    if (mouseBtnDown_) {
+        if (dragTrack_.active && dragTrack_.outlineDrawn) {
+            if (dragTrack_.outlineRect.top    != previewRect.top    ||
+                dragTrack_.outlineRect.left   != previewRect.left   ||
+                dragTrack_.outlineRect.bottom != previewRect.bottom ||
+                dragTrack_.outlineRect.right  != previewRect.right) {
+                drawGrowOutlineXOR(dragTrack_.outlineRect, dragTrack_.procID);
+                dragTrack_.outlineDrawn = false;
+            }
+        }
+        if (!dragTrack_.outlineDrawn) {
+            dragTrack_.active       = true;
+            dragTrack_.windowPtr    = winPtr;
+            dragTrack_.procID       = w->procID;
+            dragTrack_.outlineRect  = previewRect;
+            dragTrack_.outlineDrawn = true;
+            drawGrowOutlineXOR(dragTrack_.outlineRect, dragTrack_.procID);
+        }
+        cpu_.pc -= 4u;
+        cpu_.yieldRequested = true;
+        return;
+    }
+
+    if (dragTrack_.active && dragTrack_.outlineDrawn) {
+        drawGrowOutlineXOR(dragTrack_.outlineRect, dragTrack_.procID);
+    }
+    dragTrack_ = GrowTrackState{};
+
+    for (auto it = events_.begin(); it != events_.end(); ++it) {
+        if (it->what == 2u) { events_.erase(it); break; }
+    }
+
+    bool cmdHeld = (curModifiers_ & 0x0100u) != 0u;
+    if (newLeft != w->contentRect.left || newTop != w->contentRect.top) {
+        moveWindowInternal(winPtr, static_cast<int16_t>(newLeft), static_cast<int16_t>(newTop), !cmdHeld);
+    } else if (!cmdHeld) {
+        // Click on title bar without moving still selects the window
+        for (size_t i = 0; i < windows_.size(); ++i) {
+            if (windows_[i].ptr == winPtr && i + 1u < windows_.size()) {
+                moveWindowInternal(winPtr, w->contentRect.left, w->contentRect.top, true);
+                break;
+            }
+        }
+    }
+}
+
+void PPCToolbox::handleTrackBox() {
+    uint32_t winPtr  = argU32(0);
+    MacPoint startPt = unpackPoint(argU32(1));
+    int16_t partCode = argI16(2);
+    PPCWindow* w = findWindow(winPtr);
+    if (!w || !windowHasZoomBox(w->procID)) {
+        boxTrack_ = BoxTrackState{};
+        retBool(false);
+        return;
+    }
+    if (mouseBtnDown_) {
+        for (auto it = events_.begin(); it != events_.end(); ++it) {
+            if (it->what == 2u) {
+                mousePos_ = it->where;
+                mouseBtnDown_ = false;
+                events_.erase(it);
+                break;
+            }
+        }
+    }
+    if (mouseBtnDown_) {
+        boxTrack_.active    = true;
+        boxTrack_.windowPtr = winPtr;
+        boxTrack_.partCode  = partCode;
+        cpu_.pc -= 4u;
+        cpu_.yieldRequested = true;
+        return;
+    }
+    MacPoint checkPt = boxTrack_.active ? mousePos_ : startPt;
+    boxTrack_ = BoxTrackState{};
+    for (auto it = events_.begin(); it != events_.end(); ++it) {
+        if (it->what == 2u) { events_.erase(it); break; }
+    }
+    retBool(windowZoomRect(*w).contains(checkPt.h, checkPt.v));
+}
+
+void PPCToolbox::zoomWindowInternal(uint32_t winPtr, int16_t partCode, bool bringFront) {
+    PPCWindow* w = findWindow(winPtr);
+    if (!w) return;
+    uint32_t wStateH = mem_.read32(w->ptr + 130u);
+    MacRect userState = w->contentRect;
+    uint16_t mbarH = mem_.read16(lm::MBarHeight);
+    MacRect stdState = {
+        static_cast<int16_t>(mbarH + 22), 4,
+        static_cast<int16_t>(mem_.screenHeight() - 4),
+        static_cast<int16_t>(mem_.screenWidth() - 4)
+    };
+    if (wStateH) {
+        uint32_t ws = mem_.derefHandle(wStateH);
+        if (ws) {
+            MacRect us = mem_.readRect(ws + 0u);
+            MacRect ss = mem_.readRect(ws + 8u);
+            if (!us.empty()) userState = us;
+            if (!ss.empty()) stdState  = ss;
+        }
+    }
+    MacRect target = w->contentRect;
+    if (partCode == 8) { // inZoomOut -> switch to stdState
+        if (wStateH && mem_.derefHandle(wStateH)) {
+            mem_.writeRect(mem_.derefHandle(wStateH) + 0u, w->contentRect);
+        }
+        target = stdState;
+        w->zoomed = true;
+    } else if (partCode == 7) { // inZoomIn -> restore userState
+        target = userState;
+        w->zoomed = false;
+    } else {
+        return;
+    }
+    if (target.empty()) return;
+    moveWindowInternal(winPtr, target.left, target.top, bringFront);
+    sizeWindowInternal(winPtr, static_cast<int16_t>(target.width()),
+                       static_cast<int16_t>(target.height()), true);
+}
+
+void PPCToolbox::saveScreenRect(const MacRect& r, MacRect& outClamped,
+                                std::vector<uint8_t>& outPixels, std::vector<uint8_t>& outBits1) {
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
+    outClamped = {
+        static_cast<int16_t>(std::clamp<int>(r.top, 0, sh)),
+        static_cast<int16_t>(std::clamp<int>(r.left, 0, sw)),
+        static_cast<int16_t>(std::clamp<int>(r.bottom, 0, sh)),
+        static_cast<int16_t>(std::clamp<int>(r.right, 0, sw))
+    };
+    outPixels.clear();
+    outBits1.clear();
+    if (outClamped.empty()) return;
+    int w = outClamped.width();
+    int h = outClamped.height();
+
+    if (mem_.indexedColorMode()) {
+        int rb = mem_.activeScreenRowBytes();
+        const uint8_t* vram = mem_.vram();
+        outPixels.resize(static_cast<size_t>(w * h));
+        for (int y = 0; y < h; ++y) {
+            std::memcpy(outPixels.data() + static_cast<size_t>(y * w),
+                        vram + (outClamped.top + y) * rb + outClamped.left,
+                        static_cast<size_t>(w));
+        }
+    } else {
+        const uint8_t* cfb = qd_.colorFramebuffer();
+        outPixels.resize(static_cast<size_t>(w * h * 3));
+        outBits1.resize(static_cast<size_t>(w * h));
+        for (int y = 0; y < h; ++y) {
+            int gy = outClamped.top + y;
+            for (int x = 0; x < w; ++x) {
+                int gx = outClamped.left + x;
+                outBits1[static_cast<size_t>(y * w + x)] = qd_.getPixelGlobal(gx, gy) ? 1u : 0u;
+                size_t si = static_cast<size_t>((gy * sw + gx) * 3);
+                size_t di = static_cast<size_t>((y * w + x) * 3);
+                outPixels[di + 0] = cfb[si + 0];
+                outPixels[di + 1] = cfb[si + 1];
+                outPixels[di + 2] = cfb[si + 2];
+            }
+        }
+    }
+}
+
+void PPCToolbox::restoreScreenRect(const MacRect& r, const std::vector<uint8_t>& pixels,
+                                   const std::vector<uint8_t>& bits1) {
+    if (r.empty() || pixels.empty()) return;
+    int w = r.width();
+    int h = r.height();
+    if (mem_.indexedColorMode()) {
+        if (pixels.size() < static_cast<size_t>(w * h)) return;
+        int rb = mem_.activeScreenRowBytes();
+        uint8_t* vram = mem_.vram();
+        for (int y = 0; y < h; ++y) {
+            std::memcpy(vram + (r.top + y) * rb + r.left,
+                        pixels.data() + static_cast<size_t>(y * w),
+                        static_cast<size_t>(w));
+        }
+        mem_.markVramDirty();
+    } else {
+        if (pixels.size() < static_cast<size_t>(w * h * 3) || bits1.size() < static_cast<size_t>(w * h)) return;
+        GrafState saved = qd_.state();
+        PortSurface savedSurf = qd_.targetSurface();
+        qd_.clearTargetSurface();
+        qd_.resetClip();
+        qd_.setOrigin(0, 0);
+        for (int y = 0; y < h; ++y) {
+            int gy = r.top + y;
+            for (int x = 0; x < w; ++x) {
+                int gx = r.left + x;
+                qd_.setPixelGlobal(gx, gy, bits1[static_cast<size_t>(y * w + x)] != 0u);
+                if (qd_.colorMode()) {
+                    size_t si = static_cast<size_t>((y * w + x) * 3);
+                    qd_.setPixelRGBGlobal(gx, gy, {pixels[si], pixels[si + 1], pixels[si + 2]});
+                }
+            }
+        }
+        qd_.setTargetSurface(savedSurf);
+        qd_.state() = saved;
+        mem_.markDisplayDirty();
+    }
+}
+
+MacRect PPCToolbox::computeDropdownRect(const PPCMenu& m, int16_t left, int16_t top) const {
+    int maxW = 88;
+    for (const auto& it : m.items) {
+        if (it.isSeparator) continue;
+        int w = BitmapFonts::stringWidth(FONT_CHICAGO, it.text, 0) + 28 + (it.cmdKey ? 24 : 0);
+        if (w > maxW) maxW = w;
+    }
+    int h = std::max<int>(18, static_cast<int>(m.items.size()) * 16 + 4);
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
+    int l = std::clamp<int>(left, 2, std::max(2, sw - maxW - 4));
+    int t = std::clamp<int>(top,  0, std::max(0, sh - h - 4));
+    return {static_cast<int16_t>(t), static_cast<int16_t>(l),
+            static_cast<int16_t>(std::min(sh - 3, t + h)),
+            static_cast<int16_t>(std::min(sw - 3, l + maxW))};
+}
+
+void PPCToolbox::drawMenuDropdown(const PPCMenu& m, const MacRect& box, int hoverItem) {
+    GrafState saved = qd_.state();
+    PortSurface savedSurf = qd_.targetSurface();
+    qd_.clearTargetSurface();
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+    qd_.setForeColor({0, 0, 0});
+    qd_.setBackColor({255, 255, 255});
+
+    // Classic Mac 2px right & bottom drop shadow
+    qd_.fillRect({static_cast<int16_t>(box.top + 3), box.right,
+                  static_cast<int16_t>(box.bottom + 2), static_cast<int16_t>(box.right + 2)},
+                 QuickDraw::PAT_BLACK);
+    qd_.fillRect({box.bottom, static_cast<int16_t>(box.left + 3),
+                  static_cast<int16_t>(box.bottom + 2), static_cast<int16_t>(box.right + 2)},
+                 QuickDraw::PAT_BLACK);
+    qd_.fillRect(box, QuickDraw::PAT_WHITE);
+    qd_.frameRect(box);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txSize = 12;
+    qd_.state().txMode = srcOr;
+
+    for (size_t i = 0; i < m.items.size(); ++i) {
+        const auto& it = m.items[i];
+        int rowTop = box.top + 2 + static_cast<int>(i) * 16;
+        if (rowTop + 16 > box.bottom) break;
+        MacRect rowR = {static_cast<int16_t>(rowTop), static_cast<int16_t>(box.left + 1),
+                        static_cast<int16_t>(rowTop + 16), static_cast<int16_t>(box.right - 1)};
+        if (it.isSeparator) {
+            qd_.fillRect({static_cast<int16_t>(rowTop + 7), static_cast<int16_t>(box.left + 1),
+                          static_cast<int16_t>(rowTop + 8), static_cast<int16_t>(box.right - 1)},
+                         QuickDraw::PAT_GRAY);
+            continue;
+        }
+        bool hi = (static_cast<int>(i + 1) == hoverItem) && it.enabled;
+        if (hi) {
+            qd_.fillRect(rowR, QuickDraw::PAT_BLACK);
+            qd_.setForeColor({255, 255, 255});
+        } else if (!it.enabled) {
+            qd_.setForeColor({136, 136, 136});
+        } else {
+            qd_.setForeColor({0, 0, 0});
+        }
+        if (it.checked || it.markChar != 0) {
+            char mk[2] = {it.markChar ? static_cast<char>(it.markChar) : '*', '\0'};
+            if (static_cast<uint8_t>(mk[0]) == 0x12u) mk[0] = '*';
+            qd_.drawStringAt(static_cast<int16_t>(box.left + 4), static_cast<int16_t>(rowTop + 12), mk);
+        }
+        qd_.drawStringAt(static_cast<int16_t>(box.left + 16), static_cast<int16_t>(rowTop + 12), it.text);
+        if (it.cmdKey != 0) {
+            std::string ks = std::string("^") + it.cmdKey;
+            qd_.drawStringAt(static_cast<int16_t>(box.right - 22), static_cast<int16_t>(rowTop + 12), ks);
+        }
+    }
+
+    qd_.setTargetSurface(savedSurf);
+    qd_.state() = saved;
+    if (currentPort_) cqd_.syncQuickDrawFromPort(currentPort_);
+}
+
+int PPCToolbox::hitTestMenuItem(const PPCMenu& m, const MacRect& box, MacPoint pt) const {
+    if (!box.contains(pt.h, pt.v)) return 0;
+    int relY = pt.v - (box.top + 2);
+    if (relY < 0) return 0;
+    int idx = relY / 16;
+    if (idx < 0 || static_cast<size_t>(idx) >= m.items.size()) return 0;
+    const auto& it = m.items[static_cast<size_t>(idx)];
+    if (it.isSeparator || !it.enabled) return 0;
+    return idx + 1;
+}
+
+void PPCToolbox::handleMenuSelect() {
+    MacPoint startPt = unpackPoint(argU32(0));
+    uint16_t mbarH = mem_.read16(lm::MBarHeight);
+    if (mbarH == 0u) mbarH = 20u;
+
+    if (mouseBtnDown_) {
+        for (auto it = events_.begin(); it != events_.end(); ++it) {
+            if (it->what == 2u) {
+                mousePos_ = it->where;
+                mouseBtnDown_ = false;
+                events_.erase(it);
+                break;
+            }
+        }
+    }
+
+    auto slots = computeMenuBarSlots();
+    auto findSlotAt = [&](int16_t h) -> const MenuBarSlot* {
+        for (const auto& sl : slots) {
+            if (h >= sl.rect.left && h < sl.rect.right) return &sl;
+        }
+        return nullptr;
+    };
+
+    auto openSlot = [&](const MenuBarSlot& sl) {
+        if (menuTrack_.active && menuTrack_.openMenuH != 0u) {
+            restoreScreenRect(menuTrack_.savedRect, menuTrack_.savedPixels, menuTrack_.savedBits1);
+        }
+        PPCMenu* m = findMenuByHandle(sl.handle);
+        if (!m) { menuTrack_ = MenuTrackState{}; return; }
+        menuTrack_.active     = true;
+        menuTrack_.isPopup    = false;
+        menuTrack_.openMenuH  = sl.handle;
+        menuTrack_.openMenuID = sl.menuID;
+        menuTrack_.popupRect  = computeDropdownRect(*m, sl.rect.left, static_cast<int16_t>(mbarH));
+        menuTrack_.hoverItem  = -1;
+        MacRect saveBox = {
+            menuTrack_.popupRect.top, menuTrack_.popupRect.left,
+            static_cast<int16_t>(menuTrack_.popupRect.bottom + 3),
+            static_cast<int16_t>(menuTrack_.popupRect.right + 3)
+        };
+        saveScreenRect(saveBox, menuTrack_.savedRect, menuTrack_.savedPixels, menuTrack_.savedBits1);
+        hilitedMenuID_ = sl.menuID;
+        drawAppMenuBar();
+    };
+
+    if (!menuTrack_.active) {
+        const MenuBarSlot* sl = findSlotAt(startPt.h);
+        if (!sl) sl = findSlotAt(mousePos_.h);
+        if (!sl) {
+            retU32(0u);
+            return;
+        }
+        openSlot(*sl);
+    } else if (mouseBtnDown_ && mousePos_.v < static_cast<int16_t>(mbarH)) {
+        if (const MenuBarSlot* sl = findSlotAt(mousePos_.h); sl && sl->handle != menuTrack_.openMenuH) {
+            openSlot(*sl);
+        }
+    }
+
+    PPCMenu* curMenu = findMenuByHandle(menuTrack_.openMenuH);
+    if (!curMenu) {
+        menuTrack_ = MenuTrackState{};
+        hilitedMenuID_ = 0;
+        drawAppMenuBar();
+        retU32(0u);
+        return;
+    }
+
+    int hover = hitTestMenuItem(*curMenu, menuTrack_.popupRect, mousePos_);
+    if (mouseBtnDown_) {
+        if (hover != menuTrack_.hoverItem) {
+            menuTrack_.hoverItem = hover;
+            drawMenuDropdown(*curMenu, menuTrack_.popupRect, hover);
+        }
+        cpu_.pc -= 4u;
+        cpu_.yieldRequested = true;
+        return;
+    }
+
+    // Released: restore framebuffer behind dropdown & return (menuID << 16) | item
+    restoreScreenRect(menuTrack_.savedRect, menuTrack_.savedPixels, menuTrack_.savedBits1);
+    int16_t chosenMenuID = menuTrack_.openMenuID;
+    menuTrack_ = MenuTrackState{};
+    for (auto it = events_.begin(); it != events_.end(); ++it) {
+        if (it->what == 2u) { events_.erase(it); break; }
+    }
+    if (hover > 0) {
+        hilitedMenuID_ = chosenMenuID;
+        drawAppMenuBar();
+        retU32((static_cast<uint32_t>(static_cast<uint16_t>(chosenMenuID)) << 16) |
+                static_cast<uint32_t>(hover));
+    } else {
+        hilitedMenuID_ = 0;
+        drawAppMenuBar();
+        retU32(0u);
+    }
+}
+
+void PPCToolbox::handlePopUpMenuSelect() {
+    uint32_t menuH    = argU32(0);
+    int16_t  top      = argI16(1);
+    int16_t  left     = argI16(2);
+    int16_t  popItem  = argI16(3);
+
+    PPCMenu* m = findMenuByHandle(menuH);
+    if (!m) {
+        retU32(0u);
+        return;
+    }
+
+    if (mouseBtnDown_) {
+        for (auto it = events_.begin(); it != events_.end(); ++it) {
+            if (it->what == 2u) {
+                mousePos_ = it->where;
+                mouseBtnDown_ = false;
+                events_.erase(it);
+                break;
+            }
+        }
+    }
+
+    if (!menuTrack_.active) {
+        int itemShift = (popItem > 1) ? ((popItem - 1) * 16) : 0;
+        int16_t boxTop = static_cast<int16_t>(top - itemShift);
+        menuTrack_.active     = true;
+        menuTrack_.isPopup    = true;
+        menuTrack_.openMenuH  = menuH;
+        menuTrack_.openMenuID = m->menuID;
+        menuTrack_.popupRect  = computeDropdownRect(*m, left, boxTop);
+        menuTrack_.hoverItem  = -1;
+        MacRect saveBox = {
+            menuTrack_.popupRect.top, menuTrack_.popupRect.left,
+            static_cast<int16_t>(menuTrack_.popupRect.bottom + 3),
+            static_cast<int16_t>(menuTrack_.popupRect.right + 3)
+        };
+        saveScreenRect(saveBox, menuTrack_.savedRect, menuTrack_.savedPixels, menuTrack_.savedBits1);
+    }
+
+    int hover = hitTestMenuItem(*m, menuTrack_.popupRect, mousePos_);
+    if (mouseBtnDown_) {
+        if (hover != menuTrack_.hoverItem) {
+            menuTrack_.hoverItem = hover;
+            drawMenuDropdown(*m, menuTrack_.popupRect, hover);
+        }
+        cpu_.pc -= 4u;
+        cpu_.yieldRequested = true;
+        return;
+    }
+
+    restoreScreenRect(menuTrack_.savedRect, menuTrack_.savedPixels, menuTrack_.savedBits1);
+    int16_t chosenMenuID = menuTrack_.openMenuID;
+    menuTrack_ = MenuTrackState{};
+    for (auto it = events_.begin(); it != events_.end(); ++it) {
+        if (it->what == 2u) { events_.erase(it); break; }
+    }
+    if (hover > 0) {
+        retU32((static_cast<uint32_t>(static_cast<uint16_t>(chosenMenuID)) << 16) |
+                static_cast<uint32_t>(hover));
+    } else {
+        retU32(0u);
+    }
+}
+
+int16_t PPCToolbox::hitTestControlPart(const PPCControl& c, MacPoint localPt) const {
+    if (!c.visible || !c.active || c.hilite == 255 || !c.rect.contains(localPt.h, localPt.v)) return 0;
+    if (isScrollbarControl(c)) {
+        int range = std::max<int>(0, c.maxVal - c.minVal);
+        int pos = std::clamp<int>(c.value - c.minVal, 0, range);
+        bool horiz = (c.rect.width() > c.rect.height());
+        if (!horiz) {
+            auto g = QuickDraw::computeVScrollBar(c.rect, pos, range, std::max(1, range / 5));
+            if (g.upBtn.contains(localPt.h, localPt.v))   return 20; // inUpButton
+            if (g.downBtn.contains(localPt.h, localPt.v)) return 21; // inDownButton
+            if (!g.thumb.empty() && g.thumb.contains(localPt.h, localPt.v)) return 129; // inThumb
+            if (!g.thumb.empty() && localPt.v < g.thumb.top) return 22; // inPageUp
+            return 23; // inPageDown
+        } else {
+            int w = c.rect.width();
+            int arrowW = std::min(16, std::max(8, w / 3));
+            if (localPt.h < c.rect.left + arrowW)  return 20;
+            if (localPt.h >= c.rect.right - arrowW) return 21;
+            int trackL = c.rect.left + arrowW;
+            int trackW = std::max(1, (c.rect.right - arrowW) - trackL);
+            int thumbW = std::clamp(trackW / 5, 16, std::max(16, trackW - 2));
+            int thumbRange = std::max(0, trackW - thumbW);
+            int thumbL = trackL + (range > 0 ? (pos * thumbRange + range / 2) / range : 0);
+            if (localPt.h >= thumbL && localPt.h < thumbL + thumbW) return 129;
+            return (localPt.h < thumbL) ? 22 : 23;
+        }
+    }
+    int baseProc = c.procID & 0x0F;
+    if (baseProc == 1 || baseProc == 2) return 11; // inCheckBox
+    return 10; // inButton
+}
+
+void PPCToolbox::handleTrackControl() {
+    uint32_t ctlH      = argU32(0);
+    MacPoint startPt   = unpackPoint(argU32(1));
+    uint32_t actionUPP = argU32(2);
+
+    PPCControl* c = findControlByHandle(ctlH);
+    if (!c || !c->visible || !c->active || c->hilite == 255) {
+        ctrlTrack_ = ControlTrackState{};
+        retI16(0);
+        return;
+    }
+
+    if (mouseBtnDown_) {
+        for (auto it = events_.begin(); it != events_.end(); ++it) {
+            if (it->what == 2u) {
+                mousePos_ = it->where;
+                mouseBtnDown_ = false;
+                events_.erase(it);
+                break;
+            }
+        }
+    }
+
+    // Convert global mousePos_ into control's owning window local coordinates
+    MacPoint curLocal = mousePos_;
+    if (PPCWindow* w = findWindow(c->windowPtr)) {
+        curLocal.h = static_cast<int16_t>(mousePos_.h - w->contentRect.left);
+        curLocal.v = static_cast<int16_t>(mousePos_.v - w->contentRect.top);
+    }
+
+    if (!ctrlTrack_.active) {
+        int16_t initPart = hitTestControlPart(*c, startPt);
+        if (initPart == 0) {
+            retI16(0);
+            return;
+        }
+        ctrlTrack_.active       = true;
+        ctrlTrack_.ctrlHandle   = ctlH;
+        ctrlTrack_.initialPart  = initPart;
+        ctrlTrack_.tickCount    = 0;
+        ctrlTrack_.thumbGrabOff = 0;
+        if (initPart == 129 && isScrollbarControl(*c)) {
+            int range = std::max<int>(0, c->maxVal - c->minVal);
+            int pos   = std::clamp<int>(c->value - c->minVal, 0, range);
+            bool horiz = (c->rect.width() > c->rect.height());
+            if (!horiz) {
+                auto g = QuickDraw::computeVScrollBar(c->rect, pos, range, std::max(1, range / 5));
+                if (!g.thumb.empty()) ctrlTrack_.thumbGrabOff = startPt.v - g.thumb.top;
+            } else {
+                int arrowW = std::min(16, std::max(8, c->rect.width() / 3));
+                int trackL = c->rect.left + arrowW;
+                int trackW = std::max(1, (c->rect.right - arrowW) - trackL);
+                int thumbW = std::clamp(trackW / 5, 16, std::max(16, trackW - 2));
+                int thumbRange = std::max(0, trackW - thumbW);
+                int thumbL = trackL + (range > 0 ? (pos * thumbRange + range / 2) / range : 0);
+                ctrlTrack_.thumbGrabOff = startPt.h - thumbL;
+            }
+        }
+    }
+
+    int16_t initPart = ctrlTrack_.initialPart;
+    int16_t curPart  = hitTestControlPart(*c, curLocal);
+    uint32_t effAction = (actionUPP == 0xFFFFFFFFu) ? c->actionProc : actionUPP;
+
+    auto invokeAction = [&](int16_t part) {
+        if (!effAction || effAction == 0xFFFFFFFFu) return;
+        uint32_t tvec = resolveUPPToTVector(effAction);
+        if (tvec != 0u) {
+            uint32_t cbArgs[2] = {ctlH, static_cast<uint32_t>(static_cast<uint16_t>(part))};
+            cpu_.callTVector(tvec, cbArgs, 2u);
+        } else if (m68kCallBridge_) {
+            uint32_t proc68k = 0u, pInfo = 0u;
+            if (resolveUPPToM68k(effAction, 0x000002C0u, proc68k, pInfo)) {
+                uint32_t cbArgs[2] = {ctlH, static_cast<uint32_t>(static_cast<uint16_t>(part))};
+                m68kCallBridge_(proc68k, pInfo, cbArgs, 2);
+            }
+        }
+    };
+
+    if (initPart == 129 && isScrollbarControl(*c)) {
+        // Live scrollbar thumb drag: update value proportionally along track!
+        int range = std::max<int>(0, c->maxVal - c->minVal);
+        if (range > 0) {
+            bool horiz = (c->rect.width() > c->rect.height());
+            int newVal = c->value;
+            if (!horiz) {
+                auto g = QuickDraw::computeVScrollBar(c->rect, c->value - c->minVal, range, std::max(1, range / 5));
+                if (g.thumbRange > 0) {
+                    int desiredTop = curLocal.v - ctrlTrack_.thumbGrabOff;
+                    int rel = std::clamp(desiredTop - g.track.top, 0, g.thumbRange);
+                    newVal = c->minVal + (rel * range + g.thumbRange / 2) / g.thumbRange;
+                }
+            } else {
+                int arrowW = std::min(16, std::max(8, c->rect.width() / 3));
+                int trackL = c->rect.left + arrowW;
+                int trackW = std::max(1, (c->rect.right - arrowW) - trackL);
+                int thumbW = std::clamp(trackW / 5, 16, std::max(16, trackW - 2));
+                int thumbRange = std::max(0, trackW - thumbW);
+                if (thumbRange > 0) {
+                    int desiredL = curLocal.h - ctrlTrack_.thumbGrabOff;
+                    int rel = std::clamp(desiredL - trackL, 0, thumbRange);
+                    newVal = c->minVal + (rel * range + thumbRange / 2) / thumbRange;
+                }
+            }
+            newVal = std::clamp<int>(newVal, c->minVal, c->maxVal);
+            if (newVal != c->value) {
+                c->value = static_cast<int16_t>(newVal);
+                syncControlRecordToRam(*c);
+                drawControl(*c);
+            }
+        }
+        if (effAction) invokeAction(129);
+        if (mouseBtnDown_) {
+            ++ctrlTrack_.tickCount;
+            cpu_.pc -= 4u;
+            cpu_.yieldRequested = true;
+            return;
+        }
+        ctrlTrack_ = ControlTrackState{};
+        for (auto it = events_.begin(); it != events_.end(); ++it) {
+            if (it->what == 2u) { events_.erase(it); break; }
+        }
+        retI16(129);
+        return;
+    }
+
+    if (initPart >= 20 && initPart <= 23 && isScrollbarControl(*c)) {
+        // Scrollbar arrow / page repeat: invoke PPC actionProc (or auto-step value if no actionProc)
+        bool shouldFire = (curPart == initPart) && (ctrlTrack_.tickCount == 0 || (ctrlTrack_.tickCount % 3 == 0));
+        if (shouldFire) {
+            if (effAction) {
+                invokeAction(initPart);
+                // Refresh control pointer in case callback resized controls_
+                c = findControlByHandle(ctlH);
+                if (c) syncControlRecordToRam(*c);
+            } else {
+                int step = (initPart == 20 || initPart == 21) ? 1 : std::max<int>(1, (c->maxVal - c->minVal) / 5);
+                int dir  = (initPart == 20 || initPart == 22) ? -1 : 1;
+                c->value = static_cast<int16_t>(std::clamp<int>(c->value + dir * step, c->minVal, c->maxVal));
+                syncControlRecordToRam(*c);
+                drawControl(*c);
+            }
+        }
+        if (mouseBtnDown_) {
+            ++ctrlTrack_.tickCount;
+            cpu_.pc -= 4u;
+            cpu_.yieldRequested = true;
+            return;
+        }
+        ctrlTrack_ = ControlTrackState{};
+        for (auto it = events_.begin(); it != events_.end(); ++it) {
+            if (it->what == 2u) { events_.erase(it); break; }
+        }
+        retI16(curPart == initPart ? initPart : 0);
+        return;
+    }
+
+    // Standard push button (10) / checkbox / radio (11)
+    if (mouseBtnDown_) {
+        uint8_t wantHilite = (curPart == initPart) ? static_cast<uint8_t>(initPart) : 0u;
+        if (c->hilite != wantHilite) {
+            c->hilite = wantHilite;
+            syncControlRecordToRam(*c);
+            drawControl(*c);
+        }
+        if (effAction && curPart == initPart && ctrlTrack_.tickCount == 0) {
+            invokeAction(initPart);
+        }
+        ++ctrlTrack_.tickCount;
+        cpu_.pc -= 4u;
+        cpu_.yieldRequested = true;
+        return;
+    }
+
+    // Immediate click-and-release: invoke actionProc if supplied and still inside
+    bool inside = (curPart == initPart) || (ctrlTrack_.tickCount == 0 && hitTestControlPart(*c, startPt) == initPart);
+    if (inside && effAction && ctrlTrack_.tickCount == 0) {
+        invokeAction(initPart);
+        c = findControlByHandle(ctlH);
+    }
+    if (c && c->hilite != 0u) {
+        c->hilite = 0u;
+        syncControlRecordToRam(*c);
+        drawControl(*c);
+    }
+    ctrlTrack_ = ControlTrackState{};
+    for (auto it = events_.begin(); it != events_.end(); ++it) {
+        if (it->what == 2u) { events_.erase(it); break; }
+    }
+    retI16(inside ? initPart : 0);
+}
+
+bool PPCToolbox::isSystemFallbackHandle(uint32_t h) const {
+    if (!h) return false;
+    for (const auto& kv : sysResCache_) {
+        if (kv.second == h) return true;
+    }
+    return h == sysOwnerNameHandle_;
+}
+
+uint32_t PPCToolbox::loadSystemFallbackResource(uint32_t type, int16_t id) {
+    uint64_t key = (static_cast<uint64_t>(type) << 16) | static_cast<uint16_t>(id);
+    if (auto it = sysResCache_.find(key); it != sysResCache_.end() && it->second != 0u) {
+        sysResErrClear_ = true;
+        return it->second;
+    }
+
+    std::vector<uint8_t> raw;
+    if (type == fourCC("CURS")) {
+        CursorType ct = CURSOR_ARROW;
+        if (id == 1)      ct = CURSOR_IBEAM;
+        else if (id == 2) ct = CURSOR_CROSS;
+        else if (id == 3) ct = CURSOR_PLUS;
+        else if (id == 4) ct = CURSOR_WATCH;
+        else return 0u;
+        const MacCursor& cur = QuickDraw::standardCursor(ct);
+        raw.resize(68u, 0);
+        for (int i = 0; i < 16; ++i) {
+            raw[i * 2 + 0] = static_cast<uint8_t>(cur.data[i] >> 8);
+            raw[i * 2 + 1] = static_cast<uint8_t>(cur.data[i] & 0xFF);
+            raw[32 + i * 2 + 0] = static_cast<uint8_t>(cur.mask[i] >> 8);
+            raw[32 + i * 2 + 1] = static_cast<uint8_t>(cur.mask[i] & 0xFF);
+        }
+        raw[64] = static_cast<uint8_t>(static_cast<uint16_t>(cur.hotV) >> 8);
+        raw[65] = static_cast<uint8_t>(static_cast<uint16_t>(cur.hotV) & 0xFF);
+        raw[66] = static_cast<uint8_t>(static_cast<uint16_t>(cur.hotH) >> 8);
+        raw[67] = static_cast<uint8_t>(static_cast<uint16_t>(cur.hotH) & 0xFF);
+    } else if (type == fourCC("PAT#") && id == 0) {
+        // Authentic System 7.5.5 38 QuickDraw system patterns (1-based #1=Black, #4=Gray, #20=White)
+        raw.reserve(2u + 38u * 8u);
+        raw.push_back(0u);
+        raw.push_back(38u);
+        for (int i = 0; i < 38; ++i) {
+            const Pattern& p = QuickDraw::pattern((i + 1) % 24);
+            raw.insert(raw.end(), p.begin(), p.end());
+        }
+    } else if (type == fourCC("PAT ") && id >= 1 && id <= 38) {
+        const Pattern& p = QuickDraw::pattern(id % 24);
+        raw.assign(p.begin(), p.end());
+    } else if (type == fourCC("ICON") && (id == 0 || id == 1 || id == 2)) {
+        // Authentic 32x32 Classic Mac Alert Icons: 0=Stop (octagon/hand), 1=Note (speech), 2=Caution (triangle !)
+        raw.assign(128u, 0);
+        auto setPx = [&](int x, int y) {
+            if (x >= 0 && x < 32 && y >= 0 && y < 32) {
+                raw[static_cast<size_t>(y * 4 + (x >> 3))] |= static_cast<uint8_t>(0x80u >> (x & 7));
+            }
+        };
+        if (id == 0) { // Stop octagon + palm bar
+            for (int y = 2; y < 30; ++y) {
+                int cut = (y < 10) ? (10 - y) : ((y > 21) ? (y - 21) : 0);
+                for (int x = 2 + cut; x < 30 - cut; ++x) {
+                    bool border = (y <= 3 || y >= 28 || x <= 3 + cut || x >= 28 - cut);
+                    bool bar = (y >= 13 && y <= 18 && x >= 8 && x <= 23);
+                    if (border || bar) setPx(x, y);
+                }
+            }
+        } else if (id == 1) { // Note speech bubble with 'i'
+            for (int y = 3; y < 25; ++y) {
+                for (int x = 3; x < 29; ++x) {
+                    bool border = (y <= 4 || y >= 23 || x <= 4 || x >= 27);
+                    bool dot = (y >= 8 && y <= 10 && x >= 15 && x <= 17);
+                    bool stem = (y >= 12 && y <= 20 && x >= 15 && x <= 17);
+                    if (border || dot || stem) setPx(x, y);
+                }
+            }
+            for (int k = 0; k < 5; ++k) { setPx(9 + k, 25 + k); setPx(14, 25 + k); }
+        } else { // Caution triangle with '!'
+            for (int y = 3; y < 29; ++y) {
+                int half = ((y - 3) * 13) / 25;
+                int xL = 15 - half, xR = 16 + half;
+                for (int x = xL; x <= xR; ++x) {
+                    bool border = (y >= 27 || x <= xL + 1 || x >= xR - 1);
+                    bool stem = (y >= 10 && y <= 20 && x >= 15 && x <= 16);
+                    bool dot  = (y >= 23 && y <= 25 && x >= 15 && x <= 16);
+                    if (border || stem || dot) setPx(x, y);
+                }
+            }
+        }
+    } else if (type == fourCC("clut") && (id == 8 || id == 4 || id == 2 || id == 1 || id == 40 || id == 36 || id == 34)) {
+        uint32_t ctH = cqd_.getCTable(id);
+        if (ctH) {
+            sysResCache_[key] = ctH;
+            sysResErrClear_ = true;
+            return ctH;
+        }
+        return 0u;
+    } else if (type == fourCC("STR ") && id == -16096) {
+        const std::string owner = "ClassicMac User";
+        raw.push_back(static_cast<uint8_t>(owner.size()));
+        raw.insert(raw.end(), owner.begin(), owner.end());
+    } else if (type == fourCC("STR#") && id == -16395) {
+        // System 7.5.5 Machine Name STR# (-16395)
+        const char* names[4] = {"Macintosh", "Power Macintosh 8100/80", "Power Macintosh 6100/60", "Power Macintosh 7100/66"};
+        raw.push_back(0u); raw.push_back(4u);
+        for (const char* s : names) {
+            size_t n = std::strlen(s);
+            raw.push_back(static_cast<uint8_t>(n));
+            raw.insert(raw.end(), s, s + n);
+        }
+    } else {
+        return 0u;
+    }
+
+    uint32_t h = mem_.newHandle(static_cast<uint32_t>(raw.size()), true);
+    if (!h) return 0u;
+    mem_.writeBytes(mem_.derefHandle(h), raw.data(), static_cast<uint32_t>(raw.size()));
+    sysResCache_[key] = h;
+    sysResErrClear_ = true;
+    return h;
+}
+
 void PPCToolbox::drawAppChrome() {
     qd_.clearTargetSurface();
     qd_.resetClip();
@@ -1168,13 +2192,25 @@ void PPCToolbox::drawControl(const PPCControl& c) {
     if (!c.visible) return;
     uint32_t savedPort = currentPort_;
     if (c.windowPtr) cqd_.syncQuickDrawFromPort(c.windowPtr);
-    int baseProc = c.procID & 0x0F;
-    if (baseProc == 0) {
-        qd_.drawButton(c.rect, c.title, false, c.hilite != 0);
-    } else if (baseProc == 1 || baseProc == 2) {
-        qd_.drawCheckbox(c.rect.left, c.rect.top, c.title, c.value != 0);
+    if (isScrollbarControl(c)) {
+        int range = std::max<int>(0, c.maxVal - c.minVal);
+        int pos   = std::clamp<int>(c.value - c.minVal, 0, range);
+        int page  = std::max<int>(1, range / 5);
+        bool act  = c.active && (c.hilite != 255);
+        if (c.rect.width() > c.rect.height()) {
+            qd_.drawHScrollBar(c.rect, pos, range, page, act);
+        } else {
+            qd_.drawVScrollBar(c.rect, pos, range, page, act);
+        }
     } else {
-        qd_.drawVScrollBar(c.rect, c.value, std::max<int>(1, c.maxVal - c.minVal), 10, true);
+        int baseProc = c.procID & 0x0F;
+        if (baseProc == 0) {
+            qd_.drawButton(c.rect, c.title, false, c.hilite != 0 && c.hilite != 255);
+        } else if (baseProc == 1 || baseProc == 2) {
+            qd_.drawCheckbox(c.rect.left, c.rect.top, c.title, c.value != 0);
+        } else {
+            qd_.drawVScrollBar(c.rect, c.value, std::max<int>(1, c.maxVal - c.minVal), 10, c.active);
+        }
     }
     if (savedPort) cqd_.syncQuickDrawFromPort(savedPort);
 }
@@ -1216,8 +2252,11 @@ uint32_t PPCToolbox::createWindowInternal(uint32_t wStorage, const MacRect& boun
     uint32_t wStateH = mem_.newHandle(16u, true);
     if (wStateH) {
         uint32_t ws = mem_.derefHandle(wStateH);
+        uint16_t mbarH = mem_.read16(lm::MBarHeight);
+        if (mbarH == 0u) mbarH = 20u;
+        int16_t stdTop = static_cast<int16_t>(mbarH + titleBarH + 3);
         mem_.writeRect(ws + 0u, bounds);
-        mem_.writeRect(ws + 8u, {24, 4, static_cast<int16_t>(mem_.screenHeight() - 4),
+        mem_.writeRect(ws + 8u, {stdTop, 4, static_cast<int16_t>(mem_.screenHeight() - 4),
                                  static_cast<int16_t>(mem_.screenWidth() - 4)});
     }
     mem_.write32(ptr + 130u, wStateH);
@@ -1983,15 +3022,15 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         uint32_t dstRgn = tb.argU32(0);
         if (tb.currentPort_ && dstRgn) {
             uint32_t clipH = tb.mem_.read32(tb.currentPort_ + 28u);
-            tb.setRegionRect(dstRgn, tb.regionToRect(clipH));
+            tb.qd_.copyRgn(clipH, dstRgn);
         }
     });
     reg("SetClip", [](PPCToolbox& tb) {
         uint32_t srcRgn = tb.argU32(0);
         if (tb.currentPort_ && srcRgn) {
             uint32_t clipH = tb.mem_.read32(tb.currentPort_ + 28u);
-            if (!clipH) { clipH = tb.createRectRegion(tb.regionToRect(srcRgn)); tb.mem_.write32(tb.currentPort_ + 28u, clipH); }
-            else tb.setRegionRect(clipH, tb.regionToRect(srcRgn));
+            if (!clipH) { clipH = tb.createRectRegion({0, 0, 0, 0}); tb.mem_.write32(tb.currentPort_ + 28u, clipH); }
+            tb.qd_.copyRgn(srcRgn, clipH);
             tb.cqd_.syncQuickDrawFromPort(tb.currentPort_);
         }
     });
@@ -2052,10 +3091,32 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.mem_.readBytes(p + 10u, s.penPat.data(), 8u);
         tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
     });
-    reg("MoveTo",    [](PPCToolbox& tb) { tb.qd_.moveTo(tb.argI16(0), tb.argI16(1)); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
-    reg("Move",      [](PPCToolbox& tb) { tb.qd_.move(tb.argI16(0), tb.argI16(1)); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
-    reg("LineTo",    [](PPCToolbox& tb) { tb.qd_.lineTo(tb.argI16(0), tb.argI16(1)); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
-    reg("Line",      [](PPCToolbox& tb) { tb.qd_.line(tb.argI16(0), tb.argI16(1)); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
+    reg("MoveTo",    [](PPCToolbox& tb) {
+        tb.qd_.moveTo(tb.argI16(0), tb.argI16(1));
+        tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
+    });
+    reg("Move",      [](PPCToolbox& tb) {
+        tb.qd_.move(tb.argI16(0), tb.argI16(1));
+        tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
+    });
+    reg("LineTo",    [](PPCToolbox& tb) {
+        if (tb.openPolyHandle_) {
+            if (tb.polyPoints_.empty()) tb.polyPoints_.push_back(tb.qd_.state().penLoc);
+            tb.polyPoints_.push_back({tb.argI16(1), tb.argI16(0)});
+        }
+        tb.qd_.lineTo(tb.argI16(0), tb.argI16(1));
+        tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
+    });
+    reg("Line",      [](PPCToolbox& tb) {
+        if (tb.openPolyHandle_) {
+            if (tb.polyPoints_.empty()) tb.polyPoints_.push_back(tb.qd_.state().penLoc);
+            MacPoint np = {static_cast<int16_t>(tb.qd_.state().penLoc.v + tb.argI16(1)),
+                           static_cast<int16_t>(tb.qd_.state().penLoc.h + tb.argI16(0))};
+            tb.polyPoints_.push_back(np);
+        }
+        tb.qd_.line(tb.argI16(0), tb.argI16(1));
+        tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
+    });
 
     // Geometry utilities
     reg("SetRect", [](PPCToolbox& tb) {
@@ -2147,26 +3208,28 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.qd_.fillRect(tb.mem_.readRect(tb.argU32(0)), p);
     });
     reg("FillCRect",  [](PPCToolbox& tb) {
-        MacRect r = tb.mem_.readRect(tb.argU32(0));
-        uint32_t ppH = tb.argU32(1);
-        RGBColor savedFg = tb.qd_.state().foreColor;
-        uint8_t savedIdx = tb.qd_.foreIndex();
-        if (ppH) {
-            uint32_t pp = tb.mem_.derefHandle(ppH);
-            uint32_t pmH = pp ? tb.mem_.read32(pp + 2u) : 0u;
-            uint32_t pm  = pmH ? tb.mem_.derefHandle(pmH) : 0u;
-            uint32_t cTabH = pm ? tb.mem_.read32(pm + 42u) : 0u;
-            MacRGB16 rgb[256]; int cnt = 0;
-            if (cTabH && tb.cqd_.readColorTable(cTabH, rgb, cnt) && cnt > 0) {
-                tb.qd_.setForeColor({static_cast<uint8_t>(rgb[0].r >> 8),
-                                     static_cast<uint8_t>(rgb[0].g >> 8),
-                                     static_cast<uint8_t>(rgb[0].b >> 8)});
-                tb.qd_.setForeIndex(static_cast<uint8_t>(tb.cqd_.color2Index(rgb[0])));
-            }
-        }
-        tb.qd_.fillRect(r, QuickDraw::PAT_BLACK);
-        tb.qd_.setForeColor(savedFg);
-        tb.qd_.setForeIndex(savedIdx);
+        tb.cqd_.fillCRect(tb.currentPort_, tb.mem_.readRect(tb.argU32(0)), tb.argU32(1));
+    });
+    reg("FillCOval",  [](PPCToolbox& tb) {
+        tb.cqd_.fillCOval(tb.currentPort_, tb.mem_.readRect(tb.argU32(0)), tb.argU32(1));
+    });
+    reg("FillCRoundRect", [](PPCToolbox& tb) {
+        tb.cqd_.fillCRoundRect(tb.currentPort_, tb.mem_.readRect(tb.argU32(0)), tb.argI16(1), tb.argI16(2), tb.argU32(3));
+    });
+    reg("FillCArc", [](PPCToolbox& tb) {
+        tb.cqd_.fillCArc(tb.currentPort_, tb.mem_.readRect(tb.argU32(0)), tb.argI16(1), tb.argI16(2), tb.argU32(3));
+    });
+    reg("FillCRgn", [](PPCToolbox& tb) {
+        tb.cqd_.fillCRgn(tb.currentPort_, tb.argU32(0), tb.argU32(1));
+    });
+    reg("FillCPoly", [](PPCToolbox& tb) {
+        tb.cqd_.fillCPoly(tb.currentPort_, tb.argU32(0), tb.argU32(1));
+    });
+    reg("PenPixPat", [](PPCToolbox& tb) { tb.cqd_.penPixPat(tb.currentPort_, tb.argU32(0)); });
+    reg("BackPixPat",[](PPCToolbox& tb) { tb.cqd_.backPixPat(tb.currentPort_, tb.argU32(0)); });
+    reg("GetPixPat", [](PPCToolbox& tb) {
+        uint32_t h = tb.vfs_.loadResourceHandle(tb.mem_, fourCC("ppat"), tb.argI16(0), false, tb.resLoadEnabled_);
+        tb.retU32(h ? h : tb.cqd_.newPixPat());
     });
     reg("FrameRoundRect", [](PPCToolbox& tb) { tb.qd_.frameRoundRect(tb.mem_.readRect(tb.argU32(0)), tb.argI16(1), tb.argI16(2)); });
     reg("PaintRoundRect", [](PPCToolbox& tb) { tb.qd_.paintRoundRect(tb.mem_.readRect(tb.argU32(0)), tb.argI16(1), tb.argI16(2)); });
@@ -2189,49 +3252,25 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("EraseArc",   [](PPCToolbox& tb) { tb.qd_.eraseArc(tb.mem_.readRect(tb.argU32(0)), tb.argI16(1), tb.argI16(2)); });
     reg("InvertArc",  [](PPCToolbox& tb) { tb.qd_.invertArc(tb.mem_.readRect(tb.argU32(0)), tb.argI16(1), tb.argI16(2)); });
 
-    // Regions & Polygons
+    // Authentic Complex Mac Regions & Polygons
     reg("NewRgn",     [](PPCToolbox& tb) { tb.retU32(tb.createRectRegion({0, 0, 0, 0})); });
     reg("DisposeRgn", [](PPCToolbox& tb) { tb.mem_.disposeHandle(tb.argU32(0)); });
-    reg("SetEmptyRgn",[](PPCToolbox& tb) { tb.setRegionRect(tb.argU32(0), {0, 0, 0, 0}); });
-    reg("SetRectRgn", [](PPCToolbox& tb) { tb.setRegionRect(tb.argU32(0), {tb.argI16(2), tb.argI16(1), tb.argI16(4), tb.argI16(3)}); });
-    reg("RectRgn",    [](PPCToolbox& tb) { tb.setRegionRect(tb.argU32(0), tb.mem_.readRect(tb.argU32(1))); });
-    reg("CopyRgn",    [](PPCToolbox& tb) { tb.setRegionRect(tb.argU32(1), tb.regionToRect(tb.argU32(0))); });
-    reg("OffsetRgn",  [](PPCToolbox& tb) {
-        MacRect r = tb.regionToRect(tb.argU32(0));
-        int16_t dh = tb.argI16(1), dv = tb.argI16(2);
-        r.left += dh; r.right += dh; r.top += dv; r.bottom += dv;
-        tb.setRegionRect(tb.argU32(0), r);
-    });
-    reg("InsetRgn", [](PPCToolbox& tb) {
-        MacRect r = tb.regionToRect(tb.argU32(0));
-        int16_t dh = tb.argI16(1), dv = tb.argI16(2);
-        r.left += dh; r.right -= dh; r.top += dv; r.bottom -= dv;
-        tb.setRegionRect(tb.argU32(0), r);
-    });
-    reg("SectRgn", [](PPCToolbox& tb) {
-        MacRect a = tb.regionToRect(tb.argU32(0)), b = tb.regionToRect(tb.argU32(1));
-        MacRect o = {std::max(a.top, b.top), std::max(a.left, b.left),
-                     std::min(a.bottom, b.bottom), std::min(a.right, b.right)};
-        if (o.empty()) o = {0, 0, 0, 0};
-        tb.setRegionRect(tb.argU32(2), o);
-    });
-    reg("UnionRgn", [](PPCToolbox& tb) {
-        MacRect a = tb.regionToRect(tb.argU32(0)), b = tb.regionToRect(tb.argU32(1));
-        if (a.empty()) tb.setRegionRect(tb.argU32(2), b);
-        else if (b.empty()) tb.setRegionRect(tb.argU32(2), a);
-        else tb.setRegionRect(tb.argU32(2), {std::min(a.top, b.top), std::min(a.left, b.left),
-                                             std::max(a.bottom, b.bottom), std::max(a.right, b.right)});
-    });
-    reg("DiffRgn",    [](PPCToolbox& tb) { tb.setRegionRect(tb.argU32(2), tb.regionToRect(tb.argU32(0))); });
-    reg("EmptyRgn",   [](PPCToolbox& tb) { tb.retBool(tb.regionToRect(tb.argU32(0)).empty()); });
-    reg("EqualRgn",   [](PPCToolbox& tb) {
-        MacRect a = tb.regionToRect(tb.argU32(0)), b = tb.regionToRect(tb.argU32(1));
-        tb.retBool(a.top == b.top && a.left == b.left && a.bottom == b.bottom && a.right == b.right);
-    });
-    reg("PtInRgn",    [](PPCToolbox& tb) {
-        MacPoint pt = unpackPoint(tb.argU32(0));
-        tb.retBool(tb.regionToRect(tb.argU32(1)).contains(pt.h, pt.v));
-    });
+    reg("DisposRgn",  handlerTable_["DisposeRgn"]);
+    reg("SetEmptyRgn",[](PPCToolbox& tb) { tb.cqd_.setEmptyRgn(tb.argU32(0)); });
+    reg("SetRectRgn", [](PPCToolbox& tb) { tb.cqd_.setRectRgn(tb.argU32(0), tb.argI16(1), tb.argI16(2), tb.argI16(3), tb.argI16(4)); });
+    reg("RectRgn",    [](PPCToolbox& tb) { tb.cqd_.rectRgn(tb.argU32(0), tb.mem_.readRect(tb.argU32(1))); });
+    reg("CopyRgn",    [](PPCToolbox& tb) { tb.cqd_.copyRgn(tb.argU32(0), tb.argU32(1)); });
+    reg("OffsetRgn",  [](PPCToolbox& tb) { tb.cqd_.offsetRgn(tb.argU32(0), tb.argI16(1), tb.argI16(2)); });
+    reg("InsetRgn",   [](PPCToolbox& tb) { tb.cqd_.insetRgn(tb.argU32(0), tb.argI16(1), tb.argI16(2)); });
+    reg("MapRgn",     [](PPCToolbox& tb) { tb.cqd_.mapRgn(tb.argU32(0), tb.mem_.readRect(tb.argU32(1)), tb.mem_.readRect(tb.argU32(2))); });
+    reg("SectRgn",    [](PPCToolbox& tb) { tb.cqd_.sectRgn(tb.argU32(0), tb.argU32(1), tb.argU32(2)); });
+    reg("UnionRgn",   [](PPCToolbox& tb) { tb.cqd_.unionRgn(tb.argU32(0), tb.argU32(1), tb.argU32(2)); });
+    reg("DiffRgn",    [](PPCToolbox& tb) { tb.cqd_.diffRgn(tb.argU32(0), tb.argU32(1), tb.argU32(2)); });
+    reg("XorRgn",     [](PPCToolbox& tb) { tb.cqd_.xorRgn(tb.argU32(0), tb.argU32(1), tb.argU32(2)); });
+    reg("EmptyRgn",   [](PPCToolbox& tb) { tb.retBool(tb.cqd_.emptyRgn(tb.argU32(0))); });
+    reg("EqualRgn",   [](PPCToolbox& tb) { tb.retBool(tb.cqd_.equalRgn(tb.argU32(0), tb.argU32(1))); });
+    reg("PtInRgn",    [](PPCToolbox& tb) { tb.retBool(tb.cqd_.ptInRgn(unpackPoint(tb.argU32(0)), tb.argU32(1))); });
+    reg("RectInRgn",  [](PPCToolbox& tb) { tb.retBool(tb.cqd_.rectInRgn(tb.mem_.readRect(tb.argU32(0)), tb.argU32(1))); });
     reg("FrameRgn",   [](PPCToolbox& tb) { tb.qd_.frameRgn(tb.argU32(0)); });
     reg("PaintRgn",   [](PPCToolbox& tb) { tb.qd_.paintRgn(tb.argU32(0)); });
     reg("EraseRgn",   [](PPCToolbox& tb) { tb.qd_.eraseRgn(tb.argU32(0)); });
@@ -2240,19 +3279,51 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         Pattern p{}; tb.mem_.readBytes(tb.argU32(1), p.data(), 8);
         tb.qd_.fillRgn(tb.argU32(0), p);
     });
-    reg("OpenRgn",    [](PPCToolbox&) {});
-    reg("CloseRgn",   [](PPCToolbox&) {});
+    reg("OpenRgn",    [](PPCToolbox& tb) { tb.cqd_.openRgn(); });
+    reg("CloseRgn",   [](PPCToolbox& tb) { tb.cqd_.closeRgn(tb.argU32(0)); });
     reg("OpenPoly",   [](PPCToolbox& tb) {
         tb.polyPoints_.clear();
         tb.openPolyHandle_ = tb.mem_.newHandle(10u, true);
+        --tb.qd_.state().pnVis;
         tb.retU32(tb.openPolyHandle_);
     });
-    reg("ClosePoly",  [](PPCToolbox& tb) { tb.openPolyHandle_ = 0u; });
+    reg("ClosePoly",  [](PPCToolbox& tb) {
+        if (tb.openPolyHandle_) {
+            ++tb.qd_.state().pnVis;
+            uint32_t sz = static_cast<uint32_t>(10u + tb.polyPoints_.size() * 4u);
+            if (tb.mem_.setHandleSize(tb.openPolyHandle_, sz)) {
+                uint32_t p = tb.mem_.derefHandle(tb.openPolyHandle_);
+                if (p) {
+                    tb.mem_.write16(p + 0u, static_cast<uint16_t>(sz));
+                    MacRect bbox{0, 0, 0, 0};
+                    if (!tb.polyPoints_.empty()) {
+                        bbox = {tb.polyPoints_[0].v, tb.polyPoints_[0].h,
+                                tb.polyPoints_[0].v, tb.polyPoints_[0].h};
+                        for (size_t i = 0; i < tb.polyPoints_.size(); ++i) {
+                            const auto& pt = tb.polyPoints_[i];
+                            bbox.top    = std::min(bbox.top, pt.v);
+                            bbox.left   = std::min(bbox.left, pt.h);
+                            bbox.bottom = std::max(bbox.bottom, pt.v);
+                            bbox.right  = std::max(bbox.right, pt.h);
+                            tb.mem_.writePoint(p + 10u + static_cast<uint32_t>(i * 4u), pt);
+                        }
+                    }
+                    tb.mem_.writeRect(p + 2u, bbox);
+                }
+            }
+            tb.polyPoints_.clear();
+            tb.openPolyHandle_ = 0u;
+        }
+    });
     reg("KillPoly",   [](PPCToolbox& tb) { tb.mem_.disposeHandle(tb.argU32(0)); });
     reg("FramePoly",  [](PPCToolbox& tb) { tb.qd_.framePoly(tb.argU32(0)); });
     reg("PaintPoly",  [](PPCToolbox& tb) { tb.qd_.paintPoly(tb.argU32(0)); });
     reg("ErasePoly",  [](PPCToolbox& tb) { tb.qd_.erasePoly(tb.argU32(0)); });
     reg("InvertPoly", [](PPCToolbox& tb) { tb.qd_.invertPoly(tb.argU32(0)); });
+    reg("FillPoly",   [](PPCToolbox& tb) {
+        Pattern p{}; tb.mem_.readBytes(tb.argU32(1), p.data(), 8);
+        tb.qd_.fillPoly(tb.argU32(0), p);
+    });
 
     // Text
     reg("TextFont", [](PPCToolbox& tb) { tb.qd_.state().txFont = tb.argI16(0); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
@@ -2330,7 +3401,66 @@ void PPCToolbox::registerInterfaceLibHandlers() {
                          tb.mem_.readRect(tb.argU32(5)), tb.argI16(6), tb.argU32(7));
     });
     reg("ScrollRect", [](PPCToolbox& tb) {
-        tb.qd_.scrollRect(tb.mem_.readRect(tb.argU32(0)), tb.argI16(1), tb.argI16(2));
+        tb.cqd_.scrollRect(tb.currentPort_, tb.mem_.readRect(tb.argU32(0)),
+                           tb.argI16(1), tb.argI16(2), tb.argU32(3));
+    });
+    reg("SeedCFill", [](PPCToolbox& tb) {
+        uint32_t srcB = tb.argU32(0), dstB = tb.argU32(1);
+        MacRect srcR = tb.mem_.readRect(tb.argU32(2));
+        MacRect dstR = tb.mem_.readRect(tb.argU32(3));
+        int16_t seedH = tb.argI16(4), seedV = tb.argI16(5);
+        uint32_t matchUPP = tb.argU32(6);
+        ColorQD::ColorMatchFn fn;
+        uint32_t matchTVec = tb.resolveUPPToTVector(matchUPP);
+        if (matchTVec) {
+            uint32_t tmpBuf = tb.mem_.newPtr(16u, true);
+            fn = [&tb, matchTVec, tmpBuf](MacRGB16 rgb, uint32_t& outPos) -> bool {
+                writeMacRGB(tb.mem_, tmpBuf, rgb);
+                tb.mem_.write32(tmpBuf + 8u, 0u);
+                uint32_t cbArgs[2] = {tmpBuf, tmpBuf + 8u};
+                uint32_t r = tb.cpu_.callTVector(matchTVec, cbArgs, 2u);
+                outPos = tb.mem_.read32(tmpBuf + 8u);
+                return (r & 0xFFu) != 0u;
+            };
+            tb.cqd_.seedCFill(srcB, dstB, srcR, dstR, seedH, seedV, fn);
+            tb.mem_.disposePtr(tmpBuf);
+        } else {
+            tb.cqd_.seedCFill(srcB, dstB, srcR, dstR, seedH, seedV);
+        }
+    });
+    reg("CalcCMask", [](PPCToolbox& tb) {
+        uint32_t srcB = tb.argU32(0), dstB = tb.argU32(1);
+        MacRect srcR = tb.mem_.readRect(tb.argU32(2));
+        MacRect dstR = tb.mem_.readRect(tb.argU32(3));
+        uint32_t seedRgbPtr = tb.argU32(4);
+        MacRGB16 seedRgb{};
+        const MacRGB16* seedRgbArg = nullptr;
+        if (seedRgbPtr) { seedRgb = readMacRGB(tb.mem_, seedRgbPtr); seedRgbArg = &seedRgb; }
+        uint32_t matchUPP = tb.argU32(5);
+        uint32_t matchTVec = tb.resolveUPPToTVector(matchUPP);
+        if (matchTVec) {
+            uint32_t tmpBuf = tb.mem_.newPtr(16u, true);
+            ColorQD::ColorMatchFn fn = [&tb, matchTVec, tmpBuf](MacRGB16 rgb, uint32_t& outPos) -> bool {
+                writeMacRGB(tb.mem_, tmpBuf, rgb);
+                tb.mem_.write32(tmpBuf + 8u, 1u);
+                uint32_t cbArgs[2] = {tmpBuf, tmpBuf + 8u};
+                uint32_t r = tb.cpu_.callTVector(matchTVec, cbArgs, 2u);
+                outPos = tb.mem_.read32(tmpBuf + 8u);
+                return (r & 0xFFu) != 0u;
+            };
+            tb.cqd_.calcCMask(srcB, dstB, srcR, dstR, seedRgbArg, fn);
+            tb.mem_.disposePtr(tmpBuf);
+        } else {
+            tb.cqd_.calcCMask(srcB, dstB, srcR, dstR, seedRgbArg);
+        }
+    });
+    reg("SeedFill", [](PPCToolbox& tb) {
+        tb.cqd_.seedFill(tb.argU32(0), tb.argU32(1), tb.argI16(2), tb.argI16(3),
+                         tb.argI16(4), tb.argI16(5), tb.argI16(6), tb.argI16(7));
+    });
+    reg("CalcMask", [](PPCToolbox& tb) {
+        tb.cqd_.calcMask(tb.argU32(0), tb.argU32(1), tb.argI16(2), tb.argI16(3),
+                         tb.argI16(4), tb.argI16(5));
     });
     reg("DrawPicture", [](PPCToolbox& tb) {
         PictDecoder::drawPicture(tb.mem_, tb.qd_, tb.cqd_, tb.currentPort_, tb.argU32(0), tb.mem_.readRect(tb.argU32(1)));
@@ -2346,7 +3476,11 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     });
     reg("DisposeCIcon", [](PPCToolbox& tb) { tb.mem_.disposeHandle(tb.argU32(0)); });
     reg("GetIcon", [](PPCToolbox& tb) {
-        tb.retU32(tb.vfs_.loadResourceHandle(tb.mem_, fourCC("ICON"), tb.argI16(0), false, tb.resLoadEnabled_));
+        tb.sysResErrClear_ = false;
+        int16_t id = tb.argI16(0);
+        uint32_t h = tb.vfs_.loadResourceHandle(tb.mem_, fourCC("ICON"), id, false, tb.resLoadEnabled_);
+        if (!h) h = tb.loadSystemFallbackResource(fourCC("ICON"), id);
+        tb.retU32(h);
     });
     reg("PlotIcon", [](PPCToolbox& tb) {
         MacRect r = tb.mem_.readRect(tb.argU32(0));
@@ -2393,7 +3527,39 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.hasCustomCursor_ = true;
     });
     reg("GetCursor", [](PPCToolbox& tb) {
-        tb.retU32(tb.vfs_.loadResourceHandle(tb.mem_, fourCC("CURS"), tb.argI16(0), false, tb.resLoadEnabled_));
+        tb.sysResErrClear_ = false;
+        int16_t id = tb.argI16(0);
+        uint32_t h = tb.vfs_.loadResourceHandle(tb.mem_, fourCC("CURS"), id, false, tb.resLoadEnabled_);
+        if (!h) h = tb.loadSystemFallbackResource(fourCC("CURS"), id);
+        tb.retU32(h);
+    });
+    reg("GetPattern", [](PPCToolbox& tb) {
+        tb.sysResErrClear_ = false;
+        int16_t id = tb.argI16(0);
+        uint32_t h = tb.vfs_.loadResourceHandle(tb.mem_, fourCC("PAT "), id, false, tb.resLoadEnabled_);
+        if (!h) h = tb.loadSystemFallbackResource(fourCC("PAT "), id);
+        tb.retU32(h);
+    });
+    reg("GetPat", handlerTable_["GetPattern"]);
+    reg("GetIndPattern", [](PPCToolbox& tb) {
+        uint32_t dstPat = tb.argU32(0);
+        int16_t patListID = tb.argI16(1), index = tb.argI16(2);
+        if (!dstPat) return;
+        uint32_t h = tb.vfs_.loadResourceHandle(tb.mem_, fourCC("PAT#"), patListID, false, true);
+        if (!h) h = tb.loadSystemFallbackResource(fourCC("PAT#"), patListID);
+        if (h) {
+            uint32_t p = tb.mem_.derefHandle(h);
+            uint32_t sz = tb.mem_.getHandleSize(h);
+            if (p && sz >= 2u) {
+                int count = tb.mem_.read16(p);
+                if (index >= 1 && index <= count && static_cast<uint32_t>(2 + (index - 1) * 8 + 8) <= sz) {
+                    tb.mem_.blockMove(p + 2u + static_cast<uint32_t>((index - 1) * 8), dstPat, 8u);
+                    return;
+                }
+            }
+        }
+        const Pattern& fallback = QuickDraw::pattern(std::max<int>(0, index - 1) % 24);
+        tb.mem_.writeBytes(dstPat, fallback.data(), 8u);
     });
 
     // GWorld / Offscreen
@@ -2688,6 +3854,10 @@ void PPCToolbox::registerInterfaceLibHandlers() {
                 if (titleBar.contains(pt.h, pt.v)) {
                     if (winOut) tb.mem_.write32(winOut, it->ptr);
                     if (it->hasGoAway && pt.h < it->contentRect.left + 22) { tb.retI16(6); return; } // inGoAway
+                    if (windowHasZoomBox(it->procID) && &(*it) == front && windowZoomRect(*it).contains(pt.h, pt.v)) {
+                        tb.retI16(it->zoomed ? 7 : 8); // inZoomIn (7) / inZoomOut (8)
+                        return;
+                    }
                     tb.retI16(4); // inDrag
                     return;
                 }
@@ -2696,34 +3866,9 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.retI16(0); // inDesk
     });
     reg("TrackGoAway",  [](PPCToolbox& tb) { tb.retBool(true); });
-    reg("DragWindow",   [](PPCToolbox&) {});
+    reg("DragWindow",   [](PPCToolbox& tb) { tb.handleDragWindow(); });
     reg("MoveWindow",   [](PPCToolbox& tb) {
-        if (auto* w = tb.findWindow(tb.argU32(0))) {
-            int16_t h = tb.argI16(1), v = tb.argI16(2);
-            int16_t ww = static_cast<int16_t>(w->contentRect.width());
-            int16_t wh = static_cast<int16_t>(w->contentRect.height());
-            w->contentRect = {v, h, static_cast<int16_t>(v + wh), static_cast<int16_t>(h + ww)};
-            MacRect lb = {static_cast<int16_t>(-v), static_cast<int16_t>(-h),
-                          static_cast<int16_t>(tb.mem_.screenHeight() - v),
-                          static_cast<int16_t>(tb.mem_.screenWidth()  - h)};
-            tb.cqd_.setPortBounds(w->ptr, lb);
-            int bp = w->procID & 0x0F;
-            int16_t titleH = (w->procID < 16 && (bp == 1 || bp == 2 || bp == 3)) ? 0 : 19;
-            MacRect strucRect = {
-                static_cast<int16_t>(w->contentRect.top - titleH),
-                static_cast<int16_t>(w->contentRect.left - 1),
-                static_cast<int16_t>(w->contentRect.bottom + 1),
-                static_cast<int16_t>(w->contentRect.right + 1)
-            };
-            tb.setRegionRect(tb.mem_.read32(w->ptr + 114u), strucRect);
-            tb.setRegionRect(tb.mem_.read32(w->ptr + 118u), w->contentRect);
-            w->frameDrawn = false;
-            if (w->visible) {
-                w->needsUpdate = true;
-                tb.drawWindowChrome(*w, true, true);
-                w->frameDrawn = true;
-            }
-        }
+        tb.moveWindowInternal(tb.argU32(0), tb.argI16(1), tb.argI16(2), tb.argBool(3));
     });
     reg("SizeWindow",   [](PPCToolbox& tb) {
         tb.sizeWindowInternal(tb.argU32(0), tb.argI16(1), tb.argI16(2), tb.argBool(3));
@@ -2737,14 +3882,29 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     });
     reg("DrawGrowIcon", [](PPCToolbox& tb) { tb.drawGrowIconInternal(tb.argU32(0)); });
     reg("GrowWindow",   [](PPCToolbox& tb) { tb.handleGrowWindow(); });
-    reg("TrackBox",     [](PPCToolbox& tb) { tb.retBool(true); });
-    reg("ZoomWindow",   [](PPCToolbox&) {});
+    reg("TrackBox",     [](PPCToolbox& tb) { tb.handleTrackBox(); });
+    reg("ZoomWindow",   [](PPCToolbox& tb) { tb.zoomWindowInternal(tb.argU32(0), tb.argI16(1), tb.argBool(2)); });
     reg("CalcVis",       [](PPCToolbox&) {});
     reg("CalcVisBehind", [](PPCToolbox&) {});
     reg("PaintOne",      [](PPCToolbox&) {});
     reg("PaintBehind",   [](PPCToolbox&) {});
     reg("DisposeMenu",   [](PPCToolbox& tb) { tb.mem_.disposeHandle(tb.argU32(0)); });
-    reg("SetItemMark",   [](PPCToolbox&) {});
+    reg("SetItemMark",   [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0); int16_t idx = tb.argI16(1); uint8_t mark = static_cast<uint8_t>(tb.argU32(2) & 0xFFu);
+        if (auto* m = tb.findMenuByHandle(h); m && idx >= 1 && static_cast<size_t>(idx) <= m->items.size()) {
+            m->items[static_cast<size_t>(idx - 1)].markChar = mark;
+            m->items[static_cast<size_t>(idx - 1)].checked  = (mark != 0u);
+        }
+    });
+    reg("GetItemMark",   [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0); int16_t idx = tb.argI16(1); uint32_t outPtr = tb.argU32(2);
+        uint16_t mk = 0;
+        if (auto* m = tb.findMenuByHandle(h); m && idx >= 1 && static_cast<size_t>(idx) <= m->items.size()) {
+            const auto& it = m->items[static_cast<size_t>(idx - 1)];
+            mk = it.markChar ? it.markChar : (it.checked ? 0x12u : 0u);
+        }
+        if (outPtr) tb.mem_.write16(outPtr, mk);
+    });
     reg("CalcMenuSize",  [](PPCToolbox&) {});
     reg("CloseDeskAcc",  [](PPCToolbox&) {});
     reg("LockMemory",    [](PPCToolbox& tb) { tb.retI16(0); });
@@ -2883,7 +4043,7 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         }
     });
     reg("SetItemStyle",        [](PPCToolbox&) {});
-    reg("PopUpMenuSelect",     [](PPCToolbox& tb) { tb.retI32(0); });
+    reg("PopUpMenuSelect",     [](PPCToolbox& tb) { tb.handlePopUpMenuSelect(); });
     reg("HMGetHelpMenuHandle", [](PPCToolbox& tb) { if (tb.argU32(0)) tb.mem_.write32(tb.argU32(0), 0u); tb.retI16(-850); });
     reg("OpenDeskAcc",         [](PPCToolbox& tb) { tb.retI16(0); });
 
@@ -3138,7 +4298,10 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("ClearMenuBar", [](PPCToolbox& tb) { tb.menuBar_.clear(); });
     reg("DrawMenuBar",  [](PPCToolbox& tb) { tb.drawAppMenuBar(); });
     reg("InvalMenuBar", [](PPCToolbox& tb) { tb.drawAppMenuBar(); });
-    reg("HiliteMenu",   [](PPCToolbox&) {});
+    reg("HiliteMenu",   [](PPCToolbox& tb) {
+        tb.hilitedMenuID_ = tb.argI16(0);
+        tb.drawAppMenuBar();
+    });
     reg("NewMenu", [](PPCToolbox& tb) {
         PPCMenu m;
         m.menuID = tb.argI16(0);
@@ -3208,11 +4371,27 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("AppendMenu",   [](PPCToolbox& tb) {
         uint32_t h = tb.argU32(0);
         std::string s = tb.mem_.readPString(tb.argU32(1));
-        for (auto& m : tb.menus_) {
-            if (m.handle == h) {
-                PPCMenuItem it; it.text = s;
-                m.items.push_back(it);
-                break;
+        if (auto* m = tb.findMenuByHandle(h)) {
+            // Classic Mac AppendMenu splits semicolon-delimited items & parses /cmd, (disabled, -sep
+            size_t pos = 0;
+            while (pos < s.size()) {
+                size_t semi = s.find(';', pos);
+                std::string tok = (semi == std::string::npos) ? s.substr(pos) : s.substr(pos, semi - pos);
+                pos = (semi == std::string::npos) ? s.size() : semi + 1u;
+                if (tok.empty()) continue;
+                PPCMenuItem it;
+                if (tok[0] == '(') {
+                    it.enabled = false;
+                    tok.erase(0, 1);
+                }
+                size_t slash = tok.find('/');
+                if (slash != std::string::npos && slash + 1u < tok.size()) {
+                    it.cmdKey = tok[slash + 1u];
+                    tok.erase(slash, 2u);
+                }
+                it.text = tok;
+                it.isSeparator = (!it.text.empty() && it.text[0] == '-');
+                m->items.push_back(std::move(it));
             }
         }
     });
@@ -3269,14 +4448,17 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.retU32(0u);
     });
     reg("GetMHandle",   handlerTable_["GetMenuHandle"]);
-    reg("MenuSelect",   [](PPCToolbox& tb) { tb.retU32(0u); });
+    reg("MenuSelect",   [](PPCToolbox& tb) { tb.handleMenuSelect(); });
     reg("MenuKey", [](PPCToolbox& tb) {
         char ch = static_cast<char>(std::toupper(static_cast<unsigned char>(tb.argU32(0) & 0xFFu)));
         for (uint32_t mh : tb.menuBar_) {
             for (const auto& m : tb.menus_) {
                 if (m.handle != mh) continue;
                 for (size_t i = 0; i < m.items.size(); ++i) {
-                    if (m.items[i].cmdKey && std::toupper(static_cast<unsigned char>(m.items[i].cmdKey)) == ch) {
+                    if (m.items[i].enabled && m.items[i].cmdKey &&
+                        std::toupper(static_cast<unsigned char>(m.items[i].cmdKey)) == ch) {
+                        tb.hilitedMenuID_ = m.menuID;
+                        tb.drawAppMenuBar();
                         tb.retU32((static_cast<uint32_t>(static_cast<uint16_t>(m.menuID)) << 16) |
                                    static_cast<uint32_t>(i + 1));
                         return;
@@ -3286,9 +4468,33 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         }
         tb.retU32(0u);
     });
-    reg("EnableItem",   [](PPCToolbox&) {});
-    reg("DisableItem",  [](PPCToolbox&) {});
-    reg("CheckItem",    [](PPCToolbox&) {});
+    reg("EnableItem",   [](PPCToolbox& tb) {
+        if (auto* m = tb.findMenuByHandle(tb.argU32(0))) {
+            int16_t idx = tb.argI16(1);
+            if (idx == 0) { for (auto& it : m->items) it.enabled = true; }
+            else if (idx >= 1 && static_cast<size_t>(idx) <= m->items.size()) m->items[static_cast<size_t>(idx - 1)].enabled = true;
+        }
+    });
+    reg("DisableItem",  [](PPCToolbox& tb) {
+        if (auto* m = tb.findMenuByHandle(tb.argU32(0))) {
+            int16_t idx = tb.argI16(1);
+            if (idx == 0) { for (auto& it : m->items) it.enabled = false; }
+            else if (idx >= 1 && static_cast<size_t>(idx) <= m->items.size()) m->items[static_cast<size_t>(idx - 1)].enabled = false;
+        }
+    });
+    reg("CheckItem",    [](PPCToolbox& tb) {
+        if (auto* m = tb.findMenuByHandle(tb.argU32(0))) {
+            int16_t idx = tb.argI16(1);
+            bool chk = tb.argBool(2);
+            if (idx >= 1 && static_cast<size_t>(idx) <= m->items.size()) {
+                m->items[static_cast<size_t>(idx - 1)].checked = chk;
+                m->items[static_cast<size_t>(idx - 1)].markChar = chk ? 0x12u : 0u;
+            }
+        }
+    });
+    reg("EnableMenuItem",  handlerTable_["EnableItem"]);
+    reg("DisableMenuItem", handlerTable_["DisableItem"]);
+    reg("CheckMenuItem",   handlerTable_["CheckItem"]);
     reg("CountMItems",  [](PPCToolbox& tb) {
         uint32_t h = tb.argU32(0);
         for (const auto& m : tb.menus_) if (m.handle == h) { tb.retI16(static_cast<int16_t>(m.items.size())); return; }
@@ -3448,7 +4654,11 @@ void PPCToolbox::registerInterfaceLibHandlers() {
 
     // ---- Resource Manager (backed by MacVFS!) ----
     reg("CurResFile",     [](PPCToolbox& tb) { tb.retI16(tb.vfs_.curResFile()); });
-    reg("HomeResFile",    [](PPCToolbox& tb) { tb.retI16(tb.vfs_.homeResFile(tb.argU32(0), &tb.mem_)); });
+    reg("HomeResFile",    [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        if (tb.isSystemFallbackHandle(h)) { tb.sysResErrClear_ = true; tb.retI16(1); return; } // System Resource File refNum = 1
+        tb.retI16(tb.vfs_.homeResFile(h, &tb.mem_));
+    });
     reg("UseResFile",     [](PPCToolbox& tb) { tb.vfs_.useResFile(tb.argI16(0), &tb.mem_); });
     reg("OpenResFile",    [](PPCToolbox& tb) { tb.retI16(tb.vfs_.openResFile(tb.mem_.readPString(tb.argU32(0)), &tb.mem_)); });
     reg("OpenRFPerm",     [](PPCToolbox& tb) { tb.retI16(tb.vfs_.openRFPerm(tb.mem_.readPString(tb.argU32(0)), tb.argI16(1), static_cast<int8_t>(tb.argI32(2)), &tb.mem_)); });
@@ -3474,8 +4684,20 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("SetResInfo", [](PPCToolbox& tb) {
         tb.vfs_.setResInfo(tb.argU32(0), tb.argI16(1), tb.mem_.readPString(tb.argU32(2)), &tb.mem_);
     });
-    reg("GetResource",    [](PPCToolbox& tb) { tb.sysResErrClear_ = false; tb.retU32(tb.vfs_.loadResourceHandle(tb.mem_, tb.argU32(0), tb.argI16(1), false, tb.resLoadEnabled_)); });
-    reg("Get1Resource",   [](PPCToolbox& tb) { tb.sysResErrClear_ = false; tb.retU32(tb.vfs_.loadResourceHandle(tb.mem_, tb.argU32(0), tb.argI16(1), true, tb.resLoadEnabled_)); });
+    reg("GetResource",    [](PPCToolbox& tb) {
+        tb.sysResErrClear_ = false;
+        uint32_t type = tb.argU32(0); int16_t id = tb.argI16(1);
+        uint32_t h = tb.vfs_.loadResourceHandle(tb.mem_, type, id, false, tb.resLoadEnabled_);
+        if (!h) h = tb.loadSystemFallbackResource(type, id);
+        tb.retU32(h);
+    });
+    reg("Get1Resource",   [](PPCToolbox& tb) {
+        tb.sysResErrClear_ = false;
+        uint32_t type = tb.argU32(0); int16_t id = tb.argI16(1);
+        uint32_t h = tb.vfs_.loadResourceHandle(tb.mem_, type, id, true, tb.resLoadEnabled_);
+        if (!h && tb.vfs_.curResFile() == 1) h = tb.loadSystemFallbackResource(type, id);
+        tb.retU32(h);
+    });
     reg("GetNamedResource",  [](PPCToolbox& tb) { tb.sysResErrClear_ = false; tb.retU32(tb.vfs_.loadNamedResourceHandle(tb.mem_, tb.argU32(0), tb.mem_.readPString(tb.argU32(1)), false, tb.resLoadEnabled_)); });
     reg("Get1NamedResource", [](PPCToolbox& tb) { tb.sysResErrClear_ = false; tb.retU32(tb.vfs_.loadNamedResourceHandle(tb.mem_, tb.argU32(0), tb.mem_.readPString(tb.argU32(1)), true, tb.resLoadEnabled_)); });
     reg("CountResources", [](PPCToolbox& tb) { tb.retI16(tb.vfs_.countResources(tb.argU32(0), false)); });
@@ -3582,75 +4804,129 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         uint32_t h = tb.argU32(0);
         for (const auto& c : tb.controls_) if (c.handle == h) tb.drawControl(c);
     });
-    reg("TrackControl", [](PPCToolbox& tb) {
-        uint32_t ch = tb.argU32(0);
-        uint32_t actionUPP = tb.argU32(2);
-        uint32_t tvec = tb.resolveUPPToTVector(actionUPP);
-        if (tvec) {
-            uint32_t cbArgs[2] = {ch, 10u}; // kControlButtonPart
-            tb.cpu_.callTVector(tvec, cbArgs, 2u);
-        }
-        tb.retI16(10); // inButton
-    });
+    reg("TrackControl", [](PPCToolbox& tb) { tb.handleTrackControl(); });
+    reg("HandleControlClick", [](PPCToolbox& tb) { tb.handleTrackControl(); });
     reg("GetControlValue", [](PPCToolbox& tb) {
-        uint32_t h = tb.argU32(0);
-        for (const auto& c : tb.controls_) if (c.handle == h) { tb.retI16(c.value); return; }
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) { tb.retI16(c->value); return; }
         tb.retI16(0);
     });
     reg("GetCtlValue", handlerTable_["GetControlValue"]);
     reg("SetControlValue", [](PPCToolbox& tb) {
-        uint32_t h = tb.argU32(0); int16_t v = tb.argI16(1);
-        for (auto& c : tb.controls_) if (c.handle == h) { c.value = v; tb.drawControl(c); break; }
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) {
+            c->value = static_cast<int16_t>(std::clamp<int>(tb.argI16(1), c->minVal, c->maxVal));
+            tb.syncControlRecordToRam(*c);
+            tb.drawControl(*c);
+        }
     });
     reg("SetCtlValue", handlerTable_["SetControlValue"]);
+    reg("GetControlMinimum", [](PPCToolbox& tb) {
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) { tb.retI16(c->minVal); return; }
+        tb.retI16(0);
+    });
+    reg("GetCtlMin", handlerTable_["GetControlMinimum"]);
+    reg("SetControlMinimum", [](PPCToolbox& tb) {
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) {
+            c->minVal = tb.argI16(1);
+            if (c->value < c->minVal) c->value = c->minVal;
+            tb.syncControlRecordToRam(*c);
+            tb.drawControl(*c);
+        }
+    });
+    reg("SetCtlMin", handlerTable_["SetControlMinimum"]);
     reg("HiliteControl", [](PPCToolbox& tb) {
-        uint32_t h = tb.argU32(0); uint8_t hs = static_cast<uint8_t>(tb.argU32(1));
-        for (auto& c : tb.controls_) if (c.handle == h) { c.hilite = hs; tb.drawControl(c); break; }
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) {
+            c->hilite = static_cast<uint8_t>(tb.argU32(1));
+            tb.syncControlRecordToRam(*c);
+            tb.drawControl(*c);
+        }
     });
     reg("ShowControl", [](PPCToolbox& tb) {
-        uint32_t h = tb.argU32(0);
-        for (auto& c : tb.controls_) if (c.handle == h) { c.visible = true; tb.drawControl(c); break; }
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) {
+            c->visible = true;
+            tb.syncControlRecordToRam(*c);
+            tb.drawControl(*c);
+        }
     });
     reg("HideControl", [](PPCToolbox& tb) {
-        uint32_t h = tb.argU32(0);
-        for (auto& c : tb.controls_) if (c.handle == h) { c.visible = false; break; }
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) {
+            c->visible = false;
+            tb.syncControlRecordToRam(*c);
+        }
     });
     reg("GetControlMaximum", [](PPCToolbox& tb) {
-        uint32_t h = tb.argU32(0);
-        for (const auto& c : tb.controls_) if (c.handle == h) { tb.retI16(c.maxVal); return; }
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) { tb.retI16(c->maxVal); return; }
         tb.retI16(1);
     });
+    reg("GetCtlMax", handlerTable_["GetControlMaximum"]);
     reg("SetControlMaximum", [](PPCToolbox& tb) {
-        uint32_t h = tb.argU32(0); int16_t v = tb.argI16(1);
-        for (auto& c : tb.controls_) if (c.handle == h) { c.maxVal = v; break; }
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) {
+            c->maxVal = tb.argI16(1);
+            if (c->value > c->maxVal) c->value = c->maxVal;
+            tb.syncControlRecordToRam(*c);
+            tb.drawControl(*c);
+        }
+    });
+    reg("SetCtlMax", handlerTable_["SetControlMaximum"]);
+    reg("SetControlAction", [](PPCToolbox& tb) {
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) {
+            c->actionProc = tb.argU32(1);
+            tb.syncControlRecordToRam(*c);
+        }
+    });
+    reg("GetControlAction", [](PPCToolbox& tb) {
+        auto* c = tb.findControlByHandle(tb.argU32(0));
+        tb.retU32(c ? c->actionProc : 0u);
     });
     reg("MoveControl", [](PPCToolbox& tb) {
-        uint32_t h = tb.argU32(0); int16_t x = tb.argI16(1), y = tb.argI16(2);
-        for (auto& c : tb.controls_) if (c.handle == h) {
-            int16_t w = static_cast<int16_t>(c.rect.width()), ht = static_cast<int16_t>(c.rect.height());
-            c.rect = {y, x, static_cast<int16_t>(y + ht), static_cast<int16_t>(x + w)};
-            break;
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) {
+            int16_t x = tb.argI16(1), y = tb.argI16(2);
+            int16_t w = static_cast<int16_t>(c->rect.width()), ht = static_cast<int16_t>(c->rect.height());
+            c->rect = {y, x, static_cast<int16_t>(y + ht), static_cast<int16_t>(x + w)};
+            tb.syncControlRecordToRam(*c);
         }
     });
     reg("SizeControl", [](PPCToolbox& tb) {
-        uint32_t h = tb.argU32(0); int16_t w = tb.argI16(1), ht = tb.argI16(2);
-        for (auto& c : tb.controls_) if (c.handle == h) {
-            c.rect.right = static_cast<int16_t>(c.rect.left + w);
-            c.rect.bottom = static_cast<int16_t>(c.rect.top + ht);
-            break;
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) {
+            int16_t w = tb.argI16(1), ht = tb.argI16(2);
+            c->rect.right = static_cast<int16_t>(c->rect.left + w);
+            c->rect.bottom = static_cast<int16_t>(c->rect.top + ht);
+            tb.syncControlRecordToRam(*c);
         }
     });
     reg("SetControlTitle", [](PPCToolbox& tb) {
-        uint32_t h = tb.argU32(0); std::string t = tb.mem_.readPString(tb.argU32(1));
-        for (auto& c : tb.controls_) if (c.handle == h) { c.title = t; tb.drawControl(c); break; }
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) {
+            c->title = tb.mem_.readPString(tb.argU32(1));
+            tb.drawControl(*c);
+        }
+    });
+    reg("GetControlTitle", [](PPCToolbox& tb) {
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) {
+            if (tb.argU32(1)) tb.mem_.writePString(tb.argU32(1), c->title);
+        }
+    });
+    reg("GetControlReference", [](PPCToolbox& tb) {
+        auto* c = tb.findControlByHandle(tb.argU32(0));
+        tb.retU32(c ? c->refCon : 0u);
+    });
+    reg("SetControlReference", [](PPCToolbox& tb) {
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) {
+            c->refCon = tb.argU32(1);
+            tb.syncControlRecordToRam(*c);
+        }
+    });
+    reg("TestControl", [](PPCToolbox& tb) {
+        auto* c = tb.findControlByHandle(tb.argU32(0));
+        tb.retI16(c ? tb.hitTestControlPart(*c, unpackPoint(tb.argU32(1))) : 0);
     });
     reg("FindControl", [](PPCToolbox& tb) {
         MacPoint pt = unpackPoint(tb.argU32(0)); uint32_t win = tb.argU32(1); uint32_t outH = tb.argU32(2);
         if (outH) tb.mem_.write32(outH, 0u);
-        for (const auto& c : tb.controls_) {
-            if (c.visible && c.windowPtr == win && c.rect.contains(pt.h, pt.v)) {
-                if (outH) tb.mem_.write32(outH, c.handle);
-                tb.retI16(10); // inButton
+        for (auto it = tb.controls_.rbegin(); it != tb.controls_.rend(); ++it) {
+            if (it->windowPtr != win) continue;
+            int16_t part = tb.hitTestControlPart(*it, pt);
+            if (part != 0) {
+                if (outH) tb.mem_.write32(outH, it->handle);
+                tb.retI16(part);
                 return;
             }
         }
@@ -4294,9 +5570,245 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("GetDefaultOutputVolume", [](PPCToolbox& tb) { if (tb.argU32(0)) tb.mem_.write32(tb.argU32(0), tb.outputVolume_); tb.retI16(0); });
     reg("SetDefaultOutputVolume", [](PPCToolbox& tb) { tb.outputVolume_ = tb.argU32(0); tb.retI16(0); });
 
-    // ---- DrawSprocket / Appearance / AppleEvents / CFM ----
-    reg("RegisterAppearanceClient",   [](PPCToolbox& tb) { tb.retI16(0); });
-    reg("UnregisterAppearanceClient", [](PPCToolbox& tb) { tb.retI16(0); });
+    // ---- AppearanceLib Platinum Controls, Theme Drawing & Window/Control 2.0 ----
+    reg("RegisterAppearanceClient", [](PPCToolbox& tb) { tb.appearanceRegistered_ = true; tb.retI16(0); });
+    reg("UnregisterAppearanceClient", [](PPCToolbox& tb) { tb.appearanceRegistered_ = false; tb.retI16(0); });
+    reg("IsAppearanceClient", [](PPCToolbox& tb) { tb.retBool(tb.appearanceRegistered_); });
+    reg("GetThemeMetric", [](PPCToolbox& tb) {
+        uint32_t metric = tb.argU32(0);
+        uint32_t outPtr = tb.argU32(1);
+        int32_t val = 16;
+        switch (metric) {
+            case 0:  val = 16; break; // kThemeMetricScrollBarWidth
+            case 1:  val = 12; break; // kThemeMetricSmallScrollBarWidth
+            case 2:  val = 12; break; // kThemeMetricCheckBoxHeight
+            case 3:  val = 12; break; // kThemeMetricRadioButtonHeight
+            case 6:  val = 20; break; // kThemeMetricPushButtonHeight
+            case 7:  val = 19; break; // kThemeMetricTitleBarControlsHeight
+            case 8:  val = 2;  break; // kThemeMetricFocusRectOutset
+            case 9:  val = 4;  break; // kThemeMetricEditTextWhitespace
+            case 10: val = 2;  break; // kThemeMetricEditTextFrameOutset
+            case 11: val = 1;  break; // kThemeMetricListBoxFrameOutset
+            default: val = 16; break;
+        }
+        if (outPtr) tb.mem_.write32(outPtr, static_cast<uint32_t>(val));
+        tb.retI32(0);
+    });
+    reg("GetThemeBrushAsColor", [](PPCToolbox& tb) {
+        int16_t brush = tb.argI16(0);
+        uint32_t outColor = tb.argU32(3);
+        MacRGB16 rgb{0xDDDD, 0xDDDD, 0xDDDD}; // Classic Platinum gray
+        switch (brush) {
+            case 1:  case 3:  rgb = {0xDDDD, 0xDDDD, 0xDDDD}; break; // Dialog / Alert active bg
+            case 2:  case 4:  rgb = {0xEEEE, 0xEEEE, 0xEEEE}; break; // Dialog inactive bg
+            case 5:           rgb = {0xE4E4, 0xE4E4, 0xF0F0}; break; // Window header active
+            case 6:           rgb = {0xF2F2, 0xF2F2, 0xF6F6}; break; // Window header inactive
+            case 15:          rgb = {0xFFFF, 0xFFFF, 0xFFFF}; break; // Document white
+            case 16:          rgb = {0x0000, 0x0000, 0x0000}; break; // Black
+            case 17:          rgb = {0x6666, 0x9999, 0xFFFF}; break; // Focus accent blue
+            default:          rgb = {0xDDDD, 0xDDDD, 0xDDDD}; break;
+        }
+        if (outColor) writeMacRGB(tb.mem_, outColor, rgb);
+        tb.retI32(0);
+    });
+    reg("SetThemePen", [](PPCToolbox& tb) {
+        int16_t brush = tb.argI16(0);
+        MacRGB16 c = (brush == 16) ? MacRGB16{0, 0, 0} : MacRGB16{0x4444, 0x4444, 0x5555};
+        tb.cqd_.setRGBForeColor(tb.currentPort_, c);
+        tb.retI32(0);
+    });
+    reg("SetThemeBackground", [](PPCToolbox& tb) {
+        int16_t brush = tb.argI16(0);
+        MacRGB16 c = (brush == 15) ? MacRGB16{0xFFFF, 0xFFFF, 0xFFFF} : MacRGB16{0xDDDD, 0xDDDD, 0xDDDD};
+        tb.cqd_.setRGBBackColor(tb.currentPort_, c);
+        tb.retI32(0);
+    });
+    reg("SetThemeWindowBackground", [](PPCToolbox& tb) {
+        uint32_t win = tb.argU32(0);
+        int16_t brush = tb.argI16(1);
+        MacRGB16 c = (brush == 15) ? MacRGB16{0xFFFF, 0xFFFF, 0xFFFF} : MacRGB16{0xDDDD, 0xDDDD, 0xDDDD};
+        if (win) tb.cqd_.setRGBBackColor(win, c);
+        tb.retI32(0);
+    });
+    reg("DrawThemeWindowHeader", [](PPCToolbox& tb) {
+        MacRect r = tb.mem_.readRect(tb.argU32(0));
+        uint32_t state = tb.argU32(1); // 1 = active
+        GrafState saved = tb.qd_.state();
+        tb.qd_.penNormal();
+        tb.qd_.fillRectRGB(r, (state == 1u) ? RGBColor{221, 221, 228} : RGBColor{238, 238, 242});
+        tb.qd_.setForeColor({255, 255, 255});
+        tb.qd_.moveTo(r.left, r.top); tb.qd_.lineTo(static_cast<int16_t>(r.right - 1), r.top);
+        tb.qd_.setForeColor({80, 80, 96});
+        tb.qd_.moveTo(r.left, static_cast<int16_t>(r.bottom - 1));
+        tb.qd_.lineTo(static_cast<int16_t>(r.right - 1), static_cast<int16_t>(r.bottom - 1));
+        tb.qd_.state() = saved;
+        tb.retI32(0);
+    });
+    reg("DrawThemePlacard", [](PPCToolbox& tb) {
+        MacRect r = tb.mem_.readRect(tb.argU32(0));
+        uint32_t state = tb.argU32(1);
+        GrafState saved = tb.qd_.state();
+        tb.qd_.penNormal();
+        tb.qd_.fillRectRGB(r, (state == 1u) ? RGBColor{224, 224, 232} : RGBColor{240, 240, 244});
+        tb.qd_.setForeColor({0, 0, 0});
+        tb.qd_.frameRect(r);
+        tb.qd_.setForeColor({255, 255, 255});
+        tb.qd_.moveTo(static_cast<int16_t>(r.left + 1), static_cast<int16_t>(r.top + 1));
+        tb.qd_.lineTo(static_cast<int16_t>(r.right - 2), static_cast<int16_t>(r.top + 1));
+        tb.qd_.state() = saved;
+        tb.retI32(0);
+    });
+    reg("DrawThemeButton", [](PPCToolbox& tb) {
+        MacRect r = tb.mem_.readRect(tb.argU32(0));
+        uint16_t kind = tb.argU16(1);
+        uint32_t infoPtr = tb.argU32(2);
+        bool pressed = false;
+        bool checked = false;
+        if (infoPtr) {
+            uint32_t state = tb.mem_.read32(infoPtr + 0u);
+            uint16_t val   = tb.mem_.read16(infoPtr + 4u);
+            pressed = (state == 2u || state == 3u);
+            checked = (val != 0u);
+        }
+        if (kind == 1u || kind == 2u) { // checkbox / radio
+            tb.qd_.drawCheckbox(r.left, r.top, "", checked);
+        } else {
+            tb.qd_.drawButton(r, "", false, pressed);
+        }
+        tb.retI32(0);
+    });
+    reg("DrawThemeListBoxFrame", [](PPCToolbox& tb) {
+        MacRect r = tb.mem_.readRect(tb.argU32(0));
+        GrafState saved = tb.qd_.state();
+        tb.qd_.penNormal();
+        tb.qd_.setForeColor({0, 0, 0});
+        tb.qd_.frameRect(r);
+        tb.qd_.state() = saved;
+        tb.retI32(0);
+    });
+    reg("DrawThemeFocusRect", [](PPCToolbox& tb) {
+        MacRect r = tb.mem_.readRect(tb.argU32(0));
+        bool hasFocus = tb.argBool(1);
+        GrafState saved = tb.qd_.state();
+        tb.qd_.penNormal();
+        tb.qd_.state().penW = 2; tb.qd_.state().penH = 2;
+        tb.qd_.setForeColor(hasFocus ? RGBColor{102, 153, 255} : RGBColor{221, 221, 221});
+        MacRect outer = {static_cast<int16_t>(r.top - 2), static_cast<int16_t>(r.left - 2),
+                         static_cast<int16_t>(r.bottom + 2), static_cast<int16_t>(r.right + 2)};
+        tb.qd_.frameRect(outer);
+        tb.qd_.state() = saved;
+        tb.retI32(0);
+    });
+    reg("DrawThemeSeparator", [](PPCToolbox& tb) {
+        MacRect r = tb.mem_.readRect(tb.argU32(0));
+        GrafState saved = tb.qd_.state();
+        tb.qd_.penNormal();
+        tb.qd_.setForeColor({136, 136, 148});
+        tb.qd_.moveTo(r.left, r.top); tb.qd_.lineTo(static_cast<int16_t>(r.right - 1), r.top);
+        tb.qd_.setForeColor({255, 255, 255});
+        tb.qd_.moveTo(r.left, static_cast<int16_t>(r.top + 1)); tb.qd_.lineTo(static_cast<int16_t>(r.right - 1), static_cast<int16_t>(r.top + 1));
+        tb.qd_.state() = saved;
+        tb.retI32(0);
+    });
+    reg("DrawThemePrimaryGroup", [](PPCToolbox& tb) {
+        MacRect r = tb.mem_.readRect(tb.argU32(0));
+        GrafState saved = tb.qd_.state();
+        tb.qd_.penNormal();
+        tb.qd_.setForeColor({136, 136, 148});
+        tb.qd_.frameRect(r);
+        tb.qd_.state() = saved;
+        tb.retI32(0);
+    });
+    reg("CreateRootControl", [](PPCToolbox& tb) {
+        uint32_t win = tb.argU32(0); uint32_t outPtr = tb.argU32(1);
+        auto* w = tb.findWindow(win);
+        if (!w) { tb.retI16(-5600); return; }
+        if (!w->rootControl) {
+            PPCControl root;
+            root.windowPtr = win;
+            root.rect      = {0, 0, static_cast<int16_t>(w->contentRect.height()),
+                              static_cast<int16_t>(w->contentRect.width())};
+            root.visible   = false;
+            root.procID    = 1024; // root container
+            root.handle    = tb.mem_.newHandle(48u, true);
+            tb.syncControlRecordToRam(root);
+            w->rootControl = root.handle;
+            tb.controls_.push_back(std::move(root));
+        }
+        if (outPtr) tb.mem_.write32(outPtr, w->rootControl);
+        tb.retI16(0);
+    });
+    reg("GetRootControl", [](PPCToolbox& tb) {
+        auto* w = tb.findWindow(tb.argU32(0));
+        uint32_t outPtr = tb.argU32(1);
+        if (outPtr) tb.mem_.write32(outPtr, w ? w->rootControl : 0u);
+        tb.retI16((w && w->rootControl) ? 0 : -30580);
+    });
+    reg("EmbedControl", [](PPCToolbox& tb) {
+        auto* child = tb.findControlByHandle(tb.argU32(0));
+        uint32_t container = tb.argU32(1);
+        if (child) { child->parentControl = container; tb.retI16(0); }
+        else       { tb.retI16(-30580); }
+    });
+    reg("SetControlVisibility", [](PPCToolbox& tb) {
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) {
+            c->visible = tb.argBool(1);
+            tb.syncControlRecordToRam(*c);
+            if (c->visible && tb.argBool(2)) tb.drawControl(*c);
+            tb.retI16(0);
+        } else { tb.retI16(-30580); }
+    });
+    reg("IsControlVisible", [](PPCToolbox& tb) {
+        auto* c = tb.findControlByHandle(tb.argU32(0));
+        tb.retBool(c ? c->visible : false);
+    });
+    reg("ActivateControl", [](PPCToolbox& tb) {
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) {
+            c->active = true; if (c->hilite == 255) c->hilite = 0;
+            tb.syncControlRecordToRam(*c); tb.drawControl(*c);
+            tb.retI16(0);
+        } else { tb.retI16(-30580); }
+    });
+    reg("DeactivateControl", [](PPCToolbox& tb) {
+        if (auto* c = tb.findControlByHandle(tb.argU32(0))) {
+            c->active = false; c->hilite = 255;
+            tb.syncControlRecordToRam(*c); tb.drawControl(*c);
+            tb.retI16(0);
+        } else { tb.retI16(-30580); }
+    });
+    reg("IsControlActive", [](PPCToolbox& tb) {
+        auto* c = tb.findControlByHandle(tb.argU32(0));
+        tb.retBool(c ? (c->active && c->hilite != 255) : false);
+    });
+    reg("GetControlBounds", [](PPCToolbox& tb) {
+        auto* c = tb.findControlByHandle(tb.argU32(0));
+        uint32_t outRect = tb.argU32(1);
+        if (c && outRect) tb.mem_.writeRect(outRect, c->rect);
+        tb.retU32(outRect);
+    });
+    reg("SetControlBounds", [](PPCToolbox& tb) {
+        if (auto* c = tb.findControlByHandle(tb.argU32(0)); c && tb.argU32(1)) {
+            c->rect = tb.mem_.readRect(tb.argU32(1));
+            tb.syncControlRecordToRam(*c);
+        }
+    });
+    reg("GetControlData", [](PPCToolbox& tb) {
+        if (tb.argU32(5)) tb.mem_.write32(tb.argU32(5), 0u);
+        tb.retI16(0);
+    });
+    reg("SetControlData", [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("IsWindowCollapsed", [](PPCToolbox& tb) {
+        auto* w = tb.findWindow(tb.argU32(0));
+        tb.retBool(w ? w->collapsed : false);
+    });
+    reg("CollapseWindow", [](PPCToolbox& tb) {
+        if (auto* w = tb.findWindow(tb.argU32(0))) {
+            w->collapsed = tb.argBool(1);
+            if (w->visible) tb.drawWindowChrome(*w, tb.frontWindow() == w, false);
+            tb.retI32(0);
+        } else { tb.retI32(-5600); }
+    });
+    reg("SetWindowProxyCreatorAndType", [](PPCToolbox& tb) { tb.retI32(0); });
     reg("AEInstallEventHandler", [](PPCToolbox& tb) {
         uint32_t evClass = tb.argU32(0), evID = tb.argU32(1);
         uint64_t k = (static_cast<uint64_t>(evClass) << 32) | evID;

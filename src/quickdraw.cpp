@@ -244,6 +244,9 @@ void QuickDraw::syncResolution() {
 void QuickDraw::reset() {
     st_ = GrafState{};
     target_ = PortSurface{};
+    rgnRecording_ = false;
+    rgnRecBands_.clear();
+    rgnRecEdges_.clear();
     syncResolution();
 }
 
@@ -1077,6 +1080,9 @@ void QuickDraw::lineTo(int16_t x2, int16_t y2) {
     int y1 = st_.penLoc.v;
     st_.penLoc.h = x2;
     st_.penLoc.v = y2;
+    if (rgnRecording_ && y1 != y2) {
+        rgnRecEdges_.push_back({{static_cast<int16_t>(y1), static_cast<int16_t>(x1)}, {y2, x2}});
+    }
     if (st_.pnVis < 0) return;
 
     // Fast path for horizontal and vertical lines (very common in UI frames & borders!)
@@ -1156,6 +1162,11 @@ void QuickDraw::invertRect(const MacRect& r) {
 
 void QuickDraw::frameRect(const MacRect& r) {
     if (r.empty()) return;
+    if (rgnRecording_) {
+        recordRgnBand(r.top, r.bottom, r.left, r.right);
+        if (st_.pnVis < 0) return;
+    }
+    if (st_.pnVis < 0) return;
     int pw = std::max<int>(1, st_.penW);
     int ph = std::max<int>(1, st_.penH);
     paintRect({r.top, r.left, static_cast<int16_t>(std::min<int>(r.bottom, r.top + ph)), r.right});
@@ -1251,6 +1262,24 @@ void QuickDraw::frameRoundRect(const MacRect& r, int16_t ovalW, int16_t ovalH) {
     if (r.empty()) return;
     int rx = std::min<int>(std::max<int>(0, ovalW) / 2, r.width() / 2);
     int ry = std::min<int>(std::max<int>(0, ovalH) / 2, r.height() / 2);
+    if (rgnRecording_) {
+        std::vector<RgnBand> tmp;
+        for (int y = r.top; y < r.bottom; ++y) {
+            int ox0 = 0, ox1 = 0;
+            if (roundRectSpanForRow(y, r, rx, ry, ox0, ox1) && ox0 < ox1) {
+                if (!tmp.empty() && tmp.back().y1 == y && tmp.back().xs.size() == 2 &&
+                    tmp.back().xs[0] == ox0 && tmp.back().xs[1] == ox1) {
+                    tmp.back().y1 = static_cast<int16_t>(y + 1);
+                } else {
+                    tmp.push_back({static_cast<int16_t>(y), static_cast<int16_t>(y + 1),
+                                   {static_cast<int16_t>(ox0), static_cast<int16_t>(ox1)}});
+                }
+            }
+        }
+        recordRgnBands(tmp);
+        if (st_.pnVis < 0) return;
+    }
+    if (st_.pnVis < 0) return;
     int pw = std::max<int>(1, st_.penW);
     int ph = std::max<int>(1, st_.penH);
     MacRect inner = {
@@ -1307,6 +1336,24 @@ void QuickDraw::invertOval(const MacRect& r) {
 
 void QuickDraw::frameOval(const MacRect& r) {
     if (r.empty()) return;
+    if (rgnRecording_) {
+        std::vector<RgnBand> tmp;
+        for (int y = r.top; y < r.bottom; ++y) {
+            int ox0 = 0, ox1 = 0;
+            if (ovalSpanForRow(y, r, ox0, ox1) && ox0 < ox1) {
+                if (!tmp.empty() && tmp.back().y1 == y && tmp.back().xs.size() == 2 &&
+                    tmp.back().xs[0] == ox0 && tmp.back().xs[1] == ox1) {
+                    tmp.back().y1 = static_cast<int16_t>(y + 1);
+                } else {
+                    tmp.push_back({static_cast<int16_t>(y), static_cast<int16_t>(y + 1),
+                                   {static_cast<int16_t>(ox0), static_cast<int16_t>(ox1)}});
+                }
+            }
+        }
+        recordRgnBands(tmp);
+        if (st_.pnVis < 0) return;
+    }
+    if (st_.pnVis < 0) return;
     int pw = std::max<int>(1, st_.penW);
     int ph = std::max<int>(1, st_.penH);
     MacRect inner = {
@@ -1413,8 +1460,634 @@ void QuickDraw::fillArc(const MacRect& r, int16_t startAngle, int16_t arcAngle, 
 }
 
 // =========================================================================
-// Region Rasterizer & Primitives (Rectangular + Full Inversion-Point Format)
+// Authentic Complex Mac Region Scanline-Inversion Engine & Primitives
 // =========================================================================
+
+namespace {
+
+inline int16_t clampMacCoord(int32_t v) {
+    return static_cast<int16_t>(std::clamp<int32_t>(v, -32767, 32766));
+}
+
+void xorSortedInt16(const std::vector<int16_t>& a, const std::vector<int16_t>& b,
+                    std::vector<int16_t>& out) {
+    out.clear();
+    out.reserve(a.size() + b.size());
+    size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size()) {
+        if (a[i] < b[j])      out.push_back(a[i++]);
+        else if (b[j] < a[i]) out.push_back(b[j++]);
+        else                  { ++i; ++j; }
+    }
+    while (i < a.size()) out.push_back(a[i++]);
+    while (j < b.size()) out.push_back(b[j++]);
+}
+
+void combineSpanLists(const std::vector<int16_t>& a, const std::vector<int16_t>& b,
+                      QuickDraw::RgnBoolOp op, std::vector<int16_t>& out) {
+    out.clear();
+    if (a.empty() && b.empty()) return;
+
+    std::vector<int16_t> pts;
+    pts.reserve(a.size() + b.size());
+    size_t ia = 0, ib = 0;
+    while (ia < a.size() && ib < b.size()) {
+        if (a[ia] < b[ib]) {
+            if (pts.empty() || pts.back() != a[ia]) pts.push_back(a[ia]);
+            ++ia;
+        } else if (b[ib] < a[ia]) {
+            if (pts.empty() || pts.back() != b[ib]) pts.push_back(b[ib]);
+            ++ib;
+        } else {
+            if (pts.empty() || pts.back() != a[ia]) pts.push_back(a[ia]);
+            ++ia; ++ib;
+        }
+    }
+    while (ia < a.size()) { if (pts.empty() || pts.back() != a[ia]) pts.push_back(a[ia]); ++ia; }
+    while (ib < b.size()) { if (pts.empty() || pts.back() != b[ib]) pts.push_back(b[ib]); ++ib; }
+
+    ia = 0; ib = 0;
+    bool inA = false, inB = false, inOut = false;
+    for (int16_t x : pts) {
+        while (ia < a.size() && a[ia] == x) { inA = !inA; ++ia; }
+        while (ib < b.size() && b[ib] == x) { inB = !inB; ++ib; }
+        bool want = false;
+        switch (op) {
+            case QuickDraw::RgnBoolOp::Union: want = inA || inB;  break;
+            case QuickDraw::RgnBoolOp::Sect:  want = inA && inB;  break;
+            case QuickDraw::RgnBoolOp::Diff:  want = inA && !inB; break;
+            case QuickDraw::RgnBoolOp::Xor:   want = (inA != inB); break;
+        }
+        if (want != inOut) {
+            out.push_back(x);
+            inOut = want;
+        }
+    }
+    if (out.size() & 1u) out.pop_back();
+}
+
+void normalizeBands(std::vector<QuickDraw::RgnBand>& bands) {
+    std::vector<QuickDraw::RgnBand> clean;
+    clean.reserve(bands.size());
+    for (auto& b : bands) {
+        if (b.y0 >= b.y1 || b.xs.size() < 2) continue;
+        if (!clean.empty() && clean.back().y1 == b.y0 && clean.back().xs == b.xs) {
+            clean.back().y1 = b.y1;
+        } else {
+            clean.push_back(std::move(b));
+        }
+    }
+    bands.swap(clean);
+}
+
+std::vector<QuickDraw::RgnBand> insetBands1D(const std::vector<QuickDraw::RgnBand>& in, int16_t d) {
+    if (d == 0 || in.empty()) return in;
+    std::vector<QuickDraw::RgnBand> out;
+    out.reserve(in.size());
+    for (const auto& b : in) {
+        std::vector<int16_t> xs;
+        if (d > 0) {
+            for (size_t i = 0; i + 1 < b.xs.size(); i += 2) {
+                int32_t x0 = static_cast<int32_t>(b.xs[i]) + d;
+                int32_t x1 = static_cast<int32_t>(b.xs[i + 1]) - d;
+                if (x0 < x1) {
+                    xs.push_back(clampMacCoord(x0));
+                    xs.push_back(clampMacCoord(x1));
+                }
+            }
+        } else {
+            // Negative inset expands spans and merges overlapping/adjacent intervals
+            for (size_t i = 0; i + 1 < b.xs.size(); i += 2) {
+                int16_t x0 = clampMacCoord(static_cast<int32_t>(b.xs[i]) + d);
+                int16_t x1 = clampMacCoord(static_cast<int32_t>(b.xs[i + 1]) - d);
+                if (x0 >= x1) continue;
+                if (!xs.empty() && x0 <= xs.back()) {
+                    xs.back() = std::max(xs.back(), x1);
+                } else {
+                    xs.push_back(x0);
+                    xs.push_back(x1);
+                }
+            }
+        }
+        if (!xs.empty()) {
+            if (!out.empty() && out.back().y1 == b.y0 && out.back().xs == xs) {
+                out.back().y1 = b.y1;
+            } else {
+                out.push_back({b.y0, b.y1, std::move(xs)});
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<QuickDraw::RgnBand> transposeBands(const std::vector<QuickDraw::RgnBand>& in) {
+    if (in.empty()) return {};
+    std::vector<int16_t> allX;
+    for (const auto& b : in) {
+        allX.insert(allX.end(), b.xs.begin(), b.xs.end());
+    }
+    std::sort(allX.begin(), allX.end());
+    allX.erase(std::unique(allX.begin(), allX.end()), allX.end());
+    if (allX.size() < 2) return {};
+
+    std::vector<QuickDraw::RgnBand> out;
+    for (size_t k = 0; k + 1 < allX.size(); ++k) {
+        int16_t x0 = allX[k];
+        int16_t x1 = allX[k + 1];
+        if (x0 >= x1) continue;
+        std::vector<int16_t> ys;
+        for (const auto& b : in) {
+            bool covered = false;
+            for (size_t i = 0; i + 1 < b.xs.size(); i += 2) {
+                if (b.xs[i] <= x0 && x1 <= b.xs[i + 1]) { covered = true; break; }
+                if (b.xs[i] > x0) break;
+            }
+            if (covered) {
+                if (!ys.empty() && ys.back() == b.y0) {
+                    ys.back() = b.y1;
+                } else {
+                    ys.push_back(b.y0);
+                    ys.push_back(b.y1);
+                }
+            }
+        }
+        if (!ys.empty()) {
+            if (!out.empty() && out.back().y1 == x0 && out.back().xs == ys) {
+                out.back().y1 = x1;
+            } else {
+                out.push_back({x0, x1, std::move(ys)});
+            }
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+std::vector<QuickDraw::RgnBand> QuickDraw::decodeRegionBytes(const uint8_t* rgnData, size_t rgnLen) {
+    std::vector<RgnBand> bands;
+    if (!rgnData || rgnLen < 10) return bands;
+    auto rd16 = [&](size_t off) -> int16_t {
+        return static_cast<int16_t>((static_cast<uint16_t>(rgnData[off]) << 8) | rgnData[off + 1]);
+    };
+    uint16_t rgnSize = static_cast<uint16_t>(rd16(0));
+    MacRect bbox = {rd16(2), rd16(4), rd16(6), rd16(8)};
+    if (bbox.empty() || rgnSize < 10) return bands;
+
+    if (rgnSize == 10 || rgnLen < 12) {
+        bands.push_back({bbox.top, bbox.bottom, {bbox.left, bbox.right}});
+        return bands;
+    }
+
+    size_t limit = std::min<size_t>(rgnLen, rgnSize);
+    size_t pos = 10;
+    std::vector<int16_t> activeX, nextX, rowToggle;
+    int16_t prevY = bbox.top;
+    bool havePrevY = false;
+
+    while (pos + 2 <= limit) {
+        int16_t y = rd16(pos);
+        pos += 2;
+        if (y == 0x7FFF) break;
+
+        if (havePrevY && !activeX.empty()) {
+            int16_t y0 = std::max(prevY, bbox.top);
+            int16_t y1 = std::min(y, bbox.bottom);
+            if (y0 < y1) {
+                std::vector<int16_t> clipped;
+                for (size_t i = 0; i + 1 < activeX.size(); i += 2) {
+                    int16_t x0 = std::max(activeX[i], bbox.left);
+                    int16_t x1 = std::min(activeX[i + 1], bbox.right);
+                    if (x0 < x1) {
+                        clipped.push_back(x0);
+                        clipped.push_back(x1);
+                    }
+                }
+                if (!clipped.empty()) {
+                    if (!bands.empty() && bands.back().y1 == y0 && bands.back().xs == clipped) {
+                        bands.back().y1 = y1;
+                    } else {
+                        bands.push_back({y0, y1, std::move(clipped)});
+                    }
+                }
+            }
+        }
+
+        rowToggle.clear();
+        while (pos + 2 <= limit) {
+            int16_t x = rd16(pos);
+            pos += 2;
+            if (x == 0x7FFF) break;
+            rowToggle.push_back(x);
+        }
+        std::sort(rowToggle.begin(), rowToggle.end());
+        xorSortedInt16(activeX, rowToggle, nextX);
+        activeX.swap(nextX);
+        prevY = y;
+        havePrevY = true;
+    }
+    return bands;
+}
+
+std::vector<uint8_t> QuickDraw::encodeRegionBytes(const std::vector<RgnBand>& rawBands) {
+    std::vector<RgnBand> bands = rawBands;
+    normalizeBands(bands);
+
+    auto pushBE16 = [](std::vector<uint8_t>& v, int16_t val) {
+        uint16_t u = static_cast<uint16_t>(val);
+        v.push_back(static_cast<uint8_t>(u >> 8));
+        v.push_back(static_cast<uint8_t>(u & 0xFF));
+    };
+
+    std::vector<uint8_t> out;
+    if (bands.empty()) {
+        out.reserve(10);
+        pushBE16(out, 10);
+        pushBE16(out, 0); pushBE16(out, 0); pushBE16(out, 0); pushBE16(out, 0);
+        return out;
+    }
+
+    // Automatically simplify pure single-rectangle regions to 10 bytes (authentic Classic Mac OS!)
+    if (bands.size() == 1 && bands[0].xs.size() == 2) {
+        out.reserve(10);
+        pushBE16(out, 10);
+        pushBE16(out, bands[0].y0);
+        pushBE16(out, bands[0].xs[0]);
+        pushBE16(out, bands[0].y1);
+        pushBE16(out, bands[0].xs[1]);
+        return out;
+    }
+
+    int16_t minY = bands.front().y0;
+    int16_t maxY = bands.back().y1;
+    int16_t minX = bands.front().xs.front();
+    int16_t maxX = bands.front().xs.back();
+    std::vector<int16_t> ys;
+    ys.reserve(bands.size() * 2);
+    for (const auto& b : bands) {
+        minX = std::min(minX, b.xs.front());
+        maxX = std::max(maxX, b.xs.back());
+        ys.push_back(b.y0);
+        ys.push_back(b.y1);
+    }
+    std::sort(ys.begin(), ys.end());
+    ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+
+    out.reserve(10 + ys.size() * 8 + 2);
+    pushBE16(out, 0); // patched with rgnSize below
+    pushBE16(out, minY);
+    pushBE16(out, minX);
+    pushBE16(out, maxY);
+    pushBE16(out, maxX);
+
+    std::vector<int16_t> curX, diff;
+    const std::vector<int16_t> emptyX;
+    size_t bi = 0;
+    for (int16_t y : ys) {
+        while (bi < bands.size() && bands[bi].y1 <= y) ++bi;
+        const std::vector<int16_t>& nextX =
+            (bi < bands.size() && bands[bi].y0 <= y && y < bands[bi].y1) ? bands[bi].xs : emptyX;
+        xorSortedInt16(curX, nextX, diff);
+        if (!diff.empty()) {
+            pushBE16(out, y);
+            for (int16_t x : diff) pushBE16(out, x);
+            pushBE16(out, 0x7FFF);
+            curX = nextX;
+        }
+    }
+    pushBE16(out, 0x7FFF);
+
+    // Classic Mac rgnSize is 16-bit; guard overflow safely by falling back to tight bbox
+    if (out.size() > 65534u) {
+        out.clear();
+        pushBE16(out, 10);
+        pushBE16(out, minY); pushBE16(out, minX); pushBE16(out, maxY); pushBE16(out, maxX);
+        return out;
+    }
+
+    uint16_t sz = static_cast<uint16_t>(out.size());
+    out[0] = static_cast<uint8_t>(sz >> 8);
+    out[1] = static_cast<uint8_t>(sz & 0xFF);
+    return out;
+}
+
+std::vector<QuickDraw::RgnBand> QuickDraw::combineRegionBands(const std::vector<RgnBand>& a,
+                                                              const std::vector<RgnBand>& b,
+                                                              RgnBoolOp op) {
+    if (a.empty()) {
+        if (op == RgnBoolOp::Union || op == RgnBoolOp::Xor) return b;
+        return {};
+    }
+    if (b.empty()) {
+        if (op == RgnBoolOp::Sect) return {};
+        return a;
+    }
+
+    std::vector<int16_t> ys;
+    ys.reserve((a.size() + b.size()) * 2);
+    for (const auto& band : a) { ys.push_back(band.y0); ys.push_back(band.y1); }
+    for (const auto& band : b) { ys.push_back(band.y0); ys.push_back(band.y1); }
+    std::sort(ys.begin(), ys.end());
+    ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+
+    std::vector<RgnBand> out;
+    std::vector<int16_t> merged;
+    const std::vector<int16_t> emptyX;
+    size_t ia = 0, ib = 0;
+
+    for (size_t k = 0; k + 1 < ys.size(); ++k) {
+        int16_t y0 = ys[k];
+        int16_t y1 = ys[k + 1];
+        if (y0 >= y1) continue;
+        while (ia < a.size() && a[ia].y1 <= y0) ++ia;
+        while (ib < b.size() && b[ib].y1 <= y0) ++ib;
+        const auto& sa = (ia < a.size() && a[ia].y0 <= y0) ? a[ia].xs : emptyX;
+        const auto& sb = (ib < b.size() && b[ib].y0 <= y0) ? b[ib].xs : emptyX;
+        combineSpanLists(sa, sb, op, merged);
+        if (!merged.empty()) {
+            if (!out.empty() && out.back().y1 == y0 && out.back().xs == merged) {
+                out.back().y1 = y1;
+            } else {
+                out.push_back({y0, y1, merged});
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<uint8_t> QuickDraw::mapRegionBytes(const uint8_t* rgnData, size_t rgnLen,
+                                               const MacRect& srcRect, const MacRect& dstRect,
+                                               int32_t originShiftX, int32_t originShiftY) {
+    auto bands = decodeRegionBytes(rgnData, rgnLen);
+    if (bands.empty() || srcRect.empty()) return encodeRegionBytes({});
+
+    int32_t sw = srcRect.width(), sh = srcRect.height();
+    int32_t dw = dstRect.width(), dh = dstRect.height();
+    auto mapX = [&](int32_t x) -> int16_t {
+        int32_t adj = x - originShiftX;
+        return clampMacCoord(dstRect.left + ((adj - srcRect.left) * dw) / sw);
+    };
+    auto mapY = [&](int32_t y) -> int16_t {
+        int32_t adj = y - originShiftY;
+        return clampMacCoord(dstRect.top + ((adj - srcRect.top) * dh) / sh);
+    };
+
+    std::vector<RgnBand> mapped;
+    mapped.reserve(bands.size());
+    for (const auto& b : bands) {
+        int16_t ny0 = mapY(b.y0);
+        int16_t ny1 = mapY(b.y1);
+        if (ny0 >= ny1) continue;
+        std::vector<int16_t> nxs;
+        nxs.reserve(b.xs.size());
+        for (size_t i = 0; i + 1 < b.xs.size(); i += 2) {
+            int16_t nx0 = mapX(b.xs[i]);
+            int16_t nx1 = mapX(b.xs[i + 1]);
+            if (nx0 < nx1) {
+                if (!nxs.empty() && nx0 <= nxs.back()) nxs.back() = std::max(nxs.back(), nx1);
+                else { nxs.push_back(nx0); nxs.push_back(nx1); }
+            }
+        }
+        if (!nxs.empty()) {
+            if (!mapped.empty() && mapped.back().y1 == ny0 && mapped.back().xs == nxs) {
+                mapped.back().y1 = ny1;
+            } else {
+                mapped.push_back({ny0, ny1, std::move(nxs)});
+            }
+        }
+    }
+    return encodeRegionBytes(mapped);
+}
+
+std::vector<QuickDraw::RgnBand> QuickDraw::decodeRegion(uint32_t rgnHandle) const {
+    if (!rgnHandle) return {};
+    uint32_t p = mem_.derefHandle(rgnHandle);
+    if (!p) return {};
+    uint16_t rgnSize = mem_.read16(p);
+    if (rgnSize < 10) return {};
+    if (rgnSize == 10) {
+        MacRect r = mem_.readRect(p + 2);
+        if (r.empty()) return {};
+        return {{r.top, r.bottom, {r.left, r.right}}};
+    }
+    const uint8_t* hostPtr = resolveHostPtr(p, rgnSize);
+    if (hostPtr) return decodeRegionBytes(hostPtr, rgnSize);
+    std::vector<uint8_t> tmp(rgnSize);
+    mem_.readBytes(p, tmp.data(), rgnSize);
+    return decodeRegionBytes(tmp.data(), tmp.size());
+}
+
+void QuickDraw::writeRegionHandle(uint32_t rgnHandle, const std::vector<RgnBand>& bands) {
+    if (!rgnHandle) return;
+    std::vector<uint8_t> bytes = encodeRegionBytes(bands);
+    if (!mem_.setHandleSize(rgnHandle, static_cast<uint32_t>(bytes.size()))) return;
+    uint32_t p = mem_.derefHandle(rgnHandle);
+    if (p && !bytes.empty()) {
+        mem_.writeBytes(p, bytes.data(), static_cast<uint32_t>(bytes.size()));
+    }
+}
+
+void QuickDraw::setEmptyRgn(uint32_t rgnHandle) {
+    writeRegionHandle(rgnHandle, {});
+}
+
+void QuickDraw::setRectRgn(uint32_t rgnHandle, int16_t left, int16_t top, int16_t right, int16_t bottom) {
+    if (left >= right || top >= bottom) {
+        writeRegionHandle(rgnHandle, {});
+    } else {
+        writeRegionHandle(rgnHandle, {{top, bottom, {left, right}}});
+    }
+}
+
+void QuickDraw::rectRgn(uint32_t rgnHandle, const MacRect& r) {
+    setRectRgn(rgnHandle, r.left, r.top, r.right, r.bottom);
+}
+
+void QuickDraw::copyRgn(uint32_t srcRgnHandle, uint32_t dstRgnHandle) {
+    if (!dstRgnHandle || srcRgnHandle == dstRgnHandle) return;
+    if (!srcRgnHandle) { setEmptyRgn(dstRgnHandle); return; }
+    uint32_t sp = mem_.derefHandle(srcRgnHandle);
+    if (!sp) { setEmptyRgn(dstRgnHandle); return; }
+    uint16_t sz = mem_.read16(sp);
+    if (sz < 10) { setEmptyRgn(dstRgnHandle); return; }
+    std::vector<uint8_t> tmp(sz);
+    mem_.readBytes(sp, tmp.data(), sz);
+    if (!mem_.setHandleSize(dstRgnHandle, sz)) return;
+    uint32_t dp = mem_.derefHandle(dstRgnHandle);
+    if (dp) mem_.writeBytes(dp, tmp.data(), sz);
+}
+
+void QuickDraw::regionOp(uint32_t srcA, uint32_t srcB, uint32_t dstRgn, RgnBoolOp op) {
+    if (!dstRgn) return;
+    auto a = decodeRegion(srcA);
+    auto b = decodeRegion(srcB);
+    auto res = combineRegionBands(a, b, op);
+    writeRegionHandle(dstRgn, res);
+}
+
+void QuickDraw::offsetRgn(uint32_t rgnHandle, int16_t dh, int16_t dv) {
+    if (!rgnHandle || (dh == 0 && dv == 0)) return;
+    auto bands = decodeRegion(rgnHandle);
+    for (auto& b : bands) {
+        b.y0 = clampMacCoord(static_cast<int32_t>(b.y0) + dv);
+        b.y1 = clampMacCoord(static_cast<int32_t>(b.y1) + dv);
+        for (auto& x : b.xs) x = clampMacCoord(static_cast<int32_t>(x) + dh);
+    }
+    writeRegionHandle(rgnHandle, bands);
+}
+
+void QuickDraw::insetRgn(uint32_t rgnHandle, int16_t dh, int16_t dv) {
+    if (!rgnHandle || (dh == 0 && dv == 0)) return;
+    auto bands = decodeRegion(rgnHandle);
+    if (bands.empty()) return;
+    if (dh != 0) bands = insetBands1D(bands, dh);
+    if (dv != 0 && !bands.empty()) {
+        bands = transposeBands(insetBands1D(transposeBands(bands), dv));
+    }
+    writeRegionHandle(rgnHandle, bands);
+}
+
+void QuickDraw::mapRgn(uint32_t rgnHandle, const MacRect& srcRect, const MacRect& dstRect) {
+    if (!rgnHandle || srcRect.empty()) return;
+    uint32_t p = mem_.derefHandle(rgnHandle);
+    if (!p) return;
+    uint16_t sz = mem_.read16(p);
+    if (sz < 10) return;
+    std::vector<uint8_t> raw(sz);
+    mem_.readBytes(p, raw.data(), sz);
+    std::vector<uint8_t> mapped = mapRegionBytes(raw.data(), raw.size(), srcRect, dstRect, 0, 0);
+    if (!mem_.setHandleSize(rgnHandle, static_cast<uint32_t>(mapped.size()))) return;
+    p = mem_.derefHandle(rgnHandle);
+    if (p && !mapped.empty()) mem_.writeBytes(p, mapped.data(), static_cast<uint32_t>(mapped.size()));
+}
+
+bool QuickDraw::ptInRgn(MacPoint pt, uint32_t rgnHandle) const {
+    auto bands = decodeRegion(rgnHandle);
+    for (const auto& b : bands) {
+        if (pt.v < b.y0) return false;
+        if (pt.v < b.y1) {
+            for (size_t i = 0; i + 1 < b.xs.size(); i += 2) {
+                if (pt.h < b.xs[i]) return false;
+                if (pt.h < b.xs[i + 1]) return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+bool QuickDraw::rectInRgn(const MacRect& r, uint32_t rgnHandle) const {
+    if (r.empty()) return false;
+    auto bands = decodeRegion(rgnHandle);
+    for (const auto& b : bands) {
+        if (b.y1 <= r.top) continue;
+        if (b.y0 >= r.bottom) break;
+        for (size_t i = 0; i + 1 < b.xs.size(); i += 2) {
+            if (b.xs[i + 1] <= r.left) continue;
+            if (b.xs[i] >= r.right) break;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool QuickDraw::emptyRgn(uint32_t rgnHandle) const {
+    return decodeRegion(rgnHandle).empty();
+}
+
+bool QuickDraw::equalRgn(uint32_t rgnA, uint32_t rgnB) const {
+    return decodeRegion(rgnA) == decodeRegion(rgnB);
+}
+
+MacRect QuickDraw::regionBBox(uint32_t rgnHandle) const {
+    if (!rgnHandle) return {0, 0, 0, 0};
+    uint32_t p = mem_.derefHandle(rgnHandle);
+    if (!p) return {0, 0, 0, 0};
+    return mem_.readRect(p + 2);
+}
+
+void QuickDraw::recordRgnBand(int16_t y0, int16_t y1, int16_t x0, int16_t x1) {
+    if (y0 >= y1 || x0 >= x1) return;
+    std::vector<RgnBand> one = {{y0, y1, {x0, x1}}};
+    rgnRecBands_ = combineRegionBands(rgnRecBands_, one, RgnBoolOp::Xor);
+}
+
+void QuickDraw::recordRgnBands(const std::vector<RgnBand>& bands) {
+    if (bands.empty()) return;
+    rgnRecBands_ = combineRegionBands(rgnRecBands_, bands, RgnBoolOp::Xor);
+}
+
+void QuickDraw::openRgn() {
+    if (!rgnRecording_) {
+        --st_.pnVis; // Classic Mac OpenRgn calls HidePen() so framed outlines do not paint to screen
+        rgnRecording_ = true;
+    }
+    rgnRecBands_.clear();
+    rgnRecEdges_.clear();
+}
+
+void QuickDraw::closeRgn(uint32_t dstRgnHandle) {
+    if (!rgnRecording_) return;
+    rgnRecording_ = false;
+    ++st_.pnVis; // Restore matching ShowPen()
+
+    std::vector<RgnBand> result = std::move(rgnRecBands_);
+    rgnRecBands_.clear();
+
+    if (!rgnRecEdges_.empty()) {
+        int32_t minY = 32767, maxY = -32768;
+        for (const auto& e : rgnRecEdges_) {
+            minY = std::min<int32_t>(minY, std::min(e.first.v, e.second.v));
+            maxY = std::max<int32_t>(maxY, std::max(e.first.v, e.second.v));
+        }
+        minY = std::max<int32_t>(minY, -16384);
+        maxY = std::min<int32_t>(maxY,  16384);
+
+        std::vector<RgnBand> edgeBands;
+        std::vector<int16_t> xs;
+        for (int32_t y = minY; y < maxY; ++y) {
+            xs.clear();
+            for (const auto& e : rgnRecEdges_) {
+                MacPoint a = e.first, b = e.second;
+                if (a.v == b.v) continue;
+                if (a.v > b.v) std::swap(a, b);
+                if (y < a.v || y >= b.v) continue;
+                int32_t ix = a.h + ((y - a.v) * (b.h - a.h)) / (b.v - a.v);
+                xs.push_back(clampMacCoord(ix));
+            }
+            if (xs.size() < 2) continue;
+            std::sort(xs.begin(), xs.end());
+            std::vector<int16_t> spans;
+            for (size_t i = 0; i + 1 < xs.size(); i += 2) {
+                if (xs[i] < xs[i + 1]) {
+                    if (!spans.empty() && xs[i] <= spans.back()) {
+                        spans.back() = std::max(spans.back(), xs[i + 1]);
+                    } else {
+                        spans.push_back(xs[i]);
+                        spans.push_back(xs[i + 1]);
+                    }
+                }
+            }
+            if (!spans.empty()) {
+                int16_t sy = static_cast<int16_t>(y);
+                int16_t sy1 = static_cast<int16_t>(y + 1);
+                if (!edgeBands.empty() && edgeBands.back().y1 == sy && edgeBands.back().xs == spans) {
+                    edgeBands.back().y1 = sy1;
+                } else {
+                    edgeBands.push_back({sy, sy1, std::move(spans)});
+                }
+            }
+        }
+        rgnRecEdges_.clear();
+        if (!edgeBands.empty()) {
+            result = combineRegionBands(result, edgeBands, RgnBoolOp::Xor);
+        }
+    }
+
+    if (dstRgnHandle) {
+        writeRegionHandle(dstRgnHandle, result);
+    }
+}
 
 void QuickDraw::rasterizeRegionBytes(const uint8_t* rgnData, size_t rgnLen,
                                      const std::function<void(int y, int x0, int x1)>& emitSpan) {
@@ -1522,6 +2195,11 @@ void QuickDraw::drawRgnImpl(uint32_t rgnHandle, const Pattern& pat, int16_t mode
 
 void QuickDraw::frameRgn(uint32_t rgnHandle) {
     if (!rgnHandle) return;
+    if (rgnRecording_) {
+        recordRgnBands(decodeRegion(rgnHandle));
+        if (st_.pnVis < 0) return;
+    }
+    if (st_.pnVis < 0) return;
     uint32_t p = mem_.derefHandle(rgnHandle);
     if (!p) return;
     uint16_t rgnSize = mem_.read16(p);
@@ -1894,57 +2572,101 @@ void QuickDraw::copyBits(uint32_t srcBaseAddr, int16_t srcRowBytes, const MacRec
 }
 
 void QuickDraw::scrollRect(const MacRect& r, int16_t dh, int16_t dv) {
-    if (r.empty()) return;
+    if (r.empty() || (dh == 0 && dv == 0)) return;
     int w = r.width();
     int h = r.height();
 
     uint32_t baseAddr; int rowBytes, pixelSize, surfW, surfH; bool isScreen;
-    if (activeSurface(baseAddr, rowBytes, pixelSize, surfW, surfH, isScreen) && pixelSize == 8) {
-        size_t need = static_cast<size_t>(w * h);
-        if (copyScratch_.size() < need) copyScratch_.resize(need);
+    if (activeSurface(baseAddr, rowBytes, pixelSize, surfW, surfH, isScreen)) {
+        if (pixelSize == 8 || pixelSize == 1 || pixelSize == 2 || pixelSize == 4) {
+            size_t need = static_cast<size_t>(w * h);
+            if (copyScratch_.size() < need) copyScratch_.resize(need);
+            for (int y = 0; y < h; ++y) {
+                int gy = r.top + y + st_.origin.v;
+                for (int x = 0; x < w; ++x) {
+                    int gx = r.left + x + st_.origin.h;
+                    copyScratch_[static_cast<size_t>(y * w + x)] = getPixelIndexSurface(gx, gy);
+                }
+            }
+            eraseRect(r);
+            for (int y = 0; y < h; ++y) {
+                int ny = y + dv;
+                if (ny < 0 || ny >= h) continue;
+                int gy = r.top + ny + st_.origin.v;
+                if (gy < st_.clipRect.top || gy >= st_.clipRect.bottom) continue;
+                for (int x = 0; x < w; ++x) {
+                    int nx = x + dh;
+                    if (nx < 0 || nx >= w) continue;
+                    int gx = r.left + nx + st_.origin.h;
+                    if (gx < st_.clipRect.left || gx >= st_.clipRect.right) continue;
+                    setPixelIndexSurface(gx, gy, copyScratch_[static_cast<size_t>(y * w + x)]);
+                }
+            }
+            if (isScreen) mem_.markVramDirty();
+            return;
+        }
+        // 16-bit or 32-bit direct RGB surface
+        std::vector<RGBColor> tmpRGB(static_cast<size_t>(w * h));
         for (int y = 0; y < h; ++y) {
-            int gy = r.top + y + st_.origin.v;
             for (int x = 0; x < w; ++x) {
-                int gx = r.left + x + st_.origin.h;
-                copyScratch_[static_cast<size_t>(y * w + x)] = getPixelIndexSurface(gx, gy);
+                tmpRGB[static_cast<size_t>(y * w + x)] = getCPixelLocal(r.left + x, r.top + y);
             }
         }
         eraseRect(r);
         for (int y = 0; y < h; ++y) {
             int ny = y + dv;
             if (ny < 0 || ny >= h) continue;
-            int gy = r.top + ny + st_.origin.v;
-            if (gy < st_.clipRect.top || gy >= st_.clipRect.bottom) continue;
             for (int x = 0; x < w; ++x) {
                 int nx = x + dh;
                 if (nx < 0 || nx >= w) continue;
-                int gx = r.left + nx + st_.origin.h;
-                if (gx < st_.clipRect.left || gx >= st_.clipRect.right) continue;
-                setPixelIndexSurface(gx, gy, copyScratch_[static_cast<size_t>(y * w + x)]);
+                RGBColor c = tmpRGB[static_cast<size_t>(y * w + x)];
+                setCPixelLocal(r.left + nx, r.top + ny, c, nearestClutIndex(c));
             }
         }
         return;
     }
 
+    // Legacy 1-bit + RGB24 framebuffer: preserve both 1-bit pixels and 24-bit colorFB_!
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
     size_t need = static_cast<size_t>(w * h);
     if (copyScratch_.size() < need) copyScratch_.resize(need);
+    std::vector<RGBColor> tmpRGB(need);
     for (int y = 0; y < h; ++y) {
+        int gy = r.top + y + st_.origin.v;
         for (int x = 0; x < w; ++x) {
-            copyScratch_[static_cast<size_t>(y * w + x)] =
-                getPixelGlobal(r.left + x + st_.origin.h, r.top + y + st_.origin.v) ? 1 : 0;
+            int gx = r.left + x + st_.origin.h;
+            copyScratch_[static_cast<size_t>(y * w + x)] = getPixelGlobal(gx, gy) ? 1 : 0;
+            if (gx >= 0 && gx < sw && gy >= 0 && gy < sh) {
+                size_t ci = static_cast<size_t>((gy * sw + gx) * 3);
+                tmpRGB[static_cast<size_t>(y * w + x)] = {colorFB_[ci], colorFB_[ci + 1], colorFB_[ci + 2]};
+            } else {
+                tmpRGB[static_cast<size_t>(y * w + x)] = st_.backColor;
+            }
         }
     }
     eraseRect(r);
     for (int y = 0; y < h; ++y) {
         int ny = y + dv;
         if (ny < 0 || ny >= h) continue;
+        int gy = r.top + ny + st_.origin.v;
+        if (gy < st_.clipRect.top || gy >= st_.clipRect.bottom || gy < 0 || gy >= sh) continue;
         for (int x = 0; x < w; ++x) {
             int nx = x + dh;
             if (nx < 0 || nx >= w) continue;
-            applyPixelMode(r.left + nx + st_.origin.h, r.top + ny + st_.origin.v,
-                           copyScratch_[static_cast<size_t>(y * w + x)] != 0, srcCopy);
+            int gx = r.left + nx + st_.origin.h;
+            if (gx < st_.clipRect.left || gx >= st_.clipRect.right || gx < 0 || gx >= sw) continue;
+            setPixelGlobal(gx, gy, copyScratch_[static_cast<size_t>(y * w + x)] != 0);
+            if (colorMode_) {
+                RGBColor c = tmpRGB[static_cast<size_t>(y * w + x)];
+                size_t ci = static_cast<size_t>((gy * sw + gx) * 3);
+                colorFB_[ci + 0] = c.r;
+                colorFB_[ci + 1] = c.g;
+                colorFB_[ci + 2] = c.b;
+            }
         }
     }
+    mem_.markDisplayDirty();
 }
 
 void QuickDraw::floodFill(const MacRect& bounds, int startX, int startY, const Pattern& pat) {

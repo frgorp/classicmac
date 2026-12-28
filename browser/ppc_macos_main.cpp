@@ -1,10 +1,11 @@
 // =========================================================================
-// MacWeb Standalone — Native PowerPC Classic Mac OS 7.5.5 - 9.2.2 Shell
+// MacWeb Standalone — Native PowerPC & 68k Classic Mac OS 7.5.5 - 9.2.2 Shell
 // =========================================================================
-// Cross-compiled with Retro68 (`powerpc-apple-macos-g++`) using:
-//   - Real Mac OS Toolbox (Windows, Menus, WaitNextEvent, GWorld + CopyBits)
-//   - Real Mac OS Control Manager & TextEdit for the browser window chrome
+// Cross-compiled with Retro68 (`powerpc-apple-macos-g++` / `m68k-apple-macos-g++`) using:
+//   - Real Mac OS Toolbox (Windows, Menus, GrowWindow/SizeWindow/DrawGrowIcon,
+//     WaitNextEvent, GWorld + CopyBits, Control Manager, and TextEdit)
 //   - Shared `macweb_core` (litehtml + QuickJS + stb_image + IWidgetFramework)
+//   - Built-in `about:console` DevTools Console/Network/DOM inspector
 //   - Open Transport networking configured at build time for either:
 //       Mode 1 (Proxy)          : -DMACWEB_NETWORK_MODE=PROXY
 //       Mode 3 (Standalone TLS) : -DMACWEB_NETWORK_MODE=STANDALONE -DMACWEB_HAS_MBEDTLS=ON
@@ -36,14 +37,60 @@
 #include <cstring>
 #include <string>
 
+enum {
+    kMenuFile      = 128,
+    kMenuEdit      = 129,
+    kMenuGo        = 130,
+    kMenuBookmarks = 131,
+    kMenuDebug     = 132
+};
+
 static void copyStrToPStr(const std::string& s, Str255 out) {
     size_t n = std::min<size_t>(s.size(), 255);
     out[0] = static_cast<unsigned char>(n);
     std::memcpy(out + 1, s.data(), n);
 }
 
+static void addMenuStr(MenuHandle m, const char* items) {
+    if (!m) return;
+    Str255 ps;
+    copyStrToPStr(items, ps);
+    AppendMenu(m, ps);
+}
+
+static void setupClassicMenus() {
+    Str255 tFile, tEdit, tGo, tBook, tDebug;
+    copyStrToPStr("File",      tFile);
+    copyStrToPStr("Edit",      tEdit);
+    copyStrToPStr("Go",        tGo);
+    copyStrToPStr("Bookmarks", tBook);
+    copyStrToPStr("Debug",     tDebug);
+
+    MenuHandle mFile = NewMenu(kMenuFile, tFile);
+    addMenuStr(mFile, "Open Location.../L;Reload/R;(-;Quit/Q");
+    InsertMenu(mFile, 0);
+
+    MenuHandle mEdit = NewMenu(kMenuEdit, tEdit);
+    addMenuStr(mEdit, "Cut/X;Copy/C;Paste/V;Select All/A");
+    InsertMenu(mEdit, 0);
+
+    MenuHandle mGo = NewMenu(kMenuGo, tGo);
+    addMenuStr(mGo, "Back/[;Forward/];Home/H;(-;About MacWeb");
+    InsertMenu(mGo, 0);
+
+    MenuHandle mBook = NewMenu(kMenuBookmarks, tBook);
+    addMenuStr(mBook, "Macintosh Repository;Wikipedia (Macintosh);Hacker News;Google Search;(-;QuickJS Demo");
+    InsertMenu(mBook, 0);
+
+    MenuHandle mDebug = NewMenu(kMenuDebug, tDebug);
+    addMenuStr(mDebug, "DevTools Console (about:console)/K;Toggle JavaScript;Clear Console");
+    InsertMenu(mDebug, 0);
+
+    DrawMenuBar();
+}
+
 // Blit our software QuickDraw 24-bit RGB framebuffer into a native 32-bit ARGB GWorld
-// and CopyBits it cleanly into the real PowerPC Mac OS window!
+// and CopyBits it cleanly into the real Classic Mac OS window!
 static void blitBufferToWindow(WindowPtr win, GWorldPtr gw,
                                const mac::QuickDraw& qd,
                                const Rect& dstRect) {
@@ -58,7 +105,7 @@ static void blitBufferToWindow(WindowPtr win, GWorldPtr gw,
     uint8_t* base = reinterpret_cast<uint8_t*>(GetPixBaseAddr(pm));
     const uint8_t* src = qd.colorFramebuffer();
 
-    // Big-endian PowerPC 32-bit PixMap byte order: [0x00, R, G, B]
+    // Big-endian PowerPC/68k 32-bit PixMap byte order: [0x00, R, G, B]
     for (int y = 0; y < dstH; ++y) {
         uint8_t* dRow = base + y * rowBytes;
         const uint8_t* sRow = src + static_cast<size_t>(y * srcW) * 3;
@@ -87,8 +134,9 @@ int main() {
     TEInit();
     InitDialogs(nullptr);
     InitCursor();
+    setupClassicMenus();
 
-    // Set up offscreen MacWeb rendering engine (512x342 or Hi-Res 1024x684)
+    // Offscreen MacWeb rendering engine (Hi-Res 1024x684 backing store for smooth resizing)
     mac::Memory emuMem;
     mac::QuickDraw emuQd(emuMem);
     emuQd.setColorMode(true);
@@ -97,8 +145,8 @@ int main() {
     mac::WebEngine web(emuQd);
     web.navigate("about:home", true);
 
-    const short winW = 720;
-    const short winH = 520;
+    short winW = 720;
+    short winH = 520;
     Rect winBounds = {46, 36, static_cast<short>(46 + winH), static_cast<short>(36 + winW)};
     Str255 title;
     copyStrToPStr(web.buildInfo().bannerLine(), title);
@@ -109,26 +157,29 @@ int main() {
     SetPort(win);
 
     // Real Mac OS Control Manager toolbar buttons + real TextEdit URL bar!
-    Rect rBack   = {6,   8, 26,  64};
-    Rect rFwd    = {6,  68, 26, 118};
-    Rect rReload = {6, 122, 26, 184};
-    Rect rHome   = {6, 188, 26, 244};
-    Rect rAbout  = {6, 248, 26, 310};
-    Rect rGo     = {32, static_cast<short>(winW - 56), 50, static_cast<short>(winW - 8)};
-    Str255 sBack, sFwd, sReload, sHome, sAbout, sGo;
-    copyStrToPStr("Back",   sBack);
-    copyStrToPStr("Fwd",    sFwd);
-    copyStrToPStr("Reload", sReload);
-    copyStrToPStr("Home",   sHome);
-    copyStrToPStr("About",  sAbout);
-    copyStrToPStr("Go",     sGo);
+    Rect rBack    = {6,   8, 26,  62};
+    Rect rFwd     = {6,  66, 26, 114};
+    Rect rReload  = {6, 118, 26, 178};
+    Rect rHome    = {6, 182, 26, 234};
+    Rect rAbout   = {6, 238, 26, 294};
+    Rect rConsole = {6, 298, 26, 366};
+    Rect rGo      = {32, static_cast<short>(winW - 56), 50, static_cast<short>(winW - 8)};
+    Str255 sBack, sFwd, sReload, sHome, sAbout, sConsole, sGo;
+    copyStrToPStr("Back",    sBack);
+    copyStrToPStr("Fwd",     sFwd);
+    copyStrToPStr("Reload",  sReload);
+    copyStrToPStr("Home",    sHome);
+    copyStrToPStr("About",   sAbout);
+    copyStrToPStr("Console", sConsole);
+    copyStrToPStr("Go",      sGo);
 
-    ControlHandle cBack   = NewControl(win, &rBack,   sBack,   true, 0, 0, 1, pushButProc, 1);
-    ControlHandle cFwd    = NewControl(win, &rFwd,    sFwd,    true, 0, 0, 1, pushButProc, 2);
-    ControlHandle cReload = NewControl(win, &rReload, sReload, true, 0, 0, 1, pushButProc, 3);
-    ControlHandle cHome   = NewControl(win, &rHome,   sHome,   true, 0, 0, 1, pushButProc, 4);
-    ControlHandle cAbout  = NewControl(win, &rAbout,  sAbout,  true, 0, 0, 1, pushButProc, 5);
-    ControlHandle cGo     = NewControl(win, &rGo,     sGo,     true, 0, 0, 1, pushButProc, 6);
+    ControlHandle cBack    = NewControl(win, &rBack,    sBack,    true, 0, 0, 1, pushButProc, 1);
+    ControlHandle cFwd     = NewControl(win, &rFwd,     sFwd,     true, 0, 0, 1, pushButProc, 2);
+    ControlHandle cReload  = NewControl(win, &rReload,  sReload,  true, 0, 0, 1, pushButProc, 3);
+    ControlHandle cHome    = NewControl(win, &rHome,    sHome,    true, 0, 0, 1, pushButProc, 4);
+    ControlHandle cAbout   = NewControl(win, &rAbout,   sAbout,   true, 0, 0, 1, pushButProc, 5);
+    ControlHandle cConsole = NewControl(win, &rConsole, sConsole, true, 0, 0, 1, pushButProc, 6);
+    ControlHandle cGo      = NewControl(win, &rGo,      sGo,      true, 0, 0, 1, pushButProc, 7);
 
     Rect rUrl = {34, 42, 48, static_cast<short>(winW - 64)};
     TEHandle teUrl = TENew(&rUrl, &rUrl);
@@ -137,16 +188,90 @@ int main() {
     bool urlActive = false;
 
     const short pageTop = 56;
-    const short pageH = static_cast<short>(winH - pageTop - 18);
+    const short statusH = 18;
+    short pageH = static_cast<short>(winH - pageTop - statusH);
     Rect pageDst = {pageTop, 0, static_cast<short>(pageTop + pageH), winW};
-    Rect gwRect = {0, 0, pageH, winW};
     GWorldPtr pageGw = nullptr;
-    NewGWorld(&pageGw, 32, &gwRect, nullptr, nullptr, 0);
+
+    auto recreateGWorld = [&]() {
+        if (pageGw) { DisposeGWorld(pageGw); pageGw = nullptr; }
+        short gwW = static_cast<short>(std::clamp<int>(winW, 160, emuQd.screenWidth()));
+        short gwH = static_cast<short>(std::clamp<int>(pageH, 80, emuQd.screenHeight()));
+        Rect gwRect = {0, 0, gwH, gwW};
+        NewGWorld(&pageGw, 32, &gwRect, nullptr, nullptr, 0);
+    };
+    recreateGWorld();
+
+    auto applyWindowSize = [&](short newW, short newH) {
+        winW = static_cast<short>(std::clamp<int>(newW, 380, emuQd.screenWidth()));
+        winH = static_cast<short>(std::clamp<int>(newH, 240, emuQd.screenHeight()));
+        SizeWindow(win, winW, winH, true);
+        pageH = static_cast<short>(std::max<int>(80, winH - pageTop - statusH));
+        pageDst = {pageTop, 0, static_cast<short>(pageTop + pageH), winW};
+        MoveControl(cGo, static_cast<short>(winW - 56), 32);
+        SizeControl(cGo, 48, 18);
+        rUrl = {34, 42, 48, static_cast<short>(winW - 64)};
+        (*teUrl)->destRect = rUrl;
+        (*teUrl)->viewRect = rUrl;
+        recreateGWorld();
+        InvalRect(&win->portRect);
+    };
 
     auto syncUrlBar = [&]() {
         const std::string& u = web.currentUrl();
         TESetText(u.data(), static_cast<long>(u.size()), teUrl);
         InvalRect(&rUrl);
+    };
+
+    bool running = true;
+    bool needRedraw = true;
+
+    auto handleMenuCommand = [&](long menuChoice) {
+        short menuId = HiWord(menuChoice);
+        short item = LoWord(menuChoice);
+        if (menuId == kMenuFile) {
+            if (item == 1) {
+                web.blurFocusedInput();
+                TEActivate(teUrl);
+                TESetSelect(0, (*teUrl)->teLength, teUrl);
+                urlActive = true;
+            } else if (item == 2) {
+                web.reload();
+            } else if (item == 4) {
+                running = false;
+            }
+        } else if (menuId == kMenuEdit) {
+            if (urlActive) {
+                if (item == 1) TECut(teUrl);
+                else if (item == 2) TECopy(teUrl);
+                else if (item == 3) TEPaste(teUrl);
+                else if (item == 4) TESetSelect(0, (*teUrl)->teLength, teUrl);
+            }
+        } else if (menuId == kMenuGo) {
+            if (item == 1) { web.goBack(); syncUrlBar(); }
+            else if (item == 2) { web.goForward(); syncUrlBar(); }
+            else if (item == 3) { web.goHome(); syncUrlBar(); }
+            else if (item == 5) { web.navigate("about:version", true); syncUrlBar(); }
+        } else if (menuId == kMenuBookmarks) {
+            if (item == 1)      { web.navigate("https://www.macintoshrepository.org/", true); syncUrlBar(); }
+            else if (item == 2) { web.navigate("https://en.wikipedia.org/wiki/Macintosh", true); syncUrlBar(); }
+            else if (item == 3) { web.navigate("https://news.ycombinator.com/", true); syncUrlBar(); }
+            else if (item == 4) { web.navigate("https://www.google.ca/", true); syncUrlBar(); }
+            else if (item == 6) { web.navigate("about:jstest", true); syncUrlBar(); }
+        } else if (menuId == kMenuDebug) {
+            if (item == 1) {
+                web.navigate("about:console", true);
+                syncUrlBar();
+            } else if (item == 2) {
+                web.setJsEnabled(!web.jsEnabled());
+                web.reload();
+            } else if (item == 3) {
+                web.clearConsole();
+                if (web.currentUrl() == "about:console") web.reload();
+            }
+        }
+        HiliteMenu(0);
+        needRedraw = true;
     };
 
     auto paintAll = [&]() {
@@ -172,21 +297,21 @@ int main() {
         web.render(vp, true);
         if (pageGw) blitBufferToWindow(win, pageGw, emuQd, pageDst);
 
-        // Bottom status bar with Mode 1 / Mode 3 identification note
-        Rect stRect = {static_cast<short>(winH - 18), 0, winH, winW};
+        // Bottom status bar with hover preview / Mode 1 / Mode 3 identification + real GrowIcon!
+        Rect stRect = {static_cast<short>(winH - statusH), 0, winH, static_cast<short>(winW - 16)};
         MoveTo(0, stRect.top);
         LineTo(winW, stRect.top);
         MoveTo(6, static_cast<short>(winH - 4));
-        std::string st = web.statusText() + " | " + web.buildInfo().modeShortLabel();
+        std::string st = !web.hoveredUrl().empty()
+            ? ("Link: " + web.hoveredUrl())
+            : (web.statusText() + " | " + web.buildInfo().modeShortLabel());
         Str255 stP;
         copyStrToPStr(st, stP);
         DrawString(stP);
+        DrawGrowIcon(win);
     };
 
-    bool running = true;
-    bool needRedraw = true;
     EventRecord ev;
-
     while (running) {
         if (web.poll()) {
             if (!urlActive) syncUrlBar();
@@ -207,11 +332,20 @@ int main() {
                 case mouseDown: {
                     WindowPtr clickWin = nullptr;
                     short part = FindWindow(ev.where, &clickWin);
-                    if (part == inGoAway) {
+                    if (part == inMenuBar) {
+                        handleMenuCommand(MenuSelect(ev.where));
+                    } else if (part == inGoAway) {
                         if (TrackGoAway(win, ev.where)) running = false;
                     } else if (part == inDrag) {
                         Rect dragBounds = qd.screenBits.bounds;
                         DragWindow(win, ev.where, &dragBounds);
+                    } else if (part == inGrow && clickWin == win) {
+                        Rect growLimits = {240, 380, static_cast<short>(emuQd.screenHeight()), static_cast<short>(emuQd.screenWidth())};
+                        long newSize = GrowWindow(win, ev.where, &growLimits);
+                        if (newSize != 0) {
+                            applyWindowSize(LoWord(newSize), HiWord(newSize));
+                            needRedraw = true;
+                        }
                     } else if (part == inContent && clickWin == win) {
                         SetPort(win);
                         Point localPt = ev.where;
@@ -219,11 +353,12 @@ int main() {
                         ControlHandle hitCtrl = nullptr;
                         if (FindControl(localPt, win, &hitCtrl) != 0 && hitCtrl) {
                             if (TrackControl(hitCtrl, localPt, nullptr) != 0) {
-                                if (hitCtrl == cBack)        { web.goBack(); syncUrlBar(); }
-                                else if (hitCtrl == cFwd)    { web.goForward(); syncUrlBar(); }
-                                else if (hitCtrl == cReload) { web.reload(); }
-                                else if (hitCtrl == cHome)   { web.goHome(); syncUrlBar(); }
-                                else if (hitCtrl == cAbout)  { web.navigate("about:version", true); syncUrlBar(); }
+                                if (hitCtrl == cBack)         { web.goBack(); syncUrlBar(); }
+                                else if (hitCtrl == cFwd)     { web.goForward(); syncUrlBar(); }
+                                else if (hitCtrl == cReload)  { web.reload(); }
+                                else if (hitCtrl == cHome)    { web.goHome(); syncUrlBar(); }
+                                else if (hitCtrl == cAbout)   { web.navigate("about:version", true); syncUrlBar(); }
+                                else if (hitCtrl == cConsole) { web.navigate("about:console", true); syncUrlBar(); }
                                 else if (hitCtrl == cGo) {
                                     Handle h = TEGetText(teUrl);
                                     std::string target(*h, static_cast<size_t>((*teUrl)->teLength));
@@ -255,7 +390,14 @@ int main() {
                 case autoKey: {
                     char ch = static_cast<char>(ev.message & charCodeMask);
                     bool cmd = (ev.modifiers & cmdKey) != 0;
-                    if (cmd && (ch == 'q' || ch == 'Q')) { running = false; break; }
+                    if (cmd) {
+                        long mc = MenuKey(ch);
+                        if (HiWord(mc) != 0) {
+                            handleMenuCommand(mc);
+                            break;
+                        }
+                        if (ch == 'q' || ch == 'Q') { running = false; break; }
+                    }
                     if (urlActive) {
                         if (ch == '\r' || ch == '\n') {
                             Handle h = TEGetText(teUrl);

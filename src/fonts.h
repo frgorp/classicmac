@@ -103,6 +103,19 @@ public:
                   float localBaselineY,
                   RGBColor color,
                   uint8_t alpha = 255);
+
+    // Draw anti-aliased UTF-8 text (or BitmapFonts fallback) directly into an RGBA8 buffer
+    // (used by HTML5 <canvas> 2D fillText/strokeText across all platforms).
+    void drawTextToRgba(uint8_t* rgba,
+                        int bufW,
+                        int bufH,
+                        const TTFontSpec& spec,
+                        const char* utf8,
+                        size_t len,
+                        float x,
+                        float baselineY,
+                        RGBColor color,
+                        uint8_t alpha = 255);
 };
 
 } // namespace mac

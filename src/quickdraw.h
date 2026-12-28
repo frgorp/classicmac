@@ -218,15 +218,56 @@ public:
     void fillArc(const MacRect& r, int16_t startAngle, int16_t arcAngle, const Pattern& pat);
 
     // Region primitives (handles both 10-byte rect and full Mac inversion-point regions!)
+    struct RgnBand {
+        int16_t y0 = 0;
+        int16_t y1 = 0;
+        std::vector<int16_t> xs; // Strictly increasing pairs [x0, x1), [x2, x3), ...
+        bool operator==(const RgnBand& o) const { return y0 == o.y0 && y1 == o.y1 && xs == o.xs; }
+    };
+    enum class RgnBoolOp { Union, Sect, Diff, Xor };
+
     void frameRgn(uint32_t rgnHandle);
     void paintRgn(uint32_t rgnHandle);
     void eraseRgn(uint32_t rgnHandle);
     void invertRgn(uint32_t rgnHandle);
     void fillRgn(uint32_t rgnHandle, const Pattern& pat);
 
+    // Authentic Complex Mac Region recording & scanline-inversion algebra
+    void openRgn();
+    void closeRgn(uint32_t dstRgnHandle);
+    bool isRecordingRgn() const { return rgnRecording_; }
+
+    static std::vector<RgnBand> decodeRegionBytes(const uint8_t* rgnData, size_t rgnLen);
+    static std::vector<uint8_t> encodeRegionBytes(const std::vector<RgnBand>& bands);
+    static std::vector<RgnBand> combineRegionBands(const std::vector<RgnBand>& a,
+                                                   const std::vector<RgnBand>& b, RgnBoolOp op);
+    static std::vector<uint8_t> mapRegionBytes(const uint8_t* rgnData, size_t rgnLen,
+                                               const MacRect& srcRect, const MacRect& dstRect,
+                                               int32_t originShiftX = 0, int32_t originShiftY = 0);
+
+    std::vector<RgnBand> decodeRegion(uint32_t rgnHandle) const;
+    void writeRegionHandle(uint32_t rgnHandle, const std::vector<RgnBand>& bands);
+    void setEmptyRgn(uint32_t rgnHandle);
+    void setRectRgn(uint32_t rgnHandle, int16_t left, int16_t top, int16_t right, int16_t bottom);
+    void rectRgn(uint32_t rgnHandle, const MacRect& r);
+    void copyRgn(uint32_t srcRgnHandle, uint32_t dstRgnHandle);
+    void regionOp(uint32_t srcA, uint32_t srcB, uint32_t dstRgn, RgnBoolOp op);
+    void offsetRgn(uint32_t rgnHandle, int16_t dh, int16_t dv);
+    void insetRgn(uint32_t rgnHandle, int16_t dh, int16_t dv);
+    void mapRgn(uint32_t rgnHandle, const MacRect& srcRect, const MacRect& dstRect);
+    bool ptInRgn(MacPoint pt, uint32_t rgnHandle) const;
+    bool rectInRgn(const MacRect& r, uint32_t rgnHandle) const;
+    bool emptyRgn(uint32_t rgnHandle) const;
+    bool equalRgn(uint32_t rgnA, uint32_t rgnB) const;
+    MacRect regionBBox(uint32_t rgnHandle) const;
+
     void rasterizeRegion(uint32_t rgnHandle, const std::function<void(int y, int x0, int x1)>& emitSpan) const;
     static void rasterizeRegionBytes(const uint8_t* rgnData, size_t rgnLen,
                                      const std::function<void(int y, int x0, int x1)>& emitSpan);
+
+    // Exact scanline geometry helpers (shared with ColorQD PixPat fills)
+    static bool ovalSpanForRow(int y, const MacRect& r, int& x0, int& x1);
+    static bool roundRectSpanForRow(int y, const MacRect& r, int rx, int ry, int& x0, int& x1);
 
     // Polygon primitives (reads Classic Mac PolyHandle or raw point arrays)
     void framePoly(uint32_t polyHandle);
@@ -294,6 +335,13 @@ private:
     std::vector<uint8_t> colorFB_;     // RGB24 buffer for legacy Desktop Color Macintosh mode
     std::vector<uint8_t> copyScratch_; // Reusable scratch buffer for zero-alloc copyBits / scrollRect
 
+    // OpenRgn / CloseRgn scanline-inversion recorder state
+    bool rgnRecording_ = false;
+    std::vector<RgnBand> rgnRecBands_;
+    std::vector<std::pair<MacPoint, MacPoint>> rgnRecEdges_;
+    void recordRgnBand(int16_t y0, int16_t y1, int16_t x0, int16_t x1);
+    void recordRgnBands(const std::vector<RgnBand>& bands);
+
     // Resolve active surface (explicit target_ if set, else automatic 8-bit COLOR_VRAM when indexedColorMode())
     bool activeSurface(uint32_t& baseAddr, int& rowBytes, int& pixelSize, int& surfW, int& surfH, bool& isScreen) const;
     uint8_t* resolveHostPtr(uint32_t addr, uint32_t byteLen) const;
@@ -306,8 +354,6 @@ private:
     void drawArcImpl(const MacRect& r, int16_t startAngle, int16_t arcAngle,
                      bool frameOnly, const Pattern& pat, int16_t mode);
     void drawRgnImpl(uint32_t rgnHandle, const Pattern& pat, int16_t mode);
-    static bool ovalSpanForRow(int y, const MacRect& r, int& x0, int& x1);
-    static bool roundRectSpanForRow(int y, const MacRect& r, int rx, int ry, int& x0, int& x1);
 };
 
 } // namespace mac

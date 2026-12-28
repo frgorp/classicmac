@@ -71,12 +71,343 @@ void MacVFS::reset() {
     addDirNode(SYS_DIR_ID, "Control Panels", CTRL_DIR_ID);
     addDirNode(ROOT_DIR_ID, "Applications", APP_DIR_ID);
 
+    // Built-in Mac OS 7.5.5 System file (refNum = 1) at the bottom of the Resource Manager search chain
+    {
+        VfsNode sysNode;
+        sysNode.id = SYS_FILE_NODE_ID;
+        sysNode.parentId = SYS_DIR_ID;
+        sysNode.name = "System";
+        sysNode.isDir = false;
+        sysNode.fileType = fourCC("zsys");
+        sysNode.creator = fourCC("MACS");
+        sysNode.locked = true;
+        nodes_[SYS_FILE_NODE_ID] = std::move(sysNode);
+
+        OpenResFile sysRf;
+        sysRf.refNum = SYS_RES_REFNUM;
+        sysRf.nodeId = SYS_FILE_NODE_ID;
+        sysRf.fork = buildSystemResourceFork();
+        sysRf.dirty = false;
+        sysRf.attrs = 0x0080u; // mapReadOnly
+        openResFiles_.push_back(std::move(sysRf));
+
+        OpenFile sysFcb;
+        sysFcb.refNum = SYS_RES_REFNUM;
+        sysFcb.nodeId = SYS_FILE_NODE_ID;
+        sysFcb.isResFork = true;
+        sysFcb.perm = 1; // fsRdPerm
+        sysFcb.pos = 0;
+        openFiles_.push_back(sysFcb);
+        curResFile_ = SYS_RES_REFNUM;
+    }
+
     // Pre-populated Working Directories (matches _SysEnvirons sysVRefNum and default app dir)
     wds_.push_back({SYS_WD_REFNUM, DEFAULT_VREFNUM, SYS_DIR_ID, fourCC("ERIK")});
     wds_.push_back({APP_WD_REFNUM, DEFAULT_VREFNUM, APP_DIR_ID, fourCC("APPL")});
     wds_.push_back({PREFS_WD_REFNUM, DEFAULT_VREFNUM, PREFS_DIR_ID, fourCC("PREF")});
 
     loadPersistedPrefsIfEnabled();
+}
+
+ResourceFork MacVFS::buildSystemResourceFork() {
+    ResourceFork rf;
+
+    auto push16 = [](std::vector<uint8_t>& v, uint16_t w) {
+        v.push_back(static_cast<uint8_t>((w >> 8) & 0xFFu));
+        v.push_back(static_cast<uint8_t>(w & 0xFFu));
+    };
+    auto push32 = [&](std::vector<uint8_t>& v, uint32_t d) {
+        push16(v, static_cast<uint16_t>((d >> 16) & 0xFFFFu));
+        push16(v, static_cast<uint16_t>(d & 0xFFFFu));
+    };
+
+    // 1. Standard System 7.5.5 CURS 1..4 (I-Beam, Cross, Plus, Watch — 68 bytes each)
+    auto makeCurs = [&](const uint16_t data[16], const uint16_t mask[16], int16_t hotV, int16_t hotH) {
+        std::vector<uint8_t> b;
+        b.reserve(68);
+        for (int i = 0; i < 16; ++i) push16(b, data[i]);
+        for (int i = 0; i < 16; ++i) push16(b, mask[i]);
+        push16(b, static_cast<uint16_t>(hotV));
+        push16(b, static_cast<uint16_t>(hotH));
+        return b;
+    };
+    static const uint16_t kIBeamD[16] = {
+        0x39C0,0x0800,0x0800,0x0800,0x0800,0x0800,0x0800,0x0800,
+        0x0800,0x0800,0x0800,0x0800,0x0800,0x0800,0x39C0,0x0000
+    };
+    static const uint16_t kIBeamM[16] = {
+        0x39C0,0x1C00,0x0800,0x0800,0x0800,0x0800,0x0800,0x0800,
+        0x0800,0x0800,0x0800,0x0800,0x0800,0x1C00,0x39C0,0x0000
+    };
+    static const uint16_t kCrossD[16] = {
+        0x0400,0x0400,0x0400,0x0400,0x0400,0xFFE0,0x0400,0x0400,
+        0x0400,0x0400,0x0400,0x0000,0x0000,0x0000,0x0000,0x0000
+    };
+    static const uint16_t kCrossM[16] = {
+        0x0E00,0x0E00,0x0E00,0x0E00,0xFFF0,0xFFF0,0xFFF0,0x0E00,
+        0x0E00,0x0E00,0x0E00,0x0000,0x0000,0x0000,0x0000,0x0000
+    };
+    static const uint16_t kPlusD[16] = {
+        0x07E0,0x0420,0x0420,0x0420,0xFC3F,0x8001,0x8001,0x8001,
+        0x8001,0xFC3F,0x0420,0x0420,0x0420,0x07E0,0x0000,0x0000
+    };
+    static const uint16_t kPlusM[16] = {
+        0x07E0,0x07E0,0x07E0,0x07E0,0xFFFF,0xFFFF,0xFFFF,0xFFFF,
+        0xFFFF,0xFFFF,0x07E0,0x07E0,0x07E0,0x07E0,0x0000,0x0000
+    };
+    static const uint16_t kWatchD[16] = {
+        0x3F00,0x3F00,0x3F00,0x4080,0x8440,0x8440,0x8460,0x9C60,
+        0x8040,0x8040,0x4080,0x3F00,0x3F00,0x3F00,0x0000,0x0000
+    };
+    static const uint16_t kWatchM[16] = {
+        0x3F00,0x3F00,0x7F80,0xFFC0,0xFFC0,0xFFC0,0xFFE0,0xFFE0,
+        0xFFC0,0xFFC0,0x7F80,0x3F00,0x3F00,0x3F00,0x0000,0x0000
+    };
+    rf.addResource(fourCC("CURS"), 1, makeCurs(kIBeamD, kIBeamM, 7, 4), "iBeamCursor");
+    rf.addResource(fourCC("CURS"), 2, makeCurs(kCrossD, kCrossM, 5, 5), "crossCursor");
+    rf.addResource(fourCC("CURS"), 3, makeCurs(kPlusD,  kPlusM,  7, 7), "plusCursor");
+    rf.addResource(fourCC("CURS"), 4, makeCurs(kWatchD, kWatchM, 7, 5), "watchCursor");
+
+    // 2. Classic Mac System 7.5.5 PAT# 0 (38 authentic QuickDraw 8x8 patterns)
+    static const uint8_t kSysPatterns[38][8] = {
+        {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF}, // 1: Black
+        {0xDD,0xFF,0x77,0xFF,0xDD,0xFF,0x77,0xFF}, // 2: Very Dark Gray
+        {0x77,0xDD,0x77,0xDD,0x77,0xDD,0x77,0xDD}, // 3: Dark Gray
+        {0xAA,0x55,0xAA,0x55,0xAA,0x55,0xAA,0x55}, // 4: Gray
+        {0x55,0xFF,0x55,0xFF,0x55,0xFF,0x55,0xFF}, // 5: Dense Horizontal
+        {0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,0xAA,0xAA}, // 6: Vertical Stripes
+        {0xEE,0xDD,0xBB,0x77,0xEE,0xDD,0xBB,0x77}, // 7: Dark Diagonal
+        {0x88,0x88,0x88,0x88,0x88,0x88,0x88,0x88}, // 8: Wide Vertical
+        {0xB1,0x30,0x03,0x1B,0xD8,0xC0,0x0C,0x8D}, // 9: Herringbone
+        {0x80,0x10,0x02,0x20,0x01,0x08,0x40,0x04}, // 10: Random Dots
+        {0xFF,0x88,0x88,0x88,0xFF,0x88,0x88,0x88}, // 11: Grid
+        {0xFF,0x80,0x80,0x80,0xFF,0x08,0x08,0x08}, // 12: Bricks
+        {0x80,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, // 13: Sparse Dot
+        {0x80,0x40,0x20,0x00,0x02,0x04,0x08,0x00}, // 14: Broken Diagonal
+        {0x82,0x44,0x39,0x44,0x82,0x01,0x01,0x01}, // 15: Scales
+        {0xF8,0x74,0x22,0x47,0x8F,0x17,0x22,0x71}, // 16: Basket Weave
+        {0x55,0xA0,0x40,0x40,0x55,0x0A,0x04,0x04}, // 17: Shingles
+        {0x20,0x50,0x88,0x88,0x88,0x88,0x05,0x02}, // 18: Roof Tiles
+        {0xBF,0x00,0xBF,0xBF,0xB0,0xB0,0xB0,0xB0}, // 19: Blocks
+        {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, // 20: White
+        {0x80,0x00,0x08,0x00,0x80,0x00,0x08,0x00}, // 21: Very Light Gray
+        {0x88,0x00,0x22,0x00,0x88,0x00,0x22,0x00}, // 22: Light Gray
+        {0x88,0x22,0x88,0x22,0x88,0x22,0x88,0x22}, // 23: Medium Light Gray
+        {0xAA,0x00,0xAA,0x00,0xAA,0x00,0xAA,0x00}, // 24: Dotted Rows
+        {0xFF,0x00,0xFF,0x00,0xFF,0x00,0xFF,0x00}, // 25: Horizontal Stripes
+        {0x11,0x22,0x44,0x88,0x11,0x22,0x44,0x88}, // 26: Diagonal Right
+        {0xFF,0x00,0x00,0x00,0xFF,0x00,0x00,0x00}, // 27: Wide Horizontal
+        {0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80}, // 28: Thin Diagonal
+        {0xAA,0x00,0x80,0x00,0x88,0x00,0x80,0x00}, // 29: Crosshatch Light
+        {0xFF,0x80,0x80,0x80,0x80,0x80,0x80,0x80}, // 30: Large Grid
+        {0x08,0x1C,0x22,0xC1,0x80,0x01,0x02,0x04}, // 31: Diamonds
+        {0x88,0x14,0x22,0x41,0x88,0x00,0xAA,0x00}, // 32: Zigzag
+        {0x40,0xA0,0x00,0x00,0x04,0x0A,0x00,0x00}, // 33: Stars
+        {0x03,0x84,0x48,0x30,0x0C,0x02,0x01,0x01}, // 34: Waves
+        {0x80,0x80,0x41,0x3E,0x08,0x08,0x14,0xE3}, // 35: Fish Scales
+        {0x10,0x20,0x54,0xAA,0xFF,0x02,0x04,0x08}, // 36: Trellis
+        {0x77,0x89,0x8F,0x8F,0x77,0x98,0xF8,0xF8}, // 37: Pebbles
+        {0x00,0x08,0x14,0x2A,0x55,0x2A,0x14,0x08}  // 38: Checkered Diamonds
+    };
+    {
+        std::vector<uint8_t> patList;
+        patList.reserve(2 + 38 * 8);
+        push16(patList, 38);
+        for (int i = 0; i < 38; ++i) {
+            patList.insert(patList.end(), kSysPatterns[i], kSysPatterns[i] + 8);
+        }
+        rf.addResource(fourCC("PAT#"), 0, patList, "SystemPatterns");
+    }
+
+    // 3. Authentic 32x32 1-bit System 7.5.5 Alert Icons: ICON 0 (Stop), ICON 1 (Note), ICON 2 (Caution)
+    auto makeIcon32 = [&](const char* const rows[32]) {
+        std::vector<uint8_t> bits(128, 0);
+        for (int y = 0; y < 32; ++y) {
+            for (int x = 0; x < 32 && rows[y][x]; ++x) {
+                if (rows[y][x] == '#') {
+                    bits[static_cast<size_t>(y * 4 + (x >> 3))] |= static_cast<uint8_t>(0x80u >> (x & 7));
+                }
+            }
+        }
+        return bits;
+    };
+    static const char* const kStopIcon[32] = {
+        "         ##############         ",
+        "        ################        ",
+        "       ##..............##       ",
+        "      ##..############..##      ",
+        "     ##..##############..##     ",
+        "    ##..####..##..######..##    ",
+        "   ##..###..##..##..#####..##   ",
+        "  ##..####..##..##..######..##  ",
+        " ##..###..#..#..#..#..#####..## ",
+        "##..####..#..#..#..#..######..##",
+        "##..####..#..#..#..#..######..##",
+        "##..####..#..#..#..#..######..##",
+        "##..####..#..#..#..#..#..###..##",
+        "##..####..#..#..#..#..#..###..##",
+        "##..####..............#..###..##",
+        "##..####...............#####..##",
+        "##..####...............#####..##",
+        "##..####...............#####..##",
+        "##..####..............######..##",
+        "##..#####............#######..##",
+        "##..######..........########..##",
+        "##..#######........#########..##",
+        "##..########......##########..##",
+        " ##..########....##########..## ",
+        "  ##..####################..##  ",
+        "   ##..##################..##   ",
+        "    ##..################..##    ",
+        "     ##..##############..##     ",
+        "      ##..############..##      ",
+        "       ##..............##       ",
+        "        ################        ",
+        "         ##############         "
+    };
+    static const char* const kNoteIcon[32] = {
+        "         ################       ",
+        "       ##................##     ",
+        "      #....................#    ",
+        "     #....##############....#   ",
+        "     #......................#   ",
+        "     #....############......#   ",
+        "     #......................#   ",
+        "     #....##########........#   ",
+        "      #....................#    ",
+        "       ##......############     ",
+        "         #....#                 ",
+        "   ######.#..#                  ",
+        "  #........##                   ",
+        "  #..####....####..#            ",
+        "  #..#..#....#..#..#            ",
+        "  #..#..#....#..#..#            ",
+        "  #................#            ",
+        "  #.......##.......#            ",
+        "  #.......##.......#            ",
+        "  #......###.......#            ",
+        "  #................#            ",
+        "  #....#......#....#            ",
+        "  #.....######.....#            ",
+        "  #................#            ",
+        "  #................#            ",
+        "   ################             ",
+        "    #............#              ",
+        "    #....####....#              ",
+        "    #............#              ",
+        "     ############               ",
+        "                                ",
+        "                                "
+    };
+    static const char* const kCautionIcon[32] = {
+        "               ##               ",
+        "              ####              ",
+        "             ##..##             ",
+        "            ##....##            ",
+        "            ##....##            ",
+        "           ##......##           ",
+        "          ##........##          ",
+        "          ##........##          ",
+        "         ##....##....##         ",
+        "        ##....####....##        ",
+        "        ##....####....##        ",
+        "       ##.....####.....##       ",
+        "      ##......####......##      ",
+        "      ##......####......##      ",
+        "     ##.......####.......##     ",
+        "    ##........####........##    ",
+        "    ##........####........##    ",
+        "   ##..........##..........##   ",
+        "  ##...........##...........##  ",
+        "  ##...........##...........##  ",
+        " ##..........................## ",
+        " ##............##............## ",
+        "##............####............##",
+        "##............####............##",
+        "##.............##.............##",
+        "##............................##",
+        "##............................##",
+        " ##..........................## ",
+        "  ############################  ",
+        "   ##########################   ",
+        "                                ",
+        "                                "
+    };
+    rf.addResource(fourCC("ICON"), 0, makeIcon32(kStopIcon),    "stopIcon");
+    rf.addResource(fourCC("ICON"), 1, makeIcon32(kNoteIcon),    "noteIcon");
+    rf.addResource(fourCC("ICON"), 2, makeIcon32(kCautionIcon), "cautionIcon");
+
+    // 4. STR# -16395 (System 7.5.5 standard Finder/System strings)
+    {
+        static const char* const kSysStrings[] = {
+            "Macintosh HD", "System Folder", "Preferences", "Application",
+            "Document", "Untitled", "OK", "Cancel"
+        };
+        std::vector<uint8_t> strList;
+        push16(strList, static_cast<uint16_t>(sizeof(kSysStrings) / sizeof(kSysStrings[0])));
+        for (const char* s : kSysStrings) {
+            size_t len = std::strlen(s);
+            strList.push_back(static_cast<uint8_t>(len));
+            strList.insert(strList.end(), s, s + len);
+        }
+        rf.addResource(fourCC("STR#"), static_cast<int16_t>(-16395), strList, "SystemStrings");
+    }
+
+    // 5. Authentic Apple System Color Tables: clut 1 (2-color), clut 4 (16-color), clut 8 (256-color)
+    auto addClutEntry = [&](std::vector<uint8_t>& v, uint16_t idx, uint8_t r, uint8_t g, uint8_t b) {
+        push16(v, idx);
+        push16(v, static_cast<uint16_t>(r) * 0x0101u);
+        push16(v, static_cast<uint16_t>(g) * 0x0101u);
+        push16(v, static_cast<uint16_t>(b) * 0x0101u);
+    };
+    {
+        // clut 1 (2 entries: white, black)
+        std::vector<uint8_t> c1;
+        c1.reserve(8 + 2 * 8);
+        push32(c1, 1); push16(c1, 0); push16(c1, 1);
+        addClutEntry(c1, 0, 0xFF, 0xFF, 0xFF);
+        addClutEntry(c1, 1, 0x00, 0x00, 0x00);
+        rf.addResource(fourCC("clut"), 1, c1, "SystemCLUT1");
+    }
+    {
+        // clut 4 (16 entries: Apple Standard 4-bit Mac II palette)
+        static const uint8_t kClut4[16][3] = {
+            {0xFF,0xFF,0xFF}, {0xFC,0xF3,0x05}, {0xFF,0x64,0x02}, {0xDD,0x08,0x06},
+            {0xF2,0x08,0x84}, {0x46,0x00,0xA5}, {0x00,0x00,0xD4}, {0x02,0xAB,0xEA},
+            {0x1F,0xB7,0x14}, {0x00,0x64,0x11}, {0x56,0x2C,0x05}, {0x90,0x71,0x3A},
+            {0xC0,0xC0,0xC0}, {0x80,0x80,0x80}, {0x40,0x40,0x40}, {0x00,0x00,0x00}
+        };
+        std::vector<uint8_t> c4;
+        c4.reserve(8 + 16 * 8);
+        push32(c4, 4); push16(c4, 0); push16(c4, 15);
+        for (uint16_t i = 0; i < 16; ++i) addClutEntry(c4, i, kClut4[i][0], kClut4[i][1], kClut4[i][2]);
+        rf.addResource(fourCC("clut"), 4, c4, "SystemCLUT4");
+    }
+    {
+        // clut 8 (256 entries: Apple Standard 8-bit System CLUT matching Memory::initDefaultSystemClut)
+        std::vector<uint8_t> c8;
+        c8.reserve(8 + 256 * 8);
+        push32(c8, 8); push16(c8, 0); push16(c8, 255);
+        static const uint8_t kCube[6] = {0xFF, 0xCC, 0x99, 0x66, 0x33, 0x00};
+        uint16_t idx = 0;
+        for (int r = 0; r < 6; ++r) {
+            for (int g = 0; g < 6; ++g) {
+                for (int b = 0; b < 6; ++b) {
+                    if (r == 5 && g == 5 && b == 5) continue; // black is at 255
+                    addClutEntry(c8, idx++, kCube[r], kCube[g], kCube[b]);
+                }
+            }
+        }
+        static const uint8_t kRamp[10] = {0xEE, 0xDD, 0xBB, 0xAA, 0x88, 0x77, 0x55, 0x44, 0x22, 0x11};
+        for (int i = 0; i < 10; ++i) addClutEntry(c8, static_cast<uint16_t>(215 + i), kRamp[i], 0, 0);
+        for (int i = 0; i < 10; ++i) addClutEntry(c8, static_cast<uint16_t>(225 + i), 0, kRamp[i], 0);
+        for (int i = 0; i < 10; ++i) addClutEntry(c8, static_cast<uint16_t>(235 + i), 0, 0, kRamp[i]);
+        for (int i = 0; i < 10; ++i) addClutEntry(c8, static_cast<uint16_t>(245 + i), kRamp[i], kRamp[i], kRamp[i]);
+        addClutEntry(c8, 255, 0, 0, 0);
+        rf.addResource(fourCC("clut"), 8, c8, "SystemCLUT8");
+    }
+
+    return rf;
 }
 
 void MacVFS::setHostPersistDir(const std::string& dirPath) {
@@ -978,7 +1309,7 @@ void MacVFS::updateResFile(int16_t refNum, Memory* mem) {
 }
 
 void MacVFS::closeResFile(int16_t refNum, Memory* mem) {
-    if (refNum == 0) {
+    if (refNum == 0 || refNum == SYS_RES_REFNUM) {
         setResErr(noErr, mem);
         return;
     }

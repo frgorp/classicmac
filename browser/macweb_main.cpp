@@ -374,6 +374,28 @@ static void paintChrome(mac::QuickDraw& qd, MacWebToolbar& bar, DevToolsPanel& d
     TEUpdate(qd, bar.urlEdit, "Enter URL (e.g. https://www.google.ca/)");
 
     web.render(vp, true);
+    // Chrome-style bottom-left hover link URL preview pill when hovering over an anchor
+    if (!web.hoveredUrl().empty()) {
+        std::string tip = DevToolsPanel::clipToWidth(web.hoveredUrl(), std::max(32, (fbW - 40) / 6));
+        int tipW = std::min(fbW - 24, mac::BitmapFonts::stringWidth(mac::FONT_GENEVA, tip) + 12);
+        int tipH = 16;
+        mac::MacRect pill = {
+            static_cast<int16_t>(std::max<int>(vp.top + 2, vp.bottom - tipH - 2)),
+            static_cast<int16_t>(vp.left + 2),
+            static_cast<int16_t>(vp.bottom - 2),
+            static_cast<int16_t>(vp.left + 2 + tipW)
+        };
+        if (qd.colorMode()) qd.fillRectRGB(pill, {242, 244, 250});
+        else qd.fillRect(pill, mac::QuickDraw::PAT_WHITE);
+        qd.setForeColor({110, 120, 144});
+        qd.frameRect(pill);
+        qd.setForeColor({26, 58, 122});
+        qd.state().txFont = mac::FONT_GENEVA;
+        qd.state().txFace = mac::STYLE_PLAIN;
+        qd.state().txMode = mac::srcOr;
+        qd.drawStringAt(static_cast<int16_t>(pill.left + 5), static_cast<int16_t>(pill.bottom - 4), tip);
+        qd.setForeColor({0, 0, 0});
+    }
     if (devtools.open) {
         devtools.layout(fbW, fbH, statusH);
         devtools.paint(qd, web, fbW);
@@ -388,8 +410,10 @@ static void paintChrome(mac::QuickDraw& qd, MacWebToolbar& bar, DevToolsPanel& d
     qd.lineTo(static_cast<int16_t>(fbW), static_cast<int16_t>(fbH - statusH));
     qd.state().txFont = mac::FONT_GENEVA;
     auto info = web.buildInfo();
-    std::string statusLine = web.statusText() + "   |   " + info.modeShortLabel() +
-                             "   |   Widgets: " + info.activeWidgetBackend;
+    std::string statusLine = !web.hoveredUrl().empty()
+        ? ("Link: " + web.hoveredUrl())
+        : (web.statusText() + "   |   " + info.modeShortLabel() +
+           "   |   Widgets: " + info.activeWidgetBackend);
     qd.drawStringAt(6, static_cast<int16_t>(fbH - 5), statusLine);
 }
 
@@ -857,11 +881,18 @@ int main(int argc, char** argv) {
                 }
                 dirty = true;
             } else if (ev.type == SDL_MOUSEMOTION) {
+                int fx = 0, fy = 0;
+                mapWindowToFB(ev.motion.x, ev.motion.y, fx, fy);
                 bool leftDown = mouseCaptured || ((ev.motion.state & SDL_BUTTON_LMASK) != 0);
                 if (leftDown && (web.isDraggingScrollbar() || web.isHoldingScrollbar())) {
-                    int fx = 0, fy = 0;
-                    mapWindowToFB(ev.motion.x, ev.motion.y, fx, fy);
                     if (web.handleScrollbarDrag(fy)) dirty = true;
+                } else if (!leftDown) {
+                    auto vp = pageViewport();
+                    if (vp.contains(fx, fy)) {
+                        if (web.handleMouseMove(fx - vp.left, fy - vp.top, vp, true)) dirty = true;
+                    } else if (!web.hoveredUrl().empty()) {
+                        if (web.handleMouseMove(-1, -1, vp, true)) dirty = true;
+                    }
                 }
             } else if (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT) {
                 releaseCapture();

@@ -550,3 +550,203 @@ TEST_F(BrowserRenderingFixture, DevToolsConsoleNetworkAndDomTreeSummary) {
     web.clearNetworkLog();
     EXPECT_TRUE(web.networkEntries().empty());
 }
+
+TEST_F(BrowserRenderingFixture, LiveJsDomEventsTimersStorageAndFetch) {
+    mac::WebEngine::clearWebStorage();
+    mac::WebEngine web(qd);
+
+    // 1. DOMContentLoaded, load, setTimeout, atob/btoa, performance.now(), per-origin localStorage, fetch(data:), XHR,
+    //    AND interactive click listener mutating textContent, classList, style, and dataset live!
+    const std::string interactiveHtml =
+        "<!DOCTYPE html><html><head><title>Live DOM Test</title><style>"
+        "body { margin: 0; background: #ffffff; }"
+        ".card { width: 180px; height: 40px; background: #cccccc; color: #000000; }"
+        ".card.clicked { background: #1e8e3e; color: #ffffff; }"
+        "#btn { width: 120px; height: 32px; display: block; }"
+        "</style></head><body>"
+        "<button id='btn' type='button'>Increment</button>"
+        "<div id='out' class='card' data-count='0'>Initial</div>"
+        "<div id='meta'></div>"
+        "<script>"
+        "var clicks = 0;"
+        "localStorage.setItem('theme', 'platinum');"
+        "sessionStorage.setItem('sess', btoa('MacOS755'));"
+        "var pNow = performance.now();"
+        "document.addEventListener('DOMContentLoaded', function() {"
+        "  document.getElementById('meta').textContent = 'DCL:' + atob(sessionStorage.getItem('sess')) + ':' + (pNow >= 0);"
+        "});"
+        "setTimeout(function() { console.log('timer-fired'); }, 5);"
+        "fetch('data:text/plain,HelloFetch').then(function(r) { return r.text(); }).then(function(t) { console.log('fetch:' + t); });"
+        "var xhr = new XMLHttpRequest(); xhr.open('GET', 'data:text/plain,HelloXHR'); xhr.send();"
+        "console.log('xhr:' + xhr.responseText);"
+        "document.getElementById('btn').addEventListener('click', function() {"
+        "  clicks++;"
+        "  var o = document.getElementById('out');"
+        "  o.textContent = 'Clicks: ' + clicks;"
+        "  o.classList.add('clicked');"
+        "  o.dataset.count = String(clicks);"
+        "  o.style.borderColor = '#004400';"
+        "});"
+        "</script></body></html>";
+
+    web.loadHtml("https://classic.example/app", interactiveHtml, true);
+    web.render(vp, false);
+
+    // DOMContentLoaded + atob/btoa + setTimeout + fetch + XHR all executed!
+    EXPECT_NE(web.pageHtml().find("DCL:MacOS755:true"), std::string::npos);
+    bool sawTimer = false, sawFetch = false, sawXhr = false;
+    for (const auto& e : web.consoleEntries()) {
+        if (e.text == "timer-fired") sawTimer = true;
+        if (e.text == "fetch:HelloFetch") sawFetch = true;
+        if (e.text == "xhr:HelloXHR") sawXhr = true;
+    }
+    EXPECT_TRUE(sawTimer);
+    EXPECT_TRUE(sawFetch);
+    EXPECT_TRUE(sawXhr);
+
+    // Before click: #out is gray (#cccccc), NOT green (#1e8e3e)
+    EXPECT_FALSE(hasRGBNear(qd, 10, 42, 160, 72, 30, 142, 62, 15));
+
+    // Click #btn -> live closure increments clicks, adds .clicked class, updates textContent & dataset, and re-renders!
+    EXPECT_TRUE(web.handleClick(40, 16, vp, false));
+    web.render(vp, false);
+    EXPECT_NE(web.pageHtml().find("Clicks: 1"), std::string::npos);
+    EXPECT_NE(web.pageHtml().find("data-count=\"1\""), std::string::npos);
+    EXPECT_TRUE(hasRGBNear(qd, 10, 42, 160, 72, 30, 142, 62, 15));
+
+    // Second click preserves JS closure state (clicks == 2)!
+    EXPECT_TRUE(web.handleClick(40, 16, vp, false));
+    EXPECT_NE(web.pageHtml().find("Clicks: 2"), std::string::npos);
+    EXPECT_EQ(web.evalConsole("clicks"), "2");
+
+    // Per-origin localStorage persists across page navigations on the same origin, isolated from other origins!
+    web.loadHtml("https://classic.example/page2", "<html><body><p>Page 2</p></body></html>", true);
+    EXPECT_EQ(web.evalConsole("localStorage.getItem('theme')"), "platinum");
+    web.loadHtml("https://other.example/page", "<html><body><p>Other</p></body></html>", true);
+    EXPECT_EQ(web.evalConsole("localStorage.getItem('theme')"), "null");
+}
+
+TEST_F(BrowserRenderingFixture, Html5DetailsProgressMeterCanvasAndPicture) {
+    mac::WebEngine web(qd);
+    const std::string html =
+        "<!DOCTYPE html><html><body style='margin:0;padding:8px;background:#ffffff;'>"
+        "<details id='det'><summary>More Info</summary>"
+        "<div style='width:140px;height:40px;background:#d93025;'>Hidden Secret</div>"
+        "</details>"
+        "<progress value='75' max='100' style='width:160px;height:16px;'></progress><br>"
+        "<meter value='0.9' min='0' max='1' low='0.3' high='0.7' optimum='0.9' style='width:120px;height:16px;'></meter><br>"
+        "<canvas id='cv' width='120' height='60'></canvas>"
+        "<picture>"
+        "<source media='(min-width: 400px)' srcset='data:image/svg+xml,%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20width=%2724%27%20height=%2724%27%3E%3Crect%20width=%2724%27%20height=%2724%27%20fill=%27%236a1b9a%27/%3E%3C/svg%3E 1x'>"
+        "<img width='24' height='24' src='about:fallback'>"
+        "</picture>"
+        "<script>"
+        "var c = document.getElementById('cv');"
+        "var ctx = c.getContext('2d');"
+        "ctx.fillStyle = '#0066cc'; ctx.fillRect(0, 0, 120, 60);"
+        "ctx.fillStyle = '#ffaa00'; ctx.beginPath(); ctx.arc(60, 30, 20, 0, Math.PI * 2); ctx.fill();"
+        "ctx.fillStyle = '#ffffff'; ctx.font = 'bold 14px sans-serif'; ctx.fillText('OK', 48, 35);"
+        "</script></body></html>";
+
+    web.loadHtml("about:html5test", html, true);
+    web.render(vp, false);
+
+    // 1. <details> starts closed -> red secret box (#d93025) must NOT be visible!
+    EXPECT_FALSE(hasRGBNear(qd, 0, 0, 200, 120, 217, 48, 37, 15));
+    // 2. <progress> renders blue fill (#1a73e8) and <meter> renders optimal green (#2e9e4f)
+    EXPECT_TRUE(hasRGBNear(qd, 0, 16, 200, 120, 26, 115, 232, 20));
+    EXPECT_TRUE(hasRGBNear(qd, 0, 24, 200, 140, 46, 158, 79, 20));
+    // 3. <canvas> 2D renders blue background (#0066cc) AND orange arc (#ffaa00)!
+    EXPECT_TRUE(hasRGBNear(qd, 0, 40, 200, 180, 0, 102, 204, 15));
+    EXPECT_TRUE(hasRGBNear(qd, 20, 40, 140, 180, 255, 170, 0, 20));
+    // 4. <picture><source> resolved purple SVG into nested <img>!
+    EXPECT_TRUE(hasRGBNear(qd, 100, 40, 260, 180, 106, 27, 154, 20));
+
+    // 5. Clicking <summary> toggles <details> open -> red secret box (#d93025) becomes visible!
+    EXPECT_TRUE(web.handleClick(30, 14, vp, false));
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 0, 16, 200, 100, 217, 48, 37, 15));
+
+    // Clicking <summary> again closes <details>!
+    EXPECT_TRUE(web.handleClick(30, 14, vp, false));
+    web.render(vp, false);
+    EXPECT_FALSE(hasRGBNear(qd, 0, 16, 200, 100, 217, 48, 37, 15));
+}
+
+TEST_F(BrowserRenderingFixture, Css3OutlineTextShadowEllipsisHoverAndAboutConsole) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://example.org/dir/page.html",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin: 0; padding: 12px; background: #ffffff; }"
+        ".outlined { width: 100px; height: 30px; margin: 10px; background: #ffffff; outline: 4px solid #c2185b; outline-offset: 4px; }"
+        ".shadowed { font-size: 20px; color: #111111; text-shadow: 4px 4px 3px #1565c0; }"
+        ".ellip { width: 80px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }"
+        "</style></head><body>"
+        "<div class='outlined'>Box</div>"
+        "<div class='shadowed'>Shadow</div>"
+        "<div class='ellip'>VeryLongUnbrokenMacintoshFilenameForEllipsisTest</div>"
+        "<p><a id='lnk' href='../target.html'>Hover Link</a></p>"
+        "</body></html>", false);
+    web.render(vp, false);
+
+    // CSS outline (#c2185b) paints outside border box!
+    EXPECT_TRUE(hasRGBNear(qd, 0, 0, 160, 80, 194, 24, 91, 20));
+    // Blurred text-shadow (#1565c0) renders tinted shadow pixels!
+    EXPECT_TRUE(hasRGBNear(qd, 0, 50, 220, 120, 21, 101, 192, 90));
+
+    // Hovering over the <a> link populates hoveredUrl() with resolved URL!
+    bool foundHover = false;
+    for (int y = 90; y < 200 && !foundHover; y += 6) {
+        web.handleMouseMove(35, y, vp, false);
+        if (web.hoveredUrl() == "https://example.org/target.html") foundHover = true;
+    }
+    EXPECT_TRUE(foundHover);
+    // Moving off the link clears hoveredUrl()
+    web.handleMouseMove(600, 400, vp, false);
+    EXPECT_TRUE(web.hoveredUrl().empty());
+
+    // Built-in about:console page evaluates JS expressions and renders DevTools output!
+    web.navigate("about:console?eval=21*2", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.pageTitle(), "MacWeb DevTools Console");
+    EXPECT_NE(web.pageHtml().find("21*2"), std::string::npos);
+    EXPECT_NE(web.pageHtml().find("&lt; 42"), std::string::npos);
+}
+
+TEST(BrowserHttpClientTest, CharsetWindows1252DecodingAndEtagConditional304) {
+    // Windows-1252 payload with € (0x80), — (0x97), ™ (0x99), and é (0xE9)
+    std::string rawWin1252 = "<html><head><meta charset=\"windows-1252\"></head><body>Caf\xE9 \x80 10\x97Mac\x99</body></html>";
+    std::vector<uint8_t> bytes(rawWin1252.begin(), rawWin1252.end());
+    std::string utf8 = mac::HttpClient::decodeHtmlToUtf8(bytes, "text/html; charset=ISO-8859-1");
+    EXPECT_NE(utf8.find("Caf\xC3\xA9"), std::string::npos);     // é
+    EXPECT_NE(utf8.find("\xE2\x82\xAC"), std::string::npos);    // €
+    EXPECT_NE(utf8.find("\xE2\x80\x94"), std::string::npos);    // —
+    EXPECT_NE(utf8.find("\xE2\x84\xA2"), std::string::npos);    // ™
+
+    // ETag / Last-Modified cache seeding + HTTP 304 Not Modified resolution
+    mac::HttpClient::clearCache();
+    mac::HttpResponse cached;
+    cached.ok = true;
+    cached.statusCode = 200;
+    cached.finalUrl = "https://example.test/style.css";
+    cached.contentType = "text/css";
+    cached.etag = "\"v42-abc\"";
+    cached.lastModified = "Mon, 28 Dec 2026 07:00:00 GMT";
+    const std::string cssBody = "body { color: #123456; }";
+    cached.body.assign(cssBody.begin(), cssBody.end());
+    mac::HttpClient::seedCacheEntry(cached.finalUrl, cached);
+
+    std::string etag, lm;
+    EXPECT_TRUE(mac::HttpClient::lookupCachedValidators(cached.finalUrl, etag, lm));
+    EXPECT_EQ(etag, "\"v42-abc\"");
+    EXPECT_EQ(lm, "Mon, 28 Dec 2026 07:00:00 GMT");
+
+    mac::HttpResponse r304;
+    r304.statusCode = 304;
+    r304.etag = "\"v42-abc\"";
+    mac::HttpResponse merged = mac::HttpClient::resolveNotModified(cached.finalUrl, r304);
+    EXPECT_TRUE(merged.ok);
+    EXPECT_TRUE(merged.fromCache);
+    EXPECT_EQ(merged.statusCode, 304);
+    EXPECT_EQ(merged.bodyAsString(), cssBody);
+}

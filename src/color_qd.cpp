@@ -1,6 +1,8 @@
 #include "color_qd.h"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <queue>
 
 namespace mac {
 
@@ -1916,7 +1918,8 @@ void ColorQD::blitCore(uint32_t currentPort,
                        int16_t mode,
                        uint32_t maskRgnH, const uint8_t* maskRgnBytes, size_t maskRgnLen,
                        const uint8_t* maskHostPtr, uint32_t maskBaseAddr, int maskRowBytes, int maskPixelSize,
-                       const MacRect& maskBounds, const MacRect& maskRect, bool hasMaskBits) {
+                       const MacRect& maskBounds, const MacRect& maskRect, bool hasMaskBits,
+                       uint32_t maskPmTable) {
     if (srcRect.empty() || dstRect.empty() || srcRowBytes <= 0 || dst.rowBytes <= 0) return;
     if (!srcHostPtr && srcBaseAddr == 0) return;
     if (dst.baseAddr == 0) return;
@@ -2065,19 +2068,20 @@ void ColorQD::blitCore(uint32_t currentPort,
 
     // Strip ditherCopy (0x40) flag and decide upfront whether destination CLUT / inverse table is needed
     int baseMode = mode & ~0x40;
+    bool deepMaskBlend = (hasMaskBits && maskPixelSize > 1);
     bool isColorCurPort = (currentPort && isColorPort(currentPort));
-    bool indexed8FastModes = (srcPixelSize <= 8 && dst.pixelSize == 8 &&
+    bool indexed8FastModes = (!deepMaskBlend && srcPixelSize <= 8 && dst.pixelSize == 8 &&
                               (baseMode == srcCopy || baseMode == srcOr ||
                                baseMode == srcXor || baseMode == srcBic ||
                                baseMode == transparent ||
                                (srcPixelSize == 1 && baseMode >= 0 && baseMode <= 7)));
-    bool mono1To1Fast = (srcPixelSize == 1 && dst.pixelSize == 1 && baseMode >= 0 && baseMode <= 7);
+    bool mono1To1Fast = (!deepMaskBlend && srcPixelSize == 1 && dst.pixelSize == 1 && baseMode >= 0 && baseMode <= 7);
     bool needPortIndices = (!mono1To1Fast) &&
                            ((!indexed8FastModes) || (srcPixelSize == 1) ||
                             (baseMode == transparent) || (baseMode == srcBic));
     bool needDstInv = false;
     if (dst.pixelSize <= 8 && !mono1To1Fast) {
-        if (!indexed8FastModes) {
+        if (!indexed8FastModes || deepMaskBlend) {
             needDstInv = true;
         } else {
             if (srcPixelSize > 1 && !srcClutIdentity && srcClut && srcClutCount > 0) needDstInv = true;
@@ -2085,7 +2089,7 @@ void ColorQD::blitCore(uint32_t currentPort,
         }
     }
     bool needDstClut = (!mono1To1Fast) &&
-                       (needDstInv || (dst.pixelSize > 8) ||
+                       (needDstInv || deepMaskBlend || (dst.pixelSize > 8) ||
                         (baseMode == transparent || baseMode == srcOr || baseMode == srcBic) ||
                         !indexed8FastModes);
 
@@ -2587,6 +2591,20 @@ general_path:
     int srcMaxPxW = (srcRowBytes * 8) / std::max(1, srcPixelSize);
     int maskMaxPxW = hasMaskBits ? ((maskRowBytes * 8) / std::max(1, maskPixelSize)) : 0;
 
+    // Resolve deep-mask ColorTable when maskPixelSize > 1 (CopyDeepMask per-channel blending!)
+    MacRGB16 fallbackMaskClut[256];
+    const MacRGB16* maskClut = nullptr;
+    int maskClutCount = 0;
+    if (deepMaskBlend && maskPixelSize <= 8) {
+        const uint8_t* dummyInv = nullptr;
+        if (maskPmTable != 0 && resolveCachedColorTable(maskPmTable, false, maskClut, maskClutCount, dummyInv)) {
+            // Use mask's explicit ColorTable
+        } else {
+            fillGrayscaleCLUT(maskPixelSize, fallbackMaskClut, maskClutCount);
+            maskClut = fallbackMaskClut;
+        }
+    }
+
     for (int ry = 0; ry < ch; ++ry) {
         int dy = dy0 + ry;
         int sy = unscaled ? (srcRect.top + dy - effSrcBounds.top)
@@ -2617,12 +2635,31 @@ general_path:
             int dx = dx0 + rx;
             int gx = dstOffX + dx;
 
+            bool partialDeepMask = false;
+            MacRGB16 maskRGB{0, 0, 0};
             if (hasMaskBits) {
                 int mx = unscaledMask ? (maskRect.left + dx - maskBounds.left)
                                       : (maskRect.left + (dx * mw) / dw - maskBounds.left);
                 if (mx < 0 || mx >= maskMaxPxW) continue;
                 uint32_t mv = readPixelFromRow(mem_, mRowHost, mRowAddr, mx, maskPixelSize);
-                if (mv == 0) continue;
+                if (!deepMaskBlend) {
+                    if (mv == 0) continue;
+                } else {
+                    if (maskPixelSize == 16) {
+                        maskRGB = unpackRGB555_16(static_cast<uint16_t>(mv));
+                    } else if (maskPixelSize == 32) {
+                        maskRGB = toRGB16({static_cast<uint8_t>((mv >> 16) & 0xFF),
+                                           static_cast<uint8_t>((mv >> 8) & 0xFF),
+                                           static_cast<uint8_t>(mv & 0xFF)});
+                    } else if (maskClut && static_cast<int>(mv) < maskClutCount) {
+                        maskRGB = maskClut[mv];
+                    } else {
+                        maskRGB = {0xFFFF, 0xFFFF, 0xFFFF};
+                    }
+                    // Classic Mac CopyDeepMask: white mask = 100% dst (transparent), black = 100% src
+                    if (maskRGB.r == 0xFFFFu && maskRGB.g == 0xFFFFu && maskRGB.b == 0xFFFFu) continue;
+                    if (maskRGB.r != 0u || maskRGB.g != 0u || maskRGB.b != 0u) partialDeepMask = true;
+                }
             }
 
             int sx = unscaled ? (srcRect.left + dx - effSrcBounds.left)
@@ -2631,8 +2668,8 @@ general_path:
 
             uint32_t spix = readPixelFromRow(mem_, sRowHost, sRowAddr, sx, srcPixelSize);
 
-            // Fast indexed -> indexed / 1-bit handling
-            if (srcPixelSize <= 8 && dst.pixelSize == 8) {
+            // Fast indexed -> indexed / 1-bit handling (skipped when partial deep-mask blend is active)
+            if (!partialDeepMask && srcPixelSize <= 8 && dst.pixelSize == 8) {
                 uint8_t p = static_cast<uint8_t>(spix);
                 uint8_t mp = effectiveIdentity ? p : remap[p];
                 if (baseMode == srcCopy) {
@@ -2727,6 +2764,30 @@ general_path:
                 (sc.g >> 8) == (portBk16.g >> 8) &&
                 (sc.b >> 8) == (portBk16.b >> 8)) {
                 continue;
+            }
+
+            if (partialDeepMask) {
+                // Blend source RGB with destination RGB per channel using maskRGB (0=100% src, 0xFFFF=100% dst)
+                uint32_t dpix = readPixelFromRow(mem_, dRowHost, dRowAddr, gx, dst.pixelSize);
+                MacRGB16 dc{};
+                if (dst.pixelSize == 16) {
+                    dc = unpackRGB555_16(static_cast<uint16_t>(dpix));
+                } else if (dst.pixelSize == 32) {
+                    dc = toRGB16({static_cast<uint8_t>((dpix >> 16) & 0xFF),
+                                  static_cast<uint8_t>((dpix >> 8) & 0xFF),
+                                  static_cast<uint8_t>(dpix & 0xFF)});
+                } else if (dst.pixelSize == 1) {
+                    dc = dpix ? MacRGB16{0, 0, 0} : MacRGB16{0xFFFF, 0xFFFF, 0xFFFF};
+                } else if (static_cast<int>(dpix) < dstClutCount) {
+                    dc = dstClut[dpix];
+                }
+                auto blendCh = [](uint16_t s, uint16_t d, uint16_t m) -> uint16_t {
+                    return static_cast<uint16_t>(
+                        (static_cast<uint32_t>(s) * (0xFFFFu - m) + static_cast<uint32_t>(d) * m) / 0xFFFFu);
+                };
+                sc = {blendCh(sc.r, dc.r, maskRGB.r),
+                      blendCh(sc.g, dc.g, maskRGB.g),
+                      blendCh(sc.b, dc.b, maskRGB.b)};
             }
 
             if (dst.pixelSize == 1) {
@@ -2842,7 +2903,8 @@ void ColorQD::copyMask(uint32_t currentPort, uint32_t srcBitsPtr, uint32_t maskB
              srcClut, srcClutCount, srcIdentity,
              dst, srcRect, dstRect, mode,
              maskRgnH, nullptr, 0,
-             nullptr, mask.baseAddr, mask.rowBytes, mask.pixelSize, mask.bounds, maskRect, hasMask);
+             nullptr, mask.baseAddr, mask.rowBytes, mask.pixelSize, mask.bounds, maskRect, hasMask,
+             mask.pmTable);
 }
 
 void ColorQD::blitHostBufferToPort(uint32_t currentPort,
@@ -3006,6 +3068,690 @@ void ColorQD::plotCIcon(uint32_t currentPort, const MacRect& dstRect, uint32_t c
                          pmBounds, dstRect, srcCopy,
                          nullptr, 0,
                          maskData, maskRB, &maskBounds);
+}
+
+// =========================================================================
+// Full PixPat Color Pattern Decoding & Tiled Shape Fills
+// =========================================================================
+
+void ColorQD::buildHostPixPat(const uint8_t* pixData, int rowBytes, int pixelSize,
+                              const MacRect& bounds, const MacRGB16* clut, int clutCount,
+                              const Pattern& pat1Data, DecodedPixPat& out) {
+    out = DecodedPixPat{};
+    out.pat1Data = pat1Data;
+    int w = bounds.width();
+    int h = bounds.height();
+    if (!pixData || w <= 0 || h <= 0 || rowBytes <= 0 || w > 512 || h > 512) {
+        out.patType = 0;
+        return;
+    }
+    ensureActiveInvTable();
+    out.patType = 1;
+    out.width   = w;
+    out.height  = h;
+    out.tileRGB.resize(static_cast<size_t>(w * h));
+    out.tileIdx8.resize(static_cast<size_t>(w * h));
+
+    int maxPxW = (rowBytes * 8) / std::max(1, pixelSize);
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* row = pixData + y * rowBytes;
+        for (int x = 0; x < w; ++x) {
+            MacRGB16 rgb{0xFFFF, 0xFFFF, 0xFFFF};
+            if (x < maxPxW) {
+                uint32_t v = readPixelFromRow(mem_, row, 0, x, pixelSize);
+                if (pixelSize == 16) {
+                    rgb = unpackRGB555_16(static_cast<uint16_t>(v));
+                } else if (pixelSize == 32) {
+                    rgb = toRGB16({static_cast<uint8_t>((v >> 16) & 0xFF),
+                                   static_cast<uint8_t>((v >> 8) & 0xFF),
+                                   static_cast<uint8_t>(v & 0xFF)});
+                } else if (pixelSize == 1) {
+                    rgb = v ? MacRGB16{0, 0, 0} : MacRGB16{0xFFFF, 0xFFFF, 0xFFFF};
+                } else if (clut && static_cast<int>(v) < clutCount) {
+                    rgb = clut[v];
+                } else if (static_cast<int>(v) < activeClutCount_) {
+                    rgb = activeClut_[v];
+                }
+            }
+            size_t idx = static_cast<size_t>(y * w + x);
+            out.tileRGB[idx]  = rgb;
+            out.tileIdx8[idx] = lookupInvTable444(invTable444_.data(), rgb);
+        }
+    }
+}
+
+bool ColorQD::decodePixPat(uint32_t ppH, DecodedPixPat& out) {
+    out = DecodedPixPat{};
+    if (!ppH) return false;
+    uint32_t pp = mem_.derefHandle(ppH);
+    if (!pp) return false;
+
+    uint16_t patType = mem_.read16(pp + 0);
+    mem_.readBytes(pp + 20, out.pat1Data.data(), 8);
+    out.patType = static_cast<int>(patType);
+
+    if (patType == 0) {
+        return true;
+    }
+
+    uint32_t pmH = mem_.read32(pp + 2);
+    uint32_t pm  = pmH ? mem_.derefHandle(pmH) : 0u;
+    if (patType == 2) {
+        uint32_t cTabH = pm ? mem_.read32(pm + 42) : 0u;
+        MacRGB16 rgb[256];
+        int cnt = 0;
+        if (cTabH && readColorTable(cTabH, rgb, cnt) && cnt > 0) {
+            out.ditherRGB = rgb[0];
+        } else {
+            out.ditherRGB = {0, 0, 0};
+        }
+        return true;
+    }
+
+    if (patType == 1 && pm) {
+        int rb = static_cast<int>(mem_.read16(pm + 4) & 0x3FFFu);
+        MacRect bounds = mem_.readRect(pm + 6);
+        int pSize = static_cast<int>(mem_.read16(pm + 32));
+        if (pSize != 1 && pSize != 2 && pSize != 4 && pSize != 8 && pSize != 16 && pSize != 32) pSize = 8;
+        uint32_t cTabH = mem_.read32(pm + 42);
+        uint32_t dataH = mem_.read32(pp + 6);
+        uint32_t dataP = dataH ? mem_.derefHandle(dataH) : 0u;
+        uint32_t dataSz = dataH ? mem_.getHandleSize(dataH) : 0u;
+
+        int h = bounds.height();
+        if (dataP && rb > 0 && h > 0 && static_cast<uint32_t>(rb * h) <= dataSz) {
+            const MacRGB16* clut = activeClut_.data();
+            int clutCount = activeClutCount_;
+            const uint8_t* dummyInv = nullptr;
+            if (cTabH) resolveCachedColorTable(cTabH, false, clut, clutCount, dummyInv);
+
+            const uint8_t* hostPtr = resolveHostPtr(dataP, static_cast<uint32_t>(rb * h));
+            if (hostPtr) {
+                buildHostPixPat(hostPtr, rb, pSize, bounds, clut, clutCount, out.pat1Data, out);
+            } else {
+                std::vector<uint8_t> tmp(static_cast<size_t>(rb * h));
+                mem_.readBytes(dataP, tmp.data(), static_cast<uint32_t>(tmp.size()));
+                buildHostPixPat(tmp.data(), rb, pSize, bounds, clut, clutCount, out.pat1Data, out);
+            }
+            return true;
+        }
+    }
+
+    out.patType = 0;
+    return true;
+}
+
+void ColorQD::fillSpanWithPixPat(int ly, int lx0, int lx1, const DecodedPixPat& pp) {
+    if (lx0 >= lx1) return;
+    if (pp.patType == 0) {
+        qd_.fillSpanLocal(ly, lx0, lx1, pp.pat1Data, patCopy);
+        return;
+    }
+    if (pp.patType == 2) {
+        GrafState saved = qd_.state();
+        RGBColor c8 = toRGB8(pp.ditherRGB);
+        qd_.setForeColor(c8);
+        qd_.setForeIndex(static_cast<uint8_t>(color2Index(pp.ditherRGB)));
+        qd_.fillSpanLocal(ly, lx0, lx1, QuickDraw::PAT_BLACK, patCopy);
+        qd_.state() = saved;
+        return;
+    }
+    if (pp.patType != 1 || pp.width <= 0 || pp.height <= 0 ||
+        pp.tileRGB.size() < static_cast<size_t>(pp.width * pp.height)) {
+        qd_.fillSpanLocal(ly, lx0, lx1, pp.pat1Data, patCopy);
+        return;
+    }
+
+    const GrafState& st = qd_.state();
+    int gy = ly + st.origin.v;
+    if (gy < st.clipRect.top || gy >= st.clipRect.bottom) return;
+    int gx0 = std::max<int>(lx0 + st.origin.h, st.clipRect.left);
+    int gx1 = std::min<int>(lx1 + st.origin.h, st.clipRect.right);
+    if (gx0 >= gx1) return;
+
+    int tw = pp.width;
+    int th = pp.height;
+    int ty = ((gy % th) + th) % th;
+    const MacRGB16* rgbRow = pp.tileRGB.data() + static_cast<size_t>(ty * tw);
+    const uint8_t*  idxRow = pp.tileIdx8.data() + static_cast<size_t>(ty * tw);
+
+    for (int gx = gx0; gx < gx1; ++gx) {
+        int tx = ((gx % tw) + tw) % tw;
+        qd_.setCPixelLocal(gx - st.origin.h, ly, toRGB8(rgbRow[tx]), idxRow[tx]);
+    }
+}
+
+void ColorQD::fillRectWithPixPat(const MacRect& r, const DecodedPixPat& pp) {
+    if (r.empty()) return;
+    int y0 = std::max<int>(r.top, qd_.state().clipRect.top - qd_.state().origin.v);
+    int y1 = std::min<int>(r.bottom, qd_.state().clipRect.bottom - qd_.state().origin.v);
+    for (int y = y0; y < y1; ++y) {
+        fillSpanWithPixPat(y, r.left, r.right, pp);
+    }
+}
+
+void ColorQD::fillOvalWithPixPat(const MacRect& r, const DecodedPixPat& pp) {
+    if (r.empty()) return;
+    int y0 = std::max<int>(r.top, qd_.state().clipRect.top - qd_.state().origin.v);
+    int y1 = std::min<int>(r.bottom, qd_.state().clipRect.bottom - qd_.state().origin.v);
+    for (int y = y0; y < y1; ++y) {
+        int x0 = 0, x1 = 0;
+        if (QuickDraw::ovalSpanForRow(y, r, x0, x1)) {
+            fillSpanWithPixPat(y, x0, x1, pp);
+        }
+    }
+}
+
+void ColorQD::fillRoundRectWithPixPat(const MacRect& r, int16_t ovalW, int16_t ovalH, const DecodedPixPat& pp) {
+    if (r.empty()) return;
+    int rx = std::min<int>(std::max<int>(0, ovalW) / 2, r.width() / 2);
+    int ry = std::min<int>(std::max<int>(0, ovalH) / 2, r.height() / 2);
+    int y0 = std::max<int>(r.top, qd_.state().clipRect.top - qd_.state().origin.v);
+    int y1 = std::min<int>(r.bottom, qd_.state().clipRect.bottom - qd_.state().origin.v);
+    for (int y = y0; y < y1; ++y) {
+        int x0 = 0, x1 = 0;
+        if (QuickDraw::roundRectSpanForRow(y, r, rx, ry, x0, x1)) {
+            fillSpanWithPixPat(y, x0, x1, pp);
+        }
+    }
+}
+
+void ColorQD::fillArcWithPixPat(const MacRect& r, int16_t startAngle, int16_t arcAngle, const DecodedPixPat& pp) {
+    if (r.empty() || arcAngle == 0) return;
+    if (std::abs(arcAngle) >= 360) { fillOvalWithPixPat(r, pp); return; }
+    int start = startAngle % 360;
+    if (start < 0) start += 360;
+    int span = arcAngle;
+    if (span < 0) {
+        start = (start + span) % 360;
+        if (start < 0) start += 360;
+        span = -span;
+    }
+    double cx = (r.left + r.right) * 0.5;
+    double cy = (r.top + r.bottom) * 0.5;
+    double invRx = 2.0 / std::max(1, r.width());
+    double invRy = 2.0 / std::max(1, r.height());
+    constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+
+    int y0 = std::max<int>(r.top, qd_.state().clipRect.top - qd_.state().origin.v);
+    int y1 = std::min<int>(r.bottom, qd_.state().clipRect.bottom - qd_.state().origin.v);
+    for (int y = y0; y < y1; ++y) {
+        int ox0 = 0, ox1 = 0;
+        if (!QuickDraw::ovalSpanForRow(y, r, ox0, ox1)) continue;
+        int runStart = ox0;
+        bool inRun = false;
+        for (int x = ox0; x <= ox1; ++x) {
+            bool inside = false;
+            if (x < ox1) {
+                double dx = (x + 0.5 - cx) * invRx;
+                double dy = (y + 0.5 - cy) * invRy;
+                double ang = std::atan2(dx, -dy) * kRadToDeg;
+                if (ang < 0.0) ang += 360.0;
+                double rel = ang - static_cast<double>(start);
+                if (rel < 0.0) rel += 360.0;
+                inside = (rel <= static_cast<double>(span));
+            }
+            if (inside && !inRun) { runStart = x; inRun = true; }
+            else if (!inside && inRun) { fillSpanWithPixPat(y, runStart, x, pp); inRun = false; }
+        }
+    }
+}
+
+void ColorQD::fillRgnBytesWithPixPat(const uint8_t* rgnData, size_t rgnLen, const DecodedPixPat& pp,
+                                     const std::function<int16_t(int32_t)>& mapX,
+                                     const std::function<int16_t(int32_t)>& mapY) {
+    QuickDraw::rasterizeRegionBytes(rgnData, rgnLen, [&](int y, int x0, int x1) {
+        int ly  = mapY ? mapY(y)  : y;
+        int lx0 = mapX ? mapX(x0) : x0;
+        int lx1 = mapX ? mapX(x1) : x1;
+        fillSpanWithPixPat(ly, lx0, lx1, pp);
+    });
+}
+
+void ColorQD::fillPolyPointsWithPixPat(const MacPoint* pts, size_t count, const DecodedPixPat& pp) {
+    if (!pts || count < 3) return;
+    int minY = pts[0].v, maxY = pts[0].v;
+    for (size_t i = 1; i < count; ++i) {
+        minY = std::min<int>(minY, pts[i].v);
+        maxY = std::max<int>(maxY, pts[i].v);
+    }
+    int y0 = std::max<int>(minY, qd_.state().clipRect.top - qd_.state().origin.v);
+    int y1 = std::min<int>(maxY, qd_.state().clipRect.bottom - qd_.state().origin.v);
+    std::vector<int> xs;
+    xs.reserve(count);
+    for (int y = y0; y < y1; ++y) {
+        xs.clear();
+        for (size_t i = 0; i < count; ++i) {
+            MacPoint a = pts[i];
+            MacPoint b = pts[(i + 1) % count];
+            if (a.v == b.v) continue;
+            if (a.v > b.v) std::swap(a, b);
+            if (y < a.v || y >= b.v) continue;
+            xs.push_back(a.h + ((y - a.v) * (b.h - a.h)) / (b.v - a.v));
+        }
+        std::sort(xs.begin(), xs.end());
+        for (size_t i = 0; i + 1 < xs.size(); i += 2) {
+            if (xs[i] < xs[i + 1]) fillSpanWithPixPat(y, xs[i], xs[i + 1], pp);
+        }
+    }
+}
+
+void ColorQD::fillCRect(uint32_t currentPort, const MacRect& r, uint32_t ppH) {
+    if (currentPort) syncQuickDrawFromPort(currentPort);
+    DecodedPixPat pp;
+    if (!decodePixPat(ppH, pp)) { qd_.fillRect(r, QuickDraw::PAT_BLACK); return; }
+    fillRectWithPixPat(r, pp);
+}
+
+void ColorQD::fillCOval(uint32_t currentPort, const MacRect& r, uint32_t ppH) {
+    if (currentPort) syncQuickDrawFromPort(currentPort);
+    DecodedPixPat pp;
+    if (!decodePixPat(ppH, pp)) { qd_.fillOval(r, QuickDraw::PAT_BLACK); return; }
+    fillOvalWithPixPat(r, pp);
+}
+
+void ColorQD::fillCRoundRect(uint32_t currentPort, const MacRect& r, int16_t ovalW, int16_t ovalH, uint32_t ppH) {
+    if (currentPort) syncQuickDrawFromPort(currentPort);
+    DecodedPixPat pp;
+    if (!decodePixPat(ppH, pp)) { qd_.fillRoundRect(r, ovalW, ovalH, QuickDraw::PAT_BLACK); return; }
+    fillRoundRectWithPixPat(r, ovalW, ovalH, pp);
+}
+
+void ColorQD::fillCArc(uint32_t currentPort, const MacRect& r, int16_t startAngle, int16_t arcAngle, uint32_t ppH) {
+    if (currentPort) syncQuickDrawFromPort(currentPort);
+    DecodedPixPat pp;
+    if (!decodePixPat(ppH, pp)) { qd_.fillArc(r, startAngle, arcAngle, QuickDraw::PAT_BLACK); return; }
+    fillArcWithPixPat(r, startAngle, arcAngle, pp);
+}
+
+void ColorQD::fillCRgn(uint32_t currentPort, uint32_t rgnH, uint32_t ppH) {
+    if (!rgnH) return;
+    if (currentPort) syncQuickDrawFromPort(currentPort);
+    DecodedPixPat pp;
+    if (!decodePixPat(ppH, pp)) { qd_.fillRgn(rgnH, QuickDraw::PAT_BLACK); return; }
+    qd_.rasterizeRegion(rgnH, [&](int y, int x0, int x1) {
+        fillSpanWithPixPat(y, x0, x1, pp);
+    });
+}
+
+void ColorQD::fillCPoly(uint32_t currentPort, uint32_t polyH, uint32_t ppH) {
+    if (!polyH) return;
+    if (currentPort) syncQuickDrawFromPort(currentPort);
+    uint32_t p = mem_.derefHandle(polyH);
+    if (!p) return;
+    uint16_t sz = mem_.read16(p);
+    if (sz < 14) return;
+    size_t n = (sz - 10) / 4;
+    std::vector<MacPoint> pts;
+    pts.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        pts.push_back(mem_.readPoint(p + 10u + static_cast<uint32_t>(i * 4)));
+    }
+    DecodedPixPat pp;
+    if (!decodePixPat(ppH, pp)) {
+        qd_.drawPolyPoints(pts.data(), pts.size(), false, QuickDraw::PAT_BLACK, patCopy);
+        return;
+    }
+    fillPolyPointsWithPixPat(pts.data(), pts.size(), pp);
+}
+
+// =========================================================================
+// ScrollRect with Exact Complex Exposed UpdateRgn Computation
+// =========================================================================
+
+void ColorQD::scrollRect(uint32_t currentPort, const MacRect& r, int16_t dh, int16_t dv, uint32_t updateRgnH) {
+    if (currentPort) syncQuickDrawFromPort(currentPort);
+    if (r.empty()) {
+        if (updateRgnH) qd_.setEmptyRgn(updateRgnH);
+        return;
+    }
+
+    // Effective scrolled region is r intersected with active port clip/visRgn
+    const GrafState& st = qd_.state();
+    MacRect localClip = {
+        static_cast<int16_t>(st.clipRect.top    - st.origin.v),
+        static_cast<int16_t>(st.clipRect.left   - st.origin.h),
+        static_cast<int16_t>(st.clipRect.bottom - st.origin.v),
+        static_cast<int16_t>(st.clipRect.right  - st.origin.h)
+    };
+    MacRect effR = {
+        std::max(r.top,    localClip.top),
+        std::max(r.left,   localClip.left),
+        std::min(r.bottom, localClip.bottom),
+        std::min(r.right,  localClip.right)
+    };
+
+    if (effR.empty() || (dh == 0 && dv == 0)) {
+        if (updateRgnH) qd_.setEmptyRgn(updateRgnH);
+        return;
+    }
+
+    qd_.scrollRect(effR, dh, dv);
+
+    if (updateRgnH) {
+        // Exposed updateRgn = effR \ (offset(effR, dh, dv) ∩ effR) -> exact L-shape for 2D scroll!
+        MacRect moved = {
+            static_cast<int16_t>(std::max<int32_t>(effR.top,    static_cast<int32_t>(effR.top)    + dv)),
+            static_cast<int16_t>(std::max<int32_t>(effR.left,   static_cast<int32_t>(effR.left)   + dh)),
+            static_cast<int16_t>(std::min<int32_t>(effR.bottom, static_cast<int32_t>(effR.bottom) + dv)),
+            static_cast<int16_t>(std::min<int32_t>(effR.right,  static_cast<int32_t>(effR.right)  + dh))
+        };
+        std::vector<QuickDraw::RgnBand> baseBands = {{effR.top, effR.bottom, {effR.left, effR.right}}};
+        std::vector<QuickDraw::RgnBand> movedBands;
+        if (!moved.empty()) {
+            movedBands.push_back({moved.top, moved.bottom, {moved.left, moved.right}});
+        }
+        auto exposed = QuickDraw::combineRegionBands(baseBands, movedBands, QuickDraw::RgnBoolOp::Diff);
+        qd_.writeRegionHandle(updateRgnH, exposed);
+    }
+}
+
+// =========================================================================
+// SeedCFill / CalcCMask (MacPaint 2.0 Paint Bucket & Lasso!) + SeedFill/CalcMask
+// =========================================================================
+
+void ColorQD::seedCFill(uint32_t srcBitsPtr, uint32_t dstBitsPtr,
+                        const MacRect& srcRect, const MacRect& dstRect,
+                        int16_t seedH, int16_t seedV, const ColorMatchFn& matchProc) {
+    ResolvedPixMap src = resolveBitOrPixMap(srcBitsPtr);
+    ResolvedPixMap dst = resolveBitOrPixMap(dstBitsPtr);
+    if (src.baseAddr == 0 || dst.baseAddr == 0 || src.rowBytes <= 0 || dst.rowBytes <= 0) return;
+
+    int w = std::min(srcRect.width(), dstRect.width());
+    int h = std::min(srcRect.height(), dstRect.height());
+    if (w <= 0 || h <= 0) return;
+
+    const MacRGB16* srcClut = activeClut_.data();
+    int srcClutCount = activeClutCount_;
+    if (src.pixelSize > 1 && src.pixelSize <= 8) {
+        const uint8_t* dummyInv = nullptr;
+        if (src.pmTable != 0) resolveCachedColorTable(src.pmTable, false, srcClut, srcClutCount, dummyInv);
+        else ensureActiveClutSynced();
+    }
+
+    int srcSurfH = std::max(1, src.bounds.height());
+    int dstSurfH = std::max(1, dst.bounds.height());
+    const uint8_t* srcHost = resolveHostPtr(src.baseAddr, static_cast<uint32_t>(srcSurfH * src.rowBytes));
+    uint8_t* dstHost = resolveHostPtr(dst.baseAddr, static_cast<uint32_t>(dstSurfH * dst.rowBytes));
+    int srcMaxW = (src.rowBytes * 8) / std::max(1, src.pixelSize);
+    int dstMaxW = (dst.rowBytes * 8) / std::max(1, dst.pixelSize);
+
+    // Clear destination mask region to 0
+    for (int dy = 0; dy < h; ++dy) {
+        int gy = dstRect.top + dy - dst.bounds.top;
+        if (gy < 0 || gy >= dstSurfH) continue;
+        uint8_t* dRow = dstHost ? (dstHost + gy * dst.rowBytes) : nullptr;
+        uint32_t dAddr = dst.baseAddr + static_cast<uint32_t>(gy * dst.rowBytes);
+        for (int dx = 0; dx < w; ++dx) {
+            int gx = dstRect.left + dx - dst.bounds.left;
+            if (gx < 0 || gx >= dstMaxW) continue;
+            writePixelToRow(mem_, dRow, dAddr, gx, dst.pixelSize, 0u);
+        }
+    }
+
+    int startX = seedH - srcRect.left;
+    int startY = seedV - srcRect.top;
+    if (startX < 0 || startX >= w || startY < 0 || startY >= h) return;
+
+    auto readSrcPixelRGB = [&](int lx, int ly, uint32_t& rawVal) -> MacRGB16 {
+        int sx = srcRect.left + lx - src.bounds.left;
+        int sy = srcRect.top  + ly - src.bounds.top;
+        if (sx < 0 || sx >= srcMaxW || sy < 0 || sy >= srcSurfH) { rawVal = 0; return {0, 0, 0}; }
+        const uint8_t* sRow = srcHost ? (srcHost + sy * src.rowBytes) : nullptr;
+        uint32_t sAddr = src.baseAddr + static_cast<uint32_t>(sy * src.rowBytes);
+        rawVal = readPixelFromRow(mem_, sRow, sAddr, sx, src.pixelSize);
+        if (src.pixelSize == 16) return unpackRGB555_16(static_cast<uint16_t>(rawVal));
+        if (src.pixelSize == 32) {
+            return toRGB16({static_cast<uint8_t>((rawVal >> 16) & 0xFF),
+                            static_cast<uint8_t>((rawVal >> 8) & 0xFF),
+                            static_cast<uint8_t>(rawVal & 0xFF)});
+        }
+        if (src.pixelSize == 1) return rawVal ? MacRGB16{0, 0, 0} : MacRGB16{0xFFFF, 0xFFFF, 0xFFFF};
+        if (srcClut && static_cast<int>(rawVal) < srcClutCount) return srcClut[rawVal];
+        return {0, 0, 0};
+    };
+
+    uint32_t seedRaw = 0;
+    MacRGB16 seedColor = readSrcPixelRGB(startX, startY, seedRaw);
+
+    auto matchesSeed = [&](int lx, int ly) -> bool {
+        uint32_t raw = 0;
+        MacRGB16 rgb = readSrcPixelRGB(lx, ly, raw);
+        if (matchProc) {
+            uint32_t pos = 0;
+            if (matchProc(rgb, pos)) return pos == 0u;
+        }
+        if (src.pixelSize <= 8) {
+            return raw == seedRaw || (rgb.r == seedColor.r && rgb.g == seedColor.g && rgb.b == seedColor.b);
+        }
+        return rgb.r == seedColor.r && rgb.g == seedColor.g && rgb.b == seedColor.b;
+    };
+
+    if (!matchesSeed(startX, startY)) return;
+
+    std::vector<uint8_t> visited(static_cast<size_t>(w * h), 0);
+    std::queue<std::pair<int, int>> q;
+    visited[static_cast<size_t>(startY * w + startX)] = 1;
+    q.push({startX, startY});
+
+    static constexpr int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    while (!q.empty()) {
+        auto [cx, cy] = q.front();
+        q.pop();
+
+        int gy = dstRect.top  + cy - dst.bounds.top;
+        int gx = dstRect.left + cx - dst.bounds.left;
+        if (gy >= 0 && gy < dstSurfH && gx >= 0 && gx < dstMaxW) {
+            uint8_t* dRow = dstHost ? (dstHost + gy * dst.rowBytes) : nullptr;
+            uint32_t dAddr = dst.baseAddr + static_cast<uint32_t>(gy * dst.rowBytes);
+            writePixelToRow(mem_, dRow, dAddr, gx, dst.pixelSize, 1u);
+        }
+
+        for (const auto& d : kDirs) {
+            int nx = cx + d[0];
+            int ny = cy + d[1];
+            if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+            size_t idx = static_cast<size_t>(ny * w + nx);
+            if (visited[idx]) continue;
+            if (matchesSeed(nx, ny)) {
+                visited[idx] = 1;
+                q.push({nx, ny});
+            }
+        }
+    }
+}
+
+void ColorQD::calcCMask(uint32_t srcBitsPtr, uint32_t dstBitsPtr,
+                        const MacRect& srcRect, const MacRect& dstRect,
+                        const MacRGB16* seedRGB, const ColorMatchFn& matchProc) {
+    ResolvedPixMap src = resolveBitOrPixMap(srcBitsPtr);
+    ResolvedPixMap dst = resolveBitOrPixMap(dstBitsPtr);
+    if (src.baseAddr == 0 || dst.baseAddr == 0 || src.rowBytes <= 0 || dst.rowBytes <= 0) return;
+
+    int w = std::min(srcRect.width(), dstRect.width());
+    int h = std::min(srcRect.height(), dstRect.height());
+    if (w <= 0 || h <= 0) return;
+
+    const MacRGB16* srcClut = activeClut_.data();
+    int srcClutCount = activeClutCount_;
+    if (src.pixelSize > 1 && src.pixelSize <= 8) {
+        const uint8_t* dummyInv = nullptr;
+        if (src.pmTable != 0) resolveCachedColorTable(src.pmTable, false, srcClut, srcClutCount, dummyInv);
+        else ensureActiveClutSynced();
+    }
+
+    int srcSurfH = std::max(1, src.bounds.height());
+    int dstSurfH = std::max(1, dst.bounds.height());
+    const uint8_t* srcHost = resolveHostPtr(src.baseAddr, static_cast<uint32_t>(srcSurfH * src.rowBytes));
+    uint8_t* dstHost = resolveHostPtr(dst.baseAddr, static_cast<uint32_t>(dstSurfH * dst.rowBytes));
+    int srcMaxW = (src.rowBytes * 8) / std::max(1, src.pixelSize);
+    int dstMaxW = (dst.rowBytes * 8) / std::max(1, dst.pixelSize);
+
+    MacRGB16 wallRGB = seedRGB ? *seedRGB : MacRGB16{0, 0, 0};
+
+    auto isBoundaryWall = [&](int lx, int ly) -> bool {
+        int sx = srcRect.left + lx - src.bounds.left;
+        int sy = srcRect.top  + ly - src.bounds.top;
+        if (sx < 0 || sx >= srcMaxW || sy < 0 || sy >= srcSurfH) return false;
+        const uint8_t* sRow = srcHost ? (srcHost + sy * src.rowBytes) : nullptr;
+        uint32_t sAddr = src.baseAddr + static_cast<uint32_t>(sy * src.rowBytes);
+        uint32_t raw = readPixelFromRow(mem_, sRow, sAddr, sx, src.pixelSize);
+        MacRGB16 rgb{};
+        if (src.pixelSize == 16) rgb = unpackRGB555_16(static_cast<uint16_t>(raw));
+        else if (src.pixelSize == 32) {
+            rgb = toRGB16({static_cast<uint8_t>((raw >> 16) & 0xFF),
+                           static_cast<uint8_t>((raw >> 8) & 0xFF),
+                           static_cast<uint8_t>(raw & 0xFF)});
+        } else if (src.pixelSize == 1) {
+            rgb = raw ? MacRGB16{0, 0, 0} : MacRGB16{0xFFFF, 0xFFFF, 0xFFFF};
+        } else if (srcClut && static_cast<int>(raw) < srcClutCount) {
+            rgb = srcClut[raw];
+        }
+        if (matchProc) {
+            uint32_t pos = 1u;
+            if (matchProc(rgb, pos)) return pos == 0u;
+        }
+        return (rgb.r >> 8) == (wallRGB.r >> 8) &&
+               (rgb.g >> 8) == (wallRGB.g >> 8) &&
+               (rgb.b >> 8) == (wallRGB.b >> 8);
+    };
+
+    // Classic Mac CalcCMask: leak from outer edges of srcRect through non-wall pixels;
+    // everything NOT leaked (walls + enclosed lasso interior) becomes 1 in dstBits!
+    std::vector<uint8_t> leaked(static_cast<size_t>(w * h), 0);
+    std::queue<std::pair<int, int>> q;
+
+    auto trySeedBorder = [&](int bx, int by) {
+        size_t idx = static_cast<size_t>(by * w + bx);
+        if (!leaked[idx] && !isBoundaryWall(bx, by)) {
+            leaked[idx] = 1;
+            q.push({bx, by});
+        }
+    };
+    for (int x = 0; x < w; ++x) {
+        trySeedBorder(x, 0);
+        trySeedBorder(x, h - 1);
+    }
+    for (int y = 1; y < h - 1; ++y) {
+        trySeedBorder(0, y);
+        trySeedBorder(w - 1, y);
+    }
+
+    static constexpr int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    while (!q.empty()) {
+        auto [cx, cy] = q.front();
+        q.pop();
+        for (const auto& d : kDirs) {
+            int nx = cx + d[0];
+            int ny = cy + d[1];
+            if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+            size_t idx = static_cast<size_t>(ny * w + nx);
+            if (leaked[idx]) continue;
+            if (!isBoundaryWall(nx, ny)) {
+                leaked[idx] = 1;
+                q.push({nx, ny});
+            }
+        }
+    }
+
+    for (int dy = 0; dy < h; ++dy) {
+        int gy = dstRect.top + dy - dst.bounds.top;
+        if (gy < 0 || gy >= dstSurfH) continue;
+        uint8_t* dRow = dstHost ? (dstHost + gy * dst.rowBytes) : nullptr;
+        uint32_t dAddr = dst.baseAddr + static_cast<uint32_t>(gy * dst.rowBytes);
+        for (int dx = 0; dx < w; ++dx) {
+            int gx = dstRect.left + dx - dst.bounds.left;
+            if (gx < 0 || gx >= dstMaxW) continue;
+            uint32_t bit = leaked[static_cast<size_t>(dy * w + dx)] ? 0u : 1u;
+            writePixelToRow(mem_, dRow, dAddr, gx, dst.pixelSize, bit);
+        }
+    }
+}
+
+void ColorQD::seedFill(uint32_t srcPtr, uint32_t dstPtr, int16_t srcRow, int16_t dstRow,
+                       int16_t height, int16_t words, int16_t seedH, int16_t seedV) {
+    if (!srcPtr || !dstPtr || srcRow <= 0 || dstRow <= 0 || height <= 0 || words <= 0) return;
+    int w = words * 16;
+    int h = height;
+    // Clear dst
+    for (int y = 0; y < h; ++y) {
+        mem_.zeroBytes(dstPtr + static_cast<uint32_t>(y * dstRow), static_cast<uint32_t>(words * 2));
+    }
+    if (seedH < 0 || seedH >= w || seedV < 0 || seedV >= h) return;
+
+    auto getBit = [&](uint32_t base, int rb, int x, int y) -> bool {
+        uint8_t b = mem_.read8(base + static_cast<uint32_t>(y * rb + (x >> 3)));
+        return (b & (0x80u >> (x & 7))) != 0u;
+    };
+    auto setBit = [&](uint32_t base, int rb, int x, int y) {
+        uint32_t a = base + static_cast<uint32_t>(y * rb + (x >> 3));
+        mem_.write8(a, static_cast<uint8_t>(mem_.read8(a) | (0x80u >> (x & 7))));
+    };
+
+    if (getBit(srcPtr, srcRow, seedH, seedV)) return; // SeedFill floods 0-bits enclosed by 1-bits
+    std::vector<uint8_t> vis(static_cast<size_t>(w * h), 0);
+    std::queue<std::pair<int, int>> q;
+    vis[static_cast<size_t>(seedV * w + seedH)] = 1;
+    q.push({seedH, seedV});
+    static constexpr int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    while (!q.empty()) {
+        auto [cx, cy] = q.front();
+        q.pop();
+        setBit(dstPtr, dstRow, cx, cy);
+        for (const auto& d : kDirs) {
+            int nx = cx + d[0], ny = cy + d[1];
+            if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+            size_t idx = static_cast<size_t>(ny * w + nx);
+            if (vis[idx] || getBit(srcPtr, srcRow, nx, ny)) continue;
+            vis[idx] = 1;
+            q.push({nx, ny});
+        }
+    }
+}
+
+void ColorQD::calcMask(uint32_t srcPtr, uint32_t dstPtr, int16_t srcRow, int16_t dstRow,
+                       int16_t height, int16_t words) {
+    if (!srcPtr || !dstPtr || srcRow <= 0 || dstRow <= 0 || height <= 0 || words <= 0) return;
+    int w = words * 16;
+    int h = height;
+    auto getBit = [&](uint32_t base, int rb, int x, int y) -> bool {
+        uint8_t b = mem_.read8(base + static_cast<uint32_t>(y * rb + (x >> 3)));
+        return (b & (0x80u >> (x & 7))) != 0u;
+    };
+    std::vector<uint8_t> leaked(static_cast<size_t>(w * h), 0);
+    std::queue<std::pair<int, int>> q;
+    auto trySeed = [&](int bx, int by) {
+        size_t idx = static_cast<size_t>(by * w + bx);
+        if (!leaked[idx] && !getBit(srcPtr, srcRow, bx, by)) {
+            leaked[idx] = 1;
+            q.push({bx, by});
+        }
+    };
+    for (int x = 0; x < w; ++x) { trySeed(x, 0); trySeed(x, h - 1); }
+    for (int y = 1; y < h - 1; ++y) { trySeed(0, y); trySeed(w - 1, y); }
+    static constexpr int kDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    while (!q.empty()) {
+        auto [cx, cy] = q.front();
+        q.pop();
+        for (const auto& d : kDirs) {
+            int nx = cx + d[0], ny = cy + d[1];
+            if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+            size_t idx = static_cast<size_t>(ny * w + nx);
+            if (leaked[idx] || getBit(srcPtr, srcRow, nx, ny)) continue;
+            leaked[idx] = 1;
+            q.push({nx, ny});
+        }
+    }
+    for (int y = 0; y < h; ++y) {
+        for (int b = 0; b < words * 2; ++b) {
+            uint8_t byte = 0;
+            for (int bit = 0; bit < 8; ++bit) {
+                int x = b * 8 + bit;
+                if (!leaked[static_cast<size_t>(y * w + x)]) byte |= static_cast<uint8_t>(0x80u >> bit);
+            }
+            mem_.write8(dstPtr + static_cast<uint32_t>(y * dstRow + b), byte);
+        }
+    }
 }
 
 } // namespace mac

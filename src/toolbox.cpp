@@ -63,6 +63,8 @@ void Toolbox::reset() {
     userItemFinishTramp_ = 0;
     mdefFinishTramp_ = 0;
     mixedModeFinishTramp_ = 0;
+    actionFinishTramp_ = 0;
+    tmFinishTramp_ = 0;
     mixedModeActive_ = false;
     cdefDepth_ = 0;
     cdefReturned_ = false;
@@ -74,9 +76,17 @@ void Toolbox::reset() {
     mdefReturned_ = false;
     mixedModeDepth_ = 0;
     mixedModeReturned_ = false;
+    actionDepth_ = 0;
+    actionReturned_ = false;
+    tmDepth_ = 0;
+    tmReturned_ = false;
     classicGrafPorts_.clear();
     menuTrack_ = {};
     growTrack_ = {};
+    ctrlTrack_ = {};
+    tmTasks_.clear();
+    stdFile_ = {};
+    alertTrack_ = {};
     dbStream_ = {};
     soundDriverAsyncPB_ = 0;
     pendingLoadSeg_ = {};
@@ -133,6 +143,8 @@ void Toolbox::stopApplication() {
     userItemFinishTramp_ = 0;
     mdefFinishTramp_ = 0;
     mixedModeFinishTramp_ = 0;
+    actionFinishTramp_ = 0;
+    tmFinishTramp_ = 0;
     mixedModeActive_ = false;
     cdefDepth_ = 0;
     cdefReturned_ = false;
@@ -144,9 +156,17 @@ void Toolbox::stopApplication() {
     mdefReturned_ = false;
     mixedModeDepth_ = 0;
     mixedModeReturned_ = false;
+    actionDepth_ = 0;
+    actionReturned_ = false;
+    tmDepth_ = 0;
+    tmReturned_ = false;
     classicGrafPorts_.clear();
     menuTrack_ = {};
     growTrack_ = {};
+    ctrlTrack_ = {};
+    tmTasks_.clear();
+    stdFile_ = {};
+    alertTrack_ = {};
     dbStream_ = {};
     soundDriverAsyncPB_ = 0;
     pendingLoadSeg_ = {};
@@ -257,7 +277,7 @@ const char* Toolbox::trapName(uint16_t op) {
             case 0xA052: return "_WriteXPRam";
             case 0xA054: return "_UprString";
             case 0xA055: return "_StripAddress";
-            case 0xA058: return "_InsTime";
+            case 0xA058: return (op & 0x0400) ? "_InsXTime" : "_InsTime";
             case 0xA059: return "_RmvTime";
             case 0xA05A: return "_PrimeTime";
             case 0xA05C: return "_MemoryDispatch";
@@ -1010,6 +1030,7 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     mem_.write16(0x0900, MacVFS::APP_RES_REFNUM); // CurApRefNum
     mem_.write16(0x0934, static_cast<uint16_t>(jtOff)); // CurJTOffset
     mem_.write16(0x0936, 0);           // CurPageOption
+    mem_.write16(lm::SysMap, MacVFS::SYS_RES_REFNUM);   // SysMap (System Resource File = 1)
     mem_.write16(lm::CurMap, MacVFS::APP_RES_REFNUM);   // CurMap
     mem_.write32(0x0130, HEAP_END);    // ApplLimit
     mem_.write32(0x0114, HEAP_END);    // HeapEnd
@@ -1062,6 +1083,10 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     mem_.write16(mdefFinishTramp_, 0xAE7A);
     mixedModeFinishTramp_ = mem_.newPtr(4, true);
     mem_.write16(mixedModeFinishTramp_, 0xAE7B);
+    actionFinishTramp_ = mem_.newPtr(4, true);
+    mem_.write16(actionFinishTramp_, 0xAE79);
+    tmFinishTramp_ = mem_.newPtr(4, true);
+    mem_.write16(tmFinishTramp_, 0xAE78);
 
     // Entry point is jump table entry 0 + 2 (either 0x3F3C ... _LoadSeg or patched 0x4EF9 JMP target)
     cpu_.pc = jtAddr_ + 2;
@@ -1394,6 +1419,9 @@ void Toolbox::tickFrame(int maxInstructions) {
         }
     }
 
+    if (appRunning_ && !cpu_.halted && !tmTasks_.empty()) {
+        pumpTimeManagerTasks();
+    }
     if (appRunning_ && !cpu_.halted && dbStream_.active) {
         pumpDoubleBufferAudio();
     }
@@ -1662,6 +1690,20 @@ void Toolbox::handleTrap(uint16_t op) {
     // Internal completion trap for PPC -> 68k Mixed Mode bridge calls
     if (op == 0xAE7B && mixedModeDepth_ > 0) {
         mixedModeReturned_ = true;
+        cpu_.requestYield();
+        return;
+    }
+
+    // Internal completion trap for synchronous 68k Control Manager actionProc callbacks
+    if (op == 0xAE79 && actionDepth_ > 0) {
+        actionReturned_ = true;
+        cpu_.requestYield();
+        return;
+    }
+
+    // Internal completion trap for synchronous 68k Time Manager tmAddr callbacks
+    if (op == 0xAE78 && tmDepth_ > 0) {
+        tmReturned_ = true;
         cpu_.requestYield();
         return;
     }
@@ -1935,12 +1977,88 @@ bool Toolbox::handleOSTrap(uint16_t op) {
         case 0xA033: // _VInstall
         case 0xA034: // _VRemove
         case 0xA036: // _MoreMasters (OS trap)
-        case 0xA058: // _InsTime
-        case 0xA059: // _RmvTime
-        case 0xA05A: // _PrimeTime
         case 0xA085: // _PMgrOp / PowerBook IdleState
             cpu_.d[0] = 0;
             return true;
+        case 0xA058: { // _InsTime (0xA058) / _InsXTime (0xA458): A0 = tmTaskPtr
+            uint32_t ptr = cpu_.a[0] & 0x00FFFFFFu;
+            bool isExt = (op & 0x0400u) != 0;
+            if (ptr != 0 && ptr + 14u <= RAM_SIZE) {
+                uint16_t qType = mem_.read16(ptr + 4) & static_cast<uint16_t>(~0x8000u);
+                mem_.write16(ptr + 4, qType);
+                mem_.write32(ptr + 10, 0); // tmCount = 0
+                if (isExt && ptr + 22u <= RAM_SIZE) {
+                    mem_.write32(ptr + 14, 0); // tmWakeUp = 0
+                }
+                bool found = false;
+                for (auto& t : tmTasks_) {
+                    if (t.taskPtr == ptr) {
+                        t.extended = isExt;
+                        t.active = false;
+                        t.remainingUs = 0;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    tmTasks_.push_back({ptr, isExt, false, false, 0});
+                }
+            }
+            cpu_.d[0] = 0;
+            return true;
+        }
+        case 0xA05A: { // _PrimeTime: A0 = tmTaskPtr, D0 = count (>0 ms, <0 us)
+            uint32_t ptr = cpu_.a[0] & 0x00FFFFFFu;
+            int32_t count = static_cast<int32_t>(cpu_.d[0]);
+            if (ptr != 0 && ptr + 14u <= RAM_SIZE) {
+                TimeMgrTask* task = nullptr;
+                for (auto& t : tmTasks_) {
+                    if (t.taskPtr == ptr) { task = &t; break; }
+                }
+                if (!task) {
+                    tmTasks_.push_back({ptr, false, false, false, 0});
+                    task = &tmTasks_.back();
+                }
+                bool inMicros = (count < 0);
+                int64_t delayUs = inMicros ? -static_cast<int64_t>(count)
+                                           : static_cast<int64_t>(count) * 1000LL;
+                if (task->extended && task->remainingUs < 0) {
+                    // Drift-free periodic InsXTime re-prime
+                    task->remainingUs = std::max<int64_t>(1, task->remainingUs + delayUs);
+                } else {
+                    task->remainingUs = std::max<int64_t>(0, delayUs);
+                }
+                task->primedInMicros = inMicros;
+                task->active = true;
+                uint16_t qType = mem_.read16(ptr + 4) | 0x8000u;
+                mem_.write16(ptr + 4, qType);
+                mem_.write32(ptr + 10, static_cast<uint32_t>(count));
+            }
+            cpu_.d[0] = 0;
+            return true;
+        }
+        case 0xA059: { // _RmvTime: A0 = tmTaskPtr -> writes remaining tmCount (+10), clears active bit
+            uint32_t ptr = cpu_.a[0] & 0x00FFFFFFu;
+            if (ptr != 0 && ptr + 14u <= RAM_SIZE) {
+                int32_t remCount = 0;
+                for (auto it = tmTasks_.begin(); it != tmTasks_.end(); ++it) {
+                    if (it->taskPtr == ptr) {
+                        if (it->active && it->remainingUs > 0) {
+                            remCount = it->primedInMicros
+                                ? static_cast<int32_t>(-it->remainingUs)
+                                : static_cast<int32_t>((it->remainingUs + 999) / 1000);
+                        }
+                        tmTasks_.erase(it);
+                        break;
+                    }
+                }
+                uint16_t qType = mem_.read16(ptr + 4) & static_cast<uint16_t>(~0x8000u);
+                mem_.write16(ptr + 4, qType);
+                mem_.write32(ptr + 10, static_cast<uint32_t>(remCount));
+            }
+            cpu_.d[0] = 0;
+            return true;
+        }
         case 0xA03B: { // _Delay(A0=numTicks) -> D0=finalTicks
             uint32_t delayTicks = cpu_.a[0];
             if (delayTicks > 0) {
@@ -4486,7 +4604,404 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
     return false;
 }
 
+MacRect Toolbox::computeMenuRect(const HLEMenu& m, int left, int top, int minW) const {
+    int mw = std::max(minW, BitmapFonts::stringWidth(FONT_CHICAGO, m.title) + 28);
+    for (const auto& it : m.items) {
+        int extra = 32;
+        if (it.cmdKey == 0x1B) extra = 38;
+        else if (it.cmdKey != 0) extra = 52;
+        mw = std::max(mw, BitmapFonts::stringWidth(FONT_CHICAGO, it.text) + extra);
+    }
+    int mh = std::max(18, static_cast<int>(m.items.size()) * 16 + 2);
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
+    int clampedL = std::clamp(left, 2, std::max(2, sw - mw - 4));
+    int clampedT = std::clamp(top, 20, std::max(20, sh - mh - 4));
+    int clampedB = std::min(sh - 4, clampedT + mh);
+    int clampedR = std::min(sw - 4, clampedL + mw);
+    return {static_cast<int16_t>(clampedT), static_cast<int16_t>(clampedL),
+            static_cast<int16_t>(clampedB), static_cast<int16_t>(clampedR)};
+}
+
+void Toolbox::saveMenuPixels(const MacRect& r, bool isSub) {
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
+    MacRect sr = {
+        static_cast<int16_t>(std::max<int>(0, r.top - 2)),
+        static_cast<int16_t>(std::max<int>(0, r.left - 2)),
+        static_cast<int16_t>(std::min<int>(sh, r.bottom + 4)),
+        static_cast<int16_t>(std::min<int>(sw, r.right + 4))
+    };
+    MacRect& dstRect = isSub ? menuTrack_.savedSubRect : menuTrack_.savedRect;
+    bool& hasSaved = isSub ? menuTrack_.hasSavedSubPixels : menuTrack_.hasSavedPixels;
+    std::vector<uint8_t>& buf = isSub ? menuTrack_.savedSubVram : menuTrack_.savedVram;
+    dstRect = sr;
+    hasSaved = false;
+    if (mem_.indexedColorMode() && !sr.empty()) {
+        int w = sr.width(), h = sr.height();
+        buf.resize(static_cast<size_t>(w * h));
+        for (int y = 0; y < h; ++y) {
+            mem_.readBytes(COLOR_VRAM_BASE + static_cast<uint32_t>((sr.top + y) * sw + sr.left),
+                           buf.data() + static_cast<size_t>(y * w),
+                           static_cast<uint32_t>(w));
+        }
+        hasSaved = true;
+    }
+}
+
+void Toolbox::restoreMenuPixels(bool isSub) {
+    MacRect& sr = isSub ? menuTrack_.savedSubRect : menuTrack_.savedRect;
+    bool& hasSaved = isSub ? menuTrack_.hasSavedSubPixels : menuTrack_.hasSavedPixels;
+    std::vector<uint8_t>& buf = isSub ? menuTrack_.savedSubVram : menuTrack_.savedVram;
+    if (hasSaved && mem_.indexedColorMode()) {
+        int sw = static_cast<int>(mem_.screenWidth());
+        int w = sr.width(), h = sr.height();
+        for (int y = 0; y < h; ++y) {
+            mem_.writeBytes(COLOR_VRAM_BASE + static_cast<uint32_t>((sr.top + y) * sw + sr.left),
+                            buf.data() + static_cast<size_t>(y * w),
+                            static_cast<uint32_t>(w));
+        }
+        mem_.markDisplayDirty();
+        hasSaved = false;
+        buf.clear();
+    } else {
+        redrawDesktopAndWindows();
+        if (isSub && menuTrack_.active && menuTrack_.menuIdx < menus_.size()) {
+            drawStandardMenuBox(menus_[menuTrack_.menuIdx], menuTrack_.menuRect, menuTrack_.chosenItem);
+        }
+    }
+}
+
+void Toolbox::drawStandardMenuBox(const HLEMenu& m, const MacRect& mr, int16_t hiItem) {
+    PortSurface savedSurf = qd_.targetSurface();
+    qd_.clearTargetSurface();
+    GrafState saved = qd_.state();
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+    qd_.setForeColor({0, 0, 0});
+    qd_.setBackColor({255, 255, 255});
+    bool usePlatinum = qd_.colorMode() && !mem_.indexedColorMode();
+
+    // Classic drop shadow + crisp white menu frame
+    qd_.fillRect({static_cast<int16_t>(mr.top + 2), mr.right,
+                  static_cast<int16_t>(mr.bottom + 2), static_cast<int16_t>(mr.right + 2)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect({mr.bottom, static_cast<int16_t>(mr.left + 2),
+                  static_cast<int16_t>(mr.bottom + 2), static_cast<int16_t>(mr.right + 2)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect(mr, QuickDraw::PAT_WHITE);
+    qd_.frameRect(mr);
+
+    bool menuEnabled = (m.enableFlags & 1u) != 0;
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = srcOr;
+    int y = mr.top + 1;
+    for (size_t i = 0; i < m.items.size() && y + 16 <= mr.bottom + 1; ++i) {
+        const auto& it = m.items[i];
+        MacRect ir = {static_cast<int16_t>(y), static_cast<int16_t>(mr.left + 1),
+                      static_cast<int16_t>(y + 16), static_cast<int16_t>(mr.right - 1)};
+        if (it.isSeparator) {
+            qd_.fillRect({static_cast<int16_t>(y + 7), ir.left, static_cast<int16_t>(y + 8), ir.right},
+                         QuickDraw::PAT_GRAY);
+        } else {
+            bool itemEnabled = menuEnabled && it.enabled;
+            bool sel = (static_cast<int16_t>(i + 1) == hiItem && itemEnabled);
+            qd_.state().txFace = it.style;
+            if (sel) {
+                qd_.fillRect(ir, QuickDraw::PAT_BLACK);
+                qd_.setForeColor({0, 0, 0});
+                qd_.state().txMode = srcBic;
+            } else {
+                qd_.state().txMode = srcOr;
+                if (!itemEnabled && usePlatinum) qd_.setForeColor({132, 132, 144});
+                else qd_.setForeColor({0, 0, 0});
+            }
+
+            // Mark char (skip when cmdKey == 0x1B since markChar stores submenu menuID!)
+            if (it.cmdKey != 0x1B) {
+                uint8_t mk = it.markChar ? it.markChar : (it.checked ? static_cast<uint8_t>(0x12) : 0u);
+                if (mk != 0) {
+                    std::string ms(1, static_cast<char>(mk));
+                    qd_.drawStringAt(static_cast<int16_t>(ir.left + 4), static_cast<int16_t>(y + 12), ms);
+                }
+            }
+
+            qd_.drawStringAt(static_cast<int16_t>(ir.left + 14), static_cast<int16_t>(y + 12), it.text);
+
+            if (it.cmdKey == 0x1B) {
+                // Draw crisp right-pointing submenu triangle
+                int tx = ir.right - 10;
+                int ty = y + 8;
+                qd_.state().penMode = sel ? patBic : patCopy;
+                qd_.state().penPat = QuickDraw::PAT_BLACK;
+                for (int col = 0; col < 5; ++col) {
+                    int half = 4 - col;
+                    qd_.moveTo(static_cast<int16_t>(tx + col), static_cast<int16_t>(ty - half));
+                    qd_.lineTo(static_cast<int16_t>(tx + col), static_cast<int16_t>(ty + half));
+                }
+                qd_.state().penMode = patCopy;
+            } else if (it.cmdKey != 0) {
+                std::string ks = std::string(1, static_cast<char>(0x11)) + std::string(1, it.cmdKey);
+                int kw = BitmapFonts::stringWidth(FONT_CHICAGO, ks);
+                qd_.drawStringAt(static_cast<int16_t>(ir.right - kw - 6), static_cast<int16_t>(y + 12), ks);
+            }
+
+            // Authentic Mac 50% stipple gray for disabled items in 1-bit / 8-bit indexed mode
+            if (!itemEnabled && !usePlatinum) {
+                qd_.state().penMode = patBic;
+                qd_.state().penPat = QuickDraw::PAT_GRAY;
+                qd_.paintRect(ir);
+                qd_.state().penMode = patCopy;
+                qd_.state().penPat = QuickDraw::PAT_BLACK;
+            }
+
+            qd_.setForeColor({0, 0, 0});
+            qd_.state().txMode = srcOr;
+            qd_.state().txFace = STYLE_PLAIN;
+        }
+        y += 16;
+    }
+    qd_.state() = saved;
+    qd_.setTargetSurface(savedSurf);
+    mem_.markDisplayDirty();
+}
+
 bool Toolbox::handleMenuTrap(uint16_t op) {
+    auto parseMenuItemSpec = [](const std::string& rawSpec) -> HLEMenuItem {
+        HLEMenuItem it;
+        std::string s = rawSpec;
+        if (!s.empty() && s[0] == '(') {
+            it.enabled = false;
+            s.erase(0, 1);
+        }
+        std::string clean;
+        clean.reserve(s.size());
+        for (size_t k = 0; k < s.size(); ++k) {
+            char c = s[k];
+            if (c == '/' && k + 1 < s.size()) {
+                it.cmdKey = s[++k];
+            } else if (c == '!' && k + 1 < s.size()) {
+                it.markChar = static_cast<uint8_t>(s[++k]);
+                if (it.cmdKey != 0x1B) it.checked = (it.markChar != 0);
+            } else if (c == '<' && k + 1 < s.size()) {
+                char st = s[++k];
+                if (st == 'B' || st == 'b') it.style |= STYLE_BOLD;
+                else if (st == 'I' || st == 'i') it.style |= STYLE_ITALIC;
+                else if (st == 'U' || st == 'u') it.style |= STYLE_UNDERLINE;
+                else if (st == 'O' || st == 'o') it.style |= STYLE_OUTLINE;
+            } else if (c == '^' && k + 1 < s.size()) {
+                ++k; // Icon number metachar
+            } else {
+                clean.push_back(c);
+            }
+        }
+        if (it.cmdKey == 0x1B) it.checked = false;
+        it.isSeparator = (!clean.empty() && clean[0] == '-');
+        if (it.isSeparator) it.enabled = false;
+        it.text = std::move(clean);
+        return it;
+    };
+
+    auto syncMenuEnableFlagsToRam = [&](HLEMenu& m) {
+        if (!m.handle) return;
+        uint32_t mp = mem_.derefHandle(m.handle);
+        if (mp && mem_.getHandleSize(m.handle) >= 14) {
+            mem_.write32(mp + 10, m.enableFlags);
+        }
+    };
+
+    auto parseMenuResourceBytes = [&](const uint8_t* data, size_t len, HLEMenu& m) {
+        if (!data || len < 15) return;
+        m.menuID = static_cast<int16_t>((static_cast<uint16_t>(data[0]) << 8) | data[1]);
+        m.enableFlags = (static_cast<uint32_t>(data[10]) << 24) |
+                        (static_cast<uint32_t>(data[11]) << 16) |
+                        (static_cast<uint32_t>(data[12]) << 8) |
+                         static_cast<uint32_t>(data[13]);
+        uint8_t tlen = data[14];
+        if (15u + tlen <= len) {
+            m.title.assign(reinterpret_cast<const char*>(&data[15]), tlen);
+        }
+        size_t pos = 15u + tlen;
+        size_t itemNum = 1;
+        while (pos < len) {
+            uint8_t ilen = data[pos++];
+            if (ilen == 0 || pos + ilen + 4 > len) break;
+            HLEMenuItem it;
+            it.text.assign(reinterpret_cast<const char*>(&data[pos]), ilen);
+            it.isSeparator = (!it.text.empty() && it.text[0] == '-');
+            pos += ilen;
+            // +0 = iconNum, +1 = cmdKey, +2 = markChar, +3 = style
+            it.cmdKey   = static_cast<char>(data[pos + 1]);
+            it.markChar = data[pos + 2];
+            it.style    = data[pos + 3];
+            it.checked  = (it.cmdKey != 0x1B && it.markChar != 0);
+            bool flagEn = (itemNum <= 31) ? ((m.enableFlags & (1u << itemNum)) != 0) : true;
+            it.enabled  = !it.isSeparator && flagEn;
+            pos += 4;
+            m.items.push_back(std::move(it));
+            ++itemNum;
+        }
+    };
+
+    auto findMenuIndexByID = [&](int16_t mid) -> int {
+        for (size_t i = 0; i < menus_.size(); ++i) {
+            if (menus_[i].menuID == mid) return static_cast<int>(i);
+        }
+        return -1;
+    };
+
+    auto trackStandardMenuLoop = [&](bool isPopUp) -> bool {
+        // Consume queued mouse events during active menu / popup tracking
+        bool done = !mouseBtnDown_;
+        while (!events_.empty()) {
+            MacEvent ev = events_.front();
+            if (ev.what == MacEventWhat::mouseUp) {
+                events_.pop_front();
+                mousePos_ = ev.where;
+                mouseBtnDown_ = false;
+                done = true;
+                break;
+            } else if (ev.what == MacEventWhat::nullEvent) {
+                events_.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        if (menuTrack_.mdefProc && menuTrack_.rectRamAddr) {
+            uint32_t curPt = (static_cast<uint32_t>(static_cast<uint16_t>(mousePos_.v)) << 16) |
+                             static_cast<uint16_t>(mousePos_.h);
+            callMenuDefProc(menuTrack_.mdefProc, 1 /*mChooseMsg*/, menuTrack_.menuHandle,
+                            menuTrack_.rectRamAddr, curPt, menuTrack_.itemRamAddr);
+            menuTrack_.chosenItem = static_cast<int16_t>(mem_.read16(menuTrack_.itemRamAddr));
+        } else if (menuTrack_.menuIdx < menus_.size()) {
+            const HLEMenu& m = menus_[menuTrack_.menuIdx];
+            bool menuEnabled = (m.enableFlags & 1u) != 0;
+
+            // Check submenu hit first if a hierarchical submenu is currently open!
+            if (menuTrack_.subActive && menuTrack_.subMenuIdx < menus_.size() &&
+                menuTrack_.subMenuRect.contains(mousePos_.h, mousePos_.v)) {
+                const HLEMenu& sm = menus_[menuTrack_.subMenuIdx];
+                bool subEnabled = (sm.enableFlags & 1u) != 0;
+                int16_t subHover = 0;
+                int idx = (mousePos_.v - menuTrack_.subMenuRect.top - 1) / 16;
+                if (subEnabled && idx >= 0 && idx < static_cast<int>(sm.items.size()) &&
+                    !sm.items[static_cast<size_t>(idx)].isSeparator &&
+                    sm.items[static_cast<size_t>(idx)].enabled) {
+                    subHover = static_cast<int16_t>(idx + 1);
+                }
+                if (subHover != menuTrack_.subChosenItem) {
+                    menuTrack_.subChosenItem = subHover;
+                    drawStandardMenuBox(sm, menuTrack_.subMenuRect, subHover);
+                }
+            } else {
+                int16_t hover = 0;
+                if (menuEnabled && menuTrack_.menuRect.contains(mousePos_.h, mousePos_.v)) {
+                    int idx = (mousePos_.v - menuTrack_.menuRect.top - 1) / 16;
+                    if (idx >= 0 && idx < static_cast<int>(m.items.size()) &&
+                        !m.items[static_cast<size_t>(idx)].isSeparator &&
+                        m.items[static_cast<size_t>(idx)].enabled) {
+                        hover = static_cast<int16_t>(idx + 1);
+                    }
+                }
+                if (hover != menuTrack_.chosenItem) {
+                    // Close old submenu if moving away from its parent item
+                    if (menuTrack_.subActive) {
+                        restoreMenuPixels(true);
+                        menuTrack_.subActive = false;
+                        menuTrack_.subChosenItem = 0;
+                    }
+                    menuTrack_.chosenItem = hover;
+                    drawStandardMenuBox(m, menuTrack_.menuRect, hover);
+
+                    // Open hierarchical submenu if hovering an hMenuCmd (0x1B) item!
+                    if (hover >= 1 && hover <= static_cast<int16_t>(m.items.size())) {
+                        const auto& hitItem = m.items[static_cast<size_t>(hover - 1)];
+                        if (hitItem.cmdKey == 0x1B && hitItem.markChar != 0) {
+                            int subIdx = findMenuIndexByID(static_cast<int16_t>(hitItem.markChar));
+                            if (subIdx >= 0 && !menus_[static_cast<size_t>(subIdx)].items.empty()) {
+                                const HLEMenu& sm = menus_[static_cast<size_t>(subIdx)];
+                                int itemTop = menuTrack_.menuRect.top + 1 + (hover - 1) * 16;
+                                int subL = menuTrack_.menuRect.right - 2;
+                                MacRect smr = computeMenuRect(sm, subL, itemTop, 96);
+                                if (smr.left < menuTrack_.menuRect.right - 4) {
+                                    // Flip to left side of parent menu if right edge clipped
+                                    int smW = smr.width();
+                                    smr = computeMenuRect(sm, menuTrack_.menuRect.left - smW + 2, itemTop, 96);
+                                }
+                                menuTrack_.subActive = true;
+                                menuTrack_.subMenuIdx = static_cast<size_t>(subIdx);
+                                menuTrack_.subMenuID = sm.menuID;
+                                menuTrack_.subChosenItem = 0;
+                                menuTrack_.subMenuRect = smr;
+                                saveMenuPixels(smr, true);
+                                drawStandardMenuBox(sm, smr, 0);
+                            }
+                        }
+                    }
+                } else if (menuTrack_.subActive && menuTrack_.subChosenItem != 0 &&
+                           !menuTrack_.subMenuRect.contains(mousePos_.h, mousePos_.v)) {
+                    menuTrack_.subChosenItem = 0;
+                    if (menuTrack_.subMenuIdx < menus_.size()) {
+                        drawStandardMenuBox(menus_[menuTrack_.subMenuIdx], menuTrack_.subMenuRect, 0);
+                    }
+                }
+            }
+        }
+
+        if (!done) {
+            cpu_.pc = (cpu_.pc - 2) & 0x00FFFFFFu;
+            idleYieldFrame_ = true;
+            cpu_.requestYield();
+            return true;
+        }
+
+        uint32_t result = 0;
+        if (menuTrack_.subActive && menuTrack_.subChosenItem > 0) {
+            result = (static_cast<uint32_t>(static_cast<uint16_t>(menuTrack_.subMenuID)) << 16) |
+                     static_cast<uint16_t>(menuTrack_.subChosenItem);
+        } else if (menuTrack_.chosenItem > 0) {
+            bool isSubParent = false;
+            if (!menuTrack_.mdefProc && menuTrack_.menuIdx < menus_.size()) {
+                const auto& m = menus_[menuTrack_.menuIdx];
+                if (menuTrack_.chosenItem <= static_cast<int16_t>(m.items.size()) &&
+                    m.items[static_cast<size_t>(menuTrack_.chosenItem - 1)].cmdKey == 0x1B) {
+                    isSubParent = true;
+                }
+            }
+            if (!isSubParent) {
+                result = (static_cast<uint32_t>(static_cast<uint16_t>(menuTrack_.menuID)) << 16) |
+                         static_cast<uint16_t>(menuTrack_.chosenItem);
+            }
+        }
+
+        if (menuTrack_.rectRamAddr) {
+            mem_.disposePtr(menuTrack_.rectRamAddr);
+            menuTrack_.rectRamAddr = 0;
+            menuTrack_.itemRamAddr = 0;
+        }
+        if (menuTrack_.subActive) {
+            restoreMenuPixels(true);
+            menuTrack_.subActive = false;
+        }
+        restoreMenuPixels(false);
+        if (!isPopUp) {
+            hilitedMenuID_ = 0;
+            drawAppMenuBar();
+        }
+        menuTrack_.active = false;
+
+        if (isPopUp) {
+            cpu_.pop16(); // popUpItem
+            cpu_.pop16(); // left
+            cpu_.pop16(); // top
+            cpu_.pop32(); // menuHandle
+        } else {
+            cpu_.pop32(); // startPt
+        }
+        mem_.write32(cpu_.a[7], result);
+        return true;
+    };
+
     switch (op) {
         case 0xA930: // _InitMenus
         case 0xA934: // _ClearMenuBar
@@ -4497,11 +5012,16 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
             uint32_t titlePtr = cpu_.pop32();
             int16_t menuID = static_cast<int16_t>(cpu_.pop16());
             uint32_t h = mem_.newHandle(16, true);
-            mem_.write16(mem_.derefHandle(h), static_cast<uint16_t>(menuID));
+            uint32_t mp = mem_.derefHandle(h);
+            if (mp) {
+                mem_.write16(mp + 0, static_cast<uint16_t>(menuID));
+                mem_.write32(mp + 10, 0xFFFFFFFFu); // enableFlags
+            }
             HLEMenu m;
             m.handle = h;
             m.menuID = menuID;
             m.title = mem_.readPString(titlePtr);
+            m.enableFlags = 0xFFFFFFFFu;
             menus_.push_back(m);
             mem_.write32(cpu_.a[7], h);
             return true;
@@ -4518,19 +5038,17 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
                         if (sep == std::string::npos) sep = data.size();
                         std::string itemStr = data.substr(pos, sep - pos);
                         if (!itemStr.empty()) {
-                            HLEMenuItem it;
-                            if (itemStr[0] == '(') { it.enabled = false; itemStr.erase(0, 1); }
-                            size_t slash = itemStr.find('/');
-                            if (slash != std::string::npos && slash + 1 < itemStr.size()) {
-                                it.cmdKey = itemStr[slash + 1];
-                                itemStr = itemStr.substr(0, slash);
+                            HLEMenuItem it = parseMenuItemSpec(itemStr);
+                            size_t idx1 = m.items.size() + 1;
+                            if (idx1 <= 31) {
+                                if (it.enabled) m.enableFlags |= (1u << idx1);
+                                else m.enableFlags &= ~(1u << idx1);
                             }
-                            it.isSeparator = (!itemStr.empty() && itemStr[0] == '-');
-                            it.text = itemStr;
-                            m.items.push_back(it);
+                            m.items.push_back(std::move(it));
                         }
                         pos = sep + 1;
                     }
+                    syncMenuEnableFlagsToRam(m);
                     break;
                 }
             }
@@ -4598,97 +5116,12 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
             return true;
         }
         case 0xA94C: { // _FlashMenuBar(menuID)
-            cpu_.pop16();
+            int16_t mid = static_cast<int16_t>(cpu_.pop16());
+            hilitedMenuID_ = (hilitedMenuID_ == mid) ? 0 : mid;
+            drawAppMenuBar();
             return true;
         }
         case 0xA93D: { // _MenuSelect(startPt) -> long (menuID<<16 | item)
-            auto saveUnderMenu = [&](const MacRect& r) {
-                int sw = static_cast<int>(mem_.screenWidth());
-                int sh = static_cast<int>(mem_.screenHeight());
-                MacRect sr = {
-                    static_cast<int16_t>(std::max<int>(0, r.top - 2)),
-                    static_cast<int16_t>(std::max<int>(0, r.left - 2)),
-                    static_cast<int16_t>(std::min<int>(sh, r.bottom + 4)),
-                    static_cast<int16_t>(std::min<int>(sw, r.right + 4))
-                };
-                menuTrack_.savedRect = sr;
-                menuTrack_.hasSavedPixels = false;
-                if (mem_.indexedColorMode() && !sr.empty()) {
-                    int w = sr.width(), h = sr.height();
-                    menuTrack_.savedVram.resize(static_cast<size_t>(w * h));
-                    for (int y = 0; y < h; ++y) {
-                        mem_.readBytes(COLOR_VRAM_BASE + static_cast<uint32_t>((sr.top + y) * sw + sr.left),
-                                       menuTrack_.savedVram.data() + static_cast<size_t>(y * w),
-                                       static_cast<uint32_t>(w));
-                    }
-                    menuTrack_.hasSavedPixels = true;
-                }
-            };
-            auto restoreUnderMenu = [&]() {
-                if (menuTrack_.hasSavedPixels && mem_.indexedColorMode()) {
-                    int sw = static_cast<int>(mem_.screenWidth());
-                    const MacRect& sr = menuTrack_.savedRect;
-                    int w = sr.width(), h = sr.height();
-                    for (int y = 0; y < h; ++y) {
-                        mem_.writeBytes(COLOR_VRAM_BASE + static_cast<uint32_t>((sr.top + y) * sw + sr.left),
-                                        menuTrack_.savedVram.data() + static_cast<size_t>(y * w),
-                                        static_cast<uint32_t>(w));
-                    }
-                    mem_.markDisplayDirty();
-                    menuTrack_.hasSavedPixels = false;
-                    menuTrack_.savedVram.clear();
-                } else {
-                    redrawDesktopAndWindows();
-                }
-            };
-            auto drawStandardMenu = [&](const HLEMenu& m, const MacRect& mr, int16_t hiItem) {
-                PortSurface savedSurf = qd_.targetSurface();
-                qd_.clearTargetSurface();
-                GrafState saved = qd_.state();
-                qd_.resetClip();
-                qd_.setOrigin(0, 0);
-                qd_.penNormal();
-                qd_.setForeColor({0, 0, 0});
-                qd_.setBackColor({255, 255, 255});
-                qd_.fillRect({static_cast<int16_t>(mr.top + 2), mr.right,
-                              static_cast<int16_t>(mr.bottom + 2), static_cast<int16_t>(mr.right + 2)}, QuickDraw::PAT_BLACK);
-                qd_.fillRect({mr.bottom, static_cast<int16_t>(mr.left + 2),
-                              static_cast<int16_t>(mr.bottom + 2), static_cast<int16_t>(mr.right + 2)}, QuickDraw::PAT_BLACK);
-                qd_.fillRect(mr, QuickDraw::PAT_WHITE);
-                qd_.frameRect(mr);
-                qd_.state().txFont = FONT_CHICAGO;
-                qd_.state().txMode = srcOr;
-                int y = mr.top + 1;
-                for (size_t i = 0; i < m.items.size(); ++i) {
-                    const auto& it = m.items[i];
-                    MacRect ir = {static_cast<int16_t>(y), static_cast<int16_t>(mr.left + 1),
-                                  static_cast<int16_t>(y + 16), static_cast<int16_t>(mr.right - 1)};
-                    if (it.isSeparator) {
-                        qd_.fillRect({static_cast<int16_t>(y + 7), ir.left, static_cast<int16_t>(y + 8), ir.right},
-                                     QuickDraw::PAT_GRAY);
-                    } else {
-                        bool sel = (static_cast<int16_t>(i + 1) == hiItem && it.enabled);
-                        if (sel) {
-                            qd_.fillRect(ir, QuickDraw::PAT_BLACK);
-                            qd_.state().txMode = srcBic;
-                        } else {
-                            qd_.state().txMode = srcOr;
-                        }
-                        if (it.checked) qd_.drawStringAt(static_cast<int16_t>(ir.left + 4), static_cast<int16_t>(y + 12), "\x12");
-                        qd_.drawStringAt(static_cast<int16_t>(ir.left + 14), static_cast<int16_t>(y + 12), it.text);
-                        if (it.cmdKey != 0) {
-                            std::string ks = std::string(1, static_cast<char>(0x11)) + std::string(1, it.cmdKey);
-                            int kw = BitmapFonts::stringWidth(FONT_CHICAGO, ks);
-                            qd_.drawStringAt(static_cast<int16_t>(ir.right - kw - 6), static_cast<int16_t>(y + 12), ks);
-                        }
-                        qd_.state().txMode = srcOr;
-                    }
-                    y += 16;
-                }
-                qd_.state() = saved;
-                qd_.setTargetSurface(savedSurf);
-            };
-
             if (!menuTrack_.active) {
                 uint32_t ptVal = mem_.read32(cpu_.a[7]);
                 int16_t startH = static_cast<int16_t>(ptVal & 0xFFFF);
@@ -4722,28 +5155,25 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
                     return true;
                 }
 
-                int mw = 120, mh = static_cast<int>(m.items.size()) * 16 + 2;
+                MacRect mr{};
                 if (hasCustomMDEF && mp) {
+                    int mw = 120, mh = static_cast<int>(m.items.size()) * 16 + 2;
                     int rmw = static_cast<int>(mem_.read16(mp + 2));
                     int rmh = static_cast<int>(mem_.read16(mp + 4));
                     if (rmw > 8) mw = rmw;
                     if (rmh > 8) mh = rmh;
+                    int sw = static_cast<int>(mem_.screenWidth());
+                    int sh = static_cast<int>(mem_.screenHeight());
+                    int left = std::clamp(foundX, 2, std::max(2, sw - mw - 4));
+                    int bot = std::min(sh - 4, 20 + mh);
+                    mr = {20, static_cast<int16_t>(left), static_cast<int16_t>(bot), static_cast<int16_t>(left + mw)};
                 } else {
-                    mw = BitmapFonts::stringWidth(FONT_CHICAGO, m.title) + 28;
-                    for (const auto& it : m.items) {
-                        mw = std::max(mw, BitmapFonts::stringWidth(FONT_CHICAGO, it.text) + 46);
-                    }
+                    mr = computeMenuRect(m, foundX, 20, 100);
                 }
-                int sw = static_cast<int>(mem_.screenWidth());
-                int sh = static_cast<int>(mem_.screenHeight());
-                int left = std::clamp(foundX, 2, std::max(2, sw - mw - 4));
-                int top = 20;
-                int bot = std::min(sh - 4, top + mh);
-                MacRect mr = {static_cast<int16_t>(top), static_cast<int16_t>(left),
-                              static_cast<int16_t>(bot), static_cast<int16_t>(left + mw)};
 
                 menuTrack_ = {};
                 menuTrack_.active = true;
+                menuTrack_.isPopUp = false;
                 menuTrack_.menuIdx = static_cast<size_t>(foundIdx);
                 menuTrack_.menuHandle = m.handle;
                 menuTrack_.mdefProc = hasCustomMDEF ? mprocAddr : 0;
@@ -4753,7 +5183,7 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
 
                 hilitedMenuID_ = m.menuID;
                 drawAppMenuBar();
-                saveUnderMenu(mr);
+                saveMenuPixels(mr, false);
 
                 if (hasCustomMDEF) {
                     menuTrack_.rectRamAddr = mem_.newPtr(12, true);
@@ -4761,7 +5191,6 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
                     if (menuTrack_.rectRamAddr) {
                         mem_.writeRect(menuTrack_.rectRamAddr, mr);
                         mem_.write16(menuTrack_.itemRamAddr, 0);
-                        // Draw menu shadow & white box, then call real 68k MDEF mDrawMsg (0)
                         PortSurface savedSurf = qd_.targetSurface();
                         qd_.clearTargetSurface();
                         GrafState saved = qd_.state();
@@ -4778,88 +5207,96 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
                         callMenuDefProc(mprocAddr, 0 /*mDrawMsg*/, m.handle, menuTrack_.rectRamAddr, 0, menuTrack_.itemRamAddr);
                     }
                 } else {
-                    drawStandardMenu(m, mr, 0);
+                    drawStandardMenuBox(m, mr, 0);
                 }
             }
-
-            // Consume queued mouse events during active menu tracking
-            bool done = !mouseBtnDown_;
-            while (!events_.empty()) {
-                MacEvent ev = events_.front();
-                if (ev.what == MacEventWhat::mouseUp) {
-                    events_.pop_front();
-                    mousePos_ = ev.where;
-                    done = true;
-                    break;
-                } else if (ev.what == MacEventWhat::nullEvent) {
-                    events_.pop_front();
-                } else {
-                    break;
-                }
-            }
-
-            if (menuTrack_.mdefProc && menuTrack_.rectRamAddr) {
-                uint32_t curPt = (static_cast<uint32_t>(static_cast<uint16_t>(mousePos_.v)) << 16) |
-                                 static_cast<uint16_t>(mousePos_.h);
-                callMenuDefProc(menuTrack_.mdefProc, 1 /*mChooseMsg*/, menuTrack_.menuHandle,
-                                menuTrack_.rectRamAddr, curPt, menuTrack_.itemRamAddr);
-                menuTrack_.chosenItem = static_cast<int16_t>(mem_.read16(menuTrack_.itemRamAddr));
-            } else if (menuTrack_.menuIdx < menus_.size()) {
-                const HLEMenu& m = menus_[menuTrack_.menuIdx];
-                int16_t hover = 0;
-                if (menuTrack_.menuRect.contains(mousePos_.h, mousePos_.v)) {
-                    int idx = (mousePos_.v - menuTrack_.menuRect.top - 1) / 16;
-                    if (idx >= 0 && idx < static_cast<int>(m.items.size()) &&
-                        !m.items[static_cast<size_t>(idx)].isSeparator &&
-                        m.items[static_cast<size_t>(idx)].enabled) {
-                        hover = static_cast<int16_t>(idx + 1);
-                    }
-                }
-                if (hover != menuTrack_.chosenItem) {
-                    menuTrack_.chosenItem = hover;
-                    drawStandardMenu(m, menuTrack_.menuRect, hover);
-                }
-            }
-
-            if (!done) {
-                cpu_.pc = (cpu_.pc - 2) & 0x00FFFFFFu;
-                idleYieldFrame_ = true;
-                cpu_.requestYield();
-                return true;
-            }
-
-            uint32_t result = 0;
-            if (menuTrack_.chosenItem > 0) {
-                result = (static_cast<uint32_t>(static_cast<uint16_t>(menuTrack_.menuID)) << 16) |
-                         static_cast<uint16_t>(menuTrack_.chosenItem);
-            }
-            if (menuTrack_.rectRamAddr) {
-                mem_.disposePtr(menuTrack_.rectRamAddr);
-                menuTrack_.rectRamAddr = 0;
-                menuTrack_.itemRamAddr = 0;
-            }
-            restoreUnderMenu();
-            hilitedMenuID_ = 0;
-            drawAppMenuBar();
-            menuTrack_.active = false;
-            cpu_.pop32(); // startPt
-            mem_.write32(cpu_.a[7], result);
-            return true;
+            return trackStandardMenuLoop(false);
         }
-        case 0xA93E: { // _MenuKey(ch) -> long
+        case 0xA80B: { // _PopUpMenuSelect(menu, top, left, popUpItem) -> long
+            if (!menuTrack_.active) {
+                int16_t popUpItem = static_cast<int16_t>(mem_.read16(cpu_.a[7] + 0));
+                int16_t left      = static_cast<int16_t>(mem_.read16(cpu_.a[7] + 2));
+                int16_t top       = static_cast<int16_t>(mem_.read16(cpu_.a[7] + 4));
+                uint32_t h        = mem_.read32(cpu_.a[7] + 6) & 0x00FFFFFFu;
+
+                int foundIdx = -1;
+                for (size_t i = 0; i < menus_.size(); ++i) {
+                    if (menus_[i].handle == h) { foundIdx = static_cast<int>(i); break; }
+                }
+                if (foundIdx < 0 || menus_[static_cast<size_t>(foundIdx)].items.empty()) {
+                    cpu_.pop16(); cpu_.pop16(); cpu_.pop16(); cpu_.pop32();
+                    mem_.write32(cpu_.a[7], 0);
+                    return true;
+                }
+
+                const HLEMenu& m = menus_[static_cast<size_t>(foundIdx)];
+                int alignIdx = std::clamp<int>(popUpItem, 1, static_cast<int>(m.items.size())) - 1;
+                int menuTop = static_cast<int>(top) - alignIdx * 16;
+                MacRect mr = computeMenuRect(m, left, menuTop, 96);
+
+                menuTrack_ = {};
+                menuTrack_.active = true;
+                menuTrack_.isPopUp = true;
+                menuTrack_.menuIdx = static_cast<size_t>(foundIdx);
+                menuTrack_.menuHandle = m.handle;
+                menuTrack_.mdefProc = 0;
+                menuTrack_.menuID = m.menuID;
+                menuTrack_.menuRect = mr;
+                menuTrack_.chosenItem = static_cast<int16_t>(alignIdx + 1);
+
+                saveMenuPixels(mr, false);
+                drawStandardMenuBox(m, mr, menuTrack_.chosenItem);
+            }
+            return trackStandardMenuLoop(true);
+        }
+        case 0xA93E: { // _MenuKey(ch) -> long (searches enabled menus + hierarchical submenus, flashes menu bar!)
             char ch = static_cast<char>(cpu_.pop16() & 0xFF);
             if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
             uint32_t result = 0;
-            for (const auto& m : menus_) {
-                for (size_t i = 0; i < m.items.size(); ++i) {
-                    char k = m.items[i].cmdKey;
-                    if (k >= 'a' && k <= 'z') k = static_cast<char>(k - 'a' + 'A');
-                    if (k == ch && ch != 0) {
-                        result = (static_cast<uint32_t>(static_cast<uint16_t>(m.menuID)) << 16) | static_cast<uint32_t>(i + 1);
-                        break;
+            int16_t flashMenuID = 0;
+            if (ch != 0) {
+                for (const auto& m : menus_) {
+                    if (!m.inMenuBar || (m.enableFlags & 1u) == 0) continue;
+                    for (size_t i = 0; i < m.items.size(); ++i) {
+                        const auto& it = m.items[i];
+                        if (!it.enabled || it.isSeparator) continue;
+                        if (it.cmdKey == 0x1B && it.markChar != 0) {
+                            int subIdx = findMenuIndexByID(static_cast<int16_t>(it.markChar));
+                            if (subIdx >= 0) {
+                                const auto& sm = menus_[static_cast<size_t>(subIdx)];
+                                if ((sm.enableFlags & 1u) != 0) {
+                                    for (size_t j = 0; j < sm.items.size(); ++j) {
+                                        const auto& sit = sm.items[j];
+                                        if (!sit.enabled || sit.isSeparator || sit.cmdKey == 0x1B) continue;
+                                        char sk = sit.cmdKey;
+                                        if (sk >= 'a' && sk <= 'z') sk = static_cast<char>(sk - 'a' + 'A');
+                                        if (sk == ch) {
+                                            result = (static_cast<uint32_t>(static_cast<uint16_t>(sm.menuID)) << 16) |
+                                                     static_cast<uint32_t>(j + 1);
+                                            flashMenuID = m.menuID;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (result) break;
+                            continue;
+                        }
+                        char k = it.cmdKey;
+                        if (k >= 'a' && k <= 'z') k = static_cast<char>(k - 'a' + 'A');
+                        if (k == ch) {
+                            result = (static_cast<uint32_t>(static_cast<uint16_t>(m.menuID)) << 16) |
+                                     static_cast<uint32_t>(i + 1);
+                            flashMenuID = m.menuID;
+                            break;
+                        }
                     }
+                    if (result) break;
                 }
-                if (result) break;
+            }
+            if (result && flashMenuID != 0) {
+                hilitedMenuID_ = flashMenuID;
+                drawAppMenuBar();
             }
             mem_.write32(cpu_.a[7], result);
             return true;
@@ -4869,38 +5306,44 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
         case 0xA9C0: { // _GetNewMBar(menuBarID) -> Handle
             int16_t mbarID = static_cast<int16_t>(cpu_.pop16());
             menus_.clear();
-            if (const ResourceEntry* res = findAppResource(fourCC("MBAR"), mbarID); res && res->data.size() >= 2) {
-                uint16_t count = static_cast<uint16_t>((static_cast<uint16_t>(res->data[0]) << 8) | res->data[1]);
-                for (uint16_t i = 0; i < count && (2u + static_cast<size_t>(i + 1) * 2u) <= res->data.size(); ++i) {
-                    int16_t mid = static_cast<int16_t>((static_cast<uint16_t>(res->data[2 + i * 2]) << 8) |
-                                                       res->data[3 + i * 2]);
+            uint32_t mbH = loadResourceHandle(fourCC("MBAR"), mbarID);
+            std::vector<uint8_t> mbBytes;
+            if (mbH) {
+                uint32_t p = mem_.derefHandle(mbH);
+                uint32_t sz = mem_.getHandleSize(mbH);
+                if (p && sz >= 2) {
+                    mbBytes.resize(sz);
+                    mem_.readBytes(p, mbBytes.data(), sz);
+                }
+            } else if (const ResourceEntry* res = findAppResource(fourCC("MBAR"), mbarID); res && res->data.size() >= 2) {
+                mbBytes = res->data;
+            }
+            if (mbBytes.size() >= 2) {
+                uint16_t count = static_cast<uint16_t>((static_cast<uint16_t>(mbBytes[0]) << 8) | mbBytes[1]);
+                for (uint16_t i = 0; i < count && (2u + static_cast<size_t>(i + 1) * 2u) <= mbBytes.size(); ++i) {
+                    int16_t mid = static_cast<int16_t>((static_cast<uint16_t>(mbBytes[2 + i * 2]) << 8) |
+                                                       mbBytes[3 + i * 2]);
                     uint32_t h = loadResourceHandle(fourCC("MENU"), mid);
                     if (!h) {
                         h = mem_.newHandle(16, true);
-                        mem_.write16(mem_.derefHandle(h), static_cast<uint16_t>(mid));
+                        uint32_t mp = mem_.derefHandle(h);
+                        if (mp) {
+                            mem_.write16(mp + 0, static_cast<uint16_t>(mid));
+                            mem_.write32(mp + 10, 0xFFFFFFFFu);
+                        }
                     }
                     HLEMenu m;
                     m.handle = h;
                     m.menuID = mid;
                     m.inMenuBar = true;
-                    if (const ResourceEntry* mres = findAppResource(fourCC("MENU"), mid); mres && mres->data.size() >= 15) {
-                        m.menuID = static_cast<int16_t>((static_cast<uint16_t>(mres->data[0]) << 8) | mres->data[1]);
-                        uint8_t tlen = mres->data[14];
-                        if (15u + tlen <= mres->data.size()) {
-                            m.title.assign(reinterpret_cast<const char*>(&mres->data[15]), tlen);
-                        }
-                        size_t pos = 15u + tlen;
-                        while (pos < mres->data.size()) {
-                            uint8_t ilen = mres->data[pos++];
-                            if (ilen == 0 || pos + ilen + 4 > mres->data.size()) break;
-                            HLEMenuItem it;
-                            it.text.assign(reinterpret_cast<const char*>(&mres->data[pos]), ilen);
-                            it.isSeparator = (!it.text.empty() && it.text[0] == '-');
-                            pos += ilen;
-                            it.cmdKey = static_cast<char>(mres->data[pos + 1]);
-                            pos += 4;
-                            m.items.push_back(it);
-                        }
+                    uint32_t mp = h ? mem_.derefHandle(h) : 0;
+                    uint32_t msz = h ? mem_.getHandleSize(h) : 0;
+                    if (mp && msz >= 15) {
+                        std::vector<uint8_t> mbuf(msz);
+                        mem_.readBytes(mp, mbuf.data(), msz);
+                        parseMenuResourceBytes(mbuf.data(), mbuf.size(), m);
+                    } else if (const ResourceEntry* mres = findAppResource(fourCC("MENU"), mid); mres && mres->data.size() >= 15) {
+                        parseMenuResourceBytes(mres->data.data(), mres->data.size(), m);
                     }
                     menus_.push_back(std::move(m));
                 }
@@ -4908,8 +5351,35 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
             mem_.write32(cpu_.a[7], mem_.newHandle(8, true));
             return true;
         }
-        case 0xA943: { uint32_t m = cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); if (m) mem_.write16(m, 0); return true; } // _GetItemMark
-        case 0xA944: { cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); return true; } // _SetItemMark
+        case 0xA943: { // _GetItemMark(theMenu, item, VAR markChar)
+            uint32_t markPtr = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t item     = static_cast<int16_t>(cpu_.pop16());
+            uint32_t h       = cpu_.pop32() & 0x00FFFFFFu;
+            uint16_t mk = 0;
+            for (const auto& m : menus_) {
+                if (m.handle == h && item >= 1 && item <= static_cast<int16_t>(m.items.size())) {
+                    const auto& it = m.items[static_cast<size_t>(item - 1)];
+                    mk = it.markChar ? static_cast<uint16_t>(it.markChar) : (it.checked ? 0x0012u : 0u);
+                    break;
+                }
+            }
+            if (markPtr) mem_.write16(markPtr, mk);
+            return true;
+        }
+        case 0xA944: { // _SetItemMark(theMenu, item, markChar)
+            uint8_t mark = static_cast<uint8_t>(cpu_.pop16() & 0xFFu);
+            int16_t item = static_cast<int16_t>(cpu_.pop16());
+            uint32_t h   = cpu_.pop32() & 0x00FFFFFFu;
+            for (auto& m : menus_) {
+                if (m.handle == h && item >= 1 && item <= static_cast<int16_t>(m.items.size())) {
+                    auto& it = m.items[static_cast<size_t>(item - 1)];
+                    it.markChar = mark;
+                    if (it.cmdKey != 0x1B) it.checked = (mark != 0);
+                    break;
+                }
+            }
+            return true;
+        }
         case 0xA946: { // _GetItem(theMenu, item, VAR itemString)
             uint32_t sPtr = cpu_.pop32();
             int16_t item = static_cast<int16_t>(cpu_.pop16());
@@ -4937,8 +5407,34 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
             }
             return true;
         }
-        case 0xA84E: { uint32_t c = cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); if (c) mem_.write16(c, 0); return true; } // _GetItemCmd
-        case 0xA84F: { cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); return true; } // _SetItemCmd
+        case 0xA84E: { // _GetItemCmd(theMenu, item, VAR cmdChar)
+            uint32_t cmdPtr = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t item    = static_cast<int16_t>(cpu_.pop16());
+            uint32_t h      = cpu_.pop32() & 0x00FFFFFFu;
+            uint16_t ck = 0;
+            for (const auto& m : menus_) {
+                if (m.handle == h && item >= 1 && item <= static_cast<int16_t>(m.items.size())) {
+                    ck = static_cast<uint8_t>(m.items[static_cast<size_t>(item - 1)].cmdKey);
+                    break;
+                }
+            }
+            if (cmdPtr) mem_.write16(cmdPtr, ck);
+            return true;
+        }
+        case 0xA84F: { // _SetItemCmd(theMenu, item, cmdChar)
+            char cmd     = static_cast<char>(cpu_.pop16() & 0xFFu);
+            int16_t item = static_cast<int16_t>(cpu_.pop16());
+            uint32_t h   = cpu_.pop32() & 0x00FFFFFFu;
+            for (auto& m : menus_) {
+                if (m.handle == h && item >= 1 && item <= static_cast<int16_t>(m.items.size())) {
+                    auto& it = m.items[static_cast<size_t>(item - 1)];
+                    it.cmdKey = cmd;
+                    if (cmd == 0x1B) it.checked = false;
+                    break;
+                }
+            }
+            return true;
+        }
         case 0xA932: { // _DisposMenu(theMenu)
             uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
             menus_.erase(std::remove_if(menus_.begin(), menus_.end(),
@@ -4958,21 +5454,34 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
         case 0xA93A: { // _DisableItem(theMenu, item)
             int16_t item = static_cast<int16_t>(cpu_.pop16());
             uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            bool en = (op == 0xA939);
             for (auto& m : menus_) {
-                if (m.handle == h && item >= 1 && item <= static_cast<int16_t>(m.items.size())) {
-                    m.items[static_cast<size_t>(item - 1)].enabled = (op == 0xA939);
+                if (m.handle == h) {
+                    if (item == 0) {
+                        if (en) m.enableFlags |= 1u;
+                        else    m.enableFlags &= ~1u;
+                    } else if (item >= 1 && item <= static_cast<int16_t>(m.items.size())) {
+                        m.items[static_cast<size_t>(item - 1)].enabled = en;
+                        if (item <= 31) {
+                            if (en) m.enableFlags |= (1u << item);
+                            else    m.enableFlags &= ~(1u << item);
+                        }
+                    }
+                    syncMenuEnableFlagsToRam(m);
                     break;
                 }
             }
             return true;
         }
         case 0xA945: { // _CheckItem(theMenu, item, checked)
-            bool chk = (cpu_.pop16() & 0xFF00) != 0;
+            bool chk = (cpu_.pop16() & 0xFF00u) != 0;
             int16_t item = static_cast<int16_t>(cpu_.pop16());
             uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
             for (auto& m : menus_) {
                 if (m.handle == h && item >= 1 && item <= static_cast<int16_t>(m.items.size())) {
-                    m.items[static_cast<size_t>(item - 1)].checked = chk;
+                    auto& it = m.items[static_cast<size_t>(item - 1)];
+                    it.checked = chk;
+                    if (it.cmdKey != 0x1B) it.markChar = chk ? static_cast<uint8_t>(0x12) : 0u;
                     break;
                 }
             }
@@ -4997,7 +5506,11 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
             uint32_t h = loadResourceHandle(fourCC("MENU"), id);
             if (!h) {
                 h = mem_.newHandle(16, true);
-                mem_.write16(mem_.derefHandle(h), static_cast<uint16_t>(id));
+                uint32_t mp = mem_.derefHandle(h);
+                if (mp) {
+                    mem_.write16(mp + 0, static_cast<uint16_t>(id));
+                    mem_.write32(mp + 10, 0xFFFFFFFFu);
+                }
             }
             bool exists = false;
             for (const auto& m : menus_) if (m.handle == h) { exists = true; break; }
@@ -5005,24 +5518,14 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
                 HLEMenu m;
                 m.handle = h;
                 m.menuID = id;
-                if (const ResourceEntry* res = findAppResource(fourCC("MENU"), id); res && res->data.size() >= 15) {
-                    m.menuID = static_cast<int16_t>((static_cast<uint16_t>(res->data[0]) << 8) | res->data[1]);
-                    uint8_t tlen = res->data[14];
-                    if (15u + tlen <= res->data.size()) {
-                        m.title.assign(reinterpret_cast<const char*>(&res->data[15]), tlen);
-                    }
-                    size_t pos = 15u + tlen;
-                    while (pos < res->data.size()) {
-                        uint8_t ilen = res->data[pos++];
-                        if (ilen == 0 || pos + ilen + 4 > res->data.size()) break;
-                        HLEMenuItem it;
-                        it.text.assign(reinterpret_cast<const char*>(&res->data[pos]), ilen);
-                        it.isSeparator = (!it.text.empty() && it.text[0] == '-');
-                        pos += ilen;
-                        it.cmdKey = static_cast<char>(res->data[pos + 1]);
-                        pos += 4;
-                        m.items.push_back(it);
-                    }
+                uint32_t mp = h ? mem_.derefHandle(h) : 0;
+                uint32_t msz = h ? mem_.getHandleSize(h) : 0;
+                if (mp && msz >= 15) {
+                    std::vector<uint8_t> mbuf(msz);
+                    mem_.readBytes(mp, mbuf.data(), msz);
+                    parseMenuResourceBytes(mbuf.data(), mbuf.size(), m);
+                } else if (const ResourceEntry* res = findAppResource(fourCC("MENU"), id); res && res->data.size() >= 15) {
+                    parseMenuResourceBytes(res->data.data(), res->data.size(), m);
                 }
                 menus_.push_back(std::move(m));
             }
@@ -5052,11 +5555,9 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
             std::string txt   = strPtr ? mem_.readPString(strPtr) : "";
             for (auto& m : menus_) {
                 if (m.handle == h) {
-                    HLEMenuItem it;
-                    it.text = txt;
-                    it.isSeparator = (!txt.empty() && txt[0] == '-');
+                    HLEMenuItem it = parseMenuItemSpec(txt);
                     size_t idx = std::min<size_t>(std::max<int>(0, afterItem), m.items.size());
-                    m.items.insert(m.items.begin() + static_cast<ptrdiff_t>(idx), it);
+                    m.items.insert(m.items.begin() + static_cast<ptrdiff_t>(idx), std::move(it));
                     break;
                 }
             }
@@ -5073,10 +5574,16 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
             }
             return true;
         }
-        case 0xA942: { cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); return true; } // _SetItmStyle(menu, item, style)
-        case 0xA80B: { // _PopUpMenuSelect(menu, top, left, popUpItem) -> long
-            cpu_.pop16(); cpu_.pop16(); cpu_.pop16(); cpu_.pop32();
-            mem_.write32(cpu_.a[7], 0);
+        case 0xA942: { // _SetItemStyle(menu, item, style)
+            uint8_t st   = static_cast<uint8_t>(cpu_.pop16() & 0xFFu);
+            int16_t item = static_cast<int16_t>(cpu_.pop16());
+            uint32_t h   = cpu_.pop32() & 0x00FFFFFFu;
+            for (auto& m : menus_) {
+                if (m.handle == h && item >= 1 && item <= static_cast<int16_t>(m.items.size())) {
+                    m.items[static_cast<size_t>(item - 1)].style = st;
+                    break;
+                }
+            }
             return true;
         }
         case 0xA94D: { cpu_.pop32(); cpu_.pop32(); return true; } // _AddResMenu
@@ -5866,10 +6373,123 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
         case 0xA986: // _StopAlert
         case 0xA987: // _NoteAlert
         case 0xA988: { // _CautionAlert
+            if (!alertTrack_.active) {
+                int16_t alertID = static_cast<int16_t>(mem_.read16(cpu_.a[7] + 4));
+                MacRect bounds = {80, 96, 196, 416};
+                std::vector<HLEDialogItem> items;
+                int16_t ditlID = alertID;
+
+                uint32_t alrtH = loadResourceHandle(fourCC("ALRT"), alertID);
+                if (alrtH) {
+                    uint32_t ap = mem_.derefHandle(alrtH);
+                    uint32_t asz = mem_.getHandleSize(alrtH);
+                    if (ap && asz >= 10) {
+                        bounds = mem_.readRect(ap);
+                        ditlID = static_cast<int16_t>(mem_.read16(ap + 8));
+                    }
+                } else if (const ResourceEntry* ar = findAppResource(fourCC("ALRT"), alertID); ar && ar->data.size() >= 10) {
+                    auto rd16 = [&](size_t o) -> int16_t {
+                        return static_cast<int16_t>((static_cast<uint16_t>(ar->data[o]) << 8) | ar->data[o + 1]);
+                    };
+                    bounds = {rd16(0), rd16(2), rd16(4), rd16(6)};
+                    ditlID = rd16(8);
+                }
+
+                // Clamp alert cleanly inside screen if malformed
+                int16_t sw = static_cast<int16_t>(mem_.screenWidth());
+                int16_t sh = static_cast<int16_t>(mem_.screenHeight());
+                if (bounds.empty() || bounds.width() < 80 || bounds.height() < 50) {
+                    int16_t aw = 320, ah = 116;
+                    int16_t al = static_cast<int16_t>(std::max<int>(16, (sw - aw) / 2));
+                    int16_t at = static_cast<int16_t>(std::max<int>(36, (sh - ah) / 3));
+                    bounds = {at, al, static_cast<int16_t>(at + ah), static_cast<int16_t>(al + aw)};
+                }
+
+                // Parse DITL if present; otherwise create a default OK + ParamText layout
+                uint32_t ditlH = loadResourceHandle(fourCC("DITL"), ditlID);
+                if (ditlH) {
+                    uint32_t dp = mem_.derefHandle(ditlH);
+                    uint32_t dsz = mem_.getHandleSize(ditlH);
+                    if (dp && dsz >= 2) {
+                        std::vector<uint8_t> buf(dsz);
+                        mem_.readBytes(dp, buf.data(), dsz);
+                        HLEDialog tmpDlg;
+                        parseDitlItems(tmpDlg, buf.data(), buf.size());
+                        items = std::move(tmpDlg.items);
+                    }
+                } else if (const ResourceEntry* dr = findAppResource(fourCC("DITL"), ditlID); dr && dr->data.size() >= 2) {
+                    HLEDialog tmpDlg;
+                    parseDitlItems(tmpDlg, dr->data.data(), dr->data.size());
+                    items = std::move(tmpDlg.items);
+                }
+                if (items.empty()) {
+                    HLEDialogItem okBtn;
+                    okBtn.itemType = 4;
+                    okBtn.box = {static_cast<int16_t>(bounds.height() - 32), static_cast<int16_t>(bounds.width() - 82),
+                                 static_cast<int16_t>(bounds.height() - 12), static_cast<int16_t>(bounds.width() - 14)};
+                    okBtn.text = "OK";
+                    items.push_back(okBtn);
+                    HLEDialogItem msg;
+                    msg.itemType = 8;
+                    msg.box = {14, 62, static_cast<int16_t>(bounds.height() - 40), static_cast<int16_t>(bounds.width() - 14)};
+                    msg.text = paramText_[0].empty() ? "Alert" : "^0 ^1";
+                    items.push_back(msg);
+                }
+
+                beepPending_ = true;
+                drawAlertBox(op, bounds, items);
+
+                if (!isInteractiveModal()) {
+                    cpu_.pop32(); // filterProc
+                    cpu_.pop16(); // alertID
+                    mem_.write16(cpu_.a[7], 1); // Default OK item in headless mode
+                    return true;
+                }
+
+                alertTrack_ = {};
+                alertTrack_.active = true;
+                alertTrack_.trapOp = op;
+                alertTrack_.alertID = alertID;
+                alertTrack_.bounds = bounds;
+                alertTrack_.items = std::move(items);
+                alertTrack_.drawn = true;
+            }
+
+            int16_t hitItem = 0;
+            while (!events_.empty()) {
+                MacEvent ev = events_.front();
+                events_.pop_front();
+                if (ev.what == MacEventWhat::keyDown) {
+                    uint8_t ch = static_cast<uint8_t>(ev.message & 0xFFu);
+                    if (ch == '\r' || ch == '\n' || ch == 0x03) { hitItem = 1; break; }
+                    if (ch == 0x1B) { hitItem = (alertTrack_.items.size() >= 2 && (alertTrack_.items[1].itemType & 0x7F) == 4) ? 2 : 1; break; }
+                } else if (ev.what == MacEventWhat::mouseDown) {
+                    int lx = ev.where.h - alertTrack_.bounds.left;
+                    int ly = ev.where.v - alertTrack_.bounds.top;
+                    for (size_t i = 0; i < alertTrack_.items.size(); ++i) {
+                        const auto& it = alertTrack_.items[i];
+                        int bt = it.itemType & 0x7F;
+                        if (!it.hidden && (bt == 4 || bt == 5 || bt == 6 || bt == 7) && it.box.contains(lx, ly)) {
+                            hitItem = static_cast<int16_t>(i + 1);
+                            break;
+                        }
+                    }
+                    if (hitItem > 0) break;
+                }
+            }
+
+            if (hitItem == 0) {
+                cpu_.pc = (cpu_.pc - 2) & 0x00FFFFFFu;
+                idleYieldFrame_ = true;
+                cpu_.requestYield();
+                return true;
+            }
+
+            alertTrack_.active = false;
+            redrawDesktopAndWindows();
             cpu_.pop32(); // filterProc
             cpu_.pop16(); // alertID
-            beepPending_ = true;
-            mem_.write16(cpu_.a[7], 1); // OK button
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(hitItem));
             return true;
         }
         // Control Manager
@@ -6055,19 +6675,8 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                     if (!c.visible || c.hilite >= 254) break;
                     if (c.defProcHandle) {
                         part = static_cast<int16_t>(callControlDefProc(c, 1 /*testCntl*/, ptVal));
-                    } else if (c.rect.contains(lh, lv)) {
-                        if (c.procID == 16) {
-                            int maxS = std::max(0, static_cast<int>(c.maxVal) - static_cast<int>(c.minVal));
-                            int pos  = std::clamp(static_cast<int>(c.value) - static_cast<int>(c.minVal), 0, maxS);
-                            auto g = QuickDraw::computeVScrollBar(c.rect, pos, maxS, std::max(1, maxS / 4));
-                            if (g.upBtn.contains(lh, lv)) part = 20;
-                            else if (g.downBtn.contains(lh, lv)) part = 21;
-                            else if (!g.thumb.empty() && g.thumb.contains(lh, lv)) part = 129;
-                            else if (!g.thumb.empty() && lv < g.thumb.top) part = 22;
-                            else part = 23;
-                        } else {
-                            part = (c.procID == 1 || c.procID == 2) ? 11 : 10;
-                        }
+                    } else {
+                        part = hitTestControlPart(c, lh, lv);
                     }
                     break;
                 }
@@ -6077,41 +6686,224 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
         }
         case 0xA967: { cpu_.pop16(); cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); return true; } // _DragControl
         case 0xA968: { // _TrackControl(theControl, startPt, actionProc) -> int16
-            cpu_.pop32(); // actionProc
-            uint32_t ptVal = cpu_.pop32();
-            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
-            int16_t lv = static_cast<int16_t>((ptVal >> 16) & 0xFFFF);
-            int16_t lh = static_cast<int16_t>(ptVal & 0xFFFF);
-            int16_t part = 0;
-            for (auto& c : controls_) {
-                if (c.handle == h) {
-                    syncControlRecordFromRam(c);
-                    if (c.defProcHandle) {
-                        part = static_cast<int16_t>(callControlDefProc(c, 1 /*testCntl*/, ptVal));
-                        if (part != 0) {
-                            c.hilite = static_cast<uint8_t>(part & 0xFF);
-                            syncControlRecordToRam(c);
-                            callControlDefProc(c, 0 /*drawCntl*/, static_cast<uint32_t>(part));
-                            c.hilite = 0;
-                            syncControlRecordToRam(c);
-                            callControlDefProc(c, 0 /*drawCntl*/, 0);
-                        }
-                    } else if (c.procID == 16) {
-                        int maxS = std::max(0, static_cast<int>(c.maxVal) - static_cast<int>(c.minVal));
-                        int pos  = std::clamp(static_cast<int>(c.value) - static_cast<int>(c.minVal), 0, maxS);
-                        auto g = QuickDraw::computeVScrollBar(c.rect, pos, maxS, std::max(1, maxS / 4));
-                        if (g.upBtn.contains(lh, lv)) part = 20;
-                        else if (g.downBtn.contains(lh, lv)) part = 21;
-                        else if (!g.thumb.empty() && g.thumb.contains(lh, lv)) part = 129;
-                        else if (!g.thumb.empty() && lv < g.thumb.top) part = 22;
-                        else part = 23;
+            auto findCtrl = [&](uint32_t handle) -> HLEControl* {
+                for (auto& c : controls_) {
+                    if (c.handle == handle) return &c;
+                }
+                return nullptr;
+            };
+            auto globalToCtrlLocal = [&](const HLEControl& c, MacPoint gPt) -> MacPoint {
+                HLEWindow* w = findWindowByPtr(c.windowPtr);
+                if (!w) return gPt;
+                MacRect pr = mem_.readRect(w->ptr + 16);
+                return {
+                    static_cast<int16_t>(gPt.v - w->contentRect.top + pr.top),
+                    static_cast<int16_t>(gPt.h - w->contentRect.left + pr.left)
+                };
+            };
+            auto computeThumbValue = [&](const HLEControl& c, MacPoint localPt) -> int16_t {
+                int maxS = std::max(0, static_cast<int>(c.maxVal) - static_cast<int>(c.minVal));
+                if (maxS <= 0) return c.minVal;
+                int pageSz = std::max(1, maxS / 4);
+                if (ctrlTrack_.isHoriz) {
+                    int midY = (c.rect.top + c.rect.bottom) / 2;
+                    if (std::abs(static_cast<int>(localPt.v) - midY) > 64) return ctrlTrack_.origValue;
+                    int w = c.rect.width();
+                    int arrowW = std::min(16, std::max(8, w / 3));
+                    int trackL = c.rect.left + arrowW;
+                    int trackW = std::max(0, (c.rect.right - arrowW) - trackL);
+                    int64_t totalW = std::max<int64_t>(1, static_cast<int64_t>(pageSz) + maxS);
+                    int maxThumbW = std::min(trackW, std::max(16, trackW - 2));
+                    int thumbW = static_cast<int>(std::clamp<int64_t>((static_cast<int64_t>(trackW) * std::max(16, pageSz)) / totalW,
+                                                                      16, maxThumbW));
+                    int thumbRange = std::max(0, trackW - thumbW);
+                    if (thumbRange <= 0) return c.minVal;
+                    int desiredL = static_cast<int>(localPt.h) - static_cast<int>(ctrlTrack_.thumbOffset);
+                    int clamped = std::clamp(desiredL - trackL, 0, thumbRange);
+                    int val = static_cast<int>(c.minVal) + (clamped * maxS + thumbRange / 2) / thumbRange;
+                    return static_cast<int16_t>(std::clamp<int>(val, c.minVal, c.maxVal));
+                } else {
+                    int midX = (c.rect.left + c.rect.right) / 2;
+                    if (std::abs(static_cast<int>(localPt.h) - midX) > 64) return ctrlTrack_.origValue;
+                    int pos = std::clamp(static_cast<int>(c.value) - static_cast<int>(c.minVal), 0, maxS);
+                    auto g = QuickDraw::computeVScrollBar(c.rect, pos, maxS, pageSz);
+                    if (g.thumbRange <= 0) return c.minVal;
+                    int desiredT = static_cast<int>(localPt.v) - static_cast<int>(ctrlTrack_.thumbOffset);
+                    int clamped = std::clamp(desiredT - g.track.top, 0, g.thumbRange);
+                    int val = static_cast<int>(c.minVal) + (clamped * maxS + g.thumbRange / 2) / g.thumbRange;
+                    return static_cast<int16_t>(std::clamp<int>(val, c.minVal, c.maxVal));
+                }
+            };
+
+            if (!ctrlTrack_.active) {
+                uint32_t actArg = mem_.read32(cpu_.a[7] + 0);
+                uint32_t ptVal  = mem_.read32(cpu_.a[7] + 4);
+                uint32_t h      = mem_.read32(cpu_.a[7] + 8) & 0x00FFFFFFu;
+                int16_t lv = static_cast<int16_t>((ptVal >> 16) & 0xFFFF);
+                int16_t lh = static_cast<int16_t>(ptVal & 0xFFFF);
+
+                HLEControl* c = findCtrl(h);
+                if (!c) {
+                    cpu_.pop32(); cpu_.pop32(); cpu_.pop32();
+                    mem_.write16(cpu_.a[7], 0);
+                    return true;
+                }
+                syncControlRecordFromRam(*c);
+                if (!c->visible || c->hilite >= 254) {
+                    cpu_.pop32(); cpu_.pop32(); cpu_.pop32();
+                    mem_.write16(cpu_.a[7], 0);
+                    return true;
+                }
+
+                int16_t startPart = c->defProcHandle
+                    ? static_cast<int16_t>(callControlDefProc(*c, 1 /*testCntl*/, ptVal))
+                    : hitTestControlPart(*c, lh, lv);
+                if (startPart == 0) {
+                    cpu_.pop32(); cpu_.pop32(); cpu_.pop32();
+                    mem_.write16(cpu_.a[7], 0);
+                    return true;
+                }
+
+                uint32_t effAct = (actArg == 0xFFFFFFFFu) ? (c->actionProc & 0x00FFFFFFu) : (actArg & 0x00FFFFFFu);
+                bool isHoriz = (c->procID == 16 && c->rect.width() > c->rect.height());
+
+                ctrlTrack_ = {};
+                ctrlTrack_.active = true;
+                ctrlTrack_.handle = h;
+                ctrlTrack_.actionProc = effAct;
+                ctrlTrack_.startPart = startPart;
+                ctrlTrack_.curPart = startPart;
+                ctrlTrack_.origValue = c->value;
+                ctrlTrack_.startTick = ticks_;
+                ctrlTrack_.lastActionTick = ticks_;
+                ctrlTrack_.isHoriz = isHoriz;
+
+                if (!c->defProcHandle && c->procID == 16 && startPart == 129) {
+                    int maxS = std::max(0, static_cast<int>(c->maxVal) - static_cast<int>(c->minVal));
+                    int pos  = std::clamp(static_cast<int>(c->value) - static_cast<int>(c->minVal), 0, maxS);
+                    int pageSz = std::max(1, maxS / 4);
+                    if (isHoriz) {
+                        int w = c->rect.width();
+                        int arrowW = std::min(16, std::max(8, w / 3));
+                        int trackL = c->rect.left + arrowW;
+                        int trackW = std::max(0, (c->rect.right - arrowW) - trackL);
+                        int64_t totalW = std::max<int64_t>(1, static_cast<int64_t>(pageSz) + maxS);
+                        int maxThumbW = std::min(trackW, std::max(16, trackW - 2));
+                        int thumbW = static_cast<int>(std::clamp<int64_t>((static_cast<int64_t>(trackW) * std::max(16, pageSz)) / totalW,
+                                                                          16, maxThumbW));
+                        int thumbRange = std::max(0, trackW - thumbW);
+                        int thumbL = trackL + (maxS > 0 ? (pos * thumbRange) / maxS : 0);
+                        ctrlTrack_.thumbOffset = static_cast<int16_t>(lh - thumbL);
                     } else {
-                        part = (c.procID == 1 || c.procID == 2) ? 11 : 10;
+                        auto g = QuickDraw::computeVScrollBar(c->rect, pos, maxS, pageSz);
+                        ctrlTrack_.thumbOffset = static_cast<int16_t>(lv - g.thumb.top);
                     }
+                }
+
+                // Initial highlight & immediate actionProc invocation on press
+                c->hilite = static_cast<uint8_t>(startPart & 0xFF);
+                syncControlRecordToRam(*c);
+                if (c->defProcHandle) callControlDefProc(*c, 0 /*drawCntl*/, static_cast<uint32_t>(startPart));
+                else drawControl(*c);
+
+                if (effAct >= 0x000400u && effAct < RAM_SIZE) {
+                    if (startPart == 129) {
+                        callControlActionProc(effAct, 0, 0, true);
+                    } else if (startPart == 20 || startPart == 21 || startPart == 22 || startPart == 23 || c->defProcHandle) {
+                        callControlActionProc(effAct, h, startPart, false);
+                    }
+                }
+            }
+
+            // Consume queued mouseUp/nullEvent while tracking control
+            bool done = !mouseBtnDown_;
+            while (!events_.empty()) {
+                MacEvent ev = events_.front();
+                if (ev.what == MacEventWhat::mouseUp) {
+                    events_.pop_front();
+                    mousePos_ = ev.where;
+                    mouseBtnDown_ = false;
+                    done = true;
+                    break;
+                } else if (ev.what == MacEventWhat::nullEvent) {
+                    events_.pop_front();
+                } else {
                     break;
                 }
             }
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(part));
+
+            HLEControl* c = findCtrl(ctrlTrack_.handle);
+            if (!c) {
+                ctrlTrack_.active = false;
+                cpu_.pop32(); cpu_.pop32(); cpu_.pop32();
+                mem_.write16(cpu_.a[7], 0);
+                return true;
+            }
+            syncControlRecordFromRam(*c);
+            MacPoint curLocal = globalToCtrlLocal(*c, mousePos_);
+            uint32_t curPtVal = (static_cast<uint32_t>(static_cast<uint16_t>(curLocal.v)) << 16) |
+                                static_cast<uint16_t>(curLocal.h);
+
+            if (!c->defProcHandle && c->procID == 16 && ctrlTrack_.startPart == 129) {
+                // Live smooth scrollbar thumb dragging!
+                int16_t newVal = computeThumbValue(*c, curLocal);
+                if (newVal != c->value) {
+                    c->value = newVal;
+                    syncControlRecordToRam(*c);
+                    drawControl(*c);
+                }
+                if (ctrlTrack_.actionProc >= 0x000400u && ctrlTrack_.actionProc < RAM_SIZE && !done) {
+                    callControlActionProc(ctrlTrack_.actionProc, 0, 0, true);
+                }
+                ctrlTrack_.curPart = 129;
+            } else {
+                int16_t nowPart = c->defProcHandle
+                    ? static_cast<int16_t>(callControlDefProc(*c, 1 /*testCntl*/, curPtVal))
+                    : hitTestControlPart(*c, curLocal.h, curLocal.v);
+                bool stillOnPart = (nowPart == ctrlTrack_.startPart);
+                ctrlTrack_.curPart = stillOnPart ? ctrlTrack_.startPart : 0;
+
+                uint8_t wantHilite = stillOnPart ? static_cast<uint8_t>(ctrlTrack_.startPart & 0xFF) : 0;
+                if (c->hilite != wantHilite && !done) {
+                    c->hilite = wantHilite;
+                    syncControlRecordToRam(*c);
+                    if (c->defProcHandle) callControlDefProc(*c, 0 /*drawCntl*/, wantHilite);
+                    else drawControl(*c);
+                }
+
+                // Periodic hold-repeat actionProc callback for scroll arrows / page regions!
+                if (!done && stillOnPart && ctrlTrack_.actionProc >= 0x000400u && ctrlTrack_.actionProc < RAM_SIZE &&
+                    (ctrlTrack_.startPart == 20 || ctrlTrack_.startPart == 21 ||
+                     ctrlTrack_.startPart == 22 || ctrlTrack_.startPart == 23 || c->defProcHandle)) {
+                    uint32_t elapsed = ticks_ - ctrlTrack_.startTick;
+                    if (elapsed >= 10 && (ticks_ - ctrlTrack_.lastActionTick) >= 3) {
+                        callControlActionProc(ctrlTrack_.actionProc, ctrlTrack_.handle, ctrlTrack_.startPart, false);
+                        ctrlTrack_.lastActionTick = ticks_;
+                    }
+                }
+            }
+
+            if (!done) {
+                cpu_.pc = (cpu_.pc - 2) & 0x00FFFFFFu;
+                idleYieldFrame_ = true;
+                cpu_.requestYield();
+                return true;
+            }
+
+            // Mouse released: unhighlight control cleanly and return final part code!
+            if (auto* cEnd = findCtrl(ctrlTrack_.handle)) {
+                syncControlRecordFromRam(*cEnd);
+                cEnd->hilite = 0;
+                syncControlRecordToRam(*cEnd);
+                if (cEnd->defProcHandle) callControlDefProc(*cEnd, 0 /*drawCntl*/, 0);
+                else drawControl(*cEnd);
+            }
+            int16_t finalPart = ctrlTrack_.curPart;
+            ctrlTrack_.active = false;
+            cpu_.pop32(); // actionProc
+            cpu_.pop32(); // startPt
+            cpu_.pop32(); // theControl
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(finalPart));
             return true;
         }
         case 0xA969: { // _DrawControls(theWindow)
@@ -6151,18 +6943,7 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                     if (p != 0) { hitCtl = c.handle; hitPart = p; break; }
                 } else if (c.rect.contains(lh, lv)) {
                     hitCtl = c.handle;
-                    if (c.procID == 16) {
-                        int maxS = std::max(0, static_cast<int>(c.maxVal) - static_cast<int>(c.minVal));
-                        int pos  = std::clamp(static_cast<int>(c.value) - static_cast<int>(c.minVal), 0, maxS);
-                        auto g = QuickDraw::computeVScrollBar(c.rect, pos, maxS, std::max(1, maxS / 4));
-                        if (g.upBtn.contains(lh, lv)) hitPart = 20;
-                        else if (g.downBtn.contains(lh, lv)) hitPart = 21;
-                        else if (!g.thumb.empty() && g.thumb.contains(lh, lv)) hitPart = 129;
-                        else if (!g.thumb.empty() && lv < g.thumb.top) hitPart = 22;
-                        else hitPart = 23;
-                    } else {
-                        hitPart = (c.procID == 1 || c.procID == 2) ? 11 : 10;
-                    }
+                    hitPart = hitTestControlPart(c, lh, lv);
                     break;
                 }
             }
@@ -7147,6 +7928,45 @@ int32_t Toolbox::callControlDefProc(HLEControl& c, int16_t message, uint32_t par
     return result;
 }
 
+int16_t Toolbox::hitTestControlPart(const HLEControl& c, int16_t lh, int16_t lv) const {
+    if (!c.rect.contains(lh, lv)) return 0;
+    if (c.procID == 16) {
+        int maxS = std::max(0, static_cast<int>(c.maxVal) - static_cast<int>(c.minVal));
+        int pos  = std::clamp(static_cast<int>(c.value) - static_cast<int>(c.minVal), 0, maxS);
+        int pageSz = std::max(1, maxS / 4);
+        if (c.rect.width() > c.rect.height()) {
+            int w = c.rect.width();
+            int arrowW = std::min(16, std::max(8, w / 3));
+            MacRect leftBtn  = {c.rect.top, c.rect.left, c.rect.bottom, static_cast<int16_t>(c.rect.left + arrowW)};
+            MacRect rightBtn = {c.rect.top, static_cast<int16_t>(c.rect.right - arrowW), c.rect.bottom, c.rect.right};
+            if (leftBtn.contains(lh, lv)) return 20;
+            if (rightBtn.contains(lh, lv)) return 21;
+            int trackL = leftBtn.right;
+            int trackW = std::max(0, rightBtn.left - trackL);
+            if (maxS > 0 && trackW >= 16) {
+                int64_t totalW = std::max<int64_t>(1, static_cast<int64_t>(pageSz) + maxS);
+                int maxThumbW = std::min(trackW, std::max(16, trackW - 2));
+                int thumbW = static_cast<int>(std::clamp<int64_t>((static_cast<int64_t>(trackW) * std::max(16, pageSz)) / totalW,
+                                                                  16, maxThumbW));
+                int thumbRange = std::max(0, trackW - thumbW);
+                int thumbL = trackL + (pos * thumbRange) / maxS;
+                int thumbR = thumbL + thumbW;
+                if (lh >= thumbL && lh < thumbR) return 129;
+                return (lh < thumbL) ? 22 : 23;
+            }
+            return 22;
+        }
+        auto g = QuickDraw::computeVScrollBar(c.rect, pos, maxS, pageSz);
+        if (g.upBtn.contains(lh, lv)) return 20;
+        if (g.downBtn.contains(lh, lv)) return 21;
+        if (!g.thumb.empty() && g.thumb.contains(lh, lv)) return 129;
+        if (!g.thumb.empty() && lv < g.thumb.top) return 22;
+        return 23;
+    }
+    int16_t baseProc = static_cast<int16_t>(c.procID & 0x000Fu);
+    return (baseProc == 1 || baseProc == 2) ? 11 : 10;
+}
+
 void Toolbox::drawControl(HLEControl& c) {
     syncControlRecordFromRam(c);
     if (!c.visible) return;
@@ -7168,7 +7988,11 @@ void Toolbox::drawControl(HLEControl& c) {
     if (c.procID == 16) {
         int maxS = std::max(0, static_cast<int>(c.maxVal) - static_cast<int>(c.minVal));
         int pos  = std::clamp(static_cast<int>(c.value) - static_cast<int>(c.minVal), 0, maxS);
-        qd_.drawVScrollBar(c.rect, pos, maxS, std::max(1, maxS / 4), c.hilite < 254);
+        if (c.rect.width() > c.rect.height()) {
+            qd_.drawHScrollBar(c.rect, pos, maxS, std::max(1, maxS / 4), c.hilite < 254);
+        } else {
+            qd_.drawVScrollBar(c.rect, pos, maxS, std::max(1, maxS / 4), c.hilite < 254);
+        }
     } else if (baseProc == 1 || baseProc == 2) {
         // CheckBox / RadioButton
         MacRect cb = {static_cast<int16_t>(c.rect.top + 2), c.rect.left,
@@ -7176,6 +8000,10 @@ void Toolbox::drawControl(HLEControl& c) {
         qd_.fillRect(cb, QuickDraw::PAT_WHITE);
         if (baseProc == 1) {
             qd_.frameRect(cb);
+            if (c.hilite == 11) {
+                qd_.frameRect({static_cast<int16_t>(cb.top + 1), static_cast<int16_t>(cb.left + 1),
+                               static_cast<int16_t>(cb.bottom - 1), static_cast<int16_t>(cb.right - 1)});
+            }
             if (c.value != 0) {
                 qd_.moveTo(static_cast<int16_t>(cb.left + 1), static_cast<int16_t>(cb.top + 1));
                 qd_.lineTo(static_cast<int16_t>(cb.right - 2), static_cast<int16_t>(cb.bottom - 2));
@@ -7184,6 +8012,10 @@ void Toolbox::drawControl(HLEControl& c) {
             }
         } else {
             qd_.frameOval(cb);
+            if (c.hilite == 11) {
+                qd_.frameOval({static_cast<int16_t>(cb.top + 1), static_cast<int16_t>(cb.left + 1),
+                               static_cast<int16_t>(cb.bottom - 1), static_cast<int16_t>(cb.right - 1)});
+            }
             if (c.value != 0) {
                 qd_.fillOval({static_cast<int16_t>(cb.top + 3), static_cast<int16_t>(cb.left + 3),
                               static_cast<int16_t>(cb.bottom - 3), static_cast<int16_t>(cb.right - 3)},
@@ -7197,6 +8029,7 @@ void Toolbox::drawControl(HLEControl& c) {
     }
     qd_.state() = saved;
     qd_.setTargetSurface(savedSurf);
+    mem_.markDisplayDirty();
 }
 
 HLEList* Toolbox::findListByHandle(uint32_t h) {
@@ -7848,6 +8681,221 @@ void Toolbox::callMenuDefProc(uint32_t procAddr, int16_t msg, uint32_t menuH,
     if (currentPort_) syncQuickDrawFromPort(currentPort_);
 }
 
+void Toolbox::callControlActionProc(uint32_t procAddr, uint32_t ctrlHandle, int16_t partCode, bool noArgs) {
+    procAddr &= 0x00FFFFFFu;
+    if (!procAddr || !actionFinishTramp_ || actionDepth_ > 0 || cpu_.halted) return;
+
+    uint32_t savedD[8], savedA[8];
+    for (int i = 0; i < 8; ++i) { savedD[i] = cpu_.d[i]; savedA[i] = cpu_.a[i]; }
+    uint32_t savedPC = cpu_.pc;
+    uint16_t savedSR = cpu_.sr;
+    bool savedYield = cpu_.yieldRequested;
+    bool savedIdle = idleYieldFrame_;
+    uint32_t savedTrampRet = trampolineReturnPC_;
+
+    // Pascal calling convention:
+    //   Normal parts: procedure MyAction(theControl: ControlHandle; partCode: Integer)
+    //   Thumb (inThumb 129): procedure MyThumbAction (no args)
+    if (!noArgs) {
+        cpu_.push32(ctrlHandle);
+        cpu_.push16(static_cast<uint16_t>(partCode));
+    }
+    cpu_.push32(actionFinishTramp_);
+    cpu_.pc = procAddr;
+    cpu_.yieldRequested = false;
+    actionDepth_++;
+    actionReturned_ = false;
+
+    int budget = 500000;
+    while (!actionReturned_ && !cpu_.halted && budget > 0) {
+        int ran = cpu_.run(std::min(budget, 8192));
+        budget -= ran;
+        if (ran == 0) break;
+    }
+
+    actionDepth_--;
+    for (int i = 0; i < 8; ++i) { cpu_.d[i] = savedD[i]; cpu_.a[i] = savedA[i]; }
+    cpu_.pc = savedPC;
+    cpu_.sr = savedSR;
+    cpu_.yieldRequested = savedYield;
+    idleYieldFrame_ = savedIdle;
+    trampolineReturnPC_ = savedTrampRet;
+}
+
+void Toolbox::callTimeMgrProc(uint32_t procAddr, uint32_t tmTaskPtr) {
+    procAddr &= 0x00FFFFFFu;
+    if (!procAddr || !tmFinishTramp_ || tmDepth_ > 0 || cpu_.halted) return;
+
+    uint32_t savedD[8], savedA[8];
+    for (int i = 0; i < 8; ++i) { savedD[i] = cpu_.d[i]; savedA[i] = cpu_.a[i]; }
+    uint32_t savedPC = cpu_.pc;
+    uint16_t savedSR = cpu_.sr;
+    bool savedYield = cpu_.yieldRequested;
+    bool savedIdle = idleYieldFrame_;
+    uint32_t savedTrampRet = trampolineReturnPC_;
+
+    // Classic Mac OS Time Manager interrupt routine ABI: A1 = pointer to TMTask record, returns via RTS!
+    cpu_.a[1] = tmTaskPtr & 0x00FFFFFFu;
+    cpu_.push32(tmFinishTramp_);
+    cpu_.pc = procAddr;
+    cpu_.yieldRequested = false;
+    tmDepth_++;
+    tmReturned_ = false;
+
+    int budget = 500000;
+    while (!tmReturned_ && !cpu_.halted && budget > 0) {
+        int ran = cpu_.run(std::min(budget, 8192));
+        budget -= ran;
+        if (ran == 0) break;
+    }
+
+    tmDepth_--;
+    for (int i = 0; i < 8; ++i) { cpu_.d[i] = savedD[i]; cpu_.a[i] = savedA[i]; }
+    cpu_.pc = savedPC;
+    cpu_.sr = savedSR;
+    cpu_.yieldRequested = savedYield;
+    idleYieldFrame_ = savedIdle;
+    trampolineReturnPC_ = savedTrampRet;
+}
+
+void Toolbox::pumpTimeManagerTasks() {
+    if (tmTasks_.empty() || tmDepth_ > 0 || cpu_.halted) return;
+    constexpr int64_t kFrameUs = 16667; // 1/60 sec in microseconds
+    std::vector<uint32_t> due;
+    for (auto& t : tmTasks_) {
+        if (!t.active) continue;
+        t.remainingUs -= kFrameUs;
+        if (t.remainingUs <= 0) {
+            t.active = false;
+            uint16_t qType = mem_.read16(t.taskPtr + 4) & static_cast<uint16_t>(~0x8000u);
+            mem_.write16(t.taskPtr + 4, qType);
+            mem_.write32(t.taskPtr + 10, 0);
+            due.push_back(t.taskPtr);
+        } else {
+            int32_t rem = t.primedInMicros
+                ? static_cast<int32_t>(-t.remainingUs)
+                : static_cast<int32_t>((t.remainingUs + 999) / 1000);
+            mem_.write32(t.taskPtr + 10, static_cast<uint32_t>(rem));
+        }
+    }
+    for (uint32_t taskPtr : due) {
+        if (cpu_.halted || !appRunning_) break;
+        uint32_t tmAddr = mem_.read32(taskPtr + 6) & 0x00FFFFFFu;
+        if (tmAddr >= 0x000400u && tmAddr < RAM_SIZE) {
+            callTimeMgrProc(tmAddr, taskPtr);
+        }
+    }
+}
+
+bool Toolbox::isInteractiveModal() const {
+    if (stdFileMode_ == StdFileMode::Interactive) return true;
+    if (stdFileMode_ == StdFileMode::Headless) return false;
+    return static_cast<bool>(onGetClipboard);
+}
+
+void Toolbox::drawAlertBox(uint16_t trapOp, const MacRect& bounds, const std::vector<HLEDialogItem>& items) {
+    PortSurface savedSurf = qd_.targetSurface();
+    qd_.clearTargetSurface();
+    GrafState saved = qd_.state();
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+    qd_.setForeColor({0, 0, 0});
+    qd_.setBackColor({255, 255, 255});
+
+    // Drop shadow + classic modal double-bordered alert frame
+    qd_.fillRect({static_cast<int16_t>(bounds.top + 3), bounds.right,
+                  static_cast<int16_t>(bounds.bottom + 3), static_cast<int16_t>(bounds.right + 3)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect({bounds.bottom, static_cast<int16_t>(bounds.left + 3),
+                  static_cast<int16_t>(bounds.bottom + 3), static_cast<int16_t>(bounds.right + 3)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect(bounds, QuickDraw::PAT_WHITE);
+    qd_.frameRect(bounds);
+    qd_.frameRect({static_cast<int16_t>(bounds.top + 3), static_cast<int16_t>(bounds.left + 3),
+                   static_cast<int16_t>(bounds.bottom - 3), static_cast<int16_t>(bounds.right - 3)});
+
+    qd_.setClipRect(bounds);
+
+    // Draw authentic System Resource File (refNum=1) Stop/Note/Caution 32x32 ICON!
+    int16_t iconId = -1;
+    if (trapOp == 0xA986) iconId = 0;      // _StopAlert -> ICON 0
+    else if (trapOp == 0xA987) iconId = 1; // _NoteAlert -> ICON 1
+    else if (trapOp == 0xA988) iconId = 2; // _CautionAlert -> ICON 2
+    if (iconId >= 0) {
+        uint32_t iconH = loadResourceHandle(fourCC("ICON"), iconId);
+        if (iconH) {
+            uint32_t ip = mem_.derefHandle(iconH);
+            if (ip && mem_.getHandleSize(iconH) >= 128) {
+                uint8_t iconBits[128];
+                mem_.readBytes(ip, iconBits, 128);
+                qd_.drawIcon32(iconBits, nullptr, bounds.left + 16, bounds.top + 16, false);
+            }
+        }
+    }
+
+    auto substParams = [&](std::string s) {
+        for (int p = 0; p < 4; ++p) {
+            std::string tok = "^" + std::to_string(p);
+            size_t pos = 0;
+            while ((pos = s.find(tok, pos)) != std::string::npos) {
+                s.replace(pos, 2, paramText_[p]);
+                pos += paramText_[p].size();
+            }
+        }
+        return s;
+    };
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = srcOr;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& it = items[i];
+        if (it.hidden) continue;
+        MacRect gr = {
+            static_cast<int16_t>(bounds.top + it.box.top),
+            static_cast<int16_t>(bounds.left + it.box.left),
+            static_cast<int16_t>(bounds.top + it.box.bottom),
+            static_cast<int16_t>(bounds.left + it.box.right)
+        };
+        int bt = it.itemType & 0x7F;
+        if (bt == 4 || bt == 7) {
+            qd_.drawButton(gr, it.text.empty() ? "OK" : it.text, i == 0);
+        } else if (bt == 32 && it.handle) {
+            uint32_t ip = mem_.derefHandle(it.handle);
+            if (ip && mem_.getHandleSize(it.handle) >= 128) {
+                uint8_t iconBits[128];
+                mem_.readBytes(ip, iconBits, 128);
+                qd_.drawIcon32(iconBits, nullptr, gr.left, gr.top, false);
+            }
+        } else if (bt == 8 || bt == 16) {
+            std::string txt = substParams(it.text);
+            int maxW = std::max(24, gr.width() - 4);
+            int curY = gr.top + 12;
+            size_t p = 0;
+            while (p < txt.size() && curY <= gr.bottom + 4) {
+                size_t lineEnd = p;
+                size_t lastSpace = std::string::npos;
+                while (lineEnd < txt.size() && txt[lineEnd] != '\r' && txt[lineEnd] != '\n') {
+                    if (txt[lineEnd] == ' ') lastSpace = lineEnd;
+                    std::string cand = txt.substr(p, lineEnd - p + 1);
+                    if (BitmapFonts::stringWidth(FONT_CHICAGO, cand) > maxW && lineEnd > p) {
+                        if (lastSpace != std::string::npos && lastSpace > p) lineEnd = lastSpace;
+                        break;
+                    }
+                    ++lineEnd;
+                }
+                qd_.drawStringAt(static_cast<int16_t>(gr.left + 2), static_cast<int16_t>(curY),
+                                 txt.substr(p, lineEnd - p));
+                p = lineEnd;
+                while (p < txt.size() && (txt[p] == ' ' || txt[p] == '\r' || txt[p] == '\n')) ++p;
+                curY += 14;
+            }
+        }
+    }
+
+    qd_.state() = saved;
+    qd_.setTargetSurface(savedSurf);
+    mem_.markDisplayDirty();
+}
+
 void Toolbox::prepareForMixedModeBridge(const ResourceFork& rsrc, const MountedVolume* volume) {
     // Initialize lightweight 68k execution environment inside the active PPC app's shared RAM
     // without touching PPC display/heap state, so CallUniversalProc -> 68k MDRV #11 works natively!
@@ -8295,161 +9343,461 @@ bool Toolbox::handlePaletteDispatch() {
     }
 }
 
-bool Toolbox::handlePack3StdFile() {
-    int16_t sel = static_cast<int16_t>(cpu_.pop16());
-    uint32_t replyPtr = 0;
-    uint32_t origNamePtr = 0;
-    int16_t  numTypes = 0;
-    uint32_t typeListPtr = 0;
-    bool isPut = false;
-    bool isStd7 = false;
-
-    switch (sel) {
-        case 1: { // SFPutFile(where:4, prompt:4, origName:4, dlgHook:4, reply:4) = 20B
-            replyPtr    = cpu_.pop32();
-            cpu_.pop32(); // dlgHook
-            origNamePtr = cpu_.pop32();
-            cpu_.pop32(); // prompt
-            cpu_.pop32(); // where
-            isPut = true;
-            break;
-        }
-        case 2: { // SFGetFile(where:4, prompt:4, fileFilter:4, numTypes:2, typeList:4, dlgHook:4, reply:4) = 26B
-            replyPtr    = cpu_.pop32();
-            cpu_.pop32(); // dlgHook
-            typeListPtr = cpu_.pop32();
-            numTypes    = static_cast<int16_t>(cpu_.pop16());
-            cpu_.pop32(); // fileFilter
-            cpu_.pop32(); // prompt
-            cpu_.pop32(); // where
-            break;
-        }
-        case 3: { // SFPPutFile(where:4, prompt:4, origName:4, dlgHook:4, reply:4, dlgID:2, filterProc:4) = 26B
-            cpu_.pop32(); // filterProc
-            cpu_.pop16(); // dlgID
-            replyPtr    = cpu_.pop32();
-            cpu_.pop32(); // dlgHook
-            origNamePtr = cpu_.pop32();
-            cpu_.pop32(); // prompt
-            cpu_.pop32(); // where
-            isPut = true;
-            break;
-        }
-        case 4: { // SFPGetFile(where:4, prompt:4, fileFilter:4, numTypes:2, typeList:4, dlgHook:4, reply:4, dlgID:2, filterProc:4) = 32B
-            cpu_.pop32(); // filterProc
-            cpu_.pop16(); // dlgID
-            replyPtr    = cpu_.pop32();
-            cpu_.pop32(); // dlgHook
-            typeListPtr = cpu_.pop32();
-            numTypes    = static_cast<int16_t>(cpu_.pop16());
-            cpu_.pop32(); // fileFilter
-            cpu_.pop32(); // prompt
-            cpu_.pop32(); // where
-            break;
-        }
-        case 5: { // StandardPutFile(prompt:4, defaultName:4, reply:4) = 12B
-            replyPtr    = cpu_.pop32();
-            origNamePtr = cpu_.pop32();
-            cpu_.pop32(); // prompt
-            isPut = true;
-            isStd7 = true;
-            break;
-        }
-        case 6: { // StandardGetFile(fileFilter:4, numTypes:2, typeList:4, reply:4) = 14B
-            replyPtr    = cpu_.pop32();
-            typeListPtr = cpu_.pop32();
-            numTypes    = static_cast<int16_t>(cpu_.pop16());
-            cpu_.pop32(); // fileFilter
-            isStd7 = true;
-            break;
-        }
-        default:
-            return false;
-    }
-
-    if (!replyPtr) return true;
-    mem_.zeroBytes(replyPtr, isStd7 ? 88u : 74u);
-
-    if (isPut) {
-        std::string fname = origNamePtr ? mem_.readPString(origNamePtr) : "";
-        bool printable = !fname.empty();
-        for (unsigned char c : fname) {
-            if (c < 0x20u || c >= 0x7Fu || c == ':') { printable = false; break; }
-        }
-        if (!printable) {
-            fname = appName_.empty() ? "Saved Game" : (appName_ + " Save");
-            if (fname.size() > 31) fname.resize(31);
-        }
-        if (isStd7) {
-            bool replacing = (vfs_.resolveNode(MacVFS::DEFAULT_VREFNUM, MacVFS::PREFS_DIR_ID, fname) != nullptr);
-            mem_.write8(replyPtr + 0, 1);                      // sfGood = true
-            mem_.write8(replyPtr + 1, replacing ? 1 : 0);      // sfReplacing
-            mem_.write16(replyPtr + 6, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
-            mem_.write32(replyPtr + 8, static_cast<uint32_t>(MacVFS::PREFS_DIR_ID));
-            mem_.writePString(replyPtr + 12, fname, 63);
-        } else {
-            mem_.write8(replyPtr + 0, 1);                      // good = true
-            mem_.write8(replyPtr + 1, 0);                      // copy = false
-            mem_.write32(replyPtr + 2, 0);                     // fType
-            mem_.write16(replyPtr + 6, static_cast<uint16_t>(MacVFS::PREFS_WD_REFNUM));
-            mem_.write16(replyPtr + 8, 0);                     // version
-            mem_.writePString(replyPtr + 10, fname, 63);       // fName
-        }
-        return true;
-    }
-
-    // GetFile: collect allowed 4CC fileTypes from typeList (if numTypes > 0)
-    std::vector<uint32_t> wantedTypes;
-    if (numTypes > 0 && typeListPtr) {
-        int lim = std::min<int>(numTypes, 16);
-        for (int i = 0; i < lim; ++i) {
-            wantedTypes.push_back(mem_.read32(typeListPtr + static_cast<uint32_t>(i * 4)));
-        }
-    }
+void Toolbox::refreshStdFileEntries() {
+    stdFile_.entries.clear();
+    auto children = vfs_.listChildren(stdFile_.curDirId);
     auto typeMatches = [&](const MacVFS::VfsNode& n) -> bool {
-        if (wantedTypes.empty()) return true;
-        for (uint32_t t : wantedTypes) {
+        if (stdFile_.isPut || stdFile_.wantedTypes.empty()) return true;
+        for (uint32_t t : stdFile_.wantedTypes) {
             if (n.fileType == t) return true;
         }
         return false;
     };
+    std::vector<StdFileEntry> dirs;
+    std::vector<StdFileEntry> files;
+    for (const auto* n : children) {
+        if (!n) continue;
+        if (n->isDir) {
+            dirs.push_back({n->id, n->name, true, 0});
+        } else if (n->id != vfs_.appNodeID() && n->id != MacVFS::SYS_FILE_NODE_ID && typeMatches(*n)) {
+            files.push_back({n->id, n->name, false, n->fileType});
+        }
+    }
+    auto byName = [](const StdFileEntry& a, const StdFileEntry& b) {
+        return a.name < b.name;
+    };
+    std::sort(dirs.begin(), dirs.end(), byName);
+    std::sort(files.begin(), files.end(), byName);
+    stdFile_.entries.insert(stdFile_.entries.end(), dirs.begin(), dirs.end());
+    stdFile_.entries.insert(stdFile_.entries.end(), files.begin(), files.end());
+    if (stdFile_.entries.empty()) {
+        stdFile_.selectedIdx = -1;
+        stdFile_.scrollTop = 0;
+    } else {
+        stdFile_.selectedIdx = std::clamp(stdFile_.selectedIdx, 0, static_cast<int>(stdFile_.entries.size()) - 1);
+        stdFile_.scrollTop = std::clamp(stdFile_.scrollTop, 0, std::max(0, static_cast<int>(stdFile_.entries.size()) - 7));
+    }
+    stdFile_.needsRedraw = true;
+}
 
-    // Prefer user-owned saved files (in Preferences or App dir) that match typeList
-    const MacVFS::VfsNode* best = nullptr;
-    for (int32_t id = 100; id < 4096; ++id) {
-        const MacVFS::VfsNode* n = vfs_.findNodeById(id);
-        if (!n || n->isDir || n->id == vfs_.appNodeID()) continue;
-        if (!typeMatches(*n)) continue;
-        if (!best) {
-            best = n;
+void Toolbox::drawStdFileDialog() {
+    PortSurface savedSurf = qd_.targetSurface();
+    qd_.clearTargetSurface();
+    GrafState saved = qd_.state();
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+    qd_.setForeColor({0, 0, 0});
+    qd_.setBackColor({255, 255, 255});
+
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
+    int dw = 344, dh = stdFile_.isPut ? 224 : 186;
+    int dl = std::max(8, (sw - dw) / 2);
+    int dt = std::max(28, (sh - dh) / 2);
+    MacRect dlg = {static_cast<int16_t>(dt), static_cast<int16_t>(dl),
+                   static_cast<int16_t>(dt + dh), static_cast<int16_t>(dl + dw)};
+
+    // Classic Mac OS 7.5.5 double-bordered modal dialog with drop shadow
+    qd_.fillRect({static_cast<int16_t>(dlg.top + 3), dlg.right,
+                  static_cast<int16_t>(dlg.bottom + 3), static_cast<int16_t>(dlg.right + 3)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect({dlg.bottom, static_cast<int16_t>(dlg.left + 3),
+                  static_cast<int16_t>(dlg.bottom + 3), static_cast<int16_t>(dlg.right + 3)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect(dlg, QuickDraw::PAT_WHITE);
+    qd_.frameRect(dlg);
+    qd_.frameRect({static_cast<int16_t>(dlg.top + 3), static_cast<int16_t>(dlg.left + 3),
+                   static_cast<int16_t>(dlg.bottom - 3), static_cast<int16_t>(dlg.right - 3)});
+
+    // Folder popup header (clicking navigates up to parent folder!)
+    MacRect hdr = {static_cast<int16_t>(dt + 12), static_cast<int16_t>(dl + 14),
+                   static_cast<int16_t>(dt + 30), static_cast<int16_t>(dl + 230)};
+    qd_.fillRect(hdr, QuickDraw::PAT_WHITE);
+    qd_.frameRect(hdr);
+    const MacVFS::VfsNode* curDir = vfs_.findNodeById(stdFile_.curDirId);
+    std::string dirName = curDir ? curDir->name : vfs_.volumeName();
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = srcOr;
+    qd_.drawStringAt(static_cast<int16_t>(hdr.left + 6), static_cast<int16_t>(hdr.top + 13), dirName);
+    if (stdFile_.curDirId != MacVFS::ROOT_DIR_ID) {
+        qd_.drawStringAt(static_cast<int16_t>(hdr.right - 22), static_cast<int16_t>(hdr.top + 13), "..");
+    }
+
+    // Volume label on top-right
+    qd_.drawStringAt(static_cast<int16_t>(dl + 242), static_cast<int16_t>(dt + 25), vfs_.volumeName());
+
+    // File list box (7 visible rows x 16px = 112px tall)
+    MacRect listR = {static_cast<int16_t>(dt + 36), static_cast<int16_t>(dl + 14),
+                     static_cast<int16_t>(dt + 150), static_cast<int16_t>(dl + 230)};
+    qd_.fillRect(listR, QuickDraw::PAT_WHITE);
+    qd_.frameRect(listR);
+
+    constexpr int kVisRows = 7;
+    for (int row = 0; row < kVisRows; ++row) {
+        int idx = stdFile_.scrollTop + row;
+        if (idx >= static_cast<int>(stdFile_.entries.size())) break;
+        const auto& e = stdFile_.entries[static_cast<size_t>(idx)];
+        MacRect rowR = {static_cast<int16_t>(listR.top + 1 + row * 16), static_cast<int16_t>(listR.left + 1),
+                        static_cast<int16_t>(listR.top + 1 + (row + 1) * 16), static_cast<int16_t>(listR.right - 1)};
+        bool sel = (idx == stdFile_.selectedIdx);
+        if (sel) {
+            qd_.fillRect(rowR, QuickDraw::PAT_BLACK);
+            qd_.state().txMode = srcBic;
         } else {
-            // Prefer user-created saved files and higher IDs (most recently saved)
-            if (n->userOwned && !best->userOwned) best = n;
+            qd_.state().txMode = srcOr;
+        }
+        std::string label = e.isDir ? ("[" + e.name + "]") : e.name;
+        if (label.size() > 26) label = label.substr(0, 25) + ".";
+        qd_.drawStringAt(static_cast<int16_t>(rowR.left + 6), static_cast<int16_t>(rowR.top + 12), label);
+        qd_.state().txMode = srcOr;
+    }
+
+    // Right-hand buttons: Up, Cancel, Primary (Save or Open)
+    MacRect upBtn = {static_cast<int16_t>(dt + 40), static_cast<int16_t>(dl + 244),
+                     static_cast<int16_t>(dt + 60), static_cast<int16_t>(dl + 330)};
+    MacRect cancelBtn = {static_cast<int16_t>(dt + 96), static_cast<int16_t>(dl + 244),
+                         static_cast<int16_t>(dt + 116), static_cast<int16_t>(dl + 330)};
+    MacRect okBtn = {static_cast<int16_t>(dt + 126), static_cast<int16_t>(dl + 244),
+                     static_cast<int16_t>(dt + 146), static_cast<int16_t>(dl + 330)};
+
+    qd_.drawButton(upBtn, "Up", false, false);
+    qd_.drawButton(cancelBtn, "Cancel", false, false);
+    bool selIsDir = (stdFile_.selectedIdx >= 0 &&
+                     stdFile_.selectedIdx < static_cast<int>(stdFile_.entries.size()) &&
+                     stdFile_.entries[static_cast<size_t>(stdFile_.selectedIdx)].isDir);
+    std::string okLabel = stdFile_.isPut ? (selIsDir && stdFile_.filename.empty() ? "Open" : "Save") : "Open";
+    qd_.drawButton(okBtn, okLabel, true, false);
+
+    // PutFile filename prompt + edit box
+    if (stdFile_.isPut) {
+        std::string pr = stdFile_.prompt.empty() ? "Save document as:" : stdFile_.prompt;
+        if (pr.size() > 38) pr.resize(38);
+        qd_.drawStringAt(static_cast<int16_t>(dl + 14), static_cast<int16_t>(dt + 172), pr);
+        MacRect editR = {static_cast<int16_t>(dt + 180), static_cast<int16_t>(dl + 14),
+                         static_cast<int16_t>(dt + 202), static_cast<int16_t>(dl + 330)};
+        qd_.fillRect(editR, QuickDraw::PAT_WHITE);
+        qd_.frameRect(editR);
+        std::string shown = stdFile_.filename + "|";
+        qd_.drawStringAt(static_cast<int16_t>(editR.left + 6), static_cast<int16_t>(editR.top + 15), shown);
+    }
+
+    qd_.state() = saved;
+    qd_.setTargetSurface(savedSurf);
+    mem_.markDisplayDirty();
+    stdFile_.needsRedraw = false;
+}
+
+void Toolbox::writeStdFileReply(uint32_t replyPtr, bool isPut, bool isStd7, bool good,
+                                int32_t dirId, const std::string& name, uint32_t fileType) {
+    if (!replyPtr) return;
+    mem_.zeroBytes(replyPtr, isStd7 ? 88u : 74u);
+    if (!good) return;
+
+    if (isStd7) {
+        bool replacing = isPut && (vfs_.resolveNode(MacVFS::DEFAULT_VREFNUM, dirId, name) != nullptr);
+        mem_.write8(replyPtr + 0, 1);                      // sfGood = true
+        mem_.write8(replyPtr + 1, replacing ? 1 : 0);      // sfReplacing
+        mem_.write32(replyPtr + 2, fileType);              // sfType
+        mem_.write16(replyPtr + 6, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+        mem_.write32(replyPtr + 8, static_cast<uint32_t>(dirId));
+        mem_.writePString(replyPtr + 12, name, 63);
+    } else {
+        int16_t wd = MacVFS::PREFS_WD_REFNUM;
+        if (dirId == MacVFS::PREFS_DIR_ID) wd = MacVFS::PREFS_WD_REFNUM;
+        else if (dirId == vfs_.appDirID()) wd = MacVFS::APP_WD_REFNUM;
+        else if (dirId == MacVFS::SYS_DIR_ID) wd = MacVFS::SYS_WD_REFNUM;
+        else vfs_.openWD(MacVFS::DEFAULT_VREFNUM, dirId, fourCC("STDF"), wd);
+        mem_.write8(replyPtr + 0, 1);                      // good = true
+        mem_.write8(replyPtr + 1, 0);                      // copy = false
+        mem_.write32(replyPtr + 2, fileType);              // fType
+        mem_.write16(replyPtr + 6, static_cast<uint16_t>(wd));
+        mem_.write16(replyPtr + 8, 0);                     // version
+        mem_.writePString(replyPtr + 10, name, 63);        // fName
+    }
+}
+
+bool Toolbox::handlePack3StdFile() {
+    auto peekArgs = [&](int16_t& sel, uint32_t& replyPtr, uint32_t& origNamePtr, uint32_t& promptPtr,
+                        int16_t& numTypes, uint32_t& typeListPtr, bool& isPut, bool& isStd7, uint32_t& totalPopBytes) -> bool {
+        uint32_t sp = cpu_.a[7];
+        sel = static_cast<int16_t>(mem_.read16(sp));
+        replyPtr = 0; origNamePtr = 0; promptPtr = 0; numTypes = 0; typeListPtr = 0;
+        isPut = false; isStd7 = false; totalPopBytes = 0;
+        switch (sel) {
+            case 1: // SFPutFile(where:4, prompt:4, origName:4, dlgHook:4, reply:4) = 20B
+                replyPtr = mem_.read32(sp + 2); origNamePtr = mem_.read32(sp + 10); promptPtr = mem_.read32(sp + 14);
+                isPut = true; totalPopBytes = 22; return true;
+            case 2: // SFGetFile(where:4, prompt:4, fileFilter:4, numTypes:2, typeList:4, dlgHook:4, reply:4) = 26B
+                replyPtr = mem_.read32(sp + 2); typeListPtr = mem_.read32(sp + 10);
+                numTypes = static_cast<int16_t>(mem_.read16(sp + 14)); promptPtr = mem_.read32(sp + 20);
+                totalPopBytes = 28; return true;
+            case 3: // SFPPutFile(where:4, prompt:4, origName:4, dlgHook:4, reply:4, dlgID:2, filterProc:4) = 26B
+                replyPtr = mem_.read32(sp + 8); origNamePtr = mem_.read32(sp + 16); promptPtr = mem_.read32(sp + 20);
+                isPut = true; totalPopBytes = 28; return true;
+            case 4: // SFPGetFile(where:4, prompt:4, fileFilter:4, numTypes:2, typeList:4, dlgHook:4, reply:4, dlgID:2, filterProc:4) = 32B
+                replyPtr = mem_.read32(sp + 8); typeListPtr = mem_.read32(sp + 16);
+                numTypes = static_cast<int16_t>(mem_.read16(sp + 20)); promptPtr = mem_.read32(sp + 26);
+                totalPopBytes = 34; return true;
+            case 5: // StandardPutFile(prompt:4, defaultName:4, reply:4) = 12B
+                replyPtr = mem_.read32(sp + 2); origNamePtr = mem_.read32(sp + 6); promptPtr = mem_.read32(sp + 10);
+                isPut = true; isStd7 = true; totalPopBytes = 14; return true;
+            case 6: // StandardGetFile(fileFilter:4, numTypes:2, typeList:4, reply:4) = 14B
+                replyPtr = mem_.read32(sp + 2); typeListPtr = mem_.read32(sp + 6);
+                numTypes = static_cast<int16_t>(mem_.read16(sp + 10));
+                isStd7 = true; totalPopBytes = 16; return true;
+            default:
+                return false;
+        }
+    };
+
+    int16_t sel = 0, numTypes = 0;
+    uint32_t replyPtr = 0, origNamePtr = 0, promptPtr = 0, typeListPtr = 0, totalPopBytes = 0;
+    bool isPut = false, isStd7 = false;
+    if (!peekArgs(sel, replyPtr, origNamePtr, promptPtr, numTypes, typeListPtr, isPut, isStd7, totalPopBytes)) {
+        cpu_.pop16();
+        return false;
+    }
+
+    // Fast headless fallback (preserves non-blocking automated tests & CI scripts!)
+    if (!isInteractiveModal() && !stdFile_.active) {
+        cpu_.a[7] += totalPopBytes;
+        if (!replyPtr) return true;
+        if (isPut) {
+            std::string fname = origNamePtr ? mem_.readPString(origNamePtr) : "";
+            bool printable = !fname.empty();
+            for (unsigned char c : fname) {
+                if (c < 0x20u || c >= 0x7Fu || c == ':') { printable = false; break; }
+            }
+            if (!printable) {
+                fname = appName_.empty() ? "Saved Game" : (appName_ + " Save");
+                if (fname.size() > 31) fname.resize(31);
+            }
+            writeStdFileReply(replyPtr, true, isStd7, true, MacVFS::PREFS_DIR_ID, fname, 0);
+            return true;
+        }
+
+        std::vector<uint32_t> wantedTypes;
+        if (numTypes > 0 && typeListPtr) {
+            int lim = std::min<int>(numTypes, 16);
+            for (int i = 0; i < lim; ++i) {
+                wantedTypes.push_back(mem_.read32(typeListPtr + static_cast<uint32_t>(i * 4)));
+            }
+        }
+        auto typeMatches = [&](const MacVFS::VfsNode& n) -> bool {
+            if (wantedTypes.empty()) return true;
+            for (uint32_t t : wantedTypes) if (n.fileType == t) return true;
+            return false;
+        };
+        const MacVFS::VfsNode* best = nullptr;
+        for (int32_t id = 100; id < 4096; ++id) {
+            const MacVFS::VfsNode* n = vfs_.findNodeById(id);
+            if (!n || n->isDir || n->id == vfs_.appNodeID()) continue;
+            if (!typeMatches(*n)) continue;
+            if (!best) best = n;
+            else if (n->userOwned && !best->userOwned) best = n;
             else if (n->userOwned == best->userOwned && n->id > best->id) best = n;
         }
+        if (best) {
+            writeStdFileReply(replyPtr, false, isStd7, true, best->parentId, best->name, best->fileType);
+        } else {
+            writeStdFileReply(replyPtr, false, isStd7, false, MacVFS::PREFS_DIR_ID, "", 0);
+        }
+        return true;
     }
 
-    if (best) {
-        if (isStd7) {
-            mem_.write8(replyPtr + 0, 1);                      // sfGood = true
-            mem_.write32(replyPtr + 2, best->fileType);        // sfType
-            mem_.write16(replyPtr + 6, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
-            mem_.write32(replyPtr + 8, static_cast<uint32_t>(best->parentId));
-            mem_.writePString(replyPtr + 12, best->name, 63);
-        } else {
-            int16_t wd = (best->parentId == MacVFS::PREFS_DIR_ID) ? MacVFS::PREFS_WD_REFNUM
-                       : (best->parentId == vfs_.appDirID() ? MacVFS::APP_WD_REFNUM : MacVFS::PREFS_WD_REFNUM);
-            if (best->parentId != MacVFS::PREFS_DIR_ID && best->parentId != vfs_.appDirID()) {
-                vfs_.openWD(MacVFS::DEFAULT_VREFNUM, best->parentId, fourCC("STDF"), wd);
+    // Interactive Mac OS 7.5.5 Standard File Open / Save modal dialog!
+    if (!stdFile_.active) {
+        stdFile_ = {};
+        stdFile_.active = true;
+        stdFile_.sel = sel;
+        stdFile_.isPut = isPut;
+        stdFile_.isStd7 = isStd7;
+        stdFile_.replyPtr = replyPtr;
+        stdFile_.prompt = promptPtr ? mem_.readPString(promptPtr) : "";
+        stdFile_.curDirId = MacVFS::PREFS_DIR_ID;
+        if (numTypes > 0 && typeListPtr) {
+            int lim = std::min<int>(numTypes, 16);
+            for (int i = 0; i < lim; ++i) {
+                stdFile_.wantedTypes.push_back(mem_.read32(typeListPtr + static_cast<uint32_t>(i * 4)));
             }
-            mem_.write8(replyPtr + 0, 1);                      // good = true
-            mem_.write8(replyPtr + 1, 0);
-            mem_.write32(replyPtr + 2, best->fileType);        // fType
-            mem_.write16(replyPtr + 6, static_cast<uint16_t>(wd));
-            mem_.write16(replyPtr + 8, 0);
-            mem_.writePString(replyPtr + 10, best->name, 63);
+        }
+        if (isPut) {
+            std::string fname = origNamePtr ? mem_.readPString(origNamePtr) : "";
+            bool printable = !fname.empty();
+            for (unsigned char c : fname) {
+                if (c < 0x20u || c >= 0x7Fu || c == ':') { printable = false; break; }
+            }
+            stdFile_.filename = printable ? fname : (appName_.empty() ? "Untitled" : (appName_ + " Save"));
+            if (stdFile_.filename.size() > 31) stdFile_.filename.resize(31);
+        }
+        refreshStdFileEntries();
+        // If Preferences has no matching files in GetFile, start in appDir or Root if non-empty
+        if (!isPut && stdFile_.entries.empty()) {
+            stdFile_.curDirId = vfs_.appDirID();
+            refreshStdFileEntries();
+            if (stdFile_.entries.empty()) {
+                stdFile_.curDirId = MacVFS::ROOT_DIR_ID;
+                refreshStdFileEntries();
+            }
+        }
+        drawStdFileDialog();
+    }
+
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
+    int dw = 344, dh = stdFile_.isPut ? 224 : 186;
+    int dl = std::max(8, (sw - dw) / 2);
+    int dt = std::max(28, (sh - dh) / 2);
+    MacRect hdr       = {static_cast<int16_t>(dt + 12), static_cast<int16_t>(dl + 14),
+                         static_cast<int16_t>(dt + 30), static_cast<int16_t>(dl + 230)};
+    MacRect listR     = {static_cast<int16_t>(dt + 36), static_cast<int16_t>(dl + 14),
+                         static_cast<int16_t>(dt + 150), static_cast<int16_t>(dl + 230)};
+    MacRect upBtn     = {static_cast<int16_t>(dt + 40), static_cast<int16_t>(dl + 244),
+                         static_cast<int16_t>(dt + 60), static_cast<int16_t>(dl + 330)};
+    MacRect cancelBtn = {static_cast<int16_t>(dt + 96), static_cast<int16_t>(dl + 244),
+                         static_cast<int16_t>(dt + 116), static_cast<int16_t>(dl + 330)};
+    MacRect okBtn     = {static_cast<int16_t>(dt + 126), static_cast<int16_t>(dl + 244),
+                         static_cast<int16_t>(dt + 146), static_cast<int16_t>(dl + 330)};
+
+    auto navigateUp = [&]() {
+        if (stdFile_.curDirId == MacVFS::ROOT_DIR_ID) return;
+        const MacVFS::VfsNode* cur = vfs_.findNodeById(stdFile_.curDirId);
+        if (cur && cur->parentId >= MacVFS::ROOT_DIR_ID) {
+            stdFile_.curDirId = cur->parentId;
+            stdFile_.selectedIdx = 0;
+            stdFile_.scrollTop = 0;
+            refreshStdFileEntries();
+        }
+    };
+
+    bool finished = false;
+    bool accepted = false;
+    std::string chosenName;
+    uint32_t chosenType = 0;
+
+    auto tryConfirm = [&]() {
+        bool validSel = (stdFile_.selectedIdx >= 0 &&
+                         stdFile_.selectedIdx < static_cast<int>(stdFile_.entries.size()));
+        if (!stdFile_.isPut) {
+            if (!validSel) return;
+            const auto& e = stdFile_.entries[static_cast<size_t>(stdFile_.selectedIdx)];
+            if (e.isDir) {
+                stdFile_.curDirId = e.nodeId;
+                stdFile_.selectedIdx = 0;
+                stdFile_.scrollTop = 0;
+                refreshStdFileEntries();
+                return;
+            }
+            chosenName = e.name;
+            chosenType = e.fileType;
+            accepted = true;
+            finished = true;
+        } else {
+            if (validSel && stdFile_.entries[static_cast<size_t>(stdFile_.selectedIdx)].isDir &&
+                stdFile_.filename.empty()) {
+                stdFile_.curDirId = stdFile_.entries[static_cast<size_t>(stdFile_.selectedIdx)].nodeId;
+                stdFile_.selectedIdx = 0;
+                stdFile_.scrollTop = 0;
+                refreshStdFileEntries();
+                return;
+            }
+            if (!stdFile_.filename.empty()) {
+                chosenName = stdFile_.filename;
+                accepted = true;
+                finished = true;
+            }
+        }
+    };
+
+    while (!events_.empty() && !finished) {
+        MacEvent ev = events_.front();
+        events_.pop_front();
+        if (ev.what == MacEventWhat::keyDown) {
+            uint8_t ch = static_cast<uint8_t>(ev.message & 0xFFu);
+            if (ch == 0x1B) { // Esc -> Cancel
+                accepted = false;
+                finished = true;
+            } else if (ch == '\r' || ch == '\n' || ch == 0x03) { // Return/Enter -> Save/Open
+                tryConfirm();
+            } else if (ch == 0x1E) { // Up arrow
+                if (stdFile_.selectedIdx > 0) {
+                    stdFile_.selectedIdx--;
+                    if (stdFile_.selectedIdx < stdFile_.scrollTop) stdFile_.scrollTop = stdFile_.selectedIdx;
+                    stdFile_.needsRedraw = true;
+                }
+            } else if (ch == 0x1F) { // Down arrow
+                if (stdFile_.selectedIdx + 1 < static_cast<int>(stdFile_.entries.size())) {
+                    stdFile_.selectedIdx++;
+                    if (stdFile_.selectedIdx >= stdFile_.scrollTop + 7) stdFile_.scrollTop = stdFile_.selectedIdx - 6;
+                    stdFile_.needsRedraw = true;
+                }
+            } else if (stdFile_.isPut && (ch == 0x08 || ch == 0x7F)) { // Backspace
+                if (!stdFile_.filename.empty()) {
+                    stdFile_.filename.pop_back();
+                    stdFile_.needsRedraw = true;
+                }
+            } else if (stdFile_.isPut && ch >= 0x20u && ch < 0x7Fu && ch != ':') {
+                if (stdFile_.filename.size() < 31) {
+                    stdFile_.filename.push_back(static_cast<char>(ch));
+                    stdFile_.needsRedraw = true;
+                }
+            }
+        } else if (ev.what == MacEventWhat::mouseDown) {
+            int gx = ev.where.h, gy = ev.where.v;
+            if (cancelBtn.contains(gx, gy)) {
+                accepted = false;
+                finished = true;
+            } else if (okBtn.contains(gx, gy)) {
+                tryConfirm();
+            } else if (upBtn.contains(gx, gy) || hdr.contains(gx, gy)) {
+                navigateUp();
+            } else if (listR.contains(gx, gy)) {
+                int row = (gy - listR.top - 1) / 16;
+                int idx = stdFile_.scrollTop + row;
+                if (row >= 0 && row < 7 && idx >= 0 && idx < static_cast<int>(stdFile_.entries.size())) {
+                    bool isDoubleClick = (idx == stdFile_.lastClickIdx && (ticks_ - stdFile_.lastClickTick) <= 30);
+                    stdFile_.selectedIdx = idx;
+                    stdFile_.lastClickIdx = idx;
+                    stdFile_.lastClickTick = ticks_;
+                    const auto& e = stdFile_.entries[static_cast<size_t>(idx)];
+                    if (stdFile_.isPut && !e.isDir) {
+                        stdFile_.filename = e.name;
+                    }
+                    stdFile_.needsRedraw = true;
+                    if (isDoubleClick) {
+                        if (e.isDir) {
+                            stdFile_.curDirId = e.nodeId;
+                            stdFile_.selectedIdx = 0;
+                            stdFile_.scrollTop = 0;
+                            refreshStdFileEntries();
+                        } else if (!stdFile_.isPut) {
+                            chosenName = e.name;
+                            chosenType = e.fileType;
+                            accepted = true;
+                            finished = true;
+                        }
+                    }
+                }
+            }
         }
     }
+
+    if (!finished) {
+        if (stdFile_.needsRedraw) drawStdFileDialog();
+        cpu_.pc = (cpu_.pc - 2) & 0x00FFFFFFu;
+        idleYieldFrame_ = true;
+        cpu_.requestYield();
+        return true;
+    }
+
+    int32_t finalDir = stdFile_.curDirId;
+    uint32_t finalReply = stdFile_.replyPtr;
+    bool finalPut = stdFile_.isPut;
+    bool finalStd7 = stdFile_.isStd7;
+    stdFile_.active = false;
+    redrawDesktopAndWindows();
+
+    cpu_.a[7] += totalPopBytes;
+    writeStdFileReply(finalReply, finalPut, finalStd7, accepted, finalDir, chosenName, chosenType);
     return true;
 }
 

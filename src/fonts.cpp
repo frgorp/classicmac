@@ -1183,6 +1183,44 @@ void TrueTypeFonts::drawText(QuickDraw& qd, const TTFontSpec& spec, const char* 
     qd.state() = saved;
 }
 
+void TrueTypeFonts::drawTextToRgba(uint8_t* rgba, int bufW, int bufH, const TTFontSpec& spec,
+                                   const char* utf8, size_t len, float x, float baselineY,
+                                   RGBColor color, uint8_t alpha) {
+    if (!rgba || bufW <= 0 || bufH <= 0 || !utf8 || len == 0 || alpha == 0) return;
+    int16_t fid = (spec.family == TTFontFamily::Mono) ? FONT_MONACO
+                : ((spec.sizePx >= 13.0f || spec.bold) ? FONT_CHICAGO : FONT_GENEVA);
+    int penX = static_cast<int>(std::lround(x));
+    int baseY = static_cast<int>(std::lround(baselineY));
+    float sa = static_cast<float>(alpha) / 255.0f;
+    for (size_t i = 0; i < len; ++i) {
+        uint8_t ch = static_cast<uint8_t>(utf8[i]);
+        if (ch < 32) continue;
+        const auto& g = BitmapFonts::getGlyph(fid, ch);
+        int topY = baseY - g.ascent;
+        for (int r = 0; r < g.height && r < 14; ++r) {
+            int dy = topY + r;
+            if (dy < 0 || dy >= bufH) continue;
+            uint16_t bits = g.rows[r];
+            for (int c = 0; c < g.width && c < 16; ++c) {
+                if ((bits & (0x8000u >> c)) == 0) continue;
+                int dx = penX + c;
+                if (dx < 0 || dx >= bufW) continue;
+                uint8_t* dp = rgba + static_cast<size_t>(dy * bufW + dx) * 4;
+                float da = static_cast<float>(dp[3]) / 255.0f;
+                float outA = sa + da * (1.0f - sa);
+                if (outA > 1e-4f) {
+                    dp[0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((color.r * sa + dp[0] * da * (1.0f - sa)) / outA)), 0, 255));
+                    dp[1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((color.g * sa + dp[1] * da * (1.0f - sa)) / outA)), 0, 255));
+                    dp[2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((color.b * sa + dp[2] * da * (1.0f - sa)) / outA)), 0, 255));
+                    dp[3] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(outA * 255.0f)), 0, 255));
+                }
+            }
+        }
+        penX += g.width;
+        if (penX >= bufW) break;
+    }
+}
+
 #else // Desktop Linux / Windows / m68k-linux / ppc-linux with stb_truetype!
 
 namespace {
@@ -1847,6 +1885,117 @@ void TrueTypeFonts::drawText(QuickDraw& qd, const TTFontSpec& spec, const char* 
         prevGlyph = curGlyph;
         prevSlot = curSlot;
         if (penX > static_cast<float>(clipR) + 16.0f) break;
+    }
+}
+
+void TrueTypeFonts::drawTextToRgba(uint8_t* rgba, int bufW, int bufH, const TTFontSpec& spec,
+                                   const char* utf8, size_t len, float x, float baselineY,
+                                   RGBColor color, uint8_t alpha) {
+    if (!rgba || bufW <= 0 || bufH <= 0 || !utf8 || len == 0 || alpha == 0) return;
+    auto& st = ttState();
+    int primary = st.resolvePrimarySlot(spec);
+    if (primary < 0) {
+        // Fallback to BitmapFonts if no TTF face available
+        int16_t fid = (spec.family == TTFontFamily::Mono) ? FONT_MONACO
+                    : ((spec.sizePx >= 13.0f || spec.bold) ? FONT_CHICAGO : FONT_GENEVA);
+        int penX = static_cast<int>(std::lround(x));
+        int baseY = static_cast<int>(std::lround(baselineY));
+        float sa = static_cast<float>(alpha) / 255.0f;
+        for (size_t i = 0; i < len; ++i) {
+            uint8_t ch = static_cast<uint8_t>(utf8[i]);
+            if (ch < 32) continue;
+            const auto& g = BitmapFonts::getGlyph(fid, ch);
+            int topY = baseY - g.ascent;
+            for (int r = 0; r < g.height && r < 14; ++r) {
+                int dy = topY + r;
+                if (dy < 0 || dy >= bufH) continue;
+                uint16_t bits = g.rows[r];
+                for (int c = 0; c < g.width && c < 16; ++c) {
+                    if ((bits & (0x8000u >> c)) == 0) continue;
+                    int dx = penX + c;
+                    if (dx < 0 || dx >= bufW) continue;
+                    uint8_t* dp = rgba + static_cast<size_t>(dy * bufW + dx) * 4;
+                    float da = static_cast<float>(dp[3]) / 255.0f;
+                    float outA = sa + da * (1.0f - sa);
+                    if (outA > 1e-4f) {
+                        dp[0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((color.r * sa + dp[0] * da * (1.0f - sa)) / outA)), 0, 255));
+                        dp[1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((color.g * sa + dp[1] * da * (1.0f - sa)) / outA)), 0, 255));
+                        dp[2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((color.b * sa + dp[2] * da * (1.0f - sa)) / outA)), 0, 255));
+                        dp[3] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(outA * 255.0f)), 0, 255));
+                    }
+                }
+            }
+            penX += g.width;
+        }
+        return;
+    }
+
+    float sz = std::clamp(spec.sizePx, 6.0f, 144.0f);
+    LoadedFace& primaryFace = st.faces[primary];
+    float primaryScale = stbtt_ScaleForMappingEmToPixels(&primaryFace.info, sz);
+    AsciiFontPage* asciiPage = st.getAsciiPage(primary, sz);
+
+    float penX = x;
+    int baseY = static_cast<int>(std::lround(baselineY));
+    int prevGlyph = 0;
+    int prevSlot = -1;
+    size_t i = 0;
+    while (i < len) {
+        const CachedGlyph* cgPtr = nullptr;
+        int curSlot = primary;
+        int curGlyph = 0;
+        unsigned char raw = static_cast<unsigned char>(utf8[i]);
+        if (raw < 0x80u) {
+            ++i;
+            if (raw < 32u) continue;
+            const CachedGlyph& cg = st.getAsciiGlyph(asciiPage, raw);
+            curGlyph = cg.glyphIdx;
+            if (primaryFace.hasKern && prevGlyph != 0 && prevSlot == primary && curGlyph != 0) {
+                penX += static_cast<float>(stbtt_GetGlyphKernAdvance(&primaryFace.info, prevGlyph, curGlyph)) * primaryScale;
+            }
+            cgPtr = &cg;
+        } else {
+            uint32_t cp = nextUtf8(utf8, len, i);
+            if (cp == 0 || cp == '\r' || cp == '\n' || cp == 0x200Bu || cp == 0xFEFFu) continue;
+            if (cp == 0x00A0u) cp = ' ';
+            curSlot = st.resolveFaceForCodepoint(primary, cp, curGlyph);
+            if (curSlot < 0) continue;
+            cgPtr = &st.getGlyph(curSlot, curGlyph, sz, cp);
+        }
+
+        const CachedGlyph& cg = *cgPtr;
+        int gx0 = static_cast<int>(penX + (penX >= 0.0f ? 0.5f : -0.5f)) + cg.xoff;
+        int gy0 = baseY + cg.yoff;
+        if (cg.width > 0 && cg.height > 0 && !cg.alpha.empty()) {
+            int xStart = std::max(0, -gx0);
+            int yStart = std::max(0, -gy0);
+            int xEnd = std::min(cg.width, bufW - gx0);
+            int yEnd = std::min(cg.height, bufH - gy0);
+            for (int row = yStart; row < yEnd; ++row) {
+                int dy = gy0 + row;
+                const uint8_t* aRow = cg.alpha.data() + row * cg.width;
+                uint8_t* dRow = rgba + static_cast<size_t>(dy * bufW) * 4;
+                for (int col = xStart; col < xEnd; ++col) {
+                    uint32_t cov = aRow[col];
+                    if (cov == 0) continue;
+                    float sa = (static_cast<float>(cov) / 255.0f) * (static_cast<float>(alpha) / 255.0f);
+                    if (sa <= 0.001f) continue;
+                    uint8_t* dp = dRow + static_cast<size_t>(gx0 + col) * 4;
+                    float da = static_cast<float>(dp[3]) / 255.0f;
+                    float outA = sa + da * (1.0f - sa);
+                    if (outA > 1e-4f) {
+                        dp[0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((color.r * sa + dp[0] * da * (1.0f - sa)) / outA)), 0, 255));
+                        dp[1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((color.g * sa + dp[1] * da * (1.0f - sa)) / outA)), 0, 255));
+                        dp[2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((color.b * sa + dp[2] * da * (1.0f - sa)) / outA)), 0, 255));
+                        dp[3] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(outA * 255.0f)), 0, 255));
+                    }
+                }
+            }
+        }
+        penX += cg.advance;
+        prevGlyph = curGlyph;
+        prevSlot = curSlot;
+        if (penX > static_cast<float>(bufW) + 16.0f) break;
     }
 }
 

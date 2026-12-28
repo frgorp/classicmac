@@ -170,39 +170,65 @@ bool readPictColorTable(ByteReader& br, MacRGB16 outClut[256], int& outCount) {
     return true;
 }
 
-// Parse & skip an inline PixPat (opcodes 0x0012, 0x0013, 0x0014) while extracting its 8-byte 1-bit pattern
-bool readPictPixPat(ByteReader& br, Pattern& outPat1, MacRGB16* outSolidRGB = nullptr, bool* hasSolidRGB = nullptr) {
-    if (hasSolidRGB) *hasSolidRGB = false;
+// Parse a full inline PICT v2 PixPat (opcodes 0x0012 BkPixPat, 0x0013 PnPixPat, 0x0014 FillPixPat)
+// including patType == 1 full color PixMap + ColorTable + PackBits/raw tile data and patType == 2 RGB dither!
+bool readPictPixPat(ByteReader& br, ColorQD& cqd, DecodedPixPat& outPat) {
+    outPat = DecodedPixPat{};
     if (!br.ok(10)) return false;
     uint16_t patType = br.u16();
-    outPat1 = br.pat();
+    outPat.pat1Data = br.pat();
     if (patType == 2) {
         // RGB dither pattern: 6-byte RGBColor
         if (!br.ok(6)) return false;
-        MacRGB16 c = br.rgb16();
-        if (outSolidRGB) *outSolidRGB = c;
-        if (hasSolidRGB) *hasSolidRGB = true;
+        outPat.patType   = 2;
+        outPat.ditherRGB = br.rgb16();
         return true;
     }
     if (patType == 1) {
-        // Full PixPat: 46-byte PixMap (no baseAddr) + ColorTable + pixel data
+        // Full Color PixPat: 46-byte PixMap (no baseAddr) + ColorTable + pixel data
         if (!br.ok(46)) return false;
         uint16_t rbRaw = br.u16();
-        int rowBytes = rbRaw & 0x3FFF;
+        int rowBytes   = static_cast<int>(rbRaw & 0x3FFFu);
         MacRect bounds = br.rect();
-        br.skip(36); // rest of PixMap
+        /*pmVersion*/ br.s16();
+        int packType = br.s16();
+        /*packSize*/ br.u32();
+        /*hRes, vRes*/ br.u32(); br.u32();
+        /*pixelType*/ br.s16();
+        int pixelSize = br.s16();
+        /*cmpCount, cmpSize*/ br.s16(); br.s16();
+        /*planeBytes, pmTable, pmReserved*/ br.u32(); br.u32(); br.u32();
+        if (pixelSize != 1 && pixelSize != 2 && pixelSize != 4 && pixelSize != 8 && pixelSize != 16 && pixelSize != 32) {
+            pixelSize = 8;
+        }
+
         MacRGB16 tmpClut[256];
         int tmpCnt = 0;
         if (!readPictColorTable(br, tmpClut, tmpCnt)) return false;
+
         int h = std::max(0, bounds.height());
+        if (rowBytes <= 0 || h <= 0 || h > 512 || rowBytes > 4096) return false;
+
+        std::vector<uint8_t> pixels(static_cast<size_t>(h) * static_cast<size_t>(rowBytes), 0);
         if (rowBytes < 8) {
-            br.skip(static_cast<size_t>(h) * static_cast<size_t>(rowBytes));
+            size_t total = static_cast<size_t>(h) * static_cast<size_t>(rowBytes);
+            if (!br.ok(total)) return false;
+            std::memcpy(pixels.data(), br.data + br.pos, total);
+            br.pos += total;
         } else {
             for (int y = 0; y < h; ++y) {
                 size_t cnt = (rowBytes > 250) ? br.u16() : br.u8();
-                br.skip(cnt);
+                if (!br.ok(cnt)) return false;
+                uint8_t* dstRow = pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(rowBytes);
+                if (pixelSize == 16 && packType == 3) {
+                    unpackBitsWords(br.data + br.pos, cnt, dstRow, static_cast<size_t>(rowBytes));
+                } else {
+                    unpackBitsBytes(br.data + br.pos, cnt, dstRow, static_cast<size_t>(rowBytes));
+                }
+                br.pos += cnt;
             }
         }
+        cqd.buildHostPixPat(pixels.data(), rowBytes, pixelSize, bounds, tmpClut, tmpCnt, outPat.pat1Data, outPat);
         return true;
     }
     return false;
@@ -298,8 +324,10 @@ bool PictDecoder::drawPictureBytes(Memory& mem, QuickDraw& qd, ColorQD& cqd,
         return {mapY(r.top), mapX(r.left), mapY(r.bottom), mapX(r.right)};
     };
 
-    // Local PICT drawing state
+    // Local PICT drawing state (with full Color PixPat support for BkPixPat/PnPixPat/FillPixPat)
     Pattern fillPat = QuickDraw::PAT_BLACK;
+    DecodedPixPat bkPixPat{}, pnPixPat{}, fillPixPat{};
+    bool useBkPixPat = false, usePnPixPat = false, useFillPixPat = false;
     MacPoint ovSize = {0, 0};
     MacPoint curPen = {0, 0};
     MacRect lastRect{};
@@ -389,7 +417,7 @@ bool PictDecoder::drawPictureBytes(Memory& mem, QuickDraw& qd, ColorQD& cqd,
 
         const uint8_t* maskRgnPtr = nullptr;
         size_t maskRgnLen = 0;
-        uint8_t scaledMaskRgn[10];
+        std::vector<uint8_t> mappedMaskRgn;
         if (hasRgn) {
             if (!br.ok(2)) return false;
             size_t rgnStart = br.pos;
@@ -400,15 +428,11 @@ bool PictDecoder::drawPictureBytes(Memory& mem, QuickDraw& qd, ColorQD& cqd,
                 maskRgnPtr = br.data + rgnStart;
                 maskRgnLen = rgnSz;
             } else {
-                MacRect mr{
-                    static_cast<int16_t>((static_cast<uint16_t>(br.data[rgnStart + 2]) << 8) | br.data[rgnStart + 3]),
-                    static_cast<int16_t>((static_cast<uint16_t>(br.data[rgnStart + 4]) << 8) | br.data[rgnStart + 5]),
-                    static_cast<int16_t>((static_cast<uint16_t>(br.data[rgnStart + 6]) << 8) | br.data[rgnStart + 7]),
-                    static_cast<int16_t>((static_cast<uint16_t>(br.data[rgnStart + 8]) << 8) | br.data[rgnStart + 9])
-                };
-                writeRectRegion10(scaledMaskRgn, mapRect(mr));
-                maskRgnPtr = scaledMaskRgn;
-                maskRgnLen = 10;
+                // Preserve full complex non-rectangular maskRgn through origin shift & scaling!
+                mappedMaskRgn = QuickDraw::mapRegionBytes(br.data + rgnStart, rgnSz,
+                                                          picFrame, dstRect, originShiftX, originShiftY);
+                maskRgnPtr = mappedMaskRgn.data();
+                maskRgnLen = mappedMaskRgn.size();
             }
         }
 
@@ -543,6 +567,7 @@ bool PictDecoder::drawPictureBytes(Memory& mem, QuickDraw& qd, ColorQD& cqd,
             }
             case 0x0002: // BkPat
                 qd.state().backPat = br.pat();
+                useBkPixPat = false;
                 break;
             case 0x0003: // TxFont
                 qd.state().txFont = br.s16();
@@ -567,9 +592,11 @@ bool PictDecoder::drawPictureBytes(Memory& mem, QuickDraw& qd, ColorQD& cqd,
                 break;
             case 0x0009: // PnPat
                 qd.state().penPat = br.pat();
+                usePnPixPat = false;
                 break;
             case 0x000A: // FillPat
                 fillPat = br.pat();
+                useFillPixPat = false;
                 break;
             case 0x000B: // OvSize
                 ovSize = br.point();
@@ -597,25 +624,25 @@ bool PictDecoder::drawPictureBytes(Memory& mem, QuickDraw& qd, ColorQD& cqd,
                 if (isV2) br.skip(2);
                 else br.skip(1);
                 break;
-            case 0x0012: { // BkPixPat
-                Pattern p1{}; MacRGB16 rgb{}; bool hasRGB = false;
-                if (!readPictPixPat(br, p1, &rgb, &hasRGB)) goto done;
-                qd.state().backPat = p1;
-                if (hasRGB) cqd.setRGBBackColor(currentPort, rgb);
+            case 0x0012: { // BkPixPat (full color PixPat tile or RGB dither!)
+                if (!readPictPixPat(br, cqd, bkPixPat)) goto done;
+                qd.state().backPat = bkPixPat.pat1Data;
+                useBkPixPat = (bkPixPat.patType == 1 || bkPixPat.patType == 2);
+                if (bkPixPat.patType == 2) cqd.setRGBBackColor(currentPort, bkPixPat.ditherRGB);
                 break;
             }
-            case 0x0013: { // PnPixPat
-                Pattern p1{}; MacRGB16 rgb{}; bool hasRGB = false;
-                if (!readPictPixPat(br, p1, &rgb, &hasRGB)) goto done;
-                qd.state().penPat = p1;
-                if (hasRGB) cqd.setRGBForeColor(currentPort, rgb);
+            case 0x0013: { // PnPixPat (full color PixPat tile or RGB dither!)
+                if (!readPictPixPat(br, cqd, pnPixPat)) goto done;
+                qd.state().penPat = pnPixPat.pat1Data;
+                usePnPixPat = (pnPixPat.patType == 1 || pnPixPat.patType == 2);
+                if (pnPixPat.patType == 2) cqd.setRGBForeColor(currentPort, pnPixPat.ditherRGB);
                 break;
             }
-            case 0x0014: { // FillPixPat
-                Pattern p1{}; MacRGB16 rgb{}; bool hasRGB = false;
-                if (!readPictPixPat(br, p1, &rgb, &hasRGB)) goto done;
-                fillPat = p1;
-                if (hasRGB) cqd.setRGBForeColor(currentPort, rgb);
+            case 0x0014: { // FillPixPat (full color PixPat tile or RGB dither!)
+                if (!readPictPixPat(br, cqd, fillPixPat)) goto done;
+                fillPat = fillPixPat.pat1Data;
+                useFillPixPat = (fillPixPat.patType == 1 || fillPixPat.patType == 2);
+                if (fillPixPat.patType == 2) cqd.setRGBForeColor(currentPort, fillPixPat.ditherRGB);
                 break;
             }
             case 0x0015: // PnLocHFrac
@@ -711,51 +738,51 @@ bool PictDecoder::drawPictureBytes(Memory& mem, QuickDraw& qd, ColorQD& cqd,
 
             // --- Rectangles ---
             case 0x0030: lastRect = br.rect(); qd.frameRect(mapRect(lastRect)); break;
-            case 0x0031: lastRect = br.rect(); qd.paintRect(mapRect(lastRect)); break;
-            case 0x0032: lastRect = br.rect(); qd.eraseRect(mapRect(lastRect)); break;
+            case 0x0031: lastRect = br.rect(); if (usePnPixPat) cqd.fillRectWithPixPat(mapRect(lastRect), pnPixPat); else qd.paintRect(mapRect(lastRect)); break;
+            case 0x0032: lastRect = br.rect(); if (useBkPixPat) cqd.fillRectWithPixPat(mapRect(lastRect), bkPixPat); else qd.eraseRect(mapRect(lastRect)); break;
             case 0x0033: lastRect = br.rect(); qd.invertRect(mapRect(lastRect)); break;
-            case 0x0034: lastRect = br.rect(); qd.fillRect(mapRect(lastRect), fillPat); break;
+            case 0x0034: lastRect = br.rect(); if (useFillPixPat) cqd.fillRectWithPixPat(mapRect(lastRect), fillPixPat); else qd.fillRect(mapRect(lastRect), fillPat); break;
             case 0x0038: qd.frameRect(mapRect(lastRect)); break;
-            case 0x0039: qd.paintRect(mapRect(lastRect)); break;
-            case 0x003A: qd.eraseRect(mapRect(lastRect)); break;
+            case 0x0039: if (usePnPixPat) cqd.fillRectWithPixPat(mapRect(lastRect), pnPixPat); else qd.paintRect(mapRect(lastRect)); break;
+            case 0x003A: if (useBkPixPat) cqd.fillRectWithPixPat(mapRect(lastRect), bkPixPat); else qd.eraseRect(mapRect(lastRect)); break;
             case 0x003B: qd.invertRect(mapRect(lastRect)); break;
-            case 0x003C: qd.fillRect(mapRect(lastRect), fillPat); break;
+            case 0x003C: if (useFillPixPat) cqd.fillRectWithPixPat(mapRect(lastRect), fillPixPat); else qd.fillRect(mapRect(lastRect), fillPat); break;
 
             // --- Rounded Rectangles ---
             case 0x0040: lastRRect = br.rect(); qd.frameRoundRect(mapRect(lastRRect), ovSize.h, ovSize.v); break;
-            case 0x0041: lastRRect = br.rect(); qd.paintRoundRect(mapRect(lastRRect), ovSize.h, ovSize.v); break;
-            case 0x0042: lastRRect = br.rect(); qd.eraseRoundRect(mapRect(lastRRect), ovSize.h, ovSize.v); break;
+            case 0x0041: lastRRect = br.rect(); if (usePnPixPat) cqd.fillRoundRectWithPixPat(mapRect(lastRRect), ovSize.h, ovSize.v, pnPixPat); else qd.paintRoundRect(mapRect(lastRRect), ovSize.h, ovSize.v); break;
+            case 0x0042: lastRRect = br.rect(); if (useBkPixPat) cqd.fillRoundRectWithPixPat(mapRect(lastRRect), ovSize.h, ovSize.v, bkPixPat); else qd.eraseRoundRect(mapRect(lastRRect), ovSize.h, ovSize.v); break;
             case 0x0043: lastRRect = br.rect(); qd.invertRoundRect(mapRect(lastRRect), ovSize.h, ovSize.v); break;
-            case 0x0044: lastRRect = br.rect(); qd.fillRoundRect(mapRect(lastRRect), ovSize.h, ovSize.v, fillPat); break;
+            case 0x0044: lastRRect = br.rect(); if (useFillPixPat) cqd.fillRoundRectWithPixPat(mapRect(lastRRect), ovSize.h, ovSize.v, fillPixPat); else qd.fillRoundRect(mapRect(lastRRect), ovSize.h, ovSize.v, fillPat); break;
             case 0x0048: qd.frameRoundRect(mapRect(lastRRect), ovSize.h, ovSize.v); break;
-            case 0x0049: qd.paintRoundRect(mapRect(lastRRect), ovSize.h, ovSize.v); break;
-            case 0x004A: qd.eraseRoundRect(mapRect(lastRRect), ovSize.h, ovSize.v); break;
+            case 0x0049: if (usePnPixPat) cqd.fillRoundRectWithPixPat(mapRect(lastRRect), ovSize.h, ovSize.v, pnPixPat); else qd.paintRoundRect(mapRect(lastRRect), ovSize.h, ovSize.v); break;
+            case 0x004A: if (useBkPixPat) cqd.fillRoundRectWithPixPat(mapRect(lastRRect), ovSize.h, ovSize.v, bkPixPat); else qd.eraseRoundRect(mapRect(lastRRect), ovSize.h, ovSize.v); break;
             case 0x004B: qd.invertRoundRect(mapRect(lastRRect), ovSize.h, ovSize.v); break;
-            case 0x004C: qd.fillRoundRect(mapRect(lastRRect), ovSize.h, ovSize.v, fillPat); break;
+            case 0x004C: if (useFillPixPat) cqd.fillRoundRectWithPixPat(mapRect(lastRRect), ovSize.h, ovSize.v, fillPixPat); else qd.fillRoundRect(mapRect(lastRRect), ovSize.h, ovSize.v, fillPat); break;
 
             // --- Ovals ---
             case 0x0050: lastOval = br.rect(); qd.frameOval(mapRect(lastOval)); break;
-            case 0x0051: lastOval = br.rect(); qd.paintOval(mapRect(lastOval)); break;
-            case 0x0052: lastOval = br.rect(); qd.eraseOval(mapRect(lastOval)); break;
+            case 0x0051: lastOval = br.rect(); if (usePnPixPat) cqd.fillOvalWithPixPat(mapRect(lastOval), pnPixPat); else qd.paintOval(mapRect(lastOval)); break;
+            case 0x0052: lastOval = br.rect(); if (useBkPixPat) cqd.fillOvalWithPixPat(mapRect(lastOval), bkPixPat); else qd.eraseOval(mapRect(lastOval)); break;
             case 0x0053: lastOval = br.rect(); qd.invertOval(mapRect(lastOval)); break;
-            case 0x0054: lastOval = br.rect(); qd.fillOval(mapRect(lastOval), fillPat); break;
+            case 0x0054: lastOval = br.rect(); if (useFillPixPat) cqd.fillOvalWithPixPat(mapRect(lastOval), fillPixPat); else qd.fillOval(mapRect(lastOval), fillPat); break;
             case 0x0058: qd.frameOval(mapRect(lastOval)); break;
-            case 0x0059: qd.paintOval(mapRect(lastOval)); break;
-            case 0x005A: qd.eraseOval(mapRect(lastOval)); break;
+            case 0x0059: if (usePnPixPat) cqd.fillOvalWithPixPat(mapRect(lastOval), pnPixPat); else qd.paintOval(mapRect(lastOval)); break;
+            case 0x005A: if (useBkPixPat) cqd.fillOvalWithPixPat(mapRect(lastOval), bkPixPat); else qd.eraseOval(mapRect(lastOval)); break;
             case 0x005B: qd.invertOval(mapRect(lastOval)); break;
-            case 0x005C: qd.fillOval(mapRect(lastOval), fillPat); break;
+            case 0x005C: if (useFillPixPat) cqd.fillOvalWithPixPat(mapRect(lastOval), fillPixPat); else qd.fillOval(mapRect(lastOval), fillPat); break;
 
             // --- Arcs ---
             case 0x0060: { lastArc = br.rect(); int16_t sa = br.s16(), aa = br.s16(); qd.frameArc(mapRect(lastArc), sa, aa); break; }
-            case 0x0061: { lastArc = br.rect(); int16_t sa = br.s16(), aa = br.s16(); qd.paintArc(mapRect(lastArc), sa, aa); break; }
-            case 0x0062: { lastArc = br.rect(); int16_t sa = br.s16(), aa = br.s16(); qd.eraseArc(mapRect(lastArc), sa, aa); break; }
+            case 0x0061: { lastArc = br.rect(); int16_t sa = br.s16(), aa = br.s16(); if (usePnPixPat) cqd.fillArcWithPixPat(mapRect(lastArc), sa, aa, pnPixPat); else qd.paintArc(mapRect(lastArc), sa, aa); break; }
+            case 0x0062: { lastArc = br.rect(); int16_t sa = br.s16(), aa = br.s16(); if (useBkPixPat) cqd.fillArcWithPixPat(mapRect(lastArc), sa, aa, bkPixPat); else qd.eraseArc(mapRect(lastArc), sa, aa); break; }
             case 0x0063: { lastArc = br.rect(); int16_t sa = br.s16(), aa = br.s16(); qd.invertArc(mapRect(lastArc), sa, aa); break; }
-            case 0x0064: { lastArc = br.rect(); int16_t sa = br.s16(), aa = br.s16(); qd.fillArc(mapRect(lastArc), sa, aa, fillPat); break; }
+            case 0x0064: { lastArc = br.rect(); int16_t sa = br.s16(), aa = br.s16(); if (useFillPixPat) cqd.fillArcWithPixPat(mapRect(lastArc), sa, aa, fillPixPat); else qd.fillArc(mapRect(lastArc), sa, aa, fillPat); break; }
             case 0x0068: { int16_t sa = br.s16(), aa = br.s16(); qd.frameArc(mapRect(lastArc), sa, aa); break; }
-            case 0x0069: { int16_t sa = br.s16(), aa = br.s16(); qd.paintArc(mapRect(lastArc), sa, aa); break; }
-            case 0x006A: { int16_t sa = br.s16(), aa = br.s16(); qd.eraseArc(mapRect(lastArc), sa, aa); break; }
+            case 0x0069: { int16_t sa = br.s16(), aa = br.s16(); if (usePnPixPat) cqd.fillArcWithPixPat(mapRect(lastArc), sa, aa, pnPixPat); else qd.paintArc(mapRect(lastArc), sa, aa); break; }
+            case 0x006A: { int16_t sa = br.s16(), aa = br.s16(); if (useBkPixPat) cqd.fillArcWithPixPat(mapRect(lastArc), sa, aa, bkPixPat); else qd.eraseArc(mapRect(lastArc), sa, aa); break; }
             case 0x006B: { int16_t sa = br.s16(), aa = br.s16(); qd.invertArc(mapRect(lastArc), sa, aa); break; }
-            case 0x006C: { int16_t sa = br.s16(), aa = br.s16(); qd.fillArc(mapRect(lastArc), sa, aa, fillPat); break; }
+            case 0x006C: { int16_t sa = br.s16(), aa = br.s16(); if (useFillPixPat) cqd.fillArcWithPixPat(mapRect(lastArc), sa, aa, fillPixPat); else qd.fillArc(mapRect(lastArc), sa, aa, fillPat); break; }
 
             // --- Polygons ---
             case 0x0070: case 0x0071: case 0x0072: case 0x0073: case 0x0074: {
@@ -773,54 +800,49 @@ bool PictDecoder::drawPictureBytes(Memory& mem, QuickDraw& qd, ColorQD& cqd,
                 }
                 br.pos = start + sz;
                 if (op == 0x0070) qd.drawPolyPoints(lastPoly.data(), lastPoly.size(), true, qd.state().penPat, qd.state().penMode);
-                else if (op == 0x0071) qd.drawPolyPoints(lastPoly.data(), lastPoly.size(), false, qd.state().penPat, qd.state().penMode);
-                else if (op == 0x0072) qd.drawPolyPoints(lastPoly.data(), lastPoly.size(), false, qd.state().backPat, patCopy);
+                else if (op == 0x0071) { if (usePnPixPat) cqd.fillPolyPointsWithPixPat(lastPoly.data(), lastPoly.size(), pnPixPat); else qd.drawPolyPoints(lastPoly.data(), lastPoly.size(), false, qd.state().penPat, qd.state().penMode); }
+                else if (op == 0x0072) { if (useBkPixPat) cqd.fillPolyPointsWithPixPat(lastPoly.data(), lastPoly.size(), bkPixPat); else qd.drawPolyPoints(lastPoly.data(), lastPoly.size(), false, qd.state().backPat, patCopy); }
                 else if (op == 0x0073) qd.drawPolyPoints(lastPoly.data(), lastPoly.size(), false, QuickDraw::PAT_BLACK, patXor);
-                else if (op == 0x0074) qd.drawPolyPoints(lastPoly.data(), lastPoly.size(), false, fillPat, patCopy);
+                else if (op == 0x0074) { if (useFillPixPat) cqd.fillPolyPointsWithPixPat(lastPoly.data(), lastPoly.size(), fillPixPat); else qd.drawPolyPoints(lastPoly.data(), lastPoly.size(), false, fillPat, patCopy); }
                 break;
             }
             case 0x0078: qd.drawPolyPoints(lastPoly.data(), lastPoly.size(), true, qd.state().penPat, qd.state().penMode); break;
-            case 0x0079: qd.drawPolyPoints(lastPoly.data(), lastPoly.size(), false, qd.state().penPat, qd.state().penMode); break;
-            case 0x007A: qd.drawPolyPoints(lastPoly.data(), lastPoly.size(), false, qd.state().backPat, patCopy); break;
+            case 0x0079: if (usePnPixPat) cqd.fillPolyPointsWithPixPat(lastPoly.data(), lastPoly.size(), pnPixPat); else qd.drawPolyPoints(lastPoly.data(), lastPoly.size(), false, qd.state().penPat, qd.state().penMode); break;
+            case 0x007A: if (useBkPixPat) cqd.fillPolyPointsWithPixPat(lastPoly.data(), lastPoly.size(), bkPixPat); else qd.drawPolyPoints(lastPoly.data(), lastPoly.size(), false, qd.state().backPat, patCopy); break;
             case 0x007B: qd.drawPolyPoints(lastPoly.data(), lastPoly.size(), false, QuickDraw::PAT_BLACK, patXor); break;
-            case 0x007C: qd.drawPolyPoints(lastPoly.data(), lastPoly.size(), false, fillPat, patCopy); break;
+            case 0x007C: if (useFillPixPat) cqd.fillPolyPointsWithPixPat(lastPoly.data(), lastPoly.size(), fillPixPat); else qd.drawPolyPoints(lastPoly.data(), lastPoly.size(), false, fillPat, patCopy); break;
 
             // --- Regions ---
-            case 0x0080: case 0x0081: case 0x0082: case 0x0083: case 0x0084: {
-                if (!br.ok(2)) goto done;
-                size_t start = br.pos;
-                uint16_t sz = br.u16();
-                if (sz < 10 || start + sz > br.len) goto done;
-                lastRgn.assign(br.data + start, br.data + start + sz);
-                br.pos = start + sz;
-                auto drawLastRgn = [&](uint16_t rop) {
-                    if (lastRgn.size() < 10) return;
-                    const Pattern& p = (rop == 0x82 || rop == 0x8A) ? qd.state().backPat
-                                     : (rop == 0x83 || rop == 0x8B) ? QuickDraw::PAT_BLACK
-                                     : (rop == 0x84 || rop == 0x8C) ? fillPat
-                                                                    : qd.state().penPat;
-                    int16_t m = (rop == 0x82 || rop == 0x8A || rop == 0x84 || rop == 0x8C) ? static_cast<int16_t>(patCopy)
-                              : (rop == 0x83 || rop == 0x8B) ? static_cast<int16_t>(patXor)
-                                                             : qd.state().penMode;
-                    QuickDraw::rasterizeRegionBytes(lastRgn.data(), lastRgn.size(), [&](int y, int x0, int x1) {
-                        qd.fillSpanLocal(mapY(y), mapX(x0), mapX(x1), p, m);
-                    });
-                };
-                drawLastRgn(op);
-                break;
-            }
+            case 0x0080: case 0x0081: case 0x0082: case 0x0083: case 0x0084:
             case 0x0088: case 0x0089: case 0x008A: case 0x008B: case 0x008C: {
+                if (op <= 0x0084) {
+                    if (!br.ok(2)) goto done;
+                    size_t start = br.pos;
+                    uint16_t sz = br.u16();
+                    if (sz < 10 || start + sz > br.len) goto done;
+                    lastRgn.assign(br.data + start, br.data + start + sz);
+                    br.pos = start + sz;
+                }
                 if (lastRgn.size() >= 10) {
-                    const Pattern& p = (op == 0x8A) ? qd.state().backPat
-                                     : (op == 0x8B) ? QuickDraw::PAT_BLACK
-                                     : (op == 0x8C) ? fillPat
-                                                    : qd.state().penPat;
-                    int16_t m = (op == 0x8A || op == 0x8C) ? static_cast<int16_t>(patCopy)
-                              : (op == 0x8B) ? static_cast<int16_t>(patXor)
-                                             : qd.state().penMode;
-                    QuickDraw::rasterizeRegionBytes(lastRgn.data(), lastRgn.size(), [&](int y, int x0, int x1) {
-                        qd.fillSpanLocal(mapY(y), mapX(x0), mapX(x1), p, m);
-                    });
+                    uint16_t kind = op & 0x07u; // 0=frame, 1=paint, 2=erase, 3=invert, 4=fill
+                    if (kind == 1 && usePnPixPat) {
+                        cqd.fillRgnBytesWithPixPat(lastRgn.data(), lastRgn.size(), pnPixPat, mapX, mapY);
+                    } else if (kind == 2 && useBkPixPat) {
+                        cqd.fillRgnBytesWithPixPat(lastRgn.data(), lastRgn.size(), bkPixPat, mapX, mapY);
+                    } else if (kind == 4 && useFillPixPat) {
+                        cqd.fillRgnBytesWithPixPat(lastRgn.data(), lastRgn.size(), fillPixPat, mapX, mapY);
+                    } else {
+                        const Pattern& p = (kind == 2) ? qd.state().backPat
+                                         : (kind == 3) ? QuickDraw::PAT_BLACK
+                                         : (kind == 4) ? fillPat
+                                                       : qd.state().penPat;
+                        int16_t m = (kind == 2 || kind == 4) ? static_cast<int16_t>(patCopy)
+                                  : (kind == 3) ? static_cast<int16_t>(patXor)
+                                                : qd.state().penMode;
+                        QuickDraw::rasterizeRegionBytes(lastRgn.data(), lastRgn.size(), [&](int y, int x0, int x1) {
+                            qd.fillSpanLocal(mapY(y), mapX(x0), mapX(x1), p, m);
+                        });
+                    }
                 }
                 break;
             }

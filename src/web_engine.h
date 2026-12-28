@@ -56,6 +56,8 @@ public:
 
     // Input interactions (coordinates relative to viewport top-left!)
     bool handleClick(int vx, int vy, const MacRect& viewport, bool hasScrollbar = false);
+    bool handleMouseMove(int vx, int vy, const MacRect& viewport, bool hasScrollbar = false);
+    const std::string& hoveredUrl() const { return hoveredUrl_; }
     bool handleKeyDown(uint8_t ascii, bool shift = false, bool cmd = false);
     bool hasFocusedInput() const;
     void blurFocusedInput();
@@ -101,6 +103,7 @@ public:
     std::string evalConsole(const std::string& expr);
     std::string domTreeSummary(int maxLines = 160) const;
     const std::string& pageHtml() const { return currentHtml_; }
+    static void clearWebStorage();
 
     // Pluggable UI Widget Framework Adapter
     void setWidgetFramework(std::unique_ptr<IWidgetFramework> fw);
@@ -137,9 +140,13 @@ private:
     std::string currentUrl_ = "about:home";
     std::string pageTitle_  = "MacWeb 7.5";
     std::string statusText_ = "Ready";
+    std::string hoveredUrl_;
     std::string currentHtml_;
     std::vector<std::string> history_;
     int historyIdx_ = -1;
+
+    struct PageJsState;
+    std::unique_ptr<PageJsState> pageJs_;
 
     int layoutWidth_ = 400;
     int scrollY_ = 0;
@@ -201,7 +208,12 @@ private:
     void enqueueImageFetch(const std::string& resolvedUrl);
     void prefetchStylesheets(const std::string& html, const std::string& baseUrl);
     void joinFetchThread();
+    void resetPageJs();
     std::string executePageScripts(const std::string& html);
+    bool syncJsDomMutationsToHtml();
+    bool dispatchJsElementEvent(const std::string& elId, const std::string& inlineCode,
+                                const std::string& eventType, const std::string& elValue = {},
+                                int selectedIndex = 0, bool checked = false);
     void runElementEventJs(const std::string& code, const std::string& elValue, int selectedIndex);
     void rebuildDocument(int width);
     void recordConsole(ConsoleEntry::Level level, const std::string& text);
@@ -213,6 +225,7 @@ private:
     static std::string builtinVersionHtml(const MacWebBuildInfo& info);
     static std::string builtinJsTestHtml();
     static std::string builtinErrorHtml(const std::string& url, const std::string& err);
+    std::string builtinConsoleHtml() const;
 };
 
 } // namespace mac

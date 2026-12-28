@@ -861,6 +861,88 @@ TEST(MacVFSTest, FullTreeHostPersistenceWithMetadataRenameAndDelete) {
     fs::remove_all(tmpDir, ec);
 }
 
+TEST(MacVFSTest, SystemResourceFileRefNum1FallbackAndReadOnly) {
+    // Verifies the built-in Mac OS 7.5.5 System Resource File (refNum = 1):
+    // CURS 1..4, PAT# 0 (38 patterns), ICON 0/1/2 (Stop/Note/Caution), STR# -16395, clut 8/4/1,
+    // GetResource fallback vs Get1Resource isolation, UseResFile(0/1), CloseResFile(1) guard,
+    // and app resource override precedence.
+    Memory mem;
+    MacVFS vfs;
+
+    ResourceFork appRf;
+    appRf.addResource(fourCC("CURS"), 1, std::vector<uint8_t>(68, 0xA5), "AppIBeamOverride");
+    vfs.initApplication("SysResTest", appRf, {}, fourCC("TEST"));
+    EXPECT_EQ(vfs.curResFile(), MacVFS::APP_RES_REFNUM);
+
+    // 1. App override wins for CURS 1, while CURS 2..4 fall back to System (refNum = 1)
+    uint32_t hCurs1 = vfs.loadResourceHandle(mem, fourCC("CURS"), 1, false, true);
+    ASSERT_NE(hCurs1, 0u);
+    EXPECT_EQ(vfs.homeResFile(hCurs1, &mem), MacVFS::APP_RES_REFNUM);
+    EXPECT_EQ(mem.read8(mem.derefHandle(hCurs1)), 0xA5u);
+
+    for (int16_t cid = 2; cid <= 4; ++cid) {
+        uint32_t hc = vfs.loadResourceHandle(mem, fourCC("CURS"), cid, false, true);
+        ASSERT_NE(hc, 0u) << "CURS " << cid;
+        EXPECT_EQ(vfs.homeResFile(hc, &mem), MacVFS::SYS_RES_REFNUM);
+        EXPECT_EQ(mem.getHandleSize(hc), 68u);
+    }
+
+    // 2. Get1Resource on APP_RES_REFNUM does NOT leak System resources
+    EXPECT_EQ(vfs.loadResourceHandle(mem, fourCC("CURS"), 4, true, true), 0u);
+    EXPECT_EQ(vfs.loadResourceHandle(mem, fourCC("PAT#"), 0, true, true), 0u);
+
+    // 3. PAT# 0 has 38 patterns (2 + 38*8 = 306 bytes)
+    uint32_t hPat = vfs.loadResourceHandle(mem, fourCC("PAT#"), 0, false, true);
+    ASSERT_NE(hPat, 0u);
+    EXPECT_EQ(vfs.homeResFile(hPat, &mem), MacVFS::SYS_RES_REFNUM);
+    EXPECT_EQ(mem.getHandleSize(hPat), 306u);
+    EXPECT_EQ(mem.read16(mem.derefHandle(hPat)), 38u);
+
+    // 4. ICON 0/1/2 (Stop/Note/Caution) are 128-byte non-zero 32x32 bitmaps
+    for (int16_t iid = 0; iid <= 2; ++iid) {
+        uint32_t hi = vfs.loadResourceHandle(mem, fourCC("ICON"), iid, false, true);
+        ASSERT_NE(hi, 0u) << "ICON " << iid;
+        EXPECT_EQ(vfs.homeResFile(hi, &mem), MacVFS::SYS_RES_REFNUM);
+        EXPECT_EQ(mem.getHandleSize(hi), 128u);
+        uint32_t p = mem.derefHandle(hi);
+        int nonZero = 0;
+        for (uint32_t b = 0; b < 128; ++b) if (mem.read8(p + b) != 0) ++nonZero;
+        EXPECT_GT(nonZero, 20);
+    }
+
+    // 5. STR# -16395 & clut 1/4/8
+    uint32_t hStr = vfs.loadResourceHandle(mem, fourCC("STR#"), static_cast<int16_t>(-16395), false, true);
+    ASSERT_NE(hStr, 0u);
+    EXPECT_EQ(vfs.homeResFile(hStr, &mem), MacVFS::SYS_RES_REFNUM);
+    EXPECT_GE(mem.read16(mem.derefHandle(hStr)), 6u);
+
+    uint32_t hClut8 = vfs.loadResourceHandle(mem, fourCC("clut"), 8, false, true);
+    ASSERT_NE(hClut8, 0u);
+    EXPECT_EQ(mem.getHandleSize(hClut8), 8u + 256u * 8u);
+    EXPECT_EQ(mem.read16(mem.derefHandle(hClut8) + 6), 255u);
+
+    uint32_t hClut4 = vfs.loadResourceHandle(mem, fourCC("clut"), 4, false, true);
+    ASSERT_NE(hClut4, 0u);
+    EXPECT_EQ(mem.getHandleSize(hClut4), 8u + 16u * 8u);
+    EXPECT_EQ(mem.read16(mem.derefHandle(hClut4) + 6), 15u);
+
+    uint32_t hClut1 = vfs.loadResourceHandle(mem, fourCC("clut"), 1, false, true);
+    ASSERT_NE(hClut1, 0u);
+    EXPECT_EQ(mem.getHandleSize(hClut1), 8u + 2u * 8u);
+    EXPECT_EQ(mem.read16(mem.derefHandle(hClut1) + 6), 1u);
+
+    // 6. UseResFile(0) selects System file (refNum = 1) and CloseResFile(1) is safely ignored
+    vfs.useResFile(0, &mem);
+    EXPECT_EQ(vfs.curResFile(), MacVFS::SYS_RES_REFNUM);
+    uint32_t hSysCurs1 = vfs.loadResourceHandle(mem, fourCC("CURS"), 1, true, true);
+    ASSERT_NE(hSysCurs1, 0u);
+    EXPECT_EQ(vfs.homeResFile(hSysCurs1, &mem), MacVFS::SYS_RES_REFNUM);
+    EXPECT_NE(mem.read8(mem.derefHandle(hSysCurs1)), 0xA5u);
+
+    vfs.closeResFile(MacVFS::SYS_RES_REFNUM, &mem);
+    EXPECT_NE(vfs.loadResourceHandle(mem, fourCC("CURS"), 4, true, true), 0u);
+}
+
 // =========================================================================
 // MacAudio Multi-Channel PCM 'snd ' Mixer Tests
 // =========================================================================

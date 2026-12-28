@@ -1741,6 +1741,402 @@ TEST(PPCToolboxTest, GrowWindowFindWindowSizeWindowAndDrawGrowIcon) {
     EXPECT_EQ(mem.vram()[316 * 640 + 416], 255u);
 }
 
+TEST(PPCToolboxTest, InteractiveMenuSelectPopUpDragWindowZoomAndTrackControl) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setDisplayMode(640, 480, 8);
+    qd.setColorMode(true);
+    PPCToolbox tb(mem, cpu, qd);
+    using namespace ppc_asm;
+
+    // -------------------------------------------------------------------------
+    // Part A: Multi-frame cooperative MenuSelect & PopUpMenuSelect + VRAM restore
+    // -------------------------------------------------------------------------
+    {
+        // Synthetic PEF app: creates "File" menu (ID 128) with 5 items ("New/N;Open/O;-;(Disabled;Quit/Q"),
+        // checks item 1, inserts into menu bar, waits for mouseDown in menu bar -> MenuSelect -> stores result!
+        // Also creates popup menu (ID 200) and invokes PopUpMenuSelect on second click (inContent)!
+        // Data layout relative to r2:
+        //   +0:   main TVector
+        //   +8..+52: 12 imports
+        //   +64:  "\pFile"
+        //   +80:  "\pNew/N;Open/O;-;(Disabled;Quit/Q"
+        //   +128: "\pPop"
+        //   +144: "\pAlpha;Beta;Gamma"
+        //   +176: EventRecord (16B)
+        //   +196: lastMenuRes (4B)
+        //   +200: lastPopRes  (4B)
+        //   +204: popMenuH    (4B)
+        SyntheticPEFSpec spec;
+        spec.imports = {
+            {"InterfaceLib", "InitGraf",        kPEFTVectorSymbol}, // +8
+            {"InterfaceLib", "InitWindows",     kPEFTVectorSymbol}, // +12
+            {"InterfaceLib", "InitMenus",       kPEFTVectorSymbol}, // +16
+            {"InterfaceLib", "NewMenu",         kPEFTVectorSymbol}, // +20
+            {"InterfaceLib", "AppendMenu",      kPEFTVectorSymbol}, // +24
+            {"InterfaceLib", "InsertMenu",      kPEFTVectorSymbol}, // +28
+            {"InterfaceLib", "CheckItem",       kPEFTVectorSymbol}, // +32
+            {"InterfaceLib", "DrawMenuBar",     kPEFTVectorSymbol}, // +36
+            {"InterfaceLib", "WaitNextEvent",   kPEFTVectorSymbol}, // +40
+            {"InterfaceLib", "MenuSelect",      kPEFTVectorSymbol}, // +44
+            {"InterfaceLib", "PopUpMenuSelect", kPEFTVectorSymbol}, // +48
+            {"InterfaceLib", "qd",              kPEFDataSymbol}     // +52
+        };
+        spec.dataBytes.resize(256, 0);
+        auto putPStr = [&](size_t off, const char* s) {
+            size_t n = std::strlen(s);
+            spec.dataBytes[off] = static_cast<uint8_t>(n);
+            std::memcpy(&spec.dataBytes[off + 1], s, n);
+        };
+        putPStr(64,  "File");
+        putPStr(80,  "New/N;Open/O;-;(Disabled;Quit/Q");
+        putPStr(128, "Pop");
+        putPStr(144, "Alpha;Beta;Gamma");
+        spec.dataRelocs = {0x4600u, 0x4A0Bu}; // 12 imports
+
+        std::vector<uint32_t> code = {
+            mflr(0), stw(0, 8, 1), stwu(1, -64, 1),
+            lwz(3, 52, 2), addi(3, 3, 202),
+        };
+        emitCallImport(code, 8);  // InitGraf
+        emitCallImport(code, 12); // InitWindows
+        emitCallImport(code, 16); // InitMenus
+        // m1 = NewMenu(128, "File")
+        code.push_back(li(3, 128)); code.push_back(addi(4, 2, 64));
+        emitCallImport(code, 20);
+        code.push_back(mr(20, 3));
+        // AppendMenu(m1, "New/N;Open/O;-;(Disabled;Quit/Q")
+        code.push_back(mr(3, 20)); code.push_back(addi(4, 2, 80));
+        emitCallImport(code, 24);
+        // CheckItem(m1, 1, true)
+        code.push_back(mr(3, 20)); code.push_back(li(4, 1)); code.push_back(li(5, 1));
+        emitCallImport(code, 32);
+        // InsertMenu(m1, 0)
+        code.push_back(mr(3, 20)); code.push_back(li(4, 0));
+        emitCallImport(code, 28);
+        emitCallImport(code, 36); // DrawMenuBar
+
+        // m2 = NewMenu(200, "Pop"); AppendMenu(m2, "Alpha;Beta;Gamma"); InsertMenu(m2, -1)
+        code.push_back(li(3, 200)); code.push_back(addi(4, 2, 128));
+        emitCallImport(code, 20);
+        code.push_back(stw(3, 204, 2));
+        code.push_back(addi(4, 2, 144));
+        emitCallImport(code, 24);
+        code.push_back(lwz(3, 204, 2)); code.push_back(li(4, -1));
+        emitCallImport(code, 28);
+
+        // loop:
+        size_t loopIdx = code.size();
+        code.push_back(li(3, -1)); code.push_back(addi(4, 2, 176));
+        code.push_back(li(5, 10)); code.push_back(li(6, 0));
+        emitCallImport(code, 40); // WaitNextEvent
+        code.push_back(cmpwi(0, 3, 0));
+        size_t brNull = code.size(); code.push_back(nop());
+        code.push_back(lhz(21, 176, 2)); // evt.what
+        code.push_back(cmpwi(0, 21, 1)); // mouseDown?
+        size_t brNotDown = code.size(); code.push_back(nop());
+
+        // Check evt.where.v (int16 at +186): < 20 -> MenuSelect, else PopUpMenuSelect
+        code.push_back(lha(22, 186, 2));
+        code.push_back(cmpwi(0, 22, 20));
+        size_t brDoPopup = code.size(); code.push_back(nop()); // bge -> popup
+
+        // MenuSelect(evt.where)
+        code.push_back(lwz(3, 186, 2));
+        emitCallImport(code, 44);
+        code.push_back(stw(3, 196, 2));
+        size_t brBack1 = code.size(); code.push_back(nop());
+
+        // doPopup: PopUpMenuSelect(popMenuH, 100, 120, 1)
+        size_t doPopupIdx = code.size();
+        code.push_back(lwz(3, 204, 2));
+        code.push_back(li(4, 100));
+        code.push_back(li(5, 120));
+        code.push_back(li(6, 1));
+        emitCallImport(code, 48);
+        code.push_back(stw(3, 200, 2));
+        size_t brBack2 = code.size(); code.push_back(nop());
+
+        auto rel = [](size_t f, size_t t) -> int16_t { return static_cast<int16_t>((int32_t(t) - int32_t(f)) * 4); };
+        code[brNull]    = beq(rel(brNull, loopIdx));
+        code[brNotDown] = bne(rel(brNotDown, loopIdx));
+        code[brDoPopup] = bc(4, 0, rel(brDoPopup, doPopupIdx)); // bge (not LT)
+        code[brBack1]   = b(rel(brBack1, loopIdx));
+        code[brBack2]   = b(rel(brBack2, loopIdx));
+
+        spec.codeInsns = std::move(code);
+        std::vector<uint8_t> pef = buildSyntheticPEF(spec);
+        ResourceFork rsrc;
+        rsrc.addResource(fourCC("cfrg"), 0, buildCfrgResource(0u, static_cast<uint32_t>(pef.size()), "MenuApp"));
+        std::string err;
+        ASSERT_TRUE(tb.launchApplication("MenuApp", pef, rsrc, err)) << err;
+        uint32_t dBase = tb.loadedFragment().sections[1].loadedAddr;
+
+        tb.tickFrame(100000);
+        // Snapshot desktop below menu bar before opening dropdown
+        std::vector<uint8_t> vramClean(mem.vram() + 20u * 640u, mem.vram() + 180u * 640u);
+
+        // Press on "File" menu title (x=20, y=10) -> MenuSelect opens dropdown & yields
+        tb.postMouseDown(20, 10);
+        tb.tickFrame(100000);
+        EXPECT_EQ(mem.read32(dBase + 196u), 0u); // still tracking
+        // Verify dropdown was painted onto VRAM below y=20 (white body + checkmark + Chicago text)!
+        EXPECT_EQ(mem.vram()[46 * 640 + 12], 0u);    // white dropdown gutter on unchecked item 2 ("Open")
+        EXPECT_EQ(mem.vram()[30 * 640 + 60], 0u);    // white dropdown body to the right of "New"
+        EXPECT_EQ(mem.vram()[30 * 640 + 25], 0xFFu); // black Chicago glyph pixel in "New"
+
+        // Drag down to item 2 ("Open", row 1: y = 20 + 2 + 16 + 8 = 46), then release!
+        tb.postMouseMove(30, 46, true);
+        tb.tickFrame(100000);
+        tb.postMouseUp(30, 46);
+        tb.tickFrame(100000);
+        EXPECT_EQ(mem.read32(dBase + 196u), (128u << 16) | 2u); // File -> Open!
+        // Verify framebuffer behind dropdown was restored 100% bit-for-bit!
+        EXPECT_EQ(std::memcmp(mem.vram() + 20u * 640u, vramClean.data(), vramClean.size()), 0);
+
+        // Click & release over disabled item 4 ("Disabled", row 3: y = 20 + 2 + 48 + 8 = 78) -> returns 0!
+        tb.postMouseDown(20, 10);
+        tb.tickFrame(100000);
+        tb.postMouseUp(30, 78);
+        tb.tickFrame(100000);
+        EXPECT_EQ(mem.read32(dBase + 196u), 0u);
+
+        // PopUpMenuSelect at (120, 100): drag to item 3 ("Gamma", row 2: y = 100 + 2 + 32 + 8 = 142) -> (200<<16)|3!
+        tb.postMouseDown(130, 110);
+        tb.tickFrame(100000);
+        tb.postMouseMove(135, 142, true);
+        tb.tickFrame(100000);
+        tb.postMouseUp(135, 142);
+        tb.tickFrame(100000);
+        EXPECT_EQ(mem.read32(dBase + 200u), (200u << 16) | 3u);
+        EXPECT_EQ(std::memcmp(mem.vram() + 20u * 640u, vramClean.data(), vramClean.size()), 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Part B: DragWindow, ZoomWindow/TrackBox, FindControl/TrackControl (Thumb + actionProc!)
+    // -------------------------------------------------------------------------
+    tb.reset();
+    mem.resetAppHeap();
+    cpu.reset();
+    qd.setDisplayMode(640, 480, 8);
+    qd.setColorMode(true);
+
+    uint32_t newWinT = 0, findWinT = 0, dragWinT = 0, trackBoxT = 0, zoomWinT = 0;
+    uint32_t newCtlT = 0, findCtlT = 0, trackCtlT = 0, getValT = 0, newRdT = 0;
+    tb.registerImportStub("InterfaceLib", "NewCWindow",           nullptr, &newWinT);
+    tb.registerImportStub("InterfaceLib", "FindWindow",           nullptr, &findWinT);
+    tb.registerImportStub("InterfaceLib", "DragWindow",           nullptr, &dragWinT);
+    tb.registerImportStub("InterfaceLib", "TrackBox",             nullptr, &trackBoxT);
+    tb.registerImportStub("InterfaceLib", "ZoomWindow",           nullptr, &zoomWinT);
+    tb.registerImportStub("InterfaceLib", "NewControl",           nullptr, &newCtlT);
+    tb.registerImportStub("InterfaceLib", "FindControl",          nullptr, &findCtlT);
+    tb.registerImportStub("InterfaceLib", "TrackControl",         nullptr, &trackCtlT);
+    tb.registerImportStub("InterfaceLib", "GetControlValue",      nullptr, &getValT);
+    tb.registerImportStub("InterfaceLib", "NewRoutineDescriptor", nullptr, &newRdT);
+
+    uint32_t rPtr = mem.newPtr(16, true);
+    uint32_t tPtr = mem.newPtr(32, true);
+    uint32_t outW = mem.newPtr(8, true);
+    uint32_t bndP = mem.newPtr(16, true);
+    mem.writePString(tPtr, "ZoomWin");
+    mem.writeRect(rPtr, {60, 50, 260, 350}); // 300x200 zoomDocProc (procID=8)
+    uint32_t nwArgs[8] = {0u, rPtr, tPtr, 1u, 8u, 0xFFFFFFFFu, 1u, 0u};
+    uint32_t win = cpu.callTVector(newWinT, nwArgs, 8);
+    ASSERT_NE(win, 0u);
+
+    // 1. DragWindow synchronous release moves window cleanly by (+40, +30) -> (90, 90)
+    mem.writeRect(bndP, {20, 0, 476, 636});
+    tb.postMouseUp(140, 80); // released at (140, 80), started at (100, 50) -> dh=+40, dv=+30
+    uint32_t dwArgs[3] = {win, (50u << 16) | 100u, bndP};
+    cpu.callTVector(dragWinT, dwArgs, 3);
+    uint32_t contRgn = mem.read32(win + 118u);
+    MacRect movedCont = mem.readRect(mem.derefHandle(contRgn) + 2u);
+    EXPECT_EQ(movedCont.left, 90);
+    EXPECT_EQ(movedCont.top, 90);
+
+    // 2. FindWindow -> inZoomOut (8) -> TrackBox -> ZoomWindow(out) -> FindWindow -> inZoomIn (7) -> ZoomWindow(in)
+    // Zoom box on win (content {90,90,290,390}) is at x=[370..383), y=[74..87)
+    uint32_t zPt = (80u << 16) | 376u;
+    uint32_t fwArgs[2] = {zPt, outW};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(findWinT, fwArgs, 2)), 8); // inZoomOut
+    tb.postMouseUp(376, 80);
+    uint32_t tbArgs[3] = {win, zPt, 8u};
+    EXPECT_EQ(cpu.callTVector(trackBoxT, tbArgs, 3), 1u);
+    uint32_t zwOutArgs[3] = {win, 8u, 1u};
+    cpu.callTVector(zoomWinT, zwOutArgs, 3);
+    EXPECT_GT(mem.readRect(win + 16u).width(), 500); // Zoomed out to stdState!
+    MacRect zoomedCont = mem.readRect(mem.derefHandle(mem.read32(win + 118u)) + 2u);
+    uint32_t zPt2 = (static_cast<uint32_t>(static_cast<uint16_t>(zoomedCont.top - 10)) << 16) |
+                     static_cast<uint32_t>(static_cast<uint16_t>(zoomedCont.right - 14));
+    uint32_t fw2Args[2] = {zPt2, outW};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(findWinT, fw2Args, 2)), 7); // inZoomIn!
+    uint32_t zwInArgs[3] = {win, 7u, 1u};
+    cpu.callTVector(zoomWinT, zwInArgs, 3);
+    EXPECT_EQ(mem.readRect(win + 16u).width(), 300); // Restored back to userState!
+
+    // 3. Vertical scrollbar control (procID=16): FindControl parts + TrackControl thumb drag + actionProc UPP!
+    mem.writeRect(rPtr, {0, 284, 184, 300}); // local x=284..300, y=0..184
+    uint32_t ncArgs[9] = {win, rPtr, tPtr, 1u, 0u, 0u, 100u, 16u, 0u};
+    uint32_t sb = cpu.callTVector(newCtlT, ncArgs, 9);
+    ASSERT_NE(sb, 0u);
+
+    uint32_t outCtl = mem.newPtr(8, true);
+    auto findCtl = [&](int16_t lx, int16_t ly) -> int16_t {
+        uint32_t a[3] = {(static_cast<uint32_t>(static_cast<uint16_t>(ly)) << 16) |
+                          static_cast<uint32_t>(static_cast<uint16_t>(lx)), win, outCtl};
+        return static_cast<int16_t>(cpu.callTVector(findCtlT, a, 3) & 0xFFFFu);
+    };
+    EXPECT_EQ(findCtl(292, 8),   20);  // inUpButton
+    EXPECT_EQ(findCtl(292, 176), 21);  // inDownButton
+    EXPECT_EQ(findCtl(292, 24),  129); // inThumb (at value=0, top of track)
+    EXPECT_EQ(findCtl(292, 120), 23);  // inPageDown
+
+    // Drag thumb to bottom of scrollbar track (global y = win.top(90) + 155 = 245) -> value moves near 100!
+    tb.postMouseUp(90 + 292, 90 + 155);
+    uint32_t tcThumb[3] = {sb, (24u << 16) | 292u, 0u};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(trackCtlT, tcThumb, 3)), 129);
+    uint32_t gvArgs[1] = {sb};
+    int16_t newSbVal = static_cast<int16_t>(cpu.callTVector(getValT, gvArgs, 1));
+    EXPECT_GT(newSbVal, 75);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(mem.derefHandle(sb) + 20u)), newSbVal);
+
+    // Emit PPC ControlActionProc UPP: records (ctlH, partCode) into actData[0..1] and increments actData[2]!
+    uint32_t actCode = mem.newPtr(64, true);
+    uint32_t actData = mem.newPtr(32, true);
+    uint32_t actTvec = mem.newPtr(16, true);
+    mem.write32(actTvec + 0, actCode);
+    mem.write32(actTvec + 4, actData);
+    emitProgram(mem, actCode, {
+        stw(3, 0, 2),
+        stw(4, 4, 2),
+        lwz(5, 8, 2),
+        addi(5, 5, 1),
+        stw(5, 8, 2),
+        blr()
+    });
+    uint32_t rdArgs[3] = {actTvec, 0u, 1u};
+    uint32_t actUPP = cpu.callTVector(newRdT, rdArgs, 3);
+    tb.postMouseUp(90 + 292, 90 + 176); // release on down arrow
+    uint32_t tcArrow[3] = {sb, (176u << 16) | 292u, actUPP};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(trackCtlT, tcArrow, 3)), 21); // inDownButton
+    EXPECT_EQ(mem.read32(actData + 0), sb);
+    EXPECT_EQ(mem.read32(actData + 4), 21u);
+    EXPECT_EQ(mem.read32(actData + 8), 1u);
+}
+
+TEST(PPCToolboxTest, ComplexRegionsAppearanceLibAndSystemResourceFallbacks) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setDisplayMode(640, 480, 8);
+    qd.setColorMode(true);
+    PPCToolbox tb(mem, cpu, qd);
+
+    auto stub = [&](const char* sym) -> uint32_t {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+
+    // 1. Complex Regions via PPC CFM ABI: OpenRgn / FrameRect / CloseRgn / DiffRgn / PtInRgn / RectInRgn
+    uint32_t newRgnT = stub("NewRgn"), openRgnT = stub("OpenRgn"), closeRgnT = stub("CloseRgn");
+    uint32_t frameRectT = stub("FrameRect"), ptInRgnT = stub("PtInRgn"), rectInRgnT = stub("RectInRgn");
+    uint32_t r1 = cpu.callTVector(newRgnT, nullptr, 0);
+    uint32_t rectBuf = mem.newPtr(16, true);
+    cpu.callTVector(openRgnT, nullptr, 0);
+    mem.writeRect(rectBuf, {10, 10, 40, 40});
+    uint32_t fr1[1] = {rectBuf}; cpu.callTVector(frameRectT, fr1, 1);
+    mem.writeRect(rectBuf, {18, 18, 32, 32});
+    cpu.callTVector(frameRectT, fr1, 1);
+    uint32_t cr1[1] = {r1}; cpu.callTVector(closeRgnT, cr1, 1);
+
+    uint32_t ptRim[2]  = {(12u << 16) | 12u, r1};
+    uint32_t ptHole[2] = {(25u << 16) | 25u, r1};
+    EXPECT_EQ(cpu.callTVector(ptInRgnT, ptRim, 2), 1u);
+    EXPECT_EQ(cpu.callTVector(ptInRgnT, ptHole, 2), 0u);
+    mem.writeRect(rectBuf, {20, 20, 30, 30}); // inside hole
+    uint32_t rirHole[2] = {rectBuf, r1};
+    EXPECT_EQ(cpu.callTVector(rectInRgnT, rirHole, 2), 0u);
+
+    // 2. AppearanceLib Platinum symbols
+    uint32_t regAppT = stub("RegisterAppearanceClient"), isAppT = stub("IsAppearanceClient");
+    uint32_t metricT = stub("GetThemeMetric"), brushT = stub("GetThemeBrushAsColor");
+    uint32_t winHdrT = stub("DrawThemeWindowHeader"), rootCtlT = stub("CreateRootControl");
+    uint32_t newWinT = stub("NewCWindow"), collapseT = stub("CollapseWindow"), isColT = stub("IsWindowCollapsed");
+    EXPECT_EQ(cpu.callTVector(isAppT, nullptr, 0), 0u);
+    EXPECT_EQ(cpu.callTVector(regAppT, nullptr, 0), 0u);
+    EXPECT_EQ(cpu.callTVector(isAppT, nullptr, 0), 1u);
+
+    uint32_t outMet = mem.newPtr(16, true);
+    uint32_t gmArgs[2] = {6u /*kThemeMetricPushButtonHeight*/, outMet};
+    EXPECT_EQ(cpu.callTVector(metricT, gmArgs, 2), 0u);
+    EXPECT_EQ(mem.read32(outMet), 20u);
+
+    uint32_t gbArgs[4] = {1u, 8u, 1u, outMet};
+    EXPECT_EQ(cpu.callTVector(brushT, gbArgs, 4), 0u);
+    EXPECT_EQ(mem.read16(outMet), 0xDDDDu);
+
+    mem.writeRect(rectBuf, {50, 50, 200, 300});
+    uint32_t tPtr = mem.newPtr(16, true);
+    mem.writePString(tPtr, "App");
+    uint32_t nwArgs[8] = {0u, rectBuf, tPtr, 1u, 0u, 0xFFFFFFFFu, 1u, 0u};
+    uint32_t win = cpu.callTVector(newWinT, nwArgs, 8);
+    ASSERT_NE(win, 0u);
+    uint32_t rcArgs[2] = {win, outMet};
+    EXPECT_EQ(cpu.callTVector(rootCtlT, rcArgs, 2), 0u);
+    EXPECT_NE(mem.read32(outMet), 0u);
+    uint32_t colArgs[2] = {win, 1u};
+    EXPECT_EQ(cpu.callTVector(collapseT, colArgs, 2), 0u);
+    uint32_t iscArgs[1] = {win};
+    EXPECT_EQ(cpu.callTVector(isColT, iscArgs, 1), 1u);
+    mem.writeRect(rectBuf, {0, 0, 24, 200});
+    uint32_t whArgs[2] = {rectBuf, 1u};
+    EXPECT_EQ(cpu.callTVector(winHdrT, whArgs, 2), 0u);
+
+    // 3. Built-in System Resource File (refNum = 1) Fallbacks: CURS 1..4, PAT# 0, ICON 0..2, clut 8
+    uint32_t getResT = stub("GetResource"), getCurT = stub("GetCursor"), getIconT = stub("GetIcon");
+    uint32_t getIndPatT = stub("GetIndPattern"), homeResT = stub("HomeResFile"), resErrT = stub("ResError");
+
+    for (int16_t cid = 1; cid <= 4; ++cid) {
+        uint32_t a[1] = {static_cast<uint32_t>(static_cast<uint16_t>(cid))};
+        uint32_t ch = cpu.callTVector(getCurT, a, 1);
+        ASSERT_NE(ch, 0u);
+        EXPECT_EQ(mem.getHandleSize(ch), 68u);
+        uint32_t hrArgs[1] = {ch};
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(homeResT, hrArgs, 1)), 1); // System refNum = 1!
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(resErrT, nullptr, 0)), 0);
+    }
+
+    uint32_t patListArgs[2] = {fourCC("PAT#"), 0u};
+    uint32_t patListH = cpu.callTVector(getResT, patListArgs, 2);
+    ASSERT_NE(patListH, 0u);
+    EXPECT_EQ(mem.read16(mem.derefHandle(patListH)), 38u);
+
+    uint32_t patBuf = mem.newPtr(8, true);
+    uint32_t gipArgs[3] = {patBuf, 0u, 1u};
+    cpu.callTVector(getIndPatT, gipArgs, 3);
+    EXPECT_EQ(mem.read8(patBuf), 0xFFu); // Authentic System 7.5.5 PAT# 0 index 1 = Solid Black!
+    uint32_t gipArgs4[3] = {patBuf, 0u, 4u};
+    cpu.callTVector(getIndPatT, gipArgs4, 3);
+    EXPECT_EQ(mem.read8(patBuf), 0xAAu); // Index 4 = Classic 50% Gray!
+
+    for (int16_t iid = 0; iid <= 2; ++iid) {
+        uint32_t a[1] = {static_cast<uint32_t>(static_cast<uint16_t>(iid))};
+        uint32_t ih = cpu.callTVector(getIconT, a, 1);
+        ASSERT_NE(ih, 0u);
+        EXPECT_EQ(mem.getHandleSize(ih), 128u);
+        uint32_t nonZero = 0;
+        for (uint32_t k = 0; k < 128u; ++k) if (mem.read8(mem.derefHandle(ih) + k) != 0u) ++nonZero;
+        EXPECT_GT(nonZero, 20u); // Authentic non-blank Stop/Note/Caution bitmap!
+    }
+
+    uint32_t clutArgs[2] = {fourCC("clut"), 8u};
+    uint32_t clutH = cpu.callTVector(getResT, clutArgs, 2);
+    ASSERT_NE(clutH, 0u);
+    EXPECT_EQ(mem.read16(mem.derefHandle(clutH) + 6u), 255u);
+}
+
 // =========================================================================
 // 4. PowerPC Performance Benchmark Harness (MIPS across 5 workloads)
 // =========================================================================

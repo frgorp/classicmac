@@ -3,6 +3,7 @@
 #include "host_volume.h"
 #include "m68k_asm.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -347,6 +348,84 @@ static const Icon32& iconDocument() {
     return ic;
 }
 
+static const Icon32& iconFolder() {
+    static const char* art[32] = {
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "...#########....................",
+        "..#WWWWWWWWW#...................",
+        ".#WWWWWWWWWWW################...",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#############################..",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................"
+    };
+    static Icon32 ic = makeIcon(art);
+    return ic;
+}
+
+static const Icon32& iconTrashFull() {
+    static const char* art[32] = {
+        "................................",
+        "............########............",
+        "...........#WWWWWWWW#...........",
+        ".....######################.....",
+        "....#WWWWWWWWWWWWWWWWWWWWWW#....",
+        "....########################....",
+        ".....#WWWWWWWWWWWWWWWWWWWW#.....",
+        "....#WWW#WWWW#WWWW#WWWW#WWW#....",
+        "....#WWW#WWWW#WWWW#WWWW#WWW#....",
+        "....#WWW#WWWW#WWWW#WWWW#WWW#....",
+        "...#WWWW#WWWW#WWWW#WWWW#WWWW#...",
+        "...#WWWW#WWWW#WWWW#WWWW#WWWW#...",
+        "...#WWWW#WWWW#WWWW#WWWW#WWWW#...",
+        "...#WWWW#WWWW#WWWW#WWWW#WWWW#...",
+        "...#WWWW#WWWW#WWWW#WWWW#WWWW#...",
+        "...#WWWW#WWWW#WWWW#WWWW#WWWW#...",
+        "...#WWWW#WWWW#WWWW#WWWW#WWWW#...",
+        "...#WWWW#WWWW#WWWW#WWWW#WWWW#...",
+        "...#WWWW#WWWW#WWWW#WWWW#WWWW#...",
+        "....#WWW#WWWW#WWWW#WWWW#WWW#....",
+        "....#WWW#WWWW#WWWW#WWWW#WWW#....",
+        "....#WWW#WWWW#WWWW#WWWW#WWW#....",
+        ".....#WW#WWWW#WWWW#WWWW#WW#.....",
+        ".....#WW#WWWW#WWWW#WWWW#WW#.....",
+        "......#WWWWWWWWWWWWWWWWWW#......",
+        ".......#WWWWWWWWWWWWWWWW#.......",
+        ".......##################.......",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................"
+    };
+    static Icon32 ic = makeIcon(art);
+    return ic;
+}
+
 // Colorized 32x32 System 7 pixel-art icons (automatically fall back to crisp 1-bit B&W in Monochrome mode!)
 static const char* const* colorArtHappyMac() {
     static const char* const art[32] = {
@@ -652,7 +731,106 @@ static const char* const* colorArtDocument() {
     return art;
 }
 
-// System 7 Desktop Pattern Color Schemes (fg, bg) for the 16 pattern swatches in Color Mode!
+static const char* const* colorArtFolder() {
+    static const char* const art[32] = {
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "...#########....................",
+        "..#SSSSSSSSS#...................",
+        ".#SSSSSSSSSSS################...",
+        ".#WWWWWWWWWWWWWWWWWWWWWWWWWWW#..",
+        ".#WSSSSSSSSSSSSSSSSSSSSSSSSSB#..",
+        ".#WSSSSSSSSSSSSSSSSSSSSSSSSSB#..",
+        ".#WSSSSSSSSSSSSSSSSSSSSSSSSSB#..",
+        ".#WSSSSSSSSSSSSSSSSSSSSSSSSSB#..",
+        ".#WSSSSSSSSSSSSSSSSSSSSSSSSSB#..",
+        ".#WSSSSSSSSSSSSSSSSSSSSSSSSSB#..",
+        ".#WSSSSSSSSSSSSSSSSSSSSSSSSSB#..",
+        ".#WSSSSSSSSSSSSSSSSSSSSSSSSSB#..",
+        ".#WSSSSSSSSSSSSSSSSSSSSSSSSSB#..",
+        ".#WSSSSSSSSSSSSSSSSSSSSSSSSSB#..",
+        ".#WSSSSSSSSSSSSSSSSSSSSSSSSSB#..",
+        ".#WSSSSSSSSSSSSSSSSSSSSSSSSSB#..",
+        ".#WSSSSSSSSSSSSSSSSSSSSSSSSSB#..",
+        ".#WSSSSSSSSSSSSSSSSSSSSSSSSSB#..",
+        ".#WBBBBBBBBBBBBBBBBBBBBBBBBBB#..",
+        ".#############################..",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................"
+    };
+    return art;
+}
+
+static const char* const* colorArtTrashFull() {
+    static const char* const art[32] = {
+        "................................",
+        "............########............",
+        "...........#GGGGGGGG#...........",
+        ".....######################.....",
+        "....#WWWWGGGGGGGGGGGGGGDDDD#....",
+        "....########################....",
+        ".....#WWGGGGGGGGGGGGGGGGDD#.....",
+        "....#WWG#GGGG#GGGG#GGGG#GDD#....",
+        "....#WWG#GGGG#GGGG#GGGG#GDD#....",
+        "....#WWG#GGGG#GGGG#GGGG#GDD#....",
+        "...#WWGG#GGGG#GGGG#GGGG#GGDD#...",
+        "...#WWGG#GGGG#GGGG#GGGG#GGDD#...",
+        "...#WWGG#GGGG#GGGG#GGGG#GGDD#...",
+        "...#WWGG#GGGG#GGGG#GGGG#GGDD#...",
+        "...#WWGG#GGGG#GGGG#GGGG#GGDD#...",
+        "...#WWGG#GGGG#GGGG#GGGG#GGDD#...",
+        "...#WWGG#GGGG#GGGG#GGGG#GGDD#...",
+        "...#WWGG#GGGG#GGGG#GGGG#GGDD#...",
+        "...#WWGG#GGGG#GGGG#GGGG#GGDD#...",
+        "....#WWG#GGGG#GGGG#GGGG#GDD#....",
+        "....#WWG#GGGG#GGGG#GGGG#GDD#....",
+        "....#WWG#GGGG#GGGG#GGGG#GDD#....",
+        ".....#GG#GGGG#GGGG#GGGG#DD#.....",
+        ".....#GG#GGGG#GGGG#GGGG#DD#.....",
+        "......#GGGGGGGGGGGGGGGGDD#......",
+        ".......#GGGGGGGGGGGGGGDD#.......",
+        ".......##################.......",
+        "................................",
+        "................................",
+        "................................",
+        "................................",
+        "................................"
+    };
+    return art;
+}
+
+static std::string toLowerCopy(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+static std::string formatWithCommas(uint64_t v) {
+    std::string raw = std::to_string(v);
+    std::string out;
+    int len = static_cast<int>(raw.size());
+    for (int i = 0; i < len; ++i) {
+        if (i > 0 && ((len - i) % 3) == 0) out.push_back(',');
+        out.push_back(raw[static_cast<size_t>(i)]);
+    }
+    return out;
+}
+
+static std::string formatSizeK(uint32_t bytes, bool isFolder) {
+    if (isFolder) return "--";
+    uint32_t k = std::max<uint32_t>(1, (bytes + 1023u) / 1024u);
+    return formatWithCommas(k) + " K";
+}
+
+// System 7.5.5 Desktop Pattern Color Schemes (fg, bg) for the 16 pattern swatches in Color Mode!
 static void desktopPatternColors(int idx, RGBColor& fg, RGBColor& bg) {
     struct Pair { RGBColor f, b; };
     static const Pair kSchemes[16] = {
@@ -751,6 +929,11 @@ void MacDesktop::reset(bool fastBoot) {
     bootPhase_ = fastBoot ? 2 : 0;
     bootTimer_ = 0;
     frameCount_ = 0;
+    listView_ = false;
+    finderSortCol_ = FinderSortCol::Name;
+    finderSortAsc_ = true;
+    balloonHelpEnabled_ = false;
+    finderHidden_ = false;
     openMenu_ = -1;
     hoverMenuItem_ = -1;
     contextMenu_ = ContextMenuState{};
@@ -761,6 +944,11 @@ void MacDesktop::reset(bool fastBoot) {
     resizeOffX_ = 0;
     resizeOffY_ = 0;
     dragIconIdx_ = -1;
+    dragFinderWinId_ = -1;
+    dragFinderItemIdx_ = -1;
+    dragFinderStartX_ = 0;
+    dragFinderStartY_ = 0;
+    dragFinderActive_ = false;
     dragScrollWinId_ = -1;
     dragScrollGrabY_ = 0;
     holdScrollWinId_ = -1;
@@ -773,6 +961,17 @@ void MacDesktop::reset(bool fastBoot) {
     holdHScrollTimer_ = 0;
     windows_.clear();
     nextWinId_ = 1;
+    itemMeta_.clear();
+    trashItems_.clear();
+    getInfoTarget_ = GetInfoTarget{};
+    findQuery_.clear();
+    findQueryCursor_ = 0;
+    findResults_.clear();
+    findSelectedResult_ = -1;
+    findExecuted_ = false;
+    findScrollY_ = 0;
+    typeSelectBuf_.clear();
+    typeSelectLastTick_ = 0;
 
     // Desktop icons (positioned cleanly along right edge for active resolution!)
     int sw = qd_.screenWidth();
@@ -788,14 +987,14 @@ void MacDesktop::reset(bool fastBoot) {
 
     // Virtual Macintosh HD contents (Mac OS 7.5.5)
     hdItems_ = {
-        {"MacWeb 7.5 (OS)", 4, "web_os"},
-        {"MacWeb (68k)",    3, "68k:browser"},
-        {"SimpleText",      0, "teachtext"},
-        {"MacPaint",        1, "macpaint"},
-        {"Stickies",        2, "stickies"},
-        {"Read Me 7.5.5",   2, "readme"},
-        {"Bounce (68k)",    3, "68k:bounce"},
-        {"QuickDraw (68k)", 3, "68k:qd"},
+        {"MacWeb 7.5 (OS)", 4, "web_os",      fourCC("APPL"), fourCC("MW75"), 524288, false},
+        {"MacWeb (68k)",    3, "68k:browser", fourCC("APPL"), fourCC("MW68"), 196608, false},
+        {"SimpleText",      0, "teachtext",   fourCC("APPL"), fourCC("ttxt"),  86016, false},
+        {"MacPaint",        1, "macpaint",    fourCC("APPL"), fourCC("MPNT"), 114688, false},
+        {"Stickies",        2, "stickies",    fourCC("APPL"), fourCC("notz"),  53248, false},
+        {"Read Me 7.5.5",   2, "readme",      fourCC("TEXT"), fourCC("ttxt"),   2048, false},
+        {"Bounce (68k)",    3, "68k:bounce",  fourCC("APPL"), fourCC("BNCE"),  24576, false},
+        {"QuickDraw (68k)", 3, "68k:qd",      fourCC("APPL"), fourCC("QDDM"),  28672, false},
     };
     webUrlInput_ = "about:home";
     webUrlCursor_ = webUrlInput_.size();
@@ -863,8 +1062,23 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             return hi ? MacRect{52, 24, 380, 540} : MacRect{48, 22, 280, 422};
         case DeskWinKind::FinderVolume:
             return hi ? MacRect{76, 60, 420, 580} : MacRect{68, 48, 296, 430};
+        case DeskWinKind::FinderTrash:
+            return hi ? MacRect{92, 84, 340, 480} : MacRect{78, 56, 286, 404};
         case DeskWinKind::ControlPanel:
             return hi ? MacRect{80, 120, 266, 430} : MacRect{72, 114, 248, 396};
+        case DeskWinKind::AboutMac:
+            return hi ? MacRect{90, 240, 338, 624} : MacRect{50, 68, 298, 444};
+        case DeskWinKind::GetInfo:
+            return hi ? MacRect{86, 340, 356, 624} : MacRect{46, 116, 310, 396};
+        case DeskWinKind::FindFile:
+            return hi ? MacRect{76, 180, 356, 600} : MacRect{46, 64, 302, 448};
+        case DeskWinKind::EmptyTrashConfirm: {
+            int sw = qd_.screenWidth();
+            int sh = qd_.screenHeight();
+            int16_t lx = static_cast<int16_t>((sw - 324) / 2);
+            int16_t ty = static_cast<int16_t>((sh - 122) / 2);
+            return {ty, lx, static_cast<int16_t>(ty + 122), static_cast<int16_t>(lx + 324)};
+        }
         default:
             return {64, 64, 280, 420};
     }
@@ -1258,7 +1472,11 @@ CursorType MacDesktop::activeCursor() const {
 DeskWindow* MacDesktop::openOrFocusWindow(DeskWinKind kind, const std::string& title, MacRect rect, int volIdx) {
     for (auto& w : windows_) {
         if (w.kind == kind && w.volumeIndex == volIdx) {
+            w.title = title;
             w.visible = true;
+            if (kind == DeskWinKind::FinderHD || kind == DeskWinKind::FinderVolume || kind == DeskWinKind::FinderTrash) {
+                finderHidden_ = false;
+            }
             bringToFront(w.id);
             return topWindow();
         }
@@ -1269,13 +1487,17 @@ DeskWindow* MacDesktop::openOrFocusWindow(DeskWinKind kind, const std::string& t
     w.title = title;
     w.rect = rect;
     w.visible = true;
-    w.hasClose = true;
+    w.hasClose = (kind != DeskWinKind::EmptyTrashConfirm);
     w.hasZoom = (kind == DeskWinKind::FinderHD || kind == DeskWinKind::FinderVolume ||
-                 kind == DeskWinKind::TeachText || kind == DeskWinKind::WebBrowser);
+                 kind == DeskWinKind::FinderTrash || kind == DeskWinKind::TeachText ||
+                 kind == DeskWinKind::WebBrowser);
     w.shaded = false;
     w.zoomed = false;
     w.savedRect = rect;
     w.volumeIndex = volIdx;
+    if (kind == DeskWinKind::FinderHD || kind == DeskWinKind::FinderVolume || kind == DeskWinKind::FinderTrash) {
+        finderHidden_ = false;
+    }
     windows_.push_back(w);
     return &windows_.back();
 }
@@ -1288,7 +1510,10 @@ DeskWindow* MacDesktop::findWindowById(int id) {
 }
 
 DeskWindow* MacDesktop::topWindow() {
-    return windows_.empty() ? nullptr : &windows_.back();
+    for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+        if (windows_[i].visible) return &windows_[i];
+    }
+    return nullptr;
 }
 
 void MacDesktop::bringToFront(int id) {
@@ -1306,6 +1531,7 @@ void MacDesktop::bringToFront(int id) {
 
 void MacDesktop::closeWindow(int id) {
     if (dragWinId_ == id) dragWinId_ = -1;
+    if (dragFinderWinId_ == id) { dragFinderWinId_ = -1; dragFinderItemIdx_ = -1; dragFinderActive_ = false; }
     if (resizeWinId_ == id) { resizeWinId_ = -1; resizeOffX_ = 0; resizeOffY_ = 0; }
     if (dragScrollWinId_ == id) { dragScrollWinId_ = -1; dragScrollGrabY_ = 0; }
     if (holdScrollWinId_ == id) { holdScrollWinId_ = -1; holdScrollPart_ = 0; holdScrollTimer_ = 0; }
@@ -1397,7 +1623,8 @@ void MacDesktop::tick() {
         lastBlinkPhase_ = blinkPhase;
         if (auto* tw = topWindow(); tw && !tw->shaded &&
             (tw->kind == DeskWinKind::TeachText || tw->kind == DeskWinKind::NotePad ||
-             tw->kind == DeskWinKind::Stickies || (tw->kind == DeskWinKind::WebBrowser && webUrlFocused_))) {
+             tw->kind == DeskWinKind::Stickies || tw->kind == DeskWinKind::FindFile ||
+             (tw->kind == DeskWinKind::WebBrowser && webUrlFocused_))) {
             dirty_ = true;
         }
     }
@@ -1446,11 +1673,20 @@ void MacDesktop::render() {
     // 2. Desktop icons
     renderDesktopIcons();
 
-    // 3. Open windows (back to front)
+    // 3. Open windows (back to front; topmost visible window is active)
+    int topVisIdx = -1;
+    for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+        if (windows_[i].visible) { topVisIdx = i; break; }
+    }
     for (size_t i = 0; i < windows_.size(); ++i) {
         if (windows_[i].visible) {
-            renderWindow(windows_[i], i + 1 == windows_.size());
+            renderWindow(windows_[i], static_cast<int>(i) == topVisIdx);
         }
+    }
+
+    // 3.5 Live drag-to-Trash item outline
+    if (dragFinderActive_) {
+        renderDragPreview();
     }
 
     // 4. Mac OS 7.5.5 Control Strip (bottom-left floating bar)
@@ -1463,6 +1699,11 @@ void MacDesktop::render() {
     }
     if (contextMenu_.open) {
         renderContextMenu();
+    }
+
+    // 5.5 Mac OS 7.5.5 Balloon Help speech bubble overlay
+    if (balloonHelpEnabled_ && openMenu_ < 0 && !contextMenu_.open) {
+        renderBalloonHelp();
     }
 
     // 6. Rounded CRT corners
@@ -1542,16 +1783,112 @@ void MacDesktop::renderBootScreen() {
     qd_.drawDesktopCorners();
 }
 
-std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
-    std::string apple(1, static_cast<char>(CHAR_APPLE_LOGO));
-    return {
-        {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels"}},
-        {"File",    36, 36, {"New SimpleText Doc", "Open Selected", "Close Window", "-", "Launch Bounce (68k)", "Launch QuickDraw (68k)"}},
-        {"Edit",    74, 36, {"Undo", "-", "Cut", "Copy", "Paste", "Clear"}},
-        {"View",    112, 42, {"by Icon", "by Name"}},
-        {"Label",   156, 46, {"None", "Essential (Red)", "Hot (Orange)", "Cool (Blue)", "Personal (Green)"}},
-        {"Special", 204, 56, {"Clean Up Desktop", "Empty Trash", "-", "Restart"}}
+RGBColor MacDesktop::labelColor(uint8_t labelIdx) {
+    static const RGBColor kColors[8] = {
+        {  0,   0,   0}, // 0: None
+        {255, 100,   2}, // 1: Essential (Orange)
+        {221,   9,   7}, // 2: Hot (Red)
+        {242,   8, 132}, // 3: In Progress (Magenta)
+        {  2, 171, 234}, // 4: Cool (Cyan)
+        {  0,   0, 212}, // 5: Personal (Blue)
+        { 31, 183,  20}, // 6: Project 1 (Green)
+        {112,  62,  16}, // 7: Project 2 (Brown)
     };
+    return kColors[labelIdx < 8 ? labelIdx : 0];
+}
+
+const char* MacDesktop::labelName(uint8_t labelIdx) {
+    static const char* kNames[8] = {
+        "None", "Essential", "Hot", "In Progress", "Cool", "Personal", "Project 1", "Project 2"
+    };
+    return kNames[labelIdx < 8 ? labelIdx : 0];
+}
+
+static void drawTintedColorIcon32(QuickDraw& qd, const char* const* art, const Icon32& mono,
+                                  int x, int y, bool selected, uint8_t labelIdx) {
+    if (qd.colorMode()) {
+        qd.drawColorIcon32(art, x, y, selected);
+        if (labelIdx >= 1 && labelIdx <= 7) {
+            RGBColor tint = MacDesktop::labelColor(labelIdx);
+            const uint8_t* cfb = qd.colorFramebuffer();
+            int sw = qd.screenWidth();
+            int sh = qd.screenHeight();
+            MacRect clip = qd.state().clipRect;
+            int ox = qd.state().origin.h;
+            int oy = qd.state().origin.v;
+            for (int r = 0; r < 32; ++r) {
+                int gy = oy + y + r;
+                if (gy < clip.top || gy >= clip.bottom || gy < 0 || gy >= sh) continue;
+                for (int c = 0; c < 32; ++c) {
+                    char ch = art[r][c];
+                    if (ch == '.' || ch == '#') continue;
+                    int gx = ox + x + c;
+                    if (gx < clip.left || gx >= clip.right || gx < 0 || gx >= sw) continue;
+                    size_t off = static_cast<size_t>(gy * sw + gx) * 3u;
+                    uint8_t rr = static_cast<uint8_t>((static_cast<int>(cfb[off + 0]) * 52 + static_cast<int>(tint.r) * 48) / 100);
+                    uint8_t gg = static_cast<uint8_t>((static_cast<int>(cfb[off + 1]) * 52 + static_cast<int>(tint.g) * 48) / 100);
+                    uint8_t bb = static_cast<uint8_t>((static_cast<int>(cfb[off + 2]) * 52 + static_cast<int>(tint.b) * 48) / 100);
+                    qd.setPixelRGBGlobal(gx, gy, {rr, gg, bb});
+                }
+            }
+        }
+    } else {
+        qd.drawIcon32(mono.img, mono.mask, x, y, selected);
+        if (labelIdx >= 1 && labelIdx <= 7) {
+            qd.fillRect({static_cast<int16_t>(y + 2), static_cast<int16_t>(x + 25),
+                         static_cast<int16_t>(y + 7), static_cast<int16_t>(x + 30)}, QuickDraw::PAT_BLACK);
+        }
+    }
+}
+
+std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
+    int sw = qd_.screenWidth();
+    std::string apple(1, static_cast<char>(CHAR_APPLE_LOGO));
+
+    // Build live Application Menu items (Hide Finder / Hide Others / Show All / open windows)
+    std::vector<std::string> appItems = {
+        finderHidden_ ? "Show Finder" : "Hide Finder",
+        "Hide Others",
+        "Show All",
+        "-",
+        "Finder"
+    };
+    for (const auto& w : windows_) {
+        if (w.kind == DeskWinKind::EmptyTrashConfirm) continue;
+        std::string entry = w.title;
+        if (!w.visible) entry += " (hidden)";
+        appItems.push_back(entry);
+    }
+
+    return {
+        {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File..."}, false},
+        {"File",    36, 36, {"New SimpleText Doc", "New Folder", "Open Selected", "Close Window", "-", "Get Info", "Find...", "-", "Launch Bounce (68k)", "Launch QuickDraw (68k)"}, false},
+        {"Edit",    74, 36, {"Undo", "-", "Cut", "Copy", "Paste", "Clear", "-", "Select All"}, false},
+        {"View",    112, 42, {"by Icon", "by Name", "by Size", "by Kind", "by Label"}, false},
+        {"Label",   156, 46, {"None", "Essential", "Hot", "In Progress", "Cool", "Personal", "Project 1", "Project 2"}, false},
+        {"Special", 204, 56, {"Clean Up Window", "Clean Up Desktop", "Empty Trash...", "-", "Restart"}, false},
+        {"?",       sw - 44, 18, {"About Balloon Help...", "-", balloonHelpEnabled_ ? "Hide Balloons" : "Show Balloons", "Finder Shortcuts"}, true},
+        {"App",     sw - 25, 23, std::move(appItems), true}
+    };
+}
+
+MacRect MacDesktop::dropdownRectForMenu(const MenuDef& m) const {
+    int sw = qd_.screenWidth();
+    int maxW = 112;
+    for (const auto& it : m.items) {
+        if (it != "-") maxW = std::max(maxW, BitmapFonts::stringWidth(FONT_CHICAGO, it) + 34);
+    }
+    int totalH = 4;
+    for (const auto& it : m.items) totalH += (it == "-") ? 9 : 16;
+
+    int left = m.x;
+    if (m.rightAligned) {
+        int rightEdge = std::min(sw - 2, m.x + m.w);
+        left = std::max(4, rightEdge - maxW);
+    } else {
+        left = std::min(m.x, std::max(4, sw - maxW - 4));
+    }
+    return {19, static_cast<int16_t>(left), static_cast<int16_t>(19 + totalH), static_cast<int16_t>(left + maxW)};
 }
 
 void MacDesktop::renderMenuBar() {
@@ -1563,7 +1900,7 @@ void MacDesktop::renderMenuBar() {
 
     auto menus = getMenus();
     qd_.state().txFont = FONT_CHICAGO;
-    for (size_t i = 0; i < menus.size(); ++i) {
+    for (size_t i = 0; i < 6 && i < menus.size(); ++i) {
         const auto& m = menus[i];
         MacRect mr = {0, static_cast<int16_t>(m.x), 19, static_cast<int16_t>(m.x + m.w)};
         if (static_cast<int>(i) == openMenu_) {
@@ -1592,16 +1929,33 @@ void MacDesktop::renderMenuBar() {
         qd_.drawStringAt(static_cast<int16_t>(sw - tw - 48), 13, tbuf);
     }
 
+    // Menu 6: Balloon Help (?) icon
+    MacRect helpBg = {0, static_cast<int16_t>(sw - 44), 19, static_cast<int16_t>(sw - 26)};
     MacRect helpBox = {3, static_cast<int16_t>(sw - 42), 16, static_cast<int16_t>(sw - 28)};
+    if (openMenu_ == 6) {
+        if (qd_.colorMode()) qd_.fillRectRGB(helpBg, {51, 102, 204});
+        else qd_.fillRect(helpBg, QuickDraw::PAT_BLACK);
+        qd_.fillRect(helpBox, QuickDraw::PAT_WHITE);
+    } else if (balloonHelpEnabled_ && qd_.colorMode()) {
+        qd_.fillRectRGB(helpBox, {255, 246, 168});
+    }
     qd_.frameRoundRect(helpBox, 6, 6);
     qd_.state().txFont = FONT_GENEVA;
+    qd_.state().txMode = srcOr;
     qd_.drawStringAt(static_cast<int16_t>(sw - 38), 12, "?");
 
-    MacRect appIcon = {3, static_cast<int16_t>(sw - 23), 16, static_cast<int16_t>(sw - 10)};
+    // Menu 7: Application Menu icon (far top-right)
+    MacRect appBg = {0, static_cast<int16_t>(sw - 25), 19, static_cast<int16_t>(sw - 2)};
+    if (openMenu_ == 7) {
+        if (qd_.colorMode()) qd_.fillRectRGB(appBg, {51, 102, 204});
+        else qd_.fillRect(appBg, QuickDraw::PAT_BLACK);
+    }
+    MacRect appIcon = {3, static_cast<int16_t>(sw - 21), 16, static_cast<int16_t>(sw - 8)};
     if (qd_.colorMode()) qd_.fillRectRGB(appIcon, {218, 224, 240});
+    else qd_.fillRect(appIcon, QuickDraw::PAT_WHITE);
     qd_.frameRect(appIcon);
-    if (qd_.colorMode()) qd_.fillRectRGB({5, static_cast<int16_t>(sw - 21), 11, static_cast<int16_t>(sw - 12)}, {102, 168, 228});
-    qd_.frameRect({5, static_cast<int16_t>(sw - 21), 11, static_cast<int16_t>(sw - 12)});
+    if (qd_.colorMode()) qd_.fillRectRGB({5, static_cast<int16_t>(sw - 19), 11, static_cast<int16_t>(sw - 10)}, {102, 168, 228});
+    qd_.frameRect({5, static_cast<int16_t>(sw - 19), 11, static_cast<int16_t>(sw - 10)});
     qd_.state().txFont = FONT_CHICAGO;
 }
 
@@ -1609,20 +1963,16 @@ void MacDesktop::renderOpenDropdown() {
     auto menus = getMenus();
     if (openMenu_ < 0 || openMenu_ >= static_cast<int>(menus.size())) return;
     const auto& m = menus[openMenu_];
+    MacRect r = dropdownRectForMenu(m);
 
-    int maxW = 100;
-    for (const auto& it : m.items) {
-        if (it != "-") maxW = std::max(maxW, BitmapFonts::stringWidth(FONT_CHICAGO, it) + 28);
-    }
-    int totalH = 4;
-    for (const auto& it : m.items) totalH += (it == "-") ? 9 : 16;
-
-    MacRect r = {19, static_cast<int16_t>(m.x), static_cast<int16_t>(19 + totalH), static_cast<int16_t>(m.x + maxW)};
     // Drop shadow
     qd_.fillRect({static_cast<int16_t>(r.top + 2), r.right, static_cast<int16_t>(r.bottom + 2), static_cast<int16_t>(r.right + 2)}, QuickDraw::PAT_BLACK);
     qd_.fillRect({r.bottom, static_cast<int16_t>(r.left + 2), static_cast<int16_t>(r.bottom + 2), static_cast<int16_t>(r.right + 2)}, QuickDraw::PAT_BLACK);
     qd_.fillRect(r, QuickDraw::PAT_WHITE);
     qd_.frameRect(r);
+
+    uint8_t curSelLbl = (openMenu_ == 4) ? currentSelectionLabel() : 0;
+    const DeskWindow* actW = activeWindow();
 
     qd_.state().txFont = FONT_CHICAGO;
     int y = r.top + 2;
@@ -1642,11 +1992,52 @@ void MacDesktop::renderOpenDropdown() {
             } else {
                 qd_.state().txMode = srcOr;
             }
-            // Checkmark on active View mode
-            if (openMenu_ == 3 && ((i == 0 && !listView_) || (i == 1 && listView_))) {
-                qd_.drawStringAt(static_cast<int16_t>(r.left + 4), static_cast<int16_t>(y + 12), std::string(1, static_cast<char>(CHAR_CHECK_MARK)));
+
+            // Checkmarks for View, Label, Help, and Application Menu
+            bool checked = false;
+            if (openMenu_ == 3) {
+                checked = (i == 0 && !listView_) ||
+                          (listView_ && ((i == 1 && finderSortCol_ == FinderSortCol::Name) ||
+                                         (i == 2 && finderSortCol_ == FinderSortCol::Size) ||
+                                         (i == 3 && finderSortCol_ == FinderSortCol::Kind) ||
+                                         (i == 4 && finderSortCol_ == FinderSortCol::Label)));
+            } else if (openMenu_ == 4) {
+                checked = (i == curSelLbl);
+            } else if (openMenu_ == 6 && i == 2) {
+                checked = balloonHelpEnabled_;
+            } else if (openMenu_ == 7) {
+                if (i == 4) {
+                    checked = (!actW || actW->kind == DeskWinKind::FinderHD ||
+                               actW->kind == DeskWinKind::FinderVolume || actW->kind == DeskWinKind::FinderTrash);
+                } else if (i >= 5) {
+                    size_t wIdx = 0;
+                    for (const auto& w : windows_) {
+                        if (w.kind == DeskWinKind::EmptyTrashConfirm) continue;
+                        if (5 + wIdx == i) {
+                            checked = (actW && actW->id == w.id);
+                            break;
+                        }
+                        wIdx++;
+                    }
+                }
             }
-            qd_.drawStringAt(static_cast<int16_t>(r.left + 16), static_cast<int16_t>(y + 12), m.items[i]);
+
+            if (checked) {
+                qd_.drawStringAt(static_cast<int16_t>(r.left + 4), static_cast<int16_t>(y + 12),
+                                 std::string(1, static_cast<char>(CHAR_CHECK_MARK)));
+            }
+
+            // Classic System 7.5.5 Label color swatch box in Label menu!
+            int textX = r.left + 16;
+            if (openMenu_ == 4 && i >= 1 && i <= 7) {
+                MacRect swR = {static_cast<int16_t>(y + 3), static_cast<int16_t>(r.left + 16),
+                               static_cast<int16_t>(y + 13), static_cast<int16_t>(r.left + 26)};
+                if (qd_.colorMode()) qd_.fillRectRGB(swR, labelColor(static_cast<uint8_t>(i)));
+                else qd_.fillRect(swR, QuickDraw::PAT_GRAY);
+                qd_.frameRect(swR);
+                textX = r.left + 30;
+            }
+            qd_.drawStringAt(static_cast<int16_t>(textX), static_cast<int16_t>(y + 12), m.items[i]);
             qd_.state().txMode = srcOr;
             y += 16;
         }
@@ -1713,30 +2104,42 @@ void MacDesktop::renderContextMenu() {
 
 void MacDesktop::renderDesktopIcons() {
     qd_.state().txFont = FONT_GENEVA;
-    for (const auto& ic : desktopIcons_) {
-        if (qd_.colorMode()) {
-            const char* const* art = (ic.iconKind == 0) ? colorArtHardDisk()
-                                   : (ic.iconKind == 1 ? colorArtTrash() : colorArtFloppy());
-            qd_.drawColorIcon32(art, ic.x, ic.y, ic.selected);
-        } else {
-            const Icon32& bmp = (ic.iconKind == 0) ? iconHardDisk()
-                              : (ic.iconKind == 1 ? iconTrash() : iconFloppy());
-            qd_.drawIcon32(bmp.img, bmp.mask, ic.x, ic.y, ic.selected);
-        }
+    bool trashHover = (dragFinderActive_ || (dragIconIdx_ >= 0 && dragIconIdx_ < static_cast<int>(desktopIcons_.size()) &&
+                       desktopIcons_[dragIconIdx_].iconKind == 2)) &&
+                      isPointOverTrash(mousePos_.h, mousePos_.v);
+    for (size_t i = 0; i < desktopIcons_.size(); ++i) {
+        const auto& ic = desktopIcons_[i];
+        bool isTrash = (ic.iconKind == 1);
+        bool fullTrash = isTrash && !trashItems_.empty();
+        bool hi = ic.selected || (isTrash && trashHover);
+        uint8_t lbl = itemLabel(metaKeyForDesktopIcon(static_cast<int>(i)));
+
+        const char* const* art = (ic.iconKind == 0) ? colorArtHardDisk()
+                               : (isTrash ? (fullTrash ? colorArtTrashFull() : colorArtTrash()) : colorArtFloppy());
+        const Icon32& bmp = (ic.iconKind == 0) ? iconHardDisk()
+                          : (isTrash ? (fullTrash ? iconTrashFull() : iconTrash()) : iconFloppy());
+        drawTintedColorIcon32(qd_, art, bmp, ic.x, ic.y, hi, lbl);
 
         int lw = BitmapFonts::stringWidth(FONT_GENEVA, ic.label);
         int lx = ic.x + 16 - lw / 2;
         int ly = ic.y + 34;
         MacRect lblR = {static_cast<int16_t>(ly), static_cast<int16_t>(lx - 3),
                         static_cast<int16_t>(ly + 11), static_cast<int16_t>(lx + lw + 3)};
-        if (ic.selected) {
+        if (hi) {
             if (qd_.colorMode()) qd_.fillRectRGB(lblR, {42, 86, 178});
             else qd_.fillRect(lblR, QuickDraw::PAT_BLACK);
             qd_.state().txMode = srcBic;
             qd_.drawStringAt(static_cast<int16_t>(lx), static_cast<int16_t>(ly + 8), ic.label);
             qd_.state().txMode = srcOr;
         } else {
-            qd_.fillRect(lblR, QuickDraw::PAT_WHITE);
+            if (qd_.colorMode() && lbl >= 1 && lbl <= 7) {
+                RGBColor tc = labelColor(lbl);
+                qd_.fillRectRGB(lblR, {static_cast<uint8_t>((tc.r + 255 * 2) / 3),
+                                       static_cast<uint8_t>((tc.g + 255 * 2) / 3),
+                                       static_cast<uint8_t>((tc.b + 255 * 2) / 3)});
+            } else {
+                qd_.fillRect(lblR, QuickDraw::PAT_WHITE);
+            }
             qd_.state().txMode = srcOr;
             qd_.drawStringAt(static_cast<int16_t>(lx), static_cast<int16_t>(ly + 8), ic.label);
         }
@@ -1790,6 +2193,7 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
     switch (w.kind) {
         case DeskWinKind::FinderHD:
         case DeskWinKind::FinderVolume:
+        case DeskWinKind::FinderTrash:
             renderFinderWindow(w, active);
             break;
         case DeskWinKind::MacPaint:
@@ -1819,6 +2223,15 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
         case DeskWinKind::AboutMac:
             renderAboutMac(w);
             break;
+        case DeskWinKind::GetInfo:
+            renderGetInfo(w);
+            break;
+        case DeskWinKind::FindFile:
+            renderFindFile(w, active);
+            break;
+        case DeskWinKind::EmptyTrashConfirm:
+            renderEmptyTrashConfirm(w);
+            break;
     }
 
     qd_.resetClip();
@@ -1840,57 +2253,106 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
 void MacDesktop::renderFinderWindow(const DeskWindow& w, bool active) {
     (void)active;
     int width = w.rect.width();
-    int itemCount = (w.kind == DeskWinKind::FinderHD)
-        ? static_cast<int>(hdItems_.size())
-        : (w.volumeIndex >= 0 && w.volumeIndex < static_cast<int>(mountedVolumes_.size())
-           ? static_cast<int>(mountedVolumes_[w.volumeIndex].files.size()) : 0);
+    std::vector<int> order = sortedFinderIndicesForWindow(w);
+    int itemCount = static_cast<int>(order.size());
 
     // Classic Finder info bar below title bar
     qd_.penNormal();
     qd_.state().txFont = FONT_GENEVA;
     qd_.state().txMode = srcOr;
-    char hdr[96];
+    char hdr[112];
     if (w.kind == DeskWinKind::FinderHD) {
-        std::snprintf(hdr, sizeof(hdr), "%d items       3.4 MB in disk       640 K available", itemCount);
-    } else {
+        uint64_t totalB = 0;
+        for (const auto& it : hdItems_) totalB += it.sizeBytes;
+        std::snprintf(hdr, sizeof(hdr), "%d item%s      %s K in disk      6,912 K available",
+                      itemCount, itemCount == 1 ? "" : "s",
+                      formatWithCommas(std::max<uint64_t>(1, (totalB + 1023u) / 1024u)).c_str());
+    } else if (w.kind == DeskWinKind::FinderTrash) {
+        uint64_t totalB = 0;
+        for (const auto& it : trashItems_) totalB += it.sizeBytes;
+        std::snprintf(hdr, sizeof(hdr), "%d item%s in Trash      %s K",
+                      itemCount, itemCount == 1 ? "" : "s",
+                      formatWithCommas((totalB + 1023u) / 1024u).c_str());
+    } else if (w.volumeIndex >= 0 && w.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
         const auto& mv = mountedVolumes_[w.volumeIndex];
-        std::snprintf(hdr, sizeof(hdr), "%d items       %s (%u K)", itemCount, mv.format.c_str(), mv.totalBytes / 1024);
+        std::snprintf(hdr, sizeof(hdr), "%d item%s      %s (%s K)", itemCount, itemCount == 1 ? "" : "s",
+                      mv.format.c_str(), formatWithCommas(std::max<uint32_t>(1, mv.totalBytes / 1024)).c_str());
+    } else {
+        std::snprintf(hdr, sizeof(hdr), "0 items");
     }
     qd_.drawCenteredString({0, 0, 17, static_cast<int16_t>(width - 16)}, hdr);
     qd_.moveTo(0, 17); qd_.lineTo(static_cast<int16_t>(width - 16), 17);
     qd_.moveTo(0, 19); qd_.lineTo(static_cast<int16_t>(width - 16), 19);
 
-    // Clip scrollable file area strictly below the 20px Finder info bar
     MacRect savedClip = qd_.state().clipRect;
+
+    // Sortable System 7.5.5 List View column header bar (Name | Size | Kind | Label)
+    int bodyTopOffset = 20;
+    if (listView_) {
+        bodyTopOffset = 37;
+        MacRect hdrClip = savedClip;
+        hdrClip.top = std::max(hdrClip.top, static_cast<int16_t>(w.rect.top + 20));
+        hdrClip.bottom = std::min(hdrClip.bottom, static_cast<int16_t>(w.rect.top + 37));
+        qd_.setClipRect(hdrClip);
+        MacRect colBg = {20, 0, 36, static_cast<int16_t>(width - 16)};
+        if (qd_.colorMode()) qd_.fillRectRGB(colBg, {236, 236, 244});
+        else qd_.fillRect(colBg, QuickDraw::PAT_WHITE);
+
+        struct ColSpec { FinderSortCol col; const char* title; int x; };
+        static const ColSpec kCols[4] = {
+            {FinderSortCol::Name,  "Name",  14},
+            {FinderSortCol::Size,  "Size",  152},
+            {FinderSortCol::Kind,  "Kind",  208},
+            {FinderSortCol::Label, "Label", 310},
+        };
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txMode = srcOr;
+        for (const auto& cs : kCols) {
+            int cx = cs.x - w.scrollX;
+            bool isSort = (finderSortCol_ == cs.col);
+            std::string lbl = cs.title;
+            if (isSort) lbl += finderSortAsc_ ? " ^" : " v";
+            qd_.drawStringAt(static_cast<int16_t>(cx), 31, lbl);
+            if (isSort) {
+                int tw = BitmapFonts::stringWidth(FONT_GENEVA, cs.title);
+                qd_.moveTo(static_cast<int16_t>(cx), 33);
+                qd_.lineTo(static_cast<int16_t>(cx + tw), 33);
+            }
+        }
+        qd_.moveTo(0, 36); qd_.lineTo(static_cast<int16_t>(width - 16), 36);
+    }
+
+    // Clip scrollable file area strictly below info bar (and List View column header)
     MacRect bodyClip = savedClip;
-    bodyClip.top = std::max(bodyClip.top, static_cast<int16_t>(w.rect.top + 20));
+    bodyClip.top = std::max(bodyClip.top, static_cast<int16_t>(w.rect.top + bodyTopOffset));
     qd_.setClipRect(bodyClip);
 
-    auto drawEntry = [&](int idx, const std::string& name, int iconType, const std::string& kindLabel) {
-        bool sel = (w.selectedItem == idx);
+    auto drawEntry = [&](int displayIdx, int origIdx, const std::string& name, int iconType,
+                         const std::string& sizeLabel, const std::string& kindLabel,
+                         uint8_t labelIdx, bool locked) {
+        bool sel = w.selectedAll || (w.selectedItem == origIdx);
         if (!listView_) {
             int cols = std::max(1, (width - 24) / 92);
-            int col = idx % cols;
-            int row = idx / cols;
+            int col = displayIdx % cols;
+            int row = displayIdx / cols;
             int ix = 32 + col * 92;
             int iy = 30 + row * 64 - w.scrollY;
             if (iy + 52 < 18 || iy > w.rect.height() - 14) return;
 
-            if (qd_.colorMode()) {
-                const char* const* art = (iconType == 1) ? colorArtPaintApp()
-                                       : (iconType == 2) ? colorArtDocument()
-                                       : (iconType == 3) ? colorArt68kChip()
-                                       : colorArtAppDiamond();
-                qd_.drawColorIcon32(art, ix, iy, sel);
-            } else {
-                const Icon32& bmp = (iconType == 1) ? iconPaintApp()
-                                  : (iconType == 2) ? iconDocument()
-                                  : (iconType == 3) ? icon68kChip()
-                                  : iconAppDiamond();
-                qd_.drawIcon32(bmp.img, bmp.mask, ix, iy, sel);
-            }
+            const char* const* art = (iconType == 5) ? colorArtFolder()
+                                   : (iconType == 1) ? colorArtPaintApp()
+                                   : (iconType == 2) ? colorArtDocument()
+                                   : (iconType == 3) ? colorArt68kChip()
+                                   : colorArtAppDiamond();
+            const Icon32& bmp = (iconType == 5) ? iconFolder()
+                              : (iconType == 1) ? iconPaintApp()
+                              : (iconType == 2) ? iconDocument()
+                              : (iconType == 3) ? icon68kChip()
+                              : iconAppDiamond();
+            drawTintedColorIcon32(qd_, art, bmp, ix, iy, sel, labelIdx);
 
-            int lw = BitmapFonts::stringWidth(FONT_GENEVA, name);
+            std::string shown = locked ? (name + "*") : name;
+            int lw = BitmapFonts::stringWidth(FONT_GENEVA, shown);
             int lx = ix + 16 - lw / 2;
             int ly = iy + 34;
             MacRect lr = {static_cast<int16_t>(ly), static_cast<int16_t>(lx - 2),
@@ -1899,38 +2361,79 @@ void MacDesktop::renderFinderWindow(const DeskWindow& w, bool active) {
                 if (qd_.colorMode()) qd_.fillRectRGB(lr, {42, 86, 178});
                 else qd_.fillRect(lr, QuickDraw::PAT_BLACK);
                 qd_.state().txMode = srcBic;
-                qd_.drawStringAt(static_cast<int16_t>(lx), static_cast<int16_t>(ly + 8), name);
+                qd_.drawStringAt(static_cast<int16_t>(lx), static_cast<int16_t>(ly + 8), shown);
                 qd_.state().txMode = srcOr;
             } else {
-                qd_.drawStringAt(static_cast<int16_t>(lx), static_cast<int16_t>(ly + 8), name);
+                if (qd_.colorMode() && labelIdx >= 1 && labelIdx <= 7) {
+                    RGBColor tc = labelColor(labelIdx);
+                    qd_.fillRectRGB(lr, {static_cast<uint8_t>((tc.r + 255 * 2) / 3),
+                                         static_cast<uint8_t>((tc.g + 255 * 2) / 3),
+                                         static_cast<uint8_t>((tc.b + 255 * 2) / 3)});
+                }
+                qd_.drawStringAt(static_cast<int16_t>(lx), static_cast<int16_t>(ly + 8), shown);
             }
         } else {
-            int ry = 24 + idx * 16 - w.scrollY;
-            if (ry + 16 < 18 || ry > w.rect.height() - 14) return;
-            MacRect rowR = {static_cast<int16_t>(ry), 2, static_cast<int16_t>(ry + 15), static_cast<int16_t>(width - 18)};
+            int ry = 38 + displayIdx * 16 - w.scrollY;
+            if (ry + 16 < 36 || ry > w.rect.height() - 14) return;
+            MacRect rowR = {static_cast<int16_t>(ry), 1, static_cast<int16_t>(ry + 15), static_cast<int16_t>(width - 17)};
             if (sel) {
-                qd_.fillRect(rowR, QuickDraw::PAT_BLACK);
+                if (qd_.colorMode()) qd_.fillRectRGB(rowR, {42, 86, 178});
+                else qd_.fillRect(rowR, QuickDraw::PAT_BLACK);
                 qd_.state().txMode = srcBic;
             }
-            qd_.drawStringAt(static_cast<int16_t>(14 - w.scrollX), static_cast<int16_t>(ry + 11), name);
-            qd_.drawStringAt(static_cast<int16_t>(190 - w.scrollX), static_cast<int16_t>(ry + 11), kindLabel);
+            // Small label color dot at left of row if labeled
+            if (labelIdx >= 1 && labelIdx <= 7 && qd_.colorMode()) {
+                MacRect dot = {static_cast<int16_t>(ry + 4), static_cast<int16_t>(4 - w.scrollX),
+                               static_cast<int16_t>(ry + 11), static_cast<int16_t>(11 - w.scrollX)};
+                qd_.fillRectRGB(dot, labelColor(labelIdx));
+                qd_.frameRect(dot);
+            }
+            qd_.drawStringAt(static_cast<int16_t>(14 - w.scrollX), static_cast<int16_t>(ry + 11),
+                             locked ? (name + " [L]") : name);
+            qd_.drawStringAt(static_cast<int16_t>(152 - w.scrollX), static_cast<int16_t>(ry + 11), sizeLabel);
+            qd_.drawStringAt(static_cast<int16_t>(208 - w.scrollX), static_cast<int16_t>(ry + 11), kindLabel);
+            if (labelIdx >= 1 && labelIdx <= 7) {
+                if (!sel && qd_.colorMode()) qd_.setForeColor(labelColor(labelIdx));
+                qd_.drawStringAt(static_cast<int16_t>(310 - w.scrollX), static_cast<int16_t>(ry + 11), labelName(labelIdx));
+                qd_.setForeColor({0, 0, 0});
+            } else {
+                qd_.drawStringAt(static_cast<int16_t>(310 - w.scrollX), static_cast<int16_t>(ry + 11), "-");
+            }
             qd_.state().txMode = srcOr;
         }
     };
 
-    if (w.kind == DeskWinKind::FinderHD) {
-        for (size_t i = 0; i < hdItems_.size(); ++i) {
-            const char* kindStr = (hdItems_[i].iconType == 3) ? "68000 Application"
-                                : (hdItems_[i].iconType == 2) ? "Text Document" : "Application";
-            drawEntry(static_cast<int>(i), hdItems_[i].name, hdItems_[i].iconType, kindStr);
-        }
-    } else if (w.volumeIndex >= 0 && w.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
-        const auto& mv = mountedVolumes_[w.volumeIndex];
-        for (size_t i = 0; i < mv.files.size(); ++i) {
-            const auto& f = mv.files[i];
-            bool isApp = f.executable || (f.fileType == fourCC("APPL"));
-            drawEntry(static_cast<int>(i), f.name, isApp ? 3 : 2,
-                      isApp ? "68000 Application (+x)" : fourCCToString(f.fileType));
+    for (int d = 0; d < itemCount; ++d) {
+        int idx = order[static_cast<size_t>(d)];
+        if (w.kind == DeskWinKind::FinderHD) {
+            const auto& it = hdItems_[static_cast<size_t>(idx)];
+            const char* kindStr = it.isFolder ? "Folder"
+                                : (it.iconType == 3) ? "68000 Application"
+                                : (it.iconType == 2) ? "SimpleText document" : "Application";
+            std::string mkey = metaKeyForHDItem(idx);
+            drawEntry(d, idx, it.name, it.isFolder ? 5 : it.iconType,
+                      formatSizeK(it.sizeBytes, it.isFolder), kindStr,
+                      itemLabel(mkey), itemLocked(mkey));
+        } else if (w.kind == DeskWinKind::FinderTrash) {
+            const auto& it = trashItems_[static_cast<size_t>(idx)];
+            const char* kindStr = it.isFolder ? "Folder"
+                                : (it.fileType == fourCC("APPL")) ? "Application" : "Document";
+            std::string mkey = metaKeyForTrashItem(idx);
+            drawEntry(d, idx, it.name, it.isFolder ? 5 : it.iconType,
+                      formatSizeK(it.sizeBytes, it.isFolder), kindStr,
+                      itemLabel(mkey), itemLocked(mkey));
+        } else if (w.volumeIndex >= 0 && w.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
+            const auto& mv = mountedVolumes_[w.volumeIndex];
+            const auto& f = mv.files[static_cast<size_t>(idx)];
+            bool isApp = !f.isFolder && (f.executable || (f.fileType == fourCC("APPL")));
+            uint32_t sz = static_cast<uint32_t>(f.dataFork.size() + f.resourceFork.size());
+            std::string kindStr = f.isFolder ? "Folder"
+                                : isApp ? "Application (+x)"
+                                : (f.fileType == fourCC("TEXT") ? "Text Document" : fourCCToString(f.fileType));
+            std::string mkey = metaKeyForVolumeFile(w.volumeIndex, idx);
+            drawEntry(d, idx, f.name, f.isFolder ? 5 : (isApp ? 3 : 2),
+                      formatSizeK(sz, f.isFolder), kindStr,
+                      itemLabel(mkey), itemLocked(mkey));
         }
     }
     qd_.setClipRect(savedClip);
@@ -2387,42 +2890,474 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
     qd_.drawStringAt(14, 164, dispInfo);
 }
 
-void MacDesktop::renderAboutMac(const DeskWindow& w) {
-    (void)w;
-    qd_.penNormal();
-    qd_.drawMacOSLogo32(18, 14);
-    qd_.state().txFont = FONT_CHICAGO;
-    if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
-    qd_.drawStringAt(64, 26, "Mac OS 7.5.5");
-    qd_.setForeColor({0, 0, 0});
-    qd_.state().txFont = FONT_GENEVA;
-    qd_.drawStringAt(64, 42, qd_.colorMode()
-        ? "System Software 7.5.5 (Color QuickDraw HLE)"
-        : "System Software 7.5.5 (1-bit Monochrome HLE)");
-    qd_.drawStringAt(64, 56, "Motorola 68000 CPU + Built-in Toolbox ROM");
+MemoryReport MacDesktop::computeMemoryReport() const {
+    MemoryReport rep;
+    rep.builtInK = RAM_SIZE / 1024u; // 8,192 K
+    rep.totalK = RAM_SIZE / 1024u;
 
-    qd_.moveTo(12, 72); qd_.lineTo(298, 72);
+    uint32_t heapUsedK = mem_.usedMem() / 1024u;
+    uint32_t volK = static_cast<uint32_t>(mountedVolumes_.size()) * 64u;
+    uint32_t sysAllocK = 1280u + volK;
+    uint32_t sysUsedK = std::clamp<uint32_t>(768u + heapUsedK + static_cast<uint32_t>(mountedVolumes_.size()) * 44u,
+                                             512u, sysAllocK - 48u);
+    rep.entries.push_back({"System Software", sysAllocK, sysUsedK, true});
 
-    qd_.state().txFont = FONT_GENEVA;
-    qd_.drawStringAt(16, 90, "Built-in Memory: 4,096 K");
-    qd_.drawStringAt(16, 106, "System Software 7.5.5: 640 K");
-    MacRect bar = {96, 174, 108, 288};
-    qd_.frameRect(bar);
-    if (qd_.colorMode()) {
-        qd_.fillRectRGB({98, 176, 106, 224}, {136, 174, 232});
-        qd_.fillRectRGB({98, 176, 106, 200}, { 44,  92, 192});
-    } else {
-        qd_.fillRect({98, 176, 106, 224}, QuickDraw::PAT_GRAY);
-        qd_.fillRect({98, 176, 106, 200}, QuickDraw::PAT_BLACK);
+    uint32_t finderUsedK = std::clamp<uint32_t>(264u + static_cast<uint32_t>(windows_.size()) * 28u, 256u, 480u);
+    rep.entries.push_back({"Finder", 512u, finderUsedK, false});
+
+    auto addUniqueApp = [&](const std::string& name, uint32_t allocK, uint32_t usedK) {
+        for (const auto& e : rep.entries) {
+            if (e.name == name) return;
+        }
+        rep.entries.push_back({name, allocK, std::min(usedK, allocK), false});
+    };
+
+    for (const auto& w : windows_) {
+        switch (w.kind) {
+            case DeskWinKind::WebBrowser:
+                addUniqueApp("MacWeb 7.5", 1536u, 1120u + std::min<uint32_t>(320u, static_cast<uint32_t>(tb_.webEngine().loadedImageCount()) * 24u));
+                break;
+            case DeskWinKind::MacPaint:
+                addUniqueApp("MacPaint", 512u, 340u);
+                break;
+            case DeskWinKind::TeachText:
+                addUniqueApp("SimpleText", 384u, 224u + static_cast<uint32_t>(textDoc_.size() / 1024u));
+                break;
+            case DeskWinKind::Stickies:
+                addUniqueApp("Stickies", 256u, 148u);
+                break;
+            case DeskWinKind::FindFile:
+                addUniqueApp("Find File", 320u, 192u);
+                break;
+            case DeskWinKind::Calculator:
+            case DeskWinKind::NotePad:
+            case DeskWinKind::Puzzle:
+                addUniqueApp("Desk Accessories", 256u, 160u);
+                break;
+            default:
+                break;
+        }
     }
 
-    qd_.drawStringAt(16, 124, "Largest Unused Block: 3,456 K");
-    qd_.drawButton({136, 116, 156, 194}, "OK", true);
+    if (ppcTb_.isAppRunning()) {
+        uint32_t appAlloc = 2048u;
+        uint32_t appUsed = std::clamp<uint32_t>(512u + heapUsedK, 512u, appAlloc - 64u);
+        addUniqueApp(ppcTb_.currentAppName() + " (PPC)", appAlloc, appUsed);
+    } else if (tb_.isAppRunning()) {
+        uint32_t appAlloc = 1536u;
+        uint32_t appUsed = std::clamp<uint32_t>(384u + heapUsedK, 384u, appAlloc - 64u);
+        addUniqueApp(tb_.currentAppName() + " (68k)", appAlloc, appUsed);
+    }
+
+    uint32_t sumAlloc = 0;
+    for (const auto& e : rep.entries) sumAlloc += e.allocK;
+    rep.largestUnusedK = (sumAlloc < rep.totalK) ? (rep.totalK - sumAlloc) : 0u;
+    return rep;
+}
+
+void MacDesktop::renderAboutMac(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    MemoryReport rep = computeMemoryReport();
+
+    qd_.penNormal();
+    qd_.drawMacOSLogo32(16, 12);
+    qd_.state().txFont = FONT_CHICAGO;
+    if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
+    qd_.drawStringAt(60, 24, "Mac OS 7.5.5");
+    qd_.setForeColor({0, 0, 0});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(60, 38, "System Software 7.5.5  (ROM-Free 68k + PowerPC HLE)");
+
+    // Authentic System 7.5.5 memory summary block (Built-in / Total / Largest Unused Block)
+    qd_.drawStringAt(16, 58, "Built-in Memory:");
+    qd_.drawStringAt(154, 58, formatWithCommas(rep.builtInK) + " K");
+    qd_.drawStringAt(16, 71, "Total Memory:");
+    qd_.drawStringAt(154, 71, formatWithCommas(rep.totalK) + " K");
+    qd_.drawStringAt(16, 84, "Largest Unused Block:");
+    qd_.drawStringAt(154, 84, formatWithCommas(rep.largestUnusedK) + " K");
+
+    qd_.moveTo(10, 92); qd_.lineTo(static_cast<int16_t>(width - 12), 92);
+
+    // Classic System 7.5.5 memory bar box
+    MacRect listBox = {98, 12, static_cast<int16_t>(height - 38), static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) qd_.fillRectRGB(listBox, {250, 250, 255});
+    else qd_.fillRect(listBox, QuickDraw::PAT_WHITE);
+    qd_.frameRect(listBox);
+
+    int barMaxX = listBox.right - 10;
+    int barX = 186;
+    int maxBarW = std::max(40, barMaxX - barX);
+    int rowY = listBox.top + 8;
+    for (const auto& e : rep.entries) {
+        if (rowY + 14 > listBox.bottom - 4) break;
+        std::string nm = e.name;
+        if (nm.size() > 18) nm = nm.substr(0, 17) + ".";
+        qd_.drawStringAt(static_cast<int16_t>(listBox.left + 8), static_cast<int16_t>(rowY + 9), nm);
+        std::string szStr = formatWithCommas(e.allocK) + " K";
+        int sw = BitmapFonts::stringWidth(FONT_GENEVA, szStr);
+        qd_.drawStringAt(static_cast<int16_t>(barX - sw - 8), static_cast<int16_t>(rowY + 9), szStr);
+
+        // Bar width proportional to total 8,192 K RAM!
+        int allocW = std::clamp<int>(static_cast<int>((static_cast<uint64_t>(e.allocK) * maxBarW) / std::max<uint32_t>(1, rep.totalK)), 10, maxBarW);
+        int usedW  = std::clamp<int>(static_cast<int>((static_cast<uint64_t>(e.usedK) * allocW) / std::max<uint32_t>(1, e.allocK)), 4, allocW);
+
+        MacRect outerBar = {static_cast<int16_t>(rowY), static_cast<int16_t>(barX),
+                            static_cast<int16_t>(rowY + 11), static_cast<int16_t>(barX + allocW)};
+        MacRect usedBar  = {static_cast<int16_t>(rowY + 1), static_cast<int16_t>(barX + 1),
+                            static_cast<int16_t>(rowY + 10), static_cast<int16_t>(barX + usedW)};
+        if (qd_.colorMode()) {
+            qd_.fillRectRGB(outerBar, e.isSystem ? RGBColor{164, 194, 240} : RGBColor{188, 212, 244});
+            qd_.fillRectRGB(usedBar,  e.isSystem ? RGBColor{ 44,  92, 192} : RGBColor{ 64, 128, 204});
+        } else {
+            qd_.fillRect(outerBar, QuickDraw::PAT_LTGRAY);
+            qd_.fillRect(usedBar, QuickDraw::PAT_BLACK);
+        }
+        qd_.frameRect(outerBar);
+        rowY += 18;
+    }
+
+    int16_t okL = static_cast<int16_t>((width - 78) / 2);
+    int16_t okT = static_cast<int16_t>(height - 29);
+    qd_.drawButton({okT, okL, static_cast<int16_t>(okT + 20), static_cast<int16_t>(okL + 78)}, "OK", true);
+}
+
+void MacDesktop::renderGetInfo(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    const auto& t = getInfoTarget_;
+    uint8_t lbl = itemLabel(t.metaKey);
+    bool locked = itemLocked(t.metaKey);
+
+    // Top header: 32x32 icon + bold Chicago item name
+    if (t.isDesktopIcon) {
+        const char* const* art = (t.desktopIconKind == 0) ? colorArtHardDisk()
+                               : (t.desktopIconKind == 1 ? (trashItems_.empty() ? colorArtTrash() : colorArtTrashFull()) : colorArtFloppy());
+        const Icon32& bmp = (t.desktopIconKind == 0) ? iconHardDisk()
+                          : (t.desktopIconKind == 1 ? (trashItems_.empty() ? iconTrash() : iconTrashFull()) : iconFloppy());
+        drawTintedColorIcon32(qd_, art, bmp, 16, 10, false, lbl);
+    } else {
+        const char* const* art = t.isFolder ? colorArtFolder()
+                               : (t.iconType == 1) ? colorArtPaintApp()
+                               : (t.iconType == 2) ? colorArtDocument()
+                               : (t.iconType == 3) ? colorArt68kChip()
+                               : colorArtAppDiamond();
+        const Icon32& bmp = t.isFolder ? iconFolder()
+                          : (t.iconType == 1) ? iconPaintApp()
+                          : (t.iconType == 2) ? iconDocument()
+                          : (t.iconType == 3) ? icon68kChip()
+                          : iconAppDiamond();
+        drawTintedColorIcon32(qd_, art, bmp, 16, 10, false, lbl);
+    }
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = srcOr;
+    qd_.drawStringAt(58, 28, t.name.empty() ? "Untitled" : t.name);
+
+    qd_.moveTo(10, 48); qd_.lineTo(static_cast<int16_t>(width - 12), 48);
+
+    // Metadata rows
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(16, 64, "Kind:");
+    qd_.drawStringAt(84, 64, t.kind);
+
+    uint32_t totalB = t.dataBytes + t.rsrcBytes;
+    std::string sizeDesc = t.isFolder ? "Folder"
+        : (formatSizeK(totalB, false) + " (" + formatWithCommas(totalB) + " bytes)");
+    qd_.drawStringAt(16, 78, "Size:");
+    qd_.drawStringAt(84, 78, sizeDesc);
+
+    qd_.drawStringAt(16, 92, "Where:");
+    qd_.drawStringAt(84, 92, t.where);
+
+    std::string typeStr = t.fileType ? fourCCToString(t.fileType) : "----";
+    std::string creatStr = t.creator ? fourCCToString(t.creator) : "----";
+    qd_.drawStringAt(16, 106, "Type/Creat:");
+    qd_.drawStringAt(84, 106, "'" + typeStr + "' / '" + creatStr + "'");
+
+    // Label row + clickable swatch cycle
+    qd_.drawStringAt(16, 120, "Label:");
+    if (lbl >= 1 && lbl <= 7 && qd_.colorMode()) {
+        MacRect sw = {112, 84, 122, 96};
+        qd_.fillRectRGB(sw, labelColor(lbl));
+        qd_.frameRect(sw);
+        qd_.drawStringAt(102, 120, labelName(lbl));
+    } else {
+        qd_.drawStringAt(84, 120, labelName(lbl));
+    }
+
+    qd_.moveTo(10, 129); qd_.lineTo(static_cast<int16_t>(width - 12), 129);
+
+    // Classic Comments box
+    qd_.drawStringAt(16, 143, "Comments:");
+    MacRect commBox = {147, 16, 179, static_cast<int16_t>(width - 16)};
+    qd_.fillRect(commBox, QuickDraw::PAT_WHITE);
+    qd_.frameRect(commBox);
+    char forkNote[96];
+    std::snprintf(forkNote, sizeof(forkNote), "Data: %s B  |  Rsrc: %s B",
+                  formatWithCommas(t.dataBytes).c_str(), formatWithCommas(t.rsrcBytes).c_str());
+    qd_.drawStringAt(22, 164, forkNote);
+
+    // Memory Requirements box for 'APPL' items
+    if (t.isApp) {
+        MacRect memBox = {186, 16, 232, static_cast<int16_t>(width - 16)};
+        if (qd_.colorMode()) qd_.fillRectRGB(memBox, {242, 244, 252});
+        else qd_.fillRect(memBox, QuickDraw::PAT_WHITE);
+        qd_.frameRect(memBox);
+        qd_.drawStringAt(22, 198, "Memory Requirements:");
+        qd_.drawStringAt(26, 211, "Suggested: 1,024 K   Minimum: 512 K");
+        qd_.drawStringAt(26, 224, "Preferred: 1,024 K");
+    }
+
+    // Authentic clickable Locked checkbox at bottom-left
+    int16_t lockY = static_cast<int16_t>(height - 22);
+    qd_.drawCheckbox(16, lockY, "Locked", locked);
+}
+
+void MacDesktop::renderFindFile(const DeskWindow& w, bool active) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    // Header band (Mac OS 7.5.5 Find File platinum look)
+    MacRect topBand = {0, 0, 56, static_cast<int16_t>(width)};
+    if (qd_.colorMode()) qd_.fillRectRGB(topBand, {232, 234, 244});
+    else qd_.fillRect(topBand, QuickDraw::PAT_LTGRAY);
+    qd_.moveTo(0, 56); qd_.lineTo(static_cast<int16_t>(width), 56);
+
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.state().txMode = srcOr;
+    qd_.drawStringAt(12, 16, "Find items on all mounted disks whose name contains:");
+
+    // Editable query input box
+    MacRect qBox = {24, 12, 44, static_cast<int16_t>(width - 82)};
+    qd_.fillRect(qBox, QuickDraw::PAT_WHITE);
+    qd_.frameRect(qBox);
+    if (qd_.colorMode()) {
+        qd_.setForeColor({44, 92, 196});
+        qd_.frameRect({23, 11, 45, static_cast<int16_t>(width - 81)});
+        qd_.setForeColor({0, 0, 0});
+    }
+    std::string shownQ = findQuery_;
+    size_t cur = std::min(findQueryCursor_, shownQ.size());
+    if (active && ((frameCount_ / 20) & 1) == 0) {
+        shownQ.insert(cur, 1, '|');
+    }
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(18, 38, shownQ);
+
+    // Default Find button
+    qd_.drawButton({24, static_cast<int16_t>(width - 74), 44, static_cast<int16_t>(width - 12)}, "Find", true);
+
+    // Results summary line
+    qd_.state().txFont = FONT_GENEVA;
+    char summary[96];
+    if (!findExecuted_) {
+        std::snprintf(summary, sizeof(summary), "Type a name and press Return or click Find.");
+    } else {
+        std::snprintf(summary, sizeof(summary), "Items Found: %zu", findResults_.size());
+    }
+    qd_.drawStringAt(12, 70, summary);
+
+    // Results list box
+    MacRect resBox = {76, 12, static_cast<int16_t>(height - 32), static_cast<int16_t>(width - 12)};
+    qd_.fillRect(resBox, QuickDraw::PAT_WHITE);
+    qd_.frameRect(resBox);
+
+    MacRect savedClip = qd_.state().clipRect;
+    MacRect rClip = {
+        static_cast<int16_t>(std::max<int>(savedClip.top, w.rect.top + resBox.top + 1)),
+        static_cast<int16_t>(std::max<int>(savedClip.left, w.rect.left + resBox.left + 1)),
+        static_cast<int16_t>(std::min<int>(savedClip.bottom, w.rect.top + resBox.bottom - 1)),
+        static_cast<int16_t>(std::min<int>(savedClip.right, w.rect.left + resBox.right - 1))
+    };
+    qd_.setClipRect(rClip);
+
+    for (size_t i = 0; i < findResults_.size(); ++i) {
+        int ry = resBox.top + 2 + static_cast<int>(i) * 16 - findScrollY_;
+        if (ry + 16 < resBox.top || ry > resBox.bottom) continue;
+        const auto& fr = findResults_[i];
+        bool sel = (static_cast<int>(i) == findSelectedResult_);
+        MacRect rowR = {static_cast<int16_t>(ry), static_cast<int16_t>(resBox.left + 1),
+                        static_cast<int16_t>(ry + 15), static_cast<int16_t>(resBox.right - 1)};
+        if (sel) {
+            if (qd_.colorMode()) qd_.fillRectRGB(rowR, {42, 86, 178});
+            else qd_.fillRect(rowR, QuickDraw::PAT_BLACK);
+            qd_.state().txMode = srcBic;
+        }
+        qd_.drawStringAt(static_cast<int16_t>(resBox.left + 8), static_cast<int16_t>(ry + 11), fr.name);
+        qd_.drawStringAt(static_cast<int16_t>(resBox.left + 150), static_cast<int16_t>(ry + 11), fr.where);
+        qd_.drawStringAt(static_cast<int16_t>(resBox.left + 258), static_cast<int16_t>(ry + 11), fr.kind);
+        qd_.state().txMode = srcOr;
+    }
+    qd_.setClipRect(savedClip);
+
+    // Bottom action buttons: Open & Get Info
+    int16_t btnY = static_cast<int16_t>(height - 26);
+    qd_.drawButton({btnY, 12, static_cast<int16_t>(btnY + 20), 86}, "Open", false);
+    qd_.drawButton({btnY, 94, static_cast<int16_t>(btnY + 20), 178}, "Get Info", false);
+}
+
+void MacDesktop::renderEmptyTrashConfirm(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.drawColorIcon32(colorArtTrashFull(), 16, 16, false);
+    else qd_.drawIcon32(iconTrashFull().img, iconTrashFull().mask, 16, 16, false);
+
+    uint64_t totalB = 0;
+    for (const auto& it : trashItems_) totalB += it.sizeBytes;
+    char line1[128];
+    std::snprintf(line1, sizeof(line1), "The Trash contains %zu item%s (%s K).",
+                  trashItems_.size(), trashItems_.size() == 1 ? "" : "s",
+                  formatWithCommas(std::max<uint64_t>(1, (totalB + 1023u) / 1024u)).c_str());
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = srcOr;
+    qd_.drawStringAt(60, 28, "Empty Trash");
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(60, 46, line1);
+    qd_.drawStringAt(60, 60, "Are you sure you want to permanently");
+    qd_.drawStringAt(60, 73, "remove the items in the Trash?");
+
+    int16_t btnY = static_cast<int16_t>(height - 28);
+    qd_.drawButton({btnY, static_cast<int16_t>(width - 170), static_cast<int16_t>(btnY + 20), static_cast<int16_t>(width - 96)}, "Cancel", false);
+    qd_.drawButton({btnY, static_cast<int16_t>(width - 86), static_cast<int16_t>(btnY + 20), static_cast<int16_t>(width - 14)}, "OK", true);
+}
+
+void MacDesktop::renderDragPreview() {
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+    int cx = mousePos_.h - 16;
+    int cy = mousePos_.v - 16;
+    MacRect r = {static_cast<int16_t>(cy), static_cast<int16_t>(cx),
+                 static_cast<int16_t>(cy + 32), static_cast<int16_t>(cx + 32)};
+    qd_.state().penPat = QuickDraw::PAT_GRAY;
+    qd_.frameRect(r);
+    qd_.penNormal();
+}
+
+std::string MacDesktop::balloonTextAt(int x, int y) const {
+    int sw = qd_.screenWidth();
+    if (y < 20) {
+        if (x >= sw - 44 && x < sw - 26) return "Help Menu: Turn Mac OS 7.5.5 Balloon Help on or off.";
+        if (x >= sw - 25) return "Application Menu: Hide Finder, hide other apps, or switch windows.";
+        if (x < 34) return "Apple Menu: Open About This Macintosh, Find File, and Desk Accessories.";
+        if (x < 72) return "File Menu: Create folders, open items, Get Info (Cmd+I), or Find (Cmd+F).";
+        if (x < 110) return "Edit Menu: Cut, Copy, Paste, Clear, or Select All (Cmd+A).";
+        if (x < 154) return "View Menu: View Finder windows by Icon or sorted by Name, Size, Kind, or Label.";
+        if (x < 202) return "Label Menu: Tint selected items with 7 classic System 7.5.5 colors.";
+        if (x < 262) return "Special Menu: Clean Up Window/Desktop, Empty Trash, or Restart.";
+        return "Menu Bar: Click a menu title to see available Mac OS 7.5.5 commands.";
+    }
+
+    int stripTop = qd_.screenHeight() - 26;
+    int stripW = controlStripExpanded_ ? 310 : 24;
+    if (x >= 0 && x < stripW && y >= stripTop && y < stripTop + 22) {
+        return "Control Strip: Quick toggles for Color/Mono, Desktop Pattern, Stickies, MacWeb & HiRes.";
+    }
+
+    for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+        const auto& w = windows_[i];
+        if (!w.visible) continue;
+        int titleH = (w.kind == DeskWinKind::Calculator) ? 18 : 19;
+        MacRect full = {static_cast<int16_t>(w.rect.top - titleH), w.rect.left,
+                        w.shaded ? w.rect.top : w.rect.bottom, w.rect.right};
+        if (!full.contains(x, y)) continue;
+        if (y < w.rect.top) {
+            MacRect closeBox = {static_cast<int16_t>(w.rect.top - titleH + 3), static_cast<int16_t>(w.rect.left + 7),
+                                static_cast<int16_t>(w.rect.top - 3), static_cast<int16_t>(w.rect.left + 21)};
+            MacRect zoomBox  = {static_cast<int16_t>(w.rect.top - titleH + 3), static_cast<int16_t>(w.rect.right - 21),
+                                static_cast<int16_t>(w.rect.top - 3), static_cast<int16_t>(w.rect.right - 7)};
+            if (w.hasClose && closeBox.contains(x, y)) return "Close Box: Click here to close '" + w.title + "'.";
+            if (w.hasZoom && zoomBox.contains(x, y)) return "Zoom Box: Toggle between standard and custom window sizes.";
+            return "Title Bar: Drag to move '" + w.title + "', or double-click for WindowShade.";
+        }
+        if (!w.shaded && windowHasGrowBox(w) && windowGrowRect(w).contains(x, y)) {
+            return "Size Box: Drag this corner to resize '" + w.title + "' smoothly.";
+        }
+        if (!w.shaded && windowHasVScrollBar(w) && windowVScrollRect(w).contains(x, y)) {
+            return "Vertical Scroll Bar: Click arrows or drag thumb to scroll vertically.";
+        }
+        if (!w.shaded && windowHasHScrollBar(w) && windowHScrollRect(w).contains(x, y)) {
+            return "Horizontal Scroll Bar: Scroll horizontally to reveal extra columns.";
+        }
+        if (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume) {
+            return "Finder Window: Double-click to open, Cmd+I for Get Info, or drag items to Trash.";
+        }
+        return w.title + ": Active Mac OS 7.5.5 window.";
+    }
+
+    for (const auto& ic : desktopIcons_) {
+        MacRect ir = {static_cast<int16_t>(ic.y), static_cast<int16_t>(ic.x - 10),
+                      static_cast<int16_t>(ic.y + 46), static_cast<int16_t>(ic.x + 42)};
+        if (ir.contains(x, y)) {
+            if (ic.iconKind == 0) return "Macintosh HD: Startup disk containing System 7.5.5 apps and documents.";
+            if (ic.iconKind == 1) return "Trash: Drag files here to discard, or drag disks here to eject.";
+            return ic.label + ": Mounted Classic Mac volume. Double-click to open or drag to Trash to eject.";
+        }
+    }
+    return "Mac OS 7.5.5 Desktop: Press Cmd+F to Find File or Cmd+I for Get Info.";
+}
+
+void MacDesktop::renderBalloonHelp() {
+    std::string tip = balloonTextAt(mousePos_.h, mousePos_.v);
+    if (tip.empty()) return;
+
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+    qd_.state().txFont = FONT_GENEVA;
+
+    // Word-wrap into lines <= 220px wide
+    std::vector<std::string> lines;
+    std::string cur;
+    size_t pos = 0;
+    while (pos < tip.size()) {
+        size_t sp = tip.find(' ', pos);
+        std::string word = (sp == std::string::npos) ? tip.substr(pos) : tip.substr(pos, sp - pos);
+        std::string cand = cur.empty() ? word : (cur + " " + word);
+        if (!cur.empty() && BitmapFonts::stringWidth(FONT_GENEVA, cand) > 216) {
+            lines.push_back(cur);
+            cur = word;
+        } else {
+            cur = cand;
+        }
+        if (sp == std::string::npos) break;
+        pos = sp + 1;
+    }
+    if (!cur.empty()) lines.push_back(cur);
+
+    int maxW = 80;
+    for (const auto& ln : lines) maxW = std::max(maxW, BitmapFonts::stringWidth(FONT_GENEVA, ln));
+    int bw = maxW + 18;
+    int bh = static_cast<int>(lines.size()) * 12 + 12;
+
+    int bx = std::clamp(static_cast<int>(mousePos_.h) + 12, 6, std::max(6, qd_.screenWidth() - bw - 8));
+    int by = static_cast<int>(mousePos_.v) + 16;
+    if (by + bh > qd_.screenHeight() - 8) by = std::max(22, static_cast<int>(mousePos_.v) - bh - 12);
+
+    MacRect br = {static_cast<int16_t>(by), static_cast<int16_t>(bx),
+                  static_cast<int16_t>(by + bh), static_cast<int16_t>(bx + bw)};
+    qd_.fillRoundRect({static_cast<int16_t>(br.top + 2), static_cast<int16_t>(br.left + 2),
+                       static_cast<int16_t>(br.bottom + 2), static_cast<int16_t>(br.right + 2)}, 10, 10, QuickDraw::PAT_GRAY);
+    if (qd_.colorMode()) qd_.fillRoundRect(br, 10, 10, QuickDraw::PAT_WHITE);
+    else qd_.fillRoundRect(br, 10, 10, QuickDraw::PAT_WHITE);
+    qd_.frameRoundRect(br, 10, 10);
+
+    qd_.state().txMode = srcOr;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        qd_.drawStringAt(static_cast<int16_t>(br.left + 9), static_cast<int16_t>(br.top + 13 + static_cast<int>(i) * 12), lines[i]);
+    }
 }
 
 void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
     if (menuIdx == 0) { // Apple Menu
-        if (itemIdx == 0) openOrFocusWindow(DeskWinKind::AboutMac, "About This Macintosh", {78, 100, 246, 412});
+        if (itemIdx == 0) openOrFocusWindow(DeskWinKind::AboutMac, "About This Macintosh", defaultRectForKind(DeskWinKind::AboutMac));
         else if (itemIdx == 2) {
             webUrlInput_ = tb_.webEngine().currentUrl();
             openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", defaultRectForKind(DeskWinKind::WebBrowser));
@@ -2433,6 +3368,7 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
         else if (itemIdx == 6) openOrFocusWindow(DeskWinKind::Stickies, "Stickies", {96, 270, 244, 466});
         else if (itemIdx == 7) openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - " + textDocTitle_, defaultRectForKind(DeskWinKind::TeachText));
         else if (itemIdx == 9) openOrFocusWindow(DeskWinKind::ControlPanel, "Control Panels", defaultRectForKind(DeskWinKind::ControlPanel));
+        else if (itemIdx == 10) openFindFile();
     } else if (menuIdx == 1) { // File Menu
         if (itemIdx == 0) {
             textDocTitle_ = "Untitled";
@@ -2442,16 +3378,18 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
             textCursor_ = 0;
             openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - Untitled", defaultRectForKind(DeskWinKind::TeachText));
         } else if (itemIdx == 1) {
-            if (auto* tw = topWindow()) {
-                if (tw->kind == DeskWinKind::FinderHD && tw->selectedItem >= 0 && tw->selectedItem < static_cast<int>(hdItems_.size())) {
-                    launchHDItem(hdItems_[tw->selectedItem]);
-                }
-            }
+            createNewFolderInActiveFinder();
         } else if (itemIdx == 2) {
+            openSelectedInFinderOrDesktop();
+        } else if (itemIdx == 3) {
             if (auto* tw = topWindow()) closeWindow(tw->id);
-        } else if (itemIdx == 4) {
-            launchBuiltin68kApp("bounce");
         } else if (itemIdx == 5) {
+            openGetInfoForSelection();
+        } else if (itemIdx == 6) {
+            openFindFile();
+        } else if (itemIdx == 8) {
+            launchBuiltin68kApp("bounce");
+        } else if (itemIdx == 9) {
             launchBuiltin68kApp("qd");
         }
     } else if (menuIdx == 2) { // Edit Menu
@@ -2461,6 +3399,14 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
             copyToHostClipboard();
         } else if (itemIdx == 4) {
             pasteFromHostClipboard();
+        } else if (itemIdx == 7) { // Select All
+            if (auto* tw = topWindow()) {
+                if (tw->kind == DeskWinKind::FinderHD || tw->kind == DeskWinKind::FinderVolume ||
+                    tw->kind == DeskWinKind::FinderTrash) {
+                    tw->selectedAll = true;
+                    showToast("Selected all items.");
+                }
+            }
         } else if (auto* tw = topWindow()) {
             if (tw->kind == DeskWinKind::MacPaint) {
                 if (itemIdx == 0) paintCanvas_ = paintUndo_;
@@ -2477,22 +3423,87 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
             }
         }
     } else if (menuIdx == 3) { // View Menu
-        if (itemIdx == 0) listView_ = false;
-        else if (itemIdx == 1) listView_ = true;
-    } else if (menuIdx == 4) { // Label Menu (System 7.5.5)
-        const char* lblNames[5] = {"None", "Essential", "Hot", "Cool", "Personal"};
-        if (itemIdx >= 0 && itemIdx < 5) {
-            showToast(std::string("Label set to: ") + lblNames[itemIdx]);
+        if (itemIdx == 0) {
+            listView_ = false;
+        } else if (itemIdx >= 1 && itemIdx <= 4) {
+            bool wasList = listView_;
+            listView_ = true;
+            FinderSortCol col = static_cast<FinderSortCol>(itemIdx - 1);
+            if (wasList && finderSortCol_ == col) finderSortAsc_ = !finderSortAsc_;
+            else { finderSortCol_ = col; finderSortAsc_ = true; }
+        }
+        for (auto& w : windows_) {
+            if (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
+                w.kind == DeskWinKind::FinderTrash) {
+                setWindowScrollY(w, w.scrollY);
+                setWindowScrollX(w, w.scrollX);
+            }
+        }
+    } else if (menuIdx == 4) { // Label Menu (7 classic System 7.5.5 tint colors)
+        if (itemIdx >= 0 && itemIdx < 8) {
+            applyLabelToSelection(static_cast<uint8_t>(itemIdx));
         }
     } else if (menuIdx == 5) { // Special Menu
-        if (itemIdx == 0) {
+        if (itemIdx == 0) { // Clean Up Window
+            if (auto* tw = topWindow(); tw && (tw->kind == DeskWinKind::FinderHD ||
+                tw->kind == DeskWinKind::FinderVolume || tw->kind == DeskWinKind::FinderTrash)) {
+                tw->scrollY = 0;
+                tw->scrollX = 0;
+                showToast("Window cleaned up.");
+            } else {
+                showToast("No Finder window active to clean up.");
+            }
+        } else if (itemIdx == 1) { // Clean Up Desktop
             repositionDesktopIconsForScreen();
             showToast("Desktop cleaned up.");
-        } else if (itemIdx == 1) {
-            showToast("The Trash is empty.");
-            if (onBeep) onBeep();
-        } else if (itemIdx == 3) {
+        } else if (itemIdx == 2) { // Empty Trash...
+            requestEmptyTrash();
+        } else if (itemIdx == 4) { // Restart
             reset(false);
+        }
+    } else if (menuIdx == 6) { // Balloon Help (?) Menu
+        if (itemIdx == 0) {
+            showToast("Mac OS 7.5.5 Balloon Help: Point at any menu, icon, or window control.");
+        } else if (itemIdx == 2) {
+            balloonHelpEnabled_ = !balloonHelpEnabled_;
+            showToast(balloonHelpEnabled_ ? "Balloon Help enabled." : "Balloon Help disabled.");
+        } else if (itemIdx == 3) {
+            showToast("Shortcuts: Cmd+I Info, Cmd+F Find, Cmd+N Folder, Cmd+O Open, Cmd+A All, Cmd+W Close");
+        }
+    } else if (menuIdx == 7) { // Application Menu
+        if (itemIdx == 0) {
+            setFinderWindowsVisible(finderHidden_);
+        } else if (itemIdx == 1) {
+            if (auto* tw = topWindow()) hideOtherWindows(tw->id);
+        } else if (itemIdx == 2) {
+            showAllWindows();
+        } else if (itemIdx == 4) {
+            setFinderWindowsVisible(true);
+            for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+                auto k = windows_[i].kind;
+                if (k == DeskWinKind::FinderHD || k == DeskWinKind::FinderVolume || k == DeskWinKind::FinderTrash) {
+                    windows_[i].visible = true;
+                    windows_[i].shaded = false;
+                    bringToFront(windows_[i].id);
+                    break;
+                }
+            }
+        } else if (itemIdx >= 5) {
+            size_t wIdx = 0;
+            for (auto& w : windows_) {
+                if (w.kind == DeskWinKind::EmptyTrashConfirm) continue;
+                if (static_cast<int>(5 + wIdx) == itemIdx) {
+                    w.visible = true;
+                    w.shaded = false;
+                    if (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
+                        w.kind == DeskWinKind::FinderTrash) {
+                        finderHidden_ = false;
+                    }
+                    bringToFront(w.id);
+                    break;
+                }
+                wIdx++;
+            }
         }
     }
 }
@@ -2628,25 +3639,23 @@ void MacDesktop::launchVolumeFile(const MacFileRecord& f, const MountedVolume* v
 
 int MacDesktop::hitTestFinderItem(const DeskWindow& w, int lx, int ly) const {
     int width = w.rect.width();
-    int count = (w.kind == DeskWinKind::FinderHD)
-        ? static_cast<int>(hdItems_.size())
-        : (w.volumeIndex >= 0 && w.volumeIndex < static_cast<int>(mountedVolumes_.size())
-           ? static_cast<int>(mountedVolumes_[w.volumeIndex].files.size()) : 0);
+    std::vector<int> order = sortedFinderIndicesForWindow(w);
+    int count = static_cast<int>(order.size());
 
     if (!listView_) {
         int cols = std::max(1, (width - 24) / 92);
-        for (int i = 0; i < count; ++i) {
-            int col = i % cols;
-            int row = i / cols;
+        for (int d = 0; d < count; ++d) {
+            int col = d % cols;
+            int row = d / cols;
             int ix = 32 + col * 92;
             int iy = 30 + row * 64 - w.scrollY;
             if (ly >= 20 && lx >= ix - 20 && lx <= ix + 52 && ly >= iy && ly <= iy + 48) {
-                return i;
+                return order[static_cast<size_t>(d)];
             }
         }
-    } else if (ly >= 24) {
-        int idx = (ly - 24 + w.scrollY) / 16;
-        if (idx >= 0 && idx < count) return idx;
+    } else if (ly >= 38) {
+        int row = (ly - 38 + w.scrollY) / 16;
+        if (row >= 0 && row < count) return order[static_cast<size_t>(row)];
     }
     return -1;
 }
@@ -2919,6 +3928,7 @@ void MacDesktop::executeContextMenuAction(const ContextMenuItem& item) {
                           isExec ? " [+x]" : "",
                           f.dataFork.size(), f.resourceFork.size());
             showToast(info);
+            openGetInfoForSelection();
         }
     } else if (item.action == "open_vol") {
         if (vIdx >= 0 && vIdx < static_cast<int>(mountedVolumes_.size())) {
@@ -2988,20 +3998,20 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
     if (y < 20) {
         int sw = qd_.screenWidth();
         if (x >= sw - 44 && x < sw - 26) {
-            openMenu_ = -1;
-            showToast("Mac OS 7.5.5 Balloon Help: Double-click title bars for WindowShade!");
+            openMenu_ = (openMenu_ == 6) ? -1 : 6;
+            hoverMenuItem_ = -1;
             render();
             return;
         }
         if (x >= sw - 25) {
-            openMenu_ = -1;
-            openOrFocusWindow(DeskWinKind::AboutMac, "About This Macintosh", {78, 100, 246, 412});
+            openMenu_ = (openMenu_ == 7) ? -1 : 7;
+            hoverMenuItem_ = -1;
             render();
             return;
         }
         auto menus = getMenus();
         int clicked = -1;
-        for (size_t i = 0; i < menus.size(); ++i) {
+        for (size_t i = 0; i < 6 && i < menus.size(); ++i) {
             if (x >= menus[i].x && x < menus[i].x + menus[i].w) {
                 clicked = static_cast<int>(i);
                 break;
@@ -3016,25 +4026,27 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
     // 2. If a dropdown menu is open, check item hit
     if (openMenu_ >= 0) {
         auto menus = getMenus();
-        const auto& m = menus[openMenu_];
-        int maxW = 100;
-        for (const auto& it : m.items) {
-            if (it != "-") maxW = std::max(maxW, BitmapFonts::stringWidth(FONT_CHICAGO, it) + 28);
-        }
-        int yy = 21;
-        int hitItem = -1;
-        for (size_t i = 0; i < m.items.size(); ++i) {
-            int ih = (m.items[i] == "-") ? 9 : 16;
-            if (m.items[i] != "-" && x >= m.x && x < m.x + maxW && y >= yy && y < yy + ih) {
-                hitItem = static_cast<int>(i);
-                break;
+        if (openMenu_ < static_cast<int>(menus.size())) {
+            const auto& m = menus[openMenu_];
+            MacRect dr = dropdownRectForMenu(m);
+            int yy = dr.top + 2;
+            int hitItem = -1;
+            for (size_t i = 0; i < m.items.size(); ++i) {
+                int ih = (m.items[i] == "-") ? 9 : 16;
+                if (m.items[i] != "-" && x >= dr.left && x < dr.right && y >= yy && y < yy + ih) {
+                    hitItem = static_cast<int>(i);
+                    break;
+                }
+                yy += ih;
             }
-            yy += ih;
+            int chosenMenu = openMenu_;
+            openMenu_ = -1;
+            hoverMenuItem_ = -1;
+            if (hitItem >= 0) executeMenuAction(chosenMenu, hitItem);
+        } else {
+            openMenu_ = -1;
+            hoverMenuItem_ = -1;
         }
-        int chosenMenu = openMenu_;
-        openMenu_ = -1;
-        hoverMenuItem_ = -1;
-        if (hitItem >= 0) executeMenuAction(chosenMenu, hitItem);
         render();
         return;
     }
@@ -3127,6 +4139,7 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
         switch (fw->kind) {
             case DeskWinKind::FinderHD:
             case DeskWinKind::FinderVolume:
+            case DeskWinKind::FinderTrash:
                 handleFinderClick(*fw, lx, ly, doubleClick);
                 break;
             case DeskWinKind::MacPaint:
@@ -3156,6 +4169,15 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             case DeskWinKind::AboutMac:
                 handleAboutClick(*fw, lx, ly);
                 break;
+            case DeskWinKind::GetInfo:
+                handleGetInfoClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::FindFile:
+                handleFindFileClick(*fw, lx, ly, doubleClick);
+                break;
+            case DeskWinKind::EmptyTrashConfirm:
+                handleEmptyTrashConfirmClick(*fw, lx, ly);
+                break;
         }
         render();
         return;
@@ -3173,9 +4195,9 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             hitIcon = true;
             if (doubleClick) {
                 if (ic.iconKind == 0) {
-                    openOrFocusWindow(DeskWinKind::FinderHD, "Macintosh HD", {52, 24, 286, 424});
+                    openOrFocusWindow(DeskWinKind::FinderHD, "Macintosh HD", defaultRectForKind(DeskWinKind::FinderHD));
                 } else if (ic.iconKind == 1) {
-                    showToast("Trash is empty.");
+                    openOrFocusWindow(DeskWinKind::FinderTrash, "Trash", defaultRectForKind(DeskWinKind::FinderTrash));
                 } else if (ic.iconKind == 2 && ic.volumeIndex >= 0 &&
                            ic.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
                     if (mountedVolumes_[ic.volumeIndex].isHostBacked) {
@@ -3227,20 +4249,19 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
 
     if (openMenu_ >= 0) {
         auto menus = getMenus();
-        const auto& m = menus[openMenu_];
-        int maxW = 100;
-        for (const auto& it : m.items) {
-            if (it != "-") maxW = std::max(maxW, BitmapFonts::stringWidth(FONT_CHICAGO, it) + 28);
-        }
-        int yy = 21;
-        hoverMenuItem_ = -1;
-        for (size_t i = 0; i < m.items.size(); ++i) {
-            int ih = (m.items[i] == "-") ? 9 : 16;
-            if (m.items[i] != "-" && x >= m.x && x < m.x + maxW && y >= yy && y < yy + ih) {
-                hoverMenuItem_ = static_cast<int>(i);
-                break;
+        if (openMenu_ < static_cast<int>(menus.size())) {
+            const auto& m = menus[openMenu_];
+            MacRect dr = dropdownRectForMenu(m);
+            int yy = dr.top + 2;
+            hoverMenuItem_ = -1;
+            for (size_t i = 0; i < m.items.size(); ++i) {
+                int ih = (m.items[i] == "-") ? 9 : 16;
+                if (m.items[i] != "-" && x >= dr.left && x < dr.right && y >= yy && y < yy + ih) {
+                    hoverMenuItem_ = static_cast<int>(i);
+                    break;
+                }
+                yy += ih;
             }
-            yy += ih;
         }
         dirty_ = true;
         return;
@@ -3313,6 +4334,16 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
         return;
     }
 
+    if (dragFinderWinId_ >= 0 && dragFinderItemIdx_ >= 0 && buttonDown) {
+        int dx = std::abs(x - dragFinderStartX_);
+        int dy = std::abs(y - dragFinderStartY_);
+        if (dragFinderActive_ || dx + dy >= 6) {
+            dragFinderActive_ = true;
+            render();
+        }
+        return;
+    }
+
     if (dragIconIdx_ >= 0 && buttonDown && dragIconIdx_ < static_cast<int>(desktopIcons_.size())) {
         desktopIcons_[dragIconIdx_].x = std::clamp(x - dragOffX_, 8, qd_.screenWidth() - 40);
         desktopIcons_[dragIconIdx_].y = std::clamp(y - dragOffY_, 26, qd_.screenHeight() - 48);
@@ -3325,6 +4356,10 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
             handleMacPaintDrag(*tw, x - tw->rect.left, y - tw->rect.top);
             dirty_ = true;
         }
+    }
+
+    if (balloonHelpEnabled_) {
+        dirty_ = true;
     }
 }
 
@@ -3345,6 +4380,32 @@ void MacDesktop::onMouseUp(int x, int y) {
     if (tb_.webEngine().isDraggingScrollbar() || tb_.webEngine().isHoldingScrollbar()) {
         tb_.webEngine().endScrollbarDrag();
         dirty_ = true;
+    }
+
+    if (dragFinderActive_ && dragFinderWinId_ >= 0 && dragFinderItemIdx_ >= 0) {
+        if (isPointOverTrash(x, y)) {
+            if (auto* w = findWindowById(dragFinderWinId_)) {
+                moveFinderItemToTrash(*w, dragFinderItemIdx_);
+            }
+        }
+        dragFinderWinId_ = -1;
+        dragFinderItemIdx_ = -1;
+        dragFinderActive_ = false;
+        render();
+    } else {
+        dragFinderWinId_ = -1;
+        dragFinderItemIdx_ = -1;
+        dragFinderActive_ = false;
+    }
+
+    // Classic Mac OS: dragging a mounted volume desktop icon onto Trash ejects it!
+    if (dragIconIdx_ >= 0 && dragIconIdx_ < static_cast<int>(desktopIcons_.size())) {
+        if (desktopIcons_[dragIconIdx_].iconKind == 2 && isPointOverTrash(x, y)) {
+            int volIdx = desktopIcons_[dragIconIdx_].volumeIndex;
+            dragIconIdx_ = -1;
+            ejectVolume(volIdx);
+            render();
+        }
     }
 
     if (paintDrawing_) {
@@ -3429,6 +4490,34 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         render();
         return;
     }
+    if (cmd && (ascii == 'i' || ascii == 'I')) {
+        openGetInfoForSelection();
+        render();
+        return;
+    }
+    if (cmd && (ascii == 'f' || ascii == 'F')) {
+        openFindFile();
+        render();
+        return;
+    }
+    if (cmd && (ascii == 'o' || ascii == 'O')) {
+        openSelectedInFinderOrDesktop();
+        render();
+        return;
+    }
+    if (cmd && (ascii == 'n' || ascii == 'N')) {
+        createNewFolderInActiveFinder();
+        render();
+        return;
+    }
+    if (cmd && (ascii == 'a' || ascii == 'A')) {
+        if (auto* tw = topWindow(); tw && (tw->kind == DeskWinKind::FinderHD ||
+            tw->kind == DeskWinKind::FinderVolume || tw->kind == DeskWinKind::FinderTrash)) {
+            tw->selectedAll = true;
+            render();
+            return;
+        }
+    }
     if (cmd && (ascii == 'c' || ascii == 'C')) {
         if (copyToHostClipboard()) render();
         return;
@@ -3512,35 +4601,95 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         int maxX = tw->rect.width() - 22;
         int viewH = std::max(20, tw->rect.height() - 24);
         handleEditableTextKey(stickyText_, stickyCursor_, FONT_GENEVA, maxX, true, 16, viewH);
-    } else if (tw->kind == DeskWinKind::FinderHD || tw->kind == DeskWinKind::FinderVolume) {
-        int count = (tw->kind == DeskWinKind::FinderHD)
-            ? static_cast<int>(hdItems_.size())
-            : (tw->volumeIndex >= 0 && tw->volumeIndex < static_cast<int>(mountedVolumes_.size())
-               ? static_cast<int>(mountedVolumes_[tw->volumeIndex].files.size()) : 0);
+    } else if (tw->kind == DeskWinKind::FinderHD || tw->kind == DeskWinKind::FinderVolume ||
+               tw->kind == DeskWinKind::FinderTrash) {
+        std::vector<int> order = sortedFinderIndicesForWindow(*tw);
+        int count = static_cast<int>(order.size());
         int cols = listView_ ? 1 : std::max(1, (tw->rect.width() - 24) / 92);
+        auto ensureDisplayIdxVisible = [&](int dIdx) {
+            int viewH = std::max(24, tw->rect.height() - (listView_ ? 53 : 36));
+            int itemTop = listView_ ? (dIdx * 16) : (10 + (dIdx / cols) * 64);
+            int itemBot = itemTop + (listView_ ? 16 : 52);
+            if (itemTop < tw->scrollY) setWindowScrollY(*tw, itemTop);
+            else if (itemBot > tw->scrollY + viewH) setWindowScrollY(*tw, itemBot - viewH);
+        };
         if (ascii == 11) { // Page Up
             scrollWindowBy(*tw, -std::max(32, tw->rect.height() - 56));
         } else if (ascii == 12) { // Page Down
             scrollWindowBy(*tw, std::max(32, tw->rect.height() - 56));
         } else if (count > 0 && (ascii == 28 || ascii == 29 || ascii == 30 || ascii == 31)) {
-            int sel = tw->selectedItem;
-            if (sel < 0) sel = 0;
-            else if (ascii == 28) sel = std::max(0, sel - 1);
-            else if (ascii == 29) sel = std::min(count - 1, sel + 1);
-            else if (ascii == 30) sel = std::max(0, sel - cols);
-            else if (ascii == 31) sel = std::min(count - 1, sel + cols);
-            tw->selectedItem = sel;
-            int viewH = std::max(24, tw->rect.height() - 36);
-            int itemTop = listView_ ? (4 + sel * 16) : (10 + (sel / cols) * 64);
-            int itemBot = itemTop + (listView_ ? 16 : 52);
-            if (itemTop < tw->scrollY) setWindowScrollY(*tw, itemTop);
-            else if (itemBot > tw->scrollY + viewH) setWindowScrollY(*tw, itemBot - viewH);
-        } else if ((ascii == '\r' || ascii == '\n') && tw->selectedItem >= 0 && tw->selectedItem < count) {
-            if (tw->kind == DeskWinKind::FinderHD) launchHDItem(hdItems_[tw->selectedItem]);
-            else if (tw->volumeIndex >= 0 && tw->volumeIndex < static_cast<int>(mountedVolumes_.size())) {
-                launchVolumeFile(mountedVolumes_[tw->volumeIndex].files[tw->selectedItem], &mountedVolumes_[tw->volumeIndex]);
+            int curPos = -1;
+            for (int d = 0; d < count; ++d) {
+                if (order[static_cast<size_t>(d)] == tw->selectedItem) { curPos = d; break; }
+            }
+            if (curPos < 0) curPos = 0;
+            else if (ascii == 28) curPos = std::max(0, curPos - 1);
+            else if (ascii == 29) curPos = std::min(count - 1, curPos + 1);
+            else if (ascii == 30) curPos = std::max(0, curPos - cols);
+            else if (ascii == 31) curPos = std::min(count - 1, curPos + cols);
+            tw->selectedAll = false;
+            tw->selectedItem = order[static_cast<size_t>(curPos)];
+            ensureDisplayIdxVisible(curPos);
+        } else if ((ascii == '\r' || ascii == '\n') && tw->selectedItem >= 0) {
+            openSelectedInFinderOrDesktop();
+        } else if (!cmd && ascii >= 32 && ascii < 127 && count > 0) {
+            // Classic Mac OS 7.5.5 Finder type-to-select!
+            if (frameCount_ - typeSelectLastTick_ > 60) typeSelectBuf_.clear();
+            typeSelectLastTick_ = frameCount_;
+            typeSelectBuf_.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ascii))));
+            int matchPos = -1;
+            for (int d = 0; d < count; ++d) {
+                std::string nm = toLowerCopy(finderItemNameAt(*tw, order[static_cast<size_t>(d)]));
+                if (nm.rfind(typeSelectBuf_, 0) == 0) { matchPos = d; break; }
+            }
+            if (matchPos < 0 && typeSelectBuf_.size() > 1) {
+                // Retry with just the newly pressed character
+                typeSelectBuf_.assign(1, static_cast<char>(std::tolower(static_cast<unsigned char>(ascii))));
+                for (int d = 0; d < count; ++d) {
+                    std::string nm = toLowerCopy(finderItemNameAt(*tw, order[static_cast<size_t>(d)]));
+                    if (nm.rfind(typeSelectBuf_, 0) == 0) { matchPos = d; break; }
+                }
+            }
+            if (matchPos >= 0) {
+                tw->selectedAll = false;
+                tw->selectedItem = order[static_cast<size_t>(matchPos)];
+                ensureDisplayIdxVisible(matchPos);
             }
         }
+    } else if (tw->kind == DeskWinKind::FindFile) {
+        findQueryCursor_ = std::min(findQueryCursor_, findQuery_.size());
+        if (ascii == 27) {
+            closeWindow(tw->id);
+        } else if (ascii == '\r' || ascii == '\n') {
+            runFindFileSearch();
+        } else if (ascii == 8) {
+            if (findQueryCursor_ > 0 && !findQuery_.empty()) {
+                findQuery_.erase(findQueryCursor_ - 1, 1);
+                findQueryCursor_--;
+            }
+        } else if (ascii == 127) {
+            if (findQueryCursor_ < findQuery_.size()) findQuery_.erase(findQueryCursor_, 1);
+        } else if (ascii == 28) {
+            if (findQueryCursor_ > 0) findQueryCursor_--;
+        } else if (ascii == 29) {
+            if (findQueryCursor_ < findQuery_.size()) findQueryCursor_++;
+        } else if (ascii == 30) { // Up result
+            if (!findResults_.empty()) {
+                findSelectedResult_ = (findSelectedResult_ <= 0) ? 0 : (findSelectedResult_ - 1);
+            }
+        } else if (ascii == 31) { // Down result
+            if (!findResults_.empty()) {
+                findSelectedResult_ = std::min(static_cast<int>(findResults_.size()) - 1, findSelectedResult_ + 1);
+            }
+        } else if (!cmd && ascii >= 32 && ascii < 127 && findQuery_.size() < 48) {
+            findQuery_.insert(findQueryCursor_, 1, static_cast<char>(ascii));
+            findQueryCursor_++;
+        }
+    } else if (tw->kind == DeskWinKind::GetInfo) {
+        if (ascii == 27) closeWindow(tw->id);
+    } else if (tw->kind == DeskWinKind::EmptyTrashConfirm) {
+        if (ascii == '\r' || ascii == '\n') confirmEmptyTrash();
+        else if (ascii == 27) closeWindow(tw->id);
     } else if (tw->kind == DeskWinKind::WebBrowser) {
         int pageStep = std::max(40, tw->rect.height() - 16 - 70);
         if (!webUrlFocused_ && tb_.webEngine().hasFocusedInput()) {
@@ -3829,38 +4978,50 @@ bool MacDesktop::pasteFromHostClipboard() {
 }
 
 void MacDesktop::handleFinderClick(DeskWindow& w, int lx, int ly, bool dbl) {
-    int width = w.rect.width();
-    int count = (w.kind == DeskWinKind::FinderHD)
-        ? static_cast<int>(hdItems_.size())
-        : (w.volumeIndex >= 0 && w.volumeIndex < static_cast<int>(mountedVolumes_.size())
-           ? static_cast<int>(mountedVolumes_[w.volumeIndex].files.size()) : 0);
+    // Click on List View column header bar (y = 20..36) -> sort by Name / Size / Kind / Label!
+    if (listView_ && ly >= 20 && ly < 37) {
+        int gx = lx + w.scrollX;
+        FinderSortCol clicked = FinderSortCol::Name;
+        if (gx >= 306) clicked = FinderSortCol::Label;
+        else if (gx >= 204) clicked = FinderSortCol::Kind;
+        else if (gx >= 148) clicked = FinderSortCol::Size;
+        else clicked = FinderSortCol::Name;
 
-    int hit = -1;
-    if (!listView_) {
-        int cols = std::max(1, (width - 24) / 92);
-        for (int i = 0; i < count; ++i) {
-            int col = i % cols;
-            int row = i / cols;
-            int ix = 32 + col * 92;
-            int iy = 30 + row * 64 - w.scrollY;
-            if (ly >= 20 && lx >= ix - 20 && lx <= ix + 52 && ly >= iy && ly <= iy + 48) {
-                hit = i;
-                break;
-            }
-        }
-    } else {
-        if (ly >= 24) {
-            int idx = (ly - 24 + w.scrollY) / 16;
-            if (idx >= 0 && idx < count) hit = idx;
-        }
+        if (finderSortCol_ == clicked) finderSortAsc_ = !finderSortAsc_;
+        else { finderSortCol_ = clicked; finderSortAsc_ = true; }
+        return;
     }
 
+    int hit = hitTestFinderItem(w, lx, ly);
+    w.selectedAll = false;
     w.selectedItem = hit;
+
+    if (hit >= 0 && !dbl && (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume)) {
+        dragFinderWinId_ = w.id;
+        dragFinderItemIdx_ = hit;
+        dragFinderStartX_ = w.rect.left + lx;
+        dragFinderStartY_ = w.rect.top + ly;
+        dragFinderActive_ = false;
+    }
+
     if (hit >= 0 && dbl) {
-        if (w.kind == DeskWinKind::FinderHD) {
-            launchHDItem(hdItems_[hit]);
-        } else if (w.volumeIndex >= 0 && w.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
-            launchVolumeFile(mountedVolumes_[w.volumeIndex].files[hit], &mountedVolumes_[w.volumeIndex]);
+        dragFinderWinId_ = -1;
+        dragFinderItemIdx_ = -1;
+        dragFinderActive_ = false;
+        if (w.kind == DeskWinKind::FinderHD && hit < static_cast<int>(hdItems_.size())) {
+            if (hdItems_[hit].isFolder) {
+                showToast("Folder '" + hdItems_[hit].name + "' is empty.");
+            } else {
+                launchHDItem(hdItems_[hit]);
+            }
+        } else if (w.kind == DeskWinKind::FinderVolume && w.volumeIndex >= 0 &&
+                   w.volumeIndex < static_cast<int>(mountedVolumes_.size()) &&
+                   hit < static_cast<int>(mountedVolumes_[w.volumeIndex].files.size())) {
+            const auto& f = mountedVolumes_[w.volumeIndex].files[hit];
+            if (f.isFolder) showToast("Folder '" + f.name + "'");
+            else launchVolumeFile(f, &mountedVolumes_[w.volumeIndex]);
+        } else if (w.kind == DeskWinKind::FinderTrash) {
+            showToast("Items in the Trash cannot be opened. Choose Special -> Empty Trash.");
         }
     }
 }
@@ -4244,7 +5405,7 @@ bool MacDesktop::handleControlStripClick(int x, int y) {
         webUrlInput_ = tb_.webEngine().currentUrl();
         openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", defaultRectForKind(DeskWinKind::WebBrowser));
     } else if (idx == 4) {
-        openOrFocusWindow(DeskWinKind::AboutMac, "About This Macintosh", {78, 100, 246, 412});
+        openOrFocusWindow(DeskWinKind::AboutMac, "About This Macintosh", defaultRectForKind(DeskWinKind::AboutMac));
     } else if (idx == 5) {
         setHiResMode(!qd_.hiResMode());
     }
@@ -4274,9 +5435,743 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
 }
 
 void MacDesktop::handleAboutClick(const DeskWindow& w, int lx, int ly) {
-    if (lx >= 116 && lx <= 194 && ly >= 136 && ly <= 156) {
+    int okL = (w.rect.width() - 78) / 2;
+    int okT = w.rect.height() - 29;
+    if (lx >= okL && lx <= okL + 78 && ly >= okT && ly <= okT + 20) {
         closeWindow(w.id);
     }
+}
+
+void MacDesktop::handleGetInfoClick(const DeskWindow& w, int lx, int ly) {
+    int height = w.rect.height();
+    int lockY = height - 22;
+    // Locked checkbox at bottom-left (16, height - 22)
+    if (lx >= 14 && lx <= 120 && ly >= lockY - 4 && ly <= lockY + 18) {
+        if (!getInfoTarget_.metaKey.empty()) {
+            bool& lk = itemMeta_[getInfoTarget_.metaKey].locked;
+            lk = !lk;
+            showToast(lk ? ("Locked '" + getInfoTarget_.name + "'.") : ("Unlocked '" + getInfoTarget_.name + "'."));
+        }
+        return;
+    }
+    // Click Label row (y=110..126) to cycle through the 7 classic System 7.5.5 label colors!
+    if (lx >= 80 && lx <= w.rect.width() - 16 && ly >= 110 && ly <= 126) {
+        if (!getInfoTarget_.metaKey.empty()) {
+            uint8_t& lb = itemMeta_[getInfoTarget_.metaKey].label;
+            lb = static_cast<uint8_t>((lb + 1) % 8);
+            showToast(std::string("Label set to: ") + labelName(lb));
+        }
+    }
+}
+
+void MacDesktop::handleFindFileClick(const DeskWindow& w, int lx, int ly, bool dbl) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+
+    // Find button (width - 74 .. width - 12, y = 24..44)
+    if (lx >= width - 74 && lx <= width - 12 && ly >= 24 && ly <= 44) {
+        runFindFileSearch();
+        return;
+    }
+
+    // Query box click -> place cursor at end
+    if (lx >= 12 && lx <= width - 82 && ly >= 24 && ly <= 44) {
+        findQueryCursor_ = findQuery_.size();
+        return;
+    }
+
+    // Bottom buttons: Open (12..86) & Get Info (94..178)
+    int btnY = height - 26;
+    if (ly >= btnY && ly <= btnY + 20) {
+        if (lx >= 12 && lx <= 86) {
+            if (findSelectedResult_ >= 0) openFindResult(findSelectedResult_);
+            return;
+        }
+        if (lx >= 94 && lx <= 178) {
+            if (findSelectedResult_ >= 0 && findSelectedResult_ < static_cast<int>(findResults_.size())) {
+                const auto& fr = findResults_[static_cast<size_t>(findSelectedResult_)];
+                if (fr.source == FindFileResult::Source::HDItem && fr.itemIndex >= 0 &&
+                    fr.itemIndex < static_cast<int>(hdItems_.size())) {
+                    const auto& it = hdItems_[static_cast<size_t>(fr.itemIndex)];
+                    getInfoTarget_ = GetInfoTarget{};
+                    getInfoTarget_.source = GetInfoTarget::Source::HDItem;
+                    getInfoTarget_.itemIndex = fr.itemIndex;
+                    getInfoTarget_.metaKey = metaKeyForHDItem(fr.itemIndex);
+                    getInfoTarget_.name = it.name;
+                    getInfoTarget_.kind = fr.kind;
+                    getInfoTarget_.where = "Macintosh HD";
+                    getInfoTarget_.fileType = it.fileType;
+                    getInfoTarget_.creator = it.creator;
+                    getInfoTarget_.dataBytes = it.sizeBytes;
+                    getInfoTarget_.iconType = it.iconType;
+                    getInfoTarget_.isApp = (it.fileType == fourCC("APPL"));
+                    getInfoTarget_.isFolder = it.isFolder;
+                    openOrFocusWindow(DeskWinKind::GetInfo, it.name + " Info", defaultRectForKind(DeskWinKind::GetInfo));
+                } else if (fr.source == FindFileResult::Source::VolumeFile && fr.volumeIndex >= 0 &&
+                           fr.volumeIndex < static_cast<int>(mountedVolumes_.size()) &&
+                           fr.itemIndex >= 0 && fr.itemIndex < static_cast<int>(mountedVolumes_[fr.volumeIndex].files.size())) {
+                    const auto& mv = mountedVolumes_[fr.volumeIndex];
+                    const auto& f = mv.files[static_cast<size_t>(fr.itemIndex)];
+                    getInfoTarget_ = GetInfoTarget{};
+                    getInfoTarget_.source = GetInfoTarget::Source::VolumeFile;
+                    getInfoTarget_.volumeIndex = fr.volumeIndex;
+                    getInfoTarget_.itemIndex = fr.itemIndex;
+                    getInfoTarget_.metaKey = metaKeyForVolumeFile(fr.volumeIndex, fr.itemIndex);
+                    getInfoTarget_.name = f.name;
+                    getInfoTarget_.kind = fr.kind;
+                    getInfoTarget_.where = mv.name;
+                    getInfoTarget_.fileType = f.fileType;
+                    getInfoTarget_.creator = f.creator;
+                    getInfoTarget_.dataBytes = static_cast<uint32_t>(f.dataFork.size());
+                    getInfoTarget_.rsrcBytes = static_cast<uint32_t>(f.resourceFork.size());
+                    getInfoTarget_.iconType = f.isFolder ? 5 : ((f.executable || f.fileType == fourCC("APPL")) ? 3 : 2);
+                    getInfoTarget_.isApp = (!f.isFolder && (f.executable || f.fileType == fourCC("APPL")));
+                    getInfoTarget_.isFolder = f.isFolder;
+                    openOrFocusWindow(DeskWinKind::GetInfo, f.name + " Info", defaultRectForKind(DeskWinKind::GetInfo));
+                }
+            }
+            return;
+        }
+    }
+
+    // Results list box (y = 76 .. height - 32)
+    if (lx >= 12 && lx <= width - 12 && ly >= 76 && ly <= height - 32) {
+        int idx = (ly - 78 + findScrollY_) / 16;
+        if (idx >= 0 && idx < static_cast<int>(findResults_.size())) {
+            findSelectedResult_ = idx;
+            if (dbl) openFindResult(idx);
+        }
+    }
+}
+
+void MacDesktop::handleEmptyTrashConfirmClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int btnY = w.rect.height() - 28;
+    if (ly >= btnY && ly <= btnY + 20) {
+        if (lx >= width - 170 && lx <= width - 96) {
+            closeWindow(w.id);
+            showToast("Empty Trash cancelled.");
+        } else if (lx >= width - 86 && lx <= width - 14) {
+            confirmEmptyTrash();
+        }
+    }
+}
+
+// =========================================================================
+// Mac OS 7.5.5 Finder Metadata, Labels, Sorting, Get Info, Find File & Trash
+// =========================================================================
+
+std::string MacDesktop::metaKeyForHDItem(int idx) const {
+    if (idx < 0 || idx >= static_cast<int>(hdItems_.size())) return "";
+    return "HD:" + hdItems_[static_cast<size_t>(idx)].name;
+}
+
+std::string MacDesktop::metaKeyForVolumeFile(int volIdx, int fileIdx) const {
+    if (volIdx < 0 || volIdx >= static_cast<int>(mountedVolumes_.size())) return "";
+    const auto& mv = mountedVolumes_[static_cast<size_t>(volIdx)];
+    if (fileIdx < 0 || fileIdx >= static_cast<int>(mv.files.size())) return "";
+    return "VOL:" + mv.name + ":" + mv.files[static_cast<size_t>(fileIdx)].name;
+}
+
+std::string MacDesktop::metaKeyForDesktopIcon(int iconIdx) const {
+    if (iconIdx < 0 || iconIdx >= static_cast<int>(desktopIcons_.size())) return "";
+    return "DESK:" + desktopIcons_[static_cast<size_t>(iconIdx)].label;
+}
+
+std::string MacDesktop::metaKeyForTrashItem(int idx) const {
+    if (idx < 0 || idx >= static_cast<int>(trashItems_.size())) return "";
+    return "TRASH:" + trashItems_[static_cast<size_t>(idx)].name;
+}
+
+uint8_t MacDesktop::itemLabel(const std::string& metaKey) const {
+    auto it = itemMeta_.find(metaKey);
+    return (it != itemMeta_.end()) ? it->second.label : 0;
+}
+
+bool MacDesktop::itemLocked(const std::string& metaKey) const {
+    auto it = itemMeta_.find(metaKey);
+    return (it != itemMeta_.end()) ? it->second.locked : false;
+}
+
+std::string MacDesktop::finderItemNameAt(const DeskWindow& w, int itemIdx) const {
+    if (w.kind == DeskWinKind::FinderHD) {
+        if (itemIdx >= 0 && itemIdx < static_cast<int>(hdItems_.size())) return hdItems_[static_cast<size_t>(itemIdx)].name;
+    } else if (w.kind == DeskWinKind::FinderTrash) {
+        if (itemIdx >= 0 && itemIdx < static_cast<int>(trashItems_.size())) return trashItems_[static_cast<size_t>(itemIdx)].name;
+    } else if (w.kind == DeskWinKind::FinderVolume && w.volumeIndex >= 0 &&
+               w.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
+        const auto& files = mountedVolumes_[static_cast<size_t>(w.volumeIndex)].files;
+        if (itemIdx >= 0 && itemIdx < static_cast<int>(files.size())) return files[static_cast<size_t>(itemIdx)].name;
+    }
+    return "";
+}
+
+std::vector<int> MacDesktop::sortedFinderIndicesForWindow(const DeskWindow& w) const {
+    int count = 0;
+    if (w.kind == DeskWinKind::FinderHD) count = static_cast<int>(hdItems_.size());
+    else if (w.kind == DeskWinKind::FinderTrash) count = static_cast<int>(trashItems_.size());
+    else if (w.kind == DeskWinKind::FinderVolume && w.volumeIndex >= 0 &&
+             w.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
+        count = static_cast<int>(mountedVolumes_[static_cast<size_t>(w.volumeIndex)].files.size());
+    }
+
+    std::vector<int> order(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) order[static_cast<size_t>(i)] = i;
+    if (!listView_ || count <= 1) return order;
+
+    auto getName = [&](int idx) -> std::string { return toLowerCopy(finderItemNameAt(w, idx)); };
+    auto getSize = [&](int idx) -> uint32_t {
+        if (w.kind == DeskWinKind::FinderHD) return hdItems_[static_cast<size_t>(idx)].sizeBytes;
+        if (w.kind == DeskWinKind::FinderTrash) return trashItems_[static_cast<size_t>(idx)].sizeBytes;
+        const auto& f = mountedVolumes_[static_cast<size_t>(w.volumeIndex)].files[static_cast<size_t>(idx)];
+        return static_cast<uint32_t>(f.dataFork.size() + f.resourceFork.size());
+    };
+    auto getKind = [&](int idx) -> std::string {
+        if (w.kind == DeskWinKind::FinderHD) {
+            const auto& it = hdItems_[static_cast<size_t>(idx)];
+            if (it.isFolder) return "folder";
+            if (it.iconType == 3) return "68000 application";
+            if (it.iconType == 2) return "simpletext document";
+            return "application";
+        }
+        if (w.kind == DeskWinKind::FinderTrash) {
+            const auto& it = trashItems_[static_cast<size_t>(idx)];
+            return it.isFolder ? "folder" : (it.fileType == fourCC("APPL") ? "application" : "document");
+        }
+        const auto& f = mountedVolumes_[static_cast<size_t>(w.volumeIndex)].files[static_cast<size_t>(idx)];
+        if (f.isFolder) return "folder";
+        if (f.executable || f.fileType == fourCC("APPL")) return "application";
+        return toLowerCopy(fourCCToString(f.fileType));
+    };
+    auto getLbl = [&](int idx) -> uint8_t {
+        if (w.kind == DeskWinKind::FinderHD) return itemLabel(metaKeyForHDItem(idx));
+        if (w.kind == DeskWinKind::FinderTrash) return itemLabel(metaKeyForTrashItem(idx));
+        return itemLabel(metaKeyForVolumeFile(w.volumeIndex, idx));
+    };
+
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        int cmp = 0;
+        switch (finderSortCol_) {
+            case FinderSortCol::Name: {
+                std::string na = getName(a), nb = getName(b);
+                cmp = (na < nb) ? -1 : (na > nb ? 1 : 0);
+                break;
+            }
+            case FinderSortCol::Size: {
+                uint32_t sa = getSize(a), sb = getSize(b);
+                cmp = (sa < sb) ? -1 : (sa > sb ? 1 : 0);
+                break;
+            }
+            case FinderSortCol::Kind: {
+                std::string ka = getKind(a), kb = getKind(b);
+                cmp = (ka < kb) ? -1 : (ka > kb ? 1 : 0);
+                break;
+            }
+            case FinderSortCol::Label: {
+                uint8_t la = getLbl(a), lb = getLbl(b);
+                cmp = (la < lb) ? -1 : (la > lb ? 1 : 0);
+                break;
+            }
+        }
+        if (cmp == 0) {
+            std::string na = getName(a), nb = getName(b);
+            cmp = (na < nb) ? -1 : (na > nb ? 1 : 0);
+        }
+        return finderSortAsc_ ? (cmp < 0) : (cmp > 0);
+    });
+    return order;
+}
+
+uint8_t MacDesktop::currentSelectionLabel() const {
+    if (const auto* tw = activeWindow()) {
+        if (tw->kind == DeskWinKind::GetInfo && !getInfoTarget_.metaKey.empty()) {
+            return itemLabel(getInfoTarget_.metaKey);
+        }
+        if (tw->kind == DeskWinKind::FinderHD && tw->selectedItem >= 0) {
+            return itemLabel(metaKeyForHDItem(tw->selectedItem));
+        }
+        if (tw->kind == DeskWinKind::FinderVolume && tw->selectedItem >= 0) {
+            return itemLabel(metaKeyForVolumeFile(tw->volumeIndex, tw->selectedItem));
+        }
+        if (tw->kind == DeskWinKind::FinderTrash && tw->selectedItem >= 0) {
+            return itemLabel(metaKeyForTrashItem(tw->selectedItem));
+        }
+    }
+    for (size_t i = 0; i < desktopIcons_.size(); ++i) {
+        if (desktopIcons_[i].selected) return itemLabel(metaKeyForDesktopIcon(static_cast<int>(i)));
+    }
+    return 0;
+}
+
+void MacDesktop::applyLabelToSelection(uint8_t labelIdx) {
+    if (labelIdx >= 8) return;
+    bool applied = false;
+    if (auto* tw = topWindow()) {
+        if (tw->kind == DeskWinKind::GetInfo && !getInfoTarget_.metaKey.empty()) {
+            itemMeta_[getInfoTarget_.metaKey].label = labelIdx;
+            applied = true;
+        } else if (tw->kind == DeskWinKind::FinderHD) {
+            if (tw->selectedAll) {
+                for (size_t i = 0; i < hdItems_.size(); ++i) itemMeta_[metaKeyForHDItem(static_cast<int>(i))].label = labelIdx;
+                applied = !hdItems_.empty();
+            } else if (tw->selectedItem >= 0 && tw->selectedItem < static_cast<int>(hdItems_.size())) {
+                itemMeta_[metaKeyForHDItem(tw->selectedItem)].label = labelIdx;
+                applied = true;
+            }
+        } else if (tw->kind == DeskWinKind::FinderVolume && tw->volumeIndex >= 0 &&
+                   tw->volumeIndex < static_cast<int>(mountedVolumes_.size())) {
+            const auto& files = mountedVolumes_[static_cast<size_t>(tw->volumeIndex)].files;
+            if (tw->selectedAll) {
+                for (size_t i = 0; i < files.size(); ++i) itemMeta_[metaKeyForVolumeFile(tw->volumeIndex, static_cast<int>(i))].label = labelIdx;
+                applied = !files.empty();
+            } else if (tw->selectedItem >= 0 && tw->selectedItem < static_cast<int>(files.size())) {
+                itemMeta_[metaKeyForVolumeFile(tw->volumeIndex, tw->selectedItem)].label = labelIdx;
+                applied = true;
+            }
+        } else if (tw->kind == DeskWinKind::FinderTrash) {
+            if (tw->selectedAll) {
+                for (size_t i = 0; i < trashItems_.size(); ++i) itemMeta_[metaKeyForTrashItem(static_cast<int>(i))].label = labelIdx;
+                applied = !trashItems_.empty();
+            } else if (tw->selectedItem >= 0 && tw->selectedItem < static_cast<int>(trashItems_.size())) {
+                itemMeta_[metaKeyForTrashItem(tw->selectedItem)].label = labelIdx;
+                applied = true;
+            }
+        }
+    }
+    if (!applied) {
+        for (size_t i = 0; i < desktopIcons_.size(); ++i) {
+            if (desktopIcons_[i].selected) {
+                itemMeta_[metaKeyForDesktopIcon(static_cast<int>(i))].label = labelIdx;
+                applied = true;
+                break;
+            }
+        }
+    }
+    showToast(std::string("Label set to: ") + labelName(labelIdx));
+}
+
+bool MacDesktop::openGetInfoForSelection() {
+    GetInfoTarget t{};
+    bool found = false;
+
+    if (const auto* tw = activeWindow()) {
+        if (tw->kind == DeskWinKind::FinderHD && tw->selectedItem >= 0 &&
+            tw->selectedItem < static_cast<int>(hdItems_.size())) {
+            const auto& it = hdItems_[static_cast<size_t>(tw->selectedItem)];
+            t.source = GetInfoTarget::Source::HDItem;
+            t.itemIndex = tw->selectedItem;
+            t.metaKey = metaKeyForHDItem(tw->selectedItem);
+            t.name = it.name;
+            t.kind = it.isFolder ? "Folder"
+                   : (it.iconType == 3) ? "68000 Application"
+                   : (it.iconType == 2) ? "SimpleText document" : "Application program";
+            t.where = "Macintosh HD";
+            t.fileType = it.fileType;
+            t.creator = it.creator;
+            t.dataBytes = it.sizeBytes;
+            t.rsrcBytes = (it.fileType == fourCC("APPL")) ? 16384u : 0u;
+            t.iconType = it.isFolder ? 5 : it.iconType;
+            t.isApp = (it.fileType == fourCC("APPL"));
+            t.isFolder = it.isFolder;
+            found = true;
+        } else if (tw->kind == DeskWinKind::FinderVolume && tw->volumeIndex >= 0 &&
+                   tw->volumeIndex < static_cast<int>(mountedVolumes_.size()) &&
+                   tw->selectedItem >= 0 && tw->selectedItem < static_cast<int>(mountedVolumes_[tw->volumeIndex].files.size())) {
+            const auto& mv = mountedVolumes_[static_cast<size_t>(tw->volumeIndex)];
+            const auto& f = mv.files[static_cast<size_t>(tw->selectedItem)];
+            bool isApp = !f.isFolder && (f.executable || f.fileType == fourCC("APPL"));
+            t.source = GetInfoTarget::Source::VolumeFile;
+            t.volumeIndex = tw->volumeIndex;
+            t.itemIndex = tw->selectedItem;
+            t.metaKey = metaKeyForVolumeFile(tw->volumeIndex, tw->selectedItem);
+            t.name = f.name;
+            t.kind = f.isFolder ? "Folder" : (isApp ? "Application program" : "Document");
+            t.where = mv.name;
+            t.fileType = f.fileType;
+            t.creator = f.creator;
+            t.dataBytes = static_cast<uint32_t>(f.dataFork.size());
+            t.rsrcBytes = static_cast<uint32_t>(f.resourceFork.size());
+            t.iconType = f.isFolder ? 5 : (isApp ? 3 : 2);
+            t.isApp = isApp;
+            t.isFolder = f.isFolder;
+            found = true;
+        } else if (tw->kind == DeskWinKind::FinderTrash && tw->selectedItem >= 0 &&
+                   tw->selectedItem < static_cast<int>(trashItems_.size())) {
+            const auto& it = trashItems_[static_cast<size_t>(tw->selectedItem)];
+            t.source = GetInfoTarget::Source::TrashItem;
+            t.itemIndex = tw->selectedItem;
+            t.metaKey = metaKeyForTrashItem(tw->selectedItem);
+            t.name = it.name;
+            t.kind = it.isFolder ? "Folder" : (it.fileType == fourCC("APPL") ? "Application program" : "Document");
+            t.where = "Trash (from " + it.origWhere + ")";
+            t.fileType = it.fileType;
+            t.creator = it.creator;
+            t.dataBytes = it.sizeBytes;
+            t.iconType = it.isFolder ? 5 : it.iconType;
+            t.isApp = (it.fileType == fourCC("APPL"));
+            t.isFolder = it.isFolder;
+            found = true;
+        }
+    }
+
+    if (!found) {
+        for (size_t i = 0; i < desktopIcons_.size(); ++i) {
+            if (desktopIcons_[i].selected) {
+                const auto& ic = desktopIcons_[i];
+                t.source = GetInfoTarget::Source::DesktopIcon;
+                t.itemIndex = static_cast<int>(i);
+                t.volumeIndex = ic.volumeIndex;
+                t.metaKey = metaKeyForDesktopIcon(static_cast<int>(i));
+                t.name = ic.label;
+                t.where = "Desktop";
+                t.isDesktopIcon = true;
+                t.desktopIconKind = ic.iconKind;
+                if (ic.iconKind == 0) {
+                    t.kind = "Startup Disk (HFS)";
+                    t.fileType = fourCC("DISK");
+                    t.creator = fourCC("MACS");
+                    t.dataBytes = 8 * 1024 * 1024;
+                } else if (ic.iconKind == 1) {
+                    t.kind = "Trash";
+                    t.fileType = fourCC("TRSH");
+                    t.creator = fourCC("MACS");
+                    uint32_t tbSum = 0;
+                    for (const auto& ti : trashItems_) tbSum += ti.sizeBytes;
+                    t.dataBytes = tbSum;
+                } else if (ic.volumeIndex >= 0 && ic.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
+                    const auto& mv = mountedVolumes_[static_cast<size_t>(ic.volumeIndex)];
+                    t.kind = "Volume (" + mv.format + ")";
+                    t.fileType = fourCC("DISK");
+                    t.creator = fourCC("MACS");
+                    t.dataBytes = mv.totalBytes;
+                }
+                found = true;
+                break;
+            }
+        }
+    }
+
+    if (!found) {
+        // Fallback to Macintosh HD itself
+        t.source = GetInfoTarget::Source::DesktopIcon;
+        t.itemIndex = 0;
+        t.metaKey = "DESK:Macintosh HD";
+        t.name = "Macintosh HD";
+        t.kind = "Startup Disk (HFS)";
+        t.where = "Desktop";
+        t.fileType = fourCC("DISK");
+        t.creator = fourCC("MACS");
+        t.dataBytes = 8 * 1024 * 1024;
+        t.isDesktopIcon = true;
+        t.desktopIconKind = 0;
+    }
+
+    getInfoTarget_ = t;
+    openOrFocusWindow(DeskWinKind::GetInfo, t.name + " Info", defaultRectForKind(DeskWinKind::GetInfo));
+    return true;
+}
+
+void MacDesktop::openFindFile() {
+    findQueryCursor_ = findQuery_.size();
+    openOrFocusWindow(DeskWinKind::FindFile, "Find File", defaultRectForKind(DeskWinKind::FindFile));
+}
+
+void MacDesktop::runFindFileSearch() {
+    findResults_.clear();
+    findSelectedResult_ = -1;
+    findScrollY_ = 0;
+    findExecuted_ = true;
+
+    std::string needle = toLowerCopy(findQuery_);
+
+    for (size_t i = 0; i < hdItems_.size(); ++i) {
+        const auto& it = hdItems_[i];
+        if (needle.empty() || toLowerCopy(it.name).find(needle) != std::string::npos) {
+            FindFileResult fr;
+            fr.source = FindFileResult::Source::HDItem;
+            fr.itemIndex = static_cast<int>(i);
+            fr.name = it.name;
+            fr.where = "Macintosh HD";
+            fr.kind = it.isFolder ? "Folder" : (it.fileType == fourCC("APPL") ? "Application" : "Document");
+            fr.iconType = it.isFolder ? 5 : it.iconType;
+            findResults_.push_back(std::move(fr));
+        }
+    }
+
+    for (size_t vi = 0; vi < mountedVolumes_.size(); ++vi) {
+        const auto& mv = mountedVolumes_[vi];
+        if (needle.empty() || toLowerCopy(mv.name).find(needle) != std::string::npos) {
+            FindFileResult vr;
+            vr.source = FindFileResult::Source::DesktopVolume;
+            vr.volumeIndex = static_cast<int>(vi);
+            vr.name = mv.name;
+            vr.where = "Desktop";
+            vr.kind = "Volume";
+            findResults_.push_back(std::move(vr));
+        }
+        for (size_t fi = 0; fi < mv.files.size(); ++fi) {
+            const auto& f = mv.files[fi];
+            if (needle.empty() || toLowerCopy(f.name).find(needle) != std::string::npos) {
+                FindFileResult fr;
+                fr.source = FindFileResult::Source::VolumeFile;
+                fr.volumeIndex = static_cast<int>(vi);
+                fr.itemIndex = static_cast<int>(fi);
+                fr.name = f.name;
+                fr.where = mv.name;
+                fr.kind = f.isFolder ? "Folder"
+                        : ((f.executable || f.fileType == fourCC("APPL")) ? "Application" : "Document");
+                fr.iconType = f.isFolder ? 5 : 2;
+                findResults_.push_back(std::move(fr));
+            }
+        }
+    }
+
+    if (!findResults_.empty()) findSelectedResult_ = 0;
+}
+
+void MacDesktop::openFindResult(int resIdx) {
+    if (resIdx < 0 || resIdx >= static_cast<int>(findResults_.size())) return;
+    const auto fr = findResults_[static_cast<size_t>(resIdx)];
+    if (fr.source == FindFileResult::Source::HDItem && fr.itemIndex >= 0 &&
+        fr.itemIndex < static_cast<int>(hdItems_.size())) {
+        if (hdItems_[static_cast<size_t>(fr.itemIndex)].isFolder) {
+            showToast("Folder '" + fr.name + "' is empty.");
+        } else {
+            launchHDItem(hdItems_[static_cast<size_t>(fr.itemIndex)]);
+        }
+    } else if (fr.source == FindFileResult::Source::VolumeFile && fr.volumeIndex >= 0 &&
+               fr.volumeIndex < static_cast<int>(mountedVolumes_.size()) &&
+               fr.itemIndex >= 0 && fr.itemIndex < static_cast<int>(mountedVolumes_[fr.volumeIndex].files.size())) {
+        launchVolumeFile(mountedVolumes_[fr.volumeIndex].files[static_cast<size_t>(fr.itemIndex)],
+                         &mountedVolumes_[fr.volumeIndex]);
+    } else if (fr.source == FindFileResult::Source::DesktopVolume && fr.volumeIndex >= 0 &&
+               fr.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
+        openOrFocusWindow(DeskWinKind::FinderVolume, mountedVolumes_[fr.volumeIndex].name,
+                          defaultRectForKind(DeskWinKind::FinderVolume), fr.volumeIndex);
+    }
+}
+
+void MacDesktop::createNewFolderInActiveFinder() {
+    DeskWindow* tw = topWindow();
+    if (!tw || (tw->kind != DeskWinKind::FinderHD && tw->kind != DeskWinKind::FinderVolume)) {
+        tw = openOrFocusWindow(DeskWinKind::FinderHD, "Macintosh HD", defaultRectForKind(DeskWinKind::FinderHD));
+    }
+    if (!tw) return;
+
+    auto makeUniqueName = [&](auto hasNameFn) -> std::string {
+        std::string cand = "untitled folder";
+        if (!hasNameFn(cand)) return cand;
+        for (int n = 2; n < 999; ++n) {
+            cand = "untitled folder " + std::to_string(n);
+            if (!hasNameFn(cand)) return cand;
+        }
+        return "untitled folder";
+    };
+
+    if (tw->kind == DeskWinKind::FinderHD) {
+        std::string fname = makeUniqueName([&](const std::string& nm) {
+            for (const auto& it : hdItems_) if (it.name == nm) return true;
+            return false;
+        });
+        HDItem folder;
+        folder.name = fname;
+        folder.iconType = 5;
+        folder.actionId = "folder:" + fname;
+        folder.fileType = fourCC("fold");
+        folder.creator = fourCC("MACS");
+        folder.sizeBytes = 0;
+        folder.isFolder = true;
+        hdItems_.push_back(std::move(folder));
+        tw->selectedAll = false;
+        tw->selectedItem = static_cast<int>(hdItems_.size()) - 1;
+        showToast("Created '" + fname + "' in Macintosh HD.");
+    } else if (tw->kind == DeskWinKind::FinderVolume && tw->volumeIndex >= 0 &&
+               tw->volumeIndex < static_cast<int>(mountedVolumes_.size())) {
+        auto& mv = mountedVolumes_[static_cast<size_t>(tw->volumeIndex)];
+        std::string fname = makeUniqueName([&](const std::string& nm) {
+            for (const auto& f : mv.files) if (f.name == nm) return true;
+            return false;
+        });
+        MacFileRecord rec;
+        rec.name = fname;
+        rec.fileType = fourCC("fold");
+        rec.creator = fourCC("MACS");
+        rec.isFolder = true;
+        mv.files.push_back(std::move(rec));
+        tw->selectedAll = false;
+        tw->selectedItem = static_cast<int>(mv.files.size()) - 1;
+        showToast("Created '" + fname + "' in " + mv.name + ".");
+    }
+}
+
+void MacDesktop::requestEmptyTrash() {
+    if (trashItems_.empty()) {
+        showToast("The Trash is empty.");
+        if (onBeep) onBeep();
+        return;
+    }
+    openOrFocusWindow(DeskWinKind::EmptyTrashConfirm, "Empty Trash", defaultRectForKind(DeskWinKind::EmptyTrashConfirm));
+}
+
+void MacDesktop::confirmEmptyTrash() {
+    size_t count = trashItems_.size();
+    trashItems_.clear();
+    for (auto& w : windows_) {
+        if (w.kind == DeskWinKind::FinderTrash) {
+            w.selectedItem = -1;
+            w.selectedAll = false;
+            w.scrollY = 0;
+        }
+    }
+    for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+        if (windows_[static_cast<size_t>(i)].kind == DeskWinKind::EmptyTrashConfirm) {
+            closeWindow(windows_[static_cast<size_t>(i)].id);
+        }
+    }
+    showToast("Emptied Trash (" + std::to_string(count) + " item" + (count == 1 ? "" : "s") + " removed).");
+}
+
+bool MacDesktop::isPointOverTrash(int x, int y) const {
+    for (const auto& ic : desktopIcons_) {
+        if (ic.iconKind == 1) {
+            MacRect ir = {static_cast<int16_t>(ic.y - 4), static_cast<int16_t>(ic.x - 12),
+                          static_cast<int16_t>(ic.y + 48), static_cast<int16_t>(ic.x + 44)};
+            if (ir.contains(x, y)) return true;
+        }
+    }
+    for (const auto& w : windows_) {
+        if (w.visible && !w.shaded && w.kind == DeskWinKind::FinderTrash && w.rect.contains(x, y)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool MacDesktop::moveFinderItemToTrash(DeskWindow& w, int itemIdx) {
+    if (w.kind == DeskWinKind::FinderHD && itemIdx >= 0 && itemIdx < static_cast<int>(hdItems_.size())) {
+        std::string mkey = metaKeyForHDItem(itemIdx);
+        if (itemLocked(mkey)) {
+            showToast("Cannot move locked item '" + hdItems_[static_cast<size_t>(itemIdx)].name + "' to the Trash.");
+            if (onBeep) onBeep();
+            return false;
+        }
+        const auto& it = hdItems_[static_cast<size_t>(itemIdx)];
+        TrashedItem ti;
+        ti.name = it.name;
+        ti.iconType = it.iconType;
+        ti.actionId = it.actionId;
+        ti.fileType = it.fileType;
+        ti.creator = it.creator;
+        ti.sizeBytes = it.sizeBytes;
+        ti.isFolder = it.isFolder;
+        ti.origWhere = "Macintosh HD";
+        ti.origVolIdx = -1;
+        trashItems_.push_back(std::move(ti));
+        std::string movedName = it.name;
+        hdItems_.erase(hdItems_.begin() + itemIdx);
+        w.selectedItem = -1;
+        w.selectedAll = false;
+        showToast("Moved '" + movedName + "' to the Trash.");
+        return true;
+    }
+    if (w.kind == DeskWinKind::FinderVolume && w.volumeIndex >= 0 &&
+        w.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
+        auto& mv = mountedVolumes_[static_cast<size_t>(w.volumeIndex)];
+        if (itemIdx < 0 || itemIdx >= static_cast<int>(mv.files.size())) return false;
+        std::string mkey = metaKeyForVolumeFile(w.volumeIndex, itemIdx);
+        if (itemLocked(mkey)) {
+            showToast("Cannot move locked item '" + mv.files[static_cast<size_t>(itemIdx)].name + "' to the Trash.");
+            if (onBeep) onBeep();
+            return false;
+        }
+        const auto& f = mv.files[static_cast<size_t>(itemIdx)];
+        TrashedItem ti;
+        ti.name = f.name;
+        ti.iconType = f.isFolder ? 5 : ((f.executable || f.fileType == fourCC("APPL")) ? 3 : 2);
+        ti.fileType = f.fileType;
+        ti.creator = f.creator;
+        ti.sizeBytes = static_cast<uint32_t>(f.dataFork.size() + f.resourceFork.size());
+        ti.isFolder = f.isFolder;
+        ti.origWhere = mv.name;
+        ti.origVolIdx = w.volumeIndex;
+        ti.fileRecord = f;
+        trashItems_.push_back(std::move(ti));
+        std::string movedName = f.name;
+        mv.files.erase(mv.files.begin() + itemIdx);
+        w.selectedItem = -1;
+        w.selectedAll = false;
+        showToast("Moved '" + movedName + "' to the Trash.");
+        return true;
+    }
+    return false;
+}
+
+void MacDesktop::openSelectedInFinderOrDesktop() {
+    if (auto* tw = topWindow()) {
+        if (tw->kind == DeskWinKind::FinderHD && tw->selectedItem >= 0 &&
+            tw->selectedItem < static_cast<int>(hdItems_.size())) {
+            const auto& it = hdItems_[static_cast<size_t>(tw->selectedItem)];
+            if (it.isFolder) showToast("Folder '" + it.name + "' is empty.");
+            else launchHDItem(it);
+            return;
+        }
+        if (tw->kind == DeskWinKind::FinderVolume && tw->volumeIndex >= 0 &&
+            tw->volumeIndex < static_cast<int>(mountedVolumes_.size()) &&
+            tw->selectedItem >= 0 && tw->selectedItem < static_cast<int>(mountedVolumes_[tw->volumeIndex].files.size())) {
+            launchVolumeFile(mountedVolumes_[tw->volumeIndex].files[static_cast<size_t>(tw->selectedItem)],
+                             &mountedVolumes_[tw->volumeIndex]);
+            return;
+        }
+    }
+    for (const auto& ic : desktopIcons_) {
+        if (!ic.selected) continue;
+        if (ic.iconKind == 0) {
+            openOrFocusWindow(DeskWinKind::FinderHD, "Macintosh HD", defaultRectForKind(DeskWinKind::FinderHD));
+        } else if (ic.iconKind == 1) {
+            openOrFocusWindow(DeskWinKind::FinderTrash, "Trash", defaultRectForKind(DeskWinKind::FinderTrash));
+        } else if (ic.iconKind == 2 && ic.volumeIndex >= 0 &&
+                   ic.volumeIndex < static_cast<int>(mountedVolumes_.size())) {
+            openOrFocusWindow(DeskWinKind::FinderVolume, ic.label,
+                              defaultRectForKind(DeskWinKind::FinderVolume), ic.volumeIndex);
+        }
+        return;
+    }
+}
+
+void MacDesktop::setFinderWindowsVisible(bool visible) {
+    finderHidden_ = !visible;
+    for (auto& w : windows_) {
+        if (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
+            w.kind == DeskWinKind::FinderTrash) {
+            w.visible = visible;
+        }
+    }
+    showToast(visible ? "Showing Finder windows." : "Finder hidden.");
+}
+
+void MacDesktop::hideOtherWindows(int keepId) {
+    for (auto& w : windows_) {
+        if (w.id != keepId) w.visible = false;
+    }
+    // Check if all Finder windows are now hidden
+    bool anyFinderVis = false;
+    for (const auto& w : windows_) {
+        if ((w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
+             w.kind == DeskWinKind::FinderTrash) && w.visible) {
+            anyFinderVis = true;
+            break;
+        }
+    }
+    finderHidden_ = !anyFinderVis;
+    showToast("Hidden other windows.");
+}
+
+void MacDesktop::showAllWindows() {
+    finderHidden_ = false;
+    for (auto& w : windows_) {
+        w.visible = true;
+    }
+    showToast("Showing all open windows.");
 }
 
 // =========================================================================
@@ -4285,6 +6180,7 @@ void MacDesktop::handleAboutClick(const DeskWindow& w, int lx, int ly) {
 
 bool MacDesktop::windowHasGrowBox(const DeskWindow& w) const {
     return (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
+            w.kind == DeskWinKind::FinderTrash ||
             w.kind == DeskWinKind::TeachText || w.kind == DeskWinKind::WebBrowser);
 }
 
@@ -4307,6 +6203,7 @@ void MacDesktop::getWindowMinSize(const DeskWindow& w, int& minW, int& minH) con
 
 bool MacDesktop::windowHasVScrollBar(const DeskWindow& w) const {
     return (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
+            w.kind == DeskWinKind::FinderTrash ||
             w.kind == DeskWinKind::TeachText || w.kind == DeskWinKind::WebBrowser ||
             w.kind == DeskWinKind::Stickies);
 }
@@ -4335,9 +6232,10 @@ void MacDesktop::getWindowHScrollMetrics(const DeskWindow& w, int& scrollPos, in
     scrollPos = 0;
     maxScroll = 0;
     pageSize = std::max(24, w.rect.width() - 16);
-    if ((w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume) && listView_) {
+    if ((w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
+         w.kind == DeskWinKind::FinderTrash) && listView_) {
         pageSize = std::max(24, w.rect.width() - 18);
-        constexpr int kListContentWidth = 310;
+        constexpr int kListContentWidth = 370;
         maxScroll = std::max(0, kListContentWidth - pageSize);
         scrollPos = std::clamp(w.scrollX, 0, maxScroll);
     }
@@ -4474,12 +6372,15 @@ void MacDesktop::getWindowScrollMetrics(const DeskWindow& w, int& scrollPos, int
         int contentH = computeWrappedTextHeight(stickyText_, FONT_GENEVA, w.rect.width() - 22);
         maxScroll = std::max(0, contentH - pageSize);
         scrollPos = std::clamp(w.scrollY, 0, maxScroll);
-    } else if (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume) {
+    } else if (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
+               w.kind == DeskWinKind::FinderTrash) {
         int count = (w.kind == DeskWinKind::FinderHD)
             ? static_cast<int>(hdItems_.size())
-            : (w.volumeIndex >= 0 && w.volumeIndex < static_cast<int>(mountedVolumes_.size())
-               ? static_cast<int>(mountedVolumes_[w.volumeIndex].files.size()) : 0);
-        pageSize = std::max(24, w.rect.height() - 16 - 20);
+            : (w.kind == DeskWinKind::FinderTrash)
+                ? static_cast<int>(trashItems_.size())
+                : (w.volumeIndex >= 0 && w.volumeIndex < static_cast<int>(mountedVolumes_.size())
+                   ? static_cast<int>(mountedVolumes_[w.volumeIndex].files.size()) : 0);
+        pageSize = std::max(24, w.rect.height() - 16 - (listView_ ? 37 : 20));
         int contentH = 0;
         if (listView_) {
             contentH = count * 16 + 12;

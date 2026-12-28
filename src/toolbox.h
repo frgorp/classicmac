@@ -72,7 +72,9 @@ struct HLEWindow {
 
 struct HLEMenuItem {
     std::string text;
-    char cmdKey = 0;
+    char cmdKey = 0;       // Command shortcut char, or 0x1B (hMenuCmd) for hierarchical submenu
+    uint8_t markChar = 0;  // Mark char (0x12 = checkmark; if cmdKey == 0x1B, submenu menuID)
+    uint8_t style = 0;     // QuickDraw TextStyleFlags
     bool enabled = true;
     bool checked = false;
     bool isSeparator = false;
@@ -83,6 +85,7 @@ struct HLEMenu {
     int16_t menuID = 0;
     std::string title;
     std::vector<HLEMenuItem> items;
+    uint32_t enableFlags = 0xFFFFFFFFu;
     bool inMenuBar = false;
 };
 
@@ -235,6 +238,17 @@ public:
     MacPoint mousePos() const { return mousePos_; }
     bool mouseDown() const { return mouseBtnDown_; }
 
+    // Standard File (_Pack3) & Alert interaction mode:
+    // Auto = interactive when host GUI clipboard bridge is wired, headless fallback otherwise.
+    enum class StdFileMode : uint8_t {
+        Auto = 0,
+        Interactive = 1,
+        Headless = 2
+    };
+    void setStdFileMode(StdFileMode mode) { stdFileMode_ = mode; }
+    StdFileMode stdFileMode() const { return stdFileMode_; }
+    int16_t hilitedMenuID() const { return hilitedMenuID_; }
+
 private:
     Memory& mem_;
     M68kCPU& cpu_;
@@ -306,6 +320,8 @@ private:
     uint32_t userItemFinishTramp_ = 0;
     uint32_t mdefFinishTramp_ = 0;
     uint32_t mixedModeFinishTramp_ = 0;
+    uint32_t actionFinishTramp_ = 0;
+    uint32_t tmFinishTramp_ = 0;
     bool mixedModeActive_ = false;
     int cdefDepth_ = 0;
     bool cdefReturned_ = false;
@@ -317,9 +333,14 @@ private:
     bool mdefReturned_ = false;
     int mixedModeDepth_ = 0;
     bool mixedModeReturned_ = false;
+    int actionDepth_ = 0;
+    bool actionReturned_ = false;
+    int tmDepth_ = 0;
+    bool tmReturned_ = false;
     std::unordered_set<uint32_t> classicGrafPorts_;
     struct MenuTrackState {
         bool active = false;
+        bool isPopUp = false;
         size_t menuIdx = 0;
         uint32_t menuHandle = 0;
         uint32_t mdefProc = 0;
@@ -331,8 +352,72 @@ private:
         bool hasSavedPixels = false;
         MacRect savedRect{};
         std::vector<uint8_t> savedVram;
+        // Hierarchical submenu state (cmdKey == 0x1B, markChar == subMenuID)
+        bool subActive = false;
+        size_t subMenuIdx = 0;
+        int16_t subMenuID = 0;
+        int16_t subChosenItem = 0;
+        MacRect subMenuRect{};
+        bool hasSavedSubPixels = false;
+        MacRect savedSubRect{};
+        std::vector<uint8_t> savedSubVram;
     };
     MenuTrackState menuTrack_{};
+    struct ControlTrackState {
+        bool active = false;
+        uint32_t handle = 0;
+        uint32_t actionProc = 0;
+        int16_t startPart = 0;
+        int16_t curPart = 0;
+        int16_t thumbOffset = 0;
+        int16_t origValue = 0;
+        uint32_t startTick = 0;
+        uint32_t lastActionTick = 0;
+        bool isHoriz = false;
+    };
+    ControlTrackState ctrlTrack_{};
+    struct TimeMgrTask {
+        uint32_t taskPtr = 0;
+        bool extended = false;
+        bool active = false;
+        bool primedInMicros = false;
+        int64_t remainingUs = 0;
+    };
+    std::vector<TimeMgrTask> tmTasks_;
+    StdFileMode stdFileMode_ = StdFileMode::Auto;
+    struct StdFileEntry {
+        int32_t nodeId = 0;
+        std::string name;
+        bool isDir = false;
+        uint32_t fileType = 0;
+    };
+    struct StdFileTrackState {
+        bool active = false;
+        int16_t sel = 0;
+        bool isPut = false;
+        bool isStd7 = false;
+        uint32_t replyPtr = 0;
+        int32_t curDirId = MacVFS::PREFS_DIR_ID;
+        std::string prompt;
+        std::string filename;
+        std::vector<uint32_t> wantedTypes;
+        std::vector<StdFileEntry> entries;
+        int selectedIdx = 0;
+        int scrollTop = 0;
+        uint32_t lastClickTick = 0;
+        int lastClickIdx = -1;
+        bool needsRedraw = true;
+    };
+    StdFileTrackState stdFile_{};
+    struct AlertTrackState {
+        bool active = false;
+        uint16_t trapOp = 0;
+        int16_t alertID = 0;
+        MacRect bounds{};
+        std::vector<HLEDialogItem> items;
+        bool drawn = false;
+    };
+    AlertTrackState alertTrack_{};
     struct GrowTrackState {
         bool active = false;
         uint32_t windowPtr = 0;
@@ -429,7 +514,22 @@ private:
     void callUserItemProc(uint32_t procAddr, uint32_t dlgPtr, int16_t itemNo);
     void callMenuDefProc(uint32_t procAddr, int16_t msg, uint32_t menuH,
                          uint32_t rectPtr, uint32_t hitPt, uint32_t whichItemPtr);
+    void callControlActionProc(uint32_t procAddr, uint32_t ctrlHandle, int16_t partCode, bool noArgs = false);
+    void callTimeMgrProc(uint32_t procAddr, uint32_t tmTaskPtr);
+    void pumpTimeManagerTasks();
     void pumpDoubleBufferAudio();
+
+    bool isInteractiveModal() const;
+    int16_t hitTestControlPart(const HLEControl& c, int16_t lh, int16_t lv) const;
+    MacRect computeMenuRect(const HLEMenu& m, int left, int top, int minW) const;
+    void drawStandardMenuBox(const HLEMenu& m, const MacRect& mr, int16_t hiItem);
+    void saveMenuPixels(const MacRect& r, bool isSub);
+    void restoreMenuPixels(bool isSub);
+    void drawAlertBox(uint16_t trapOp, const MacRect& bounds, const std::vector<HLEDialogItem>& items);
+    void refreshStdFileEntries();
+    void drawStdFileDialog();
+    void writeStdFileReply(uint32_t replyPtr, bool isPut, bool isStd7, bool good,
+                           int32_t dirId, const std::string& name, uint32_t fileType);
 
     // Helper to convert QuickDraw Region handle -> bounding MacRect
     MacRect regionToRect(uint32_t rgnHandle) const;

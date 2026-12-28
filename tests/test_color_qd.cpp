@@ -1029,5 +1029,466 @@ TEST_F(ColorQDFixture, OneBitToEightBitAndOneBitToOneBitFastPaths) {
     mem.disposePtr(winPort);
 }
 
+// =========================================================================
+// 13. Complex Mac Regions: OpenRgn/CloseRgn & Scanline-Inversion Algebra
+// =========================================================================
+
+TEST_F(ColorQDFixture, ComplexRegionsOpenCloseAndBooleanAlgebra) {
+    uint32_t winPort = mem.newPtr(156, true);
+    cqd.initCGrafPort(winPort, {0, 0, 480, 640}, {0, 0, 480, 640});
+    cqd.syncQuickDrawFromPort(winPort);
+    qd.clearScreen(false);
+
+    // 13a. OpenRgn / CloseRgn with nested FrameRect -> hollow square (must NOT draw to VRAM while recording!)
+    uint32_t recRgn = mem.newHandle(10, true);
+    cqd.openRgn();
+    qd.frameRect({10, 10, 30, 30});
+    qd.frameRect({16, 16, 24, 24});
+    cqd.closeRgn(recRgn);
+
+    // Nothing should have been painted onto screen VRAM during OpenRgn..CloseRgn
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 10 * 640 + 10), 0u);
+    EXPECT_FALSE(cqd.emptyRgn(recRgn));
+    EXPECT_GT(mem.read16(mem.derefHandle(recRgn)), 10u); // Non-rectangular complex region
+
+    // Compare against hand-crafted canonical hollow square region
+    uint32_t handHollow = createHollowSquareRegion(mem);
+    EXPECT_TRUE(cqd.equalRgn(recRgn, handHollow));
+
+    // PtInRgn & RectInRgn discriminate hollow interior from rim!
+    EXPECT_TRUE(cqd.ptInRgn({12, 12}, recRgn));  // rim
+    EXPECT_FALSE(cqd.ptInRgn({20, 20}, recRgn)); // inner hole
+    EXPECT_FALSE(cqd.ptInRgn({5, 5}, recRgn));   // outside
+    EXPECT_FALSE(cqd.rectInRgn({17, 17, 23, 23}, recRgn)); // entirely inside hole!
+    EXPECT_TRUE(cqd.rectInRgn({14, 14, 20, 20}, recRgn));  // overlaps rim
+
+    // 13b. Boolean Algebra: UnionRgn, SectRgn, DiffRgn, XorRgn
+    uint32_t rOuter = mem.newHandle(10, true);
+    uint32_t rInner = mem.newHandle(10, true);
+    uint32_t rDst   = mem.newHandle(10, true);
+    cqd.setRectRgn(rOuter, 10, 10, 30, 30);
+    cqd.setRectRgn(rInner, 16, 16, 24, 24);
+
+    // DiffRgn(outer, inner) == hollow square
+    cqd.diffRgn(rOuter, rInner, rDst);
+    EXPECT_TRUE(cqd.equalRgn(rDst, handHollow));
+
+    // UnionRgn(hollow, inner) simplifies back to a 10-byte rect equal to rOuter!
+    cqd.unionRgn(rDst, rInner, rDst); // In-place dst == srcA safety!
+    EXPECT_TRUE(cqd.equalRgn(rDst, rOuter));
+    EXPECT_EQ(mem.read16(mem.derefHandle(rDst)), 10u);
+
+    // XorRgn(outer, inner) == hollow square
+    cqd.xorRgn(rOuter, rInner, rDst);
+    EXPECT_TRUE(cqd.equalRgn(rDst, handHollow));
+
+    // SectRgn(hollow, shifted rect [20..40)x[20..40)) -> only bottom-right L-corner!
+    uint32_t rShift = mem.newHandle(10, true);
+    cqd.setRectRgn(rShift, 20, 20, 40, 40);
+    cqd.sectRgn(handHollow, rShift, rDst);
+    EXPECT_FALSE(cqd.ptInRgn({22, 22}, rDst)); // in hole
+    EXPECT_TRUE(cqd.ptInRgn({26, 26}, rDst));  // in bottom-right rim
+    EXPECT_FALSE(cqd.ptInRgn({12, 12}, rDst)); // outside rShift
+
+    // 13c. OffsetRgn & InsetRgn (positive shrink & negative expand on complex hollow region!)
+    cqd.copyRgn(handHollow, rDst);
+    cqd.offsetRgn(rDst, 100, 50);
+    EXPECT_FALSE(cqd.ptInRgn({12, 12}, rDst));
+    EXPECT_TRUE(cqd.ptInRgn({62, 112}, rDst));
+    EXPECT_FALSE(cqd.ptInRgn({70, 120}, rDst));
+
+    cqd.copyRgn(handHollow, rDst);
+    cqd.insetRgn(rDst, 2, 2); // Outer [10..30)->[12..28), inner hole [16..24)->[14..26) (2px rim!)
+    EXPECT_FALSE(cqd.ptInRgn({11, 15}, rDst)); // eroded outer edge
+    EXPECT_TRUE(cqd.ptInRgn({13, 15}, rDst));  // inside remaining 2px rim
+    EXPECT_FALSE(cqd.ptInRgn({15, 15}, rDst)); // expanded inner hole!
+
+    cqd.copyRgn(handHollow, rDst);
+    cqd.insetRgn(rDst, -2, -2); // Outer [8..32), inner hole shrinks to [18..22)!
+    EXPECT_TRUE(cqd.ptInRgn({9, 15}, rDst));
+    EXPECT_TRUE(cqd.ptInRgn({17, 17}, rDst));
+    EXPECT_FALSE(cqd.ptInRgn({20, 20}, rDst));
+
+    // 13d. OpenRgn with FrameOval AND LineTo triangle!
+    uint32_t ovalRgn = mem.newHandle(10, true);
+    cqd.openRgn();
+    qd.frameOval({100, 100, 140, 140});
+    cqd.closeRgn(ovalRgn);
+    EXPECT_TRUE(cqd.ptInRgn({120, 120}, ovalRgn));  // center inside oval
+    EXPECT_FALSE(cqd.ptInRgn({101, 101}, ovalRgn)); // top-left corner outside oval!
+
+    uint32_t triRgn = mem.newHandle(10, true);
+    cqd.openRgn();
+    qd.moveTo(200, 100);
+    qd.lineTo(240, 140);
+    qd.lineTo(160, 140);
+    qd.lineTo(200, 100);
+    cqd.closeRgn(triRgn);
+    EXPECT_TRUE(cqd.ptInRgn({130, 200}, triRgn));  // inside triangle
+    EXPECT_FALSE(cqd.ptInRgn({105, 165}, triRgn)); // upper-left outside triangle!
+
+    mem.disposeHandle(triRgn);
+    mem.disposeHandle(ovalRgn);
+    mem.disposeHandle(rShift);
+    mem.disposeHandle(rDst);
+    mem.disposeHandle(rInner);
+    mem.disposeHandle(rOuter);
+    mem.disposeHandle(handHollow);
+    mem.disposeHandle(recRgn);
+    cqd.closeCGrafPort(winPort);
+    mem.disposePtr(winPort);
+}
+
+// =========================================================================
+// 14. ScrollRect with Exact L-Shaped Complex UpdateRgn
+// =========================================================================
+
+TEST_F(ColorQDFixture, ScrollRectComputesExactLShapedUpdateRgn) {
+    uint32_t winPort = mem.newPtr(156, true);
+    cqd.initCGrafPort(winPort, {0, 0, 480, 640}, {0, 0, 480, 640});
+    cqd.syncQuickDrawFromPort(winPort);
+    qd.clearScreen(false);
+
+    // Paint a red marker at (30, 30) inside [0..100)x[0..100)
+    cqd.setRGBForeColor(winPort, {0xFFFF, 0x0000, 0x0000});
+    qd.paintRect({28, 28, 34, 34});
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 30 * 640 + 30), 35u);
+
+    uint32_t updRgn = mem.newHandle(10, true);
+    cqd.scrollRect(winPort, {0, 0, 100, 100}, 16, 20, updRgn);
+
+    // Marker moved to (46, 50) and old spot (30, 30) erased to white (0)
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 50 * 640 + 46), 35u);
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 30 * 640 + 30), 0u);
+
+    // updateRgn must be the exact L-shaped exposed region: top [0..20)x[0..100) U left [20..100)x[0..16)
+    EXPECT_GT(mem.read16(mem.derefHandle(updRgn)), 10u);
+    EXPECT_TRUE(cqd.ptInRgn({10, 50}, updRgn));  // top exposed strip
+    EXPECT_TRUE(cqd.ptInRgn({50, 8}, updRgn));   // left exposed strip
+    EXPECT_FALSE(cqd.ptInRgn({50, 50}, updRgn)); // shifted content interior NOT in updateRgn!
+
+    // 1D scroll (0, -15) -> simplifies cleanly to a 10-byte bottom strip {85, 0, 100, 100}
+    cqd.scrollRect(winPort, {0, 0, 100, 100}, 0, -15, updRgn);
+    EXPECT_EQ(mem.read16(mem.derefHandle(updRgn)), 10u);
+    expectRectEq(mem.readRect(mem.derefHandle(updRgn) + 2), {85, 0, 100, 100});
+
+    mem.disposeHandle(updRgn);
+    cqd.closeCGrafPort(winPort);
+    mem.disposePtr(winPort);
+}
+
+// =========================================================================
+// 15. CopyDeepMask Multi-Depth Per-Channel Blending
+// =========================================================================
+
+TEST_F(ColorQDFixture, CopyDeepMaskMultiDepthPerChannelBlend) {
+    uint32_t winPort = mem.newPtr(156, true);
+    cqd.initCGrafPort(winPort, {0, 0, 480, 640}, {0, 0, 480, 640});
+    cqd.syncQuickDrawFromPort(winPort);
+
+    // Fill destination with pure blue (0, 0, 0xFFFF)
+    uint8_t blueIdx = static_cast<uint8_t>(cqd.color2Index({0x0000, 0x0000, 0xFFFF}));
+    cqd.setRGBForeColor(winPort, {0x0000, 0x0000, 0xFFFF});
+    qd.paintRect({0, 0, 16, 16});
+
+    // Source 16x16 8bpp pure red (35)
+    uint32_t srcBuf = mem.newPtr(16 * 16, true);
+    for (int i = 0; i < 256; ++i) mem.write8(srcBuf + static_cast<uint32_t>(i), 35u);
+    uint32_t srcPM = mem.newPtr(50, true);
+    mem.write32(srcPM + 0, srcBuf);
+    mem.write16(srcPM + 4, static_cast<uint16_t>(0x8000u | 16u));
+    mem.writeRect(srcPM + 6, {0, 0, 16, 16});
+    mem.write16(srcPM + 32, 8);
+    mem.write32(srcPM + 42, cqd.mainClut());
+
+    // 8-bit grayscale deep mask (pmTable == 0 -> standard 8-bit grayscale 0=white..255=black):
+    //   x in [0..5):   0   (white -> 0% src, stays pure blue)
+    //   x in [5..11):  128 (50% gray -> ~50/50 purple blend of red & blue!)
+    //   x in [11..16): 255 (black -> 100% src, pure red)
+    uint32_t maskBuf = mem.newPtr(16 * 16, true);
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            uint8_t mv = (x < 5) ? 0u : ((x < 11) ? 128u : 255u);
+            mem.write8(maskBuf + static_cast<uint32_t>(y * 16 + x), mv);
+        }
+    }
+    uint32_t maskPM = mem.newPtr(50, true);
+    mem.write32(maskPM + 0, maskBuf);
+    mem.write16(maskPM + 4, static_cast<uint16_t>(0x8000u | 16u));
+    mem.writeRect(maskPM + 6, {0, 0, 16, 16});
+    mem.write16(maskPM + 32, 8);
+    mem.write32(maskPM + 42, 0u);
+
+    cqd.copyMask(winPort, srcPM, maskPM, winPort + 2, {0, 0, 16, 16}, {0, 0, 16, 16}, {0, 0, 16, 16}, srcCopy, 0);
+
+    // White mask region -> untouched blue
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 8 * 640 + 2), blueIdx);
+    // Black mask region -> pure red (35)
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 8 * 640 + 13), 35u);
+    // Mid-gray mask region -> blended purple (both R and B ~mid-range, G near 0!)
+    MacRGB16 mid = cqd.index2Color(mem.read8(COLOR_VRAM_BASE + 8 * 640 + 8));
+    EXPECT_GT(mid.r, 0x4000u);
+    EXPECT_LT(mid.r, 0xD000u);
+    EXPECT_LT(mid.g, 0x2000u);
+    EXPECT_GT(mid.b, 0x4000u);
+    EXPECT_LT(mid.b, 0xD000u);
+
+    mem.disposePtr(maskPM);
+    mem.disposePtr(maskBuf);
+    mem.disposePtr(srcPM);
+    mem.disposePtr(srcBuf);
+    cqd.closeCGrafPort(winPort);
+    mem.disposePtr(winPort);
+}
+
+// =========================================================================
+// 16. SeedCFill & CalcCMask (MacPaint 2.0 Paint Bucket & Lasso) + 1-Bit
+// =========================================================================
+
+TEST_F(ColorQDFixture, SeedCFillAndCalcCMaskBucketAndLasso) {
+    // Build a 32x32 8-bit source PixMap:
+    // White (0) background, closed red (35) ring on [6..26)x[6..26) border (2px thick),
+    // white interior [8..24)x[8..24) with a small green island at [14..18)x[14..18).
+    uint32_t srcBuf = mem.newPtr(32 * 32, true);
+    uint8_t greenIdx = static_cast<uint8_t>(cqd.color2Index({0x0000, 0xFFFF, 0x0000}));
+    for (int y = 0; y < 32; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            uint8_t v = 0u;
+            bool inOuter = (x >= 6 && x < 26 && y >= 6 && y < 26);
+            bool inInner = (x >= 8 && x < 24 && y >= 8 && y < 24);
+            if (inOuter && !inInner) v = 35u; // closed red ring
+            if (x >= 14 && x < 18 && y >= 14 && y < 18) v = greenIdx; // green island inside ring
+            mem.write8(srcBuf + static_cast<uint32_t>(y * 32 + x), v);
+        }
+    }
+    uint32_t srcPM = mem.newPtr(50, true);
+    mem.write32(srcPM + 0, srcBuf);
+    mem.write16(srcPM + 4, static_cast<uint16_t>(0x8000u | 32u));
+    mem.writeRect(srcPM + 6, {0, 0, 32, 32});
+    mem.write16(srcPM + 32, 8);
+    mem.write32(srcPM + 42, cqd.mainClut());
+
+    // 32x32 1-bit destination mask BitMap (rowBytes = 4)
+    uint32_t dstBuf = mem.newPtr(4 * 32, true);
+    uint32_t dstBM  = mem.newPtr(14, true);
+    mem.write32(dstBM + 0, dstBuf);
+    mem.write16(dstBM + 4, 4);
+    mem.writeRect(dstBM + 6, {0, 0, 32, 32});
+
+    auto dstBit = [&](int x, int y) -> bool {
+        uint8_t b = mem.read8(dstBuf + static_cast<uint32_t>(y * 4 + (x >> 3)));
+        return (b & (0x80u >> (x & 7))) != 0u;
+    };
+
+    // 16a. SeedCFill (paint bucket) seeded at (10, 10) inside white ring chamber
+    cqd.seedCFill(srcPM, dstBM, {0, 0, 32, 32}, {0, 0, 32, 32}, 10, 10);
+    EXPECT_TRUE(dstBit(10, 10));  // seeded white chamber -> filled!
+    EXPECT_TRUE(dstBit(22, 22));  // opposite corner of white chamber -> filled!
+    EXPECT_FALSE(dstBit(15, 15)); // green island -> NOT filled!
+    EXPECT_FALSE(dstBit(7, 7));   // red wall -> NOT filled!
+    EXPECT_FALSE(dstBit(2, 2));   // exterior white -> NOT leaked!
+
+    // 16b. CalcCMask (lasso with seedRGB = pure red wall) -> captures ring + ENTIRE interior (including green island!)
+    MacRGB16 redWall{0xFFFF, 0x0000, 0x0000};
+    cqd.calcCMask(srcPM, dstBM, {0, 0, 32, 32}, {0, 0, 32, 32}, &redWall);
+    EXPECT_FALSE(dstBit(2, 2));  // exterior white leaked -> 0
+    EXPECT_TRUE(dstBit(7, 7));   // red ring wall -> 1
+    EXPECT_TRUE(dstBit(10, 10)); // enclosed white interior -> 1
+    EXPECT_TRUE(dstBit(15, 15)); // enclosed green island -> 1!
+
+    // 16c. 1-bit SeedFill & CalcMask
+    uint32_t s1 = mem.newPtr(2 * 16, true);
+    uint32_t d1 = mem.newPtr(2 * 16, true);
+    // Draw a closed 1-bit box [3..13)x[3..13)
+    for (int y = 3; y < 13; ++y) {
+        for (int x = 3; x < 13; ++x) {
+            if (x == 3 || x == 12 || y == 3 || y == 12) {
+                uint32_t a = s1 + static_cast<uint32_t>(y * 2 + (x >> 3));
+                mem.write8(a, static_cast<uint8_t>(mem.read8(a) | (0x80u >> (x & 7))));
+            }
+        }
+    }
+    auto d1Bit = [&](int x, int y) -> bool {
+        return (mem.read8(d1 + static_cast<uint32_t>(y * 2 + (x >> 3))) & (0x80u >> (x & 7))) != 0u;
+    };
+    cqd.seedFill(s1, d1, 2, 2, 16, 1, 8, 8);
+    EXPECT_TRUE(d1Bit(8, 8));
+    EXPECT_FALSE(d1Bit(3, 3));
+    EXPECT_FALSE(d1Bit(1, 1));
+
+    cqd.calcMask(s1, d1, 2, 2, 16, 1);
+    EXPECT_TRUE(d1Bit(8, 8));
+    EXPECT_TRUE(d1Bit(3, 3));
+    EXPECT_FALSE(d1Bit(1, 1));
+
+    mem.disposePtr(d1);
+    mem.disposePtr(s1);
+    mem.disposePtr(dstBM);
+    mem.disposePtr(dstBuf);
+    mem.disposePtr(srcPM);
+    mem.disposePtr(srcBuf);
+}
+
+// =========================================================================
+// 17. Full PixPat Color Tiling & PICT v2 Extended Opcodes
+//     (BkPixPat, PnPixPat, FillPixPat, DirectBitsRgn, ShortLineFrom)
+// =========================================================================
+
+TEST_F(ColorQDFixture, PixPatColorTilingAndPictV2ExtendedOpcodes) {
+    uint32_t winPort = mem.newPtr(156, true);
+    cqd.initCGrafPort(winPort, {0, 0, 480, 640}, {0, 0, 480, 640});
+    cqd.syncQuickDrawFromPort(winPort);
+    qd.clearScreen(false);
+
+    // 17a. Full patType == 1 2x2 red/blue checkerboard PixPatHandle in RAM
+    uint8_t redIdx   = static_cast<uint8_t>(cqd.color2Index({0xFFFF, 0x0000, 0x0000}));
+    uint8_t blueIdx  = static_cast<uint8_t>(cqd.color2Index({0x0000, 0x0000, 0xFFFF}));
+    uint8_t greenIdx = static_cast<uint8_t>(cqd.color2Index({0x0000, 0xFFFF, 0x0000}));
+
+    uint32_t ppH = cqd.newPixPat();
+    uint32_t pmH = cqd.newPixMap();
+    uint32_t dataH = mem.newHandle(4, true); // 2x2 8bpp (rowBytes=2)
+    {
+        uint32_t dp = mem.derefHandle(dataH);
+        mem.write8(dp + 0, redIdx);  mem.write8(dp + 1, blueIdx);
+        mem.write8(dp + 2, blueIdx); mem.write8(dp + 3, redIdx);
+        uint32_t pm = mem.derefHandle(pmH);
+        mem.write16(pm + 4, static_cast<uint16_t>(0x8000u | 2u));
+        mem.writeRect(pm + 6, {0, 0, 2, 2});
+        mem.write16(pm + 32, 8);
+        mem.write32(pm + 42, cqd.mainClut());
+        uint32_t pp = mem.derefHandle(ppH);
+        mem.write16(pp + 0, 1); // patType = 1 (full color PixPat)
+        mem.write32(pp + 2, pmH);
+        mem.write32(pp + 6, dataH);
+    }
+
+    cqd.fillCRect(winPort, {10, 10, 30, 30}, ppH);
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 10 * 640 + 10), redIdx);  // (even, even) -> red
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 10 * 640 + 11), blueIdx); // (odd,  even) -> blue
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 11 * 640 + 10), blueIdx); // (even, odd)  -> blue
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 11 * 640 + 11), redIdx);  // (odd,  odd)  -> red
+
+    cqd.fillCOval(winPort, {40, 40, 80, 80}, ppH);
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 60 * 640 + 60), redIdx);  // center of oval
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 60 * 640 + 61), blueIdx);
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 41 * 640 + 41), 0u);      // corner outside oval untouched
+
+    uint32_t holeRgn = createHollowSquareRegion(mem);
+    cqd.offsetRgn(holeRgn, 100, 0); // [10..30) x [110..130) with hole [16..24) x [116..124)
+    cqd.fillCRgn(winPort, holeRgn, ppH);
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 12 * 640 + 112), redIdx);
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 20 * 640 + 120), 0u); // hole untouched!
+    mem.disposeHandle(holeRgn);
+
+    // 17b. PICT v2 with BkPixPat(0x0012), PnPixPat(0x0013), FillPixPat(0x0014),
+    //      ShortLineFrom(0x0023), and DirectBitsRgn(0x009B) with hollow mask region!
+    BigEndianWriter p;
+    p.u16(0);
+    p.rect({0, 0, 100, 100});
+    p.u16(0x0011); p.u16(0x02FF); // PICT v2
+    p.u16(0x0C00); for (int i = 0; i < 6; ++i) p.u32(0); // HeaderOp
+
+    auto writeFull2x2PixPat = [&](uint16_t op, MacRGB16 c0, MacRGB16 c1) {
+        p.u16(op);
+        p.u16(1); // patType = 1
+        for (int i = 0; i < 8; ++i) p.u8(0xAA); // pat1Data
+        // 46-byte PixMap (no baseAddr): rowBytes=2 (<8 so uncompressed!), bounds={0,0,2,2}, 8bpp
+        p.u16(0x8000u | 2u);
+        p.rect({0, 0, 2, 2});
+        p.u16(0); p.u16(0); p.u32(0);
+        p.u32(0x00480000); p.u32(0x00480000);
+        p.u16(0); p.u16(8); p.u16(1); p.u16(8);
+        p.u32(0); p.u32(0); p.u32(0);
+        // 2-entry ColorTable
+        p.u32(0); p.u16(0); p.u16(1);
+        p.u16(0); p.u16(c0.r); p.u16(c0.g); p.u16(c0.b);
+        p.u16(1); p.u16(c1.r); p.u16(c1.g); p.u16(c1.b);
+        // 2x2 pixel data (checkerboard)
+        p.u8(0); p.u8(1);
+        p.u8(1); p.u8(0);
+    };
+
+    // BkPixPat (0x0012): green/blue 2x2 tile -> EraseRect {0, 0, 20, 20}
+    writeFull2x2PixPat(0x0012, {0x0000, 0xFFFF, 0x0000}, {0x0000, 0x0000, 0xFFFF});
+    p.u16(0x0032); p.rect({0, 0, 20, 20}); // EraseRect uses BkPixPat!
+
+    // PnPixPat (0x0013): red/green 2x2 tile -> PaintRect {0, 30, 20, 50}
+    writeFull2x2PixPat(0x0013, {0xFFFF, 0x0000, 0x0000}, {0x0000, 0xFFFF, 0x0000});
+    p.u16(0x0031); p.rect({0, 30, 20, 50}); // PaintRect uses PnPixPat!
+
+    // FillPixPat (0x0014): patType == 2 solid blue RGB dither -> FillRect {0, 60, 20, 80}
+    p.u16(0x0014);
+    p.u16(2); // patType = 2
+    for (int i = 0; i < 8; ++i) p.u8(0xFF);
+    p.u16(0x0000); p.u16(0x0000); p.u16(0xFFFF); // RGB blue
+    p.u16(0x0034); p.rect({0, 60, 20, 80}); // FillRect uses FillPixPat!
+
+    // ShortLine (0x0022) + ShortLineFrom (0x0023) in solid black
+    p.u16(0x0009); for (int i = 0; i < 8; ++i) p.u8(0xFF); // PnPat black (clears PnPixPat)
+    p.u16(0x001A); p.u16(0); p.u16(0); p.u16(0);           // RGBFgCol black
+    p.u16(0x0022); p.i16(30); p.i16(10); p.u8(10); p.u8(0); // (10,30)->(20,30)
+    p.u16(0x0023); p.u8(0); p.u8(10);                       // ShortLineFrom: (20,30)->(20,40)
+
+    // DirectBitsRgn (0x009B): 16x16 16-bit pure red at {50, 50, 66, 66} masked by hollow region!
+    // Hollow region: outer [50..66)x[50..66) minus inner hole [54..62)x[54..62)
+    p.u16(0x009B);
+    p.u32(0x000000FF);            // dummy baseAddr
+    p.u16(0x8000u | 32u);         // rowBytes = 32 (16 px * 2 bytes)
+    p.rect({0, 0, 16, 16});       // bounds
+    p.u16(0); p.u16(0); p.u32(0); // pmVersion, packType=0, packSize
+    p.u32(0x00480000); p.u32(0x00480000);
+    p.u16(16); p.u16(16); p.u16(3); p.u16(5);
+    p.u32(0); p.u32(0); p.u32(0);
+    p.rect({0, 0, 16, 16});       // srcRect
+    p.rect({50, 50, 66, 66});     // dstRect
+    p.u16(srcCopy);
+    // Inline hollow maskRgn (44 bytes)
+    {
+        uint32_t mOuter = mem.newHandle(10, true);
+        uint32_t mInner = mem.newHandle(10, true);
+        uint32_t mHole  = mem.newHandle(10, true);
+        cqd.setRectRgn(mOuter, 50, 50, 66, 66);
+        cqd.setRectRgn(mInner, 54, 54, 62, 62);
+        cqd.diffRgn(mOuter, mInner, mHole);
+        uint32_t mp = mem.derefHandle(mHole);
+        uint16_t msz = mem.read16(mp);
+        std::vector<uint8_t> rgnBytes(msz);
+        mem.readBytes(mp, rgnBytes.data(), msz);
+        p.bytes(rgnBytes.data(), rgnBytes.size());
+        mem.disposeHandle(mHole);
+        mem.disposeHandle(mInner);
+        mem.disposeHandle(mOuter);
+    }
+    // 16x16 pure red RGB555 pixels (0x7C00)
+    for (int i = 0; i < 16 * 16; ++i) p.u16(0x7C00);
+    p.padEven();
+    p.u16(0x00FF);
+
+    qd.clearScreen(false);
+    ASSERT_TRUE(PictDecoder::drawPictureBytes(mem, qd, cqd, winPort,
+                                              p.buf.data(), p.buf.size(), {0, 0, 100, 100}));
+
+    // Verify BkPixPat EraseRect
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 4 * 640 + 4), greenIdx);
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 4 * 640 + 5), blueIdx);
+    // Verify PnPixPat PaintRect
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 4 * 640 + 34), redIdx);
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 4 * 640 + 35), greenIdx);
+    // Verify FillPixPat FillRect
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 4 * 640 + 64), blueIdx);
+    // Verify ShortLineFrom vertical stroke (20, 35)
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 35 * 640 + 20), 255u);
+    // Verify DirectBitsRgn hollow mask (rim = red, center hole = untouched white!)
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 52 * 640 + 52), redIdx);
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 58 * 640 + 58), 0u);
+
+    mem.disposeHandle(dataH);
+    cqd.disposePixMap(pmH);
+    cqd.disposePixPat(ppH);
+    cqd.closeCGrafPort(winPort);
+    mem.disposePtr(winPort);
+}
+
 } // namespace
 } // namespace mac

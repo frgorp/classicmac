@@ -29,11 +29,22 @@ struct ResolvedPixMap {
     uint32_t handle    = 0;   // PixMapHandle if resolved through one
 };
 
+struct DecodedPixPat {
+    int patType = 0; // 0 = old 1-bit pat1Data, 1 = full color PixMap tile, 2 = RGB dither
+    Pattern pat1Data = QuickDraw::PAT_BLACK;
+    MacRGB16 ditherRGB{};
+    int width = 0;
+    int height = 0;
+    std::vector<MacRGB16> tileRGB;  // width * height RGB16 pixels
+    std::vector<uint8_t>  tileIdx8; // width * height CLUT indices for active device
+};
+
 // Complete Classic Macintosh Color QuickDraw, GDevice, Color Manager, Palette Manager,
-// and Multi-Depth CopyBits / CopyMask / CopyDeepMask / PlotCIcon Engine.
+// Complex Regions, PixPat Tiling, SeedCFill/CalcCMask, and Multi-Depth CopyBits/CopyDeepMask Engine.
 class ColorQD {
 public:
     using ResourceLoader = std::function<bool(uint32_t type, int16_t id, std::vector<uint8_t>& outData)>;
+    using ColorMatchFn   = std::function<bool(MacRGB16 rgb, uint32_t& outPosition)>;
 
     ColorQD(Memory& mem, QuickDraw& qd);
 
@@ -106,12 +117,66 @@ public:
     void setOpColor(uint32_t portPtr, MacRGB16 rgb);
     void setHiliteColor(uint32_t portPtr, MacRGB16 rgb);
 
-    // PixPat helpers
+    // PixPat helpers & full color pattern fills
     uint32_t newPixPat();
     void disposePixPat(uint32_t ppH);
     void makeRGBPat(uint32_t ppH, MacRGB16 rgb);
     void penPixPat(uint32_t portPtr, uint32_t ppH);
     void backPixPat(uint32_t portPtr, uint32_t ppH);
+    bool decodePixPat(uint32_t ppH, DecodedPixPat& out);
+    void buildHostPixPat(const uint8_t* pixData, int rowBytes, int pixelSize,
+                         const MacRect& bounds, const MacRGB16* clut, int clutCount,
+                         const Pattern& pat1Data, DecodedPixPat& out);
+    void fillSpanWithPixPat(int ly, int lx0, int lx1, const DecodedPixPat& pp);
+    void fillRectWithPixPat(const MacRect& r, const DecodedPixPat& pp);
+    void fillOvalWithPixPat(const MacRect& r, const DecodedPixPat& pp);
+    void fillRoundRectWithPixPat(const MacRect& r, int16_t ovalW, int16_t ovalH, const DecodedPixPat& pp);
+    void fillArcWithPixPat(const MacRect& r, int16_t startAngle, int16_t arcAngle, const DecodedPixPat& pp);
+    void fillRgnBytesWithPixPat(const uint8_t* rgnData, size_t rgnLen, const DecodedPixPat& pp,
+                                const std::function<int16_t(int32_t)>& mapX = nullptr,
+                                const std::function<int16_t(int32_t)>& mapY = nullptr);
+    void fillPolyPointsWithPixPat(const MacPoint* pts, size_t count, const DecodedPixPat& pp);
+
+    void fillCRect(uint32_t currentPort, const MacRect& r, uint32_t ppH);
+    void fillCOval(uint32_t currentPort, const MacRect& r, uint32_t ppH);
+    void fillCRoundRect(uint32_t currentPort, const MacRect& r, int16_t ovalW, int16_t ovalH, uint32_t ppH);
+    void fillCArc(uint32_t currentPort, const MacRect& r, int16_t startAngle, int16_t arcAngle, uint32_t ppH);
+    void fillCRgn(uint32_t currentPort, uint32_t rgnH, uint32_t ppH);
+    void fillCPoly(uint32_t currentPort, uint32_t polyH, uint32_t ppH);
+
+    // Authentic Complex Mac Regions (delegates to QuickDraw scanline-inversion engine)
+    void openRgn() { qd_.openRgn(); }
+    void closeRgn(uint32_t dstRgnH) { qd_.closeRgn(dstRgnH); }
+    void unionRgn(uint32_t srcA, uint32_t srcB, uint32_t dstRgn) { qd_.regionOp(srcA, srcB, dstRgn, QuickDraw::RgnBoolOp::Union); }
+    void sectRgn(uint32_t srcA, uint32_t srcB, uint32_t dstRgn)  { qd_.regionOp(srcA, srcB, dstRgn, QuickDraw::RgnBoolOp::Sect); }
+    void diffRgn(uint32_t srcA, uint32_t srcB, uint32_t dstRgn)  { qd_.regionOp(srcA, srcB, dstRgn, QuickDraw::RgnBoolOp::Diff); }
+    void xorRgn(uint32_t srcA, uint32_t srcB, uint32_t dstRgn)   { qd_.regionOp(srcA, srcB, dstRgn, QuickDraw::RgnBoolOp::Xor); }
+    void offsetRgn(uint32_t rgnH, int16_t dh, int16_t dv)        { qd_.offsetRgn(rgnH, dh, dv); }
+    void insetRgn(uint32_t rgnH, int16_t dh, int16_t dv)         { qd_.insetRgn(rgnH, dh, dv); }
+    void copyRgn(uint32_t srcRgn, uint32_t dstRgn)               { qd_.copyRgn(srcRgn, dstRgn); }
+    void setEmptyRgn(uint32_t rgnH)                              { qd_.setEmptyRgn(rgnH); }
+    void setRectRgn(uint32_t rgnH, int16_t l, int16_t t, int16_t r, int16_t b) { qd_.setRectRgn(rgnH, l, t, r, b); }
+    void rectRgn(uint32_t rgnH, const MacRect& r)                { qd_.rectRgn(rgnH, r); }
+    void mapRgn(uint32_t rgnH, const MacRect& srcR, const MacRect& dstR) { qd_.mapRgn(rgnH, srcR, dstR); }
+    bool ptInRgn(MacPoint pt, uint32_t rgnH) const               { return qd_.ptInRgn(pt, rgnH); }
+    bool rectInRgn(const MacRect& r, uint32_t rgnH) const        { return qd_.rectInRgn(r, rgnH); }
+    bool emptyRgn(uint32_t rgnH) const                           { return qd_.emptyRgn(rgnH); }
+    bool equalRgn(uint32_t rgnA, uint32_t rgnB) const            { return qd_.equalRgn(rgnA, rgnB); }
+
+    // ScrollRect with exact complex exposed updateRgn computation
+    void scrollRect(uint32_t currentPort, const MacRect& r, int16_t dh, int16_t dv, uint32_t updateRgnH = 0);
+
+    // SeedCFill / CalcCMask (MacPaint 2.0 color bucket & lasso!) + 1-bit SeedFill / CalcMask
+    void seedCFill(uint32_t srcBitsPtr, uint32_t dstBitsPtr,
+                   const MacRect& srcRect, const MacRect& dstRect,
+                   int16_t seedH, int16_t seedV, const ColorMatchFn& matchProc = nullptr);
+    void calcCMask(uint32_t srcBitsPtr, uint32_t dstBitsPtr,
+                   const MacRect& srcRect, const MacRect& dstRect,
+                   const MacRGB16* seedRGB, const ColorMatchFn& matchProc = nullptr);
+    void seedFill(uint32_t srcPtr, uint32_t dstPtr, int16_t srcRow, int16_t dstRow,
+                  int16_t height, int16_t words, int16_t seedH, int16_t seedV);
+    void calcMask(uint32_t srcPtr, uint32_t dstPtr, int16_t srcRow, int16_t dstRow,
+                  int16_t height, int16_t words);
 
     // --- Palette Manager (0xAA90..0xAAA2) ---
     void initPalettes();
@@ -236,7 +301,8 @@ private:
                   int16_t mode,
                   uint32_t maskRgnH, const uint8_t* maskRgnBytes, size_t maskRgnLen,
                   const uint8_t* maskHostPtr, uint32_t maskBaseAddr, int maskRowBytes, int maskPixelSize,
-                  const MacRect& maskBounds, const MacRect& maskRect, bool hasMaskBits);
+                  const MacRect& maskBounds, const MacRect& maskRect, bool hasMaskBits,
+                  uint32_t maskPmTable = 0);
 };
 
 } // namespace mac

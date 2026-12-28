@@ -967,5 +967,522 @@ TEST(ToolboxAppsTest, MacWeb68kGrowBoxInteractiveResize) {
     EXPECT_FALSE(tb.isAppRunning());
 }
 
+TEST(ToolboxAppsTest, TrackControlThumbDragActionProcAndButtonHilite) {
+    // Exercises live multi-frame _TrackControl (0xA968):
+    // 1. Vertical scrollbar thumb drag (inThumb 129) smoothly updates ctlValue from 0 -> mid -> 100.
+    // 2. Scrollbar down-arrow hold (inDownButton 21) invokes 68k Pascal actionProc(ctl, part)
+    //    immediately and repeats while mouse stays held!
+    // 3. PushButton (inButton 10) inverts on press, returns 0 if dragged outside, and returns 10 inside!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    M68kAsm a;
+    a.bra("main");
+
+    // Pascal actionProc(theControl: ControlHandle; partCode: Integer):
+    // Stack: SP+0=retPC, SP+4=partCode(2B), SP+6=theControl(4B)
+    // Increments call counter at -320(A5), records last partCode at -322(A5),
+    // and bumps ctlValue += 5 via _GetCtlValue / _SetCtlValue!
+    a.label("my_action");
+    a.addqW_a5(1, -320);                       // callCount++
+    a.emit16(0x302F); a.emit16(0x0004);        // MOVE.W 4(SP), D0 (partCode)
+    a.moveW_d_a5(0, -322);                     // lastPart = D0
+    a.emit16(0x222F); a.emit16(0x0006);        // MOVE.L 6(SP), D1 (theControl)
+    a.clrW_to_sp();
+    a.moveL_d_to_sp(1);
+    a.trap(0xA960);                            // _GetCtlValue -> (SP)
+    a.moveW_from_sp(2);                        // D2 = curVal
+    a.addW_imm_d(5, 2);                        // D2 += 5
+    a.moveL_d_to_sp(1);
+    a.moveW_d_to_sp(2);
+    a.trap(0xA963);                            // _SetCtlValue
+    // Pascal cleanup 6 bytes: MOVEA.L (SP)+, A0 ; ADDQ.L #6, SP ; JMP (A0)
+    a.emit16(0x205F); a.emit16(0x5C8F); a.emit16(0x4ED0);
+
+    a.label("main");
+    a.pea_a5(-4); a.trap(0xA86E);              // _InitGraf
+    a.trap(0xA912);                            // _InitWindows
+    a.moveW_imm_a5(0, -320);                   // callCount = 0
+    a.moveW_imm_a5(0, -322);                   // lastPart = 0
+
+    // Window at (40,40)-(280,240) (240x200)
+    a.pea_a5(-256);
+    a.moveW_imm_to_sp(40); a.moveW_imm_to_sp(40);
+    a.moveW_imm_to_sp(280); a.moveW_imm_to_sp(240);
+    a.trap(0xA8A7);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(-256); a.pea_pc("str_win");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(0); a.moveL_imm_to_sp(0xFFFFFFFFu);
+    a.moveW_imm_to_sp(0x0100); a.clrL_to_sp();
+    a.trap(0xA913);                            // _NewWindow
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -220);
+    a.moveL_d_to_sp(0); a.trap(0xA873);        // _SetPort
+
+    // Vertical scrollbar (procID=16) at local (200, 20)-(216, 180), val=0, min=0, max=100
+    a.pea_a5(-256);
+    a.moveW_imm_to_sp(200); a.moveW_imm_to_sp(20);
+    a.moveW_imm_to_sp(216); a.moveW_imm_to_sp(180);
+    a.trap(0xA8A7);
+    a.clrL_to_sp();
+    a.moveL_a5_to_sp(-220); a.pea_a5(-256); a.pea_pc("str_empty");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(100);
+    a.moveW_imm_to_sp(16); a.clrL_to_sp();
+    a.trap(0xA954);                            // _NewControl (scrollbar)
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -280);
+
+    // PushButton (procID=0) at local (20, 40)-(120, 64)
+    a.pea_a5(-256);
+    a.moveW_imm_to_sp(20); a.moveW_imm_to_sp(40);
+    a.moveW_imm_to_sp(120); a.moveW_imm_to_sp(64);
+    a.trap(0xA8A7);
+    a.clrL_to_sp();
+    a.moveL_a5_to_sp(-220); a.pea_a5(-256); a.pea_pc("str_ok");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(1);
+    a.moveW_imm_to_sp(0); a.clrL_to_sp();
+    a.trap(0xA954);                            // _NewControl (pushButton)
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -284);
+
+    // Helper macro: wait for mouseDown, GlobalToLocal, FindControl -> TrackControl!
+    auto emitTrackStep = [&](const char* lbl, bool passAction, int partDstReg) {
+        a.label(lbl);
+        a.clrW_to_sp();
+        a.moveW_imm_to_sp(static_cast<int16_t>(1 << mouseDown));
+        a.pea_a5(-240);
+        a.trap(0xA970);
+        a.tstW_from_sp();
+        a.beq(lbl);
+        a.pea_a5(-230);
+        a.trap(0xA871);                        // _GlobalToLocal
+        a.clrW_to_sp();
+        a.moveL_a5_to_sp(-230);
+        a.moveL_a5_to_sp(-220);
+        a.pea_a5(-290);                        // &hitCtl
+        a.trap(0xA96C);                        // _FindControl
+        a.tstW_from_sp();
+        a.clrW_to_sp();
+        a.moveL_a5_to_sp(-290);                // hitCtl
+        a.moveL_a5_to_sp(-230);                // startPt (local)
+        if (passAction) a.pea_pc("my_action");
+        else            a.clrL_to_sp();
+        a.trap(0xA968);                        // _TrackControl
+        a.moveW_from_sp(partDstReg);
+    };
+
+    // Step 1: Drag thumb (inThumb 129) -> D1=part, D2=ctlValue after drag
+    emitTrackStep("step1", false, 1);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-280); a.trap(0xA960); a.moveW_from_sp(2);
+
+    // Reset scrollbar to 10 before arrow hold test
+    a.moveL_a5_to_sp(-280); a.moveW_imm_to_sp(10); a.trap(0xA963);
+
+    // Step 2: Hold down-arrow (inDownButton 21) with actionProc -> D3=part, D4=ctlValue
+    emitTrackStep("step2", true, 3);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-280); a.trap(0xA960); a.moveW_from_sp(4);
+
+    // Step 3: PushButton press + drag outside -> D5=0 (cancelled!)
+    emitTrackStep("step3", false, 5);
+    // Step 4: PushButton press + release inside -> D6=10 (inButton!)
+    emitTrackStep("step4", false, 6);
+
+    a.moveW_a5_d(-320, 7);                     // D7 = actionProc callCount
+    a.trap(0xA9F4);                            // _ExitToShell
+
+    a.label("str_win");   a.emitPString("Controls");
+    a.label("str_empty"); a.emitPString("");
+    a.label("str_ok");    a.emitPString("Apply");
+
+    ResourceFork rf = a.buildMacApp();
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("TrackCtlTest", rf, err)) << err;
+    uint32_t a5 = cpu.a[5];
+    for (int f = 0; f < 3; ++f) tb.tickFrame(20000);
+
+    // 1. Live thumb drag: scrollbar global X=240..256, track top=40+36=76, track bot=40+164=204
+    tb.postMouseDown(248, 82, 0);
+    tb.tickFrame(20000);
+    tb.postMouseMove(248, 140, true);
+    tb.tickFrame(20000);
+    // Check live mid-drag value directly in ControlRecord RAM (+18 = contrlValue)!
+    uint32_t sbHandle = mem.read32(a5 - 280);
+    int16_t midVal = static_cast<int16_t>(mem.read16(mem.derefHandle(sbHandle) + 18));
+    EXPECT_GT(midVal, 30);
+    EXPECT_LT(midVal, 90);
+    tb.postMouseMove(248, 200, true);
+    tb.tickFrame(20000);
+    tb.postMouseUp(248, 200, 0);
+    tb.tickFrame(20000);
+    EXPECT_EQ(cpu.d[1] & 0xFFFFu, 129u);       // inThumb
+    EXPECT_EQ(cpu.d[2] & 0xFFFFu, 100u);       // dragged to bottom = maxVal (100)
+
+    // 2. Down-arrow hold-repeat with 68k actionProc: downBtn global Y = 40+164..40+180 = 204..220
+    tb.postMouseDown(248, 212, 0);
+    for (int f = 0; f < 20; ++f) tb.tickFrame(20000); // triggers initial press + >=3 repeats!
+    tb.postMouseUp(248, 212, 0);
+    tb.tickFrame(20000);
+    EXPECT_EQ(cpu.d[3] & 0xFFFFu, 21u);        // inDownButton
+    int16_t calls = static_cast<int16_t>(mem.read16(a5 - 320));
+    int16_t lastPart = static_cast<int16_t>(mem.read16(a5 - 322));
+    EXPECT_GE(calls, 3);
+    EXPECT_EQ(lastPart, 21);
+    EXPECT_EQ(static_cast<int16_t>(cpu.d[4] & 0xFFFFu), 10 + calls * 5);
+
+    // 3. PushButton global rect = (60, 80)-(160, 104): press inside -> verify hilite -> drag outside -> 0
+    tb.postMouseDown(100, 92, 0);
+    tb.tickFrame(20000);
+    uint32_t btnHandle = mem.read32(a5 - 284);
+    EXPECT_EQ(mem.read8(mem.derefHandle(btnHandle) + 17), 10u); // contrlHilite == inButton while held!
+    tb.postMouseMove(10, 10, true);
+    tb.tickFrame(20000);
+    EXPECT_EQ(mem.read8(mem.derefHandle(btnHandle) + 17), 0u);  // unhighlighted when dragged out!
+    tb.postMouseUp(10, 10, 0);
+    tb.tickFrame(20000);
+    EXPECT_EQ(cpu.d[5] & 0xFFFFu, 0u);
+
+    // 4. PushButton press + release inside -> returns 10 (inButton)
+    tb.postMouseDown(100, 92, 0);
+    tb.tickFrame(20000);
+    tb.postMouseUp(100, 92, 0);
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(20000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_EQ(cpu.d[6] & 0xFFFFu, 10u);
+    EXPECT_GE(cpu.d[7] & 0xFFFFu, 3u);
+}
+
+TEST(ToolboxAppsTest, MenuManagerSubmenusMarksDisabledMenuKeyAndPopUpSelect) {
+    // Verifies Menu Manager Sprint 2 upgrades:
+    // - Hierarchical submenus (hMenuCmd = 0x1B, markChar = subMenuID) in _MenuSelect & _MenuKey
+    // - CheckItem / SetItemMark / GetItemMark / SetItemCmd / GetItemCmd
+    // - DisableItem / EnableItem (disabled items skipped by MenuKey & MenuSelect)
+    // - _MenuKey menu-bar flash (hilitedMenuID_)
+    // - Interactive _PopUpMenuSelect (0xA80B)
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA912);               // _InitWindows
+    a.trap(0xA930);               // _InitMenus
+
+    // Create File menu (ID=129): "Open/O;Export;Disabled/D;Quit/Q"
+    a.clrL_to_sp(); a.moveW_imm_to_sp(129); a.pea_pc("str_file"); a.trap(0xA931);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -280);
+    a.moveL_d_to_sp(0); a.pea_pc("str_file_items"); a.trap(0xA933); // _AppendMenu
+    a.moveL_a5_to_sp(-280); a.moveW_imm_to_sp(0); a.trap(0xA935);   // _InsertMenu(file, 0)
+
+    // Create hierarchical submenu (ID=200): "PNG/P;PICT/Z" inserted with beforeID = -1
+    a.clrL_to_sp(); a.moveW_imm_to_sp(200); a.pea_pc("str_sub"); a.trap(0xA931);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -284);
+    a.moveL_d_to_sp(0); a.pea_pc("str_sub_items"); a.trap(0xA933);
+    a.moveL_a5_to_sp(-284); a.moveW_imm_to_sp(-1); a.trap(0xA935);  // _InsertMenu(sub, -1)
+
+    // Attach submenu 200 to File item 2 ("Export") via _SetItemCmd(0x1B) + _SetItemMark(200)
+    a.moveL_a5_to_sp(-280); a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(0x001B); a.trap(0xA84F); // _SetItemCmd
+    a.moveL_a5_to_sp(-280); a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(200);    a.trap(0xA944); // _SetItemMark
+
+    // CheckItem item 1 ("Open") and verify GetItemMark == 0x12 & GetItemCmd == 'O'
+    a.moveL_a5_to_sp(-280); a.moveW_imm_to_sp(1); a.moveW_imm_to_sp(0x0100); a.trap(0xA945); // _CheckItem
+    a.moveL_a5_to_sp(-280); a.moveW_imm_to_sp(1); a.pea_a5(-300);            a.trap(0xA943); // _GetItemMark
+    a.moveL_a5_to_sp(-280); a.moveW_imm_to_sp(1); a.pea_a5(-302);            a.trap(0xA84E); // _GetItemCmd
+
+    // Disable item 3 ("Disabled/D")
+    a.moveL_a5_to_sp(-280); a.moveW_imm_to_sp(3); a.trap(0xA93A); // _DisableItem
+    a.trap(0xA937); // _DrawMenuBar
+
+    // Test _MenuKey('d') -> disabled, must return 0!
+    a.clrL_to_sp(); a.moveW_imm_to_sp('d'); a.trap(0xA93E); a.moveL_from_sp(1); // D1 = 0
+    // Test _MenuKey('z') -> finds submenu 200 item 2 AND flashes top-level menu 129!
+    a.clrL_to_sp(); a.moveW_imm_to_sp('z'); a.trap(0xA93E); a.moveL_from_sp(2); // D2 = (200<<16)|2
+
+    // Wait for mouseDown -> _MenuSelect (interactive hierarchical submenu selection!)
+    a.label("wait_ms");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << mouseDown)); a.pea_a5(-240); a.trap(0xA970);
+    a.tstW_from_sp(); a.beq("wait_ms");
+    a.clrL_to_sp(); a.moveL_a5_to_sp(-230); a.trap(0xA93D); a.moveL_from_sp(3); // D3 = submenu pick
+
+    // Wait for mouseDown -> _PopUpMenuSelect(subMenu200, top=100, left=120, popUpItem=1) -> D4
+    a.label("wait_pop");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << mouseDown)); a.pea_a5(-240); a.trap(0xA970);
+    a.tstW_from_sp(); a.beq("wait_pop");
+    a.clrL_to_sp();
+    a.moveL_a5_to_sp(-284);    // menu = subMenu (ID=200)
+    a.moveW_imm_to_sp(100);    // top = 100
+    a.moveW_imm_to_sp(120);    // left = 120
+    a.moveW_imm_to_sp(1);      // popUpItem = 1
+    a.trap(0xA80B);            // _PopUpMenuSelect
+    a.moveL_from_sp(4);        // D4 = (200<<16)|2
+    a.trap(0xA9F4);            // _ExitToShell
+
+    a.label("str_file");       a.emitPString("File");
+    a.label("str_file_items"); a.emitPString("Open/O;Export;Disabled/D;Quit/Q");
+    a.label("str_sub");        a.emitPString("Export");
+    a.label("str_sub_items");  a.emitPString("PNG/P;PICT/Z");
+
+    ResourceFork rf = a.buildMacApp();
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("MenuTest", rf, err)) << err;
+    uint32_t a5 = cpu.a[5];
+    for (int f = 0; f < 3; ++f) tb.tickFrame(20000);
+
+    // Verify GetItemMark, GetItemCmd, MenuKey disabled skip, MenuKey submenu hit + menu-bar flash!
+    EXPECT_EQ(mem.read16(a5 - 300), 0x0012u); // checkmark 0x12
+    EXPECT_EQ(mem.read16(a5 - 302), static_cast<uint16_t>('O'));
+    EXPECT_EQ(cpu.d[1], 0u);
+    EXPECT_EQ(cpu.d[2], (200u << 16) | 2u);
+    EXPECT_EQ(tb.hilitedMenuID(), 129); // MenuKey flashed owning File menu!
+
+    // Drive _MenuSelect: click "File" in menu bar (x=16, y=10) -> hover item 2 ("Export" at y=20+1+16+8=45)
+    // -> submenu opens to the right of File menu (~left=110..210) -> move to submenu item 2 (y=37+1+16+8=62) -> release!
+    tb.postMouseDown(16, 10, 0);
+    tb.tickFrame(20000);
+    tb.postMouseMove(30, 45, true); // hovers item 2 ("Export") -> opens submenu 200!
+    tb.tickFrame(20000);
+    tb.postMouseMove(140, 60, true); // inside submenu 200, item 2 ("PICT/Z")!
+    tb.tickFrame(20000);
+    tb.postMouseUp(140, 60, 0);
+    tb.tickFrame(20000);
+    EXPECT_EQ(cpu.d[3], (200u << 16) | 2u);
+
+    // Drive _PopUpMenuSelect at (left=120, top=100, popUpItem=1): item 1 at y=101..117, item 2 at y=117..133
+    tb.postMouseDown(140, 108, 0);
+    tb.tickFrame(20000);
+    tb.postMouseMove(140, 124, true); // hover item 2 ("PICT")
+    tb.tickFrame(20000);
+    tb.postMouseUp(140, 124, 0);
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(20000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_EQ(cpu.d[4], (200u << 16) | 2u);
+}
+
+TEST(ToolboxAppsTest, TimeManagerInsTimePrimeTimeCallbackAndRmvTime) {
+    // Verifies real Time Manager (_InsTime 0xA058, _InsXTime 0xA458, _PrimeTime 0xA05A, _RmvTime 0xA059):
+    // 1. One-shot InsTime task fires 68k tmAddr with A1 == tmTaskPtr and clears qType bit 15.
+    // 2. Periodic InsXTime task re-primes itself inside tmAddr (in microseconds!) and fires multiple times.
+    // 3. RmvTime cancels a pending task early and writes remaining positive tmCount to tmTask+10.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    M68kAsm a;
+    a.bra("main");
+
+    // One-shot tmAddr callback: verifies A1 == &task1, increments counter at -320(A5), stores A1 at -328(A5)
+    a.label("cb_oneshot");
+    a.addqW_a5(1, -320);
+    a.moveL_a_a5(1, -328); // save A1 passed by Time Manager!
+    a.rts();
+
+    // Periodic InsXTime callback: increments counter at -322(A5); if < 4, re-primes itself for -20000 us (20 ms)
+    a.label("cb_periodic");
+    a.addqW_a5(1, -322);
+    a.cmpW_imm_a5(4, -322);
+    a.bge("cb_per_done");
+    a.emit16(0x2049);                      // MOVEA.L A1, A0 (tmTaskPtr)
+    a.moveL_imm_d(static_cast<uint32_t>(-20000), 0); // D0 = -20000 us (20ms)
+    a.trap(0xA05A);                        // _PrimeTime
+    a.label("cb_per_done");
+    a.rts();
+
+    a.label("main");
+    a.moveW_imm_a5(0, -320);
+    a.moveW_imm_a5(0, -322);
+    a.moveL_imm_d(0, 0);
+    a.moveL_d_a5(0, -328);
+
+    // Task 1 (classic InsTime) at -400(A5): 30 ms one-shot
+    a.lea_a5(-400, 0);
+    a.lea_pc("cb_oneshot", 1);
+    a.emit16(0x2149); a.emit16(0x0006);    // MOVE.L A1, 6(A0) (tmAddr)
+    a.trap(0xA058);                        // _InsTime
+    a.moveL_imm_d(30, 0);                  // 30 ms
+    a.trap(0xA05A);                        // _PrimeTime
+
+    // Task 2 (extended InsXTime) at -440(A5): -20000 us (20 ms) periodic (fires 4x)
+    a.lea_a5(-440, 0);
+    a.lea_pc("cb_periodic", 1);
+    a.emit16(0x2149); a.emit16(0x0006);    // tmAddr
+    a.trap(0xA458);                        // _InsXTime
+    a.moveL_imm_d(static_cast<uint32_t>(-20000), 0);
+    a.trap(0xA05A);                        // _PrimeTime
+
+    // Task 3 at -480(A5): 500 ms timer that will be cancelled early by _RmvTime
+    a.lea_a5(-480, 0);
+    a.lea_pc("cb_oneshot", 1);
+    a.emit16(0x2149); a.emit16(0x0006);
+    a.trap(0xA058);                        // _InsTime
+    a.moveL_imm_d(500, 0);                 // 500 ms
+    a.trap(0xA05A);                        // _PrimeTime
+
+    // Idle WaitNextEvent loop until host sends keyDown to trigger _RmvTime(task3) & exit
+    a.label("idle");
+    a.clrW_to_sp();
+    a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown));
+    a.pea_a5(-240);
+    a.moveL_imm_to_sp(1);
+    a.clrL_to_sp();
+    a.trap(0xA860);                        // _WaitNextEvent
+    a.tstW_from_sp();
+    a.beq("idle");
+
+    // Cancel task 3 early and read remaining tmCount into D5!
+    a.lea_a5(-480, 0);
+    a.trap(0xA059);                        // _RmvTime
+    a.emit16(0x2A28); a.emit16(0x000A);    // MOVE.L 10(A0), D5 (remaining ms!)
+    a.trap(0xA9F4);                        // _ExitToShell
+
+    ResourceFork rf = a.buildMacApp();
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("TimeMgrTest", rf, err)) << err;
+    uint32_t a5 = cpu.a[5];
+
+    // Run 12 frames (~200 ms): task1 fires once (~30ms), task2 fires 4x (~80-120ms), task3 still pending (~300ms left)
+    for (int f = 0; f < 12 && !cpu.halted; ++f) tb.tickFrame(20000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    EXPECT_EQ(mem.read16(a5 - 320), 1u);                        // one-shot fired exactly once
+    EXPECT_EQ(mem.read32(a5 - 328), (a5 - 400) & 0x00FFFFFFu);  // A1 == &task1!
+    EXPECT_EQ(mem.read16(a5 - 400 + 4) & 0x8000u, 0u);          // task1 active bit cleared!
+    EXPECT_EQ(mem.read16(a5 - 322), 4u);                        // periodic InsXTime fired 4x!
+    EXPECT_NE(mem.read16(a5 - 480 + 4) & 0x8000u, 0u);          // task3 still active before RmvTime!
+
+    // Trigger _RmvTime on task 3 and exit
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(20000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_EQ(mem.read16(a5 - 480 + 4) & 0x8000u, 0u);          // task3 active bit cleared by RmvTime!
+    EXPECT_GT(static_cast<int32_t>(cpu.d[5]), 150);             // remaining ms > 150
+    EXPECT_LT(static_cast<int32_t>(cpu.d[5]), 450);             // remaining ms < 450
+}
+
+TEST(ToolboxAppsTest, AlertsRenderSystemIconsAndInteractiveStdFileDialog) {
+    // Verifies:
+    // 1. _StopAlert (0xA986), _NoteAlert (0xA987), _CautionAlert (0xA988) load ICON 0/1/2 from
+    //    Built-in System Resource File (refNum=1) and render distinct authentic icons!
+    // 2. Interactive Standard File (_Pack3, StdFileMode::Interactive):
+    //    - StandardPutFile (sel=5): backspace + type custom filename "MyNotes" + Return -> sfGood=1!
+    //    - StandardGetFile (sel=6): navigate Up -> open Preferences -> select "MyNotes" + Return -> sfGood=1!
+    //    - SFPutFile (sel=1): Esc (Cancel) -> good=0!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    tb.setStdFileMode(Toolbox::StdFileMode::Interactive);
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA912);               // _InitWindows
+    a.clrL_to_sp(); a.trap(0xA97B); // _InitDialogs(nil)
+
+    // 1. StopAlert (ICON 0) -> dismiss via Return -> D1 = hitItem (1)
+    a.pea_pc("str_p0"); a.clrL_to_sp(); a.clrL_to_sp(); a.clrL_to_sp(); a.trap(0xA98B); // _ParamText
+    a.clrW_to_sp(); a.moveW_imm_to_sp(128); a.clrL_to_sp(); a.trap(0xA986); // _StopAlert
+    a.moveW_from_sp(1);
+
+    // 2. CautionAlert (ICON 2) -> dismiss via Return -> D2 = hitItem (1)
+    a.clrW_to_sp(); a.moveW_imm_to_sp(129); a.clrL_to_sp(); a.trap(0xA988); // _CautionAlert
+    a.moveW_from_sp(2);
+
+    // 3. StandardPutFile (sel=5) with defaultName "Old" -> reply at -360(A5)
+    a.pea_pc("str_prompt");
+    a.pea_pc("str_def");
+    a.pea_a5(-360);
+    a.moveW_imm_to_sp(5);
+    a.trap(0xA9EA); // _Pack3 StandardPutFile
+
+    // Create the chosen file in VFS using reply.sfFile (parID at -352(A5), name at -348(A5))
+    a.lea_a5(-500, 0);
+    a.lea_a5(-348, 1);
+    a.emit16(0x2149); a.emit16(18); // ioNamePtr = &reply.sfFile.name
+    a.emit16(0x316D); a.emit16(static_cast<uint16_t>(-354)); a.emit16(22); // ioVRefNum
+    a.emit16(0x216D); a.emit16(static_cast<uint16_t>(-352)); a.emit16(48); // ioDirID
+    a.trap(0xA208); // _HCreate
+
+    // 4. StandardGetFile (sel=6) -> reply at -460(A5)
+    a.clrL_to_sp();               // fileFilter
+    a.moveW_imm_to_sp(-1);        // numTypes = -1 (all files)
+    a.clrL_to_sp();               // typeList
+    a.pea_a5(-460);               // reply
+    a.moveW_imm_to_sp(6);
+    a.trap(0xA9EA); // _Pack3 StandardGetFile
+
+    // 5. SFPutFile (sel=1) cancelled via Esc -> reply at -580(A5)
+    a.clrL_to_sp(); a.clrL_to_sp(); a.pea_pc("str_def"); a.clrL_to_sp();
+    a.pea_a5(-580);
+    a.moveW_imm_to_sp(1);
+    a.trap(0xA9EA); // _Pack3 SFPutFile
+    a.trap(0xA9F4); // _ExitToShell
+
+    a.label("str_p0");     a.emitPString("Disk check");
+    a.label("str_prompt"); a.emitPString("Save As:");
+    a.label("str_def");    a.emitPString("Old");
+
+    ResourceFork rf = a.buildMacApp();
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("AlertStdFileTest", rf, err)) << err;
+    uint32_t a5 = cpu.a[5];
+
+    // Enter StopAlert and inspect rendered 32x32 ICON 0 pixels at alert box top-left (+16,+16)!
+    tb.tickFrame(20000);
+    auto sampleIconRegion = [&]() {
+        int sw = static_cast<int>(mem.screenWidth());
+        int sh = static_cast<int>(mem.screenHeight());
+        int al = std::max<int>(16, (sw - 320) / 2);
+        int at = std::max<int>(36, (sh - 116) / 3);
+        std::vector<uint8_t> bits;
+        for (int y = at + 16; y < at + 48; ++y) {
+            for (int x = al + 16; x < al + 48; ++x) {
+                bits.push_back(qd.getPixelGlobal(x, y) ? 1u : 0u);
+            }
+        }
+        return bits;
+    };
+    auto stopBits = sampleIconRegion();
+    int stopBlack = 0;
+    for (uint8_t b : stopBits) stopBlack += b;
+    EXPECT_GT(stopBlack, 100);
+    // Dismiss StopAlert via Return
+    tb.postKeyDown('\r', 0x24, 0);
+    tb.tickFrame(20000);
+    EXPECT_EQ(cpu.d[1] & 0xFFFFu, 1u);
+
+    // CautionAlert renders ICON 2 — must be non-empty and visually distinct from StopAlert ICON 0!
+    auto cautionBits = sampleIconRegion();
+    int cautionBlack = 0;
+    for (uint8_t b : cautionBits) cautionBlack += b;
+    EXPECT_GT(cautionBlack, 80);
+    EXPECT_NE(stopBits, cautionBits);
+    tb.postKeyDown('\r', 0x24, 0);
+    tb.tickFrame(20000);
+    EXPECT_EQ(cpu.d[2] & 0xFFFFu, 1u);
+
+    // Interactive StandardPutFile: erase "Old" (3 backspaces), type "MyNotes", press Return!
+    for (int i = 0; i < 3; ++i) tb.postKeyDown(0x08, 0x33, 0);
+    for (char ch : std::string("MyNotes")) tb.postKeyDown(static_cast<uint8_t>(ch), 0, 0);
+    tb.postKeyDown('\r', 0x24, 0);
+    tb.tickFrame(20000);
+    EXPECT_EQ(mem.read8(a5 - 360 + 0), 1u);                        // sfGood == true
+    EXPECT_EQ(mem.readPString(a5 - 360 + 12), "MyNotes");
+
+    // Interactive StandardGetFile: starts in Preferences showing "MyNotes" -> press Return to open!
+    tb.tickFrame(20000);
+    tb.postKeyDown('\r', 0x24, 0);
+    tb.tickFrame(20000);
+    EXPECT_EQ(mem.read8(a5 - 460 + 0), 1u);                        // sfGood == true
+    EXPECT_EQ(mem.readPString(a5 - 460 + 12), "MyNotes");
+
+    // Interactive SFPutFile: press Esc to Cancel -> good == 0!
+    tb.tickFrame(20000);
+    tb.postKeyDown(0x1B, 0x35, 0);
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(20000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_EQ(mem.read8(a5 - 580 + 0), 0u);                        // cancelled => good == false!
+}
+
 } // namespace
 } // namespace mac

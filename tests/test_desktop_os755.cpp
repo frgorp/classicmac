@@ -6,7 +6,9 @@
 #include "toolbox.h"
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 namespace mac {
@@ -377,6 +379,384 @@ TEST(EmulatorConfigOS755Test, TurboForce640AndCpuArchRoundTripAndLegacyCompat) {
     EXPECT_EQ(aliasCfg.cpuArch, "68k");
 
     fs::remove(tmpIni, ec);
+}
+
+TEST_F(DesktopOS755Fixture, AboutThisMacintoshShowsLive8MBRamBars) {
+    // Open About This Macintosh via Apple Menu item 0
+    desktop.onMouseDown(16, 10, false, false, false);
+    desktop.onMouseDown(24, 21 + 8, false, false, false);
+    desktop.onMouseUp(24, 21 + 8);
+
+    const DeskWindow* about = desktop.activeWindow();
+    ASSERT_NE(about, nullptr);
+    EXPECT_EQ(about->kind, DeskWinKind::AboutMac);
+
+    MemoryReport baseRep = desktop.computeMemoryReport();
+    EXPECT_EQ(baseRep.builtInK, 8192u);
+    EXPECT_EQ(baseRep.totalK, 8192u);
+    ASSERT_GE(baseRep.entries.size(), 2u);
+    EXPECT_EQ(baseRep.entries[0].name, "System Software");
+    EXPECT_EQ(baseRep.entries[1].name, "Finder");
+    uint32_t sumBase = 0;
+    for (const auto& e : baseRep.entries) {
+        EXPECT_GT(e.allocK, 0u);
+        EXPECT_LE(e.usedK, e.allocK);
+        sumBase += e.allocK;
+    }
+    EXPECT_EQ(baseRep.largestUnusedK, baseRep.totalK - sumBase);
+
+    // Open MacWeb 7.5 + SimpleText -> live memory report reflects new app partitions and reduces Largest Unused Block
+    int sh = qd.screenHeight();
+    desktop.onMouseDown(4 + 3 * 48 + 16, sh - 15, false, false, false); // Control Strip 'Web'
+    desktop.onMouseUp(4 + 3 * 48 + 16, sh - 15);
+    desktop.onMouseDown(10, 8, false, false, false);
+    desktop.onMouseDown(20, 21 + 16 * 6 + 9 + 4, false, false, false); // SimpleText
+    desktop.onMouseUp(20, 21 + 16 * 6 + 9 + 4);
+
+    MemoryReport loadedRep = desktop.computeMemoryReport();
+    EXPECT_LT(loadedRep.largestUnusedK, baseRep.largestUnusedK);
+    bool hasMacWeb = false, hasSimpleText = false;
+    for (const auto& e : loadedRep.entries) {
+        if (e.name == "MacWeb 7.5") hasMacWeb = true;
+        if (e.name == "SimpleText") hasSimpleText = true;
+    }
+    EXPECT_TRUE(hasMacWeb);
+    EXPECT_TRUE(hasSimpleText);
+
+    // Re-focus About This Macintosh and click OK button to close cleanly
+    desktop.onMouseDown(16, 10, false, false, false);
+    desktop.onMouseDown(24, 21 + 8, false, false, false);
+    desktop.onMouseUp(24, 21 + 8);
+    about = desktop.activeWindow();
+    ASSERT_NE(about, nullptr);
+    ASSERT_EQ(about->kind, DeskWinKind::AboutMac);
+    int okX = about->rect.left + about->rect.width() / 2;
+    int okY = about->rect.bottom - 16;
+    desktop.onMouseDown(okX, okY, false, false, false);
+    desktop.onMouseUp(okX, okY);
+    EXPECT_NE(desktop.activeWindow()->kind, DeskWinKind::AboutMac);
+}
+
+TEST_F(DesktopOS755Fixture, FinderGetInfoCmdIAndLockedPreventsTrash) {
+    // Select first item in Macintosh HD ("MacWeb 7.5 (OS)") using Right arrow key
+    desktop.onKeyDown(29, 0, false, false);
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+    ASSERT_GE(hd->selectedItem, 0);
+    std::string targetName = desktop.finderItemNameAt(*hd, hd->selectedItem);
+    ASSERT_FALSE(targetName.empty());
+
+    // Press Cmd+I -> opens authentic Get Info window
+    desktop.onKeyDown('i', 0, false, true);
+    const DeskWindow* gi = desktop.activeWindow();
+    ASSERT_NE(gi, nullptr);
+    EXPECT_EQ(gi->kind, DeskWinKind::GetInfo);
+    EXPECT_EQ(desktop.getInfoTarget().name, targetName);
+    EXPECT_EQ(desktop.getInfoTarget().where, "Macintosh HD");
+    EXPECT_EQ(desktop.getInfoTarget().fileType, fourCC("APPL"));
+    EXPECT_TRUE(desktop.getInfoTarget().isApp);
+    std::string metaKey = desktop.getInfoTarget().metaKey;
+    EXPECT_FALSE(desktop.itemLocked(metaKey));
+
+    // Click Locked checkbox in Get Info window (bottom-left at x=24, y=bottom-14)
+    int lockX = gi->rect.left + 28;
+    int lockY = gi->rect.bottom - 16;
+    desktop.onMouseDown(lockX, lockY, false, false, false);
+    desktop.onMouseUp(lockX, lockY);
+    EXPECT_TRUE(desktop.itemLocked(metaKey));
+
+    // Close Get Info (Esc)
+    desktop.onKeyDown(27, 0, false, false);
+    hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+
+    // Try dragging locked item (icon 0 at lx=48, ly=46) onto Trash (sw - 40, sh - 44) -> REFUSED!
+    int sw = qd.screenWidth();
+    int sh = qd.screenHeight();
+    int itemX = hd->rect.left + 48;
+    int itemY = hd->rect.top + 46;
+    int trashX = sw - 40;
+    int trashY = sh - 44;
+    desktop.onMouseDown(itemX, itemY, false, false, false);
+    desktop.onMouseMove(trashX, trashY, true);
+    desktop.onMouseUp(trashX, trashY);
+    EXPECT_EQ(desktop.trashItemCount(), 0);
+    EXPECT_NE(desktop.statusText().find("locked"), std::string::npos);
+
+    // Unlock via Cmd+I and drag again -> moves cleanly into Trash!
+    desktop.onKeyDown('i', 0, false, true);
+    gi = desktop.activeWindow();
+    ASSERT_NE(gi, nullptr);
+    desktop.onMouseDown(gi->rect.left + 28, gi->rect.bottom - 16, false, false, false);
+    desktop.onMouseUp(gi->rect.left + 28, gi->rect.bottom - 16);
+    EXPECT_FALSE(desktop.itemLocked(metaKey));
+    desktop.onKeyDown(27, 0, false, false);
+
+    hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    desktop.onMouseDown(hd->rect.left + 48, hd->rect.top + 46, false, false, false);
+    desktop.onMouseMove(trashX, trashY, true);
+    desktop.onMouseUp(trashX, trashY);
+    EXPECT_EQ(desktop.trashItemCount(), 1);
+}
+
+TEST_F(DesktopOS755Fixture, LabelMenuSevenColorsAndSortableListViewColumns) {
+    // Select item 0 in FinderHD and verify all 7 classic System 7.5.5 Label menu items
+    desktop.onKeyDown(29, 0, false, false); // Select item 0
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    std::string key0 = "HD:" + desktop.finderItemNameAt(*hd, hd->selectedItem);
+
+    for (int lbl = 1; lbl <= 7; ++lbl) {
+        desktop.onMouseDown(168, 10, false, false, false); // Label menu (x=156..202)
+        desktop.onMouseDown(172, 21 + lbl * 16 + 8, false, false, false);
+        desktop.onMouseUp(172, 21 + lbl * 16 + 8);
+        EXPECT_EQ(desktop.itemLabel(key0), static_cast<uint8_t>(lbl));
+    }
+
+    // Label item 1 with Essential (1) so Label sorting has distinct values
+    desktop.onKeyDown(29, 0, false, false); // Next item
+    hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    desktop.onMouseDown(168, 10, false, false, false);
+    desktop.onMouseDown(172, 21 + 1 * 16 + 8, false, false, false);
+    desktop.onMouseUp(172, 21 + 1 * 16 + 8);
+
+    // Switch View -> by Name (View menu x=112..154, item 1)
+    desktop.onMouseDown(124, 10, false, false, false);
+    desktop.onMouseDown(124, 21 + 16 + 8, false, false, false);
+    desktop.onMouseUp(124, 21 + 16 + 8);
+    EXPECT_TRUE(desktop.listView());
+    EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Name);
+
+    hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    auto byName = desktop.sortedFinderIndicesForWindow(*hd);
+    ASSERT_GE(byName.size(), 4u);
+    std::string firstAsc = desktop.finderItemNameAt(*hd, byName.front());
+    std::string lastAsc  = desktop.finderItemNameAt(*hd, byName.back());
+    EXPECT_LT(firstAsc, lastAsc);
+
+    // Click "Name" column header inside List View (ly = 28, lx = 30) -> toggles sort descending!
+    bool wasAsc = desktop.finderSortAsc();
+    desktop.onMouseDown(hd->rect.left + 30, hd->rect.top + 28, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 30, hd->rect.top + 28);
+    EXPECT_EQ(desktop.finderSortAsc(), !wasAsc);
+    auto byNameRev = desktop.sortedFinderIndicesForWindow(*hd);
+    EXPECT_EQ(desktop.finderItemNameAt(*hd, byNameRev.front()), lastAsc);
+
+    // Click "Size" column header (lx = 164, ly = 28) -> sorts by Size ascending!
+    desktop.onMouseDown(hd->rect.left + 164, hd->rect.top + 28, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 164, hd->rect.top + 28);
+    EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Size);
+    EXPECT_TRUE(desktop.finderSortAsc());
+    auto bySize = desktop.sortedFinderIndicesForWindow(*hd);
+    // "Read Me 7.5.5" (2048 B) is smallest, "MacWeb 7.5 (OS)" (524288 B) is largest!
+    EXPECT_EQ(desktop.finderItemNameAt(*hd, bySize.front()), "Read Me 7.5.5");
+    EXPECT_EQ(desktop.finderItemNameAt(*hd, bySize.back()), "MacWeb 7.5 (OS)");
+
+    // Click "Kind" column header (lx = 224, ly = 28)
+    desktop.onMouseDown(hd->rect.left + 224, hd->rect.top + 28, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 224, hd->rect.top + 28);
+    EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Kind);
+
+    // Click "Label" column header (lx = 324, ly = 28) -> descending puts Project 2 (7) first!
+    desktop.onMouseDown(hd->rect.left + 324, hd->rect.top + 28, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 324, hd->rect.top + 28);
+    desktop.onMouseDown(hd->rect.left + 324, hd->rect.top + 28, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 324, hd->rect.top + 28);
+    EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Label);
+    EXPECT_FALSE(desktop.finderSortAsc());
+    auto byLblDesc = desktop.sortedFinderIndicesForWindow(*hd);
+    EXPECT_EQ("HD:" + desktop.finderItemNameAt(*hd, byLblDesc.front()), key0);
+}
+
+TEST_F(DesktopOS755Fixture, FindFileCmdFSearchesHDAndMountedVolumes) {
+    namespace fs = std::filesystem;
+    fs::path tmpDir = fs::temp_directory_path() / "classicmac_findfile_test";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+    {
+        std::ofstream out(tmpDir / "HyperCardNotes.txt");
+        out << "HyperCard 2.3 stacks on Mac OS 7.5.5!\n";
+    }
+    std::string msg;
+    ASSERT_TRUE(desktop.mountHostDirectory(tmpDir.string(), "Stacks Vol", msg, false));
+
+    // Press Cmd+F -> opens Find File window
+    desktop.onKeyDown('f', 0, false, true);
+    const DeskWindow* ff = desktop.activeWindow();
+    ASSERT_NE(ff, nullptr);
+    EXPECT_EQ(ff->kind, DeskWinKind::FindFile);
+
+    // Type "hyper" and press Enter -> finds HyperCardNotes.txt on Stacks Vol
+    for (char ch : std::string("hyper")) desktop.onKeyDown(static_cast<uint8_t>(ch), 0, false, false);
+    desktop.onKeyDown('\r', 0, false, false);
+    ASSERT_EQ(desktop.findResults().size(), 1u);
+    EXPECT_EQ(desktop.findResults()[0].name, "HyperCardNotes.txt");
+    EXPECT_EQ(desktop.findResults()[0].where, "Stacks Vol");
+
+    // Backspace query and search "paint" -> finds MacPaint on Macintosh HD, then click Open!
+    for (int i = 0; i < 6; ++i) desktop.onKeyDown(8, 0, false, false);
+    for (char ch : std::string("paint")) desktop.onKeyDown(static_cast<uint8_t>(ch), 0, false, false);
+    desktop.onKeyDown('\r', 0, false, false);
+    ASSERT_FALSE(desktop.findResults().empty());
+    EXPECT_EQ(desktop.findResults()[0].name, "MacPaint");
+    EXPECT_EQ(desktop.findResults()[0].where, "Macintosh HD");
+
+    // Click Open button (lx=40, ly=height - 16) -> launches MacPaint!
+    ff = desktop.activeWindow();
+    ASSERT_NE(ff, nullptr);
+    desktop.onMouseDown(ff->rect.left + 40, ff->rect.bottom - 16, false, false, false);
+    desktop.onMouseUp(ff->rect.left + 40, ff->rect.bottom - 16);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::MacPaint);
+
+    fs::remove_all(tmpDir, ec);
+}
+
+TEST_F(DesktopOS755Fixture, ApplicationMenuAndBalloonHelpMenuWorkAuthentically) {
+    int sw = qd.screenWidth();
+
+    // Open SimpleText alongside Macintosh HD
+    desktop.onMouseDown(10, 8, false, false, false);
+    desktop.onMouseDown(20, 21 + 16 * 6 + 9 + 4, false, false, false);
+    desktop.onMouseUp(20, 21 + 16 * 6 + 9 + 4);
+    ASSERT_EQ(desktop.activeWindow()->kind, DeskWinKind::TeachText);
+
+    // Open Application Menu (far top-right x = sw - 12, y = 10)
+    desktop.onMouseDown(sw - 12, 10, false, false, false);
+    EXPECT_EQ(desktop.openMenu(), 7);
+    // Click item 0 ("Hide Finder") at right-aligned dropdown x = sw - 40, y = 21 + 8
+    desktop.onMouseDown(sw - 40, 21 + 8, false, false, false);
+    desktop.onMouseUp(sw - 40, 21 + 8);
+    EXPECT_TRUE(desktop.isFinderHidden());
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::TeachText);
+
+    // Verify FinderHD is hidden
+    bool hdVisible = false;
+    for (const auto& w : desktop.windows()) {
+        if (w.kind == DeskWinKind::FinderHD) hdVisible = w.visible;
+    }
+    EXPECT_FALSE(hdVisible);
+
+    // Open Application Menu -> click item 2 ("Show All")
+    desktop.onMouseDown(sw - 12, 10, false, false, false);
+    desktop.onMouseDown(sw - 40, 21 + 2 * 16 + 8, false, false, false);
+    desktop.onMouseUp(sw - 40, 21 + 2 * 16 + 8);
+    EXPECT_FALSE(desktop.isFinderHidden());
+    for (const auto& w : desktop.windows()) {
+        EXPECT_TRUE(w.visible);
+    }
+
+    // Open Application Menu -> click item 1 ("Hide Others") -> keeps active TeachText, hides FinderHD
+    desktop.onMouseDown(sw - 12, 10, false, false, false);
+    desktop.onMouseDown(sw - 40, 21 + 1 * 16 + 8, false, false, false);
+    desktop.onMouseUp(sw - 40, 21 + 1 * 16 + 8);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::TeachText);
+    for (const auto& w : desktop.windows()) {
+        if (w.kind == DeskWinKind::FinderHD) {
+            EXPECT_FALSE(w.visible);
+        }
+    }
+
+    // Open Application Menu -> click item 4 ("Finder") -> brings Finder back to front!
+    desktop.onMouseDown(sw - 12, 10, false, false, false);
+    desktop.onMouseDown(sw - 40, 21 + 3 * 16 + 9 + 8, false, false, false);
+    desktop.onMouseUp(sw - 40, 21 + 3 * 16 + 9 + 8);
+    EXPECT_FALSE(desktop.isFinderHidden());
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::FinderHD);
+
+    // Open Balloon Help (?) menu (x = sw - 35, y = 10) -> toggle Show Balloons (item 2)
+    EXPECT_FALSE(desktop.balloonHelpEnabled());
+    desktop.onMouseDown(sw - 35, 10, false, false, false);
+    EXPECT_EQ(desktop.openMenu(), 6);
+    desktop.onMouseDown(sw - 60, 21 + 16 + 9 + 8, false, false, false);
+    desktop.onMouseUp(sw - 60, 21 + 16 + 9 + 8);
+    EXPECT_TRUE(desktop.balloonHelpEnabled());
+
+    // Hover across UI elements with Balloon Help enabled -> renders cleanly without error
+    desktop.onMouseMove(sw - 40, 48, false);
+    desktop.render();
+    desktop.onMouseMove(100, 10, false);
+    desktop.render();
+
+    // Toggle Balloon Help off again
+    desktop.onMouseDown(sw - 35, 10, false, false, false);
+    desktop.onMouseDown(sw - 60, 21 + 16 + 9 + 8, false, false, false);
+    desktop.onMouseUp(sw - 60, 21 + 16 + 9 + 8);
+    EXPECT_FALSE(desktop.balloonHelpEnabled());
+}
+
+TEST_F(DesktopOS755Fixture, FinderShortcutsNewFolderSelectAllTypeToSelectAndEmptyTrashDialog) {
+    // 1. Cmd+N creates "untitled folder" and "untitled folder 2"
+    desktop.onKeyDown('n', 0, false, true);
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    EXPECT_EQ(desktop.finderItemNameAt(*hd, hd->selectedItem), "untitled folder");
+
+    desktop.onKeyDown('n', 0, false, true);
+    hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    EXPECT_EQ(desktop.finderItemNameAt(*hd, hd->selectedItem), "untitled folder 2");
+
+    // 2. Cmd+A selects all items and Label menu tints all of them
+    desktop.onKeyDown('a', 0, false, true);
+    hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    EXPECT_TRUE(hd->selectedAll);
+    desktop.onMouseDown(168, 10, false, false, false); // Label menu
+    desktop.onMouseDown(172, 21 + 4 * 16 + 8, false, false, false); // Cool (4)
+    desktop.onMouseUp(172, 21 + 4 * 16 + 8);
+    EXPECT_EQ(desktop.itemLabel("HD:SimpleText"), 4u);
+    EXPECT_EQ(desktop.itemLabel("HD:untitled folder"), 4u);
+
+    // 3. Type-to-select "simp" selects "SimpleText", and Cmd+O opens it!
+    for (char ch : std::string("simp")) desktop.onKeyDown(static_cast<uint8_t>(ch), 0, false, false);
+    hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    EXPECT_EQ(desktop.finderItemNameAt(*hd, hd->selectedItem), "SimpleText");
+    desktop.onKeyDown('o', 0, false, true);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::TeachText);
+    desktop.onKeyDown('w', 0, false, true); // Cmd+W closes SimpleText -> back to FinderHD
+
+    // 4. Drag an unlocked item onto Trash, then test Special -> Empty Trash confirmation dialog!
+    hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+    int sw = qd.screenWidth();
+    int sh = qd.screenHeight();
+    desktop.onMouseDown(hd->rect.left + 48, hd->rect.top + 46, false, false, false);
+    desktop.onMouseMove(sw - 40, sh - 44, true);
+    desktop.onMouseUp(sw - 40, sh - 44);
+    ASSERT_EQ(desktop.trashItemCount(), 1);
+
+    // Special -> Empty Trash... (Special menu x=204..260, item 2)
+    desktop.onMouseDown(220, 10, false, false, false);
+    desktop.onMouseDown(220, 21 + 2 * 16 + 8, false, false, false);
+    desktop.onMouseUp(220, 21 + 2 * 16 + 8);
+    const DeskWindow* dlg = desktop.activeWindow();
+    ASSERT_NE(dlg, nullptr);
+    EXPECT_EQ(dlg->kind, DeskWinKind::EmptyTrashConfirm);
+
+    // Cancel via Esc -> item stays in Trash!
+    desktop.onKeyDown(27, 0, false, false);
+    EXPECT_EQ(desktop.trashItemCount(), 1);
+    EXPECT_NE(desktop.activeWindow()->kind, DeskWinKind::EmptyTrashConfirm);
+
+    // Open Empty Trash confirmation again and confirm with Enter -> Trash emptied!
+    desktop.onMouseDown(220, 10, false, false, false);
+    desktop.onMouseDown(220, 21 + 2 * 16 + 8, false, false, false);
+    desktop.onMouseUp(220, 21 + 2 * 16 + 8);
+    ASSERT_EQ(desktop.activeWindow()->kind, DeskWinKind::EmptyTrashConfirm);
+    desktop.onKeyDown('\r', 0, false, false);
+    EXPECT_EQ(desktop.trashItemCount(), 0);
+    EXPECT_NE(desktop.activeWindow()->kind, DeskWinKind::EmptyTrashConfirm);
 }
 
 } // namespace

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mac {
@@ -18,15 +19,71 @@ namespace mac {
 enum class DeskWinKind {
     FinderHD,
     FinderVolume,
+    FinderTrash,       // Mac OS 7.5.5 Trash window
     MacPaint,
-    TeachText,   // SimpleText (Mac OS 7.5.5)
+    TeachText,         // SimpleText (Mac OS 7.5.5)
     Calculator,
     Puzzle,
     NotePad,
-    Stickies,    // Mac OS 7.5.5 Stickies!
-    WebBrowser,  // Mac OS 7.5.5 Embedded MacWeb (litehtml + QuickJS)!
+    Stickies,          // Mac OS 7.5.5 Stickies!
+    WebBrowser,        // Mac OS 7.5.5 Embedded MacWeb (litehtml + QuickJS)!
     ControlPanel,
-    AboutMac
+    AboutMac,
+    GetInfo,           // Finder Get Info (Cmd+I)
+    FindFile,          // Mac OS 7.5.5 Find File (Cmd+F)
+    EmptyTrashConfirm  // Authentic Empty Trash confirmation dialog
+};
+
+enum class FinderSortCol {
+    Name = 0,
+    Size = 1,
+    Kind = 2,
+    Label = 3
+};
+
+struct MemoryReportEntry {
+    std::string name;
+    uint32_t allocK = 0;
+    uint32_t usedK = 0;
+    bool isSystem = false;
+};
+
+struct MemoryReport {
+    uint32_t builtInK = 8192;
+    uint32_t totalK = 8192;
+    uint32_t largestUnusedK = 0;
+    std::vector<MemoryReportEntry> entries;
+};
+
+struct GetInfoTarget {
+    enum class Source { None, HDItem, VolumeFile, DesktopIcon, TrashItem };
+    Source source = Source::None;
+    int volumeIndex = -1;
+    int itemIndex = -1;
+    std::string metaKey;
+    std::string name;
+    std::string kind;
+    std::string where;
+    uint32_t fileType = 0;
+    uint32_t creator = 0;
+    uint32_t dataBytes = 0;
+    uint32_t rsrcBytes = 0;
+    int iconType = 0;
+    bool isApp = false;
+    bool isFolder = false;
+    bool isDesktopIcon = false;
+    int desktopIconKind = 0;
+};
+
+struct FindFileResult {
+    enum class Source { HDItem, VolumeFile, DesktopVolume };
+    Source source = Source::HDItem;
+    int volumeIndex = -1;
+    int itemIndex = -1;
+    std::string name;
+    std::string where;
+    std::string kind;
+    int iconType = 0;
 };
 
 struct DeskWindow {
@@ -42,6 +99,7 @@ struct DeskWindow {
     bool zoomed = false;
     int volumeIndex = -1; // For FinderVolume
     int selectedItem = -1;
+    bool selectedAll = false; // Cmd+A multi-select in Finder windows
     int scrollY = 0;      // Vertical scroll offset (px) for Finder, SimpleText, Stickies
     int scrollX = 0;      // Horizontal scroll offset (px) for resizable Finder/document windows
 };
@@ -152,7 +210,12 @@ public:
 
     // Window state & geometry inspection (for UI & tests)
     const std::vector<DeskWindow>& windows() const { return windows_; }
-    const DeskWindow* activeWindow() const { return windows_.empty() ? nullptr : &windows_.back(); }
+    const DeskWindow* activeWindow() const {
+        for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+            if (windows_[i].visible) return &windows_[i];
+        }
+        return nullptr;
+    }
     bool isResizingWindow() const { return resizeWinId_ >= 0; }
     bool windowHasGrowBox(const DeskWindow& w) const;
     MacRect windowGrowRect(const DeskWindow& w) const;
@@ -160,6 +223,28 @@ public:
     MacRect windowVScrollRect(const DeskWindow& w) const;
     bool windowHasHScrollBar(const DeskWindow& w) const;
     MacRect windowHScrollRect(const DeskWindow& w) const;
+
+    // Mac OS 7.5.5 Finder & System state inspection (for UI & tests)
+    MemoryReport computeMemoryReport() const;
+    bool balloonHelpEnabled() const { return balloonHelpEnabled_; }
+    bool isFinderHidden() const { return finderHidden_; }
+    int openMenu() const { return openMenu_; }
+    bool listView() const { return listView_; }
+    FinderSortCol finderSortCol() const { return finderSortCol_; }
+    bool finderSortAsc() const { return finderSortAsc_; }
+    uint8_t itemLabel(const std::string& metaKey) const;
+    bool itemLocked(const std::string& metaKey) const;
+    int trashItemCount() const { return static_cast<int>(trashItems_.size()); }
+    const GetInfoTarget& getInfoTarget() const { return getInfoTarget_; }
+    const std::vector<FindFileResult>& findResults() const { return findResults_; }
+    const std::string& findQuery() const { return findQuery_; }
+    std::vector<int> sortedFinderIndicesForWindow(const DeskWindow& w) const;
+    std::string finderItemNameAt(const DeskWindow& w, int itemIdx) const;
+    bool openGetInfoForSelection();
+    void openFindFile();
+    void runFindFileSearch();
+    static RGBColor labelColor(uint8_t labelIdx);
+    static const char* labelName(uint8_t labelIdx);
     void setColorMode(bool enabled) { qd_.setColorMode(enabled); render(); }
     bool colorMode() const { return qd_.colorMode(); }
     void setHiResMode(bool hiRes);
@@ -201,13 +286,17 @@ private:
 
     int deskPatternIdx_ = 2; // Classic 50% gray
     bool listView_ = false;
+    FinderSortCol finderSortCol_ = FinderSortCol::Name;
+    bool finderSortAsc_ = true;
+    bool balloonHelpEnabled_ = false;
+    bool finderHidden_ = false;
 
     MacPoint mousePos_ = {171, 256};
     bool mouseDown_ = false;
-    int openMenu_ = -1;     // -1=none, 0=Apple, 1=File, 2=Edit, 3=View, 4=Special
+    int openMenu_ = -1;     // -1=none, 0=Apple, 1=File, 2=Edit, 3=View, 4=Label, 5=Special, 6=Help(?), 7=AppMenu
     int hoverMenuItem_ = -1;
 
-    // Window, resize & scrollbar dragging state
+    // Window, resize, drag-to-trash & scrollbar dragging state
     int dragWinId_ = -1;
     int dragOffX_ = 0;
     int dragOffY_ = 0;
@@ -215,6 +304,11 @@ private:
     int resizeOffX_ = 0;
     int resizeOffY_ = 0;
     int dragIconIdx_ = -1;
+    int dragFinderWinId_ = -1;
+    int dragFinderItemIdx_ = -1;
+    int dragFinderStartX_ = 0;
+    int dragFinderStartY_ = 0;
+    bool dragFinderActive_ = false;
     int dragScrollWinId_ = -1;
     int dragScrollGrabY_ = 0;
     int holdScrollWinId_ = -1;
@@ -236,10 +330,50 @@ private:
     // Built-in HD items
     struct HDItem {
         std::string name;
-        int iconType; // 0=App, 1=Paint, 2=Doc, 3=68kApp, 4=DA
+        int iconType = 0; // 0=App, 1=Paint, 2=Doc, 3=68kApp, 4=DA, 5=Folder
         std::string actionId;
+        uint32_t fileType = 0;
+        uint32_t creator = 0;
+        uint32_t sizeBytes = 0;
+        bool isFolder = false;
     };
     std::vector<HDItem> hdItems_;
+
+    // Persistent Finder metadata (Label 0..7, Locked, Comments) keyed by canonical item key
+    struct FinderItemMeta {
+        uint8_t label = 0;
+        bool locked = false;
+        std::string comments;
+    };
+    std::unordered_map<std::string, FinderItemMeta> itemMeta_;
+
+    // Trashed items (Drag-to-Trash + Trash window + Empty Trash confirmation)
+    struct TrashedItem {
+        std::string name;
+        int iconType = 2;
+        std::string actionId;
+        uint32_t fileType = 0;
+        uint32_t creator = 0;
+        uint32_t sizeBytes = 0;
+        bool isFolder = false;
+        std::string origWhere;
+        int origVolIdx = -1;
+        MacFileRecord fileRecord{};
+    };
+    std::vector<TrashedItem> trashItems_;
+
+    // Get Info (Cmd+I) & Find File (Cmd+F) states
+    GetInfoTarget getInfoTarget_{};
+    std::string findQuery_;
+    size_t findQueryCursor_ = 0;
+    std::vector<FindFileResult> findResults_;
+    int findSelectedResult_ = -1;
+    bool findExecuted_ = false;
+    int findScrollY_ = 0;
+
+    // Finder type-to-select prefix state
+    std::string typeSelectBuf_;
+    uint32_t typeSelectLastTick_ = 0;
 
     // --- Built-in App States ---
     // MacPaint (290 x 180 1-bit pixel canvas)
@@ -343,6 +477,11 @@ private:
     void renderControlStrip();
     void renderControlPanel(const DeskWindow& w);
     void renderAboutMac(const DeskWindow& w);
+    void renderGetInfo(const DeskWindow& w);
+    void renderFindFile(const DeskWindow& w, bool active);
+    void renderEmptyTrashConfirm(const DeskWindow& w);
+    void renderDragPreview();
+    void renderBalloonHelp();
     void renderCursor();
 
     // Menu actions
@@ -351,8 +490,10 @@ private:
         int x;
         int w;
         std::vector<std::string> items;
+        bool rightAligned = false;
     };
     std::vector<MenuDef> getMenus() const;
+    MacRect dropdownRectForMenu(const MenuDef& m) const;
     void executeMenuAction(int menuIdx, int itemIdx);
 
     // App interactions
@@ -369,7 +510,29 @@ private:
     bool handleControlStripClick(int x, int y);
     void handleControlPanelClick(const DeskWindow& w, int lx, int ly);
     void handleAboutClick(const DeskWindow& w, int lx, int ly);
+    void handleGetInfoClick(const DeskWindow& w, int lx, int ly);
+    void handleFindFileClick(const DeskWindow& w, int lx, int ly, bool dbl);
+    void handleEmptyTrashConfirmClick(const DeskWindow& w, int lx, int ly);
     void handleTeachTextClick(const DeskWindow& w, int lx, int ly);
+
+    // Mac OS 7.5.5 Finder metadata, labels, sorting, trash & folders
+    std::string metaKeyForHDItem(int idx) const;
+    std::string metaKeyForVolumeFile(int volIdx, int fileIdx) const;
+    std::string metaKeyForDesktopIcon(int iconIdx) const;
+    std::string metaKeyForTrashItem(int idx) const;
+    void applyLabelToSelection(uint8_t labelIdx);
+    uint8_t currentSelectionLabel() const;
+    void createNewFolderInActiveFinder();
+    void requestEmptyTrash();
+    void confirmEmptyTrash();
+    bool moveFinderItemToTrash(DeskWindow& w, int itemIdx);
+    bool isPointOverTrash(int x, int y) const;
+    void openFindResult(int resIdx);
+    void openSelectedInFinderOrDesktop();
+    void setFinderWindowsVisible(bool visible);
+    void hideOtherWindows(int keepId);
+    void showAllWindows();
+    std::string balloonTextAt(int x, int y) const;
 
     // Scrollbar, resize & text layout helpers
     void getWindowMinSize(const DeskWindow& w, int& minW, int& minH) const;
