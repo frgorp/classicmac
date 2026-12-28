@@ -29,7 +29,7 @@ static void printUsage(const char* prog) {
         "  --arch <auto|ppc|68k>        Architecture preference for Fat/PowerPC apps (default: auto)\n"
         "  --shared-dir <folder>        Mount a host directory as a persistent Classic Mac volume\n"
         "  --config <classicmac.ini>    Load/save emulator settings from a custom INI file\n"
-        "  --run-demo <name>            Launch built-in app: plasma-ppc | cube3d-ppc | life-ppc | synth-ppc | raytrace-ppc | graphcalc-ppc | browser-ppc | mandelbrot-ppc | quickdraw-ppc | bounce-ppc | browser | bounce | qd | moire | hello\n"
+        "  --run-demo <name>            Launch built-in app: particles-ppc | plasma-ppc | cube3d-ppc | life-ppc | synth-ppc | raytrace-ppc | graphcalc-ppc | browser-ppc | mandelbrot-ppc | quickdraw-ppc | bounce-ppc | browser | bounce | qd | moire | hello\n"
         "  --headless-screenshot <ppm>  Render frames headlessly and write a PPM image (no display needed)\n"
         "  --frames <N>                 Number of frames to simulate for headless screenshot (default: 10)\n"
         "  -h, --help                   Show this help\n",

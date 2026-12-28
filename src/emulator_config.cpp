@@ -217,6 +217,16 @@ bool EmulatorConfig::parseString(const std::string& content) {
             else if (key == "window_color" && !val.empty()) windowColorName = val;
             else if (key == "windowshade_sound") windowShadeSound = parseBool(val, windowShadeSound);
         }
+        if (section == "desktop") {
+            if (key == "pattern_preset" && !val.empty()) patternPreset = val;
+            else if (key == "snap_to_grid") snapToGrid = parseBool(val, snapToGrid);
+            else if (key == "confirm_empty_trash") confirmEmptyTrash = parseBool(val, confirmEmptyTrash);
+        }
+        if (section == "speech") {
+            if (key == "default_voice" && !val.empty()) defaultVoice = val;
+            else if (key == "speech_rate") speechRate = std::clamp(std::atoi(val.c_str()), 100, 260);
+            else if (key == "speak_alerts") speakAlerts = parseBool(val, speakAlerts);
+        }
         if (section == "screensaver") {
             if (key == "screensaver_mode" || key == "mode") {
                 if (val == "paper_planes" || val == "starfield" || val == "bouncing_macs") screensaver_mode = val;
@@ -363,6 +373,14 @@ std::string EmulatorConfig::serialize() const {
         << "highlight_color = " << highlightColorName << "\n"
         << "window_color = " << windowColorName << "\n"
         << "windowshade_sound = " << (windowShadeSound ? "true" : "false") << "\n"
+        << "\n[desktop]\n"
+        << "pattern_preset = " << patternPreset << "\n"
+        << "snap_to_grid = " << (snapToGrid ? "true" : "false") << "\n"
+        << "confirm_empty_trash = " << (confirmEmptyTrash ? "true" : "false") << "\n"
+        << "\n[speech]\n"
+        << "default_voice = " << defaultVoice << "\n"
+        << "speech_rate = " << std::clamp(speechRate, 100, 260) << "\n"
+        << "speak_alerts = " << (speakAlerts ? "true" : "false") << "\n"
         << "\n[bookmarks]\n";
     for (size_t i = 0; i < bookmarks.size(); ++i) {
         oss << "bookmark_" << i << " = " << bookmarks[i].first << "|" << bookmarks[i].second << "\n";

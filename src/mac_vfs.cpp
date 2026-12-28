@@ -1718,11 +1718,17 @@ void MacVFS::detachResource(Memory& mem, uint32_t handle) {
         setResErr(resNotFound, &mem);
         return;
     }
+    bool found = false;
     for (int i = static_cast<int>(openResFiles_.size()) - 1; i >= 0; --i) {
         if (ResourceEntry* e = openResFiles_[static_cast<size_t>(i)].fork.findByHandle(h)) {
             e->handle = 0;
+            found = true;
             break;
         }
+    }
+    if (!found) {
+        setResErr(resNotFound, &mem);
+        return;
     }
     mem.hSetState(h, mem.hGetState(h) & static_cast<uint8_t>(~0x20u));
     setResErr(noErr, &mem);

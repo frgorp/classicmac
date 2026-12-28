@@ -8131,5 +8131,224 @@ TEST(PPCToolboxTest, PPCPBCatSearchPBSetCatInfoAndFSpOpenRF) {
     EXPECT_TRUE(tb.missingImports().empty());
 }
 
+TEST(PPCToolboxTest, ParticlePhysicsPPCDemoAllModesTrailsAndAttractor) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("particles-ppc", err)) << err;
+    ASSERT_TRUE(tb.isAppRunning());
+    EXPECT_EQ(tb.currentAppName(), "Particle Physics Lab (PPC)");
+
+    std::vector<uint8_t> rgb(640 * 480 * 3);
+    auto hashView = [&]() -> uint64_t {
+        qd.renderIndexedToRGB(rgb.data());
+        uint64_t h = 1469598103934665603ULL;
+        for (int y = 68; y < 452; y += 3) {
+            for (int x = 32; x < 608; x += 3) {
+                size_t i = static_cast<size_t>((y * 640 + x) * 3);
+                h = (h ^ rgb[i + 0]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 1]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 2]) * 1099511628211ULL;
+            }
+        }
+        return h;
+    };
+    auto tickN = [&](int n) {
+        for (int i = 0; i < n; ++i) tb.tickFrame(4000000u);
+    };
+
+    tickN(3);
+    const uint64_t galA = hashView();
+    tickN(6);
+    const uint64_t galB = hashView();
+    EXPECT_NE(galA, galB); // N-body orbital motion!
+
+    // Switch through all 4 modes
+    tb.postKeyDown('2', 0x13, 0); tickN(6);
+    const uint64_t fount = hashView();
+    tb.postKeyDown('3', 0x14, 0); tickN(5);
+    const uint64_t attr = hashView();
+    tb.postKeyDown('4', 0x15, 0); tickN(5);
+    const uint64_t firewk = hashView();
+    EXPECT_NE(galB, fount);
+    EXPECT_NE(fount, attr);
+    EXPECT_NE(attr, firewk);
+    EXPECT_NE(galB, firewk);
+
+    // Toggle trails ('t') & flip gravity ('g') + interactive attractor drag
+    tb.postKeyDown('t', 0x11, 0); tickN(3);
+    tb.postKeyDown('g', 0x05, 0); tickN(3);
+    tb.postMouseDown(220, 180, 0);
+    tb.postMouseMove(380, 260, true);
+    tickN(2);
+    tb.postMouseUp(380, 260, 0);
+    tickN(2);
+    EXPECT_NE(hashView(), firewk);
+
+    tb.postKeyDown('q', 0x0C, 0); tickN(2);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCGWorldUpdateStateAndMultiDepthCopyBitsCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+
+    uint32_t gwOut = mem.newPtr(8u, true), bnds = mem.newPtr(8u, true);
+    mem.writeRect(bnds, {0, 0, 32, 32});
+    ASSERT_EQ(static_cast<int16_t>(call("NewGWorld", {gwOut, 32u, bnds, 0u, 0u, 0u}) & 0xFFFFu), 0);
+    uint32_t gw = mem.read32(gwOut);
+    uint32_t pm = call("GetGWorldPixMap", {gw});
+    ASSERT_NE(pm, 0u);
+
+    // Fill 32-bit GWorld with solid bright red (0x00FF0000)
+    uint32_t base = call("GetPixBaseAddr", {pm});
+    uint32_t rb   = call("GetPixRowBytes", {pm});
+    for (uint32_t y = 0; y < 32u; ++y)
+        for (uint32_t x = 0; x < 32u; ++x)
+            mem.write32(base + y * rb + x * 4u, 0x00FF0000u);
+
+    // Pixel state flags round-trip
+    call("AllowPurgePixels", {pm});
+    EXPECT_NE(call("GetPixelsState", {pm}) & 0x40u, 0u);
+    call("NoPurgePixels", {pm});
+    EXPECT_EQ(call("GetPixelsState", {pm}) & 0x40u, 0u);
+    call("UnlockPixels", {pm});
+    EXPECT_EQ(call("GetPixelsState", {pm}) & 0x80u, 0u);
+    EXPECT_EQ(call("LockPixels", {pm}) & 0xFFu, 1u);
+    EXPECT_NE(call("GetPixelsState", {pm}) & 0x80u, 0u);
+    call("SetPixelsState", {pm, 0xC0u});
+    EXPECT_EQ(call("GetPixelsState", {pm}), 0xC0u);
+
+    // UpdateGWorld cross-depth 32 -> 16 with stretchPix (1<<29)
+    mem.writeRect(bnds, {0, 0, 48, 48});
+    int32_t flags = static_cast<int32_t>(call("UpdateGWorld", {gwOut, 16u, bnds, 0u, 0u, (1u << 29)}));
+    EXPECT_NE(flags & (1 << 18), 0); // newDepth
+    EXPECT_NE(flags & (1 << 29), 0); // stretchPix
+    uint32_t newPm = mem.derefHandle(call("GetGWorldPixMap", {mem.read32(gwOut)}));
+    EXPECT_EQ(mem.read16(newPm + 32u), 16u);
+    EXPECT_EQ(mem.readRect(newPm + 6u).width(), 48);
+    // Center pixel in 16-bit RGB555 should be pure red (0x7C00)
+    uint32_t newBase = mem.read32(newPm);
+    uint32_t newRB   = mem.read16(newPm + 4u) & 0x3FFFu;
+    EXPECT_EQ(mem.read16(newBase + 24u * newRB + 24u * 2u), 0x7C00u);
+
+    // UpdateGWorld 16 -> 8 with clipPix (1<<28)
+    mem.writeRect(bnds, {0, 0, 24, 24});
+    int32_t flags8 = static_cast<int32_t>(call("UpdateGWorld", {gwOut, 8u, bnds, 0u, 0u, (1u << 28)}));
+    EXPECT_NE(flags8 & (1 << 18), 0);
+    EXPECT_NE(flags8 & (1 << 28), 0);
+    call("DisposeGWorld", {mem.read32(gwOut)});
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCTrackControlGuestActionProcAndSoundDispatchCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+
+    call("InitGraf", {tb.qdGlobalsAddr() + 202u});
+    call("InitWindows", {});
+    uint32_t rP = mem.newPtr(16u, true), tP = mem.newPtr(32u, true);
+    mem.writeRect(rP, {40, 40, 240, 300});
+    mem.writePString(tP, "CtlWin");
+    uint32_t win = call("NewCWindow", {0u, rP, tP, 1u, 0u, 0xFFFFFFFFu, 1u, 0u});
+    call("SetPort", {win});
+
+    // Vertical scrollbar at local (10, 10) .. (26, 150)
+    mem.writeRect(rP, {10, 10, 150, 26});
+    mem.writePString(tP, "");
+    uint32_t ctl = call("NewControl", {win, rP, tP, 1u, 0u, 0u, 100u, 16u /*scrollBarProc*/, 0u});
+    ASSERT_NE(ctl, 0u);
+
+    // Guest PPC ControlActionUPP: writes partCode (r4) into ctlRefCon slot via known RAM addr
+    uint32_t outSlot = mem.newPtr(8u, true);
+    mem.write32(outSlot, 0u);
+    uint32_t code = mem.newPtr(20u, true), tv = mem.newPtr(12u, true), upp = mem.newPtr(32u, true);
+    // lis r5, hi(outSlot); ori r5, r5, lo(outSlot); stw r4, 0(r5); blr
+    mem.write32(code + 0u,  0x3CA00000u | (outSlot >> 16));
+    mem.write32(code + 4u,  0x60A50000u | (outSlot & 0xFFFFu));
+    mem.write32(code + 8u,  0x90850000u);
+    mem.write32(code + 12u, 0x4E800020u);
+    mem.write32(tv + 0u, code); mem.write32(tv + 4u, 0u);
+    mem.write16(upp + 0u, 0xAAFEu); mem.write16(upp + 10u, 0u);
+    mem.write8(upp + 17u, 1u); mem.write32(upp + 20u, tv);
+
+    call("SetControlAction", {ctl, upp});
+    EXPECT_EQ(call("GetControlAction", {ctl}), upp);
+
+    // Click inDownButton (local x=18, y=144 -> global x=58, y=184), then release
+    tb.postMouseMove(58, 184, true);
+    uint32_t localPt = (144u << 16) | 18u;
+    call("TrackControl", {ctl, localPt, 0xFFFFFFFFu /*use control's actionProc*/});
+    EXPECT_EQ(mem.read32(outSlot), 21u); // inDownButton
+
+    // SoundDispatch: SysBeepState & DefaultOutputVolume round-trip
+    uint32_t sOut = mem.newPtr(8u, true);
+    EXPECT_EQ(static_cast<int16_t>(call("SndSetSysBeepState", {0u}) & 0xFFFFu), 0);
+    call("SndGetSysBeepState", {sOut});
+    EXPECT_EQ(mem.read16(sOut), 0u);
+    EXPECT_EQ(static_cast<int16_t>(call("SndSetSysBeepState", {1u}) & 0xFFFFu), 0);
+    call("SndGetSysBeepState", {sOut});
+    EXPECT_EQ(mem.read16(sOut), 1u);
+
+    EXPECT_EQ(static_cast<int16_t>(call("SetDefaultOutputVolume", {0x008000C0u}) & 0xFFFFu), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("GetDefaultOutputVolume", {sOut}) & 0xFFFFu), 0);
+    EXPECT_EQ(mem.read32(sOut), 0x008000C0u);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCStripAddressAndTranslate24To32CFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+
+    EXPECT_EQ(call("StripAddress", {0xC0123456u}), 0x00123456u);
+    EXPECT_EQ(call("StripAddress", {0x8000ABCDu}), 0x0000ABCDu);
+    EXPECT_EQ(call("Translate24To32", {0xFF056789u}), 0x00056789u);
+    EXPECT_EQ(call("Translate24To32", {0x00102030u}), 0x00102030u);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
 } // namespace
 } // namespace mac

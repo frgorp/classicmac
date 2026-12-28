@@ -120,6 +120,7 @@ void PPCToolbox::reset() {
     dialogs_.clear();
     winColorTables_.clear();
     auxWinHandles_.clear();
+    pixMapStates_.clear();
     deskCPatHandle_ = 0;
     stdFilterTVec_ = 0;
     lists_.clear();
@@ -522,6 +523,9 @@ bool PPCToolbox::launchDemo(const std::string& name, std::string& errorMsg) {
     } else if (name == "plasma-ppc" || name == "plasma" || name == "fire-ppc") {
         built = buildPlasmaPPCApp(dataFork, rsrc);
         appLabel = "Plasma & Fire Lab (PPC)";
+    } else if (name == "particles-ppc" || name == "particles") {
+        built = buildParticlesPPCApp(dataFork, rsrc);
+        appLabel = "Particle Physics Lab (PPC)";
     } else {
         errorMsg = "Unknown PowerPC demo: " + name;
         return false;
@@ -4893,7 +4897,104 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         if (outGwPtr) tb.mem_.write32(outGwPtr, gwPtr);
         tb.retI16(0);
     });
-    reg("UpdateGWorld", [](PPCToolbox& tb) { tb.retI32(0); });
+    reg("UpdateGWorld", [](PPCToolbox& tb) {
+        uint32_t gwPtrOut = tb.argU32(0);
+        int16_t  newDepth = tb.argI16(1);
+        MacRect  newBounds = tb.argU32(2) ? tb.mem_.readRect(tb.argU32(2)) : MacRect{};
+        uint32_t cTabH    = tb.argU32(3);
+        uint32_t flags    = tb.argU32(5);
+        if (!gwPtrOut) { tb.retI32(-50); return; }
+        uint32_t gw = tb.mem_.read32(gwPtrOut);
+        if (!gw) {
+            if (newDepth <= 0) newDepth = 8;
+            int w = std::max(1, newBounds.width()), h = std::max(1, newBounds.height());
+            int rb = ((w * newDepth + 31) / 32) * 4;
+            uint32_t pixBuf = tb.mem_.newPtr(static_cast<uint32_t>(rb * h), true);
+            uint32_t pmH    = tb.cqd_.newPixMap();
+            gw = tb.mem_.newPtr(108u, true);
+            if (!pixBuf || !pmH || !gw) { tb.retI32(-108); return; }
+            uint32_t pm = tb.mem_.derefHandle(pmH);
+            tb.mem_.write32(pm + 0u,  pixBuf);
+            tb.mem_.write16(pm + 4u,  static_cast<uint16_t>(0x8000u | (rb & 0x3FFFu)));
+            tb.mem_.writeRect(pm + 6u, newBounds);
+            tb.mem_.write16(pm + 30u, (newDepth >= 16) ? 16u : 0u);
+            tb.mem_.write16(pm + 32u, static_cast<uint16_t>(newDepth));
+            tb.mem_.write16(pm + 34u, (newDepth >= 16) ? 3u : 1u);
+            tb.mem_.write16(pm + 36u, (newDepth == 32) ? 8u : ((newDepth == 16) ? 5u : static_cast<uint16_t>(newDepth)));
+            tb.mem_.write32(pm + 42u, cTabH ? cTabH : tb.cqd_.mainClut());
+            tb.cqd_.initCGrafPort(gw, newBounds, newBounds, pmH);
+            tb.mem_.write32(gwPtrOut, gw);
+            tb.pixMapStates_[pmH] = 0x80u;
+            tb.retI32(1 << 16); // gwNewWorld
+            return;
+        }
+        uint32_t pmH = tb.mem_.read32(gw + 2u);
+        uint32_t pm  = tb.mem_.derefHandle(pmH);
+        if (!pm) { tb.retI32(-50); return; }
+        uint32_t oldBase  = tb.mem_.read32(pm + 0u);
+        uint16_t oldRB    = tb.mem_.read16(pm + 4u) & 0x3FFFu;
+        MacRect  oldBnds  = tb.mem_.readRect(pm + 6u);
+        uint16_t oldPixTy = tb.mem_.read16(pm + 30u);
+        int16_t  oldDepth = static_cast<int16_t>(tb.mem_.read16(pm + 32u));
+        uint16_t oldCmpC  = tb.mem_.read16(pm + 34u);
+        uint16_t oldCmpS  = tb.mem_.read16(pm + 36u);
+        uint32_t oldCTab  = tb.mem_.read32(pm + 42u);
+        if (newDepth <= 0) newDepth = oldDepth;
+        if (!tb.argU32(2) || newBounds.empty()) newBounds = oldBnds;
+        int32_t retFlags = 0;
+        bool needAlloc = (newDepth != oldDepth) || (newBounds.width() != oldBnds.width()) ||
+                         (newBounds.height() != oldBnds.height());
+        if (needAlloc) {
+            int w = std::max(1, newBounds.width()), h = std::max(1, newBounds.height());
+            int newRB = ((w * newDepth + 31) / 32) * 4;
+            uint32_t newBase = tb.mem_.newPtr(static_cast<uint32_t>(newRB * h), true);
+            if (!newBase) { tb.retI32(-108); return; }
+            uint32_t srcTmpPmH = 0u;
+            uint32_t srcBitsPtr = 0u;
+            if ((flags & ((1u << 28) | (1u << 29))) != 0u && oldBase) { // clipPix or stretchPix
+                srcTmpPmH = tb.cqd_.newPixMap();
+                uint32_t sp = tb.mem_.derefHandle(srcTmpPmH);
+                tb.mem_.write32(sp + 0u, oldBase);
+                tb.mem_.write16(sp + 4u, static_cast<uint16_t>(0x8000u | (oldRB & 0x3FFFu)));
+                tb.mem_.writeRect(sp + 6u, oldBnds);
+                tb.mem_.write16(sp + 30u, oldPixTy);
+                tb.mem_.write16(sp + 32u, static_cast<uint16_t>(oldDepth));
+                tb.mem_.write16(sp + 34u, oldCmpC);
+                tb.mem_.write16(sp + 36u, oldCmpS);
+                tb.mem_.write32(sp + 42u, oldCTab);
+                srcBitsPtr = tb.mem_.newPtr(8u, true);
+                tb.mem_.write32(srcBitsPtr + 0u, srcTmpPmH);
+                tb.mem_.write16(srcBitsPtr + 4u, 0xC000u);
+            }
+            tb.mem_.write32(pm + 0u, newBase);
+            tb.mem_.write16(pm + 4u, static_cast<uint16_t>(0x8000u | (newRB & 0x3FFFu)));
+            tb.mem_.writeRect(pm + 6u, newBounds);
+            tb.mem_.write16(pm + 30u, (newDepth >= 16) ? 16u : 0u);
+            tb.mem_.write16(pm + 32u, static_cast<uint16_t>(newDepth));
+            tb.mem_.write16(pm + 34u, (newDepth >= 16) ? 3u : 1u);
+            tb.mem_.write16(pm + 36u, (newDepth == 32) ? 8u : ((newDepth == 16) ? 5u : static_cast<uint16_t>(newDepth)));
+            tb.mem_.write32(pm + 42u, cTabH ? cTabH : oldCTab);
+            tb.mem_.writeRect(gw + 16u, newBounds);
+            if (srcTmpPmH && srcBitsPtr) {
+                MacRect dstR = (flags & (1u << 29)) ? newBounds : oldBnds; // stretchPix vs clipPix
+                uint32_t dstBitsPtr = tb.mem_.newPtr(8u, true);
+                tb.mem_.write32(dstBitsPtr + 0u, pmH);
+                tb.mem_.write16(dstBitsPtr + 4u, 0xC000u);
+                tb.cqd_.copyBits(0u, srcBitsPtr, dstBitsPtr, oldBnds, dstR, 0, 0u);
+                tb.mem_.disposePtr(dstBitsPtr);
+                tb.mem_.disposePtr(srcBitsPtr);
+                tb.cqd_.disposePixMap(srcTmpPmH);
+                retFlags |= static_cast<int32_t>(flags & ((1u << 28) | (1u << 29)));
+            }
+            if (oldBase && oldBase != tb.mem_.activeScreenBase()) tb.mem_.disposePtr(oldBase);
+            if (newDepth != oldDepth) retFlags |= (1 << 18); // newDepth
+            if (newRB != oldRB) retFlags |= (1 << 19);       // newRowBytes
+        } else if (cTabH && cTabH != oldCTab) {
+            tb.mem_.write32(pm + 42u, cTabH);
+            retFlags |= (1 << 17); // mapPix
+        }
+        tb.retI32(retFlags);
+    });
     reg("DisposeGWorld", [](PPCToolbox& tb) {
         uint32_t gw = tb.argU32(0);
         if (!gw) return;
@@ -4921,12 +5022,33 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         uint32_t gw = tb.argU32(0);
         tb.retU32(gw ? tb.mem_.read32(gw + 2u) : 0u);
     });
-    reg("LockPixels",       [](PPCToolbox& tb) { tb.retBool(tb.argU32(0) != 0u); });
-    reg("UnlockPixels",     [](PPCToolbox&) {});
-    reg("AllowPurgePixels", [](PPCToolbox&) {});
-    reg("NoPurgePixels",    [](PPCToolbox&) {});
-    reg("GetPixelsState",   [](PPCToolbox& tb) { tb.retU32(0x80u); });
-    reg("SetPixelsState",   [](PPCToolbox&) {});
+    reg("LockPixels",       [](PPCToolbox& tb) {
+        uint32_t pm = tb.argU32(0);
+        if (!pm) { tb.retBool(false); return; }
+        tb.pixMapStates_[pm] = (tb.pixMapStates_.count(pm) ? tb.pixMapStates_[pm] : 0u) | 0x80u;
+        tb.retBool(true);
+    });
+    reg("UnlockPixels",     [](PPCToolbox& tb) {
+        uint32_t pm = tb.argU32(0);
+        if (pm) tb.pixMapStates_[pm] &= ~0x80u;
+    });
+    reg("AllowPurgePixels", [](PPCToolbox& tb) {
+        uint32_t pm = tb.argU32(0);
+        if (pm) tb.pixMapStates_[pm] |= 0x40u;
+    });
+    reg("NoPurgePixels",    [](PPCToolbox& tb) {
+        uint32_t pm = tb.argU32(0);
+        if (pm) tb.pixMapStates_[pm] &= ~0x40u;
+    });
+    reg("GetPixelsState",   [](PPCToolbox& tb) {
+        uint32_t pm = tb.argU32(0);
+        auto it = tb.pixMapStates_.find(pm);
+        tb.retU32(it != tb.pixMapStates_.end() ? it->second : 0x80u);
+    });
+    reg("SetPixelsState",   [](PPCToolbox& tb) {
+        uint32_t pm = tb.argU32(0);
+        if (pm) tb.pixMapStates_[pm] = tb.argU32(1);
+    });
     reg("GetPixBaseAddr",   [](PPCToolbox& tb) {
         uint32_t pm = tb.mem_.derefHandle(tb.argU32(0));
         tb.retU32(pm ? tb.mem_.read32(pm) : 0u);
@@ -5342,6 +5464,8 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("GetZone",       [](PPCToolbox& tb) { tb.retU32(HEAP_BASE); });
     reg("SetZone",       [](PPCToolbox&) {});
     reg("SystemZone",    [](PPCToolbox& tb) { tb.retU32(HEAP_BASE); });
+    reg("StripAddress",    [](PPCToolbox& tb) { tb.retU32(tb.argU32(0) & 0x00FFFFFFu); });
+    reg("Translate24To32", [](PPCToolbox& tb) { tb.retU32(tb.argU32(0) & 0x00FFFFFFu); });
     reg("GetToolTrapAddress", [](PPCToolbox& tb) {
         uint16_t t = static_cast<uint16_t>(tb.argU32(0) & 0x0FFFu);
         tb.retU32(ROM_BASE + 0x10000u + static_cast<uint32_t>(t) * 4u);
@@ -22209,6 +22333,789 @@ bool buildPlasmaPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
 
     if (!a.resolve()) return false;
     return packageSimplePPCApp("Plasma & Fire Lab (PPC)", a.code, data, imps, outDataFork, outRsrc);
+}
+
+// =============================================================================
+// Built-in PowerPC Particle Physics Lab (PPC):
+// 512 IEEE-754 single-precision FPU particles + phosphor motion trails in GWorld
+// Modes: 1:Galaxy, 2:Fountain, 3:Attractor, 4:Fireworks
+// =============================================================================
+bool buildParticlesPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc) {
+    const std::vector<std::pair<const char*, uint8_t>> imps = {
+        {"InitGraf",        kPEFTVectorSymbol}, // 0
+        {"InitFonts",       kPEFTVectorSymbol}, // 1
+        {"InitWindows",     kPEFTVectorSymbol}, // 2
+        {"InitMenus",       kPEFTVectorSymbol}, // 3
+        {"InitCursor",      kPEFTVectorSymbol}, // 4
+        {"NewMenu",         kPEFTVectorSymbol}, // 5
+        {"AppendMenu",      kPEFTVectorSymbol}, // 6
+        {"InsertMenu",      kPEFTVectorSymbol}, // 7
+        {"DrawMenuBar",     kPEFTVectorSymbol}, // 8
+        {"MenuSelect",      kPEFTVectorSymbol}, // 9
+        {"MenuKey",         kPEFTVectorSymbol}, // 10
+        {"HiliteMenu",      kPEFTVectorSymbol}, // 11
+        {"NewCWindow",      kPEFTVectorSymbol}, // 12
+        {"SetPort",         kPEFTVectorSymbol}, // 13
+        {"SetRect",         kPEFTVectorSymbol}, // 14
+        {"EraseRect",       kPEFTVectorSymbol}, // 15
+        {"PaintRect",       kPEFTVectorSymbol}, // 16
+        {"FrameRect",       kPEFTVectorSymbol}, // 17
+        {"MoveTo",          kPEFTVectorSymbol}, // 18
+        {"LineTo",          kPEFTVectorSymbol}, // 19
+        {"RGBForeColor",    kPEFTVectorSymbol}, // 20
+        {"TextFont",        kPEFTVectorSymbol}, // 21
+        {"TextSize",        kPEFTVectorSymbol}, // 22
+        {"DrawString",      kPEFTVectorSymbol}, // 23
+        {"WaitNextEvent",   kPEFTVectorSymbol}, // 24
+        {"BeginUpdate",     kPEFTVectorSymbol}, // 25
+        {"EndUpdate",       kPEFTVectorSymbol}, // 26
+        {"FindWindow",      kPEFTVectorSymbol}, // 27
+        {"GlobalToLocal",   kPEFTVectorSymbol}, // 28
+        {"DragWindow",      kPEFTVectorSymbol}, // 29
+        {"TrackGoAway",     kPEFTVectorSymbol}, // 30
+        {"ExitToShell",     kPEFTVectorSymbol}, // 31
+        {"NewGWorld",       kPEFTVectorSymbol}, // 32
+        {"GetGWorldPixMap", kPEFTVectorSymbol}, // 33
+        {"GetPixBaseAddr",  kPEFTVectorSymbol}, // 34
+        {"CopyBits",        kPEFTVectorSymbol}, // 35
+        {"Microseconds",    kPEFTVectorSymbol}, // 36
+        {"sprintf",         kPEFTVectorSymbol}, // 37
+        {"strlen",          kPEFTVectorSymbol}, // 38
+        {"sin",             kPEFTVectorSymbol}, // 39
+        {"cos",             kPEFTVectorSymbol}, // 40
+        {"GetMouse",        kPEFTVectorSymbol}, // 41
+        {"Button",          kPEFTVectorSymbol}, // 42
+        {"qd",              kPEFDataSymbol},    // 43
+    };
+    auto impOff = [](int idx) -> int16_t { return static_cast<int16_t>(8 + idx * 4); };
+
+    constexpr int16_t kW    = 288;
+    constexpr int16_t kH    = 192;
+    constexpr int16_t kN    = 512;
+    constexpr int16_t kWinW = 592;
+    constexpr int16_t kWinH = 436;
+    constexpr int16_t kCanX = 8;
+    constexpr int16_t kCanY = 34;
+    constexpr int16_t kCanW = 576;
+    constexpr int16_t kCanH = 384;
+
+    // ---- RTOC Data Layout (all offsets < 13500, safe for int16_t!) ----
+    constexpr int16_t kBiasPos      = 184;
+    constexpr int16_t kInsnPerFrame = 192;
+    constexpr int16_t kLastMips     = 200;
+    constexpr int16_t kUs0          = 208;
+    constexpr int16_t kUs1          = 216;
+    constexpr int16_t kTmpDbl       = 224;
+
+    constexpr int16_t kHalfW        = 232;
+    constexpr int16_t kHalfH        = 236;
+    constexpr int16_t kZeroF        = 240;
+    constexpr int16_t kOneF         = 244;
+    constexpr int16_t kGM           = 248;
+    constexpr int16_t kSoft         = 252;
+    constexpr int16_t kDt           = 256;
+    constexpr int16_t kGrav         = 260;
+    constexpr int16_t kDrag         = 264;
+    constexpr int16_t kBounce       = 268;
+    constexpr int16_t kMaxXF        = 272;
+    constexpr int16_t kMaxYF        = 276;
+    constexpr int16_t kMinF         = 280;
+    constexpr int16_t kTwoPiF       = 284;
+    constexpr int16_t kAttrX        = 288;
+    constexpr int16_t kAttrY        = 292;
+    constexpr int16_t kAttrStr      = 296;
+    constexpr int16_t kMaxSpeed     = 300;
+    constexpr int16_t kFireDrag     = 304;
+    constexpr int16_t kFireGrav     = 308;
+    constexpr int16_t kLifeDec      = 312;
+    constexpr int16_t kInv256       = 316;
+    constexpr int16_t kRadMin       = 320;
+    constexpr int16_t kRadSpan      = 324;
+    constexpr int16_t kTwist        = 328;
+    constexpr int16_t kFountY       = 332;
+    constexpr int16_t kSpdBase      = 336;
+    constexpr int16_t kNegOneF      = 340;
+    constexpr int16_t kGravAttr     = 344;
+    constexpr int16_t kOrbitPhase   = 348;
+    constexpr int16_t kOrbitRadX    = 352;
+    constexpr int16_t kOrbitRadY    = 356;
+
+    constexpr int16_t kMode         = 360; // 0=Galaxy, 1=Fountain, 2=Attractor, 3=Fireworks
+    constexpr int16_t kTrails       = 364;
+    constexpr int16_t kGravFlip     = 368; // 0=normal/attract, 1=flip/repel
+    constexpr int16_t kPaused       = 372;
+    constexpr int16_t kFrame        = 376;
+    constexpr int16_t kRng          = 380;
+    constexpr int16_t kWinPtr       = 384;
+    constexpr int16_t kGwPtr        = 388;
+    constexpr int16_t kGwRowBytes   = 392;
+    constexpr int16_t kGwBase       = 396;
+    constexpr int16_t kOutWin       = 400;
+    constexpr int16_t kEvt          = 404; // 16B
+    constexpr int16_t kRect         = 420; // 8B
+    constexpr int16_t kSrcRect      = 428; // 8B
+    constexpr int16_t kRGB          = 436; // 6B
+    constexpr int16_t kPt           = 444; // 4B
+    constexpr int16_t kCStr         = 448; // 80B
+    constexpr int16_t kPStr         = 528; // 84B
+
+    constexpr int16_t kStrTitle     = 616;
+    constexpr int16_t kStrApple     = 648;
+    constexpr int16_t kStrAppleIt   = 656;
+    constexpr int16_t kStrFile      = 688;
+    constexpr int16_t kStrFileIt    = 696;
+    constexpr int16_t kStrMode      = 712;
+    constexpr int16_t kStrModeIt    = 720; // 64B
+    constexpr int16_t kStrOpt       = 784;
+    constexpr int16_t kStrOptIt     = 792; // 64B
+    constexpr int16_t kStrHudFmt    = 856; // 64B
+    constexpr int16_t kBtnStr       = 920; // 7 x 12B = 84B
+    constexpr int16_t kModeNameC    = 1008; // 4 x 12B = 48B
+    constexpr int16_t kStrOnC       = 1056;
+    constexpr int16_t kStrOffC      = 1064;
+    constexpr int16_t kStrGPosC     = 1072;
+    constexpr int16_t kStrGNegC     = 1080;
+    constexpr int16_t kStrBtnPause  = 1088;
+    constexpr int16_t kStrBtnRun    = 1100;
+    constexpr int16_t kShellPal     = 1120; // 4 x 4B shell colors
+    constexpr int16_t kParticles    = 1152; // 512 * 24B = 12288B -> 13440
+    constexpr int16_t kDataSize     = 13456;
+
+    std::vector<uint8_t> data(static_cast<size_t>(kDataSize), 0u);
+    auto putBE32 = [&](int16_t off, uint32_t v) {
+        data[off]     = static_cast<uint8_t>(v >> 24);
+        data[off + 1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        data[off + 2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        data[off + 3] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto putF32 = [&](int16_t off, float f) {
+        uint32_t u = 0; std::memcpy(&u, &f, 4); putBE32(off, u);
+    };
+    auto putF64 = [&](int16_t off, double d) {
+        uint64_t u = 0; std::memcpy(&u, &d, 8);
+        putBE32(off, static_cast<uint32_t>(u >> 32));
+        putBE32(static_cast<int16_t>(off + 4), static_cast<uint32_t>(u & 0xFFFFFFFFu));
+    };
+    auto putPStr = [&](int16_t off, const std::string& s) {
+        data[off] = static_cast<uint8_t>(s.size());
+        std::memcpy(data.data() + off + 1, s.data(), s.size());
+    };
+    auto putCStr = [&](int16_t off, const std::string& s) {
+        std::memcpy(data.data() + off, s.data(), s.size());
+        data[off + static_cast<int16_t>(s.size())] = 0;
+    };
+
+    putF64(kBiasPos,      4503599627370496.0);
+    putF64(kInsnPerFrame, 420000.0);
+    putF64(kLastMips,     0.0);
+
+    putF32(kHalfW,      144.0f);
+    putF32(kHalfH,       96.0f);
+    putF32(kZeroF,        0.0f);
+    putF32(kOneF,         1.0f);
+    putF32(kNegOneF,     -1.0f);
+    putF32(kGM,         165.0f);
+    putF32(kSoft,        36.0f);
+    putF32(kDt,           0.65f);
+    putF32(kGrav,         0.16f);
+    putF32(kDrag,         0.992f);
+    putF32(kBounce,      -0.72f);
+    putF32(kMaxXF,      285.0f);
+    putF32(kMaxYF,      189.0f);
+    putF32(kMinF,         2.0f);
+    putF32(kTwoPiF,       6.2831853f);
+    putF32(kAttrX,      144.0f);
+    putF32(kAttrY,       96.0f);
+    putF32(kAttrStr,    140.0f);
+    putF32(kMaxSpeed,     4.8f);
+    putF32(kFireDrag,     0.976f);
+    putF32(kFireGrav,     0.068f);
+    putF32(kLifeDec,      0.016f);
+    putF32(kInv256,       1.0f / 256.0f);
+    putF32(kRadMin,      10.0f);
+    putF32(kRadSpan,     76.0f);
+    putF32(kTwist,        0.055f);
+    putF32(kFountY,     180.0f);
+    putF32(kSpdBase,      1.8f);
+    putF32(kGravAttr,    95.0f);
+    putF32(kOrbitPhase,   0.04f);
+    putF32(kOrbitRadX,   68.0f);
+    putF32(kOrbitRadY,   42.0f);
+
+    putBE32(kMode, 0u);     // Galaxy!
+    putBE32(kTrails, 1u);   // Luminous motion trails ON
+    putBE32(kGravFlip, 0u);
+    putBE32(kPaused, 0u);
+    putBE32(kFrame, 0u);
+    putBE32(kRng, 0x2468ACE1u);
+
+    putPStr(kStrTitle,   "Particle Physics Lab (PPC)");
+    putPStr(kStrApple,   "\x14");
+    putPStr(kStrAppleIt, "About Particles (PPC)...");
+    putPStr(kStrFile,    "File");
+    putPStr(kStrFileIt,  "Quit/Q");
+    putPStr(kStrMode,    "Mode");
+    putPStr(kStrModeIt,  "1: Galaxy/1;2: Fountain/2;3: Attractor/3;4: Fireworks/4");
+    putPStr(kStrOpt,     "Physics");
+    putPStr(kStrOptIt,   "Toggle Trails/T;Flip Gravity/G;Pause or Resume/ ");
+    putCStr(kStrHudFmt,  "Mode: %s  N:512  Trails:%s  %s  %.0f MIPS");
+    static const char* const kBtns[7]   = {"1:Galaxy", "2:Fount", "3:Attr", "4:Firewk", "Trails", "Grav", "Pause"};
+    static const char* const kMNames[4] = {"Galaxy", "Fountain", "Attractor", "Fireworks"};
+    for (int i = 0; i < 7; ++i) putPStr(static_cast<int16_t>(kBtnStr + i * 12), kBtns[i]);
+    for (int i = 0; i < 4; ++i) putCStr(static_cast<int16_t>(kModeNameC + i * 12), kMNames[i]);
+    putCStr(kStrOnC, "ON"); putCStr(kStrOffC, "OFF");
+    putCStr(kStrGPosC, "+G"); putCStr(kStrGNegC, "-G");
+    putPStr(kStrBtnPause, "Pause"); putPStr(kStrBtnRun, "Run");
+    putBE32(kShellPal + 0,  0x00FFE040u); // Gold
+    putBE32(kShellPal + 4,  0x00FF4878u); // Crimson-pink
+    putBE32(kShellPal + 8,  0x0030F0FFu); // Electric cyan
+    putBE32(kShellPal + 12, 0x0058FF90u); // Emerald
+
+    PPCAsm a;
+    auto lfs   = [&](uint32_t d, int16_t off, uint32_t ra) { a.emit((48u << 26) | (d << 21) | (ra << 16) | static_cast<uint16_t>(off)); };
+    auto stfs  = [&](uint32_t s, int16_t off, uint32_t ra) { a.emit((52u << 26) | (s << 21) | (ra << 16) | static_cast<uint16_t>(off)); };
+    auto fadds = [&](uint32_t d, uint32_t fa, uint32_t fb) { a.emit((59u << 26) | (d << 21) | (fa << 16) | (fb << 11) | (21u << 1)); };
+    auto fsubs = [&](uint32_t d, uint32_t fa, uint32_t fb) { a.emit((59u << 26) | (d << 21) | (fa << 16) | (fb << 11) | (20u << 1)); };
+    auto fmuls = [&](uint32_t d, uint32_t fa, uint32_t fc) { a.emit((59u << 26) | (d << 21) | (fa << 16) | (fc << 6) | (25u << 1)); };
+    auto fdivs = [&](uint32_t d, uint32_t fa, uint32_t fb) { a.emit((59u << 26) | (d << 21) | (fa << 16) | (fb << 11) | (18u << 1)); };
+    auto fmadds= [&](uint32_t d, uint32_t fa, uint32_t fc, uint32_t fb) { a.emit((59u << 26) | (d << 21) | (fa << 16) | (fb << 11) | (fc << 6) | (29u << 1)); };
+    auto stwx  = [&](uint32_t s, uint32_t ra, uint32_t rb) { a.emit((31u << 26) | (s << 21) | (ra << 16) | (rb << 11) | (151u << 1)); };
+    auto xor_  = [&](uint32_t ra, uint32_t s, uint32_t rb) { a.emit((31u << 26) | (s << 21) | (ra << 16) | (rb << 11) | (316u << 1)); };
+    auto and_  = [&](uint32_t ra, uint32_t s, uint32_t rb) { a.emit((31u << 26) | (s << 21) | (ra << 16) | (rb << 11) | (28u << 1)); };
+    auto mtlr0 = [&]() { a.emit((31u << 26) | (0u << 21) | (8u << 16) | (467u << 1)); };
+    auto i2dP  = [&](uint32_t fd, uint32_t rVal, uint32_t rScr) {
+        a.lis(rScr, 0x4330); a.stw(rScr, kTmpDbl, 2);
+        a.stw(rVal, static_cast<int16_t>(kTmpDbl + 4), 2);
+        a.lfd(fd, kTmpDbl, 2); a.lfd(0, kBiasPos, 2); a.fsub(fd, fd, 0);
+    };
+    auto d2i = [&](uint32_t rDst, uint32_t fSrc) {
+        a.fctiwz(0, fSrc); a.stfd(0, kTmpDbl, 2);
+        a.lwz(rDst, static_cast<int16_t>(kTmpDbl + 4), 2);
+    };
+    auto setRGB = [&](uint16_t r, uint16_t g, uint16_t b) {
+        a.li(0, static_cast<int16_t>(r)); a.sth(0, kRGB, 2);
+        a.li(0, static_cast<int16_t>(g)); a.sth(0, static_cast<int16_t>(kRGB + 2), 2);
+        a.li(0, static_cast<int16_t>(b)); a.sth(0, static_cast<int16_t>(kRGB + 4), 2);
+        a.addi(3, 2, kRGB); a.callTVector(impOff(20));
+    };
+    auto setRect = [&](int16_t l, int16_t t, int16_t r, int16_t b) {
+        a.addi(3, 2, kRect); a.li(4, l); a.li(5, t); a.li(6, r); a.li(7, b);
+        a.callTVector(impOff(14));
+    };
+    auto paintRect = [&](int16_t l, int16_t t, int16_t r, int16_t b) {
+        setRect(l, t, r, b); a.addi(3, 2, kRect); a.callTVector(impOff(16));
+    };
+    auto frameRect = [&](int16_t l, int16_t t, int16_t r, int16_t b) {
+        setRect(l, t, r, b); a.addi(3, 2, kRect); a.callTVector(impOff(17));
+    };
+    // xorshift32 -> r9, returns float [0..1) in f1 (uses r8, r9, f0)
+    auto rand01 = [&]() {
+        a.lwz(9, kRng, 2);
+        a.slwi(8, 9, 13); xor_(9, 9, 8);
+        a.srwi(8, 9, 17); xor_(9, 9, 8);
+        a.slwi(8, 9, 5);  xor_(9, 9, 8);
+        a.stw(9, kRng, 2);
+        a.andi_(9, 9, 255);
+        i2dP(1, 9, 8);
+        lfs(0, kInv256, 2);
+        fmuls(1, 1, 0);
+    };
+
+    // =========================================================================
+    // main()
+    // =========================================================================
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -128, 1);
+    a.lwz(3, impOff(43), 2); a.addi(3, 3, 202);
+    a.callTVector(impOff(0)); a.callTVector(impOff(1)); a.callTVector(impOff(2));
+    a.callTVector(impOff(3)); a.callTVector(impOff(4));
+
+    auto addMenu = [&](int16_t id, int16_t titleOff, int16_t itemsOff) {
+        a.li(3, id); a.addi(4, 2, titleOff); a.callTVector(impOff(5));
+        a.mr(14, 3);
+        a.mr(3, 14); a.addi(4, 2, itemsOff); a.callTVector(impOff(6));
+        a.mr(3, 14); a.li(4, 0); a.callTVector(impOff(7));
+    };
+    addMenu(1, kStrApple, kStrAppleIt);
+    addMenu(2, kStrFile,  kStrFileIt);
+    addMenu(3, kStrMode,  kStrModeIt);
+    addMenu(4, kStrOpt,   kStrOptIt);
+    a.callTVector(impOff(8));
+
+    a.addi(3, 2, kSrcRect); a.li(4, 0); a.li(5, 0); a.li(6, kW); a.li(7, kH);
+    a.callTVector(impOff(14));
+    a.addi(3, 2, kGwPtr); a.li(4, 32); a.addi(5, 2, kSrcRect); a.li(6, 0); a.li(7, 0); a.li(8, 0);
+    a.callTVector(impOff(32));
+    a.lwz(3, kGwPtr, 2); a.callTVector(impOff(33)); a.mr(14, 3);
+    a.lwz(4, 0, 14); a.lhz(4, 4, 4); a.andi_(4, 4, 0x3FFF); a.stw(4, kGwRowBytes, 2);
+    a.mr(3, 14); a.callTVector(impOff(34)); a.stw(3, kGwBase, 2);
+
+    setRect(24, 34, static_cast<int16_t>(24 + kWinW), static_cast<int16_t>(34 + kWinH));
+    a.li(3, 0); a.addi(4, 2, kRect); a.addi(5, 2, kStrTitle);
+    a.li(6, 1); a.li(7, 0); a.li(8, -1); a.li(9, 1); a.li(10, 0);
+    a.callTVector(impOff(12));
+    a.stw(3, kWinPtr, 2); a.callTVector(impOff(13));
+
+    a.bl("clear_fb");
+    a.bl("init_particles");
+    a.bl("draw_ui");
+
+    a.label("ev_loop");
+    a.li(3, -1); a.addi(4, 2, kEvt); a.li(5, 1); a.li(6, 0);
+    a.callTVector(impOff(24));
+    a.cmpwi(3, 0); a.beq("ev_idle");
+    a.lhz(3, kEvt, 2);
+    a.cmpwi(3, 1); a.beq("ev_mousedown");
+    a.cmpwi(3, 3); a.beq("ev_keydown");
+    a.cmpwi(3, 5); a.beq("ev_keydown");
+    a.cmpwi(3, 6); a.beq("ev_update");
+    a.b("ev_loop");
+
+    a.label("ev_idle");
+    a.lwz(3, kPaused, 2); a.cmpwi(3, 0); a.bne("ev_loop");
+    a.bl("step_and_render");
+    a.b("ev_loop");
+
+    a.label("ev_update");
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(13));
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(25));
+    a.bl("draw_ui");
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(26));
+    a.b("ev_loop");
+
+    a.label("ev_mousedown");
+    a.lwz(3, static_cast<int16_t>(kEvt + 10), 2);
+    a.addi(4, 2, kOutWin); a.callTVector(impOff(27));
+    a.cmpwi(3, 1); a.beq("md_menu");
+    a.cmpwi(3, 3); a.beq("md_content");
+    a.cmpwi(3, 4); a.beq("md_drag");
+    a.cmpwi(3, 6); a.beq("md_goaway");
+    a.b("ev_loop");
+
+    a.label("md_drag");
+    a.lwz(3, kOutWin, 2); a.lwz(4, static_cast<int16_t>(kEvt + 10), 2);
+    setRect(0, 20, 640, 480); a.addi(5, 2, kRect); a.callTVector(impOff(29));
+    a.b("ev_loop");
+
+    a.label("md_goaway");
+    a.lwz(3, kOutWin, 2); a.lwz(4, static_cast<int16_t>(kEvt + 10), 2);
+    a.callTVector(impOff(30)); a.cmpwi(3, 0); a.bne("do_quit");
+    a.b("ev_loop");
+
+    a.label("md_menu");
+    a.lwz(3, static_cast<int16_t>(kEvt + 10), 2);
+    a.callTVector(impOff(9)); a.bl("handle_menu");
+    a.b("ev_loop");
+
+    static const int16_t kBL[7] = {8, 82, 146, 206, 272, 332, 386};
+    static const int16_t kBR[7] = {78, 142, 202, 268, 328, 382, 446};
+    a.label("md_content");
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(13));
+    a.lwz(3, static_cast<int16_t>(kEvt + 10), 2);
+    a.stw(3, kPt, 2); a.addi(3, 2, kPt); a.callTVector(impOff(28));
+    a.lha(14, kPt, 2); a.lha(15, static_cast<int16_t>(kPt + 2), 2);
+    a.cmpwi(14, 5); a.blt("md_drag_attr");
+    a.cmpwi(14, 24); a.bgt("md_drag_attr");
+    for (int i = 0; i < 7; ++i) {
+        std::string nxt = "pt_nb" + std::to_string(i);
+        a.cmpwi(15, kBL[i]); a.blt(nxt);
+        a.cmpwi(15, kBR[i]); a.bgt(nxt);
+        if (i < 4) { a.li(3, static_cast<int16_t>(i)); a.stw(3, kMode, 2); a.bl("clear_fb"); a.bl("init_particles"); a.bl("draw_ui"); }
+        else if (i == 4) { a.bl("toggle_trails"); }
+        else if (i == 5) { a.bl("toggle_grav"); }
+        else             { a.bl("toggle_pause"); }
+        a.b("ev_loop");
+        a.label(nxt);
+    }
+    a.b("ev_loop");
+
+    // Interactive click-drag attractor / gravity well
+    a.label("md_drag_attr");
+    a.label("da_loop");
+    a.addi(3, 2, kPt); a.callTVector(impOff(41));
+    a.lha(14, kPt, 2); a.lha(15, static_cast<int16_t>(kPt + 2), 2);
+    a.addi(15, 15, static_cast<int16_t>(-kCanX)); a.srwi(15, 15, 1);
+    a.addi(14, 14, static_cast<int16_t>(-kCanY)); a.srwi(14, 14, 1);
+    a.cmpwi(15, 4); a.bge("da_x0"); a.li(15, 4); a.label("da_x0");
+    a.cmpwi(15, static_cast<int16_t>(kW - 4)); a.ble("da_x1"); a.li(15, static_cast<int16_t>(kW - 4)); a.label("da_x1");
+    a.cmpwi(14, 4); a.bge("da_y0"); a.li(14, 4); a.label("da_y0");
+    a.cmpwi(14, static_cast<int16_t>(kH - 4)); a.ble("da_y1"); a.li(14, static_cast<int16_t>(kH - 4)); a.label("da_y1");
+    i2dP(1, 15, 5); stfs(1, kAttrX, 2);
+    i2dP(1, 14, 5); stfs(1, kAttrY, 2);
+    a.bl("step_and_render");
+    a.callTVector(impOff(42));
+    a.cmpwi(3, 0); a.bne("da_loop");
+    a.b("ev_loop");
+
+    a.label("ev_keydown");
+    a.lwz(14, static_cast<int16_t>(kEvt + 2), 2); a.andi_(14, 14, 0xFF);
+    a.lhz(15, static_cast<int16_t>(kEvt + 14), 2); a.andi_(15, 15, 0x0100);
+    a.cmpwi(15, 0); a.beq("kd_plain");
+    a.mr(3, 14); a.callTVector(impOff(10)); a.bl("handle_menu"); a.b("ev_loop");
+
+    a.label("kd_plain");
+    a.cmpwi(14, 'q'); a.beq("do_quit"); a.cmpwi(14, 'Q'); a.beq("do_quit"); a.cmpwi(14, 27); a.beq("do_quit");
+    a.cmpwi(14, 't'); a.beq("kd_tr");   a.cmpwi(14, 'T'); a.beq("kd_tr");
+    a.cmpwi(14, 'g'); a.beq("kd_gr");   a.cmpwi(14, 'G'); a.beq("kd_gr");
+    a.cmpwi(14, ' '); a.beq("kd_pa");
+    for (int i = 0; i < 4; ++i) { a.cmpwi(14, static_cast<int16_t>('1' + i)); a.beq("kd_m" + std::to_string(i)); }
+    a.b("ev_loop");
+    a.label("kd_tr"); a.bl("toggle_trails"); a.b("ev_loop");
+    a.label("kd_gr"); a.bl("toggle_grav"); a.b("ev_loop");
+    a.label("kd_pa"); a.bl("toggle_pause"); a.b("ev_loop");
+    for (int i = 0; i < 4; ++i) {
+        a.label("kd_m" + std::to_string(i));
+        a.li(3, static_cast<int16_t>(i)); a.stw(3, kMode, 2);
+        a.bl("clear_fb"); a.bl("init_particles"); a.bl("draw_ui"); a.b("ev_loop");
+    }
+
+    a.label("toggle_trails");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lwz(3, kTrails, 2); a.cmpwi(3, 0); a.bne("tt0"); a.li(3, 1); a.b("tts"); a.label("tt0"); a.li(3, 0);
+    a.label("tts"); a.stw(3, kTrails, 2); a.bl("draw_ui");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("toggle_grav");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lwz(3, kGravFlip, 2); a.cmpwi(3, 0); a.bne("tg0"); a.li(3, 1); a.b("tgs"); a.label("tg0"); a.li(3, 0);
+    a.label("tgs"); a.stw(3, kGravFlip, 2); a.bl("draw_ui");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("toggle_pause");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lwz(3, kPaused, 2); a.cmpwi(3, 0); a.bne("tp0"); a.li(3, 1); a.b("tps"); a.label("tp0"); a.li(3, 0);
+    a.label("tps"); a.stw(3, kPaused, 2); a.bl("draw_ui");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("handle_menu");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.srwi16(14, 3); a.andi_(15, 3, 0xFFFF);
+    a.cmpwi(14, 2); a.bne("hm_m"); a.cmpwi(15, 1); a.beq("do_quit"); a.b("hm_d");
+    a.label("hm_m"); a.cmpwi(14, 3); a.bne("hm_o");
+    a.cmpwi(15, 1); a.blt("hm_d"); a.cmpwi(15, 4); a.bgt("hm_d");
+    a.addi(3, 15, -1); a.stw(3, kMode, 2); a.bl("clear_fb"); a.bl("init_particles"); a.bl("draw_ui"); a.b("hm_d");
+    a.label("hm_o"); a.cmpwi(14, 4); a.bne("hm_d");
+    a.cmpwi(15, 1); a.beq("hmo_t"); a.cmpwi(15, 2); a.beq("hmo_g"); a.cmpwi(15, 3); a.beq("hmo_p"); a.b("hm_d");
+    a.label("hmo_t"); a.bl("toggle_trails"); a.b("hm_d");
+    a.label("hmo_g"); a.bl("toggle_grav"); a.b("hm_d");
+    a.label("hmo_p"); a.bl("toggle_pause");
+    a.label("hm_d"); a.li(3, 0); a.callTVector(impOff(11));
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("do_quit");
+    a.callTVector(impOff(31));
+    a.addi(1, 1, 128); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // clear_fb(): fill 288x192 GWorld with deep space 0x00050814
+    a.label("clear_fb");
+    a.lwz(14, kGwBase, 2); a.lwz(15, kGwRowBytes, 2);
+    a.lis(5, 0x0005); a.ori(5, 5, 0x0814);
+    a.li(6, 0);
+    a.label("cf_y");
+    a.li(7, 0);
+    a.label("cf_x");
+    a.slwi(8, 7, 2); stwx(5, 14, 8);
+    a.addi(7, 7, 1); a.cmpwi(7, kW); a.blt("cf_x");
+    a.add(14, 14, 15);
+    a.addi(6, 6, 1); a.cmpwi(6, kH); a.blt("cf_y");
+    a.blr();
+
+    // init_particles(): seed all 512 particles for the active mode
+    a.label("init_particles");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    lfs(1, kHalfW, 2); stfs(1, kAttrX, 2);
+    lfs(1, kHalfH, 2); stfs(1, kAttrY, 2);
+    a.addi(14, 2, kParticles);
+    a.li(15, 0); // i = 0..511
+    a.lwz(16, kMode, 2);
+    a.label("ip_loop");
+    a.cmpwi(16, 0); a.beq("ip_galaxy");
+    a.cmpwi(16, 1); a.beq("ip_fountain");
+    a.cmpwi(16, 2); a.beq("ip_attr");
+    // Fireworks: 4 bursting shells
+    a.andi_(17, 15, 3); // shell 0..3
+    a.addi(3, 17, 0); a.mulli(3, 3, 56); a.addi(3, 3, 60); i2dP(14, 3, 5); // shell cx
+    a.li(3, 56); a.andi_(4, 17, 1); a.mulli(4, 4, 28); a.add(3, 3, 4); i2dP(15, 3, 5); // shell cy
+    stfs(14, 0, 14); stfs(15, 4, 14);
+    rand01(); lfs(0, kTwoPiF, 2); fmuls(16, 1, 0); // angle
+    a.fmr(1, 16); a.callTVector(impOff(40)); a.fmr(17, 1); // cos
+    a.fmr(1, 16); a.callTVector(impOff(39)); a.fmr(18, 1); // sin
+    rand01(); lfs(0, kSpdBase, 2); fmuls(1, 1, 0); lfs(0, kOneF, 2); fadds(1, 1, 0); // speed 1.0..2.8
+    fmuls(17, 17, 1); fmuls(18, 18, 1);
+    stfs(17, 8, 14); stfs(18, 12, 14);
+    a.slwi(3, 17, 2); a.addi(4, 2, kShellPal); a.lwzx(3, 4, 3); a.stw(3, 16, 14);
+    rand01(); lfs(0, kOneF, 2); fmadds(1, 1, 0, 0); stfs(1, 20, 14);
+    a.b("ip_next");
+
+    a.label("ip_galaxy");
+    // Twin spiral arms + Keplerian orbital velocity + white-gold/cyan/magenta star palette
+    rand01(); lfs(0, kRadSpan, 2); lfs(2, kRadMin, 2); fmadds(14, 1, 0, 2); // r = 10..86
+    a.andi_(3, 15, 1); i2dP(15, 3, 5);
+    a.li(3, 2); i2dP(2, 3, 5); lfs(0, kTwoPiF, 2); fdivs(0, 0, 2); fmuls(15, 15, 0); // arm * pi (load kTwoPiF AFTER i2dP!)
+    lfs(0, kTwist, 2); fmadds(15, 14, 0, 15);
+    rand01(); lfs(0, kOneF, 2); fsubs(1, 1, 0); lfs(0, kDt, 2); fmadds(15, 1, 0, 15); // jitter
+    a.fmr(1, 15); a.callTVector(impOff(40)); a.fmr(16, 1); // cos
+    a.fmr(1, 15); a.callTVector(impOff(39)); a.fmr(17, 1); // sin
+    lfs(0, kHalfW, 2); fmadds(18, 14, 16, 0); // x = cx + r*cos
+    lfs(0, kHalfH, 2); fmadds(19, 14, 17, 0); // y = cy + r*sin
+    stfs(18, 0, 14); stfs(19, 4, 14);
+    // v = sqrt(GM / (r + 12)) perpendicular (-sin, cos)
+    lfs(0, kGM, 2); lfs(2, kRadMin, 2); fadds(3, 14, 2); fdivs(0, 0, 3); a.fsqrts(20, 0);
+    a.fneg(18, 17); fmuls(18, 18, 20);
+    fmuls(19, 16, 20);
+    stfs(18, 8, 14); stfs(19, 12, 14);
+    // Star color by radius: <30 white-gold, <58 electric cyan, >=58 neon magenta
+    d2i(3, 14);
+    a.cmpwi(3, 30); a.bge("ig_c1"); a.lis(4, 0x00FF); a.ori(4, 4, 0xF0A8); a.b("ig_cs");
+    a.label("ig_c1"); a.cmpwi(3, 58); a.bge("ig_c2"); a.lis(4, 0x0030); a.ori(4, 4, 0xE8FF); a.b("ig_cs");
+    a.label("ig_c2"); a.lis(4, 0x00F0); a.ori(4, 4, 0x58FF);
+    a.label("ig_cs"); a.stw(4, 16, 14);
+    lfs(0, kOneF, 2); stfs(0, 20, 14);
+    a.b("ip_next");
+
+    a.label("ip_fountain");
+    lfs(0, kHalfW, 2); stfs(0, 0, 14);
+    lfs(0, kFountY, 2); stfs(0, 4, 14);
+    rand01(); lfs(0, kOneF, 2); fsubs(1, 1, 0); a.fmr(14, 1); // -1..0
+    rand01(); fadds(1, 1, 14); lfs(0, kSpdBase, 2); fmuls(1, 1, 0); stfs(1, 8, 14);
+    rand01(); lfs(0, kMaxSpeed, 2); fmuls(1, 1, 0); a.fneg(1, 1); lfs(0, kOneF, 2); fsubs(1, 1, 0); stfs(1, 12, 14);
+    a.andi_(3, 15, 3); a.slwi(3, 3, 2); a.addi(4, 2, kShellPal); a.lwzx(3, 4, 3); a.stw(3, 16, 14);
+    rand01(); stfs(1, 20, 14);
+    a.b("ip_next");
+
+    a.label("ip_attr");
+    rand01(); lfs(0, kMaxXF, 2); fmuls(1, 1, 0); stfs(1, 0, 14);
+    rand01(); lfs(0, kMaxYF, 2); fmuls(1, 1, 0); stfs(1, 4, 14);
+    rand01(); lfs(0, kOneF, 2); fsubs(1, 1, 0); stfs(1, 8, 14);
+    rand01(); lfs(0, kOneF, 2); fsubs(1, 1, 0); stfs(1, 12, 14);
+    a.andi_(3, 15, 3); a.slwi(3, 3, 2); a.addi(4, 2, kShellPal); a.lwzx(3, 4, 3); a.stw(3, 16, 14);
+    lfs(0, kOneF, 2); stfs(0, 20, 14);
+
+    a.label("ip_next");
+    a.addi(14, 14, 24); a.addi(15, 15, 1);
+    a.cmpwi(15, kN); a.blt("ip_loop");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // =========================================================================
+    // step_and_render()
+    // =========================================================================
+    a.label("step_and_render");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.addi(3, 2, kUs0); a.callTVector(impOff(36));
+
+    // Fade trails (87.5% decay) or clear to space
+    a.lwz(3, kTrails, 2);
+    a.cmpwi(3, 0); a.bne("sr_fade");
+    a.bl("clear_fb"); a.b("sr_phys");
+    a.label("sr_fade");
+    a.lwz(14, kGwBase, 2); a.lwz(15, kGwRowBytes, 2);
+    a.lis(11, 0x007F); a.ori(11, 11, 0x7F7F);
+    a.lis(12, 0x003F); a.ori(12, 12, 0x3F3F);
+    a.li(6, 0);
+    a.label("fd_y");
+    a.li(7, 0);
+    a.label("fd_x");
+    a.slwi(8, 7, 2); a.lwzx(9, 14, 8);
+    a.srwi(10, 9, 1); and_(10, 10, 11);
+    a.srwi(9, 9, 2);  and_(9, 9, 12);
+    a.add(9, 9, 10); // exact 75% glowing phosphor fade!
+    stwx(9, 14, 8);
+    a.addi(7, 7, 1); a.cmpwi(7, kW); a.blt("fd_x");
+    a.add(14, 14, 15);
+    a.addi(6, 6, 1); a.cmpwi(6, kH); a.blt("fd_y");
+
+    // Step all 512 particles in PPC IEEE-754 FPU & draw luminous 2x2 star heads
+    a.label("sr_phys");
+    a.lwz(3, kFrame, 2); a.addi(3, 3, 1); a.stw(3, kFrame, 2);
+    a.lwz(16, kMode, 2);
+    a.lwz(17, kGwBase, 2);
+    a.lwz(18, kGwRowBytes, 2);
+    a.lwz(19, kGravFlip, 2);
+    lfs(20, kHalfW, 2); lfs(21, kHalfH, 2);
+    lfs(22, kDt, 2);
+    a.addi(14, 2, kParticles);
+    a.li(15, 0);
+    a.label("sp_loop");
+    lfs(1, 0, 14); lfs(2, 4, 14); lfs(3, 8, 14); lfs(4, 12, 14); // x, y, vx, vy
+    a.cmpwi(16, 0); a.beq("ph_gal");
+    a.cmpwi(16, 1); a.beq("ph_fnt");
+    a.cmpwi(16, 2); a.beq("ph_att");
+    // Fireworks
+    lfs(0, kFireGrav, 2); a.cmpwi(19, 0); a.beq("pf_gok"); a.fneg(0, 0); a.label("pf_gok");
+    fadds(4, 4, 0);
+    lfs(0, kFireDrag, 2); fmuls(3, 3, 0); fmuls(4, 4, 0);
+    fadds(1, 1, 3); fadds(2, 2, 4);
+    lfs(5, 20, 14); lfs(0, kLifeDec, 2); fsubs(5, 5, 0);
+    lfs(0, kZeroF, 2); a.fcmpu(0, 5, 0); a.bgt("pf_lrok");
+    // Respawn shell burst
+    a.andi_(23, 15, 3); a.mulli(23, 23, 56); a.addi(23, 23, 60); i2dP(1, 23, 5);
+    a.li(23, 56); a.andi_(24, 15, 1); a.mulli(24, 24, 28); a.add(23, 23, 24); i2dP(2, 23, 5);
+    rand01(); lfs(0, kTwoPiF, 2); fmuls(10, 1, 0);
+    a.fmr(1, 10); a.callTVector(impOff(40)); a.fmr(3, 1);
+    a.fmr(1, 10); a.callTVector(impOff(39)); a.fmr(4, 1);
+    rand01(); lfs(0, kSpdBase, 2); fmuls(1, 1, 0); lfs(0, kOneF, 2); fadds(1, 1, 0);
+    fmuls(3, 3, 1); fmuls(4, 4, 1);
+    a.fmr(1, 1); lfs(1, 0, 14); // restore shell pos
+    a.andi_(23, 15, 3); a.mulli(23, 23, 56); a.addi(23, 23, 60); i2dP(1, 23, 5);
+    a.li(23, 56); a.andi_(24, 15, 1); a.mulli(24, 24, 28); a.add(23, 23, 24); i2dP(2, 23, 5);
+    lfs(5, kOneF, 2);
+    a.label("pf_lrok"); stfs(5, 20, 14); a.b("sp_store");
+
+    // Galaxy: real inverse-square softened Newtonian gravity!
+    a.label("ph_gal");
+    lfs(5, kAttrX, 2); lfs(6, kAttrY, 2);
+    fsubs(7, 5, 1); fsubs(8, 6, 2);
+    fmuls(9, 7, 7); fmadds(9, 8, 8, 9); lfs(0, kSoft, 2); fadds(9, 9, 0); // r^2 + soft
+    a.fsqrts(10, 9); fmuls(9, 9, 10); // (r^2+soft)^(3/2)
+    lfs(0, kGM, 2); a.cmpwi(19, 0); a.beq("pg_ok"); a.fneg(0, 0); a.label("pg_ok");
+    fdivs(9, 0, 9);
+    fmuls(9, 9, 22);
+    fmadds(3, 7, 9, 3); fmadds(4, 8, 9, 4);
+    fmadds(1, 3, 22, 1); fmadds(2, 4, 22, 2);
+    a.b("sp_store");
+
+    // Fountain: gravity + floor bounce + drag + respawn
+    a.label("ph_fnt");
+    lfs(0, kGrav, 2); a.cmpwi(19, 0); a.beq("pn_g"); a.fneg(0, 0); a.label("pn_g");
+    fadds(4, 4, 0);
+    lfs(0, kDrag, 2); fmuls(3, 3, 0); fmuls(4, 4, 0);
+    fadds(1, 1, 3); fadds(2, 2, 4);
+    lfs(0, kMaxYF, 2); a.fcmpu(0, 2, 0); a.ble("pn_b");
+    a.fmr(2, 0); lfs(0, kBounce, 2); fmuls(4, 4, 0);
+    a.label("pn_b");
+    lfs(5, 20, 14); lfs(0, kLifeDec, 2); fsubs(5, 5, 0);
+    lfs(0, kZeroF, 2); a.fcmpu(0, 5, 0); a.bgt("pn_lok");
+    lfs(1, kHalfW, 2); lfs(2, kFountY, 2);
+    rand01(); lfs(0, kOneF, 2); fsubs(1, 1, 0); a.fmr(11, 1);
+    rand01(); fadds(3, 1, 11); lfs(0, kSpdBase, 2); fmuls(3, 3, 0);
+    rand01(); lfs(0, kMaxSpeed, 2); fmuls(4, 1, 0); a.fneg(4, 4); lfs(0, kOneF, 2); fsubs(4, 4, 0);
+    lfs(1, kHalfW, 2); lfs(2, kFountY, 2); lfs(5, kOneF, 2);
+    a.label("pn_lok"); stfs(5, 20, 14); a.b("sp_store");
+
+    // Attractor: swirling well at (kAttrX, kAttrY) with drag
+    a.label("ph_att");
+    lfs(5, kAttrX, 2); lfs(6, kAttrY, 2);
+    fsubs(7, 5, 1); fsubs(8, 6, 2);
+    fmuls(9, 7, 7); fmadds(9, 8, 8, 9); lfs(0, kSoft, 2); fadds(9, 9, 0);
+    lfs(0, kGravAttr, 2); a.cmpwi(19, 0); a.beq("pa_ok"); a.fneg(0, 0); a.label("pa_ok");
+    fdivs(9, 0, 9);
+    fmadds(3, 7, 9, 3); fmadds(4, 8, 9, 4);
+    lfs(0, kDrag, 2); fmuls(3, 3, 0); fmuls(4, 4, 0);
+    fadds(1, 1, 3); fadds(2, 2, 4);
+
+    a.label("sp_store");
+    stfs(1, 0, 14); stfs(2, 4, 14); stfs(3, 8, 14); stfs(4, 12, 14);
+    d2i(3, 1); d2i(4, 2);
+    a.cmpwi(3, 1); a.blt("sp_next"); a.cmpwi(3, static_cast<int16_t>(kW - 2)); a.bge("sp_next");
+    a.cmpwi(4, 1); a.blt("sp_next"); a.cmpwi(4, static_cast<int16_t>(kH - 2)); a.bge("sp_next");
+    a.mulli(4, 4, static_cast<int16_t>(kW * 4));
+    a.add(4, 17, 4); a.slwi(3, 3, 2);
+    a.lwz(5, 16, 14);
+    stwx(5, 4, 3);
+    a.addi(6, 3, 4); stwx(5, 4, 6);
+    a.add(7, 4, 18); stwx(5, 7, 3);
+
+    a.label("sp_next");
+    a.addi(14, 14, 24); a.addi(15, 15, 1);
+    a.cmpwi(15, kN); a.blt("sp_loop");
+
+    // Draw bright central core star in Galaxy mode
+    a.cmpwi(16, 0); a.bne("sr_blit");
+    a.li(3, static_cast<int16_t>(kW / 2 - 2)); a.li(4, static_cast<int16_t>(kH / 2 - 2));
+    a.lis(5, 0x00FF); a.ori(5, 5, 0xFFF0);
+    a.li(6, 0);
+    a.label("gc_y"); a.li(7, 0); a.label("gc_x");
+    a.add(8, 4, 6); a.mulli(8, 8, static_cast<int16_t>(kW * 4)); a.add(8, 17, 8);
+    a.add(9, 3, 7); a.slwi(9, 9, 2); stwx(5, 8, 9);
+    a.addi(7, 7, 1); a.cmpwi(7, 4); a.blt("gc_x");
+    a.addi(6, 6, 1); a.cmpwi(6, 4); a.blt("gc_y");
+
+    // Blit 288x192 -> 576x384 + live HUD
+    a.label("sr_blit");
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(13));
+    setRect(kCanX, kCanY, static_cast<int16_t>(kCanX + kCanW), static_cast<int16_t>(kCanY + kCanH));
+    a.lwz(3, kGwPtr, 2); a.addi(3, 3, 2);
+    a.lwz(4, kWinPtr, 2); a.addi(4, 4, 2);
+    a.addi(5, 2, kSrcRect); a.addi(6, 2, kRect);
+    a.li(7, 0); a.li(8, 0);
+    a.callTVector(impOff(35));
+
+    a.addi(3, 2, kUs1); a.callTVector(impOff(36));
+    a.lwz(3, static_cast<int16_t>(kUs0 + 4), 2); a.lwz(4, static_cast<int16_t>(kUs1 + 4), 2);
+    a.subf(3, 3, 4); a.cmpwi(3, 1); a.bge("pt_us"); a.li(3, 1); a.label("pt_us");
+    i2dP(1, 3, 5); a.lfd(0, kInsnPerFrame, 2); a.fdiv(1, 0, 1); a.stfd(1, kLastMips, 2);
+
+    setRGB(0x0E00, 0x1000, 0x2000);
+    paintRect(0, 418, kWinW, kWinH);
+    a.addi(3, 2, kCStr); a.addi(4, 2, kStrHudFmt);
+    a.lwz(5, kMode, 2); a.mulli(5, 5, 12); a.addi(6, 2, kModeNameC); a.add(5, 6, 5);
+    a.lwz(6, kTrails, 2); a.cmpwi(6, 0); a.bne("pt_tr1"); a.addi(6, 2, kStrOffC); a.b("pt_tr2");
+    a.label("pt_tr1"); a.addi(6, 2, kStrOnC);
+    a.label("pt_tr2");
+    a.lwz(7, kGravFlip, 2); a.cmpwi(7, 0); a.bne("pt_gr1"); a.addi(7, 2, kStrGPosC); a.b("pt_gr2");
+    a.label("pt_gr1"); a.addi(7, 2, kStrGNegC);
+    a.label("pt_gr2");
+    a.lfd(1, kLastMips, 2);
+    a.callTVector(impOff(37));
+
+    a.addi(3, 2, kCStr); a.callTVector(impOff(38));
+    a.cmpwi(3, 76); a.ble("pth_ok"); a.li(3, 76); a.label("pth_ok");
+    a.stb(3, kPStr, 2);
+    a.li(4, 0); a.addi(5, 2, kCStr); a.addi(6, 2, static_cast<int16_t>(kPStr + 1));
+    a.label("pth_cp"); a.cmpw(4, 3); a.bge("pth_dr");
+    a.add(7, 5, 4); a.lbz(8, 0, 7); a.stbx(8, 6, 4); a.addi(4, 4, 1); a.b("pth_cp");
+    a.label("pth_dr");
+    a.li(3, 3); a.callTVector(impOff(21)); a.li(3, 10); a.callTVector(impOff(22));
+    setRGB(0x8800, 0xE800, 0xFF00);
+    a.li(3, 10); a.li(4, 431); a.callTVector(impOff(18));
+    a.addi(3, 2, kPStr); a.callTVector(impOff(23));
+
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // draw_ui()
+    a.label("draw_ui");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    setRGB(0x1200, 0x1600, 0x2800);
+    paintRect(0, 0, kWinW, kWinH);
+    a.li(3, 3); a.callTVector(impOff(21)); a.li(3, 10); a.callTVector(impOff(22));
+
+    a.lwz(18, kMode, 2);
+    for (int i = 0; i < 7; ++i) {
+        if (i < 4) {
+            std::string offLbl = "ptb_off" + std::to_string(i), txtLbl = "ptb_txt" + std::to_string(i);
+            a.cmpwi(18, static_cast<int16_t>(i)); a.bne(offLbl);
+            setRGB(0x2800, 0xD800, 0xFF00); paintRect(kBL[i], 5, kBR[i], 24);
+            setRGB(0x0800, 0x1000, 0x1C00); a.b(txtLbl);
+            a.label(offLbl);
+            setRGB(0x2200, 0x2800, 0x4200); paintRect(kBL[i], 5, kBR[i], 24);
+            setRGB(0xE000, 0xF000, 0xFF00);
+            a.label(txtLbl);
+            a.li(3, static_cast<int16_t>(kBL[i] + 7)); a.li(4, 18); a.callTVector(impOff(18));
+            a.addi(3, 2, static_cast<int16_t>(kBtnStr + i * 12)); a.callTVector(impOff(23));
+        } else {
+            setRGB(0x2C00, 0x2400, 0x4400); paintRect(kBL[i], 5, kBR[i], 24);
+            setRGB(0xFF00, 0xD800, 0x6000);
+            a.li(3, static_cast<int16_t>(kBL[i] + 8)); a.li(4, 18); a.callTVector(impOff(18));
+            if (i == 6) {
+                a.lwz(3, kPaused, 2); a.cmpwi(3, 0); a.bne("ptp_r");
+                a.addi(3, 2, kStrBtnPause); a.b("ptp_d");
+                a.label("ptp_r"); a.addi(3, 2, kStrBtnRun);
+                a.label("ptp_d"); a.callTVector(impOff(23));
+            } else {
+                a.addi(3, 2, static_cast<int16_t>(kBtnStr + i * 12)); a.callTVector(impOff(23));
+            }
+        }
+        setRGB(0x4800, 0x5800, 0x8000);
+        frameRect(kBL[i], 5, kBR[i], 24);
+    }
+
+    setRGB(0x3800, 0x4800, 0x7000);
+    frameRect(static_cast<int16_t>(kCanX - 1), static_cast<int16_t>(kCanY - 1),
+              static_cast<int16_t>(kCanX + kCanW + 1), static_cast<int16_t>(kCanY + kCanH + 1));
+    a.bl("step_and_render");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    if (!a.resolve()) return false;
+    return packageSimplePPCApp("Particle Physics Lab (PPC)", a.code, data, imps, outDataFork, outRsrc);
 }
 
 } // namespace mac

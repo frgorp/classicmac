@@ -127,6 +127,16 @@ struct EmulatorConfig {
     std::string windowColorName = "Platinum";    // "Platinum" | "Classic Blue" | "Sage" | "Warm Gold" | "Lilac"
     bool windowShadeSound = true;
 
+    // [desktop] (Mac OS 7.5.5 Desktop Patterns gallery, Snap to Grid & Empty Trash warning)
+    std::string patternPreset = "Classic Blue";
+    bool snapToGrid = true;
+    bool confirmEmptyTrash = true;
+
+    // [speech] (Mac OS 7.5.5 Speech control panel / PlainTalk)
+    std::string defaultVoice = "Fred"; // "Fred" | "Victoria" | "Zarvox" | "Trinoids"
+    int speechRate = 180;              // 100..260 wpm
+    bool speakAlerts = false;
+
     // [sharing] (Mac OS 7.5.5 Sharing Setup control panel)
     std::string owner_name = "Macintosh User";
     std::string macintosh_name = "Macintosh";

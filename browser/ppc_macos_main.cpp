@@ -1107,9 +1107,11 @@ int main() {
         if (web.prefersDarkMode()) readerTag += " | Dark";
         if (!web.loadImages()) readerTag += " | No Images";
         std::string tabTag = "[" + std::to_string(activeTab + 1) + "/" + std::to_string(tabs.size()) + "] ";
-        std::string st = !web.hoveredUrl().empty()
-            ? (tabTag + "Link: " + web.hoveredUrl())
-            : (tabTag + web.statusText() + " | " + uaShortTag + zoomTag + readerTag + " | " + web.buildInfo().modeShortLabel());
+        std::string st = !web.hoveredTitle().empty()
+            ? (tabTag + "Tip: " + web.hoveredTitle())
+            : (!web.hoveredUrl().empty()
+                ? (tabTag + "Link: " + web.hoveredUrl())
+                : (tabTag + web.statusText() + " | " + uaShortTag + zoomTag + readerTag + " | " + web.buildInfo().modeShortLabel()));
         Str255 stP;
         copyStrToPStr(st, stP);
         DrawString(stP);
@@ -1359,6 +1361,12 @@ int main() {
                         if (shift && (ch == 'g' || ch == 'G')) {
                             if (web.findMatchCount() > 0) web.findPrev();
                             else openFindBar();
+                            needRedraw = true;
+                            break;
+                        }
+                        if (shift && (ch == 'h' || ch == 'H')) {
+                            web.navigate(prefs.homeUrl, true);
+                            syncUrlBar();
                             needRedraw = true;
                             break;
                         }

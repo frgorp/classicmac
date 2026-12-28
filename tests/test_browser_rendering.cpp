@@ -5715,3 +5715,154 @@ TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint21) {
     web.navigate("https://smoke21.classic.example/#dest", true);
     EXPECT_GT(web.scrollY(), 0);
 }
+
+TEST_F(BrowserRenderingFixture, CssCounterStyleAllSixSystemsAndPrefixSuffix) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s22-cs",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; color:#0f172a; font-family:monospace; font-size:12px; }"
+        "@counter-style cyc { system: cyclic; symbols: '*' '#' '+'; suffix: ' '; }"
+        "@counter-style fxd { system: fixed 2; symbols: 'II' 'III'; suffix: ': '; fallback: decimal; }"
+        "@counter-style sym { system: symbolic; symbols: 'A' 'B'; prefix: '['; suffix: '] '; }"
+        "@counter-style alp { system: alphabetic; symbols: 'x' 'y'; suffix: ') '; }"
+        "@counter-style num { system: numeric; symbols: '0' '1'; pad: 3 '0'; suffix: ' '; }"
+        "@counter-style add { system: additive; additive-symbols: 10 'X', 5 'V', 1 'I'; suffix: '. '; }"
+        ".cyc { list-style-type: cyc; } .fxd { list-style-type: fxd; }"
+        ".sym { list-style-type: sym; } .alp { list-style-type: alp; }"
+        ".num { list-style-type: num; } .add { list-style-type: add; }"
+        "</style></head><body>"
+        "<ol class='cyc'><li>1</li><li>2</li><li>3</li><li>4</li></ol>"
+        "<ol class='fxd'><li>a</li><li>b</li><li>c</li></ol>"
+        "<ol class='sym'><li>a</li><li>b</li><li>c</li></ol>"
+        "<ol class='alp'><li>a</li><li>b</li><li>c</li></ol>"
+        "<ol class='num'><li>a</li><li>b</li><li>c</li></ol>"
+        "<ol class='add' start='16'><li>a</li></ol>"
+        "</body></html>", true);
+    web.render(vp, false);
+    // Select all rendered text and verify all 6 @counter-style outputs!
+    web.selectAllText();
+    std::string txt = web.selectedText();
+    EXPECT_NE(txt.find("* 1"), std::string::npos);
+    EXPECT_NE(txt.find("* 4"), std::string::npos);
+    EXPECT_NE(txt.find("[A] a"), std::string::npos);
+    EXPECT_NE(txt.find("[AA]"), std::string::npos);
+    EXPECT_NE(txt.find("xx)"), std::string::npos);
+    EXPECT_NE(txt.find("001"), std::string::npos);
+    EXPECT_NE(txt.find("011"), std::string::npos);
+    EXPECT_NE(txt.find("XVI."), std::string::npos);
+}
+
+TEST_F(BrowserRenderingFixture, HoverTooltipCaretColorAndTextEmphasis) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s22-tip",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; color:#0f172a; }"
+        ".tipbox { display:block; width:140px; height:32px; background:#e2e8f0; }"
+        "input.cc { display:block; width:140px; height:24px; caret-color:#dc2626; }"
+        ".emph { font-size:18px; text-emphasis: filled dot #dc2626; padding-top:8px; display:inline-block; }"
+        "</style></head><body>"
+        "<abbr class='tipbox' title='Classic Mac OS Tooltip'>CMO</abbr>"
+        "<input class='cc' id='inp' type='text' value=''>"
+        "<div style='margin-top:8px;'><span class='emph'>ABCD</span></div>"
+        "</body></html>", true);
+    web.render(vp, false);
+    // text-emphasis: filled dot #dc2626 paints red dots above ABCD
+    EXPECT_TRUE(hasRGBNear(qd, 0, 56, 100, 82, 0xdc, 0x26, 0x26, 20));
+    // Hover over <abbr title="..."> updates tooltipAt() and renders cream-yellow pill (255,250,205)
+    EXPECT_EQ(web.tooltipAt(20, 12), "Classic Mac OS Tooltip");
+    EXPECT_TRUE(web.handleMouseMove(20, 12, vp, false));
+    EXPECT_EQ(web.hoveredTitle(), "Classic Mac OS Tooltip");
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 34, 32, 120, 48, 255, 250, 205, 8));
+    // Focus input with caret-color:#dc2626 and verify red caret stroke
+    EXPECT_TRUE(web.handleMouseMove(300, 300, vp, false));
+    EXPECT_TRUE(web.handleClick(20, 44, vp, false));
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 2, 34, 24, 56, 0xdc, 0x26, 0x26, 20));
+}
+
+TEST_F(BrowserRenderingFixture, WebAudioOscillatorGainAnalyserFftAndBuffer) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s22-audio",
+        "<!DOCTYPE html><html><body><script>"
+        "var ctx = new AudioContext();"
+        "var osc = ctx.createOscillator();"
+        "var gain = ctx.createGain();"
+        "var ana = ctx.createAnalyser();"
+        "osc.type = 'sine'; osc.frequency.setValueAtTime(1000, 0);"
+        "gain.gain.value = 0.5;"
+        "ana.fftSize = 256;"
+        "osc.connect(gain); gain.connect(ana); ana.connect(ctx.destination);"
+        "osc.start(0);"
+        "var td = new Float32Array(128);"
+        "var btd = new Uint8Array(128);"
+        "var fd = new Uint8Array(ana.frequencyBinCount);"
+        "ana.getFloatTimeDomainData(td);"
+        "ana.getByteTimeDomainData(btd);"
+        "ana.getByteFrequencyData(fd);"
+        "var maxAmp = 0, maxBin = 0, maxF = 0;"
+        "for (var i = 0; i < td.length; i++) maxAmp = Math.max(maxAmp, Math.abs(td[i]));"
+        "for (var k = 1; k < fd.length; k++) { if (fd[k] > maxF) { maxF = fd[k]; maxBin = k; } }"
+        "var buf = ctx.createBuffer(1, 64, 44100);"
+        "buf.getChannelData(0)[5] = 0.75;"
+        "window.out = ["
+        "  ctx.state, ana.frequencyBinCount,"
+        "  maxAmp > 0.4 && maxAmp < 0.55,"
+        "  maxF > 180, maxBin >= 3 && maxBin <= 9,"
+        "  btd.some(function(v){ return v !== 128; }),"
+        "  Math.abs(buf.getChannelData(0)[5] - 0.75) < 1e-6"
+        "].join('|');"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("window.out"), "running|128|true|true|true|true|true");
+}
+
+TEST_F(BrowserRenderingFixture, PerformanceObserverRegExpEscapeAndErrorIsError) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s22-perf-es2025",
+        "<!DOCTYPE html><html><body><script>"
+        "window.obsSeen = [];"
+        "var po = new PerformanceObserver(function(list) {"
+        "  list.getEntries().forEach(function(e) { window.obsSeen.push(e.entryType + ':' + e.name); });"
+        "});"
+        "po.observe({ entryTypes: ['mark', 'measure'] });"
+        "performance.mark('start', { startTime: 10 });"
+        "performance.mark('end', { startTime: 35 });"
+        "var m = performance.measure('work', 'start', 'end');"
+        "var re = new RegExp(RegExp.escape('a.b+c(1)?'));"
+        "window.out = ["
+        "  m.duration,"
+        "  re.test('a.b+c(1)?'), re.test('axbxc1'),"
+        "  Error.isError(new Error('x')),"
+        "  Error.isError(new TypeError('y')),"
+        "  Error.isError({ name: 'Error', message: 'fake' })"
+        "].join('|');"
+        "</script></body></html>", true);
+    for (int i = 0; i < 4 && web.evalConsole("window.obsSeen.length") != "3"; ++i) web.poll();
+    EXPECT_EQ(web.evalConsole("window.out"), "25|true|false|true|true|false");
+    EXPECT_EQ(web.evalConsole("window.obsSeen.join(',')"), "mark:start,mark:end,measure:work");
+}
+
+TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint22) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://smoke22.classic.example/",
+        "<!DOCTYPE html><html><head><style>"
+        "@counter-style star { system: cyclic; symbols: '*'; suffix: ' '; }"
+        "ul.s { list-style-type: star; margin:0; padding-left:12px; }"
+        ".panel { width:120px; height:24px; background:#e2e8f0; }"
+        ".panel:has(.flag) { background:#22c55e; }"
+        "</style></head><body style='visibility:hidden;'>"
+        "<div class='panel' title='Tip OK'><span class='flag'>OK</span></div>"
+        "<ul class='s'><li>One</li></ul>"
+        "<form action='/search'><textarea rows='1' name='q'>mac</textarea></form>"
+        "<div style='height:480px;'></div><h2 id='dest'>Dest</h2>"
+        "<script>"
+        "var s = document.createElement('style'); s.textContent = 'body { visibility: visible !important; }';"
+        "document.getElementsByTagName('HEAD')[0].appendChild(s);"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 80, 8, 115, 20, 0x22, 0xc5, 0x5e, 14));
+    EXPECT_EQ(web.tooltipAt(20, 10), "Tip OK");
+    EXPECT_GT(web.findFragmentY("dest"), 420);
+    web.navigate("https://smoke22.classic.example/#dest", true);
+    EXPECT_GT(web.scrollY(), 0);
+}

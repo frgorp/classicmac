@@ -886,6 +886,7 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA836: return "_GetMaskTable";
         case 0xA837: return "_MeasureText";
         case 0xA838: return "_CalcMask";
+        case 0xA839: return "_SeedFill";
         case 0xA87E: return "_AddPt";
         case 0xA87F: return "_SubPt";
         case 0xA8AC: return "_Pt2Rect";
@@ -981,6 +982,7 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA8E8: return "_PtInRgn";
         case 0xA8E9: return "_RectInRgn";
         case 0xA8EA: return "_SetStdProcs";
+        case 0xA8F8: return "_ScalePt";
         case 0xA8F9: return "_MapPt";
         case 0xA8FA: return "_MapRect";
         case 0xA8FB: return "_MapRgn";
@@ -1437,7 +1439,10 @@ uint32_t Toolbox::createRectRegion(const MacRect& r) {
 }
 
 void Toolbox::setRegionRect(uint32_t rgnHandle, const MacRect& r) {
-    uint32_t p = mem_.derefHandle(rgnHandle);
+    uint32_t h = rgnHandle & 0x00FFFFFFu;
+    if (!h) return;
+    if (mem_.getHandleSize(h) != 10u) mem_.setHandleSize(h, 10u);
+    uint32_t p = mem_.derefHandle(h);
     if (!p) return;
     mem_.write16(p + 0, 10); // rgnSize = 10 (rectangular region)
     mem_.writeRect(p + 2, r);
@@ -4630,6 +4635,66 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             }
             return true;
         }
+        case 0xA839: { // _SeedFill(srcPtr, dstPtr, srcRow, dstRow, height, words, seedH, seedV)
+            int16_t seedV  = static_cast<int16_t>(cpu_.pop16());
+            int16_t seedH  = static_cast<int16_t>(cpu_.pop16());
+            int16_t words  = static_cast<int16_t>(cpu_.pop16());
+            int16_t height = static_cast<int16_t>(cpu_.pop16());
+            int16_t dstRow = static_cast<int16_t>(cpu_.pop16());
+            int16_t srcRow = static_cast<int16_t>(cpu_.pop16());
+            uint32_t dstP  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t srcP  = cpu_.pop32() & 0x00FFFFFFu;
+            if (srcP && dstP && words > 0 && height > 0 && srcRow > 0 && dstRow > 0) {
+                int w = words * 16;
+                int rowBytes = words * 2;
+                for (int y = 0; y < height; ++y) {
+                    uint32_t daddr = dstP + static_cast<uint32_t>(y * dstRow);
+                    if (daddr + static_cast<uint32_t>(rowBytes) <= RAM_SIZE) {
+                        mem_.zeroBytes(daddr, static_cast<uint32_t>(rowBytes));
+                    }
+                }
+                if (seedH >= 0 && seedH < w && seedV >= 0 && seedV < height) {
+                    auto getSrcBit = [&](int x, int y) -> bool {
+                        uint32_t addr = srcP + static_cast<uint32_t>(y * srcRow + (x >> 3));
+                        if (addr >= RAM_SIZE) return true;
+                        return (mem_.read8(addr) & (0x80u >> (x & 7))) != 0;
+                    };
+                    if (!getSrcBit(seedH, seedV)) {
+                        std::vector<uint8_t> filled(static_cast<size_t>(w * height), 0);
+                        std::deque<std::pair<int, int>> q;
+                        filled[static_cast<size_t>(seedV * w + seedH)] = 1;
+                        q.emplace_back(seedH, seedV);
+                        while (!q.empty()) {
+                            auto [cx, cy] = q.front(); q.pop_front();
+                            auto push = [&](int nx, int ny) {
+                                size_t idx = static_cast<size_t>(ny * w + nx);
+                                if (!filled[idx] && !getSrcBit(nx, ny)) {
+                                    filled[idx] = 1;
+                                    q.emplace_back(nx, ny);
+                                }
+                            };
+                            if (cx > 0) push(cx - 1, cy);
+                            if (cx + 1 < w) push(cx + 1, cy);
+                            if (cy > 0) push(cx, cy - 1);
+                            if (cy + 1 < height) push(cx, cy + 1);
+                        }
+                        for (int y = 0; y < height; ++y) {
+                            for (int bx = 0; bx < rowBytes; ++bx) {
+                                uint8_t out = 0;
+                                for (int bit = 0; bit < 8; ++bit) {
+                                    if (filled[static_cast<size_t>(y * w + bx * 8 + bit)]) {
+                                        out |= static_cast<uint8_t>(0x80u >> bit);
+                                    }
+                                }
+                                uint32_t daddr = dstP + static_cast<uint32_t>(y * dstRow + bx);
+                                if (daddr < RAM_SIZE) mem_.write8(daddr, out);
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
         case 0xA8CF: { // _PackBits(VAR srcPtr, VAR dstPtr, srcBytes)
             int16_t srcBytes = static_cast<int16_t>(cpu_.pop16());
             uint32_t dstPP   = cpu_.pop32() & 0x00FFFFFFu;
@@ -4967,10 +5032,22 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             setRegionRect(h, mem_.readRect(rPtr));
             return true;
         }
-        case 0xA8DC: { // _CopyRgn(src, dst)
-            uint32_t dst = cpu_.pop32();
-            uint32_t src = cpu_.pop32();
-            setRegionRect(dst, regionToRect(src));
+        case 0xA8DC: { // _CopyRgn(src, dst) — preserves full non-rectangular region data
+            uint32_t dst = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t src = cpu_.pop32() & 0x00FFFFFFu;
+            if (!dst || !src || dst == src) return true;
+            uint32_t sp = mem_.derefHandle(src);
+            if (!sp) return true;
+            uint16_t sz = mem_.read16(sp + 0);
+            if (sz < 10u) sz = 10u;
+            if (mem_.getHandleSize(dst) != sz) mem_.setHandleSize(dst, sz);
+            sp = mem_.derefHandle(src);
+            uint32_t dp = mem_.derefHandle(dst);
+            if (sp && dp && sp + sz <= RAM_SIZE && dp + sz <= RAM_SIZE) {
+                std::vector<uint8_t> tmp(sz);
+                mem_.readBytes(sp, tmp.data(), sz);
+                mem_.writeBytes(dp, tmp.data(), sz);
+            }
             return true;
         }
         // Arc drawing (0xA8BE..0xA8C2)
@@ -5668,111 +5745,440 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
         case 0xA855: { cpu_.pop32(); cpu_.pop32(); return true; } // _ShieldCursor(shieldRect, offsetPt)
         case 0xA8DA: return true; // _OpenRgn()
         case 0xA8DB: { cpu_.pop32(); return true; } // _CloseRgn(dstRgn)
-        case 0xA8E0: { // _OffsetRgn(rgn, dh, dv)
-            int16_t dv = static_cast<int16_t>(cpu_.pop16());
-            int16_t dh = static_cast<int16_t>(cpu_.pop16());
-            uint32_t rgn = cpu_.pop32();
-            MacRect r = regionToRect(rgn);
-            if (!r.empty()) {
-                r.left += dh; r.right += dh; r.top += dv; r.bottom += dv;
-                setRegionRect(rgn, r);
+        case 0xA8E0:   // _OffsetRgn(rgn, dh, dv)
+        case 0xA8E1:   // _InsetRgn(rgn, dh, dv)
+        case 0xA8E2:   // _EmptyRgn(rgn) -> Boolean
+        case 0xA8E3:   // _EqualRgn(rgnA, rgnB) -> Boolean
+        case 0xA8E4:   // _SectRgn(srcA, srcB, dst)
+        case 0xA8E5:   // _UnionRgn(srcA, srcB, dst)
+        case 0xA8E6:   // _DiffRgn(srcA, srcB, dst)
+        case 0xA8E7:   // _XorRgn(srcA, srcB, dst)
+        case 0xA8E8:   // _PtInRgn(pt, rgn) -> Boolean
+        case 0xA8E9:   // _RectInRgn(r, rgn) -> Boolean
+        case 0xA8F8:   // _ScalePt(VAR pt, srcRect, dstRect)
+        case 0xA8F9:   // _MapPt(VAR pt, srcRect, dstRect)
+        case 0xA8FA:   // _MapRect(VAR r, srcRect, dstRect)
+        case 0xA8FB:   // _MapRgn(rgn, srcRect, dstRect)
+        case 0xA8FC: { // _MapPoly(poly, srcRect, dstRect)
+            struct RgnSpan { int16_t x0, x1; };
+            struct RgnBand { int16_t y0, y1; std::vector<RgnSpan> spans; };
+            auto spansEqual = [](const std::vector<RgnSpan>& a, const std::vector<RgnSpan>& b) {
+                if (a.size() != b.size()) return false;
+                for (size_t i = 0; i < a.size(); ++i) if (a[i].x0 != b[i].x0 || a[i].x1 != b[i].x1) return false;
+                return true;
+            };
+            auto normSpans = [](std::vector<RgnSpan>& sp) {
+                std::vector<RgnSpan> clean;
+                for (const auto& s : sp) if (s.x0 < s.x1) clean.push_back(s);
+                std::sort(clean.begin(), clean.end(), [](const RgnSpan& a, const RgnSpan& b) {
+                    return a.x0 != b.x0 ? a.x0 < b.x0 : a.x1 < b.x1;
+                });
+                sp.clear();
+                for (const auto& s : clean) {
+                    if (!sp.empty() && s.x0 <= sp.back().x1) sp.back().x1 = std::max(sp.back().x1, s.x1);
+                    else sp.push_back(s);
+                }
+            };
+            auto normBands = [&](std::vector<RgnBand>& bands) {
+                std::vector<RgnBand> out;
+                for (auto& b : bands) {
+                    if (b.y0 >= b.y1) continue;
+                    normSpans(b.spans);
+                    if (b.spans.empty()) continue;
+                    if (!out.empty() && out.back().y1 == b.y0 && spansEqual(out.back().spans, b.spans)) {
+                        out.back().y1 = b.y1;
+                    } else {
+                        out.push_back(std::move(b));
+                    }
+                }
+                bands.swap(out);
+            };
+            auto toggleX = [](std::vector<int16_t>& xs, int16_t x) {
+                auto it = std::lower_bound(xs.begin(), xs.end(), x);
+                if (it != xs.end() && *it == x) xs.erase(it);
+                else xs.insert(it, x);
+            };
+            auto decodeRgn = [&](uint32_t rgnH) -> std::vector<RgnBand> {
+                std::vector<RgnBand> bands;
+                uint32_t p = mem_.derefHandle(rgnH & 0x00FFFFFFu);
+                if (!p) return bands;
+                uint16_t rsz = mem_.read16(p + 0);
+                MacRect bb = mem_.readRect(p + 2);
+                if (bb.empty()) return bands;
+                if (rsz <= 10u) {
+                    bands.push_back({bb.top, bb.bottom, {{bb.left, bb.right}}});
+                    return bands;
+                }
+                std::vector<int16_t> activeX;
+                int16_t prevY = -32768;
+                bool havePrev = false;
+                uint32_t off = 10u;
+                while (off + 2u <= rsz && p + off + 2u <= RAM_SIZE) {
+                    int16_t y = static_cast<int16_t>(mem_.read16(p + off));
+                    off += 2u;
+                    if (y == 0x7FFF) break;
+                    if (havePrev && y > prevY && !activeX.empty()) {
+                        RgnBand b{prevY, y, {}};
+                        for (size_t k = 0; k + 1 < activeX.size(); k += 2) {
+                            if (activeX[k] < activeX[k + 1]) b.spans.push_back({activeX[k], activeX[k + 1]});
+                        }
+                        if (!b.spans.empty()) bands.push_back(std::move(b));
+                    }
+                    while (off + 2u <= rsz && p + off + 2u <= RAM_SIZE) {
+                        int16_t x = static_cast<int16_t>(mem_.read16(p + off));
+                        off += 2u;
+                        if (x == 0x7FFF) break;
+                        toggleX(activeX, x);
+                    }
+                    prevY = y;
+                    havePrev = true;
+                }
+                normBands(bands);
+                return bands;
+            };
+            auto encodeRgn = [&](uint32_t rgnH, std::vector<RgnBand> bands) {
+                uint32_t h = rgnH & 0x00FFFFFFu;
+                if (!h) return;
+                normBands(bands);
+                if (bands.empty()) {
+                    setRegionRect(h, {0, 0, 0, 0});
+                    return;
+                }
+                int16_t minY = bands.front().y0, maxY = bands.back().y1;
+                int16_t minX = 32767, maxX = -32768;
+                for (const auto& b : bands) {
+                    minX = std::min(minX, b.spans.front().x0);
+                    maxX = std::max(maxX, b.spans.back().x1);
+                }
+                if (bands.size() == 1 && bands[0].spans.size() == 1) {
+                    setRegionRect(h, {minY, minX, maxY, maxX});
+                    return;
+                }
+                auto toPoints = [](const std::vector<RgnSpan>& sp) {
+                    std::vector<int16_t> pts;
+                    pts.reserve(sp.size() * 2);
+                    for (const auto& s : sp) { pts.push_back(s.x0); pts.push_back(s.x1); }
+                    return pts;
+                };
+                std::vector<int16_t> words;
+                std::vector<int16_t> prevPts;
+                auto emitRow = [&](int16_t y, const std::vector<int16_t>& curPts) {
+                    std::vector<int16_t> diff;
+                    size_t i = 0, j = 0;
+                    while (i < prevPts.size() || j < curPts.size()) {
+                        if (j == curPts.size() || (i < prevPts.size() && prevPts[i] < curPts[j])) diff.push_back(prevPts[i++]);
+                        else if (i == prevPts.size() || curPts[j] < prevPts[i]) diff.push_back(curPts[j++]);
+                        else { ++i; ++j; }
+                    }
+                    if (!diff.empty()) {
+                        words.push_back(y);
+                        for (int16_t x : diff) words.push_back(x);
+                        words.push_back(0x7FFF);
+                    }
+                    prevPts = curPts;
+                };
+                for (size_t i = 0; i < bands.size(); ++i) {
+                    if (i > 0 && bands[i].y0 > bands[i - 1].y1) {
+                        emitRow(bands[i - 1].y1, {});
+                    }
+                    emitRow(bands[i].y0, toPoints(bands[i].spans));
+                }
+                emitRow(bands.back().y1, {});
+                words.push_back(0x7FFF);
+                uint32_t rsz = static_cast<uint32_t>(10 + words.size() * 2);
+                if (rsz > 65534u) {
+                    setRegionRect(h, {minY, minX, maxY, maxX});
+                    return;
+                }
+                if (mem_.getHandleSize(h) != rsz) mem_.setHandleSize(h, rsz);
+                uint32_t p = mem_.derefHandle(h);
+                if (!p) return;
+                mem_.write16(p + 0, static_cast<uint16_t>(rsz));
+                mem_.writeRect(p + 2, {minY, minX, maxY, maxX});
+                for (size_t i = 0; i < words.size(); ++i) {
+                    mem_.write16(p + 10u + static_cast<uint32_t>(i * 2), static_cast<uint16_t>(words[i]));
+                }
+            };
+            auto boolSpans = [](const std::vector<RgnSpan>& a, const std::vector<RgnSpan>& b, int bop) {
+                std::vector<int16_t> xs;
+                xs.reserve((a.size() + b.size()) * 2);
+                for (const auto& s : a) { xs.push_back(s.x0); xs.push_back(s.x1); }
+                for (const auto& s : b) { xs.push_back(s.x0); xs.push_back(s.x1); }
+                std::sort(xs.begin(), xs.end());
+                xs.erase(std::unique(xs.begin(), xs.end()), xs.end());
+                std::vector<RgnSpan> out;
+                auto has = [](const std::vector<RgnSpan>& list, int16_t x0, int16_t x1) {
+                    for (const auto& s : list) if (s.x0 <= x0 && s.x1 >= x1) return true;
+                    return false;
+                };
+                for (size_t i = 0; i + 1 < xs.size(); ++i) {
+                    bool ia = has(a, xs[i], xs[i + 1]);
+                    bool ib = has(b, xs[i], xs[i + 1]);
+                    bool keep = (bop == 0) ? (ia || ib) : (bop == 1) ? (ia && ib) : (bop == 2) ? (ia && !ib) : (ia != ib);
+                    if (keep) {
+                        if (!out.empty() && out.back().x1 == xs[i]) out.back().x1 = xs[i + 1];
+                        else out.push_back({xs[i], xs[i + 1]});
+                    }
+                }
+                return out;
+            };
+            auto boolBands = [&](const std::vector<RgnBand>& a, const std::vector<RgnBand>& b, int bop) {
+                std::vector<int16_t> ys;
+                for (const auto& bn : a) { ys.push_back(bn.y0); ys.push_back(bn.y1); }
+                for (const auto& bn : b) { ys.push_back(bn.y0); ys.push_back(bn.y1); }
+                std::sort(ys.begin(), ys.end());
+                ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+                static const std::vector<RgnSpan> kEmpty;
+                auto findAt = [&](const std::vector<RgnBand>& list, int16_t y0, int16_t y1) -> const std::vector<RgnSpan>& {
+                    for (const auto& bn : list) if (bn.y0 <= y0 && bn.y1 >= y1) return bn.spans;
+                    return kEmpty;
+                };
+                std::vector<RgnBand> out;
+                for (size_t i = 0; i + 1 < ys.size(); ++i) {
+                    auto sp = boolSpans(findAt(a, ys[i], ys[i + 1]), findAt(b, ys[i], ys[i + 1]), bop);
+                    if (!sp.empty()) out.push_back({ys[i], ys[i + 1], std::move(sp)});
+                }
+                normBands(out);
+                return out;
+            };
+            auto mapAxis = [](int32_t v, int32_t s0, int32_t s1, int32_t d0, int32_t d1) -> int16_t {
+                int32_t sw = s1 - s0;
+                if (sw == 0) return static_cast<int16_t>(d0);
+                double r = static_cast<double>(v - s0) * static_cast<double>(d1 - d0) / static_cast<double>(sw);
+                long long out = static_cast<long long>(d0) + static_cast<long long>(std::llround(r));
+                return static_cast<int16_t>(std::clamp<long long>(out, -32768, 32767));
+            };
+            auto mapPtRect = [&](MacPoint pt, const MacRect& s, const MacRect& d) -> MacPoint {
+                return {mapAxis(pt.v, s.top, s.bottom, d.top, d.bottom),
+                        mapAxis(pt.h, s.left, s.right, d.left, d.right)};
+            };
+
+            switch (op) {
+                case 0xA8E0: { // _OffsetRgn(rgn, dh, dv)
+                    int16_t dv = static_cast<int16_t>(cpu_.pop16());
+                    int16_t dh = static_cast<int16_t>(cpu_.pop16());
+                    uint32_t rgn = cpu_.pop32();
+                    auto bands = decodeRgn(rgn);
+                    for (auto& b : bands) {
+                        b.y0 = static_cast<int16_t>(b.y0 + dv);
+                        b.y1 = static_cast<int16_t>(b.y1 + dv);
+                        for (auto& s : b.spans) {
+                            s.x0 = static_cast<int16_t>(s.x0 + dh);
+                            s.x1 = static_cast<int16_t>(s.x1 + dh);
+                        }
+                    }
+                    encodeRgn(rgn, std::move(bands));
+                    return true;
+                }
+                case 0xA8E1: { // _InsetRgn(rgn, dh, dv)
+                    int16_t dv = static_cast<int16_t>(cpu_.pop16());
+                    int16_t dh = static_cast<int16_t>(cpu_.pop16());
+                    uint32_t rgn = cpu_.pop32();
+                    auto bands = decodeRgn(rgn);
+                    if (bands.empty()) { setRegionRect(rgn, {0, 0, 0, 0}); return true; }
+                    // Horizontal inset/outset
+                    for (auto& b : bands) {
+                        std::vector<RgnSpan> ns;
+                        for (const auto& s : b.spans) {
+                            int16_t nx0 = static_cast<int16_t>(std::clamp<int32_t>(s.x0 + dh, -32768, 32767));
+                            int16_t nx1 = static_cast<int16_t>(std::clamp<int32_t>(s.x1 - dh, -32768, 32767));
+                            if (nx0 < nx1) ns.push_back({nx0, nx1});
+                        }
+                        normSpans(ns);
+                        b.spans = std::move(ns);
+                    }
+                    normBands(bands);
+                    // Vertical inset (erosion) or outset (dilation)
+                    if (dv > 0 && !bands.empty()) {
+                        std::vector<int16_t> ys;
+                        for (const auto& b : bands) {
+                            ys.push_back(b.y0); ys.push_back(b.y1);
+                            ys.push_back(static_cast<int16_t>(std::clamp<int32_t>(b.y0 + dv, -32768, 32767)));
+                            ys.push_back(static_cast<int16_t>(std::clamp<int32_t>(b.y1 - dv, -32768, 32767)));
+                            ys.push_back(static_cast<int16_t>(std::clamp<int32_t>(b.y0 - dv, -32768, 32767)));
+                            ys.push_back(static_cast<int16_t>(std::clamp<int32_t>(b.y1 + dv, -32768, 32767)));
+                        }
+                        std::sort(ys.begin(), ys.end());
+                        ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+                        std::vector<RgnBand> out;
+                        for (size_t i = 0; i + 1 < ys.size(); ++i) {
+                            int32_t req0 = static_cast<int32_t>(ys[i]) - dv;
+                            int32_t req1 = static_cast<int32_t>(ys[i + 1]) + dv;
+                            bool first = true;
+                            int32_t covered = req0;
+                            std::vector<RgnSpan> acc;
+                            for (const auto& b : bands) {
+                                if (b.y1 <= covered) continue;
+                                if (b.y0 > covered) { acc.clear(); break; } // gap in [req0, req1)
+                                if (first) { acc = b.spans; first = false; }
+                                else acc = boolSpans(acc, b.spans, 1 /*sect*/);
+                                if (acc.empty()) break;
+                                covered = b.y1;
+                                if (covered >= req1) break;
+                            }
+                            if (covered < req1) acc.clear();
+                            if (!acc.empty()) out.push_back({ys[i], ys[i + 1], std::move(acc)});
+                        }
+                        bands = std::move(out);
+                    } else if (dv < 0 && !bands.empty()) {
+                        int32_t adv = -dv;
+                        std::vector<RgnBand> acc;
+                        for (const auto& b : bands) {
+                            std::vector<RgnBand> one{{
+                                static_cast<int16_t>(std::clamp<int32_t>(b.y0 - adv, -32768, 32767)),
+                                static_cast<int16_t>(std::clamp<int32_t>(b.y1 + adv, -32768, 32767)),
+                                b.spans
+                            }};
+                            acc = boolBands(acc, one, 0 /*union*/);
+                        }
+                        bands = std::move(acc);
+                    }
+                    encodeRgn(rgn, std::move(bands));
+                    return true;
+                }
+                case 0xA8E2: { // _EmptyRgn(rgn) -> Boolean
+                    auto bands = decodeRgn(cpu_.pop32());
+                    mem_.write16(cpu_.a[7], bands.empty() ? 0x0100 : 0x0000);
+                    return true;
+                }
+                case 0xA8E3: { // _EqualRgn(rgnA, rgnB) -> Boolean
+                    auto b = decodeRgn(cpu_.pop32());
+                    auto a = decodeRgn(cpu_.pop32());
+                    bool eq = (a.size() == b.size());
+                    if (eq) {
+                        for (size_t i = 0; i < a.size(); ++i) {
+                            if (a[i].y0 != b[i].y0 || a[i].y1 != b[i].y1 || !spansEqual(a[i].spans, b[i].spans)) {
+                                eq = false; break;
+                            }
+                        }
+                    }
+                    mem_.write16(cpu_.a[7], eq ? 0x0100 : 0x0000);
+                    return true;
+                }
+                case 0xA8E4: // _SectRgn
+                case 0xA8E5: // _UnionRgn
+                case 0xA8E6: // _DiffRgn
+                case 0xA8E7: { // _XorRgn
+                    uint32_t dst = cpu_.pop32();
+                    auto b = decodeRgn(cpu_.pop32());
+                    auto a = decodeRgn(cpu_.pop32());
+                    int bop = (op == 0xA8E5) ? 0 : (op == 0xA8E4) ? 1 : (op == 0xA8E6) ? 2 : 3;
+                    encodeRgn(dst, boolBands(a, b, bop));
+                    return true;
+                }
+                case 0xA8E8: { // _PtInRgn(pt, rgn) -> Boolean
+                    auto bands = decodeRgn(cpu_.pop32());
+                    uint32_t ptVal = cpu_.pop32();
+                    int16_t v = static_cast<int16_t>((ptVal >> 16) & 0xFFFF);
+                    int16_t h = static_cast<int16_t>(ptVal & 0xFFFF);
+                    bool hit = false;
+                    for (const auto& b : bands) {
+                        if (v >= b.y0 && v < b.y1) {
+                            for (const auto& s : b.spans) {
+                                if (h >= s.x0 && h < s.x1) { hit = true; break; }
+                            }
+                            break;
+                        }
+                    }
+                    mem_.write16(cpu_.a[7], hit ? 0x0100 : 0x0000);
+                    return true;
+                }
+                case 0xA8E9: { // _RectInRgn(r, rgn) -> Boolean
+                    auto bands = decodeRgn(cpu_.pop32());
+                    uint32_t rPtr = cpu_.pop32() & 0x00FFFFFFu;
+                    MacRect r = rPtr ? mem_.readRect(rPtr) : MacRect{0, 0, 0, 0};
+                    bool hit = false;
+                    if (!r.empty()) {
+                        for (const auto& b : bands) {
+                            if (r.top < b.y1 && r.bottom > b.y0) {
+                                for (const auto& s : b.spans) {
+                                    if (r.left < s.x1 && r.right > s.x0) { hit = true; break; }
+                                }
+                            }
+                            if (hit) break;
+                        }
+                    }
+                    mem_.write16(cpu_.a[7], hit ? 0x0100 : 0x0000);
+                    return true;
+                }
+                case 0xA8F8: { // _ScalePt(VAR pt, srcRect, dstRect)
+                    uint32_t dstPtr = cpu_.pop32() & 0x00FFFFFFu;
+                    uint32_t srcPtr = cpu_.pop32() & 0x00FFFFFFu;
+                    uint32_t ptPtr  = cpu_.pop32() & 0x00FFFFFFu;
+                    if (ptPtr && srcPtr && dstPtr) {
+                        MacPoint pt = mem_.readPoint(ptPtr);
+                        MacRect sr = mem_.readRect(srcPtr), dr = mem_.readRect(dstPtr);
+                        mem_.writePoint(ptPtr, {mapAxis(pt.v, 0, sr.height(), 0, dr.height()),
+                                                mapAxis(pt.h, 0, sr.width(),  0, dr.width())});
+                    }
+                    return true;
+                }
+                case 0xA8F9: { // _MapPt(VAR pt, srcRect, dstRect)
+                    uint32_t dstPtr = cpu_.pop32() & 0x00FFFFFFu;
+                    uint32_t srcPtr = cpu_.pop32() & 0x00FFFFFFu;
+                    uint32_t ptPtr  = cpu_.pop32() & 0x00FFFFFFu;
+                    if (ptPtr && srcPtr && dstPtr) {
+                        MacPoint pt = mem_.readPoint(ptPtr);
+                        mem_.writePoint(ptPtr, mapPtRect(pt, mem_.readRect(srcPtr), mem_.readRect(dstPtr)));
+                    }
+                    return true;
+                }
+                case 0xA8FA: { // _MapRect(VAR r, srcRect, dstRect)
+                    uint32_t dstPtr = cpu_.pop32() & 0x00FFFFFFu;
+                    uint32_t srcPtr = cpu_.pop32() & 0x00FFFFFFu;
+                    uint32_t rPtr   = cpu_.pop32() & 0x00FFFFFFu;
+                    if (rPtr && srcPtr && dstPtr) {
+                        MacRect r = mem_.readRect(rPtr), sr = mem_.readRect(srcPtr), dr = mem_.readRect(dstPtr);
+                        MacPoint tl = mapPtRect({r.top, r.left}, sr, dr);
+                        MacPoint br = mapPtRect({r.bottom, r.right}, sr, dr);
+                        mem_.writeRect(rPtr, {tl.v, tl.h, br.v, br.h});
+                    }
+                    return true;
+                }
+                case 0xA8FB: { // _MapRgn(rgn, srcRect, dstRect)
+                    uint32_t dstPtr = cpu_.pop32() & 0x00FFFFFFu;
+                    uint32_t srcPtr = cpu_.pop32() & 0x00FFFFFFu;
+                    uint32_t rgn    = cpu_.pop32() & 0x00FFFFFFu;
+                    if (rgn && srcPtr && dstPtr) {
+                        MacRect sr = mem_.readRect(srcPtr), dr = mem_.readRect(dstPtr);
+                        auto bands = decodeRgn(rgn);
+                        std::vector<RgnBand> mapped;
+                        for (const auto& b : bands) {
+                            RgnBand mb{mapAxis(b.y0, sr.top, sr.bottom, dr.top, dr.bottom),
+                                       mapAxis(b.y1, sr.top, sr.bottom, dr.top, dr.bottom), {}};
+                            for (const auto& s : b.spans) {
+                                mb.spans.push_back({mapAxis(s.x0, sr.left, sr.right, dr.left, dr.right),
+                                                    mapAxis(s.x1, sr.left, sr.right, dr.left, dr.right)});
+                            }
+                            if (mb.y0 < mb.y1) mapped.push_back(std::move(mb));
+                        }
+                        encodeRgn(rgn, std::move(mapped));
+                    }
+                    return true;
+                }
+                case 0xA8FC: { // _MapPoly(poly, srcRect, dstRect)
+                    uint32_t dstPtr = cpu_.pop32() & 0x00FFFFFFu;
+                    uint32_t srcPtr = cpu_.pop32() & 0x00FFFFFFu;
+                    uint32_t polyH  = cpu_.pop32() & 0x00FFFFFFu;
+                    uint32_t p = polyH ? mem_.derefHandle(polyH) : 0;
+                    if (p && srcPtr && dstPtr) {
+                        MacRect sr = mem_.readRect(srcPtr), dr = mem_.readRect(dstPtr);
+                        uint16_t psz = mem_.read16(p + 0);
+                        MacRect bb = mem_.readRect(p + 2);
+                        MacPoint tl = mapPtRect({bb.top, bb.left}, sr, dr);
+                        MacPoint br = mapPtRect({bb.bottom, bb.right}, sr, dr);
+                        mem_.writeRect(p + 2, {tl.v, tl.h, br.v, br.h});
+                        for (uint32_t off = 10u; off + 4u <= psz && p + off + 4u <= RAM_SIZE; off += 4u) {
+                            MacPoint mp = mapPtRect(mem_.readPoint(p + off), sr, dr);
+                            mem_.writePoint(p + off, mp);
+                        }
+                    }
+                    return true;
+                }
+                default: return true;
             }
-            return true;
-        }
-        case 0xA8E1: { // _InsetRgn(rgn, dh, dv)
-            int16_t dv = static_cast<int16_t>(cpu_.pop16());
-            int16_t dh = static_cast<int16_t>(cpu_.pop16());
-            uint32_t rgn = cpu_.pop32();
-            MacRect r = regionToRect(rgn);
-            if (!r.empty()) {
-                r.left += dh; r.right -= dh; r.top += dv; r.bottom -= dv;
-                if (r.left >= r.right || r.top >= r.bottom) r = {0, 0, 0, 0};
-                setRegionRect(rgn, r);
-            }
-            return true;
-        }
-        case 0xA8E2: { // _EmptyRgn(rgn) -> Boolean
-            MacRect r = regionToRect(cpu_.pop32());
-            mem_.write16(cpu_.a[7], r.empty() ? 0x0100 : 0x0000);
-            return true;
-        }
-        case 0xA8E3: { // _EqualRgn(rgnA, rgnB) -> Boolean
-            MacRect b = regionToRect(cpu_.pop32()), a = regionToRect(cpu_.pop32());
-            bool eq = (a.empty() && b.empty()) ||
-                      (a.top == b.top && a.left == b.left && a.bottom == b.bottom && a.right == b.right);
-            mem_.write16(cpu_.a[7], eq ? 0x0100 : 0x0000);
-            return true;
-        }
-        case 0xA8E4: { // _SectRgn(srcA, srcB, dst)
-            uint32_t dst = cpu_.pop32();
-            MacRect b = regionToRect(cpu_.pop32());
-            MacRect a = regionToRect(cpu_.pop32());
-            MacRect out = {std::max(a.top, b.top), std::max(a.left, b.left),
-                           std::min(a.bottom, b.bottom), std::min(a.right, b.right)};
-            if (out.empty()) out = {0, 0, 0, 0};
-            setRegionRect(dst, out);
-            return true;
-        }
-        case 0xA8E5: { // _UnionRgn(srcA, srcB, dst)
-            uint32_t dst = cpu_.pop32();
-            MacRect b = regionToRect(cpu_.pop32());
-            MacRect a = regionToRect(cpu_.pop32());
-            MacRect out;
-            if (a.empty()) out = b;
-            else if (b.empty()) out = a;
-            else out = {std::min(a.top, b.top), std::min(a.left, b.left),
-                        std::max(a.bottom, b.bottom), std::max(a.right, b.right)};
-            setRegionRect(dst, out);
-            return true;
-        }
-        case 0xA8E6: { // _DiffRgn(srcA, srcB, dst)
-            uint32_t dst = cpu_.pop32();
-            MacRect b = regionToRect(cpu_.pop32());
-            MacRect a = regionToRect(cpu_.pop32());
-            if (a.empty() || (!b.empty() && a.left >= b.left && a.right <= b.right && a.top >= b.top && a.bottom <= b.bottom)) {
-                setRegionRect(dst, {0, 0, 0, 0});
-            } else {
-                setRegionRect(dst, a);
-            }
-            return true;
-        }
-        case 0xA8E7: { // _XorRgn(srcA, srcB, dst)
-            uint32_t dst = cpu_.pop32();
-            MacRect b = regionToRect(cpu_.pop32());
-            MacRect a = regionToRect(cpu_.pop32());
-            if (a.top == b.top && a.left == b.left && a.bottom == b.bottom && a.right == b.right) {
-                setRegionRect(dst, {0, 0, 0, 0});
-            } else if (a.empty()) {
-                setRegionRect(dst, b);
-            } else if (b.empty()) {
-                setRegionRect(dst, a);
-            } else {
-                setRegionRect(dst, {std::min(a.top, b.top), std::min(a.left, b.left),
-                                    std::max(a.bottom, b.bottom), std::max(a.right, b.right)});
-            }
-            return true;
-        }
-        case 0xA8E8: { // _PtInRgn(pt, rgn) -> Boolean
-            MacRect r = regionToRect(cpu_.pop32());
-            uint32_t ptVal = cpu_.pop32();
-            int16_t v = static_cast<int16_t>((ptVal >> 16) & 0xFFFF);
-            int16_t h = static_cast<int16_t>(ptVal & 0xFFFF);
-            mem_.write16(cpu_.a[7], r.contains(h, v) ? 0x0100 : 0x0000);
-            return true;
-        }
-        case 0xA8E9: { // _RectInRgn(r, rgn) -> Boolean
-            uint32_t rgn = cpu_.pop32(); uint32_t rPtr = cpu_.pop32();
-            MacRect a = mem_.readRect(rPtr), b = regionToRect(rgn);
-            bool hit = !a.empty() && !b.empty() &&
-                       (a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top);
-            mem_.write16(cpu_.a[7], hit ? 0x0100 : 0x0000);
-            return true;
         }
         case 0xA8EA: { uint32_t p = cpu_.pop32(); if (p) mem_.zeroBytes(p, 52); return true; } // _SetStdProcs
-        case 0xA8F9: // _MapPt(VAR pt, srcRect, dstRect)
-        case 0xA8FA: // _MapRect(VAR r, srcRect, dstRect)
-        case 0xA8FB: // _MapRgn(rgn, srcRect, dstRect)
-        case 0xA8FC: { cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); return true; } // _MapPoly
         case 0xA8FD: return handlePrGlue(); // _PrGlue (Printing Manager!)
         case 0xA886: { // _TextWidth(textBuf, firstByte, byteCount) -> int16
             int16_t count = static_cast<int16_t>(cpu_.pop16());

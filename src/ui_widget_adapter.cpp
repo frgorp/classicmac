@@ -230,7 +230,7 @@ static void drawAuthorStyledControl(QuickDraw& qd, const WidgetPaintState& state
             }
             if (state.focused && !hasSel && caretIdx >= ln.start && caretIdx <= ln.end) {
                 float cx = startX + measureSub(ln.start, caretIdx);
-                qd.setForeColor(textC);
+                qd.setForeColor((state.hasCaretColor && qd.colorMode()) ? state.caretColor : textC);
                 qd.moveTo(static_cast<int16_t>(std::lround(cx)), static_cast<int16_t>(std::floor(ln.y)));
                 qd.lineTo(static_cast<int16_t>(std::lround(cx)), static_cast<int16_t>(std::ceil(ln.y + lh) - 1));
             }
@@ -270,7 +270,7 @@ static void drawAuthorStyledControl(QuickDraw& qd, const WidgetPaintState& state
         }
         if (state.focused && !isButton && state.kind != WidgetControlKind::PopupSelect && !hasSel) {
             float cx = tx + tt.measureText(fs, shown.data(), caretIdx);
-            qd.setForeColor(textC);
+            qd.setForeColor((state.hasCaretColor && qd.colorMode()) ? state.caretColor : textC);
             qd.moveTo(static_cast<int16_t>(std::lround(cx)), static_cast<int16_t>(hy0));
             qd.lineTo(static_cast<int16_t>(std::lround(cx)), static_cast<int16_t>(std::max(hy0, hy1 - 1)));
         }
@@ -307,7 +307,7 @@ static void drawAuthorStyledControl(QuickDraw& qd, const WidgetPaintState& state
             }
             if (state.focused && state.kind != WidgetControlKind::PopupSelect && !hasSel) {
                 int cx = tx + BitmapFonts::stringWidth(FONT_GENEVA, shown.substr(0, caretIdx));
-                qd.setForeColor(textC);
+                qd.setForeColor((state.hasCaretColor && qd.colorMode()) ? state.caretColor : textC);
                 qd.moveTo(static_cast<int16_t>(cx), static_cast<int16_t>(hy0));
                 qd.lineTo(static_cast<int16_t>(cx), static_cast<int16_t>(std::max(hy0, hy1 - 1)));
             }
@@ -717,7 +717,7 @@ void QuickDrawFlatWidgetAdapter::drawControl(QuickDraw& qd, const WidgetPaintSta
         }
         if (state.focused && !hasSel) {
             int cx = baseX + BitmapFonts::stringWidth(FONT_GENEVA, shown.substr(0, caretIdx));
-            qd.setForeColor({0, 0, 0});
+            qd.setForeColor((state.hasCaretColor && qd.colorMode()) ? state.caretColor : RGBColor{0, 0, 0});
             qd.moveTo(static_cast<int16_t>(cx), static_cast<int16_t>(hy0));
             qd.lineTo(static_cast<int16_t>(cx), static_cast<int16_t>(std::max(hy0, hy1 - 1)));
         }

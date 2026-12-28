@@ -450,6 +450,7 @@ private:
     std::vector<PPCDialog>  dialogs_;
     std::unordered_map<uint32_t, uint32_t> winColorTables_; // winPtr (0=default) -> WCTabHandle
     std::unordered_map<uint32_t, uint32_t> auxWinHandles_;  // winPtr (0=default) -> AuxWinHandle
+    std::unordered_map<uint32_t, uint32_t> pixMapStates_;   // PixMapHandle -> GWorld pixels state flags
     uint32_t                deskCPatHandle_ = 0;
     uint32_t                stdFilterTVec_  = 0;
     std::vector<PPCList>    lists_;
@@ -882,5 +883,11 @@ bool buildCube3DPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
 // machine code into a 160x106 32-bit GWorld scaled to 576x384 via CopyBits.
 // P cycles 4 palettes (Sunset, Cyberpunk, Ocean, Emerald), Space pauses, click sparks/stirs.
 bool buildPlasmaPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
+
+// Built-in genuine 32-bit Big-Endian PowerPC Particle Physics Lab (PPC):
+// 512 IEEE-754 single-precision FPU particles with phosphor fade motion trails rendered into a
+// 288x192 32-bit GWorld scaled 2x via CopyBits.
+// 4 modes (Galaxy, Fountain, Attractor, Fireworks), T trails, G gravity flip, Space pause, click-drag.
+bool buildParticlesPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 
 } // namespace mac

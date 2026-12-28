@@ -2874,7 +2874,8 @@ static bool evaluateCssSupportsDeclaration(const std::string& rawProp, const std
         "word-break", "overflow-wrap", "word-wrap",
         "list-style", "list-style-type", "list-style-position", "list-style-image",
         "tab-size", "-moz-tab-size", "-o-tab-size", "scroll-margin-top", "scroll-padding-top",
-        "scroll-snap-type", "scroll-snap-align"
+        "scroll-snap-type", "scroll-snap-align", "caret-color", "text-emphasis",
+        "text-emphasis-style", "text-emphasis-color"
     };
     if (kSupportedProps.find(prop) == kSupportedProps.end()) return false;
 
@@ -7087,6 +7088,534 @@ static std::string applyCssScrollSnapMarkers(const std::string& html) {
     return out;
 }
 
+static std::string applyCssCounterStyles(const std::string& html) {
+    std::string lhtml = toLowerASCII(html);
+    if (lhtml.find("@counter-style") == std::string::npos) return html;
+
+    struct CounterStyleDef {
+        std::string system = "symbolic";
+        int fixedStart = 1;
+        std::vector<std::string> symbols;
+        std::vector<std::pair<int, std::string>> additiveSymbols;
+        std::string prefix;
+        std::string suffix = ". ";
+        int padLen = 0;
+        std::string padSym;
+    };
+
+    auto parseSymbolTokens = [](const std::string& raw) -> std::vector<std::string> {
+        std::vector<std::string> toks;
+        size_t i = 0;
+        while (i < raw.size()) {
+            while (i < raw.size() && std::isspace(static_cast<unsigned char>(raw[i]))) ++i;
+            if (i >= raw.size()) break;
+            if (raw[i] == '"' || raw[i] == '\'') {
+                char q = raw[i++];
+                std::string tok;
+                while (i < raw.size() && raw[i] != q) {
+                    if (raw[i] == '\\' && i + 1 < raw.size()) { tok.push_back(raw[++i]); ++i; continue; }
+                    tok.push_back(raw[i++]);
+                }
+                if (i < raw.size()) ++i;
+                toks.push_back(std::move(tok));
+            } else {
+                size_t st = i;
+                while (i < raw.size() && !std::isspace(static_cast<unsigned char>(raw[i]))) ++i;
+                toks.push_back(raw.substr(st, i - st));
+            }
+        }
+        return toks;
+    };
+
+    auto formatCounter = [](const CounterStyleDef& def, int val) -> std::string {
+        std::string body;
+        std::string sys = def.system;
+        size_t n = def.symbols.size();
+        if (sys == "cyclic" && n > 0) {
+            int idx = ((val - 1) % static_cast<int>(n) + static_cast<int>(n)) % static_cast<int>(n);
+            body = def.symbols[static_cast<size_t>(idx)];
+        } else if (sys == "fixed" && n > 0) {
+            int idx = val - def.fixedStart;
+            body = (idx >= 0 && idx < static_cast<int>(n)) ? def.symbols[static_cast<size_t>(idx)] : std::to_string(val);
+        } else if (sys == "symbolic" && n > 0 && val >= 1) {
+            size_t idx = static_cast<size_t>((val - 1) % static_cast<int>(n));
+            int rep = std::min(16, (val - 1) / static_cast<int>(n) + 1);
+            for (int r = 0; r < rep; ++r) body += def.symbols[idx];
+        } else if (sys == "alphabetic" && n >= 2 && val >= 1) {
+            int v = val;
+            while (v > 0) {
+                --v;
+                body = def.symbols[static_cast<size_t>(v % static_cast<int>(n))] + body;
+                v /= static_cast<int>(n);
+            }
+        } else if (sys == "numeric" && n >= 2) {
+            if (val == 0) body = def.symbols[0];
+            else {
+                bool neg = val < 0;
+                int v = neg ? -val : val;
+                while (v > 0) {
+                    body = def.symbols[static_cast<size_t>(v % static_cast<int>(n))] + body;
+                    v /= static_cast<int>(n);
+                }
+                if (neg) body = "-" + body;
+            }
+        } else if (sys == "additive" && !def.additiveSymbols.empty() && val >= 0) {
+            if (val == 0) {
+                bool foundZero = false;
+                for (const auto& kv : def.additiveSymbols) {
+                    if (kv.first == 0) { body = kv.second; foundZero = true; break; }
+                }
+                if (!foundZero) body = std::to_string(val);
+            } else {
+                int rem = val;
+                int guard = 0;
+                for (const auto& kv : def.additiveSymbols) {
+                    if (kv.first <= 0) continue;
+                    while (rem >= kv.first && guard++ < 64) {
+                        body += kv.second;
+                        rem -= kv.first;
+                    }
+                }
+                if (rem != 0) body = std::to_string(val);
+            }
+        } else {
+            body = std::to_string(val);
+        }
+        if (def.padLen > 0 && !def.padSym.empty()) {
+            while (static_cast<int>(body.size()) < def.padLen) body = def.padSym + body;
+        }
+        return def.prefix + body + def.suffix;
+    };
+
+    std::unordered_map<std::string, CounterStyleDef> defs;
+    std::vector<std::pair<std::string, std::string>> styleRules;
+
+    std::function<std::string(const std::string&)> processCss = [&](const std::string& css) -> std::string {
+        std::string outCss;
+        outCss.reserve(css.size());
+        size_t i = 0;
+        while (i < css.size()) {
+            size_t ps = skipCssWsAndComments(css, i);
+            outCss.append(css, i, ps - i);
+            if (ps >= css.size()) break;
+            size_t pe = findCssPreludeEnd(css, ps);
+            if (pe == std::string::npos) { outCss.append(css, ps, std::string::npos); break; }
+            std::string prelude = trimASCII(css.substr(ps, pe - ps));
+            if (css[pe] == ';') { outCss.append(css, ps, pe - ps + 1); i = pe + 1; continue; }
+            size_t closeB = findMatchingCssBrace(css, pe);
+            if (closeB == std::string::npos) { outCss.append(css, ps, std::string::npos); break; }
+            std::string body = css.substr(pe + 1, closeB - pe - 1);
+            std::string pLow = toLowerASCII(prelude);
+            if (pLow.rfind("@counter-style", 0) == 0 && pLow.size() > 14 && std::isspace(static_cast<unsigned char>(pLow[14]))) {
+                std::string name = toLowerASCII(trimASCII(prelude.substr(14)));
+                CounterStyleDef def;
+                for (const auto& d : splitCssDeclarations(body)) {
+                    size_t cp = d.find(':');
+                    if (cp == std::string::npos) continue;
+                    std::string p = toLowerASCII(trimASCII(d.substr(0, cp)));
+                    std::string v = trimASCII(d.substr(cp + 1));
+                    if (p == "system") {
+                        auto ts = parseSymbolTokens(toLowerASCII(v));
+                        if (!ts.empty()) def.system = ts[0];
+                        if (ts.size() >= 2 && def.system == "fixed") def.fixedStart = std::atoi(ts[1].c_str());
+                    } else if (p == "symbols") {
+                        def.symbols = parseSymbolTokens(v);
+                    } else if (p == "additive-symbols") {
+                        for (const auto& pairRaw : splitCssTopLevelList(v)) {
+                            auto ts = parseSymbolTokens(pairRaw);
+                            if (ts.size() >= 2) def.additiveSymbols.push_back({std::atoi(ts[0].c_str()), ts[1]});
+                        }
+                        std::sort(def.additiveSymbols.begin(), def.additiveSymbols.end(),
+                                  [](const auto& a, const auto& b) { return a.first > b.first; });
+                    } else if (p == "prefix") {
+                        auto ts = parseSymbolTokens(v);
+                        def.prefix = ts.empty() ? std::string() : ts[0];
+                    } else if (p == "suffix") {
+                        auto ts = parseSymbolTokens(v);
+                        def.suffix = ts.empty() ? std::string() : ts[0];
+                    } else if (p == "pad") {
+                        auto ts = parseSymbolTokens(v);
+                        if (ts.size() >= 2) { def.padLen = std::clamp(std::atoi(ts[0].c_str()), 0, 16); def.padSym = ts[1]; }
+                    }
+                }
+                if (!name.empty()) defs[name] = std::move(def);
+                i = closeB + 1;
+                continue;
+            }
+            if (!prelude.empty() && prelude[0] == '@') {
+                outCss += prelude + " {" + processCss(body) + "}";
+            } else {
+                for (const auto& d : splitCssDeclarations(body)) {
+                    size_t cp = d.find(':');
+                    if (cp == std::string::npos) continue;
+                    std::string p = toLowerASCII(trimASCII(d.substr(0, cp)));
+                    std::string v = toLowerASCII(trimASCII(d.substr(cp + 1)));
+                    size_t imp = v.rfind("!important");
+                    if (imp != std::string::npos && imp + 10 == v.size()) v = trimASCII(v.substr(0, imp));
+                    if (p == "list-style-type" || p == "list-style") {
+                        auto ts = parseSymbolTokens(v);
+                        for (const auto& t : ts) {
+                            if (defs.count(t)) {
+                                for (const auto& sel : splitCssTopLevelList(prelude)) {
+                                    styleRules.push_back({trimASCII(sel), t});
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                outCss.append(css, ps, closeB - ps + 1);
+            }
+            i = closeB + 1;
+        }
+        return outCss;
+    };
+
+    std::string work;
+    work.reserve(html.size());
+    size_t sp = 0;
+    while (sp < html.size()) {
+        size_t st = lhtml.find("<style", sp);
+        if (st == std::string::npos) { work.append(html, sp, html.size() - sp); break; }
+        size_t gt = html.find('>', st);
+        size_t en = (gt != std::string::npos) ? lhtml.find("</style>", gt + 1) : std::string::npos;
+        if (gt == std::string::npos || en == std::string::npos) { work.append(html, sp, html.size() - sp); break; }
+        work.append(html, sp, gt + 1 - sp);
+        work += processCss(html.substr(gt + 1, en - (gt + 1)));
+        work.append(html, en, 8);
+        sp = en + 8;
+    }
+    if (defs.empty()) return work;
+
+    std::string out;
+    out.reserve(work.size() + 256);
+    std::vector<HtmlTagFrame> stack;
+    struct CsListCtx { std::string csName; int nextVal = 1; int step = 1; };
+    std::vector<CsListCtx> listStack;
+    bool inRaw = false;
+    std::string rawTag;
+    bool anyInjected = false;
+    size_t i = 0;
+    while (i < work.size()) {
+        if (work[i] == '<') {
+            if (work.compare(i, 4, "<!--") == 0) {
+                size_t ce = work.find("-->", i + 4);
+                if (ce == std::string::npos) { out.append(work, i, std::string::npos); break; }
+                out.append(work, i, ce + 3 - i);
+                i = ce + 3;
+                continue;
+            }
+            size_t gt = work.find('>', i + 1);
+            if (gt == std::string::npos) { out.append(work, i, std::string::npos); break; }
+            std::string tagStr = work.substr(i, gt - i + 1);
+            if (tagStr.size() >= 3 && tagStr[1] == '/') {
+                size_t ns = 2;
+                while (ns < tagStr.size() && std::isspace(static_cast<unsigned char>(tagStr[ns]))) ++ns;
+                size_t ne = ns;
+                while (ne < tagStr.size() && (std::isalnum(static_cast<unsigned char>(tagStr[ne])) || tagStr[ne] == '-' || tagStr[ne] == '_')) ++ne;
+                std::string ct = toLowerASCII(tagStr.substr(ns, ne - ns));
+                if (inRaw && ct == rawTag) { inRaw = false; rawTag.clear(); }
+                if ((ct == "ul" || ct == "ol") && !listStack.empty()) listStack.pop_back();
+                for (int k = static_cast<int>(stack.size()) - 1; k >= 0; --k) {
+                    if (stack[static_cast<size_t>(k)].tag == ct) { stack.resize(static_cast<size_t>(k)); break; }
+                }
+                out += tagStr;
+                i = gt + 1;
+                continue;
+            }
+            if (inRaw || (tagStr.size() >= 2 && (tagStr[1] == '!' || tagStr[1] == '?'))) {
+                out += tagStr;
+                i = gt + 1;
+                continue;
+            }
+            size_t ns = 1, ne = 1;
+            while (ne < tagStr.size() && (std::isalnum(static_cast<unsigned char>(tagStr[ne])) || tagStr[ne] == '-' || tagStr[ne] == '_')) ++ne;
+            std::string ot = toLowerASCII(tagStr.substr(ns, ne - ns));
+            std::string inner = tagStr.substr(1, tagStr.size() - 2);
+            bool selfClose = (tagStr.size() >= 3 && tagStr[tagStr.size() - 2] == '/') || isVoidHtmlTag(ot);
+            if (ot == "script" || ot == "style" || ot == "textarea" || ot == "title") {
+                if (!selfClose) { inRaw = true; rawTag = ot; }
+                out += tagStr;
+                i = gt + 1;
+                continue;
+            }
+            svg::SvgAttrMap am = svg::parseTagAttrs(inner);
+            HtmlTagFrame f;
+            f.tag = ot; f.id = am.get("id"); f.cls = am.get("class");
+            stack.push_back(f);
+            std::string matchedCs;
+            for (const auto& sr : styleRules) {
+                if (matchSimpleSelectorOnStack(sr.first, stack)) matchedCs = sr.second;
+            }
+            if (am.has("style")) {
+                for (const auto& d : splitCssDeclarations(am.get("style"))) {
+                    size_t cp = d.find(':');
+                    if (cp == std::string::npos) continue;
+                    std::string p = toLowerASCII(trimASCII(d.substr(0, cp)));
+                    if (p == "list-style-type" || p == "list-style") {
+                        for (const auto& t : parseSymbolTokens(toLowerASCII(d.substr(cp + 1)))) {
+                            if (defs.count(t)) { matchedCs = t; break; }
+                        }
+                    }
+                }
+            }
+            if (ot == "ul" || ot == "ol") {
+                CsListCtx lc;
+                lc.csName = matchedCs;
+                bool rev = rawTagHasBooleanAttr(inner, "reversed");
+                lc.step = rev ? -1 : 1;
+                lc.nextVal = am.has("start") ? std::atoi(am.get("start").c_str()) : 1;
+                listStack.push_back(std::move(lc));
+            }
+            if (ot == "li") {
+                int val = 1;
+                std::string csName = matchedCs;
+                if (!listStack.empty()) {
+                    if (am.has("value")) listStack.back().nextVal = std::atoi(am.get("value").c_str());
+                    val = listStack.back().nextVal;
+                    listStack.back().nextVal += listStack.back().step;
+                    if (csName.empty()) csName = listStack.back().csName;
+                }
+                auto dit = defs.find(csName);
+                if (dit != defs.end()) {
+                    std::string mk = formatCounter(dit->second, val);
+                    std::string newTag = tagStr;
+                    size_t ins = (newTag.size() >= 3 && newTag[newTag.size() - 2] == '/') ? (newTag.size() - 2) : (newTag.size() - 1);
+                    newTag.insert(ins, " data-mw-cs=\"1\"");
+                    out += newTag + "<span class=\"__mw-cs\" style=\"display:inline-block;margin-right:5px;\">" + escapeHtml(mk) + "</span>";
+                    anyInjected = true;
+                    if (selfClose) stack.pop_back();
+                    i = gt + 1;
+                    continue;
+                }
+            }
+            if (selfClose) stack.pop_back();
+            out += tagStr;
+            i = gt + 1;
+        } else {
+            size_t nextLt = work.find('<', i);
+            if (nextLt == std::string::npos) nextLt = work.size();
+            out.append(work, i, nextLt - i);
+            i = nextLt;
+        }
+    }
+    if (!anyInjected) return work;
+    std::string lout = toLowerASCII(out);
+    size_t headEnd = lout.find("</head>");
+    std::string hideRule = "<style>li[data-mw-cs=\"1\"]{list-style-type:none !important;list-style:none !important;}</style>";
+    if (headEnd != std::string::npos) out.insert(headEnd, hideRule);
+    else out = hideRule + out;
+    return out;
+}
+
+static std::string applyCssCaretAndTextEmphasis(const std::string& html) {
+    std::string lhtml = toLowerASCII(html);
+    bool hasCaret = (lhtml.find("caret-color") != std::string::npos);
+    bool hasTe = (lhtml.find("text-emphasis") != std::string::npos);
+    if (!hasCaret && !hasTe) return html;
+
+    auto expandTeShorthand = [](const std::string& valRaw) -> std::string {
+        std::string v = trimASCII(valRaw);
+        std::string st, col;
+        size_t i = 0;
+        while (i < v.size()) {
+            while (i < v.size() && std::isspace(static_cast<unsigned char>(v[i]))) ++i;
+            if (i >= v.size()) break;
+            size_t stp = i;
+            int pd = 0;
+            while (i < v.size()) {
+                if (v[i] == '(') ++pd;
+                else if (v[i] == ')' && pd > 0) --pd;
+                else if (pd == 0 && std::isspace(static_cast<unsigned char>(v[i]))) break;
+                ++i;
+            }
+            std::string tok = v.substr(stp, i - stp);
+            std::string lt = toLowerASCII(tok);
+            if (lt == "filled" || lt == "open" || lt == "dot" || lt == "circle" ||
+                lt == "double-circle" || lt == "triangle" || lt == "sesame" || lt == "none") {
+                if (!st.empty()) st.push_back(' ');
+                st += lt;
+            } else {
+                col = tok;
+            }
+        }
+        std::string out;
+        if (!st.empty()) out += "text-emphasis-style:" + st + ";";
+        if (!col.empty()) out += "text-emphasis-color:" + col + ";";
+        return out;
+    };
+
+    std::vector<std::pair<std::string, std::string>> caretRules;
+    std::function<std::string(const std::string&)> rewriteCss = [&](const std::string& css) -> std::string {
+        std::string outCss;
+        outCss.reserve(css.size() + 32);
+        size_t i = 0;
+        while (i < css.size()) {
+            size_t ps = skipCssWsAndComments(css, i);
+            outCss.append(css, i, ps - i);
+            if (ps >= css.size()) break;
+            size_t pe = findCssPreludeEnd(css, ps);
+            if (pe == std::string::npos) { outCss.append(css, ps, std::string::npos); break; }
+            std::string prelude = trimASCII(css.substr(ps, pe - ps));
+            if (css[pe] == ';') { outCss.append(css, ps, pe - ps + 1); i = pe + 1; continue; }
+            size_t closeB = findMatchingCssBrace(css, pe);
+            if (closeB == std::string::npos) { outCss.append(css, ps, std::string::npos); break; }
+            std::string body = css.substr(pe + 1, closeB - pe - 1);
+            if (!prelude.empty() && prelude[0] == '@') {
+                outCss += prelude + " {" + rewriteCss(body) + "}";
+            } else {
+                std::string newBody;
+                bool touched = false;
+                for (const auto& d : splitCssDeclarations(body)) {
+                    size_t cp = d.find(':');
+                    if (cp == std::string::npos) { newBody += d + ";"; continue; }
+                    std::string p = toLowerASCII(trimASCII(d.substr(0, cp)));
+                    std::string v = trimASCII(d.substr(cp + 1));
+                    if (p == "caret-color") {
+                        for (const auto& sel : splitCssTopLevelList(prelude)) {
+                            caretRules.push_back({trimASCII(sel), v});
+                        }
+                        newBody += d + ";";
+                    } else if (p == "text-emphasis") {
+                        std::string ex = expandTeShorthand(v);
+                        if (!ex.empty()) { newBody += ex; touched = true; }
+                        else newBody += d + ";";
+                    } else {
+                        newBody += d + ";";
+                    }
+                }
+                if (touched) outCss += prelude + " {" + newBody + "}";
+                else outCss.append(css, ps, closeB - ps + 1);
+            }
+            i = closeB + 1;
+        }
+        return outCss;
+    };
+
+    std::string work;
+    work.reserve(html.size() + 32);
+    size_t sp = 0;
+    while (sp < html.size()) {
+        size_t st = lhtml.find("<style", sp);
+        if (st == std::string::npos) { work.append(html, sp, html.size() - sp); break; }
+        size_t gt = html.find('>', st);
+        size_t en = (gt != std::string::npos) ? lhtml.find("</style>", gt + 1) : std::string::npos;
+        if (gt == std::string::npos || en == std::string::npos) { work.append(html, sp, html.size() - sp); break; }
+        work.append(html, sp, gt + 1 - sp);
+        work += rewriteCss(html.substr(gt + 1, en - (gt + 1)));
+        work.append(html, en, 8);
+        sp = en + 8;
+    }
+
+    if (!hasCaret && toLowerASCII(work).find("text-emphasis:") == std::string::npos) return work;
+
+    std::string out;
+    out.reserve(work.size() + 64);
+    std::vector<HtmlTagFrame> stack;
+    bool inRaw = false;
+    std::string rawTag;
+    size_t i = 0;
+    while (i < work.size()) {
+        if (work[i] == '<') {
+            if (work.compare(i, 4, "<!--") == 0) {
+                size_t ce = work.find("-->", i + 4);
+                if (ce == std::string::npos) { out.append(work, i, std::string::npos); break; }
+                out.append(work, i, ce + 3 - i);
+                i = ce + 3;
+                continue;
+            }
+            size_t gt = work.find('>', i + 1);
+            if (gt == std::string::npos) { out.append(work, i, std::string::npos); break; }
+            std::string tagStr = work.substr(i, gt - i + 1);
+            if (tagStr.size() >= 3 && tagStr[1] == '/') {
+                size_t ns = 2;
+                while (ns < tagStr.size() && std::isspace(static_cast<unsigned char>(tagStr[ns]))) ++ns;
+                size_t ne = ns;
+                while (ne < tagStr.size() && (std::isalnum(static_cast<unsigned char>(tagStr[ne])) || tagStr[ne] == '-' || tagStr[ne] == '_')) ++ne;
+                std::string ct = toLowerASCII(tagStr.substr(ns, ne - ns));
+                if (inRaw && ct == rawTag) { inRaw = false; rawTag.clear(); }
+                for (int k = static_cast<int>(stack.size()) - 1; k >= 0; --k) {
+                    if (stack[static_cast<size_t>(k)].tag == ct) { stack.resize(static_cast<size_t>(k)); break; }
+                }
+                out += tagStr;
+                i = gt + 1;
+                continue;
+            }
+            if (inRaw || (tagStr.size() >= 2 && (tagStr[1] == '!' || tagStr[1] == '?'))) {
+                out += tagStr;
+                i = gt + 1;
+                continue;
+            }
+            size_t ns = 1, ne = 1;
+            while (ne < tagStr.size() && (std::isalnum(static_cast<unsigned char>(tagStr[ne])) || tagStr[ne] == '-' || tagStr[ne] == '_')) ++ne;
+            std::string ot = toLowerASCII(tagStr.substr(ns, ne - ns));
+            bool selfClose = (tagStr.size() >= 3 && tagStr[tagStr.size() - 2] == '/') || isVoidHtmlTag(ot);
+            if (ot == "script" || ot == "style" || ot == "title") {
+                if (!selfClose) { inRaw = true; rawTag = ot; }
+                out += tagStr;
+                i = gt + 1;
+                continue;
+            }
+            svg::SvgAttrMap am = svg::parseTagAttrs(tagStr.substr(1, tagStr.size() - 2));
+            HtmlTagFrame f; f.tag = ot; f.id = am.get("id"); f.cls = am.get("class");
+            stack.push_back(f);
+            std::string caretVal;
+            for (const auto& cr : caretRules) {
+                if (matchSimpleSelectorOnStack(cr.first, stack)) caretVal = cr.second;
+            }
+            if (am.has("style")) {
+                std::string stStr = am.get("style");
+                std::string stLow = toLowerASCII(stStr);
+                if (stLow.find("caret-color") != std::string::npos) {
+                    for (const auto& d : splitCssDeclarations(stStr)) {
+                        size_t cp = d.find(':');
+                        if (cp != std::string::npos && toLowerASCII(trimASCII(d.substr(0, cp))) == "caret-color") {
+                            caretVal = trimASCII(d.substr(cp + 1));
+                        }
+                    }
+                }
+                if (stLow.find("text-emphasis:") != std::string::npos) {
+                    std::string newSt;
+                    for (const auto& d : splitCssDeclarations(stStr)) {
+                        size_t cp = d.find(':');
+                        if (cp != std::string::npos && toLowerASCII(trimASCII(d.substr(0, cp))) == "text-emphasis") {
+                            newSt += expandTeShorthand(d.substr(cp + 1));
+                        } else {
+                            newSt += d + ";";
+                        }
+                    }
+                    std::string ltag = toLowerASCII(tagStr);
+                    size_t stPos = ltag.find("style=");
+                    if (stPos != std::string::npos && stPos + 6 < tagStr.size()) {
+                        char q = tagStr[stPos + 6];
+                        if (q == '"' || q == '\'') {
+                            size_t qe = tagStr.find(q, stPos + 7);
+                            if (qe != std::string::npos) tagStr.replace(stPos + 7, qe - (stPos + 7), newSt);
+                        }
+                    }
+                }
+            }
+            if (!caretVal.empty() && (ot == "input" || ot == "textarea")) {
+                uint8_t cr = 0, cg = 0, cb = 0, ca = 255;
+                if (parseCssBackdropRgba(caretVal, cr, cg, cb, ca)) {
+                    size_t ins = (tagStr.size() >= 3 && tagStr[tagStr.size() - 2] == '/') ? (tagStr.size() - 2) : (tagStr.size() - 1);
+                    tagStr.insert(ins, " data-mw-caret=\"" + std::to_string(cr) + "," + std::to_string(cg) + "," + std::to_string(cb) + "\"");
+                }
+            }
+            if (ot == "textarea" && !selfClose) { inRaw = true; rawTag = "textarea"; }
+            if (selfClose) stack.pop_back();
+            out += tagStr;
+            i = gt + 1;
+        } else {
+            size_t nextLt = work.find('<', i);
+            if (nextLt == std::string::npos) nextLt = work.size();
+            out.append(work, i, nextLt - i);
+            i = nextLt;
+        }
+    }
+    return out;
+}
+
 static std::string preprocessHtmlCssForLitehtml(const std::string& html, int viewportW, int viewportH) {
     std::string lhtml = toLowerASCII(html);
     bool hasStyleTag = (lhtml.find("<style") != std::string::npos);
@@ -7114,6 +7643,8 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         lhtml.find("border-image") != std::string::npos ||
                         lhtml.find("tab-size") != std::string::npos ||
                         lhtml.find("scroll-snap-") != std::string::npos ||
+                        lhtml.find("caret-color") != std::string::npos ||
+                        lhtml.find("text-emphasis") != std::string::npos ||
                         hasCssColor4Syntax(lhtml));
     bool hasPrefMedia = (lhtml.find("prefers-") != std::string::npos ||
                          lhtml.find("forced-colors") != std::string::npos);
@@ -7121,6 +7652,7 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         lhtml.find("@layer") != std::string::npos ||
                         lhtml.find("@supports") != std::string::npos ||
                         lhtml.find("@container") != std::string::npos ||
+                        lhtml.find("@counter-style") != std::string::npos ||
                         lhtml.find("&") != std::string::npos ||
                         lhtml.find(":is(") != std::string::npos ||
                         lhtml.find(":where(") != std::string::npos ||
@@ -7290,8 +7822,14 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
     if (lhtml.find("tab-size") != std::string::npos) {
         work = applyCssTabSize(work);
     }
+    if (lhtml.find("@counter-style") != std::string::npos) {
+        work = applyCssCounterStyles(work);
+    }
     if (lhtml.find("::marker") != std::string::npos) {
         work = applyCssListMarkerPseudo(work);
+    }
+    if (lhtml.find("caret-color") != std::string::npos || lhtml.find("text-emphasis") != std::string::npos) {
+        work = applyCssCaretAndTextEmphasis(work);
     }
     if (lhtml.find("scroll-snap-type") != std::string::npos || lhtml.find("scroll-snap-align") != std::string::npos) {
         work = applyCssScrollSnapMarkers(work);
@@ -10159,6 +10697,11 @@ struct WebFontHandle {
     TTFontMetrics cachedMetrics;
     bool useTrueType = false;
     bool smallCaps = false;
+    bool hasTextEmphasis = false;
+    bool teFilled = true;
+    int teShape = 0; // 1=dot, 2=circle, 3=double-circle, 4=triangle, 5=sesame
+    bool hasTeColor = false;
+    RGBColor teColor{0, 0, 0};
 };
 
 struct SvgEntry {
@@ -10907,6 +11450,28 @@ public:
                     else if (u == "pt")         fh->ttSpec.letterSpacingPx = v * (96.0f / 72.0f);
                 }
             }
+        } else if (!descr.emphasis_style.empty()) {
+            std::string tes = toLowerASCII(trimASCII(descr.emphasis_style));
+            if (tes != "none") {
+                bool filled = (tes.find("open") == std::string::npos);
+                int shape = 0;
+                if (tes.find("double-circle") != std::string::npos) shape = 3;
+                else if (tes.find("circle") != std::string::npos) shape = 2;
+                else if (tes.find("triangle") != std::string::npos) shape = 4;
+                else if (tes.find("sesame") != std::string::npos) shape = 5;
+                else if (tes.find("dot") != std::string::npos || tes == "filled" || tes == "open") shape = 1;
+                if (shape > 0) {
+                    fh->hasTextEmphasis = true;
+                    fh->teFilled = filled;
+                    fh->teShape = shape;
+                    bool isInternal = (descr.emphasis_color.blue == 87 && (descr.emphasis_color.green == 77 || descr.emphasis_color.green == 78)) ||
+                                      (descr.emphasis_color.blue == 91 && descr.emphasis_color.green >= 77 && descr.emphasis_color.green <= 81);
+                    if (!isInternal && descr.emphasis_color.alpha > 0 && !descr.emphasis_color.is_current_color) {
+                        fh->hasTeColor = true;
+                        fh->teColor = {descr.emphasis_color.red, descr.emphasis_color.green, descr.emphasis_color.blue};
+                    }
+                }
+            }
         }
 
         // Classic bitmap fallback mapping
@@ -11201,6 +11766,47 @@ public:
                 }
                 if (fh->decorationLine & litehtml::text_decoration_line_overline) {
                     drawDecoLine(curSt.origin.v + static_cast<int>(std::lround(ly + 1.0f)));
+                }
+            }
+            if (fh->hasTextEmphasis && !inTextShadow) {
+                RGBColor mcol = (fh->hasTeColor && qd_.colorMode()) ? fh->teColor : col;
+                float cx = lx;
+                int my = curSt.origin.v + static_cast<int>(std::lround(ly - 2.0f));
+                for (size_t gi = 0; gi < tlen; ) {
+                    size_t next = gi + 1;
+                    while (next < tlen && (static_cast<unsigned char>(text[next]) & 0xC0) == 0x80) ++next;
+                    float gw = TrueTypeFonts::instance().measureText(fh->ttSpec, text + gi, next - gi);
+                    bool isWs = (next - gi == 1 && std::isspace(static_cast<unsigned char>(text[gi])));
+                    if (!isWs && gw > 0.5f) {
+                        int mx = curSt.origin.h + static_cast<int>(std::lround(cx + gw * 0.5f));
+                        auto put = [&](int px, int py) {
+                            if (px >= clipX0 && px < clipX1 && py >= clipY0 && py < clipY1) {
+                                blendPixelFast(qd_, px, py, mcol, effAlpha);
+                            }
+                        };
+                        if (fh->teShape == 1) {
+                            for (int dy = -1; dy <= 1; ++dy)
+                                for (int dx = -1; dx <= 1; ++dx)
+                                    if (fh->teFilled ? (dx * dx + dy * dy <= 2) : (std::abs(dx) + std::abs(dy) == 1)) put(mx + dx, my + dy);
+                        } else if (fh->teShape == 2 || fh->teShape == 3) {
+                            for (int dy = -2; dy <= 2; ++dy)
+                                for (int dx = -2; dx <= 2; ++dx) {
+                                    int d2 = dx * dx + dy * dy;
+                                    if (fh->teFilled ? (d2 <= 4) : (d2 >= 2 && d2 <= 5)) put(mx + dx, my + dy);
+                                }
+                            if (fh->teShape == 3) put(mx, my);
+                        } else if (fh->teShape == 4) {
+                            for (int dy = -2; dy <= 1; ++dy) {
+                                int hw = (dy + 2) / 2;
+                                for (int dx = -hw; dx <= hw; ++dx)
+                                    if (fh->teFilled || dy == 1 || std::abs(dx) == hw) put(mx + dx, my + dy);
+                            }
+                        } else {
+                            put(mx - 1, my - 2); put(mx, my - 1); put(mx, my); put(mx + 1, my + 1);
+                        }
+                    }
+                    cx += gw;
+                    gi = next;
                 }
             }
             if (modifiedClip) qd_.setClipRect(prevClip);
@@ -13227,6 +13833,15 @@ void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, liteh
     st.hasSelectionRange = true;
     st.focused = focused;
     st.checked = checked;
+    if (const char* dc = get_attr("data-mw-caret"); dc && *dc) {
+        int r0 = 0, g0 = 0, b0 = 0;
+        if (std::sscanf(dc, "%d,%d,%d", &r0, &g0, &b0) == 3) {
+            st.hasCaretColor = true;
+            st.caretColor = {static_cast<uint8_t>(std::clamp(r0, 0, 255)),
+                             static_cast<uint8_t>(std::clamp(g0, 0, 255)),
+                             static_cast<uint8_t>(std::clamp(b0, 0, 255))};
+        }
+    }
 
     // Extract author CSS styling so modern pages (Google search bar/buttons, Wikipedia, YouTube)
     // paint with Chromium-accurate backgrounds, rounded borders, transparent inputs, and fonts!
@@ -18877,7 +19492,77 @@ static const char* kWebApiPolyfillJS = R"JS(
   g.sessionStorage = makeStorage(true);
   g.btoa = function(s) { return g.__macweb_btoa(String(s)); };
   g.atob = function(s) { return g.__macweb_atob(String(s)); };
+  var _perfObservers = [];
+  function _notifyPerfObservers(entry) {
+    _perfObservers.forEach(function(obs) {
+      if (obs._types.indexOf(entry.entryType) >= 0) {
+        obs._queue.push(entry);
+        if (!obs._scheduled) {
+          obs._scheduled = true;
+          g.queueMicrotask(function() {
+            obs._scheduled = false;
+            if (!obs._queue.length || obs._disconnected) return;
+            var batch = obs._queue.splice(0, obs._queue.length);
+            var list = {
+              getEntries: function() { return batch.slice(); },
+              getEntriesByType: function(t) { return batch.filter(function(e) { return e.entryType === t; }); },
+              getEntriesByName: function(n, t) { return batch.filter(function(e) { return e.name === n && (!t || e.entryType === t); }); }
+            };
+            obs._cb(list, obs);
+          });
+        }
+      }
+    });
+  }
+  g.__notifyPerfObservers = _notifyPerfObservers;
   g.performance = { now: function() { return g.__macweb_perf_now(); } };
+  function PerformanceObserver(cb) {
+    if (typeof cb !== 'function') throw new TypeError('PerformanceObserver requires a callback');
+    this._cb = cb;
+    this._types = [];
+    this._queue = [];
+    this._scheduled = false;
+    this._disconnected = false;
+  }
+  PerformanceObserver.supportedEntryTypes = ['mark', 'measure', 'resource'];
+  PerformanceObserver.prototype.observe = function(opts) {
+    opts = opts || {};
+    var types = [];
+    if (Array.isArray(opts.entryTypes)) types = opts.entryTypes.slice();
+    else if (typeof opts.type === 'string') types = [opts.type];
+    this._types = types;
+    this._disconnected = false;
+    if (_perfObservers.indexOf(this) < 0) _perfObservers.push(this);
+    if (opts.buffered && g.performance && typeof g.performance.getEntries === 'function') {
+      var self = this;
+      g.performance.getEntries().forEach(function(e) {
+        if (self._types.indexOf(e.entryType) >= 0) self._queue.push(e);
+      });
+      if (this._queue.length && !this._scheduled) {
+        this._scheduled = true;
+        g.queueMicrotask(function() {
+          self._scheduled = false;
+          if (!self._queue.length || self._disconnected) return;
+          var batch = self._queue.splice(0, self._queue.length);
+          self._cb({
+            getEntries: function() { return batch.slice(); },
+            getEntriesByType: function(t) { return batch.filter(function(e) { return e.entryType === t; }); },
+            getEntriesByName: function(n, t) { return batch.filter(function(e) { return e.name === n && (!t || e.entryType === t); }); }
+          }, self);
+        });
+      }
+    }
+  };
+  PerformanceObserver.prototype.takeRecords = function() {
+    return this._queue.splice(0, this._queue.length);
+  };
+  PerformanceObserver.prototype.disconnect = function() {
+    this._disconnected = true;
+    this._queue.length = 0;
+    var idx = _perfObservers.indexOf(this);
+    if (idx >= 0) _perfObservers.splice(idx, 1);
+  };
+  g.PerformanceObserver = PerformanceObserver;
   g.queueMicrotask = function(fn) {
     if (typeof fn !== 'function') throw new TypeError('queueMicrotask callback must be a function');
     Promise.resolve().then(fn);
@@ -19752,6 +20437,7 @@ static const char* kWebApiPolyfillJS = R"JS(
       var detail = (opts && opts.detail !== undefined) ? g.structuredClone(opts.detail) : null;
       var e = mkEntry(name, 'mark', st, 0, detail);
       entries.push(e);
+      if (typeof g.__notifyPerfObservers === 'function') g.__notifyPerfObservers(e);
       return e;
     };
     perf.measure = function(name, startOrOpts, endMark) {
@@ -19774,6 +20460,7 @@ static const char* kWebApiPolyfillJS = R"JS(
       }
       var e = mkEntry(name, 'measure', start, end - start, detail);
       entries.push(e);
+      if (typeof g.__notifyPerfObservers === 'function') g.__notifyPerfObservers(e);
       return e;
     };
     function sorted(arr) { return arr.slice().sort(function(a, b) { return a.startTime - b.startTime; }); }
@@ -25862,6 +26549,323 @@ static const char* kWebApiPolyfillJS = R"JS(
       };
     }
 
+    // ===== ES2025 RegExp.escape() & Error.isError() =====
+    if (typeof RegExp.escape !== 'function') {
+      RegExp.escape = function(str) {
+        if (typeof str !== 'string') throw new TypeError('RegExp.escape requires a string');
+        if (!str.length) return '';
+        var out = '';
+        for (var i = 0; i < str.length; i++) {
+          var c = str.charCodeAt(i);
+          var ch = str.charAt(i);
+          if (i === 0 && ((c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A))) {
+            out += '\\x' + c.toString(16).padStart(2, '0');
+          } else if ('^$\\.*+?()[]{}|/'.indexOf(ch) >= 0) {
+            out += '\\' + ch;
+          } else if (ch === '\f') out += '\\f';
+          else if (ch === '\n') out += '\\n';
+          else if (ch === '\r') out += '\\r';
+          else if (ch === '\t') out += '\\t';
+          else if (ch === '\v') out += '\\v';
+          else if (',-=<>#&!%:;@~\'`" '.indexOf(ch) >= 0) out += '\\x' + c.toString(16).padStart(2, '0');
+          else out += ch;
+        }
+        return out;
+      };
+    }
+    if (typeof Error.isError !== 'function') {
+      Error.isError = function(val) {
+        if (!val || typeof val !== 'object') return false;
+        if (val instanceof Error) return true;
+        if (typeof g.DOMException === 'function' && val instanceof g.DOMException) return true;
+        var tag = Object.prototype.toString.call(val);
+        return tag === '[object Error]' || tag === '[object DOMException]';
+      };
+    }
+
+    // ===== Clean-Room Web Audio API =====
+    function _fftRadix2(re, im) {
+      var n = re.length;
+      for (var i = 1, j = 0; i < n; i++) {
+        var bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+          var tr = re[i]; re[i] = re[j]; re[j] = tr;
+          var ti = im[i]; im[i] = im[j]; im[j] = ti;
+        }
+      }
+      for (var len = 2; len <= n; len <<= 1) {
+        var ang = -2 * Math.PI / len;
+        var wlr = Math.cos(ang), wli = Math.sin(ang);
+        for (var k = 0; k < n; k += len) {
+          var wr = 1, wi = 0;
+          for (var m = 0; m < (len >> 1); m++) {
+            var uR = re[k + m], uI = im[k + m];
+            var vR = re[k + m + (len >> 1)] * wr - im[k + m + (len >> 1)] * wi;
+            var vI = re[k + m + (len >> 1)] * wi + im[k + m + (len >> 1)] * wr;
+            re[k + m] = uR + vR; im[k + m] = uI + vI;
+            re[k + m + (len >> 1)] = uR - vR; im[k + m + (len >> 1)] = uI - vI;
+            var nwr = wr * wlr - wi * wli;
+            wi = wr * wli + wi * wlr;
+            wr = nwr;
+          }
+        }
+      }
+    }
+    function AudioParam(defaultValue) {
+      this.defaultValue = Number(defaultValue) || 0;
+      this._value = this.defaultValue;
+      this._events = [];
+    }
+    Object.defineProperty(AudioParam.prototype, 'value', {
+      enumerable: true,
+      get: function() { return this._value; },
+      set: function(v) { this._value = Number(v); }
+    });
+    AudioParam.prototype.setValueAtTime = function(v, t) {
+      this._value = Number(v);
+      this._events.push({ type: 'set', v: this._value, t: Number(t) || 0 });
+      return this;
+    };
+    AudioParam.prototype.linearRampToValueAtTime = function(v, t) {
+      this._events.push({ type: 'lin', v: Number(v), t: Number(t) || 0 });
+      return this;
+    };
+    AudioParam.prototype.exponentialRampToValueAtTime = function(v, t) {
+      this._events.push({ type: 'exp', v: Math.max(1e-5, Number(v)), t: Number(t) || 0 });
+      return this;
+    };
+    AudioParam.prototype.setTargetAtTime = function(v, t, tc) {
+      this._value = Number(v);
+      this._events.push({ type: 'tgt', v: this._value, t: Number(t) || 0, tc: Number(tc) || 0.01 });
+      return this;
+    };
+    AudioParam.prototype.cancelScheduledValues = function() { this._events = []; return this; };
+
+    function AudioNode(ctx) {
+      this.context = ctx;
+      this._outputs = [];
+      this._inputs = [];
+      this.numberOfInputs = 1;
+      this.numberOfOutputs = 1;
+    }
+    AudioNode.prototype.connect = function(dest) {
+      if (dest && this._outputs.indexOf(dest) < 0) {
+        this._outputs.push(dest);
+        if (dest._inputs && dest._inputs.indexOf(this) < 0) dest._inputs.push(this);
+      }
+      return dest;
+    };
+    AudioNode.prototype.disconnect = function(dest) {
+      if (!dest) {
+        var self = this;
+        this._outputs.forEach(function(d) {
+          if (d._inputs) { var idx = d._inputs.indexOf(self); if (idx >= 0) d._inputs.splice(idx, 1); }
+        });
+        this._outputs = [];
+      } else {
+        var o = this._outputs.indexOf(dest);
+        if (o >= 0) this._outputs.splice(o, 1);
+        if (dest._inputs) { var k = dest._inputs.indexOf(this); if (k >= 0) dest._inputs.splice(k, 1); }
+      }
+    };
+    AudioNode.prototype._pullSamples = function(out, startSample) {
+      var n = out.length;
+      for (var i = 0; i < n; i++) out[i] = 0;
+      if (!this._inputs.length) return;
+      var tmp = new Float32Array(n);
+      for (var j = 0; j < this._inputs.length; j++) {
+        this._inputs[j]._pullSamples(tmp, startSample);
+        for (var k = 0; k < n; k++) out[k] += tmp[k];
+      }
+    };
+
+    function AudioBuffer(opts) {
+      opts = opts || {};
+      this.numberOfChannels = Math.max(1, Number(opts.numberOfChannels) || 1);
+      this.length = Math.max(1, Number(opts.length) || 1);
+      this.sampleRate = Number(opts.sampleRate) || 44100;
+      this.duration = this.length / this.sampleRate;
+      this._ch = [];
+      for (var c = 0; c < this.numberOfChannels; c++) this._ch.push(new Float32Array(this.length));
+    }
+    AudioBuffer.prototype.getChannelData = function(ch) { return this._ch[ch] || this._ch[0]; };
+    AudioBuffer.prototype.copyFromChannel = function(dest, ch, startInCh) {
+      var src = this.getChannelData(ch), st = Number(startInCh) || 0;
+      for (var i = 0; i < dest.length && st + i < src.length; i++) dest[i] = src[st + i];
+    };
+    AudioBuffer.prototype.copyToChannel = function(src, ch, startInCh) {
+      var dest = this.getChannelData(ch), st = Number(startInCh) || 0;
+      for (var i = 0; i < src.length && st + i < dest.length; i++) dest[st + i] = src[i];
+    };
+    g.AudioBuffer = AudioBuffer;
+
+    function OscillatorNode(ctx) {
+      AudioNode.call(this, ctx);
+      this.numberOfInputs = 0;
+      this.type = 'sine';
+      this.frequency = new AudioParam(440);
+      this.detune = new AudioParam(0);
+      this._started = false;
+      this._stopped = false;
+    }
+    OscillatorNode.prototype = Object.create(AudioNode.prototype);
+    OscillatorNode.prototype.start = function() { this._started = true; this._stopped = false; };
+    OscillatorNode.prototype.stop = function() { this._stopped = true; };
+    OscillatorNode.prototype._pullSamples = function(out, startSample) {
+      var n = out.length;
+      if (!this._started || this._stopped) { for (var z = 0; z < n; z++) out[z] = 0; return; }
+      var sr = this.context.sampleRate || 44100;
+      var freq = this.frequency.value * Math.pow(2, this.detune.value / 1200);
+      var tp = this.type;
+      for (var i = 0; i < n; i++) {
+        var t = (startSample + i) / sr;
+        var ph = (t * freq) % 1;
+        if (ph < 0) ph += 1;
+        if (tp === 'square') out[i] = ph < 0.5 ? 1 : -1;
+        else if (tp === 'sawtooth') out[i] = 2 * ph - 1;
+        else if (tp === 'triangle') out[i] = 4 * Math.abs(ph - 0.5) - 1;
+        else out[i] = Math.sin(2 * Math.PI * ph);
+      }
+    };
+
+    function GainNode(ctx) {
+      AudioNode.call(this, ctx);
+      this.gain = new AudioParam(1.0);
+    }
+    GainNode.prototype = Object.create(AudioNode.prototype);
+    GainNode.prototype._pullSamples = function(out, startSample) {
+      AudioNode.prototype._pullSamples.call(this, out, startSample);
+      var gv = this.gain.value;
+      for (var i = 0; i < out.length; i++) out[i] *= gv;
+    };
+
+    function AudioBufferSourceNode(ctx) {
+      AudioNode.call(this, ctx);
+      this.numberOfInputs = 0;
+      this.buffer = null;
+      this.loop = false;
+      this.playbackRate = new AudioParam(1.0);
+      this._started = false;
+      this._stopped = false;
+      this._offset = 0;
+    }
+    AudioBufferSourceNode.prototype = Object.create(AudioNode.prototype);
+    AudioBufferSourceNode.prototype.start = function(when, offset) {
+      this._started = true; this._stopped = false; this._offset = Number(offset) || 0;
+    };
+    AudioBufferSourceNode.prototype.stop = function() { this._stopped = true; };
+    AudioBufferSourceNode.prototype._pullSamples = function(out, startSample) {
+      var n = out.length;
+      if (!this._started || this._stopped || !this.buffer) { for (var z = 0; z < n; z++) out[z] = 0; return; }
+      var ch = this.buffer.getChannelData(0);
+      var len = ch.length, rate = this.playbackRate.value;
+      var st = Math.floor(this._offset * this.buffer.sampleRate) + startSample;
+      for (var i = 0; i < n; i++) {
+        var idx = Math.floor((st + i) * rate);
+        if (this.loop && len > 0) idx = ((idx % len) + len) % len;
+        out[i] = (idx >= 0 && idx < len) ? ch[idx] : 0;
+      }
+    };
+
+    function AnalyserNode(ctx) {
+      AudioNode.call(this, ctx);
+      this._fftSize = 2048;
+      this.minDecibels = -100;
+      this.maxDecibels = -30;
+      this.smoothingTimeConstant = 0.8;
+    }
+    AnalyserNode.prototype = Object.create(AudioNode.prototype);
+    Object.defineProperty(AnalyserNode.prototype, 'fftSize', {
+      enumerable: true,
+      get: function() { return this._fftSize; },
+      set: function(v) {
+        var n = Number(v);
+        if (n >= 32 && n <= 32768 && (n & (n - 1)) === 0) this._fftSize = n;
+      }
+    });
+    Object.defineProperty(AnalyserNode.prototype, 'frequencyBinCount', {
+      enumerable: true,
+      get: function() { return this._fftSize >> 1; }
+    });
+    AnalyserNode.prototype.getFloatTimeDomainData = function(arr) {
+      if (!arr || !arr.length) return;
+      var sr = this.context.sampleRate || 44100;
+      var start = Math.floor(this.context.currentTime * sr);
+      var tmp = new Float32Array(arr.length);
+      this._pullSamples(tmp, start);
+      for (var i = 0; i < arr.length; i++) arr[i] = tmp[i];
+    };
+    AnalyserNode.prototype.getByteTimeDomainData = function(arr) {
+      if (!arr || !arr.length) return;
+      var tmp = new Float32Array(arr.length);
+      this.getFloatTimeDomainData(tmp);
+      for (var i = 0; i < arr.length; i++) {
+        arr[i] = Math.max(0, Math.min(255, Math.round(128 + tmp[i] * 127)));
+      }
+    };
+    AnalyserNode.prototype._computeFftDb = function(bins) {
+      var n = Math.min(this._fftSize, 1024);
+      var time = new Float32Array(n);
+      this.getFloatTimeDomainData(time);
+      var re = new Float32Array(n), im = new Float32Array(n);
+      for (var i = 0; i < n; i++) {
+        var win = 0.5 * (1 - Math.cos(2 * Math.PI * i / (n - 1)));
+        re[i] = time[i] * win;
+      }
+      _fftRadix2(re, im);
+      var half = n >> 1;
+      var out = new Float32Array(bins);
+      for (var b = 0; b < bins; b++) {
+        var src = Math.min(half - 1, Math.floor(b * half / Math.max(1, bins)));
+        var mag = Math.hypot(re[src], im[src]) / (half * 0.5);
+        out[b] = (mag > 1e-10) ? (20 * Math.log10(mag)) : -160;
+      }
+      return out;
+    };
+    AnalyserNode.prototype.getFloatFrequencyData = function(arr) {
+      if (!arr || !arr.length) return;
+      var db = this._computeFftDb(arr.length);
+      for (var i = 0; i < arr.length; i++) arr[i] = db[i];
+    };
+    AnalyserNode.prototype.getByteFrequencyData = function(arr) {
+      if (!arr || !arr.length) return;
+      var db = this._computeFftDb(arr.length);
+      var span = Math.max(1e-3, this.maxDecibels - this.minDecibels);
+      for (var i = 0; i < arr.length; i++) {
+        var norm = (db[i] - this.minDecibels) / span;
+        arr[i] = Math.max(0, Math.min(255, Math.round(norm * 255)));
+      }
+    };
+
+    function AudioContext() {
+      this.sampleRate = 44100;
+      this.state = 'running';
+      this._t0 = g.__macweb_perf_now();
+      this.destination = new AudioNode(this);
+      this.destination.numberOfOutputs = 0;
+    }
+    Object.defineProperty(AudioContext.prototype, 'currentTime', {
+      enumerable: true,
+      get: function() { return Math.max(0, (g.__macweb_perf_now() - this._t0) / 1000); }
+    });
+    AudioContext.prototype.resume = function() { this.state = 'running'; return Promise.resolve(); };
+    AudioContext.prototype.suspend = function() { this.state = 'suspended'; return Promise.resolve(); };
+    AudioContext.prototype.close = function() { this.state = 'closed'; return Promise.resolve(); };
+    AudioContext.prototype.createOscillator = function() { return new OscillatorNode(this); };
+    AudioContext.prototype.createGain = function() { return new GainNode(this); };
+    AudioContext.prototype.createAnalyser = function() { return new AnalyserNode(this); };
+    AudioContext.prototype.createBuffer = function(ch, len, sr) {
+      return new AudioBuffer({ numberOfChannels: ch, length: len, sampleRate: sr || this.sampleRate });
+    };
+    AudioContext.prototype.createBufferSource = function() { return new AudioBufferSourceNode(this); };
+    AudioContext.prototype.decodeAudioData = function() {
+      return Promise.resolve(this.createBuffer(2, 1024, this.sampleRate));
+    };
+    g.AudioContext = AudioContext;
+    g.webkitAudioContext = AudioContext;
+
     if (typeof g.URL === 'function') {
       g.URL.canParse = function(url, base) {
         try {
@@ -31254,6 +32258,9 @@ void WebEngine::loadHtml(const std::string& url, const std::string& html, bool r
     currentUrl_ = url;
     pageTitle_ = url;
     hoveredUrl_.clear();
+    hoveredTitle_.clear();
+    hoveredVpX_ = -1;
+    hoveredVpY_ = -1;
     overSelectableText_ = false;
     scrollY_ = 0;
     jsFallbackActive_ = false;
@@ -32608,6 +33615,25 @@ int WebEngine::findFragmentY(const std::string& fragment) const {
     return -1;
 }
 
+std::string WebEngine::tooltipAt(int vx, int vy) const {
+    if (!doc_ || !doc_->root_render() || !container_) return {};
+    int docX = vx;
+    int docY = vy + scrollY_;
+    auto hit = doc_->root_render()->get_element_by_point(
+        litehtml::pixel_t(docX), litehtml::pixel_t(docY),
+        litehtml::pixel_t(vx), litehtml::pixel_t(vy),
+        litehtml::pixel_t(docX), litehtml::pixel_t(docY), nullptr);
+    auto cur = hit;
+    while (cur) {
+        if (!cur->is_text()) {
+            const char* ti = cur->get_attr("title");
+            if (ti && *ti) return std::string(ti);
+        }
+        cur = cur->parent();
+    }
+    return {};
+}
+
 std::string WebEngine::cursorAt(int vx, int vy) const {
     if (!doc_ || !doc_->root_render() || vx < 0 || vy < 0) return "default";
     int docX = vx;
@@ -33294,6 +34320,41 @@ void WebEngine::render(const MacRect& viewport, bool drawScrollbar) {
                 curY += kRowH;
             }
         }
+    }
+
+    // Classic cream-yellow rounded hover tooltip pill for [title] / <abbr title>
+    if (!hoveredTitle_.empty() && hoveredVpX_ >= 0 && hoveredVpY_ >= 0) {
+        std::string tip = hoveredTitle_;
+        if (tip.size() > 72) tip = tip.substr(0, 69) + "...";
+        int tw = BitmapFonts::stringWidth(FONT_GENEVA, tip);
+        int th = BitmapFonts::lineHeight(FONT_GENEVA);
+        int padX = 7, padY = 4;
+        int boxW = std::min(std::max(24, contentVp.width() - 8), tw + padX * 2);
+        int boxH = th + padY * 2;
+        int tx = hoveredVpX_ + 12;
+        int ty = hoveredVpY_ + 18;
+        if (tx + boxW > contentVp.right - 4) tx = std::max<int>(contentVp.left + 4, contentVp.right - 4 - boxW);
+        if (ty + boxH > contentVp.bottom - 4) ty = std::max<int>(contentVp.top + 4, hoveredVpY_ - boxH - 6);
+        MacRect tipR{static_cast<int16_t>(ty), static_cast<int16_t>(tx),
+                     static_cast<int16_t>(ty + boxH), static_cast<int16_t>(tx + boxW)};
+        MacRect shR{static_cast<int16_t>(ty + 2), static_cast<int16_t>(tx + 2),
+                    static_cast<int16_t>(ty + boxH + 2), static_cast<int16_t>(tx + boxW + 2)};
+        if (qd_.colorMode()) {
+            qd_.fillRectRGB(shR, {168, 164, 140});
+            qd_.fillRectRGB(tipR, {255, 250, 205});
+            qd_.setForeColor({104, 96, 52});
+            qd_.frameRect(tipR);
+            qd_.setForeColor({24, 24, 24});
+        } else {
+            qd_.fillRect(tipR, QuickDraw::PAT_WHITE);
+            qd_.setForeColor({0, 0, 0});
+            qd_.frameRect(tipR);
+        }
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txFace = STYLE_PLAIN;
+        qd_.state().txMode = srcOr;
+        qd_.drawStringAt(static_cast<int16_t>(tx + padX),
+                         static_cast<int16_t>(ty + padY + BitmapFonts::fontAscent(FONT_GENEVA)), tip);
     }
 
     qd_.state() = saved;
@@ -34443,8 +35504,11 @@ bool WebEngine::handleMouseMove(int vx, int vy, const MacRect& viewport, bool ha
     int sbW = hasScrollbar ? 16 : 0;
     int contentW = std::max(40, viewport.width() - sbW);
     if (!doc_ || !doc_->root_render() || vx < 0 || vy < 0 || vx >= contentW || vy >= viewport.height()) {
-        bool changed = !hoveredUrl_.empty() || overSelectableText_;
+        bool changed = !hoveredUrl_.empty() || !hoveredTitle_.empty() || overSelectableText_;
         hoveredUrl_.clear();
+        hoveredTitle_.clear();
+        hoveredVpX_ = -1;
+        hoveredVpY_ = -1;
         overSelectableText_ = false;
         return changed;
     }
@@ -34456,6 +35520,7 @@ bool WebEngine::handleMouseMove(int vx, int vy, const MacRect& viewport, bool ha
                         litehtml::pixel_t(vx), litehtml::pixel_t(vy), onRedraw);
 
     std::string nextHref;
+    std::string nextTitle;
     auto hit = doc_->root_render()->get_element_by_point(
         litehtml::pixel_t(docX), litehtml::pixel_t(docY),
         litehtml::pixel_t(vx), litehtml::pixel_t(vy),
@@ -34463,14 +35528,18 @@ bool WebEngine::handleMouseMove(int vx, int vy, const MacRect& viewport, bool ha
     auto cur = hit;
     while (cur) {
         if (!cur->is_text()) {
-            const char* tn = cur->get_tagName();
-            if (tn && toLowerASCII(tn) == "a") {
-                const char* href = cur->get_attr("href");
-                if (href && *href) {
-                    nextHref = HttpClient::resolveUrl(currentUrl_, href);
-                    break;
+            if (nextTitle.empty()) {
+                const char* ti = cur->get_attr("title");
+                if (ti && *ti) nextTitle = ti;
+            }
+            if (nextHref.empty()) {
+                const char* tn = cur->get_tagName();
+                if (tn && toLowerASCII(tn) == "a") {
+                    const char* href = cur->get_attr("href");
+                    if (href && *href) nextHref = HttpClient::resolveUrl(currentUrl_, href);
                 }
             }
+            if (!nextHref.empty() && !nextTitle.empty()) break;
         }
         cur = cur->parent();
     }
@@ -34513,9 +35582,13 @@ bool WebEngine::handleMouseMove(int vx, int vy, const MacRect& viewport, bool ha
         }
     }
     overSelectableText_ = nextOverText;
+    bool movedTip = (!nextTitle.empty() && (vx != hoveredVpX_ || vy != hoveredVpY_));
+    hoveredVpX_ = vx;
+    hoveredVpY_ = vy;
 
-    if (nextHref != hoveredUrl_) {
+    if (nextHref != hoveredUrl_ || nextTitle != hoveredTitle_ || movedTip) {
         hoveredUrl_ = std::move(nextHref);
+        hoveredTitle_ = std::move(nextTitle);
         return true;
     }
     return hoverRedraw;

@@ -67,7 +67,9 @@ enum class DeskWinKind {
     LabelsCP,          // Mac OS 7.5.5 Labels control panel (7 custom names & colors)
     NumbersCP,         // Mac OS 7.5.5 Numbers control panel (region/decimal/currency/units)
     StartupItems,      // Mac OS 7.5.5 Startup Items auto-launch manager
-    ColorCP            // Mac OS 7.5.5 Color control panel (highlight & window tint)
+    ColorCP,           // Mac OS 7.5.5 Color control panel (highlight & window tint)
+    DesktopPatterns,   // Mac OS 7.5.5 Desktop Patterns Gallery (12 color 8x8 tileable patterns)
+    SpeechCP           // Mac OS 7.5.5 Speech control panel (PlainTalk voice, rate, talking alerts)
 };
 
 struct PrintJobInfo {
@@ -295,7 +297,7 @@ public:
     const std::vector<MountedVolume>& mountedVolumes() const { return mountedVolumes_; }
     bool isContextMenuOpen() const { return contextMenu_.open; }
     int desktopPattern() const { return deskPatternIdx_; }
-    void setDesktopPattern(int idx) { deskPatternIdx_ = ((idx % 16) + 16) % 16; useCustomDesktopPattern_ = false; render(); }
+    void setDesktopPattern(int idx) { deskPatternIdx_ = ((idx % 16) + 16) % 16; useCustomDesktopPattern_ = false; useDesktopPatternPreset_ = false; render(); }
     bool isUsingCustomDesktopPattern() const { return useCustomDesktopPattern_; }
     std::string customDesktopPatternHex() const;
     bool setCustomDesktopPatternHex(const std::string& hex);
@@ -492,6 +494,8 @@ public:
     void setViewShowDate(bool v) { viewShowDate_ = v; dirty_ = true; }
     bool viewSnapToGrid() const { return viewSnapToGrid_; }
     void setViewSnapToGrid(bool v) { viewSnapToGrid_ = v; dirty_ = true; }
+    bool confirmEmptyTrashEnabled() const { return confirmEmptyTrash_; }
+    void setConfirmEmptyTrashEnabled(bool v) { confirmEmptyTrash_ = v; dirty_ = true; }
     bool viewSmallIcons() const { return viewSmallIcons_; }
     void setViewSmallIcons(bool v) { viewSmallIcons_ = v; dirty_ = true; }
     bool viewCalcFolderSizes() const { return viewCalcFolderSizes_; }
@@ -873,6 +877,27 @@ public:
     // Embedded MacWeb 7.5 Reopen Closed Tab (Cmd+Shift+T)
     bool reopenClosedWebTab();
     size_t closedWebTabCount() const { return webClosedTabs_.size(); }
+
+    // Mac OS 7.5.5 Desktop Patterns Gallery (12 clean-room multi-color 8x8 tileable patterns)
+    void openDesktopPatterns();
+    static constexpr int desktopPatternPresetCount() { return 12; }
+    int desktopPatternPresetIndex() const { return desktopPatternPresetIdx_; }
+    int desktopPatternBrowserIndex() const { return patternBrowserIdx_; }
+    static const char* desktopPatternPresetNameAt(int idx);
+    std::string desktopPatternPresetName() const;
+    void setDesktopPatternPreset(int idx);
+    bool setDesktopPatternPresetByName(const std::string& name);
+    bool isUsingDesktopPatternPreset() const { return useDesktopPatternPreset_; }
+
+    // Mac OS 7.5.5 Speech Control Panel (PlainTalk Voice, Speaking Rate & Talking Alerts)
+    void openSpeechPanel();
+    int speechRateWpm() const { return speechRate_; }
+    void setSpeechRateWpm(int wpm);
+    bool speakAlertsEnabled() const { return speakAlerts_; }
+    void setSpeakAlertsEnabled(bool on) { speakAlerts_ = on; dirty_ = true; }
+    void setSimpleTextVoiceByName(const std::string& name);
+    bool testSpeechVoice();
+    int spokenAlertCount() const { return spokenAlertCount_; }
 
     // Mac OS 7.5.5 Color Control Panel (Highlight & Window tint + WindowShade sound toggle)
     void openColorPanel();
@@ -1281,6 +1306,18 @@ private:
     std::string highlightColorName_ = "Sky Blue";
     std::string windowColorName_ = "Platinum";
     bool windowShadeSoundEnabled_ = true;
+
+    // Desktop Patterns Gallery state
+    bool useDesktopPatternPreset_ = false;
+    int desktopPatternPresetIdx_ = 0;
+    int patternBrowserIdx_ = 0;
+    bool confirmEmptyTrash_ = true;
+
+    // Speech control panel state
+    int speechRate_ = 180;
+    bool speakAlerts_ = false;
+    bool dragSpeechRateSlider_ = false;
+    int spokenAlertCount_ = 0;
     bool webHistoryOpen_ = false;
     int webHistoryHover_ = -1;
     std::string lastPPCRequest_;
@@ -1566,6 +1603,12 @@ private:
     void handleStartupItemsClick(const DeskWindow& w, int lx, int ly);
     void renderColorPanel(const DeskWindow& w);
     void handleColorPanelClick(const DeskWindow& w, int lx, int ly);
+    void renderDesktopPatterns(const DeskWindow& w);
+    void handleDesktopPatternsClick(const DeskWindow& w, int lx, int ly);
+    void handleDesktopPatternsKey(uint8_t ascii, int keyCode);
+    void renderSpeechPanel(const DeskWindow& w);
+    void handleSpeechPanelClick(const DeskWindow& w, int lx, int ly);
+    void updateSpeechRateSliderAt(int lx);
     bool printableSourceForTopWindow(std::string& docName, std::string& source, int& pages) const;
     void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);
     void renderScreenSaverCP(const DeskWindow& w);

@@ -45,6 +45,8 @@ struct WidgetPaintState {
     int borderRadius = 0;
     bool hasTextColor = false;
     RGBColor textColor{0, 0, 0};
+    bool hasCaretColor = false;
+    RGBColor caretColor{0, 0, 0};
     float fontSizePx = 13.0f;
 };
 

@@ -1115,6 +1115,14 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     guideCoachRect_ = {0, 0, 0, 0};
     textFace_ = 0;
     speechVoice_ = 0;
+    speechRate_ = 180;
+    speakAlerts_ = false;
+    dragSpeechRateSlider_ = false;
+    spokenAlertCount_ = 0;
+    useDesktopPatternPreset_ = false;
+    desktopPatternPresetIdx_ = 0;
+    patternBrowserIdx_ = 0;
+    confirmEmptyTrash_ = true;
     speakingTicks_ = 0;
     lastSpokenText_.clear();
     textFindOpen_ = false;
@@ -1183,6 +1191,7 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     dragIconStartX_ = 0;
     dragIconStartY_ = 0;
     dragAlertVolSlider_ = false;
+    dragSpeechRateSlider_ = false;
     dragFinderWinId_ = -1;
     dragFinderItemIdx_ = -1;
     dragFinderStartX_ = 0;
@@ -1262,6 +1271,7 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     hdItems_.push_back(mkHD("Life (PPC)",       3, "ppc:life",       fourCC("APPL"), fourCC("LIFE"), 131072, false));
     hdItems_.push_back(mkHD("3D Solid (PPC)",   3, "ppc:cube3d",     fourCC("APPL"), fourCC("CU3D"), 131072, false));
     hdItems_.push_back(mkHD("Plasma & Fire (PPC)", 3, "ppc:plasma",  fourCC("APPL"), fourCC("PLSM"), 131072, false));
+    hdItems_.push_back(mkHD("Particle Physics (PPC)", 3, "ppc:particles", fourCC("APPL"), fourCC("PRTC"), 131072, false));
 
     webUrlInput_ = "about:home";
     webUrlCursor_ = webUrlInput_.size();
@@ -1436,7 +1446,7 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
         case DeskWinKind::JigsawPuzzle:
             return hi ? MacRect{80, 440, 376, 808} : MacRect{34, 72, 316, 440};
         case DeskWinKind::Launcher:
-            return hi ? MacRect{150, 480, 462, 852} : MacRect{36, 70, 338, 442};
+            return hi ? MacRect{110, 480, 502, 852} : MacRect{26, 70, 336, 442};
         case DeskWinKind::SimpleSound:
             return hi ? MacRect{86, 140, 370, 524} : MacRect{32, 64, 316, 448};
         case DeskWinKind::DiskFirstAid:
@@ -1486,6 +1496,10 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             return hi ? MacRect{96, 520, 376, 892} : MacRect{36, 70, 316, 442};
         case DeskWinKind::ColorCP:
             return hi ? MacRect{64, 34, 376, 466} : MacRect{28, 36, 332, 468};
+        case DeskWinKind::DesktopPatterns:
+            return hi ? MacRect{76, 48, 396, 476} : MacRect{22, 24, 342, 452};
+        case DeskWinKind::SpeechCP:
+            return hi ? MacRect{96, 496, 386, 896} : MacRect{32, 56, 322, 456};
         case DeskWinKind::Calculator: {
             int16_t cw = calcTapeOpen_ ? 312 : 126;
             return {66, 330, 260, static_cast<int16_t>(330 + cw)};
@@ -1507,7 +1521,7 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             }
             return {38, 32, 312, 476};
         case DeskWinKind::SystemFolder:
-            return hi ? MacRect{96, 92, 318, 516} : MacRect{62, 42, 272, 466};
+            return hi ? MacRect{96, 48, 318, 572} : MacRect{62, 6, 272, 506};
         case DeskWinKind::KeyCaps:
             return hi ? MacRect{110, 180, 286, 540} : MacRect{76, 76, 252, 436};
         case DeskWinKind::AlarmClock:
@@ -1912,7 +1926,8 @@ bool MacDesktop::launchBuiltin68kApp(const std::string& id) {
         id == "raytrace-ppc" || id == "raytrace" || id == "raytracer-ppc" || id == "raytracer" ||
         id == "synth-ppc" || id == "synth" || id == "life-ppc" || id == "life" ||
         id == "cube3d-ppc" || id == "cube3d" || id == "3d-ppc" ||
-        id == "plasma-ppc" || id == "plasma") {
+        id == "plasma-ppc" || id == "plasma" ||
+        id == "particles-ppc" || id == "particles") {
         return launchBuiltinPPCApp(id);
     }
     bootPhase_ = 2;
@@ -2042,6 +2057,25 @@ bool MacDesktop::launchBuiltinPPCApp(const std::string& id) {
             showToast("Launched PowerPC native 32-bit Plasma & Fire (PPC).");
         } else {
             showToast(err.empty() ? "Failed to launch Plasma & Fire (PPC)." : ("Plasma & Fire (PPC): " + err));
+        }
+        return ok;
+    }
+    if (id == "particles-ppc" || id == "particles") {
+        lastPPCRequest_ = "particles-ppc";
+        bootPhase_ = 2;
+        if (tb_.isAppRunning()) tb_.stopApplication();
+        ppcTb_.setAudio(tb_.audio());
+        ppcTb_.setWebEngine(&tb_.webEngine());
+        if (!vfsPersistDir_.empty()) {
+            ppcTb_.vfs().setHostPersistDir(vfsPersistDir_);
+        }
+        std::string err;
+        bool ok = ppcTb_.launchDemo("particles-ppc", err);
+        if (ok) {
+            recordRecentApp({"Particle Physics (PPC)", "builtin_ppc", "particles-ppc", -1, -1, -1});
+            showToast("Launched PowerPC native 32-bit Particle Physics (PPC).");
+        } else {
+            showToast(err.empty() ? "Failed to launch Particle Physics (PPC)." : ("Particle Physics (PPC): " + err));
         }
         return ok;
     }
@@ -3542,6 +3576,12 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
             break;
         case DeskWinKind::ColorCP:
             renderColorPanel(w);
+            break;
+        case DeskWinKind::DesktopPatterns:
+            renderDesktopPatterns(w);
+            break;
+        case DeskWinKind::SpeechCP:
+            renderSpeechPanel(w);
             break;
     }
 
@@ -5179,12 +5219,14 @@ void MacDesktop::renderSystemFolder(const DeskWindow& w) {
     if (height >= 200) {
         int16_t by0 = static_cast<int16_t>(height - 22);
         int16_t by1 = static_cast<int16_t>(height - 4);
-        qd_.drawButton({by0, 10,  by1, 68},  "TCP/IP",  false);
-        qd_.drawButton({by0, 73,  by1, 131}, "Labels",  false);
-        qd_.drawButton({by0, 136, by1, 202}, "Numbers", false);
-        qd_.drawButton({by0, 207, by1, 271}, "Startup", false);
-        qd_.drawButton({by0, 276, by1, 338}, "Energy",  false);
-        qd_.drawButton({by0, 343, by1, static_cast<int16_t>(std::max(412, width - 10))}, "Sharing", false);
+        qd_.drawButton({by0, 10,  by1, 66},  "TCP/IP",   false);
+        qd_.drawButton({by0, 70,  by1, 124}, "Labels",   false);
+        qd_.drawButton({by0, 128, by1, 190}, "Numbers",  false);
+        qd_.drawButton({by0, 194, by1, 250}, "Startup",  false);
+        qd_.drawButton({by0, 254, by1, 308}, "Energy",   false);
+        qd_.drawButton({by0, 312, by1, 368}, "Sharing",  false);
+        qd_.drawButton({by0, 372, by1, 434}, "Patterns", false);
+        qd_.drawButton({by0, 438, by1, static_cast<int16_t>(std::max(490, width - 10))}, "Speech", false);
     }
 }
 
@@ -5253,7 +5295,7 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
                 qd_.fillRect(r, QuickDraw::pattern(i));
             }
             qd_.frameRect(r);
-            if (!useCustomDesktopPattern_ && i == deskPatternIdx_) {
+            if (!useCustomDesktopPattern_ && !useDesktopPatternPreset_ && i == deskPatternIdx_) {
                 qd_.frameRect({static_cast<int16_t>(r.top - 2), static_cast<int16_t>(r.left - 2),
                                static_cast<int16_t>(r.bottom + 2), static_cast<int16_t>(r.right + 2)});
             }
@@ -5336,7 +5378,10 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
         qd_.state().txFont = FONT_MONACO;
         qd_.drawStringAt(196, 170, customDesktopPatternHex());
         qd_.state().txFont = FONT_GENEVA;
-        qd_.drawStringAt(196, 188, useCustomDesktopPattern_ ? "Active: Custom 8x8" : ("Preset #" + std::to_string(deskPatternIdx_ + 1)));
+        qd_.drawStringAt(196, 188, useDesktopPatternPreset_ ? ("Preset: " + desktopPatternPresetName())
+                                 : (useCustomDesktopPattern_ ? "Active: Custom 8x8" : ("Preset #" + std::to_string(deskPatternIdx_ + 1))));
+        qd_.drawButton({130, 326, 152, static_cast<int16_t>(std::min(width - 10, 434))}, "Patterns...", false);
+        qd_.drawButton({158, 326, 180, static_cast<int16_t>(std::min(width - 10, 434))}, "Speech...", false);
 
         qd_.moveTo(10, 204); qd_.lineTo(static_cast<int16_t>(width - 12), 204);
         qd_.drawCheckbox(14, 212, "Color Macintosh", qd_.colorMode());
@@ -5491,6 +5536,7 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
         qd_.state().txFont = FONT_CHICAGO;
         qd_.drawStringAt(14, 140, "Icon Views:");
         qd_.drawCheckbox(18, 150, "Always snap to grid", viewSnapToGrid_);
+        qd_.drawCheckbox(172, 150, "Warn before emptying Trash", confirmEmptyTrash_);
         drawRadio(18, 174, "Large Icons (32x32 Classic Finder)", !viewSmallIcons_);
         drawRadio(18, 192, "Small Icons (16x16 Compact Grid)",   viewSmallIcons_);
 
@@ -5576,6 +5622,8 @@ MemoryReport MacDesktop::computeMemoryReport() const {
                 break;
             case DeskWinKind::ControlPanel:
             case DeskWinKind::ColorCP:
+            case DeskWinKind::DesktopPatterns:
+            case DeskWinKind::SpeechCP:
             case DeskWinKind::NumbersCP:
             case DeskWinKind::EnergySaver:
             case DeskWinKind::SharingSetup:
@@ -6428,10 +6476,188 @@ void MacDesktop::renderShutDownConfirm(const DeskWindow& w) {
                     static_cast<int16_t>(height - 12), static_cast<int16_t>(width - 14)}, "Shut Down", true);
 }
 
+namespace {
+
+struct DeskPatternPreset {
+    const char* name;
+    uint8_t rows[8][8];
+    RGBColor pal[4];
+};
+
+// 12 clean-room original Mac OS 7.5.5 style multi-color 8x8 tileable desktop patterns
+static const DeskPatternPreset kDeskPatternPresets[12] = {
+    {"Classic Blue", {
+        {0,1,0,1,2,1,0,1},
+        {1,2,1,0,1,2,1,0},
+        {0,1,0,1,2,1,0,1},
+        {1,0,1,2,1,0,1,2},
+        {2,1,0,1,0,1,2,1},
+        {1,2,1,0,1,2,1,0},
+        {0,1,2,1,0,1,0,1},
+        {1,0,1,2,1,0,1,2},
+    }, {{84,116,162}, {108,142,188}, {132,164,206}, {68,96,140}}},
+    {"Platinum Weave", {
+        {0,0,1,1,2,2,1,1},
+        {0,1,2,2,1,1,0,0},
+        {1,2,2,1,1,0,0,1},
+        {2,2,1,1,0,0,1,2},
+        {2,1,1,0,0,1,2,2},
+        {1,1,0,0,1,2,2,1},
+        {1,0,0,1,2,2,1,1},
+        {0,0,1,2,2,1,1,0},
+    }, {{176,180,192}, {204,208,220}, {228,230,238}, {152,156,170}}},
+    {"Teal Plaid", {
+        {0,0,1,0,0,2,2,3},
+        {0,0,1,0,0,2,2,3},
+        {1,1,3,1,1,2,2,3},
+        {0,0,1,0,0,2,2,3},
+        {0,0,1,0,0,2,2,3},
+        {2,2,2,2,2,1,1,2},
+        {2,2,2,2,2,1,1,2},
+        {3,3,3,3,3,2,2,1},
+    }, {{32,102,116}, {82,168,176}, {22,64,82}, {168,218,216}}},
+    {"Warm Sandstone", {
+        {0,1,0,0,2,0,1,0},
+        {0,0,1,0,0,1,0,2},
+        {2,0,0,1,0,0,1,0},
+        {1,0,2,0,1,0,0,1},
+        {0,1,0,0,2,0,1,0},
+        {0,2,1,0,0,1,0,0},
+        {1,0,0,2,0,0,1,0},
+        {0,1,0,0,1,2,0,1},
+    }, {{222,202,168}, {238,224,196}, {188,160,124}, {162,132,98}}},
+    {"Lavender Tiles", {
+        {2,2,2,2,2,2,2,3},
+        {2,1,1,1,1,1,0,3},
+        {2,1,0,0,0,0,0,3},
+        {2,1,0,0,0,0,0,3},
+        {2,1,0,0,0,0,0,3},
+        {2,1,0,0,0,0,0,3},
+        {2,0,0,0,0,0,0,3},
+        {3,3,3,3,3,3,3,3},
+    }, {{194,178,224}, {224,214,244}, {240,236,252}, {140,122,178}}},
+    {"Mint Checker", {
+        {0,0,0,0,1,2,1,2},
+        {0,0,0,0,2,1,2,1},
+        {0,0,0,0,1,2,1,2},
+        {0,0,0,0,2,1,2,1},
+        {1,2,1,2,0,0,0,0},
+        {2,1,2,1,0,0,0,0},
+        {1,2,1,2,0,0,0,0},
+        {2,1,2,1,0,0,0,0},
+    }, {{152,210,180}, {198,236,214}, {114,176,148}, {86,140,118}}},
+    {"Sunset Stripes", {
+        {0,0,1,1,2,2,3,3},
+        {3,0,0,1,1,2,2,3},
+        {3,3,0,0,1,1,2,2},
+        {2,3,3,0,0,1,1,2},
+        {2,2,3,3,0,0,1,1},
+        {1,2,2,3,3,0,0,1},
+        {1,1,2,2,3,3,0,0},
+        {0,1,1,2,2,3,3,0},
+    }, {{238,162,126}, {226,120,126}, {162,102,146}, {246,204,148}}},
+    {"Midnight Stars", {
+        {0,0,0,0,0,0,0,0},
+        {0,2,0,0,0,1,0,0},
+        {0,0,0,0,1,3,1,0},
+        {0,0,0,0,0,1,0,0},
+        {0,0,1,0,0,0,0,0},
+        {0,0,0,0,0,0,2,0},
+        {0,0,0,0,0,0,0,0},
+        {0,0,0,1,0,0,0,0},
+    }, {{26,34,74}, {98,132,208}, {238,214,116}, {248,250,255}}},
+    {"Graphite Grid", {
+        {1,1,1,1,1,1,1,1},
+        {1,0,0,0,0,0,0,0},
+        {1,0,2,0,0,0,2,0},
+        {1,0,0,0,0,0,0,0},
+        {1,0,0,0,3,0,0,0},
+        {1,0,0,0,0,0,0,0},
+        {1,0,2,0,0,0,2,0},
+        {1,0,0,0,0,0,0,0},
+    }, {{78,86,100}, {116,124,140}, {94,102,118}, {148,158,176}}},
+    {"Rose Gingham", {
+        {0,0,0,0,1,1,1,1},
+        {0,0,0,0,1,1,1,1},
+        {0,0,0,0,1,1,1,1},
+        {0,0,0,0,1,1,1,1},
+        {1,1,1,1,2,2,2,2},
+        {1,1,1,1,2,2,2,2},
+        {1,1,1,1,2,2,2,2},
+        {1,1,1,1,2,2,2,2},
+    }, {{246,232,236}, {228,174,190}, {204,126,152}, {252,248,250}}},
+    {"Ocean Waves", {
+        {0,0,0,0,0,0,0,0},
+        {0,1,1,0,0,0,0,0},
+        {1,2,2,1,0,0,0,0},
+        {2,3,3,2,1,1,1,1},
+        {0,0,0,0,0,1,1,0},
+        {0,0,0,0,1,2,2,1},
+        {1,1,1,1,2,3,3,2},
+        {0,0,0,0,0,0,0,0},
+    }, {{48,118,176}, {78,156,208}, {128,198,236}, {214,240,252}}},
+    {"Parchment", {
+        {0,0,1,0,0,2,0,0},
+        {1,0,0,0,1,0,0,1},
+        {0,0,2,0,0,0,1,0},
+        {0,1,0,0,0,2,0,0},
+        {2,0,0,1,0,0,0,2},
+        {0,0,0,0,1,0,1,0},
+        {0,1,0,2,0,0,0,0},
+        {1,0,0,0,0,1,0,1},
+    }, {{240,232,210}, {226,216,188}, {248,244,230}, {198,184,154}}},
+};
+
+static Pattern deskPresetToMonoPattern(const DeskPatternPreset& p) {
+    Pattern pat{};
+    for (int r = 0; r < 8; ++r) {
+        uint8_t rowByte = 0;
+        for (int c = 0; c < 8; ++c) {
+            const RGBColor& col = p.pal[p.rows[r][c] & 3u];
+            int lum = (static_cast<int>(col.r) * 3 + static_cast<int>(col.g) * 6 + static_cast<int>(col.b)) / 10;
+            if (lum < 145) rowByte |= static_cast<uint8_t>(0x80u >> c);
+        }
+        pat[static_cast<size_t>(r)] = rowByte;
+    }
+    return pat;
+}
+
+static void fillDeskPatternPreset(QuickDraw& qd, const MacRect& r, const DeskPatternPreset& p) {
+    if (!qd.colorMode()) {
+        qd.fillRect(r, deskPresetToMonoPattern(p));
+        return;
+    }
+    for (int y = r.top; y < r.bottom; ++y) {
+        int py = ((y % 8) + 8) % 8;
+        int x = r.left;
+        while (x < r.right) {
+            int px = ((x % 8) + 8) % 8;
+            uint8_t ci = p.rows[py][px] & 3u;
+            int runEnd = x + 1;
+            while (runEnd < r.right) {
+                int rx = ((runEnd % 8) + 8) % 8;
+                if ((p.rows[py][rx] & 3u) != ci) break;
+                ++runEnd;
+            }
+            qd.fillRectRGB({static_cast<int16_t>(y), static_cast<int16_t>(x),
+                            static_cast<int16_t>(y + 1), static_cast<int16_t>(runEnd)},
+                           p.pal[ci]);
+            x = runEnd;
+        }
+    }
+}
+
+} // namespace
+
 void MacDesktop::renderDesktopBackground() {
     int16_t scrW = static_cast<int16_t>(qd_.screenWidth());
     int16_t scrH = static_cast<int16_t>(qd_.screenHeight());
     int16_t topY = shutDownScreen_ ? 0 : 20;
+    if (useDesktopPatternPreset_) {
+        fillDeskPatternPreset(qd_, {topY, 0, scrH, scrW},
+                              kDeskPatternPresets[std::clamp(desktopPatternPresetIdx_, 0, 11)]);
+        return;
+    }
     const Pattern& pat = useCustomDesktopPattern_ ? customDesktopPattern_ : QuickDraw::pattern(deskPatternIdx_);
     if (qd_.colorMode()) {
         RGBColor fg{}, bg{};
@@ -8025,6 +8251,12 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             case DeskWinKind::ColorCP:
                 handleColorPanelClick(*fw, lx, ly);
                 break;
+            case DeskWinKind::DesktopPatterns:
+                handleDesktopPatternsClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::SpeechCP:
+                handleSpeechPanelClick(*fw, lx, ly);
+                break;
         }
         render();
         return;
@@ -8244,6 +8476,14 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
         return;
     }
 
+    if (dragSpeechRateSlider_ && buttonDown) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::SpeechCP) {
+            updateSpeechRateSliderAt(x - tw->rect.left);
+            render();
+        }
+        return;
+    }
+
     if (dragPatternEditor_ && buttonDown) {
         if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::ControlPanel && controlPanelTab_ == 0) {
             int lx = x - tw->rect.left;
@@ -8255,6 +8495,7 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
                 if (dragPatternDrawBit_) customDesktopPattern_[static_cast<size_t>(row)] |= mask;
                 else customDesktopPattern_[static_cast<size_t>(row)] &= static_cast<uint8_t>(~mask);
                 useCustomDesktopPattern_ = true;
+                useDesktopPatternPreset_ = false;
                 mem_.writeBytes(lm::DeskPattern, customDesktopPattern_.data(), 8);
                 render();
             }
@@ -8733,6 +8974,7 @@ void MacDesktop::onMouseUp(int x, int y) {
     dragIconIdx_ = -1;
     dragIconOutlineActive_ = false;
     dragAlertVolSlider_ = false;
+    dragSpeechRateSlider_ = false;
     dragPatternEditor_ = false;
     dragScrollWinId_ = -1;
     dragScrollGrabY_ = 0;
@@ -9602,8 +9844,10 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
     } else if (tw->kind == DeskWinKind::LabelsCP) {
         handleLabelsPanelKey(ascii);
     } else if (tw->kind == DeskWinKind::NumbersCP || tw->kind == DeskWinKind::StartupItems ||
-               tw->kind == DeskWinKind::ColorCP) {
+               tw->kind == DeskWinKind::ColorCP || tw->kind == DeskWinKind::SpeechCP) {
         if (ascii == 27) closeWindow(tw->id);
+    } else if (tw->kind == DeskWinKind::DesktopPatterns) {
+        handleDesktopPatternsKey(ascii, macKeyCode);
     } else if (tw->kind == DeskWinKind::FinderFolder) {
         if ((ascii == '\r' || ascii == '\n') && tw->selectedItem >= 0) {
             const auto* items = folderItems(tw->volumeIndex);
@@ -10452,13 +10696,13 @@ bool MacDesktop::speakSimpleText() {
     text = text.substr(s);
     if (text.size() > 2000) text.resize(2000);
 
-    static const double kWpm[4]   = {180.0, 170.0, 150.0, 160.0};
     static const double kPitch[4] = {46.0, 62.0, 50.0, 56.0};
+    double wpm = static_cast<double>(std::clamp(speechRate_, 100, 260));
     double secs = 0.0;
     if (auto* aud = tb_.audio()) {
-        secs = aud->playSpeech(text, speechVoice_, kWpm[speechVoice_], kPitch[speechVoice_]);
+        secs = aud->playSpeech(text, speechVoice_, wpm, kPitch[speechVoice_]);
     } else {
-        secs = MacAudio::estimateSpeechSeconds(text, kWpm[speechVoice_]);
+        secs = MacAudio::estimateSpeechSeconds(text, wpm);
     }
     speakingTicks_ = std::max(30, static_cast<int>(secs * 60.0));
     lastSpokenText_ = text;
@@ -11327,12 +11571,14 @@ void MacDesktop::handleSystemFolderClick(const DeskWindow& w, int lx, int ly, bo
     int width = w.rect.width();
     int height = w.rect.height();
     if (height >= 200 && ly >= height - 22 && ly <= height - 4) {
-        if (lx >= 10 && lx <= 68) { openTcpIp(); return; }
-        if (lx >= 73 && lx <= 131) { openLabelsPanel(); return; }
-        if (lx >= 136 && lx <= 202) { openNumbersPanel(); return; }
-        if (lx >= 207 && lx <= 271) { openStartupItems(); return; }
-        if (lx >= 276 && lx <= 338) { openEnergySaver(); return; }
-        if (lx >= 343 && lx <= std::max(412, width - 10)) { openSharingSetup(); return; }
+        if (lx >= 10 && lx <= 66) { openTcpIp(); return; }
+        if (lx >= 70 && lx <= 124) { openLabelsPanel(); return; }
+        if (lx >= 128 && lx <= 190) { openNumbersPanel(); return; }
+        if (lx >= 194 && lx <= 250) { openStartupItems(); return; }
+        if (lx >= 254 && lx <= 308) { openEnergySaver(); return; }
+        if (lx >= 312 && lx <= 368) { openSharingSetup(); return; }
+        if (lx >= 372 && lx <= 434) { openDesktopPatterns(); return; }
+        if (lx >= 438 && lx <= std::max(490, width - 10)) { openSpeechPanel(); return; }
     }
     int hit = -1;
     for (int i = 0; i < 4; ++i) {
@@ -11381,6 +11627,7 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
             if (lx >= 14 + col * 36 && lx <= 44 + col * 36 && ly >= 42 + row * 26 && ly <= 62 + row * 26) {
                 deskPatternIdx_ = i;
                 useCustomDesktopPattern_ = false;
+                useDesktopPatternPreset_ = false;
                 customDesktopPattern_ = QuickDraw::pattern(i);
                 mem_.writeBytes(lm::DeskPattern, QuickDraw::pattern(i).data(), 8);
                 return;
@@ -11463,6 +11710,14 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
             for (int i = 0; i < 3; ++i) {
                 if (lx >= 306 + i * 44 && lx <= 346 + i * 44) { setCaretBlinkRate(i); return; }
             }
+            return;
+        }
+        if (lx >= 326 && lx <= 434 && ly >= 130 && ly <= 152) {
+            openDesktopPatterns();
+            return;
+        }
+        if (lx >= 326 && lx <= 434 && ly >= 158 && ly <= 180) {
+            openSpeechPanel();
             return;
         }
         if (lx >= 148 && lx <= 200 && ly >= 246 && ly <= 263) {
@@ -11596,9 +11851,14 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
             showToast(viewCalcFolderSizes_ ? "Views: Calculate folder sizes enabled." : "Views: Calculate folder sizes disabled.");
             return;
         }
-        if (lx >= 16 && lx <= 260 && ly >= 146 && ly <= 165) {
+        if (lx >= 16 && lx <= 165 && ly >= 146 && ly <= 165) {
             viewSnapToGrid_ = !viewSnapToGrid_;
             showToast(viewSnapToGrid_ ? "Views: Always snap to grid enabled." : "Views: Free icon placement enabled.");
+            return;
+        }
+        if (lx >= 168 && lx <= 370 && ly >= 146 && ly <= 165) {
+            confirmEmptyTrash_ = !confirmEmptyTrash_;
+            showToast(confirmEmptyTrash_ ? "Views: Warn before emptying Trash enabled." : "Views: Empty Trash warning disabled.");
             return;
         }
         if (lx >= 16 && lx <= 280 && ly >= 170 && ly <= 187) {
@@ -12385,6 +12645,10 @@ void MacDesktop::requestEmptyTrash() {
     if (trashItems_.empty()) {
         showToast("The Trash is empty.");
         if (onBeep) onBeep();
+        return;
+    }
+    if (!confirmEmptyTrash_) {
+        confirmEmptyTrash();
         return;
     }
     openOrFocusWindow(DeskWinKind::EmptyTrashConfirm, "Empty Trash", defaultRectForKind(DeskWinKind::EmptyTrashConfirm));
@@ -13648,6 +13912,15 @@ void MacDesktop::playAlertSound() {
             }
         }
     }
+    if (speakAlerts_) {
+        static const double kPitch[4] = {46.0, 62.0, 50.0, 56.0};
+        if (auto* aud = tb_.audio()) {
+            aud->playSpeech("Alert", speechVoice_, static_cast<double>(std::clamp(speechRate_, 100, 260)), kPitch[std::clamp(speechVoice_, 0, 3)]);
+        }
+        lastSpokenText_ = "Alert";
+        spokenAlertCount_++;
+        speakingTicks_ = std::max(speakingTicks_, 24);
+    }
     if (onBeep) onBeep();
 }
 
@@ -14052,6 +14325,7 @@ bool MacDesktop::setCustomDesktopPatternHex(const std::string& hex) {
         customDesktopPattern_[i] = static_cast<uint8_t>((hexVal(clean[i * 2]) << 4) | hexVal(clean[i * 2 + 1]));
     }
     useCustomDesktopPattern_ = true;
+    useDesktopPatternPreset_ = false;
     mem_.writeBytes(lm::DeskPattern, customDesktopPattern_.data(), 8);
     render();
     return true;
@@ -14061,6 +14335,7 @@ void MacDesktop::toggleCustomDesktopPatternPixel(int row, int col) {
     if (row < 0 || row >= 8 || col < 0 || col >= 8) return;
     customDesktopPattern_[static_cast<size_t>(row)] ^= static_cast<uint8_t>(0x80u >> col);
     useCustomDesktopPattern_ = true;
+    useDesktopPatternPreset_ = false;
     mem_.writeBytes(lm::DeskPattern, customDesktopPattern_.data(), 8);
 }
 
@@ -14068,6 +14343,7 @@ void MacDesktop::setCustomPatternColors(int fgIdx, int bgIdx) {
     customPatternFgIdx_ = ((fgIdx % 8) + 8) % 8;
     customPatternBgIdx_ = ((bgIdx % 8) + 8) % 8;
     useCustomDesktopPattern_ = true;
+    useDesktopPatternPreset_ = false;
     mem_.writeBytes(lm::DeskPattern, customDesktopPattern_.data(), 8);
 }
 
@@ -15257,6 +15533,7 @@ static std::vector<LauncherTileSpec> launcherTilesForTab(int tab) {
         out.push_back({"Life (PPC)",     "ppc:life",       3});
         out.push_back({"3D Solid (PPC)", "ppc:cube3d",     3});
         out.push_back({"Plasma & Fire",  "ppc:plasma",     3});
+        out.push_back({"Particles",      "ppc:particles",  3});
     } else { // Utilities
         out.push_back({"Control Panels", "controlpanel", 0});
         out.push_back({"Extensions Mgr", "extmgr",       0});
@@ -15306,13 +15583,17 @@ void MacDesktop::renderLauncher(const DeskWindow& w) {
     qd_.frameRect(bay);
 
     auto tiles = launcherTilesForTab(launcherTab_);
+    const int cols = 3;
+    const int startX = 16;
+    const int stepX = 114;
+    const int tileW = 106;
     for (size_t i = 0; i < tiles.size(); ++i) {
-        int col = static_cast<int>(i % 3);
-        int row = static_cast<int>(i / 3);
-        int tx = 16 + col * 114;
+        int col = static_cast<int>(i % cols);
+        int row = static_cast<int>(i / cols);
+        int tx = startX + col * stepX;
         int ty = 44 + row * 86;
         MacRect tr = {static_cast<int16_t>(ty), static_cast<int16_t>(tx),
-                      static_cast<int16_t>(ty + 78), static_cast<int16_t>(tx + 106)};
+                      static_cast<int16_t>(ty + 78), static_cast<int16_t>(tx + tileW)};
         if (qd_.colorMode()) qd_.fillRectRGB(tr, {246, 248, 254});
         else qd_.fillRect(tr, QuickDraw::PAT_WHITE);
         qd_.frameRoundRect(tr, 8, 8);
@@ -15333,7 +15614,7 @@ void MacDesktop::renderLauncher(const DeskWindow& w) {
 
         qd_.state().txFont = FONT_GENEVA;
         qd_.drawCenteredString({static_cast<int16_t>(ty + 48), static_cast<int16_t>(tx + 2),
-                                static_cast<int16_t>(ty + 72), static_cast<int16_t>(tx + 104)},
+                                static_cast<int16_t>(ty + 72), static_cast<int16_t>(tx + tileW - 2)},
                                tiles[i].label);
     }
 }
@@ -15353,12 +15634,16 @@ void MacDesktop::handleLauncherClick(const DeskWindow& w, int lx, int ly) {
     }
 
     auto tiles = launcherTilesForTab(launcherTab_);
+    const int cols = 3;
+    const int startX = 16;
+    const int stepX = 114;
+    const int tileW = 106;
     for (size_t i = 0; i < tiles.size(); ++i) {
-        int col = static_cast<int>(i % 3);
-        int row = static_cast<int>(i / 3);
-        int tx = 16 + col * 114;
+        int col = static_cast<int>(i % cols);
+        int row = static_cast<int>(i / cols);
+        int tx = startX + col * stepX;
         int ty = 44 + row * 86;
-        if (lx >= tx && lx <= tx + 106 && ly >= ty && ly <= ty + 78) {
+        if (lx >= tx && lx <= tx + tileW && ly >= ty && ly <= ty + 78) {
             std::string act = tiles[i].action;
             if (act == "web_os") {
                 webUrlInput_ = tb_.webEngine().currentUrl();
@@ -21637,6 +21922,333 @@ void MacDesktop::handleColorPanelClick(const DeskWindow& w, int lx, int ly) {
     }
     if (ly >= height - 32 && ly <= height - 10 && lx >= width - 88 && lx <= width - 14) {
         closeWindow(w.id);
+    }
+}
+
+// =========================================================================
+// Sprint 22: Desktop Patterns Gallery (12 multi-color 8x8 tiles) & Speech CP
+// =========================================================================
+
+void MacDesktop::openDesktopPatterns() {
+    patternBrowserIdx_ = std::clamp(desktopPatternPresetIdx_, 0, 11);
+    openOrFocusWindow(DeskWinKind::DesktopPatterns, "Desktop Patterns", defaultRectForKind(DeskWinKind::DesktopPatterns));
+}
+
+const char* MacDesktop::desktopPatternPresetNameAt(int idx) {
+    return kDeskPatternPresets[std::clamp(idx, 0, 11)].name;
+}
+
+std::string MacDesktop::desktopPatternPresetName() const {
+    return kDeskPatternPresets[std::clamp(desktopPatternPresetIdx_, 0, 11)].name;
+}
+
+void MacDesktop::setDesktopPatternPreset(int idx) {
+    desktopPatternPresetIdx_ = ((idx % 12) + 12) % 12;
+    patternBrowserIdx_ = desktopPatternPresetIdx_;
+    useDesktopPatternPreset_ = true;
+    useCustomDesktopPattern_ = false;
+    dirty_ = true;
+    render();
+}
+
+bool MacDesktop::setDesktopPatternPresetByName(const std::string& name) {
+    std::string target = toLowerCopy(name);
+    for (int i = 0; i < 12; ++i) {
+        if (toLowerCopy(kDeskPatternPresets[i].name) == target) {
+            setDesktopPatternPreset(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+void MacDesktop::renderDesktopPatterns(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, windowColorRGB());
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    // Header swatch icon + title
+    const DeskPatternPreset& cur = kDeskPatternPresets[std::clamp(patternBrowserIdx_, 0, 11)];
+    MacRect iconR = {10, 14, 34, 42};
+    fillDeskPatternPreset(qd_, iconR, cur);
+    qd_.frameRect(iconR);
+    qd_.state().txFont = FONT_CHICAGO;
+    if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
+    qd_.drawStringAt(52, 22, "Desktop Patterns");
+    qd_.setForeColor({0, 0, 0});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(52, 35, "12 Classic Color 8x8 Tileable Patterns");
+
+    // Outer white card
+    MacRect card = {44, 12, static_cast<int16_t>(height - 42), static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) qd_.fillRectRGB(card, {250, 251, 255});
+    else qd_.fillRect(card, QuickDraw::PAT_WHITE);
+    qd_.frameRect(card);
+
+    // Large live tiled preview swatch
+    MacRect prev = {54, 22, 206, static_cast<int16_t>(width - 22)};
+    fillDeskPatternPreset(qd_, prev, cur);
+    qd_.frameRect(prev);
+    qd_.frameRect({52, 20, 208, static_cast<int16_t>(width - 20)});
+
+    // Prev / Counter + Name / Next bar
+    qd_.drawButton({216, 22, 238, 86}, "< Prev", false);
+    qd_.drawButton({216, static_cast<int16_t>(width - 86), 238, static_cast<int16_t>(width - 22)}, "Next >", false);
+    char labelBuf[96];
+    std::snprintf(labelBuf, sizeof(labelBuf), "%d of 12  -  %s", patternBrowserIdx_ + 1, cur.name);
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawCenteredString({216, 90, 238, static_cast<int16_t>(width - 90)}, labelBuf);
+
+    // 12 clickable thumbnail swatches
+    for (int i = 0; i < 12; ++i) {
+        int sx0 = 22 + i * 32;
+        MacRect sw = {248, static_cast<int16_t>(sx0), 270, static_cast<int16_t>(sx0 + 28)};
+        fillDeskPatternPreset(qd_, sw, kDeskPatternPresets[i]);
+        qd_.frameRect(sw);
+        if (i == patternBrowserIdx_) {
+            qd_.frameRect({246, static_cast<int16_t>(sx0 - 2), 272, static_cast<int16_t>(sx0 + 30)});
+        }
+        if (useDesktopPatternPreset_ && i == desktopPatternPresetIdx_) {
+            MacRect dot = {265, static_cast<int16_t>(sx0 + 11), 269, static_cast<int16_t>(sx0 + 17)};
+            if (qd_.colorMode()) qd_.fillRectRGB(dot, {255, 255, 255});
+            else qd_.fillRect(dot, QuickDraw::PAT_WHITE);
+            qd_.frameRect(dot);
+        }
+    }
+
+    // Bottom status + Close + Set Desktop Pattern default button
+    qd_.state().txFont = FONT_GENEVA;
+    std::string activeLbl = useDesktopPatternPreset_ ? ("Active: " + desktopPatternPresetName())
+                          : (useCustomDesktopPattern_ ? "Active: Custom 8x8" : ("Active: Classic #" + std::to_string(deskPatternIdx_ + 1)));
+    qd_.drawStringAt(14, static_cast<int16_t>(height - 17), activeLbl);
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 252),
+                    static_cast<int16_t>(height - 10), static_cast<int16_t>(width - 186)}, "Close", false);
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 178),
+                    static_cast<int16_t>(height - 10), static_cast<int16_t>(width - 14)}, "Set Desktop Pattern", true);
+}
+
+void MacDesktop::handleDesktopPatternsClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+
+    if (ly >= 216 && ly <= 238) {
+        if (lx >= 22 && lx <= 86) {
+            patternBrowserIdx_ = (patternBrowserIdx_ + 11) % 12;
+            dirty_ = true;
+            return;
+        }
+        if (lx >= width - 86 && lx <= width - 22) {
+            patternBrowserIdx_ = (patternBrowserIdx_ + 1) % 12;
+            dirty_ = true;
+            return;
+        }
+    }
+    if (ly >= 246 && ly <= 272) {
+        for (int i = 0; i < 12; ++i) {
+            int sx0 = 22 + i * 32;
+            if (lx >= sx0 - 1 && lx <= sx0 + 29) {
+                patternBrowserIdx_ = i;
+                dirty_ = true;
+                return;
+            }
+        }
+    }
+    if (ly >= height - 34 && ly <= height - 10) {
+        if (lx >= width - 252 && lx <= width - 186) {
+            closeWindow(w.id);
+            return;
+        }
+        if (lx >= width - 178 && lx <= width - 14) {
+            setDesktopPatternPreset(patternBrowserIdx_);
+            showToast(std::string("Desktop pattern set to ") + desktopPatternPresetName() + ".");
+            return;
+        }
+    }
+}
+
+void MacDesktop::handleDesktopPatternsKey(uint8_t ascii, int keyCode) {
+    if (keyCode == 0x7B || ascii == 28) {
+        patternBrowserIdx_ = (patternBrowserIdx_ + 11) % 12;
+        dirty_ = true;
+    } else if (keyCode == 0x7C || ascii == 29) {
+        patternBrowserIdx_ = (patternBrowserIdx_ + 1) % 12;
+        dirty_ = true;
+    } else if (ascii == '\r' || ascii == '\n') {
+        setDesktopPatternPreset(patternBrowserIdx_);
+        showToast(std::string("Desktop pattern set to ") + desktopPatternPresetName() + ".");
+    } else if (ascii == 27) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::DesktopPatterns) closeWindow(tw->id);
+    }
+}
+
+void MacDesktop::openSpeechPanel() {
+    openOrFocusWindow(DeskWinKind::SpeechCP, "Speech", defaultRectForKind(DeskWinKind::SpeechCP));
+}
+
+void MacDesktop::setSpeechRateWpm(int wpm) {
+    speechRate_ = std::clamp(wpm, 100, 260);
+    dirty_ = true;
+}
+
+void MacDesktop::setSimpleTextVoiceByName(const std::string& name) {
+    std::string target = toLowerCopy(name);
+    for (int i = 0; i < 4; ++i) {
+        if (toLowerCopy(speechVoiceName(i)) == target) {
+            setSimpleTextVoice(i);
+            return;
+        }
+    }
+}
+
+bool MacDesktop::testSpeechVoice() {
+    static const double kPitch[4] = {46.0, 62.0, 50.0, 56.0};
+    const std::string sample = "Hello from Mac OS 7.5.5 PlainTalk.";
+    double wpm = static_cast<double>(std::clamp(speechRate_, 100, 260));
+    double secs = 0.0;
+    if (auto* aud = tb_.audio()) {
+        secs = aud->playSpeech(sample, speechVoice_, wpm, kPitch[std::clamp(speechVoice_, 0, 3)]);
+    } else {
+        secs = MacAudio::estimateSpeechSeconds(sample, wpm);
+    }
+    speakingTicks_ = std::max(30, static_cast<int>(secs * 60.0));
+    lastSpokenText_ = sample;
+    showToast(std::string("Testing voice: ") + speechVoiceName(speechVoice_) + " (" + std::to_string(speechRate_) + " wpm)");
+    dirty_ = true;
+    return true;
+}
+
+void MacDesktop::updateSpeechRateSliderAt(int lx) {
+    int rel = std::clamp(lx - 96, 0, 208);
+    speechRate_ = 100 + (rel * 160 + 104) / 208;
+    dirty_ = true;
+}
+
+void MacDesktop::renderSpeechPanel(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, windowColorRGB());
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    // Header badge + speaker icon
+    MacRect badge = {10, 14, 34, 42};
+    if (qd_.colorMode()) qd_.fillRectRGB(badge, {238, 244, 255});
+    else qd_.fillRect(badge, QuickDraw::PAT_WHITE);
+    qd_.frameRect(badge);
+    qd_.fillRect({18, 19, 26, 25}, QuickDraw::PAT_BLACK);
+    qd_.moveTo(25, 18); qd_.lineTo(30, 14); qd_.lineTo(30, 30); qd_.lineTo(25, 26);
+    qd_.moveTo(33, 18); qd_.lineTo(35, 22); qd_.lineTo(33, 26);
+    qd_.moveTo(36, 15); qd_.lineTo(39, 22); qd_.lineTo(36, 29);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
+    qd_.drawStringAt(52, 22, "Speech");
+    qd_.setForeColor({0, 0, 0});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(52, 35, "PlainTalk Voice, Rate & Talking Alerts");
+
+    MacRect card = {46, 12, static_cast<int16_t>(height - 44), static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) qd_.fillRectRGB(card, {250, 251, 255});
+    else qd_.fillRect(card, QuickDraw::PAT_WHITE);
+    qd_.frameRect(card);
+
+    auto drawRadio = [&](int x, int y, const std::string& label, bool on) {
+        MacRect cr = {static_cast<int16_t>(y), static_cast<int16_t>(x),
+                      static_cast<int16_t>(y + 11), static_cast<int16_t>(x + 11)};
+        qd_.fillOval(cr, QuickDraw::PAT_WHITE);
+        qd_.frameOval(cr);
+        if (on) {
+            MacRect dot = {static_cast<int16_t>(y + 3), static_cast<int16_t>(x + 3),
+                           static_cast<int16_t>(y + 8), static_cast<int16_t>(x + 8)};
+            qd_.fillOval(dot, QuickDraw::PAT_BLACK);
+        }
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(static_cast<int16_t>(x + 16), static_cast<int16_t>(y + 9), label);
+    };
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(24, 64, std::string("Voice:  ") + speechVoiceName(speechVoice_));
+    drawRadio(24,  74, "Fred (Classic Male)",     speechVoice_ == 0);
+    drawRadio(206, 74, "Victoria (Clear Female)", speechVoice_ == 1);
+    drawRadio(24,  96, "Zarvox (Robot Synth)",    speechVoice_ == 2);
+    drawRadio(206, 96, "Trinoids (Sci-Fi Buzz)",  speechVoice_ == 3);
+
+    qd_.moveTo(22, 120); qd_.lineTo(static_cast<int16_t>(width - 22), 120);
+
+    // Speaking Rate slider (100..260 wpm)
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(24, 138, "Speaking Rate:");
+    MacRect ratePill = {126, static_cast<int16_t>(width - 96), 144, static_cast<int16_t>(width - 24)};
+    if (qd_.colorMode()) qd_.fillRectRGB(ratePill, {232, 238, 252});
+    else qd_.fillRect(ratePill, QuickDraw::PAT_WHITE);
+    qd_.frameRect(ratePill);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawCenteredString(ratePill, std::to_string(speechRate_) + " wpm");
+
+    qd_.drawStringAt(24, 165, "Slow (100)");
+    qd_.drawStringAt(312, 165, "Fast (260)");
+    MacRect track = {158, 96, 164, 304};
+    if (qd_.colorMode()) qd_.fillRectRGB(track, {212, 218, 232});
+    else qd_.fillRect(track, QuickDraw::PAT_LTGRAY);
+    qd_.frameRect(track);
+    int thumbX = 96 + ((speechRate_ - 100) * 208) / 160;
+    MacRect thumb = {151, static_cast<int16_t>(thumbX - 6), 171, static_cast<int16_t>(thumbX + 6)};
+    if (qd_.colorMode()) qd_.fillRectRGB(thumb, {244, 246, 252});
+    else qd_.fillRect(thumb, QuickDraw::PAT_WHITE);
+    qd_.frameRect(thumb);
+    qd_.moveTo(static_cast<int16_t>(thumbX), 154); qd_.lineTo(static_cast<int16_t>(thumbX), 168);
+
+    qd_.moveTo(22, 182); qd_.lineTo(static_cast<int16_t>(width - 22), 182);
+
+    // Talking Alerts
+    qd_.drawCheckbox(24, 194, "Speak the alert text", speakAlerts_);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(40, 222, "Reads system alerts aloud with the active voice.");
+    qd_.drawStringAt(40, 236, "Synced live with SimpleText PlainTalk Speech.");
+
+    // Bottom buttons
+    qd_.drawButton({static_cast<int16_t>(height - 34), 14,
+                    static_cast<int16_t>(height - 10), 120}, "Test Voice", false);
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 90),
+                    static_cast<int16_t>(height - 10), static_cast<int16_t>(width - 14)}, "OK", true);
+}
+
+void MacDesktop::handleSpeechPanelClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+
+    if (ly >= 70 && ly <= 90) {
+        if (lx >= 20 && lx <= 198) { setSimpleTextVoice(0); return; }
+        if (lx >= 202 && lx <= width - 16) { setSimpleTextVoice(1); return; }
+    }
+    if (ly >= 92 && ly <= 112) {
+        if (lx >= 20 && lx <= 198) { setSimpleTextVoice(2); return; }
+        if (lx >= 202 && lx <= width - 16) { setSimpleTextVoice(3); return; }
+    }
+    if (ly >= 146 && ly <= 176 && lx >= 88 && lx <= 312) {
+        dragSpeechRateSlider_ = true;
+        updateSpeechRateSliderAt(lx);
+        return;
+    }
+    if (ly >= 190 && ly <= 212 && lx >= 20 && lx <= width - 20) {
+        speakAlerts_ = !speakAlerts_;
+        showToast(speakAlerts_ ? "Talking Alerts enabled." : "Talking Alerts disabled.");
+        dirty_ = true;
+        return;
+    }
+    if (ly >= height - 34 && ly <= height - 10) {
+        if (lx >= 14 && lx <= 120) {
+            testSpeechVoice();
+            return;
+        }
+        if (lx >= width - 90 && lx <= width - 14) {
+            closeWindow(w.id);
+            return;
+        }
     }
 }
 

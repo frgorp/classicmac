@@ -62,6 +62,8 @@ public:
     bool handleClick(int vx, int vy, const MacRect& viewport, bool hasScrollbar = false);
     bool handleMouseMove(int vx, int vy, const MacRect& viewport, bool hasScrollbar = false);
     const std::string& hoveredUrl() const { return hoveredUrl_; }
+    const std::string& hoveredTitle() const { return hoveredTitle_; }
+    std::string tooltipAt(int vx, int vy) const;
     bool isOverSelectableText() const { return overSelectableText_; }
     // Resolved CSS cursor at viewport-relative (vx, vy): pointer, text, crosshair, move, not-allowed, wait, grab, default, ...
     std::string cursorAt(int vx, int vy) const;
@@ -195,6 +197,9 @@ private:
     std::string pageTitle_  = "MacWeb 7.5";
     std::string statusText_ = "Ready";
     std::string hoveredUrl_;
+    std::string hoveredTitle_;
+    int hoveredVpX_ = -1;
+    int hoveredVpY_ = -1;
     bool overSelectableText_ = false;
     std::string currentHtml_;
     std::string originalSourceHtml_;

@@ -5952,5 +5952,232 @@ TEST_F(DesktopOS755Fixture, PlasmaPPCLauncherIntegration) {
     desktop.render();
 }
 
+TEST_F(DesktopOS755Fixture, DesktopPatternsGallerySelectionApplyAndPersistence) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // 1. Open Desktop Patterns from Control Panels -> General -> Patterns...
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    ASSERT_EQ(cp->kind, DeskWinKind::ControlPanel);
+    desktop.onMouseDown(cp->rect.left + 360, cp->rect.top + 140, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 360, cp->rect.top + 140);
+
+    const DeskWindow* dp = findTopWin(desktop);
+    ASSERT_NE(dp, nullptr);
+    ASSERT_EQ(dp->kind, DeskWinKind::DesktopPatterns);
+    EXPECT_EQ(MacDesktop::desktopPatternPresetCount(), 12);
+    EXPECT_STREQ(MacDesktop::desktopPatternPresetNameAt(2), "Teal Plaid");
+    EXPECT_STREQ(MacDesktop::desktopPatternPresetNameAt(7), "Midnight Stars");
+
+    // 2. Click Next > twice to browse "Teal Plaid" (idx 2), then apply via Set Desktop Pattern
+    int nextX = dp->rect.right - 50;
+    int navY = dp->rect.top + 226;
+    desktop.onMouseDown(nextX, navY, false, false, false);
+    desktop.onMouseUp(nextX, navY);
+    desktop.onMouseDown(nextX, navY, false, false, false);
+    desktop.onMouseUp(nextX, navY);
+    EXPECT_EQ(desktop.desktopPatternBrowserIndex(), 2);
+    EXPECT_FALSE(desktop.isUsingDesktopPatternPreset());
+
+    // Capture top-right desktop pixel before applying Teal Plaid
+    const uint8_t* fb = qd.colorFramebuffer();
+    size_t sampleIdx = static_cast<size_t>((28 * qd.screenWidth() + 760) * 3);
+    int rBefore = fb[sampleIdx + 0], gBefore = fb[sampleIdx + 1], bBefore = fb[sampleIdx + 2];
+
+    desktop.onMouseDown(dp->rect.right - 90, dp->rect.bottom - 22, false, false, false);
+    desktop.onMouseUp(dp->rect.right - 90, dp->rect.bottom - 22);
+    EXPECT_TRUE(desktop.isUsingDesktopPatternPreset());
+    EXPECT_EQ(desktop.desktopPatternPresetIndex(), 2);
+    EXPECT_EQ(desktop.desktopPatternPresetName(), "Teal Plaid");
+
+    int rAfter = fb[sampleIdx + 0], gAfter = fb[sampleIdx + 1], bAfter = fb[sampleIdx + 2];
+    EXPECT_TRUE(rBefore != rAfter || gBefore != gAfter || bBefore != bAfter);
+
+    // 3. Keyboard Right arrow browses idx 3, Return applies; monochrome mode also renders cleanly
+    desktop.onKeyDown(29, 0x7C, false, false);
+    EXPECT_EQ(desktop.desktopPatternBrowserIndex(), 3);
+    desktop.onKeyDown('\r', 0x24, false, false);
+    EXPECT_EQ(desktop.desktopPatternPresetName(), "Warm Sandstone");
+    qd.setColorMode(false);
+    desktop.render();
+    qd.setColorMode(true);
+    desktop.setDesktopPatternPresetByName("Midnight Stars");
+    EXPECT_EQ(desktop.desktopPatternPresetIndex(), 7);
+
+    // 4. Verify [desktop] EmulatorConfig INI roundtrip
+    EmulatorConfig cfg;
+    cfg.patternPreset = desktop.desktopPatternPresetName();
+    cfg.snapToGrid = true;
+    cfg.confirmEmptyTrash = false;
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[desktop]"), std::string::npos);
+    EXPECT_NE(ini.find("pattern_preset = Midnight Stars"), std::string::npos);
+    EXPECT_NE(ini.find("confirm_empty_trash = false"), std::string::npos);
+
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.patternPreset, "Midnight Stars");
+    EXPECT_TRUE(loaded.snapToGrid);
+    EXPECT_FALSE(loaded.confirmEmptyTrash);
+}
+
+TEST_F(DesktopOS755Fixture, SpeechControlPanelVoiceRateTalkingAlertsAndSync) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // 1. Open Speech CP from Control Panels -> General -> Speech...
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    ASSERT_EQ(cp->kind, DeskWinKind::ControlPanel);
+    desktop.onMouseDown(cp->rect.left + 360, cp->rect.top + 168, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 360, cp->rect.top + 168);
+
+    const DeskWindow* sp = findTopWin(desktop);
+    ASSERT_NE(sp, nullptr);
+    ASSERT_EQ(sp->kind, DeskWinKind::SpeechCP);
+
+    // 2. Select Zarvox (bottom-left radio), drag Speaking Rate slider, toggle Talking Alerts
+    desktop.onMouseDown(sp->rect.left + 40, sp->rect.top + 100, false, false, false);
+    desktop.onMouseUp(sp->rect.left + 40, sp->rect.top + 100);
+    EXPECT_EQ(desktop.simpleTextVoice(), 2);
+    EXPECT_STREQ(MacDesktop::speechVoiceName(desktop.simpleTextVoice()), "Zarvox");
+
+    desktop.onMouseDown(sp->rect.left + 96, sp->rect.top + 160, false, false, false);
+    desktop.onMouseMove(sp->rect.left + 252, sp->rect.top + 160, true);
+    desktop.onMouseUp(sp->rect.left + 252, sp->rect.top + 160);
+    EXPECT_GE(desktop.speechRateWpm(), 210);
+    EXPECT_LE(desktop.speechRateWpm(), 260);
+
+    EXPECT_FALSE(desktop.speakAlertsEnabled());
+    desktop.onMouseDown(sp->rect.left + 36, sp->rect.top + 200, false, false, false);
+    desktop.onMouseUp(sp->rect.left + 36, sp->rect.top + 200);
+    EXPECT_TRUE(desktop.speakAlertsEnabled());
+
+    // 3. Test Voice button synthesizes phrase & Talking Alerts fires on playAlertSound()
+    desktop.onMouseDown(sp->rect.left + 60, sp->rect.bottom - 22, false, false, false);
+    desktop.onMouseUp(sp->rect.left + 60, sp->rect.bottom - 22);
+    EXPECT_TRUE(desktop.isSimpleTextSpeaking());
+    EXPECT_NE(desktop.lastSpokenText().find("PlainTalk"), std::string::npos);
+
+    int alertsBefore = desktop.spokenAlertCount();
+    desktop.playAlertSound();
+    EXPECT_EQ(desktop.spokenAlertCount(), alertsBefore + 1);
+    EXPECT_EQ(desktop.lastSpokenText(), "Alert");
+
+    // 4. Synced with SimpleText voice setter + EmulatorConfig [speech] INI roundtrip
+    desktop.setSimpleTextVoiceByName("Victoria");
+    EXPECT_EQ(desktop.simpleTextVoice(), 1);
+    desktop.setSpeechRateWpm(145);
+    EXPECT_EQ(desktop.speechRateWpm(), 145);
+
+    EmulatorConfig cfg;
+    cfg.defaultVoice = MacDesktop::speechVoiceName(desktop.simpleTextVoice());
+    cfg.speechRate = desktop.speechRateWpm();
+    cfg.speakAlerts = desktop.speakAlertsEnabled();
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[speech]"), std::string::npos);
+    EXPECT_NE(ini.find("default_voice = Victoria"), std::string::npos);
+    EXPECT_NE(ini.find("speech_rate = 145"), std::string::npos);
+    EXPECT_NE(ini.find("speak_alerts = true"), std::string::npos);
+
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.defaultVoice, "Victoria");
+    EXPECT_EQ(loaded.speechRate, 145);
+    EXPECT_TRUE(loaded.speakAlerts);
+}
+
+TEST_F(DesktopOS755Fixture, ViewsSnapToGridAndEmptyTrashWarningBehavior) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // 1. Open Control Panels -> Views tab, verify & toggle Snap to Grid and Empty Trash Warning
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    ASSERT_EQ(cp->kind, DeskWinKind::ControlPanel);
+    desktop.onMouseDown(cp->rect.left + 330, cp->rect.top + 12, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 330, cp->rect.top + 12);
+    EXPECT_TRUE(desktop.confirmEmptyTrashEnabled());
+
+    // Toggle "Always snap to grid" ON
+    desktop.onMouseDown(cp->rect.left + 40, cp->rect.top + 154, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 40, cp->rect.top + 154);
+    EXPECT_TRUE(desktop.viewSnapToGrid());
+
+    // Toggle "Warn before emptying Trash" OFF
+    desktop.onMouseDown(cp->rect.left + 200, cp->rect.top + 154, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 200, cp->rect.top + 154);
+    EXPECT_FALSE(desktop.confirmEmptyTrashEnabled());
+
+    // 2. Verify snap-to-grid quantizes dragged desktop icon coordinates
+    ASSERT_FALSE(desktop.desktopIcons().empty());
+    int origX = desktop.desktopIcons()[0].x;
+    int origY = desktop.desktopIcons()[0].y;
+    desktop.onMouseDown(origX + 16, origY + 16, false, false, false);
+    desktop.onMouseMove(origX - 135, origY + 73, true);
+    MacPoint snapped = desktop.dragDesktopIconOutlinePos();
+    EXPECT_EQ((snapped.h - 16) % 64, 0);
+    EXPECT_EQ((snapped.v - 34) % 64, 0);
+    desktop.onMouseUp(origX - 135, origY + 73);
+
+    // 3. Create a folder on Macintosh HD, Trash it (Cmd+Backspace), verify Empty Trash skips dialog when warning OFF
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    desktop.onMouseDown(hd->rect.left + 40, hd->rect.top + 10, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 40, hd->rect.top + 10);
+    desktop.onKeyDown('n', 0x2D, false, true); // Cmd+N New Folder
+    desktop.onKeyDown(8, 0x33, false, true);   // Cmd+Backspace -> Trash
+    ASSERT_GE(desktop.trashItemCount(), 1);
+
+    // Special -> Empty Trash (Special menu item 2 at x=220, y=21 + 2*16 + 8)
+    desktop.onMouseDown(220, 10, false, false, false);
+    desktop.onMouseDown(220, 21 + 32 + 8, false, false, false);
+    desktop.onMouseUp(220, 21 + 32 + 8);
+    EXPECT_EQ(desktop.trashItemCount(), 0);
+    EXPECT_NE(desktop.activeWindow()->kind, DeskWinKind::EmptyTrashConfirm);
+
+    // 4. Re-enable warning, trash another folder, verify confirmation dialog DOES appear
+    desktop.setConfirmEmptyTrashEnabled(true);
+    desktop.onMouseDown(hd->rect.left + 40, hd->rect.top + 10, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 40, hd->rect.top + 10);
+    desktop.onKeyDown('n', 0x2D, false, true);
+    desktop.onKeyDown(8, 0x33, false, true);
+    ASSERT_GE(desktop.trashItemCount(), 1);
+    desktop.onMouseDown(220, 10, false, false, false);
+    desktop.onMouseDown(220, 21 + 32 + 8, false, false, false);
+    desktop.onMouseUp(220, 21 + 32 + 8);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::EmptyTrashConfirm);
+    EXPECT_GE(desktop.trashItemCount(), 1);
+}
+
+TEST_F(DesktopOS755Fixture, ParticlesPPCLauncherIntegration) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    bool particlesOnHD = false;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "Particle Physics (PPC)") particlesOnHD = true;
+    }
+    EXPECT_TRUE(particlesOnHD);
+
+    desktop.launchBuiltin68kApp("particles-ppc");
+    EXPECT_EQ(desktop.lastBuiltinPPCRequest(), "particles-ppc");
+    if (desktop.isRunningPPCApp()) desktop.ppcToolbox().stopApplication();
+    desktop.render();
+}
+
 } // namespace
 } // namespace mac

@@ -9295,5 +9295,391 @@ TEST(ToolboxAppsTest, SoundDispatchVolumeSysBeepStateStripAndTranslate24To3268k)
     EXPECT_EQ(mem.read32(at(TRANS2)), 0x00123456u);
 }
 
+TEST(ToolboxAppsTest, NonRectRegionSetAlgebraAndTransforms68k) {
+    // Verifies Sprint 22:
+    // True QuickDraw non-rectangular Region encoding & set algebra:
+    // UnionRgn/SectRgn/DiffRgn/XorRgn/EqualRgn/EmptyRgn/CopyRgn/OffsetRgn/InsetRgn/PtInRgn/RectInRgn/MapRgn.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t RA = -16, RB = -20, RU = -24, RI = -28, RD = -32, RX = -36, RC = -40, RT = -44;
+    constexpr int16_t R_SUB1 = -52, R_SUB2 = -60, R_SRC = -68, R_DST = -76;
+    constexpr int16_t U_SZ = -80, D_SZ = -82, X_SZ = -84, I_SZ = -86, C_SZ = -88;
+    constexpr int16_t U_P1 = -90, U_P2 = -92, U_P3 = -94, U_P4 = -96;
+    constexpr int16_t D_P1 = -98, D_P2 = -100, D_R1 = -102, D_R2 = -104;
+    constexpr int16_t X_P1 = -106, X_P2 = -108, X_P3 = -110;
+    constexpr int16_t EQ_DI = -112, EQ_XOR = -114, EQ_CPY = -116, EMPTY_AA = -118;
+    constexpr int16_t O_P1 = -120, O_P2 = -122, O_P3 = -124;
+    constexpr int16_t INSET_R = -132, MAP_P1 = -134, MAP_P2 = -136;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+    a.trap(0xA912);
+
+    auto newRgn = [&](int16_t off) { a.clrL_to_sp(); a.trap(0xA8D8); a.moveL_from_sp(0); a.moveL_d_a5(0, off); };
+    auto setRectRgn = [&](int16_t off, int16_t l, int16_t t, int16_t r, int16_t b) {
+        a.moveL_a5_to_sp(off); a.moveW_imm_to_sp(l); a.moveW_imm_to_sp(t);
+        a.moveW_imm_to_sp(r); a.moveW_imm_to_sp(b); a.trap(0xA8DE);
+    };
+    auto rgnOp = [&](uint16_t trap, int16_t sA, int16_t sB, int16_t dst) {
+        a.moveL_a5_to_sp(sA); a.moveL_a5_to_sp(sB); a.moveL_a5_to_sp(dst); a.trap(trap);
+    };
+    auto rgnSize = [&](int16_t rgn, int16_t outOff) {
+        a.moveL_a5_a(rgn, 0); a.emit16(0x2050); // MOVEA.L (A0),A0
+        a.emit16(0x3B50); a.emit16(static_cast<uint16_t>(outOff)); // MOVE.W (A0),outOff(A5)
+    };
+    auto ptInRgn = [&](int16_t v, int16_t h, int16_t rgn, int16_t outOff) {
+        a.clrW_to_sp();
+        a.moveL_imm_to_sp((static_cast<uint32_t>(static_cast<uint16_t>(v)) << 16) | static_cast<uint16_t>(h));
+        a.moveL_a5_to_sp(rgn); a.trap(0xA8E8);
+        a.moveW_from_sp(0); a.moveW_d_a5(0, outOff);
+    };
+    auto rectInRgn = [&](int16_t rOff, int16_t rgn, int16_t outOff) {
+        a.clrW_to_sp(); a.pea_a5(rOff); a.moveL_a5_to_sp(rgn); a.trap(0xA8E9);
+        a.moveW_from_sp(0); a.moveW_d_a5(0, outOff);
+    };
+    auto eqRgn = [&](int16_t r1, int16_t r2, int16_t outOff) {
+        a.clrW_to_sp(); a.moveL_a5_to_sp(r1); a.moveL_a5_to_sp(r2); a.trap(0xA8E3);
+        a.moveW_from_sp(0); a.moveW_d_a5(0, outOff);
+    };
+
+    newRgn(RA); newRgn(RB); newRgn(RU); newRgn(RI); newRgn(RD); newRgn(RX); newRgn(RC); newRgn(RT);
+    setRectRgn(RA, 10, 10, 60, 60);
+    setRectRgn(RB, 30, 30, 80, 80);
+
+    rgnOp(0xA8E5, RA, RB, RU); // Union -> non-rect L-shape
+    rgnOp(0xA8E4, RA, RB, RI); // Sect  -> rect {30,30,60,60}
+    rgnOp(0xA8E6, RA, RB, RD); // Diff  -> non-rect L-shape
+    rgnOp(0xA8E7, RA, RB, RX); // Xor   -> non-rect double-L
+
+    rgnSize(RU, U_SZ); rgnSize(RD, D_SZ); rgnSize(RX, X_SZ); rgnSize(RI, I_SZ);
+
+    ptInRgn(20, 20, RU, U_P1); ptInRgn(20, 70, RU, U_P2); ptInRgn(70, 20, RU, U_P3); ptInRgn(70, 70, RU, U_P4);
+    ptInRgn(20, 20, RD, D_P1); ptInRgn(45, 45, RD, D_P2);
+    a.moveW_imm_a5(35, R_SUB1 + 0); a.moveW_imm_a5(35, R_SUB1 + 2); a.moveW_imm_a5(55, R_SUB1 + 4); a.moveW_imm_a5(55, R_SUB1 + 6);
+    a.moveW_imm_a5(15, R_SUB2 + 0); a.moveW_imm_a5(15, R_SUB2 + 2); a.moveW_imm_a5(25, R_SUB2 + 4); a.moveW_imm_a5(25, R_SUB2 + 6);
+    rectInRgn(R_SUB1, RD, D_R1); rectInRgn(R_SUB2, RD, D_R2);
+    ptInRgn(20, 20, RX, X_P1); ptInRgn(45, 45, RX, X_P2); ptInRgn(70, 70, RX, X_P3);
+
+    // Algebraic identities: (A\B) U (A&B) == A, and A^B == (A\B) U (B\A)
+    rgnOp(0xA8E5, RD, RI, RT); eqRgn(RT, RA, EQ_DI);
+    rgnOp(0xA8E6, RB, RA, RC); rgnOp(0xA8E5, RD, RC, RT); eqRgn(RT, RX, EQ_XOR);
+
+    // DiffRgn(A, A) is empty
+    rgnOp(0xA8E6, RA, RA, RT);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(RT); a.trap(0xA8E2); a.moveW_from_sp(0); a.moveW_d_a5(0, EMPTY_AA);
+
+    // CopyRgn preserves non-rectangular shape, OffsetRgn shifts every span
+    a.moveL_a5_to_sp(RD); a.moveL_a5_to_sp(RC); a.trap(0xA8DC);
+    rgnSize(RC, C_SZ);
+    eqRgn(RC, RD, EQ_CPY);
+    a.moveL_a5_to_sp(RC); a.moveW_imm_to_sp(100); a.moveW_imm_to_sp(50); a.trap(0xA8E0);
+    ptInRgn(70, 120, RC, O_P1); ptInRgn(95, 145, RC, O_P2); ptInRgn(20, 20, RC, O_P3);
+
+    // InsetRgn(RI, dh=5, dv=10) -> {40,35,50,55}
+    a.moveL_a5_to_sp(RI); a.moveW_imm_to_sp(5); a.moveW_imm_to_sp(10); a.trap(0xA8E1);
+    a.moveL_a5_a(RI, 0); a.emit16(0x2050);
+    a.emit16(0x2B68); a.emit16(2); a.emit16(static_cast<uint16_t>(INSET_R));
+    a.emit16(0x2B68); a.emit16(6); a.emit16(static_cast<uint16_t>(INSET_R + 4));
+
+    // MapRgn(RD, {0,0,100,100}, {0,0,200,200}) -> 2x scale
+    a.moveW_imm_a5(0, R_SRC + 0); a.moveW_imm_a5(0, R_SRC + 2); a.moveW_imm_a5(100, R_SRC + 4); a.moveW_imm_a5(100, R_SRC + 6);
+    a.moveW_imm_a5(0, R_DST + 0); a.moveW_imm_a5(0, R_DST + 2); a.moveW_imm_a5(200, R_DST + 4); a.moveW_imm_a5(200, R_DST + 6);
+    a.moveL_a5_to_sp(RD); a.pea_a5(R_SRC); a.pea_a5(R_DST); a.trap(0xA8FB);
+    ptInRgn(40, 40, RD, MAP_P1); ptInRgn(90, 90, RD, MAP_P2);
+
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("NonRectRgnS22Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_GT(mem.read16(at(U_SZ)), 10u);
+    EXPECT_GT(mem.read16(at(D_SZ)), 10u);
+    EXPECT_GT(mem.read16(at(X_SZ)), 10u);
+    EXPECT_EQ(mem.read16(at(I_SZ)), 10u);
+    EXPECT_EQ(mem.read16(at(C_SZ)), mem.read16(at(D_SZ)));
+
+    EXPECT_EQ(mem.read16(at(U_P1)), 0x0100u);
+    EXPECT_EQ(mem.read16(at(U_P2)), 0x0000u);
+    EXPECT_EQ(mem.read16(at(U_P3)), 0x0000u);
+    EXPECT_EQ(mem.read16(at(U_P4)), 0x0100u);
+    EXPECT_EQ(mem.read16(at(D_P1)), 0x0100u);
+    EXPECT_EQ(mem.read16(at(D_P2)), 0x0000u);
+    EXPECT_EQ(mem.read16(at(D_R1)), 0x0000u);
+    EXPECT_EQ(mem.read16(at(D_R2)), 0x0100u);
+    EXPECT_EQ(mem.read16(at(X_P1)), 0x0100u);
+    EXPECT_EQ(mem.read16(at(X_P2)), 0x0000u);
+    EXPECT_EQ(mem.read16(at(X_P3)), 0x0100u);
+
+    EXPECT_EQ(mem.read16(at(EQ_DI)), 0x0100u);
+    EXPECT_EQ(mem.read16(at(EQ_XOR)), 0x0100u);
+    EXPECT_EQ(mem.read16(at(EQ_CPY)), 0x0100u);
+    EXPECT_EQ(mem.read16(at(EMPTY_AA)), 0x0100u);
+
+    EXPECT_EQ(mem.read16(at(O_P1)), 0x0100u);
+    EXPECT_EQ(mem.read16(at(O_P2)), 0x0000u);
+    EXPECT_EQ(mem.read16(at(O_P3)), 0x0000u);
+
+    MacRect insetR = mem.readRect(at(INSET_R));
+    EXPECT_EQ(insetR.top, 40); EXPECT_EQ(insetR.left, 35);
+    EXPECT_EQ(insetR.bottom, 50); EXPECT_EQ(insetR.right, 55);
+
+    EXPECT_EQ(mem.read16(at(MAP_P1)), 0x0100u);
+    EXPECT_EQ(mem.read16(at(MAP_P2)), 0x0000u);
+}
+
+TEST(ToolboxAppsTest, MapPtMapRectMapPolyScalePtSeedFillCalcMask68k) {
+    // Verifies Sprint 22:
+    // _MapPt (0xA8F9), _MapRect (0xA8FA), _ScalePt (0xA8F8), _MapPoly (0xA8FC),
+    // _SeedFill (0xA839), and _CalcMask (0xA838).
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t PT_MAP = -12, PT_SCALE = -16, R_MAP = -24;
+    constexpr int16_t SR1 = -32, DR1 = -40, DR2 = -48, SR_P = -56, DR_P = -64;
+    constexpr int16_t POLY_H = -68, POLY_BB = -76, POLY_V1 = -80, POLY_V2 = -84;
+    constexpr int16_t DST_FILL = -104, DST_BORDER = -120, DST_MASK = -136;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+    a.trap(0xA912);
+
+    // MapPt: (25, 50) from {0,0,100,200} to {10,20,110,220} -> (35, 70)
+    a.moveW_imm_a5(0, SR1 + 0); a.moveW_imm_a5(0, SR1 + 2); a.moveW_imm_a5(100, SR1 + 4); a.moveW_imm_a5(200, SR1 + 6);
+    a.moveW_imm_a5(10, DR1 + 0); a.moveW_imm_a5(20, DR1 + 2); a.moveW_imm_a5(110, DR1 + 4); a.moveW_imm_a5(220, DR1 + 6);
+    a.moveW_imm_a5(25, PT_MAP + 0); a.moveW_imm_a5(50, PT_MAP + 2);
+    a.pea_a5(PT_MAP); a.pea_a5(SR1); a.pea_a5(DR1); a.trap(0xA8F9);
+
+    // MapRect: {10,20,50,100} from {0,0,100,200} to {0,0,200,400} -> {20,40,100,200}
+    a.moveW_imm_a5(0, DR2 + 0); a.moveW_imm_a5(0, DR2 + 2); a.moveW_imm_a5(200, DR2 + 4); a.moveW_imm_a5(400, DR2 + 6);
+    a.moveW_imm_a5(10, R_MAP + 0); a.moveW_imm_a5(20, R_MAP + 2); a.moveW_imm_a5(50, R_MAP + 4); a.moveW_imm_a5(100, R_MAP + 6);
+    a.pea_a5(R_MAP); a.pea_a5(SR1); a.pea_a5(DR2); a.trap(0xA8FA);
+
+    // ScalePt: (25, 50) from {0,0,100,200} to {0,0,200,100} -> (50, 25)
+    a.moveW_imm_a5(0, DR_P + 0); a.moveW_imm_a5(0, DR_P + 2); a.moveW_imm_a5(200, DR_P + 4); a.moveW_imm_a5(100, DR_P + 6);
+    a.moveW_imm_a5(25, PT_SCALE + 0); a.moveW_imm_a5(50, PT_SCALE + 2);
+    a.pea_a5(PT_SCALE); a.pea_a5(SR1); a.pea_a5(DR_P); a.trap(0xA8F8);
+
+    // MapPoly: 3 vertices (0,0),(50,50),(0,100), bbox {0,0,50,100}, {0,0,100,100} -> {0,0,200,300}
+    a.moveL_imm_d(22u, 0); a.trap(0xA122); a.moveL_a_a5(0, POLY_H); // _NewHandle(22)
+    a.emit16(0x2050); // MOVEA.L (A0),A0
+    a.emit16(0x317C); a.emit16(22); a.emit16(0);
+    a.emit16(0x317C); a.emit16(0);  a.emit16(2);
+    a.emit16(0x317C); a.emit16(0);  a.emit16(4);
+    a.emit16(0x317C); a.emit16(50); a.emit16(6);
+    a.emit16(0x317C); a.emit16(100); a.emit16(8);
+    a.emit16(0x317C); a.emit16(0);  a.emit16(10); a.emit16(0x317C); a.emit16(0);   a.emit16(12);
+    a.emit16(0x317C); a.emit16(50); a.emit16(14); a.emit16(0x317C); a.emit16(50);  a.emit16(16);
+    a.emit16(0x317C); a.emit16(0);  a.emit16(18); a.emit16(0x317C); a.emit16(100); a.emit16(20);
+    a.moveW_imm_a5(0, SR_P + 0); a.moveW_imm_a5(0, SR_P + 2); a.moveW_imm_a5(100, SR_P + 4); a.moveW_imm_a5(100, SR_P + 6);
+    a.moveW_imm_a5(0, DR_P + 0); a.moveW_imm_a5(0, DR_P + 2); a.moveW_imm_a5(200, DR_P + 4); a.moveW_imm_a5(300, DR_P + 6);
+    a.moveL_a5_to_sp(POLY_H); a.pea_a5(SR_P); a.pea_a5(DR_P); a.trap(0xA8FC);
+    a.moveL_a5_a(POLY_H, 0); a.emit16(0x2050);
+    a.emit16(0x2B68); a.emit16(2);  a.emit16(static_cast<uint16_t>(POLY_BB));
+    a.emit16(0x2B68); a.emit16(6);  a.emit16(static_cast<uint16_t>(POLY_BB + 4));
+    a.emit16(0x2B68); a.emit16(14); a.emit16(static_cast<uint16_t>(POLY_V1));
+    a.emit16(0x2B68); a.emit16(18); a.emit16(static_cast<uint16_t>(POLY_V2));
+
+    // _SeedFill interior (7, 3)
+    a.pea_pc("box_bmp"); a.pea_a5(DST_FILL);
+    a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(8); a.moveW_imm_to_sp(1);
+    a.moveW_imm_to_sp(7); a.moveW_imm_to_sp(3); a.trap(0xA839);
+
+    // _SeedFill on border (2, 1) -> all zeros
+    a.pea_pc("box_bmp"); a.pea_a5(DST_BORDER);
+    a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(8); a.moveW_imm_to_sp(1);
+    a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(1); a.trap(0xA839);
+
+    // _CalcMask silhouette
+    a.pea_pc("box_bmp"); a.pea_a5(DST_MASK);
+    a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(8); a.moveW_imm_to_sp(1);
+    a.trap(0xA838);
+
+    a.trap(0xA9F4);
+
+    // 16x8 hollow box bitmap: rows 1 & 6 = 0x3FFC, rows 2..5 = 0x2004, rows 0 & 7 = 0x0000
+    a.align2();
+    a.label("box_bmp");
+    const uint16_t kBox[8] = {0x0000, 0x3FFC, 0x2004, 0x2004, 0x2004, 0x2004, 0x3FFC, 0x0000};
+    for (uint16_t row : kBox) a.emit16(row);
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("MapSeedMaskS22Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_EQ(mem.readPoint(at(PT_MAP)).v, 35);
+    EXPECT_EQ(mem.readPoint(at(PT_MAP)).h, 70);
+    MacRect rm = mem.readRect(at(R_MAP));
+    EXPECT_EQ(rm.top, 20); EXPECT_EQ(rm.left, 40); EXPECT_EQ(rm.bottom, 100); EXPECT_EQ(rm.right, 200);
+    EXPECT_EQ(mem.readPoint(at(PT_SCALE)).v, 50);
+    EXPECT_EQ(mem.readPoint(at(PT_SCALE)).h, 25);
+
+    MacRect pb = mem.readRect(at(POLY_BB));
+    EXPECT_EQ(pb.top, 0); EXPECT_EQ(pb.left, 0); EXPECT_EQ(pb.bottom, 100); EXPECT_EQ(pb.right, 300);
+    EXPECT_EQ(mem.readPoint(at(POLY_V1)).v, 100); EXPECT_EQ(mem.readPoint(at(POLY_V1)).h, 150);
+    EXPECT_EQ(mem.readPoint(at(POLY_V2)).v, 0);   EXPECT_EQ(mem.readPoint(at(POLY_V2)).h, 300);
+
+    for (int r = 0; r < 8; ++r) {
+        uint16_t wantFill = (r >= 2 && r <= 5) ? 0x1FF8u : 0x0000u;
+        uint16_t wantMask = (r >= 1 && r <= 6) ? 0x3FFCu : 0x0000u;
+        EXPECT_EQ(mem.read16(at(DST_FILL + r * 2)), wantFill) << "SeedFill row " << r;
+        EXPECT_EQ(mem.read16(at(DST_BORDER + r * 2)), 0x0000u) << "Border SeedFill row " << r;
+        EXPECT_EQ(mem.read16(at(DST_MASK + r * 2)), wantMask) << "CalcMask row " << r;
+    }
+}
+
+TEST(ToolboxAppsTest, MultiFileResourceChainScopingUnique1IDAndDetach68k) {
+    // Verifies Sprint 22:
+    // Multi-file Resource Manager scoping across CurResFile + app resource file:
+    // CountResources vs Count1Resources, GetIndResource vs Get1IndResource,
+    // Get1IndType, UniqueID vs Unique1ID, HomeResFile, GetResAttrs/SetResAttrs,
+    // ChangedResource, and DetachResource (incl. resNotFound on already-detached handle).
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t SPEC = -80;
+    constexpr int16_t APP_REF = -84, EXTRA_REF = -86, CUR_REF = -88;
+    constexpr int16_t CNT_ALL = -90, CNT_1 = -92, U_1 = -94, U_ALL = -96;
+    constexpr int16_t FOUND_XTYP = -98, HOME1 = -100, HOME_DET = -102, DET_ERR2 = -104;
+    constexpr int16_t H_DET = -110, H_REFETCH = -114, ATTR1 = -118, TMP_TYPE = -124;
+    constexpr int16_t DET_TEXT = -144, NTYPES = -146;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+
+    // Record app CurResFile
+    a.clrW_to_sp(); a.trap(0xA994); a.moveW_from_sp(0); a.moveW_d_a5(0, APP_REF);
+
+    // Build FSSpec for PREFS_DIR_ID:"ExtraRes"
+    a.moveW_imm_a5(MacVFS::DEFAULT_VREFNUM, SPEC + 0);
+    a.moveL_imm_d(MacVFS::PREFS_DIR_ID, 0); a.moveL_d_a5(0, SPEC + 2);
+    a.lea_pc("s_name", 0); a.lea_a5(SPEC + 6, 1); a.moveq(15, 1);
+    a.label("cp_name"); a.emit16(0x12D8); a.dbra(1, "cp_name");
+
+    // FSpCreateResFile + FSpOpenResFile (perm=3)
+    a.pea_a5(SPEC); a.moveL_imm_to_sp(fourCC("TEST")); a.moveL_imm_to_sp(fourCC("RSRC"));
+    a.moveW_imm_to_sp(0); a.moveq(14, 0); a.trap(0xAA52);
+    a.clrW_to_sp(); a.pea_a5(SPEC); a.moveW_imm_to_sp(0x0300);
+    a.moveq(13, 0); a.trap(0xAA52); a.moveW_from_sp(6); a.moveW_d_a5(6, EXTRA_REF);
+    a.clrW_to_sp(); a.trap(0xA994); a.moveW_from_sp(0); a.moveW_d_a5(0, CUR_REF);
+
+    // Add 'STR ' 128 ("FromExtra") & 'XTYP' 128 to ExtraRes
+    a.moveL_imm_d(10u, 0); a.trap(0xA122); a.emit16(0x2E08); // MOVE.L A0,D7
+    a.emit16(0x2050); // A0 = *handle
+    a.lea_pc("s_extra", 1); a.moveq(9, 1);
+    a.label("cp_extra"); a.emit16(0x10D9); a.dbra(1, "cp_extra"); // MOVE.B (A1)+,(A0)+
+    a.moveL_d_to_sp(7); a.moveL_imm_to_sp(fourCC("STR ")); a.moveW_imm_to_sp(128);
+    a.pea_pc("s_rname"); a.trap(0xA9AB); // _AddResource
+    a.moveL_d_to_sp(7); a.trap(0xA9AA); // _ChangedResource
+
+    // SetResAttrs / GetResAttrs (resPreload = 0x0004)
+    a.moveL_d_to_sp(7); a.moveW_imm_to_sp(0x0004); a.trap(0xA9A7);
+    a.clrW_to_sp(); a.moveL_d_to_sp(7); a.trap(0xA9A6); a.moveW_from_sp(0); a.moveW_d_a5(0, ATTR1);
+    a.moveW_a5_to_sp(EXTRA_REF); a.trap(0xA999); // _UpdateResFile
+
+    // Add 'XTYP' 128
+    a.moveL_imm_d(2u, 0); a.trap(0xA122);
+    a.moveL_a_to_sp(0); a.moveL_imm_to_sp(fourCC("XTYP")); a.moveW_imm_to_sp(128);
+    a.pea_pc("s_empty"); a.trap(0xA9AB);
+
+    // Count1Resources('STR ') == 1 vs CountResources('STR ') == 3 (app has 'STR ' 128 & 129!)
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("STR ")); a.trap(0xA80D); a.moveW_from_sp(0); a.moveW_d_a5(0, CNT_1);
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("STR ")); a.trap(0xA99C); a.moveW_from_sp(0); a.moveW_d_a5(0, CNT_ALL);
+
+    // Unique1ID('STR ') == 129, UniqueID('STR ') >= 130
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("STR ")); a.trap(0xA810); a.moveW_from_sp(0); a.moveW_d_a5(0, U_1);
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("STR ")); a.trap(0xA9C1); a.moveW_from_sp(0); a.moveW_d_a5(0, U_ALL);
+
+    // Count1Types == 2 & Get1IndType finds 'XTYP' (1-based index 1 & 2)
+    a.clrW_to_sp(); a.trap(0xA81C); a.moveW_from_sp(0); a.moveW_d_a5(0, NTYPES);
+    a.moveW_imm_a5(0, FOUND_XTYP);
+    a.moveq(1, 5);
+    a.label("type_loop");
+    a.moveW_d_d(5, 4); a.emit16(0x5244); // ADDQ.W #1,D4 (1..2)
+    a.pea_a5(TMP_TYPE); a.moveW_d_to_sp(4); a.trap(0xA80F); // _Get1IndType(VAR t, idx)
+    a.moveL_a5_d(TMP_TYPE, 0);
+    a.emit16(0x0C80); a.emit32(fourCC("XTYP")); // CMPI.L #'XTYP',D0
+    a.bne("not_xtyp");
+    a.moveW_imm_a5(1, FOUND_XTYP);
+    a.label("not_xtyp");
+    a.dbra(5, "type_loop");
+
+    // Get1IndResource('STR ', 1) -> HomeResFile == EXTRA_REF
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("STR ")); a.moveW_imm_to_sp(1); a.trap(0xA80E);
+    a.moveL_from_sp(7); a.moveL_d_a5(7, H_DET);
+    a.clrW_to_sp(); a.moveL_d_to_sp(7); a.trap(0xA9A4); a.moveW_from_sp(0); a.moveW_d_a5(0, HOME1);
+
+    // DetachResource(h) -> HomeResFile == -1, 2nd DetachResource -> resNotFound (-192)
+    a.moveL_d_to_sp(7); a.trap(0xA992);
+    a.clrW_to_sp(); a.moveL_d_to_sp(7); a.trap(0xA9A4); a.moveW_from_sp(0); a.moveW_d_a5(0, HOME_DET);
+    a.moveL_d_to_sp(7); a.trap(0xA992);
+    a.clrW_to_sp(); a.trap(0xA9AF); a.moveW_from_sp(0); a.moveW_d_a5(0, DET_ERR2); // _ResError
+
+    // Re-fetch Get1Resource('STR ', 128) -> brand-new handle != H_DET, detached bytes preserved
+    a.clrL_to_sp(); a.moveL_imm_to_sp(fourCC("STR ")); a.moveW_imm_to_sp(128); a.trap(0xA81F);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, H_REFETCH);
+    a.moveL_a5_a(H_DET, 0); a.emit16(0x2050); // A0 = *H_DET
+    a.lea_a5(DET_TEXT, 1); a.moveq(9, 1);
+    a.label("cp_det"); a.emit16(0x12D8); a.dbra(1, "cp_det");
+
+    a.moveW_a5_to_sp(EXTRA_REF); a.trap(0xA99A); // _CloseResFile
+    a.trap(0xA9F4);
+
+    a.align2();
+    a.label("s_name");  a.emitPString("ExtraRes"); a.align2();
+    a.label("s_extra"); a.emitPString("FromExtra"); a.align2();
+    a.label("s_rname"); a.emitPString("ExtraStr"); a.align2();
+    a.label("s_empty"); a.emitPString(""); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    // Add 'STR ' 128 & 129 to the app resource fork so chain scoping & UniqueID vs Unique1ID diverge
+    rf.addResource(fourCC("STR "), 128, {5, 'A', 'p', 'p', '1', '8'});
+    rf.addResource(fourCC("STR "), 129, {5, 'A', 'p', 'p', '1', '9'});
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("MultiResS22Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(CUR_REF))), static_cast<int16_t>(mem.read16(at(EXTRA_REF))));
+    EXPECT_NE(static_cast<int16_t>(mem.read16(at(EXTRA_REF))), static_cast<int16_t>(mem.read16(at(APP_REF))));
+    EXPECT_NE(mem.read16(at(ATTR1)) & 0x0004u, 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(CNT_1))), 1);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(CNT_ALL))), 3);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(U_1))), 129);
+    EXPECT_GE(static_cast<int16_t>(mem.read16(at(U_ALL))), 130);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(NTYPES))), 2);
+    EXPECT_EQ(mem.read16(at(FOUND_XTYP)), 1u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(HOME1))), static_cast<int16_t>(mem.read16(at(EXTRA_REF))));
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(HOME_DET))), -1);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(DET_ERR2))), MacVFS::resNotFound);
+    EXPECT_NE(mem.read32(at(H_REFETCH)), 0u);
+    EXPECT_NE(mem.read32(at(H_REFETCH)), mem.read32(at(H_DET)));
+    EXPECT_EQ(mem.readPString(at(DET_TEXT)), "FromExtra");
+}
+
 } // namespace
 } // namespace mac
