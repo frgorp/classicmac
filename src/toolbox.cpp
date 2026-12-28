@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <functional>
+#include <sstream>
 
 namespace mac {
 
@@ -13426,8 +13428,10 @@ bool Toolbox::handlePrGlue() {
 void Toolbox::initBuiltinComponents() {
     components_.clear();
     componentInstances_.clear();
+    osaScripts_.clear();
     nextComponentId_ = 0x00010001u;
     nextComponentInstId_ = 0x00020001u;
+    nextOsaId_ = 1u;
     componentListModSeed_ = 1;
 
     components_.reserve(8);
@@ -13456,6 +13460,8 @@ void Toolbox::initBuiltinComponents() {
                "QuickDraw Raw Compressor", "ClassicMac QuickDraw Image Compressor");
     addBuiltin(fourCC("ttsc"), fourCC("gala"), fourCC("appl"), 0x00010500,
                "MacinTalk", "Mac OS 7.5.5 MacinTalk Speech Synthesizer");
+    addBuiltin(fourCC("osa "), fourCC("ascr"), fourCC("appl"), 0x00010100,
+               "AppleScript", "Mac OS 7.5.5 Open Scripting Architecture Component");
 }
 
 bool Toolbox::handleComponentDispatch() {
@@ -13714,13 +13720,282 @@ bool Toolbox::handleComponentDispatch() {
             uint32_t instId = cpu_.pop32();
             int32_t ok = 0;
             if (auto* inst = findInstance(instId)) {
-                if (findComponent(inst->componentId)) {
+                if (auto* c = findComponent(inst->componentId)) {
                     // Built-in standard selectors: Open(-1), Close(-2), CanDo(-3), Version(-4)
-                    ok = (ftn >= -4 && ftn <= -1) ? 1 : 0;
+                    if (ftn >= -4 && ftn <= -1) {
+                        ok = 1;
+                    } else if (c->type == fourCC("osa ") && c->subType == fourCC("ascr")) {
+                        if (ftn == 0x0003 || ftn == 0x0004 || ftn == 0x0006 ||
+                            ftn == 0x0102 || ftn == 0x0103) {
+                            ok = 1;
+                        }
+                    }
                 }
             }
             mem_.write32(cpu_.a[7], static_cast<uint32_t>(ok));
             return true;
+        }
+        case 0x0000: { // Stacked ComponentCallRecord (0x2F3C paramBytes sel, 0x7000, 0xA82A)
+            uint32_t callRec = cpu_.pop32();
+            uint16_t paramBytes = static_cast<uint16_t>((callRec >> 16) & 0xFFFFu);
+            int16_t cSel = static_cast<int16_t>(callRec & 0xFFFFu);
+            // Peek ComponentInstance right below the params
+            uint32_t ciAddr = cpu_.a[7] + paramBytes;
+            uint32_t instId = (ciAddr + 4u <= RAM_SIZE) ? mem_.read32(ciAddr) : 0u;
+            MacComponentInstance* inst = findInstance(instId);
+            MacComponentRecord* comp = inst ? findComponent(inst->componentId) : nullptr;
+            if (!comp || comp->type != fourCC("osa ") || comp->subType != fourCC("ascr")) {
+                cpu_.a[7] += paramBytes + 4u;
+                mem_.write32(cpu_.a[7], static_cast<uint32_t>(static_cast<int32_t>(kBadComponentSelector)));
+                return true;
+            }
+            constexpr int32_t kErrOSAInvalidID = -1751;
+            constexpr int32_t kErrOSAScriptError = -1753;
+            auto makeTextDesc = [&](uint32_t descPtr, const std::string& text) {
+                if (!descPtr || descPtr + 8u > RAM_SIZE) return;
+                AEDescStore st;
+                st.descType = fourCC("TEXT");
+                st.rawData.assign(text.begin(), text.end());
+                uint32_t h = createAEDescHandle(st);
+                mem_.write32(descPtr + 0, st.descType);
+                mem_.write32(descPtr + 4, h);
+            };
+            auto readTextDesc = [&](uint32_t descPtr, std::string& out) -> bool {
+                out.clear();
+                if (!descPtr || descPtr + 8u > RAM_SIZE) return false;
+                uint32_t h = mem_.read32(descPtr + 4) & 0x00FFFFFFu;
+                if (!h) return false;
+                auto it = aeDescs_.find(h);
+                if (it != aeDescs_.end() && !it->second.rawData.empty()) {
+                    out.assign(reinterpret_cast<const char*>(it->second.rawData.data()), it->second.rawData.size());
+                    return true;
+                }
+                uint32_t p = mem_.derefHandle(h) & 0x00FFFFFFu;
+                uint32_t sz = mem_.getHandleSize(h);
+                if (p && sz > 0 && p + sz <= RAM_SIZE) {
+                    out.resize(sz);
+                    mem_.readBytes(p, reinterpret_cast<uint8_t*>(out.data()), sz);
+                    return true;
+                }
+                return false;
+            };
+            auto trimStr = [](const std::string& s) -> std::string {
+                size_t a = 0;
+                while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+                size_t b = s.size();
+                while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+                return s.substr(a, b - a);
+            };
+            auto lowerStr = [](std::string s) -> std::string {
+                for (char& ch : s) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                return s;
+            };
+            auto parseNum = [&](const std::string& s, double& out) -> bool {
+                std::string t = trimStr(s);
+                if (t.empty()) return false;
+                char* end = nullptr;
+                out = std::strtod(t.c_str(), &end);
+                return end == t.c_str() + t.size();
+            };
+            auto fmtNum = [](double v) -> std::string {
+                char buf[64];
+                if (std::fabs(v - std::round(v)) < 1e-9) std::snprintf(buf, sizeof(buf), "%.0f", std::round(v));
+                else std::snprintf(buf, sizeof(buf), "%.6g", v);
+                return std::string(buf);
+            };
+            std::function<std::string(const std::string&, const std::unordered_map<std::string, std::string>&)> evalAtom;
+            evalAtom = [&](const std::string& s, const std::unordered_map<std::string, std::string>& vars) -> std::string {
+                std::string t = trimStr(s);
+                if (t.empty()) return "";
+                if (t.size() >= 2 && t.front() == '"' && t.back() == '"') return t.substr(1, t.size() - 2);
+                for (char op : {'+', '-', '*', '/'}) {
+                    bool inQ = false;
+                    for (size_t i = t.size(); i-- > 1;) {
+                        if (t[i] == '"') inQ = !inQ;
+                        if (!inQ && t[i] == op) {
+                            double a = 0, b = 0;
+                            if (parseNum(evalAtom(t.substr(0, i), vars), a) &&
+                                parseNum(evalAtom(t.substr(i + 1), vars), b)) {
+                                if (op == '+') return fmtNum(a + b);
+                                if (op == '-') return fmtNum(a - b);
+                                if (op == '*') return fmtNum(a * b);
+                                return std::fabs(b) < 1e-12 ? "0" : fmtNum(a / b);
+                            }
+                        }
+                    }
+                }
+                auto it = vars.find(lowerStr(t));
+                return it != vars.end() ? it->second : t;
+            };
+            auto evalExpr = [&](const std::string& expr, const std::unordered_map<std::string, std::string>& vars) -> std::string {
+                std::string out;
+                bool inQ = false;
+                size_t start = 0;
+                for (size_t i = 0; i < expr.size(); ++i) {
+                    if (expr[i] == '"') inQ = !inQ;
+                    else if (!inQ && expr[i] == '&') {
+                        out += evalAtom(expr.substr(start, i - start), vars);
+                        start = i + 1;
+                    }
+                }
+                out += evalAtom(expr.substr(start), vars);
+                return out;
+            };
+            auto checkOSA = [&](const std::string& src) -> bool {
+                int tellD = 0, repD = 0;
+                std::istringstream iss(src);
+                std::string line;
+                while (std::getline(iss, line)) {
+                    std::string t = trimStr(line);
+                    if (t.empty() || (t.size() >= 2 && t[0] == '-' && t[1] == '-')) continue;
+                    bool inQ = false;
+                    for (char ch : t) if (ch == '"') inQ = !inQ;
+                    if (inQ) return false;
+                    std::string lo = lowerStr(t);
+                    if (lo.rfind("tell ", 0) == 0) ++tellD;
+                    else if (lo == "end tell") { if (--tellD < 0) return false; }
+                    else if (lo.rfind("repeat ", 0) == 0) ++repD;
+                    else if (lo == "end repeat") { if (--repD < 0) return false; }
+                }
+                return tellD == 0 && repD == 0;
+            };
+            auto evalOSA = [&](const std::string& src) -> std::string {
+                std::vector<std::string> lines;
+                std::istringstream iss(src);
+                std::string line;
+                while (std::getline(iss, line)) lines.push_back(line);
+                std::unordered_map<std::string, std::string> vars;
+                std::string result;
+                std::function<void(size_t&, int)> runBlk = [&](size_t& pc, int depth) {
+                    if (depth > 16) return;
+                    while (pc < lines.size()) {
+                        std::string t = trimStr(lines[pc]);
+                        if (t.empty() || (t.size() >= 2 && t[0] == '-' && t[1] == '-')) { ++pc; continue; }
+                        std::string lo = lowerStr(t);
+                        if (lo == "end tell" || lo == "end repeat") { ++pc; return; }
+                        if (lo.rfind("tell ", 0) == 0) { ++pc; runBlk(pc, depth + 1); continue; }
+                        if (lo.rfind("repeat ", 0) == 0) {
+                            size_t tp = lo.find(" times");
+                            int n = 1;
+                            if (tp != std::string::npos) {
+                                double dv = 1.0;
+                                if (parseNum(evalExpr(t.substr(7, tp - 7), vars), dv)) {
+                                    n = std::clamp(static_cast<int>(dv), 0, 100);
+                                }
+                            }
+                            size_t bStart = pc + 1, scan = bStart;
+                            int d = 1;
+                            while (scan < lines.size() && d > 0) {
+                                std::string sl = lowerStr(trimStr(lines[scan]));
+                                if (sl.rfind("repeat ", 0) == 0) ++d;
+                                else if (sl == "end repeat") --d;
+                                ++scan;
+                            }
+                            for (int r = 0; r < n; ++r) { size_t inner = bStart; runBlk(inner, depth + 1); }
+                            pc = scan;
+                            continue;
+                        }
+                        if (lo.rfind("set ", 0) == 0) {
+                            size_t toPos = lo.find(" to ");
+                            if (toPos != std::string::npos) {
+                                result = evalExpr(t.substr(toPos + 4), vars);
+                                vars[lowerStr(trimStr(t.substr(4, toPos - 4)))] = result;
+                            }
+                            ++pc;
+                            continue;
+                        }
+                        if (lo.rfind("return ", 0) == 0) { result = evalExpr(t.substr(7), vars); ++pc; return; }
+                        if (lo.rfind("display dialog ", 0) == 0) { result = evalExpr(t.substr(15), vars); ++pc; continue; }
+                        if (lo.rfind("say ", 0) == 0) { result = evalExpr(t.substr(4), vars); ++pc; continue; }
+                        result = evalExpr(t, vars);
+                        ++pc;
+                    }
+                };
+                size_t pc = 0;
+                runBlk(pc, 0);
+                return result;
+            };
+
+            switch (cSel) {
+                case 0x0102: { // OSAScriptingComponentName(ci, AEDesc* outName) [4B]
+                    if (paramBytes != 4) { cpu_.a[7] += paramBytes + 4u; mem_.write32(cpu_.a[7], static_cast<uint32_t>(kBadComponentSelector)); return true; }
+                    uint32_t outDesc = cpu_.pop32() & 0x00FFFFFFu;
+                    cpu_.pop32(); // ci
+                    makeTextDesc(outDesc, "AppleScript");
+                    mem_.write32(cpu_.a[7], 0);
+                    return true;
+                }
+                case 0x0103: { // OSACompile(ci, const AEDesc* src, long modeFlags, OSAID* outID) [12B]
+                    if (paramBytes != 12) { cpu_.a[7] += paramBytes + 4u; mem_.write32(cpu_.a[7], static_cast<uint32_t>(kBadComponentSelector)); return true; }
+                    uint32_t outIdPtr = cpu_.pop32() & 0x00FFFFFFu;
+                    cpu_.pop32(); // modeFlags
+                    uint32_t srcDesc = cpu_.pop32() & 0x00FFFFFFu;
+                    cpu_.pop32(); // ci
+                    std::string src;
+                    readTextDesc(srcDesc, src);
+                    if (!checkOSA(src)) {
+                        mem_.write32(cpu_.a[7], static_cast<uint32_t>(kErrOSAScriptError));
+                        return true;
+                    }
+                    uint32_t id = (outIdPtr && outIdPtr + 4u <= RAM_SIZE) ? mem_.read32(outIdPtr) : 0u;
+                    if (id == 0 || osaScripts_.find(id) == osaScripts_.end()) id = nextOsaId_++;
+                    osaScripts_[id] = {id, src, "", false};
+                    if (outIdPtr && outIdPtr + 4u <= RAM_SIZE) mem_.write32(outIdPtr, id);
+                    mem_.write32(cpu_.a[7], 0);
+                    return true;
+                }
+                case 0x0003: { // OSAExecute(ci, scriptID, contextID, modeFlags, OSAID* outValID) [16B]
+                    if (paramBytes != 16) { cpu_.a[7] += paramBytes + 4u; mem_.write32(cpu_.a[7], static_cast<uint32_t>(kBadComponentSelector)); return true; }
+                    uint32_t outValPtr = cpu_.pop32() & 0x00FFFFFFu;
+                    cpu_.pop32(); // modeFlags
+                    cpu_.pop32(); // contextID
+                    uint32_t scriptId = cpu_.pop32();
+                    cpu_.pop32(); // ci
+                    auto it = osaScripts_.find(scriptId);
+                    if (it == osaScripts_.end()) {
+                        mem_.write32(cpu_.a[7], static_cast<uint32_t>(kErrOSAInvalidID));
+                        return true;
+                    }
+                    std::string val = evalOSA(it->second.source);
+                    uint32_t valId = nextOsaId_++;
+                    osaScripts_[valId] = {valId, "", val, true};
+                    if (outValPtr && outValPtr + 4u <= RAM_SIZE) mem_.write32(outValPtr, valId);
+                    mem_.write32(cpu_.a[7], 0);
+                    return true;
+                }
+                case 0x0004: { // OSADisplay(ci, scriptValueID, desiredType, modeFlags, AEDesc* outText) [16B]
+                    if (paramBytes != 16) { cpu_.a[7] += paramBytes + 4u; mem_.write32(cpu_.a[7], static_cast<uint32_t>(kBadComponentSelector)); return true; }
+                    uint32_t outDesc = cpu_.pop32() & 0x00FFFFFFu;
+                    cpu_.pop32(); // modeFlags
+                    cpu_.pop32(); // desiredType
+                    uint32_t valId = cpu_.pop32();
+                    cpu_.pop32(); // ci
+                    auto it = osaScripts_.find(valId);
+                    if (it == osaScripts_.end()) {
+                        mem_.write32(cpu_.a[7], static_cast<uint32_t>(kErrOSAInvalidID));
+                        return true;
+                    }
+                    makeTextDesc(outDesc, it->second.isValue ? it->second.result : it->second.source);
+                    mem_.write32(cpu_.a[7], 0);
+                    return true;
+                }
+                case 0x0006: { // OSADispose(ci, scriptID) [4B]
+                    if (paramBytes != 4) { cpu_.a[7] += paramBytes + 4u; mem_.write32(cpu_.a[7], static_cast<uint32_t>(kBadComponentSelector)); return true; }
+                    uint32_t scriptId = cpu_.pop32();
+                    cpu_.pop32(); // ci
+                    if (osaScripts_.erase(scriptId) == 0) {
+                        mem_.write32(cpu_.a[7], static_cast<uint32_t>(kErrOSAInvalidID));
+                        return true;
+                    }
+                    mem_.write32(cpu_.a[7], 0);
+                    return true;
+                }
+                default: {
+                    cpu_.a[7] += paramBytes + 4u;
+                    mem_.write32(cpu_.a[7], static_cast<uint32_t>(static_cast<int32_t>(kBadComponentSelector)));
+                    return true;
+                }
+            }
         }
         case -4: { // GetComponentVersion(ci) -> long (kComponentVersionSelect = 0xFFFC)
             uint32_t instId = cpu_.pop32();

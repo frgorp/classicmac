@@ -798,10 +798,18 @@ private:
         uint32_t a5 = 0;
         int16_t lastError = 0;
     };
+    struct OSAScriptRecord {
+        uint32_t id = 0;
+        std::string source;
+        std::string result;
+        bool isValue = false;
+    };
     std::vector<MacComponentRecord> components_;
     std::vector<MacComponentInstance> componentInstances_;
+    std::unordered_map<uint32_t, OSAScriptRecord> osaScripts_;
     uint32_t nextComponentId_ = 0x00010001u;
     uint32_t nextComponentInstId_ = 0x00020001u;
+    uint32_t nextOsaId_ = 1u;
     int32_t componentListModSeed_ = 1;
     void initBuiltinComponents();
 

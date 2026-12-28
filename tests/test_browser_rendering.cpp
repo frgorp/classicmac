@@ -6887,3 +6887,173 @@ TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint30) {
     web.navigate("https://smoke30.classic.example/#dest", true);
     EXPECT_GT(web.scrollY(), 0);
 }
+
+TEST_F(BrowserRenderingFixture, ClipPathShapesBackdropGradientAndScrollProperties) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s31-css",
+        "<!DOCTYPE html><html><head><style>"
+        "html { scroll-behavior: smooth; overscroll-behavior: contain; }"
+        "body { margin:0; padding:0; background:#ffffff; }"
+        ".ins { width:100px; height:60px; position:absolute; left:10px; top:10px; background:#ef4444; clip-path:inset(8px round 20px 6px); }"
+        ".cir { width:60px; height:60px; position:absolute; left:130px; top:10px; background:#3b82f6; clip-path:circle(50% at 50% 50%); }"
+        ".ell { width:100px; height:60px; position:absolute; left:210px; top:10px; background:#10b981; clip-path:ellipse(45% 40% at 50% 50%); }"
+        "dialog::backdrop { background: linear-gradient(to right, rgba(220,38,38,0.6), rgba(37,99,235,0.6)); }"
+        "</style></head><body>"
+        "<div class='ins'></div><div class='cir'></div><div class='ell'></div>"
+        "<dialog id='d'>Modal</dialog>"
+        "<script>"
+        "window.sup = [CSS.supports('scroll-behavior','smooth'), CSS.supports('overscroll-behavior','contain'), CSS.supports('overscroll-behavior','none auto'), CSS.supports('overscroll-behavior','bogus')].join('|');"
+        "window.scrollTo({ top: 0, behavior: 'smooth' });"
+        "window.sbeh = document.__lastScrollBehavior || '';"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.sup"), "true|true|true|false");
+    EXPECT_EQ(web.evalConsole("window.sbeh"), "smooth");
+    // Clipped outer inset corner of .ins (10,10..17,17) stays white; center stays red
+    EXPECT_TRUE(hasRGBNear(qd, 11, 11, 14, 14, 0xff, 0xff, 0xff, 10));
+    EXPECT_TRUE(hasRGBNear(qd, 55, 35, 65, 45, 0xef, 0x44, 0x44, 18));
+    // Circle corner (131,11) stays white; center stays blue
+    EXPECT_TRUE(hasRGBNear(qd, 131, 11, 133, 13, 0xff, 0xff, 0xff, 10));
+    EXPECT_TRUE(hasRGBNear(qd, 155, 35, 165, 45, 0x3b, 0x82, 0xf6, 18));
+    // Ellipse corner (211,11) stays white; center stays emerald
+    EXPECT_TRUE(hasRGBNear(qd, 211, 11, 214, 14, 0xff, 0xff, 0xff, 10));
+    EXPECT_TRUE(hasRGBNear(qd, 255, 35, 265, 45, 0x10, 0xb9, 0x81, 18));
+
+    // Open modal dialog and verify gradient ::backdrop tints left side reddish & right side bluish!
+    web.evalConsole("document.getElementById('d').showModal(); 'ok'");
+    web.poll();
+    web.render(vp, false);
+    const uint8_t* fb = qd.colorFramebuffer();
+    const int sw = qd.screenWidth();
+    const size_t lo = static_cast<size_t>(220 * sw + 12) * 3u;
+    const size_t ro = static_cast<size_t>(220 * sw + 610) * 3u;
+    EXPECT_GT(static_cast<int>(fb[lo + 0]), static_cast<int>(fb[lo + 2]) + 40);
+    EXPECT_GT(static_cast<int>(fb[ro + 2]), static_cast<int>(fb[ro + 0]) + 40);
+}
+
+TEST_F(BrowserRenderingFixture, WebCryptoAesKwRfc3394WrapAndUnwrapRawAndJwk) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s31-aeskw",
+        "<!DOCTYPE html><html><body><script>"
+        "function hexToBuf(h){var a=new Uint8Array(h.length/2);for(var i=0;i<a.length;i++)a[i]=parseInt(h.substr(i*2,2),16);return a;}"
+        "function bufToHex(b){var u=new Uint8Array(b),s='';for(var i=0;i<u.length;i++)s+=('0'+u[i].toString(16)).slice(-2);return s.toUpperCase();}"
+        "var kekBytes = hexToBuf('000102030405060708090A0B0C0D0E0F');"
+        "var keyData  = hexToBuf('00112233445566778899AABBCCDDEEFF');"
+        "var expected = '1FA68B0A8112B447AEF34BD8FB5A7B829D3E862371D2CFE5';"
+        "Promise.all(["
+        "  crypto.subtle.importKey('raw', kekBytes, { name: 'AES-KW' }, true, ['wrapKey', 'unwrapKey']),"
+        "  crypto.subtle.importKey('raw', keyData,  { name: 'AES-GCM' }, true, ['encrypt', 'decrypt'])"
+        "]).then(function(ks) {"
+        "  var kek = ks[0], target = ks[1];"
+        "  return crypto.subtle.exportKey('jwk', kek).then(function(kj) {"
+        "    return crypto.subtle.wrapKey('raw', target, kek, { name: 'AES-KW' }).then(function(wrappedRaw) {"
+        "      var hex = bufToHex(wrappedRaw);"
+        "      return crypto.subtle.unwrapKey('raw', wrappedRaw, kek, { name: 'AES-KW' }, { name: 'AES-GCM' }, true, ['encrypt']).then(function(unwrapped) {"
+        "        return crypto.subtle.exportKey('raw', unwrapped).then(function(r2) {"
+        "          return crypto.subtle.wrapKey('jwk', target, kek, { name: 'AES-KW' }).then(function(wrappedJwk) {"
+        "            return crypto.subtle.unwrapKey('jwk', wrappedJwk, kek, { name: 'AES-KW' }, { name: 'AES-GCM' }, true, ['decrypt']).then(function(uJwk) {"
+        "              return crypto.subtle.exportKey('raw', uJwk).then(function(r3) {"
+        "                var bad = new Uint8Array(wrappedRaw.slice(0)); bad[0] ^= 0xFF;"
+        "                return crypto.subtle.unwrapKey('raw', bad, kek, { name: 'AES-KW' }, { name: 'AES-GCM' }, true, ['encrypt']).then("
+        "                  function() { window.kwOut = 'TAMPER_PASSED'; },"
+        "                  function() { window.kwOut = [kj.alg, hex === expected, bufToHex(r2) === bufToHex(keyData), bufToHex(r3) === bufToHex(keyData), 'tamper-rejected'].join('|'); }"
+        "                );"
+        "              });"
+        "            });"
+        "          });"
+        "        });"
+        "      });"
+        "    });"
+        "  });"
+        "});"
+        "</script></body></html>", true);
+    web.poll();
+    EXPECT_EQ(web.evalConsole("window.kwOut"), "A128KW|true|true|true|tamper-rejected");
+}
+
+TEST_F(BrowserRenderingFixture, EventTargetOptionsOncePassiveAndAbortSignal) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s31-ev",
+        "<!DOCTYPE html><html><body><div id='t'></div><script>"
+        "var t = document.getElementById('t');"
+        "var log = [];"
+        "var ac = new AbortController();"
+        "t.addEventListener('ping', function() { log.push('sig'); }, { signal: ac.signal });"
+        "t.addEventListener('ping', function() { log.push('once'); }, { once: true });"
+        "t.addEventListener('ping', function(e) { log.push('passive'); e.preventDefault(); }, { passive: true });"
+        "var pre = AbortSignal.abort('done');"
+        "t.addEventListener('ping', function() { log.push('never'); }, { signal: pre });"
+        "var ev1 = new Event('ping', { cancelable: true });"
+        "t.dispatchEvent(ev1);"
+        "var preventedAfterPassive = ev1.defaultPrevented;"
+        "ac.abort();"
+        "var ev2 = new Event('ping', { cancelable: true });"
+        "t.dispatchEvent(ev2);"
+        "t.addEventListener('ping', function(e) { e.preventDefault(); });"
+        "var ev3 = new Event('ping', { cancelable: true });"
+        "t.dispatchEvent(ev3);"
+        "window.evOut = [log.join(','), preventedAfterPassive, ev3.defaultPrevented].join('|');"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("window.evOut"), "sig,once,passive,passive,passive|false|true");
+}
+
+TEST_F(BrowserRenderingFixture, InertAttributeAndWhatwgUrlPrototypeSetters) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s31-inert-url",
+        "<!DOCTYPE html><html><body style='margin:0;padding:0;'>"
+        "<div id='zone' inert style='width:200px;height:40px;'>"
+        "<button id='ib' style='width:120px;height:30px;' onclick='window.hits++'>Blocked</button>"
+        "</div>"
+        "<button id='ab' style='width:120px;height:30px;' onclick='window.hits++'>Active</button>"
+        "<script>"
+        "window.hits = 0;"
+        "var hasProtoInert = !!(Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'inert') || {}).set;"
+        "var zone = document.getElementById('zone');"
+        "var wasInert = zone.inert;"
+        "var hasProtoHostSet = !!(Object.getOwnPropertyDescriptor(URL.prototype, 'hostname') || {}).set;"
+        "var u = new URL('http://example.com:8080/a/b/c?x=1#old');"
+        "u.protocol = 'https:'; u.username = 'u'; u.password = 'p'; u.hostname = 'MAC.EXAMPLE';"
+        "u.port = '443'; u.pathname = 'docs/../guide'; u.search = 'k=2'; u.hash = 'top';"
+        "var h1 = u.href;"
+        "u.port = '8443'; u.search = ''; u.hash = '';"
+        "window.urlOut = [hasProtoInert, wasInert, hasProtoHostSet, h1, u.href].join('|');"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.urlOut"),
+              "true|true|true|https://u:p@mac.example/guide?k=2#top|https://u:p@mac.example:8443/guide");
+    // Click inside inert button -> blocked!
+    web.handleClick(40, 15, vp, false);
+    EXPECT_EQ(web.evalConsole("window.hits"), "0");
+    // elementFromPoint inside inert zone skips #zone and #ib (falls through to non-inert BODY)
+    EXPECT_EQ(web.evalConsole("var h = document.elementFromPoint(40, 15); h ? h.tagName : 'NULL'"), "BODY");
+    // Click active button -> fires!
+    web.handleClick(40, 55, vp, false);
+    EXPECT_EQ(web.evalConsole("window.hits"), "1");
+    // Remove inert via JS setter -> now clickable!
+    web.evalConsole("document.getElementById('zone').inert = false; 'ok'");
+    web.poll();
+    web.render(vp, false);
+    web.handleClick(40, 15, vp, false);
+    EXPECT_EQ(web.evalConsole("window.hits"), "2");
+}
+
+TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint31) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://smoke31.classic.example/",
+        "<!DOCTYPE html><html><head><style>"
+        "html { scroll-behavior: smooth; overscroll-behavior: contain; }"
+        ".ok { width:140px; height:40px; background:#22c55e; clip-path:inset(4px round 12px); }"
+        "</style></head><body style='visibility:hidden;'>"
+        "<div class='ok'></div>"
+        "<form action='/search'><textarea rows='1' name='q'>mac</textarea></form>"
+        "<div style='height:480px;'></div><h2 id='dest'>Dest</h2>"
+        "<script>"
+        "var s = document.createElement('style'); s.textContent = 'body { visibility: visible !important; }';"
+        "document.getElementsByTagName('HEAD')[0].appendChild(s);"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 30, 12, 120, 32, 0x22, 0xc5, 0x5e, 16));
+    EXPECT_GT(web.findFragmentY("dest"), 420);
+    web.navigate("https://smoke31.classic.example/#dest", true);
+    EXPECT_GT(web.scrollY(), 0);
+}

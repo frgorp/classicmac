@@ -655,6 +655,10 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     desktop_.setDoubleClickSpeed(cfg.double_click_speed);
     desktop_.setKeyRepeatRate(cfg.key_repeat_rate);
     desktop_.setKeyRepeatDelay(cfg.key_repeat_delay);
+    // [keyboard] Mac OS 7.5.5 Keyboard control panel
+    desktop_.setKeyboardLayout(cfg.keyboardLayout);
+    desktop_.setKbRepeatRate(cfg.keyRepeatRate);
+    desktop_.setKbRepeatDelay(cfg.keyRepeatDelay);
     // [sharing] Sharing Setup control panel: Owner Name, Macintosh Name, File Sharing, Program Linking
     desktop_.setOwnerName(cfg.owner_name);
     desktop_.setMacintoshName(cfg.macintosh_name);
@@ -1483,6 +1487,9 @@ void ClassicMacApp::saveConfigNow(bool showNotice) {
     cfg.playBootChime = desktop_.playBootChimeEnabled();
     cfg.guestAccessEnabled = desktop_.guestAccessEnabled();
     cfg.extraUsers = desktop_.extraUsers();
+    cfg.keyboardLayout = desktop_.keyboardLayout();
+    cfg.keyRepeatRate = desktop_.kbRepeatRate();
+    cfg.keyRepeatDelay = desktop_.kbRepeatDelay();
     cfg.wallpaper = desktop_.wallpaper();
     cfg.wallpaperMode = desktop_.wallpaperMode();
 

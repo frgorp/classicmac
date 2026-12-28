@@ -7613,5 +7613,167 @@ TEST_F(DesktopOS755Fixture, BonusWallpapersBondiWaveAndVintageLinen) {
     desktop.render();
 }
 
+TEST_F(DesktopOS755Fixture, KeyboardControlPanelLayoutsSlidersKeyCapsSyncAndPersistence) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 684);
+
+    // 1. Open Keyboard CP from Mouse & Keyboard -> Layouts... button
+    desktop.openMouseKeyboardPanel();
+    const DeskWindow* mk = findTopWin(desktop);
+    ASSERT_NE(mk, nullptr);
+    desktop.onMouseDown(mk->rect.right - 50, mk->rect.top + 136, false, false, false);
+    desktop.onMouseUp(mk->rect.right - 50, mk->rect.top + 136);
+
+    const DeskWindow* kb = findTopWin(desktop);
+    ASSERT_NE(kb, nullptr);
+    ASSERT_EQ(kb->kind, DeskWinKind::KeyboardCP);
+    EXPECT_EQ(MacDesktop::keyboardLayoutCount(), 6);
+    EXPECT_EQ(desktop.keyboardLayout(), "U.S.");
+
+    // 2. Click "French" (row 2), then verify Key Caps syncs live to AZERTY!
+    desktop.onMouseDown(kb->rect.left + 80, kb->rect.top + 66 + 2 * 22 + 10, false, false, false);
+    desktop.onMouseUp(kb->rect.left + 80, kb->rect.top + 66 + 2 * 22 + 10);
+    EXPECT_EQ(desktop.keyboardLayout(), "French");
+    EXPECT_EQ(desktop.keyCapsCharAt(1, 0), 'a');
+    EXPECT_EQ(desktop.keyCapsCharAt(1, 1), 'z');
+
+    // Keyboard Down arrow cycles to German (QWERTZ)
+    desktop.onKeyDown(31, 0x7D, false, false);
+    EXPECT_EQ(desktop.keyboardLayout(), "German");
+    EXPECT_EQ(desktop.keyCapsCharAt(1, 5), 'z');
+
+    // Dvorak check via API
+    desktop.setKeyboardLayout("Dvorak");
+    EXPECT_EQ(desktop.keyCapsCharAt(1, 3), 'p');
+
+    // 3. Adjust Repeat Rate & Delay sliders
+    desktop.onMouseDown(kb->rect.right - 26, kb->rect.top + 78, false, false, false);
+    desktop.onMouseUp(kb->rect.right - 26, kb->rect.top + 78);
+    EXPECT_EQ(desktop.kbRepeatRate(), 5);
+    desktop.onMouseDown(kb->rect.left + 202, kb->rect.top + 146, false, false, false);
+    desktop.onMouseUp(kb->rect.left + 202, kb->rect.top + 146);
+    EXPECT_EQ(desktop.kbRepeatDelay(), 0);
+
+    // 4. [keyboard] INI roundtrip
+    EmulatorConfig cfg;
+    cfg.keyboardLayout = "French";
+    cfg.keyRepeatRate = 4;
+    cfg.keyRepeatDelay = 1;
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[keyboard]"), std::string::npos);
+    EXPECT_NE(ini.find("layout = French"), std::string::npos);
+    EXPECT_NE(ini.find("repeat_rate = 4"), std::string::npos);
+    EXPECT_NE(ini.find("delay_until_repeat = 1"), std::string::npos);
+    EmulatorConfig loaded;
+    ASSERT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.keyboardLayout, "French");
+    EXPECT_EQ(loaded.keyRepeatRate, 4);
+    EXPECT_EQ(loaded.keyRepeatDelay, 1);
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, DraggableDesktopIconsSnapToGridAndCleanUp) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 684);
+
+    // Enable Always snap to grid
+    desktop.setViewSnapToGrid(true);
+    ASSERT_GE(desktop.desktopIcons().size(), 2u);
+    int origX = desktop.desktopIcons()[0].x;
+    int origY = desktop.desktopIcons()[0].y;
+
+    // Drag Macintosh HD to an off-grid coordinate (301, 189)
+    desktop.onMouseDown(origX + 10, origY + 10, false, false, false);
+    desktop.onMouseMove(301, 189, true);
+    desktop.onMouseUp(301, 189);
+    int movedX = desktop.desktopIcons()[0].x;
+    int movedY = desktop.desktopIcons()[0].y;
+    EXPECT_NE(movedX, origX);
+    // Must snap cleanly to the 64x64 grid anchored at (16, 34)
+    EXPECT_EQ((movedX - 16) % 64, 0);
+    EXPECT_EQ((movedY - 34) % 64, 0);
+
+    // Special -> Clean Up Desktop (via right-click empty desktop -> Clean Up Desktop) restores right column!
+    desktop.onRightClick(800, 120);
+    ASSERT_TRUE(desktop.isContextMenuOpen());
+    // Item 2 = Clean Up Desktop (after item 0 = 16+7=23, item 1 = 16 -> y + 2 + 39 + 8)
+    desktop.onMouseDown(820, 120 + 2 + 23 + 16 + 8, false, false, false);
+    EXPECT_EQ(desktop.desktopIcons()[0].x, origX);
+    EXPECT_EQ(desktop.desktopIcons()[0].y, origY);
+}
+
+TEST_F(DesktopOS755Fixture, ExpandedBalloonHelpPanelsAndControlStripModules) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 684);
+    desktop.setBalloonHelpEnabled(true);
+
+    // 1. Control Strip per-module Balloon Help
+    MacRect depthTile{};
+    ASSERT_TRUE(desktop.controlStripTileRect("csm_depth", depthTile));
+    EXPECT_NE(desktop.balloonHelpAt((depthTile.left + depthTile.right) / 2,
+                                    (depthTile.top + depthTile.bottom) / 2).find("Monitor Depth"), std::string::npos);
+    MacRect webTile{};
+    ASSERT_TRUE(desktop.controlStripTileRect("csm_web", webTile));
+    EXPECT_NE(desktop.balloonHelpAt((webTile.left + webTile.right) / 2,
+                                    (webTile.top + webTile.bottom) / 2).find("MacWeb"), std::string::npos);
+
+    // 2. Panel-specific Balloon Help across Wallpapers, File Sharing Monitor, QuickTime Settings, Startup Disk, Users & Groups, Keyboard CP
+    auto checkTip = [&](const char* substr) {
+        const DeskWindow* tw = findTopWin(desktop);
+        ASSERT_NE(tw, nullptr);
+        std::string tip = desktop.balloonHelpAt(tw->rect.left + 80, tw->rect.top + 80);
+        EXPECT_NE(tip.find(substr), std::string::npos) << "Got tip: " << tip;
+    };
+    desktop.openDesktopPatterns();
+    desktop.setDesktopPatternsTab(1);
+    checkTip("Wallpapers");
+    desktop.openFileSharingMonitor();
+    checkTip("File Sharing Monitor");
+    desktop.openQuickTimeSettings();
+    checkTip("QuickTime Settings");
+    desktop.openStartupDiskPanel();
+    checkTip("Startup Disk");
+    desktop.openUsersGroupsPanel();
+    checkTip("Users & Groups");
+    desktop.openKeyboardPanel();
+    checkTip("Keyboard Control Panel");
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, SystemFolderKeyboardButtonOpensKeyboardPanel) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 684);
+
+    // Open System Folder via FinderHD
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    int sysIdx = -1;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "System Folder") sysIdx = idx;
+    }
+    ASSERT_GE(sysIdx, 0);
+    desktop.onMouseDown(hd->rect.left + 60, hd->rect.top - 10, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 60, hd->rect.top - 10);
+    desktop.onKeyDown('S', 0, false, false);
+    desktop.onKeyDown('y', 0, false, false);
+    desktop.onKeyDown('s', 0, false, false);
+    desktop.onKeyDown('o', 0x1F, false, true); // Cmd+O opens System Folder
+
+    const DeskWindow* sf = findTopWin(desktop);
+    ASSERT_NE(sf, nullptr);
+    ASSERT_EQ(sf->kind, DeskWinKind::SystemFolder);
+    // Click row 4 "Keyboard" button (x = 410..width-10, y = height-22..height-4)
+    desktop.onMouseDown(sf->rect.left + 445, sf->rect.bottom - 12, false, false, false);
+    desktop.onMouseUp(sf->rect.left + 445, sf->rect.bottom - 12);
+    const DeskWindow* kb = findTopWin(desktop);
+    ASSERT_NE(kb, nullptr);
+    EXPECT_EQ(kb->kind, DeskWinKind::KeyboardCP);
+}
+
 } // namespace
 } // namespace mac

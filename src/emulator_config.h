@@ -195,6 +195,11 @@ struct EmulatorConfig {
     bool guestAccessEnabled = true;
     std::vector<std::string> extraUsers;
 
+    // [keyboard] (Mac OS 7.5.5 Keyboard control panel)
+    std::string keyboardLayout = "U.S."; // "U.S." | "British" | "French" | "German" | "Canadian - CSA" | "Dvorak"
+    int keyRepeatRate = 3;               // 0 = Off .. 5 = Fast
+    int keyRepeatDelay = 2;              // 0 = Long .. 3 = Short
+
     // [sharing] (Mac OS 7.5.5 Sharing Setup control panel)
     std::string owner_name = "Macintosh User";
     std::string macintosh_name = "Macintosh";

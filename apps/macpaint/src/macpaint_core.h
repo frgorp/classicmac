@@ -280,6 +280,7 @@ inline const uint8_t* glyph5x7(char c) {
     static const uint8_t kCaret[7]={0x04,0x0A,0x11,0,0,0,0};
     static const uint8_t kPct[7]={0x19,0x1A,0x02,0x04,0x08,0x0B,0x13};
     static const uint8_t kGt[7]={0x10,0x08,0x04,0x02,0x04,0x08,0x10};
+    static const uint8_t kAmp[7]={0x0C,0x12,0x14,0x08,0x15,0x12,0x0D};
     static const uint8_t kCol[7]={0,0x0C,0x0C,0,0x0C,0x0C,0};
     static const uint8_t kDash[7]={0,0,0,0x1F,0,0,0};
     static const uint8_t kSlash[7]={0x01,0x02,0x02,0x04,0x08,0x08,0x10};
@@ -301,6 +302,7 @@ inline const uint8_t* glyph5x7(char c) {
         case '"': return kQuot; case '\'': return kApos; case '+': return kPlus;
         case '=': return kEq; case '*': return kStar; case ';': return kSemi;
         case '^': return kCaret; case '%': return kPct; case '>': return kGt;
+        case '&': return kAmp;
         case ':': return kCol; case '-': return kDash;
         case '/': return kSlash; case '(': return kLP; case ')': return kRP;
         case '|': return kBar;

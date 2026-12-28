@@ -18,6 +18,10 @@ BUILD_CALC_LINUX       ?= build-calculator-linux
 BUILD_CALC_WIN64       ?= build-calculator-win64
 BUILD_MOVIE_LINUX      ?= build-movieplayer-linux
 BUILD_MOVIE_WIN64      ?= build-movieplayer-win64
+BUILD_SCRIPT_LINUX     ?= build-script-editor-linux
+BUILD_SCRIPT_WIN64     ?= build-script-editor-win64
+BUILD_DFA_LINUX        ?= build-disk-first-aid-linux
+BUILD_DFA_WIN64        ?= build-disk-first-aid-win64
 MACWEB_PROXY_URL   ?= http://127.0.0.1:8080
 MACWEB_MODE        ?= STANDALONE
 MACWEB_WIDGETS     ?= TOOLBOX_EMU
@@ -26,7 +30,8 @@ JOBS               ?= $(shell nproc 2>/dev/null || echo 4)
 .PHONY: all linux win64 macweb-linux macweb-proxy macweb-win64 macweb-ppc \
         macweb-m68k-linux macweb-ppc-linux macpaint-linux macpaint-win64 \
         simpletext-linux simpletext-win64 calculator-linux calculator-win64 \
-        movieplayer-linux movieplayer-win64 apps test check-all clean
+        movieplayer-linux movieplayer-win64 script-editor-linux script-editor-win64 \
+        disk-first-aid-linux disk-first-aid-win64 apps test check-all clean
 
 all: linux win64
 
@@ -137,8 +142,31 @@ movieplayer-win64:
 	$(CMAKE) --build $(BUILD_MOVIE_WIN64) -j$(JOBS)
 	@ls -lh $(BUILD_MOVIE_WIN64)/movieplayer.exe
 
+script-editor-linux:
+	$(CMAKE) -S apps/script_editor -B $(BUILD_SCRIPT_LINUX) -DCMAKE_BUILD_TYPE=Release
+	$(CMAKE) --build $(BUILD_SCRIPT_LINUX) -j$(JOBS)
+	@ls -lh $(BUILD_SCRIPT_LINUX)/script_editor
+
+script-editor-win64:
+	$(CMAKE) -S apps/script_editor -B $(BUILD_SCRIPT_WIN64) -DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-mingw64.cmake
+	$(CMAKE) --build $(BUILD_SCRIPT_WIN64) -j$(JOBS)
+	@ls -lh $(BUILD_SCRIPT_WIN64)/script_editor.exe
+
+disk-first-aid-linux:
+	$(CMAKE) -S apps/disk_first_aid -B $(BUILD_DFA_LINUX) -DCMAKE_BUILD_TYPE=Release
+	$(CMAKE) --build $(BUILD_DFA_LINUX) -j$(JOBS)
+	@ls -lh $(BUILD_DFA_LINUX)/disk_first_aid
+
+disk-first-aid-win64:
+	$(CMAKE) -S apps/disk_first_aid -B $(BUILD_DFA_WIN64) -DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-mingw64.cmake
+	$(CMAKE) --build $(BUILD_DFA_WIN64) -j$(JOBS)
+	@ls -lh $(BUILD_DFA_WIN64)/disk_first_aid.exe
+
 apps: macpaint-linux macpaint-win64 simpletext-linux simpletext-win64 \
-      calculator-linux calculator-win64 movieplayer-linux movieplayer-win64
+      calculator-linux calculator-win64 movieplayer-linux movieplayer-win64 \
+      script-editor-linux script-editor-win64 disk-first-aid-linux disk-first-aid-win64
 
 test: linux
 	$(CTEST) --test-dir $(BUILD_LINUX) --output-on-failure
@@ -150,4 +178,5 @@ clean:
 	rm -rf $(BUILD_LINUX) $(BUILD_WIN64) $(BUILD_MACWEB_LINUX) $(BUILD_MACWEB_PROXY) \
 		$(BUILD_MACWEB_WIN64) $(BUILD_MACWEB_PPC) $(BUILD_MACWEB_M68K) $(BUILD_MACWEB_PPCL) \
 		$(BUILD_MACPAINT_LINUX) $(BUILD_MACPAINT_WIN64) $(BUILD_SIMPLETEXT_LINUX) $(BUILD_SIMPLETEXT_WIN64) \
-		$(BUILD_CALC_LINUX) $(BUILD_CALC_WIN64) $(BUILD_MOVIE_LINUX) $(BUILD_MOVIE_WIN64) build
+		$(BUILD_CALC_LINUX) $(BUILD_CALC_WIN64) $(BUILD_MOVIE_LINUX) $(BUILD_MOVIE_WIN64) \
+		$(BUILD_SCRIPT_LINUX) $(BUILD_SCRIPT_WIN64) $(BUILD_DFA_LINUX) $(BUILD_DFA_WIN64) build

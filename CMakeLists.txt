@@ -306,6 +306,8 @@ add_executable(test_classicmac
     apps/simpletext/src/simpletext_core.cpp
     apps/calculator/src/calculator_core.cpp
     apps/movieplayer/src/movieplayer_core.cpp
+    apps/script_editor/src/script_editor_core.cpp
+    apps/disk_first_aid/src/disk_first_aid_core.cpp
 )
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(test_classicmac PRIVATE -Wall -Wextra -Wno-unused-parameter)

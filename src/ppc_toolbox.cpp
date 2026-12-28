@@ -8352,13 +8352,17 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.mem_.write16(hPtr + 4u, fromU(l));
     });
 
-    // ---- Drag Manager ----
+    // ---- Drag Manager (hardened with RAM bounds checks + kDragHasLeftSenderWindow) ----
+    auto dragInRam = [](uint32_t addr, uint32_t sz) -> uint32_t {
+        uint32_t a = addr & 0x00FFFFFFu;
+        return (a != 0u && sz <= RAM_SIZE && a <= RAM_SIZE - sz) ? a : 0u;
+    };
     reg("NewDrag", [](PPCToolbox& tb) {
-        uint32_t outRef = tb.argU32(0);
+        uint32_t outRef = tb.argU32(0) & 0x00FFFFFFu;
         uint32_t ref = tb.nextDragRef_++;
         PPCDrag d; d.ref = ref; d.mouse = tb.mousePos_; d.modifiers = static_cast<int16_t>(tb.curModifiers_);
         tb.drags_[ref] = std::move(d);
-        if (outRef) tb.mem_.write32(outRef, ref);
+        if (outRef && outRef + 4u <= RAM_SIZE) tb.mem_.write32(outRef, ref);
         tb.retI16(0);
     });
     reg("DisposeDrag", [](PPCToolbox& tb) {
@@ -8368,12 +8372,13 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("AddDragItemFlavor", [](PPCToolbox& tb) {
         auto it = tb.drags_.find(tb.argU32(0));
         if (it == tb.drags_.end()) { tb.retI16(-1850); return; } // badDragRefErr
-        uint32_t itemRef = tb.argU32(1), flavorType = tb.argU32(2), dataPtr = tb.argU32(3), dataSz = tb.argU32(4), flags = tb.argU32(5);
+        uint32_t itemRef = tb.argU32(1), flavorType = tb.argU32(2), dataPtr = tb.argU32(3) & 0x00FFFFFFu, dataSz = tb.argU32(4), flags = tb.argU32(5);
         PPCDragItem* item = nullptr;
         for (auto& existing : it->second.items) if (existing.itemRef == itemRef) { item = &existing; break; }
         if (!item) { it->second.items.push_back({itemRef, {}, {}}); item = &it->second.items.back(); }
         PPCDragFlavor fl; fl.type = flavorType; fl.flags = flags;
         if (dataPtr && dataSz > 0u) {
+            if (dataSz > RAM_SIZE || dataPtr > RAM_SIZE - dataSz) { tb.retI16(-50); return; }
             fl.data.resize(dataSz);
             tb.mem_.readBytes(dataPtr, fl.data.data(), dataSz);
         }
@@ -8383,25 +8388,55 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("CountDragItems", [](PPCToolbox& tb) {
         auto it = tb.drags_.find(tb.argU32(0));
         if (it == tb.drags_.end()) { tb.retI16(-1850); return; }
-        if (tb.argU32(1)) tb.mem_.write16(tb.argU32(1), static_cast<uint16_t>(it->second.items.size()));
+        uint32_t outCnt = tb.argU32(1) & 0x00FFFFFFu;
+        if (outCnt && outCnt + 2u <= RAM_SIZE) tb.mem_.write16(outCnt, static_cast<uint16_t>(it->second.items.size()));
         tb.retI16(0);
     });
     reg("GetDragItemReferenceNumber", [](PPCToolbox& tb) {
         auto it = tb.drags_.find(tb.argU32(0));
         uint16_t idx = tb.argU16(1);
         if (it == tb.drags_.end() || idx < 1u || idx > it->second.items.size()) { tb.retI16(-1852); return; }
-        if (tb.argU32(2)) tb.mem_.write32(tb.argU32(2), it->second.items[idx - 1u].itemRef);
+        uint32_t outRef = tb.argU32(2) & 0x00FFFFFFu;
+        if (outRef && outRef + 4u <= RAM_SIZE) tb.mem_.write32(outRef, it->second.items[idx - 1u].itemRef);
         tb.retI16(0);
+    });
+    reg("CountDragItemFlavors", [](PPCToolbox& tb) {
+        auto it = tb.drags_.find(tb.argU32(0));
+        if (it == tb.drags_.end()) { tb.retI16(-1850); return; }
+        uint32_t itemRef = tb.argU32(1), outCnt = tb.argU32(2) & 0x00FFFFFFu;
+        for (const auto& item : it->second.items) {
+            if (item.itemRef == itemRef) {
+                if (outCnt && outCnt + 2u <= RAM_SIZE) tb.mem_.write16(outCnt, static_cast<uint16_t>(item.flavors.size()));
+                tb.retI16(0);
+                return;
+            }
+        }
+        tb.retI16(-1852);
+    });
+    reg("GetFlavorType", [](PPCToolbox& tb) {
+        auto it = tb.drags_.find(tb.argU32(0));
+        if (it == tb.drags_.end()) { tb.retI16(-1850); return; }
+        uint32_t itemRef = tb.argU32(1);
+        uint16_t idx = tb.argU16(2);
+        uint32_t outType = tb.argU32(3) & 0x00FFFFFFu;
+        for (const auto& item : it->second.items) {
+            if (item.itemRef != itemRef) continue;
+            if (idx < 1u || idx > item.flavors.size()) { tb.retI16(-1853); return; }
+            if (outType && outType + 4u <= RAM_SIZE) tb.mem_.write32(outType, item.flavors[idx - 1u].type);
+            tb.retI16(0);
+            return;
+        }
+        tb.retI16(-1852);
     });
     reg("GetFlavorDataSize", [](PPCToolbox& tb) {
         auto it = tb.drags_.find(tb.argU32(0));
         if (it == tb.drags_.end()) { tb.retI16(-1850); return; }
-        uint32_t itemRef = tb.argU32(1), fType = tb.argU32(2), outSz = tb.argU32(3);
+        uint32_t itemRef = tb.argU32(1), fType = tb.argU32(2), outSz = tb.argU32(3) & 0x00FFFFFFu;
         for (const auto& item : it->second.items) {
             if (item.itemRef != itemRef) continue;
             for (const auto& fl : item.flavors) {
                 if (fl.type == fType) {
-                    if (outSz) tb.mem_.write32(outSz, static_cast<uint32_t>(fl.data.size()));
+                    if (outSz && outSz + 4u <= RAM_SIZE) tb.mem_.write32(outSz, static_cast<uint32_t>(fl.data.size()));
                     tb.retI16(0);
                     return;
                 }
@@ -8412,16 +8447,20 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("GetFlavorData", [](PPCToolbox& tb) {
         auto it = tb.drags_.find(tb.argU32(0));
         if (it == tb.drags_.end()) { tb.retI16(-1850); return; }
-        uint32_t itemRef = tb.argU32(1), fType = tb.argU32(2), dstPtr = tb.argU32(3), szPtr = tb.argU32(4), off = tb.argU32(5);
+        uint32_t itemRef = tb.argU32(1), fType = tb.argU32(2);
+        uint32_t dstPtr = tb.argU32(3) & 0x00FFFFFFu, szPtr = tb.argU32(4) & 0x00FFFFFFu, off = tb.argU32(5);
         for (const auto& item : it->second.items) {
             if (item.itemRef != itemRef) continue;
             for (const auto& fl : item.flavors) {
                 if (fl.type == fType) {
-                    uint32_t req = szPtr ? tb.mem_.read32(szPtr) : 0u;
+                    uint32_t req = (szPtr && szPtr + 4u <= RAM_SIZE) ? tb.mem_.read32(szPtr) : 0u;
                     uint32_t avail = (off < fl.data.size()) ? static_cast<uint32_t>(fl.data.size() - off) : 0u;
                     uint32_t n = std::min(req, avail);
-                    if (dstPtr && n > 0u) tb.mem_.writeBytes(dstPtr, fl.data.data() + off, n);
-                    if (szPtr) tb.mem_.write32(szPtr, n);
+                    if (dstPtr && n > 0u) {
+                        if (n > RAM_SIZE || dstPtr > RAM_SIZE - n) { tb.retI16(-50); return; }
+                        tb.mem_.writeBytes(dstPtr, fl.data.data() + off, n);
+                    }
+                    if (szPtr && szPtr + 4u <= RAM_SIZE) tb.mem_.write32(szPtr, n);
                     tb.retI16(0);
                     return;
                 }
@@ -8432,12 +8471,12 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("GetFlavorFlags", [](PPCToolbox& tb) {
         auto it = tb.drags_.find(tb.argU32(0));
         if (it == tb.drags_.end()) { tb.retI16(-1850); return; }
-        uint32_t itemRef = tb.argU32(1), fType = tb.argU32(2), outF = tb.argU32(3);
+        uint32_t itemRef = tb.argU32(1), fType = tb.argU32(2), outF = tb.argU32(3) & 0x00FFFFFFu;
         for (const auto& item : it->second.items) {
             if (item.itemRef != itemRef) continue;
             for (const auto& fl : item.flavors) {
                 if (fl.type == fType) {
-                    if (outF) tb.mem_.write32(outF, fl.flags);
+                    if (outF && outF + 4u <= RAM_SIZE) tb.mem_.write32(outF, fl.flags);
                     tb.retI16(0);
                     return;
                 }
@@ -8448,25 +8487,46 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("SetDragItemBounds", [](PPCToolbox& tb) {
         auto it = tb.drags_.find(tb.argU32(0));
         if (it == tb.drags_.end()) { tb.retI16(-1850); return; }
-        uint32_t itemRef = tb.argU32(1);
+        uint32_t itemRef = tb.argU32(1), rPtr = tb.argU32(2) & 0x00FFFFFFu;
+        if (!rPtr || rPtr + 8u > RAM_SIZE) { tb.retI16(-50); return; }
         for (auto& item : it->second.items) {
-            if (item.itemRef == itemRef) { item.bounds = tb.mem_.readRect(tb.argU32(2)); tb.retI16(0); return; }
+            if (item.itemRef == itemRef) { item.bounds = tb.mem_.readRect(rPtr); tb.retI16(0); return; }
         }
         tb.retI16(-1852);
     });
+    reg("GetDragItemBounds", [](PPCToolbox& tb) {
+        auto it = tb.drags_.find(tb.argU32(0));
+        if (it == tb.drags_.end()) { tb.retI16(-1850); return; }
+        uint32_t itemRef = tb.argU32(1), rPtr = tb.argU32(2) & 0x00FFFFFFu;
+        if (!rPtr || rPtr + 8u > RAM_SIZE) { tb.retI16(-50); return; }
+        for (const auto& item : it->second.items) {
+            if (item.itemRef == itemRef) { tb.mem_.writeRect(rPtr, item.bounds); tb.retI16(0); return; }
+        }
+        tb.retI16(-1852);
+    });
+    reg("GetDragAttributes", [](PPCToolbox& tb) {
+        auto it = tb.drags_.find(tb.argU32(0));
+        if (it == tb.drags_.end()) { tb.retI16(-1850); return; }
+        uint32_t outA = tb.argU32(1) & 0x00FFFFFFu;
+        if (outA && outA + 4u <= RAM_SIZE) tb.mem_.write32(outA, it->second.attributes);
+        tb.retI16(0);
+    });
+    (void)dragInRam;
     reg("GetDragMouse", [](PPCToolbox& tb) {
         auto it = tb.drags_.find(tb.argU32(0));
         MacPoint pt = (it != tb.drags_.end()) ? it->second.mouse : tb.mousePos_;
-        if (tb.argU32(1)) tb.mem_.writePoint(tb.argU32(1), pt);
-        if (tb.argU32(2)) tb.mem_.writePoint(tb.argU32(2), pt);
+        uint32_t p1 = tb.argU32(1) & 0x00FFFFFFu, p2 = tb.argU32(2) & 0x00FFFFFFu;
+        if (p1 && p1 + 4u <= RAM_SIZE) tb.mem_.writePoint(p1, pt);
+        if (p2 && p2 + 4u <= RAM_SIZE) tb.mem_.writePoint(p2, pt);
         tb.retI16(0);
     });
     reg("GetDragModifiers", [](PPCToolbox& tb) {
         auto it = tb.drags_.find(tb.argU32(0));
         int16_t m = (it != tb.drags_.end()) ? it->second.modifiers : static_cast<int16_t>(tb.curModifiers_);
-        if (tb.argU32(1)) tb.mem_.write16(tb.argU32(1), static_cast<uint16_t>(m));
-        if (tb.argU32(2)) tb.mem_.write16(tb.argU32(2), static_cast<uint16_t>(m));
-        if (tb.argU32(3)) tb.mem_.write16(tb.argU32(3), static_cast<uint16_t>(m));
+        uint32_t p1 = tb.argU32(1) & 0x00FFFFFFu, p2 = tb.argU32(2) & 0x00FFFFFFu, p3 = tb.argU32(3) & 0x00FFFFFFu;
+        if (p1 && p1 + 2u <= RAM_SIZE) tb.mem_.write16(p1, static_cast<uint16_t>(m));
+        if (p2 && p2 + 2u <= RAM_SIZE) tb.mem_.write16(p2, static_cast<uint16_t>(m));
+        if (p3 && p3 + 2u <= RAM_SIZE) tb.mem_.write16(p3, static_cast<uint16_t>(m));
         tb.retI16(0);
     });
     reg("InstallTrackingHandler", [](PPCToolbox& tb) {
@@ -8494,6 +8554,7 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         auto it = tb.drags_.find(dragRef);
         if (it == tb.drags_.end()) { tb.retI16(-1850); return; }
         it->second.mouse = tb.mousePos_;
+        it->second.attributes |= 1u; // kDragHasLeftSenderWindow (parity with 68k Sprint 30)
         uint32_t targetWin = 0u;
         for (auto wit = tb.windows_.rbegin(); wit != tb.windows_.rend(); ++wit) {
             if (wit->visible && wit->contentRect.contains(tb.mousePos_.h, tb.mousePos_.v)) { targetWin = wit->ptr; break; }

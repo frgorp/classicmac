@@ -193,9 +193,10 @@ struct PPCDragItem {
 };
 
 struct PPCDrag {
-    uint32_t ref       = 0;
+    uint32_t ref        = 0;
     MacPoint mouse{};
-    int16_t  modifiers = 0;
+    int16_t  modifiers  = 0;
+    uint32_t attributes = 0; // bit 0: kDragHasLeftSenderWindow
     std::vector<PPCDragItem> items;
 };
 

@@ -292,6 +292,7 @@ struct MacWebPrefs {
     float zoomLevel = 1.0f;
     bool darkMode = false;  // View -> Prefer Dark Mode (prefers-color-scheme: dark / light-dark())
     bool loadImages = true; // View -> Load Images (off = Text-Only mode)
+    std::vector<std::pair<std::string, std::string>> savedBookmarks; // (title, url)
 };
 
 static bool openLocationModalDialog(const std::string& initialUrl, std::string& outUrl) {
@@ -423,7 +424,7 @@ static bool loadClassicPrefs(MacWebPrefs& prefs) {
     FSMakeFSSpec(0, 0, prefName, &spec);
     short refNum = 0;
     if (FSpOpenDF(&spec, fsRdPerm, &refNum) != 0) return false;
-    char buf[2048];
+    char buf[4096];
     long count = static_cast<long>(sizeof(buf) - 1);
     short err = FSRead(refNum, &count, buf);
     FSClose(refNum);
@@ -449,9 +450,26 @@ static bool loadClassicPrefs(MacWebPrefs& prefs) {
         else if (k == "zoom") {
             float z = static_cast<float>(std::atof(v.c_str()));
             if (z >= 0.5f && z <= 2.0f) prefs.zoomLevel = z;
+        } else if (k == "bookmark" && !v.empty()) {
+            size_t tab = v.find('\t');
+            std::string bTitle = (tab != std::string::npos) ? v.substr(0, tab) : v;
+            std::string bUrl = (tab != std::string::npos) ? v.substr(tab + 1) : v;
+            if (!bUrl.empty() && prefs.savedBookmarks.size() < 32) {
+                prefs.savedBookmarks.push_back({bTitle.empty() ? bUrl : bTitle, bUrl});
+            }
         }
     }
     return true;
+}
+
+static std::string stripPrefDelims(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (char ch : raw) {
+        if (ch == '\t' || ch == '\r' || ch == '\n') out.push_back(' ');
+        else out.push_back(ch);
+    }
+    return out;
 }
 
 static void saveClassicPrefs(const MacWebPrefs& prefs) {
@@ -464,12 +482,15 @@ static void saveClassicPrefs(const MacWebPrefs& prefs) {
     if (FSpOpenDF(&spec, fsWrPerm, &refNum) == 0) {
         char zbuf[24];
         std::snprintf(zbuf, sizeof(zbuf), "%.2f", static_cast<double>(prefs.zoomLevel));
-        std::string body = "home=" + prefs.homeUrl + "\n"
+        std::string body = "home=" + stripPrefDelims(prefs.homeUrl) + "\n"
                          + "js=" + (prefs.jsEnabled ? "1" : "0") + "\n"
                          + "ua=" + prefs.uaTag + "\n"
                          + "zoom=" + zbuf + "\n"
                          + "dark=" + (prefs.darkMode ? "1" : "0") + "\n"
                          + "images=" + (prefs.loadImages ? "1" : "0") + "\n";
+        for (const auto& bm : prefs.savedBookmarks) {
+            body += "bookmark=" + stripPrefDelims(bm.first) + "\t" + stripPrefDelims(bm.second) + "\n";
+        }
         SetEOF(refNum, 0);
         long count = static_cast<long>(body.size());
         FSWrite(refNum, &count, body.data());
@@ -629,6 +650,166 @@ static bool openFindModalDialog(const std::string& initialQuery, std::string& ou
     return accepted;
 }
 
+static bool openAddBookmarkModalDialog(const std::string& initialTitle, const std::string& initialUrl,
+                                       std::string& outTitle, std::string& outUrl) {
+    short sw = static_cast<short>(qd.screenBits.bounds.right - qd.screenBits.bounds.left);
+    short sh = static_cast<short>(qd.screenBits.bounds.bottom - qd.screenBits.bounds.top);
+    const short dw = 400;
+    const short dh = 160;
+    short dl = static_cast<short>(std::max<int>(16, (sw - dw) / 2));
+    short dt = static_cast<short>(std::max<int>(40, (sh - dh) / 3));
+    Rect dBounds = {dt, dl, static_cast<short>(dt + dh), static_cast<short>(dl + dw)};
+    Str255 dTitle;
+    copyStrToPStr("Add Bookmark", dTitle);
+    short procId = documentProc;
+#if defined(TARGET_OS_MAC) || defined(__RETRO68__) || defined(macintosh)
+    procId = dBoxProc;
+#endif
+    WindowPtr dlg = NewCWindow(nullptr, &dBounds, dTitle, true, procId,
+                               reinterpret_cast<WindowPtr>(-1L), false, 0);
+    if (!dlg) return false;
+
+    GrafPtr savedPort = nullptr;
+    GetPort(&savedPort);
+    SetPort(dlg);
+
+    Rect rTitleField = {34, 62, 50, static_cast<short>(dw - 16)};
+    Rect rTitleFrame = {32, 60, 52, static_cast<short>(dw - 14)};
+    Rect rUrlField   = {70, 62, 86, static_cast<short>(dw - 16)};
+    Rect rUrlFrame   = {68, 60, 88, static_cast<short>(dw - 14)};
+    TEHandle teTitle = TENew(&rTitleField, &rTitleField);
+    TEHandle teUrl   = TENew(&rUrlField, &rUrlField);
+    if (teTitle && !initialTitle.empty()) {
+        TESetText(initialTitle.data(), static_cast<long>(initialTitle.size()), teTitle);
+        TESetSelect(0, (*teTitle)->teLength, teTitle);
+    }
+    if (teUrl && !initialUrl.empty()) {
+        TESetText(initialUrl.data(), static_cast<long>(initialUrl.size()), teUrl);
+    }
+    int activeField = 0; // 0 = Title, 1 = URL
+    if (teTitle) TEActivate(teTitle);
+
+    Rect rCancel = {118, static_cast<short>(dw - 170), 138, static_cast<short>(dw - 96)};
+    Rect rAdd    = {118, static_cast<short>(dw - 84),  138, static_cast<short>(dw - 14)};
+    Str255 tCancel, tAdd;
+    copyStrToPStr("Cancel", tCancel);
+    copyStrToPStr("Add", tAdd);
+    ControlHandle cCancel = NewControl(dlg, &rCancel, tCancel, true, 0, 0, 1, pushButProc, 0);
+    ControlHandle cAdd    = NewControl(dlg, &rAdd,    tAdd,    true, 0, 0, 1, pushButProc, 0);
+
+    auto drawDlg = [&]() {
+        SetPort(dlg);
+        Rect full = dlg->portRect;
+        EraseRect(&full);
+        Str255 lblTitle, lblUrl;
+        copyStrToPStr("Title:", lblTitle);
+        copyStrToPStr("URL:", lblUrl);
+        MoveTo(16, 46);
+        DrawString(lblTitle);
+        MoveTo(16, 82);
+        DrawString(lblUrl);
+        FrameRect(&rTitleFrame);
+        FrameRect(&rUrlFrame);
+        if (teTitle) TEUpdate(&rTitleField, teTitle);
+        if (teUrl) TEUpdate(&rUrlField, teUrl);
+        DrawControls(dlg);
+        Rect ring = {static_cast<short>(rAdd.top - 3), static_cast<short>(rAdd.left - 3),
+                     static_cast<short>(rAdd.bottom + 3), static_cast<short>(rAdd.right + 3)};
+        FrameRect(&ring);
+    };
+    drawDlg();
+
+    auto setFocus = [&](int idx) {
+        if (idx == activeField) return;
+        if (activeField == 0 && teTitle) TEDeactivate(teTitle);
+        if (activeField == 1 && teUrl) TEDeactivate(teUrl);
+        activeField = idx;
+        if (activeField == 0 && teTitle) {
+            TEActivate(teTitle);
+            TESetSelect(0, (*teTitle)->teLength, teTitle);
+        } else if (activeField == 1 && teUrl) {
+            TEActivate(teUrl);
+            TESetSelect(0, (*teUrl)->teLength, teUrl);
+        }
+        drawDlg();
+    };
+
+    bool accepted = false;
+    bool done = false;
+    EventRecord dev;
+    while (!done) {
+        if (WaitNextEvent(everyEvent, &dev, 2, nullptr)) {
+            if (dev.what == updateEvt) {
+                WindowPtr uw = reinterpret_cast<WindowPtr>(dev.message);
+                BeginUpdate(uw);
+                if (uw == dlg) drawDlg();
+                EndUpdate(uw);
+            } else if (dev.what == mouseDown) {
+                WindowPtr hitW = nullptr;
+                short part = FindWindow(dev.where, &hitW);
+                if (hitW == dlg && part == inContent) {
+                    Point local = dev.where;
+                    SetPort(dlg);
+                    GlobalToLocal(&local);
+                    ControlHandle hitC = nullptr;
+                    if (FindControl(local, dlg, &hitC)) {
+                        if (TrackControl(hitC, local, nullptr)) {
+                            if (hitC == cAdd) { accepted = true; done = true; }
+                            else if (hitC == cCancel) { accepted = false; done = true; }
+                        }
+                    } else if (teTitle && PtInRect(local, &rTitleFrame)) {
+                        if (activeField != 0) setFocus(0);
+                        TEClick(local, (dev.modifiers & shiftKey) != 0, teTitle);
+                    } else if (teUrl && PtInRect(local, &rUrlFrame)) {
+                        if (activeField != 1) setFocus(1);
+                        TEClick(local, (dev.modifiers & shiftKey) != 0, teUrl);
+                    }
+                }
+            } else if (dev.what == keyDown || dev.what == autoKey) {
+                char ch = static_cast<char>(dev.message & charCodeMask);
+                if (ch == '\r' || ch == '\n' || ch == 3) {
+                    accepted = true;
+                    done = true;
+                } else if (ch == 27 || ((dev.modifiers & cmdKey) != 0 && ch == '.')) {
+                    accepted = false;
+                    done = true;
+                } else if (ch == '\t') {
+                    setFocus(activeField == 0 ? 1 : 0);
+                } else {
+                    SetPort(dlg);
+                    TEHandle curTe = (activeField == 0) ? teTitle : teUrl;
+                    Rect& curR = (activeField == 0) ? rTitleField : rUrlField;
+                    if (curTe) {
+                        TEKey(ch, curTe);
+                        EraseRect(&curR);
+                        TEUpdate(&curR, curTe);
+                    }
+                }
+            }
+        }
+    }
+
+    if (accepted) {
+        if (teTitle) {
+            Handle ch = TEGetText(teTitle);
+            short len = (*teTitle)->teLength;
+            if (ch && *ch && len > 0) outTitle.assign(*ch, static_cast<size_t>(len));
+            else outTitle.clear();
+        }
+        if (teUrl) {
+            Handle ch = TEGetText(teUrl);
+            short len = (*teUrl)->teLength;
+            if (ch && *ch && len > 0) outUrl.assign(*ch, static_cast<size_t>(len));
+            else outUrl.clear();
+        }
+    }
+    if (teTitle) TEDispose(teTitle);
+    if (teUrl) TEDispose(teUrl);
+    DisposeWindow(dlg);
+    if (savedPort) SetPort(savedPort);
+    return accepted;
+}
+
 static void printCurrentPage(GWorldPtr pageGw, int renderW, int renderH) {
     if (!pageGw || renderW <= 0 || renderH <= 0) return;
     PrOpen();
@@ -757,22 +938,43 @@ int main() {
     std::vector<std::string> bookmarkTitles = {
         "Macintosh Repository", "Wikipedia (Macintosh)", "Hacker News", "Google Search", "QuickJS Demo"
     };
-    auto addCurrentBookmark = [&]() {
-        const std::string& cur = web.currentUrl();
-        if (cur.empty()) return;
+    auto appendBookmarkEntry = [&](const std::string& rawTitle, const std::string& rawUrl, bool persist) {
+        if (rawUrl.empty()) return;
         for (const auto& existing : bookmarkUrls) {
-            if (existing == cur) return;
+            if (existing == rawUrl) return;
         }
         if (bookmarkUrls.size() >= 32) return;
-        bookmarkUrls.push_back(cur);
-        bookmarkTitles.push_back(web.pageTitle().empty() ? cur : web.pageTitle());
+        std::string titleStr = rawTitle.empty() ? rawUrl : rawTitle;
+        bookmarkUrls.push_back(rawUrl);
+        bookmarkTitles.push_back(titleStr);
         if (mBookmarks) {
-            std::string titleStr = web.pageTitle();
-            std::string label = (!titleStr.empty() && titleStr != cur)
-                ? (titleStr + " - " + cur) : cur;
+            std::string label = (titleStr != rawUrl) ? (titleStr + " - " + rawUrl) : rawUrl;
             Str255 ps;
             copyStrToPStr(sanitizeMenuLabel(label), ps);
             AppendMenu(mBookmarks, ps);
+        }
+        if (persist) {
+            prefs.savedBookmarks.push_back({titleStr, rawUrl});
+            saveClassicPrefs(prefs);
+        }
+    };
+    for (const auto& bm : prefs.savedBookmarks) {
+        appendBookmarkEntry(bm.first, bm.second, false);
+    }
+    auto addCurrentBookmark = [&]() {
+        const std::string& cur = web.currentUrl();
+        std::string initTitle = web.pageTitle().empty() ? cur : web.pageTitle();
+        std::string chosenTitle, chosenUrl;
+        web.blurFocusedInput();
+        TEDeactivate(teFind);
+        findActive = false;
+        TEDeactivate(teUrl);
+        urlActive = false;
+        if (openAddBookmarkModalDialog(initTitle, cur, chosenTitle, chosenUrl)) {
+            std::string finalUrl = normalizeTypedUrl(chosenUrl);
+            if (!finalUrl.empty()) {
+                appendBookmarkEntry(chosenTitle.empty() ? finalUrl : chosenTitle, finalUrl, true);
+            }
         }
     };
 
@@ -1221,6 +1423,7 @@ int main() {
         } else if (menuId == kMenuBookmarks) {
             if (item == 1) {
                 addCurrentBookmark();
+                needRedraw = true;
             } else if (item >= 3) {
                 size_t bIdx = static_cast<size_t>(item - 3);
                 if (bIdx < bookmarkUrls.size()) {

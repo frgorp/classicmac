@@ -130,6 +130,7 @@ main, nav, header, footer, section, article, aside, hgroup, search { display: bl
   z-index: 9998;
 }
 [hidden] { display: none !important; }
+[inert], [inert] * { pointer-events: none; }
 )CSS";
 
 static const char* kExtraUserAgentCSSNoScriptVisible = R"CSS(
@@ -3022,7 +3023,9 @@ static bool evaluateCssSupportsDeclaration(const std::string& rawProp, const std
         "word-break", "overflow-wrap", "word-wrap", "text-wrap",
         "list-style", "list-style-type", "list-style-position", "list-style-image",
         "tab-size", "-moz-tab-size", "-o-tab-size", "scroll-margin-top", "scroll-padding-top",
-        "scroll-snap-type", "scroll-snap-align", "caret-color", "text-emphasis",
+        "scroll-snap-type", "scroll-snap-align", "scroll-behavior",
+        "overscroll-behavior", "overscroll-behavior-x", "overscroll-behavior-y",
+        "caret-color", "text-emphasis",
         "text-emphasis-style", "text-emphasis-color",
         "image-rendering", "-webkit-line-clamp", "line-clamp", "text-align-last",
         "initial-letter", "content-visibility", "field-sizing"
@@ -3074,6 +3077,19 @@ static bool evaluateCssSupportsDeclaration(const std::string& rawProp, const std
     }
     if (prop == "overflow-wrap" || prop == "word-wrap") {
         return lowVal == "normal" || lowVal == "break-word" || lowVal == "anywhere";
+    }
+    if (prop == "scroll-behavior") {
+        return lowVal == "auto" || lowVal == "smooth";
+    }
+    if (prop == "overscroll-behavior" || prop == "overscroll-behavior-x" || prop == "overscroll-behavior-y") {
+        std::istringstream iss(lowVal);
+        std::string tok;
+        int n = 0;
+        while (iss >> tok) {
+            if (tok != "auto" && tok != "contain" && tok != "none") return false;
+            ++n;
+        }
+        return n >= 1 && n <= 2;
     }
     return true;
 }
@@ -5750,14 +5766,107 @@ static std::string applyFirstLetterAndBackdropPseudos(const std::string& html) {
     bool hasBD = (lhtml.find("::backdrop") != std::string::npos);
     bool hasSEL = (lhtml.find("::selection") != std::string::npos);
     bool hasSM = (lhtml.find("scroll-margin-top") != std::string::npos ||
-                  lhtml.find("scroll-padding-top") != std::string::npos);
+                  lhtml.find("scroll-padding-top") != std::string::npos ||
+                  lhtml.find("scroll-behavior") != std::string::npos ||
+                  lhtml.find("overscroll-behavior") != std::string::npos);
     if (!hasFL && !hasBD && !hasSEL && !hasSM) return html;
 
     std::vector<std::string> flSelectors;
-    std::vector<std::pair<std::string, std::string>> bdRules; // (baseSel, "r,g,b,a")
-    std::vector<std::pair<std::string, int>> smRules;         // (baseSel, px)
-    std::vector<std::pair<std::string, int>> spRules;         // (baseSel, px)
+    std::vector<std::pair<std::string, std::string>> bdRules;     // (baseSel, "r,g,b,a")
+    std::vector<std::pair<std::string, std::string>> bdGradRules; // (baseSel, "L|angle|r,g,b,a@pos;...")
+    std::vector<std::pair<std::string, int>> smRules;             // (baseSel, px)
+    std::vector<std::pair<std::string, int>> spRules;             // (baseSel, px)
+    std::string scrollBehaviorVal;
+    std::string overscrollBehaviorVal;
     std::string selBgAttr, selFgAttr;
+
+    auto encodeBackdropGradient = [](const std::string& val) -> std::string {
+        std::string lv = toLowerASCII(val);
+        size_t gp = lv.find("linear-gradient(");
+        bool rad = false;
+        if (gp == std::string::npos) {
+            gp = lv.find("radial-gradient(");
+            if (gp == std::string::npos) return {};
+            rad = true;
+        }
+        gp += 16;
+        int d = 1;
+        size_t ge = gp;
+        while (ge < val.size() && d > 0) {
+            if (val[ge] == '(') ++d;
+            else if (val[ge] == ')') --d;
+            ++ge;
+        }
+        if (d != 0) return {};
+        std::string inner = val.substr(gp, ge - gp - 1);
+        auto parts = splitCssTopLevelList(inner);
+        if (parts.empty()) return {};
+        float angleDeg = rad ? 0.0f : 180.0f;
+        size_t startIdx = 0;
+        std::string p0 = toLowerASCII(trimASCII(parts[0]));
+        if (!rad) {
+            if (p0 == "to right") { angleDeg = 90.0f; startIdx = 1; }
+            else if (p0 == "to left") { angleDeg = 270.0f; startIdx = 1; }
+            else if (p0 == "to bottom") { angleDeg = 180.0f; startIdx = 1; }
+            else if (p0 == "to top") { angleDeg = 0.0f; startIdx = 1; }
+            else if (p0 == "to bottom right" || p0 == "to right bottom") { angleDeg = 135.0f; startIdx = 1; }
+            else if (p0 == "to top right" || p0 == "to right top") { angleDeg = 45.0f; startIdx = 1; }
+            else if (p0 == "to bottom left" || p0 == "to left bottom") { angleDeg = 225.0f; startIdx = 1; }
+            else if (p0 == "to top left" || p0 == "to left top") { angleDeg = 315.0f; startIdx = 1; }
+            else if (p0.size() > 3 && p0.compare(p0.size() - 3, 3, "deg") == 0) {
+                angleDeg = std::strtof(p0.c_str(), nullptr);
+                startIdx = 1;
+            }
+        } else if (p0.find("circle") != std::string::npos || p0.find("ellipse") != std::string::npos || p0.find("at ") != std::string::npos) {
+            startIdx = 1;
+        }
+        struct Stop { uint8_t r, g, b, a; float pos; };
+        std::vector<Stop> stops;
+        for (size_t si = startIdx; si < parts.size(); ++si) {
+            std::string tok = trimASCII(parts[si]);
+            if (tok.empty()) continue;
+            std::string colStr = tok;
+            float posPct = -1.0f;
+            int pd = 0;
+            size_t spPos = std::string::npos;
+            for (size_t k = 0; k < tok.size(); ++k) {
+                if (tok[k] == '(') ++pd;
+                else if (tok[k] == ')' && pd > 0) --pd;
+                else if (std::isspace(static_cast<unsigned char>(tok[k])) && pd == 0) spPos = k;
+            }
+            if (spPos != std::string::npos) {
+                std::string tail = trimASCII(tok.substr(spPos + 1));
+                if (!tail.empty() && tail.back() == '%') {
+                    posPct = std::clamp(std::strtof(tail.c_str(), nullptr) / 100.0f, 0.0f, 1.0f);
+                    colStr = trimASCII(tok.substr(0, spPos));
+                }
+            }
+            uint8_t r = 0, g = 0, b = 0, a = 255;
+            if (parseCssBackdropRgba(colStr, r, g, b, a)) {
+                stops.push_back({r, g, b, a, posPct});
+            }
+        }
+        if (stops.size() < 2) return {};
+        if (stops.front().pos < 0.0f) stops.front().pos = 0.0f;
+        if (stops.back().pos < 0.0f) stops.back().pos = 1.0f;
+        for (size_t si = 0; si < stops.size(); ++si) {
+            if (stops[si].pos < 0.0f) {
+                size_t j = si + 1;
+                while (j < stops.size() && stops[j].pos < 0.0f) ++j;
+                float pA = stops[si - 1].pos, pB = stops[j].pos;
+                stops[si].pos = pA + (pB - pA) * (1.0f / static_cast<float>(j - (si - 1)));
+            }
+        }
+        std::ostringstream oss;
+        oss << (rad ? 'R' : 'L') << '|' << angleDeg << '|';
+        for (size_t si = 0; si < stops.size(); ++si) {
+            if (si > 0) oss << ';';
+            oss << static_cast<int>(stops[si].r) << ',' << static_cast<int>(stops[si].g) << ','
+                << static_cast<int>(stops[si].b) << ',' << static_cast<int>(stops[si].a)
+                << '@' << stops[si].pos;
+        }
+        return oss.str();
+    };
 
     auto rewriteStyleBlock = [&](const std::string& css) -> std::string {
         std::string out;
@@ -5842,7 +5951,10 @@ static std::string applyFirstLetterAndBackdropPseudos(const std::string& html) {
                             size_t imp = toLowerASCII(val).find("!important");
                             if (imp != std::string::npos) val = trimASCII(val.substr(0, imp));
                             uint8_t r = 0, g = 0, b = 0, a = 0;
-                            if (parseCssBackdropRgba(val, r, g, b, a)) {
+                            std::string gspec = encodeBackdropGradient(val);
+                            if (!gspec.empty()) {
+                                bdGradRules.push_back({base, gspec});
+                            } else if (parseCssBackdropRgba(val, r, g, b, a)) {
                                 char buf[48];
                                 std::snprintf(buf, sizeof(buf), "%u,%u,%u,%u", r, g, b, a);
                                 bdRules.push_back({base, buf});
@@ -5862,6 +5974,23 @@ static std::string applyFirstLetterAndBackdropPseudos(const std::string& html) {
                             smRules.push_back({st, parseCssScrollPx(d.substr(col + 1))});
                         } else if (nm == "scroll-padding-top") {
                             spRules.push_back({st, parseCssScrollPx(d.substr(col + 1))});
+                        } else if (nm == "scroll-behavior" &&
+                                   (lst == "html" || lst == ":root" || lst == "body")) {
+                            std::string sv = toLowerASCII(trimASCII(d.substr(col + 1)));
+                            size_t imp = sv.find("!important");
+                            if (imp != std::string::npos) sv = trimASCII(sv.substr(0, imp));
+                            if (sv == "smooth" || sv == "auto") scrollBehaviorVal = sv;
+                        } else if ((nm == "overscroll-behavior" || nm == "overscroll-behavior-y") &&
+                                   (lst == "html" || lst == ":root" || lst == "body")) {
+                            std::string sv = toLowerASCII(trimASCII(d.substr(col + 1)));
+                            size_t imp = sv.find("!important");
+                            if (imp != std::string::npos) sv = trimASCII(sv.substr(0, imp));
+                            std::istringstream iss(sv);
+                            std::string firstTok, secondTok;
+                            if (iss >> firstTok) {
+                                std::string yTok = (iss >> secondTok) ? secondTok : firstTok;
+                                if (yTok == "contain" || yTok == "none" || yTok == "auto") overscrollBehaviorVal = yTok;
+                            }
                         }
                     }
                 }
@@ -5894,8 +6023,8 @@ static std::string applyFirstLetterAndBackdropPseudos(const std::string& html) {
         sp = en + 8;
     }
 
-    if (flSelectors.empty() && bdRules.empty() && selBgAttr.empty() && selFgAttr.empty() &&
-        smRules.empty() && spRules.empty()) return work;
+    if (flSelectors.empty() && bdRules.empty() && bdGradRules.empty() && selBgAttr.empty() && selFgAttr.empty() &&
+        smRules.empty() && spRules.empty() && scrollBehaviorVal.empty() && overscrollBehaviorVal.empty()) return work;
 
     // Pass 2: walk HTML tags to wrap first visible letter and attach data-mw-backdrop on <dialog>
     std::string out;
@@ -5964,15 +6093,35 @@ static std::string applyFirstLetterAndBackdropPseudos(const std::string& html) {
                                 openTag == "head" || openTag == "pre" || openTag == "code" ||
                                 openTag == "svg" || openTag == "option" || hasClassInAttr(f.cls, "__mw-fl");
             stack.push_back(f);
-            if (!bdRules.empty() && openTag == "dialog") {
+            if ((!bdRules.empty() || !bdGradRules.empty()) && openTag == "dialog") {
                 std::string matchedRgba;
+                std::string matchedGrad;
                 for (const auto& br : bdRules) {
                     if (matchSimpleSelectorOnStack(br.first, stack)) matchedRgba = br.second;
                 }
-                if (!matchedRgba.empty()) {
+                for (const auto& gr : bdGradRules) {
+                    if (matchSimpleSelectorOnStack(gr.first, stack)) matchedGrad = gr.second;
+                }
+                if (!matchedGrad.empty()) {
+                    size_t ins = tagStr.size() - 1;
+                    if (ins > 0 && tagStr[ins - 1] == '/') --ins;
+                    tagStr.insert(ins, " data-mw-backdrop-grad=\"" + matchedGrad + "\"");
+                } else if (!matchedRgba.empty()) {
                     size_t ins = tagStr.size() - 1;
                     if (ins > 0 && tagStr[ins - 1] == '/') --ins;
                     tagStr.insert(ins, " data-mw-backdrop=\"" + matchedRgba + "\"");
+                }
+            }
+            if (openTag == "body" && (!scrollBehaviorVal.empty() || !overscrollBehaviorVal.empty())) {
+                size_t ins = tagStr.size() - 1;
+                if (ins > 0 && tagStr[ins - 1] == '/') --ins;
+                if (!scrollBehaviorVal.empty()) {
+                    tagStr.insert(ins, " data-mw-scroll-behavior=\"" + scrollBehaviorVal + "\"");
+                    ins = tagStr.size() - 1;
+                    if (ins > 0 && tagStr[ins - 1] == '/') --ins;
+                }
+                if (!overscrollBehaviorVal.empty()) {
+                    tagStr.insert(ins, " data-mw-overscroll=\"" + overscrollBehaviorVal + "\"");
                 }
             }
             if ((!selBgAttr.empty() || !selFgAttr.empty()) && openTag == "body") {
@@ -11231,12 +11380,16 @@ struct ActiveClipPath {
     std::string pathData;
     std::vector<std::pair<ClipVal, ClipVal>> polyPts;
     bool evenOdd = false;
-    ClipVal top, right, bottom, left, roundR;
+    ClipVal top, right, bottom, left;
+    ClipVal roundTL, roundTR, roundBR, roundBL;
     ClipVal r, rx, ry;
     ClipVal cx{50.0f, true}, cy{50.0f, true};
     bool hasExplicitR = false;
     bool hasExplicitRx = false;
     bool hasExplicitRy = false;
+    bool farthestR = false;
+    bool farthestRx = false;
+    bool farthestRy = false;
 
     bool isActive() const { return kind != Kind::None; }
 };
@@ -11300,24 +11453,29 @@ static ActiveClipPath parseCssClipPathString(const std::string& raw) {
     if (fn == "inset") {
         cp.kind = ActiveClipPath::Kind::Inset;
         std::vector<ClipVal> edges;
+        std::vector<ClipVal> rounds;
+        bool inRound = false;
         for (size_t i = 0; i < toks.size(); ++i) {
-            if (toks[i] == "round" && i + 1 < toks.size()) {
-                cp.roundR = parseClipValToken(toks[i + 1]);
-                break;
-            }
-            edges.push_back(parseClipValToken(toks[i]));
+            if (toks[i] == "round") { inRound = true; continue; }
+            if (toks[i] == "/") break;
+            if (inRound) rounds.push_back(parseClipValToken(toks[i]));
+            else edges.push_back(parseClipValToken(toks[i]));
         }
         if (edges.size() == 1) { cp.top = cp.right = cp.bottom = cp.left = edges[0]; }
         else if (edges.size() == 2) { cp.top = cp.bottom = edges[0]; cp.right = cp.left = edges[1]; }
         else if (edges.size() == 3) { cp.top = edges[0]; cp.right = cp.left = edges[1]; cp.bottom = edges[2]; }
         else if (edges.size() >= 4) { cp.top = edges[0]; cp.right = edges[1]; cp.bottom = edges[2]; cp.left = edges[3]; }
+        if (rounds.size() == 1) { cp.roundTL = cp.roundTR = cp.roundBR = cp.roundBL = rounds[0]; }
+        else if (rounds.size() == 2) { cp.roundTL = cp.roundBR = rounds[0]; cp.roundTR = cp.roundBL = rounds[1]; }
+        else if (rounds.size() == 3) { cp.roundTL = rounds[0]; cp.roundTR = cp.roundBL = rounds[1]; cp.roundBR = rounds[2]; }
+        else if (rounds.size() >= 4) { cp.roundTL = rounds[0]; cp.roundTR = rounds[1]; cp.roundBR = rounds[2]; cp.roundBL = rounds[3]; }
     } else if (fn == "circle") {
         cp.kind = ActiveClipPath::Kind::Circle;
         size_t atIdx = toks.size();
         for (size_t i = 0; i < toks.size(); ++i) if (toks[i] == "at") { atIdx = i; break; }
-        if (atIdx >= 1 && toks[0] != "closest-side" && toks[0] != "farthest-side") {
-            cp.r = parseClipValToken(toks[0]);
-            cp.hasExplicitR = true;
+        if (atIdx >= 1) {
+            if (toks[0] == "farthest-side") cp.farthestR = true;
+            else if (toks[0] != "closest-side") { cp.r = parseClipValToken(toks[0]); cp.hasExplicitR = true; }
         }
         if (atIdx + 1 < toks.size()) cp.cx = parseClipValToken(toks[atIdx + 1]);
         if (atIdx + 2 < toks.size()) cp.cy = parseClipValToken(toks[atIdx + 2]);
@@ -11325,13 +11483,13 @@ static ActiveClipPath parseCssClipPathString(const std::string& raw) {
         cp.kind = ActiveClipPath::Kind::Ellipse;
         size_t atIdx = toks.size();
         for (size_t i = 0; i < toks.size(); ++i) if (toks[i] == "at") { atIdx = i; break; }
-        if (atIdx >= 1 && toks[0] != "closest-side" && toks[0] != "farthest-side") {
-            cp.rx = parseClipValToken(toks[0]);
-            cp.hasExplicitRx = true;
+        if (atIdx >= 1) {
+            if (toks[0] == "farthest-side") cp.farthestRx = true;
+            else if (toks[0] != "closest-side") { cp.rx = parseClipValToken(toks[0]); cp.hasExplicitRx = true; }
         }
-        if (atIdx >= 2 && toks[1] != "closest-side" && toks[1] != "farthest-side") {
-            cp.ry = parseClipValToken(toks[1]);
-            cp.hasExplicitRy = true;
+        if (atIdx >= 2) {
+            if (toks[1] == "farthest-side") cp.farthestRy = true;
+            else if (toks[1] != "closest-side") { cp.ry = parseClipValToken(toks[1]); cp.hasExplicitRy = true; }
         }
         if (atIdx + 1 < toks.size()) cp.cx = parseClipValToken(toks[atIdx + 1]);
         if (atIdx + 2 < toks.size()) cp.cy = parseClipValToken(toks[atIdx + 2]);
@@ -12769,9 +12927,14 @@ public:
     DialogElement(const std::shared_ptr<litehtml::document>& doc, QuickDrawHtmlContainer* owner)
         : litehtml::html_tag(doc), owner_(owner) {}
 
+    struct BackdropStop { RGBColor rgb{0, 0, 0}; uint8_t a = 255; float pos = 0.0f; };
     bool isOpen = false;
     bool isModal = false;
     bool hasCustomBackdrop = false;
+    bool hasBackdropGrad = false;
+    bool backdropGradRadial = false;
+    float backdropGradAngle = 180.0f;
+    std::vector<BackdropStop> backdropGradStops;
     RGBColor backdropColor{15, 23, 42};
     uint8_t backdropAlpha = 115;
 
@@ -12780,16 +12943,54 @@ public:
         isOpen = (get_attr("open") != nullptr);
         isModal = (get_attr("data-mw-modal") != nullptr);
         hasCustomBackdrop = false;
+        hasBackdropGrad = false;
+        backdropGradRadial = false;
+        backdropGradAngle = 180.0f;
+        backdropGradStops.clear();
         backdropColor = {15, 23, 42};
         backdropAlpha = 115;
-        if (const char* bd = get_attr("data-mw-backdrop"); bd && *bd) {
-            int r = 15, g = 23, b = 42, a = 115;
-            if (std::sscanf(bd, "%d,%d,%d,%d", &r, &g, &b, &a) == 4) {
-                hasCustomBackdrop = true;
-                backdropColor = {static_cast<uint8_t>(std::clamp(r, 0, 255)),
-                                 static_cast<uint8_t>(std::clamp(g, 0, 255)),
-                                 static_cast<uint8_t>(std::clamp(b, 0, 255))};
-                backdropAlpha = static_cast<uint8_t>(std::clamp(a, 0, 255));
+        if (const char* bg = get_attr("data-mw-backdrop-grad"); bg && *bg) {
+            std::string spec(bg);
+            size_t p1 = spec.find('|');
+            size_t p2 = (p1 != std::string::npos) ? spec.find('|', p1 + 1) : std::string::npos;
+            if (p1 != std::string::npos && p2 != std::string::npos) {
+                backdropGradRadial = (spec[0] == 'R');
+                backdropGradAngle = std::strtof(spec.substr(p1 + 1, p2 - p1 - 1).c_str(), nullptr);
+                std::string rest = spec.substr(p2 + 1);
+                size_t cur = 0;
+                while (cur < rest.size()) {
+                    size_t semi = rest.find(';', cur);
+                    if (semi == std::string::npos) semi = rest.size();
+                    std::string tok = rest.substr(cur, semi - cur);
+                    cur = semi + 1;
+                    int r = 0, g = 0, b = 0, a = 255;
+                    float pos = 0.0f;
+                    if (std::sscanf(tok.c_str(), "%d,%d,%d,%d@%f", &r, &g, &b, &a, &pos) == 5) {
+                        backdropGradStops.push_back({
+                            {static_cast<uint8_t>(std::clamp(r, 0, 255)),
+                             static_cast<uint8_t>(std::clamp(g, 0, 255)),
+                             static_cast<uint8_t>(std::clamp(b, 0, 255))},
+                            static_cast<uint8_t>(std::clamp(a, 0, 255)),
+                            std::clamp(pos, 0.0f, 1.0f)
+                        });
+                    }
+                }
+                if (backdropGradStops.size() >= 2) {
+                    hasBackdropGrad = true;
+                    hasCustomBackdrop = true;
+                }
+            }
+        }
+        if (!hasBackdropGrad) {
+            if (const char* bd = get_attr("data-mw-backdrop"); bd && *bd) {
+                int r = 15, g = 23, b = 42, a = 115;
+                if (std::sscanf(bd, "%d,%d,%d,%d", &r, &g, &b, &a) == 4) {
+                    hasCustomBackdrop = true;
+                    backdropColor = {static_cast<uint8_t>(std::clamp(r, 0, 255)),
+                                     static_cast<uint8_t>(std::clamp(g, 0, 255)),
+                                     static_cast<uint8_t>(std::clamp(b, 0, 255))};
+                    backdropAlpha = static_cast<uint8_t>(std::clamp(a, 0, 255));
+                }
             }
         }
     }
@@ -13261,12 +13462,17 @@ public:
                 float iw = std::max(0.0f, bw - l - r);
                 float ih = std::max(0.0f, bh - t - b);
                 if (iw <= 0.0f || ih <= 0.0f) return 0.0f;
-                float rr = shape.roundR.resolve(std::min(iw, ih));
-                if (rr > 0.1f) {
+                float rrRef = std::min(iw, ih);
+                float rtl = shape.roundTL.resolve(rrRef);
+                float rtr = shape.roundTR.resolve(rrRef);
+                float rbr = shape.roundBR.resolve(rrRef);
+                float rbl = shape.roundBL.resolve(rrRef);
+                if (rtl > 0.1f || rtr > 0.1f || rbr > 0.1f || rbl > 0.1f) {
                     litehtml::border_radiuses br;
-                    litehtml::pixel_t rp(rr);
-                    br.top_left_x = br.top_left_y = br.top_right_x = br.top_right_y =
-                    br.bottom_left_x = br.bottom_left_y = br.bottom_right_x = br.bottom_right_y = rp;
+                    br.top_left_x = br.top_left_y = litehtml::pixel_t(rtl);
+                    br.top_right_x = br.top_right_y = litehtml::pixel_t(rtr);
+                    br.bottom_right_x = br.bottom_right_y = litehtml::pixel_t(rbr);
+                    br.bottom_left_x = br.bottom_left_y = litehtml::pixel_t(rbl);
                     float sd = roundedRectSDF(fx, fy, ix, iy, iw, ih, br);
                     return std::clamp(0.5f - sd, 0.0f, 1.0f);
                 }
@@ -13280,6 +13486,10 @@ public:
                 if (shape.hasExplicitR) {
                     float ref = std::sqrt((bw * bw + bh * bh) * 0.5f);
                     rad = shape.r.resolve(ref);
+                } else if (shape.farthestR) {
+                    float dx = std::max(std::fabs(cx - bx), std::fabs(bx + bw - cx));
+                    float dy = std::max(std::fabs(cy - by), std::fabs(by + bh - cy));
+                    rad = std::max(dx, dy);
                 } else {
                     float dx = std::min(std::fabs(cx - bx), std::fabs(bx + bw - cx));
                     float dy = std::min(std::fabs(cy - by), std::fabs(by + bh - cy));
@@ -13292,9 +13502,11 @@ public:
                 float cx = bx + shape.cx.resolve(bw);
                 float cy = by + shape.cy.resolve(bh);
                 float rx = shape.hasExplicitRx ? shape.rx.resolve(bw)
-                                               : std::min(std::fabs(cx - bx), std::fabs(bx + bw - cx));
+                         : (shape.farthestRx ? std::max(std::fabs(cx - bx), std::fabs(bx + bw - cx))
+                                             : std::min(std::fabs(cx - bx), std::fabs(bx + bw - cx)));
                 float ry = shape.hasExplicitRy ? shape.ry.resolve(bh)
-                                               : std::min(std::fabs(cy - by), std::fabs(by + bh - cy));
+                         : (shape.farthestRy ? std::max(std::fabs(cy - by), std::fabs(by + bh - cy))
+                                             : std::min(std::fabs(cy - by), std::fabs(by + bh - cy)));
                 rx = std::max(0.5f, rx);
                 ry = std::max(0.5f, ry);
                 float dx = (fx - cx) / rx;
@@ -13344,6 +13556,8 @@ public:
     RGBColor selFgColor{0, 0, 0};
     int scrollPaddingTopPx = 0;
     int scrollSnapMode = 0; // 0=none, 1=proximity, 2=mandatory
+    bool scrollBehaviorSmooth = false;
+    std::string overscrollBehavior = "auto";
     struct CustomHighlightStyle {
         std::string name;
         RGBColor bg{255, 240, 128};
@@ -16783,18 +16997,65 @@ void DialogElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::
         QuickDraw& qd = owner_->qd();
         ActiveClipBox cb = computeClipBox(qd, owner_->originOffsetX, owner_->originOffsetY, nullptr);
         if (qd.colorMode()) {
-            if (backdropAlpha > 0) {
+            if (hasBackdropGrad && backdropGradStops.size() >= 2) {
+                float bw = static_cast<float>(std::max(1, cb.x1 - cb.x0));
+                float bh = static_cast<float>(std::max(1, cb.y1 - cb.y0));
+                float rad = backdropGradAngle * kPi / 180.0f;
+                float dx = std::sin(rad), dy = -std::cos(rad);
+                float halfLen = 0.5f * (std::fabs(dx) * bw + std::fabs(dy) * bh);
+                float cx = static_cast<float>(cb.x0) + bw * 0.5f;
+                float cy = static_cast<float>(cb.y0) + bh * 0.5f;
+                float maxR = std::max(1.0f, std::hypot(bw * 0.5f, bh * 0.5f));
+                for (int gy = cb.y0; gy < cb.y1; ++gy) {
+                    for (int gx = cb.x0; gx < cb.x1; ++gx) {
+                        float t = 0.0f;
+                        if (backdropGradRadial) {
+                            t = std::clamp(std::hypot(static_cast<float>(gx) + 0.5f - cx,
+                                                      static_cast<float>(gy) + 0.5f - cy) / maxR, 0.0f, 1.0f);
+                        } else {
+                            float proj = (static_cast<float>(gx) + 0.5f - cx) * dx +
+                                         (static_cast<float>(gy) + 0.5f - cy) * dy;
+                            t = std::clamp(0.5f + proj / std::max(1.0f, 2.0f * halfLen), 0.0f, 1.0f);
+                        }
+                        const BackdropStop* s0 = &backdropGradStops.front();
+                        const BackdropStop* s1 = &backdropGradStops.back();
+                        for (size_t si = 1; si < backdropGradStops.size(); ++si) {
+                            if (t <= backdropGradStops[si].pos) {
+                                s0 = &backdropGradStops[si - 1];
+                                s1 = &backdropGradStops[si];
+                                break;
+                            }
+                        }
+                        float span = s1->pos - s0->pos;
+                        float u = (span > 1e-5f) ? std::clamp((t - s0->pos) / span, 0.0f, 1.0f) : 0.0f;
+                        RGBColor col{
+                            static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(s0->rgb.r + (s1->rgb.r - s0->rgb.r) * u)), 0, 255)),
+                            static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(s0->rgb.g + (s1->rgb.g - s0->rgb.g) * u)), 0, 255)),
+                            static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(s0->rgb.b + (s1->rgb.b - s0->rgb.b) * u)), 0, 255))
+                        };
+                        uint8_t ga = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(s0->a + (s1->a - s0->a) * u)), 0, 255));
+                        if (ga > 0) blendPixelFast(qd, gx, gy, col, ga);
+                    }
+                }
+            } else if (backdropAlpha > 0) {
                 for (int gy = cb.y0; gy < cb.y1; ++gy) {
                     for (int gx = cb.x0; gx < cb.x1; ++gx) {
                         blendPixelFast(qd, gx, gy, backdropColor, backdropAlpha);
                     }
                 }
             }
-        } else if (backdropAlpha >= 32) {
-            // 1-bit Classic Mac checkerboard dim behind modal <dialog>
-            for (int gy = cb.y0; gy < cb.y1; ++gy) {
-                for (int gx = cb.x0; gx < cb.x1; ++gx) {
-                    if (((gx + gy) & 1) == 0) qd.setPixelGlobal(gx, gy, true);
+        } else {
+            uint8_t maxA = backdropAlpha;
+            if (hasBackdropGrad) {
+                maxA = 0;
+                for (const auto& st : backdropGradStops) maxA = std::max(maxA, st.a);
+            }
+            if (maxA >= 32) {
+                // 1-bit Classic Mac checkerboard dim behind modal <dialog>
+                for (int gy = cb.y0; gy < cb.y1; ++gy) {
+                    for (int gx = cb.x0; gx < cb.x1; ++gx) {
+                        if (((gx + gy) & 1) == 0) qd.setPixelGlobal(gx, gy, true);
+                    }
                 }
             }
         }
@@ -20078,6 +20339,77 @@ static bool aesCtrCrypt(const std::vector<uint8_t>& key, const std::vector<uint8
     return true;
 }
 
+// RFC 3394 AES Key Wrap / Unwrap (pure C++, endian-safe).
+static bool aesKeyWrap(const std::vector<uint8_t>& kek, const std::vector<uint8_t>& plainKey,
+                       std::vector<uint8_t>& output) {
+    AesKeySchedule ks;
+    if (!aesExpandKey(kek, ks) || plainKey.size() < 16 || (plainKey.size() % 8) != 0) return false;
+    const size_t n = plainKey.size() / 8;
+    uint8_t A[8] = {0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6};
+    std::vector<uint8_t> R(plainKey);
+    uint8_t B[16], inBlk[16];
+    for (size_t j = 0; j < 6; ++j) {
+        for (size_t i = 0; i < n; ++i) {
+            std::memcpy(inBlk, A, 8);
+            std::memcpy(inBlk + 8, R.data() + i * 8, 8);
+            aesEncryptBlock(ks, inBlk, B);
+            uint64_t t = static_cast<uint64_t>(n * j + i + 1);
+            for (int k = 0; k < 8; ++k) {
+                A[k] = static_cast<uint8_t>(B[k] ^ static_cast<uint8_t>((t >> (56 - 8 * k)) & 0xFFu));
+            }
+            std::memcpy(R.data() + i * 8, B + 8, 8);
+        }
+    }
+    output.resize(8 + R.size());
+    std::memcpy(output.data(), A, 8);
+    std::memcpy(output.data() + 8, R.data(), R.size());
+    return true;
+}
+
+static bool aesKeyUnwrap(const std::vector<uint8_t>& kek, const std::vector<uint8_t>& wrappedKey,
+                         std::vector<uint8_t>& output) {
+    AesKeySchedule ks;
+    if (!aesExpandKey(kek, ks) || wrappedKey.size() < 24 || (wrappedKey.size() % 8) != 0) return false;
+    const size_t n = wrappedKey.size() / 8 - 1;
+    uint8_t A[8];
+    std::memcpy(A, wrappedKey.data(), 8);
+    std::vector<uint8_t> R(wrappedKey.begin() + 8, wrappedKey.end());
+    uint8_t B[16], inBlk[16];
+    for (int j = 5; j >= 0; --j) {
+        for (size_t ii = n; ii > 0; --ii) {
+            size_t i = ii - 1;
+            uint64_t t = static_cast<uint64_t>(n * static_cast<size_t>(j) + i + 1);
+            for (int k = 0; k < 8; ++k) {
+                inBlk[k] = static_cast<uint8_t>(A[k] ^ static_cast<uint8_t>((t >> (56 - 8 * k)) & 0xFFu));
+            }
+            std::memcpy(inBlk + 8, R.data() + i * 8, 8);
+            aesDecryptBlock(ks, inBlk, B);
+            std::memcpy(A, B, 8);
+            std::memcpy(R.data() + i * 8, B + 8, 8);
+        }
+    }
+    uint8_t diff = 0;
+    for (int k = 0; k < 8; ++k) diff |= static_cast<uint8_t>(A[k] ^ 0xA6u);
+    if (diff != 0) return false;
+    output = std::move(R);
+    return true;
+}
+
+// __macweb_aes_kw(wrap, kekAB, dataAB) -> ArrayBuffer
+static JSValue jsAesKw(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 3) return JS_ThrowTypeError(ctx, "aes-kw requires 3 arguments");
+    bool doWrap = JS_ToBool(ctx, argv[0]) > 0;
+    std::vector<uint8_t> kek = jsArrayBufferBytes(ctx, argv[1]);
+    std::vector<uint8_t> data = jsArrayBufferBytes(ctx, argv[2]);
+    std::vector<uint8_t> out;
+    bool ok = doWrap ? aesKeyWrap(kek, data, out) : aesKeyUnwrap(kek, data, out);
+    if (!ok) {
+        return JS_ThrowInternalError(ctx, doWrap ? "AES-KW wrap failed" : "AES-KW unwrap integrity check failed");
+    }
+    static const uint8_t kEmptyAb[1] = {0};
+    return JS_NewArrayBufferCopy(ctx, out.empty() ? kEmptyAb : out.data(), out.size());
+}
+
 // __macweb_aes_cbc(encrypt, keyAB, ivAB, dataAB) -> ArrayBuffer
 static JSValue jsAesCbc(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     if (argc < 4) return JS_ThrowTypeError(ctx, "aes-cbc requires 4 arguments");
@@ -22046,6 +22378,17 @@ static JSValue jsGetScrollY(JSContext* ctx, JSValueConst, int, JSValueConst*) {
     return JS_NewInt32(ctx, y);
 }
 
+static bool hasInertAncestor(const litehtml::element::ptr& el) {
+    auto cur = el;
+    int depth = 0;
+    while (cur && depth < 128) {
+        if (!cur->is_text() && cur->get_attr("inert") != nullptr) return true;
+        cur = cur->parent();
+        ++depth;
+    }
+    return false;
+}
+
 static JSValue jsElementsFromPoint(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     JSValue arr = JS_NewArray(ctx);
     auto* jctx = static_cast<JsExecContext*>(JS_GetContextOpaque(ctx));
@@ -22070,7 +22413,7 @@ static JSValue jsElementsFromPoint(JSContext* ctx, JSValueConst, int argc, JSVal
             walk(kids[i - 1], ax, ay);
         }
         auto el = ri->src_el();
-        if (el && !el->is_text() && w > 0.0f && h > 0.0f &&
+        if (el && !el->is_text() && !hasInertAncestor(el) && w > 0.0f && h > 0.0f &&
             docX >= ax && docX < ax + w && docY >= ay && docY < ay + h) {
             hits.push_back(el);
         }
@@ -22416,7 +22759,6 @@ static const char* kWebApiPolyfillJS = R"JS(
   }
 
   g.URL = function(href, base) {
-    var self = this;
     var s = String(href === undefined ? '' : href).trim();
     if (base !== undefined && base !== null && !/^[a-z][a-z0-9+.-]*:/i.test(s)) {
       var b = (base instanceof g.URL) ? base : new g.URL(String(base));
@@ -22437,44 +22779,173 @@ static const char* kWebApiPolyfillJS = R"JS(
     }
     var m = s.match(/^([a-z][a-z0-9+.-]*:)(?:\/\/(?:([^:@\/?#]*)(?::([^@\/?#]*))?@)?([^\/?#]*))?([^?#]*)(\?[^#]*)?(#.*)?$/i);
     if (!m) throw new TypeError('Invalid URL: ' + s);
-    var _protocol = m[1].toLowerCase();
-    var _username = m[2] || '';
-    var _password = m[3] || '';
-    var _hostPort = m[4] || '';
-    var hpIdx = _hostPort.lastIndexOf(':');
-    var _hostname = (hpIdx >= 0) ? _hostPort.slice(0, hpIdx).toLowerCase() : _hostPort.toLowerCase();
-    var _port = (hpIdx >= 0) ? _hostPort.slice(hpIdx + 1) : '';
-    if ((_protocol === 'http:' && _port === '80') || (_protocol === 'https:' && _port === '443')) _port = '';
-    var _pathname = m[5] || (_hostPort ? '/' : '');
-    if (_hostPort && _pathname.indexOf('/.') >= 0) _pathname = normalizePathSegments(_pathname);
-    var _search = m[6] || '';
-    var _hash = m[7] || '';
-    var _sp = new URLSearchParams(_search, function() {
-      var q = _sp.toString();
-      _search = q ? ('?' + q) : '';
-    });
-    function buildHref() {
-      var auth = _username ? (_username + (_password ? ':' + _password : '') + '@') : '';
-      var hostPart = _hostname ? ('//' + auth + _hostname + (_port ? ':' + _port : '')) : '';
-      return _protocol + hostPart + _pathname + _search + _hash;
+    var protocol = m[1].toLowerCase();
+    var username = m[2] || '';
+    var password = m[3] || '';
+    var hostPort = m[4] || '';
+    var hostname = '', port = '';
+    if (hostPort.charAt(0) === '[') {
+      var br = hostPort.indexOf(']');
+      if (br >= 0) {
+        hostname = hostPort.slice(0, br + 1).toLowerCase();
+        port = (hostPort.charAt(br + 1) === ':') ? hostPort.slice(br + 2) : '';
+      } else {
+        hostname = hostPort.toLowerCase();
+      }
+    } else {
+      var hpIdx = hostPort.lastIndexOf(':');
+      hostname = (hpIdx >= 0) ? hostPort.slice(0, hpIdx).toLowerCase() : hostPort.toLowerCase();
+      port = (hpIdx >= 0) ? hostPort.slice(hpIdx + 1) : '';
     }
-    Object.defineProperties(self, {
-      protocol: { enumerable: true, get: function() { return _protocol; }, set: function(v) { var sv = String(v).toLowerCase(); _protocol = sv.slice(-1) === ':' ? sv : (sv + ':'); } },
-      username: { enumerable: true, get: function() { return _username; }, set: function(v) { _username = String(v); } },
-      password: { enumerable: true, get: function() { return _password; }, set: function(v) { _password = String(v); } },
-      hostname: { enumerable: true, get: function() { return _hostname; }, set: function(v) { _hostname = String(v).toLowerCase(); } },
-      port:     { enumerable: true, get: function() { return _port; }, set: function(v) { _port = String(v).replace(/[^0-9]/g, ''); } },
-      host:     { enumerable: true, get: function() { return _hostname + (_port ? ':' + _port : ''); }, set: function(v) { var sv = String(v); var i = sv.lastIndexOf(':'); _hostname = (i >= 0 ? sv.slice(0, i) : sv).toLowerCase(); _port = i >= 0 ? sv.slice(i + 1) : ''; } },
-      pathname: { enumerable: true, get: function() { return _pathname; }, set: function(v) { var sv = String(v); _pathname = sv.charAt(0) === '/' ? sv : ('/' + sv); } },
-      search:   { enumerable: true, get: function() { return _search; }, set: function(v) { var sv = String(v || ''); _search = sv ? (sv.charAt(0) === '?' ? sv : ('?' + sv)) : ''; _sp._pairs = new URLSearchParams(_search)._pairs; } },
-      hash:     { enumerable: true, get: function() { return _hash; }, set: function(v) { var sv = String(v || ''); _hash = sv ? (sv.charAt(0) === '#' ? sv : ('#' + sv)) : ''; } },
-      origin:   { enumerable: true, get: function() { return _hostname ? (_protocol + '//' + _hostname + (_port ? ':' + _port : '')) : 'null'; } },
-      searchParams: { enumerable: true, get: function() { return _sp; } },
-      href:     { enumerable: true, get: buildHref, set: function(v) { var nu = new g.URL(v); _protocol = nu.protocol; _username = nu.username; _password = nu.password; _hostname = nu.hostname; _port = nu.port; _pathname = nu.pathname; _search = nu.search; _hash = nu.hash; _sp._pairs = new URLSearchParams(_search)._pairs; } }
+    var st = {
+      protocol: protocol,
+      username: username,
+      password: password,
+      hostname: hostname,
+      port: port,
+      pathname: m[5] || (hostPort ? '/' : ''),
+      search: m[6] || '',
+      hash: m[7] || '',
+      sp: null
+    };
+    if ((st.protocol === 'http:' && st.port === '80') ||
+        (st.protocol === 'https:' && st.port === '443') ||
+        (st.protocol === 'ws:' && st.port === '80') ||
+        (st.protocol === 'wss:' && st.port === '443') ||
+        (st.protocol === 'ftp:' && st.port === '21')) st.port = '';
+    if (hostPort && st.pathname.indexOf('/.') >= 0) st.pathname = normalizePathSegments(st.pathname);
+    st.sp = new URLSearchParams(st.search, function() {
+      var q = st.sp.toString();
+      st.search = q ? ('?' + q) : '';
     });
-    self.toString = buildHref;
-    self.toJSON = buildHref;
+    Object.defineProperty(this, '__urlState', { value: st, enumerable: false, configurable: false, writable: false });
   };
+  (function() {
+    function defPort(proto) {
+      if (proto === 'http:' || proto === 'ws:') return '80';
+      if (proto === 'https:' || proto === 'wss:') return '443';
+      if (proto === 'ftp:') return '21';
+      return '';
+    }
+    function isSpecial(proto) {
+      return proto === 'http:' || proto === 'https:' || proto === 'ws:' || proto === 'wss:' || proto === 'ftp:';
+    }
+    function buildHref(st) {
+      var auth = (st.username || st.password) ? (st.username + (st.password ? ':' + st.password : '') + '@') : '';
+      var hostPart = st.hostname ? ('//' + auth + st.hostname + (st.port ? ':' + st.port : '')) : '';
+      return st.protocol + hostPart + st.pathname + st.search + st.hash;
+    }
+    function normPort(st, raw) {
+      var p = String(raw === undefined || raw === null ? '' : raw).replace(/[^0-9]/g, '');
+      if (p) {
+        var n = parseInt(p, 10);
+        if (isNaN(n) || n < 0 || n > 65535) return st.port;
+        p = String(n);
+      }
+      return (p && p === defPort(st.protocol)) ? '' : p;
+    }
+    function splitHost(st, raw) {
+      var sv = String(raw === undefined || raw === null ? '' : raw).trim();
+      if (!sv) return;
+      if (sv.charAt(0) === '[') {
+        var br = sv.indexOf(']');
+        if (br < 0) return;
+        st.hostname = sv.slice(0, br + 1).toLowerCase();
+        if (sv.charAt(br + 1) === ':') st.port = normPort(st, sv.slice(br + 2));
+        return;
+      }
+      var i = sv.lastIndexOf(':');
+      if (i >= 0) {
+        var nh = sv.slice(0, i).toLowerCase();
+        if (!nh && isSpecial(st.protocol)) return;
+        st.hostname = nh;
+        st.port = normPort(st, sv.slice(i + 1));
+      } else {
+        st.hostname = sv.toLowerCase();
+      }
+    }
+    Object.defineProperties(g.URL.prototype, {
+      protocol: { enumerable: true, configurable: true,
+        get: function() { return this.__urlState.protocol; },
+        set: function(v) {
+          var sv = String(v).trim().toLowerCase().replace(/:+$/, '');
+          if (!/^[a-z][a-z0-9+.-]*$/.test(sv)) return;
+          this.__urlState.protocol = sv + ':';
+          if (this.__urlState.port && this.__urlState.port === defPort(this.__urlState.protocol)) this.__urlState.port = '';
+        }
+      },
+      username: { enumerable: true, configurable: true,
+        get: function() { return this.__urlState.username; },
+        set: function(v) { this.__urlState.username = String(v === undefined || v === null ? '' : v); }
+      },
+      password: { enumerable: true, configurable: true,
+        get: function() { return this.__urlState.password; },
+        set: function(v) { this.__urlState.password = String(v === undefined || v === null ? '' : v); }
+      },
+      hostname: { enumerable: true, configurable: true,
+        get: function() { return this.__urlState.hostname; },
+        set: function(v) {
+          var sv = String(v === undefined || v === null ? '' : v).trim().toLowerCase();
+          if (!sv && isSpecial(this.__urlState.protocol)) return;
+          var ci = (sv.charAt(0) === '[') ? -1 : sv.indexOf(':');
+          this.__urlState.hostname = (ci >= 0) ? sv.slice(0, ci) : sv;
+        }
+      },
+      port: { enumerable: true, configurable: true,
+        get: function() { return this.__urlState.port; },
+        set: function(v) { this.__urlState.port = normPort(this.__urlState, v); }
+      },
+      host: { enumerable: true, configurable: true,
+        get: function() { return this.__urlState.hostname + (this.__urlState.port ? ':' + this.__urlState.port : ''); },
+        set: function(v) { splitHost(this.__urlState, v); }
+      },
+      pathname: { enumerable: true, configurable: true,
+        get: function() { return this.__urlState.pathname; },
+        set: function(v) {
+          var sv = String(v === undefined || v === null ? '' : v);
+          var p = (sv.charAt(0) === '/') ? sv : ('/' + sv);
+          this.__urlState.pathname = (this.__urlState.hostname && p.indexOf('/.') >= 0) ? normalizePathSegments(p) : p;
+        }
+      },
+      search: { enumerable: true, configurable: true,
+        get: function() { return this.__urlState.search; },
+        set: function(v) {
+          var sv = String(v === undefined || v === null ? '' : v);
+          this.__urlState.search = (!sv || sv === '?') ? '' : (sv.charAt(0) === '?' ? sv : ('?' + sv));
+          this.__urlState.sp._pairs = new URLSearchParams(this.__urlState.search)._pairs;
+        }
+      },
+      hash: { enumerable: true, configurable: true,
+        get: function() { return this.__urlState.hash; },
+        set: function(v) {
+          var sv = String(v === undefined || v === null ? '' : v);
+          this.__urlState.hash = (!sv || sv === '#') ? '' : (sv.charAt(0) === '#' ? sv : ('#' + sv));
+        }
+      },
+      origin: { enumerable: true, configurable: true,
+        get: function() {
+          var st = this.__urlState;
+          return st.hostname ? (st.protocol + '//' + st.hostname + (st.port ? ':' + st.port : '')) : 'null';
+        }
+      },
+      searchParams: { enumerable: true, configurable: true,
+        get: function() { return this.__urlState.sp; }
+      },
+      href: { enumerable: true, configurable: true,
+        get: function() { return buildHref(this.__urlState); },
+        set: function(v) {
+          var nu = new g.URL(v);
+          var st = this.__urlState, nst = nu.__urlState;
+          st.protocol = nst.protocol; st.username = nst.username; st.password = nst.password;
+          st.hostname = nst.hostname; st.port = nst.port; st.pathname = nst.pathname;
+          st.search = nst.search; st.hash = nst.hash;
+          st.sp._pairs = new URLSearchParams(st.search)._pairs;
+        }
+      }
+    });
+    g.URL.prototype.toString = function() { return buildHref(this.__urlState); };
+    g.URL.prototype.toJSON = function() { return buildHref(this.__urlState); };
+  })();
 
   // Blob, File, FileReader & URL.createObjectURL / revokeObjectURL backed by C++ BlobStore!
   function utf8EncodeStr(str) {
@@ -22729,12 +23200,22 @@ static const char* kWebApiPolyfillJS = R"JS(
   Object.defineProperty(g, 'pageXOffset', { enumerable: true, configurable: true, get: function() { return 0; } });
   g.scrollTo = function(xOrOpts, y) {
     var top = (typeof xOrOpts === 'object' && xOrOpts !== null) ? (Number(xOrOpts.top) || 0) : (Number(y) || 0);
+    var beh = (typeof xOrOpts === 'object' && xOrOpts !== null && xOrOpts.behavior) ? String(xOrOpts.behavior).toLowerCase() : '';
+    if (!beh && g.document && g.document.body && g.document.body.getAttribute) {
+      beh = g.document.body.getAttribute('data-mw-scroll-behavior') || '';
+    }
+    if (g.document) g.document.__lastScrollBehavior = (beh === 'smooth') ? 'smooth' : 'auto';
     g.__macweb_scroll(top, false);
     if (g.dispatchEvent) g.dispatchEvent(new g.Event('scroll'));
   };
   g.scroll = g.scrollTo;
   g.scrollBy = function(dxOrOpts, dy) {
     var delta = (typeof dxOrOpts === 'object' && dxOrOpts !== null) ? (Number(dxOrOpts.top) || 0) : (Number(dy) || 0);
+    var beh = (typeof dxOrOpts === 'object' && dxOrOpts !== null && dxOrOpts.behavior) ? String(dxOrOpts.behavior).toLowerCase() : '';
+    if (!beh && g.document && g.document.body && g.document.body.getAttribute) {
+      beh = g.document.body.getAttribute('data-mw-scroll-behavior') || '';
+    }
+    if (g.document) g.document.__lastScrollBehavior = (beh === 'smooth') ? 'smooth' : 'auto';
     g.__macweb_scroll(delta, true);
     if (g.dispatchEvent) g.dispatchEvent(new g.Event('scroll'));
   };
@@ -23053,7 +23534,7 @@ static const char* kWebApiPolyfillJS = R"JS(
     this.currentTarget = null;
     this.eventPhase = 0;
     this.timeStamp = g.performance.now();
-    this.preventDefault = function() { if (this.cancelable) this.defaultPrevented = true; };
+    this.preventDefault = function() { if (this.cancelable && !this.__inPassive) this.defaultPrevented = true; };
     this.stopPropagation = function() { this._stopped = true; };
     this.stopImmediatePropagation = function() { this._stopped = true; this._stoppedImmediate = true; };
     this.composedPath = function() { return this._path ? this._path.slice() : []; };
@@ -23071,22 +23552,34 @@ static const char* kWebApiPolyfillJS = R"JS(
   EventTarget.prototype.addEventListener = function(type, fn, opts) {
     if (typeof fn !== 'function') return;
     var t = String(type || '').toLowerCase();
+    var isObj = !!(opts && typeof opts === 'object');
+    var once = !!(isObj && opts.once);
+    var passive = !!(isObj && opts.passive);
+    var signal = (isObj && opts.signal) ? opts.signal : null;
+    if (signal && signal.aborted) return;
     if (!this.__listeners) this.__listeners = Object.create(null);
     if (!this.__listeners[t]) this.__listeners[t] = [];
-    var once = !!(opts && typeof opts === 'object' && opts.once);
     var arr = this.__listeners[t];
     for (var i = 0; i < arr.length; i++) {
       var entry = arr[i];
       if (entry === fn || (entry && entry.__mwFn === fn)) return;
     }
-    if (once) {
+    var stored = fn;
+    if (once || passive || signal) {
       var wrap = function(ev) { return fn.call(this, ev); };
       wrap.__mwFn = fn;
-      wrap.__mwOnce = true;
-      arr.push(wrap);
-    } else {
-      arr.push(fn);
+      wrap.__mwOnce = once;
+      wrap.__mwPassive = passive;
+      stored = wrap;
     }
+    if (signal && typeof signal.addEventListener === 'function') {
+      var self = this;
+      var onAbort = function() { self.removeEventListener(t, fn); };
+      stored.__mwSignal = signal;
+      stored.__mwOnAbort = onAbort;
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    arr.push(stored);
   };
   EventTarget.prototype.removeEventListener = function(type, fn) {
     if (!this.__listeners) return;
@@ -23094,7 +23587,11 @@ static const char* kWebApiPolyfillJS = R"JS(
     var arr = this.__listeners[t];
     if (!arr) return;
     for (var i = 0; i < arr.length; i++) {
-      if (arr[i] === fn || (arr[i] && arr[i].__mwFn === fn)) {
+      var entry = arr[i];
+      if (entry === fn || (entry && entry.__mwFn === fn)) {
+        if (entry && entry.__mwSignal && entry.__mwOnAbort && typeof entry.__mwSignal.removeEventListener === 'function') {
+          entry.__mwSignal.removeEventListener('abort', entry.__mwOnAbort);
+        }
         arr.splice(i, 1);
         return;
       }
@@ -23135,10 +23632,16 @@ static const char* kWebApiPolyfillJS = R"JS(
         for (var i = 0; i < arr.length; i++) {
           var handler = arr[i];
           if (handler && handler.__mwOnce && live) {
+            if (handler.__mwSignal && handler.__mwOnAbort && typeof handler.__mwSignal.removeEventListener === 'function') {
+              handler.__mwSignal.removeEventListener('abort', handler.__mwOnAbort);
+            }
             var ri = live.indexOf(handler);
             if (ri >= 0) live.splice(ri, 1);
           }
+          var prevPassive = ev.__inPassive;
+          if (handler && handler.__mwPassive) ev.__inPassive = true;
           try { handler.call(cur, ev); } catch (e) { g.console.error('[Event] ' + e); }
+          ev.__inPassive = prevPassive;
           if (ev._stoppedImmediate) break;
         }
       }
@@ -24732,6 +25235,7 @@ static const char* kWebApiPolyfillJS = R"JS(
       __dirtyDataset: false,
       __dirtyOpen: false,
       __dirtyPopover: false,
+      __dirtyInert: false,
       __popoverOpen: false,
       __isModal: false,
       setAttribute: function(k, v) {
@@ -24747,6 +25251,7 @@ static const char* kWebApiPolyfillJS = R"JS(
         else if (lk === 'media') this.media = sv;
         else if (lk === 'src') this.src = sv;
         else if (lk === 'open') { this.open = true; this.__dirtyOpen = true; }
+        else if (lk === 'inert') { this.__dirtyInert = true; }
         else if (lk === 'width') this.width = parseInt(sv, 10) || this.width;
         else if (lk === 'height') this.height = parseInt(sv, 10) || this.height;
         else if (lk === 'style') { applyInlineStyleString(this.style, sv); this.__dirtyStyle = true; }
@@ -24789,6 +25294,7 @@ static const char* kWebApiPolyfillJS = R"JS(
           this.open = false; this.__isModal = false; this.__dirtyOpen = true;
           if (doc.__modalStack) { var mri = doc.__modalStack.indexOf(this); if (mri >= 0) doc.__modalStack.splice(mri, 1); }
         }
+        else if (lk === 'inert') { this.__dirtyInert = true; }
         else if (lk.indexOf('data-') === 0) { delete this.dataset[cssPropToCamel(lk.slice(5))]; this.__dirtyDataset = true; }
         notifyMutation(this, 'attributes', { attributeName: lk, oldValue: oldVal });
         if (this.__ceDefined && oldVal !== null) ceAttrChanged(this, lk, oldVal, null);
@@ -25287,6 +25793,15 @@ static const char* kWebApiPolyfillJS = R"JS(
           if (!doc.__popovers) doc.__popovers = [];
           if (doc.__popovers.indexOf(this) < 0) doc.__popovers.push(this);
         }
+      }
+    });
+    Object.defineProperty(el, 'inert', {
+      enumerable: true,
+      configurable: true,
+      get: function() { return Object.prototype.hasOwnProperty.call(this.attributes, 'inert'); },
+      set: function(v) {
+        if (v) this.setAttribute('inert', '');
+        else this.removeAttribute('inert');
       }
     });
     el.classList = makeClassList(el);
@@ -26171,7 +26686,7 @@ static const char* kWebApiPolyfillJS = R"JS(
         var av = am[2] !== undefined ? am[2] : (am[3] !== undefined ? am[3] : (am[4] !== undefined ? am[4] : ''));
         node.setAttribute(ak, decEnt(av));
       }
-      node.__dirtyClass = false; node.__dirtyStyle = false; node.__dirtyDataset = false; node.__dirtyOpen = false;
+      node.__dirtyClass = false; node.__dirtyStyle = false; node.__dirtyDataset = false; node.__dirtyOpen = false; node.__dirtyInert = false;
       var parent = stack[stack.length - 1];
       parent.appendChild(node);
       if (!selfClose && !voidTags[tname]) stack.push(node);
@@ -28254,6 +28769,7 @@ static const char* kWebApiPolyfillJS = R"JS(
           if (an === 'AES-GCM') jwkAlg = 'A' + bits + 'GCM';
           else if (an === 'AES-CBC') jwkAlg = 'A' + bits + 'CBC';
           else if (an === 'AES-CTR') jwkAlg = 'A' + bits + 'CTR';
+          else if (an === 'AES-KW') jwkAlg = 'A' + bits + 'KW';
           else if (an === 'HMAC' && key.algorithm.hash) {
             var hn = String(key.algorithm.hash.name || '').replace('SHA-', '');
             if (hn) jwkAlg = 'HS' + hn;
@@ -31120,6 +31636,118 @@ static const char* kWebApiPolyfillJS = R"JS(
     };
   })();
 
+  // ===== crypto.subtle RFC 3394 AES-KW (wrapKey / unwrapKey for "raw" & "jwk") =====
+  (function() {
+    var subtle = g.crypto && g.crypto.subtle;
+    if (!subtle || typeof g.CryptoKey !== 'function') return;
+    var CK = g.CryptoKey;
+    function cErr(name, msg) {
+      if (typeof g.DOMException === 'function') return new g.DOMException(msg, name);
+      var e = new Error(msg); e.name = name; return e;
+    }
+    function bytesOf(data) {
+      if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(0));
+      if (ArrayBuffer.isView(data)) { var s = new Uint8Array(data.buffer, data.byteOffset, data.byteLength); var c = new Uint8Array(s.length); c.set(s); return c; }
+      return null;
+    }
+    function algNameOf(alg) { return String((alg && typeof alg === 'object') ? alg.name : alg).toUpperCase(); }
+    function isAesKw(alg) { return algNameOf(alg) === 'AES-KW'; }
+    function utf8Enc(str) {
+      if (typeof g.TextEncoder === 'function') return new g.TextEncoder().encode(str);
+      var out = [];
+      for (var i = 0; i < str.length; i++) {
+        var c = str.charCodeAt(i);
+        if (c < 0x80) out.push(c);
+        else if (c < 0x800) out.push(0xC0 | (c >> 6), 0x80 | (c & 0x3F));
+        else out.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 0x3F), 0x80 | (c & 0x3F));
+      }
+      return new Uint8Array(out);
+    }
+    function utf8Dec(u8) {
+      if (typeof g.TextDecoder === 'function') return new g.TextDecoder().decode(u8);
+      var s = '';
+      for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+      return s;
+    }
+    var prevImport = subtle.importKey, prevGen = subtle.generateKey;
+    subtle.importKey = function(format, keyData, alg, extractable, usages) {
+      if (!isAesKw(alg)) return prevImport.apply(this, arguments);
+      return new Promise(function(res, rej) {
+        var raw = null;
+        if (format === 'raw') raw = bytesOf(keyData);
+        else if (format === 'jwk' && keyData && keyData.kty === 'oct' && typeof keyData.k === 'string') {
+          var b64 = keyData.k.replace(/-/g, '+').replace(/_/g, '/');
+          while (b64.length % 4) b64 += '=';
+          var bin = g.atob(b64); raw = new Uint8Array(bin.length);
+          for (var i = 0; i < bin.length; i++) raw[i] = bin.charCodeAt(i) & 255;
+        } else { rej(cErr('NotSupportedError', 'Unsupported key format: ' + format)); return; }
+        if (!raw) { rej(new TypeError('keyData must be a BufferSource')); return; }
+        if (raw.length !== 16 && raw.length !== 24 && raw.length !== 32) { rej(cErr('DataError', 'AES-KW key must be 128, 192 or 256 bits')); return; }
+        res(new CK('secret', { name: 'AES-KW', length: raw.length * 8 }, extractable, usages, raw));
+      });
+    };
+    subtle.generateKey = function(alg, extractable, usages) {
+      if (!isAesKw(alg)) return prevGen.apply(this, arguments);
+      return new Promise(function(res, rej) {
+        var bits = Number(alg.length);
+        if (bits !== 128 && bits !== 192 && bits !== 256) { rej(cErr('OperationError', 'AES-KW key length must be 128, 192 or 256')); return; }
+        var raw = new Uint8Array(bits / 8); g.crypto.getRandomValues(raw);
+        res(new CK('secret', { name: 'AES-KW', length: bits }, extractable, usages, raw));
+      });
+    };
+    subtle.wrapKey = function(format, key, wrappingKey, wrapAlgorithm) {
+      return new Promise(function(res, rej) {
+        if (!isAesKw(wrapAlgorithm)) { rej(cErr('NotSupportedError', 'Unsupported wrapKey algorithm')); return; }
+        if (!(key instanceof CK)) { rej(new TypeError('key must be a CryptoKey')); return; }
+        if (!key.extractable) { rej(cErr('InvalidAccessError', 'Key is not extractable')); return; }
+        if (!(wrappingKey instanceof CK) || wrappingKey.algorithm.name !== 'AES-KW') { rej(cErr('InvalidAccessError', 'wrappingKey is not an AES-KW key')); return; }
+        if (wrappingKey.usages.indexOf('wrapKey') < 0) { rej(cErr('InvalidAccessError', 'wrappingKey usages do not include wrapKey')); return; }
+        if (format !== 'raw' && format !== 'jwk') { rej(cErr('NotSupportedError', 'Unsupported wrapKey format: ' + format)); return; }
+        subtle.exportKey(format, key).then(function(exported) {
+          var payload = null;
+          if (format === 'raw') {
+            payload = bytesOf(exported);
+          } else {
+            var jsonBytes = utf8Enc(JSON.stringify(exported));
+            var padLen = (jsonBytes.length < 16) ? (16 - jsonBytes.length) : ((8 - (jsonBytes.length % 8)) % 8);
+            if (padLen > 0) {
+              payload = new Uint8Array(jsonBytes.length + padLen);
+              payload.set(jsonBytes);
+              for (var p = jsonBytes.length; p < payload.length; p++) payload[p] = 0x20;
+            } else {
+              payload = jsonBytes;
+            }
+          }
+          if (!payload || payload.length < 16 || (payload.length % 8) !== 0) {
+            rej(cErr('DataError', 'Wrapped key length must be >= 16 bytes and a multiple of 8'));
+            return;
+          }
+          try { res(g.__macweb_aes_kw(true, wrappingKey._raw.slice(0).buffer, payload.buffer)); }
+          catch (e) { rej(cErr('OperationError', 'AES-KW wrapKey failed')); }
+        }, rej);
+      });
+    };
+    subtle.unwrapKey = function(format, wrappedKey, unwrappingKey, unwrapAlgorithm, unwrappedKeyAlgorithm, extractable, keyUsages) {
+      return new Promise(function(res, rej) {
+        if (!isAesKw(unwrapAlgorithm)) { rej(cErr('NotSupportedError', 'Unsupported unwrapKey algorithm')); return; }
+        if (!(unwrappingKey instanceof CK) || unwrappingKey.algorithm.name !== 'AES-KW') { rej(cErr('InvalidAccessError', 'unwrappingKey is not an AES-KW key')); return; }
+        if (unwrappingKey.usages.indexOf('unwrapKey') < 0) { rej(cErr('InvalidAccessError', 'unwrappingKey usages do not include unwrapKey')); return; }
+        if (format !== 'raw' && format !== 'jwk') { rej(cErr('NotSupportedError', 'Unsupported unwrapKey format: ' + format)); return; }
+        var wrapped = bytesOf(wrappedKey);
+        if (!wrapped) { rej(new TypeError('wrappedKey must be a BufferSource')); return; }
+        var unwrappedBuf = null;
+        try { unwrappedBuf = g.__macweb_aes_kw(false, unwrappingKey._raw.slice(0).buffer, wrapped.buffer); }
+        catch (e) { rej(cErr('OperationError', 'AES-KW unwrapKey integrity check failed')); return; }
+        var importData = unwrappedBuf;
+        if (format === 'jwk') {
+          try { importData = JSON.parse(utf8Dec(new Uint8Array(unwrappedBuf))); }
+          catch (e) { rej(cErr('DataError', 'Unwrapped JWK is not valid JSON')); return; }
+        }
+        subtle.importKey(format, importData, unwrappedKeyAlgorithm, extractable, keyUsages).then(res, rej);
+      });
+    };
+  })();
+
   // ===== In-process Worker (blob: / data: / same-origin scripts): postMessage, onmessage, onerror, terminate =====
   (function() {
     function cloneMsg(v, depth) {
@@ -31694,6 +32322,15 @@ static const char* kWebApiPolyfillJS = R"JS(
   }
   HTMLElement.prototype = Object.create(Object.prototype);
   HTMLElement.prototype.constructor = HTMLElement;
+  Object.defineProperty(HTMLElement.prototype, 'inert', {
+    enumerable: true,
+    configurable: true,
+    get: function() { return typeof this.hasAttribute === 'function' ? this.hasAttribute('inert') : false; },
+    set: function(v) {
+      if (v) { if (typeof this.setAttribute === 'function') this.setAttribute('inert', ''); }
+      else { if (typeof this.removeAttribute === 'function') this.removeAttribute('inert'); }
+    }
+  });
   g.HTMLElement = HTMLElement;
   function ceIsConnected(node) {
     var cur = node, depth = 0;
@@ -31998,6 +32635,7 @@ static void setupBrowserGlobals(JSContext* ctx, const std::string& url, const st
     JS_SetPropertyStr(ctx, global, "__macweb_aes_gcm", JS_NewCFunction(ctx, jsAesGcm, "__macweb_aes_gcm", 6));
     JS_SetPropertyStr(ctx, global, "__macweb_aes_cbc", JS_NewCFunction(ctx, jsAesCbc, "__macweb_aes_cbc", 4));
     JS_SetPropertyStr(ctx, global, "__macweb_aes_ctr", JS_NewCFunction(ctx, jsAesCtr, "__macweb_aes_ctr", 4));
+    JS_SetPropertyStr(ctx, global, "__macweb_aes_kw", JS_NewCFunction(ctx, jsAesKw, "__macweb_aes_kw", 3));
     JS_SetPropertyStr(ctx, global, "__macweb_compress", JS_NewCFunction(ctx, jsCompress, "__macweb_compress", 2));
     JS_SetPropertyStr(ctx, global, "__macweb_decompress", JS_NewCFunction(ctx, jsDecompress, "__macweb_decompress", 2));
     JS_SetPropertyStr(ctx, global, "__macweb_el_metrics", JS_NewCFunction(ctx, jsElMetrics, "__macweb_el_metrics", 1));
@@ -34455,6 +35093,7 @@ std::string WebEngine::executePageScripts(const std::string& html) {
         bool isRequired = false;
         bool isChecked = false;
         bool hasPopover = false;
+        bool hasInert = false;
         std::string popoverVal;
         std::vector<std::pair<std::string, std::string>> customAttrs;
         bool syntheticId = false;
@@ -34552,6 +35191,9 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                     if (hasTagBooleanAttr(fullOpenTag, "popover") || a.has("popover")) {
                         ide.hasPopover = true;
                         ide.popoverVal = a.get("popover");
+                    }
+                    if (hasTagBooleanAttr(fullOpenTag, "inert") || a.has("inert")) {
+                        ide.hasInert = true;
                     }
                     if (tn.find('-') != std::string::npos) {
                         ide.customAttrs.assign(a.attrs.begin(), a.attrs.end());
@@ -34801,6 +35443,13 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                     if (JS_IsObject(elVal) && ide.hasPopover) {
                         JS_SetPropertyStr(ctx, elVal, "popover", JS_NewString(ctx, ide.popoverVal.c_str()));
                     }
+                    if (JS_IsObject(elVal) && ide.hasInert) {
+                        JSValue attrsObj = JS_GetPropertyStr(ctx, elVal, "attributes");
+                        if (JS_IsObject(attrsObj)) {
+                            JS_SetPropertyStr(ctx, attrsObj, "inert", JS_NewString(ctx, ""));
+                        }
+                        JS_FreeValue(ctx, attrsObj);
+                    }
                     if (JS_IsObject(elVal) && !ide.customAttrs.empty()) {
                         // Custom elements: expose ALL author attributes (for observedAttributes / getAttribute)!
                         JSValue attrsObj = JS_GetPropertyStr(ctx, elVal, "attributes");
@@ -35048,6 +35697,8 @@ bool WebEngine::syncJsDomMutationsToHtml() {
         bool newModal = false;
         bool hasPopover = false;
         bool newPopoverOpen = false;
+        bool hasInert = false;
+        bool newInert = false;
         bool hasSrc = false;
         std::string newSrc;
         bool hasHref = false;
@@ -35282,6 +35933,7 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                     bool dData = readBool("__dirtyDataset");
                     bool dOpen = readBool("__dirtyOpen");
                     bool dPopover = readBool("__dirtyPopover");
+                    bool dInert = readBool("__dirtyInert");
                     bool dVal  = readBool("__dirtyValue");
                     bool dInVal = readBool("__dirtyInputValue");
                     bool dMax  = readBool("__dirtyMax");
@@ -35347,9 +35999,14 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                         }
                     }
 
-                    if (dHtml || dText || dClass || dStyle || dData || dOpen || dPopover || dSrc || dVal || dMax || dMin || dLow || dHigh || dOpt || dHref) {
+                    if (dHtml || dText || dClass || dStyle || dData || dOpen || dPopover || dInert || dSrc || dVal || dMax || dMin || dLow || dHigh || dOpt || dHref) {
                         ElementPatch ep;
                         ep.id = eid;
+                        if (dInert) {
+                            ep.hasInert = true;
+                            ep.newInert = readBool("inert");
+                            JS_SetPropertyStr(ctx, el, "__dirtyInert", JS_NewBool(ctx, 0));
+                        }
                         if (dPopover) {
                             ep.hasPopover = true;
                             ep.newPopoverOpen = readBool("__popoverOpen");
@@ -35825,6 +36482,17 @@ bool WebEngine::syncJsDomMutationsToHtml() {
         if (ep.hasPopover) {
             if (ep.newPopoverOpen) replaceOrInsertTagAttr(newOpen, "data-mw-popover-open", "1");
             else removeTagBooleanAttr(newOpen, "data-mw-popover-open");
+        }
+        if (ep.hasInert) {
+            if (ep.newInert) {
+                if (!hasTagBooleanAttr(newOpen, "inert")) {
+                    size_t ins = newOpen.size() - 1;
+                    if (ins > 0 && newOpen[ins - 1] == '/') --ins;
+                    newOpen.insert(ins, " inert");
+                }
+            } else {
+                removeTagBooleanAttr(newOpen, "inert");
+            }
         }
 
         if (cStart != std::string::npos && (ep.hasHtml || ep.hasText)) {
@@ -36766,6 +37434,8 @@ void WebEngine::rebuildDocument(int width) {
     container_->selFgColor = {0, 0, 0};
     container_->scrollPaddingTopPx = 0;
     container_->scrollSnapMode = 0;
+    container_->scrollBehaviorSmooth = false;
+    container_->overscrollBehavior = "auto";
     {
         std::string lrh = toLowerASCII(renderHtml);
         container_->colorSchemeDark = (lrh.find("color-scheme:dark") != std::string::npos ||
@@ -36793,6 +37463,16 @@ void WebEngine::rebuildDocument(int width) {
         size_t spPos = renderHtml.find("data-mw-scroll-pt=\"");
         if (spPos != std::string::npos) {
             container_->scrollPaddingTopPx = std::max(0, std::atoi(renderHtml.c_str() + spPos + 19));
+        }
+        if (renderHtml.find("data-mw-scroll-behavior=\"smooth\"") != std::string::npos) {
+            container_->scrollBehaviorSmooth = true;
+        }
+        size_t osPos = renderHtml.find("data-mw-overscroll=\"");
+        if (osPos != std::string::npos) {
+            size_t osEnd = renderHtml.find('"', osPos + 20);
+            if (osEnd != std::string::npos) {
+                container_->overscrollBehavior = renderHtml.substr(osPos + 20, osEnd - (osPos + 20));
+            }
         }
         container_->customHighlightStyles.clear();
         size_t hlp = 0;
@@ -37849,6 +38529,7 @@ std::string WebEngine::tooltipAt(int vx, int vy) const {
         litehtml::pixel_t(docX), litehtml::pixel_t(docY),
         litehtml::pixel_t(vx), litehtml::pixel_t(vy),
         litehtml::pixel_t(docX), litehtml::pixel_t(docY), nullptr);
+    if (hit && hasInertAncestor(hit)) hit.reset();
     auto cur = hit;
     while (cur) {
         if (!cur->is_text()) {
@@ -39378,7 +40059,7 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
     for (auto it = container_->formControls.rbegin(); it != container_->formControls.rend(); ++it) {
         auto c = it->lock();
         if (!c || c->kind == FormControlElement::Kind::Hidden) continue;
-        if (c->get_attr("disabled") != nullptr) continue;
+        if (c->get_attr("disabled") != nullptr || hasInertAncestor(c)) continue;
         if (c->css().get_display() == litehtml::display_none ||
             c->css().get_visibility() != litehtml::visibility_visible) continue;
         const auto& r = c->lastDocPos;
@@ -39715,7 +40396,7 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
     // 2.25 HTML5 contenteditable="true" inline editing focus hit-test!
     for (auto it = container_->contentEditables.rbegin(); it != container_->contentEditables.rend(); ++it) {
         auto ed = it->lock();
-        if (!ed) continue;
+        if (!ed || hasInertAncestor(ed)) continue;
         const auto& r = ed->lastDocPos;
         if (r.width.value() <= 0 || r.height.value() <= 0) continue;
         if (docX >= r.x.value() && docX < r.x.value() + r.width.value() &&
@@ -39737,7 +40418,7 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
     // 2.5 HTML5 <details>/<summary> interactive disclosure toggle!
     for (auto it = container_->summaryElements.rbegin(); it != container_->summaryElements.rend(); ++it) {
         auto sum = it->lock();
-        if (!sum) continue;
+        if (!sum || hasInertAncestor(sum)) continue;
         const auto& r = sum->lastDocPos;
         if (r.width.value() <= 0 || r.height.value() <= 0) continue;
         if (docX >= r.x.value() && docX < r.x.value() + r.width.value() &&
@@ -39804,6 +40485,13 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
 
     // 3. Links / general DOM clicks (including interactive JS click handlers on any #id / onclick element!)
     blurFocusedInput();
+    if (doc_->root_render()) {
+        auto preHit = doc_->root_render()->get_element_by_point(
+            litehtml::pixel_t(docX), litehtml::pixel_t(docY),
+            litehtml::pixel_t(vx), litehtml::pixel_t(vy),
+            litehtml::pixel_t(docX), litehtml::pixel_t(docY), nullptr);
+        if (preHit && hasInertAncestor(preHit)) return false;
+    }
     container_->clickedUrl.clear();
     auto noopRedraw = [](const litehtml::position&) {};
     doc_->on_lbutton_down(litehtml::pixel_t(docX), litehtml::pixel_t(docY),
@@ -39866,6 +40554,7 @@ bool WebEngine::handleMouseMove(int vx, int vy, const MacRect& viewport, bool ha
         litehtml::pixel_t(docX), litehtml::pixel_t(docY),
         litehtml::pixel_t(vx), litehtml::pixel_t(vy),
         litehtml::pixel_t(docX), litehtml::pixel_t(docY), nullptr);
+    if (hit && hasInertAncestor(hit)) hit.reset();
     auto cur = hit;
     while (cur) {
         if (!cur->is_text()) {
@@ -40043,7 +40732,7 @@ bool WebEngine::beginTextSelection(int vx, int vy, const MacRect& viewport, bool
     // 2. Delegate smoothly into clicked contenteditable="true" elements!
     for (auto it = container_->contentEditables.rbegin(); it != container_->contentEditables.rend(); ++it) {
         auto ed = it->lock();
-        if (!ed) continue;
+        if (!ed || hasInertAncestor(ed)) continue;
         const auto& r = ed->lastDocPos;
         if (r.width.value() <= 0 || r.height.value() <= 0) continue;
         if (docX >= r.x.value() && docX < r.x.value() + r.width.value() &&

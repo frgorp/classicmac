@@ -10098,5 +10098,201 @@ TEST(PPCToolboxTest, ExternalPPCSdkAppExecutionAndCleanExitRestoration) {
     EXPECT_TRUE(tb.missingImports().empty());
 }
 
+TEST(PPCToolboxTest, PPCDragManagerHardenedFlavorsBoundsAndAttributesCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("DragLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    uint32_t refOut = mem.newPtr(4u, true), cntP = mem.newPtr(4u, true), itemOut = mem.newPtr(4u, true);
+    uint32_t typeP = mem.newPtr(4u, true), flgP = mem.newPtr(4u, true), szP = mem.newPtr(4u, true);
+    uint32_t attrsP = mem.newPtr(4u, true), rectP = mem.newPtr(8u, true), outRectP = mem.newPtr(8u, true);
+    uint32_t dataP = mem.newPtr(32u, true), recvP = mem.newPtr(32u, true);
+    const std::string payload = "ClassicMac-PPC";
+    mem.writeBytes(dataP, reinterpret_cast<const uint8_t*>(payload.data()), static_cast<uint32_t>(payload.size()));
+
+    ASSERT_EQ(s16(call("NewDrag", {refOut})), 0);
+    uint32_t dragRef = mem.read32(refOut);
+    ASSERT_NE(dragRef, 0u);
+    ASSERT_EQ(s16(call("AddDragItemFlavor", {dragRef, 42u, fourCC("TEXT"), dataP, static_cast<uint32_t>(payload.size()), 0x0003u})), 0);
+    ASSERT_EQ(s16(call("CountDragItems", {dragRef, cntP})), 0);
+    EXPECT_EQ(mem.read16(cntP), 1u);
+    ASSERT_EQ(s16(call("GetDragItemReferenceNumber", {dragRef, 1u, itemOut})), 0);
+    EXPECT_EQ(mem.read32(itemOut), 42u);
+    ASSERT_EQ(s16(call("CountDragItemFlavors", {dragRef, 42u, cntP})), 0);
+    EXPECT_EQ(mem.read16(cntP), 1u);
+    ASSERT_EQ(s16(call("GetFlavorType", {dragRef, 42u, 1u, typeP})), 0);
+    EXPECT_EQ(mem.read32(typeP), fourCC("TEXT"));
+    ASSERT_EQ(s16(call("GetFlavorFlags", {dragRef, 42u, fourCC("TEXT"), flgP})), 0);
+    EXPECT_EQ(mem.read32(flgP), 0x0003u);
+    ASSERT_EQ(s16(call("GetFlavorDataSize", {dragRef, 42u, fourCC("TEXT"), szP})), 0);
+    EXPECT_EQ(mem.read32(szP), payload.size());
+    ASSERT_EQ(s16(call("GetFlavorData", {dragRef, 42u, fourCC("TEXT"), recvP, szP, 0u})), 0);
+    std::string got(payload.size(), '\0');
+    mem.readBytes(recvP, &got[0], static_cast<uint32_t>(got.size()));
+    EXPECT_EQ(got, payload);
+
+    mem.writeRect(rectP, {10, 20, 50, 80});
+    ASSERT_EQ(s16(call("SetDragItemBounds", {dragRef, 42u, rectP})), 0);
+    ASSERT_EQ(s16(call("GetDragItemBounds", {dragRef, 42u, outRectP})), 0);
+    MacRect rb = mem.readRect(outRectP);
+    EXPECT_EQ(rb.top, 10); EXPECT_EQ(rb.left, 20); EXPECT_EQ(rb.bottom, 50); EXPECT_EQ(rb.right, 80);
+
+    // Out-of-bounds RAM pointer rejected with paramErr (-50)
+    EXPECT_EQ(s16(call("SetDragItemBounds", {dragRef, 42u, RAM_SIZE})), -50);
+    EXPECT_EQ(s16(call("GetDragItemBounds", {dragRef, 42u, RAM_SIZE})), -50);
+
+    ASSERT_EQ(s16(call("TrackDrag", {dragRef, 0u, 0u})), 0);
+    ASSERT_EQ(s16(call("GetDragAttributes", {dragRef, attrsP})), 0);
+    EXPECT_NE(mem.read32(attrsP) & 1u, 0u); // kDragHasLeftSenderWindow
+
+    ASSERT_EQ(s16(call("DisposeDrag", {dragRef})), 0);
+    EXPECT_EQ(s16(call("CountDragItems", {dragRef, cntP})), -1850);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCDragManagerInvalidRefsAndCallbacksCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("DragLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    uint32_t refOut = mem.newPtr(4u, true), outP = mem.newPtr(8u, true);
+    ASSERT_EQ(s16(call("NewDrag", {refOut})), 0);
+    uint32_t dragRef = mem.read32(refOut);
+    EXPECT_EQ(s16(call("GetDragItemReferenceNumber", {dragRef, 1u, outP})), -1852);
+    EXPECT_EQ(s16(call("GetFlavorType", {dragRef, 99u, 1u, outP})), -1852);
+    EXPECT_EQ(s16(call("GetFlavorDataSize", {dragRef, 99u, fourCC("TEXT"), outP})), -1853);
+    EXPECT_EQ(s16(call("GetDragAttributes", {0xDEADu, outP})), -1850);
+
+    // Live 0xAAFE guest PPC tracking & receive callbacks (record call count at flagP)
+    uint32_t codeP = mem.newPtr(24u, true), tvecP = mem.newPtr(16u, true), flagP = mem.newPtr(8u, true);
+    mem.write32(codeP + 0u,  0x80C20000u); // lwz r6, 0(r2)
+    mem.write32(codeP + 4u,  0x38C60001u); // addi r6, r6, 1
+    mem.write32(codeP + 8u,  0x90C20000u); // stw r6, 0(r2)
+    mem.write32(codeP + 12u, 0x38600000u); // li r3, 0
+    mem.write32(codeP + 16u, 0x4E800020u); // blr
+    mem.write32(tvecP + 0u, codeP);
+    mem.write32(tvecP + 4u, flagP);
+    uint32_t newRdTV = 0;
+    tb.registerImportStub("InterfaceLib", "NewRoutineDescriptor", nullptr, &newRdTV);
+    uint32_t rdArgs[3] = {tvecP, 0x00000FF0u, 1u};
+    uint32_t upp = cpu.callTVector(newRdTV, rdArgs, 3u);
+    ASSERT_EQ(mem.read16(upp), 0xAAFEu);
+    ASSERT_EQ(s16(call("InstallTrackingHandler", {upp, 0u, 0u})), 0);
+    ASSERT_EQ(s16(call("InstallReceiveHandler", {upp, 0u, 0u})), 0);
+    ASSERT_EQ(s16(call("TrackDrag", {dragRef, 0u, 0u})), 0);
+    EXPECT_EQ(mem.read32(flagP), 4u); // EnterWindow + InWindow + LeaveWindow + Receive
+    ASSERT_EQ(s16(call("RemoveTrackingHandler", {upp, 0u})), 0);
+    ASSERT_EQ(s16(call("RemoveReceiveHandler", {upp, 0u})), 0);
+    ASSERT_EQ(s16(call("DisposeDrag", {dragRef})), 0);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCFindFolderAllSystem755ConstantsCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    uint32_t findTV = 0;
+    tb.registerImportStub("InterfaceLib", "FindFolder", nullptr, &findTV);
+    uint32_t vOut = mem.newPtr(4u, true), dOut = mem.newPtr(4u, true);
+    const char* kFolders[] = {
+        "asup", "cont", "cmnu", "empt", "shdf", "strt", "font",
+        "desk", "trsh", "pref", "extn", "ctrl", "amnu", "prnt", "macs"
+    };
+    for (const char* tag : kFolders) {
+        mem.write32(dOut, 0u);
+        uint32_t args[5] = {static_cast<uint32_t>(-32768), fourCC(tag), 1u, vOut, dOut};
+        int16_t err = static_cast<int16_t>(cpu.callTVector(findTV, args, 5u) & 0xFFFFu);
+        EXPECT_EQ(err, 0) << tag;
+        EXPECT_NE(mem.read32(dOut), 0u) << tag;
+    }
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, RealCompiledPPCSdkElf32Execution) {
+    // Compiled directly from apps/ppc_sdk/hello_ppc.cpp using powerpc-linux-gnu-g++ (GCC 15.2.0, -mcpu=603e)
+    static constexpr uint8_t kHelloPPCElf[] = {
+        0x7F, 0x45, 0x4C, 0x46, 0x01, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x02, 0x00, 0x14, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34,
+        0x00, 0x00, 0x01, 0x44, 0x00, 0x00, 0x80, 0x00, 0x00, 0x34, 0x00, 0x20, 0x00, 0x02, 0x00, 0x28,
+        0x00, 0x04, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x74, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x94, 0x00, 0x00, 0x00, 0x94, 0x00, 0x00, 0x00, 0x05,
+        0x00, 0x00, 0x00, 0x04, 0x64, 0x74, 0xE5, 0x51, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06,
+        0x00, 0x00, 0x00, 0x10, 0x2C, 0x03, 0x00, 0x00, 0x41, 0x82, 0x00, 0x84, 0x70, 0x67, 0x00, 0x03,
+        0x39, 0x20, 0x00, 0x01, 0x39, 0x40, 0x00, 0x00, 0x38, 0xC3, 0xFF, 0xFF, 0x7C, 0x68, 0x1B, 0x78,
+        0x41, 0x82, 0x00, 0x40, 0x2C, 0x07, 0x00, 0x01, 0x41, 0x82, 0x00, 0x24, 0x2C, 0x07, 0x00, 0x02,
+        0x41, 0x82, 0x00, 0x0C, 0x7C, 0xC3, 0x33, 0x78, 0x39, 0x40, 0x00, 0x01, 0x7D, 0x27, 0x4B, 0x78,
+        0x38, 0x63, 0xFF, 0xFF, 0x7D, 0x29, 0x52, 0x14, 0x7C, 0xEA, 0x3B, 0x78, 0x2C, 0x03, 0x00, 0x01,
+        0x7D, 0x23, 0x4B, 0x78, 0x7D, 0x29, 0x52, 0x14, 0x7C, 0x6A, 0x1B, 0x78, 0x41, 0x82, 0x00, 0x24,
+        0x55, 0x08, 0xF0, 0xBE, 0x7D, 0x09, 0x03, 0xA6, 0x7D, 0x49, 0x52, 0x14, 0x7D, 0x2A, 0x4A, 0x14,
+        0x7C, 0x69, 0x52, 0x14, 0x7D, 0x23, 0x4A, 0x14, 0x7C, 0x6A, 0x1B, 0x78, 0x42, 0x00, 0xFF, 0xEC,
+        0x3C, 0x63, 0x42, 0x8F, 0x38, 0x63, 0x50, 0xB3, 0x4E, 0x80, 0x00, 0x20, 0x3C, 0x60, 0x42, 0x8F,
+        0x60, 0x63, 0x50, 0xB3, 0x4E, 0x80, 0x00, 0x20, 0x47, 0x43, 0x43, 0x3A, 0x20, 0x28, 0x44, 0x65,
+        0x62, 0x69, 0x61, 0x6E, 0x20, 0x31, 0x35, 0x2E, 0x32, 0x2E, 0x30, 0x2D, 0x31, 0x34, 0x29, 0x20,
+        0x31, 0x35, 0x2E, 0x32, 0x2E, 0x30, 0x00, 0x00, 0x2E, 0x73, 0x68, 0x73, 0x74, 0x72, 0x74, 0x61,
+        0x62, 0x00, 0x2E, 0x74, 0x65, 0x78, 0x74, 0x00, 0x2E, 0x63, 0x6F, 0x6D, 0x6D, 0x65, 0x6E, 0x74,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0B,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x74,
+        0x00, 0x00, 0x00, 0x94, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x30,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x27,
+        0x00, 0x00, 0x00, 0x1A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00,
+    };
+    ASSERT_TRUE(PEFLoader::isELF32PPC(kHelloPPCElf, sizeof(kHelloPPCElf)));
+    Memory mem;
+    PPCCPU cpu(mem);
+    LoadedFragment frag;
+    std::string err;
+    ASSERT_TRUE(PEFLoader::loadELF32(kHelloPPCElf, sizeof(kHelloPPCElf), mem, frag, err, "hello_ppc")) << err;
+    const uint32_t base = ((450u << 16) | 240u) ^ CM_FOURCC('C', 'M', 'P', 'C');
+
+    auto runStart = [&](uint32_t n) -> uint32_t {
+        cpu.reset();
+        cpu.gpr[1] = frag.stackTop;
+        cpu.gpr[3] = n;
+        cpu.pc = frag.entryCodeAddr;
+        cpu.lr = PPCCPU::CALLBACK_RETURN_ADDR;
+        cpu.halted = false;
+        uint32_t guard = 0;
+        while (!cpu.halted && cpu.pc != PPCCPU::CALLBACK_RETURN_ADDR && ++guard < 10000u) {
+            cpu.step();
+        }
+        EXPECT_EQ(cpu.pc, PPCCPU::CALLBACK_RETURN_ADDR);
+        return cpu.gpr[3];
+    };
+    EXPECT_EQ(runStart(0u),  base + 0u);
+    EXPECT_EQ(runStart(1u),  base + 1u);
+    EXPECT_EQ(runStart(10u), base + 55u);
+    EXPECT_EQ(runStart(20u), base + 6765u);
+}
+
 } // namespace
 } // namespace mac

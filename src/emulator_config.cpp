@@ -294,6 +294,11 @@ bool EmulatorConfig::parseString(const std::string& content) {
             if (key == "guest_access_enabled" || key == "guest_enabled") guestAccessEnabled = parseBool(val, guestAccessEnabled);
             else if (key.rfind("user_", 0) == 0 && !val.empty()) extraUsers.push_back(val);
         }
+        if (section == "keyboard") {
+            if (key == "layout" && !val.empty()) keyboardLayout = val;
+            else if (key == "repeat_rate") keyRepeatRate = std::clamp(std::atoi(val.c_str()), 0, 5);
+            else if (key == "delay_until_repeat") keyRepeatDelay = std::clamp(std::atoi(val.c_str()), 0, 3);
+        }
         if (section == "screensaver") {
             if (key == "screensaver_mode" || key == "mode") {
                 if (val == "paper_planes" || val == "starfield" || val == "bouncing_macs") screensaver_mode = val;
@@ -499,6 +504,10 @@ std::string EmulatorConfig::serialize() const {
     for (size_t i = 0; i < extraUsers.size(); ++i) {
         oss << "user_" << i << " = " << extraUsers[i] << "\n";
     }
+    oss << "\n[keyboard]\n"
+        << "layout = " << (keyboardLayout.empty() ? "U.S." : keyboardLayout) << "\n"
+        << "repeat_rate = " << std::clamp(keyRepeatRate, 0, 5) << "\n"
+        << "delay_until_repeat = " << std::clamp(keyRepeatDelay, 0, 3) << "\n";
     oss
         << "\n[bookmarks]\n";
     for (size_t i = 0; i < bookmarks.size(); ++i) {

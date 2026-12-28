@@ -41,3 +41,19 @@ ClassicMac OS 7.5.5 (`InterfaceLib`, `StdCLib`, `MathLib`, `FixMathLib`,
    - Programmatically: `PPCToolbox::launchApplication(name, dataFork, rsrc, err)`
    - Built-in showcase & arcade apps live in `apps/ppc_demos/` (separate from the
      OS/Toolbox core in `src/ppc_toolbox.cpp`).
+
+## Freestanding ELF32 Sample (`hello_ppc.cpp`)
+
+Compile a standalone freestanding C++ PowerPC binary directly with GCC:
+
+```bash
+powerpc-linux-gnu-g++ -O2 -mcpu=603e -ffreestanding -nostdlib -static \
+  -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables \
+  -Iapps/ppc_sdk -Wl,-n -Wl,-Ttext=0x00010000 -Wl,-e,_start \
+  -Wl,--build-id=none -s apps/ppc_sdk/hello_ppc.cpp -o /tmp/hello_ppc.elf
+```
+
+Load and execute it on `PPCCPU` using `PEFLoader::loadELF32()`. Calling
+`_start(10)` computes `cmCenterRect(500, 340, 1400, 800)` -> `(left=450, top=240)`,
+XORs with `CM_FOURCC('C','M','P','C')`, and adds `fib(10) = 55`, returning the
+exact big-endian 32-bit result in `r3`.

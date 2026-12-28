@@ -83,7 +83,8 @@ enum class DeskWinKind {
     StartupDiskCP,     // Mac OS 7.5.5 Startup Disk control panel (boot volume & chime)
     UsersGroupsCP,     // Mac OS 7.5.5 Users & Groups control panel (owner, guest, extra users)
     FileSharingMon,    // Mac OS 7.5.5 File Sharing Monitor (Shared Items, Connected Users, Activity)
-    QuickTimeCP        // Mac OS 7.5.5 QuickTime Settings (AutoPlay, Music synth, Quality, Loop)
+    QuickTimeCP,       // Mac OS 7.5.5 QuickTime Settings (AutoPlay, Music synth, Quality, Loop)
+    KeyboardCP         // Mac OS 7.5.5 Keyboard control panel (layout, repeat rate, delay)
 };
 
 struct PCExchangeMapping {
@@ -382,6 +383,7 @@ public:
     // Mac OS 7.5.5 Finder & System state inspection (for UI & tests)
     MemoryReport computeMemoryReport() const;
     bool balloonHelpEnabled() const { return balloonHelpEnabled_; }
+    void setBalloonHelpEnabled(bool on) { balloonHelpEnabled_ = on; dirty_ = true; }
     bool isFinderHidden() const { return finderHidden_; }
     int openMenu() const { return openMenu_; }
     int openSubmenu() const { return openSubmenu_; }
@@ -937,6 +939,18 @@ public:
     bool showDesktopInBackground() const { return showDesktopInBackground_; }
     void setShowDesktopInBackground(bool on) { showDesktopInBackground_ = on; dirty_ = true; }
     std::vector<std::string> contextMenuLabels() const;
+
+    // Mac OS 7.5.5 Keyboard Control Panel (layout synced with Key Caps, repeat rate, delay)
+    void openKeyboardPanel();
+    static constexpr int keyboardLayoutCount() { return 6; }
+    static const char* keyboardLayoutNameAt(int idx);
+    const std::string& keyboardLayout() const { return keyboardLayout_; }
+    void setKeyboardLayout(const std::string& layout);
+    int kbRepeatRate() const { return kbRepeatRate_; }
+    void setKbRepeatRate(int rate);
+    int kbRepeatDelay() const { return kbRepeatDelay_; }
+    void setKbRepeatDelay(int delay);
+    std::string balloonHelpAt(int x, int y) const { return balloonTextAt(x, y); }
 
     // Mac OS 7.5.5 Speech Control Panel (PlainTalk Voice, Speaking Rate & Talking Alerts)
     void openSpeechPanel();
@@ -1523,6 +1537,9 @@ private:
     bool protectAppsFolder_ = false;
     bool warnImproperShutdown_ = false;
     bool showDesktopInBackground_ = true;
+    std::string keyboardLayout_ = "U.S.";
+    int kbRepeatRate_ = 3;   // 0 = Off .. 5 = Fast
+    int kbRepeatDelay_ = 2;  // 0 = Long .. 3 = Short
     bool confirmEmptyTrash_ = true;
 
     // Speech control panel state
@@ -1938,6 +1955,9 @@ private:
     void handleFileSharingMonitorClick(const DeskWindow& w, int lx, int ly);
     void renderQuickTimeSettings(const DeskWindow& w);
     void handleQuickTimeSettingsClick(const DeskWindow& w, int lx, int ly);
+    void renderKeyboardPanel(const DeskWindow& w);
+    void handleKeyboardPanelClick(const DeskWindow& w, int lx, int ly);
+    void handleKeyboardPanelKey(uint8_t ascii, int keyCode);
     void renderCloseViewLens();
     bool printableSourceForTopWindow(std::string& docName, std::string& source, int& pages) const;
     void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);

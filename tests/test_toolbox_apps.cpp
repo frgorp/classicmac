@@ -10,6 +10,8 @@
 #include "../apps/simpletext/src/simpletext_core.h"
 #include "../apps/calculator/src/calculator_core.h"
 #include "../apps/movieplayer/src/movieplayer_core.h"
+#include "../apps/script_editor/src/script_editor_core.h"
+#include "../apps/disk_first_aid/src/disk_first_aid_core.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -12198,6 +12200,372 @@ TEST(ToolboxAppsTest, FindFolderAllSystem755ConstantsS30) {
     // 'empt' (13) and 'trsh' (7) map to Trash
     EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(OUT_BASE + 13 * 8 + 2)),
               mem.read32(a5 + static_cast<uint32_t>(OUT_BASE + 7 * 8 + 2)));
+}
+
+TEST(ToolboxAppsTest, StandaloneScriptEditorCoreSyntaxHighlightAndEvalS31) {
+    script_editor_app::ScriptEditorEngine eng;
+    eng.setSource("tell application \"Finder\"\n  set x to \"unclosed\nend tell\n");
+    auto bad1 = eng.checkSyntax();
+    EXPECT_FALSE(bad1.ok);
+    EXPECT_EQ(bad1.errorLine, 2);
+
+    eng.setSource("tell application \"Finder\"\n  set x to 1\n");
+    EXPECT_FALSE(eng.checkSyntax().ok);
+
+    eng.setSource("repeat 2 times\n  set x to 1\nend repeat\nend repeat\n");
+    EXPECT_FALSE(eng.checkSyntax().ok);
+
+    eng.populateDemoScript();
+    EXPECT_TRUE(eng.syntaxOk());
+    EXPECT_EQ(eng.lastResult(), "OK:3 - ClassicMac 7.5.5");
+    ASSERT_GE(eng.eventLog().size(), 4u);
+    EXPECT_EQ(eng.eventLog()[0], "tell \"Finder\"");
+
+    auto arith = script_editor_app::ScriptEditorEngine::evalSource("set y to 2 + 3 * 4\nreturn \"VAL=\" & y\n");
+    EXPECT_TRUE(arith.ok);
+    EXPECT_EQ(arith.resultValue, "VAL=14");
+
+    eng.startRecording();
+    EXPECT_TRUE(eng.isRecording());
+    eng.appendRecordedCommand("say \"Recorded\"");
+    eng.stopRecording();
+    EXPECT_FALSE(eng.isRecording());
+    EXPECT_NE(eng.source().find("say \"Recorded\""), std::string::npos);
+
+    EXPECT_TRUE(eng.handleUIClick(180, 56)); // RUN button
+    EXPECT_TRUE(eng.handleUIClick(260, 56)); // CHECK SYNTAX button
+
+    std::string outPath = "/tmp/s31_test_script_editor.png";
+    ASSERT_TRUE(eng.exportUIScreenshotPNG(outPath));
+    EXPECT_GT(std::filesystem::file_size(outPath), 1000u);
+    std::filesystem::remove(outPath);
+}
+
+TEST(ToolboxAppsTest, StandaloneDiskFirstAidCoreHFSMFSBTreeVerifyRepairS31) {
+    using DFA = disk_first_aid_app::DiskFirstAidEngine;
+    auto hfs = DFA::makeSyntheticHFSVolume("Macintosh HD", 48, true, true);
+    auto mdb = DFA::parseMDB(hfs);
+    ASSERT_TRUE(mdb.valid);
+    EXPECT_TRUE(mdb.isHFS);
+    EXPECT_EQ(mdb.sigWord, 0x4244u);
+    EXPECT_EQ(mdb.volumeName, "Macintosh HD");
+    EXPECT_TRUE(mdb.dirtyUnmount);
+    EXPECT_TRUE(mdb.bitmapChecked);
+    EXPECT_TRUE(mdb.bitmapMismatch);
+
+    // Also inject bogus Catalog B-Tree freeNodes > totalNodes
+    size_t ctOff = static_cast<size_t>(mdb.alBlSt) * 512u + static_cast<size_t>(mdb.ctStartBlk) * mdb.alBlkSiz;
+    DFA::writeBE32(hfs, ctOff + 40, 99u);
+
+    auto v1 = DFA::verifyVolume(hfs, "Macintosh HD");
+    EXPECT_FALSE(v1.ok);
+    EXPECT_TRUE(v1.needsRepair);
+    EXPECT_GE(v1.issues.size(), 3u);
+
+    auto rep = DFA::repairVolume(hfs, "Macintosh HD");
+    EXPECT_TRUE(rep.ok);
+    EXPECT_FALSE(rep.needsRepair);
+    auto mdbAfter = DFA::parseMDB(hfs);
+    EXPECT_FALSE(mdbAfter.dirtyUnmount);
+    EXPECT_FALSE(mdbAfter.bitmapMismatch);
+    EXPECT_EQ(mdbAfter.lsMod, mdb.lsMod + 1u);
+
+    auto mfs = DFA::makeSyntheticMFSVolume("MacPaint 2.0");
+    auto mfsMdb = DFA::parseMDB(mfs);
+    ASSERT_TRUE(mfsMdb.valid);
+    EXPECT_TRUE(mfsMdb.isMFS);
+    EXPECT_EQ(mfsMdb.sigWord, 0xD2D7u);
+    EXPECT_TRUE(DFA::verifyVolume(mfs, "MacPaint 2.0").ok);
+
+    DFA eng;
+    eng.populateDemoState();
+    ASSERT_EQ(eng.volumes().size(), 3u);
+    EXPECT_FALSE(eng.volumes()[0].lastReport.ok);
+    EXPECT_TRUE(eng.volumes()[1].lastReport.ok);
+    EXPECT_TRUE(eng.handleUIClick(150, 158)); // REPAIR button on Macintosh HD
+    EXPECT_TRUE(eng.volumes()[0].lastReport.ok);
+    EXPECT_EQ(eng.progressPct(), 100);
+
+    std::string outPath = "/tmp/s31_test_disk_first_aid.png";
+    ASSERT_TRUE(eng.exportUIScreenshotPNG(outPath));
+    EXPECT_GT(std::filesystem::file_size(outPath), 1000u);
+    std::filesystem::remove(outPath);
+}
+
+TEST(ToolboxAppsTest, OSAComponentCompileExecuteDisplayDispose68kS31) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    const std::string goodSrc = "set total to 6 * 7\nreturn \"ANS:\" & total\n";
+    const std::string badSrc  = "tell application \"Finder\"\n";
+
+    constexpr int16_t CI_OFF       = -200;
+    constexpr int16_t CANDO_OFF    = -204;
+    constexpr int16_t ERR_NAME     = -208;
+    constexpr int16_t ERR_CREATE1  = -212;
+    constexpr int16_t ERR_COMP1    = -216;
+    constexpr int16_t ERR_EXEC1    = -220;
+    constexpr int16_t ERR_DISP1    = -224;
+    constexpr int16_t ERR_DISPOSE  = -228;
+    constexpr int16_t ERR_EXEC_BAD = -232;
+    constexpr int16_t ERR_COMP_BAD = -236;
+    constexpr int16_t SCRIPT_ID    = -240;
+    constexpr int16_t VAL_ID       = -244;
+    constexpr int16_t BAD_ID       = -248;
+    constexpr int16_t DESC_NAME    = -260;
+    constexpr int16_t DESC_SRC1    = -270;
+    constexpr int16_t DESC_OUT     = -280;
+    constexpr int16_t DESC_BAD     = -290;
+    constexpr int16_t SRC1_BUF     = -400;
+    constexpr int16_t BAD_BUF      = -460;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+
+    // OpenDefaultComponent('osa ', 'ascr') -> CI_OFF
+    a.clrL_to_sp();
+    a.moveL_imm_to_sp(fourCC("osa "));
+    a.moveL_imm_to_sp(fourCC("ascr"));
+    a.moveq(0x21, 0); a.trap(0xA82A);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, CI_OFF);
+
+    // ComponentFunctionImplemented(ci, kOSASelectCompile=0x0103) -> CANDO_OFF
+    a.clrL_to_sp();
+    a.moveL_a5_to_sp(CI_OFF);
+    a.moveW_imm_to_sp(0x0103);
+    a.moveq(-3, 0); a.trap(0xA82A);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, CANDO_OFF);
+
+    // OSAScriptingComponentName(ci, &DESC_NAME) [paramBytes=4, sel=0x0102]
+    a.clrL_to_sp();
+    a.moveL_a5_to_sp(CI_OFF);
+    a.pea_a5(DESC_NAME);
+    a.moveL_imm_to_sp(0x00040102u);
+    a.moveq(0, 0); a.trap(0xA82A);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, ERR_NAME);
+
+    // AECreateDesc('TEXT', SRC1_BUF, goodSrc.size(), &DESC_SRC1) [0x0825]
+    a.clrW_to_sp();
+    a.moveL_imm_to_sp(fourCC("TEXT"));
+    a.pea_a5(SRC1_BUF);
+    a.moveL_imm_to_sp(static_cast<uint32_t>(goodSrc.size()));
+    a.pea_a5(DESC_SRC1);
+    a.moveW_imm_d(0x0825, 0); a.trap(0xA816);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_CREATE1);
+
+    // OSACompile(ci, &DESC_SRC1, 0, &SCRIPT_ID) [paramBytes=12, sel=0x0103]
+    a.clrL_to_sp();
+    a.moveL_a5_to_sp(CI_OFF);
+    a.pea_a5(DESC_SRC1);
+    a.moveL_imm_to_sp(0);
+    a.pea_a5(SCRIPT_ID);
+    a.moveL_imm_to_sp(0x000C0103u);
+    a.moveq(0, 0); a.trap(0xA82A);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, ERR_COMP1);
+
+    // OSAExecute(ci, SCRIPT_ID, 0, 0, &VAL_ID) [paramBytes=16, sel=0x0003]
+    a.clrL_to_sp();
+    a.moveL_a5_to_sp(CI_OFF);
+    a.moveL_a5_to_sp(SCRIPT_ID);
+    a.moveL_imm_to_sp(0);
+    a.moveL_imm_to_sp(0);
+    a.pea_a5(VAL_ID);
+    a.moveL_imm_to_sp(0x00100003u);
+    a.moveq(0, 0); a.trap(0xA82A);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, ERR_EXEC1);
+
+    // OSADisplay(ci, VAL_ID, 'TEXT', 0, &DESC_OUT) [paramBytes=16, sel=0x0004]
+    a.clrL_to_sp();
+    a.moveL_a5_to_sp(CI_OFF);
+    a.moveL_a5_to_sp(VAL_ID);
+    a.moveL_imm_to_sp(fourCC("TEXT"));
+    a.moveL_imm_to_sp(0);
+    a.pea_a5(DESC_OUT);
+    a.moveL_imm_to_sp(0x00100004u);
+    a.moveq(0, 0); a.trap(0xA82A);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, ERR_DISP1);
+
+    // OSADispose(ci, SCRIPT_ID) [paramBytes=4, sel=0x0006]
+    a.clrL_to_sp();
+    a.moveL_a5_to_sp(CI_OFF);
+    a.moveL_a5_to_sp(SCRIPT_ID);
+    a.moveL_imm_to_sp(0x00040006u);
+    a.moveq(0, 0); a.trap(0xA82A);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, ERR_DISPOSE);
+
+    // OSAExecute on disposed SCRIPT_ID -> errOSAInvalidID (-1751)
+    a.clrL_to_sp();
+    a.moveL_a5_to_sp(CI_OFF);
+    a.moveL_a5_to_sp(SCRIPT_ID);
+    a.moveL_imm_to_sp(0);
+    a.moveL_imm_to_sp(0);
+    a.pea_a5(VAL_ID);
+    a.moveL_imm_to_sp(0x00100003u);
+    a.moveq(0, 0); a.trap(0xA82A);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, ERR_EXEC_BAD);
+
+    // Compile invalid syntax -> errOSAScriptError (-1753)
+    a.clrW_to_sp();
+    a.moveL_imm_to_sp(fourCC("TEXT"));
+    a.pea_a5(BAD_BUF);
+    a.moveL_imm_to_sp(static_cast<uint32_t>(badSrc.size()));
+    a.pea_a5(DESC_BAD);
+    a.moveW_imm_d(0x0825, 0); a.trap(0xA816);
+    a.tstW_from_sp();
+
+    a.clrL_to_sp();
+    a.moveL_a5_to_sp(CI_OFF);
+    a.pea_a5(DESC_BAD);
+    a.moveL_imm_to_sp(0);
+    a.pea_a5(BAD_ID);
+    a.moveL_imm_to_sp(0x000C0103u);
+    a.moveq(0, 0); a.trap(0xA82A);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, ERR_COMP_BAD);
+
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("OSAS31Test", rf, err)) << err;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    mem.writeBytes(a5 + static_cast<uint32_t>(SRC1_BUF), reinterpret_cast<const uint8_t*>(goodSrc.data()), goodSrc.size());
+    mem.writeBytes(a5 + static_cast<uint32_t>(BAD_BUF), reinterpret_cast<const uint8_t*>(badSrc.data()), badSrc.size());
+    mem.write32(a5 + static_cast<uint32_t>(SCRIPT_ID), 0);
+    mem.write32(a5 + static_cast<uint32_t>(VAL_ID), 0);
+    mem.write32(a5 + static_cast<uint32_t>(BAD_ID), 0);
+
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    auto readDescText = [&](int16_t descOff) -> std::string {
+        uint32_t h = mem.read32(a5 + static_cast<uint32_t>(descOff + 4)) & 0x00FFFFFFu;
+        uint32_t p = h ? (mem.derefHandle(h) & 0x00FFFFFFu) : 0u;
+        uint32_t sz = h ? mem.getHandleSize(h) : 0u;
+        if (!p || sz == 0) return "";
+        std::string s(sz, '\0');
+        mem.readBytes(p, reinterpret_cast<uint8_t*>(s.data()), sz);
+        return s;
+    };
+
+    EXPECT_NE(mem.read32(a5 + static_cast<uint32_t>(CI_OFF)), 0u);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(a5 + static_cast<uint32_t>(CANDO_OFF))), 1);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(a5 + static_cast<uint32_t>(ERR_NAME))), 0);
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(DESC_NAME)), fourCC("TEXT"));
+    EXPECT_EQ(readDescText(DESC_NAME), "AppleScript");
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(ERR_CREATE1))), 0);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(a5 + static_cast<uint32_t>(ERR_COMP1))), 0);
+    EXPECT_NE(mem.read32(a5 + static_cast<uint32_t>(SCRIPT_ID)), 0u);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(a5 + static_cast<uint32_t>(ERR_EXEC1))), 0);
+    EXPECT_NE(mem.read32(a5 + static_cast<uint32_t>(VAL_ID)), 0u);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(a5 + static_cast<uint32_t>(ERR_DISP1))), 0);
+    EXPECT_EQ(mem.read32(a5 + static_cast<uint32_t>(DESC_OUT)), fourCC("TEXT"));
+    EXPECT_EQ(readDescText(DESC_OUT), "ANS:42");
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(a5 + static_cast<uint32_t>(ERR_DISPOSE))), 0);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(a5 + static_cast<uint32_t>(ERR_EXEC_BAD))), -1751);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(a5 + static_cast<uint32_t>(ERR_COMP_BAD))), -1753);
+}
+
+TEST(ToolboxAppsTest, HelpManagerPack14BalloonsLifecycle68kS31) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t B_INIT       = -200;
+    constexpr int16_t ERR_SET_ON   = -202;
+    constexpr int16_t B_ON         = -204;
+    constexpr int16_t ERR_SHOW1    = -206;
+    constexpr int16_t B_IS_UP1     = -208;
+    constexpr int16_t FONT_OUT     = -210;
+    constexpr int16_t ERR_REM1     = -212;
+    constexpr int16_t B_IS_UP2     = -214;
+    constexpr int16_t ERR_REM2     = -216;
+    constexpr int16_t ERR_SHOW_OFF = -218;
+    constexpr int16_t MSG_BUF      = -300;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+
+    // HMGetBalloons() -> B_INIT
+    a.clrW_to_sp(); a.moveW_imm_d(0x0003, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, B_INIT);
+
+    // HMSetBalloons(true) -> ERR_SET_ON
+    a.clrW_to_sp(); a.moveW_imm_to_sp(0x0100); a.moveW_imm_d(0x0104, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_SET_ON);
+
+    // HMGetBalloons() -> B_ON
+    a.clrW_to_sp(); a.moveW_imm_d(0x0003, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, B_ON);
+
+    // HMShowBalloon(&MSG_BUF, (120<<16)|180, 0, 0, 0, 0, 0) -> ERR_SHOW1
+    a.clrW_to_sp();
+    a.pea_a5(MSG_BUF);
+    a.moveL_imm_to_sp((120u << 16) | 180u);
+    a.moveL_imm_to_sp(0);
+    a.moveL_imm_to_sp(0);
+    a.moveW_imm_to_sp(0);
+    a.moveW_imm_to_sp(0);
+    a.moveW_imm_to_sp(0);
+    a.moveW_imm_d(0x0B01, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_SHOW1);
+
+    // HMIsBalloon() -> B_IS_UP1
+    a.clrW_to_sp(); a.moveW_imm_d(0x0007, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, B_IS_UP1);
+
+    // HMSetFont(3), HMSetFontSize(9), HMGetFont(&FONT_OUT)
+    a.clrW_to_sp(); a.moveW_imm_to_sp(3); a.moveW_imm_d(0x0108, 0); a.trap(0xA830); a.tstW_from_sp();
+    a.clrW_to_sp(); a.moveW_imm_to_sp(9); a.moveW_imm_d(0x0109, 0); a.trap(0xA830); a.tstW_from_sp();
+    a.clrW_to_sp(); a.pea_a5(FONT_OUT); a.moveW_imm_d(0x020A, 0); a.trap(0xA830); a.tstW_from_sp();
+
+    // HMRemoveBalloon() -> ERR_REM1, HMIsBalloon() -> B_IS_UP2, HMRemoveBalloon() -> ERR_REM2
+    a.clrW_to_sp(); a.moveW_imm_d(0x0002, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_REM1);
+    a.clrW_to_sp(); a.moveW_imm_d(0x0007, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, B_IS_UP2);
+    a.clrW_to_sp(); a.moveW_imm_d(0x0002, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_REM2);
+
+    // HMSetBalloons(false), HMShowBalloon(...) -> -850 (hmHelpDisabled)
+    a.clrW_to_sp(); a.moveW_imm_to_sp(0); a.moveW_imm_d(0x0104, 0); a.trap(0xA830); a.tstW_from_sp();
+    a.clrW_to_sp();
+    a.pea_a5(MSG_BUF);
+    a.moveL_imm_to_sp((120u << 16) | 180u);
+    a.moveL_imm_to_sp(0);
+    a.moveL_imm_to_sp(0);
+    a.moveW_imm_to_sp(0);
+    a.moveW_imm_to_sp(0);
+    a.moveW_imm_to_sp(0);
+    a.moveW_imm_d(0x0B01, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_SHOW_OFF);
+
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("HelpS31Test", rf, err)) << err;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    mem.write16(a5 + static_cast<uint32_t>(MSG_BUF), 1); // khmmString
+    mem.writePString(a5 + static_cast<uint32_t>(MSG_BUF + 2), "Resize Window");
+
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    EXPECT_EQ(mem.read16(a5 + static_cast<uint32_t>(B_INIT)), 0x0000u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(ERR_SET_ON))), 0);
+    EXPECT_NE(mem.read16(a5 + static_cast<uint32_t>(B_ON)), 0x0000u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(ERR_SHOW1))), 0);
+    EXPECT_NE(mem.read16(a5 + static_cast<uint32_t>(B_IS_UP1)), 0x0000u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(FONT_OUT))), 3);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(ERR_REM1))), 0);
+    EXPECT_EQ(mem.read16(a5 + static_cast<uint32_t>(B_IS_UP2)), 0x0000u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(ERR_REM2))), -853);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(ERR_SHOW_OFF))), -850);
 }
 
 } // namespace

@@ -1223,6 +1223,9 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     protectAppsFolder_ = false;
     warnImproperShutdown_ = false;
     showDesktopInBackground_ = true;
+    keyboardLayout_ = "U.S.";
+    kbRepeatRate_ = 3;
+    kbRepeatDelay_ = 2;
     confirmEmptyTrash_ = true;
     speakingTicks_ = 0;
     lastSpokenText_.clear();
@@ -1637,6 +1640,8 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             return hi ? MacRect{64, 34, 396, 474} : MacRect{26, 26, 336, 466};
         case DeskWinKind::QuickTimeCP:
             return hi ? MacRect{64, 496, 384, 896} : MacRect{28, 56, 338, 456};
+        case DeskWinKind::KeyboardCP:
+            return hi ? MacRect{72, 120, 356, 540} : MacRect{42, 60, 310, 450};
         case DeskWinKind::Calculator: {
             int16_t cw = calcTapeOpen_ ? 312 : 126;
             return {66, 330, 260, static_cast<int16_t>(330 + cw)};
@@ -4026,6 +4031,9 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
         case DeskWinKind::QuickTimeCP:
             renderQuickTimeSettings(w);
             break;
+        case DeskWinKind::KeyboardCP:
+            renderKeyboardPanel(w);
+            break;
     }
 
     qd_.resetClip();
@@ -5686,10 +5694,11 @@ void MacDesktop::renderSystemFolder(const DeskWindow& w) {
         qd_.drawButton({r3y0, 386, r3y1, static_cast<int16_t>(std::max(490, width - 10))}, "AppleTalk", false);
         int16_t r4y0 = static_cast<int16_t>(height - 22);
         int16_t r4y1 = static_cast<int16_t>(height - 4);
-        qd_.drawButton({r4y0, 10,  r4y1, 118}, "Startup Disk", false);
-        qd_.drawButton({r4y0, 122, r4y1, 246}, "Users & Groups", false);
-        qd_.drawButton({r4y0, 250, r4y1, 366}, "FS Monitor", false);
-        qd_.drawButton({r4y0, 370, r4y1, static_cast<int16_t>(std::max(490, width - 10))}, "QuickTime", false);
+        qd_.drawButton({r4y0, 10,  r4y1, 110}, "Startup Disk", false);
+        qd_.drawButton({r4y0, 114, r4y1, 228}, "Users & Groups", false);
+        qd_.drawButton({r4y0, 232, r4y1, 322}, "FS Monitor", false);
+        qd_.drawButton({r4y0, 326, r4y1, 406}, "QuickTime", false);
+        qd_.drawButton({r4y0, 410, r4y1, static_cast<int16_t>(std::max(490, width - 10))}, "Keyboard", false);
     }
 }
 
@@ -6136,6 +6145,7 @@ MemoryReport MacDesktop::computeMemoryReport() const {
             case DeskWinKind::UsersGroupsCP:
             case DeskWinKind::FileSharingMon:
             case DeskWinKind::QuickTimeCP:
+            case DeskWinKind::KeyboardCP:
             case DeskWinKind::NumbersCP:
             case DeskWinKind::EnergySaver:
             case DeskWinKind::SharingSetup:
@@ -7324,6 +7334,20 @@ std::string MacDesktop::balloonTextAt(int x, int y) const {
 
     int stripTop = qd_.screenHeight() - 26;
     if (isControlStripVisible() && y >= stripTop && y < stripTop + 22) {
+        for (const auto& modId : visibleControlStripModuleIds()) {
+            MacRect tr{};
+            if (controlStripTileRect(modId, tr) && tr.contains(x, y)) {
+                if (modId == "csm_depth")     return "Monitor Depth Module: Switch between Color QuickDraw and 1-bit Black & White.";
+                if (modId == "csm_sound")     return "Sound Volume Module: Adjust alert volume, mute audio, or play a test sound.";
+                if (modId == "csm_sticky")    return "Stickies Module: Open Stickies or create a new pastel desktop note.";
+                if (modId == "csm_web")       return "MacWeb Module: Launch MacWeb 7.5 (OS, PowerPC native, or 68k edition).";
+                if (modId == "csm_res")       return "Resolution Module: Switch desktop resolution or toggle Immersive Mode.";
+                if (modId == "csm_appletalk") return "AppleTalk Module: Toggle AppleTalk networking or open the Chooser.";
+                if (modId == "csm_cpu")       return "CPU Speed Module: Switch between Turbo speed and Classic 16 MHz timing.";
+                if (modId == "csm_arch")      return "Architecture Module: Choose Auto, PowerPC, or 68k app launch preference.";
+                if (modId == "csm_ext")       return "Extensions Module: Open Extensions Manager or switch extension sets.";
+            }
+        }
         int modsCount = static_cast<int>(visibleControlStripModuleIds().size());
         int stripW = controlStripExpanded_ ? std::min(sw - 4, 4 + modsCount * 48 + 22) : 24;
         if (x >= 0 && x < stripW) {
@@ -7358,6 +7382,26 @@ std::string MacDesktop::balloonTextAt(int x, int y) const {
         }
         if (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume) {
             return "Finder Window: Double-click to open, Cmd+I for Get Info, or drag items to Trash.";
+        }
+        if (w.kind == DeskWinKind::DesktopPatterns) {
+            return patternsTab_ == 1
+                ? "Desktop Wallpapers: Pick a clean-room picture or custom image, choose Fill/Fit/Center/Tile, and click Apply Wallpaper."
+                : "Desktop Patterns: Browse 12 classic 8x8 multi-color tileable patterns and click Set Desktop Pattern.";
+        }
+        if (w.kind == DeskWinKind::FileSharingMon) {
+            return "File Sharing Monitor: View shared items, connected users, live network activity, and disconnect users.";
+        }
+        if (w.kind == DeskWinKind::QuickTimeCP) {
+            return "QuickTime Settings: Configure Audio CD/CD-ROM AutoPlay, music synthesizer, playback quality, and loop mode.";
+        }
+        if (w.kind == DeskWinKind::StartupDiskCP) {
+            return "Startup Disk: Choose which volume boots next and toggle the classic Macintosh startup chime.";
+        }
+        if (w.kind == DeskWinKind::UsersGroupsCP) {
+            return "Users & Groups: Manage Owner name, Guest access, and additional File Sharing user accounts.";
+        }
+        if (w.kind == DeskWinKind::KeyboardCP) {
+            return "Keyboard Control Panel: Choose a keyboard layout (synced with Key Caps), repeat rate, and delay until repeat.";
         }
         return w.title + ": Active Mac OS 7.5.5 window.";
     }
@@ -8892,6 +8936,9 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             case DeskWinKind::QuickTimeCP:
                 handleQuickTimeSettingsClick(*fw, lx, ly);
                 break;
+            case DeskWinKind::KeyboardCP:
+                handleKeyboardPanelClick(*fw, lx, ly);
+                break;
         }
         render();
         return;
@@ -9585,8 +9632,14 @@ void MacDesktop::onMouseUp(int x, int y) {
                 dragIconOutlineActive_ = false;
                 needRedraw = true;
             } else {
-                desktopIcons_[dragIconIdx_].x = dragIconOutlineX_;
-                desktopIcons_[dragIconIdx_].y = dragIconOutlineY_;
+                int dropX = dragIconOutlineX_;
+                int dropY = dragIconOutlineY_;
+                if (viewSnapToGrid_) {
+                    dropX = std::clamp(16 + ((dropX - 16 + 32) / 64) * 64, 16, std::max(16, qd_.screenWidth() - 48));
+                    dropY = std::clamp(34 + ((dropY - 34 + 32) / 64) * 64, 34, std::max(34, qd_.screenHeight() - 60));
+                }
+                desktopIcons_[dragIconIdx_].x = dropX;
+                desktopIcons_[dragIconIdx_].y = dropY;
                 needRedraw = true;
             }
         }
@@ -10578,6 +10631,8 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         else if (ascii == 27) closeWindow(tw->id);
     } else if (tw->kind == DeskWinKind::DesktopPatterns) {
         handleDesktopPatternsKey(ascii, macKeyCode);
+    } else if (tw->kind == DeskWinKind::KeyboardCP) {
+        handleKeyboardPanelKey(ascii, macKeyCode);
     } else if (tw->kind == DeskWinKind::FinderFolder) {
         if ((ascii == '\r' || ascii == '\n') && tw->selectedItem >= 0) {
             const auto* items = folderItems(tw->volumeIndex);
@@ -12325,10 +12380,11 @@ void MacDesktop::handleSystemFolderClick(const DeskWindow& w, int lx, int ly, bo
         if (lx >= 386 && lx <= std::max(490, width - 10)) { openAppleTalkPanel(); return; }
     }
     if (height >= 200 && ly >= height - 22 && ly <= height - 4) {
-        if (lx >= 10 && lx <= 118) { openStartupDiskPanel(); return; }
-        if (lx >= 122 && lx <= 246) { openUsersGroupsPanel(); return; }
-        if (lx >= 250 && lx <= 366) { openFileSharingMonitor(); return; }
-        if (lx >= 370 && lx <= std::max(490, width - 10)) { openQuickTimeSettings(); return; }
+        if (lx >= 10 && lx <= 110) { openStartupDiskPanel(); return; }
+        if (lx >= 114 && lx <= 228) { openUsersGroupsPanel(); return; }
+        if (lx >= 232 && lx <= 322) { openFileSharingMonitor(); return; }
+        if (lx >= 326 && lx <= 406) { openQuickTimeSettings(); return; }
+        if (lx >= 410 && lx <= std::max(490, width - 10)) { openKeyboardPanel(); return; }
     }
     int hit = -1;
     for (int i = 0; i < 4; ++i) {
@@ -20674,6 +20730,7 @@ void MacDesktop::renderMouseKeyboard(const DeskWindow& w, bool active) {
     qd_.moveTo(10, 120); qd_.lineTo(static_cast<int16_t>(width - 10), 120);
     qd_.state().txFont = FONT_CHICAGO;
     qd_.drawStringAt(14, 140, "Keyboard");
+    qd_.drawButton({126, static_cast<int16_t>(width - 96), 146, static_cast<int16_t>(width - 14)}, "Layouts...", false);
     qd_.state().txFont = FONT_GENEVA;
     qd_.drawStringAt(14, 160, "Key Repeat Rate:");
     for (int i = 0; i < 3; ++i) seg(kX0[i], kX1[i], 166, kSpeed[i], keyRepeatRate_ == i);
@@ -20700,6 +20757,10 @@ void MacDesktop::handleMouseKeyboardClick(const DeskWindow& w, int lx, int ly) {
         if (ly >= 48 && ly <= 66) { setDoubleClickSpeed(i); return; }
         if (ly >= 166 && ly <= 184) { setKeyRepeatRate(i); return; }
         if (ly >= 210 && ly <= 228) { setKeyRepeatDelay(i); return; }
+    }
+    if (lx >= width - 96 && lx <= width - 14 && ly >= 126 && ly <= 146) {
+        openKeyboardPanel();
+        return;
     }
     if (lx >= 240 && lx <= width - 14 && ly >= 40 && ly <= 104) {
         if (registerClickAndCheckDouble(w.rect.left + lx, w.rect.top + ly)) {
@@ -20799,6 +20860,27 @@ uint8_t MacDesktop::keyCapsCharAt(int row, int col) const {
         {0xF2, 0xC5, 0x82, 0xD7, 0x85, 0x84, 0xB5, 0xD8, 0xD9, 0xC0, 0, 0, 0}
     };
 
+    if (!keyCapsShift_ && !keyCapsOption_) {
+        if (keyboardLayout_ == "French") {
+            static const char* kFr[4] = {"@&e\"'(-e_ca)=", "azertyuiop^$*", "qsdfghjklmu", "wxcvbn,;:!"};
+            return static_cast<uint8_t>(kFr[row][col]);
+        }
+        if (keyboardLayout_ == "German") {
+            static const char* kDe[4] = {"^1234567890s'", "qwertzuiopu+#", "asdfghjkloa", "yxcvbnm,.-"};
+            return static_cast<uint8_t>(kDe[row][col]);
+        }
+        if (keyboardLayout_ == "Dvorak") {
+            static const char* kDv[4] = {"`1234567890[]", "',.pyfgcrl/=\\", "aoeuidhtns-", ";qjkxbmwvz"};
+            return static_cast<uint8_t>(kDv[row][col]);
+        }
+        if (keyboardLayout_ == "Canadian - CSA") {
+            static const char* kCa[4] = {"#1234567890-=", "qwertyuiop^c\\", "asdfghjkl;e", "zxcvbnm,.e"};
+            return static_cast<uint8_t>(kCa[row][col]);
+        }
+    }
+    if (keyCapsShift_ && !keyCapsOption_ && keyboardLayout_ == "British" && row == 0 && col == 3) {
+        return 0xA3; // MacRoman pound sterling sign
+    }
     if (keyCapsOption_ && keyCapsShift_) return kShiftOpt[row][col];
     if (keyCapsOption_) return kOpt[row][col];
     if (keyCapsShift_) return static_cast<uint8_t>(kShift[row][col]);
@@ -25998,6 +26080,222 @@ void MacDesktop::handleQuickTimeSettingsClick(const DeskWindow& w, int lx, int l
     if (ly >= height - 34 && ly <= height - 10) {
         if (lx >= 14 && lx <= 146) { openMoviePlayer(); return; }
         if (lx >= width - 90 && lx <= width - 14) { closeWindow(w.id); return; }
+    }
+}
+
+// =========================================================================
+// Sprint 31: Mac OS 7.5.5 Keyboard Control Panel (Layouts synced with Key Caps)
+// =========================================================================
+
+static const char* kKeyboardLayouts[6] = {
+    "U.S.", "British", "French", "German", "Canadian - CSA", "Dvorak"
+};
+
+static const char* kKeyboardRowPreview[6] = {
+    "QWERTYUIOP",
+    "QWERTYUIOP  (Shift+3 = \xA3)",
+    "AZERTYUIOP",
+    "QWERTZUIOP",
+    "QWERTYUIOP  (CSA)",
+    "',.PYFGCRL"
+};
+
+static int findKeyboardLayoutIdx(const std::string& name) {
+    for (int i = 0; i < 6; ++i) {
+        if (name == kKeyboardLayouts[i]) return i;
+    }
+    return 0;
+}
+
+const char* MacDesktop::keyboardLayoutNameAt(int idx) {
+    return kKeyboardLayouts[std::clamp(idx, 0, 5)];
+}
+
+void MacDesktop::openKeyboardPanel() {
+    openOrFocusWindow(DeskWinKind::KeyboardCP, "Keyboard", defaultRectForKind(DeskWinKind::KeyboardCP));
+}
+
+void MacDesktop::setKeyboardLayout(const std::string& layout) {
+    for (int i = 0; i < 6; ++i) {
+        if (layout == kKeyboardLayouts[i]) {
+            keyboardLayout_ = kKeyboardLayouts[i];
+            dirty_ = true;
+            return;
+        }
+    }
+}
+
+void MacDesktop::setKbRepeatRate(int rate) {
+    kbRepeatRate_ = std::clamp(rate, 0, 5);
+    keyRepeatRate_ = (kbRepeatRate_ <= 1) ? 0 : (kbRepeatRate_ <= 3 ? 1 : 2);
+    dirty_ = true;
+}
+
+void MacDesktop::setKbRepeatDelay(int delay) {
+    kbRepeatDelay_ = std::clamp(delay, 0, 3);
+    keyRepeatDelay_ = (kbRepeatDelay_ == 0) ? 0 : (kbRepeatDelay_ <= 2 ? 1 : 2);
+    dirty_ = true;
+}
+
+void MacDesktop::renderKeyboardPanel(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, windowColorRGB());
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    MacRect ic = {10, 14, 30, 44};
+    if (qd_.colorMode()) qd_.fillRectRGB(ic, {236, 240, 248});
+    else qd_.fillRect(ic, QuickDraw::PAT_WHITE);
+    qd_.frameRect(ic);
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 6; ++c) {
+            MacRect k = {static_cast<int16_t>(13 + r * 5), static_cast<int16_t>(17 + c * 4),
+                         static_cast<int16_t>(16 + r * 5), static_cast<int16_t>(20 + c * 4)};
+            qd_.frameRect(k);
+        }
+    }
+    qd_.state().txFont = FONT_CHICAGO;
+    if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
+    qd_.drawStringAt(54, 21, "Keyboard");
+    qd_.setForeColor({0, 0, 0});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(54, 33, "Layouts, Key Repeat Rate & Delay");
+
+    MacRect card = {42, 12, static_cast<int16_t>(height - 42), static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) qd_.fillRectRGB(card, {250, 251, 255});
+    else qd_.fillRect(card, QuickDraw::PAT_WHITE);
+    qd_.frameRect(card);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(22, 60, "Keyboard Layout:");
+    MacRect listBox = {66, 22, 198, 178};
+    if (qd_.colorMode()) qd_.fillRectRGB(listBox, {255, 255, 255});
+    else qd_.fillRect(listBox, QuickDraw::PAT_WHITE);
+    qd_.frameRect(listBox);
+    int curIdx = findKeyboardLayoutIdx(keyboardLayout_);
+    for (int i = 0; i < 6; ++i) {
+        int ry0 = 66 + i * 22;
+        MacRect rowR = {static_cast<int16_t>(ry0 + 1), 23, static_cast<int16_t>(ry0 + 21), 177};
+        if (i == curIdx) {
+            if (qd_.colorMode()) qd_.fillRectRGB(rowR, highlightColorRGB());
+            else qd_.fillRect(rowR, QuickDraw::PAT_BLACK);
+            qd_.setForeColor(qd_.colorMode() ? RGBColor{0, 0, 0} : RGBColor{255, 255, 255});
+        } else {
+            qd_.setForeColor({0, 0, 0});
+        }
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(30, static_cast<int16_t>(ry0 + 15), kKeyboardLayouts[i]);
+    }
+    qd_.setForeColor({0, 0, 0});
+
+    int rx = 194;
+    int rw = (width - 22) - rx;
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(static_cast<int16_t>(rx), 60, "Key Repeat Rate:");
+    int trackY = 78;
+    qd_.moveTo(static_cast<int16_t>(rx + 8), static_cast<int16_t>(trackY));
+    qd_.lineTo(static_cast<int16_t>(rx + rw - 8), static_cast<int16_t>(trackY));
+    for (int i = 0; i <= 5; ++i) {
+        int tx = rx + 8 + (i * (rw - 16)) / 5;
+        qd_.moveTo(static_cast<int16_t>(tx), static_cast<int16_t>(trackY - 4));
+        qd_.lineTo(static_cast<int16_t>(tx), static_cast<int16_t>(trackY + 4));
+    }
+    int knobX = rx + 8 + (kbRepeatRate_ * (rw - 16)) / 5;
+    MacRect rKnob = {static_cast<int16_t>(trackY - 7), static_cast<int16_t>(knobX - 5),
+                     static_cast<int16_t>(trackY + 7), static_cast<int16_t>(knobX + 5)};
+    if (qd_.colorMode()) qd_.fillRectRGB(rKnob, {72, 118, 204});
+    else qd_.fillRect(rKnob, QuickDraw::PAT_BLACK);
+    qd_.frameRect(rKnob);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(static_cast<int16_t>(rx), 96, "Off");
+    qd_.drawStringAt(static_cast<int16_t>(rx + rw - 24), 96, "Fast");
+    static const char* kRateNames[6] = {"Off", "Very Slow", "Slow", "Medium", "Quick", "Fast"};
+    qd_.drawCenteredString({88, static_cast<int16_t>(rx + 26), 102, static_cast<int16_t>(rx + rw - 26)},
+                           kRateNames[std::clamp(kbRepeatRate_, 0, 5)]);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(static_cast<int16_t>(rx), 128, "Delay Until Repeat:");
+    int dTrackY = 146;
+    qd_.moveTo(static_cast<int16_t>(rx + 8), static_cast<int16_t>(dTrackY));
+    qd_.lineTo(static_cast<int16_t>(rx + rw - 8), static_cast<int16_t>(dTrackY));
+    for (int i = 0; i <= 3; ++i) {
+        int tx = rx + 8 + (i * (rw - 16)) / 3;
+        qd_.moveTo(static_cast<int16_t>(tx), static_cast<int16_t>(dTrackY - 4));
+        qd_.lineTo(static_cast<int16_t>(tx), static_cast<int16_t>(dTrackY + 4));
+    }
+    int dKnobX = rx + 8 + (kbRepeatDelay_ * (rw - 16)) / 3;
+    MacRect dKnob = {static_cast<int16_t>(dTrackY - 7), static_cast<int16_t>(dKnobX - 5),
+                     static_cast<int16_t>(dTrackY + 7), static_cast<int16_t>(dKnobX + 5)};
+    if (qd_.colorMode()) qd_.fillRectRGB(dKnob, {72, 118, 204});
+    else qd_.fillRect(dKnob, QuickDraw::PAT_BLACK);
+    qd_.frameRect(dKnob);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(static_cast<int16_t>(rx), 164, "Long");
+    qd_.drawStringAt(static_cast<int16_t>(rx + rw - 28), 164, "Short");
+    static const char* kDelayNames[4] = {"Long", "Medium", "Normal", "Short"};
+    qd_.drawCenteredString({156, static_cast<int16_t>(rx + 32), 170, static_cast<int16_t>(rx + rw - 32)},
+                           kDelayNames[std::clamp(kbRepeatDelay_, 0, 3)]);
+
+    MacRect prevBox = {206, 22, 228, static_cast<int16_t>(width - 22)};
+    if (qd_.colorMode()) qd_.fillRectRGB(prevBox, {242, 246, 255});
+    else qd_.fillRect(prevBox, QuickDraw::PAT_WHITE);
+    qd_.frameRect(prevBox);
+    qd_.state().txFont = FONT_MONACO;
+    qd_.drawCenteredString(prevBox, std::string("Top row: ") + kKeyboardRowPreview[curIdx]);
+
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawButton({static_cast<int16_t>(height - 34), 14,
+                    static_cast<int16_t>(height - 10), 140}, "Open Key Caps", false);
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 90),
+                    static_cast<int16_t>(height - 10), static_cast<int16_t>(width - 14)}, "Close", true);
+}
+
+void MacDesktop::handleKeyboardPanelClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+
+    if (lx >= 22 && lx <= 178 && ly >= 66 && ly < 66 + 6 * 22) {
+        int idx = (ly - 66) / 22;
+        setKeyboardLayout(kKeyboardLayouts[idx]);
+        showToast(std::string("Keyboard layout: ") + keyboardLayout_);
+        return;
+    }
+
+    int rx = 194;
+    int rw = (width - 22) - rx;
+    if (lx >= rx && lx <= rx + rw && ly >= 68 && ly <= 92) {
+        int step = static_cast<int>((static_cast<float>(lx - (rx + 8)) / std::max(1, rw - 16)) * 5.0f + 0.5f);
+        setKbRepeatRate(step);
+        return;
+    }
+    if (lx >= rx && lx <= rx + rw && ly >= 136 && ly <= 160) {
+        int step = static_cast<int>((static_cast<float>(lx - (rx + 8)) / std::max(1, rw - 16)) * 3.0f + 0.5f);
+        setKbRepeatDelay(step);
+        return;
+    }
+
+    if (ly >= height - 34 && ly <= height - 10) {
+        if (lx >= 14 && lx <= 140) {
+            openOrFocusWindow(DeskWinKind::KeyCaps, "Key Caps", defaultRectForKind(DeskWinKind::KeyCaps));
+            return;
+        }
+        if (lx >= width - 90 && lx <= width - 14) {
+            closeWindow(w.id);
+            return;
+        }
+    }
+}
+
+void MacDesktop::handleKeyboardPanelKey(uint8_t ascii, int keyCode) {
+    int cur = findKeyboardLayoutIdx(keyboardLayout_);
+    if (keyCode == 0x7E || ascii == 30) {
+        setKeyboardLayout(kKeyboardLayouts[(cur + 5) % 6]);
+    } else if (keyCode == 0x7D || ascii == 31) {
+        setKeyboardLayout(kKeyboardLayouts[(cur + 1) % 6]);
+    } else if (ascii == 27) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::KeyboardCP) closeWindow(tw->id);
     }
 }
 
