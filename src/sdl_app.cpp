@@ -1231,6 +1231,7 @@ void ClassicMacApp::renderDebuggerWindow() {
                           it->pc & 0x00FFFFFFu, it->trap, it->name.c_str(), it->detail.c_str());
             rep += b;
         }
+        rep += tb_.formatCrashDiagnostics();
         SDL_SetClipboardText(rep.c_str());
         regEditStatus_ = "Copied debug report to clipboard";
     }

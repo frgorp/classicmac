@@ -637,16 +637,24 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     uint32_t jtOff   = rd32(12);
     (void)aboveA5;
 
-    // Set up A5 world (safely sized so belowA5 globals never collide with stack!)
+    // Authentic Macintosh Application Partition layout:
+    //   [HEAP_BASE .. HEAP_END]   Application Heap
+    //   [HEAP_END .. curStackBase] Stack (grows downward from CurStackBase = A5 - belowA5)
+    //   [curStackBase .. A5)      Application Globals (exact size = belowA5)
+    //   [A5 .. A5 + aboveA5)      A5 World (0(A5) = qdGlobalsPtr, +jtOff = Jump Table)
     uint32_t a5 = A5_DEFAULT;
-    uint32_t clampedBelow = std::min<uint32_t>(belowA5, 0x60000u);
+    if (aboveA5 > 0x13000u && aboveA5 < 0x40000u) {
+        a5 = (HIRES_SCREEN_BASE - aboveA5 - 0x100u) & ~3u;
+    }
+    uint32_t maxBelow = (a5 > HEAP_END + 0x8000u) ? (a5 - HEAP_END - 0x8000u) : 0x40000u;
+    uint32_t clampedBelow = std::min<uint32_t>(belowA5, maxBelow);
     if (clampedBelow > 0) {
         mem_.zeroBytes(a5 - clampedBelow, clampedBelow);
     }
-    uint32_t stackTop = STACK_TOP;
-    if (a5 - clampedBelow <= stackTop + 0x2000u) {
-        stackTop = (a5 - clampedBelow > 0x28000u) ? (a5 - clampedBelow - 0x2000u) : HEAP_END;
-    }
+    // Critical: CurStackBase ($0908) MUST equal A5 - belowA5 so THINK C / MPW / CodeWarrior
+    // 'DATA' #0 + 'ZERO' #0 startup unpackers looping from CurStackBase until A1 == A5 terminate cleanly!
+    uint32_t curStackBase = a5 - clampedBelow;
+    uint32_t stackTop = curStackBase & ~1u;
     jtAddr_ = a5 + jtOff;
     jtSize_ = std::min<uint32_t>(jtSize, static_cast<uint32_t>(code0->data.size() - 16));
     mem_.writeBytes(jtAddr_, code0->data.data() + 16, jtSize_);
@@ -703,7 +711,7 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     cpu_.a[5] = a5;
     cpu_.a[7] = stackTop;
     mem_.write32(lm::CurrentA5, a5);
-    mem_.write32(lm::CurStackBase, stackTop);
+    mem_.write32(lm::CurStackBase, curStackBase);
 
     // Push synthetic ExitToShell trampoline return address so if main does RTS it cleanly exits!
     uint32_t exitTramp = mem_.newPtr(4, true);
@@ -726,6 +734,62 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     drawAppMenuBar();
     qd_.drawDesktopCorners();
     return true;
+}
+
+std::string Toolbox::formatCrashDiagnostics() const {
+    std::string out;
+    char buf[256];
+    if (const ResourceEntry* c0 = appResources_.find(fourCC("CODE"), 0); c0 && c0->data.size() >= 16) {
+        auto rd32 = [&](size_t o) -> uint32_t {
+            return (static_cast<uint32_t>(c0->data[o]) << 24) |
+                   (static_cast<uint32_t>(c0->data[o+1]) << 16) |
+                   (static_cast<uint32_t>(c0->data[o+2]) << 8) |
+                    static_cast<uint32_t>(c0->data[o+3]);
+        };
+        std::snprintf(buf, sizeof(buf), "CODE 0: aboveA5=$%X belowA5=$%X jtSize=$%X jtOff=$%X\n",
+                      rd32(0), rd32(4), rd32(8), rd32(12));
+        out += buf;
+    }
+    uint32_t curPC = cpu_.pc & 0x00FFFFFFu;
+    for (const auto& [sid, addr] : loadedSegments_) {
+        const ResourceEntry* res = appResources_.find(fourCC("CODE"), sid);
+        if (!res || res->data.size() < 4) continue;
+        size_t hdrLen = (res->data.size() >= 40 && res->data[0] == 0xFF && res->data[1] == 0xFF) ? 40 : 4;
+        size_t codeLen = res->data.size() - hdrLen;
+        std::snprintf(buf, sizeof(buf), "CODE %d: base=$%06X hdr=%zu len=%zu (hdr0=%02X%02X %02X%02X)\n",
+                      sid, addr, hdrLen, codeLen, res->data[0], res->data[1], res->data[2], res->data[3]);
+        out += buf;
+        if (curPC >= addr && curPC < addr + codeLen + 16) {
+            size_t off = static_cast<size_t>(curPC - addr);
+            size_t start = (off >= 96) ? ((off - 96) & ~1u) : 0;
+            size_t end = std::min(codeLen, off + 32);
+            out += "Pristine CODE words around PC:\n";
+            for (size_t p = start; p + 2 <= end; p += 16) {
+                std::snprintf(buf, sizeof(buf), "  $%06X:", addr + static_cast<uint32_t>(p));
+                out += buf;
+                for (size_t q = p; q < p + 16 && q + 2 <= end; q += 2) {
+                    uint16_t w = static_cast<uint16_t>((static_cast<uint16_t>(res->data[hdrLen + q]) << 8) |
+                                                       res->data[hdrLen + q + 1]);
+                    std::snprintf(buf, sizeof(buf), " %04X", w);
+                    out += buf;
+                }
+                out += "\n";
+            }
+        }
+    }
+    for (const char* tag : {"ZERO", "DATA", "STRS"}) {
+        if (const ResourceEntry* r = appResources_.find(fourCC(tag), 0)) {
+            std::snprintf(buf, sizeof(buf), "'%s' #0 (sz=%zu):", tag, r->data.size());
+            out += buf;
+            size_t n = std::min<size_t>(24, r->data.size());
+            for (size_t i = 0; i < n; ++i) {
+                std::snprintf(buf, sizeof(buf), " %02X", r->data[i]);
+                out += buf;
+            }
+            out += "\n";
+        }
+    }
+    return out;
 }
 
 void Toolbox::drawAppMenuBar() {

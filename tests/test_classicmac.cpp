@@ -1848,5 +1848,47 @@ TEST_F(EmulatorFixture, Clean32BitHLockExactSizesAndResourceDetachLifecycle) {
     EXPECT_NE(h2, h1);
 }
 
+TEST_F(EmulatorFixture, CurStackBaseMatchesA5MinusBelowA5ForDataZeroUnpacker) {
+    // Verify authentic Mac partition contract: CurStackBase ($0908) == CurrentA5 - belowA5
+    // so a runtime unpacking 'DATA' #0 + 'ZERO' #0 from CurStackBase up to A5 terminates cleanly!
+    ResourceFork rf;
+    std::vector<uint8_t> code0(24, 0);
+    // aboveA5 = 0x28, belowA5 = 0x0010 (16 bytes of globals), jtSize = 8, jtOff = 0x20
+    code0[3]  = 0x28;
+    code0[7]  = 0x10;
+    code0[11] = 0x08;
+    code0[15] = 0x20;
+    code0[18] = 0x3F; code0[19] = 0x3C; code0[21] = 0x01; code0[22] = 0xA9; code0[23] = 0xF0;
+
+    // CODE 1: A1 = CurStackBase ($0908); fill words with $CAFE until A1 == A5; then STOP
+    std::vector<uint16_t> words = {
+        0x0000, 0x0001,             // CODE 1 4-byte header
+        0x2278, 0x0908,             // MOVEA.L $0908.W, A1
+        0x6004,                     // BRA.S +4 (to CMPA.L)
+        0x32FC, 0xCAFE,             // MOVE.W #$CAFE, (A1)+
+        0xBBC9,                     // CMPA.L A1, A5
+        0x66F8,                     // BNE.S -8 (to MOVE.W)
+        0x4E72, 0x2000              // STOP #$2000
+    };
+    std::vector<uint8_t> code1;
+    for (uint16_t w : words) {
+        code1.push_back(static_cast<uint8_t>((w >> 8) & 0xFF));
+        code1.push_back(static_cast<uint8_t>(w & 0xFF));
+    }
+    rf.addResource(fourCC("CODE"), 0, code0);
+    rf.addResource(fourCC("CODE"), 1, code1);
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("A5LayoutTest", rf, err)) << err;
+    EXPECT_EQ(mem.read32(lm::CurStackBase), cpu.a[5] - 0x10u);
+
+    cpu.run(100);
+    EXPECT_TRUE(cpu.halted);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_EQ(cpu.a[1], cpu.a[5]); // Loop terminated cleanly at exact A5 boundary!
+    EXPECT_EQ(mem.read16(cpu.a[5] - 0x10u), 0xCAFEu);
+    EXPECT_EQ(mem.read16(cpu.a[5] - 2u), 0xCAFEu);
+}
+
 } // namespace
 } // namespace mac

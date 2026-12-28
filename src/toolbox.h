@@ -130,6 +130,7 @@ public:
     // Inspect state for debugger
     const std::deque<TrapLogEntry>& trapLog() const { return trapLog_; }
     void clearTrapLog() { trapLog_.clear(); }
+    std::string formatCrashDiagnostics() const;
     uint32_t ticks() const { return ticks_; }
     bool beepRequested() { bool b = beepPending_; beepPending_ = false; return b; }
 
