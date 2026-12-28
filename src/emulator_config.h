@@ -16,7 +16,7 @@ struct EmulatorConfig {
     bool force640x480 = false;
     int display_width = 1024;
     int display_height = 684;
-    bool auto_fit_resolution = false;
+    bool auto_fit_resolution = true;
     bool immersive_mode = false;
     int scale = 2;
     bool dynamicScale = true;
@@ -127,8 +127,10 @@ struct EmulatorConfig {
     std::string windowColorName = "Platinum";    // "Platinum" | "Classic Blue" | "Sage" | "Warm Gold" | "Lilac"
     bool windowShadeSound = true;
 
-    // [desktop] (Mac OS 7.5.5 Desktop Patterns gallery, Snap to Grid & Empty Trash warning)
+    // [desktop] (Mac OS 7.5.5 Desktop Patterns & Pictures, Snap to Grid & Empty Trash warning)
     std::string patternPreset = "Classic Blue";
+    std::string wallpaper;                // "" / "none" | built-in ID | host image path
+    std::string wallpaperMode = "fill";   // "fill" | "fit" | "center" | "tile"
     bool snapToGrid = true;
     bool confirmEmptyTrash = true;
 

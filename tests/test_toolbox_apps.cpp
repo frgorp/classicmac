@@ -6,6 +6,8 @@
 #include "mac_desktop.h"
 #include "mac_audio.h"
 #include "m68k_asm.h"
+#include "../apps/macpaint/src/macpaint_core.h"
+#include "../apps/simpletext/src/simpletext_core.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -233,11 +235,14 @@ TEST(ToolboxAppsTest, MacDesktopScrollbarThumbDragAndHoldRepeat) {
     ASSERT_GT(tb.webEngine().contentHeight(), 400);
     EXPECT_EQ(tb.webEngine().scrollY(), 0);
 
-    // Exact default WebBrowser window rect from MacDesktop::defaultRectForKind:
-    // HiRes: {44, 24, 646, 946}, Classic: {42, 18, 316, 486}
-    int wTop   = qd.hiResMode() ? 44  : 42;
-    int wBot   = qd.hiResMode() ? 646 : 316;
-    int wRight = qd.hiResMode() ? 946 : 486;
+    // Read actual centered WebBrowser window rect (Sprint 29 centeredWindowPos!)
+    MacRect webRect = qd.hiResMode() ? MacRect{44, 24, 646, 946} : MacRect{42, 18, 316, 486};
+    for (const auto& w : desktop.windows()) {
+        if (w.kind == DeskWinKind::WebBrowser) { webRect = w.rect; break; }
+    }
+    int wTop   = webRect.top;
+    int wBot   = webRect.bottom;
+    int wRight = webRect.right;
     int sbX    = wRight - 8;
     int downY  = wBot - 15 - 8;
     int beforeScroll = tb.webEngine().scrollY();
@@ -11767,6 +11772,184 @@ TEST(ToolboxAppsTest, PackageManagerInitPackAndPowerManagerS28) {
     EXPECT_EQ(mem.read32(at(BAT_MV)), 7200u);
     EXPECT_EQ(mem.read32(at(NUM_BAT)), 1u);
     EXPECT_EQ(mem.read32(at(MIN_SPD)), 16u);
+}
+
+TEST(ToolboxAppsTest, StandaloneMacPaintCoreDrawingFillUndoAndExportS29) {
+    macpaint_app::MacPaintEngine paint(128, 96);
+    paint.setColor(4); // Crimson
+    paint.setPattern(0);
+    paint.drawRect(10, 10, 60, 50, 1, false);
+    EXPECT_EQ(paint.pixel(10, 10), 1u);
+    EXPECT_EQ(paint.pixel(35, 30), 0u);
+
+    // Scanline flood fill inside the framed rectangle
+    paint.setTool(macpaint_app::Tool::BucketFill);
+    paint.setColor(8); // Emerald
+    paint.beginStroke(35, 30);
+    EXPECT_EQ(paint.pixel(35, 30), 8u);
+    EXPECT_EQ(paint.pixel(5, 5), 0u); // Did not leak outside!
+
+    // Undo restores interior to white, redo restores emerald
+    ASSERT_TRUE(paint.undo());
+    EXPECT_EQ(paint.pixel(35, 30), 0u);
+    ASSERT_TRUE(paint.redo());
+    EXPECT_EQ(paint.pixel(35, 30), 8u);
+
+    // Line, oval, brush, spray & UI palette hit test
+    paint.setTool(macpaint_app::Tool::Line);
+    paint.setColor(11);
+    paint.beginStroke(0, 0);
+    paint.endStroke(12, 12);
+    EXPECT_EQ(paint.pixel(6, 6), 11u);
+    paint.setTool(macpaint_app::Tool::OvalFill);
+    paint.drawOval(70, 20, 110, 60, 7, true);
+    EXPECT_EQ(paint.pixel(90, 40), 7u);
+    paint.drawSpray(90, 80, 13);
+    EXPECT_TRUE(paint.handleUIClick(10, macpaint_app::MacPaintEngine::kMenuBarH +
+                                         macpaint_app::MacPaintEngine::kWinTitleH + 12));
+    EXPECT_EQ(paint.activeTool(), macpaint_app::Tool::Pencil);
+
+    // Verify clean-room PNG / BMP / PPM export headers
+    auto dir = std::filesystem::temp_directory_path() / "classicmac_s29_paint_test";
+    std::filesystem::create_directories(dir);
+    std::string pngPath = (dir / "out.png").string();
+    std::string bmpPath = (dir / "out.bmp").string();
+    std::string ppmPath = (dir / "out.ppm").string();
+    ASSERT_TRUE(paint.exportPNG(pngPath));
+    ASSERT_TRUE(paint.exportBMP(bmpPath));
+    ASSERT_TRUE(paint.exportPPM(ppmPath));
+
+    auto readHead = [](const std::string& p, size_t n) {
+        std::vector<uint8_t> buf(n);
+        std::ifstream ifs(p, std::ios::binary);
+        ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(n));
+        return buf;
+    };
+    auto pngH = readHead(pngPath, 8);
+    EXPECT_EQ(pngH[0], 137u); EXPECT_EQ(pngH[1], 'P'); EXPECT_EQ(pngH[2], 'N'); EXPECT_EQ(pngH[3], 'G');
+    auto bmpH = readHead(bmpPath, 2);
+    EXPECT_EQ(bmpH[0], 'B'); EXPECT_EQ(bmpH[1], 'M');
+    auto ppmH = readHead(ppmPath, 2);
+    EXPECT_EQ(ppmH[0], 'P'); EXPECT_EQ(ppmH[1], '6');
+    std::filesystem::remove_all(dir);
+}
+
+TEST(ToolboxAppsTest, StandaloneMacPaintDemoArtworkAndUIRenderS29) {
+    macpaint_app::MacPaintEngine paint;
+    paint.populateDemoArtwork();
+    std::set<uint8_t> usedColors;
+    for (int y = 0; y < paint.height(); y += 4) {
+        for (int x = 0; x < paint.width(); x += 4) {
+            usedColors.insert(paint.pixel(x, y));
+        }
+    }
+    EXPECT_GE(usedColors.size(), 10u); // Rich multi-color showcase scene
+
+    std::vector<uint8_t> rgba;
+    int uw = 0, uh = 0;
+    paint.renderUI(rgba, uw, uh);
+    EXPECT_EQ(uw, paint.uiWidth());
+    EXPECT_EQ(uh, paint.uiHeight());
+    EXPECT_EQ(rgba.size(), static_cast<size_t>(uw * uh * 4));
+}
+
+TEST(ToolboxAppsTest, StandaloneSimpleTextCoreEditingStylesSmartQuotesAndFindS29) {
+    simpletext_app::SimpleTextDocument doc;
+    doc.setText("Hello \"Classic\" world\r\nSecond 'line' here");
+    EXPECT_NE(doc.text().find('\n'), std::string::npos);
+    EXPECT_EQ(doc.text().find('\r'), std::string::npos);
+
+    auto st = doc.stats();
+    EXPECT_EQ(st.lines, 2u);
+    EXPECT_EQ(st.words, 6u);
+
+    // Toggle Bold & Italic on "Hello"
+    doc.setSelection(0, 5);
+    doc.toggleStyle(simpletext_app::kStyleBold);
+    doc.toggleStyle(simpletext_app::kStyleItalic);
+    EXPECT_EQ(doc.styleAt(0), static_cast<uint8_t>(simpletext_app::kStyleBold | simpletext_app::kStyleItalic));
+    EXPECT_EQ(doc.styleAt(6), static_cast<uint8_t>(simpletext_app::kStylePlain));
+
+    // Smart Quotes -> MacRoman 0xD2/0xD3/0xD4/0xD5
+    EXPECT_EQ(doc.applySmartQuotes(), 4u);
+    EXPECT_EQ(static_cast<uint8_t>(doc.text()[6]), 0xD2u);
+    EXPECT_EQ(static_cast<uint8_t>(doc.text()[14]), 0xD3u);
+    EXPECT_EQ(static_cast<uint8_t>(doc.text()[29]), 0xD4u);
+    EXPECT_EQ(static_cast<uint8_t>(doc.text()[34]), 0xD5u);
+
+    // Case-insensitive Find & wrap-around FindNext
+    EXPECT_TRUE(doc.find("LINE", false, 0));
+    EXPECT_EQ(doc.text().substr(doc.selStart(), doc.selEnd() - doc.selStart()), "line");
+    EXPECT_TRUE(doc.findNext()); // wraps around to same match
+
+    // Undo / Redo & file round-trip
+    ASSERT_TRUE(doc.undo());
+    EXPECT_EQ(doc.text()[6], '"');
+    ASSERT_TRUE(doc.redo());
+    EXPECT_EQ(static_cast<uint8_t>(doc.text()[6]), 0xD2u);
+
+    auto tmpFile = std::filesystem::temp_directory_path() / "classicmac_s29_simpletext.txt";
+    ASSERT_TRUE(doc.saveFile(tmpFile.string()));
+    simpletext_app::SimpleTextDocument loaded;
+    ASSERT_TRUE(loaded.loadFile(tmpFile.string()));
+    EXPECT_EQ(loaded.text(), doc.text());
+    std::filesystem::remove(tmpFile);
+
+    // Verify UI render buffer
+    loaded.populateDemoDocument();
+    std::vector<uint8_t> rgba;
+    int uw = 0, uh = 0;
+    loaded.renderUI(rgba, uw, uh);
+    EXPECT_EQ(uw, 600);
+    EXPECT_EQ(uh, 380);
+    EXPECT_EQ(rgba.size(), static_cast<size_t>(uw * uh * 4));
+}
+
+TEST(ToolboxAppsTest, ToolboxStopApplicationRestoresColorCLUTOriginAndClipS29) {
+    // Verifies Sprint 29 68k exit cleanliness: stopApplication() restores non-indexed mode,
+    // standard 8-bit Mac system CLUT (index 0=white, 255=black), origin=(0,0), and unclipped rect.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    Toolbox tb(mem, cpu, qd);
+    tb.setForce640x480(true);
+
+    constexpr int16_t CSPEC = -320;
+    constexpr int16_t CLIP  = -340;
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+
+    // Overwrite CLUT entry 0 with pure red via _SetEntries(0, 0, &CSPEC)
+    a.moveW_imm_a5(0, CSPEC + 0);
+    a.moveW_imm_a5(static_cast<int16_t>(0xFFFF), CSPEC + 2);
+    a.moveW_imm_a5(0, CSPEC + 4);
+    a.moveW_imm_a5(0, CSPEC + 6);
+    a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0); a.pea_a5(CSPEC); a.trap(0xAA3F);
+
+    // Shift origin & tighten clipRect before exiting
+    a.moveW_imm_to_sp(30); a.moveW_imm_to_sp(40); a.trap(0xA878); // _SetOrigin
+    a.moveW_imm_a5(10, CLIP + 0); a.moveW_imm_a5(10, CLIP + 2);
+    a.moveW_imm_a5(50, CLIP + 4); a.moveW_imm_a5(50, CLIP + 6);
+    a.pea_a5(CLIP); a.trap(0xA87B); // _ClipRect
+    a.trap(0xA9F4); // _ExitToShell
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("ExitCleanS29Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    EXPECT_FALSE(mem.indexedColorMode());
+    EXPECT_EQ(mem.clutRGBA()[0], detail::packRGBA(255, 255, 255)); // white restored!
+    EXPECT_EQ(mem.clutRGBA()[255], detail::packRGBA(0, 0, 0));     // black restored!
+    EXPECT_EQ(qd.state().origin.h, 0);
+    EXPECT_EQ(qd.state().origin.v, 0);
+    EXPECT_EQ(qd.state().clipRect.left, 0);
+    EXPECT_EQ(qd.state().clipRect.top, 0);
+    EXPECT_EQ(qd.state().clipRect.right, static_cast<int16_t>(mem.screenWidth()));
+    EXPECT_EQ(qd.state().clipRect.bottom, static_cast<int16_t>(mem.screenHeight()));
 }
 
 } // namespace

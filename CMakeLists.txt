@@ -190,7 +190,34 @@ else()
 endif()
 
 # =========================================================================
-# ClassicMac Core Library (CPU, Memory, QuickDraw, Toolbox, OS 7.5.5, Web)
+# MacWeb Browser Engine Library (self-contained in browser/src/)
+# =========================================================================
+add_library(macweb_engine STATIC
+    browser/src/mac_toolbox_ui.cpp
+    browser/src/ui_widget_adapter.cpp
+    browser/src/http_client.cpp
+    browser/src/web_engine.cpp
+)
+target_include_directories(macweb_engine PUBLIC browser/src src PRIVATE "${STB_INC_DIR}")
+target_link_libraries(macweb_engine PUBLIC litehtml qjs)
+target_compile_definitions(macweb_engine PUBLIC
+    MACWEB_NETWORK_MODE=${MACWEB_NET_MODE_DEF}
+    MACWEB_DEFAULT_PROXY_URL="${MACWEB_PROXY_URL}"
+    MACWEB_WIDGET_BACKEND=${MACWEB_WIDGET_DEF}
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(macweb_engine PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+if(WIN32)
+    target_compile_definitions(macweb_engine PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(macweb_engine PUBLIC winhttp)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(macweb_engine PUBLIC ${CMAKE_DL_LIBS} m Threads::Threads)
+endif()
+
+# =========================================================================
+# ClassicMac Core Library (CPU, Memory, QuickDraw, Toolbox, OS 7.5.5)
 # =========================================================================
 add_library(classicmac_core STATIC
     src/memory.cpp
@@ -204,15 +231,11 @@ add_library(classicmac_core STATIC
     src/pict_decoder.cpp
     src/sane_fp.cpp
     src/mac_vfs.cpp
-    src/mac_toolbox_ui.cpp
-    src/ui_widget_adapter.cpp
     src/resource_mgr.cpp
     src/archive_extractor.cpp
     src/emulator_config.cpp
     src/host_volume.cpp
     src/disk_loader.cpp
-    src/http_client.cpp
-    src/web_engine.cpp
     src/toolbox.cpp
     src/m68k_asm.cpp
     src/mac_desktop.cpp
@@ -220,37 +243,35 @@ add_library(classicmac_core STATIC
     src/shader_pipeline.cpp
     src/mac_audio.cpp
 )
-target_include_directories(classicmac_core PUBLIC src PRIVATE "${STB_INC_DIR}")
-target_link_libraries(classicmac_core PUBLIC litehtml qjs SDL2::SDL2-static)
-target_compile_definitions(classicmac_core PUBLIC
-    MACWEB_NETWORK_MODE=${MACWEB_NET_MODE_DEF}
-    MACWEB_DEFAULT_PROXY_URL="${MACWEB_PROXY_URL}"
-    MACWEB_WIDGET_BACKEND=${MACWEB_WIDGET_DEF}
-)
+target_include_directories(classicmac_core PUBLIC src browser/src apps/ppc_demos PRIVATE "${STB_INC_DIR}")
+target_link_libraries(classicmac_core PUBLIC macweb_engine SDL2::SDL2-static)
+add_subdirectory(apps/ppc_demos)
+target_link_libraries(classicmac_core PUBLIC classicmac_ppc_apps)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(classicmac_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
 if(WIN32)
     target_compile_definitions(classicmac_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN SDL_MAIN_HANDLED)
-    target_link_libraries(classicmac_core PUBLIC winhttp)
 else()
     target_compile_definitions(classicmac_core PUBLIC SDL_MAIN_HANDLED)
-    find_package(Threads REQUIRED)
-    target_link_libraries(classicmac_core PUBLIC ${CMAKE_DL_LIBS} m Threads::Threads)
 endif()
 
 # =========================================================================
 # ClassicMac Executable (SDL2 + OpenGL 2.0 + Dear ImGui)
 # =========================================================================
-add_executable(classicmac
+set(CLASSICMAC_APP_SOURCES
     src/file_dialog.cpp
     src/sdl_app.cpp
     src/main.cpp
 )
-target_include_directories(classicmac PRIVATE src)
+if(WIN32)
+    list(APPEND CLASSICMAC_APP_SOURCES resources/classicmac.rc)
+endif()
+add_executable(classicmac ${CLASSICMAC_APP_SOURCES})
+target_include_directories(classicmac PRIVATE src browser/src)
 target_link_libraries(classicmac PRIVATE classicmac_core imgui SDL2::SDL2-static)
 if(_CLASSICMAC_IPO_OK)
-    set_property(TARGET classicmac_core classicmac PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+    set_property(TARGET macweb_engine classicmac_core classicmac PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -281,7 +302,12 @@ add_executable(test_classicmac
     tests/test_browser_rendering.cpp
     tests/test_toolbox_apps.cpp
     tests/test_desktop_os755.cpp
+    apps/macpaint/src/macpaint_core.cpp
+    apps/simpletext/src/simpletext_core.cpp
 )
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(test_classicmac PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
 target_link_libraries(test_classicmac PRIVATE classicmac_core GTest::gtest_main)
 if(WIN32)
     if(MINGW)

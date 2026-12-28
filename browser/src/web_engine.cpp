@@ -2480,6 +2480,14 @@ static bool parseCssMathNumber(const std::string& s, size_t& pos, double vw, dou
         out.num = val * (96.0 / 72.0);
     } else if (unit == "ch") {
         out.num = val * 8.0;
+    } else if (unit == "ex") {
+        out.num = val * 8.0;
+    } else if (unit == "lh" || unit == "rlh") {
+        out.num = val * 19.2;
+    } else if (unit == "dvh" || unit == "svh" || unit == "lvh") {
+        out.num = val * (vh / 100.0);
+    } else if (unit == "dvw" || unit == "svw" || unit == "lvw") {
+        out.num = val * (vw / 100.0);
     } else if (unit == "deg") {
         out.num = val * (3.14159265358979323846 / 180.0);
     } else if (unit == "rad") {
@@ -3503,7 +3511,12 @@ static std::string resolveCssColorMix(const std::string& css) {
             };
 
             bool ok = false;
-            if (args.size() == 3 && toLowerASCII(args[0]).rfind("in ", 0) == 0) {
+            std::string method = toLowerASCII(trimASCII(args[0]));
+            if (args.size() == 3 && method.rfind("in ", 0) == 0) {
+                std::string space = trimASCII(method.substr(3));
+                // Strip optional hue interpolation hint (e.g. "in oklch longer hue")
+                size_t spPos = space.find(' ');
+                if (spPos != std::string::npos) space = trimASCII(space.substr(0, spPos));
                 svg::RGBA c1{}, c2{};
                 bool hp1 = false, hp2 = false;
                 double p1 = 0.0, p2 = 0.0;
@@ -3520,12 +3533,129 @@ static std::string resolveCssColorMix(const std::string& css) {
                         double a2 = static_cast<double>(c2.a) / 255.0;
                         double mixA = a1 * w1 + a2 * w2;
                         double outA = std::clamp(mixA * alphaMul, 0.0, 1.0);
-                        int r = 0, g = 0, b = 0;
+                        auto lin = [](double u) { return (u <= 0.04045) ? (u / 12.92) : std::pow((u + 0.055) / 1.055, 2.4); };
+                        auto enc = [](double u) { u = std::clamp(u, 0.0, 1.0); return (u <= 0.0031308) ? (12.92 * u) : (1.055 * std::pow(u, 1.0 / 2.4) - 0.055); };
+                        auto mixHue = [](double h1, double h2, double w1v, double w2v) {
+                            double d = h2 - h1;
+                            if (d > 180.0) d -= 360.0;
+                            else if (d < -180.0) d += 360.0;
+                            double h = std::fmod(h1 + d * w2v, 360.0);
+                            (void)w1v;
+                            return (h < 0.0) ? (h + 360.0) : h;
+                        };
+                        auto rgbToOklab = [&](double rr, double gg, double bb, double& L, double& A, double& B) {
+                            double lr = lin(rr), lg = lin(gg), lb = lin(bb);
+                            double l = std::cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb);
+                            double m = std::cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb);
+                            double s = std::cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb);
+                            L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+                            A = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+                            B = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+                        };
+                        auto oklabToRgb = [&](double L, double A, double B, double& rr, double& gg, double& bb) {
+                            double l_ = L + 0.3963377774 * A + 0.2158037573 * B;
+                            double m_ = L - 0.1055613458 * A - 0.0638541728 * B;
+                            double s_ = L - 0.0894841775 * A - 1.2914855480 * B;
+                            double l3 = l_ * l_ * l_, m3 = m_ * m_ * m_, s3 = s_ * s_ * s_;
+                            rr = enc(4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3);
+                            gg = enc(-1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3);
+                            bb = enc(-0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3);
+                        };
+                        auto rgbToHsl = [](double rr, double gg, double bb, double& h, double& s, double& l) {
+                            double mx = std::max({rr, gg, bb}), mn = std::min({rr, gg, bb});
+                            double d = mx - mn;
+                            l = (mx + mn) * 0.5;
+                            s = 0.0; h = 0.0;
+                            if (d > 1e-6) {
+                                s = (l > 0.5) ? (d / (2.0 - mx - mn)) : (d / (mx + mn));
+                                if (mx == rr) h = std::fmod((gg - bb) / d + 6.0, 6.0) * 60.0;
+                                else if (mx == gg) h = ((bb - rr) / d + 2.0) * 60.0;
+                                else h = ((rr - gg) / d + 4.0) * 60.0;
+                            }
+                        };
+                        double r01 = 0.0, g01 = 0.0, b01 = 0.0;
+                        double rr1 = c1.r / 255.0, gg1 = c1.g / 255.0, bb1 = c1.b / 255.0;
+                        double rr2 = c2.r / 255.0, gg2 = c2.g / 255.0, bb2 = c2.b / 255.0;
                         if (mixA > 1e-6) {
-                            r = std::clamp(static_cast<int>(std::lround((c1.r * a1 * w1 + c2.r * a2 * w2) / mixA)), 0, 255);
-                            g = std::clamp(static_cast<int>(std::lround((c1.g * a1 * w1 + c2.g * a2 * w2) / mixA)), 0, 255);
-                            b = std::clamp(static_cast<int>(std::lround((c1.b * a1 * w1 + c2.b * a2 * w2) / mixA)), 0, 255);
+                            if (space == "oklab") {
+                                double L1, A1, B1, L2, A2, B2;
+                                rgbToOklab(rr1, gg1, bb1, L1, A1, B1);
+                                rgbToOklab(rr2, gg2, bb2, L2, A2, B2);
+                                oklabToRgb(L1 * w1 + L2 * w2, A1 * w1 + A2 * w2, B1 * w1 + B2 * w2, r01, g01, b01);
+                            } else if (space == "oklch") {
+                                double L1, A1, B1, L2, A2, B2;
+                                rgbToOklab(rr1, gg1, bb1, L1, A1, B1);
+                                rgbToOklab(rr2, gg2, bb2, L2, A2, B2);
+                                double C1 = std::hypot(A1, B1), C2 = std::hypot(A2, B2);
+                                double H1 = std::atan2(B1, A1) * 180.0 / 3.14159265358979323846;
+                                double H2 = std::atan2(B2, A2) * 180.0 / 3.14159265358979323846;
+                                if (H1 < 0) H1 += 360.0;
+                                if (H2 < 0) H2 += 360.0;
+                                double L = L1 * w1 + L2 * w2, C = C1 * w1 + C2 * w2;
+                                double H = (C1 < 1e-4) ? H2 : (C2 < 1e-4 ? H1 : mixHue(H1, H2, w1, w2));
+                                double Hr = H * 3.14159265358979323846 / 180.0;
+                                oklabToRgb(L, C * std::cos(Hr), C * std::sin(Hr), r01, g01, b01);
+                            } else if (space == "lab" || space == "lch") {
+                                // Use perceptual Lab D65 approximation via XYZ
+                                auto rgbToLab = [&](double rr, double gg, double bb, double& L, double& A, double& B) {
+                                    double lr = lin(rr), lg = lin(gg), lb = lin(bb);
+                                    double X = (0.4124564 * lr + 0.3575761 * lg + 0.1804375 * lb) / 0.95047;
+                                    double Y = (0.2126729 * lr + 0.7151522 * lg + 0.0721750 * lb);
+                                    double Z = (0.0193339 * lr + 0.1191920 * lg + 0.9503041 * lb) / 1.08883;
+                                    auto f = [](double t) { return (t > 0.008856) ? std::cbrt(t) : (7.787 * t + 16.0 / 116.0); };
+                                    double fx = f(X), fy = f(Y), fz = f(Z);
+                                    L = 116.0 * fy - 16.0; A = 500.0 * (fx - fy); B = 200.0 * (fy - fz);
+                                };
+                                auto labToRgb = [&](double L, double A, double B, double& rr, double& gg, double& bb) {
+                                    double fy = (L + 16.0) / 116.0, fx = fy + A / 500.0, fz = fy - B / 200.0;
+                                    auto finv = [](double t) { double t3 = t * t * t; return (t3 > 0.008856) ? t3 : ((t - 16.0 / 116.0) / 7.787); };
+                                    double X = 0.95047 * finv(fx), Y = finv(fy), Z = 1.08883 * finv(fz);
+                                    rr = enc(3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z);
+                                    gg = enc(-0.9692660 * X + 1.8760108 * Y + 0.0415560 * Z);
+                                    bb = enc(0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z);
+                                };
+                                double L1, A1, B1, L2, A2, B2;
+                                rgbToLab(rr1, gg1, bb1, L1, A1, B1);
+                                rgbToLab(rr2, gg2, bb2, L2, A2, B2);
+                                if (space == "lch") {
+                                    double C1 = std::hypot(A1, B1), C2 = std::hypot(A2, B2);
+                                    double H1 = std::atan2(B1, A1) * 180.0 / 3.14159265358979323846;
+                                    double H2 = std::atan2(B2, A2) * 180.0 / 3.14159265358979323846;
+                                    if (H1 < 0) H1 += 360.0;
+                                    if (H2 < 0) H2 += 360.0;
+                                    double C = C1 * w1 + C2 * w2;
+                                    double H = (C1 < 0.1) ? H2 : (C2 < 0.1 ? H1 : mixHue(H1, H2, w1, w2));
+                                    double Hr = H * 3.14159265358979323846 / 180.0;
+                                    labToRgb(L1 * w1 + L2 * w2, C * std::cos(Hr), C * std::sin(Hr), r01, g01, b01);
+                                } else {
+                                    labToRgb(L1 * w1 + L2 * w2, A1 * w1 + A2 * w2, B1 * w1 + B2 * w2, r01, g01, b01);
+                                }
+                            } else if (space == "hsl") {
+                                double h1, s1, l1, h2, s2, l2;
+                                rgbToHsl(rr1, gg1, bb1, h1, s1, l1);
+                                rgbToHsl(rr2, gg2, bb2, h2, s2, l2);
+                                double h = (s1 < 1e-4) ? h2 : (s2 < 1e-4 ? h1 : mixHue(h1, h2, w1, w2));
+                                double s = s1 * w1 + s2 * w2;
+                                double l = l1 * w1 + l2 * w2;
+                                auto f = [&](double n) {
+                                    double k = std::fmod(n + h / 30.0, 12.0);
+                                    double a = s * std::min(l, 1.0 - l);
+                                    return l - a * std::max(-1.0, std::min({k - 3.0, 9.0 - k, 1.0}));
+                                };
+                                r01 = f(0.0); g01 = f(8.0); b01 = f(4.0);
+                            } else if (space == "srgb-linear") {
+                                r01 = enc((lin(rr1) * a1 * w1 + lin(rr2) * a2 * w2) / mixA);
+                                g01 = enc((lin(gg1) * a1 * w1 + lin(gg2) * a2 * w2) / mixA);
+                                b01 = enc((lin(bb1) * a1 * w1 + lin(bb2) * a2 * w2) / mixA);
+                            } else {
+                                r01 = (rr1 * a1 * w1 + rr2 * a2 * w2) / mixA;
+                                g01 = (gg1 * a1 * w1 + gg2 * a2 * w2) / mixA;
+                                b01 = (bb1 * a1 * w1 + bb2 * a2 * w2) / mixA;
+                            }
                         }
+                        int r = std::clamp(static_cast<int>(std::lround(r01 * 255.0)), 0, 255);
+                        int g = std::clamp(static_cast<int>(std::lround(g01 * 255.0)), 0, 255);
+                        int b = std::clamp(static_cast<int>(std::lround(b01 * 255.0)), 0, 255);
                         char buf[64];
                         if (outA >= 0.998) {
                             std::snprintf(buf, sizeof(buf), "rgb(%d,%d,%d)", r, g, b);
@@ -4680,7 +4810,133 @@ static std::string formatCssRgb(double r01, double g01, double b01, double alpha
 // Converts one CSS Color 4 function (lowercase name + raw argument text) to rgb()/rgba(); false = leave as is
 static bool convertCssColor4Function(const std::string& fn, const std::string& args, std::string& out) {
     std::string la = toLowerASCII(args);
-    if (la.find("var(") != std::string::npos || la.find("calc(") != std::string::npos || la.find("from ") != std::string::npos) return false;
+    if (la.find("var(") != std::string::npos) return false;
+    // CSS Relative Color Syntax: rgb(from <color> r g b [/ a]) / hsl(from <color> h s l [/ a])
+    std::string trimmedArgs = trimASCII(args);
+    if (toLowerASCII(trimmedArgs).rfind("from ", 0) == 0 &&
+        (fn == "rgb" || fn == "rgba" || fn == "hsl" || fn == "hsla")) {
+        std::string rest = trimASCII(trimmedArgs.substr(5));
+        // Extract base color token (handles function colors like rgb(...) / hsl(...) / oklch(...) as well as #hex / names)
+        size_t p = 0;
+        int pd = 0;
+        while (p < rest.size() && (pd > 0 || !std::isspace(static_cast<unsigned char>(rest[p])))) {
+            if (rest[p] == '(') ++pd;
+            else if (rest[p] == ')' && pd > 0) --pd;
+            ++p;
+        }
+        std::string baseColStr = rest.substr(0, p);
+        std::string chansStr = trimASCII(rest.substr(p));
+        std::string convBase;
+        std::string lbase = toLowerASCII(baseColStr);
+        size_t bp = lbase.find('(');
+        if (bp != std::string::npos && baseColStr.back() == ')') {
+            std::string bfn = lbase.substr(0, bp);
+            if (convertCssColor4Function(bfn, baseColStr.substr(bp + 1, baseColStr.size() - bp - 2), convBase)) {
+                baseColStr = convBase;
+            }
+        }
+        svg::RGBA base{}, blk{0, 0, 0, 255, false, false, false, {}};
+        if (!svg::parseSvgColor(baseColStr, base, blk) || base.none) return false;
+        double br = base.r, bg = base.g, bb = base.b, ba = base.a / 255.0;
+        double rr01 = br / 255.0, gg01 = bg / 255.0, bb01 = bb / 255.0;
+        double mx = std::max({rr01, gg01, bb01}), mn = std::min({rr01, gg01, bb01});
+        double dd = mx - mn;
+        double bh = 0.0, bs = 0.0, bl = (mx + mn) * 50.0;
+        if (dd > 1e-6) {
+            bs = ((bl > 50.0) ? (dd / (2.0 - mx - mn)) : (dd / (mx + mn))) * 100.0;
+            if (mx == rr01) bh = std::fmod((gg01 - bb01) / dd + 6.0, 6.0) * 60.0;
+            else if (mx == gg01) bh = ((bb01 - rr01) / dd + 2.0) * 60.0;
+            else bh = ((rr01 - gg01) / dd + 4.0) * 60.0;
+        }
+        std::string alphaExpr;
+        int spD = 0;
+        size_t slashPos = std::string::npos;
+        for (size_t k = 0; k < chansStr.size(); ++k) {
+            if (chansStr[k] == '(') ++spD;
+            else if (chansStr[k] == ')' && spD > 0) --spD;
+            else if (chansStr[k] == '/' && spD == 0) { slashPos = k; break; }
+        }
+        if (slashPos != std::string::npos) {
+            alphaExpr = trimASCII(chansStr.substr(slashPos + 1));
+            chansStr = trimASCII(chansStr.substr(0, slashPos));
+        }
+        std::vector<std::string> cToks;
+        {
+            size_t i = 0;
+            while (i < chansStr.size()) {
+                while (i < chansStr.size() && std::isspace(static_cast<unsigned char>(chansStr[i]))) ++i;
+                if (i >= chansStr.size()) break;
+                size_t st = i;
+                int cd = 0;
+                while (i < chansStr.size() && (cd > 0 || !std::isspace(static_cast<unsigned char>(chansStr[i])))) {
+                    if (chansStr[i] == '(') ++cd;
+                    else if (chansStr[i] == ')' && cd > 0) --cd;
+                    ++i;
+                }
+                cToks.push_back(chansStr.substr(st, i - st));
+            }
+        }
+        if (cToks.size() != 3) return false;
+        auto evalRelChan = [&](const std::string& raw, bool isHsl, double pctScale) -> std::pair<bool, double> {
+            std::string t = trimASCII(raw);
+            if (toLowerASCII(t) == "none") return {true, 0.0};
+            // Substitute single-letter channel names / alpha safely
+            std::string sub;
+            for (size_t i = 0; i < t.size(); ++i) {
+                if (std::isalpha(static_cast<unsigned char>(t[i]))) {
+                    size_t st = i;
+                    while (i < t.size() && std::isalpha(static_cast<unsigned char>(t[i]))) ++i;
+                    std::string id = toLowerASCII(t.substr(st, i - st));
+                    --i;
+                    if (id == "alpha") sub += std::to_string(ba);
+                    else if (!isHsl && id == "r") sub += std::to_string(br);
+                    else if (!isHsl && id == "g") sub += std::to_string(bg);
+                    else if (!isHsl && id == "b") sub += std::to_string(bb);
+                    else if (isHsl && id == "h") sub += std::to_string(bh);
+                    else if (isHsl && id == "s") sub += std::to_string(bs);
+                    else if (isHsl && id == "l") sub += std::to_string(bl);
+                    else sub += id;
+                } else {
+                    sub.push_back(t[i]);
+                }
+            }
+            std::string lsub = toLowerASCII(sub);
+            if (lsub.rfind("calc(", 0) == 0 && sub.back() == ')') {
+                CssMathVal mv;
+                if (evalCssMathExpression(sub.substr(5, sub.size() - 6), 100.0, 100.0, true, mv) && mv.valid) {
+                    return {true, mv.isPercent ? (mv.num / 100.0 * pctScale) : mv.num};
+                }
+                return {false, 0.0};
+            }
+            double v = 0.0;
+            bool isNone = false;
+            if (!parseCssColor4Number(sub, pctScale, v, isNone)) return {false, 0.0};
+            return {true, v};
+        };
+        bool isHsl = (fn == "hsl" || fn == "hsla");
+        double scales[3] = { isHsl ? 360.0 : 255.0, isHsl ? 100.0 : 255.0, isHsl ? 100.0 : 255.0 };
+        double vals[3] = {};
+        for (int i = 0; i < 3; ++i) {
+            auto r0 = evalRelChan(cToks[static_cast<size_t>(i)], isHsl, scales[i]);
+            if (!r0.first) return false;
+            vals[i] = r0.second;
+        }
+        double outA = ba;
+        if (!alphaExpr.empty()) {
+            auto ra = evalRelChan(alphaExpr, isHsl, 1.0);
+            if (!ra.first) return false;
+            outA = std::clamp(ra.second, 0.0, 1.0);
+        }
+        double rOut = 0.0, gOut = 0.0, bOut = 0.0;
+        if (isHsl) {
+            hslToRgb01(vals[0], vals[1] / 100.0, vals[2] / 100.0, rOut, gOut, bOut);
+        } else {
+            rOut = vals[0] / 255.0; gOut = vals[1] / 255.0; bOut = vals[2] / 255.0;
+        }
+        out = formatCssRgb(rOut, gOut, bOut, outA);
+        return true;
+    }
+    if (la.find("calc(") != std::string::npos || la.find("from ") != std::string::npos) return false;
     const bool legacyRgbHsl = (fn == "rgb" || fn == "rgba" || fn == "hsl" || fn == "hsla");
     if (legacyRgbHsl && args.find(',') != std::string::npos && args.find('/') == std::string::npos) return false;
     std::string chan = args, alphaTok;
@@ -5103,6 +5359,32 @@ static std::string preprocessCssForLitehtml(const std::string& rawCss, int viewp
     css = expandCssIsWhereSelectors(css);
     css = expandCssLogicalProperties(css);
     css = resolveCssColorMix(css);
+    // Normalize CSS dynamic/small/large viewport units (dvh/svh/lvh -> vh, dvw/svw/lvw -> vw)
+    {
+        std::string lc = toLowerASCII(css);
+        if (lc.find("dvh") != std::string::npos || lc.find("svh") != std::string::npos || lc.find("lvh") != std::string::npos ||
+            lc.find("dvw") != std::string::npos || lc.find("svw") != std::string::npos || lc.find("lvw") != std::string::npos) {
+            std::string nc;
+            nc.reserve(css.size());
+            for (size_t i = 0; i < css.size(); ++i) {
+                if (i + 3 <= css.size() && i > 0 &&
+                    (std::isdigit(static_cast<unsigned char>(css[i - 1])) || css[i - 1] == '.')) {
+                    char c0 = static_cast<char>(std::tolower(static_cast<unsigned char>(css[i])));
+                    char c1 = static_cast<char>(std::tolower(static_cast<unsigned char>(css[i + 1])));
+                    char c2 = static_cast<char>(std::tolower(static_cast<unsigned char>(css[i + 2])));
+                    bool endOk = (i + 3 == css.size()) || !(std::isalnum(static_cast<unsigned char>(css[i + 3])) || css[i + 3] == '-' || css[i + 3] == '_');
+                    if (endOk && (c0 == 'd' || c0 == 's' || c0 == 'l') && c1 == 'v' && (c2 == 'h' || c2 == 'w')) {
+                        nc.push_back('v');
+                        nc.push_back(c2);
+                        i += 2;
+                        continue;
+                    }
+                }
+                nc.push_back(css[i]);
+            }
+            css = std::move(nc);
+        }
+    }
     css = stripCssContentAltText(css);
     css = resolveCssMathFunctions(css, vw, vh);
     css = rewriteCssFontVariantSmallCaps(css);
@@ -9526,6 +9808,13 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         lhtml.find("round(") != std::string::npos ||
                         lhtml.find("background-clip") != std::string::npos ||
                         lhtml.find("text-stroke") != std::string::npos ||
+                        lhtml.find("dvh") != std::string::npos ||
+                        lhtml.find("dvw") != std::string::npos ||
+                        lhtml.find("svh") != std::string::npos ||
+                        lhtml.find("svw") != std::string::npos ||
+                        lhtml.find("lvh") != std::string::npos ||
+                        lhtml.find("lvw") != std::string::npos ||
+                        lhtml.find("from ") != std::string::npos ||
                         lhtml.find("color-mix(") != std::string::npos ||
                         lhtml.find("accent-color") != std::string::npos ||
                         lhtml.find("-inline") != std::string::npos ||
@@ -21619,6 +21908,50 @@ static JSValue jsGetScrollY(JSContext* ctx, JSValueConst, int, JSValueConst*) {
     return JS_NewInt32(ctx, y);
 }
 
+static JSValue jsElementsFromPoint(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    JSValue arr = JS_NewArray(ctx);
+    auto* jctx = static_cast<JsExecContext*>(JS_GetContextOpaque(ctx));
+    if (!jctx || !jctx->liveDoc || !jctx->liveDoc->root_render() || argc < 2) return arr;
+    double vx = 0.0, vy = 0.0;
+    JS_ToFloat64(ctx, &vx, argv[0]);
+    JS_ToFloat64(ctx, &vy, argv[1]);
+    int scrollY = jctx->getScrollY ? jctx->getScrollY() : 0;
+    double docX = vx;
+    double docY = vy + static_cast<double>(scrollY);
+    std::vector<std::shared_ptr<litehtml::element>> hits;
+    std::function<void(const std::shared_ptr<litehtml::render_item>&, float, float)> walk =
+        [&](const std::shared_ptr<litehtml::render_item>& ri, float ox, float oy) {
+        if (!ri) return;
+        const auto& pos = ri->pos();
+        float ax = ox + pos.x.value();
+        float ay = oy + pos.y.value();
+        float w = pos.width.value();
+        float h = pos.height.value();
+        const auto& kids = ri->children();
+        for (size_t i = kids.size(); i > 0; --i) {
+            walk(kids[i - 1], ax, ay);
+        }
+        auto el = ri->src_el();
+        if (el && !el->is_text() && w > 0.0f && h > 0.0f &&
+            docX >= ax && docX < ax + w && docY >= ay && docY < ay + h) {
+            hits.push_back(el);
+        }
+    };
+    walk(jctx->liveDoc->root_render(), 0.0f, 0.0f);
+    uint32_t idx = 0;
+    for (const auto& el : hits) {
+        JSValue obj = JS_NewObject(ctx);
+        const char* id = el->get_attr("id");
+        const char* tn = el->get_tagName();
+        const char* cls = el->get_attr("class");
+        JS_SetPropertyStr(ctx, obj, "id", JS_NewString(ctx, id ? id : ""));
+        JS_SetPropertyStr(ctx, obj, "tag", JS_NewString(ctx, tn ? tn : ""));
+        JS_SetPropertyStr(ctx, obj, "cls", JS_NewString(ctx, cls ? cls : ""));
+        JS_SetPropertyUint32(ctx, arr, idx++, obj);
+    }
+    return arr;
+}
+
 static JSValue jsScrollIntoView(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     auto* jctx = static_cast<JsExecContext*>(JS_GetContextOpaque(ctx));
     if (!jctx || argc < 1) return JS_NewInt32(ctx, 0);
@@ -29047,6 +29380,101 @@ static const char* kWebApiPolyfillJS = R"JS(
       g.Intl.DurationFormat = DurationFormat;
     }
 
+    // ===== Clean-Room Intl.DisplayNames & Intl.Locale =====
+    if (typeof g.Intl.DisplayNames !== 'function') {
+      var _dnLang = {
+        en:'English', fr:'French', de:'German', es:'Spanish', it:'Italian', pt:'Portuguese',
+        ja:'Japanese', zh:'Chinese', ko:'Korean', ru:'Russian', ar:'Arabic', hi:'Hindi',
+        nl:'Dutch', sv:'Swedish', no:'Norwegian', da:'Danish', fi:'Finnish', pl:'Polish',
+        tr:'Turkish', el:'Greek', he:'Hebrew', cs:'Czech', hu:'Hungarian', uk:'Ukrainian'
+      };
+      var _dnReg = {
+        US:'United States', CA:'Canada', GB:'United Kingdom', FR:'France', DE:'Germany',
+        ES:'Spain', IT:'Italy', PT:'Portugal', JP:'Japan', CN:'China', TW:'Taiwan',
+        KR:'South Korea', AU:'Australia', NZ:'New Zealand', BR:'Brazil', MX:'Mexico',
+        IN:'India', NL:'Netherlands', SE:'Sweden', NO:'Norway', DK:'Denmark', FI:'Finland',
+        CH:'Switzerland', AT:'Austria', BE:'Belgium', IE:'Ireland', PL:'Poland', RU:'Russia',
+        SG:'Singapore', HK:'Hong Kong'
+      };
+      var _dnCur = {
+        USD:'US Dollar', CAD:'Canadian Dollar', EUR:'Euro', GBP:'British Pound',
+        JPY:'Japanese Yen', CHF:'Swiss Franc', AUD:'Australian Dollar', NZD:'New Zealand Dollar',
+        CNY:'Chinese Yuan', KRW:'South Korean Won', INR:'Indian Rupee', BRL:'Brazilian Real',
+        MXN:'Mexican Peso', SEK:'Swedish Krona', NOK:'Norwegian Krone', DKK:'Danish Krone'
+      };
+      var _dnScr = {
+        Latn:'Latin', Cyrl:'Cyrillic', Grek:'Greek', Hans:'Simplified', Hant:'Traditional',
+        Jpan:'Japanese', Kore:'Korean', Arab:'Arabic', Hebr:'Hebrew', Deva:'Devanagari',
+        Thai:'Thai', Hang:'Hangul', Hira:'Hiragana', Kana:'Katakana'
+      };
+      function DisplayNames(locales, options) {
+        if (!(this instanceof DisplayNames)) throw new TypeError("Constructor Intl.DisplayNames requires 'new'");
+        if (!options || !options.type) throw new TypeError('Intl.DisplayNames requires options.type');
+        this._locale = Array.isArray(locales) ? (locales[0] || 'en') : (locales || 'en');
+        this._type = String(options.type);
+        this._style = options.style || 'long';
+        this._fallback = options.fallback || 'code';
+      }
+      DisplayNames.prototype.of = function(code) {
+        var c = String(code || '');
+        var res = undefined;
+        if (this._type === 'region') res = _dnReg[c.toUpperCase()];
+        else if (this._type === 'currency') res = _dnCur[c.toUpperCase()];
+        else if (this._type === 'script') res = _dnScr[c.charAt(0).toUpperCase() + c.slice(1).toLowerCase()];
+        else if (this._type === 'language') {
+          var base = c.split('-')[0].toLowerCase();
+          var sub = c.split('-')[1];
+          res = _dnLang[base];
+          if (res && sub && _dnReg[sub.toUpperCase()]) res += ' (' + _dnReg[sub.toUpperCase()] + ')';
+        }
+        return res !== undefined ? res : (this._fallback === 'none' ? undefined : c);
+      };
+      DisplayNames.prototype.resolvedOptions = function() {
+        return { locale: this._locale, type: this._type, style: this._style, fallback: this._fallback };
+      };
+      g.Intl.DisplayNames = DisplayNames;
+    }
+    if (typeof g.Intl.Locale !== 'function') {
+      var _locLikely = {
+        en:['Latn','US'], fr:['Latn','FR'], de:['Latn','DE'], es:['Latn','ES'], it:['Latn','IT'],
+        pt:['Latn','BR'], ja:['Jpan','JP'], zh:['Hans','CN'], ko:['Kore','KR'], ru:['Cyrl','RU'],
+        ar:['Arab','EG'], hi:['Deva','IN'], nl:['Latn','NL'], sv:['Latn','SE'], pl:['Latn','PL']
+      };
+      function Locale(tag, opts) {
+        if (!(this instanceof Locale)) throw new TypeError("Constructor Intl.Locale requires 'new'");
+        opts = opts || {};
+        var s = String(tag || 'en').replace(/_/g, '-');
+        var uIdx = s.indexOf('-u-');
+        var core = (uIdx >= 0) ? s.slice(0, uIdx) : s;
+        var parts = core.split('-').filter(Boolean);
+        this.language = String(opts.language || parts[0] || 'en').toLowerCase();
+        this.script = opts.script || '';
+        this.region = opts.region || '';
+        for (var i = 1; i < parts.length; i++) {
+          var pt = parts[i];
+          if (!this.script && /^[A-Za-z]{4}$/.test(pt)) this.script = pt.charAt(0).toUpperCase() + pt.slice(1).toLowerCase();
+          else if (!this.region && /^([A-Za-z]{2}|\d{3})$/.test(pt)) this.region = pt.toUpperCase();
+        }
+        var bn = this.language + (this.script ? '-' + this.script : '') + (this.region ? '-' + this.region : '');
+        this.baseName = bn;
+        this.calendar = opts.calendar || undefined;
+        this.hourCycle = opts.hourCycle || undefined;
+      }
+      Locale.prototype.toString = function() { return this.baseName; };
+      Locale.prototype.maximize = function() {
+        var lk = _locLikely[this.language] || ['Latn', 'US'];
+        return new Locale(this.language, { script: this.script || lk[0], region: this.region || lk[1] });
+      };
+      Locale.prototype.minimize = function() {
+        var lk = _locLikely[this.language];
+        if (!lk) return new Locale(this.baseName);
+        var sc = (this.script === lk[0]) ? '' : this.script;
+        var rg = (this.region === lk[1] && !sc) ? '' : this.region;
+        return new Locale(this.language, { script: sc, region: rg });
+      };
+      g.Intl.Locale = Locale;
+    }
+
     // ===== TC39 Uint8Array Base64 & Hex Helpers =====
     var _b64AlphaStd = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
     var _b64AlphaUrl = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
@@ -31291,6 +31719,36 @@ static const char* kWebApiPolyfillJS = R"JS(
     if (typeof g.__macweb_live_query === 'function') return g.__macweb_live_query('.' + String(cls || '').trim(), true);
     return [];
   };
+  doc.elementsFromPoint = function(x, y) {
+    if (typeof g.__macweb_elements_from_point !== 'function') return [];
+    var raw = g.__macweb_elements_from_point(Number(x) || 0, Number(y) || 0) || [];
+    var out = [], seen = [];
+    for (var i = 0; i < raw.length; i++) {
+      var info = raw[i], el = null;
+      if (info.id) el = doc.getElementById(info.id);
+      if (!el) {
+        var tg = String(info.tag || '').toLowerCase();
+        if (tg === 'body') el = doc.body;
+        else if (tg === 'html') el = doc.documentElement;
+        else if (tg) {
+          var list = doc.getElementsByTagName(tg);
+          if (list && list.length === 1) el = list[0];
+          else if (list && list.length && info.cls) {
+            var want = ' ' + String(info.cls).trim() + ' ';
+            for (var k = 0; k < list.length; k++) {
+              if ((' ' + String(list[k].className || '') + ' ').indexOf(want) >= 0) { el = list[k]; break; }
+            }
+          }
+        }
+      }
+      if (el && seen.indexOf(el) < 0) { seen.push(el); out.push(el); }
+    }
+    return out;
+  };
+  doc.elementFromPoint = function(x, y) {
+    var list = doc.elementsFromPoint(x, y);
+    return list.length ? list[0] : null;
+  };
 })(globalThis);
 )JS";
 
@@ -31349,6 +31807,7 @@ static void setupBrowserGlobals(JSContext* ctx, const std::string& url, const st
     JS_SetPropertyStr(ctx, global, "__macweb_scroll", JS_NewCFunction(ctx, jsScrollOp, "__macweb_scroll", 2));
     JS_SetPropertyStr(ctx, global, "__macweb_scroll_into_view", JS_NewCFunction(ctx, jsScrollIntoView, "__macweb_scroll_into_view", 2));
     JS_SetPropertyStr(ctx, global, "__macweb_get_scroll_y", JS_NewCFunction(ctx, jsGetScrollY, "__macweb_get_scroll_y", 0));
+    JS_SetPropertyStr(ctx, global, "__macweb_elements_from_point", JS_NewCFunction(ctx, jsElementsFromPoint, "__macweb_elements_from_point", 2));
     JS_SetPropertyStr(ctx, global, "__macweb_random_bytes", JS_NewCFunction(ctx, jsRandomBytes, "__macweb_random_bytes", 1));
     JS_SetPropertyStr(ctx, global, "__macweb_clipboard_write", JS_NewCFunction(ctx, jsClipboardWrite, "__macweb_clipboard_write", 1));
     JS_SetPropertyStr(ctx, global, "__macweb_clipboard_read", JS_NewCFunction(ctx, jsClipboardRead, "__macweb_clipboard_read", 0));

@@ -7211,5 +7211,256 @@ TEST_F(DesktopOS755Fixture, SnakePPCLauncherIntegration) {
     desktop.render();
 }
 
+static bool writeQuadColorBMP(const std::string& path, int w, int h) {
+    int rowStride = (w * 3 + 3) & ~3;
+    uint32_t imgBytes = static_cast<uint32_t>(rowStride * h);
+    uint32_t fileBytes = 54u + imgBytes;
+    std::vector<uint8_t> buf(fileBytes, 0);
+    buf[0] = 'B'; buf[1] = 'M';
+    auto putU32 = [&](size_t off, uint32_t v) {
+        buf[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+        buf[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        buf[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        buf[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    };
+    auto putU16 = [&](size_t off, uint16_t v) {
+        buf[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+        buf[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    };
+    putU32(2, fileBytes);
+    putU32(10, 54u);
+    putU32(14, 40u);
+    putU32(18, static_cast<uint32_t>(w));
+    putU32(22, static_cast<uint32_t>(h));
+    putU16(26, 1u);
+    putU16(28, 24u);
+    putU32(34, imgBytes);
+    // BMP stores rows bottom-to-top in BGR order
+    for (int y = 0; y < h; ++y) {
+        int imgY = h - 1 - y;
+        for (int x = 0; x < w; ++x) {
+            uint8_t r = 0, g = 0, b = 0;
+            bool left = (x < w / 2);
+            bool top = (imgY < h / 2);
+            if (top && left)       { r = 240; g = 30;  b = 30;  } // Red TL
+            else if (top && !left) { r = 30;  g = 220; b = 40;  } // Green TR
+            else if (!top && left) { r = 30;  g = 80;  b = 240; } // Blue BL
+            else                   { r = 245; g = 215; b = 30;  } // Yellow BR
+            size_t o = 54u + static_cast<size_t>(y * rowStride + x * 3);
+            buf[o + 0] = b; buf[o + 1] = g; buf[o + 2] = r;
+        }
+    }
+    std::FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) return false;
+    bool ok = (std::fwrite(buf.data(), 1, buf.size(), fp) == buf.size());
+    std::fclose(fp);
+    return ok;
+}
+
+TEST_F(DesktopOS755Fixture, WallpapersPresetsCustomImageModesAndPersistence) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 684);
+
+    // 1. Open Desktop Patterns & Pictures and switch to Wallpapers tab
+    desktop.openDesktopPatterns();
+    const DeskWindow* dp = findTopWin(desktop);
+    ASSERT_NE(dp, nullptr);
+    ASSERT_EQ(dp->kind, DeskWinKind::DesktopPatterns);
+    ASSERT_EQ(dp->title, "Desktop Patterns & Pictures");
+    EXPECT_EQ(MacDesktop::wallpaperPresetCount(), 7);
+    EXPECT_STREQ(MacDesktop::wallpaperPresetIdAt(1), "retro_stripes");
+    EXPECT_STREQ(MacDesktop::wallpaperPresetIdAt(3), "sierra_sunset");
+    EXPECT_STREQ(MacDesktop::wallpaperPresetIdAt(6), "happy_mosaic");
+
+    // Click Wallpapers tab in top-right header
+    desktop.onMouseDown(dp->rect.right - 50, dp->rect.top + 20, false, false, false);
+    desktop.onMouseUp(dp->rect.right - 50, dp->rect.top + 20);
+    EXPECT_EQ(desktop.desktopPatternsTab(), 1);
+
+    // 2. Verify all 6 procedural presets render distinct visible pixels
+    auto samplePixel = [&](int x, int y) -> uint32_t {
+        const uint8_t* fb = qd.colorFramebuffer();
+        size_t idx = (static_cast<size_t>(y) * qd.screenWidth() + x) * 3;
+        return (uint32_t(fb[idx]) << 16) | (uint32_t(fb[idx + 1]) << 8) | uint32_t(fb[idx + 2]);
+    };
+    std::vector<uint32_t> sigs;
+    for (int p = 1; p <= 6; ++p) {
+        EXPECT_TRUE(desktop.setWallpaper(MacDesktop::wallpaperPresetIdAt(p)));
+        EXPECT_TRUE(desktop.isUsingWallpaper());
+        EXPECT_EQ(desktop.wallpaper(), MacDesktop::wallpaperPresetIdAt(p));
+        sigs.push_back(samplePixel(40, 60) ^ (samplePixel(920, 420) << 1));
+    }
+    int distinct = 0;
+    for (size_t i = 0; i < sigs.size(); ++i) {
+        bool dup = false;
+        for (size_t j = 0; j < i; ++j) if (sigs[i] == sigs[j]) dup = true;
+        if (!dup) ++distinct;
+    }
+    EXPECT_GE(distinct, 5);
+
+    // 3. Apply Sierra Sunset via clicking row 3 + Apply Wallpaper button, verify monochrome fallback
+    desktop.onMouseDown(dp->rect.left + 80, dp->rect.top + 54 + 3 * 24 + 10, false, false, false);
+    desktop.onMouseUp(dp->rect.left + 80, dp->rect.top + 54 + 3 * 24 + 10);
+    EXPECT_EQ(desktop.wallpaperBrowserIndex(), 3);
+    desktop.onMouseDown(dp->rect.right - 90, dp->rect.bottom - 22, false, false, false);
+    desktop.onMouseUp(dp->rect.right - 90, dp->rect.bottom - 22);
+    EXPECT_EQ(desktop.wallpaper(), "sierra_sunset");
+    qd.setColorMode(false);
+    desktop.render();
+    qd.setColorMode(true);
+
+    // 4. Custom BMP image via stb_image + Choose Image... callback + fill/fit/center/tile modes
+    std::string bmpPath = "/tmp/classicmac_work/macos755-eng/s29_test_wall.bmp";
+    ASSERT_TRUE(writeQuadColorBMP(bmpPath, 64, 64));
+    desktop.onBrowseWallpaperImage = [bmpPath]() { return bmpPath; };
+    desktop.onMouseDown(dp->rect.left + 80, dp->rect.top + 246, false, false, false);
+    desktop.onMouseUp(dp->rect.left + 80, dp->rect.top + 246);
+    EXPECT_EQ(desktop.wallpaper(), bmpPath);
+
+    // Fill mode: top-left corner of desktop is red quadrant
+    desktop.setWallpaperMode("fill");
+    EXPECT_EQ(desktop.wallpaperMode(), "fill");
+    uint32_t fillTL = samplePixel(10, 40);
+    EXPECT_GT((fillTL >> 16) & 0xFFu, 200u);
+    EXPECT_LT((fillTL >> 8) & 0xFFu, 80u);
+
+    // Fit mode (64x64 square in 1024x684): left edge is dark letterbox backdrop
+    desktop.setWallpaperMode("fit");
+    EXPECT_EQ(desktop.wallpaperMode(), "fit");
+    uint32_t fitTL = samplePixel(10, 40);
+    EXPECT_LT((fitTL >> 16) & 0xFFu, 60u);
+
+    // Center mode (64x64 centered): top-left is backdrop
+    desktop.setWallpaperMode("center");
+    EXPECT_EQ(desktop.wallpaperMode(), "center");
+    uint32_t ctrTL = samplePixel(10, 40);
+    EXPECT_LT((ctrTL >> 16) & 0xFFu, 60u);
+
+    // Tile mode: repeating 64x64 tiles places Red TL at y=22 (22%64<32) and Blue BL at y=40 (40%64>=32)
+    desktop.setWallpaperMode("tile");
+    EXPECT_EQ(desktop.wallpaperMode(), "tile");
+    uint32_t tileTL = samplePixel(10, 22);
+    EXPECT_GT((tileTL >> 16) & 0xFFu, 200u);
+    uint32_t tileBL = samplePixel(10, 40);
+    EXPECT_GT(tileBL & 0xFFu, 200u);
+
+    // Clear button restores Desktop Pattern
+    desktop.onMouseDown(dp->rect.left + 186, dp->rect.top + 246, false, false, false);
+    desktop.onMouseUp(dp->rect.left + 186, dp->rect.top + 246);
+    EXPECT_FALSE(desktop.isUsingWallpaper());
+
+    // 5. EmulatorConfig [desktop] INI roundtrip for wallpaper & wallpaper_mode
+    EmulatorConfig cfg;
+    cfg.wallpaper = "sierra_sunset";
+    cfg.wallpaperMode = "fit";
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("wallpaper = sierra_sunset"), std::string::npos);
+    EXPECT_NE(ini.find("wallpaper_mode = fit"), std::string::npos);
+    EmulatorConfig loaded;
+    ASSERT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.wallpaper, "sierra_sunset");
+    EXPECT_EQ(loaded.wallpaperMode, "fit");
+}
+
+TEST_F(DesktopOS755Fixture, CenteredWindowPlacementAtClassicAndWidescreen) {
+    // Classic 512x342
+    desktop.applyDisplayResolution(512, 342);
+    MacPoint pClassic = desktop.centeredWindowPos(300, 180, 0);
+    EXPECT_GE(pClassic.v, 40);
+    EXPECT_GE(pClassic.h, 4);
+    EXPECT_LE(pClassic.h + 300, 512 - 4);
+    EXPECT_LE(pClassic.v + 180, 342 - 26);
+
+    // HiRes 1024x684
+    desktop.applyDisplayResolution(1024, 684);
+    MacPoint pHi = desktop.centeredWindowPos(460, 356, 0);
+    EXPECT_NEAR(pHi.h, (1024 - 460) / 2, 4);
+    EXPECT_GE(pHi.v, 40);
+    EXPECT_LE(pHi.v + 356, 684 - 26);
+
+    // Widescreen 1920x1080: newly opened windows open centered, not stuck at top-left
+    desktop.applyDisplayResolution(1920, 1080);
+    MacPoint c0 = desktop.centeredWindowPos(460, 356, 0);
+    MacPoint c1 = desktop.centeredWindowPos(460, 356, 1);
+    EXPECT_NEAR(c0.h, (1920 - 460) / 2, 4);
+    EXPECT_GT(c0.v, 250);
+    EXPECT_GT(c1.h, c0.h);
+    EXPECT_GT(c1.v, c0.v);
+
+    desktop.openDesktopPatterns();
+    const DeskWindow* dp = findTopWin(desktop);
+    ASSERT_NE(dp, nullptr);
+    EXPECT_GT(dp->rect.left, 500);
+    EXPECT_GT(dp->rect.top, 200);
+    EXPECT_LT(dp->rect.right, 1920);
+    EXPECT_LT(dp->rect.bottom, 1080 - 20);
+}
+
+TEST_F(DesktopOS755Fixture, AutoFitResolutionDefaultTrueAndConfigRoundtrip) {
+    EmulatorConfig def;
+    EXPECT_TRUE(def.auto_fit_resolution);
+    std::string ini = def.serialize();
+    EXPECT_NE(ini.find("auto_fit_resolution = true"), std::string::npos);
+
+    EmulatorConfig loaded;
+    ASSERT_TRUE(loaded.parseString(ini));
+    EXPECT_TRUE(loaded.auto_fit_resolution);
+
+    def.auto_fit_resolution = false;
+    EmulatorConfig loadedOff;
+    ASSERT_TRUE(loadedOff.parseString(def.serialize()));
+    EXPECT_FALSE(loadedOff.auto_fit_resolution);
+}
+
+TEST_F(DesktopOS755Fixture, AppExitRestoresDesktopColorsDepthOriginAndFiresCallback) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 684);
+
+    int exitCount = 0;
+    desktop.onAppExited = [&]() { ++exitCount; };
+
+    // Simulate a game leaving 8-bit indexed 640x480 mode, shifted origin, tight clip, dirty colors
+    auto dirtyPort = [&]() {
+        qd.setDisplayMode(640, 480, 8);
+        ASSERT_TRUE(mem.indexedColorMode());
+        qd.setOrigin(19, 31);
+        qd.setClipRect({12, 14, 88, 120});
+        qd.setForeColor({220, 40, 60});
+        qd.setBackColor({15, 25, 90});
+    };
+
+    // 1. PPC ExitToShell callback
+    dirtyPort();
+    ASSERT_TRUE(bool(desktop.ppcToolbox().onExitToShell));
+    desktop.ppcToolbox().onExitToShell();
+    EXPECT_EQ(exitCount, 1);
+    EXPECT_FALSE(mem.indexedColorMode());
+    EXPECT_EQ(mem.screenDepth(), 24);
+    EXPECT_EQ(qd.state().origin.h, 0);
+    EXPECT_EQ(qd.state().origin.v, 0);
+    EXPECT_EQ(qd.state().clipRect.left, 0);
+    EXPECT_EQ(qd.state().clipRect.top, 0);
+    EXPECT_EQ(qd.state().clipRect.right, qd.screenWidth());
+    EXPECT_EQ(qd.state().clipRect.bottom, qd.screenHeight());
+    EXPECT_EQ(qd.state().foreColor.r, 0);
+    EXPECT_EQ(qd.state().foreColor.g, 0);
+    EXPECT_EQ(qd.state().foreColor.b, 0);
+    EXPECT_EQ(qd.state().backColor.r, 255);
+    EXPECT_EQ(qd.state().backColor.g, 255);
+    EXPECT_EQ(qd.state().backColor.b, 255);
+
+    // 2. 68k ExitToShell callback
+    dirtyPort();
+    ASSERT_TRUE(bool(tb.onExitToShell));
+    tb.onExitToShell();
+    EXPECT_EQ(exitCount, 2);
+    EXPECT_FALSE(mem.indexedColorMode());
+    EXPECT_EQ(mem.screenDepth(), 24);
+    EXPECT_EQ(qd.state().origin.h, 0);
+    EXPECT_EQ(qd.state().origin.v, 0);
+}
+
 } // namespace
 } // namespace mac

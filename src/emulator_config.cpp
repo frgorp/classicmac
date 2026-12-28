@@ -219,6 +219,11 @@ bool EmulatorConfig::parseString(const std::string& content) {
         }
         if (section == "desktop") {
             if (key == "pattern_preset" && !val.empty()) patternPreset = val;
+            else if (key == "wallpaper") wallpaper = val;
+            else if (key == "wallpaper_mode" && !val.empty()) {
+                std::string m = toLowerStr(val);
+                if (m == "fill" || m == "fit" || m == "center" || m == "tile") wallpaperMode = m;
+            }
             else if (key == "snap_to_grid") snapToGrid = parseBool(val, snapToGrid);
             else if (key == "confirm_empty_trash") confirmEmptyTrash = parseBool(val, confirmEmptyTrash);
         }
@@ -433,6 +438,8 @@ std::string EmulatorConfig::serialize() const {
         << "windowshade_sound = " << (windowShadeSound ? "true" : "false") << "\n"
         << "\n[desktop]\n"
         << "pattern_preset = " << patternPreset << "\n"
+        << "wallpaper = " << wallpaper << "\n"
+        << "wallpaper_mode = " << ((wallpaperMode == "fit" || wallpaperMode == "center" || wallpaperMode == "tile") ? wallpaperMode : "fill") << "\n"
         << "snap_to_grid = " << (snapToGrid ? "true" : "false") << "\n"
         << "confirm_empty_trash = " << (confirmEmptyTrash ? "true" : "false") << "\n"
         << "\n[speech]\n"

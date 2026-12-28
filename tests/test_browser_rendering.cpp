@@ -6675,3 +6675,111 @@ TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint28) {
     web.navigate("https://smoke28.classic.example/#dest", true);
     EXPECT_GT(web.scrollY(), 0);
 }
+
+TEST_F(BrowserRenderingFixture, ColorMixExtendedOklchOklabHslLabAndRelativeColors) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s29-colors",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; }"
+        "div { width:120px; height:20px; margin:2px 4px; }"
+        ".m1 { background: color-mix(in oklch, #ef4444 50%, #3b82f6 50%); }"
+        ".m2 { background: color-mix(in oklab, #ef4444 50%, #3b82f6 50%); }"
+        ".m3 { background: color-mix(in hsl, #ff0000 50%, #0000ff 50%); }"
+        ".m4 { background: color-mix(in lab, #10b981 60%, #f59e0b 40%); }"
+        ".r1 { background: rgb(from #3b82f6 r calc(g + 30) b / 0.9); }"
+        ".r2 { background: hsl(from #2563eb calc(h + 120) s l); }"
+        "</style></head><body>"
+        "<div class='m1'></div><div class='m2'></div><div class='m3'></div>"
+        "<div class='m4'></div><div class='r1'></div><div class='r2'></div>"
+        "</body></html>", true);
+    web.render(vp, false);
+    // All 6 swatches must render non-white vivid mixed/relative colors
+    for (int i = 0; i < 6; ++i) {
+        int y = 10 + i * 22;
+        auto c = readRGB(qd, 40, y);
+        EXPECT_LT(std::min(c.r, std::min(c.g, c.b)), 220) << "swatch " << i << " stayed white";
+    }
+    // hsl(from #2563eb calc(h+120) s l) rotates blue (~221deg) to magenta/rose (~341deg -> high R, low G)
+    auto r2 = readRGB(qd, 40, 10 + 5 * 22);
+    EXPECT_GT(r2.r, r2.g + 60);
+}
+
+TEST_F(BrowserRenderingFixture, CssDynamicViewportAndTypographyUnits) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s29-units",
+        "<!DOCTYPE html><html><head><style>"
+        "html { font-size: 16px; line-height: 20px; }"
+        "body { margin:0; padding:0; background:#ffffff; }"
+        ".u1 { width: 50dvw; height: 24px; background: #2563eb; }"
+        ".u2 { width: 20svw; height: 10dvh; background: #10b981; }"
+        ".u3 { width: calc(10ch + 2rlh); height: 18px; background: #f59e0b; }"
+        "</style></head><body>"
+        "<div class='u1'></div><div class='u2'></div><div class='u3'></div>"
+        "</body></html>", true);
+    web.render(vp, false);
+    // 50dvw of 640 (~624 content width w/ scrollbar) = ~312px
+    EXPECT_TRUE(hasRGBNear(qd, 280, 8, 315, 20, 0x25, 0x63, 0xeb, 18));
+    EXPECT_FALSE(hasRGBNear(qd, 330, 8, 380, 20, 0x25, 0x63, 0xeb, 18));
+    // 10dvh (48px) emerald box rendered below .u1
+    EXPECT_TRUE(hasRGBNear(qd, 40, 30, 100, 68, 0x10, 0xb9, 0x81, 18));
+    // calc(10ch + 2rlh) (~118px) amber box rendered below .u2
+    EXPECT_TRUE(hasRGBNear(qd, 40, 74, 110, 88, 0xf5, 0x9e, 0x0b, 18));
+}
+
+TEST_F(BrowserRenderingFixture, IntlDisplayNamesAndIntlLocaleApis) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s29-intl",
+        "<!DOCTYPE html><html><body><script>"
+        "var rn = new Intl.DisplayNames(['en'], { type: 'region' });"
+        "var ln = new Intl.DisplayNames(['en'], { type: 'language' });"
+        "var cn = new Intl.DisplayNames(['en'], { type: 'currency' });"
+        "var sn = new Intl.DisplayNames(['en'], { type: 'script' });"
+        "var loc = new Intl.Locale('en-latn-us');"
+        "var loc2 = new Intl.Locale('ja').maximize();"
+        "var loc3 = new Intl.Locale('en-Latn-US').minimize();"
+        "window.out = ["
+        "  rn.of('CA'), ln.of('fr-CA'), cn.of('CAD'), sn.of('Latn'),"
+        "  loc.language, loc.script, loc.region, loc.baseName,"
+        "  loc2.toString(), loc3.toString()"
+        "].join('|');"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("window.out"),
+              "Canada|French (Canada)|Canadian Dollar|Latin|en|Latn|US|en-Latn-US|ja-Jpan-JP|en");
+}
+
+TEST_F(BrowserRenderingFixture, DocumentElementFromPointAndElementsFromPoint) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s29-hit",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; }"
+        "#outer { width:200px; height:120px; background:#e2e8f0; }"
+        "#inner { width:100px; height:60px; margin:20px; background:#2563eb; }"
+        "</style></head><body>"
+        "<div id='outer'><div id='inner'></div></div>"
+        "</body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("document.elementFromPoint(40, 40).id"), "inner");
+    EXPECT_EQ(web.evalConsole("document.elementsFromPoint(40, 40).map(function(e){return e.id||e.tagName;}).join(',')"),
+              "inner,outer,BODY,HTML");
+    EXPECT_EQ(web.evalConsole("document.elementFromPoint(160, 100).id"), "outer");
+}
+
+TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint29) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://smoke29.classic.example/",
+        "<!DOCTYPE html><html><head><style>"
+        ".ok { width:25dvw; height:24px; background: color-mix(in oklch, #10b981 100%, #10b981 0%); }"
+        "</style></head><body style='visibility:hidden;'>"
+        "<div id='ok' class='ok'></div>"
+        "<form action='/search'><textarea rows='1' name='q'>mac</textarea></form>"
+        "<div style='height:480px;'></div><h2 id='dest'>Dest</h2>"
+        "<script>"
+        "var s = document.createElement('style'); s.textContent = 'body { visibility: visible !important; }';"
+        "document.getElementsByTagName('HEAD')[0].appendChild(s);"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 20, 8, 120, 20, 0x10, 0xb9, 0x81, 20));
+    EXPECT_GT(web.findFragmentY("dest"), 420);
+    web.navigate("https://smoke29.classic.example/#dest", true);
+    EXPECT_GT(web.scrollY(), 0);
+}

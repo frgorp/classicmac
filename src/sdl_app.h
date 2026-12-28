@@ -193,7 +193,7 @@ struct LaunchOptions {
     int scale = 2;
     int displayWidth = 0;         // >0 from --res WxH
     int displayHeight = 0;        // >0 from --res WxH
-    bool autoFitResolution = false; // --auto-res
+    bool autoFitResolution = true; // --auto-res (default unlocked desktop resize)
     bool immersiveMode = false;     // --immersive
     std::string customShaderFile;
     std::string openFile;
@@ -327,7 +327,7 @@ private:
     bool sharpScale_ = true;  // Sharp-Bilinear pixel-art filter on fractional scales + 1:1 snap
     bool smoothFilter_ = false;
     bool bezel_ = true;
-    bool autoFitResolution_ = false;
+    bool autoFitResolution_ = true;
     bool immersiveMode_ = false;
     bool hasPreImmState_ = false;
     int preImmWinX_ = 0;
@@ -516,6 +516,7 @@ private:
     void applyDisplayResolution(int width, int height, bool resizeWindow = true, bool persist = true);
     void setImmersiveMode(bool active);
     void syncAutoFitResolution(int winW, int winH);
+    bool currentAppNeedsAspectLock() const;
     void triggerOpenMacFile();
     void triggerExtractArchive();
     void triggerMountHostFolder();

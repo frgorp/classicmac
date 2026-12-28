@@ -21,6 +21,7 @@
 #include <TextEdit.h>
 #include <QDOffscreen.h>
 #include <Menus.h>
+#include <Printing.h>
 #include <Dialogs.h>
 #include <Fonts.h>
 #include <Memory.h>
@@ -194,7 +195,7 @@ static ClassicMenus setupClassicMenus() {
     copyStrToPStr("Debug",     tDebug);
 
     MenuHandle mFile = NewMenu(kMenuFile, tFile);
-    addMenuStr(mFile, "New Tab/T;Duplicate Tab/D;Reopen Closed Tab;Close Tab/W;Next Tab/];Prev Tab/[;(-;Open Location.../O;Save Page As HTML.../S;Export Bookmarks HTML...;Reload/R;(-;Quit/Q");
+    addMenuStr(mFile, "New Tab/T;Duplicate Tab/D;Reopen Closed Tab;Close Tab/W;Next Tab/];Prev Tab/[;(-;Open Location.../O;Save Page As HTML.../S;Export Bookmarks HTML...;Print Page.../P;Reload/R;(-;Quit/Q");
     InsertMenu(mFile, 0);
 
     MenuHandle mEdit = NewMenu(kMenuEdit, tEdit);
@@ -501,6 +502,38 @@ static bool saveTextViaStandardPutFile(const std::string& promptText, const std:
     FSWrite(refNum, &count, content.data());
     FSClose(refNum);
     return true;
+}
+
+static void printCurrentPage(GWorldPtr pageGw, int renderW, int renderH) {
+    if (!pageGw || renderW <= 0 || renderH <= 0) return;
+    PrOpen();
+    if (PrError() != noErr) { PrClose(); return; }
+    THPrint hPrint = reinterpret_cast<THPrint>(NewHandleClear(sizeof(TPrint)));
+    if (hPrint) {
+        PrintDefault(hPrint);
+        PrValidate(hPrint);
+        if (PrStlDialog(hPrint) && PrJobDialog(hPrint)) {
+            TPPrPort pPort = PrOpenDoc(hPrint, nullptr, nullptr);
+            if (pPort && PrError() == noErr) {
+                PrOpenPage(pPort, nullptr);
+                if (PrError() == noErr) {
+                    PixMapHandle pm = GetGWorldPixMap(pageGw);
+                    if (pm && LockPixels(pm)) {
+                        Rect srcR = {0, 0, static_cast<short>(renderH), static_cast<short>(renderW)};
+                        Rect dstR = (*hPrint)->prInfo.rPage;
+                        CopyBits(reinterpret_cast<BitMap*>(*pm),
+                                 &reinterpret_cast<GrafPtr>(pPort)->portBits,
+                                 &srcR, &dstR, srcCopy, nullptr);
+                        UnlockPixels(pm);
+                    }
+                    PrClosePage(pPort);
+                }
+                PrCloseDoc(pPort);
+            }
+        }
+        DisposeHandle(reinterpret_cast<Handle>(hPrint));
+    }
+    PrClose();
 }
 
 static void savePageHtmlViaStandardPutFile(const mac::WebEngine& web) {
@@ -953,8 +986,11 @@ int main() {
             } else if (item == 10) {
                 exportBookmarks();
             } else if (item == 11) {
+                printCurrentPage(pageGw, std::max(1, static_cast<int>(pageDst.right - pageDst.left)),
+                                 std::max(1, static_cast<int>(pageDst.bottom - pageDst.top)));
+            } else if (item == 12) {
                 web.reload();
-            } else if (item == 13) {
+            } else if (item == 14) {
                 running = false;
             }
         } else if (menuId == kMenuView) {

@@ -747,7 +747,31 @@ void Toolbox::stopApplication() {
     if (restoreDisplay) {
         mem_.setScreenMode(targetHiRes);
         qd_.setHiResMode(targetHiRes);
+    } else if (mem_.indexedColorMode()) {
+        mem_.setDisplayMode(mem_.screenWidth(), mem_.screenHeight(), 1);
+        qd_.syncResolution();
     }
+    // Always restore standard Mac 8-bit system CLUT, origin (0,0), and unclipped port on 68k app exit
+    MacRGB16 sysClut[256];
+    int sysCount = 0;
+    ColorQD::fillStandardMacCLUT(8, sysClut, sysCount);
+    uint32_t sysRgba[256];
+    for (int i = 0; i < 256; ++i) {
+        if (i < sysCount) {
+            sysRgba[i] = detail::packRGBA(
+                static_cast<uint8_t>(sysClut[i].r >> 8),
+                static_cast<uint8_t>(sysClut[i].g >> 8),
+                static_cast<uint8_t>(sysClut[i].b >> 8));
+        } else {
+            sysRgba[i] = detail::packRGBA(0, 0, 0);
+        }
+    }
+    mem_.setClutRGBA(sysRgba);
+    mem_.markVramDirty();
+    qd_.setOrigin(0, 0);
+    qd_.resetClip();
+    qd_.setForeColor({0, 0, 0});
+    qd_.setBackColor({255, 255, 255});
 }
 
 const std::deque<TrapLogEntry>& Toolbox::trapLog() const {

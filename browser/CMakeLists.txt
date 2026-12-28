@@ -117,18 +117,22 @@ else()
 endif()
 
 # =========================================================================
-# Reusable `macweb_core` Library (Zero 68k CPU / ImGui / Desktop dependency!)
+# Reusable `macweb_core` Library (Browser engine in browser/src/ + shared QD)
 # =========================================================================
 add_library(macweb_core STATIC
     "${CLASSICMAC_ROOT}/src/memory.cpp"
     "${CLASSICMAC_ROOT}/src/fonts.cpp"
     "${CLASSICMAC_ROOT}/src/quickdraw.cpp"
-    "${CLASSICMAC_ROOT}/src/mac_toolbox_ui.cpp"
-    "${CLASSICMAC_ROOT}/src/ui_widget_adapter.cpp"
-    "${CLASSICMAC_ROOT}/src/http_client.cpp"
-    "${CLASSICMAC_ROOT}/src/web_engine.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/mac_toolbox_ui.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ui_widget_adapter.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/http_client.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/web_engine.cpp"
 )
-target_include_directories(macweb_core PUBLIC "${CLASSICMAC_ROOT}/src" PRIVATE "${STB_INC_DIR}")
+target_include_directories(macweb_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CLASSICMAC_ROOT}/src"
+    PRIVATE "${STB_INC_DIR}"
+)
 target_link_libraries(macweb_core PUBLIC litehtml qjs)
 target_compile_definitions(macweb_core PUBLIC
     MACWEB_NETWORK_MODE=${MACWEB_NET_MODE_DEF}
@@ -167,13 +171,13 @@ endif()
 if(MACWEB_REAL_MACOS)
     # Retro68 PowerPC Classic Mac OS application (.bin / .dsk via add_application when available)
     if(COMMAND add_application)
-        add_application(macweb "${CMAKE_CURRENT_SOURCE_DIR}/ppc_macos_main.cpp")
+        add_application(macweb "${CMAKE_CURRENT_SOURCE_DIR}/src/ppc_macos_main.cpp")
     else()
-        add_executable(macweb "${CMAKE_CURRENT_SOURCE_DIR}/ppc_macos_main.cpp")
+        add_executable(macweb "${CMAKE_CURRENT_SOURCE_DIR}/src/ppc_macos_main.cpp")
     endif()
     target_link_libraries(macweb PRIVATE macweb_core)
 elseif(MACWEB_HEADLESS_ONLY)
-    add_executable(macweb "${CMAKE_CURRENT_SOURCE_DIR}/macweb_main.cpp")
+    add_executable(macweb "${CMAKE_CURRENT_SOURCE_DIR}/src/macweb_main.cpp")
     target_include_directories(macweb PRIVATE "${STB_INC_DIR}")
     target_link_libraries(macweb PRIVATE macweb_core)
     target_compile_definitions(macweb PRIVATE MACWEB_HEADLESS_ONLY=1)
@@ -223,7 +227,11 @@ else()
         FetchContent_MakeAvailable(sdl2)
     endif()
 
-    add_executable(macweb "${CMAKE_CURRENT_SOURCE_DIR}/macweb_main.cpp")
+    set(MACWEB_APP_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/macweb_main.cpp")
+    if(WIN32)
+        list(APPEND MACWEB_APP_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/resources/macweb.rc")
+    endif()
+    add_executable(macweb ${MACWEB_APP_SOURCES})
     target_include_directories(macweb PRIVATE "${STB_INC_DIR}")
     target_link_libraries(macweb PRIVATE macweb_core SDL2::SDL2-static)
     target_compile_definitions(macweb PRIVATE SDL_MAIN_HANDLED)

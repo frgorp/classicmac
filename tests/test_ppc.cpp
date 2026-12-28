@@ -1,6 +1,7 @@
 #include "ppc.h"
 #include "pef_loader.h"
 #include "ppc_toolbox.h"
+#include "ppc_demo_apps.h"
 #include "web_engine.h"
 #include "memory.h"
 #include "quickdraw.h"
@@ -9766,6 +9767,137 @@ TEST(PPCToolboxTest, PPCPack6IUGetIntlAndDateTimePStringsCFM) {
     call("IUTimePString", {sampleSecs, 1u, outP});
     std::string tSec = mem.readPString(outP);
     EXPECT_GT(tSec.size(), tNoSec.size());
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCExitRestoresColorClutDepthResolutionAndGamma) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(1024, 684, 1);
+    PPCToolbox tb(mem, cpu, qd);
+
+    // Snapshot clean standard Mac II system CLUT entry 0 (white) & 100
+    const uint32_t stdClut0 = mem.clutRGBA()[0];
+    const uint32_t stdClut100 = mem.clutRGBA()[100];
+
+    // Launch a simple guest PPC app that switches into 8-bit indexed mode, mutates CLUT & origin
+    std::vector<uint8_t> dataFork;
+    ResourceFork rsrc;
+    ASSERT_TRUE(buildBouncePPCApp(dataFork, rsrc));
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("ClutMutator", dataFork, rsrc, err, nullptr)) << err;
+    qd.setDisplayMode(640, 480, 8);
+    ASSERT_TRUE(mem.indexedColorMode());
+    mem.setClutEntry(0, 0x11, 0x22, 0x33);
+    mem.setClutEntry(100, 0xAA, 0x55, 0x00);
+    qd.setOrigin(37, 49);
+    qd.setForeColor({200, 10, 20});
+    qd.setBackColor({10, 20, 30});
+
+    tb.stopApplication();
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(mem.indexedColorMode());
+    EXPECT_EQ(mem.screenWidth(), 1024u);
+    EXPECT_EQ(mem.screenHeight(), 684u);
+    EXPECT_EQ(mem.clutRGBA()[0], stdClut0);
+    EXPECT_EQ(mem.clutRGBA()[100], stdClut100);
+    EXPECT_EQ(qd.state().origin.h, 0);
+    EXPECT_EQ(qd.state().origin.v, 0);
+    EXPECT_EQ(qd.state().foreColor.r, 0u);
+    EXPECT_EQ(qd.state().backColor.r, 255u);
+
+    // Also verify ExitToShell restores state cleanly
+    ASSERT_TRUE(tb.launchApplication("ClutMutator2", dataFork, rsrc, err, nullptr)) << err;
+    qd.setDisplayMode(640, 480, 8);
+    mem.setClutEntry(0, 0x44, 0x55, 0x66);
+    uint32_t exitTV = 0;
+    tb.registerImportStub("InterfaceLib", "ExitToShell", nullptr, &exitTV);
+    cpu.callTVector(exitTV, nullptr, 0u);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(mem.indexedColorMode());
+    EXPECT_EQ(mem.screenWidth(), 1024u);
+    EXPECT_EQ(mem.screenHeight(), 684u);
+    EXPECT_EQ(mem.clutRGBA()[0], stdClut0);
+}
+
+TEST(PPCToolboxTest, PPCDemoWindowsCenteredAt1024x684And1920x1080) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+
+    qd.setDisplayMode(1024, 684, 1);
+    ASSERT_TRUE(tb.launchDemo("snake-ppc", err)) << err;
+    for (int i = 0; i < 4; ++i) tb.tickFrame(5000000u);
+    EXPECT_EQ(qd.state().origin.h, 216); // (1024 - 592) / 2
+    EXPECT_EQ(qd.state().origin.v, 134); // 20 + (664 - 436) / 2
+    tb.stopApplication();
+    EXPECT_EQ(mem.screenWidth(), 1024u);
+    EXPECT_EQ(mem.screenHeight(), 684u);
+
+    qd.setDisplayMode(1920, 1080, 1);
+    ASSERT_TRUE(tb.launchDemo("reversi-ppc", err)) << err;
+    for (int i = 0; i < 4; ++i) tb.tickFrame(5000000u);
+    EXPECT_EQ(qd.state().origin.h, 664); // (1920 - 592) / 2
+    EXPECT_EQ(qd.state().origin.v, 332); // 20 + (1060 - 436) / 2
+    tb.stopApplication();
+    EXPECT_EQ(mem.screenWidth(), 1920u);
+    EXPECT_EQ(mem.screenHeight(), 1080u);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCModularDemoDispatchSmoke) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+
+    EXPECT_FALSE(launchModularPPCDemo(tb, "nonexistent-ppc", err));
+    EXPECT_FALSE(err.empty());
+
+    const char* kIds[] = {"bounce-ppc", "quickdraw-ppc", "cube3d-ppc", "maze3d-ppc", "snake-ppc"};
+    for (const char* id : kIds) {
+        err.clear();
+        ASSERT_TRUE(launchModularPPCDemo(tb, id, err)) << id << ": " << err;
+        for (int i = 0; i < 3; ++i) tb.tickFrame(5000000u);
+        EXPECT_TRUE(tb.isAppRunning()) << id;
+        EXPECT_FALSE(tb.isAppCrashed()) << id;
+        EXPECT_TRUE(tb.missingImports().empty()) << id;
+        tb.stopApplication();
+    }
+}
+
+TEST(PPCToolboxTest, PPCCenteredDemoPreserves640x480AndCentersSynthAt1024x684) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+
+    // 640x480 keeps classic (24, 34) origin for 592x436 arcade demos
+    qd.setDisplayMode(640, 480, 8);
+    ASSERT_TRUE(tb.launchDemo("snake-ppc", err)) << err;
+    for (int i = 0; i < 4; ++i) tb.tickFrame(5000000u);
+    EXPECT_EQ(qd.state().origin.h, 24);
+    EXPECT_EQ(qd.state().origin.v, 34);
+    tb.stopApplication();
+
+    // 560x380 Synth window centers cleanly at 1024x684 -> (232, 162)
+    qd.setDisplayMode(1024, 684, 1);
+    ASSERT_TRUE(tb.launchDemo("synth-ppc", err)) << err;
+    for (int i = 0; i < 4; ++i) tb.tickFrame(5000000u);
+    EXPECT_EQ(qd.state().origin.h, 232);
+    EXPECT_EQ(qd.state().origin.v, 162);
+    tb.stopApplication();
+    EXPECT_FALSE(mem.indexedColorMode());
     EXPECT_TRUE(tb.missingImports().empty());
 }
 

@@ -10,13 +10,18 @@ BUILD_MACWEB_WIN64 ?= build-macweb-win64
 BUILD_MACWEB_PPC   ?= build-macweb-ppc
 BUILD_MACWEB_M68K  ?= build-macweb-m68k-linux
 BUILD_MACWEB_PPCL  ?= build-macweb-ppc-linux
+BUILD_MACPAINT_LINUX   ?= build-macpaint-linux
+BUILD_MACPAINT_WIN64   ?= build-macpaint-win64
+BUILD_SIMPLETEXT_LINUX ?= build-simpletext-linux
+BUILD_SIMPLETEXT_WIN64 ?= build-simpletext-win64
 MACWEB_PROXY_URL   ?= http://127.0.0.1:8080
 MACWEB_MODE        ?= STANDALONE
 MACWEB_WIDGETS     ?= TOOLBOX_EMU
 JOBS               ?= $(shell nproc 2>/dev/null || echo 4)
 
 .PHONY: all linux win64 macweb-linux macweb-proxy macweb-win64 macweb-ppc \
-        macweb-m68k-linux macweb-ppc-linux test check-all clean
+        macweb-m68k-linux macweb-ppc-linux macpaint-linux macpaint-win64 \
+        simpletext-linux simpletext-win64 apps test check-all clean
 
 all: linux win64
 
@@ -82,12 +87,38 @@ macweb-ppc-linux:
 	$(CMAKE) --build $(BUILD_MACWEB_PPCL) -j$(JOBS)
 	@file $(BUILD_MACWEB_PPCL)/macweb
 
+# Standalone Classic Mac Apps (split out of OS core into apps/)
+macpaint-linux:
+	$(CMAKE) -S apps/macpaint -B $(BUILD_MACPAINT_LINUX) -DCMAKE_BUILD_TYPE=Release
+	$(CMAKE) --build $(BUILD_MACPAINT_LINUX) -j$(JOBS)
+	@ls -lh $(BUILD_MACPAINT_LINUX)/macpaint
+
+macpaint-win64:
+	$(CMAKE) -S apps/macpaint -B $(BUILD_MACPAINT_WIN64) -DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-mingw64.cmake
+	$(CMAKE) --build $(BUILD_MACPAINT_WIN64) -j$(JOBS)
+	@ls -lh $(BUILD_MACPAINT_WIN64)/macpaint.exe
+
+simpletext-linux:
+	$(CMAKE) -S apps/simpletext -B $(BUILD_SIMPLETEXT_LINUX) -DCMAKE_BUILD_TYPE=Release
+	$(CMAKE) --build $(BUILD_SIMPLETEXT_LINUX) -j$(JOBS)
+	@ls -lh $(BUILD_SIMPLETEXT_LINUX)/simpletext
+
+simpletext-win64:
+	$(CMAKE) -S apps/simpletext -B $(BUILD_SIMPLETEXT_WIN64) -DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-mingw64.cmake
+	$(CMAKE) --build $(BUILD_SIMPLETEXT_WIN64) -j$(JOBS)
+	@ls -lh $(BUILD_SIMPLETEXT_WIN64)/simpletext.exe
+
+apps: macpaint-linux macpaint-win64 simpletext-linux simpletext-win64
+
 test: linux
 	$(CTEST) --test-dir $(BUILD_LINUX) --output-on-failure
 
-# Full multi-platform release verification matrix (Linux x64, Win64, m68k BE, PowerPC BE + tests)
-check-all: test macweb-linux macweb-proxy win64 macweb-win64 macweb-m68k-linux macweb-ppc-linux
+# Full multi-platform release verification matrix (Linux x64, Win64, m68k BE, PowerPC BE + standalone apps + tests)
+check-all: test macweb-linux macweb-proxy win64 macweb-win64 macweb-m68k-linux macweb-ppc-linux apps
 
 clean:
 	rm -rf $(BUILD_LINUX) $(BUILD_WIN64) $(BUILD_MACWEB_LINUX) $(BUILD_MACWEB_PROXY) \
-		$(BUILD_MACWEB_WIN64) $(BUILD_MACWEB_PPC) $(BUILD_MACWEB_M68K) $(BUILD_MACWEB_PPCL) build
+		$(BUILD_MACWEB_WIN64) $(BUILD_MACWEB_PPC) $(BUILD_MACWEB_M68K) $(BUILD_MACWEB_PPCL) \
+		$(BUILD_MACPAINT_LINUX) $(BUILD_MACPAINT_WIN64) $(BUILD_SIMPLETEXT_LINUX) $(BUILD_SIMPLETEXT_WIN64) build

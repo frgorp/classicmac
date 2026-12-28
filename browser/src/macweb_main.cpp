@@ -6,6 +6,7 @@
 #include "ui_widget_adapter.h"
 #include "http_client.h"
 #include "web_engine.h"
+#include "macweb_icon.h"
 
 #if !defined(MACWEB_HEADLESS_ONLY)
 #  include <SDL.h>
@@ -827,6 +828,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
         return 1;
+    }
+    // Apply clean-room Classic MacWeb 64x64 RGBA window icon
+    {
+        SDL_Surface* iconSurf = SDL_CreateRGBSurfaceFrom(
+            const_cast<uint8_t*>(macweb_icon::kRGBA),
+            macweb_icon::kWidth, macweb_icon::kHeight, 32,
+            macweb_icon::kWidth * 4,
+            0x000000FFu, 0x0000FF00u, 0x00FF0000u, 0xFF000000u);
+        if (iconSurf) {
+            SDL_SetWindowIcon(win, iconSurf);
+            SDL_FreeSurface(iconSurf);
+        }
     }
 
     SDL_GLContext glCtx = SDL_GL_CreateContext(win);

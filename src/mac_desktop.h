@@ -318,7 +318,7 @@ public:
     const std::vector<MountedVolume>& mountedVolumes() const { return mountedVolumes_; }
     bool isContextMenuOpen() const { return contextMenu_.open; }
     int desktopPattern() const { return deskPatternIdx_; }
-    void setDesktopPattern(int idx) { deskPatternIdx_ = ((idx % 16) + 16) % 16; useCustomDesktopPattern_ = false; useDesktopPatternPreset_ = false; render(); }
+    void setDesktopPattern(int idx) { deskPatternIdx_ = ((idx % 16) + 16) % 16; useCustomDesktopPattern_ = false; useDesktopPatternPreset_ = false; wallpaper_.clear(); wallpaperCacheKey_.clear(); render(); }
     bool isUsingCustomDesktopPattern() const { return useCustomDesktopPattern_; }
     std::string customDesktopPatternHex() const;
     bool setCustomDesktopPatternHex(const std::string& hex);
@@ -910,6 +910,23 @@ public:
     bool setDesktopPatternPresetByName(const std::string& name);
     bool isUsingDesktopPatternPreset() const { return useDesktopPatternPreset_; }
 
+    // Mac OS 7.5.5 Centered Window Placement (menu bar + title bar + Control Strip aware)
+    MacPoint centeredWindowPos(int w, int h, int cascadeIdx = 0) const;
+
+    // Mac OS 7.5.5 Desktop Pictures / Wallpapers (6 clean-room procedural presets + custom image)
+    static constexpr int wallpaperPresetCount() { return 7; }
+    static const char* wallpaperPresetIdAt(int idx);
+    static const char* wallpaperPresetNameAt(int idx);
+    const std::string& wallpaper() const { return wallpaper_; }
+    const std::string& wallpaperMode() const { return wallpaperMode_; }
+    bool setWallpaper(const std::string& idOrPath);
+    void setWallpaperMode(const std::string& mode);
+    void clearWallpaper();
+    bool isUsingWallpaper() const { return !wallpaper_.empty() && wallpaper_ != "none"; }
+    int desktopPatternsTab() const { return patternsTab_; }
+    void setDesktopPatternsTab(int tab);
+    int wallpaperBrowserIndex() const { return wallpaperBrowserIdx_; }
+
     // Mac OS 7.5.5 Speech Control Panel (PlainTalk Voice, Speaking Rate & Talking Alerts)
     void openSpeechPanel();
     int speechRateWpm() const { return speechRate_; }
@@ -1091,6 +1108,8 @@ public:
     std::function<void()> onRequestMountHostFolder;
     std::function<void(bool)> onRequestImmersiveMode;
     std::function<void(int, int)> onRequestResolution;
+    std::function<std::string()> onBrowseWallpaperImage;
+    std::function<void()> onAppExited;
 
 private:
     Memory& mem_;
@@ -1469,10 +1488,26 @@ private:
     std::string windowColorName_ = "Platinum";
     bool windowShadeSoundEnabled_ = true;
 
-    // Desktop Patterns Gallery state
+    // Desktop Patterns Gallery & Wallpapers state
     bool useDesktopPatternPreset_ = false;
     int desktopPatternPresetIdx_ = 0;
     int patternBrowserIdx_ = 0;
+    int patternsTab_ = 0; // 0 = Patterns, 1 = Wallpapers
+    int wallpaperBrowserIdx_ = 0;
+    std::string wallpaper_;
+    std::string wallpaperMode_ = "fill";
+    std::vector<uint8_t> wallpaperCache_;
+    std::string wallpaperCacheKey_;
+    int wallpaperCacheW_ = 0;
+    int wallpaperCacheH_ = 0;
+    std::vector<uint8_t> customWallpaperRGB_;
+    int customWallpaperW_ = 0;
+    int customWallpaperH_ = 0;
+    std::string customWallpaperPath_;
+    bool appDisplaySaved_ = false;
+    int savedAppDisplayW_ = 512;
+    int savedAppDisplayH_ = 342;
+    bool savedAppColorMode_ = true;
     bool confirmEmptyTrash_ = true;
 
     // Speech control panel state
@@ -1760,6 +1795,12 @@ private:
     void closeWindow(int id);
 
     // Rendering helpers
+    void saveAppDisplayMode();
+    void restoreDesktopColors();
+    bool loadCustomWallpaperImage(const std::string& path);
+    void rebuildWallpaperCacheIfNeeded();
+    void renderWallpaperBackground(int16_t topY);
+    void renderWallpaperPreview(const MacRect& rect, int presetIdx, const std::string& mode);
     void renderBootScreen();
     void renderShutDownScreen();
     void renderDesktopBackground();

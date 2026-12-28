@@ -138,10 +138,10 @@ Convenience `Makefile` shortcuts from the repository root:
 
 HTML form controls (`<input>`, `<button>`, `<textarea>`, checkboxes, radios) and standalone browser chrome do **not** hardcode widget drawing. Instead they go through two layers:
 
-1. **Pluggable Widget Adapter (`src/ui_widget_adapter.h` / `IWidgetFramework`)**:
+1. **Pluggable Widget Adapter (`browser/src/ui_widget_adapter.h` / `IWidgetFramework`)**:
    - `MacToolboxWidgetAdapter` (`-DMACWEB_WIDGET_BACKEND=TOOLBOX_EMU`, default)
    - `QuickDrawFlatWidgetAdapter` (`-DMACWEB_WIDGET_BACKEND=QD_FLAT`)
    - Swap at runtime via `web.setWidgetBackend(...)` or plug in any custom subclass via `web.setWidgetFramework(std::make_unique<MyAdapter>())`.
-2. **Mac OS Toolkit Emulation (`src/mac_toolbox_ui.h` / `.cpp`)**:
+2. **Mac OS Toolkit Emulation (`browser/src/mac_toolbox_ui.h` / `.cpp`)**:
    - Emulates Apple's Inside Macintosh **Control Manager** (`NewControl`, `DisposeControl`, `SetControlValue`, `GetControlValue`, `HiliteControl`, `TestControl`, `Draw1Control`) and **TextEdit** (`TENew`, `TEDispose`, `TESetText`, `TEGetText`, `TEActivate`, `TEDeactivate`, `TEKey`, `TEClick`, `TEUpdate`).
-   - Because `macweb_main.cpp` and `MacToolboxWidgetAdapter` program against these exact Classic Mac Toolbox records and functions, `browser/ppc_macos_main.cpp` reuses the same structure directly against real PowerPC Mac OS `<Controls.h>` + `<TextEdit.h>` + `<QDOffscreen.h>` + `<OpenTransport.h>`.
+   - Because `browser/src/macweb_main.cpp` and `MacToolboxWidgetAdapter` program against these exact Classic Mac Toolbox records and functions, `browser/src/ppc_macos_main.cpp` reuses the same structure directly against real PowerPC Mac OS `<Controls.h>` + `<TextEdit.h>` + `<QDOffscreen.h>` + `<OpenTransport.h>`.

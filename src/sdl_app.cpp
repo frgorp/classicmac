@@ -1,4 +1,5 @@
 #include "sdl_app.h"
+#include "app_icon.h"
 #include "file_dialog.h"
 #include "mem_inspector.h"
 
@@ -595,6 +596,19 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     desktop_.onRequestImmersiveMode = [this](bool active) {
         setImmersiveMode(active);
     };
+    desktop_.onBrowseWallpaperImage = []() -> std::string {
+        auto res = nativeOpenFileDialog("Choose Classic Mac Desktop Wallpaper Image",
+                                        "Images", "*.png *.jpg *.jpeg *.bmp");
+        return (res.nativeAvailable && res.accepted) ? res.path : std::string{};
+    };
+    desktop_.onAppExited = [this]() {
+        texDirty_ = true;
+        if (window_ && autoFitResolution_ && !immersiveMode_) {
+            int cw = 0, ch = 0;
+            SDL_GetWindowSize(window_, &cw, &ch);
+            syncAutoFitResolution(cw, ch);
+        }
+    };
     if (!opts_.sharedDir.empty()) {
         hostVolumeDir_ = opts_.sharedDir;
     }
@@ -713,6 +727,9 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     desktop_.setPlayBootChimeEnabled(cfg.playBootChime);
     desktop_.setGuestAccessEnabled(cfg.guestAccessEnabled);
     desktop_.setExtraUsers(cfg.extraUsers);
+    // [desktop] Classic Mac wallpapers & scaling mode
+    if (!cfg.wallpaper.empty()) desktop_.setWallpaper(cfg.wallpaper);
+    if (!cfg.wallpaperMode.empty()) desktop_.setWallpaperMode(cfg.wallpaperMode);
     desktop_.reset(opts_.fastBoot);
     lastAlertVolume_ = desktop_.alertVolume();
     // Classic Mac Screen Saver preferences ([screensaver] in classicmac.ini; defaults when absent)
@@ -1224,9 +1241,13 @@ void ClassicMacApp::applyDisplayResolution(int width, int height, bool resizeWin
     }
 }
 
+bool ClassicMacApp::currentAppNeedsAspectLock() const {
+    return desktop_.isRunning68kApp() || desktop_.isRunningPPCApp();
+}
+
 void ClassicMacApp::syncAutoFitResolution(int winW, int winH) {
     if (!autoFitResolution_ || immersiveMode_) return;
-    if (desktop_.isRunning68kApp() || desktop_.isRunningPPCApp()) return;
+    if (currentAppNeedsAspectLock()) return;
     int pad = bezel_ ? 24 : 0;
     int targetW = std::clamp((winW - pad) & ~1, 512, static_cast<int>(MAX_DISPLAY_WIDTH));
     int targetH = std::clamp(winH - menuBarH_ - statusBarH_ - pad, 342, static_cast<int>(MAX_DISPLAY_HEIGHT));
@@ -1452,6 +1473,8 @@ void ClassicMacApp::saveConfigNow(bool showNotice) {
     cfg.playBootChime = desktop_.playBootChimeEnabled();
     cfg.guestAccessEnabled = desktop_.guestAccessEnabled();
     cfg.extraUsers = desktop_.extraUsers();
+    cfg.wallpaper = desktop_.wallpaper();
+    cfg.wallpaperMode = desktop_.wallpaperMode();
 
     if (cfg.saveToFile(configPath_)) {
         if (showNotice) alertMsg_ = "Saved settings to " + configPath_;
@@ -4422,6 +4445,21 @@ int ClassicMacApp::run() {
     if (!window_) {
         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
         return 1;
+    }
+    {
+#if SDL_BYTEORDER == SDL_BIG_ENDIAN
+        const uint32_t rmask = 0xFF000000u, gmask = 0x00FF0000u, bmask = 0x0000FF00u, amask = 0x000000FFu;
+#else
+        const uint32_t rmask = 0x000000FFu, gmask = 0x0000FF00u, bmask = 0x00FF0000u, amask = 0xFF000000u;
+#endif
+        SDL_Surface* iconSurf = SDL_CreateRGBSurfaceFrom(
+            const_cast<uint8_t*>(classicmac_icon::kRGBA),
+            classicmac_icon::kWidth, classicmac_icon::kHeight, 32,
+            classicmac_icon::kWidth * 4, rmask, gmask, bmask, amask);
+        if (iconSurf) {
+            SDL_SetWindowIcon(window_, iconSurf);
+            SDL_FreeSurface(iconSurf);
+        }
     }
     SDL_SetWindowMinimumSize(window_, 512, 390);
 

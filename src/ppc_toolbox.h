@@ -755,6 +755,13 @@ private:
     bool     balloonShowing_ = false;
     std::string lastSpokenText_;
     std::unordered_map<uint32_t, bool> speechChannels_;
+    bool     hasSavedDesktopState_ = false;
+    int      savedDesktopW_ = 640;
+    int      savedDesktopH_ = 480;
+    int      savedDesktopDepth_ = 1;
+    bool     savedColorMode_ = true;
+    bool     centerDemoWindows_ = false;
+    void     restoreDesktopStateOnExit();
 
     // Initialization & registration
     void initHandlerTable();
