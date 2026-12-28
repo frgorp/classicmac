@@ -209,6 +209,14 @@ bool EmulatorConfig::parseString(const std::string& content) {
         if (section == "startup") {
             if (key.rfind("item_", 0) == 0 && !val.empty()) startupItems.push_back(val);
         }
+        if (section == "sound") {
+            if (key == "alert_sound_name" && !val.empty()) alertSoundName = val;
+        }
+        if (section == "appearance") {
+            if (key == "highlight_color" && !val.empty()) highlightColorName = val;
+            else if (key == "window_color" && !val.empty()) windowColorName = val;
+            else if (key == "windowshade_sound") windowShadeSound = parseBool(val, windowShadeSound);
+        }
         if (section == "screensaver") {
             if (key == "screensaver_mode" || key == "mode") {
                 if (val == "paper_planes" || val == "starfield" || val == "bouncing_macs") screensaver_mode = val;
@@ -349,7 +357,13 @@ std::string EmulatorConfig::serialize() const {
     for (size_t i = 0; i < startupItems.size(); ++i) {
         oss << "item_" << i << " = " << startupItems[i] << "\n";
     }
-    oss << "\n[bookmarks]\n";
+    oss << "\n[sound]\n"
+        << "alert_sound_name = " << alertSoundName << "\n"
+        << "\n[appearance]\n"
+        << "highlight_color = " << highlightColorName << "\n"
+        << "window_color = " << windowColorName << "\n"
+        << "windowshade_sound = " << (windowShadeSound ? "true" : "false") << "\n"
+        << "\n[bookmarks]\n";
     for (size_t i = 0; i < bookmarks.size(); ++i) {
         oss << "bookmark_" << i << " = " << bookmarks[i].first << "|" << bookmarks[i].second << "\n";
     }

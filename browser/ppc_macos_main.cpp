@@ -198,7 +198,7 @@ static ClassicMenus setupClassicMenus() {
     InsertMenu(mFile, 0);
 
     MenuHandle mEdit = NewMenu(kMenuEdit, tEdit);
-    addMenuStr(mEdit, "Cut/X;Copy/C;Paste/V;Select All/A;(-;Find.../F;Find Next/G;Find Previous");
+    addMenuStr(mEdit, "Cut/X;Copy/C;Paste/V;Select All/A;(-;Find.../F;Find Next/G;Find Previous;(-;Copy Page URL");
     InsertMenu(mEdit, 0);
 
     MenuHandle mView = NewMenu(kMenuView, tView);
@@ -871,6 +871,12 @@ int main() {
             } else if (item == 8) {
                 if (web.findMatchCount() > 0) web.findPrev();
                 else openFindBar();
+            } else if (item == 10) {
+                const std::string& curUrl = web.currentUrl();
+                if (!curUrl.empty()) {
+                    ZeroScrap();
+                    PutScrap(static_cast<long>(curUrl.size()), 0x54455854UL, curUrl.data());
+                }
             } else if (findActive) {
                 if (item == 1) { TECut(teFind); web.findInPage(getFindText()); }
                 else if (item == 2) TECopy(teFind);
@@ -1359,6 +1365,25 @@ int main() {
                         if (shift && (ch == 'r' || ch == 'R')) {
                             web.toggleReaderMode();
                             syncCurrentTabMeta();
+                            needRedraw = true;
+                            break;
+                        }
+                        if (shift && (ch == 'c' || ch == 'C')) {
+                            const std::string& curUrl = web.currentUrl();
+                            if (!curUrl.empty()) {
+                                ZeroScrap();
+                                PutScrap(static_cast<long>(curUrl.size()), 0x54455854UL, curUrl.data());
+                            }
+                            needRedraw = true;
+                            break;
+                        }
+                        if (ch == 'l' || ch == 'L') {
+                            web.blurFocusedInput();
+                            TEDeactivate(teFind);
+                            findActive = false;
+                            TEActivate(teUrl);
+                            TESetSelect(0, (*teUrl)->teLength, teUrl);
+                            urlActive = true;
                             needRedraw = true;
                             break;
                         }

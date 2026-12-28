@@ -119,6 +119,14 @@ struct EmulatorConfig {
     // [startup] (Mac OS 7.5.5 Startup Items auto-launched on normal boot)
     std::vector<std::string> startupItems;
 
+    // [sound] (Alert Sound name matching Monitors & Sound / SimpleSound)
+    std::string alertSoundName = "Sosumi";
+
+    // [appearance] (Mac OS 7.5.5 Color control panel & WindowShade click sound)
+    std::string highlightColorName = "Sky Blue"; // "Sky Blue" | "Lavender" | "Gold" | "Mint" | "Rose" | "Graphite"
+    std::string windowColorName = "Platinum";    // "Platinum" | "Classic Blue" | "Sage" | "Warm Gold" | "Lilac"
+    bool windowShadeSound = true;
+
     // [sharing] (Mac OS 7.5.5 Sharing Setup control panel)
     std::string owner_name = "Macintosh User";
     std::string macintosh_name = "Macintosh";

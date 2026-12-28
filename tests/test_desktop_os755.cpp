@@ -5811,5 +5811,146 @@ TEST_F(DesktopOS755Fixture, Cube3DPPCLauncherIntegration) {
     desktop.render();
 }
 
+TEST_F(DesktopOS755Fixture, ColorControlPanelHighlightWindowTintAndPersistence) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // Open via Control Panels -> General -> Color... (lx=148..200, ly=246..263)
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    desktop.onMouseDown(cp->rect.left + 174, cp->rect.top + 255, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 174, cp->rect.top + 255);
+    const DeskWindow* col = findTopWin(desktop);
+    ASSERT_NE(col, nullptr);
+    EXPECT_EQ(col->kind, DeskWinKind::ColorCP);
+    EXPECT_EQ(desktop.highlightColorName(), "Sky Blue");
+    EXPECT_EQ(desktop.windowColorName(), "Platinum");
+    EXPECT_TRUE(desktop.windowShadeSoundEnabled());
+
+    // Click Highlight swatch #2 ("Gold") and Window swatch #2 ("Sage")
+    int hw = (col->rect.width() - 54) / 6;
+    int goldX = 22 + 2 * (hw + 2) + hw / 2;
+    desktop.onMouseDown(col->rect.left + goldX, col->rect.top + 82, false, false, false);
+    desktop.onMouseUp(col->rect.left + goldX, col->rect.top + 82);
+    EXPECT_EQ(desktop.highlightColorName(), "Gold");
+    EXPECT_EQ(desktop.highlightColorRGB().r, 255);
+    EXPECT_EQ(desktop.highlightColorRGB().g, 228);
+
+    int ww = (col->rect.width() - 52) / 5;
+    int sageX = 22 + 2 * (ww + 2) + ww / 2;
+    desktop.onMouseDown(col->rect.left + sageX, col->rect.top + 150, false, false, false);
+    desktop.onMouseUp(col->rect.left + sageX, col->rect.top + 150);
+    EXPECT_EQ(desktop.windowColorName(), "Sage");
+
+    // Toggle WindowShade sound off
+    desktop.onMouseDown(col->rect.left + 80, col->rect.top + 250, false, false, false);
+    desktop.onMouseUp(col->rect.left + 80, col->rect.top + 250);
+    EXPECT_FALSE(desktop.windowShadeSoundEnabled());
+    desktop.render();
+
+    // Persistence round-trip under [appearance]
+    EmulatorConfig cfg;
+    cfg.highlightColorName = desktop.highlightColorName();
+    cfg.windowColorName = desktop.windowColorName();
+    cfg.windowShadeSound = desktop.windowShadeSoundEnabled();
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[appearance]"), std::string::npos);
+    EXPECT_NE(ini.find("highlight_color = Gold"), std::string::npos);
+    EXPECT_NE(ini.find("window_color = Sage"), std::string::npos);
+    EXPECT_NE(ini.find("windowshade_sound = false"), std::string::npos);
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.highlightColorName, "Gold");
+    EXPECT_EQ(loaded.windowColorName, "Sage");
+    EXPECT_FALSE(loaded.windowShadeSound);
+}
+
+TEST_F(DesktopOS755Fixture, AlertSoundSelectorPersistenceAndPreview) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // Open Control Panels -> Monitors & Sound tab
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    desktop.onMouseDown(cp->rect.left + 158, cp->rect.top + 11, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 158, cp->rect.top + 11);
+
+    // Click "Indigo" button (x=214..308, y=226..244)
+    desktop.onMouseDown(cp->rect.left + 260, cp->rect.top + 235, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 260, cp->rect.top + 235);
+    EXPECT_EQ(desktop.alertSound(), "indigo");
+
+    // Persistence round-trip under [sound]
+    EmulatorConfig cfg;
+    cfg.alertSoundName = "Indigo";
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[sound]"), std::string::npos);
+    EXPECT_NE(ini.find("alert_sound_name = Indigo"), std::string::npos);
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.alertSoundName, "Indigo");
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, AboutThisMacintoshLiveMemoryPartitionBars) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // Select MacWeb 7.5 (OS) -> Get Info -> customize Preferred memory to 2,048 K
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    desktop.onMouseDown(hd->rect.left + 36, hd->rect.top + 46, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 36, hd->rect.top + 46);
+    desktop.onKeyDown('i', 0x22, false, true);
+    desktop.setGetInfoMemory(1024, 2048);
+
+    // Open MacWeb 7.5 and SimpleText, then inspect About This Macintosh memory report
+    clickAppleMenuItem(desktop, 2);
+    clickAppleMenuItem(desktop, 7);
+    clickAppleMenuItem(desktop, 0); // About This Macintosh...
+    const DeskWindow* ab = findTopWin(desktop);
+    ASSERT_NE(ab, nullptr);
+    EXPECT_EQ(ab->kind, DeskWinKind::AboutMac);
+
+    MemoryReport rep = desktop.computeMemoryReport();
+    EXPECT_EQ(rep.builtInK, 8192u);
+    bool sawWeb = false, sawText = false;
+    uint32_t webAlloc = 0;
+    for (const auto& e : rep.entries) {
+        if (e.name == "MacWeb 7.5") { sawWeb = true; webAlloc = e.allocK; }
+        if (e.name == "SimpleText") sawText = true;
+    }
+    EXPECT_TRUE(sawWeb);
+    EXPECT_TRUE(sawText);
+    EXPECT_EQ(webAlloc, 2048u); // Reflects custom Get Info Preferred partition!
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, PlasmaPPCLauncherIntegration) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    bool plasmaOnHD = false;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "Plasma & Fire (PPC)") plasmaOnHD = true;
+    }
+    EXPECT_TRUE(plasmaOnHD);
+
+    desktop.launchBuiltin68kApp("plasma-ppc");
+    EXPECT_EQ(desktop.lastBuiltinPPCRequest(), "plasma-ppc");
+    if (desktop.isRunningPPCApp()) desktop.ppcToolbox().stopApplication();
+    desktop.render();
+}
+
 } // namespace
 } // namespace mac

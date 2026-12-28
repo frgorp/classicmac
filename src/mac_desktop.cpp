@@ -1261,6 +1261,7 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     hdItems_.push_back(mkHD("Synth (PPC)",      3, "ppc:synth",      fourCC("APPL"), fourCC("SNTH"), 163840, false));
     hdItems_.push_back(mkHD("Life (PPC)",       3, "ppc:life",       fourCC("APPL"), fourCC("LIFE"), 131072, false));
     hdItems_.push_back(mkHD("3D Solid (PPC)",   3, "ppc:cube3d",     fourCC("APPL"), fourCC("CU3D"), 131072, false));
+    hdItems_.push_back(mkHD("Plasma & Fire (PPC)", 3, "ppc:plasma",  fourCC("APPL"), fourCC("PLSM"), 131072, false));
 
     webUrlInput_ = "about:home";
     webUrlCursor_ = webUrlInput_.size();
@@ -1483,6 +1484,8 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             return hi ? MacRect{76, 48, 388, 496} : MacRect{26, 26, 334, 474};
         case DeskWinKind::StartupItems:
             return hi ? MacRect{96, 520, 376, 892} : MacRect{36, 70, 316, 442};
+        case DeskWinKind::ColorCP:
+            return hi ? MacRect{64, 34, 376, 466} : MacRect{28, 36, 332, 468};
         case DeskWinKind::Calculator: {
             int16_t cw = calcTapeOpen_ ? 312 : 126;
             return {66, 330, 260, static_cast<int16_t>(330 + cw)};
@@ -1908,7 +1911,8 @@ bool MacDesktop::launchBuiltin68kApp(const std::string& id) {
         id == "graphcalc-ppc" || id == "graphcalc" ||
         id == "raytrace-ppc" || id == "raytrace" || id == "raytracer-ppc" || id == "raytracer" ||
         id == "synth-ppc" || id == "synth" || id == "life-ppc" || id == "life" ||
-        id == "cube3d-ppc" || id == "cube3d" || id == "3d-ppc") {
+        id == "cube3d-ppc" || id == "cube3d" || id == "3d-ppc" ||
+        id == "plasma-ppc" || id == "plasma") {
         return launchBuiltinPPCApp(id);
     }
     bootPhase_ = 2;
@@ -2019,6 +2023,25 @@ bool MacDesktop::launchBuiltinPPCApp(const std::string& id) {
             showToast("Launched PowerPC native 32-bit 3D Solid Renderer (PPC).");
         } else {
             showToast(err.empty() ? "Failed to launch 3D Solid (PPC)." : ("3D Solid (PPC): " + err));
+        }
+        return ok;
+    }
+    if (id == "plasma-ppc" || id == "plasma") {
+        lastPPCRequest_ = "plasma-ppc";
+        bootPhase_ = 2;
+        if (tb_.isAppRunning()) tb_.stopApplication();
+        ppcTb_.setAudio(tb_.audio());
+        ppcTb_.setWebEngine(&tb_.webEngine());
+        if (!vfsPersistDir_.empty()) {
+            ppcTb_.vfs().setHostPersistDir(vfsPersistDir_);
+        }
+        std::string err;
+        bool ok = ppcTb_.launchDemo("plasma-ppc", err);
+        if (ok) {
+            recordRecentApp({"Plasma & Fire (PPC)", "builtin_ppc", "plasma-ppc", -1, -1, -1});
+            showToast("Launched PowerPC native 32-bit Plasma & Fire (PPC).");
+        } else {
+            showToast(err.empty() ? "Failed to launch Plasma & Fire (PPC)." : ("Plasma & Fire (PPC): " + err));
         }
         return ok;
     }
@@ -3517,6 +3540,9 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
         case DeskWinKind::StartupItems:
             renderStartupItems(w);
             break;
+        case DeskWinKind::ColorCP:
+            renderColorPanel(w);
+            break;
     }
 
     qd_.resetClip();
@@ -4008,7 +4034,7 @@ void MacDesktop::renderTeachText(const DeskWindow& w, bool active) {
             if (inSel && y >= 16 && y - ascent <= visBottom) {
                 MacRect hl = {static_cast<int16_t>(y - ascent), static_cast<int16_t>(x),
                               static_cast<int16_t>(y + 3), static_cast<int16_t>(x + 5)};
-                if (qd_.colorMode()) qd_.fillRectRGB(hl, {176, 210, 255});
+                if (qd_.colorMode()) qd_.fillRectRGB(hl, highlightColorRGB());
                 else qd_.fillRect(hl, QuickDraw::PAT_BLACK);
             }
             x = 8;
@@ -4025,7 +4051,7 @@ void MacDesktop::renderTeachText(const DeskWindow& w, bool active) {
                 MacRect hl = {static_cast<int16_t>(y - ascent), static_cast<int16_t>(x),
                               static_cast<int16_t>(y + 3), static_cast<int16_t>(x + cw)};
                 if (qd_.colorMode()) {
-                    qd_.fillRectRGB(hl, {176, 210, 255});
+                    qd_.fillRectRGB(hl, highlightColorRGB());
                     qd_.state().txMode = srcOr;
                 } else {
                     qd_.fillRect(hl, QuickDraw::PAT_BLACK);
@@ -4253,7 +4279,7 @@ void MacDesktop::renderNotePad(const DeskWindow& w, bool active) {
             MacRect hl = {static_cast<int16_t>(y - 8), static_cast<int16_t>(x),
                           static_cast<int16_t>(y + 2), static_cast<int16_t>(x + cw)};
             if (qd_.colorMode()) {
-                qd_.fillRectRGB(hl, {176, 210, 255});
+                qd_.fillRectRGB(hl, highlightColorRGB());
                 qd_.state().txMode = srcOr;
             } else {
                 qd_.fillRect(hl, QuickDraw::PAT_BLACK);
@@ -4351,7 +4377,7 @@ void MacDesktop::renderStickies(const DeskWindow& w, bool active) {
                 MacRect hl = {static_cast<int16_t>(y - 8), static_cast<int16_t>(x),
                               static_cast<int16_t>(y + 2), static_cast<int16_t>(x + cw)};
                 if (qd_.colorMode()) {
-                    qd_.fillRectRGB(hl, {176, 210, 255});
+                    qd_.fillRectRGB(hl, highlightColorRGB());
                     qd_.state().txMode = srcOr;
                 } else {
                     qd_.fillRect(hl, QuickDraw::PAT_BLACK);
@@ -5321,10 +5347,11 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
 
         qd_.state().txFont = FONT_GENEVA;
         char dispInfo[96];
-        std::snprintf(dispInfo, sizeof(dispInfo), "7.5.5 | %dx%d %s | 8 MB",
+        std::snprintf(dispInfo, sizeof(dispInfo), "%dx%d %s | 8 MB",
                       qd_.screenWidth(), qd_.screenHeight(),
                       qd_.colorMode() ? "Color" : "Mono");
         qd_.drawStringAt(14, 258, dispInfo);
+        qd_.drawButton({246, 148, 263, 200}, "Color...", false);
         qd_.drawButton({246, 204, 263, 280}, "Numbers...", false);
         qd_.drawButton({246, 286, 263, 354}, "TCP/IP...", false);
         qd_.drawButton({246, 360, 263, static_cast<int16_t>(std::min(width - 10, 436))}, "Energy...", false);
@@ -5404,14 +5431,15 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
         std::snprintf(vbuf, sizeof(vbuf), "%d/7", alertVolume_);
         qd_.drawStringAt(284, 191, vbuf);
 
-        // 5 Classic System 7.5.5 Alert Sound buttons
+        // 6 Classic System 7.5.5 Alert Sound buttons
         struct SoundBtn { const char* id; const char* label; int x0, y0, x1, y1; };
-        static const SoundBtn kSounds[5] = {
+        static const SoundBtn kSounds[6] = {
             {"simple_beep", "Simple Beep", 14,  204, 108, 222},
             {"sosumi",      "Sosumi",      114, 204, 208, 222},
             {"quack",       "Quack",       214, 204, 308, 222},
             {"wild_eep",    "Wild Eep",    14,  226, 108, 244},
             {"droplet",     "Droplet",     114, 226, 208, 244},
+            {"indigo",      "Indigo",      214, 226, 308, 244},
         };
         for (const auto& sb : kSounds) {
             MacRect br = {static_cast<int16_t>(sb.y0), static_cast<int16_t>(sb.x0),
@@ -5428,6 +5456,7 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
             qd_.drawCenteredString(br, sb.label);
             qd_.state().txMode = srcOr;
         }
+        qd_.drawButton({226, 318, 244, static_cast<int16_t>(std::min(width - 10, 436))}, "Color...", false);
     } else if (controlPanelTab_ == 2) {
         // Tab 2: Memory & Processor (Turbo vs 16 MHz + Auto / PowerPC / 68k)
         MemoryReport rep = computeMemoryReport();
@@ -5520,22 +5549,39 @@ MemoryReport MacDesktop::computeMemoryReport() const {
         rep.entries.push_back({name, allocK, std::min(usedK, allocK), false});
     };
 
+    auto metaPrefK = [&](const std::string& hdName, uint32_t fallbackK) -> uint32_t {
+        std::string key = "HD:" + hdName;
+        auto it = itemMeta_.find(key);
+        if (it != itemMeta_.end() && it->second.prefMemK >= 128u) return it->second.prefMemK;
+        return fallbackK;
+    };
+
     for (const auto& w : windows_) {
         switch (w.kind) {
             case DeskWinKind::WebBrowser:
-                addUniqueApp("MacWeb 7.5", 1536u, 1120u + std::min<uint32_t>(320u, static_cast<uint32_t>(tb_.webEngine().loadedImageCount()) * 24u));
+                addUniqueApp("MacWeb 7.5", metaPrefK("MacWeb 7.5 (OS)", 1536u),
+                             1120u + std::min<uint32_t>(320u, static_cast<uint32_t>(tb_.webEngine().loadedImageCount()) * 24u));
                 break;
             case DeskWinKind::MacPaint:
-                addUniqueApp("MacPaint", 512u, 340u);
+                addUniqueApp("MacPaint", metaPrefK("MacPaint", 512u), 340u);
                 break;
             case DeskWinKind::TeachText:
-                addUniqueApp("SimpleText", 384u, 224u + static_cast<uint32_t>(textDoc_.size() / 1024u));
+                addUniqueApp("SimpleText", metaPrefK("SimpleText", 384u), 224u + static_cast<uint32_t>(textDoc_.size() / 1024u));
                 break;
             case DeskWinKind::Stickies:
                 addUniqueApp("Stickies", 256u, 148u);
                 break;
             case DeskWinKind::FindFile:
                 addUniqueApp("Find File", 320u, 192u);
+                break;
+            case DeskWinKind::ControlPanel:
+            case DeskWinKind::ColorCP:
+            case DeskWinKind::NumbersCP:
+            case DeskWinKind::EnergySaver:
+            case DeskWinKind::SharingSetup:
+            case DeskWinKind::TcpIp:
+            case DeskWinKind::LabelsCP:
+                addUniqueApp("Control Panels", 256u, 144u);
                 break;
             case DeskWinKind::Calculator:
             case DeskWinKind::NotePad:
@@ -5615,14 +5661,34 @@ void MacDesktop::renderAboutMac(const DeskWindow& w) {
         MacRect usedBar  = {static_cast<int16_t>(rowY + 1), static_cast<int16_t>(barX + 1),
                             static_cast<int16_t>(rowY + 10), static_cast<int16_t>(barX + usedW)};
         if (qd_.colorMode()) {
-            qd_.fillRectRGB(outerBar, e.isSystem ? RGBColor{164, 194, 240} : RGBColor{188, 212, 244});
-            qd_.fillRectRGB(usedBar,  e.isSystem ? RGBColor{ 44,  92, 192} : RGBColor{ 64, 128, 204});
+            RGBColor sysFill = e.isSystem ? RGBColor{44, 92, 192} : RGBColor{52, 150, 108};
+            RGBColor sysBg = e.isSystem ? RGBColor{164, 194, 240} : RGBColor{194, 226, 212};
+            qd_.fillRectRGB(outerBar, sysBg);
+            qd_.fillRectRGB(usedBar, sysFill);
         } else {
             qd_.fillRect(outerBar, QuickDraw::PAT_LTGRAY);
             qd_.fillRect(usedBar, QuickDraw::PAT_BLACK);
         }
         qd_.frameRect(outerBar);
         rowY += 18;
+    }
+
+    // Subtle legend footer inside the partition box
+    if (listBox.bottom - listBox.top >= 110) {
+        int ly = listBox.bottom - 14;
+        qd_.state().txFont = FONT_GENEVA;
+        if (qd_.colorMode()) {
+            qd_.fillRectRGB({static_cast<int16_t>(ly - 7), static_cast<int16_t>(listBox.left + 10),
+                             static_cast<int16_t>(ly + 1), static_cast<int16_t>(listBox.left + 20)}, {44, 92, 192});
+            qd_.frameRect({static_cast<int16_t>(ly - 7), static_cast<int16_t>(listBox.left + 10),
+                           static_cast<int16_t>(ly + 1), static_cast<int16_t>(listBox.left + 20)});
+            qd_.drawStringAt(static_cast<int16_t>(listBox.left + 24), static_cast<int16_t>(ly), "In Use");
+            qd_.fillRectRGB({static_cast<int16_t>(ly - 7), static_cast<int16_t>(listBox.left + 72),
+                             static_cast<int16_t>(ly + 1), static_cast<int16_t>(listBox.left + 82)}, {194, 226, 212});
+            qd_.frameRect({static_cast<int16_t>(ly - 7), static_cast<int16_t>(listBox.left + 72),
+                           static_cast<int16_t>(ly + 1), static_cast<int16_t>(listBox.left + 82)});
+            qd_.drawStringAt(static_cast<int16_t>(listBox.left + 86), static_cast<int16_t>(ly), "Allocated Partition");
+        }
     }
 
     int16_t okL = static_cast<int16_t>((width - 78) / 2);
@@ -7769,9 +7835,11 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
                     // Iconic Mac OS 7.5.5 WindowShade: double-click title bar to roll up / unroll!
                     fw->shaded = !fw->shaded;
                     windowShadeSoundCount_++;
-                    if (auto* aud = tb_.audio()) {
-                        aud->playTone(fw->shaded ? 420.0f : 240.0f, 0.025f, 0.10f);
-                        aud->playTone(fw->shaded ? 240.0f : 420.0f, 0.025f, 0.08f);
+                    if (windowShadeSoundEnabled_) {
+                        if (auto* aud = tb_.audio()) {
+                            aud->playTone(fw->shaded ? 420.0f : 240.0f, 0.025f, 0.10f);
+                            aud->playTone(fw->shaded ? 240.0f : 420.0f, 0.025f, 0.08f);
+                        }
                     }
                     showToast(fw->shaded ? "WindowShade: collapsed window." : "WindowShade: expanded window.");
                 } else {
@@ -7953,6 +8021,9 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
                 break;
             case DeskWinKind::StartupItems:
                 handleStartupItemsClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::ColorCP:
+                handleColorPanelClick(*fw, lx, ly);
                 break;
         }
         render();
@@ -9530,7 +9601,8 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         handleTcpIpKey(ascii);
     } else if (tw->kind == DeskWinKind::LabelsCP) {
         handleLabelsPanelKey(ascii);
-    } else if (tw->kind == DeskWinKind::NumbersCP || tw->kind == DeskWinKind::StartupItems) {
+    } else if (tw->kind == DeskWinKind::NumbersCP || tw->kind == DeskWinKind::StartupItems ||
+               tw->kind == DeskWinKind::ColorCP) {
         if (ascii == 27) closeWindow(tw->id);
     } else if (tw->kind == DeskWinKind::FinderFolder) {
         if ((ascii == '\r' || ascii == '\n') && tw->selectedItem >= 0) {
@@ -11013,7 +11085,7 @@ void MacDesktop::renderSingleLineFieldText(const std::string& text, size_t curso
             MacRect hl = {static_cast<int16_t>(box.top + 2), static_cast<int16_t>(x),
                           static_cast<int16_t>(box.bottom - 2), static_cast<int16_t>(x + cw)};
             if (qd_.colorMode()) {
-                qd_.fillRectRGB(hl, {176, 210, 255});
+                qd_.fillRectRGB(hl, highlightColorRGB());
                 qd_.state().txMode = srcOr;
             } else {
                 qd_.fillRect(hl, QuickDraw::PAT_BLACK);
@@ -11393,6 +11465,10 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
             }
             return;
         }
+        if (lx >= 148 && lx <= 200 && ly >= 246 && ly <= 263) {
+            openColorPanel();
+            return;
+        }
         if (lx >= 204 && lx <= 280 && ly >= 246 && ly <= 263) {
             openNumbersPanel();
             return;
@@ -11440,15 +11516,20 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
             playAlertSound();
             return;
         }
-        // 5 Classic System 7.5.5 Alert Sound buttons
+        // 6 Classic System 7.5.5 Alert Sound buttons
         struct SoundHit { const char* id; int x0, y0, x1, y1; };
-        static const SoundHit kSoundHits[5] = {
+        static const SoundHit kSoundHits[6] = {
             {"simple_beep", 14,  204, 108, 222},
             {"sosumi",      114, 204, 208, 222},
             {"quack",       214, 204, 308, 222},
             {"wild_eep",    14,  226, 108, 244},
             {"droplet",     114, 226, 208, 244},
+            {"indigo",      214, 226, 308, 244},
         };
+        if (lx >= 318 && lx <= 436 && ly >= 226 && ly <= 244) {
+            openColorPanel();
+            return;
+        }
         for (const auto& sh : kSoundHits) {
             if (lx >= sh.x0 && lx <= sh.x1 && ly >= sh.y0 && ly <= sh.y1) {
                 setAlertSound(sh.id);
@@ -15175,6 +15256,7 @@ static std::vector<LauncherTileSpec> launcherTilesForTab(int tab) {
         out.push_back({"Synth (PPC)",    "ppc:synth",      3});
         out.push_back({"Life (PPC)",     "ppc:life",       3});
         out.push_back({"3D Solid (PPC)", "ppc:cube3d",     3});
+        out.push_back({"Plasma & Fire",  "ppc:plasma",     3});
     } else { // Utilities
         out.push_back({"Control Panels", "controlpanel", 0});
         out.push_back({"Extensions Mgr", "extmgr",       0});
@@ -21377,6 +21459,185 @@ bool MacDesktop::reopenClosedWebTab() {
     showToast("Reopened tab: " + restored.title);
     dirty_ = true;
     return true;
+}
+
+// =========================================================================
+// Sprint 21: Color Control Panel (Highlight & Window Tint + WindowShade Sound)
+// =========================================================================
+
+struct NamedRGB { const char* name; RGBColor rgb; };
+
+static const NamedRGB kHighlightColors[6] = {
+    {"Sky Blue",  {176, 210, 255}},
+    {"Lavender",  {214, 192, 255}},
+    {"Gold",      {255, 228, 146}},
+    {"Mint",      {174, 238, 198}},
+    {"Rose",      {255, 192, 208}},
+    {"Graphite",  {202, 206, 214}},
+};
+
+static const NamedRGB kWindowColors[5] = {
+    {"Platinum",     {224, 226, 238}},
+    {"Classic Blue", {194, 212, 242}},
+    {"Sage",         {198, 224, 204}},
+    {"Warm Gold",    {238, 226, 194}},
+    {"Lilac",        {224, 208, 242}},
+};
+
+void MacDesktop::openColorPanel() {
+    openOrFocusWindow(DeskWinKind::ColorCP, "Color", defaultRectForKind(DeskWinKind::ColorCP));
+}
+
+void MacDesktop::setHighlightColorName(const std::string& name) {
+    for (const auto& c : kHighlightColors) {
+        if (name == c.name) { highlightColorName_ = c.name; dirty_ = true; return; }
+    }
+}
+
+RGBColor MacDesktop::highlightColorRGB() const {
+    for (const auto& c : kHighlightColors) {
+        if (highlightColorName_ == c.name) return c.rgb;
+    }
+    return kHighlightColors[0].rgb;
+}
+
+void MacDesktop::setWindowColorName(const std::string& name) {
+    for (const auto& c : kWindowColors) {
+        if (name == c.name) { windowColorName_ = c.name; dirty_ = true; return; }
+    }
+}
+
+RGBColor MacDesktop::windowColorRGB() const {
+    for (const auto& c : kWindowColors) {
+        if (windowColorName_ == c.name) return c.rgb;
+    }
+    return kWindowColors[0].rgb;
+}
+
+void MacDesktop::renderColorPanel(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, windowColorRGB());
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    // Header rainbow badge
+    for (int i = 0; i < 6; ++i) {
+        MacRect stripe = {static_cast<int16_t>(10 + i * 4), 14, static_cast<int16_t>(14 + i * 4), 42};
+        if (qd_.colorMode()) qd_.fillRectRGB(stripe, kHighlightColors[i].rgb);
+        else qd_.fillRect(stripe, (i & 1) ? QuickDraw::PAT_BLACK : QuickDraw::PAT_LTGRAY);
+    }
+    qd_.frameRect({10, 14, 34, 42});
+    qd_.state().txFont = FONT_CHICAGO;
+    if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
+    qd_.drawStringAt(52, 22, "Color");
+    qd_.setForeColor({0, 0, 0});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(52, 35, "Highlight Color, Window Tint & WindowShade Sound");
+
+    MacRect card = {44, 12, static_cast<int16_t>(height - 40), static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) qd_.fillRectRGB(card, {250, 251, 255});
+    else qd_.fillRect(card, QuickDraw::PAT_WHITE);
+    qd_.frameRect(card);
+
+    // 1. Highlight Color swatches (6)
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(22, 62, "Highlight Color:  " + highlightColorName_);
+    int hw = (width - 54) / 6;
+    for (int i = 0; i < 6; ++i) {
+        int x0 = 22 + i * (hw + 2);
+        MacRect sw = {70, static_cast<int16_t>(x0), 96, static_cast<int16_t>(x0 + hw - 2)};
+        if (qd_.colorMode()) qd_.fillRectRGB(sw, kHighlightColors[i].rgb);
+        else qd_.fillRect(sw, QuickDraw::PAT_LTGRAY);
+        bool sel = (highlightColorName_ == kHighlightColors[i].name);
+        qd_.frameRect(sw);
+        if (sel) {
+            qd_.frameRect({68, static_cast<int16_t>(x0 - 2), 98, static_cast<int16_t>(x0 + hw)});
+        }
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawCenteredString({98, static_cast<int16_t>(x0 - 4), 112, static_cast<int16_t>(x0 + hw + 2)}, kHighlightColors[i].name);
+    }
+
+    // 2. Window Color tint swatches (5)
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(22, 130, "Window Color:  " + windowColorName_);
+    int ww = (width - 52) / 5;
+    for (int i = 0; i < 5; ++i) {
+        int x0 = 22 + i * (ww + 2);
+        MacRect sw = {138, static_cast<int16_t>(x0), 162, static_cast<int16_t>(x0 + ww - 2)};
+        if (qd_.colorMode()) qd_.fillRectRGB(sw, kWindowColors[i].rgb);
+        else qd_.fillRect(sw, QuickDraw::PAT_WHITE);
+        bool sel = (windowColorName_ == kWindowColors[i].name);
+        qd_.frameRect(sw);
+        if (sel) {
+            qd_.frameRect({136, static_cast<int16_t>(x0 - 2), 164, static_cast<int16_t>(x0 + ww)});
+        }
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawCenteredString({164, static_cast<int16_t>(x0 - 4), 178, static_cast<int16_t>(x0 + ww + 2)}, kWindowColors[i].name);
+    }
+
+    // 3. Live Sample Text Highlight & Mini Window Bar Preview
+    MacRect pv = {184, 22, 232, static_cast<int16_t>(width - 22)};
+    if (qd_.colorMode()) qd_.fillRectRGB(pv, windowColorRGB());
+    else qd_.fillRect(pv, QuickDraw::PAT_LTGRAY);
+    qd_.frameRect(pv);
+    // Mini titlebar strip
+    qd_.fillRect({185, 23, 198, static_cast<int16_t>(width - 23)}, QuickDraw::PAT_WHITE);
+    for (int yy = 187; yy <= 195; yy += 2) {
+        qd_.moveTo(26, static_cast<int16_t>(yy)); qd_.lineTo(static_cast<int16_t>(width - 26), static_cast<int16_t>(yy));
+    }
+    MacRect hlSample = {204, 34, 222, static_cast<int16_t>(width - 34)};
+    qd_.fillRect(hlSample, QuickDraw::PAT_WHITE);
+    qd_.frameRect(hlSample);
+    const char* samplePrefix = "Sample:  ";
+    const char* sampleMid = "Highlighted classic text";
+    int sx0 = 40 + BitmapFonts::stringWidth(FONT_GENEVA, samplePrefix) - 1;
+    int sx1 = sx0 + BitmapFonts::stringWidth(FONT_GENEVA, sampleMid) + 2;
+    MacRect selBand = {206, static_cast<int16_t>(sx0), 220, static_cast<int16_t>(sx1)};
+    if (qd_.colorMode()) qd_.fillRectRGB(selBand, highlightColorRGB());
+    else qd_.fillRect(selBand, QuickDraw::PAT_LTGRAY);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(40, 217, "Sample:  Highlighted classic text  preview");
+
+    // 4. WindowShade mechanical sound toggle
+    qd_.drawCheckbox(22, 246, "Play sound on WindowShade collapse/expand", windowShadeSoundEnabled_);
+
+    qd_.drawButton({static_cast<int16_t>(height - 32), static_cast<int16_t>(width - 88),
+                    static_cast<int16_t>(height - 10), static_cast<int16_t>(width - 14)}, "OK", true);
+}
+
+void MacDesktop::handleColorPanelClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+
+    if (ly >= 68 && ly <= 112) {
+        int hw = (width - 54) / 6;
+        for (int i = 0; i < 6; ++i) {
+            int x0 = 22 + i * (hw + 2);
+            if (lx >= x0 && lx <= x0 + hw - 2) {
+                setHighlightColorName(kHighlightColors[i].name);
+                return;
+            }
+        }
+    }
+    if (ly >= 136 && ly <= 178) {
+        int ww = (width - 52) / 5;
+        for (int i = 0; i < 5; ++i) {
+            int x0 = 22 + i * (ww + 2);
+            if (lx >= x0 && lx <= x0 + ww - 2) {
+                setWindowColorName(kWindowColors[i].name);
+                return;
+            }
+        }
+    }
+    if (ly >= 242 && ly <= 262 && lx >= 18 && lx <= width - 20) {
+        setWindowShadeSoundEnabled(!windowShadeSoundEnabled_);
+        return;
+    }
+    if (ly >= height - 32 && ly <= height - 10 && lx >= width - 88 && lx <= width - 14) {
+        closeWindow(w.id);
+    }
 }
 
 } // namespace mac

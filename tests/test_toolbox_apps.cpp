@@ -8924,5 +8924,376 @@ TEST(ToolboxAppsTest, PBCatSearchPBSetCatInfoAndFSpOpenRF68k) {
     EXPECT_NE(mem.readPString(at(CS5_NAME)), "AlphaDoc");
 }
 
+TEST(ToolboxAppsTest, GWorldUpdateStateAndMultiDepthCopyBits68k) {
+    // Verifies Sprint 21:
+    // NewGWorld/GetGWorldPixMap/GetPixBaseAddr/GetPixRowBytes/PixMap32Bit,
+    // LockPixels/UnlockPixels/AllowPurgePixels/NoPurgePixels/GetPixelsState/SetPixelsState,
+    // multi-depth offscreen<->offscreen and offscreen->screen CopyBits (32->16->8->1, 32->screen),
+    // and UpdateGWorld with stretchPix (16->32) and clipPix + cross-depth conversion (32->16).
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t R16 = -20, R32 = -28;
+    constexpr int16_t GW1 = -36, GW8 = -40, GW16 = -44, GW32 = -48;
+    constexpr int16_t E1 = -52, E8 = -54, E16 = -56, E32 = -58;
+    constexpr int16_t PM1 = -64, PM8 = -68, PM16 = -72, PM32 = -76;
+    constexpr int16_t BASE1 = -80, BASE8 = -84, BASE16 = -88, BASE32 = -92, BASE32_S = -96, BASE32_16 = -100;
+    constexpr int16_t RB16 = -104, RB32 = -108, IS32_16 = -110, IS32_32 = -112;
+    constexpr int16_t ST_LOCK = -116, ST_PURGE = -120, ST_NOPURGE = -124, ST_UNLK = -128, ST_SET = -132;
+    constexpr int16_t UPD_STRETCH = -136, UPD_DEPTH = -140;
+    constexpr int16_t PX16_COPY = -144, PX8_COPY = -148, PX1_COPY = -152, PX32_STRETCH = -156, PX16_UPD = -160;
+    constexpr int16_t SCR_PORT = -164;
+    constexpr int16_t WIN = -340;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+    a.trap(0xA912);
+    a.moveW_imm_a5(0, R16 + 0); a.moveW_imm_a5(0, R16 + 2); a.moveW_imm_a5(16, R16 + 4); a.moveW_imm_a5(16, R16 + 6);
+    a.moveW_imm_a5(0, R32 + 0); a.moveW_imm_a5(0, R32 + 2); a.moveW_imm_a5(32, R32 + 4); a.moveW_imm_a5(32, R32 + 6);
+
+    auto newGW = [&](int16_t gwOff, int16_t depth, int16_t errOff) {
+        a.clrW_to_sp(); a.pea_a5(gwOff); a.moveW_imm_to_sp(depth); a.pea_a5(R16);
+        a.clrL_to_sp(); a.clrL_to_sp(); a.clrL_to_sp();
+        a.moveL_imm_d(0x00160000u, 0); a.trap(0xAB1D);
+        a.moveW_from_sp(0); a.moveW_d_a5(0, errOff);
+    };
+    auto getPM = [&](int16_t gwOff, int16_t pmOff) {
+        a.clrL_to_sp(); a.moveL_a5_to_sp(gwOff);
+        a.moveL_imm_d(0x00040017u, 0); a.trap(0xAB1D);
+        a.moveL_from_sp(0); a.moveL_d_a5(0, pmOff);
+    };
+    auto getBase = [&](int16_t pmOff, int16_t baseOff) {
+        a.clrL_to_sp(); a.moveL_a5_to_sp(pmOff);
+        a.moveL_imm_d(0x0004000Fu, 0); a.trap(0xAB1D);
+        a.moveL_from_sp(0); a.moveL_d_a5(0, baseOff);
+    };
+
+    newGW(GW1, 1, E1); newGW(GW8, 8, E8); newGW(GW16, 16, E16); newGW(GW32, 32, E32);
+    getPM(GW1, PM1); getPM(GW8, PM8); getPM(GW16, PM16); getPM(GW32, PM32);
+    getBase(PM1, BASE1); getBase(PM8, BASE8); getBase(PM16, BASE16); getBase(PM32, BASE32);
+
+    // GetPixRowBytes & PixMap32Bit
+    a.clrL_to_sp(); a.moveL_a5_to_sp(PM16); a.moveL_imm_d(0x00040018u, 0); a.trap(0xAB1D); a.moveL_from_sp(0); a.moveL_d_a5(0, RB16);
+    a.clrL_to_sp(); a.moveL_a5_to_sp(PM32); a.moveL_imm_d(0x00040018u, 0); a.trap(0xAB1D); a.moveL_from_sp(0); a.moveL_d_a5(0, RB32);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(PM16); a.moveL_imm_d(0x00040016u, 0); a.trap(0xAB1D); a.moveW_from_sp(0); a.moveW_d_a5(0, IS32_16);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(PM32); a.moveL_imm_d(0x00040016u, 0); a.trap(0xAB1D); a.moveW_from_sp(0); a.moveW_d_a5(0, IS32_32);
+
+    // Pixels state lifecycle on PM32
+    a.clrW_to_sp(); a.moveL_a5_to_sp(PM32); a.moveL_imm_d(0x00040001u, 0); a.trap(0xAB1D); a.tstW_from_sp(); // LockPixels
+    a.clrL_to_sp(); a.moveL_a5_to_sp(PM32); a.moveL_imm_d(0x0004000Du, 0); a.trap(0xAB1D); a.moveL_from_sp(0); a.moveL_d_a5(0, ST_LOCK);
+    a.moveL_a5_to_sp(PM32); a.moveL_imm_d(0x0004000Bu, 0); a.trap(0xAB1D); // AllowPurgePixels
+    a.clrL_to_sp(); a.moveL_a5_to_sp(PM32); a.moveL_imm_d(0x0004000Du, 0); a.trap(0xAB1D); a.moveL_from_sp(0); a.moveL_d_a5(0, ST_PURGE);
+    a.moveL_a5_to_sp(PM32); a.moveL_imm_d(0x0004000Cu, 0); a.trap(0xAB1D); // NoPurgePixels
+    a.clrL_to_sp(); a.moveL_a5_to_sp(PM32); a.moveL_imm_d(0x0004000Du, 0); a.trap(0xAB1D); a.moveL_from_sp(0); a.moveL_d_a5(0, ST_NOPURGE);
+    a.moveL_a5_to_sp(PM32); a.moveL_imm_d(0x00040002u, 0); a.trap(0xAB1D); // UnlockPixels
+    a.clrL_to_sp(); a.moveL_a5_to_sp(PM32); a.moveL_imm_d(0x0004000Du, 0); a.trap(0xAB1D); a.moveL_from_sp(0); a.moveL_d_a5(0, ST_UNLK);
+    a.moveL_a5_to_sp(PM32); a.moveL_imm_to_sp(0x88u); a.moveL_imm_d(0x0008000Eu, 0); a.trap(0xAB1D); // SetPixelsState
+    a.clrL_to_sp(); a.moveL_a5_to_sp(PM32); a.moveL_imm_d(0x0004000Du, 0); a.trap(0xAB1D); a.moveL_from_sp(0); a.moveL_d_a5(0, ST_SET);
+
+    // Fill GW32 16x16 buffer with solid pure red (0x00FF0000)
+    a.moveL_a5_a(BASE32, 0);
+    a.moveL_imm_d(0x00FF0000u, 2);
+    a.moveW_imm_d(255, 1);
+    a.label("gw_fill");
+    a.emit16(0x20C2); // MOVE.L D2,(A0)+
+    a.dbra(1, "gw_fill");
+
+    // CopyBits helper: pass port+2 (PixMapHandle with high-bit 0x8000)
+    auto copyPM = [&](int16_t srcPM, int16_t dstPM, int16_t r) {
+        a.moveL_a5_a(srcPM, 0); a.emit16(0x2050); a.moveL_a_to_sp(0); // *srcPM
+        a.moveL_a5_a(dstPM, 0); a.emit16(0x2050); a.moveL_a_to_sp(0); // *dstPM
+        a.pea_a5(r); a.pea_a5(r); a.moveW_imm_to_sp(0); a.clrL_to_sp();
+        a.trap(0xA8EC);
+    };
+    copyPM(PM32, PM16, R16);
+    copyPM(PM16, PM8,  R16);
+    copyPM(PM8,  PM1,  R16);
+
+    // Read sample pixels after 32->16->8->1 chain
+    a.moveL_a5_a(BASE16, 0); a.emit16(0x3010); a.moveW_d_a5(0, PX16_COPY); // MOVE.W (A0),D0
+    a.moveL_a5_a(BASE8, 0);  a.emit16(0x1010); a.moveW_d_a5(0, PX8_COPY);  // MOVE.B (A0),D0
+    a.moveL_a5_a(BASE1, 0);  a.emit16(0x1010); a.moveW_d_a5(0, PX1_COPY);  // MOVE.B (A0),D0
+
+    // Open a window & CopyBits GW32 -> screen port (port+2 = portPixMap handle)
+    a.moveW_imm_a5(40, WIN + 0); a.moveW_imm_a5(40, WIN + 2); a.moveW_imm_a5(140, WIN + 4); a.moveW_imm_a5(140, WIN + 6);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(WIN); a.pea_pc("gw_title");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(0); a.moveL_imm_to_sp(0xFFFFFFFFu);
+    a.moveW_imm_to_sp(0x0100); a.clrL_to_sp(); a.trap(0xAA45); // _NewCWindow
+    a.moveL_from_sp(6); a.moveL_d_a5(6, SCR_PORT);
+    a.moveL_d_to_sp(6); a.trap(0xA873); // _SetPort
+    a.moveL_a5_a(PM32, 0); a.emit16(0x2050); a.moveL_a_to_sp(0);
+    a.emit16(0x2046); a.emit16(0x4868); a.emit16(2); // MOVEA.L D6,A0; PEA 2(A0)
+    a.pea_a5(R16); a.pea_a5(R16); a.moveW_imm_to_sp(0); a.clrL_to_sp();
+    a.trap(0xA8EC);
+
+    // UpdateGWorld GW32: 16x16 -> 32x32 with stretchPix (1<<29)
+    a.clrL_to_sp(); a.pea_a5(GW32); a.moveW_imm_to_sp(32); a.pea_a5(R32);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.moveL_imm_to_sp(1u << 29);
+    a.moveL_imm_d(0x00160003u, 0); a.trap(0xAB1D);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, UPD_STRETCH);
+    getPM(GW32, PM32); getBase(PM32, BASE32_S);
+    // Read pixel (30, 30) from 32x32 32-bit buffer (rowBytes = 128)
+    a.moveL_a5_a(BASE32_S, 0);
+    a.emit16(0x2B68); a.emit16(30 * 128 + 30 * 4); a.emit16(static_cast<uint16_t>(PX32_STRETCH));
+
+    // UpdateGWorld GW32: 32-bit -> 16-bit with clipPix (1<<28)
+    a.clrL_to_sp(); a.pea_a5(GW32); a.moveW_imm_to_sp(16); a.pea_a5(R32);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.moveL_imm_to_sp(1u << 28);
+    a.moveL_imm_d(0x00160003u, 0); a.trap(0xAB1D);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, UPD_DEPTH);
+    getPM(GW32, PM32); getBase(PM32, BASE32_16);
+    // Read pixel (10, 10) from 32x32 16-bit buffer (rowBytes = 64)
+    a.moveL_a5_a(BASE32_16, 0);
+    a.emit16(0x3B68); a.emit16(10 * 64 + 10 * 2); a.emit16(static_cast<uint16_t>(PX16_UPD));
+
+    // DisposeGWorld all four
+    for (int16_t gw : {GW1, GW8, GW16, GW32}) {
+        a.moveL_a5_to_sp(gw); a.moveL_imm_d(0x00040004u, 0); a.trap(0xAB1D);
+    }
+    a.trap(0xA9F4);
+
+    a.align2();
+    a.label("gw_title"); a.emitPString("GWTest"); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("GWorldS21Test", rf, err)) << err;
+    for (int f = 0; f < 6 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E1))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E8))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E16))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E32))), 0);
+    EXPECT_NE(mem.read32(at(BASE1)), 0u);
+    EXPECT_NE(mem.read32(at(BASE8)), 0u);
+    EXPECT_NE(mem.read32(at(BASE16)), 0u);
+    EXPECT_NE(mem.read32(at(BASE32)), 0u);
+    EXPECT_EQ(mem.read32(at(RB16)), 32u);
+    EXPECT_EQ(mem.read32(at(RB32)), 64u);
+    EXPECT_EQ(mem.read16(at(IS32_16)), 0x0100u); // PixMap32Bit tests 32-bit-clean addressing (pmVersion == 4)
+    EXPECT_EQ(mem.read16(at(IS32_32)), 0x0100u);
+
+    EXPECT_EQ(mem.read32(at(ST_LOCK)), 0x80u);
+    EXPECT_EQ(mem.read32(at(ST_PURGE)), 0xC0u);
+    EXPECT_EQ(mem.read32(at(ST_NOPURGE)), 0x80u);
+    EXPECT_EQ(mem.read32(at(ST_UNLK)), 0x00u);
+    EXPECT_EQ(mem.read32(at(ST_SET)), 0x88u);
+
+    // 32->16->8->1 CopyBits propagated red across every depth
+    EXPECT_EQ(mem.read16(at(PX16_COPY)) & 0x7FFFu, 0x7C00u); // RGB555 pure red
+    EXPECT_NE(mem.read8(at(PX8_COPY)), 0u);                  // non-white CLUT index
+    EXPECT_NE(mem.read8(at(PX1_COPY)), 0u);                  // black bit(s) set for red
+
+    // Screen port received copied red pixel at window (48, 48)
+    const uint8_t* cfb = qd.colorFramebuffer();
+    size_t scrIdx = static_cast<size_t>((48 * qd.screenWidth() + 48) * 3);
+    EXPECT_GT(cfb[scrIdx + 0], 200u);
+    EXPECT_LT(cfb[scrIdx + 1], 40u);
+    EXPECT_LT(cfb[scrIdx + 2], 40u);
+
+    // UpdateGWorld stretchPix (16->32) and clipPix + depth change (32->16)
+    EXPECT_EQ(mem.read32(at(UPD_STRETCH)) & ((1u << 19) | (1u << 20)), (1u << 19) | (1u << 20));
+    EXPECT_EQ(mem.read32(at(PX32_STRETCH)) & 0x00FFFFFFu, 0x00FF0000u);
+    EXPECT_EQ(mem.read32(at(UPD_DEPTH)) & ((1u << 17) | (1u << 19) | (1u << 20)),
+              (1u << 17) | (1u << 19) | (1u << 20));
+    EXPECT_EQ(mem.read16(at(PX16_UPD)) & 0x7FFFu, 0x7C00u);
+}
+
+TEST(ToolboxAppsTest, TrackControlLiveGuestActionProcSetActionAndFindControl68k) {
+    // Verifies Sprint 21:
+    // _SetCtlAction (0xA96B), _GetCtlAction (0xA96A), _FindControl (0xA96C) all 5 scrollbar parts,
+    // and _TrackControl (0xA968) with actionProc = -1 invoking guest Pascal ControlActionUPP(ctlH, partCode)
+    // live on press + hold-repeat without corrupting registers/stack.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t WINR = -20, SB = -28, WIN = -36, CTL = -40, GOT_ACT = -44, WANT_ACT = -48;
+    constexpr int16_t HIT_CTL = -52;
+    constexpr int16_t P_UP = -54, P_DN = -56, P_TH = -58, P_PD = -60, P_PU = -62;
+    constexpr int16_t FINAL_PART = -64, FINAL_VAL = -66;
+    constexpr int16_t ACT_CNT = -68, LAST_PART = -70, LAST_CTL = -76;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+    a.trap(0xA912);
+    a.moveW_imm_a5(0, ACT_CNT); a.moveW_imm_a5(0, LAST_PART);
+    a.moveL_imm_d(0, 0); a.moveL_d_a5(0, LAST_CTL);
+
+    // Open visible window {40,40,240,340}
+    a.moveW_imm_a5(40, WINR + 0); a.moveW_imm_a5(40, WINR + 2); a.moveW_imm_a5(240, WINR + 4); a.moveW_imm_a5(340, WINR + 6);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(WINR); a.pea_pc("tc_title");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(0); a.moveL_imm_to_sp(0xFFFFFFFFu);
+    a.moveW_imm_to_sp(0); a.clrL_to_sp(); a.trap(0xAA45);
+    a.moveL_from_sp(6); a.moveL_d_a5(6, WIN);
+    a.moveL_d_to_sp(6); a.trap(0xA873);
+
+    // Vertical scrollbar {10,200,170,216}, min=0, max=100, val=10
+    a.moveW_imm_a5(10, SB + 0); a.moveW_imm_a5(200, SB + 2); a.moveW_imm_a5(170, SB + 4); a.moveW_imm_a5(216, SB + 6);
+    a.clrL_to_sp(); a.moveL_d_to_sp(6); a.pea_a5(SB); a.pea_pc("tc_empty");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(10); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(100);
+    a.moveW_imm_to_sp(16); a.clrL_to_sp(); a.trap(0xA954);
+    a.moveL_from_sp(7); a.moveL_d_a5(7, CTL);
+
+    // _SetCtlAction / _GetCtlAction round-trip
+    a.lea_pc("act_proc", 0); a.moveL_a_a5(0, WANT_ACT);
+    a.moveL_d_to_sp(7); a.moveL_a_to_sp(0); a.trap(0xA96B);
+    a.clrL_to_sp(); a.moveL_d_to_sp(7); a.trap(0xA96A); a.moveL_from_sp(0); a.moveL_d_a5(0, GOT_ACT);
+
+    auto findPart = [&](int16_t lv, int16_t lh, int16_t outOff) {
+        a.clrW_to_sp();
+        a.moveL_imm_to_sp((static_cast<uint32_t>(static_cast<uint16_t>(lv)) << 16) | static_cast<uint16_t>(lh));
+        a.moveL_d_to_sp(6); a.pea_a5(HIT_CTL); a.trap(0xA96C);
+        a.moveW_from_sp(0); a.moveW_d_a5(0, outOff);
+    };
+    findPart(18,  208, P_UP); // inUpButton (20)
+    findPart(162, 208, P_DN); // inDownButton (21)
+    findPart(46,  208, P_TH); // inThumb (129) at val=10
+    findPart(125, 208, P_PD); // inPageDown (23)
+    a.moveL_d_to_sp(7); a.moveW_imm_to_sp(90); a.trap(0xA963); // _SetCtlValue(90)
+    findPart(55,  208, P_PU); // inPageUp (22) at val=90
+    a.moveL_d_to_sp(7); a.moveW_imm_to_sp(10); a.trap(0xA963); // restore val=10
+
+    // _TrackControl(ctl, {162, 208}, -1) — uses SetCtlAction callback!
+    a.clrW_to_sp(); a.moveL_d_to_sp(7);
+    a.moveL_imm_to_sp((162u << 16) | 208u);
+    a.moveL_imm_to_sp(0xFFFFFFFFu);
+    a.trap(0xA968);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, FINAL_PART);
+    a.clrW_to_sp(); a.moveL_d_to_sp(7); a.trap(0xA960); a.moveW_from_sp(0); a.moveW_d_a5(0, FINAL_VAL);
+    a.trap(0xA9F4);
+
+    // Pascal PROCEDURE MyAction(theControl: ControlHandle; partCode: Integer)
+    // Stack on entry: (SP)=retAddr(4), 4(SP)=partCode(2), 6(SP)=theControl(4)
+    a.align2();
+    a.label("act_proc");
+    a.emit16(0x526D); a.emit16(static_cast<uint16_t>(ACT_CNT));          // ADDQ.W #1,ACT_CNT(A5)
+    a.emit16(0x3B6F); a.emit16(4); a.emit16(static_cast<uint16_t>(LAST_PART)); // MOVE.W 4(SP),LAST_PART(A5)
+    a.emit16(0x2B6F); a.emit16(6); a.emit16(static_cast<uint16_t>(LAST_CTL));  // MOVE.L 6(SP),LAST_CTL(A5)
+    a.emit16(0x206F); a.emit16(6);                                       // MOVEA.L 6(SP),A0 (ctlH)
+    a.clrW_to_sp(); a.moveL_a_to_sp(0); a.trap(0xA960);                  // _GetCtlValue
+    a.moveW_from_sp(0);
+    a.emit16(0x5A40);                                                    // ADDQ.W #5,D0
+    a.moveL_a_to_sp(0); a.moveW_d_to_sp(0); a.trap(0xA963);              // _SetCtlValue
+    a.emit16(0x205F);                                                    // MOVEA.L (SP)+,A0
+    a.emit16(0x5C8F);                                                    // ADDQ.L #6,SP
+    a.emit16(0x4ED0);                                                    // JMP (A0)
+
+    a.align2();
+    a.label("tc_title"); a.emitPString("TCTest"); a.align2();
+    a.label("tc_empty"); a.emitPString(""); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("TrackCtlS21Test", rf, err)) << err;
+    // Press down on the scrollbar down arrow: global = contentRect(40,40) + local(162,208) = (202, 248)
+    tb.postMouseDown(248, 202, 0);
+    for (int f = 0; f < 16 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    tb.postMouseUp(248, 202, 0);
+    for (int f = 0; f < 6 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_EQ(mem.read32(at(GOT_ACT)), mem.read32(at(WANT_ACT)));
+    EXPECT_EQ(mem.read16(at(P_UP)), 20u);
+    EXPECT_EQ(mem.read16(at(P_DN)), 21u);
+    EXPECT_EQ(mem.read16(at(P_TH)), 129u);
+    EXPECT_EQ(mem.read16(at(P_PD)), 23u);
+    EXPECT_EQ(mem.read16(at(P_PU)), 22u);
+
+    uint16_t cnt = mem.read16(at(ACT_CNT));
+    EXPECT_GE(cnt, 2u); // press + at least one hold-repeat tick
+    EXPECT_EQ(mem.read32(at(LAST_CTL)), mem.read32(at(CTL)));
+    EXPECT_EQ(mem.read16(at(LAST_PART)), 21u);
+    EXPECT_EQ(mem.read16(at(FINAL_PART)), 21u);
+    EXPECT_EQ(mem.read16(at(FINAL_VAL)), std::min<uint16_t>(100u, static_cast<uint16_t>(10u + 5u * cnt)));
+}
+
+TEST(ToolboxAppsTest, SoundDispatchVolumeSysBeepStateStripAndTranslate24To3268k) {
+    // Verifies Sprint 21:
+    // _SoundDispatch (0xA800) SndGetSysBeepState/SndSetSysBeepState/GetDefaultOutputVolume/SetDefaultOutputVolume,
+    // _StripAddress (0xA055), and _Translate24To32 (0xA091).
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t BEEP0 = -10, BEEP1 = -12, BEEP2 = -14;
+    constexpr int16_t E_SETB0 = -16, E_SETB1 = -18, E_SETV = -20, E_GETV0 = -22, E_GETV1 = -24;
+    constexpr int16_t VOL0 = -28, VOL1 = -32;
+    constexpr int16_t STRIP_RES = -36, TRANS1 = -40, TRANS2 = -44;
+    constexpr int16_t BEEP_LIVE = -46;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+
+    // SndGetSysBeepState (0x02180008) -> 1
+    a.pea_a5(BEEP0); a.moveL_imm_d(0x02180008u, 0); a.trap(0xA800);
+    // SndSetSysBeepState(0) (0x011C0008) + read back -> 0
+    a.clrW_to_sp(); a.moveW_imm_to_sp(0); a.moveL_imm_d(0x011C0008u, 0); a.trap(0xA800);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, E_SETB0);
+    a.pea_a5(BEEP1); a.moveL_imm_d(0x02180008u, 0); a.trap(0xA800);
+    // _SysBeep while disabled
+    a.moveW_imm_to_sp(10); a.trap(0xA9C8);
+    // SndSetSysBeepState(1) + read back -> 1
+    a.clrW_to_sp(); a.moveW_imm_to_sp(1); a.moveL_imm_d(0x011C0008u, 0); a.trap(0xA800);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, E_SETB1);
+    a.pea_a5(BEEP2); a.moveL_imm_d(0x02180008u, 0); a.trap(0xA800);
+
+    // GetDefaultOutputVolume (0x022C0018) -> 0x01000100
+    a.clrW_to_sp(); a.pea_a5(VOL0); a.moveL_imm_d(0x022C0018u, 0); a.trap(0xA800);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, E_GETV0);
+    // SetDefaultOutputVolume(0x00800040) (0x02300018) + read back
+    a.clrW_to_sp(); a.moveL_imm_to_sp(0x00800040u); a.moveL_imm_d(0x02300018u, 0); a.trap(0xA800);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, E_SETV);
+    a.clrW_to_sp(); a.pea_a5(VOL1); a.moveL_imm_d(0x022C0018u, 0); a.trap(0xA800);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, E_GETV1);
+
+    // _StripAddress (0xA055) & _Translate24To32 (0xA091)
+    a.moveL_imm_d(0xAB123456u, 0); a.trap(0xA055); a.moveL_d_a5(0, STRIP_RES);
+    a.moveL_imm_d(0xFFABCDEFu, 0); a.trap(0xA091); a.moveL_d_a5(0, TRANS1);
+    a.moveL_imm_d(0x00123456u, 0); a.trap(0xA091); a.moveL_d_a5(0, TRANS2);
+    a.trap(0xA9F4);
+    (void)BEEP_LIVE;
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("SoundStripS21Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_EQ(mem.read16(at(BEEP0)), 1u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_SETB0))), 0);
+    EXPECT_EQ(mem.read16(at(BEEP1)), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_SETB1))), 0);
+    EXPECT_EQ(mem.read16(at(BEEP2)), 1u);
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_GETV0))), 0);
+    EXPECT_EQ(mem.read32(at(VOL0)), 0x01000100u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_SETV))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(E_GETV1))), 0);
+    EXPECT_EQ(mem.read32(at(VOL1)), 0x00800040u);
+
+    EXPECT_EQ(mem.read32(at(STRIP_RES)), 0x00123456u);
+    EXPECT_EQ(mem.read32(at(TRANS1)), 0x00ABCDEFu);
+    EXPECT_EQ(mem.read32(at(TRANS2)), 0x00123456u);
+}
+
 } // namespace
 } // namespace mac

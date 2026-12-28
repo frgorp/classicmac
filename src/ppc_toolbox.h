@@ -648,10 +648,13 @@ private:
         uint32_t addr = 0;
         int32_t  initialCount = 0;
         bool     active = false;
+        bool     extended = false;
         std::chrono::steady_clock::time_point startTime{};
     };
     std::unordered_map<uint32_t, PPCTMTask> tmTasks_;
     std::vector<uint32_t> vblTasks_;
+    std::vector<uint32_t> nmQueue_;
+    std::vector<uint32_t> dtQueue_;
     uint32_t sysOwnerNameHandle_ = 0;
     bool     sysResErrClear_     = false;
 
@@ -873,5 +876,11 @@ bool buildLifePPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 // flat-shaded Lambertian diffuse + specular rim rasterizer + wireframe mode into a 32-bit GWorld.
 // 4 meshes (Cube, Octahedron, Icosahedron, Torus), mouse drag trackball, +/- zoom, W/Space.
 bool buildCube3DPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
+
+// Built-in genuine 32-bit Big-Endian PowerPC Demoscene Plasma & Fire Lab (PPC):
+// 4 real-time pixel effects (Plasma, Fire, Vortex Tunnel, Metaballs) rendered directly in PPC
+// machine code into a 160x106 32-bit GWorld scaled to 576x384 via CopyBits.
+// P cycles 4 palettes (Sunset, Cyberpunk, Ocean, Emerald), Space pauses, click sparks/stirs.
+bool buildPlasmaPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 
 } // namespace mac

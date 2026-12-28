@@ -5560,3 +5560,158 @@ TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint20) {
     web.navigate("https://smoke20.classic.example/#dest", true);
     EXPECT_GT(web.scrollY(), 0);
 }
+
+TEST_F(BrowserRenderingFixture, RangeSliderDragColorPickerAndOutputElement) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s21-forms",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; }"
+        "input[type=range] { display:block; width:200px; height:20px; margin:4px 0; accent-color:#dc2626; }"
+        "input[type=color] { display:block; width:44px; height:24px; margin:4px 0; }"
+        "</style></head><body>"
+        "<input type='range' id='rng' min='0' max='100' step='10' value='20' oninput=\"window.inLog.push(this.value);document.getElementById('out').value=this.value;\" onchange=\"window.chLog.push(this.value);\">"
+        "<input type='color' id='clr' value='#e53935' oninput=\"window.clrLog.push(this.value);\">"
+        "<output id='out'>20</output>"
+        "<script>"
+        "window.inLog = []; window.chLog = []; window.clrLog = [];"
+        "var o = document.getElementById('out');"
+        "window.outInit = o.defaultValue + '|' + o.value;"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.outInit"), "20|20");
+    // Drag slider from ~50% to ~90% (row around y=10..18, width=200)
+    bool began = false;
+    for (int ry = 6; ry <= 22 && !began; ry += 4) {
+        if (web.beginTextSelection(100, ry, vp, true, false)) began = true;
+    }
+    EXPECT_TRUE(began);
+    web.updateTextSelection(180, 14);
+    web.endTextSelection();
+    web.poll();
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("Number(document.getElementById('out').value) > 50"), "true");
+    EXPECT_EQ(web.evalConsole("document.getElementById('out').defaultValue"), "20");
+    EXPECT_EQ(web.evalConsole("window.inLog.length >= 2 && window.chLog.length === 1 && window.chLog[0] === document.getElementById('out').value"), "true");
+    // Accent-color red fill on range track
+    EXPECT_TRUE(hasRGBNear(qd, 20, 4, 100, 24, 0xdc, 0x26, 0x26, 20));
+    // Click color swatch picker -> advances #e53935 -> #fb8c00 and fires input/change
+    bool clickedClr = false;
+    for (int cy = 26; cy <= 50 && !clickedClr; cy += 4) {
+        if (web.handleClick(20, cy, vp)) {
+            if (web.evalConsole("window.clrLog.length") == "1") clickedClr = true;
+        }
+    }
+    EXPECT_TRUE(clickedClr);
+    EXPECT_EQ(web.evalConsole("window.clrLog[0]"), "#fb8c00");
+}
+
+TEST_F(BrowserRenderingFixture, CssMarkerStylingScrollSnapAndScrollToBy) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s21-marker-snap",
+        "<!DOCTYPE html><html><head><style>"
+        "html, body { margin:0; padding:0; background:#ffffff; scroll-snap-type: y mandatory; }"
+        "ul { margin:0; padding:0 0 0 24px; }"
+        "li::marker { color:#dc2626; font-weight:bold; content:'>> '; }"
+        ".sec { height:320px; scroll-snap-align: start; background:#f1f5f9; }"
+        "</style></head><body>"
+        "<div class='sec'><ul><li>Alpha</li><li>Beta</li></ul></div>"
+        "<div class='sec'>Section 2</div>"
+        "<div class='sec'>Section 3</div>"
+        "</body></html>", true);
+    web.render(vp, false);
+    // Styled ::marker renders red pixels near the left edge of the list item
+    EXPECT_TRUE(hasRGBNear(qd, 16, 0, 56, 24, 0xdc, 0x26, 0x26, 20));
+    // scroll-snap-type: y mandatory snaps scrollBy(200) cleanly to section 2 (y=320)
+    web.scrollBy(200);
+    EXPECT_EQ(web.scrollY(), 320);
+    // Small scrollBy(50) snaps back to section 2 (y=320)
+    web.scrollBy(50);
+    EXPECT_EQ(web.scrollY(), 320);
+    // Direct window.scrollTo lands at 100; window.scrollBy(0, 40) hits mandatory snap (140 -> 0), scrollBy(0, 200) -> 320
+    web.evalConsole("window.scrollTo({ top: 100 });");
+    web.poll();
+    EXPECT_EQ(web.scrollY(), 100);
+    web.evalConsole("window.scrollBy(0, 40);");
+    web.poll();
+    EXPECT_EQ(web.scrollY(), 0);
+    web.evalConsole("window.scrollBy(0, 200);");
+    web.poll();
+    EXPECT_EQ(web.scrollY(), 320);
+}
+
+TEST_F(BrowserRenderingFixture, IntlCollatorPluralRulesAndSegmenter) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s21-intl",
+        "<!DOCTYPE html><html><body><script>"
+        "var colNum = new Intl.Collator('en', { numeric: true });"
+        "var sorted = ['file10', 'file2', 'file1'].sort(colNum.compare).join(',');"
+        "var colBase = new Intl.Collator('en', { sensitivity: 'base' });"
+        "var eqBase = colBase.compare('Caf\\u00e9', 'cafe') === 0;"
+        "var prC = new Intl.PluralRules('en-US');"
+        "var prO = new Intl.PluralRules('en-US', { type: 'ordinal' });"
+        "var segW = new Intl.Segmenter('en', { granularity: 'word' });"
+        "var words = Array.from(segW.segment('Hi, Mac!')).filter(function(s){ return s.isWordLike; }).map(function(s){ return s.segment; }).join(',');"
+        "var segG = new Intl.Segmenter('en', { granularity: 'grapheme' });"
+        "var gCount = Array.from(segG.segment('A\\uD83D\\uDE00B')).length;"
+        "window.res = ["
+        "  sorted, eqBase,"
+        "  prC.select(0), prC.select(1), prC.select(5),"
+        "  prO.select(1), prO.select(2), prO.select(3), prO.select(11), prO.select(22),"
+        "  words, gCount, segW.segment('Hi, Mac!').containing(4).segment"
+        "].join('|');"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("window.res"),
+              "file1,file2,file10|true|other|one|other|one|two|few|other|two|Hi,Mac|3|Mac");
+}
+
+TEST_F(BrowserRenderingFixture, TextEncoderEncodeIntoUint8Base64HexAndEs2025Set) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s21-es2025",
+        "<!DOCTYPE html><html><body><script>"
+        "var te = new TextEncoder();"
+        "var buf = new Uint8Array(5);"
+        "var r1 = te.encodeInto('A\\uD83D\\uDE00B', buf);"
+        "var raw = new Uint8Array([0, 255, 16, 171]);"
+        "var b64 = raw.toBase64();"
+        "var b64u = raw.toBase64({ alphabet: 'base64url', omitPadding: true });"
+        "var rtB64 = Array.from(Uint8Array.fromBase64(b64)).join(',');"
+        "var hx = raw.toHex();"
+        "var rtHx = Array.from(Uint8Array.fromHex(hx)).join(',');"
+        "var a = new Set([1, 2, 3]), b = new Set([2, 3, 4]);"
+        "var c = new Set([1, 2]), d = new Set([9]);"
+        "window.out = ["
+        "  r1.read, r1.written, buf[0],"
+        "  b64, b64u, rtB64, hx, rtHx,"
+        "  Array.from(a.union(b)).join(','),"
+        "  Array.from(a.intersection(b)).join(','),"
+        "  Array.from(a.difference(b)).join(','),"
+        "  Array.from(a.symmetricDifference(b)).join(','),"
+        "  c.isSubsetOf(a), a.isSupersetOf(c), a.isDisjointFrom(d), a.isDisjointFrom(b)"
+        "].join('|');"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("window.out"),
+              "3|5|65|AP8Qqw==|AP8Qqw|0,255,16,171|00ff10ab|0,255,16,171|1,2,3,4|2,3|1|1,4|true|true|true|false");
+}
+
+TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint21) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://smoke21.classic.example/",
+        "<!DOCTYPE html><html><head><style>"
+        ".box { width:120px; height:24px; background:#e2e8f0; }"
+        ".box:has(.ok) { background:#22c55e; }"
+        "li::marker { color:#2563eb; content:'* '; }"
+        "</style></head><body style='visibility:hidden;'>"
+        "<div class='box'><span class='ok'>OK</span></div>"
+        "<ul><li>Item</li></ul>"
+        "<form action='/search'><textarea rows='1' name='q'>mac</textarea></form>"
+        "<div style='height:480px;'></div><h2 id='dest'>Dest</h2>"
+        "<script>"
+        "var s = document.createElement('style'); s.textContent = 'body { visibility: visible !important; }';"
+        "document.getElementsByTagName('HEAD')[0].appendChild(s);"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 80, 8, 115, 20, 0x22, 0xc5, 0x5e, 14));
+    EXPECT_GT(web.findFragmentY("dest"), 420);
+    web.navigate("https://smoke21.classic.example/#dest", true);
+    EXPECT_GT(web.scrollY(), 0);
+}

@@ -859,6 +859,7 @@ const char* Toolbox::trapName(uint16_t op) {
             case 0xA082: return "_DTInstall";
             case 0xA085: return "_PMgrOp";
             case 0xA090: return "_SysEnvirons";
+            case 0xA091: return "_Translate24To32";
             case 0xA092: return "_NSetTrapAddress";
             case 0xA093: return (op == 0xA193) ? "_Microseconds" : "_NGetTrapAddress";
             case 0xA098: return "_HWPriv";
@@ -3095,7 +3096,7 @@ void Toolbox::handleTrap(uint16_t op) {
         uint16_t base = op & 0xF0FFu;
         bool isSizeTrap = (base == 0xA01C || base == 0xA01D || base == 0xA021 || base == 0xA025 ||
                            base == 0xA04C || base == 0xA04D || base == 0xA061 || base == 0xA062 ||
-                           base == 0xA065 || base == 0xA03B || base == 0xA055);
+                           base == 0xA065 || base == 0xA03B || base == 0xA055 || base == 0xA091);
         bool preserveCCR = (base == 0xA05D || op == 0xA193); // SwapMMUMode / Microseconds
         if (!preserveCCR) {
             cpu_.setNZ(cpu_.d[0], isSizeTrap ? 4 : 2);
@@ -3775,6 +3776,7 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             return true;
         }
         case 0xA055: // _StripAddress(D0) -> D0 (24-bit clean)
+        case 0xA091: // _Translate24To32(D0) -> D0 (24-bit to 32-bit clean address)
             cpu_.d[0] &= 0x00FFFFFFu;
             return true;
         case 0xA05D: // _SwapMMUMode(D0) -> D0 (previous mode = 1/32-bit clean or 0)
@@ -9628,10 +9630,15 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                 }
 
                 if (effAct >= 0x000400u && effAct < RAM_SIZE) {
+                    int16_t prevVal = c->value;
                     if (startPart == 129) {
                         callControlActionProc(effAct, 0, 0, true);
                     } else if (startPart == 20 || startPart == 21 || startPart == 22 || startPart == 23 || c->defProcHandle) {
                         callControlActionProc(effAct, h, startPart, false);
+                    }
+                    if (auto* cAfter = findCtrl(h)) {
+                        syncControlRecordFromRam(*cAfter);
+                        if (cAfter->value != prevVal) drawControl(*cAfter);
                     }
                 }
             }
@@ -9708,8 +9715,13 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                      ctrlTrack_.startPart == 22 || ctrlTrack_.startPart == 23 || c->defProcHandle)) {
                     uint32_t elapsed = ticks_ - ctrlTrack_.startTick;
                     if (elapsed >= 10 && (ticks_ - ctrlTrack_.lastActionTick) >= 3) {
+                        int16_t prevVal = c->value;
                         callControlActionProc(ctrlTrack_.actionProc, ctrlTrack_.handle, ctrlTrack_.startPart, false);
                         ctrlTrack_.lastActionTick = ticks_;
+                        if (auto* cAfter = findCtrl(ctrlTrack_.handle)) {
+                            syncControlRecordFromRam(*cAfter);
+                            if (cAfter->value != prevVal) drawControl(*cAfter);
+                        }
                     }
                 }
             }
@@ -16377,12 +16389,37 @@ bool Toolbox::handleQDExtensions() {
                     mem_.write32(cpu_.a[7], 0x80000000u | static_cast<uint16_t>(static_cast<int16_t>(-108)));
                     return true;
                 }
-                if ((flags & (1u << 28) /*clipPix*/) && !depthChanged && rec.pixBuf) {
-                    int copyH = std::min(std::max(1, rec.bounds.height()), newH);
-                    uint32_t copyBytes = std::min(rec.rowBytes, newRB);
-                    for (int row = 0; row < copyH; ++row) {
-                        mem_.blockMove(rec.pixBuf + static_cast<uint32_t>(row) * rec.rowBytes,
-                                       newBuf + static_cast<uint32_t>(row) * newRB, copyBytes);
+                const bool wantClip    = (flags & (1u << 28)) != 0; // clipPix
+                const bool wantStretch = (flags & (1u << 29)) != 0; // stretchPix
+                if ((wantClip || wantStretch) && rec.pixBuf) {
+                    if (wantClip && !wantStretch && !depthChanged &&
+                        newBounds.top == rec.bounds.top && newBounds.left == rec.bounds.left) {
+                        int copyH = std::min(std::max(1, rec.bounds.height()), newH);
+                        uint32_t copyBytes = std::min(rec.rowBytes, newRB);
+                        for (int row = 0; row < copyH; ++row) {
+                            mem_.blockMove(rec.pixBuf + static_cast<uint32_t>(row) * rec.rowBytes,
+                                           newBuf + static_cast<uint32_t>(row) * newRB, copyBytes);
+                        }
+                    } else if (uint32_t tmpPm = colorQD_.newPixMap()) {
+                        configurePixMap(tmpPm, newBuf, newRB, newBounds, newBpp, cTabH);
+                        uint32_t oldPmPtr = mem_.derefHandle(rec.pmHandle);
+                        uint32_t newPmPtr = mem_.derefHandle(tmpPm);
+                        if (oldPmPtr && newPmPtr) {
+                            if (wantStretch) {
+                                colorQD_.copyBits(0, oldPmPtr, newPmPtr, rec.bounds, newBounds, 0 /*srcCopy*/, 0);
+                            } else {
+                                MacRect inter{
+                                    std::max(rec.bounds.top, newBounds.top),
+                                    std::max(rec.bounds.left, newBounds.left),
+                                    std::min(rec.bounds.bottom, newBounds.bottom),
+                                    std::min(rec.bounds.right, newBounds.right)
+                                };
+                                if (inter.bottom > inter.top && inter.right > inter.left) {
+                                    colorQD_.copyBits(0, oldPmPtr, newPmPtr, inter, inter, 0 /*srcCopy*/, 0);
+                                }
+                            }
+                        }
+                        colorQD_.disposePixMap(tmpPm);
                     }
                 }
                 if (rec.pixBuf) mem_.disposePtr(rec.pixBuf);
@@ -19351,7 +19388,9 @@ bool Toolbox::callMenuDefProc(uint32_t procAddr, int16_t msg, uint32_t menuH,
 
 void Toolbox::callControlActionProc(uint32_t procAddr, uint32_t ctrlHandle, int16_t partCode, bool noArgs) {
     procAddr &= 0x00FFFFFFu;
-    if (!procAddr || !actionFinishTramp_ || actionDepth_ > 0 || cpu_.halted) return;
+    if (procAddr < 0x000400u || procAddr + 2u > RAM_SIZE || mem_.read16(procAddr) == 0 ||
+        !actionFinishTramp_ || actionDepth_ > 0 || cpu_.halted) return;
+    if (cpu_.a[7] < 0x000800u || cpu_.a[7] > RAM_SIZE - 64u) return;
 
     uint32_t savedD[8], savedA[8];
     for (int i = 0; i < 8; ++i) { savedD[i] = cpu_.d[i]; savedA[i] = cpu_.a[i]; }
@@ -19359,7 +19398,14 @@ void Toolbox::callControlActionProc(uint32_t procAddr, uint32_t ctrlHandle, int1
     uint16_t savedSR = cpu_.sr;
     bool savedYield = cpu_.yieldRequested;
     bool savedIdle = idleYieldFrame_;
+    bool savedHalted = cpu_.halted;
+    std::string savedErr = cpu_.lastError;
     uint32_t savedTrampRet = trampolineReturnPC_;
+    uint32_t savedPort = currentPort_;
+    uint32_t savedCurrentA5 = mem_.read32(lm::CurrentA5);
+
+    if (cpu_.a[5] == 0 && savedCurrentA5) cpu_.a[5] = savedCurrentA5;
+    if (cpu_.a[5]) mem_.write32(lm::CurrentA5, cpu_.a[5]);
 
     // Pascal calling convention:
     //   Normal parts: procedure MyAction(theControl: ControlHandle; partCode: Integer)
@@ -19371,6 +19417,7 @@ void Toolbox::callControlActionProc(uint32_t procAddr, uint32_t ctrlHandle, int1
     cpu_.push32(actionFinishTramp_);
     cpu_.pc = procAddr;
     cpu_.yieldRequested = false;
+    cpu_.lastError.clear();
     actionDepth_++;
     actionReturned_ = false;
 
@@ -19387,7 +19434,15 @@ void Toolbox::callControlActionProc(uint32_t procAddr, uint32_t ctrlHandle, int1
     cpu_.sr = savedSR;
     cpu_.yieldRequested = savedYield;
     idleYieldFrame_ = savedIdle;
+    cpu_.halted = savedHalted;
+    cpu_.lastError = savedErr;
     trampolineReturnPC_ = savedTrampRet;
+    mem_.write32(lm::CurrentA5, savedCurrentA5);
+    if (currentPort_ != savedPort) {
+        currentPort_ = savedPort;
+        if (qdGlobalsPtr_ && currentPort_) mem_.write32(qdGlobalsPtr_, currentPort_);
+        if (currentPort_) syncQuickDrawFromPort(currentPort_);
+    }
 }
 
 void Toolbox::callTimeMgrProc(uint32_t procAddr, uint32_t tmTaskPtr) {
@@ -20022,7 +20077,7 @@ bool Toolbox::handleSoundDispatch() {
         case 0x00180008u: // SndGetSysBeepState(VAR state:4) -> void
         case 0x02180008u: {
             uint32_t ptr = cpu_.pop32() & 0x00FFFFFFu;
-            if (ptr) mem_.write16(ptr, sysBeepEnabled_ ? 1u : 0u); // sysBeepEnable(1) / sysBeepDisable(0)
+            if (ptr && ptr + 2u <= RAM_SIZE) mem_.write16(ptr, sysBeepEnabled_ ? 1u : 0u); // sysBeepEnable(1) / sysBeepDisable(0)
             return true;
         }
         case 0x001C0008u: // SndSetSysBeepState(state:2) -> OSErr(2)
@@ -20099,7 +20154,7 @@ bool Toolbox::handleSoundDispatch() {
         case 0x02240018u: // GetSysBeepVolume(VAR level:4) -> OSErr(2)
         case 0x00240018u: {
             uint32_t ptr = cpu_.pop32() & 0x00FFFFFFu;
-            if (ptr) mem_.write32(ptr, sysBeepVolume_);
+            if (ptr && ptr + 4u <= RAM_SIZE) mem_.write32(ptr, sysBeepVolume_);
             mem_.write16(cpu_.a[7], 0);
             return true;
         }
@@ -20124,7 +20179,7 @@ bool Toolbox::handleSoundDispatch() {
         case 0x022C0018u: // GetDefaultOutputVolume(VAR level:4) -> OSErr(2)
         case 0x002C0018u: {
             uint32_t ptr = cpu_.pop32() & 0x00FFFFFFu;
-            if (ptr) mem_.write32(ptr, outputVolume_);
+            if (ptr && ptr + 4u <= RAM_SIZE) mem_.write32(ptr, outputVolume_);
             mem_.write16(cpu_.a[7], 0);
             return true;
         }

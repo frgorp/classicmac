@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 #include <array>
 #include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -7863,6 +7864,271 @@ TEST(PPCToolboxTest, Cube3DPPCTorusAndIcosahedronProjection) {
     tb.postKeyDown('3', 0x14, 0); // Switch to Icosahedron
     for (int i = 0; i < 4; ++i) tb.tickFrame(3000000u);
     EXPECT_GE(countColors(), 8u);
+}
+
+TEST(PPCToolboxTest, PlasmaFirePPCDemoAllFourEffectsPalettesAndSpark) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("plasma-ppc", err)) << err;
+    ASSERT_TRUE(tb.isAppRunning());
+    EXPECT_EQ(tb.currentAppName(), "Plasma & Fire Lab (PPC)");
+
+    std::vector<uint8_t> rgb(640 * 480 * 3);
+    auto hashView = [&]() -> uint64_t {
+        qd.renderIndexedToRGB(rgb.data());
+        uint64_t h = 1469598103934665603ULL;
+        for (int y = 68; y < 452; y += 3) {
+            for (int x = 32; x < 608; x += 3) {
+                size_t i = static_cast<size_t>((y * 640 + x) * 3);
+                h = (h ^ rgb[i + 0]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 1]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 2]) * 1099511628211ULL;
+            }
+        }
+        return h;
+    };
+    auto tickN = [&](int n) {
+        for (int i = 0; i < n; ++i) tb.tickFrame(3500000u);
+    };
+
+    tickN(2);
+    const uint64_t plasmaA = hashView();
+    tickN(3);
+    const uint64_t plasmaB = hashView();
+    EXPECT_NE(plasmaA, plasmaB); // animated!
+
+    // Palette cycle ('p')
+    tb.postKeyDown('p', 0x23, 0); tickN(2);
+    const uint64_t plasmaCyber = hashView();
+    EXPECT_NE(plasmaCyber, plasmaB);
+
+    // Pause then switch effects 2:Fire, 3:Tunnel, 4:Metaballs
+    tb.postKeyDown(' ', 0x31, 0); tickN(2);
+    tb.postKeyDown('2', 0x13, 0); tickN(3);
+    const uint64_t fire = hashView();
+    tb.postKeyDown('3', 0x14, 0); tickN(3);
+    const uint64_t tunnel = hashView();
+    tb.postKeyDown('4', 0x15, 0); tickN(3);
+    const uint64_t meta = hashView();
+
+    EXPECT_NE(plasmaCyber, fire);
+    EXPECT_NE(fire, tunnel);
+    EXPECT_NE(tunnel, meta);
+    EXPECT_NE(plasmaCyber, tunnel);
+
+    // Interactive click-to-spark/stir updates canvas even while paused
+    tb.postMouseDown(320, 260, 0);
+    tb.postMouseUp(320, 260, 0);
+    tickN(2);
+    EXPECT_NE(hashView(), meta);
+
+    tb.postKeyDown('q', 0x0C, 0); tickN(2);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCNotificationAndDeferredTaskManagerGuestCallbacks) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("bounce-ppc", err)) << err; // active running context for tickVBLTasks
+
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    auto makeUPP = [&](uint32_t w0, uint32_t w1, uint32_t w2) {
+        uint32_t code = mem.newPtr(16u, true), tv = mem.newPtr(12u, true), upp = mem.newPtr(32u, true);
+        mem.write32(code + 0u, w0);
+        mem.write32(code + 4u, w1);
+        mem.write32(code + 8u, w2);
+        mem.write32(tv + 0u, code); mem.write32(tv + 4u, 0u);
+        mem.write16(upp + 0u, 0xAAFEu); mem.write16(upp + 10u, 0u);
+        mem.write8(upp + 17u, 1u); mem.write32(upp + 20u, tv);
+        return upp;
+    };
+
+    // Guest callback writes r3 into [r3+32]? Use scratch field at nmRec+32 (refCon) / dtParam pointer:
+    // NM callback: li r4, 0x5A5A; stw r4, 32(r3); blr
+    uint32_t nmUPP = makeUPP(0x38805A5Au, 0x90830020u, 0x4E800020u);
+    uint32_t nmRec = mem.newPtr(40u, true);
+    mem.write16(nmRec + 4u, 3u); // wrong qType -> vTypErr (-2)
+    EXPECT_EQ(s16(call("NMInstall", {nmRec})), -2);
+    mem.write16(nmRec + 4u, 8u); // nmType = 8
+    mem.write32(nmRec + 28u, nmUPP);
+    mem.write32(nmRec + 32u, 0u);
+    EXPECT_EQ(s16(call("NMInstall", {nmRec})), 0);
+
+    // Second NMRec removed before firing
+    uint32_t nmCancel = mem.newPtr(40u, true);
+    mem.write16(nmCancel + 4u, 8u);
+    mem.write32(nmCancel + 28u, nmUPP);
+    EXPECT_EQ(s16(call("NMInstall", {nmCancel})), 0);
+    EXPECT_EQ(s16(call("NMRemove", {nmCancel})), 0);
+    EXPECT_EQ(s16(call("NMRemove", {nmCancel})), -1);
+
+    // DT callback: lwz r4, 0(r3); addi r4, r4, 1; (store back) -> use 4 insns:
+    uint32_t dtOut = mem.newPtr(8u, true);
+    mem.write32(dtOut, 10u);
+    uint32_t dtCode = mem.newPtr(16u, true), dtTV = mem.newPtr(12u, true), dtUPP = mem.newPtr(32u, true);
+    mem.write32(dtCode + 0u,  0x80830000u); // lwz r4, 0(r3)
+    mem.write32(dtCode + 4u,  0x38840007u); // addi r4, r4, 7
+    mem.write32(dtCode + 8u,  0x90830000u); // stw r4, 0(r3)
+    mem.write32(dtCode + 12u, 0x4E800020u); // blr
+    mem.write32(dtTV + 0u, dtCode); mem.write32(dtTV + 4u, 0u);
+    mem.write16(dtUPP + 0u, 0xAAFEu); mem.write16(dtUPP + 10u, 0u);
+    mem.write8(dtUPP + 17u, 1u); mem.write32(dtUPP + 20u, dtTV);
+
+    uint32_t dtRec = mem.newPtr(24u, true);
+    mem.write16(dtRec + 4u, 9u); // wrong qType -> -2
+    EXPECT_EQ(s16(call("DTInstall", {dtRec})), -2);
+    mem.write16(dtRec + 4u, 7u); // dtQType = 7
+    mem.write32(dtRec + 8u, dtUPP);
+    mem.write32(dtRec + 12u, dtOut);
+    EXPECT_EQ(s16(call("DTInstall", {dtRec})), 0);
+
+    tb.tickFrame(50000u);
+    EXPECT_EQ(mem.read32(nmRec + 32u), 0x5A5Au);
+    EXPECT_EQ(mem.read32(nmCancel + 32u), 0u);
+    EXPECT_EQ(mem.read32(dtOut), 17u);
+    EXPECT_EQ(mem.read16(dtRec + 4u) & 0x8000u, 0u);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCExtendedTimeManagerInsXTimeAndMicrosCallbacks) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("bounce-ppc", err)) << err; // active running context for tickVBLTasks
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+
+    // Guest PPC tmAddr callback writes 0x1234 at qElem+24
+    uint32_t code = mem.newPtr(16u, true), tv = mem.newPtr(12u, true), upp = mem.newPtr(32u, true);
+    mem.write32(code + 0u, 0x38801234u); // li r4, 0x1234
+    mem.write32(code + 4u, 0x90830018u); // stw r4, 24(r3)
+    mem.write32(code + 8u, 0x4E800020u); // blr
+    mem.write32(tv + 0u, code); mem.write32(tv + 4u, 0u);
+    mem.write16(upp + 0u, 0xAAFEu); mem.write16(upp + 10u, 0u);
+    mem.write8(upp + 17u, 1u); mem.write32(upp + 20u, tv);
+
+    // Extended task with negative microsecond count (-100 us) fires on tickFrame
+    uint32_t tmFast = mem.newPtr(32u, true);
+    mem.write32(tmFast + 6u, upp);
+    mem.write32(tmFast + 14u, 0xDEADBEEFu); // InsXTime must clear tmWakeUp
+    call("InsXTime", {tmFast});
+    EXPECT_EQ(mem.read32(tmFast + 14u), 0u);
+    call("PrimeTime", {tmFast, static_cast<uint32_t>(-100)});
+    EXPECT_NE(mem.read16(tmFast + 4u) & 0x8000u, 0u);
+
+    // Slow task (5000 ms) cancelled with RmvTime before firing
+    uint32_t tmSlow = mem.newPtr(32u, true);
+    mem.write32(tmSlow + 6u, upp);
+    call("InsTime", {tmSlow});
+    call("PrimeTime", {tmSlow, 5000u});
+    call("RmvTime", {tmSlow});
+    EXPECT_EQ(mem.read16(tmSlow + 4u) & 0x8000u, 0u);
+    EXPECT_GT(static_cast<int32_t>(mem.read32(tmSlow + 10u)), 0);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    tb.tickFrame(10000u);
+    EXPECT_EQ(mem.read32(tmFast + 24u), 0x1234u);
+    EXPECT_EQ(mem.read16(tmFast + 4u) & 0x8000u, 0u);
+    EXPECT_EQ(mem.read32(tmSlow + 24u), 0u);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCPBCatSearchPBSetCatInfoAndFSpOpenRF) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    int16_t vRef = tb.vfs().curVolRefNum();
+    int32_t dirID = tb.vfs().curDirID();
+    ASSERT_EQ(tb.vfs().createFile(vRef, dirID, "DemoA.txt", fourCC("TEXT"), fourCC("ttxt")), 0);
+    ASSERT_EQ(tb.vfs().createFile(vRef, dirID, "DemoB.app", fourCC("APPL"), fourCC("TEST")), 0);
+
+    // PBSetCatInfoSync updates DemoA.txt fdType='DATA', fdCreator='LABS', fdFlags=0x2000
+    uint32_t pbSet = mem.newPtr(128u, true), pNameA = mem.newPtr(32u, true);
+    mem.writePString(pNameA, "DemoA.txt");
+    mem.write32(pbSet + 18u, pNameA);
+    mem.write16(pbSet + 22u, static_cast<uint16_t>(vRef));
+    mem.write32(pbSet + 32u, fourCC("DATA"));
+    mem.write32(pbSet + 36u, fourCC("LABS"));
+    mem.write16(pbSet + 40u, 0x2000u);
+    mem.write32(pbSet + 48u, static_cast<uint32_t>(dirID));
+    EXPECT_EQ(s16(call("PBSetCatInfoSync", {pbSet})), 0);
+    const MacVFS::VfsNode* nA = tb.vfs().resolveNode(vRef, dirID, "DemoA.txt");
+    ASSERT_NE(nA, nullptr);
+    EXPECT_EQ(nA->fileType, fourCC("DATA"));
+    EXPECT_EQ(nA->creator, fourCC("LABS"));
+    EXPECT_EQ(nA->finderFlags, 0x2000u);
+
+    // PBCatSearchSync by partial name "demo" finds both; with FinderInfo matches only DemoA.txt
+    uint32_t pbSrch = mem.newPtr(128u, true), info1 = mem.newPtr(128u, true), info2 = mem.newPtr(128u, true);
+    uint32_t matches = mem.newPtr(70u * 4u, true), pPat = mem.newPtr(32u, true);
+    mem.writePString(pPat, "demo");
+    mem.write32(info1 + 18u, pPat);
+    mem.write32(pbSrch + 28u, matches);
+    mem.write32(pbSrch + 32u, 4u);
+    mem.write32(pbSrch + 40u, 0x0001u); // fsSBPartialName
+    mem.write32(pbSrch + 44u, info1);
+    mem.write32(pbSrch + 48u, info2);
+    EXPECT_EQ(s16(call("PBCatSearchSync", {pbSrch})), MacVFS::eofErr);
+    EXPECT_EQ(mem.read32(pbSrch + 36u), 2u);
+
+    mem.write32(info1 + 32u, fourCC("DATA"));
+    mem.write32(info1 + 36u, fourCC("LABS"));
+    mem.write32(info2 + 32u, 0xFFFFFFFFu);
+    mem.write32(info2 + 36u, 0xFFFFFFFFu);
+    mem.write32(pbSrch + 40u, 0x0009u); // fsSBPartialName | fsSBFlFndrInfo
+    EXPECT_EQ(s16(call("PBCatSearchSync", {pbSrch})), MacVFS::eofErr);
+    EXPECT_EQ(mem.read32(pbSrch + 36u), 1u);
+    EXPECT_EQ(mem.readPString(matches + 6u), "DemoA.txt");
+
+    // FSpOpenRF opens the resource fork cleanly
+    uint32_t spec = mem.newPtr(72u, true), refOut = mem.newPtr(4u, true);
+    EXPECT_EQ(s16(call("FSMakeFSSpec", {static_cast<uint32_t>(static_cast<uint16_t>(vRef)),
+                                        static_cast<uint32_t>(dirID), pNameA, spec})), 0);
+    EXPECT_EQ(s16(call("FSpOpenRF", {spec, 3u, refOut})), 0);
+    EXPECT_GT(static_cast<int16_t>(mem.read16(refOut)), 0);
+    EXPECT_EQ(s16(call("FSClose", {mem.read16(refOut)})), 0);
+    EXPECT_TRUE(tb.missingImports().empty());
 }
 
 } // namespace

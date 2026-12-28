@@ -66,7 +66,8 @@ enum class DeskWinKind {
     TcpIp,             // Mac OS 7.5.5 Open Transport TCP/IP control panel
     LabelsCP,          // Mac OS 7.5.5 Labels control panel (7 custom names & colors)
     NumbersCP,         // Mac OS 7.5.5 Numbers control panel (region/decimal/currency/units)
-    StartupItems       // Mac OS 7.5.5 Startup Items auto-launch manager
+    StartupItems,      // Mac OS 7.5.5 Startup Items auto-launch manager
+    ColorCP            // Mac OS 7.5.5 Color control panel (highlight & window tint)
 };
 
 struct PrintJobInfo {
@@ -873,6 +874,17 @@ public:
     bool reopenClosedWebTab();
     size_t closedWebTabCount() const { return webClosedTabs_.size(); }
 
+    // Mac OS 7.5.5 Color Control Panel (Highlight & Window tint + WindowShade sound toggle)
+    void openColorPanel();
+    const std::string& highlightColorName() const { return highlightColorName_; }
+    void setHighlightColorName(const std::string& name);
+    RGBColor highlightColorRGB() const;
+    const std::string& windowColorName() const { return windowColorName_; }
+    void setWindowColorName(const std::string& name);
+    RGBColor windowColorRGB() const;
+    bool windowShadeSoundEnabled() const { return windowShadeSoundEnabled_; }
+    void setWindowShadeSoundEnabled(bool on) { windowShadeSoundEnabled_ = on; dirty_ = true; }
+
     // Mac OS 7.5.5 SimpleSound App inspection & controls
     const std::vector<AlertSoundEntry>& simpleSounds() const { return simpleSounds_; }
     bool isSoundRecording() const { return soundRecording_; }
@@ -1264,6 +1276,11 @@ private:
 
     // Embedded MacWeb 7.5 closed-tab stack for Cmd+Shift+T
     std::vector<WebBrowserTab> webClosedTabs_;
+
+    // Color control panel appearance state
+    std::string highlightColorName_ = "Sky Blue";
+    std::string windowColorName_ = "Platinum";
+    bool windowShadeSoundEnabled_ = true;
     bool webHistoryOpen_ = false;
     int webHistoryHover_ = -1;
     std::string lastPPCRequest_;
@@ -1547,6 +1564,8 @@ private:
     void handleNumbersPanelClick(const DeskWindow& w, int lx, int ly);
     void renderStartupItems(const DeskWindow& w);
     void handleStartupItemsClick(const DeskWindow& w, int lx, int ly);
+    void renderColorPanel(const DeskWindow& w);
+    void handleColorPanelClick(const DeskWindow& w, int lx, int ly);
     bool printableSourceForTopWindow(std::string& docName, std::string& source, int& pages) const;
     void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);
     void renderScreenSaverCP(const DeskWindow& w);

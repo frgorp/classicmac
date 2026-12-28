@@ -224,6 +224,8 @@ private:
     int layoutWidth_ = 400;
     int scrollY_ = 0;
     int contentHeight_ = 0;
+    bool inScrollSnap_ = false;
+    void applyScrollSnap();
     std::string pendingFragment_;
     int pendingScrollY_ = -1;
     bool jsEnabled_ = true;
