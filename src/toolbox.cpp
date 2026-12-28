@@ -237,15 +237,19 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA8DC: return "_CopyRgn";
         case 0xA8E0: return "_OffsetRgn";
         case 0xA8E1: return "_InsetRgn";
-        case 0xA8E2: return "_MapRgn";
-        case 0xA8E3: return "_XorRgn";
+        case 0xA8E2: return "_EmptyRgn";
+        case 0xA8E3: return "_EqualRgn";
         case 0xA8E4: return "_SectRgn";
         case 0xA8E5: return "_UnionRgn";
         case 0xA8E6: return "_DiffRgn";
+        case 0xA8E7: return "_XorRgn";
         case 0xA8E8: return "_PtInRgn";
         case 0xA8E9: return "_RectInRgn";
-        case 0xA8EA: return "_EqualRgn";
-        case 0xA8EB: return "_EmptyRgn";
+        case 0xA8EA: return "_SetStdProcs";
+        case 0xA8F9: return "_MapPt";
+        case 0xA8FB: return "_MapRect";
+        case 0xA8FC: return "_MapRgn";
+        case 0xA8FD: return "_MapPoly";
         case 0xA8EC: return "_CopyBits";
         case 0xA8EF: return "_ScrollRect";
         case 0xA8F3: return "_OpenPicture";
@@ -808,6 +812,8 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     mem_.write16(lm::CurMap, 2);       // CurMap
     mem_.write32(0x0130, HEAP_END);    // ApplLimit
     mem_.write32(0x0114, HEAP_END);    // HeapEnd
+    uint32_t grayRgnH = createRectRegion({20, 0, scrH, scrW}); // GrayRgn (desktop minus menu bar)
+    mem_.write32(lm::GrayRgn, grayRgnH);
     uint32_t appParmH = mem_.newHandle(4, true); // AppParmHandle (0 Finder files)
     mem_.write32(0x0AEC, appParmH);
 
@@ -2198,27 +2204,174 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
         case 0xA854: { cpu_.pop32(); cpu_.pop32(); return true; } // _ShieldCursor(shieldRect, offsetPt)
         case 0xA8DA: return true; // _OpenRgn()
         case 0xA8DB: { cpu_.pop32(); return true; } // _CloseRgn(dstRgn)
-        case 0xA8E2: { cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); return true; } // _MapRgn(rgn, fromRect, toRect)
-        case 0xA8E3: { // _XorRgn(srcA, srcB, dst)
-            uint32_t dst = cpu_.pop32(); uint32_t b = cpu_.pop32(); uint32_t a = cpu_.pop32();
-            (void)b; setRegionRect(dst, regionToRect(a)); return true;
+        case 0xA8E0: { // _OffsetRgn(rgn, dh, dv)
+            int16_t dv = static_cast<int16_t>(cpu_.pop16());
+            int16_t dh = static_cast<int16_t>(cpu_.pop16());
+            uint32_t rgn = cpu_.pop32();
+            MacRect r = regionToRect(rgn);
+            if (!r.empty()) {
+                r.left += dh; r.right += dh; r.top += dv; r.bottom += dv;
+                setRegionRect(rgn, r);
+            }
+            return true;
+        }
+        case 0xA8E1: { // _InsetRgn(rgn, dh, dv)
+            int16_t dv = static_cast<int16_t>(cpu_.pop16());
+            int16_t dh = static_cast<int16_t>(cpu_.pop16());
+            uint32_t rgn = cpu_.pop32();
+            MacRect r = regionToRect(rgn);
+            if (!r.empty()) {
+                r.left += dh; r.right -= dh; r.top += dv; r.bottom -= dv;
+                if (r.left >= r.right || r.top >= r.bottom) r = {0, 0, 0, 0};
+                setRegionRect(rgn, r);
+            }
+            return true;
+        }
+        case 0xA8E2: { // _EmptyRgn(rgn) -> Boolean
+            MacRect r = regionToRect(cpu_.pop32());
+            mem_.write16(cpu_.a[7], r.empty() ? 0x0100 : 0x0000);
+            return true;
+        }
+        case 0xA8E3: { // _EqualRgn(rgnA, rgnB) -> Boolean
+            MacRect b = regionToRect(cpu_.pop32()), a = regionToRect(cpu_.pop32());
+            bool eq = (a.empty() && b.empty()) ||
+                      (a.top == b.top && a.left == b.left && a.bottom == b.bottom && a.right == b.right);
+            mem_.write16(cpu_.a[7], eq ? 0x0100 : 0x0000);
+            return true;
+        }
+        case 0xA8E4: { // _SectRgn(srcA, srcB, dst)
+            uint32_t dst = cpu_.pop32();
+            MacRect b = regionToRect(cpu_.pop32());
+            MacRect a = regionToRect(cpu_.pop32());
+            MacRect out = {std::max(a.top, b.top), std::max(a.left, b.left),
+                           std::min(a.bottom, b.bottom), std::min(a.right, b.right)};
+            if (out.empty()) out = {0, 0, 0, 0};
+            setRegionRect(dst, out);
+            return true;
+        }
+        case 0xA8E5: { // _UnionRgn(srcA, srcB, dst)
+            uint32_t dst = cpu_.pop32();
+            MacRect b = regionToRect(cpu_.pop32());
+            MacRect a = regionToRect(cpu_.pop32());
+            MacRect out;
+            if (a.empty()) out = b;
+            else if (b.empty()) out = a;
+            else out = {std::min(a.top, b.top), std::min(a.left, b.left),
+                        std::max(a.bottom, b.bottom), std::max(a.right, b.right)};
+            setRegionRect(dst, out);
+            return true;
+        }
+        case 0xA8E6: { // _DiffRgn(srcA, srcB, dst)
+            uint32_t dst = cpu_.pop32();
+            MacRect b = regionToRect(cpu_.pop32());
+            MacRect a = regionToRect(cpu_.pop32());
+            if (a.empty() || (!b.empty() && a.left >= b.left && a.right <= b.right && a.top >= b.top && a.bottom <= b.bottom)) {
+                setRegionRect(dst, {0, 0, 0, 0});
+            } else {
+                setRegionRect(dst, a);
+            }
+            return true;
+        }
+        case 0xA8E7: { // _XorRgn(srcA, srcB, dst)
+            uint32_t dst = cpu_.pop32();
+            MacRect b = regionToRect(cpu_.pop32());
+            MacRect a = regionToRect(cpu_.pop32());
+            if (a.top == b.top && a.left == b.left && a.bottom == b.bottom && a.right == b.right) {
+                setRegionRect(dst, {0, 0, 0, 0});
+            } else if (a.empty()) {
+                setRegionRect(dst, b);
+            } else if (b.empty()) {
+                setRegionRect(dst, a);
+            } else {
+                setRegionRect(dst, {std::min(a.top, b.top), std::min(a.left, b.left),
+                                    std::max(a.bottom, b.bottom), std::max(a.right, b.right)});
+            }
+            return true;
+        }
+        case 0xA8E8: { // _PtInRgn(pt, rgn) -> Boolean
+            MacRect r = regionToRect(cpu_.pop32());
+            uint32_t ptVal = cpu_.pop32();
+            int16_t v = static_cast<int16_t>((ptVal >> 16) & 0xFFFF);
+            int16_t h = static_cast<int16_t>(ptVal & 0xFFFF);
+            mem_.write16(cpu_.a[7], r.contains(h, v) ? 0x0100 : 0x0000);
+            return true;
         }
         case 0xA8E9: { // _RectInRgn(r, rgn) -> Boolean
             uint32_t rgn = cpu_.pop32(); uint32_t rPtr = cpu_.pop32();
             MacRect a = mem_.readRect(rPtr), b = regionToRect(rgn);
-            bool hit = (a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top);
+            bool hit = !a.empty() && !b.empty() &&
+                       (a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top);
             mem_.write16(cpu_.a[7], hit ? 0x0100 : 0x0000);
             return true;
         }
-        case 0xA8EA: { // _EqualRgn(rgnA, rgnB) -> Boolean
-            MacRect b = regionToRect(cpu_.pop32()), a = regionToRect(cpu_.pop32());
+        case 0xA8EA: { uint32_t p = cpu_.pop32(); if (p) mem_.zeroBytes(p, 52); return true; } // _SetStdProcs
+        case 0xA8F9: // _MapPt(VAR pt, srcRect, dstRect)
+        case 0xA8FB: // _MapRect(VAR r, srcRect, dstRect)
+        case 0xA8FC: // _MapRgn(rgn, srcRect, dstRect)
+        case 0xA8FD: { cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); return true; } // _MapPoly
+        case 0xA886: { // _TextWidth(textBuf, firstByte, byteCount) -> int16
+            int16_t count = static_cast<int16_t>(cpu_.pop16());
+            int16_t first = static_cast<int16_t>(cpu_.pop16());
+            uint32_t buf  = cpu_.pop32();
+            std::string s;
+            if (buf && count > 0) {
+                s.reserve(static_cast<size_t>(count));
+                for (int16_t i = 0; i < count; ++i) {
+                    s.push_back(static_cast<char>(mem_.read8(buf + static_cast<uint32_t>(first + i))));
+                }
+            }
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(BitmapFonts::stringWidth(qd_.state().txFont, s)));
+            return true;
+        }
+        case 0xA898: { // _GetPenState(VAR pnState) (18 bytes)
+            uint32_t ptr = cpu_.pop32();
+            if (ptr) {
+                mem_.writePoint(ptr + 0, qd_.state().penLoc);
+                mem_.writePoint(ptr + 4, {qd_.state().penH, qd_.state().penW});
+                mem_.write16(ptr + 8, static_cast<uint16_t>(qd_.state().penMode));
+                mem_.writeBytes(ptr + 10, qd_.state().penPat.data(), 8);
+            }
+            return true;
+        }
+        case 0xA899: { // _SetPenState(pnState)
+            uint32_t ptr = cpu_.pop32();
+            if (ptr) {
+                qd_.state().penLoc  = mem_.readPoint(ptr + 0);
+                MacPoint ps = mem_.readPoint(ptr + 4);
+                qd_.state().penH    = ps.v;
+                qd_.state().penW    = ps.h;
+                qd_.state().penMode = static_cast<int16_t>(mem_.read16(ptr + 8));
+                mem_.readBytes(ptr + 10, qd_.state().penPat.data(), 8);
+                if (currentPort_) syncPortFromQuickDraw(currentPort_);
+            }
+            return true;
+        }
+        case 0xA8A6: { // _EqualRect(rect1, rect2) -> Boolean
+            MacRect b = mem_.readRect(cpu_.pop32());
+            MacRect a = mem_.readRect(cpu_.pop32());
             bool eq = (a.top == b.top && a.left == b.left && a.bottom == b.bottom && a.right == b.right);
             mem_.write16(cpu_.a[7], eq ? 0x0100 : 0x0000);
             return true;
         }
-        case 0xA8EB: { // _EmptyRgn(rgn) -> Boolean
-            MacRect r = regionToRect(cpu_.pop32());
-            mem_.write16(cpu_.a[7], r.empty() ? 0x0100 : 0x0000);
+        case 0xA8AA: { // _SectRect(src1, src2, VAR dst) -> Boolean
+            uint32_t dstPtr = cpu_.pop32();
+            MacRect b = mem_.readRect(cpu_.pop32());
+            MacRect a = mem_.readRect(cpu_.pop32());
+            MacRect out = {std::max(a.top, b.top), std::max(a.left, b.left),
+                           std::min(a.bottom, b.bottom), std::min(a.right, b.right)};
+            bool ok = !out.empty();
+            if (!ok) out = {0, 0, 0, 0};
+            if (dstPtr) mem_.writeRect(dstPtr, out);
+            mem_.write16(cpu_.a[7], ok ? 0x0100 : 0x0000);
+            return true;
+        }
+        case 0xA8AB: { // _UnionRect(src1, src2, VAR dst)
+            uint32_t dstPtr = cpu_.pop32();
+            MacRect b = mem_.readRect(cpu_.pop32());
+            MacRect a = mem_.readRect(cpu_.pop32());
+            MacRect out = {std::min(a.top, b.top), std::min(a.left, b.left),
+                           std::max(a.bottom, b.bottom), std::max(a.right, b.right)};
+            if (dstPtr) mem_.writeRect(dstPtr, out);
             return true;
         }
         case 0xAA07: { mem_.write32(cpu_.a[7], mem_.newHandle(28, true)); return true; } // _NewPixPat() -> PixPatHandle
@@ -2463,6 +2616,15 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             if (auto* w = findWindowByPtr(wPtr)) { w->visible = false; redrawDesktopAndWindows(); }
             return true;
         }
+        case 0xA919: { // _GetWTitle(win, VAR title)
+            uint32_t tPtr = cpu_.pop32();
+            uint32_t wPtr = cpu_.pop32();
+            if (tPtr) {
+                auto* w = findWindowByPtr(wPtr);
+                mem_.writePString(tPtr, w ? w->title : "");
+            }
+            return true;
+        }
         case 0xA91A: { // _SetWTitle(win, title)
             uint32_t tPtr = cpu_.pop32();
             uint32_t wPtr = cpu_.pop32();
@@ -2470,6 +2632,51 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
                 w->title = mem_.readPString(tPtr);
                 redrawDesktopAndWindows();
             }
+            return true;
+        }
+        case 0xA91B: { // _MoveWindow(win, hGlobal, vGlobal, front)
+            bool front = (cpu_.pop16() & 0xFF00) != 0;
+            int16_t vG = static_cast<int16_t>(cpu_.pop16());
+            int16_t hG = static_cast<int16_t>(cpu_.pop16());
+            uint32_t wPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (auto* w = findWindowByPtr(wPtr)) {
+                int16_t ww = static_cast<int16_t>(w->contentRect.width());
+                int16_t wh = static_cast<int16_t>(w->contentRect.height());
+                w->contentRect = {vG, hG, static_cast<int16_t>(vG + wh), static_cast<int16_t>(hG + ww)};
+                if (auto* d = findDialogByPtr(wPtr)) d->bounds = w->contentRect;
+                MacRect pb = {static_cast<int16_t>(-vG), static_cast<int16_t>(-hG),
+                              static_cast<int16_t>(static_cast<int>(mem_.screenHeight()) - vG),
+                              static_cast<int16_t>(static_cast<int>(mem_.screenWidth()) - hG)};
+                mem_.writeRect(wPtr + 8, pb);
+                if (front) {
+                    HLEWindow copy = *w;
+                    windows_.erase(std::remove_if(windows_.begin(), windows_.end(),
+                                                  [wPtr](const HLEWindow& x) { return x.ptr == wPtr; }),
+                                   windows_.end());
+                    windows_.push_back(copy);
+                }
+                redrawDesktopAndWindows();
+                if (findDialogByPtr(wPtr)) drawDialog(wPtr);
+            }
+            return true;
+        }
+        case 0xA91D: { // _SizeWindow(win, w, h, fUpdate)
+            cpu_.pop16(); // fUpdate
+            int16_t nh = static_cast<int16_t>(cpu_.pop16());
+            int16_t nw = static_cast<int16_t>(cpu_.pop16());
+            uint32_t wPtr = cpu_.pop32();
+            if (auto* w = findWindowByPtr(wPtr)) {
+                w->contentRect.right = static_cast<int16_t>(w->contentRect.left + nw);
+                w->contentRect.bottom = static_cast<int16_t>(w->contentRect.top + nh);
+                mem_.writeRect(wPtr + 16, {0, 0, nh, nw});
+                if (auto* d = findDialogByPtr(wPtr)) d->bounds = w->contentRect;
+                redrawDesktopAndWindows();
+            }
+            return true;
+        }
+        case 0xA92B: { // _GrowWindow(win, startPt, bBox) -> long
+            cpu_.pop32(); cpu_.pop32(); cpu_.pop32();
+            mem_.write32(cpu_.a[7], 0);
             return true;
         }
         case 0xA91F: // _SelectWindow
@@ -2719,6 +2926,110 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
         case 0xA947: { cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); return true; } // _SetItem
         case 0xA84E: { uint32_t c = cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); if (c) mem_.write16(c, 0); return true; } // _GetItemCmd
         case 0xA84F: { cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); return true; } // _SetItemCmd
+        case 0xA932: { // _DisposMenu(theMenu)
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            menus_.erase(std::remove_if(menus_.begin(), menus_.end(),
+                                        [h](const HLEMenu& m) { return m.handle == h; }),
+                         menus_.end());
+            if (h) mem_.disposeHandle(h);
+            return true;
+        }
+        case 0xA936: { // _DeleteMenu(menuID)
+            int16_t mid = static_cast<int16_t>(cpu_.pop16());
+            menus_.erase(std::remove_if(menus_.begin(), menus_.end(),
+                                        [mid](const HLEMenu& m) { return m.menuID == mid; }),
+                         menus_.end());
+            return true;
+        }
+        case 0xA939: // _EnableItem(theMenu, item)
+        case 0xA93A: { // _DisableItem(theMenu, item)
+            int16_t item = static_cast<int16_t>(cpu_.pop16());
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            for (auto& m : menus_) {
+                if (m.handle == h && item >= 1 && item <= static_cast<int16_t>(m.items.size())) {
+                    m.items[static_cast<size_t>(item - 1)].enabled = (op == 0xA939);
+                    break;
+                }
+            }
+            return true;
+        }
+        case 0xA945: { // _CheckItem(theMenu, item, checked)
+            bool chk = (cpu_.pop16() & 0xFF00) != 0;
+            int16_t item = static_cast<int16_t>(cpu_.pop16());
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            for (auto& m : menus_) {
+                if (m.handle == h && item >= 1 && item <= static_cast<int16_t>(m.items.size())) {
+                    m.items[static_cast<size_t>(item - 1)].checked = chk;
+                    break;
+                }
+            }
+            return true;
+        }
+        case 0xA949: { // _GetMHandle(menuID) -> MenuHandle
+            int16_t mid = static_cast<int16_t>(cpu_.pop16());
+            uint32_t h = 0;
+            for (const auto& m : menus_) if (m.menuID == mid) { h = m.handle; break; }
+            mem_.write32(cpu_.a[7], h);
+            return true;
+        }
+        case 0xA950: { // _CountMItems(theMenu) -> int16
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            uint16_t cnt = 0;
+            for (const auto& m : menus_) if (m.handle == h) { cnt = static_cast<uint16_t>(m.items.size()); break; }
+            mem_.write16(cpu_.a[7], cnt);
+            return true;
+        }
+        case 0xA9BF: { // _GetMenu(resourceID) -> MenuHandle
+            int16_t id = static_cast<int16_t>(cpu_.pop16());
+            uint32_t h = loadResourceHandle(fourCC("MENU"), id);
+            if (!h) {
+                h = mem_.newHandle(16, true);
+                mem_.write16(mem_.derefHandle(h), static_cast<uint16_t>(id));
+            }
+            bool exists = false;
+            for (const auto& m : menus_) if (m.handle == h) { exists = true; break; }
+            if (!exists) {
+                HLEMenu m;
+                m.handle = h;
+                m.menuID = id;
+                if (const ResourceEntry* res = appResources_.find(fourCC("MENU"), id); res && res->data.size() >= 15) {
+                    m.menuID = static_cast<int16_t>((static_cast<uint16_t>(res->data[0]) << 8) | res->data[1]);
+                    uint8_t tlen = res->data[14];
+                    if (15u + tlen <= res->data.size()) {
+                        m.title.assign(reinterpret_cast<const char*>(&res->data[15]), tlen);
+                    }
+                    size_t pos = 15u + tlen;
+                    while (pos < res->data.size()) {
+                        uint8_t ilen = res->data[pos++];
+                        if (ilen == 0 || pos + ilen + 4 > res->data.size()) break;
+                        HLEMenuItem it;
+                        it.text.assign(reinterpret_cast<const char*>(&res->data[pos]), ilen);
+                        it.isSeparator = (!it.text.empty() && it.text[0] == '-');
+                        pos += ilen;
+                        it.cmdKey = static_cast<char>(res->data[pos + 1]);
+                        pos += 4;
+                        m.items.push_back(it);
+                    }
+                }
+                menus_.push_back(std::move(m));
+            }
+            mem_.write32(cpu_.a[7], h);
+            return true;
+        }
+        case 0xA94A: { // _PlotIcon(theRect, theIcon)
+            uint32_t iconH = cpu_.pop32();
+            uint32_t rectP = cpu_.pop32();
+            if (iconH && rectP) {
+                uint32_t ip = mem_.derefHandle(iconH);
+                if (ip && mem_.getHandleSize(iconH) >= 128) {
+                    MacRect r = mem_.readRect(rectP);
+                    uint8_t iconBits[128];
+                    mem_.readBytes(ip, iconBits, 128);
+                    qd_.drawIcon32(iconBits, nullptr, r.left, r.top, false);
+                }
+            }
+            return true;
+        }
         case 0xA94D: { cpu_.pop32(); cpu_.pop32(); return true; } // _AddResMenu
     }
     return false;
