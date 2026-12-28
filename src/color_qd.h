@@ -182,12 +182,27 @@ private:
     uint32_t ctSeedCounter_     = 0x00000401u;
     int16_t  lastQDErr_         = 0;
 
-    // Host-side cached active CLUT & 4-4-4 inverse lookup table
+    // Host-side cached active CLUT & 4-4-4 inverse lookup table (built lazily)
     std::array<MacRGB16, 256> activeClut_{};
     int activeClutCount_ = 256;
     uint32_t activeClutSeed_ = 0;
     std::array<uint8_t, 4096> invTable444_{};
     bool invTableValid_ = false;
+
+    // 8-entry LRU cache for offscreen / sprite ColorTables & lazy 4-4-4 inverse tables
+    struct ClutCacheEntry {
+        uint32_t pmTable = 0;
+        uint32_t seed    = 0;
+        uint64_t hash    = 0;
+        uint64_t lastUse = 0;
+        int      count   = 0;
+        bool     invValid = false;
+        std::array<MacRGB16, 256> clut{};
+        std::array<uint8_t, 4096> inv444{};
+    };
+    static constexpr size_t kClutCacheSize = 8;
+    std::array<ClutCacheEntry, kClutCacheSize> clutCache_{};
+    uint64_t clutCacheTick_ = 0;
 
     // Window -> PaletteHandle registry
     std::unordered_map<uint32_t, uint32_t> windowPalettes_;
@@ -203,9 +218,13 @@ private:
     MacRect regionBBox(uint32_t rgnHandle) const;
     uint8_t* resolveHostPtr(uint32_t addr, uint32_t byteLen) const;
     void ensureActiveClutSynced();
+    void ensureActiveInvTable();
     void pushActiveClutToMemory();
     void updateGDITableInRam();
     void applyPaletteToMainDevice(uint32_t palH);
+    bool resolveCachedColorTable(uint32_t cTabH, bool needInv,
+                                 const MacRGB16*& outClut, int& outCount,
+                                 const uint8_t*& outInv444, uint32_t* outSeed = nullptr);
 
     // Core unified blit engine (handles RAM or host source, optional mask bitmap, optional mask/clip regions)
     void blitCore(uint32_t currentPort,

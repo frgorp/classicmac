@@ -92,14 +92,13 @@ endif()
 set(LITEHTML_BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(LITEHTML_ENABLE_LINT OFF CACHE BOOL "" FORCE)
 set(EXTERNAL_GUMBO OFF CACHE BOOL "" FORCE)
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.deps/litehtml/CMakeLists.txt")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.deps/litehtml/src/el_svg.cpp")
     set(FETCHCONTENT_SOURCE_DIR_LITEHTML "${CMAKE_CURRENT_SOURCE_DIR}/.deps/litehtml" CACHE PATH "" FORCE)
 endif()
 FetchContent_Declare(
     litehtml
     GIT_REPOSITORY https://github.com/litehtml/litehtml.git
     GIT_TAG        13a32c7e366eb5cabf024e831be34b4047003777
-    GIT_SHALLOW    TRUE
 )
 FetchContent_MakeAvailable(litehtml)
 
@@ -196,6 +195,9 @@ endif()
 add_library(classicmac_core STATIC
     src/memory.cpp
     src/m68k.cpp
+    src/ppc.cpp
+    src/pef_loader.cpp
+    src/ppc_toolbox.cpp
     src/fonts.cpp
     src/quickdraw.cpp
     src/color_qd.cpp
@@ -275,6 +277,9 @@ add_executable(test_classicmac
     tests/test_subsystems.cpp
     tests/test_m68k_perf.cpp
     tests/test_color_qd.cpp
+    tests/test_ppc.cpp
+    tests/test_browser_rendering.cpp
+    tests/test_toolbox_apps.cpp
 )
 target_link_libraries(test_classicmac PRIVATE classicmac_core GTest::gtest_main)
 if(WIN32)

@@ -493,7 +493,17 @@ int main(int argc, char** argv) {
 
     bool running = true;
     bool dirty = true;
+    bool mouseCaptured = false;
+    auto lastLoopTime = std::chrono::steady_clock::now();
     std::vector<uint8_t> rgbBuf(static_cast<size_t>(fbW) * fbH * 3, 255);
+
+    auto releaseCapture = [&]() {
+        if (mouseCaptured) {
+            SDL_CaptureMouse(SDL_FALSE);
+            mouseCaptured = false;
+        }
+        web.endScrollbarDrag();
+    };
 
     auto mapWindowToFB = [&](int wx, int wy, int& fx, int& fy) {
         int ww = fbW, wh = fbH;
@@ -514,6 +524,8 @@ int main(int argc, char** argv) {
                 running = false;
             } else if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_EXPOSED) {
                 dirty = true;
+            } else if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                releaseCapture();
             } else if (ev.type == SDL_MOUSEWHEEL) {
                 web.scrollBy(-ev.wheel.y * 36);
                 dirty = true;
@@ -569,18 +581,23 @@ int main(int argc, char** argv) {
                     if (vp.contains(fx, fy)) {
                         if (web.handleClick(fx - vp.left, fy - vp.top, vp, true)) {
                             TESetText(bar.urlEdit, web.currentUrl());
+                            if (web.isDraggingScrollbar() || web.isHoldingScrollbar()) {
+                                SDL_CaptureMouse(SDL_TRUE);
+                                mouseCaptured = true;
+                            }
                         }
                     }
                 }
                 dirty = true;
-            } else if (ev.type == SDL_MOUSEMOTION && (ev.motion.state & SDL_BUTTON_LMASK)) {
-                if (web.isDraggingScrollbar()) {
+            } else if (ev.type == SDL_MOUSEMOTION) {
+                bool leftDown = mouseCaptured || ((ev.motion.state & SDL_BUTTON_LMASK) != 0);
+                if (leftDown && (web.isDraggingScrollbar() || web.isHoldingScrollbar())) {
                     int fx = 0, fy = 0;
                     mapWindowToFB(ev.motion.x, ev.motion.y, fx, fy);
                     if (web.handleScrollbarDrag(fy)) dirty = true;
                 }
             } else if (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT) {
-                web.endScrollbarDrag();
+                releaseCapture();
             } else if (ev.type == SDL_KEYDOWN) {
                 SDL_Keycode sym = ev.key.keysym.sym;
                 bool shift = (ev.key.keysym.mod & KMOD_SHIFT) != 0;
@@ -670,6 +687,13 @@ int main(int argc, char** argv) {
             }
         }
 
+        auto now = std::chrono::steady_clock::now();
+        int dtMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now - lastLoopTime).count());
+        lastLoopTime = now;
+        if (web.isHoldingScrollbar() && web.tickScrollbarHold(dtMs)) {
+            dirty = true;
+        }
+
         if (web.poll()) {
             if (!bar.urlEdit->active) {
                 mac::toolbox_ui::TESetText(bar.urlEdit, web.currentUrl());
@@ -702,7 +726,7 @@ int main(int argc, char** argv) {
             glEnd();
             SDL_GL_SwapWindow(win);
         } else {
-            SDL_Delay(12);
+            SDL_Delay(web.isHoldingScrollbar() ? 8 : 12);
         }
     }
 

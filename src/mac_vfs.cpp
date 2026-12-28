@@ -385,8 +385,12 @@ int16_t MacVFS::resolveParentAndName(int16_t vRefNum, int32_t dirID, const std::
                                      int32_t& outParentDirId, std::string& outLeafName) const {
     int16_t realVol = DEFAULT_VREFNUM;
     int32_t baseDir = ROOT_DIR_ID;
-    bool hasColon = (macPath.find(':') != std::string::npos);
-    bool isFullPath = hasColon && !macPath.empty() && macPath[0] != ':';
+    // Strip trailing colons (directory syntax like ":Levels:" or "Macintosh HD:Preferences:")
+    std::string p = macPath;
+    while (p.size() > 1 && p.back() == ':') p.pop_back();
+
+    bool hasColon = (p.find(':') != std::string::npos);
+    bool isFullPath = hasColon && !p.empty() && p[0] != ':';
 
     if (!isFullPath) {
         if (!resolveWD(vRefNum, realVol, baseDir)) {
@@ -403,11 +407,12 @@ int16_t MacVFS::resolveParentAndName(int16_t vRefNum, int32_t dirID, const std::
         return noErr;
     }
 
-    // Strip a single trailing colon (directory syntax like "Macintosh HD:Preferences:")
-    std::string p = macPath;
-    while (p.size() > 1 && p.back() == ':') p.pop_back();
-
     if (!hasColon) {
+        if (!macPath.empty() && macPath.back() == ':' && macNameEq(p, volumeName_)) {
+            outParentDirId = 1;
+            outLeafName = volumeName_;
+            return noErr;
+        }
         if (!findNodeById(baseDir)) return dirNFErr;
         outParentDirId = baseDir;
         outLeafName = p;
@@ -1506,6 +1511,9 @@ int16_t MacVFS::pbOpenWD(uint32_t pb, Memory& mem) {
         if (!path.empty()) {
             int16_t err = noErr;
             const VfsNode* n = resolveNode(vRefNum, dirID, path, &err);
+            if ((!n || !n->isDir) && vRefNum == DEFAULT_VREFNUM && dirID == 0) {
+                n = resolveNode(0, 0, path, &err);
+            }
             if (!n || !n->isDir) return dirNFErr;
             dirID = n->id;
         }
@@ -1648,7 +1656,10 @@ int16_t MacVFS::pbGetCatInfo(uint32_t pb, Memory& mem) {
     if (dirIndex != 0 && namePtr) {
         mem.writePString(namePtr, node->name, 31);
     }
-    mem.write16(pb + 22, static_cast<uint16_t>(DEFAULT_VREFNUM));
+    // Preserve Working Directory refNums (< -1) across repeated indexed PBGetCatInfo loops!
+    if (vRefNum == 0) {
+        mem.write16(pb + 22, static_cast<uint16_t>(DEFAULT_VREFNUM));
+    }
     mem.write8(pb + 31, 0); // ioACUser
 
     if (node->isDir) {

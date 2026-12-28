@@ -1,10 +1,32 @@
 # MacWeb Standalone Browser
 
-`MacWeb` can be built completely independently of the ClassicMac 68000 emulator (no M68k CPU, no Dear ImGui, no Finder desktop required). It shares the `macweb_core` library (`litehtml` + `QuickJS` + `stb_image` + Mac OS Toolkit UI Emulation + `IWidgetFramework` adapter) across:
+`MacWeb` can be built completely independently of the ClassicMac 68000 emulator (no M68k CPU, no Dear ImGui, no Finder desktop required). It shares the `macweb_core` library (`litehtml` HEAD + `QuickJS` + `stb_truetype` anti-aliased TrueType typography + pure C++17 anti-aliased SVG rasterizer + `stb_image` + dynamic WebP + HTML5 `<video>`/`<audio>` + Mac OS Toolkit UI Emulation + `IWidgetFramework` adapter) across:
 
-- **Linux x64** (`macweb`)
+- **Linux x64** (`macweb`, full SDL2 + OpenGL + SDL2 Audio + headless screenshot CLI)
+- **Linux m68k** (`macweb` headless / `macweb_core` via `cmake/toolchain-m68k-linux.cmake`)
+- **Linux PowerPC (32-bit BE)** (`macweb` headless / `macweb_core` via `cmake/toolchain-ppc-linux.cmake`)
 - **Windows x64** (`macweb.exe`, static MinGW-w64)
-- **Real PowerPC Classic Mac OS 7.5.5 – 9.2.2** (PEF/CFM via [Retro68](https://github.com/autc04/Retro68))
+- **Real PowerPC & 68k Classic Mac OS 7.5.5 – 9.2.2** (PEF/CFM / 68k via [Retro68](https://github.com/autc04/Retro68): `cmake/toolchain-ppc-retro68.cmake`, `cmake/toolchain-m68k-retro68.cmake`)
+
+---
+
+## Headless Screenshot & Media CLI
+
+Any Linux/x64/m68k/PowerPC build supports pure headless rendering (zero X11/OpenGL/SDL2 required when built with `-DMACWEB_HEADLESS_ONLY=ON`):
+
+```bash
+# Capture a 1024x768 PNG screenshot of a live site
+./build-macweb-linux/macweb --url https://www.google.ca --width 1024 --height 768 --wait-ms 5000 --screenshot google.png
+
+# Include classic MacWeb toolbar + URL bar + scrollbar chrome
+./build-macweb-linux/macweb --url https://en.wikipedia.org/wiki/Macintosh --chrome --screenshot wiki_chrome.png
+
+# Decode & render live HTML5 <video> frames via ffmpeg
+./build-macweb-linux/macweb --url https://commons.wikimedia.org/wiki/File:Big_Buck_Bunny_Trailer_400p.ogv --play-video --screenshot bbb_playing.png
+
+# Interactive headless click + text typing + Enter submission
+./build-macweb-linux/macweb --url https://www.google.ca --click 450,315 --type "Macintosh" --enter --screenshot results.png
+```
 
 ---
 
@@ -67,8 +89,23 @@ cmake -S browser -B build-macweb-win64 -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-macweb-win64 -j$(nproc)
 ```
 
-### PowerPC Classic Mac OS 7.5.5 – 9.2.2 (Retro68)
-Requires [Retro68](https://github.com/autc04/Retro68) built for `powerpc-apple-macos` (set `RETRO68_TOOLCHAIN_ROOT`):
+### Linux m68k & PowerPC Cross-Compile (Headless / `macweb_core`)
+```bash
+# Motorola 68020+ (m68k-linux-gnu-g++)
+cmake -S browser -B build-macweb-m68k -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/toolchain-m68k-linux.cmake" \
+  -DMACWEB_HEADLESS_ONLY=ON
+cmake --build build-macweb-m68k -j$(nproc)
+
+# PowerPC 32-bit Big-Endian (powerpc-linux-gnu-g++)
+cmake -S browser -B build-macweb-ppc -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/toolchain-ppc-linux.cmake" \
+  -DMACWEB_HEADLESS_ONLY=ON
+cmake --build build-macweb-ppc -j$(nproc)
+```
+
+### PowerPC & 68k Classic Mac OS 7.5.5 – 9.2.2 (Retro68)
+Requires [Retro68](https://github.com/autc04/Retro68) built for `powerpc-apple-macos` or `m68k-apple-macos` (set `RETRO68_TOOLCHAIN_ROOT`; pass `cmake/toolchain-m68k-retro68.cmake` for 68k):
 
 - **Mode 1 (Proxy — zero TLS dependency on Classic Mac OS):**
   ```bash

@@ -60,14 +60,13 @@ if(NOT TARGET litehtml)
     set(LITEHTML_BUILD_TESTING OFF CACHE BOOL "" FORCE)
     set(LITEHTML_ENABLE_LINT OFF CACHE BOOL "" FORCE)
     set(EXTERNAL_GUMBO OFF CACHE BOOL "" FORCE)
-    if(EXISTS "${CLASSICMAC_ROOT}/.deps/litehtml/CMakeLists.txt")
+    if(EXISTS "${CLASSICMAC_ROOT}/.deps/litehtml/src/el_svg.cpp")
         set(FETCHCONTENT_SOURCE_DIR_LITEHTML "${CLASSICMAC_ROOT}/.deps/litehtml" CACHE PATH "" FORCE)
     endif()
     FetchContent_Declare(
         litehtml
         GIT_REPOSITORY https://github.com/litehtml/litehtml.git
         GIT_TAG        13a32c7e366eb5cabf024e831be34b4047003777
-        GIT_SHALLOW    TRUE
     )
     FetchContent_MakeAvailable(litehtml)
 endif()

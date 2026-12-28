@@ -23,6 +23,7 @@ static void printUsage(const char* prog) {
         "  --scanlines                  Enable subtle CRT scanlines\n"
         "  --mute                       Start with audio muted\n"
         "  --open <file>                Mount/launch a .sit, .hqx, .bin, HFS/MFS .dsk/.img, or .rsrc\n"
+        "  --arch <auto|ppc|68k>        Architecture preference for Fat/PowerPC apps (default: auto)\n"
         "  --shared-dir <folder>        Mount a host directory as a persistent Classic Mac volume\n"
         "  --config <classicmac.ini>    Load/save emulator settings from a custom INI file\n"
         "  --run-demo <name>            Launch built-in 68000 app: browser | bounce | qd | moire | hello\n"
@@ -70,6 +71,15 @@ int main(int argc, char** argv) {
             opts.scale = std::atoi(argv[++i]); opts.cliSetScale = true;
         } else if (arg == "--open" && i + 1 < argc) {
             opts.openFile = argv[++i];
+        } else if ((arg == "--arch" && i + 1 < argc) || arg.rfind("--arch=", 0) == 0) {
+            std::string archVal = (arg == "--arch") ? argv[++i] : arg.substr(7);
+            if (archVal == "ppc" || archVal == "PPC" || archVal == "powerpc") {
+                mac::MacDesktop::setDefaultArchPref(mac::ArchPref::PPC);
+            } else if (archVal == "68k" || archVal == "68K" || archVal == "m68k") {
+                mac::MacDesktop::setDefaultArchPref(mac::ArchPref::M68k);
+            } else {
+                mac::MacDesktop::setDefaultArchPref(mac::ArchPref::Auto);
+            }
         } else if (arg == "--shared-dir" && i + 1 < argc) {
             opts.sharedDir = argv[++i];
         } else if (arg == "--config" && i + 1 < argc) {

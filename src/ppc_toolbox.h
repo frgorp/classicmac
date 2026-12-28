@@ -1,0 +1,367 @@
+#pragma once
+
+#include "color_qd.h"
+#include "disk_loader.h"
+#include "mac_audio.h"
+#include "mac_vfs.h"
+#include "memory.h"
+#include "pef_loader.h"
+#include "pict_decoder.h"
+#include "ppc.h"
+#include "quickdraw.h"
+#include "resource_mgr.h"
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace mac {
+
+struct PPCEvent {
+    uint16_t what      = 0;
+    uint32_t message   = 0;
+    uint32_t when      = 0;
+    MacPoint where     = {0, 0};
+    uint16_t modifiers = 0x0080; // btnState = up
+    uint32_t evQElPtr  = 0;      // Live 22-byte EvQEl RAM block for PPostEvent
+};
+
+struct PPCWindow {
+    uint32_t ptr = 0; // WindowPtr in emulated RAM (GrafPort/CGrafPort + WindowRecord = 156 bytes)
+    MacRect  contentRect{};
+    std::string title;
+    bool     visible     = true;
+    bool     hilited     = true;
+    bool     hasGoAway   = true;
+    int16_t  procID      = 0;
+    uint32_t refCon      = 0;
+    bool     needsUpdate = true;
+    bool     isColorPort = false;
+    bool     frameDrawn  = false;
+};
+
+struct PPCMenuItem {
+    std::string text;
+    char cmdKey = 0;
+    bool enabled = true;
+    bool checked = false;
+    bool isSeparator = false;
+};
+
+struct PPCMenu {
+    uint32_t handle = 0;
+    int16_t  menuID = 0;
+    std::string title;
+    std::vector<PPCMenuItem> items;
+};
+
+struct PPCControl {
+    uint32_t handle    = 0;
+    uint32_t windowPtr = 0;
+    MacRect  rect{};
+    std::string title;
+    bool     visible    = true;
+    int16_t  value      = 0;
+    int16_t  minVal     = 0;
+    int16_t  maxVal     = 1;
+    int16_t  procID     = 0;
+    uint8_t  hilite     = 0;
+    uint32_t refCon     = 0;
+    uint32_t actionProc = 0;
+};
+
+struct PPCDialogItem {
+    int16_t  itemType = 0;
+    MacRect  box{};
+    uint32_t handle   = 0;
+    std::string text;
+    bool     hidden   = false;
+};
+
+struct PPCDialog {
+    uint32_t ptr = 0;
+    MacRect  bounds{};
+    int16_t  procID      = 1;
+    std::string title;
+    bool     visible     = true;
+    uint32_t itemsHandle = 0;
+    std::vector<PPCDialogItem> items;
+};
+
+struct PPCList {
+    uint32_t handle    = 0;
+    uint32_t windowPtr = 0;
+    MacRect  rView{};
+    MacRect  dataBounds{};
+    MacPoint cellSize  = {16, 100};
+    int16_t  lastRow   = -1;
+    int16_t  lastCol   = -1;
+    std::unordered_map<uint32_t, std::vector<uint8_t>> cells;
+    std::unordered_map<uint32_t, bool> selected;
+};
+
+struct PPCMissingImport {
+    std::string library;
+    std::string symbol;
+    uint64_t    callCount = 0;
+};
+
+// Classic Mac OS PowerPC CFM Runtime & ABI Bridge:
+// Implements InterfaceLib, ControlsLib, WindowsLib, MenusLib, DialogsLib, AppearanceLib,
+// SoundLib, DrawSprocketLib, ThreadsLib, StdCLib, MathLib, and Mixed Mode Manager.
+class PPCToolbox {
+public:
+    PPCToolbox(Memory& mem, PPCCPU& cpu, QuickDraw& qd);
+
+    void reset();
+    void setAudio(MacAudio* audio) { audio_ = audio; }
+
+    // Launch a PowerPC or Fat 68k+PPC Mac OS application from dataFork + ResourceFork
+    bool launchApplication(const std::string& appName,
+                           const std::vector<uint8_t>& dataFork,
+                           const ResourceFork& rsrc,
+                           std::string& errorMsg,
+                           const MountedVolume* mountedVol = nullptr);
+
+    // Launch a pre-built raw PEF container directly (great for tests & direct PEF loading)
+    bool launchPEF(const std::string& appName,
+                   const std::vector<uint8_t>& pefData,
+                   const ResourceFork& rsrc,
+                   std::string& errorMsg);
+
+    // Register a custom or standard import stub manually (returns stubId, emits [sc;blr;'STUB';id] + TVector)
+    uint32_t registerImportStub(const std::string& library, const std::string& symbol,
+                                uint32_t* outStubAddr = nullptr, uint32_t* outTvecAddr = nullptr);
+
+    // Create a PEFImportResolver bound to this PPCToolbox instance
+    PEFImportResolver makeImportResolver();
+
+    void stopApplication();
+    bool isAppRunning() const { return appRunning_; }
+    bool isAppCrashed() const { return appCrashed_; }
+    const std::string& currentAppName() const { return appName_; }
+    const LoadedFragment& loadedFragment() const { return fragment_; }
+
+    // Advance one 60 Hz frame (runs PPC CPU slice up to maxCycles, yields on WaitNextEvent idle)
+    void tickFrame(uint32_t maxCycles = 2000000u);
+
+    // Input injection from host
+    void postMouseDown(int x, int y, uint16_t modifiers = 0);
+    void postMouseUp(int x, int y, uint16_t modifiers = 0);
+    void postMouseMove(int x, int y, bool buttonDown);
+    void postKeyDown(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers = 0);
+    void postKeyUp(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers = 0);
+
+    // Direct dispatch entry point (installed on PPCCPU::setImportHandler)
+    void handleImportCall(uint32_t stubId);
+
+    // Accessors for subsystems & diagnostics
+    ColorQD& colorQD() { return cqd_; }
+    const ColorQD& colorQD() const { return cqd_; }
+    MacVFS& vfs() { return vfs_; }
+    const MacVFS& vfs() const { return vfs_; }
+    uint32_t qdGlobalsAddr() const { return qdGlobalsAddr_; }
+    uint32_t currentPort() const { return currentPort_; }
+    uint32_t ticks() const { return ticks_; }
+    const std::string& stdoutBuffer() const { return stdoutBuf_; }
+    void clearStdoutBuffer() { stdoutBuf_.clear(); }
+    std::vector<PPCMissingImport> missingImports() const;
+    std::string formatDiagnostics() const;
+
+    // Active custom cursor & visibility
+    const MacCursor* activeCustomCursor() const { return hasCustomCursor_ ? &customCursor_ : nullptr; }
+    bool isCursorHidden() const { return cursorHidden_; }
+
+    // Callback when PPC app calls ExitToShell / exit()
+    std::function<void()> onExitToShell;
+
+    // PowerPC CFM ABI argument / return helpers (public for modular dispatch helpers)
+    inline uint32_t argU32(uint32_t idx) const {
+        if (idx < 8u) return cpu_.gpr[3u + idx];
+        return mem_.read32(cpu_.gpr[1] + 24u + idx * 4u);
+    }
+    inline int32_t  argI32(uint32_t idx) const { return static_cast<int32_t>(argU32(idx)); }
+    inline uint16_t argU16(uint32_t idx) const { return static_cast<uint16_t>(argU32(idx) & 0xFFFFu); }
+    inline int16_t  argI16(uint32_t idx) const { return static_cast<int16_t>(argU32(idx) & 0xFFFFu); }
+    inline bool     argBool(uint32_t idx) const { return (argU32(idx) & 0xFFu) != 0u; }
+    inline double   argF64(uint32_t fpIdx) const { return cpu_.fpr[1u + (fpIdx & 15u)]; }
+    inline float    argF32(uint32_t fpIdx) const { return static_cast<float>(cpu_.fpr[1u + (fpIdx & 15u)]); }
+
+    inline void retU32(uint32_t v) { cpu_.gpr[3] = v; }
+    inline void retI32(int32_t v)  { cpu_.gpr[3] = static_cast<uint32_t>(v); }
+    inline void retI16(int16_t v)  { cpu_.gpr[3] = static_cast<uint32_t>(static_cast<int32_t>(v)); }
+    inline void retBool(bool v)    { cpu_.gpr[3] = v ? 1u : 0u; }
+    inline void retF64(double d)   { cpu_.fpr[1] = d; }
+    inline void retF32(float f)    { cpu_.fpr[1] = static_cast<double>(f); }
+
+    // Read/write null-terminated C strings in emulated RAM
+    std::string readCString(uint32_t addr, size_t maxLen = 65536) const;
+    void writeCString(uint32_t addr, const std::string& s, size_t maxBufSize = 0);
+
+    // Mixed Mode helper: unwrap a RoutineDescriptor UPP (0xAAFE) or direct TVector
+    uint32_t resolveUPPToTVector(uint32_t upp) const;
+    uint32_t createRoutineDescriptor(uint32_t tvecAddr, uint32_t procInfo, uint8_t isa = 1u);
+
+    // Draw app chrome (menu bar + windows)
+    void drawAppChrome();
+    void drawAppMenuBar();
+
+private:
+    using HandlerFn = void (*)(PPCToolbox&);
+
+    struct StubBinding {
+        std::string library;
+        std::string symbol;
+        HandlerFn   fn        = nullptr;
+        uint64_t    callCount = 0;
+        bool        missing   = false;
+    };
+
+    struct StdioFile {
+        uint32_t ptr = 0; // Emulated RAM FILE* address
+        int16_t  vfsRefNum = 0;
+        bool     isMemory = false;
+        bool     readable = true;
+        bool     writable = false;
+        bool     eof = false;
+        bool     err = false;
+        int      ungetChar = -1;
+        uint32_t memPos = 0;
+        std::vector<uint8_t> memBuf;
+    };
+
+    Memory&    mem_;
+    PPCCPU&    cpu_;
+    QuickDraw& qd_;
+    ColorQD    cqd_;
+    MacVFS     vfs_;
+    MacAudio*  audio_ = nullptr;
+
+    LoadedFragment fragment_;
+    std::string    appName_;
+    bool           appRunning_ = false;
+    bool           appCrashed_ = false;
+    uint32_t       ticks_      = 0;
+    std::chrono::steady_clock::time_point launchTime_{};
+    int            consecutiveNullEvents_ = 0;
+
+    // Dense 1-based stub table (index == stubId) for O(1) dispatch
+    std::vector<StubBinding> stubs_;
+    // Registry of canonical symbol name -> HandlerFn
+    std::unordered_map<std::string, HandlerFn> handlerTable_;
+
+    // QuickDraw & global data exports in emulated RAM
+    uint32_t qdGlobalsAddr_ = 0; // 206-byte QDGlobals (thePort at +202)
+    uint32_t errnoAddr_     = 0;
+    uint32_t stdFilesAddr_  = 0; // stdin/stdout/stderr FILE structs
+    uint32_t piConstAddr_   = 0;
+    uint32_t nanConstAddr_  = 0;
+    uint32_t infConstAddr_  = 0;
+    uint32_t currentPort_   = 0;
+    uint32_t screenPort_    = 0;
+    uint32_t wMgrPort_      = 0;
+    bool     resLoadEnabled_ = true;
+
+    // Standard Mac UI state
+    std::vector<PPCWindow>  windows_;
+    std::vector<PPCMenu>    menus_;       // All loaded/created menus
+    std::vector<uint32_t>   menuBar_;     // Menu handles inserted into top menu bar (beforeID != -1)
+    std::vector<PPCControl> controls_;
+    std::vector<PPCDialog>  dialogs_;
+    std::vector<PPCList>    lists_;
+    std::string             paramText_[4];
+    std::deque<PPCEvent>    events_;
+    MacPoint                mousePos_     = {171, 256};
+    bool                    mouseBtnDown_ = false;
+    uint16_t                curModifiers_ = 0x0080;
+    std::array<uint8_t, 16> keyMap_{};
+    MacCursor               customCursor_{};
+    bool                    hasCustomCursor_ = false;
+    bool                    cursorHidden_    = false;
+    int                     cursorHideLevel_ = 0;
+    std::string             scrapText_;
+    int16_t                 scrapCount_      = 1;
+    uint32_t                scrapInfoPtr_    = 0;
+
+    // StdCLib runtime state
+    uint32_t randSeed_ = 1u;
+    uint32_t strtokState_ = 0;
+    std::string stdoutBuf_;
+    std::unordered_map<uint32_t, StdioFile> stdioFiles_;
+    std::unordered_map<uint32_t, uint32_t>  mallocSizes_; // ptr -> requested size (for realloc)
+    std::vector<uint32_t> atexitHandlers_;
+    uint32_t tmBufAddr_ = 0;
+
+    // Region / Poly / GWorld / Sound tracking
+    struct PPCDoubleBufStream {
+        uint32_t chanPtr = 0;
+        int      channelId = 0;
+        int      numChannels = 1;
+        int      sampleSize = 8;
+        double   sampleRate = 22254.54545;
+        uint32_t bufPtr[2] = {0, 0};
+        uint32_t doubleBackUPP = 0;
+        int      curBuf = 0;
+        bool     active = false;
+    };
+
+    uint32_t openRgnHandle_  = 0;
+    uint32_t openPolyHandle_ = 0;
+    std::vector<MacPoint> polyPoints_;
+    int nextSndChannelId_ = 1;
+    std::unordered_map<uint32_t, int> sndChannels_;
+    std::unordered_map<uint32_t, uint32_t> sndCallbacks_;
+    std::unordered_map<uint32_t, PPCDoubleBufStream> doubleBufStreams_;
+    uint32_t outputVolume_ = 0x01000100u;
+
+    void pumpDoubleBufferStream(PPCDoubleBufStream& stream);
+    void pumpDoubleBufferStreams();
+
+    // DrawSprocket context state
+    uint32_t dspContextPtr_ = 0;
+    uint32_t dspBackBufGWorld_ = 0;
+    uint32_t dspState_ = 0; // 0=active, 1=paused, 2=inactive
+
+    // AppleEvent handlers (key = (uint64_t(eventClass)<<32) | eventID)
+    std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> aeHandlers_;
+    bool oappPosted_ = false;
+
+    // Initialization & registration
+    void initHandlerTable();
+    void registerInterfaceLibHandlers();
+    void registerStdCLibHandlers();
+    void registerMathLibHandlers();
+    void registerMixedModeHandlers();
+    void initDataExports();
+    HandlerFn lookupHandler(const std::string& lib, const std::string& sym) const;
+    uint32_t lookupDataExport(const std::string& lib, const std::string& sym);
+
+    // Internal helpers
+    uint32_t createRectRegion(const MacRect& r);
+    MacRect  regionToRect(uint32_t rgnHandle) const;
+    void     setRegionRect(uint32_t rgnHandle, const MacRect& r);
+    PPCWindow* findWindow(uint32_t ptr);
+    PPCWindow* frontWindow();
+    PPCDialog* findDialog(uint32_t ptr);
+    void     drawWindowChrome(const PPCWindow& w, bool active, bool eraseContent);
+    void     drawControl(const PPCControl& c);
+    void     drawDialog(uint32_t dlgPtr);
+    void     parseDitlItems(PPCDialog& dlg, const uint8_t* data, size_t len);
+    uint32_t createWindowInternal(uint32_t wStorage, const MacRect& bounds, const std::string& title,
+                                  bool visible, int16_t procID, bool goAway, uint32_t refCon, bool isColor);
+    uint32_t createDialogInternal(uint32_t dStorage, const MacRect& bounds, const std::string& title,
+                                  bool visible, int16_t procID, bool goAway, uint32_t refCon,
+                                  uint32_t itemsHandle, const std::vector<uint8_t>* rawDitl);
+    bool     nextEventInternal(uint16_t mask, uint32_t evtPtr, bool removeFromQueue);
+    int      formatPrintf(char* outBuf, size_t outCap, const std::string& fmt,
+                          uint32_t firstArgSlot, uint32_t vaListAddr, bool useVaList);
+    int      parseSscanf(const std::string& input, const std::string& fmt, uint32_t firstArgSlot);
+    uint32_t allocStdioFile(StdioFile&& f);
+    StdioFile* findStdioFile(uint32_t ptr);
+};
+
+} // namespace mac

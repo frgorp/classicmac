@@ -1,0 +1,1371 @@
+#include "ppc.h"
+#include "pef_loader.h"
+#include "ppc_toolbox.h"
+#include "memory.h"
+#include "quickdraw.h"
+#include "resource_mgr.h"
+
+#include <gtest/gtest.h>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace mac {
+namespace {
+
+// =========================================================================
+// Mini PowerPC 32-bit Assembler Helpers (for crisp, readable unit tests)
+// =========================================================================
+namespace ppc_asm {
+    inline uint32_t addi(uint32_t d, uint32_t a, int16_t imm)   { return (14u << 26) | (d << 21) | (a << 16) | uint16_t(imm); }
+    inline uint32_t li(uint32_t d, int16_t imm)                 { return addi(d, 0, imm); }
+    inline uint32_t addis(uint32_t d, uint32_t a, int16_t imm)  { return (15u << 26) | (d << 21) | (a << 16) | uint16_t(imm); }
+    inline uint32_t lis(uint32_t d, int16_t imm)                { return addis(d, 0, imm); }
+    inline uint32_t addic(uint32_t d, uint32_t a, int16_t imm, bool rc = false) { return ((rc ? 13u : 12u) << 26) | (d << 21) | (a << 16) | uint16_t(imm); }
+    inline uint32_t subfic(uint32_t d, uint32_t a, int16_t imm) { return (8u << 26) | (d << 21) | (a << 16) | uint16_t(imm); }
+    inline uint32_t mulli(uint32_t d, uint32_t a, int16_t imm)  { return (7u << 26) | (d << 21) | (a << 16) | uint16_t(imm); }
+    inline uint32_t ori(uint32_t a, uint32_t s, uint16_t imm)   { return (24u << 26) | (s << 21) | (a << 16) | imm; }
+    inline uint32_t oris(uint32_t a, uint32_t s, uint16_t imm)  { return (25u << 26) | (s << 21) | (a << 16) | imm; }
+    inline uint32_t xori(uint32_t a, uint32_t s, uint16_t imm)  { return (26u << 26) | (s << 21) | (a << 16) | imm; }
+    inline uint32_t xoris(uint32_t a, uint32_t s, uint16_t imm) { return (27u << 26) | (s << 21) | (a << 16) | imm; }
+    inline uint32_t andi_(uint32_t a, uint32_t s, uint16_t imm) { return (28u << 26) | (s << 21) | (a << 16) | imm; }
+    inline uint32_t andis_(uint32_t a, uint32_t s, uint16_t imm){ return (29u << 26) | (s << 21) | (a << 16) | imm; }
+    inline uint32_t nop()                                       { return 0x60000000u; }
+
+    inline uint32_t cmpwi(uint32_t crf, uint32_t a, int16_t imm)  { return (11u << 26) | (crf << 23) | (a << 16) | uint16_t(imm); }
+    inline uint32_t cmplwi(uint32_t crf, uint32_t a, uint16_t imm){ return (10u << 26) | (crf << 23) | (a << 16) | imm; }
+
+    inline uint32_t b(int32_t off, bool lk = false, bool aa = false) {
+        return (18u << 26) | (static_cast<uint32_t>(off) & 0x03FFFFFCu) | (aa ? 2u : 0u) | (lk ? 1u : 0u);
+    }
+    inline uint32_t bc(uint32_t bo, uint32_t bi, int16_t bd, bool lk = false, bool aa = false) {
+        return (16u << 26) | (bo << 21) | (bi << 16) | (uint16_t(bd) & 0xFFFCu) | (aa ? 2u : 0u) | (lk ? 1u : 0u);
+    }
+    inline uint32_t bdnz(int16_t bd)   { return bc(16, 0, bd); }
+    inline uint32_t beq(int16_t bd)    { return bc(12, 2, bd); }
+    inline uint32_t bne(int16_t bd)    { return bc(4,  2, bd); }
+    inline uint32_t blt(int16_t bd)    { return bc(12, 0, bd); }
+    inline uint32_t bgt(int16_t bd)    { return bc(12, 1, bd); }
+    inline uint32_t blr()              { return 0x4E800020u; }
+    inline uint32_t bctr()             { return 0x4E800420u; }
+    inline uint32_t bctrl()            { return 0x4E800421u; }
+    inline uint32_t sc(uint32_t id = 0){ return 0x44000002u | ((id & 0x00FFFFFFu) << 2); }
+
+    inline uint32_t rlwinm(uint32_t a, uint32_t s, uint32_t sh, uint32_t mb, uint32_t me, bool rc = false) {
+        return (21u << 26) | (s << 21) | (a << 16) | (sh << 11) | (mb << 6) | (me << 1) | (rc ? 1u : 0u);
+    }
+    inline uint32_t rlwimi(uint32_t a, uint32_t s, uint32_t sh, uint32_t mb, uint32_t me, bool rc = false) {
+        return (20u << 26) | (s << 21) | (a << 16) | (sh << 11) | (mb << 6) | (me << 1) | (rc ? 1u : 0u);
+    }
+    inline uint32_t rlwnm(uint32_t a, uint32_t s, uint32_t b, uint32_t mb, uint32_t me, bool rc = false) {
+        return (23u << 26) | (s << 21) | (a << 16) | (b << 11) | (mb << 6) | (me << 1) | (rc ? 1u : 0u);
+    }
+
+    inline uint32_t op31(uint32_t d, uint32_t a, uint32_t b, uint32_t xo, bool rc = false) {
+        return (31u << 26) | (d << 21) | (a << 16) | (b << 11) | (xo << 1) | (rc ? 1u : 0u);
+    }
+    inline uint32_t op19(uint32_t d, uint32_t a, uint32_t b, uint32_t xo, bool rc = false) {
+        return (19u << 26) | (d << 21) | (a << 16) | (b << 11) | (xo << 1) | (rc ? 1u : 0u);
+    }
+    inline uint32_t add(uint32_t d, uint32_t a, uint32_t b, bool oe = false, bool rc = false)  { return op31(d, a, b, 266u | (oe ? 512u : 0u), rc); }
+    inline uint32_t addc(uint32_t d, uint32_t a, uint32_t b, bool oe = false, bool rc = false) { return op31(d, a, b, 10u  | (oe ? 512u : 0u), rc); }
+    inline uint32_t adde(uint32_t d, uint32_t a, uint32_t b, bool oe = false, bool rc = false) { return op31(d, a, b, 138u | (oe ? 512u : 0u), rc); }
+    inline uint32_t addze(uint32_t d, uint32_t a, bool oe = false, bool rc = false)            { return op31(d, a, 0, 202u | (oe ? 512u : 0u), rc); }
+    inline uint32_t addme(uint32_t d, uint32_t a, bool oe = false, bool rc = false)            { return op31(d, a, 0, 234u | (oe ? 512u : 0u), rc); }
+    inline uint32_t subf(uint32_t d, uint32_t a, uint32_t b, bool oe = false, bool rc = false) { return op31(d, a, b, 40u  | (oe ? 512u : 0u), rc); }
+    inline uint32_t subfc(uint32_t d, uint32_t a, uint32_t b, bool oe = false, bool rc = false){ return op31(d, a, b, 8u   | (oe ? 512u : 0u), rc); }
+    inline uint32_t subfe(uint32_t d, uint32_t a, uint32_t b, bool oe = false, bool rc = false){ return op31(d, a, b, 136u | (oe ? 512u : 0u), rc); }
+    inline uint32_t neg(uint32_t d, uint32_t a, bool oe = false, bool rc = false)              { return op31(d, a, 0, 104u | (oe ? 512u : 0u), rc); }
+    inline uint32_t mullw(uint32_t d, uint32_t a, uint32_t b, bool oe = false, bool rc = false){ return op31(d, a, b, 235u | (oe ? 512u : 0u), rc); }
+    inline uint32_t mulhw(uint32_t d, uint32_t a, uint32_t b, bool rc = false)                 { return op31(d, a, b, 75u, rc); }
+    inline uint32_t mulhwu(uint32_t d, uint32_t a, uint32_t b, bool rc = false)                { return op31(d, a, b, 11u, rc); }
+    inline uint32_t divw(uint32_t d, uint32_t a, uint32_t b, bool oe = false, bool rc = false) { return op31(d, a, b, 491u | (oe ? 512u : 0u), rc); }
+    inline uint32_t divwu(uint32_t d, uint32_t a, uint32_t b, bool oe = false, bool rc = false){ return op31(d, a, b, 459u | (oe ? 512u : 0u), rc); }
+
+    inline uint32_t and_(uint32_t a, uint32_t s, uint32_t b, bool rc = false)  { return op31(s, a, b, 28u, rc); }
+    inline uint32_t andc(uint32_t a, uint32_t s, uint32_t b, bool rc = false)  { return op31(s, a, b, 60u, rc); }
+    inline uint32_t or_(uint32_t a, uint32_t s, uint32_t b, bool rc = false)   { return op31(s, a, b, 444u, rc); }
+    inline uint32_t mr(uint32_t a, uint32_t s)                                 { return or_(a, s, s); }
+    inline uint32_t orc(uint32_t a, uint32_t s, uint32_t b, bool rc = false)   { return op31(s, a, b, 412u, rc); }
+    inline uint32_t xor_(uint32_t a, uint32_t s, uint32_t b, bool rc = false)  { return op31(s, a, b, 316u, rc); }
+    inline uint32_t nand(uint32_t a, uint32_t s, uint32_t b, bool rc = false)  { return op31(s, a, b, 476u, rc); }
+    inline uint32_t nor(uint32_t a, uint32_t s, uint32_t b, bool rc = false)   { return op31(s, a, b, 124u, rc); }
+    inline uint32_t eqv(uint32_t a, uint32_t s, uint32_t b, bool rc = false)   { return op31(s, a, b, 284u, rc); }
+    inline uint32_t extsb(uint32_t a, uint32_t s, bool rc = false)             { return op31(s, a, 0, 954u, rc); }
+    inline uint32_t extsh(uint32_t a, uint32_t s, bool rc = false)             { return op31(s, a, 0, 922u, rc); }
+    inline uint32_t cntlzw(uint32_t a, uint32_t s, bool rc = false)            { return op31(s, a, 0, 26u, rc); }
+    inline uint32_t slw(uint32_t a, uint32_t s, uint32_t b, bool rc = false)   { return op31(s, a, b, 24u, rc); }
+    inline uint32_t srw(uint32_t a, uint32_t s, uint32_t b, bool rc = false)   { return op31(s, a, b, 536u, rc); }
+    inline uint32_t sraw(uint32_t a, uint32_t s, uint32_t b, bool rc = false)  { return op31(s, a, b, 792u, rc); }
+    inline uint32_t srawi(uint32_t a, uint32_t s, uint32_t sh, bool rc = false){ return op31(s, a, sh, 824u, rc); }
+
+    inline uint32_t mtspr(uint32_t spr, uint32_t s) { return op31(s, spr & 31u, (spr >> 5) & 31u, 467u); }
+    inline uint32_t mfspr(uint32_t d, uint32_t spr) { return op31(d, spr & 31u, (spr >> 5) & 31u, 339u); }
+    inline uint32_t mftb(uint32_t d, uint32_t tb)   { return op31(d, tb & 31u,  (tb >> 5) & 31u,  371u); }
+    inline uint32_t mtlr(uint32_t s)                { return mtspr(8, s); }
+    inline uint32_t mflr(uint32_t d)                { return mfspr(d, 8); }
+    inline uint32_t mtctr(uint32_t s)               { return mtspr(9, s); }
+    inline uint32_t mfctr(uint32_t d)               { return mfspr(d, 9); }
+    inline uint32_t mfcr(uint32_t d)                { return op31(d, 0, 0, 19u); }
+    inline uint32_t mtcrf(uint32_t crm, uint32_t s) { return (31u << 26) | (s << 21) | ((crm & 0xFFu) << 12) | (144u << 1); }
+
+    inline uint32_t dform(uint32_t op, uint32_t d, uint32_t a, int16_t disp) {
+        return (op << 26) | (d << 21) | (a << 16) | uint16_t(disp);
+    }
+    inline uint32_t lwz(uint32_t d, int16_t disp, uint32_t a)  { return dform(32, d, a, disp); }
+    inline uint32_t lwzu(uint32_t d, int16_t disp, uint32_t a) { return dform(33, d, a, disp); }
+    inline uint32_t lbz(uint32_t d, int16_t disp, uint32_t a)  { return dform(34, d, a, disp); }
+    inline uint32_t lbzu(uint32_t d, int16_t disp, uint32_t a) { return dform(35, d, a, disp); }
+    inline uint32_t stw(uint32_t s, int16_t disp, uint32_t a)  { return dform(36, s, a, disp); }
+    inline uint32_t stwu(uint32_t s, int16_t disp, uint32_t a) { return dform(37, s, a, disp); }
+    inline uint32_t stb(uint32_t s, int16_t disp, uint32_t a)  { return dform(38, s, a, disp); }
+    inline uint32_t stbu(uint32_t s, int16_t disp, uint32_t a) { return dform(39, s, a, disp); }
+    inline uint32_t lhz(uint32_t d, int16_t disp, uint32_t a)  { return dform(40, d, a, disp); }
+    inline uint32_t lha(uint32_t d, int16_t disp, uint32_t a)  { return dform(42, d, a, disp); }
+    inline uint32_t sth(uint32_t s, int16_t disp, uint32_t a)  { return dform(44, s, a, disp); }
+    inline uint32_t lmw(uint32_t d, int16_t disp, uint32_t a)  { return dform(46, d, a, disp); }
+    inline uint32_t stmw(uint32_t s, int16_t disp, uint32_t a) { return dform(47, s, a, disp); }
+    inline uint32_t lfs(uint32_t d, int16_t disp, uint32_t a)  { return dform(48, d, a, disp); }
+    inline uint32_t lfd(uint32_t d, int16_t disp, uint32_t a)  { return dform(50, d, a, disp); }
+    inline uint32_t lfdu(uint32_t d, int16_t disp, uint32_t a) { return dform(51, d, a, disp); }
+    inline uint32_t stfs(uint32_t s, int16_t disp, uint32_t a) { return dform(52, s, a, disp); }
+    inline uint32_t stfd(uint32_t s, int16_t disp, uint32_t a) { return dform(54, s, a, disp); }
+
+    inline uint32_t fpA(uint32_t op, uint32_t d, uint32_t a, uint32_t b, uint32_t c, uint32_t xo5, bool rc = false) {
+        return (op << 26) | (d << 21) | (a << 16) | (b << 11) | (c << 6) | (xo5 << 1) | (rc ? 1u : 0u);
+    }
+    inline uint32_t fpX(uint32_t d, uint32_t a, uint32_t b, uint32_t xo10, bool rc = false) {
+        return (63u << 26) | (d << 21) | (a << 16) | (b << 11) | (xo10 << 1) | (rc ? 1u : 0u);
+    }
+    inline uint32_t fadd(uint32_t d, uint32_t a, uint32_t b)  { return fpA(63, d, a, b, 0, 21); }
+    inline uint32_t fsub(uint32_t d, uint32_t a, uint32_t b)  { return fpA(63, d, a, b, 0, 20); }
+    inline uint32_t fmul(uint32_t d, uint32_t a, uint32_t c)  { return fpA(63, d, a, 0, c, 25); }
+    inline uint32_t fdiv(uint32_t d, uint32_t a, uint32_t b)  { return fpA(63, d, a, b, 0, 18); }
+    inline uint32_t fsqrt(uint32_t d, uint32_t b)             { return fpA(63, d, 0, b, 0, 22); }
+    inline uint32_t fsel(uint32_t d, uint32_t a, uint32_t c, uint32_t b) { return fpA(63, d, a, b, c, 23); }
+    inline uint32_t fmadd(uint32_t d, uint32_t a, uint32_t c, uint32_t b) { return fpA(63, d, a, b, c, 29); }
+    inline uint32_t fmsub(uint32_t d, uint32_t a, uint32_t c, uint32_t b) { return fpA(63, d, a, b, c, 28); }
+    inline uint32_t fnmadd(uint32_t d, uint32_t a, uint32_t c, uint32_t b){ return fpA(63, d, a, b, c, 31); }
+    inline uint32_t fnmsub(uint32_t d, uint32_t a, uint32_t c, uint32_t b){ return fpA(63, d, a, b, c, 30); }
+    inline uint32_t fadds(uint32_t d, uint32_t a, uint32_t b) { return fpA(59, d, a, b, 0, 21); }
+    inline uint32_t fmadds(uint32_t d, uint32_t a, uint32_t c, uint32_t b){ return fpA(59, d, a, b, c, 29); }
+    inline uint32_t fcmpu(uint32_t crf, uint32_t a, uint32_t b){ return fpX(crf << 2, a, b, 0); }
+    inline uint32_t fctiwz(uint32_t d, uint32_t b)            { return fpX(d, 0, b, 15); }
+    inline uint32_t fctiw(uint32_t d, uint32_t b)             { return fpX(d, 0, b, 14); }
+    inline uint32_t frsp(uint32_t d, uint32_t b)              { return fpX(d, 0, b, 12); }
+    inline uint32_t fneg(uint32_t d, uint32_t b)              { return fpX(d, 0, b, 40); }
+    inline uint32_t fmr(uint32_t d, uint32_t b)               { return fpX(d, 0, b, 72); }
+    inline uint32_t fabs_(uint32_t d, uint32_t b)             { return fpX(d, 0, b, 264); }
+    inline uint32_t fnabs(uint32_t d, uint32_t b)             { return fpX(d, 0, b, 136); }
+    inline uint32_t mffs(uint32_t d)                          { return fpX(d, 0, 0, 583); }
+    inline uint32_t mtfsf(uint32_t fm, uint32_t b)            { return (63u << 26) | ((fm & 0xFFu) << 17) | (b << 11) | (711u << 1); }
+
+    // Emit CFM TOC glue call: lwz r12, tocOff(r2); lwz r0, 0(r12); stw r2, 20(r1); mtctr r0; lwz r2, 4(r12); bctrl; lwz r2, 20(r1)
+    inline void emitCallImport(std::vector<uint32_t>& code, int16_t tocOff) {
+        code.push_back(lwz(12, tocOff, 2));
+        code.push_back(lwz(0, 0, 12));
+        code.push_back(stw(2, 20, 1));
+        code.push_back(mtctr(0));
+        code.push_back(lwz(2, 4, 12));
+        code.push_back(bctrl());
+        code.push_back(lwz(2, 20, 1));
+    }
+} // namespace ppc_asm
+
+void emitProgram(Memory& mem, uint32_t base, const std::vector<uint32_t>& insns) {
+    for (size_t i = 0; i < insns.size(); ++i) {
+        mem.write32(base + static_cast<uint32_t>(i) * 4u, insns[i]);
+    }
+}
+
+void pushBE16(std::vector<uint8_t>& v, uint16_t x) {
+    v.push_back(static_cast<uint8_t>(x >> 8));
+    v.push_back(static_cast<uint8_t>(x & 0xFF));
+}
+void pushBE32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back(static_cast<uint8_t>((x >> 24) & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 16) & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF));
+    v.push_back(static_cast<uint8_t>(x & 0xFF));
+}
+
+// =========================================================================
+// 1. PowerPC CPU Instruction Family Unit Tests
+// =========================================================================
+TEST(PPCCPUTest, IntegerArithmeticCarryOverflowMulDiv) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    uint32_t base = 0x050000;
+    using namespace ppc_asm;
+
+    // 64-bit addition via addc + adde: (0x00000001_FFFFFFFF + 0x00000002_00000005 = 0x00000004_00000004)
+    // Plus subf, subfc, subfe, neg, mulli, mullw, mulhw, mulhwu, divw, divwu, div-by-0 safety
+    std::vector<uint32_t> prog = {
+        li(3, 1),                      // hi1 = 1
+        li(4, -1),                     // lo1 = 0xFFFFFFFF
+        li(5, 2),                      // hi2 = 2
+        li(6, 5),                      // lo2 = 5
+        addc(7, 4, 6),                 // lo = 4, CA = 1
+        adde(8, 3, 5),                 // hi = 1 + 2 + 1 = 4, CA = 0
+        subf(9, 6, 8),                 // r9 = r8 - r6 = 4 - 5 = -1
+        subfic(10, 6, 10),             // r10 = 10 - 5 = 5, CA = 1
+        neg(11, 10),                   // r11 = -5
+        mulli(12, 10, 7),              // r12 = 35
+        lis(13, 0x4000),               // r13 = 0x40000000
+        li(14, 4),
+        mulhw(15, 13, 14),             // signed high32(0x40000000 * 4 = 0x1_00000000) = 1
+        lis(16, static_cast<int16_t>(0x8000)), // r16 = 0x80000000
+        mulhwu(17, 16, 14),            // unsigned high32(0x80000000 * 4 = 0x2_00000000) = 2
+        li(18, -100),
+        li(19, 7),
+        divw(20, 18, 19),              // -100 / 7 = -14
+        li(21, 100),
+        divwu(22, 21, 19),             // 100 / 7 = 14
+        li(23, 0),
+        divw(24, 21, 23, true, true),  // div-by-0 with OE=1 -> sets OV/SO, no crash!
+        li(25, -1),
+        divw(26, 16, 25, true, true),  // INT32_MIN / -1 with OE=1 -> sets OV/SO, no crash!
+        blr()
+    };
+    emitProgram(mem, base, prog);
+    cpu.pc = base;
+    cpu.lr = PPCCPU::CALLBACK_RETURN_ADDR;
+    cpu.runUntil(PPCCPU::CALLBACK_RETURN_ADDR, 1000);
+
+    EXPECT_FALSE(cpu.halted);
+    EXPECT_EQ(cpu.gpr[7], 4u);
+    EXPECT_EQ(cpu.gpr[8], 4u);
+    EXPECT_EQ(static_cast<int32_t>(cpu.gpr[9]), -1);
+    EXPECT_EQ(cpu.gpr[10], 5u);
+    EXPECT_EQ(static_cast<int32_t>(cpu.gpr[11]), -5);
+    EXPECT_EQ(cpu.gpr[12], 35u);
+    EXPECT_EQ(cpu.gpr[15], 1u);
+    EXPECT_EQ(cpu.gpr[17], 2u);
+    EXPECT_EQ(static_cast<int32_t>(cpu.gpr[20]), -14);
+    EXPECT_EQ(cpu.gpr[22], 14u);
+    EXPECT_NE(cpu.xer & ppc_xer::OV, 0u);
+    EXPECT_NE(cpu.xer & ppc_xer::SO, 0u);
+}
+
+TEST(PPCCPUTest, LogicalRotateMaskAndShiftCarry) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    uint32_t base = 0x050000;
+    using namespace ppc_asm;
+
+    std::vector<uint32_t> prog = {
+        lis(3, 0x1234),
+        ori(3, 3, 0x5678),             // r3 = 0x12345678
+        // Extract byte 1 (0x34) using rlwinm r4, r3, 16, 24, 31
+        rlwinm(4, 3, 16, 24, 31),      // r4 = 0x34
+        // Wrap-around mask (MB=28, ME=3 -> 0xF000000F)
+        rlwinm(5, 3, 0, 28, 3),        // r5 = 0x10000008
+        // rlwimi: insert low byte of r3 (0x78) into bits 8..15 of r6 (0xAABBCCDD)
+        lis(6, static_cast<int16_t>(0xAABB)),
+        ori(6, 6, 0xCCDD),
+        rlwimi(6, 3, 16, 8, 15),       // r6 = 0xAA78CCDD
+        // srawi + addze trick: signed divide -7 by 2 -> -3!
+        li(7, -7),
+        srawi(8, 7, 1),                // r8 = -4, CA = 1 (because -7 is negative and lost a 1 bit!)
+        addze(9, 8),                   // r9 = -4 + 1 = -3!
+        // srawi of -8 by 1 -> -4, CA = 0 (no 1 bits shifted out!)
+        li(10, -8),
+        srawi(11, 10, 1),              // r11 = -4, CA = 0
+        addze(12, 11),                 // r12 = -4
+        // cntlzw, extsb, extsh, slw >= 32 -> 0
+        li(13, 0x00F0),
+        cntlzw(14, 13),                // 24 leading zeros
+        extsb(15, 13),                 // 0xFFFFFFF0 = -16
+        li(16, 32),
+        slw(17, 13, 16),               // shift by 32 -> 0
+        andc(18, 3, 13),               // 0x12345678 & ~0xF0 = 0x12345608
+        nor(19, 13, 13),               // ~0xF0 = 0xFFFFFF0F
+        blr()
+    };
+    emitProgram(mem, base, prog);
+    cpu.pc = base;
+    cpu.lr = PPCCPU::CALLBACK_RETURN_ADDR;
+    cpu.runUntil(PPCCPU::CALLBACK_RETURN_ADDR, 1000);
+
+    EXPECT_EQ(cpu.gpr[4], 0x34u);
+    EXPECT_EQ(cpu.gpr[5], 0x10000008u);
+    EXPECT_EQ(cpu.gpr[6], 0xAA78CCDDu);
+    EXPECT_EQ(static_cast<int32_t>(cpu.gpr[8]), -4);
+    EXPECT_EQ(static_cast<int32_t>(cpu.gpr[9]), -3);
+    EXPECT_EQ(static_cast<int32_t>(cpu.gpr[12]), -4);
+    EXPECT_EQ(cpu.gpr[14], 24u);
+    EXPECT_EQ(static_cast<int32_t>(cpu.gpr[15]), -16);
+    EXPECT_EQ(cpu.gpr[17], 0u);
+    EXPECT_EQ(cpu.gpr[18], 0x12345608u);
+    EXPECT_EQ(cpu.gpr[19], 0xFFFFFF0Fu);
+}
+
+TEST(PPCCPUTest, LoadsStoresByteReversedMultipleStringAtomicAndDcbz) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    uint32_t base = 0x050000;
+    uint32_t buf  = 0x060000;
+    using namespace ppc_asm;
+
+    // Pre-fill 32 bytes at buf+0x80 with 0xFF to test dcbz
+    for (uint32_t i = 0; i < 32; ++i) mem.write8(buf + 0x80 + i, 0xFF);
+
+    std::vector<uint32_t> prog = {
+        lis(3, static_cast<int16_t>(buf >> 16)), // r3 = 0x060000
+        lis(4, 0x1234),
+        ori(4, 4, 0x5678),             // r4 = 0x12345678
+        li(5, 0),
+        // stwbrx stores 0x12345678 little-endian (78 56 34 12), lwbrx reads it back as 0x12345678
+        op31(4, 3, 5, 662),            // stwbrx r4, r3, r5
+        lwz(6, 0, 3),                  // r6 = 0x78563412 (big-endian read of LE bytes)
+        op31(7, 3, 5, 534),            // lwbrx r7, r3, r5 -> 0x12345678
+        // stmw / lmw (save/restore r28..r31)
+        li(28, 11), li(29, 22), li(30, 33), li(31, 44),
+        stmw(28, 16, 3),
+        li(28, 0), li(29, 0), li(30, 0), li(31, 0),
+        lmw(28, 16, 3),
+        // lwarx / stwcx. atomic compare-exchange (success case)
+        li(8, 32),
+        li(9, 0x777),
+        op31(10, 3, 8, 20),            // lwarx r10, r3, r8
+        op31(9,  3, 8, 150, true),     // stwcx. r9, r3, r8 -> CR0.EQ = 1, stores 0x777
+        mfcr(11),
+        // Second stwcx. without lwarx -> must fail (CR0.EQ = 0) and NOT overwrite!
+        li(12, 0x999),
+        op31(12, 3, 8, 150, true),
+        mfcr(13),
+        lwz(14, 32, 3),                // should still be 0x777!
+        // lswi / stswi (6 bytes from buf+0 -> r20, r21)
+        op31(20, 3, 6, 597),           // lswi r20, r3, 6
+        // dcbz zeroes 32-byte cache line at buf+0x80
+        li(15, 0x84),                  // unaligned inside cache line 0x80..0x9F
+        op31(0, 3, 15, 1014),          // dcbz r3, r15
+        // mftb reads non-zero instruction counter
+        mftb(22, 268),
+        blr()
+    };
+    emitProgram(mem, base, prog);
+    cpu.pc = base;
+    cpu.lr = PPCCPU::CALLBACK_RETURN_ADDR;
+    cpu.runUntil(PPCCPU::CALLBACK_RETURN_ADDR, 1000);
+
+    EXPECT_EQ(cpu.gpr[6], 0x78563412u);
+    EXPECT_EQ(cpu.gpr[7], 0x12345678u);
+    EXPECT_EQ(cpu.gpr[28], 11u);
+    EXPECT_EQ(cpu.gpr[29], 22u);
+    EXPECT_EQ(cpu.gpr[30], 33u);
+    EXPECT_EQ(cpu.gpr[31], 44u);
+    EXPECT_NE((cpu.gpr[11] >> 28) & 0x2u, 0u); // First stwcx. succeeded (EQ=1)
+    EXPECT_EQ((cpu.gpr[13] >> 28) & 0x2u, 0u); // Second stwcx. failed (EQ=0)
+    EXPECT_EQ(cpu.gpr[14], 0x777u);
+    EXPECT_EQ(cpu.gpr[20], 0x78563412u);       // First 4 bytes loaded by lswi
+    EXPECT_EQ(cpu.gpr[21], 0x00000000u);       // Next 2 bytes (zeros) + cleared low 2 bytes
+    for (uint32_t i = 0; i < 32; ++i) EXPECT_EQ(mem.read8(buf + 0x80 + i), 0u);
+    EXPECT_GT(cpu.gpr[22], 0u);
+}
+
+TEST(PPCCPUTest, FloatingPointIEEE754AndConversions) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    uint32_t base = 0x050000;
+    uint32_t data = 0x060000;
+    using namespace ppc_asm;
+
+    auto putDbl = [&](uint32_t addr, double d) {
+        uint64_t b; std::memcpy(&b, &d, 8);
+        mem.write32(addr, static_cast<uint32_t>(b >> 32));
+        mem.write32(addr + 4, static_cast<uint32_t>(b));
+    };
+    auto putFlt = [&](uint32_t addr, float f) {
+        uint32_t b; std::memcpy(&b, &f, 4);
+        mem.write32(addr, b);
+    };
+
+    putDbl(data + 0,  3.5);
+    putDbl(data + 8,  2.0);
+    putDbl(data + 16, 1.25);
+    putFlt(data + 24, -4.5f);
+
+    std::vector<uint32_t> prog = {
+        lis(3, static_cast<int16_t>(data >> 16)),
+        lfd(1, 0, 3),                  // f1 = 3.5
+        lfd(2, 8, 3),                  // f2 = 2.0
+        lfd(3, 16, 3),                 // f3 = 1.25
+        lfs(4, 24, 3),                 // f4 = -4.5
+        fmadd(5, 1, 2, 3),             // f5 = 3.5 * 2.0 + 1.25 = 8.25
+        fnmadd(6, 1, 2, 3),            // f6 = -(3.5 * 2.0 + 1.25) = -8.25
+        fsqrt(7, 5),                   // f7 = sqrt(8.25)
+        fabs_(8, 4),                   // f8 = 4.5
+        fsel(9, 4, 1, 2),              // f4 < 0 -> selects f2 (2.0)
+        fsel(10, 1, 1, 2),             // f1 >= 0 -> selects f1 (3.5)
+        fctiwz(11, 5),                 // int(8.25) = 8 in low 32 bits of f11
+        li(4, 32),
+        op31(11, 3, 4, 983),           // stfiwx f11, r3, r4 -> stores 8 at data+32
+        fcmpu(2, 1, 2),                // CR2: 3.5 > 2.0 -> FG (0x4)
+        stfd(5, 40, 3),
+        blr()
+    };
+    emitProgram(mem, base, prog);
+    cpu.pc = base;
+    cpu.lr = PPCCPU::CALLBACK_RETURN_ADDR;
+    cpu.runUntil(PPCCPU::CALLBACK_RETURN_ADDR, 1000);
+
+    EXPECT_DOUBLE_EQ(cpu.fpr[5], 8.25);
+    EXPECT_DOUBLE_EQ(cpu.fpr[6], -8.25);
+    EXPECT_NEAR(cpu.fpr[7], std::sqrt(8.25), 1e-12);
+    EXPECT_DOUBLE_EQ(cpu.fpr[8], 4.5);
+    EXPECT_DOUBLE_EQ(cpu.fpr[9], 2.0);
+    EXPECT_DOUBLE_EQ(cpu.fpr[10], 3.5);
+    EXPECT_EQ(mem.read32(data + 32), 8u);
+    EXPECT_EQ(cpu.getCRField(2), 0x4u);
+    uint64_t storedBits = (uint64_t(mem.read32(data + 40)) << 32) | mem.read32(data + 44);
+    double storedVal = 0; std::memcpy(&storedVal, &storedBits, 8);
+    EXPECT_DOUBLE_EQ(storedVal, 8.25);
+}
+
+TEST(PPCCPUTest, DisassemblerAndTraceRingBuffer) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    cpu.traceEnabled = true;
+    uint32_t base = 0x050000;
+    using namespace ppc_asm;
+
+    emitProgram(mem, base, {li(3, 42), addi(3, 3, 8), blr()});
+    cpu.pc = base;
+    cpu.lr = PPCCPU::CALLBACK_RETURN_ADDR;
+    cpu.runUntil(PPCCPU::CALLBACK_RETURN_ADDR, 100);
+
+    EXPECT_EQ(cpu.gpr[3], 50u);
+    std::string trace = cpu.formatRecentTrace(4);
+    EXPECT_NE(trace.find("li r3, 42"), std::string::npos);
+    EXPECT_NE(trace.find("addi r3, r3, 8"), std::string::npos);
+    EXPECT_NE(trace.find("blr"), std::string::npos);
+}
+
+// =========================================================================
+// 2. Apple PEF ('Joy!peff'), 'cfrg', PIData & Relocations Tests
+// =========================================================================
+TEST(PEFLoaderTest, DecodeAllFivePatternDataOpcodes) {
+    std::vector<uint8_t> packed;
+    // Op 0 (Zero): 4 zero bytes -> (0<<5)|4
+    packed.push_back(0x04);
+    // Op 1 (BlockCopy): 3 bytes {0xAA, 0xBB, 0xCC} -> (1<<5)|3
+    packed.push_back(0x23);
+    packed.push_back(0xAA); packed.push_back(0xBB); packed.push_back(0xCC);
+    // Op 2 (RepeatedBlock): blockSize=2, repeatCount=3 (encoded as 2!) -> {0x11, 0x22} x3
+    packed.push_back(0x42);
+    packed.push_back(0x02);
+    packed.push_back(0x11); packed.push_back(0x22);
+    // Op 3 (InterleaveRepeatBlockWithBlockCopy): commonSize=1, customSize=2, repeatCount=2
+    // common={0xFF}, custom1={0x01,0x02}, custom2={0x03,0x04}
+    // -> FF 01 02 FF 03 04 FF (7 bytes)
+    packed.push_back(0x61);
+    packed.push_back(0x02);
+    packed.push_back(0x02);
+    packed.push_back(0xFF);
+    packed.push_back(0x01); packed.push_back(0x02);
+    packed.push_back(0x03); packed.push_back(0x04);
+    // Op 4 (InterleaveRepeatBlockWithZero): commonSize=2, customSize=1, repeatCount=2
+    // custom1={0x5A}, custom2={0xA5}
+    // -> 00 00 5A 00 00 A5 00 00 (8 bytes)
+    packed.push_back(0x82);
+    packed.push_back(0x01);
+    packed.push_back(0x02);
+    packed.push_back(0x5A);
+    packed.push_back(0xA5);
+
+    std::vector<uint8_t> expected = {
+        0, 0, 0, 0,
+        0xAA, 0xBB, 0xCC,
+        0x11, 0x22, 0x11, 0x22, 0x11, 0x22,
+        0xFF, 0x01, 0x02, 0xFF, 0x03, 0x04, 0xFF,
+        0, 0, 0x5A, 0, 0, 0xA5, 0, 0
+    };
+
+    std::vector<uint8_t> out(expected.size(), 0xEE);
+    std::string err;
+    ASSERT_TRUE(PEFLoader::decodePatternData(packed.data(), packed.size(), out.data(), out.size(), err)) << err;
+    EXPECT_EQ(out, expected);
+}
+
+// Helper to synthesize a real Apple PEF ('Joy!peff') binary with Code + Data + Loader + Relocations!
+struct SyntheticPEFSpec {
+    std::vector<uint32_t> codeInsns;
+    std::vector<uint8_t>  dataBytes;   // Raw section 1 (unpacked data)
+    uint32_t mainOffsetInData = 0;     // Offset of main TVector {codeOff, tocOff} inside section 1
+    struct ImportSpec { std::string lib; std::string sym; uint8_t cls; };
+    std::vector<ImportSpec> imports;
+    std::vector<uint16_t> dataRelocs;  // 16-bit PEF relocation instructions for section 1
+};
+
+std::vector<uint8_t> buildSyntheticPEF(const SyntheticPEFSpec& spec) {
+    // 3 sections: [0]=Code, [1]=UnpackedData, [2]=Loader
+    std::vector<uint8_t> codeRaw;
+    for (uint32_t w : spec.codeInsns) pushBE32(codeRaw, w);
+
+    // Group imports by library (preserving order)
+    struct LibGroup { std::string name; uint32_t first; uint32_t count; uint32_t nameOff; };
+    std::vector<LibGroup> libs;
+    std::vector<uint32_t> symNameOffs;
+    std::string strTbl;
+    auto addStr = [&](const std::string& s) -> uint32_t {
+        uint32_t off = static_cast<uint32_t>(strTbl.size());
+        strTbl.append(s);
+        strTbl.push_back('\0');
+        return off;
+    };
+
+    for (size_t i = 0; i < spec.imports.size(); ++i) {
+        if (libs.empty() || libs.back().name != spec.imports[i].lib) {
+            libs.push_back({spec.imports[i].lib, static_cast<uint32_t>(i), 1u, addStr(spec.imports[i].lib)});
+        } else {
+            ++libs.back().count;
+        }
+        symNameOffs.push_back(addStr(spec.imports[i].sym));
+    }
+
+    // Build Loader section
+    uint32_t relocHdrCount = spec.dataRelocs.empty() ? 0u : 1u;
+    uint32_t relocInstrOff = 56u + static_cast<uint32_t>(libs.size()) * 24u
+                             + static_cast<uint32_t>(spec.imports.size()) * 4u
+                             + relocHdrCount * 12u;
+    uint32_t loaderStrOff  = relocInstrOff + static_cast<uint32_t>(spec.dataRelocs.size()) * 2u;
+
+    std::vector<uint8_t> ldr;
+    pushBE32(ldr, 1u);                         // mainSection = 1 (data section)
+    pushBE32(ldr, spec.mainOffsetInData);      // mainOffset
+    pushBE32(ldr, 0xFFFFFFFFu);                // initSection = -1
+    pushBE32(ldr, 0u);
+    pushBE32(ldr, 0xFFFFFFFFu);                // termSection = -1
+    pushBE32(ldr, 0u);
+    pushBE32(ldr, static_cast<uint32_t>(libs.size()));
+    pushBE32(ldr, static_cast<uint32_t>(spec.imports.size()));
+    pushBE32(ldr, relocHdrCount);
+    pushBE32(ldr, relocInstrOff);
+    pushBE32(ldr, loaderStrOff);
+    pushBE32(ldr, 0u); pushBE32(ldr, 0u); pushBE32(ldr, 0u); // exports
+
+    for (const auto& lg : libs) {
+        pushBE32(ldr, lg.nameOff);
+        pushBE32(ldr, 0u); pushBE32(ldr, 0u);
+        pushBE32(ldr, lg.count);
+        pushBE32(ldr, lg.first);
+        ldr.push_back(0); ldr.push_back(0); pushBE16(ldr, 0);
+    }
+    for (size_t i = 0; i < spec.imports.size(); ++i) {
+        pushBE32(ldr, (static_cast<uint32_t>(spec.imports[i].cls) << 24) | (symNameOffs[i] & 0x00FFFFFFu));
+    }
+    if (relocHdrCount) {
+        pushBE16(ldr, 1u); // sectionIndex = 1
+        pushBE16(ldr, 0u);
+        pushBE32(ldr, static_cast<uint32_t>(spec.dataRelocs.size()));
+        pushBE32(ldr, 0u); // firstRelocOffset
+    }
+    for (uint16_t r : spec.dataRelocs) pushBE16(ldr, r);
+    ldr.insert(ldr.end(), strTbl.begin(), strTbl.end());
+
+    // Assemble Container Header (40 B) + 3 Section Headers (84 B) = 124 B -> pad to 128 B
+    uint32_t codeOff = 128u;
+    uint32_t dataOff = codeOff + ((static_cast<uint32_t>(codeRaw.size()) + 15u) & ~15u);
+    uint32_t ldrOff  = dataOff + ((static_cast<uint32_t>(spec.dataBytes.size()) + 15u) & ~15u);
+
+    std::vector<uint8_t> pef;
+    pushBE32(pef, PEFLoader::PEF_TAG1);
+    pushBE32(pef, PEFLoader::PEF_TAG2);
+    pushBE32(pef, PEFLoader::ARCH_PWPC);
+    pushBE32(pef, 1u); // formatVersion
+    pushBE32(pef, 0u); pushBE32(pef, 0u); pushBE32(pef, 0u); pushBE32(pef, 0u);
+    pushBE16(pef, 3u); // sectionCount
+    pushBE16(pef, 2u); // instSectionCount
+    pushBE32(pef, 0u);
+
+    auto pushSecHdr = [&](uint32_t sz, uint32_t off, uint8_t kind) {
+        pushBE32(pef, 0xFFFFFFFFu); // nameOffset = -1
+        pushBE32(pef, 0u);          // defaultAddress
+        pushBE32(pef, sz);          // totalSize
+        pushBE32(pef, sz);          // unpackedSize
+        pushBE32(pef, sz);          // packedSize
+        pushBE32(pef, off);         // containerOffset
+        pef.push_back(kind);
+        pef.push_back(1);           // shareKind
+        pef.push_back(4);           // alignment = 16 bytes
+        pef.push_back(0);
+    };
+    pushSecHdr(static_cast<uint32_t>(codeRaw.size()), codeOff, kPEFCodeSection);
+    pushSecHdr(static_cast<uint32_t>(spec.dataBytes.size()), dataOff, kPEFUnpackedDataSection);
+    pushSecHdr(static_cast<uint32_t>(ldr.size()), ldrOff, kPEFLoaderSection);
+
+    pef.resize(codeOff, 0);
+    pef.insert(pef.end(), codeRaw.begin(), codeRaw.end());
+    pef.resize(dataOff, 0);
+    pef.insert(pef.end(), spec.dataBytes.begin(), spec.dataBytes.end());
+    pef.resize(ldrOff, 0);
+    pef.insert(pef.end(), ldr.begin(), ldr.end());
+    return pef;
+}
+
+std::vector<uint8_t> buildCfrgResource(uint32_t pefOffset, uint32_t pefLen, const std::string& name) {
+    std::vector<uint8_t> cfrg;
+    // 32-byte header: version=1, memberCount=1
+    pushBE32(cfrg, 0); pushBE32(cfrg, 0); pushBE32(cfrg, 1);
+    pushBE32(cfrg, 0); pushBE32(cfrg, 0); pushBE32(cfrg, 0); pushBE32(cfrg, 0);
+    pushBE32(cfrg, 1); // memberCount = 1
+
+    uint16_t memberSize = static_cast<uint16_t>((43u + name.size() + 3u) & ~3u);
+    pushBE32(cfrg, PEFLoader::ARCH_PWPC);
+    pushBE32(cfrg, 0); // full
+    pushBE32(cfrg, 0); pushBE32(cfrg, 0);
+    pushBE32(cfrg, 65536); // stack size
+    pushBE16(cfrg, 0);
+    cfrg.push_back(1); // usage = application
+    cfrg.push_back(1); // where = data fork
+    pushBE32(cfrg, pefOffset);
+    pushBE32(cfrg, pefLen);
+    pushBE32(cfrg, 0);
+    pushBE16(cfrg, 0); pushBE16(cfrg, 0);
+    pushBE16(cfrg, memberSize);
+    cfrg.push_back(static_cast<uint8_t>(name.size()));
+    cfrg.insert(cfrg.end(), name.begin(), name.end());
+    while (cfrg.size() < 32u + memberSize) cfrg.push_back(0);
+    return cfrg;
+}
+
+TEST(PEFLoaderTest, CfrgParseAndPEFRelocationAndImportExecution) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    using namespace ppc_asm;
+
+    // Build a real PEF app that imports:
+    //   [0] MathLib::sqrt
+    //   [1] StdCLib::sprintf
+    //   [2] InterfaceLib::Gestalt
+    // Data section (TOC = section1 + 0):
+    //   +0:  main TVector {codeOff=0, tocOff=0}  (relocated via DSC2 = 0x4600!)
+    //   +8:  import[0] TVector ptr (sqrt)        (relocated via SYMR count=3 = 0x4A02!)
+    //   +12: import[1] TVector ptr (sprintf)
+    //   +16: import[2] TVector ptr (Gestalt)
+    //   +20: double 81.0 (8 bytes)
+    //   +28: fmt "sysa=%d root=%.1f" (null-terminated)
+    //   +64: output string buffer (64 bytes)
+    //   +128: Gestalt out word (4 bytes)
+    SyntheticPEFSpec spec;
+    spec.imports = {
+        {"MathLib",      "sqrt",    kPEFTVectorSymbol},
+        {"StdCLib",      "sprintf", kPEFTVectorSymbol},
+        {"InterfaceLib", "Gestalt", kPEFTVectorSymbol}
+    };
+    spec.dataBytes.resize(160, 0);
+    double val81 = 81.0;
+    uint64_t b81; std::memcpy(&b81, &val81, 8);
+    for (int i = 0; i < 8; ++i) spec.dataBytes[20 + i] = static_cast<uint8_t>((b81 >> (56 - i * 8)) & 0xFF);
+    const char* fmt = "sysa=%d root=%.1f";
+    std::memcpy(&spec.dataBytes[28], fmt, std::strlen(fmt) + 1);
+
+    // Relocations on section 1:
+    //   0x4600: DSC2 (RelocTVector8, run=1) at +0 (adds sectionC to +0, sectionD to +4, advances +8)
+    //   0x4A02: SYMR (RelocImportRun, run=3) at +8,+12,+16
+    spec.dataRelocs = {0x4600u, 0x4A02u};
+
+    // Code: prologue -> call Gestalt('sysa', &data[128]) -> call sqrt(81.0) -> call sprintf(&data[64], fmt, sysa, f1) -> return
+    spec.codeInsns = {
+        mflr(0),
+        stw(0, 8, 1),
+        stwu(1, -64, 1),
+        // Gestalt('sysa', r2 + 128)
+        lis(3, 0x7379),                // 'sy'
+        ori(3, 3, 0x7361),             // 'sa'
+        addi(4, 2, 128),
+    };
+    emitCallImport(spec.codeInsns, 16); // Gestalt
+    // sqrt(81.0)
+    spec.codeInsns.push_back(lfd(1, 20, 2));
+    emitCallImport(spec.codeInsns, 8);  // sqrt -> f1 = 9.0
+    // sprintf(r2 + 64, r2 + 28, *(r2 + 128), f1)
+    spec.codeInsns.push_back(addi(3, 2, 64));
+    spec.codeInsns.push_back(addi(4, 2, 28));
+    spec.codeInsns.push_back(lwz(5, 128, 2));
+    emitCallImport(spec.codeInsns, 12); // sprintf -> r3 = length
+    spec.codeInsns.push_back(addi(1, 1, 64));
+    spec.codeInsns.push_back(lwz(0, 8, 1));
+    spec.codeInsns.push_back(mtlr(0));
+    spec.codeInsns.push_back(blr());
+
+    std::vector<uint8_t> pef = buildSyntheticPEF(spec);
+
+    // Wrap with 16-byte leading padding + 'cfrg' resource ID 0 to test Fat/cfrg offset loading!
+    std::vector<uint8_t> dataFork(16, 0xCC);
+    dataFork.insert(dataFork.end(), pef.begin(), pef.end());
+    ResourceFork rsrc;
+    rsrc.addResource(fourCC("cfrg"), 0, buildCfrgResource(16u, static_cast<uint32_t>(pef.size()), "TestPPCApp"));
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("TestPPCApp", dataFork, rsrc, err)) << err;
+    tb.tickFrame(100000);
+
+    EXPECT_FALSE(tb.isAppCrashed()) << tb.formatDiagnostics();
+    EXPECT_FALSE(tb.isAppRunning()); // main() returned cleanly!
+    uint32_t dataBase = tb.loadedFragment().sections[1].loadedAddr;
+    EXPECT_EQ(mem.read32(dataBase + 128u), 2u); // gestaltPowerPC == 2
+    EXPECT_EQ(tb.readCString(dataBase + 64u), "sysa=2 root=9.0");
+}
+
+TEST(PEFLoaderTest, LoadAndExecuteELF32PowerPC) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    using namespace ppc_asm;
+
+    // Build a minimal big-endian 32-bit PowerPC ELF executable (e_machine = 20 EM_PPC)
+    // Entry computes sum(1..100) = 5050 in r3 and returns via blr!
+    std::vector<uint32_t> code = {
+        li(3, 0),
+        li(4, 1),
+        li(5, 100),
+        mtctr(5),
+        // loop:
+        add(3, 3, 4),
+        addi(4, 4, 1),
+        bdnz(-8),
+        blr()
+    };
+    std::vector<uint8_t> codeBytes;
+    for (uint32_t w : code) pushBE32(codeBytes, w);
+
+    uint32_t ehdrSize = 52u;
+    uint32_t phdrSize = 32u;
+    uint32_t codeOff  = 128u;
+    uint32_t vaddr    = 0x10000000u; // Non-RAM Linux default address -> tests automatic rebasing!
+
+    std::vector<uint8_t> elf(codeOff, 0);
+    elf[0] = 0x7F; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+    elf[4] = 1; // ELFCLASS32
+    elf[5] = 2; // ELFDATA2MSB
+    elf[6] = 1; // EV_CURRENT
+    // e_type = ET_EXEC (2), e_machine = EM_PPC (20), e_version = 1
+    elf[17] = 2;
+    elf[19] = 20;
+    elf[23] = 1;
+    // e_entry = vaddr, e_phoff = 52, e_ehsize = 52, e_phentsize = 32, e_phnum = 1
+    auto put32At = [&](size_t o, uint32_t v) {
+        elf[o] = uint8_t(v >> 24); elf[o+1] = uint8_t(v >> 16);
+        elf[o+2] = uint8_t(v >> 8); elf[o+3] = uint8_t(v);
+    };
+    auto put16At = [&](size_t o, uint16_t v) {
+        elf[o] = uint8_t(v >> 8); elf[o+1] = uint8_t(v);
+    };
+    put32At(24, vaddr);
+    put32At(28, ehdrSize);
+    put16At(40, static_cast<uint16_t>(ehdrSize));
+    put16At(42, static_cast<uint16_t>(phdrSize));
+    put16At(44, 1u);
+
+    // Program Header (PT_LOAD = 1) at offset 52
+    put32At(52 + 0,  1u);                                    // p_type = PT_LOAD
+    put32At(52 + 4,  codeOff);                               // p_offset
+    put32At(52 + 8,  vaddr);                                 // p_vaddr
+    put32At(52 + 12, vaddr);                                 // p_paddr
+    put32At(52 + 16, static_cast<uint32_t>(codeBytes.size())); // p_filesz
+    put32At(52 + 20, static_cast<uint32_t>(codeBytes.size())); // p_memsz
+    put32At(52 + 24, 5u);                                    // PF_R | PF_X
+    put32At(52 + 28, 16u);                                   // p_align
+    elf.insert(elf.end(), codeBytes.begin(), codeBytes.end());
+
+    ASSERT_TRUE(PEFLoader::isELF32PPC(elf.data(), elf.size()));
+    LoadedFragment frag;
+    std::string err;
+    ASSERT_TRUE(PEFLoader::loadELF32(elf.data(), elf.size(), mem, frag, err)) << err;
+    EXPECT_TRUE(frag.isELF);
+    EXPECT_NE(frag.entryCodeAddr, 0u);
+
+    cpu.pc = frag.entryCodeAddr;
+    cpu.gpr[1] = frag.stackTop;
+    cpu.lr = PPCCPU::CALLBACK_RETURN_ADDR;
+    cpu.runUntil(PPCCPU::CALLBACK_RETURN_ADDR, 10000u);
+    EXPECT_FALSE(cpu.halted) << cpu.lastError;
+    EXPECT_EQ(cpu.gpr[3], 5050u);
+}
+
+// =========================================================================
+// 3. StdCLib, MathLib, Mixed Mode & End-to-End QuickDraw PPC App Tests
+// =========================================================================
+TEST(PPCToolboxTest, StdCLibQSortBSearchAndStdioVFS) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    using namespace ppc_asm;
+
+    // Build PPC comparator: int cmp(const int* a, const int* b) { return *a - *b; }
+    uint32_t cmpCode = 0x050000;
+    emitProgram(mem, cmpCode, {
+        lwz(5, 0, 3),
+        lwz(6, 0, 4),
+        subf(3, 6, 5), // r3 = *a - *b
+        blr()
+    });
+    uint32_t cmpTvec = 0x050100;
+    mem.write32(cmpTvec + 0, cmpCode);
+    mem.write32(cmpTvec + 4, 0);
+
+    uint32_t arr = mem.newPtr(64, true);
+    int32_t vals[6] = {42, -5, 19, 0, 100, 7};
+    for (int i = 0; i < 6; ++i) mem.write32(arr + i * 4, static_cast<uint32_t>(vals[i]));
+
+    // Invoke qsort via registered import stub
+    uint32_t qsortTvec = 0, bsearchTvec = 0, fopenTvec = 0, fwriteTvec = 0, fseekTvec = 0, freadTvec = 0, fcloseTvec = 0;
+    tb.registerImportStub("StdCLib", "qsort",   nullptr, &qsortTvec);
+    tb.registerImportStub("StdCLib", "bsearch", nullptr, &bsearchTvec);
+    tb.registerImportStub("StdCLib", "fopen",   nullptr, &fopenTvec);
+    tb.registerImportStub("StdCLib", "fwrite",  nullptr, &fwriteTvec);
+    tb.registerImportStub("StdCLib", "fseek",   nullptr, &fseekTvec);
+    tb.registerImportStub("StdCLib", "fread",   nullptr, &freadTvec);
+    tb.registerImportStub("StdCLib", "fclose",  nullptr, &fcloseTvec);
+
+    uint32_t qArgs[4] = {arr, 6, 4, cmpTvec};
+    cpu.callTVector(qsortTvec, qArgs, 4);
+
+    int32_t expected[6] = {-5, 0, 7, 19, 42, 100};
+    for (int i = 0; i < 6; ++i) {
+        EXPECT_EQ(static_cast<int32_t>(mem.read32(arr + i * 4)), expected[i]);
+    }
+
+    // bsearch for 19
+    uint32_t keyAddr = mem.newPtr(8, true);
+    mem.write32(keyAddr, 19u);
+    uint32_t bArgs[5] = {keyAddr, arr, 6, 4, cmpTvec};
+    uint32_t found = cpu.callTVector(bsearchTvec, bArgs, 5);
+    EXPECT_EQ(found, arr + 3u * 4u);
+
+    // VFS-backed fopen / fwrite / fseek / fread / fclose roundtrip
+    uint32_t pathAddr = mem.newPtr(32, true);
+    uint32_t modeAddr = mem.newPtr(8, true);
+    uint32_t msgAddr  = mem.newPtr(32, true);
+    uint32_t rdBuf    = mem.newPtr(32, true);
+    tb.writeCString(pathAddr, "ppc_prefs.dat");
+    tb.writeCString(modeAddr, "w+");
+    tb.writeCString(msgAddr,  "PowerPC750!");
+
+    uint32_t openArgs[2] = {pathAddr, modeAddr};
+    uint32_t fp = cpu.callTVector(fopenTvec, openArgs, 2);
+    ASSERT_NE(fp, 0u);
+    uint32_t wrArgs[4] = {msgAddr, 1, 11, fp};
+    EXPECT_EQ(cpu.callTVector(fwriteTvec, wrArgs, 4), 11u);
+    uint32_t skArgs[3] = {fp, 0, 0}; // SEEK_SET
+    EXPECT_EQ(cpu.callTVector(fseekTvec, skArgs, 3), 0u);
+    uint32_t rdArgs[4] = {rdBuf, 1, 11, fp};
+    EXPECT_EQ(cpu.callTVector(freadTvec, rdArgs, 4), 11u);
+    EXPECT_EQ(tb.readCString(rdBuf), "PowerPC750!");
+    uint32_t clArgs[1] = {fp};
+    EXPECT_EQ(cpu.callTVector(fcloseTvec, clArgs, 1), 0u);
+}
+
+TEST(PPCToolboxTest, MathLibAndAppleDecimalFormatting) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+
+    auto invokeMath1 = [&](const char* sym, double x) -> double {
+        uint32_t tvec = 0;
+        tb.registerImportStub("MathLib", sym, nullptr, &tvec);
+        cpu.fpr[1] = x;
+        cpu.callTVector(tvec, nullptr, 0);
+        return cpu.fpr[1];
+    };
+    auto invokeMath2 = [&](const char* sym, double x, double y) -> double {
+        uint32_t tvec = 0;
+        tb.registerImportStub("MathLib", sym, nullptr, &tvec);
+        cpu.fpr[1] = x;
+        cpu.fpr[2] = y;
+        cpu.callTVector(tvec, nullptr, 0);
+        return cpu.fpr[1];
+    };
+
+    EXPECT_NEAR(invokeMath1("sin", 1.5707963267948966), 1.0, 1e-12);
+    EXPECT_NEAR(invokeMath1("cos", 0.0), 1.0, 1e-12);
+    EXPECT_NEAR(invokeMath1("tan", 0.7853981633974483), 1.0, 1e-12);
+    EXPECT_NEAR(invokeMath1("sqrt", 144.0), 12.0, 1e-12);
+    EXPECT_NEAR(invokeMath2("pow", 2.0, 10.0), 1024.0, 1e-12);
+    EXPECT_NEAR(invokeMath2("atan2", 1.0, 1.0), 0.7853981633974483, 1e-12);
+    EXPECT_NEAR(invokeMath1("log10", 1000.0), 3.0, 1e-12);
+    EXPECT_NEAR(invokeMath1("floor", 3.9), 3.0, 1e-12);
+    EXPECT_NEAR(invokeMath1("ceil", 3.1), 4.0, 1e-12);
+    EXPECT_NEAR(invokeMath2("fmod", 10.5, 3.0), 1.5, 1e-12);
+
+    // Apple fp.h num2dec + dec2str (used by Speedometer 4.02!)
+    uint32_t num2decTvec = 0, dec2strTvec = 0;
+    tb.registerImportStub("MathLib", "num2dec", nullptr, &num2decTvec);
+    tb.registerImportStub("MathLib", "dec2str", nullptr, &dec2strTvec);
+    uint32_t formPtr = mem.newPtr(8, true);
+    uint32_t decPtr  = mem.newPtr(48, true);
+    uint32_t strPtr  = mem.newPtr(64, true);
+    mem.write8(formPtr, 1u);  // FIXEDDECIMAL
+    mem.write16(formPtr + 2u, 3u); // 3 fractional digits
+
+    cpu.fpr[1] = 15.874;
+    uint32_t n2dArgs[4] = {formPtr, 0, 0, decPtr}; // r3=form, r4..r5 skipped by f1, r6=decPtr
+    cpu.callTVector(num2decTvec, n2dArgs, 4);
+    uint32_t d2sArgs[3] = {formPtr, decPtr, strPtr};
+    cpu.callTVector(dec2strTvec, d2sArgs, 3);
+    EXPECT_EQ(tb.readCString(strPtr), "15.874");
+}
+
+TEST(PPCToolboxTest, MixedModeRoutineDescriptorAndModalFilterCallback) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    using namespace ppc_asm;
+
+    // PPC callback: uint32_t addThree(uint32_t a, uint32_t b, uint32_t c) { return a + b + c; }
+    uint32_t cbCode = 0x050200;
+    emitProgram(mem, cbCode, {
+        add(3, 3, 4),
+        add(3, 3, 5),
+        blr()
+    });
+    uint32_t cbTvec = 0x050300;
+    mem.write32(cbTvec + 0, cbCode);
+    mem.write32(cbTvec + 4, 0);
+
+    uint32_t newRdTvec = 0, callUppTvec = 0, dispRdTvec = 0;
+    tb.registerImportStub("InterfaceLib", "NewRoutineDescriptor",     nullptr, &newRdTvec);
+    tb.registerImportStub("InterfaceLib", "CallUniversalProc",        nullptr, &callUppTvec);
+    tb.registerImportStub("InterfaceLib", "DisposeRoutineDescriptor", nullptr, &dispRdTvec);
+
+    uint32_t nrArgs[3] = {cbTvec, 0x00000FF0u, 1u}; // kPowerPCISA
+    uint32_t upp = cpu.callTVector(newRdTvec, nrArgs, 3);
+    ASSERT_NE(upp, 0u);
+    EXPECT_EQ(mem.read16(upp), 0xAAFEu);
+
+    uint32_t cuArgs[5] = {upp, 0x00000FF0u, 100u, 200u, 33u};
+    EXPECT_EQ(cpu.callTVector(callUppTvec, cuArgs, 5), 333u);
+
+    // ModalFilterUPP test: callback writes itemHit=7 into *itemHitPtr (r5) and returns true (1)
+    uint32_t filtCode = 0x050400;
+    emitProgram(mem, filtCode, {
+        li(6, 7),
+        sth(6, 0, 5),
+        li(3, 1),
+        blr()
+    });
+    uint32_t filtTvec = 0x050500;
+    mem.write32(filtTvec, filtCode);
+    uint32_t newFiltTvec = 0, modalDlgTvec = 0;
+    tb.registerImportStub("InterfaceLib", "NewModalFilterUPP", nullptr, &newFiltTvec);
+    tb.registerImportStub("InterfaceLib", "ModalDialog",       nullptr, &modalDlgTvec);
+
+    uint32_t nfArgs[1] = {filtTvec};
+    uint32_t filtUpp = cpu.callTVector(newFiltTvec, nfArgs, 1);
+    uint32_t hitOut = mem.newPtr(4, true);
+    uint32_t mdArgs[2] = {filtUpp, hitOut};
+    cpu.callTVector(modalDlgTvec, mdArgs, 2);
+    EXPECT_EQ(mem.read16(hitOut), 7u);
+
+    uint32_t drArgs[1] = {upp};
+    cpu.callTVector(dispRdTvec, drArgs, 1);
+}
+
+TEST(PPCToolboxTest, EndToEndSyntheticPPCMacAppDrawsColorQuickDraw) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setDisplayMode(640, 480, 8);
+    qd.setColorMode(true);
+    PPCToolbox tb(mem, cpu, qd);
+    using namespace ppc_asm;
+
+    // Synthetic PowerPC Mac OS app that creates a 640x480 8-bit Color window,
+    // paints a red rectangle + blue oval + draws "Hello PowerPC!", then calls ExitToShell!
+    SyntheticPEFSpec spec;
+    spec.imports = {
+        {"InterfaceLib", "InitGraf",     kPEFTVectorSymbol}, // TOC +8
+        {"InterfaceLib", "InitWindows",  kPEFTVectorSymbol}, // TOC +12
+        {"InterfaceLib", "NewCWindow",   kPEFTVectorSymbol}, // TOC +16
+        {"InterfaceLib", "SetPort",      kPEFTVectorSymbol}, // TOC +20
+        {"InterfaceLib", "RGBForeColor", kPEFTVectorSymbol}, // TOC +24
+        {"InterfaceLib", "PaintRect",    kPEFTVectorSymbol}, // TOC +28
+        {"InterfaceLib", "FrameOval",    kPEFTVectorSymbol}, // TOC +32
+        {"InterfaceLib", "MoveTo",       kPEFTVectorSymbol}, // TOC +36
+        {"InterfaceLib", "DrawString",   kPEFTVectorSymbol}, // TOC +40
+        {"InterfaceLib", "ExitToShell",  kPEFTVectorSymbol}, // TOC +44
+        {"InterfaceLib", "qd",           kPEFDataSymbol}     // TOC +48
+    };
+    spec.dataBytes.resize(256, 0);
+    auto put16Data = [&](size_t off, uint16_t v) {
+        spec.dataBytes[off] = static_cast<uint8_t>(v >> 8);
+        spec.dataBytes[off + 1] = static_cast<uint8_t>(v & 0xFF);
+    };
+    // +64: Window bounds {40, 40, 300, 440}
+    put16Data(64, 40); put16Data(66, 40); put16Data(68, 300); put16Data(70, 440);
+    // +72: Pascal title "\pPPC Demo"
+    const char* title = "PPC Demo";
+    spec.dataBytes[72] = static_cast<uint8_t>(std::strlen(title));
+    std::memcpy(&spec.dataBytes[73], title, std::strlen(title));
+    // +96: RGBColor red {0xFFFF, 0x0000, 0x0000}
+    put16Data(96, 0xFFFF); put16Data(98, 0x0000); put16Data(100, 0x0000);
+    // +104: Draw rect {20, 20, 120, 200}
+    put16Data(104, 20); put16Data(106, 20); put16Data(108, 120); put16Data(110, 200);
+    // +112: Pascal string "\pHello PowerPC!"
+    const char* msg = "Hello PowerPC!";
+    spec.dataBytes[112] = static_cast<uint8_t>(std::strlen(msg));
+    std::memcpy(&spec.dataBytes[113], msg, std::strlen(msg));
+
+    // Relocations: +0 = DSC2 (main TVector), +8..+48 = SYMR (11 imports: 0x4A0A)
+    spec.dataRelocs = {0x4600u, 0x4A0Au};
+
+    spec.codeInsns = {
+        mflr(0), stw(0, 8, 1), stwu(1, -64, 1),
+        // InitGraf(&qd.thePort) -> lwz r3, 48(r2); addi r3, r3, 202
+        lwz(3, 48, 2),
+        addi(3, 3, 202),
+    };
+    emitCallImport(spec.codeInsns, 8);  // InitGraf
+    emitCallImport(spec.codeInsns, 12); // InitWindows
+    // NewCWindow(0, &bounds, title, true, 0, -1, true, 0)
+    spec.codeInsns.push_back(li(3, 0));
+    spec.codeInsns.push_back(addi(4, 2, 64));
+    spec.codeInsns.push_back(addi(5, 2, 72));
+    spec.codeInsns.push_back(li(6, 1));
+    spec.codeInsns.push_back(li(7, 0));
+    spec.codeInsns.push_back(li(8, -1));
+    spec.codeInsns.push_back(li(9, 1));
+    spec.codeInsns.push_back(li(10, 0));
+    emitCallImport(spec.codeInsns, 16); // NewCWindow -> r3 = winPtr
+    emitCallImport(spec.codeInsns, 20); // SetPort(winPtr)
+    spec.codeInsns.push_back(addi(3, 2, 96));
+    emitCallImport(spec.codeInsns, 24); // RGBForeColor(&red)
+    spec.codeInsns.push_back(addi(3, 2, 104));
+    emitCallImport(spec.codeInsns, 28); // PaintRect(&rect)
+    spec.codeInsns.push_back(addi(3, 2, 104));
+    emitCallImport(spec.codeInsns, 32); // FrameOval(&rect)
+    spec.codeInsns.push_back(li(3, 30));
+    spec.codeInsns.push_back(li(4, 160));
+    emitCallImport(spec.codeInsns, 36); // MoveTo(30, 160)
+    spec.codeInsns.push_back(addi(3, 2, 112));
+    emitCallImport(spec.codeInsns, 40); // DrawString("Hello PowerPC!")
+    emitCallImport(spec.codeInsns, 44); // ExitToShell()
+    spec.codeInsns.push_back(blr());
+
+    std::vector<uint8_t> pef = buildSyntheticPEF(spec);
+    ResourceFork rsrc;
+    rsrc.addResource(fourCC("cfrg"), 0, buildCfrgResource(0u, static_cast<uint32_t>(pef.size()), "PPCDemo"));
+
+    bool exitCalled = false;
+    tb.onExitToShell = [&]() { exitCalled = true; };
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("PPCDemo", pef, rsrc, err)) << err;
+    tb.tickFrame(100000);
+
+    EXPECT_TRUE(exitCalled);
+    EXPECT_FALSE(tb.isAppCrashed()) << tb.formatDiagnostics();
+
+    // Verify red pixels inside window rect (global x=60..240, y=60..160) in 8-bit COLOR_VRAM!
+    // In standard Mac System CLUT, pure red (0xFF,0,0) is index 215 (0xEE,0,0) or 35 (0xFF,0,0)!
+    uint8_t px = mem.vram()[100 * 640 + 100];
+    uint32_t rgba = mem.clutRGBA()[px];
+    uint8_t r = rgba & 0xFFu;
+    uint8_t g = (rgba >> 8) & 0xFFu;
+    uint8_t b = (rgba >> 16) & 0xFFu;
+    EXPECT_GT(r, 200u);
+    EXPECT_LT(g, 32u);
+    EXPECT_LT(b, 32u);
+}
+
+TEST(PPCToolboxTest, SoundManagerDoubleBufferStreamingAndVolumeCommands) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    MacAudio audio;
+    PPCToolbox tb(mem, cpu, qd);
+    tb.setAudio(&audio);
+    using namespace ppc_asm;
+
+    uint32_t sndNewTvec = 0, sndDbTvec = 0, sndCmdTvec = 0, sndStatTvec = 0, sndDispTvec = 0, newRdTvec = 0;
+    tb.registerImportStub("InterfaceLib", "SndNewChannel", nullptr, &sndNewTvec);
+    tb.registerImportStub("InterfaceLib", "SndPlayDoubleBuffer", nullptr, &sndDbTvec);
+    tb.registerImportStub("InterfaceLib", "SndDoCommand", nullptr, &sndCmdTvec);
+    tb.registerImportStub("InterfaceLib", "SndChannelStatus", nullptr, &sndStatTvec);
+    tb.registerImportStub("InterfaceLib", "SndDisposeChannel", nullptr, &sndDispTvec);
+    tb.registerImportStub("InterfaceLib", "NewRoutineDescriptor", nullptr, &newRdTvec);
+
+    // Emit a PPC doubleBack callback: void doubleBack(SndChannelPtr chan, SndDoubleBufferPtr db)
+    // Increments call counter at r2+0, fills db+16 with 512 bytes alternating 0x20 / 0xE0 (square wave),
+    // sets dbNumFrames=512, sets dbFlags = (count >= 4) ? (dbBufferReady | dbLastBuffer) : dbBufferReady.
+    uint32_t cbCode = mem.newPtr(256, true);
+    uint32_t cbData = mem.newPtr(64, true); // +0 = call count
+    uint32_t cbTvec = mem.newPtr(16, true);
+    mem.write32(cbTvec + 0, cbCode);
+    mem.write32(cbTvec + 4, cbData);
+
+    std::vector<uint32_t> cb = {
+        lwz(5, 0, 2),          // r5 = callCount
+        addi(5, 5, 1),
+        stw(5, 0, 2),          // ++callCount
+        li(6, 512),
+        stw(6, 0, 4),          // db->dbNumFrames = 512
+        addi(7, 4, 15),        // r7 = &db->dbSoundData[-1]
+        mtctr(6),              // 512 samples
+        li(8, 0),              // sample idx
+        // loop (+32):
+        andi_(9, 8, 16),       // toggle every 16 samples (~689 Hz at 22050 Hz)
+        li(10, 0x20),
+        cmpwi(0, 9, 0),
+        beq(8),                // skip next insn if (idx & 16) == 0
+        li(10, 0xE0),
+        stbu(10, 1, 7),
+        addi(8, 8, 1),
+        bdnz(-28),             // loop back to andi_
+        // Set flags: ready (1) or ready|last (5) when count >= 4
+        li(11, 1),
+        cmpwi(0, 5, 4),
+        blt(8),
+        li(11, 5),
+        stw(11, 4, 4),         // db->dbFlags = r11
+        blr()
+    };
+    emitProgram(mem, cbCode, cb);
+
+    // Wrap callback in a PPC RoutineDescriptor UPP
+    uint32_t rdArgs[3] = {cbTvec, 0u, 1u};
+    uint32_t cbUpp = cpu.callTVector(newRdTvec, rdArgs, 3);
+    ASSERT_NE(cbUpp, 0u);
+
+    // Allocate SndChannelPtr slot + two SndDoubleBuffers (pre-filled with ready PCM) + header
+    uint32_t chanOutPtr = mem.newPtr(16, true);
+    uint32_t newChArgs[4] = {chanOutPtr, 5u, 0u, 0u};
+    EXPECT_EQ(cpu.callTVector(sndNewTvec, newChArgs, 4), 0u);
+    uint32_t chanPtr = mem.read32(chanOutPtr);
+    ASSERT_NE(chanPtr, 0u);
+
+    uint32_t db0 = mem.newPtr(16 + 512, true);
+    uint32_t db1 = mem.newPtr(16 + 512, true);
+    for (uint32_t db : {db0, db1}) {
+        mem.write32(db + 0, 512u); // dbNumFrames
+        mem.write32(db + 4, 1u);   // dbBufferReady
+        for (uint32_t i = 0; i < 512u; ++i) {
+            mem.write8(db + 16u + i, (i & 16u) ? 0xE0u : 0x20u);
+        }
+    }
+
+    uint32_t hdr = mem.newPtr(32, true);
+    mem.write16(hdr + 0, 1u);               // mono
+    mem.write16(hdr + 2, 8u);               // 8-bit unsigned
+    mem.write32(hdr + 8, 22050u << 16);     // 22050 Hz Fixed 16.16
+    mem.write32(hdr + 12, db0);
+    mem.write32(hdr + 16, db1);
+    mem.write32(hdr + 20, cbUpp);
+
+    // Adjust volume via SndDoCommand(volumeCmd = 46, 0x01000100)
+    uint32_t volCmd = mem.newPtr(16, true);
+    mem.write16(volCmd + 0, 46u);
+    mem.write32(volCmd + 4, 0x01000100u);
+    uint32_t cmdArgs[3] = {chanPtr, volCmd, 0u};
+    EXPECT_EQ(cpu.callTVector(sndCmdTvec, cmdArgs, 3), 0u);
+
+    // Start double-buffer streaming!
+    uint32_t dbArgs[2] = {chanPtr, hdr};
+    EXPECT_EQ(cpu.callTVector(sndDbTvec, dbArgs, 2), 0u);
+
+    // SndChannelStatus should report busy == 1 while streaming
+    uint32_t statPtr = mem.newPtr(32, true);
+    uint32_t statArgs[3] = {chanPtr, 24u, statPtr};
+    EXPECT_EQ(cpu.callTVector(sndStatTvec, statArgs, 3), 0u);
+    EXPECT_EQ(mem.read8(statPtr + 16u), 1u);
+
+    // Render 2048 stereo/mono 44.1 kHz samples and verify strong non-zero RMS waveform!
+    std::vector<float> rendered(2048, 0.0f);
+    audio.renderSamples(rendered.data(), static_cast<int>(rendered.size()));
+    double sumSq = 0.0;
+    for (float s : rendered) sumSq += static_cast<double>(s) * s;
+    double rms = std::sqrt(sumSq / static_cast<double>(rendered.size()));
+    EXPECT_GT(rms, 0.10);
+    EXPECT_GE(mem.read32(cbData), 2u); // PPC doubleBack callback actively refilled buffers!
+
+    // Cleanly dispose channel -> stops streaming
+    uint32_t dispArgs[2] = {chanPtr, 1u};
+    EXPECT_EQ(cpu.callTVector(sndDispTvec, dispArgs, 2), 0u);
+    EXPECT_EQ(audio.queuedStreamFrames(-1), 0u);
+}
+
+// =========================================================================
+// 4. PowerPC Performance Benchmark Harness (MIPS across 5 workloads)
+// =========================================================================
+TEST(PPCPerfBenchmark, MeasureMIPSWorkloads) {
+    using namespace ppc_asm;
+    using Clock = std::chrono::steady_clock;
+
+    auto bench = [](const char* name, Memory& mem, PPCCPU& cpu, uint32_t entry, uint32_t expectedMax) {
+        cpu.pc = entry;
+        cpu.lr = PPCCPU::CALLBACK_RETURN_ADDR;
+        cpu.halted = false;
+        cpu.totalInstructions = 0;
+
+        auto t0 = Clock::now();
+        uint32_t insns = cpu.runUntil(PPCCPU::CALLBACK_RETURN_ADDR, expectedMax);
+        auto t1 = Clock::now();
+        double sec = std::chrono::duration<double>(t1 - t0).count();
+        double mips = (insns / 1e6) / std::max(sec, 1e-9);
+        double nsPerInsn = (sec * 1e9) / std::max<uint32_t>(insns, 1u);
+        std::printf("[PPC BENCH] %-26s: %8u insns in %6.2f ms -> %6.1f MIPS (%.2f ns/insn)\n",
+                    name, insns, sec * 1e3, mips, nsPerInsn);
+        EXPECT_FALSE(cpu.halted) << cpu.lastError;
+        EXPECT_GT(insns, 100000u);
+        return mips;
+    };
+
+    // 1. Integer ALU loop (500,000 iters x 5 insns = 2.5M insns)
+    {
+        Memory mem; PPCCPU cpu(mem);
+        uint32_t base = 0x050000;
+        std::vector<uint32_t> code = {
+            lis(3, 7), ori(3, 3, 41248), // 500,000
+            mtctr(3),
+            li(4, 1), li(5, 3), li(6, 7),
+            // loop (pc+24):
+            add(4, 4, 5),
+            xor_(5, 5, 4),
+            addi(6, 6, 13),
+            rlwinm(4, 4, 3, 0, 31),
+            bdnz(-16),
+            blr()
+        };
+        emitProgram(mem, base, code);
+        double mips = bench("Integer ALU Loop", mem, cpu, base, 5000000u);
+        EXPECT_GT(mips, 50.0); // Sanity floor even in Debug; expects 300-600+ MIPS in -O3
+    }
+
+    // 2. 32-bit MemCopy (250,000 words = 1 MB copy, 3 insns/iter = 750K insns x4 passes = 3M)
+    {
+        Memory mem; PPCCPU cpu(mem);
+        uint32_t base = 0x050000;
+        uint32_t src  = 0x100000;
+        uint32_t dst  = 0x200000;
+        for (uint32_t i = 0; i < 65536; ++i) mem.write32(src + i * 4, i ^ 0xA5A55A5Au);
+        std::vector<uint32_t> code = {
+            li(7, 16), // 16 passes x 65536 words = 1,048,576 words (3.15M insns)
+            // outer (+4):
+            lis(3, static_cast<int16_t>((src - 4) >> 16)), ori(3, 3, static_cast<uint16_t>((src - 4) & 0xFFFF)),
+            lis(4, static_cast<int16_t>((dst - 4) >> 16)), ori(4, 4, static_cast<uint16_t>((dst - 4) & 0xFFFF)),
+            lis(5, 1), // 65536
+            mtctr(5),
+            // inner:
+            lwzu(6, 4, 3),
+            stwu(6, 4, 4),
+            bdnz(-8),
+            addi(7, 7, -1),
+            cmpwi(0, 7, 0),
+            bne(-44),
+            blr()
+        };
+        emitProgram(mem, base, code);
+        bench("32-bit MemCopy (4 MB)", mem, cpu, base, 5000000u);
+        EXPECT_EQ(mem.read32(dst + 1234 * 4), 1234u ^ 0xA5A55A5Au);
+    }
+
+    // 3. 256-color Sprite Blit (transparent color-0 skip)
+    {
+        Memory mem; PPCCPU cpu(mem);
+        uint32_t base = 0x050000;
+        uint32_t src  = 0x100000;
+        uint32_t dst  = 0x200000;
+        for (uint32_t i = 0; i < 65536; ++i) mem.write8(src + i, static_cast<uint8_t>(i & 0xFF));
+        std::vector<uint32_t> code = {
+            li(8, 8), // 8 passes x 65536 px
+            // outer:
+            lis(3, static_cast<int16_t>((src - 1) >> 16)), ori(3, 3, static_cast<uint16_t>((src - 1) & 0xFFFF)),
+            lis(4, static_cast<int16_t>(dst >> 16)),
+            lis(5, 1), // 65536
+            mtctr(5),
+            li(7, 0),
+            // inner:
+            lbzu(6, 1, 3),
+            cmpwi(0, 6, 0),
+            beq(8),
+            op31(6, 4, 7, 215), // stbx r6, r4, r7
+            addi(7, 7, 1),
+            bdnz(-20),
+            addi(8, 8, -1),
+            cmpwi(0, 8, 0),
+            bne(-56),
+            blr()
+        };
+        emitProgram(mem, base, code);
+        bench("256-Color Sprite Blit", mem, cpu, base, 5000000u);
+        EXPECT_EQ(mem.read8(dst + 5), 5u);
+    }
+
+    // 4. IEEE-754 Double-Precision Dot-Product (fmadd)
+    {
+        Memory mem; PPCCPU cpu(mem);
+        uint32_t base = 0x050000;
+        uint32_t vecA = 0x100000;
+        uint32_t vecB = 0x140000;
+        for (uint32_t i = 0; i < 16384; ++i) {
+            double a = 1.0, b = 0.5;
+            uint64_t ba, bb; std::memcpy(&ba, &a, 8); std::memcpy(&bb, &b, 8);
+            mem.write32(vecA + i * 8, uint32_t(ba >> 32)); mem.write32(vecA + i * 8 + 4, uint32_t(ba));
+            mem.write32(vecB + i * 8, uint32_t(bb >> 32)); mem.write32(vecB + i * 8 + 4, uint32_t(bb));
+        }
+        std::vector<uint32_t> code = {
+            li(7, 32), // 32 passes x 16384 doubles
+            // outer:
+            lis(3, static_cast<int16_t>((vecA - 8) >> 16)), ori(3, 3, static_cast<uint16_t>((vecA - 8) & 0xFFFF)),
+            lis(4, static_cast<int16_t>((vecB - 8) >> 16)), ori(4, 4, static_cast<uint16_t>((vecB - 8) & 0xFFFF)),
+            li(5, 16384),
+            mtctr(5),
+            // inner:
+            lfdu(1, 8, 3),
+            lfdu(2, 8, 4),
+            fmadd(0, 1, 2, 0),
+            bdnz(-12),
+            addi(7, 7, -1),
+            cmpwi(0, 7, 0),
+            bne(-48),
+            blr()
+        };
+        emitProgram(mem, base, code);
+        cpu.fpr[0] = 0.0;
+        bench("IEEE-754 FP Dot-Product", mem, cpu, base, 5000000u);
+        EXPECT_NEAR(cpu.fpr[0], 32.0 * 16384.0 * 0.5, 1e-6);
+    }
+
+    // 5. C Function Calls (bl + prologue + epilogue + blr)
+    {
+        Memory mem; PPCCPU cpu(mem);
+        uint32_t base = 0x050000;
+        std::vector<uint32_t> code = {
+            mflr(20),          // +0: save caller return LR
+            lis(5, 4),         // +4: 262,144 calls
+            mtctr(5),          // +8
+            li(3, 0),          // +12
+            // loop (+16):
+            b(16, true),       // +16: bl callee (+32)
+            bdnz(-4),          // +20
+            mtlr(20),          // +24: restore caller return LR
+            blr(),             // +28
+            // callee (+32):
+            mflr(0),
+            stw(0, 8, 1),
+            stwu(1, -32, 1),
+            addi(3, 3, 1),
+            addi(1, 1, 32),
+            lwz(0, 8, 1),
+            mtlr(0),
+            blr()
+        };
+        emitProgram(mem, base, code);
+        bench("C Function Calls (bl/blr)", mem, cpu, base, 5000000u);
+        EXPECT_EQ(cpu.gpr[3], 262144u);
+    }
+}
+
+} // namespace
+} // namespace mac

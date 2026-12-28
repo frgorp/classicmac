@@ -887,10 +887,17 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
         running_ = false;
         return;
     }
-    if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_CLOSE &&
-        window_ && ev.window.windowID == SDL_GetWindowID(window_)) {
-        running_ = false;
-        return;
+    if (ev.type == SDL_WINDOWEVENT && window_ && ev.window.windowID == SDL_GetWindowID(window_)) {
+        if (ev.window.event == SDL_WINDOWEVENT_CLOSE) {
+            running_ = false;
+            return;
+        }
+        if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST && macMouseCaptured_) {
+            SDL_CaptureMouse(SDL_FALSE);
+            macMouseCaptured_ = false;
+            desktop_.onMouseUp(desktop_.cursorPos().h, desktop_.cursorPos().v);
+            texDirty_ = true;
+        }
     }
 
     // Native drag-and-drop (folder, .sit, .hqx, .bin, .dsk, .img, .rsrc, or .frag shader!) onto the window
@@ -1002,12 +1009,29 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
         return;
     }
 
-    if (ev.type == SDL_MOUSEMOTION && ev.motion.windowID == mainId) {
-        int mx = 0, my = 0;
-        windowToMacCoords(ev.motion.x, ev.motion.y, mx, my);
+    auto eventWindowCoords = [&](uint32_t evWinId, int rawX, int rawY, int& outWx, int& outWy) {
+        if (evWinId == mainId || !window_) {
+            outWx = rawX;
+            outWy = rawY;
+            return;
+        }
+        // When dragging with mouse capture across a secondary viewport / outside the main window,
+        // map global mouse coordinates back into main-window coordinates.
+        int gx = 0, gy = 0, winX = 0, winY = 0;
+        SDL_GetGlobalMouseState(&gx, &gy);
+        SDL_GetWindowPosition(window_, &winX, &winY);
+        outWx = gx - winX;
+        outWy = gy - winY;
+    };
+
+    if (ev.type == SDL_MOUSEMOTION && (ev.motion.windowID == mainId || macMouseCaptured_)) {
+        int wx = 0, wy = 0, mx = 0, my = 0;
+        eventWindowCoords(ev.motion.windowID, ev.motion.x, ev.motion.y, wx, wy);
+        windowToMacCoords(wx, wy, mx, my);
         if (macMouseCaptured_ || !io.WantCaptureMouse) {
-            bool down = (ev.motion.state & SDL_BUTTON_LMASK) != 0;
+            bool down = macMouseCaptured_ || ((ev.motion.state & SDL_BUTTON_LMASK) != 0);
             desktop_.onMouseMove(mx, my, down);
+            if (down) texDirty_ = true;
         }
         return;
     }
@@ -1017,6 +1041,8 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
         int mx = 0, my = 0;
         if (!windowToMacCoords(ev.button.x, ev.button.y, mx, my)) return;
         macMouseCaptured_ = true;
+        SDL_CaptureMouse(SDL_TRUE);
+        texDirty_ = true;
         SDL_Keymod mod = SDL_GetModState();
         bool shift = (mod & KMOD_SHIFT) != 0;
         bool cmd   = (mod & (KMOD_CTRL | KMOD_GUI | KMOD_ALT)) != 0;
@@ -1029,16 +1055,23 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
         if (io.WantCaptureMouse) return;
         int mx = 0, my = 0;
         if (!windowToMacCoords(ev.button.x, ev.button.y, mx, my)) return;
+        texDirty_ = true;
         desktop_.onRightClick(mx, my);
         return;
     }
 
-    if (ev.type == SDL_MOUSEBUTTONUP && ev.button.windowID == mainId && ev.button.button == SDL_BUTTON_LEFT) {
+    if (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT &&
+        (ev.button.windowID == mainId || macMouseCaptured_)) {
         bool wasCaptured = macMouseCaptured_;
-        macMouseCaptured_ = false;
+        if (macMouseCaptured_) {
+            SDL_CaptureMouse(SDL_FALSE);
+            macMouseCaptured_ = false;
+        }
         if (!wasCaptured && io.WantCaptureMouse) return;
-        int mx = 0, my = 0;
-        windowToMacCoords(ev.button.x, ev.button.y, mx, my);
+        int wx = 0, wy = 0, mx = 0, my = 0;
+        eventWindowCoords(ev.button.windowID, ev.button.x, ev.button.y, wx, wy);
+        windowToMacCoords(wx, wy, mx, my);
+        texDirty_ = true;
         desktop_.onMouseUp(mx, my);
         return;
     }
@@ -1048,6 +1081,7 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
         int dy = ev.wheel.y;
         if (ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) dy = -dy;
         // Positive dy in SDL2 is scroll UP; desktop_.onMouseWheel expects positive = scroll DOWN
+        texDirty_ = true;
         desktop_.onMouseWheel(-dy);
         return;
     }
@@ -1833,6 +1867,10 @@ int ClassicMacApp::run() {
         }
     }
 
+    if (macMouseCaptured_) {
+        SDL_CaptureMouse(SDL_FALSE);
+        macMouseCaptured_ = false;
+    }
     SDL_StopTextInput();
     if (hostCursorHidden_) {
         SDL_ShowCursor(SDL_ENABLE);

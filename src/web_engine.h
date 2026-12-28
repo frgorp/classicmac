@@ -63,8 +63,10 @@ public:
     std::string cutFocusedInput();
     bool pasteIntoFocusedInput(const std::string& text);
     bool handleScrollbarDrag(int globalY);
-    void endScrollbarDrag() { draggingScrollbar_ = false; }
+    bool tickScrollbarHold(int dtMs);
+    void endScrollbarDrag();
     bool isDraggingScrollbar() const { return draggingScrollbar_; }
+    bool isHoldingScrollbar() const { return sbHoldPart_ != ScrollbarHoldPart::None; }
     void scrollBy(int dy);
     void scrollTo(int y);
 
@@ -119,9 +121,14 @@ private:
     bool jsEnabled_ = true;
     std::vector<std::string> jsConsole_;
 
-    // Built-in scrollbar drag state
+    // Built-in scrollbar drag & hold-to-repeat state
+    enum class ScrollbarHoldPart { None, UpArrow, DownArrow, PageUp, PageDown, Thumb };
     bool draggingScrollbar_ = false;
+    ScrollbarHoldPart sbHoldPart_ = ScrollbarHoldPart::None;
     int sbGrabOffsetY_ = 0;
+    int sbHoldTargetLocalY_ = 0;
+    int sbHoldAccumMs_ = 0;
+    bool sbHoldPastInitialDelay_ = false;
     MacRect lastGlobalSbRect_{};
     int lastSbPageH_ = 200;
 

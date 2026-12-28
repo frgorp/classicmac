@@ -1,0 +1,4455 @@
+#include "ppc_toolbox.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <limits>
+#include <sstream>
+
+namespace mac {
+
+namespace {
+
+inline MacPoint unpackPoint(uint32_t word) {
+    MacPoint p;
+    p.v = static_cast<int16_t>((word >> 16) & 0xFFFFu);
+    p.h = static_cast<int16_t>(word & 0xFFFFu);
+    return p;
+}
+
+inline uint32_t packPoint(MacPoint p) {
+    return (static_cast<uint32_t>(static_cast<uint16_t>(p.v)) << 16) |
+            static_cast<uint32_t>(static_cast<uint16_t>(p.h));
+}
+
+inline MacRGB16 readMacRGB(const Memory& mem, uint32_t addr) {
+    MacRGB16 c;
+    c.r = mem.read16(addr + 0u);
+    c.g = mem.read16(addr + 2u);
+    c.b = mem.read16(addr + 4u);
+    return c;
+}
+
+inline void writeMacRGB(Memory& mem, uint32_t addr, MacRGB16 c) {
+    mem.write16(addr + 0u, c.r);
+    mem.write16(addr + 2u, c.g);
+    mem.write16(addr + 4u, c.b);
+}
+
+inline double decodeExt80BE(const uint8_t b[10]) {
+    uint16_t signExp = (static_cast<uint16_t>(b[0]) << 8) | b[1];
+    bool neg = (signExp & 0x8000u) != 0u;
+    int exp = signExp & 0x7FFFu;
+    uint64_t mant = 0;
+    for (int i = 2; i < 10; ++i) mant = (mant << 8) | b[i];
+    if (exp == 0 && mant == 0) return neg ? -0.0 : 0.0;
+    if (exp == 0x7FFF) {
+        if ((mant & 0x7FFFFFFFFFFFFFFFULL) == 0) {
+            return neg ? -std::numeric_limits<double>::infinity()
+                       :  std::numeric_limits<double>::infinity();
+        }
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    double val = std::ldexp(static_cast<double>(mant), (exp == 0 ? 1 : exp) - 16383 - 63);
+    return neg ? -val : val;
+}
+
+inline void encodeExt80BE(double v, uint8_t out[10]) {
+    std::memset(out, 0, 10);
+    bool neg = std::signbit(v);
+    if (std::isnan(v)) {
+        out[0] = 0x7Fu; out[1] = 0xFFu; out[2] = 0xC0u;
+        return;
+    }
+    if (std::isinf(v)) {
+        out[0] = neg ? 0xFFu : 0x7Fu; out[1] = 0xFFu; out[2] = 0x80u;
+        return;
+    }
+    if (v == 0.0) {
+        out[0] = neg ? 0x80u : 0x00u;
+        return;
+    }
+    double av = std::fabs(v);
+    int exp2 = 0;
+    double norm = std::frexp(av, &exp2); // norm in [0.5, 1.0)
+    int biased = exp2 - 1 + 16383;
+    uint64_t mant = static_cast<uint64_t>(std::ldexp(norm, 64));
+    uint16_t se = static_cast<uint16_t>((neg ? 0x8000u : 0u) | (biased & 0x7FFFu));
+    out[0] = static_cast<uint8_t>(se >> 8);
+    out[1] = static_cast<uint8_t>(se & 0xFFu);
+    for (int i = 0; i < 8; ++i) {
+        out[9 - i] = static_cast<uint8_t>(mant & 0xFFu);
+        mant >>= 8;
+    }
+}
+
+} // namespace
+
+// =========================================================================
+// Lifecycle & Setup
+// =========================================================================
+PPCToolbox::PPCToolbox(Memory& mem, PPCCPU& cpu, QuickDraw& qd)
+    : mem_(mem), cpu_(cpu), qd_(qd), cqd_(mem, qd) {
+    initHandlerTable();
+    reset();
+}
+
+void PPCToolbox::reset() {
+    appRunning_ = false;
+    appCrashed_ = false;
+    appName_.clear();
+    fragment_ = LoadedFragment{};
+    ticks_ = 0;
+    launchTime_ = std::chrono::steady_clock::now();
+    consecutiveNullEvents_ = 0;
+    stubs_.clear();
+    stubs_.push_back(StubBinding{}); // index 0 unused (stubIds are 1-based)
+
+    windows_.clear();
+    menus_.clear();
+    menuBar_.clear();
+    controls_.clear();
+    dialogs_.clear();
+    lists_.clear();
+    for (auto& s : paramText_) s.clear();
+    events_.clear();
+    mousePos_ = {171, 256};
+    mouseBtnDown_ = false;
+    curModifiers_ = 0x0080;
+    keyMap_.fill(0);
+    hasCustomCursor_ = false;
+    cursorHidden_ = false;
+    cursorHideLevel_ = 0;
+    scrapText_.clear();
+    scrapCount_ = 1;
+    scrapInfoPtr_ = 0;
+
+    randSeed_ = 1u;
+    strtokState_ = 0;
+    stdoutBuf_.clear();
+    stdioFiles_.clear();
+    mallocSizes_.clear();
+    atexitHandlers_.clear();
+    tmBufAddr_ = 0;
+
+    openRgnHandle_ = 0;
+    openPolyHandle_ = 0;
+    polyPoints_.clear();
+    nextSndChannelId_ = 1;
+    sndChannels_.clear();
+    sndCallbacks_.clear();
+    doubleBufStreams_.clear();
+    dspContextPtr_ = 0;
+    dspBackBufGWorld_ = 0;
+    dspState_ = 0;
+    aeHandlers_.clear();
+    oappPosted_ = false;
+
+    qdGlobalsAddr_ = 0;
+    errnoAddr_ = 0;
+    stdFilesAddr_ = 0;
+    piConstAddr_ = 0;
+    nanConstAddr_ = 0;
+    infConstAddr_ = 0;
+    currentPort_ = 0;
+    screenPort_ = 0;
+    wMgrPort_ = 0;
+    resLoadEnabled_ = true;
+
+    cqd_.reset();
+    vfs_.reset();
+    cqd_.setResourceLoader([this](uint32_t type, int16_t id, std::vector<uint8_t>& outData) -> bool {
+        ResourceFork* rf = vfs_.appResourceFork();
+        if (!rf) return false;
+        const ResourceEntry* e = rf->find(type, id);
+        if (!e) return false;
+        outData = e->data;
+        return true;
+    });
+
+    cpu_.setImportHandler([this](PPCCPU&, uint32_t stubId) {
+        this->handleImportCall(stubId);
+    });
+}
+
+void PPCToolbox::initDataExports() {
+    // 1. Allocate QuickDraw Globals (206 bytes, exact Classic Mac QuickDraw.h layout):
+    //    thePort is at +202; offsets below thePort:
+    //      -126 (+76):  randSeed (4)
+    //      -122 (+80):  screenBits (14: baseAddr -122, rowBytes -118, bounds -116)
+    //      -108 (+94):  arrow Cursor (68)
+    //      -40  (+162): dkGray, -32 ltGray, -24 gray, -16 black, -8 white
+    //       0   (+202): thePort (4)
+    qdGlobalsAddr_ = mem_.newPtr(256u, true);
+    if (qdGlobalsAddr_) {
+        uint32_t tp = qdGlobalsAddr_ + 202u;
+        mem_.write32(tp - 126u, 1u);
+        mem_.write32(tp - 122u, mem_.activeScreenBase());
+        mem_.write16(tp - 118u, static_cast<uint16_t>(mem_.activeScreenRowBytes()));
+        mem_.writeRect(tp - 116u, {0, 0,
+            static_cast<int16_t>(mem_.screenHeight()), static_cast<int16_t>(mem_.screenWidth())});
+        mem_.writeBytes(tp - 40u, QuickDraw::PAT_DKGRAY.data(), 8);
+        mem_.writeBytes(tp - 32u, QuickDraw::PAT_LTGRAY.data(), 8);
+        mem_.writeBytes(tp - 24u, QuickDraw::PAT_GRAY.data(),   8);
+        mem_.writeBytes(tp - 16u, QuickDraw::PAT_BLACK.data(),  8);
+        mem_.writeBytes(tp - 8u,  QuickDraw::PAT_WHITE.data(),  8);
+    }
+
+    // 2. Initialize main Color QuickDraw GDevice and screen CGrafPort
+    cqd_.initMainDevice(static_cast<int>(mem_.screenWidth()),
+                        static_cast<int>(mem_.screenHeight()),
+                        mem_.indexedColorMode() ? 8 : (qd_.colorMode() ? 8 : 1));
+
+    screenPort_ = mem_.newPtr(108u, true);
+    wMgrPort_   = mem_.newPtr(108u, true);
+    MacRect scrR = {0, 0, static_cast<int16_t>(mem_.screenHeight()), static_cast<int16_t>(mem_.screenWidth())};
+    if (screenPort_) {
+        cqd_.initCGrafPort(screenPort_, scrR, scrR, cqd_.mainPixMap());
+        currentPort_ = screenPort_;
+        if (qdGlobalsAddr_) mem_.write32(qdGlobalsAddr_ + 202u, screenPort_);
+    }
+    if (wMgrPort_) {
+        cqd_.initCGrafPort(wMgrPort_, scrR, scrR, cqd_.mainPixMap());
+    }
+
+    // 3. StdCLib & MathLib exported data symbols (errno, _iob/stdin/stdout/stderr, pi, NAN, INFINITY)
+    errnoAddr_    = mem_.newPtr(16u, true);
+    stdFilesAddr_ = mem_.newPtr(192u, true); // 3 x 64 bytes for stdin/stdout/stderr
+    tmBufAddr_    = mem_.newPtr(64u, true);
+
+    piConstAddr_  = mem_.newPtr(24u, true);
+    if (piConstAddr_) {
+        auto putDbl = [&](uint32_t addr, double d) {
+            uint64_t b;
+            std::memcpy(&b, &d, 8);
+            mem_.write32(addr, static_cast<uint32_t>(b >> 32));
+            mem_.write32(addr + 4u, static_cast<uint32_t>(b & 0xFFFFFFFFu));
+        };
+        putDbl(piConstAddr_, 3.14159265358979323846);
+        nanConstAddr_ = piConstAddr_ + 8u;
+        putDbl(nanConstAddr_, std::numeric_limits<double>::quiet_NaN());
+        infConstAddr_ = piConstAddr_ + 16u;
+        putDbl(infConstAddr_, std::numeric_limits<double>::infinity());
+    }
+}
+
+PEFImportResolver PPCToolbox::makeImportResolver() {
+    PEFImportResolver r;
+    r.resolve = [this](const std::string& lib, const std::string& sym,
+                       uint8_t symClass, bool /*isWeak*/, uint32_t& outStubId) -> uint32_t {
+        if (symClass == kPEFDataSymbol) {
+            return lookupDataExport(lib, sym);
+        }
+        HandlerFn fn = lookupHandler(lib, sym);
+        StubBinding sb;
+        sb.library = lib;
+        sb.symbol  = sym;
+        sb.fn      = fn;
+        sb.missing = (fn == nullptr);
+        uint32_t id = static_cast<uint32_t>(stubs_.size());
+        stubs_.push_back(std::move(sb));
+        outStubId = id;
+        return 0u; // Let PEFLoader emit standard stub + TVector
+    };
+    return r;
+}
+
+uint32_t PPCToolbox::registerImportStub(const std::string& library, const std::string& symbol,
+                                        uint32_t* outStubAddr, uint32_t* outTvecAddr) {
+    HandlerFn fn = lookupHandler(library, symbol);
+    StubBinding sb;
+    sb.library = library;
+    sb.symbol  = symbol;
+    sb.fn      = fn;
+    sb.missing = (fn == nullptr);
+    uint32_t id = static_cast<uint32_t>(stubs_.size());
+    stubs_.push_back(std::move(sb));
+
+    uint32_t block = mem_.newPtr(32u, true);
+    uint32_t stubAddr = (block + 15u) & ~15u;
+    mem_.write32(stubAddr + 0u,  0x44000002u); // sc
+    mem_.write32(stubAddr + 4u,  0x4E800020u); // blr
+    mem_.write32(stubAddr + 8u,  PPCCPU::STUB_MAGIC);
+    mem_.write32(stubAddr + 12u, id);
+    uint32_t tvecAddr = stubAddr + 16u;
+    mem_.write32(tvecAddr + 0u, stubAddr);
+    mem_.write32(tvecAddr + 4u, id);
+    if (outStubAddr) *outStubAddr = stubAddr;
+    if (outTvecAddr) *outTvecAddr = tvecAddr;
+    return id;
+}
+
+bool PPCToolbox::launchApplication(const std::string& appName,
+                                   const std::vector<uint8_t>& dataFork,
+                                   const ResourceFork& rsrc,
+                                   std::string& errorMsg,
+                                   const MountedVolume* mountedVol) {
+    reset();
+    mem_.resetAppHeap();
+    cpu_.reset();
+
+    appName_ = appName;
+    vfs_.initApplication(appName, rsrc, dataFork);
+    if (mountedVol) {
+        vfs_.mountVolume(*mountedVol);
+    }
+
+    // Power Macintosh systems always provide 8-bit Color QuickDraw (640x480 default)
+    if (!mem_.indexedColorMode()) {
+        qd_.setColorMode(true);
+        qd_.setDisplayMode(640, 480, 8);
+    }
+
+    mem_.writePString(lm::CurApName, appName, 31);
+    initDataExports();
+
+    auto resolver = makeImportResolver();
+    if (!PEFLoader::loadFromForks(dataFork, rsrc, mem_, resolver, fragment_, errorMsg, appName)) {
+        return false;
+    }
+
+    // Initialize PPC CPU registers for CFM main entry
+    cpu_.gpr[1] = fragment_.stackTop;
+    cpu_.gpr[2] = fragment_.entryTocAddr;
+    cpu_.gpr[12] = fragment_.mainTVectorAddr;
+    cpu_.pc = fragment_.entryCodeAddr;
+    cpu_.lr = PPCCPU::CALLBACK_RETURN_ADDR;
+    cpu_.halted = false;
+    cpu_.yieldRequested = false;
+
+    // Run optional CFM fragment initialization routine first
+    if (fragment_.initTVectorAddr != 0u) {
+        uint32_t initBlock = mem_.newPtr(64u, true);
+        uint32_t initArgs[1] = {initBlock};
+        cpu_.callTVector(fragment_.initTVectorAddr, initArgs, 1u, 2000000u);
+    }
+
+    appRunning_ = true;
+    appCrashed_ = false;
+    return true;
+}
+
+bool PPCToolbox::launchPEF(const std::string& appName,
+                           const std::vector<uint8_t>& pefData,
+                           const ResourceFork& rsrc,
+                           std::string& errorMsg) {
+    return launchApplication(appName, pefData, rsrc, errorMsg, nullptr);
+}
+
+void PPCToolbox::stopApplication() {
+    if (appRunning_ && fragment_.termTVectorAddr != 0u && !cpu_.halted) {
+        cpu_.callTVector(fragment_.termTVectorAddr, nullptr, 0u, 500000u);
+    }
+    appRunning_ = false;
+    cpu_.halted = true;
+    doubleBufStreams_.clear();
+    if (audio_) audio_->stopChannel(-1);
+}
+
+void PPCToolbox::pumpDoubleBufferStream(PPCDoubleBufStream& s) {
+    if (!s.active || !audio_) return;
+    static constexpr uint32_t kDbBufferReady = 0x00000001u;
+    static constexpr uint32_t kDbLastBuffer  = 0x00000004u;
+    static constexpr size_t   kTargetCushion = 4096u; // ~93 ms at 44.1 kHz
+
+    for (int iter = 0; iter < 4 && s.active; ++iter) {
+        if (audio_->queuedStreamFrames(s.channelId) >= kTargetCushion) break;
+        uint32_t dbPtr = s.bufPtr[s.curBuf & 1];
+        if (!dbPtr) { s.active = false; break; }
+
+        uint32_t numFrames = mem_.read32(dbPtr + 0u);
+        uint32_t flags     = mem_.read32(dbPtr + 4u);
+        if ((flags & kDbBufferReady) == 0u) break;
+
+        uint32_t bytesPerFrame = static_cast<uint32_t>(std::max(1, s.numChannels) * (s.sampleSize == 16 ? 2 : 1));
+        uint64_t byteCount = static_cast<uint64_t>(numFrames) * bytesPerFrame;
+        if (numFrames > 0u && byteCount <= 2u * 1024u * 1024u) {
+            std::vector<uint8_t> pcm(static_cast<size_t>(byteCount));
+            mem_.readBytes(dbPtr + 16u, pcm.data(), static_cast<uint32_t>(byteCount));
+            audio_->enqueueStreamPcm(s.channelId, pcm.data(), numFrames,
+                                     s.numChannels, s.sampleSize, s.sampleRate);
+        }
+
+        // Mark buffer consumed and advance to alternate double buffer
+        mem_.write32(dbPtr + 4u, flags & ~kDbBufferReady);
+        s.curBuf ^= 1;
+
+        if ((flags & kDbLastBuffer) != 0u) {
+            s.active = false;
+            break;
+        }
+
+        // Invoke PPC doubleBack callback (chanPtr, dbPtr) to refill the consumed buffer
+        if (s.doubleBackUPP != 0u) {
+            uint32_t tvec = resolveUPPToTVector(s.doubleBackUPP);
+            if (tvec != 0u) {
+                uint32_t cbArgs[2] = {s.chanPtr, dbPtr};
+                cpu_.callTVector(tvec, cbArgs, 2u, 2000000u);
+            }
+        }
+        if (numFrames == 0u) break;
+    }
+}
+
+void PPCToolbox::pumpDoubleBufferStreams() {
+    if (!audio_ || doubleBufStreams_.empty()) return;
+    std::vector<uint32_t> keys;
+    keys.reserve(doubleBufStreams_.size());
+    for (const auto& kv : doubleBufStreams_) {
+        if (kv.second.active) keys.push_back(kv.first);
+    }
+    for (uint32_t ch : keys) {
+        auto it = doubleBufStreams_.find(ch);
+        if (it != doubleBufStreams_.end() && it->second.active) {
+            pumpDoubleBufferStream(it->second);
+        }
+    }
+}
+
+void PPCToolbox::tickFrame(uint32_t maxCycles) {
+    ++ticks_;
+    mem_.write32(lm::Ticks, ticks_);
+    mem_.writePoint(lm::Mouse, mousePos_);
+    mem_.write8(lm::MBState, mouseBtnDown_ ? 0x00u : 0x80u);
+    mem_.writeBytes(lm::KeyMap, keyMap_.data(), 16u);
+    if (audio_) audio_->advancePlayback(1.0f / 60.0f);
+
+    if (!appRunning_ || appCrashed_) return;
+
+    pumpDoubleBufferStreams();
+
+    consecutiveNullEvents_ = 0;
+    cpu_.yieldRequested = false;
+    cpu_.runUntil(PPCCPU::CALLBACK_RETURN_ADDR, maxCycles);
+    if (appRunning_ && !appCrashed_ && !cpu_.halted) {
+        pumpDoubleBufferStreams();
+    }
+
+    if (cpu_.pc == PPCCPU::CALLBACK_RETURN_ADDR) {
+        // Main returned cleanly
+        appRunning_ = false;
+        if (onExitToShell) onExitToShell();
+    } else if (cpu_.halted && !cpu_.lastError.empty()) {
+        appCrashed_ = true;
+    }
+}
+
+void PPCToolbox::handleImportCall(uint32_t stubId) {
+    if (stubId == 0u || stubId >= stubs_.size()) {
+        retU32(0u);
+        return;
+    }
+    StubBinding& sb = stubs_[stubId];
+    ++sb.callCount;
+    if (sb.fn) {
+        sb.fn(*this);
+    } else {
+        // Safe non-crashing default for unimplemented imports; recorded in missingImports()
+        retU32(0u);
+    }
+}
+
+// =========================================================================
+// Input Injection
+// =========================================================================
+void PPCToolbox::postMouseDown(int x, int y, uint16_t modifiers) {
+    mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
+    mouseBtnDown_ = true;
+    curModifiers_ = static_cast<uint16_t>(modifiers & ~0x0080u);
+    PPCEvent e;
+    e.what = 1; // mouseDown
+    e.when = ticks_;
+    e.where = mousePos_;
+    e.modifiers = curModifiers_;
+    events_.push_back(e);
+}
+
+void PPCToolbox::postMouseUp(int x, int y, uint16_t modifiers) {
+    mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
+    mouseBtnDown_ = false;
+    curModifiers_ = static_cast<uint16_t>(modifiers | 0x0080u);
+    PPCEvent e;
+    e.what = 2; // mouseUp
+    e.when = ticks_;
+    e.where = mousePos_;
+    e.modifiers = curModifiers_;
+    events_.push_back(e);
+}
+
+void PPCToolbox::postMouseMove(int x, int y, bool buttonDown) {
+    mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
+    mouseBtnDown_ = buttonDown;
+}
+
+void PPCToolbox::postKeyDown(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers) {
+    if (macKeyCode < 128u) {
+        keyMap_[macKeyCode >> 3] |= static_cast<uint8_t>(1u << (macKeyCode & 7u));
+    }
+    PPCEvent e;
+    e.what = 3; // keyDown
+    e.message = (static_cast<uint32_t>(macKeyCode) << 8) | ascii;
+    e.when = ticks_;
+    e.where = mousePos_;
+    e.modifiers = modifiers;
+    events_.push_back(e);
+}
+
+void PPCToolbox::postKeyUp(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers) {
+    if (macKeyCode < 128u) {
+        keyMap_[macKeyCode >> 3] &= static_cast<uint8_t>(~(1u << (macKeyCode & 7u)));
+    }
+    PPCEvent e;
+    e.what = 4; // keyUp
+    e.message = (static_cast<uint32_t>(macKeyCode) << 8) | ascii;
+    e.when = ticks_;
+    e.where = mousePos_;
+    e.modifiers = modifiers;
+    events_.push_back(e);
+}
+
+// =========================================================================
+// Diagnostics & String / Mixed-Mode Helpers
+// =========================================================================
+std::vector<PPCMissingImport> PPCToolbox::missingImports() const {
+    std::vector<PPCMissingImport> out;
+    for (size_t i = 1; i < stubs_.size(); ++i) {
+        if (stubs_[i].missing && stubs_[i].callCount > 0u) {
+            out.push_back({stubs_[i].library, stubs_[i].symbol, stubs_[i].callCount});
+        }
+    }
+    return out;
+}
+
+std::string PPCToolbox::formatDiagnostics() const {
+    std::ostringstream oss;
+    oss << "PPC App: " << appName_ << " (PC=0x" << std::hex << cpu_.pc
+        << ", LR=0x" << cpu_.lr << ", R1=0x" << cpu_.gpr[1]
+        << ", R2=0x" << cpu_.gpr[2] << ", insns=" << std::dec << cpu_.totalInstructions << ")\n";
+    if (!cpu_.lastError.empty()) oss << "LastError: " << cpu_.lastError << "\n";
+    auto missing = missingImports();
+    if (!missing.empty()) {
+        oss << "Missing Imports Called (" << missing.size() << "):\n";
+        for (const auto& m : missing) {
+            oss << "  " << m.library << "::" << m.symbol << " (" << m.callCount << "x)\n";
+        }
+    }
+    return oss.str();
+}
+
+std::string PPCToolbox::readCString(uint32_t addr, size_t maxLen) const {
+    if (!addr) return {};
+    std::string out;
+    for (size_t i = 0; i < maxLen; ++i) {
+        uint8_t c = mem_.read8(addr + static_cast<uint32_t>(i));
+        if (c == 0) break;
+        out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+void PPCToolbox::writeCString(uint32_t addr, const std::string& s, size_t maxBufSize) {
+    if (!addr) return;
+    size_t n = s.size();
+    if (maxBufSize > 0u) {
+        if (n >= maxBufSize) n = maxBufSize - 1u;
+    }
+    if (n > 0u) mem_.writeBytes(addr, s.data(), static_cast<uint32_t>(n));
+    mem_.write8(addr + static_cast<uint32_t>(n), 0u);
+}
+
+uint32_t PPCToolbox::createRoutineDescriptor(uint32_t tvecAddr, uint32_t procInfo, uint8_t isa) {
+    if (!tvecAddr) return 0u;
+    uint32_t rd = mem_.newPtr(32u, true);
+    if (!rd) return 0u;
+    mem_.write16(rd + 0u,  0xAAFEu); // goMixedModeTrap
+    mem_.write8 (rd + 2u,  7u);      // kRoutineDescriptorVersion
+    mem_.write8 (rd + 3u,  0u);      // flags
+    mem_.write16(rd + 10u, 0u);      // routineCount (0 = 1 record)
+    mem_.write32(rd + 12u, procInfo);
+    mem_.write8 (rd + 17u, isa);     // 1 = kPowerPCISA
+    mem_.write32(rd + 20u, tvecAddr);
+    return rd;
+}
+
+uint32_t PPCToolbox::resolveUPPToTVector(uint32_t upp) const {
+    if (!upp) return 0u;
+    // In Classic Mac OS Mixed Mode, PowerPC UPPs are ALWAYS RoutineDescriptors (0xAAFE)
+    // with ISA == kPowerPCISA (1). Raw non-0xAAFE pointers or ISA == 0 (kM68kISA) are
+    // 68k code resources (e.g. MDRV MIDI Synth, WDEF, CDEF) — never execute them on PPCCPU!
+    if (mem_.read16(upp) == 0xAAFEu) {
+        if (mem_.read8(upp + 17u) == 1u) {
+            return mem_.read32(upp + 20u);
+        }
+        return 0u;
+    }
+    return 0u;
+}
+
+// =========================================================================
+// Region / Window / Control / Dialog / Event Internal Helpers
+// =========================================================================
+uint32_t PPCToolbox::createRectRegion(const MacRect& r) {
+    uint32_t h = mem_.newHandle(10u, true);
+    if (h) setRegionRect(h, r);
+    return h;
+}
+
+MacRect PPCToolbox::regionToRect(uint32_t rgnHandle) const {
+    if (!rgnHandle) return {0, 0, 0, 0};
+    uint32_t p = mem_.derefHandle(rgnHandle);
+    if (!p) return {0, 0, 0, 0};
+    return mem_.readRect(p + 2u);
+}
+
+void PPCToolbox::setRegionRect(uint32_t rgnHandle, const MacRect& r) {
+    if (!rgnHandle) return;
+    if (mem_.getHandleSize(rgnHandle) < 10u) mem_.setHandleSize(rgnHandle, 10u);
+    uint32_t p = mem_.derefHandle(rgnHandle);
+    if (!p) return;
+    mem_.write16(p + 0u, 10u);
+    mem_.writeRect(p + 2u, r);
+}
+
+PPCWindow* PPCToolbox::findWindow(uint32_t ptr) {
+    for (auto& w : windows_) {
+        if (w.ptr == ptr) return &w;
+    }
+    return nullptr;
+}
+
+PPCWindow* PPCToolbox::frontWindow() {
+    for (auto it = windows_.rbegin(); it != windows_.rend(); ++it) {
+        if (it->visible) return &(*it);
+    }
+    return nullptr;
+}
+
+PPCDialog* PPCToolbox::findDialog(uint32_t ptr) {
+    for (auto& d : dialogs_) {
+        if (d.ptr == ptr) return &d;
+    }
+    return nullptr;
+}
+
+void PPCToolbox::drawAppMenuBar() {
+    uint16_t mbarH = mem_.read16(lm::MBarHeight);
+    if (mbarH == 0u) return;
+    qd_.clearTargetSurface();
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    MacRect bar = {0, 0, static_cast<int16_t>(mbarH), static_cast<int16_t>(mem_.screenWidth())};
+    qd_.fillRect(bar, QuickDraw::PAT_WHITE);
+    qd_.moveTo(0, static_cast<int16_t>(mbarH - 1));
+    qd_.lineTo(static_cast<int16_t>(mem_.screenWidth() - 1), static_cast<int16_t>(mbarH - 1));
+    int x = 14;
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txSize = 12;
+    qd_.state().txMode = srcOr;
+    for (uint32_t mh : menuBar_) {
+        for (const auto& m : menus_) {
+            if (m.handle == mh) {
+                std::string label = (m.title == "\x14" || m.title == "@") ? "*" : m.title;
+                qd_.drawStringAt(static_cast<int16_t>(x), 14, label);
+                x += BitmapFonts::stringWidth(FONT_CHICAGO, label, 0) + 14;
+                break;
+            }
+        }
+    }
+    if (currentPort_) cqd_.syncQuickDrawFromPort(currentPort_);
+}
+
+void PPCToolbox::drawWindowChrome(const PPCWindow& w, bool active, bool eraseContent) {
+    qd_.clearTargetSurface();
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    bool hasClose = w.hasGoAway && (w.procID == 0 || w.procID == 8);
+    bool hasGrow  = (w.procID == 0 || w.procID == 8);
+    bool hasZoom  = (w.procID == 8 || w.procID == 12);
+    qd_.drawWindowFrame(w.contentRect, w.title, active, hasClose, hasGrow, hasZoom, false, w.procID, eraseContent);
+    if (currentPort_) cqd_.syncQuickDrawFromPort(currentPort_);
+}
+
+void PPCToolbox::drawAppChrome() {
+    qd_.clearTargetSurface();
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    // Classic Macintosh 50% gray desktop background below menu bar
+    uint16_t mbarH = mem_.read16(lm::MBarHeight);
+    MacRect desk = {static_cast<int16_t>(mbarH), 0,
+                    static_cast<int16_t>(mem_.screenHeight()),
+                    static_cast<int16_t>(mem_.screenWidth())};
+    qd_.setForeColor({0, 0, 0});
+    qd_.setBackColor({255, 255, 255});
+    qd_.fillRect(desk, QuickDraw::PAT_GRAY);
+    drawAppMenuBar();
+    for (size_t i = 0; i < windows_.size(); ++i) {
+        if (!windows_[i].visible) continue;
+        bool active = (i + 1 == windows_.size());
+        drawWindowChrome(windows_[i], active, true);
+        windows_[i].frameDrawn = true;
+        windows_[i].needsUpdate = true;
+    }
+    if (currentPort_) cqd_.syncQuickDrawFromPort(currentPort_);
+}
+
+void PPCToolbox::drawControl(const PPCControl& c) {
+    if (!c.visible) return;
+    uint32_t savedPort = currentPort_;
+    if (c.windowPtr) cqd_.syncQuickDrawFromPort(c.windowPtr);
+    int baseProc = c.procID & 0x0F;
+    if (baseProc == 0) {
+        qd_.drawButton(c.rect, c.title, false, c.hilite != 0);
+    } else if (baseProc == 1 || baseProc == 2) {
+        qd_.drawCheckbox(c.rect.left, c.rect.top, c.title, c.value != 0);
+    } else {
+        qd_.drawVScrollBar(c.rect, c.value, std::max<int>(1, c.maxVal - c.minVal), 10, true);
+    }
+    if (savedPort) cqd_.syncQuickDrawFromPort(savedPort);
+}
+
+uint32_t PPCToolbox::createWindowInternal(uint32_t wStorage, const MacRect& bounds,
+                                          const std::string& title, bool visible,
+                                          int16_t procID, bool goAway, uint32_t refCon, bool isColor) {
+    uint32_t ptr = wStorage ? wStorage : mem_.newPtr(156u, true);
+    if (!ptr) return 0u;
+
+    MacRect portRect = {0, 0, static_cast<int16_t>(bounds.bottom - bounds.top),
+                              static_cast<int16_t>(bounds.right  - bounds.left)};
+    MacRect localBounds = {static_cast<int16_t>(-bounds.top), static_cast<int16_t>(-bounds.left),
+                           static_cast<int16_t>(mem_.screenHeight() - bounds.top),
+                           static_cast<int16_t>(mem_.screenWidth()  - bounds.left)};
+    if (isColor) {
+        cqd_.initCGrafPort(ptr, localBounds, portRect, 0u);
+    } else {
+        cqd_.initCGrafPort(ptr, localBounds, portRect, 0u); // Safe unified backing
+    }
+
+    // WindowRecord fields (+108..+155)
+    mem_.write16(ptr + 108u, 8u); // windowKind = userKind
+    mem_.write8 (ptr + 110u, visible ? 1u : 0u);
+    mem_.write8 (ptr + 111u, 1u); // hilited
+    mem_.write8 (ptr + 112u, goAway ? 1u : 0u);
+    mem_.write32(ptr + 114u, createRectRegion(bounds)); // strucRgn
+    mem_.write32(ptr + 118u, createRectRegion(bounds)); // contRgn
+    mem_.write32(ptr + 122u, createRectRegion(bounds)); // updateRgn
+    // WStateData handle at +130 (dataHandle): userState(8) + stdState(8)
+    uint32_t wStateH = mem_.newHandle(16u, true);
+    if (wStateH) {
+        uint32_t ws = mem_.derefHandle(wStateH);
+        mem_.writeRect(ws + 0u, bounds);
+        mem_.writeRect(ws + 8u, {24, 4, static_cast<int16_t>(mem_.screenHeight() - 4),
+                                 static_cast<int16_t>(mem_.screenWidth() - 4)});
+    }
+    mem_.write32(ptr + 130u, wStateH);
+    uint32_t titleH = mem_.newHandle(static_cast<uint32_t>(title.size() + 2u), true);
+    if (titleH) mem_.writePString(mem_.derefHandle(titleH), title);
+    mem_.write32(ptr + 134u, titleH);
+    mem_.write32(ptr + 148u, refCon);
+
+    PPCWindow w;
+    w.ptr = ptr;
+    w.contentRect = bounds;
+    w.title = title;
+    w.visible = visible;
+    w.hilited = true;
+    w.hasGoAway = goAway;
+    w.procID = procID;
+    w.refCon = refCon;
+    w.needsUpdate = visible;
+    w.isColorPort = isColor;
+    windows_.push_back(w);
+    mem_.write32(lm::WindowList, windows_.back().ptr);
+
+    if (visible) {
+        drawWindowChrome(windows_.back(), true, true);
+        windows_.back().frameDrawn = true;
+    }
+    return ptr;
+}
+
+void PPCToolbox::parseDitlItems(PPCDialog& dlg, const uint8_t* data, size_t len) {
+    dlg.items.clear();
+    if (!data || len < 2u) return;
+    int count = ((static_cast<int>(data[0]) << 8) | data[1]) + 1;
+    size_t pos = 2u;
+    for (int i = 0; i < count && pos + 14u <= len; ++i) {
+        PPCDialogItem item;
+        pos += 4u; // placeholder handle
+        item.box.top    = static_cast<int16_t>((data[pos] << 8) | data[pos + 1]);
+        item.box.left   = static_cast<int16_t>((data[pos + 2] << 8) | data[pos + 3]);
+        item.box.bottom = static_cast<int16_t>((data[pos + 4] << 8) | data[pos + 5]);
+        item.box.right  = static_cast<int16_t>((data[pos + 6] << 8) | data[pos + 7]);
+        pos += 8u;
+        item.itemType = data[pos++];
+        uint8_t dataLen = data[pos++];
+        if (pos + dataLen > len) dataLen = static_cast<uint8_t>(len - pos);
+        int baseType = item.itemType & 0x7F;
+        if (baseType == 4 || baseType == 5 || baseType == 6 || baseType == 8 || baseType == 16) {
+            item.text.assign(reinterpret_cast<const char*>(data + pos), dataLen);
+        } else if (baseType == 64 && dataLen >= 2u) {
+            int16_t pictID = static_cast<int16_t>((data[pos] << 8) | data[pos + 1]);
+            item.handle = vfs_.loadResourceHandle(mem_, fourCC("PICT"), pictID, false, true);
+        }
+        pos += dataLen;
+        if (dataLen & 1u) ++pos;
+        dlg.items.push_back(std::move(item));
+    }
+}
+
+void PPCToolbox::drawDialog(uint32_t dlgPtr) {
+    PPCDialog* dlg = findDialog(dlgPtr);
+    if (!dlg) return;
+    uint32_t savedPort = currentPort_;
+    currentPort_ = dlgPtr;
+    cqd_.syncQuickDrawFromPort(dlgPtr);
+    for (size_t i = 0; i < dlg->items.size(); ++i) {
+        const auto& it = dlg->items[i];
+        if (it.hidden) continue;
+        int baseType = it.itemType & 0x7F;
+        if (baseType == 4) {
+            qd_.drawButton(it.box, it.text, i == 0, false);
+        } else if (baseType == 5 || baseType == 6) {
+            qd_.drawCheckbox(it.box.left, it.box.top, it.text, false);
+        } else if (baseType == 8 || baseType == 16) {
+            qd_.drawStringAt(it.box.left, static_cast<int16_t>(it.box.top + 12), it.text);
+        } else if (baseType == 64 && it.handle) {
+            PictDecoder::drawPicture(mem_, qd_, cqd_, dlgPtr, it.handle, it.box);
+        } else if (baseType == 0 && it.handle) {
+            // UserItem UPP callback: void myUserItem(DialogPtr dlg, short itemNo)
+            uint32_t tvec = resolveUPPToTVector(it.handle);
+            if (tvec) {
+                uint32_t cbArgs[2] = {dlgPtr, static_cast<uint32_t>(i + 1)};
+                cpu_.callTVector(tvec, cbArgs, 2u);
+            }
+        }
+    }
+    currentPort_ = savedPort;
+    if (savedPort) cqd_.syncQuickDrawFromPort(savedPort);
+}
+
+uint32_t PPCToolbox::createDialogInternal(uint32_t dStorage, const MacRect& bounds,
+                                          const std::string& title, bool visible,
+                                          int16_t procID, bool goAway, uint32_t refCon,
+                                          uint32_t itemsHandle, const std::vector<uint8_t>* rawDitl) {
+    uint32_t ptr = dStorage ? dStorage : mem_.newPtr(170u, true);
+    if (!ptr) return 0u;
+    createWindowInternal(ptr, bounds, title, visible, procID, goAway, refCon, true);
+    PPCDialog dlg;
+    dlg.ptr = ptr;
+    dlg.bounds = bounds;
+    dlg.procID = procID;
+    dlg.title = title;
+    dlg.visible = visible;
+    dlg.itemsHandle = itemsHandle;
+    if (rawDitl) {
+        parseDitlItems(dlg, rawDitl->data(), rawDitl->size());
+    } else if (itemsHandle) {
+        uint32_t sz = mem_.getHandleSize(itemsHandle);
+        uint32_t p  = mem_.derefHandle(itemsHandle);
+        if (p && sz > 0u) {
+            std::vector<uint8_t> tmp(sz);
+            mem_.readBytes(p, tmp.data(), sz);
+            parseDitlItems(dlg, tmp.data(), tmp.size());
+        }
+    }
+    dialogs_.push_back(std::move(dlg));
+    if (visible) drawDialog(ptr);
+    return ptr;
+}
+
+bool PPCToolbox::nextEventInternal(uint16_t mask, uint32_t evtPtr, bool removeFromQueue) {
+    auto writeEvent = [&](const PPCEvent& e) {
+        if (!evtPtr) return;
+        mem_.write16(evtPtr + 0u,  e.what);
+        mem_.write32(evtPtr + 2u,  e.message);
+        mem_.write32(evtPtr + 6u,  e.when);
+        mem_.writePoint(evtPtr + 10u, e.where);
+        mem_.write16(evtPtr + 14u, e.modifiers);
+    };
+
+    for (auto it = events_.begin(); it != events_.end(); ++it) {
+        bool matches = (it->what == 23u) ? ((mask & 0x0400u) != 0u) // kHighLevelEventMask = 0x0400 (osMask/highLevelEventMask)
+                                         : ((mask & (1u << it->what)) != 0u);
+        if (matches) {
+            PPCEvent ev = *it;
+            if (ev.evQElPtr != 0u) {
+                ev.what      = mem_.read16(ev.evQElPtr + 6u);
+                ev.message   = mem_.read32(ev.evQElPtr + 8u);
+                ev.when      = mem_.read32(ev.evQElPtr + 12u);
+                ev.where     = mem_.readPoint(ev.evQElPtr + 16u);
+                ev.modifiers = mem_.read16(ev.evQElPtr + 20u);
+            }
+            if (removeFromQueue) {
+                if (ev.evQElPtr != 0u) mem_.disposePtr(ev.evQElPtr);
+                events_.erase(it);
+            }
+            writeEvent(ev);
+            consecutiveNullEvents_ = 0;
+            return true;
+        }
+    }
+
+    // Deliver pending update event for any window needing redraw
+    if (mask & (1u << 6)) {
+        for (auto& w : windows_) {
+            if (w.visible && w.needsUpdate) {
+                PPCEvent ev;
+                ev.what = 6; // updateEvt
+                ev.message = w.ptr;
+                ev.when = ticks_;
+                ev.where = mousePos_;
+                ev.modifiers = curModifiers_;
+                if (removeFromQueue) w.needsUpdate = false;
+                writeEvent(ev);
+                consecutiveNullEvents_ = 0;
+                return true;
+            }
+        }
+    }
+
+    PPCEvent nullEv;
+    nullEv.what = 0;
+    nullEv.when = ticks_;
+    nullEv.where = mousePos_;
+    nullEv.modifiers = curModifiers_;
+    writeEvent(nullEv);
+    return false;
+}
+
+// =========================================================================
+// Printf / Scanf PowerPC CFM Varargs Engine
+// =========================================================================
+int PPCToolbox::formatPrintf(char* outBuf, size_t outCap, const std::string& fmt,
+                             uint32_t firstArgSlot, uint32_t vaListAddr, bool useVaList) {
+    uint32_t slot = firstArgSlot;
+    uint32_t fpSlot = 0;
+    uint32_t vaCur = vaListAddr;
+
+    auto nextU32 = [&]() -> uint32_t {
+        if (useVaList) {
+            uint32_t v = mem_.read32(vaCur);
+            vaCur += 4u;
+            return v;
+        }
+        return argU32(slot++);
+    };
+    auto nextF64 = [&]() -> double {
+        if (useVaList) {
+            uint64_t hi = mem_.read32(vaCur);
+            uint64_t lo = mem_.read32(vaCur + 4u);
+            vaCur += 8u;
+            uint64_t bits = (hi << 32) | lo;
+            double d;
+            std::memcpy(&d, &bits, 8);
+            return d;
+        }
+        double d;
+        if (fpSlot < 13u) {
+            d = cpu_.fpr[1u + fpSlot++];
+            slot += 2u;
+        } else {
+            uint64_t hi = argU32(slot++);
+            uint64_t lo = argU32(slot++);
+            uint64_t bits = (hi << 32) | lo;
+            std::memcpy(&d, &bits, 8);
+        }
+        return d;
+    };
+
+    std::string res;
+    res.reserve(fmt.size() + 64u);
+
+    for (size_t i = 0; i < fmt.size(); ) {
+        if (fmt[i] != '%') {
+            res.push_back(fmt[i++]);
+            continue;
+        }
+        if (i + 1 < fmt.size() && fmt[i + 1] == '%') {
+            res.push_back('%');
+            i += 2;
+            continue;
+        }
+        size_t specStart = i++;
+        std::string spec = "%";
+        while (i < fmt.size() && std::strchr("-+ #0", fmt[i])) spec.push_back(fmt[i++]);
+        if (i < fmt.size() && fmt[i] == '*') {
+            spec += std::to_string(static_cast<int32_t>(nextU32()));
+            ++i;
+        } else {
+            while (i < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[i]))) spec.push_back(fmt[i++]);
+        }
+        if (i < fmt.size() && fmt[i] == '.') {
+            spec.push_back('.');
+            ++i;
+            if (i < fmt.size() && fmt[i] == '*') {
+                spec += std::to_string(static_cast<int32_t>(nextU32()));
+                ++i;
+            } else {
+                while (i < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[i]))) spec.push_back(fmt[i++]);
+            }
+        }
+        bool isLongLong = false;
+        while (i < fmt.size() && (fmt[i] == 'h' || fmt[i] == 'l' || fmt[i] == 'L' || fmt[i] == 'z')) {
+            if (fmt[i] == 'l' && i + 1 < fmt.size() && fmt[i + 1] == 'l') {
+                isLongLong = true;
+                i += 2;
+            } else {
+                ++i;
+            }
+        }
+        if (i >= fmt.size()) {
+            res.append(fmt, specStart, std::string::npos);
+            break;
+        }
+        char conv = fmt[i++];
+        char tmp[512];
+        switch (conv) {
+            case 'd': case 'i': {
+                if (isLongLong) {
+                    uint64_t hi = nextU32(); uint64_t lo = nextU32();
+                    spec += "lld";
+                    std::snprintf(tmp, sizeof(tmp), spec.c_str(), static_cast<long long>((hi << 32) | lo));
+                } else {
+                    spec.push_back(conv);
+                    std::snprintf(tmp, sizeof(tmp), spec.c_str(), static_cast<int32_t>(nextU32()));
+                }
+                res += tmp;
+                break;
+            }
+            case 'u': case 'x': case 'X': case 'o': {
+                if (isLongLong) {
+                    uint64_t hi = nextU32(); uint64_t lo = nextU32();
+                    spec += "ll"; spec.push_back(conv);
+                    std::snprintf(tmp, sizeof(tmp), spec.c_str(), static_cast<unsigned long long>((hi << 32) | lo));
+                } else {
+                    spec.push_back(conv);
+                    std::snprintf(tmp, sizeof(tmp), spec.c_str(), nextU32());
+                }
+                res += tmp;
+                break;
+            }
+            case 'p': {
+                std::snprintf(tmp, sizeof(tmp), "0x%08X", nextU32());
+                res += tmp;
+                break;
+            }
+            case 'c': {
+                spec.push_back('c');
+                std::snprintf(tmp, sizeof(tmp), spec.c_str(), static_cast<int>(nextU32() & 0xFFu));
+                res += tmp;
+                break;
+            }
+            case 's': {
+                uint32_t sAddr = nextU32();
+                std::string s = sAddr ? readCString(sAddr) : "(null)";
+                spec.push_back('s');
+                std::vector<char> dyn(s.size() + 128u);
+                std::snprintf(dyn.data(), dyn.size(), spec.c_str(), s.c_str());
+                res += dyn.data();
+                break;
+            }
+            case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': {
+                double d = nextF64();
+                spec.push_back(conv);
+                std::snprintf(tmp, sizeof(tmp), spec.c_str(), d);
+                res += tmp;
+                break;
+            }
+            case 'n': {
+                uint32_t p = nextU32();
+                if (p) mem_.write32(p, static_cast<uint32_t>(res.size()));
+                break;
+            }
+            default:
+                res.push_back('%');
+                res.push_back(conv);
+                break;
+        }
+    }
+
+    if (outBuf && outCap > 0u) {
+        size_t copyLen = std::min(res.size(), outCap - 1u);
+        std::memcpy(outBuf, res.data(), copyLen);
+        outBuf[copyLen] = '\0';
+    }
+    return static_cast<int>(res.size());
+}
+
+int PPCToolbox::parseSscanf(const std::string& input, const std::string& fmt, uint32_t firstArgSlot) {
+    size_t ip = 0;
+    uint32_t slot = firstArgSlot;
+    int matched = 0;
+
+    auto skipWS = [&]() {
+        while (ip < input.size() && std::isspace(static_cast<unsigned char>(input[ip]))) ++ip;
+    };
+
+    for (size_t fp = 0; fp < fmt.size(); ) {
+        if (std::isspace(static_cast<unsigned char>(fmt[fp]))) {
+            skipWS();
+            ++fp;
+            continue;
+        }
+        if (fmt[fp] != '%') {
+            if (ip >= input.size() || input[ip] != fmt[fp]) break;
+            ++ip; ++fp;
+            continue;
+        }
+        ++fp;
+        if (fp < fmt.size() && fmt[fp] == '%') {
+            if (ip >= input.size() || input[ip] != '%') break;
+            ++ip; ++fp;
+            continue;
+        }
+        bool suppress = false;
+        if (fp < fmt.size() && fmt[fp] == '*') { suppress = true; ++fp; }
+        int width = 0;
+        while (fp < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[fp]))) {
+            width = width * 10 + (fmt[fp++] - '0');
+        }
+        bool isShort = false, isLong = false;
+        if (fp < fmt.size() && fmt[fp] == 'h') { isShort = true; ++fp; }
+        else if (fp < fmt.size() && fmt[fp] == 'l') { isLong = true; ++fp; }
+        if (fp >= fmt.size()) break;
+        char conv = fmt[fp++];
+
+        if (conv != 'c') skipWS();
+        if (ip >= input.size()) break;
+
+        if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+            int base = (conv == 'x' || conv == 'X') ? 16 : (conv == 'o' ? 8 : (conv == 'i' ? 0 : 10));
+            const char* start = input.c_str() + ip;
+            char* endp = nullptr;
+            long val = std::strtol(start, &endp, base);
+            if (endp == start) break;
+            ip = static_cast<size_t>(endp - input.c_str());
+            if (!suppress) {
+                uint32_t ptr = argU32(slot++);
+                if (ptr) {
+                    if (isShort) mem_.write16(ptr, static_cast<uint16_t>(val));
+                    else         mem_.write32(ptr, static_cast<uint32_t>(val));
+                }
+                ++matched;
+            }
+        } else if (conv == 'f' || conv == 'e' || conv == 'g') {
+            const char* start = input.c_str() + ip;
+            char* endp = nullptr;
+            double val = std::strtod(start, &endp);
+            if (endp == start) break;
+            ip = static_cast<size_t>(endp - input.c_str());
+            if (!suppress) {
+                uint32_t ptr = argU32(slot++);
+                if (ptr) {
+                    if (isLong) {
+                        uint64_t b; std::memcpy(&b, &val, 8);
+                        mem_.write32(ptr, static_cast<uint32_t>(b >> 32));
+                        mem_.write32(ptr + 4u, static_cast<uint32_t>(b & 0xFFFFFFFFu));
+                    } else {
+                        float fv = static_cast<float>(val);
+                        uint32_t b; std::memcpy(&b, &fv, 4);
+                        mem_.write32(ptr, b);
+                    }
+                }
+                ++matched;
+            }
+        } else if (conv == 's') {
+            std::string tok;
+            while (ip < input.size() && !std::isspace(static_cast<unsigned char>(input[ip])) &&
+                   (width == 0 || static_cast<int>(tok.size()) < width)) {
+                tok.push_back(input[ip++]);
+            }
+            if (tok.empty()) break;
+            if (!suppress) {
+                uint32_t ptr = argU32(slot++);
+                if (ptr) writeCString(ptr, tok);
+                ++matched;
+            }
+        } else if (conv == 'c') {
+            int n = width > 0 ? width : 1;
+            uint32_t ptr = suppress ? 0u : argU32(slot++);
+            for (int k = 0; k < n && ip < input.size(); ++k) {
+                uint8_t ch = static_cast<uint8_t>(input[ip++]);
+                if (ptr) mem_.write8(ptr + static_cast<uint32_t>(k), ch);
+            }
+            if (!suppress) ++matched;
+        }
+    }
+    return matched;
+}
+
+uint32_t PPCToolbox::allocStdioFile(StdioFile&& f) {
+    uint32_t ptr = mem_.newPtr(32u, true);
+    if (!ptr) return 0u;
+    f.ptr = ptr;
+    stdioFiles_[ptr] = std::move(f);
+    return ptr;
+}
+
+PPCToolbox::StdioFile* PPCToolbox::findStdioFile(uint32_t ptr) {
+    auto it = stdioFiles_.find(ptr);
+    return (it != stdioFiles_.end()) ? &it->second : nullptr;
+}
+
+// =========================================================================
+// Data Export & Symbol Lookup
+// =========================================================================
+uint32_t PPCToolbox::lookupDataExport(const std::string& /*lib*/, const std::string& sym) {
+    if (sym == "qd") return qdGlobalsAddr_;
+    if (sym == "errno" || sym == "_errno") return errnoAddr_;
+    if (sym == "_iob" || sym == "__sF" || sym == "__files") return stdFilesAddr_;
+    if (sym == "stdin")  return stdFilesAddr_;
+    if (sym == "stdout") return stdFilesAddr_ + 64u;
+    if (sym == "stderr") return stdFilesAddr_ + 128u;
+    if (sym == "pi")       return piConstAddr_;
+    if (sym == "NAN")      return nanConstAddr_;
+    if (sym == "INFINITY") return infConstAddr_;
+    return 0u;
+}
+
+PPCToolbox::HandlerFn PPCToolbox::lookupHandler(const std::string& /*lib*/, const std::string& sym) const {
+    auto it = handlerTable_.find(sym);
+    if (it != handlerTable_.end()) return it->second;
+
+    // Strip leading "Mac" Carbon/Universal Headers 3.3+ prefix (e.g. MacSetPort -> SetPort)
+    if (sym.size() > 3u && sym.compare(0, 3, "Mac") == 0) {
+        it = handlerTable_.find(sym.substr(3));
+        if (it != handlerTable_.end()) return it->second;
+    }
+    // Strip leading underscore for C/POSIX aliases (e.g. _strlen, _memcpy)
+    if (sym.size() > 1u && sym[0] == '_') {
+        it = handlerTable_.find(sym.substr(1));
+        if (it != handlerTable_.end()) return it->second;
+    }
+    return nullptr;
+}
+
+void PPCToolbox::initHandlerTable() {
+    handlerTable_.clear();
+    registerInterfaceLibHandlers();
+    registerStdCLibHandlers();
+    registerMathLibHandlers();
+    registerMixedModeHandlers();
+}
+
+// =========================================================================
+// 1. InterfaceLib / Toolbox / ColorQD / Events / Windows / Menus / Dialogs /
+//    Controls / Resources / Files / Sound / DrawSprocket / CFM
+// =========================================================================
+void PPCToolbox::registerInterfaceLibHandlers() {
+    auto reg = [&](const char* name, HandlerFn fn) { handlerTable_[name] = fn; };
+
+    // ---- Memory Manager ----
+    reg("NewPtr",          [](PPCToolbox& tb) { tb.retU32(tb.mem_.newPtr(tb.argU32(0), false)); });
+    reg("NewPtrSys",       [](PPCToolbox& tb) { tb.retU32(tb.mem_.newPtr(tb.argU32(0), false)); });
+    reg("NewPtrClear",     [](PPCToolbox& tb) { tb.retU32(tb.mem_.newPtr(tb.argU32(0), true)); });
+    reg("NewPtrSysClear",  [](PPCToolbox& tb) { tb.retU32(tb.mem_.newPtr(tb.argU32(0), true)); });
+    reg("DisposePtr",      [](PPCToolbox& tb) { tb.mem_.disposePtr(tb.argU32(0)); });
+    reg("DisposPtr",       [](PPCToolbox& tb) { tb.mem_.disposePtr(tb.argU32(0)); });
+    reg("GetPtrSize",      [](PPCToolbox& tb) { tb.retU32(tb.mem_.getPtrSize(tb.argU32(0))); });
+    reg("SetPtrSize",      [](PPCToolbox& tb) { tb.mem_.setPtrSize(tb.argU32(0), tb.argU32(1)); });
+    reg("NewHandle",       [](PPCToolbox& tb) { tb.retU32(tb.mem_.newHandle(tb.argU32(0), false)); });
+    reg("NewHandleSys",    [](PPCToolbox& tb) { tb.retU32(tb.mem_.newHandle(tb.argU32(0), false)); });
+    reg("NewHandleClear",  [](PPCToolbox& tb) { tb.retU32(tb.mem_.newHandle(tb.argU32(0), true)); });
+    reg("NewHandleSysClear",[](PPCToolbox& tb){ tb.retU32(tb.mem_.newHandle(tb.argU32(0), true)); });
+    reg("NewEmptyHandle",  [](PPCToolbox& tb) { tb.retU32(tb.mem_.newEmptyHandle()); });
+    reg("DisposeHandle",   [](PPCToolbox& tb) { tb.mem_.disposeHandle(tb.argU32(0)); });
+    reg("DisposHandle",    [](PPCToolbox& tb) { tb.mem_.disposeHandle(tb.argU32(0)); });
+    reg("GetHandleSize",   [](PPCToolbox& tb) { tb.retU32(tb.mem_.getHandleSize(tb.argU32(0))); });
+    reg("SetHandleSize",   [](PPCToolbox& tb) { tb.mem_.setHandleSize(tb.argU32(0), tb.argU32(1)); });
+    reg("HLock",           [](PPCToolbox& tb) { tb.mem_.hLock(tb.argU32(0)); });
+    reg("HLockHi",         [](PPCToolbox& tb) { tb.mem_.moveHHi(tb.argU32(0)); tb.mem_.hLock(tb.argU32(0)); });
+    reg("HUnlock",         [](PPCToolbox& tb) { tb.mem_.hUnlock(tb.argU32(0)); });
+    reg("HPurge",          [](PPCToolbox& tb) { tb.mem_.hPurge(tb.argU32(0)); });
+    reg("HNoPurge",        [](PPCToolbox& tb) { tb.mem_.hNoPurge(tb.argU32(0)); });
+    reg("EmptyHandle",     [](PPCToolbox& tb) { tb.mem_.emptyHandle(tb.argU32(0)); });
+    reg("MoveHHi",         [](PPCToolbox& tb) { tb.mem_.moveHHi(tb.argU32(0)); });
+    reg("HGetState",       [](PPCToolbox& tb) { tb.retI32(static_cast<int8_t>(tb.mem_.hGetState(tb.argU32(0)))); });
+    reg("HSetState",       [](PPCToolbox& tb) { tb.mem_.hSetState(tb.argU32(0), static_cast<uint8_t>(tb.argU32(1))); });
+    reg("BlockMove",       [](PPCToolbox& tb) { tb.mem_.blockMove(tb.argU32(0), tb.argU32(1), tb.argU32(2)); });
+    reg("BlockMoveData",   [](PPCToolbox& tb) { tb.mem_.blockMove(tb.argU32(0), tb.argU32(1), tb.argU32(2)); });
+    reg("FreeMem",         [](PPCToolbox& tb) { tb.retU32(tb.mem_.freeMem()); });
+    reg("MaxBlock",        [](PPCToolbox& tb) { tb.retU32(tb.mem_.maxBlock()); });
+    reg("CompactMem",      [](PPCToolbox& tb) { tb.retU32(tb.mem_.compactMem(tb.argU32(0))); });
+    reg("PurgeMem",        [](PPCToolbox& tb) { tb.retU32(tb.mem_.purgeMem(tb.argU32(0))); });
+    reg("MaxApplZone",     [](PPCToolbox&) {});
+    reg("MoreMasters",     [](PPCToolbox&) {});
+    reg("MemError",        [](PPCToolbox& tb) { tb.retI16(tb.mem_.lastMemErr()); });
+    reg("TempNewHandle",   [](PPCToolbox& tb) {
+        uint32_t h = tb.mem_.newHandle(tb.argU32(0), false);
+        uint32_t errPtr = tb.argU32(1);
+        if (errPtr) tb.mem_.write16(errPtr, static_cast<uint16_t>(h ? 0 : -108));
+        tb.retU32(h);
+    });
+    reg("TempFreeMem",     [](PPCToolbox& tb) { tb.retU32(tb.mem_.freeMem()); });
+    reg("TempMaxMem",      [](PPCToolbox& tb) {
+        uint32_t growPtr = tb.argU32(0);
+        if (growPtr) tb.mem_.write32(growPtr, 0u);
+        tb.retU32(tb.mem_.maxBlock());
+    });
+    reg("TempHLock",       [](PPCToolbox& tb) {
+        tb.mem_.hLock(tb.argU32(0));
+        if (tb.argU32(1)) tb.mem_.write16(tb.argU32(1), 0u);
+    });
+    reg("TempHUnlock",     [](PPCToolbox& tb) {
+        tb.mem_.hUnlock(tb.argU32(0));
+        if (tb.argU32(1)) tb.mem_.write16(tb.argU32(1), 0u);
+    });
+    reg("TempDisposeHandle",[](PPCToolbox& tb) {
+        tb.mem_.disposeHandle(tb.argU32(0));
+        if (tb.argU32(1)) tb.mem_.write16(tb.argU32(1), 0u);
+    });
+    reg("PtrToHand", [](PPCToolbox& tb) {
+        uint32_t src = tb.argU32(0), dstHPtr = tb.argU32(1), sz = tb.argU32(2);
+        uint32_t h = tb.mem_.newHandle(sz, false);
+        if (!h) { tb.retI16(-108); return; }
+        if (sz > 0u) tb.mem_.blockMove(src, tb.mem_.derefHandle(h), sz);
+        if (dstHPtr) tb.mem_.write32(dstHPtr, h);
+        tb.retI16(0);
+    });
+    reg("PtrToXHand", [](PPCToolbox& tb) {
+        uint32_t src = tb.argU32(0), h = tb.argU32(1), sz = tb.argU32(2);
+        if (!tb.mem_.setHandleSize(h, sz)) { tb.retI16(-108); return; }
+        if (sz > 0u) tb.mem_.blockMove(src, tb.mem_.derefHandle(h), sz);
+        tb.retI16(0);
+    });
+    reg("HandToHand", [](PPCToolbox& tb) {
+        uint32_t hPtr = tb.argU32(0);
+        uint32_t oldH = hPtr ? tb.mem_.read32(hPtr) : 0u;
+        uint32_t sz   = oldH ? tb.mem_.getHandleSize(oldH) : 0u;
+        uint32_t newH = tb.mem_.newHandle(sz, false);
+        if (!newH) { tb.retI16(-108); return; }
+        if (sz > 0u && oldH) tb.mem_.blockMove(tb.mem_.derefHandle(oldH), tb.mem_.derefHandle(newH), sz);
+        if (hPtr) tb.mem_.write32(hPtr, newH);
+        tb.retI16(0);
+    });
+    reg("HandAndHand", [](PPCToolbox& tb) {
+        uint32_t h1 = tb.argU32(0), h2 = tb.argU32(1);
+        uint32_t sz1 = tb.mem_.getHandleSize(h1), sz2 = tb.mem_.getHandleSize(h2);
+        if (!tb.mem_.setHandleSize(h2, sz2 + sz1)) { tb.retI16(-108); return; }
+        if (sz1 > 0u) tb.mem_.blockMove(tb.mem_.derefHandle(h1), tb.mem_.derefHandle(h2) + sz2, sz1);
+        tb.retI16(0);
+    });
+    reg("PtrAndHand", [](PPCToolbox& tb) {
+        uint32_t ptr = tb.argU32(0), h = tb.argU32(1), sz = tb.argU32(2);
+        uint32_t oldSz = tb.mem_.getHandleSize(h);
+        if (!tb.mem_.setHandleSize(h, oldSz + sz)) { tb.retI16(-108); return; }
+        if (sz > 0u) tb.mem_.blockMove(ptr, tb.mem_.derefHandle(h) + oldSz, sz);
+        tb.retI16(0);
+    });
+
+    // Low-Memory accessors
+    reg("LMGetMemErr",     [](PPCToolbox& tb) { tb.retI16(tb.mem_.lastMemErr()); });
+    reg("LMSetMemErr",     [](PPCToolbox& tb) { tb.mem_.setMemErr(tb.argI16(0)); });
+    reg("LMGetTicks",      [](PPCToolbox& tb) { tb.retU32(tb.ticks_); });
+    reg("LMGetMBarHeight", [](PPCToolbox& tb) { tb.retI16(static_cast<int16_t>(tb.mem_.read16(lm::MBarHeight))); });
+    reg("LMSetMBarHeight", [](PPCToolbox& tb) { tb.mem_.write16(lm::MBarHeight, tb.argU16(0)); });
+    reg("LMGetScrnBase",   [](PPCToolbox& tb) { tb.retU32(tb.mem_.activeScreenBase()); });
+    reg("LMGetScrHRes",    [](PPCToolbox& tb) { tb.retI16(72); });
+    reg("LMGetScrVRes",    [](PPCToolbox& tb) { tb.retI16(72); });
+    reg("LMGetTime",       [](PPCToolbox& tb) { tb.retU32(static_cast<uint32_t>(std::time(nullptr)) + 2082844800u); });
+    reg("LMGetRndSeed",    [](PPCToolbox& tb) { tb.retU32(tb.mem_.read32(lm::RndSeed)); });
+    reg("LMSetRndSeed",    [](PPCToolbox& tb) { tb.mem_.write32(lm::RndSeed, tb.argU32(0)); });
+    reg("LMGetCurApName",  [](PPCToolbox& tb) { tb.retU32(lm::CurApName); });
+    reg("LMGetSysFontFam", [](PPCToolbox& tb) { tb.retI16(FONT_CHICAGO); });
+    reg("LMGetSysFontSize",[](PPCToolbox& tb) { tb.retI16(12); });
+    reg("LMGetKeyThresh",  [](PPCToolbox& tb) { tb.retI16(16); });
+    reg("LMGetFractEnable",[](PPCToolbox& tb) { tb.retU32(0); });
+    reg("LMSetFractEnable",[](PPCToolbox&) {});
+    reg("LMGetHiliteMode", [](PPCToolbox& tb) { tb.retU32(0xFFu); });
+    reg("LMSetHiliteMode", [](PPCToolbox&) {});
+
+    // ---- QuickDraw & Color QuickDraw ----
+    reg("InitGraf", [](PPCToolbox& tb) {
+        uint32_t tp = tb.argU32(0);
+        if (tp) {
+            // Exact Classic Mac QDGlobals layout relative to &qd.thePort:
+            //   tp - 126: randSeed, tp - 122: screenBits (bounds at tp - 116),
+            //   tp - 108: arrow, tp - 40..-8: dkGray/ltGray/gray/black/white, tp + 0: thePort
+            tb.mem_.write32(tp, tb.screenPort_);
+            if (tp >= 126u) {
+                tb.mem_.write32(tp - 126u, 1u);
+                tb.mem_.write32(tp - 122u, tb.mem_.activeScreenBase());
+                tb.mem_.write16(tp - 118u, static_cast<uint16_t>(tb.mem_.activeScreenRowBytes()));
+                tb.mem_.writeRect(tp - 116u, {0, 0,
+                    static_cast<int16_t>(tb.mem_.screenHeight()),
+                    static_cast<int16_t>(tb.mem_.screenWidth())});
+                const MacCursor& arr = QuickDraw::standardCursor(CURSOR_ARROW);
+                for (int i = 0; i < 16; ++i) tb.mem_.write16(tp - 108u + i * 2u, arr.data[i]);
+                for (int i = 0; i < 16; ++i) tb.mem_.write16(tp - 76u  + i * 2u, arr.mask[i]);
+                tb.mem_.write16(tp - 44u, static_cast<uint16_t>(arr.hotV));
+                tb.mem_.write16(tp - 42u, static_cast<uint16_t>(arr.hotH));
+                tb.mem_.writeBytes(tp - 40u, QuickDraw::PAT_DKGRAY.data(), 8);
+                tb.mem_.writeBytes(tp - 32u, QuickDraw::PAT_LTGRAY.data(), 8);
+                tb.mem_.writeBytes(tp - 24u, QuickDraw::PAT_GRAY.data(),   8);
+                tb.mem_.writeBytes(tp - 16u, QuickDraw::PAT_BLACK.data(),  8);
+                tb.mem_.writeBytes(tp - 8u,  QuickDraw::PAT_WHITE.data(),  8);
+            }
+        }
+        tb.currentPort_ = tb.screenPort_;
+        tb.cqd_.syncQuickDrawFromPort(tb.currentPort_);
+    });
+    reg("OpenPort", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        MacRect r = {0, 0, static_cast<int16_t>(tb.mem_.screenHeight()), static_cast<int16_t>(tb.mem_.screenWidth())};
+        tb.cqd_.initCGrafPort(p, r, r, tb.cqd_.mainPixMap());
+        tb.currentPort_ = p;
+        tb.cqd_.syncQuickDrawFromPort(p);
+    });
+    reg("InitPort",  [](PPCToolbox& tb) { tb.cqd_.syncQuickDrawFromPort(tb.argU32(0)); });
+    reg("ClosePort", [](PPCToolbox&) {});
+    reg("OpenCPort", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        MacRect r = {0, 0, static_cast<int16_t>(tb.mem_.screenHeight()), static_cast<int16_t>(tb.mem_.screenWidth())};
+        tb.cqd_.initCGrafPort(p, r, r, 0u);
+        tb.currentPort_ = p;
+        tb.cqd_.syncQuickDrawFromPort(p);
+    });
+    reg("InitCPort",  [](PPCToolbox& tb) { tb.cqd_.syncQuickDrawFromPort(tb.argU32(0)); });
+    reg("CloseCPort", [](PPCToolbox& tb) { tb.cqd_.closeCGrafPort(tb.argU32(0)); });
+    reg("SetPort", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        if (p) {
+            tb.currentPort_ = p;
+            if (tb.qdGlobalsAddr_) tb.mem_.write32(tb.qdGlobalsAddr_ + 202u, p);
+            tb.cqd_.syncQuickDrawFromPort(p);
+        }
+    });
+    reg("GetPort", [](PPCToolbox& tb) {
+        uint32_t out = tb.argU32(0);
+        if (out) tb.mem_.write32(out, tb.currentPort_);
+    });
+    reg("SetOrigin", [](PPCToolbox& tb) {
+        int16_t h = tb.argI16(0), v = tb.argI16(1);
+        if (tb.currentPort_) {
+            MacRect pr = tb.mem_.readRect(tb.currentPort_ + 16u);
+            int16_t dh = static_cast<int16_t>(h - pr.left);
+            int16_t dv = static_cast<int16_t>(v - pr.top);
+            MacRect nb = tb.cqd_.getPortBounds(tb.currentPort_);
+            nb.left += dh; nb.right += dh; nb.top += dv; nb.bottom += dv;
+            tb.cqd_.setPortBounds(tb.currentPort_, nb);
+            pr.left += dh; pr.right += dh; pr.top += dv; pr.bottom += dv;
+            tb.mem_.writeRect(tb.currentPort_ + 16u, pr);
+            tb.cqd_.syncQuickDrawFromPort(tb.currentPort_);
+        }
+    });
+    reg("ClipRect", [](PPCToolbox& tb) {
+        uint32_t rPtr = tb.argU32(0);
+        if (tb.currentPort_ && rPtr) {
+            MacRect r = tb.mem_.readRect(rPtr);
+            uint32_t clipH = tb.mem_.read32(tb.currentPort_ + 28u);
+            if (!clipH) { clipH = tb.createRectRegion(r); tb.mem_.write32(tb.currentPort_ + 28u, clipH); }
+            else tb.setRegionRect(clipH, r);
+            tb.cqd_.syncQuickDrawFromPort(tb.currentPort_);
+        }
+    });
+    reg("GetClip", [](PPCToolbox& tb) {
+        uint32_t dstRgn = tb.argU32(0);
+        if (tb.currentPort_ && dstRgn) {
+            uint32_t clipH = tb.mem_.read32(tb.currentPort_ + 28u);
+            tb.setRegionRect(dstRgn, tb.regionToRect(clipH));
+        }
+    });
+    reg("SetClip", [](PPCToolbox& tb) {
+        uint32_t srcRgn = tb.argU32(0);
+        if (tb.currentPort_ && srcRgn) {
+            uint32_t clipH = tb.mem_.read32(tb.currentPort_ + 28u);
+            if (!clipH) { clipH = tb.createRectRegion(tb.regionToRect(srcRgn)); tb.mem_.write32(tb.currentPort_ + 28u, clipH); }
+            else tb.setRegionRect(clipH, tb.regionToRect(srcRgn));
+            tb.cqd_.syncQuickDrawFromPort(tb.currentPort_);
+        }
+    });
+    reg("LocalToGlobal", [](PPCToolbox& tb) {
+        uint32_t ptPtr = tb.argU32(0);
+        if (ptPtr && tb.currentPort_) {
+            MacPoint pt = tb.mem_.readPoint(ptPtr);
+            MacRect b = tb.cqd_.getPortBounds(tb.currentPort_);
+            pt.h = static_cast<int16_t>(pt.h - b.left);
+            pt.v = static_cast<int16_t>(pt.v - b.top);
+            tb.mem_.writePoint(ptPtr, pt);
+        }
+    });
+    reg("GlobalToLocal", [](PPCToolbox& tb) {
+        uint32_t ptPtr = tb.argU32(0);
+        if (ptPtr && tb.currentPort_) {
+            MacPoint pt = tb.mem_.readPoint(ptPtr);
+            MacRect b = tb.cqd_.getPortBounds(tb.currentPort_);
+            pt.h = static_cast<int16_t>(pt.h + b.left);
+            pt.v = static_cast<int16_t>(pt.v + b.top);
+            tb.mem_.writePoint(ptPtr, pt);
+        }
+    });
+    reg("PenNormal", [](PPCToolbox& tb) { tb.qd_.penNormal(); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
+    reg("PenSize",   [](PPCToolbox& tb) { tb.qd_.state().penW = tb.argI16(0); tb.qd_.state().penH = tb.argI16(1); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
+    reg("PenMode",   [](PPCToolbox& tb) { tb.qd_.state().penMode = tb.argI16(0); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
+    reg("PenPat",    [](PPCToolbox& tb) {
+        Pattern p{}; tb.mem_.readBytes(tb.argU32(0), p.data(), 8);
+        tb.qd_.state().penPat = p;
+        tb.cqd_.setPortPenPat(tb.currentPort_, p);
+    });
+    reg("BackPat",   [](PPCToolbox& tb) {
+        Pattern p{}; tb.mem_.readBytes(tb.argU32(0), p.data(), 8);
+        tb.qd_.state().backPat = p;
+        tb.cqd_.setPortBackPat(tb.currentPort_, p);
+    });
+    reg("HidePen",   [](PPCToolbox& tb) { --tb.qd_.state().pnVis; });
+    reg("ShowPen",   [](PPCToolbox& tb) { ++tb.qd_.state().pnVis; });
+    reg("GetPen",    [](PPCToolbox& tb) { if (tb.argU32(0)) tb.mem_.writePoint(tb.argU32(0), tb.qd_.state().penLoc); });
+    reg("GetPenState", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        if (!p) return;
+        const auto& s = tb.qd_.state();
+        tb.mem_.writePoint(p + 0u, s.penLoc);
+        tb.mem_.write16(p + 4u, static_cast<uint16_t>(s.penH));
+        tb.mem_.write16(p + 6u, static_cast<uint16_t>(s.penW));
+        tb.mem_.write16(p + 8u, static_cast<uint16_t>(s.penMode));
+        tb.mem_.writeBytes(p + 10u, s.penPat.data(), 8u);
+    });
+    reg("SetPenState", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        if (!p) return;
+        auto& s = tb.qd_.state();
+        s.penLoc  = tb.mem_.readPoint(p + 0u);
+        s.penH    = static_cast<int16_t>(tb.mem_.read16(p + 4u));
+        s.penW    = static_cast<int16_t>(tb.mem_.read16(p + 6u));
+        s.penMode = static_cast<int16_t>(tb.mem_.read16(p + 8u));
+        tb.mem_.readBytes(p + 10u, s.penPat.data(), 8u);
+        tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
+    });
+    reg("MoveTo",    [](PPCToolbox& tb) { tb.qd_.moveTo(tb.argI16(0), tb.argI16(1)); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
+    reg("Move",      [](PPCToolbox& tb) { tb.qd_.move(tb.argI16(0), tb.argI16(1)); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
+    reg("LineTo",    [](PPCToolbox& tb) { tb.qd_.lineTo(tb.argI16(0), tb.argI16(1)); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
+    reg("Line",      [](PPCToolbox& tb) { tb.qd_.line(tb.argI16(0), tb.argI16(1)); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
+
+    // Geometry utilities
+    reg("SetRect", [](PPCToolbox& tb) {
+        uint32_t r = tb.argU32(0);
+        if (r) tb.mem_.writeRect(r, {tb.argI16(2), tb.argI16(1), tb.argI16(4), tb.argI16(3)});
+    });
+    reg("OffsetRect", [](PPCToolbox& tb) {
+        uint32_t rPtr = tb.argU32(0);
+        int16_t dh = tb.argI16(1), dv = tb.argI16(2);
+        if (rPtr) {
+            MacRect r = tb.mem_.readRect(rPtr);
+            r.left += dh; r.right += dh; r.top += dv; r.bottom += dv;
+            tb.mem_.writeRect(rPtr, r);
+        }
+    });
+    reg("InsetRect", [](PPCToolbox& tb) {
+        uint32_t rPtr = tb.argU32(0);
+        int16_t dh = tb.argI16(1), dv = tb.argI16(2);
+        if (rPtr) {
+            MacRect r = tb.mem_.readRect(rPtr);
+            r.left += dh; r.right -= dh; r.top += dv; r.bottom -= dv;
+            if (r.right < r.left) r.left = r.right = 0;
+            if (r.bottom < r.top) r.top = r.bottom = 0;
+            tb.mem_.writeRect(rPtr, r);
+        }
+    });
+    reg("SectRect", [](PPCToolbox& tb) {
+        MacRect a = tb.mem_.readRect(tb.argU32(0));
+        MacRect b = tb.mem_.readRect(tb.argU32(1));
+        MacRect o = {std::max(a.top, b.top), std::max(a.left, b.left),
+                     std::min(a.bottom, b.bottom), std::min(a.right, b.right)};
+        bool nonEmpty = !o.empty();
+        if (!nonEmpty) o = {0, 0, 0, 0};
+        if (tb.argU32(2)) tb.mem_.writeRect(tb.argU32(2), o);
+        tb.retBool(nonEmpty);
+    });
+    reg("UnionRect", [](PPCToolbox& tb) {
+        MacRect a = tb.mem_.readRect(tb.argU32(0));
+        MacRect b = tb.mem_.readRect(tb.argU32(1));
+        MacRect o = {std::min(a.top, b.top), std::min(a.left, b.left),
+                     std::max(a.bottom, b.bottom), std::max(a.right, b.right)};
+        if (tb.argU32(2)) tb.mem_.writeRect(tb.argU32(2), o);
+    });
+    reg("PtInRect", [](PPCToolbox& tb) {
+        MacPoint pt = unpackPoint(tb.argU32(0));
+        MacRect r = tb.mem_.readRect(tb.argU32(1));
+        tb.retBool(r.contains(pt.h, pt.v));
+    });
+    reg("EqualRect", [](PPCToolbox& tb) {
+        MacRect a = tb.mem_.readRect(tb.argU32(0));
+        MacRect b = tb.mem_.readRect(tb.argU32(1));
+        tb.retBool(a.top == b.top && a.left == b.left && a.bottom == b.bottom && a.right == b.right);
+    });
+    reg("EmptyRect", [](PPCToolbox& tb) { tb.retBool(tb.mem_.readRect(tb.argU32(0)).empty()); });
+    reg("SetPt", [](PPCToolbox& tb) {
+        if (tb.argU32(0)) tb.mem_.writePoint(tb.argU32(0), {tb.argI16(2), tb.argI16(1)});
+    });
+    reg("AddPt", [](PPCToolbox& tb) {
+        MacPoint src = unpackPoint(tb.argU32(0));
+        uint32_t dstPtr = tb.argU32(1);
+        if (dstPtr) {
+            MacPoint dst = tb.mem_.readPoint(dstPtr);
+            dst.h = static_cast<int16_t>(dst.h + src.h);
+            dst.v = static_cast<int16_t>(dst.v + src.v);
+            tb.mem_.writePoint(dstPtr, dst);
+        }
+    });
+    reg("SubPt", [](PPCToolbox& tb) {
+        MacPoint src = unpackPoint(tb.argU32(0));
+        uint32_t dstPtr = tb.argU32(1);
+        if (dstPtr) {
+            MacPoint dst = tb.mem_.readPoint(dstPtr);
+            dst.h = static_cast<int16_t>(dst.h - src.h);
+            dst.v = static_cast<int16_t>(dst.v - src.v);
+            tb.mem_.writePoint(dstPtr, dst);
+        }
+    });
+    reg("EqualPt", [](PPCToolbox& tb) {
+        tb.retBool(tb.argU32(0) == tb.argU32(1));
+    });
+
+    // Shapes
+    reg("FrameRect",  [](PPCToolbox& tb) { tb.qd_.frameRect(tb.mem_.readRect(tb.argU32(0))); });
+    reg("PaintRect",  [](PPCToolbox& tb) { tb.qd_.paintRect(tb.mem_.readRect(tb.argU32(0))); });
+    reg("EraseRect",  [](PPCToolbox& tb) { tb.qd_.eraseRect(tb.mem_.readRect(tb.argU32(0))); });
+    reg("InvertRect", [](PPCToolbox& tb) { tb.qd_.invertRect(tb.mem_.readRect(tb.argU32(0))); });
+    reg("FillRect",   [](PPCToolbox& tb) {
+        Pattern p{}; tb.mem_.readBytes(tb.argU32(1), p.data(), 8);
+        tb.qd_.fillRect(tb.mem_.readRect(tb.argU32(0)), p);
+    });
+    reg("FillCRect",  [](PPCToolbox& tb) {
+        MacRect r = tb.mem_.readRect(tb.argU32(0));
+        uint32_t ppH = tb.argU32(1);
+        RGBColor savedFg = tb.qd_.state().foreColor;
+        uint8_t savedIdx = tb.qd_.foreIndex();
+        if (ppH) {
+            uint32_t pp = tb.mem_.derefHandle(ppH);
+            uint32_t pmH = pp ? tb.mem_.read32(pp + 2u) : 0u;
+            uint32_t pm  = pmH ? tb.mem_.derefHandle(pmH) : 0u;
+            uint32_t cTabH = pm ? tb.mem_.read32(pm + 42u) : 0u;
+            MacRGB16 rgb[256]; int cnt = 0;
+            if (cTabH && tb.cqd_.readColorTable(cTabH, rgb, cnt) && cnt > 0) {
+                tb.qd_.setForeColor({static_cast<uint8_t>(rgb[0].r >> 8),
+                                     static_cast<uint8_t>(rgb[0].g >> 8),
+                                     static_cast<uint8_t>(rgb[0].b >> 8)});
+                tb.qd_.setForeIndex(static_cast<uint8_t>(tb.cqd_.color2Index(rgb[0])));
+            }
+        }
+        tb.qd_.fillRect(r, QuickDraw::PAT_BLACK);
+        tb.qd_.setForeColor(savedFg);
+        tb.qd_.setForeIndex(savedIdx);
+    });
+    reg("FrameRoundRect", [](PPCToolbox& tb) { tb.qd_.frameRoundRect(tb.mem_.readRect(tb.argU32(0)), tb.argI16(1), tb.argI16(2)); });
+    reg("PaintRoundRect", [](PPCToolbox& tb) { tb.qd_.paintRoundRect(tb.mem_.readRect(tb.argU32(0)), tb.argI16(1), tb.argI16(2)); });
+    reg("EraseRoundRect", [](PPCToolbox& tb) { tb.qd_.eraseRoundRect(tb.mem_.readRect(tb.argU32(0)), tb.argI16(1), tb.argI16(2)); });
+    reg("InvertRoundRect",[](PPCToolbox& tb) { tb.qd_.invertRoundRect(tb.mem_.readRect(tb.argU32(0)), tb.argI16(1), tb.argI16(2)); });
+    reg("FillRoundRect",  [](PPCToolbox& tb) {
+        Pattern p{}; tb.mem_.readBytes(tb.argU32(3), p.data(), 8);
+        tb.qd_.fillRoundRect(tb.mem_.readRect(tb.argU32(0)), tb.argI16(1), tb.argI16(2), p);
+    });
+    reg("FrameOval",  [](PPCToolbox& tb) { tb.qd_.frameOval(tb.mem_.readRect(tb.argU32(0))); });
+    reg("PaintOval",  [](PPCToolbox& tb) { tb.qd_.paintOval(tb.mem_.readRect(tb.argU32(0))); });
+    reg("EraseOval",  [](PPCToolbox& tb) { tb.qd_.eraseOval(tb.mem_.readRect(tb.argU32(0))); });
+    reg("InvertOval", [](PPCToolbox& tb) { tb.qd_.invertOval(tb.mem_.readRect(tb.argU32(0))); });
+    reg("FillOval",   [](PPCToolbox& tb) {
+        Pattern p{}; tb.mem_.readBytes(tb.argU32(1), p.data(), 8);
+        tb.qd_.fillOval(tb.mem_.readRect(tb.argU32(0)), p);
+    });
+    reg("FrameArc",   [](PPCToolbox& tb) { tb.qd_.frameArc(tb.mem_.readRect(tb.argU32(0)), tb.argI16(1), tb.argI16(2)); });
+    reg("PaintArc",   [](PPCToolbox& tb) { tb.qd_.paintArc(tb.mem_.readRect(tb.argU32(0)), tb.argI16(1), tb.argI16(2)); });
+    reg("EraseArc",   [](PPCToolbox& tb) { tb.qd_.eraseArc(tb.mem_.readRect(tb.argU32(0)), tb.argI16(1), tb.argI16(2)); });
+    reg("InvertArc",  [](PPCToolbox& tb) { tb.qd_.invertArc(tb.mem_.readRect(tb.argU32(0)), tb.argI16(1), tb.argI16(2)); });
+
+    // Regions & Polygons
+    reg("NewRgn",     [](PPCToolbox& tb) { tb.retU32(tb.createRectRegion({0, 0, 0, 0})); });
+    reg("DisposeRgn", [](PPCToolbox& tb) { tb.mem_.disposeHandle(tb.argU32(0)); });
+    reg("SetEmptyRgn",[](PPCToolbox& tb) { tb.setRegionRect(tb.argU32(0), {0, 0, 0, 0}); });
+    reg("SetRectRgn", [](PPCToolbox& tb) { tb.setRegionRect(tb.argU32(0), {tb.argI16(2), tb.argI16(1), tb.argI16(4), tb.argI16(3)}); });
+    reg("RectRgn",    [](PPCToolbox& tb) { tb.setRegionRect(tb.argU32(0), tb.mem_.readRect(tb.argU32(1))); });
+    reg("CopyRgn",    [](PPCToolbox& tb) { tb.setRegionRect(tb.argU32(1), tb.regionToRect(tb.argU32(0))); });
+    reg("OffsetRgn",  [](PPCToolbox& tb) {
+        MacRect r = tb.regionToRect(tb.argU32(0));
+        int16_t dh = tb.argI16(1), dv = tb.argI16(2);
+        r.left += dh; r.right += dh; r.top += dv; r.bottom += dv;
+        tb.setRegionRect(tb.argU32(0), r);
+    });
+    reg("InsetRgn", [](PPCToolbox& tb) {
+        MacRect r = tb.regionToRect(tb.argU32(0));
+        int16_t dh = tb.argI16(1), dv = tb.argI16(2);
+        r.left += dh; r.right -= dh; r.top += dv; r.bottom -= dv;
+        tb.setRegionRect(tb.argU32(0), r);
+    });
+    reg("SectRgn", [](PPCToolbox& tb) {
+        MacRect a = tb.regionToRect(tb.argU32(0)), b = tb.regionToRect(tb.argU32(1));
+        MacRect o = {std::max(a.top, b.top), std::max(a.left, b.left),
+                     std::min(a.bottom, b.bottom), std::min(a.right, b.right)};
+        if (o.empty()) o = {0, 0, 0, 0};
+        tb.setRegionRect(tb.argU32(2), o);
+    });
+    reg("UnionRgn", [](PPCToolbox& tb) {
+        MacRect a = tb.regionToRect(tb.argU32(0)), b = tb.regionToRect(tb.argU32(1));
+        if (a.empty()) tb.setRegionRect(tb.argU32(2), b);
+        else if (b.empty()) tb.setRegionRect(tb.argU32(2), a);
+        else tb.setRegionRect(tb.argU32(2), {std::min(a.top, b.top), std::min(a.left, b.left),
+                                             std::max(a.bottom, b.bottom), std::max(a.right, b.right)});
+    });
+    reg("DiffRgn",    [](PPCToolbox& tb) { tb.setRegionRect(tb.argU32(2), tb.regionToRect(tb.argU32(0))); });
+    reg("EmptyRgn",   [](PPCToolbox& tb) { tb.retBool(tb.regionToRect(tb.argU32(0)).empty()); });
+    reg("EqualRgn",   [](PPCToolbox& tb) {
+        MacRect a = tb.regionToRect(tb.argU32(0)), b = tb.regionToRect(tb.argU32(1));
+        tb.retBool(a.top == b.top && a.left == b.left && a.bottom == b.bottom && a.right == b.right);
+    });
+    reg("PtInRgn",    [](PPCToolbox& tb) {
+        MacPoint pt = unpackPoint(tb.argU32(0));
+        tb.retBool(tb.regionToRect(tb.argU32(1)).contains(pt.h, pt.v));
+    });
+    reg("FrameRgn",   [](PPCToolbox& tb) { tb.qd_.frameRgn(tb.argU32(0)); });
+    reg("PaintRgn",   [](PPCToolbox& tb) { tb.qd_.paintRgn(tb.argU32(0)); });
+    reg("EraseRgn",   [](PPCToolbox& tb) { tb.qd_.eraseRgn(tb.argU32(0)); });
+    reg("InvertRgn",  [](PPCToolbox& tb) { tb.qd_.invertRgn(tb.argU32(0)); });
+    reg("FillRgn",    [](PPCToolbox& tb) {
+        Pattern p{}; tb.mem_.readBytes(tb.argU32(1), p.data(), 8);
+        tb.qd_.fillRgn(tb.argU32(0), p);
+    });
+    reg("OpenRgn",    [](PPCToolbox&) {});
+    reg("CloseRgn",   [](PPCToolbox&) {});
+    reg("OpenPoly",   [](PPCToolbox& tb) {
+        tb.polyPoints_.clear();
+        tb.openPolyHandle_ = tb.mem_.newHandle(10u, true);
+        tb.retU32(tb.openPolyHandle_);
+    });
+    reg("ClosePoly",  [](PPCToolbox& tb) { tb.openPolyHandle_ = 0u; });
+    reg("KillPoly",   [](PPCToolbox& tb) { tb.mem_.disposeHandle(tb.argU32(0)); });
+    reg("FramePoly",  [](PPCToolbox& tb) { tb.qd_.framePoly(tb.argU32(0)); });
+    reg("PaintPoly",  [](PPCToolbox& tb) { tb.qd_.paintPoly(tb.argU32(0)); });
+    reg("ErasePoly",  [](PPCToolbox& tb) { tb.qd_.erasePoly(tb.argU32(0)); });
+    reg("InvertPoly", [](PPCToolbox& tb) { tb.qd_.invertPoly(tb.argU32(0)); });
+
+    // Text
+    reg("TextFont", [](PPCToolbox& tb) { tb.qd_.state().txFont = tb.argI16(0); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
+    reg("TextFace", [](PPCToolbox& tb) { tb.qd_.state().txFace = static_cast<uint8_t>(tb.argU32(0)); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
+    reg("TextMode", [](PPCToolbox& tb) { tb.qd_.state().txMode = tb.argI16(0); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
+    reg("TextSize", [](PPCToolbox& tb) { tb.qd_.state().txSize = tb.argI16(0); tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
+    reg("DrawChar", [](PPCToolbox& tb) { tb.qd_.drawChar(static_cast<uint8_t>(tb.argU32(0))); });
+    reg("DrawString", [](PPCToolbox& tb) { tb.qd_.drawString(tb.mem_.readPString(tb.argU32(0))); });
+    reg("DrawText", [](PPCToolbox& tb) {
+        uint32_t buf = tb.argU32(0); int16_t first = tb.argI16(1), count = tb.argI16(2);
+        if (buf && count > 0) {
+            std::string s(static_cast<size_t>(count), '\0');
+            tb.mem_.readBytes(buf + static_cast<uint32_t>(first), &s[0], static_cast<uint32_t>(count));
+            tb.qd_.drawString(s);
+        }
+    });
+    reg("CharWidth", [](PPCToolbox& tb) {
+        const auto& st = tb.qd_.state();
+        tb.retI16(static_cast<int16_t>(BitmapFonts::charWidth(st.txFont, static_cast<uint8_t>(tb.argU32(0)), st.txFace)));
+    });
+    reg("StringWidth", [](PPCToolbox& tb) {
+        const auto& st = tb.qd_.state();
+        tb.retI16(static_cast<int16_t>(BitmapFonts::stringWidth(st.txFont, tb.mem_.readPString(tb.argU32(0)), st.txFace)));
+    });
+    reg("TextWidth", [](PPCToolbox& tb) {
+        uint32_t buf = tb.argU32(0); int16_t first = tb.argI16(1), count = tb.argI16(2);
+        if (!buf || count <= 0) { tb.retI16(0); return; }
+        std::string s(static_cast<size_t>(count), '\0');
+        tb.mem_.readBytes(buf + static_cast<uint32_t>(first), &s[0], static_cast<uint32_t>(count));
+        const auto& st = tb.qd_.state();
+        tb.retI16(static_cast<int16_t>(BitmapFonts::stringWidth(st.txFont, s, st.txFace)));
+    });
+    reg("GetFontInfo", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        if (p) {
+            int16_t sz = tb.qd_.state().txSize > 0 ? tb.qd_.state().txSize : 12;
+            tb.mem_.write16(p + 0u, static_cast<uint16_t>(sz * 3 / 4)); // ascent
+            tb.mem_.write16(p + 2u, static_cast<uint16_t>(sz / 4));     // descent
+            tb.mem_.write16(p + 4u, static_cast<uint16_t>(sz));         // widMax
+            tb.mem_.write16(p + 6u, 2u);                                // leading
+        }
+    });
+
+    // Color, Blit, PICT, Cursors, GWorlds, GDevices, Palettes
+    reg("RGBForeColor", [](PPCToolbox& tb) { tb.cqd_.setRGBForeColor(tb.currentPort_, readMacRGB(tb.mem_, tb.argU32(0))); });
+    reg("RGBBackColor", [](PPCToolbox& tb) { tb.cqd_.setRGBBackColor(tb.currentPort_, readMacRGB(tb.mem_, tb.argU32(0))); });
+    reg("GetForeColor", [](PPCToolbox& tb) { writeMacRGB(tb.mem_, tb.argU32(0), tb.cqd_.getRGBForeColor(tb.currentPort_)); });
+    reg("GetBackColor", [](PPCToolbox& tb) { writeMacRGB(tb.mem_, tb.argU32(0), tb.cqd_.getRGBBackColor(tb.currentPort_)); });
+    reg("ForeColor",    [](PPCToolbox& tb) { tb.cqd_.setOldForeColor(tb.currentPort_, tb.argI32(0)); });
+    reg("BackColor",    [](PPCToolbox& tb) { tb.cqd_.setOldBackColor(tb.currentPort_, tb.argI32(0)); });
+    reg("OpColor",      [](PPCToolbox& tb) { tb.cqd_.setOpColor(tb.currentPort_, readMacRGB(tb.mem_, tb.argU32(0))); });
+    reg("SetCPixel", [](PPCToolbox& tb) {
+        MacRGB16 rgb = readMacRGB(tb.mem_, tb.argU32(2));
+        uint8_t idx = static_cast<uint8_t>(tb.cqd_.color2Index(rgb));
+        tb.qd_.setCPixelLocal(tb.argI16(0), tb.argI16(1),
+                              {static_cast<uint8_t>(rgb.r >> 8), static_cast<uint8_t>(rgb.g >> 8), static_cast<uint8_t>(rgb.b >> 8)}, idx);
+    });
+    reg("GetCPixel", [](PPCToolbox& tb) {
+        RGBColor c = tb.qd_.getCPixelLocal(tb.argI16(0), tb.argI16(1));
+        writeMacRGB(tb.mem_, tb.argU32(2), {static_cast<uint16_t>(c.r * 257), static_cast<uint16_t>(c.g * 257), static_cast<uint16_t>(c.b * 257)});
+    });
+    reg("CopyBits", [](PPCToolbox& tb) {
+        tb.cqd_.copyBits(tb.currentPort_, tb.argU32(0), tb.argU32(1),
+                         tb.mem_.readRect(tb.argU32(2)), tb.mem_.readRect(tb.argU32(3)),
+                         tb.argI16(4), tb.argU32(5));
+    });
+    reg("CopyMask", [](PPCToolbox& tb) {
+        tb.cqd_.copyMask(tb.currentPort_, tb.argU32(0), tb.argU32(1), tb.argU32(2),
+                         tb.mem_.readRect(tb.argU32(3)), tb.mem_.readRect(tb.argU32(4)),
+                         tb.mem_.readRect(tb.argU32(5)), srcCopy, 0u);
+    });
+    reg("CopyDeepMask", [](PPCToolbox& tb) {
+        tb.cqd_.copyMask(tb.currentPort_, tb.argU32(0), tb.argU32(1), tb.argU32(2),
+                         tb.mem_.readRect(tb.argU32(3)), tb.mem_.readRect(tb.argU32(4)),
+                         tb.mem_.readRect(tb.argU32(5)), tb.argI16(6), tb.argU32(7));
+    });
+    reg("ScrollRect", [](PPCToolbox& tb) {
+        tb.qd_.scrollRect(tb.mem_.readRect(tb.argU32(0)), tb.argI16(1), tb.argI16(2));
+    });
+    reg("DrawPicture", [](PPCToolbox& tb) {
+        PictDecoder::drawPicture(tb.mem_, tb.qd_, tb.cqd_, tb.currentPort_, tb.argU32(0), tb.mem_.readRect(tb.argU32(1)));
+    });
+    reg("GetPicture", [](PPCToolbox& tb) {
+        tb.retU32(tb.vfs_.loadResourceHandle(tb.mem_, fourCC("PICT"), tb.argI16(0), false, tb.resLoadEnabled_));
+    });
+    reg("GetCIcon", [](PPCToolbox& tb) {
+        tb.retU32(tb.vfs_.loadResourceHandle(tb.mem_, fourCC("cicn"), tb.argI16(0), false, tb.resLoadEnabled_));
+    });
+    reg("PlotCIcon", [](PPCToolbox& tb) {
+        tb.cqd_.plotCIcon(tb.currentPort_, tb.mem_.readRect(tb.argU32(0)), tb.argU32(1));
+    });
+    reg("DisposeCIcon", [](PPCToolbox& tb) { tb.mem_.disposeHandle(tb.argU32(0)); });
+    reg("GetIcon", [](PPCToolbox& tb) {
+        tb.retU32(tb.vfs_.loadResourceHandle(tb.mem_, fourCC("ICON"), tb.argI16(0), false, tb.resLoadEnabled_));
+    });
+    reg("PlotIcon", [](PPCToolbox& tb) {
+        MacRect r = tb.mem_.readRect(tb.argU32(0));
+        uint32_t h = tb.argU32(1);
+        if (h && tb.mem_.getHandleSize(h) >= 128u) {
+            uint8_t bits[128];
+            tb.mem_.readBytes(tb.mem_.derefHandle(h), bits, 128u);
+            tb.qd_.drawBitmap1Bit(bits, 4, 32, 32, r.left, r.top, srcCopy);
+        }
+    });
+    reg("OpenPicture", [](PPCToolbox& tb) {
+        MacRect frame = tb.mem_.readRect(tb.argU32(0));
+        uint32_t h = tb.mem_.newHandle(16u, true);
+        if (h) {
+            uint32_t p = tb.mem_.derefHandle(h);
+            tb.mem_.write16(p + 0u, 14u);
+            tb.mem_.writeRect(p + 2u, frame);
+            tb.mem_.write16(p + 10u, 0x1101u);
+            tb.mem_.write16(p + 12u, 0x00FFu);
+        }
+        tb.retU32(h);
+    });
+    reg("ClosePicture", [](PPCToolbox&) {});
+    reg("KillPicture",  [](PPCToolbox& tb) { tb.mem_.disposeHandle(tb.argU32(0)); });
+    reg("NewPixMap",    [](PPCToolbox& tb) { tb.retU32(tb.cqd_.newPixMap()); });
+    reg("DisposePixMap",[](PPCToolbox& tb) { tb.cqd_.disposePixMap(tb.argU32(0)); });
+    reg("NewPixPat",    [](PPCToolbox& tb) { tb.retU32(tb.cqd_.newPixPat()); });
+    reg("DisposePixPat",[](PPCToolbox& tb) { tb.cqd_.disposePixPat(tb.argU32(0)); });
+    reg("MakeRGBPat",   [](PPCToolbox& tb) { tb.cqd_.makeRGBPat(tb.argU32(0), readMacRGB(tb.mem_, tb.argU32(1))); });
+    reg("SetDeviceAttribute", [](PPCToolbox& tb) { tb.cqd_.setDeviceAttribute(tb.argU32(0), tb.argI16(1), tb.argBool(2)); });
+    reg("DisposeGDevice",     [](PPCToolbox& tb) { tb.cqd_.disposeGDevice(tb.argU32(0)); });
+    reg("InitCursor", [](PPCToolbox& tb) { tb.hasCustomCursor_ = false; tb.cursorHidden_ = false; tb.cursorHideLevel_ = 0; });
+    reg("HideCursor", [](PPCToolbox& tb) { ++tb.cursorHideLevel_; tb.cursorHidden_ = true; });
+    reg("ShowCursor", [](PPCToolbox& tb) { if (tb.cursorHideLevel_ > 0) --tb.cursorHideLevel_; tb.cursorHidden_ = (tb.cursorHideLevel_ > 0); });
+    reg("ObscureCursor", [](PPCToolbox&) {});
+    reg("ShieldCursor",  [](PPCToolbox&) {});
+    reg("SetCursor", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        if (!p) return;
+        for (int i = 0; i < 16; ++i) tb.customCursor_.data[i] = tb.mem_.read16(p + i * 2u);
+        for (int i = 0; i < 16; ++i) tb.customCursor_.mask[i] = tb.mem_.read16(p + 32u + i * 2u);
+        tb.customCursor_.hotV = static_cast<int16_t>(tb.mem_.read16(p + 64u));
+        tb.customCursor_.hotH = static_cast<int16_t>(tb.mem_.read16(p + 66u));
+        tb.hasCustomCursor_ = true;
+    });
+    reg("GetCursor", [](PPCToolbox& tb) {
+        tb.retU32(tb.vfs_.loadResourceHandle(tb.mem_, fourCC("CURS"), tb.argI16(0), false, tb.resLoadEnabled_));
+    });
+
+    // GWorld / Offscreen
+    reg("NewGWorld", [](PPCToolbox& tb) {
+        uint32_t outGwPtr = tb.argU32(0);
+        int16_t  depth    = tb.argI16(1);
+        MacRect  bounds   = tb.mem_.readRect(tb.argU32(2));
+        uint32_t cTabH    = tb.argU32(3);
+        if (depth <= 0) depth = tb.mem_.indexedColorMode() ? 8 : 8;
+        int w = std::max(1, bounds.width());
+        int h = std::max(1, bounds.height());
+        int rowBytes = ((w * depth + 31) / 32) * 4;
+        uint32_t pixBuf = tb.mem_.newPtr(static_cast<uint32_t>(rowBytes * h), true);
+        uint32_t pmH    = tb.cqd_.newPixMap();
+        uint32_t gwPtr  = tb.mem_.newPtr(108u, true);
+        if (!pixBuf || !pmH || !gwPtr) { tb.retI16(-108); return; }
+        uint32_t pm = tb.mem_.derefHandle(pmH);
+        tb.mem_.write32(pm + 0u,  pixBuf);
+        tb.mem_.write16(pm + 4u,  static_cast<uint16_t>(0x8000u | (rowBytes & 0x3FFFu)));
+        tb.mem_.writeRect(pm + 6u, bounds);
+        tb.mem_.write16(pm + 30u, (depth >= 16) ? 16u : 0u);
+        tb.mem_.write16(pm + 32u, static_cast<uint16_t>(depth));
+        tb.mem_.write16(pm + 34u, (depth >= 16) ? 3u : 1u);
+        tb.mem_.write16(pm + 36u, (depth == 32) ? 8u : ((depth == 16) ? 5u : static_cast<uint16_t>(depth)));
+        tb.mem_.write32(pm + 42u, cTabH ? cTabH : tb.cqd_.mainClut());
+        tb.cqd_.initCGrafPort(gwPtr, bounds, bounds, pmH);
+        if (outGwPtr) tb.mem_.write32(outGwPtr, gwPtr);
+        tb.retI16(0);
+    });
+    reg("UpdateGWorld", [](PPCToolbox& tb) { tb.retI32(0); });
+    reg("DisposeGWorld", [](PPCToolbox& tb) {
+        uint32_t gw = tb.argU32(0);
+        if (!gw) return;
+        uint32_t pmH = tb.mem_.read32(gw + 2u);
+        if (pmH) {
+            uint32_t pm = tb.mem_.derefHandle(pmH);
+            if (pm) {
+                uint32_t base = tb.mem_.read32(pm);
+                if (base && base != tb.mem_.activeScreenBase()) tb.mem_.disposePtr(base);
+            }
+            tb.cqd_.disposePixMap(pmH);
+        }
+        tb.mem_.disposePtr(gw);
+    });
+    reg("GetGWorld", [](PPCToolbox& tb) {
+        if (tb.argU32(0)) tb.mem_.write32(tb.argU32(0), tb.currentPort_);
+        if (tb.argU32(1)) tb.mem_.write32(tb.argU32(1), tb.cqd_.currentGDevice());
+    });
+    reg("SetGWorld", [](PPCToolbox& tb) {
+        uint32_t port = tb.argU32(0), gdh = tb.argU32(1);
+        if (port) { tb.currentPort_ = port; tb.cqd_.syncQuickDrawFromPort(port); }
+        if (gdh)  tb.cqd_.setGDevice(gdh);
+    });
+    reg("GetGWorldPixMap", [](PPCToolbox& tb) {
+        uint32_t gw = tb.argU32(0);
+        tb.retU32(gw ? tb.mem_.read32(gw + 2u) : 0u);
+    });
+    reg("LockPixels",       [](PPCToolbox& tb) { tb.retBool(tb.argU32(0) != 0u); });
+    reg("UnlockPixels",     [](PPCToolbox&) {});
+    reg("AllowPurgePixels", [](PPCToolbox&) {});
+    reg("NoPurgePixels",    [](PPCToolbox&) {});
+    reg("GetPixelsState",   [](PPCToolbox& tb) { tb.retU32(0x80u); });
+    reg("SetPixelsState",   [](PPCToolbox&) {});
+    reg("GetPixBaseAddr",   [](PPCToolbox& tb) {
+        uint32_t pm = tb.mem_.derefHandle(tb.argU32(0));
+        tb.retU32(pm ? tb.mem_.read32(pm) : 0u);
+    });
+    reg("GetPixRowBytes",   [](PPCToolbox& tb) {
+        uint32_t pm = tb.mem_.derefHandle(tb.argU32(0));
+        tb.retU32(pm ? (tb.mem_.read16(pm + 4u) & 0x3FFFu) : 0u);
+    });
+    reg("GetGWorldDevice",  [](PPCToolbox& tb) { tb.retU32(tb.cqd_.mainGDevice()); });
+
+    // GDevice / Color Manager / Palette Manager
+    reg("GetMainDevice",  [](PPCToolbox& tb) { tb.retU32(tb.cqd_.mainGDevice()); });
+    reg("GetDeviceList",  [](PPCToolbox& tb) { tb.retU32(tb.cqd_.mainGDevice()); });
+    reg("GetNextDevice",  [](PPCToolbox& tb) { tb.retU32(0u); });
+    reg("GetGDevice",     [](PPCToolbox& tb) { tb.retU32(tb.cqd_.currentGDevice()); });
+    reg("SetGDevice",     [](PPCToolbox& tb) { tb.cqd_.setGDevice(tb.argU32(0)); });
+    reg("GetMaxDevice",   [](PPCToolbox& tb) { tb.retU32(tb.cqd_.mainGDevice()); });
+    reg("TestDeviceAttribute", [](PPCToolbox& tb) { tb.retBool(tb.cqd_.testDeviceAttribute(tb.argU32(0), tb.argI16(1))); });
+    reg("HasDepth",       [](PPCToolbox& tb) { tb.retI16(tb.cqd_.hasDepth(tb.argU32(0), tb.argI16(1), tb.argI16(2), tb.argI16(3))); });
+    reg("SetDepth",       [](PPCToolbox& tb) { tb.retI16(tb.cqd_.setDepth(tb.argU32(0), tb.argI16(1), tb.argI16(2), tb.argI16(3))); });
+    reg("GetCTable",      [](PPCToolbox& tb) { tb.retU32(tb.cqd_.getCTable(tb.argI16(0))); });
+    reg("DisposeCTable",  [](PPCToolbox& tb) { tb.cqd_.disposeCTable(tb.argU32(0)); });
+    reg("Color2Index",    [](PPCToolbox& tb) { tb.retU32(tb.cqd_.color2Index(readMacRGB(tb.mem_, tb.argU32(0)))); });
+    reg("Index2Color",    [](PPCToolbox& tb) { writeMacRGB(tb.mem_, tb.argU32(1), tb.cqd_.index2Color(tb.argU32(0))); });
+    reg("MakeITable",     [](PPCToolbox& tb) { tb.cqd_.makeITable(tb.argU32(0), tb.argU32(1), tb.argI16(2)); });
+    reg("SetEntries",     [](PPCToolbox& tb) { tb.cqd_.setEntries(tb.argI16(0), tb.argI16(1), tb.argU32(2)); });
+    reg("QDError",        [](PPCToolbox& tb) { tb.retI16(tb.cqd_.qdError()); });
+    reg("InitPalettes",   [](PPCToolbox& tb) { tb.cqd_.initPalettes(); });
+    reg("NewPalette",     [](PPCToolbox& tb) { tb.retU32(tb.cqd_.newPalette(tb.argI16(0), tb.argU32(1), tb.argI16(2), tb.argI16(3))); });
+    reg("GetNewPalette",  [](PPCToolbox& tb) { tb.retU32(tb.cqd_.getNewPalette(tb.argI16(0))); });
+    reg("DisposePalette", [](PPCToolbox& tb) { tb.cqd_.disposePalette(tb.argU32(0)); });
+    reg("SetPalette",     [](PPCToolbox& tb) { tb.cqd_.setPalette(tb.argU32(0), tb.argU32(1), tb.argBool(2)); });
+    reg("NSetPalette",    [](PPCToolbox& tb) { tb.cqd_.nSetPalette(tb.argU32(0), tb.argU32(1), tb.argI16(2)); });
+    reg("GetPalette",     [](PPCToolbox& tb) { tb.retU32(tb.cqd_.getPalette(tb.argU32(0))); });
+    reg("ActivatePalette",[](PPCToolbox& tb) { tb.cqd_.activatePalette(tb.argU32(0)); });
+    reg("PmForeColor",    [](PPCToolbox& tb) { tb.cqd_.pmForeColor(tb.currentPort_, tb.argI16(0)); });
+    reg("PmBackColor",    [](PPCToolbox& tb) { tb.cqd_.pmBackColor(tb.currentPort_, tb.argI16(0)); });
+    reg("GetEntryColor",  [](PPCToolbox& tb) { writeMacRGB(tb.mem_, tb.argU32(2), tb.cqd_.getEntryColor(tb.argU32(0), tb.argI16(1))); });
+    reg("SetEntryColor",  [](PPCToolbox& tb) { tb.cqd_.setEntryColor(tb.argU32(0), tb.argI16(1), readMacRGB(tb.mem_, tb.argU32(2))); });
+    reg("CTab2Palette",   [](PPCToolbox& tb) { tb.cqd_.cTab2Palette(tb.argU32(0), tb.argU32(1), tb.argI16(2), tb.argI16(3)); });
+    reg("Palette2CTab",   [](PPCToolbox& tb) { tb.cqd_.palette2CTab(tb.argU32(0), tb.argU32(1)); });
+    reg("SaveFore",       [](PPCToolbox& tb) { tb.cqd_.saveFore(tb.currentPort_, tb.argU32(0)); });
+    reg("RestoreFore",    [](PPCToolbox& tb) { tb.cqd_.restoreFore(tb.currentPort_, tb.argU32(0)); });
+    reg("SaveBack",       [](PPCToolbox& tb) { tb.cqd_.saveBack(tb.currentPort_, tb.argU32(0)); });
+    reg("RestoreBack",    [](PPCToolbox& tb) { tb.cqd_.restoreBack(tb.currentPort_, tb.argU32(0)); });
+    reg("Random", [](PPCToolbox& tb) {
+        uint32_t seed = tb.mem_.read32(lm::RndSeed);
+        if (seed == 0u) seed = 1u;
+        seed = static_cast<uint32_t>((uint64_t(seed) * 16807ULL) % 2147483647ULL);
+        tb.mem_.write32(lm::RndSeed, seed);
+        tb.retI16(static_cast<int16_t>(seed & 0xFFFFu));
+    });
+
+    // ---- Window Manager ----
+    reg("InitWindows", [](PPCToolbox& tb) { tb.drawAppChrome(); });
+    reg("NewWindow", [](PPCToolbox& tb) {
+        tb.retU32(tb.createWindowInternal(tb.argU32(0), tb.mem_.readRect(tb.argU32(1)),
+                  tb.mem_.readPString(tb.argU32(2)), tb.argBool(3), tb.argI16(4),
+                  tb.argBool(6), tb.argU32(7), false));
+    });
+    reg("NewCWindow", [](PPCToolbox& tb) {
+        tb.retU32(tb.createWindowInternal(tb.argU32(0), tb.mem_.readRect(tb.argU32(1)),
+                  tb.mem_.readPString(tb.argU32(2)), tb.argBool(3), tb.argI16(4),
+                  tb.argBool(6), tb.argU32(7), true));
+    });
+    auto getNewWinImpl = [](PPCToolbox& tb, bool isColor) {
+        int16_t id = tb.argI16(0);
+        uint32_t storage = tb.argU32(1);
+        MacRect bounds = {48, 40, 320, 480};
+        std::string title = tb.appName_;
+        bool visible = true, goAway = true;
+        int16_t procID = 0;
+        uint32_t refCon = 0;
+        ResourceFork* rf = tb.vfs_.appResourceFork();
+        if (rf) {
+            if (const ResourceEntry* e = rf->find(fourCC("WIND"), id); e && e->data.size() >= 18u) {
+                const uint8_t* d = e->data.data();
+                bounds.top    = static_cast<int16_t>((d[0] << 8) | d[1]);
+                bounds.left   = static_cast<int16_t>((d[2] << 8) | d[3]);
+                bounds.bottom = static_cast<int16_t>((d[4] << 8) | d[5]);
+                bounds.right  = static_cast<int16_t>((d[6] << 8) | d[7]);
+                procID  = static_cast<int16_t>((d[8] << 8) | d[9]);
+                visible = ((d[10] << 8) | d[11]) != 0;
+                goAway  = ((d[12] << 8) | d[13]) != 0;
+                refCon  = (uint32_t(d[14]) << 24) | (uint32_t(d[15]) << 16) | (uint32_t(d[16]) << 8) | d[17];
+                if (e->data.size() > 18u) {
+                    size_t tl = std::min<size_t>(d[18], e->data.size() - 19u);
+                    title.assign(reinterpret_cast<const char*>(d + 19), tl);
+                }
+            }
+        }
+        tb.retU32(tb.createWindowInternal(storage, bounds, title, visible, procID, goAway, refCon, isColor));
+    };
+    reg("GetNewWindow",  [](PPCToolbox& tb) {
+        int16_t id = tb.argI16(0); uint32_t st = tb.argU32(1);
+        MacRect bounds = {48, 40, 320, 480}; std::string title = tb.appName_;
+        bool visible = true, goAway = true; int16_t procID = 0; uint32_t refCon = 0;
+        if (auto* rf = tb.vfs_.appResourceFork()) {
+            if (const auto* e = rf->find(fourCC("WIND"), id); e && e->data.size() >= 18u) {
+                const uint8_t* d = e->data.data();
+                bounds = {static_cast<int16_t>((d[0]<<8)|d[1]), static_cast<int16_t>((d[2]<<8)|d[3]),
+                          static_cast<int16_t>((d[4]<<8)|d[5]), static_cast<int16_t>((d[6]<<8)|d[7])};
+                procID = static_cast<int16_t>((d[8]<<8)|d[9]);
+                visible = ((d[10]<<8)|d[11]) != 0; goAway = ((d[12]<<8)|d[13]) != 0;
+                if (e->data.size() > 18u) title.assign(reinterpret_cast<const char*>(d + 19), std::min<size_t>(d[18], e->data.size() - 19u));
+            }
+        }
+        tb.retU32(tb.createWindowInternal(st, bounds, title, visible, procID, goAway, refCon, false));
+    });
+    (void)getNewWinImpl;
+    reg("GetNewCWindow", [](PPCToolbox& tb) {
+        int16_t id = tb.argI16(0); uint32_t st = tb.argU32(1);
+        MacRect bounds = {48, 40, 320, 480}; std::string title = tb.appName_;
+        bool visible = true, goAway = true; int16_t procID = 0; uint32_t refCon = 0;
+        if (auto* rf = tb.vfs_.appResourceFork()) {
+            if (const auto* e = rf->find(fourCC("WIND"), id); e && e->data.size() >= 18u) {
+                const uint8_t* d = e->data.data();
+                bounds = {static_cast<int16_t>((d[0]<<8)|d[1]), static_cast<int16_t>((d[2]<<8)|d[3]),
+                          static_cast<int16_t>((d[4]<<8)|d[5]), static_cast<int16_t>((d[6]<<8)|d[7])};
+                procID = static_cast<int16_t>((d[8]<<8)|d[9]);
+                visible = ((d[10]<<8)|d[11]) != 0; goAway = ((d[12]<<8)|d[13]) != 0;
+                if (e->data.size() > 18u) title.assign(reinterpret_cast<const char*>(d + 19), std::min<size_t>(d[18], e->data.size() - 19u));
+            }
+        }
+        tb.retU32(tb.createWindowInternal(st, bounds, title, visible, procID, goAway, refCon, true));
+    });
+    reg("DisposeWindow", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        tb.windows_.erase(std::remove_if(tb.windows_.begin(), tb.windows_.end(),
+            [p](const PPCWindow& w) { return w.ptr == p; }), tb.windows_.end());
+        tb.mem_.disposePtr(p);
+    });
+    reg("CloseWindow", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        tb.windows_.erase(std::remove_if(tb.windows_.begin(), tb.windows_.end(),
+            [p](const PPCWindow& w) { return w.ptr == p; }), tb.windows_.end());
+    });
+    reg("ShowWindow", [](PPCToolbox& tb) {
+        if (auto* w = tb.findWindow(tb.argU32(0))) {
+            w->visible = true; w->needsUpdate = true;
+            tb.drawWindowChrome(*w, true, !w->frameDrawn);
+            w->frameDrawn = true;
+        }
+    });
+    reg("HideWindow",   [](PPCToolbox& tb) { if (auto* w = tb.findWindow(tb.argU32(0))) w->visible = false; });
+    reg("FrontWindow",  [](PPCToolbox& tb) { auto* w = tb.frontWindow(); tb.retU32(w ? w->ptr : 0u); });
+    reg("SelectWindow", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        for (size_t i = 0; i < tb.windows_.size(); ++i) {
+            if (tb.windows_[i].ptr == p) {
+                PPCWindow tmp = tb.windows_[i];
+                tb.windows_.erase(tb.windows_.begin() + static_cast<ptrdiff_t>(i));
+                tb.windows_.push_back(tmp);
+                break;
+            }
+        }
+    });
+    reg("BringToFront", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        for (size_t i = 0; i < tb.windows_.size(); ++i) {
+            if (tb.windows_[i].ptr == p) {
+                PPCWindow tmp = tb.windows_[i];
+                tb.windows_.erase(tb.windows_.begin() + static_cast<ptrdiff_t>(i));
+                tb.windows_.push_back(tmp);
+                break;
+            }
+        }
+    });
+    reg("BeginUpdate",  [](PPCToolbox& tb) { if (auto* w = tb.findWindow(tb.argU32(0))) w->needsUpdate = false; });
+    reg("EndUpdate",    [](PPCToolbox&) {});
+    reg("InvalRect",    [](PPCToolbox& tb) { if (auto* w = tb.findWindow(tb.currentPort_)) w->needsUpdate = true; });
+    reg("InvalRgn",     [](PPCToolbox& tb) { if (auto* w = tb.findWindow(tb.currentPort_)) w->needsUpdate = true; });
+    reg("ValidRect",    [](PPCToolbox&) {});
+    reg("ValidRgn",     [](PPCToolbox&) {});
+    reg("SetWTitle",    [](PPCToolbox& tb) {
+        if (auto* w = tb.findWindow(tb.argU32(0))) {
+            w->title = tb.mem_.readPString(tb.argU32(1));
+            if (w->visible) tb.drawWindowChrome(*w, true, false);
+        }
+    });
+    reg("GetWTitle",    [](PPCToolbox& tb) {
+        if (auto* w = tb.findWindow(tb.argU32(0))) tb.mem_.writePString(tb.argU32(1), w->title);
+    });
+    reg("SetWRefCon",   [](PPCToolbox& tb) { if (auto* w = tb.findWindow(tb.argU32(0))) { w->refCon = tb.argU32(1); tb.mem_.write32(w->ptr + 148u, w->refCon); } });
+    reg("GetWRefCon",   [](PPCToolbox& tb) { auto* w = tb.findWindow(tb.argU32(0)); tb.retU32(w ? w->refCon : 0u); });
+    reg("FindWindow",   [](PPCToolbox& tb) {
+        MacPoint pt = unpackPoint(tb.argU32(0));
+        uint32_t winOut = tb.argU32(1);
+        if (winOut) tb.mem_.write32(winOut, 0u);
+        uint16_t mbarH = tb.mem_.read16(lm::MBarHeight);
+        if (pt.v < static_cast<int16_t>(mbarH)) { tb.retI16(1); return; } // inMenuBar
+        for (auto it = tb.windows_.rbegin(); it != tb.windows_.rend(); ++it) {
+            if (!it->visible) continue;
+            if (it->contentRect.contains(pt.h, pt.v)) {
+                if (winOut) tb.mem_.write32(winOut, it->ptr);
+                tb.retI16(3); // inContent
+                return;
+            }
+            MacRect titleBar = {static_cast<int16_t>(it->contentRect.top - 20), it->contentRect.left,
+                                it->contentRect.top, it->contentRect.right};
+            if (titleBar.contains(pt.h, pt.v)) {
+                if (winOut) tb.mem_.write32(winOut, it->ptr);
+                if (it->hasGoAway && pt.h < it->contentRect.left + 22) { tb.retI16(6); return; } // inGoAway
+                tb.retI16(4); // inDrag
+                return;
+            }
+        }
+        tb.retI16(0); // inDesk
+    });
+    reg("TrackGoAway",  [](PPCToolbox& tb) { tb.retBool(true); });
+    reg("DragWindow",   [](PPCToolbox&) {});
+    reg("MoveWindow",   [](PPCToolbox& tb) {
+        if (auto* w = tb.findWindow(tb.argU32(0))) {
+            int16_t h = tb.argI16(1), v = tb.argI16(2);
+            int16_t ww = static_cast<int16_t>(w->contentRect.width());
+            int16_t wh = static_cast<int16_t>(w->contentRect.height());
+            w->contentRect = {v, h, static_cast<int16_t>(v + wh), static_cast<int16_t>(h + ww)};
+            MacRect lb = {static_cast<int16_t>(-v), static_cast<int16_t>(-h),
+                          static_cast<int16_t>(tb.mem_.screenHeight() - v),
+                          static_cast<int16_t>(tb.mem_.screenWidth()  - h)};
+            tb.cqd_.setPortBounds(w->ptr, lb);
+            tb.setRegionRect(tb.mem_.read32(w->ptr + 114u), w->contentRect);
+            tb.setRegionRect(tb.mem_.read32(w->ptr + 118u), w->contentRect);
+            w->frameDrawn = false;
+            if (w->visible) {
+                w->needsUpdate = true;
+                tb.drawWindowChrome(*w, true, true);
+                w->frameDrawn = true;
+            }
+        }
+    });
+    reg("SizeWindow",   [](PPCToolbox& tb) {
+        if (auto* w = tb.findWindow(tb.argU32(0))) {
+            int16_t nw = tb.argI16(1), nh = tb.argI16(2);
+            w->contentRect.right  = static_cast<int16_t>(w->contentRect.left + nw);
+            w->contentRect.bottom = static_cast<int16_t>(w->contentRect.top  + nh);
+            tb.mem_.writeRect(w->ptr + 16u, {0, 0, nh, nw});
+        }
+    });
+    reg("GetWMgrPort",  [](PPCToolbox& tb) { if (tb.argU32(0)) tb.mem_.write32(tb.argU32(0), tb.wMgrPort_); });
+    reg("GetCWMgrPort", [](PPCToolbox& tb) { if (tb.argU32(0)) tb.mem_.write32(tb.argU32(0), tb.wMgrPort_); });
+    reg("GetWindowPort",[](PPCToolbox& tb) { tb.retU32(tb.argU32(0)); });
+    reg("GetGrayRgn",   [](PPCToolbox& tb) {
+        tb.retU32(tb.createRectRegion({20, 0, static_cast<int16_t>(tb.mem_.screenHeight()),
+                                       static_cast<int16_t>(tb.mem_.screenWidth())}));
+    });
+    reg("DrawGrowIcon", [](PPCToolbox&) {});
+    reg("GrowWindow",   [](PPCToolbox& tb) { tb.retU32(0u); });
+    reg("TrackBox",     [](PPCToolbox& tb) { tb.retBool(true); });
+    reg("ZoomWindow",   [](PPCToolbox&) {});
+    reg("CalcVis",       [](PPCToolbox&) {});
+    reg("CalcVisBehind", [](PPCToolbox&) {});
+    reg("PaintOne",      [](PPCToolbox&) {});
+    reg("PaintBehind",   [](PPCToolbox&) {});
+    reg("DisposeMenu",   [](PPCToolbox& tb) { tb.mem_.disposeHandle(tb.argU32(0)); });
+    reg("SetItemMark",   [](PPCToolbox&) {});
+    reg("CalcMenuSize",  [](PPCToolbox&) {});
+    reg("CloseDeskAcc",  [](PPCToolbox&) {});
+    reg("LockMemory",    [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("UnlockMemory",  [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("GetZone",       [](PPCToolbox& tb) { tb.retU32(HEAP_BASE); });
+    reg("SetZone",       [](PPCToolbox&) {});
+    reg("SystemZone",    [](PPCToolbox& tb) { tb.retU32(HEAP_BASE); });
+    reg("GetToolTrapAddress", [](PPCToolbox& tb) {
+        uint16_t t = static_cast<uint16_t>(tb.argU32(0) & 0x0FFFu);
+        tb.retU32(ROM_BASE + 0x10000u + static_cast<uint32_t>(t) * 4u);
+    });
+    reg("DIBadMount",    [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("PPostEvent", [](PPCToolbox& tb) {
+        PPCEvent e;
+        e.what      = tb.argU16(0);
+        e.message   = tb.argU32(1);
+        e.when      = tb.ticks_;
+        e.where     = tb.mousePos_;
+        e.modifiers = tb.curModifiers_;
+        uint32_t qEl = tb.mem_.newPtr(24u, true);
+        if (qEl) {
+            tb.mem_.write16(qEl + 4u, 4u); // evType = 4
+            tb.mem_.write16(qEl + 6u, e.what);
+            tb.mem_.write32(qEl + 8u, e.message);
+            tb.mem_.write32(qEl + 12u, e.when);
+            tb.mem_.writePoint(qEl + 16u, e.where);
+            tb.mem_.write16(qEl + 20u, e.modifiers);
+            e.evQElPtr = qEl;
+        }
+        tb.events_.push_back(e);
+        if (tb.argU32(2)) tb.mem_.write32(tb.argU32(2), qEl);
+        tb.retI16(0);
+    });
+    reg("IsDialogEvent", [](PPCToolbox& tb) {
+        if (tb.dialogs_.empty()) { tb.retBool(false); return; }
+        uint32_t evtPtr = tb.argU32(0);
+        uint16_t what = evtPtr ? tb.mem_.read16(evtPtr) : 0u;
+        tb.retBool(what == 1u || what == 3u || what == 5u || what == 6u || what == 8u);
+    });
+    reg("DialogSelect",  [](PPCToolbox& tb) {
+        uint32_t evtPtr = tb.argU32(0), dlgOut = tb.argU32(1), itemOut = tb.argU32(2);
+        if (tb.dialogs_.empty() || !evtPtr) { tb.retBool(false); return; }
+        auto& d = tb.dialogs_.back();
+        uint16_t what = tb.mem_.read16(evtPtr);
+        if (what == 6u) { // updateEvt
+            tb.drawDialog(d.ptr);
+            if (auto* w = tb.findWindow(d.ptr)) w->needsUpdate = false;
+            tb.retBool(false);
+            return;
+        }
+        if (what == 3u) { // keyDown
+            uint8_t ch = static_cast<uint8_t>(tb.mem_.read32(evtPtr + 2u) & 0xFFu);
+            if (ch == '\r' || ch == 0x03u) { // Return / Enter -> default item 1 (OK)
+                if (dlgOut)  tb.mem_.write32(dlgOut, d.ptr);
+                if (itemOut) tb.mem_.write16(itemOut, 1u);
+                tb.retBool(true);
+                return;
+            }
+            if (ch == 0x1Bu) { // Esc -> item 2 (Cancel)
+                if (dlgOut)  tb.mem_.write32(dlgOut, d.ptr);
+                if (itemOut) tb.mem_.write16(itemOut, 2u);
+                tb.retBool(true);
+                return;
+            }
+        }
+        if (what == 1u) { // mouseDown
+            MacPoint gPt = tb.mem_.readPoint(evtPtr + 10u);
+            MacPoint lPt = {static_cast<int16_t>(gPt.v - d.bounds.top),
+                            static_cast<int16_t>(gPt.h - d.bounds.left)};
+            for (size_t i = 0; i < d.items.size(); ++i) {
+                if (!d.items[i].hidden && d.items[i].box.contains(lPt.h, lPt.v)) {
+                    if (dlgOut)  tb.mem_.write32(dlgOut, d.ptr);
+                    if (itemOut) tb.mem_.write16(itemOut, static_cast<uint16_t>(i + 1));
+                    tb.retBool(true);
+                    return;
+                }
+            }
+        }
+        tb.retBool(false);
+    });
+    reg("LGetSelect", [](PPCToolbox& tb) {
+        bool next = tb.argBool(0); uint32_t cellPtr = tb.argU32(1); uint32_t h = tb.argU32(2);
+        MacPoint c = cellPtr ? tb.mem_.readPoint(cellPtr) : MacPoint{0, 0};
+        for (const auto& l : tb.lists_) {
+            if (l.handle != h) continue;
+            if (!next) {
+                uint32_t k = packPoint(c);
+                auto it = l.selected.find(k);
+                tb.retBool(it != l.selected.end() && it->second);
+                return;
+            }
+            for (int r = c.v; r < l.dataBounds.bottom; ++r) {
+                for (int col = (r == c.v ? c.h : l.dataBounds.left); col < l.dataBounds.right; ++col) {
+                    uint32_t k = packPoint({static_cast<int16_t>(r), static_cast<int16_t>(col)});
+                    auto it = l.selected.find(k);
+                    if (it != l.selected.end() && it->second) {
+                        if (cellPtr) tb.mem_.writePoint(cellPtr, {static_cast<int16_t>(r), static_cast<int16_t>(col)});
+                        tb.retBool(true);
+                        return;
+                    }
+                }
+            }
+        }
+        tb.retBool(false);
+    });
+    reg("LAutoScroll", [](PPCToolbox&) {});
+    reg("GetMenuItemText", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0); int16_t idx = tb.argI16(1); uint32_t out = tb.argU32(2);
+        std::string txt;
+        for (const auto& m : tb.menus_) {
+            if (m.handle == h && idx >= 1 && static_cast<size_t>(idx) <= m.items.size()) {
+                txt = m.items[static_cast<size_t>(idx - 1)].text;
+                break;
+            }
+        }
+        if (out) tb.mem_.writePString(out, txt);
+    });
+    reg("SetMenuItemText", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0); int16_t idx = tb.argI16(1); std::string txt = tb.mem_.readPString(tb.argU32(2));
+        for (auto& m : tb.menus_) {
+            if (m.handle == h && idx >= 1 && static_cast<size_t>(idx) <= m.items.size()) {
+                m.items[static_cast<size_t>(idx - 1)].text = txt;
+                break;
+            }
+        }
+    });
+    reg("InsertMenuItem", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0); std::string txt = tb.mem_.readPString(tb.argU32(1)); int16_t after = tb.argI16(2);
+        for (auto& m : tb.menus_) {
+            if (m.handle == h) {
+                PPCMenuItem it; it.text = txt;
+                size_t pos = std::min<size_t>(std::max<int16_t>(0, after), m.items.size());
+                m.items.insert(m.items.begin() + static_cast<ptrdiff_t>(pos), it);
+                break;
+            }
+        }
+    });
+    reg("SetItemStyle",        [](PPCToolbox&) {});
+    reg("PopUpMenuSelect",     [](PPCToolbox& tb) { tb.retI32(0); });
+    reg("HMGetHelpMenuHandle", [](PPCToolbox& tb) { if (tb.argU32(0)) tb.mem_.write32(tb.argU32(0), 0u); tb.retI16(-850); });
+    reg("OpenDeskAcc",         [](PPCToolbox& tb) { tb.retI16(0); });
+
+    // Time Manager / VBL / Power / SysEnvirons / BitTst / RelString / Scrap / Printing
+    reg("SysEnvirons", [](PPCToolbox& tb) {
+        uint32_t w = tb.argU32(1);
+        if (w) {
+            tb.mem_.write16(w + 0u,  2u);                                      // environsVersion
+            tb.mem_.write16(w + 2u,  67u);                                     // machineType (PowerMac)
+            tb.mem_.write16(w + 4u,  0x0755u);                                 // systemVersion 7.5.5
+            tb.mem_.write16(w + 6u,  3u);                                      // processor (env68020)
+            tb.mem_.write8 (w + 8u,  1u);                                      // hasFPU
+            tb.mem_.write8 (w + 9u,  1u);                                      // hasColorQD
+            tb.mem_.write16(w + 10u, 4u);                                      // keyBoardType
+            tb.mem_.write16(w + 12u, 58u);                                     // atDrvrVersNum
+            tb.mem_.write16(w + 14u, static_cast<uint16_t>(MacVFS::SYS_WD_REFNUM)); // sysVRefNum
+        }
+        tb.retI16(0);
+    });
+    reg("GetTime", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        if (!p) return;
+        std::time_t now = std::time(nullptr);
+        std::tm lt{};
+#if defined(_MSC_VER)
+        localtime_s(&lt, &now);
+#else
+        localtime_r(&now, &lt);
+#endif
+        tb.mem_.write16(p + 0u,  static_cast<uint16_t>(lt.tm_year + 1900));
+        tb.mem_.write16(p + 2u,  static_cast<uint16_t>(lt.tm_mon + 1));
+        tb.mem_.write16(p + 4u,  static_cast<uint16_t>(lt.tm_mday));
+        tb.mem_.write16(p + 6u,  static_cast<uint16_t>(lt.tm_hour));
+        tb.mem_.write16(p + 8u,  static_cast<uint16_t>(lt.tm_min));
+        tb.mem_.write16(p + 10u, static_cast<uint16_t>(lt.tm_sec));
+        tb.mem_.write16(p + 12u, static_cast<uint16_t>(lt.tm_wday + 1));
+    });
+    reg("RelString", [](PPCToolbox& tb) {
+        std::string s1 = tb.mem_.readPString(tb.argU32(0));
+        std::string s2 = tb.mem_.readPString(tb.argU32(1));
+        bool caseSens = tb.argBool(2);
+        size_t n = std::min(s1.size(), s2.size());
+        for (size_t i = 0; i < n; ++i) {
+            unsigned char c1 = static_cast<unsigned char>(s1[i]);
+            unsigned char c2 = static_cast<unsigned char>(s2[i]);
+            if (!caseSens) { c1 = static_cast<unsigned char>(std::tolower(c1)); c2 = static_cast<unsigned char>(std::tolower(c2)); }
+            if (c1 != c2) { tb.retI16(c1 < c2 ? -1 : 1); return; }
+        }
+        tb.retI16(s1.size() == s2.size() ? 0 : (s1.size() < s2.size() ? -1 : 1));
+    });
+    reg("BitTst", [](PPCToolbox& tb) {
+        uint32_t ptr = tb.argU32(0); int32_t bit = tb.argI32(1);
+        if (!ptr || bit < 0) { tb.retBool(false); return; }
+        uint8_t b = tb.mem_.read8(ptr + static_cast<uint32_t>(bit >> 3));
+        tb.retBool((b & (0x80u >> (bit & 7))) != 0u);
+    });
+    reg("InsTime",     [](PPCToolbox&) {});
+    reg("PrimeTime",   [](PPCToolbox&) {});
+    reg("RmvTime",     [](PPCToolbox&) {});
+    reg("VInstall",    [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("VRemove",     [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("EnableIdle",  [](PPCToolbox&) {});
+    reg("DisableIdle", [](PPCToolbox&) {});
+    reg("ZeroScrap",   [](PPCToolbox& tb) { tb.scrapText_.clear(); ++tb.scrapCount_; tb.retI32(0); });
+    reg("PutScrap",    [](PPCToolbox& tb) {
+        int32_t len = tb.argI32(0); uint32_t type = tb.argU32(1); uint32_t src = tb.argU32(2);
+        if (type == fourCC("TEXT") && src && len > 0) {
+            tb.scrapText_.resize(static_cast<size_t>(len));
+            tb.mem_.readBytes(src, &tb.scrapText_[0], static_cast<uint32_t>(len));
+        }
+        tb.retI32(0);
+    });
+    // Printing Manager (no-op stubs returning clean status)
+    reg("PrOpen",       [](PPCToolbox&) {});
+    reg("PrClose",      [](PPCToolbox&) {});
+    reg("PrintDefault", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        if (h && tb.mem_.getHandleSize(h) >= 120u) {
+            uint32_t p = tb.mem_.derefHandle(h);
+            tb.mem_.zeroBytes(p, 120u);
+            tb.mem_.write16(p + 2u, 72u); tb.mem_.write16(p + 4u, 72u);
+            tb.mem_.writeRect(p + 6u, {0, 0, 730, 552});
+        }
+    });
+    reg("PrStlDialog",  [](PPCToolbox& tb) { tb.retBool(false); });
+    reg("PrJobDialog",  [](PPCToolbox& tb) { tb.retBool(false); });
+    reg("PrOpenDoc",    [](PPCToolbox& tb) { tb.retU32(tb.screenPort_); });
+    reg("PrCloseDoc",   [](PPCToolbox&) {});
+    reg("PrOpenPage",   [](PPCToolbox&) {});
+    reg("PrClosePage",  [](PPCToolbox&) {});
+    reg("PrPicFile",    [](PPCToolbox&) {});
+    reg("PrError",      [](PPCToolbox& tb) { tb.retI16(0); });
+
+    // List Manager
+    reg("LNew", [](PPCToolbox& tb) {
+        PPCList lst;
+        lst.rView      = tb.mem_.readRect(tb.argU32(0));
+        lst.dataBounds = tb.mem_.readRect(tb.argU32(1));
+        lst.cellSize   = unpackPoint(tb.argU32(2));
+        if (lst.cellSize.v <= 0) lst.cellSize.v = 16;
+        if (lst.cellSize.h <= 0) lst.cellSize.h = std::max<int16_t>(16, static_cast<int16_t>(lst.rView.width()));
+        lst.windowPtr  = tb.argU32(4);
+        lst.handle     = tb.mem_.newHandle(112u, true);
+        if (lst.handle) {
+            uint32_t p = tb.mem_.derefHandle(lst.handle);
+            tb.mem_.writeRect(p + 0u,  lst.rView);
+            tb.mem_.write32  (p + 8u,  lst.windowPtr);
+            tb.mem_.writePoint(p + 16u, lst.cellSize);
+            tb.mem_.writeRect(p + 64u, lst.dataBounds);
+        }
+        tb.lists_.push_back(std::move(lst));
+        tb.retU32(tb.lists_.back().handle);
+    });
+    reg("LDispose", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        tb.lists_.erase(std::remove_if(tb.lists_.begin(), tb.lists_.end(),
+            [h](const PPCList& l) { return l.handle == h; }), tb.lists_.end());
+        tb.mem_.disposeHandle(h);
+    });
+    reg("LSetCell", [](PPCToolbox& tb) {
+        uint32_t dataPtr = tb.argU32(0); int16_t len = tb.argI16(1);
+        uint32_t cellKey = tb.argU32(2); uint32_t h = tb.argU32(3);
+        for (auto& l : tb.lists_) {
+            if (l.handle == h) {
+                std::vector<uint8_t> d(len > 0 ? static_cast<size_t>(len) : 0u);
+                if (len > 0 && dataPtr) tb.mem_.readBytes(dataPtr, d.data(), static_cast<uint32_t>(len));
+                l.cells[cellKey] = std::move(d);
+                break;
+            }
+        }
+    });
+    reg("LGetCell", [](PPCToolbox& tb) {
+        uint32_t dataPtr = tb.argU32(0); uint32_t lenPtr = tb.argU32(1);
+        uint32_t cellKey = tb.argU32(2); uint32_t h = tb.argU32(3);
+        int16_t maxLen = lenPtr ? static_cast<int16_t>(tb.mem_.read16(lenPtr)) : 0;
+        int16_t outLen = 0;
+        for (const auto& l : tb.lists_) {
+            if (l.handle == h) {
+                auto it = l.cells.find(cellKey);
+                if (it != l.cells.end()) {
+                    outLen = static_cast<int16_t>(std::min<size_t>(it->second.size(), maxLen > 0 ? static_cast<size_t>(maxLen) : 0u));
+                    if (outLen > 0 && dataPtr) tb.mem_.writeBytes(dataPtr, it->second.data(), static_cast<uint32_t>(outLen));
+                }
+                break;
+            }
+        }
+        if (lenPtr) tb.mem_.write16(lenPtr, static_cast<uint16_t>(outLen));
+    });
+    reg("LSetSelect", [](PPCToolbox& tb) {
+        bool sel = tb.argBool(0); uint32_t cellKey = tb.argU32(1); uint32_t h = tb.argU32(2);
+        for (auto& l : tb.lists_) if (l.handle == h) { l.selected[cellKey] = sel; break; }
+    });
+    reg("LLastClick", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        for (const auto& l : tb.lists_) {
+            if (l.handle == h) { tb.retU32(packPoint({l.lastRow, l.lastCol})); return; }
+        }
+        tb.retU32(0u);
+    });
+    reg("LClick", [](PPCToolbox& tb) {
+        MacPoint pt = unpackPoint(tb.argU32(0)); uint32_t h = tb.argU32(2);
+        for (auto& l : tb.lists_) {
+            if (l.handle == h && l.rView.contains(pt.h, pt.v)) {
+                l.lastRow = static_cast<int16_t>(l.dataBounds.top + (pt.v - l.rView.top) / std::max<int16_t>(1, l.cellSize.v));
+                l.lastCol = static_cast<int16_t>(l.dataBounds.left + (pt.h - l.rView.left) / std::max<int16_t>(1, l.cellSize.h));
+                tb.retBool(false);
+                return;
+            }
+        }
+        tb.retBool(false);
+    });
+    reg("LUpdate", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(1);
+        for (const auto& l : tb.lists_) {
+            if (l.handle == h) {
+                tb.qd_.eraseRect(l.rView);
+                tb.qd_.frameRect(l.rView);
+                for (int r = l.dataBounds.top; r < l.dataBounds.bottom; ++r) {
+                    int y = l.rView.top + (r - l.dataBounds.top) * l.cellSize.v;
+                    if (y >= l.rView.bottom) break;
+                    uint32_t key = (static_cast<uint32_t>(static_cast<uint16_t>(r)) << 16);
+                    auto it = l.cells.find(key);
+                    if (it != l.cells.end() && !it->second.empty()) {
+                        std::string s(reinterpret_cast<const char*>(it->second.data()), it->second.size());
+                        tb.qd_.drawStringAt(static_cast<int16_t>(l.rView.left + 4), static_cast<int16_t>(y + 12), s);
+                    }
+                }
+                break;
+            }
+        }
+    });
+
+    // ---- Menu Manager ----
+    reg("InitMenus",    [](PPCToolbox& tb) { tb.menus_.clear(); tb.menuBar_.clear(); });
+    reg("ClearMenuBar", [](PPCToolbox& tb) { tb.menuBar_.clear(); });
+    reg("DrawMenuBar",  [](PPCToolbox& tb) { tb.drawAppMenuBar(); });
+    reg("InvalMenuBar", [](PPCToolbox& tb) { tb.drawAppMenuBar(); });
+    reg("HiliteMenu",   [](PPCToolbox&) {});
+    reg("NewMenu", [](PPCToolbox& tb) {
+        PPCMenu m;
+        m.menuID = tb.argI16(0);
+        m.title  = tb.mem_.readPString(tb.argU32(1));
+        m.handle = tb.mem_.newHandle(32u, true);
+        if (m.handle) tb.mem_.write16(tb.mem_.derefHandle(m.handle), static_cast<uint16_t>(m.menuID));
+        tb.menus_.push_back(m);
+        tb.retU32(m.handle);
+    });
+    reg("GetMenu", [](PPCToolbox& tb) {
+        int16_t id = tb.argI16(0);
+        for (const auto& m : tb.menus_) if (m.menuID == id) { tb.retU32(m.handle); return; }
+        PPCMenu m;
+        m.menuID = id;
+        m.title  = "Menu";
+        m.handle = tb.mem_.newHandle(32u, true);
+        if (m.handle) tb.mem_.write16(tb.mem_.derefHandle(m.handle), static_cast<uint16_t>(id));
+        if (auto* rf = tb.vfs_.appResourceFork()) {
+            if (const auto* e = rf->find(fourCC("MENU"), id); e && e->data.size() > 14u) {
+                uint8_t tl = e->data[14];
+                if (15u + tl <= e->data.size()) {
+                    m.title.assign(reinterpret_cast<const char*>(e->data.data() + 15), tl);
+                    size_t pos = 15u + tl;
+                    while (pos < e->data.size()) {
+                        uint8_t il = e->data[pos++];
+                        if (il == 0u || pos + il + 4u > e->data.size()) break;
+                        PPCMenuItem item;
+                        item.text.assign(reinterpret_cast<const char*>(e->data.data() + pos), il);
+                        pos += il;
+                        pos += 1u; // icon
+                        item.cmdKey = static_cast<char>(e->data[pos++]);
+                        pos += 2u; // mark + style
+                        item.isSeparator = (!item.text.empty() && item.text[0] == '-');
+                        m.items.push_back(std::move(item));
+                    }
+                }
+            }
+        }
+        tb.menus_.push_back(m);
+        tb.retU32(m.handle);
+    });
+    reg("InsertMenu", [](PPCToolbox& tb) {
+        uint32_t mh = tb.argU32(0);
+        int16_t beforeID = tb.argI16(1);
+        if (!mh || beforeID == -1) return; // -1 = hierarchical / popup submenu (not in menu bar!)
+        if (std::find(tb.menuBar_.begin(), tb.menuBar_.end(), mh) != tb.menuBar_.end()) return;
+        if (beforeID == 0) {
+            tb.menuBar_.push_back(mh);
+        } else {
+            for (size_t i = 0; i < tb.menuBar_.size(); ++i) {
+                uint32_t p = tb.mem_.derefHandle(tb.menuBar_[i]);
+                if (p && static_cast<int16_t>(tb.mem_.read16(p)) == beforeID) {
+                    tb.menuBar_.insert(tb.menuBar_.begin() + static_cast<ptrdiff_t>(i), mh);
+                    return;
+                }
+            }
+            tb.menuBar_.push_back(mh);
+        }
+    });
+    reg("DeleteMenu", [](PPCToolbox& tb) {
+        int16_t id = tb.argI16(0);
+        tb.menuBar_.erase(std::remove_if(tb.menuBar_.begin(), tb.menuBar_.end(), [&](uint32_t mh) {
+            uint32_t p = tb.mem_.derefHandle(mh);
+            return p && static_cast<int16_t>(tb.mem_.read16(p)) == id;
+        }), tb.menuBar_.end());
+    });
+    reg("AppendMenu",   [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        std::string s = tb.mem_.readPString(tb.argU32(1));
+        for (auto& m : tb.menus_) {
+            if (m.handle == h) {
+                PPCMenuItem it; it.text = s;
+                m.items.push_back(it);
+                break;
+            }
+        }
+    });
+    reg("AppendResMenu",[](PPCToolbox&) {});
+    reg("AddResMenu",   [](PPCToolbox&) {});
+    reg("GetNewMBar", [](PPCToolbox& tb) {
+        int16_t id = tb.argI16(0);
+        uint32_t h = tb.mem_.newHandle(64u, true);
+        if (auto* rf = tb.vfs_.appResourceFork()) {
+            if (const auto* e = rf->find(fourCC("MBAR"), id); e && e->data.size() >= 2u) {
+                int count = (e->data[0] << 8) | e->data[1];
+                tb.menuBar_.clear();
+                for (int i = 0; i < count && static_cast<size_t>(2 + i * 2 + 1) < e->data.size(); ++i) {
+                    int16_t mid = static_cast<int16_t>((e->data[2 + i * 2] << 8) | e->data[3 + i * 2]);
+                    // Reuse GetMenu logic via direct load
+                    uint32_t mh = 0;
+                    for (const auto& m : tb.menus_) if (m.menuID == mid) { mh = m.handle; break; }
+                    if (!mh) {
+                        PPCMenu m; m.menuID = mid; m.title = "Menu";
+                        m.handle = tb.mem_.newHandle(32u, true);
+                        if (m.handle) tb.mem_.write16(tb.mem_.derefHandle(m.handle), static_cast<uint16_t>(mid));
+                        if (const auto* me = rf->find(fourCC("MENU"), mid); me && me->data.size() > 14u) {
+                            uint8_t tl = me->data[14];
+                            if (15u + tl <= me->data.size()) {
+                                m.title.assign(reinterpret_cast<const char*>(me->data.data() + 15), tl);
+                                size_t pos = 15u + tl;
+                                while (pos < me->data.size()) {
+                                    uint8_t il = me->data[pos++];
+                                    if (il == 0u || pos + il + 4u > me->data.size()) break;
+                                    PPCMenuItem item;
+                                    item.text.assign(reinterpret_cast<const char*>(me->data.data() + pos), il);
+                                    pos += il + 1u;
+                                    item.cmdKey = static_cast<char>(me->data[pos++]);
+                                    pos += 2u;
+                                    item.isSeparator = (!item.text.empty() && item.text[0] == '-');
+                                    m.items.push_back(std::move(item));
+                                }
+                            }
+                        }
+                        mh = m.handle;
+                        tb.menus_.push_back(std::move(m));
+                    }
+                    if (mh) tb.menuBar_.push_back(mh);
+                }
+            }
+        }
+        tb.retU32(h);
+    });
+    reg("SetMenuBar",   [](PPCToolbox&) {});
+    reg("GetMenuBar",   [](PPCToolbox& tb) { tb.retU32(tb.mem_.newHandle(16u, true)); });
+    reg("GetMenuHandle",[](PPCToolbox& tb) {
+        int16_t id = tb.argI16(0);
+        for (const auto& m : tb.menus_) if (m.menuID == id) { tb.retU32(m.handle); return; }
+        tb.retU32(0u);
+    });
+    reg("GetMHandle",   handlerTable_["GetMenuHandle"]);
+    reg("MenuSelect",   [](PPCToolbox& tb) { tb.retU32(0u); });
+    reg("MenuKey", [](PPCToolbox& tb) {
+        char ch = static_cast<char>(std::toupper(static_cast<unsigned char>(tb.argU32(0) & 0xFFu)));
+        for (uint32_t mh : tb.menuBar_) {
+            for (const auto& m : tb.menus_) {
+                if (m.handle != mh) continue;
+                for (size_t i = 0; i < m.items.size(); ++i) {
+                    if (m.items[i].cmdKey && std::toupper(static_cast<unsigned char>(m.items[i].cmdKey)) == ch) {
+                        tb.retU32((static_cast<uint32_t>(static_cast<uint16_t>(m.menuID)) << 16) |
+                                   static_cast<uint32_t>(i + 1));
+                        return;
+                    }
+                }
+            }
+        }
+        tb.retU32(0u);
+    });
+    reg("EnableItem",   [](PPCToolbox&) {});
+    reg("DisableItem",  [](PPCToolbox&) {});
+    reg("CheckItem",    [](PPCToolbox&) {});
+    reg("CountMItems",  [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        for (const auto& m : tb.menus_) if (m.handle == h) { tb.retI16(static_cast<int16_t>(m.items.size())); return; }
+        tb.retI16(0);
+    });
+    reg("CountMenuItems", handlerTable_["CountMItems"]);
+
+    // ---- Events, Time, Process, Gestalt, Fixed-Point ----
+    reg("WaitNextEvent", [](PPCToolbox& tb) {
+        bool got = tb.nextEventInternal(tb.argU16(0), tb.argU32(1), true);
+        uint32_t sleep = tb.argU32(2);
+        if (!got && (sleep > 0u || ++tb.consecutiveNullEvents_ >= 4)) {
+            tb.cpu_.yieldRequested = true;
+        }
+        tb.retBool(got);
+    });
+    reg("GetNextEvent", [](PPCToolbox& tb) {
+        bool got = tb.nextEventInternal(tb.argU16(0), tb.argU32(1), true);
+        if (!got && ++tb.consecutiveNullEvents_ >= 8) tb.cpu_.yieldRequested = true;
+        tb.retBool(got);
+    });
+    reg("EventAvail", [](PPCToolbox& tb) { tb.retBool(tb.nextEventInternal(tb.argU16(0), tb.argU32(1), false)); });
+    reg("FlushEvents", [](PPCToolbox& tb) { tb.events_.clear(); });
+    reg("PostEvent", [](PPCToolbox& tb) {
+        PPCEvent e; e.what = tb.argU16(0); e.message = tb.argU32(1); e.when = tb.ticks_; e.where = tb.mousePos_;
+        tb.events_.push_back(e);
+        tb.retI16(0);
+    });
+    reg("GetMouse",   [](PPCToolbox& tb) {
+        uint32_t ptPtr = tb.argU32(0);
+        if (!ptPtr) return;
+        MacPoint p = tb.mousePos_;
+        if (tb.currentPort_) {
+            MacRect b = tb.cqd_.getPortBounds(tb.currentPort_);
+            p.h = static_cast<int16_t>(p.h + b.left);
+            p.v = static_cast<int16_t>(p.v + b.top);
+        }
+        tb.mem_.writePoint(ptPtr, p);
+    });
+    reg("Button",       [](PPCToolbox& tb) { tb.retBool(tb.mouseBtnDown_); });
+    reg("StillDown",    [](PPCToolbox& tb) { tb.retBool(tb.mouseBtnDown_); });
+    reg("WaitMouseUp",  [](PPCToolbox& tb) { tb.retBool(tb.mouseBtnDown_); });
+    reg("GetKeys",      [](PPCToolbox& tb) { if (tb.argU32(0)) tb.mem_.writeBytes(tb.argU32(0), tb.keyMap_.data(), 16u); });
+    reg("TickCount",    [](PPCToolbox& tb) {
+        auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - tb.launchTime_).count();
+        uint32_t wallTicks = static_cast<uint32_t>(std::max<int64_t>(0, elapsedUs) * 60LL / 1000000LL);
+        uint32_t t = std::max(tb.ticks_, wallTicks);
+        tb.mem_.write32(lm::Ticks, t);
+        tb.retU32(t);
+    });
+    reg("Delay",        [](PPCToolbox& tb) {
+        uint32_t numTicks = tb.argU32(0);
+        tb.ticks_ += numTicks;
+        tb.mem_.write32(lm::Ticks, tb.ticks_);
+        if (tb.argU32(1)) tb.mem_.write32(tb.argU32(1), tb.ticks_);
+    });
+    reg("Microseconds", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - tb.launchTime_).count();
+        uint64_t us = static_cast<uint64_t>(std::max<int64_t>(1, elapsedUs));
+        if (p) { tb.mem_.write32(p, static_cast<uint32_t>(us >> 32)); tb.mem_.write32(p + 4u, static_cast<uint32_t>(us)); }
+    });
+    reg("GetDateTime", [](PPCToolbox& tb) {
+        if (tb.argU32(0)) tb.mem_.write32(tb.argU32(0), static_cast<uint32_t>(std::time(nullptr)) + 2082844800u);
+    });
+    reg("GetDblTime",  [](PPCToolbox& tb) { tb.retU32(30u); });
+    reg("GetCaretTime",[](PPCToolbox& tb) { tb.retU32(30u); });
+    reg("SystemTask",  [](PPCToolbox&) {});
+    reg("SystemClick", [](PPCToolbox&) {});
+    reg("SystemEdit",  [](PPCToolbox& tb) { tb.retBool(false); });
+    reg("ExitToShell", [](PPCToolbox& tb) {
+        tb.appRunning_ = false;
+        tb.cpu_.halted = true;
+        if (tb.onExitToShell) tb.onExitToShell();
+    });
+    reg("SysBeep", [](PPCToolbox& tb) { if (tb.audio_) tb.audio_->playBeep(); });
+    reg("InitFonts",   [](PPCToolbox&) {});
+    reg("GetFNum",     [](PPCToolbox& tb) { if (tb.argU32(1)) tb.mem_.write16(tb.argU32(1), FONT_CHICAGO); });
+    reg("GetFontName", [](PPCToolbox& tb) { if (tb.argU32(1)) tb.mem_.writePString(tb.argU32(1), "Chicago"); });
+    reg("RealFont",    [](PPCToolbox& tb) { tb.retBool(true); });
+    reg("SetFractEnable", [](PPCToolbox&) {});
+    reg("Gestalt", [](PPCToolbox& tb) {
+        uint32_t sel = tb.argU32(0);
+        uint32_t out = tb.argU32(1);
+        int32_t val = 0;
+        int16_t err = 0;
+        if      (sel == fourCC("sysv")) val = 0x0755;       // System 7.5.5
+        else if (sel == fourCC("sysa")) val = 2;            // gestaltPowerPC
+        else if (sel == fourCC("cput")) val = 0x0104;       // PowerPC 604 (known to 1994+ apps!)
+        else if (sel == fourCC("proc")) val = 3;            // 68020 nominal
+        else if (sel == fourCC("mmu ")) val = 4;            // Integral MMU
+        else if (sel == fourCC("romv")) val = 0x077D;       // Power Macintosh ROM $077D
+        else if (sel == fourCC("rom ")) val = 3 * 1024 * 1024; // 3072 KB PowerMac ROM
+        else if (sel == fourCC("qd  ") || sel == fourCC("qdrw")) val = 0x0230; // 32-bit Color QD 1.3
+        else if (sel == fourCC("qdrv")) val = 0x0230;
+        else if (sel == fourCC("fold")) val = 1;            // FindFolder present
+        else if (sel == fourCC("snd ")) val = 0x0000003F;   // Stereo/16-bit/SoundMgr 3
+        else if (sel == fourCC("aevt")) val = 1;            // AppleEvents
+        else if (sel == fourCC("alis")) val = 1;
+        else if (sel == fourCC("fpu ")) val = 0;            // PPC native FP
+        else if (sel == fourCC("os  ")) val = 0x00000007;   // TempMem + ProcessMgr
+        else if (sel == fourCC("cfma")) val = 1;            // CFM present
+        else if (sel == fourCC("vm  ")) val = 0;
+        else if (sel == fourCC("ram ")) val = static_cast<int32_t>(RAM_SIZE);
+        else if (sel == fourCC("lram")) val = static_cast<int32_t>(RAM_SIZE);
+        else if (sel == fourCC("mach")) val = 65;           // Power Macintosh 8100/80
+        else if (sel == fourCC("qtim")) val = 0x02508000;   // QuickTime 2.5
+        else if (sel == fourCC("appr")) val = 0x00000001;   // Appearance Mgr
+        else err = -5551; // gestaltUndefSelectorErr
+        if (out && err == 0) tb.mem_.write32(out, static_cast<uint32_t>(val));
+        tb.retI16(err);
+    });
+    reg("Debugger", [](PPCToolbox&) {});
+    reg("DebugStr", [](PPCToolbox&) {});
+    reg("NumToString", [](PPCToolbox& tb) {
+        tb.mem_.writePString(tb.argU32(1), std::to_string(tb.argI32(0)));
+    });
+    reg("StringToNum", [](PPCToolbox& tb) {
+        std::string s = tb.mem_.readPString(tb.argU32(0));
+        if (tb.argU32(1)) tb.mem_.write32(tb.argU32(1), static_cast<uint32_t>(std::strtol(s.c_str(), nullptr, 10)));
+    });
+    reg("FixMul", [](PPCToolbox& tb) {
+        int64_t p = (int64_t(tb.argI32(0)) * int64_t(tb.argI32(1))) >> 16;
+        tb.retI32(static_cast<int32_t>(p));
+    });
+    reg("FixDiv", [](PPCToolbox& tb) {
+        int32_t a = tb.argI32(0), b = tb.argI32(1);
+        tb.retI32(b ? static_cast<int32_t>((int64_t(a) << 16) / b) : (a >= 0 ? INT32_MAX : INT32_MIN));
+    });
+    reg("FixRatio", [](PPCToolbox& tb) {
+        int16_t n = tb.argI16(0), d = tb.argI16(1);
+        tb.retI32(d ? static_cast<int32_t>((int64_t(n) << 16) / d) : 0);
+    });
+    reg("FixRound", [](PPCToolbox& tb) { tb.retI16(static_cast<int16_t>((tb.argI32(0) + 0x8000) >> 16)); });
+    reg("Long2Fix", [](PPCToolbox& tb) { tb.retI32(tb.argI32(0) << 16); });
+    reg("Fix2Long", [](PPCToolbox& tb) { tb.retI32(tb.argI32(0) >> 16); });
+    reg("GetCurrentProcess", [](PPCToolbox& tb) {
+        uint32_t psn = tb.argU32(0);
+        if (psn) { tb.mem_.write32(psn, 0u); tb.mem_.write32(psn + 4u, 2u); }
+        tb.retI16(0);
+    });
+    reg("SameProcess", [](PPCToolbox& tb) {
+        uint32_t p1 = tb.argU32(0), p2 = tb.argU32(1), out = tb.argU32(2);
+        bool same = (tb.mem_.read32(p1) == tb.mem_.read32(p2) && tb.mem_.read32(p1 + 4u) == tb.mem_.read32(p2 + 4u));
+        if (out) tb.mem_.write8(out, same ? 1u : 0u);
+        tb.retI16(0);
+    });
+
+    // ---- Resource Manager (backed by MacVFS!) ----
+    reg("CurResFile",     [](PPCToolbox& tb) { tb.retI16(tb.vfs_.curResFile()); });
+    reg("HomeResFile",    [](PPCToolbox& tb) { tb.retI16(tb.vfs_.homeResFile(tb.argU32(0), &tb.mem_)); });
+    reg("UseResFile",     [](PPCToolbox& tb) { tb.vfs_.useResFile(tb.argI16(0), &tb.mem_); });
+    reg("OpenResFile",    [](PPCToolbox& tb) { tb.retI16(tb.vfs_.openResFile(tb.mem_.readPString(tb.argU32(0)), &tb.mem_)); });
+    reg("OpenRFPerm",     [](PPCToolbox& tb) { tb.retI16(tb.vfs_.openRFPerm(tb.mem_.readPString(tb.argU32(0)), tb.argI16(1), static_cast<int8_t>(tb.argI32(2)), &tb.mem_)); });
+    reg("HOpenResFile",   [](PPCToolbox& tb) { tb.retI16(tb.vfs_.hOpenResFile(tb.argI16(0), tb.argI32(1), tb.mem_.readPString(tb.argU32(2)), static_cast<int8_t>(tb.argI32(3)), &tb.mem_)); });
+    reg("FSpOpenResFile", [](PPCToolbox& tb) {
+        uint32_t spec = tb.argU32(0);
+        tb.retI16(tb.vfs_.hOpenResFile(static_cast<int16_t>(tb.mem_.read16(spec)),
+                  static_cast<int32_t>(tb.mem_.read32(spec + 2u)),
+                  tb.mem_.readPString(spec + 6u), static_cast<int8_t>(tb.argI32(1)), &tb.mem_));
+    });
+    reg("CloseResFile",   [](PPCToolbox& tb) { tb.vfs_.closeResFile(tb.argI16(0), &tb.mem_); });
+    reg("UpdateResFile",  [](PPCToolbox& tb) { tb.vfs_.updateResFile(tb.argI16(0), &tb.mem_); });
+    reg("CreateResFile",  [](PPCToolbox& tb) { tb.vfs_.createResFile(tb.mem_.readPString(tb.argU32(0)), &tb.mem_); });
+    reg("HCreateResFile", [](PPCToolbox& tb) { tb.vfs_.hCreateResFile(tb.argI16(0), tb.argI32(1), tb.mem_.readPString(tb.argU32(2)), &tb.mem_); });
+    reg("GetResInfo", [](PPCToolbox& tb) {
+        int16_t id = 0; uint32_t type = 0; std::string name;
+        if (tb.vfs_.getResInfo(tb.argU32(0), id, type, name, &tb.mem_)) {
+            if (tb.argU32(1)) tb.mem_.write16(tb.argU32(1), static_cast<uint16_t>(id));
+            if (tb.argU32(2)) tb.mem_.write32(tb.argU32(2), type);
+            if (tb.argU32(3)) tb.mem_.writePString(tb.argU32(3), name);
+        }
+    });
+    reg("SetResInfo", [](PPCToolbox& tb) {
+        tb.vfs_.setResInfo(tb.argU32(0), tb.argI16(1), tb.mem_.readPString(tb.argU32(2)), &tb.mem_);
+    });
+    reg("GetResource",    [](PPCToolbox& tb) { tb.retU32(tb.vfs_.loadResourceHandle(tb.mem_, tb.argU32(0), tb.argI16(1), false, tb.resLoadEnabled_)); });
+    reg("Get1Resource",   [](PPCToolbox& tb) { tb.retU32(tb.vfs_.loadResourceHandle(tb.mem_, tb.argU32(0), tb.argI16(1), true, tb.resLoadEnabled_)); });
+    reg("GetNamedResource",  [](PPCToolbox& tb) { tb.retU32(tb.vfs_.loadNamedResourceHandle(tb.mem_, tb.argU32(0), tb.mem_.readPString(tb.argU32(1)), false, tb.resLoadEnabled_)); });
+    reg("Get1NamedResource", [](PPCToolbox& tb) { tb.retU32(tb.vfs_.loadNamedResourceHandle(tb.mem_, tb.argU32(0), tb.mem_.readPString(tb.argU32(1)), true, tb.resLoadEnabled_)); });
+    reg("CountResources", [](PPCToolbox& tb) { tb.retI16(tb.vfs_.countResources(tb.argU32(0), false)); });
+    reg("Count1Resources",[](PPCToolbox& tb) { tb.retI16(tb.vfs_.countResources(tb.argU32(0), true)); });
+    reg("GetIndResource", [](PPCToolbox& tb) { tb.retU32(tb.vfs_.getIndResourceHandle(tb.mem_, tb.argU32(0), tb.argI16(1), false, tb.resLoadEnabled_)); });
+    reg("Get1IndResource",[](PPCToolbox& tb) { tb.retU32(tb.vfs_.getIndResourceHandle(tb.mem_, tb.argU32(0), tb.argI16(1), true, tb.resLoadEnabled_)); });
+    reg("LoadResource",   [](PPCToolbox& tb) { tb.vfs_.loadResource(tb.mem_, tb.argU32(0)); });
+    reg("ReleaseResource",[](PPCToolbox& tb) { tb.vfs_.releaseResource(tb.mem_, tb.argU32(0)); });
+    reg("DetachResource", [](PPCToolbox& tb) { tb.vfs_.detachResource(tb.mem_, tb.argU32(0)); });
+    reg("ChangedResource",[](PPCToolbox& tb) { tb.vfs_.changedResource(tb.mem_, tb.argU32(0)); });
+    reg("WriteResource",  [](PPCToolbox& tb) { tb.vfs_.writeResource(tb.mem_, tb.argU32(0)); });
+    reg("AddResource",    [](PPCToolbox& tb) { tb.vfs_.addResource(tb.mem_, tb.argU32(0), tb.argU32(1), tb.argI16(2), tb.mem_.readPString(tb.argU32(3))); });
+    reg("RemoveResource", [](PPCToolbox& tb) { tb.vfs_.rmveResource(tb.mem_, tb.argU32(0)); });
+    reg("RmveResource",   [](PPCToolbox& tb) { tb.vfs_.rmveResource(tb.mem_, tb.argU32(0)); });
+    reg("GetResourceSizeOnDisk", [](PPCToolbox& tb) { tb.retI32(tb.vfs_.sizeResource(tb.mem_, tb.argU32(0))); });
+    reg("SizeResource",   [](PPCToolbox& tb) { tb.retI32(tb.vfs_.sizeResource(tb.mem_, tb.argU32(0))); });
+    reg("SetResLoad",     [](PPCToolbox& tb) { tb.resLoadEnabled_ = tb.argBool(0); });
+    reg("ResError",       [](PPCToolbox& tb) { tb.retI16(tb.vfs_.resError()); });
+    reg("UniqueID",       [](PPCToolbox& tb) { tb.retI16(tb.vfs_.uniqueID(tb.argU32(0), false)); });
+    reg("Unique1ID",      [](PPCToolbox& tb) { tb.retI16(tb.vfs_.uniqueID(tb.argU32(0), true)); });
+    reg("GetString",      [](PPCToolbox& tb) { tb.retU32(tb.vfs_.loadResourceHandle(tb.mem_, fourCC("STR "), tb.argI16(0), false, true)); });
+    reg("GetIndString",   [](PPCToolbox& tb) {
+        uint32_t outStr = tb.argU32(0); int16_t listID = tb.argI16(1), idx = tb.argI16(2);
+        std::string found;
+        if (auto* rf = tb.vfs_.appResourceFork()) {
+            if (const auto* e = rf->find(fourCC("STR#"), listID); e && e->data.size() >= 2u) {
+                int count = (e->data[0] << 8) | e->data[1];
+                size_t pos = 2u;
+                for (int i = 1; i <= count && pos < e->data.size(); ++i) {
+                    uint8_t sl = e->data[pos++];
+                    if (pos + sl > e->data.size()) break;
+                    if (i == idx) { found.assign(reinterpret_cast<const char*>(e->data.data() + pos), sl); break; }
+                    pos += sl;
+                }
+            }
+        }
+        if (outStr) tb.mem_.writePString(outStr, found);
+    });
+
+    // ---- Controls, Dialogs, TextEdit, Scrap ----
+    reg("NewControl", [](PPCToolbox& tb) {
+        PPCControl c;
+        c.windowPtr = tb.argU32(0);
+        c.rect      = tb.mem_.readRect(tb.argU32(1));
+        c.title     = tb.mem_.readPString(tb.argU32(2));
+        c.visible   = tb.argBool(3);
+        c.value     = tb.argI16(4);
+        c.minVal    = tb.argI16(5);
+        c.maxVal    = tb.argI16(6);
+        c.procID    = tb.argI16(7);
+        c.refCon    = tb.argU32(8);
+        c.handle    = tb.mem_.newHandle(48u, true);
+        if (c.handle) {
+            uint32_t p = tb.mem_.derefHandle(c.handle);
+            tb.mem_.write32(p + 4u, c.windowPtr);
+            tb.mem_.writeRect(p + 8u, c.rect);
+            tb.mem_.write16(p + 20u, static_cast<uint16_t>(c.value));
+            tb.mem_.write16(p + 22u, static_cast<uint16_t>(c.minVal));
+            tb.mem_.write16(p + 24u, static_cast<uint16_t>(c.maxVal));
+            tb.mem_.write32(p + 32u, c.refCon);
+        }
+        tb.controls_.push_back(c);
+        if (c.visible) tb.drawControl(c);
+        tb.retU32(c.handle);
+    });
+    reg("DisposeControl", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        tb.controls_.erase(std::remove_if(tb.controls_.begin(), tb.controls_.end(),
+            [h](const PPCControl& c) { return c.handle == h; }), tb.controls_.end());
+        tb.mem_.disposeHandle(h);
+    });
+    reg("DrawControls", [](PPCToolbox& tb) {
+        uint32_t w = tb.argU32(0);
+        for (const auto& c : tb.controls_) if (c.windowPtr == w) tb.drawControl(c);
+    });
+    reg("Draw1Control", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        for (const auto& c : tb.controls_) if (c.handle == h) tb.drawControl(c);
+    });
+    reg("TrackControl", [](PPCToolbox& tb) {
+        uint32_t ch = tb.argU32(0);
+        uint32_t actionUPP = tb.argU32(2);
+        uint32_t tvec = tb.resolveUPPToTVector(actionUPP);
+        if (tvec) {
+            uint32_t cbArgs[2] = {ch, 10u}; // kControlButtonPart
+            tb.cpu_.callTVector(tvec, cbArgs, 2u);
+        }
+        tb.retI16(10); // inButton
+    });
+    reg("GetControlValue", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        for (const auto& c : tb.controls_) if (c.handle == h) { tb.retI16(c.value); return; }
+        tb.retI16(0);
+    });
+    reg("GetCtlValue", handlerTable_["GetControlValue"]);
+    reg("SetControlValue", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0); int16_t v = tb.argI16(1);
+        for (auto& c : tb.controls_) if (c.handle == h) { c.value = v; tb.drawControl(c); break; }
+    });
+    reg("SetCtlValue", handlerTable_["SetControlValue"]);
+    reg("HiliteControl", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0); uint8_t hs = static_cast<uint8_t>(tb.argU32(1));
+        for (auto& c : tb.controls_) if (c.handle == h) { c.hilite = hs; tb.drawControl(c); break; }
+    });
+    reg("ShowControl", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        for (auto& c : tb.controls_) if (c.handle == h) { c.visible = true; tb.drawControl(c); break; }
+    });
+    reg("HideControl", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        for (auto& c : tb.controls_) if (c.handle == h) { c.visible = false; break; }
+    });
+    reg("GetControlMaximum", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        for (const auto& c : tb.controls_) if (c.handle == h) { tb.retI16(c.maxVal); return; }
+        tb.retI16(1);
+    });
+    reg("SetControlMaximum", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0); int16_t v = tb.argI16(1);
+        for (auto& c : tb.controls_) if (c.handle == h) { c.maxVal = v; break; }
+    });
+    reg("MoveControl", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0); int16_t x = tb.argI16(1), y = tb.argI16(2);
+        for (auto& c : tb.controls_) if (c.handle == h) {
+            int16_t w = static_cast<int16_t>(c.rect.width()), ht = static_cast<int16_t>(c.rect.height());
+            c.rect = {y, x, static_cast<int16_t>(y + ht), static_cast<int16_t>(x + w)};
+            break;
+        }
+    });
+    reg("SizeControl", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0); int16_t w = tb.argI16(1), ht = tb.argI16(2);
+        for (auto& c : tb.controls_) if (c.handle == h) {
+            c.rect.right = static_cast<int16_t>(c.rect.left + w);
+            c.rect.bottom = static_cast<int16_t>(c.rect.top + ht);
+            break;
+        }
+    });
+    reg("SetControlTitle", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0); std::string t = tb.mem_.readPString(tb.argU32(1));
+        for (auto& c : tb.controls_) if (c.handle == h) { c.title = t; tb.drawControl(c); break; }
+    });
+    reg("FindControl", [](PPCToolbox& tb) {
+        MacPoint pt = unpackPoint(tb.argU32(0)); uint32_t win = tb.argU32(1); uint32_t outH = tb.argU32(2);
+        if (outH) tb.mem_.write32(outH, 0u);
+        for (const auto& c : tb.controls_) {
+            if (c.visible && c.windowPtr == win && c.rect.contains(pt.h, pt.v)) {
+                if (outH) tb.mem_.write32(outH, c.handle);
+                tb.retI16(10); // inButton
+                return;
+            }
+        }
+        tb.retI16(0);
+    });
+
+    reg("InitDialogs", [](PPCToolbox&) {});
+    reg("NewDialog", [](PPCToolbox& tb) {
+        tb.retU32(tb.createDialogInternal(tb.argU32(0), tb.mem_.readRect(tb.argU32(1)),
+                  tb.mem_.readPString(tb.argU32(2)), tb.argBool(3), tb.argI16(4),
+                  tb.argBool(6), tb.argU32(7), tb.argU32(8), nullptr));
+    });
+    reg("NewColorDialog", handlerTable_["NewDialog"]);
+    reg("GetNewDialog", [](PPCToolbox& tb) {
+        int16_t id = tb.argI16(0); uint32_t storage = tb.argU32(1);
+        MacRect bounds = {80, 100, 260, 420}; int16_t procID = 1; bool vis = true, goAway = false;
+        uint32_t refCon = 0; int16_t ditlID = id; std::string title;
+        const std::vector<uint8_t>* rawDitl = nullptr;
+        if (auto* rf = tb.vfs_.appResourceFork()) {
+            if (const auto* e = rf->find(fourCC("DLOG"), id); e && e->data.size() >= 20u) {
+                const uint8_t* d = e->data.data();
+                bounds = {static_cast<int16_t>((d[0]<<8)|d[1]), static_cast<int16_t>((d[2]<<8)|d[3]),
+                          static_cast<int16_t>((d[4]<<8)|d[5]), static_cast<int16_t>((d[6]<<8)|d[7])};
+                procID = static_cast<int16_t>((d[8]<<8)|d[9]);
+                vis = d[10] != 0; goAway = d[12] != 0;
+                ditlID = static_cast<int16_t>((d[18]<<8)|d[19]);
+            }
+            if (const auto* de = rf->find(fourCC("DITL"), ditlID)) rawDitl = &de->data;
+        }
+        tb.retU32(tb.createDialogInternal(storage, bounds, title, vis, procID, goAway, refCon, 0u, rawDitl));
+    });
+    reg("DisposeDialog", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        tb.dialogs_.erase(std::remove_if(tb.dialogs_.begin(), tb.dialogs_.end(),
+            [p](const PPCDialog& d) { return d.ptr == p; }), tb.dialogs_.end());
+        tb.windows_.erase(std::remove_if(tb.windows_.begin(), tb.windows_.end(),
+            [p](const PPCWindow& w) { return w.ptr == p; }), tb.windows_.end());
+        tb.mem_.disposePtr(p);
+        tb.drawAppChrome();
+    });
+    reg("CloseDialog", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        tb.dialogs_.erase(std::remove_if(tb.dialogs_.begin(), tb.dialogs_.end(),
+            [p](const PPCDialog& d) { return d.ptr == p; }), tb.dialogs_.end());
+        tb.windows_.erase(std::remove_if(tb.windows_.begin(), tb.windows_.end(),
+            [p](const PPCWindow& w) { return w.ptr == p; }), tb.windows_.end());
+        tb.drawAppChrome();
+    });
+    reg("DrawDialog",   [](PPCToolbox& tb) { tb.drawDialog(tb.argU32(0)); });
+    reg("UpdateDialog", [](PPCToolbox& tb) { tb.drawDialog(tb.argU32(0)); });
+    reg("ModalDialog", [](PPCToolbox& tb) {
+        uint32_t filterUPP = tb.argU32(0);
+        uint32_t itemHitPtr = tb.argU32(1);
+        uint32_t dlgPtr = tb.dialogs_.empty() ? tb.currentPort_ : tb.dialogs_.back().ptr;
+        int16_t hitItem = 1;
+        uint32_t filterTVec = tb.resolveUPPToTVector(filterUPP);
+        if (filterTVec) {
+            uint32_t evtBuf = tb.mem_.newPtr(20u, true);
+            uint32_t itemOut = evtBuf + 16u;
+            tb.mem_.write16(itemOut, 1u);
+            tb.nextEventInternal(0xFFFFu, evtBuf, true);
+            uint32_t cbArgs[3] = {dlgPtr, evtBuf, itemOut};
+            uint32_t handled = tb.cpu_.callTVector(filterTVec, cbArgs, 3u);
+            if (handled & 0xFFu) hitItem = static_cast<int16_t>(tb.mem_.read16(itemOut));
+            tb.mem_.disposePtr(evtBuf);
+        }
+        if (itemHitPtr) tb.mem_.write16(itemHitPtr, static_cast<uint16_t>(hitItem));
+    });
+    reg("Alert",        [](PPCToolbox& tb) { tb.retI16(1); });
+    reg("StopAlert",    [](PPCToolbox& tb) { tb.retI16(1); });
+    reg("NoteAlert",    [](PPCToolbox& tb) { tb.retI16(1); });
+    reg("CautionAlert", [](PPCToolbox& tb) { tb.retI16(1); });
+    reg("ParamText", [](PPCToolbox& tb) {
+        for (uint32_t i = 0; i < 4u; ++i) {
+            uint32_t p = tb.argU32(i);
+            if (p) tb.paramText_[i] = tb.mem_.readPString(p);
+        }
+    });
+    reg("GetDialogItem", [](PPCToolbox& tb) {
+        auto* d = tb.findDialog(tb.argU32(0));
+        int16_t idx = tb.argI16(1);
+        if (d && idx >= 1 && static_cast<size_t>(idx) <= d->items.size()) {
+            const auto& it = d->items[static_cast<size_t>(idx - 1)];
+            if (tb.argU32(2)) tb.mem_.write16(tb.argU32(2), static_cast<uint16_t>(it.itemType));
+            if (tb.argU32(3)) tb.mem_.write32(tb.argU32(3), it.handle);
+            if (tb.argU32(4)) tb.mem_.writeRect(tb.argU32(4), it.box);
+        }
+    });
+    reg("GetDItem", handlerTable_["GetDialogItem"]);
+    reg("SetDialogItem", [](PPCToolbox& tb) {
+        auto* d = tb.findDialog(tb.argU32(0));
+        int16_t idx = tb.argI16(1);
+        if (d && idx >= 1 && static_cast<size_t>(idx) <= d->items.size()) {
+            auto& it = d->items[static_cast<size_t>(idx - 1)];
+            it.itemType = tb.argI16(2);
+            it.handle   = tb.argU32(3);
+            if (tb.argU32(4)) it.box = tb.mem_.readRect(tb.argU32(4));
+        }
+    });
+    reg("SetDItem", handlerTable_["SetDialogItem"]);
+    reg("GetDialogItemText", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0), out = tb.argU32(1);
+        std::string txt;
+        for (const auto& d : tb.dialogs_) {
+            for (const auto& it : d.items) {
+                if (it.handle == h) { txt = it.text; break; }
+            }
+        }
+        if (out) tb.mem_.writePString(out, txt);
+    });
+    reg("SetDialogItemText", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0); std::string txt = tb.mem_.readPString(tb.argU32(1));
+        for (auto& d : tb.dialogs_) {
+            for (auto& it : d.items) {
+                if (it.handle == h) { it.text = txt; break; }
+            }
+        }
+    });
+    reg("SelectDialogItemText", [](PPCToolbox&) {});
+
+    // TextEdit minimal functional stubs
+    reg("TEInit",     [](PPCToolbox&) {});
+    reg("TENew",      [](PPCToolbox& tb) { tb.retU32(tb.mem_.newHandle(104u, true)); });
+    reg("TEStyleNew", [](PPCToolbox& tb) { tb.retU32(tb.mem_.newHandle(104u, true)); });
+    reg("TEDispose",  [](PPCToolbox& tb) { tb.mem_.disposeHandle(tb.argU32(0)); });
+    reg("TESetText",  [](PPCToolbox& tb) {
+        uint32_t ptr = tb.argU32(0), len = tb.argU32(1), teH = tb.argU32(2);
+        uint32_t hText = tb.mem_.newHandle(len, true);
+        if (hText && len > 0u) tb.mem_.blockMove(ptr, tb.mem_.derefHandle(hText), len);
+        uint32_t te = tb.mem_.derefHandle(teH);
+        if (te) { tb.mem_.write32(te + 62u, hText); tb.mem_.write16(te + 60u, static_cast<uint16_t>(len)); }
+    });
+    reg("TEGetText",  [](PPCToolbox& tb) {
+        uint32_t te = tb.mem_.derefHandle(tb.argU32(0));
+        tb.retU32(te ? tb.mem_.read32(te + 62u) : 0u);
+    });
+    reg("TEActivate",    [](PPCToolbox&) {});
+    reg("TEDeactivate",  [](PPCToolbox&) {});
+    reg("TEIdle",        [](PPCToolbox&) {});
+    reg("TEUpdate",      [](PPCToolbox&) {});
+    reg("TECalText",     [](PPCToolbox&) {});
+    reg("TEScroll",      [](PPCToolbox&) {});
+    reg("TEAutoView",    [](PPCToolbox&) {});
+    reg("TESetSelect",   [](PPCToolbox&) {});
+    reg("TEInsert",      [](PPCToolbox&) {});
+    reg("TEStyleInsert", [](PPCToolbox&) {});
+    reg("TEDelete",      [](PPCToolbox&) {});
+    reg("TECopy",        [](PPCToolbox&) {});
+    reg("TEGetHeight",   [](PPCToolbox& tb) { tb.retI32(14); });
+    reg("TETextBox",     [](PPCToolbox& tb) {
+        uint32_t buf = tb.argU32(0); int32_t len = tb.argI32(1); MacRect box = tb.mem_.readRect(tb.argU32(2));
+        if (buf && len > 0) {
+            std::string s(static_cast<size_t>(std::min<int32_t>(len, 512)), '\0');
+            tb.mem_.readBytes(buf, &s[0], static_cast<uint32_t>(s.size()));
+            tb.qd_.drawStringAt(box.left, static_cast<int16_t>(box.top + 12), s);
+        }
+    });
+
+    // ---- File Manager (backed by MacVFS!) ----
+    reg("FindFolder", [](PPCToolbox& tb) {
+        int16_t outV = 0; int32_t outD = 0;
+        int16_t err = tb.vfs_.findFolder(tb.argI16(0), tb.argU32(1), tb.argBool(2), outV, outD);
+        if (err == 0) {
+            if (tb.argU32(3)) tb.mem_.write16(tb.argU32(3), static_cast<uint16_t>(outV));
+            if (tb.argU32(4)) tb.mem_.write32(tb.argU32(4), static_cast<uint32_t>(outD));
+        }
+        tb.retI16(err);
+    });
+    reg("FSMakeFSSpec", [](PPCToolbox& tb) {
+        int16_t vRef = tb.argI16(0);
+        int32_t dirID = tb.argI32(1);
+        std::string name = tb.mem_.readPString(tb.argU32(2));
+        uint32_t spec = tb.argU32(3);
+        int32_t parentId = dirID; std::string leaf;
+        int16_t err = tb.vfs_.resolveParentAndName(vRef, dirID, name, parentId, leaf);
+        if (spec) {
+            tb.mem_.write16(spec + 0u, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+            tb.mem_.write32(spec + 2u, static_cast<uint32_t>(parentId));
+            tb.mem_.writePString(spec + 6u, leaf, 63);
+        }
+        if (err == 0 && !tb.vfs_.resolveNode(MacVFS::DEFAULT_VREFNUM, parentId, leaf)) err = MacVFS::fnfErr;
+        tb.retI16(err);
+    });
+    reg("FSpCreate", [](PPCToolbox& tb) {
+        uint32_t spec = tb.argU32(0);
+        tb.retI16(tb.vfs_.createFile(static_cast<int16_t>(tb.mem_.read16(spec)),
+                  static_cast<int32_t>(tb.mem_.read32(spec + 2u)),
+                  tb.mem_.readPString(spec + 6u), tb.argU32(2), tb.argU32(1)));
+    });
+    reg("FSpOpenDF", [](PPCToolbox& tb) {
+        uint32_t spec = tb.argU32(0); int16_t ref = 0;
+        int16_t err = tb.vfs_.openFork(static_cast<int16_t>(tb.mem_.read16(spec)),
+                      static_cast<int32_t>(tb.mem_.read32(spec + 2u)),
+                      tb.mem_.readPString(spec + 6u), false, static_cast<uint8_t>(tb.argU32(1)), ref);
+        if (tb.argU32(2)) tb.mem_.write16(tb.argU32(2), static_cast<uint16_t>(ref));
+        tb.retI16(err);
+    });
+    reg("FSpOpenRF", [](PPCToolbox& tb) {
+        uint32_t spec = tb.argU32(0); int16_t ref = 0;
+        int16_t err = tb.vfs_.openFork(static_cast<int16_t>(tb.mem_.read16(spec)),
+                      static_cast<int32_t>(tb.mem_.read32(spec + 2u)),
+                      tb.mem_.readPString(spec + 6u), true, static_cast<uint8_t>(tb.argU32(1)), ref);
+        if (tb.argU32(2)) tb.mem_.write16(tb.argU32(2), static_cast<uint16_t>(ref));
+        tb.retI16(err);
+    });
+    reg("FSpDelete", [](PPCToolbox& tb) {
+        uint32_t spec = tb.argU32(0);
+        tb.retI16(tb.vfs_.deleteItem(static_cast<int16_t>(tb.mem_.read16(spec)),
+                  static_cast<int32_t>(tb.mem_.read32(spec + 2u)), tb.mem_.readPString(spec + 6u)));
+    });
+    reg("FSClose", [](PPCToolbox& tb) { tb.retI16(tb.vfs_.closeFork(tb.argI16(0))); });
+    reg("FSRead", [](PPCToolbox& tb) {
+        int16_t ref = tb.argI16(0); uint32_t cntPtr = tb.argU32(1), bufPtr = tb.argU32(2);
+        uint32_t req = cntPtr ? tb.mem_.read32(cntPtr) : 0u;
+        std::vector<uint8_t> tmp(req);
+        uint32_t act = 0, newPos = 0;
+        int16_t err = tb.vfs_.readFork(ref, tmp.data(), req, 0, 0, act, newPos);
+        if (act > 0u && bufPtr) tb.mem_.writeBytes(bufPtr, tmp.data(), act);
+        if (cntPtr) tb.mem_.write32(cntPtr, act);
+        tb.retI16(err);
+    });
+    reg("FSWrite", [](PPCToolbox& tb) {
+        int16_t ref = tb.argI16(0); uint32_t cntPtr = tb.argU32(1), bufPtr = tb.argU32(2);
+        uint32_t req = cntPtr ? tb.mem_.read32(cntPtr) : 0u;
+        std::vector<uint8_t> tmp(req);
+        if (req > 0u && bufPtr) tb.mem_.readBytes(bufPtr, tmp.data(), req);
+        uint32_t act = 0, newPos = 0;
+        int16_t err = tb.vfs_.writeFork(ref, tmp.data(), req, 0, 0, act, newPos);
+        if (cntPtr) tb.mem_.write32(cntPtr, act);
+        tb.retI16(err);
+    });
+    reg("GetEOF", [](PPCToolbox& tb) {
+        uint32_t eof = 0;
+        int16_t err = tb.vfs_.getEOF(tb.argI16(0), eof);
+        if (tb.argU32(1)) tb.mem_.write32(tb.argU32(1), eof);
+        tb.retI16(err);
+    });
+    reg("SetEOF", [](PPCToolbox& tb) { tb.retI16(tb.vfs_.setEOF(tb.argI16(0), tb.argU32(1))); });
+    reg("GetFPos", [](PPCToolbox& tb) {
+        uint32_t pos = 0;
+        int16_t err = tb.vfs_.getFPos(tb.argI16(0), pos);
+        if (tb.argU32(1)) tb.mem_.write32(tb.argU32(1), pos);
+        tb.retI16(err);
+    });
+    reg("SetFPos", [](PPCToolbox& tb) {
+        uint32_t newPos = 0;
+        tb.retI16(tb.vfs_.setFPos(tb.argI16(0), tb.argU16(1), tb.argI32(2), newPos));
+    });
+    reg("FSOpen", [](PPCToolbox& tb) {
+        int16_t ref = 0;
+        int16_t err = tb.vfs_.openFork(tb.argI16(1), tb.vfs_.curDirID(), tb.mem_.readPString(tb.argU32(0)), false, 3, ref);
+        if (tb.argU32(2)) tb.mem_.write16(tb.argU32(2), static_cast<uint16_t>(ref));
+        tb.retI16(err);
+    });
+    reg("FSDelete", [](PPCToolbox& tb) {
+        tb.retI16(tb.vfs_.deleteItem(tb.argI16(1), tb.vfs_.curDirID(), tb.mem_.readPString(tb.argU32(0))));
+    });
+    reg("Create", [](PPCToolbox& tb) {
+        tb.retI16(tb.vfs_.createFile(tb.argI16(1), tb.vfs_.curDirID(), tb.mem_.readPString(tb.argU32(0)), tb.argU32(3), tb.argU32(2)));
+    });
+    reg("GetVol", [](PPCToolbox& tb) {
+        if (tb.argU32(0)) tb.mem_.writePString(tb.argU32(0), tb.vfs_.volumeName());
+        if (tb.argU32(1)) tb.mem_.write16(tb.argU32(1), static_cast<uint16_t>(tb.vfs_.curVolRefNum()));
+        tb.retI16(0);
+    });
+    reg("FSpGetFInfo", [](PPCToolbox& tb) {
+        uint32_t spec = tb.argU32(0), fndr = tb.argU32(1);
+        auto* n = tb.vfs_.resolveNode(static_cast<int16_t>(tb.mem_.read16(spec)),
+                                      static_cast<int32_t>(tb.mem_.read32(spec + 2u)),
+                                      tb.mem_.readPString(spec + 6u));
+        if (!n) { tb.retI16(MacVFS::fnfErr); return; }
+        if (fndr) {
+            tb.mem_.zeroBytes(fndr, 16u);
+            tb.mem_.write32(fndr + 0u, n->fileType);
+            tb.mem_.write32(fndr + 4u, n->creator);
+            tb.mem_.write16(fndr + 8u, n->finderFlags);
+        }
+        tb.retI16(0);
+    });
+    reg("PBHGetVInfoSync", [](PPCToolbox& tb) {
+        uint32_t pb = tb.argU32(0);
+        if (pb) {
+            tb.mem_.write16(pb + 16u, 0u); // ioResult = noErr
+            uint32_t namePtr = tb.mem_.read32(pb + 18u);
+            if (namePtr) tb.mem_.writePString(namePtr, tb.vfs_.volumeName());
+            tb.mem_.write16(pb + 22u, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+            tb.mem_.write16(pb + 40u, 1024u);  // ioVNmAlBlks
+            tb.mem_.write32(pb + 42u, 4096u);  // ioVAlBlkSiz
+            tb.mem_.write16(pb + 54u, 512u);   // ioVFrBlk
+        }
+        tb.retI16(0);
+    });
+    reg("PBGetWDInfoSync", [](PPCToolbox& tb) {
+        uint32_t pb = tb.argU32(0);
+        if (pb) {
+            int16_t wd = static_cast<int16_t>(tb.mem_.read16(pb + 22u));
+            int16_t vRef = MacVFS::DEFAULT_VREFNUM; int32_t dirID = MacVFS::APP_DIR_ID; uint32_t procID = 0;
+            tb.vfs_.resolveWD(wd, vRef, dirID, &procID);
+            tb.mem_.write16(pb + 16u, 0u);
+            tb.mem_.write16(pb + 32u, static_cast<uint16_t>(vRef));
+            tb.mem_.write32(pb + 48u, static_cast<uint32_t>(dirID));
+            tb.mem_.write32(pb + 28u, procID);
+        }
+        tb.retI16(0);
+    });
+    reg("PBAllocateSync", [](PPCToolbox& tb) {
+        uint32_t pb = tb.argU32(0);
+        if (pb) {
+            uint32_t req = tb.mem_.read32(pb + 36u);
+            tb.mem_.write32(pb + 40u, req); // ioActCount = req
+            tb.mem_.write16(pb + 16u, 0u);
+        }
+        tb.retI16(0);
+    });
+    reg("PBAllocContigSync", handlerTable_["PBAllocateSync"]);
+    // Standard File dialogs (return cancelled cleanly so headless apps never stall)
+    reg("StandardGetFile", [](PPCToolbox& tb) { if (tb.argU32(3)) tb.mem_.write8(tb.argU32(3), 0u); });
+    reg("SFGetFile",       [](PPCToolbox& tb) { if (tb.argU32(6)) tb.mem_.write8(tb.argU32(6), 0u); });
+    reg("SFPutFile",       [](PPCToolbox& tb) { if (tb.argU32(4)) tb.mem_.write8(tb.argU32(4), 0u); });
+    reg("SFPGetFile",      [](PPCToolbox& tb) { if (tb.argU32(6)) tb.mem_.write8(tb.argU32(6), 0u); });
+    reg("SFPPutFile",      [](PPCToolbox& tb) { if (tb.argU32(4)) tb.mem_.write8(tb.argU32(4), 0u); });
+    // AppleEvents extra helpers + HFS WDs / HOpen / HCreate / HDelete / HGetFInfo / PB* / MIDI / MACE
+    reg("AECountItems",      [](PPCToolbox& tb) { if (tb.argU32(1)) tb.mem_.write32(tb.argU32(1), 0u); tb.retI16(0); });
+    reg("AEGetNthPtr",       [](PPCToolbox& tb) { tb.retI16(-1701); });
+    reg("AEGetParamDesc",    [](PPCToolbox& tb) { tb.retI16(-1701); });
+    reg("AEGetAttributePtr", [](PPCToolbox& tb) { tb.retI16(-1701); });
+    reg("AEDisposeDesc",     [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("HOpen", [](PPCToolbox& tb) {
+        int16_t ref = 0;
+        int16_t err = tb.vfs_.openFork(tb.argI16(0), tb.argI32(1), tb.mem_.readPString(tb.argU32(2)),
+                                       false, static_cast<uint8_t>(tb.argU32(3)), ref);
+        if (tb.argU32(4)) tb.mem_.write16(tb.argU32(4), static_cast<uint16_t>(ref));
+        tb.retI16(err);
+    });
+    reg("HCreate", [](PPCToolbox& tb) {
+        tb.retI16(tb.vfs_.createFile(tb.argI16(0), tb.argI32(1), tb.mem_.readPString(tb.argU32(2)),
+                                     tb.argU32(4), tb.argU32(3)));
+    });
+    reg("HDelete", [](PPCToolbox& tb) {
+        tb.retI16(tb.vfs_.deleteItem(tb.argI16(0), tb.argI32(1), tb.mem_.readPString(tb.argU32(2))));
+    });
+    reg("HGetFInfo", [](PPCToolbox& tb) {
+        auto* n = tb.vfs_.resolveNode(tb.argI16(0), tb.argI32(1), tb.mem_.readPString(tb.argU32(2)));
+        if (!n) { tb.retI16(MacVFS::fnfErr); return; }
+        uint32_t fndr = tb.argU32(3);
+        if (fndr) {
+            tb.mem_.zeroBytes(fndr, 16u);
+            tb.mem_.write32(fndr + 0u, n->fileType);
+            tb.mem_.write32(fndr + 4u, n->creator);
+            tb.mem_.write16(fndr + 8u, n->finderFlags);
+        }
+        tb.retI16(0);
+    });
+    reg("OpenWD", [](PPCToolbox& tb) {
+        int16_t wd = 0;
+        int16_t err = tb.vfs_.openWD(tb.argI16(0), tb.argI32(1), tb.argU32(2), wd);
+        if (tb.argU32(3)) tb.mem_.write16(tb.argU32(3), static_cast<uint16_t>(wd));
+        tb.retI16(err);
+    });
+    reg("CloseWD",   [](PPCToolbox& tb) { tb.retI16(tb.vfs_.closeWD(tb.argI16(0))); });
+    reg("GetWDInfo", [](PPCToolbox& tb) {
+        int16_t vRef = MacVFS::DEFAULT_VREFNUM; int32_t dirID = MacVFS::APP_DIR_ID; uint32_t procID = 0;
+        bool ok = tb.vfs_.resolveWD(tb.argI16(0), vRef, dirID, &procID);
+        if (tb.argU32(1)) tb.mem_.write16(tb.argU32(1), static_cast<uint16_t>(vRef));
+        if (tb.argU32(2)) tb.mem_.write32(tb.argU32(2), static_cast<uint32_t>(dirID));
+        if (tb.argU32(3)) tb.mem_.write32(tb.argU32(3), procID);
+        tb.retI16(ok ? 0 : MacVFS::nsvErr);
+    });
+    reg("PBOpenWDSync", [](PPCToolbox& tb) {
+        uint32_t pb = tb.argU32(0);
+        if (!pb) { tb.retI16(-50); return; }
+        int16_t vRef  = static_cast<int16_t>(tb.mem_.read16(pb + 22u));
+        int32_t dirID = static_cast<int32_t>(tb.mem_.read32(pb + 48u));
+        uint32_t namePtr = tb.mem_.read32(pb + 18u);
+        std::string name = namePtr ? tb.mem_.readPString(namePtr) : "";
+        if (!name.empty()) {
+            const MacVFS::VfsNode* n = tb.vfs_.resolveNode(vRef, dirID, name);
+            if (n && n->isDir) {
+                dirID = n->id;
+                vRef  = MacVFS::DEFAULT_VREFNUM;
+            }
+        }
+        int16_t wd = 0;
+        int16_t err = tb.vfs_.openWD(vRef, dirID, tb.mem_.read32(pb + 28u), wd);
+        tb.mem_.write16(pb + 16u, static_cast<uint16_t>(err));
+        if (err == 0) tb.mem_.write16(pb + 22u, static_cast<uint16_t>(wd));
+        tb.retI16(err);
+    });
+    reg("PBCloseWDSync", [](PPCToolbox& tb) {
+        uint32_t pb = tb.argU32(0);
+        int16_t err = pb ? tb.vfs_.closeWD(static_cast<int16_t>(tb.mem_.read16(pb + 22u))) : -50;
+        if (pb) tb.mem_.write16(pb + 16u, static_cast<uint16_t>(err));
+        tb.retI16(err);
+    });
+    reg("PBDirCreateSync", [](PPCToolbox& tb) {
+        uint32_t pb = tb.argU32(0);
+        if (!pb) { tb.retI16(-50); return; }
+        uint32_t namePtr = tb.mem_.read32(pb + 18u);
+        int32_t newDirId = 0;
+        int16_t err = tb.vfs_.createDir(static_cast<int16_t>(tb.mem_.read16(pb + 22u)),
+                                        static_cast<int32_t>(tb.mem_.read32(pb + 48u)),
+                                        namePtr ? tb.mem_.readPString(namePtr) : "", newDirId);
+        tb.mem_.write16(pb + 16u, static_cast<uint16_t>(err));
+        tb.mem_.write32(pb + 48u, static_cast<uint32_t>(newDirId));
+        tb.retI16(err);
+    });
+    reg("PBGetCatInfoSync", [](PPCToolbox& tb) {
+        uint32_t pb = tb.argU32(0);
+        if (!pb) { tb.retI16(-50); return; }
+        int16_t origVRef = static_cast<int16_t>(tb.mem_.read16(pb + 22u));
+        M68kCPU bridgeCpu(tb.mem_);
+        bridgeCpu.d[0] = 0x0009u; // _HFSDispatch GetCatInfo
+        bridgeCpu.a[0] = pb;
+        tb.vfs_.handleOSTrap(0xA260u, bridgeCpu, tb.mem_);
+        // Preserve Working Directory refNum in ioVRefNum across indexed directory scans!
+        if (origVRef < -1) tb.mem_.write16(pb + 22u, static_cast<uint16_t>(origVRef));
+        tb.retI16(static_cast<int16_t>(bridgeCpu.d[0] & 0xFFFFu));
+    });
+    reg("MIDISignIn",     [](PPCToolbox& tb) { tb.retI16(-250); }); // midiNoClientErr -> game cleanly skips MIDI!
+    reg("MIDISignOut",    [](PPCToolbox&) {});
+    reg("MIDIAddPort",    [](PPCToolbox& tb) { tb.retI16(-250); });
+    reg("MIDIRemovePort", [](PPCToolbox&) {});
+    reg("Exp1to3", [](PPCToolbox& tb) {
+        // MACE 3:1 expansion: write silent 0x80 PCM bytes cleanly into dstBuffer
+        uint32_t dst = tb.argU32(1), cnt = tb.argU32(2);
+        if (dst && cnt > 0u) {
+            uint32_t outBytes = cnt * 6u;
+            for (uint32_t i = 0; i < outBytes; ++i) tb.mem_.write8(dst + i, 0x80u);
+        }
+    });
+    reg("Exp1to6", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(1), cnt = tb.argU32(2);
+        if (dst && cnt > 0u) {
+            uint32_t outBytes = cnt * 6u;
+            for (uint32_t i = 0; i < outBytes; ++i) tb.mem_.write8(dst + i, 0x80u);
+        }
+    });
+
+    // ---- Sound Manager (backed by MacAudio!) ----
+    reg("SndNewChannel", [](PPCToolbox& tb) {
+        uint32_t chPtrOut = tb.argU32(0);
+        uint32_t userRoutine = tb.argU32(3);
+        uint32_t ch = (chPtrOut && tb.mem_.read32(chPtrOut)) ? tb.mem_.read32(chPtrOut) : tb.mem_.newPtr(128u, true);
+        if (chPtrOut) tb.mem_.write32(chPtrOut, ch);
+        tb.sndChannels_[ch] = tb.nextSndChannelId_++;
+        if (userRoutine) tb.sndCallbacks_[ch] = userRoutine;
+        tb.retI16(0);
+    });
+    reg("SndDisposeChannel", [](PPCToolbox& tb) {
+        uint32_t ch = tb.argU32(0);
+        tb.doubleBufStreams_.erase(ch);
+        tb.sndCallbacks_.erase(ch);
+        auto it = tb.sndChannels_.find(ch);
+        if (it != tb.sndChannels_.end()) {
+            if (tb.audio_) tb.audio_->stopChannel(it->second);
+            tb.sndChannels_.erase(it);
+        }
+        tb.retI16(0);
+    });
+    reg("SndPlay", [](PPCToolbox& tb) {
+        uint32_t ch = tb.argU32(0), sndH = tb.argU32(1);
+        if (tb.audio_ && sndH) {
+            uint32_t sz = tb.mem_.getHandleSize(sndH), p = tb.mem_.derefHandle(sndH);
+            if (p && sz > 0u) {
+                std::vector<uint8_t> raw(sz);
+                tb.mem_.readBytes(p, raw.data(), sz);
+                int chId = tb.sndChannels_.count(ch) ? tb.sndChannels_[ch] : 0;
+                tb.audio_->playSndResource(raw.data(), raw.size(), chId);
+            }
+        }
+        tb.retI16(0);
+    });
+    reg("SndPlayDoubleBuffer", [](PPCToolbox& tb) {
+        uint32_t ch = tb.argU32(0), params = tb.argU32(1);
+        if (!params) { tb.retI16(-50); return; }
+        int chId = 0;
+        auto it = tb.sndChannels_.find(ch);
+        if (it != tb.sndChannels_.end()) {
+            chId = it->second;
+        } else {
+            chId = tb.nextSndChannelId_++;
+            tb.sndChannels_[ch] = chId;
+        }
+        PPCDoubleBufStream s;
+        s.chanPtr       = ch;
+        s.channelId     = chId;
+        s.numChannels   = std::max(1, static_cast<int>(static_cast<int16_t>(tb.mem_.read16(params + 0u))));
+        s.sampleSize    = (tb.mem_.read16(params + 2u) == 16u) ? 16 : 8;
+        uint32_t rateFx = tb.mem_.read32(params + 8u);
+        s.sampleRate    = rateFx ? (static_cast<double>(rateFx) / 65536.0) : 22254.54545;
+        s.bufPtr[0]     = tb.mem_.read32(params + 12u);
+        s.bufPtr[1]     = tb.mem_.read32(params + 16u);
+        s.doubleBackUPP = tb.mem_.read32(params + 20u);
+        s.curBuf        = 0;
+        s.active        = (s.bufPtr[0] != 0u || s.bufPtr[1] != 0u);
+        if (tb.audio_) tb.audio_->stopStream(chId);
+        tb.doubleBufStreams_[ch] = s;
+        if (s.active) tb.pumpDoubleBufferStream(tb.doubleBufStreams_[ch]);
+        tb.retI16(0);
+    });
+    reg("SndDoCommand", [](PPCToolbox& tb) {
+        uint32_t ch = tb.argU32(0), cmdPtr = tb.argU32(1);
+        if (cmdPtr) {
+            uint16_t cmd = tb.mem_.read16(cmdPtr) & 0x7FFFu;
+            uint16_t p1  = tb.mem_.read16(cmdPtr + 2u);
+            uint32_t p2  = tb.mem_.read32(cmdPtr + 4u);
+            int chId = tb.sndChannels_.count(ch) ? tb.sndChannels_[ch] : 0;
+            if ((cmd == 80u || cmd == 81u) && p2 && tb.audio_) { // soundCmd / bufferCmd
+                uint32_t samplePtr = tb.mem_.read32(p2);
+                uint32_t f1        = tb.mem_.read32(p2 + 4u);
+                uint8_t  encode    = tb.mem_.read8(p2 + 20u);
+                if (encode == 0xFFu) { // extSH (64-byte header)
+                    uint32_t nCh   = std::max<uint32_t>(1u, f1);
+                    uint32_t nFrm  = tb.mem_.read32(p2 + 22u);
+                    uint16_t bits  = tb.mem_.read16(p2 + 48u);
+                    uint32_t bSize = nFrm * nCh * (bits == 16u ? 2u : 1u);
+                    if (bSize > 0u && bSize <= 4u * 1024u * 1024u) {
+                        std::vector<uint8_t> full(64u + bSize);
+                        tb.mem_.readBytes(p2, full.data(), 64u);
+                        full[0] = full[1] = full[2] = full[3] = 0; // inline sample data
+                        uint32_t dataSrc = samplePtr ? samplePtr : (p2 + 64u);
+                        tb.mem_.readBytes(dataSrc, full.data() + 64u, bSize);
+                        tb.audio_->playSoundHeader(full.data(), full.size(), chId);
+                    }
+                } else if (encode == 0xFEu) { // cmpSH (64-byte header)
+                    uint32_t nCh  = std::max<uint32_t>(1u, f1);
+                    uint32_t nFrm = tb.mem_.read32(p2 + 22u);
+                    uint32_t bSize = std::min<uint32_t>(nFrm * nCh * 2u, 4u * 1024u * 1024u);
+                    if (bSize > 0u) {
+                        std::vector<uint8_t> full(64u + bSize);
+                        tb.mem_.readBytes(p2, full.data(), 64u);
+                        full[0] = full[1] = full[2] = full[3] = 0;
+                        uint32_t dataSrc = samplePtr ? samplePtr : (p2 + 64u);
+                        tb.mem_.readBytes(dataSrc, full.data() + 64u, bSize);
+                        tb.audio_->playSoundHeader(full.data(), full.size(), chId);
+                    }
+                } else if (f1 > 0u && f1 <= 4u * 1024u * 1024u) { // stdSH (22-byte header)
+                    std::vector<uint8_t> full(22u + f1);
+                    tb.mem_.readBytes(p2, full.data(), 22u);
+                    full[0] = full[1] = full[2] = full[3] = 0;
+                    uint32_t dataSrc = samplePtr ? samplePtr : (p2 + 22u);
+                    tb.mem_.readBytes(dataSrc, full.data() + 22u, f1);
+                    tb.audio_->playSoundHeader(full.data(), full.size(), chId);
+                }
+            } else if (cmd == 3u || cmd == 4u) { // flushCmd / quietCmd
+                auto dit = tb.doubleBufStreams_.find(ch);
+                if (dit != tb.doubleBufStreams_.end()) dit->second.active = false;
+                if (tb.audio_) tb.audio_->stopChannel(chId);
+            } else if (cmd == 43u && tb.audio_) { // ampCmd (param1 = 0..255)
+                tb.audio_->setChannelVolume(chId, static_cast<float>(std::min<uint16_t>(p1, 255u)) / 255.0f);
+            } else if (cmd == 46u && tb.audio_) { // volumeCmd (param2 = (right16<<16)|left16, 0x100=1.0)
+                float l = static_cast<float>(p2 & 0xFFFFu) / 256.0f;
+                float r = static_cast<float>((p2 >> 16) & 0xFFFFu) / 256.0f;
+                tb.audio_->setChannelVolume(chId, std::min(1.5f, 0.5f * (l + r)));
+            } else if (cmd == 13u) { // callBackCmd
+                auto cit = tb.sndCallbacks_.find(ch);
+                if (cit != tb.sndCallbacks_.end()) {
+                    uint32_t tvec = tb.resolveUPPToTVector(cit->second);
+                    if (tvec) {
+                        uint32_t cbArgs[2] = {ch, cmdPtr};
+                        tb.cpu_.callTVector(tvec, cbArgs, 2u, 1000000u);
+                    }
+                }
+            }
+        }
+        tb.retI16(0);
+    });
+    reg("SndDoImmediate", handlerTable_["SndDoCommand"]);
+    reg("SndChannelStatus", [](PPCToolbox& tb) {
+        uint32_t ch = tb.argU32(0), statusPtr = tb.argU32(2);
+        if (statusPtr) {
+            tb.mem_.zeroBytes(statusPtr, 24u);
+            int chId = tb.sndChannels_.count(ch) ? tb.sndChannels_[ch] : 0;
+            bool busy = tb.audio_ ? tb.audio_->isChannelBusy(chId) : false;
+            auto dit = tb.doubleBufStreams_.find(ch);
+            if (dit != tb.doubleBufStreams_.end() && dit->second.active) busy = true;
+            tb.mem_.write8(statusPtr + 16u, busy ? 1u : 0u);
+        }
+        tb.retI16(0);
+    });
+    reg("SndSoundManagerVersion", [](PPCToolbox& tb) { tb.retU32(0x03208000u); }); // 3.2
+    reg("GetDefaultOutputVolume", [](PPCToolbox& tb) { if (tb.argU32(0)) tb.mem_.write32(tb.argU32(0), tb.outputVolume_); tb.retI16(0); });
+    reg("SetDefaultOutputVolume", [](PPCToolbox& tb) { tb.outputVolume_ = tb.argU32(0); tb.retI16(0); });
+
+    // ---- DrawSprocket / Appearance / AppleEvents / CFM ----
+    reg("RegisterAppearanceClient",   [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("UnregisterAppearanceClient", [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("AEInstallEventHandler", [](PPCToolbox& tb) {
+        uint32_t evClass = tb.argU32(0), evID = tb.argU32(1);
+        uint64_t k = (static_cast<uint64_t>(evClass) << 32) | evID;
+        tb.aeHandlers_[k] = {tb.argU32(2), tb.argU32(3)};
+        // System 7 automatically sends the initial 'aevt'/'oapp' HighLevelEvent once registered!
+        if (evClass == fourCC("aevt") && evID == fourCC("oapp") && !tb.oappPosted_) {
+            tb.oappPosted_ = true;
+            PPCEvent ev;
+            ev.what    = 23; // kHighLevelEvent
+            ev.message = evClass;
+            ev.when    = tb.ticks_;
+            ev.where   = {static_cast<int16_t>((evID >> 16) & 0xFFFFu), static_cast<int16_t>(evID & 0xFFFFu)};
+            ev.modifiers = 0x0080;
+            tb.events_.push_front(ev);
+        }
+        tb.retI16(0);
+    });
+    reg("AERemoveEventHandler", [](PPCToolbox& tb) {
+        uint64_t k = (static_cast<uint64_t>(tb.argU32(0)) << 32) | tb.argU32(1);
+        tb.aeHandlers_.erase(k);
+        tb.retI16(0);
+    });
+    reg("AEProcessAppleEvent", [](PPCToolbox& tb) {
+        uint32_t evtPtr = tb.argU32(0);
+        if (!evtPtr) { tb.retI16(-1708); return; }
+        uint32_t evClass = tb.mem_.read32(evtPtr + 2u);
+        uint32_t evID    = (static_cast<uint32_t>(tb.mem_.read16(evtPtr + 10u)) << 16) |
+                            static_cast<uint32_t>(tb.mem_.read16(evtPtr + 12u));
+        uint64_t k = (static_cast<uint64_t>(evClass) << 32) | evID;
+        auto it = tb.aeHandlers_.find(k);
+        if (it == tb.aeHandlers_.end()) { tb.retI16(-1708); return; } // errAEEventNotHandled
+        uint32_t tvec = tb.resolveUPPToTVector(it->second.first);
+        if (!tvec) { tb.retI16(-1708); return; }
+        uint32_t aeBuf = tb.mem_.newPtr(32u, true);
+        uint32_t replyBuf = aeBuf + 16u;
+        tb.mem_.write32(aeBuf + 0u, fourCC("aevt"));
+        uint32_t cbArgs[3] = {aeBuf, replyBuf, it->second.second};
+        int16_t err = static_cast<int16_t>(tb.cpu_.callTVector(tvec, cbArgs, 3u));
+        tb.mem_.disposePtr(aeBuf);
+        tb.retI16(err);
+    });
+    reg("DSpStartup",  [](PPCToolbox& tb) { tb.retI32(0); });
+    reg("DSpShutdown", [](PPCToolbox& tb) { tb.retI32(0); });
+    reg("DSpFindBestContext", [](PPCToolbox& tb) {
+        if (!tb.dspContextPtr_) tb.dspContextPtr_ = tb.mem_.newPtr(64u, true);
+        if (tb.argU32(1)) tb.mem_.write32(tb.argU32(1), tb.dspContextPtr_);
+        tb.retI32(0);
+    });
+    reg("DSpContext_Reserve", [](PPCToolbox& tb) { tb.retI32(0); });
+    reg("DSpContext_Release", [](PPCToolbox& tb) { tb.retI32(0); });
+    reg("DSpContext_SetState",[](PPCToolbox& tb) { tb.dspState_ = tb.argU32(1); tb.retI32(0); });
+    reg("DSpContext_GetState",[](PPCToolbox& tb) { if (tb.argU32(1)) tb.mem_.write32(tb.argU32(1), tb.dspState_); tb.retI32(0); });
+    reg("DSpContext_GetBackBuffer", [](PPCToolbox& tb) {
+        if (tb.argU32(2)) tb.mem_.write32(tb.argU32(2), tb.screenPort_);
+        tb.retI32(0);
+    });
+    reg("DSpContext_SwapBuffers", [](PPCToolbox& tb) { tb.mem_.markVramDirty(); tb.retI32(0); });
+    reg("DSpContext_FadeGamma",   [](PPCToolbox& tb) { tb.retI32(0); });
+    reg("DSpContext_FadeGammaOut",[](PPCToolbox& tb) { tb.retI32(0); });
+    reg("DSpContext_FadeGammaIn", [](PPCToolbox& tb) { tb.retI32(0); });
+    reg("GetSharedLibrary", [](PPCToolbox& tb) {
+        if (tb.argU32(3)) tb.mem_.write32(tb.argU32(3), 1u); // connID
+        if (tb.argU32(4)) tb.mem_.write32(tb.argU32(4), 0u); // mainAddr
+        tb.retI16(0);
+    });
+    reg("FindSymbol", [](PPCToolbox& tb) {
+        std::string sym = tb.mem_.readPString(tb.argU32(1));
+        uint32_t tvec = 0;
+        tb.registerImportStub("DynamicCFM", sym, nullptr, &tvec);
+        if (tb.argU32(2)) tb.mem_.write32(tb.argU32(2), tvec);
+        if (tb.argU32(3)) tb.mem_.write8(tb.argU32(3), kPEFTVectorSymbol);
+        tb.retI16(0);
+    });
+    reg("CloseConnection", [](PPCToolbox& tb) { tb.retI16(0); });
+}
+
+// =========================================================================
+// 2. StdCLib / MSL_C / C++ Runtime
+// =========================================================================
+void PPCToolbox::registerStdCLibHandlers() {
+    auto reg = [&](const char* name, HandlerFn fn) { handlerTable_[name] = fn; };
+
+    // Memory allocation & ops
+    reg("malloc", [](PPCToolbox& tb) {
+        uint32_t sz = tb.argU32(0);
+        uint32_t p = tb.mem_.newPtr(sz ? sz : 1u, false);
+        if (p) tb.mallocSizes_[p] = sz;
+        tb.retU32(p);
+    });
+    reg("calloc", [](PPCToolbox& tb) {
+        uint32_t total = tb.argU32(0) * tb.argU32(1);
+        uint32_t p = tb.mem_.newPtr(total ? total : 1u, true);
+        if (p) tb.mallocSizes_[p] = total;
+        tb.retU32(p);
+    });
+    reg("realloc", [](PPCToolbox& tb) {
+        uint32_t oldP = tb.argU32(0), newSz = tb.argU32(1);
+        if (!oldP) {
+            uint32_t p = tb.mem_.newPtr(newSz ? newSz : 1u, false);
+            if (p) tb.mallocSizes_[p] = newSz;
+            tb.retU32(p);
+            return;
+        }
+        if (newSz == 0u) {
+            tb.mallocSizes_.erase(oldP);
+            tb.mem_.disposePtr(oldP);
+            tb.retU32(0u);
+            return;
+        }
+        uint32_t oldSz = tb.mallocSizes_.count(oldP) ? tb.mallocSizes_[oldP] : tb.mem_.getPtrSize(oldP);
+        uint32_t newP = tb.mem_.newPtr(newSz, false);
+        if (!newP) { tb.retU32(0u); return; }
+        uint32_t copyLen = std::min(oldSz, newSz);
+        if (copyLen > 0u) tb.mem_.blockMove(oldP, newP, copyLen);
+        tb.mallocSizes_.erase(oldP);
+        tb.mem_.disposePtr(oldP);
+        tb.mallocSizes_[newP] = newSz;
+        tb.retU32(newP);
+    });
+    reg("free", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        if (p) { tb.mallocSizes_.erase(p); tb.mem_.disposePtr(p); }
+    });
+    reg("__nw__FUl",  handlerTable_["malloc"]);
+    reg("__nwa__FUl", handlerTable_["malloc"]);
+    reg("__dl__FPv",  handlerTable_["free"]);
+    reg("__dla__FPv", handlerTable_["free"]);
+    reg("memcpy", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0), src = tb.argU32(1), n = tb.argU32(2);
+        if (n > 0u) tb.mem_.blockMove(src, dst, n);
+        tb.retU32(dst);
+    });
+    reg("memmove", handlerTable_["memcpy"]);
+    reg("bcopy", [](PPCToolbox& tb) {
+        uint32_t src = tb.argU32(0), dst = tb.argU32(1), n = tb.argU32(2);
+        if (n > 0u) tb.mem_.blockMove(src, dst, n);
+    });
+    reg("memset", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0);
+        uint8_t  val = static_cast<uint8_t>(tb.argU32(1));
+        uint32_t n   = tb.argU32(2);
+        if (val == 0u) {
+            tb.mem_.zeroBytes(dst, n);
+        } else {
+            uint32_t a = dst & 0x00FFFFFFu;
+            if (a < RAM_SIZE && a + n <= RAM_SIZE) {
+                std::memset(tb.mem_.rawRam() + a, val, n);
+            } else {
+                for (uint32_t i = 0; i < n; ++i) tb.mem_.write8(dst + i, val);
+            }
+        }
+        tb.retU32(dst);
+    });
+    reg("bzero", [](PPCToolbox& tb) { tb.mem_.zeroBytes(tb.argU32(0), tb.argU32(1)); });
+    reg("memcmp", [](PPCToolbox& tb) {
+        uint32_t p1 = tb.argU32(0), p2 = tb.argU32(1), n = tb.argU32(2);
+        for (uint32_t i = 0; i < n; ++i) {
+            int d = static_cast<int>(tb.mem_.read8(p1 + i)) - static_cast<int>(tb.mem_.read8(p2 + i));
+            if (d != 0) { tb.retI32(d); return; }
+        }
+        tb.retI32(0);
+    });
+    reg("bcmp", handlerTable_["memcmp"]);
+    reg("memchr", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0); uint8_t c = static_cast<uint8_t>(tb.argU32(1)); uint32_t n = tb.argU32(2);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (tb.mem_.read8(p + i) == c) { tb.retU32(p + i); return; }
+        }
+        tb.retU32(0u);
+    });
+
+    // Strings
+    reg("strlen", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0), n = 0;
+        if (p) { while (tb.mem_.read8(p + n) != 0u) ++n; }
+        tb.retU32(n);
+    });
+    reg("strnlen", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0), maxN = tb.argU32(1), n = 0;
+        if (p) { while (n < maxN && tb.mem_.read8(p + n) != 0u) ++n; }
+        tb.retU32(n);
+    });
+    reg("strcpy", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0), src = tb.argU32(1), i = 0;
+        while (true) {
+            uint8_t c = tb.mem_.read8(src + i);
+            tb.mem_.write8(dst + i, c);
+            if (c == 0u) break;
+            ++i;
+        }
+        tb.retU32(dst);
+    });
+    reg("strncpy", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0), src = tb.argU32(1), n = tb.argU32(2), i = 0;
+        for (; i < n; ++i) {
+            uint8_t c = tb.mem_.read8(src + i);
+            tb.mem_.write8(dst + i, c);
+            if (c == 0u) { ++i; break; }
+        }
+        for (; i < n; ++i) tb.mem_.write8(dst + i, 0u);
+        tb.retU32(dst);
+    });
+    reg("strcat", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0), src = tb.argU32(1), d = 0, s = 0;
+        while (tb.mem_.read8(dst + d) != 0u) ++d;
+        while (true) {
+            uint8_t c = tb.mem_.read8(src + s);
+            tb.mem_.write8(dst + d + s, c);
+            if (c == 0u) break;
+            ++s;
+        }
+        tb.retU32(dst);
+    });
+    reg("strncat", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0), src = tb.argU32(1), n = tb.argU32(2), d = 0, s = 0;
+        while (tb.mem_.read8(dst + d) != 0u) ++d;
+        for (; s < n; ++s) {
+            uint8_t c = tb.mem_.read8(src + s);
+            if (c == 0u) break;
+            tb.mem_.write8(dst + d + s, c);
+        }
+        tb.mem_.write8(dst + d + s, 0u);
+        tb.retU32(dst);
+    });
+    reg("strcmp", [](PPCToolbox& tb) {
+        uint32_t p1 = tb.argU32(0), p2 = tb.argU32(1), i = 0;
+        while (true) {
+            uint8_t c1 = tb.mem_.read8(p1 + i), c2 = tb.mem_.read8(p2 + i);
+            if (c1 != c2 || c1 == 0u) { tb.retI32(static_cast<int>(c1) - static_cast<int>(c2)); return; }
+            ++i;
+        }
+    });
+    reg("strncmp", [](PPCToolbox& tb) {
+        uint32_t p1 = tb.argU32(0), p2 = tb.argU32(1), n = tb.argU32(2);
+        for (uint32_t i = 0; i < n; ++i) {
+            uint8_t c1 = tb.mem_.read8(p1 + i), c2 = tb.mem_.read8(p2 + i);
+            if (c1 != c2 || c1 == 0u) { tb.retI32(static_cast<int>(c1) - static_cast<int>(c2)); return; }
+        }
+        tb.retI32(0);
+    });
+    reg("strcasecmp", [](PPCToolbox& tb) {
+        uint32_t p1 = tb.argU32(0), p2 = tb.argU32(1), i = 0;
+        while (true) {
+            int c1 = std::tolower(tb.mem_.read8(p1 + i)), c2 = std::tolower(tb.mem_.read8(p2 + i));
+            if (c1 != c2 || c1 == 0) { tb.retI32(c1 - c2); return; }
+            ++i;
+        }
+    });
+    reg("strchr", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0); uint8_t target = static_cast<uint8_t>(tb.argU32(1));
+        for (uint32_t i = 0; ; ++i) {
+            uint8_t c = tb.mem_.read8(p + i);
+            if (c == target) { tb.retU32(p + i); return; }
+            if (c == 0u) { tb.retU32(0u); return; }
+        }
+    });
+    reg("strrchr", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0), found = 0u; uint8_t target = static_cast<uint8_t>(tb.argU32(1));
+        for (uint32_t i = 0; ; ++i) {
+            uint8_t c = tb.mem_.read8(p + i);
+            if (c == target) found = p + i;
+            if (c == 0u) break;
+        }
+        tb.retU32(found);
+    });
+    reg("strstr", [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0), n = tb.argU32(1);
+        std::string hs = tb.readCString(h), ns = tb.readCString(n);
+        size_t pos = hs.find(ns);
+        tb.retU32(pos == std::string::npos ? 0u : (h + static_cast<uint32_t>(pos)));
+    });
+    reg("strdup", [](PPCToolbox& tb) {
+        std::string s = tb.readCString(tb.argU32(0));
+        uint32_t p = tb.mem_.newPtr(static_cast<uint32_t>(s.size() + 1u), false);
+        if (p) tb.writeCString(p, s);
+        tb.retU32(p);
+    });
+    reg("p2cstr", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        std::string s = tb.mem_.readPString(p);
+        tb.writeCString(p, s);
+        tb.retU32(p);
+    });
+    reg("c2pstr", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        std::string s = tb.readCString(p, 255u);
+        tb.mem_.writePString(p, s);
+        tb.retU32(p);
+    });
+    reg("CopyPascalStringToC", [](PPCToolbox& tb) { tb.writeCString(tb.argU32(1), tb.mem_.readPString(tb.argU32(0))); });
+    reg("CopyCStringToPascal", [](PPCToolbox& tb) { tb.mem_.writePString(tb.argU32(1), tb.readCString(tb.argU32(0), 255u)); });
+
+    // Formatted I/O & string conversions
+    reg("sprintf", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0);
+        std::string fmt = tb.readCString(tb.argU32(1));
+        char buf[4096];
+        int n = tb.formatPrintf(buf, sizeof(buf), fmt, 2u, 0u, false);
+        if (dst) tb.writeCString(dst, std::string(buf));
+        tb.retI32(n);
+    });
+    reg("snprintf", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0), cap = tb.argU32(1);
+        std::string fmt = tb.readCString(tb.argU32(2));
+        char buf[4096];
+        int n = tb.formatPrintf(buf, sizeof(buf), fmt, 3u, 0u, false);
+        if (dst && cap > 0u) tb.writeCString(dst, std::string(buf), cap);
+        tb.retI32(n);
+    });
+    reg("vsprintf", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0);
+        std::string fmt = tb.readCString(tb.argU32(1));
+        char buf[4096];
+        int n = tb.formatPrintf(buf, sizeof(buf), fmt, 0u, tb.argU32(2), true);
+        if (dst) tb.writeCString(dst, std::string(buf));
+        tb.retI32(n);
+    });
+    reg("vsnprintf", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0), cap = tb.argU32(1);
+        std::string fmt = tb.readCString(tb.argU32(2));
+        char buf[4096];
+        int n = tb.formatPrintf(buf, sizeof(buf), fmt, 0u, tb.argU32(3), true);
+        if (dst && cap > 0u) tb.writeCString(dst, std::string(buf), cap);
+        tb.retI32(n);
+    });
+    reg("printf", [](PPCToolbox& tb) {
+        std::string fmt = tb.readCString(tb.argU32(0));
+        char buf[4096];
+        int n = tb.formatPrintf(buf, sizeof(buf), fmt, 1u, 0u, false);
+        tb.stdoutBuf_ += buf;
+        tb.retI32(n);
+    });
+    reg("fprintf", [](PPCToolbox& tb) {
+        std::string fmt = tb.readCString(tb.argU32(1));
+        char buf[4096];
+        int n = tb.formatPrintf(buf, sizeof(buf), fmt, 2u, 0u, false);
+        auto* f = tb.findStdioFile(tb.argU32(0));
+        if (f && f->writable) {
+            if (f->isMemory) {
+                size_t len = std::strlen(buf);
+                if (f->memPos + len > f->memBuf.size()) f->memBuf.resize(f->memPos + len);
+                std::memcpy(f->memBuf.data() + f->memPos, buf, len);
+                f->memPos += static_cast<uint32_t>(len);
+            } else {
+                uint32_t act = 0, np = 0;
+                tb.vfs_.writeFork(f->vfsRefNum, reinterpret_cast<const uint8_t*>(buf),
+                                  static_cast<uint32_t>(std::strlen(buf)), 0, 0, act, np);
+            }
+        } else {
+            tb.stdoutBuf_ += buf;
+        }
+        tb.retI32(n);
+    });
+    reg("puts", [](PPCToolbox& tb) {
+        tb.stdoutBuf_ += tb.readCString(tb.argU32(0));
+        tb.stdoutBuf_.push_back('\n');
+        tb.retI32(1);
+    });
+    reg("putchar", [](PPCToolbox& tb) {
+        int c = static_cast<int>(tb.argU32(0) & 0xFFu);
+        tb.stdoutBuf_.push_back(static_cast<char>(c));
+        tb.retI32(c);
+    });
+    reg("sscanf", [](PPCToolbox& tb) {
+        tb.retI32(tb.parseSscanf(tb.readCString(tb.argU32(0)), tb.readCString(tb.argU32(1)), 2u));
+    });
+    reg("atoi", [](PPCToolbox& tb) { tb.retI32(std::atoi(tb.readCString(tb.argU32(0)).c_str())); });
+    reg("atol", [](PPCToolbox& tb) { tb.retI32(static_cast<int32_t>(std::atol(tb.readCString(tb.argU32(0)).c_str()))); });
+    reg("atof", [](PPCToolbox& tb) { tb.retF64(std::atof(tb.readCString(tb.argU32(0)).c_str())); });
+    reg("strtol", [](PPCToolbox& tb) {
+        uint32_t strPtr = tb.argU32(0), endPtr = tb.argU32(1);
+        int base = tb.argI32(2);
+        std::string s = tb.readCString(strPtr);
+        char* ep = nullptr;
+        long v = std::strtol(s.c_str(), &ep, base);
+        if (endPtr) tb.mem_.write32(endPtr, strPtr + static_cast<uint32_t>(ep - s.c_str()));
+        tb.retI32(static_cast<int32_t>(v));
+    });
+    reg("strtoul", [](PPCToolbox& tb) {
+        uint32_t strPtr = tb.argU32(0), endPtr = tb.argU32(1);
+        int base = tb.argI32(2);
+        std::string s = tb.readCString(strPtr);
+        char* ep = nullptr;
+        unsigned long v = std::strtoul(s.c_str(), &ep, base);
+        if (endPtr) tb.mem_.write32(endPtr, strPtr + static_cast<uint32_t>(ep - s.c_str()));
+        tb.retU32(static_cast<uint32_t>(v));
+    });
+    reg("strtod", [](PPCToolbox& tb) {
+        uint32_t strPtr = tb.argU32(0), endPtr = tb.argU32(1);
+        std::string s = tb.readCString(strPtr);
+        char* ep = nullptr;
+        double v = std::strtod(s.c_str(), &ep);
+        if (endPtr) tb.mem_.write32(endPtr, strPtr + static_cast<uint32_t>(ep - s.c_str()));
+        tb.retF64(v);
+    });
+
+    // qsort & bsearch with REAL re-entrant PowerPC TVector callbacks!
+    reg("qsort", [](PPCToolbox& tb) {
+        uint32_t base = tb.argU32(0), nmemb = tb.argU32(1), size = tb.argU32(2), cmpTvec = tb.argU32(3);
+        if (!base || nmemb <= 1u || size == 0u || !cmpTvec) return;
+        // Sort index permutation using re-entrant PPC comparator, then permute elements cleanly
+        std::vector<uint32_t> order(nmemb);
+        for (uint32_t i = 0; i < nmemb; ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t ia, uint32_t ib) {
+            uint32_t args[2] = {base + ia * size, base + ib * size};
+            int32_t c = static_cast<int32_t>(tb.cpu_.callTVector(cmpTvec, args, 2u));
+            return c < 0;
+        });
+        std::vector<uint8_t> snap(static_cast<size_t>(nmemb) * size);
+        tb.mem_.readBytes(base, snap.data(), static_cast<uint32_t>(snap.size()));
+        std::vector<uint8_t> sorted(snap.size());
+        for (uint32_t i = 0; i < nmemb; ++i) {
+            std::memcpy(sorted.data() + static_cast<size_t>(i) * size,
+                        snap.data()   + static_cast<size_t>(order[i]) * size, size);
+        }
+        tb.mem_.writeBytes(base, sorted.data(), static_cast<uint32_t>(sorted.size()));
+    });
+    reg("bsearch", [](PPCToolbox& tb) {
+        uint32_t key = tb.argU32(0), base = tb.argU32(1), nmemb = tb.argU32(2), size = tb.argU32(3), cmpTvec = tb.argU32(4);
+        if (!base || nmemb == 0u || size == 0u || !cmpTvec) { tb.retU32(0u); return; }
+        uint32_t lo = 0, hi = nmemb;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2u;
+            uint32_t elemAddr = base + mid * size;
+            uint32_t args[2] = {key, elemAddr};
+            int32_t c = static_cast<int32_t>(tb.cpu_.callTVector(cmpTvec, args, 2u));
+            if (c == 0) { tb.retU32(elemAddr); return; }
+            if (c < 0) hi = mid;
+            else lo = mid + 1u;
+        }
+        tb.retU32(0u);
+    });
+
+    // Random, Time, Process, Ctype
+    reg("abs",   [](PPCToolbox& tb) { int32_t v = tb.argI32(0); tb.retI32(v < 0 ? -v : v); });
+    reg("labs",  handlerTable_["abs"]);
+    reg("srand", [](PPCToolbox& tb) { tb.randSeed_ = tb.argU32(0); });
+    reg("rand",  [](PPCToolbox& tb) {
+        tb.randSeed_ = tb.randSeed_ * 1103515245u + 12345u;
+        tb.retI32(static_cast<int32_t>((tb.randSeed_ >> 16) & 0x7FFFu));
+    });
+    reg("exit",  [](PPCToolbox& tb) {
+        for (auto it = tb.atexitHandlers_.rbegin(); it != tb.atexitHandlers_.rend(); ++it) {
+            tb.cpu_.callTVector(*it, nullptr, 0u);
+        }
+        tb.appRunning_ = false;
+        tb.cpu_.halted = true;
+        if (tb.onExitToShell) tb.onExitToShell();
+    });
+    reg("_exit", handlerTable_["exit"]);
+    reg("abort", handlerTable_["exit"]);
+    reg("atexit",[](PPCToolbox& tb) { tb.atexitHandlers_.push_back(tb.argU32(0)); tb.retI32(0); });
+    reg("clock", [](PPCToolbox& tb) { tb.retU32(tb.ticks_); }); // Classic Mac CLOCKS_PER_SEC = 60
+    reg("time",  [](PPCToolbox& tb) {
+        uint32_t t = static_cast<uint32_t>(std::time(nullptr)) + 2082844800u;
+        if (tb.argU32(0)) tb.mem_.write32(tb.argU32(0), t);
+        tb.retU32(t);
+    });
+    reg("difftime", [](PPCToolbox& tb) {
+        tb.retF64(static_cast<double>(tb.argU32(0)) - static_cast<double>(tb.argU32(1)));
+    });
+    reg("getenv",   [](PPCToolbox& tb) { tb.retU32(0u); });
+    reg("isalpha",  [](PPCToolbox& tb) { tb.retI32(std::isalpha(tb.argI32(0) & 0xFF) ? 1 : 0); });
+    reg("isdigit",  [](PPCToolbox& tb) { tb.retI32(std::isdigit(tb.argI32(0) & 0xFF) ? 1 : 0); });
+    reg("isalnum",  [](PPCToolbox& tb) { tb.retI32(std::isalnum(tb.argI32(0) & 0xFF) ? 1 : 0); });
+    reg("isspace",  [](PPCToolbox& tb) { tb.retI32(std::isspace(tb.argI32(0) & 0xFF) ? 1 : 0); });
+    reg("isupper",  [](PPCToolbox& tb) { tb.retI32(std::isupper(tb.argI32(0) & 0xFF) ? 1 : 0); });
+    reg("islower",  [](PPCToolbox& tb) { tb.retI32(std::islower(tb.argI32(0) & 0xFF) ? 1 : 0); });
+    reg("isxdigit", [](PPCToolbox& tb) { tb.retI32(std::isxdigit(tb.argI32(0) & 0xFF) ? 1 : 0); });
+    reg("isprint",  [](PPCToolbox& tb) { tb.retI32(std::isprint(tb.argI32(0) & 0xFF) ? 1 : 0); });
+    reg("toupper",  [](PPCToolbox& tb) { tb.retI32(std::toupper(tb.argI32(0) & 0xFF)); });
+    reg("tolower",  [](PPCToolbox& tb) { tb.retI32(std::tolower(tb.argI32(0) & 0xFF)); });
+
+    // Stdio File I/O (backed by MacVFS!)
+    reg("fopen", [](PPCToolbox& tb) {
+        std::string path = tb.readCString(tb.argU32(0));
+        std::string mode = tb.readCString(tb.argU32(1));
+        bool wantWrite  = (mode.find('w') != std::string::npos || mode.find('a') != std::string::npos || mode.find('+') != std::string::npos);
+        bool wantTrunc  = (mode.find('w') != std::string::npos);
+        bool wantAppend = (mode.find('a') != std::string::npos);
+        bool wantRead   = (mode.find('r') != std::string::npos || mode.find('+') != std::string::npos);
+
+        if (wantWrite) {
+            if (!tb.vfs_.resolveNode(tb.vfs_.curVolRefNum(), tb.vfs_.curDirID(), path)) {
+                tb.vfs_.createFile(tb.vfs_.curVolRefNum(), tb.vfs_.curDirID(), path, fourCC("TEXT"), fourCC("ttxt"));
+            }
+        }
+        int16_t refNum = 0;
+        int16_t err = tb.vfs_.openFork(tb.vfs_.curVolRefNum(), tb.vfs_.curDirID(), path, false, wantWrite ? 3 : 1, refNum);
+        if (err != 0) { tb.retU32(0u); return; }
+        if (wantTrunc) tb.vfs_.setEOF(refNum, 0u);
+        if (wantAppend) { uint32_t np = 0; tb.vfs_.setFPos(refNum, 2, 0, np); }
+
+        StdioFile f;
+        f.vfsRefNum = refNum;
+        f.readable = wantRead;
+        f.writable = wantWrite;
+        tb.retU32(tb.allocStdioFile(std::move(f)));
+    });
+    reg("tmpfile", [](PPCToolbox& tb) {
+        StdioFile f; f.isMemory = true; f.readable = true; f.writable = true;
+        tb.retU32(tb.allocStdioFile(std::move(f)));
+    });
+    reg("fclose", [](PPCToolbox& tb) {
+        uint32_t ptr = tb.argU32(0);
+        auto* f = tb.findStdioFile(ptr);
+        if (!f) { tb.retI32(-1); return; }
+        if (!f->isMemory) tb.vfs_.closeFork(f->vfsRefNum);
+        tb.stdioFiles_.erase(ptr);
+        tb.mem_.disposePtr(ptr);
+        tb.retI32(0);
+    });
+    reg("fread", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0), elemSz = tb.argU32(1), count = tb.argU32(2), fp = tb.argU32(3);
+        auto* f = tb.findStdioFile(fp);
+        if (!f || elemSz == 0u || count == 0u) { tb.retU32(0u); return; }
+        uint32_t req = elemSz * count;
+        if (f->isMemory) {
+            uint32_t avail = (f->memPos < f->memBuf.size()) ? static_cast<uint32_t>(f->memBuf.size() - f->memPos) : 0u;
+            uint32_t act = std::min(req, avail);
+            if (act > 0u) tb.mem_.writeBytes(dst, f->memBuf.data() + f->memPos, act);
+            f->memPos += act;
+            if (act < req) f->eof = true;
+            tb.retU32(act / elemSz);
+            return;
+        }
+        std::vector<uint8_t> tmp(req);
+        uint32_t act = 0, np = 0;
+        int16_t err = tb.vfs_.readFork(f->vfsRefNum, tmp.data(), req, 0, 0, act, np);
+        if (act > 0u) tb.mem_.writeBytes(dst, tmp.data(), act);
+        if (err == MacVFS::eofErr || act < req) f->eof = true;
+        tb.retU32(act / elemSz);
+    });
+    reg("fwrite", [](PPCToolbox& tb) {
+        uint32_t src = tb.argU32(0), elemSz = tb.argU32(1), count = tb.argU32(2), fp = tb.argU32(3);
+        auto* f = tb.findStdioFile(fp);
+        if (!f || elemSz == 0u || count == 0u) { tb.retU32(0u); return; }
+        uint32_t req = elemSz * count;
+        std::vector<uint8_t> tmp(req);
+        tb.mem_.readBytes(src, tmp.data(), req);
+        if (f->isMemory) {
+            if (f->memPos + req > f->memBuf.size()) f->memBuf.resize(f->memPos + req);
+            std::memcpy(f->memBuf.data() + f->memPos, tmp.data(), req);
+            f->memPos += req;
+            tb.retU32(count);
+            return;
+        }
+        uint32_t act = 0, np = 0;
+        tb.vfs_.writeFork(f->vfsRefNum, tmp.data(), req, 0, 0, act, np);
+        tb.retU32(act / elemSz);
+    });
+    reg("fseek", [](PPCToolbox& tb) {
+        auto* f = tb.findStdioFile(tb.argU32(0));
+        int32_t off = tb.argI32(1); int whence = tb.argI32(2);
+        if (!f) { tb.retI32(-1); return; }
+        f->eof = false; f->ungetChar = -1;
+        if (f->isMemory) {
+            int64_t base = (whence == 0) ? 0 : (whence == 1 ? int64_t(f->memPos) : int64_t(f->memBuf.size()));
+            f->memPos = static_cast<uint32_t>(std::max<int64_t>(0, base + off));
+            tb.retI32(0);
+            return;
+        }
+        uint16_t mode = (whence == 0) ? 1u : (whence == 2 ? 2u : 3u); // fsFromStart/LEOF/Mark
+        uint32_t np = 0;
+        tb.retI32(tb.vfs_.setFPos(f->vfsRefNum, mode, off, np) == 0 ? 0 : -1);
+    });
+    reg("ftell", [](PPCToolbox& tb) {
+        auto* f = tb.findStdioFile(tb.argU32(0));
+        if (!f) { tb.retI32(-1); return; }
+        if (f->isMemory) { tb.retI32(static_cast<int32_t>(f->memPos)); return; }
+        uint32_t pos = 0;
+        tb.vfs_.getFPos(f->vfsRefNum, pos);
+        tb.retI32(static_cast<int32_t>(pos));
+    });
+    reg("rewind", [](PPCToolbox& tb) {
+        auto* f = tb.findStdioFile(tb.argU32(0));
+        if (!f) return;
+        f->eof = false; f->err = false; f->ungetChar = -1;
+        if (f->isMemory) f->memPos = 0;
+        else { uint32_t np = 0; tb.vfs_.setFPos(f->vfsRefNum, 1, 0, np); }
+    });
+    reg("feof",     [](PPCToolbox& tb) { auto* f = tb.findStdioFile(tb.argU32(0)); tb.retI32((f && f->eof) ? 1 : 0); });
+    reg("ferror",   [](PPCToolbox& tb) { auto* f = tb.findStdioFile(tb.argU32(0)); tb.retI32((f && f->err) ? 1 : 0); });
+    reg("clearerr", [](PPCToolbox& tb) { if (auto* f = tb.findStdioFile(tb.argU32(0))) { f->eof = false; f->err = false; } });
+    reg("fflush",   [](PPCToolbox& tb) { tb.retI32(0); });
+}
+
+// =========================================================================
+// 3. MathLib (IEEE-754 double & float + Apple fp.h)
+// =========================================================================
+void PPCToolbox::registerMathLibHandlers() {
+    auto reg = [&](const char* name, HandlerFn fn) { handlerTable_[name] = fn; };
+
+    reg("sin",   [](PPCToolbox& tb) { tb.retF64(std::sin(tb.argF64(0))); });
+    reg("cos",   [](PPCToolbox& tb) { tb.retF64(std::cos(tb.argF64(0))); });
+    reg("tan",   [](PPCToolbox& tb) { tb.retF64(std::tan(tb.argF64(0))); });
+    reg("asin",  [](PPCToolbox& tb) { tb.retF64(std::asin(tb.argF64(0))); });
+    reg("acos",  [](PPCToolbox& tb) { tb.retF64(std::acos(tb.argF64(0))); });
+    reg("atan",  [](PPCToolbox& tb) { tb.retF64(std::atan(tb.argF64(0))); });
+    reg("atan2", [](PPCToolbox& tb) { tb.retF64(std::atan2(tb.argF64(0), tb.argF64(1))); });
+    reg("sinh",  [](PPCToolbox& tb) { tb.retF64(std::sinh(tb.argF64(0))); });
+    reg("cosh",  [](PPCToolbox& tb) { tb.retF64(std::cosh(tb.argF64(0))); });
+    reg("tanh",  [](PPCToolbox& tb) { tb.retF64(std::tanh(tb.argF64(0))); });
+    reg("sqrt",  [](PPCToolbox& tb) { tb.retF64(std::sqrt(tb.argF64(0))); });
+    reg("cbrt",  [](PPCToolbox& tb) { tb.retF64(std::cbrt(tb.argF64(0))); });
+    reg("pow",   [](PPCToolbox& tb) { tb.retF64(std::pow(tb.argF64(0), tb.argF64(1))); });
+    reg("exp",   [](PPCToolbox& tb) { tb.retF64(std::exp(tb.argF64(0))); });
+    reg("expm1", [](PPCToolbox& tb) { tb.retF64(std::expm1(tb.argF64(0))); });
+    reg("log",   [](PPCToolbox& tb) { tb.retF64(std::log(tb.argF64(0))); });
+    reg("log1p", [](PPCToolbox& tb) { tb.retF64(std::log1p(tb.argF64(0))); });
+    reg("log10", [](PPCToolbox& tb) { tb.retF64(std::log10(tb.argF64(0))); });
+    reg("log2",  [](PPCToolbox& tb) { tb.retF64(std::log2(tb.argF64(0))); });
+    reg("floor", [](PPCToolbox& tb) { tb.retF64(std::floor(tb.argF64(0))); });
+    reg("ceil",  [](PPCToolbox& tb) { tb.retF64(std::ceil(tb.argF64(0))); });
+    reg("trunc", [](PPCToolbox& tb) { tb.retF64(std::trunc(tb.argF64(0))); });
+    reg("round", [](PPCToolbox& tb) { tb.retF64(std::round(tb.argF64(0))); });
+    reg("rint",  [](PPCToolbox& tb) { tb.retF64(std::rint(tb.argF64(0))); });
+    reg("nearbyint", [](PPCToolbox& tb) { tb.retF64(std::nearbyint(tb.argF64(0))); });
+    reg("rinttol",   [](PPCToolbox& tb) { tb.retI32(static_cast<int32_t>(std::lrint(tb.argF64(0)))); });
+    reg("roundtol",  [](PPCToolbox& tb) { tb.retI32(static_cast<int32_t>(std::lround(tb.argF64(0)))); });
+    reg("fabs",      [](PPCToolbox& tb) { tb.retF64(std::fabs(tb.argF64(0))); });
+    reg("fmod",      [](PPCToolbox& tb) { tb.retF64(std::fmod(tb.argF64(0), tb.argF64(1))); });
+    reg("remainder", [](PPCToolbox& tb) { tb.retF64(std::remainder(tb.argF64(0), tb.argF64(1))); });
+    reg("copysign",  [](PPCToolbox& tb) { tb.retF64(std::copysign(tb.argF64(0), tb.argF64(1))); });
+    reg("hypot",     [](PPCToolbox& tb) { tb.retF64(std::hypot(tb.argF64(0), tb.argF64(1))); });
+    reg("fmin",      [](PPCToolbox& tb) { tb.retF64(std::fmin(tb.argF64(0), tb.argF64(1))); });
+    reg("fmax",      [](PPCToolbox& tb) { tb.retF64(std::fmax(tb.argF64(0), tb.argF64(1))); });
+    reg("fdim",      [](PPCToolbox& tb) { tb.retF64(std::fdim(tb.argF64(0), tb.argF64(1))); });
+    reg("fma",       [](PPCToolbox& tb) { tb.retF64(std::fma(tb.argF64(0), tb.argF64(1), tb.argF64(2))); });
+    reg("nextafter", [](PPCToolbox& tb) { tb.retF64(std::nextafter(tb.argF64(0), tb.argF64(1))); });
+    reg("ldexp", [](PPCToolbox& tb) {
+        // double ldexp(double x, int exp): x in f1 (consumes GPR slots 0..1), exp in r5 (slot 2)!
+        // Note: if caller is simple test putting exp in r3, check both: in PPC CFM ABI, double takes 2 GPR slots, so int arg is in r5!
+        tb.retF64(std::ldexp(tb.argF64(0), tb.argI32(2)));
+    });
+    reg("scalbn", handlerTable_["ldexp"]);
+    reg("frexp", [](PPCToolbox& tb) {
+        // double frexp(double x, int* exp): x in f1 (slots 0..1), expPtr in r5 (slot 2)
+        int exp = 0;
+        double m = std::frexp(tb.argF64(0), &exp);
+        uint32_t expPtr = tb.argU32(2);
+        if (expPtr) tb.mem_.write32(expPtr, static_cast<uint32_t>(exp));
+        tb.retF64(m);
+    });
+    reg("modf", [](PPCToolbox& tb) {
+        // double modf(double x, double* iptr): x in f1 (slots 0..1), iptr in r5 (slot 2)
+        double ipart = 0.0;
+        double frac = std::modf(tb.argF64(0), &ipart);
+        uint32_t iptr = tb.argU32(2);
+        if (iptr) {
+            uint64_t b; std::memcpy(&b, &ipart, 8);
+            tb.mem_.write32(iptr, static_cast<uint32_t>(b >> 32));
+            tb.mem_.write32(iptr + 4u, static_cast<uint32_t>(b & 0xFFFFFFFFu));
+        }
+        tb.retF64(frac);
+    });
+    reg("isnan",    [](PPCToolbox& tb) { tb.retI32(std::isnan(tb.argF64(0)) ? 1 : 0); });
+    reg("__isnand", handlerTable_["isnan"]);
+    reg("isinf",    [](PPCToolbox& tb) { tb.retI32(std::isinf(tb.argF64(0)) ? 1 : 0); });
+    reg("isfinite", [](PPCToolbox& tb) { tb.retI32(std::isfinite(tb.argF64(0)) ? 1 : 0); });
+    reg("__isfinited", handlerTable_["isfinite"]);
+    reg("signbit",  [](PPCToolbox& tb) { tb.retI32(std::signbit(tb.argF64(0)) ? 1 : 0); });
+    reg("ilogb",    [](PPCToolbox& tb) { tb.retI32(std::ilogb(tb.argF64(0))); });
+    reg("logb",     [](PPCToolbox& tb) { tb.retF64(std::logb(tb.argF64(0))); });
+
+    // Float single-precision MathLib variants
+    reg("sinf",   [](PPCToolbox& tb) { tb.retF32(std::sin(tb.argF32(0))); });
+    reg("cosf",   [](PPCToolbox& tb) { tb.retF32(std::cos(tb.argF32(0))); });
+    reg("tanf",   [](PPCToolbox& tb) { tb.retF32(std::tan(tb.argF32(0))); });
+    reg("asinf",  [](PPCToolbox& tb) { tb.retF32(std::asin(tb.argF32(0))); });
+    reg("acosf",  [](PPCToolbox& tb) { tb.retF32(std::acos(tb.argF32(0))); });
+    reg("atanf",  [](PPCToolbox& tb) { tb.retF32(std::atan(tb.argF32(0))); });
+    reg("atan2f", [](PPCToolbox& tb) { tb.retF32(std::atan2(tb.argF32(0), tb.argF32(1))); });
+    reg("sqrtf",  [](PPCToolbox& tb) { tb.retF32(std::sqrt(tb.argF32(0))); });
+    reg("powf",   [](PPCToolbox& tb) { tb.retF32(std::pow(tb.argF32(0), tb.argF32(1))); });
+    reg("expf",   [](PPCToolbox& tb) { tb.retF32(std::exp(tb.argF32(0))); });
+    reg("logf",   [](PPCToolbox& tb) { tb.retF32(std::log(tb.argF32(0))); });
+    reg("log10f", [](PPCToolbox& tb) { tb.retF32(std::log10(tb.argF32(0))); });
+    reg("floorf", [](PPCToolbox& tb) { tb.retF32(std::floor(tb.argF32(0))); });
+    reg("ceilf",  [](PPCToolbox& tb) { tb.retF32(std::ceil(tb.argF32(0))); });
+    reg("fabsf",  [](PPCToolbox& tb) { tb.retF32(std::fabs(tb.argF32(0))); });
+    reg("fmodf",  [](PPCToolbox& tb) { tb.retF32(std::fmod(tb.argF32(0), tb.argF32(1))); });
+
+    // Apple fp.h / SANE bridges
+    reg("x80tod", [](PPCToolbox& tb) {
+        uint8_t b[10]; tb.mem_.readBytes(tb.argU32(0), b, 10);
+        tb.retF64(decodeExt80BE(b));
+    });
+    reg("x80told", [](PPCToolbox& tb) {
+        // void x80told(const extended80* x80, long double* ld) -> 16-byte PPC double-double {val, 0.0}
+        uint8_t b[10]; tb.mem_.readBytes(tb.argU32(0), b, 10);
+        double d = decodeExt80BE(b);
+        uint32_t outPtr = tb.argU32(1);
+        if (outPtr) {
+            uint64_t bits; std::memcpy(&bits, &d, 8);
+            tb.mem_.write32(outPtr + 0u, static_cast<uint32_t>(bits >> 32));
+            tb.mem_.write32(outPtr + 4u, static_cast<uint32_t>(bits & 0xFFFFFFFFu));
+            tb.mem_.write32(outPtr + 8u, 0u);
+            tb.mem_.write32(outPtr + 12u, 0u);
+        }
+    });
+    reg("num2dec", [](PPCToolbox& tb) {
+        // void num2dec(const decform* f [r3], double x [f1 / slots 1..2], decimal* d [r6 / slot 3])
+        uint32_t fPtr = tb.argU32(0);
+        double x = tb.argF64(0);
+        uint32_t dPtr = tb.argU32(3);
+        if (!dPtr) return;
+        uint8_t style = fPtr ? tb.mem_.read8(fPtr) : 0u;
+        int16_t digits = fPtr ? static_cast<int16_t>(tb.mem_.read16(fPtr + 2u)) : 6;
+        if (digits < 1) digits = 1;
+        if (digits > 17) digits = 17;
+
+        tb.mem_.zeroBytes(dPtr, 42u);
+        bool neg = std::signbit(x);
+        tb.mem_.write8(dPtr + 0u, neg ? 1u : 0u);
+        double ax = std::fabs(x);
+        std::string sig;
+        int16_t exp10 = 0;
+        if (std::isnan(ax)) {
+            sig = "N";
+        } else if (std::isinf(ax)) {
+            sig = "I";
+        } else if (ax == 0.0) {
+            sig = "0";
+            exp10 = 0;
+        } else {
+            char buf[64];
+            if (style == 1u) { // FIXEDDECIMAL
+                std::snprintf(buf, sizeof(buf), "%.*f", digits, ax);
+                std::string s(buf);
+                size_t dot = s.find('.');
+                if (dot != std::string::npos) {
+                    exp10 = static_cast<int16_t>(-(static_cast<int>(s.size() - dot - 1)));
+                    s.erase(dot, 1);
+                }
+                while (s.size() > 1u && s[0] == '0') s.erase(0, 1);
+                sig = s;
+            } else { // FLOATDECIMAL
+                std::snprintf(buf, sizeof(buf), "%.*e", digits - 1, ax);
+                std::string s(buf);
+                size_t epos = s.find('e');
+                int e = (epos != std::string::npos) ? std::atoi(s.c_str() + epos + 1) : 0;
+                std::string m = (epos != std::string::npos) ? s.substr(0, epos) : s;
+                size_t dot = m.find('.');
+                if (dot != std::string::npos) m.erase(dot, 1);
+                sig = m;
+                exp10 = static_cast<int16_t>(e - static_cast<int>(sig.size()) + 1);
+            }
+        }
+        tb.mem_.write16(dPtr + 2u, static_cast<uint16_t>(exp10));
+        tb.mem_.writePString(dPtr + 4u, sig, 36);
+    });
+    reg("dec2str", [](PPCToolbox& tb) {
+        // void dec2str(const decform* f [r3], const decimal* d [r4], char* s [r5])
+        uint32_t fPtr = tb.argU32(0), dPtr = tb.argU32(1), sPtr = tb.argU32(2);
+        if (!dPtr || !sPtr) return;
+        uint8_t style = fPtr ? tb.mem_.read8(fPtr) : 0u;
+        int16_t digits = fPtr ? static_cast<int16_t>(tb.mem_.read16(fPtr + 2u)) : 6;
+        uint8_t sgn = tb.mem_.read8(dPtr + 0u);
+        int16_t exp10 = static_cast<int16_t>(tb.mem_.read16(dPtr + 2u));
+        std::string sig = tb.mem_.readPString(dPtr + 4u);
+        std::string out;
+        if (sgn) out.push_back('-');
+        if (sig == "N") out += "NAN";
+        else if (sig == "I") out += "INF";
+        else if (sig.empty() || sig == "0") {
+            if (style == 1u && digits > 0) { out += "0."; out.append(static_cast<size_t>(digits), '0'); }
+            else out += "0";
+        } else if (style == 1u) {
+            int intDigits = static_cast<int>(sig.size()) + exp10;
+            if (intDigits <= 0) {
+                out += "0.";
+                out.append(static_cast<size_t>(-intDigits), '0');
+                out += sig;
+            } else if (intDigits >= static_cast<int>(sig.size())) {
+                out += sig;
+                out.append(static_cast<size_t>(intDigits - static_cast<int>(sig.size())), '0');
+                if (digits > 0) { out.push_back('.'); out.append(static_cast<size_t>(digits), '0'); }
+            } else {
+                out += sig.substr(0, static_cast<size_t>(intDigits));
+                out.push_back('.');
+                out += sig.substr(static_cast<size_t>(intDigits));
+            }
+        } else {
+            out.push_back(sig[0]);
+            if (sig.size() > 1u) { out.push_back('.'); out += sig.substr(1); }
+            int e = exp10 + static_cast<int>(sig.size()) - 1;
+            char eb[16]; std::snprintf(eb, sizeof(eb), "e%+03d", e);
+            out += eb;
+        }
+        tb.writeCString(sPtr, out, 80u);
+    });
+    reg("dtox80", [](PPCToolbox& tb) {
+        // void dtox80(const double* x, extended80* x80)
+        uint32_t dPtr = tb.argU32(0), xPtr = tb.argU32(1);
+        uint64_t bits = (uint64_t(tb.mem_.read32(dPtr)) << 32) | tb.mem_.read32(dPtr + 4u);
+        double d; std::memcpy(&d, &bits, 8);
+        uint8_t b[10]; encodeExt80BE(d, b);
+        tb.mem_.writeBytes(xPtr, b, 10);
+    });
+    reg("compound", [](PPCToolbox& tb) { tb.retF64(std::pow(1.0 + tb.argF64(0), tb.argF64(1))); });
+    reg("annuity",  [](PPCToolbox& tb) {
+        double r = tb.argF64(0), n = tb.argF64(1);
+        tb.retF64(r == 0.0 ? n : (1.0 - std::pow(1.0 + r, -n)) / r);
+    });
+}
+
+// =========================================================================
+// 4. Mixed Mode Manager (UPPs & Universal Proc Invocation)
+// =========================================================================
+void PPCToolbox::registerMixedModeHandlers() {
+    auto reg = [&](const char* name, HandlerFn fn) { handlerTable_[name] = fn; };
+
+    reg("NewRoutineDescriptor", [](PPCToolbox& tb) {
+        tb.retU32(tb.createRoutineDescriptor(tb.argU32(0), tb.argU32(1), static_cast<uint8_t>(tb.argU32(2))));
+    });
+    reg("NewFatRoutineDescriptor", [](PPCToolbox& tb) {
+        // NewFatRoutineDescriptor(m68kProc, ppcProc, procInfo, isa)
+        tb.retU32(tb.createRoutineDescriptor(tb.argU32(1), tb.argU32(2), 1u));
+    });
+    reg("DisposeRoutineDescriptor", [](PPCToolbox& tb) {
+        uint32_t rd = tb.argU32(0);
+        if (rd && tb.mem_.read16(rd) == 0xAAFEu) tb.mem_.disposePtr(rd);
+    });
+    reg("CallUniversalProc", [](PPCToolbox& tb) {
+        uint32_t upp = tb.argU32(0);
+        uint32_t tvec = tb.resolveUPPToTVector(upp);
+        if (!tvec) { tb.retU32(0u); return; }
+        // Forward args starting at slot 2 (r5..r10 + stack slots 8..9) into callee's r3..r10
+        uint32_t fwdArgs[8];
+        for (uint32_t i = 0; i < 8u; ++i) fwdArgs[i] = tb.argU32(2u + i);
+        tb.retU32(tb.cpu_.callTVector(tvec, fwdArgs, 8u));
+    });
+    reg("CallOSTrapUniversalProc", handlerTable_["CallUniversalProc"]);
+
+    // Typed UPP convenience wrappers (Classic Mac / Carbon headers)
+    auto makeUPP = [](PPCToolbox& tb) {
+        tb.retU32(tb.createRoutineDescriptor(tb.argU32(0), 0u, 1u));
+    };
+    auto disposeUPP = [](PPCToolbox& tb) {
+        uint32_t rd = tb.argU32(0);
+        if (rd && tb.mem_.read16(rd) == 0xAAFEu) tb.mem_.disposePtr(rd);
+    };
+    const char* uppTypes[] = {
+        "ModalFilter", "UserItem", "ControlAction", "AEEventHandler",
+        "SndCallBack", "GrowZone", "DragGrayRgn", "MenuDef", "WindowDef",
+        "ControlDef", "Timer", "QDText", "QDRect", "QDBits", "ListSearch",
+        "FileFilter", "DlgHook"
+    };
+    for (const char* t : uppTypes) {
+        handlerTable_[std::string("New") + t + "UPP"]     = makeUPP;
+        handlerTable_[std::string("Dispose") + t + "UPP"] = disposeUPP;
+    }
+    reg("InvokeModalFilterUPP", [](PPCToolbox& tb) {
+        uint32_t tvec = tb.resolveUPPToTVector(tb.argU32(3));
+        uint32_t a[3] = {tb.argU32(0), tb.argU32(1), tb.argU32(2)};
+        tb.retU32(tvec ? tb.cpu_.callTVector(tvec, a, 3u) : 0u);
+    });
+    reg("InvokeUserItemUPP", [](PPCToolbox& tb) {
+        uint32_t tvec = tb.resolveUPPToTVector(tb.argU32(2));
+        uint32_t a[2] = {tb.argU32(0), tb.argU32(1)};
+        if (tvec) tb.cpu_.callTVector(tvec, a, 2u);
+    });
+    reg("InvokeControlActionUPP", [](PPCToolbox& tb) {
+        uint32_t tvec = tb.resolveUPPToTVector(tb.argU32(2));
+        uint32_t a[2] = {tb.argU32(0), tb.argU32(1)};
+        if (tvec) tb.cpu_.callTVector(tvec, a, 2u);
+    });
+}
+
+} // namespace mac

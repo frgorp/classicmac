@@ -525,5 +525,74 @@ TEST(M68kPerfTest, Group4UnaryAnd68020SlowFallbackAndTrace) {
     EXPECT_FALSE(cpu.lastError.empty());
 }
 
+TEST(M68kPerfTest, StackPointerAliasingAndThinkCFastOps) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    const uint32_t sp0 = 0x050000u;
+    cpu.a[7] = sp0;
+    mem.write32(sp0 + 4, 0xCAFEBABEu);
+    mem.write32(sp0 + 8, 0x11223344u);
+
+    // 1. Regression for Wolfenstein 3D (#41): PEA 4(SP) (0x486F 0004) MUST compute SP+4
+    // BEFORE decrementing SP! Also verify MOVE.L 8(SP),-(SP) (0x2F2F 0008), MOVE.L SP,-(SP) (0x2F0F),
+    // and JSR d16(SP) (0x4EAF) evaluate source EA before SP pre-decrement!
+    uint32_t targetSub = 0x040800u;
+    {
+        uint32_t spc = targetSub;
+        emit16(mem, spc, 0x702A); // MOVEQ #42, D0
+        emit16(mem, spc, 0x4E75); // RTS
+    }
+    uint32_t jumpTable = 0x040700u;
+    {
+        uint32_t jpc = jumpTable;
+        emit16(mem, jpc, 0x4EF9); emit32(mem, jpc, targetSub); // JMP abs.L targetSub
+    }
+
+    uint32_t base = 0x040600u, pc = base;
+    emit16(mem, pc, 0x486F); emit16(mem, pc, 0x0004); // PEA 4(SP) -> pushes sp0 + 4, SP = sp0 - 4
+    emit16(mem, pc, 0x2F2F); emit16(mem, pc, 0x000C); // MOVE.L 12(SP), -(SP) -> reads (sp0-4)+12 = sp0+8 (0x11223344), SP = sp0 - 8
+    emit16(mem, pc, 0x2F0F);                          // MOVE.L SP, -(SP) -> pushes (sp0 - 8), SP = sp0 - 12
+    // THINK C A5 jump table: JSR 0(A5) -> JMP abs.L targetSub -> RTS
+    cpu.a[5] = jumpTable;
+    emit16(mem, pc, 0x4EAD); emit16(mem, pc, 0x0000); // JSR 0(A5)
+    // MOVEA.L (A0), A1; MOVEA.W (A0)+, A2 (pos); MOVEA.W (A0)+, A4 (neg sign-ext!); MOVEA.L (A0)+, A0 (self-overwrite!)
+    emit16(mem, pc, 0x2250);                          // MOVEA.L (A0), A1
+    emit16(mem, pc, 0x3458);                          // MOVEA.W (A0)+, A2 -> 0x00000007
+    emit16(mem, pc, 0x3858);                          // MOVEA.W (A0)+, A4 -> 0xFFFFFFFE
+    emit16(mem, pc, 0x2058);                          // MOVEA.L (A0)+, A0 -> 0x00080000 (self-reg overwrite!)
+    emit16(mem, pc, 0x4A29); emit16(mem, pc, 0x0002); // TST.B 2(A1) -> negative (0x80)
+    emit16(mem, pc, 0xB25B);                          // CMP.W (A3)+, D1 -> Z=1 when equal
+    emit16(mem, pc, 0xD5C0);                          // ADDA.W D0, A2 (+42 -> 49)
+    emit16(mem, pc, 0x95CA);                          // SUBA.W A2, A2 (0)
+    emitStop(mem, pc);
+
+    // Prepare memory for MOVEA/TST/CMP checks
+    cpu.a[0] = 0x060000u;
+    mem.write32(0x060000u, 0x0007FFFEu); // +0: 0x0007 (pos), +2: 0xFFFE (neg -2!)
+    mem.write32(0x060004u, 0x00080000u); // +4: loaded by MOVEA.L (A0)+, A0
+    mem.write8(0x080000u, 0x80u);        // 0x0007FFFE + 2 == 0x080000
+    cpu.a[3] = 0x060100u;
+    mem.write16(0x060100u, 0x1234u);
+    cpu.d[1] = 0x00001234u;
+
+    cpu.pc = base;
+    cpu.halted = false;
+    cpu.run(200);
+    ASSERT_TRUE(cpu.halted);
+    EXPECT_TRUE(cpu.lastError.empty());
+
+    // Verify exact SP-aliasing pushes!
+    EXPECT_EQ(cpu.a[7], sp0 - 12u);
+    EXPECT_EQ(mem.read32(sp0 - 4u), sp0 + 4u);    // PEA 4(SP) pushed sp0+4, NOT sp0!
+    EXPECT_EQ(mem.read32(sp0 - 8u), 0x11223344u); // MOVE.L 12(SP), -(SP) read sp0+8!
+    EXPECT_EQ(mem.read32(sp0 - 12u), sp0 - 8u);   // MOVE.L SP, -(SP) pushed old SP!
+    EXPECT_EQ(cpu.d[0], 42u);                     // JSR 0(A5) -> JMP abs.L -> RTS
+    EXPECT_EQ(cpu.a[1], 0x0007FFFEu);
+    EXPECT_EQ(cpu.a[4], 0xFFFFFFFEu);             // Negative .W sign-extension verified!
+    EXPECT_EQ(cpu.a[0], 0x00080000u);             // MOVEA.L (A0)+, A0 did NOT add 4 after overwrite!
+    EXPECT_EQ(cpu.a[3], 0x060102u);
+    EXPECT_EQ(cpu.a[2], 0u);
+}
+
 } // namespace
 } // namespace mac

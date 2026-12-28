@@ -676,6 +676,68 @@ TEST(MacVFSTest, FileForkIOAndMultiFileResourceManager) {
     EXPECT_EQ(mem.read16(mem.derefHandle(hFallback)), 0xAABBu);
 }
 
+TEST(MacVFSTest, OpenWDByRelativeColonPathAndIndexedCatInfoPreservesWD) {
+    // Regression test for Wolfenstein 3D's :Levels: scenario scanner (#48/#50):
+    // 1) PBOpenWD with ioVRefNum=0, ioWDDirID=0, ioNamePtr=":Levels:" opens a WD to Levels/
+    // 2) Repeated indexed PBGetCatInfo(ioFDirIndex=1..N) reusing the same PB preserves ioVRefNum (< -1)!
+    Memory mem;
+    M68kCPU cpu(mem);
+    MacVFS vfs;
+
+    ResourceFork appRf;
+    appRf.addResource(fourCC("CODE"), 0, {0, 0, 0, 0});
+    vfs.initApplication("Wolfenstein 3D", appRf, {}, fourCC("WOLF"));
+
+    MountedVolume vol;
+    vol.name = "Wolf3D";
+    for (const char* lvl : {"Levels/1 Escape", "Levels/2 Eisenfaust", "Levels/3 Die"}) {
+        MacFileRecord f;
+        f.name = lvl;
+        f.fileType = fourCC("MAPS");
+        f.creator = fourCC("WOLF");
+        f.resourceFork = ResourceFork::createEmpty().serialize();
+        vol.files.push_back(std::move(f));
+    }
+    vfs.mountVolume(vol, vfs.appDirID());
+
+    uint32_t pb = 0x030000;
+    uint32_t nameBuf = 0x030200;
+    mem.zeroBytes(pb, 128);
+    mem.writePString(nameBuf, ":Levels:");
+    mem.write32(pb + 18, nameBuf);
+    mem.write16(pb + 22, 0); // ioVRefNum = 0
+    mem.write32(pb + 48, 0); // ioWDDirID = 0
+    cpu.a[0] = pb;
+    cpu.d[0] = 0x0001; // PBOpenWD
+    ASSERT_TRUE(vfs.handleOSTrap(0xA260, cpu, mem));
+    ASSERT_EQ(static_cast<int16_t>(cpu.d[0] & 0xFFFFu), MacVFS::noErr);
+    int16_t levelsWD = static_cast<int16_t>(mem.read16(pb + 22));
+    ASSERT_LT(levelsWD, -1);
+
+    // Scan all 3 files reusing the same PB without rewriting ioVRefNum!
+    mem.zeroBytes(pb, 128);
+    mem.write32(pb + 18, nameBuf);
+    mem.write16(pb + 22, static_cast<uint16_t>(levelsWD));
+    std::vector<std::string> found;
+    for (int16_t idx = 1; idx <= 5; ++idx) {
+        mem.write16(pb + 28, static_cast<uint16_t>(idx)); // ioFDirIndex
+        mem.write32(pb + 48, 0);                          // ioDirID = 0 (use WD)
+        cpu.a[0] = pb;
+        cpu.d[0] = 0x0009; // PBGetCatInfo
+        ASSERT_TRUE(vfs.handleOSTrap(0xA260, cpu, mem));
+        int16_t err = static_cast<int16_t>(cpu.d[0] & 0xFFFFu);
+        if (err == MacVFS::fnfErr) break;
+        ASSERT_EQ(err, MacVFS::noErr);
+        // ioVRefNum MUST still hold levelsWD (< -1), NOT overwritten with -1!
+        EXPECT_EQ(static_cast<int16_t>(mem.read16(pb + 22)), levelsWD);
+        found.push_back(mem.readPString(nameBuf));
+    }
+    ASSERT_EQ(found.size(), 3u);
+    EXPECT_EQ(found[0], "1 Escape");
+    EXPECT_EQ(found[1], "2 Eisenfaust");
+    EXPECT_EQ(found[2], "3 Die");
+}
+
 // =========================================================================
 // MacAudio Multi-Channel PCM 'snd ' Mixer Tests
 // =========================================================================
@@ -776,6 +838,68 @@ TEST(MacAudioPCMTest, Format1And2StdExtCmpDecodersAndMixer) {
     ASSERT_TRUE(audio.playSndResource(snd1.data(), snd1.size(), 3));
     audio.stopChannel(3);
     EXPECT_FALSE(audio.isChannelBusy(3));
+}
+
+TEST(MacAudioPCMTest, PhaseContinuousDoubleBufferStreaming) {
+    MacAudio audio;
+    audio.setVolume(0.8f);
+    audio.setMuted(false);
+
+    // Feed a continuous 440 Hz sine wave split across 4 double-buffer chunks at 22254.545 Hz (8-bit unsigned)
+    constexpr double kRate = 22254.54545;
+    constexpr size_t kChunkFrames = 256;
+    constexpr double kTwoPi = 6.28318530717958647692;
+    auto genChunk8 = [&](size_t startIdx) {
+        std::vector<uint8_t> pcm(kChunkFrames);
+        for (size_t i = 0; i < kChunkFrames; ++i) {
+            double s = std::sin(kTwoPi * 440.0 * static_cast<double>(startIdx + i) / kRate);
+            int val = static_cast<int>(std::lround(128.0 + s * 100.0));
+            pcm[i] = static_cast<uint8_t>(std::clamp(val, 0, 255));
+        }
+        return pcm;
+    };
+
+    auto c0 = genChunk8(0);
+    auto c1 = genChunk8(kChunkFrames);
+    audio.enqueueStreamPcm(7, c0.data(), kChunkFrames, 1, 8, kRate);
+    audio.enqueueStreamPcm(7, c1.data(), kChunkFrames, 1, 8, kRate);
+    EXPECT_TRUE(audio.isChannelBusy(7));
+    EXPECT_GT(audio.queuedStreamFrames(7), 900u);
+
+    // Render 512 output samples (crosses cleanly from c0 into c1!) and verify smooth waveform + strong RMS
+    std::vector<float> out(512, 0.0f);
+    audio.renderSamples(out.data(), 512);
+    double sumSq = 0.0;
+    float maxJump = 0.0f;
+    for (size_t i = 0; i < out.size(); ++i) {
+        sumSq += static_cast<double>(out[i]) * static_cast<double>(out[i]);
+        if (i > 0) maxJump = std::max(maxJump, std::fabs(out[i] - out[i - 1]));
+    }
+    double rms = std::sqrt(sumSq / static_cast<double>(out.size()));
+    EXPECT_GT(rms, 0.15);
+    // Smooth 440 Hz sine at 44.1 kHz has tiny sample-to-sample delta (no boundary click/pop!)
+    EXPECT_LT(maxJump, 0.12f);
+
+    // Enqueue 16-bit big-endian stereo chunk on channel 8 and verify stereo downmix + stopStream
+    std::vector<uint8_t> pcm16(128 * 4, 0);
+    for (size_t i = 0; i < 128; ++i) {
+        int16_t s = static_cast<int16_t>(std::sin(kTwoPi * 880.0 * static_cast<double>(i) / 44100.0) * 20000.0);
+        uint16_t u = static_cast<uint16_t>(s);
+        pcm16[i * 4 + 0] = static_cast<uint8_t>(u >> 8);
+        pcm16[i * 4 + 1] = static_cast<uint8_t>(u & 0xFF);
+        pcm16[i * 4 + 2] = static_cast<uint8_t>(u >> 8);
+        pcm16[i * 4 + 3] = static_cast<uint8_t>(u & 0xFF);
+    }
+    audio.enqueueStreamPcm(8, pcm16.data(), 128, 2, 16, 44100.0);
+    EXPECT_EQ(audio.queuedStreamFrames(8), 128u);
+    audio.stopStream(8);
+    EXPECT_EQ(audio.queuedStreamFrames(8), 0u);
+    EXPECT_FALSE(audio.isChannelBusy(8));
+
+    // Headless advancePlayback drains stream 7 cleanly
+    audio.advancePlayback(0.1f);
+    EXPECT_EQ(audio.queuedStreamFrames(7), 0u);
+    EXPECT_FALSE(audio.isChannelBusy(7));
 }
 
 // =========================================================================

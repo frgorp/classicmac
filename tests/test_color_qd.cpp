@@ -861,5 +861,84 @@ TEST_F(ColorQDFixture, ScrollBarGeometryHitTestAndRounding) {
     qd.drawHScrollBar({320, 20, 336, 480}, 500, 1000, 300, true);
 }
 
+// =========================================================================
+// 12. Offscreen Custom-CLUT CopyMask Caching & Seed-0 Mutation Safety
+// =========================================================================
+
+TEST_F(ColorQDFixture, OffscreenCustomClutCopyMaskCachingAndSeedZeroMutation) {
+    // Offscreen destination with a custom CLUT (seed != activeClutSeed_)
+    MacRGB16 dstColors[4] = {
+        {0xFFFF, 0xFFFF, 0xFFFF}, // 0: white
+        {0xFFFF, 0x0000, 0x0000}, // 1: red
+        {0x0000, 0xFFFF, 0x0000}, // 2: green
+        {0x0000, 0x0000, 0xFFFF}, // 3: blue
+    };
+    uint32_t dstClutH = cqd.createColorTableFromRGB(dstColors, 4, 0);
+    // Force seed == 0 to also verify byte-hash invalidation on in-place mutation
+    mem.write32(mem.derefHandle(dstClutH) + 0, 0u);
+
+    MacRGB16 srcColors[4] = {
+        {0xFFFF, 0xFFFF, 0xFFFF}, // 0: white
+        {0x0000, 0x0000, 0xFFFF}, // 1: blue  (maps to dst index 3!)
+        {0xFFFF, 0x0000, 0x0000}, // 2: red   (maps to dst index 1!)
+        {0x0000, 0xFFFF, 0x0000}, // 3: green (maps to dst index 2!)
+    };
+    uint32_t srcClutH = cqd.createColorTableFromRGB(srcColors, 4, 0);
+
+    uint32_t offPort = mem.newPtr(108, true);
+    cqd.initCGrafPort(offPort, {0, 0, 32, 32}, {0, 0, 32, 32});
+    uint32_t dstBuf = mem.newPtr(32 * 32, true);
+    uint32_t dstPM = mem.derefHandle(mem.read32(offPort + 2));
+    mem.write32(dstPM + 0, dstBuf);
+    mem.write16(dstPM + 4, static_cast<uint16_t>(0x8000u | 32u));
+    mem.writeRect(dstPM + 6, {0, 0, 32, 32});
+    mem.write16(dstPM + 32, 8);
+    mem.write32(dstPM + 42, dstClutH);
+
+    uint32_t srcBuf = mem.newPtr(32 * 32, true);
+    for (int i = 0; i < 32 * 32; ++i) mem.write8(srcBuf + static_cast<uint32_t>(i), 1u); // src index 1 = blue
+    uint32_t srcPM = mem.newPtr(50, true);
+    mem.write32(srcPM + 0, srcBuf);
+    mem.write16(srcPM + 4, static_cast<uint16_t>(0x8000u | 32u));
+    mem.writeRect(srcPM + 6, {0, 0, 32, 32});
+    mem.write16(srcPM + 32, 8);
+    mem.write32(srcPM + 42, srcClutH);
+
+    uint32_t maskBuf = mem.newPtr(4 * 32, true);
+    for (int i = 0; i < 128; ++i) mem.write8(maskBuf + static_cast<uint32_t>(i), 0xFFu);
+    uint32_t maskBM = mem.newPtr(14, true);
+    mem.write32(maskBM + 0, maskBuf);
+    mem.write16(maskBM + 4, 4);
+    mem.writeRect(maskBM + 6, {0, 0, 32, 32});
+
+    // Repeated CopyMask calls hit cache and map src blue (1) -> dst blue (3)
+    for (int iter = 0; iter < 50; ++iter) {
+        cqd.copyMask(offPort, srcPM, maskBM, offPort + 2, {0, 0, 32, 32}, {0, 0, 32, 32}, {0, 0, 32, 32});
+    }
+    EXPECT_EQ(mem.read8(dstBuf + 10 * 32 + 10), 3u);
+
+    // Now mutate dstClutH (which has seed == 0!) swapping green(2) and blue(3)
+    uint32_t dp = mem.derefHandle(dstClutH);
+    mem.write16(dp + 8 + 2 * 8 + 2, 0x0000);
+    mem.write16(dp + 8 + 2 * 8 + 4, 0x0000);
+    mem.write16(dp + 8 + 2 * 8 + 6, 0xFFFF); // slot 2 is now blue!
+    mem.write16(dp + 8 + 3 * 8 + 2, 0x0000);
+    mem.write16(dp + 8 + 3 * 8 + 4, 0xFFFF);
+    mem.write16(dp + 8 + 3 * 8 + 6, 0x0000); // slot 3 is now green!
+
+    cqd.copyMask(offPort, srcPM, maskBM, offPort + 2, {0, 0, 32, 32}, {0, 0, 32, 32}, {0, 0, 32, 32});
+    EXPECT_EQ(mem.read8(dstBuf + 10 * 32 + 10), 2u); // cache detected seed==0 hash change!
+
+    cqd.closeCGrafPort(offPort);
+    cqd.disposeCTable(srcClutH);
+    cqd.disposeCTable(dstClutH);
+    mem.disposePtr(maskBM);
+    mem.disposePtr(maskBuf);
+    mem.disposePtr(srcPM);
+    mem.disposePtr(srcBuf);
+    mem.disposePtr(dstBuf);
+    mem.disposePtr(offPort);
+}
+
 } // namespace
 } // namespace mac

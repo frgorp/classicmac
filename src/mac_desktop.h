@@ -2,6 +2,8 @@
 
 #include "memory.h"
 #include "m68k.h"
+#include "ppc.h"
+#include "ppc_toolbox.h"
 #include "quickdraw.h"
 #include "toolbox.h"
 #include "disk_loader.h"
@@ -65,6 +67,12 @@ enum class PaintTool {
     Eraser
 };
 
+enum class ArchPref {
+    Auto = 0, // Prefer PowerPC on Fat binaries, fall back to 68k
+    PPC,
+    M68k
+};
+
 class MacDesktop {
 public:
     MacDesktop(Memory& mem, M68kCPU& cpu, QuickDraw& qd, Toolbox& tb);
@@ -117,7 +125,16 @@ public:
 
     // State queries
     bool isBooting() const { return bootPhase_ < 2; }
-    bool isRunning68kApp() const { return tb_.isAppRunning(); }
+    bool isRunning68kApp() const { return tb_.isAppRunning() || ppcTb_.isAppRunning(); }
+    bool isRunningPPCApp() const { return ppcTb_.isAppRunning(); }
+    PPCCPU& ppcCpu() { return ppcCpu_; }
+    const PPCCPU& ppcCpu() const { return ppcCpu_; }
+    PPCToolbox& ppcToolbox() { return ppcTb_; }
+    const PPCToolbox& ppcToolbox() const { return ppcTb_; }
+    void setArchPref(ArchPref pref) { archPref_ = pref; }
+    ArchPref archPref() const { return archPref_; }
+    static void setDefaultArchPref(ArchPref pref);
+    static ArchPref defaultArchPref();
     void setColorMode(bool enabled) { qd_.setColorMode(enabled); render(); }
     bool colorMode() const { return qd_.colorMode(); }
     void setHiResMode(bool hiRes);
@@ -125,8 +142,14 @@ public:
     std::string statusText() const;
     MacPoint cursorPos() const { return mousePos_; }
     CursorType activeCursor() const;
-    const MacCursor* activeCustomCursor() const { return tb_.isAppRunning() ? tb_.activeCustomCursor() : nullptr; }
-    bool isCursorHidden() const { return tb_.isAppRunning() && tb_.isCursorHidden(); }
+    const MacCursor* activeCustomCursor() const {
+        if (ppcTb_.isAppRunning()) return ppcTb_.activeCustomCursor();
+        return tb_.isAppRunning() ? tb_.activeCustomCursor() : nullptr;
+    }
+    bool isCursorHidden() const {
+        if (ppcTb_.isAppRunning()) return ppcTb_.isCursorHidden();
+        return tb_.isAppRunning() && tb_.isCursorHidden();
+    }
     void setTurboSpeed(bool enabled) { tb_.setTurboSpeed(enabled); }
     bool turboSpeed() const { return tb_.turboSpeed(); }
     void setForce640x480(bool enabled) { tb_.setForce640x480(enabled); }
@@ -142,6 +165,9 @@ private:
     M68kCPU& cpu_;
     QuickDraw& qd_;
     Toolbox& tb_;
+    PPCCPU ppcCpu_;
+    PPCToolbox ppcTb_;
+    ArchPref archPref_ = ArchPref::Auto;
 
     int bootPhase_ = 0; // 0=HappyMac, 1=WelcomeToMac, 2=Desktop
     int bootTimer_ = 0;
@@ -162,6 +188,9 @@ private:
     int dragIconIdx_ = -1;
     int dragScrollWinId_ = -1;
     int dragScrollGrabY_ = 0;
+    int holdScrollWinId_ = -1;
+    int holdScrollPart_ = 0; // 1=upArrow, 2=downArrow, 3=pageUp, 4=pageDown
+    int holdScrollTimer_ = 0;
 
     std::vector<DesktopIcon> desktopIcons_;
     std::vector<DeskWindow> windows_;
@@ -327,6 +356,7 @@ private:
     void paintFloodFill(int x, int y);
     void shufflePuzzle();
     void launchHDItem(const HDItem& item);
+    bool launchMacAppRecord(const MacFileRecord& f, const MountedVolume* vol, std::string& statusOut);
     void launchVolumeFile(const MacFileRecord& f, const MountedVolume* vol = nullptr);
     bool handleContextMenuClick(int x, int y);
     void updateContextMenuHover(int x, int y);

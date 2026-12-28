@@ -36,14 +36,6 @@
 #include <cstring>
 #include <string>
 
-static Str255 toPStr(const std::string& s) {
-    Str255 out;
-    size_t n = std::min<size_t>(s.size(), 255);
-    out[0] = static_cast<unsigned char>(n);
-    std::memcpy(out + 1, s.data(), n);
-    return out;
-}
-
 static void copyStrToPStr(const std::string& s, Str255 out) {
     size_t n = std::min<size_t>(s.size(), 255);
     out[0] = static_cast<unsigned char>(n);

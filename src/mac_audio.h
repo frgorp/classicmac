@@ -13,7 +13,8 @@ namespace mac {
 
 // Classic Macintosh Audio Engine powered by SDL2 Audio (with runtime PulseAudio fallback on minimal Linux builds).
 // Synthesizes the iconic warm Macintosh startup chime chord, Classic Mac SysBeep, and mixes multi-channel
-// PCM audio from Macintosh 'snd ' (Format 1 / Format 2) resources and SoundHeader buffers in real time.
+// PCM audio from Macintosh 'snd ' (Format 1 / Format 2) resources, SoundHeader buffers, and continuous
+// SndPlayDoubleBuffer PCM streams (e.g., MDRV MIDI wavetable synthesizers) in real time.
 class MacAudio {
 public:
     MacAudio() = default;
@@ -26,16 +27,26 @@ public:
     void playBeep();
     void playTone(float freqHz, float durationSec, float gain = 0.25f);
 
-    // Classic Mac Sound Manager PCM Playback ('snd ' Format 1 & 2, stdSH / extSH / cmpSH)
+    // Classic Mac Sound Manager One-Shot PCM Playback ('snd ' Format 1 & 2, stdSH / extSH / cmpSH)
     bool playSndResource(const uint8_t* data, size_t len, int channelId = 0);
     bool playSoundHeader(const uint8_t* hdrData, size_t maxLen, int channelId = 0);
     bool playPcm8(const uint8_t* samples, size_t count, double sampleRate, int channelId = 0);
-    void stopChannel(int channelId); // channelId < 0 stops all PCM channels
+
+    // Classic Mac Sound Manager Continuous Streaming PCM (SndPlayDoubleBuffer / MDRV MIDI synth)
+    // Supports 8-bit unsigned & 16-bit big-endian signed mono/stereo PCM, linearly resampled to 44.1 kHz
+    // with exact fractional phase continuity across chunk boundaries (zero clicks/pops).
+    void enqueueStreamPcm(int channelId, const uint8_t* data, size_t numFrames,
+                          int numChannels, int sampleSizeBits, double sampleRate);
+    // Remaining queued output frames at 44.1 kHz for channelId (or max across all channels if < 0)
+    size_t queuedStreamFrames(int channelId) const;
+    void stopStream(int channelId); // channelId < 0 stops all streaming channels
+
+    void stopChannel(int channelId); // channelId < 0 stops all PCM & streaming channels
     bool isChannelBusy(int channelId);
     void setChannelVolume(int channelId, float vol);
     float channelVolume(int channelId) const;
 
-    // Advance PCM playback clock deterministically when running headless without an audio callback thread
+    // Advance PCM & stream playback clock deterministically when running headless without an audio callback thread
     void advancePlayback(float dtSec);
 
     // Standalone decoders for 'snd ' resources and Mac SoundHeader structures (returns mono [-1, 1] floats)
@@ -54,6 +65,7 @@ public:
 
     // Deterministic PCM mixer (also callable directly by unit tests!)
     void mixSamples(float* out, int numSamples);
+    void renderSamples(float* out, int numSamples) { mixSamples(out, numSamples); }
 
 private:
     struct Voice {
@@ -77,6 +89,14 @@ private:
         std::chrono::steady_clock::time_point endTime{};
     };
 
+    struct StreamChannel {
+        std::vector<float> buf;
+        size_t head = 0;
+        double srcRate = 22254.54545;
+        double readPos = 0.0; // Fractional sample position [0.0, 1.0) carried across chunks
+        float volume = 1.0f;
+    };
+
     static constexpr int SAMPLE_RATE = 44100;
 
     bool initialized_ = false;
@@ -88,6 +108,7 @@ private:
     mutable std::mutex voiceMutex_;
     std::vector<Voice> voices_;
     std::vector<PcmVoice> pcmVoices_;
+    std::unordered_map<int, StreamChannel> streamChannels_;
     std::unordered_map<int, float> channelVolumes_;
 
     // Optional runtime dlopen("libpulse-simple.so.0") fallback on Linux containers without ALSA/Pulse dev headers

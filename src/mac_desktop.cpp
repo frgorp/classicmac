@@ -680,11 +680,22 @@ static void desktopPatternColors(int idx, RGBColor& fg, RGBColor& bg) {
 
 } // namespace
 
+static ArchPref gDefaultArchPref = ArchPref::Auto;
+
+void MacDesktop::setDefaultArchPref(ArchPref pref) { gDefaultArchPref = pref; }
+ArchPref MacDesktop::defaultArchPref() { return gDefaultArchPref; }
+
 MacDesktop::MacDesktop(Memory& mem, M68kCPU& cpu, QuickDraw& qd, Toolbox& tb)
     : mem_(mem), cpu_(cpu), qd_(qd), tb_(tb),
+      ppcCpu_(mem), ppcTb_(mem, ppcCpu_, qd),
+      archPref_(gDefaultArchPref),
       paintCanvas_(PAINT_W * PAINT_H, 0),
       paintUndo_(PAINT_W * PAINT_H, 0) {
     tb_.onExitToShell = [this]() {
+        showToast("Returned to Finder.");
+        render();
+    };
+    ppcTb_.onExitToShell = [this]() {
         showToast("Returned to Finder.");
         render();
     };
@@ -727,8 +738,10 @@ MacDesktop::MacDesktop(Memory& mem, M68kCPU& cpu, QuickDraw& qd, Toolbox& tb)
 
 void MacDesktop::reset(bool fastBoot) {
     tb_.reset();
+    ppcTb_.reset();
     mem_.reset();
     cpu_.reset();
+    ppcCpu_.reset();
     qd_.reset();
 
     bootPhase_ = fastBoot ? 2 : 0;
@@ -741,6 +754,9 @@ void MacDesktop::reset(bool fastBoot) {
     dragIconIdx_ = -1;
     dragScrollWinId_ = -1;
     dragScrollGrabY_ = 0;
+    holdScrollWinId_ = -1;
+    holdScrollPart_ = 0;
+    holdScrollTimer_ = 0;
     windows_.clear();
     nextWinId_ = 1;
 
@@ -879,6 +895,45 @@ void MacDesktop::showToast(const std::string& msg) {
     toastTimer_ = 180; // 3 seconds
 }
 
+bool MacDesktop::launchMacAppRecord(const MacFileRecord& f, const MountedVolume* vol, std::string& statusOut) {
+    ResourceFork rf;
+    bool hasRF = !f.resourceFork.empty() && rf.parse(f.resourceFork);
+    bool has68k = hasRF && (rf.find(fourCC("CODE"), 0) != nullptr);
+    CfrgMember cfrg{};
+    bool hasPPC = (hasRF && PEFLoader::findPowerPCApp(rf, cfrg)) ||
+                  PEFLoader::isPEF(f.dataFork.data(), f.dataFork.size());
+
+    bool tryPPC = hasPPC && (archPref_ == ArchPref::PPC || (archPref_ == ArchPref::Auto));
+    bool try68k = has68k && (archPref_ == ArchPref::M68k || !tryPPC);
+
+    if (tryPPC) {
+        if (tb_.isAppRunning()) tb_.stopApplication();
+        ppcTb_.setAudio(tb_.audio());
+        std::string launchErr;
+        if (ppcTb_.launchApplication(f.name, f.dataFork, rf, launchErr, vol)) {
+            statusOut = "Launched PowerPC app: " + f.name;
+            return true;
+        }
+        if (!has68k || archPref_ == ArchPref::PPC) {
+            statusOut = launchErr.empty() ? ("Failed to launch PowerPC app: " + f.name) : launchErr;
+            return false;
+        }
+        try68k = true;
+    }
+
+    if (try68k) {
+        if (ppcTb_.isAppRunning()) ppcTb_.stopApplication();
+        std::string launchErr;
+        if (tb_.launchApplication(f.name, rf, launchErr, vol, f.dataFork, f.creator)) {
+            statusOut = "Launched 68k app: " + f.name;
+            return true;
+        }
+        statusOut = launchErr.empty() ? ("Failed to launch 68k app: " + f.name) : launchErr;
+        return false;
+    }
+    return false;
+}
+
 bool MacDesktop::mountExternalFile(const std::string& path, std::string& statusMsg) {
     MountedVolume vol;
     std::string err;
@@ -900,21 +955,20 @@ bool MacDesktop::mountExternalFile(const std::string& path, std::string& statusM
         const MacFileRecord* singleApp = nullptr;
         int appCount = 0;
         for (const auto& f : mv.files) {
-            if (f.isFolder || f.resourceFork.empty()) continue;
-            if (f.fileType == fourCC("APPL") || mv.files.size() == 1) {
+            if (f.isFolder) continue;
+            bool isAppCand = (f.fileType == fourCC("APPL") || mv.files.size() == 1) &&
+                             (!f.resourceFork.empty() || PEFLoader::isPEF(f.dataFork.data(), f.dataFork.size()));
+            if (isAppCand) {
                 singleApp = &f;
                 appCount++;
             }
         }
         if (appCount == 1 && singleApp) {
-            ResourceFork rf;
-            if (rf.parse(singleApp->resourceFork) && rf.find(fourCC("CODE"), 0)) {
-                bootPhase_ = 2;
-                std::string launchErr;
-                if (tb_.launchApplication(singleApp->name, rf, launchErr, &mv, singleApp->dataFork, singleApp->creator)) {
-                    statusMsg = "Launched 68k app: " + singleApp->name;
-                    return true;
-                }
+            std::string launchMsg;
+            bootPhase_ = 2;
+            if (launchMacAppRecord(*singleApp, &mv, launchMsg)) {
+                statusMsg = launchMsg;
+                return true;
             }
         }
     }
@@ -1101,6 +1155,12 @@ bool MacDesktop::launchBuiltin68kApp(const std::string& id) {
 }
 
 void MacDesktop::forceQuitApp() {
+    if (ppcTb_.isAppRunning()) {
+        ppcTb_.stopApplication();
+        showToast("Force quit PowerPC application.");
+        render();
+        return;
+    }
     if (tb_.isAppRunning()) {
         tb_.stopApplication();
         showToast("Force quit 68k application.");
@@ -1110,6 +1170,13 @@ void MacDesktop::forceQuitApp() {
 
 std::string MacDesktop::statusText() const {
     if (bootPhase_ < 2) return "Starting Mac OS 7.5.5...";
+    if (ppcTb_.isAppRunning()) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf), "Mac OS 7.5.5 | PPC App: %s [640x480 256c | PowerPC] | PC=$%06X | Insns=%llu",
+                      ppcTb_.currentAppName().c_str(), ppcCpu_.pc,
+                      static_cast<unsigned long long>(ppcCpu_.totalInstructions));
+        return buf;
+    }
     if (tb_.isAppRunning()) {
         char buf[192];
         const char* resTag = tb_.isColorQD640Active()
@@ -1133,7 +1200,7 @@ std::string MacDesktop::statusText() const {
 
 CursorType MacDesktop::activeCursor() const {
     if (bootPhase_ < 2) return CURSOR_WATCH;
-    if (tb_.isAppRunning()) return CURSOR_ARROW;
+    if (tb_.isAppRunning() || ppcTb_.isAppRunning()) return CURSOR_ARROW;
     if (!windows_.empty()) {
         const auto& w = windows_.back();
         if (w.rect.contains(mousePos_.h, mousePos_.v)) {
@@ -1217,15 +1284,42 @@ void MacDesktop::tick() {
         return;
     }
 
+    if (ppcTb_.isAppRunning()) {
+        ppcTb_.tickFrame(2000000u);
+        return;
+    }
     if (tb_.isAppRunning()) {
         tb_.tickFrame(50000);
         if (tb_.beepRequested() && onBeep) onBeep();
         return;
     }
 
-    // Poll embedded WebEngine async HTTPS & image fetches!
+    // Scrollbar arrow / page-track hold-to-repeat while mouse button is held down!
+    if (mouseDown_ && holdScrollWinId_ >= 0 && holdScrollPart_ > 0) {
+        holdScrollTimer_++;
+        if (holdScrollTimer_ >= 18 && ((holdScrollTimer_ - 18) % 3) == 0) {
+            if (auto* w = findWindowById(holdScrollWinId_); w && windowHasVScrollBar(*w)) {
+                int sPos = 0, maxS = 0, pageS = 1;
+                getWindowScrollMetrics(*w, sPos, maxS, pageS);
+                int lineStep = (w->kind == DeskWinKind::WebBrowser) ? 32
+                             : (w->kind == DeskWinKind::TeachText) ? (BitmapFonts::lineHeight(textFont_) + 1)
+                             : 24;
+                int pageStep = std::max(lineStep, pageS - 18);
+                if (holdScrollPart_ == 1) setWindowScrollY(*w, sPos - lineStep);
+                else if (holdScrollPart_ == 2) setWindowScrollY(*w, sPos + lineStep);
+                else if (holdScrollPart_ == 3) setWindowScrollY(*w, sPos - pageStep);
+                else if (holdScrollPart_ == 4) setWindowScrollY(*w, sPos + pageStep);
+                dirty_ = true;
+            }
+        }
+    }
+
+    // Poll embedded WebEngine async HTTPS & image fetches, plus WebEngine scrollbar hold-repeat!
     if (tb_.webEngine().poll()) {
         if (!webUrlFocused_) webUrlInput_ = tb_.webEngine().currentUrl();
+        dirty_ = true;
+    }
+    if (tb_.webEngine().isHoldingScrollbar() && tb_.webEngine().tickScrollbarHold(16)) {
         dirty_ = true;
     }
 
@@ -1266,8 +1360,8 @@ void MacDesktop::render() {
         return;
     }
 
-    if (tb_.isAppRunning()) {
-        return; // 68000 application owns the QuickDraw framebuffer!
+    if (tb_.isAppRunning() || ppcTb_.isAppRunning()) {
+        return; // Running 68k/PowerPC application owns the QuickDraw framebuffer!
     }
 
     // 1. Desktop background pattern
@@ -2354,6 +2448,14 @@ void MacDesktop::launchHDItem(const HDItem& item) {
 }
 
 void MacDesktop::launchVolumeFile(const MacFileRecord& f, const MountedVolume* vol) {
+    {
+        std::string launchMsg;
+        if (launchMacAppRecord(f, vol, launchMsg)) {
+            showToast(launchMsg);
+            return;
+        }
+    }
+
     auto tryLaunchRF = [&](const std::vector<uint8_t>& buf) -> bool {
         if (buf.empty()) return false;
         ResourceFork rf;
@@ -2508,7 +2610,7 @@ void MacDesktop::ejectVolume(int volIdx) {
 
 void MacDesktop::onRightClick(int x, int y) {
     mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
-    if (bootPhase_ < 2 || tb_.isAppRunning()) return;
+    if (bootPhase_ < 2 || tb_.isAppRunning() || ppcTb_.isAppRunning()) return;
 
     openMenu_ = -1;
     hoverMenuItem_ = -1;
@@ -2781,6 +2883,18 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
         return;
     }
 
+    if (ppcTb_.isAppRunning()) {
+        if (ppcTb_.isAppCrashed()) {
+            std::string err = ppcCpu_.lastError;
+            forceQuitApp();
+            if (!err.empty()) showToast(err);
+            return;
+        }
+        uint16_t mods = (shift ? 0x0200 : 0) | (cmd ? 0x0100 : 0);
+        ppcTb_.postMouseDown(x, y, mods);
+        return;
+    }
+
     if (tb_.isAppRunning()) {
         if (tb_.isAppCrashed()) {
             // Click anywhere on the Bomb dialog to return cleanly to Finder!
@@ -2994,8 +3108,20 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
     mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
     mouseDown_ = buttonDown;
 
+    if (ppcTb_.isAppRunning()) {
+        ppcTb_.postMouseMove(x, y, buttonDown);
+        return;
+    }
+
     if (tb_.isAppRunning()) {
         tb_.postMouseMove(x, y, buttonDown);
+        return;
+    }
+
+    // Embedded MacWeb inner WebEngine scrollbar thumb drag / hold tracking!
+    if (buttonDown && (tb_.webEngine().isDraggingScrollbar() || tb_.webEngine().isHoldingScrollbar())) {
+        tb_.webEngine().handleScrollbarDrag(y);
+        render();
         return;
     }
 
@@ -3028,7 +3154,7 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
     if (dragScrollWinId_ >= 0 && buttonDown) {
         if (auto* w = findWindowById(dragScrollWinId_)) {
             handleVScrollBarDrag(*w, y);
-            dirty_ = true;
+            render();
         }
         return;
     }
@@ -3065,9 +3191,19 @@ void MacDesktop::onMouseUp(int x, int y) {
     mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
     mouseDown_ = false;
 
+    if (ppcTb_.isAppRunning()) {
+        ppcTb_.postMouseUp(x, y, 0x0080);
+        return;
+    }
+
     if (tb_.isAppRunning()) {
         tb_.postMouseUp(x, y, 0x0080);
         return;
+    }
+
+    if (tb_.webEngine().isDraggingScrollbar() || tb_.webEngine().isHoldingScrollbar()) {
+        tb_.webEngine().endScrollbarDrag();
+        dirty_ = true;
     }
 
     if (paintDrawing_) {
@@ -3081,9 +3217,13 @@ void MacDesktop::onMouseUp(int x, int y) {
     dragIconIdx_ = -1;
     dragScrollWinId_ = -1;
     dragScrollGrabY_ = 0;
+    holdScrollWinId_ = -1;
+    holdScrollPart_ = 0;
+    holdScrollTimer_ = 0;
 }
 
 void MacDesktop::onMouseWheel(int deltaY) {
+    if (ppcTb_.isAppRunning()) return;
     if (tb_.isAppRunning()) {
         tb_.webEngine().scrollBy(deltaY * 24);
         return;
@@ -3098,6 +3238,22 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
     if (bootPhase_ < 2) {
         bootPhase_ = 2;
         render();
+        return;
+    }
+
+    if (ppcTb_.isAppRunning()) {
+        if (ppcTb_.isAppCrashed() && (ascii == '\r' || ascii == '\n' || ascii == 27 || (cmd && (ascii == 'q' || ascii == 'Q')))) {
+            std::string err = ppcCpu_.lastError;
+            forceQuitApp();
+            if (!err.empty()) showToast(err);
+            return;
+        }
+        if (cmd && (ascii == 'q' || ascii == 'Q')) {
+            forceQuitApp();
+            return;
+        }
+        uint16_t mods = (shift ? 0x0200 : 0) | (cmd ? 0x0100 : 0);
+        ppcTb_.postKeyDown(ascii, macKeyCode, mods);
         return;
     }
 
@@ -3288,6 +3444,10 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
 }
 
 void MacDesktop::onKeyUp(uint8_t ascii, uint8_t macKeyCode) {
+    if (ppcTb_.isAppRunning()) {
+        ppcTb_.postKeyUp(ascii, macKeyCode, 0);
+        return;
+    }
     if (tb_.isAppRunning()) {
         tb_.postKeyUp(ascii, macKeyCode, 0);
     }
@@ -4053,15 +4213,19 @@ bool MacDesktop::handleVScrollBarDown(DeskWindow& w, int gx, int gy) {
 
     if (g.upBtn.contains(gx, gy)) {
         setWindowScrollY(w, sPos - lineStep);
+        holdScrollWinId_ = w.id; holdScrollPart_ = 1; holdScrollTimer_ = 0;
     } else if (g.downBtn.contains(gx, gy)) {
         setWindowScrollY(w, sPos + lineStep);
+        holdScrollWinId_ = w.id; holdScrollPart_ = 2; holdScrollTimer_ = 0;
     } else if (!g.thumb.empty() && g.thumb.contains(gx, gy)) {
         dragScrollWinId_ = w.id;
         dragScrollGrabY_ = gy - g.thumb.top;
     } else if (gy < g.thumb.top) {
         setWindowScrollY(w, sPos - pageStep);
+        holdScrollWinId_ = w.id; holdScrollPart_ = 3; holdScrollTimer_ = 0;
     } else if (gy >= g.thumb.bottom) {
         setWindowScrollY(w, sPos + pageStep);
+        holdScrollWinId_ = w.id; holdScrollPart_ = 4; holdScrollTimer_ = 0;
     }
     return true;
 }

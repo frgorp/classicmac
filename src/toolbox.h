@@ -52,6 +52,7 @@ struct MacEvent {
     uint32_t when = 0;
     MacPoint where = {0, 0};
     uint16_t modifiers = 0x0080; // btnState = up
+    uint32_t evQElPtr = 0;       // Live RAM EvQEl pointer for _PPostEvent (0xA12F)
 };
 
 struct HLEWindow {
@@ -81,6 +82,7 @@ struct HLEMenu {
     int16_t menuID = 0;
     std::string title;
     std::vector<HLEMenuItem> items;
+    bool inMenuBar = false;
 };
 
 struct HLEControl {
@@ -279,12 +281,32 @@ private:
 
     // Segment loader & runtime trap patching tables (_SetTrapAddress / _NSetTrapAddress)
     std::unordered_map<int16_t, uint32_t> loadedSegments_;
+    std::unordered_map<int16_t, uint32_t> loadedSegHandles_;
+    std::vector<uint8_t> jtInitialBytes_;
     std::unordered_map<uint16_t, uint32_t> patchedTraps_;
+    uint32_t maskTableAddr_ = 0;
+    std::array<uint32_t, 32> evQElPool_{};
+    size_t evQElCursor_ = 0;
     uint32_t trampolineReturnPC_ = 0;
     uint32_t loadSegFinishTramp_ = 0;
     uint32_t cdefFinishTramp_ = 0;
+    uint32_t dbBackFinishTramp_ = 0;
     int cdefDepth_ = 0;
     bool cdefReturned_ = false;
+    int dbBackDepth_ = 0;
+    bool dbBackReturned_ = false;
+    struct DoubleBufferStream {
+        bool active = false;
+        uint32_t chan = 0;
+        uint32_t headerPtr = 0;
+        int numChannels = 1;
+        int sampleSize = 8;
+        double sampleRate = 22254.54545;
+        uint32_t bufPtr[2] = {0, 0};
+        uint32_t doubleBackProc = 0;
+        int nextBuf = 0;
+    };
+    DoubleBufferStream dbStream_{};
     struct PendingLoadSeg {
         bool active = false;
         int16_t segID = 0;
@@ -347,6 +369,8 @@ private:
     uint16_t resolveGetSetTrapKey(uint16_t op, uint16_t d0) const;
     static uint32_t romTrampolineForTrap(uint16_t fullOp);
     void dispatchSoundCommand(uint32_t chan, uint32_t cmdPtr);
+    void invokeDoubleBackProc(uint32_t procAddr, uint32_t chan, uint32_t dbPtr);
+    void pumpDoubleBufferAudio();
 
     // Helper to convert QuickDraw Region handle -> bounding MacRect
     MacRect regionToRect(uint32_t rgnHandle) const;

@@ -12,6 +12,9 @@
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #pragma GCC diagnostic ignored "-Wunused-parameter"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
 #endif
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
@@ -1448,8 +1451,87 @@ static float roundedRectSDF(float px, float py, float rx, float ry, float rw, fl
 
 // Evaluate simple calc(Apx +/- Bpx) expressions inside @media (...) queries so
 // responsive rules like Wikipedia's `@media screen and (max-width: calc(1120px - 1px))`
-// parse and evaluate identically to Chromium!
-static std::string preprocessCssMediaCalc(const std::string& css) {
+// Strip CSS Generated Content Level 3 accessibility alt-text (`content: "..." / "alt"`)
+// so litehtml accepts the modern declaration instead of falling back to visible text.
+static std::string stripCssContentAltText(const std::string& css) {
+    if (css.find("content:") == std::string::npos && css.find("content :") == std::string::npos) {
+        return css;
+    }
+    std::string out;
+    out.reserve(css.size());
+    size_t pos = 0;
+    while (pos < css.size()) {
+        size_t cp = css.find("content", pos);
+        if (cp == std::string::npos) {
+            out.append(css, pos, css.size() - pos);
+            break;
+        }
+        // Require CSS property boundary before "content" (exclude justify-content, align-content, etc.)
+        bool boundaryBefore = (cp == 0);
+        if (!boundaryBefore) {
+            char prev = css[cp - 1];
+            boundaryBefore = (prev == '{' || prev == ';' || prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r');
+        }
+        size_t after = cp + 7;
+        while (after < css.size() && (css[after] == ' ' || css[after] == '\t')) ++after;
+        if (!boundaryBefore || after >= css.size() || css[after] != ':') {
+            out.append(css, pos, cp + 7 - pos);
+            pos = cp + 7;
+            continue;
+        }
+        // Scan declaration value up to ';' or '}' respecting quoted strings
+        size_t valStart = after + 1;
+        size_t i = valStart;
+        size_t slashPos = std::string::npos;
+        size_t altEnd = std::string::npos;
+        while (i < css.size() && css[i] != ';' && css[i] != '}') {
+            if (css[i] == '"' || css[i] == '\'') {
+                char q = css[i++];
+                while (i < css.size() && css[i] != q) {
+                    if (css[i] == '\\' && i + 1 < css.size()) ++i;
+                    ++i;
+                }
+                if (i < css.size()) ++i;
+                continue;
+            }
+            if (css[i] == '/' && slashPos == std::string::npos) {
+                size_t k = i + 1;
+                while (k < css.size() && (css[k] == ' ' || css[k] == '\t')) ++k;
+                if (k < css.size() && (css[k] == '"' || css[k] == '\'')) {
+                    slashPos = i;
+                    // Consume one or more space-separated alt-text strings
+                    while (k < css.size() && (css[k] == '"' || css[k] == '\'')) {
+                        char q = css[k++];
+                        while (k < css.size() && css[k] != q) {
+                            if (css[k] == '\\' && k + 1 < css.size()) ++k;
+                            ++k;
+                        }
+                        if (k < css.size()) ++k;
+                        altEnd = k;
+                        while (k < css.size() && (css[k] == ' ' || css[k] == '\t')) ++k;
+                    }
+                    i = altEnd;
+                    continue;
+                }
+            }
+            ++i;
+        }
+        if (slashPos != std::string::npos && altEnd != std::string::npos && altEnd > slashPos) {
+            out.append(css, pos, slashPos - pos);
+            out.append(css, altEnd, i - altEnd);
+        } else {
+            out.append(css, pos, i - pos);
+        }
+        pos = i;
+    }
+    return out;
+}
+
+// Resolve simple calc(Apx +/- Bpx) expressions inside @media queries (used heavily by
+// Wikipedia/Wikimedia Vector 2022 e.g. `@media screen and (max-width: calc(1120px - 1px))`)
+// AND strip CSS Generated Content Level 3 alt-text (`/ "alt"`) so litehtml matches Chromium!
+static std::string preprocessCssMediaCalc(const std::string& rawCss) {
+    std::string css = stripCssContentAltText(rawCss);
     if (css.find("calc(") == std::string::npos || css.find("@media") == std::string::npos) {
         return css;
     }
@@ -1741,6 +1823,7 @@ static std::string percentEncodeQuery(const std::string& in) {
     return out;
 }
 
+#if !defined(MACWEB_NO_THREADS) && !defined(MACWEB_REAL_MACOS) && !defined(_WIN32)
 static std::string shellSingleQuote(const std::string& s) {
     std::string out = "'";
     for (char c : s) {
@@ -1750,6 +1833,7 @@ static std::string shellSingleQuote(const std::string& s) {
     out.push_back('\'');
     return out;
 }
+#endif
 
 static std::string formatTimestamp(double sec) {
     if (sec < 0) sec = 0;
@@ -1932,34 +2016,38 @@ static std::string preprocessModernHtml(const std::string& url, const std::strin
         pos = tagEnd + 1;
     }
 
-    // Rewrite @media (... calc(...)) inside inline <style> blocks too
-    if (toLowerASCII(out).find("@media") != std::string::npos && toLowerASCII(out).find("calc(") != std::string::npos) {
-        std::string fixed;
-        fixed.reserve(out.size());
-        std::string lout = toLowerASCII(out);
-        size_t sp = 0;
-        while (sp < out.size()) {
-            size_t st = lout.find("<style", sp);
-            if (st == std::string::npos) {
-                fixed.append(out, sp, out.size() - sp);
-                break;
+    // Rewrite @media (... calc(...)) and content:"..."/"alt" inside inline <style> blocks too
+    {
+        std::string loutCheck = toLowerASCII(out);
+        if (loutCheck.find("<style") != std::string::npos &&
+            ((loutCheck.find("@media") != std::string::npos && loutCheck.find("calc(") != std::string::npos) ||
+             loutCheck.find("content:") != std::string::npos)) {
+            std::string fixed;
+            fixed.reserve(out.size());
+            size_t sp = 0;
+            while (sp < out.size()) {
+                size_t st = loutCheck.find("<style", sp);
+                if (st == std::string::npos) {
+                    fixed.append(out, sp, out.size() - sp);
+                    break;
+                }
+                size_t gt = out.find('>', st);
+                if (gt == std::string::npos) {
+                    fixed.append(out, sp, out.size() - sp);
+                    break;
+                }
+                size_t en = loutCheck.find("</style>", gt + 1);
+                if (en == std::string::npos) {
+                    fixed.append(out, sp, out.size() - sp);
+                    break;
+                }
+                fixed.append(out, sp, gt + 1 - sp);
+                fixed += preprocessCssMediaCalc(out.substr(gt + 1, en - (gt + 1)));
+                fixed.append(out, en, 8);
+                sp = en + 8;
             }
-            size_t gt = out.find('>', st);
-            if (gt == std::string::npos) {
-                fixed.append(out, sp, out.size() - sp);
-                break;
-            }
-            size_t en = lout.find("</style>", gt + 1);
-            if (en == std::string::npos) {
-                fixed.append(out, sp, out.size() - sp);
-                break;
-            }
-            fixed.append(out, sp, gt + 1 - sp);
-            fixed += preprocessCssMediaCalc(out.substr(gt + 1, en - (gt + 1)));
-            fixed.append(out, en, 8);
-            sp = en + 8;
+            return fixed;
         }
-        return fixed;
     }
     return out;
 }
@@ -1984,10 +2072,13 @@ public:
                        QuickDrawHtmlContainer* owner,
                        const std::string& tagName)
         : litehtml::html_tag(doc), owner_(owner), tagName_(tagName) {
-        m_css->set_display(litehtml::display_inline_block);
+        if (tagName != "button") {
+            m_css->set_display(litehtml::display_inline_block);
+        }
     }
 
     Kind kind = Kind::Text;
+    bool nativeCssButton = false;
     std::string ctrlName;
     std::string value;
     std::string defaultValue;
@@ -2005,7 +2096,7 @@ public:
     bool optionsParsed = false;
     litehtml::position lastDocPos{0_px, 0_px, 0_px, 0_px};
 
-    bool is_replaced() const override { return true; }
+    bool is_replaced() const override { return !nativeCssButton; }
 
     static std::string cleanOptionText(const std::string& raw) {
         std::string clean;
@@ -2114,6 +2205,12 @@ public:
             if (t == "reset") kind = Kind::Reset;
             else if (t == "button") kind = Kind::Button;
             else kind = Kind::Submit;
+            // Modern HTML5 <button> elements containing child elements (<span>/<svg>) or author CSS
+            // classes/styles render natively via litehtml's Flexbox/inline CSS engine (GitHub, MDN, Wikipedia),
+            // while classic unstyled <button> tags keep pluggable IWidgetFramework Platinum chrome!
+            nativeCssButton = hasRichElementChildren() ||
+                              (get_attr("class") != nullptr) ||
+                              (get_attr("style") != nullptr);
         } else {
             std::string t = toLowerASCII(get_attr("type", "text"));
             if (t == "hidden") kind = Kind::Hidden;
@@ -2130,6 +2227,7 @@ public:
 
     void compute_styles(bool recursive = true) override {
         litehtml::html_tag::compute_styles(recursive);
+        if (nativeCssButton) return;
         if (kind == Kind::Hidden) {
             m_css->set_display(litehtml::display_none);
         } else if (css().get_display() == litehtml::display_inline) {
@@ -2183,8 +2281,12 @@ public:
 
     std::shared_ptr<litehtml::render_item> create_render_item(const std::shared_ptr<litehtml::render_item>& parent_ri) override;
 
-    void draw_background(litehtml::uint_ptr, litehtml::pixel_t, litehtml::pixel_t, const litehtml::position*,
-                         const litehtml::clipping*, const std::shared_ptr<litehtml::render_item>&) override {}
+    void draw_background(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y, const litehtml::position* clip,
+                         const litehtml::clipping* clip_chain, const std::shared_ptr<litehtml::render_item>& ri) override {
+        if (nativeCssButton) {
+            litehtml::html_tag::draw_background(hdc, x, y, clip, clip_chain, ri);
+        }
+    }
 
     void draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y, const litehtml::position* clip,
               const litehtml::clipping* clip_chain, const std::shared_ptr<litehtml::render_item>& ri) override;
@@ -2309,6 +2411,9 @@ std::shared_ptr<litehtml::render_item> FormControlElement::create_render_item(
     const std::shared_ptr<litehtml::render_item>& parent_ri) {
     if (kind == Kind::Hidden || css().get_display() == litehtml::display_none) {
         return nullptr;
+    }
+    if (nativeCssButton) {
+        return litehtml::html_tag::create_render_item(parent_ri);
     }
     auto ret = std::make_shared<FormControlRenderItem>(shared_from_this());
     ret->parent(parent_ri);
@@ -3629,10 +3734,18 @@ void FormControlElement::get_content_size(litehtml::size& sz, litehtml::pixel_t 
     sz.height = litehtml::pixel_t(h);
 }
 
-void FormControlElement::draw(litehtml::uint_ptr, litehtml::pixel_t x, litehtml::pixel_t y,
+void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y,
                               const litehtml::position* clip, const litehtml::clipping* clip_chain,
                               const std::shared_ptr<litehtml::render_item>& ri) {
     if (!owner_ || kind == Kind::Hidden) return;
+    if (nativeCssButton) {
+        litehtml::position pos = ri->pos();
+        pos.x += x;
+        pos.y += y;
+        lastDocPos = pos;
+        litehtml::html_tag::draw(hdc, x, y, clip, clip_chain, ri);
+        return;
+    }
     if (owner_->currentOpacity() <= 0.02f || css().get_opacity() <= 0.02f ||
         css().get_visibility() != litehtml::visibility_visible) {
         return;
@@ -5871,21 +5984,46 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
         if (vx >= contentW) {
             int vh = std::max(1, viewport.height());
             int maxScroll = std::max(0, contentHeight_ - vh);
-            if (maxScroll <= 0) return false;
+            if (maxScroll <= 0) {
+                endScrollbarDrag();
+                return false;
+            }
+            // Keep scrollbar geometry synchronized even if viewport resized/moved before next render()
+            lastSbPageH_ = vh;
+            if (lastGlobalSbRect_.empty() || lastGlobalSbRect_.height() != vh) {
+                const GrafState& st = qd_.state();
+                lastGlobalSbRect_ = {
+                    static_cast<int16_t>(viewport.top + st.origin.v),
+                    static_cast<int16_t>(viewport.left + contentW + st.origin.h),
+                    static_cast<int16_t>(viewport.bottom + st.origin.v),
+                    static_cast<int16_t>(viewport.right + st.origin.h)
+                };
+            }
             MacRect sbLocal = {0, static_cast<int16_t>(contentW), static_cast<int16_t>(vh),
                                static_cast<int16_t>(viewport.width())};
             auto g = QuickDraw::computeVScrollBar(sbLocal, scrollY_, maxScroll, vh);
+            draggingScrollbar_ = false;
+            sbHoldPart_ = ScrollbarHoldPart::None;
+            sbHoldAccumMs_ = 0;
+            sbHoldPastInitialDelay_ = false;
+            sbHoldTargetLocalY_ = vy;
+
             if (g.upBtn.contains(vx, vy)) {
                 scrollBy(-32);
+                sbHoldPart_ = ScrollbarHoldPart::UpArrow;
             } else if (g.downBtn.contains(vx, vy)) {
                 scrollBy(32);
+                sbHoldPart_ = ScrollbarHoldPart::DownArrow;
             } else if (!g.thumb.empty() && g.thumb.contains(vx, vy)) {
                 draggingScrollbar_ = true;
+                sbHoldPart_ = ScrollbarHoldPart::Thumb;
                 sbGrabOffsetY_ = vy - g.thumb.top;
             } else if (vy < g.thumb.top) {
                 scrollBy(-std::max(32, vh - 24));
+                sbHoldPart_ = ScrollbarHoldPart::PageUp;
             } else if (vy >= g.thumb.bottom) {
                 scrollBy(std::max(32, vh - 24));
+                sbHoldPart_ = ScrollbarHoldPart::PageDown;
             }
             return true;
         }
@@ -6089,7 +6227,18 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
     return false;
 }
 
+void WebEngine::endScrollbarDrag() {
+    draggingScrollbar_ = false;
+    sbHoldPart_ = ScrollbarHoldPart::None;
+    sbHoldAccumMs_ = 0;
+    sbHoldPastInitialDelay_ = false;
+}
+
 bool WebEngine::handleScrollbarDrag(int globalY) {
+    if (sbHoldPart_ == ScrollbarHoldPart::PageUp || sbHoldPart_ == ScrollbarHoldPart::PageDown) {
+        sbHoldTargetLocalY_ = globalY - lastGlobalSbRect_.top;
+        return false;
+    }
     if (!draggingScrollbar_) return false;
     int maxScroll = std::max(0, contentHeight_ - lastSbPageH_);
     if (maxScroll <= 0) return false;
@@ -6098,9 +6247,51 @@ bool WebEngine::handleScrollbarDrag(int globalY) {
     int desiredTop = std::clamp(globalY - sbGrabOffsetY_, static_cast<int>(g.track.top),
                                 static_cast<int>(g.track.top) + g.thumbRange);
     int rel = desiredTop - g.track.top;
-    int newScroll = (rel * maxScroll + g.thumbRange / 2) / g.thumbRange;
+    int newScroll = static_cast<int>((static_cast<int64_t>(rel) * maxScroll + g.thumbRange / 2) / g.thumbRange);
     scrollTo(newScroll);
     return true;
+}
+
+bool WebEngine::tickScrollbarHold(int dtMs) {
+    if (dtMs <= 0) return false;
+    if (sbHoldPart_ == ScrollbarHoldPart::None || sbHoldPart_ == ScrollbarHoldPart::Thumb) {
+        return false;
+    }
+    int maxScroll = std::max(0, contentHeight_ - lastSbPageH_);
+    if (maxScroll <= 0) return false;
+
+    sbHoldAccumMs_ += dtMs;
+    const int threshold = sbHoldPastInitialDelay_
+                              ? ((sbHoldPart_ == ScrollbarHoldPart::PageUp || sbHoldPart_ == ScrollbarHoldPart::PageDown) ? 60 : 50)
+                              : 300;
+    if (sbHoldAccumMs_ < threshold) return false;
+
+    sbHoldPastInitialDelay_ = true;
+    int prevScroll = scrollY_;
+    const int stepMs = (sbHoldPart_ == ScrollbarHoldPart::PageUp || sbHoldPart_ == ScrollbarHoldPart::PageDown) ? 60 : 50;
+    const int pageStep = std::max(32, lastSbPageH_ - 24);
+
+    int steps = 0;
+    while (sbHoldAccumMs_ >= (steps == 0 ? threshold : stepMs) && steps < 8) {
+        sbHoldAccumMs_ -= (steps == 0 ? threshold : stepMs);
+        ++steps;
+        if (sbHoldPart_ == ScrollbarHoldPart::UpArrow) {
+            scrollBy(-24);
+        } else if (sbHoldPart_ == ScrollbarHoldPart::DownArrow) {
+            scrollBy(24);
+        } else if (sbHoldPart_ == ScrollbarHoldPart::PageUp || sbHoldPart_ == ScrollbarHoldPart::PageDown) {
+            MacRect sbLocal = {0, 0, static_cast<int16_t>(std::max(1, lastSbPageH_)), 16};
+            auto g = QuickDraw::computeVScrollBar(sbLocal, scrollY_, maxScroll, lastSbPageH_);
+            if (sbHoldPart_ == ScrollbarHoldPart::PageUp) {
+                if (sbHoldTargetLocalY_ < g.thumb.top) scrollBy(-pageStep);
+                else break;
+            } else {
+                if (sbHoldTargetLocalY_ >= g.thumb.bottom) scrollBy(pageStep);
+                else break;
+            }
+        }
+    }
+    return scrollY_ != prevScroll;
 }
 
 } // namespace mac

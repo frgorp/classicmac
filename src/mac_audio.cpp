@@ -420,16 +420,96 @@ bool MacAudio::playPcm8(const uint8_t* samples, size_t count, double sampleRate,
     return true;
 }
 
+void MacAudio::enqueueStreamPcm(int channelId, const uint8_t* data, size_t numFrames,
+                                int numChannels, int sampleSizeBits, double sampleRate) {
+    if (!data || numFrames == 0) return;
+    int chCount = std::clamp(numChannels, 1, 2);
+    int bits = (sampleSizeBits == 16) ? 16 : 8;
+    double rate = (sampleRate >= 1000.0 && sampleRate <= 96000.0) ? sampleRate : 22254.54545;
+
+    std::vector<float> decoded(numFrames);
+    size_t bytesPerSample = (bits == 16) ? 2u : 1u;
+    size_t frameBytes = static_cast<size_t>(chCount) * bytesPerSample;
+    for (size_t f = 0; f < numFrames; ++f) {
+        float acc = 0.0f;
+        for (int c = 0; c < chCount; ++c) {
+            size_t off = f * frameBytes + static_cast<size_t>(c) * bytesPerSample;
+            if (bits == 16) {
+                int16_t s = static_cast<int16_t>(rd16be(data + off));
+                acc += static_cast<float>(s) * (1.0f / 32768.0f);
+            } else {
+                acc += (static_cast<float>(data[off]) - 128.0f) * (1.0f / 128.0f);
+            }
+        }
+        decoded[f] = acc / static_cast<float>(chCount);
+    }
+
+    std::lock_guard<std::mutex> lk(voiceMutex_);
+    auto& st = streamChannels_[channelId];
+    if (st.buf.size() <= st.head) {
+        st.buf.clear();
+        st.head = 0;
+        st.readPos = 0.0;
+    } else if (st.head >= 4096) {
+        st.buf.erase(st.buf.begin(), st.buf.begin() + static_cast<ptrdiff_t>(st.head));
+        st.head = 0;
+    }
+
+    // Bound total queued streaming samples (~6 seconds max) to guard against runaway callers
+    constexpr size_t kMaxQueuedSrc = 262144;
+    if (st.buf.size() - st.head > kMaxQueuedSrc) {
+        size_t drop = (st.buf.size() - st.head) - kMaxQueuedSrc;
+        st.head += drop;
+    }
+
+    st.srcRate = rate;
+    auto vit = channelVolumes_.find(channelId);
+    st.volume = (vit != channelVolumes_.end()) ? vit->second : 1.0f;
+    st.buf.insert(st.buf.end(), decoded.begin(), decoded.end());
+}
+
+size_t MacAudio::queuedStreamFrames(int channelId) const {
+    std::lock_guard<std::mutex> lk(voiceMutex_);
+    auto calcOutFrames = [](const StreamChannel& st) -> size_t {
+        if (st.head >= st.buf.size() || st.srcRate <= 0.0) return 0;
+        double remSrc = static_cast<double>(st.buf.size() - st.head) - st.readPos;
+        if (remSrc <= 0.0) return 0;
+        double step = st.srcRate / static_cast<double>(SAMPLE_RATE);
+        return static_cast<size_t>(std::ceil(remSrc / step));
+    };
+
+    if (channelId < 0) {
+        size_t best = 0;
+        for (const auto& [id, st] : streamChannels_) {
+            best = std::max(best, calcOutFrames(st));
+        }
+        return best;
+    }
+    auto it = streamChannels_.find(channelId);
+    return (it != streamChannels_.end()) ? calcOutFrames(it->second) : 0;
+}
+
+void MacAudio::stopStream(int channelId) {
+    std::lock_guard<std::mutex> lk(voiceMutex_);
+    if (channelId < 0) {
+        streamChannels_.clear();
+        return;
+    }
+    streamChannels_.erase(channelId);
+}
+
 void MacAudio::stopChannel(int channelId) {
     std::lock_guard<std::mutex> lk(voiceMutex_);
     if (channelId < 0) {
         pcmVoices_.clear();
+        streamChannels_.clear();
         return;
     }
     pcmVoices_.erase(
         std::remove_if(pcmVoices_.begin(), pcmVoices_.end(),
                        [channelId](const PcmVoice& pv) { return pv.channelId == channelId; }),
         pcmVoices_.end());
+    streamChannels_.erase(channelId);
 }
 
 bool MacAudio::isChannelBusy(int channelId) {
@@ -452,6 +532,11 @@ bool MacAudio::isChannelBusy(int channelId) {
             return true;
         }
     }
+    for (const auto& [id, st] : streamChannels_) {
+        if ((channelId < 0 || id == channelId) && st.head < st.buf.size()) {
+            return true;
+        }
+    }
     return false;
 }
 
@@ -462,6 +547,8 @@ void MacAudio::setChannelVolume(int channelId, float vol) {
     for (auto& pv : pcmVoices_) {
         if (pv.channelId == channelId) pv.volume = clamped;
     }
+    auto sit = streamChannels_.find(channelId);
+    if (sit != streamChannels_.end()) sit->second.volume = clamped;
 }
 
 float MacAudio::channelVolume(int channelId) const {
@@ -473,9 +560,8 @@ float MacAudio::channelVolume(int channelId) const {
 void MacAudio::advancePlayback(float dtSec) {
     if (dtSec <= 0.0f) return;
     std::lock_guard<std::mutex> lk(voiceMutex_);
-    if (pcmVoices_.empty()) return;
-
     double outFrames = static_cast<double>(dtSec) * static_cast<double>(SAMPLE_RATE);
+
     for (auto& pv : pcmVoices_) {
         pv.readPos += pv.step * outFrames;
     }
@@ -485,6 +571,25 @@ void MacAudio::advancePlayback(float dtSec) {
                            return pv.readPos >= static_cast<double>(pv.samples.size());
                        }),
         pcmVoices_.end());
+
+    for (auto& [id, st] : streamChannels_) {
+        if (st.head >= st.buf.size()) continue;
+        double step = st.srcRate / static_cast<double>(SAMPLE_RATE);
+        st.readPos += step * outFrames;
+        if (st.readPos >= 1.0) {
+            size_t adv = static_cast<size_t>(st.readPos);
+            st.head = std::min(st.head + adv, st.buf.size());
+            st.readPos -= static_cast<double>(adv);
+        }
+        if (st.head >= st.buf.size()) {
+            st.buf.clear();
+            st.head = 0;
+            st.readPos = 0.0;
+        } else if (st.head >= 4096) {
+            st.buf.erase(st.buf.begin(), st.buf.begin() + static_cast<ptrdiff_t>(st.head));
+            st.head = 0;
+        }
+    }
 }
 
 void MacAudio::mixSamples(float* out, int numSamples) {
@@ -493,7 +598,7 @@ void MacAudio::mixSamples(float* out, int numSamples) {
     float masterVol = muted ? 0.0f : volume_.load();
 
     std::lock_guard<std::mutex> lk(voiceMutex_);
-    if (voices_.empty() && pcmVoices_.empty()) return;
+    if (voices_.empty() && pcmVoices_.empty() && streamChannels_.empty()) return;
 
     const float dt = 1.0f / static_cast<float>(SAMPLE_RATE);
     for (int i = 0; i < numSamples; ++i) {
@@ -532,7 +637,7 @@ void MacAudio::mixSamples(float* out, int numSamples) {
             v.elapsed += dt;
         }
 
-        // 2. Multi-channel PCM Sound Manager voices (linearly resampled to 44.1 kHz)
+        // 2. Multi-channel one-shot PCM Sound Manager voices (linearly resampled to 44.1 kHz)
         for (auto& pv : pcmVoices_) {
             size_t total = pv.samples.size();
             if (pv.readPos >= static_cast<double>(total)) continue;
@@ -545,7 +650,25 @@ void MacAudio::mixSamples(float* out, int numSamples) {
             pv.readPos += pv.step;
         }
 
-        // Soft limiter prevents clipping on full chords / layered SFX
+        // 3. Continuous streaming PCM channels (SndPlayDoubleBuffer / MDRV MIDI synth)
+        for (auto& [id, st] : streamChannels_) {
+            if (st.head >= st.buf.size()) continue;
+            size_t idx0 = st.head;
+            float s0 = st.buf[idx0];
+            float s1 = (idx0 + 1 < st.buf.size()) ? st.buf[idx0 + 1] : s0;
+            float sample = s0 + static_cast<float>(st.readPos) * (s1 - s0);
+            mix += sample * st.volume * 0.70f;
+
+            double step = st.srcRate / static_cast<double>(SAMPLE_RATE);
+            st.readPos += step;
+            if (st.readPos >= 1.0) {
+                size_t adv = static_cast<size_t>(st.readPos);
+                st.head = std::min(st.head + adv, st.buf.size());
+                st.readPos -= static_cast<double>(adv);
+            }
+        }
+
+        // Soft limiter prevents clipping on full chords / layered SFX + music
         out[i] = std::tanh(mix * masterVol);
     }
 
@@ -557,6 +680,18 @@ void MacAudio::mixSamples(float* out, int numSamples) {
                                         return pv.readPos >= static_cast<double>(pv.samples.size());
                                     }),
                      pcmVoices_.end());
+
+    // Compact or clean up drained stream buffers
+    for (auto& [id, st] : streamChannels_) {
+        if (st.head >= st.buf.size()) {
+            st.buf.clear();
+            st.head = 0;
+            st.readPos = 0.0;
+        } else if (st.head >= 4096) {
+            st.buf.erase(st.buf.begin(), st.buf.begin() + static_cast<ptrdiff_t>(st.head));
+            st.head = 0;
+        }
+    }
 }
 
 void MacAudio::sdlAudioCallback(void* userdata, uint8_t* stream, int len) {
