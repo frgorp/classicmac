@@ -3,6 +3,8 @@
 #include "quickdraw.h"
 #include "resource_mgr.h"
 #include "archive_extractor.h"
+#include "emulator_config.h"
+#include "host_volume.h"
 #include "disk_loader.h"
 #include "toolbox.h"
 #include "m68k_asm.h"
@@ -17,6 +19,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -1370,6 +1374,172 @@ TEST_F(EmulatorFixture, RightClickContextMenuExtractsDownloadedSitArchive) {
         desktop.onMouseDown(qd.screenWidth() - 20, 228, false, false, false);
     }
     EXPECT_TRUE(hostPickerCalled);
+}
+
+TEST(EmulatorConfigTest, RoundTripClassicMacIni) {
+    namespace fs = std::filesystem;
+    fs::path tmpIni = fs::temp_directory_path() / "classicmac_test_config.ini";
+    std::error_code ec;
+    fs::remove(tmpIni, ec);
+
+    EmulatorConfig orig;
+    orig.colorMode = false;
+    orig.hiResMode = false;
+    orig.scale = 3;
+    orig.dynamicScale = false;
+    orig.sharpScale = true;
+    orig.smoothFilter = true;
+    orig.bezel = false;
+    orig.phosphor = "warm_paper";
+    orig.desktopPattern = 7;
+    orig.crtPreset = true;
+    orig.scanlines = true;
+    orig.customShaderFile = "shaders/example_night_phosphor.frag";
+    orig.muteAudio = true;
+    orig.volume = 0.45f;
+    orig.fastBoot = true;
+    orig.hostVolumeDir = "/tmp/my_mac_shared";
+    orig.hostVolumeName = "Work Disk";
+
+    ASSERT_TRUE(orig.saveToFile(tmpIni.string()));
+
+    EmulatorConfig loaded;
+    ASSERT_TRUE(loaded.loadFromFile(tmpIni.string()));
+    EXPECT_EQ(loaded.colorMode, false);
+    EXPECT_EQ(loaded.hiResMode, false);
+    EXPECT_EQ(loaded.scale, 3);
+    EXPECT_EQ(loaded.dynamicScale, false);
+    EXPECT_EQ(loaded.sharpScale, true);
+    EXPECT_EQ(loaded.smoothFilter, true);
+    EXPECT_EQ(loaded.bezel, false);
+    EXPECT_EQ(loaded.phosphor, "warm_paper");
+    EXPECT_EQ(loaded.desktopPattern, 7);
+    EXPECT_EQ(loaded.crtPreset, true);
+    EXPECT_EQ(loaded.scanlines, true);
+    EXPECT_EQ(loaded.customShaderFile, "shaders/example_night_phosphor.frag");
+    EXPECT_EQ(loaded.muteAudio, true);
+    EXPECT_NEAR(loaded.volume, 0.45f, 0.01f);
+    EXPECT_EQ(loaded.fastBoot, true);
+    EXPECT_EQ(loaded.hostVolumeDir, "/tmp/my_mac_shared");
+    EXPECT_EQ(loaded.hostVolumeName, "Work Disk");
+
+    fs::remove(tmpIni, ec);
+}
+
+TEST(HostVolumeTest, MountPersistSaveRefreshAndExecutableBit) {
+    namespace fs = std::filesystem;
+    fs::path tmpDir = fs::temp_directory_path() / "classicmac_test_hostvol";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+
+    MountedVolume vol;
+    std::string err;
+    ASSERT_TRUE(HostVolume::mountDirectory(tmpDir.string(), "Shared HD", vol, err)) << err;
+    EXPECT_TRUE(vol.isHostBacked);
+    EXPECT_EQ(vol.name, "Shared HD");
+    EXPECT_TRUE(vol.files.empty());
+
+    // Save a file with both Data Fork and Resource Fork to the host directory
+    MacFileRecord rec;
+    rec.name = "MyTool";
+    rec.fileType = fourCC("TEXT");
+    rec.creator = fourCC("CMAC");
+    rec.dataFork = {'H', 'e', 'l', 'l', 'o'};
+    rec.resourceFork = {0x00, 0x00, 0x01, 0x00, 0xCA, 0xFE};
+    ASSERT_TRUE(HostVolume::saveFile(vol, rec, err)) << err;
+    ASSERT_EQ(vol.files.size(), 1u);
+    EXPECT_FALSE(vol.files[0].executable);
+    EXPECT_TRUE(fs::exists(tmpDir / "MyTool"));
+    EXPECT_TRUE(fs::exists(tmpDir / "MyTool.rsrc"));
+
+    // Toggle executable bit ON and verify persistence across remount
+    ASSERT_TRUE(HostVolume::setExecutable(vol, 0, true, err)) << err;
+    EXPECT_TRUE(vol.files[0].executable);
+    EXPECT_EQ(vol.files[0].fileType, fourCC("APPL"));
+#ifndef _WIN32
+    EXPECT_NE((fs::status(tmpDir / "MyTool").permissions() & fs::perms::owner_exec), fs::perms::none);
+#endif
+
+    // Drop an external host file and remount into a brand-new MountedVolume
+    {
+        std::ofstream ext(tmpDir / "ExternalNote.txt", std::ios::binary);
+        ext << "From Host OS";
+    }
+    MountedVolume remounted;
+    ASSERT_TRUE(HostVolume::mountDirectory(tmpDir.string(), "Shared HD", remounted, err)) << err;
+    ASSERT_EQ(remounted.files.size(), 2u);
+    EXPECT_EQ(remounted.files[0].name, "ExternalNote.txt");
+    EXPECT_EQ(remounted.files[1].name, "MyTool");
+    EXPECT_TRUE(remounted.files[1].executable);
+    EXPECT_EQ(remounted.files[1].fileType, fourCC("APPL"));
+    EXPECT_EQ(remounted.files[1].resourceFork, rec.resourceFork);
+
+    // Toggle executable bit OFF and verify
+    ASSERT_TRUE(HostVolume::setExecutable(remounted, 1, false, err)) << err;
+    EXPECT_FALSE(remounted.files[1].executable);
+    EXPECT_NE(remounted.files[1].fileType, fourCC("APPL"));
+#ifndef _WIN32
+    EXPECT_EQ((fs::status(tmpDir / "MyTool").permissions() & fs::perms::owner_exec), fs::perms::none);
+#endif
+
+    fs::remove_all(tmpDir, ec);
+}
+
+TEST_F(EmulatorFixture, RightClickExecutableToggleAndHostVolumePersistence) {
+    namespace fs = std::filesystem;
+    fs::path tmpDir = fs::temp_directory_path() / "classicmac_test_rc_exec";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+
+    // Put a raw 68000 _ExitToShell (0xA9F4) binary (initially NOT executable) and a text note in host folder
+    {
+        std::ofstream f(tmpDir / "a_raw68k.bin", std::ios::binary);
+        const uint8_t code[2] = {0xA9, 0xF4}; // _ExitToShell
+        f.write(reinterpret_cast<const char*>(code), 2);
+    }
+    {
+        std::ofstream f(tmpDir / "b_note.txt", std::ios::binary);
+        f << "Initial";
+    }
+
+    MacDesktop desktop(mem, cpu, qd, tb);
+    desktop.reset(true);
+
+    std::string status;
+    ASSERT_TRUE(desktop.mountHostDirectory(tmpDir.string(), "Shared HD", status, true)) << status;
+    ASSERT_EQ(desktop.mountedVolumes().size(), 1u);
+    ASSERT_EQ(desktop.mountedVolumes()[0].files.size(), 2u);
+    EXPECT_EQ(desktop.mountedVolumes()[0].files[0].name, "a_raw68k.bin");
+    EXPECT_FALSE(desktop.mountedVolumes()[0].files[0].executable);
+
+    // FinderVolume window opened at rect {top=68, left=48, bottom=296, right=430};
+    // First icon is at local (32, 30) -> global (80, 98). Right-click it!
+    desktop.onRightClick(80 + 10, 98 + 10);
+    ASSERT_TRUE(desktop.isContextMenuOpen());
+
+    // Item 0 = "Extract Archive" (disabled, y + 2..18), Item 1 = "Set Executable (+x / APPL)" (y + 18..34)!
+    desktop.onMouseDown(80 + 20, 98 + 10 + 24, false, false, false);
+    EXPECT_FALSE(desktop.isContextMenuOpen());
+    EXPECT_TRUE(desktop.mountedVolumes()[0].files[0].executable);
+    EXPECT_EQ(desktop.mountedVolumes()[0].files[0].fileType, fourCC("APPL"));
+
+    // Double-click the newly executable raw 68000 file -> launches and executes _ExitToShell cleanly!
+    desktop.onMouseDown(80 + 10, 98 + 10, false, false, true);
+    desktop.tick(); // Executes 0xA9F4 (_ExitToShell) and returns cleanly to Finder!
+    EXPECT_FALSE(desktop.isRunning68kApp());
+
+    // Double-click b_note.txt (2nd icon at local x=124, y=30 -> global 172, 98) -> opens in SimpleText,
+    // type "!" and press Cmd+S -> persists directly back to host file!
+    desktop.onMouseDown(172 + 10, 98 + 10, false, false, true);
+    desktop.onKeyDown('!', 0, false, false);
+    desktop.onKeyDown('s', 0, false, true);
+
+    std::ifstream verifyIn(tmpDir / "b_note.txt", std::ios::binary);
+    std::string persisted((std::istreambuf_iterator<char>(verifyIn)), std::istreambuf_iterator<char>());
+    EXPECT_EQ(persisted, "!Initial");
+
+    fs::remove_all(tmpDir, ec);
 }
 
 } // namespace

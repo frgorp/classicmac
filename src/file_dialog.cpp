@@ -7,6 +7,7 @@
 #endif
 #include <windows.h>
 #include <commdlg.h>
+#include <shlobj.h>
 #else
 #include <cstdio>
 #include <unistd.h>
@@ -78,6 +79,26 @@ FileDialogResult nativeSaveFileDialog(const std::string& title,
     return res;
 }
 
+FileDialogResult nativeSelectFolderDialog(const std::string& title) {
+    FileDialogResult res;
+    res.nativeAvailable = true;
+    BROWSEINFOA bi{};
+    char dispBuf[MAX_PATH] = {};
+    bi.pszDisplayName = dispBuf;
+    bi.lpszTitle = title.c_str();
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderA(&bi);
+    if (pidl) {
+        char pathBuf[MAX_PATH] = {};
+        if (SHGetPathFromIDListA(pidl, pathBuf)) {
+            res.accepted = true;
+            res.path = pathBuf;
+        }
+        CoTaskMemFree(pidl);
+    }
+    return res;
+}
+
 #else
 
 static bool hasExe(const char* p) {
@@ -142,6 +163,20 @@ FileDialogResult nativeSaveFileDialog(const std::string& title,
         std::string cmd = "/usr/bin/kdialog --title " + shellQuote(title) +
                           " --getsavefilename " + shellQuote(defaultFileName) + " " +
                           shellQuote(patternsSpaceSep) + " 2>/dev/null";
+        return runCommandDialog(cmd);
+    }
+    return {false, false, ""};
+}
+
+FileDialogResult nativeSelectFolderDialog(const std::string& title) {
+    if (hasExe("/usr/bin/zenity")) {
+        std::string cmd = "/usr/bin/zenity --file-selection --directory --title=" +
+                          shellQuote(title) + " 2>/dev/null";
+        return runCommandDialog(cmd);
+    }
+    if (hasExe("/usr/bin/kdialog")) {
+        std::string cmd = "/usr/bin/kdialog --title " + shellQuote(title) +
+                          " --getexistingdirectory . 2>/dev/null";
         return runCommandDialog(cmd);
     }
     return {false, false, ""};

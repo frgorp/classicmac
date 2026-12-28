@@ -239,10 +239,12 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
       desktop_(mem_, cpu_, qd_, tb_),
       scale_(std::clamp(opts.scale, 1, 3)),
       bezel_(opts.bezel),
-      srcRGB_(SCREEN_WIDTH * SCREEN_HEIGHT * 3, 255) {
+      srcRGB_(SCREEN_WIDTH * SCREEN_HEIGHT * 3, 255),
+      configPath_(opts.configFile.empty() ? "classicmac.ini" : opts.configFile) {
     desktop_.onBeep = [this]() { audio_.playBeep(); };
     desktop_.onRequestExtractArchive = [this]() { triggerExtractArchive(); };
     desktop_.onRequestOpenFile = [this]() { triggerOpenMacFile(); };
+    desktop_.onRequestMountHostFolder = [this]() { triggerMountHostFolder(); };
     tb_.onGetClipboard = []() -> std::string {
         char* raw = SDL_GetClipboardText();
         if (!raw) return {};
@@ -253,6 +255,36 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     tb_.onSetClipboard = [](const std::string& text) {
         SDL_SetClipboardText(text.c_str());
     };
+
+    // Load persisted user settings from classicmac.ini (if present), then apply explicit CLI overrides
+    EmulatorConfig cfg;
+    if (cfg.loadFromFile(configPath_)) {
+        if (!opts_.cliSetFastBoot)  opts_.fastBoot  = cfg.fastBoot;
+        if (!opts_.cliSetColorMode) opts_.colorMode = cfg.colorMode;
+        if (!opts_.cliSetHiResMode) opts_.hiResMode = cfg.hiResMode;
+        if (!opts_.cliSetScale)     scale_          = std::clamp(cfg.scale, 1, 3);
+        if (!opts_.cliSetBezel)     bezel_          = cfg.bezel;
+        if (!opts_.cliSetCrtPreset) opts_.crtPreset = cfg.crtPreset;
+        if (!opts_.cliSetScanlines) opts_.scanlines = cfg.scanlines;
+        if (!opts_.cliSetMuteAudio) opts_.muteAudio = cfg.muteAudio;
+        if (opts_.customShaderFile.empty() && !cfg.customShaderFile.empty()) {
+            opts_.customShaderFile = cfg.customShaderFile;
+        }
+        dynamicScale_ = cfg.dynamicScale;
+        sharpScale_   = cfg.sharpScale;
+        smoothFilter_ = cfg.smoothFilter;
+        if (cfg.phosphor == "pure_bw") phosphor_ = PhosphorMode::PureBW;
+        else if (cfg.phosphor == "warm_paper") phosphor_ = PhosphorMode::WarmPaper;
+        else phosphor_ = PhosphorMode::ClassicCRT;
+        audio_.setVolume(cfg.volume);
+        desktop_.setDesktopPattern(cfg.desktopPattern);
+        hostVolumeDir_  = cfg.hostVolumeDir;
+        hostVolumeName_ = cfg.hostVolumeName;
+    }
+    if (!opts_.sharedDir.empty()) {
+        hostVolumeDir_ = opts_.sharedDir;
+    }
+
     audio_.setMuted(opts_.muteAudio);
     qd_.setColorMode(opts_.colorMode);
     qd_.setHiResMode(opts_.hiResMode);
@@ -260,9 +292,17 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     if (opts_.scanlines) shaders_.setEnabled("scanlines", true);
     if (!opts_.customShaderFile.empty()) {
         std::string err;
-        shaders_.loadCustomFragmentFile(opts_.customShaderFile, err);
+        if (shaders_.loadCustomFragmentFile(opts_.customShaderFile, err)) {
+            customShaderPath_ = opts_.customShaderFile;
+        }
     }
     desktop_.reset(opts_.fastBoot);
+
+    // Auto-mount persistent host directory volume if configured in classicmac.ini or --shared-dir
+    if (!hostVolumeDir_.empty()) {
+        std::string msg;
+        desktop_.mountHostDirectory(hostVolumeDir_, hostVolumeName_, msg, false);
+    }
 
     if (!opts_.openFile.empty()) {
         std::string msg;
@@ -601,6 +641,50 @@ void ClassicMacApp::triggerExtractArchive() {
     showFileModal_ = true;
 }
 
+void ClassicMacApp::triggerMountHostFolder() {
+    auto res = nativeSelectFolderDialog("Select Host Folder to Mount as Persistent Mac Volume");
+    if (res.nativeAvailable) {
+        if (res.accepted) executeFileAction(3, res.path);
+        return;
+    }
+    fileModalMode_ = 3;
+    std::strncpy(fileModalPath_, hostVolumeDir_.empty() ? "./shared" : hostVolumeDir_.c_str(),
+                 sizeof(fileModalPath_) - 1);
+    fileModalError_.clear();
+    showFileModal_ = true;
+}
+
+void ClassicMacApp::saveConfigNow(bool showNotice) {
+    EmulatorConfig cfg;
+    cfg.colorMode = desktop_.colorMode();
+    cfg.hiResMode = desktop_.hiResMode();
+    cfg.scale = scale_;
+    cfg.dynamicScale = dynamicScale_;
+    cfg.sharpScale = sharpScale_;
+    cfg.smoothFilter = smoothFilter_;
+    cfg.bezel = bezel_;
+    cfg.phosphor = (phosphor_ == PhosphorMode::PureBW) ? "pure_bw"
+                 : (phosphor_ == PhosphorMode::WarmPaper) ? "warm_paper"
+                                                          : "classic_crt";
+    cfg.desktopPattern = desktop_.desktopPattern();
+    const auto* scanMod = shaders_.findModifier("scanlines");
+    const auto* curvMod = shaders_.findModifier("curvature");
+    cfg.scanlines = scanMod && scanMod->enabled;
+    cfg.crtPreset = curvMod && curvMod->enabled;
+    cfg.customShaderFile = customShaderPath_;
+    cfg.muteAudio = audio_.isMuted();
+    cfg.volume = audio_.volume();
+    cfg.fastBoot = opts_.fastBoot;
+    cfg.hostVolumeDir = hostVolumeDir_;
+    cfg.hostVolumeName = hostVolumeName_;
+
+    if (cfg.saveToFile(configPath_)) {
+        if (showNotice) alertMsg_ = "Saved settings to " + configPath_;
+    } else if (showNotice) {
+        alertMsg_ = "Failed to save settings to " + configPath_;
+    }
+}
+
 void ClassicMacApp::triggerLoadShaderFile() {
     auto res = nativeOpenFileDialog("Load Custom GLSL Fragment Shader",
                                     "GLSL Shaders", "*.frag *.glsl *.fs");
@@ -633,13 +717,22 @@ void ClassicMacApp::executeFileAction(int mode, const std::string& path) {
         if (!desktop_.mountExternalFile(path, msg)) alertMsg_ = msg;
     } else if (mode == 1) {
         std::string err;
-        if (!shaders_.loadCustomFragmentFile(path, err)) alertMsg_ = err;
+        if (shaders_.loadCustomFragmentFile(path, err)) customShaderPath_ = path;
+        else alertMsg_ = err;
     } else if (mode == 2) {
         const MacCursor& cur = QuickDraw::standardCursor(desktop_.activeCursor());
         const auto* scanMod = shaders_.findModifier("scanlines");
         bool scanOn = scanMod && scanMod->enabled;
         if (!saveFramebufferPPM(mem_, qd_, path, scale_, phosphor_, scanOn, &cur, desktop_.cursorPos())) {
             alertMsg_ = "Failed to save screenshot to " + path;
+        }
+    } else if (mode == 3) {
+        std::string msg;
+        if (desktop_.mountHostDirectory(path, hostVolumeName_, msg, true)) {
+            hostVolumeDir_ = path;
+            saveConfigNow(false);
+        } else {
+            alertMsg_ = msg;
         }
     }
 }
@@ -659,12 +752,15 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
         return;
     }
 
-    // Native drag-and-drop (.bin, .dsk, .img, .rsrc, or .frag shader!) directly onto the window
+    // Native drag-and-drop (folder, .sit, .hqx, .bin, .dsk, .img, .rsrc, or .frag shader!) onto the window
     if (ev.type == SDL_DROPFILE && ev.drop.file) {
         std::string dropped = ev.drop.file;
         SDL_free(ev.drop.file);
-        if (dropped.size() >= 5 && (dropped.substr(dropped.size() - 5) == ".frag" ||
-                                    dropped.substr(dropped.size() - 5) == ".glsl")) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(dropped, ec)) {
+            executeFileAction(3, dropped);
+        } else if (dropped.size() >= 5 && (dropped.substr(dropped.size() - 5) == ".frag" ||
+                                           dropped.substr(dropped.size() - 5) == ".glsl")) {
             executeFileAction(1, dropped);
         } else {
             executeFileAction(0, dropped);
@@ -824,6 +920,9 @@ void ClassicMacApp::renderMainMenuBar() {
     if (ImGui::BeginMenu("Emulator")) {
         if (ImGui::MenuItem("Open Mac App or Disk Image...", "Ctrl+O")) triggerOpenMacFile();
         if (ImGui::MenuItem("Extract Archive (.sit, .hqx)...")) triggerExtractArchive();
+        if (ImGui::MenuItem("Mount Host Folder as Volume...")) triggerMountHostFolder();
+        if (ImGui::MenuItem("Save Settings (classicmac.ini)")) saveConfigNow(true);
+        ImGui::Separator();
         if (ImGui::BeginMenu("Launch 68k Demo")) {
             if (ImGui::MenuItem("MacWeb Browser (68000)")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("browser"); }
             if (ImGui::MenuItem("Bounce (68000)")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("bounce"); }
@@ -1309,6 +1408,7 @@ void ClassicMacApp::renderFileModal() {
 
     const char* heading = (fileModalMode_ == 0) ? "Open / Extract Classic Mac File (.sit, .hqx, .bin, .dsk, .img, .rsrc):"
                         : (fileModalMode_ == 1) ? "Load Custom GLSL Fragment Shader (.frag, .glsl):"
+                        : (fileModalMode_ == 3) ? "Select Host Directory to Mount as Persistent Mac Volume:"
                                                 : "Save Screenshot Path (.ppm):";
     ImGui::TextUnformatted(heading);
     ImGui::SetNextItemWidth(460.0f);
@@ -1327,8 +1427,11 @@ void ClassicMacApp::renderFileModal() {
         if (entry.is_directory(ec)) {
             if (ImGui::Selectable(("[DIR] " + name).c_str())) {
                 fileModalDir_ = entry.path().string();
+                if (fileModalMode_ == 3) {
+                    std::strncpy(fileModalPath_, entry.path().string().c_str(), sizeof(fileModalPath_) - 1);
+                }
             }
-        } else {
+        } else if (fileModalMode_ != 3) {
             if (ImGui::Selectable(name.c_str())) {
                 std::strncpy(fileModalPath_, entry.path().string().c_str(), sizeof(fileModalPath_) - 1);
             }
@@ -1529,6 +1632,9 @@ int ClassicMacApp::run() {
     ImGui_ImplOpenGL2_Shutdown();
     ImGui_ImplSDL2_Shutdown();
     ImGui::DestroyContext();
+
+    // Auto-save persistent emulator settings to classicmac.ini on clean interactive exit
+    saveConfigNow(false);
 
     return 0;
 }

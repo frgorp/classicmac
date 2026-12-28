@@ -1,5 +1,6 @@
 #include "mac_desktop.h"
 #include "archive_extractor.h"
+#include "host_volume.h"
 #include "m68k_asm.h"
 #include <algorithm>
 #include <cmath>
@@ -944,6 +945,121 @@ bool MacDesktop::extractArchiveBuffer(const std::vector<uint8_t>& raw, const std
     return true;
 }
 
+bool MacDesktop::mountHostDirectory(const std::string& dirPath, const std::string& volumeName,
+                                    std::string& statusMsg, bool openWindow) {
+    // If already mounted, refresh it in place!
+    for (size_t i = 0; i < mountedVolumes_.size(); ++i) {
+        if (mountedVolumes_[i].isHostBacked && mountedVolumes_[i].hostDir == dirPath) {
+            std::string err;
+            if (!HostVolume::refresh(mountedVolumes_[i], err)) {
+                statusMsg = err;
+                return false;
+            }
+            if (openWindow) {
+                bootPhase_ = 2;
+                openOrFocusWindow(DeskWinKind::FinderVolume, mountedVolumes_[i].name,
+                                  defaultRectForKind(DeskWinKind::FinderVolume), static_cast<int>(i));
+            }
+            statusMsg = "Refreshed host volume: " + mountedVolumes_[i].name;
+            showToast(statusMsg);
+            render();
+            return true;
+        }
+    }
+
+    MountedVolume vol;
+    std::string err;
+    if (!HostVolume::mountDirectory(dirPath, volumeName, vol, err)) {
+        statusMsg = err;
+        return false;
+    }
+
+    int idx = static_cast<int>(mountedVolumes_.size());
+    mountedVolumes_.push_back(std::move(vol));
+    const auto& mv = mountedVolumes_.back();
+    desktopIcons_.push_back({mv.name, qd_.screenWidth() - 56, 98 + idx * 62, 2, idx, false});
+
+    if (openWindow) {
+        bootPhase_ = 2;
+        openOrFocusWindow(DeskWinKind::FinderVolume, mv.name,
+                          {static_cast<int16_t>(68 + (idx % 6) * 14), static_cast<int16_t>(48 + (idx % 6) * 14),
+                           static_cast<int16_t>(296 + (idx % 6) * 14), static_cast<int16_t>(430 + (idx % 6) * 14)}, idx);
+    }
+    statusMsg = "Mounted Host Folder: " + mv.name + " (" + std::to_string(mv.files.size()) + " files)";
+    showToast(statusMsg);
+    render();
+    return true;
+}
+
+bool MacDesktop::setVolumeFileExecutable(int volIdx, int fileIdx, bool executable, std::string& statusMsg) {
+    if (volIdx < 0 || volIdx >= static_cast<int>(mountedVolumes_.size()) ||
+        fileIdx < 0 || fileIdx >= static_cast<int>(mountedVolumes_[volIdx].files.size())) {
+        statusMsg = "Invalid file selection.";
+        return false;
+    }
+    std::string err;
+    if (!HostVolume::setExecutable(mountedVolumes_[volIdx], static_cast<size_t>(fileIdx), executable, err)) {
+        statusMsg = err;
+        showToast(statusMsg);
+        return false;
+    }
+    const auto& f = mountedVolumes_[volIdx].files[fileIdx];
+    statusMsg = std::string(executable ? "Set executable (+x / APPL): " : "Cleared executable bit: ") + f.name;
+    showToast(statusMsg);
+    render();
+    return true;
+}
+
+bool MacDesktop::saveCurrentTextDocument(std::string& statusMsg) {
+    if (!textDocHostPath_.empty()) {
+        std::string err;
+        if (!HostVolume::writeTextFile(textDocHostPath_, textDoc_, err)) {
+            statusMsg = err;
+            showToast(statusMsg);
+            return false;
+        }
+        if (textDocVolumeIdx_ >= 0 && textDocVolumeIdx_ < static_cast<int>(mountedVolumes_.size()) &&
+            mountedVolumes_[textDocVolumeIdx_].isHostBacked) {
+            HostVolume::refresh(mountedVolumes_[textDocVolumeIdx_], err);
+        }
+        statusMsg = "Saved to host storage: " + textDocTitle_;
+        showToast(statusMsg);
+        return true;
+    }
+    // If no file path yet, save into the first mounted host-backed volume!
+    int hIdx = findFirstHostVolumeIndex();
+    if (hIdx >= 0) {
+        MacFileRecord f;
+        f.name = textDocTitle_.empty() ? "Untitled.txt" : textDocTitle_;
+        f.fileType = fourCC("TEXT");
+        f.creator = fourCC("ttxt");
+        f.dataFork.assign(textDoc_.begin(), textDoc_.end());
+        std::string err;
+        if (HostVolume::saveFile(mountedVolumes_[hIdx], f, err)) {
+            textDocVolumeIdx_ = hIdx;
+            for (const auto& mf : mountedVolumes_[hIdx].files) {
+                if (mf.name == f.name) { textDocHostPath_ = mf.hostPath; break; }
+            }
+            statusMsg = "Saved '" + f.name + "' to " + mountedVolumes_[hIdx].name;
+            showToast(statusMsg);
+            return true;
+        }
+        statusMsg = err;
+        showToast(statusMsg);
+        return false;
+    }
+    statusMsg = "Mount a Host Folder first to persist SimpleText documents.";
+    showToast(statusMsg);
+    return false;
+}
+
+int MacDesktop::findFirstHostVolumeIndex() const {
+    for (size_t i = 0; i < mountedVolumes_.size(); ++i) {
+        if (mountedVolumes_[i].isHostBacked) return static_cast<int>(i);
+    }
+    return -1;
+}
+
 bool MacDesktop::launchBuiltin68kApp(const std::string& id) {
     bootPhase_ = 2;
     ResourceFork rf;
@@ -1627,9 +1743,9 @@ void MacDesktop::renderFinderWindow(const DeskWindow& w, bool active) {
         const auto& mv = mountedVolumes_[w.volumeIndex];
         for (size_t i = 0; i < mv.files.size(); ++i) {
             const auto& f = mv.files[i];
-            bool isApp = (f.fileType == fourCC("APPL"));
+            bool isApp = f.executable || (f.fileType == fourCC("APPL"));
             drawEntry(static_cast<int>(i), f.name, isApp ? 3 : 2,
-                      isApp ? "68000 Application" : fourCCToString(f.fileType));
+                      isApp ? "68000 Application (+x)" : fourCCToString(f.fileType));
         }
     }
     qd_.setClipRect(savedClip);
@@ -2136,6 +2252,8 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
         if (itemIdx == 0) {
             textDocTitle_ = "Untitled";
             textDoc_.clear();
+            textDocHostPath_.clear();
+            textDocVolumeIdx_ = -1;
             textCursor_ = 0;
             openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - Untitled", defaultRectForKind(DeskWinKind::TeachText));
         } else if (itemIdx == 1) {
@@ -2215,17 +2333,52 @@ void MacDesktop::launchHDItem(const HDItem& item) {
 }
 
 void MacDesktop::launchVolumeFile(const MacFileRecord& f) {
-    if (!f.resourceFork.empty()) {
+    auto tryLaunchRF = [&](const std::vector<uint8_t>& buf) -> bool {
+        if (buf.empty()) return false;
         ResourceFork rf;
-        if (rf.parse(f.resourceFork) && rf.find(fourCC("CODE"), 0)) {
+        if (rf.parse(buf) && rf.find(fourCC("CODE"), 0)) {
             std::string err;
             if (!tb_.launchApplication(f.name, rf, err)) {
+                showToast(err);
+                if (onBeep) onBeep();
+            }
+            return true;
+        }
+        return false;
+    };
+
+    if (tryLaunchRF(f.resourceFork)) return;
+
+    // If marked executable (+x / APPL), also accept raw .rsrc, MacBinary, or raw 68000 machine code!
+    if (f.executable || f.fileType == fourCC("APPL")) {
+        if (tryLaunchRF(f.dataFork)) return;
+        MacFileRecord mb;
+        if (DiskLoader::parseMacBinary(f.dataFork, mb) && tryLaunchRF(mb.resourceFork)) return;
+        if (f.executable && !f.dataFork.empty()) {
+            // Wrap raw 68000 binary bytes into a synthetic CODE 0 / CODE 1 ResourceFork
+            ResourceFork synth;
+            std::vector<uint8_t> code0 = {
+                0x00, 0x00, 0x00, 0x20, // aboveA5
+                0x00, 0x00, 0x00, 0x20, // belowA5
+                0x00, 0x00, 0x00, 0x08, // jtSize
+                0x00, 0x00, 0x00, 0x20, // jtOffset
+                0x00, 0x00,             // entry offset 0
+                0x3F, 0x3C, 0x00, 0x01, // MOVE.W #1, -(SP)
+                0xA9, 0xF0              // _LoadSeg
+            };
+            std::vector<uint8_t> code1 = {0x00, 0x00, 0x00, 0x01};
+            code1.insert(code1.end(), f.dataFork.begin(), f.dataFork.end());
+            synth.addResource(fourCC("CODE"), 0, code0);
+            synth.addResource(fourCC("CODE"), 1, code1);
+            std::string err;
+            if (!tb_.launchApplication(f.name, synth, err)) {
                 showToast(err);
                 if (onBeep) onBeep();
             }
             return;
         }
     }
+
     if (!f.dataFork.empty() &&
         (ArchiveExtractor::isArchiveFilename(f.name) || ArchiveExtractor::isArchiveBuffer(f.dataFork, f.name))) {
         std::string msg;
@@ -2234,11 +2387,22 @@ void MacDesktop::launchVolumeFile(const MacFileRecord& f) {
     }
     if (!f.dataFork.empty()) {
         textDocTitle_ = f.name;
+        textDocHostPath_ = f.hostPath;
+        textDocVolumeIdx_ = -1;
+        if (!f.hostPath.empty()) {
+            for (size_t vi = 0; vi < mountedVolumes_.size(); ++vi) {
+                if (mountedVolumes_[vi].isHostBacked) {
+                    for (const auto& mf : mountedVolumes_[vi].files) {
+                        if (mf.hostPath == f.hostPath) { textDocVolumeIdx_ = static_cast<int>(vi); break; }
+                    }
+                }
+            }
+        }
         textDoc_.assign(reinterpret_cast<const char*>(f.dataFork.data()),
                         std::min<size_t>(f.dataFork.size(), 8192));
         std::replace(textDoc_.begin(), textDoc_.end(), '\r', '\n');
         textCursor_ = 0;
-        openOrFocusWindow(DeskWinKind::TeachText, "TeachText - " + f.name, defaultRectForKind(DeskWinKind::TeachText));
+        openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - " + f.name, defaultRectForKind(DeskWinKind::TeachText));
         return;
     }
     showToast("Cannot open " + f.name + " (no CODE or text data)");
@@ -2324,21 +2488,37 @@ void MacDesktop::onRightClick(int x, int y) {
             int itemIdx = hitTestFinderItem(*tw, lx, ly);
             if (itemIdx >= 0) {
                 tw->selectedItem = itemIdx;
-                const auto& f = mountedVolumes_[tw->volumeIndex].files[itemIdx];
+                const auto& mv = mountedVolumes_[tw->volumeIndex];
+                const auto& f = mv.files[itemIdx];
                 bool canExtract = !f.dataFork.empty() &&
                                   (ArchiveExtractor::isArchiveFilename(f.name) ||
                                    ArchiveExtractor::isArchiveBuffer(f.dataFork, f.name));
+                bool isExec = f.executable || (f.fileType == fourCC("APPL"));
+                int hostVolIdx = findFirstHostVolumeIndex();
                 contextMenu_.targetVolumeIdx = tw->volumeIndex;
                 contextMenu_.targetFileIdx = itemIdx;
-                contextMenu_.items.push_back({"Extract Archive", "extract_file", canExtract, true});
+                contextMenu_.items.push_back({"Extract Archive", "extract_file", canExtract, false});
+                contextMenu_.items.push_back({isExec ? "Remove Executable (-x)" : "Set Executable (+x / APPL)",
+                                              isExec ? "clear_exec" : "set_exec", true, true});
+                if (!mv.isHostBacked && hostVolIdx >= 0) {
+                    contextMenu_.items.push_back({"Save to " + mountedVolumes_[hostVolIdx].name,
+                                                  "save_file_host", true, true});
+                }
                 contextMenu_.items.push_back({"Open", "open_file", true, false});
                 contextMenu_.items.push_back({"Get Info", "get_info", true, false});
             } else {
-                contextMenu_.items.push_back({"Extract Archive (.sit/.hqx)...", "extract_host", true, true});
+                const auto& mv = mountedVolumes_[tw->volumeIndex];
+                contextMenu_.targetVolumeIdx = tw->volumeIndex;
+                if (mv.isHostBacked) {
+                    contextMenu_.items.push_back({"Refresh Host Folder", "refresh_vol", true, true});
+                }
+                contextMenu_.items.push_back({"Extract Archive (.sit/.hqx)...", "extract_host", true, false});
+                contextMenu_.items.push_back({"Mount Host Folder...", "mount_host_dir", true, true});
                 contextMenu_.items.push_back({"Open Mac App or Disk...", "open_host", true, false});
             }
         } else {
-            contextMenu_.items.push_back({"Extract Archive (.sit/.hqx)...", "extract_host", true, true});
+            contextMenu_.items.push_back({"Extract Archive (.sit/.hqx)...", "extract_host", true, false});
+            contextMenu_.items.push_back({"Mount Host Folder...", "mount_host_dir", true, true});
             contextMenu_.items.push_back({"Open Mac App or Disk...", "open_host", true, false});
         }
         break;
@@ -2373,11 +2553,22 @@ void MacDesktop::onRightClick(int x, int y) {
             }
             contextMenu_.targetVolumeIdx = vIdx;
             contextMenu_.targetFileIdx = archFileIdx;
-            contextMenu_.items.push_back({"Extract Archive", "extract_vol", archFileIdx >= 0, true});
+            int hostVolIdx = findFirstHostVolumeIndex();
+            if (mv.isHostBacked) {
+                contextMenu_.items.push_back({"Refresh Host Folder", "refresh_vol", true, true});
+            } else {
+                contextMenu_.items.push_back({"Extract Archive", "extract_vol", archFileIdx >= 0,
+                                              hostVolIdx < 0});
+                if (hostVolIdx >= 0) {
+                    contextMenu_.items.push_back({"Save All to " + mountedVolumes_[hostVolIdx].name,
+                                                  "save_vol_host", true, true});
+                }
+            }
             contextMenu_.items.push_back({"Open Volume", "open_vol", true, false});
             contextMenu_.items.push_back({"Eject", "eject_vol", true, false});
         } else {
-            contextMenu_.items.push_back({"Extract Archive (.sit/.hqx)...", "extract_host", true, true});
+            contextMenu_.items.push_back({"Extract Archive (.sit/.hqx)...", "extract_host", true, false});
+            contextMenu_.items.push_back({"Mount Host Folder...", "mount_host_dir", true, true});
             contextMenu_.items.push_back({"Open Mac App or Disk...", "open_host", true, false});
             contextMenu_.items.push_back({"Clean Up Desktop", "cleanup", true, false});
         }
@@ -2457,6 +2648,41 @@ void MacDesktop::executeContextMenuAction(const ContextMenuItem& item) {
             std::string msg;
             extractArchiveBuffer(raw, fname, msg);
         }
+    } else if (item.action == "set_exec" || item.action == "clear_exec") {
+        std::string msg;
+        setVolumeFileExecutable(vIdx, fIdx, item.action == "set_exec", msg);
+    } else if (item.action == "save_file_host") {
+        int hIdx = findFirstHostVolumeIndex();
+        if (hIdx >= 0 && vIdx >= 0 && vIdx < static_cast<int>(mountedVolumes_.size()) &&
+            fIdx >= 0 && fIdx < static_cast<int>(mountedVolumes_[vIdx].files.size())) {
+            MacFileRecord copy = mountedVolumes_[vIdx].files[fIdx];
+            std::string err;
+            if (HostVolume::saveFile(mountedVolumes_[hIdx], copy, err)) {
+                showToast("Saved '" + copy.name + "' to " + mountedVolumes_[hIdx].name);
+            } else {
+                showToast(err);
+            }
+        }
+    } else if (item.action == "save_vol_host") {
+        int hIdx = findFirstHostVolumeIndex();
+        if (hIdx >= 0 && vIdx >= 0 && vIdx < static_cast<int>(mountedVolumes_.size())) {
+            int saved = 0;
+            std::string err;
+            for (const auto& f : mountedVolumes_[vIdx].files) {
+                if (HostVolume::saveFile(mountedVolumes_[hIdx], f, err)) saved++;
+            }
+            showToast("Saved " + std::to_string(saved) + " files to " + mountedVolumes_[hIdx].name);
+        }
+    } else if (item.action == "refresh_vol") {
+        if (vIdx >= 0 && vIdx < static_cast<int>(mountedVolumes_.size()) && mountedVolumes_[vIdx].isHostBacked) {
+            std::string err;
+            if (HostVolume::refresh(mountedVolumes_[vIdx], err)) {
+                showToast("Refreshed " + mountedVolumes_[vIdx].name + " (" +
+                          std::to_string(mountedVolumes_[vIdx].files.size()) + " files)");
+            } else {
+                showToast(err);
+            }
+        }
     } else if (item.action == "open_file") {
         if (vIdx >= 0 && vIdx < static_cast<int>(mountedVolumes_.size()) &&
             fIdx >= 0 && fIdx < static_cast<int>(mountedVolumes_[vIdx].files.size())) {
@@ -2467,15 +2693,21 @@ void MacDesktop::executeContextMenuAction(const ContextMenuItem& item) {
         if (vIdx >= 0 && vIdx < static_cast<int>(mountedVolumes_.size()) &&
             fIdx >= 0 && fIdx < static_cast<int>(mountedVolumes_[vIdx].files.size())) {
             const auto& f = mountedVolumes_[vIdx].files[fIdx];
-            char info[160];
-            std::snprintf(info, sizeof(info), "%s [%s/%s] Data: %zu B, Rsrc: %zu B",
+            bool isExec = f.executable || (f.fileType == fourCC("APPL"));
+            char info[180];
+            std::snprintf(info, sizeof(info), "%s [%s/%s]%s Data: %zu B, Rsrc: %zu B",
                           f.name.c_str(), fourCCToString(f.fileType).c_str(),
                           fourCCToString(f.creator).c_str(),
+                          isExec ? " [+x]" : "",
                           f.dataFork.size(), f.resourceFork.size());
             showToast(info);
         }
     } else if (item.action == "open_vol") {
         if (vIdx >= 0 && vIdx < static_cast<int>(mountedVolumes_.size())) {
+            if (mountedVolumes_[vIdx].isHostBacked) {
+                std::string err;
+                HostVolume::refresh(mountedVolumes_[vIdx], err);
+            }
             openOrFocusWindow(DeskWinKind::FinderVolume, mountedVolumes_[vIdx].name,
                               defaultRectForKind(DeskWinKind::FinderVolume), vIdx);
         }
@@ -2483,6 +2715,8 @@ void MacDesktop::executeContextMenuAction(const ContextMenuItem& item) {
         ejectVolume(vIdx);
     } else if (item.action == "extract_host") {
         if (onRequestExtractArchive) onRequestExtractArchive();
+    } else if (item.action == "mount_host_dir") {
+        if (onRequestMountHostFolder) onRequestMountHostFolder();
     } else if (item.action == "open_host") {
         if (onRequestOpenFile) onRequestOpenFile();
     } else if (item.action == "cleanup") {
@@ -2834,6 +3068,14 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
     if (cmd && (ascii == 'v' || ascii == 'V')) {
         if (pasteFromHostClipboard()) render();
         return;
+    }
+    if (cmd && (ascii == 's' || ascii == 'S')) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::TeachText) {
+            std::string msg;
+            saveCurrentTextDocument(msg);
+            render();
+            return;
+        }
     }
 
     DeskWindow* tw = topWindow();

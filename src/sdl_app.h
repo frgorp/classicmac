@@ -7,6 +7,7 @@
 #include "mac_desktop.h"
 #include "mac_audio.h"
 #include "shader_pipeline.h"
+#include "emulator_config.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -32,9 +33,21 @@ struct LaunchOptions {
     int scale = 2;
     std::string customShaderFile;
     std::string openFile;
+    std::string sharedDir;
+    std::string configFile = "classicmac.ini";
     std::string runDemo;
     std::string headlessScreenshot;
     int headlessFrames = 10;
+
+    // Track explicit CLI overrides so classicmac.ini defaults aren't clobbered when omitted
+    bool cliSetFastBoot = false;
+    bool cliSetColorMode = false;
+    bool cliSetHiResMode = false;
+    bool cliSetCrtPreset = false;
+    bool cliSetBezel = false;
+    bool cliSetScanlines = false;
+    bool cliSetMuteAudio = false;
+    bool cliSetScale = false;
 };
 
 // Save the 512x342 Mac screen (monochrome or Color QuickDraw) as a crisp PPM image
@@ -120,6 +133,12 @@ private:
     std::string fileModalError_;
     std::string alertMsg_;
 
+    // Persistent configuration (classicmac.ini) & bound host folder
+    std::string configPath_ = "classicmac.ini";
+    std::string hostVolumeDir_;
+    std::string hostVolumeName_ = "Shared HD";
+    std::string customShaderPath_;
+
     // OpenGL helpers
     bool initGL();
     void shutdownGL();
@@ -137,9 +156,11 @@ private:
     void zoomWindowBy(double factor);
     void triggerOpenMacFile();
     void triggerExtractArchive();
+    void triggerMountHostFolder();
     void triggerLoadShaderFile();
     void triggerSaveScreenshot();
     void executeFileAction(int mode, const std::string& path);
+    void saveConfigNow(bool showNotice = false);
 
     // ImGui UI panels
     void renderImGui(int winW, int winH);

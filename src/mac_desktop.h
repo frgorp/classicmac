@@ -90,12 +90,24 @@ public:
     // Mount an external disk image / StuffIt (.sit/.sea) / BinHex (.hqx) / MacBinary / rsrc onto the desktop
     bool mountExternalFile(const std::string& path, std::string& statusMsg);
 
+    // Bind a host filesystem directory as a persistent mounted Classic Mac volume
+    bool mountHostDirectory(const std::string& dirPath, const std::string& volumeName, std::string& statusMsg,
+                            bool openWindow = false);
+
     // Extract an in-memory Classic Mac archive (.sit/.sea/.hqx/.bin) and mount the extracted volume
     bool extractArchiveBuffer(const std::vector<uint8_t>& raw, const std::string& filename, std::string& statusMsg);
+
+    // Toggle/set the executable bit (+x / APPL) on a file inside a mounted volume
+    bool setVolumeFileExecutable(int volIdx, int fileIdx, bool executable, std::string& statusMsg);
+
+    // Save current SimpleText document back to host storage if bound to a host volume
+    bool saveCurrentTextDocument(std::string& statusMsg);
 
     // Query mounted volumes & context menu state (for UI & tests)
     const std::vector<MountedVolume>& mountedVolumes() const { return mountedVolumes_; }
     bool isContextMenuOpen() const { return contextMenu_.open; }
+    int desktopPattern() const { return deskPatternIdx_; }
+    void setDesktopPattern(int idx) { deskPatternIdx_ = ((idx % 16) + 16) % 16; render(); }
 
     // Launch one of the built-in 68000 native apps by name ("bounce", "qd", "moire", "hello")
     bool launchBuiltin68kApp(const std::string& id);
@@ -118,6 +130,7 @@ public:
     std::function<void()> onBeep;
     std::function<void()> onRequestExtractArchive;
     std::function<void()> onRequestOpenFile;
+    std::function<void()> onRequestMountHostFolder;
 
 private:
     Memory& mem_;
@@ -176,6 +189,8 @@ private:
     // TeachText
     std::string textDocTitle_ = "Read Me";
     std::string textDoc_;
+    std::string textDocHostPath_;
+    int textDocVolumeIdx_ = -1;
     size_t textCursor_ = 0;
     int16_t textFont_ = FONT_GENEVA;
 
@@ -312,6 +327,7 @@ private:
     void updateContextMenuHover(int x, int y);
     void executeContextMenuAction(const ContextMenuItem& item);
     void ejectVolume(int volIdx);
+    int findFirstHostVolumeIndex() const;
     int hitTestFinderItem(const DeskWindow& w, int lx, int ly) const;
     void showToast(const std::string& msg);
 };

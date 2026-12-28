@@ -195,6 +195,8 @@ add_library(classicmac_core STATIC
     src/ui_widget_adapter.cpp
     src/resource_mgr.cpp
     src/archive_extractor.cpp
+    src/emulator_config.cpp
+    src/host_volume.cpp
     src/disk_loader.cpp
     src/http_client.cpp
     src/web_engine.cpp
@@ -242,7 +244,7 @@ endif()
 
 if(WIN32)
     target_compile_definitions(classicmac PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN SDL_MAIN_HANDLED)
-    target_link_libraries(classicmac PRIVATE opengl32 comdlg32)
+    target_link_libraries(classicmac PRIVATE opengl32 comdlg32 shell32)
     if(MINGW)
         target_link_options(classicmac PRIVATE -static -static-libgcc -static-libstdc++ -mwindows)
     endif()

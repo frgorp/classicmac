@@ -1,0 +1,45 @@
+#pragma once
+
+#include <string>
+
+namespace mac {
+
+// User-configurable persistent emulator settings stored in classicmac.ini
+struct EmulatorConfig {
+    // [display]
+    bool colorMode = true;
+    bool hiResMode = true;
+    int scale = 2;
+    bool dynamicScale = true;
+    bool sharpScale = true;
+    bool smoothFilter = false;
+    bool bezel = true;
+    std::string phosphor = "classic_crt"; // "classic_crt" | "pure_bw" | "warm_paper"
+    int desktopPattern = 2;
+    bool crtPreset = false;
+    bool scanlines = false;
+    std::string customShaderFile;
+
+    // [audio]
+    bool muteAudio = false;
+    float volume = 0.80f;
+
+    // [boot]
+    bool fastBoot = false;
+
+    // [storage]
+    std::string hostVolumeDir;              // Host directory bound as a persistent Classic Mac volume
+    std::string hostVolumeName = "Shared HD";
+
+    // Load settings from an INI file. Returns true if the file existed and was parsed.
+    bool loadFromFile(const std::string& path);
+
+    // Save settings to an INI file with human-readable section headers and comments.
+    bool saveToFile(const std::string& path) const;
+
+    // Parse / serialize helpers (directly testable without filesystem I/O)
+    bool parseString(const std::string& content);
+    std::string serialize() const;
+};
+
+} // namespace mac

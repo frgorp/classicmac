@@ -8,11 +8,14 @@ namespace mac {
 
 struct MacFileRecord {
     std::string name;
-    uint32_t fileType = 0;    // e.g. 'APPL', 'TEXT', 'PNTG'
-    uint32_t creator  = 0;    // e.g. 'MACA', 'ttxt', 'MPNT'
+    uint32_t fileType = 0;     // e.g. 'APPL', 'TEXT', 'PNTG'
+    uint32_t creator  = 0;     // e.g. 'MACA', 'ttxt', 'MPNT'
+    uint32_t prevFileType = 0; // Original type before toggling executable bit
+    bool executable = false;   // Explicit executable bit (+x / APPL)
     bool isFolder = false;
     uint32_t parentId = 0;
     uint32_t nodeId = 0;
+    std::string hostPath;      // Bound host filesystem path (if on a Host Folder volume)
     std::vector<uint8_t> dataFork;
     std::vector<uint8_t> resourceFork;
 };
@@ -20,7 +23,9 @@ struct MacFileRecord {
 struct MountedVolume {
     std::string name;
     std::string sourcePath;
-    std::string format; // "HFS", "MFS", "MacBinary", "ResourceFork", "Virtual"
+    std::string format; // "HFS", "MFS", "MacBinary", "ResourceFork", "StuffIt", "Host Folder", "Virtual"
+    bool isHostBacked = false;
+    std::string hostDir;
     uint32_t totalBytes = 0;
     uint32_t freeBytes = 0;
     std::vector<MacFileRecord> files;

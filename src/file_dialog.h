@@ -23,4 +23,6 @@ FileDialogResult nativeSaveFileDialog(const std::string& title,
                                       const std::string& filterLabel,
                                       const std::string& patternsSpaceSep);
 
+FileDialogResult nativeSelectFolderDialog(const std::string& title);
+
 } // namespace mac

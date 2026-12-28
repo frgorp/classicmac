@@ -19,7 +19,9 @@ static void printUsage(const char* prog) {
         "  --no-bezel                   Disable classic Platinum Mac bezel\n"
         "  --scanlines                  Enable subtle CRT scanlines\n"
         "  --mute                       Start with audio muted\n"
-        "  --open <file>                Mount/launch a MacBinary (.bin), HFS/MFS (.dsk/.img), or .rsrc\n"
+        "  --open <file>                Mount/launch a .sit, .hqx, .bin, HFS/MFS .dsk/.img, or .rsrc\n"
+        "  --shared-dir <folder>        Mount a host directory as a persistent Classic Mac volume\n"
+        "  --config <classicmac.ini>    Load/save emulator settings from a custom INI file\n"
         "  --run-demo <name>            Launch built-in 68000 app: browser | bounce | qd | moire | hello\n"
         "  --headless-screenshot <ppm>  Render frames headlessly and write a PPM image (no display needed)\n"
         "  --frames <N>                 Number of frames to simulate for headless screenshot (default: 10)\n"
@@ -36,29 +38,33 @@ int main(int argc, char** argv) {
             printUsage(argv[0]);
             return 0;
         } else if (arg == "--fast-boot") {
-            opts.fastBoot = true;
+            opts.fastBoot = true; opts.cliSetFastBoot = true;
         } else if (arg == "--color") {
-            opts.colorMode = true;
+            opts.colorMode = true; opts.cliSetColorMode = true;
         } else if (arg == "--mono") {
-            opts.colorMode = false;
+            opts.colorMode = false; opts.cliSetColorMode = true;
         } else if (arg == "--hires") {
-            opts.hiResMode = true;
+            opts.hiResMode = true; opts.cliSetHiResMode = true;
         } else if (arg == "--classic-res" || arg == "--lowres") {
-            opts.hiResMode = false;
+            opts.hiResMode = false; opts.cliSetHiResMode = true;
         } else if (arg == "--crt") {
-            opts.crtPreset = true;
+            opts.crtPreset = true; opts.cliSetCrtPreset = true;
         } else if (arg == "--shader" && i + 1 < argc) {
             opts.customShaderFile = argv[++i];
         } else if (arg == "--no-bezel") {
-            opts.bezel = false;
+            opts.bezel = false; opts.cliSetBezel = true;
         } else if (arg == "--scanlines") {
-            opts.scanlines = true;
+            opts.scanlines = true; opts.cliSetScanlines = true;
         } else if (arg == "--mute") {
-            opts.muteAudio = true;
+            opts.muteAudio = true; opts.cliSetMuteAudio = true;
         } else if (arg == "--scale" && i + 1 < argc) {
-            opts.scale = std::atoi(argv[++i]);
+            opts.scale = std::atoi(argv[++i]); opts.cliSetScale = true;
         } else if (arg == "--open" && i + 1 < argc) {
             opts.openFile = argv[++i];
+        } else if (arg == "--shared-dir" && i + 1 < argc) {
+            opts.sharedDir = argv[++i];
+        } else if (arg == "--config" && i + 1 < argc) {
+            opts.configFile = argv[++i];
         } else if (arg == "--run-demo" && i + 1 < argc) {
             opts.runDemo = argv[++i];
         } else if (arg == "--headless-screenshot" && i + 1 < argc) {

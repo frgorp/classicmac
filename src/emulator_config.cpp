@@ -1,0 +1,134 @@
+#include "emulator_config.h"
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+
+namespace mac {
+namespace {
+
+static std::string trimWS(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) a++;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) b--;
+    return s.substr(a, b - a);
+}
+
+static std::string toLowerStr(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+static bool parseBool(const std::string& val, bool fallback) {
+    std::string v = toLowerStr(trimWS(val));
+    if (v == "1" || v == "true" || v == "yes" || v == "on") return true;
+    if (v == "0" || v == "false" || v == "no" || v == "off") return false;
+    return fallback;
+}
+
+} // namespace
+
+bool EmulatorConfig::parseString(const std::string& content) {
+    std::istringstream iss(content);
+    std::string line;
+    std::string section;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::string t = trimWS(line);
+        if (t.empty() || t[0] == '#' || t[0] == ';') continue;
+
+        if (t.front() == '[' && t.back() == ']') {
+            section = toLowerStr(trimWS(t.substr(1, t.size() - 2)));
+            continue;
+        }
+
+        size_t eq = t.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = toLowerStr(trimWS(t.substr(0, eq)));
+        std::string val = trimWS(t.substr(eq + 1));
+
+        if (section == "display" || section.empty()) {
+            if (key == "color_mode") colorMode = parseBool(val, colorMode);
+            else if (key == "hires_mode") hiResMode = parseBool(val, hiResMode);
+            else if (key == "scale") scale = std::clamp(std::atoi(val.c_str()), 1, 3);
+            else if (key == "dynamic_scale") dynamicScale = parseBool(val, dynamicScale);
+            else if (key == "sharp_scale") sharpScale = parseBool(val, sharpScale);
+            else if (key == "smooth_filter") smoothFilter = parseBool(val, smoothFilter);
+            else if (key == "bezel") bezel = parseBool(val, bezel);
+            else if (key == "phosphor") {
+                std::string p = toLowerStr(val);
+                if (p == "classic_crt" || p == "pure_bw" || p == "warm_paper") phosphor = p;
+            } else if (key == "desktop_pattern") {
+                desktopPattern = std::clamp(std::atoi(val.c_str()), 0, 15);
+            } else if (key == "crt_preset") crtPreset = parseBool(val, crtPreset);
+            else if (key == "scanlines") scanlines = parseBool(val, scanlines);
+            else if (key == "custom_shader") customShaderFile = val;
+        }
+        if (section == "audio" || section.empty()) {
+            if (key == "muted") muteAudio = parseBool(val, muteAudio);
+            else if (key == "volume") volume = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 1.0f);
+        }
+        if (section == "boot" || section.empty()) {
+            if (key == "fast_boot") fastBoot = parseBool(val, fastBoot);
+        }
+        if (section == "storage" || section.empty()) {
+            if (key == "host_volume_dir" || key == "shared_dir") hostVolumeDir = val;
+            else if (key == "host_volume_name" || key == "shared_volume_name") {
+                if (!val.empty()) hostVolumeName = val;
+            }
+        }
+    }
+    return true;
+}
+
+std::string EmulatorConfig::serialize() const {
+    char volBuf[32];
+    std::snprintf(volBuf, sizeof(volBuf), "%.2f", std::clamp(volume, 0.0f, 1.0f));
+
+    std::ostringstream oss;
+    oss << "# ClassicMac Configuration (classicmac.ini)\n"
+        << "# Saved automatically on exit or via Emulator -> Save Settings\n\n"
+        << "[display]\n"
+        << "color_mode = " << (colorMode ? "true" : "false") << "\n"
+        << "hires_mode = " << (hiResMode ? "true" : "false") << "\n"
+        << "scale = " << std::clamp(scale, 1, 3) << "\n"
+        << "dynamic_scale = " << (dynamicScale ? "true" : "false") << "\n"
+        << "sharp_scale = " << (sharpScale ? "true" : "false") << "\n"
+        << "smooth_filter = " << (smoothFilter ? "true" : "false") << "\n"
+        << "bezel = " << (bezel ? "true" : "false") << "\n"
+        << "phosphor = " << phosphor << "\n"
+        << "desktop_pattern = " << std::clamp(desktopPattern, 0, 15) << "\n"
+        << "crt_preset = " << (crtPreset ? "true" : "false") << "\n"
+        << "scanlines = " << (scanlines ? "true" : "false") << "\n"
+        << "custom_shader = " << customShaderFile << "\n\n"
+        << "[audio]\n"
+        << "muted = " << (muteAudio ? "true" : "false") << "\n"
+        << "volume = " << volBuf << "\n\n"
+        << "[boot]\n"
+        << "fast_boot = " << (fastBoot ? "true" : "false") << "\n\n"
+        << "[storage]\n"
+        << "# Host directory bound as a persistent Classic Mac volume (leave empty to disable)\n"
+        << "host_volume_dir = " << hostVolumeDir << "\n"
+        << "host_volume_name = " << (hostVolumeName.empty() ? "Shared HD" : hostVolumeName) << "\n";
+    return oss.str();
+}
+
+bool EmulatorConfig::loadFromFile(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) return false;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return parseString(ss.str());
+}
+
+bool EmulatorConfig::saveToFile(const std::string& path) const {
+    std::ofstream out(path, std::ios::trunc);
+    if (!out) return false;
+    out << serialize();
+    return out.good();
+}
+
+} // namespace mac
