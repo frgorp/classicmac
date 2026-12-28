@@ -70,6 +70,7 @@ private:
     // Display / OpenGL state
     int scale_ = 2;
     bool dynamicScale_ = true;
+    bool sharpScale_ = true;  // Sharp-Bilinear pixel-art filter on fractional scales + 1:1 snap
     bool smoothFilter_ = false;
     bool bezel_ = true;
     PhosphorMode phosphor_ = PhosphorMode::ClassicCRT;
@@ -123,8 +124,8 @@ private:
     bool initGL();
     void shutdownGL();
     void ensureShaderProgram();
-    void uploadFramebufferTexture();
-    void computeDisplayRect(int winW, int winH);
+    void uploadFramebufferTexture(bool useLinear);
+    void computeDisplayRect(int winW, int winH, int fbW, int fbH);
     void renderMacDisplayGL(int winW, int winH, int fbW, int fbH);
 
     // Input mapping

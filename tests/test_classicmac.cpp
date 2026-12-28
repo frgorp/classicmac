@@ -321,6 +321,7 @@ TEST(ShaderPipelineTest, BuiltinCustomModifierAndGLSLGeneration) {
     EXPECT_NE(fs.find("mod_uv_crt_curve"), std::string::npos);
     EXPECT_NE(fs.find("mod_col_scanlines"), std::string::npos);
     EXPECT_NE(fs.find("mod_col_invert_fx"), std::string::npos);
+    EXPECT_NE(fs.find("uSharpScale"), std::string::npos);
 
     // Custom fragment shader override and clear
     sp.setCustomFragmentSource("#version 120\nvoid main(){ gl_FragColor=vec4(1.0); }\n", "test.frag");

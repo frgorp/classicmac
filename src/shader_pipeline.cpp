@@ -235,6 +235,7 @@ std::string ShaderPipeline::generateFragmentShader() const {
        << "uniform vec2 uMacSize;\n"
        << "uniform vec2 uResolution;\n"
        << "uniform float uTime;\n"
+       << "uniform int uSharpScale;\n"
        << "uniform int uModEnabled[" << MAX_MODIFIERS << "];\n"
        << "uniform float uModIntensity[" << MAX_MODIFIERS << "];\n"
        << "varying vec2 vUV;\n\n";
@@ -266,7 +267,16 @@ std::string ShaderPipeline::generateFragmentShader() const {
        << "        gl_FragColor = vec4(0.06, 0.06, 0.07, 1.0);\n"
        << "        return;\n"
        << "    }\n"
-       << "    vec3 col = texture2D(uTex, uv).rgb;\n";
+       << "    vec2 sampleUV = uv;\n"
+       << "    if (uSharpScale != 0 && uMacSize.x > 0.0 && uResolution.x > 0.0) {\n"
+       << "        vec2 scale = uResolution / uMacSize;\n"
+       << "        vec2 p = uv * uMacSize - 0.5;\n"
+       << "        vec2 fl = floor(p);\n"
+       << "        vec2 fr = p - fl;\n"
+       << "        vec2 smoothFr = clamp((fr - 0.5) * scale + 0.5, 0.0, 1.0);\n"
+       << "        sampleUV = clamp((fl + 0.5 + smoothFr) / uMacSize, 0.0, 1.0);\n"
+       << "    }\n"
+       << "    vec3 col = texture2D(uTex, sampleUV).rgb;\n";
 
     for (size_t i = 0; i < mods_.size(); ++i) {
         if (!mods_[i].glslBody.empty()) {

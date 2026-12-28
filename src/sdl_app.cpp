@@ -366,7 +366,7 @@ void ClassicMacApp::ensureShaderProgram() {
     compiledShaderVersion_ = shaders_.sourceVersion();
 }
 
-void ClassicMacApp::uploadFramebufferTexture() {
+void ClassicMacApp::uploadFramebufferTexture(bool useLinear) {
     const MacCursor& cur = QuickDraw::standardCursor(desktop_.activeCursor());
     const MacCursor* curPtr = desktop_.isBooting() ? nullptr : &cur;
     buildRGBFramebuffer(mem_, qd_, phosphor_, curPtr, desktop_.cursorPos(), srcRGB_);
@@ -374,7 +374,7 @@ void ClassicMacApp::uploadFramebufferTexture() {
     int sw = static_cast<int>(mem_.screenWidth());
     int sh = static_cast<int>(mem_.screenHeight());
     glBindTexture(GL_TEXTURE_2D, texId_);
-    GLint filt = smoothFilter_ ? GL_LINEAR : GL_NEAREST;
+    GLint filt = useLinear ? GL_LINEAR : GL_NEAREST;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
     if (sw != texW_ || sh != texH_) {
@@ -386,12 +386,17 @@ void ClassicMacApp::uploadFramebufferTexture() {
     }
 }
 
-void ClassicMacApp::computeDisplayRect(int winW, int winH) {
+void ClassicMacApp::computeDisplayRect(int winW, int winH, int fbW, int fbH) {
     int pad = bezel_ ? 24 : 0;
     int areaTop = menuBarH_;
     int areaH = std::max(64, winH - menuBarH_ - statusBarH_);
     int aw = std::max(64, winW - pad);
     int ah = std::max(64, areaH - pad);
+
+    int srcW = static_cast<int>(mem_.screenWidth());
+    int srcH = static_cast<int>(mem_.screenHeight());
+    double dpiX = (winW > 0) ? (static_cast<double>(fbW) / static_cast<double>(winW)) : 1.0;
+    double dpiY = (winH > 0) ? (static_cast<double>(fbH) / static_cast<double>(winH)) : 1.0;
 
     if (dynamicScale_) {
         double sx = static_cast<double>(aw) / static_cast<double>(SCREEN_WIDTH);
@@ -399,6 +404,22 @@ void ClassicMacApp::computeDisplayRect(int winW, int winH) {
         double s = std::max(0.25, std::min(sx, sy));
         dispW_ = static_cast<int>(std::round(SCREEN_WIDTH * s));
         dispH_ = static_cast<int>(std::round(SCREEN_HEIGHT * s));
+
+        // Snap to exact 1:1 or integer physical pixels whenever we're within ~3% of an integer
+        // multiple of the active Mac framebuffer (prevents 1.008x shimmer on 1px bitmap fonts!).
+        if (sharpScale_) {
+            double physW = dispW_ * dpiX;
+            double physH = dispH_ * dpiY;
+            int intK = std::max(1, static_cast<int>(std::round(physW / std::max(1, srcW))));
+            double targetPhysW = static_cast<double>(srcW * intK);
+            double targetPhysH = static_cast<double>(srcH * intK);
+            if (std::abs(physW - targetPhysW) / targetPhysW < 0.035 &&
+                std::abs(physH - targetPhysH) / targetPhysH < 0.035 &&
+                targetPhysW <= aw * dpiX + 1.0 && targetPhysH <= ah * dpiY + 1.0) {
+                dispW_ = static_cast<int>(std::round(targetPhysW / dpiX));
+                dispH_ = static_cast<int>(std::round(targetPhysH / dpiY));
+            }
+        }
     } else {
         dispW_ = static_cast<int>(SCREEN_WIDTH) * scale_;
         dispH_ = static_cast<int>(SCREEN_HEIGHT) * scale_;
@@ -408,9 +429,23 @@ void ClassicMacApp::computeDisplayRect(int winW, int winH) {
 }
 
 void ClassicMacApp::renderMacDisplayGL(int winW, int winH, int fbW, int fbH) {
-    computeDisplayRect(winW, winH);
+    computeDisplayRect(winW, winH, fbW, fbH);
     ensureShaderProgram();
-    uploadFramebufferTexture();
+
+    int srcW = static_cast<int>(mem_.screenWidth());
+    int srcH = static_cast<int>(mem_.screenHeight());
+    int physDispW = (winW > 0) ? static_cast<int>(std::round(static_cast<double>(dispW_) * fbW / winW)) : dispW_;
+    int physDispH = (winH > 0) ? static_cast<int>(std::round(static_cast<double>(dispH_) * fbH / winH)) : dispH_;
+    bool exactInteger = (physDispW >= srcW && physDispH >= srcH &&
+                         (physDispW % srcW) == 0 && (physDispH % srcH) == 0);
+
+    bool anyMod = shaders_.hasCustomFragment();
+    for (const auto& m : shaders_.modifiers()) if (m.enabled) anyMod = true;
+    bool needSharpShader = sharpScale_ && !smoothFilter_ && !exactInteger && !shaders_.hasCustomFragment();
+    bool useGLSL = glslReady_ && shaderProg_ != 0 && (anyMod || needSharpShader);
+    bool useLinearTex = smoothFilter_ || needSharpShader;
+
+    uploadFramebufferTexture(useLinearTex);
 
     glViewport(0, 0, fbW, fbH);
     if (bezel_) {
@@ -451,21 +486,24 @@ void ClassicMacApp::renderMacDisplayGL(int winW, int winH, int fbW, int fbH) {
     glBindTexture(GL_TEXTURE_2D, texId_);
     glColor3f(1.0f, 1.0f, 1.0f);
 
-    bool anyMod = shaders_.hasCustomFragment();
-    for (const auto& m : shaders_.modifiers()) if (m.enabled) anyMod = true;
-    bool useGLSL = glslReady_ && shaderProg_ != 0 && anyMod;
     if (useGLSL) {
         gGL.UseProgram(shaderProg_);
-        GLint locTex = gGL.GetUniformLocation(shaderProg_, "uTex");
-        GLint locSrc = gGL.GetUniformLocation(shaderProg_, "uSrcSize");
-        GLint locOut = gGL.GetUniformLocation(shaderProg_, "uOutSize");
-        GLint locTim = gGL.GetUniformLocation(shaderProg_, "uTime");
-        GLint locEn  = gGL.GetUniformLocation(shaderProg_, "uModEnabled");
-        GLint locInt = gGL.GetUniformLocation(shaderProg_, "uModIntensity");
+        GLint locTex   = gGL.GetUniformLocation(shaderProg_, "uTex");
+        GLint locMac   = gGL.GetUniformLocation(shaderProg_, "uMacSize");
+        GLint locRes   = gGL.GetUniformLocation(shaderProg_, "uResolution");
+        GLint locSrc   = gGL.GetUniformLocation(shaderProg_, "uSrcSize");
+        GLint locOut   = gGL.GetUniformLocation(shaderProg_, "uOutSize");
+        GLint locTim   = gGL.GetUniformLocation(shaderProg_, "uTime");
+        GLint locSharp = gGL.GetUniformLocation(shaderProg_, "uSharpScale");
+        GLint locEn    = gGL.GetUniformLocation(shaderProg_, "uModEnabled");
+        GLint locInt   = gGL.GetUniformLocation(shaderProg_, "uModIntensity");
 
-        if (locTex >= 0) gGL.Uniform1i(locTex, 0);
-        if (locSrc >= 0) gGL.Uniform2f(locSrc, static_cast<float>(mem_.screenWidth()), static_cast<float>(mem_.screenHeight()));
-        if (locOut >= 0) gGL.Uniform2f(locOut, static_cast<float>(dispW_), static_cast<float>(dispH_));
+        if (locTex >= 0)   gGL.Uniform1i(locTex, 0);
+        if (locMac >= 0)   gGL.Uniform2f(locMac, static_cast<float>(srcW), static_cast<float>(srcH));
+        if (locRes >= 0)   gGL.Uniform2f(locRes, static_cast<float>(physDispW), static_cast<float>(physDispH));
+        if (locSrc >= 0)   gGL.Uniform2f(locSrc, static_cast<float>(srcW), static_cast<float>(srcH));
+        if (locOut >= 0)   gGL.Uniform2f(locOut, static_cast<float>(physDispW), static_cast<float>(physDispH));
+        if (locSharp >= 0) gGL.Uniform1i(locSharp, needSharpShader ? 1 : 0);
         if (locTim >= 0) {
             double nowSec = static_cast<double>(SDL_GetTicks64()) * 0.001;
             gGL.Uniform1f(locTim, static_cast<float>(nowSec - startTimeSec_));
@@ -509,7 +547,7 @@ bool ClassicMacApp::windowToMacCoords(int wx, int wy, int& mx, int& my) const {
 
 void ClassicMacApp::snapWindowToScale(int s) {
     scale_ = std::clamp(s, 1, 3);
-    int pad = bezel_ ? 32 : 0;
+    int pad = bezel_ ? 24 : 0;
     int w = static_cast<int>(SCREEN_WIDTH) * scale_ + pad;
     int h = static_cast<int>(SCREEN_HEIGHT) * scale_ + pad + menuBarH_ + statusBarH_;
     if (window_) SDL_SetWindowSize(window_, w, h);
@@ -519,7 +557,7 @@ void ClassicMacApp::zoomWindowBy(double factor) {
     if (!window_) return;
     int curW = 1024, curH = 720;
     SDL_GetWindowSize(window_, &curW, &curH);
-    int pad = bezel_ ? 32 : 0;
+    int pad = bezel_ ? 24 : 0;
     int newContentW = std::clamp(static_cast<int>(std::round(std::max(256, curW - pad) * factor)), 512, 2048);
     int newContentH = static_cast<int>(std::round(newContentW * (static_cast<double>(SCREEN_HEIGHT) / SCREEN_WIDTH)));
     SDL_SetWindowSize(window_, newContentW + pad, newContentH + pad + menuBarH_ + statusBarH_);
@@ -792,7 +830,8 @@ void ClassicMacApp::renderMainMenuBar() {
         if (ImGui::MenuItem("Clean (No Shaders)")) shaders_.resetAll();
         ImGui::Separator();
         ImGui::MenuItem("Dynamic Scale (Fit Window)", nullptr, &dynamicScale_);
-        ImGui::MenuItem("GPU Linear Filtering (Smooth)", nullptr, &smoothFilter_);
+        ImGui::MenuItem("Sharp Pixel Scaling (1:1 Snap + Anti-Shimmer)", nullptr, &sharpScale_);
+        ImGui::MenuItem("GPU Linear Filtering (Soft Blur)", nullptr, &smoothFilter_);
         if (ImGui::MenuItem("Zoom In (+25%)", "Ctrl+=")) zoomWindowBy(1.25);
         if (ImGui::MenuItem("Zoom Out (-20%)", "Ctrl+-")) zoomWindowBy(0.8);
         ImGui::Separator();
@@ -1352,7 +1391,7 @@ int ClassicMacApp::run() {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
     SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
 
-    int pad = bezel_ ? 32 : 0;
+    int pad = bezel_ ? 24 : 0;
     int initW = static_cast<int>(SCREEN_WIDTH) * scale_ + pad;
     int initH = static_cast<int>(SCREEN_HEIGHT) * scale_ + pad + menuBarH_ + statusBarH_;
 
