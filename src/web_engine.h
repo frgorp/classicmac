@@ -99,6 +99,10 @@ public:
     // JavaScript (QuickJS) control & inspection
     void setJsEnabled(bool on) { jsEnabled_ = on; }
     bool jsEnabled() const { return jsEnabled_; }
+    // User color-scheme preference: drives @media (prefers-color-scheme), light-dark() and
+    // window.matchMedia('(prefers-color-scheme: dark)') (re-lays out the page & notifies MQL listeners).
+    void setPrefersDarkMode(bool on);
+    bool prefersDarkMode() const { return prefersDark_; }
     std::string evalJsSnippet(const std::string& code, std::string* errorOut = nullptr);
     const std::vector<std::string>& consoleLog() const { return jsConsole_; }
 
@@ -207,6 +211,7 @@ private:
     int scrollY_ = 0;
     int contentHeight_ = 0;
     bool jsEnabled_ = true;
+    bool prefersDark_ = false;
     bool jsFallbackActive_ = false;
     std::vector<std::string> jsConsole_;
     std::vector<ConsoleEntry> consoleEntries_;

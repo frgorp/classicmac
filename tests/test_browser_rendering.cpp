@@ -3649,3 +3649,250 @@ TEST_F(BrowserRenderingFixture, LiveRealSiteSmokeTestsWikipediaAndMacintoshRepos
         GTEST_SKIP() << "Live network unavailable; skipping real-site smoke test.";
     }
 }
+
+// =========================================================================
+// Sprint 12: CSS @layer, prefers-color-scheme / light-dark(), Canvas Path2D + clip + shadows +
+// globalCompositeOperation, WHATWG Streams + Response.body + EventSource
+// =========================================================================
+TEST_F(BrowserRenderingFixture, CssCascadeLayersOrderingBeatsSpecificityAndUnlayeredWins) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s12-layers",
+        "<!DOCTYPE html><html><head><style>"
+        "@layer reset, theme;"
+        "@layer theme { #a { background:#00a000; } .b { background:#0000d0; } }"
+        "@layer reset { #a { background:#d00000; } div.b.b2#bx { background:#d00000; } }"
+        ".c { background:#ff8800; }"
+        "@layer theme { #c { background:#d00000; } }"
+        "@layer theme.sub { .d { background:#d00000; } }"
+        "@layer theme { .d { background:#8000a0; } }"
+        "@layer { .e { background:#d00000; } }"
+        "@layer { .e { background:#008080; } }"
+        "body { margin:0; padding:0; background:#ffffff; }"
+        "div { position:absolute; top:10px; width:40px; height:30px; }"
+        "</style></head><body>"
+        "<div id='a' style='left:10px'></div>"
+        "<div id='bx' class='b b2' style='left:60px'></div>"
+        "<div id='c' class='c' style='left:110px'></div>"
+        "<div class='d' style='left:160px'></div>"
+        "<div class='e' style='left:210px'></div>"
+        "</body></html>", false);
+    web.render(vp, false);
+    // later layer (theme) beats earlier layer (reset)
+    EXPECT_TRUE(hasRGBNear(qd, 20, 20, 30, 30, 0x00, 0xa0, 0x00, 24));
+    // layer order beats specificity: theme `.b` (0,1,0) wins over reset `div.b.b2#bx` (1,2,1)
+    EXPECT_TRUE(hasRGBNear(qd, 70, 20, 80, 30, 0x00, 0x00, 0xd0, 24));
+    // unlayered `.c` beats the layered ID selector `#c`
+    EXPECT_TRUE(hasRGBNear(qd, 120, 20, 130, 30, 0xff, 0x88, 0x00, 24));
+    // a layer's own rules come after its sub-layers (theme > theme.sub)
+    EXPECT_TRUE(hasRGBNear(qd, 170, 20, 180, 30, 0x80, 0x00, 0xa0, 24));
+    // anonymous layers are ordered by appearance
+    EXPECT_TRUE(hasRGBNear(qd, 220, 20, 230, 30, 0x00, 0x80, 0x80, 24));
+    EXPECT_FALSE(hasRGBNear(qd, 0, 0, 260, 50, 0xd0, 0x00, 0x00, 10));
+}
+
+TEST_F(BrowserRenderingFixture, PrefersColorSchemeMediaMatchMediaListenersAndLightDark) {
+    mac::WebEngine web(qd);
+    EXPECT_FALSE(web.prefersDarkMode());
+    web.loadHtml("https://classic.example/s12-scheme",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; }"
+        "#p { position:absolute; left:10px; top:10px; width:60px; height:30px; background:#ffffff; }"
+        "@media (prefers-color-scheme: dark) { #p { background:#202020; } }"
+        "@media screen and (prefers-color-scheme: light) { #p { background:#f0e000; } }"
+        "#q { position:absolute; left:100px; top:10px; width:60px; height:30px;"
+        "  background:light-dark(#00c000, #c000c0); }"
+        "@media (prefers-reduced-motion: reduce) { #q { background:#ff0000; } }"
+        "</style></head><body>"
+        "<div id='p'></div><div id='q'></div>"
+        "<div id='s' style='position:absolute; left:190px; top:10px; width:60px; height:30px;"
+        " background:light-dark(#0000c0, #c0c000)'></div>"
+        "<script>\n"
+        "var mq = matchMedia('(prefers-color-scheme: dark)');\n"
+        "window.mqInitial = mq.matches + ':' + matchMedia('(prefers-color-scheme: light)').matches;\n"
+        "window.mqLog = [];\n"
+        "mq.addEventListener('change', function(e) { window.mqLog.push('L:' + e.matches); });\n"
+        "mq.onchange = function(e) { window.mqLog.push('O:' + e.matches); };\n"
+        "window.mqWidth = matchMedia('(min-width: 200px)').matches + ':' + matchMedia('(max-width: 100px)').matches + ':' +\n"
+        "  matchMedia('screen and (min-width: 300px) and (orientation: landscape)').matches + ':' +\n"
+        "  matchMedia('print').matches + ':' + matchMedia('(width >= 320px)').matches + ':' +\n"
+        "  matchMedia('not all and (prefers-color-scheme: dark)').matches + ':' + matchMedia('(prefers-reduced-motion: no-preference)').matches;\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.mqInitial"), "false:true");
+    EXPECT_EQ(web.evalConsole("window.mqWidth"), "true:false:true:false:true:true:true");
+    EXPECT_TRUE(hasRGBNear(qd, 20, 20, 30, 30, 0xf0, 0xe0, 0x00, 20));
+    EXPECT_TRUE(hasRGBNear(qd, 110, 20, 120, 30, 0x00, 0xc0, 0x00, 20));
+    EXPECT_TRUE(hasRGBNear(qd, 200, 20, 210, 30, 0x00, 0x00, 0xc0, 20));
+
+    web.setPrefersDarkMode(true);
+    EXPECT_TRUE(web.prefersDarkMode());
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 20, 20, 30, 30, 0x20, 0x20, 0x20, 12));
+    EXPECT_TRUE(hasRGBNear(qd, 110, 20, 120, 30, 0xc0, 0x00, 0xc0, 20));
+    EXPECT_TRUE(hasRGBNear(qd, 200, 20, 210, 30, 0xc0, 0xc0, 0x00, 20));
+    EXPECT_EQ(web.evalConsole("window.mqLog.join(',')"), "O:true,L:true");
+    EXPECT_EQ(web.evalConsole("matchMedia('(prefers-color-scheme: dark)').matches"), "true");
+
+    web.setPrefersDarkMode(false);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 20, 20, 30, 30, 0xf0, 0xe0, 0x00, 20));
+    EXPECT_TRUE(hasRGBNear(qd, 110, 20, 120, 30, 0x00, 0xc0, 0x00, 20));
+    EXPECT_EQ(web.evalConsole("window.mqLog.join(',')"), "O:true,L:true,O:false,L:false");
+}
+
+TEST_F(BrowserRenderingFixture, Canvas2DPath2DClipShadowBlurAndCompositeOps) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s12-canvas",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#00ffff; } canvas { display:block; }"
+        "</style></head><body>"
+        "<canvas id='cv' width='300' height='150'></canvas>"
+        "<script>\n"
+        "var ctx = document.getElementById('cv').getContext('2d');\n"
+        "ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, 300, 150);\n"
+        "var tri = new Path2D('M10 10 L70 10 L40 60 Z');\n"
+        "ctx.fillStyle = '#ff0000'; ctx.fill(tri);\n"
+        "var rr = new Path2D(); rr.roundRect(80, 10, 50, 40, 10);\n"
+        "var moved = new Path2D(); moved.addPath(rr, { a: 1, b: 0, c: 0, d: 1, e: 0, f: 60 });\n"
+        "ctx.fillStyle = '#0000ff'; ctx.fill(rr); ctx.fill(moved);\n"
+        "ctx.save(); ctx.beginPath(); ctx.arc(180, 40, 25, 0, Math.PI * 2); ctx.clip();\n"
+        "ctx.fillStyle = '#00a000'; ctx.fillRect(140, 0, 80, 80); ctx.restore();\n"
+        "ctx.fillStyle = '#000000'; ctx.fillRect(220, 10, 10, 10);\n"
+        "var ring = new Path2D(); ring.rect(260, 10, 40, 40); ring.rect(270, 20, 20, 20);\n"
+        "ctx.fillStyle = '#000080'; ctx.fill(ring, 'evenodd');\n"
+        "ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.8)'; ctx.shadowBlur = 6; ctx.shadowOffsetX = 8; ctx.shadowOffsetY = 8;\n"
+        "ctx.fillStyle = '#ffcc00'; ctx.fillRect(10, 75, 40, 30); ctx.restore();\n"
+        "ctx.fillStyle = '#ff0000'; ctx.fillRect(150, 90, 40, 40); ctx.fillRect(220, 60, 30, 30);\n"
+        "ctx.globalCompositeOperation = 'multiply'; ctx.fillStyle = '#808080'; ctx.fillRect(170, 90, 40, 40);\n"
+        "ctx.globalCompositeOperation = 'lighter'; ctx.fillStyle = '#0000ff'; ctx.fillRect(220, 60, 30, 30);\n"
+        "ctx.globalCompositeOperation = 'destination-out'; ctx.fillRect(250, 100, 20, 20);\n"
+        "ctx.globalCompositeOperation = 'screen'; ctx.fillStyle = '#0000ff'; ctx.fillRect(60, 120, 20, 20);\n"
+        "ctx.globalCompositeOperation = 'source-over';\n"
+        "function px(x, y) { var d = ctx.getImageData(x, y, 1, 1).data; return d[0] + ',' + d[1] + ',' + d[2] + ',' + d[3]; }\n"
+        "window.px = px;\n"
+        "window.pip = ctx.isPointInPath(tri, 40, 20) + ':' + ctx.isPointInPath(tri, 5, 50) + ':' +\n"
+        "  ctx.isPointInPath(ring, 280, 30, 'evenodd') + ':' + ctx.isPointInPath(ring, 265, 15, 'evenodd');\n"
+        "window.p2dType = (typeof Path2D) + ':' + (tri instanceof Path2D);\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.p2dType"), "function:true");
+    EXPECT_EQ(web.evalConsole("window.pip"), "true:false:false:true");
+    EXPECT_EQ(web.evalConsole("px(40, 25)"), "255,0,0,255");        // SVG-path triangle
+    EXPECT_EQ(web.evalConsole("px(12, 55)"), "255,255,255,255");
+    EXPECT_EQ(web.evalConsole("px(105, 30)"), "0,0,255,255");       // roundRect
+    EXPECT_EQ(web.evalConsole("px(81, 11)"), "255,255,255,255");    // outside rounded corner
+    EXPECT_EQ(web.evalConsole("px(105, 90)"), "0,0,255,255");       // addPath with translate matrix
+    EXPECT_EQ(web.evalConsole("px(180, 40)"), "0,160,0,255");       // inside clip circle
+    EXPECT_EQ(web.evalConsole("px(145, 5)"), "255,255,255,255");    // clipped away
+    EXPECT_EQ(web.evalConsole("px(225, 15)"), "0,0,0,255");         // clip removed by restore()
+    EXPECT_EQ(web.evalConsole("px(265, 15)"), "0,0,128,255");       // evenodd ring
+    EXPECT_EQ(web.evalConsole("px(280, 30)"), "255,255,255,255");   // evenodd hole
+    EXPECT_EQ(web.evalConsole("px(30, 90)"), "255,204,0,255");      // shadowed shape itself
+    // blurred, offset shadow below-right of the shape; nothing up-left
+    std::string sh = web.evalConsole("px(54, 100)");
+    int sr = 255, sg = 255, sb = 255, sa = 0;
+    ASSERT_EQ(std::sscanf(sh.c_str(), "%d,%d,%d,%d", &sr, &sg, &sb, &sa), 4) << sh;
+    EXPECT_LT(sr, 170) << sh;
+    EXPECT_EQ(web.evalConsole("px(5, 70)"), "255,255,255,255");
+    EXPECT_EQ(web.evalConsole("px(180, 110)"), "128,0,0,255");      // multiply over red
+    EXPECT_EQ(web.evalConsole("px(200, 110)"), "128,128,128,255");  // multiply over white
+    EXPECT_EQ(web.evalConsole("px(235, 75)"), "255,0,255,255");     // lighter (additive)
+    EXPECT_EQ(web.evalConsole("px(260, 110)"), "0,0,0,0");          // destination-out hole
+    EXPECT_EQ(web.evalConsole("px(70, 130)"), "255,255,255,255");   // screen blue over white = white
+    // On screen: the destination-out hole reveals the cyan page background beneath the canvas
+    EXPECT_TRUE(hasRGBNear(qd, 255, 105, 265, 115, 0x00, 0xff, 0xff, 12));
+    EXPECT_TRUE(hasRGBNear(qd, 175, 35, 185, 45, 0x00, 0xa0, 0x00, 12));
+}
+
+TEST_F(BrowserRenderingFixture, WebStreamsResponseBodyTransformStreamAndEventSource) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s12-streams",
+        "<!DOCTYPE html><html><body><script>\n"
+        "var rs = new ReadableStream({ start: function(c) { c.enqueue('a'); c.enqueue('b'); c.close(); } });\n"
+        "var reader = rs.getReader();\n"
+        "window.locked = rs.locked;\n"
+        "reader.read().then(function(r1) { return reader.read().then(function(r2) {\n"
+        "  return reader.read().then(function(r3) { window.rs1 = r1.value + r2.value + ':' + r3.done; }); }); });\n"
+        "var n = 0;\n"
+        "var src = new ReadableStream({ pull: function(c) { n++; if (n > 3) c.close(); else c.enqueue(n); } });\n"
+        "var times10 = new TransformStream({ transform: function(ch, c) { c.enqueue(ch * 10); }, flush: function(c) { c.enqueue('end'); } });\n"
+        "var sink = [];\n"
+        "src.pipeThrough(times10).pipeTo(new WritableStream({ write: function(ch) { sink.push(ch); },\n"
+        "  close: function() { window.pipeRes = sink.join(','); } }));\n"
+        "var t = new ReadableStream({ start: function(c) { c.enqueue('x'); c.enqueue('y'); c.close(); } }).tee();\n"
+        "Promise.all([new Response(t[0]).text(), new Response(t[1]).text()]).then(function(v) { window.teeRes = v.join('|'); });\n"
+        "var resp = new Response('Hello Streams');\n"
+        "var br = resp.body.getReader(), chunks = [];\n"
+        "(function pump() { return br.read().then(function(r) {\n"
+        "  if (r.done) { window.bodyRes = new TextDecoder().decode(chunks[0]) + ':' + (chunks[0] instanceof Uint8Array) + ':' + resp.bodyUsed; return; }\n"
+        "  chunks.push(r.value); return pump(); }); })();\n"
+        "var w = new WritableStream({ write: function(ch) { window.wLast = ch; } });\n"
+        "var wr = w.getWriter(); wr.write('w1').then(function() { return wr.close(); }).then(function() { window.wState = window.wLast + ':closed'; });\n"
+        "var blobUrl = URL.createObjectURL(new Blob(['fetched-body'], { type: 'text/plain' }));\n"
+        "fetch(blobUrl).then(function(r) { return r.body.pipeThrough(new TextDecoderStream()).getReader().read(); })\n"
+        "  .then(function(x) { window.fetchBody = x.value; });\n"
+        "(async function() { var out = []; for await (const ch of ReadableStream.from(['p', 'q', 'r'])) out.push(ch); window.asyncIter = out.join(''); })();\n"
+        "var sse = 'retry: 1000\\n: comment\\nid: 7\\ndata: hello\\n\\nevent: ping\\ndata: line1\\ndata: line2\\n\\ndata: {\"n\":3}\\n\\n';\n"
+        "var esUrl = URL.createObjectURL(new Blob([sse], { type: 'text/event-stream' }));\n"
+        "var es = new EventSource(esUrl);\n"
+        "window.esLog = ['state:' + es.readyState];\n"
+        "es.onopen = function() { window.esLog.push('open:' + es.readyState); };\n"
+        "es.onmessage = function(e) { window.esLog.push('msg:' + e.data + '#' + e.lastEventId); };\n"
+        "es.addEventListener('ping', function(e) { window.esLog.push('ping:' + e.data.replace('\\n', '+')); });\n"
+        "es.onerror = function() { window.esLog.push('err:' + es.readyState); };\n"
+        "</script></body></html>", true);
+    for (int i = 0; i < 10 && web.evalConsole("window.esLog.length >= 6") != "true"; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        web.poll();
+    }
+    EXPECT_EQ(web.evalConsole("window.locked"), "true");
+    EXPECT_EQ(web.evalConsole("window.rs1"), "ab:true");
+    EXPECT_EQ(web.evalConsole("window.pipeRes"), "10,20,30,end");
+    EXPECT_EQ(web.evalConsole("window.teeRes"), "xy|xy");
+    EXPECT_EQ(web.evalConsole("window.bodyRes"), "Hello Streams:true:true");
+    EXPECT_EQ(web.evalConsole("window.wState"), "w1:closed");
+    EXPECT_EQ(web.evalConsole("window.fetchBody"), "fetched-body");
+    EXPECT_EQ(web.evalConsole("window.asyncIter"), "pqr");
+    EXPECT_EQ(web.evalConsole("window.esLog.join(',')"),
+              "state:0,open:1,msg:hello#7,ping:line1+line2,msg:{\"n\":3}#7,err:2");
+    EXPECT_EQ(web.evalConsole("typeof TextEncoderStream + ':' + typeof WritableStreamDefaultWriter"), "function:function");
+}
+
+TEST_F(BrowserRenderingFixture, LiveRealSiteSmokeTestsSprint12DarkModeToggle) {
+    // Live network smoke test: skipped cleanly when the build machine is offline / sandboxed.
+    struct LiveSite { const char* url; const char* titleNeedle; int minContentH; };
+    const LiveSite sites[] = {
+        {"https://en.wikipedia.org/wiki/Macintosh", "Mac", 3000},
+        {"https://www.google.ca/", "Google", 200},
+    };
+    int loadedCount = 0;
+    for (const auto& site : sites) {
+        mac::WebEngine web(qd);
+        web.navigate(site.url, true);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(25);
+        while (web.isLoading() && std::chrono::steady_clock::now() < deadline) {
+            web.poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        web.poll();
+        if (web.isLoading() || web.pageTitle().find(site.titleNeedle) == std::string::npos) {
+            continue; // offline / blocked network -> counted as not loaded
+        }
+        ++loadedCount;
+        web.render(vp, false);
+        int lightH = web.contentHeight();
+        EXPECT_GE(lightH, site.minContentH) << site.url;
+        EXPECT_GT(countNonWhiteRGB(qd, 0, 0, 640, 480), 500) << site.url;
+        // Toggling the color-scheme preference re-lays out the live page without losing content
+        web.setPrefersDarkMode(true);
+        web.render(vp, false);
+        EXPECT_GE(web.contentHeight(), site.minContentH) << site.url;
+        EXPECT_EQ(web.evalConsole("matchMedia('(prefers-color-scheme: dark)').matches"), "true") << site.url;
+        web.setPrefersDarkMode(false);
+        web.render(vp, false);
+        EXPECT_GE(web.contentHeight(), site.minContentH) << site.url;
+    }
+    if (loadedCount == 0) {
+        GTEST_SKIP() << "Live network unavailable; skipping real-site smoke test.";
+    }
+}

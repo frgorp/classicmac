@@ -182,6 +182,14 @@ public:
     uint64_t vblCallbackCount() const { return vblCallbackCount_; }
     const std::string& lastSpokenText() const { return lastSpokenText_; }
     uint64_t speechUtteranceCount() const { return speechUtteranceCount_; }
+    // AppleEvents engine & Icon Utilities introspection (diagnostics / tests)
+    size_t aeDescCount() const { return aeDescs_.size(); }
+    uint64_t aeSendCount() const { return aeSendCount_; }
+    uint64_t aeDispatchCount() const { return aeDispatchCount_; }
+    size_t iconSuiteCount() const { return iconSuites_.size(); }
+    uint64_t iconPlotCount() const { return iconPlotCount_; }
+    static bool coerceAEData(uint32_t fromType, const std::vector<uint8_t>& in,
+                             uint32_t toType, std::vector<uint8_t>& out);
     bool isAppCrashed() const { return appCrashed_; }
     bool currentAppSupportsHiRes() const { return appHasHiResHeader_; }
     bool isResolutionFallbackActive() const { return resolutionFallbackActive_; }
@@ -651,6 +659,7 @@ private:
         bool isRecord = false;
         std::vector<uint8_t> rawData;
         std::vector<AEDescItem> items;
+        std::vector<AEDescItem> attrs; // extra AppleEvent attributes ('addr', 'miss', custom keys)
         // Event attributes (when descType == 'aevt')
         uint32_t eventClass = 0;
         uint32_t eventID = 0;
@@ -820,6 +829,53 @@ private:
     void pumpDoubleBufferAudio();
     uint32_t createAEDescHandle(const AEDescStore& store);
     void disposeAEDescRecursive(uint32_t h);
+    uint32_t cloneAEDescHandle(uint32_t h);
+    bool readAEDescItem(uint32_t descPtr, AEDescItem& out);
+    uint32_t makeAEDescHandleFromItem(const AEDescItem& item);
+    int16_t dispatchAppleEventDesc(uint32_t aeDescPtr, uint32_t replyDescPtr, uint32_t evClass, uint32_t evID);
+    struct AECoercionEntry {
+        uint32_t fromType = 0;
+        uint32_t toType = 0;
+        uint32_t proc = 0;
+        uint32_t refCon = 0;
+        bool fromIsDesc = false;
+        bool isSys = false;
+    };
+    struct AESpecialEntry {
+        uint32_t functionClass = 0;
+        uint32_t proc = 0;
+        bool isSys = false;
+    };
+    std::vector<AECoercionEntry> aeCoercionHandlers_;
+    std::vector<AESpecialEntry> aeSpecialHandlers_;
+    uint32_t aeCurrentEventType_ = 0;
+    uint32_t aeCurrentEventHandle_ = 0;
+    uint8_t aeInteractionLevel_ = 0;
+    uint64_t aeSendCount_ = 0;
+    uint64_t aeDispatchCount_ = 0;
+
+    // Icon Utilities (_IconDispatch 0xABC9): icon suites, Finder labels, plotting & hit-testing
+    struct IconSuiteRec {
+        std::vector<std::pair<uint32_t, uint32_t>> icons; // (ResType, data handle)
+        std::vector<uint32_t> resHandles;                  // handles owned by the Resource Manager
+        int16_t label = 0;
+    };
+    struct FinderLabel {
+        uint16_t r = 0, g = 0, b = 0;
+        std::string name;
+    };
+    using IconFamilyBytes = std::vector<std::pair<uint32_t, std::vector<uint8_t>>>;
+    std::unordered_map<uint32_t, IconSuiteRec> iconSuites_;
+    std::array<FinderLabel, 8> finderLabels_{};
+    uint64_t iconPlotCount_ = 0;
+    void resetFinderLabels();
+    IconFamilyBytes iconFamilyFromID(int16_t resID);
+    IconFamilyBytes iconFamilyFromSuite(uint32_t suite);
+    bool plotIconFamily(const MacRect& rect, int16_t align, int16_t transform,
+                        const IconFamilyBytes& fam, int16_t suiteLabel);
+    bool iconFamilyHitMask(const MacRect& iconRect, int16_t align, const IconFamilyBytes& fam,
+                           MacRect& dst, std::vector<uint8_t>& mask, int& size) const;
+    bool handleIconDispatch();
     void drawColorPickerDialog();
     bool handlePack12ColorPicker();
     bool handleGetColorCommon(bool viaPack12);

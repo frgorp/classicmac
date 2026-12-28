@@ -78,8 +78,14 @@ public:
         if (!breakpoints_.erase(a)) breakpoints_.insert(a);
     }
     bool hasBreakpoint(uint32_t addr) const { return breakpoints_.count(addr & ~3u) != 0u; }
-    void clearBreakpoints() { breakpoints_.clear(); tempBreakpoint_ = 0u; hitBreakpoint = false; }
+    void clearBreakpoints() { breakpoints_.clear(); tempBreakpoint_ = 0u; hitBreakpoint = false; hitTempBreakpoint = false; }
     const std::unordered_set<uint32_t>& breakpoints() const { return breakpoints_; }
+
+    // Run to Cursor: one-shot temporary breakpoint, auto-cleared when hit (sets hitBreakpoint +
+    // hitTempBreakpoint). Zero overhead in the threaded hot loop when unset. stepOver/stepOut reuse it.
+    void setTempBreakpoint(uint32_t addr) { tempBreakpoint_ = addr & 0x00FFFFFCu; }
+    void clearTempBreakpoint() { tempBreakpoint_ = 0u; }
+    uint32_t tempBreakpoint() const { return tempBreakpoint_; }
 
     void addWatchpoint(uint32_t addr) {
         uint32_t a = addr & 0x00FFFFFCu;
@@ -151,6 +157,7 @@ public:
     bool     yieldRequested    = false;
     bool     traceEnabled      = false; // Optional per-insn ring buffer inside fast run()
     bool     hitBreakpoint        = false;
+    bool     hitTempBreakpoint    = false; // last stop was a Run-to-Cursor target
     uint32_t lastBreakpointPc     = 0;
     bool     hitWatchpoint        = false;
     uint32_t lastWatchpointAddr   = 0;

@@ -162,7 +162,7 @@ static ClassicMenus setupClassicMenus() {
     InsertMenu(mEdit, 0);
 
     MenuHandle mView = NewMenu(kMenuView, tView);
-    addMenuStr(mView, "Zoom In/=;Zoom Out/-;Actual Size/0;(-;Reader Mode;View Page Source/U;Page Info/I");
+    addMenuStr(mView, "Zoom In/=;Zoom Out/-;Actual Size/0;(-;Reader Mode;View Page Source/U;Page Info/I;(-;Prefer Dark Mode");
     InsertMenu(mView, 0);
 
     MenuHandle mGo = NewMenu(kMenuGo, tGo);
@@ -245,6 +245,7 @@ struct MacWebPrefs {
     bool jsEnabled = true;
     std::string uaTag = "PPC";
     float zoomLevel = 1.0f;
+    bool darkMode = false;  // View -> Prefer Dark Mode (prefers-color-scheme: dark / light-dark())
 };
 
 static void applyUserAgentByTag(const std::string& uaTag) {
@@ -283,6 +284,7 @@ static bool loadClassicPrefs(MacWebPrefs& prefs) {
         if (k == "home" && !v.empty()) prefs.homeUrl = v;
         else if (k == "js") prefs.jsEnabled = (v != "0" && v != "false");
         else if (k == "ua" && (v == "PPC" || v == "68k")) prefs.uaTag = v;
+        else if (k == "dark") prefs.darkMode = (v == "1" || v == "true");
         else if (k == "zoom") {
             float z = static_cast<float>(std::atof(v.c_str()));
             if (z >= 0.5f && z <= 2.0f) prefs.zoomLevel = z;
@@ -304,7 +306,8 @@ static void saveClassicPrefs(const MacWebPrefs& prefs) {
         std::string body = "home=" + prefs.homeUrl + "\n"
                          + "js=" + (prefs.jsEnabled ? "1" : "0") + "\n"
                          + "ua=" + prefs.uaTag + "\n"
-                         + "zoom=" + zbuf + "\n";
+                         + "zoom=" + zbuf + "\n"
+                         + "dark=" + (prefs.darkMode ? "1" : "0") + "\n";
         SetEOF(refNum, 0);
         long count = static_cast<long>(body.size());
         FSWrite(refNum, &count, body.data());
@@ -366,6 +369,7 @@ int main() {
 
     mac::WebEngine web(emuQd);
     web.setJsEnabled(prefs.jsEnabled);
+    web.setPrefersDarkMode(prefs.darkMode);
     web.navigate(prefs.homeUrl, true);
 
     short winW = 720;
@@ -718,6 +722,11 @@ int main() {
                 openNewTabWithHtml(vsUrl, "Source", web.buildViewSourceHtml());
             } else if (item == 7) {
                 openNewTabWithHtml("about:page-info", "Page Info", web.buildPageInfoHtml());
+            } else if (item == 9) {
+                // Prefer Dark Mode: re-evaluates @media (prefers-color-scheme), light-dark() & matchMedia listeners
+                web.setPrefersDarkMode(!web.prefersDarkMode());
+                prefs.darkMode = web.prefersDarkMode();
+                saveClassicPrefs(prefs);
             }
         } else if (menuId == kMenuEdit) {
             if (item == 6) {
@@ -930,6 +939,7 @@ int main() {
         int zoomPct = static_cast<int>(std::lround(zoomLevel * 100.0f));
         std::string zoomTag = (zoomPct != 100) ? (" | " + std::to_string(zoomPct) + "%") : "";
         std::string readerTag = web.isReaderMode() ? " | Reader" : "";
+        if (web.prefersDarkMode()) readerTag += " | Dark";
         std::string st = !web.hoveredUrl().empty()
             ? ("Link: " + web.hoveredUrl())
             : (web.statusText() + " | " + uaShortTag + zoomTag + readerTag + " | " + web.buildInfo().modeShortLabel());
@@ -1267,6 +1277,7 @@ int main() {
     prefs.zoomLevel = zoomLevel;
     prefs.jsEnabled = web.jsEnabled();
     prefs.uaTag = uaShortTag;
+    prefs.darkMode = web.prefersDarkMode();
     saveClassicPrefs(prefs);
 
     if (pageGw) DisposeGWorld(pageGw);

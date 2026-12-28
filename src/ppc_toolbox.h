@@ -301,6 +301,12 @@ public:
     // Live CFM Import Call Log (deduplicated idle calls with live xN counter) & Break-on-Event hook
     static constexpr size_t kCallLogCap = 128u;
     const std::deque<PPCCallLogEntry>& callLog() const { return callLog_; }
+    // MacWeb (PPC) Bookmarks (title, url) + menu lookup for tests / host UI
+    const std::vector<std::pair<std::string, std::string>>& webBookmarks() const { return webBookmarks_; }
+    const PPCMenu* menuByID(int16_t id) const {
+        for (const auto& m : menus_) if (m.menuID == id) return &m;
+        return nullptr;
+    }
     void clearCallLog() { callLog_.clear(); }
     bool isIdleInEventLoop() const { return idleInEventLoop_; }
     void setBreakOnEvent(bool enabled) { breakOnEvent_ = enabled; if (!enabled) breakOnEventHit_ = false; }
@@ -443,6 +449,11 @@ private:
     std::string             webLastUrl_;
     // Host-generated pages (View Page Source / Page Info) keyed by pseudo-URL so folder tabs can restore them
     std::unordered_map<std::string, std::string> webCustomPages_;
+    std::vector<std::pair<std::string, std::string>> webBookmarks_; // (title, url)
+    uint32_t                stdcTmPtr_      = 0;  // StdCLib static struct tm (localtime/gmtime)
+    uint32_t                stdcAscBufPtr_  = 0;  // StdCLib static asctime/ctime buffer
+    std::string             webFlashStatus_;      // transient status-bar message (e.g. "Bookmarked: ...")
+    uint32_t                webFlashUntilTick_ = 0;
     size_t                  webLastHtmlHash_    = 0;
     int                     webLastScrollY_     = 0;
     std::string             scrapText_;

@@ -464,6 +464,10 @@ private:
     uint32_t ppcPrevCr_  = 0;
     uint32_t ppcPrevXer_ = 0;
     void snapshotPPCDbgRegs();
+    // Debugger "Export Trace..." (registers + disassembly @ PC + recent instruction trace + Trap/CFM log)
+    std::string build68kTraceReport();
+    std::string buildPPCTraceReport();
+    bool exportTraceReport(const char* archTag, const std::string& text, std::string& outPath) const;
 
     // Memory viewer/editor state
     uint32_t memViewAddr_ = 0x000000;

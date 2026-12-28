@@ -1180,7 +1180,7 @@ TEST(PPCToolboxTest, SoundManagerDoubleBufferStreamingAndVolumeCommands) {
     uint32_t statPtr = mem.newPtr(32, true);
     uint32_t statArgs[3] = {chanPtr, 24u, statPtr};
     EXPECT_EQ(cpu.callTVector(sndStatTvec, statArgs, 3), 0u);
-    EXPECT_EQ(mem.read8(statPtr + 16u), 1u);
+    EXPECT_EQ(mem.read8(statPtr + 12u), 1u); // SCStatus.scChannelBusy
 
     // Render 2048 stereo/mono 44.1 kHz samples and verify strong non-zero RMS waveform!
     std::vector<float> rendered(2048, 0.0f);
@@ -4940,6 +4940,353 @@ TEST(PPCToolboxTest, MacWebPPCViewPageSourceAndPageInfoFolderTabs) {
             EXPECT_GE(imp.callCount, 1u) << imp.symbol;
         }
     }
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+}
+
+// =========================================================================
+// Sprint 12: Run to Cursor, MathLib/StdCLib/SoundLib completeness, MacWeb (PPC) Find & Bookmarks
+// =========================================================================
+
+TEST(PPCCPUTest, PPCRunToCursorTemporaryBreakpoint) {
+    using namespace ppc_asm;
+    Memory mem;
+    PPCCPU cpu(mem);
+    cpu.reset();
+    // r3 = 0; ctr = 5; loop: r3 += 3; bdnz loop; r3 += 1 (target); r3 += 2; blr
+    uint32_t code = 0x05A000u;
+    emitProgram(mem, code, {
+        li(3, 0),
+        li(4, 5),
+        mtctr(4),
+        addi(3, 3, 3),      // +12 loop body
+        bdnz(-4),           // +16
+        addi(3, 3, 1),      // +20 Run-to-Cursor target
+        addi(3, 3, 2),      // +24
+        blr()
+    });
+    const uint32_t loopAddr = code + 12u, target = code + 20u, retAddr = 0x05A400u;
+
+    // 1. Unset: zero-overhead fast path
+    EXPECT_EQ(cpu.tempBreakpoint(), 0u);
+    cpu.pc = code; cpu.lr = retAddr;
+    cpu.runUntil(retAddr, 1000u);
+    EXPECT_EQ(cpu.gpr[3], 18u);
+    EXPECT_FALSE(cpu.hitBreakpoint);
+
+    // 2. Run to Cursor (both run() and runUntil()) stops BEFORE target and auto-clears
+    cpu.pc = code; cpu.lr = retAddr;
+    cpu.setTempBreakpoint(target | 3u); // low bits masked to word alignment
+    EXPECT_EQ(cpu.tempBreakpoint(), target);
+    cpu.run(1000u);
+    EXPECT_TRUE(cpu.hitBreakpoint);
+    EXPECT_TRUE(cpu.hitTempBreakpoint);
+    EXPECT_EQ(cpu.lastBreakpointPc, target);
+    EXPECT_EQ(cpu.pc, target);
+    EXPECT_EQ(cpu.gpr[3], 15u);
+    EXPECT_EQ(cpu.tempBreakpoint(), 0u);
+    cpu.runUntil(retAddr, 1000u);
+    EXPECT_FALSE(cpu.hitBreakpoint);
+    EXPECT_FALSE(cpu.hitTempBreakpoint);
+    EXPECT_EQ(cpu.gpr[3], 18u);
+    EXPECT_TRUE(cpu.breakpoints().empty());
+
+    // 3. Loop-body target: does not fire on the starting PC, fires on the first re-arrival
+    cpu.pc = loopAddr; cpu.lr = retAddr; cpu.gpr[3] = 0u; cpu.ctr = 3u;
+    cpu.setTempBreakpoint(loopAddr);
+    cpu.runUntil(retAddr, 1000u);
+    EXPECT_TRUE(cpu.hitTempBreakpoint);
+    EXPECT_EQ(cpu.pc, loopAddr);
+    EXPECT_EQ(cpu.gpr[3], 3u);
+
+    // 4. Persistent breakpoint at the same address is NOT treated as a Run-to-Cursor stop
+    cpu.pc = code; cpu.lr = retAddr;
+    cpu.addBreakpoint(target);
+    cpu.runUntil(retAddr, 1000u);
+    EXPECT_TRUE(cpu.hitBreakpoint);
+    EXPECT_FALSE(cpu.hitTempBreakpoint);
+    EXPECT_TRUE(cpu.hasBreakpoint(target));
+    cpu.setTempBreakpoint(code + 24u);
+    cpu.clearBreakpoints();
+    EXPECT_EQ(cpu.tempBreakpoint(), 0u);
+
+    // 5. stepOver uses the temp slot internally but never reports a Run-to-Cursor stop
+    cpu.pc = code; cpu.lr = retAddr;
+    cpu.stepOver();
+    EXPECT_FALSE(cpu.hitTempBreakpoint);
+    EXPECT_EQ(cpu.tempBreakpoint(), 0u);
+}
+
+TEST(PPCToolboxTest, MathLibTranscendentalsStdCLibAndSoundLib) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* lib, const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub(lib, sym, nullptr, &tv);
+        return tv;
+    };
+    auto m1 = [&](const char* sym, double x) {
+        cpu.fpr[1] = x;
+        cpu.callTVector(stub("MathLib", sym), nullptr, 0);
+        return cpu.fpr[1];
+    };
+    auto m2 = [&](const char* sym, double x, double y) {
+        cpu.fpr[1] = x; cpu.fpr[2] = y;
+        cpu.callTVector(stub("MathLib", sym), nullptr, 0);
+        return cpu.fpr[1];
+    };
+    const double kPi = 3.14159265358979323846;
+
+    // 1. MathLib transcendentals (f1[, f2] -> f1)
+    EXPECT_NEAR(m1("atan", 1.0), kPi / 4.0, 1e-12);
+    EXPECT_NEAR(m2("atan2", 1.0, -1.0), 3.0 * kPi / 4.0, 1e-12);
+    EXPECT_NEAR(m1("asin", 0.5), kPi / 6.0, 1e-12);
+    EXPECT_NEAR(m1("acos", 0.5), kPi / 3.0, 1e-12);
+    EXPECT_NEAR(m1("tan", kPi / 4.0), 1.0, 1e-12);
+    EXPECT_NEAR(m1("sinh", 1.0), std::sinh(1.0), 1e-12);
+    EXPECT_NEAR(m1("cosh", 1.0), std::cosh(1.0), 1e-12);
+    EXPECT_NEAR(m1("tanh", 0.5), std::tanh(0.5), 1e-12);
+    EXPECT_NEAR(m2("pow", 2.0, 0.5), std::sqrt(2.0), 1e-12);
+    EXPECT_NEAR(m1("log", std::exp(2.0)), 2.0, 1e-12);
+    EXPECT_NEAR(m1("log10", 1.0e6), 6.0, 1e-12);
+    EXPECT_NEAR(m1("exp", 1.0), std::exp(1.0), 1e-12);
+    EXPECT_NEAR(m2("fmod", 7.5, 2.0), 1.5, 1e-12);
+    EXPECT_DOUBLE_EQ(m1("ceil", -2.5), -2.0);
+    EXPECT_DOUBLE_EQ(m1("floor", -2.5), -3.0);
+
+    // ldexp / frexp / modf: double in f1 shadows r3..r4 -> int / pointer arg arrives in r5 (AIX/CFM ABI)
+    cpu.fpr[1] = 0.75;
+    uint32_t ldArgs[3] = {0u, 0u, 4u};
+    cpu.callTVector(stub("MathLib", "ldexp"), ldArgs, 3);
+    EXPECT_DOUBLE_EQ(cpu.fpr[1], 12.0);
+    uint32_t expPtr = mem.newPtr(8, true);
+    cpu.fpr[1] = 48.0;
+    uint32_t frArgs[3] = {0u, 0u, expPtr};
+    cpu.callTVector(stub("MathLib", "frexp"), frArgs, 3);
+    EXPECT_DOUBLE_EQ(cpu.fpr[1], 0.75);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(expPtr)), 6);
+    uint32_t ipPtr = mem.newPtr(8, true);
+    cpu.fpr[1] = -3.25;
+    uint32_t mfArgs[3] = {0u, 0u, ipPtr};
+    cpu.callTVector(stub("MathLib", "modf"), mfArgs, 3);
+    EXPECT_DOUBLE_EQ(cpu.fpr[1], -0.25);
+    uint64_t ipBits = (uint64_t(mem.read32(ipPtr)) << 32) | mem.read32(ipPtr + 4u);
+    double ipVal = 0; std::memcpy(&ipVal, &ipBits, 8);
+    EXPECT_DOUBLE_EQ(ipVal, -3.0);
+
+    // 2. StdCLib conversions & formatted I/O
+    uint32_t s = mem.newPtr(128, true), endP = mem.newPtr(4, true), buf = mem.newPtr(128, true);
+    tb.writeCString(s, "2.5e3xyz");
+    uint32_t sdArgs[2] = {s, endP};
+    cpu.callTVector(stub("StdCLib", "strtod"), sdArgs, 2);
+    EXPECT_DOUBLE_EQ(cpu.fpr[1], 2500.0);
+    EXPECT_EQ(mem.read32(endP), s + 5u);
+    tb.writeCString(s, "  -0x1F!");
+    uint32_t slArgs[3] = {s, endP, 16u};
+    EXPECT_EQ(static_cast<int32_t>(cpu.callTVector(stub("StdCLib", "strtol"), slArgs, 3)), -31);
+    EXPECT_EQ(mem.read32(endP), s + 7u);
+    tb.writeCString(s, "4294967295");
+    uint32_t sulArgs[3] = {s, 0u, 10u};
+    EXPECT_EQ(cpu.callTVector(stub("StdCLib", "strtoul"), sulArgs, 3), 0xFFFFFFFFu);
+
+    uint32_t fmt = mem.newPtr(64, true), strArg = mem.newPtr(32, true);
+    tb.writeCString(fmt, "%d-%s");
+    tb.writeCString(strArg, "abcdef");
+    uint32_t snArgs[5] = {buf, 8u, fmt, 12345u, strArg};
+    EXPECT_EQ(cpu.callTVector(stub("StdCLib", "snprintf"), snArgs, 5), 12u); // would-be length
+    EXPECT_EQ(tb.readCString(buf), "12345-a");                               // truncated to cap-1
+
+    uint32_t iOut = mem.newPtr(4, true), dOut = mem.newPtr(8, true), sOut = mem.newPtr(32, true);
+    tb.writeCString(s, "42 3.5 mac");
+    tb.writeCString(fmt, "%d %lf %s");
+    uint32_t ssArgs[5] = {s, fmt, iOut, dOut, sOut};
+    EXPECT_EQ(cpu.callTVector(stub("StdCLib", "sscanf"), ssArgs, 5), 3u);
+    EXPECT_EQ(mem.read32(iOut), 42u);
+    uint64_t dBits = (uint64_t(mem.read32(dOut)) << 32) | mem.read32(dOut + 4u);
+    double dVal = 0; std::memcpy(&dVal, &dBits, 8);
+    EXPECT_DOUBLE_EQ(dVal, 3.5);
+    EXPECT_EQ(tb.readCString(sOut), "mac");
+
+    // 3. <time.h>: Mac epoch (1904) time_t, gmtime / strftime / asctime / localtime+mktime round trip
+    const uint32_t kY2kMac = 946684800u + 2082844800u; // 2000-01-01 00:00:00 UTC
+    uint32_t tPtr = mem.newPtr(4, true);
+    mem.write32(tPtr, kY2kMac);
+    uint32_t tArg[1] = {tPtr};
+    uint32_t tm = cpu.callTVector(stub("StdCLib", "gmtime"), tArg, 1);
+    ASSERT_NE(tm, 0u);
+    EXPECT_EQ(mem.read32(tm + 0u), 0u);    // tm_sec
+    EXPECT_EQ(mem.read32(tm + 12u), 1u);   // tm_mday
+    EXPECT_EQ(mem.read32(tm + 16u), 0u);   // tm_mon (Jan)
+    EXPECT_EQ(mem.read32(tm + 20u), 100u); // tm_year (2000)
+    EXPECT_EQ(mem.read32(tm + 24u), 6u);   // tm_wday (Saturday)
+    EXPECT_EQ(mem.read32(tm + 28u), 0u);   // tm_yday
+    tb.writeCString(fmt, "%Y-%m-%d %H:%M:%S");
+    uint32_t sfArgs[4] = {buf, 64u, fmt, tm};
+    EXPECT_EQ(cpu.callTVector(stub("StdCLib", "strftime"), sfArgs, 4), 19u);
+    EXPECT_EQ(tb.readCString(buf), "2000-01-01 00:00:00");
+    uint32_t atArg[1] = {tm};
+    uint32_t asc = cpu.callTVector(stub("StdCLib", "asctime"), atArg, 1);
+    EXPECT_EQ(tb.readCString(asc), "Sat Jan  1 00:00:00 2000\n");
+    uint32_t ltm = cpu.callTVector(stub("StdCLib", "localtime"), tArg, 1);
+    ASSERT_NE(ltm, 0u);
+    uint32_t mkArg[1] = {ltm};
+    EXPECT_EQ(cpu.callTVector(stub("StdCLib", "mktime"), mkArg, 1), kY2kMac); // exact round trip
+    EXPECT_NE(cpu.callTVector(stub("StdCLib", "ctime"), tArg, 1), 0u);
+
+    // 4. SoundLib: SndNewChannel / SndDoImmediate / SndChannelStatus (authentic SCStatus layout) / SysBeepState
+    uint32_t chanOut = mem.newPtr(4, true);
+    uint32_t ncArgs[4] = {chanOut, 5u, 0x80u, 0u}; // sampledSynth, initMono
+    EXPECT_EQ(cpu.callTVector(stub("InterfaceLib", "SndNewChannel"), ncArgs, 4) & 0xFFFFu, 0u);
+    uint32_t chan = mem.read32(chanOut);
+    ASSERT_NE(chan, 0u);
+    uint32_t cmd = mem.newPtr(8, true);
+    mem.write16(cmd, 3u); // quietCmd
+    uint32_t diArgs[2] = {chan, cmd};
+    EXPECT_EQ(cpu.callTVector(stub("InterfaceLib", "SndDoImmediate"), diArgs, 2) & 0xFFFFu, 0u);
+    uint32_t st = mem.newPtr(32, true);
+    std::vector<uint8_t> junk(24, 0xEEu);
+    mem.writeBytes(st, junk.data(), 24u);
+    uint32_t csArgs[3] = {chan, 24u, st};
+    EXPECT_EQ(cpu.callTVector(stub("InterfaceLib", "SndChannelStatus"), csArgs, 3) & 0xFFFFu, 0u);
+    EXPECT_EQ(mem.read8(st + 12u), 0u);        // scChannelBusy (idle)
+    EXPECT_EQ(mem.read8(st + 13u), 0u);        // scChannelDisposed
+    EXPECT_EQ(mem.read32(st + 16u), 0x80u);    // scChannelAttributes = initMono
+    uint32_t badArgs[3] = {chan, 8u, st};      // too-short status record -> paramErr
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("InterfaceLib", "SndChannelStatus"), badArgs, 3)), -50);
+    uint32_t beepState = mem.newPtr(4, true);
+    uint32_t sbArgs[1] = {0u};
+    cpu.callTVector(stub("InterfaceLib", "SndSetSysBeepState"), sbArgs, 1);
+    uint32_t gbArgs[1] = {beepState};
+    cpu.callTVector(stub("InterfaceLib", "SndGetSysBeepState"), gbArgs, 1);
+    EXPECT_EQ(mem.read16(beepState), 0u);
+    uint32_t dcArgs[2] = {chan, 1u};
+    EXPECT_EQ(cpu.callTVector(stub("InterfaceLib", "SndDisposeChannel"), dcArgs, 2) & 0xFFFFu, 0u);
+}
+
+TEST(PPCToolboxTest, MacWebPPCFindInPageCmdFAndBookmarks) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(1024, 684, 1);
+    WebEngine web(qd);
+    PPCToolbox tb(mem, cpu, qd);
+    tb.setWebEngine(&web);
+
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("browser-ppc", err)) << err;
+    for (int i = 0; i < 4; ++i) tb.tickFrame(400000u);
+    ASSERT_TRUE(tb.isAppRunning());
+    EXPECT_TRUE(tb.missingImports().empty());
+    web.loadHtml("https://classicmac.local/find",
+                 "<html><head><title>PowerPC Find Test</title></head><body>"
+                 "<h1>PowerPC</h1><p>The PowerPC 601 powered the first Power Macintosh.</p>"
+                 "<p>Later PowerPC G3 chips were faster still.</p></body></html>", false);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+
+    uint32_t winPtr = mem.read32(lm::WindowList);
+    ASSERT_NE(winPtr, 0u);
+    MacRect cont = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118u)) + 2u);
+    const uint8_t* cfb = qd.colorFramebuffer();
+    auto pxAt = [&](int lx, int ly) {
+        size_t i = (static_cast<size_t>(cont.top + ly) * 1024u + static_cast<size_t>(cont.left + lx)) * 3u;
+        return std::array<int, 3>{cfb[i], cfb[i + 1], cfb[i + 2]};
+    };
+    const int winH = cont.height();
+    auto typeStr = [&](const char* str) {
+        for (const char* p = str; *p; ++p) {
+            tb.postKeyDown(static_cast<uint8_t>(*p), 0x00, 0);
+            tb.tickFrame(400000u);
+        }
+    };
+
+    // 1. Cmd+F opens the inline Find bar (platinum strip above the status bar)
+    tb.postKeyDown('f', 0x03, 0x0100u);
+    for (int i = 0; i < 2; ++i) tb.tickFrame(400000u);
+    auto fbBg = pxAt(600, winH - 30);
+    EXPECT_EQ(fbBg[0], 0xE6);
+    EXPECT_EQ(fbBg[2], 0xEC);
+
+    // 2. Typing searches live: "powerpc" -> 3 case-insensitive matches (h1 + 2 paragraphs)
+    typeStr("powerpc");
+    EXPECT_EQ(web.findQuery(), "powerpc");
+    EXPECT_EQ(web.findMatchCount(), 3);
+    EXPECT_EQ(web.findCurrentIndex(), 0);
+
+    // 3. Return / Cmd+G -> next, Shift+Return / Cmd+Shift+G -> previous
+    tb.postKeyDown(13, 0x24, 0);
+    tb.tickFrame(400000u);
+    EXPECT_EQ(web.findCurrentIndex(), 1);
+    tb.postKeyDown('g', 0x05, 0x0100u);
+    tb.tickFrame(400000u);
+    EXPECT_EQ(web.findCurrentIndex(), 2);
+    tb.postKeyDown(13, 0x24, 0x0200u);
+    tb.tickFrame(400000u);
+    EXPECT_EQ(web.findCurrentIndex(), 1);
+    tb.postKeyDown('g', 0x05, 0x0300u);
+    tb.tickFrame(400000u);
+    EXPECT_EQ(web.findCurrentIndex(), 0);
+
+    // 4. Backspace narrows/widens the live search; nonsense -> "Not found"
+    typeStr(" 601");
+    EXPECT_EQ(web.findMatchCount(), 1);
+    for (int i = 0; i < 4; ++i) { tb.postKeyDown(8, 0x33, 0); tb.tickFrame(400000u); }
+    EXPECT_EQ(web.findMatchCount(), 3);
+    typeStr("zzz");
+    EXPECT_EQ(web.findMatchCount(), 0);
+    for (int i = 0; i < 3; ++i) { tb.postKeyDown(8, 0x33, 0); tb.tickFrame(400000u); }
+    EXPECT_EQ(web.findMatchCount(), 3);
+
+    // 5. Next (>) button click in the Find bar, then Esc closes & clears highlights
+    int before = web.findCurrentIndex();
+    tb.postMouseDown(cont.left + 377, cont.top + winH - 27);
+    tb.tickFrame(400000u);
+    tb.postMouseUp(cont.left + 377, cont.top + winH - 27);
+    tb.tickFrame(400000u);
+    EXPECT_EQ(web.findCurrentIndex(), (before + 1) % 3);
+    tb.postKeyDown(27, 0x35, 0);
+    for (int i = 0; i < 2; ++i) tb.tickFrame(400000u);
+    EXPECT_TRUE(web.findQuery().empty());
+    EXPECT_TRUE(tb.isAppRunning()); // Esc closed the Find bar instead of quitting!
+    auto vpBg = pxAt(600, winH - 30);
+    EXPECT_FALSE(vpBg[0] == 0xE6 && vpBg[2] == 0xEC); // viewport reclaimed the strip
+
+    // 6. Cmd+D bookmarks the page (+ live Bookmarks menu item), duplicates are ignored
+    tb.postKeyDown('d', 0x02, 0x0100u);
+    for (int i = 0; i < 2; ++i) tb.tickFrame(400000u);
+    ASSERT_EQ(tb.webBookmarks().size(), 1u);
+    EXPECT_EQ(tb.webBookmarks()[0].first, "PowerPC Find Test");
+    EXPECT_EQ(tb.webBookmarks()[0].second, "https://classicmac.local/find");
+    tb.postKeyDown('d', 0x02, 0x0100u);
+    tb.tickFrame(400000u);
+    EXPECT_EQ(tb.webBookmarks().size(), 1u);
+    web.navigate("about:jstest");
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    tb.postKeyDown('d', 0x02, 0x0100u);
+    for (int i = 0; i < 2; ++i) tb.tickFrame(400000u);
+    ASSERT_EQ(tb.webBookmarks().size(), 2u);
+    const PPCMenu* bkMenu = tb.menuByID(132);
+    ASSERT_NE(bkMenu, nullptr);
+    EXPECT_EQ(bkMenu->title, "Bookmarks");
+    ASSERT_EQ(bkMenu->items.size(), 5u); // Add, Show All, -, 2 bookmarks
+    EXPECT_EQ(bkMenu->items[1].text, "Show All Bookmarks");
+    EXPECT_EQ(bkMenu->items[3].text, "PowerPC Find Test");
+
+    // 7. Go -> Bookmarks... (Cmd+B) opens about:bookmarks in a new folder tab listing both links
+    tb.postKeyDown('b', 0x0B, 0x0100u);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    EXPECT_EQ(web.currentUrl(), "about:bookmarks");
+    EXPECT_NE(web.pageHtml().find("https://classicmac.local/find"), std::string::npos);
+    EXPECT_NE(web.pageHtml().find("about:jstest"), std::string::npos);
+
+    // 8. Bookmark navigation import (as dispatched by the Bookmarks menu)
+    uint32_t navTv = 0;
+    tb.registerImportStub("InterfaceLib", "WebNavBookmark", nullptr, &navTv);
+    uint32_t navArgs[1] = {1u};
+    EXPECT_EQ(cpu.callTVector(navTv, navArgs, 1), 1u);
+    EXPECT_EQ(web.currentUrl(), "about:jstest");
     EXPECT_TRUE(tb.isAppRunning());
     EXPECT_FALSE(tb.isAppCrashed());
 }

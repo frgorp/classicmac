@@ -5573,5 +5573,476 @@ TEST(ToolboxAppsTest, ShutdownManagerPowerManagerAndGestaltSelectors68k) {
     }
 }
 
+TEST(ToolboxAppsTest, AppleEventsListsRecordsCoercionAndGuestHandlerCallbacks68k) {
+    // Verifies Sprint 12 68k AppleEvent Manager engine (_Pack8 0xA816): AECreateList/AEPutPtr/AECountItems/
+    // AEGetNthPtr (with 'TEXT'->'long' coercion)/AEDeleteItem, AERecords via AEPutKeyPtr/AEPutKeyDesc/AEGetKeyPtr/
+    // AEGetKeyDesc/AEDeleteKeyDesc, AECoercePtr/AECoerceDesc ('shor'<->'bool'), AEDuplicateDesc, AECreateAppleEvent,
+    // AEPutParamPtr, AESend (kAEWaitReply) invoking a real guest AEEventHandlerProcPtr with reply + attributes,
+    // AEGetEventHandler/AERemoveEventHandler, errAEEventNotHandled, and leak-free AEDisposeDesc!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t D_LIST = -300, D_REC = -310, D_AE = -320, D_REPLY = -330, D_T1 = -340, D_T2 = -350;
+    constexpr int16_t D_T3 = -360, D_DUP = -370, D_TARGET = -380, D_CUR = -390;
+    constexpr int16_t COUNT = -600, COUNT2 = -604, TYPE = -608, SIZE = -612, KW = -616, SIZE2 = -620;
+    constexpr int16_t TYPE3 = -624, SIZE3 = -628, COUNT3 = -632, TYPE4 = -636, SIZE4 = -640, TYPE2 = -644;
+    constexpr int16_t BUF1 = -660, BUF2 = -680, TEXTBUF = -720, TEXTBUF2 = -760, HPROC = -764, HREF2 = -768;
+    constexpr int16_t SRC_LONG = -780, SRC_SHORT = -784, SRC_TEXT = -788, SRC_ONE = -792, SRC_PSN = -800;
+    constexpr int16_t H_CALLS = -820, H_AE = -824, H_REPLY = -828, H_REF = -832, H_TYPE = -836, H_VAL = -840;
+    constexpr int16_t H_SIZE = -844, H_ERR = -846, H_ATTR = -852, H_ATYPE = -856, H_ASIZE = -860, H_ERR2 = -862;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    auto pack8 = [&](uint16_t d0) { a.moveL_imm_d(d0, 0); a.trap(0xA816); };
+    auto res = [&](int16_t off) { a.moveW_from_sp(0); a.moveW_d_a5(0, off); };
+    auto setL = [&](uint32_t v, int16_t off) { a.moveL_imm_d(v, 0); a.moveL_d_a5(0, off); };
+    setL(1234, SRC_LONG);
+    a.moveW_imm_a5(7, SRC_SHORT);
+    a.moveW_imm_a5(0x3432, SRC_TEXT); // "42"
+    a.moveW_imm_a5(1, SRC_ONE);
+    setL(0, SRC_PSN); setL(2, SRC_PSN + 4); // kCurrentProcess
+    a.moveW_imm_a5(0, H_CALLS);
+
+    // --- AEDescList ---
+    a.clrW_to_sp(); a.clrL_to_sp(); a.clrL_to_sp(); a.moveW_imm_to_sp(0); a.pea_a5(D_LIST); pack8(0x0706); res(-500); // AECreateList
+    auto putPtr = [&](int16_t list, uint32_t type, int16_t src, uint32_t size, int16_t out) {
+        a.clrW_to_sp(); a.pea_a5(list); a.moveL_imm_to_sp(0); a.moveL_imm_to_sp(type); a.pea_a5(src);
+        a.moveL_imm_to_sp(size); pack8(0x0A08); res(out);
+    };
+    putPtr(D_LIST, fourCC("long"), SRC_LONG, 4, -502);
+    putPtr(D_LIST, fourCC("TEXT"), SRC_TEXT, 2, -504);
+    putPtr(D_LIST, fourCC("shor"), SRC_SHORT, 2, -506);
+    a.clrW_to_sp(); a.pea_a5(D_LIST); a.pea_a5(COUNT); pack8(0x0407); res(-508);               // AECountItems
+    auto getNthPtr = [&](int32_t idx, uint32_t want, int16_t buf, uint32_t max, int16_t sizeOut, int16_t out) {
+        a.clrW_to_sp(); a.pea_a5(D_LIST); a.moveL_imm_to_sp(static_cast<uint32_t>(idx)); a.moveL_imm_to_sp(want);
+        a.pea_a5(KW); a.pea_a5(TYPE); a.pea_a5(buf); a.moveL_imm_to_sp(max); a.pea_a5(sizeOut); pack8(0x100A); res(out);
+    };
+    getNthPtr(2, fourCC("long"), BUF1, 4, SIZE, -510);          // "42" coerced to long 42
+    getNthPtr(1, fourCC("TEXT"), TEXTBUF, 32, SIZE2, -512);     // 1234 coerced to "1234"
+    a.clrW_to_sp(); a.pea_a5(D_LIST); a.moveL_imm_to_sp(1); pack8(0x040E); res(-514);          // AEDeleteItem(1)
+    a.clrW_to_sp(); a.pea_a5(D_LIST); a.pea_a5(COUNT2); pack8(0x0407); res(-516);
+    getNthPtr(9, fourCC("****"), BUF2, 4, SIZE3, -518);         // errAEIllegalIndex
+
+    // --- AERecord (AEPutKeyPtr/AEPutKeyDesc/AEGetKeyPtr/AEGetKeyDesc/AEDeleteKeyDesc) ---
+    a.clrW_to_sp(); a.clrL_to_sp(); a.clrL_to_sp(); a.moveW_imm_to_sp(0x0100); a.pea_a5(D_REC); pack8(0x0706); res(-520);
+    a.clrW_to_sp(); a.pea_a5(D_REC); a.moveL_imm_to_sp(fourCC("nums")); a.moveL_imm_to_sp(fourCC("shor"));
+    a.pea_a5(SRC_SHORT); a.moveL_imm_to_sp(2); pack8(0x0A0F); res(-522);
+    a.clrW_to_sp(); a.pea_a5(D_REC); a.moveL_imm_to_sp(fourCC("list")); a.pea_a5(D_LIST); pack8(0x0610); res(-524);
+    a.clrW_to_sp(); a.pea_a5(D_REC); a.moveL_imm_to_sp(fourCC("nums")); a.moveL_imm_to_sp(fourCC("long"));
+    a.pea_a5(TYPE3); a.pea_a5(BUF2); a.moveL_imm_to_sp(4); a.pea_a5(SIZE3); pack8(0x0E11); res(-526);
+    a.clrW_to_sp(); a.pea_a5(D_REC); a.moveL_imm_to_sp(fourCC("list")); a.moveL_imm_to_sp(fourCC("****"));
+    a.pea_a5(D_T1); pack8(0x0812); res(-528);
+    a.clrW_to_sp(); a.pea_a5(D_T1); a.pea_a5(COUNT3); pack8(0x0407); a.tstW_from_sp();
+
+    // --- Coercion ---
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("shor")); a.pea_a5(SRC_SHORT); a.moveL_imm_to_sp(2);
+    a.moveL_imm_to_sp(fourCC("bool")); a.pea_a5(D_T2); pack8(0x0A02); res(-530);               // 7 -> bool fails
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("shor")); a.pea_a5(SRC_ONE); a.moveL_imm_to_sp(2);
+    a.moveL_imm_to_sp(fourCC("bool")); a.pea_a5(D_T2); pack8(0x0A02); res(-532);               // 1 -> true
+    a.clrW_to_sp(); a.pea_a5(D_T2); a.moveL_imm_to_sp(fourCC("shor")); a.pea_a5(D_T3); pack8(0x0603); res(-534);
+    a.clrW_to_sp(); a.pea_a5(D_REC); a.moveL_imm_to_sp(fourCC("nums")); pack8(0x0413); res(-536); // AEDeleteKeyDesc
+    a.clrW_to_sp(); a.pea_a5(D_REC); a.moveL_imm_to_sp(fourCC("nums")); pack8(0x0413); res(-538);
+    a.clrW_to_sp(); a.pea_a5(D_REC); a.pea_a5(D_DUP); pack8(0x0405); res(-540);                // AEDuplicateDesc
+
+    // --- AppleEvent + guest handler via AESend ---
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("ccmc")); a.moveL_imm_to_sp(fourCC("ping")); a.lea_pc("handler", 0);
+    a.emit16(0x2F08); /* MOVE.L A0,-(SP) */ a.moveL_imm_to_sp(0x00001234u); a.moveW_imm_to_sp(0); pack8(0x091F); res(-542);
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("psn ")); a.pea_a5(SRC_PSN); a.moveL_imm_to_sp(8); a.pea_a5(D_TARGET);
+    pack8(0x0825); res(-544);                                                                    // AECreateDesc
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("ccmc")); a.moveL_imm_to_sp(fourCC("ping")); a.pea_a5(D_TARGET);
+    a.moveW_imm_to_sp(-1); a.moveL_imm_to_sp(0); a.pea_a5(D_AE); pack8(0x0B14); res(-546);    // AECreateAppleEvent
+    a.clrW_to_sp(); a.pea_a5(D_AE); a.moveL_imm_to_sp(fourCC("----")); a.moveL_imm_to_sp(fourCC("TEXT"));
+    a.pea_a5(SRC_TEXT); a.moveL_imm_to_sp(2); pack8(0x0A0F); res(-548);
+    auto aeSend = [&](int16_t out) {
+        a.clrW_to_sp(); a.pea_a5(D_AE); a.pea_a5(D_REPLY); a.moveL_imm_to_sp(3); a.moveW_imm_to_sp(0);
+        a.moveL_imm_to_sp(0xFFFFFFFFu); a.clrL_to_sp(); a.clrL_to_sp(); pack8(0x0D17); res(out);
+    };
+    aeSend(-550);
+    a.clrW_to_sp(); a.pea_a5(D_REPLY); a.moveL_imm_to_sp(fourCC("echo")); a.moveL_imm_to_sp(fourCC("TEXT"));
+    a.pea_a5(TYPE4); a.pea_a5(TEXTBUF2); a.moveL_imm_to_sp(16); a.pea_a5(SIZE4); pack8(0x0E11); res(-552);
+    a.clrW_to_sp(); a.pea_a5(D_REPLY); pack8(0x0204); a.tstW_from_sp();                         // dispose reply
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("ccmc")); a.moveL_imm_to_sp(fourCC("ping")); a.pea_a5(HPROC);
+    a.pea_a5(HREF2); a.moveW_imm_to_sp(0); pack8(0x0921); res(-554);                            // AEGetEventHandler
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("ccmc")); a.moveL_imm_to_sp(fourCC("ping")); a.clrL_to_sp();
+    a.moveW_imm_to_sp(0); pack8(0x0720); res(-556);                                             // AERemoveEventHandler
+    aeSend(-558);                                                                                // errAEEventNotHandled
+    a.clrW_to_sp(); a.pea_a5(D_CUR); pack8(0x021A); res(-560);                                  // AEGetTheCurrentEvent
+    a.moveL_a5_d(D_T3, 0); a.moveL_d_a5(0, TYPE2);                                             // AECoerceDesc result type
+    for (int16_t k = 0; k < 5; ++k) {                                                            // snapshot before disposal
+        static constexpr int16_t kSrc[5] = {D_T1, D_T2, D_DUP, D_DUP + 4, D_REC + 4};
+        a.moveL_a5_d(kSrc[k], 0); a.moveL_d_a5(0, static_cast<int16_t>(-870 - 4 * k));
+    }
+    for (int16_t d : {D_LIST, D_REC, D_AE, D_REPLY, D_T1, D_T2, D_T3, D_DUP, D_TARGET}) {
+        a.clrW_to_sp(); a.pea_a5(d); pack8(0x0204); a.tstW_from_sp();                           // AEDisposeDesc
+    }
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("shor")); a.pea_a5(SRC_SHORT); a.moveL_imm_to_sp(2);
+    a.moveL_imm_to_sp(fourCC("TEXT")); a.pea_a5(D_T3); pack8(0x0A02); a.tstW_from_sp();         // the ONLY live desc
+
+    a.label("wait");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait");
+    a.trap(0xA9F4);
+
+    // Pascal: FUNCTION Handler(theAE, reply: AppleEventPtr; refCon: LONGINT): OSErr
+    a.label("handler");
+    a.addqW_a5(1, H_CALLS);
+    a.emit16(0x202F); a.emit16(12); a.moveL_d_a5(0, H_AE);    // MOVE.L 12(SP),D0
+    a.emit16(0x202F); a.emit16(8);  a.moveL_d_a5(0, H_REPLY); // MOVE.L 8(SP),D0
+    a.emit16(0x202F); a.emit16(4);  a.moveL_d_a5(0, H_REF);   // MOVE.L 4(SP),D0
+    a.clrW_to_sp(); a.moveL_a5_to_sp(H_AE); a.moveL_imm_to_sp(fourCC("----")); a.moveL_imm_to_sp(fourCC("long"));
+    a.pea_a5(H_TYPE); a.pea_a5(H_VAL); a.moveL_imm_to_sp(4); a.pea_a5(H_SIZE); pack8(0x0E11); res(H_ERR);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(H_AE); a.moveL_imm_to_sp(fourCC("evid")); a.moveL_imm_to_sp(fourCC("type"));
+    a.pea_a5(H_ATYPE); a.pea_a5(H_ATTR); a.moveL_imm_to_sp(4); a.pea_a5(H_ASIZE); pack8(0x0E15); res(H_ERR2);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(H_REPLY); a.moveL_imm_to_sp(fourCC("echo")); a.moveL_imm_to_sp(fourCC("long"));
+    a.pea_a5(H_VAL); a.moveL_imm_to_sp(4); pack8(0x0A0F); a.tstW_from_sp();
+    a.emit16(0x205F);                 // MOVEA.L (SP)+,A0
+    a.emit16(0x4FEF); a.emit16(12);   // LEA 12(SP),SP
+    a.emit16(0x4257);                 // CLR.W (SP) -> noErr
+    a.emit16(0x4ED0);                 // JMP (A0)
+
+    ResourceFork rf = a.buildMacApp(1200);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("AETest", rf, err)) << err;
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto e16 = [&](int16_t off) { return static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(static_cast<int32_t>(off)))); };
+    auto r32 = [&](int16_t off) { return mem.read32(a5 + static_cast<uint32_t>(static_cast<int32_t>(off))); };
+    auto at = [&](int16_t off) { return a5 + static_cast<uint32_t>(static_cast<int32_t>(off)); };
+
+    for (int16_t off : {-500, -502, -504, -506, -508, -510, -512, -514, -516}) EXPECT_EQ(e16(off), 0) << off;
+    EXPECT_EQ(r32(COUNT), 3u);
+    EXPECT_EQ(r32(TYPE), fourCC("TEXT"));                // last call: item 1 as 'TEXT'
+    EXPECT_EQ(r32(BUF1), 42u);                           // "42" -> long
+    EXPECT_EQ(r32(SIZE), 4u);
+    EXPECT_EQ(r32(KW), fourCC("****"));
+    EXPECT_EQ(r32(SIZE2), 4u);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(mem.rawRam() + at(TEXTBUF)), 4), "1234");
+    EXPECT_EQ(r32(COUNT2), 2u);
+    EXPECT_EQ(e16(-518), -1719);                         // errAEIllegalIndex
+    for (int16_t off : {-520, -522, -524, -526, -528}) EXPECT_EQ(e16(off), 0) << off;
+    EXPECT_EQ(r32(TYPE3), fourCC("long"));
+    EXPECT_EQ(r32(BUF2), 7u);                            // 'shor' 7 -> 'long' 7
+    EXPECT_EQ(r32(COUNT3), 2u);                          // nested list deep-copied into the record
+    EXPECT_EQ(r32(-870), fourCC("list"));
+    EXPECT_EQ(e16(-530), -1700);                         // errAECoercionFail
+    EXPECT_EQ(e16(-532), 0);
+    EXPECT_EQ(r32(-874), fourCC("bool"));
+    EXPECT_EQ(e16(-534), 0);
+    EXPECT_EQ(r32(TYPE2), fourCC("shor"));               // AECoerceDesc('bool' -> 'shor')
+    EXPECT_EQ(e16(-536), 0);
+    EXPECT_EQ(e16(-538), -1701);                         // errAEDescNotFound
+    EXPECT_EQ(e16(-540), 0);
+    EXPECT_EQ(r32(-878), fourCC("reco"));
+    EXPECT_NE(r32(-882), r32(-886));
+    EXPECT_NE(r32(-882), 0u);
+    for (int16_t off : {-542, -544, -546, -548, -550, -552, -554, -556}) EXPECT_EQ(e16(off), 0) << off;
+    EXPECT_EQ(mem.read16(at(H_CALLS)), 1u);              // guest handler invoked exactly once
+    EXPECT_EQ(r32(H_REF), 0x1234u);
+    EXPECT_EQ(e16(H_ERR), 0);
+    EXPECT_EQ(r32(H_TYPE), fourCC("long"));
+    EXPECT_EQ(r32(H_VAL), 42u);                          // direct object "42" coerced to long
+    EXPECT_EQ(e16(H_ERR2), 0);
+    EXPECT_EQ(r32(H_ATTR), fourCC("ping"));              // keyEventIDAttr
+    EXPECT_EQ(r32(TYPE4), fourCC("TEXT"));               // reply 'echo' long 42 coerced back to "42"
+    EXPECT_EQ(r32(SIZE4), 2u);
+    EXPECT_EQ(mem.read16(at(TEXTBUF2)), 0x3432u);
+    EXPECT_NE(r32(HPROC), 0u);
+    EXPECT_EQ(r32(HREF2), 0x1234u);
+    EXPECT_EQ(e16(-558), -1708);                         // errAEEventNotHandled after removal
+    EXPECT_EQ(e16(-560), 0);
+    EXPECT_EQ(r32(D_CUR), fourCC("null"));
+    EXPECT_EQ(tb.aeSendCount(), 2u);
+    EXPECT_EQ(tb.aeDispatchCount(), 1u);
+    // D_T3 coercion 'shor' 7 -> 'TEXT' "7"
+    uint32_t t3h = r32(D_T3 + 4) & 0x00FFFFFFu;
+    ASSERT_NE(t3h, 0u);
+    EXPECT_EQ(r32(D_T3), fourCC("TEXT"));
+    EXPECT_EQ(mem.read8(mem.derefHandle(t3h)), static_cast<uint8_t>('7'));
+    EXPECT_EQ(tb.aeDescCount(), 1u);                     // every other descriptor disposed: no leaks
+
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
+TEST(ToolboxAppsTest, IconUtilitiesSuitesPlotHitTestLabelsAndRegions68k) {
+    // Verifies Sprint 12 68k Icon Utilities (_IconDispatch 0xABC9): GetIconSuite (ICN#/ics#/icl8), SetSuiteLabel/
+    // GetSuiteLabel, PlotIconSuite, PlotIconID (ttSelected inversion), PtInIconSuite/PtInIconID (mask-accurate hole),
+    // RectInIconID/RectInIconSuite, GetLabel (Finder labels), NewIconSuite/AddIconToSuite/GetIconFromSuite,
+    // ForEachIconDo guest callbacks, IconSuiteToRgn and DisposeIconSuite!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t R1 = -300, R2 = -310, RSMALL = -320, RTEST = -330, RTEST2 = -340;
+    constexpr int16_t SUITE = -350, SUITE2 = -354, HICS = -358, HNONE = -362, RGN = -366, CNT = -370, RGB = -380;
+    constexpr int16_t STR = -900;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    auto icon = [&](uint16_t d0) { a.moveL_imm_d(d0, 0); a.trap(0xABC9); };
+    auto res = [&](int16_t off) { a.moveW_from_sp(0); a.moveW_d_a5(0, off); };
+    auto rect = [&](int16_t off, int16_t t, int16_t l, int16_t b, int16_t r) {
+        a.moveW_imm_a5(t, off); a.moveW_imm_a5(l, static_cast<int16_t>(off + 2));
+        a.moveW_imm_a5(b, static_cast<int16_t>(off + 4)); a.moveW_imm_a5(r, static_cast<int16_t>(off + 6));
+    };
+    rect(R1, 40, 40, 72, 72);
+    rect(R2, 40, 100, 72, 132);
+    rect(RSMALL, 100, 40, 116, 56);
+    rect(RTEST, 54, 54, 58, 58);     // fully inside the mask hole
+    rect(RTEST2, 30, 30, 45, 45);    // overlaps the opaque ring
+    a.moveW_imm_a5(0, CNT);
+
+    a.clrW_to_sp(); a.pea_a5(SUITE); a.moveW_imm_to_sp(128); a.moveL_imm_to_sp(0xFFFFFFFFu); icon(0x0501); res(-500); // GetIconSuite
+    a.clrW_to_sp(); a.moveL_a5_to_sp(SUITE); a.moveW_imm_to_sp(2); icon(0x0316); res(-502);   // SetSuiteLabel(2)
+    a.clrW_to_sp(); a.moveL_a5_to_sp(SUITE); icon(0x0217); res(-504);                         // GetSuiteLabel
+    a.clrW_to_sp(); a.pea_a5(R1); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0); a.moveL_a5_to_sp(SUITE); icon(0x0603); res(-506);
+    a.clrW_to_sp(); a.pea_a5(R2); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0x4000); a.moveW_imm_to_sp(128); icon(0x0500); res(-508);
+    a.clrW_to_sp(); a.moveL_imm_to_sp((42u << 16) | 42u); a.pea_a5(R1); a.moveW_imm_to_sp(0); a.moveL_a5_to_sp(SUITE); icon(0x070E); res(-510);
+    a.clrW_to_sp(); a.moveL_imm_to_sp((56u << 16) | 56u); a.pea_a5(R1); a.moveW_imm_to_sp(0); a.moveL_a5_to_sp(SUITE); icon(0x070E); res(-512);
+    a.clrW_to_sp(); a.moveL_imm_to_sp((10u << 16) | 10u); a.pea_a5(R1); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(128); icon(0x060D); res(-514);
+    a.clrW_to_sp(); a.pea_a5(RTEST); a.pea_a5(R1); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(128); icon(0x0610); res(-516);
+    a.clrW_to_sp(); a.pea_a5(RTEST2); a.pea_a5(R1); a.moveW_imm_to_sp(0); a.moveL_a5_to_sp(SUITE); icon(0x0711); res(-518);
+    a.clrW_to_sp(); a.moveW_imm_to_sp(1); a.pea_a5(RGB); a.pea_a5(STR); icon(0x050B); res(-520);  // GetLabel(1)
+    a.clrW_to_sp(); a.moveW_imm_to_sp(9); a.pea_a5(RGB); a.pea_a5(STR); icon(0x050B); res(-522);  // GetLabel(9) -> paramErr
+    a.clrW_to_sp(); a.pea_a5(SUITE2); icon(0x0207); res(-524);                                   // NewIconSuite
+    a.clrW_to_sp(); a.pea_a5(HICS); a.moveL_a5_to_sp(SUITE); a.moveL_imm_to_sp(fourCC("ics#")); icon(0x0609); res(-526);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(HICS); a.moveL_a5_to_sp(SUITE2); a.moveL_imm_to_sp(fourCC("ics#")); icon(0x0608); res(-528);
+    a.clrW_to_sp(); a.pea_a5(HNONE); a.moveL_a5_to_sp(SUITE2); a.moveL_imm_to_sp(fourCC("ICN#")); icon(0x0609); res(-530);
+    a.clrW_to_sp(); a.pea_a5(RSMALL); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0); a.moveL_a5_to_sp(SUITE2); icon(0x0603); res(-532);
+    a.clrL_to_sp(); a.trap(0xA8D8); a.moveL_from_sp(0); a.moveL_d_a5(0, RGN);                     // _NewRgn
+    a.clrW_to_sp(); a.moveL_a5_to_sp(RGN); a.pea_a5(R1); a.moveW_imm_to_sp(0); a.moveL_a5_to_sp(SUITE); icon(0x0714); res(-534);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(SUITE); a.moveL_imm_to_sp(0x000000FFu); a.lea_pc("each", 0);
+    a.emit16(0x2F08); /* MOVE.L A0,-(SP) */ a.clrL_to_sp(); icon(0x080A); res(-542);              // ForEachIconDo(large)
+    a.clrW_to_sp(); a.moveL_a5_to_sp(SUITE2); a.moveW_imm_to_sp(0); icon(0x0302); res(-536);      // DisposeIconSuite
+    a.clrW_to_sp(); a.moveL_a5_to_sp(SUITE); a.moveW_imm_to_sp(0x0100); icon(0x0302); res(-538);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(SUITE); a.moveW_imm_to_sp(0); icon(0x0302); res(-540);       // already gone
+
+    a.label("wait");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait");
+    a.trap(0xA9F4);
+
+    // Pascal: FUNCTION Each(theType: ResType; VAR theIcon: Handle; yourDataPtr: Ptr): OSErr
+    a.label("each");
+    a.addqW_a5(1, CNT);
+    a.emit16(0x205F);                 // MOVEA.L (SP)+,A0
+    a.emit16(0x4FEF); a.emit16(12);   // LEA 12(SP),SP
+    a.emit16(0x4257);                 // CLR.W (SP)
+    a.emit16(0x4ED0);                 // JMP (A0)
+
+    ResourceFork rf = a.buildMacApp(1200);
+    // 'ICN#' 128: solid black 32x32 icon whose mask has an 8x8 hole at (12..19, 12..19)
+    std::vector<uint8_t> icn(256, 0xFF);
+    for (int y = 12; y < 20; ++y) {
+        for (int x = 12; x < 20; ++x) icn[static_cast<size_t>(128 + y * 4 + x / 8)] &= static_cast<uint8_t>(~(0x80u >> (x & 7)));
+    }
+    rf.addResource(fourCC("ICN#"), 128, icn);
+    rf.addResource(fourCC("ics#"), 128, std::vector<uint8_t>(64, 0xFF));
+    rf.addResource(fourCC("icl8"), 128, std::vector<uint8_t>(1024, 0xFF));
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("IconTest", rf, err)) << err;
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto e16 = [&](int16_t off) { return static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(static_cast<int32_t>(off)))); };
+    auto r32 = [&](int16_t off) { return mem.read32(a5 + static_cast<uint32_t>(static_cast<int32_t>(off))); };
+
+    EXPECT_EQ(e16(-500), 0);
+    EXPECT_NE(r32(SUITE), 0u);
+    EXPECT_EQ(e16(-502), 0);
+    EXPECT_EQ(e16(-504), 2);                              // GetSuiteLabel
+    EXPECT_EQ(e16(-506), 0);
+    EXPECT_EQ(e16(-508), 0);
+    EXPECT_TRUE(qd.getPixelGlobal(41, 41));               // PlotIconSuite: opaque black ring
+    EXPECT_TRUE(qd.getPixelGlobal(70, 70));
+    EXPECT_FALSE(qd.getPixelGlobal(101, 41));             // PlotIconID ttSelected: inverted -> white
+    EXPECT_EQ(mem.read8(a5 - 510), 1u);                   // PtInIconSuite on the ring
+    EXPECT_EQ(mem.read8(a5 - 512), 0u);                   // ... inside the mask hole -> false
+    EXPECT_EQ(mem.read8(a5 - 514), 0u);                   // PtInIconID outside the rect
+    EXPECT_EQ(mem.read8(a5 - 516), 0u);                   // RectInIconID entirely within hole
+    EXPECT_EQ(mem.read8(a5 - 518), 1u);                   // RectInIconSuite overlapping ring
+    EXPECT_EQ(e16(-520), 0);
+    EXPECT_EQ(mem.readPString(a5 - 900), "Essential");
+    EXPECT_EQ(mem.read16(a5 - 380), 0xFFFFu);             // Essential = orange
+    EXPECT_EQ(mem.read16(a5 - 376), 0x0000u);
+    EXPECT_EQ(e16(-522), -50);
+    EXPECT_EQ(e16(-524), 0);
+    EXPECT_EQ(e16(-526), 0);
+    EXPECT_NE(r32(HICS), 0u);
+    EXPECT_EQ(e16(-528), 0);
+    EXPECT_EQ(e16(-530), -50);                            // no 'ICN#' in suite 2
+    EXPECT_EQ(r32(HNONE), 0u);
+    EXPECT_EQ(e16(-532), 0);
+    EXPECT_TRUE(qd.getPixelGlobal(45, 105));              // small icon plotted from suite 2
+    EXPECT_EQ(e16(-534), 0);
+    uint32_t rgn = r32(RGN);
+    ASSERT_NE(rgn, 0u);
+    EXPECT_TRUE(qd.ptInRgn({42, 42}, rgn));               // IconSuiteToRgn follows the mask...
+    EXPECT_FALSE(qd.ptInRgn({56, 56}, rgn));              // ...including its hole
+    EXPECT_FALSE(qd.ptInRgn({80, 80}, rgn));
+    MacRect bbox = mem.readRect(mem.derefHandle(rgn) + 2);
+    EXPECT_EQ(bbox.top, 40); EXPECT_EQ(bbox.left, 40); EXPECT_EQ(bbox.bottom, 72); EXPECT_EQ(bbox.right, 72);
+    EXPECT_EQ(e16(-542), 0);
+    EXPECT_EQ(mem.read16(a5 - 370), 3u);                  // ForEachIconDo: ICN#, icl4, icl8
+    EXPECT_EQ(e16(-536), 0);
+    EXPECT_EQ(e16(-538), 0);
+    EXPECT_EQ(e16(-540), -50);
+    EXPECT_EQ(tb.iconSuiteCount(), 0u);
+    EXPECT_GE(tb.iconPlotCount(), 3u);
+
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
+TEST(ToolboxAppsTest, ScriptUtilTruncStringTruncTextLineBreakPixelCharAndFindWord68k) {
+    // Verifies Sprint 12 68k Script/Text Utilities (_ScriptUtil 0xA8B5): TruncString (truncEnd/truncMiddle with the
+    // MacRoman ellipsis 0xC9), TruncText, StyledLineBreak (word/char/overflow), PixelToChar/CharToPixel (Fixed),
+    // Pixel2Char/Char2Pixel, FindWord and VisibleLength — cross-checked against guest _TextWidth/_StringWidth!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t STR1 = -400, STR2 = -440, STR3 = -480, TEXT = -700, LEN = -544, EDGE = -546, REM = -550;
+    constexpr int16_t WID = -560, OFF = -564, EDGE2 = -566, REM2 = -570, OFFS = -660, EDGE3 = -592, WID2 = -596;
+    constexpr int16_t OFF2 = -600, WID3 = -604, OFF3 = -608, WID4 = -612, OFF4 = -616;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    auto su = [&](uint32_t sel) { a.moveL_imm_to_sp(sel); a.trap(0xA8B5); };
+    auto res = [&](int16_t off) { a.moveW_from_sp(0); a.moveW_d_a5(0, off); };
+    auto copy = [&](const char* label, int16_t dst, uint32_t n) {
+        a.lea_pc(label, 0); a.lea_a5(dst, 1); a.moveL_imm_d(n, 0); a.trap(0xA02E); // _BlockMove
+    };
+    copy("ptxt", STR1, 22); copy("ptxt", STR2, 22); copy("ptxt", STR3, 22); copy("txt", TEXT, 21);
+    a.moveW_imm_a5(21, LEN);
+
+    a.clrW_to_sp(); a.pea_pc("txt"); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(21); a.trap(0xA886); res(-500); // _TextWidth all
+    a.clrW_to_sp(); a.pea_pc("txt"); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(5); a.trap(0xA886); res(-502);  // "Hello"
+    a.clrW_to_sp(); a.pea_pc("txt"); a.moveL_imm_to_sp(21); a.moveL_imm_to_sp(0); a.moveL_imm_to_sp(5);
+    a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0); a.moveL_imm_to_sp(0x00010001u); a.moveL_imm_to_sp(0x00010001u);
+    su(0x821C0030u); res(-504);                                                                         // CharToPixel(5)
+    auto pixelToChar = [&](bool fromWidth, uint32_t pixFix, int16_t edge, int16_t rem, int16_t out) {
+        a.clrW_to_sp(); a.pea_pc("txt"); a.moveL_imm_to_sp(21); a.moveL_imm_to_sp(0);
+        if (fromWidth) { a.moveW_a5_d(-500, 0); a.emit16(0x5340); a.emit16(0x4840); a.emit16(0x4240); a.emit16(0x2F00); } // (W-1)<<16
+        else a.moveL_imm_to_sp(pixFix);
+        a.pea_a5(edge); a.pea_a5(rem); a.moveW_imm_to_sp(0); a.moveL_imm_to_sp(0x00010001u); a.moveL_imm_to_sp(0x00010001u);
+        su(0x8222002Eu); res(out);
+    };
+    pixelToChar(false, 0x7FFF0000u, EDGE, REM, -506);   // beyond the end
+    pixelToChar(false, 0x00010000u, EDGE2, REM2, -508); // inside 'H', left half
+    pixelToChar(true, 0, EDGE3, REM2, -510);            // last pixel of 'd', right half
+    a.clrW_to_sp(); a.pea_pc("txt"); a.moveW_imm_to_sp(21); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(1);
+    a.pea_a5(EDGE); su(0x820E0014u); res(-512);                                                         // Pixel2Char
+    a.clrW_to_sp(); a.pea_pc("txt"); a.moveW_imm_to_sp(21); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(21);
+    a.moveW_imm_to_sp(0); su(0x820C0016u); res(-514);                                                   // Char2Pixel
+
+    a.clrW_to_sp(); a.moveW_imm_to_sp(60); a.pea_a5(STR1); a.moveW_imm_to_sp(0); su(0x8208FFE0u); res(-516);       // truncEnd
+    a.clrW_to_sp(); a.pea_a5(STR1); a.trap(0xA88C); res(-518);
+    a.clrW_to_sp(); a.moveW_imm_to_sp(80); a.pea_a5(STR2); a.moveW_imm_to_sp(0x4000); su(0x8208FFE0u); res(-520);  // truncMiddle
+    a.clrW_to_sp(); a.pea_a5(STR2); a.trap(0xA88C); res(-522);
+    a.clrW_to_sp(); a.moveW_imm_to_sp(500); a.pea_a5(STR3); a.moveW_imm_to_sp(0); su(0x8208FFE0u); res(-524);      // fits
+    a.clrW_to_sp(); a.moveW_imm_to_sp(50); a.pea_a5(TEXT); a.pea_a5(LEN); a.moveW_imm_to_sp(0); su(0x820CFFDEu); res(-526); // TruncText
+
+    auto lineBreak = [&](uint32_t widFix, uint32_t offIn, int16_t wid, int16_t off, int16_t out) {
+        a.moveL_imm_d(widFix, 0); a.moveL_d_a5(0, wid); a.moveL_imm_d(offIn, 0); a.moveL_d_a5(0, off);
+        a.clrW_to_sp(); a.pea_pc("txt"); a.moveL_imm_to_sp(21); a.moveL_imm_to_sp(0); a.moveL_imm_to_sp(21);
+        a.moveL_imm_to_sp(0); a.pea_a5(wid); a.pea_a5(off); su(0x821CFFFEu); res(out);
+    };
+    lineBreak(60u << 16, 1, WID, OFF, -530);       // word break after "Hello "
+    lineBreak(1000u << 16, 1, WID2, OFF2, -532);   // whole run fits -> smBreakOverflow
+    lineBreak(2u << 16, 1, WID3, OFF3, -534);      // first run, nothing fits -> smBreakChar
+    lineBreak(2u << 16, 0, WID4, OFF4, -536);      // later run, nothing fits -> break before run
+    a.pea_pc("txt"); a.moveW_imm_to_sp(21); a.moveW_imm_to_sp(8); a.moveW_imm_to_sp(0x0100); a.clrL_to_sp();
+    a.pea_a5(OFFS); su(0x8012001Au);                                                                // FindWord (procedure)
+    a.clrL_to_sp(); a.pea_pc("trail"); a.moveL_imm_to_sp(5); su(0x84080028u); a.moveL_from_sp(0); a.moveL_d_a5(0, -540); // VisibleLength
+
+    a.label("wait");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait");
+    a.trap(0xA9F4);
+
+    a.align2();
+    a.label("txt");   a.emitBytes("Hello Macintosh World", 21); a.align2();
+    a.label("ptxt");  a.emitPString("Hello Macintosh World"); a.align2();
+    a.label("trail"); a.emitBytes("Hi   ", 5); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1200);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("ScriptTest", rf, err)) << err;
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto e16 = [&](int16_t off) { return static_cast<int16_t>(mem.read16(a5 + static_cast<uint32_t>(static_cast<int32_t>(off)))); };
+    auto r32 = [&](int16_t off) { return mem.read32(a5 + static_cast<uint32_t>(static_cast<int32_t>(off))); };
+    auto at = [&](int16_t off) { return a5 + static_cast<uint32_t>(static_cast<int32_t>(off)); };
+
+    int16_t wAll = e16(-500), w5 = e16(-502);
+    ASSERT_GT(wAll, 60);
+    ASSERT_GT(w5, 0);
+    EXPECT_EQ(e16(-504), w5);                                         // CharToPixel == TextWidth
+    EXPECT_EQ(e16(-506), 21);                                         // PixelToChar beyond end
+    EXPECT_EQ(mem.read8(at(EDGE)), 1u);                               // (overwritten by Pixel2Char: leading)
+    EXPECT_EQ(r32(REM), static_cast<uint32_t>((0x7FFF - wAll) << 16)); // widthRemaining
+    EXPECT_EQ(e16(-508), 0);                                          // pixel 1 -> before 'H'
+    EXPECT_EQ(mem.read8(at(EDGE2)), 1u);
+    EXPECT_EQ(e16(-510), 21);                                         // last pixel -> after 'd'
+    EXPECT_EQ(mem.read8(at(EDGE3)), 0u);                              // trailing edge
+    EXPECT_EQ(r32(REM2), 0xFFFF0000u);                                // -1.0: inside the text
+    EXPECT_EQ(e16(-512), 0);                                          // Pixel2Char
+    EXPECT_EQ(e16(-514), wAll);                                       // Char2Pixel(end) == TextWidth
+
+    EXPECT_EQ(e16(-516), 1);                                          // truncated
+    uint8_t len1 = mem.read8(at(STR1));
+    ASSERT_GT(len1, 1u);
+    EXPECT_LT(len1, 21u);
+    EXPECT_EQ(mem.read8(at(STR1) + len1), 0xC9u);                     // ... ellipsis at the end
+    EXPECT_EQ(mem.read8(at(STR1) + 1), static_cast<uint8_t>('H'));
+    EXPECT_LE(e16(-518), 60);
+    EXPECT_EQ(e16(-520), 1);
+    uint8_t len2 = mem.read8(at(STR2));
+    ASSERT_GT(len2, 2u);
+    EXPECT_EQ(mem.read8(at(STR2) + 1), static_cast<uint8_t>('H'));
+    EXPECT_EQ(mem.read8(at(STR2) + len2), static_cast<uint8_t>('d'));  // truncMiddle keeps both ends
+    bool midEllipsis = false;
+    for (uint8_t i = 2; i < len2; ++i) midEllipsis |= (mem.read8(at(STR2) + i) == 0xC9u);
+    EXPECT_TRUE(midEllipsis);
+    EXPECT_LE(e16(-522), 80);
+    EXPECT_EQ(e16(-524), 0);                                          // notTruncated
+    EXPECT_EQ(mem.read8(at(STR3)), 21u);
+    EXPECT_EQ(e16(-526), 1);
+    uint16_t tlen = mem.read16(at(LEN));
+    ASSERT_GT(tlen, 0u);
+    EXPECT_LT(tlen, 21u);
+    EXPECT_EQ(mem.read8(at(TEXT) + tlen - 1), 0xC9u);
+
+    EXPECT_EQ(mem.read8(at(-530)), 0u);                               // smBreakWord
+    EXPECT_EQ(r32(OFF), 6u);                                          // after "Hello "
+    EXPECT_EQ(r32(WID), 60u << 16);                                   // width untouched on a break
+    EXPECT_EQ(mem.read8(at(-532)), 2u);                               // smBreakOverflow
+    EXPECT_EQ(r32(OFF2), 21u);
+    EXPECT_EQ(r32(WID2), static_cast<uint32_t>((1000 - wAll) << 16)); // remaining width
+    EXPECT_EQ(mem.read8(at(-534)), 1u);                               // smBreakChar
+    EXPECT_EQ(r32(OFF3), 1u);
+    EXPECT_EQ(mem.read8(at(-536)), 0u);
+    EXPECT_EQ(r32(OFF4), 0u);
+    EXPECT_EQ(mem.read16(at(OFFS)), 6u);                          // FindWord: "Macintosh" = [6, 15)
+    EXPECT_EQ(mem.read16(at(OFFS + 2)), 15u);
+    EXPECT_EQ(r32(-540), 2u);                                         // VisibleLength("Hi   ")
+
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
 } // namespace
 } // namespace mac

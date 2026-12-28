@@ -4,6 +4,8 @@
 #include <cmath>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <ctime>
 
 namespace mac {
@@ -106,6 +108,13 @@ void Toolbox::reset() {
     aeHandlers_.clear();
     aeDescs_.clear();
     pendingAEEvents_.clear();
+    aeCoercionHandlers_.clear();
+    aeSpecialHandlers_.clear();
+    aeCurrentEventType_ = 0;
+    aeCurrentEventHandle_ = 0;
+    aeInteractionLevel_ = 0;
+    iconSuites_.clear();
+    resetFinderLabels();
     oappAutoQueued_ = false;
     nmQueue_.clear();
     lastNotificationText_.clear();
@@ -341,6 +350,13 @@ void Toolbox::stopApplication() {
     aeHandlers_.clear();
     aeDescs_.clear();
     pendingAEEvents_.clear();
+    aeCoercionHandlers_.clear();
+    aeSpecialHandlers_.clear();
+    aeCurrentEventType_ = 0;
+    aeCurrentEventHandle_ = 0;
+    aeInteractionLevel_ = 0;
+    iconSuites_.clear();
+    resetFinderLabels();
     oappAutoQueued_ = false;
     nmQueue_.clear();
     lastNotificationText_.clear();
@@ -1077,6 +1093,7 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA08B: return "_CommToolboxDispatch";
         case 0xAA54: return "_TSMDispatch";
         case 0xAAAA: return "_MovieToolbox";
+        case 0xABC9: return "_IconDispatch";
         case 0xABEB: return "_DisplayDispatch";
         case 0xABED: return "_DragDispatch";
         case 0xABF2: return "_ThreadDispatch";
@@ -9792,6 +9809,7 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
         case 0xA82D: return handleEditionMgr();   // _EditionMgr (Publish & Subscribe!)
         case 0xAA54: return handleTSMDispatch();  // _TSMDispatch (Text Services Manager!)
         case 0xAAAA: return handleMovieToolbox(); // _MovieToolbox (QuickTime!)
+        case 0xABC9: return handleIconDispatch();    // _IconDispatch (Icon Utilities!)
         case 0xABEB: return handleDisplayDispatch(); // _DisplayDispatch (Display Manager!)
         case 0xABED: return handleDragDispatch();    // _DragDispatch (Drag Manager!)
         case 0xABF2: return handleThreadDispatch();  // _ThreadDispatch (Threads Manager!)
@@ -12073,22 +12091,26 @@ bool Toolbox::handleComponentDispatch() {
 
 bool Toolbox::handleAppleEvents() {
     // _Pack8 (0xA816): D0.W high byte = param word count; low byte = selector; ALL return OSErr(2)!
+    // AEPutKeyPtr/AEPutKeyDesc/AEGetKeyPtr/AEGetKeyDesc/AEDeleteKeyDesc/AESizeOfKeyDesc are macros
+    // sharing the AEPutParam*/AEGetParam*/AEDeleteParam/AESizeOfParam selectors (records are keyed lists).
     uint16_t d0 = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
     uint32_t paramBytes = ((d0 >> 8) & 0xFFu) * 2u;
     uint8_t sel = static_cast<uint8_t>(d0 & 0xFFu);
-    constexpr int16_t kErrAEEventNotHandled = -1708;
+    constexpr int16_t kErrAECoercionFail    = -1700;
     constexpr int16_t kErrAEDescNotFound    = -1701;
+    constexpr int16_t kErrAEWrongDataType   = -1703;
+    constexpr int16_t kErrAENotAEDesc       = -1704;
+    constexpr int16_t kErrAENotAppleEvent   = -1707;
+    constexpr int16_t kErrAEEventNotHandled = -1708;
     constexpr int16_t kErrAEHandlerNotFound = -1717;
     constexpr int16_t kErrAEIllegalIndex    = -1719;
-    constexpr int16_t kErrAENotAEDesc       = -1704;
+    const uint32_t kWild = fourCC("****");
+    const uint32_t kNull = fourCC("null");
+    const uint32_t kAevt = fourCC("aevt");
 
     auto readDescHandle = [&](uint32_t descPtr) -> uint32_t {
         if (!descPtr || descPtr + 8u > RAM_SIZE) return 0;
         return mem_.read32(descPtr + 4) & 0x00FFFFFFu;
-    };
-    auto readDescType = [&](uint32_t descPtr) -> uint32_t {
-        if (!descPtr || descPtr + 8u > RAM_SIZE) return 0;
-        return mem_.read32(descPtr + 0);
     };
     auto writeDesc = [&](uint32_t descPtr, uint32_t type, uint32_t handle) {
         if (descPtr && descPtr + 8u <= RAM_SIZE) {
@@ -12096,8 +12118,618 @@ bool Toolbox::handleAppleEvents() {
             mem_.write32(descPtr + 4, handle);
         }
     };
+    auto result = [&](int16_t err) -> bool {
+        mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
+        return true;
+    };
+    auto findStore = [&](uint32_t descPtr) -> AEDescStore* {
+        uint32_t h = readDescHandle(descPtr);
+        if (!h) return nullptr;
+        auto it = aeDescs_.find(h);
+        return it == aeDescs_.end() ? nullptr : &it->second;
+    };
+    auto readGuestBytes = [&](uint32_t ptr, int32_t size, std::vector<uint8_t>& out) {
+        out.clear();
+        if (size > 0 && size <= 0x01000000 && ptr && ptr + static_cast<uint32_t>(size) <= RAM_SIZE) {
+            out.resize(static_cast<size_t>(size));
+            mem_.readBytes(ptr, out.data(), out.size());
+        }
+    };
+    auto be16v = [](uint16_t v) { return std::vector<uint8_t>{static_cast<uint8_t>(v >> 8), static_cast<uint8_t>(v)}; };
+    auto be32v = [](uint32_t v) {
+        return std::vector<uint8_t>{static_cast<uint8_t>(v >> 24), static_cast<uint8_t>(v >> 16),
+                                    static_cast<uint8_t>(v >> 8), static_cast<uint8_t>(v)};
+    };
+    // Item data as desiredType (with built-in coercion)
+    auto itemDataAs = [&](const AEDescItem& item, uint32_t desiredType, uint32_t& outType,
+                          std::vector<uint8_t>& out) -> int16_t {
+        if (desiredType == 0 || desiredType == kWild || desiredType == item.descType) {
+            outType = item.descType;
+            out = item.data;
+            return 0;
+        }
+        if (item.childHandle) return kErrAECoercionFail;
+        if (!coerceAEData(item.descType, item.data, desiredType, out)) return kErrAECoercionFail;
+        outType = desiredType;
+        return 0;
+    };
+    auto writePtrResult = [&](uint32_t typeCodePtr, uint32_t dataPtr, int32_t maxSize, uint32_t actualSzPtr,
+                              uint32_t type, const std::vector<uint8_t>& data) {
+        if (typeCodePtr) mem_.write32(typeCodePtr, type);
+        if (actualSzPtr) mem_.write32(actualSzPtr, static_cast<uint32_t>(data.size()));
+        if (dataPtr && maxSize > 0 && !data.empty()) {
+            size_t n = std::min<size_t>(static_cast<size_t>(maxSize), data.size());
+            if (dataPtr + n <= RAM_SIZE) mem_.writeBytes(dataPtr, data.data(), n);
+        }
+    };
+    auto descFromItemAs = [&](const AEDescItem& item, uint32_t desiredType, uint32_t resPtr) -> int16_t {
+        if (item.childHandle && aeDescs_.count(item.childHandle)) {
+            const AEDescStore& child = aeDescs_[item.childHandle];
+            bool ok = desiredType == 0 || desiredType == kWild || desiredType == item.descType ||
+                      (child.isList && desiredType == fourCC("list")) ||
+                      (child.isRecord && desiredType == fourCC("reco"));
+            if (!ok) return kErrAECoercionFail;
+            writeDesc(resPtr, item.descType, cloneAEDescHandle(item.childHandle));
+            return 0;
+        }
+        uint32_t t = 0;
+        std::vector<uint8_t> d;
+        int16_t e = itemDataAs(item, desiredType, t, d);
+        if (e) return e;
+        AEDescStore s;
+        s.descType = t;
+        s.rawData = std::move(d);
+        writeDesc(resPtr, t, createAEDescHandle(s));
+        return 0;
+    };
+    auto findKeyIdx = [](const std::vector<AEDescItem>& v, uint32_t kw) -> int {
+        for (size_t i = 0; i < v.size(); ++i) if (v[i].keyword == kw) return static_cast<int>(i);
+        return -1;
+    };
+    // NOTE: the store pointer may be invalidated by createAEDescHandle (rehash) -> re-find by handle.
+    auto putKeyed = [&](uint32_t storeH, AEDescItem item, bool attr) -> int16_t {
+        auto it = aeDescs_.find(storeH);
+        if (it == aeDescs_.end()) { if (item.childHandle) disposeAEDescRecursive(item.childHandle); return kErrAENotAEDesc; }
+        auto& vec = attr ? it->second.attrs : it->second.items;
+        int idx = findKeyIdx(vec, item.keyword);
+        uint32_t oldChild = 0;
+        if (idx >= 0) {
+            oldChild = vec[static_cast<size_t>(idx)].childHandle;
+            vec[static_cast<size_t>(idx)] = std::move(item);
+        } else {
+            vec.push_back(std::move(item));
+        }
+        if (oldChild) disposeAEDescRecursive(oldChild);
+        return 0;
+    };
+    auto putIndexed = [&](uint32_t storeH, int32_t index, AEDescItem item) -> int16_t {
+        auto it = aeDescs_.find(storeH);
+        if (it == aeDescs_.end()) { if (item.childHandle) disposeAEDescRecursive(item.childHandle); return kErrAENotAEDesc; }
+        if (!it->second.isList && !it->second.isRecord) {
+            if (item.childHandle) disposeAEDescRecursive(item.childHandle);
+            return kErrAEWrongDataType;
+        }
+        auto& vec = it->second.items;
+        uint32_t oldChild = 0;
+        if (index <= 0 || static_cast<size_t>(index) > vec.size()) {
+            vec.push_back(std::move(item));
+        } else {
+            auto& slot = vec[static_cast<size_t>(index - 1)];
+            oldChild = slot.childHandle;
+            if (it->second.isRecord) item.keyword = slot.keyword;
+            slot = std::move(item);
+        }
+        if (oldChild) disposeAEDescRecursive(oldChild);
+        return 0;
+    };
+    // Built-in AppleEvent attributes (keyEventClassAttr 'evcl', keyEventIDAttr 'evid', keyReturnIDAttr 'rtid',
+    // keyTransactionIDAttr 'tran', keyAddressAttr 'addr', keyEventSourceAttr 'esrc', keyInteractLevelAttr 'inte')
+    auto getAttr = [&](const AEDescStore& s, uint32_t kw, AEDescItem& out) -> bool {
+        int idx = findKeyIdx(s.attrs, kw);
+        if (idx >= 0) { out = s.attrs[static_cast<size_t>(idx)]; out.childHandle = 0; return true; }
+        out = AEDescItem{};
+        out.keyword = kw;
+        if (kw == fourCC("evcl")) { out.descType = fourCC("type"); out.data = be32v(s.eventClass); return true; }
+        if (kw == fourCC("evid")) { out.descType = fourCC("type"); out.data = be32v(s.eventID); return true; }
+        if (kw == fourCC("rtid")) { out.descType = fourCC("shor"); out.data = be16v(static_cast<uint16_t>(s.returnID)); return true; }
+        if (kw == fourCC("tran")) { out.descType = fourCC("long"); out.data = be32v(static_cast<uint32_t>(s.transactionID)); return true; }
+        if (kw == fourCC("addr")) { out.descType = fourCC("psn "); out.data = {0, 0, 0, 0, 0, 0, 0, 2}; return true; } // kCurrentProcess
+        if (kw == fourCC("esrc")) { out.descType = fourCC("shor"); out.data = be16v(1); return true; } // kAESameProcess
+        if (kw == fourCC("inte")) { out.descType = fourCC("enum"); out.data = be32v(fourCC("nint")); return true; }
+        return false;
+    };
 
     switch (sel) {
+        case 0x00: { // AEInstallSpecialHandler(functionClass, handler, isSys) -> OSErr (10B)
+            bool isSys       = (cpu_.pop16() & 0xFF00u) != 0;
+            uint32_t proc    = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t fnClass = cpu_.pop32();
+            bool updated = false;
+            for (auto& e : aeSpecialHandlers_) {
+                if (e.functionClass == fnClass && e.isSys == isSys) { e.proc = proc; updated = true; break; }
+            }
+            if (!updated) aeSpecialHandlers_.push_back({fnClass, proc, isSys});
+            return result(0);
+        }
+        case 0x01: { // AERemoveSpecialHandler(functionClass, handler, isSys) -> OSErr (10B)
+            bool isSys       = (cpu_.pop16() & 0xFF00u) != 0;
+            uint32_t proc    = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t fnClass = cpu_.pop32();
+            for (auto it = aeSpecialHandlers_.begin(); it != aeSpecialHandlers_.end(); ++it) {
+                if (it->functionClass == fnClass && it->isSys == isSys && (proc == 0 || it->proc == proc)) {
+                    aeSpecialHandlers_.erase(it);
+                    return result(0);
+                }
+            }
+            return result(kErrAEHandlerNotFound);
+        }
+        case 0x2D: { // AEGetSpecialHandler(functionClass, VAR handler, isSys) -> OSErr (10B)
+            bool isSys          = (cpu_.pop16() & 0xFF00u) != 0;
+            uint32_t handlerPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t fnClass    = cpu_.pop32();
+            for (const auto& e : aeSpecialHandlers_) {
+                if (e.functionClass == fnClass && e.isSys == isSys) {
+                    if (handlerPtr) mem_.write32(handlerPtr, e.proc);
+                    return result(0);
+                }
+            }
+            if (handlerPtr) mem_.write32(handlerPtr, 0);
+            return result(kErrAEHandlerNotFound);
+        }
+        case 0x02: { // AECoercePtr(typeCode, dataPtr, dataSize, toType, VAR result) -> OSErr (20B)
+            uint32_t resPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t toType   = cpu_.pop32();
+            int32_t  dataSize = static_cast<int32_t>(cpu_.pop32());
+            uint32_t dataPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t typeCode = cpu_.pop32();
+            AEDescItem item;
+            item.descType = typeCode;
+            readGuestBytes(dataPtr, dataSize, item.data);
+            int16_t err = descFromItemAs(item, toType, resPtr);
+            if (err) writeDesc(resPtr, kNull, 0);
+            return result(err);
+        }
+        case 0x03: { // AECoerceDesc(theAEDesc, toType, VAR result) -> OSErr (12B)
+            uint32_t resPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t toType  = cpu_.pop32();
+            uint32_t descPtr = cpu_.pop32() & 0x00FFFFFFu;
+            AEDescItem item;
+            if (!readAEDescItem(descPtr, item)) { writeDesc(resPtr, kNull, 0); return result(kErrAENotAEDesc); }
+            int16_t err = descFromItemAs(item, toType, resPtr);
+            if (item.childHandle) disposeAEDescRecursive(item.childHandle);
+            if (err) writeDesc(resPtr, kNull, 0);
+            return result(err);
+        }
+        case 0x04: { // AEDisposeDesc(theAEDesc) -> OSErr (4B)
+            uint32_t descPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (descPtr && descPtr + 8u <= RAM_SIZE) {
+                uint32_t h = readDescHandle(descPtr);
+                if (h) disposeAEDescRecursive(h);
+                writeDesc(descPtr, kNull, 0);
+            }
+            return result(0);
+        }
+        case 0x05: { // AEDuplicateDesc(theAEDesc, VAR result) -> OSErr (8B)
+            uint32_t resPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t descPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (!descPtr || descPtr + 8u > RAM_SIZE) { writeDesc(resPtr, kNull, 0); return result(kErrAENotAEDesc); }
+            uint32_t type = mem_.read32(descPtr);
+            uint32_t h = readDescHandle(descPtr);
+            if (!h) { writeDesc(resPtr, type, 0); return result(0); }
+            if (aeDescs_.count(h)) { writeDesc(resPtr, type, cloneAEDescHandle(h)); return result(0); }
+            AEDescItem item;
+            readAEDescItem(descPtr, item);
+            writeDesc(resPtr, type, makeAEDescHandleFromItem(item));
+            return result(0);
+        }
+        case 0x06: { // AECreateList(factoringPtr, factoredSize, isRecord, VAR resultList) -> OSErr (14B)
+            uint32_t resPtr = cpu_.pop32() & 0x00FFFFFFu;
+            bool isRecord   = (cpu_.pop16() & 0xFF00u) != 0;
+            cpu_.pop32(); // factoredSize
+            cpu_.pop32(); // factoringPtr
+            AEDescStore s;
+            s.descType = isRecord ? fourCC("reco") : fourCC("list");
+            s.isList = !isRecord;
+            s.isRecord = isRecord;
+            uint32_t h = createAEDescHandle(s);
+            writeDesc(resPtr, s.descType, h);
+            return result(0);
+        }
+        case 0x07: { // AECountItems(theAEDescList, VAR theCount) -> OSErr (8B)
+            uint32_t countPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t listPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            AEDescStore* s = findStore(listPtr);
+            if (countPtr) mem_.write32(countPtr, s ? static_cast<uint32_t>(s->items.size()) : 0u);
+            if (!s) return result(kErrAENotAEDesc);
+            return result((s->isList || s->isRecord) ? 0 : kErrAEWrongDataType);
+        }
+        case 0x08: { // AEPutPtr(list, index, typeCode, dataPtr, dataSize) -> OSErr (20B)
+            int32_t  dataSize = static_cast<int32_t>(cpu_.pop32());
+            uint32_t dataPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t typeCode = cpu_.pop32();
+            int32_t  index    = static_cast<int32_t>(cpu_.pop32());
+            uint32_t listPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            AEDescItem item;
+            item.descType = typeCode;
+            readGuestBytes(dataPtr, dataSize, item.data);
+            return result(putIndexed(readDescHandle(listPtr), index, std::move(item)));
+        }
+        case 0x09: { // AEPutDesc(list, index, theAEDesc) -> OSErr (12B)
+            uint32_t descPtr = cpu_.pop32() & 0x00FFFFFFu;
+            int32_t  index   = static_cast<int32_t>(cpu_.pop32());
+            uint32_t listPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t listH = readDescHandle(listPtr);
+            if (!aeDescs_.count(listH)) return result(kErrAENotAEDesc);
+            AEDescItem item;
+            if (!readAEDescItem(descPtr, item)) return result(kErrAENotAEDesc);
+            return result(putIndexed(listH, index, std::move(item)));
+        }
+        case 0x0A: { // AEGetNthPtr(list, index, desiredType, VAR kw, VAR typeCode, dataPtr, maxSize, VAR actualSize) -> OSErr (32B)
+            uint32_t actualSzPtr = cpu_.pop32() & 0x00FFFFFFu;
+            int32_t  maxSize     = static_cast<int32_t>(cpu_.pop32());
+            uint32_t dataPtr     = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t typeCodePtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t kwPtr       = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t desiredType = cpu_.pop32();
+            int32_t  index       = static_cast<int32_t>(cpu_.pop32()); // 1-based!
+            uint32_t listPtr     = cpu_.pop32() & 0x00FFFFFFu;
+            AEDescStore* s = findStore(listPtr);
+            if (!s) return result(kErrAENotAEDesc);
+            if (index < 1 || static_cast<size_t>(index) > s->items.size()) return result(kErrAEIllegalIndex);
+            const AEDescItem& item = s->items[static_cast<size_t>(index - 1)];
+            if (kwPtr) mem_.write32(kwPtr, item.keyword ? item.keyword : kWild);
+            uint32_t t = 0;
+            std::vector<uint8_t> d;
+            int16_t err = itemDataAs(item, desiredType, t, d);
+            if (err) return result(err);
+            writePtrResult(typeCodePtr, dataPtr, maxSize, actualSzPtr, t, d);
+            return result(0);
+        }
+        case 0x0B: { // AEGetNthDesc(list, index, desiredType, VAR kw, VAR result) -> OSErr (20B)
+            uint32_t resPtr      = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t kwPtr       = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t desiredType = cpu_.pop32();
+            int32_t  index       = static_cast<int32_t>(cpu_.pop32());
+            uint32_t listPtr     = cpu_.pop32() & 0x00FFFFFFu;
+            AEDescStore* s = findStore(listPtr);
+            if (!s) { writeDesc(resPtr, kNull, 0); return result(kErrAENotAEDesc); }
+            if (index < 1 || static_cast<size_t>(index) > s->items.size()) {
+                writeDesc(resPtr, kNull, 0);
+                return result(kErrAEIllegalIndex);
+            }
+            AEDescItem item = s->items[static_cast<size_t>(index - 1)]; // copy: descFromItemAs may rehash
+            if (kwPtr) mem_.write32(kwPtr, item.keyword ? item.keyword : kWild);
+            int16_t err = descFromItemAs(item, desiredType, resPtr);
+            if (err) writeDesc(resPtr, kNull, 0);
+            return result(err);
+        }
+        case 0x2A: { // AESizeOfNthItem(list, index, VAR typeCode, VAR dataSize) -> OSErr (16B)
+            uint32_t szPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t typePtr = cpu_.pop32() & 0x00FFFFFFu;
+            int32_t  index   = static_cast<int32_t>(cpu_.pop32());
+            uint32_t listPtr = cpu_.pop32() & 0x00FFFFFFu;
+            AEDescStore* s = findStore(listPtr);
+            if (!s) return result(kErrAENotAEDesc);
+            if (index < 1 || static_cast<size_t>(index) > s->items.size()) return result(kErrAEIllegalIndex);
+            const AEDescItem& item = s->items[static_cast<size_t>(index - 1)];
+            if (typePtr) mem_.write32(typePtr, item.descType);
+            if (szPtr)   mem_.write32(szPtr, static_cast<uint32_t>(item.data.size()));
+            return result(0);
+        }
+        case 0x0E: { // AEDeleteItem(list, index) -> OSErr (8B)
+            int32_t  index   = static_cast<int32_t>(cpu_.pop32());
+            uint32_t listPtr = cpu_.pop32() & 0x00FFFFFFu;
+            AEDescStore* s = findStore(listPtr);
+            if (!s) return result(kErrAENotAEDesc);
+            if (index < 1 || static_cast<size_t>(index) > s->items.size()) return result(kErrAEIllegalIndex);
+            uint32_t child = s->items[static_cast<size_t>(index - 1)].childHandle;
+            s->items.erase(s->items.begin() + (index - 1));
+            if (child) disposeAEDescRecursive(child);
+            return result(0);
+        }
+        case 0x0F:   // AEPutParamPtr / AEPutKeyPtr(ae, keyword, typeCode, dataPtr, dataSize) -> OSErr (20B)
+        case 0x16: { // AEPutAttributePtr(ae, keyword, typeCode, dataPtr, dataSize) -> OSErr (20B)
+            int32_t  dataSize = static_cast<int32_t>(cpu_.pop32());
+            uint32_t dataPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t typeCode = cpu_.pop32();
+            uint32_t keyword  = cpu_.pop32();
+            uint32_t aePtr    = cpu_.pop32() & 0x00FFFFFFu;
+            AEDescItem item;
+            item.keyword = keyword;
+            item.descType = typeCode;
+            readGuestBytes(dataPtr, dataSize, item.data);
+            uint32_t h = readDescHandle(aePtr);
+            if (sel == 0x16) {
+                auto it = aeDescs_.find(h);
+                if (it == aeDescs_.end()) return result(kErrAENotAEDesc);
+                if (it->second.descType != kAevt) return result(kErrAENotAppleEvent);
+                std::vector<uint8_t> v;
+                if (keyword == fourCC("evcl") || keyword == fourCC("evid")) {
+                    if (!coerceAEData(typeCode, item.data, fourCC("type"), v) || v.size() < 4) return result(kErrAECoercionFail);
+                    uint32_t val = (uint32_t(v[0]) << 24) | (uint32_t(v[1]) << 16) | (uint32_t(v[2]) << 8) | v[3];
+                    (keyword == fourCC("evcl") ? it->second.eventClass : it->second.eventID) = val;
+                    return result(0);
+                }
+                if (keyword == fourCC("rtid") || keyword == fourCC("tran")) {
+                    if (!coerceAEData(typeCode, item.data, fourCC("long"), v) || v.size() < 4) return result(kErrAECoercionFail);
+                    int32_t val = static_cast<int32_t>((uint32_t(v[0]) << 24) | (uint32_t(v[1]) << 16) | (uint32_t(v[2]) << 8) | v[3]);
+                    if (keyword == fourCC("rtid")) it->second.returnID = static_cast<int16_t>(val);
+                    else it->second.transactionID = val;
+                    return result(0);
+                }
+                return result(putKeyed(h, std::move(item), true));
+            }
+            return result(putKeyed(h, std::move(item), false));
+        }
+        case 0x10:   // AEPutParamDesc / AEPutKeyDesc(ae, keyword, theAEDesc) -> OSErr (12B)
+        case 0x27: { // AEPutAttributeDesc(ae, keyword, theAEDesc) -> OSErr (12B)
+            uint32_t descPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t keyword = cpu_.pop32();
+            uint32_t aePtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t h = readDescHandle(aePtr);
+            if (!aeDescs_.count(h)) return result(kErrAENotAEDesc);
+            AEDescItem item;
+            if (!readAEDescItem(descPtr, item)) return result(kErrAENotAEDesc);
+            item.keyword = keyword;
+            return result(putKeyed(h, std::move(item), sel == 0x27));
+        }
+        case 0x11:   // AEGetParamPtr / AEGetKeyPtr(ae, keyword, desiredType, VAR typeCode, dataPtr, maxSize, VAR actualSize) (28B)
+        case 0x15: { // AEGetAttributePtr(ae, keyword, desiredType, VAR typeCode, dataPtr, maxSize, VAR actualSize) (28B)
+            uint32_t actualSzPtr = cpu_.pop32() & 0x00FFFFFFu;
+            int32_t  maxSize     = static_cast<int32_t>(cpu_.pop32());
+            uint32_t dataPtr     = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t typeCodePtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t desiredType = cpu_.pop32();
+            uint32_t keyword     = cpu_.pop32();
+            uint32_t aePtr       = cpu_.pop32() & 0x00FFFFFFu;
+            AEDescStore* s = findStore(aePtr);
+            if (!s) return result(kErrAENotAEDesc);
+            AEDescItem item;
+            if (sel == 0x15) {
+                if (!getAttr(*s, keyword, item)) return result(kErrAEDescNotFound);
+            } else {
+                int idx = findKeyIdx(s->items, keyword);
+                if (idx < 0) return result(kErrAEDescNotFound);
+                item = s->items[static_cast<size_t>(idx)];
+            }
+            uint32_t t = 0;
+            std::vector<uint8_t> d;
+            int16_t err = itemDataAs(item, desiredType, t, d);
+            if (err) return result(err);
+            writePtrResult(typeCodePtr, dataPtr, maxSize, actualSzPtr, t, d);
+            return result(0);
+        }
+        case 0x12:   // AEGetParamDesc / AEGetKeyDesc(ae, keyword, desiredType, VAR result) -> OSErr (16B)
+        case 0x26: { // AEGetAttributeDesc(ae, keyword, desiredType, VAR result) -> OSErr (16B)
+            uint32_t resPtr      = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t desiredType = cpu_.pop32();
+            uint32_t keyword     = cpu_.pop32();
+            uint32_t aePtr       = cpu_.pop32() & 0x00FFFFFFu;
+            AEDescStore* s = findStore(aePtr);
+            if (!s) { writeDesc(resPtr, kNull, 0); return result(kErrAENotAEDesc); }
+            AEDescItem item;
+            if (sel == 0x26) {
+                int idx = findKeyIdx(s->attrs, keyword);
+                if (idx >= 0) item = s->attrs[static_cast<size_t>(idx)];
+                else if (!getAttr(*s, keyword, item)) { writeDesc(resPtr, kNull, 0); return result(kErrAEDescNotFound); }
+            } else {
+                int idx = findKeyIdx(s->items, keyword);
+                if (idx < 0) { writeDesc(resPtr, kNull, 0); return result(kErrAEDescNotFound); }
+                item = s->items[static_cast<size_t>(idx)];
+            }
+            int16_t err = descFromItemAs(item, desiredType, resPtr);
+            if (err) writeDesc(resPtr, kNull, 0);
+            return result(err);
+        }
+        case 0x13: { // AEDeleteParam / AEDeleteKeyDesc(ae, keyword) -> OSErr (8B)
+            uint32_t keyword = cpu_.pop32();
+            uint32_t aePtr   = cpu_.pop32() & 0x00FFFFFFu;
+            AEDescStore* s = findStore(aePtr);
+            if (!s) return result(kErrAENotAEDesc);
+            int idx = findKeyIdx(s->items, keyword);
+            if (idx < 0) return result(kErrAEDescNotFound);
+            uint32_t child = s->items[static_cast<size_t>(idx)].childHandle;
+            s->items.erase(s->items.begin() + idx);
+            if (child) disposeAEDescRecursive(child);
+            return result(0);
+        }
+        case 0x29:   // AESizeOfParam / AESizeOfKeyDesc(ae, keyword, VAR typeCode, VAR dataSize) -> OSErr (16B)
+        case 0x28: { // AESizeOfAttribute(ae, keyword, VAR typeCode, VAR dataSize) -> OSErr (16B)
+            uint32_t szPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t typePtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t keyword = cpu_.pop32();
+            uint32_t aePtr   = cpu_.pop32() & 0x00FFFFFFu;
+            AEDescStore* s = findStore(aePtr);
+            if (!s) return result(kErrAENotAEDesc);
+            AEDescItem item;
+            if (sel == 0x28) {
+                if (!getAttr(*s, keyword, item)) return result(kErrAEDescNotFound);
+            } else {
+                int idx = findKeyIdx(s->items, keyword);
+                if (idx < 0) return result(kErrAEDescNotFound);
+                item = s->items[static_cast<size_t>(idx)];
+            }
+            if (typePtr) mem_.write32(typePtr, item.descType);
+            if (szPtr)   mem_.write32(szPtr, static_cast<uint32_t>(item.data.size()));
+            return result(0);
+        }
+        case 0x14: { // AECreateAppleEvent(evClass, evID, target, returnID, transactionID, VAR result) -> OSErr (22B)
+            uint32_t resPtr        = cpu_.pop32() & 0x00FFFFFFu;
+            int32_t  transactionID = static_cast<int32_t>(cpu_.pop32());
+            int16_t  returnID      = static_cast<int16_t>(cpu_.pop16());
+            uint32_t targetPtr     = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t evID          = cpu_.pop32();
+            uint32_t evClass       = cpu_.pop32();
+            AEDescStore s;
+            s.descType = kAevt;
+            s.isRecord = true;
+            s.eventClass = evClass;
+            s.eventID = evID;
+            if (returnID == -1) returnID = static_cast<int16_t>(1 + (aeSendCount_ + aeDispatchCount_ + aeDescs_.size()) % 0x7FFF); // kAutoGenerateReturnID
+            s.returnID = returnID;
+            s.transactionID = transactionID;
+            AEDescItem target;
+            if (targetPtr && readAEDescItem(targetPtr, target) && target.descType != kNull && !target.childHandle) {
+                target.keyword = fourCC("addr");
+                s.attrs.push_back(std::move(target));
+            } else if (target.childHandle) {
+                disposeAEDescRecursive(target.childHandle);
+            }
+            uint32_t h = createAEDescHandle(s);
+            writeDesc(resPtr, s.descType, h);
+            return result(0);
+        }
+        case 0x17: { // AESend(ae, VAR reply, sendMode, sendPriority, timeOutInTicks, idleProc, filterProc) -> OSErr (26B)
+            cpu_.pop32();                                   // filterProc
+            cpu_.pop32();                                   // idleProc
+            cpu_.pop32();                                   // timeOutInTicks
+            cpu_.pop16();                                   // sendPriority
+            int32_t  sendMode = static_cast<int32_t>(cpu_.pop32());
+            uint32_t replyPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t aePtr    = cpu_.pop32() & 0x00FFFFFFu;
+            AEDescStore* s = findStore(aePtr);
+            if (!s) { writeDesc(replyPtr, kNull, 0); return result(kErrAENotAEDesc); }
+            if (s->descType != kAevt) { writeDesc(replyPtr, kNull, 0); return result(kErrAENotAppleEvent); }
+            uint32_t evClass = s->eventClass;
+            uint32_t evID = s->eventID;
+            AEDescStore replyStore;
+            replyStore.descType = kAevt;
+            replyStore.isRecord = true;
+            replyStore.eventClass = kAevt;
+            replyStore.eventID = fourCC("ansr");
+            replyStore.returnID = s->returnID;
+            replyStore.transactionID = s->transactionID;
+            int replyMode = sendMode & 3; // kAENoReply = 1, kAEQueueReply = 2, kAEWaitReply = 3
+            aeSendCount_++;
+
+            uint32_t replyH = createAEDescHandle(replyStore);
+            uint32_t replyDesc = mem_.newPtr(8, true);
+            writeDesc(replyDesc, kAevt, replyH);
+            int16_t herr = dispatchAppleEventDesc(aePtr, replyDesc, evClass, evID);
+            replyH = readDescHandle(replyDesc);
+            if (replyDesc) mem_.disposePtr(replyDesc);
+            if (herr != 0 && replyH && aeDescs_.count(replyH) &&
+                findKeyIdx(aeDescs_[replyH].items, fourCC("errn")) < 0) {
+                AEDescItem errn;
+                errn.keyword = fourCC("errn");
+                errn.descType = fourCC("shor");
+                errn.data = be16v(static_cast<uint16_t>(herr));
+                putKeyed(replyH, std::move(errn), false);
+            }
+            if (replyMode == 3 && replyH) {
+                writeDesc(replyPtr, kAevt, replyH);
+            } else {
+                if (replyMode == 2 && replyH && aeDescs_.count(replyH)) {
+                    // kAEQueueReply: the reply arrives later as a kHighLevelEvent 'aevt'/'ansr'
+                    std::vector<AEDescItem> items;
+                    for (const auto& it : aeDescs_[replyH].items) {
+                        AEDescItem c = it;
+                        if (c.childHandle) c.childHandle = cloneAEDescHandle(c.childHandle);
+                        items.push_back(std::move(c));
+                    }
+                    postAppleEvent(kAevt, fourCC("ansr"));
+                    if (!pendingAEEvents_.empty()) pendingAEEvents_.back().params = std::move(items);
+                }
+                if (replyH) disposeAEDescRecursive(replyH);
+                writeDesc(replyPtr, kNull, 0);
+            }
+            return result(herr == kErrAEEventNotHandled ? kErrAEEventNotHandled : 0);
+        }
+        case 0x1B: { // AEProcessAppleEvent(theEventRecord) -> OSErr (4B)
+            uint32_t evPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (!evPtr || evPtr + 16u > RAM_SIZE) return result(kErrAEEventNotHandled);
+            uint16_t what = mem_.read16(evPtr + 0);
+            if (what != kHighLevelEvent) return result(kErrAEEventNotHandled);
+            uint32_t evClass = mem_.read32(evPtr + 2);
+            MacPoint wh = mem_.readPoint(evPtr + 10);
+            uint32_t evID = (static_cast<uint32_t>(static_cast<uint16_t>(wh.v)) << 16) |
+                             static_cast<uint16_t>(wh.h);
+
+            // Pop matching queued event parameters if available
+            QueuedAppleEvent qev;
+            qev.eventClass = evClass;
+            qev.eventID = evID;
+            for (auto it = pendingAEEvents_.begin(); it != pendingAEEvents_.end(); ++it) {
+                if (it->eventClass == evClass && it->eventID == evID) {
+                    qev = std::move(*it);
+                    pendingAEEvents_.erase(it);
+                    break;
+                }
+            }
+
+            AEDescStore aeStore;
+            aeStore.descType = kAevt;
+            aeStore.isRecord = true;
+            aeStore.eventClass = evClass;
+            aeStore.eventID = evID;
+            aeStore.items = std::move(qev.params);
+            uint32_t aeH = createAEDescHandle(aeStore);
+
+            AEDescStore replyStore;
+            replyStore.descType = kAevt;
+            replyStore.isRecord = true;
+            replyStore.eventClass = kAevt;
+            replyStore.eventID = fourCC("ansr");
+            uint32_t replyH = createAEDescHandle(replyStore);
+
+            uint32_t aeDescPtr    = mem_.newPtr(8, true);
+            uint32_t replyDescPtr = mem_.newPtr(8, true);
+            writeDesc(aeDescPtr, kAevt, aeH);
+            writeDesc(replyDescPtr, kAevt, replyH);
+
+            int16_t err = dispatchAppleEventDesc(aeDescPtr, replyDescPtr, evClass, evID);
+
+            aeH = readDescHandle(aeDescPtr);
+            replyH = readDescHandle(replyDescPtr);
+            if (aeH) disposeAEDescRecursive(aeH);
+            if (replyH) disposeAEDescRecursive(replyH);
+            if (aeDescPtr) mem_.disposePtr(aeDescPtr);
+            if (replyDescPtr) mem_.disposePtr(replyDescPtr);
+            return result(err);
+        }
+        case 0x18: { // AEResumeTheCurrentEvent(ae, reply, dispatcher, handlerRefcon) -> OSErr (16B)
+            uint32_t refCon     = cpu_.pop32();
+            uint32_t dispatcher = cpu_.pop32();
+            uint32_t replyPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t aePtr      = cpu_.pop32() & 0x00FFFFFFu;
+            AEDescStore* s = findStore(aePtr);
+            if (!s) return result(kErrAENotAEDesc);
+            if (dispatcher == 0xFFFFFFFFu) { // kAEUseStandardDispatch
+                dispatchAppleEventDesc(aePtr, replyPtr, s->eventClass, s->eventID);
+            } else if ((dispatcher & 0x00FFFFFFu) >= 0x400u && (dispatcher & 0x00FFFFFFu) < RAM_SIZE) {
+                invokeAEHandlerProc(dispatcher, aePtr, replyPtr, refCon);
+            }
+            return result(0);
+        }
+        case 0x19: cpu_.pop32(); return result(0); // AEResetTimer(reply)
+        case 0x1A: { // AEGetTheCurrentEvent(VAR theAppleEvent) -> OSErr (4B)
+            uint32_t resPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (aeCurrentEventHandle_ && aeDescs_.count(aeCurrentEventHandle_)) {
+                writeDesc(resPtr, aeCurrentEventType_, aeCurrentEventHandle_);
+            } else {
+                writeDesc(resPtr, kNull, 0);
+            }
+            return result(0);
+        }
+        case 0x2B: cpu_.pop32(); return result(0); // AESuspendTheCurrentEvent(ae)
+        case 0x2C: { // AESetTheCurrentEvent(ae) -> OSErr (4B)
+            uint32_t aePtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (aePtr && aePtr + 8u <= RAM_SIZE) {
+                aeCurrentEventType_ = mem_.read32(aePtr);
+                aeCurrentEventHandle_ = readDescHandle(aePtr);
+            }
+            return result(0);
+        }
+        case 0x1C: cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); return result(0); // AEInteractWithUser
+        case 0x1D: { // AEGetInteractionAllowed(VAR level) -> OSErr (4B)
+            uint32_t p = cpu_.pop32() & 0x00FFFFFFu;
+            if (p && p < RAM_SIZE) mem_.write8(p, aeInteractionLevel_);
+            return result(0);
+        }
+        case 0x1E: { // AESetInteractionAllowed(level) -> OSErr (2B)
+            aeInteractionLevel_ = static_cast<uint8_t>(cpu_.pop16() >> 8);
+            return result(0);
+        }
         case 0x1F: { // AEInstallEventHandler(evClass, evID, handler, refCon, isSys) -> OSErr (18B)
             bool isSys       = (cpu_.pop16() & 0xFF00u) != 0;
             uint32_t refCon  = cpu_.pop32();
@@ -12117,34 +12749,28 @@ bool Toolbox::handleAppleEvents() {
                 aeHandlers_.push_back({evClass, evID, proc, refCon, isSys});
             }
             // Auto-queue 'aevt'/'oapp' on launch when an app installs its oapp (or wildcard) handler!
-            uint32_t kAevt = fourCC("aevt");
             uint32_t kOapp = fourCC("oapp");
-            uint32_t kWild = fourCC("****");
             if (!oappAutoQueued_ &&
                 (evClass == kAevt || evClass == kWild) &&
                 (evID == kOapp || evID == kWild)) {
                 oappAutoQueued_ = true;
                 postAppleEvent(kAevt, kOapp);
             }
-            mem_.write16(cpu_.a[7], 0);
-            return true;
+            return result(0);
         }
         case 0x20: { // AERemoveEventHandler(evClass, evID, handler, isSys) -> OSErr (14B)
             bool isSys       = (cpu_.pop16() & 0xFF00u) != 0;
             uint32_t proc    = cpu_.pop32() & 0x00FFFFFFu;
             uint32_t evID    = cpu_.pop32();
             uint32_t evClass = cpu_.pop32();
-            int16_t err = kErrAEHandlerNotFound;
             for (auto it = aeHandlers_.begin(); it != aeHandlers_.end(); ++it) {
                 if (it->eventClass == evClass && it->eventID == evID &&
                     it->isSysHandler == isSys && (proc == 0 || it->procAddr == proc)) {
                     aeHandlers_.erase(it);
-                    err = 0;
-                    break;
+                    return result(0);
                 }
             }
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
-            return true;
+            return result(kErrAEHandlerNotFound);
         }
         case 0x21: { // AEGetEventHandler(evClass, evID, VAR handler, VAR refCon, isSys) -> OSErr (18B)
             bool isSys          = (cpu_.pop16() & 0xFF00u) != 0;
@@ -12152,260 +12778,61 @@ bool Toolbox::handleAppleEvents() {
             uint32_t handlerPtr = cpu_.pop32() & 0x00FFFFFFu;
             uint32_t evID       = cpu_.pop32();
             uint32_t evClass    = cpu_.pop32();
-            int16_t err = kErrAEHandlerNotFound;
             for (const auto& h : aeHandlers_) {
                 if (h.eventClass == evClass && h.eventID == evID && h.isSysHandler == isSys) {
                     if (handlerPtr) mem_.write32(handlerPtr, h.procAddr);
                     if (refConPtr)  mem_.write32(refConPtr, h.refCon);
-                    err = 0;
-                    break;
+                    return result(0);
                 }
             }
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
-            return true;
+            return result(kErrAEHandlerNotFound);
         }
-        case 0x1B: { // AEProcessAppleEvent(theEventRecord) -> OSErr (4B)
-            uint32_t evPtr = cpu_.pop32() & 0x00FFFFFFu;
-            if (!evPtr || evPtr + 16u > RAM_SIZE) {
-                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kErrAEEventNotHandled));
-                return true;
-            }
-            uint16_t what = mem_.read16(evPtr + 0);
-            if (what != kHighLevelEvent) {
-                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kErrAEEventNotHandled));
-                return true;
-            }
-            uint32_t evClass = mem_.read32(evPtr + 2);
-            MacPoint wh = mem_.readPoint(evPtr + 10);
-            uint32_t evID = (static_cast<uint32_t>(static_cast<uint16_t>(wh.v)) << 16) |
-                             static_cast<uint16_t>(wh.h);
-
-            // Pop matching queued event parameters if available
-            QueuedAppleEvent qev;
-            qev.eventClass = evClass;
-            qev.eventID = evID;
-            for (auto it = pendingAEEvents_.begin(); it != pendingAEEvents_.end(); ++it) {
-                if (it->eventClass == evClass && it->eventID == evID) {
-                    qev = std::move(*it);
-                    pendingAEEvents_.erase(it);
-                    break;
+        case 0x22: { // AEInstallCoercionHandler(fromType, toType, handler, refCon, fromTypeIsDesc, isSys) -> OSErr (20B)
+            bool isSys       = (cpu_.pop16() & 0xFF00u) != 0;
+            bool fromIsDesc  = (cpu_.pop16() & 0xFF00u) != 0;
+            uint32_t refCon  = cpu_.pop32();
+            uint32_t proc    = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t toType  = cpu_.pop32();
+            uint32_t fromType = cpu_.pop32();
+            for (auto& e : aeCoercionHandlers_) {
+                if (e.fromType == fromType && e.toType == toType && e.isSys == isSys) {
+                    e.proc = proc; e.refCon = refCon; e.fromIsDesc = fromIsDesc;
+                    return result(0);
                 }
             }
-
-            // Look up handler: exact match, then class wildcard, id wildcard, double wildcard
-            uint32_t kWild = fourCC("****");
-            const AEHandlerEntry* best = nullptr;
-            int bestScore = -1;
-            for (const auto& h : aeHandlers_) {
-                bool cm = (h.eventClass == evClass);
-                bool cw = (h.eventClass == kWild);
-                bool im = (h.eventID == evID);
-                bool iw = (h.eventID == kWild);
-                if ((cm || cw) && (im || iw)) {
-                    int score = (cm ? 4 : 0) + (im ? 2 : 0) + (!h.isSysHandler ? 1 : 0);
-                    if (score > bestScore) { bestScore = score; best = &h; }
+            aeCoercionHandlers_.push_back({fromType, toType, proc, refCon, fromIsDesc, isSys});
+            return result(0);
+        }
+        case 0x23: { // AERemoveCoercionHandler(fromType, toType, handler, isSys) -> OSErr (14B)
+            bool isSys        = (cpu_.pop16() & 0xFF00u) != 0;
+            uint32_t proc     = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t toType   = cpu_.pop32();
+            uint32_t fromType = cpu_.pop32();
+            for (auto it = aeCoercionHandlers_.begin(); it != aeCoercionHandlers_.end(); ++it) {
+                if (it->fromType == fromType && it->toType == toType && it->isSys == isSys &&
+                    (proc == 0 || it->proc == proc)) {
+                    aeCoercionHandlers_.erase(it);
+                    return result(0);
                 }
             }
-            if (!best || best->procAddr < 0x000400u || best->procAddr >= RAM_SIZE) {
-                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kErrAEEventNotHandled));
-                return true;
-            }
-
-            AEDescStore aeStore;
-            aeStore.descType = fourCC("aevt");
-            aeStore.isRecord = true;
-            aeStore.eventClass = evClass;
-            aeStore.eventID = evID;
-            aeStore.items = std::move(qev.params);
-            uint32_t aeH = createAEDescHandle(aeStore);
-
-            AEDescStore replyStore;
-            replyStore.descType = fourCC("null");
-            replyStore.isRecord = true;
-            uint32_t replyH = createAEDescHandle(replyStore);
-
-            uint32_t aeDescPtr    = mem_.newPtr(8, true);
-            uint32_t replyDescPtr = mem_.newPtr(8, true);
-            writeDesc(aeDescPtr, fourCC("aevt"), aeH);
-            writeDesc(replyDescPtr, fourCC("null"), replyH);
-
-            int16_t err = invokeAEHandlerProc(best->procAddr, aeDescPtr, replyDescPtr, best->refCon);
-
-            disposeAEDescRecursive(aeH);
-            disposeAEDescRecursive(replyH);
-            if (aeDescPtr) mem_.disposePtr(aeDescPtr);
-            if (replyDescPtr) mem_.disposePtr(replyDescPtr);
-
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
-            return true;
+            return result(kErrAEHandlerNotFound);
         }
-        case 0x11: { // AEGetParamPtr(ae, keyword, desiredType, VAR typeCode, dataPtr, maxSize, VAR actualSize) -> OSErr (28B)
-            uint32_t actualSzPtr = cpu_.pop32() & 0x00FFFFFFu;
-            int32_t  maxSize     = static_cast<int32_t>(cpu_.pop32());
-            uint32_t dataPtr     = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t typeCodePtr = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t desiredType = cpu_.pop32();
-            uint32_t keyword     = cpu_.pop32();
-            uint32_t aePtr       = cpu_.pop32() & 0x00FFFFFFu;
-            (void)desiredType;
-            uint32_t h = readDescHandle(aePtr);
-            auto it = aeDescs_.find(h);
-            int16_t err = kErrAEDescNotFound;
-            if (it != aeDescs_.end()) {
-                for (const auto& item : it->second.items) {
-                    if (item.keyword == keyword) {
-                        if (typeCodePtr) mem_.write32(typeCodePtr, item.descType);
-                        if (actualSzPtr) mem_.write32(actualSzPtr, static_cast<uint32_t>(item.data.size()));
-                        if (dataPtr && maxSize > 0 && !item.data.empty()) {
-                            size_t n = std::min<size_t>(static_cast<size_t>(maxSize), item.data.size());
-                            mem_.writeBytes(dataPtr, item.data.data(), n);
-                        }
-                        err = 0;
-                        break;
-                    }
+        case 0x24: { // AEGetCoercionHandler(fromType, toType, VAR handler, VAR refCon, VAR fromTypeIsDesc, isSys) (22B)
+            bool isSys         = (cpu_.pop16() & 0xFF00u) != 0;
+            uint32_t isDescPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t refConPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t procPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t toType    = cpu_.pop32();
+            uint32_t fromType  = cpu_.pop32();
+            for (const auto& e : aeCoercionHandlers_) {
+                if (e.fromType == fromType && e.toType == toType && e.isSys == isSys) {
+                    if (procPtr)   mem_.write32(procPtr, e.proc);
+                    if (refConPtr) mem_.write32(refConPtr, e.refCon);
+                    if (isDescPtr) mem_.write8(isDescPtr, e.fromIsDesc ? 1 : 0);
+                    return result(0);
                 }
             }
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
-            return true;
-        }
-        case 0x12: { // AEGetParamDesc(ae, keyword, desiredType, VAR result) -> OSErr (16B)
-            uint32_t resPtr      = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t desiredType = cpu_.pop32();
-            uint32_t keyword     = cpu_.pop32();
-            uint32_t aePtr       = cpu_.pop32() & 0x00FFFFFFu;
-            (void)desiredType;
-            uint32_t h = readDescHandle(aePtr);
-            auto it = aeDescs_.find(h);
-            int16_t err = kErrAEDescNotFound;
-            if (it != aeDescs_.end()) {
-                for (const auto& item : it->second.items) {
-                    if (item.keyword == keyword) {
-                        uint32_t outH = 0;
-                        if (item.childHandle && aeDescs_.count(item.childHandle)) {
-                            AEDescStore copy = aeDescs_[item.childHandle];
-                            outH = createAEDescHandle(copy);
-                        } else {
-                            AEDescStore s;
-                            s.descType = item.descType;
-                            s.rawData = item.data;
-                            outH = createAEDescHandle(s);
-                        }
-                        writeDesc(resPtr, item.descType, outH);
-                        err = 0;
-                        break;
-                    }
-                }
-            }
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
-            return true;
-        }
-        case 0x15: { // AEGetAttributePtr(ae, keyword, desiredType, VAR typeCode, dataPtr, maxSize, VAR actualSize) -> OSErr (28B)
-            uint32_t actualSzPtr = cpu_.pop32() & 0x00FFFFFFu;
-            int32_t  maxSize     = static_cast<int32_t>(cpu_.pop32());
-            uint32_t dataPtr     = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t typeCodePtr = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t desiredType = cpu_.pop32();
-            uint32_t keyword     = cpu_.pop32();
-            uint32_t aePtr       = cpu_.pop32() & 0x00FFFFFFu;
-            (void)desiredType;
-            uint32_t h = readDescHandle(aePtr);
-            auto it = aeDescs_.find(h);
-            int16_t err = kErrAEDescNotFound;
-            if (it != aeDescs_.end()) {
-                uint32_t val = 0;
-                uint32_t tcode = fourCC("type");
-                bool found = false;
-                if (keyword == fourCC("evcl")) { val = it->second.eventClass; found = true; }
-                else if (keyword == fourCC("evid")) { val = it->second.eventID; found = true; }
-                if (found) {
-                    if (typeCodePtr) mem_.write32(typeCodePtr, tcode);
-                    if (actualSzPtr) mem_.write32(actualSzPtr, 4);
-                    if (dataPtr && maxSize >= 4) mem_.write32(dataPtr, val);
-                    err = 0;
-                }
-            }
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
-            return true;
-        }
-        case 0x07: { // AECountItems(theAEDescList, VAR theCount) -> OSErr (8B)
-            uint32_t countPtr = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t listPtr  = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t h = readDescHandle(listPtr);
-            auto it = aeDescs_.find(h);
-            if (it != aeDescs_.end()) {
-                if (countPtr) mem_.write32(countPtr, static_cast<uint32_t>(it->second.items.size()));
-                mem_.write16(cpu_.a[7], 0);
-            } else {
-                if (countPtr) mem_.write32(countPtr, 0);
-                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kErrAENotAEDesc));
-            }
-            return true;
-        }
-        case 0x0A: { // AEGetNthPtr(list, index, desiredType, VAR kw, VAR typeCode, dataPtr, maxSize, VAR actualSize) -> OSErr (32B)
-            uint32_t actualSzPtr = cpu_.pop32() & 0x00FFFFFFu;
-            int32_t  maxSize     = static_cast<int32_t>(cpu_.pop32());
-            uint32_t dataPtr     = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t typeCodePtr = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t kwPtr       = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t desiredType = cpu_.pop32();
-            int32_t  index       = static_cast<int32_t>(cpu_.pop32()); // 1-based!
-            uint32_t listPtr     = cpu_.pop32() & 0x00FFFFFFu;
-            (void)desiredType;
-            uint32_t h = readDescHandle(listPtr);
-            auto it = aeDescs_.find(h);
-            int16_t err = kErrAEIllegalIndex;
-            if (it != aeDescs_.end() && index >= 1 && static_cast<size_t>(index) <= it->second.items.size()) {
-                const auto& item = it->second.items[static_cast<size_t>(index - 1)];
-                if (kwPtr)       mem_.write32(kwPtr, item.keyword ? item.keyword : fourCC("****"));
-                if (typeCodePtr) mem_.write32(typeCodePtr, item.descType);
-                if (actualSzPtr) mem_.write32(actualSzPtr, static_cast<uint32_t>(item.data.size()));
-                if (dataPtr && maxSize > 0 && !item.data.empty()) {
-                    size_t n = std::min<size_t>(static_cast<size_t>(maxSize), item.data.size());
-                    mem_.writeBytes(dataPtr, item.data.data(), n);
-                }
-                err = 0;
-            }
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
-            return true;
-        }
-        case 0x0B: { // AEGetNthDesc(list, index, desiredType, VAR kw, VAR result) -> OSErr (20B)
-            uint32_t resPtr      = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t kwPtr       = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t desiredType = cpu_.pop32();
-            int32_t  index       = static_cast<int32_t>(cpu_.pop32());
-            uint32_t listPtr     = cpu_.pop32() & 0x00FFFFFFu;
-            (void)desiredType;
-            uint32_t h = readDescHandle(listPtr);
-            auto it = aeDescs_.find(h);
-            int16_t err = kErrAEIllegalIndex;
-            if (it != aeDescs_.end() && index >= 1 && static_cast<size_t>(index) <= it->second.items.size()) {
-                const auto& item = it->second.items[static_cast<size_t>(index - 1)];
-                if (kwPtr) mem_.write32(kwPtr, item.keyword ? item.keyword : fourCC("****"));
-                uint32_t outH = 0;
-                if (item.childHandle && aeDescs_.count(item.childHandle)) {
-                    AEDescStore copy = aeDescs_[item.childHandle];
-                    outH = createAEDescHandle(copy);
-                } else {
-                    AEDescStore s;
-                    s.descType = item.descType;
-                    s.rawData = item.data;
-                    outH = createAEDescHandle(s);
-                }
-                writeDesc(resPtr, item.descType, outH);
-                err = 0;
-            }
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
-            return true;
-        }
-        case 0x04: { // AEDisposeDesc(theAEDesc) -> OSErr (4B)
-            uint32_t descPtr = cpu_.pop32() & 0x00FFFFFFu;
-            if (descPtr && descPtr + 8u <= RAM_SIZE) {
-                uint32_t h = readDescHandle(descPtr);
-                if (h) disposeAEDescRecursive(h);
-                writeDesc(descPtr, fourCC("null"), 0);
-            }
-            mem_.write16(cpu_.a[7], 0);
-            return true;
+            return result(kErrAEHandlerNotFound);
         }
         case 0x25: { // AECreateDesc(typeCode, dataPtr, dataSize, VAR result) -> OSErr (16B)
             uint32_t resPtr   = cpu_.pop32() & 0x00FFFFFFu;
@@ -12414,183 +12841,23 @@ bool Toolbox::handleAppleEvents() {
             uint32_t typeCode = cpu_.pop32();
             AEDescStore s;
             s.descType = typeCode;
-            if (dataSize > 0 && dataPtr && dataPtr + static_cast<uint32_t>(dataSize) <= RAM_SIZE) {
-                s.rawData.resize(static_cast<size_t>(dataSize));
-                mem_.readBytes(dataPtr, s.rawData.data(), s.rawData.size());
-            }
+            readGuestBytes(dataPtr, dataSize, s.rawData);
             uint32_t h = createAEDescHandle(s);
             writeDesc(resPtr, typeCode, h);
-            mem_.write16(cpu_.a[7], 0);
-            return true;
+            return result(0);
         }
-        case 0x06: { // AECreateList(factoringPtr, factoredSize, isRecord, VAR resultList) -> OSErr (14B)
-            uint32_t resPtr = cpu_.pop32() & 0x00FFFFFFu;
-            bool isRecord   = (cpu_.pop16() & 0xFF00u) != 0;
-            cpu_.pop32(); // factoredSize
-            cpu_.pop32(); // factoringPtr
-            AEDescStore s;
-            s.descType = isRecord ? fourCC("reco") : fourCC("list");
-            s.isList = !isRecord;
-            s.isRecord = isRecord;
-            uint32_t h = createAEDescHandle(s);
-            writeDesc(resPtr, s.descType, h);
-            mem_.write16(cpu_.a[7], 0);
-            return true;
-        }
-        case 0x08: { // AEPutPtr(list, index, typeCode, dataPtr, dataSize) -> OSErr (20B)
-            int32_t  dataSize = static_cast<int32_t>(cpu_.pop32());
-            uint32_t dataPtr  = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t typeCode = cpu_.pop32();
-            int32_t  index    = static_cast<int32_t>(cpu_.pop32());
-            uint32_t listPtr  = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t h = readDescHandle(listPtr);
-            auto it = aeDescs_.find(h);
-            int16_t err = kErrAENotAEDesc;
-            if (it != aeDescs_.end()) {
-                AEDescItem item;
-                item.descType = typeCode;
-                if (dataSize > 0 && dataPtr && dataPtr + static_cast<uint32_t>(dataSize) <= RAM_SIZE) {
-                    item.data.resize(static_cast<size_t>(dataSize));
-                    mem_.readBytes(dataPtr, item.data.data(), item.data.size());
-                }
-                if (index <= 0 || static_cast<size_t>(index) > it->second.items.size()) {
-                    it->second.items.push_back(std::move(item));
-                } else {
-                    it->second.items[static_cast<size_t>(index - 1)] = std::move(item);
-                }
-                err = 0;
-            }
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
-            return true;
-        }
-        case 0x09: { // AEPutDesc(list, index, theAEDesc) -> OSErr (12B)
-            uint32_t descPtr = cpu_.pop32() & 0x00FFFFFFu;
-            int32_t  index   = static_cast<int32_t>(cpu_.pop32());
-            uint32_t listPtr = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t h = readDescHandle(listPtr);
-            auto it = aeDescs_.find(h);
-            int16_t err = kErrAENotAEDesc;
-            if (it != aeDescs_.end()) {
-                AEDescItem item;
-                item.descType = readDescType(descPtr);
-                uint32_t dh = readDescHandle(descPtr);
-                if (auto dit = aeDescs_.find(dh); dit != aeDescs_.end()) {
-                    item.data = dit->second.rawData;
-                    if (dit->second.isList || dit->second.isRecord) {
-                        AEDescStore copy = dit->second;
-                        item.childHandle = createAEDescHandle(copy);
-                    }
-                }
-                if (index <= 0 || static_cast<size_t>(index) > it->second.items.size()) {
-                    it->second.items.push_back(std::move(item));
-                } else {
-                    it->second.items[static_cast<size_t>(index - 1)] = std::move(item);
-                }
-                err = 0;
-            }
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
-            return true;
-        }
-        case 0x0F: { // AEPutParamPtr(ae, keyword, typeCode, dataPtr, dataSize) -> OSErr (20B)
-            int32_t  dataSize = static_cast<int32_t>(cpu_.pop32());
-            uint32_t dataPtr  = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t typeCode = cpu_.pop32();
-            uint32_t keyword  = cpu_.pop32();
-            uint32_t aePtr    = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t h = readDescHandle(aePtr);
-            auto it = aeDescs_.find(h);
-            int16_t err = kErrAENotAEDesc;
-            if (it != aeDescs_.end()) {
-                AEDescItem item;
-                item.keyword = keyword;
-                item.descType = typeCode;
-                if (dataSize > 0 && dataPtr && dataPtr + static_cast<uint32_t>(dataSize) <= RAM_SIZE) {
-                    item.data.resize(static_cast<size_t>(dataSize));
-                    mem_.readBytes(dataPtr, item.data.data(), item.data.size());
-                }
-                bool replaced = false;
-                for (auto& existing : it->second.items) {
-                    if (existing.keyword == keyword) { existing = item; replaced = true; break; }
-                }
-                if (!replaced) it->second.items.push_back(std::move(item));
-                err = 0;
-            }
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
-            return true;
-        }
-        case 0x10: { // AEPutParamDesc(ae, keyword, theAEDesc) -> OSErr (12B)
-            uint32_t descPtr = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t keyword = cpu_.pop32();
-            uint32_t aePtr   = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t h = readDescHandle(aePtr);
-            auto it = aeDescs_.find(h);
-            int16_t err = kErrAENotAEDesc;
-            if (it != aeDescs_.end()) {
-                AEDescItem item;
-                item.keyword = keyword;
-                item.descType = readDescType(descPtr);
-                uint32_t dh = readDescHandle(descPtr);
-                if (auto dit = aeDescs_.find(dh); dit != aeDescs_.end()) {
-                    item.data = dit->second.rawData;
-                    if (dit->second.isList || dit->second.isRecord) {
-                        AEDescStore copy = dit->second;
-                        item.childHandle = createAEDescHandle(copy);
-                    }
-                }
-                bool replaced = false;
-                for (auto& existing : it->second.items) {
-                    if (existing.keyword == keyword) { existing = item; replaced = true; break; }
-                }
-                if (!replaced) it->second.items.push_back(std::move(item));
-                err = 0;
-            }
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
-            return true;
-        }
-        case 0x14: { // AECreateAppleEvent(evClass, evID, target, returnID, transactionID, VAR result) -> OSErr (22B)
-            uint32_t resPtr        = cpu_.pop32() & 0x00FFFFFFu;
-            int32_t  transactionID = static_cast<int32_t>(cpu_.pop32());
-            int16_t  returnID      = static_cast<int16_t>(cpu_.pop16());
-            cpu_.pop32(); // target
-            uint32_t evID          = cpu_.pop32();
-            uint32_t evClass       = cpu_.pop32();
-            AEDescStore s;
-            s.descType = fourCC("aevt");
-            s.isRecord = true;
-            s.eventClass = evClass;
-            s.eventID = evID;
-            s.returnID = returnID;
-            s.transactionID = transactionID;
-            uint32_t h = createAEDescHandle(s);
-            writeDesc(resPtr, s.descType, h);
-            mem_.write16(cpu_.a[7], 0);
-            return true;
-        }
-        case 0x29: { // AESizeOfParam(ae, keyword, VAR typeCode, VAR dataSize) -> OSErr (16B)
-            uint32_t szPtr   = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t typePtr = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t keyword = cpu_.pop32();
-            uint32_t aePtr   = cpu_.pop32() & 0x00FFFFFFu;
-            uint32_t h = readDescHandle(aePtr);
-            auto it = aeDescs_.find(h);
-            int16_t err = kErrAEDescNotFound;
-            if (it != aeDescs_.end()) {
-                for (const auto& item : it->second.items) {
-                    if (item.keyword == keyword) {
-                        if (typePtr) mem_.write32(typePtr, item.descType);
-                        if (szPtr)   mem_.write32(szPtr, static_cast<uint32_t>(item.data.size()));
-                        err = 0;
-                        break;
-                    }
-                }
-            }
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
-            return true;
+        case 0x41: { // AEManagerInfo(keyWord, VAR result) -> OSErr (8B)
+            uint32_t resPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t keyWord = cpu_.pop32();
+            uint32_t val = 0;
+            if (keyWord == fourCC("pend")) val = static_cast<uint32_t>(pendingAEEvents_.size());
+            else if (keyWord == fourCC("hndl")) val = static_cast<uint32_t>(aeHandlers_.size());
+            if (resPtr) mem_.write32(resPtr, val);
+            return result(0);
         }
         default: {
             if (paramBytes > 0) cpu_.a[7] += paramBytes;
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(kErrAEEventNotHandled));
-            return true;
+            return result(kErrAEEventNotHandled);
         }
     }
 }
@@ -16589,6 +16856,534 @@ bool Toolbox::handleShutDown() {
     }
 }
 
+// --- Icon Utilities (_IconDispatch 0xABC9) ---
+namespace {
+RGBColor iconClut8(uint8_t i) {
+    // Standard Macintosh 8-bit system palette: 6x6x6 cube + red/green/blue/gray ramps + black
+    if (i < 215) {
+        int r = 5 - i / 36, g = 5 - (i / 6) % 6, b = 5 - i % 6;
+        return {static_cast<uint8_t>(r * 0x33), static_cast<uint8_t>(g * 0x33), static_cast<uint8_t>(b * 0x33)};
+    }
+    if (i == 255) return {0, 0, 0};
+    static constexpr uint8_t kRamp[10] = {0xEE, 0xDD, 0xBB, 0xAA, 0x88, 0x77, 0x55, 0x44, 0x22, 0x11};
+    int k = i - 215;
+    uint8_t v = kRamp[k % 10];
+    switch (k / 10) {
+        case 0: return {v, 0, 0};
+        case 1: return {0, v, 0};
+        case 2: return {0, 0, v};
+        default: return {v, v, v};
+    }
+}
+RGBColor iconClut4(uint8_t i) {
+    static constexpr uint8_t kClut4[16][3] = {
+        {0xFF, 0xFF, 0xFF}, {0xFC, 0xF3, 0x05}, {0xFF, 0x64, 0x02}, {0xDD, 0x08, 0x06},
+        {0xF2, 0x08, 0x84}, {0x46, 0x00, 0xA5}, {0x00, 0x00, 0xD4}, {0x02, 0xAB, 0xEA},
+        {0x1F, 0xB7, 0x14}, {0x00, 0x64, 0x11}, {0x56, 0x2C, 0x05}, {0x90, 0x71, 0x3A},
+        {0xC0, 0xC0, 0xC0}, {0x80, 0x80, 0x80}, {0x40, 0x40, 0x40}, {0x00, 0x00, 0x00}};
+    const auto& c = kClut4[i & 15];
+    return {c[0], c[1], c[2]};
+}
+struct IconPick {
+    int size = 0;
+    std::vector<uint8_t> bits;  // 1-bit icon (size*size/8)
+    std::vector<uint8_t> mask;  // 1-bit mask (size*size/8)
+    const std::vector<uint8_t>* c8 = nullptr;
+    const std::vector<uint8_t>* c4 = nullptr;
+};
+const std::vector<uint8_t>* iconFamFind(const std::vector<std::pair<uint32_t, std::vector<uint8_t>>>& fam,
+                                        uint32_t type, size_t minSize) {
+    for (const auto& e : fam) {
+        if (e.first == type && e.second.size() >= minSize) return &e.second;
+    }
+    return nullptr;
+}
+bool pickIconFromFamily(const std::vector<std::pair<uint32_t, std::vector<uint8_t>>>& fam, int rectW, int rectH,
+                        IconPick& p) {
+    const auto* large = iconFamFind(fam, fourCC("ICN#"), 128);
+    const auto* small = iconFamFind(fam, fourCC("ics#"), 32);
+    bool useSmall = small && (!large || std::min(rectW, rectH) <= 16);
+    if (!useSmall && !large) return false;
+    p = IconPick{};
+    p.size = useSmall ? 16 : 32;
+    size_t plane = useSmall ? 32u : 128u;
+    const auto* bw = useSmall ? small : large;
+    p.bits.assign(bw->begin(), bw->begin() + static_cast<ptrdiff_t>(plane));
+    if (bw->size() >= plane * 2) p.mask.assign(bw->begin() + static_cast<ptrdiff_t>(plane), bw->begin() + static_cast<ptrdiff_t>(plane * 2));
+    else p.mask.assign(plane, 0xFF);
+    p.c8 = iconFamFind(fam, useSmall ? fourCC("ics8") : fourCC("icl8"), useSmall ? 256u : 1024u);
+    p.c4 = iconFamFind(fam, useSmall ? fourCC("ics4") : fourCC("icl4"), useSmall ? 128u : 512u);
+    return true;
+}
+MacRect alignIconRect(const MacRect& r, int16_t align, int size) {
+    int w = r.width(), h = r.height();
+    if (w <= 0 || h <= 0 || size <= 0) return MacRect{0, 0, 0, 0};
+    int d = ((align & 0x0F) == 0 && !(w == size && h == size)) ? std::min(w, h) // atNone: scale to fit
+                                                               : std::min({size, w, h});
+    int v = align & 0x03, hz = align & 0x0C;
+    int top  = (v == 2) ? r.top : (v == 3) ? r.bottom - d : r.top + (h - d) / 2;
+    int left = (hz == 0x08) ? r.left : (hz == 0x0C) ? r.right - d : r.left + (w - d) / 2;
+    MacRect out;
+    out.top = static_cast<int16_t>(top);
+    out.left = static_cast<int16_t>(left);
+    out.bottom = static_cast<int16_t>(top + d);
+    out.right = static_cast<int16_t>(left + d);
+    return out;
+}
+inline bool iconBit(const std::vector<uint8_t>& plane, int size, int x, int y) {
+    size_t idx = static_cast<size_t>(y * (size / 8) + (x >> 3));
+    return idx < plane.size() && (plane[idx] & (0x80u >> (x & 7))) != 0;
+}
+} // namespace
+
+void Toolbox::resetFinderLabels() {
+    static const struct { uint16_t r, g, b; const char* name; } kLabels[8] = {
+        {0x0000, 0x0000, 0x0000, "None"},      {0xFFFF, 0x6666, 0x0000, "Essential"},
+        {0xDD6B, 0x08C2, 0x06A2, "Hot"},       {0xF2D7, 0x0856, 0x84EC, "In Progress"},
+        {0x0241, 0xAB54, 0xEAFF, "Cool"},      {0x0000, 0x0000, 0xD400, "Personal"},
+        {0x1F21, 0xB793, 0x1431, "Project 1"}, {0x5600, 0x2C9D, 0x0524, "Project 2"}};
+    for (size_t i = 0; i < 8; ++i) {
+        finderLabels_[i].r = kLabels[i].r;
+        finderLabels_[i].g = kLabels[i].g;
+        finderLabels_[i].b = kLabels[i].b;
+        finderLabels_[i].name = kLabels[i].name;
+    }
+}
+
+Toolbox::IconFamilyBytes Toolbox::iconFamilyFromID(int16_t resID) {
+    IconFamilyBytes fam;
+    static const char* const kTypes[] = {"ICN#", "icl4", "icl8", "ics#", "ics4", "ics8"};
+    for (const char* t : kTypes) {
+        uint32_t h = loadResourceHandle(fourCC(t), resID);
+        if (!h) continue;
+        uint32_t p = mem_.derefHandle(h);
+        uint32_t sz = mem_.getHandleSize(h);
+        if (!p || !sz || sz > 4096u || p + sz > RAM_SIZE) continue;
+        std::vector<uint8_t> bytes(sz);
+        mem_.readBytes(p, bytes.data(), sz);
+        fam.emplace_back(fourCC(t), std::move(bytes));
+    }
+    if (fam.empty()) {
+        // Legacy 'ICON' fallback (no mask -> opaque square)
+        if (uint32_t h = loadResourceHandle(fourCC("ICON"), resID)) {
+            uint32_t p = mem_.derefHandle(h);
+            if (p && mem_.getHandleSize(h) >= 128u && p + 128u <= RAM_SIZE) {
+                std::vector<uint8_t> bytes(128);
+                mem_.readBytes(p, bytes.data(), 128);
+                fam.emplace_back(fourCC("ICN#"), std::move(bytes));
+            }
+        }
+    }
+    return fam;
+}
+
+Toolbox::IconFamilyBytes Toolbox::iconFamilyFromSuite(uint32_t suite) {
+    IconFamilyBytes fam;
+    auto it = iconSuites_.find(suite & 0x00FFFFFFu);
+    if (it == iconSuites_.end()) return fam;
+    for (const auto& e : it->second.icons) {
+        uint32_t h = e.second & 0x00FFFFFFu;
+        if (!h || h >= RAM_SIZE) continue;
+        uint32_t p = mem_.derefHandle(h);
+        uint32_t sz = mem_.getHandleSize(h);
+        if (!p || !sz || sz > 4096u || p + sz > RAM_SIZE) continue;
+        std::vector<uint8_t> bytes(sz);
+        mem_.readBytes(p, bytes.data(), sz);
+        fam.emplace_back(e.first, std::move(bytes));
+    }
+    return fam;
+}
+
+bool Toolbox::iconFamilyHitMask(const MacRect& iconRect, int16_t align, const IconFamilyBytes& fam,
+                                MacRect& dst, std::vector<uint8_t>& mask, int& size) const {
+    IconPick p;
+    if (!pickIconFromFamily(fam, iconRect.width(), iconRect.height(), p)) return false;
+    dst = alignIconRect(iconRect, align, p.size);
+    if (dst.width() <= 0) return false;
+    mask = std::move(p.mask);
+    size = p.size;
+    return true;
+}
+
+bool Toolbox::plotIconFamily(const MacRect& rect, int16_t align, int16_t transform,
+                             const IconFamilyBytes& fam, int16_t suiteLabel) {
+    IconPick p;
+    if (!pickIconFromFamily(fam, rect.width(), rect.height(), p)) return false;
+    MacRect d = alignIconRect(rect, align, p.size);
+    int D = d.width();
+    if (D <= 0) return false;
+    syncQuickDrawFromPort(currentPort_);
+    const auto& st = qd_.state();
+    bool color = qd_.colorMode();
+    int base = transform & 0x03;             // ttNone / ttDisabled / ttOffline / ttOpen
+    bool selected = (transform & 0x4000) != 0; // ttSelected
+    int labelNo = (transform >> 8) & 7;      // ttLabel1..7
+    if (labelNo == 0) labelNo = suiteLabel & 7;
+    const FinderLabel& lab = finderLabels_[static_cast<size_t>(labelNo)];
+    for (int dy = 0; dy < D; ++dy) {
+        int sy = dy * p.size / D;
+        int py = d.top + dy;
+        int gy = py + st.origin.v;
+        if (gy < st.clipRect.top || gy >= st.clipRect.bottom) continue;
+        for (int dx = 0; dx < D; ++dx) {
+            int sx = dx * p.size / D;
+            if (!iconBit(p.mask, p.size, sx, sy)) continue;
+            int px = d.left + dx;
+            int gx = px + st.origin.h;
+            if (gx < st.clipRect.left || gx >= st.clipRect.right) continue;
+            bool bit = iconBit(p.bits, p.size, sx, sy);
+            if (color) {
+                RGBColor c;
+                if (base == 3) { // ttOpen: outline + dark gray dotted fill
+                    c = bit ? RGBColor{0, 0, 0} : (((dx ^ dy) & 1) ? RGBColor{0x55, 0x55, 0x55} : RGBColor{0xDD, 0xDD, 0xDD});
+                } else {
+                    if (p.c8) c = iconClut8((*p.c8)[static_cast<size_t>(sy * p.size + sx)]);
+                    else if (p.c4) {
+                        uint8_t byte = (*p.c4)[static_cast<size_t>((sy * p.size + sx) / 2)];
+                        c = iconClut4((sx & 1) ? (byte & 0x0F) : (byte >> 4));
+                    } else c = bit ? RGBColor{0, 0, 0} : RGBColor{0xFF, 0xFF, 0xFF};
+                    if (labelNo) { // label tint: multiply by the Finder label colour
+                        c.r = static_cast<uint8_t>(c.r * (lab.r >> 8) / 255);
+                        c.g = static_cast<uint8_t>(c.g * (lab.g >> 8) / 255);
+                        c.b = static_cast<uint8_t>(c.b * (lab.b >> 8) / 255);
+                    }
+                    if (base == 1) { c.r = static_cast<uint8_t>((c.r + 0xFF) / 2); c.g = static_cast<uint8_t>((c.g + 0xFF) / 2); c.b = static_cast<uint8_t>((c.b + 0xFF) / 2); }
+                    if (base == 2) { c.r = static_cast<uint8_t>((c.r + 0x88) / 2); c.g = static_cast<uint8_t>((c.g + 0x88) / 2); c.b = static_cast<uint8_t>((c.b + 0x88) / 2); }
+                }
+                if (selected) { c.r = static_cast<uint8_t>(c.r / 2); c.g = static_cast<uint8_t>(c.g / 2); c.b = static_cast<uint8_t>(c.b / 2); }
+                qd_.setCPixelLocal(px, py, c, qd_.nearestClutIndex(c));
+            } else {
+                if (base == 3) bit = bit || (((dx + dy) & 1) == 0);         // open: gray-filled
+                if ((base == 1 || base == 2) && bit && ((dx + dy) & 1)) bit = false; // dimmed
+                if (selected) bit = !bit;
+                qd_.plotPixelLocal(px, py, bit ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE, srcCopy);
+            }
+        }
+    }
+    mem_.markVramDirty();
+    iconPlotCount_++;
+    return true;
+}
+
+bool Toolbox::handleIconDispatch() {
+    // _IconDispatch (0xABC9): D0.W = (paramWords << 8) | selector (Icons.h)
+    uint16_t d0 = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+    uint32_t paramBytes = ((d0 >> 8) & 0xFFu) * 2u;
+    uint8_t sel = static_cast<uint8_t>(d0 & 0xFFu);
+    constexpr int16_t kParamErr = -50;
+    constexpr int16_t kResNotFound = -192;
+    constexpr int16_t kNoMaskFoundErr = -1000;
+    auto result16 = [&](int16_t v) -> bool { mem_.write16(cpu_.a[7], static_cast<uint16_t>(v)); return true; };
+    auto resultBool = [&](bool b) -> bool { mem_.write16(cpu_.a[7], b ? 0x0100u : 0u); return true; };
+    auto handleFamily = [&](uint32_t h, uint32_t type, size_t plane) -> IconFamilyBytes {
+        IconFamilyBytes fam;
+        h &= 0x00FFFFFFu;
+        if (!h || h >= RAM_SIZE) return fam;
+        uint32_t p = mem_.derefHandle(h);
+        uint32_t sz = mem_.getHandleSize(h);
+        if (!p || sz < plane || sz > 65536u || p + sz > RAM_SIZE) return fam;
+        std::vector<uint8_t> bytes(std::min<size_t>(sz, plane * 2));
+        mem_.readBytes(p, bytes.data(), bytes.size());
+        if (bytes.size() < plane * 2) bytes.resize(plane * 2, 0xFF); // no mask -> opaque
+        fam.emplace_back(type, std::move(bytes));
+        return fam;
+    };
+    // Hit-testing against the (scaled & aligned) icon mask
+    auto ptInFamily = [&](uint32_t ptVal, uint32_t rectP, int16_t align, const IconFamilyBytes& fam) -> bool {
+        if (!rectP || fam.empty()) return false;
+        MacRect dst; std::vector<uint8_t> mask; int size = 0;
+        if (!iconFamilyHitMask(mem_.readRect(rectP), align, fam, dst, mask, size)) return false;
+        int v = static_cast<int16_t>(ptVal >> 16), h = static_cast<int16_t>(ptVal & 0xFFFFu);
+        if (v < dst.top || v >= dst.bottom || h < dst.left || h >= dst.right) return false;
+        int D = dst.width();
+        return iconBit(mask, size, (h - dst.left) * size / D, (v - dst.top) * size / D);
+    };
+    auto rectInFamily = [&](uint32_t testP, uint32_t rectP, int16_t align, const IconFamilyBytes& fam) -> bool {
+        if (!testP || !rectP || fam.empty()) return false;
+        MacRect dst; std::vector<uint8_t> mask; int size = 0;
+        if (!iconFamilyHitMask(mem_.readRect(rectP), align, fam, dst, mask, size)) return false;
+        MacRect t = mem_.readRect(testP);
+        int top = std::max<int>(t.top, dst.top), bottom = std::min<int>(t.bottom, dst.bottom);
+        int left = std::max<int>(t.left, dst.left), right = std::min<int>(t.right, dst.right);
+        int D = dst.width();
+        for (int y = top; y < bottom; ++y)
+            for (int x = left; x < right; ++x)
+                if (iconBit(mask, size, (x - dst.left) * size / D, (y - dst.top) * size / D)) return true;
+        return false;
+    };
+    auto familyToRgn = [&](uint32_t rgn, uint32_t rectP, int16_t align, const IconFamilyBytes& fam) -> int16_t {
+        rgn &= 0x00FFFFFFu;
+        if (!rgn || !rectP) return kParamErr;
+        MacRect dst; std::vector<uint8_t> mask; int size = 0;
+        if (fam.empty() || !iconFamilyHitMask(mem_.readRect(rectP), align, fam, dst, mask, size)) {
+            qd_.setEmptyRgn(rgn);
+            return kNoMaskFoundErr;
+        }
+        int D = dst.width();
+        std::vector<QuickDraw::RgnBand> bands;
+        for (int dy = 0; dy < D; ++dy) {
+            int sy = dy * size / D;
+            std::vector<int16_t> xs;
+            bool in = false;
+            for (int dx = 0; dx <= D; ++dx) {
+                bool b = dx < D && iconBit(mask, size, dx * size / D, sy);
+                if (b != in) { xs.push_back(static_cast<int16_t>(dst.left + dx)); in = b; }
+            }
+            int16_t y = static_cast<int16_t>(dst.top + dy);
+            if (!bands.empty() && bands.back().y1 == y && bands.back().xs == xs) {
+                bands.back().y1 = static_cast<int16_t>(y + 1);
+            } else if (!xs.empty()) {
+                QuickDraw::RgnBand band;
+                band.y0 = y;
+                band.y1 = static_cast<int16_t>(y + 1);
+                band.xs = std::move(xs);
+                bands.push_back(std::move(band));
+            }
+        }
+        qd_.writeRegionHandle(rgn, bands);
+        return 0;
+    };
+    auto suiteLabel = [&](uint32_t suite) -> int16_t {
+        auto it = iconSuites_.find(suite & 0x00FFFFFFu);
+        return it == iconSuites_.end() ? 0 : it->second.label;
+    };
+    auto newSuite = [&]() -> uint32_t {
+        uint32_t h = mem_.newHandle(76, true) & 0x00FFFFFFu; // opaque IconSuite (18 slots + label)
+        if (h) iconSuites_[h] = IconSuiteRec{};
+        return h;
+    };
+
+    switch (sel) {
+        case 0x00: { // PlotIconID(theRect, align, transform, theResID) -> OSErr (10B)
+            int16_t id        = static_cast<int16_t>(cpu_.pop16());
+            int16_t transform = static_cast<int16_t>(cpu_.pop16());
+            int16_t align     = static_cast<int16_t>(cpu_.pop16());
+            uint32_t rectP    = cpu_.pop32() & 0x00FFFFFFu;
+            IconFamilyBytes fam = iconFamilyFromID(id);
+            if (fam.empty()) return result16(kResNotFound);
+            if (!rectP) return result16(kParamErr);
+            return result16(plotIconFamily(mem_.readRect(rectP), align, transform, fam, 0) ? 0 : kNoMaskFoundErr);
+        }
+        case 0x01: { // GetIconSuite(VAR theIconSuite, theResID, selector) -> OSErr (10B)
+            uint32_t selector = cpu_.pop32();
+            int16_t id        = static_cast<int16_t>(cpu_.pop16());
+            uint32_t suitePtr = cpu_.pop32() & 0x00FFFFFFu;
+            static const struct { uint32_t bit; const char* type; } kSel[] = {
+                {0x00000001u, "ICN#"}, {0x00000002u, "icl4"}, {0x00000004u, "icl8"},
+                {0x00000100u, "ics#"}, {0x00000200u, "ics4"}, {0x00000400u, "ics8"},
+                {0x00010000u, "icm#"}, {0x00020000u, "icm4"}, {0x00040000u, "icm8"}};
+            uint32_t suite = newSuite();
+            if (!suite) { if (suitePtr) mem_.write32(suitePtr, 0); return result16(-108); }
+            for (const auto& s : kSel) {
+                if (!(selector & s.bit)) continue;
+                uint32_t h = loadResourceHandle(fourCC(s.type), id) & 0x00FFFFFFu;
+                if (!h) continue;
+                iconSuites_[suite].icons.emplace_back(fourCC(s.type), h);
+                iconSuites_[suite].resHandles.push_back(h);
+            }
+            if (suitePtr) mem_.write32(suitePtr, suite);
+            return result16(0);
+        }
+        case 0x02: { // DisposeIconSuite(theIconSuite, disposeData) -> OSErr (6B)
+            bool disposeData = (cpu_.pop16() & 0xFF00u) != 0;
+            uint32_t suite   = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = iconSuites_.find(suite);
+            if (it == iconSuites_.end()) return result16(kParamErr);
+            if (disposeData) {
+                for (const auto& e : it->second.icons) {
+                    const auto& rh = it->second.resHandles;
+                    if (std::find(rh.begin(), rh.end(), e.second) == rh.end() && e.second) mem_.disposeHandle(e.second);
+                }
+            }
+            iconSuites_.erase(it);
+            mem_.disposeHandle(suite);
+            return result16(0);
+        }
+        case 0x03: { // PlotIconSuite(theRect, align, transform, theIconSuite) -> OSErr (12B)
+            uint32_t suite    = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t transform = static_cast<int16_t>(cpu_.pop16());
+            int16_t align     = static_cast<int16_t>(cpu_.pop16());
+            uint32_t rectP    = cpu_.pop32() & 0x00FFFFFFu;
+            if (!iconSuites_.count(suite) || !rectP) return result16(kParamErr);
+            IconFamilyBytes fam = iconFamilyFromSuite(suite);
+            return result16(plotIconFamily(mem_.readRect(rectP), align, transform, fam, suiteLabel(suite)) ? 0 : kNoMaskFoundErr);
+        }
+        case 0x07: { // NewIconSuite(VAR theIconSuite) -> OSErr (4B)
+            uint32_t suitePtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t suite = newSuite();
+            if (suitePtr) mem_.write32(suitePtr, suite);
+            return result16(suite ? 0 : -108);
+        }
+        case 0x08: { // AddIconToSuite(theIconData, theSuite, theType) -> OSErr (12B)
+            uint32_t type  = cpu_.pop32();
+            uint32_t suite = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t data  = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = iconSuites_.find(suite);
+            if (it == iconSuites_.end()) return result16(kParamErr);
+            for (auto& e : it->second.icons) {
+                if (e.first == type) { e.second = data; return result16(0); }
+            }
+            it->second.icons.emplace_back(type, data);
+            return result16(0);
+        }
+        case 0x09: { // GetIconFromSuite(VAR theIconData, theSuite, theType) -> OSErr (12B)
+            uint32_t type    = cpu_.pop32();
+            uint32_t suite   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t dataPtr = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = iconSuites_.find(suite);
+            if (it != iconSuites_.end()) {
+                for (const auto& e : it->second.icons) {
+                    if (e.first == type && e.second) {
+                        if (dataPtr) mem_.write32(dataPtr, e.second);
+                        return result16(0);
+                    }
+                }
+            }
+            if (dataPtr) mem_.write32(dataPtr, 0);
+            return result16(kParamErr);
+        }
+        case 0x0A: { // ForEachIconDo(theSuite, selector, action, yourDataPtr) -> OSErr (16B)
+            uint32_t yourData = cpu_.pop32();
+            uint32_t action   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t selector = cpu_.pop32();
+            uint32_t suite    = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = iconSuites_.find(suite);
+            if (it == iconSuites_.end()) return result16(kParamErr);
+            static const struct { uint32_t bit; const char* type; } kSel[] = {
+                {0x00000001u, "ICN#"}, {0x00000002u, "icl4"}, {0x00000004u, "icl8"},
+                {0x00000100u, "ics#"}, {0x00000200u, "ics4"}, {0x00000400u, "ics8"},
+                {0x00010000u, "icm#"}, {0x00020000u, "icm4"}, {0x00040000u, "icm8"}};
+            uint32_t slot = mem_.newPtr(4, true);
+            int16_t err = 0;
+            for (const auto& s : kSel) {
+                if (!(selector & s.bit) || !slot) continue;
+                uint32_t type = fourCC(s.type);
+                uint32_t cur = 0;
+                auto sit = iconSuites_.find(suite);
+                if (sit == iconSuites_.end()) break;
+                for (const auto& e : sit->second.icons) if (e.first == type) cur = e.second;
+                mem_.write32(slot, cur);
+                // Pascal: FUNCTION Action(theType: ResType; VAR theIcon: Handle; yourDataPtr: Ptr): OSErr
+                err = invokeAEHandlerProc(action, type, slot, yourData);
+                uint32_t updated = mem_.read32(slot) & 0x00FFFFFFu;
+                sit = iconSuites_.find(suite);
+                if (sit != iconSuites_.end() && updated != cur) {
+                    bool found = false;
+                    for (auto& e : sit->second.icons) if (e.first == type) { e.second = updated; found = true; }
+                    if (!found && updated) sit->second.icons.emplace_back(type, updated);
+                }
+                if (err) break;
+            }
+            if (slot) mem_.disposePtr(slot);
+            return result16(err);
+        }
+        case 0x0B:   // GetLabel(labelNumber, VAR labelColor, VAR labelString) -> OSErr (10B)
+        case 0x0C: { // SetLabel(labelNumber, labelColor, labelString) -> OSErr (10B)
+            uint32_t strPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t colorPtr = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t labelNo   = static_cast<int16_t>(cpu_.pop16());
+            if (labelNo < 0 || labelNo > 7 || (sel == 0x0C && labelNo == 0)) return result16(kParamErr);
+            FinderLabel& lab = finderLabels_[static_cast<size_t>(labelNo)];
+            if (sel == 0x0B) {
+                if (colorPtr) { mem_.write16(colorPtr, lab.r); mem_.write16(colorPtr + 2, lab.g); mem_.write16(colorPtr + 4, lab.b); }
+                if (strPtr) mem_.writePString(strPtr, lab.name);
+            } else {
+                if (colorPtr) { lab.r = mem_.read16(colorPtr); lab.g = mem_.read16(colorPtr + 2); lab.b = mem_.read16(colorPtr + 4); }
+                if (strPtr) lab.name = mem_.readPString(strPtr);
+            }
+            return result16(0);
+        }
+        case 0x0D: { // PtInIconID(testPt, iconRect, align, iconID) -> Boolean (12B)
+            int16_t id     = static_cast<int16_t>(cpu_.pop16());
+            int16_t align  = static_cast<int16_t>(cpu_.pop16());
+            uint32_t rectP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t pt    = cpu_.pop32();
+            return resultBool(ptInFamily(pt, rectP, align, iconFamilyFromID(id)));
+        }
+        case 0x0E: { // PtInIconSuite(testPt, iconRect, align, theIconSuite) -> Boolean (14B)
+            uint32_t suite = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t align  = static_cast<int16_t>(cpu_.pop16());
+            uint32_t rectP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t pt    = cpu_.pop32();
+            return resultBool(ptInFamily(pt, rectP, align, iconFamilyFromSuite(suite)));
+        }
+        case 0x10: { // RectInIconID(testRect, iconRect, align, iconID) -> Boolean (12B)
+            int16_t id     = static_cast<int16_t>(cpu_.pop16());
+            int16_t align  = static_cast<int16_t>(cpu_.pop16());
+            uint32_t rectP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t testP = cpu_.pop32() & 0x00FFFFFFu;
+            return resultBool(rectInFamily(testP, rectP, align, iconFamilyFromID(id)));
+        }
+        case 0x11: { // RectInIconSuite(testRect, iconRect, align, theIconSuite) -> Boolean (14B)
+            uint32_t suite = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t align  = static_cast<int16_t>(cpu_.pop16());
+            uint32_t rectP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t testP = cpu_.pop32() & 0x00FFFFFFu;
+            return resultBool(rectInFamily(testP, rectP, align, iconFamilyFromSuite(suite)));
+        }
+        case 0x13: { // IconIDToRgn(theRgn, iconRect, align, iconID) -> OSErr (12B)
+            int16_t id     = static_cast<int16_t>(cpu_.pop16());
+            int16_t align  = static_cast<int16_t>(cpu_.pop16());
+            uint32_t rectP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t rgn   = cpu_.pop32();
+            return result16(familyToRgn(rgn, rectP, align, iconFamilyFromID(id)));
+        }
+        case 0x14: { // IconSuiteToRgn(theRgn, iconRect, align, theIconSuite) -> OSErr (14B)
+            uint32_t suite = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t align  = static_cast<int16_t>(cpu_.pop16());
+            uint32_t rectP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t rgn   = cpu_.pop32();
+            return result16(familyToRgn(rgn, rectP, align, iconFamilyFromSuite(suite)));
+        }
+        case 0x16: { // SetSuiteLabel(theSuite, theLabel) -> OSErr (6B)
+            int16_t label  = static_cast<int16_t>(cpu_.pop16());
+            uint32_t suite = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = iconSuites_.find(suite);
+            if (it == iconSuites_.end() || label < 0 || label > 7) return result16(kParamErr);
+            it->second.label = label;
+            return result16(0);
+        }
+        case 0x17: { // GetSuiteLabel(theSuite) -> short (4B)
+            uint32_t suite = cpu_.pop32() & 0x00FFFFFFu;
+            return result16(suiteLabel(suite));
+        }
+        case 0x1D:   // PlotIconHandle(theRect, align, transform, theIcon: 'ICON' or 'ICN#') -> OSErr (12B)
+        case 0x1E: { // PlotSICNHandle(theRect, align, transform, theSICN) -> OSErr (12B)
+            uint32_t iconH    = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t transform = static_cast<int16_t>(cpu_.pop16());
+            int16_t align     = static_cast<int16_t>(cpu_.pop16());
+            uint32_t rectP    = cpu_.pop32() & 0x00FFFFFFu;
+            IconFamilyBytes fam = (sel == 0x1D) ? handleFamily(iconH, fourCC("ICN#"), 128)
+                                                : handleFamily(iconH, fourCC("ics#"), 32);
+            if (fam.empty() || !rectP) return result16(kParamErr);
+            return result16(plotIconFamily(mem_.readRect(rectP), align, transform, fam, 0) ? 0 : kNoMaskFoundErr);
+        }
+        case 0x1F: { // PlotCIconHandle(theRect, align, transform, theCIcon) -> OSErr (12B)
+            uint32_t iconH    = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t transform = static_cast<int16_t>(cpu_.pop16());
+            int16_t align     = static_cast<int16_t>(cpu_.pop16());
+            uint32_t rectP    = cpu_.pop32() & 0x00FFFFFFu;
+            if (!iconH || !rectP) return result16(kParamErr);
+            MacRect r = mem_.readRect(rectP);
+            int size = 32;
+            if (uint32_t cp = mem_.derefHandle(iconH); cp && cp + 16u <= RAM_SIZE) {
+                MacRect b = mem_.readRect(cp + 6); // iconPMap.bounds
+                if (b.width() > 0 && b.width() <= 256) size = b.width();
+            }
+            MacRect dst = (align & 0x0F) ? alignIconRect(r, align, size) : r;
+            syncQuickDrawFromPort(currentPort_);
+            colorQD_.plotCIcon(currentPort_, dst, iconH);
+            if (transform & 0x4000) qd_.invertRect(dst);
+            iconPlotCount_++;
+            return result16(0);
+        }
+        default: {
+            if (paramBytes > 0) cpu_.a[7] += paramBytes;
+            return result16(kParamErr);
+        }
+    }
+}
+
 bool Toolbox::handleScriptUtil() {
     // _ScriptUtil (0xA8B5): 32-bit selector popped from stack;
     // bits 16..21 = legacy paramBytes, bit 30 (0x40000000) = extra explicit ScriptCode(2) on stack!
@@ -16779,39 +17574,44 @@ bool Toolbox::handleScriptUtil() {
     }
 
     if (sel == 0x821CFFFEu) {
-        // StyledLineBreak(textPtr:4, textLen:4, textStart:4, textEnd:4, flags:4, VAR textWidth:4, VAR textOffset:4) -> int8/2B
-        uint32_t offPtr = cpu_.pop32();
-        uint32_t widPtr = cpu_.pop32();
+        // StyledLineBreak(textPtr:4, textLen:4, textStart:4, textEnd:4, flags:4, VAR textWidth:Fixed, VAR textOffset:4)
+        //   -> StyledLineBreakCode (smBreakWord 0 / smBreakChar 1 / smBreakOverflow 2) in the high byte
+        // textOffset input != 0 means this is the first style run on the line (must break somewhere inside it).
+        uint32_t offPtr = cpu_.pop32() & 0x00FFFFFFu;
+        uint32_t widPtr = cpu_.pop32() & 0x00FFFFFFu;
         cpu_.pop32(); // flags
         int32_t textEnd = static_cast<int32_t>(cpu_.pop32());
         int32_t textStart = static_cast<int32_t>(cpu_.pop32());
         int32_t textLen = static_cast<int32_t>(cpu_.pop32());
-        uint32_t textPtr = cpu_.pop32();
-        int32_t maxW = widPtr ? (static_cast<int32_t>(mem_.read32(widPtr)) >> 16) : 512;
-        if (maxW <= 0) maxW = 512;
+        uint32_t textPtr = cpu_.pop32() & 0x00FFFFFFu;
+        syncQuickDrawFromPort(currentPort_);
+        const auto& st = qd_.state();
+        bool firstRun = offPtr ? (mem_.read32(offPtr) != 0) : true;
+        int32_t widFix = widPtr ? static_cast<int32_t>(mem_.read32(widPtr)) : (512 << 16);
+        double maxW = widFix / 65536.0;
+        int32_t start = std::max<int32_t>(0, textStart);
         int32_t endOff = std::min(textLen, textEnd);
-        int32_t curW = 0;
-        int32_t lastSpace = -1;
+        double cur = 0.0;
+        int32_t lastBreak = -1;
         int32_t breakOff = endOff;
         uint8_t breakCode = 2; // smBreakOverflow (whole run fits)
-        for (int32_t i = textStart; i < endOff; ++i) {
-            uint8_t ch = textPtr ? mem_.read8(textPtr + static_cast<uint32_t>(i)) : 0;
-            if (ch == '\r' || ch == '\n') {
-                breakOff = i + 1;
-                breakCode = 0; // smBreakWord
+        for (int32_t i = start; i < endOff; ++i) {
+            uint8_t ch = (textPtr && textPtr + static_cast<uint32_t>(i) < RAM_SIZE) ? mem_.read8(textPtr + static_cast<uint32_t>(i)) : 0;
+            if (ch == '\r') { breakOff = i + 1; breakCode = 0; break; } // smBreakWord after CR
+            double cw = measureCharWidth(st.txFont, st.txSize, st.txFace, ch);
+            if (ch != ' ' && cur + cw > maxW) { // trailing blanks may hang past the margin
+                if (lastBreak > start) { breakOff = lastBreak; breakCode = 0; }
+                else if (firstRun) { breakOff = (i > start) ? i : i + 1; breakCode = 1; } // smBreakChar
+                else { breakOff = start; breakCode = 0; } // nothing fits: break before this run
                 break;
             }
-            if (ch == ' ') lastSpace = i + 1;
-            int cw = BitmapFonts::charWidth(qd_.state().txFont, ch, qd_.state().txFace);
-            if (curW + cw > maxW && i > textStart) {
-                if (lastSpace > textStart) { breakOff = lastSpace; breakCode = 0; }
-                else { breakOff = i; breakCode = 1; }
-                break;
-            }
-            curW += cw;
+            cur += cw;
+            if (ch == ' ') lastBreak = i + 1;
         }
         if (offPtr) mem_.write32(offPtr, static_cast<uint32_t>(breakOff));
-        if (widPtr) mem_.write32(widPtr, static_cast<uint32_t>((maxW - curW) << 16));
+        if (widPtr && breakCode == 2) {
+            mem_.write32(widPtr, static_cast<uint32_t>(widFix - static_cast<int32_t>(std::lround(cur * 65536.0))));
+        }
         mem_.write16(cpu_.a[7], static_cast<uint16_t>(breakCode) << 8);
         return true;
     }
@@ -16918,6 +17718,238 @@ bool Toolbox::handleScriptUtil() {
                 mem_.write16(locsPtr + static_cast<uint32_t>((i + 1) * 2),
                              static_cast<uint16_t>(std::clamp<int32_t>(cur, 0, 32767)));
             }
+        }
+        return true;
+    }
+    // --- Shared text-measurement helpers (current port font / size / face) ---
+    auto readText = [&](uint32_t ptr, int32_t len) {
+        std::vector<uint8_t> t;
+        ptr &= 0x00FFFFFFu;
+        if (ptr && len > 0 && len <= 0x7FFF && ptr + static_cast<uint32_t>(len) <= RAM_SIZE) {
+            t.resize(static_cast<size_t>(len));
+            mem_.readBytes(ptr, t.data(), t.size());
+        }
+        return t;
+    };
+    auto charW = [&](uint8_t ch) -> int {
+        const auto& st = qd_.state();
+        return measureCharWidth(st.txFont, st.txSize, st.txFace, ch);
+    };
+    auto textW = [&](const std::vector<uint8_t>& t, size_t a, size_t b) -> int {
+        int w = 0;
+        for (size_t i = a; i < b && i < t.size(); ++i) w += charW(t[i]);
+        return w;
+    };
+    // Justified caret positions (slop distributed across spaces), scaled by numer.h / denom.h
+    auto caretPositions = [&](const std::vector<uint8_t>& t, double slopPx, double scale) {
+        std::vector<double> pos(t.size() + 1, 0.0);
+        int spaces = 0;
+        for (uint8_t ch : t) if (ch == ' ') spaces++;
+        double perSpace = spaces ? slopPx / spaces : 0.0;
+        for (size_t i = 0; i < t.size(); ++i) {
+            double w = charW(t[i]) * scale;
+            if (t[i] == ' ') w += perSpace;
+            pos[i + 1] = pos[i] + w;
+        }
+        if (!spaces && slopPx != 0.0 && !t.empty()) pos.back() += slopPx;
+        return pos;
+    };
+    auto scaleOf = [](uint32_t numer, uint32_t denom) -> double {
+        int nh = static_cast<int16_t>(numer & 0xFFFFu), dh = static_cast<int16_t>(denom & 0xFFFFu);
+        return (nh > 0 && dh > 0) ? static_cast<double>(nh) / dh : 1.0;
+    };
+    // pixel -> (offset, leadingEdge, widthRemaining) per Inside Macintosh: Text
+    auto pixelToChar = [&](const std::vector<uint8_t>& t, double slopPx, double pixel, double scale,
+                           bool& leadingEdge, double& widthRemaining) -> int {
+        std::vector<double> pos = caretPositions(t, slopPx, scale);
+        double total = pos.back();
+        widthRemaining = -1.0;
+        if (pixel >= total) {
+            leadingEdge = true;
+            widthRemaining = pixel - total;
+            return static_cast<int>(t.size());
+        }
+        if (pixel < 0.0) { leadingEdge = true; return 0; }
+        for (size_t i = 0; i < t.size(); ++i) {
+            if (pixel < pos[i + 1]) {
+                double mid = (pos[i] + pos[i + 1]) / 2.0;
+                if (pixel < mid) { leadingEdge = true; return static_cast<int>(i); }
+                leadingEdge = false;
+                return static_cast<int>(i + 1);
+            }
+        }
+        leadingEdge = true;
+        return static_cast<int>(t.size());
+    };
+    // TruncString / TruncText core: MacRoman ellipsis (0xC9) at end (truncEnd) or middle (truncMiddle 0x4000)
+    auto truncateText = [&](std::vector<uint8_t>& t, int width, int16_t where) -> int16_t {
+        if (textW(t, 0, t.size()) <= width) return 0; // notTruncated
+        const uint8_t kEllipsis = 0xC9;
+        int ell = charW(kEllipsis);
+        size_t n = t.size();
+        if (width < ell) { t.clear(); return 1; }
+        if ((where & 0x4000) != 0) {
+            for (size_t k = n; k-- > 0;) {
+                size_t left = (k + 1) / 2, right = k / 2;
+                if (textW(t, 0, left) + ell + textW(t, n - right, n) <= width) {
+                    std::vector<uint8_t> out(t.begin(), t.begin() + static_cast<ptrdiff_t>(left));
+                    out.push_back(kEllipsis);
+                    out.insert(out.end(), t.end() - static_cast<ptrdiff_t>(right), t.end());
+                    t = std::move(out);
+                    return 1;
+                }
+            }
+        } else {
+            for (size_t k = n; k-- > 0;) {
+                if (textW(t, 0, k) + ell <= width) {
+                    t.resize(k);
+                    t.push_back(kEllipsis);
+                    return 1;
+                }
+            }
+        }
+        t.assign(1, kEllipsis);
+        return 1; // truncated
+    };
+
+    if (sel == 0x8208FFE0u) {
+        // TruncString(width:2, VAR theString:Str255, truncWhere:2) -> TruncCode(2)
+        int16_t where   = static_cast<int16_t>(cpu_.pop16());
+        uint32_t strPtr = cpu_.pop32() & 0x00FFFFFFu;
+        int16_t width   = static_cast<int16_t>(cpu_.pop16());
+        if (!strPtr || strPtr + 1u > RAM_SIZE) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(-1)); return true; }
+        syncQuickDrawFromPort(currentPort_);
+        std::vector<uint8_t> t = readText(strPtr + 1, mem_.read8(strPtr));
+        int16_t rc = truncateText(t, width, where);
+        if (rc == 1) {
+            mem_.write8(strPtr, static_cast<uint8_t>(t.size()));
+            if (!t.empty()) mem_.writeBytes(strPtr + 1, t.data(), t.size());
+        }
+        mem_.write16(cpu_.a[7], static_cast<uint16_t>(rc));
+        return true;
+    }
+    if (sel == 0x820CFFDEu) {
+        // TruncText(width:2, textPtr:4, VAR length:2, truncWhere:2) -> TruncCode(2)
+        int16_t where    = static_cast<int16_t>(cpu_.pop16());
+        uint32_t lenPtr  = cpu_.pop32() & 0x00FFFFFFu;
+        uint32_t textPtr = cpu_.pop32() & 0x00FFFFFFu;
+        int16_t width    = static_cast<int16_t>(cpu_.pop16());
+        if (!lenPtr || !textPtr) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(-1)); return true; }
+        syncQuickDrawFromPort(currentPort_);
+        std::vector<uint8_t> t = readText(textPtr, static_cast<int16_t>(mem_.read16(lenPtr)));
+        int16_t rc = truncateText(t, width, where);
+        if (rc == 1) {
+            mem_.write16(lenPtr, static_cast<uint16_t>(t.size()));
+            if (!t.empty()) mem_.writeBytes(textPtr, t.data(), t.size());
+        }
+        mem_.write16(cpu_.a[7], static_cast<uint16_t>(rc));
+        return true;
+    }
+    if (sel == 0x8222002Eu) {
+        // PixelToChar(textBuf:4, textLength:4, slop:Fixed, pixelWidth:Fixed, VAR leadingEdge:4,
+        //             VAR widthRemaining:4, styleRunPosition:2, numer:Point, denom:Point) -> short(2)
+        uint32_t denom    = cpu_.pop32();
+        uint32_t numer    = cpu_.pop32();
+        cpu_.pop16(); // styleRunPosition
+        uint32_t remPtr   = cpu_.pop32() & 0x00FFFFFFu;
+        uint32_t edgePtr  = cpu_.pop32() & 0x00FFFFFFu;
+        int32_t pixFix    = static_cast<int32_t>(cpu_.pop32());
+        int32_t slopFix   = static_cast<int32_t>(cpu_.pop32());
+        int32_t len       = static_cast<int32_t>(cpu_.pop32());
+        uint32_t textBuf  = cpu_.pop32();
+        syncQuickDrawFromPort(currentPort_);
+        std::vector<uint8_t> t = readText(textBuf, len);
+        bool leading = true;
+        double rem = -1.0;
+        int off = pixelToChar(t, slopFix / 65536.0, pixFix / 65536.0, scaleOf(numer, denom), leading, rem);
+        if (edgePtr) mem_.write8(edgePtr, leading ? 1 : 0);
+        if (remPtr) mem_.write32(remPtr, static_cast<uint32_t>(static_cast<int32_t>(std::lround(rem * 65536.0))));
+        mem_.write16(cpu_.a[7], static_cast<uint16_t>(off));
+        return true;
+    }
+    if (sel == 0x821C0030u) {
+        // CharToPixel(textBuf:4, textLength:4, slop:Fixed, offset:4, direction:2, styleRunPosition:2,
+        //             numer:Point, denom:Point) -> short(2)
+        uint32_t denom   = cpu_.pop32();
+        uint32_t numer   = cpu_.pop32();
+        cpu_.pop16(); // styleRunPosition
+        cpu_.pop16(); // direction (left-to-right Roman)
+        int32_t offset   = static_cast<int32_t>(cpu_.pop32());
+        int32_t slopFix  = static_cast<int32_t>(cpu_.pop32());
+        int32_t len      = static_cast<int32_t>(cpu_.pop32());
+        uint32_t textBuf = cpu_.pop32();
+        syncQuickDrawFromPort(currentPort_);
+        std::vector<uint8_t> t = readText(textBuf, len);
+        std::vector<double> pos = caretPositions(t, slopFix / 65536.0, scaleOf(numer, denom));
+        size_t idx = static_cast<size_t>(std::clamp<int32_t>(offset, 0, static_cast<int32_t>(t.size())));
+        mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(std::lround(pos[idx]))));
+        return true;
+    }
+    if (sel == 0x820E0014u) {
+        // Pixel2Char(textBuf:4, textLen:2, slop:2, pixelWidth:2, VAR leadingEdge:4) -> short(2)
+        uint32_t edgePtr = cpu_.pop32() & 0x00FFFFFFu;
+        int16_t pixel    = static_cast<int16_t>(cpu_.pop16());
+        int16_t slop     = static_cast<int16_t>(cpu_.pop16());
+        int16_t len      = static_cast<int16_t>(cpu_.pop16());
+        uint32_t textBuf = cpu_.pop32();
+        syncQuickDrawFromPort(currentPort_);
+        std::vector<uint8_t> t = readText(textBuf, len);
+        bool leading = true;
+        double rem = -1.0;
+        int off = pixelToChar(t, slop, pixel, 1.0, leading, rem);
+        if (edgePtr) mem_.write8(edgePtr, leading ? 1 : 0);
+        mem_.write16(cpu_.a[7], static_cast<uint16_t>(off));
+        return true;
+    }
+    if (sel == 0x820C0016u) {
+        // Char2Pixel(textBuf:4, textLen:2, slop:2, offset:2, direction:2) -> short(2)
+        cpu_.pop16(); // direction
+        int16_t offset   = static_cast<int16_t>(cpu_.pop16());
+        int16_t slop     = static_cast<int16_t>(cpu_.pop16());
+        int16_t len      = static_cast<int16_t>(cpu_.pop16());
+        uint32_t textBuf = cpu_.pop32();
+        syncQuickDrawFromPort(currentPort_);
+        std::vector<uint8_t> t = readText(textBuf, len);
+        std::vector<double> pos = caretPositions(t, slop, 1.0);
+        size_t idx = static_cast<size_t>(std::clamp<int>(offset, 0, static_cast<int>(t.size())));
+        mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(std::lround(pos[idx]))));
+        return true;
+    }
+    if (sel == 0x8012001Au || sel == 0xC012001Au || sel == 0x8012FFE2u) {
+        // FindWord / FindWordBreaks / NFindWord(textPtr:4, textLength:2, offset:2, leadingEdge:2,
+        //                                        breaks:4, VAR offsets:OffsetTable[, script:2])
+        if (hasExplicitScript) cpu_.pop16(); // script
+        uint32_t offsPtr = cpu_.pop32() & 0x00FFFFFFu;
+        cpu_.pop32(); // breaks (NIL = default Roman word-break table)
+        bool leading     = (cpu_.pop16() & 0xFF00u) != 0;
+        int16_t offset   = static_cast<int16_t>(cpu_.pop16());
+        int16_t len      = static_cast<int16_t>(cpu_.pop16());
+        uint32_t textPtr = cpu_.pop32();
+        std::vector<uint8_t> t = readText(textPtr, len);
+        auto cls = [](uint8_t ch) -> int {
+            if (std::isalnum(ch) || ch == '_' || (ch >= 0x80u && ch <= 0x9Fu) || ch == 0xA7u ||
+                (ch >= 0xAEu && ch <= 0xAFu) || (ch >= 0xBEu && ch <= 0xBFu) || (ch >= 0xCBu && ch <= 0xCFu) ||
+                (ch >= 0xD8u && ch <= 0xD9u) || (ch >= 0xE5u && ch <= 0xEFu) || (ch >= 0xF1u && ch <= 0xF4u)) return 1; // word
+            if (ch == ' ' || ch == '\t' || ch == 0xCAu) return 2; // blank run
+            return 3; // punctuation / CR: single-character "word"
+        };
+        int n = static_cast<int>(t.size());
+        int start = 0, end = 0;
+        if (n > 0) {
+            int at = leading ? offset : offset - 1;
+            at = std::clamp(at, 0, n - 1);
+            int c = cls(t[static_cast<size_t>(at)]);
+            start = at;
+            end = at + 1;
+            if (c != 3) {
+                while (start > 0 && cls(t[static_cast<size_t>(start - 1)]) == c) start--;
+                while (end < n && cls(t[static_cast<size_t>(end)]) == c) end++;
+            }
+        }
+        if (offsPtr && offsPtr + 12u <= RAM_SIZE) {
+            mem_.write16(offsPtr + 0, static_cast<uint16_t>(start));
+            mem_.write16(offsPtr + 2, static_cast<uint16_t>(end));
+            for (uint32_t k = 4; k < 12; k += 2) mem_.write16(offsPtr + k, 0);
         }
         return true;
     }
@@ -18918,12 +19950,213 @@ void Toolbox::disposeAEDescRecursive(uint32_t h) {
     auto it = aeDescs_.find(key);
     if (it != aeDescs_.end()) {
         auto items = std::move(it->second.items);
+        auto attrs = std::move(it->second.attrs);
         aeDescs_.erase(it);
         for (const auto& item : items) {
             if (item.childHandle) disposeAEDescRecursive(item.childHandle);
         }
+        for (const auto& item : attrs) {
+            if (item.childHandle) disposeAEDescRecursive(item.childHandle);
+        }
     }
     if (key) mem_.disposeHandle(key);
+}
+
+uint32_t Toolbox::cloneAEDescHandle(uint32_t h) {
+    auto it = aeDescs_.find(h & 0x00FFFFFFu);
+    if (it == aeDescs_.end()) return 0;
+    AEDescStore copy = it->second; // copy first: recursive inserts may rehash aeDescs_
+    for (auto& item : copy.items) {
+        if (item.childHandle) item.childHandle = cloneAEDescHandle(item.childHandle);
+    }
+    for (auto& item : copy.attrs) {
+        if (item.childHandle) item.childHandle = cloneAEDescHandle(item.childHandle);
+    }
+    return createAEDescHandle(copy);
+}
+
+bool Toolbox::readAEDescItem(uint32_t descPtr, AEDescItem& out) {
+    out = AEDescItem{};
+    descPtr &= 0x00FFFFFFu;
+    if (!descPtr || descPtr + 8u > RAM_SIZE) return false;
+    out.descType = mem_.read32(descPtr);
+    uint32_t h = mem_.read32(descPtr + 4) & 0x00FFFFFFu;
+    if (!h) return true;
+    auto it = aeDescs_.find(h);
+    if (it != aeDescs_.end()) {
+        if (it->second.isList || it->second.isRecord) {
+            out.childHandle = cloneAEDescHandle(h);
+            return true;
+        }
+        out.data = it->second.rawData;
+        // Honour in-place guest edits of the descriptor's data handle (**dataHandle)
+        uint32_t p = mem_.derefHandle(h);
+        size_t n = out.data.size();
+        if (p && n && p + n <= RAM_SIZE && mem_.getHandleSize(h) >= n) mem_.readBytes(p, out.data.data(), n);
+        return true;
+    }
+    // Guest-built descriptor (dataHandle from NewHandle/PtrToHand): snapshot its bytes
+    if (h >= RAM_SIZE) return true;
+    uint32_t sz = mem_.getHandleSize(h);
+    uint32_t p = mem_.derefHandle(h);
+    if (p && sz && sz <= 0x01000000u && p + sz <= RAM_SIZE) {
+        out.data.resize(sz);
+        mem_.readBytes(p, out.data.data(), sz);
+    }
+    return true;
+}
+
+uint32_t Toolbox::makeAEDescHandleFromItem(const AEDescItem& item) {
+    if (item.childHandle) return cloneAEDescHandle(item.childHandle);
+    AEDescStore s;
+    s.descType = item.descType;
+    s.rawData = item.data;
+    return createAEDescHandle(s);
+}
+
+int16_t Toolbox::dispatchAppleEventDesc(uint32_t aeDescPtr, uint32_t replyDescPtr, uint32_t evClass, uint32_t evID) {
+    // Handler lookup: exact match, then class wildcard, id wildcard, double wildcard (app before system)
+    const uint32_t kWild = fourCC("****");
+    uint32_t proc = 0, refCon = 0;
+    int bestScore = -1;
+    for (const auto& h : aeHandlers_) {
+        bool cm = (h.eventClass == evClass);
+        bool cw = (h.eventClass == kWild);
+        bool im = (h.eventID == evID);
+        bool iw = (h.eventID == kWild);
+        if ((cm || cw) && (im || iw)) {
+            int score = (cm ? 4 : 0) + (im ? 2 : 0) + (!h.isSysHandler ? 1 : 0);
+            if (score > bestScore) { bestScore = score; proc = h.procAddr; refCon = h.refCon; }
+        }
+    }
+    if (bestScore < 0 || proc < 0x000400u || proc >= RAM_SIZE) return -1708; // errAEEventNotHandled
+    uint32_t prevType = aeCurrentEventType_;
+    uint32_t prevH = aeCurrentEventHandle_;
+    if (aeDescPtr && aeDescPtr + 8u <= RAM_SIZE) {
+        aeCurrentEventType_ = mem_.read32(aeDescPtr);
+        aeCurrentEventHandle_ = mem_.read32(aeDescPtr + 4) & 0x00FFFFFFu;
+    }
+    aeDispatchCount_++;
+    int16_t err = invokeAEHandlerProc(proc, aeDescPtr, replyDescPtr, refCon);
+    aeCurrentEventType_ = prevType;
+    aeCurrentEventHandle_ = prevH;
+    return err;
+}
+
+bool Toolbox::coerceAEData(uint32_t fromType, const std::vector<uint8_t>& in,
+                           uint32_t toType, std::vector<uint8_t>& out) {
+    // Built-in AppleEvent Manager coercions: 'shor' <-> 'long' <-> 'magn' <-> 'comp' <-> 'sing' <-> 'doub'
+    // <-> 'TEXT', 'bool' <-> 'shor'/'long'/'TEXT'/'enum'('true'/'fals'), 'enum'/'type'/'keyw'/'prop' <-> 'TEXT'.
+    out.clear();
+    if (toType == fromType || toType == fourCC("****")) { out = in; return true; }
+    enum class K { None, Int, Real, Bool, Text, Code };
+    K kind = K::None;
+    int64_t iv = 0;
+    double rv = 0.0;
+    std::string text;
+    uint32_t code = 0;
+    auto rd = [&](size_t n) -> uint64_t {
+        uint64_t v = 0;
+        for (size_t i = 0; i < n; ++i) v = (v << 8) | in[i];
+        return v;
+    };
+    if (fromType == fourCC("shor") && in.size() >= 2) { kind = K::Int; iv = static_cast<int16_t>(rd(2)); }
+    else if (fromType == fourCC("long") && in.size() >= 4) { kind = K::Int; iv = static_cast<int32_t>(rd(4)); }
+    else if (fromType == fourCC("magn") && in.size() >= 4) { kind = K::Int; iv = static_cast<int64_t>(rd(4)); }
+    else if (fromType == fourCC("comp") && in.size() >= 8) { kind = K::Int; iv = static_cast<int64_t>(rd(8)); }
+    else if (fromType == fourCC("bool") && !in.empty()) { kind = K::Bool; iv = in[0] ? 1 : 0; }
+    else if (fromType == fourCC("true")) { kind = K::Bool; iv = 1; }
+    else if (fromType == fourCC("fals")) { kind = K::Bool; iv = 0; }
+    else if (fromType == fourCC("sing") && in.size() >= 4) {
+        uint32_t b = static_cast<uint32_t>(rd(4)); float f; std::memcpy(&f, &b, 4); kind = K::Real; rv = f;
+    } else if (fromType == fourCC("doub") && in.size() >= 8) {
+        uint64_t b = rd(8); double d; std::memcpy(&d, &b, 8); kind = K::Real; rv = d;
+    } else if (fromType == fourCC("TEXT")) {
+        kind = K::Text; text.assign(in.begin(), in.end());
+    } else if ((fromType == fourCC("enum") || fromType == fourCC("type") || fromType == fourCC("keyw") ||
+                fromType == fourCC("prop")) && in.size() >= 4) {
+        kind = K::Code; code = static_cast<uint32_t>(rd(4));
+        if (code == fourCC("true") || code == fourCC("fals")) { iv = (code == fourCC("true")) ? 1 : 0; }
+    }
+    if (kind == K::None) return false;
+
+    auto trim = [](std::string s) {
+        size_t a = s.find_first_not_of(" \t\r\n");
+        size_t b = s.find_last_not_of(" \t\r\n");
+        return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+    };
+    auto lower = [](std::string s) { for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); return s; };
+    // Numeric view of the source value
+    auto asNumber = [&](double& n, bool& integral) -> bool {
+        if (kind == K::Int) { n = static_cast<double>(iv); integral = true; return true; }
+        if (kind == K::Real) { n = rv; integral = (std::floor(rv) == rv); return std::isfinite(rv); }
+        if (kind == K::Bool) { n = static_cast<double>(iv); integral = true; return true; }
+        if (kind == K::Text) {
+            std::string t = trim(text);
+            if (t.empty()) return false;
+            char* end = nullptr;
+            n = std::strtod(t.c_str(), &end);
+            if (!end || *end != '\0' || !std::isfinite(n)) return false;
+            integral = (std::floor(n) == n);
+            return true;
+        }
+        return false;
+    };
+    auto putBE = [&](uint64_t v, size_t n) {
+        out.resize(n);
+        for (size_t i = 0; i < n; ++i) out[n - 1 - i] = static_cast<uint8_t>(v >> (8 * i));
+    };
+
+    if (toType == fourCC("TEXT")) {
+        std::string s;
+        if (kind == K::Int) s = std::to_string(iv);
+        else if (kind == K::Bool) s = iv ? "true" : "false";
+        else if (kind == K::Real) { char buf[48]; std::snprintf(buf, sizeof(buf), "%.15g", rv); s = buf; }
+        else if (kind == K::Code) { for (int i = 3; i >= 0; --i) s.push_back(static_cast<char>((code >> (8 * i)) & 0xFF)); }
+        else return false;
+        out.assign(s.begin(), s.end());
+        return true;
+    }
+    if (toType == fourCC("bool")) {
+        if (kind == K::Text) {
+            std::string t = lower(trim(text));
+            if (t == "true" || t == "1") iv = 1;
+            else if (t == "false" || t == "0") iv = 0;
+            else return false;
+        } else if (kind == K::Code) {
+            if (code != fourCC("true") && code != fourCC("fals")) return false;
+        } else if (kind == K::Int) {
+            if (iv != 0 && iv != 1) return false;
+        } else if (kind != K::Bool) {
+            return false;
+        }
+        out = {static_cast<uint8_t>(iv ? 1 : 0)};
+        return true;
+    }
+    if (toType == fourCC("enum") || toType == fourCC("type") || toType == fourCC("keyw") || toType == fourCC("prop")) {
+        if (kind == K::Code) { putBE(code, 4); return true; }
+        if (kind == K::Bool && toType == fourCC("enum")) { putBE(iv ? fourCC("true") : fourCC("fals"), 4); return true; }
+        if (kind == K::Text && text.size() == 4) { out.assign(text.begin(), text.end()); return true; }
+        return false;
+    }
+    double n = 0.0;
+    bool integral = false;
+    if (toType == fourCC("shor") || toType == fourCC("long") || toType == fourCC("magn") || toType == fourCC("comp")) {
+        if (kind == K::Code || !asNumber(n, integral)) return false;
+        double r = std::nearbyint(n);
+        if (toType == fourCC("shor")) { if (r < -32768.0 || r > 32767.0) return false; putBE(static_cast<uint16_t>(static_cast<int16_t>(r)), 2); }
+        else if (toType == fourCC("long")) { if (r < -2147483648.0 || r > 2147483647.0) return false; putBE(static_cast<uint32_t>(static_cast<int32_t>(r)), 4); }
+        else if (toType == fourCC("magn")) { if (r < 0.0 || r > 4294967295.0) return false; putBE(static_cast<uint32_t>(r), 4); }
+        else { if (std::fabs(r) > 9.2e18) return false; putBE(static_cast<uint64_t>(static_cast<int64_t>(r)), 8); }
+        return true;
+    }
+    if (toType == fourCC("sing") || toType == fourCC("doub")) {
+        if (kind == K::Code || kind == K::Bool || !asNumber(n, integral)) return false;
+        if (toType == fourCC("sing")) { float f = static_cast<float>(n); uint32_t b; std::memcpy(&b, &f, 4); putBE(b, 4); }
+        else { uint64_t b; std::memcpy(&b, &n, 8); putBE(b, 8); }
+        return true;
+    }
+    return false;
 }
 
 void Toolbox::postAppleEvent(

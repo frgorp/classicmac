@@ -1352,7 +1352,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                                  (!breakpoints_.empty() && breakpoints_.count(curPc) != 0u))) { \
                     hitBreakpoint = true;                                     \
                     lastBreakpointPc = curPc;                                 \
-                    if (curPc == tempBreakpoint_) tempBreakpoint_ = 0u;       \
+                    if (curPc == tempBreakpoint_) { tempBreakpoint_ = 0u; hitTempBreakpoint = true; } \
                     goto loop_done;                                           \
                 }                                                             \
             }                                                                 \
@@ -1413,7 +1413,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                     (!breakpoints_.empty() && breakpoints_.count(curPc) != 0u)) {
                     hitBreakpoint = true;
                     lastBreakpointPc = curPc;
-                    if (curPc == tempBreakpoint_) tempBreakpoint_ = 0u;
+                    if (curPc == tempBreakpoint_) { tempBreakpoint_ = 0u; hitTempBreakpoint = true; }
                     break;
                 }
             }
@@ -2323,6 +2323,7 @@ uint32_t PPCCPU::stepOver(uint32_t maxCycles) {
         if (!yieldRequested && ran == 0u) break;
     }
     tempBreakpoint_ = 0u;
+    hitTempBreakpoint = false; // internal step target, not a user Run-to-Cursor stop
     if ((pc & 0x00FFFFFCu) == target && hitBreakpoint &&
         lastBreakpointPc == target && !hasBreakpoint(target)) {
         hitBreakpoint = false;
@@ -2352,6 +2353,7 @@ uint32_t PPCCPU::stepOut(uint32_t maxCycles) {
         if (!yieldRequested && ran == 0u) break;
     }
     tempBreakpoint_ = 0u;
+    hitTempBreakpoint = false; // internal step target, not a user Run-to-Cursor stop
     if ((pc & 0x00FFFFFCu) == target && hitBreakpoint &&
         lastBreakpointPc == target && !hasBreakpoint(target)) {
         hitBreakpoint = false;
@@ -2362,6 +2364,7 @@ uint32_t PPCCPU::stepOut(uint32_t maxCycles) {
 uint32_t PPCCPU::run(uint32_t maxCycles) {
     yieldRequested = false;
     hitBreakpoint = false;
+    hitTempBreakpoint = false;
     hitWatchpoint = false;
     bool hasDbg = (!breakpoints_.empty() || tempBreakpoint_ != 0u || !watchpoints_.empty() || profilerEnabled_);
     if (hasDbg) {
@@ -2377,6 +2380,7 @@ uint32_t PPCCPU::run(uint32_t maxCycles) {
 uint32_t PPCCPU::runUntil(uint32_t stopPc, uint32_t maxCycles) {
     yieldRequested = false;
     hitBreakpoint = false;
+    hitTempBreakpoint = false;
     hitWatchpoint = false;
     bool hasDbg = (!breakpoints_.empty() || tempBreakpoint_ != 0u || !watchpoints_.empty() || profilerEnabled_);
     if (hasDbg) {

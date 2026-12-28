@@ -4960,6 +4960,154 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.webNeedsRepaint_ = true;
         tb.retI32(1);
     });
+
+    // Inline Find-in-Page bar (Cmd+F / Cmd+G / Cmd+Shift+G)
+    reg("WebFindInPage", [](PPCToolbox& tb) {
+        if (!tb.web_) { tb.retI32(0); return; }
+        std::string q = tb.readCString(tb.argU32(0), 255u);
+        int n = 0;
+        if (q.empty()) tb.web_->clearFind();
+        else           n = tb.web_->findInPage(q);
+        tb.webNeedsRepaint_ = true;
+        tb.retI32(n);
+    });
+    reg("WebFindNext", [](PPCToolbox& tb) {
+        if (!tb.web_) { tb.retI32(-1); return; }
+        tb.web_->findNext();
+        tb.webNeedsRepaint_ = true;
+        tb.retI32(tb.web_->findCurrentIndex());
+    });
+    reg("WebFindPrev", [](PPCToolbox& tb) {
+        if (!tb.web_) { tb.retI32(-1); return; }
+        tb.web_->findPrev();
+        tb.webNeedsRepaint_ = true;
+        tb.retI32(tb.web_->findCurrentIndex());
+    });
+    reg("WebFindClear", [](PPCToolbox& tb) {
+        if (tb.web_) tb.web_->clearFind();
+        tb.webNeedsRepaint_ = true;
+    });
+    reg("WebFindStatusP", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0);
+        std::string s;
+        if (tb.web_ && !tb.web_->findQuery().empty()) {
+            int count = tb.web_->findMatchCount();
+            if (count <= 0) {
+                s = "Not found";
+            } else {
+                char b[48];
+                std::snprintf(b, sizeof(b), "%d of %d", std::max(0, tb.web_->findCurrentIndex()) + 1, count);
+                s = b;
+            }
+        }
+        if (dst) tb.mem_.writePString(dst, s, 40);
+        tb.retI32(static_cast<int32_t>(s.size()));
+    });
+
+    // Bookmarks (Cmd+D, Bookmarks menu, Go -> Bookmarks...)
+    struct BkHelper {
+        static std::string cleanTitle(PPCToolbox& tb) {
+            std::string t = tb.web_ ? tb.web_->pageTitle() : std::string();
+            const std::string kReader = "Reader: ";
+            if (t.compare(0, kReader.size(), kReader) == 0) t.erase(0, kReader.size());
+            std::string u = tb.web_ ? tb.web_->currentUrl() : std::string();
+            if (t.empty() || t == "MacWeb 7.5" || t == u) {
+                if (u == "about:home") t = "MacWeb Home";
+                else if (u == "about:jstest") t = "JS Test";
+                else t = u;
+            }
+            return t;
+        }
+        static std::string menuSafe(std::string t) {
+            // AppendMenu metacharacters (; ^ ! < / ( ) would split or style the item -> neutralize
+            for (char& c : t) {
+                if (c == ';' || c == '^' || c == '!' || c == '<' || c == '/' || c == '(') c = ' ';
+                if (static_cast<unsigned char>(c) < 0x20u) c = ' ';
+            }
+            if (!t.empty() && t[0] == '-') t[0] = ' ';
+            if (t.size() > 40u) t = t.substr(0, 38) + "..";
+            return t.empty() ? std::string("Untitled") : t;
+        }
+    };
+    reg("WebAddBookmark", [](PPCToolbox& tb) {
+        if (!tb.web_) { tb.retI32(-1); return; }
+        std::string url = tb.web_->currentUrl();
+        if (url.empty()) { tb.retI32(-1); return; }
+        for (const auto& bk : tb.webBookmarks_) {
+            if (bk.second == url) {
+                tb.webFlashStatus_ = "Already bookmarked: " + bk.first;
+                tb.webFlashUntilTick_ = tb.ticks_ + 180u;
+                tb.retI32(-1);
+                return;
+            }
+        }
+        std::string title = BkHelper::cleanTitle(tb);
+        tb.webBookmarks_.emplace_back(title, url);
+        tb.webFlashStatus_ = "Bookmarked: " + title;
+        tb.webFlashUntilTick_ = tb.ticks_ + 180u;
+        tb.webNeedsRepaint_ = true;
+        tb.retI32(static_cast<int32_t>(tb.webBookmarks_.size() - 1u));
+    });
+    reg("WebBookmarkCount", [](PPCToolbox& tb) {
+        tb.retI32(static_cast<int32_t>(tb.webBookmarks_.size()));
+    });
+    reg("WebBookmarkTitleP", [](PPCToolbox& tb) {
+        int32_t idx = tb.argI32(0);
+        uint32_t dst = tb.argU32(1);
+        std::string t;
+        if (idx >= 0 && static_cast<size_t>(idx) < tb.webBookmarks_.size()) {
+            t = BkHelper::menuSafe(tb.webBookmarks_[static_cast<size_t>(idx)].first);
+        }
+        if (dst) tb.mem_.writePString(dst, t, 60);
+        tb.retI32(static_cast<int32_t>(t.size()));
+    });
+    reg("WebNavBookmark", [](PPCToolbox& tb) {
+        int32_t idx = tb.argI32(0);
+        if (!tb.web_ || idx < 0 || static_cast<size_t>(idx) >= tb.webBookmarks_.size()) { tb.retI32(0); return; }
+        const std::string& url = tb.webBookmarks_[static_cast<size_t>(idx)].second;
+        auto cit = tb.webCustomPages_.find(url);
+        if (cit != tb.webCustomPages_.end()) tb.web_->loadHtml(url, cit->second, false);
+        else                                  tb.web_->navigate(url);
+        tb.webNeedsRepaint_ = true;
+        tb.retI32(1);
+    });
+    reg("WebShowBookmarks", [](PPCToolbox& tb) {
+        if (!tb.web_) { tb.retI32(0); return; }
+        auto esc = [](const std::string& s) {
+            std::string o;
+            for (char c : s) {
+                if (c == '<') o += "&lt;";
+                else if (c == '>') o += "&gt;";
+                else if (c == '&') o += "&amp;";
+                else if (c == '"') o += "&quot;";
+                else o.push_back(c);
+            }
+            return o;
+        };
+        std::string html =
+            "<!doctype html><html><head><title>Bookmarks</title><style>"
+            "body{font-family:Geneva,Helvetica,sans-serif;margin:24px;background:#fff;color:#111}"
+            "h1{font-size:22px;border-bottom:2px solid #2462ce;padding-bottom:6px}"
+            "ol{line-height:1.9;font-size:15px}a{color:#0040c0}.u{color:#667;font-size:12px}"
+            "</style></head><body><h1>&#9733; MacWeb Bookmarks</h1>";
+        if (tb.webBookmarks_.empty()) {
+            html += "<p>No bookmarks yet. Press <b>Cmd+D</b> on any page to add one.</p>";
+        } else {
+            html += "<ol>";
+            for (const auto& bk : tb.webBookmarks_) {
+                html += "<li><a href=\"" + esc(bk.second) + "\">" + esc(bk.first) + "</a> <span class='u'>" +
+                        esc(bk.second) + "</span></li>";
+            }
+            html += "</ol>";
+        }
+        html += "<p class='u'>" + std::to_string(tb.webBookmarks_.size()) +
+                " bookmark(s) &middot; Cmd+D adds the current page &middot; Bookmarks menu jumps directly</p></body></html>";
+        const std::string url = "about:bookmarks";
+        tb.webCustomPages_[url] = html;
+        tb.web_->loadHtml(url, html, false);
+        tb.webNeedsRepaint_ = true;
+        tb.retI32(1);
+    });
     reg("WebRender", [](PPCToolbox& tb) {
         if (!tb.web_) return;
         uint32_t winPtr = tb.argU32(0);
@@ -5172,7 +5320,9 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("WebGetStatusP", [](PPCToolbox& tb) {
         uint32_t dst = tb.argU32(0);
         std::string s;
-        if (tb.web_) {
+        if (!tb.webFlashStatus_.empty() && tb.ticks_ < tb.webFlashUntilTick_) {
+            s = tb.webFlashStatus_;
+        } else if (tb.web_) {
             if (!tb.web_->hoveredUrl().empty()) {
                 s = "Link: " + tb.web_->hoveredUrl();
             } else if (tb.web_->hasTextSelection()) {
@@ -7491,15 +7641,25 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     });
     reg("SndDoImmediate", handlerTable_["SndDoCommand"]);
     reg("SndChannelStatus", [](PPCToolbox& tb) {
+        // SCStatus (Sound.h): scStartTime@0, scEndTime@4, scCurrentTime@8 (UnsignedFixed),
+        // scChannelBusy@12, scChannelDisposed@13, scChannelPaused@14, scUnused@15 (Boolean),
+        // scChannelAttributes@16 (initMono/initStereo...), scCPULoad@20
         uint32_t ch = tb.argU32(0), statusPtr = tb.argU32(2);
-        if (statusPtr) {
-            tb.mem_.zeroBytes(statusPtr, 24u);
-            int chId = tb.sndChannels_.count(ch) ? tb.sndChannels_[ch] : 0;
-            bool busy = tb.audio_ ? tb.audio_->isChannelBusy(chId) : false;
-            auto dit = tb.doubleBufStreams_.find(ch);
-            if (dit != tb.doubleBufStreams_.end() && dit->second.active) busy = true;
-            tb.mem_.write8(statusPtr + 16u, busy ? 1u : 0u);
+        int16_t len = tb.argI16(1);
+        if (!statusPtr || len < 24) { tb.retI16(-50); return; } // paramErr
+        tb.mem_.zeroBytes(statusPtr, 24u);
+        bool known = tb.sndChannels_.count(ch) != 0u;
+        int chId = known ? tb.sndChannels_[ch] : 0;
+        bool busy = tb.audio_ ? tb.audio_->isChannelBusy(chId) : false;
+        uint32_t attrs = 0x0080u; // initMono
+        auto dit = tb.doubleBufStreams_.find(ch);
+        if (dit != tb.doubleBufStreams_.end()) {
+            if (dit->second.active) busy = true;
+            if (dit->second.numChannels >= 2) attrs = 0x00C0u; // initStereo
         }
+        tb.mem_.write8(statusPtr + 12u, busy ? 1u : 0u);
+        tb.mem_.write8(statusPtr + 13u, known ? 0u : 1u);
+        tb.mem_.write32(statusPtr + 16u, attrs);
         tb.retI16(0);
     });
     reg("SndSoundManagerVersion", [](PPCToolbox& tb) { tb.retU32(0x03208000u); }); // 3.2
@@ -9557,6 +9717,98 @@ void PPCToolbox::registerStdCLibHandlers() {
     reg("difftime", [](PPCToolbox& tb) {
         tb.retF64(static_cast<double>(tb.argU32(0)) - static_cast<double>(tb.argU32(1)));
     });
+
+    // <time.h> calendar conversions. Classic Mac StdCLib time_t = unsigned seconds since 1904-01-01
+    // (matches time() above); struct tm = 9 x 32-bit ints {sec,min,hour,mday,mon,year,wday,yday,isdst}.
+    struct TmHelper {
+        static int64_t macToUnix() { return 2082844800; } // 1904 -> 1970 epoch delta
+        static void writeTm(PPCToolbox& tb, uint32_t p, const std::tm& t) {
+            const int v[9] = {t.tm_sec, t.tm_min, t.tm_hour, t.tm_mday, t.tm_mon,
+                              t.tm_year, t.tm_wday, t.tm_yday, t.tm_isdst};
+            for (int i = 0; i < 9; ++i) tb.mem_.write32(p + static_cast<uint32_t>(i * 4), static_cast<uint32_t>(v[i]));
+        }
+        static std::tm readTm(PPCToolbox& tb, uint32_t p) {
+            std::tm t{};
+            if (!p) return t;
+            auto rd = [&](int i) { return static_cast<int>(static_cast<int32_t>(tb.mem_.read32(p + static_cast<uint32_t>(i * 4)))); };
+            t.tm_sec = rd(0); t.tm_min = rd(1); t.tm_hour = rd(2); t.tm_mday = rd(3); t.tm_mon = rd(4);
+            t.tm_year = rd(5); t.tm_wday = rd(6); t.tm_yday = rd(7); t.tm_isdst = rd(8);
+            return t;
+        }
+        static bool toTm(int64_t unixT, bool local, std::tm& out) {
+            std::time_t tt = static_cast<std::time_t>(unixT);
+#ifdef _WIN32
+            return (local ? localtime_s(&out, &tt) : gmtime_s(&out, &tt)) == 0;
+#else
+            return (local ? localtime_r(&tt, &out) : gmtime_r(&tt, &out)) != nullptr;
+#endif
+        }
+        static uint32_t staticTm(PPCToolbox& tb) {
+            if (!tb.stdcTmPtr_) tb.stdcTmPtr_ = tb.mem_.newPtr(48u, true);
+            return tb.stdcTmPtr_;
+        }
+        static uint32_t ascBuf(PPCToolbox& tb) {
+            if (!tb.stdcAscBufPtr_) tb.stdcAscBufPtr_ = tb.mem_.newPtr(32u, true);
+            return tb.stdcAscBufPtr_;
+        }
+        static std::string asctimeStr(const std::tm& t) {
+            static const char* const kDays[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+            static const char* const kMons[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                                  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+            char b[48];
+            std::snprintf(b, sizeof(b), "%s %s %2d %02d:%02d:%02d %d\n",
+                          kDays[((t.tm_wday % 7) + 7) % 7], kMons[((t.tm_mon % 12) + 12) % 12],
+                          t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, t.tm_year + 1900);
+            return b;
+        }
+        static void convert(PPCToolbox& tb, bool local) {
+            uint32_t tp = tb.argU32(0);
+            if (!tp) { tb.retU32(0u); return; }
+            std::tm t{};
+            if (!toTm(static_cast<int64_t>(tb.mem_.read32(tp)) - macToUnix(), local, t)) { tb.retU32(0u); return; }
+            uint32_t p = staticTm(tb);
+            writeTm(tb, p, t);
+            tb.retU32(p);
+        }
+    };
+    reg("gmtime",    [](PPCToolbox& tb) { TmHelper::convert(tb, false); });
+    reg("localtime", [](PPCToolbox& tb) { TmHelper::convert(tb, true); });
+    reg("mktime", [](PPCToolbox& tb) {
+        uint32_t p = tb.argU32(0);
+        if (!p) { tb.retU32(0xFFFFFFFFu); return; }
+        std::tm t = TmHelper::readTm(tb, p);
+        t.tm_isdst = -1;
+        std::time_t r = std::mktime(&t);
+        if (r == static_cast<std::time_t>(-1)) { tb.retU32(0xFFFFFFFFu); return; }
+        TmHelper::writeTm(tb, p, t); // normalized fields + wday/yday, like ANSI mktime
+        tb.retU32(static_cast<uint32_t>(static_cast<int64_t>(r) + TmHelper::macToUnix()));
+    });
+    reg("strftime", [](PPCToolbox& tb) {
+        uint32_t dst = tb.argU32(0), maxSz = tb.argU32(1);
+        std::string fmt = tb.readCString(tb.argU32(2), 512u);
+        std::tm t = TmHelper::readTm(tb, tb.argU32(3));
+        char buf[1024];
+        size_t cap = std::min<size_t>(sizeof(buf), maxSz);
+        size_t n = (cap > 0u) ? std::strftime(buf, cap, fmt.c_str(), &t) : 0u;
+        if (dst && maxSz > 0u) tb.writeCString(dst, std::string(buf, n), maxSz);
+        tb.retU32(static_cast<uint32_t>(n));
+    });
+    reg("asctime", [](PPCToolbox& tb) {
+        uint32_t p = TmHelper::ascBuf(tb);
+        tb.writeCString(p, TmHelper::asctimeStr(TmHelper::readTm(tb, tb.argU32(0))), 32u);
+        tb.retU32(p);
+    });
+    reg("ctime", [](PPCToolbox& tb) {
+        uint32_t tp = tb.argU32(0);
+        std::tm t{};
+        if (!tp || !TmHelper::toTm(static_cast<int64_t>(tb.mem_.read32(tp)) - TmHelper::macToUnix(), true, t)) {
+            tb.retU32(0u);
+            return;
+        }
+        uint32_t p = TmHelper::ascBuf(tb);
+        tb.writeCString(p, TmHelper::asctimeStr(t), 32u);
+        tb.retU32(p);
+    });
     reg("getenv",   [](PPCToolbox& tb) { tb.retU32(0u); });
     reg("isalpha",  [](PPCToolbox& tb) { tb.retI32(std::isalpha(tb.argI32(0) & 0xFF) ? 1 : 0); });
     reg("isdigit",  [](PPCToolbox& tb) { tb.retI32(std::isdigit(tb.argI32(0) & 0xFF) ? 1 : 0); });
@@ -10182,45 +10434,65 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
         {"qd",               kPEFDataSymbol},    // 67
         {"WebBuildViewSource", kPEFTVectorSymbol}, // 68
         {"WebBuildPageInfo",   kPEFTVectorSymbol}, // 69
+        {"WebFindInPage",      kPEFTVectorSymbol}, // 70
+        {"WebFindNext",        kPEFTVectorSymbol}, // 71
+        {"WebFindPrev",        kPEFTVectorSymbol}, // 72
+        {"WebFindClear",       kPEFTVectorSymbol}, // 73
+        {"WebFindStatusP",     kPEFTVectorSymbol}, // 74
+        {"WebAddBookmark",     kPEFTVectorSymbol}, // 75
+        {"WebBookmarkCount",   kPEFTVectorSymbol}, // 76
+        {"WebBookmarkTitleP",  kPEFTVectorSymbol}, // 77
+        {"WebNavBookmark",     kPEFTVectorSymbol}, // 78
+        {"WebShowBookmarks",   kPEFTVectorSymbol}, // 79
     };
     auto impOff = [](int idx) -> int16_t { return static_cast<int16_t>(8 + idx * 4); };
 
     // 2. Build Data Section (RTOC = section 1 base)
     //   [0..7]:     Main TVector {code=0, toc=0}
-    //   [8..287]:   70 import slots (70 * 4 = 280 B)
-    //   [288..303]: EventRecord (16 B)
-    //   [304..311]: scratch Rect (8 B)
-    //   [312..315]: scratch Point (4 B)
-    //   [316..319]: hitWin ptr (4 B)
-    //   [320..327]: bBox Rect (8 B)
-    //   [332..587]: urlBuf (256 B Pascal string)
-    //   [592..847]: statusBuf (256 B Pascal string)
-    //   [848..903]: RGB16 color constants
-    //   [904..911]: tabCount (4 B), activeTab (4 B)
-    //   [912..2831]: 6 Tab Slots * 320 B each (urlC[256] + titleP[48] + scrollY[4] + readerOn[4] + pad[8])
-    //   [2832..]:   Constant Pascal & C strings
-    constexpr int16_t kEvtOff         = 288;
-    constexpr int16_t kRectOff        = 304;
-    constexpr int16_t kPtOff          = 312;
-    constexpr int16_t kHitWinOff      = 316;
-    constexpr int16_t kBBoxOff        = 320;
-    constexpr int16_t kUrlBufOff      = 332;
-    constexpr int16_t kStBufOff       = 592;
-    constexpr int16_t kRgbBlueOff     = 848;
-    constexpr int16_t kRgbSelBgOff    = 856;
-    constexpr int16_t kRgbBlackOff    = 864;
-    constexpr int16_t kRgbWhiteOff    = 872;
-    constexpr int16_t kRgbTabBgOff    = 880;
-    constexpr int16_t kRgbTabInactOff = 888;
-    constexpr int16_t kRgbReaderOnOff = 896;
-    constexpr int16_t kTabCountOff    = 904;
-    constexpr int16_t kActiveTabOff   = 908;
-    constexpr int16_t kTabSlotsOff    = 912;
+    //   [8..327]:   80 import slots (80 * 4 = 320 B)
+    //   [352..367]: EventRecord (16 B)
+    //   [368..375]: scratch Rect (8 B)
+    //   [376..379]: scratch Point (4 B)
+    //   [380..383]: hitWin ptr (4 B)
+    //   [384..391]: bBox Rect (8 B)
+    //   [396..651]: urlBuf (256 B Pascal string)
+    //   [656..911]: statusBuf (256 B Pascal string)
+    //   [912..967]: RGB16 color constants
+    //   [968..975]: tabCount (4 B), activeTab (4 B)
+    //   [976..2895]: 6 Tab Slots * 320 B each (urlC[256] + titleP[48] + scrollY[4] + readerOn[4] + pad[8])
+    //   [2896..3087]: Find bar (open flag, query, status) + Bookmarks menu handle & title scratch
+    //   [3088..]:   Constant Pascal & C strings
+    constexpr int16_t kEvtOff         = 352;
+    constexpr int16_t kRectOff        = 368;
+    constexpr int16_t kPtOff          = 376;
+    constexpr int16_t kHitWinOff      = 380;
+    constexpr int16_t kBBoxOff        = 384;
+    constexpr int16_t kUrlBufOff      = 396;
+    constexpr int16_t kStBufOff       = 656;
+    constexpr int16_t kRgbBlueOff     = 912;
+    constexpr int16_t kRgbSelBgOff    = 920;
+    constexpr int16_t kRgbBlackOff    = 928;
+    constexpr int16_t kRgbWhiteOff    = 936;
+    constexpr int16_t kRgbTabBgOff    = 944;
+    constexpr int16_t kRgbTabInactOff = 952;
+    constexpr int16_t kRgbReaderOnOff = 960;
+    constexpr int16_t kTabCountOff    = 968;
+    constexpr int16_t kActiveTabOff   = 972;
+    constexpr int16_t kTabSlotsOff    = 976;
     constexpr int16_t kTabStride      = 320;
     constexpr int16_t kMaxTabs        = 6;
     constexpr int16_t kVpTopY         = 65;
+    constexpr int16_t kFindOpenOff    = 2896; // 4 B: inline Find bar visible
+    constexpr int16_t kBkMenuOff      = 2900; // 4 B: Bookmarks MenuHandle
+    constexpr int16_t kFindQueryOff   = 2904; // 64 B Pascal string (max 60 chars + NUL)
+    constexpr int16_t kFindStatusOff  = 2968; // 48 B Pascal string ("3 of 12" / "Not found")
+    constexpr int16_t kBkTitleOff     = 3016; // 64 B Pascal scratch for bookmark menu titles
+    constexpr int16_t kRgbFindBgOff   = 3080; // 8 B Find bar platinum backdrop
+    constexpr int16_t kFindH          = 22;   // Find bar height (sits between viewport and status bar)
+    static_assert(8 + 80 * 4 <= kEvtOff, "import slots overlap EventRecord");
+    static_assert(kTabSlotsOff + kMaxTabs * kTabStride <= kFindOpenOff, "tab slots overlap find state");
 
-    std::vector<uint8_t> data(2832, 0);
+    std::vector<uint8_t> data(3088, 0);
     auto setRGBData = [&](int16_t off, uint8_t r, uint8_t g, uint8_t b) {
         data[static_cast<size_t>(off + 0)] = r; data[static_cast<size_t>(off + 1)] = r;
         data[static_cast<size_t>(off + 2)] = g; data[static_cast<size_t>(off + 3)] = g;
@@ -10233,6 +10505,7 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     setRGBData(kRgbTabBgOff,    0xDCu, 0xDCu, 0xE4u); // Platinum folder-tab strip backdrop
     setRGBData(kRgbTabInactOff, 0xCBu, 0xCBu, 0xD4u); // Inactive folder tab
     setRGBData(kRgbReaderOnOff, 0x24u, 0x62u, 0xCEu); // Active Reader Mode & active tab accent blue
+    setRGBData(kRgbFindBgOff,   0xE6u, 0xE6u, 0xECu); // Find bar platinum
     // Initialize tabCount = 1, activeTab = 0
     data[kTabCountOff + 3] = 1u;
     data[kActiveTabOff + 3] = 0u;
@@ -10259,9 +10532,15 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     int16_t sMFile      = addPStr("File");
     int16_t sMFileIt    = addPStr("New Tab/T;Close Tab/W;-;Home/H;Reload/R;MacRepo/M;-;Quit/Q");
     int16_t sMEdit      = addPStr("Edit");
-    int16_t sMEditIt    = addPStr("Copy/C;Select All/A");
+    int16_t sMEditIt    = addPStr("Copy/C;Select All/A;-;Find.../F;Find Again/G");
     int16_t sMGo        = addPStr("Go");
-    int16_t sMGoIt      = addPStr("Back/[;Forward/];JS Test/K;Console/D;Toggle JS/J;-;Reader Mode;View Page Source/U;Page Info/I");
+    int16_t sMGoIt      = addPStr("Back/[;Forward/];JS Test/K;Console;Toggle JS/J;-;Reader Mode;View Page Source/U;Page Info/I;-;Bookmarks.../B");
+    int16_t sMBk        = addPStr("Bookmarks");
+    int16_t sMBkIt      = addPStr("Add Bookmark/D;Show All Bookmarks;-");
+    int16_t sFindLbl    = addPStr("Find:");
+    int16_t sFindPrev   = addPStr("<");
+    int16_t sFindNext   = addPStr(">");
+    int16_t sFindDone   = addPStr("Done");
 
     int16_t sBBack      = addPStr("<Back");
     int16_t sBFwd       = addPStr("Fwd>");
@@ -10309,6 +10588,16 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
         a.stw(3, 308, 30);                    // slot->readerOn = r3
     };
 
+    // Helper: SetRect(&kRect, 2, kVpTopY, winW - 1, winH - 16 - (findOpen ? kFindH : 0))
+    auto emitVpRect = [&]() {
+        a.lwz(7, kFindOpenOff, 2);
+        a.mulli(7, 7, static_cast<int16_t>(-kFindH));
+        a.add(7, 7, 22);
+        a.addi(7, 7, -16);
+        a.addi(3, 2, kRectOff); a.li(4, 2); a.li(5, kVpTopY); a.addi(6, 21, -1);
+        a.callTVector(impOff(14));
+    };
+
     // Load qdBase -> InitGraf(&qd.thePort), InitFonts, InitWindows, InitMenus, InitCursor
     a.lwz(23, impOff(67), 2);
     a.addi(3, 23, 202);
@@ -10329,6 +10618,22 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     addMenu(129, sMFile,  sMFileIt);
     addMenu(130, sMEdit,  sMEditIt);
     addMenu(131, sMGo,    sMGoIt);
+    addMenu(132, sMBk,    sMBkIt);
+    a.stw(28, kBkMenuOff, 2);             // keep Bookmarks MenuHandle for live AppendMenu
+    // Re-populate Bookmarks menu with any bookmarks saved earlier this session
+    a.callTVector(impOff(76));            // WebBookmarkCount() -> r3
+    a.mr(16, 3);
+    a.li(15, 0);
+    a.label("bk_init_loop");
+    a.cmpw(15, 16);
+    a.bge("bk_init_done");
+    a.mr(3, 15); a.addi(4, 2, kBkTitleOff);
+    a.callTVector(impOff(77));            // WebBookmarkTitleP(i, &title)
+    a.lwz(3, kBkMenuOff, 2); a.addi(4, 2, kBkTitleOff);
+    a.callTVector(impOff(6));             // AppendMenu(bkMenu, title)
+    a.addi(15, 15, 1);
+    a.b("bk_init_loop");
+    a.label("bk_init_done");
     a.callTVector(impOff(8)); // DrawMenuBar
 
     // Read screen dimensions from qd.screenBits.bounds (+86 top, +88 left, +90 bottom, +92 right)
@@ -10377,9 +10682,8 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     // Keep active PPC RAM tab slot synced with live WebEngine URL/Title/ScrollY/Reader state!
     emitSyncActiveTab();
 
-    // Render LiteHTML + QuickJS + Selection + Scrollbar into viewport (2, kVpTopY, winW - 1, winH - 16)
-    a.addi(3, 2, kRectOff); a.li(4, 2); a.li(5, kVpTopY); a.addi(6, 21, -1); a.addi(7, 22, -16);
-    a.callTVector(impOff(14));
+    // Render LiteHTML + QuickJS + Selection + Scrollbar into viewport (2, kVpTopY, winW - 1, winH - 16 [- kFindH])
+    emitVpRect();
     a.mr(3, 20); a.addi(4, 2, kRectOff); a.li(5, 1);
     a.callTVector(impOff(37)); // WebRender(winPtr, &vpRect, 1)
 
@@ -10396,6 +10700,70 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     // Classic bottom-right 16x16 Grow Box + aligned status/scrollbar dividers!
     a.mr(3, 20);
     a.callTVector(impOff(23)); // DrawGrowIcon(winPtr)
+
+    // =========================================================================
+    // INLINE FIND-IN-PAGE BAR (y = winH-38 .. winH-16): Find: [query] < > Done  "3 of 12"
+    // =========================================================================
+    a.lwz(3, kFindOpenOff, 2);
+    a.cmpwi(3, 0);
+    a.beq("fb_draw_done");
+    a.addi(3, 2, kRgbFindBgOff); a.callTVector(impOff(53));
+    a.addi(3, 2, kRectOff); a.li(4, 0); a.addi(5, 22, -38); a.mr(6, 21); a.addi(7, 22, -16);
+    a.callTVector(impOff(14));
+    a.addi(3, 2, kRectOff); a.callTVector(impOff(56));     // PaintRect platinum strip
+    a.addi(3, 2, kRgbBlackOff); a.callTVector(impOff(53));
+    a.li(3, 0); a.addi(4, 22, -38); a.callTVector(impOff(18));
+    a.mr(3, 21); a.addi(4, 22, -38); a.callTVector(impOff(19)); // top divider
+    a.li(3, 0); a.addi(4, 22, -17); a.callTVector(impOff(18));
+    a.mr(3, 21); a.addi(4, 22, -17); a.callTVector(impOff(19)); // bottom divider
+    a.li(3, 8); a.addi(4, 22, -23); a.callTVector(impOff(18));
+    a.addi(3, 2, sFindLbl); a.callTVector(impOff(22));      // "Find:"
+    // Query text field (44, winH-35, 334, winH-19)
+    a.addi(3, 2, kRgbWhiteOff); a.callTVector(impOff(53));
+    a.addi(3, 2, kRectOff); a.li(4, 44); a.addi(5, 22, -35); a.li(6, 334); a.addi(7, 22, -19);
+    a.callTVector(impOff(14));
+    a.addi(3, 2, kRectOff); a.callTVector(impOff(56));
+    a.cmpwi(24, 0);
+    a.bne("fb_field_unfocused");
+    a.addi(3, 2, kRgbBlueOff); a.callTVector(impOff(53));   // focused: 2px blue focus ring
+    a.li(3, 2); a.li(4, 2); a.callTVector(impOff(55));
+    a.addi(3, 2, kRectOff); a.callTVector(impOff(16));
+    a.li(3, 1); a.li(4, 1); a.callTVector(impOff(55));
+    a.b("fb_field_text");
+    a.label("fb_field_unfocused");
+    a.addi(3, 2, kRgbBlackOff); a.callTVector(impOff(53));
+    a.addi(3, 2, kRectOff); a.callTVector(impOff(16));
+    a.label("fb_field_text");
+    a.addi(3, 2, kRgbBlackOff); a.callTVector(impOff(53));
+    a.li(3, 49); a.addi(4, 22, -23); a.callTVector(impOff(18));
+    a.addi(3, 2, kFindQueryOff); a.callTVector(impOff(22));  // query text
+    a.cmpwi(24, 0);
+    a.bne("fb_no_caret");
+    a.addi(3, 2, kFindQueryOff); a.callTVector(impOff(52));  // StringWidth(query)
+    a.addi(28, 3, 50);
+    a.cmpwi(28, 330); a.ble("fb_caret_ok"); a.li(28, 330); a.label("fb_caret_ok");
+    a.mr(3, 28); a.addi(4, 22, -33); a.callTVector(impOff(18));
+    a.mr(3, 28); a.addi(4, 22, -21); a.callTVector(impOff(19)); // caret
+    a.label("fb_no_caret");
+    // Prev / Next / Done buttons
+    struct FBtn { int16_t l, r, lblOff; };
+    const FBtn fbtns[3] = {{340, 362, sFindPrev}, {366, 388, sFindNext}, {394, 440, sFindDone}};
+    for (const auto& fb : fbtns) {
+        a.addi(3, 2, kRectOff); a.li(4, fb.l); a.addi(5, 22, -35); a.li(6, fb.r); a.addi(7, 22, -19);
+        a.callTVector(impOff(14));
+        a.addi(3, 2, kRgbWhiteOff); a.callTVector(impOff(53));
+        a.addi(3, 2, kRectOff); a.li(4, 6); a.li(5, 6); a.callTVector(impOff(65)); // PaintRoundRect
+        a.addi(3, 2, kRgbBlackOff); a.callTVector(impOff(53));
+        a.addi(3, 2, kRectOff); a.li(4, 6); a.li(5, 6); a.callTVector(impOff(17)); // FrameRoundRect
+        a.li(3, static_cast<int16_t>(fb.l + 8)); a.addi(4, 22, -23);
+        a.callTVector(impOff(18));
+        a.addi(3, 2, fb.lblOff); a.callTVector(impOff(22));
+    }
+    // Live match status ("3 of 12" / "Not found")
+    a.addi(3, 2, kFindStatusOff); a.callTVector(impOff(74)); // WebFindStatusP
+    a.li(3, 452); a.addi(4, 22, -23); a.callTVector(impOff(18));
+    a.addi(3, 2, kFindStatusOff); a.callTVector(impOff(22));
+    a.label("fb_draw_done");
 
     // Erase & paint edge-to-edge top toolbar area (0, 0, winW, 42) cleanly over top of divider
     a.addi(3, 2, kRectOff); a.li(4, 0); a.li(5, 0); a.mr(6, 21); a.li(7, 42);
@@ -10657,6 +11025,8 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.beq("cmd_not_shift_r");
     a.cmpwi(28, 'r'); a.beq("act_reader");
     a.cmpwi(28, 'R'); a.beq("act_reader");
+    a.cmpwi(28, 'g'); a.beq("act_find_prev"); // Cmd+Shift+G: Find Previous
+    a.cmpwi(28, 'G'); a.beq("act_find_prev");
     a.label("cmd_not_shift_r");
     // Cmd+L: focus & highlight URL bar (classic browser shortcut!)
     a.cmpwi(28, 'l'); a.beq("cmd_focus_url");
@@ -10808,6 +11178,37 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.b("redraw");
 
     a.label("key_not_url");
+    // Inline Find bar captures typing while open (Return = next, Shift+Return = prev, Esc = close)
+    a.lwz(3, kFindOpenOff, 2);
+    a.cmpwi(3, 0);
+    a.beq("key_web");
+    a.cmpwi(28, 13);  a.beq("find_ret");
+    a.cmpwi(28, 3);   a.beq("find_ret");
+    a.cmpwi(28, 27);  a.beq("act_find_close");
+    a.cmpwi(28, 8);   a.beq("find_bs");
+    a.cmpwi(28, 127); a.beq("find_bs");
+    a.cmpwi(28, 32);  a.blt("key_web");
+    a.cmpwi(28, 126); a.bgt("key_web");
+    a.lbz(5, kFindQueryOff, 2);
+    a.cmpwi(5, 60); a.bge("ev_loop");
+    a.addi(4, 2, static_cast<int16_t>(kFindQueryOff + 1));
+    a.stbx(28, 4, 5);
+    a.addi(5, 5, 1);
+    a.stb(5, kFindQueryOff, 2);
+    a.b("find_research");
+    a.label("find_bs");
+    a.lbz(5, kFindQueryOff, 2);
+    a.cmpwi(5, 0); a.ble("ev_loop");
+    a.addi(5, 5, -1);
+    a.stb(5, kFindQueryOff, 2);
+    a.b("find_research");
+    a.label("find_ret");
+    a.andi_(3, 29, 0x0200u);
+    a.cmpwi(3, 0);
+    a.bne("act_find_prev");
+    a.b("act_find_next");
+
+    a.label("key_web");
     // Forward key to focused HTML <input>/<textarea> via WebKey first!
     a.mr(3, 28); a.mr(4, 29);
     a.callTVector(impOff(39)); // WebKey
@@ -10932,14 +11333,35 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
 
     // Web Viewport click / text selection / scrollbar drag!
     a.label("click_viewport");
+    // Inline Find bar row (winH-38 <= localY < winH-16) when open
+    a.lwz(3, kFindOpenOff, 2);
+    a.cmpwi(3, 0);
+    a.beq("click_vp_main");
+    a.addi(4, 22, -38);
+    a.cmpw(30, 4);
+    a.blt("click_vp_main");
+    a.addi(4, 22, -16);
+    a.cmpw(30, 4);
+    a.bge("ev_loop");
+    a.cmpwi(24, 0);
+    a.beq("click_fb_hit");
+    a.li(24, 0);
+    a.li(18, 0);
+    a.li(3, 0); a.callTVector(impOff(51)); // WebSetUrlFocus(0) -> Find field takes focus
+    a.label("click_fb_hit");
+    a.cmpwi(29, 338); a.blt("redraw");
+    a.cmpwi(29, 364); a.blt("act_find_prev");
+    a.cmpwi(29, 390); a.blt("act_find_next");
+    a.cmpwi(29, 444); a.blt("act_find_close");
+    a.b("redraw");
+    a.label("click_vp_main");
     a.cmpwi(24, 0);
     a.beq("click_vp_do");
     a.li(24, 0);
     a.li(18, 0);
     a.li(3, 0); a.callTVector(impOff(51)); // WebSetUrlFocus(0)
     a.label("click_vp_do");
-    a.addi(3, 2, kRectOff); a.li(4, 2); a.li(5, kVpTopY); a.addi(6, 21, -1); a.addi(7, 22, -16);
-    a.callTVector(impOff(14)); // SetRect(&vpRect)
+    emitVpRect(); // SetRect(&vpRect) honoring the Find bar
     a.mr(3, 29); a.mr(4, 30); a.addi(5, 2, kRectOff); a.li(6, 0);
     a.callTVector(impOff(38)); // WebClick(localX, localY, &vpRect, 0)
     a.b("redraw");
@@ -10960,6 +11382,7 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.cmpwi(29, 129); a.beq("m_file");
     a.cmpwi(29, 130); a.beq("m_edit");
     a.cmpwi(29, 131); a.beq("m_go");
+    a.cmpwi(29, 132); a.beq("m_bk");
     a.b("ev_loop");
 
     a.label("m_file");
@@ -10974,7 +11397,17 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.label("m_edit");
     a.cmpwi(30, 1); a.beq("act_copy");
     a.cmpwi(30, 2); a.beq("act_selall");
+    a.cmpwi(30, 4); a.beq("act_find_open");
+    a.cmpwi(30, 5); a.beq("act_find_next");
     a.b("ev_loop");
+
+    a.label("m_bk");
+    a.cmpwi(30, 1); a.beq("act_bk_add");
+    a.cmpwi(30, 2); a.beq("act_bk_show");
+    a.cmpwi(30, 4); a.blt("ev_loop");
+    a.addi(3, 30, -4);                     // bookmark index = item - 4
+    a.callTVector(impOff(78));             // WebNavBookmark(idx)
+    a.b("redraw");
 
     a.label("m_go");
     a.cmpwi(30, 1); a.beq("act_back");
@@ -10985,6 +11418,7 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.cmpwi(30, 7); a.beq("act_reader");
     a.cmpwi(30, 8); a.beq("act_viewsrc");
     a.cmpwi(30, 9); a.beq("act_pageinfo");
+    a.cmpwi(30, 11); a.beq("act_bk_show");
     a.b("ev_loop");
 
     // Window Management (GoAway, DragWindow w/ live XOR frame, GrowWindow, ZoomWindow)
@@ -11080,6 +11514,62 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     };
     emitOpenGeneratedTab("act_viewsrc", 68);
     emitOpenGeneratedTab("act_pageinfo", 69);
+    emitOpenGeneratedTab("act_bk_show", 79);  // Go -> Bookmarks... (about:bookmarks page)
+
+    // Bookmarks: Cmd+D adds current page + appends it live to the Bookmarks menu
+    a.label("act_bk_add");
+    a.callTVector(impOff(75));             // WebAddBookmark() -> new index or -1 (duplicate)
+    a.cmpwi(3, 0);
+    a.blt("redraw");
+    a.addi(4, 2, kBkTitleOff);
+    a.callTVector(impOff(77));             // WebBookmarkTitleP(idx, &title)
+    a.lwz(3, kBkMenuOff, 2); a.addi(4, 2, kBkTitleOff);
+    a.callTVector(impOff(6));              // AppendMenu(bkMenu, title)
+    a.b("redraw");
+
+    // Inline Find-in-Page actions
+    a.label("act_find_open");
+    a.li(3, 1);
+    a.stw(3, kFindOpenOff, 2);
+    a.cmpwi(24, 0);
+    a.beq("find_research");
+    a.li(24, 0);
+    a.li(18, 0);
+    a.li(3, 0); a.callTVector(impOff(51)); // WebSetUrlFocus(0) -> Find field takes keyboard focus
+    a.label("find_research");
+    a.lbz(5, kFindQueryOff, 2);
+    a.addi(4, 2, static_cast<int16_t>(kFindQueryOff + 1));
+    a.li(6, 0);
+    a.stbx(6, 4, 5);                       // NUL-terminate query
+    a.addi(3, 2, static_cast<int16_t>(kFindQueryOff + 1));
+    a.callTVector(impOff(70));             // WebFindInPage(query) (empty query clears highlights)
+    a.b("redraw");
+
+    a.label("act_find_next");
+    a.lwz(3, kFindOpenOff, 2);
+    a.cmpwi(3, 0);
+    a.beq("act_find_open");
+    a.lbz(3, kFindQueryOff, 2);
+    a.cmpwi(3, 0);
+    a.beq("redraw");
+    a.callTVector(impOff(71));             // WebFindNext()
+    a.b("redraw");
+
+    a.label("act_find_prev");
+    a.lwz(3, kFindOpenOff, 2);
+    a.cmpwi(3, 0);
+    a.beq("act_find_open");
+    a.lbz(3, kFindQueryOff, 2);
+    a.cmpwi(3, 0);
+    a.beq("redraw");
+    a.callTVector(impOff(72));             // WebFindPrev()
+    a.b("redraw");
+
+    a.label("act_find_close");
+    a.li(3, 0);
+    a.stw(3, kFindOpenOff, 2);
+    a.callTVector(impOff(73));             // WebFindClear()
+    a.b("redraw");
 
     // Switch to tab index in r3
     a.label("switch_tab_r3");

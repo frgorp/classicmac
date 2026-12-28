@@ -51,6 +51,10 @@ struct EmulatorConfig {
     // [bookmarks] (Embedded MacWeb 7.5 Bookmarks: {title, url})
     std::vector<std::pair<std::string, std::string>> bookmarks;
 
+    // [screensaver] (Classic Mac Screen Saver: "paper_planes" | "starfield" | "bouncing_macs")
+    std::string screensaver_mode = "paper_planes";
+    int screensaver_timeout_min = 0; // 0 = Never (manual Special -> Start Screen Saver only)
+
     // [cpu]
     bool turboSpeed = true;
     std::string cpuArch = "auto"; // "auto" | "ppc" | "68k"

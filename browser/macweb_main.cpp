@@ -58,6 +58,7 @@ static void printUsage(const char* argv0) {
     std::printf("  --play-video             Start playback of first <video> and wait for decoded frames\n");
     std::printf("  --widgets toolbox|flat   Select UI widget framework adapter at startup\n");
     std::printf("  --mono                   Start in 1-bit Classic Monochrome mode\n");
+    std::printf("  --dark                   Prefer dark color scheme (prefers-color-scheme: dark, light-dark())\n");
     std::printf("  --classic-res            Start in Classic 512x342 resolution (default: 1024x684 Hi-Res)\n");
     std::printf("  --no-js                  Disable embedded QuickJS JavaScript engine\n");
     std::printf("  --help                   Show this help message\n");
@@ -529,6 +530,7 @@ int main(int argc, char** argv) {
     bool colorMode = true;
     bool hiRes = true;
     bool jsEnabled = true;
+    bool preferDark = false;
     std::string startUrl = "about:home";
     std::string screenshotPath;
     bool showChromeInHeadless = false;
@@ -635,6 +637,8 @@ int main(int argc, char** argv) {
             hiRes = false;
         } else if (arg == "--no-js") {
             jsEnabled = false;
+        } else if (arg == "--dark") {
+            preferDark = true;
         } else if (!arg.empty() && arg[0] != '-') {
             startUrl = arg;
         }
@@ -656,6 +660,7 @@ int main(int argc, char** argv) {
 
         mac::WebEngine web(qd);
         web.setJsEnabled(jsEnabled);
+        web.setPrefersDarkMode(preferDark);
         web.setWidgetBackend(startWidgets);
 
         const int TOOLBAR_H = 48;
@@ -782,6 +787,7 @@ int main(int argc, char** argv) {
 
     mac::WebEngine web(qd);
     web.setJsEnabled(jsEnabled);
+    web.setPrefersDarkMode(preferDark);
     web.setWidgetBackend(startWidgets);
 
     SDL_AudioDeviceID audioDev = 0;

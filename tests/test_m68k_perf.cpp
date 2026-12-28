@@ -929,7 +929,11 @@ TEST(M68kPerfTest, BreakpointsWatchpointsAndZeroOverheadWhenEmpty) {
     EXPECT_EQ(cpu.pc, bpAddr);
     EXPECT_EQ(cpu.d[0], 1u); // Executed MOVEQ + MOVE.L, paused BEFORE ADDQ #5!
 
-    // Resuming from bpAddr steps past bpAddr and runs cleanly to STOP!
+    // Resuming from bpAddr steps past bpAddr and runs cleanly to STOP (after the debugger acknowledges
+    // the stop -- an unacknowledged stop holds position so host frame loops can't slip past it)!
+    EXPECT_EQ(cpu.run(100), 0);
+    EXPECT_EQ(cpu.pc, bpAddr);
+    cpu.hitBreakpoint = false;
     cpu.run(100);
     EXPECT_FALSE(cpu.hitBreakpoint);
     EXPECT_TRUE(cpu.halted);
@@ -1054,6 +1058,82 @@ TEST(M68kPerfTest, Mc68020BitfieldsCasAndTrapcc) {
     EXPECT_EQ(cpu.d[5] & 0xFFFFu, 0x1234u);            // CAS.W loaded current mem into Dc!
     EXPECT_EQ(mem.read8(dataAddr + 10u), 0xA5u);       // CAS.B matched -> updated!
     EXPECT_EQ(cpu.trapccCount, 2u);                    // TRAPEQ.W + TRAPT fired; TRAPNE.L did not!
+}
+
+// Sprint 12: 68000 Debugger "Run to Cursor" one-shot temporary breakpoint
+TEST(M68kPerfTest, M68kRunToCursorTemporaryBreakpoint) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    // Program: loop 5x adding 3 to D0, then ADDQ #1, then STOP
+    //   +0:  MOVEQ #0, D0        (0x7000)
+    //   +2:  MOVEQ #4, D1        (0x7204)
+    //   +4:  ADDQ.L #3, D0       (0x5680)   <-- loop body
+    //   +6:  DBRA D1, -4         (0x51C9 FFFC)
+    //   +10: ADDQ.L #1, D0       (0x5280)   <-- Run-to-Cursor target
+    //   +12: ADDQ.L #2, D0       (0x5480)
+    //   +14: STOP #$2700
+    uint32_t base = 0x040C00u, pc = base;
+    emit16(mem, pc, 0x7000);
+    emit16(mem, pc, 0x7204);
+    uint32_t loopAddr = pc;
+    emit16(mem, pc, 0x5680);
+    emit16(mem, pc, 0x51C9); emit16(mem, pc, 0xFFFC);
+    uint32_t target = pc;
+    emit16(mem, pc, 0x5280);
+    emit16(mem, pc, 0x5480);
+    emitStop(mem, pc);
+
+    // 1. Unset: zero-overhead fast path, no stop
+    EXPECT_EQ(cpu.tempBreakpoint(), 0u);
+    cpu.pc = base;
+    cpu.halted = false;
+    cpu.run(200);
+    EXPECT_TRUE(cpu.halted);
+    EXPECT_EQ(cpu.d[0], 18u); // 5*3 + 1 + 2
+    EXPECT_FALSE(cpu.hitBreakpoint);
+
+    // 2. Run to Cursor stops exactly BEFORE the target, after the full loop, and auto-clears
+    cpu.pc = base;
+    cpu.halted = false;
+    cpu.d[0] = 0u;
+    cpu.setTempBreakpoint(target);
+    EXPECT_EQ(cpu.tempBreakpoint(), target);
+    cpu.run(200);
+    EXPECT_TRUE(cpu.hitBreakpoint);
+    EXPECT_TRUE(cpu.hitTempBreakpoint);
+    EXPECT_EQ(cpu.lastBreakpointPc, target);
+    EXPECT_EQ(cpu.pc & 0x00FFFFFFu, target);
+    EXPECT_EQ(cpu.d[0], 15u);
+    EXPECT_EQ(cpu.tempBreakpoint(), 0u);   // one-shot!
+    EXPECT_FALSE(cpu.halted);
+
+    // 3. Unacknowledged stop holds position; after acknowledging, resume runs to completion
+    EXPECT_EQ(cpu.run(200), 0);
+    EXPECT_EQ(cpu.pc & 0x00FFFFFFu, target);
+    cpu.hitBreakpoint = false;
+    cpu.hitTempBreakpoint = false;
+    cpu.run(200);
+    EXPECT_FALSE(cpu.hitBreakpoint);
+    EXPECT_FALSE(cpu.hitTempBreakpoint);
+    EXPECT_TRUE(cpu.halted);
+    EXPECT_EQ(cpu.d[0], 18u);
+    EXPECT_TRUE(cpu.breakpoints().empty());
+
+    // 4. Run to Cursor on a loop-body address stops on the FIRST arrival (not the starting PC)
+    cpu.pc = loopAddr;
+    cpu.halted = false;
+    cpu.d[0] = 0u;
+    cpu.d[1] = 2u;
+    cpu.setTempBreakpoint(loopAddr);
+    cpu.run(200);
+    EXPECT_TRUE(cpu.hitTempBreakpoint);
+    EXPECT_EQ(cpu.pc & 0x00FFFFFFu, loopAddr);
+    EXPECT_EQ(cpu.d[0], 3u); // executed the body exactly once before re-arriving
+
+    // 5. clearBreakpoints() also cancels a pending Run to Cursor
+    cpu.setTempBreakpoint(target);
+    cpu.clearBreakpoints();
+    EXPECT_EQ(cpu.tempBreakpoint(), 0u);
 }
 
 } // namespace

@@ -627,6 +627,9 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
         }
     }
     desktop_.reset(opts_.fastBoot);
+    // Classic Mac Screen Saver preferences ([screensaver] in classicmac.ini; defaults when absent)
+    desktop_.setScreenSaverModeById(cfg.screensaver_mode);
+    desktop_.setScreenSaverTimeoutMin(cfg.screensaver_timeout_min);
 
     // Apply arbitrary configured or --res WxH dynamic resolution on startup
     if (opts_.cliSetDisplayRes && opts_.displayWidth >= 512 && opts_.displayHeight >= 342) {
@@ -1256,6 +1259,10 @@ void ClassicMacApp::saveConfigNow(bool showNotice) {
     cfg.fastBoot = opts_.fastBoot;
     cfg.hostVolumeDir = hostVolumeDir_;
     cfg.hostVolumeName = hostVolumeName_;
+    if (const char* ssId = MacDesktop::screenSaverModeId(desktop_.screenSaverMode())) {
+        cfg.screensaver_mode = ssId;
+    }
+    cfg.screensaver_timeout_min = desktop_.screenSaverTimeoutMin();
 
     if (cfg.saveToFile(configPath_)) {
         if (showNotice) alertMsg_ = "Saved settings to " + configPath_;
@@ -1287,6 +1294,116 @@ void ClassicMacApp::triggerSaveScreenshot() {
     std::strncpy(fileModalPath_, "classicmac.png", sizeof(fileModalPath_) - 1);
     fileModalError_.clear();
     showFileModal_ = true;
+}
+
+std::string ClassicMacApp::build68kTraceReport() {
+    std::string rep;
+    char b[320];
+    std::snprintf(b, sizeof(b),
+                  "ClassicMac 68000 Debugger Trace Export\n"
+                  "======================================\n"
+                  "App: %s\nPC=$%06X  SR=$%04X  USP=$%06X  SSP=$%06X  Instrs=%llu\nError: %s\n\n",
+                  tb_.currentAppName().c_str(), cpu_.pc & 0x00FFFFFFu, cpu_.sr,
+                  cpu_.usp & 0x00FFFFFFu, cpu_.ssp & 0x00FFFFFFu,
+                  static_cast<unsigned long long>(cpu_.totalInstructions),
+                  cpu_.lastError.empty() ? "(none)" : cpu_.lastError.c_str());
+    rep += b;
+    rep += "Registers:\n";
+    for (int i = 0; i < 8; ++i) {
+        std::snprintf(b, sizeof(b), "  D%d=$%08X   A%d=$%08X\n", i, cpu_.d[i], i, cpu_.a[i]);
+        rep += b;
+    }
+    rep += "\nDisassembly @ PC:\n";
+    uint32_t dpc = cpu_.pc & 0x00FFFFFEu;
+    for (int i = 0; i < 16 && dpc < ROM_BASE + ROM_SIZE - 4; ++i) {
+        uint32_t nextPc = dpc + 2;
+        std::string ins = cpu_.disassemble(dpc, &nextPc);
+        std::snprintf(b, sizeof(b), "%s $%06X: %s%s\n", i == 0 ? ">" : " ", dpc, ins.c_str(),
+                      cpu_.hasBreakpoint(dpc) ? "   [BP]" : "");
+        rep += b;
+        dpc = (nextPc > dpc) ? nextPc : (dpc + 2);
+    }
+    rep += "\nRecent instruction trace (oldest -> newest):\n" + cpu_.formatRecentTrace(16) + "\n";
+    rep += "\nToolbox trap log (most recent first):\n";
+    const auto& tlog = tb_.trapLog();
+    int shown = 0;
+    for (auto it = tlog.rbegin(); it != tlog.rend() && shown < 64; ++it, ++shown) {
+        std::snprintf(b, sizeof(b), "  $%06X [$%04X] %-24s x%-4u %s\n", it->pc & 0x00FFFFFFu, it->trap,
+                      it->name.c_str(), it->count, it->detail.c_str());
+        rep += b;
+    }
+    rep += "\n" + tb_.formatCrashDiagnostics() + "\n";
+    return rep;
+}
+
+std::string ClassicMacApp::buildPPCTraceReport() {
+    PPCCPU& ppc = desktop_.ppcCpu();
+    PPCToolbox& ppcTb = desktop_.ppcToolbox();
+    std::string rep;
+    char b[320];
+    std::snprintf(b, sizeof(b),
+                  "ClassicMac PowerPC Debugger Trace Export\n"
+                  "========================================\n"
+                  "App: %s\nPC=$%08X  LR=$%08X  CTR=$%08X  CR=$%08X  XER=$%08X  FPSCR=$%08X  MSR=$%08X\n"
+                  "Instrs=%llu  Error: %s\n\n",
+                  ppcTb.currentAppName().c_str(), ppc.pc, ppc.lr, ppc.ctr, ppc.cr, ppc.xer, ppc.fpscr, ppc.msr,
+                  static_cast<unsigned long long>(ppc.totalInstructions),
+                  ppc.lastError.empty() ? "(none)" : ppc.lastError.c_str());
+    rep += b;
+    rep += "GPRs:\n";
+    for (int i = 0; i < 16; ++i) {
+        std::snprintf(b, sizeof(b), "  r%-2d=$%08X   r%-2d=$%08X\n", i, ppc.gpr[i], i + 16, ppc.gpr[i + 16]);
+        rep += b;
+    }
+    rep += "FPRs:\n";
+    for (int i = 0; i < 32; i += 2) {
+        std::snprintf(b, sizeof(b), "  f%-2d=%-16.9g [$%016llX]   f%-2d=%-16.9g [$%016llX]\n",
+                      i, ppc.fpr[i], static_cast<unsigned long long>(ppc.fprBits(static_cast<uint32_t>(i))),
+                      i + 1, ppc.fpr[i + 1], static_cast<unsigned long long>(ppc.fprBits(static_cast<uint32_t>(i + 1))));
+        rep += b;
+    }
+    rep += "\nDisassembly @ PC:\n";
+    uint32_t curPc = ppc.pc & 0x00FFFFFCu;
+    uint32_t start = (curPc >= 16u) ? (curPc - 16u) : 0u;
+    for (int i = 0; i < 16; ++i) {
+        uint32_t addr = start + static_cast<uint32_t>(i * 4);
+        if (addr >= ROM_BASE + ROM_SIZE - 4u) break;
+        uint32_t w = mem_.read32(addr);
+        std::snprintf(b, sizeof(b), "%s $%06X: %08X  %s%s\n", addr == curPc ? ">" : " ", addr, w,
+                      PPCCPU::disassemble(w, addr).c_str(), ppc.hasBreakpoint(addr) ? "   [BP]" : "");
+        rep += b;
+    }
+    rep += "\nRecent instruction trace:\n" + ppc.formatRecentTrace(32) + "\n";
+    rep += "\nCFM import call log (most recent first):\n";
+    const auto& clog = ppcTb.callLog();
+    int shown = 0;
+    for (auto it = clog.rbegin(); it != clog.rend() && shown < 64; ++it, ++shown) {
+        std::snprintf(b, sizeof(b), "  PC=$%08X LR=$%08X %s::%s x%u%s\n", it->pc, it->lr, it->library.c_str(),
+                      it->symbol.c_str(), it->count, it->idle ? " (idle)" : "");
+        rep += b;
+    }
+    rep += "\n" + ppcTb.formatDiagnostics() + "\n";
+    return rep;
+}
+
+bool ClassicMacApp::exportTraceReport(const char* archTag, const std::string& text, std::string& outPath) const {
+    std::time_t nowT = std::time(nullptr);
+    std::tm tmBuf{};
+#ifdef _WIN32
+    localtime_s(&tmBuf, &nowT);
+#else
+    localtime_r(&nowT, &tmBuf);
+#endif
+    char fname[112];
+    std::snprintf(fname, sizeof(fname), "classicmac_%s_trace_%04d%02d%02d_%02d%02d%02d.txt", archTag,
+                  tmBuf.tm_year + 1900, tmBuf.tm_mon + 1, tmBuf.tm_mday,
+                  tmBuf.tm_hour, tmBuf.tm_min, tmBuf.tm_sec);
+    outPath = fname;
+    std::FILE* f = std::fopen(fname, "wb");
+    if (!f) return false;
+    size_t wrote = std::fwrite(text.data(), 1, text.size(), f);
+    bool ok = (std::fclose(f) == 0) && wrote == text.size();
+    return ok;
 }
 
 bool ClassicMacApp::saveQuickScreenshotPNG() {
@@ -2213,6 +2330,12 @@ void ClassicMacApp::renderDebuggerWindow() {
                 SDL_SetClipboardText(rep.c_str());
                 regEditStatus_ = "Copied debug report to clipboard";
             }
+            ImGui::SameLine();
+            if (ImGui::Button("Export Trace...##68")) {
+                std::string outPath;
+                if (exportTraceReport("68k", build68kTraceReport(), outPath)) regEditStatus_ = "Exported trace to " + outPath;
+                else regEditStatus_ = "Failed to write trace file " + outPath;
+            }
             if (!cpu_.lastError.empty()) {
                 ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "CPU Notice: %s", cpu_.lastError.c_str());
             }
@@ -2319,6 +2442,17 @@ void ClassicMacApp::renderDebuggerWindow() {
                     cpu_.toggleBreakpoint(dpc);
                 }
                 if (hasBp) ImGui::PopStyleColor();
+                ImGui::SameLine(0.0f, 2.0f);
+                bool isRunTo68 = (cpu_.tempBreakpoint() == dpc);
+                if (isRunTo68) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.85f, 1.0f, 1.0f));
+                if (ImGui::SmallButton("RunTo") && m68kRunning) {
+                    cpu_.setTempBreakpoint(dpc);
+                    cpuPaused_ = false;
+                    char msg[64];
+                    std::snprintf(msg, sizeof(msg), "Running to cursor $%06X...", dpc);
+                    regEditStatus_ = msg;
+                }
+                if (isRunTo68) ImGui::PopStyleColor();
                 ImGui::PopID();
                 ImGui::SameLine();
                 if (dpc == livePc68) ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.35f, 1.0f), "> $%06X: %s", dpc, ins.c_str());
@@ -2593,6 +2727,12 @@ void ClassicMacApp::renderDebuggerWindow() {
                 SDL_SetClipboardText(rep.c_str());
                 ppcDbgStatus_ = "Copied PowerPC debug report";
             }
+            ImGui::SameLine();
+            if (ImGui::Button("Export Trace...##ppc")) {
+                std::string outPath;
+                if (exportTraceReport("ppc", buildPPCTraceReport(), outPath)) ppcDbgStatus_ = "Exported trace to " + outPath;
+                else ppcDbgStatus_ = "Failed to write trace file " + outPath;
+            }
 
             // Quick Jump-to-Memory Bar for PC, r1 (sp), r2 (rtoc), r3 (arg0/ret)
             ImGui::TextDisabled("Jump Memory:");
@@ -2775,6 +2915,17 @@ void ClassicMacApp::renderDebuggerWindow() {
                             ppc.toggleBreakpoint(addr);
                         }
                         if (hasBp) ImGui::PopStyleColor();
+                        ImGui::SameLine(0.0f, 2.0f);
+                        bool isRunToPpc = (ppc.tempBreakpoint() == addr);
+                        if (isRunToPpc) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.85f, 1.0f, 1.0f));
+                        if (ImGui::SmallButton("RunTo") && ppcRunning) {
+                            ppc.setTempBreakpoint(addr);
+                            cpuPaused_ = false;
+                            char msg[64];
+                            std::snprintf(msg, sizeof(msg), "Running to cursor $%08X...", addr);
+                            ppcDbgStatus_ = msg;
+                        }
+                        if (isRunToPpc) ImGui::PopStyleColor();
                         ImGui::PopID();
                         ImGui::SameLine();
                         uint32_t w = mem_.read32(addr);
@@ -4073,8 +4224,11 @@ int ClassicMacApp::run() {
                                       cpu_.lastWatchpointAddr, cpu_.lastWatchpointOldVal, cpu_.lastWatchpointNewVal);
                         cpu_.hitWatchpoint = false;
                     } else {
-                        std::snprintf(msg, sizeof(msg), "Paused at 68k breakpoint $%06X", cpu_.lastBreakpointPc);
+                        std::snprintf(msg, sizeof(msg), "%s 68k $%06X",
+                                      cpu_.hitTempBreakpoint ? "Run to Cursor reached" : "Paused at breakpoint",
+                                      cpu_.lastBreakpointPc);
                         cpu_.hitBreakpoint = false;
+                        cpu_.hitTempBreakpoint = false;
                     }
                     regEditStatus_ = msg;
                     texDirty_ = true;
@@ -4108,9 +4262,11 @@ int ClassicMacApp::run() {
                                       desktop_.ppcCpu().lastWatchpointNewVal);
                         desktop_.ppcCpu().hitWatchpoint = false;
                     } else {
-                        std::snprintf(msg, sizeof(msg), "Paused at PowerPC breakpoint $%08X",
+                        std::snprintf(msg, sizeof(msg), "%s PowerPC $%08X",
+                                      desktop_.ppcCpu().hitTempBreakpoint ? "Run to Cursor reached" : "Paused at breakpoint",
                                       desktop_.ppcCpu().lastBreakpointPc);
                         desktop_.ppcCpu().hitBreakpoint = false;
+                        desktop_.ppcCpu().hitTempBreakpoint = false;
                     }
                     ppcDbgStatus_ = msg;
                     texDirty_ = true;

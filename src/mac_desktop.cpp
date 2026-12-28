@@ -908,6 +908,40 @@ static std::string formatSizeK(uint32_t bytes, bool isFolder, bool calcFolderSiz
     return formatWithCommas(k) + " K";
 }
 
+// Deterministic per-item Finder "Date Modified" (days since Jan 1, 1993 -> spans 1993..1996)
+static int finderModDays(const std::string& name) {
+    uint32_t h = 2166136261u;
+    for (char c : name) {
+        h ^= static_cast<uint8_t>(std::tolower(static_cast<unsigned char>(c)));
+        h *= 16777619u;
+    }
+    return static_cast<int>(h % (4u * 365u + 280u));
+}
+
+static std::string finderModDateString(const std::string& name) {
+    static const char* kMonths[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    static const int kMonthDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int days = finderModDays(name);
+    int year = 1993;
+    while (true) {
+        int ylen = (year % 4 == 0) ? 366 : 365;
+        if (days < ylen) break;
+        days -= ylen;
+        ++year;
+    }
+    int month = 0;
+    while (month < 11) {
+        int mlen = kMonthDays[month] + ((month == 1 && year % 4 == 0) ? 1 : 0);
+        if (days < mlen) break;
+        days -= mlen;
+        ++month;
+    }
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%s %d, %d", kMonths[month], days + 1, year);
+    return buf;
+}
+
 // System 7.5.5 Desktop Pattern Color Schemes (fg, bg) for the 16 pattern swatches in Color Mode!
 static void desktopPatternColors(int idx, RGBColor& fg, RGBColor& bg) {
     struct Pair { RGBColor f, b; };
@@ -1076,6 +1110,18 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     guideSearched_ = false;
     guideCoachTimer_ = 0;
     guideCoachRect_ = {0, 0, 0, 0};
+    textFace_ = 0;
+    speechVoice_ = 0;
+    speakingTicks_ = 0;
+    lastSpokenText_.clear();
+    textFindOpen_ = false;
+    textFindFocused_ = false;
+    textFindQuery_.clear();
+    textFindIdx_ = -1;
+    screenSaverActive_ = false;
+    screenSaverFrame_ = 0;
+    screenSaverGrace_ = 0;
+    idleTicks_ = 0;
     tb_.setImmersiveMode(immersiveMode_);
     ppcTb_.setImmersiveMode(immersiveMode_);
     dragPatternEditor_ = false;
@@ -1331,6 +1377,8 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             return hi ? MacRect{72, 96, 406, 520} : MacRect{26, 44, 338, 468};
         case DeskWinKind::MacGuide:
             return hi ? MacRect{64, 600, 400, 980} : MacRect{28, 100, 336, 480};
+        case DeskWinKind::ScreenSaverCP:
+            return hi ? MacRect{120, 320, 404, 720} : MacRect{40, 56, 324, 456};
         case DeskWinKind::TextClipping:
             return hi ? MacRect{112, 260, 312, 560} : MacRect{70, 92, 254, 392};
         case DeskWinKind::AudioCDPlayer:
@@ -2055,6 +2103,19 @@ void MacDesktop::tick() {
         toastTimer_--;
         if (toastTimer_ == 0) dirty_ = true;
     }
+    if (speakingTicks_ > 0) {
+        speakingTicks_--;
+        if (speakingTicks_ == 0) dirty_ = true;
+    }
+    // Classic Mac Screen Saver animation & idle-timeout activation
+    if (screenSaverActive_) {
+        screenSaverFrame_++;
+        if (screenSaverGrace_ > 0) screenSaverGrace_--;
+        dirty_ = true;
+    } else if (screenSaverTimeoutMin_ > 0 && bootPhase_ >= 2 && !shutDownScreen_ &&
+               !tb_.isAppRunning() && !ppcTb_.isAppRunning()) {
+        if (++idleTicks_ >= screenSaverTimeoutMin_ * 3600) startScreenSaver();
+    }
 
     if (shutDownScreen_) {
         if (dirty_) render();
@@ -2221,6 +2282,14 @@ void MacDesktop::tick() {
             }
         }
     }
+    if ((frameCount_ % 3) == 0) {
+        for (const auto& sw : windows_) {
+            if (sw.kind == DeskWinKind::ScreenSaverCP && sw.visible && !sw.shaded) {
+                dirty_ = true; // Animate Screen Saver control panel live preview
+                break;
+            }
+        }
+    }
 
     if ((frameCount_ % 60) == 0) {
         // Check Alarm Clock ringing trigger once per second
@@ -2266,6 +2335,12 @@ void MacDesktop::render() {
 
     if (tb_.isAppRunning() || ppcTb_.isAppRunning()) {
         return; // Running 68k/PowerPC application owns the QuickDraw framebuffer!
+    }
+
+    if (screenSaverActive_) {
+        renderScreenSaverScene({0, 0, static_cast<int16_t>(qd_.screenHeight()), static_cast<int16_t>(qd_.screenWidth())},
+                               screenSaverFrame_, screenSaverMode_, 1.0);
+        return;
     }
 
     // 1. Desktop background pattern (preset 0..15 or live custom 8x8 pattern!)
@@ -2643,9 +2718,9 @@ std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
         {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File...", "Key Caps", "Alarm Clock", "Scrapbook", "-", "Recent Applications", "Recent Documents", "Chooser", "Extensions Manager", "-", immersiveMode_ ? "Exit Immersive Mode" : "Enter Immersive Mode", "-", "AppleCD Audio Player", "Graphing Calculator", "Jigsaw Puzzle", "Launcher", "SimpleSound", "Disk First Aid", "Map"}, false},
         {"File",    36, 36, {"New SimpleText Doc", "New Folder", "New Sticky Note", "Open Selected", "Close Window", "-", "Get Info", "Duplicate", "Make Alias", "Find...", "-", "Launch Bounce (68k)", "Launch QuickDraw (68k)", "Launch MacWeb (PPC)", "Launch Mandelbrot (PPC)"}, false},
         {"Edit",    74, 36, {"Undo", "-", "Cut", "Copy", "Paste", "Clear", "-", "Select All", "-", "Create Text Clipping"}, false},
-        {"View",    112, 42, {"by Icon", "by Name", "by Size", "by Kind", "by Label", "-", "Clean Up by Name", "Clean Up Selection"}, false},
+        {"View",    112, 42, {"by Small Icon", "by Icon", "by Name", "by Size", "by Kind", "by Label", "by Date", "-", "Clean Up by Name", "Clean Up Selection"}, false},
         {"Label",   156, 46, {"None", "Essential", "Hot", "In Progress", "Cool", "Personal", "Project 1", "Project 2"}, false},
-        {"Special", 204, 56, {"Clean Up Window", "Clean Up Desktop", "Empty Trash...", "-", "Restart...", "Shut Down...", "-", "Eject", "Erase Disk..."}, false},
+        {"Special", 204, 56, {"Clean Up Window", "Clean Up Desktop", "Empty Trash...", "-", "Restart...", "Shut Down...", "-", "Eject", "Erase Disk...", "-", "Start Screen Saver"}, false},
         {"?",       sw - 44, 18, {"About Balloon Help...", "-", balloonHelpEnabled_ ? "Hide Balloons" : "Show Balloons", "Finder Shortcuts", "-", "Macintosh Guide"}, true},
         {"App",     sw - 25, 23, std::move(appItems), true}
     };
@@ -2770,11 +2845,13 @@ void MacDesktop::renderOpenDropdown() {
             // Checkmarks for View, Label, Help, and Application Menu
             bool checked = false;
             if (openMenu_ == 3) {
-                checked = (i == 0 && !listView_) ||
-                          (listView_ && ((i == 1 && finderSortCol_ == FinderSortCol::Name) ||
-                                         (i == 2 && finderSortCol_ == FinderSortCol::Size) ||
-                                         (i == 3 && finderSortCol_ == FinderSortCol::Kind) ||
-                                         (i == 4 && finderSortCol_ == FinderSortCol::Label)));
+                checked = (i == 0 && !listView_ && viewSmallIcons_) ||
+                          (i == 1 && !listView_ && !viewSmallIcons_) ||
+                          (listView_ && ((i == 2 && finderSortCol_ == FinderSortCol::Name) ||
+                                         (i == 3 && finderSortCol_ == FinderSortCol::Size) ||
+                                         (i == 4 && finderSortCol_ == FinderSortCol::Kind) ||
+                                         (i == 5 && finderSortCol_ == FinderSortCol::Label) ||
+                                         (i == 6 && finderSortCol_ == FinderSortCol::Date)));
             } else if (openMenu_ == 4) {
                 checked = (i == curSelLbl);
             } else if (openMenu_ == 6 && i == 2) {
@@ -3154,6 +3231,9 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
         case DeskWinKind::MacGuide:
             renderMacGuide(w);
             break;
+        case DeskWinKind::ScreenSaverCP:
+            renderScreenSaverCP(w);
+            break;
     }
 
     qd_.resetClip();
@@ -3247,7 +3327,14 @@ void MacDesktop::renderFinderWindow(const DeskWindow& w, bool active) {
             }
         }
         if (viewShowDate_) {
-            qd_.drawStringAt(static_cast<int16_t>(378 - w.scrollX), 31, "Modified");
+            bool dateSort = (finderSortCol_ == FinderSortCol::Date);
+            std::string dl = "Modified";
+            if (dateSort) dl += finderSortAsc_ ? " ^" : " v";
+            qd_.drawStringAt(static_cast<int16_t>(378 - w.scrollX), 31, dl);
+            if (dateSort) {
+                qd_.moveTo(static_cast<int16_t>(378 - w.scrollX), 33);
+                qd_.lineTo(static_cast<int16_t>(378 - w.scrollX + BitmapFonts::stringWidth(FONT_GENEVA, "Modified")), 33);
+            }
         }
         qd_.moveTo(0, 36); qd_.lineTo(static_cast<int16_t>(width - 16), 36);
     }
@@ -3464,7 +3551,7 @@ void MacDesktop::renderFinderWindow(const DeskWindow& w, bool active) {
                 }
             }
             if (viewShowDate_) {
-                qd_.drawStringAt(static_cast<int16_t>(378 - w.scrollX), static_cast<int16_t>(ry + 11), "Oct 14, 1996");
+                qd_.drawStringAt(static_cast<int16_t>(378 - w.scrollX), static_cast<int16_t>(ry + 11), finderModDateString(row.displayName));
             }
             qd_.state().txMode = srcOr;
         }
@@ -3555,10 +3642,34 @@ void MacDesktop::renderTeachText(const DeskWindow& w, bool active) {
         qd_.state().txMode = srcOr;
     }
 
+    // SimpleText Style (B / I / U), PlainTalk Speak + Voice, and Find toolbar buttons
+    auto drawTool = [&](int x0, int x1, const std::string& lbl, bool lit, uint8_t face) {
+        if (x1 > width - 20) return;
+        MacRect br = {2, static_cast<int16_t>(x0), 17, static_cast<int16_t>(x1)};
+        if (qd_.colorMode()) qd_.fillRectRGB(br, lit ? RGBColor{176, 206, 250} : RGBColor{250, 250, 254});
+        else qd_.fillRect(br, lit ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+        qd_.frameRect(br);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txFace = face;
+        qd_.state().txMode = (!qd_.colorMode() && lit) ? srcBic : srcOr;
+        qd_.drawCenteredString(br, lbl);
+        qd_.state().txFace = STYLE_PLAIN;
+        qd_.state().txMode = srcOr;
+    };
+    drawTool(196, 214, "B", (textFace_ & STYLE_BOLD) != 0, STYLE_BOLD);
+    drawTool(216, 234, "I", (textFace_ & STYLE_ITALIC) != 0, STYLE_ITALIC);
+    drawTool(236, 254, "U", (textFace_ & STYLE_UNDERLINE) != 0, STYLE_UNDERLINE);
+    drawTool(262, 316, speakingTicks_ > 0 ? "Speaking" : "Speak", speakingTicks_ > 0, STYLE_PLAIN);
+    drawTool(318, 386, std::string("Voice: ") + speechVoiceName(speechVoice_), false, STYLE_PLAIN);
+    drawTool(392, 428, "Find", textFindOpen_, STYLE_PLAIN);
+
     // Text rendering with word/line wrap, vertical scroll offset & blinking caret
     MacRect savedClip = qd_.state().clipRect;
     MacRect textClip = savedClip;
     textClip.top = std::max(textClip.top, static_cast<int16_t>(w.rect.top + 20));
+    if (textFindOpen_) {
+        textClip.bottom = std::min(textClip.bottom, static_cast<int16_t>(w.rect.bottom - 16 - 22));
+    }
     qd_.setClipRect(textClip);
 
     qd_.state().txFont = textFont_;
@@ -3568,7 +3679,18 @@ void MacDesktop::renderTeachText(const DeskWindow& w, bool active) {
     int x = 8;
     int y = 24 + ascent - w.scrollY;
     int maxX = width - 24;
-    int visBottom = w.rect.height() - 16;
+    int visBottom = w.rect.height() - 16 - (textFindOpen_ ? 22 : 0);
+
+    // Inline Find (Cmd+F) match highlighting across the whole document
+    std::vector<uint8_t> findMask;
+    if (textFindOpen_ && !textFindQuery_.empty()) {
+        findMask.assign(textDoc_.size(), 0);
+        for (size_t m : textFindMatches()) {
+            for (size_t k = m; k < m + textFindQuery_.size() && k < findMask.size(); ++k) findMask[k] = 1;
+        }
+    }
+    const uint8_t glyphFace = static_cast<uint8_t>(textFace_ & (STYLE_BOLD | STYLE_ITALIC));
+    const bool underline = (textFace_ & STYLE_UNDERLINE) != 0;
 
     size_t curPos = std::min(textCursor_, textDoc_.size());
     size_t ancPos = std::min(textSelAnchor_, textDoc_.size());
@@ -3614,14 +3736,30 @@ void MacDesktop::renderTeachText(const DeskWindow& w, bool active) {
                 }
             } else {
                 qd_.state().txMode = srcOr;
+                if (!findMask.empty() && findMask[i]) {
+                    MacRect fh = {static_cast<int16_t>(y - ascent), static_cast<int16_t>(x),
+                                  static_cast<int16_t>(y + 3), static_cast<int16_t>(x + cw)};
+                    if (qd_.colorMode()) qd_.fillRectRGB(fh, {255, 232, 110});
+                    else qd_.fillRect(fh, QuickDraw::PAT_LTGRAY);
+                }
             }
             qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y));
+            qd_.state().txFace = glyphFace;
             qd_.drawChar(static_cast<uint8_t>(ch));
+            qd_.state().txFace = STYLE_PLAIN;
+            if (underline && ch != ' ') {
+                qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y + 1));
+                qd_.lineTo(static_cast<int16_t>(x + cw - 1), static_cast<int16_t>(y + 1));
+            } else if (underline) {
+                qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(y + 1));
+                qd_.lineTo(static_cast<int16_t>(x + cw), static_cast<int16_t>(y + 1));
+            }
             qd_.state().txMode = srcOr;
         }
         x += cw;
     }
     qd_.setClipRect(savedClip);
+    if (textFindOpen_) renderTextFindBar(w, active);
 }
 
 void MacDesktop::renderCalculator(const DeskWindow& w) {
@@ -4794,6 +4932,7 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
         qd_.drawCheckbox(156, 212, "HiRes 1024x684", qd_.hiResMode());
         qd_.drawCheckbox(14, 230, "Show Balloon Help", balloonHelpEnabled_);
         qd_.drawButton({226, 178, 245, 312}, "Extensions...", false);
+        qd_.drawButton({226, 318, 245, static_cast<int16_t>(std::min(width - 10, 436))}, "Screen Saver...", false);
 
         qd_.state().txFont = FONT_GENEVA;
         char dispInfo[96];
@@ -6225,17 +6364,19 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
             }
         }
     } else if (menuIdx == 3) { // View Menu
-        if (itemIdx == 0) {
+        if (itemIdx == 0 || itemIdx == 1) { // by Small Icon / by Icon
             listView_ = false;
-        } else if (itemIdx >= 1 && itemIdx <= 4) {
+            viewSmallIcons_ = (itemIdx == 0);
+        } else if (itemIdx >= 2 && itemIdx <= 6) { // by Name / Size / Kind / Label / Date
             bool wasList = listView_;
             listView_ = true;
-            FinderSortCol col = static_cast<FinderSortCol>(itemIdx - 1);
+            FinderSortCol col = static_cast<FinderSortCol>(itemIdx - 2);
+            if (col == FinderSortCol::Date) viewShowDate_ = true;
             if (wasList && finderSortCol_ == col) finderSortAsc_ = !finderSortAsc_;
-            else { finderSortCol_ = col; finderSortAsc_ = true; }
-        } else if (itemIdx == 6) { // Clean Up by Name
+            else { finderSortCol_ = col; finderSortAsc_ = (col != FinderSortCol::Date); } // Newest first by Date
+        } else if (itemIdx == 8) { // Clean Up by Name
             cleanUpActiveFinderByName();
-        } else if (itemIdx == 7) { // Clean Up Selection
+        } else if (itemIdx == 9) { // Clean Up Selection
             cleanUpActiveFinderSelection();
         }
         for (auto& w : windows_) {
@@ -6250,7 +6391,9 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
             applyLabelToSelection(static_cast<uint8_t>(itemIdx));
         }
     } else if (menuIdx == 5) { // Special Menu
-        if (itemIdx == 0) { // Clean Up Window
+        if (itemIdx == 10) { // Start Screen Saver
+            startScreenSaver();
+        } else if (itemIdx == 0) { // Clean Up Window
             if (auto* tw = topWindow(); tw && (tw->kind == DeskWinKind::FinderHD ||
                 tw->kind == DeskWinKind::FinderVolume || tw->kind == DeskWinKind::FinderTrash)) {
                 tw->scrollY = 0;
@@ -6900,6 +7043,12 @@ void MacDesktop::executeContextMenuAction(const ContextMenuItem& item) {
 }
 
 void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClick) {
+    idleTicks_ = 0;
+    if (screenSaverActive_) { // Any click wakes the Mac without passing the click through
+        mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
+        stopScreenSaver();
+        return;
+    }
     mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
     mouseDown_ = true;
 
@@ -7279,6 +7428,9 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             case DeskWinKind::MacGuide:
                 handleMacGuideClick(*fw, lx, ly);
                 break;
+            case DeskWinKind::ScreenSaverCP:
+                handleScreenSaverCPClick(*fw, lx, ly);
+                break;
         }
         render();
         return;
@@ -7353,6 +7505,15 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
 }
 
 void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
+    idleTicks_ = 0;
+    if (screenSaverActive_) {
+        int dx = x - screenSaverAnchor_.h;
+        int dy = y - screenSaverAnchor_.v;
+        if (screenSaverGrace_ > 0 || dx * dx + dy * dy < 16) return; // Ignore sub-4px jitter
+        mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
+        stopScreenSaver();
+        return;
+    }
     mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
     mouseDown_ = buttonDown;
 
@@ -7724,6 +7885,8 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
 }
 
 void MacDesktop::onMouseUp(int x, int y) {
+    idleTicks_ = 0;
+    if (screenSaverActive_) return;
     mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
     mouseDown_ = false;
 
@@ -7896,6 +8059,11 @@ void MacDesktop::onMouseWheel(int deltaY) {
 }
 
 void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool cmd) {
+    idleTicks_ = 0;
+    if (screenSaverActive_) {
+        stopScreenSaver();
+        return;
+    }
     if (shutDownScreen_) {
         if (ascii == '\r' || ascii == '\n' || ascii == ' ') {
             performRestartWithChime();
@@ -7999,7 +8167,19 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         render();
         return;
     }
+    if (cmd && (ascii == 'j' || ascii == 'J')) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::TeachText && !tw->shaded) {
+            speakSimpleText();
+            render();
+            return;
+        }
+    }
     if (cmd && (ascii == 'f' || ascii == 'F')) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::TeachText && !tw->shaded) {
+            openTextFind();
+            render();
+            return;
+        }
         if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
             webFindOpen_ = true;
             webFindFocused_ = true;
@@ -8016,6 +8196,11 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         return;
     }
     if (cmd && (ascii == 'g' || ascii == 'G')) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::TeachText && !tw->shaded && !textFindQuery_.empty()) {
+            textFindNext(shift);
+            render();
+            return;
+        }
         if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
             if (shift) tb_.webEngine().findPrev();
             else tb_.webEngine().findNext();
@@ -8243,6 +8428,10 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
     };
 
     if (tw->kind == DeskWinKind::TeachText) {
+        if (textFindOpen_ && textFindFocused_ && handleTextFindKey(ascii, shift)) {
+            render();
+            return;
+        }
         int maxX = tw->rect.width() - 24;
         int viewH = std::max(20, tw->rect.height() - 16 - 22);
         handleEditableTextKey(textDoc_, textCursor_, textSelAnchor_, textFont_, maxX, true, 24, viewH);
@@ -8546,7 +8735,8 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         if (ascii == 27) closeWindow(tw->id);
         else handleMacGuideKey(ascii);
     } else if (tw->kind == DeskWinKind::JigsawPuzzle || tw->kind == DeskWinKind::Launcher ||
-               tw->kind == DeskWinKind::SimpleSound || tw->kind == DeskWinKind::DiskFirstAid) {
+               tw->kind == DeskWinKind::SimpleSound || tw->kind == DeskWinKind::DiskFirstAid ||
+               tw->kind == DeskWinKind::ScreenSaverCP) {
         if (ascii == 27) closeWindow(tw->id);
     } else if (tw->kind == DeskWinKind::AboutMac && (ascii == '\r' || ascii == '\n' || ascii == 27)) {
         closeWindow(tw->id);
@@ -8555,6 +8745,7 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
 }
 
 void MacDesktop::onKeyUp(uint8_t ascii, uint8_t macKeyCode) {
+    if (screenSaverActive_) return;
     if (ppcTb_.isAppRunning()) {
         ppcTb_.postKeyUp(ascii, macKeyCode, 0);
         return;
@@ -8953,7 +9144,8 @@ void MacDesktop::handleFinderClick(DeskWindow& w, int lx, int ly, bool shift, bo
     if (listView_ && ly >= 20 && ly < 37) {
         int gx = lx + w.scrollX;
         FinderSortCol clicked = FinderSortCol::Name;
-        if (gx >= 306) clicked = FinderSortCol::Label;
+        if (viewShowDate_ && gx >= 374) clicked = FinderSortCol::Date;
+        else if (gx >= 306) clicked = FinderSortCol::Label;
         else if (gx >= 204) clicked = FinderSortCol::Kind;
         else if (gx >= 148) clicked = FinderSortCol::Size;
         else clicked = FinderSortCol::Name;
@@ -9237,12 +9429,38 @@ void MacDesktop::handleMacPaintUp(const DeskWindow& w, int lx, int ly) {
 }
 
 void MacDesktop::handleTeachTextClick(const DeskWindow& w, int lx, int ly, bool shift, bool dbl) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    // Inline Find bar (bottom strip above the 16px scroll strip)
+    if (textFindOpen_ && ly >= height - 16 - 22 && ly < height - 16) {
+        int top = height - 16 - 22;
+        if (ly >= top + 3 && ly <= top + 19) {
+            if (lx >= 40 && lx <= 220) { textFindFocused_ = true; return; }
+            if (lx >= 226 && lx <= 270) { textFindNext(false); return; }
+            if (lx >= 274 && lx <= 318) { textFindNext(true); return; }
+            if (lx >= width - 38 && lx <= width - 20) { closeTextFind(); return; }
+        }
+        textFindFocused_ = true;
+        return;
+    }
     if (ly < 19) {
         const int16_t fids[3] = {FONT_CHICAGO, FONT_GENEVA, FONT_MONACO};
         for (int i = 0; i < 3; ++i) {
             if (lx >= 6 + i * 62 && lx <= 64 + i * 62) { textFont_ = fids[i]; return; }
         }
+        auto inTool = [&](int x0, int x1) { return x1 <= width - 20 && lx >= x0 && lx <= x1; };
+        if (inTool(196, 214)) { textFace_ = static_cast<uint8_t>(textFace_ ^ STYLE_BOLD); return; }
+        if (inTool(216, 234)) { textFace_ = static_cast<uint8_t>(textFace_ ^ STYLE_ITALIC); return; }
+        if (inTool(236, 254)) { textFace_ = static_cast<uint8_t>(textFace_ ^ STYLE_UNDERLINE); return; }
+        if (inTool(262, 316)) { speakSimpleText(); return; }
+        if (inTool(318, 386)) { setSimpleTextVoice((speechVoice_ + 1) % 4); return; }
+        if (inTool(392, 428)) {
+            if (textFindOpen_) closeTextFind();
+            else openTextFind();
+            return;
+        }
     } else {
+        textFindFocused_ = false;
         int maxX = w.rect.width() - 24;
         size_t hit = hitTestTextCursor(textDoc_, lx, ly, textFont_, 24, maxX, w.scrollY);
         if (dbl) {
@@ -9254,6 +9472,198 @@ void MacDesktop::handleTeachTextClick(const DeskWindow& w, int lx, int ly, bool 
             textSelecting_ = true;
         }
     }
+}
+
+// =========================================================================
+// SimpleText PlainTalk Speech, Font/Style & inline Find (Cmd+F / Cmd+G)
+// =========================================================================
+
+void MacDesktop::setSimpleTextDocument(const std::string& text) {
+    textDoc_ = text;
+    textCursor_ = textSelAnchor_ = 0;
+    textFindIdx_ = -1;
+    for (auto& w : windows_) {
+        if (w.kind == DeskWinKind::TeachText) w.scrollY = 0;
+    }
+    dirty_ = true;
+}
+
+const char* MacDesktop::speechVoiceName(int voice) {
+    static const char* kVoices[4] = {"Fred", "Victoria", "Zarvox", "Trinoids"};
+    return kVoices[std::clamp(voice, 0, 3)];
+}
+
+void MacDesktop::setSimpleTextVoice(int voice) {
+    speechVoice_ = std::clamp(voice, 0, 3);
+    showToast(std::string("PlainTalk voice: ") + speechVoiceName(speechVoice_) + ".");
+    dirty_ = true;
+}
+
+bool MacDesktop::speakSimpleText() {
+    size_t lo = std::min(simpleTextSelStart(), textDoc_.size());
+    size_t hi = std::min(simpleTextSelEnd(), textDoc_.size());
+    std::string text = (hi > lo) ? textDoc_.substr(lo, hi - lo) : textDoc_;
+    size_t s = text.find_first_not_of(" \t\r\n");
+    if (s == std::string::npos) {
+        showToast("SimpleText: Nothing to speak.");
+        return false;
+    }
+    text = text.substr(s);
+    if (text.size() > 2000) text.resize(2000);
+
+    static const double kWpm[4]   = {180.0, 170.0, 150.0, 160.0};
+    static const double kPitch[4] = {46.0, 62.0, 50.0, 56.0};
+    double secs = 0.0;
+    if (auto* aud = tb_.audio()) {
+        secs = aud->playSpeech(text, speechVoice_, kWpm[speechVoice_], kPitch[speechVoice_]);
+    } else {
+        secs = MacAudio::estimateSpeechSeconds(text, kWpm[speechVoice_]);
+    }
+    speakingTicks_ = std::max(30, static_cast<int>(secs * 60.0));
+    lastSpokenText_ = text;
+    showToast(std::string("Speaking with ") + speechVoiceName(speechVoice_) + "...");
+    dirty_ = true;
+    return true;
+}
+
+std::vector<size_t> MacDesktop::textFindMatches() const {
+    std::vector<size_t> out;
+    if (textFindQuery_.empty() || textDoc_.size() < textFindQuery_.size()) return out;
+    auto lower = [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); };
+    const size_t n = textFindQuery_.size();
+    for (size_t i = 0; i + n <= textDoc_.size() && out.size() < 500;) {
+        bool hit = true;
+        for (size_t k = 0; k < n; ++k) {
+            if (lower(textDoc_[i + k]) != lower(textFindQuery_[k])) { hit = false; break; }
+        }
+        if (hit) { out.push_back(i); i += n; }
+        else ++i;
+    }
+    return out;
+}
+
+void MacDesktop::openTextFind() {
+    textFindOpen_ = true;
+    textFindFocused_ = true;
+    size_t lo = simpleTextSelStart(), hi = std::min(simpleTextSelEnd(), textDoc_.size());
+    if (hi > lo && hi - lo <= 40) {
+        std::string sel = textDoc_.substr(lo, hi - lo);
+        if (sel.find('\n') == std::string::npos) textFindQuery_ = sel;
+    }
+    textFindIdx_ = -1;
+    dirty_ = true;
+}
+
+void MacDesktop::closeTextFind() {
+    textFindOpen_ = false;
+    textFindFocused_ = false;
+    textFindIdx_ = -1;
+    dirty_ = true;
+}
+
+bool MacDesktop::textFindNext(bool backwards) {
+    auto matches = textFindMatches();
+    if (matches.empty()) {
+        textFindIdx_ = -1;
+        if (!textFindQuery_.empty()) {
+            showToast("SimpleText: \"" + textFindQuery_ + "\" not found.");
+            if (onBeep) onBeep();
+        }
+        dirty_ = true;
+        return false;
+    }
+    const size_t n = textFindQuery_.size();
+    int idx = -1;
+    if (!backwards) {
+        size_t from = simpleTextSelEnd();
+        for (size_t i = 0; i < matches.size(); ++i) {
+            if (matches[i] >= from) { idx = static_cast<int>(i); break; }
+        }
+        if (idx < 0) idx = 0; // Wrap to top
+    } else {
+        size_t before = simpleTextSelStart();
+        for (int i = static_cast<int>(matches.size()) - 1; i >= 0; --i) {
+            if (matches[static_cast<size_t>(i)] < before) { idx = i; break; }
+        }
+        if (idx < 0) idx = static_cast<int>(matches.size()) - 1; // Wrap to bottom
+    }
+    size_t m = matches[static_cast<size_t>(idx)];
+    textSelAnchor_ = m;
+    textCursor_ = m + n;
+    textFindIdx_ = idx;
+    for (auto& w : windows_) {
+        if (w.kind == DeskWinKind::TeachText) {
+            int maxX = w.rect.width() - 24;
+            int viewH = std::max(20, w.rect.height() - 16 - 22 - (textFindOpen_ ? 22 : 0));
+            ensureTextCursorVisible(w, textDoc_, textCursor_, textFont_, 24, maxX, viewH);
+        }
+    }
+    dirty_ = true;
+    return true;
+}
+
+bool MacDesktop::handleTextFindKey(uint8_t ascii, bool shift) {
+    if (ascii == 27) {
+        closeTextFind();
+    } else if (ascii == '\r' || ascii == '\n' || ascii == 3) {
+        textFindNext(shift);
+    } else if (ascii == 8) {
+        if (!textFindQuery_.empty()) textFindQuery_.pop_back();
+        textFindIdx_ = -1;
+    } else if (ascii >= 32 && ascii < 127) {
+        if (textFindQuery_.size() < 40) textFindQuery_.push_back(static_cast<char>(ascii));
+        textFindIdx_ = -1;
+    }
+    dirty_ = true;
+    return true;
+}
+
+void MacDesktop::renderTextFindBar(const DeskWindow& w, bool active) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    int top = height - 16 - 22;
+    MacRect bar = {static_cast<int16_t>(top), 0, static_cast<int16_t>(height - 16), static_cast<int16_t>(width - 16)};
+    if (qd_.colorMode()) qd_.fillRectRGB(bar, {230, 232, 244});
+    else qd_.fillRect(bar, QuickDraw::PAT_WHITE);
+    qd_.moveTo(0, static_cast<int16_t>(top)); qd_.lineTo(static_cast<int16_t>(width - 16), static_cast<int16_t>(top));
+
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.state().txMode = srcOr;
+    qd_.drawStringAt(8, static_cast<int16_t>(top + 15), "Find:");
+    MacRect field = {static_cast<int16_t>(top + 3), 40, static_cast<int16_t>(top + 19), 220};
+    qd_.fillRect(field, QuickDraw::PAT_WHITE);
+    qd_.frameRect(field);
+    if (textFindFocused_ && qd_.colorMode()) {
+        qd_.setForeColor({44, 92, 196});
+        qd_.frameRect({static_cast<int16_t>(field.top - 1), static_cast<int16_t>(field.left - 1),
+                       static_cast<int16_t>(field.bottom + 1), static_cast<int16_t>(field.right + 1)});
+        qd_.setForeColor({0, 0, 0});
+    }
+    std::string shownQ = textFindQuery_;
+    while (shownQ.size() > 1 && BitmapFonts::stringWidth(FONT_GENEVA, shownQ) > 170) shownQ.erase(0, 1);
+    if (active && textFindFocused_ && ((frameCount_ / 20) & 1) == 0) shownQ += "|";
+    qd_.drawStringAt(45, static_cast<int16_t>(top + 15), shownQ);
+
+    qd_.drawButton({static_cast<int16_t>(top + 3), 226, static_cast<int16_t>(top + 19), 270}, "Next", true);
+    qd_.drawButton({static_cast<int16_t>(top + 3), 274, static_cast<int16_t>(top + 19), 318}, "Prev", false);
+
+    std::string status;
+    if (!textFindQuery_.empty()) {
+        size_t n = textFindMatches().size();
+        if (n == 0) status = "Not found";
+        else if (textFindIdx_ >= 0) status = std::to_string(textFindIdx_ + 1) + " of " + std::to_string(n);
+        else status = std::to_string(n) + (n == 1 ? " match" : " matches");
+    }
+    if (!status.empty()) {
+        if (qd_.colorMode() && status == "Not found") qd_.setForeColor({176, 30, 30});
+        qd_.drawStringAt(326, static_cast<int16_t>(top + 15), status);
+        qd_.setForeColor({0, 0, 0});
+    }
+    MacRect closeBox = {static_cast<int16_t>(top + 3), static_cast<int16_t>(width - 38),
+                        static_cast<int16_t>(top + 19), static_cast<int16_t>(width - 20)};
+    qd_.fillRect(closeBox, QuickDraw::PAT_WHITE);
+    qd_.frameRect(closeBox);
+    qd_.drawCenteredString(closeBox, "x");
 }
 
 void MacDesktop::handleCalculatorKey(char ch) {
@@ -10053,6 +10463,10 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
             openOrFocusWindow(DeskWinKind::ExtensionsManager, "Extensions Manager", defaultRectForKind(DeskWinKind::ExtensionsManager));
             return;
         }
+        if (lx >= 318 && lx <= 436 && ly >= 226 && ly <= 245) {
+            openScreenSaverControlPanel();
+            return;
+        }
     } else if (controlPanelTab_ == 1) {
         if (lx >= 16 && lx <= 290 && ly >= 46 && ly <= 61) { qd_.setColorMode(true); return; }
         if (lx >= 16 && lx <= 290 && ly >= 62 && ly <= 77) { qd_.setColorMode(false); return; }
@@ -10544,6 +10958,11 @@ std::vector<int> MacDesktop::sortedFinderIndicesForWindow(const DeskWindow& w) c
             case FinderSortCol::Label: {
                 uint8_t la = getLbl(a), lb = getLbl(b);
                 cmp = (la < lb) ? -1 : (la > lb ? 1 : 0);
+                break;
+            }
+            case FinderSortCol::Date: {
+                int da = finderModDays(getName(a)), db = finderModDays(getName(b));
+                cmp = (da < db) ? -1 : (da > db ? 1 : 0);
                 break;
             }
         }
@@ -11837,6 +12256,11 @@ std::vector<FinderListRow> MacDesktop::finderListRows(const DeskWindow& w) const
                 case FinderSortCol::Label:
                     cmp = (na.labelIdx < nb.labelIdx) ? -1 : (na.labelIdx > nb.labelIdx ? 1 : 0);
                     break;
+                case FinderSortCol::Date: {
+                    int da = finderModDays(na.name), db = finderModDays(nb.name);
+                    cmp = (da < db) ? -1 : (da > db ? 1 : 0);
+                    break;
+                }
             }
             if (cmp == 0) {
                 std::string la = toLowerCopy(na.name), lb = toLowerCopy(nb.name);
@@ -15486,6 +15910,337 @@ void MacDesktop::handleMacGuideKey(uint8_t ascii) {
         guideSearched_ = false;
     }
     dirty_ = true;
+}
+
+// =========================================================================
+// Classic Mac Screen Saver (original procedural modules: Paper Planes,
+// Starfield Warp, Bouncing Macs) + Screen Saver control panel
+// =========================================================================
+
+namespace {
+
+uint32_t ssHash(uint32_t x) {
+    x ^= x >> 16; x *= 0x7feb352dU;
+    x ^= x >> 15; x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x;
+}
+
+double ssUnit(uint32_t h) { return static_cast<double>(h & 0xFFFFu) / 65535.0; }
+
+double ssTriangle(double t, double len) {
+    if (len <= 1.0) return 0.0;
+    double m = std::fmod(t, 2.0 * len);
+    if (m < 0) m += 2.0 * len;
+    return len - std::fabs(m - len);
+}
+
+} // namespace
+
+const char* MacDesktop::screenSaverModeName(int mode) {
+    static const char* kNames[3] = {"Paper Planes", "Starfield Warp", "Bouncing Macs"};
+    return kNames[std::clamp(mode, 0, 2)];
+}
+
+const char* MacDesktop::screenSaverModeId(int mode) {
+    static const char* kIds[3] = {"paper_planes", "starfield", "bouncing_macs"};
+    return kIds[std::clamp(mode, 0, 2)];
+}
+
+bool MacDesktop::setScreenSaverModeById(const std::string& id) {
+    for (int m = 0; m < 3; ++m) {
+        if (id == screenSaverModeId(m)) {
+            setScreenSaverMode(m);
+            return true;
+        }
+    }
+    return false;
+}
+
+void MacDesktop::setScreenSaverMode(int mode) {
+    screenSaverMode_ = std::clamp(mode, 0, 2);
+    dirty_ = true;
+}
+
+void MacDesktop::setScreenSaverTimeoutMin(int minutes) {
+    screenSaverTimeoutMin_ = std::clamp(minutes, 0, 120);
+    idleTicks_ = 0;
+    dirty_ = true;
+}
+
+void MacDesktop::startScreenSaver() {
+    if (screenSaverActive_ || tb_.isAppRunning() || ppcTb_.isAppRunning() || bootPhase_ < 2) return;
+    screenSaverActive_ = true;
+    screenSaverFrame_ = 0;
+    screenSaverGrace_ = 20;
+    screenSaverAnchor_ = mousePos_;
+    openMenu_ = -1;
+    hoverMenuItem_ = -1;
+    openSubmenu_ = -1;
+    dirty_ = true;
+}
+
+void MacDesktop::stopScreenSaver() {
+    if (!screenSaverActive_) return;
+    screenSaverActive_ = false;
+    idleTicks_ = 0;
+    dirty_ = true;
+}
+
+void MacDesktop::openScreenSaverControlPanel() {
+    openOrFocusWindow(DeskWinKind::ScreenSaverCP, "Screen Saver", defaultRectForKind(DeskWinKind::ScreenSaverCP));
+}
+
+int MacDesktop::finderItemModDays(const std::string& name) { return finderModDays(name); }
+std::string MacDesktop::finderItemModDate(const std::string& name) { return finderModDateString(name); }
+
+void MacDesktop::renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale) {
+    const bool color = qd_.colorMode();
+    const int L = area.left, T = area.top;
+    const int W = std::max(1, area.width()), H = std::max(1, area.height());
+    const double s = std::max(0.25, scale);
+
+    auto rect = [&](int x0, int y0, int x1, int y1, RGBColor c) {
+        if (x1 <= x0 || y1 <= y0) return;
+        MacRect r = {static_cast<int16_t>(y0), static_cast<int16_t>(x0), static_cast<int16_t>(y1), static_cast<int16_t>(x1)};
+        if (color) qd_.fillRectRGB(r, c);
+        else qd_.fillRect(r, (c.r + c.g + c.b) >= 300 ? QuickDraw::PAT_WHITE
+                             : ((c.r + c.g + c.b) >= 150 ? QuickDraw::PAT_GRAY : QuickDraw::PAT_BLACK));
+    };
+    auto plot = [&](int x, int y, RGBColor c) { rect(x, y, x + 1, y + 1, c); };
+    auto line = [&](double x0, double y0, double x1, double y1, RGBColor c) {
+        int steps = static_cast<int>(std::max(std::fabs(x1 - x0), std::fabs(y1 - y0))) + 1;
+        steps = std::min(steps, 400);
+        for (int k = 0; k <= steps; ++k) {
+            double t = static_cast<double>(k) / steps;
+            plot(static_cast<int>(std::lround(x0 + (x1 - x0) * t)), static_cast<int>(std::lround(y0 + (y1 - y0) * t)), c);
+        }
+    };
+    auto fillTri = [&](double ax, double ay, double bx, double by, double cx, double cy, RGBColor c) {
+        if (ay > by) { std::swap(ax, bx); std::swap(ay, by); }
+        if (ay > cy) { std::swap(ax, cx); std::swap(ay, cy); }
+        if (by > cy) { std::swap(bx, cx); std::swap(by, cy); }
+        int y0 = static_cast<int>(std::ceil(ay)), y2 = static_cast<int>(std::floor(cy));
+        for (int y = y0; y <= y2; ++y) {
+            double yc = y + 0.0;
+            double xa = (cy != ay) ? ax + (cx - ax) * (yc - ay) / (cy - ay) : ax;
+            double xb;
+            if (yc < by) xb = (by != ay) ? ax + (bx - ax) * (yc - ay) / (by - ay) : ax;
+            else xb = (cy != by) ? bx + (cx - bx) * (yc - by) / (cy - by) : bx;
+            if (xa > xb) std::swap(xa, xb);
+            rect(static_cast<int>(std::lround(xa)), y, static_cast<int>(std::lround(xb)) + 1, y + 1, c);
+        }
+    };
+    auto disc = [&](double cx, double cy, double r, RGBColor c) {
+        for (int dy = static_cast<int>(-r); dy <= static_cast<int>(r); ++dy) {
+            double hw = std::sqrt(std::max(0.0, r * r - dy * dy));
+            rect(static_cast<int>(std::lround(cx - hw)), static_cast<int>(std::lround(cy)) + dy,
+                 static_cast<int>(std::lround(cx + hw)) + 1, static_cast<int>(std::lround(cy)) + dy + 1, c);
+        }
+    };
+    auto stars = [&](int count, uint32_t seed, bool twinkle) {
+        for (int i = 0; i < count; ++i) {
+            uint32_t h = ssHash(seed + static_cast<uint32_t>(i) * 2654435761u);
+            int x = L + static_cast<int>(ssUnit(h) * (W - 1));
+            int y = T + static_cast<int>(ssUnit(h >> 16) * (H - 1));
+            double b = twinkle ? 0.55 + 0.45 * std::sin(frame * 0.09 + i * 1.3) : 1.0;
+            uint8_t v = static_cast<uint8_t>(110 + 140 * b);
+            plot(x, y, {v, v, static_cast<uint8_t>(std::min(255, v + 20))});
+            if ((h & 7) == 0 && s >= 0.9) plot(x + 1, y, {v, v, v});
+        }
+    };
+
+    if (mode == 0) {
+        // --- Paper Planes: origami gliders drifting through a moonlit night sky ---
+        if (color) {
+            for (int band = 0; band < H; band += 8) {
+                double t = static_cast<double>(band) / H;
+                rect(L, T + band, L + W, T + std::min(H, band + 8),
+                     {static_cast<uint8_t>(14 + 26 * t), static_cast<uint8_t>(20 + 34 * t), static_cast<uint8_t>(52 + 56 * t)});
+            }
+        } else {
+            rect(L, T, L + W, T + H, {0, 0, 0});
+        }
+        stars(static_cast<int>(70 * s * s) + 20, 0x51A7u, true);
+        double mx = L + W * 0.82, my = T + H * 0.18, mr = 22.0 * s;
+        disc(mx, my, mr, {244, 236, 200});
+        disc(mx - mr * 0.35, my - mr * 0.2, mr * 0.18, {214, 204, 168});
+        disc(mx + mr * 0.3, my + mr * 0.3, mr * 0.12, {220, 210, 176});
+
+        static const RGBColor kPaper[4] = {{248, 248, 252}, {255, 244, 200}, {255, 224, 232}, {214, 236, 255}};
+        const int planes = 8;
+        for (int i = 0; i < planes; ++i) {
+            uint32_t h = ssHash(0xC0FFEEu + static_cast<uint32_t>(i) * 977u);
+            double speed = (0.8 + 1.4 * ssUnit(h)) * s;
+            double span = W + 120.0 * s;
+            double x = L - 60.0 * s + std::fmod(ssUnit(h >> 8) * span + frame * speed, span);
+            double baseY = T + H * (0.12 + 0.76 * ssUnit(h >> 16));
+            double phase = frame * 0.04 + i * 1.7;
+            double y = baseY + std::sin(phase) * 14.0 * s;
+            double tilt = std::cos(phase) * 0.18;
+            double len = (22.0 + static_cast<double>((h >> 4) % 14)) * s;
+            RGBColor paper = kPaper[i % 4];
+            RGBColor shade = {static_cast<uint8_t>(paper.r * 0.72), static_cast<uint8_t>(paper.g * 0.76), static_cast<uint8_t>(paper.b * 0.86)};
+
+            // Fading dotted contrail
+            for (int k = 1; k <= 6; ++k) {
+                uint8_t v = static_cast<uint8_t>(150 - k * 18);
+                plot(static_cast<int>(x - k * 6 * s), static_cast<int>(y + tilt * k * 4 * s), {v, v, static_cast<uint8_t>(v + 30)});
+            }
+            double nx = x + len, ny = y + tilt * len;
+            double tx = x, ty = y - 0.42 * len;
+            double bx = x + 0.12 * len, by = y + 0.22 * len;
+            double fx = x + 0.2 * len, fy = y + 0.05 * len + tilt * 0.2 * len;
+            fillTri(nx, ny, tx, ty, fx, fy, paper);          // Upper wing
+            fillTri(nx, ny, fx, fy, bx, by, shade);          // Keel
+            line(nx, ny, fx, fy, {120, 134, 168});            // Center fold
+        }
+    } else if (mode == 1) {
+        // --- Starfield Warp: streaking stars rushing out from the center ---
+        rect(L, T, L + W, T + H, {0, 0, 0});
+        double cx = L + W / 2.0, cy = T + H / 2.0;
+        int count = static_cast<int>(150 * s) + 30;
+        const double speed = 0.011;
+        for (int i = 0; i < count; ++i) {
+            uint32_t h = ssHash(0x5EEDu + static_cast<uint32_t>(i) * 7919u);
+            double sx = ssUnit(h) * 2.0 - 1.0;
+            double sy = ssUnit(h >> 16) * 2.0 - 1.0;
+            double z0 = ssUnit(ssHash(h));
+            double z = std::fmod(z0 - frame * speed + 100.0, 1.0) * 0.97 + 0.03;
+            double zp = std::min(1.0, z + speed * 4.0);
+            double px = cx + sx / z * W * 0.18, py = cy + sy / z * H * 0.18;
+            double qx = cx + sx / zp * W * 0.18, qy = cy + sy / zp * H * 0.18;
+            if (px < L || px >= L + W || py < T || py >= T + H) continue;
+            double b = 1.0 - z;
+            RGBColor c = {static_cast<uint8_t>(150 + 105 * b), static_cast<uint8_t>(160 + 95 * b), 255};
+            line(qx, qy, px, py, c);
+            if (z < 0.25) rect(static_cast<int>(px) - 1, static_cast<int>(py) - 1, static_cast<int>(px) + 1, static_cast<int>(py) + 1, {255, 255, 255});
+        }
+    } else {
+        // --- Bouncing Macs: little smiling compact computers ricocheting around ---
+        rect(L, T, L + W, T + H, color ? RGBColor{18, 34, 52} : RGBColor{0, 0, 0});
+        stars(static_cast<int>(30 * s) + 10, 0xBEEFu, false);
+        static const RGBColor kScreens[5] = {{40, 128, 148}, {52, 84, 176}, {112, 72, 164}, {48, 136, 84}, {176, 96, 52}};
+        int cw = static_cast<int>(30 * s), ch = static_cast<int>(38 * s);
+        for (int i = 0; i < 5; ++i) {
+            uint32_t h = ssHash(0xFACEu + static_cast<uint32_t>(i) * 131u);
+            double vx = (1.3 + i * 0.37) * s, vy = (1.0 + i * 0.29) * s;
+            int x = L + static_cast<int>(ssTriangle(ssUnit(h) * 1000.0 + frame * vx, std::max(1, W - cw)));
+            int y = T + static_cast<int>(ssTriangle(ssUnit(h >> 16) * 1000.0 + frame * vy, std::max(1, H - ch)));
+            int bodyB = y + ch * 4 / 5;
+            rect(x, y, x + cw, bodyB, {224, 216, 192});                                   // Case
+            rect(x + 3, bodyB, x + cw - 3, y + ch, {196, 186, 160});                      // Foot
+            int si = std::max(2, static_cast<int>(4 * s));
+            int screenB = y + ch / 2;
+            rect(x + si, y + si, x + cw - si, screenB, color ? kScreens[i] : RGBColor{0, 0, 0}); // Screen
+            RGBColor face = {232, 250, 240};
+            int fx = x + cw / 2, fy = y + si + (screenB - y - si) / 2;
+            int e = std::max(1, static_cast<int>(2 * s));
+            rect(fx - 4 * e, fy - 3 * e, fx - 3 * e, fy - 2 * e, face);                   // Eyes
+            rect(fx + 3 * e, fy - 3 * e, fx + 4 * e, fy - 2 * e, face);
+            rect(fx - 3 * e, fy + e, fx - 2 * e, fy + 2 * e, face);                       // Smile
+            rect(fx - 2 * e, fy + 2 * e, fx + 2 * e, fy + 3 * e, face);
+            rect(fx + 2 * e, fy + e, fx + 3 * e, fy + 2 * e, face);
+            int slotY = y + ch * 3 / 5;
+            rect(x + cw / 2, slotY, x + cw - si, slotY + std::max(1, e / 2 + 1), {96, 88, 72}); // Disk slot
+            if (!color) {
+                qd_.frameRect({static_cast<int16_t>(y), static_cast<int16_t>(x), static_cast<int16_t>(bodyB), static_cast<int16_t>(x + cw)});
+            }
+        }
+    }
+}
+
+void MacDesktop::renderScreenSaverCP(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {232, 232, 242});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = srcOr;
+    qd_.drawStringAt(14, 22, "Screen Saver Modules:");
+    for (int m = 0; m < 3; ++m) {
+        int ry = 30 + m * 20;
+        MacRect cr = {static_cast<int16_t>(ry), 18, static_cast<int16_t>(ry + 11), 29};
+        qd_.fillOval(cr, QuickDraw::PAT_WHITE);
+        qd_.frameOval(cr);
+        if (m == screenSaverMode_) {
+            qd_.fillOval({static_cast<int16_t>(ry + 3), 21, static_cast<int16_t>(ry + 8), 26}, QuickDraw::PAT_BLACK);
+        }
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(34, static_cast<int16_t>(ry + 9), screenSaverModeName(m));
+    }
+
+    // Live animated preview monitor (x = 206..386, y = 28..148)
+    MacRect prev = {28, 206, 148, static_cast<int16_t>(std::min(width - 14, 386))};
+    qd_.frameRect({static_cast<int16_t>(prev.top - 3), static_cast<int16_t>(prev.left - 3),
+                   static_cast<int16_t>(prev.bottom + 3), static_cast<int16_t>(prev.right + 3)});
+    MacRect savedClip = qd_.state().clipRect;
+    MacRect pClip = {
+        static_cast<int16_t>(std::max<int>(savedClip.top, w.rect.top + prev.top)),
+        static_cast<int16_t>(std::max<int>(savedClip.left, w.rect.left + prev.left)),
+        static_cast<int16_t>(std::min<int>(savedClip.bottom, w.rect.top + prev.bottom)),
+        static_cast<int16_t>(std::min<int>(savedClip.right, w.rect.left + prev.right))
+    };
+    qd_.setClipRect(pClip);
+    renderScreenSaverScene(prev, frameCount_, screenSaverMode_, 0.5);
+    qd_.setClipRect(savedClip);
+    qd_.frameRect(prev);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawCenteredString({152, prev.left, 166, prev.right}, std::string("Preview: ") + screenSaverModeName(screenSaverMode_));
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(14, 104, "Start after idle:");
+    struct TOpt { int minutes; int x0, x1; const char* lbl; };
+    static const TOpt kOpts[5] = {{0, 14, 62, "Never"}, {1, 66, 94, "1"}, {5, 98, 126, "5"}, {10, 130, 162, "10"}, {30, 166, 198, "30"}};
+    for (const auto& o : kOpts) {
+        MacRect br = {112, static_cast<int16_t>(o.x0), 130, static_cast<int16_t>(o.x1)};
+        bool sel = (screenSaverTimeoutMin_ == o.minutes);
+        if (qd_.colorMode()) qd_.fillRectRGB(br, sel ? RGBColor{176, 206, 250} : RGBColor{250, 250, 254});
+        else qd_.fillRect(br, sel ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+        qd_.frameRect(br);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txMode = (!qd_.colorMode() && sel) ? srcBic : srcOr;
+        qd_.drawCenteredString(br, o.lbl);
+        qd_.state().txMode = srcOr;
+    }
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(14, 146, "minutes of inactivity");
+
+    qd_.moveTo(10, 176); qd_.lineTo(static_cast<int16_t>(width - 12), 176);
+    qd_.drawStringAt(14, 196, "Move the mouse, click, or press any key to wake.");
+    qd_.drawStringAt(14, 212, "Saved under [screensaver] in classicmac.ini.");
+    qd_.drawButton({static_cast<int16_t>(height - 36), 14, static_cast<int16_t>(height - 14), 120}, "Test", true);
+    qd_.drawButton({static_cast<int16_t>(height - 36), 128, static_cast<int16_t>(height - 14), 234}, "Done", false);
+}
+
+void MacDesktop::handleScreenSaverCPClick(const DeskWindow& w, int lx, int ly) {
+    int height = w.rect.height();
+    if (lx >= 14 && lx <= 200 && ly >= 28 && ly < 88) {
+        setScreenSaverMode((ly - 28) / 20);
+        return;
+    }
+    if (lx >= 206 && lx <= 386 && ly >= 28 && ly <= 148) {
+        startScreenSaver();
+        return;
+    }
+    if (ly >= 112 && ly <= 130) {
+        static const int kMin[5] = {0, 1, 5, 10, 30};
+        static const int kX0[5] = {14, 66, 98, 130, 166};
+        static const int kX1[5] = {62, 94, 126, 162, 198};
+        for (int i = 0; i < 5; ++i) {
+            if (lx >= kX0[i] && lx <= kX1[i]) {
+                setScreenSaverTimeoutMin(kMin[i]);
+                return;
+            }
+        }
+        return;
+    }
+    if (ly >= height - 36 && ly <= height - 14) {
+        if (lx >= 14 && lx <= 120) startScreenSaver();
+        else if (lx >= 128 && lx <= 234) closeWindow(w.id);
+    }
 }
 
 } // namespace mac

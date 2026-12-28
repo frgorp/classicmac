@@ -144,6 +144,13 @@ bool EmulatorConfig::parseString(const std::string& content) {
             else if (key == "show_day_of_week") show_day_of_week = parseBool(val, show_day_of_week);
             else if (key == "flash_separators") flash_separators = parseBool(val, flash_separators);
         }
+        if (section == "screensaver") {
+            if (key == "screensaver_mode" || key == "mode") {
+                if (val == "paper_planes" || val == "starfield" || val == "bouncing_macs") screensaver_mode = val;
+            } else if (key == "screensaver_timeout_min" || key == "timeout_min") {
+                screensaver_timeout_min = std::clamp(std::atoi(val.c_str()), 0, 120);
+            }
+        }
         if (section == "bookmarks") {
             size_t pipe = val.find('|');
             if (pipe != std::string::npos) {
@@ -229,6 +236,9 @@ std::string EmulatorConfig::serialize() const {
         << "show_seconds = " << (show_seconds ? "true" : "false") << "\n"
         << "show_day_of_week = " << (show_day_of_week ? "true" : "false") << "\n"
         << "flash_separators = " << (flash_separators ? "true" : "false") << "\n\n"
+        << "[screensaver]\n"
+        << "screensaver_mode = " << screensaver_mode << "\n"
+        << "screensaver_timeout_min = " << screensaver_timeout_min << "\n\n"
         << "[bookmarks]\n";
     for (size_t i = 0; i < bookmarks.size(); ++i) {
         oss << "bookmark_" << i << " = " << bookmarks[i].first << "|" << bookmarks[i].second << "\n";

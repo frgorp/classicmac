@@ -279,10 +279,10 @@ TEST_F(DesktopOS755Fixture, TeachTextGrowBoxClampsScrollAndShadedWindowIgnoresGr
 }
 
 TEST_F(DesktopOS755Fixture, FinderListViewHorizontalScrollAndGrowClampsScrollX) {
-    // Switch View -> by Name (View menu is at x=112..154, item 1 is "by Name")
+    // Switch View -> by Name (View menu is at x=112..154, item 2 is "by Name")
     desktop.onMouseDown(124, 10, false, false, false);
-    desktop.onMouseDown(124, 21 + 16 + 8, false, false, false);
-    desktop.onMouseUp(124, 21 + 16 + 8);
+    desktop.onMouseDown(124, 21 + 2 * 16 + 8, false, false, false);
+    desktop.onMouseUp(124, 21 + 2 * 16 + 8);
 
     const DeskWindow* hd = desktop.activeWindow();
     ASSERT_NE(hd, nullptr);
@@ -526,10 +526,10 @@ TEST_F(DesktopOS755Fixture, LabelMenuSevenColorsAndSortableListViewColumns) {
     desktop.onMouseDown(172, 21 + 1 * 16 + 8, false, false, false);
     desktop.onMouseUp(172, 21 + 1 * 16 + 8);
 
-    // Switch View -> by Name (View menu x=112..154, item 1)
+    // Switch View -> by Name (View menu x=112..154, item 2)
     desktop.onMouseDown(124, 10, false, false, false);
-    desktop.onMouseDown(124, 21 + 16 + 8, false, false, false);
-    desktop.onMouseUp(124, 21 + 16 + 8);
+    desktop.onMouseDown(124, 21 + 2 * 16 + 8, false, false, false);
+    desktop.onMouseUp(124, 21 + 2 * 16 + 8);
     EXPECT_TRUE(desktop.listView());
     EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Name);
 
@@ -1150,8 +1150,8 @@ TEST_F(DesktopOS755Fixture, FinderListViewSubfolderDisclosureTrianglesExpandColl
 
     // Switch to List View (View -> by Name)
     desktop.onMouseDown(124, 10, false, false, false);
-    desktop.onMouseDown(124, 21 + 16 + 8, false, false, false);
-    desktop.onMouseUp(124, 21 + 16 + 8);
+    desktop.onMouseDown(124, 21 + 2 * 16 + 8, false, false, false);
+    desktop.onMouseUp(124, 21 + 2 * 16 + 8);
     ASSERT_TRUE(desktop.listView());
 
     const DeskWindow* vw = desktop.activeWindow();
@@ -1206,8 +1206,8 @@ TEST_F(DesktopOS755Fixture, FinderDuplicateCmdDAndMakeAliasCmdMOnHDAndHostVolume
     ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
     // Switch to List View for deterministic row hit-testing
     desktop.onMouseDown(124, 10, false, false, false);
-    desktop.onMouseDown(124, 21 + 16 + 8, false, false, false);
-    desktop.onMouseUp(124, 21 + 16 + 8);
+    desktop.onMouseDown(124, 21 + 2 * 16 + 8, false, false, false);
+    desktop.onMouseUp(124, 21 + 2 * 16 + 8);
 
     // Type "read" to select "Read Me 7.5.5"
     desktop.onKeyDown('r', 0, false, false);
@@ -1495,8 +1495,8 @@ TEST_F(DesktopOS755Fixture, FinderMarqueeDragAndShiftClickMultiSelectLabelDuplic
 
     // 2. Switch to List View (View -> by Name) and test Shift+Click toggle!
     desktop.onMouseDown(124, 10, false, false, false);
-    desktop.onMouseDown(124, 21 + 16 + 8, false, false, false);
-    desktop.onMouseUp(124, 21 + 16 + 8);
+    desktop.onMouseDown(124, 21 + 2 * 16 + 8, false, false, false);
+    desktop.onMouseUp(124, 21 + 2 * 16 + 8);
     hd = desktop.activeWindow();
     ASSERT_TRUE(desktop.listView());
 
@@ -1861,14 +1861,14 @@ TEST_F(DesktopOS755Fixture, SpecialRestartAndShutDownDialogsWithSafeSwitchOffScr
 }
 
 TEST_F(DesktopOS755Fixture, ViewCleanUpByNameAndCleanUpSelectionInIconView) {
-    // Switch to List View first, then choose View -> Clean Up by Name (View menu x=112..154, item 6)
+    // Switch to List View first, then choose View -> Clean Up by Name (View menu x=112..154, item 8)
     desktop.onMouseDown(124, 10, false, false, false);
-    desktop.onMouseDown(124, 21 + 16 + 8, false, false, false);
-    desktop.onMouseUp(124, 21 + 16 + 8);
+    desktop.onMouseDown(124, 21 + 2 * 16 + 8, false, false, false);
+    desktop.onMouseUp(124, 21 + 2 * 16 + 8);
     ASSERT_TRUE(desktop.listView());
 
-    // Item 6: 5 items + 1 separator above it -> y = 21 + 5*16 + 9 + 8 = 118
-    int cleanByNameY = 21 + 5 * 16 + 9 + 8;
+    // Item 8: 7 items + 1 separator above it -> y = 21 + 7*16 + 9 + 8 = 150
+    int cleanByNameY = 21 + 7 * 16 + 9 + 8;
     desktop.onMouseDown(124, 10, false, false, false);
     desktop.onMouseDown(124, cleanByNameY, false, false, false);
     desktop.onMouseUp(124, cleanByNameY);
@@ -1889,7 +1889,7 @@ TEST_F(DesktopOS755Fixture, ViewCleanUpByNameAndCleanUpSelectionInIconView) {
                   toLower(desktop.finderItemNameAt(*hd, order[i])));
     }
 
-    // Trigger View -> Clean Up Selection (item 7) cleanly!
+    // Trigger View -> Clean Up Selection (item 9) cleanly!
     desktop.onMouseDown(124, 10, false, false, false);
     desktop.onMouseDown(124, cleanByNameY + 16, false, false, false);
     desktop.onMouseUp(124, cleanByNameY + 16);
@@ -2364,8 +2364,8 @@ TEST_F(DesktopOS755Fixture, ViewsControlPanelTabLiveFinderAndConfigPersistence) 
     // 4. Verify live Finder rendering works in BOTH Small Icon View and List View with Date + Folder Sizes
     desktop.render();
     desktop.onMouseDown(120, 10, false, false, false); // View menu
-    desktop.onMouseDown(124, 21 + 16 + 8, false, false, false); // by Name (List View)
-    desktop.onMouseUp(124, 21 + 16 + 8);
+    desktop.onMouseDown(124, 21 + 2 * 16 + 8, false, false, false); // by Name (List View)
+    desktop.onMouseUp(124, 21 + 2 * 16 + 8);
     EXPECT_TRUE(desktop.listView());
     desktop.render();
 
@@ -3424,6 +3424,311 @@ TEST_F(DesktopOS755Fixture, RaytracerPPCOnMacintoshHDLauncherAndRunDemoRouting) 
     EXPECT_EQ(desktop.lastBuiltinPPCRequest(), "raytrace-ppc");
     if (desktop.isRunningPPCApp()) desktop.forceQuitApp();
     EXPECT_FALSE(desktop.isRunningPPCApp());
+}
+
+TEST_F(DesktopOS755Fixture, SimpleTextPlainTalkSpeechStyleAndFind) {
+    desktop.setHiResMode(true);
+    int beeps = 0;
+    desktop.onBeep = [&]() { ++beeps; };
+
+    // Open SimpleText via Apple Menu item 7
+    desktop.onMouseDown(10, 8, false, false, false);
+    desktop.onMouseDown(20, 21 + 16 * 6 + 9 + 4, false, false, false);
+    desktop.onMouseUp(20, 21 + 16 * 6 + 9 + 4);
+    const DeskWindow* tw = desktop.activeWindow();
+    ASSERT_NE(tw, nullptr);
+    ASSERT_EQ(tw->kind, DeskWinKind::TeachText);
+    const std::string doc = "The quick brown fox jumps over the lazy dog.\nA second fox appears.\nFox fox FOX!";
+    desktop.setSimpleTextDocument(doc);
+    int tl = tw->rect.left, tt = tw->rect.top, tW = tw->rect.width(), tH = tw->rect.height();
+
+    // 1. Font/Style toolbar: Monaco + Bold / Italic / Underline toggles
+    desktop.onMouseDown(tl + 6 + 2 * 62 + 20, tt + 10, false, false, false);
+    desktop.onMouseUp(tl + 6 + 2 * 62 + 20, tt + 10);
+    EXPECT_EQ(desktop.simpleTextFont(), FONT_MONACO);
+    for (int bx : {205, 225, 245}) {
+        desktop.onMouseDown(tl + bx, tt + 10, false, false, false);
+        desktop.onMouseUp(tl + bx, tt + 10);
+    }
+    EXPECT_EQ(desktop.simpleTextFace(), STYLE_BOLD | STYLE_ITALIC | STYLE_UNDERLINE);
+    desktop.onMouseDown(tl + 205, tt + 10, false, false, false); // Bold off
+    desktop.onMouseUp(tl + 205, tt + 10);
+    EXPECT_EQ(desktop.simpleTextFace(), STYLE_ITALIC | STYLE_UNDERLINE);
+    desktop.render();
+
+    // 2. PlainTalk voice selector cycles Fred -> Victoria -> Zarvox -> Trinoids; [Speak] reads whole doc
+    EXPECT_EQ(desktop.simpleTextVoice(), 0);
+    desktop.onMouseDown(tl + 350, tt + 10, false, false, false);
+    desktop.onMouseUp(tl + 350, tt + 10);
+    EXPECT_EQ(desktop.simpleTextVoice(), 1);
+    EXPECT_STREQ(MacDesktop::speechVoiceName(desktop.simpleTextVoice()), "Victoria");
+    desktop.onMouseDown(tl + 350, tt + 10, false, false, false);
+    desktop.onMouseUp(tl + 350, tt + 10);
+    desktop.onMouseDown(tl + 350, tt + 10, false, false, false);
+    desktop.onMouseUp(tl + 350, tt + 10);
+    EXPECT_EQ(desktop.simpleTextVoice(), 3);
+    desktop.onMouseDown(tl + 290, tt + 10, false, false, false); // [Speak]
+    desktop.onMouseUp(tl + 290, tt + 10);
+    EXPECT_TRUE(desktop.isSimpleTextSpeaking());
+    EXPECT_EQ(desktop.lastSpokenText(), doc);
+    desktop.render();
+
+    // 3. Cmd+F inline Find bar: type "fox" -> 5 case-insensitive matches highlighted
+    desktop.onKeyDown('f', 0x03, false, true);
+    ASSERT_TRUE(desktop.isTextFindOpen());
+    for (char c : std::string("fox")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    EXPECT_EQ(desktop.textFindQuery(), "fox");
+    EXPECT_EQ(desktop.textFindMatches().size(), 5u);
+    EXPECT_EQ(desktop.simpleTextDocument(), doc); // Typing went to the Find field, not the document
+    desktop.onKeyDown('\r', 0x24, false, false);   // Return = Find Next
+    EXPECT_EQ(desktop.textFindCurrent(), 0);
+    EXPECT_EQ(desktop.simpleTextSelStart(), doc.find("fox"));
+    EXPECT_EQ(desktop.simpleTextSelEnd(), doc.find("fox") + 3);
+    desktop.render();
+
+    // Cmd+G Find Again, Shift+Cmd+G Find Previous (wrapping around)
+    desktop.onKeyDown('g', 0x05, false, true);
+    EXPECT_EQ(desktop.textFindCurrent(), 1);
+    desktop.onKeyDown('g', 0x05, true, true);
+    EXPECT_EQ(desktop.textFindCurrent(), 0);
+    desktop.onKeyDown('g', 0x05, true, true);
+    EXPECT_EQ(desktop.textFindCurrent(), 4);
+    EXPECT_EQ(doc.substr(desktop.simpleTextSelStart(), 3), "FOX");
+
+    // Find bar [Next] button (lx=248) wraps back to the first match
+    int barTop = tt + tH - 16 - 22;
+    desktop.onMouseDown(tl + 248, barTop + 11, false, false, false);
+    desktop.onMouseUp(tl + 248, barTop + 11);
+    EXPECT_EQ(desktop.textFindCurrent(), 0);
+
+    // 4. Cmd+J speaks only the selected text (the current match)
+    desktop.onKeyDown('j', 0x26, false, true);
+    EXPECT_EQ(desktop.lastSpokenText(), "fox");
+
+    // 5. Missing word beeps & reports Not found; [x] closes the Find bar
+    desktop.onMouseDown(tl + 100, barTop + 11, false, false, false); // Focus Find field
+    desktop.onMouseUp(tl + 100, barTop + 11);
+    for (int i = 0; i < 3; ++i) desktop.onKeyDown(8, 0x33, false, false);
+    for (char c : std::string("zebra")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    int beepsBefore = beeps;
+    desktop.onKeyDown('\r', 0x24, false, false);
+    EXPECT_GT(beeps, beepsBefore);
+    EXPECT_EQ(desktop.textFindCurrent(), -1);
+    desktop.render();
+    desktop.onMouseDown(tl + tW - 29, barTop + 11, false, false, false);
+    desktop.onMouseUp(tl + tW - 29, barTop + 11);
+    EXPECT_FALSE(desktop.isTextFindOpen());
+
+    // Escape key also closes the bar after re-opening with Cmd+F
+    desktop.onKeyDown('f', 0x03, false, true);
+    EXPECT_TRUE(desktop.isTextFindOpen());
+    desktop.onKeyDown(27, 0x35, false, false);
+    EXPECT_FALSE(desktop.isTextFindOpen());
+}
+
+TEST_F(DesktopOS755Fixture, ClassicMacScreenSaverPaperPlanesStarfieldAndDismiss) {
+    desktop.setHiResMode(true);
+    int sw = qd.screenWidth();
+    int sh = qd.screenHeight();
+    auto litPixels = [&]() {
+        const uint8_t* fb = qd.colorFramebuffer();
+        int lit = 0;
+        for (int i = 0; i < sw * sh; i += 7) {
+            if (fb[i * 3] + fb[i * 3 + 1] + fb[i * 3 + 2] > 360) ++lit;
+        }
+        return lit;
+    };
+
+    // 1. Special -> Start Screen Saver (item 10: 7 regular items + 3 separators above it)
+    EXPECT_EQ(desktop.screenSaverMode(), 0);
+    EXPECT_STREQ(MacDesktop::screenSaverModeName(0), "Paper Planes");
+    desktop.onMouseDown(220, 10, false, false, false);
+    int ssY = 21 + 7 * 16 + 3 * 9 + 8;
+    desktop.onMouseDown(224, ssY, false, false, false);
+    desktop.onMouseUp(224, ssY);
+    ASSERT_TRUE(desktop.isScreenSaverActive());
+    for (int i = 0; i < 30; ++i) desktop.tick();
+    EXPECT_EQ(desktop.screenSaverFrame(), 30);
+    desktop.render();
+    const uint8_t* fb = qd.colorFramebuffer();
+    EXPECT_LT(fb[0] + fb[1] + fb[2], 200); // Night sky replaces the menu bar & desktop
+    EXPECT_GT(litPixels(), 20);            // Paper planes, moon & stars are drawn
+
+    // Sub-4px mouse jitter does not wake; a real move does
+    MacPoint p = desktop.cursorPos();
+    desktop.onMouseMove(p.h + 2, p.v + 1, false);
+    EXPECT_TRUE(desktop.isScreenSaverActive());
+    desktop.onMouseMove(p.h + 60, p.v + 40, false);
+    EXPECT_FALSE(desktop.isScreenSaverActive());
+
+    // 2. Starfield Warp: streaking stars; any key wakes without being passed through
+    desktop.setScreenSaverMode(1);
+    desktop.startScreenSaver();
+    for (int i = 0; i < 12; ++i) desktop.tick();
+    desktop.render();
+    EXPECT_GT(litPixels(), 10);
+    size_t winsBefore = desktop.windows().size();
+    desktop.onKeyDown('n', 0x2D, false, true); // Cmd+N would create a folder if passed through
+    EXPECT_FALSE(desktop.isScreenSaverActive());
+    EXPECT_EQ(desktop.windows().size(), winsBefore);
+
+    // 3. Bouncing Macs: a click wakes the Mac and is swallowed
+    desktop.setScreenSaverMode(2);
+    desktop.startScreenSaver();
+    for (int i = 0; i < 40; ++i) desktop.tick();
+    desktop.render();
+    EXPECT_GT(litPixels(), 10);
+    const DeskWindow* before = desktop.activeWindow();
+    desktop.onMouseDown(sw / 2, sh / 2, false, false, false);
+    desktop.onMouseUp(sw / 2, sh / 2);
+    EXPECT_FALSE(desktop.isScreenSaverActive());
+    EXPECT_EQ(desktop.activeWindow(), before);
+
+    // 4. Idle timeout (1 minute = 3600 ticks at 60 Hz) starts the saver automatically
+    desktop.setScreenSaverTimeoutMin(1);
+    for (int i = 0; i < 3599; ++i) desktop.tick();
+    EXPECT_FALSE(desktop.isScreenSaverActive());
+    desktop.tick();
+    EXPECT_TRUE(desktop.isScreenSaverActive());
+    desktop.onKeyDown(' ', 0x31, false, false);
+    EXPECT_FALSE(desktop.isScreenSaverActive());
+    EXPECT_EQ(desktop.idleTicks(), 0);
+
+    // 5. Control Panels -> General -> [Screen Saver...] -> module, idle timeout, live preview & Test
+    desktop.setScreenSaverTimeoutMin(0);
+    desktop.onMouseDown(16, 10, false, false, false);
+    int cpY = 21 + 7 * 16 + 2 * 9 + 8;
+    desktop.onMouseDown(24, cpY, false, false, false);
+    desktop.onMouseUp(24, cpY);
+    const DeskWindow* cp = desktop.activeWindow();
+    ASSERT_NE(cp, nullptr);
+    ASSERT_EQ(cp->kind, DeskWinKind::ControlPanel);
+    ASSERT_EQ(desktop.controlPanelTab(), 0);
+    desktop.onMouseDown(cp->rect.left + 376, cp->rect.top + 235, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 376, cp->rect.top + 235);
+    const DeskWindow* sc = desktop.activeWindow();
+    ASSERT_NE(sc, nullptr);
+    ASSERT_EQ(sc->kind, DeskWinKind::ScreenSaverCP);
+    desktop.onMouseDown(sc->rect.left + 60, sc->rect.top + 55, false, false, false); // "Starfield Warp"
+    desktop.onMouseUp(sc->rect.left + 60, sc->rect.top + 55);
+    EXPECT_EQ(desktop.screenSaverMode(), 1);
+    desktop.onMouseDown(sc->rect.left + 146, sc->rect.top + 121, false, false, false); // "10" minutes
+    desktop.onMouseUp(sc->rect.left + 146, sc->rect.top + 121);
+    EXPECT_EQ(desktop.screenSaverTimeoutMin(), 10);
+    for (int i = 0; i < 6; ++i) desktop.tick();
+    desktop.render(); // Live preview animates inside the control panel
+    desktop.onMouseDown(sc->rect.left + 60, sc->rect.top + sc->rect.height() - 25, false, false, false); // [Test]
+    desktop.onMouseUp(sc->rect.left + 60, sc->rect.top + sc->rect.height() - 25);
+    EXPECT_TRUE(desktop.isScreenSaverActive());
+    desktop.onKeyDown(27, 0x35, false, false);
+    EXPECT_FALSE(desktop.isScreenSaverActive());
+}
+
+TEST_F(DesktopOS755Fixture, FinderViewMenuSmallIconNameSizeKindLabelDate) {
+    desktop.setHiResMode(true);
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+    auto chooseView = [&](int item) {
+        desktop.onMouseDown(124, 10, false, false, false);
+        desktop.onMouseDown(124, 21 + item * 16 + 8, false, false, false);
+        desktop.onMouseUp(124, 21 + item * 16 + 8);
+    };
+
+    // by Small Icon / by Icon
+    chooseView(0);
+    EXPECT_FALSE(desktop.listView());
+    EXPECT_TRUE(desktop.viewSmallIcons());
+    desktop.render();
+    chooseView(1);
+    EXPECT_FALSE(desktop.listView());
+    EXPECT_FALSE(desktop.viewSmallIcons());
+
+    // by Name / Size / Kind / Label -> List View sorted by that column
+    chooseView(2);
+    EXPECT_TRUE(desktop.listView());
+    EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Name);
+    chooseView(3);
+    EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Size);
+    chooseView(4);
+    EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Kind);
+    chooseView(5);
+    EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Label);
+
+    // by Date -> shows Modified column, newest first
+    EXPECT_FALSE(desktop.viewShowDate());
+    chooseView(6);
+    EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Date);
+    EXPECT_TRUE(desktop.viewShowDate());
+    auto order = desktop.sortedFinderIndicesForWindow(*hd);
+    ASSERT_GE(order.size(), 9u);
+    for (size_t i = 1; i < order.size(); ++i) {
+        EXPECT_GE(MacDesktop::finderItemModDays(desktop.finderItemNameAt(*hd, order[i - 1])),
+                  MacDesktop::finderItemModDays(desktop.finderItemNameAt(*hd, order[i])));
+    }
+    std::string d = MacDesktop::finderItemModDate("Read Me 7.5.5");
+    EXPECT_NE(d.find(", 199"), std::string::npos);
+    desktop.render();
+
+    // Open View menu with checkmark on "by Date" (renders cleanly)
+    desktop.onMouseDown(124, 10, false, false, false);
+    desktop.render();
+    desktop.onMouseDown(124, 21 + 6 * 16 + 8, false, false, false); // by Date again -> oldest first
+    desktop.onMouseUp(124, 21 + 6 * 16 + 8);
+    order = desktop.sortedFinderIndicesForWindow(*hd);
+    for (size_t i = 1; i < order.size(); ++i) {
+        EXPECT_LE(MacDesktop::finderItemModDays(desktop.finderItemNameAt(*hd, order[i - 1])),
+                  MacDesktop::finderItemModDays(desktop.finderItemNameAt(*hd, order[i])));
+    }
+
+    // Clicking the "Name" column header switches back to Name; "Modified" header re-selects Date
+    desktop.onMouseDown(hd->rect.left + 30, hd->rect.top + 28, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 30, hd->rect.top + 28);
+    EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Name);
+    desktop.onMouseDown(hd->rect.left + 380, hd->rect.top + 28, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 380, hd->rect.top + 28);
+    EXPECT_EQ(desktop.finderSortCol(), FinderSortCol::Date);
+}
+
+TEST_F(DesktopOS755Fixture, ScreenSaverConfigPersistenceRoundTrip) {
+    // Mode ids round-trip through the desktop
+    for (int m = 0; m < 3; ++m) {
+        ASSERT_TRUE(desktop.setScreenSaverModeById(MacDesktop::screenSaverModeId(m)));
+        EXPECT_EQ(desktop.screenSaverMode(), m);
+    }
+    EXPECT_FALSE(desktop.setScreenSaverModeById("bogus_module"));
+
+    EmulatorConfig cfg;
+    EXPECT_EQ(cfg.screensaver_mode, "paper_planes");
+    EXPECT_EQ(cfg.screensaver_timeout_min, 0);
+    desktop.setScreenSaverMode(1);
+    desktop.setScreenSaverTimeoutMin(10);
+    cfg.screensaver_mode = MacDesktop::screenSaverModeId(desktop.screenSaverMode());
+    cfg.screensaver_timeout_min = desktop.screenSaverTimeoutMin();
+
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[screensaver]"), std::string::npos);
+    EXPECT_NE(ini.find("screensaver_mode = starfield"), std::string::npos);
+    EXPECT_NE(ini.find("screensaver_timeout_min = 10"), std::string::npos);
+
+    EmulatorConfig loaded;
+    ASSERT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.screensaver_mode, "starfield");
+    EXPECT_EQ(loaded.screensaver_timeout_min, 10);
+
+    desktop.reset(true);
+    ASSERT_TRUE(desktop.setScreenSaverModeById(loaded.screensaver_mode));
+    desktop.setScreenSaverTimeoutMin(loaded.screensaver_timeout_min);
+    EXPECT_EQ(desktop.screenSaverMode(), 1);
+    EXPECT_EQ(desktop.screenSaverTimeoutMin(), 10);
+
+    // Invalid values are rejected / clamped
+    EmulatorConfig bad;
+    ASSERT_TRUE(bad.parseString("[screensaver]\nscreensaver_mode = bogus\nscreensaver_timeout_min = 999\n"));
+    EXPECT_EQ(bad.screensaver_mode, "paper_planes");
+    EXPECT_EQ(bad.screensaver_timeout_min, 120);
+    desktop.setScreenSaverTimeoutMin(-5);
+    EXPECT_EQ(desktop.screenSaverTimeoutMin(), 0);
 }
 
 } // namespace

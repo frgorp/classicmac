@@ -1499,6 +1499,7 @@ int M68kCPU::runWithDebugTraps(int maxInstructions) {
     if (halted || maxInstructions <= 0) return 0;
     yieldRequested = false;
     hitBreakpoint = false;
+    hitTempBreakpoint = false;
     hitWatchpoint = false;
     const uint32_t startPc = pc & 0x00FFFFFFu;
     const bool hasBps = !breakpoints_.empty();
@@ -1507,9 +1508,16 @@ int M68kCPU::runWithDebugTraps(int maxInstructions) {
     int totalRan = 0;
     for (int i = 0; i < maxInstructions && !halted && !yieldRequested; ++i) {
         uint32_t curPc = pc & 0x00FFFFFFu;
-        if (hasBps && (i > 0 || curPc != startPc) && breakpoints_.count(curPc) != 0u) {
+        if ((i > 0 || curPc != startPc) &&
+            ((tempBreakpoint_ != 0u && curPc == tempBreakpoint_) ||
+             (hasBps && breakpoints_.count(curPc) != 0u))) {
             hitBreakpoint = true;
             lastBreakpointPc = curPc;
+            if (tempBreakpoint_ != 0u && curPc == tempBreakpoint_) {
+                tempBreakpoint_ = 0u;      // one-shot Run to Cursor
+                hitTempBreakpoint = true;
+            }
+            dbgStopLatched_ = true;
             break;
         }
         if (doProf) {
@@ -1520,6 +1528,7 @@ int M68kCPU::runWithDebugTraps(int maxInstructions) {
         totalRan += ran;
         if (ran == 0) break;
         if (hasWps && checkWatchpoints()) {
+            dbgStopLatched_ = true;
             break;
         }
     }
@@ -1528,7 +1537,14 @@ int M68kCPU::runWithDebugTraps(int maxInstructions) {
 
 int M68kCPU::run(int maxInstructions) {
     if (halted || maxInstructions <= 0) return 0;
-    if (CM_UNLIKELY(!breakpoints_.empty() || !watchpoints_.empty() || profilerEnabled_)) {
+    // Hold position on an unacknowledged breakpoint/watchpoint stop so host frame loops that call
+    // run() repeatedly can't slip past it; the debugger acknowledges by clearing hitBreakpoint /
+    // hitWatchpoint. (One branch per run() call -- zero per-instruction overhead.)
+    if (CM_UNLIKELY(dbgStopLatched_)) {
+        if (hitBreakpoint || hitWatchpoint) return 0;
+        dbgStopLatched_ = false;
+    }
+    if (CM_UNLIKELY(!breakpoints_.empty() || tempBreakpoint_ != 0u || !watchpoints_.empty() || profilerEnabled_)) {
         return runWithDebugTraps(maxInstructions);
     }
     return runHot(maxInstructions);

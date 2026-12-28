@@ -8,6 +8,7 @@
 #include "toolbox.h"
 #include "disk_loader.h"
 #include <array>
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -50,7 +51,8 @@ enum class DeskWinKind {
     SimpleSound,       // Mac OS 7.5.5 SimpleSound Alert Selector & Recorder
     DiskFirstAid,      // Mac OS 7.5.5 Disk First Aid HFS Volume Verifier/Repair
     MapDA,             // Classic Mac Map Desk Accessory (cities, lat/long, time zones, distance)
-    MacGuide           // Mac OS 7.5.5 Macintosh Guide (Apple Guide) interactive help viewer
+    MacGuide,          // Mac OS 7.5.5 Macintosh Guide (Apple Guide) interactive help viewer
+    ScreenSaverCP      // Classic Mac Screen Saver control panel (module picker, live preview, idle timeout)
 };
 
 struct AlertSoundEntry {
@@ -115,7 +117,8 @@ enum class FinderSortCol {
     Name = 0,
     Size = 1,
     Kind = 2,
-    Label = 3
+    Label = 3,
+    Date = 4
 };
 
 struct MemoryReportEntry {
@@ -572,6 +575,47 @@ public:
     // Last built-in PowerPC launch request (e.g. "raytrace-ppc")
     const std::string& lastBuiltinPPCRequest() const { return lastPPCRequest_; }
 
+    // SimpleText PlainTalk Speech, Font/Style & inline Find
+    int16_t simpleTextFont() const { return textFont_; }
+    uint8_t simpleTextFace() const { return textFace_; }
+    void setSimpleTextFace(uint8_t face) { textFace_ = face; dirty_ = true; }
+    const std::string& simpleTextDocument() const { return textDoc_; }
+    void setSimpleTextDocument(const std::string& text);
+    size_t simpleTextSelStart() const { return std::min(textCursor_, textSelAnchor_); }
+    size_t simpleTextSelEnd() const { return std::max(textCursor_, textSelAnchor_); }
+    int simpleTextVoice() const { return speechVoice_; }
+    void setSimpleTextVoice(int voice);
+    static const char* speechVoiceName(int voice);
+    bool speakSimpleText();
+    bool isSimpleTextSpeaking() const { return speakingTicks_ > 0; }
+    const std::string& lastSpokenText() const { return lastSpokenText_; }
+    bool isTextFindOpen() const { return textFindOpen_; }
+    const std::string& textFindQuery() const { return textFindQuery_; }
+    std::vector<size_t> textFindMatches() const;
+    int textFindCurrent() const { return textFindIdx_; }
+    void openTextFind();
+    void closeTextFind();
+    bool textFindNext(bool backwards = false);
+
+    // Classic Mac Screen Saver (Paper Planes / Starfield Warp / Bouncing Macs)
+    void startScreenSaver();
+    void stopScreenSaver();
+    bool isScreenSaverActive() const { return screenSaverActive_; }
+    int screenSaverMode() const { return screenSaverMode_; }
+    void setScreenSaverMode(int mode);
+    static const char* screenSaverModeName(int mode);
+    static const char* screenSaverModeId(int mode);
+    bool setScreenSaverModeById(const std::string& id);
+    int screenSaverTimeoutMin() const { return screenSaverTimeoutMin_; }
+    void setScreenSaverTimeoutMin(int minutes);
+    int screenSaverFrame() const { return screenSaverFrame_; }
+    int idleTicks() const { return idleTicks_; }
+    void openScreenSaverControlPanel();
+
+    // Finder "Date Modified" (deterministic per item; drives View -> by Date)
+    static int finderItemModDays(const std::string& name);
+    static std::string finderItemModDate(const std::string& name);
+
     // Mac OS 7.5.5 SimpleSound App inspection & controls
     const std::vector<AlertSoundEntry>& simpleSounds() const { return simpleSounds_; }
     bool isSoundRecording() const { return soundRecording_; }
@@ -910,6 +954,25 @@ private:
     int guideCoachTimer_ = 0;
     MacRect guideCoachRect_{};
 
+    // SimpleText Speech / Style / Find state
+    uint8_t textFace_ = 0;      // STYLE_BOLD | STYLE_ITALIC | STYLE_UNDERLINE
+    int speechVoice_ = 0;       // 0 Fred, 1 Victoria, 2 Zarvox, 3 Trinoids
+    std::string lastSpokenText_;
+    int speakingTicks_ = 0;
+    bool textFindOpen_ = false;
+    bool textFindFocused_ = false;
+    std::string textFindQuery_;
+    int textFindIdx_ = -1;
+
+    // Classic Mac Screen Saver state
+    bool screenSaverActive_ = false;
+    int screenSaverMode_ = 0;
+    int screenSaverTimeoutMin_ = 0;
+    int screenSaverFrame_ = 0;
+    int screenSaverGrace_ = 0;
+    int idleTicks_ = 0;
+    MacPoint screenSaverAnchor_{};
+
     // Mac OS 7.5.5 SimpleSound App state
     std::vector<AlertSoundEntry> simpleSounds_;
     int simpleSoundSel_ = 1; // Default "Sosumi"
@@ -1039,6 +1102,11 @@ private:
     void renderMapDA(const DeskWindow& w);
     void renderMacGuide(const DeskWindow& w);
     void renderGuideCoachMark();
+    void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);
+    void renderScreenSaverCP(const DeskWindow& w);
+    void handleScreenSaverCPClick(const DeskWindow& w, int lx, int ly);
+    void renderTextFindBar(const DeskWindow& w, bool active);
+    bool handleTextFindKey(uint8_t ascii, bool shift);
     void renderControlStripPopup();
     void renderOpenSubmenu();
     void renderWindowDragOutline();

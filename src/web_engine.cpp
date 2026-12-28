@@ -4045,11 +4045,311 @@ static std::vector<CssContainerInfo> collectDeclaredContainers(const std::string
     return out;
 }
 
+// =========================================================================
+// CSS Cascade Layers (@layer), prefers-color-scheme media queries & light-dark()
+// =========================================================================
+// Current user color-scheme preference consulted by the CSS preprocessor (set by WebEngine before each
+// preprocessing pass from WebEngine::prefersDark_).
+static bool s_cssPrefersDark = false;
+
+static size_t skipCssWsAndComments(const std::string& css, size_t i) {
+    while (i < css.size()) {
+        if (std::isspace(static_cast<unsigned char>(css[i]))) { ++i; continue; }
+        if (css[i] == '/' && i + 1 < css.size() && css[i + 1] == '*') {
+            size_t e = css.find("*/", i + 2);
+            if (e == std::string::npos) return css.size();
+            i = e + 2;
+            continue;
+        }
+        break;
+    }
+    return i;
+}
+
+// Returns the index of the first top-level '{', ';' or '}' at/after i (respecting strings & parens)
+static size_t findCssPreludeEnd(const std::string& css, size_t i) {
+    bool inStr = false;
+    char q = 0;
+    int paren = 0;
+    for (; i < css.size(); ++i) {
+        char ch = css[i];
+        if (inStr) {
+            if (ch == '\\' && i + 1 < css.size()) { ++i; continue; }
+            if (ch == q) inStr = false;
+            continue;
+        }
+        if (ch == '"' || ch == '\'') { inStr = true; q = ch; }
+        else if (ch == '(') ++paren;
+        else if (ch == ')' && paren > 0) --paren;
+        else if (paren == 0 && (ch == '{' || ch == ';' || ch == '}')) return i;
+    }
+    return std::string::npos;
+}
+
+static std::vector<std::string> splitCssTopLevelList(const std::string& s) {
+    std::vector<std::string> parts;
+    int depth = 0;
+    bool inStr = false;
+    char q = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        char ch = s[i];
+        if (inStr) {
+            if (ch == '\\' && i + 1 < s.size()) { ++i; continue; }
+            if (ch == q) inStr = false;
+            continue;
+        }
+        if (ch == '"' || ch == '\'') { inStr = true; q = ch; }
+        else if (ch == '(' || ch == '[') ++depth;
+        else if ((ch == ')' || ch == ']') && depth > 0) --depth;
+        else if (ch == ',' && depth == 0) {
+            parts.push_back(s.substr(start, i - start));
+            start = i + 1;
+        }
+    }
+    parts.push_back(s.substr(start));
+    return parts;
+}
+
+// Raise the specificity of every selector in a selector list by `boost` ID-weights using
+// always-matching `:not(#__mwl)` pseudo-classes (litehtml counts :not() argument specificity).
+static std::string boostCssSelectorList(const std::string& prelude, int boost) {
+    if (boost <= 0) return prelude;
+    std::string suffix;
+    for (int i = 0; i < boost; ++i) suffix += ":not(#__mwl)";
+    std::string out;
+    auto parts = splitCssTopLevelList(prelude);
+    for (size_t pi = 0; pi < parts.size(); ++pi) {
+        std::string sel = trimASCII(parts[pi]);
+        if (sel.empty()) continue;
+        std::string lsel = toLowerASCII(sel);
+        size_t ins = lsel.find("::");
+        static const char* kPseudoEls[] = {":before", ":after", ":first-line", ":first-letter", ":marker"};
+        for (const char* pe : kPseudoEls) {
+            size_t p = lsel.find(pe);
+            if (p != std::string::npos && (ins == std::string::npos || p < ins)) ins = p;
+        }
+        if (!out.empty()) out += ", ";
+        if (ins == std::string::npos) out += sel + suffix;
+        else out += sel.substr(0, ins) + suffix + sel.substr(ins);
+    }
+    return out.empty() ? prelude : out;
+}
+
+static std::string boostCssRules(const std::string& css, int boost, int depth = 0) {
+    if (boost <= 0 || depth > 8) return css;
+    std::string out;
+    out.reserve(css.size() + 64);
+    size_t i = 0;
+    while (i < css.size()) {
+        size_t s = skipCssWsAndComments(css, i);
+        out.append(css, i, s - i);
+        i = s;
+        if (i >= css.size()) break;
+        size_t e = findCssPreludeEnd(css, i);
+        if (e == std::string::npos) { out.append(css, i, std::string::npos); break; }
+        if (css[e] != '{') { out.append(css, i, e + 1 - i); i = e + 1; continue; }
+        size_t close = findMatchingCssBrace(css, e);
+        if (close == std::string::npos) { out.append(css, i, std::string::npos); break; }
+        std::string prelude = css.substr(i, e - i);
+        std::string body = css.substr(e + 1, close - e - 1);
+        if (!prelude.empty() && prelude[0] == '@') {
+            std::string lp = toLowerASCII(prelude);
+            if (lp.rfind("@media", 0) == 0 || lp.rfind("@supports", 0) == 0 ||
+                lp.rfind("@container", 0) == 0 || lp.rfind("@document", 0) == 0 || lp.rfind("@scope", 0) == 0) {
+                out += prelude + "{" + boostCssRules(body, boost, depth + 1) + "}";
+            } else {
+                out.append(css, i, close + 1 - i);
+            }
+        } else {
+            out += boostCssSelectorList(prelude, boost) + "{" + body + "}";
+        }
+        i = close + 1;
+    }
+    return out;
+}
+
+struct CssLayerNode {
+    std::string name;
+    std::string css;
+    std::vector<std::unique_ptr<CssLayerNode>> kids;
+};
+
+static CssLayerNode* cssLayerChild(CssLayerNode* n, const std::string& name) {
+    for (auto& k : n->kids) {
+        if (k->name == name) return k.get();
+    }
+    n->kids.push_back(std::make_unique<CssLayerNode>());
+    n->kids.back()->name = name;
+    return n->kids.back().get();
+}
+
+static CssLayerNode* cssLayerPath(CssLayerNode* n, const std::string& dotted) {
+    CssLayerNode* cur = n;
+    size_t p = 0;
+    while (p <= dotted.size()) {
+        size_t dot = dotted.find('.', p);
+        std::string seg = trimASCII(dotted.substr(p, dot == std::string::npos ? std::string::npos : dot - p));
+        if (!seg.empty()) cur = cssLayerChild(cur, seg);
+        if (dot == std::string::npos) break;
+        p = dot + 1;
+    }
+    return cur;
+}
+
+static void collectCssLayerRules(const std::string& css, CssLayerNode* node, std::string& head, int& anon, int depth) {
+    size_t i = 0;
+    while (i < css.size()) {
+        i = skipCssWsAndComments(css, i);
+        if (i >= css.size()) break;
+        size_t e = findCssPreludeEnd(css, i);
+        if (e == std::string::npos) { node->css.append(css, i, std::string::npos); break; }
+        if (css[e] == '}') { i = e + 1; continue; }
+        std::string prelude = trimASCII(css.substr(i, e - i));
+        std::string lp = toLowerASCII(prelude);
+        bool isLayer = (lp.rfind("@layer", 0) == 0 && (lp.size() == 6 || !std::isalnum(static_cast<unsigned char>(lp[6]))));
+        if (css[e] == ';') {
+            if (isLayer) {
+                for (const auto& nm : splitCssTopLevelList(prelude.substr(6))) {
+                    std::string t = trimASCII(nm);
+                    if (!t.empty()) cssLayerPath(node, t);
+                }
+            } else if (depth == 0 && (lp.rfind("@import", 0) == 0 || lp.rfind("@charset", 0) == 0 ||
+                                      lp.rfind("@namespace", 0) == 0)) {
+                head += css.substr(i, e + 1 - i) + "\n";
+            } else {
+                node->css += css.substr(i, e + 1 - i) + "\n";
+            }
+            i = e + 1;
+            continue;
+        }
+        size_t close = findMatchingCssBrace(css, e);
+        if (close == std::string::npos) { node->css.append(css, i, std::string::npos); break; }
+        if (isLayer && depth < 8) {
+            std::string nm = trimASCII(prelude.substr(6));
+            CssLayerNode* target = nm.empty() ? cssLayerChild(node, "\x01anon" + std::to_string(anon++))
+                                              : cssLayerPath(node, nm);
+            collectCssLayerRules(css.substr(e + 1, close - e - 1), target, head, anon, depth + 1);
+        } else {
+            node->css += css.substr(i, close + 1 - i) + "\n";
+        }
+        i = close + 1;
+    }
+}
+
+static void emitCssLayerChunks(const CssLayerNode* n, std::vector<std::string>& chunks) {
+    for (const auto& k : n->kids) emitCssLayerChunks(k.get(), chunks);
+    chunks.push_back(n->css);
+}
+
+// Flatten @layer statements/blocks: layered rules are emitted first in layer declaration order (sub-layers
+// before their parent's own rules) and unlayered rules last. Each later layer also receives a specificity
+// boost so that, as the cascade requires, layer order beats selector specificity.
+static std::string resolveCssCascadeLayers(const std::string& css) {
+    std::string low = toLowerASCII(css);
+    if (low.find("@layer") == std::string::npos) return css;
+    CssLayerNode root;
+    std::string head;
+    int anon = 0;
+    collectCssLayerRules(css, &root, head, anon, 0);
+    std::vector<std::string> chunks;
+    emitCssLayerChunks(&root, chunks);
+    std::string out = head;
+    int k = 0;
+    for (const auto& c : chunks) {
+        if (trimASCII(c).empty()) continue;
+        out += boostCssRules(flattenCssNesting(c), std::min(k * 2, 24));
+        out += "\n";
+        ++k;
+    }
+    return out;
+}
+
+// Evaluate user-preference media features (prefers-color-scheme & friends) which litehtml does not know,
+// replacing each `(feature: value)` with an always-true `(min-width: 0px)` or always-false `(max-width: 0px)`.
+static std::string resolveUserPreferenceMediaFeatures(const std::string& text) {
+    std::string low = toLowerASCII(text);
+    if (low.find("prefers-") == std::string::npos && low.find("forced-colors") == std::string::npos) return text;
+    struct Feat { const char* name; const char* matchVal; };
+    const char* schemeVal = s_cssPrefersDark ? "dark" : "light";
+    const Feat feats[] = {
+        {"prefers-color-scheme", schemeVal},
+        {"prefers-reduced-motion", "no-preference"},
+        {"prefers-reduced-transparency", "no-preference"},
+        {"prefers-reduced-data", "no-preference"},
+        {"prefers-contrast", "no-preference"},
+        {"forced-colors", "none"},
+    };
+    std::string out;
+    out.reserve(text.size());
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t best = std::string::npos;
+        const Feat* bf = nullptr;
+        for (const auto& f : feats) {
+            size_t p = low.find(f.name, pos);
+            if (p != std::string::npos && (best == std::string::npos || p < best)) { best = p; bf = &f; }
+        }
+        if (best == std::string::npos) { out.append(text, pos, std::string::npos); break; }
+        size_t open = best;
+        while (open > pos && std::isspace(static_cast<unsigned char>(text[open - 1]))) --open;
+        size_t close = text.find(')', best);
+        if (open == pos || text[open - 1] != '(' || close == std::string::npos) {
+            out.append(text, pos, best + 1 - pos);
+            pos = best + 1;
+            continue;
+        }
+        --open;
+        std::string inner = toLowerASCII(text.substr(best, close - best));
+        size_t colon = inner.find(':');
+        bool matches;
+        if (colon == std::string::npos) {
+            // Boolean context: true when the feature is not its "none"/"no-preference"/"light" default
+            matches = (std::string(bf->name) == "prefers-color-scheme");
+        } else {
+            std::string v = trimASCII(inner.substr(colon + 1));
+            matches = (v == bf->matchVal);
+        }
+        out.append(text, pos, open - pos);
+        out += matches ? "(min-width: 0px)" : "(max-width: 0px)";
+        pos = close + 1;
+    }
+    return out;
+}
+
+// Resolve light-dark(<light>, <dark>) against the current color-scheme preference
+static std::string resolveCssLightDark(const std::string& css) {
+    std::string low = toLowerASCII(css);
+    if (low.find("light-dark(") == std::string::npos) return css;
+    std::string cur = css;
+    for (int guard = 0; guard < 4096; ++guard) {
+        std::string lcur = toLowerASCII(cur);
+        size_t p = lcur.find("light-dark(");
+        if (p == std::string::npos) break;
+        size_t argStart = p + 11;
+        int depth = 1;
+        size_t j = argStart;
+        while (j < cur.size() && depth > 0) {
+            if (cur[j] == '(') ++depth;
+            else if (cur[j] == ')') --depth;
+            ++j;
+        }
+        if (depth != 0) break;
+        auto parts = splitCssTopLevelList(cur.substr(argStart, j - 1 - argStart));
+        std::string pick = trimASCII(parts.size() >= 2 ? (s_cssPrefersDark ? parts[1] : parts[0]) : parts[0]);
+        cur = cur.substr(0, p) + pick + cur.substr(j);
+    }
+    return cur;
+}
+
 // Resolve @supports, CSS Nesting, :is()/:where(), logical properties, color-mix(), @media calc(...), CSS Generated Content alt-text, min()/max()/clamp(), letter-spacing, small-caps, and place-*!
 static std::string preprocessCssForLitehtml(const std::string& rawCss, int viewportW = 1024, int viewportH = 768) {
     double vw = static_cast<double>(std::max(160, viewportW));
     double vh = static_cast<double>(std::max(120, viewportH));
     std::string css = resolveCssSupportsRules(rawCss);
+    css = resolveUserPreferenceMediaFeatures(css);
+    css = resolveCssCascadeLayers(css);
+    css = resolveCssLightDark(css);
     css = flattenCssNesting(css);
     css = expandCssIsWhereSelectors(css);
     css = expandCssLogicalProperties(css);
@@ -4146,8 +4446,12 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         lhtml.find("small-caps") != std::string::npos ||
                         lhtml.find("place-items") != std::string::npos ||
                         lhtml.find("place-content") != std::string::npos ||
-                        lhtml.find("place-self") != std::string::npos);
-    bool hasStyleNeeds = hasStyleTag && (hasMathOrLs ||
+                        lhtml.find("place-self") != std::string::npos ||
+                        lhtml.find("light-dark(") != std::string::npos);
+    bool hasPrefMedia = (lhtml.find("prefers-") != std::string::npos ||
+                         lhtml.find("forced-colors") != std::string::npos);
+    bool hasStyleNeeds = hasStyleTag && (hasMathOrLs || hasPrefMedia ||
+                        lhtml.find("@layer") != std::string::npos ||
                         lhtml.find("@supports") != std::string::npos ||
                         lhtml.find("@container") != std::string::npos ||
                         lhtml.find("&") != std::string::npos ||
@@ -4171,9 +4475,33 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
             sp = en + 8;
         }
     }
-    if (!hasStyleNeeds && !hasMathOrLs) return html;
+    if (!hasStyleNeeds && !hasMathOrLs && !hasPrefMedia) return html;
 
     std::string work = html;
+    // Evaluate user-preference features in media="..." attributes (<link>, <style>, <source>)
+    if (hasPrefMedia) {
+        std::string outM;
+        outM.reserve(work.size() + 32);
+        size_t p = 0;
+        while (p < work.size()) {
+            size_t mp = lhtml.find("media=", p);
+            if (mp == std::string::npos) { outM.append(work, p, std::string::npos); break; }
+            size_t vs = mp + 6;
+            bool okBefore = (mp > 0 && std::isspace(static_cast<unsigned char>(work[mp - 1])));
+            if (!okBefore || vs >= work.size() || (work[vs] != '"' && work[vs] != '\'')) {
+                outM.append(work, p, vs - p);
+                p = vs;
+                continue;
+            }
+            size_t ve = work.find(work[vs], vs + 1);
+            if (ve == std::string::npos) { outM.append(work, p, std::string::npos); break; }
+            outM.append(work, p, vs + 1 - p);
+            outM += resolveUserPreferenceMediaFeatures(work.substr(vs + 1, ve - vs - 1));
+            p = ve;
+        }
+        work = std::move(outM);
+        lhtml = toLowerASCII(work);
+    }
     std::vector<CssContainerInfo> declaredContainers;
     bool hasContainerQ = (lhtml.find("@container") != std::string::npos);
     if (hasContainerQ) {
@@ -4249,7 +4577,7 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                 lval.find("inset") != std::string::npos || lval.find("letter-spacing") != std::string::npos ||
                 lval.find("small-caps") != std::string::npos ||
                 lval.find("place-items") != std::string::npos || lval.find("place-content") != std::string::npos ||
-                lval.find("place-self") != std::string::npos) {
+                lval.find("place-self") != std::string::npos || lval.find("light-dark(") != std::string::npos) {
                 std::string rewritten = preprocessCssForLitehtml(val, viewportW, viewportH);
                 out.append(work, p, vs + 1 - p);
                 out += rewritten;
@@ -6420,6 +6748,13 @@ struct CanvasSurface {
     int width = 300;
     int height = 150;
     std::vector<uint8_t> rgba;
+    // Canvas 2D drawing state mirrored from JS (clip region, shadows & globalCompositeOperation)
+    std::vector<uint8_t> clipMask;   // width*height coverage (empty = no clip)
+    uint8_t shadowR = 0, shadowG = 0, shadowB = 0, shadowA = 0;
+    float shadowBlur = 0.0f, shadowOffX = 0.0f, shadowOffY = 0.0f;
+    int compositeOp = 0;             // 0 = source-over (see canvasCompositeOpFromName)
+    std::vector<uint8_t> backdrop;   // real pixels while a draw op renders into a transparent layer
+    bool inLayer = false;
     void ensureSize(int w, int h) {
         w = std::clamp(w, 1, 1024);
         h = std::clamp(h, 1, 1024);
@@ -6427,7 +6762,11 @@ struct CanvasSurface {
             width = w;
             height = h;
             rgba.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0);
+            clipMask.clear();
         }
+    }
+    bool hasShadow() const {
+        return shadowA > 0 && (shadowBlur > 0.0f || shadowOffX != 0.0f || shadowOffY != 0.0f);
     }
 };
 
@@ -12126,6 +12465,12 @@ static JSValue jsNativeFetchSync(JSContext* ctx, JSValueConst, int argc, JSValue
     std::string reqBody;
     std::string reqContentType;
     std::vector<std::pair<std::string, std::string>> reqHeaders;
+    int timeoutSec = 0;  // optional 5th arg: per-request timeout (e.g. EventSource)
+    if (argc >= 5 && JS_IsNumber(argv[4])) {
+        int32_t t = 0;
+        JS_ToInt32(ctx, &t, argv[4]);
+        timeoutSec = std::clamp(static_cast<int>(t), 1, 30);
+    }
     if (argc >= 2 && JS_IsString(argv[1])) {
         const char* m = JS_ToCString(ctx, argv[1]);
         if (m && *m) {
@@ -12199,9 +12544,9 @@ static JSValue jsNativeFetchSync(JSContext* ctx, JSValueConst, int argc, JSValue
             if (!resp.contentType.empty()) resp.responseHeaders["content-type"] = resp.contentType;
         }
     } else if (method != "GET" || !reqHeaders.empty()) {
-        resp = HttpClient::request(method, resolved, reqBody, reqContentType, reqHeaders, 8);
+        resp = HttpClient::request(method, resolved, reqBody, reqContentType, reqHeaders, timeoutSec > 0 ? timeoutSec : 8);
     } else {
-        resp = HttpClient::getCached(resolved, jctx ? jctx->pageUrl : "", 5);
+        resp = HttpClient::getCached(resolved, jctx ? jctx->pageUrl : "", timeoutSec > 0 ? timeoutSec : 5);
     }
     int durMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count());
@@ -12383,7 +12728,21 @@ static TTFontSpec parseCanvasFontSpec(const std::string& cssFont) {
     return spec;
 }
 
-static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+static int canvasCompositeOpFromName(const std::string& n) {
+    static const struct { const char* name; int id; } kOps[] = {
+        {"source-over", 0}, {"multiply", 1}, {"screen", 2}, {"overlay", 3}, {"darken", 4}, {"lighten", 5},
+        {"difference", 6}, {"exclusion", 7}, {"hard-light", 8}, {"color-dodge", 9}, {"color-burn", 10},
+        {"soft-light", 11}, {"lighter", 20}, {"destination-out", 21}, {"destination-over", 22},
+        {"source-atop", 23}, {"source-in", 24}, {"source-out", 25}, {"destination-in", 26},
+        {"destination-atop", 27}, {"xor", 28}, {"copy", 29},
+    };
+    for (const auto& o : kOps) {
+        if (n == o.name) return o.id;
+    }
+    return 0;
+}
+
+static JSValue jsCanvasOpImpl(JSContext* ctx, int argc, JSValueConst* argv) {
     auto* jctx = static_cast<JsExecContext*>(JS_GetContextOpaque(ctx));
     if (!jctx || !jctx->canvasSurfaces || argc < 4) return JS_UNDEFINED;
 
@@ -12511,6 +12870,106 @@ static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
         return out;
     };
 
+    auto readSubpaths = [&](JSValueConst pathArr) -> std::vector<svg::SubPath> {
+        std::vector<svg::SubPath> subs;
+        if (!JS_IsObject(pathArr)) return subs;
+        JSValue lenV = JS_GetPropertyStr(ctx, pathArr, "length");
+        uint32_t len = 0;
+        JS_ToUint32(ctx, &len, lenV);
+        JS_FreeValue(ctx, lenV);
+        for (uint32_t i = 0; i < len && i < 256; ++i) {
+            JSValue subObj = JS_GetPropertyUint32(ctx, pathArr, i);
+            if (JS_IsObject(subObj)) {
+                svg::SubPath sp;
+                JSValue clV = JS_GetPropertyStr(ctx, subObj, "closed");
+                sp.closed = JS_ToBool(ctx, clV) > 0;
+                JS_FreeValue(ctx, clV);
+                JSValue ptsArr = JS_GetPropertyStr(ctx, subObj, "pts");
+                if (JS_IsObject(ptsArr)) {
+                    JSValue plV = JS_GetPropertyStr(ctx, ptsArr, "length");
+                    uint32_t plen = 0;
+                    JS_ToUint32(ctx, &plen, plV);
+                    JS_FreeValue(ctx, plV);
+                    for (uint32_t j = 0; j + 1 < plen && j < 4096; j += 2) {
+                        JSValue xv = JS_GetPropertyUint32(ctx, ptsArr, j);
+                        JSValue yv = JS_GetPropertyUint32(ctx, ptsArr, j + 1);
+                        double px = 0, py = 0;
+                        JS_ToFloat64(ctx, &px, xv);
+                        JS_ToFloat64(ctx, &py, yv);
+                        JS_FreeValue(ctx, xv);
+                        JS_FreeValue(ctx, yv);
+                        sp.pts.push_back({static_cast<float>(px), static_cast<float>(py)});
+                    }
+                }
+                JS_FreeValue(ctx, ptsArr);
+                if (sp.pts.size() >= 2) subs.push_back(std::move(sp));
+            }
+            JS_FreeValue(ctx, subObj);
+        }
+        return subs;
+    };
+
+    if (op == "setState") {
+        svg::RGBA sc{0, 0, 0, 0, false, false, false, {}};
+        svg::RGBA transparent{0, 0, 0, 0, false, false, false, {}};
+        svg::parseSvgColor(readStr(4), sc, transparent);
+        surf.shadowR = sc.r; surf.shadowG = sc.g; surf.shadowB = sc.b; surf.shadowA = sc.a;
+        surf.shadowBlur = std::clamp(static_cast<float>(readDouble(5, 0.0)), 0.0f, 96.0f);
+        surf.shadowOffX = std::clamp(static_cast<float>(readDouble(6, 0.0)), -4096.0f, 4096.0f);
+        surf.shadowOffY = std::clamp(static_cast<float>(readDouble(7, 0.0)), -4096.0f, 4096.0f);
+        surf.compositeOp = canvasCompositeOpFromName(toLowerASCII(trimASCII(readStr(8))));
+        return JS_UNDEFINED;
+    }
+
+    if (op == "setClips") {
+        surf.clipMask.clear();
+        if (argc < 5 || !JS_IsObject(argv[4])) return JS_UNDEFINED;
+        JSValue lenV = JS_GetPropertyStr(ctx, argv[4], "length");
+        uint32_t nClips = 0;
+        JS_ToUint32(ctx, &nClips, lenV);
+        JS_FreeValue(ctx, lenV);
+        if (nClips == 0) return JS_UNDEFINED;
+        const size_t nPix = static_cast<size_t>(surf.width) * static_cast<size_t>(surf.height);
+        std::vector<uint8_t> mask(nPix, 255);
+        svg::RGBA white{255, 255, 255, 255, false, false, false, {}};
+        for (uint32_t ci = 0; ci < nClips && ci < 32; ++ci) {
+            JSValue clipObj = JS_GetPropertyUint32(ctx, argv[4], ci);
+            if (JS_IsObject(clipObj)) {
+                JSValue subsV = JS_GetPropertyStr(ctx, clipObj, "subs");
+                JSValue matV = JS_GetPropertyStr(ctx, clipObj, "mat");
+                JSValue eoV = JS_GetPropertyStr(ctx, clipObj, "evenOdd");
+                bool evenOdd = JS_ToBool(ctx, eoV) > 0;
+                std::vector<svg::SubPath> subs = readSubpaths(subsV);
+                svg::Mat2D cm;
+                if (JS_IsObject(matV)) {
+                    double vals[6] = {1, 0, 0, 1, 0, 0};
+                    for (int i = 0; i < 6; ++i) {
+                        JSValue v = JS_GetPropertyUint32(ctx, matV, static_cast<uint32_t>(i));
+                        JS_ToFloat64(ctx, &vals[i], v);
+                        JS_FreeValue(ctx, v);
+                    }
+                    cm.a = static_cast<float>(vals[0]); cm.b = static_cast<float>(vals[1]);
+                    cm.c = static_cast<float>(vals[2]); cm.d = static_cast<float>(vals[3]);
+                    cm.e = static_cast<float>(vals[4]); cm.f = static_cast<float>(vals[5]);
+                }
+                std::vector<uint8_t> tmp(nPix * 4u, 0);
+                if (!subs.empty()) {
+                    for (auto& sp : subs) sp.closed = true;
+                    svg::rasterizeSubpaths(tmp, surf.width, surf.height, subs, cm, white, 1.0f, evenOdd);
+                }
+                for (size_t i = 0; i < nPix; ++i) {
+                    mask[i] = static_cast<uint8_t>((static_cast<unsigned>(mask[i]) * tmp[i * 4u + 3u] + 127u) / 255u);
+                }
+                JS_FreeValue(ctx, subsV);
+                JS_FreeValue(ctx, matV);
+                JS_FreeValue(ctx, eoV);
+            }
+            JS_FreeValue(ctx, clipObj);
+        }
+        surf.clipMask = std::move(mask);
+        return JS_UNDEFINED;
+    }
+
     if (op == "getImageData" && argc >= 8) {
         int sx = static_cast<int>(std::floor(readDouble(4)));
         int sy = static_cast<int>(std::floor(readDouble(5)));
@@ -12622,7 +13081,7 @@ static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
                 imgW = it->second.width;
                 imgH = it->second.height;
                 if (srcId == key) {
-                    selfCopy = it->second.rgba;
+                    selfCopy = it->second.inLayer ? it->second.backdrop : it->second.rgba;
                     srcRgba = selfCopy.data();
                 } else {
                     srcRgba = it->second.rgba.data();
@@ -12777,7 +13236,6 @@ static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
     }
 
     if ((op == "fillPath" || op == "strokePath") && argc >= 9) {
-        JSValue pathArr = argv[4];
         float alpha = std::clamp(static_cast<float>(readDouble(6, 1.0)), 0.0f, 1.0f);
         float lineW = std::max(0.5f, static_cast<float>(readDouble(7, 1.0)));
         svg::Mat2D mat = readMat(8);
@@ -12785,46 +13243,11 @@ static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
         svg::LinearGrad grad;
         bool hasGrad = false;
         readStyleColorOrGrad(5, mat, col, grad, hasGrad);
-
-        std::vector<svg::SubPath> subs;
-        if (JS_IsObject(pathArr)) {
-            JSValue lenV = JS_GetPropertyStr(ctx, pathArr, "length");
-            uint32_t len = 0;
-            JS_ToUint32(ctx, &len, lenV);
-            JS_FreeValue(ctx, lenV);
-            for (uint32_t i = 0; i < len && i < 256; ++i) {
-                JSValue subObj = JS_GetPropertyUint32(ctx, pathArr, i);
-                if (JS_IsObject(subObj)) {
-                    svg::SubPath sp;
-                    JSValue clV = JS_GetPropertyStr(ctx, subObj, "closed");
-                    sp.closed = JS_ToBool(ctx, clV) > 0;
-                    JS_FreeValue(ctx, clV);
-                    JSValue ptsArr = JS_GetPropertyStr(ctx, subObj, "pts");
-                    if (JS_IsObject(ptsArr)) {
-                        JSValue plV = JS_GetPropertyStr(ctx, ptsArr, "length");
-                        uint32_t plen = 0;
-                        JS_ToUint32(ctx, &plen, plV);
-                        JS_FreeValue(ctx, plV);
-                        for (uint32_t j = 0; j + 1 < plen && j < 4096; j += 2) {
-                            JSValue xv = JS_GetPropertyUint32(ctx, ptsArr, j);
-                            JSValue yv = JS_GetPropertyUint32(ctx, ptsArr, j + 1);
-                            double px = 0, py = 0;
-                            JS_ToFloat64(ctx, &px, xv);
-                            JS_ToFloat64(ctx, &py, yv);
-                            JS_FreeValue(ctx, xv);
-                            JS_FreeValue(ctx, yv);
-                            sp.pts.push_back({static_cast<float>(px), static_cast<float>(py)});
-                        }
-                    }
-                    JS_FreeValue(ctx, ptsArr);
-                    if (sp.pts.size() >= 2) subs.push_back(std::move(sp));
-                }
-                JS_FreeValue(ctx, subObj);
-            }
-        }
+        const bool evenOdd = (op == "fillPath" && argc >= 12 && readStr(11) == "evenodd");
+        std::vector<svg::SubPath> subs = readSubpaths(argv[4]);
         if (!subs.empty()) {
             if (op == "fillPath") {
-                svg::rasterizeSubpaths(surf.rgba, surf.width, surf.height, subs, mat, col, alpha, false,
+                svg::rasterizeSubpaths(surf.rgba, surf.width, surf.height, subs, mat, col, alpha, evenOdd,
                                        hasGrad ? &grad : nullptr);
             } else {
                 auto dashes = readDashArray(9);
@@ -12910,6 +13333,167 @@ static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
     }
 
     return JS_UNDEFINED;
+}
+
+// Composite a transparent draw layer (and its shadow) onto the canvas honoring clip + globalCompositeOperation
+static float canvasSeparableBlend(int mode, float cb, float cs) {
+    switch (mode) {
+        case 1: return cb * cs;                                             // multiply
+        case 2: return cb + cs - cb * cs;                                   // screen
+        case 3: return (cb <= 0.5f) ? 2.0f * cb * cs : 1.0f - 2.0f * (1.0f - cb) * (1.0f - cs); // overlay
+        case 4: return std::min(cb, cs);                                    // darken
+        case 5: return std::max(cb, cs);                                    // lighten
+        case 6: return std::fabs(cb - cs);                                  // difference
+        case 7: return cb + cs - 2.0f * cb * cs;                            // exclusion
+        case 8: return (cs <= 0.5f) ? 2.0f * cb * cs : 1.0f - 2.0f * (1.0f - cb) * (1.0f - cs); // hard-light
+        case 9: return (cb <= 0.0f) ? 0.0f : (cs >= 1.0f ? 1.0f : std::min(1.0f, cb / (1.0f - cs))); // color-dodge
+        case 10: return (cb >= 1.0f) ? 1.0f : (cs <= 0.0f ? 0.0f : 1.0f - std::min(1.0f, (1.0f - cb) / cs)); // color-burn
+        case 11: {                                                          // soft-light
+            if (cs <= 0.5f) return cb - (1.0f - 2.0f * cs) * cb * (1.0f - cb);
+            float d = (cb <= 0.25f) ? ((16.0f * cb - 12.0f) * cb + 4.0f) * cb : std::sqrt(cb);
+            return cb + (2.0f * cs - 1.0f) * (d - cb);
+        }
+        default: return cs;
+    }
+}
+
+static void canvasBlendLayer(std::vector<uint8_t>& dst, const std::vector<uint8_t>& src, size_t nPix,
+                             const std::vector<uint8_t>* mask, int mode) {
+    if (dst.size() < nPix * 4u || src.size() < nPix * 4u) return;
+    const bool hasMask = (mask && mask->size() >= nPix);
+    // Modes that also change destination pixels where the source is fully transparent
+    const bool touchesAll = (mode == 24 || mode == 25 || mode == 26 || mode == 27 || mode == 29);
+    for (size_t i = 0; i < nPix; ++i) {
+        const uint8_t* sp = src.data() + i * 4u;
+        if (sp[3] == 0 && !touchesAll) continue;
+        float k = hasMask ? static_cast<float>((*mask)[i]) / 255.0f : 1.0f;
+        if (k <= 0.0f) continue;
+        uint8_t* dp = dst.data() + i * 4u;
+        float sa = static_cast<float>(sp[3]) / 255.0f;
+        float da = static_cast<float>(dp[3]) / 255.0f;
+        float cs[3], cb[3], co[3];
+        for (int c = 0; c < 3; ++c) {
+            cs[c] = static_cast<float>(sp[c]) / 255.0f;
+            cb[c] = static_cast<float>(dp[c]) / 255.0f;
+        }
+        float ao;
+        if (mode >= 1 && mode <= 11) {
+            ao = sa + da * (1.0f - sa);
+            for (int c = 0; c < 3; ++c) {
+                float b = canvasSeparableBlend(mode, cb[c], cs[c]);
+                float csMix = (1.0f - da) * cs[c] + da * b;
+                co[c] = sa * csMix + da * cb[c] * (1.0f - sa);
+            }
+        } else {
+            switch (mode) {
+                case 20: ao = std::min(1.0f, sa + da); for (int c = 0; c < 3; ++c) co[c] = sa * cs[c] + da * cb[c]; break;
+                case 21: ao = da * (1.0f - sa); for (int c = 0; c < 3; ++c) co[c] = da * cb[c] * (1.0f - sa); break;
+                case 22: ao = da + sa * (1.0f - da); for (int c = 0; c < 3; ++c) co[c] = da * cb[c] + sa * cs[c] * (1.0f - da); break;
+                case 23: ao = da; for (int c = 0; c < 3; ++c) co[c] = sa * cs[c] * da + da * cb[c] * (1.0f - sa); break;
+                case 24: ao = sa * da; for (int c = 0; c < 3; ++c) co[c] = sa * cs[c] * da; break;
+                case 25: ao = sa * (1.0f - da); for (int c = 0; c < 3; ++c) co[c] = sa * cs[c] * (1.0f - da); break;
+                case 26: ao = da * sa; for (int c = 0; c < 3; ++c) co[c] = da * cb[c] * sa; break;
+                case 27: ao = sa; for (int c = 0; c < 3; ++c) co[c] = da * cb[c] * sa + sa * cs[c] * (1.0f - da); break;
+                case 28:
+                    ao = sa * (1.0f - da) + da * (1.0f - sa);
+                    for (int c = 0; c < 3; ++c) co[c] = sa * cs[c] * (1.0f - da) + da * cb[c] * (1.0f - sa);
+                    break;
+                case 29: ao = sa; for (int c = 0; c < 3; ++c) co[c] = sa * cs[c]; break;
+                default: ao = sa + da * (1.0f - sa); for (int c = 0; c < 3; ++c) co[c] = sa * cs[c] + da * cb[c] * (1.0f - sa); break;
+            }
+        }
+        if (k < 1.0f) {
+            ao = ao * k + da * (1.0f - k);
+            for (int c = 0; c < 3; ++c) co[c] = co[c] * k + da * cb[c] * (1.0f - k);
+        }
+        if (ao <= 1e-4f) {
+            dp[0] = dp[1] = dp[2] = dp[3] = 0;
+            continue;
+        }
+        for (int c = 0; c < 3; ++c) {
+            dp[c] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(std::min(1.0f, co[c] / ao) * 255.0f)), 0, 255));
+        }
+        dp[3] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(ao * 255.0f)), 0, 255));
+    }
+}
+
+static void canvasCompositeLayer(CanvasSurface& surf, const std::vector<uint8_t>& layer) {
+    const int w = surf.width, h = surf.height;
+    const size_t nPix = static_cast<size_t>(w) * static_cast<size_t>(h);
+    const std::vector<uint8_t>* mask = (surf.clipMask.size() >= nPix) ? &surf.clipMask : nullptr;
+    if (surf.hasShadow()) {
+        std::vector<uint8_t> sh(nPix * 4u, 0);
+        const int ox = static_cast<int>(std::lround(surf.shadowOffX));
+        const int oy = static_cast<int>(std::lround(surf.shadowOffY));
+        for (int y = 0; y < h; ++y) {
+            const int sy = y - oy;
+            for (int x = 0; x < w; ++x) {
+                uint8_t* d = sh.data() + (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4u;
+                d[0] = surf.shadowR; d[1] = surf.shadowG; d[2] = surf.shadowB;
+                const int sx = x - ox;
+                if (sx < 0 || sx >= w || sy < 0 || sy >= h) continue;
+                const unsigned la = layer[(static_cast<size_t>(sy) * static_cast<size_t>(w) + static_cast<size_t>(sx)) * 4u + 3u];
+                d[3] = static_cast<uint8_t>((la * surf.shadowA + 127u) / 255u);
+            }
+        }
+        const int rad = static_cast<int>(std::lround(surf.shadowBlur * 0.5f));
+        if (rad > 0) svg::boxBlurRgba(sh, w, h, rad, rad);
+        canvasBlendLayer(surf.rgba, sh, nPix, mask, surf.compositeOp);
+    }
+    canvasBlendLayer(surf.rgba, layer, nPix, mask, surf.compositeOp);
+}
+
+static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    auto* jctx = static_cast<JsExecContext*>(JS_GetContextOpaque(ctx));
+    if (!jctx || !jctx->canvasSurfaces || argc < 4) return jsCanvasOpImpl(ctx, argc, argv);
+    const char* opS = JS_ToCString(ctx, argv[3]);
+    std::string op = opS ? opS : "";
+    if (opS) JS_FreeCString(ctx, opS);
+    const bool isDraw = (op == "fillRect" || op == "strokeRect" || op == "fillPath" || op == "strokePath" ||
+                         op == "fillText" || op == "strokeText" || op == "drawImage");
+    if (!isDraw && op != "clearRect") return jsCanvasOpImpl(ctx, argc, argv);
+    const char* keyS = JS_ToCString(ctx, argv[0]);
+    if (!keyS) return JS_UNDEFINED;
+    std::string key(keyS);
+    JS_FreeCString(ctx, keyS);
+    int32_t cw = 300, ch = 150;
+    JS_ToInt32(ctx, &cw, argv[1]);
+    JS_ToInt32(ctx, &ch, argv[2]);
+    auto& surf = (*jctx->canvasSurfaces)[key];
+    surf.ensureSize(cw, ch);
+    const size_t nPix = static_cast<size_t>(surf.width) * static_cast<size_t>(surf.height);
+    const bool clipped = (surf.clipMask.size() >= nPix);
+    if (op == "clearRect") {
+        if (!clipped || argc < 8) return jsCanvasOpImpl(ctx, argc, argv);
+        // Clipped clearRect: run the clear on a copy, then mix by clip coverage
+        std::vector<uint8_t> before = surf.rgba;
+        JSValue r = jsCanvasOpImpl(ctx, argc, argv);
+        for (size_t i = 0; i < nPix; ++i) {
+            const unsigned m = surf.clipMask[i];
+            if (m == 255) continue;
+            uint8_t* d = surf.rgba.data() + i * 4u;
+            const uint8_t* b = before.data() + i * 4u;
+            if (m == 0) { d[0] = b[0]; d[1] = b[1]; d[2] = b[2]; d[3] = b[3]; continue; }
+            d[3] = static_cast<uint8_t>((b[3] * (255u - m) + 127u) / 255u);
+            d[0] = b[0]; d[1] = b[1]; d[2] = b[2];
+        }
+        return r;
+    }
+    if (!clipped && !surf.hasShadow() && surf.compositeOp == 0) return jsCanvasOpImpl(ctx, argc, argv);
+    // Render into a transparent layer, then composite with shadow/clip/blend mode
+    surf.backdrop.swap(surf.rgba);
+    surf.rgba.assign(surf.backdrop.size(), 0);
+    surf.inLayer = true;
+    JSValue r = jsCanvasOpImpl(ctx, argc, argv);
+    auto& surf2 = (*jctx->canvasSurfaces)[key];
+    surf2.inLayer = false;
+    std::vector<uint8_t> layer;
+    layer.swap(surf2.rgba);
+    surf2.rgba.swap(surf2.backdrop);
+    surf2.backdrop.clear();
+    if (layer.size() == surf2.rgba.size()) canvasCompositeLayer(surf2, layer);
+    jctx->canvasDirty = true;
+    return r;
 }
 
 static JSValue jsCssSupports(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
@@ -14178,11 +14762,147 @@ static const char* kWebApiPolyfillJS = R"JS(
     });
   }
 
+  // Path2D: recorded path ops (incl. SVG path data) replayed by ctx.fill/stroke/clip/isPointInPath
+  function __svgArcInto(p, x1, y1, rx, ry, phiDeg, fa, fs, x2, y2) {
+    if (x1 === x2 && y1 === y2) return;
+    rx = Math.abs(rx); ry = Math.abs(ry);
+    if (rx === 0 || ry === 0) { p.lineTo(x2, y2); return; }
+    var phi = phiDeg * Math.PI / 180, c = Math.cos(phi), s = Math.sin(phi);
+    var dx = (x1 - x2) / 2, dy = (y1 - y2) / 2;
+    var x1p = c * dx + s * dy, y1p = -s * dx + c * dy;
+    var lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if (lam > 1) { var sl = Math.sqrt(lam); rx *= sl; ry *= sl; }
+    var num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p;
+    var den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
+    var coef = den === 0 ? 0 : Math.sqrt(Math.max(0, num / den));
+    if (fa === fs) coef = -coef;
+    var cxp = coef * rx * y1p / ry, cyp = -coef * ry * x1p / rx;
+    var cx = c * cxp - s * cyp + (x1 + x2) / 2, cy = s * cxp + c * cyp + (y1 + y2) / 2;
+    var ang = function(ux, uy, vx, vy) { return Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy); };
+    var t1 = ang(1, 0, (x1p - cxp) / rx, (y1p - cyp) / ry);
+    var dt = ang((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry);
+    if (!fs && dt > 0) dt -= 2 * Math.PI;
+    else if (fs && dt < 0) dt += 2 * Math.PI;
+    p.ellipse(cx, cy, rx, ry, phi, t1, t1 + dt, !fs);
+  }
+  function __parseSvgPathInto(p, d) {
+    var toks = String(d || '').match(/[MmLlHhVvCcSsQqTtAaZz]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/g) || [];
+    var i = 0, cmd = '', cx = 0, cy = 0, sx = 0, sy = 0, lcx = null, lcy = null, lqx = null, lqy = null;
+    var isCmd = function(t) { return /^[A-Za-z]$/.test(t); };
+    var isNum = function() { return i < toks.length && !isCmd(toks[i]); };
+    var num = function() { return Number(toks[i++]) || 0; };
+    while (i < toks.length) {
+      if (isCmd(toks[i])) cmd = toks[i++];
+      else if (!cmd) { i++; continue; }
+      var C = cmd.toUpperCase(), rel = (cmd !== C);
+      if (C === 'Z') { p.closePath(); cx = sx; cy = sy; lcx = lqx = null; cmd = ''; continue; }
+      if (!isNum()) { cmd = ''; continue; }
+      var ox = rel ? cx : 0, oy = rel ? cy : 0;
+      var x, y, x1, y1, x2, y2;
+      if (C === 'M') {
+        x = ox + num(); y = oy + num(); p.moveTo(x, y); cx = sx = x; cy = sy = y;
+        cmd = rel ? 'l' : 'L'; lcx = lqx = null;
+      } else if (C === 'L') {
+        x = ox + num(); y = oy + num(); p.lineTo(x, y); cx = x; cy = y; lcx = lqx = null;
+      } else if (C === 'H') {
+        x = ox + num(); p.lineTo(x, cy); cx = x; lcx = lqx = null;
+      } else if (C === 'V') {
+        y = oy + num(); p.lineTo(cx, y); cy = y; lcx = lqx = null;
+      } else if (C === 'C' || C === 'S') {
+        if (C === 'C') { x1 = ox + num(); y1 = oy + num(); }
+        else { x1 = (lcx !== null) ? 2 * cx - lcx : cx; y1 = (lcy !== null) ? 2 * cy - lcy : cy; }
+        x2 = ox + num(); y2 = oy + num(); x = ox + num(); y = oy + num();
+        p.bezierCurveTo(x1, y1, x2, y2, x, y); lcx = x2; lcy = y2; lqx = null; cx = x; cy = y;
+      } else if (C === 'Q' || C === 'T') {
+        if (C === 'Q') { x1 = ox + num(); y1 = oy + num(); }
+        else { x1 = (lqx !== null) ? 2 * cx - lqx : cx; y1 = (lqy !== null) ? 2 * cy - lqy : cy; }
+        x = ox + num(); y = oy + num();
+        p.quadraticCurveTo(x1, y1, x, y); lqx = x1; lqy = y1; lcx = null; cx = x; cy = y;
+      } else if (C === 'A') {
+        var arx = num(), ary = num(), rot = num(), fa = num() ? 1 : 0, fs = num() ? 1 : 0;
+        x = ox + num(); y = oy + num();
+        __svgArcInto(p, cx, cy, arx, ary, rot, fa, fs, x, y); cx = x; cy = y; lcx = lqx = null;
+      } else { i++; }
+    }
+  }
+  function Path2D(src) {
+    if (!(this instanceof Path2D)) return new Path2D(src);
+    this._ops = [];
+    if (src instanceof Path2D) this._ops = src._ops.slice();
+    else if (typeof src === 'string') __parseSvgPathInto(this, src);
+  }
+  ['moveTo', 'lineTo', 'closePath', 'rect', 'roundRect', 'arc', 'arcTo', 'ellipse',
+   'quadraticCurveTo', 'bezierCurveTo'].forEach(function(n) {
+    Path2D.prototype[n] = function() { this._ops.push([n, Array.prototype.slice.call(arguments)]); };
+  });
+  Path2D.prototype.addPath = function(p, m) {
+    if (p instanceof Path2D && p !== this) this._ops.push(['__add', [p, m || null]]);
+  };
+  g.Path2D = Path2D;
   function makeCanvas2DContext(el) {
     var curX = 0, curY = 0, startX = 0, startY = 0;
     var subpaths = [];
     var curSub = null;
     var stateStack = [];
+    function copySubs(subs) {
+      var out = [];
+      for (var i = 0; i < subs.length; i++) out.push({ closed: !!subs[i].closed, pts: subs[i].pts.slice() });
+      return out;
+    }
+    function replayPathOps(self, p, depth) {
+      for (var i = 0; i < p._ops.length; i++) {
+        var o = p._ops[i];
+        if (o[0] === '__add') {
+          if (depth > 8) continue;
+          var saved = subpaths;
+          subpaths = []; curSub = null;
+          replayPathOps(self, o[1][0], depth + 1);
+          var got = subpaths, m = o[1][1];
+          subpaths = saved; curSub = null;
+          for (var k = 0; k < got.length; k++) {
+            var sp = got[k];
+            if (m) {
+              var a = (m.a !== undefined) ? Number(m.a) : 1, b = Number(m.b) || 0, c = Number(m.c) || 0;
+              var d = (m.d !== undefined) ? Number(m.d) : 1, e = Number(m.e) || 0, f = Number(m.f) || 0;
+              for (var j = 0; j + 1 < sp.pts.length; j += 2) {
+                var px = sp.pts[j], py = sp.pts[j + 1];
+                sp.pts[j] = a * px + c * py + e; sp.pts[j + 1] = b * px + d * py + f;
+              }
+            }
+            subpaths.push(sp);
+          }
+        } else if (typeof self[o[0]] === 'function') {
+          self[o[0]].apply(self, o[1]);
+        }
+      }
+    }
+    function pathToSubpaths(self, p) {
+      var sv = [curX, curY, startX, startY, subpaths, curSub];
+      subpaths = []; curSub = null; curX = curY = startX = startY = 0;
+      replayPathOps(self, p, 0);
+      var out = subpaths;
+      curX = sv[0]; curY = sv[1]; startX = sv[2]; startY = sv[3]; subpaths = sv[4]; curSub = sv[5];
+      return out;
+    }
+    function pointInSubpaths(subs, mat, x, y, evenOdd) {
+      var wind = 0, crossings = 0;
+      for (var i = 0; i < subs.length; i++) {
+        var pts = subs[i].pts, n = pts.length >> 1;
+        if (n < 2) continue;
+        for (var j = 0; j < n; j++) {
+          var k = (j + 1) % n;
+          var x0 = mat[0] * pts[2 * j] + mat[2] * pts[2 * j + 1] + mat[4];
+          var y0 = mat[1] * pts[2 * j] + mat[3] * pts[2 * j + 1] + mat[5];
+          var x1 = mat[0] * pts[2 * k] + mat[2] * pts[2 * k + 1] + mat[4];
+          var y1 = mat[1] * pts[2 * k] + mat[3] * pts[2 * k + 1] + mat[5];
+          if ((y0 <= y) !== (y1 <= y)) {
+            var xi = x0 + (y - y0) * (x1 - x0) / (y1 - y0);
+            if (xi > x) { crossings++; wind += (y1 > y0) ? 1 : -1; }
+          }
+        }
+      }
+      return evenOdd ? (crossings & 1) === 1 : wind !== 0;
+    }
     function mulMat(m1, m2) {
       return [
         m1[0]*m2[0] + m1[2]*m2[1], m1[1]*m2[0] + m1[3]*m2[1],
@@ -14201,7 +14921,34 @@ static const char* kWebApiPolyfillJS = R"JS(
       font: '12px sans-serif',
       textAlign: 'left',
       textBaseline: 'alphabetic',
+      shadowColor: 'rgba(0, 0, 0, 0)',
+      shadowBlur: 0,
+      shadowOffsetX: 0,
+      shadowOffsetY: 0,
+      globalCompositeOperation: 'source-over',
+      lineCap: 'butt',
+      lineJoin: 'miter',
+      miterLimit: 10,
+      imageSmoothingEnabled: true,
+      _clips: [],
+      _clipVer: 0,
+      _sentClipVer: 0,
+      _sentState: 'rgba(0, 0, 0, 0)|0|0|0|source-over',
       _mat: [1, 0, 0, 1, 0, 0],
+      _sync: function() {
+        var st = String(this.shadowColor) + '|' + (Number(this.shadowBlur) || 0) + '|' + (Number(this.shadowOffsetX) || 0) + '|' +
+                 (Number(this.shadowOffsetY) || 0) + '|' + String(this.globalCompositeOperation);
+        if (st !== this._sentState) {
+          this._sentState = st;
+          g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'setState', String(this.shadowColor),
+                               Math.max(0, Number(this.shadowBlur) || 0), Number(this.shadowOffsetX) || 0,
+                               Number(this.shadowOffsetY) || 0, String(this.globalCompositeOperation));
+        }
+        if (this._clipVer !== this._sentClipVer) {
+          this._sentClipVer = this._clipVer;
+          g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'setClips', this._clips);
+        }
+      },
       _key: function() { return el.id || el.__canvasKey || '__canvas_0'; },
       _w: function() { return Number(el.width) || 300; },
       _h: function() { return Number(el.height) || 150; },
@@ -14211,7 +14958,10 @@ static const char* kWebApiPolyfillJS = R"JS(
           lineWidth: this.lineWidth, lineDashOffset: this.lineDashOffset,
           lineDash: this._lineDash.slice(), globalAlpha: this.globalAlpha,
           font: this.font, textAlign: this.textAlign, textBaseline: this.textBaseline,
-          mat: this._mat.slice()
+          mat: this._mat.slice(), shadowColor: this.shadowColor, shadowBlur: this.shadowBlur,
+          shadowOffsetX: this.shadowOffsetX, shadowOffsetY: this.shadowOffsetY,
+          gco: this.globalCompositeOperation, clips: this._clips.slice(),
+          lineCap: this.lineCap, lineJoin: this.lineJoin
         });
       },
       restore: function() {
@@ -14222,6 +14972,65 @@ static const char* kWebApiPolyfillJS = R"JS(
         this._lineDash = s.lineDash; this.globalAlpha = s.globalAlpha;
         this.font = s.font; this.textAlign = s.textAlign; this.textBaseline = s.textBaseline;
         this._mat = s.mat;
+        this.shadowColor = s.shadowColor; this.shadowBlur = s.shadowBlur;
+        this.shadowOffsetX = s.shadowOffsetX; this.shadowOffsetY = s.shadowOffsetY;
+        this.globalCompositeOperation = s.gco; this.lineCap = s.lineCap; this.lineJoin = s.lineJoin;
+        var sameClips = (s.clips.length === this._clips.length);
+        for (var ci = 0; sameClips && ci < s.clips.length; ci++) if (s.clips[ci] !== this._clips[ci]) sameClips = false;
+        if (!sameClips) this._clipVer++;
+        this._clips = s.clips;
+      },
+      reset: function() {
+        stateStack = []; subpaths = []; curSub = null;
+        this.fillStyle = '#000000'; this.strokeStyle = '#000000'; this.lineWidth = 1; this.lineDashOffset = 0;
+        this._lineDash = []; this.globalAlpha = 1; this.font = '12px sans-serif'; this.textAlign = 'left';
+        this.textBaseline = 'alphabetic'; this._mat = [1, 0, 0, 1, 0, 0]; this.shadowColor = 'rgba(0, 0, 0, 0)';
+        this.shadowBlur = 0; this.shadowOffsetX = 0; this.shadowOffsetY = 0; this.globalCompositeOperation = 'source-over';
+        if (this._clips.length) { this._clips = []; this._clipVer++; }
+        this._sync();
+        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'clearRect', 0, 0, this._w(), this._h());
+      },
+      getTransform: function() {
+        var m = this._mat;
+        if (typeof g.DOMMatrix === 'function') return new g.DOMMatrix([m[0], m[1], m[2], m[3], m[4], m[5]]);
+        return { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5], is2D: true };
+      },
+      transform: function(a, b, c, d, e, f) { this._mat = mulMat(this._mat, [Number(a), Number(b), Number(c), Number(d), Number(e), Number(f)]); },
+      clip: function(a, b) {
+        var subs = (a instanceof Path2D) ? pathToSubpaths(this, a) : subpaths;
+        var rule = (a instanceof Path2D) ? b : a;
+        this._clips = this._clips.concat([{ subs: copySubs(subs), mat: this._mat.slice(), evenOdd: rule === 'evenodd' }]);
+        this._clipVer++;
+      },
+      isPointInPath: function(a, b, c, d) {
+        if (a instanceof Path2D) return pointInSubpaths(pathToSubpaths(this, a), this._mat, Number(b), Number(c), d === 'evenodd');
+        return pointInSubpaths(subpaths, this._mat, Number(a), Number(b), c === 'evenodd');
+      },
+      roundRect: function(x, y, w, h, radii) {
+        x = Number(x) || 0; y = Number(y) || 0; w = Number(w) || 0; h = Number(h) || 0;
+        if (w < 0) { x += w; w = -w; }
+        if (h < 0) { y += h; h = -h; }
+        var r = (radii === undefined) ? [0] : (Array.isArray(radii) ? radii : [radii]);
+        var rv = function(v) { return Math.max(0, (v && typeof v === 'object') ? (Number(v.x) || 0) : (Number(v) || 0)); };
+        var tl, tr, br, bl;
+        if (r.length >= 4) { tl = rv(r[0]); tr = rv(r[1]); br = rv(r[2]); bl = rv(r[3]); }
+        else if (r.length === 3) { tl = rv(r[0]); tr = bl = rv(r[1]); br = rv(r[2]); }
+        else if (r.length === 2) { tl = br = rv(r[0]); tr = bl = rv(r[1]); }
+        else { tl = tr = br = bl = rv(r[0]); }
+        var sc = Math.min(1, w / Math.max(1e-6, tl + tr), w / Math.max(1e-6, bl + br),
+                          h / Math.max(1e-6, tl + bl), h / Math.max(1e-6, tr + br));
+        tl *= sc; tr *= sc; br *= sc; bl *= sc;
+        var H = Math.PI / 2;
+        this.moveTo(x + tl, y);
+        this.lineTo(x + w - tr, y);
+        if (tr > 0) this.arc(x + w - tr, y + tr, tr, -H, 0);
+        this.lineTo(x + w, y + h - br);
+        if (br > 0) this.arc(x + w - br, y + h - br, br, 0, H);
+        this.lineTo(x + bl, y + h);
+        if (bl > 0) this.arc(x + bl, y + h - bl, bl, H, 2 * H);
+        this.lineTo(x, y + tl);
+        if (tl > 0) this.arc(x + tl, y + tl, tl, 2 * H, 3 * H);
+        this.closePath();
       },
       setLineDash: function(segs) {
         if (!Array.isArray(segs)) return;
@@ -14272,14 +15081,17 @@ static const char* kWebApiPolyfillJS = R"JS(
         };
       },
       clearRect: function(x, y, w, h) {
+        this._sync();
         g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'clearRect', x, y, w, h);
       },
       fillRect: function(x, y, w, h) {
         var fs = (this.fillStyle && this.fillStyle.__isGradient) ? this.fillStyle : String(this.fillStyle);
+        this._sync();
         g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'fillRect', x, y, w, h, fs, this.globalAlpha, this.lineWidth, this._mat);
       },
       strokeRect: function(x, y, w, h) {
         var ss = (this.strokeStyle && this.strokeStyle.__isGradient) ? this.strokeStyle : String(this.strokeStyle);
+        this._sync();
         g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'strokeRect', x, y, w, h, ss, this.globalAlpha, this.lineWidth, this._mat, this._lineDash, this.lineDashOffset);
       },
       drawImage: function(src) {
@@ -14298,6 +15110,7 @@ static const char* kWebApiPolyfillJS = R"JS(
           dx = Number(arguments[5]) || 0; dy = Number(arguments[6]) || 0;
           dw = Number(arguments[7]) || 0; dh = Number(arguments[8]) || 0;
         }
+        this._sync();
         g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'drawImage',
                              kind, idOrUrl, sx, sy, sw, sh, dx, dy, dw, dh, this.globalAlpha, this._mat);
       },
@@ -14404,18 +15217,25 @@ static const char* kWebApiPolyfillJS = R"JS(
                       mt*mt*mt*y0 + 3*mt*mt*t*cp1y + 3*mt*t*t*cp2y + t*t*t*y);
         }
       },
-      fill: function() {
+      fill: function(a, b) {
+        var subs = (a instanceof Path2D) ? pathToSubpaths(this, a) : subpaths;
+        var rule = (a instanceof Path2D) ? b : a;
         var fs = (this.fillStyle && this.fillStyle.__isGradient) ? this.fillStyle : String(this.fillStyle);
-        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'fillPath', subpaths, fs, this.globalAlpha, this.lineWidth, this._mat);
+        this._sync();
+        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'fillPath', subs, fs, this.globalAlpha, this.lineWidth, this._mat, null, 0, rule === 'evenodd' ? 'evenodd' : 'nonzero');
       },
-      stroke: function() {
+      stroke: function(a) {
+        var subs = (a instanceof Path2D) ? pathToSubpaths(this, a) : subpaths;
         var ss = (this.strokeStyle && this.strokeStyle.__isGradient) ? this.strokeStyle : String(this.strokeStyle);
-        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'strokePath', subpaths, ss, this.globalAlpha, this.lineWidth, this._mat, this._lineDash, this.lineDashOffset);
+        this._sync();
+        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'strokePath', subs, ss, this.globalAlpha, this.lineWidth, this._mat, this._lineDash, this.lineDashOffset);
       },
       fillText: function(txt, x, y) {
+        this._sync();
         g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'fillText', String(txt), x, y, String(this.fillStyle), this.globalAlpha, String(this.font), String(this.textAlign), String(this.textBaseline), this._mat);
       },
       strokeText: function(txt, x, y) {
+        this._sync();
         g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'strokeText', String(txt), x, y, String(this.strokeStyle), this.globalAlpha, String(this.font), String(this.textAlign), String(this.textBaseline), this._mat);
       },
       measureText: function(txt) {
@@ -15802,7 +16622,143 @@ static const char* kWebApiPolyfillJS = R"JS(
       }
     };
   };
-  g.matchMedia = function(q) { return { matches: false, media: String(q || ''), addListener: function(){}, removeListener: function(){}, addEventListener: function(){}, removeEventListener: function(){} }; };
+  // window.matchMedia(): real Media Queries Level 4 evaluator + live MediaQueryList change events
+  var __mqlList = [];
+  function __mqLen(v) {
+    var m = /^(-?[\d.]+)(px|em|rem|dppx|x|dpi)?$/.exec(String(v || '').trim());
+    if (!m) return NaN;
+    var n = parseFloat(m[1]);
+    if (m[2] === 'em' || m[2] === 'rem') n *= 16;
+    if (m[2] === 'dpi') n /= 96;
+    return n;
+  }
+  function __mqCmp(a, op, b) {
+    if (op === '<') return a < b;
+    if (op === '<=') return a <= b;
+    if (op === '>') return a > b;
+    if (op === '>=') return a >= b;
+    return a === b;
+  }
+  function __evalMediaFeature(f) {
+    f = f.trim();
+    var w = Number(g.innerWidth) || 1024, h = Number(g.innerHeight) || 768;
+    var rm = /^([a-z0-9.-]+)\s*(<=|>=|<|>|=)\s*([a-z0-9.-]+)(?:\s*(<=|>=|<|>|=)\s*([a-z0-9.-]+))?$/.exec(f);
+    if (rm) {
+      var valOf = function(t) { return t === 'width' ? w : (t === 'height' ? h : (t === 'aspect-ratio' ? w / h : __mqLen(t))); };
+      var ok = __mqCmp(valOf(rm[1]), rm[2], valOf(rm[3]));
+      if (ok && rm[4]) ok = __mqCmp(valOf(rm[3]), rm[4], valOf(rm[5]));
+      return ok;
+    }
+    var ci = f.indexOf(':');
+    var name = (ci < 0 ? f : f.slice(0, ci)).trim();
+    var val = (ci < 0) ? null : f.slice(ci + 1).trim();
+    var dark = !!g.__macweb_prefers_dark;
+    switch (name) {
+      case 'prefers-color-scheme': return val === null ? true : val === (dark ? 'dark' : 'light');
+      case 'prefers-reduced-motion': case 'prefers-contrast': case 'prefers-reduced-transparency':
+      case 'prefers-reduced-data': return val === null ? false : val === 'no-preference';
+      case 'forced-colors': case 'inverted-colors': return val === null ? false : val === 'none';
+      case 'min-width': return w >= __mqLen(val);
+      case 'max-width': return w <= __mqLen(val);
+      case 'width': return val === null ? true : w === __mqLen(val);
+      case 'min-height': return h >= __mqLen(val);
+      case 'max-height': return h <= __mqLen(val);
+      case 'height': return val === null ? true : h === __mqLen(val);
+      case 'orientation': return val === (h >= w ? 'portrait' : 'landscape');
+      case 'hover': case 'any-hover': return val === null || val === 'hover';
+      case 'pointer': case 'any-pointer': return val === null || val === 'fine';
+      case 'color': return val === null ? true : Number(val) === 8;
+      case 'min-color': return Number(val) <= 8;
+      case 'monochrome': return val === null ? false : Number(val) === 0;
+      case 'display-mode': return val === 'browser';
+      case 'scripting': return val === null || val === 'enabled';
+      case 'update': return val === null || val === 'fast';
+      case 'resolution': return __mqLen(val) === 1;
+      case 'min-resolution': case '-webkit-min-device-pixel-ratio': case 'min-device-pixel-ratio': return __mqLen(val) <= 1;
+      case 'max-resolution': case '-webkit-max-device-pixel-ratio': case 'max-device-pixel-ratio': return __mqLen(val) >= 1;
+    }
+    return false;
+  }
+  function __evalMediaCondition(s) {
+    s = s.trim();
+    if (!s) return true;
+    if (/^not\s*\(/.test(s)) return !__evalMediaCondition(s.replace(/^not\s*/, ''));
+    // split on top-level 'and' / 'or'
+    var depth = 0, parts = [], ops = [], start = 0;
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charAt(i);
+      if (c === '(') depth++;
+      else if (c === ')') depth--;
+      else if (depth === 0) {
+        var rest = s.slice(i);
+        var om = /^\s+(and|or)\s+/.exec(rest);
+        if (om) { parts.push(s.slice(start, i)); ops.push(om[1]); i += om[0].length - 1; start = i + 1; }
+      }
+    }
+    parts.push(s.slice(start));
+    var evalPart = function(p) {
+      p = p.trim();
+      if (/^not\s/.test(p)) return !evalPart(p.slice(4));
+      if (p.charAt(0) === '(' && p.charAt(p.length - 1) === ')') {
+        var inner = p.slice(1, -1).trim();
+        if (inner.charAt(0) === '(' || /\s(and|or)\s/.test(inner) || /^not\s/.test(inner)) return __evalMediaCondition(inner);
+        return __evalMediaFeature(inner);
+      }
+      return p === 'all' || p === 'screen' || p === 'only screen';
+    };
+    var res = evalPart(parts[0]);
+    for (var k = 0; k < ops.length; k++) {
+      var v = evalPart(parts[k + 1]);
+      res = (ops[k] === 'and') ? (res && v) : (res || v);
+    }
+    return res;
+  }
+  function __evalMediaQuery(q) {
+    var s = String(q || '').toLowerCase().trim();
+    if (!s) return true;
+    var lists = s.split(',');
+    for (var i = 0; i < lists.length; i++) {
+      var one = lists[i].trim().replace(/^only\s+/, '');
+      var neg = false;
+      if (/^not\s+[a-z]/.test(one)) { neg = true; one = one.replace(/^not\s+/, ''); }
+      if (/^(print|speech|tty|tv|projection|handheld|braille|embossed|aural)\b/.test(one)) { if (neg) return true; continue; }
+      one = one.replace(/^(all|screen)\s*(and\s+)?/, '');
+      var r = __evalMediaCondition(one);
+      if (neg ? !r : r) return true;
+    }
+    return false;
+  }
+  function MediaQueryList(q) {
+    attachEventTarget(this);
+    this.media = String(q || '');
+    this.onchange = null;
+    this._last = __evalMediaQuery(this.media);
+  }
+  Object.defineProperty(MediaQueryList.prototype, 'matches', {
+    get: function() { return __evalMediaQuery(this.media); }, configurable: true
+  });
+  MediaQueryList.prototype.addListener = function(fn) { this.addEventListener('change', fn); };
+  MediaQueryList.prototype.removeListener = function(fn) { this.removeEventListener('change', fn); };
+  g.MediaQueryList = MediaQueryList;
+  g.matchMedia = function(q) {
+    var mql = new MediaQueryList(q);
+    __mqlList.push(mql);
+    if (__mqlList.length > 512) __mqlList.shift();
+    return mql;
+  };
+  g.__macweb_notify_mql = function() {
+    var list = __mqlList.slice();
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i];
+      var now = __evalMediaQuery(m.media);
+      if (now === m._last) continue;
+      m._last = now;
+      var ev = (typeof g.Event === 'function') ? new g.Event('change') : { type: 'change' };
+      ev.matches = now;
+      ev.media = m.media;
+      m.dispatchEvent(ev);
+    }
+  };
 
   // Fetch Headers & FormData classes
   function Headers(init) {
@@ -15893,6 +16849,7 @@ static const char* kWebApiPolyfillJS = R"JS(
     this.bodyUsed = false;
     this._bodyRaw = (body === undefined || body === null) ? '' : body;
     this._bodyBase64 = opts._bodyBase64 || '';
+    this._nullBody = (body === undefined || body === null) && !this._bodyBase64;
     if (typeof this._bodyRaw === 'string' && !this.headers.has('content-type')) {
       this.headers.set('content-type', 'text/plain;charset=UTF-8');
     } else if (this._bodyRaw instanceof g.Blob && this._bodyRaw.type && !this.headers.has('content-type')) {
@@ -15949,6 +16906,579 @@ static const char* kWebApiPolyfillJS = R"JS(
     return new Response(null, { status: 0, statusText: '', type: 'error' });
   };
   g.Response = Response;
+
+  // ===== WHATWG Streams: ReadableStream / WritableStream / TransformStream (+ Response.body) =====
+  function ReadableStreamDefaultController(stream) { this._s = stream; }
+  Object.defineProperty(ReadableStreamDefaultController.prototype, 'desiredSize', {
+    get: function() {
+      var s = this._s;
+      if (s._state === 'errored') return null;
+      if (s._state === 'closed') return 0;
+      return s._hwm - s._queue.length;
+    }, configurable: true
+  });
+  ReadableStreamDefaultController.prototype.enqueue = function(chunk) {
+    var s = this._s;
+    if (s._closeRequested || s._state !== 'readable') throw new TypeError('ReadableStream is closed');
+    if (s._reads.length) s._reads.shift().resolve({ value: chunk, done: false });
+    else s._queue.push(chunk);
+    s._pullIfNeeded();
+  };
+  ReadableStreamDefaultController.prototype.close = function() {
+    var s = this._s;
+    if (s._closeRequested || s._state !== 'readable') throw new TypeError('ReadableStream is closed');
+    s._closeRequested = true;
+    if (!s._queue.length) s._finishClose();
+  };
+  ReadableStreamDefaultController.prototype.error = function(e) { this._s._error(e); };
+
+  function ReadableStream(source, strategy) {
+    if (!(this instanceof ReadableStream)) throw new TypeError("Constructor ReadableStream requires 'new'");
+    this._src = source || {};
+    this._state = 'readable';
+    this._queue = [];
+    this._reads = [];
+    this._reader = null;
+    this._closeRequested = false;
+    this._pulling = false;
+    this._pullAgain = false;
+    this._started = false;
+    this._disturbed = false;
+    this._storedError = undefined;
+    var hwm = (strategy && strategy.highWaterMark !== undefined) ? Number(strategy.highWaterMark) : 1;
+    this._hwm = isNaN(hwm) ? 1 : hwm;
+    this._ctrl = new ReadableStreamDefaultController(this);
+    var self = this, startRes;
+    try { startRes = (typeof this._src.start === 'function') ? this._src.start(this._ctrl) : undefined; }
+    catch (e) { this._error(e); }
+    Promise.resolve(startRes).then(function() { self._started = true; self._pullIfNeeded(); },
+                                   function(e) { self._error(e); });
+  }
+  Object.defineProperty(ReadableStream.prototype, 'locked', { get: function() { return !!this._reader; }, configurable: true });
+  ReadableStream.prototype._pullIfNeeded = function() {
+    if (!this._started || this._state !== 'readable' || this._closeRequested) return;
+    if (typeof this._src.pull !== 'function') return;
+    if (!(this._reads.length > 0 || this._queue.length < this._hwm)) return;
+    if (this._pulling) { this._pullAgain = true; return; }
+    this._pulling = true;
+    var self = this, r;
+    try { r = this._src.pull(this._ctrl); } catch (e) { this._error(e); return; }
+    Promise.resolve(r).then(function() {
+      self._pulling = false;
+      if (self._pullAgain) { self._pullAgain = false; self._pullIfNeeded(); }
+    }, function(e) { self._error(e); });
+  };
+  ReadableStream.prototype._finishClose = function() {
+    if (this._state !== 'readable') return;
+    this._state = 'closed';
+    var rs = this._reads;
+    this._reads = [];
+    for (var i = 0; i < rs.length; i++) rs[i].resolve({ value: undefined, done: true });
+    if (this._reader) this._reader._resolveClosed();
+  };
+  ReadableStream.prototype._error = function(e) {
+    if (this._state !== 'readable') return;
+    this._state = 'errored';
+    this._storedError = e;
+    this._queue = [];
+    var rs = this._reads;
+    this._reads = [];
+    for (var i = 0; i < rs.length; i++) rs[i].reject(e);
+    if (this._reader) this._reader._rejectClosed(e);
+  };
+  ReadableStream.prototype._read = function() {
+    var self = this;
+    this._disturbed = true;
+    if (this._queue.length) {
+      var v = this._queue.shift();
+      if (this._closeRequested && !this._queue.length) this._finishClose();
+      else this._pullIfNeeded();
+      return Promise.resolve({ value: v, done: false });
+    }
+    if (this._state === 'closed') return Promise.resolve({ value: undefined, done: true });
+    if (this._state === 'errored') return Promise.reject(this._storedError);
+    return new Promise(function(res, rej) { self._reads.push({ resolve: res, reject: rej }); self._pullIfNeeded(); });
+  };
+  ReadableStream.prototype._cancel = function(reason) {
+    this._disturbed = true;
+    if (this._state === 'closed') return Promise.resolve();
+    if (this._state === 'errored') return Promise.reject(this._storedError);
+    this._queue = [];
+    this._closeRequested = true;
+    this._finishClose();
+    var r;
+    try { r = (typeof this._src.cancel === 'function') ? this._src.cancel(reason) : undefined; }
+    catch (e) { return Promise.reject(e); }
+    return Promise.resolve(r).then(function() {});
+  };
+  ReadableStream.prototype.cancel = function(reason) {
+    if (this._reader) return Promise.reject(new TypeError('ReadableStream is locked'));
+    return this._cancel(reason);
+  };
+  ReadableStream.prototype.getReader = function() { return new ReadableStreamDefaultReader(this); };
+
+  function ReadableStreamDefaultReader(stream) {
+    if (!(stream instanceof ReadableStream)) throw new TypeError('Not a ReadableStream');
+    if (stream._reader) throw new TypeError('ReadableStream is locked');
+    var self = this;
+    this._stream = stream;
+    stream._reader = this;
+    this.closed = new Promise(function(res, rej) { self._resolveClosed = res; self._rejectClosed = rej; });
+    this.closed.catch(function() {});
+    if (stream._state === 'closed') this._resolveClosed();
+    else if (stream._state === 'errored') this._rejectClosed(stream._storedError);
+  }
+  ReadableStreamDefaultReader.prototype.read = function() {
+    if (!this._stream) return Promise.reject(new TypeError('Reader has been released'));
+    return this._stream._read();
+  };
+  ReadableStreamDefaultReader.prototype.releaseLock = function() {
+    if (!this._stream) return;
+    if (this._stream._state === 'readable') this._rejectClosed(new TypeError('Reader released'));
+    this._stream._reader = null;
+    this._stream = null;
+  };
+  ReadableStreamDefaultReader.prototype.cancel = function(reason) {
+    if (!this._stream) return Promise.reject(new TypeError('Reader has been released'));
+    return this._stream._cancel(reason);
+  };
+
+  ReadableStream.prototype.pipeTo = function(dest, opts) {
+    opts = opts || {};
+    var reader, writer;
+    try { reader = this.getReader(); writer = dest.getWriter(); }
+    catch (e) { return Promise.reject(e); }
+    return new Promise(function(resolve, reject) {
+      var finished = false;
+      function done(err, isErr) {
+        if (finished) return;
+        finished = true;
+        try { reader.releaseLock(); } catch (e1) {}
+        try { writer.releaseLock(); } catch (e2) {}
+        if (isErr) reject(err); else resolve();
+      }
+      function step() {
+        if (opts.signal && opts.signal.aborted) {
+          var why = opts.signal.reason || new Error('AbortError');
+          if (!opts.preventCancel) reader.cancel(why).catch(function() {});
+          if (!opts.preventAbort) writer.abort(why).catch(function() {});
+          done(why, true);
+          return;
+        }
+        reader.read().then(function(res) {
+          if (res.done) {
+            if (opts.preventClose) { done(); return; }
+            writer.close().then(function() { done(); }, function(e) { done(e, true); });
+            return;
+          }
+          writer.write(res.value).then(step, function(e) {
+            if (!opts.preventCancel) reader.cancel(e).catch(function() {});
+            done(e, true);
+          });
+        }, function(e) {
+          if (!opts.preventAbort) writer.abort(e).catch(function() {});
+          done(e, true);
+        });
+      }
+      step();
+    });
+  };
+  ReadableStream.prototype.pipeThrough = function(t, opts) {
+    this.pipeTo(t.writable, opts).catch(function() {});
+    return t.readable;
+  };
+  ReadableStream.prototype.tee = function() {
+    var reader = this.getReader();
+    var c1 = null, c2 = null, pulling = false, canceled1 = false, canceled2 = false, ended = false;
+    function pull() {
+      if (pulling || ended) return Promise.resolve();
+      pulling = true;
+      return reader.read().then(function(r) {
+        pulling = false;
+        if (r.done) {
+          ended = true;
+          if (!canceled1) { try { c1.close(); } catch (e1) {} }
+          if (!canceled2) { try { c2.close(); } catch (e2) {} }
+          return;
+        }
+        if (!canceled1) c1.enqueue(r.value);
+        if (!canceled2) c2.enqueue(r.value);
+      }, function(e) { pulling = false; c1.error(e); c2.error(e); });
+    }
+    var b1 = new ReadableStream({ start: function(c) { c1 = c; }, pull: pull,
+      cancel: function(r) { canceled1 = true; if (canceled2) return reader.cancel(r); } });
+    var b2 = new ReadableStream({ start: function(c) { c2 = c; }, pull: pull,
+      cancel: function(r) { canceled2 = true; if (canceled1) return reader.cancel(r); } });
+    return [b1, b2];
+  };
+  ReadableStream.prototype.values = function(opts) {
+    var reader = this.getReader();
+    var preventCancel = !!(opts && opts.preventCancel);
+    var it = {
+      next: function() {
+        return reader.read().then(function(r) { if (r.done) { try { reader.releaseLock(); } catch (e) {} } return r; });
+      },
+      'return': function(v) {
+        try { if (!preventCancel) reader.cancel(v).catch(function() {}); reader.releaseLock(); } catch (e) {}
+        return Promise.resolve({ value: v, done: true });
+      }
+    };
+    if (typeof Symbol !== 'undefined' && Symbol.asyncIterator) it[Symbol.asyncIterator] = function() { return this; };
+    return it;
+  };
+  if (typeof Symbol !== 'undefined' && Symbol.asyncIterator) {
+    ReadableStream.prototype[Symbol.asyncIterator] = ReadableStream.prototype.values;
+  }
+  ReadableStream.from = function(src) {
+    var iter = null;
+    if (src && typeof Symbol !== 'undefined' && Symbol.asyncIterator && typeof src[Symbol.asyncIterator] === 'function') iter = src[Symbol.asyncIterator]();
+    else if (src && typeof src[Symbol.iterator] === 'function') iter = src[Symbol.iterator]();
+    if (!iter) throw new TypeError('ReadableStream.from: argument is not iterable');
+    return new ReadableStream({
+      pull: function(c) {
+        return Promise.resolve(iter.next()).then(function(r) { if (r.done) c.close(); else c.enqueue(r.value); });
+      },
+      cancel: function(r) { if (typeof iter['return'] === 'function') return iter['return'](r); }
+    });
+  };
+  g.ReadableStream = ReadableStream;
+  g.ReadableStreamDefaultReader = ReadableStreamDefaultReader;
+  g.ReadableStreamDefaultController = ReadableStreamDefaultController;
+
+  function WritableStream(sink, strategy) {
+    if (!(this instanceof WritableStream)) throw new TypeError("Constructor WritableStream requires 'new'");
+    var self = this;
+    this._sink = sink || {};
+    this._state = 'writable';
+    this._writer = null;
+    this._storedError = undefined;
+    this._pending = 0;
+    this._hwm = (strategy && strategy.highWaterMark !== undefined) ? Number(strategy.highWaterMark) : 1;
+    this._ctrl = { error: function(e) { self._err(e); } };
+    if (typeof g.AbortController === 'function') { this._abortCtl = new g.AbortController(); this._ctrl.signal = this._abortCtl.signal; }
+    var sr;
+    try { sr = (typeof this._sink.start === 'function') ? this._sink.start(this._ctrl) : undefined; }
+    catch (e) { this._err(e); }
+    this._chain = Promise.resolve(sr).then(function() {}, function(e) { self._err(e); });
+  }
+  Object.defineProperty(WritableStream.prototype, 'locked', { get: function() { return !!this._writer; }, configurable: true });
+  WritableStream.prototype._err = function(e) {
+    if (this._state === 'errored' || this._state === 'closed') return;
+    this._state = 'errored';
+    this._storedError = e;
+    if (this._writer) this._writer._rejectClosed(e);
+  };
+  WritableStream.prototype._write = function(chunk) {
+    var self = this;
+    if (this._state !== 'writable') return Promise.reject(this._storedError || new TypeError('WritableStream is closed'));
+    this._pending++;
+    var p = this._chain.then(function() {
+      if (self._state === 'errored') throw self._storedError;
+      return (typeof self._sink.write === 'function') ? self._sink.write(chunk, self._ctrl) : undefined;
+    });
+    this._chain = p.then(function() { self._pending--; }, function(e) { self._pending--; self._err(e); });
+    return p.then(function() {});
+  };
+  WritableStream.prototype._close = function() {
+    var self = this;
+    if (this._state !== 'writable') return Promise.reject(this._storedError || new TypeError('WritableStream is closed'));
+    this._state = 'closing';
+    var p = this._chain.then(function() {
+      if (self._storedError !== undefined) throw self._storedError;
+      return (typeof self._sink.close === 'function') ? self._sink.close() : undefined;
+    }).then(function() {
+      self._state = 'closed';
+      if (self._writer) self._writer._resolveClosed();
+    }, function(e) {
+      self._state = 'writable';
+      self._err(e);
+      throw e;
+    });
+    this._chain = p.catch(function() {});
+    return p;
+  };
+  WritableStream.prototype._abort = function(reason) {
+    if (this._state === 'closed' || this._state === 'errored') return Promise.resolve();
+    this._err(reason);
+    if (this._abortCtl) { try { this._abortCtl.abort(reason); } catch (e) {} }
+    var r;
+    try { r = (typeof this._sink.abort === 'function') ? this._sink.abort(reason) : undefined; }
+    catch (e) { return Promise.reject(e); }
+    return Promise.resolve(r).then(function() {});
+  };
+  WritableStream.prototype.getWriter = function() { return new WritableStreamDefaultWriter(this); };
+  WritableStream.prototype.close = function() {
+    if (this._writer) return Promise.reject(new TypeError('WritableStream is locked'));
+    return this._close();
+  };
+  WritableStream.prototype.abort = function(reason) {
+    if (this._writer) return Promise.reject(new TypeError('WritableStream is locked'));
+    return this._abort(reason);
+  };
+  function WritableStreamDefaultWriter(stream) {
+    if (!(stream instanceof WritableStream)) throw new TypeError('Not a WritableStream');
+    if (stream._writer) throw new TypeError('WritableStream is locked');
+    var self = this;
+    this._stream = stream;
+    stream._writer = this;
+    this.closed = new Promise(function(res, rej) { self._resolveClosed = res; self._rejectClosed = rej; });
+    this.closed.catch(function() {});
+    this.ready = Promise.resolve();
+    if (stream._state === 'closed') this._resolveClosed();
+    else if (stream._state === 'errored') this._rejectClosed(stream._storedError);
+  }
+  Object.defineProperty(WritableStreamDefaultWriter.prototype, 'desiredSize', {
+    get: function() {
+      if (!this._stream) return null;
+      if (this._stream._state === 'errored') return null;
+      if (this._stream._state === 'closed') return 0;
+      return this._stream._hwm - this._stream._pending;
+    }, configurable: true
+  });
+  WritableStreamDefaultWriter.prototype.write = function(chunk) {
+    if (!this._stream) return Promise.reject(new TypeError('Writer has been released'));
+    return this._stream._write(chunk);
+  };
+  WritableStreamDefaultWriter.prototype.close = function() {
+    if (!this._stream) return Promise.reject(new TypeError('Writer has been released'));
+    return this._stream._close();
+  };
+  WritableStreamDefaultWriter.prototype.abort = function(reason) {
+    if (!this._stream) return Promise.reject(new TypeError('Writer has been released'));
+    return this._stream._abort(reason);
+  };
+  WritableStreamDefaultWriter.prototype.releaseLock = function() {
+    if (!this._stream) return;
+    this._stream._writer = null;
+    this._stream = null;
+  };
+  g.WritableStream = WritableStream;
+  g.WritableStreamDefaultWriter = WritableStreamDefaultWriter;
+
+  function TransformStream(transformer, writableStrategy, readableStrategy) {
+    if (!(this instanceof TransformStream)) throw new TypeError("Constructor TransformStream requires 'new'");
+    transformer = transformer || {};
+    var self = this, rc = null;
+    this.readable = new ReadableStream({
+      start: function(c) { rc = c; },
+      cancel: function(r) { self.writable._err(r); }
+    }, { highWaterMark: 1e9 });
+    var tc = {
+      enqueue: function(ch) { rc.enqueue(ch); },
+      error: function(e) { rc.error(e); self.writable._err(e); },
+      terminate: function() { try { rc.close(); } catch (e) {} }
+    };
+    Object.defineProperty(tc, 'desiredSize', { get: function() { return rc.desiredSize; } });
+    var startP;
+    try { startP = (typeof transformer.start === 'function') ? transformer.start(tc) : undefined; }
+    catch (e) { startP = Promise.reject(e); }
+    this.writable = new WritableStream({
+      start: function() { return startP; },
+      write: function(chunk) {
+        if (typeof transformer.transform === 'function') return transformer.transform(chunk, tc);
+        rc.enqueue(chunk);
+      },
+      close: function() {
+        return Promise.resolve((typeof transformer.flush === 'function') ? transformer.flush(tc) : undefined)
+          .then(function() { try { rc.close(); } catch (e) {} });
+      },
+      abort: function(r) { rc.error(r); }
+    });
+  }
+  g.TransformStream = TransformStream;
+
+  function TextDecoderStream(label, opts) {
+    var dec = new g.TextDecoder(label, opts);
+    var ts = new TransformStream({
+      transform: function(ch, c) {
+        var u8 = (ch instanceof ArrayBuffer) ? new Uint8Array(ch) : ch;
+        var s = dec.decode(u8, { stream: true });
+        if (s) c.enqueue(s);
+      },
+      flush: function(c) { var s = dec.decode(); if (s) c.enqueue(s); }
+    });
+    this.encoding = dec.encoding || 'utf-8';
+    this.readable = ts.readable;
+    this.writable = ts.writable;
+  }
+  function TextEncoderStream() {
+    var enc = new g.TextEncoder();
+    var ts = new TransformStream({ transform: function(ch, c) { c.enqueue(enc.encode(String(ch))); } });
+    this.encoding = 'utf-8';
+    this.readable = ts.readable;
+    this.writable = ts.writable;
+  }
+  if (typeof g.TextDecoder === 'function') g.TextDecoderStream = TextDecoderStream;
+  if (typeof g.TextEncoder === 'function') g.TextEncoderStream = TextEncoderStream;
+  g.ByteLengthQueuingStrategy = function(o) { this.highWaterMark = Number(o && o.highWaterMark) || 1; this.size = function(c) { return c ? (c.byteLength || 0) : 0; }; };
+  g.CountQueuingStrategy = function(o) { this.highWaterMark = Number(o && o.highWaterMark) || 1; this.size = function() { return 1; }; };
+
+  function __streamChunkToBytes(v) {
+    if (typeof v === 'string') return utf8EncodeStr(v);
+    if (v instanceof ArrayBuffer) return new Uint8Array(v);
+    if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+    return utf8EncodeStr(String(v));
+  }
+  function __readAllStreamBytes(rs) {
+    var reader = rs.getReader(), parts = [], total = 0;
+    function step() {
+      return reader.read().then(function(r) {
+        if (r.done) {
+          var out = new Uint8Array(total), off = 0;
+          for (var i = 0; i < parts.length; i++) { out.set(parts[i], off); off += parts[i].length; }
+          try { reader.releaseLock(); } catch (e) {}
+          return out;
+        }
+        var b = __streamChunkToBytes(r.value);
+        parts.push(b);
+        total += b.length;
+        return step();
+      });
+    }
+    return step();
+  }
+  // Response.body (ReadableStream of Uint8Array chunks) + Response(ReadableStream) consumption
+  Object.defineProperty(Response.prototype, 'body', {
+    configurable: true,
+    get: function() {
+      if (this._bodyStream) return this._bodyStream;
+      if (this._bodyRaw instanceof ReadableStream) { this._bodyStream = this._bodyRaw; return this._bodyStream; }
+      if (this._nullBody) return null;
+      var self = this, sent = false;
+      this._bodyStream = new ReadableStream({
+        pull: function(c) {
+          if (sent) return;
+          sent = true;
+          self.bodyUsed = true;
+          var bytes = self._asBytes();
+          for (var off = 0; off < bytes.length; off += 65536) c.enqueue(bytes.slice(off, Math.min(bytes.length, off + 65536)));
+          c.close();
+        }
+      }, { highWaterMark: 0 });
+      return this._bodyStream;
+    }
+  });
+  (function() {
+    var origText = Response.prototype.text, origAB = Response.prototype.arrayBuffer, origBlob = Response.prototype.blob;
+    var streamOf = function(r) {
+      if (r._bodyRaw instanceof ReadableStream) return r._bodyRaw;
+      if (r._bodyStream && r._bodyStream._disturbed) return r._bodyStream;
+      return null;
+    };
+    Response.prototype.text = function() {
+      var rs = streamOf(this);
+      if (!rs) return origText.call(this);
+      this.bodyUsed = true;
+      return __readAllStreamBytes(rs).then(function(u8) { return utf8DecodeBytes(u8); });
+    };
+    Response.prototype.arrayBuffer = function() {
+      var rs = streamOf(this);
+      if (!rs) return origAB.call(this);
+      this.bodyUsed = true;
+      return __readAllStreamBytes(rs).then(function(u8) { return u8.buffer; });
+    };
+    Response.prototype.blob = function() {
+      var rs = streamOf(this), self = this;
+      if (!rs) return origBlob.call(this);
+      this.bodyUsed = true;
+      return __readAllStreamBytes(rs).then(function(u8) { return new g.Blob([u8], { type: self.headers.get('content-type') || '' }); });
+    };
+  })();
+  if (g.Blob && g.Blob.prototype && typeof g.Blob.prototype.stream !== 'function') {
+    g.Blob.prototype.stream = function() {
+      var b = this;
+      return new ReadableStream({ start: function(c) { c.enqueue(new Uint8Array(b._bytes)); c.close(); } });
+    };
+  }
+
+  // ===== EventSource (Server-Sent Events: data:/event:/id:/retry: over HTTP(S), data: and blob: URLs) =====
+  function EventSource(url, init) {
+    if (!(this instanceof EventSource)) throw new TypeError("Constructor EventSource requires 'new'");
+    attachEventTarget(this);
+    this.url = String(url || '');
+    try { if (typeof g.URL === 'function') this.url = new g.URL(this.url, g.location ? String(g.location.href || '') : undefined).href; } catch (e) {}
+    this.withCredentials = !!(init && init.withCredentials);
+    this.readyState = 0;
+    this.onopen = null;
+    this.onmessage = null;
+    this.onerror = null;
+    this._lastId = '';
+    this._retry = 3000;
+    this._closed = false;
+    this._reconnects = 0;
+    var self = this;
+    setTimeout(function() { self._connect(); }, 0);
+  }
+  EventSource.CONNECTING = 0; EventSource.OPEN = 1; EventSource.CLOSED = 2;
+  EventSource.prototype.CONNECTING = 0; EventSource.prototype.OPEN = 1; EventSource.prototype.CLOSED = 2;
+  EventSource.prototype.close = function() { this._closed = true; this.readyState = 2; };
+  EventSource.prototype._fire = function(type, props) {
+    var ev = (typeof g.Event === 'function') ? new g.Event(type) : { type: type };
+    if (props) for (var k in props) ev[k] = props[k];
+    this.dispatchEvent(ev);
+  };
+  EventSource.prototype._connect = function() {
+    if (this._closed) return;
+    var self = this;
+    var hdrs = { 'Accept': 'text/event-stream', 'Cache-Control': 'no-cache' };
+    if (this._lastId) hdrs['Last-Event-ID'] = this._lastId;
+    var r = null;
+    try { r = g.__macweb_fetch_sync(this.url, 'GET', '', hdrs, 4); } catch (e) { r = null; }
+    var ct = r ? String(r.contentType || (r.headers && r.headers['content-type']) || '').toLowerCase() : '';
+    if (!r || !r.ok || (ct && ct.indexOf('text/event-stream') < 0)) {
+      this.readyState = 2;
+      this._closed = true;
+      this._fire('error');
+      return;
+    }
+    this.readyState = 1;
+    this._fire('open');
+    var origin = '';
+    try { origin = new g.URL(this.url).origin; } catch (e) {}
+    var text = String(r.bodyText || '');
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    var lines = text.split(/\r\n|\r|\n/), data = [], evType = '', events = [];
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (line === '') {
+        if (data.length) events.push({ type: evType || 'message', data: data.join('\n'), id: self._lastId });
+        data = [];
+        evType = '';
+        continue;
+      }
+      if (line.charAt(0) === ':') continue;
+      var ci = line.indexOf(':'), field, value;
+      if (ci < 0) { field = line; value = ''; }
+      else { field = line.slice(0, ci); value = line.slice(ci + 1); if (value.charAt(0) === ' ') value = value.slice(1); }
+      if (field === 'data') data.push(value);
+      else if (field === 'event') evType = value;
+      else if (field === 'id') { if (value.indexOf('\u0000') < 0) self._lastId = value; }
+      else if (field === 'retry') { if (/^\d+$/.test(value)) self._retry = Number(value); }
+    }
+    var chain = Promise.resolve();
+    events.forEach(function(ev) {
+      chain = chain.then(function() {
+        if (self._closed) return;
+        self._fire(ev.type, { data: ev.data, lastEventId: ev.id, origin: origin, source: null, ports: [] });
+      });
+    });
+    chain.then(function() {
+      if (self._closed) return;
+      // Stream ended: per spec reconnect after `retry` ms (bounded for one-shot HTTP responses)
+      var isHttp = /^https?:/i.test(self.url);
+      if (isHttp && self._reconnects < 3) {
+        self._reconnects++;
+        self.readyState = 0;
+        self._fire('error');
+        setTimeout(function() { self._connect(); }, self._retry);
+      } else {
+        self.readyState = 2;
+        self._closed = true;
+        self._fire('error');
+      }
+    });
+  };
+  g.EventSource = EventSource;
 
   // BroadcastChannel in-page pub/sub messaging API
   var __bcRegistry = Object.create(null);
@@ -19437,6 +20967,7 @@ std::string WebEngine::executePageScripts(const std::string& html) {
         JSValue global = JS_GetGlobalObject(ctx);
         JS_SetPropertyStr(ctx, global, "innerWidth", JS_NewInt32(ctx, vpW));
         JS_SetPropertyStr(ctx, global, "innerHeight", JS_NewInt32(ctx, vpH));
+        JS_SetPropertyStr(ctx, global, "__macweb_prefers_dark", JS_NewBool(ctx, prefersDark_ ? 1 : 0));
         JSValue docObj = JS_GetPropertyStr(ctx, global, "document");
         if (JS_IsObject(docObj)) {
             JSValue docEl = JS_GetPropertyStr(ctx, docObj, "documentElement");
@@ -21090,7 +22621,34 @@ void WebEngine::loadHtml(const std::string& url, const std::string& html, bool r
                   (HttpClient::networkMode() == MacWebNetMode::Proxy ? " [Mode 1]" : " [Mode 3]");
 }
 
+void WebEngine::setPrefersDarkMode(bool on) {
+    if (prefersDark_ == on) return;
+    prefersDark_ = on;
+    s_cssPrefersDark = on;
+    if (jsEnabled_ && pageJs_ && pageJs_->ctx && pageJs_->rt) {
+        JSContext* ctx = pageJs_->ctx;
+        JsExecContext& jctx = pageJs_->jctx;
+        jctx.liveDoc = doc_;
+        jctx.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        JSValue global = JS_GetGlobalObject(ctx);
+        JS_SetPropertyStr(ctx, global, "__macweb_prefers_dark", JS_NewBool(ctx, on ? 1 : 0));
+        JS_FreeValue(ctx, global);
+        static const char kNotify[] = "if(typeof __macweb_notify_mql==='function')__macweb_notify_mql();";
+        JSValue v = JS_Eval(ctx, kNotify, sizeof(kNotify) - 1, "<mql-change>", JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(v)) JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, v);
+        drainJsJobs(pageJs_->rt, jctx);
+        syncJsDomMutationsToHtml();
+    }
+    if (doc_ && container_ && !currentHtml_.empty()) {
+        int prevScroll = scrollY_;
+        rebuildDocument(layoutWidth_);
+        scrollTo(prevScroll);
+    }
+}
+
 void WebEngine::rebuildDocument(int width) {
+    s_cssPrefersDark = prefersDark_;
     struct SavedMediaState {
         std::string id;
         std::string mediaUrl;
