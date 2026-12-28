@@ -1259,6 +1259,7 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     hdItems_.push_back(mkHD("Launcher",         4, "launcher",       fourCC("APPL"), fourCC("LNCH"),  65536, false));
     hdItems_.push_back(mkHD("Raytracer (PPC)",  3, "ppc:raytrace",   fourCC("APPL"), fourCC("RAYT"), 196608, false));
     hdItems_.push_back(mkHD("Synth (PPC)",      3, "ppc:synth",      fourCC("APPL"), fourCC("SNTH"), 163840, false));
+    hdItems_.push_back(mkHD("Life (PPC)",       3, "ppc:life",       fourCC("APPL"), fourCC("LIFE"), 131072, false));
 
     webUrlInput_ = "about:home";
     webUrlCursor_ = webUrlInput_.size();
@@ -1368,7 +1369,19 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     sleeping_ = false;
     sleepFrame_ = 0;
     savedTextDocs_.clear();
+    tcpFocusField_ = 0;
+    labelNames_ = {"Essential", "Hot", "In Progress", "Cool", "Personal", "Project 1", "Project 2"};
+    labelColorIdx_ = {0, 1, 2, 3, 4, 5, 6};
+    labelsFocusIdx_ = -1;
+    getInfoFocusField_ = -1;
+    getInfoMemBuf_.clear();
     lastExportedBookmarksHtml_.clear();
+    // Sync static label lookup arrays to clean defaults
+    setCustomLabelName(0, labelNames_[0]);
+    for (int i = 0; i < 7; ++i) {
+        setCustomLabelName(i, labelNames_[static_cast<size_t>(i)]);
+        setCustomLabelColorIdx(i, labelColorIdx_[static_cast<size_t>(i)]);
+    }
     alarmExpanded_ = false;
     alarmEnabled_ = false;
     alarmHour_ = 12;
@@ -1457,6 +1470,10 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             return hi ? MacRect{96, 80, 404, 510} : MacRect{32, 40, 332, 470};
         case DeskWinKind::EnergySaver:
             return hi ? MacRect{92, 92, 372, 512} : MacRect{36, 46, 316, 466};
+        case DeskWinKind::TcpIp:
+            return hi ? MacRect{76, 60, 384, 510} : MacRect{28, 32, 332, 482};
+        case DeskWinKind::LabelsCP:
+            return hi ? MacRect{92, 140, 396, 520} : MacRect{30, 56, 334, 436};
         case DeskWinKind::Calculator: {
             int16_t cw = calcTapeOpen_ ? 312 : 126;
             return {66, 330, 260, static_cast<int16_t>(330 + cw)};
@@ -1881,7 +1898,7 @@ bool MacDesktop::launchBuiltin68kApp(const std::string& id) {
         id == "quickdraw-ppc" || id == "qd-ppc" || id == "bounce-ppc" ||
         id == "graphcalc-ppc" || id == "graphcalc" ||
         id == "raytrace-ppc" || id == "raytrace" || id == "raytracer-ppc" || id == "raytracer" ||
-        id == "synth-ppc" || id == "synth") {
+        id == "synth-ppc" || id == "synth" || id == "life-ppc" || id == "life") {
         return launchBuiltinPPCApp(id);
     }
     bootPhase_ = 2;
@@ -1954,6 +1971,25 @@ bool MacDesktop::launchBuiltinPPCApp(const std::string& id) {
             showToast("Launched PowerPC native 32-bit Synth (PPC).");
         } else {
             showToast(err.empty() ? "Failed to launch Synth (PPC)." : ("Synth (PPC): " + err));
+        }
+        return ok;
+    }
+    if (id == "life-ppc" || id == "life") {
+        lastPPCRequest_ = "life-ppc";
+        bootPhase_ = 2;
+        if (tb_.isAppRunning()) tb_.stopApplication();
+        ppcTb_.setAudio(tb_.audio());
+        ppcTb_.setWebEngine(&tb_.webEngine());
+        if (!vfsPersistDir_.empty()) {
+            ppcTb_.vfs().setHostPersistDir(vfsPersistDir_);
+        }
+        std::string err;
+        bool ok = ppcTb_.launchDemo("life-ppc", err);
+        if (ok) {
+            recordRecentApp({"Life (PPC)", "builtin_ppc", "life-ppc", -1, -1, -1});
+            showToast("Launched PowerPC native 32-bit Conway's Life Lab (PPC).");
+        } else {
+            showToast(err.empty() ? "Failed to launch Life (PPC)." : ("Life (PPC): " + err));
         }
         return ok;
     }
@@ -2793,25 +2829,29 @@ void MacDesktop::renderBootScreen() {
     qd_.drawDesktopCorners();
 }
 
+static const RGBColor kLabelSwatchPalette[8] = {
+    {255, 100,   2}, // 0: Orange
+    {221,   9,   7}, // 1: Red
+    {242,   8, 132}, // 2: Magenta
+    {  2, 171, 234}, // 3: Cyan
+    {  0,   0, 212}, // 4: Blue
+    { 31, 183,  20}, // 5: Green
+    {112,  62,  16}, // 6: Brown
+    {132,  42, 198}, // 7: Purple
+};
+static std::array<std::string, 7> gLiveLabelNames = {
+    "Essential", "Hot", "In Progress", "Cool", "Personal", "Project 1", "Project 2"
+};
+static std::array<uint8_t, 7> gLiveLabelColors = {0, 1, 2, 3, 4, 5, 6};
+
 RGBColor MacDesktop::labelColor(uint8_t labelIdx) {
-    static const RGBColor kColors[8] = {
-        {  0,   0,   0}, // 0: None
-        {255, 100,   2}, // 1: Essential (Orange)
-        {221,   9,   7}, // 2: Hot (Red)
-        {242,   8, 132}, // 3: In Progress (Magenta)
-        {  2, 171, 234}, // 4: Cool (Cyan)
-        {  0,   0, 212}, // 5: Personal (Blue)
-        { 31, 183,  20}, // 6: Project 1 (Green)
-        {112,  62,  16}, // 7: Project 2 (Brown)
-    };
-    return kColors[labelIdx < 8 ? labelIdx : 0];
+    if (labelIdx == 0 || labelIdx > 7) return {0, 0, 0};
+    return kLabelSwatchPalette[gLiveLabelColors[static_cast<size_t>(labelIdx - 1)] & 7u];
 }
 
 const char* MacDesktop::labelName(uint8_t labelIdx) {
-    static const char* kNames[8] = {
-        "None", "Essential", "Hot", "In Progress", "Cool", "Personal", "Project 1", "Project 2"
-    };
-    return kNames[labelIdx < 8 ? labelIdx : 0];
+    if (labelIdx == 0 || labelIdx > 7) return "None";
+    return gLiveLabelNames[static_cast<size_t>(labelIdx - 1)].c_str();
 }
 
 static void drawTintedColorIcon32(QuickDraw& qd, const char* const* art, const Icon32& mono,
@@ -2890,7 +2930,7 @@ std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
         {"File",    36, 36, {"New SimpleText Doc", "New Folder", "New Sticky Note", "Open Selected", "Close Window", "-", "Get Info", "Duplicate", "Make Alias", "Find...", "-", "Launch Bounce (68k)", "Launch QuickDraw (68k)", "Launch MacWeb (PPC)", "Launch Mandelbrot (PPC)", "-", "Page Setup...", "Print..."}, false},
         {"Edit",    74, 36, {"Undo", "-", "Cut", "Copy", "Paste", "Clear", "-", "Select All", "-", "Create Text Clipping"}, false},
         {"View",    112, 42, {"by Small Icon", "by Icon", "by Name", "by Size", "by Kind", "by Label", "by Date", "-", "Clean Up by Name", "Clean Up Selection"}, false},
-        {"Label",   156, 46, {"None", "Essential", "Hot", "In Progress", "Cool", "Personal", "Project 1", "Project 2"}, false},
+        {"Label",   156, 46, {"None", labelName(1), labelName(2), labelName(3), labelName(4), labelName(5), labelName(6), labelName(7)}, false},
         {"Special", 204, 56, {"Clean Up Window", "Clean Up Desktop", "Empty Trash...", "-", "Restart...", "Shut Down...", "-", "Eject", "Erase Disk...", "-", "Start Screen Saver", "Sleep"}, false},
         {"?",       sw - 44, 18, {"About Balloon Help...", "-", balloonHelpEnabled_ ? "Hide Balloons" : "Show Balloons", "Finder Shortcuts", "-", "Macintosh Guide"}, true},
         {"App",     sw - 25, 23, std::move(appItems), true}
@@ -3434,6 +3474,12 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
             break;
         case DeskWinKind::EnergySaver:
             renderEnergySaver(w);
+            break;
+        case DeskWinKind::TcpIp:
+            renderTcpIp(w, active);
+            break;
+        case DeskWinKind::LabelsCP:
+            renderLabelsPanel(w, active);
             break;
     }
 
@@ -5068,6 +5114,12 @@ void MacDesktop::renderSystemFolder(const DeskWindow& w) {
         qd_.drawStringAt(static_cast<int16_t>(ix + 16 - sw2 / 2), static_cast<int16_t>(iy + 60), kFolders[i].sub);
     }
     if (height >= 200) {
+        qd_.drawButton({static_cast<int16_t>(height - 22), 12,
+                        static_cast<int16_t>(height - 4), 104},
+                       "TCP/IP...", false);
+        qd_.drawButton({static_cast<int16_t>(height - 22), 110,
+                        static_cast<int16_t>(height - 4), 202},
+                       "Labels...", false);
         qd_.drawButton({static_cast<int16_t>(height - 22), static_cast<int16_t>(width - 236),
                         static_cast<int16_t>(height - 4), static_cast<int16_t>(width - 128)},
                        "Energy Saver...", false);
@@ -5240,6 +5292,7 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
                       qd_.screenWidth(), qd_.screenHeight(),
                       qd_.colorMode() ? "Color" : "Mono");
         qd_.drawStringAt(14, 258, dispInfo);
+        qd_.drawButton({246, 286, 263, 354}, "TCP/IP...", false);
         qd_.drawButton({246, 360, 263, static_cast<int16_t>(std::min(width - 10, 436))}, "Energy...", false);
 
         // General Controls: Menu Blinking, Insertion Point Blinking & Launcher at startup
@@ -5382,6 +5435,7 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
         qd_.state().txFont = FONT_GENEVA;
         qd_.drawStringAt(14, 232, "Changes apply live to open Finder windows.");
         qd_.drawStringAt(14, 248, "Persisted under [views] in classicmac.ini.");
+        qd_.drawButton({232, 344, 252, static_cast<int16_t>(std::min(width - 10, 436))}, "Labels...", false);
     } else {
         // Tab 4: Mac OS 7.5.5 Date & Time Control Panel
         MacRect clkBox = {32, 14, 78, static_cast<int16_t>(width - 16)};
@@ -5622,15 +5676,35 @@ void MacDesktop::renderGetInfo(const DeskWindow& w) {
                   formatWithCommas(t.dataBytes).c_str(), formatWithCommas(t.rsrcBytes).c_str());
     qd_.drawStringAt(22, 164, forkNote);
 
-    // Memory Requirements box for 'APPL' items
+    // Memory Requirements box for 'APPL' items (editable Minimum & Preferred KB!)
     if (t.isApp) {
-        MacRect memBox = {186, 16, 232, static_cast<int16_t>(width - 16)};
+        uint32_t minK = getInfoMinMemK();
+        uint32_t prefK = getInfoPrefMemK();
+        MacRect memBox = {184, 16, 234, static_cast<int16_t>(width - 16)};
         if (qd_.colorMode()) qd_.fillRectRGB(memBox, {242, 244, 252});
         else qd_.fillRect(memBox, QuickDraw::PAT_WHITE);
         qd_.frameRect(memBox);
+        qd_.state().txFont = FONT_GENEVA;
         qd_.drawStringAt(22, 198, "Memory Requirements:");
-        qd_.drawStringAt(26, 211, "Suggested: 1,024 K   Minimum: 512 K");
-        qd_.drawStringAt(26, 224, "Preferred: 1,024 K");
+        qd_.drawStringAt(148, 198, "Suggested: 1,024 K");
+        qd_.drawStringAt(22, 220, "Min (K):");
+        qd_.drawStringAt(156, 220, "Pref (K):");
+
+        auto drawMemField = [&](int idx, int x0, int x1, uint32_t val) {
+            MacRect fr = {208, static_cast<int16_t>(x0), 226, static_cast<int16_t>(x1)};
+            qd_.fillRect(fr, QuickDraw::PAT_WHITE);
+            qd_.frameRect(fr);
+            bool foc = (getInfoFocusField_ == idx);
+            if (foc && qd_.colorMode()) {
+                qd_.setForeColor({44, 92, 196});
+                qd_.frameRect({207, static_cast<int16_t>(x0 - 1), 227, static_cast<int16_t>(x1 + 1)});
+                qd_.setForeColor({0, 0, 0});
+            }
+            std::string shown = foc ? (getInfoMemBuf_ + (caretVisible() ? "|" : "")) : std::to_string(val);
+            qd_.drawStringAt(static_cast<int16_t>(x0 + 5), 220, shown);
+        };
+        drawMemField(0, 74, 146, minK);
+        drawMemField(1, 208, static_cast<int16_t>(std::min(width - 24, 282)), prefK);
     }
 
     // Authentic clickable Locked checkbox at bottom-left
@@ -7832,6 +7906,12 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             case DeskWinKind::EnergySaver:
                 handleEnergySaverClick(*fw, lx, ly);
                 break;
+            case DeskWinKind::TcpIp:
+                handleTcpIpClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::LabelsCP:
+                handleLabelsPanelClick(*fw, lx, ly);
+                break;
         }
         render();
         return;
@@ -8830,6 +8910,23 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         render();
         return;
     }
+    if (cmd && ascii >= '1' && ascii <= '8') {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
+            int idx = ascii - '1';
+            if (idx < static_cast<int>(webTabs_.size())) {
+                switchWebTab(idx);
+                render();
+                return;
+            }
+        }
+    }
+    if (cmd && shift && (ascii == 'd' || ascii == 'D')) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
+            duplicateWebTab();
+            render();
+            return;
+        }
+    }
     if (cmd && (ascii == 'd' || ascii == 'D')) {
         if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
             addCurrentWebBookmark();
@@ -9238,7 +9335,7 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
             findQueryCursor_++;
         }
     } else if (tw->kind == DeskWinKind::GetInfo) {
-        if (ascii == 27) closeWindow(tw->id);
+        handleGetInfoKey(ascii);
     } else if (tw->kind == DeskWinKind::EmptyTrashConfirm) {
         if (ascii == '\r' || ascii == '\n') confirmEmptyTrash();
         else if (ascii == 27) closeWindow(tw->id);
@@ -9375,6 +9472,10 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         handleSharingSetupKey(ascii);
     } else if (tw->kind == DeskWinKind::EnergySaver) {
         if (ascii == 27) closeWindow(tw->id);
+    } else if (tw->kind == DeskWinKind::TcpIp) {
+        handleTcpIpKey(ascii);
+    } else if (tw->kind == DeskWinKind::LabelsCP) {
+        handleLabelsPanelKey(ascii);
     } else if (tw->kind == DeskWinKind::FinderFolder) {
         if ((ascii == '\r' || ascii == '\n') && tw->selectedItem >= 0) {
             const auto* items = folderItems(tw->volumeIndex);
@@ -11098,6 +11199,14 @@ void MacDesktop::handleSystemFolderClick(const DeskWindow& w, int lx, int ly, bo
     int width = w.rect.width();
     int height = w.rect.height();
     if (height >= 200 && ly >= height - 22 && ly <= height - 4) {
+        if (lx >= 12 && lx <= 104) {
+            openTcpIp();
+            return;
+        }
+        if (lx >= 110 && lx <= 202) {
+            openLabelsPanel();
+            return;
+        }
         if (lx >= width - 236 && lx <= width - 128) {
             openEnergySaver();
             return;
@@ -11238,6 +11347,10 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
             }
             return;
         }
+        if (lx >= 286 && lx <= 354 && ly >= 246 && ly <= 263) {
+            openTcpIp();
+            return;
+        }
         if (lx >= 360 && lx <= 436 && ly >= 246 && ly <= 263) {
             openEnergySaver();
             return;
@@ -11365,6 +11478,10 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
         if (lx >= 16 && lx <= 280 && ly >= 188 && ly <= 206) {
             viewSmallIcons_ = true;
             showToast("Views: Small Icons (16x16) selected.");
+            return;
+        }
+        if (lx >= 344 && lx <= 436 && ly >= 232 && ly <= 252) {
+            openLabelsPanel();
             return;
         }
     } else {
@@ -11511,6 +11628,22 @@ void MacDesktop::handleAboutClick(const DeskWindow& w, int lx, int ly) {
 void MacDesktop::handleGetInfoClick(const DeskWindow& w, int lx, int ly) {
     int height = w.rect.height();
     int lockY = height - 22;
+    // Memory Requirements fields for 'APPL' items
+    if (getInfoTarget_.isApp && ly >= 206 && ly <= 228) {
+        if (lx >= 74 && lx <= 146) {
+            getInfoFocusField_ = 0;
+            getInfoMemBuf_ = std::to_string(getInfoMinMemK());
+            return;
+        }
+        if (lx >= 208 && lx <= std::min(w.rect.width() - 24, 282)) {
+            getInfoFocusField_ = 1;
+            getInfoMemBuf_ = std::to_string(getInfoPrefMemK());
+            return;
+        }
+    }
+    if (getInfoFocusField_ >= 0) {
+        handleGetInfoKey('\r');
+    }
     // Locked checkbox at bottom-left (16, height - 22)
     if (lx >= 14 && lx <= 120 && ly >= lockY - 4 && ly <= lockY + 18) {
         if (!getInfoTarget_.metaKey.empty()) {
@@ -14988,6 +15121,7 @@ static std::vector<LauncherTileSpec> launcherTilesForTab(int tab) {
         out.push_back({"MacWeb (PPC)",   "ppc:browser",    3});
         out.push_back({"Raytracer",      "ppc:raytrace",   3});
         out.push_back({"Synth (PPC)",    "ppc:synth",      3});
+        out.push_back({"Life (PPC)",     "ppc:life",       3});
     } else { // Utilities
         out.push_back({"Control Panels", "controlpanel", 0});
         out.push_back({"Extensions Mgr", "extmgr",       0});
@@ -20403,6 +20537,392 @@ bool MacDesktop::openSavedSimpleTextDoc(const std::string& name) {
     recordRecentDoc({doc.name, "hd", "stdoc:" + doc.name, -1, -1, -1});
     dirty_ = true;
     return true;
+}
+
+// =========================================================================
+// Sprint 19: TCP/IP Control Panel, Labels Control Panel, Get Info Memory,
+// MacWeb Duplicate Tab (Cmd+Shift+D) & Recent Files
+// =========================================================================
+
+void MacDesktop::openTcpIp() {
+    openOrFocusWindow(DeskWinKind::TcpIp, "TCP/IP", defaultRectForKind(DeskWinKind::TcpIp));
+}
+
+static bool isValidIPv4(const std::string& ip) {
+    int parts = 0;
+    size_t i = 0;
+    while (i < ip.size()) {
+        if (!std::isdigit(static_cast<unsigned char>(ip[i]))) return false;
+        int val = 0, digits = 0;
+        while (i < ip.size() && std::isdigit(static_cast<unsigned char>(ip[i]))) {
+            val = val * 10 + (ip[i++] - '0');
+            if (++digits > 3 || val > 255) return false;
+        }
+        parts++;
+        if (i < ip.size()) {
+            if (ip[i++] != '.' || i == ip.size()) return false;
+        }
+    }
+    return parts == 4;
+}
+
+std::string MacDesktop::testTcpIpConnection() {
+    if (tcpConfigure_ == "Manually" && !isValidIPv4(tcpIpAddress_)) {
+        tcpStatusMsg_ = "Error: Invalid manual IPv4 address '" + tcpIpAddress_ + "'.";
+    } else if (tcpConfigure_ == "Manually" && !isValidIPv4(tcpSubnetMask_)) {
+        tcpStatusMsg_ = "Error: Invalid subnet mask '" + tcpSubnetMask_ + "'.";
+    } else {
+        std::string shownIp = tcpIpAddress_.empty() ? "192.168.1.42" : tcpIpAddress_;
+        tcpStatusMsg_ = "Connected via " + tcpConnectVia_ + " (" + tcpConfigure_ + ") - " + shownIp + " [Online]";
+    }
+    showToast(tcpStatusMsg_);
+    dirty_ = true;
+    return tcpStatusMsg_;
+}
+
+void MacDesktop::renderTcpIp(const DeskWindow& w, bool active) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {224, 226, 238});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    // Header badge
+    MacRect badge = {10, 14, 36, 42};
+    if (qd_.colorMode()) {
+        qd_.setForeColor({42, 102, 186});
+        qd_.fillRoundRect(badge, 6, 6, QuickDraw::PAT_BLACK);
+        qd_.setForeColor({255, 255, 255});
+    } else {
+        qd_.fillRoundRect(badge, 6, 6, QuickDraw::PAT_BLACK);
+        qd_.state().txMode = srcBic;
+    }
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawCenteredString(badge, "IP");
+    qd_.state().txMode = srcOr;
+    qd_.setForeColor({36, 74, 158});
+    qd_.drawStringAt(52, 22, "TCP/IP  (Open Transport)");
+    qd_.setForeColor({0, 0, 0});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(52, 36, "Network Interface, Addressing & Diagnostics");
+
+    MacRect card = {46, 12, static_cast<int16_t>(height - 46), static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) qd_.fillRectRGB(card, {248, 249, 255});
+    else qd_.fillRect(card, QuickDraw::PAT_WHITE);
+    qd_.frameRect(card);
+
+    // Connect via & Configure selectors (pop-up style buttons)
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(22, 70, "Connect via:");
+    qd_.drawButton({56, 142, 76, static_cast<int16_t>(width - 26)}, tcpConnectVia_ + "  v", false);
+
+    qd_.drawStringAt(22, 98, "Configure:");
+    qd_.drawButton({84, 142, 104, static_cast<int16_t>(width - 26)}, tcpConfigure_ + "  v", false);
+
+    qd_.moveTo(20, 114); qd_.lineTo(static_cast<int16_t>(width - 22), 114);
+
+    auto drawField = [&](int idx, int y, const char* lbl, const std::string& val) {
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(22, static_cast<int16_t>(y + 13), lbl);
+        MacRect fr = {static_cast<int16_t>(y), 142, static_cast<int16_t>(y + 19), static_cast<int16_t>(width - 26)};
+        qd_.fillRect(fr, QuickDraw::PAT_WHITE);
+        qd_.frameRect(fr);
+        bool foc = active && (tcpFocusField_ == idx);
+        if (foc && qd_.colorMode()) {
+            qd_.setForeColor({44, 92, 196});
+            qd_.frameRect({static_cast<int16_t>(fr.top - 1), static_cast<int16_t>(fr.left - 1),
+                           static_cast<int16_t>(fr.bottom + 1), static_cast<int16_t>(fr.right + 1)});
+            qd_.setForeColor({0, 0, 0});
+        }
+        std::string shown = val + ((foc && caretVisible()) ? "|" : "");
+        qd_.drawStringAt(static_cast<int16_t>(fr.left + 6), static_cast<int16_t>(y + 13), shown);
+    };
+
+    drawField(0, 124, "IP Address:",       tcpIpAddress_);
+    drawField(1, 150, "Subnet Mask:",      tcpSubnetMask_);
+    drawField(2, 176, "Router Address:",   tcpRouter_);
+    drawField(3, 202, "Name Server Addr:", tcpNameServers_);
+
+    // Live status readout strip
+    MacRect stBox = {230, 22, 252, static_cast<int16_t>(width - 24)};
+    if (qd_.colorMode()) qd_.fillRectRGB(stBox, {236, 240, 250});
+    else qd_.fillRect(stBox, QuickDraw::PAT_WHITE);
+    qd_.frameRect(stBox);
+    std::string statusShown = tcpStatusMsg_;
+    int maxSW = (stBox.right - stBox.left) - 12;
+    while (statusShown.size() > 6 && BitmapFonts::stringWidth(FONT_GENEVA, statusShown) > maxSW) statusShown.pop_back();
+    qd_.drawStringAt(28, 244, statusShown);
+
+    // Footer buttons
+    qd_.drawButton({static_cast<int16_t>(height - 34), 14, static_cast<int16_t>(height - 12), 146}, "Test Connection", false);
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 96), static_cast<int16_t>(height - 12), static_cast<int16_t>(width - 14)}, "OK", true);
+}
+
+void MacDesktop::handleTcpIpClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+
+    if (lx >= 142 && lx <= width - 26) {
+        if (ly >= 56 && ly <= 76) {
+            setTcpConnectVia(tcpConnectVia_ == "Ethernet" ? "PPP" : "Ethernet");
+            return;
+        }
+        if (ly >= 84 && ly <= 104) {
+            setTcpConfigure(tcpConfigure_ == "Using DHCP Server" ? "Manually" : "Using DHCP Server");
+            return;
+        }
+        if (ly >= 124 && ly <= 143) { tcpFocusField_ = 0; return; }
+        if (ly >= 150 && ly <= 169) { tcpFocusField_ = 1; return; }
+        if (ly >= 176 && ly <= 195) { tcpFocusField_ = 2; return; }
+        if (ly >= 202 && ly <= 221) { tcpFocusField_ = 3; return; }
+    }
+    if (ly >= height - 34 && ly <= height - 12) {
+        if (lx >= 14 && lx <= 146) { testTcpIpConnection(); return; }
+        if (lx >= width - 96 && lx <= width - 14) { closeWindow(w.id); return; }
+    }
+}
+
+void MacDesktop::handleTcpIpKey(uint8_t ascii) {
+    if (ascii == 27) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::TcpIp) closeWindow(tw->id);
+        return;
+    }
+    if (ascii == '\t' || ascii == '\r' || ascii == '\n') {
+        tcpFocusField_ = (tcpFocusField_ + 1) % 4;
+        dirty_ = true;
+        return;
+    }
+    std::string* target = (tcpFocusField_ == 0) ? &tcpIpAddress_
+                        : (tcpFocusField_ == 1) ? &tcpSubnetMask_
+                        : (tcpFocusField_ == 2) ? &tcpRouter_
+                        : &tcpNameServers_;
+    if (ascii == 8) {
+        if (!target->empty()) target->pop_back();
+    } else if (ascii >= 32 && ascii < 127 && target->size() < 40) {
+        target->push_back(static_cast<char>(ascii));
+    }
+    dirty_ = true;
+}
+
+void MacDesktop::openLabelsPanel() {
+    openOrFocusWindow(DeskWinKind::LabelsCP, "Labels", defaultRectForKind(DeskWinKind::LabelsCP));
+}
+
+std::string MacDesktop::customLabelName(int idx) const {
+    if (idx < 0 || idx >= 7) return "None";
+    return labelNames_[static_cast<size_t>(idx)];
+}
+
+void MacDesktop::setCustomLabelName(int idx, const std::string& name) {
+    if (idx < 0 || idx >= 7 || name.empty()) return;
+    labelNames_[static_cast<size_t>(idx)] = name;
+    gLiveLabelNames[static_cast<size_t>(idx)] = name;
+    dirty_ = true;
+}
+
+uint8_t MacDesktop::customLabelColorIdx(int idx) const {
+    if (idx < 0 || idx >= 7) return 0;
+    return labelColorIdx_[static_cast<size_t>(idx)];
+}
+
+void MacDesktop::setCustomLabelColorIdx(int idx, uint8_t colorIdx) {
+    if (idx < 0 || idx >= 7) return;
+    uint8_t c = static_cast<uint8_t>(colorIdx & 7u);
+    labelColorIdx_[static_cast<size_t>(idx)] = c;
+    gLiveLabelColors[static_cast<size_t>(idx)] = c;
+    dirty_ = true;
+}
+
+void MacDesktop::renderLabelsPanel(const DeskWindow& w, bool active) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {224, 226, 238});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
+    qd_.drawStringAt(16, 20, "Labels");
+    qd_.setForeColor({0, 0, 0});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(16, 34, "Click a swatch to cycle colors, or click text to rename:");
+
+    MacRect card = {44, 12, static_cast<int16_t>(height - 40), static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) qd_.fillRectRGB(card, {248, 249, 255});
+    else qd_.fillRect(card, QuickDraw::PAT_WHITE);
+    qd_.frameRect(card);
+
+    for (int i = 0; i < 7; ++i) {
+        int ry = 54 + i * 29;
+        // Color swatch
+        MacRect sw = {static_cast<int16_t>(ry), 22, static_cast<int16_t>(ry + 18), 54};
+        if (qd_.colorMode()) qd_.fillRectRGB(sw, kLabelSwatchPalette[labelColorIdx_[static_cast<size_t>(i)] & 7u]);
+        else qd_.fillRect(sw, QuickDraw::PAT_DKGRAY);
+        qd_.frameRect(sw);
+
+        // Editable name box
+        MacRect nr = {static_cast<int16_t>(ry), 64, static_cast<int16_t>(ry + 18), static_cast<int16_t>(width - 24)};
+        qd_.fillRect(nr, QuickDraw::PAT_WHITE);
+        qd_.frameRect(nr);
+        bool foc = active && (labelsFocusIdx_ == i);
+        if (foc && qd_.colorMode()) {
+            qd_.setForeColor({44, 92, 196});
+            qd_.frameRect({static_cast<int16_t>(nr.top - 1), static_cast<int16_t>(nr.left - 1),
+                           static_cast<int16_t>(nr.bottom + 1), static_cast<int16_t>(nr.right + 1)});
+            qd_.setForeColor({0, 0, 0});
+        }
+        std::string shown = labelNames_[static_cast<size_t>(i)] + ((foc && caretVisible()) ? "|" : "");
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(70, static_cast<int16_t>(ry + 13), shown);
+    }
+
+    qd_.drawButton({static_cast<int16_t>(height - 32), 14, static_cast<int16_t>(height - 10), 126}, "Reset Defaults", false);
+    qd_.drawButton({static_cast<int16_t>(height - 32), static_cast<int16_t>(width - 88), static_cast<int16_t>(height - 10), static_cast<int16_t>(width - 14)}, "OK", true);
+}
+
+void MacDesktop::handleLabelsPanelClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+
+    for (int i = 0; i < 7; ++i) {
+        int ry = 54 + i * 29;
+        if (ly >= ry && ly <= ry + 18) {
+            if (lx >= 22 && lx <= 54) {
+                setCustomLabelColorIdx(i, static_cast<uint8_t>((labelColorIdx_[static_cast<size_t>(i)] + 1) & 7u));
+                return;
+            }
+            if (lx >= 64 && lx <= width - 24) {
+                labelsFocusIdx_ = i;
+                return;
+            }
+        }
+    }
+    if (ly >= height - 32 && ly <= height - 10) {
+        if (lx >= 14 && lx <= 126) {
+            static const char* kDefs[7] = {"Essential", "Hot", "In Progress", "Cool", "Personal", "Project 1", "Project 2"};
+            for (int i = 0; i < 7; ++i) {
+                setCustomLabelName(i, kDefs[i]);
+                setCustomLabelColorIdx(i, static_cast<uint8_t>(i));
+            }
+            showToast("Labels reset to Mac OS 7.5.5 defaults.");
+            return;
+        }
+        if (lx >= width - 88 && lx <= width - 14) {
+            closeWindow(w.id);
+        }
+    }
+}
+
+void MacDesktop::handleLabelsPanelKey(uint8_t ascii) {
+    if (ascii == 27) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::LabelsCP) closeWindow(tw->id);
+        return;
+    }
+    if (ascii == '\t' || ascii == '\r' || ascii == '\n') {
+        labelsFocusIdx_ = (labelsFocusIdx_ < 0) ? 0 : ((labelsFocusIdx_ + 1) % 7);
+        dirty_ = true;
+        return;
+    }
+    if (labelsFocusIdx_ < 0 || labelsFocusIdx_ >= 7) return;
+    std::string cur = labelNames_[static_cast<size_t>(labelsFocusIdx_)];
+    if (ascii == 8) {
+        if (!cur.empty()) cur.pop_back();
+    } else if (ascii >= 32 && ascii < 127 && cur.size() < 20) {
+        cur.push_back(static_cast<char>(ascii));
+    }
+    labelNames_[static_cast<size_t>(labelsFocusIdx_)] = cur;
+    gLiveLabelNames[static_cast<size_t>(labelsFocusIdx_)] = cur.empty() ? "Label" : cur;
+    dirty_ = true;
+}
+
+uint32_t MacDesktop::getInfoMinMemK() const {
+    if (getInfoTarget_.metaKey.empty()) return 512u;
+    auto it = itemMeta_.find(getInfoTarget_.metaKey);
+    return (it != itemMeta_.end() && it->second.minMemK > 0) ? it->second.minMemK : 512u;
+}
+
+uint32_t MacDesktop::getInfoPrefMemK() const {
+    if (getInfoTarget_.metaKey.empty()) return 1024u;
+    auto it = itemMeta_.find(getInfoTarget_.metaKey);
+    return (it != itemMeta_.end() && it->second.prefMemK > 0) ? it->second.prefMemK : 1024u;
+}
+
+void MacDesktop::setGetInfoMemory(uint32_t minK, uint32_t prefK) {
+    if (getInfoTarget_.metaKey.empty()) return;
+    uint32_t mn = std::clamp<uint32_t>(minK, 128u, 65536u);
+    uint32_t pf = std::clamp<uint32_t>(std::max(prefK, mn), 128u, 65536u);
+    auto& meta = itemMeta_[getInfoTarget_.metaKey];
+    meta.minMemK = mn;
+    meta.prefMemK = pf;
+    dirty_ = true;
+}
+
+void MacDesktop::handleGetInfoKey(uint8_t ascii) {
+    if (ascii == 27) {
+        if (getInfoFocusField_ >= 0) {
+            getInfoFocusField_ = -1;
+            getInfoMemBuf_.clear();
+            dirty_ = true;
+        } else if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::GetInfo) {
+            closeWindow(tw->id);
+        }
+        return;
+    }
+    if (getInfoFocusField_ < 0 || !getInfoTarget_.isApp) return;
+    if (ascii == '\r' || ascii == '\n' || ascii == '\t') {
+        uint32_t v = static_cast<uint32_t>(std::max(128, std::atoi(getInfoMemBuf_.c_str())));
+        if (getInfoFocusField_ == 0) setGetInfoMemory(v, getInfoPrefMemK());
+        else setGetInfoMemory(getInfoMinMemK(), v);
+        if (ascii == '\t') {
+            getInfoFocusField_ = (getInfoFocusField_ == 0) ? 1 : 0;
+            getInfoMemBuf_ = std::to_string(getInfoFocusField_ == 0 ? getInfoMinMemK() : getInfoPrefMemK());
+        } else {
+            getInfoFocusField_ = -1;
+            getInfoMemBuf_.clear();
+        }
+        dirty_ = true;
+        return;
+    }
+    if (ascii == 8) {
+        if (!getInfoMemBuf_.empty()) getInfoMemBuf_.pop_back();
+    } else if (ascii >= '0' && ascii <= '9' && getInfoMemBuf_.size() < 6) {
+        getInfoMemBuf_.push_back(static_cast<char>(ascii));
+    }
+    dirty_ = true;
+}
+
+bool MacDesktop::duplicateWebTab() {
+    syncActiveWebTabFromEngine();
+    if (webTabs_.size() >= 8) {
+        showToast("Maximum of 8 MacWeb tabs reached.");
+        return false;
+    }
+    if (activeWebTab_ < 0 || activeWebTab_ >= static_cast<int>(webTabs_.size())) return false;
+    WebBrowserTab copy = webTabs_[static_cast<size_t>(activeWebTab_)];
+    webTabs_.push_back(copy);
+    activeWebTab_ = static_cast<int>(webTabs_.size()) - 1;
+    switchWebTab(activeWebTab_);
+    showToast("Duplicated tab: " + copy.url);
+    dirty_ = true;
+    return true;
+}
+
+void MacDesktop::addRecentFile(const std::string& path) {
+    if (path.empty()) return;
+    recentFiles_.erase(std::remove(recentFiles_.begin(), recentFiles_.end(), path), recentFiles_.end());
+    recentFiles_.insert(recentFiles_.begin(), path);
+    if (recentFiles_.size() > 8) recentFiles_.resize(8);
+    dirty_ = true;
+}
+
+void MacDesktop::setRecentFiles(const std::vector<std::string>& files) {
+    recentFiles_.clear();
+    for (const auto& f : files) {
+        if (!f.empty() && recentFiles_.size() < 8) recentFiles_.push_back(f);
+    }
+    dirty_ = true;
 }
 
 } // namespace mac

@@ -307,6 +307,7 @@ void Toolbox::reset() {
     iconSuites_.clear();
     resetFinderLabels();
     teStyles_.clear();
+    teAutoView_.clear();
     teStyleScrap_.clear();
     popupCtls_.clear();
     popupCtlTrack_ = {};
@@ -563,6 +564,7 @@ void Toolbox::stopApplication() {
     iconSuites_.clear();
     resetFinderLabels();
     teStyles_.clear();
+    teAutoView_.clear();
     teStyleScrap_.clear();
     popupCtls_.clear();
     popupCtlTrack_ = {};
@@ -1320,6 +1322,8 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xAA4A: return "_RestoreEntries";
         case 0xAA52: return "_HighLevelFSDispatch";
         case 0xA80B: return "_PopUpMenuSelect";
+        case 0xA811: return "_TESelView";
+        case 0xA812: return "_TEPinScroll";
         case 0xA813: return "_TEAutoView";
         case 0xA826: return "_InsertMenuItem";
         case 0xA83A: return "_ZoomWindow";
@@ -3653,6 +3657,8 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             else if (sel == fourCC("ttsc")) resp = 0x00000001u; // gestaltSpeechMgrPresent
             else if (sel == fourCC("pgsz")) resp = 4096u;       // logical page size
             else if (sel == fourCC("vmm ")) resp = 0u;          // Virtual Memory off
+            else if (sel == fourCC("cfrg")) resp = onInvokePPCDescriptor ? 1u : 0u; // gestaltCFMAttr
+            else if (sel == fourCC("sysa")) resp = 1u;          // gestalt68k
             else if (sel == fourCC("hres")) resp = (mem_.screenWidth() << 16) | (mem_.screenHeight() & 0xFFFFu);
             else if (sel == fourCC("clk ")) resp = (isSpeedUnlocked() || turboSpeed_) ? 0xFFFFFFFFu : 16000000u;
             else known = false;
@@ -9920,6 +9926,7 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
         case 0xA9CD: { // _TEDispose(hTE)
             uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
             if (teClickTrack_.active && teClickTrack_.hTE == h) teClickTrack_ = {};
+            teAutoView_.erase(h);
             teDisposeStyles(h);
             if (h) {
                 uint32_t te = mem_.derefHandle(h);
@@ -9956,11 +9963,27 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
             }
             return true;
         }
-        case 0xA9D0: { // _TECalText(hTE)
+        case 0xA9D0: { // _TECalText(hTE) — recalculates word-wrap nLines (+94) & lineStarts[] (+96)
             uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
             if (uint32_t te = hTE ? mem_.derefHandle(hTE) : 0) {
-                auto lines = teLayoutLines(hTE, teReadText(hTE));
-                mem_.write16(te + 94, static_cast<uint16_t>(std::max<size_t>(1, lines.size())));
+                std::string text = teReadText(hTE);
+                auto lines = teLayoutLines(hTE, text);
+                uint16_t nLines = static_cast<uint16_t>(std::max<size_t>(1, lines.size()));
+                uint32_t needed = 96u + static_cast<uint32_t>(nLines + 1u) * 2u;
+                if (needed > mem_.getHandleSize(hTE)) {
+                    if (mem_.setHandleSize(hTE, needed)) te = mem_.derefHandle(hTE);
+                }
+                if (te) {
+                    mem_.write16(te + 94, nLines);
+                    uint32_t hSz = mem_.getHandleSize(hTE);
+                    for (uint16_t k = 0; k < nLines && 96u + static_cast<uint32_t>(k + 1) * 2u <= hSz; ++k) {
+                        uint16_t stOff = (k < lines.size()) ? static_cast<uint16_t>(lines[k].start) : 0u;
+                        mem_.write16(te + 96u + static_cast<uint32_t>(k) * 2u, stOff);
+                    }
+                    if (96u + static_cast<uint32_t>(nLines + 1u) * 2u <= hSz) {
+                        mem_.write16(te + 96u + static_cast<uint32_t>(nLines) * 2u, static_cast<uint16_t>(text.size()));
+                    }
+                }
             }
             return true;
         }
@@ -10294,7 +10317,67 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
             }
             return true;
         }
-        case 0xA813: { cpu_.pop32(); cpu_.pop16(); return true; } // _TEAutoView(fAuto, hTE)
+        case 0xA811: { // _TESelView(hTE) — scrolls selStart into viewRect when TEAutoView is enabled
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            if (!hTE) return true;
+            auto ait = teAutoView_.find(hTE);
+            if (ait == teAutoView_.end() || !ait->second) return true;
+            uint32_t te = mem_.derefHandle(hTE);
+            if (!te) return true;
+            std::string text = teReadText(hTE);
+            MacRect dest = mem_.readRect(te + 0);
+            MacRect view = mem_.readRect(te + 8);
+            size_t selStart = std::min<size_t>(mem_.read16(te + 32), text.size());
+            auto lines = teLayoutLines(hTE, text);
+            size_t li = 0;
+            for (size_t k = 0; k < lines.size(); ++k) if (selStart >= lines[k].start) li = k;
+            const TELine& ln = lines[li];
+            int16_t lh = ln.height > 0 ? ln.height : std::max<int16_t>(1, static_cast<int16_t>(mem_.read16(te + 24)));
+            int16_t lineTop = ln.yTop;
+            int16_t lineBot = static_cast<int16_t>(lineTop + lh);
+            int16_t dv = 0;
+            if (lineTop < view.top) dv = static_cast<int16_t>(view.top - lineTop);
+            else if (lineBot > view.bottom) dv = static_cast<int16_t>(view.bottom - lineBot);
+            if (dv != 0) {
+                dest.top = static_cast<int16_t>(dest.top + dv);
+                dest.bottom = static_cast<int16_t>(dest.bottom + dv);
+                mem_.writeRect(te + 0, dest);
+                teDraw(hTE, nullptr);
+            }
+            return true;
+        }
+        case 0xA812: { // _TEPinScroll(dh:2, dv:2, hTE:4) — pinned scroll of destRect inside viewRect
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t dv   = static_cast<int16_t>(cpu_.pop16());
+            int16_t dh   = static_cast<int16_t>(cpu_.pop16());
+            if (uint32_t te = hTE ? mem_.derefHandle(hTE) : 0) {
+                MacRect dest = mem_.readRect(te + 0);
+                MacRect view = mem_.readRect(te + 8);
+                auto lines = teLayoutLines(hTE, teReadText(hTE));
+                int16_t lhDef = std::max<int16_t>(1, static_cast<int16_t>(mem_.read16(te + 24)));
+                int32_t textH = 0;
+                for (const auto& ln : lines) textH += (ln.height > 0) ? ln.height : lhDef;
+                int32_t minTop = (textH > view.height()) ? (view.bottom - textH) : view.top;
+                int32_t maxTop = view.top;
+                int32_t newTop = std::clamp<int32_t>(dest.top + dv, minTop, maxTop);
+                int32_t newLeft = std::clamp<int32_t>(dest.left + dh, std::min<int32_t>(dest.left, view.left), view.left);
+                int16_t realDv = static_cast<int16_t>(newTop - dest.top);
+                int16_t realDh = static_cast<int16_t>(newLeft - dest.left);
+                dest.top = static_cast<int16_t>(dest.top + realDv);
+                dest.bottom = static_cast<int16_t>(dest.bottom + realDv);
+                dest.left = static_cast<int16_t>(dest.left + realDh);
+                dest.right = static_cast<int16_t>(dest.right + realDh);
+                mem_.writeRect(te + 0, dest);
+                if (realDh != 0 || realDv != 0) teDraw(hTE, nullptr);
+            }
+            return true;
+        }
+        case 0xA813: { // _TEAutoView(fAuto:2, hTE:4)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            bool fAuto   = (cpu_.pop16() & 0xFF00u) != 0;
+            if (hTE) teAutoView_[hTE] = fAuto;
+            return true;
+        }
         case 0xA9DF: { // _TESetJust(just, hTE)
             uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
             int16_t just = static_cast<int16_t>(cpu_.pop16());
@@ -12151,7 +12234,7 @@ bool Toolbox::handlePack0ListMgr() {
         case 0x0054: { // LSearch(dataPtr:4, dataLen:2, searchProc:4, VAR theCell:4, lHandle:4) -> Boolean
             uint32_t lh = cpu_.pop32();
             uint32_t cellPtr = cpu_.pop32() & 0x00FFFFFFu;
-            cpu_.pop32(); // searchProc
+            uint32_t searchProc = cpu_.pop32() & 0x00FFFFFFu;
             int16_t dlen = static_cast<int16_t>(cpu_.pop16());
             uint32_t dptr = cpu_.pop32() & 0x00FFFFFFu;
             bool found = false;
@@ -12159,17 +12242,39 @@ bool Toolbox::handlePack0ListMgr() {
                 std::vector<uint8_t> needle(static_cast<size_t>(dlen));
                 if (dlen > 0) mem_.readBytes(dptr, needle.data(), static_cast<uint32_t>(dlen));
                 MacPoint start = mem_.readPoint(cellPtr);
+                uint32_t scratch = 0;
+                uint32_t scratchCap = 0;
+                if (searchProc != 0) {
+                    for (const auto& kv : l->cells) scratchCap = std::max<uint32_t>(scratchCap, static_cast<uint32_t>(kv.second.size()));
+                    scratch = mem_.newPtr(std::max<uint32_t>(16u, scratchCap), true);
+                }
                 for (int r = std::max<int>(start.v, l->dataBounds.top); r < l->dataBounds.bottom && !found; ++r) {
                     int c0 = (r == start.v) ? std::max<int>(start.h, l->dataBounds.left) : l->dataBounds.left;
                     for (int c = c0; c < l->dataBounds.right; ++c) {
                         auto it = l->cells.find(makeKey(static_cast<int16_t>(r), static_cast<int16_t>(c)));
-                        if (it != l->cells.end() && it->second == needle) {
+                        if (it == l->cells.end()) continue;
+                        bool match = false;
+                        if (searchProc != 0 && scratch != 0) {
+                            uint32_t clen = std::min<uint32_t>(static_cast<uint32_t>(it->second.size()), std::max<uint32_t>(16u, scratchCap));
+                            if (clen > 0) mem_.writeBytes(scratch, it->second.data(), clen);
+                            bool ok = false;
+                            // Pascal short ListSearchProc(Ptr cellData, Ptr searchData, short cellLen, short searchLen)
+                            int32_t cmp = callGuestPascalFunction(
+                                searchProc,
+                                {{scratch, 4}, {dptr, 4}, {clen, 2}, {static_cast<uint32_t>(static_cast<uint16_t>(dlen)), 2}},
+                                2, &ok);
+                            match = ok && (static_cast<int16_t>(cmp & 0xFFFFu) == 0);
+                        } else {
+                            match = (it->second == needle);
+                        }
+                        if (match) {
                             mem_.writePoint(cellPtr, {static_cast<int16_t>(r), static_cast<int16_t>(c)});
                             found = true;
                             break;
                         }
                     }
                 }
+                if (scratch) mem_.disposePtr(scratch);
             }
             mem_.write16(cpu_.a[7], found ? 0x0100 : 0x0000);
             return true;

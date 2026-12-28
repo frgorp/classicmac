@@ -5442,5 +5442,191 @@ TEST_F(DesktopOS755Fixture, SynthPPCLauncherAndSpecialSleep) {
     desktop.render();
 }
 
+TEST_F(DesktopOS755Fixture, TcpIpControlPanelConfigDiagnosticsAndPersistence) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // Open via Control Panels -> General -> TCP/IP... button (lx=286..354, ly=246..263)
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    desktop.onMouseDown(cp->rect.left + 320, cp->rect.top + 255, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 320, cp->rect.top + 255);
+    const DeskWindow* tcp = findTopWin(desktop);
+    ASSERT_NE(tcp, nullptr);
+    EXPECT_EQ(tcp->kind, DeskWinKind::TcpIp);
+    EXPECT_EQ(desktop.tcpConnectVia(), "Ethernet");
+    EXPECT_EQ(desktop.tcpConfigure(), "Using DHCP Server");
+
+    // Toggle Connect via -> PPP, Configure -> Manually
+    desktop.onMouseDown(tcp->rect.left + 220, tcp->rect.top + 66, false, false, false);
+    desktop.onMouseUp(tcp->rect.left + 220, tcp->rect.top + 66);
+    desktop.onMouseDown(tcp->rect.left + 220, tcp->rect.top + 94, false, false, false);
+    desktop.onMouseUp(tcp->rect.left + 220, tcp->rect.top + 94);
+    EXPECT_EQ(desktop.tcpConnectVia(), "PPP");
+    EXPECT_EQ(desktop.tcpConfigure(), "Manually");
+
+    // Edit IP Address & test invalid then valid manual IPv4
+    desktop.setTcpIpAddress("999.1.2.3");
+    std::string bad = desktop.testTcpIpConnection();
+    EXPECT_NE(bad.find("Invalid"), std::string::npos);
+
+    desktop.setTcpIpAddress("10.0.1.77");
+    desktop.setTcpSubnetMask("255.255.255.0");
+    desktop.setTcpRouter("10.0.1.1");
+    desktop.setTcpNameServers("1.1.1.1");
+    std::string ok = desktop.testTcpIpConnection();
+    EXPECT_NE(ok.find("Connected via PPP (Manually)"), std::string::npos);
+    EXPECT_NE(ok.find("10.0.1.77"), std::string::npos);
+    desktop.render();
+
+    // Persistence round-trip under [network]
+    EmulatorConfig cfg;
+    cfg.tcpConnectVia = desktop.tcpConnectVia();
+    cfg.tcpConfigure = desktop.tcpConfigure();
+    cfg.tcpIpAddress = desktop.tcpIpAddress();
+    cfg.tcpSubnetMask = desktop.tcpSubnetMask();
+    cfg.tcpRouter = desktop.tcpRouter();
+    cfg.tcpNameServers = desktop.tcpNameServers();
+    std::string ini = cfg.serialize();
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.tcpConnectVia, "PPP");
+    EXPECT_EQ(loaded.tcpConfigure, "Manually");
+    EXPECT_EQ(loaded.tcpIpAddress, "10.0.1.77");
+    EXPECT_EQ(loaded.tcpRouter, "10.0.1.1");
+    EXPECT_EQ(loaded.tcpNameServers, "1.1.1.1");
+}
+
+TEST_F(DesktopOS755Fixture, LabelsControlPanelCustomNamesColorsAndLiveSync) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // Open Control Panels -> Views -> Labels...
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    desktop.onMouseDown(cp->rect.left + 330, cp->rect.top + 11, false, false, false); // Views tab
+    desktop.onMouseUp(cp->rect.left + 330, cp->rect.top + 11);
+    desktop.onMouseDown(cp->rect.left + 390, cp->rect.top + 242, false, false, false); // Labels...
+    desktop.onMouseUp(cp->rect.left + 390, cp->rect.top + 242);
+
+    const DeskWindow* lp = findTopWin(desktop);
+    ASSERT_NE(lp, nullptr);
+    EXPECT_EQ(lp->kind, DeskWinKind::LabelsCP);
+
+    // Cycle color swatch on row 0 and rename label 0 inline
+    uint8_t c0 = desktop.customLabelColorIdx(0);
+    desktop.onMouseDown(lp->rect.left + 38, lp->rect.top + 63, false, false, false);
+    desktop.onMouseUp(lp->rect.left + 38, lp->rect.top + 63);
+    EXPECT_EQ(desktop.customLabelColorIdx(0), static_cast<uint8_t>((c0 + 1) & 7u));
+
+    desktop.onMouseDown(lp->rect.left + 120, lp->rect.top + 63, false, false, false);
+    desktop.onMouseUp(lp->rect.left + 120, lp->rect.top + 63);
+    for (int i = 0; i < 16; ++i) desktop.onKeyDown(8, 0x33, false, false);
+    for (char c : std::string("Urgent")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    EXPECT_EQ(desktop.customLabelName(0), "Urgent");
+    EXPECT_STREQ(MacDesktop::labelName(1), "Urgent"); // Live-synced with Label menu & Get Info!
+    desktop.render();
+
+    // Persistence round-trip under [labels]
+    EmulatorConfig cfg;
+    cfg.labelNames = desktop.labelNames();
+    cfg.labelColorIdx = desktop.labelColorIndices();
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[labels]"), std::string::npos);
+    EXPECT_NE(ini.find("label_0 = Urgent"), std::string::npos);
+
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.labelNames[0], "Urgent");
+    EXPECT_EQ(loaded.labelColorIdx[0], desktop.customLabelColorIdx(0));
+}
+
+TEST_F(DesktopOS755Fixture, GetInfoMemoryPartitionAndEmbeddedMacWebTabShortcuts) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // 1. Open Get Info on an 'APPL' icon (index 0 on Macintosh HD: MacWeb 7.5) and edit Memory Requirements
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    desktop.onMouseDown(hd->rect.left + 40, hd->rect.top + 56, false, false, false); // Select 1st icon
+    desktop.onMouseUp(hd->rect.left + 40, hd->rect.top + 56);
+    desktop.onKeyDown('i', 0x22, false, true); // Cmd+I -> Get Info
+    const DeskWindow* gi = findTopWin(desktop);
+    ASSERT_NE(gi, nullptr);
+    ASSERT_EQ(gi->kind, DeskWinKind::GetInfo);
+
+    // Click Min (K) field (74..146, 208..226), enter 2048, Tab to Pref (K), enter 4096, Return
+    desktop.onMouseDown(gi->rect.left + 100, gi->rect.top + 217, false, false, false);
+    desktop.onMouseUp(gi->rect.left + 100, gi->rect.top + 217);
+    for (int i = 0; i < 6; ++i) desktop.onKeyDown(8, 0x33, false, false);
+    for (char c : std::string("2048")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    desktop.onKeyDown('\t', 0x30, false, false);
+    for (int i = 0; i < 6; ++i) desktop.onKeyDown(8, 0x33, false, false);
+    for (char c : std::string("4096")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    desktop.onKeyDown('\r', 0x24, false, false);
+    EXPECT_EQ(desktop.getInfoMinMemK(), 2048u);
+    EXPECT_EQ(desktop.getInfoPrefMemK(), 4096u);
+    desktop.render();
+
+    // 2. Embedded MacWeb 7.5: Cmd+Shift+D duplicates tab & Cmd+1..8 switches directly
+    clickAppleMenuItem(desktop, 2); // MacWeb 7.5
+    ASSERT_EQ(findTopWin(desktop)->kind, DeskWinKind::WebBrowser);
+    tb.webEngine().navigate("about:jstest");
+    desktop.tick();
+    int t0 = desktop.webTabCount();
+    desktop.onKeyDown('d', 0x02, true, true); // Cmd+Shift+D -> Duplicate Tab
+    EXPECT_EQ(desktop.webTabCount(), t0 + 1);
+    EXPECT_EQ(desktop.activeWebTabIndex(), t0);
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:jstest");
+
+    // Cmd+1 switches straight to tab 0, Cmd+2 to tab 1
+    desktop.onKeyDown('1', 0x12, false, true);
+    EXPECT_EQ(desktop.activeWebTabIndex(), 0);
+    desktop.onKeyDown('2', 0x13, false, true);
+    EXPECT_EQ(desktop.activeWebTabIndex(), 1);
+}
+
+TEST_F(DesktopOS755Fixture, LifePPCLauncherAndRecentFilesConfig) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // 1. Life (PPC) appears on Macintosh HD and forwards to ppcTb_.launchDemo("life-ppc")
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    bool lifeOnHD = false;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "Life (PPC)") lifeOnHD = true;
+    }
+    EXPECT_TRUE(lifeOnHD);
+    desktop.launchBuiltin68kApp("life-ppc");
+    EXPECT_EQ(desktop.lastBuiltinPPCRequest(), "life-ppc");
+    if (desktop.isRunningPPCApp()) desktop.ppcToolbox().stopApplication();
+
+    // 2. [recent] persistence capped at 8 & deduplicated MRU
+    for (int i = 0; i < 10; ++i) {
+        desktop.addRecentFile("/docs/file_" + std::to_string(i) + ".txt");
+    }
+    ASSERT_EQ(desktop.recentFiles().size(), 8u);
+    EXPECT_EQ(desktop.recentFiles().front(), "/docs/file_9.txt");
+
+    EmulatorConfig cfg;
+    cfg.recentFiles = desktop.recentFiles();
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[recent]"), std::string::npos);
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    ASSERT_EQ(loaded.recentFiles.size(), 8u);
+    EXPECT_EQ(loaded.recentFiles[0], "/docs/file_9.txt");
+    EXPECT_EQ(loaded.recentFiles[7], "/docs/file_2.txt");
+}
+
 } // namespace
 } // namespace mac

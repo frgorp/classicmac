@@ -125,6 +125,12 @@ bool EmulatorConfig::parseString(const std::string& content) {
             else if (key == "appletalk_active" || key == "appletalk") appleTalkActive = parseBool(val, appleTalkActive);
             else if (key == "chooser_driver") { if (!val.empty()) chooserDriver = val; }
             else if (key == "chooser_device") { if (!val.empty()) chooserDevice = val; }
+            else if (key == "tcp_connect_via" || key == "tcpConnectVia") { if (!val.empty()) tcpConnectVia = val; }
+            else if (key == "tcp_configure" || key == "tcpConfigure") { if (!val.empty()) tcpConfigure = val; }
+            else if (key == "tcp_ip_address" || key == "tcpIpAddress") tcpIpAddress = val;
+            else if (key == "tcp_subnet_mask" || key == "tcpSubnetMask") tcpSubnetMask = val;
+            else if (key == "tcp_router" || key == "tcpRouter") tcpRouter = val;
+            else if (key == "tcp_name_servers" || key == "tcpNameServers") tcpNameServers = val;
         }
         if (section == "extensions" || section == "system" || section == "display" || section.empty()) {
             if (key == "disabled_extensions") disabled_extensions = val;
@@ -180,6 +186,17 @@ bool EmulatorConfig::parseString(const std::string& content) {
             if (key == "system_sleep_min") system_sleep_min = std::clamp(std::atoi(val.c_str()), 0, 60);
             else if (key == "display_sleep_min") display_sleep_min = std::clamp(std::atoi(val.c_str()), 0, 60);
             else if (key == "separate_display_sleep") separate_display_sleep = parseBool(val, separate_display_sleep);
+        }
+        if (section == "labels") {
+            for (int i = 0; i < 7; ++i) {
+                if (key == "label_" + std::to_string(i) && !val.empty()) labelNames[static_cast<size_t>(i)] = val;
+                else if (key == "color_" + std::to_string(i)) labelColorIdx[static_cast<size_t>(i)] = static_cast<uint8_t>(std::clamp(std::atoi(val.c_str()), 0, 7));
+            }
+        }
+        if (section == "recent") {
+            if (key.rfind("recent_", 0) == 0 && !val.empty() && recentFiles.size() < 8) {
+                recentFiles.push_back(val);
+            }
         }
         if (section == "screensaver") {
             if (key == "screensaver_mode" || key == "mode") {
@@ -257,7 +274,13 @@ std::string EmulatorConfig::serialize() const {
         << "user_name = " << userName << "\n"
         << "appletalk_active = " << (appleTalkActive ? "true" : "false") << "\n"
         << "chooser_driver = " << (chooserDriver.empty() ? "LaserWriter 8" : chooserDriver) << "\n"
-        << "chooser_device = " << (chooserDevice.empty() ? "LaserWriter Pro 630" : chooserDevice) << "\n\n"
+        << "chooser_device = " << (chooserDevice.empty() ? "LaserWriter Pro 630" : chooserDevice) << "\n"
+        << "tcp_connect_via = " << tcpConnectVia << "\n"
+        << "tcp_configure = " << tcpConfigure << "\n"
+        << "tcp_ip_address = " << tcpIpAddress << "\n"
+        << "tcp_subnet_mask = " << tcpSubnetMask << "\n"
+        << "tcp_router = " << tcpRouter << "\n"
+        << "tcp_name_servers = " << tcpNameServers << "\n\n"
         << "[extensions]\n"
         << "disabled_extensions = " << disabled_extensions << "\n\n"
         << "[views]\n"
@@ -295,7 +318,16 @@ std::string EmulatorConfig::serialize() const {
         << "system_sleep_min = " << std::clamp(system_sleep_min, 0, 60) << "\n"
         << "display_sleep_min = " << std::clamp(display_sleep_min, 0, 60) << "\n"
         << "separate_display_sleep = " << (separate_display_sleep ? "true" : "false") << "\n\n"
-        << "[bookmarks]\n";
+        << "[labels]\n";
+    for (int i = 0; i < 7; ++i) {
+        oss << "label_" << i << " = " << labelNames[static_cast<size_t>(i)] << "\n";
+        oss << "color_" << i << " = " << static_cast<int>(labelColorIdx[static_cast<size_t>(i)]) << "\n";
+    }
+    oss << "\n[recent]\n";
+    for (size_t i = 0; i < recentFiles.size() && i < 8; ++i) {
+        oss << "recent_" << i << " = " << recentFiles[i] << "\n";
+    }
+    oss << "\n[bookmarks]\n";
     for (size_t i = 0; i < bookmarks.size(); ++i) {
         oss << "bookmark_" << i << " = " << bookmarks[i].first << "|" << bookmarks[i].second << "\n";
     }

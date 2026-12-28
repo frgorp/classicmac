@@ -449,6 +449,7 @@ private:
     double perfLiveMips_ = 0.0;
     double perfSmoothFps_ = 60.0;
     std::string screenshotNotice_;
+    int lastAlertVolume_ = -1;
     uint64_t screenshotNoticeUntilMs_ = 0;
     bool m68kPrevValid_ = false;
     std::array<uint32_t, 8> m68kPrevD_{};

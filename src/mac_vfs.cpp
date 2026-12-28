@@ -76,6 +76,10 @@ void MacVFS::reset() {
     addDirNode(SYS_DIR_ID, "Fonts", FONTS_DIR_ID);
     addDirNode(SYS_DIR_ID, "Extensions", EXT_DIR_ID);
     addDirNode(SYS_DIR_ID, "Control Panels", CTRL_DIR_ID);
+    addDirNode(SYS_DIR_ID, "Apple Menu Items");
+    addDirNode(SYS_DIR_ID, "Startup Items");
+    addDirNode(SYS_DIR_ID, "Shutdown Items");
+    addDirNode(SYS_DIR_ID, "PrintMonitor Documents");
     addDirNode(ROOT_DIR_ID, "Applications", APP_DIR_ID);
 
     // Built-in Mac OS 7.5.5 System file (refNum = 1) at the bottom of the Resource Manager search chain
@@ -685,8 +689,21 @@ int16_t MacVFS::findFolder(int16_t vRefNum, uint32_t folderType, bool createFold
     (void)vRefNum;
     outVRefNum = DEFAULT_VREFNUM;
 
+    auto findOrCreateSysSubdir = [&](const char* name) -> int16_t {
+        if (VfsNode* existing = findChild(SYS_DIR_ID, name); existing && existing->isDir) {
+            outDirID = existing->id;
+            return noErr;
+        }
+        if (createFolder) {
+            outDirID = addDirNode(SYS_DIR_ID, name);
+            return noErr;
+        }
+        return fnfErr;
+    };
+
     switch (folderType) {
         case 0x6D616373u: // 'macs' (kSystemFolderType)
+        case 0x73797374u: // 'syst'
             outDirID = SYS_DIR_ID;
             return noErr;
         case 0x70726566u: // 'pref' (kPreferencesFolderType)
@@ -710,6 +727,14 @@ int16_t MacVFS::findFolder(int16_t vRefNum, uint32_t folderType, bool createFold
         case 0x6374726Cu: // 'ctrl' (kControlPanelFolderType)
             outDirID = CTRL_DIR_ID;
             return noErr;
+        case 0x616D6E75u: // 'amnu' (kAppleMenuFolderType)
+            return findOrCreateSysSubdir("Apple Menu Items");
+        case 0x73747274u: // 'strt' (kStartupFolderType)
+            return findOrCreateSysSubdir("Startup Items");
+        case 0x73686466u: // 'shdf' (kShutdownFolderType)
+            return findOrCreateSysSubdir("Shutdown Items");
+        case 0x70726E74u: // 'prnt' (kPrintMonitorDocsFolderType)
+            return findOrCreateSysSubdir("PrintMonitor Documents");
         case 0x6170706Cu: // 'appl'
             outDirID = APP_DIR_ID;
             return noErr;

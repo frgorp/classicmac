@@ -7357,5 +7357,232 @@ TEST(PPCToolboxTest, PPCMultiFileResourceChainReadOnlyAndUnique1ID) {
     EXPECT_TRUE(tb.missingImports().empty());
 }
 
+TEST(PPCToolboxTest, LifePPCDemoSimulationPresetsAndCellPaint) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("life-ppc", err)) << err;
+    ASSERT_TRUE(tb.isAppRunning());
+    EXPECT_EQ(tb.currentAppName(), "Conway's Life Lab (PPC)");
+
+    std::vector<uint8_t> rgb(640 * 480 * 3);
+    auto hashCanvas = [&]() -> uint64_t {
+        qd.renderIndexedToRGB(rgb.data());
+        uint64_t h = 1469598103934665603ULL;
+        // Window content origin (left=24, top=34); canvas (8..584, 34..418) -> screen (32..608, 68..452)
+        for (int y = 68; y < 452; y += 2) {
+            for (int x = 32; x < 608; x += 2) {
+                size_t i = static_cast<size_t>((y * 640 + x) * 3);
+                h = (h ^ rgb[i + 0]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 1]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 2]) * 1099511628211ULL;
+            }
+        }
+        return h;
+    };
+    auto tickN = [&](int n) {
+        for (int i = 0; i < n; ++i) tb.tickFrame(1500000u);
+    };
+
+    tickN(2);
+    const uint64_t gunGenEarly = hashCanvas();
+    tickN(12);
+    const uint64_t gunGenLater = hashCanvas();
+    EXPECT_NE(gunGenEarly, gunGenLater);
+
+    tb.postKeyDown('2', 0x13, 0); tickN(3);
+    const uint64_t pulsar = hashCanvas();
+    tb.postKeyDown('3', 0x14, 0); tickN(3);
+    const uint64_t rpent = hashCanvas();
+    tb.postKeyDown('4', 0x15, 0); tickN(3);
+    const uint64_t soup = hashCanvas();
+    tb.postKeyDown('5', 0x17, 0); tickN(3);
+    const uint64_t acorn = hashCanvas();
+
+    EXPECT_NE(pulsar, rpent);
+    EXPECT_NE(pulsar, soup);
+    EXPECT_NE(rpent, acorn);
+    EXPECT_NE(soup, acorn);
+
+    // Pause (' '), Clear ('c'), click-to-paint one live cell, Single-Step ('s'), Quit ('q')
+    tb.postKeyDown(' ', 0x31, 0); tickN(3);
+    tb.postKeyDown('c', 0x08, 0); tickN(3);
+    const uint64_t cleared = hashCanvas();
+    tb.postMouseDown(32 + 20 * 6 + 2, 68 + 15 * 6 + 2, 0);
+    tb.postMouseUp(32 + 20 * 6 + 2, 68 + 15 * 6 + 2, 0);
+    tickN(3);
+    const uint64_t painted = hashCanvas();
+    EXPECT_NE(painted, cleared);
+
+    tb.postKeyDown('s', 0x01, 0); tickN(3); // lonely cell dies under B3/S23!
+    const uint64_t afterStep = hashCanvas();
+    EXPECT_EQ(afterStep, cleared);
+
+    tb.postKeyDown('q', 0x0C, 0); tickN(3);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCMenuManagerExtendedAndResMenuCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    uint32_t pTitle = mem.newPtr(32u, true);
+    uint32_t pSpec  = mem.newPtr(128u, true);
+    uint32_t pOut   = mem.newPtr(16u, true);
+    mem.writePString(pTitle, "Tools");
+    uint32_t menu = call("NewMenu", {10u, pTitle});
+    ASSERT_NE(menu, 0u);
+
+    mem.writePString(pSpec, "First/F;Second!*(<B^2;Third;-;Fifth");
+    call("InsMenuItem", {menu, pSpec, 0u});
+    EXPECT_EQ(s16(call("CountMItems", {menu})), 5);
+
+    call("GetItemMark", {menu, 2u, pOut});
+    EXPECT_EQ(mem.read16(pOut), '*');
+    call("GetItemStyle", {menu, 2u, pOut});
+    EXPECT_EQ(mem.read8(pOut), 0x01u); // bold
+    call("GetItemIcon", {menu, 2u, pOut});
+    EXPECT_EQ(mem.read16(pOut), 0x0200u); // icon 2 in high byte
+
+    call("SetItemStyle", {menu, 1u, 0x06u}); // italic + underline
+    call("GetItemStyle", {menu, 1u, pOut});
+    EXPECT_EQ(mem.read8(pOut), 0x06u);
+    call("SetItemIcon", {menu, 1u, 5u});
+    call("GetItemIcon", {menu, 1u, pOut});
+    EXPECT_EQ(mem.read16(pOut), 0x0500u);
+    call("SetItemMark", {menu, 3u, 0x12u});
+    call("GetItemMark", {menu, 3u, pOut});
+    EXPECT_EQ(mem.read16(pOut), 0x12u);
+
+    call("DelMenuItem", {menu, 4u});
+    EXPECT_EQ(s16(call("CountMItems", {menu})), 4);
+
+    // AppendResMenu / InsertResMenu enumerate open resource files and skip leading '.'/'%'
+    uint32_t pFile = mem.newPtr(32u, true);
+    mem.writePString(pFile, "MenuResFile");
+    call("CreateResFile", {pFile});
+    int16_t ref = s16(call("OpenRFPerm", {pFile, static_cast<uint32_t>(tb.vfs().curVolRefNum()), 3u}));
+    ASSERT_GT(ref, 1);
+    auto addNamed = [&](int16_t id, const char* name) {
+        uint32_t h = mem.newHandle(4u, true);
+        uint32_t pNm = mem.newPtr(32u, true);
+        mem.writePString(pNm, name);
+        call("AddResource", {h, fourCC("FONT"), static_cast<uint32_t>(static_cast<uint16_t>(id)), pNm});
+    };
+    addNamed(128, "Zebra");
+    addNamed(129, "Alpha");
+    addNamed(130, ".Hidden");
+    call("AppendResMenu", {menu, fourCC("FONT")});
+    EXPECT_EQ(s16(call("CountMItems", {menu})), 6);
+    call("InsertResMenu", {menu, fourCC("FONT"), 1u});
+    EXPECT_EQ(s16(call("CountMItems", {menu})), 8);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCMemoryHandleStateAndBlockMoveDataOverlap) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    uint32_t memErrTV = stub("MemError");
+    uint32_t h = call("NewHandleClear", {64u});
+    ASSERT_NE(h, 0u);
+    call("HPurge", {h});
+    EXPECT_NE(call("HGetState", {h}) & 0x40u, 0u);
+    call("HNoPurge", {h});
+    EXPECT_EQ(call("HGetState", {h}) & 0x40u, 0u);
+    call("HLockHi", {h});
+    EXPECT_NE(call("HGetState", {h}) & 0x80u, 0u);
+    call("HSetState", {h, 0x40u});
+    EXPECT_EQ(call("HGetState", {h}) & 0xC0u, 0x40u);
+    call("MoveHHi", {h});
+    EXPECT_EQ(s16(cpu.callTVector(memErrTV, nullptr, 0u)), 0);
+
+    // NIL handle validation sets nilHandleErr (-109)
+    call("HPurge", {0u});
+    EXPECT_EQ(s16(cpu.callTVector(memErrTV, nullptr, 0u)), -109);
+    call("HSetState", {0u, 0x80u});
+    EXPECT_EQ(s16(cpu.callTVector(memErrTV, nullptr, 0u)), -109);
+    EXPECT_EQ(static_cast<int32_t>(call("HGetState", {0u})), -109);
+    call("HLockHi", {0u});
+    EXPECT_EQ(s16(cpu.callTVector(memErrTV, nullptr, 0u)), -109);
+    call("MoveHHi", {0u});
+    EXPECT_EQ(s16(cpu.callTVector(memErrTV, nullptr, 0u)), -109);
+
+    // Overlapping forward & backward BlockMoveData / BlockMoveUncached + negative byte count safety
+    uint32_t buf = mem.newPtr(64u, true);
+    for (uint32_t i = 0; i < 16u; ++i) mem.write8(buf + i, static_cast<uint8_t>('A' + i));
+    call("BlockMoveData", {buf, buf + 4u, 12u}); // overlap dst > src
+    for (uint32_t i = 0; i < 12u; ++i) EXPECT_EQ(mem.read8(buf + 4u + i), static_cast<uint8_t>('A' + i));
+    call("BlockMoveUncached", {buf + 4u, buf + 1u, 12u}); // overlap dst < src
+    for (uint32_t i = 0; i < 12u; ++i) EXPECT_EQ(mem.read8(buf + 1u + i), static_cast<uint8_t>('A' + i));
+    const uint8_t before = mem.read8(buf + 1u);
+    call("BlockMoveDataUncached", {buf, buf + 1u, 0xFFFFFFFCu}); // negative count (-4) ignored
+    EXPECT_EQ(mem.read8(buf + 1u), before);
+    EXPECT_EQ(s16(cpu.callTVector(memErrTV, nullptr, 0u)), 0);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCLifeHeatmapAndMultiGenEvolution) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("life-ppc", err)) << err;
+    for (int i = 0; i < 55; ++i) tb.tickFrame(1500000u);
+    ASSERT_TRUE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+    EXPECT_TRUE(tb.missingImports().empty());
+
+    std::vector<uint8_t> rgb(640 * 480 * 3);
+    qd.renderIndexedToRGB(rgb.data());
+    std::set<uint32_t> colors;
+    bool hasCyan = false, hasWarmOrMagenta = false;
+    for (int y = 68; y < 452; ++y) {
+        for (int x = 32; x < 608; ++x) {
+            size_t i = static_cast<size_t>((y * 640 + x) * 3);
+            uint8_t r = rgb[i], g = rgb[i + 1], b = rgb[i + 2];
+            colors.insert((static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | b);
+            if (b > 170 && g > 170 && r < 180) hasCyan = true;
+            if (r > 180 && (g > 140 || b > 140)) hasWarmOrMagenta = true;
+        }
+    }
+    EXPECT_GE(colors.size(), 6u);
+    EXPECT_TRUE(hasCyan);
+    EXPECT_TRUE(hasWarmOrMagenta);
+}
+
 } // namespace
 } // namespace mac

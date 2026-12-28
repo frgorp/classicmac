@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -85,11 +87,26 @@ struct EmulatorConfig {
     std::string hostVolumeDir;              // Host directory bound as a persistent Classic Mac volume
     std::string hostVolumeName = "Shared HD";
 
-    // [network] (Chooser & AppleTalk identity)
+    // [network] (Chooser, AppleTalk & Open Transport TCP/IP identity)
     std::string userName = "Macintosh User";
     bool appleTalkActive = true;
     std::string chooserDriver = "LaserWriter 8";
     std::string chooserDevice = "LaserWriter Pro 630";
+    std::string tcpConnectVia = "Ethernet";          // "Ethernet" | "PPP"
+    std::string tcpConfigure = "Using DHCP Server";  // "Using DHCP Server" | "Manually"
+    std::string tcpIpAddress = "192.168.1.42";
+    std::string tcpSubnetMask = "255.255.255.0";
+    std::string tcpRouter = "192.168.1.1";
+    std::string tcpNameServers = "192.168.1.1";
+
+    // [labels] (Mac OS 7.5.5 Labels control panel)
+    std::array<std::string, 7> labelNames = {
+        "Essential", "Hot", "In Progress", "Cool", "Personal", "Project 1", "Project 2"
+    };
+    std::array<uint8_t, 7> labelColorIdx = {0, 1, 2, 3, 4, 5, 6};
+
+    // [recent] (Recent files / documents, max 8)
+    std::vector<std::string> recentFiles;
 
     // [sharing] (Mac OS 7.5.5 Sharing Setup control panel)
     std::string owner_name = "Macintosh User";

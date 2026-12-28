@@ -5209,3 +5209,152 @@ TEST_F(BrowserRenderingFixture, RealSiteSmokeStylesheetVisibilityFormsAndCursors
     EXPECT_EQ(web.currentUrl(), "https://smoke.classic.example/page#hist");
     EXPECT_GT(web.scrollY(), 0);
 }
+
+// =========================================================================
+// Sprint 19: HTML5 <track> WebVTT + live caption overlay, OffscreenCanvas + ctx.filter,
+// resetTransform/getTransform/isPointInPath/isPointInStroke, place-items/break-spaces/getComputedStyle
+// =========================================================================
+TEST_F(BrowserRenderingFixture, WebVttTrackParsingLiveCaptionOverlayAndTextTrackApi) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s19-vtt",
+        "<!DOCTYPE html><html><body style='margin:0;padding:0;background:#ffffff;'>"
+        "<video id='vid' width='320' height='180' controls style='display:block;'>"
+        "  <track kind='subtitles' label='English' srclang='en' default "
+        "    src='data:text/vtt,WEBVTT%0A%0ANOTE%20comment%0A%0A1%0A00:00:00.000%20--%3E%2000:00:05.000%0AHello%20%3Ci%3EMacWeb%3C/i%3E%20Captions%0A%0A00:05.000%20--%3E%2000:10.000%0ASecond%20Cue%20Line'> "
+        "</video>"
+        "<script>"
+        "var v = document.getElementById('vid');"
+        "var tr = v.textTracks[0];"
+        "window.tInfo = v.textTracks.length + ':' + tr.kind + ':' + tr.language + ':' + tr.mode + ':' + tr.cues.length;"
+        "window.c0 = tr.cues[0].id + '|' + tr.cues[0].startTime + '|' + tr.cues[0].endTime + '|' + tr.cues[0].text;"
+        "window.c1 = tr.cues[1].startTime + '|' + tr.cues[1].endTime + '|' + tr.cues[1].text;"
+        "window.act0 = tr.activeCues.length + ':' + (tr.activeCues[0] ? tr.activeCues[0].text : '');"
+        "tr.addCue(new VTTCue(10, 15, 'Added Cue'));"
+        "window.cCnt = tr.cues.length;"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.tInfo"), "1:subtitles:en:showing:2");
+    EXPECT_EQ(web.evalConsole("window.c0"), "1|0|5|Hello MacWeb Captions");
+    EXPECT_EQ(web.evalConsole("window.c1"), "5|10|Second Cue Line");
+    EXPECT_EQ(web.evalConsole("window.act0"), "1:Hello MacWeb Captions");
+    EXPECT_EQ(web.evalConsole("window.cCnt"), "3");
+    // Live caption pill renders bright white text near the lower video area above control bar
+    int brightCapPx = 0;
+    for (int y = 110; y < 145; ++y) {
+        for (int x = 40; x < 280; ++x) {
+            auto p = readRGB(qd, x, y);
+            if (p.r >= 220 && p.g >= 220 && p.b >= 220) ++brightCapPx;
+        }
+    }
+    EXPECT_GT(brightCapPx, 20);
+    // Switching track mode to 'disabled' hides active subtitle overlay
+    web.evalConsole("document.getElementById('vid').textTracks[0].mode = 'disabled';");
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("document.getElementById('vid').textTracks[0].mode"), "disabled");
+}
+
+TEST_F(BrowserRenderingFixture, OffscreenCanvasCtxFilterDrawImageAndConvertToBlob) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s19-osc",
+        "<!DOCTYPE html><html><body style='margin:0;padding:0;background:#ffffff;'>"
+        "<canvas id='main' width='300' height='80' style='display:block;'></canvas>"
+        "<script>"
+        "var osc = new OffscreenCanvas(60, 60);"
+        "var octx = osc.getContext('2d');"
+        "octx.fillStyle = '#ff0000'; octx.fillRect(0, 0, 60, 60);"
+        "var bm = osc.transferToImageBitmap();"
+        "var mc = document.getElementById('main').getContext('2d');"
+        "mc.filter = 'none'; mc.drawImage(bm, 10, 10);"
+        "mc.filter = 'grayscale(1)'; mc.drawImage(osc, 80, 10);"
+        "mc.filter = 'invert(1)'; mc.drawImage(osc, 150, 10);"
+        "mc.filter = 'blur(2px)'; mc.drawImage(osc, 220, 10);"
+        "window.bSize = 0;"
+        "osc.convertToBlob({ type: 'image/png' }).then(function(b) { window.bType = b.type; window.bSize = b.size; });"
+        "</script></body></html>", true);
+    for (int i = 0; i < 4 && web.evalConsole("window.bSize > 0") != "true"; ++i) web.poll();
+    web.render(vp, false);
+    // Unfiltered red
+    EXPECT_TRUE(hasRGBNear(qd, 30, 30, 50, 50, 255, 0, 0, 8));
+    // Grayscale red -> ~54,54,54
+    auto gr = readRGB(qd, 110, 40);
+    EXPECT_NEAR(gr.r, gr.g, 6);
+    EXPECT_NEAR(gr.g, gr.b, 6);
+    EXPECT_LT(gr.r, 120);
+    // Inverted red -> cyan (0, 255, 255)
+    EXPECT_TRUE(hasRGBNear(qd, 170, 30, 190, 50, 0, 255, 255, 10));
+    // Blur spreads red outside the source box edge (220 -> 219)
+    auto blurOut = readRGB(qd, 219, 40);
+    EXPECT_LT(blurOut.g, 248);
+    EXPECT_EQ(web.evalConsole("window.bType"), "image/png");
+    EXPECT_GT(std::stoi(web.evalConsole("window.bSize")), 100);
+}
+
+TEST_F(BrowserRenderingFixture, Canvas2DResetGetTransformIsPointInPathAndIsPointInStroke) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s19-geom",
+        "<!DOCTYPE html><html><body><canvas id='c' width='200' height='150'></canvas><script>"
+        "var ctx = document.getElementById('c').getContext('2d');"
+        "ctx.translate(20, 10); ctx.scale(2, 2);"
+        "var m1 = ctx.getTransform();"
+        "ctx.resetTransform();"
+        "var m2 = ctx.getTransform();"
+        "ctx.beginPath(); ctx.lineWidth = 10; ctx.rect(20, 20, 80, 60);"
+        "window.res = ["
+        "  m1.a + ',' + m1.d + ',' + m1.e + ',' + m1.f,"
+        "  m2.a + ',' + m2.d + ',' + m2.e + ',' + m2.f,"
+        "  ctx.isPointInPath(50, 50),"
+        "  ctx.isPointInPath(5, 5),"
+        "  ctx.isPointInStroke(20, 50),"
+        "  ctx.isPointInStroke(24, 50),"
+        "  ctx.isPointInStroke(60, 50)"
+        "].join('|');"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("window.res"), "2,2,20,10|1,1,0,0|true|false|true|true|false");
+}
+
+TEST_F(BrowserRenderingFixture, CssPlaceItemsBreakSpacesGetComputedStyleClosestMatches) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s19-css",
+        "<!DOCTYPE html><html><head><style>"
+        ":root { --brand: #2563eb; }"
+        ".grid { display: grid; place-items: center; width: 200px; height: 80px; background: #e2e8f0; }"
+        ".cell { width: 40px; height: 20px; background: #dc2626; color: #ffffff; white-space: break-spaces; overflow-wrap: anywhere; }"
+        "</style></head><body style='margin:0;padding:0;background:#ffffff;'>"
+        "<div class='grid' id='g'><div class='cell' id='c'>Hi</div></div>"
+        "<script>"
+        "var c = document.getElementById('c'), g = document.getElementById('g');"
+        "var cs = getComputedStyle(c);"
+        "window.out = ["
+        "  c.matches('.cell'), c.closest('.grid') === g, String(c.closest('#missing')),"
+        "  cs.getPropertyValue('--brand').trim(),"
+        "  cs.display, cs.visibility,"
+        "  getComputedStyle(g).getPropertyValue('display')"
+        "].join('|');"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.out"), "true|true|null|#2563eb|block|visible|grid");
+    // place-items: center puts the 40x20 red cell right around the center of the 200x80 grid (100, 40)
+    EXPECT_TRUE(hasRGBNear(qd, 90, 35, 110, 45, 0xdc, 0x26, 0x26, 12));
+    EXPECT_FALSE(hasRGBNear(qd, 2, 2, 16, 16, 0xdc, 0x26, 0x26, 12));
+}
+
+TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint19) {
+    mac::WebEngine web(qd);
+    // Regression smoke covering MacRepo dynamic CSS + Google single-row textarea + Wikipedia #frag/cursorAt
+    web.loadHtml("https://smoke19.classic.example/",
+        "<!DOCTYPE html><html><head><style>"
+        ".box { display: grid; place-content: center; width: 120px; height: 40px; }"
+        "</style></head><body style='visibility:hidden;'>"
+        "<div class='box'><a href='#dest' style='cursor:pointer;'>Go</a></div>"
+        "<div style='height:480px;'></div>"
+        "<h2 id='dest' style='scroll-margin-top:24px;'>Dest</h2>"
+        "<script>"
+        "var s = document.createElement('style'); s.textContent = 'body { visibility: visible !important; }';"
+        "document.getElementsByTagName('HEAD')[0].appendChild(s);"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_GT(web.findFragmentY("dest"), 420);
+    web.navigate("https://smoke19.classic.example/#dest", true);
+    EXPECT_EQ(web.currentUrl(), "https://smoke19.classic.example/#dest");
+    EXPECT_GT(web.scrollY(), 0);
+}

@@ -60,6 +60,8 @@ struct PPCMenuItem {
     std::string text;
     char    cmdKey      = 0;
     uint8_t markChar    = 0;
+    uint8_t style       = 0;
+    uint8_t icon        = 0;
     bool    enabled     = true;
     bool    checked     = false;
     bool    isSeparator = false;
@@ -776,6 +778,8 @@ private:
     int      hitTestMenuItem(const PPCMenu& m, const MacRect& box, MacPoint pt) const;
     void     handleMenuSelect();
     void     handlePopUpMenuSelect();
+    void     insertMenuItemsSpec(PPCMenu& m, const std::string& spec, int16_t afterItem);
+    void     appendResMenuItems(PPCMenu& m, uint32_t resType, int16_t afterItem);
     PPCControl* findControlByHandle(uint32_t h);
     void     syncControlRecordToRam(const PPCControl& c);
     int16_t  hitTestControlPart(const PPCControl& c, MacPoint localPt) const;
@@ -855,5 +859,11 @@ bool buildRaytracerPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRs
 // 4 waveforms (Sine/Square/Saw/Triangle), 8-key playable piano (C4..C5 / A..K), phosphor-green CRT scope,
 // 16-band harmonic spectrum analyzer, and stdSH PCM audio playback. launchDemo("synth-ppc").
 bool buildSynthPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
+
+// Built-in genuine 32-bit Big-Endian PowerPC Conway's Life Lab (PPC):
+// 96x64 toroidal B3/S23 cellular automata with cell-age color heatmap (cyan -> gold -> magenta),
+// 5 presets (Glider Gun, Pulsar, R-Pentomino, Random Soup, Acorn), click-to-paint, Space/S/C,
+// live HUD (Gen, Pop, Preset, Rule B3/S23, PPC MIPS). launchDemo("life-ppc").
+bool buildLifePPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 
 } // namespace mac

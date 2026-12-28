@@ -4905,6 +4905,15 @@ static std::string preprocessCssForLitehtml(const std::string& rawCss, int viewp
     css = rewriteCssLetterSpacing(css);
     css = rewriteCssWordSpacing(css);
     css = expandCssPlaceShorthands(css);
+    if (toLowerASCII(css).find("break-spaces") != std::string::npos) {
+        std::string l = toLowerASCII(css);
+        size_t p = 0;
+        while ((p = l.find("break-spaces", p)) != std::string::npos) {
+            css.replace(p, 12, "pre-wrap");
+            l.replace(p, 12, "pre-wrap");
+            p += 8;
+        }
+    }
     if (css.find("calc(") == std::string::npos || css.find("@media") == std::string::npos) {
         return css;
     }
@@ -5898,6 +5907,7 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         lhtml.find("place-items") != std::string::npos ||
                         lhtml.find("place-content") != std::string::npos ||
                         lhtml.find("place-self") != std::string::npos ||
+                        lhtml.find("break-spaces") != std::string::npos ||
                         lhtml.find("light-dark(") != std::string::npos ||
                         lhtml.find("writing-mode") != std::string::npos ||
                         lhtml.find("underline-offset") != std::string::npos ||
@@ -6044,7 +6054,8 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                 lval.find("word-spacing") != std::string::npos ||
                 lval.find("small-caps") != std::string::npos ||
                 lval.find("place-items") != std::string::npos || lval.find("place-content") != std::string::npos ||
-                lval.find("place-self") != std::string::npos || lval.find("light-dark(") != std::string::npos ||
+                lval.find("place-self") != std::string::npos || lval.find("break-spaces") != std::string::npos ||
+                lval.find("light-dark(") != std::string::npos ||
                 lval.find("writing-mode") != std::string::npos ||
                 lval.find("underline-offset") != std::string::npos || lval.find("list-style") != std::string::npos ||
                 lval.find("border-image") != std::string::npos || hasCssColor4Syntax(lval)) {
@@ -8279,6 +8290,39 @@ public:
     double builtinSeekBase = 0.0;
     std::chrono::steady_clock::time_point builtinStartWall{};
 
+    struct VttCue {
+        std::string id;
+        double startSec = 0.0;
+        double endSec = 0.0;
+        std::string text;
+    };
+    struct TextTrackData {
+        std::string kind = "subtitles";
+        std::string label;
+        std::string language;
+        std::string src;
+        std::string mode = "showing"; // "showing" | "hidden" | "disabled"
+        bool isDefault = false;
+        std::vector<VttCue> cues;
+    };
+    std::vector<TextTrackData> textTracks;
+    std::string lastActiveCueText;
+
+    std::string activeSubtitleText(double curSec) const {
+        for (const auto& tr : textTracks) {
+            if (tr.mode != "showing") continue;
+            std::string joined;
+            for (const auto& c : tr.cues) {
+                if (curSec >= c.startSec && curSec < c.endSec && !c.text.empty()) {
+                    if (!joined.empty()) joined.push_back('\n');
+                    joined += c.text;
+                }
+            }
+            if (!joined.empty()) return joined;
+        }
+        return {};
+    }
+
 #if !defined(MACWEB_NO_THREADS) && !defined(MACWEB_REAL_MACOS)
     std::thread videoThread;
     std::thread audioThread;
@@ -8494,6 +8538,7 @@ struct CanvasSurface {
     uint8_t shadowR = 0, shadowG = 0, shadowB = 0, shadowA = 0;
     float shadowBlur = 0.0f, shadowOffX = 0.0f, shadowOffY = 0.0f;
     int compositeOp = 0;             // 0 = source-over (see canvasCompositeOpFromName)
+    ActiveFilter filter;             // Canvas 2D ctx.filter
     std::vector<uint8_t> backdrop;   // real pixels while a draw op renders into a transparent layer
     bool inLayer = false;
     void ensureSize(int w, int h) {
@@ -8508,6 +8553,9 @@ struct CanvasSurface {
     }
     bool hasShadow() const {
         return shadowA > 0 && (shadowBlur > 0.0f || shadowOffX != 0.0f || shadowOffY != 0.0f);
+    }
+    bool hasFilter() const {
+        return !filter.isIdentity() || filter.hasLayerEffects();
     }
 };
 
@@ -12833,6 +12881,140 @@ void ContentEditableElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, l
 // MediaElement (<video> / <audio>) Implementation + Live ffmpeg Decoding
 // =========================================================================
 
+static bool parseVttTimestamp(const std::string& raw, double& outSec) {
+    std::string s = trimASCII(raw);
+    if (s.empty()) return false;
+    int h = 0, m = 0, sec = 0, ms = 0;
+    if (std::sscanf(s.c_str(), "%d:%d:%d.%d", &h, &m, &sec, &ms) == 4) {
+        outSec = h * 3600.0 + m * 60.0 + sec + ms / 1000.0;
+        return true;
+    }
+    if (std::sscanf(s.c_str(), "%d:%d.%d", &m, &sec, &ms) == 3) {
+        outSec = m * 60.0 + sec + ms / 1000.0;
+        return true;
+    }
+    return false;
+}
+
+static std::string stripBasicVttTags(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    bool inTag = false;
+    for (char ch : in) {
+        if (ch == '<') { inTag = true; continue; }
+        if (ch == '>') { inTag = false; continue; }
+        if (!inTag) out.push_back(ch);
+    }
+    return out;
+}
+
+static std::vector<MediaElement::VttCue> parseWebVttCues(const std::string& rawIn) {
+    std::vector<MediaElement::VttCue> cues;
+    std::string s = rawIn;
+    if (s.size() >= 3 && static_cast<unsigned char>(s[0]) == 0xEF &&
+        static_cast<unsigned char>(s[1]) == 0xBB && static_cast<unsigned char>(s[2]) == 0xBF) {
+        s.erase(0, 3);
+    }
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        size_t nl = s.find('\n', pos);
+        if (nl == std::string::npos) {
+            std::string ln = s.substr(pos);
+            if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+            lines.push_back(std::move(ln));
+            break;
+        }
+        std::string ln = s.substr(pos, nl - pos);
+        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+        lines.push_back(std::move(ln));
+        pos = nl + 1;
+    }
+    size_t i = 0;
+    while (i < lines.size()) {
+        std::string tr = trimASCII(lines[i]);
+        if (tr.empty() || tr.rfind("WEBVTT", 0) == 0) { ++i; continue; }
+        if (tr.rfind("NOTE", 0) == 0) {
+            while (i < lines.size() && !trimASCII(lines[i]).empty()) ++i;
+            continue;
+        }
+        std::string cueId;
+        std::string timing = tr;
+        if (timing.find("-->") == std::string::npos && i + 1 < lines.size() &&
+            lines[i + 1].find("-->") != std::string::npos) {
+            cueId = tr;
+            timing = trimASCII(lines[++i]);
+        }
+        size_t arrow = timing.find("-->");
+        if (arrow == std::string::npos) { ++i; continue; }
+        double t0 = 0.0, t1 = 0.0;
+        std::string startPart = timing.substr(0, arrow);
+        std::string endPart = trimASCII(timing.substr(arrow + 3));
+        size_t sp = endPart.find_first_of(" \t");
+        if (sp != std::string::npos) endPart.resize(sp);
+        if (!parseVttTimestamp(startPart, t0) || !parseVttTimestamp(endPart, t1)) { ++i; continue; }
+        ++i;
+        std::string txt;
+        while (i < lines.size() && !trimASCII(lines[i]).empty()) {
+            if (!txt.empty()) txt.push_back('\n');
+            txt += stripBasicVttTags(lines[i]);
+            ++i;
+        }
+        if (!txt.empty() && t1 > t0) {
+            cues.push_back({std::move(cueId), t0, t1, std::move(txt)});
+        }
+    }
+    return cues;
+}
+
+static std::string decodeVttDataOrBlob(const std::string& url, const std::string& baseUrl) {
+    if (url.rfind("data:", 0) == 0) {
+        size_t comma = url.find(',');
+        if (comma == std::string::npos) return {};
+        std::string meta = toLowerASCII(url.substr(0, comma));
+        std::string payload = url.substr(comma + 1);
+        if (meta.find(";base64") != std::string::npos) {
+            auto bytes = decodeBase64(payload);
+            return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        }
+        // Percent-decode UTF-8 inline data URL
+        std::string out;
+        out.reserve(payload.size());
+        auto hv = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+            if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+            return -1;
+        };
+        for (size_t k = 0; k < payload.size(); ++k) {
+            if (payload[k] == '%' && k + 2 < payload.size()) {
+                int hi = hv(payload[k + 1]), lo = hv(payload[k + 2]);
+                if (hi >= 0 && lo >= 0) {
+                    out.push_back(static_cast<char>((hi << 4) | lo));
+                    k += 2;
+                    continue;
+                }
+            }
+            out.push_back(payload[k]);
+        }
+        return out;
+    }
+    if (url.rfind("blob:", 0) == 0) {
+        std::vector<uint8_t> bytes;
+        std::string mime;
+        if (lookupBlobObjectUrl(url, bytes, mime)) {
+            return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        }
+        return {};
+    }
+    std::string resolved = HttpClient::resolveUrl(baseUrl, url);
+    if (resolved.rfind("http://", 0) == 0 || resolved.rfind("https://", 0) == 0) {
+        HttpResponse resp = HttpClient::getCached(resolved, baseUrl, 6);
+        if (resp.ok && !resp.body.empty()) return resp.bodyAsString();
+    }
+    return {};
+}
+
 void MediaElement::ensureSourcesParsed() {
     if (sourcesParsed) return;
     sourcesParsed = true;
@@ -12857,7 +13039,9 @@ void MediaElement::ensureSourcesParsed() {
     for (const auto& ch : children()) {
         if (!ch) continue;
         const char* tn = ch->get_tagName();
-        if (tn && toLowerASCII(tn) == "source") {
+        if (!tn) continue;
+        std::string lt = toLowerASCII(tn);
+        if (lt == "source") {
             const char* s = ch->get_attr("src");
             const char* t = ch->get_attr("type");
             if (s && *s) {
@@ -12867,7 +13051,25 @@ void MediaElement::ensureSourcesParsed() {
                     bestUrl = s;
                 }
             }
+        } else if (lt == "track") {
+            TextTrackData td;
+            if (const char* k = ch->get_attr("kind"); k && *k) td.kind = toLowerASCII(k);
+            if (const char* l = ch->get_attr("label"); l && *l) td.label = l;
+            if (const char* sr = ch->get_attr("srclang"); sr && *sr) td.language = sr;
+            if (const char* s = ch->get_attr("src"); s && *s) td.src = s;
+            td.isDefault = (ch->get_attr("default") != nullptr);
+            td.mode = td.isDefault ? "showing" : "disabled";
+            if (!td.src.empty()) {
+                std::string rawVtt = decodeVttDataOrBlob(td.src, owner_ ? owner_->baseUrl : std::string());
+                if (!rawVtt.empty()) td.cues = parseWebVttCues(rawVtt);
+            }
+            textTracks.push_back(std::move(td));
         }
+    }
+    if (!textTracks.empty()) {
+        bool anyShowing = false;
+        for (const auto& tr : textTracks) if (tr.mode == "showing") anyShowing = true;
+        if (!anyShowing) textTracks.front().mode = "showing";
     }
 
     if (owner_) {
@@ -14258,6 +14460,60 @@ void MediaElement::draw(litehtml::uint_ptr, litehtml::pixel_t x, litehtml::pixel
                         if (px >= cb.x0 && px < cb.x1 && py >= cb.y0 && py < cb.y1)
                             blendPixelFast(qd, px, py, {255, 255, 255}, 255);
                     }
+                }
+            }
+        }
+
+        // Live WebVTT subtitle caption pill overlay synced with currentTime
+        std::string cap = activeSubtitleText(curT);
+        if (!cap.empty() && w >= 60 && h >= 56) {
+            std::vector<std::string> capLines;
+            size_t cp = 0;
+            while (cp <= cap.size()) {
+                size_t nl = cap.find('\n', cp);
+                if (nl == std::string::npos) { capLines.push_back(cap.substr(cp)); break; }
+                capLines.push_back(cap.substr(cp, nl - cp));
+                cp = nl + 1;
+            }
+            TTFontSpec capFont{TTFontFamily::Sans, 13.0f, true, false};
+            int lineH = 17;
+            int maxW = 0;
+            for (const auto& ln : capLines) {
+                int lw = tt.available()
+                             ? static_cast<int>(std::ceil(tt.measureText(capFont, ln.data(), ln.size())))
+                             : BitmapFonts::stringWidth(FONT_GENEVA, ln, STYLE_BOLD);
+                maxW = std::max(maxW, lw);
+            }
+            int pillW = std::min(w - 16, maxW + 18);
+            int pillH = static_cast<int>(capLines.size()) * lineH + 8;
+            int px0 = gx0 + (w - pillW) / 2;
+            int py0 = std::max(gy0 + 6, gy0 + h - 40 - pillH);
+            int px1 = px0 + pillW;
+            int py1 = py0 + pillH;
+            for (int py = std::max(cb.y0, py0); py < std::min(cb.y1, py1); ++py) {
+                for (int px = std::max(cb.x0, px0); px < std::min(cb.x1, px1); ++px) {
+                    int rx = (px < px0 + 4) ? (px0 + 4 - px) : ((px >= px1 - 4) ? (px - (px1 - 5)) : 0);
+                    int ry = (py < py0 + 4) ? (py0 + 4 - py) : ((py >= py1 - 4) ? (py - (py1 - 5)) : 0);
+                    if (rx * rx + ry * ry <= 16) blendPixelFast(qd, px, py, {15, 20, 30}, 215);
+                }
+            }
+            qd.setClipRect({static_cast<int16_t>(cb.y0), static_cast<int16_t>(cb.x0),
+                            static_cast<int16_t>(cb.y1), static_cast<int16_t>(cb.x1)});
+            for (size_t li = 0; li < capLines.size(); ++li) {
+                const auto& ln = capLines[li];
+                int lw = tt.available()
+                             ? static_cast<int>(std::ceil(tt.measureText(capFont, ln.data(), ln.size())))
+                             : BitmapFonts::stringWidth(FONT_GENEVA, ln, STYLE_BOLD);
+                int tx = lx0 + (w - lw) / 2;
+                int ty = (py0 - saved.origin.v) + 16 + static_cast<int>(li) * lineH;
+                if (tt.available()) {
+                    tt.drawText(qd, capFont, ln.data(), ln.size(), static_cast<float>(tx), static_cast<float>(ty), {255, 255, 255}, 255);
+                } else {
+                    qd.state().txFont = FONT_GENEVA;
+                    qd.state().txFace = STYLE_BOLD;
+                    qd.state().txMode = srcOr;
+                    qd.setForeColor({255, 255, 255});
+                    qd.drawStringAt(static_cast<int16_t>(tx), static_cast<int16_t>(ty), ln);
                 }
             }
         }
@@ -16007,6 +16263,47 @@ static JSValue jsMediaOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* a
     JS_ToInt32(ctx, &mediaIdx, argv[1]);
     if (const char* s = JS_ToCString(ctx, argv[2])) { op = s; JS_FreeCString(ctx, s); }
 
+    if (op == "parseVttHtml" && argc >= 4) {
+        std::string rawHtml;
+        if (const char* s = JS_ToCString(ctx, argv[3])) { rawHtml = s; JS_FreeCString(ctx, s); }
+        std::string lraw = toLowerASCII(rawHtml);
+        JSValue arr = JS_NewArray(ctx);
+        uint32_t outIdx = 0;
+        size_t p = 0;
+        while ((p = lraw.find("<track", p)) != std::string::npos) {
+            size_t gt = rawHtml.find('>', p + 6);
+            if (gt == std::string::npos) break;
+            svg::SvgAttrMap am = svg::parseTagAttrs(rawHtml.substr(p + 1, gt - p - 1));
+            std::string src = am.get("src");
+            std::string kind = am.get("kind");
+            if (kind.empty()) kind = "subtitles";
+            std::string label = am.get("label");
+            std::string lang = am.get("srclang");
+            std::string ltag = toLowerASCII(rawHtml.substr(p, gt - p + 1));
+            bool isDef = (am.has("default") || ltag.find(" default") != std::string::npos);
+            std::string vttRaw = src.empty() ? std::string() : decodeVttDataOrBlob(src, jctx->pageUrl);
+            auto cues = vttRaw.empty() ? std::vector<MediaElement::VttCue>{} : parseWebVttCues(vttRaw);
+            JSValue to = JS_NewObject(ctx);
+            JS_SetPropertyStr(ctx, to, "kind", JS_NewString(ctx, toLowerASCII(kind).c_str()));
+            JS_SetPropertyStr(ctx, to, "label", JS_NewString(ctx, label.c_str()));
+            JS_SetPropertyStr(ctx, to, "language", JS_NewString(ctx, lang.c_str()));
+            JS_SetPropertyStr(ctx, to, "mode", JS_NewString(ctx, (isDef || outIdx == 0) ? "showing" : "disabled"));
+            JSValue ca = JS_NewArray(ctx);
+            for (uint32_t ci = 0; ci < cues.size(); ++ci) {
+                JSValue co = JS_NewObject(ctx);
+                JS_SetPropertyStr(ctx, co, "id", JS_NewString(ctx, cues[ci].id.c_str()));
+                JS_SetPropertyStr(ctx, co, "startTime", JS_NewFloat64(ctx, cues[ci].startSec));
+                JS_SetPropertyStr(ctx, co, "endTime", JS_NewFloat64(ctx, cues[ci].endSec));
+                JS_SetPropertyStr(ctx, co, "text", JS_NewString(ctx, cues[ci].text.c_str()));
+                JS_SetPropertyUint32(ctx, ca, ci, co);
+            }
+            JS_SetPropertyStr(ctx, to, "cues", ca);
+            JS_SetPropertyUint32(ctx, arr, outIdx++, to);
+            p = gt + 1;
+        }
+        return arr;
+    }
+
     std::shared_ptr<MediaElement> target;
     int curIdx = 0;
     for (const auto& wp : jctx->container->mediaElements) {
@@ -16070,6 +16367,59 @@ static JSValue jsMediaOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* a
         double v = 1.0;
         JS_ToFloat64(ctx, &v, argv[3]);
         if (std::isfinite(v)) target->volume = std::clamp(static_cast<float>(v), 0.0f, 1.0f);
+    } else if (op == "getTracks") {
+        target->ensureSourcesParsed();
+        JSValue arr = JS_NewArray(ctx);
+        for (uint32_t ti = 0; ti < target->textTracks.size(); ++ti) {
+            const auto& td = target->textTracks[ti];
+            JSValue to = JS_NewObject(ctx);
+            JS_SetPropertyStr(ctx, to, "kind", JS_NewString(ctx, td.kind.c_str()));
+            JS_SetPropertyStr(ctx, to, "label", JS_NewString(ctx, td.label.c_str()));
+            JS_SetPropertyStr(ctx, to, "language", JS_NewString(ctx, td.language.c_str()));
+            JS_SetPropertyStr(ctx, to, "mode", JS_NewString(ctx, td.mode.c_str()));
+            JSValue ca = JS_NewArray(ctx);
+            for (uint32_t ci = 0; ci < td.cues.size(); ++ci) {
+                const auto& c = td.cues[ci];
+                JSValue co = JS_NewObject(ctx);
+                JS_SetPropertyStr(ctx, co, "id", JS_NewString(ctx, c.id.c_str()));
+                JS_SetPropertyStr(ctx, co, "startTime", JS_NewFloat64(ctx, c.startSec));
+                JS_SetPropertyStr(ctx, co, "endTime", JS_NewFloat64(ctx, c.endSec));
+                JS_SetPropertyStr(ctx, co, "text", JS_NewString(ctx, c.text.c_str()));
+                JS_SetPropertyUint32(ctx, ca, ci, co);
+            }
+            JS_SetPropertyStr(ctx, to, "cues", ca);
+            JS_SetPropertyUint32(ctx, arr, ti, to);
+        }
+        return arr;
+    } else if (op == "setTrackMode" && argc >= 5) {
+        int32_t ti = 0;
+        JS_ToInt32(ctx, &ti, argv[3]);
+        if (const char* ms = JS_ToCString(ctx, argv[4])) {
+            std::string m(ms);
+            JS_FreeCString(ctx, ms);
+            if (ti >= 0 && static_cast<size_t>(ti) < target->textTracks.size() &&
+                (m == "showing" || m == "hidden" || m == "disabled")) {
+                target->textTracks[static_cast<size_t>(ti)].mode = m;
+            }
+        }
+    } else if (op == "addCue" && argc >= 7) {
+        int32_t ti = 0;
+        double st = 0.0, et = 0.0;
+        JS_ToInt32(ctx, &ti, argv[3]);
+        JS_ToFloat64(ctx, &st, argv[4]);
+        JS_ToFloat64(ctx, &et, argv[5]);
+        std::string txt;
+        if (const char* ts = JS_ToCString(ctx, argv[6])) { txt = ts; JS_FreeCString(ctx, ts); }
+        if (ti >= 0 && static_cast<size_t>(ti) < target->textTracks.size()) {
+            target->textTracks[static_cast<size_t>(ti)].cues.push_back({"", st, et, std::move(txt)});
+        }
+    } else if (op == "addTrack" && argc >= 6) {
+        MediaElement::TextTrackData td;
+        if (const char* s = JS_ToCString(ctx, argv[3])) { td.kind = s; JS_FreeCString(ctx, s); }
+        if (const char* s = JS_ToCString(ctx, argv[4])) { td.label = s; JS_FreeCString(ctx, s); }
+        if (const char* s = JS_ToCString(ctx, argv[5])) { td.language = s; JS_FreeCString(ctx, s); }
+        td.mode = "showing";
+        target->textTracks.push_back(std::move(td));
     }
 
     JS_SetPropertyStr(ctx, res, "found", JS_NewBool(ctx, 1));
@@ -16293,6 +16643,10 @@ static JSValue jsCanvasOpImpl(JSContext* ctx, int argc, JSValueConst* argv) {
         surf.shadowOffX = std::clamp(static_cast<float>(readDouble(6, 0.0)), -4096.0f, 4096.0f);
         surf.shadowOffY = std::clamp(static_cast<float>(readDouble(7, 0.0)), -4096.0f, 4096.0f);
         surf.compositeOp = canvasCompositeOpFromName(toLowerASCII(trimASCII(readStr(8))));
+        if (argc >= 10) {
+            std::string fs = trimASCII(readStr(9));
+            surf.filter = (fs.empty() || toLowerASCII(fs) == "none") ? ActiveFilter{} : parseCssFilterString(fs);
+        }
         return JS_UNDEFINED;
     }
 
@@ -17068,8 +17422,8 @@ static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
         }
         return r;
     }
-    if (!clipped && !surf.hasShadow() && surf.compositeOp == 0) return jsCanvasOpImpl(ctx, argc, argv);
-    // Render into a transparent layer, then composite with shadow/clip/blend mode
+    if (!clipped && !surf.hasShadow() && surf.compositeOp == 0 && !surf.hasFilter()) return jsCanvasOpImpl(ctx, argc, argv);
+    // Render into a transparent layer, then apply ctx.filter and composite with shadow/clip/blend mode
     surf.backdrop.swap(surf.rgba);
     surf.rgba.assign(surf.backdrop.size(), 0);
     surf.inLayer = true;
@@ -17080,7 +17434,24 @@ static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
     layer.swap(surf2.rgba);
     surf2.rgba.swap(surf2.backdrop);
     surf2.backdrop.clear();
-    if (layer.size() == surf2.rgba.size()) canvasCompositeLayer(surf2, layer);
+    if (layer.size() == surf2.rgba.size()) {
+        if (surf2.hasFilter()) {
+            if (surf2.filter.blurPx >= 0.5f) {
+                int rad = std::clamp(static_cast<int>(std::lround(surf2.filter.blurPx)), 1, 24);
+                svg::boxBlurRgba(layer, surf2.width, surf2.height, rad, rad);
+            }
+            if (!surf2.filter.isIdentity()) {
+                for (size_t i = 0; i < layer.size(); i += 4u) {
+                    if (layer[i + 3] == 0) continue;
+                    RGBColor c{layer[i], layer[i + 1], layer[i + 2]};
+                    uint8_t a = layer[i + 3];
+                    surf2.filter.apply(c, a);
+                    layer[i] = c.r; layer[i + 1] = c.g; layer[i + 2] = c.b; layer[i + 3] = a;
+                }
+            }
+        }
+        canvasCompositeLayer(surf2, layer);
+    }
     jctx->canvasDirty = true;
     return r;
 }
@@ -18631,19 +19002,21 @@ static const char* kWebApiPolyfillJS = R"JS(
       lineJoin: 'miter',
       miterLimit: 10,
       imageSmoothingEnabled: true,
+      filter: 'none',
       _clips: [],
       _clipVer: 0,
       _sentClipVer: 0,
-      _sentState: 'rgba(0, 0, 0, 0)|0|0|0|source-over',
+      _sentState: 'rgba(0, 0, 0, 0)|0|0|0|source-over|none',
       _mat: [1, 0, 0, 1, 0, 0],
       _sync: function() {
+        var flt = String(this.filter || 'none');
         var st = String(this.shadowColor) + '|' + (Number(this.shadowBlur) || 0) + '|' + (Number(this.shadowOffsetX) || 0) + '|' +
-                 (Number(this.shadowOffsetY) || 0) + '|' + String(this.globalCompositeOperation);
+                 (Number(this.shadowOffsetY) || 0) + '|' + String(this.globalCompositeOperation) + '|' + flt;
         if (st !== this._sentState) {
           this._sentState = st;
           g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'setState', String(this.shadowColor),
                                Math.max(0, Number(this.shadowBlur) || 0), Number(this.shadowOffsetX) || 0,
-                               Number(this.shadowOffsetY) || 0, String(this.globalCompositeOperation));
+                               Number(this.shadowOffsetY) || 0, String(this.globalCompositeOperation), flt);
         }
         if (this._clipVer !== this._sentClipVer) {
           this._sentClipVer = this._clipVer;
@@ -18662,7 +19035,7 @@ static const char* kWebApiPolyfillJS = R"JS(
           mat: this._mat.slice(), shadowColor: this.shadowColor, shadowBlur: this.shadowBlur,
           shadowOffsetX: this.shadowOffsetX, shadowOffsetY: this.shadowOffsetY,
           gco: this.globalCompositeOperation, clips: this._clips.slice(),
-          lineCap: this.lineCap, lineJoin: this.lineJoin
+          lineCap: this.lineCap, lineJoin: this.lineJoin, filter: this.filter
         });
       },
       restore: function() {
@@ -18676,6 +19049,7 @@ static const char* kWebApiPolyfillJS = R"JS(
         this.shadowColor = s.shadowColor; this.shadowBlur = s.shadowBlur;
         this.shadowOffsetX = s.shadowOffsetX; this.shadowOffsetY = s.shadowOffsetY;
         this.globalCompositeOperation = s.gco; this.lineCap = s.lineCap; this.lineJoin = s.lineJoin;
+        this.filter = s.filter || 'none';
         var sameClips = (s.clips.length === this._clips.length);
         for (var ci = 0; sameClips && ci < s.clips.length; ci++) if (s.clips[ci] !== this._clips[ci]) sameClips = false;
         if (!sameClips) this._clipVer++;
@@ -18687,6 +19061,7 @@ static const char* kWebApiPolyfillJS = R"JS(
         this._lineDash = []; this.globalAlpha = 1; this.font = '12px sans-serif'; this.textAlign = 'left';
         this.textBaseline = 'alphabetic'; this._mat = [1, 0, 0, 1, 0, 0]; this.shadowColor = 'rgba(0, 0, 0, 0)';
         this.shadowBlur = 0; this.shadowOffsetX = 0; this.shadowOffsetY = 0; this.globalCompositeOperation = 'source-over';
+        this.filter = 'none';
         if (this._clips.length) { this._clips = []; this._clipVer++; }
         this._sync();
         g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'clearRect', 0, 0, this._w(), this._h());
@@ -18706,6 +19081,34 @@ static const char* kWebApiPolyfillJS = R"JS(
       isPointInPath: function(a, b, c, d) {
         if (a instanceof Path2D) return pointInSubpaths(pathToSubpaths(this, a), this._mat, Number(b), Number(c), d === 'evenodd');
         return pointInSubpaths(subpaths, this._mat, Number(a), Number(b), c === 'evenodd');
+      },
+      isPointInStroke: function(a, b, c) {
+        var subs = (a instanceof Path2D) ? pathToSubpaths(this, a) : subpaths;
+        var px = (a instanceof Path2D) ? Number(b) : Number(a);
+        var py = (a instanceof Path2D) ? Number(c) : Number(b);
+        var m = this._mat;
+        var sc = Math.max(1e-4, Math.hypot(m[0], m[1]) * 0.5 + Math.hypot(m[2], m[3]) * 0.5);
+        var halfW = Math.max(0.5, (Number(this.lineWidth) || 1) * 0.5 * sc);
+        for (var si = 0; si < subs.length; si++) {
+          var s = subs[si];
+          var pts = s.pts;
+          if (!pts || pts.length < 4) continue;
+          var n = pts.length / 2;
+          var segs = s.closed ? n : (n - 1);
+          for (var i = 0; i < segs; i++) {
+            var x0 = pts[i * 2], y0 = pts[i * 2 + 1];
+            var ni = (i + 1) % n;
+            var x1 = pts[ni * 2], y1 = pts[ni * 2 + 1];
+            var ax = m[0] * x0 + m[2] * y0 + m[4], ay = m[1] * x0 + m[3] * y0 + m[5];
+            var bx = m[0] * x1 + m[2] * y1 + m[4], by = m[1] * x1 + m[3] * y1 + m[5];
+            var dx = bx - ax, dy = by - ay;
+            var l2 = dx * dx + dy * dy;
+            var t = l2 > 1e-9 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2)) : 0;
+            var dist = Math.hypot(ax + dx * t - px, ay + dy * t - py);
+            if (dist <= halfW) return true;
+          }
+        }
+        return false;
       },
       roundRect: function(x, y, w, h, radii) {
         x = Number(x) || 0; y = Number(y) || 0; w = Number(w) || 0; h = Number(h) || 0;
@@ -18808,7 +19211,7 @@ static const char* kWebApiPolyfillJS = R"JS(
       },
       createPattern: function(src, repeat) {
         if (!src) return null;
-        var kind = (src.tagName === 'CANVAS') ? 'canvas' : 'img';
+        var kind = (src.tagName === 'CANVAS' || src.__isImageBitmap) ? 'canvas' : 'img';
         var idOrUrl = (kind === 'canvas') ? (src.id || src.__canvasKey || '__canvas_0') : String(src.src || (src.getAttribute && src.getAttribute('src')) || '');
         return { __isPattern: true, srcKind: kind, srcId: idOrUrl, repeat: String(repeat || 'repeat').toLowerCase() };
       },
@@ -18828,7 +19231,7 @@ static const char* kWebApiPolyfillJS = R"JS(
       },
       drawImage: function(src) {
         if (!src) return;
-        var kind = (src.tagName === 'CANVAS') ? 'canvas' : 'img';
+        var kind = (src.tagName === 'CANVAS' || src.__isImageBitmap) ? 'canvas' : 'img';
         var idOrUrl = (kind === 'canvas') ? (src.id || src.__canvasKey || '__canvas_0') : String(src.src || (src.getAttribute && src.getAttribute('src')) || '');
         var sx = 0, sy = 0, sw = -1, sh = -1, dx = 0, dy = 0, dw = -1, dh = -1;
         if (arguments.length === 3) {
@@ -20132,6 +20535,75 @@ static const char* kWebApiPolyfillJS = R"JS(
       var _mVol = 1.0;
       el.__mediaIdx = -1;
       el.onplay = null; el.onpause = null; el.ontimeupdate = null; el.onended = null;
+      var _customTracks = [];
+      function makeTrackObj(raw, idx) {
+        var tr = {
+          kind: raw.kind || 'subtitles',
+          label: raw.label || '',
+          language: raw.language || '',
+          oncuechange: null,
+          cues: (raw.cues || []).map(function(c) {
+            var vc = new g.VTTCue(c.startTime, c.endTime, c.text);
+            vc.id = c.id || '';
+            return vc;
+          }),
+          _mode: raw.mode || 'showing',
+          _idx: idx
+        };
+        attachEventTarget(tr);
+        Object.defineProperty(tr, 'mode', {
+          enumerable: true,
+          get: function() { return this._mode; },
+          set: function(m) {
+            if (m !== 'showing' && m !== 'hidden' && m !== 'disabled') return;
+            this._mode = m;
+            g.__macweb_media_op(el.id || '', el.__mediaIdx, 'setTrackMode', this._idx, m);
+          }
+        });
+        Object.defineProperty(tr, 'activeCues', {
+          enumerable: true,
+          get: function() {
+            var st = _syncFromNative();
+            var t = (st && st.found) ? st.currentTime : _mCurTime;
+            var out = [];
+            for (var i = 0; i < this.cues.length; i++) {
+              if (t >= this.cues[i].startTime && t < this.cues[i].endTime) out.push(this.cues[i]);
+            }
+            return out;
+          }
+        });
+        tr.addCue = function(cue) {
+          if (!cue) return;
+          this.cues.push(cue);
+          g.__macweb_media_op(el.id || '', el.__mediaIdx, 'addCue', this._idx, Number(cue.startTime) || 0, Number(cue.endTime) || 0, String(cue.text || ''));
+        };
+        tr.removeCue = function(cue) {
+          var i = this.cues.indexOf(cue);
+          if (i >= 0) this.cues.splice(i, 1);
+        };
+        return tr;
+      }
+      el.addTextTrack = function(kind, label, language) {
+        var idx = _customTracks.length;
+        var k = String(kind || 'subtitles'), l = String(label || ''), lang = String(language || '');
+        g.__macweb_media_op(this.id || '', this.__mediaIdx, 'addTrack', k, l, lang);
+        var tr = makeTrackObj({ kind: k, label: l, language: lang, mode: 'showing', cues: [] }, idx);
+        _customTracks.push(tr);
+        return tr;
+      };
+      Object.defineProperty(el, 'textTracks', {
+        enumerable: true,
+        get: function() {
+          var nativeList = g.__macweb_media_op(this.id || '', this.__mediaIdx, 'getTracks', 0);
+          if ((!Array.isArray(nativeList) || nativeList.length === 0) && this.__lightDomHtml) {
+            nativeList = g.__macweb_media_op(this.id || '', this.__mediaIdx, 'parseVttHtml', this.__lightDomHtml);
+          }
+          if (Array.isArray(nativeList) && nativeList.length > 0 && _customTracks.length === 0) {
+            for (var i = 0; i < nativeList.length; i++) _customTracks.push(makeTrackObj(nativeList[i], i));
+          }
+          return _customTracks;
+        }
+      });
       var _syncFromNative = function() {
         var st = g.__macweb_media_op(el.id || '', el.__mediaIdx, 'getState', 0);
         if (st && st.found) {
@@ -20837,35 +21309,113 @@ static const char* kWebApiPolyfillJS = R"JS(
     this.disconnect = function() { this._targets = []; this._records = []; };
     this.takeRecords = function() { var r = this._records.slice(); this._records.length = 0; return r; };
   };
-  g.getComputedStyle = function(el) {
-    return {
-      getPropertyValue: function(k) {
-        var key = String(k || '').trim();
-        if (!key) return '';
-        if (key.indexOf('--') === 0) {
-          // Inherit CSS Custom Properties from element -> ancestors -> documentElement (:root)!
-          var cur = el;
-          var depth = 0;
-          while (cur && depth < 32) {
-            if (cur.style && cur.style.getPropertyValue) {
-              var v = cur.style.getPropertyValue(key);
-              if (v !== '') return v;
-            }
-            cur = cur.parentNode;
-            depth++;
-          }
-          if (doc && doc.documentElement && doc.documentElement.style && doc.documentElement.style.getPropertyValue) {
-            var rv = doc.documentElement.style.getPropertyValue(key);
-            if (rv !== '') return rv;
-          }
-          if (doc && doc.__rootCssVars && Object.prototype.hasOwnProperty.call(doc.__rootCssVars, key)) {
-            return doc.__rootCssVars[key];
-          }
-          return '';
-        }
-        return (el && el.style && el.style.getPropertyValue) ? el.style.getPropertyValue(key) : '';
-      }
+  var __oscSeq = 0;
+  g.OffscreenCanvas = function OffscreenCanvas(width, height) {
+    if (!(this instanceof OffscreenCanvas)) return new OffscreenCanvas(width, height);
+    var el = {
+      tagName: 'CANVAS',
+      width: Math.max(1, Number(width) || 300),
+      height: Math.max(1, Number(height) || 150),
+      __canvasKey: '__offscreen_' + (++__oscSeq),
+      __ctx2d: null
     };
+    el.getContext = function(type) {
+      if (String(type || '').toLowerCase() !== '2d') return null;
+      if (!this.__ctx2d) this.__ctx2d = makeCanvas2DContext(this);
+      return this.__ctx2d;
+    };
+    el.transferToImageBitmap = function() {
+      return {
+        __isImageBitmap: true,
+        tagName: 'CANVAS',
+        width: this.width,
+        height: this.height,
+        __canvasKey: this.__canvasKey,
+        close: function() {}
+      };
+    };
+    el.convertToBlob = function(opts) {
+      var mime = (opts && opts.type) ? String(opts.type) : 'image/png';
+      var uri = g.__macweb_canvas_op(this.__canvasKey, Number(this.width) || 300, Number(this.height) || 150, 'toDataURL', mime);
+      var b64 = (uri && uri.indexOf('base64,') >= 0) ? uri.slice(uri.indexOf('base64,') + 7) : '';
+      var raw = g.__macweb_b64_to_bytes(b64);
+      return Promise.resolve(new g.Blob([new Uint8Array(raw)], { type: 'image/png' }));
+    };
+    return el;
+  };
+  g.VTTCue = function VTTCue(startTime, endTime, text) {
+    this.id = '';
+    this.startTime = Number(startTime) || 0;
+    this.endTime = Number(endTime) || 0;
+    this.text = String(text === undefined ? '' : text);
+  };
+  g.getComputedStyle = function(el) {
+    var cached = null;
+    function lookupAuthorProp(key) {
+      if (!el || el.nodeType !== 1) return '';
+      if (el.style && el.style.getPropertyValue) {
+        var iv = el.style.getPropertyValue(key);
+        if (iv !== '') return iv;
+      }
+      if (doc && doc.styleSheets) {
+        for (var si = doc.styleSheets.length - 1; si >= 0; si--) {
+          var sh = doc.styleSheets[si];
+          if (!sh || sh.disabled || !sh.cssRules) continue;
+          for (var ri = sh.cssRules.length - 1; ri >= 0; ri--) {
+            var rule = sh.cssRules[ri];
+            if (!rule || !rule.selectorText || !rule.style) continue;
+            if (matchSelector(el, rule.selectorText)) {
+              var rv = rule.style.getPropertyValue ? rule.style.getPropertyValue(key) : '';
+              if (rv !== '') return rv;
+            }
+          }
+        }
+      }
+      return '';
+    }
+    function resolveProp(k) {
+      var key = String(k || '').trim();
+      if (!key) return '';
+      if (key.indexOf('--') === 0) {
+        var cur = el, depth = 0;
+        while (cur && depth < 32) {
+          if (cur.style && cur.style.getPropertyValue) {
+            var v = cur.style.getPropertyValue(key);
+            if (v !== '') return v;
+          }
+          cur = cur.parentNode;
+          depth++;
+        }
+        if (doc && doc.documentElement && doc.documentElement.style && doc.documentElement.style.getPropertyValue) {
+          var rv = doc.documentElement.style.getPropertyValue(key);
+          if (rv !== '') return rv;
+        }
+        if (doc && doc.__rootCssVars && Object.prototype.hasOwnProperty.call(doc.__rootCssVars, key)) {
+          return doc.__rootCssVars[key];
+        }
+        return '';
+      }
+      var av = lookupAuthorProp(key);
+      if (av !== '') return av;
+      var kebab = key.replace(/[A-Z]/g, function(m) { return '-' + m.toLowerCase(); });
+      if (kebab !== key) {
+        av = lookupAuthorProp(kebab);
+        if (av !== '') return av;
+      }
+      if (kebab === 'display' && el && el.tagName) {
+        return /^(DIV|P|H[1-6]|SECTION|ARTICLE|HEADER|FOOTER|MAIN|NAV|UL|OL|LI|FORM|TABLE|DIALOG)$/.test(el.tagName) ? 'block' : 'inline';
+      }
+      if (kebab === 'visibility') return 'visible';
+      return '';
+    }
+    cached = {
+      getPropertyValue: function(k) { return resolveProp(k); }
+    };
+    ['display','visibility','color','backgroundColor','fontSize','fontWeight','width','height',
+     'position','alignItems','justifyItems','alignContent','justifyContent','whiteSpace','overflowWrap'].forEach(function(p) {
+      Object.defineProperty(cached, p, { enumerable: true, get: function() { return resolveProp(p); } });
+    });
+    return cached;
   };
   // window.matchMedia(): real Media Queries Level 4 evaluator + live MediaQueryList change events
   var __mqlList = [];
@@ -29321,6 +29871,11 @@ bool WebEngine::poll() {
                 if (m->playing.load() && (curMs >= m->lastTimeupdateMs + 40u || (m->lastTimeupdateMs == 0 && curMs > 0))) {
                     m->lastTimeupdateMs = curMs;
                     mediaJsEvents.push_back({mid, "timeupdate"});
+                }
+                std::string curCue = m->activeSubtitleText(static_cast<double>(curMs) / 1000.0);
+                if (curCue != m->lastActiveCueText) {
+                    m->lastActiveCueText = curCue;
+                    mediaJsEvents.push_back({mid, "cuechange"});
                 }
                 if (m->ended.load() && !m->endedDispatchedForJs) {
                     m->endedDispatchedForJs = true;

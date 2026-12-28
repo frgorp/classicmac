@@ -62,7 +62,9 @@ enum class DeskWinKind {
     MouseKeyboardCP,   // Mouse & Keyboard control panel (double-click speed, key repeat)
     SystemProfiler,    // Mac OS 7.5.5 Apple System Profiler live diagnostic utility
     SharingSetup,      // Mac OS 7.5.5 Sharing Setup control panel
-    EnergySaver        // Mac OS 7.5.5 Energy Saver control panel
+    EnergySaver,       // Mac OS 7.5.5 Energy Saver control panel
+    TcpIp,             // Mac OS 7.5.5 Open Transport TCP/IP control panel
+    LabelsCP           // Mac OS 7.5.5 Labels control panel (7 custom names & colors)
 };
 
 struct PrintJobInfo {
@@ -798,6 +800,47 @@ public:
     // Application Menu helper: hide current active window/app
     bool hideActiveWindow();
 
+    // Mac OS 7.5.5 Open Transport TCP/IP Control Panel
+    void openTcpIp();
+    const std::string& tcpConnectVia() const { return tcpConnectVia_; }
+    void setTcpConnectVia(const std::string& v) { tcpConnectVia_ = v; dirty_ = true; }
+    const std::string& tcpConfigure() const { return tcpConfigure_; }
+    void setTcpConfigure(const std::string& v) { tcpConfigure_ = v; dirty_ = true; }
+    const std::string& tcpIpAddress() const { return tcpIpAddress_; }
+    void setTcpIpAddress(const std::string& v) { tcpIpAddress_ = v; dirty_ = true; }
+    const std::string& tcpSubnetMask() const { return tcpSubnetMask_; }
+    void setTcpSubnetMask(const std::string& v) { tcpSubnetMask_ = v; dirty_ = true; }
+    const std::string& tcpRouter() const { return tcpRouter_; }
+    void setTcpRouter(const std::string& v) { tcpRouter_ = v; dirty_ = true; }
+    const std::string& tcpNameServers() const { return tcpNameServers_; }
+    void setTcpNameServers(const std::string& v) { tcpNameServers_ = v; dirty_ = true; }
+    int tcpFocusField() const { return tcpFocusField_; }
+    std::string testTcpIpConnection();
+    const std::string& tcpStatusMessage() const { return tcpStatusMsg_; }
+
+    // Mac OS 7.5.5 Labels Control Panel (live-synced with Label menu & Get Info)
+    void openLabelsPanel();
+    std::string customLabelName(int idx) const;
+    void setCustomLabelName(int idx, const std::string& name);
+    uint8_t customLabelColorIdx(int idx) const;
+    void setCustomLabelColorIdx(int idx, uint8_t colorIdx);
+    const std::array<std::string, 7>& labelNames() const { return labelNames_; }
+    const std::array<uint8_t, 7>& labelColorIndices() const { return labelColorIdx_; }
+
+    // Finder Get Info Memory Requirements (Suggested / Minimum / Preferred KB)
+    uint32_t getInfoMinMemK() const;
+    uint32_t getInfoPrefMemK() const;
+    void setGetInfoMemory(uint32_t minK, uint32_t prefK);
+    int getInfoFocusField() const { return getInfoFocusField_; }
+
+    // Embedded MacWeb 7.5 Duplicate Tab (Cmd+Shift+D)
+    bool duplicateWebTab();
+
+    // Recent files persistence (max 8)
+    const std::vector<std::string>& recentFiles() const { return recentFiles_; }
+    void addRecentFile(const std::string& path);
+    void setRecentFiles(const std::vector<std::string>& files);
+
     // Mac OS 7.5.5 SimpleSound App inspection & controls
     const std::vector<AlertSoundEntry>& simpleSounds() const { return simpleSounds_; }
     bool isSoundRecording() const { return soundRecording_; }
@@ -952,6 +995,8 @@ private:
         uint8_t label = 0;
         bool locked = false;
         std::string comments;
+        uint32_t minMemK = 512;
+        uint32_t prefMemK = 1024;
     };
     std::unordered_map<std::string, FinderItemMeta> itemMeta_;
 
@@ -1149,6 +1194,30 @@ private:
         uint8_t face = STYLE_PLAIN;
     };
     std::unordered_map<std::string, SavedTextDoc> savedTextDocs_;
+
+    // Open Transport TCP/IP control panel state
+    std::string tcpConnectVia_ = "Ethernet";
+    std::string tcpConfigure_ = "Using DHCP Server";
+    std::string tcpIpAddress_ = "192.168.1.42";
+    std::string tcpSubnetMask_ = "255.255.255.0";
+    std::string tcpRouter_ = "192.168.1.1";
+    std::string tcpNameServers_ = "192.168.1.1";
+    std::string tcpStatusMsg_ = "Ready. Click Test Connection to verify link.";
+    int tcpFocusField_ = 0; // 0=IP, 1=Subnet, 2=Router, 3=Name Server
+
+    // Labels control panel state (7 customizable Finder labels)
+    std::array<std::string, 7> labelNames_ = {
+        "Essential", "Hot", "In Progress", "Cool", "Personal", "Project 1", "Project 2"
+    };
+    std::array<uint8_t, 7> labelColorIdx_ = {0, 1, 2, 3, 4, 5, 6};
+    int labelsFocusIdx_ = -1;
+
+    // Get Info Memory Requirements editing state
+    int getInfoFocusField_ = -1; // -1=none, 0=Minimum, 1=Preferred
+    std::string getInfoMemBuf_;
+
+    // Persistent recent files list (max 8)
+    std::vector<std::string> recentFiles_;
     bool webHistoryOpen_ = false;
     int webHistoryHover_ = -1;
     std::string lastPPCRequest_;
@@ -1421,6 +1490,13 @@ private:
     void renderEnergySaver(const DeskWindow& w);
     void handleEnergySaverClick(const DeskWindow& w, int lx, int ly);
     void renderSleepScreen();
+    void renderTcpIp(const DeskWindow& w, bool active);
+    void handleTcpIpClick(const DeskWindow& w, int lx, int ly);
+    void handleTcpIpKey(uint8_t ascii);
+    void renderLabelsPanel(const DeskWindow& w, bool active);
+    void handleLabelsPanelClick(const DeskWindow& w, int lx, int ly);
+    void handleLabelsPanelKey(uint8_t ascii);
+    void handleGetInfoKey(uint8_t ascii);
     bool printableSourceForTopWindow(std::string& docName, std::string& source, int& pages) const;
     void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);
     void renderScreenSaverCP(const DeskWindow& w);

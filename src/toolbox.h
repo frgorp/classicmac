@@ -982,6 +982,7 @@ private:
         std::unordered_map<int16_t, uint32_t> hooks;
     };
     std::unordered_map<uint32_t, TEStyleState> teStyles_;
+    std::unordered_map<uint32_t, bool> teAutoView_;
     std::vector<TEStyleEntry> teStyleScrap_;
     std::string teStyleScrapText_;
     uint16_t teUnstyledFeatures_ = 0;

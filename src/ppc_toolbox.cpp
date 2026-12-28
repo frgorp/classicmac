@@ -511,6 +511,9 @@ bool PPCToolbox::launchDemo(const std::string& name, std::string& errorMsg) {
     } else if (name == "synth-ppc" || name == "synth") {
         built = buildSynthPPCApp(dataFork, rsrc);
         appLabel = "Synth & Oscilloscope (PPC)";
+    } else if (name == "life-ppc" || name == "life") {
+        built = buildLifePPCApp(dataFork, rsrc);
+        appLabel = "Conway's Life Lab (PPC)";
     } else {
         errorMsg = "Unknown PowerPC demo: " + name;
         return false;
@@ -2824,6 +2827,69 @@ void PPCToolbox::parseDitlItemsAppend(PPCDialog& dlg, const uint8_t* data, size_
     if (outAddedBounds && haveBounds) *outAddedBounds = added;
 }
 
+void PPCToolbox::insertMenuItemsSpec(PPCMenu& m, const std::string& spec, int16_t afterItem) {
+    size_t pos = (afterItem <= 0) ? 0u : std::min<size_t>(static_cast<size_t>(afterItem), m.items.size());
+    size_t i = 0;
+    while (i < spec.size()) {
+        size_t sep = spec.find_first_of(";\r", i);
+        std::string raw = (sep == std::string::npos) ? spec.substr(i) : spec.substr(i, sep - i);
+        i = (sep == std::string::npos) ? spec.size() : sep + 1u;
+        if (raw.empty()) continue;
+        PPCMenuItem it;
+        std::string label;
+        for (size_t k = 0; k < raw.size(); ++k) {
+            char ch = raw[k];
+            if (ch == '/' && k + 1u < raw.size()) {
+                it.cmdKey = raw[++k];
+            } else if (ch == '!' && k + 1u < raw.size()) {
+                it.markChar = static_cast<uint8_t>(raw[++k]);
+                it.checked = (it.markChar != 0u);
+            } else if (ch == '(') {
+                it.enabled = false;
+            } else if (ch == '<' && k + 1u < raw.size()) {
+                char sc = raw[++k];
+                if (sc == 'B') it.style |= 0x01u;
+                else if (sc == 'I') it.style |= 0x02u;
+                else if (sc == 'U') it.style |= 0x04u;
+                else if (sc == 'O') it.style |= 0x08u;
+                else if (sc == 'S') it.style |= 0x10u;
+            } else if (ch == '^' && k + 1u < raw.size()) {
+                char ic = raw[++k];
+                if (ic >= '1' && ic <= '9') it.icon = static_cast<uint8_t>(ic - '0');
+            } else {
+                label.push_back(ch);
+            }
+        }
+        it.text = label;
+        it.isSeparator = (!it.text.empty() && it.text[0] == '-');
+        if (it.isSeparator) it.enabled = false;
+        m.items.insert(m.items.begin() + static_cast<ptrdiff_t>(pos++), std::move(it));
+    }
+}
+
+void PPCToolbox::appendResMenuItems(PPCMenu& m, uint32_t resType, int16_t afterItem) {
+    int16_t cnt = vfs_.countResources(resType, false);
+    if (cnt <= 0) return;
+    std::vector<std::string> names;
+    names.reserve(static_cast<size_t>(cnt));
+    for (int16_t i = 1; i <= cnt; ++i) {
+        uint32_t h = vfs_.getIndResourceHandle(mem_, resType, i, false, false);
+        if (!h) continue;
+        int16_t id = 0; uint32_t t = 0; std::string nm;
+        if (vfs_.getResInfo(h, id, t, nm, &mem_) && !nm.empty() && nm[0] != '.' && nm[0] != '%') {
+            names.push_back(nm);
+        }
+    }
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    size_t pos = (afterItem <= 0) ? 0u : std::min<size_t>(static_cast<size_t>(afterItem), m.items.size());
+    for (const auto& nm : names) {
+        PPCMenuItem it;
+        it.text = nm;
+        m.items.insert(m.items.begin() + static_cast<ptrdiff_t>(pos++), std::move(it));
+    }
+}
+
 void PPCToolbox::invalWindowRect(PPCWindow& w, const MacRect& localR) {
     uint32_t ur = mem_.read32(w.ptr + 122u);
     if (!ur) {
@@ -3445,16 +3511,61 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("GetHandleSize",   [](PPCToolbox& tb) { tb.retU32(tb.mem_.getHandleSize(tb.argU32(0))); });
     reg("SetHandleSize",   [](PPCToolbox& tb) { tb.mem_.setHandleSize(tb.argU32(0), tb.argU32(1)); });
     reg("HLock",           [](PPCToolbox& tb) { tb.mem_.hLock(tb.argU32(0)); });
-    reg("HLockHi",         [](PPCToolbox& tb) { tb.mem_.moveHHi(tb.argU32(0)); tb.mem_.hLock(tb.argU32(0)); });
+    struct MemHelper {
+        static bool validHandle(uint32_t h) {
+            h &= 0x00FFFFFFu;
+            return h >= MASTER_PTR_BASE && h < MASTER_PTR_BASE + MASTER_PTR_COUNT * 4u;
+        }
+        static void setNilErr(PPCToolbox& tb) {
+            tb.mem_.setMemErr(-109); // nilHandleErr
+            tb.mem_.write16(lm::MemErr, static_cast<uint16_t>(-109));
+        }
+        static void safeBlockMove(PPCToolbox& tb) {
+            int32_t cnt = tb.argI32(2);
+            if (cnt > 0) tb.mem_.blockMove(tb.argU32(0), tb.argU32(1), static_cast<uint32_t>(cnt));
+            tb.mem_.setMemErr(0);
+            tb.mem_.write16(lm::MemErr, 0u);
+        }
+    };
+    reg("HLockHi",         [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        if (!MemHelper::validHandle(h)) { MemHelper::setNilErr(tb); return; }
+        tb.mem_.moveHHi(h);
+        tb.mem_.hLock(h);
+    });
     reg("HUnlock",         [](PPCToolbox& tb) { tb.mem_.hUnlock(tb.argU32(0)); });
-    reg("HPurge",          [](PPCToolbox& tb) { tb.mem_.hPurge(tb.argU32(0)); });
-    reg("HNoPurge",        [](PPCToolbox& tb) { tb.mem_.hNoPurge(tb.argU32(0)); });
+    reg("HPurge",          [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        if (!MemHelper::validHandle(h)) { MemHelper::setNilErr(tb); return; }
+        tb.mem_.hPurge(h);
+    });
+    reg("HNoPurge",        [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        if (!MemHelper::validHandle(h)) { MemHelper::setNilErr(tb); return; }
+        tb.mem_.hNoPurge(h);
+    });
     reg("EmptyHandle",     [](PPCToolbox& tb) { tb.mem_.emptyHandle(tb.argU32(0)); });
-    reg("MoveHHi",         [](PPCToolbox& tb) { tb.mem_.moveHHi(tb.argU32(0)); });
-    reg("HGetState",       [](PPCToolbox& tb) { tb.retI32(static_cast<int8_t>(tb.mem_.hGetState(tb.argU32(0)))); });
-    reg("HSetState",       [](PPCToolbox& tb) { tb.mem_.hSetState(tb.argU32(0), static_cast<uint8_t>(tb.argU32(1))); });
-    reg("BlockMove",       [](PPCToolbox& tb) { tb.mem_.blockMove(tb.argU32(0), tb.argU32(1), tb.argU32(2)); });
-    reg("BlockMoveData",   [](PPCToolbox& tb) { tb.mem_.blockMove(tb.argU32(0), tb.argU32(1), tb.argU32(2)); });
+    reg("MoveHHi",         [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        if (!MemHelper::validHandle(h)) { MemHelper::setNilErr(tb); return; }
+        tb.mem_.moveHHi(h);
+    });
+    reg("HGetState",       [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        if (!MemHelper::validHandle(h)) { MemHelper::setNilErr(tb); tb.retI32(-109); return; }
+        tb.mem_.setMemErr(0);
+        tb.mem_.write16(lm::MemErr, 0u);
+        tb.retI32(static_cast<int8_t>(tb.mem_.hGetState(h)));
+    });
+    reg("HSetState",       [](PPCToolbox& tb) {
+        uint32_t h = tb.argU32(0);
+        if (!MemHelper::validHandle(h)) { MemHelper::setNilErr(tb); return; }
+        tb.mem_.hSetState(h, static_cast<uint8_t>(tb.argU32(1)));
+    });
+    reg("BlockMove",             [](PPCToolbox& tb) { MemHelper::safeBlockMove(tb); });
+    reg("BlockMoveData",         [](PPCToolbox& tb) { MemHelper::safeBlockMove(tb); });
+    reg("BlockMoveUncached",     [](PPCToolbox& tb) { MemHelper::safeBlockMove(tb); });
+    reg("BlockMoveDataUncached", [](PPCToolbox& tb) { MemHelper::safeBlockMove(tb); });
     reg("FreeMem",         [](PPCToolbox& tb) { tb.retU32(tb.mem_.freeMem()); });
     reg("MaxBlock",        [](PPCToolbox& tb) { tb.retU32(tb.mem_.maxBlock()); });
     reg("CompactMem",      [](PPCToolbox& tb) { tb.retU32(tb.mem_.compactMem(tb.argU32(0))); });
@@ -5289,17 +5400,56 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         }
     });
     reg("InsertMenuItem", [](PPCToolbox& tb) {
-        uint32_t h = tb.argU32(0); std::string txt = tb.mem_.readPString(tb.argU32(1)); int16_t after = tb.argI16(2);
-        for (auto& m : tb.menus_) {
-            if (m.handle == h) {
-                PPCMenuItem it; it.text = txt;
-                size_t pos = std::min<size_t>(std::max<int16_t>(0, after), m.items.size());
-                m.items.insert(m.items.begin() + static_cast<ptrdiff_t>(pos), it);
-                break;
+        if (auto* m = tb.findMenuByHandle(tb.argU32(0))) {
+            tb.insertMenuItemsSpec(*m, tb.mem_.readPString(tb.argU32(1)), tb.argI16(2));
+        }
+    });
+    reg("InsMenuItem", handlerTable_["InsertMenuItem"]);
+    reg("DeleteMenuItem", [](PPCToolbox& tb) {
+        if (auto* m = tb.findMenuByHandle(tb.argU32(0))) {
+            int16_t idx = tb.argI16(1);
+            if (idx >= 1 && static_cast<size_t>(idx) <= m->items.size()) {
+                m->items.erase(m->items.begin() + static_cast<ptrdiff_t>(idx - 1));
             }
         }
     });
-    reg("SetItemStyle",        [](PPCToolbox&) {});
+    reg("DelMenuItem", handlerTable_["DeleteMenuItem"]);
+    reg("SetItemStyle", [](PPCToolbox& tb) {
+        if (auto* m = tb.findMenuByHandle(tb.argU32(0))) {
+            int16_t idx = tb.argI16(1);
+            if (idx >= 1 && static_cast<size_t>(idx) <= m->items.size()) {
+                m->items[static_cast<size_t>(idx - 1)].style = static_cast<uint8_t>(tb.argU32(2) & 0xFFu);
+            }
+        }
+    });
+    reg("GetItemStyle", [](PPCToolbox& tb) {
+        uint8_t st = 0;
+        if (auto* m = tb.findMenuByHandle(tb.argU32(0))) {
+            int16_t idx = tb.argI16(1);
+            if (idx >= 1 && static_cast<size_t>(idx) <= m->items.size()) {
+                st = m->items[static_cast<size_t>(idx - 1)].style;
+            }
+        }
+        if (tb.argU32(2)) tb.mem_.write8(tb.argU32(2), st);
+    });
+    reg("SetItemIcon", [](PPCToolbox& tb) {
+        if (auto* m = tb.findMenuByHandle(tb.argU32(0))) {
+            int16_t idx = tb.argI16(1);
+            if (idx >= 1 && static_cast<size_t>(idx) <= m->items.size()) {
+                m->items[static_cast<size_t>(idx - 1)].icon = static_cast<uint8_t>(tb.argU32(2) & 0xFFu);
+            }
+        }
+    });
+    reg("GetItemIcon", [](PPCToolbox& tb) {
+        uint8_t ic = 0;
+        if (auto* m = tb.findMenuByHandle(tb.argU32(0))) {
+            int16_t idx = tb.argI16(1);
+            if (idx >= 1 && static_cast<size_t>(idx) <= m->items.size()) {
+                ic = m->items[static_cast<size_t>(idx - 1)].icon;
+            }
+        }
+        if (tb.argU32(2)) tb.mem_.write16(tb.argU32(2), static_cast<uint16_t>(ic) << 8);
+    });
     reg("PopUpMenuSelect",     [](PPCToolbox& tb) { tb.handlePopUpMenuSelect(); });
     reg("HMGetHelpMenuHandle", [](PPCToolbox& tb) { if (tb.argU32(0)) tb.mem_.write32(tb.argU32(0), 0u); tb.retI16(-850); });
     reg("OpenDeskAcc",         [](PPCToolbox& tb) { tb.retI16(0); });
@@ -6962,8 +7112,17 @@ void PPCToolbox::registerInterfaceLibHandlers() {
             }
         }
     });
-    reg("AppendResMenu",[](PPCToolbox&) {});
-    reg("AddResMenu",   [](PPCToolbox&) {});
+    reg("AppendResMenu", [](PPCToolbox& tb) {
+        if (auto* m = tb.findMenuByHandle(tb.argU32(0))) {
+            tb.appendResMenuItems(*m, tb.argU32(1), static_cast<int16_t>(m->items.size()));
+        }
+    });
+    reg("AddResMenu", handlerTable_["AppendResMenu"]);
+    reg("InsertResMenu", [](PPCToolbox& tb) {
+        if (auto* m = tb.findMenuByHandle(tb.argU32(0))) {
+            tb.appendResMenuItems(*m, tb.argU32(1), tb.argI16(2));
+        }
+    });
     reg("GetNewMBar", [](PPCToolbox& tb) {
         int16_t id = tb.argI16(0);
         uint32_t h = tb.mem_.newHandle(64u, true);
@@ -19232,6 +19391,806 @@ bool buildSynthPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc) 
 
     if (!a.resolve()) return false;
     return packageSimplePPCApp("Synth & Oscilloscope (PPC)", a.code, data, imps, outDataFork, outRsrc);
+}
+
+// =============================================================================
+// Built-in PowerPC Conway's Life Lab (PPC): 96x64 Toroidal B3/S23 + Age Heatmap
+// =============================================================================
+bool buildLifePPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc) {
+    const std::vector<std::pair<const char*, uint8_t>> imps = {
+        {"InitGraf",        kPEFTVectorSymbol}, // 0
+        {"InitFonts",       kPEFTVectorSymbol}, // 1
+        {"InitWindows",     kPEFTVectorSymbol}, // 2
+        {"InitMenus",       kPEFTVectorSymbol}, // 3
+        {"InitCursor",      kPEFTVectorSymbol}, // 4
+        {"NewMenu",         kPEFTVectorSymbol}, // 5
+        {"AppendMenu",      kPEFTVectorSymbol}, // 6
+        {"InsertMenu",      kPEFTVectorSymbol}, // 7
+        {"DrawMenuBar",     kPEFTVectorSymbol}, // 8
+        {"MenuSelect",      kPEFTVectorSymbol}, // 9
+        {"MenuKey",         kPEFTVectorSymbol}, // 10
+        {"HiliteMenu",      kPEFTVectorSymbol}, // 11
+        {"NewCWindow",      kPEFTVectorSymbol}, // 12
+        {"SetPort",         kPEFTVectorSymbol}, // 13
+        {"SetRect",         kPEFTVectorSymbol}, // 14
+        {"EraseRect",       kPEFTVectorSymbol}, // 15
+        {"PaintRect",       kPEFTVectorSymbol}, // 16
+        {"FrameRect",       kPEFTVectorSymbol}, // 17
+        {"MoveTo",          kPEFTVectorSymbol}, // 18
+        {"LineTo",          kPEFTVectorSymbol}, // 19
+        {"RGBForeColor",    kPEFTVectorSymbol}, // 20
+        {"TextFont",        kPEFTVectorSymbol}, // 21
+        {"TextSize",        kPEFTVectorSymbol}, // 22
+        {"DrawString",      kPEFTVectorSymbol}, // 23
+        {"WaitNextEvent",   kPEFTVectorSymbol}, // 24
+        {"BeginUpdate",     kPEFTVectorSymbol}, // 25
+        {"EndUpdate",       kPEFTVectorSymbol}, // 26
+        {"FindWindow",      kPEFTVectorSymbol}, // 27
+        {"GlobalToLocal",   kPEFTVectorSymbol}, // 28
+        {"DragWindow",      kPEFTVectorSymbol}, // 29
+        {"TrackGoAway",     kPEFTVectorSymbol}, // 30
+        {"ExitToShell",     kPEFTVectorSymbol}, // 31
+        {"NewGWorld",       kPEFTVectorSymbol}, // 32
+        {"GetGWorldPixMap", kPEFTVectorSymbol}, // 33
+        {"GetPixBaseAddr",  kPEFTVectorSymbol}, // 34
+        {"CopyBits",        kPEFTVectorSymbol}, // 35
+        {"Microseconds",    kPEFTVectorSymbol}, // 36
+        {"sprintf",         kPEFTVectorSymbol}, // 37
+        {"strlen",          kPEFTVectorSymbol}, // 38
+        {"qd",              kPEFDataSymbol},    // 39
+    };
+    auto impOff = [](int idx) -> int16_t { return static_cast<int16_t>(8 + idx * 4); };
+
+    constexpr int16_t kGridW = 96;
+    constexpr int16_t kGridH = 64;
+    constexpr int16_t kCells = kGridW * kGridH; // 6144
+    constexpr int16_t kGwW   = kGridW * 3;      // 288 (2x2 lit + 1px gap)
+    constexpr int16_t kGwH   = kGridH * 3;      // 192
+    constexpr int16_t kWinW  = 592;
+    constexpr int16_t kWinH  = 436;
+    constexpr int16_t kCanX  = 8;
+    constexpr int16_t kCanY  = 34;
+    constexpr int16_t kCanW  = 576; // 96 * 6
+    constexpr int16_t kCanH  = 384; // 64 * 6
+
+    // ---- RTOC Data Layout (imports 8..167, all < 15000) ----
+    constexpr int16_t kBiasPos     = 168; // 2^52
+    constexpr int16_t kInsnPerGen  = 176; // 307200.0
+    constexpr int16_t kCurPreset   = 184; // 0..4
+    constexpr int16_t kPaused      = 188; // 0=running, 1=paused
+    constexpr int16_t kGen         = 192;
+    constexpr int16_t kPop         = 196;
+    constexpr int16_t kCurGrid     = 200; // 0=A, 1=B
+    constexpr int16_t kRngState    = 204;
+    constexpr int16_t kWinPtr      = 208;
+    constexpr int16_t kGwPtr       = 212;
+    constexpr int16_t kGwRowBytes  = 216;
+    constexpr int16_t kGwBase      = 220;
+    constexpr int16_t kOutWin      = 224;
+    constexpr int16_t kLastMipsDbl = 232;
+    constexpr int16_t kUs0         = 240;
+    constexpr int16_t kUs1         = 248;
+    constexpr int16_t kTmpDbl      = 256;
+    constexpr int16_t kEvt         = 264; // 16B
+    constexpr int16_t kRect        = 280; // 8B
+    constexpr int16_t kSrcRect     = 288; // 8B
+    constexpr int16_t kRGB         = 296; // 6B
+    constexpr int16_t kPt          = 304; // 4B
+    constexpr int16_t kCStr        = 312; // 80B
+    constexpr int16_t kPStr        = 392; // 84B
+
+    constexpr int16_t kStrTitle    = 480; // 32B Pascal
+    constexpr int16_t kStrApple    = 512;
+    constexpr int16_t kStrAppleIt  = 520;
+    constexpr int16_t kStrFile     = 552;
+    constexpr int16_t kStrFileIt   = 560;
+    constexpr int16_t kStrPat      = 576;
+    constexpr int16_t kStrPatIt    = 584; // 80B Pascal
+    constexpr int16_t kStrSim      = 664;
+    constexpr int16_t kStrSimIt    = 672; // 48B Pascal
+    constexpr int16_t kStrRule     = 720; // 24B Pascal
+    constexpr int16_t kStrHudFmt   = 744; // 64B C
+    constexpr int16_t kBtnStr      = 808; // 8 x 12B Pascal (96B)
+    constexpr int16_t kPresetNameC = 904; // 5 x 16B C (80B)
+    constexpr int16_t kStrRunC     = 984;
+    constexpr int16_t kStrPauseC   = 992;
+    constexpr int16_t kStrBtnPause = 1000;
+    constexpr int16_t kStrBtnRun   = 1008;
+    constexpr int16_t kPatGun      = 1024; // pairs (x,y), 0xFF end
+    constexpr int16_t kPatPulsar   = 1120;
+    constexpr int16_t kPatRPent    = 1248;
+    constexpr int16_t kPatAcorn    = 1280;
+    constexpr int16_t kColorLUT    = 1312; // 256 * 4 = 1024B -> 2336
+    constexpr int16_t kGridA       = 2336; // 6144B -> 8480
+    constexpr int16_t kGridB       = 8480; // 6144B -> 14624
+    constexpr int16_t kDataSize    = 14632;
+
+    std::vector<uint8_t> data(static_cast<size_t>(kDataSize), 0u);
+    auto putBE32 = [&](int16_t off, uint32_t v) {
+        data[off]     = static_cast<uint8_t>(v >> 24);
+        data[off + 1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        data[off + 2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        data[off + 3] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto putF64 = [&](int16_t off, double d) {
+        uint64_t u = 0; std::memcpy(&u, &d, 8);
+        putBE32(off, static_cast<uint32_t>(u >> 32));
+        putBE32(static_cast<int16_t>(off + 4), static_cast<uint32_t>(u & 0xFFFFFFFFu));
+    };
+    auto putPStr = [&](int16_t off, const std::string& s) {
+        data[off] = static_cast<uint8_t>(s.size());
+        std::memcpy(data.data() + off + 1, s.data(), s.size());
+    };
+    auto putCStr = [&](int16_t off, const std::string& s) {
+        std::memcpy(data.data() + off, s.data(), s.size());
+        data[off + static_cast<int16_t>(s.size())] = 0;
+    };
+    auto putPairs = [&](int16_t off, const std::vector<std::pair<int, int>>& pts, int ox, int oy) {
+        int16_t p = off;
+        for (const auto& [x, y] : pts) {
+            data[p++] = static_cast<uint8_t>(x + ox);
+            data[p++] = static_cast<uint8_t>(y + oy);
+        }
+        data[p++] = 0xFFu;
+        data[p++] = 0xFFu;
+    };
+
+    putF64(kBiasPos, 4503599627370496.0);
+    putF64(kInsnPerGen, 307200.0);
+    putF64(kLastMipsDbl, 0.0);
+    putBE32(kCurPreset, 0u);
+    putBE32(kPaused, 0u);
+    putBE32(kRngState, 0xC0FFEE42u);
+
+    putPStr(kStrTitle,   "Conway's Life Lab (PPC)");
+    putPStr(kStrApple,   "\x14");
+    putPStr(kStrAppleIt, "About Life (PPC)...");
+    putPStr(kStrFile,    "File");
+    putPStr(kStrFileIt,  "Quit/Q");
+    putPStr(kStrPat,     "Pattern");
+    putPStr(kStrPatIt,   "1: Glider Gun/1;2: Pulsar/2;3: R-Pentomino/3;4: Random Soup/4;5: Acorn/5");
+    putPStr(kStrSim,     "Sim");
+    putPStr(kStrSimIt,   "Pause or Resume/ ;Single Step/S;Clear/C");
+    putPStr(kStrRule,    "Rule B3/S23");
+    putCStr(kStrHudFmt,  "Gen:%u  Pop:%u  %s  %s  Rule B3/S23  %.0f MIPS");
+    static const char* const kBtns[8] = {"1:Gun", "2:Pulsar", "3:R-Pent", "4:Soup", "5:Acorn", "Pause", "Step", "Clear"};
+    for (int i = 0; i < 8; ++i) putPStr(static_cast<int16_t>(kBtnStr + i * 12), kBtns[i]);
+    static const char* const kPNames[5] = {"Glider Gun", "Pulsar", "R-Pentomino", "Random Soup", "Acorn"};
+    for (int i = 0; i < 5; ++i) putCStr(static_cast<int16_t>(kPresetNameC + i * 16), kPNames[i]);
+    putCStr(kStrRunC, "RUN");
+    putCStr(kStrPauseC, "PAUSE");
+    putPStr(kStrBtnPause, "Pause");
+    putPStr(kStrBtnRun, "Run");
+
+    // Gosper Glider Gun (36 cells)
+    putPairs(kPatGun, {
+        {0,4},{0,5},{1,4},{1,5},
+        {10,4},{10,5},{10,6},{11,3},{11,7},{12,2},{12,8},{13,2},{13,8},
+        {14,5},{15,3},{15,7},{16,4},{16,5},{16,6},{17,5},
+        {20,2},{20,3},{20,4},{21,2},{21,3},{21,4},{22,1},{22,5},
+        {24,0},{24,1},{24,5},{24,6},
+        {34,2},{34,3},{35,2},{35,3}
+    }, 8, 8);
+
+    // Pulsar (48 cells, period 3)
+    {
+        std::vector<std::pair<int, int>> pl;
+        static const int kO[3] = {2, 3, 4};
+        for (int k : kO) {
+            for (int sx : {-1, 1}) {
+                for (int sy : {-1, 1}) {
+                    pl.push_back({sx * k, sy * 1});
+                    pl.push_back({sx * k, sy * 6});
+                    pl.push_back({sx * 1, sy * k});
+                    pl.push_back({sx * 6, sy * k});
+                }
+            }
+        }
+        putPairs(kPatPulsar, pl, 48, 32);
+    }
+    putPairs(kPatRPent, {{1,0},{2,0},{0,1},{1,1},{1,2}}, 47, 30);
+    putPairs(kPatAcorn, {{1,0},{3,1},{0,2},{1,2},{4,2},{5,2},{6,2}}, 44, 30);
+
+    // 256-entry Cell-Age Color Heatmap LUT (0=charcoal dead, 1=spark cyan -> gold -> magenta)
+    auto lerpCol = [](uint8_t r0, uint8_t g0, uint8_t b0, uint8_t r1, uint8_t g1, uint8_t b1, float t) -> uint32_t {
+        uint8_t r = static_cast<uint8_t>(r0 + (r1 - r0) * t);
+        uint8_t g = static_cast<uint8_t>(g0 + (g1 - g0) * t);
+        uint8_t b = static_cast<uint8_t>(b0 + (b1 - b0) * t);
+        return (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | b;
+    };
+    putBE32(kColorLUT, 0x0010121Au); // dead cell charcoal
+    for (int age = 1; age < 256; ++age) {
+        uint32_t c;
+        if (age == 1)       c = 0x00A8FFFFu; // brand-new electric white-cyan spark
+        else if (age <= 7)  c = lerpCol(0x00, 0xE5, 0xFF, 0x20, 0xE8, 0x90, (age - 2) / 5.0f);
+        else if (age <= 19) c = lerpCol(0x60, 0xEA, 0x60, 0xFF, 0xD5, 0x40, (age - 8) / 11.0f);
+        else if (age <= 39) c = lerpCol(0xFF, 0xC4, 0x30, 0xFF, 0x52, 0x62, (age - 20) / 19.0f);
+        else                c = lerpCol(0xF0, 0x40, 0xD8, 0x98, 0x28, 0xE8, std::min(1.0f, (age - 40) / 60.0f));
+        putBE32(static_cast<int16_t>(kColorLUT + age * 4), c);
+    }
+
+    PPCAsm a;
+    auto lbzx = [&](uint32_t d, uint32_t ra, uint32_t rb) { a.emit((31u << 26) | (d << 21) | (ra << 16) | (rb << 11) | (87u << 1)); };
+    auto stwx = [&](uint32_t s, uint32_t ra, uint32_t rb) { a.emit((31u << 26) | (s << 21) | (ra << 16) | (rb << 11) | (151u << 1)); };
+    auto xor_ = [&](uint32_t ra, uint32_t s, uint32_t rb) { a.emit((31u << 26) | (s << 21) | (ra << 16) | (rb << 11) | (316u << 1)); };
+    auto mtlr0 = [&]() { a.emit((31u << 26) | (0u << 21) | (8u << 16) | (467u << 1)); };
+    auto i2d = [&](uint32_t fd, uint32_t rVal, uint32_t rScr) {
+        a.lis(rScr, 0x4330);
+        a.stw(rScr, kTmpDbl, 2);
+        a.stw(rVal, static_cast<int16_t>(kTmpDbl + 4), 2);
+        a.lfd(fd, kTmpDbl, 2);
+        a.lfd(0, kBiasPos, 2);
+        a.fsub(fd, fd, 0);
+    };
+    auto setRGB = [&](uint16_t r, uint16_t g, uint16_t b) {
+        a.li(0, static_cast<int16_t>(r)); a.sth(0, kRGB, 2);
+        a.li(0, static_cast<int16_t>(g)); a.sth(0, static_cast<int16_t>(kRGB + 2), 2);
+        a.li(0, static_cast<int16_t>(b)); a.sth(0, static_cast<int16_t>(kRGB + 4), 2);
+        a.addi(3, 2, kRGB);
+        a.callTVector(impOff(20)); // RGBForeColor
+    };
+    auto setRect = [&](int16_t l, int16_t t, int16_t r, int16_t b) {
+        a.addi(3, 2, kRect); a.li(4, l); a.li(5, t); a.li(6, r); a.li(7, b);
+        a.callTVector(impOff(14));
+    };
+    auto paintRect = [&](int16_t l, int16_t t, int16_t r, int16_t b) {
+        setRect(l, t, r, b); a.addi(3, 2, kRect); a.callTVector(impOff(16));
+    };
+    auto frameRect = [&](int16_t l, int16_t t, int16_t r, int16_t b) {
+        setRect(l, t, r, b); a.addi(3, 2, kRect); a.callTVector(impOff(17));
+    };
+
+    // =========================================================================
+    // main()
+    // =========================================================================
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -128, 1);
+    a.lwz(3, impOff(39), 2); a.addi(3, 3, 202);
+    a.callTVector(impOff(0));  // InitGraf
+    a.callTVector(impOff(1));  // InitFonts
+    a.callTVector(impOff(2));  // InitWindows
+    a.callTVector(impOff(3));  // InitMenus
+    a.callTVector(impOff(4));  // InitCursor
+
+    auto addMenu = [&](int16_t id, int16_t titleOff, int16_t itemsOff) {
+        a.li(3, id); a.addi(4, 2, titleOff); a.callTVector(impOff(5));
+        a.mr(14, 3);
+        a.mr(3, 14); a.addi(4, 2, itemsOff); a.callTVector(impOff(6));
+        a.mr(3, 14); a.li(4, 0); a.callTVector(impOff(7));
+    };
+    addMenu(1, kStrApple, kStrAppleIt);
+    addMenu(2, kStrFile,  kStrFileIt);
+    addMenu(3, kStrPat,   kStrPatIt);
+    addMenu(4, kStrSim,   kStrSimIt);
+    a.callTVector(impOff(8)); // DrawMenuBar
+
+    // 288 x 192 32-bit xRGB8888 offscreen GWorld
+    a.addi(3, 2, kSrcRect); a.li(4, 0); a.li(5, 0); a.li(6, kGwW); a.li(7, kGwH);
+    a.callTVector(impOff(14));
+    a.addi(3, 2, kGwPtr); a.li(4, 32); a.addi(5, 2, kSrcRect); a.li(6, 0); a.li(7, 0); a.li(8, 0);
+    a.callTVector(impOff(32)); // NewGWorld
+    a.lwz(3, kGwPtr, 2);
+    a.callTVector(impOff(33)); // GetGWorldPixMap
+    a.mr(14, 3);
+    a.lwz(4, 0, 14);
+    a.lhz(4, 4, 4);
+    a.andi_(4, 4, 0x3FFF);
+    a.stw(4, kGwRowBytes, 2);
+    a.mr(3, 14);
+    a.callTVector(impOff(34)); // GetPixBaseAddr
+    a.stw(3, kGwBase, 2);
+
+    // NewCWindow(0, {34,24,470,616}, title, true, 0, -1, true, 0)
+    setRect(24, 34, static_cast<int16_t>(24 + kWinW), static_cast<int16_t>(34 + kWinH));
+    a.li(3, 0); a.addi(4, 2, kRect); a.addi(5, 2, kStrTitle);
+    a.li(6, 1); a.li(7, 0); a.li(8, -1); a.li(9, 1); a.li(10, 0);
+    a.callTVector(impOff(12));
+    a.stw(3, kWinPtr, 2);
+    a.callTVector(impOff(13));
+
+    a.li(3, 0);
+    a.bl("load_preset");
+    a.bl("draw_ui");
+
+    // Event loop
+    a.label("ev_loop");
+    a.li(3, -1); a.addi(4, 2, kEvt); a.li(5, 1); a.li(6, 0);
+    a.callTVector(impOff(24)); // WaitNextEvent
+    a.cmpwi(3, 0);
+    a.beq("ev_idle");
+
+    a.lhz(3, kEvt, 2);
+    a.cmpwi(3, 1); a.beq("ev_mousedown");
+    a.cmpwi(3, 3); a.beq("ev_keydown");
+    a.cmpwi(3, 5); a.beq("ev_keydown");
+    a.cmpwi(3, 6); a.beq("ev_update");
+    a.b("ev_loop");
+
+    a.label("ev_idle");
+    a.lwz(3, kPaused, 2);
+    a.cmpwi(3, 0);
+    a.bne("ev_loop");
+    a.bl("step_life");
+    a.bl("draw_grid_and_hud");
+    a.b("ev_loop");
+
+    a.label("ev_update");
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(13));
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(25));
+    a.bl("draw_ui");
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(26));
+    a.b("ev_loop");
+
+    a.label("ev_mousedown");
+    a.lwz(3, static_cast<int16_t>(kEvt + 10), 2);
+    a.addi(4, 2, kOutWin);
+    a.callTVector(impOff(27));
+    a.cmpwi(3, 1); a.beq("md_menu");
+    a.cmpwi(3, 3); a.beq("md_content");
+    a.cmpwi(3, 4); a.beq("md_drag");
+    a.cmpwi(3, 6); a.beq("md_goaway");
+    a.b("ev_loop");
+
+    a.label("md_drag");
+    a.lwz(3, kOutWin, 2); a.lwz(4, static_cast<int16_t>(kEvt + 10), 2);
+    setRect(0, 20, 640, 480); a.addi(5, 2, kRect);
+    a.callTVector(impOff(29));
+    a.b("ev_loop");
+
+    a.label("md_goaway");
+    a.lwz(3, kOutWin, 2); a.lwz(4, static_cast<int16_t>(kEvt + 10), 2);
+    a.callTVector(impOff(30));
+    a.cmpwi(3, 0); a.bne("do_quit");
+    a.b("ev_loop");
+
+    a.label("md_menu");
+    a.lwz(3, static_cast<int16_t>(kEvt + 10), 2);
+    a.callTVector(impOff(9));
+    a.bl("handle_menu");
+    a.b("ev_loop");
+
+    a.label("md_content");
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(13));
+    a.lwz(3, static_cast<int16_t>(kEvt + 10), 2);
+    a.stw(3, kPt, 2);
+    a.addi(3, 2, kPt);
+    a.callTVector(impOff(28));
+    a.lha(14, kPt, 2);
+    a.lha(15, static_cast<int16_t>(kPt + 2), 2);
+
+    a.cmpwi(14, 5); a.blt("md_chk_grid");
+    a.cmpwi(14, 24); a.bgt("md_chk_grid");
+    static const int16_t kBL[8] = {8, 66, 130, 196, 254, 324, 386, 432};
+    static const int16_t kBR[8] = {62, 126, 192, 250, 314, 382, 428, 478};
+    for (int i = 0; i < 8; ++i) {
+        std::string nxt = "md_nb" + std::to_string(i);
+        a.cmpwi(15, kBL[i]); a.blt(nxt);
+        a.cmpwi(15, kBR[i]); a.bgt(nxt);
+        if (i < 5) {
+            a.li(3, static_cast<int16_t>(i));
+            a.bl("load_preset");
+            a.bl("draw_ui");
+        } else if (i == 5) {
+            a.bl("toggle_pause");
+        } else if (i == 6) {
+            a.bl("step_life");
+            a.bl("draw_grid_and_hud");
+        } else {
+            a.bl("clear_grid");
+            a.bl("draw_grid_and_hud");
+        }
+        a.b("ev_loop");
+        a.label(nxt);
+    }
+    a.b("ev_loop");
+
+    a.label("md_chk_grid");
+    a.cmpwi(14, kCanY); a.blt("ev_loop");
+    a.cmpwi(14, static_cast<int16_t>(kCanY + kCanH)); a.bge("ev_loop");
+    a.cmpwi(15, kCanX); a.blt("ev_loop");
+    a.cmpwi(15, static_cast<int16_t>(kCanX + kCanW)); a.bge("ev_loop");
+    a.addi(15, 15, static_cast<int16_t>(-kCanX));
+    a.addi(14, 14, static_cast<int16_t>(-kCanY));
+    a.li(4, 6);
+    a.divw(15, 15, 4);
+    a.divw(14, 14, 4);
+    a.mulli(14, 14, kGridW);
+    a.add(14, 14, 15);
+    a.lwz(3, kCurGrid, 2);
+    a.cmpwi(3, 0); a.bne("md_g1");
+    a.addi(4, 2, kGridA); a.b("md_gtog");
+    a.label("md_g1"); a.addi(4, 2, kGridB);
+    a.label("md_gtog");
+    lbzx(5, 4, 14);
+    a.lwz(6, kPop, 2);
+    a.cmpwi(5, 0); a.bne("md_kill");
+    a.li(5, 1); a.addi(6, 6, 1); a.b("md_gst");
+    a.label("md_kill");
+    a.li(5, 0); a.addi(6, 6, -1);
+    a.label("md_gst");
+    a.stbx(5, 4, 14);
+    a.stw(6, kPop, 2);
+    a.bl("draw_grid_and_hud");
+    a.b("ev_loop");
+
+    a.label("ev_keydown");
+    a.lwz(14, static_cast<int16_t>(kEvt + 2), 2);
+    a.andi_(14, 14, 0xFF);
+    a.lhz(15, static_cast<int16_t>(kEvt + 14), 2);
+    a.andi_(15, 15, 0x0100);
+    a.cmpwi(15, 0); a.beq("kd_plain");
+    a.mr(3, 14); a.callTVector(impOff(10));
+    a.bl("handle_menu");
+    a.b("ev_loop");
+
+    a.label("kd_plain");
+    a.cmpwi(14, 'q'); a.beq("do_quit");
+    a.cmpwi(14, 'Q'); a.beq("do_quit");
+    a.cmpwi(14, 27);  a.beq("do_quit");
+    a.cmpwi(14, ' '); a.beq("kd_pause");
+    a.cmpwi(14, 's'); a.beq("kd_step");
+    a.cmpwi(14, 'S'); a.beq("kd_step");
+    a.cmpwi(14, 'c'); a.beq("kd_clear");
+    a.cmpwi(14, 'C'); a.beq("kd_clear");
+    for (int i = 0; i < 5; ++i) {
+        a.cmpwi(14, static_cast<int16_t>('1' + i));
+        a.beq("kd_p" + std::to_string(i));
+    }
+    a.b("ev_loop");
+
+    a.label("kd_pause"); a.bl("toggle_pause"); a.b("ev_loop");
+    a.label("kd_step");  a.bl("step_life"); a.bl("draw_grid_and_hud"); a.b("ev_loop");
+    a.label("kd_clear"); a.bl("clear_grid"); a.bl("draw_grid_and_hud"); a.b("ev_loop");
+    for (int i = 0; i < 5; ++i) {
+        a.label("kd_p" + std::to_string(i));
+        a.li(3, static_cast<int16_t>(i));
+        a.bl("load_preset");
+        a.bl("draw_ui");
+        a.b("ev_loop");
+    }
+
+    a.label("toggle_pause");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.lwz(3, kPaused, 2);
+    a.cmpwi(3, 0); a.bne("tp_unpause");
+    a.li(3, 1); a.b("tp_store");
+    a.label("tp_unpause"); a.li(3, 0);
+    a.label("tp_store"); a.stw(3, kPaused, 2);
+    a.bl("draw_ui");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("handle_menu");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.srwi16(14, 3); a.andi_(15, 3, 0xFFFF);
+    a.cmpwi(14, 2); a.bne("hm_pat");
+    a.cmpwi(15, 1); a.beq("do_quit");
+    a.b("hm_done");
+    a.label("hm_pat");
+    a.cmpwi(14, 3); a.bne("hm_sim");
+    a.cmpwi(15, 1); a.blt("hm_done");
+    a.cmpwi(15, 5); a.bgt("hm_done");
+    a.addi(3, 15, -1); a.bl("load_preset"); a.bl("draw_ui");
+    a.b("hm_done");
+    a.label("hm_sim");
+    a.cmpwi(14, 4); a.bne("hm_done");
+    a.cmpwi(15, 1); a.beq("hms_p");
+    a.cmpwi(15, 2); a.beq("hms_s");
+    a.cmpwi(15, 3); a.beq("hms_c");
+    a.b("hm_done");
+    a.label("hms_p"); a.bl("toggle_pause"); a.b("hm_done");
+    a.label("hms_s"); a.bl("step_life"); a.bl("draw_grid_and_hud"); a.b("hm_done");
+    a.label("hms_c"); a.bl("clear_grid"); a.bl("draw_grid_and_hud");
+    a.label("hm_done");
+    a.li(3, 0); a.callTVector(impOff(11));
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    a.label("do_quit");
+    a.callTVector(impOff(31));
+    a.addi(1, 1, 128); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // =========================================================================
+    // clear_grid()
+    // =========================================================================
+    a.label("clear_grid");
+    a.li(3, 0); a.li(4, 0);
+    a.addi(5, 2, kGridA);
+    a.addi(6, 2, kGridB);
+    a.label("cg_loop");
+    a.stbx(4, 5, 3);
+    a.stbx(4, 6, 3);
+    a.addi(3, 3, 1);
+    a.cmpwi(3, kCells);
+    a.blt("cg_loop");
+    a.stw(4, kGen, 2);
+    a.stw(4, kPop, 2);
+    a.stw(4, kCurGrid, 2);
+    a.blr();
+
+    // =========================================================================
+    // load_preset(r3 = 0..4)
+    // =========================================================================
+    a.label("load_preset");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.stw(3, kCurPreset, 2);
+    a.bl("clear_grid");
+    a.lwz(3, kCurPreset, 2);
+    a.cmpwi(3, 3); a.beq("lp_soup");
+    a.cmpwi(3, 0); a.beq("lp_p0");
+    a.cmpwi(3, 1); a.beq("lp_p1");
+    a.cmpwi(3, 2); a.beq("lp_p2");
+    a.addi(4, 2, kPatAcorn); a.b("lp_pairs");
+    a.label("lp_p0"); a.addi(4, 2, kPatGun); a.b("lp_pairs");
+    a.label("lp_p1"); a.addi(4, 2, kPatPulsar); a.b("lp_pairs");
+    a.label("lp_p2"); a.addi(4, 2, kPatRPent);
+    a.label("lp_pairs");
+    a.addi(5, 2, kGridA);
+    a.li(6, 0);
+    a.label("lp_loop");
+    a.lbz(7, 0, 4);
+    a.cmpwi(7, 0xFF); a.beq("lp_done");
+    a.lbz(8, 1, 4);
+    a.mulli(8, 8, kGridW);
+    a.add(8, 8, 7);
+    a.li(9, 1);
+    a.stbx(9, 5, 8);
+    a.addi(6, 6, 1);
+    a.addi(4, 4, 2);
+    a.b("lp_loop");
+
+    a.label("lp_soup");
+    a.addi(5, 2, kGridA);
+    a.lwz(7, kRngState, 2);
+    a.li(6, 0); a.li(8, 0);
+    a.label("lps_loop");
+    a.slwi(9, 7, 13); xor_(7, 7, 9);
+    a.srwi(9, 7, 17); xor_(7, 7, 9);
+    a.slwi(9, 7, 5);  xor_(7, 7, 9);
+    a.andi_(9, 7, 3);
+    a.cmpwi(9, 0); a.bne("lps_next");
+    a.li(9, 1); a.stbx(9, 5, 8); a.addi(6, 6, 1);
+    a.label("lps_next");
+    a.addi(8, 8, 1);
+    a.cmpwi(8, kCells); a.blt("lps_loop");
+    a.stw(7, kRngState, 2);
+
+    a.label("lp_done");
+    a.stw(6, kPop, 2);
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // =========================================================================
+    // step_life(): toroidal B3/S23 with age increment (1..255)
+    // =========================================================================
+    a.label("step_life");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    a.addi(3, 2, kUs0); a.callTVector(impOff(36));
+
+    a.lwz(3, kCurGrid, 2);
+    a.cmpwi(3, 0); a.bne("sl_b2a");
+    a.addi(14, 2, kGridA); a.addi(15, 2, kGridB); a.li(3, 1); a.b("sl_go");
+    a.label("sl_b2a");
+    a.addi(14, 2, kGridB); a.addi(15, 2, kGridA); a.li(3, 0);
+    a.label("sl_go");
+    a.stw(3, kCurGrid, 2);
+    a.li(18, 0);
+    a.li(16, 0);
+
+    a.label("sl_y");
+    a.addi(19, 16, -1); a.cmpwi(19, 0); a.bge("sl_ym_ok"); a.li(19, static_cast<int16_t>(kGridH - 1));
+    a.label("sl_ym_ok");
+    a.addi(21, 16, 1);  a.cmpwi(21, kGridH); a.blt("sl_yp_ok"); a.li(21, 0);
+    a.label("sl_yp_ok");
+    a.mulli(19, 19, kGridW);
+    a.mulli(20, 16, kGridW);
+    a.mulli(21, 21, kGridW);
+
+    a.li(17, 0);
+    a.label("sl_x");
+    a.addi(22, 17, -1); a.cmpwi(22, 0); a.bge("sl_xm_ok"); a.li(22, static_cast<int16_t>(kGridW - 1));
+    a.label("sl_xm_ok");
+    a.addi(23, 17, 1);  a.cmpwi(23, kGridW); a.blt("sl_xp_ok"); a.li(23, 0);
+    a.label("sl_xp_ok");
+
+    a.li(24, 0);
+    auto addNb = [&](uint32_t rRow, uint32_t rCol) {
+        std::string lbl = "nb_skip_" + std::to_string(a.code.size());
+        a.add(3, rRow, rCol); lbzx(4, 14, 3);
+        a.cmpwi(4, 0); a.beq(lbl);
+        a.addi(24, 24, 1);
+        a.label(lbl);
+    };
+    addNb(19, 22); addNb(19, 17); addNb(19, 23);
+    addNb(20, 22);                addNb(20, 23);
+    addNb(21, 22); addNb(21, 17); addNb(21, 23);
+
+    a.add(3, 20, 17);
+    lbzx(25, 14, 3);
+    a.li(4, 0);
+    a.cmpwi(25, 0); a.bne("sl_alive");
+    a.cmpwi(24, 3); a.bne("sl_write");
+    a.li(4, 1); a.addi(18, 18, 1); a.b("sl_write");
+    a.label("sl_alive");
+    a.cmpwi(24, 2); a.beq("sl_surv");
+    a.cmpwi(24, 3); a.bne("sl_write");
+    a.label("sl_surv");
+    a.addi(4, 25, 1);
+    a.cmpwi(4, 255); a.ble("sl_age_ok"); a.li(4, 255);
+    a.label("sl_age_ok");
+    a.addi(18, 18, 1);
+    a.label("sl_write");
+    a.stbx(4, 15, 3);
+
+    a.addi(17, 17, 1);
+    a.cmpwi(17, kGridW); a.blt("sl_x");
+    a.addi(16, 16, 1);
+    a.cmpwi(16, kGridH); a.blt("sl_y");
+
+    a.stw(18, kPop, 2);
+    a.lwz(3, kGen, 2); a.addi(3, 3, 1); a.stw(3, kGen, 2);
+
+    a.addi(3, 2, kUs1); a.callTVector(impOff(36));
+    a.lwz(3, static_cast<int16_t>(kUs0 + 4), 2);
+    a.lwz(4, static_cast<int16_t>(kUs1 + 4), 2);
+    a.subf(3, 3, 4);
+    a.cmpwi(3, 1); a.bge("sl_us_ok"); a.li(3, 1);
+    a.label("sl_us_ok");
+    i2d(1, 3, 5);
+    a.lfd(0, kInsnPerGen, 2);
+    a.fdiv(1, 0, 1);
+    a.stfd(1, kLastMipsDbl, 2);
+
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // =========================================================================
+    // draw_grid_and_hud()
+    // =========================================================================
+    a.label("draw_grid_and_hud");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+
+    a.lwz(3, kCurGrid, 2);
+    a.cmpwi(3, 0); a.bne("dg_b");
+    a.addi(14, 2, kGridA); a.b("dg_go");
+    a.label("dg_b"); a.addi(14, 2, kGridB);
+    a.label("dg_go");
+    a.lwz(15, kGwBase, 2);
+    a.lwz(16, kGwRowBytes, 2);
+    a.addi(17, 2, kColorLUT);
+    a.lis(18, 0x001B); a.ori(18, 18, 0x1F2E);
+
+    a.li(19, 0);
+    a.label("dg_y");
+    a.mulli(20, 19, 3);
+    a.mr(22, 15);
+    a.li(3, 0);
+    a.cmpwi(20, 0); a.beq("dg_rp_ok");
+    a.label("dg_rp_mul");
+    a.add(22, 22, 16); a.addi(3, 3, 1); a.cmpw(3, 20); a.blt("dg_rp_mul");
+    a.label("dg_rp_ok");
+    a.add(23, 22, 16);
+    a.add(24, 23, 16);
+    a.mulli(21, 19, kGridW);
+
+    a.li(25, 0);
+    a.label("dg_x");
+    a.add(3, 21, 25);
+    lbzx(4, 14, 3);
+    a.slwi(4, 4, 2);
+    a.lwzx(5, 17, 4);
+    a.mulli(6, 25, 12);
+    stwx(5, 22, 6);
+    stwx(5, 23, 6);
+    stwx(18, 24, 6);
+    a.addi(7, 6, 4);
+    stwx(5, 22, 7);
+    stwx(5, 23, 7);
+    stwx(18, 24, 7);
+    a.addi(7, 6, 8);
+    stwx(18, 22, 7);
+    stwx(18, 23, 7);
+    stwx(18, 24, 7);
+
+    a.addi(25, 25, 1);
+    a.cmpwi(25, kGridW); a.blt("dg_x");
+    a.addi(19, 19, 1);
+    a.cmpwi(19, kGridH); a.blt("dg_y");
+
+    a.lwz(3, kWinPtr, 2); a.callTVector(impOff(13));
+    setRect(kCanX, kCanY, static_cast<int16_t>(kCanX + kCanW), static_cast<int16_t>(kCanY + kCanH));
+    a.lwz(3, kGwPtr, 2); a.addi(3, 3, 2);
+    a.lwz(4, kWinPtr, 2); a.addi(4, 4, 2);
+    a.addi(5, 2, kSrcRect); a.addi(6, 2, kRect);
+    a.li(7, 0); a.li(8, 0);
+    a.callTVector(impOff(35)); // CopyBits
+
+    setRGB(0x1A00, 0x1E00, 0x2800);
+    paintRect(0, 418, kWinW, kWinH);
+    a.addi(3, 2, kCStr);
+    a.addi(4, 2, kStrHudFmt);
+    a.lwz(5, kGen, 2);
+    a.lwz(6, kPop, 2);
+    a.lwz(7, kCurPreset, 2); a.slwi(7, 7, 4); a.addi(8, 2, kPresetNameC); a.add(7, 8, 7);
+    a.lwz(8, kPaused, 2);
+    a.cmpwi(8, 0); a.bne("hud_p");
+    a.addi(8, 2, kStrRunC); a.b("hud_f");
+    a.label("hud_p"); a.addi(8, 2, kStrPauseC);
+    a.label("hud_f");
+    a.lfd(1, kLastMipsDbl, 2);
+    a.callTVector(impOff(37));
+
+    a.addi(3, 2, kCStr); a.callTVector(impOff(38));
+    a.cmpwi(3, 76); a.ble("hc_ok"); a.li(3, 76);
+    a.label("hc_ok");
+    a.stb(3, kPStr, 2);
+    a.li(4, 0); a.addi(5, 2, kCStr); a.addi(6, 2, static_cast<int16_t>(kPStr + 1));
+    a.label("hc_cp");
+    a.cmpw(4, 3); a.bge("hc_dr");
+    a.add(7, 5, 4); a.lbz(8, 0, 7); a.stbx(8, 6, 4);
+    a.addi(4, 4, 1); a.b("hc_cp");
+    a.label("hc_dr");
+    a.li(3, 3); a.callTVector(impOff(21));
+    a.li(3, 10); a.callTVector(impOff(22));
+    setRGB(0xA000, 0xF000, 0xFF00);
+    a.li(3, 10); a.li(4, 431); a.callTVector(impOff(18));
+    a.addi(3, 2, kPStr); a.callTVector(impOff(23));
+
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    // =========================================================================
+    // draw_ui()
+    // =========================================================================
+    a.label("draw_ui");
+    a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -64, 1);
+    setRGB(0x2200, 0x2600, 0x3000);
+    paintRect(0, 0, kWinW, kWinH);
+    a.li(3, 3); a.callTVector(impOff(21));
+    a.li(3, 10); a.callTVector(impOff(22));
+
+    a.lwz(18, kCurPreset, 2);
+    for (int i = 0; i < 8; ++i) {
+        if (i < 5) {
+            std::string offLbl = "lb_off" + std::to_string(i);
+            std::string txtLbl = "lb_txt" + std::to_string(i);
+            a.cmpwi(18, static_cast<int16_t>(i)); a.bne(offLbl);
+            setRGB(0x0000, 0xAF00, 0xDC00);
+            paintRect(kBL[i], 5, kBR[i], 24);
+            setRGB(0x0800, 0x1000, 0x1800);
+            a.b(txtLbl);
+            a.label(offLbl);
+            setRGB(0x3600, 0x3D00, 0x4E00);
+            paintRect(kBL[i], 5, kBR[i], 24);
+            setRGB(0xE800, 0xEE00, 0xF800);
+            a.label(txtLbl);
+            a.li(3, static_cast<int16_t>(kBL[i] + 7)); a.li(4, 18); a.callTVector(impOff(18));
+            a.addi(3, 2, static_cast<int16_t>(kBtnStr + i * 12)); a.callTVector(impOff(23));
+        } else {
+            setRGB(0x3A00, 0x3400, 0x4C00);
+            paintRect(kBL[i], 5, kBR[i], 24);
+            setRGB(0xFF00, 0xE600, 0x9000);
+            a.li(3, static_cast<int16_t>(kBL[i] + 8)); a.li(4, 18); a.callTVector(impOff(18));
+            if (i == 5) {
+                a.lwz(3, kPaused, 2); a.cmpwi(3, 0); a.bne("lb_run");
+                a.addi(3, 2, kStrBtnPause); a.b("lb_pdr");
+                a.label("lb_run"); a.addi(3, 2, kStrBtnRun);
+                a.label("lb_pdr"); a.callTVector(impOff(23));
+            } else {
+                a.addi(3, 2, static_cast<int16_t>(kBtnStr + i * 12)); a.callTVector(impOff(23));
+            }
+        }
+        setRGB(0x5A00, 0x6600, 0x7E00);
+        frameRect(kBL[i], 5, kBR[i], 24);
+    }
+
+    setRGB(0x8800, 0xE000, 0xF500);
+    a.li(3, 494); a.li(4, 18); a.callTVector(impOff(18));
+    a.addi(3, 2, kStrRule); a.callTVector(impOff(23));
+
+    setRGB(0x3800, 0x4200, 0x5800);
+    frameRect(static_cast<int16_t>(kCanX - 1), static_cast<int16_t>(kCanY - 1),
+              static_cast<int16_t>(kCanX + kCanW + 1), static_cast<int16_t>(kCanY + kCanH + 1));
+
+    a.bl("draw_grid_and_hud");
+    a.addi(1, 1, 64); a.lwz(0, 8, 1); mtlr0(); a.blr();
+
+    if (!a.resolve()) return false;
+    return packageSimplePPCApp("Conway's Life Lab (PPC)", a.code, data, imps, outDataFork, outRsrc);
 }
 
 } // namespace mac

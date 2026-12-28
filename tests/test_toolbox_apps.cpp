@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <set>
 #include <thread>
 #include <vector>
 #if !defined(_WIN32)
@@ -8067,6 +8068,307 @@ TEST(ToolboxAppsTest, MacWeb68kLiveCssCursorAtTrap0xAE10) {
     for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
     EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
     EXPECT_FALSE(tb.isAppRunning());
+}
+
+TEST(ToolboxAppsTest, ListManagerLSearchGuestComparatorSelectionAndAutoScroll68k) {
+    // Verifies Sprint 19 List Manager (0xA9E7 _Pack0):
+    // LNew, LAddRow, LSetCell, LAddToCell, LGetCell, default LSearch,
+    // LSearch with guest 68k ListSearchUPP comparator, LSetSelect, LGetSelect, LAutoScroll, LDispose.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t RV = -100, DB = -112, LH = -116, CELL1 = -120, CELL2 = -124, CELL3 = -128;
+    constexpr int16_t GLEN = -130, F1 = -132, F2 = -134, F3 = -136, SCR = -138;
+    constexpr int16_t GBUF = -180;
+
+    M68kAsm a;
+    auto pack0 = [&](uint16_t sel) { a.moveW_imm_to_sp(static_cast<int16_t>(sel)); a.trap(0xA9E7); };
+    a.pea_a5(-4); a.trap(0xA86E);
+    a.trap(0xA912);
+
+    // LNew(rView={0,0,28,120}, dataBounds={0,0,2,2}, cSize={16,60}, proc=0, win=0, draw=0, grow=0, sH=0, sV=1)
+    a.moveW_imm_a5(0, RV + 0); a.moveW_imm_a5(0, RV + 2); a.moveW_imm_a5(28, RV + 4); a.moveW_imm_a5(120, RV + 6);
+    a.moveW_imm_a5(0, DB + 0); a.moveW_imm_a5(0, DB + 2); a.moveW_imm_a5(2, DB + 4);  a.moveW_imm_a5(2, DB + 6);
+    a.clrL_to_sp(); a.pea_a5(RV); a.pea_a5(DB); a.moveL_imm_to_sp((16u << 16) | 60u);
+    a.clrW_to_sp(); a.clrL_to_sp(); a.clrW_to_sp(); a.clrW_to_sp(); a.clrW_to_sp(); a.moveW_imm_to_sp(0x0100);
+    pack0(0x0044); a.moveL_from_sp(6); a.moveL_d_a5(6, LH); // D6 = lHandle
+
+    // LAddRow(2, 2, lh) -> 4 rows total
+    a.clrW_to_sp(); a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(2); a.moveL_d_to_sp(6); pack0(0x0008); a.tstW_from_sp();
+
+    auto setCell = [&](int16_t r, int16_t c, const char* lbl, int16_t len) {
+        a.pea_pc(lbl); a.moveW_imm_to_sp(len);
+        a.moveL_imm_to_sp((static_cast<uint32_t>(static_cast<uint16_t>(r)) << 16) | static_cast<uint16_t>(c));
+        a.moveL_d_to_sp(6); pack0(0x0058);
+    };
+    setCell(0, 0, "c_a", 5); // Alpha
+    setCell(1, 0, "c_b", 4); // Beta
+    setCell(2, 0, "c_g", 5); // Gamma
+    setCell(3, 0, "c_d", 5); // Delta
+    // LAddToCell("!", 1, {2,0}, lh) -> "Gamma!"
+    a.pea_pc("c_bang"); a.moveW_imm_to_sp(1); a.moveL_imm_to_sp((2u << 16) | 0u); a.moveL_d_to_sp(6); pack0(0x000C);
+    // LGetCell(GBUF, &GLEN=16, {2,0}, lh)
+    a.moveW_imm_a5(16, GLEN);
+    a.pea_a5(GBUF); a.pea_a5(GLEN); a.moveL_imm_to_sp((2u << 16) | 0u); a.moveL_d_to_sp(6); pack0(0x0038);
+
+    // Default LSearch("Gamma!") -> {2,0}
+    a.moveL_imm_d(0, 0); a.moveL_d_a5(0, CELL1);
+    a.clrW_to_sp(); a.pea_pc("c_gb"); a.moveW_imm_to_sp(6); a.clrL_to_sp(); a.pea_a5(CELL1); a.moveL_d_to_sp(6);
+    pack0(0x0054); a.moveW_from_sp(0); a.moveW_d_a5(0, F1);
+
+    // Custom guest ListSearchUPP matching first byte: search "D" -> finds "Delta" at {3,0}!
+    a.moveL_imm_d(0, 0); a.moveL_d_a5(0, CELL2);
+    a.clrW_to_sp(); a.pea_pc("c_D"); a.moveW_imm_to_sp(1); a.pea_pc("my_lsearch"); a.pea_a5(CELL2); a.moveL_d_to_sp(6);
+    pack0(0x0054); a.moveW_from_sp(0); a.moveW_d_a5(0, F2);
+
+    // LSetSelect(true, {3,0}, lh) + LGetSelect(true, &CELL3={0,0}, lh) + LAutoScroll(lh)
+    a.moveW_imm_to_sp(0x0100); a.moveL_imm_to_sp((3u << 16) | 0u); a.moveL_d_to_sp(6); pack0(0x005C);
+    a.moveL_imm_d(0, 0); a.moveL_d_a5(0, CELL3);
+    a.clrW_to_sp(); a.moveW_imm_to_sp(0x0100); a.pea_a5(CELL3); a.moveL_d_to_sp(6);
+    pack0(0x003C); a.moveW_from_sp(0); a.moveW_d_a5(0, F3);
+    a.moveL_d_to_sp(6); pack0(0x0010); // LAutoScroll
+
+    // Read ListRec.visible.top (+24 of *lh -> row offset)
+    a.emit16(0x2046); // MOVEA.L D6,A0
+    a.emit16(0x2050); // MOVEA.L (A0),A0
+    a.emit16(0x3B68); a.emit16(24); a.emit16(static_cast<uint16_t>(SCR));
+
+    a.moveL_d_to_sp(6); pack0(0x0028); // LDispose
+    a.trap(0xA9F4);
+
+    // Pascal short my_lsearch(Ptr cellData, Ptr searchData, short cellLen, short searchLen)
+    // Stack: +0 ret(4), +4 searchLen(2), +6 cellLen(2), +8 searchData*(4), +12 cellData*(4), +16 result(2)
+    a.align2();
+    a.label("my_lsearch");
+    a.emit16(0x206F); a.emit16(12); // MOVEA.L 12(SP),A0 (cellData)
+    a.emit16(0x226F); a.emit16(8);  // MOVEA.L 8(SP),A1 (searchData)
+    a.emit16(0x1010);               // MOVE.B (A0),D0
+    a.emit16(0xB011);               // CMP.B (A1),D0
+    a.beq("ls_match");
+    a.emit16(0x3F7C); a.emit16(1); a.emit16(16); // MOVE.W #1,16(SP)
+    a.bra("ls_ret");
+    a.label("ls_match");
+    a.emit16(0x426F); a.emit16(16); // CLR.W 16(SP)
+    a.label("ls_ret");
+    a.emit16(0x205F);               // MOVEA.L (SP)+,A0
+    a.emit16(0xDEFC); a.emit16(12); // ADDA.W #12,SP
+    a.emit16(0x4ED0);               // JMP (A0)
+
+    a.align2();
+    a.label("c_a");    a.emitBytes("Alpha", 5); a.align2();
+    a.label("c_b");    a.emitBytes("Beta", 4); a.align2();
+    a.label("c_g");    a.emitBytes("Gamma", 5); a.align2();
+    a.label("c_d");    a.emitBytes("Delta", 5); a.align2();
+    a.label("c_bang"); a.emitBytes("!", 1); a.align2();
+    a.label("c_gb");   a.emitBytes("Gamma!", 6); a.align2();
+    a.label("c_D");    a.emitBytes("D", 1); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("ListMgrS19Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+    EXPECT_EQ(mem.read16(at(GLEN)), 6u);
+    char buf[7] = {};
+    mem.readBytes(at(GBUF), reinterpret_cast<uint8_t*>(buf), 6);
+    EXPECT_EQ(std::string(buf, 6), "Gamma!");
+    EXPECT_EQ(mem.read16(at(F1)), 0x0100u);
+    EXPECT_EQ(mem.readPoint(at(CELL1)).v, 2);
+    EXPECT_EQ(mem.readPoint(at(CELL1)).h, 0);
+    EXPECT_EQ(mem.read16(at(F2)), 0x0100u);
+    EXPECT_EQ(mem.readPoint(at(CELL2)).v, 3);
+    EXPECT_EQ(mem.readPoint(at(CELL2)).h, 0);
+    EXPECT_EQ(mem.read16(at(F3)), 0x0100u);
+    EXPECT_EQ(mem.readPoint(at(CELL3)).v, 3);
+    EXPECT_EQ(mem.readPoint(at(CELL3)).h, 0);
+    EXPECT_GE(static_cast<int16_t>(mem.read16(at(SCR))), 1);
+}
+
+TEST(ToolboxAppsTest, TextEditCalTextAutoViewPinScrollSelViewAndSelectors68k) {
+    // Verifies Sprint 19 TextEdit auto-scroll & layout:
+    // _TECalText (0xA9D0) nLines + lineStarts[], _TEAutoView (0xA813), _TESelView (0xA811),
+    // _TEPinScroll (0xA812), TEFeatureFlag (sel 0x000E), TEGetPoint (sel 0x0008), _TEGetOffset (0xA83C).
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t DEST = -100, VIEW = -112, HTE = -116;
+    constexpr int16_t NLINES = -120, LS0 = -122, LS1 = -124, LSN = -126;
+    constexpr int16_t PT0 = -132, OFF0 = -134, FF_PREV = -136, FF_NOW = -138;
+    constexpr int16_t TOP_SEL = -140, TOP_PIN_UP = -142, TOP_PIN_DN = -144;
+
+    const char* kTxt = "Line one\rLine two\rLine three\rLine four\rLine five";
+    const uint32_t kLen = static_cast<uint32_t>(std::strlen(kTxt));
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+    a.trap(0xA912);
+    a.trap(0xA9CC); // _TEInit
+
+    // TENew(dest={0,0,40,120}, view={0,0,28,120}) -> 2 visible 14px lines
+    a.moveW_imm_a5(0, DEST + 0); a.moveW_imm_a5(0, DEST + 2); a.moveW_imm_a5(40, DEST + 4); a.moveW_imm_a5(120, DEST + 6);
+    a.moveW_imm_a5(0, VIEW + 0); a.moveW_imm_a5(0, VIEW + 2); a.moveW_imm_a5(28, VIEW + 4); a.moveW_imm_a5(120, VIEW + 6);
+    a.clrL_to_sp(); a.pea_a5(DEST); a.pea_a5(VIEW); a.trap(0xA9D2); a.moveL_from_sp(6); a.moveL_d_a5(6, HTE);
+
+    // TESetText + TECalText
+    a.pea_pc("te_txt"); a.moveL_imm_to_sp(kLen); a.moveL_d_to_sp(6); a.trap(0xA9CF);
+    a.moveL_d_to_sp(6); a.trap(0xA9D0);
+    a.emit16(0x2046); a.emit16(0x2050); // A0 = *hTE
+    a.emit16(0x3B68); a.emit16(94); a.emit16(static_cast<uint16_t>(NLINES)); // nLines
+    a.emit16(0x3B68); a.emit16(96); a.emit16(static_cast<uint16_t>(LS0));    // lineStarts[0]
+    a.emit16(0x3B68); a.emit16(98); a.emit16(static_cast<uint16_t>(LS1));    // lineStarts[1]
+    a.emit16(0x3B68); a.emit16(106); a.emit16(static_cast<uint16_t>(LSN));   // lineStarts[5] (== len)
+
+    // TEGetPoint(0, hTE) via _TEDispatch sel 0x0008 (returns line bottom: v=14, h=0)
+    // and _TEGetOffset round-trip with v - 1 (inside line 0, since hit-test is [yTop, yTop+lh))
+    a.clrL_to_sp(); a.moveW_imm_to_sp(0); a.moveL_d_to_sp(6); a.moveW_imm_to_sp(0x0008); a.trap(0xA83D);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, PT0);
+    a.emit16(0x0480); a.emit16(0x0001); a.emit16(0x0000); // SUBI.L #$00010000, D0 (v - 1)
+    a.clrW_to_sp(); a.moveL_d_to_sp(0); a.moveL_d_to_sp(6); a.trap(0xA83C); a.moveW_from_sp(0); a.moveW_d_a5(0, OFF0);
+
+    // TEFeatureFlag(feature=2, set=1, hTE) then test(-1) via _TEDispatch sel 0x000E
+    a.clrW_to_sp(); a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(1); a.moveL_d_to_sp(6); a.moveW_imm_to_sp(0x000E); a.trap(0xA83D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, FF_PREV);
+    a.clrW_to_sp(); a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(-1); a.moveL_d_to_sp(6); a.moveW_imm_to_sp(0x000E); a.trap(0xA83D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, FF_NOW);
+
+    // TEAutoView(true, hTE), select end, TESelView -> scrolls destRect.top < 0
+    a.moveW_imm_to_sp(0x0100); a.moveL_d_to_sp(6); a.trap(0xA813);
+    a.moveL_imm_to_sp(kLen); a.moveL_imm_to_sp(kLen); a.moveL_d_to_sp(6); a.trap(0xA9D1);
+    a.moveL_d_to_sp(6); a.trap(0xA811);
+    a.emit16(0x2046); a.emit16(0x2050);
+    a.emit16(0x3B68); a.emit16(0); a.emit16(static_cast<uint16_t>(TOP_SEL));
+
+    // TEPinScroll(0, +1000, hTE) -> pinned to view.top (0)
+    a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(1000); a.moveL_d_to_sp(6); a.trap(0xA812);
+    a.emit16(0x2046); a.emit16(0x2050);
+    a.emit16(0x3B68); a.emit16(0); a.emit16(static_cast<uint16_t>(TOP_PIN_UP));
+
+    // TEPinScroll(0, -1000, hTE) -> pinned at bottom (view.bottom - totalH < 0)
+    a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(-1000); a.moveL_d_to_sp(6); a.trap(0xA812);
+    a.emit16(0x2046); a.emit16(0x2050);
+    a.emit16(0x3B68); a.emit16(0); a.emit16(static_cast<uint16_t>(TOP_PIN_DN));
+
+    a.moveL_d_to_sp(6); a.trap(0xA9CD); // _TEDispose
+    a.trap(0xA9F4);
+
+    a.align2();
+    a.label("te_txt"); a.emitBytes(kTxt, kLen); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("TES19Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+    EXPECT_EQ(mem.read16(at(NLINES)), 5u);
+    EXPECT_EQ(mem.read16(at(LS0)), 0u);
+    EXPECT_EQ(mem.read16(at(LS1)), 9u);
+    EXPECT_EQ(mem.read16(at(LSN)), kLen);
+    EXPECT_EQ(mem.readPoint(at(PT0)).v, 14);
+    EXPECT_EQ(mem.readPoint(at(PT0)).h, 0);
+    EXPECT_EQ(mem.read16(at(OFF0)), 0u);
+    EXPECT_EQ(mem.read16(at(FF_PREV)), 0u);
+    EXPECT_EQ(mem.read16(at(FF_NOW)), 1u);
+    EXPECT_LT(static_cast<int16_t>(mem.read16(at(TOP_SEL))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(TOP_PIN_UP))), 0);
+    EXPECT_LT(static_cast<int16_t>(mem.read16(at(TOP_PIN_DN))), 0);
+}
+
+TEST(ToolboxAppsTest, SysEnvironsFindFolderAndExtendedGestalt68k) {
+    // Verifies Sprint 19:
+    // _SysEnvirons (0xA090), FindFolder (0xA823 D0=0) across all 12 standard Mac OS 7.5.5 folders + dynamic create,
+    // and Gestalt (0xA1AD) across all 14 requested selectors including 'cfrg' and 'sysa'.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t ENV = -120;
+    constexpr int16_t OUT_V = -124, OUT_D = -130;
+    constexpr int16_t F_ERR0 = -200, F_ID0 = -260;
+    constexpr int16_t G_ERR0 = -340, G_VAL0 = -420;
+    constexpr int16_t C_ERR1 = -500, C_ERR2 = -502, C_ID = -508;
+
+    const char* kFolders[12] = {
+        "syst", "pref", "extn", "ctrl", "amnu", "font",
+        "trsh", "desk", "temp", "strt", "shdf", "prnt"
+    };
+    const char* kGestalts[14] = {
+        "fpu ", "proc", "qdrw", "snd ", "fs  ", "alis", "evnt",
+        "help", "pop!", "te  ", "drag", "cfrg", "sysa", "os  "
+    };
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+
+    // _SysEnvirons(2, &ENV)
+    a.moveq(2, 0); a.lea_a5(ENV, 0); a.trap(0xA090);
+
+    auto findF = [&](uint32_t ftype, bool create, int16_t errOff, int16_t idOff) {
+        a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(0x8000));
+        a.moveL_imm_to_sp(ftype); a.moveW_imm_to_sp(create ? 0x0100 : 0x0000);
+        a.pea_a5(OUT_V); a.pea_a5(OUT_D); a.moveq(0, 0); a.trap(0xA823);
+        a.moveW_from_sp(0); a.moveW_d_a5(0, errOff);
+        a.moveL_a5_d(OUT_D, 1); a.moveL_d_a5(1, idOff);
+    };
+    for (int i = 0; i < 12; ++i) {
+        findF(fourCC(kFolders[i]), true, static_cast<int16_t>(F_ERR0 - 2 * i), static_cast<int16_t>(F_ID0 - 4 * i));
+    }
+    findF(fourCC("cust"), false, C_ERR1, C_ID);
+    findF(fourCC("cust"), true,  C_ERR2, C_ID);
+
+    for (int i = 0; i < 14; ++i) {
+        a.moveL_imm_d(fourCC(kGestalts[i]), 0); a.trap(0xA1AD);
+        a.moveW_d_a5(0, static_cast<int16_t>(G_ERR0 - 2 * i));
+        a.moveL_a_a5(0, static_cast<int16_t>(G_VAL0 - 4 * i));
+    }
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("SysEnvFindFolderTest", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    // SysEnvRec checks
+    EXPECT_EQ(mem.read16(at(ENV + 0)), 2u);       // environsVersion
+    EXPECT_EQ(mem.read16(at(ENV + 4)), 0x0755u);  // systemVersion 7.5.5
+    EXPECT_EQ(mem.read8(at(ENV + 8)), 0u);        // hasFPU = false
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ENV + 14))), -32767); // sysVRefNum
+
+    // FindFolder checks: all 12 succeed with distinct non-zero dirIDs
+    std::set<int32_t> seenIds;
+    for (int i = 0; i < 12; ++i) {
+        EXPECT_EQ(static_cast<int16_t>(mem.read16(at(F_ERR0 - 2 * i))), 0) << kFolders[i];
+        int32_t id = static_cast<int32_t>(mem.read32(at(F_ID0 - 4 * i)));
+        EXPECT_GT(id, 0) << kFolders[i];
+        EXPECT_TRUE(seenIds.insert(id).second) << "Duplicate dirID for " << kFolders[i];
+    }
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(C_ERR1))), -43); // fnfErr
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(C_ERR2))), 0);   // created
+    EXPECT_GT(static_cast<int32_t>(mem.read32(at(C_ID))), 0);
+
+    // Gestalt checks: all 14 succeed
+    for (int i = 0; i < 14; ++i) {
+        EXPECT_EQ(static_cast<int16_t>(mem.read16(at(G_ERR0 - 2 * i))), 0) << kGestalts[i];
+    }
+    EXPECT_EQ(mem.read32(at(G_VAL0 - 4 * 0)), 0u); // 'fpu ' == 0
+    EXPECT_EQ(mem.read32(at(G_VAL0 - 4 * 12)), 1u); // 'sysa' == gestalt68k (1)
 }
 
 } // namespace

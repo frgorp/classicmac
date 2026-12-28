@@ -193,7 +193,7 @@ static ClassicMenus setupClassicMenus() {
     copyStrToPStr("Debug",     tDebug);
 
     MenuHandle mFile = NewMenu(kMenuFile, tFile);
-    addMenuStr(mFile, "New Tab/T;Duplicate Tab/D;Close Tab/W;Next Tab/];Prev Tab/[;(-;Open Location.../L;Save Page As HTML.../S;Export Bookmarks HTML...;Reload/R;(-;Quit/Q");
+    addMenuStr(mFile, "New Tab/T;Duplicate Tab/D;Reopen Closed Tab;Close Tab/W;Next Tab/];Prev Tab/[;(-;Open Location.../L;Save Page As HTML.../S;Export Bookmarks HTML...;Reload/R;(-;Quit/Q");
     InsertMenu(mFile, 0);
 
     MenuHandle mEdit = NewMenu(kMenuEdit, tEdit);
@@ -670,8 +670,13 @@ int main() {
         syncUrlBar();
     };
 
+    std::vector<BrowserTab> closedTabs;
+
     auto closeTabAt = [&](int idx) {
         if (tabs.empty() || idx < 0 || idx >= static_cast<int>(tabs.size())) return;
+        syncCurrentTabMeta();
+        if (closedTabs.size() >= 16) closedTabs.erase(closedTabs.begin());
+        closedTabs.push_back(tabs[static_cast<size_t>(idx)]);
         if (tabs.size() == 1) {
             tabs[0] = {prefs.homeUrl, "Home", 0, prefs.zoomLevel, {}};
             zoomLevel = prefs.zoomLevel;
@@ -690,6 +695,23 @@ int main() {
             web.navigate(dst.url, false);
         }
         web.scrollTo(dst.scrollY);
+        syncUrlBar();
+    };
+
+    auto reopenClosedTab = [&]() {
+        if (closedTabs.empty() || tabs.size() >= 8) return;
+        syncCurrentTabMeta();
+        BrowserTab t = std::move(closedTabs.back());
+        closedTabs.pop_back();
+        tabs.push_back(t);
+        activeTab = static_cast<int>(tabs.size()) - 1;
+        zoomLevel = t.zoom;
+        if (!t.customHtml.empty()) {
+            web.loadHtml(t.url, t.customHtml, false);
+        } else {
+            web.navigate(t.url, true);
+        }
+        web.scrollTo(t.scrollY);
         syncUrlBar();
     };
 
@@ -758,25 +780,27 @@ int main() {
             } else if (item == 2) {
                 if (tabs.size() < 8) openNewTab(web.currentUrl());
             } else if (item == 3) {
-                closeTabAt(activeTab);
+                reopenClosedTab();
             } else if (item == 4) {
-                if (tabs.size() > 1) switchToTab((activeTab + 1) % static_cast<int>(tabs.size()));
+                closeTabAt(activeTab);
             } else if (item == 5) {
+                if (tabs.size() > 1) switchToTab((activeTab + 1) % static_cast<int>(tabs.size()));
+            } else if (item == 6) {
                 if (tabs.size() > 1) switchToTab((activeTab - 1 + static_cast<int>(tabs.size())) % static_cast<int>(tabs.size()));
-            } else if (item == 7) {
+            } else if (item == 8) {
                 web.blurFocusedInput();
                 TEDeactivate(teFind);
                 findActive = false;
                 TEActivate(teUrl);
                 TESetSelect(0, (*teUrl)->teLength, teUrl);
                 urlActive = true;
-            } else if (item == 8) {
-                savePageHtmlViaStandardPutFile(web);
             } else if (item == 9) {
-                exportBookmarks();
+                savePageHtmlViaStandardPutFile(web);
             } else if (item == 10) {
+                exportBookmarks();
+            } else if (item == 11) {
                 web.reload();
-            } else if (item == 12) {
+            } else if (item == 13) {
                 running = false;
             }
         } else if (menuId == kMenuView) {
@@ -1045,9 +1069,10 @@ int main() {
         std::string readerTag = web.isReaderMode() ? " | Reader" : "";
         if (web.prefersDarkMode()) readerTag += " | Dark";
         if (!web.loadImages()) readerTag += " | No Images";
+        std::string tabTag = "[" + std::to_string(activeTab + 1) + "/" + std::to_string(tabs.size()) + "] ";
         std::string st = !web.hoveredUrl().empty()
-            ? ("Link: " + web.hoveredUrl())
-            : (web.statusText() + " | " + uaShortTag + zoomTag + readerTag + " | " + web.buildInfo().modeShortLabel());
+            ? (tabTag + "Link: " + web.hoveredUrl())
+            : (tabTag + web.statusText() + " | " + uaShortTag + zoomTag + readerTag + " | " + web.buildInfo().modeShortLabel());
         Str255 stP;
         copyStrToPStr(st, stP);
         DrawString(stP);
@@ -1318,7 +1343,8 @@ int main() {
                             break;
                         }
                         if (ch == 't' || ch == 'T') {
-                            openNewTab(prefs.homeUrl);
+                            if ((ev.modifiers & shiftKey) != 0) reopenClosedTab();
+                            else openNewTab(prefs.homeUrl);
                             needRedraw = true;
                             break;
                         }

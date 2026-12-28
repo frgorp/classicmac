@@ -644,7 +644,22 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     desktop_.setSystemSleepMin(cfg.system_sleep_min);
     desktop_.setDisplaySleepMin(cfg.display_sleep_min);
     desktop_.setSeparateDisplaySleep(cfg.separate_display_sleep);
+    // [network] TCP/IP control panel (Open Transport)
+    desktop_.setTcpConnectVia(cfg.tcpConnectVia);
+    desktop_.setTcpConfigure(cfg.tcpConfigure);
+    desktop_.setTcpIpAddress(cfg.tcpIpAddress);
+    desktop_.setTcpSubnetMask(cfg.tcpSubnetMask);
+    desktop_.setTcpRouter(cfg.tcpRouter);
+    desktop_.setTcpNameServers(cfg.tcpNameServers);
+    // [labels] Finder Labels control panel
+    for (int i = 0; i < 7; ++i) {
+        desktop_.setCustomLabelName(i, cfg.labelNames[static_cast<size_t>(i)]);
+        desktop_.setCustomLabelColorIdx(i, cfg.labelColorIdx[static_cast<size_t>(i)]);
+    }
+    // [recent] File -> Open Recent list
+    desktop_.setRecentFiles(cfg.recentFiles);
     desktop_.reset(opts_.fastBoot);
+    lastAlertVolume_ = desktop_.alertVolume();
     // Classic Mac Screen Saver preferences ([screensaver] in classicmac.ini; defaults when absent)
     desktop_.setScreenSaverModeById(cfg.screensaver_mode);
     desktop_.setScreenSaverTimeoutMin(cfg.screensaver_timeout_min);
@@ -698,6 +713,8 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
             launchBuiltinPPCDemo("raytrace-ppc");
         } else if (opts_.runDemo == "synth-ppc" || opts_.runDemo == "synth") {
             launchBuiltinPPCDemo("synth-ppc");
+        } else if (opts_.runDemo == "life-ppc" || opts_.runDemo == "life") {
+            launchBuiltinPPCDemo("life-ppc");
         } else {
             desktop_.launchBuiltin68kApp(opts_.runDemo);
         }
@@ -1299,6 +1316,21 @@ void ClassicMacApp::saveConfigNow(bool showNotice) {
     cfg.system_sleep_min = desktop_.systemSleepMin();
     cfg.display_sleep_min = desktop_.displaySleepMin();
     cfg.separate_display_sleep = desktop_.separateDisplaySleep();
+    cfg.tcpConnectVia = desktop_.tcpConnectVia();
+    cfg.tcpConfigure = desktop_.tcpConfigure();
+    cfg.tcpIpAddress = desktop_.tcpIpAddress();
+    cfg.tcpSubnetMask = desktop_.tcpSubnetMask();
+    cfg.tcpRouter = desktop_.tcpRouter();
+    cfg.tcpNameServers = desktop_.tcpNameServers();
+    {
+        const auto& ln = desktop_.labelNames();
+        const auto& lc = desktop_.labelColorIndices();
+        for (int i = 0; i < 7; ++i) {
+            cfg.labelNames[static_cast<size_t>(i)] = ln[static_cast<size_t>(i)];
+            cfg.labelColorIdx[static_cast<size_t>(i)] = lc[static_cast<size_t>(i)];
+        }
+    }
+    cfg.recentFiles = desktop_.recentFiles();
 
     if (cfg.saveToFile(configPath_)) {
         if (showNotice) alertMsg_ = "Saved settings to " + configPath_;
@@ -1473,11 +1505,23 @@ void ClassicMacApp::executeFileAction(int mode, const std::string& path) {
     if (path.empty()) return;
     if (mode == 0) {
         std::string msg;
-        if (!desktop_.mountExternalFile(path, msg)) alertMsg_ = msg;
+        if (desktop_.mountExternalFile(path, msg)) {
+            desktop_.addRecentFile(path);
+            saveConfigNow(false);
+            screenshotNotice_ = "Opened " + std::filesystem::path(path).filename().string();
+            screenshotNoticeUntilMs_ = static_cast<uint64_t>(SDL_GetTicks64()) + 4000u;
+        } else {
+            alertMsg_ = msg;
+        }
     } else if (mode == 1) {
         std::string err;
-        if (shaders_.loadCustomFragmentFile(path, err)) customShaderPath_ = path;
-        else alertMsg_ = err;
+        if (shaders_.loadCustomFragmentFile(path, err)) {
+            customShaderPath_ = path;
+            screenshotNotice_ = "Shader " + std::filesystem::path(path).filename().string();
+            screenshotNoticeUntilMs_ = static_cast<uint64_t>(SDL_GetTicks64()) + 4000u;
+        } else {
+            alertMsg_ = err;
+        }
     } else if (mode == 2) {
         const PPCColorCursor* colCur = nullptr;
         const MacCursor* curPtr = resolveActiveCursor(desktop_, tb_, &colCur);
@@ -1504,7 +1548,10 @@ void ClassicMacApp::executeFileAction(int mode, const std::string& path) {
         std::string msg;
         if (desktop_.mountHostDirectory(path, hostVolumeName_, msg, true)) {
             hostVolumeDir_ = path;
+            desktop_.addRecentFile(path);
             saveConfigNow(false);
+            screenshotNotice_ = "Mounted folder " + std::filesystem::path(path).filename().string();
+            screenshotNoticeUntilMs_ = static_cast<uint64_t>(SDL_GetTicks64()) + 4000u;
         } else {
             alertMsg_ = msg;
         }
@@ -1551,6 +1598,8 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
     if (ev.type == SDL_DROPFILE && ev.drop.file) {
         std::string dropped = ev.drop.file;
         SDL_free(ev.drop.file);
+        screenshotNotice_ = "Dropping " + std::filesystem::path(dropped).filename().string() + "...";
+        screenshotNoticeUntilMs_ = static_cast<uint64_t>(SDL_GetTicks64()) + 4000u;
         std::error_code ec;
         if (std::filesystem::is_directory(dropped, ec)) {
             executeFileAction(3, dropped);
@@ -1864,11 +1913,37 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
 // =========================================================================
 
 void ClassicMacApp::renderMainMenuBar() {
+    // Sync Control Strip / Monitors & Sound alert volume (0..7) live to SDL2 audio output
+    if (int av = desktop_.alertVolume(); lastAlertVolume_ >= 0 && av != lastAlertVolume_) {
+        lastAlertVolume_ = av;
+        audio_.setMuted(av <= 0);
+        audio_.setVolume(static_cast<float>(std::clamp(av, 0, 7)) / 7.0f);
+    }
     if (!ImGui::BeginMainMenuBar()) return;
     menuBarH_ = static_cast<int>(ImGui::GetWindowHeight());
 
     if (ImGui::BeginMenu("File")) {
         if (ImGui::MenuItem("Open Mac App or Disk Image...", "Ctrl+O")) triggerOpenMacFile();
+        if (ImGui::BeginMenu("Open Recent", !desktop_.recentFiles().empty())) {
+            const auto rec = desktop_.recentFiles();
+            for (size_t i = 0; i < rec.size() && i < 8u; ++i) {
+                std::string label = std::filesystem::path(rec[i]).filename().string();
+                if (label.empty()) label = rec[i];
+                label += "##recent" + std::to_string(i);
+                if (ImGui::MenuItem(label.c_str())) {
+                    cpuPaused_ = false;
+                    std::error_code ec;
+                    executeFileAction(std::filesystem::is_directory(rec[i], ec) ? 3 : 0, rec[i]);
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", rec[i].c_str());
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Clear Recent")) {
+                desktop_.setRecentFiles({});
+                saveConfigNow(false);
+            }
+            ImGui::EndMenu();
+        }
         if (ImGui::MenuItem("Extract Archive (.sit, .hqx)...")) triggerExtractArchive();
         if (ImGui::MenuItem("Mount Host Folder as Volume...")) triggerMountHostFolder();
         ImGui::Separator();
@@ -1895,6 +1970,7 @@ void ClassicMacApp::renderMainMenuBar() {
             if (ImGui::MenuItem("Bounce (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("bounce-ppc"); }
             if (ImGui::MenuItem("Raytracer (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("raytrace-ppc"); }
             if (ImGui::MenuItem("Synth (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("synth-ppc"); }
+            if (ImGui::MenuItem("Life (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("life-ppc"); }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Launch 68k Demo")) {
@@ -2042,10 +2118,20 @@ void ClassicMacApp::renderMainMenuBar() {
 
     if (ImGui::BeginMenu("Audio")) {
         bool muted = audio_.isMuted();
-        if (ImGui::MenuItem("Mute Sound", nullptr, &muted)) audio_.setMuted(muted);
+        if (ImGui::MenuItem("Mute Sound", nullptr, &muted)) {
+            audio_.setMuted(muted);
+            int av = muted ? 0 : std::max(1, static_cast<int>(std::lround(audio_.volume() * 7.0f)));
+            desktop_.setAlertVolume(av);
+            lastAlertVolume_ = desktop_.alertVolume();
+        }
         float vol = audio_.volume();
         ImGui::SetNextItemWidth(140.0f);
-        if (ImGui::SliderFloat("Volume", &vol, 0.0f, 1.0f, "%.2f")) audio_.setVolume(vol);
+        if (ImGui::SliderFloat("Volume", &vol, 0.0f, 1.0f, "%.2f")) {
+            audio_.setVolume(vol);
+            audio_.setMuted(vol <= 0.001f);
+            desktop_.setAlertVolume(std::clamp(static_cast<int>(std::lround(vol * 7.0f)), 0, 7));
+            lastAlertVolume_ = desktop_.alertVolume();
+        }
         ImGui::Separator();
         if (ImGui::MenuItem("Play Mac Startup Chime")) audio_.playStartupChime();
         if (ImGui::MenuItem("Test SysBeep")) audio_.playBeep();
@@ -2708,6 +2794,8 @@ void ClassicMacApp::renderDebuggerWindow() {
             if (ImGui::SmallButton("Raytracer (PPC)"))  { cpuPaused_ = false; launchBuiltinPPCDemo("raytrace-ppc"); }
             ImGui::SameLine();
             if (ImGui::SmallButton("Synth (PPC)"))      { cpuPaused_ = false; launchBuiltinPPCDemo("synth-ppc"); }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Life (PPC)"))       { cpuPaused_ = false; launchBuiltinPPCDemo("life-ppc"); }
             ImGui::Separator();
 
             // Execution Control Toolbar
