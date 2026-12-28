@@ -3208,9 +3208,20 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("MoreMasters",     [](PPCToolbox&) {});
     reg("MemError",        [](PPCToolbox& tb) { tb.retI16(tb.mem_.lastMemErr()); });
     reg("TempNewHandle",   [](PPCToolbox& tb) {
-        uint32_t h = tb.mem_.newHandle(tb.argU32(0), false);
+        int32_t req = tb.argI32(0);
         uint32_t errPtr = tb.argU32(1);
-        if (errPtr) tb.mem_.write16(errPtr, static_cast<uint16_t>(h ? 0 : -108));
+        if (req < 0 || static_cast<uint32_t>(req) > 0x00F00000u) {
+            tb.mem_.setMemErr(-108);
+            tb.mem_.write16(lm::MemErr, static_cast<uint16_t>(-108));
+            if (errPtr) tb.mem_.write16(errPtr, static_cast<uint16_t>(-108));
+            tb.retU32(0u);
+            return;
+        }
+        uint32_t h = tb.mem_.newHandle(static_cast<uint32_t>(req), false);
+        int16_t err = h ? 0 : -108;
+        tb.mem_.setMemErr(err);
+        tb.mem_.write16(lm::MemErr, static_cast<uint16_t>(err));
+        if (errPtr) tb.mem_.write16(errPtr, static_cast<uint16_t>(err));
         tb.retU32(h);
     });
     reg("TempFreeMem",     [](PPCToolbox& tb) { tb.retU32(tb.mem_.freeMem()); });
@@ -3220,54 +3231,166 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.retU32(tb.mem_.maxBlock());
     });
     reg("TempHLock",       [](PPCToolbox& tb) {
-        tb.mem_.hLock(tb.argU32(0));
-        if (tb.argU32(1)) tb.mem_.write16(tb.argU32(1), 0u);
+        uint32_t h = tb.argU32(0);
+        int16_t err = (h && tb.mem_.derefHandle(h)) ? 0 : -109; // nilHandleErr
+        if (err == 0) tb.mem_.hLock(h);
+        tb.mem_.setMemErr(err);
+        tb.mem_.write16(lm::MemErr, static_cast<uint16_t>(err));
+        if (tb.argU32(1)) tb.mem_.write16(tb.argU32(1), static_cast<uint16_t>(err));
     });
     reg("TempHUnlock",     [](PPCToolbox& tb) {
-        tb.mem_.hUnlock(tb.argU32(0));
-        if (tb.argU32(1)) tb.mem_.write16(tb.argU32(1), 0u);
+        uint32_t h = tb.argU32(0);
+        int16_t err = (h && tb.mem_.derefHandle(h)) ? 0 : -109; // nilHandleErr
+        if (err == 0) tb.mem_.hUnlock(h);
+        tb.mem_.setMemErr(err);
+        tb.mem_.write16(lm::MemErr, static_cast<uint16_t>(err));
+        if (tb.argU32(1)) tb.mem_.write16(tb.argU32(1), static_cast<uint16_t>(err));
     });
     reg("TempDisposeHandle",[](PPCToolbox& tb) {
-        tb.mem_.disposeHandle(tb.argU32(0));
-        if (tb.argU32(1)) tb.mem_.write16(tb.argU32(1), 0u);
+        uint32_t h = tb.argU32(0);
+        int16_t err = (h && tb.mem_.derefHandle(h)) ? 0 : -109; // nilHandleErr
+        if (err == 0) tb.mem_.disposeHandle(h);
+        tb.mem_.setMemErr(err);
+        tb.mem_.write16(lm::MemErr, static_cast<uint16_t>(err));
+        if (tb.argU32(1)) tb.mem_.write16(tb.argU32(1), static_cast<uint16_t>(err));
     });
     reg("PtrToHand", [](PPCToolbox& tb) {
-        uint32_t src = tb.argU32(0), dstHPtr = tb.argU32(1), sz = tb.argU32(2);
-        uint32_t h = tb.mem_.newHandle(sz, false);
-        if (!h) { tb.retI16(-108); return; }
-        if (sz > 0u) tb.mem_.blockMove(src, tb.mem_.derefHandle(h), sz);
-        if (dstHPtr) tb.mem_.write32(dstHPtr, h);
+        uint32_t src = tb.argU32(0), dstHPtr = tb.argU32(1);
+        int32_t sz = tb.argI32(2);
+        if (sz < 0 || !dstHPtr) {
+            tb.mem_.setMemErr(-108); tb.mem_.write16(lm::MemErr, static_cast<uint16_t>(-108));
+            tb.retI16(-108); return;
+        }
+        uint32_t h = tb.mem_.newHandle(static_cast<uint32_t>(sz), false);
+        if (!h) {
+            tb.mem_.setMemErr(-108); tb.mem_.write16(lm::MemErr, static_cast<uint16_t>(-108));
+            tb.mem_.write32(dstHPtr, 0u);
+            tb.retI16(-108); return;
+        }
+        if (sz > 0 && src) tb.mem_.blockMove(src, tb.mem_.derefHandle(h), static_cast<uint32_t>(sz));
+        tb.mem_.write32(dstHPtr, h);
+        tb.mem_.setMemErr(0); tb.mem_.write16(lm::MemErr, 0u);
         tb.retI16(0);
     });
     reg("PtrToXHand", [](PPCToolbox& tb) {
-        uint32_t src = tb.argU32(0), h = tb.argU32(1), sz = tb.argU32(2);
-        if (!tb.mem_.setHandleSize(h, sz)) { tb.retI16(-108); return; }
-        if (sz > 0u) tb.mem_.blockMove(src, tb.mem_.derefHandle(h), sz);
+        uint32_t src = tb.argU32(0), h = tb.argU32(1);
+        int32_t sz = tb.argI32(2);
+        if (!h || !tb.mem_.derefHandle(h)) {
+            tb.mem_.setMemErr(-109); tb.mem_.write16(lm::MemErr, static_cast<uint16_t>(-109));
+            tb.retI16(-109); return;
+        }
+        if (sz < 0 || !tb.mem_.setHandleSize(h, static_cast<uint32_t>(sz))) {
+            tb.mem_.setMemErr(-108); tb.mem_.write16(lm::MemErr, static_cast<uint16_t>(-108));
+            tb.retI16(-108); return;
+        }
+        if (sz > 0 && src) tb.mem_.blockMove(src, tb.mem_.derefHandle(h), static_cast<uint32_t>(sz));
+        tb.mem_.setMemErr(0); tb.mem_.write16(lm::MemErr, 0u);
         tb.retI16(0);
     });
     reg("HandToHand", [](PPCToolbox& tb) {
         uint32_t hPtr = tb.argU32(0);
         uint32_t oldH = hPtr ? tb.mem_.read32(hPtr) : 0u;
-        uint32_t sz   = oldH ? tb.mem_.getHandleSize(oldH) : 0u;
+        if (!oldH || !tb.mem_.derefHandle(oldH)) {
+            tb.mem_.setMemErr(-109); tb.mem_.write16(lm::MemErr, static_cast<uint16_t>(-109));
+            tb.retI16(-109); return;
+        }
+        uint32_t sz = tb.mem_.getHandleSize(oldH);
         uint32_t newH = tb.mem_.newHandle(sz, false);
-        if (!newH) { tb.retI16(-108); return; }
-        if (sz > 0u && oldH) tb.mem_.blockMove(tb.mem_.derefHandle(oldH), tb.mem_.derefHandle(newH), sz);
-        if (hPtr) tb.mem_.write32(hPtr, newH);
+        if (!newH) {
+            tb.mem_.setMemErr(-108); tb.mem_.write16(lm::MemErr, static_cast<uint16_t>(-108));
+            tb.retI16(-108); return;
+        }
+        if (sz > 0u) tb.mem_.blockMove(tb.mem_.derefHandle(oldH), tb.mem_.derefHandle(newH), sz);
+        tb.mem_.write32(hPtr, newH);
+        tb.mem_.setMemErr(0); tb.mem_.write16(lm::MemErr, 0u);
         tb.retI16(0);
     });
     reg("HandAndHand", [](PPCToolbox& tb) {
         uint32_t h1 = tb.argU32(0), h2 = tb.argU32(1);
+        if (!h1 || !tb.mem_.derefHandle(h1) || !h2 || !tb.mem_.derefHandle(h2)) {
+            tb.mem_.setMemErr(-109); tb.mem_.write16(lm::MemErr, static_cast<uint16_t>(-109));
+            tb.retI16(-109); return;
+        }
         uint32_t sz1 = tb.mem_.getHandleSize(h1), sz2 = tb.mem_.getHandleSize(h2);
-        if (!tb.mem_.setHandleSize(h2, sz2 + sz1)) { tb.retI16(-108); return; }
-        if (sz1 > 0u) tb.mem_.blockMove(tb.mem_.derefHandle(h1), tb.mem_.derefHandle(h2) + sz2, sz1);
+        std::vector<uint8_t> copy1(sz1);
+        if (sz1 > 0u) tb.mem_.readBytes(tb.mem_.derefHandle(h1), copy1.data(), sz1);
+        if (!tb.mem_.setHandleSize(h2, sz2 + sz1)) {
+            tb.mem_.setMemErr(-108); tb.mem_.write16(lm::MemErr, static_cast<uint16_t>(-108));
+            tb.retI16(-108); return;
+        }
+        if (sz1 > 0u) tb.mem_.writeBytes(tb.mem_.derefHandle(h2) + sz2, copy1.data(), sz1);
+        tb.mem_.setMemErr(0); tb.mem_.write16(lm::MemErr, 0u);
         tb.retI16(0);
     });
     reg("PtrAndHand", [](PPCToolbox& tb) {
-        uint32_t ptr = tb.argU32(0), h = tb.argU32(1), sz = tb.argU32(2);
+        uint32_t ptr = tb.argU32(0), h = tb.argU32(1);
+        int32_t sz = tb.argI32(2);
+        if (!h || !tb.mem_.derefHandle(h)) {
+            tb.mem_.setMemErr(-109); tb.mem_.write16(lm::MemErr, static_cast<uint16_t>(-109));
+            tb.retI16(-109); return;
+        }
         uint32_t oldSz = tb.mem_.getHandleSize(h);
-        if (!tb.mem_.setHandleSize(h, oldSz + sz)) { tb.retI16(-108); return; }
-        if (sz > 0u) tb.mem_.blockMove(ptr, tb.mem_.derefHandle(h) + oldSz, sz);
+        if (sz < 0 || !tb.mem_.setHandleSize(h, oldSz + static_cast<uint32_t>(sz))) {
+            tb.mem_.setMemErr(-108); tb.mem_.write16(lm::MemErr, static_cast<uint16_t>(-108));
+            tb.retI16(-108); return;
+        }
+        if (sz > 0 && ptr) tb.mem_.blockMove(ptr, tb.mem_.derefHandle(h) + oldSz, static_cast<uint32_t>(sz));
+        tb.mem_.setMemErr(0); tb.mem_.write16(lm::MemErr, 0u);
         tb.retI16(0);
+    });
+    // Munger(Handle h, long offset, const void* ptr1, long len1, const void* ptr2, long len2) -> long
+    reg("Munger", [](PPCToolbox& tb) {
+        uint32_t h      = tb.argU32(0);
+        int32_t  offset = tb.argI32(1);
+        uint32_t ptr1   = tb.argU32(2);
+        int32_t  len1   = tb.argI32(3);
+        uint32_t ptr2   = tb.argU32(4);
+        int32_t  len2   = tb.argI32(5);
+        int32_t result = -1;
+        if (h && tb.mem_.derefHandle(h) && offset >= 0 && static_cast<uint32_t>(offset) <= tb.mem_.getHandleSize(h)) {
+            uint32_t curSz = tb.mem_.getHandleSize(h);
+            uint32_t p = tb.mem_.derefHandle(h);
+            std::vector<uint8_t> buf(curSz);
+            if (curSz > 0u) tb.mem_.readBytes(p, buf.data(), curSz);
+            int32_t matchPos = -1, matchLen = 0;
+            if (ptr1 == 0u) {
+                matchPos = std::min<int32_t>(offset, static_cast<int32_t>(curSz));
+                matchLen = (len1 < 0) ? (static_cast<int32_t>(curSz) - matchPos)
+                                      : std::min<int32_t>(len1, static_cast<int32_t>(curSz) - matchPos);
+            } else if (len1 == 0) {
+                matchPos = std::min<int32_t>(offset, static_cast<int32_t>(curSz));
+                matchLen = 0;
+            } else if (len1 > 0 && static_cast<uint32_t>(offset) < curSz) {
+                std::vector<uint8_t> needle(static_cast<size_t>(len1));
+                tb.mem_.readBytes(ptr1, needle.data(), static_cast<uint32_t>(len1));
+                for (uint32_t i = static_cast<uint32_t>(offset); i + static_cast<uint32_t>(len1) <= curSz; ++i) {
+                    if (std::memcmp(buf.data() + i, needle.data(), static_cast<size_t>(len1)) == 0) {
+                        matchPos = static_cast<int32_t>(i);
+                        matchLen = len1;
+                        break;
+                    }
+                }
+            }
+            if (matchPos >= 0) {
+                if (ptr2 == 0u) {
+                    result = matchPos; // Find-only mode
+                } else {
+                    std::vector<uint8_t> repl(static_cast<size_t>(std::max<int32_t>(0, len2)));
+                    if (!repl.empty()) tb.mem_.readBytes(ptr2, repl.data(), static_cast<uint32_t>(repl.size()));
+                    buf.erase(buf.begin() + matchPos, buf.begin() + matchPos + matchLen);
+                    buf.insert(buf.begin() + matchPos, repl.begin(), repl.end());
+                    if (tb.mem_.setHandleSize(h, static_cast<uint32_t>(buf.size()))) {
+                        uint32_t np = tb.mem_.derefHandle(h);
+                        if (np && !buf.empty()) tb.mem_.writeBytes(np, buf.data(), static_cast<uint32_t>(buf.size()));
+                        result = matchPos + static_cast<int32_t>(repl.size());
+                        tb.mem_.setMemErr(0); tb.mem_.write16(lm::MemErr, 0u);
+                    } else {
+                        tb.mem_.setMemErr(-108); tb.mem_.write16(lm::MemErr, static_cast<uint16_t>(-108));
+                    }
+                }
+            }
+        }
+        tb.retI32(result);
     });
 
     // Low-Memory accessors
@@ -3436,8 +3559,8 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.cqd_.setPortBackPat(tb.currentPort_, p);
         if (tb.cqd_.isRecordingPicture()) tb.cqd_.picRecordBackPat(p);
     });
-    reg("HidePen",   [](PPCToolbox& tb) { --tb.qd_.state().pnVis; });
-    reg("ShowPen",   [](PPCToolbox& tb) { ++tb.qd_.state().pnVis; });
+    reg("HidePen",   [](PPCToolbox& tb) { --tb.qd_.state().pnVis; if (tb.currentPort_) tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
+    reg("ShowPen",   [](PPCToolbox& tb) { ++tb.qd_.state().pnVis; if (tb.currentPort_) tb.cqd_.syncPortFromQuickDraw(tb.currentPort_); });
     reg("GetPen",    [](PPCToolbox& tb) { if (tb.argU32(0)) tb.mem_.writePoint(tb.argU32(0), tb.qd_.state().penLoc); });
     reg("GetPenState", [](PPCToolbox& tb) {
         uint32_t p = tb.argU32(0);
@@ -3872,11 +3995,13 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.polyPoints_.clear();
         tb.openPolyHandle_ = tb.mem_.newHandle(10u, true);
         --tb.qd_.state().pnVis;
+        if (tb.currentPort_) tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
         tb.retU32(tb.openPolyHandle_);
     });
     reg("ClosePoly",  [](PPCToolbox& tb) {
         if (tb.openPolyHandle_) {
             ++tb.qd_.state().pnVis;
+            if (tb.currentPort_) tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
             uint32_t sz = static_cast<uint32_t>(10u + tb.polyPoints_.size() * 4u);
             if (tb.mem_.setHandleSize(tb.openPolyHandle_, sz)) {
                 uint32_t p = tb.mem_.derefHandle(tb.openPolyHandle_);
@@ -5070,6 +5195,15 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         if (!tb.web_) { tb.retI32(0); return; }
         std::string url  = "about:page-info?" + tb.web_->currentUrl();
         std::string html = tb.web_->buildPageInfoHtml();
+        tb.webCustomPages_[url] = html;
+        tb.web_->loadHtml(url, html, false);
+        tb.webNeedsRepaint_ = true;
+        tb.retI32(1);
+    });
+    reg("WebBuildStorageInspector", [](PPCToolbox& tb) {
+        if (!tb.web_) { tb.retI32(0); return; }
+        std::string html = tb.web_->buildStorageInspectorHtml();
+        const std::string url = "about:storage";
         tb.webCustomPages_[url] = html;
         tb.web_->loadHtml(url, html, false);
         tb.webNeedsRepaint_ = true;
@@ -6488,7 +6622,7 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.retI16(0);
     });
 
-    // ---- Color Picker ----
+    // ---- Color Picker (ColorPickerLib / InterfaceLib) ----
     reg("GetColor", [](PPCToolbox& tb) {
         // Boolean GetColor(Point where, ConstStr255Param prompt, const RGBColor* inColor, RGBColor* outColor)
         uint32_t inC = tb.argU32(2), outC = tb.argU32(3);
@@ -6497,6 +6631,111 @@ void PPCToolbox::registerInterfaceLibHandlers() {
             writeMacRGB(tb.mem_, outC, rgb);
         }
         tb.retBool(true);
+    });
+    reg("Fix2SmallFract", [](PPCToolbox& tb) {
+        int32_t f = tb.argI32(0);
+        uint16_t sf = (f <= 0) ? 0u : (f >= 0x10000) ? 0xFFFFu : static_cast<uint16_t>(f);
+        tb.retU32(sf);
+    });
+    reg("SmallFract2Fix", [](PPCToolbox& tb) {
+        tb.retU32(static_cast<uint32_t>(tb.argU16(0)));
+    });
+    reg("CMY2RGB", [](PPCToolbox& tb) {
+        uint32_t cPtr = tb.argU32(0), rPtr = tb.argU32(1);
+        if (cPtr && rPtr) {
+            tb.mem_.write16(rPtr + 0u, static_cast<uint16_t>(65535u - tb.mem_.read16(cPtr + 0u)));
+            tb.mem_.write16(rPtr + 2u, static_cast<uint16_t>(65535u - tb.mem_.read16(cPtr + 2u)));
+            tb.mem_.write16(rPtr + 4u, static_cast<uint16_t>(65535u - tb.mem_.read16(cPtr + 4u)));
+        }
+    });
+    reg("RGB2CMY", [](PPCToolbox& tb) {
+        uint32_t rPtr = tb.argU32(0), cPtr = tb.argU32(1);
+        if (rPtr && cPtr) {
+            tb.mem_.write16(cPtr + 0u, static_cast<uint16_t>(65535u - tb.mem_.read16(rPtr + 0u)));
+            tb.mem_.write16(cPtr + 2u, static_cast<uint16_t>(65535u - tb.mem_.read16(rPtr + 2u)));
+            tb.mem_.write16(cPtr + 4u, static_cast<uint16_t>(65535u - tb.mem_.read16(rPtr + 4u)));
+        }
+    });
+    reg("HSV2RGB", [](PPCToolbox& tb) {
+        uint32_t hPtr = tb.argU32(0), rPtr = tb.argU32(1);
+        if (!hPtr || !rPtr) return;
+        auto toU = [](uint16_t v) { return static_cast<double>(v) / 65535.0; };
+        auto fromU = [](double v) { return static_cast<uint16_t>(std::lround(std::clamp(v, 0.0, 1.0) * 65535.0)); };
+        double h = toU(tb.mem_.read16(hPtr + 0u)) * 6.0;
+        double s = toU(tb.mem_.read16(hPtr + 2u));
+        double v = toU(tb.mem_.read16(hPtr + 4u));
+        int hi = static_cast<int>(std::floor(h)) % 6;
+        double f = h - std::floor(h);
+        double p = v * (1.0 - s), q = v * (1.0 - f * s), t = v * (1.0 - (1.0 - f) * s);
+        double rr = v, gg = t, bb = p;
+        if (hi == 1) { rr = q; gg = v; bb = p; }
+        else if (hi == 2) { rr = p; gg = v; bb = t; }
+        else if (hi == 3) { rr = p; gg = q; bb = v; }
+        else if (hi == 4) { rr = t; gg = p; bb = v; }
+        else if (hi == 5) { rr = v; gg = p; bb = q; }
+        tb.mem_.write16(rPtr + 0u, fromU(rr));
+        tb.mem_.write16(rPtr + 2u, fromU(gg));
+        tb.mem_.write16(rPtr + 4u, fromU(bb));
+    });
+    reg("RGB2HSV", [](PPCToolbox& tb) {
+        uint32_t rPtr = tb.argU32(0), hPtr = tb.argU32(1);
+        if (!rPtr || !hPtr) return;
+        auto toU = [](uint16_t v) { return static_cast<double>(v) / 65535.0; };
+        auto fromU = [](double v) { return static_cast<uint16_t>(std::lround(std::clamp(v, 0.0, 1.0) * 65535.0)); };
+        double r = toU(tb.mem_.read16(rPtr + 0u)), g = toU(tb.mem_.read16(rPtr + 2u)), b = toU(tb.mem_.read16(rPtr + 4u));
+        double mx = std::max({r, g, b}), mn = std::min({r, g, b}), d = mx - mn, h = 0.0;
+        if (d > 1e-9) {
+            if (mx == r) h = std::fmod((g - b) / d + 6.0, 6.0) / 6.0;
+            else if (mx == g) h = ((b - r) / d + 2.0) / 6.0;
+            else h = ((r - g) / d + 4.0) / 6.0;
+        }
+        tb.mem_.write16(hPtr + 0u, fromU(h));
+        tb.mem_.write16(hPtr + 2u, fromU(mx > 1e-9 ? d / mx : 0.0));
+        tb.mem_.write16(hPtr + 4u, fromU(mx));
+    });
+    reg("HSL2RGB", [](PPCToolbox& tb) {
+        uint32_t hPtr = tb.argU32(0), rPtr = tb.argU32(1);
+        if (!hPtr || !rPtr) return;
+        auto toU = [](uint16_t v) { return static_cast<double>(v) / 65535.0; };
+        auto fromU = [](double v) { return static_cast<uint16_t>(std::lround(std::clamp(v, 0.0, 1.0) * 65535.0)); };
+        auto hue2rgb = [](double p, double q, double t) {
+            if (t < 0.0) t += 1.0;
+            if (t > 1.0) t -= 1.0;
+            if (t < 1.0 / 6.0) return p + (q - p) * 6.0 * t;
+            if (t < 0.5) return q;
+            if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+            return p;
+        };
+        double h = toU(tb.mem_.read16(hPtr + 0u)), s = toU(tb.mem_.read16(hPtr + 2u)), l = toU(tb.mem_.read16(hPtr + 4u));
+        double rr = l, gg = l, bb = l;
+        if (s > 1e-9) {
+            double q = (l < 0.5) ? (l * (1.0 + s)) : (l + s - l * s);
+            double p = 2.0 * l - q;
+            rr = hue2rgb(p, q, h + 1.0 / 3.0);
+            gg = hue2rgb(p, q, h);
+            bb = hue2rgb(p, q, h - 1.0 / 3.0);
+        }
+        tb.mem_.write16(rPtr + 0u, fromU(rr));
+        tb.mem_.write16(rPtr + 2u, fromU(gg));
+        tb.mem_.write16(rPtr + 4u, fromU(bb));
+    });
+    reg("RGB2HSL", [](PPCToolbox& tb) {
+        uint32_t rPtr = tb.argU32(0), hPtr = tb.argU32(1);
+        if (!rPtr || !hPtr) return;
+        auto toU = [](uint16_t v) { return static_cast<double>(v) / 65535.0; };
+        auto fromU = [](double v) { return static_cast<uint16_t>(std::lround(std::clamp(v, 0.0, 1.0) * 65535.0)); };
+        double r = toU(tb.mem_.read16(rPtr + 0u)), g = toU(tb.mem_.read16(rPtr + 2u)), b = toU(tb.mem_.read16(rPtr + 4u));
+        double mx = std::max({r, g, b}), mn = std::min({r, g, b}), l = (mx + mn) * 0.5, d = mx - mn;
+        double h = 0.0, s = 0.0;
+        if (d > 1e-9) {
+            s = (l > 0.5) ? (d / (2.0 - mx - mn)) : (d / (mx + mn));
+            if (mx == r) h = std::fmod((g - b) / d + 6.0, 6.0) / 6.0;
+            else if (mx == g) h = ((b - r) / d + 2.0) / 6.0;
+            else h = ((r - g) / d + 4.0) / 6.0;
+        }
+        tb.mem_.write16(hPtr + 0u, fromU(h));
+        tb.mem_.write16(hPtr + 2u, fromU(s));
+        tb.mem_.write16(hPtr + 4u, fromU(l));
     });
 
     // ---- Drag Manager ----
@@ -7648,6 +7887,21 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         uint32_t spec = tb.argU32(0);
         tb.retI16(tb.vfs_.deleteItem(static_cast<int16_t>(tb.mem_.read16(spec)),
                   static_cast<int32_t>(tb.mem_.read32(spec + 2u)), tb.mem_.readPString(spec + 6u)));
+    });
+    reg("FSpCatMove", [](PPCToolbox& tb) {
+        uint32_t src = tb.argU32(0), dst = tb.argU32(1);
+        if (!src || !dst) { tb.retI16(MacVFS::paramErr); return; }
+        tb.retI16(tb.vfs_.catMove(static_cast<int16_t>(tb.mem_.read16(src)),
+                                  static_cast<int32_t>(tb.mem_.read32(src + 2u)), tb.mem_.readPString(src + 6u),
+                                  static_cast<int32_t>(tb.mem_.read32(dst + 2u)), tb.mem_.readPString(dst + 6u)));
+    });
+    reg("FSpExchangeFiles", [](PPCToolbox& tb) {
+        uint32_t s1 = tb.argU32(0), s2 = tb.argU32(1);
+        if (!s1 || !s2) { tb.retI16(MacVFS::paramErr); return; }
+        tb.retI16(tb.vfs_.exchangeFiles(static_cast<int16_t>(tb.mem_.read16(s1)),
+                                        static_cast<int32_t>(tb.mem_.read32(s1 + 2u)), tb.mem_.readPString(s1 + 6u),
+                                        static_cast<int16_t>(tb.mem_.read16(s2)),
+                                        static_cast<int32_t>(tb.mem_.read32(s2 + 2u)), tb.mem_.readPString(s2 + 6u)));
     });
     reg("FSClose", [](PPCToolbox& tb) { tb.retI16(tb.vfs_.closeFork(tb.argI16(0))); });
     reg("FSRead", [](PPCToolbox& tb) {
@@ -11930,6 +12184,7 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
         {"CheckItem",             kPEFTVectorSymbol}, // 82
         {"WebSetLoadImages",      kPEFTVectorSymbol}, // 83
         {"WebLoadImages",         kPEFTVectorSymbol}, // 84
+        {"WebBuildStorageInspector", kPEFTVectorSymbol}, // 85
     };
     auto impOff = [](int idx) -> int16_t { return static_cast<int16_t>(8 + idx * 4); };
 
@@ -11977,8 +12232,9 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     constexpr int16_t kGoMenuOff      = 3088; // 4 B Go MenuHandle (Prefer Dark Mode checkmark)
     constexpr int16_t kGoDarkItem     = 13;   // Go -> Prefer Dark Mode
     constexpr int16_t kGoImgItem      = 14;   // Go -> Load Images (Cmd+Shift+I)
+    constexpr int16_t kGoStorageItem  = 15;   // Go -> Cookies & Storage... (about:storage)
     constexpr int16_t kFindH          = 22;   // Find bar height (sits between viewport and status bar)
-    static_assert(8 + 85 * 4 <= kEvtOff, "import slots overlap EventRecord");
+    static_assert(8 + 86 * 4 <= kEvtOff, "import slots overlap EventRecord");
     static_assert(kTabSlotsOff + kMaxTabs * kTabStride <= kFindOpenOff, "tab slots overlap find state");
 
     std::vector<uint8_t> data(3096, 0);
@@ -12023,7 +12279,7 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     int16_t sMEdit      = addPStr("Edit");
     int16_t sMEditIt    = addPStr("Copy/C;Select All/A;-;Find.../F;Find Again/G");
     int16_t sMGo        = addPStr("Go");
-    int16_t sMGoIt      = addPStr("Back/[;Forward/];JS Test/K;Console;Toggle JS/J;-;Reader Mode;View Page Source/U;Page Info/I;-;Bookmarks.../B;-;Prefer Dark Mode;Load Images");
+    int16_t sMGoIt      = addPStr("Back/[;Forward/];JS Test/K;Console;Toggle JS/J;-;Reader Mode;View Page Source/U;Page Info/I;-;Bookmarks.../B;-;Prefer Dark Mode;Load Images;Cookies & Storage...");
     int16_t sMBk        = addPStr("Bookmarks");
     int16_t sMBkIt      = addPStr("Add Bookmark/D;Show All Bookmarks;-");
     int16_t sFindLbl    = addPStr("Find:");
@@ -12921,6 +13177,7 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.cmpwi(30, 11); a.beq("act_bk_show");
     a.cmpwi(30, kGoDarkItem); a.beq("act_dark");
     a.cmpwi(30, kGoImgItem); a.beq("act_loadimg");
+    a.cmpwi(30, kGoStorageItem); a.beq("act_storage");
     a.b("ev_loop");
 
     // Window Management (GoAway, DragWindow w/ live XOR frame, GrowWindow, ZoomWindow)
@@ -13017,6 +13274,7 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     emitOpenGeneratedTab("act_viewsrc", 68);
     emitOpenGeneratedTab("act_pageinfo", 69);
     emitOpenGeneratedTab("act_bk_show", 79);  // Go -> Bookmarks... (about:bookmarks page)
+    emitOpenGeneratedTab("act_storage", 85);  // Go -> Cookies & Storage... (about:storage page)
 
     // Bookmarks: Cmd+D adds current page + appends it live to the Bookmarks menu
     a.label("act_bk_add");
@@ -14866,38 +15124,99 @@ bool packageSimplePPCApp(const std::string& fragName,
 // Built-in PowerPC QuickDraw Styled Text & Color Shapes Showcase
 bool buildQuickDrawPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc) {
     const std::vector<std::pair<const char*, uint8_t>> imps = {
-        {"InitGraf", kPEFTVectorSymbol},       // 0
-        {"InitFonts", kPEFTVectorSymbol},      // 1
-        {"InitWindows", kPEFTVectorSymbol},    // 2
-        {"InitMenus", kPEFTVectorSymbol},      // 3
-        {"InitCursor", kPEFTVectorSymbol},     // 4
-        {"NewCWindow", kPEFTVectorSymbol},     // 5
-        {"SetPort", kPEFTVectorSymbol},        // 6
-        {"SetRect", kPEFTVectorSymbol},        // 7
-        {"EraseRect", kPEFTVectorSymbol},      // 8
-        {"PaintRect", kPEFTVectorSymbol},      // 9
-        {"FrameRoundRect", kPEFTVectorSymbol}, // 10
-        {"PaintOval", kPEFTVectorSymbol},      // 11
-        {"RGBForeColor", kPEFTVectorSymbol},   // 12
-        {"TextFont", kPEFTVectorSymbol},       // 13
-        {"TextFace", kPEFTVectorSymbol},       // 14
-        {"MoveTo", kPEFTVectorSymbol},         // 15
-        {"DrawString", kPEFTVectorSymbol},     // 16
-        {"WaitNextEvent", kPEFTVectorSymbol},  // 17
-        {"FindWindow", kPEFTVectorSymbol},     // 18
-        {"DragWindow", kPEFTVectorSymbol},     // 19
-        {"TrackGoAway", kPEFTVectorSymbol},    // 20
-        {"ExitToShell", kPEFTVectorSymbol},    // 21
-        {"qd", kPEFDataSymbol},                // 22
+        {"InitGraf",         kPEFTVectorSymbol}, // 0
+        {"InitFonts",        kPEFTVectorSymbol}, // 1
+        {"InitWindows",      kPEFTVectorSymbol}, // 2
+        {"InitMenus",        kPEFTVectorSymbol}, // 3
+        {"InitCursor",       kPEFTVectorSymbol}, // 4
+        {"NewCWindow",       kPEFTVectorSymbol}, // 5
+        {"SetPort",          kPEFTVectorSymbol}, // 6
+        {"SetRect",          kPEFTVectorSymbol}, // 7
+        {"EraseRect",        kPEFTVectorSymbol}, // 8
+        {"PaintRect",        kPEFTVectorSymbol}, // 9
+        {"FrameRect",        kPEFTVectorSymbol}, // 10
+        {"FrameRoundRect",   kPEFTVectorSymbol}, // 11
+        {"PaintOval",        kPEFTVectorSymbol}, // 12
+        {"RGBForeColor",     kPEFTVectorSymbol}, // 13
+        {"TextFont",         kPEFTVectorSymbol}, // 14
+        {"TextFace",         kPEFTVectorSymbol}, // 15
+        {"TextSize",         kPEFTVectorSymbol}, // 16
+        {"MoveTo",           kPEFTVectorSymbol}, // 17
+        {"LineTo",           kPEFTVectorSymbol}, // 18
+        {"DrawString",       kPEFTVectorSymbol}, // 19
+        {"PenSize",          kPEFTVectorSymbol}, // 20
+        {"OpenPoly",         kPEFTVectorSymbol}, // 21
+        {"ClosePoly",        kPEFTVectorSymbol}, // 22
+        {"PaintPoly",        kPEFTVectorSymbol}, // 23
+        {"FramePoly",        kPEFTVectorSymbol}, // 24
+        {"KillPoly",         kPEFTVectorSymbol}, // 25
+        {"NewGWorld",        kPEFTVectorSymbol}, // 26
+        {"GetGWorldPixMap",  kPEFTVectorSymbol}, // 27
+        {"LockPixels",       kPEFTVectorSymbol}, // 28
+        {"GetPixBaseAddr",   kPEFTVectorSymbol}, // 29
+        {"GetPixRowBytes",   kPEFTVectorSymbol}, // 30
+        {"CopyBits",         kPEFTVectorSymbol}, // 31
+        {"NewPixPat",        kPEFTVectorSymbol}, // 32
+        {"NewPixMap",        kPEFTVectorSymbol}, // 33
+        {"NewHandle",        kPEFTVectorSymbol}, // 34
+        {"FillCRect",        kPEFTVectorSymbol}, // 35
+        {"FillCOval",        kPEFTVectorSymbol}, // 36
+        {"NewPalette",       kPEFTVectorSymbol}, // 37
+        {"SetPalette",       kPEFTVectorSymbol}, // 38
+        {"ActivatePalette",  kPEFTVectorSymbol}, // 39
+        {"AnimatePalette",   kPEFTVectorSymbol}, // 40
+        {"BlockMove",        kPEFTVectorSymbol}, // 41
+        {"WaitNextEvent",    kPEFTVectorSymbol}, // 42
+        {"FindWindow",       kPEFTVectorSymbol}, // 43
+        {"DragWindow",       kPEFTVectorSymbol}, // 44
+        {"TrackGoAway",      kPEFTVectorSymbol}, // 45
+        {"ExitToShell",      kPEFTVectorSymbol}, // 46
+        {"qd",               kPEFDataSymbol},    // 47
     };
     auto impOff = [](int i) -> int16_t { return static_cast<int16_t>(8 + i * 4); };
 
-    constexpr int16_t kEvtOff = 128, kRectOff = 144, kHitOff = 152, kRgbOff = 160;
-    std::vector<uint8_t> data(208, 0);
+    // Data section layout (RTOC + off):
+    //   [8..199]:   48 import slots
+    //   [208..223]: EventRecord
+    //   [224..231]: scratch Rect
+    //   [232..239]: srcRect
+    //   [240..247]: dstRect
+    //   [248..251]: hitWin
+    //   [252..255]: gw32 ptr
+    //   [256..259]: gw8 ptr
+    //   [260..263]: gw8 pmH
+    //   [264..267]: pixPatH
+    //   [268..271]: starPolyH
+    //   [272..275]: palH
+    //   [276..279]: ctStripH (64-entry doubled rainbow CTabHandle for AnimatePalette)
+    //   [280..283]: ctLiveH (32-entry rotating CTabHandle for 8-bit palette strip GWorld)
+    //   [284..287]: cycleOn (1 = cycling active)
+    //   [288..295]: tmpEntry (8 B)
+    //   [296..343]: 6 RGBColor slots (8 B stride)
+    //   [344..399]: 8x8 32-bit PixPat tile? Placed dynamically after strings (256 B)
+    constexpr int16_t kEvtOff     = 208;
+    constexpr int16_t kRectOff    = 224;
+    constexpr int16_t kSrcRectOff = 232;
+    constexpr int16_t kDstRectOff = 240;
+    constexpr int16_t kHitOff     = 248;
+    constexpr int16_t kGw32Off    = 252;
+    constexpr int16_t kGw8Off     = 256;
+    constexpr int16_t kGw8PmOff   = 260;
+    constexpr int16_t kPixPatOff  = 264;
+    constexpr int16_t kStarOff    = 268;
+    constexpr int16_t kPalOff     = 272;
+    constexpr int16_t kCtDblOff   = 276;
+    constexpr int16_t kCtLiveOff  = 280;
+    constexpr int16_t kCycleOff   = 284;
+    constexpr int16_t kTmpEntOff  = 288;
+    constexpr int16_t kRgbOff     = 296;
+    static_assert(8 + 48 * 4 <= kEvtOff, "import slots overlap EventRecord");
+
+    std::vector<uint8_t> data(352, 0);
     auto putRgb = [&](int16_t off, uint16_t r, uint16_t g, uint16_t b) {
-        data[off] = r >> 8; data[off+1] = r & 0xFF;
-        data[off+2] = g >> 8; data[off+3] = g & 0xFF;
-        data[off+4] = b >> 8; data[off+5] = b & 0xFF;
+        data[off] = static_cast<uint8_t>(r >> 8); data[off + 1] = static_cast<uint8_t>(r & 0xFF);
+        data[off + 2] = static_cast<uint8_t>(g >> 8); data[off + 3] = static_cast<uint8_t>(g & 0xFF);
+        data[off + 4] = static_cast<uint8_t>(b >> 8); data[off + 5] = static_cast<uint8_t>(b & 0xFF);
     };
     putRgb(kRgbOff +  0, 0x0000, 0x0000, 0x0000); // Black
     putRgb(kRgbOff +  8, 0x1A1A, 0x4C4C, 0xB8B8); // Classic Mac Blue
@@ -14914,88 +15233,313 @@ bool buildQuickDrawPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRs
         while (data.size() & 3u) data.push_back(0);
         return off;
     };
-    int16_t sTitle = addPStr("QuickDraw Styled Text & Color Showcase (PPC)");
+    int16_t sTitle   = addPStr("QuickDraw Direct-Color & Polygons Showcase (PPC)");
+    int16_t sLblGW   = addPStr("32-bit GWorld (ditherCopy)");
+    int16_t sLblStar = addPStr("Even-Odd Star Poly");
+    int16_t sLblPat  = addPStr("32-bit PixPat Fill");
+    int16_t sLblPal  = addPStr("AnimatePalette Live Color-Cycling (C: Pause/Play, P: Step, Q: Quit)");
+
     struct Sample { int16_t font; uint8_t face; int16_t rgbOff; int16_t y; int16_t strOff; };
     const Sample samples[] = {
-        {FONT_CHICAGO, STYLE_PLAIN,                             0,  28, addPStr("Chicago 12 - Plain System Font")},
-        {FONT_CHICAGO, STYLE_BOLD,                              8,  52, addPStr("Chicago 12 - Bold Face (0x01)")},
-        {FONT_CHICAGO, STYLE_ITALIC,                           16,  76, addPStr("Chicago 12 - Slanted Italic Face (0x02)")},
-        {FONT_CHICAGO, STYLE_UNDERLINE,                        24, 100, addPStr("Chicago 12 - Underlined Text Face (0x04)")},
-        {FONT_CHICAGO, STYLE_OUTLINE,                           8, 126, addPStr("Chicago 12 - Hollow 1px Outline (0x08)")},
-        {FONT_CHICAGO, STYLE_SHADOW,                           32, 154, addPStr("Chicago 12 - Classic Drop Shadow (0x10)")},
-        {FONT_CHICAGO, STYLE_CONDENSE,                          0, 180, addPStr("Chicago 12 - Condensed Spacing (0x20)")},
-        {FONT_CHICAGO, STYLE_EXTEND,                           16, 204, addPStr("Chicago 12 - Extended Spacing (0x40)")},
-        {FONT_CHICAGO, STYLE_BOLD | STYLE_ITALIC | STYLE_UNDERLINE, 24, 230, addPStr("Combined: Bold + Italic + Underline")},
-        {FONT_CHICAGO, STYLE_ITALIC | STYLE_SHADOW,            32, 258, addPStr("Combined: Italic + Drop Shadow!")},
-        {FONT_GENEVA,  STYLE_OUTLINE,                           8, 286, addPStr("Geneva 9 - Hollow Outline Specimen")},
-        {FONT_MONACO,  STYLE_SHADOW | STYLE_UNDERLINE,          0, 312, addPStr("Monaco 9 - Monospace Shadow + Underline")},
+        {FONT_CHICAGO, STYLE_PLAIN,                               0,  26, addPStr("Chicago 12 - Plain System Font")},
+        {FONT_CHICAGO, STYLE_BOLD,                                8,  48, addPStr("Chicago 12 - Bold Face (0x01)")},
+        {FONT_CHICAGO, STYLE_ITALIC,                             16,  70, addPStr("Chicago 12 - Slanted Italic (0x02)")},
+        {FONT_CHICAGO, STYLE_UNDERLINE,                          24,  92, addPStr("Chicago 12 - Underlined (0x04)")},
+        {FONT_CHICAGO, STYLE_OUTLINE,                             8, 116, addPStr("Chicago 12 - Hollow Outline (0x08)")},
+        {FONT_CHICAGO, STYLE_SHADOW,                             32, 142, addPStr("Chicago 12 - Drop Shadow (0x10)")},
+        {FONT_CHICAGO, STYLE_CONDENSE,                            0, 166, addPStr("Chicago 12 - Condensed (0x20)")},
+        {FONT_CHICAGO, STYLE_EXTEND,                             16, 188, addPStr("Chicago 12 - Extended (0x40)")},
+        {FONT_CHICAGO, STYLE_BOLD | STYLE_ITALIC | STYLE_UNDERLINE, 24, 212, addPStr("Bold + Italic + Underline")},
+        {FONT_CHICAGO, STYLE_ITALIC | STYLE_SHADOW,              32, 238, addPStr("Italic + Drop Shadow")},
+        {FONT_GENEVA,  STYLE_OUTLINE,                             8, 264, addPStr("Geneva 9 - Outline Specimen")},
+        {FONT_MONACO,  STYLE_SHADOW | STYLE_UNDERLINE,            0, 286, addPStr("Monaco 9 - Shadow + Underline")},
     };
+
+    // Embed 32-entry rainbow ColorTable entries (256 B) for initializing ctLiveH and ctDblH
+    auto putBe16 = [&](uint16_t v) {
+        data.push_back(static_cast<uint8_t>(v >> 8));
+        data.push_back(static_cast<uint8_t>(v & 0xFF));
+    };
+    auto putBe32 = [&](uint32_t v) {
+        putBe16(static_cast<uint16_t>(v >> 16));
+        putBe16(static_cast<uint16_t>(v & 0xFFFF));
+    };
+    auto hsvToMac16 = [](double h, double s, double v, uint16_t& outR, uint16_t& outG, uint16_t& outB) {
+        double c = v * s;
+        double x = c * (1.0 - std::fabs(std::fmod(h / 60.0, 2.0) - 1.0));
+        double m = v - c;
+        double r = 0, g = 0, b = 0;
+        if (h < 60) { r = c; g = x; }
+        else if (h < 120) { r = x; g = c; }
+        else if (h < 180) { g = c; b = x; }
+        else if (h < 240) { g = x; b = c; }
+        else if (h < 300) { r = x; b = c; }
+        else { r = c; b = x; }
+        auto q = [](double d) { return static_cast<uint16_t>(std::clamp(d * 65535.0, 0.0, 65535.0)); };
+        outR = q(r + m); outG = q(g + m); outB = q(b + m);
+    };
+    constexpr int kPalN = 32;
+    int16_t kCtLiveDataOff = static_cast<int16_t>(data.size());
+    putBe32(0x0000A700u); putBe16(0x8000u); putBe16(static_cast<uint16_t>(kPalN - 1));
+    for (int i = 0; i < kPalN; ++i) {
+        uint16_t rr = 0, gg = 0, bb = 0;
+        hsvToMac16((360.0 * i) / kPalN, 0.92, 0.98, rr, gg, bb);
+        putBe16(static_cast<uint16_t>(i)); putBe16(rr); putBe16(gg); putBe16(bb);
+    }
+    int16_t kCtDblDataOff = static_cast<int16_t>(data.size());
+    putBe32(0x0000A701u); putBe16(0x8000u); putBe16(static_cast<uint16_t>(kPalN * 2 - 1));
+    for (int i = 0; i < kPalN * 2; ++i) {
+        uint16_t rr = 0, gg = 0, bb = 0;
+        hsvToMac16((360.0 * (i % kPalN)) / kPalN, 0.92, 0.98, rr, gg, bb);
+        putBe16(static_cast<uint16_t>(i)); putBe16(rr); putBe16(gg); putBe16(bb);
+    }
+    // Embed 8x8 32-bit colorful PixPat tile (256 B: diagonal blue/gold/crimson/white weave)
+    int16_t kTileOff = static_cast<int16_t>(data.size());
+    const uint32_t tileCols[4] = {0x001A4CB8u, 0x00EE9911u, 0x00CC2233u, 0x00F4F6FAu};
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            putBe32(tileCols[((x / 2) + (y / 2)) & 3]);
+        }
+    }
+
+    constexpr int16_t kWinW = 600, kWinH = 408;
+    constexpr int16_t kGwW = 160, kGwH = 100;
+    constexpr int16_t kStripW = 256, kStripH = 48;
 
     PPCAsm a;
     a.mflr(0); a.stw(0, 8, 1); a.stwu(1, -128, 1);
-    a.lwz(23, impOff(22), 2);
+    a.lwz(23, impOff(47), 2); // &qd
     a.addi(3, 23, 202); a.callTVector(impOff(0));
     a.callTVector(impOff(1)); a.callTVector(impOff(2));
     a.callTVector(impOff(3)); a.callTVector(impOff(4));
 
-    a.addi(3, 2, kRectOff); a.li(4, 40); a.li(5, 48); a.li(6, 580); a.li(7, 420);
+    // Create main color window {44, 20, 452, 620} (600x408)
+    a.addi(3, 2, kRectOff); a.li(4, 20); a.li(5, 44); a.li(6, 620); a.li(7, 452);
     a.callTVector(impOff(7));
     a.li(3, 0); a.addi(4, 2, kRectOff); a.addi(5, 2, sTitle);
     a.li(6, 1); a.li(7, 0); a.li(8, -1); a.li(9, 1); a.li(10, 0);
     a.callTVector(impOff(5)); a.mr(20, 3);
     a.callTVector(impOff(6));
 
+    // 1. Allocate 32-bit direct-color offscreen GWorld (160x100) and fill gradient in pure PPC asm
+    a.addi(3, 2, kSrcRectOff); a.li(4, 0); a.li(5, 0); a.li(6, kGwW); a.li(7, kGwH);
+    a.callTVector(impOff(7));
+    a.addi(3, 2, kGw32Off); a.li(4, 32); a.addi(5, 2, kSrcRectOff); a.li(6, 0); a.li(7, 0); a.li(8, 0);
+    a.callTVector(impOff(26));
+    a.lwz(3, kGw32Off, 2); a.callTVector(impOff(27)); a.mr(24, 3); // pmH
+    a.mr(3, 24); a.callTVector(impOff(28));
+    a.mr(3, 24); a.callTVector(impOff(29)); a.mr(25, 3); // basePtr
+    a.mr(3, 24); a.callTVector(impOff(30)); a.mr(26, 3); // rowBytes
+
+    // Fill 32-bit RGB gradient: R = x * 255 / 159, G = y * 255 / 99, B = ((x ^ y) * 3) & 255
+    // Keep current row base in r27, pixel cursor in r28
+    a.mr(27, 25);
+    a.li(21, 0); // y
+    a.label("gw32_y");
+    a.mr(28, 27);
+    a.li(22, 0); // x
+    a.label("gw32_x");
+    a.mulli(3, 22, 255); a.li(4, kGwW - 1); a.divw(3, 3, 4); // R
+    a.mulli(5, 21, 255); a.li(4, kGwH - 1); a.divw(5, 5, 4); // G
+    a.subf(6, 22, 21); a.cmpwi(6, 0); a.bge("gw32_bpos"); a.neg(6, 6); a.label("gw32_bpos");
+    a.mulli(6, 6, 3); a.andi_(6, 6, 0xFFu); // B = abs(y - x) * 3 & 0xFF
+    a.slwi(3, 3, 16); a.slwi(5, 5, 8); a.add(3, 3, 5); a.add(3, 3, 6);
+    a.stw(3, 0, 28);
+    a.addi(28, 28, 4);
+    a.addi(22, 22, 1);
+    a.cmpwi(22, kGwW); a.blt("gw32_x");
+    a.add(27, 27, 26);
+    a.addi(21, 21, 1);
+    a.cmpwi(21, kGwH); a.blt("gw32_y");
+
+    // 2. Build 32-entry live CTabHandle + 64-entry doubled CTabHandle & attach Palette
+    a.li(3, 8 + kPalN * 8); a.callTVector(impOff(34)); a.stw(3, kCtLiveOff, 2);
+    a.lwz(4, 0, 3); a.addi(3, 2, kCtLiveDataOff); a.li(5, 8 + kPalN * 8); a.callTVector(impOff(41));
+    a.li(3, 8 + kPalN * 2 * 8); a.callTVector(impOff(34)); a.stw(3, kCtDblOff, 2);
+    a.lwz(4, 0, 3); a.addi(3, 2, kCtDblDataOff); a.li(5, 8 + kPalN * 2 * 8); a.callTVector(impOff(41));
+    a.li(3, kPalN); a.lwz(4, kCtLiveOff, 2); a.li(5, 4); a.li(6, 0);
+    a.callTVector(impOff(37)); a.stw(3, kPalOff, 2); // NewPalette(32, ctLiveH, pmAnimated, 0)
+    a.mr(4, 3); a.mr(3, 20); a.li(5, 1);
+    a.callTVector(impOff(38)); // SetPalette(win, palH, true)
+
+    // 3. Allocate 8-bit offscreen GWorld (256x48) filled with 32 stripes (indices 0..31)
+    a.addi(3, 2, kSrcRectOff); a.li(4, 0); a.li(5, 0); a.li(6, kStripW); a.li(7, kStripH);
+    a.callTVector(impOff(7));
+    a.addi(3, 2, kGw8Off); a.li(4, 8); a.addi(5, 2, kSrcRectOff); a.lwz(6, kCtLiveOff, 2); a.li(7, 0); a.li(8, 0);
+    a.callTVector(impOff(26));
+    a.lwz(3, kGw8Off, 2); a.callTVector(impOff(27)); a.stw(3, kGw8PmOff, 2); a.mr(24, 3);
+    a.mr(3, 24); a.callTVector(impOff(28));
+    a.mr(3, 24); a.callTVector(impOff(29)); a.mr(25, 3);
+    a.mr(3, 24); a.callTVector(impOff(30)); a.mr(26, 3);
+    a.mr(27, 25); a.li(21, 0);
+    a.label("gw8_y");
+    a.li(22, 0);
+    a.label("gw8_x");
+    a.srwi(3, 22, 3); // stripe = x / 8 in 0..31
+    a.stbx(3, 27, 22);
+    a.addi(22, 22, 1);
+    a.cmpwi(22, kStripW); a.blt("gw8_x");
+    a.add(27, 27, 26); a.addi(21, 21, 1);
+    a.cmpwi(21, kStripH); a.blt("gw8_y");
+
+    // 4. Build 32-bit patType=1 8x8 PixPatHandle
+    a.callTVector(impOff(32)); a.stw(3, kPixPatOff, 2); // ppH
+    a.callTVector(impOff(33)); a.mr(24, 3);             // pmH
+    a.li(3, 256); a.callTVector(impOff(34)); a.mr(25, 3); // dataH
+    a.lwz(4, 0, 25); a.addi(3, 2, kTileOff); a.li(5, 256); a.callTVector(impOff(41));
+    a.lwz(6, 0, 24); // *pmH
+    a.lis(3, static_cast<int16_t>(0x8000u)); a.ori(3, 3, 32u); a.sth(3, 4, 6); // rowBytes = 0x8020
+    a.li(3, 0); a.sth(3, 6, 6); a.sth(3, 8, 6); a.li(3, 8); a.sth(3, 10, 6); a.sth(3, 12, 6); // bounds {0,0,8,8}
+    a.li(3, 16); a.sth(3, 30, 6); // pixelType = RGBDirect
+    a.li(3, 32); a.sth(3, 32, 6); // pixelSize = 32
+    a.li(3, 3);  a.sth(3, 34, 6); // cmpCount = 3
+    a.li(3, 8);  a.sth(3, 36, 6); // cmpSize = 8
+    a.lwz(7, kPixPatOff, 2); a.lwz(7, 0, 7); // *ppH
+    a.li(3, 1); a.sth(3, 0, 7);   // patType = 1
+    a.stw(24, 2, 7);              // patMap = pmH
+    a.stw(25, 6, 7);              // patData = dataH
+
+    // 5. Record self-intersecting 5-point even-odd star polygon (centered in right-middle left box)
+    a.callTVector(impOff(21)); a.stw(3, kStarOff, 2); // OpenPoly
+    const int16_t starPts[6][2] = {
+        {398, 168}, {429, 256}, {350, 200}, {446, 200}, {367, 256}, {398, 168}
+    };
+    a.li(3, starPts[0][0]); a.li(4, starPts[0][1]); a.callTVector(impOff(17));
+    for (int i = 1; i < 6; ++i) {
+        a.li(3, starPts[i][0]); a.li(4, starPts[i][1]); a.callTVector(impOff(18));
+    }
+    a.callTVector(impOff(22)); // ClosePoly
+
+    // Initialize cycling state: cycleOn = 1, r28 = shift = 0
+    a.li(3, 1); a.stw(3, kCycleOff, 2);
+    a.li(29, 0); // palette shift counter (preserved across event loop)
+
+    // =========================================================================
+    // FULL REDRAW
+    // =========================================================================
     a.label("redraw");
     a.mr(3, 20); a.callTVector(impOff(6));
-    a.addi(3, 2, kRectOff); a.li(4, 0); a.li(5, 0); a.li(6, 540); a.li(7, 372);
+    a.addi(3, 2, kRectOff); a.li(4, 0); a.li(5, 0); a.li(6, kWinW); a.li(7, kWinH);
     a.callTVector(impOff(7)); a.addi(3, 2, kRectOff); a.callTVector(impOff(8));
 
-    // Vibrant Color QuickDraw shape swatches on the right panel
-    int16_t shapeRgb[4] = {8, 16, 24, 40};
-    for (int i = 0; i < 4; ++i) {
-        a.addi(3, 2, static_cast<int16_t>(kRgbOff + shapeRgb[i])); a.callTVector(impOff(12));
-        a.addi(3, 2, kRectOff);
-        a.li(4, 415); a.li(5, static_cast<int16_t>(24 + i * 82));
-        a.li(6, 515); a.li(7, static_cast<int16_t>(92 + i * 82));
-        a.callTVector(impOff(7));
-        a.addi(3, 2, kRectOff);
-        if (i & 1) a.callTVector(impOff(11)); // PaintOval
-        else       a.callTVector(impOff(9));  // PaintRect
-    }
-
+    // Left panel: styled QuickDraw text specimens
     for (const auto& sp : samples) {
-        a.addi(3, 2, static_cast<int16_t>(kRgbOff + sp.rgbOff)); a.callTVector(impOff(12));
-        a.li(3, sp.font); a.callTVector(impOff(13));
-        a.li(3, sp.face); a.callTVector(impOff(14));
-        a.li(3, 18); a.li(4, sp.y); a.callTVector(impOff(15));
-        a.addi(3, 2, sp.strOff); a.callTVector(impOff(16));
+        a.addi(3, 2, static_cast<int16_t>(kRgbOff + sp.rgbOff)); a.callTVector(impOff(13));
+        a.li(3, sp.font); a.callTVector(impOff(14));
+        a.li(3, sp.face); a.callTVector(impOff(15));
+        a.li(3, 16); a.li(4, sp.y); a.callTVector(impOff(17));
+        a.addi(3, 2, sp.strOff); a.callTVector(impOff(19));
     }
-    a.addi(3, 2, kRgbOff); a.callTVector(impOff(12));
-    a.li(3, STYLE_PLAIN); a.callTVector(impOff(14));
+    a.addi(3, 2, kRgbOff); a.callTVector(impOff(13));
+    a.li(3, FONT_CHICAGO); a.callTVector(impOff(14));
+    a.li(3, STYLE_PLAIN); a.callTVector(impOff(15));
 
+    // Subtle divider between left text column and right graphics panels
+    a.li(3, 330); a.li(4, 10); a.callTVector(impOff(17));
+    a.li(3, 330); a.li(4, 294); a.callTVector(impOff(18));
+
+    // Right-top: 32-bit GWorld blitted via Bayer ditherCopy (mode 64)
+    a.li(3, 344); a.li(4, 22); a.callTVector(impOff(17));
+    a.addi(3, 2, sLblGW); a.callTVector(impOff(19));
+    a.addi(3, 2, kSrcRectOff); a.li(4, 0); a.li(5, 0); a.li(6, kGwW); a.li(7, kGwH); a.callTVector(impOff(7));
+    a.addi(3, 2, kDstRectOff); a.li(4, 344); a.li(5, 30); a.li(6, 584); a.li(7, 134); a.callTVector(impOff(7));
+    a.lwz(3, kGw32Off, 2); a.addi(3, 3, 2);
+    a.addi(4, 20, 2);
+    a.addi(5, 2, kSrcRectOff); a.addi(6, 2, kDstRectOff);
+    a.li(7, 64); // ditherCopy!
+    a.li(8, 0);
+    a.callTVector(impOff(31));
+    a.addi(3, 2, kDstRectOff); a.callTVector(impOff(10));
+
+    // Right-middle left: even-odd 5-point star polygon (crimson fill + black 2px frame)
+    a.li(3, 344); a.li(4, 158); a.callTVector(impOff(17));
+    a.addi(3, 2, sLblStar); a.callTVector(impOff(19));
+    a.addi(3, 2, static_cast<int16_t>(kRgbOff + 16)); a.callTVector(impOff(13));
+    a.lwz(3, kStarOff, 2); a.callTVector(impOff(23)); // PaintPoly
+    a.addi(3, 2, kRgbOff); a.callTVector(impOff(13));
+    a.li(3, 2); a.li(4, 2); a.callTVector(impOff(20));
+    a.lwz(3, kStarOff, 2); a.callTVector(impOff(24)); // FramePoly
+    a.li(3, 1); a.li(4, 1); a.callTVector(impOff(20));
+
+    // Right-middle right: 32-bit multi-color PixPat fill (FillCRect + FillCOval)
+    a.li(3, 472); a.li(4, 158); a.callTVector(impOff(17));
+    a.addi(3, 2, sLblPat); a.callTVector(impOff(19));
+    a.addi(3, 2, kRectOff); a.li(4, 472); a.li(5, 168); a.li(6, 584); a.li(7, 212); a.callTVector(impOff(7));
+    a.addi(3, 2, kRectOff); a.lwz(4, kPixPatOff, 2); a.callTVector(impOff(35)); // FillCRect
+    a.addi(3, 2, kRectOff); a.callTVector(impOff(10));
+    a.addi(3, 2, kRectOff); a.li(4, 472); a.li(5, 220); a.li(6, 584); a.li(7, 266); a.callTVector(impOff(7));
+    a.addi(3, 2, kRectOff); a.lwz(4, kPixPatOff, 2); a.callTVector(impOff(36)); // FillCOval
+
+    // Bottom panel caption
+    a.li(3, 16); a.li(4, 314); a.callTVector(impOff(17));
+    a.addi(3, 2, sLblPal); a.callTVector(impOff(19));
+
+    // Blit palette strip (and re-run on every color-cycle tick!)
+    a.label("blit_strip");
+    a.mr(3, 20); a.callTVector(impOff(6));
+    a.addi(3, 2, kSrcRectOff); a.li(4, 0); a.li(5, 0); a.li(6, kStripW); a.li(7, kStripH); a.callTVector(impOff(7));
+    a.addi(3, 2, kDstRectOff); a.li(4, 16); a.li(5, 324); a.li(6, 584); a.li(7, 376); a.callTVector(impOff(7));
+    a.lwz(3, kGw8Off, 2); a.addi(3, 3, 2);
+    a.addi(4, 20, 2);
+    a.addi(5, 2, kSrcRectOff); a.addi(6, 2, kDstRectOff);
+    a.li(7, 0); a.li(8, 0);
+    a.callTVector(impOff(31));
+    a.addi(3, 2, kDstRectOff); a.callTVector(impOff(10));
+
+    // =========================================================================
+    // EVENT LOOP
+    // =========================================================================
     a.label("ev_loop");
-    a.li(3, -1); a.addi(4, 2, kEvtOff); a.li(5, 4); a.li(6, 0);
-    a.callTVector(impOff(17));
-    a.cmpwi(3, 0); a.beq("ev_loop");
+    a.li(3, -1); a.addi(4, 2, kEvtOff); a.li(5, 2); a.li(6, 0);
+    a.callTVector(impOff(42));
+    a.cmpwi(3, 0); a.beq("ev_idle");
     a.lhz(3, kEvtOff, 2);
     a.cmpwi(3, 6); a.beq("redraw");
     a.cmpwi(3, 3); a.beq("do_key");
     a.cmpwi(3, 1); a.bne("ev_loop");
-    a.lwz(3, kEvtOff + 10, 2); a.addi(4, 2, kHitOff); a.callTVector(impOff(18));
+    a.lwz(3, kEvtOff + 10, 2); a.addi(4, 2, kHitOff); a.callTVector(impOff(43));
     a.cmpwi(3, 6); a.beq("do_goaway");
     a.cmpwi(3, 4); a.bne("ev_loop");
     a.lwz(3, kHitOff, 2); a.lwz(4, kEvtOff + 10, 2); a.addi(5, 23, 86);
-    a.callTVector(impOff(19)); a.b("redraw");
+    a.callTVector(impOff(44)); a.b("redraw");
+
+    a.label("ev_idle");
+    a.lwz(3, kCycleOff, 2);
+    a.cmpwi(3, 0); a.beq("ev_loop");
+    a.label("step_cycle");
+    // Rotate live CTabHandle entries 0..31 by one slot & bump ctSeed + call AnimatePalette
+    a.lwz(3, kCtLiveOff, 2); a.lwz(31, 0, 3); // *ctLiveH
+    a.lwz(3, 8, 31); a.stw(3, kTmpEntOff, 2);
+    a.lwz(3, 12, 31); a.stw(3, static_cast<int16_t>(kTmpEntOff + 4), 2);
+    a.addi(3, 31, 16); a.addi(4, 31, 8); a.li(5, (kPalN - 1) * 8);
+    a.callTVector(impOff(41)); // BlockMove
+    a.lwz(3, kTmpEntOff, 2); a.stw(3, static_cast<int16_t>(8 + (kPalN - 1) * 8), 31);
+    a.lwz(3, static_cast<int16_t>(kTmpEntOff + 4), 2); a.stw(3, static_cast<int16_t>(8 + (kPalN - 1) * 8 + 4), 31);
+    a.lwz(3, 0, 31); a.addi(3, 3, 1); a.stw(3, 0, 31); // bump ctSeed
+    a.addi(29, 29, 1); a.andi_(29, 29, static_cast<uint16_t>(kPalN - 1));
+    a.mr(3, 20); a.lwz(4, kCtDblOff, 2); a.mr(5, 29); a.li(6, 16); a.li(7, kPalN);
+    a.callTVector(impOff(40)); // AnimatePalette(win, ctDblH, shift, 16, 32)
+    a.b("blit_strip");
+
     a.label("do_goaway");
-    a.lwz(3, kHitOff, 2); a.lwz(4, kEvtOff + 10, 2); a.callTVector(impOff(20));
+    a.lwz(3, kHitOff, 2); a.lwz(4, kEvtOff + 10, 2); a.callTVector(impOff(45));
     a.cmpwi(3, 0); a.bne("do_exit"); a.b("ev_loop");
     a.label("do_key");
     a.lwz(3, kEvtOff + 2, 2); a.andi_(3, 3, 0xFFu);
     a.cmpwi(3, 'q'); a.beq("do_exit");
     a.cmpwi(3, 27);  a.beq("do_exit");
+    a.cmpwi(3, 'p'); a.beq("step_cycle");
+    a.cmpwi(3, 'P'); a.beq("step_cycle");
+    a.cmpwi(3, 'c'); a.beq("tog_cycle");
+    a.cmpwi(3, 'C'); a.beq("tog_cycle");
     a.b("ev_loop");
+    a.label("tog_cycle");
+    a.lwz(3, kCycleOff, 2); a.li(4, 1);
+    a.cmpwi(3, 0); a.beq("tc_set"); a.li(4, 0); a.label("tc_set");
+    a.stw(4, kCycleOff, 2); a.b("ev_loop");
     a.label("do_exit");
-    a.callTVector(impOff(21)); a.blr();
+    a.lwz(3, kStarOff, 2); a.callTVector(impOff(25)); // KillPoly
+    a.callTVector(impOff(46)); a.blr();
 
     if (!a.resolve()) return false;
     return packageSimplePPCApp("QuickDraw (PPC)", a.code, data, imps, outDataFork, outRsrc);

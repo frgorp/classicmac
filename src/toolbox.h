@@ -673,7 +673,7 @@ private:
     uint32_t scrapHandle_ = 0;
     uint32_t scrapInfoPtr_ = 0;
     uint32_t scrapNamePtr_ = 0;
-    void syncHostClipboardToScrap();
+    bool syncHostClipboardToScrap();
     void rebuildScrapHandle();
 
     // AppleEvents Core (_Pack8 / 0xA816) state
@@ -1277,6 +1277,7 @@ private:
     bool handleScriptUtil();
     bool handleSoundDispatch();
     bool handlePaletteDispatch();
+    bool handleCompressionDispatch();
     bool handlePack3StdFile();
     bool handleTEDispatch();
 };

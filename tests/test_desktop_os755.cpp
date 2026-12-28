@@ -4808,5 +4808,242 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebToggleImagesCmdShiftI) {
     desktop.render();
 }
 
+namespace {
+
+static void clickAppleMenuItem(MacDesktop& desktop, int itemIdx) {
+    desktop.onMouseDown(16, 10, false, false, false);
+    int y = 21;
+    for (int i = 0; i < itemIdx; ++i) {
+        y += (i == 1 || i == 8 || i == 14 || i == 19 || i == 21) ? 9 : 16;
+    }
+    desktop.onMouseDown(24, y + 8, false, false, false);
+    desktop.onMouseUp(24, y + 8);
+}
+
+static const DeskWindow* findTopWin(const MacDesktop& desktop) {
+    const auto& ws = desktop.windows();
+    return ws.empty() ? nullptr : &ws.back();
+}
+
+} // namespace
+
+TEST_F(DesktopOS755Fixture, AppleSystemProfilerTabsLiveReportAndCopy) {
+    // Open via Apple menu item 30 (Apple System Profiler) on Hi-Res color screen
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+    clickAppleMenuItem(desktop, 30);
+    const DeskWindow* sp = findTopWin(desktop);
+    ASSERT_NE(sp, nullptr);
+    EXPECT_EQ(sp->kind, DeskWinKind::SystemProfiler);
+    EXPECT_EQ(desktop.systemProfilerTab(), 0);
+    desktop.render();
+
+    // Switch through all 4 tabs via mouse clicks (y=54 inside tab strip y=44..64)
+    int w = sp->rect.width();
+    int tabW = (w - 28) / 4;
+    for (int t = 0; t < 4; ++t) {
+        int tx = sp->rect.left + 12 + t * (tabW + 1) + tabW / 2;
+        int ty = sp->rect.top + 54;
+        desktop.onMouseDown(tx, ty, false, false, false);
+        desktop.onMouseUp(tx, ty);
+        EXPECT_EQ(desktop.systemProfilerTab(), t);
+        desktop.render();
+    }
+
+    // Also test keyboard tab shortcuts '1'..'4'
+    desktop.onKeyDown('2', 0x13, false, false);
+    EXPECT_EQ(desktop.systemProfilerTab(), 1);
+    desktop.onKeyDown('1', 0x12, false, false);
+    EXPECT_EQ(desktop.systemProfilerTab(), 0);
+
+    // Click Copy Report button (footer left x=12..112, y=height-29..height-9)
+    std::string clipOut;
+    tb.onSetClipboard = [&](const std::string& s) { clipOut = s; };
+    int bx = sp->rect.left + 60;
+    int by = sp->rect.top + sp->rect.height() - 19;
+    desktop.onMouseDown(bx, by, false, false, false);
+    desktop.onMouseUp(bx, by);
+    EXPECT_NE(clipOut.find("=== Apple System Profiler Report ==="), std::string::npos);
+    EXPECT_NE(clipOut.find("Mac OS 7.5.5"), std::string::npos);
+    EXPECT_NE(clipOut.find("1024 x 768"), std::string::npos);
+    EXPECT_NE(clipOut.find("Color (RGB / 8-bit VRAM)"), std::string::npos);
+    EXPECT_NE(clipOut.find("Macintosh HD"), std::string::npos);
+    EXPECT_NE(clipOut.find("[System Extensions]"), std::string::npos);
+
+    // Cmd+C also copies the full report
+    clipOut.clear();
+    desktop.onKeyDown('c', 0x08, false, true);
+    EXPECT_NE(clipOut.find("Largest Unused Block:"), std::string::npos);
+}
+
+TEST_F(DesktopOS755Fixture, CalculatorPaperTapeHistoryAndKeyCapsModifierLabels) {
+    // 1. Calculator Paper Tape via Cmd+T + live computation history + Clear + Copy Tape
+    clickAppleMenuItem(desktop, 3); // Calculator
+    const DeskWindow* cw = findTopWin(desktop);
+    ASSERT_NE(cw, nullptr);
+    EXPECT_EQ(cw->kind, DeskWinKind::Calculator);
+    EXPECT_FALSE(desktop.isCalculatorTapeOpen());
+    int closedW = cw->rect.width();
+
+    desktop.onKeyDown('t', 0x11, false, true); // Cmd+T toggles tape
+    EXPECT_TRUE(desktop.isCalculatorTapeOpen());
+    cw = findTopWin(desktop);
+    ASSERT_NE(cw, nullptr);
+    EXPECT_GT(cw->rect.width(), closedW + 100);
+
+    // 12 + 34 = 46, * 2 = 92
+    for (char ch : std::string("12+34=*2=")) {
+        desktop.onKeyDown(static_cast<uint8_t>(ch), 0, false, false);
+    }
+    const auto& tape = desktop.calculatorTape();
+    ASSERT_EQ(tape.size(), 2u);
+    EXPECT_EQ(tape[0], "12 + 34 = 46");
+    EXPECT_EQ(tape[1], "46 * 2 = 92");
+
+    std::string clipOut;
+    tb.onSetClipboard = [&](const std::string& s) { clipOut = s; };
+    EXPECT_TRUE(desktop.copyCalculatorTape());
+    EXPECT_NE(clipOut.find("12 + 34 = 46"), std::string::npos);
+    EXPECT_NE(clipOut.find("46 * 2 = 92"), std::string::npos);
+
+    // Clear button inside Paper Tape panel
+    int clearX = cw->rect.left + 126 + 75;
+    int clearY = cw->rect.top + (cw->rect.height() - 8) - 13;
+    desktop.onMouseDown(clearX, clearY, false, false, false);
+    desktop.onMouseUp(clearX, clearY);
+    EXPECT_TRUE(desktop.calculatorTape().empty());
+    desktop.render();
+
+    // 2. Key Caps live Shift / Option / Shift+Option MacRoman labels & click insertion
+    clickAppleMenuItem(desktop, 11); // Key Caps
+    const DeskWindow* kc = findTopWin(desktop);
+    ASSERT_NE(kc, nullptr);
+    EXPECT_EQ(kc->kind, DeskWinKind::KeyCaps);
+    EXPECT_EQ(desktop.keyCapsCharAt(1, 2), static_cast<uint8_t>('e'));
+
+    // Click Option toggle (x=61..107, y=136..160)
+    desktop.onMouseDown(kc->rect.left + 84, kc->rect.top + 148, false, false, false);
+    desktop.onMouseUp(kc->rect.left + 84, kc->rect.top + 148);
+    EXPECT_TRUE(desktop.keyCapsOption());
+    EXPECT_FALSE(desktop.keyCapsShift());
+    EXPECT_EQ(desktop.keyCapsCharAt(0, 2), 0xAAu); // TM
+    EXPECT_EQ(desktop.keyCapsCharAt(1, 2), 0x8Eu); // e-acute
+    EXPECT_EQ(desktop.keyCapsCharAt(1, 3), 0xA8u); // registered
+    EXPECT_EQ(desktop.keyCapsCharAt(2, 4), 0xA9u); // copyright
+    EXPECT_EQ(desktop.keyCapsCharAt(3, 5), 0x96u); // n-tilde
+
+    // Click 'g' key (row 2, col 4 -> x=28+4*26+12=144, y=34+2*25+11=95) inserts copyright (0xA9)
+    desktop.onMouseDown(kc->rect.left + 144, kc->rect.top + 95, false, false, false);
+    desktop.onMouseUp(kc->rect.left + 144, kc->rect.top + 95);
+    ASSERT_EQ(desktop.keyCapsText().size(), 1u);
+    EXPECT_EQ(static_cast<uint8_t>(desktop.keyCapsText()[0]), 0xA9u);
+
+    // Click Shift toggle (x=8..58, y=136..160) -> Shift+Option
+    desktop.onMouseDown(kc->rect.left + 32, kc->rect.top + 148, false, false, false);
+    desktop.onMouseUp(kc->rect.left + 32, kc->rect.top + 148);
+    EXPECT_TRUE(desktop.keyCapsShift());
+    EXPECT_TRUE(desktop.keyCapsOption());
+    EXPECT_EQ(desktop.keyCapsCharAt(0, 2), 0xDBu); // Euro
+    EXPECT_EQ(desktop.keyCapsCharAt(0, 12), 0xB1u); // plus-minus
+    EXPECT_EQ(desktop.keyCapsCharAt(2, 7), 0xF0u); // Apple logo
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, EmbeddedMacWebStorageInspectorAndExportBookmarksHtml) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    clickAppleMenuItem(desktop, 2); // MacWeb 7.5
+    const DeskWindow* wb = findTopWin(desktop);
+    ASSERT_NE(wb, nullptr);
+    EXPECT_EQ(wb->kind, DeskWinKind::WebBrowser);
+    desktop.addWebBookmark("Classic Test", "https://classic.test/index.html");
+    desktop.render();
+
+    int initTabs = desktop.webTabCount();
+
+    int bmCount = static_cast<int>(desktop.webBookmarks().size());
+    int utilTop = wb->rect.top + 20 + 2 + 16 + 9 + bmCount * 16 + 9;
+
+    // Open Bkmk dropdown (lx=322, ly=11)
+    desktop.onMouseDown(wb->rect.left + 322, wb->rect.top + 11, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 322, wb->rect.top + 11);
+    EXPECT_TRUE(desktop.isWebBookmarksOpen());
+
+    // Bottom utility row 0: Cookies & Storage
+    desktop.onMouseDown(wb->rect.left + 340, utilTop + 8, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 340, utilTop + 8);
+    EXPECT_FALSE(desktop.isWebBookmarksOpen());
+    EXPECT_EQ(desktop.webTabCount(), initTabs + 1);
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:storage");
+
+    // Re-open Bkmk dropdown and click bottom utility row 1: Export Bookmarks HTML
+    wb = findTopWin(desktop);
+    ASSERT_NE(wb, nullptr);
+    desktop.onMouseDown(wb->rect.left + 322, wb->rect.top + 11, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 322, wb->rect.top + 11);
+    EXPECT_TRUE(desktop.isWebBookmarksOpen());
+
+    desktop.onMouseDown(wb->rect.left + 340, utilTop + 24, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 340, utilTop + 24);
+    EXPECT_FALSE(desktop.isWebBookmarksOpen());
+
+    const std::string& exported = desktop.lastExportedBookmarksHtml();
+    EXPECT_NE(exported.find("NETSCAPE-Bookmark-file-1"), std::string::npos);
+    EXPECT_NE(exported.find("Classic Test"), std::string::npos);
+    EXPECT_NE(exported.find("https://classic.test/index.html"), std::string::npos);
+
+    // File must appear on Macintosh HD and in root MacVFS
+    const DeskWindow* hd = nullptr;
+    for (const auto& win : desktop.windows()) {
+        if (win.kind == DeskWinKind::FinderHD) { hd = &win; break; }
+    }
+    ASSERT_NE(hd, nullptr);
+    bool onHD = false;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "Bookmarks.html") onHD = true;
+    }
+    EXPECT_TRUE(onHD);
+    EXPECT_NE(tb.vfs().resolveNode(-1, MacVFS::ROOT_DIR_ID, "Bookmarks.html"), nullptr);
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, AppleSystemProfilerReflectsExtensionsAndResolutionChanges) {
+    qd.setHiResMode(false);
+    qd.setColorMode(false);
+    desktop.applyDisplayResolution(512, 342);
+    desktop.setTurboSpeed(false);
+    desktop.openSystemProfiler();
+
+    std::string rep1 = desktop.buildSystemProfilerReport();
+    EXPECT_NE(rep1.find("512 x 342"), std::string::npos);
+    EXPECT_NE(rep1.find("Black & White (1-bit)"), std::string::npos);
+    EXPECT_NE(rep1.find("Classic 16 MHz"), std::string::npos);
+
+    int totalExt = static_cast<int>(desktop.extensions().size());
+    EXPECT_GT(totalExt, 0);
+    std::string allOnTag = "Enabled: " + std::to_string(totalExt) + " of " + std::to_string(totalExt);
+    EXPECT_NE(rep1.find(allOnTag), std::string::npos);
+
+    // Switch resolution, color depth, Turbo mode, and disable all extensions
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+    desktop.setTurboSpeed(true);
+    desktop.applyExtensionPreset(2); // All Off
+
+    std::string rep2 = desktop.buildSystemProfilerReport();
+    EXPECT_NE(rep2.find("1024 x 768"), std::string::npos);
+    EXPECT_NE(rep2.find("Color (RGB / 8-bit VRAM)"), std::string::npos);
+    EXPECT_NE(rep2.find("Turbo"), std::string::npos);
+    std::string noneOnTag = "Enabled: 0 of " + std::to_string(totalExt);
+    EXPECT_NE(rep2.find(noneOnTag), std::string::npos);
+
+    desktop.setSystemProfilerTab(3); // Extensions tab
+    desktop.render();
+}
+
 } // namespace
 } // namespace mac

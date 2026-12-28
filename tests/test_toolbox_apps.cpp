@@ -6903,5 +6903,506 @@ TEST(ToolboxAppsTest, HighLevelFSExchangeFilesLockRenameCatMoveAndResFile68k) {
     EXPECT_FALSE(tb.isAppRunning());
 }
 
+TEST(ToolboxAppsTest, DateTimeConversionsAndMacRomanTextUtilities68k) {
+    // Verifies Sprint 16:
+    // 1. 32-bit _Secs2Date (0xA9C6) & _Date2Secs (0xA9C7) with 1904 epoch & leap years.
+    // 2. 64-bit LongDateToSeconds (0x8008FFF2) & LongSecondsToDate (0x8008FFF0) via _ScriptUtil (0xA8B5),
+    //    including pre-1904 negative timestamps and non-leap centuries (1900, 2100).
+    // 3. Full MacRoman 0x80..0xFF LowercaseText / UppercaseText / StripDiacritics / UppercaseStripDiacritics
+    //    (0x800AFFB6), register traps LowerText/StripText/UpperText/StripUpperText (0xA056/A256/A456/A656),
+    //    and FindScriptRun (0x820C0026).
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t DT0 = -100, DT1 = -120, DT2 = -140, DT3 = -160;
+    constexpr int16_t LD_IN = -200, LD_OUT = -240, LS_A = -260, LS_B = -270, LS_C = -280;
+    constexpr int16_t BUF_SU_U = -340, BUF_SU_L = -364, BUF_SU_S = -388, BUF_SU_SU = -412;
+    constexpr int16_t BUF_OS_U = -436, BUF_OS_L = -460, BUF_OS_S = -484, BUF_OS_SU = -508;
+    constexpr int16_t LEN_USED = -520, RUN_STAT = -524;
+    constexpr int16_t SEC_UNIX = -530, SEC_LEAP = -534, SEC_BACK = -538;
+    constexpr int16_t LD_1900 = -580, LD_1900B = -620, LD_2100 = -660, LD_2100B = -700;
+    constexpr int16_t LS_1900 = -712, LS_2100 = -724;
+
+    const std::vector<uint8_t> kSample = {
+        0x8E, 0x88, 0x89, 0x87, 0x8D, 0x96, 0x97, 0x9D, // é à â á ç ñ ó ù
+        0x9F, 0xD8, 0xBE, 0xBF, 0xCF, 0xA7, 'a', 'Z'    // ü ÿ æ ø œ ß a Z
+    };
+    const int16_t kLen = static_cast<int16_t>(kSample.size());
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+
+    // 32-bit _Secs2Date: epoch 0, Unix epoch 0x7C25B080, 0xFFFFFFFF
+    a.moveL_imm_d(0, 0); a.lea_a5(DT0, 0); a.trap(0xA9C6);
+    a.moveL_imm_d(0x7C25B080u, 0); a.lea_a5(DT1, 0); a.trap(0xA9C6);
+    a.moveL_imm_d(0xFFFFFFFFu, 0); a.lea_a5(DT2, 0); a.trap(0xA9C6);
+
+    // 32-bit _Date2Secs on 1970-01-01 00:00:00 -> 0x7C25B080
+    a.lea_a5(DT1, 0); a.trap(0xA9C7); a.moveL_d_a5(0, SEC_UNIX);
+
+    // 32-bit leap year: 2000-02-29 23:59:59 -> +1 sec -> 2000-03-01 00:00:00 (Wed=4)
+    a.moveW_imm_a5(2000, DT3 + 0); a.moveW_imm_a5(2, DT3 + 2); a.moveW_imm_a5(29, DT3 + 4);
+    a.moveW_imm_a5(23, DT3 + 6);   a.moveW_imm_a5(59, DT3 + 8); a.moveW_imm_a5(59, DT3 + 10);
+    a.lea_a5(DT3, 0); a.trap(0xA9C7); a.moveL_d_a5(0, SEC_LEAP);
+    a.emit16(0x5280); // ADDQ.L #1,D0
+    a.lea_a5(DT3, 0); a.trap(0xA9C6);
+    a.lea_a5(DT3, 0); a.trap(0xA9C7); a.moveL_d_a5(0, SEC_BACK);
+
+    // 64-bit LongSecondsToDate(-1) -> 1903-12-31 23:59:59
+    a.moveL_imm_d(0xFFFFFFFFu, 0); a.moveL_d_a5(0, LS_A + 0); a.moveL_d_a5(0, LS_A + 4);
+    a.pea_a5(LS_A); a.pea_a5(LD_OUT); a.moveL_imm_to_sp(0x8008FFF0u); a.trap(0xA8B5);
+    // Round-trip back to LongDateTime
+    a.pea_a5(LD_OUT); a.pea_a5(LS_B); a.moveL_imm_to_sp(0x8008FFF2u); a.trap(0xA8B5);
+    (void)LD_IN; (void)LS_C;
+
+    // 64-bit non-leap centuries: 1900-02-28 12:30:00 + 86400 -> 1900-03-01 12:30:00
+    a.moveW_imm_a5(0, LD_1900 + 0); a.moveW_imm_a5(1900, LD_1900 + 2); a.moveW_imm_a5(2, LD_1900 + 4);
+    a.moveW_imm_a5(28, LD_1900 + 6); a.moveW_imm_a5(12, LD_1900 + 8); a.moveW_imm_a5(30, LD_1900 + 10);
+    a.moveW_imm_a5(0, LD_1900 + 12);
+    a.pea_a5(LD_1900); a.pea_a5(LS_1900); a.moveL_imm_to_sp(0x8008FFF2u); a.trap(0xA8B5);
+    a.moveL_imm_d(86400u, 0); a.emit16(0xD1AD); a.emit16(static_cast<uint16_t>(LS_1900 + 4)); // ADD.L D0, LS_1900+4(A5)
+    a.pea_a5(LS_1900); a.pea_a5(LD_1900B); a.moveL_imm_to_sp(0x8008FFF0u); a.trap(0xA8B5);
+
+    // 2100-02-28 08:15:20 + 86400 -> 2100-03-01 08:15:20 (beyond 32-bit epoch!)
+    a.moveW_imm_a5(0, LD_2100 + 0); a.moveW_imm_a5(2100, LD_2100 + 2); a.moveW_imm_a5(2, LD_2100 + 4);
+    a.moveW_imm_a5(28, LD_2100 + 6); a.moveW_imm_a5(8, LD_2100 + 8); a.moveW_imm_a5(15, LD_2100 + 10);
+    a.moveW_imm_a5(20, LD_2100 + 12);
+    a.pea_a5(LD_2100); a.pea_a5(LS_2100); a.moveL_imm_to_sp(0x8008FFF2u); a.trap(0xA8B5);
+    a.moveL_imm_d(86400u, 0); a.emit16(0xD1AD); a.emit16(static_cast<uint16_t>(LS_2100 + 4));
+    a.pea_a5(LS_2100); a.pea_a5(LD_2100B); a.moveL_imm_to_sp(0x8008FFF0u); a.trap(0xA8B5);
+
+    // Copy k_sample (16 bytes) into all 8 text test buffers before transforming
+    auto seedBuf = [&](int16_t off) {
+        a.lea_pc("k_sample", 1); a.lea_a5(off, 0);
+        for (int k = 0; k < 4; ++k) a.emit16(0x20D9); // MOVE.L (A1)+,(A0)+
+    };
+    for (int16_t off : {BUF_SU_U, BUF_SU_L, BUF_SU_S, BUF_SU_SU, BUF_OS_U, BUF_OS_L, BUF_OS_S, BUF_OS_SU}) {
+        seedBuf(off);
+    }
+
+    // ScriptUtil text case/diacritic traps (0x800AFFB6)
+    auto callSU = [&](int16_t bufOff, uint16_t flags) {
+        a.pea_a5(bufOff); a.moveW_imm_to_sp(kLen); a.moveW_imm_to_sp(0);
+        a.moveW_imm_to_sp(static_cast<int16_t>(flags)); a.moveL_imm_to_sp(0x800AFFB6u); a.trap(0xA8B5);
+    };
+    callSU(BUF_SU_U,  0x0400); // UppercaseText
+    callSU(BUF_SU_L,  0x0000); // LowercaseText
+    callSU(BUF_SU_S,  0x0200); // StripDiacritics
+    callSU(BUF_SU_SU, 0x0600); // UppercaseStripDiacritics
+
+    // Register-based OS traps (0xA056/0xA256/0xA456/0xA656)
+    a.lea_a5(BUF_OS_U, 0);  a.moveq(kLen, 0); a.trap(0xA456); // UpperText
+    a.lea_a5(BUF_OS_L, 0);  a.moveq(kLen, 0); a.trap(0xA056); // LowerText
+    a.lea_a5(BUF_OS_S, 0);  a.moveq(kLen, 0); a.trap(0xA256); // StripText
+    a.lea_a5(BUF_OS_SU, 0); a.moveq(kLen, 0); a.trap(0xA656); // StripUpperText
+
+    // FindScriptRun(BUF_SU_U, 16, &LEN_USED) -> 0x0000, lenUsed == 16
+    a.clrW_to_sp(); a.pea_a5(BUF_SU_U); a.moveL_imm_to_sp(kLen); a.pea_a5(LEN_USED);
+    a.moveL_imm_to_sp(0x820C0026u); a.trap(0xA8B5);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, RUN_STAT);
+
+    a.label("wait");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait");
+    a.trap(0xA9F4);
+
+    a.align2();
+    a.label("k_sample");
+    a.emitBytes(reinterpret_cast<const char*>(kSample.data()), kSample.size());
+    a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("DateTextTest", rf, err)) << err;
+    tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+
+    auto readBuf = [&](int16_t off) {
+        std::vector<uint8_t> out(static_cast<size_t>(kLen));
+        mem.readBytes(a5 + static_cast<uint32_t>(off), out.data(), out.size());
+        return out;
+    };
+    const std::vector<uint8_t> kUpper = {
+        0x83, 0xCB, 0xE5, 0xE7, 0x82, 0x84, 0xEE, 0xF4, // É À Â Á Ç Ñ Ó Ù
+        0x86, 0xD9, 0xAE, 0xAF, 0xCE, 0xA7, 'A', 'Z'    // Ü Ÿ Æ Ø Œ ß A Z
+    };
+    const std::vector<uint8_t> kLower = {
+        0x8E, 0x88, 0x89, 0x87, 0x8D, 0x96, 0x97, 0x9D,
+        0x9F, 0xD8, 0xBE, 0xBF, 0xCF, 0xA7, 'a', 'z'
+    };
+    const std::vector<uint8_t> kStrip = {
+        'e', 'a', 'a', 'a', 'c', 'n', 'o', 'u',
+        'u', 'y', 0xBE, 0xBF, 0xCF, 0xA7, 'a', 'Z'
+    };
+    const std::vector<uint8_t> kStripUpper = {
+        'E', 'A', 'A', 'A', 'C', 'N', 'O', 'U',
+        'U', 'Y', 0xAE, 0xAF, 0xCE, 0xA7, 'A', 'Z'
+    };
+    EXPECT_EQ(readBuf(BUF_SU_U),  kUpper);
+    EXPECT_EQ(readBuf(BUF_OS_U),  kUpper);
+    EXPECT_EQ(readBuf(BUF_SU_L),  kLower);
+    EXPECT_EQ(readBuf(BUF_OS_L),  kLower);
+    EXPECT_EQ(readBuf(BUF_SU_S),  kStrip);
+    EXPECT_EQ(readBuf(BUF_OS_S),  kStrip);
+    EXPECT_EQ(readBuf(BUF_SU_SU), kStripUpper);
+    EXPECT_EQ(readBuf(BUF_OS_SU), kStripUpper);
+
+    // Date/Time checks
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT0 + 0)), 1904);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT0 + 2)), 1);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT0 + 4)), 1);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT0 + 12)), 6); // Friday
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT1 + 0)), 1970);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT1 + 2)), 1);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT1 + 4)), 1);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT1 + 12)), 5); // Thursday
+    EXPECT_EQ(mem.read32(a5 + SEC_UNIX), 0x7C25B080u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT2 + 0)), 2040);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT2 + 2)), 2);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT2 + 4)), 6);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT2 + 6)), 6);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT2 + 8)), 28);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT2 + 10)), 15);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT2 + 12)), 2); // Monday
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT3 + 0)), 2000);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT3 + 2)), 3);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT3 + 4)), 1);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT3 + 6)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT3 + 8)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT3 + 10)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + DT3 + 12)), 4); // Wednesday
+    EXPECT_EQ(mem.read32(a5 + SEC_BACK), mem.read32(a5 + SEC_LEAP) + 1u);
+
+    // 64-bit checks
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + LD_OUT + 0)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + LD_OUT + 2)), 1903);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + LD_OUT + 4)), 12);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + LD_OUT + 6)), 31);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + LD_OUT + 8)), 23);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + LD_OUT + 10)), 59);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + LD_OUT + 12)), 59);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + LD_OUT + 14)), 5); // Thursday
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + LD_OUT + 16)), 365);
+    EXPECT_EQ(mem.read32(a5 + LS_B + 0), 0xFFFFFFFFu);
+    EXPECT_EQ(mem.read32(a5 + LS_B + 4), 0xFFFFFFFFu);
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + LD_1900B + 2)), 1900);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + LD_1900B + 4)), 3);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + LD_1900B + 6)), 1);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + LD_1900B + 20)), 1); // pm
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + LD_2100B + 2)), 2100);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + LD_2100B + 4)), 3);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + LD_2100B + 6)), 1);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 + LD_2100B + 20)), 0); // am
+
+    // FindScriptRun
+    EXPECT_EQ(mem.read16(a5 + RUN_STAT), 0x0000u);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(a5 + LEN_USED)), kLen);
+
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
+TEST(ToolboxAppsTest, ImageCompressionManagerCodecDispatch68k) {
+    // Verifies Sprint 16 QuickTime Image Compression Manager (_CodecDispatch / 0xAAA3):
+    // CodecManagerVersion, GetCodecNameList, DisposeCodecNameList, GetCodecInfo,
+    // FindCodec, GetMaxCompressionSize, DecompressImage (raw 32-bit & 16-bit 5-5-5), and unknown fallback.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t VER = -100, LISTP = -104, INFO = -200, INFO2 = -280;
+    constexpr int16_t COMP = -290, DECOMP = -294, MAXSZ = -298;
+    constexpr int16_t R0 = -400; // 16-bit errors stored at R0 - 2*i
+    constexpr int16_t SRC_RECT = -500, DST_RECT = -510;
+    constexpr int16_t DESC_H = -520, DST_H = -524, SRC32 = -528, SRC16 = -532, DESC16_H = -536, DST16_H = -540;
+
+    M68kAsm a;
+    int slot = 0;
+    auto saveErr = [&]() { a.moveW_from_sp(0); a.moveW_d_a5(0, static_cast<int16_t>(R0 - 2 * slot++)); };
+    auto icm = [&](uint32_t sel) { a.moveL_imm_d(sel, 0); a.trap(0xAAA3); };
+
+    a.pea_a5(-4); a.trap(0xA86E);
+
+    // 0: CodecManagerVersion
+    a.clrW_to_sp(); a.pea_a5(VER); icm(0x0000); saveErr();
+    // 1: GetCodecNameList
+    a.clrW_to_sp(); a.pea_a5(LISTP); a.moveW_imm_to_sp(1); icm(0x0001); saveErr();
+    // 2: GetCodecInfo('raw ')
+    a.clrW_to_sp(); a.pea_a5(INFO); a.moveL_imm_to_sp(fourCC("raw ")); a.clrL_to_sp(); icm(0x0003); saveErr();
+    // 3: GetCodecInfo('jpeg') -> -8961
+    a.clrW_to_sp(); a.pea_a5(INFO2); a.moveL_imm_to_sp(fourCC("jpeg")); a.clrL_to_sp(); icm(0x0003); saveErr();
+    // 4: FindCodec('raw ')
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("raw ")); a.clrL_to_sp(); a.pea_a5(COMP); a.pea_a5(DECOMP); icm(0x0023); saveErr();
+    // 5: FindCodec('cvid') -> -8961
+    a.clrW_to_sp(); a.moveL_imm_to_sp(fourCC("cvid")); a.clrL_to_sp(); a.clrL_to_sp(); a.clrL_to_sp(); icm(0x0023); saveErr();
+    // 6: GetMaxCompressionSize(0, &SRC_RECT, 32, 0x0400, 'raw ', 0, &MAXSZ)
+    a.moveW_imm_a5(0, SRC_RECT + 0); a.moveW_imm_a5(0, SRC_RECT + 2);
+    a.moveW_imm_a5(8, SRC_RECT + 4); a.moveW_imm_a5(16, SRC_RECT + 6);
+    a.clrW_to_sp(); a.clrL_to_sp(); a.pea_a5(SRC_RECT); a.moveW_imm_to_sp(32);
+    a.moveL_imm_to_sp(0x0400u); a.moveL_imm_to_sp(fourCC("raw ")); a.clrL_to_sp(); a.pea_a5(MAXSZ); icm(0x0004); saveErr();
+
+    // Pause so host can allocate ImageDescription, PixMap, and pixel buffers cleanly
+    a.label("wait1");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait1");
+
+    // 7: DecompressImage (32-bit 4x4 raw -> 32-bit dst)
+    a.clrW_to_sp(); a.moveL_a5_to_sp(SRC32); a.moveL_a5_to_sp(DESC_H); a.moveL_a5_to_sp(DST_H);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.clrW_to_sp(); a.clrL_to_sp(); icm(0x0008); saveErr();
+    // 8: unknown selector with 4 param bytes -> -8961
+    a.clrW_to_sp(); a.clrL_to_sp(); icm(0x00040099u); saveErr();
+    // 9: DisposeCodecNameList
+    a.clrW_to_sp(); a.moveL_a5_to_sp(LISTP); icm(0x0002); saveErr();
+    // 10: DecompressImage (16-bit 5-5-5 4x4 raw scaled 2x -> 16-bit 8x8 dst)
+    a.clrW_to_sp(); a.moveL_a5_to_sp(SRC16); a.moveL_a5_to_sp(DESC16_H); a.moveL_a5_to_sp(DST16_H);
+    a.clrL_to_sp(); a.pea_a5(DST_RECT); a.clrW_to_sp(); a.clrL_to_sp(); icm(0x0008); saveErr();
+
+    a.label("wait2");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait2");
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("ICMTest", rf, err)) << err;
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+    auto rs = [&](int i) { return static_cast<int16_t>(mem.read16(at(R0 - 2 * i))); };
+
+    EXPECT_EQ(rs(0), 0);
+    EXPECT_EQ(mem.read32(at(VER)), 0x00020500u);
+    EXPECT_EQ(rs(1), 0);
+    uint32_t listPtr = mem.read32(at(LISTP));
+    ASSERT_NE(listPtr, 0u);
+    EXPECT_EQ(mem.read16(listPtr + 0), 1u);
+    uint32_t codecId = mem.read32(listPtr + 2);
+    EXPECT_NE(codecId, 0u);
+    EXPECT_EQ(mem.read32(listPtr + 6), fourCC("raw "));
+    EXPECT_EQ(mem.readPString(listPtr + 10), "None");
+    uint32_t nameH = mem.read32(listPtr + 42);
+    ASSERT_NE(nameH, 0u);
+    EXPECT_EQ(mem.readPString(mem.derefHandle(nameH)), "None");
+
+    EXPECT_EQ(rs(2), 0);
+    EXPECT_EQ(mem.readPString(at(INFO)), "None");
+    EXPECT_EQ(mem.read16(at(INFO + 32)), 1u);
+    EXPECT_EQ(mem.read32(at(INFO + 36)), fourCC("appl"));
+    EXPECT_NE(mem.read32(at(INFO + 40)), 0u);
+    EXPECT_EQ(rs(3), -8961); // noCodecErr
+    EXPECT_EQ(rs(4), 0);
+    EXPECT_EQ(mem.read32(at(COMP)), codecId);
+    EXPECT_EQ(mem.read32(at(DECOMP)), codecId);
+    EXPECT_EQ(rs(5), -8961);
+    EXPECT_EQ(rs(6), 0);
+    EXPECT_GE(mem.read32(at(MAXSZ)), 16u * 8u * 4u);
+
+    // Prepare raw 32-bit 4x4 frame + ImageDescription + 32-bit PixMap
+    uint32_t src32 = mem.newPtr(4 * 4 * 4, true);
+    uint32_t dst32 = mem.newPtr(4 * 4 * 4, true);
+    uint32_t descH = mem.newHandle(86, true);
+    uint32_t dstH  = mem.newHandle(50, true);
+    ASSERT_TRUE(src32 && dst32 && descH && dstH);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            uint32_t c = (static_cast<uint32_t>(x * 64) << 16) | (static_cast<uint32_t>(y * 64) << 8) | 0x33u;
+            mem.write32(src32 + static_cast<uint32_t>((y * 4 + x) * 4), c);
+        }
+    }
+    uint32_t descP = mem.derefHandle(descH);
+    mem.write32(descP + 0, 86);
+    mem.write32(descP + 4, fourCC("raw "));
+    mem.write16(descP + 32, 4);
+    mem.write16(descP + 34, 4);
+    mem.write16(descP + 82, 32);
+    uint32_t dstPm = mem.derefHandle(dstH);
+    mem.write32(dstPm + 0, dst32);
+    mem.write16(dstPm + 4, static_cast<uint16_t>(0x8000u | 16u));
+    mem.writeRect(dstPm + 6, MacRect{0, 0, 4, 4});
+    mem.write16(dstPm + 32, 32);
+    mem.write32(at(SRC32), src32);
+    mem.write32(at(DESC_H), descH);
+    mem.write32(at(DST_H), dstH);
+
+    // Prepare raw 16-bit 5-5-5 4x4 frame scaled 2x -> 8x8 16-bit PixMap
+    uint32_t src16 = mem.newPtr(4 * 4 * 2, true);
+    uint32_t dst16 = mem.newPtr(8 * 8 * 2, true);
+    uint32_t desc16H = mem.newHandle(86, true);
+    uint32_t dst16H  = mem.newHandle(50, true);
+    ASSERT_TRUE(src16 && dst16 && desc16H && dst16H);
+    mem.write16(src16 + 0, 0x7C00u); // top-left pure red (5-5-5)
+    mem.write16(src16 + ((3 * 4 + 3) * 2), 0x03E0u); // bottom-right pure green (5-5-5)
+    uint32_t desc16P = mem.derefHandle(desc16H);
+    mem.write32(desc16P + 0, 86);
+    mem.write32(desc16P + 4, fourCC("raw "));
+    mem.write16(desc16P + 32, 4);
+    mem.write16(desc16P + 34, 4);
+    mem.write16(desc16P + 82, 16);
+    uint32_t dst16Pm = mem.derefHandle(dst16H);
+    mem.write32(dst16Pm + 0, dst16);
+    mem.write16(dst16Pm + 4, static_cast<uint16_t>(0x8000u | 16u));
+    mem.writeRect(dst16Pm + 6, MacRect{0, 0, 8, 8});
+    mem.write16(dst16Pm + 32, 16);
+    mem.writeRect(at(DST_RECT), MacRect{0, 0, 8, 8});
+    mem.write32(at(SRC16), src16);
+    mem.write32(at(DESC16_H), desc16H);
+    mem.write32(at(DST16_H), dst16H);
+
+    tb.postKeyDown('g', 5, 0);
+    for (int f = 0; f < 3; ++f) tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    EXPECT_EQ(rs(7), 0);
+    EXPECT_EQ(mem.read32(dst32 + 0), 0x00000033u);
+    EXPECT_EQ(mem.read32(dst32 + ((2 * 4 + 3) * 4)), 0x00C08033u);
+    EXPECT_EQ(rs(8), -8961);
+    EXPECT_EQ(rs(9), 0);
+    EXPECT_EQ(rs(10), 0);
+    EXPECT_EQ(mem.read16(dst16 + 0), 0x7C00u);
+    EXPECT_EQ(mem.read16(dst16 + ((1 * 8 + 1) * 2)), 0x7C00u);
+    EXPECT_EQ(mem.read16(dst16 + ((7 * 8 + 7) * 2)), 0x03E0u);
+
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
+TEST(ToolboxAppsTest, MultiFlavorScrapManagerRoundTrip68k) {
+    // Verifies Sprint 16 Multi-Flavor Scrap Manager (0xA9F9..0xA9FE):
+    // ZeroScrap count increment, PutScrap preserving sibling flavors (TEXT, PICT, styl, utxt),
+    // InfoScrap ScrapStuff layout, GetScrap size probe (hDest=0), GetScrap copy & noTypeErr (-102),
+    // and UnloadScrap / LoadScrap persistence.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t INFO1 = -100, INFO2 = -104, INFO3 = -108, INFO4 = -112;
+    constexpr int16_t CNT1 = -120, CNT2 = -122, ST2 = -124, ST3 = -126;
+    constexpr int16_t SZ1 = -130, SZ2 = -134, SZ3 = -138, SZ4 = -142;
+    constexpr int16_t H1 = -148, H2 = -152, H3 = -156, H4 = -160;
+    constexpr int16_t OFF_P = -170;
+    constexpr int16_t RES0 = -300; // 32-bit results at RES0 - 4*i
+
+    M68kAsm a;
+    int slot = 0;
+    auto saveL = [&]() { a.moveL_from_sp(0); a.moveL_d_a5(0, static_cast<int16_t>(RES0 - 4 * slot++)); };
+    auto zeroScrap = [&]() { a.clrL_to_sp(); a.trap(0xA9FC); saveL(); };
+    auto putScrap = [&](int32_t len, uint32_t type, const char* lbl) {
+        a.clrL_to_sp(); a.moveL_imm_to_sp(static_cast<uint32_t>(len)); a.moveL_imm_to_sp(type);
+        a.pea_pc(lbl); a.trap(0xA9FE); saveL();
+    };
+    auto getScrap = [&](int16_t hOff, uint32_t type) {
+        a.clrL_to_sp();
+        if (hOff) a.moveL_a5_to_sp(hOff); else a.clrL_to_sp();
+        a.moveL_imm_to_sp(type); a.pea_a5(OFF_P); a.trap(0xA9FD); saveL();
+    };
+
+    a.pea_a5(-4); a.trap(0xA86E);
+    // Initial InfoScrap
+    a.clrL_to_sp(); a.trap(0xA9F9); a.moveL_from_sp(0); a.moveL_d_a5(0, INFO1);
+    a.emit16(0x2040); a.emit16(0x3B68); a.emit16(8); a.emit16(static_cast<uint16_t>(CNT1)); // MOVEA.L D0,A0; MOVE.W 8(A0),CNT1(A5)
+
+    // ZeroScrap + PutScrap 4 distinct flavors (odd TEXT length 5 tests padding!)
+    zeroScrap(); // 0
+    putScrap(5, fourCC("TEXT"), "d_txt1"); // 1
+    putScrap(6, fourCC("PICT"), "d_pict"); // 2
+    putScrap(4, fourCC("styl"), "d_styl"); // 3
+    putScrap(4, fourCC("utxt"), "d_utxt"); // 4
+    // Overwrite TEXT alone -> sibling flavors must remain untouched!
+    putScrap(3, fourCC("TEXT"), "d_txt2"); // 5
+
+    // InfoScrap after puts
+    a.clrL_to_sp(); a.trap(0xA9F9); a.moveL_from_sp(0); a.moveL_d_a5(0, INFO2);
+    a.emit16(0x2040); // MOVEA.L D0,A0
+    a.emit16(0x2B50); a.emit16(static_cast<uint16_t>(SZ1)); // MOVE.L (A0), SZ1(A5)
+    a.emit16(0x3B68); a.emit16(8); a.emit16(static_cast<uint16_t>(CNT2)); // MOVE.W 8(A0), CNT2(A5)
+    a.emit16(0x3B68); a.emit16(10); a.emit16(static_cast<uint16_t>(ST2));  // MOVE.W 10(A0), ST2(A5)
+
+    // UnloadScrap -> InfoScrap (state==0, handle==0, size preserved) -> LoadScrap
+    a.clrL_to_sp(); a.trap(0xA9FA); saveL(); // 6 UnloadScrap
+    a.clrL_to_sp(); a.trap(0xA9F9); a.moveL_from_sp(0); a.moveL_d_a5(0, INFO3);
+    a.emit16(0x2040); // MOVEA.L D0,A0
+    a.emit16(0x2B50); a.emit16(static_cast<uint16_t>(SZ2));
+    a.emit16(0x2B68); a.emit16(4); a.emit16(static_cast<uint16_t>(SZ3)); // scrapHandle (must be 0)
+    a.emit16(0x3B68); a.emit16(10); a.emit16(static_cast<uint16_t>(ST3)); // scrapState (must be 0)
+    a.clrL_to_sp(); a.trap(0xA9FB); saveL(); // 7 LoadScrap
+
+    // Allocate 4 destination handles and verify GetScrap (plus hDest=0 size probe + missing flavor -102)
+    auto allocH = [&](int16_t off) { a.moveq(0, 0); a.trap(0xA122); a.moveL_a_a5(0, off); };
+    allocH(H1); allocH(H2); allocH(H3); allocH(H4);
+    getScrap(0,  fourCC("PICT")); // 8 size probe (6)
+    getScrap(H1, fourCC("TEXT")); // 9 ("Hi!")
+    getScrap(H2, fourCC("PICT")); // 10 (6 bytes)
+    getScrap(H3, fourCC("styl")); // 11 (4 bytes)
+    getScrap(H4, fourCC("utxt")); // 12 (4 bytes)
+    getScrap(H1, fourCC("WAVE")); // 13 missing -> -102
+
+    // Second ZeroScrap clears everything
+    zeroScrap(); // 14
+    getScrap(H1, fourCC("PICT")); // 15 -> -102
+    a.clrL_to_sp(); a.trap(0xA9F9); a.moveL_from_sp(0); a.moveL_d_a5(0, INFO4);
+    a.emit16(0x2040); a.emit16(0x2B50); a.emit16(static_cast<uint16_t>(SZ4));
+
+    a.trap(0xA9F4);
+
+    a.align2();
+    a.label("d_txt1"); a.emitBytes("Hello", 5); a.align2();
+    a.label("d_txt2"); a.emitBytes("Hi!", 3); a.align2();
+    a.label("d_pict"); a.emitBytes("\x01\x02\x03\x04\x05\x06", 6); a.align2();
+    a.label("d_styl"); a.emitBytes("\x00\x01\xAA\xBB", 4); a.align2();
+    a.label("d_utxt"); a.emitBytes("\x00\x41\x00\x42", 4); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("ScrapTest", rf, err)) << err;
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+    auto rl = [&](int i) { return static_cast<int32_t>(mem.read32(at(RES0 - 4 * i))); };
+
+    for (int i = 0; i <= 7; ++i) EXPECT_EQ(rl(i), 0) << "step " << i;
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(CNT2))), static_cast<int16_t>(mem.read16(at(CNT1))) + 1);
+    EXPECT_GT(static_cast<int16_t>(mem.read16(at(ST2))), 0);
+    // Exact padded desk-scrap size: (8+3+1) + (8+6) + (8+4) + (8+4) = 12 + 14 + 12 + 12 = 50
+    EXPECT_EQ(mem.read32(at(SZ1)), 50u);
+    EXPECT_EQ(mem.read32(at(SZ2)), 50u);
+    EXPECT_EQ(mem.read32(at(SZ3)), 0u);  // unloaded handle == 0
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ST3))), 0); // unloaded state == 0
+    EXPECT_EQ(rl(8), 6);   // hDest=0 probe for PICT
+    EXPECT_EQ(rl(9), 3);   // TEXT
+    EXPECT_EQ(rl(10), 6);  // PICT
+    EXPECT_EQ(rl(11), 4);  // styl
+    EXPECT_EQ(rl(12), 4);  // utxt
+    EXPECT_EQ(rl(13), -102); // noTypeErr
+    EXPECT_EQ(rl(14), 0);
+    EXPECT_EQ(rl(15), -102);
+    EXPECT_EQ(mem.read32(at(SZ4)), 0u);
+
+    auto readH = [&](int off, uint32_t len) {
+        uint32_t p = mem.derefHandle(mem.read32(at(off)));
+        std::vector<uint8_t> out(len);
+        if (p) mem.readBytes(p, out.data(), len);
+        return out;
+    };
+    EXPECT_EQ(readH(H1, 3), (std::vector<uint8_t>{'H', 'i', '!'}));
+    EXPECT_EQ(readH(H2, 6), (std::vector<uint8_t>{1, 2, 3, 4, 5, 6}));
+    EXPECT_EQ(readH(H3, 4), (std::vector<uint8_t>{0x00, 0x01, 0xAA, 0xBB}));
+    EXPECT_EQ(readH(H4, 4), (std::vector<uint8_t>{0x00, 0x41, 0x00, 0x42}));
+    EXPECT_EQ(mem.readPString(mem.read32(mem.read32(at(INFO2)) + 12)), "Clipboard File");
+}
+
 } // namespace
 } // namespace mac

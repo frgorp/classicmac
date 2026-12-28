@@ -59,7 +59,8 @@ enum class DeskWinKind {
     PageSetupDialog,   // File -> Page Setup... (paper size, orientation, scale)
     PrintDialog,       // File -> Print... (copies, page range, destination)
     PrintMonitor,      // Background print spooler (progress + waiting queue)
-    MouseKeyboardCP    // Mouse & Keyboard control panel (double-click speed, key repeat)
+    MouseKeyboardCP,   // Mouse & Keyboard control panel (double-click speed, key repeat)
+    SystemProfiler     // Mac OS 7.5.5 Apple System Profiler live diagnostic utility
 };
 
 struct PrintJobInfo {
@@ -734,6 +735,32 @@ public:
     bool isWebLoadImages() const { return tb_.webEngine().loadImages(); }
     void setWebLoadImages(bool on);
 
+    // Mac OS 7.5.5 Apple System Profiler utility
+    void openSystemProfiler();
+    int systemProfilerTab() const { return sysProfTab_; }
+    void setSystemProfilerTab(int tab) { sysProfTab_ = std::clamp(tab, 0, 3); sysProfScroll_ = 0; dirty_ = true; }
+    std::string buildSystemProfilerReport() const;
+    bool copySystemProfilerReport();
+
+    // Calculator Paper Tape history (Cmd+T)
+    bool isCalculatorTapeOpen() const { return calcTapeOpen_; }
+    void setCalculatorTapeOpen(bool on);
+    void toggleCalculatorTape() { setCalculatorTapeOpen(!calcTapeOpen_); }
+    const std::vector<std::string>& calculatorTape() const { return calcTape_; }
+    void clearCalculatorTape() { calcTape_.clear(); calcTapeScroll_ = 0; dirty_ = true; }
+    bool copyCalculatorTape();
+
+    // Key Caps live modifier state (Shift / Option / Shift+Option)
+    bool keyCapsShift() const { return keyCapsShift_; }
+    bool keyCapsOption() const { return keyCapsOption_; }
+    void setKeyCapsModifiers(bool shift, bool option) { keyCapsShift_ = shift; keyCapsOption_ = option; dirty_ = true; }
+    uint8_t keyCapsCharAt(int row, int col) const;
+
+    // Embedded MacWeb 7.5 Cookies & Storage Inspector (about:storage) & Export Bookmarks HTML
+    bool openWebStorageInspector(bool newTab = true);
+    std::string exportWebBookmarksToHD();
+    const std::string& lastExportedBookmarksHtml() const { return lastExportedBookmarksHtml_; }
+
     // Mac OS 7.5.5 SimpleSound App inspection & controls
     const std::vector<AlertSoundEntry>& simpleSounds() const { return simpleSounds_; }
     bool isSoundRecording() const { return soundRecording_; }
@@ -947,6 +974,9 @@ private:
     double calcAcc_ = 0.0;
     char calcOp_ = 0;
     bool calcClearOnNext_ = true;
+    bool calcTapeOpen_ = false;
+    std::vector<std::string> calcTape_;
+    int calcTapeScroll_ = 0;
 
     // Puzzle (4x4: 1..15, 0=blank)
     std::array<int, 16> puzzleTiles_{};
@@ -985,6 +1015,7 @@ private:
     std::string keyCapsText_;
     int16_t keyCapsFont_ = FONT_CHICAGO;
     bool keyCapsShift_ = false;
+    bool keyCapsOption_ = false;
     char keyCapsHighlightChar_ = 0;
     int keyCapsHighlightTimer_ = 0;
 
@@ -1052,6 +1083,11 @@ private:
     bool webBookmarksOpen_ = false;
     int webBookmarkHover_ = -1;
     std::vector<WebBookmark> webHistory_; // Most-recent-first
+    std::string lastExportedBookmarksHtml_;
+
+    // Apple System Profiler state
+    int sysProfTab_ = 0; // 0=System Overview, 1=Memory & Display, 2=Volumes & Printers, 3=Extensions
+    int sysProfScroll_ = 0;
     bool webHistoryOpen_ = false;
     int webHistoryHover_ = -1;
     std::string lastPPCRequest_;
@@ -1316,6 +1352,8 @@ private:
     void tickPrintMonitor();
     void renderMouseKeyboard(const DeskWindow& w, bool active);
     void handleMouseKeyboardClick(const DeskWindow& w, int lx, int ly);
+    void renderSystemProfiler(const DeskWindow& w);
+    void handleSystemProfilerClick(const DeskWindow& w, int lx, int ly);
     bool printableSourceForTopWindow(std::string& docName, std::string& source, int& pages) const;
     void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);
     void renderScreenSaverCP(const DeskWindow& w);

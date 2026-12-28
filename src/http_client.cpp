@@ -538,7 +538,10 @@ std::string HttpClient::resolveUrl(const std::string& baseUrl, const std::string
         std::string scheme = (p != std::string::npos) ? baseUrl.substr(0, p) : "https";
         return encodeUrlSpaces(scheme + ":" + href);
     }
-    if (href[0] == '#') return baseUrl;
+    if (href[0] == '#') {
+        size_t hashPos = baseUrl.find('#');
+        return (hashPos == std::string::npos ? baseUrl : baseUrl.substr(0, hashPos)) + encodeUrlSpaces(href);
+    }
 
     size_t schemeEnd = baseUrl.find("://");
     if (schemeEnd == std::string::npos) return encodeUrlSpaces(href);

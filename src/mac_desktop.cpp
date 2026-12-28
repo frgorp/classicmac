@@ -1354,8 +1354,15 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     keyCapsText_.clear();
     keyCapsFont_ = FONT_CHICAGO;
     keyCapsShift_ = false;
+    keyCapsOption_ = false;
     keyCapsHighlightChar_ = 0;
     keyCapsHighlightTimer_ = 0;
+    calcTapeOpen_ = false;
+    calcTape_.clear();
+    calcTapeScroll_ = 0;
+    sysProfTab_ = 0;
+    sysProfScroll_ = 0;
+    lastExportedBookmarksHtml_.clear();
     alarmExpanded_ = false;
     alarmEnabled_ = false;
     alarmHour_ = 12;
@@ -1438,6 +1445,12 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             return hi ? MacRect{420, 560, 640, 980} : MacRect{110, 60, 330, 470};
         case DeskWinKind::MouseKeyboardCP:
             return hi ? MacRect{100, 300, 390, 690} : MacRect{36, 60, 326, 450};
+        case DeskWinKind::SystemProfiler:
+            return hi ? MacRect{62, 70, 412, 560} : MacRect{26, 22, 332, 488};
+        case DeskWinKind::Calculator: {
+            int16_t cw = calcTapeOpen_ ? 312 : 126;
+            return {66, 330, 260, static_cast<int16_t>(330 + cw)};
+        }
         case DeskWinKind::TextClipping:
             return hi ? MacRect{112, 260, 312, 560} : MacRect{70, 92, 254, 392};
         case DeskWinKind::AudioCDPlayer:
@@ -2799,7 +2812,7 @@ std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
     }
 
     return {
-        {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File...", "Key Caps", "Alarm Clock", "Scrapbook", "-", "Recent Applications", "Recent Documents", "Chooser", "Extensions Manager", "-", immersiveMode_ ? "Exit Immersive Mode" : "Enter Immersive Mode", "-", "AppleCD Audio Player", "Graphing Calculator", "Jigsaw Puzzle", "Launcher", "SimpleSound", "Disk First Aid", "Map", "Script Editor"}, false},
+        {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File...", "Key Caps", "Alarm Clock", "Scrapbook", "-", "Recent Applications", "Recent Documents", "Chooser", "Extensions Manager", "-", immersiveMode_ ? "Exit Immersive Mode" : "Enter Immersive Mode", "-", "AppleCD Audio Player", "Graphing Calculator", "Jigsaw Puzzle", "Launcher", "SimpleSound", "Disk First Aid", "Map", "Script Editor", "Apple System Profiler"}, false},
         {"File",    36, 36, {"New SimpleText Doc", "New Folder", "New Sticky Note", "Open Selected", "Close Window", "-", "Get Info", "Duplicate", "Make Alias", "Find...", "-", "Launch Bounce (68k)", "Launch QuickDraw (68k)", "Launch MacWeb (PPC)", "Launch Mandelbrot (PPC)", "-", "Page Setup...", "Print..."}, false},
         {"Edit",    74, 36, {"Undo", "-", "Cut", "Copy", "Paste", "Clear", "-", "Select All", "-", "Create Text Clipping"}, false},
         {"View",    112, 42, {"by Small Icon", "by Icon", "by Name", "by Size", "by Kind", "by Label", "by Date", "-", "Clean Up by Name", "Clean Up Selection"}, false},
@@ -3338,6 +3351,9 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
             break;
         case DeskWinKind::MouseKeyboardCP:
             renderMouseKeyboard(w, active);
+            break;
+        case DeskWinKind::SystemProfiler:
+            renderSystemProfiler(w);
             break;
     }
 
@@ -3887,8 +3903,8 @@ void MacDesktop::renderCalculator(const DeskWindow& w) {
     // Classic Mac Calculator dark stippled body
     qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_DKGRAY);
 
-    // LCD display box at top
-    MacRect disp = {8, 10, 30, static_cast<int16_t>(width - 10)};
+    // LCD display box at top (fixed keypad width so expanding Paper Tape keeps keypad intact)
+    MacRect disp = {8, 10, 30, 116};
     qd_.fillRect(disp, QuickDraw::PAT_WHITE);
     qd_.frameRect(disp);
     qd_.state().txFont = FONT_CHICAGO;
@@ -3920,6 +3936,81 @@ void MacDesktop::renderCalculator(const DeskWindow& w) {
             qd_.frameRect(kr);
             qd_.drawCenteredString(kr, keys[r][c]);
         }
+    }
+
+    // Tape toggle pill below keypad (Cmd+T)
+    if (height >= 190) {
+        MacRect tr = {169, 10, 187, 116};
+        if (qd_.colorMode()) qd_.fillRectRGB(tr, calcTapeOpen_ ? RGBColor{188, 214, 248} : RGBColor{240, 242, 248});
+        else qd_.fillRect(tr, calcTapeOpen_ ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+        qd_.frameRect(tr);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txMode = (!qd_.colorMode() && calcTapeOpen_) ? srcBic : srcOr;
+        qd_.drawCenteredString(tr, calcTapeOpen_ ? "Hide Tape (Cmd+T)" : "Tape (Cmd+T)");
+        qd_.state().txMode = srcOr;
+    }
+
+    // Paper Tape history roll panel on right when expanded
+    if (calcTapeOpen_ && width >= 220) {
+        MacRect panel = {8, 126, static_cast<int16_t>(height - 8), static_cast<int16_t>(width - 8)};
+        if (qd_.colorMode()) qd_.fillRectRGB(panel, {254, 253, 244});
+        else qd_.fillRect(panel, QuickDraw::PAT_WHITE);
+        qd_.frameRect(panel);
+
+        // Header bar
+        MacRect hdr = {panel.top, panel.left, static_cast<int16_t>(panel.top + 18), panel.right};
+        if (qd_.colorMode()) qd_.fillRectRGB(hdr, {228, 232, 242});
+        else qd_.fillRect(hdr, QuickDraw::PAT_LTGRAY);
+        qd_.frameRect(hdr);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(static_cast<int16_t>(hdr.left + 6), static_cast<int16_t>(hdr.top + 12), "Paper Tape");
+        qd_.drawStringAt(static_cast<int16_t>(hdr.right - 34), static_cast<int16_t>(hdr.top + 12),
+                         std::to_string(calcTape_.size()));
+
+        // Subtle perforated tear line under header
+        for (int tx = panel.left + 3; tx < panel.right - 3; tx += 6) {
+            qd_.moveTo(static_cast<int16_t>(tx), static_cast<int16_t>(hdr.bottom + 2));
+            qd_.lineTo(static_cast<int16_t>(std::min<int>(tx + 2, panel.right - 3)), static_cast<int16_t>(hdr.bottom + 2));
+        }
+
+        int listTop = hdr.bottom + 6;
+        int listBot = panel.bottom - 26;
+        int rowH = 13;
+        int visRows = std::max(1, (listBot - listTop) / rowH);
+        int total = static_cast<int>(calcTape_.size());
+        int maxScroll = std::max(0, total - visRows);
+        int scroll = std::clamp(calcTapeScroll_, 0, maxScroll);
+
+        qd_.state().txFont = FONT_MONACO;
+        if (total == 0) {
+            if (qd_.colorMode()) qd_.setForeColor({120, 120, 132});
+            qd_.drawStringAt(static_cast<int16_t>(panel.left + 8), static_cast<int16_t>(listTop + 14), "(No entries yet)");
+            qd_.setForeColor({0, 0, 0});
+        } else {
+            for (int i = 0; i < visRows && (scroll + i) < total; ++i) {
+                const std::string& line = calcTape_[static_cast<size_t>(scroll + i)];
+                int y = listTop + i * rowH + 10;
+                std::string shown = line;
+                int maxW = (panel.right - panel.left) - 12;
+                while (shown.size() > 3 && BitmapFonts::stringWidth(FONT_MONACO, shown) > maxW) {
+                    shown.erase(shown.begin());
+                }
+                int lw = BitmapFonts::stringWidth(FONT_MONACO, shown);
+                qd_.drawStringAt(static_cast<int16_t>(panel.right - 6 - lw), static_cast<int16_t>(y), shown);
+            }
+        }
+
+        // Bottom Tape action buttons: Up, Dn, Clear, Copy Tape
+        int by = panel.bottom - 21;
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawButton({static_cast<int16_t>(by), static_cast<int16_t>(panel.left + 5),
+                        static_cast<int16_t>(by + 16), static_cast<int16_t>(panel.left + 23)}, "^", false);
+        qd_.drawButton({static_cast<int16_t>(by), static_cast<int16_t>(panel.left + 26),
+                        static_cast<int16_t>(by + 16), static_cast<int16_t>(panel.left + 44)}, "v", false);
+        qd_.drawButton({static_cast<int16_t>(by), static_cast<int16_t>(panel.left + 48),
+                        static_cast<int16_t>(by + 16), static_cast<int16_t>(panel.left + 92)}, "Clear", false);
+        qd_.drawButton({static_cast<int16_t>(by), static_cast<int16_t>(panel.left + 96),
+                        static_cast<int16_t>(by + 16), static_cast<int16_t>(panel.right - 5)}, "Copy Tape", false);
     }
 }
 
@@ -5600,32 +5691,20 @@ void MacDesktop::renderKeyCaps(const DeskWindow& w, bool active) {
         qd_.state().txMode = srcOr;
     }
 
-    // Classic 5-row Macintosh ADB keyboard layout
-    static const char* kRowsLower[4] = {
-        "`1234567890-=",
-        "qwertyuiop[]\\",
-        "asdfghjkl;'",
-        "zxcvbnm,./"
-    };
-    static const char* kRowsUpper[4] = {
-        "~!@#$%^&*()_+",
-        "QWERTYUIOP{}|",
-        "ASDFGHJKL:\"",
-        "ZXCVBNM<>?"
-    };
+    // Classic 5-row Macintosh ADB keyboard layout (live Shift / Option / Shift+Option MacRoman labels)
+    static const int kRowLen[4] = {13, 13, 11, 10};
     static const int kRowStartX[4] = {8, 18, 28, 42};
     const int keyW = 24, keyH = 22, gap = 2;
 
     for (int r = 0; r < 4; ++r) {
-        const char* row = keyCapsShift_ ? kRowsUpper[r] : kRowsLower[r];
-        int len = static_cast<int>(std::strlen(row));
+        int len = kRowLen[r];
         int y = 34 + r * (keyH + 3);
         for (int c = 0; c < len; ++c) {
             int x = kRowStartX[r] + c * (keyW + gap);
-            char ch = row[c];
+            uint8_t chByte = keyCapsCharAt(r, c);
             bool lit = (keyCapsHighlightChar_ != 0 &&
                         std::tolower(static_cast<unsigned char>(keyCapsHighlightChar_)) ==
-                        std::tolower(static_cast<unsigned char>(ch)));
+                        std::tolower(static_cast<unsigned char>(chByte)));
             MacRect kr = {static_cast<int16_t>(y), static_cast<int16_t>(x),
                           static_cast<int16_t>(y + keyH), static_cast<int16_t>(x + keyW)};
             if (lit) {
@@ -5638,7 +5717,7 @@ void MacDesktop::renderKeyCaps(const DeskWindow& w, bool active) {
             }
             qd_.frameRect(kr);
             qd_.state().txFont = keyCapsFont_;
-            qd_.drawCenteredString(kr, std::string(1, ch));
+            qd_.drawCenteredString(kr, std::string(1, static_cast<char>(chByte)));
             qd_.state().txMode = srcOr;
         }
     }
@@ -5661,8 +5740,9 @@ void MacDesktop::renderKeyCaps(const DeskWindow& w, bool active) {
         qd_.drawCenteredString(kr, lbl);
         qd_.state().txMode = srcOr;
     };
-    drawModKey(8, 66, "Shift", keyCapsShift_);
-    drawModKey(70, 260, "Space", keyCapsHighlightChar_ == ' ');
+    drawModKey(8, 58, "Shift", keyCapsShift_);
+    drawModKey(61, 107, "Option", keyCapsOption_);
+    drawModKey(110, 260, "Space", keyCapsHighlightChar_ == ' ');
     drawModKey(264, 308, "Del", false);
     drawModKey(312, 352, "Clr", false);
 }
@@ -6341,7 +6421,7 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
             recordRecentApp({"MacWeb 7.5 (OS)", "hd", "web_os", -1, -1, -1});
         }
         else if (itemIdx == 3) {
-            openOrFocusWindow(DeskWinKind::Calculator, "Calculator", {66, 330, 240, 456});
+            openOrFocusWindow(DeskWinKind::Calculator, "Calculator", defaultRectForKind(DeskWinKind::Calculator));
             recordRecentApp({"Calculator", "desk_win", "calculator", -1, -1, static_cast<int>(DeskWinKind::Calculator)});
         }
         else if (itemIdx == 4) {
@@ -6420,6 +6500,10 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
         else if (itemIdx == 29) {
             openScriptEditor();
             recordRecentApp({"Script Editor", "desk_win", "scripteditor", -1, -1, static_cast<int>(DeskWinKind::ScriptEditor)});
+        }
+        else if (itemIdx == 30) {
+            openSystemProfiler();
+            recordRecentApp({"Apple System Profiler", "desk_win", "sysprofiler", -1, -1, static_cast<int>(DeskWinKind::SystemProfiler)});
         }
     } else if (menuIdx == 1) { // File Menu
         if (itemIdx == 16) {
@@ -6713,6 +6797,9 @@ void MacDesktop::launchHDItem(const HDItem& item) {
     } else if (item.actionId == "launcher") {
         openOrFocusWindow(DeskWinKind::Launcher, "Launcher", defaultRectForKind(DeskWinKind::Launcher));
         recordRecentApp({item.name, "desk_win", "launcher", -1, -1, static_cast<int>(DeskWinKind::Launcher)});
+    } else if (item.actionId.rfind("bookmarks:", 0) == 0 && !lastExportedBookmarksHtml_.empty()) {
+        openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", defaultRectForKind(DeskWinKind::WebBrowser));
+        openWebGeneratedTab("about:bookmarks", lastExportedBookmarksHtml_);
     } else if (item.actionId.rfind("68k:", 0) == 0) {
         launchBuiltin68kApp(item.actionId.substr(4));
     } else if (item.actionId.rfind("ppc:", 0) == 0) {
@@ -7629,6 +7716,9 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             case DeskWinKind::MouseKeyboardCP:
                 handleMouseKeyboardClick(*fw, lx, ly);
                 break;
+            case DeskWinKind::SystemProfiler:
+                handleSystemProfilerClick(*fw, lx, ly);
+                break;
         }
         render();
         return;
@@ -7755,12 +7845,19 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
                 newHov = 0;
             } else {
                 yy += 16 + 9; // + item 0 + separator
+                bool hitBm = false;
                 for (size_t i = 0; i < webBookmarks_.size(); ++i) {
                     if (y >= yy && y < yy + 16) {
                         newHov = static_cast<int>(i) + 2;
+                        hitBm = true;
                         break;
                     }
                     yy += 16;
+                }
+                if (!hitBm) {
+                    yy += 9; // bottom separator
+                    if (y >= yy && y < yy + 16) newHov = 1000;
+                    else if (y >= yy + 16 && y < yy + 32) newHov = 1001;
                 }
             }
         }
@@ -8436,6 +8533,11 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
             render();
             return;
         }
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::Calculator && !tw->shaded) {
+            toggleCalculatorTape();
+            render();
+            return;
+        }
     }
     if (cmd && (ascii == ']' || ascii == '[')) {
         if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded && webTabs_.size() > 1) {
@@ -9078,7 +9180,8 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
             if (ascii == '\r' || ascii == '\n') {
                 webUrlFocused_ = false;
                 webUrlSelAnchor_ = webUrlCursor_;
-                tb_.webEngine().navigate(webUrlInput_);
+                if (webUrlInput_ == "about:storage") openWebStorageInspector(false);
+                else tb_.webEngine().navigate(webUrlInput_);
             } else if (ascii == 27) {
                 webUrlFocused_ = false;
                 webUrlInput_ = tb_.webEngine().currentUrl();
@@ -9123,6 +9226,14 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         if (ascii == 8) { if (!keyTestText_.empty()) keyTestText_.pop_back(); }
         else if (ascii == 27) closeWindow(tw->id);
         else if (ascii >= 32 && ascii < 127 && keyTestText_.size() < 48) keyTestText_.push_back(static_cast<char>(ascii));
+    } else if (tw->kind == DeskWinKind::SystemProfiler) {
+        if (ascii == 27) closeWindow(tw->id);
+        else if (ascii >= '1' && ascii <= '4') setSystemProfilerTab(ascii - '1');
+        else if (sysProfTab_ == 3 && ascii == 30 && sysProfScroll_ > 0) sysProfScroll_--;
+        else if (sysProfTab_ == 3 && ascii == 31) {
+            int maxS = std::max(0, static_cast<int>(extensions_.size()) - 10);
+            if (sysProfScroll_ < maxS) sysProfScroll_++;
+        }
     } else if (tw->kind == DeskWinKind::FinderFolder) {
         if ((ascii == '\r' || ascii == '\n') && tw->selectedItem >= 0) {
             const auto* items = folderItems(tw->volumeIndex);
@@ -9313,6 +9424,9 @@ bool MacDesktop::copyToHostClipboard() {
                 break;
             case DeskWinKind::Calculator:
                 copied = calcDisplay_;
+                break;
+            case DeskWinKind::SystemProfiler:
+                copied = buildSystemProfilerReport();
                 break;
             case DeskWinKind::WebBrowser:
                 if (webUrlFocused_) {
@@ -10143,11 +10257,19 @@ void MacDesktop::handleCalculatorKey(char ch) {
         double cur = 0.0;
         try { cur = std::stod(calcDisplay_); } catch (...) {}
         if (calcOp_ && !calcClearOnNext_) {
-            if (calcOp_ == '+') calcAcc_ += cur;
-            else if (calcOp_ == '-') calcAcc_ -= cur;
-            else if (calcOp_ == '*') calcAcc_ *= cur;
-            else if (calcOp_ == '/') calcAcc_ = (cur != 0.0) ? (calcAcc_ / cur) : 0.0;
+            double lhs = calcAcc_;
+            char op = calcOp_;
+            if (op == '+') calcAcc_ += cur;
+            else if (op == '-') calcAcc_ -= cur;
+            else if (op == '*') calcAcc_ *= cur;
+            else if (op == '/') calcAcc_ = (cur != 0.0) ? (calcAcc_ / cur) : 0.0;
             calcDisplay_ = formatNum(calcAcc_);
+            std::string entry = formatNum(lhs) + " " + std::string(1, op) + " " + formatNum(cur) + " = " + calcDisplay_;
+            calcTape_.push_back(std::move(entry));
+            if (calcTape_.size() > 200) calcTape_.erase(calcTape_.begin());
+            int visRows = 10;
+            calcTapeScroll_ = std::max(0, static_cast<int>(calcTape_.size()) - visRows);
+            dirty_ = true;
         } else {
             calcAcc_ = cur;
         }
@@ -10157,7 +10279,35 @@ void MacDesktop::handleCalculatorKey(char ch) {
 }
 
 void MacDesktop::handleCalculatorClick(const DeskWindow& w, int lx, int ly) {
-    (void)w;
+    int width = w.rect.width();
+    int height = w.rect.height();
+
+    // Tape toggle button below keypad
+    if (height >= 190 && lx >= 10 && lx <= 116 && ly >= 169 && ly <= 187) {
+        toggleCalculatorTape();
+        return;
+    }
+
+    // Paper Tape panel buttons
+    if (calcTapeOpen_ && width >= 220 && lx >= 126 && lx <= width - 8 && ly >= 8 && ly <= height - 8) {
+        int panelLeft = 126;
+        int panelRight = width - 8;
+        int by = (height - 8) - 21;
+        if (ly >= by && ly <= by + 16) {
+            int maxScroll = std::max(0, static_cast<int>(calcTape_.size()) - 10);
+            if (lx >= panelLeft + 5 && lx <= panelLeft + 23) {
+                if (calcTapeScroll_ > 0) calcTapeScroll_--;
+            } else if (lx >= panelLeft + 26 && lx <= panelLeft + 44) {
+                if (calcTapeScroll_ < maxScroll) calcTapeScroll_++;
+            } else if (lx >= panelLeft + 48 && lx <= panelLeft + 92) {
+                clearCalculatorTape();
+            } else if (lx >= panelLeft + 96 && lx <= panelRight - 5) {
+                copyCalculatorTape();
+            }
+        }
+        return;
+    }
+
     static const char keys[5][4] = {
         {'C', 'C', '=', '*'},
         {'7', '8', '9', '/'},
@@ -10339,7 +10489,8 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool
             webUrlFocused_ = false;
             webUrlSelecting_ = false;
             webUrlSelAnchor_ = webUrlCursor_;
-            web.navigate(webUrlInput_);
+            if (webUrlInput_ == "about:storage") openWebStorageInspector(false);
+            else web.navigate(webUrlInput_);
         } else {
             web.blurFocusedInput();
             webUrlFocused_ = true;
@@ -11090,30 +11241,18 @@ void MacDesktop::handleKeyCapsClick(const DeskWindow& w, int lx, int ly) {
     }
 
     // 4 alphanumeric rows
-    static const char* kRowsLower[4] = {
-        "`1234567890-=",
-        "qwertyuiop[]\\",
-        "asdfghjkl;'",
-        "zxcvbnm,./"
-    };
-    static const char* kRowsUpper[4] = {
-        "~!@#$%^&*()_+",
-        "QWERTYUIOP{}|",
-        "ASDFGHJKL:\"",
-        "ZXCVBNM<>?"
-    };
+    static const int kRowLen[4] = {13, 13, 11, 10};
     static const int kRowStartX[4] = {8, 18, 28, 42};
     const int keyW = 24, keyH = 22, gap = 2;
 
     for (int r = 0; r < 4; ++r) {
         int y = 34 + r * (keyH + 3);
         if (ly < y || ly > y + keyH) continue;
-        const char* row = keyCapsShift_ ? kRowsUpper[r] : kRowsLower[r];
-        int len = static_cast<int>(std::strlen(row));
+        int len = kRowLen[r];
         for (int c = 0; c < len; ++c) {
             int x = kRowStartX[r] + c * (keyW + gap);
             if (lx >= x && lx <= x + keyW) {
-                char ch = row[c];
+                char ch = static_cast<char>(keyCapsCharAt(r, c));
                 keyCapsText_.push_back(ch);
                 keyCapsHighlightChar_ = ch;
                 keyCapsHighlightTimer_ = 14;
@@ -11122,11 +11261,13 @@ void MacDesktop::handleKeyCapsClick(const DeskWindow& w, int lx, int ly) {
         }
     }
 
-    // Bottom row (Shift / Space / Del / Clr)
+    // Bottom row (Shift / Option / Space / Del / Clr)
     if (ly >= 136 && ly <= 160) {
-        if (lx >= 8 && lx <= 66) {
+        if (lx >= 8 && lx <= 58) {
             keyCapsShift_ = !keyCapsShift_;
-        } else if (lx >= 70 && lx <= 260) {
+        } else if (lx >= 61 && lx <= 107) {
+            keyCapsOption_ = !keyCapsOption_;
+        } else if (lx >= 110 && lx <= 260) {
             keyCapsText_.push_back(' ');
             keyCapsHighlightChar_ = ' ';
             keyCapsHighlightTimer_ = 14;
@@ -12518,7 +12659,7 @@ void MacDesktop::relaunchRecentEntry(const RecentEntry& entry) {
     }
     if (entry.actionKind == "desk_win") {
         DeskWinKind k = static_cast<DeskWinKind>(entry.deskWinKind);
-        if (k == DeskWinKind::Calculator) openOrFocusWindow(k, "Calculator", {66, 330, 240, 456});
+        if (k == DeskWinKind::Calculator) openOrFocusWindow(k, "Calculator", defaultRectForKind(DeskWinKind::Calculator));
         else if (k == DeskWinKind::NotePad) openOrFocusWindow(k, "Note Pad", {84, 150, 266, 356});
         else if (k == DeskWinKind::Puzzle) openOrFocusWindow(k, "Puzzle", {74, 184, 240, 332});
         else if (k == DeskWinKind::Stickies) openOrFocusWindow(k, "Stickies", {96, 270, 244, 466});
@@ -12537,6 +12678,7 @@ void MacDesktop::relaunchRecentEntry(const RecentEntry& entry) {
         else if (k == DeskWinKind::MapDA) openOrFocusWindow(k, "Map", defaultRectForKind(k));
         else if (k == DeskWinKind::MacGuide) openMacintoshGuide();
         else if (k == DeskWinKind::ScriptEditor) openScriptEditor();
+        else if (k == DeskWinKind::SystemProfiler) openSystemProfiler();
         recordRecentApp(entry);
         return;
     }
@@ -14685,6 +14827,7 @@ static std::vector<LauncherTileSpec> launcherTilesForTab(int tab) {
         out.push_back({"Disk First Aid", "diskfirstaid", 0});
         out.push_back({"Map",            "map",          0});
         out.push_back({"Script Editor",  "scripteditor", 2});
+        out.push_back({"System Profiler","sysprofiler",  0});
     }
     return out;
 }
@@ -14802,7 +14945,7 @@ void MacDesktop::handleLauncherClick(const DeskWindow& w, int lx, int ly) {
             } else if (act == "sysfolder") {
                 openOrFocusWindow(DeskWinKind::SystemFolder, "System Folder", defaultRectForKind(DeskWinKind::SystemFolder));
             } else if (act == "calculator") {
-                openOrFocusWindow(DeskWinKind::Calculator, "Calculator", {66, 330, 240, 456});
+                openOrFocusWindow(DeskWinKind::Calculator, "Calculator", defaultRectForKind(DeskWinKind::Calculator));
             } else if (act == "keycaps") {
                 openOrFocusWindow(DeskWinKind::KeyCaps, "Key Caps", defaultRectForKind(DeskWinKind::KeyCaps));
             } else if (act == "diskfirstaid") {
@@ -14811,6 +14954,8 @@ void MacDesktop::handleLauncherClick(const DeskWindow& w, int lx, int ly) {
                 openOrFocusWindow(DeskWinKind::MapDA, "Map", defaultRectForKind(DeskWinKind::MapDA));
             } else if (act == "scripteditor") {
                 openScriptEditor();
+            } else if (act == "sysprofiler") {
+                openSystemProfiler();
             } else if (act.rfind("ppc:", 0) == 0) {
                 launchBuiltinPPCApp(act.substr(4));
             } else if (act.rfind("68k:", 0) == 0) {
@@ -14903,7 +15048,7 @@ MacRect MacDesktop::webBookmarksDropdownRect() const {
     for (const auto& bm : webBookmarks_) {
         popW = std::max(popW, std::min(300, BitmapFonts::stringWidth(FONT_CHICAGO, bm.title) + 28));
     }
-    int totalH = 4 + 16 + 9 + static_cast<int>(webBookmarks_.size()) * 16;
+    int totalH = 4 + 16 + 9 + static_cast<int>(webBookmarks_.size()) * 16 + 9 + 2 * 16;
     int left = std::clamp<int>(wb->rect.left + 301, 4, std::max(4, qd_.screenWidth() - popW - 4));
     int top = wb->rect.top + 20;
     return {static_cast<int16_t>(top), static_cast<int16_t>(left),
@@ -14955,6 +15100,13 @@ void MacDesktop::renderWebBookmarksDropdown() {
         if (y + 16 > r.bottom) break;
         drawRow(static_cast<int>(i) + 2, webBookmarks_[i].title);
     }
+    if (y + 9 + 32 <= r.bottom) {
+        qd_.fillRect({static_cast<int16_t>(y + 4), static_cast<int16_t>(r.left + 1),
+                      static_cast<int16_t>(y + 5), static_cast<int16_t>(r.right - 1)}, QuickDraw::PAT_GRAY);
+        y += 9;
+        drawRow(1000, "Cookies & Storage");
+        drawRow(1001, "Export Bookmarks HTML");
+    }
 }
 
 bool MacDesktop::handleWebBookmarksClick(int x, int y) {
@@ -14982,6 +15134,20 @@ bool MacDesktop::handleWebBookmarksClick(int x, int y) {
             return true;
         }
         yy += 16;
+    }
+    yy += 9; // bottom separator
+    if (y >= yy && y < yy + 16) {
+        webBookmarksOpen_ = false;
+        webBookmarkHover_ = -1;
+        openWebStorageInspector(true);
+        return true;
+    }
+    yy += 16;
+    if (y >= yy && y < yy + 16) {
+        webBookmarksOpen_ = false;
+        webBookmarkHover_ = -1;
+        exportWebBookmarksToHD();
+        return true;
     }
     webBookmarksOpen_ = false;
     webBookmarkHover_ = -1;
@@ -15476,7 +15642,7 @@ void MacDesktop::handleDiskFirstAidClick(const DeskWindow& w, int lx, int ly) {
 void MacDesktop::noteWebHistoryVisit() {
     const auto& web = tb_.webEngine();
     const std::string& url = web.currentUrl();
-    if (url.empty() || url.rfind("view-source:", 0) == 0 || url.rfind("about:pageinfo", 0) == 0) return;
+    if (url.empty() || url.rfind("view-source:", 0) == 0 || url.rfind("about:pageinfo", 0) == 0 || url == "about:storage") return;
     std::string title = web.pageTitle();
     if (title.rfind("Reader: ", 0) == 0 && title.size() > 8) title = title.substr(8);
     title = deriveWebTabTitle(title == url ? std::string() : title, url);
@@ -15529,7 +15695,7 @@ bool MacDesktop::openWebGeneratedTab(const std::string& url, const std::string& 
 bool MacDesktop::openWebViewSource() {
     auto& web = tb_.webEngine();
     std::string src = web.currentUrl();
-    if (src.rfind("view-source:", 0) == 0 || src.rfind("about:pageinfo", 0) == 0) {
+    if (src.rfind("view-source:", 0) == 0 || src.rfind("about:pageinfo", 0) == 0 || src == "about:storage") {
         showToast("Page source is not available for generated pages.");
         return false;
     }
@@ -15542,7 +15708,7 @@ bool MacDesktop::openWebViewSource() {
 bool MacDesktop::openWebPageInfo() {
     auto& web = tb_.webEngine();
     std::string src = web.currentUrl();
-    if (src.rfind("view-source:", 0) == 0 || src.rfind("about:pageinfo", 0) == 0) {
+    if (src.rfind("view-source:", 0) == 0 || src.rfind("about:pageinfo", 0) == 0 || src == "about:storage") {
         showToast("Page Info is not available for generated pages.");
         return false;
     }
@@ -18991,6 +19157,517 @@ void MacDesktop::setWebDarkMode(bool on) {
     showToast(on ? "MacWeb: Prefer Dark Mode on (prefers-color-scheme: dark)."
                  : "MacWeb: Prefer Dark Mode off (light).");
     dirty_ = true;
+}
+
+// =========================================================================
+// Sprint 16: Calculator Paper Tape, Key Caps MacRoman, MacWeb Storage/Export
+// & Apple System Profiler
+// =========================================================================
+
+void MacDesktop::setCalculatorTapeOpen(bool on) {
+    if (calcTapeOpen_ == on) return;
+    calcTapeOpen_ = on;
+    for (auto& w : windows_) {
+        if (w.kind == DeskWinKind::Calculator) {
+            int newW = on ? 312 : 126;
+            int maxR = std::max(newW + 4, qd_.screenWidth() - 4);
+            int left = w.rect.left;
+            if (left + newW > maxR) left = std::max(4, maxR - newW);
+            w.rect.left = static_cast<int16_t>(left);
+            w.rect.right = static_cast<int16_t>(left + newW);
+            if (w.rect.height() < 194) w.rect.bottom = static_cast<int16_t>(w.rect.top + 194);
+        }
+    }
+    if (on) {
+        calcTapeScroll_ = std::max(0, static_cast<int>(calcTape_.size()) - 10);
+    }
+    dirty_ = true;
+}
+
+bool MacDesktop::copyCalculatorTape() {
+    if (calcTape_.empty()) {
+        showToast("Paper Tape is empty.");
+        return false;
+    }
+    std::string out;
+    for (const auto& line : calcTape_) {
+        out += line;
+        out.push_back('\n');
+    }
+    tb_.setHostClipboardText(out);
+    showToast("Paper Tape copied to clipboard.");
+    return true;
+}
+
+uint8_t MacDesktop::keyCapsCharAt(int row, int col) const {
+    if (row < 0 || row >= 4 || col < 0) return ' ';
+    static const int kRowLen[4] = {13, 13, 11, 10};
+    if (col >= kRowLen[row]) return ' ';
+
+    // All MacRoman extended codes below are verified present in src/fonts.cpp.
+    static const char* kBase[4] = {
+        "`1234567890-=",
+        "qwertyuiop[]\\",
+        "asdfghjkl;'",
+        "zxcvbnm,./"
+    };
+    static const char* kShift[4] = {
+        "~!@#$%^&*()_+",
+        "QWERTYUIOP{}|",
+        "ASDFGHJKL:\"",
+        "ZXCVBNM<>?"
+    };
+    static const uint8_t kOpt[4][13] = {
+        {0xE1, 0xC1, 0xAA, 0xA3, 0xA2, 0xB0, 0xA4, 0xA6, 0xA5, 0xC7, 0xC8, 0xD0, 0xAD},
+        {0xCF, 0x8B, 0x8E, 0xA8, 0xA0, 0xB4, 0x9F, 0x94, 0xBF, 0xB9, 0xD2, 0xD3, 0xC7},
+        {0x8C, 0xA7, 0x87, 0x88, 0xA9, 0x89, 0x92, 0x93, 0x95, 0xC9, 0xBE, 0, 0},
+        {0x9C, 0xC5, 0x8D, 0xC3, 0x9A, 0x96, 0xB5, 0xB2, 0xB3, 0xD6, 0, 0, 0}
+    };
+    static const uint8_t kShiftOpt[4][13] = {
+        {0xE1, 0xC0, 0xDB, 0xA3, 0xA2, 0xB0, 0xA4, 0xA6, 0xA1, 0xD2, 0xD3, 0xD1, 0xB1},
+        {0xCE, 0x8B, 0x83, 0xA8, 0xE9, 0xB4, 0x86, 0xEB, 0xAF, 0xB9, 0xD4, 0xD5, 0xC8},
+        {0x81, 0xA7, 0xE7, 0xCB, 0xA9, 0xE5, 0xEA, 0xF0, 0xEC, 0x97, 0xAE, 0, 0},
+        {0xF2, 0xC5, 0x82, 0xD7, 0x85, 0x84, 0xB5, 0xD8, 0xD9, 0xC0, 0, 0, 0}
+    };
+
+    if (keyCapsOption_ && keyCapsShift_) return kShiftOpt[row][col];
+    if (keyCapsOption_) return kOpt[row][col];
+    if (keyCapsShift_) return static_cast<uint8_t>(kShift[row][col]);
+    return static_cast<uint8_t>(kBase[row][col]);
+}
+
+bool MacDesktop::openWebStorageInspector(bool newTab) {
+    auto& web = tb_.webEngine();
+    std::string html = web.buildStorageInspectorHtml();
+    if (newTab) {
+        // Reuse existing about:storage tab if already open, else open new tab
+        for (size_t i = 0; i < webTabs_.size(); ++i) {
+            if (webTabs_[i].url == "about:storage") {
+                activeWebTab_ = static_cast<int>(i);
+                webTabs_[i].customHtml = html;
+                webTabs_[i].scrollY = 0;
+                web.loadHtml("about:storage", html, false);
+                if (!webLastVp_.empty()) web.render(webLastVp_);
+                web.scrollTo(0);
+                webUrlInput_ = "about:storage";
+                webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
+                webUrlFocused_ = false;
+                webFindFocused_ = false;
+                syncActiveWebTabFromEngine();
+                showToast("Cookies & Storage refreshed.");
+                dirty_ = true;
+                return true;
+            }
+        }
+        bool ok = openWebGeneratedTab("about:storage", html);
+        if (ok) showToast("Opened Cookies & Storage inspector.");
+        return ok;
+    }
+    web.loadHtml("about:storage", html, false);
+    if (!webLastVp_.empty()) web.render(webLastVp_);
+    web.scrollTo(0);
+    if (activeWebTab_ >= 0 && activeWebTab_ < static_cast<int>(webTabs_.size())) {
+        webTabs_[static_cast<size_t>(activeWebTab_)].url = "about:storage";
+        webTabs_[static_cast<size_t>(activeWebTab_)].customHtml = html;
+        webTabs_[static_cast<size_t>(activeWebTab_)].scrollY = 0;
+    }
+    webUrlInput_ = "about:storage";
+    webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
+    webUrlFocused_ = false;
+    webFindFocused_ = false;
+    syncActiveWebTabFromEngine();
+    showToast("Opened Cookies & Storage inspector.");
+    dirty_ = true;
+    return true;
+}
+
+std::string MacDesktop::exportWebBookmarksToHD() {
+    auto pairs = exportWebBookmarks();
+    std::string html = WebEngine::buildBookmarksHtml(pairs);
+    lastExportedBookmarksHtml_ = html;
+
+    std::string base = "Bookmarks.html";
+    std::string nm = base;
+    auto taken = [&](const std::string& n) {
+        for (const auto& it : hdItems_) if (it.name == n) return true;
+        return false;
+    };
+    for (int k = 2; taken(nm) && k < 999; ++k) {
+        nm = "Bookmarks " + std::to_string(k) + ".html";
+    }
+
+    HDItem item;
+    item.name = nm;
+    item.iconType = 2;
+    item.actionId = "bookmarks:" + nm;
+    item.fileType = fourCC("TEXT");
+    item.creator = fourCC("ttxt");
+    item.sizeBytes = static_cast<uint32_t>(html.size());
+    item.userCreated = true;
+    hdItems_.push_back(std::move(item));
+
+    // Also store in root MacVFS so Disk First Aid / filesystem inspection sees the real file bytes
+    int32_t vfsId = 0;
+    if (tb_.vfs().createFile(-1, MacVFS::ROOT_DIR_ID, nm, fourCC("TEXT"), fourCC("ttxt"), &vfsId) == 0 && vfsId > 0) {
+        if (auto* node = tb_.vfs().findNodeById(vfsId)) {
+            node->dataFork.assign(html.begin(), html.end());
+        }
+    }
+
+    showToast("Exported " + std::to_string(pairs.size()) + " bookmarks to '" + nm + "'.");
+    dirty_ = true;
+    return nm;
+}
+
+void MacDesktop::openSystemProfiler() {
+    openOrFocusWindow(DeskWinKind::SystemProfiler, "Apple System Profiler", defaultRectForKind(DeskWinKind::SystemProfiler));
+}
+
+std::string MacDesktop::buildSystemProfilerReport() const {
+    MemoryReport rep = computeMemoryReport();
+    int sw = qd_.screenWidth();
+    int sh = qd_.screenHeight();
+    std::string depthStr = qd_.colorMode() ? "Color (RGB / 8-bit VRAM)" : "Black & White (1-bit)";
+    std::string archPrefStr = (archPref_ == ArchPref::PPC) ? "PowerPC Only (PEF)"
+                            : (archPref_ == ArchPref::M68k) ? "Motorola 68k Only"
+                            : "Auto (Prefer PPC)";
+    std::string cpuRunStr = ppcTb_.isAppRunning() ? "PowerPC 603e/G3 (PEF/CFM active)"
+                          : tb_.isAppRunning() ? "Motorola 68000/68020 (active)"
+                          : "Dual 68k + PowerPC Ready";
+    std::string speedStr = tb_.turboSpeed() ? "Turbo" : "Classic 16 MHz";
+
+    int extTotal = static_cast<int>(extensions_.size());
+    int extOn = 0;
+    for (const auto& e : extensions_) if (e.enabled) extOn++;
+
+    // Macintosh HD recursive MacVFS stats
+    int hdDirs = 0, hdFiles = 0;
+    uint64_t hdBytes = 0;
+    std::vector<int32_t> stack{MacVFS::ROOT_DIR_ID};
+    std::unordered_set<int32_t> visited;
+    while (!stack.empty()) {
+        int32_t dirId = stack.back();
+        stack.pop_back();
+        if (!visited.insert(dirId).second) continue;
+        for (const auto* node : tb_.vfs().listChildren(dirId)) {
+            if (!node) continue;
+            if (node->isDir) { hdDirs++; stack.push_back(node->id); }
+            else {
+                hdFiles++;
+                hdBytes += node->dataFork.size();
+                hdBytes += !node->resFork.empty() ? node->resFork.size() : node->resForkSizeHint;
+            }
+        }
+    }
+    for (const auto& it : hdItems_) {
+        if (it.isFolder) hdDirs++;
+        else { hdFiles++; hdBytes += it.sizeBytes; }
+    }
+    uint64_t hdKB = std::max<uint64_t>(1, (hdBytes + 1023u) / 1024u);
+
+    static const char* kPapers[3] = {"US Letter", "A4", "US Legal"};
+    std::string paperStr = kPapers[std::clamp(paperSize_, 0, 2)];
+
+    std::string out;
+    out += "=== Apple System Profiler Report ===\n";
+    out += "System Software: Mac OS 7.5.5 (ROM-Free 68k + PowerPC HLE)\n";
+    out += "Owner Name: " + chooserUserName_ + "\n";
+    out += "CPU Architecture: " + archPrefStr + "\n";
+    out += "Active Engine: " + cpuRunStr + "\n";
+    out += "CPU Speed Mode: " + speedStr + "\n";
+    out += "Double-Click Threshold: " + std::to_string(doubleClickTicks()) + " ticks\n";
+    out += "Key Repeat: " + std::to_string(keyRepeatIntervalMs()) + " ms (delay " + std::to_string(keyRepeatDelayMs()) + " ms)\n";
+    out += "\n[Memory & Display]\n";
+    out += "Built-in Memory: " + formatWithCommas(rep.builtInK) + " K\n";
+    out += "Total Memory: " + formatWithCommas(rep.totalK) + " K\n";
+    out += "Largest Unused Block: " + formatWithCommas(rep.largestUnusedK) + " K\n";
+    out += "Color VRAM: " + formatWithCommas(mem_.vramSize() / 1024u) + " K (base $900000)\n";
+    out += "Display Resolution: " + std::to_string(sw) + " x " + std::to_string(sh) + "\n";
+    out += "Color Depth: " + depthStr + "\n";
+    out += "\n[Volumes & Printers]\n";
+    out += "Volume: Macintosh HD - " + formatWithCommas(hdKB) + " KB (" + std::to_string(hdDirs) + " folders, " + std::to_string(hdFiles) + " files)\n";
+    for (const auto& mv : mountedVolumes_) {
+        int dirs = 0, files = 0;
+        uint64_t bytes = 0;
+        for (const auto& f : mv.files) {
+            if (f.isFolder) dirs++;
+            else { files++; bytes += f.dataFork.size() + f.resourceFork.size(); }
+        }
+        uint64_t kb = std::max<uint64_t>(1, (bytes + 1023u) / 1024u);
+        out += "Volume: " + mv.name + " [" + mv.format + "] - " + formatWithCommas(kb) + " KB (" +
+               std::to_string(dirs) + " folders, " + std::to_string(files) + " files)\n";
+    }
+    out += "Active Printer: " + chooserDriverName() + " (" + chooserSelectedDevice() + ")\n";
+    out += "AppleTalk: " + std::string(appleTalkActive_ ? "Active" : "Inactive") + "\n";
+    out += "Page Setup: " + paperStr + ", " + (pageLandscape_ ? "Landscape" : "Portrait") + ", " + std::to_string(printScale_) + "%\n";
+    out += "PrintMonitor: " + std::to_string(printQueue_.size()) + " queued, " + std::to_string(printJobsCompleted_) + " completed\n";
+    out += "\n[System Extensions]\n";
+    out += "Enabled: " + std::to_string(extOn) + " of " + std::to_string(extTotal) +
+           " (Disabled: " + std::to_string(extTotal - extOn) + ")\n";
+    for (const auto& e : extensions_) {
+        out += std::string(e.enabled ? "  [ON]  " : "  [OFF] ") + e.name + " (" + e.category + ")\n";
+    }
+    return out;
+}
+
+bool MacDesktop::copySystemProfilerReport() {
+    tb_.setHostClipboardText(buildSystemProfilerReport());
+    showToast("System report copied to clipboard.");
+    return true;
+}
+
+void MacDesktop::renderSystemProfiler(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {224, 226, 238});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    // Header banner
+    qd_.drawMacOSLogo32(14, 7);
+    qd_.state().txFont = FONT_CHICAGO;
+    if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
+    qd_.drawStringAt(54, 20, "Apple System Profiler");
+    qd_.setForeColor({0, 0, 0});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(54, 34, "Live Hardware, Memory, Volumes & Extensions Diagnostic");
+
+    // 4 folder tabs across y=44..64
+    static const char* kTabs[4] = {"System Overview", "Memory & Display", "Volumes & Printers", "Extensions"};
+    int tabW = (width - 28) / 4;
+    for (int t = 0; t < 4; ++t) {
+        int x0 = 12 + t * (tabW + 1);
+        int x1 = (t == 3) ? (width - 12) : (x0 + tabW - 1);
+        bool sel = (sysProfTab_ == t);
+        MacRect tr = {static_cast<int16_t>(sel ? 44 : 47), static_cast<int16_t>(x0),
+                      static_cast<int16_t>(sel ? 65 : 64), static_cast<int16_t>(x1)};
+        if (qd_.colorMode()) qd_.fillRectRGB(tr, sel ? RGBColor{252, 252, 255} : RGBColor{208, 212, 226});
+        else qd_.fillRect(tr, sel ? QuickDraw::PAT_WHITE : QuickDraw::PAT_LTGRAY);
+        qd_.moveTo(tr.left, 64); qd_.lineTo(tr.left, tr.top);
+        qd_.lineTo(tr.right, tr.top); qd_.lineTo(tr.right, 64);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawCenteredString(tr, kTabs[t]);
+    }
+
+    // Main white content card
+    MacRect box = {64, 12, static_cast<int16_t>(height - 36), static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) qd_.fillRectRGB(box, {252, 252, 255});
+    else qd_.fillRect(box, QuickDraw::PAT_WHITE);
+    qd_.frameRect(box);
+
+    auto drawKV = [&](int y, const std::string& k, const std::string& v) {
+        if (y + 6 > box.bottom - 4) return;
+        qd_.state().txFont = FONT_GENEVA;
+        if (qd_.colorMode()) qd_.setForeColor({44, 72, 136});
+        qd_.drawStringAt(static_cast<int16_t>(box.left + 10), static_cast<int16_t>(y), k);
+        qd_.setForeColor({0, 0, 0});
+        std::string shown = v;
+        int maxW = (box.right - box.left) - 160;
+        while (shown.size() > 4 && BitmapFonts::stringWidth(FONT_GENEVA, shown) > maxW) shown.pop_back();
+        qd_.drawStringAt(static_cast<int16_t>(box.left + 150), static_cast<int16_t>(y), shown);
+        if (qd_.colorMode()) {
+            qd_.setForeColor({228, 232, 244});
+            qd_.moveTo(static_cast<int16_t>(box.left + 8), static_cast<int16_t>(y + 5));
+            qd_.lineTo(static_cast<int16_t>(box.right - 8), static_cast<int16_t>(y + 5));
+            qd_.setForeColor({0, 0, 0});
+        }
+    };
+
+    int extTotal = static_cast<int>(extensions_.size());
+    int extOn = 0;
+    for (const auto& e : extensions_) if (e.enabled) extOn++;
+
+    if (sysProfTab_ == 0) {
+        std::string archPrefStr = (archPref_ == ArchPref::PPC) ? "PowerPC Only (PEF)"
+                                : (archPref_ == ArchPref::M68k) ? "Motorola 68k Only"
+                                : "Auto (Prefer PPC)";
+        std::string cpuRunStr = ppcTb_.isAppRunning() ? "PowerPC 603e/G3 Active"
+                              : tb_.isAppRunning() ? "Motorola 68000/68020 Active"
+                              : "Dual 68k + PowerPC Ready";
+        int y = box.top + 18;
+        drawKV(y, "System Software:", "Mac OS 7.5.5 (ROM-Free HLE)"); y += 20;
+        drawKV(y, "CPU Architecture:", archPrefStr); y += 20;
+        drawKV(y, "Active Engine:", cpuRunStr); y += 20;
+        drawKV(y, "CPU Speed Mode:", tb_.turboSpeed() ? "Turbo" : "Classic 16 MHz"); y += 20;
+        drawKV(y, "Display Mode:", std::to_string(qd_.screenWidth()) + " x " + std::to_string(qd_.screenHeight()) +
+               (qd_.colorMode() ? "  (Color)" : "  (1-bit B&W)")); y += 20;
+        drawKV(y, "Owner Name:", chooserUserName_); y += 20;
+        drawKV(y, "Active Printer:", chooserDriverName() + " / " + chooserSelectedDevice()); y += 20;
+        drawKV(y, "System Extensions:", std::to_string(extOn) + " enabled / " + std::to_string(extTotal) + " total"); y += 20;
+        drawKV(y, "Input Timing:", "DblClick " + std::to_string(doubleClickTicks()) + "t  Repeat " + std::to_string(keyRepeatIntervalMs()) + "ms");
+    } else if (sysProfTab_ == 1) {
+        MemoryReport rep = computeMemoryReport();
+        int y = box.top + 18;
+        drawKV(y, "Built-in Memory:", formatWithCommas(rep.builtInK) + " K"); y += 18;
+        drawKV(y, "Total Memory:", formatWithCommas(rep.totalK) + " K"); y += 18;
+        drawKV(y, "Largest Unused:", formatWithCommas(rep.largestUnusedK) + " K"); y += 18;
+        drawKV(y, "Color VRAM:", formatWithCommas(mem_.vramSize() / 1024u) + " K  (mapped at $900000)"); y += 18;
+        drawKV(y, "Resolution:", std::to_string(qd_.screenWidth()) + " x " + std::to_string(qd_.screenHeight()) +
+               (qd_.hiResMode() ? "  (Hi-Res)" : "  (Classic 512x342)")); y += 18;
+        drawKV(y, "Color Depth:", qd_.colorMode() ? "Color (RGB / 8-bit VRAM)" : "Black & White (1-bit)"); y += 22;
+
+        qd_.state().txFont = FONT_GENEVA;
+        if (qd_.colorMode()) qd_.setForeColor({44, 72, 136});
+        qd_.drawStringAt(static_cast<int16_t>(box.left + 10), static_cast<int16_t>(y), "Live Memory Partitions:");
+        qd_.setForeColor({0, 0, 0});
+        y += 10;
+        int barX = box.left + 160;
+        int maxBarW = std::max(60, box.right - barX - 14);
+        for (const auto& e : rep.entries) {
+            if (y + 16 > box.bottom - 6) break;
+            qd_.drawStringAt(static_cast<int16_t>(box.left + 14), static_cast<int16_t>(y + 9), e.name);
+            int allocW = std::clamp<int>(static_cast<int>((static_cast<uint64_t>(e.allocK) * maxBarW) / std::max<uint32_t>(1, rep.totalK)), 10, maxBarW);
+            int usedW = std::clamp<int>(static_cast<int>((static_cast<uint64_t>(e.usedK) * allocW) / std::max<uint32_t>(1, e.allocK)), 4, allocW);
+            MacRect outer = {static_cast<int16_t>(y), static_cast<int16_t>(barX),
+                             static_cast<int16_t>(y + 11), static_cast<int16_t>(barX + allocW)};
+            MacRect inner = {static_cast<int16_t>(y + 1), static_cast<int16_t>(barX + 1),
+                             static_cast<int16_t>(y + 10), static_cast<int16_t>(barX + usedW)};
+            if (qd_.colorMode()) {
+                qd_.fillRectRGB(outer, {188, 212, 244});
+                qd_.fillRectRGB(inner, e.isSystem ? RGBColor{44, 92, 192} : RGBColor{64, 138, 92});
+            } else {
+                qd_.fillRect(outer, QuickDraw::PAT_LTGRAY);
+                qd_.fillRect(inner, QuickDraw::PAT_BLACK);
+            }
+            qd_.frameRect(outer);
+            y += 16;
+        }
+    } else if (sysProfTab_ == 2) {
+        int hdDirs = 0, hdFiles = 0;
+        uint64_t hdBytes = 0;
+        std::vector<int32_t> stack{MacVFS::ROOT_DIR_ID};
+        std::unordered_set<int32_t> visited;
+        while (!stack.empty()) {
+            int32_t dirId = stack.back();
+            stack.pop_back();
+            if (!visited.insert(dirId).second) continue;
+            for (const auto* node : tb_.vfs().listChildren(dirId)) {
+                if (!node) continue;
+                if (node->isDir) { hdDirs++; stack.push_back(node->id); }
+                else {
+                    hdFiles++;
+                    hdBytes += node->dataFork.size();
+                    hdBytes += !node->resFork.empty() ? node->resFork.size() : node->resForkSizeHint;
+                }
+            }
+        }
+        for (const auto& it : hdItems_) {
+            if (it.isFolder) hdDirs++;
+            else { hdFiles++; hdBytes += it.sizeBytes; }
+        }
+        uint64_t hdKB = std::max<uint64_t>(1, (hdBytes + 1023u) / 1024u);
+
+        int y = box.top + 18;
+        drawKV(y, "Macintosh HD:", formatWithCommas(hdKB) + " KB  (" + std::to_string(hdDirs) + " folders, " + std::to_string(hdFiles) + " files)"); y += 20;
+        for (size_t i = 0; i < mountedVolumes_.size() && i < 4; ++i) {
+            const auto& mv = mountedVolumes_[i];
+            int files = 0;
+            uint64_t bytes = 0;
+            for (const auto& f : mv.files) {
+                if (!f.isFolder) { files++; bytes += f.dataFork.size() + f.resourceFork.size(); }
+            }
+            uint64_t kb = std::max<uint64_t>(1, (bytes + 1023u) / 1024u);
+            drawKV(y, mv.name + ":", formatWithCommas(kb) + " KB  [" + mv.format + "]  (" + std::to_string(files) + " files)");
+            y += 18;
+        }
+        y += 8;
+        static const char* kPapers[3] = {"US Letter", "A4", "US Legal"};
+        drawKV(y, "Chooser Printer:", chooserDriverName()); y += 20;
+        drawKV(y, "Selected Device:", chooserSelectedDevice()); y += 20;
+        drawKV(y, "AppleTalk:", appleTalkActive_ ? "Active" : "Inactive"); y += 20;
+        drawKV(y, "Page Setup:", std::string(kPapers[std::clamp(paperSize_, 0, 2)]) + " / " +
+               (pageLandscape_ ? "Landscape" : "Portrait") + " / " + std::to_string(printScale_) + "%"); y += 20;
+        drawKV(y, "PrintMonitor:", std::to_string(printQueue_.size()) + " queued, " + std::to_string(printJobsCompleted_) + " completed");
+    } else {
+        int y = box.top + 16;
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(static_cast<int16_t>(box.left + 10), static_cast<int16_t>(y),
+                         "Enabled: " + std::to_string(extOn) + " of " + std::to_string(extTotal) +
+                         "   (Disabled: " + std::to_string(extTotal - extOn) + ")");
+        if (extTotal > 10) {
+            qd_.drawButton({static_cast<int16_t>(box.top + 4), static_cast<int16_t>(box.right - 68),
+                            static_cast<int16_t>(box.top + 20), static_cast<int16_t>(box.right - 40)}, "Up", false);
+            qd_.drawButton({static_cast<int16_t>(box.top + 4), static_cast<int16_t>(box.right - 36),
+                            static_cast<int16_t>(box.top + 20), static_cast<int16_t>(box.right - 8)}, "Dn", false);
+        }
+        int rowTop = box.top + 26;
+        int rowH = 17;
+        int visRows = std::max(1, (box.bottom - 6 - rowTop) / rowH);
+        int maxS = std::max(0, extTotal - visRows);
+        int scroll = std::clamp(sysProfScroll_, 0, maxS);
+        for (int i = 0; i < visRows && (scroll + i) < extTotal; ++i) {
+            const auto& e = extensions_[static_cast<size_t>(scroll + i)];
+            int ry = rowTop + i * rowH;
+            if ((i & 1) == 1 && qd_.colorMode()) {
+                qd_.fillRectRGB({static_cast<int16_t>(ry), static_cast<int16_t>(box.left + 2),
+                                 static_cast<int16_t>(ry + rowH), static_cast<int16_t>(box.right - 2)}, {242, 244, 252});
+            }
+            if (qd_.colorMode()) qd_.setForeColor(e.enabled ? RGBColor{32, 128, 56} : RGBColor{140, 140, 152});
+            qd_.drawStringAt(static_cast<int16_t>(box.left + 10), static_cast<int16_t>(ry + 12), e.enabled ? "[ON]" : "[OFF]");
+            qd_.setForeColor({0, 0, 0});
+            qd_.drawStringAt(static_cast<int16_t>(box.left + 50), static_cast<int16_t>(ry + 12), e.name);
+            int cw = BitmapFonts::stringWidth(FONT_GENEVA, e.category);
+            if (qd_.colorMode()) qd_.setForeColor({100, 106, 124});
+            qd_.drawStringAt(static_cast<int16_t>(box.right - cw - 10), static_cast<int16_t>(ry + 12), e.category);
+            qd_.setForeColor({0, 0, 0});
+        }
+    }
+
+    // Footer buttons
+    int btnY = height - 29;
+    qd_.drawButton({static_cast<int16_t>(btnY), 12, static_cast<int16_t>(btnY + 20), 112}, "Copy Report", false);
+    qd_.drawButton({static_cast<int16_t>(btnY), 120, static_cast<int16_t>(btnY + 20), 186}, "Refresh", false);
+    qd_.drawButton({static_cast<int16_t>(btnY), static_cast<int16_t>(width - 90),
+                    static_cast<int16_t>(btnY + 20), static_cast<int16_t>(width - 12)}, "OK", true);
+}
+
+void MacDesktop::handleSystemProfilerClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+
+    // Tab strip y=44..64
+    if (ly >= 44 && ly <= 64) {
+        int tabW = (width - 28) / 4;
+        for (int t = 0; t < 4; ++t) {
+            int x0 = 12 + t * (tabW + 1);
+            int x1 = (t == 3) ? (width - 12) : (x0 + tabW - 1);
+            if (lx >= x0 && lx <= x1) {
+                setSystemProfilerTab(t);
+                return;
+            }
+        }
+    }
+
+    // Extensions tab Up/Dn buttons
+    if (sysProfTab_ == 3 && ly >= 68 && ly <= 84) {
+        int right = width - 12;
+        if (lx >= right - 68 && lx <= right - 40 && sysProfScroll_ > 0) {
+            sysProfScroll_--;
+            dirty_ = true;
+            return;
+        }
+        if (lx >= right - 36 && lx <= right - 8) {
+            int visRows = std::max(1, ((height - 36) - 6 - (64 + 26)) / 17);
+            int maxS = std::max(0, static_cast<int>(extensions_.size()) - visRows);
+            if (sysProfScroll_ < maxS) sysProfScroll_++;
+            dirty_ = true;
+            return;
+        }
+    }
+
+    // Footer buttons
+    int btnY = height - 29;
+    if (ly >= btnY && ly <= btnY + 20) {
+        if (lx >= 12 && lx <= 112) {
+            copySystemProfilerReport();
+        } else if (lx >= 120 && lx <= 186) {
+            dirty_ = true;
+            showToast("System Profiler refreshed.");
+        } else if (lx >= width - 90 && lx <= width - 12) {
+            closeWindow(w.id);
+        }
+    }
 }
 
 } // namespace mac

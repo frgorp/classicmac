@@ -71,6 +71,7 @@ struct TTFontSpec {
     bool bold = false;
     bool italic = false;
     float letterSpacingPx = 0.0f;
+    float wordSpacingPx = 0.0f;
 };
 
 class TrueTypeFonts {

@@ -10,6 +10,147 @@
 
 namespace mac {
 
+namespace {
+
+uint8_t macRomanToUpper(uint8_t c) {
+    if (c >= 'a' && c <= 'z') return static_cast<uint8_t>(c - 32);
+    switch (c) {
+        case 0x8A: return 0x80; // ä -> Ä
+        case 0x8C: return 0x81; // å -> Å
+        case 0x8D: return 0x82; // ç -> Ç
+        case 0x8E: return 0x83; // é -> É
+        case 0x96: return 0x84; // ñ -> Ñ
+        case 0x9A: return 0x85; // ö -> Ö
+        case 0x9F: return 0x86; // ü -> Ü
+        case 0x87: return 0xE7; // á -> Á
+        case 0x88: return 0xCB; // à -> À
+        case 0x89: return 0xE5; // â -> Â
+        case 0x8B: return 0xCC; // ã -> Ã
+        case 0x8F: return 0xE9; // è -> È
+        case 0x90: return 0xE6; // ê -> Ê
+        case 0x91: return 0xE8; // ë -> Ë
+        case 0x92: return 0xEA; // í -> Í
+        case 0x93: return 0xED; // ì -> Ì
+        case 0x94: return 0xEB; // î -> Î
+        case 0x95: return 0xEC; // ï -> Ï
+        case 0x97: return 0xEE; // ó -> Ó
+        case 0x98: return 0xF1; // ò -> Ò
+        case 0x99: return 0xEF; // ô -> Ô
+        case 0x9B: return 0xCD; // õ -> Õ
+        case 0x9C: return 0xF2; // ú -> Ú
+        case 0x9D: return 0xF4; // ù -> Ù
+        case 0x9E: return 0xF3; // û -> Û
+        case 0xBE: return 0xAE; // æ -> Æ
+        case 0xBF: return 0xAF; // ø -> Ø
+        case 0xCF: return 0xCE; // œ -> Œ
+        case 0xD8: return 0xD9; // ÿ -> Ÿ
+        default:   return c;
+    }
+}
+
+uint8_t macRomanToLower(uint8_t c) {
+    if (c >= 'A' && c <= 'Z') return static_cast<uint8_t>(c + 32);
+    switch (c) {
+        case 0x80: return 0x8A; // Ä -> ä
+        case 0x81: return 0x8C; // Å -> å
+        case 0x82: return 0x8D; // Ç -> ç
+        case 0x83: return 0x8E; // É -> é
+        case 0x84: return 0x96; // Ñ -> ñ
+        case 0x85: return 0x9A; // Ö -> ö
+        case 0x86: return 0x9F; // Ü -> ü
+        case 0xE7: return 0x87; // Á -> á
+        case 0xCB: return 0x88; // À -> à
+        case 0xE5: return 0x89; // Â -> â
+        case 0xCC: return 0x8B; // Ã -> ã
+        case 0xE9: return 0x8F; // È -> è
+        case 0xE6: return 0x90; // Ê -> ê
+        case 0xE8: return 0x91; // Ë -> ë
+        case 0xEA: return 0x92; // Í -> í
+        case 0xED: return 0x93; // Ì -> ì
+        case 0xEB: return 0x94; // Î -> î
+        case 0xEC: return 0x95; // Ï -> ï
+        case 0xEE: return 0x97; // Ó -> ó
+        case 0xF1: return 0x98; // Ò -> ò
+        case 0xEF: return 0x99; // Ô -> ô
+        case 0xCD: return 0x9B; // Õ -> õ
+        case 0xF2: return 0x9C; // Ú -> ú
+        case 0xF4: return 0x9D; // Ù -> ù
+        case 0xF3: return 0x9E; // Û -> û
+        case 0xAE: return 0xBE; // Æ -> æ
+        case 0xAF: return 0xBF; // Ø -> ø
+        case 0xCE: return 0xCF; // Œ -> œ
+        case 0xD9: return 0xD8; // Ÿ -> ÿ
+        default:   return c;
+    }
+}
+
+uint8_t macRomanStripDiacritic(uint8_t c) {
+    switch (c) {
+        case 0x80: case 0x81: case 0xCB: case 0xCC: case 0xE5: case 0xE7: return 'A';
+        case 0x87: case 0x88: case 0x89: case 0x8A: case 0x8B: case 0x8C: return 'a';
+        case 0x82: return 'C';
+        case 0x8D: return 'c';
+        case 0x83: case 0xE6: case 0xE8: case 0xE9: return 'E';
+        case 0x8E: case 0x8F: case 0x90: case 0x91: return 'e';
+        case 0xEA: case 0xEB: case 0xEC: case 0xED: return 'I';
+        case 0x92: case 0x93: case 0x94: case 0x95: return 'i';
+        case 0x84: return 'N';
+        case 0x96: return 'n';
+        case 0x85: case 0xCD: case 0xEE: case 0xEF: case 0xF1: return 'O';
+        case 0x97: case 0x98: case 0x99: case 0x9A: case 0x9B: return 'o';
+        case 0x86: case 0xF2: case 0xF3: case 0xF4: return 'U';
+        case 0x9C: case 0x9D: case 0x9E: case 0x9F: return 'u';
+        case 0xD9: return 'Y';
+        case 0xD8: return 'y';
+        default:   return c;
+    }
+}
+
+int64_t macFloorDiv(int64_t a, int64_t b) {
+    int64_t q = a / b;
+    int64_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) --q;
+    return q;
+}
+
+// Gregorian days since Mac OS epoch 1904-01-01 (day 0 = Friday, 24107 days before Unix 1970-01-01).
+int64_t macDaysFromCivil(int64_t y, int m, int d) {
+    // Normalize month outside 1..12 smoothly.
+    int64_t adjM = m - 1;
+    int64_t dy = macFloorDiv(adjM, 12);
+    y += dy;
+    m = static_cast<int>(adjM - dy * 12) + 1;
+    int64_t yy = y - (m <= 2 ? 1 : 0);
+    int64_t era = (yy >= 0 ? yy : yy - 399) / 400;
+    int64_t yoe = yy - era * 400;
+    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468 + 24107;
+}
+
+void macCivilFromDays(int64_t z, int64_t& y, int& m, int& d, int& dow1, int& doy1, int& week1) {
+    int64_t z70 = z - 24107 + 719468;
+    int64_t era = (z70 >= 0 ? z70 : z70 - 146096) / 146097;
+    int64_t doe = z70 - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    y = yoe + era * 400;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153;
+    d = static_cast<int>(doy - (153 * mp + 2) / 5 + 1);
+    m = static_cast<int>(mp + (mp < 10 ? 3 : -9));
+    if (m <= 2) y += 1;
+    int64_t mod7 = (z + 5) % 7;
+    if (mod7 < 0) mod7 += 7;
+    dow1 = static_cast<int>(mod7 + 1); // 1=Sun .. 7=Sat (1904-01-01 = 6 Friday)
+    int64_t jan1 = macDaysFromCivil(y, 1, 1);
+    doy1 = static_cast<int>(z - jan1 + 1);
+    int64_t jan1Dow0 = (jan1 + 5) % 7;
+    if (jan1Dow0 < 0) jan1Dow0 += 7;
+    week1 = static_cast<int>(((doy1 - 1 + jan1Dow0) / 7) + 1);
+}
+
+} // namespace
+
 Toolbox::Toolbox(Memory& mem, M68kCPU& cpu, QuickDraw& qd)
     : mem_(mem), cpu_(cpu), qd_(qd), colorQD_(mem, qd), web_(qd) {
     cpu_.setTrapHandler([this](uint16_t op, M68kCPU&) {
@@ -618,6 +759,11 @@ const char* Toolbox::trapName(uint16_t op) {
             case 0xA052: return "_WriteXPRam";
             case 0xA054: return "_UprString";
             case 0xA055: return "_StripAddress";
+            case 0xA056:
+                if ((op & 0x0600) == 0x0600) return "_StripUpperText";
+                if (op & 0x0400) return "_UpperText";
+                if (op & 0x0200) return "_StripText";
+                return "_LowerText";
             case 0xA058: return (op & 0x0400) ? "_InsXTime" : "_InsTime";
             case 0xA059: return "_RmvTime";
             case 0xA05A: return "_PrimeTime";
@@ -822,6 +968,7 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xAA51: return "_CopyDeepMask";
         case 0xAA80: return "_GetColor";
         case 0xAAA2: return "_PaletteDispatch";
+        case 0xAAA3: return "_CodecDispatch";
         case 0xA800: return "_SoundDispatch";
         case 0xA8EC: return "_CopyBits";
         case 0xA8EF: return "_ScrollRect";
@@ -3476,23 +3623,8 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             bool caseSens = (op & 0x0400) != 0;
             bool diacSens = (op & 0x0200) != 0;
             auto foldChar = [&](uint8_t c) -> uint8_t {
-                if (!diacSens) {
-                    if (c == 0x80 || c == 0x81 || c == 0xCB || c == 0xCC || c == 0xE5 || c == 0xE7) c = 'A';
-                    else if (c == 0x87 || c == 0x88 || c == 0x89 || c == 0x8A || c == 0x8B || c == 0x8C) c = 'a';
-                    else if (c == 0x82) c = 'C';
-                    else if (c == 0x8D) c = 'c';
-                    else if (c == 0x83 || c == 0xE6 || c == 0xE8 || c == 0xE9) c = 'E';
-                    else if (c == 0x8E || c == 0x8F || c == 0x90 || c == 0x91) c = 'e';
-                    else if (c == 0xEA || c == 0xEB || c == 0xEC || c == 0xED) c = 'I';
-                    else if (c == 0x92 || c == 0x93 || c == 0x94 || c == 0x95) c = 'i';
-                    else if (c == 0x84) c = 'N';
-                    else if (c == 0x96) c = 'n';
-                    else if (c == 0x85 || c == 0xCD || c == 0xEE || c == 0xEF || c == 0xF1) c = 'O';
-                    else if (c == 0x97 || c == 0x98 || c == 0x99 || c == 0x9A || c == 0x9B) c = 'o';
-                    else if (c == 0x86 || c == 0xF2 || c == 0xF3 || c == 0xF4) c = 'U';
-                    else if (c == 0x9C || c == 0x9D || c == 0x9E || c == 0x9F) c = 'u';
-                }
-                if (!caseSens && c >= 'a' && c <= 'z') c = static_cast<uint8_t>(c - 32);
+                if (!diacSens) c = macRomanStripDiacritic(c);
+                if (!caseSens) c = macRomanToUpper(c);
                 return c;
             };
             bool eq = (len1 == len2);
@@ -3510,23 +3642,8 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             bool caseSens = (op & 0x0400) != 0;
             bool diacSens = (op & 0x0200) != 0;
             auto foldChar = [&](uint8_t c) -> uint8_t {
-                if (!diacSens) {
-                    if (c == 0x80 || c == 0x81 || c == 0xCB || c == 0xCC || c == 0xE5 || c == 0xE7) c = 'A';
-                    else if (c == 0x87 || c == 0x88 || c == 0x89 || c == 0x8A || c == 0x8B || c == 0x8C) c = 'a';
-                    else if (c == 0x82) c = 'C';
-                    else if (c == 0x8D) c = 'c';
-                    else if (c == 0x83 || c == 0xE6 || c == 0xE8 || c == 0xE9) c = 'E';
-                    else if (c == 0x8E || c == 0x8F || c == 0x90 || c == 0x91) c = 'e';
-                    else if (c == 0xEA || c == 0xEB || c == 0xEC || c == 0xED) c = 'I';
-                    else if (c == 0x92 || c == 0x93 || c == 0x94 || c == 0x95) c = 'i';
-                    else if (c == 0x84) c = 'N';
-                    else if (c == 0x96) c = 'n';
-                    else if (c == 0x85 || c == 0xCD || c == 0xEE || c == 0xEF || c == 0xF1) c = 'O';
-                    else if (c == 0x97 || c == 0x98 || c == 0x99 || c == 0x9A || c == 0x9B) c = 'o';
-                    else if (c == 0x86 || c == 0xF2 || c == 0xF3 || c == 0xF4) c = 'U';
-                    else if (c == 0x9C || c == 0x9D || c == 0x9E || c == 0x9F) c = 'u';
-                }
-                if (!caseSens && c >= 'a' && c <= 'z') c = static_cast<uint8_t>(c - 32);
+                if (!diacSens) c = macRomanStripDiacritic(c);
+                if (!caseSens) c = macRomanToUpper(c);
                 return c;
             };
             uint32_t p1 = cpu_.a[0] & 0x00FFFFFFu;
@@ -3546,29 +3663,28 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             uint16_t len = static_cast<uint16_t>(cpu_.d[0] & 0xFFFF);
             bool keepDiac = (op & 0x0200) != 0;
             uint32_t p = cpu_.a[0] & 0x00FFFFFFu;
-            for (uint16_t i = 0; i < len; ++i) {
+            for (uint16_t i = 0; i < len && p + i < RAM_SIZE; ++i) {
                 uint8_t c = mem_.read8(p + i);
-                if (c >= 'a' && c <= 'z') {
-                    mem_.write8(p + i, static_cast<uint8_t>(c - 32));
-                } else if (c >= 0x80u) {
+                uint8_t out = keepDiac ? macRomanToUpper(c) : macRomanToUpper(macRomanStripDiacritic(c));
+                if (out != c) mem_.write8(p + i, out);
+            }
+            cpu_.d[0] = 0;
+            return true;
+        }
+        case 0xA056: { // _LwrText/_LowerText (0xA056), _StripText (0xA256), _UpperText (0xA456), _StripUpperText (0xA656)
+            int16_t len = static_cast<int16_t>(cpu_.d[0] & 0xFFFF);
+            bool toUpper = (op & 0x0400) != 0;
+            bool stripDiac = (op & 0x0200) != 0;
+            uint32_t p = cpu_.a[0] & 0x00FFFFFFu;
+            if (p && len > 0) {
+                uint32_t n = std::min<uint32_t>(static_cast<uint32_t>(len), (p < RAM_SIZE) ? (RAM_SIZE - p) : 0u);
+                for (uint32_t i = 0; i < n; ++i) {
+                    uint8_t c = mem_.read8(p + i);
                     uint8_t out = c;
-                    if (!keepDiac) {
-                        if (c == 0x80 || c == 0x81 || c == 0x87 || c == 0x88 || c == 0x89 || c == 0x8A || c == 0x8B || c == 0x8C || c == 0xCB || c == 0xCC || c == 0xE5 || c == 0xE7) out = 'A';
-                        else if (c == 0x82 || c == 0x8D) out = 'C';
-                        else if (c == 0x83 || c == 0x8E || c == 0x8F || c == 0x90 || c == 0x91 || c == 0xE6 || c == 0xE8 || c == 0xE9) out = 'E';
-                        else if (c == 0x92 || c == 0x93 || c == 0x94 || c == 0x95 || c == 0xEA || c == 0xEB || c == 0xEC || c == 0xED) out = 'I';
-                        else if (c == 0x84 || c == 0x96) out = 'N';
-                        else if (c == 0x85 || c == 0x97 || c == 0x98 || c == 0x99 || c == 0x9A || c == 0x9B || c == 0xCD || c == 0xEE || c == 0xEF || c == 0xF1) out = 'O';
-                        else if (c == 0x86 || c == 0x9C || c == 0x9D || c == 0x9E || c == 0x9F || c == 0xF2 || c == 0xF3 || c == 0xF4) out = 'U';
-                    } else {
-                        if (c == 0x8A) out = 0x80;      // ä -> Ä
-                        else if (c == 0x8C) out = 0x81; // å -> Å
-                        else if (c == 0x8D) out = 0x82; // ç -> Ç
-                        else if (c == 0x8E) out = 0x83; // é -> É
-                        else if (c == 0x96) out = 0x84; // ñ -> Ñ
-                        else if (c == 0x9A) out = 0x85; // ö -> Ö
-                        else if (c == 0x9F) out = 0x86; // ü -> Ü
-                    }
+                    if (stripDiac && toUpper) out = macRomanToUpper(macRomanStripDiacritic(c));
+                    else if (stripDiac)       out = macRomanStripDiacritic(c);
+                    else if (toUpper)         out = macRomanToUpper(c);
+                    else                      out = macRomanToLower(c);
                     if (out != c) mem_.write8(p + i, out);
                 }
             }
@@ -5041,6 +5157,7 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             return true;
         }
         case 0xAAA2: return handlePaletteDispatch(); // _PaletteDispatch (HasDepth/SetDepth/SaveFore/RestoreFore/NSetPalette)
+        case 0xAAA3: return handleCompressionDispatch(); // _CodecDispatch (QuickTime Image Compression Manager)
         case 0xAA39: { // _MakeITable(cTabH, iTabH, res)
             int16_t res  = static_cast<int16_t>(cpu_.pop16());
             uint32_t itH = cpu_.pop32();
@@ -10108,12 +10225,42 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
             return true;
         case 0xA9B6: // _SystemEdit(editCmd) -> Boolean (authentic trap number!)
         case 0xA9C2: { cpu_.pop16(); mem_.write16(cpu_.a[7], 0); return true; } // _SysEdit(editCmd) -> Boolean
-        case 0xA9C6: // _Secs2Date(D0=secs, A0=DateTimeRec*)
-            if (cpu_.a[0]) mem_.zeroBytes(cpu_.a[0], 14);
+        case 0xA9C6: { // _Secs2Date(D0=secs, A0=DateTimeRec*)
+            uint32_t dtPtr = cpu_.a[0] & 0x00FFFFFFu;
+            if (dtPtr && dtPtr + 14u <= RAM_SIZE) {
+                uint32_t secs = cpu_.d[0];
+                int64_t days = static_cast<int64_t>(secs / 86400u);
+                uint32_t rem = secs % 86400u;
+                int64_t y = 1904;
+                int m = 1, d = 1, dow = 6, doy = 1, woy = 1;
+                macCivilFromDays(days, y, m, d, dow, doy, woy);
+                mem_.write16(dtPtr + 0,  static_cast<uint16_t>(y));
+                mem_.write16(dtPtr + 2,  static_cast<uint16_t>(m));
+                mem_.write16(dtPtr + 4,  static_cast<uint16_t>(d));
+                mem_.write16(dtPtr + 6,  static_cast<uint16_t>(rem / 3600u));
+                mem_.write16(dtPtr + 8,  static_cast<uint16_t>((rem % 3600u) / 60u));
+                mem_.write16(dtPtr + 10, static_cast<uint16_t>(rem % 60u));
+                mem_.write16(dtPtr + 12, static_cast<uint16_t>(dow));
+            }
             return true;
-        case 0xA9C7: // _Date2Secs(A0=DateTimeRec*) -> D0=secs
-            cpu_.d[0] = mem_.read32(lm::Time);
+        }
+        case 0xA9C7: { // _Date2Secs(A0=DateTimeRec*) -> D0=secs
+            uint32_t dtPtr = cpu_.a[0] & 0x00FFFFFFu;
+            if (dtPtr && dtPtr + 14u <= RAM_SIZE) {
+                int64_t y   = static_cast<int16_t>(mem_.read16(dtPtr + 0));
+                int64_t m   = static_cast<int16_t>(mem_.read16(dtPtr + 2));
+                int64_t d   = static_cast<int16_t>(mem_.read16(dtPtr + 4));
+                int64_t hr  = static_cast<int16_t>(mem_.read16(dtPtr + 6));
+                int64_t min = static_cast<int16_t>(mem_.read16(dtPtr + 8));
+                int64_t sec = static_cast<int16_t>(mem_.read16(dtPtr + 10));
+                int64_t days = macDaysFromCivil(y, static_cast<int>(m), static_cast<int>(d));
+                int64_t total = days * 86400LL + hr * 3600LL + min * 60LL + sec;
+                cpu_.d[0] = static_cast<uint32_t>(total);
+            } else {
+                cpu_.d[0] = 0;
+            }
             return true;
+        }
         case 0xA9C9: { // _SysError(D0=errorID)
             char buf[80];
             std::snprintf(buf, sizeof(buf), "Application invoked _SysError(ID=%d)", static_cast<int16_t>(cpu_.d[0] & 0xFFFF));
@@ -10616,8 +10763,13 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
                     char ch = static_cast<char>(b);
                     hostText.push_back(ch == '\r' ? '\n' : ch); // Classic Mac CR -> host LF
                 }
-                setHostClipboardText(hostText);
-                lastSyncedHostClip_ = hostText;
+                scrapText_.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                if (onSetClipboard) {
+                    onSetClipboard(hostText);
+                    lastSyncedHostClip_ = hostText;
+                } else {
+                    lastSyncedHostClip_ = scrapText_;
+                }
             }
             rebuildScrapHandle();
             mem_.write32(cpu_.a[7], 0); // noErr
@@ -10632,19 +10784,21 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
                 scrapState_ = 1;
                 rebuildScrapHandle();
             }
-            if (theType == fourCC("TEXT")) {
-                syncHostClipboardToScrap();
+            if (theType == fourCC("TEXT") && syncHostClipboardToScrap() && scrapState_ > 0) {
+                rebuildScrapHandle();
             }
             uint32_t curOff = 0;
             for (const auto& e : scrapEntries_) {
                 if (e.type == theType) {
-                    if (offPtr) mem_.write32(offPtr, curOff + 8u);
+                    if (offPtr && offPtr + 4u <= RAM_SIZE) mem_.write32(offPtr, curOff + 8u);
                     if (hDest) {
-                        if (mem_.setHandleSize(hDest, static_cast<uint32_t>(e.data.size()))) {
-                            uint32_t dst = mem_.derefHandle(hDest);
-                            if (dst && !e.data.empty()) {
-                                mem_.writeBytes(dst, e.data.data(), e.data.size());
-                            }
+                        if (!mem_.setHandleSize(hDest, static_cast<uint32_t>(e.data.size()))) {
+                            mem_.write32(cpu_.a[7], static_cast<uint32_t>(-108)); // memFullErr
+                            return true;
+                        }
+                        uint32_t dst = mem_.derefHandle(hDest);
+                        if (dst && !e.data.empty()) {
+                            mem_.writeBytes(dst, e.data.data(), e.data.size());
                         }
                     }
                     mem_.write32(cpu_.a[7], static_cast<uint32_t>(e.data.size()));
@@ -17844,24 +17998,8 @@ bool Toolbox::handleScriptUtil() {
         bool toUpper = (target & 0x8000u) != 0u; // smTransUpper
         bool toLower = (target & 0x4000u) != 0u; // smTransLower
         if (maskAscii && (toUpper || toLower)) {
-            static constexpr uint8_t kUpperMac[] = {0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86};
-            static constexpr uint8_t kLowerMac[] = {0x8A, 0x8C, 0x8D, 0x8E, 0x96, 0x9A, 0x9F};
             for (uint8_t& ch : data) {
-                if (toUpper) {
-                    if (ch >= 'a' && ch <= 'z') ch = static_cast<uint8_t>(ch - 32);
-                    else {
-                        for (size_t k = 0; k < sizeof(kLowerMac); ++k) {
-                            if (ch == kLowerMac[k]) { ch = kUpperMac[k]; break; }
-                        }
-                    }
-                } else if (toLower) {
-                    if (ch >= 'A' && ch <= 'Z') ch = static_cast<uint8_t>(ch + 32);
-                    else {
-                        for (size_t k = 0; k < sizeof(kUpperMac); ++k) {
-                            if (ch == kUpperMac[k]) { ch = kLowerMac[k]; break; }
-                        }
-                    }
-                }
+                ch = toUpper ? macRomanToUpper(ch) : macRomanToLower(ch);
             }
         }
         if (!mem_.setHandleSize(dstH, sz)) {
@@ -18252,6 +18390,97 @@ bool Toolbox::handleScriptUtil() {
             mem_.write16(offsPtr + 2, static_cast<uint16_t>(end));
             for (uint32_t k = 4; k < 12; k += 2) mem_.write16(offsPtr + k, 0);
         }
+        return true;
+    }
+    if (sel == 0x8008FFF2u) {
+        // LongDateToSeconds(lDate: const LongDateRec*, lSecs: LongDateTime*)
+        uint32_t lSecsPtr = cpu_.pop32() & 0x00FFFFFFu;
+        uint32_t lDatePtr = cpu_.pop32() & 0x00FFFFFFu;
+        if (lDatePtr && lSecsPtr && lDatePtr + 28u <= RAM_SIZE && lSecsPtr + 8u <= RAM_SIZE) {
+            int16_t era = static_cast<int16_t>(mem_.read16(lDatePtr + 0));
+            int64_t y   = static_cast<int16_t>(mem_.read16(lDatePtr + 2));
+            if (era < 0 && y > 0) y = 1 - y; // e.g., era=-1, year=1 -> 1 BCE (astronomical year 0)
+            int64_t m   = static_cast<int16_t>(mem_.read16(lDatePtr + 4));
+            int64_t d   = static_cast<int16_t>(mem_.read16(lDatePtr + 6));
+            int64_t hr  = static_cast<int16_t>(mem_.read16(lDatePtr + 8));
+            int64_t min = static_cast<int16_t>(mem_.read16(lDatePtr + 10));
+            int64_t sec = static_cast<int16_t>(mem_.read16(lDatePtr + 12));
+            int64_t days = macDaysFromCivil(y, static_cast<int>(m), static_cast<int>(d));
+            int64_t total = days * 86400LL + hr * 3600LL + min * 60LL + sec;
+            uint64_t u = static_cast<uint64_t>(total);
+            mem_.write32(lSecsPtr + 0, static_cast<uint32_t>(u >> 32));
+            mem_.write32(lSecsPtr + 4, static_cast<uint32_t>(u & 0xFFFFFFFFu));
+        }
+        return true;
+    }
+    if (sel == 0x8008FFF0u) {
+        // LongSecondsToDate(lSecs: const LongDateTime*, lDate: LongDateRec*)
+        uint32_t lDatePtr = cpu_.pop32() & 0x00FFFFFFu;
+        uint32_t lSecsPtr = cpu_.pop32() & 0x00FFFFFFu;
+        if (lSecsPtr && lDatePtr && lSecsPtr + 8u <= RAM_SIZE && lDatePtr + 28u <= RAM_SIZE) {
+            uint64_t u = (static_cast<uint64_t>(mem_.read32(lSecsPtr + 0)) << 32) |
+                         static_cast<uint64_t>(mem_.read32(lSecsPtr + 4));
+            int64_t secs = static_cast<int64_t>(u);
+            int64_t days = macFloorDiv(secs, 86400LL);
+            int64_t rem  = secs - days * 86400LL;
+            int64_t y = 1904;
+            int m = 1, d = 1, dow = 6, doy = 1, woy = 1;
+            macCivilFromDays(days, y, m, d, dow, doy, woy);
+            int16_t era = (y >= 1) ? 0 : -1;
+            int64_t outY = (y >= 1) ? y : (1 - y);
+            int hr = static_cast<int>(rem / 3600LL);
+            int mn = static_cast<int>((rem % 3600LL) / 60LL);
+            int sc = static_cast<int>(rem % 60LL);
+            mem_.write16(lDatePtr + 0,  static_cast<uint16_t>(era));
+            mem_.write16(lDatePtr + 2,  static_cast<uint16_t>(std::clamp<int64_t>(outY, -32768, 32767)));
+            mem_.write16(lDatePtr + 4,  static_cast<uint16_t>(m));
+            mem_.write16(lDatePtr + 6,  static_cast<uint16_t>(d));
+            mem_.write16(lDatePtr + 8,  static_cast<uint16_t>(hr));
+            mem_.write16(lDatePtr + 10, static_cast<uint16_t>(mn));
+            mem_.write16(lDatePtr + 12, static_cast<uint16_t>(sc));
+            mem_.write16(lDatePtr + 14, static_cast<uint16_t>(dow));
+            mem_.write16(lDatePtr + 16, static_cast<uint16_t>(doy));
+            mem_.write16(lDatePtr + 18, static_cast<uint16_t>(woy));
+            mem_.write16(lDatePtr + 20, static_cast<uint16_t>(hr >= 12 ? 1 : 0));
+            mem_.write16(lDatePtr + 22, 0);
+            mem_.write16(lDatePtr + 24, 0);
+            mem_.write16(lDatePtr + 26, 0);
+        }
+        return true;
+    }
+    if (sel == 0x800AFFB6u) {
+        // LowercaseText (flags=0x0000), StripDiacritics (0x0200),
+        // UppercaseText (0x0400), UppercaseStripDiacritics (0x0600)
+        // Stack after selector: flags(2), script(2), len(2), textPtr(4)
+        uint16_t flags   = cpu_.pop16();
+        cpu_.pop16(); // script (single-byte MacRoman)
+        int16_t len      = static_cast<int16_t>(cpu_.pop16());
+        uint32_t textPtr = cpu_.pop32() & 0x00FFFFFFu;
+        if (textPtr && len > 0 && textPtr < RAM_SIZE) {
+            bool toUpper   = (flags & 0x0400u) != 0;
+            bool stripDiac = (flags & 0x0200u) != 0;
+            uint32_t n = std::min<uint32_t>(static_cast<uint32_t>(len), RAM_SIZE - textPtr);
+            for (uint32_t i = 0; i < n; ++i) {
+                uint8_t c = mem_.read8(textPtr + i);
+                uint8_t out = c;
+                if (stripDiac && toUpper) out = macRomanToUpper(macRomanStripDiacritic(c));
+                else if (stripDiac)       out = macRomanStripDiacritic(c);
+                else if (toUpper)         out = macRomanToUpper(c);
+                else                      out = macRomanToLower(c);
+                if (out != c) mem_.write8(textPtr + i, out);
+            }
+        }
+        return true;
+    }
+    if (sel == 0x820C0026u) {
+        // FindScriptRun(textPtr:4, textLen:4, lenUsed:4) -> ScriptRunStatus (2B: script<<8 | runVariant)
+        uint32_t lenUsedPtr = cpu_.pop32() & 0x00FFFFFFu;
+        int32_t textLen     = static_cast<int32_t>(cpu_.pop32());
+        cpu_.pop32(); // textPtr
+        if (lenUsedPtr && lenUsedPtr + 4u <= RAM_SIZE) {
+            mem_.write32(lenUsedPtr, static_cast<uint32_t>(std::max<int32_t>(0, textLen)));
+        }
+        mem_.write16(cpu_.a[7], 0x0000u); // smRoman (0), runVariant (0)
         return true;
     }
     uint32_t totalPop = paramBytes + (hasExplicitScript ? 2u : 0u);
@@ -19216,6 +19445,283 @@ bool Toolbox::handleSoundDispatch() {
             uint32_t words = (d0 >> 24) & 0xFFu;
             if (words > 0) cpu_.a[7] += words * 2u;
             mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+    }
+}
+
+bool Toolbox::handleCompressionDispatch() {
+    // QuickTime Image Compression Manager (_CodecDispatch / 0xAAA3)
+    // D0 low word = selector; optional high byte of low word / high word = paramBytes for unknown fallback.
+    constexpr int16_t kParamErr = -50;
+    constexpr int16_t kMemFullErr = -108;
+    constexpr int16_t kNoCodecErr = -8961;
+    constexpr int16_t kCodecBadDataErr = -8969;
+    const uint32_t kRawType = fourCC("raw ");
+
+    uint16_t sel = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+    uint32_t rawCodecId = 0x00010004u;
+    for (const auto& c : components_) {
+        if (c.type == fourCC("imdc") && c.subType == kRawType) {
+            rawCodecId = c.id;
+            break;
+        }
+    }
+    auto isRawCodecSelector = [&](uint32_t cType, uint32_t codec) -> bool {
+        if (cType == kRawType) return true;
+        if (cType != 0) return false;
+        return (codec == 0 || codec == 1 || codec == 2 || codec == 3 || codec == rawCodecId);
+    };
+
+    switch (sel) {
+        case 0x0000: { // CodecManagerVersion(long* version) -> OSErr
+            uint32_t verPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (!verPtr || verPtr + 4u > RAM_SIZE) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kParamErr));
+                return true;
+            }
+            mem_.write32(verPtr, 0x00020500u); // QuickTime 2.5 ICM
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0001: { // GetCodecNameList(CodecNameSpecListPtr* list, short showAll) -> OSErr
+            cpu_.pop16(); // showAll
+            uint32_t listOutPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (!listOutPtr || listOutPtr + 4u > RAM_SIZE) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kParamErr));
+                return true;
+            }
+            // CodecNameSpecList: count(2) + CodecNameSpec[1]: codec(4) + cType(4) + typeName(32) + nameH(4) = 46 bytes
+            uint32_t listPtr = mem_.newPtr(46, true);
+            if (!listPtr) {
+                mem_.write32(listOutPtr, 0);
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kMemFullErr));
+                return true;
+            }
+            uint32_t nameH = mem_.newHandle(32, true);
+            if (nameH) {
+                uint32_t np = mem_.derefHandle(nameH);
+                if (np) mem_.writePString(np, "None");
+            }
+            mem_.write16(listPtr + 0, 1);
+            mem_.write32(listPtr + 2, rawCodecId);
+            mem_.write32(listPtr + 6, kRawType);
+            mem_.writePString(listPtr + 10, "None");
+            mem_.write32(listPtr + 42, nameH);
+            mem_.write32(listOutPtr, listPtr);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0002: { // DisposeCodecNameList(CodecNameSpecListPtr list) -> OSErr
+            uint32_t listPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (!listPtr) {
+                mem_.write16(cpu_.a[7], 0);
+                return true;
+            }
+            if (listPtr + 2u <= RAM_SIZE) {
+                int16_t count = static_cast<int16_t>(mem_.read16(listPtr + 0));
+                int16_t safeCount = std::clamp<int16_t>(count, 0, 64);
+                for (int16_t i = 0; i < safeCount; ++i) {
+                    uint32_t spec = listPtr + 2u + static_cast<uint32_t>(i) * 44u;
+                    if (spec + 44u > RAM_SIZE) break;
+                    uint32_t nameH = mem_.read32(spec + 40) & 0x00FFFFFFu;
+                    if (nameH) mem_.disposeHandle(nameH);
+                }
+            }
+            mem_.disposePtr(listPtr);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0003: { // GetCodecInfo(CodecInfo* info, CodecType cType, CodecComponent codec) -> OSErr
+            uint32_t codec = cpu_.pop32();
+            uint32_t cType = cpu_.pop32();
+            uint32_t infoPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (!infoPtr || infoPtr + 72u > RAM_SIZE) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kParamErr));
+                return true;
+            }
+            if (!isRawCodecSelector(cType, codec)) {
+                mem_.zeroBytes(infoPtr, 72);
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kNoCodecErr));
+                return true;
+            }
+            mem_.zeroBytes(infoPtr, 72);
+            mem_.writePString(infoPtr + 0, "None");
+            mem_.write16(infoPtr + 32, 1);                  // version
+            mem_.write16(infoPtr + 34, 1);                  // revisionLevel
+            mem_.write32(infoPtr + 36, fourCC("appl"));     // vendor
+            mem_.write32(infoPtr + 40, 0x000000B8u);        // decompressFlags: 8|16|32|stretch
+            mem_.write32(infoPtr + 44, 0x00000030u);        // compressFlags: 16|32
+            mem_.write32(infoPtr + 48, 0x00000038u);        // formatFlags: depth8|16|32
+            mem_.write8(infoPtr + 52, 255);                 // compressionAccuracy
+            mem_.write8(infoPtr + 53, 255);                 // decompressionAccuracy
+            mem_.write16(infoPtr + 54, 10);                 // compressionSpeed
+            mem_.write16(infoPtr + 56, 10);                 // decompressionSpeed
+            mem_.write16(infoPtr + 60, 1);                  // minimumHeight
+            mem_.write16(infoPtr + 62, 1);                  // minimumWidth
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0004: { // GetMaxCompressionSize(src, srcRect, colorDepth, quality, cType, codec, size*) -> OSErr
+            uint32_t sizePtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t codec   = cpu_.pop32();
+            uint32_t cType   = cpu_.pop32();
+            cpu_.pop32(); // quality
+            int16_t depth    = static_cast<int16_t>(cpu_.pop16());
+            uint32_t rectPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t srcH    = cpu_.pop32() & 0x00FFFFFFu;
+            if (!sizePtr || sizePtr + 4u > RAM_SIZE) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kParamErr));
+                return true;
+            }
+            if (!isRawCodecSelector(cType, codec)) {
+                mem_.write32(sizePtr, 0);
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kNoCodecErr));
+                return true;
+            }
+            uint32_t srcPm = srcH ? (mem_.derefHandle(srcH) & 0x00FFFFFFu) : 0u;
+            MacRect r{0, 0, 0, 0};
+            if (rectPtr && rectPtr + 8u <= RAM_SIZE) {
+                r = mem_.readRect(rectPtr);
+            } else if (srcPm && srcPm + 14u <= RAM_SIZE) {
+                r = mem_.readRect(srcPm + 6);
+            }
+            if (depth <= 0 && srcPm && srcPm + 34u <= RAM_SIZE) {
+                depth = static_cast<int16_t>(mem_.read16(srcPm + 32));
+            }
+            if (depth <= 0) depth = 32;
+            int32_t w = std::max<int32_t>(0, r.right - r.left);
+            int32_t h = std::max<int32_t>(0, r.bottom - r.top);
+            uint64_t rowBytes = ((static_cast<uint64_t>(w) * static_cast<uint64_t>(depth) + 31u) / 32u) * 4u;
+            uint64_t total = rowBytes * static_cast<uint64_t>(h) + 256u;
+            mem_.write32(sizePtr, static_cast<uint32_t>(std::min<uint64_t>(total, 0x7FFFFFFFu)));
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0008: { // DecompressImage(data, desc, dst, srcRect, dstRect, mode, mask) -> OSErr
+            cpu_.pop32(); // mask
+            cpu_.pop16(); // mode
+            uint32_t dstRectPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t srcRectPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t dstH       = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t descH      = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t dataPtr    = cpu_.pop32() & 0x00FFFFFFu;
+            if (!dataPtr || !descH || !dstH) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kParamErr));
+                return true;
+            }
+            uint32_t descPtr = mem_.derefHandle(descH) & 0x00FFFFFFu;
+            uint32_t dstPm   = mem_.derefHandle(dstH) & 0x00FFFFFFu;
+            if (!descPtr || descPtr + 86u > RAM_SIZE || !dstPm || dstPm + 34u > RAM_SIZE) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kParamErr));
+                return true;
+            }
+            uint32_t cType = mem_.read32(descPtr + 4);
+            if (cType != kRawType) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kNoCodecErr));
+                return true;
+            }
+            int32_t descW = static_cast<int16_t>(mem_.read16(descPtr + 32));
+            int32_t descHgt = static_cast<int16_t>(mem_.read16(descPtr + 34));
+            int16_t srcDepth = static_cast<int16_t>(mem_.read16(descPtr + 82));
+            if (descW <= 0 || descHgt <= 0 || (srcDepth != 16 && srcDepth != 32)) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kCodecBadDataErr));
+                return true;
+            }
+            uint32_t srcBpp = static_cast<uint32_t>(srcDepth / 8);
+            uint32_t srcRowBytes = static_cast<uint32_t>(descW) * srcBpp;
+            if (dataPtr + static_cast<uint64_t>(srcRowBytes) * static_cast<uint64_t>(descHgt) > RAM_SIZE) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kCodecBadDataErr));
+                return true;
+            }
+            uint32_t dstBase = mem_.read32(dstPm + 0) & 0x00FFFFFFu;
+            uint32_t dstRowBytes = mem_.read16(dstPm + 4) & 0x3FFFu;
+            MacRect dstBounds = mem_.readRect(dstPm + 6);
+            int16_t dstDepth = static_cast<int16_t>(mem_.read16(dstPm + 32));
+            if (!dstBase || dstRowBytes == 0 || (dstDepth != 8 && dstDepth != 16 && dstDepth != 32)) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kParamErr));
+                return true;
+            }
+            MacRect sr = (srcRectPtr && srcRectPtr + 8u <= RAM_SIZE) ? mem_.readRect(srcRectPtr)
+                                                                      : MacRect{0, 0, static_cast<int16_t>(descHgt), static_cast<int16_t>(descW)};
+            MacRect dr = (dstRectPtr && dstRectPtr + 8u <= RAM_SIZE) ? mem_.readRect(dstRectPtr) : dstBounds;
+            int32_t sw = sr.right - sr.left;
+            int32_t sh = sr.bottom - sr.top;
+            int32_t dw = dr.right - dr.left;
+            int32_t dh = dr.bottom - dr.top;
+            if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) {
+                mem_.write16(cpu_.a[7], 0);
+                return true;
+            }
+            for (int32_t dy = 0; dy < dh; ++dy) {
+                int32_t py = dr.top + dy;
+                if (py < dstBounds.top || py >= dstBounds.bottom) continue;
+                int32_t sy = std::clamp<int32_t>(sr.top + (dy * sh) / dh, 0, descHgt - 1);
+                uint32_t dstRowOff = dstBase + static_cast<uint32_t>(py - dstBounds.top) * dstRowBytes;
+                uint32_t srcRowOff = dataPtr + static_cast<uint32_t>(sy) * srcRowBytes;
+                for (int32_t dx = 0; dx < dw; ++dx) {
+                    int32_t px = dr.left + dx;
+                    if (px < dstBounds.left || px >= dstBounds.right) continue;
+                    int32_t sx = std::clamp<int32_t>(sr.left + (dx * sw) / dw, 0, descW - 1);
+                    uint8_t r = 0, g = 0, b = 0;
+                    if (srcDepth == 32) {
+                        uint32_t sp = srcRowOff + static_cast<uint32_t>(sx) * 4u;
+                        r = mem_.read8(sp + 1);
+                        g = mem_.read8(sp + 2);
+                        b = mem_.read8(sp + 3);
+                    } else {
+                        uint16_t v = mem_.read16(srcRowOff + static_cast<uint32_t>(sx) * 2u);
+                        r = static_cast<uint8_t>((((v >> 10) & 0x1Fu) * 255u) / 31u);
+                        g = static_cast<uint8_t>((((v >> 5)  & 0x1Fu) * 255u) / 31u);
+                        b = static_cast<uint8_t>(((v         & 0x1Fu) * 255u) / 31u);
+                    }
+                    int32_t lx = px - dstBounds.left;
+                    if (dstDepth == 32) {
+                        uint32_t dp = dstRowOff + static_cast<uint32_t>(lx) * 4u;
+                        if (dp + 4u <= RAM_SIZE) {
+                            mem_.write32(dp, (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | b);
+                        }
+                    } else if (dstDepth == 16) {
+                        uint32_t dp = dstRowOff + static_cast<uint32_t>(lx) * 2u;
+                        if (dp + 2u <= RAM_SIZE) {
+                            uint16_t p16 = static_cast<uint16_t>(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+                            mem_.write16(dp, p16);
+                        }
+                    } else {
+                        uint32_t dp = dstRowOff + static_cast<uint32_t>(lx);
+                        if (dp < RAM_SIZE) {
+                            uint8_t idx = static_cast<uint8_t>(colorQD_.color2Index(MacRGB16{
+                                static_cast<uint16_t>(r * 257u),
+                                static_cast<uint16_t>(g * 257u),
+                                static_cast<uint16_t>(b * 257u)}));
+                            mem_.write8(dp, idx);
+                        }
+                    }
+                }
+            }
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0023: { // FindCodec(cType, specCodec, compressor*, decompressor*) -> OSErr
+            uint32_t decompPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t compPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t specCodec = cpu_.pop32();
+            uint32_t cType     = cpu_.pop32();
+            if (!isRawCodecSelector(cType, specCodec)) {
+                if (compPtr && compPtr + 4u <= RAM_SIZE) mem_.write32(compPtr, 0);
+                if (decompPtr && decompPtr + 4u <= RAM_SIZE) mem_.write32(decompPtr, 0);
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kNoCodecErr));
+                return true;
+            }
+            if (compPtr && compPtr + 4u <= RAM_SIZE) mem_.write32(compPtr, rawCodecId);
+            if (decompPtr && decompPtr + 4u <= RAM_SIZE) mem_.write32(decompPtr, rawCodecId);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        default: {
+            uint32_t paramBytes = (cpu_.d[0] >> 16) & 0xFFu;
+            if (paramBytes > 0) cpu_.a[7] += paramBytes;
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(kNoCodecErr));
             return true;
         }
     }
@@ -21327,9 +21833,9 @@ void Toolbox::computeFontInfo(int16_t font, int16_t size, uint8_t face,
 }
 
 // --- Multi-Flavor Scrap Manager helpers ---
-void Toolbox::syncHostClipboardToScrap() {
+bool Toolbox::syncHostClipboardToScrap() {
     std::string hostText = getHostClipboardText();
-    if (hostText == lastSyncedHostClip_) return;
+    if (hostText == lastSyncedHostClip_) return false;
     lastSyncedHostClip_ = hostText;
     std::vector<uint8_t> macBytes;
     macBytes.reserve(hostText.size());
@@ -21346,17 +21852,21 @@ void Toolbox::syncHostClipboardToScrap() {
     }
     auto& targetList = (scrapState_ > 0) ? scrapEntries_ : unloadedScrapEntries_;
     bool found = false;
+    bool changed = false;
     for (auto& e : targetList) {
         if (e.type == fourCC("TEXT")) {
             e.data = macBytes;
             found = true;
+            changed = true;
             break;
         }
     }
     if (!found && !macBytes.empty()) {
         targetList.push_back({fourCC("TEXT"), std::move(macBytes)});
+        changed = true;
     }
-    scrapCount_++;
+    if (changed) scrapCount_++;
+    return changed;
 }
 
 void Toolbox::rebuildScrapHandle() {

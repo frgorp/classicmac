@@ -1671,14 +1671,19 @@ float TrueTypeFonts::measureText(const TTFontSpec& spec, const char* utf8, size_
                     : ((spec.sizePx >= 13.0f || spec.bold) ? FONT_CHICAGO : FONT_GENEVA);
         uint8_t style = (spec.bold && fid != FONT_CHICAGO) ? STYLE_BOLD : STYLE_PLAIN;
         float w = static_cast<float>(BitmapFonts::stringWidth(fid, std::string(utf8, len), style));
-        if (std::fabs(spec.letterSpacingPx) > 0.01f) {
+        if (std::fabs(spec.letterSpacingPx) > 0.01f || std::fabs(spec.wordSpacingPx) > 0.01f) {
             int glyphs = 0;
+            int spaces = 0;
             size_t bi = 0;
             while (bi < len) {
                 uint32_t cp = nextUtf8(utf8, len, bi);
-                if (cp >= 32u) ++glyphs;
+                if (cp >= 32u) {
+                    ++glyphs;
+                    if (cp == ' ' || cp == 0x00A0u) ++spaces;
+                }
             }
-            w = std::max(0.0f, w + spec.letterSpacingPx * static_cast<float>(glyphs));
+            w = std::max(0.0f, w + spec.letterSpacingPx * static_cast<float>(glyphs) +
+                                   spec.wordSpacingPx * static_cast<float>(spaces));
         }
         return w;
     }
@@ -1699,7 +1704,7 @@ float TrueTypeFonts::measureText(const TTFontSpec& spec, const char* utf8, size_
             if (primaryFace.hasKern && prevGlyph != 0 && prevSlot == primary && cg.glyphIdx != 0) {
                 total += static_cast<float>(stbtt_GetGlyphKernAdvance(&primaryFace.info, prevGlyph, cg.glyphIdx)) * primaryScale;
             }
-            total += cg.advance + spec.letterSpacingPx;
+            total += cg.advance + spec.letterSpacingPx + (raw == ' ' ? spec.wordSpacingPx : 0.0f);
             prevGlyph = cg.glyphIdx;
             prevSlot = primary;
             continue;
@@ -1718,7 +1723,7 @@ float TrueTypeFonts::measureText(const TTFontSpec& spec, const char* utf8, size_
             total += static_cast<float>(stbtt_GetGlyphKernAdvance(&st.faces[slot].info, prevGlyph, gidx)) * sc;
         }
         const CachedGlyph& cg = st.getGlyph(slot, gidx, sz, cp);
-        total += cg.advance + spec.letterSpacingPx;
+        total += cg.advance + spec.letterSpacingPx + (cp == ' ' ? spec.wordSpacingPx : 0.0f);
         prevGlyph = gidx;
         prevSlot = slot;
     }
@@ -1744,7 +1749,7 @@ void TrueTypeFonts::drawText(QuickDraw& qd, const TTFontSpec& spec, const char* 
         qd.state().txMode = srcOr;
         if (qd.colorMode()) qd.setForeColor(color);
         else qd.setForeColor({0, 0, 0});
-        if (std::fabs(spec.letterSpacingPx) > 0.01f) {
+        if (std::fabs(spec.letterSpacingPx) > 0.01f || std::fabs(spec.wordSpacingPx) > 0.01f) {
             float px = localX;
             int16_t by = static_cast<int16_t>(std::lround(localBaselineY));
             for (size_t bi = 0; bi < len; ++bi) {
@@ -1752,7 +1757,8 @@ void TrueTypeFonts::drawText(QuickDraw& qd, const TTFontSpec& spec, const char* 
                 if (ch < 32u) continue;
                 std::string one(1, static_cast<char>(ch));
                 qd.drawStringAt(static_cast<int16_t>(std::lround(px)), by, one);
-                px += static_cast<float>(BitmapFonts::charWidth(fid, ch, qd.state().txFace)) + spec.letterSpacingPx;
+                px += static_cast<float>(BitmapFonts::charWidth(fid, ch, qd.state().txFace)) +
+                      spec.letterSpacingPx + (ch == ' ' ? spec.wordSpacingPx : 0.0f);
             }
         } else {
             qd.drawStringAt(static_cast<int16_t>(std::lround(localX)),
@@ -1795,10 +1801,12 @@ void TrueTypeFonts::drawText(QuickDraw& qd, const TTFontSpec& spec, const char* 
         const CachedGlyph* cgPtr = nullptr;
         int curSlot = primary;
         int curGlyph = 0;
+        bool isSpaceGlyph = false;
         unsigned char raw = static_cast<unsigned char>(utf8[i]);
         if (raw < 0x80u) {
             ++i;
             if (raw < 32u) continue;
+            isSpaceGlyph = (raw == ' ');
             const CachedGlyph& cg = st.getAsciiGlyph(asciiPage, raw);
             curGlyph = cg.glyphIdx;
             if (primaryFace.hasKern && prevGlyph != 0 && prevSlot == primary && curGlyph != 0) {
@@ -1810,6 +1818,7 @@ void TrueTypeFonts::drawText(QuickDraw& qd, const TTFontSpec& spec, const char* 
             if (cp == 0 || cp == '\r' || cp == '\n') continue;
             if (cp == 0x00A0u) cp = ' ';
             if (cp == 0x200Bu || cp == 0xFEFFu) continue;
+            isSpaceGlyph = (cp == ' ');
             curSlot = st.resolveFaceForCodepoint(primary, cp, curGlyph);
             if (curSlot < 0) continue;
             if (st.faces[curSlot].hasKern && prevGlyph != 0 && prevSlot == curSlot) {
@@ -1903,7 +1912,7 @@ void TrueTypeFonts::drawText(QuickDraw& qd, const TTFontSpec& spec, const char* 
             }
         }
 
-        penX += cg.advance + spec.letterSpacingPx;
+        penX += cg.advance + spec.letterSpacingPx + (isSpaceGlyph ? spec.wordSpacingPx : 0.0f);
         prevGlyph = curGlyph;
         prevSlot = curSlot;
         if (penX > static_cast<float>(clipR) + 16.0f) break;
@@ -1966,10 +1975,12 @@ void TrueTypeFonts::drawTextToRgba(uint8_t* rgba, int bufW, int bufH, const TTFo
         const CachedGlyph* cgPtr = nullptr;
         int curSlot = primary;
         int curGlyph = 0;
+        bool isSpaceGlyph = false;
         unsigned char raw = static_cast<unsigned char>(utf8[i]);
         if (raw < 0x80u) {
             ++i;
             if (raw < 32u) continue;
+            isSpaceGlyph = (raw == ' ');
             const CachedGlyph& cg = st.getAsciiGlyph(asciiPage, raw);
             curGlyph = cg.glyphIdx;
             if (primaryFace.hasKern && prevGlyph != 0 && prevSlot == primary && curGlyph != 0) {
@@ -1980,6 +1991,7 @@ void TrueTypeFonts::drawTextToRgba(uint8_t* rgba, int bufW, int bufH, const TTFo
             uint32_t cp = nextUtf8(utf8, len, i);
             if (cp == 0 || cp == '\r' || cp == '\n' || cp == 0x200Bu || cp == 0xFEFFu) continue;
             if (cp == 0x00A0u) cp = ' ';
+            isSpaceGlyph = (cp == ' ');
             curSlot = st.resolveFaceForCodepoint(primary, cp, curGlyph);
             if (curSlot < 0) continue;
             cgPtr = &st.getGlyph(curSlot, curGlyph, sz, cp);
@@ -2014,7 +2026,7 @@ void TrueTypeFonts::drawTextToRgba(uint8_t* rgba, int bufW, int bufH, const TTFo
                 }
             }
         }
-        penX += cg.advance;
+        penX += cg.advance + spec.letterSpacingPx + (isSpaceGlyph ? spec.wordSpacingPx : 0.0f);
         prevGlyph = curGlyph;
         prevSlot = curSlot;
         if (penX > static_cast<float>(bufW) + 16.0f) break;

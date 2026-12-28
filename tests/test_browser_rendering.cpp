@@ -4572,3 +4572,251 @@ TEST_F(BrowserRenderingFixture, StorageInspectorCookiesLocalSessionAndIndexedDb)
     EXPECT_NE(sel.find("platinum"), std::string::npos) << sel;
     EXPECT_NE(sel.find("abc123"), std::string::npos) << sel;
 }
+
+// =========================================================================
+// Sprint 16: #fragment jumps + scrollIntoView/scrollTo, CSS cursor/::first-letter/word-spacing,
+// HTMLDialogElement modal backdrop/Esc cancel, EventTarget subclassing/structuredClone, RFC 5869 HKDF
+// =========================================================================
+TEST_F(BrowserRenderingFixture, FragmentAnchorJumpScrollIntoViewAndWindowScrollTo) {
+    mac::WebEngine web(qd);
+    std::string html =
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; font-size:14px; }"
+        ".spacer { height:320px; }"
+        "h2 { margin:0; height:30px; }"
+        "</style></head><body>"
+        "<a id='toc' href='#section-two'>Jump to Section Two</a>"
+        "<div class='spacer'>Top area</div>"
+        "<a name='legacy-anchor'>Legacy</a>"
+        "<div class='spacer'>Middle area</div>"
+        "<h2 id='section-two'>Section Two</h2>"
+        "<div class='spacer'>Bottom area</div>"
+        "<div id='tail'>Tail</div>"
+        "<script>"
+        "window.scrollEvents = 0;"
+        "window.addEventListener('scroll', function() { window.scrollEvents++; });"
+        "</script>"
+        "</body></html>";
+
+    // Initial load with #fragment scrolls right to the target element
+    web.loadHtml("https://classic.example/wiki#section-two", html, true);
+    web.render(vp, false);
+    int sec2Y = web.findFragmentY("section-two");
+    EXPECT_GT(sec2Y, 600);
+    // Note: loadHtml runs rebuildDocument before viewport height is updated if default; re-check after navigate!
+    web.navigate("https://classic.example/wiki#legacy-anchor", true);
+    int legY = web.findFragmentY("legacy-anchor");
+    EXPECT_GT(legY, 300);
+    EXPECT_LT(legY, sec2Y);
+    EXPECT_EQ(web.scrollY(), std::min(legY, std::max(0, web.contentHeight() - vp.height())));
+    EXPECT_EQ(web.currentUrl(), "https://classic.example/wiki#legacy-anchor");
+
+    // Clicking a same-page #section-two link jumps directly without refetching
+    web.scrollTo(0);
+    EXPECT_EQ(web.scrollY(), 0);
+    EXPECT_TRUE(web.handleClick(20, 6, vp, false));
+    EXPECT_EQ(web.currentUrl(), "https://classic.example/wiki#section-two");
+    EXPECT_EQ(web.scrollY(), std::min(sec2Y, std::max(0, web.contentHeight() - vp.height())));
+
+    // window.scrollTo(x, y), window.scrollTo({top}), window.scrollBy(), and el.scrollIntoView()
+    web.evalConsole("window.scrollTo(0, 120);");
+    EXPECT_EQ(web.scrollY(), 120);
+    web.evalConsole("window.scrollTo({ top: 240 });");
+    EXPECT_EQ(web.scrollY(), 240);
+    web.evalConsole("window.scrollBy(0, 60);");
+    EXPECT_EQ(web.scrollY(), 300);
+    web.evalConsole("document.getElementById('section-two').scrollIntoView();");
+    EXPECT_EQ(web.scrollY(), std::min(sec2Y, std::max(0, web.contentHeight() - vp.height())));
+    EXPECT_EQ(web.evalConsole("window.scrollY"), std::to_string(web.scrollY()));
+    EXPECT_GE(std::stoi(web.evalConsole("window.scrollEvents")), 4);
+}
+
+TEST_F(BrowserRenderingFixture, CssCursorHitTestingFirstLetterDropCapAndWordSpacing) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s16-css",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; font-size:14px; }"
+        ".box { position:absolute; top:10px; width:40px; height:30px; }"
+        ".drop { position:absolute; left:10px; top:60px; width:360px; margin:0; font-size:14px; color:#111111; }"
+        ".drop::first-letter { font-size:42px; color:#cc0000; float:left; margin-right:6px; }"
+        ".ws0 { position:absolute; left:10px; top:150px; margin:0; font-size:14px; white-space:nowrap; }"
+        ".ws1 { position:absolute; left:10px; top:180px; margin:0; font-size:14px; word-spacing:24px; white-space:nowrap; }"
+        "</style></head><body>"
+        "<div class='box' style='left:10px; cursor:pointer;'></div>"
+        "<div class='box' style='left:60px; cursor:crosshair;'></div>"
+        "<div class='box' style='left:110px; cursor:move;'></div>"
+        "<div class='box' style='left:160px; cursor:not-allowed;'></div>"
+        "<div class='box' style='left:210px; cursor:wait;'></div>"
+        "<div class='box' style='left:260px; cursor:grab;'></div>"
+        "<div class='box' style='left:310px; cursor:text;'></div>"
+        "<a href='https://example.com' style='position:absolute; left:360px; top:10px;'>Link</a>"
+        "<p class='drop'>Hello drop cap editorial paragraph text for classic Mac web typography.</p>"
+        "<p class='ws0'>One Two Three</p>"
+        "<p class='ws1'>One Two Three</p>"
+        "</body></html>", false);
+    web.render(vp, false);
+    EXPECT_EQ(web.cursorAt(25, 25), "pointer");
+    EXPECT_EQ(web.cursorAt(75, 25), "crosshair");
+    EXPECT_EQ(web.cursorAt(125, 25), "move");
+    EXPECT_EQ(web.cursorAt(175, 25), "not-allowed");
+    EXPECT_EQ(web.cursorAt(225, 25), "wait");
+    EXPECT_EQ(web.cursorAt(275, 25), "grab");
+    EXPECT_EQ(web.cursorAt(325, 25), "text");
+    EXPECT_EQ(web.cursorAt(372, 16), "pointer");
+    EXPECT_EQ(web.cursorAt(580, 380), "default");
+
+    // ::first-letter drop-cap rendered in red and tall enough near (10..45, 60..110)
+    EXPECT_TRUE(hasRGBNear(qd, 10, 60, 48, 108, 0xcc, 0x00, 0x00, 30));
+
+    // word-spacing: 24px stretches "One Two Three" markedly wider than normal spacing
+    auto rightmostInk = [&](int y0, int y1) {
+        int maxX = 0;
+        for (int y = y0; y < y1; ++y) {
+            for (int x = 10; x < 400; ++x) {
+                auto p = readRGB(qd, x, y);
+                if (p.r < 200 || p.g < 200 || p.b < 200) maxX = std::max(maxX, x);
+            }
+        }
+        return maxX;
+    };
+    int wNorm = rightmostInk(148, 172);
+    int wWide = rightmostInk(178, 202);
+    EXPECT_GT(wNorm, 60);
+    EXPECT_GE(wWide - wNorm, 36);
+}
+
+TEST_F(BrowserRenderingFixture, HtmlDialogShowModalBackdropReturnValueAndEscapeCancel) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s16-dialog",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; }"
+        "dialog::backdrop { background: rgba(160, 0, 0, 0.5); }"
+        "</style></head><body>"
+        "<div style='width:60px; height:60px; background:#ffffff;'></div>"
+        "<dialog id='dlg'><p>Confirm action?</p></dialog>"
+        "<script>"
+        "window.evlog = [];"
+        "window.blockCancel = true;"
+        "var d = document.getElementById('dlg');"
+        "d.addEventListener('cancel', function(e) { window.evlog.push('cancel'); if (window.blockCancel) e.preventDefault(); });"
+        "d.addEventListener('close', function() { window.evlog.push('close:' + d.returnValue); });"
+        "d.showModal();"
+        "window.isModal = d.matches(':modal');"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("document.getElementById('dlg').open"), "true");
+    EXPECT_EQ(web.evalConsole("window.isModal"), "true");
+    // Custom ::backdrop rgba(160,0,0,0.5) over white => ~(207, 127, 127) outside dialog box
+    auto bg = readRGB(qd, 5, 5);
+    EXPECT_GT(bg.r, 185);
+    EXPECT_LT(bg.g, 150);
+    EXPECT_LT(bg.b, 150);
+
+    // First Esc fires 'cancel', prevented by listener => dialog stays open, no 'close'
+    EXPECT_TRUE(web.handleKeyDown(27, false, false));
+    EXPECT_EQ(web.evalConsole("document.getElementById('dlg').open"), "true");
+    EXPECT_EQ(web.evalConsole("window.evlog.join(',')"), "cancel");
+
+    // Second Esc (unblocked) fires 'cancel' then closes & fires 'close'
+    web.evalConsole("window.blockCancel = false;");
+    EXPECT_TRUE(web.handleKeyDown(27, false, false));
+    EXPECT_EQ(web.evalConsole("document.getElementById('dlg').open"), "false");
+    EXPECT_EQ(web.evalConsole("window.evlog.join(',')"), "cancel,cancel,close:");
+
+    // showModal() + close('accepted') records returnValue and clears backdrop
+    web.evalConsole("var d = document.getElementById('dlg'); d.showModal(); d.close('accepted');");
+    EXPECT_EQ(web.evalConsole("document.getElementById('dlg').returnValue"), "accepted");
+    web.render(vp, false);
+    auto bgAfter = readRGB(qd, 5, 5);
+    EXPECT_GT(bgAfter.g, 240);
+    EXPECT_GT(bgAfter.b, 240);
+}
+
+TEST_F(BrowserRenderingFixture, EventTargetSubclassingAbortSignalAndStructuredClone) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s16-et",
+        "<!DOCTYPE html><html><body><script>\n"
+        "class MyTarget extends EventTarget {\n"
+        "  constructor(name) { super(); this.name = name; }\n"
+        "  ping(v) { this.dispatchEvent(new CustomEvent('ping', { detail: v })); }\n"
+        "}\n"
+        "var t = new MyTarget('mac');\n"
+        "var hits = [];\n"
+        "t.addEventListener('ping', function(e) { hits.push(this.name + ':' + e.detail); });\n"
+        "t.addEventListener('ping', function(e) { hits.push('once:' + e.detail); }, { once: true });\n"
+        "t.ping(1); t.ping(2);\n"
+        "window.et = (t instanceof EventTarget) + '|' + hits.join(',');\n"
+        "var ac = new AbortController();\n"
+        "ac.signal.throwIfAborted();\n"
+        "var sigIsET = (ac.signal instanceof EventTarget);\n"
+        "ac.abort(new Error('stopped'));\n"
+        "var abortMsg = ''; try { ac.signal.throwIfAborted(); } catch (e) { abortMsg = e.message; }\n"
+        "window.ab = sigIsET + '|' + abortMsg;\n"
+        // structuredClone: circular refs, TypedArray, DataView, ArrayBuffer aliasing, Date, RegExp, Map, Set
+        "var shared = new ArrayBuffer(8);\n"
+        "var u8 = new Uint8Array(shared); u8[0] = 0xAB; u8[7] = 0xCD;\n"
+        "var dv = new DataView(shared, 2, 4); dv.setUint16(0, 0x1234);\n"
+        "var orig = {\n"
+        "  d: new Date(1700000000000),\n"
+        "  r: /mac(web)?/gi,\n"
+        "  ab: shared, u8: u8, dv: dv,\n"
+        "  m: new Map([['k', new Set([1, 2, 3])]]),\n"
+        "  arr: [10, 20]\n"
+        "};\n"
+        "orig.self = orig;\n"
+        "orig.m.set('loop', orig);\n"
+        "var cl = structuredClone(orig);\n"
+        "u8[0] = 0x00;\n"
+        "var fnErr = ''; try { structuredClone(function() {}); } catch (e) { fnErr = e.name; }\n"
+        "window.sc = [\n"
+        "  cl !== orig, cl.self === cl, cl.m.get('loop') === cl,\n"
+        "  cl.d instanceof Date && cl.d.getTime() === 1700000000000 && cl.d !== orig.d,\n"
+        "  cl.r instanceof RegExp && cl.r.source === 'mac(web)?' && cl.r.flags === 'gi',\n"
+        "  cl.u8[0] === 0xAB && cl.u8[7] === 0xCD && cl.u8.buffer === cl.ab && cl.dv.buffer === cl.ab,\n"
+        "  cl.dv.byteOffset === 2 && cl.dv.byteLength === 4 && cl.dv.getUint16(0) === 0x1234,\n"
+        "  cl.m.get('k') instanceof Set && cl.m.get('k').has(3) && cl.m.get('k') !== orig.m.get('k'),\n"
+        "  fnErr === 'DataCloneError'\n"
+        "].join('|');\n"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("window.et"), "true|mac:1,once:1,mac:2");
+    EXPECT_EQ(web.evalConsole("window.ab"), "true|stopped");
+    EXPECT_EQ(web.evalConsole("window.sc"), "true|true|true|true|true|true|true|true|true");
+}
+
+TEST_F(BrowserRenderingFixture, CryptoSubtleHkdfRfc5869TestCasesAndDeriveKey) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s16-hkdf",
+        "<!DOCTYPE html><html><body><script>\n"
+        "function hex(buf) { return Array.prototype.map.call(new Uint8Array(buf), function(b) { return (b < 16 ? '0' : '') + b.toString(16); }).join(''); }\n"
+        "function seq(start, end) { var u = new Uint8Array(end - start); for (var i = 0; i < u.length; i++) u[i] = start + i; return u; }\n"
+        "function fill(n, v) { var u = new Uint8Array(n); u.fill(v); return u; }\n"
+        "window.r = {};\n"
+        "function run(tag, ikm, salt, info, bytes) {\n"
+        "  return crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits', 'deriveKey']).then(function(k) {\n"
+        "    return crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: salt, info: info }, k, bytes * 8);\n"
+        "  }).then(function(okm) { window.r[tag] = hex(okm); });\n"
+        "}\n"
+        "run('tc1', fill(22, 0x0b), seq(0x00, 0x0d), seq(0xf0, 0xfa), 42);\n"
+        "run('tc2', seq(0x00, 0x50), seq(0x60, 0xb0), seq(0xb0, 0x100), 82);\n"
+        "run('tc3', fill(22, 0x0b), new Uint8Array(0), new Uint8Array(0), 42);\n"
+        "crypto.subtle.importKey('raw', fill(22, 0x0b), 'HKDF', false, ['deriveKey']).then(function(k) {\n"
+        "  return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: seq(0x00, 0x0d), info: seq(0xf0, 0xfa) },\n"
+        "                                 k, { name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);\n"
+        "}).then(function(ak) {\n"
+        "  window.r.dk = ak.algorithm.name + ':' + ak.algorithm.length;\n"
+        "  return crypto.subtle.exportKey('raw', ak);\n"
+        "}).then(function(raw) { window.r.dkHex = hex(raw); });\n"
+        "crypto.subtle.importKey('raw', fill(16, 1), 'HKDF', true, ['deriveBits']).catch(function(e) { window.r.extErr = e.name; });\n"
+        "</script></body></html>", true);
+    for (int i = 0; i < 5 && web.evalConsole("window.r.dkHex !== undefined && window.r.tc3 !== undefined") != "true"; ++i) web.poll();
+    EXPECT_EQ(web.evalConsole("r.tc1"),
+              "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+    EXPECT_EQ(web.evalConsole("r.tc2"),
+              "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09"
+              "da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87");
+    EXPECT_EQ(web.evalConsole("r.tc3"),
+              "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8");
+    EXPECT_EQ(web.evalConsole("r.dk"), "AES-GCM:256");
+    EXPECT_EQ(web.evalConsole("r.dkHex"), "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf");
+    EXPECT_EQ(web.evalConsole("r.extErr"), "SyntaxError");
+}

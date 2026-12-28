@@ -63,6 +63,10 @@ public:
     bool handleMouseMove(int vx, int vy, const MacRect& viewport, bool hasScrollbar = false);
     const std::string& hoveredUrl() const { return hoveredUrl_; }
     bool isOverSelectableText() const { return overSelectableText_; }
+    // Resolved CSS cursor at viewport-relative (vx, vy): pointer, text, crosshair, move, not-allowed, wait, grab, default, ...
+    std::string cursorAt(int vx, int vy) const;
+    // Document Y coordinate of #id or <a name="..."> fragment (-1 if not found)
+    int findFragmentY(const std::string& fragment) const;
     bool handleKeyDown(uint8_t ascii, bool shift = false, bool cmd = false);
 
     // Interactive text selection & copy (click-drag, double-click word select, Cmd+A / Cmd+C)
@@ -220,6 +224,8 @@ private:
     int layoutWidth_ = 400;
     int scrollY_ = 0;
     int contentHeight_ = 0;
+    std::string pendingFragment_;
+    int pendingScrollY_ = -1;
     bool jsEnabled_ = true;
     bool prefersDark_ = false;
     bool loadImages_ = true;

@@ -5608,7 +5608,7 @@ TEST(PPCToolboxTest, MacWebPPCPreferDarkModeMenuToggle) {
     EXPECT_TRUE(tb.missingImports().empty());
     const PPCMenu* go = tb.menuByID(131);
     ASSERT_NE(go, nullptr);
-    ASSERT_EQ(go->items.size(), 14u);
+    ASSERT_EQ(go->items.size(), 15u);
     EXPECT_EQ(go->items[12].text, "Prefer Dark Mode");
     EXPECT_FALSE(go->items[12].checked);
     EXPECT_FALSE(web.prefersDarkMode());
@@ -6404,7 +6404,7 @@ TEST(PPCToolboxTest, MacWebPPCToggleLoadImages) {
     EXPECT_TRUE(tb.missingImports().empty());
     const PPCMenu* go = tb.menuByID(131);
     ASSERT_NE(go, nullptr);
-    ASSERT_EQ(go->items.size(), 14u);
+    ASSERT_EQ(go->items.size(), 15u);
     EXPECT_EQ(go->items[13].text, "Load Images");
     EXPECT_TRUE(go->items[13].checked);        // images load by default
     EXPECT_TRUE(web.loadImages());
@@ -6437,6 +6437,294 @@ TEST(PPCToolboxTest, MacWebPPCToggleLoadImages) {
     ASSERT_NE(tb.menuByID(131), nullptr);
     EXPECT_FALSE(tb.menuByID(131)->items[13].checked);
     EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+}
+
+// =========================================================================
+// Sprint 16 Tests: TempMem/Munger/FSpExchangeFiles, Color Picker,
+//                  MacWeb Cookies & Storage tab, Upgraded QuickDraw (PPC)
+// =========================================================================
+
+TEST(PPCToolboxTest, PPCTempMemMungerAndFSpExchangeFilesCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    cpu.setImportHandler([&](PPCCPU&, uint32_t id) { tb.handleImportCall(id); });
+    cpu.gpr[1] = STACK_TOP - 256u;
+    auto stub = [&](const char* sym) { uint32_t tv = 0; tb.registerImportStub("InterfaceLib", sym, nullptr, &tv); return tv; };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> a(args);
+        return cpu.callTVector(stub(sym), a.data(), static_cast<uint32_t>(a.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v); };
+    auto s32 = [](uint32_t v) { return static_cast<int32_t>(v); };
+    auto readHStr = [&](uint32_t h) {
+        uint32_t sz = mem.getHandleSize(h);
+        std::string s(sz, '\0');
+        if (sz > 0) mem.readBytes(mem.derefHandle(h), &s[0], sz);
+        return s;
+    };
+
+    // 1. TempMem validation & MemErr mirroring (resolve MemError stub before triggering -108 so stub alloc won't reset MemErr)
+    uint32_t memErrTV = stub("MemError");
+    uint32_t errP = mem.newPtr(4, true), growP = mem.newPtr(4, true);
+    EXPECT_GT(call("TempFreeMem", {}), 0u);
+    EXPECT_GT(call("TempMaxMem", {growP}), 0u);
+    EXPECT_EQ(mem.read32(growP), 0u);
+    EXPECT_EQ(call("TempNewHandle", {static_cast<uint32_t>(-4), errP}), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(errP)), -108);
+    EXPECT_EQ(s16(cpu.callTVector(memErrTV, nullptr, 0)), -108);
+    call("TempHLock", {0u, errP});
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(errP)), -109);
+    call("TempHUnlock", {0u, errP});
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(errP)), -109);
+    call("TempDisposeHandle", {0u, errP});
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(errP)), -109);
+    uint32_t th = call("TempNewHandle", {32u, errP});
+    ASSERT_NE(th, 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(errP)), 0);
+    call("TempHLock", {th, errP});
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(errP)), 0);
+    call("TempHUnlock", {th, errP});
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(errP)), 0);
+    call("TempDisposeHandle", {th, errP});
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(errP)), 0);
+
+    // 2. Handle utilities (PtrToHand, PtrToXHand, HandToHand, HandAndHand, PtrAndHand)
+    uint32_t src = mem.newPtr(32, true), hOut = mem.newPtr(4, true);
+    mem.writeBytes(src, "Classic", 7u);
+    EXPECT_EQ(s16(call("PtrToHand", {src, hOut, 7u})), 0);
+    uint32_t h1 = mem.read32(hOut);
+    ASSERT_NE(h1, 0u);
+    EXPECT_EQ(readHStr(h1), "Classic");
+    EXPECT_EQ(s16(call("HandToHand", {hOut})), 0);
+    uint32_t h2 = mem.read32(hOut);
+    EXPECT_NE(h2, h1);
+    EXPECT_EQ(readHStr(h2), "Classic");
+    mem.writeBytes(src, " Mac", 4u);
+    EXPECT_EQ(s16(call("PtrAndHand", {src, h2, 4u})), 0);
+    EXPECT_EQ(readHStr(h2), "Classic Mac");
+    mem.writeBytes(src, "!", 1u);
+    EXPECT_EQ(s16(call("PtrToXHand", {src, h1, 1u})), 0);
+    EXPECT_EQ(s16(call("HandAndHand", {h1, h2})), 0);
+    EXPECT_EQ(readHStr(h2), "Classic Mac!");
+    // Nil handle errors
+    EXPECT_EQ(s16(call("PtrToXHand", {src, 0u, 1u})), -109);
+    EXPECT_EQ(s16(call("HandAndHand", {0u, h2})), -109);
+    EXPECT_EQ(s16(call("PtrAndHand", {src, 0u, 1u})), -109);
+    mem.write32(hOut, 0u);
+    EXPECT_EQ(s16(call("HandToHand", {hOut})), -109);
+
+    // 3. Munger: find-only, replace, insert (len1=0), delete (ptr1=0), not-found, bad offset
+    uint32_t pNeedle = mem.newPtr(32, true), pRepl = mem.newPtr(32, true);
+    mem.writeBytes(pNeedle, "Mac", 3u);
+    mem.writeBytes(pRepl, "PowerPC", 7u);
+    EXPECT_EQ(s32(call("Munger", {h2, 0u, pNeedle, 3u, 0u, 0u})), 8); // find-only
+    EXPECT_EQ(s32(call("Munger", {h2, 0u, pNeedle, 3u, pRepl, 7u})), 15);
+    EXPECT_EQ(readHStr(h2), "Classic PowerPC!");
+    mem.writeBytes(pRepl, "OS ", 3u);
+    EXPECT_EQ(s32(call("Munger", {h2, 8u, pNeedle, 0u, pRepl, 3u})), 11); // insert at offset 8
+    EXPECT_EQ(readHStr(h2), "Classic OS PowerPC!");
+    EXPECT_EQ(s32(call("Munger", {h2, 8u, 0u, 3u, pRepl, 0u})), 8); // delete 3 bytes
+    EXPECT_EQ(readHStr(h2), "Classic PowerPC!");
+    EXPECT_EQ(s32(call("Munger", {h2, 0u, pNeedle, 3u, 0u, 0u})), -1); // not found
+    EXPECT_EQ(s32(call("Munger", {h2, 999u, 0u, 1u, pRepl, 0u})), -1); // offset past end
+
+    // 4. FSpCatMove & FSpExchangeFiles
+    MacVFS& vfs = tb.vfs();
+    int32_t dirA = 0, dirB = 0, id1 = 0, id2 = 0;
+    ASSERT_EQ(vfs.createDir(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, "DirA", dirA), 0);
+    ASSERT_EQ(vfs.createDir(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, "DirB", dirB), 0);
+    ASSERT_EQ(vfs.createFile(MacVFS::DEFAULT_VREFNUM, dirA, "First.txt", fourCC("TEXT"), fourCC("ttxt"), &id1), 0);
+    ASSERT_EQ(vfs.createFile(MacVFS::DEFAULT_VREFNUM, dirB, "Second.txt", fourCC("TEXT"), fourCC("ttxt"), &id2), 0);
+    auto* n1 = vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, dirA, "First.txt");
+    auto* n2 = vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, dirB, "Second.txt");
+    ASSERT_NE(n1, nullptr);
+    ASSERT_NE(n2, nullptr);
+    n1->dataFork = {'A', 'A', 'A'};
+    n2->dataFork = {'B', 'B', 'B', 'B'};
+
+    auto makeSpec = [&](int32_t par, const char* name) {
+        uint32_t s = mem.newPtr(72, true);
+        mem.write16(s, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+        mem.write32(s + 2u, static_cast<uint32_t>(par));
+        mem.writePString(s + 6u, name, 63);
+        return s;
+    };
+    uint32_t s1 = makeSpec(dirA, "First.txt"), s2 = makeSpec(dirB, "Second.txt");
+    EXPECT_EQ(s16(call("FSpExchangeFiles", {s1, s2})), 0);
+    // Data forks swapped while file IDs & names remain on original nodes
+    EXPECT_EQ(vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, dirA, "First.txt")->id, id1);
+    EXPECT_EQ(vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, dirA, "First.txt")->dataFork.size(), 4u);
+    EXPECT_EQ(vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, dirB, "Second.txt")->id, id2);
+    EXPECT_EQ(vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, dirB, "Second.txt")->dataFork.size(), 3u);
+    // Move First.txt from DirA into DirB
+    uint32_t sDstDir = makeSpec(MacVFS::ROOT_DIR_ID, "DirB");
+    EXPECT_EQ(s16(call("FSpCatMove", {s1, sDstDir})), 0);
+    EXPECT_EQ(vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, dirA, "First.txt"), nullptr);
+    EXPECT_NE(vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, dirB, "First.txt"), nullptr);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCColorPickerHsvHslCmySmallFractCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    cpu.setImportHandler([&](PPCCPU&, uint32_t id) { tb.handleImportCall(id); });
+    cpu.gpr[1] = STACK_TOP - 256u;
+    auto stub = [&](const char* sym) { uint32_t tv = 0; tb.registerImportStub("ColorPickerLib", sym, nullptr, &tv); return tv; };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> a(args);
+        return cpu.callTVector(stub(sym), a.data(), static_cast<uint32_t>(a.size()));
+    };
+    uint32_t a = mem.newPtr(8, true), b = mem.newPtr(8, true), c = mem.newPtr(8, true);
+    auto setC = [&](uint32_t p, uint16_t x, uint16_t y, uint16_t z) {
+        mem.write16(p, x); mem.write16(p + 2u, y); mem.write16(p + 4u, z);
+    };
+
+    // SmallFract clamping & round-trip
+    EXPECT_EQ(call("Fix2SmallFract", {static_cast<uint32_t>(-100)}), 0u);
+    EXPECT_EQ(call("Fix2SmallFract", {0x00008000u}), 0x8000u);
+    EXPECT_EQ(call("Fix2SmallFract", {0x00010000u}), 0xFFFFu);
+    EXPECT_EQ(call("SmallFract2Fix", {0x1234u}), 0x1234u);
+
+    // CMY <-> RGB
+    setC(a, 0xFFFF, 0x4000, 0x0000);
+    call("RGB2CMY", {a, b});
+    EXPECT_EQ(mem.read16(b), 0u);
+    EXPECT_EQ(mem.read16(b + 2u), 0xBFFFu);
+    EXPECT_EQ(mem.read16(b + 4u), 0xFFFFu);
+    call("CMY2RGB", {b, c});
+    EXPECT_EQ(mem.read16(c), 0xFFFFu);
+    EXPECT_EQ(mem.read16(c + 2u), 0x4000u);
+    EXPECT_EQ(mem.read16(c + 4u), 0u);
+
+    // HSV <-> RGB (pure green + arbitrary RGB round trip)
+    setC(a, 0x0000, 0xFFFF, 0x0000);
+    call("RGB2HSV", {a, b});
+    EXPECT_NEAR(mem.read16(b), 65535.0 / 3.0, 2.0);
+    EXPECT_EQ(mem.read16(b + 2u), 0xFFFFu);
+    EXPECT_EQ(mem.read16(b + 4u), 0xFFFFu);
+    setC(a, 0xC000, 0x6000, 0x3000);
+    call("RGB2HSV", {a, b});
+    call("HSV2RGB", {b, c});
+    EXPECT_NEAR(mem.read16(c), 0xC000, 4);
+    EXPECT_NEAR(mem.read16(c + 2u), 0x6000, 4);
+    EXPECT_NEAR(mem.read16(c + 4u), 0x3000, 4);
+
+    // HSL <-> RGB round trip
+    setC(a, 0x2000, 0xA000, 0xE000);
+    call("RGB2HSL", {a, b});
+    call("HSL2RGB", {b, c});
+    EXPECT_NEAR(mem.read16(c), 0x2000, 4);
+    EXPECT_NEAR(mem.read16(c + 2u), 0xA000, 4);
+    EXPECT_NEAR(mem.read16(c + 4u), 0xE000, 4);
+
+    // GetColor copies inColor -> outColor and returns true
+    setC(a, 0x1111, 0x2222, 0x3333);
+    EXPECT_EQ(call("GetColor", {0u, 0u, a, c}) & 0xFFu, 1u);
+    EXPECT_EQ(mem.read16(c), 0x1111u);
+    EXPECT_EQ(mem.read16(c + 2u), 0x2222u);
+    EXPECT_EQ(mem.read16(c + 4u), 0x3333u);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, MacWebPPCCookiesStorageInspectorTab) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(1024, 684, 1);
+    WebEngine web(qd);
+    PPCToolbox tb(mem, cpu, qd);
+    tb.setWebEngine(&web);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("browser-ppc", err)) << err;
+    for (int i = 0; i < 4; ++i) tb.tickFrame(400000u);
+    ASSERT_TRUE(tb.isAppRunning());
+    EXPECT_TRUE(tb.missingImports().empty());
+    const PPCMenu* go = tb.menuByID(131);
+    ASSERT_NE(go, nullptr);
+    ASSERT_EQ(go->items.size(), 15u);
+    EXPECT_EQ(go->items[14].text, "Cookies & Storage...");
+
+    // Pick Go -> Cookies & Storage... (row 15) -> opens about:storage in a new folder tab!
+    tb.postMouseDown(118, 10);
+    tb.tickFrame(400000u);
+    tb.postMouseMove(150, 30 + 14 * 16, true);
+    tb.tickFrame(400000u);
+    tb.postMouseUp(150, 30 + 14 * 16);
+    for (int i = 0; i < 4; ++i) tb.tickFrame(400000u);
+    EXPECT_EQ(web.currentUrl(), "about:storage");
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+}
+
+TEST(PPCToolboxTest, QuickDrawPPCUpgradedDirectColorAndPolygonsShowcase) {
+    std::vector<uint8_t> dataFork;
+    ResourceFork rsrc;
+    ASSERT_TRUE(buildQuickDrawPPCApp(dataFork, rsrc));
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("QuickDraw (PPC)", dataFork, rsrc, err)) << err;
+    EXPECT_TRUE(tb.missingImports().empty());
+
+    // Run enough cycles for the 32-bit GWorld gradient, star polygon, PixPat & first AnimatePalette tick
+    for (int i = 0; i < 10; ++i) tb.tickFrame(1500000u);
+    ASSERT_TRUE(tb.isAppRunning());
+    ASSERT_FALSE(tb.isAppCrashed());
+
+    std::vector<uint8_t> rgb1(640 * 480 * 3), rgb2(640 * 480 * 3);
+    qd.renderIndexedToRGB(rgb1.data());
+    auto hashRect = [&](const std::vector<uint8_t>& img, int x0, int y0, int x1, int y1) {
+        uint64_t h = 1469598103934665603ull;
+        for (int y = y0; y < y1; y += 2) {
+            for (int x = x0; x < x1; x += 2) {
+                size_t i = (static_cast<size_t>(y) * 640u + static_cast<size_t>(x)) * 3u;
+                h = (h ^ img[i] ^ (uint32_t(img[i + 1]) << 8) ^ (uint32_t(img[i + 2]) << 16)) * 1099511628211ull;
+            }
+        }
+        return h;
+    };
+    auto uniqueColors = [&](const std::vector<uint8_t>& img, int x0, int y0, int x1, int y1) {
+        std::set<uint32_t> s;
+        for (int y = y0; y < y1; y += 2) {
+            for (int x = x0; x < x1; x += 2) {
+                size_t i = (static_cast<size_t>(y) * 640u + static_cast<size_t>(x)) * 3u;
+                s.insert((uint32_t(img[i]) << 16) | (uint32_t(img[i + 1]) << 8) | img[i + 2]);
+            }
+        }
+        return s.size();
+    };
+    // 1. 32-bit GWorld ditherCopy panel (window left=20, top=44; panel at local 344..584, 30..134)
+    EXPECT_GT(uniqueColors(rgb1, 20 + 348, 44 + 34, 20 + 580, 44 + 130), 20u);
+    // 2. Even-odd star polygon center pentagon (local ~398, 218) remains white/unfilled!
+    size_t cIdx = (static_cast<size_t>(44 + 218) * 640u + static_cast<size_t>(20 + 398)) * 3u;
+    EXPECT_GT(rgb1[cIdx + 0], 240u);
+    EXPECT_GT(rgb1[cIdx + 1], 240u);
+    EXPECT_GT(rgb1[cIdx + 2], 240u);
+    // 3. Multi-color 32-bit PixPat fill panel (local 472..584, 168..212) has multiple vibrant colors
+    EXPECT_GE(uniqueColors(rgb1, 20 + 476, 44 + 172, 20 + 580, 44 + 208), 3u);
+    // 4. AnimatePalette color-cycling strip (local 16..584, 324..376) visibly animates across frames
+    uint64_t h1 = hashRect(rgb1, 20 + 20, 44 + 328, 20 + 580, 44 + 372);
+    for (int i = 0; i < 6; ++i) tb.tickFrame(1500000u);
+    qd.renderIndexedToRGB(rgb2.data());
+    uint64_t h2 = hashRect(rgb2, 20 + 20, 44 + 328, 20 + 580, 44 + 372);
+    EXPECT_NE(h1, h2);
+
+    // Pause with 'c', then exit cleanly with 'q'
+    tb.postKeyDown('c', 0x08, 0);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(500000u);
+    tb.postKeyDown('q', 0x0C, 0);
+    for (int i = 0; i < 4; ++i) tb.tickFrame(500000u);
+    EXPECT_FALSE(tb.isAppRunning());
     EXPECT_FALSE(tb.isAppCrashed());
 }
 
