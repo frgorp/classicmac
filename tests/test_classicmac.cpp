@@ -1888,6 +1888,40 @@ TEST_F(EmulatorFixture, CurStackBaseMatchesA5MinusBelowA5ForDataZeroUnpacker) {
     EXPECT_EQ(cpu.a[1], cpu.a[5]); // Loop terminated cleanly at exact A5 boundary!
     EXPECT_EQ(mem.read16(cpu.a[5] - 0x10u), 0xCAFEu);
     EXPECT_EQ(mem.read16(cpu.a[5] - 2u), 0xCAFEu);
+
+    // Also verify _GetAppParms ($A9F5), _InitPalettes ($AA90), and _QDExtensions NewGWorld/GetGWorldPixMap ($AB1D)
+    uint32_t nameOut = mem.newPtr(64, true);
+    uint32_t refOut  = mem.newPtr(4, true);
+    uint32_t parmOut = mem.newPtr(4, true);
+    cpu.a[7] = STACK_TOP;
+    cpu.push32(nameOut); cpu.push32(refOut); cpu.push32(parmOut);
+    tb.handleTrap(0xA9F5); // _GetAppParms
+    EXPECT_EQ(mem.readPString(nameOut), "A5LayoutTest");
+    EXPECT_EQ(mem.read16(refOut), 2u);
+    EXPECT_NE(mem.read32(parmOut), 0u);
+    EXPECT_EQ(cpu.a[7], STACK_TOP);
+
+    tb.handleTrap(0xAA90); // _InitPalettes
+    EXPECT_EQ(cpu.a[7], STACK_TOP);
+
+    // _QDExtensions NewGWorld (D0 = $00160000) -> GetGWorldPixMap (D0 = $00040017) -> LockPixels ($00040001)
+    uint32_t gwOut = mem.newPtr(4, true);
+    uint32_t rPtr  = mem.newPtr(8, true);
+    mem.writeRect(rPtr, {0, 0, 100, 160});
+    cpu.push16(0); // QDErr result
+    cpu.push32(gwOut); cpu.push16(8); cpu.push32(rPtr); cpu.push32(0); cpu.push32(0); cpu.push32(0);
+    cpu.d[0] = 0x00160000u;
+    tb.handleTrap(0xAB1D);
+    EXPECT_EQ(cpu.pop16(), 0u);
+    uint32_t gw = mem.read32(gwOut);
+    ASSERT_NE(gw, 0u);
+
+    cpu.push32(0); cpu.push32(gw);
+    cpu.d[0] = 0x00040017u; // GetGWorldPixMap
+    tb.handleTrap(0xAB1D);
+    uint32_t pm = cpu.pop32();
+    ASSERT_NE(pm, 0u);
+    EXPECT_EQ(cpu.a[7], STACK_TOP);
 }
 
 } // namespace

@@ -103,6 +103,7 @@ const char* Toolbox::trapName(uint16_t op) {
             case 0xA02E: return "_BlockMove";
             case 0xA02F: return "_PostEvent";
             case 0xA032: return "_FlushEvents";
+            case 0xA036: return "_MoreMasters";
             case 0xA039: return "_ReadDateTime";
             case 0xA03B: return "_Delay";
             case 0xA03C: return "_CmpString";
@@ -246,20 +247,53 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xAE07: return "_WebKey";
         case 0xAA00: return "_OpenCPort";
         case 0xAA01: return "_InitCPort";
+        case 0xAA02: return "_CloseCPort";
+        case 0xAA03: return "_NewPixMap";
+        case 0xAA04: return "_DisposPixMap";
+        case 0xAA05: return "_CopyPixMap";
+        case 0xAA06: return "_SetCPortPix";
+        case 0xAA27: return "_GetMaxDevice";
         case 0xAA29: return "_GetDeviceList";
         case 0xAA2A: return "_GetMainDevice";
         case 0xAA2B: return "_GetNextDevice";
+        case 0xAA2C: return "_TestDeviceAttribute";
+        case 0xAA2D: return "_SetDeviceAttribute";
+        case 0xAA2E: return "_InitGDevice";
+        case 0xAA2F: return "_NewGDevice";
+        case 0xAA30: return "_DisposGDevice";
         case 0xAA31: return "_SetGDevice";
         case 0xAA32: return "_GetGDevice";
+        case 0xAA42: return "_GetCTable";
         case 0xAA45: return "_NewCWindow";
         case 0xAA46: return "_GetNewCWindow";
         case 0xAA48: return "_GetCWMgrPort";
+        case 0xAA90: return "_InitPalettes";
+        case 0xAA91: return "_NewPalette";
+        case 0xAA92: return "_GetNewPalette";
+        case 0xAA93: return "_DisposePalette";
+        case 0xAA94: return "_ActivatePalette";
+        case 0xAA95: return "_SetPalette";
+        case 0xAA96: return "_GetPalette";
+        case 0xAA97: return "_PmForeColor";
+        case 0xAA98: return "_PmBackColor";
+        case 0xAA99: return "_AnimateEntry";
+        case 0xAA9A: return "_AnimatePalette";
+        case 0xAA9B: return "_GetEntryColor";
+        case 0xAA9C: return "_SetEntryColor";
+        case 0xAA9D: return "_GetEntryUsage";
+        case 0xAA9E: return "_SetEntryUsage";
+        case 0xAA9F: return "_CTab2Palette";
+        case 0xAAA0: return "_Palette2CTab";
+        case 0xAAA1: return "_CopyPalette";
         case 0xAB1D: return "_QDExtensions";
         case 0xA88F: return "_OSDispatch";
-        case 0xA800: return "_SoundDispatch";
+        case 0xA801: return "_SndDisposeChannel";
+        case 0xA802: return "_SndAddModifier";
+        case 0xA803: return "_SndDoImmediate";
+        case 0xA804: return "_SndDoCommand";
         case 0xA805: return "_SndPlay";
+        case 0xA806: return "_SndControl";
         case 0xA807: return "_SndNewChannel";
-        case 0xAA52: return "_HighLevelFSDispatch";
         case 0xA146: case 0xA346: case 0xA746: return "_GetTrapAddress";
         case 0xA193: case 0xA393: case 0xA593: case 0xA793: return "_NGetTrapAddress";
         case 0xA870: return "_LocalToGlobal";
@@ -384,8 +418,11 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA9F0: return "_LoadSeg";
         case 0xA9F1: return "_UnloadSeg";
         case 0xA9F4: return "_ExitToShell";
+        case 0xA9F5: return "_GetAppParms";
         case 0xA9F6: return "_GetResFileAttrs";
         case 0xA9F7: return "_SetResFileAttrs";
+        case 0xA9FA: return "_UnloadScrap";
+        case 0xA9FB: return "_LoadScrap";
         // Utilities / Sound / Packs
         case 0xA96E: return "_Dequeue";
         case 0xA96F: return "_Enqueue";
@@ -1174,6 +1211,9 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             events_.clear();
             cpu_.d[0] = 0;
             return true;
+        case 0xA036: // _MoreMasters (OS trap)
+            cpu_.d[0] = 0;
+            return true;
         case 0xA03B: // _Delay
             cpu_.d[0] = ticks_ + cpu_.a[0];
             return true;
@@ -1836,6 +1876,7 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             }
             return true;
         }
+        case 0xAA02: { cpu_.pop32(); return true; } // _CloseCPort(port)
         case 0xAA03: { // _NewPixMap() -> PixMapHandle
             mem_.write32(cpu_.a[7], mem_.newHandle(50, true));
             return true;
@@ -1845,14 +1886,39 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             if (h) mem_.disposeHandle(h);
             return true;
         }
+        case 0xAA05: { // _CopyPixMap(srcPM, dstPM)
+            uint32_t dst = cpu_.pop32();
+            uint32_t src = cpu_.pop32();
+            uint32_t sp = mem_.derefHandle(src), dp = mem_.derefHandle(dst);
+            if (sp && dp) mem_.blockMove(sp, dp, 50);
+            return true;
+        }
+        case 0xAA06: { // _SetCPortPix(pm)
+            uint32_t pm = cpu_.pop32();
+            if (currentPort_) mem_.write32(currentPort_ + 2, pm);
+            return true;
+        }
+        case 0xAA2F: { // _NewGDevice(refNum, mode) -> GDHandle
+            cpu_.pop32(); cpu_.pop16();
+            mem_.write32(cpu_.a[7], mem_.newHandle(62, true));
+            return true;
+        }
+        case 0xAA30: { // _DisposGDevice(gdh)
+            uint32_t h = cpu_.pop32();
+            if (h && h != mainGDeviceHandle_) mem_.disposeHandle(h);
+            return true;
+        }
+        case 0xAA90: return true; // _InitPalettes()
         case 0xAA91: { // _NewPalette(entries, srcColors, srcUsage, srcTolerance) -> PaletteHandle
             cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); cpu_.pop16();
-            mem_.write32(cpu_.a[7], mem_.newHandle(16, true));
+            mem_.write32(cpu_.a[7], mem_.newHandle(32, true));
             return true;
         }
         case 0xAA92: { // _GetNewPalette(paletteID) -> PaletteHandle
-            cpu_.pop16();
-            mem_.write32(cpu_.a[7], mem_.newHandle(16, true));
+            int16_t id = static_cast<int16_t>(cpu_.pop16());
+            uint32_t h = loadResourceHandle(fourCC("pltt"), id);
+            if (!h) h = mem_.newHandle(32, true);
+            mem_.write32(cpu_.a[7], h);
             return true;
         }
         case 0xAA93: { uint32_t h = cpu_.pop32(); if (h) mem_.disposeHandle(h); return true; } // _DisposePalette
@@ -1861,6 +1927,91 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
         case 0xAA96: { cpu_.pop32(); mem_.write32(cpu_.a[7], 0); return true; } // _GetPalette(srcWindow) -> PaletteHandle
         case 0xAA97: // _PmForeColor(dstEntry)
         case 0xAA98: { cpu_.pop16(); return true; } // _PmBackColor(dstEntry)
+        case 0xAA99: { cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); return true; } // _AnimateEntry(dstWin, dstEntry, srcRGB)
+        case 0xAA9A: { cpu_.pop16(); cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); cpu_.pop32(); return true; } // _AnimatePalette
+        case 0xAA9B: { uint32_t rgb = cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); if (rgb) mem_.zeroBytes(rgb, 6); return true; } // _GetEntryColor
+        case 0xAA9C: { cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); return true; } // _SetEntryColor
+        case 0xAA9D: { uint32_t tol = cpu_.pop32(); uint32_t usg = cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); if (usg) mem_.write16(usg, 0); if (tol) mem_.write16(tol, 0); return true; } // _GetEntryUsage
+        case 0xAA9E: { cpu_.pop16(); cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); return true; } // _SetEntryUsage
+        case 0xAA9F: { cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); cpu_.pop32(); return true; } // _CTab2Palette
+        case 0xAAA0: { cpu_.pop32(); cpu_.pop32(); return true; } // _Palette2CTab
+        case 0xAAA1: { cpu_.pop16(); cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); cpu_.pop32(); return true; } // _CopyPalette
+        case 0xAB1D: { // _QDExtensions (Offscreen GWorld): D0 high word = param bytes, low word = selector
+            uint16_t paramBytes = static_cast<uint16_t>((cpu_.d[0] >> 16) & 0xFFFFu);
+            uint16_t sel = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+            switch (sel) {
+                case 0x0000: { // NewGWorld(VAR offscreenGWorld, pixelDepth, boundsRect, cTable, aGDevice, flags) -> QDErr
+                    cpu_.pop32(); cpu_.pop32(); cpu_.pop32();
+                    uint32_t rectPtr = cpu_.pop32();
+                    int16_t depth = static_cast<int16_t>(cpu_.pop16());
+                    uint32_t gwPtrOut = cpu_.pop32();
+                    MacRect bounds = rectPtr ? mem_.readRect(rectPtr) : MacRect{0, 0, 342, 512};
+                    int w = std::max(1, bounds.width());
+                    int h = std::max(1, bounds.height());
+                    int bpp = (depth > 0) ? depth : (qd_.colorMode() ? 8 : 1);
+                    uint32_t rowBytes = static_cast<uint32_t>(((w * bpp + 31) / 32) * 4);
+                    uint32_t pixBuf = mem_.newPtr(rowBytes * static_cast<uint32_t>(h), true);
+                    uint32_t pmH = mem_.newHandle(50, true);
+                    if (pmH) {
+                        uint32_t pm = mem_.derefHandle(pmH);
+                        mem_.write32(pm + 0, pixBuf);
+                        mem_.write16(pm + 4, static_cast<uint16_t>(0x8000u | (rowBytes & 0x3FFFu)));
+                        mem_.writeRect(pm + 6, bounds);
+                        mem_.write16(pm + 28, static_cast<uint16_t>(bpp));
+                        mem_.write16(pm + 30, 1);
+                        mem_.write16(pm + 32, static_cast<uint16_t>(bpp));
+                    }
+                    uint32_t gw = mem_.newPtr(108, true);
+                    if (gw) {
+                        initGrafPortStruct(gw, bounds, bounds);
+                        mem_.write32(gw + 2, pmH);
+                        mem_.write16(gw + 6, 0xC000u); // CGrafPort version flag
+                    }
+                    if (gwPtrOut) mem_.write32(gwPtrOut, gw);
+                    mem_.write16(cpu_.a[7], gw ? 0 : static_cast<uint16_t>(-108));
+                    break;
+                }
+                case 0x0001: { cpu_.pop32(); mem_.write16(cpu_.a[7], 0x0100u); break; } // LockPixels -> true
+                case 0x0002: { cpu_.pop32(); break; }                                   // UnlockPixels
+                case 0x0003: { cpu_.a[7] += paramBytes; mem_.write32(cpu_.a[7], 0); break; } // UpdateGWorld -> 0
+                case 0x0004: { uint32_t gw = cpu_.pop32(); if (gw) mem_.disposePtr(gw); break; } // DisposeGWorld
+                case 0x0005: { // GetGWorld(VAR port, VAR gdh)
+                    uint32_t gdhOut = cpu_.pop32();
+                    uint32_t portOut = cpu_.pop32();
+                    if (portOut) mem_.write32(portOut, currentPort_);
+                    if (gdhOut) mem_.write32(gdhOut, mainGDeviceHandle_);
+                    break;
+                }
+                case 0x0006: { // SetGWorld(port, gdh)
+                    cpu_.pop32();
+                    uint32_t port = cpu_.pop32();
+                    if (port) currentPort_ = port;
+                    break;
+                }
+                case 0x000D: { cpu_.pop32(); mem_.write32(cpu_.a[7], 0x00800000u); break; } // GetPixelsState
+                case 0x000F: { // GetPixBaseAddr(pm) -> Ptr
+                    uint32_t pm = cpu_.pop32();
+                    uint32_t base = pm ? mem_.read32(mem_.derefHandle(pm)) : 0;
+                    mem_.write32(cpu_.a[7], base);
+                    break;
+                }
+                case 0x0012: { cpu_.pop32(); mem_.write32(cpu_.a[7], mainGDeviceHandle_); break; } // GetGWorldDevice
+                case 0x0013: { cpu_.pop32(); mem_.write16(cpu_.a[7], 0x0100u); break; }            // QDDone -> true
+                case 0x0014: { mem_.write32(cpu_.a[7], 0x00000130u); break; }                      // OffscreenVersion
+                case 0x0016: { cpu_.pop32(); mem_.write16(cpu_.a[7], 0x0000u); break; }            // PixMap32Bit -> false
+                case 0x0017: { // GetGWorldPixMap(gw) -> PixMapHandle
+                    uint32_t gw = cpu_.pop32();
+                    uint32_t pm = (gw && (mem_.read16(gw + 6) & 0xC000u) == 0xC000u) ? mem_.read32(gw + 2) : mainPixMapHandle_;
+                    mem_.write32(cpu_.a[7], pm);
+                    break;
+                }
+                default: {
+                    cpu_.a[7] += paramBytes;
+                    break;
+                }
+            }
+            return true;
+        }
         // Mac OS 7.5.5 HLE Web Browser Extension Traps (0xAE00..0xAE07 — non-conflicting!)
         case 0xAE00: { // _WebNavigate(urlPStringPtr)
             uint32_t strPtr = cpu_.pop32();
@@ -2649,7 +2800,13 @@ bool Toolbox::handleResourceTrap(uint16_t op) {
         }
         case 0xA9B9: { // _GetCursor(cursorID) -> CursHandle
             int16_t id = static_cast<int16_t>(cpu_.pop16());
-            mem_.write32(cpu_.a[7], loadResourceHandle(fourCC("CURS"), id));
+            uint32_t h = loadResourceHandle(fourCC("CURS"), id);
+            if (!h && id >= 1 && id <= 4) {
+                // Standard System cursors (1=iBeam, 2=cross, 3=plus, 4=watch): return valid 68-byte Cursor handle
+                h = mem_.newHandle(68, true);
+                mem_.write16(lm::ResErr, 0);
+            }
+            mem_.write32(cpu_.a[7], h);
             return true;
         }
         case 0xA9B8: { // _GetPattern(patID) -> PatHandle
@@ -2823,6 +2980,15 @@ bool Toolbox::handleResourceTrap(uint16_t op) {
         case 0xA9F4: { // _ExitToShell
             stopApplication();
             if (onExitToShell) onExitToShell();
+            return true;
+        }
+        case 0xA9F5: { // _GetAppParms(VAR apName: Str255; VAR apRefNum: Integer; VAR apParam: Handle)
+            uint32_t apParamPtr  = cpu_.pop32();
+            uint32_t apRefNumPtr = cpu_.pop32();
+            uint32_t apNamePtr   = cpu_.pop32();
+            if (apNamePtr)   mem_.writePString(apNamePtr, appName_, 31);
+            if (apRefNumPtr) mem_.write16(apRefNumPtr, 2); // CurApRefNum
+            if (apParamPtr)  mem_.write32(apParamPtr, mem_.read32(0x0AEC)); // AppParmHandle
             return true;
         }
     }
@@ -3036,6 +3202,65 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
             mem_.write32(cpu_.a[7], static_cast<uint32_t>(r));
             return true;
         }
+        case 0xA88F: { // _OSDispatch (MultiFinder Temporary Memory & Process Manager)
+            int16_t sel = static_cast<int16_t>(cpu_.pop16());
+            switch (sel) {
+                case 21: { // TempMaxMem(VAR grow) -> Size
+                    uint32_t growPtr = cpu_.pop32();
+                    if (growPtr) mem_.write32(growPtr, 0);
+                    mem_.write32(cpu_.a[7], mem_.maxBlock());
+                    break;
+                }
+                case 22: { mem_.write32(cpu_.a[7], RAM_SIZE); break; } // TempTopMem -> Ptr
+                case 24: { mem_.write32(cpu_.a[7], mem_.freeMem()); break; } // TempFreeMem -> Size
+                case 29: { // TempNewHandle(logicalSize, VAR resultCode) -> Handle
+                    uint32_t errPtr = cpu_.pop32();
+                    uint32_t sz = cpu_.pop32();
+                    uint32_t h = mem_.newHandle(sz, false);
+                    if (errPtr) mem_.write16(errPtr, h ? 0 : static_cast<uint16_t>(-108));
+                    mem_.write32(cpu_.a[7], h);
+                    break;
+                }
+                case 30: { // TempHLock(h, VAR resultCode)
+                    uint32_t errPtr = cpu_.pop32();
+                    uint32_t h = cpu_.pop32();
+                    mem_.hLock(h);
+                    if (errPtr) mem_.write16(errPtr, 0);
+                    break;
+                }
+                case 31: { // TempHUnlock(h, VAR resultCode)
+                    uint32_t errPtr = cpu_.pop32();
+                    uint32_t h = cpu_.pop32();
+                    mem_.hUnlock(h);
+                    if (errPtr) mem_.write16(errPtr, 0);
+                    break;
+                }
+                case 32: { // TempDisposeHandle(h, VAR resultCode)
+                    uint32_t errPtr = cpu_.pop32();
+                    uint32_t h = cpu_.pop32();
+                    if (h) mem_.disposeHandle(h);
+                    if (errPtr) mem_.write16(errPtr, 0);
+                    break;
+                }
+                default: return false;
+            }
+            return true;
+        }
+        case 0xA802: { // _SndAddModifier(chan, modifier, id, init) -> OSErr
+            cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); cpu_.pop32();
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0xA803: { // _SndDoImmediate(chan, cmd) -> OSErr
+            cpu_.pop32(); cpu_.pop32();
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0xA806: { // _SndControl(id, cmd) -> OSErr
+            cpu_.pop32(); cpu_.pop16();
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
         case 0xA807: { // _SndNewChannel(VAR chan, synth, init, userRoutine) -> OSErr
             cpu_.pop32(); cpu_.pop32(); cpu_.pop16();
             uint32_t chanPtr = cpu_.pop32();
@@ -3080,6 +3305,11 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
                 mem_.write32(scrapInfoPtr_ + 12, 0);                                // scrapName
             }
             mem_.write32(cpu_.a[7], scrapInfoPtr_);
+            return true;
+        }
+        case 0xA9FA: // _UnloadScrap() -> long
+        case 0xA9FB: { // _LoadScrap() -> long
+            mem_.write32(cpu_.a[7], 0);
             return true;
         }
         case 0xA9FC: { // _ZeroScrap() -> int32 (noErr)
