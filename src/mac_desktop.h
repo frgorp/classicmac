@@ -41,7 +41,16 @@ enum class DeskWinKind {
     RestartConfirm,    // Authentic Special -> Restart... confirmation dialog
     ShutDownConfirm,   // Authentic Special -> Shut Down... confirmation dialog
     ExtensionsManager, // Mac OS 7.5.5 Extensions Manager
-    SystemFolder       // Classic Macintosh HD -> System Folder window
+    SystemFolder,      // Classic Macintosh HD -> System Folder window
+    TextClipping,      // Mac OS 7.5.5 Desktop Text Clipping viewer window
+    AudioCDPlayer,     // Mac OS 7.5.5 AppleCD Audio Player Desk Accessory
+    EraseDiskConfirm   // Authentic Special -> Erase Disk... confirmation dialog
+};
+
+struct DesktopClipping {
+    int id = 1;
+    std::string name;
+    std::string text;
 };
 
 struct SystemExtensionInfo {
@@ -136,6 +145,7 @@ struct DeskWindow {
     std::unordered_set<int> selectedItems; // Multi-select set (Marquee & Shift+Click)
     bool selectedAll = false; // Cmd+A multi-select in Finder windows
     int stickyNoteId = 0; // Backing StickyNote id for DeskWinKind::Stickies
+    int clippingId = -1;  // Backing DesktopClipping id for DeskWinKind::TextClipping
     int scrollY = 0;      // Vertical scroll offset (px) for Finder, SimpleText, Stickies
     int scrollX = 0;      // Horizontal scroll offset (px) for resizable Finder/document windows
 };
@@ -144,8 +154,9 @@ struct DesktopIcon {
     std::string label;
     int x = 0;
     int y = 0;
-    int iconKind = 0; // 0=HD, 1=Trash, 2=Floppy/Mounted Volume
+    int iconKind = 0; // 0=HD, 1=Trash, 2=Floppy/Mounted Volume, 3=Desktop Text Clipping
     int volumeIndex = -1;
+    int clippingId = -1;
     bool selected = false;
 };
 
@@ -409,6 +420,44 @@ public:
     static const char* alertSoundDisplayName(const std::string& soundId);
     void playAlertSound();
 
+    // Mac OS 7.5.5 Views Control Panel Tab (List View columns, Snap to Grid, Icon Size, Folder Sizes)
+    bool viewShowSize() const { return viewShowSize_; }
+    void setViewShowSize(bool v) { viewShowSize_ = v; dirty_ = true; }
+    bool viewShowKind() const { return viewShowKind_; }
+    void setViewShowKind(bool v) { viewShowKind_ = v; dirty_ = true; }
+    bool viewShowLabel() const { return viewShowLabel_; }
+    void setViewShowLabel(bool v) { viewShowLabel_ = v; dirty_ = true; }
+    bool viewShowDate() const { return viewShowDate_; }
+    void setViewShowDate(bool v) { viewShowDate_ = v; dirty_ = true; }
+    bool viewSnapToGrid() const { return viewSnapToGrid_; }
+    void setViewSnapToGrid(bool v) { viewSnapToGrid_ = v; dirty_ = true; }
+    bool viewSmallIcons() const { return viewSmallIcons_; }
+    void setViewSmallIcons(bool v) { viewSmallIcons_ = v; dirty_ = true; }
+    bool viewCalcFolderSizes() const { return viewCalcFolderSizes_; }
+    void setViewCalcFolderSizes(bool v) { viewCalcFolderSizes_ = v; dirty_ = true; }
+
+    // Mac OS 7.5.5 Desktop Clipping Files (Text Clipping)
+    bool createDesktopTextClipping(const std::string& overrideText = "");
+    const std::vector<DesktopClipping>& desktopClippings() const { return desktopClippings_; }
+    const DesktopClipping* findDesktopClipping(int clippingId) const;
+
+    // Mac OS 7.5.5 AppleCD Audio Player DA inspection
+    bool cdIsPlaying() const { return cdPlaying_ && !cdPaused_ && cdDiscInserted_; }
+    bool cdIsPaused() const { return cdPaused_; }
+    bool cdDiscInserted() const { return cdDiscInserted_; }
+    bool cdShuffle() const { return cdShuffle_; }
+    bool cdRepeat() const { return cdRepeat_; }
+    int cdTrackIndex() const { return cdTrackIdx_; }
+    int cdTrackCount() const { return 5; }
+    int cdElapsedSeconds() const { return cdElapsedTicks_ / 60; }
+    int cdVolume() const { return cdVolume_; }
+    std::string cdCurrentTrackTitle() const;
+
+    // Special -> Eject (Cmd+E) & Erase Disk...
+    bool ejectSelectedDisk();
+    bool requestEraseSelectedDisk();
+    int pendingEraseVolumeIndex() const { return pendingEraseVolIdx_; }
+
     // Host notification callbacks
     std::function<void()> onBeep;
     std::function<void()> onRequestExtractArchive;
@@ -655,11 +704,36 @@ private:
     int alarmMinute_ = 0;
     bool alarmRinging_ = false;
 
-    // Mac OS 7.5.5 Multi-Tab Control Panels (0=General Controls, 1=Monitors & Sound, 2=Memory)
+    // Mac OS 7.5.5 Multi-Tab Control Panels (0=General, 1=Monitors & Sound, 2=Memory, 3=Views)
     int controlPanelTab_ = 0;
     bool force640x480_ = false;
     int alertVolume_ = 6;                // 0..7 System 7.5.5 Alert Volume
     std::string alertSound_ = "sosumi";  // "simple_beep" | "sosumi" | "quack" | "wild_eep" | "droplet"
+    bool viewShowSize_ = true;
+    bool viewShowKind_ = true;
+    bool viewShowLabel_ = true;
+    bool viewShowDate_ = false;
+    bool viewSnapToGrid_ = false;
+    bool viewSmallIcons_ = false;
+    bool viewCalcFolderSizes_ = false;
+
+    // Mac OS 7.5.5 Desktop Clipping Files
+    std::vector<DesktopClipping> desktopClippings_;
+    int nextClippingId_ = 1;
+
+    // Mac OS 7.5.5 AppleCD Audio Player Desk Accessory state
+    bool cdPlaying_ = false;
+    bool cdPaused_ = false;
+    bool cdDiscInserted_ = true;
+    bool cdShuffle_ = false;
+    bool cdRepeat_ = false;
+    int cdTrackIdx_ = 0;
+    int cdElapsedTicks_ = 0;
+    int cdVolume_ = 6;
+    int cdNoteStep_ = 0;
+
+    // Special -> Erase Disk... pending target volume index
+    int pendingEraseVolIdx_ = -1;
 
     // Mac OS 7.5.5 System Extensions Manager & Modular Control Strip
     std::vector<SystemExtensionInfo> extensions_;
@@ -763,6 +837,9 @@ private:
     void renderShutDownConfirm(const DeskWindow& w);
     void renderExtensionsManager(const DeskWindow& w);
     void renderSystemFolder(const DeskWindow& w);
+    void renderTextClipping(const DeskWindow& w);
+    void renderAudioCDPlayer(const DeskWindow& w);
+    void renderEraseDiskConfirm(const DeskWindow& w);
     void renderControlStripPopup();
     void renderOpenSubmenu();
     void renderWindowDragOutline();
@@ -819,6 +896,13 @@ private:
     void handleShutDownConfirmClick(const DeskWindow& w, int lx, int ly);
     void handleExtensionsManagerClick(const DeskWindow& w, int lx, int ly);
     void handleSystemFolderClick(const DeskWindow& w, int lx, int ly, bool dbl);
+    void handleTextClippingClick(const DeskWindow& w, int lx, int ly);
+    void handleAudioCDPlayerClick(const DeskWindow& w, int lx, int ly);
+    void handleEraseDiskConfirmClick(const DeskWindow& w, int lx, int ly);
+    void tickAudioCDPlayer();
+    void playAudioCDNote(int trackIdx, int stepIdx);
+    int selectedDiskTarget(bool& isStartupHD) const;
+    void confirmEraseDisk();
     void handleTeachTextClick(const DeskWindow& w, int lx, int ly, bool shift, bool dbl);
     void seedDefaultExtensions();
     struct StripPopupItem { std::string label; std::string action; bool checked = false; bool separator = false; };

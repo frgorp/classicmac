@@ -187,6 +187,19 @@ void PPCToolbox::reset() {
     callLogSeq_ = 0;
     idleInEventLoop_ = false;
     breakOnEventHit_ = false;
+    threads_.clear();
+    threads_.push_back(PPCThread{1u, 0u, 0u, 2u, 65536u, 0u, true}); // kApplicationThreadID = 1
+    nextThreadId_ = 2u;
+    currentThreadId_ = 1u;
+    criticalDepth_ = 0;
+    moviesEntered_ = false;
+    moviesLastErr_ = 0;
+    moviesStickyErr_ = 0;
+    movies_.clear();
+    balloonsEnabled_ = false;
+    balloonShowing_ = false;
+    lastSpokenText_.clear();
+    speechChannels_.clear();
     outputVolume_ = 0x01000100u;
     sysBeepVolume_ = 0x01000100u;
     sysBeepState_ = 1;
@@ -453,6 +466,37 @@ bool PPCToolbox::launchPEF(const std::string& appName,
                            const ResourceFork& rsrc,
                            std::string& errorMsg) {
     return launchApplication(appName, pefData, rsrc, errorMsg, nullptr);
+}
+
+bool PPCToolbox::launchDemo(const std::string& name, std::string& errorMsg) {
+    std::vector<uint8_t> dataFork;
+    ResourceFork rsrc;
+    std::string appLabel;
+    bool built = false;
+    if (name == "graphcalc-ppc" || name == "graphcalc" || name == "graphing-calculator") {
+        built = buildGraphingCalcPPCApp(dataFork, rsrc);
+        appLabel = "Graphing Calculator (PPC)";
+    } else if (name == "browser-ppc" || name == "macweb-ppc") {
+        built = buildMacWebPPCApp(dataFork, rsrc);
+        appLabel = "MacWeb (PPC)";
+    } else if (name == "mandelbrot-ppc" || name == "mandelbrot") {
+        built = buildMandelbrotPPCApp(dataFork, rsrc);
+        appLabel = "Mandelbrot (PPC)";
+    } else if (name == "quickdraw-ppc" || name == "qd-ppc") {
+        built = buildQuickDrawPPCApp(dataFork, rsrc);
+        appLabel = "QuickDraw (PPC)";
+    } else if (name == "bounce-ppc") {
+        built = buildBouncePPCApp(dataFork, rsrc);
+        appLabel = "Bounce (PPC)";
+    } else {
+        errorMsg = "Unknown PowerPC demo: " + name;
+        return false;
+    }
+    if (!built) {
+        errorMsg = "Failed to build PowerPC demo: " + appLabel;
+        return false;
+    }
+    return launchApplication(appLabel, dataFork, rsrc, errorMsg, nullptr);
 }
 
 void PPCToolbox::stopApplication() {
@@ -5997,6 +6041,9 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         else if (sel == fourCC("exmn")) val = 1;            // Extensions Manager
         else if (sel == fourCC("drag")) val = 1;            // Drag Manager
         else if (sel == fourCC("nav ")) val = 0x02008000;   // Navigation Services 2.0
+        else if (sel == fourCC("thds")) val = 0x00000003;   // Threads Manager (cooperative)
+        else if (sel == fourCC("ttsc")) val = 0x00000001;   // Speech Manager
+        else if (sel == fourCC("help")) val = 0x00000001;   // Balloon Help Manager
         else err = -5551; // gestaltUndefSelectorErr
         if (out && err == 0) tb.mem_.write32(out, static_cast<uint32_t>(val));
         tb.retI16(err);
@@ -8237,6 +8284,222 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.mem_.write32(outIdPtr, 1u);
         tb.retI16(0);
     });
+
+    // ---- Mac OS 7.5.5 Threads Manager (ThreadsLib / Threads.h) ----
+    struct ThreadHelper {
+        static void yieldImpl(PPCToolbox& tb, uint32_t suggestedId) {
+            if (tb.criticalDepth_ > 0) { tb.retI16(0); return; }
+            size_t pickIdx = tb.threads_.size();
+            for (size_t i = 0; i < tb.threads_.size(); ++i) {
+                const auto& th = tb.threads_[i];
+                if (!th.isMain && th.state == 0u && th.entryTvec != 0u) {
+                    if (suggestedId == 0u || th.id == suggestedId) { pickIdx = i; break; }
+                    if (pickIdx == tb.threads_.size()) pickIdx = i;
+                }
+            }
+            if (pickIdx < tb.threads_.size()) {
+                uint32_t prevId   = tb.currentThreadId_;
+                uint32_t thId     = tb.threads_[pickIdx].id;
+                uint32_t entryTv  = tb.threads_[pickIdx].entryTvec;
+                uint32_t thParam  = tb.threads_[pickIdx].param;
+                tb.threads_[pickIdx].state = 2u; // kRunningThreadState
+                tb.currentThreadId_ = thId;
+                uint32_t args[1] = {thParam};
+                uint32_t res = tb.cpu_.callTVector(entryTv, args, 1u, 1000000u);
+                tb.currentThreadId_ = prevId;
+                for (auto& th : tb.threads_) {
+                    if (th.id == thId) { th.result = res; th.state = 1u; break; }
+                }
+            }
+            tb.retI16(0);
+        }
+    };
+    reg("NewThread", [](PPCToolbox& tb) {
+        // NewThread(threadStyle, threadEntry, threadParam, stackSize, options, threadResult, threadMade)
+        uint32_t entryUpp  = tb.argU32(1);
+        uint32_t param     = tb.argU32(2);
+        uint32_t stackSz   = tb.argU32(3);
+        uint32_t options   = tb.argU32(4);
+        uint32_t outIdPtr  = tb.argU32(6);
+        uint32_t id = tb.nextThreadId_++;
+        PPCThread th;
+        th.id        = id;
+        uint32_t tvec = tb.resolveUPPToTVector(entryUpp);
+        if (!tvec && entryUpp != 0u && tb.mem_.read16(entryUpp) != 0xAAFEu) {
+            uint32_t code = tb.mem_.read32(entryUpp);
+            if (code >= 0x100u && (code & 3u) == 0u) tvec = entryUpp;
+        }
+        th.entryTvec = tvec;
+        th.param     = param;
+        th.state     = (options & 1u) ? 1u : 0u; // kNewSuspend -> kStoppedThreadState(1), else kReadyThreadState(0)
+        th.stackSize = stackSz ? stackSz : 32768u;
+        th.isMain    = false;
+        tb.threads_.push_back(th);
+        if (outIdPtr) tb.mem_.write32(outIdPtr, id);
+        tb.retI16(0);
+    });
+    reg("DisposeThread", [](PPCToolbox& tb) {
+        uint32_t id = tb.argU32(0);
+        for (auto it = tb.threads_.begin(); it != tb.threads_.end(); ++it) {
+            if (it->id == id && !it->isMain) {
+                tb.threads_.erase(it);
+                tb.retI16(0);
+                return;
+            }
+        }
+        tb.retI16(-618); // threadNotFoundErr
+    });
+    reg("YieldToAnyThread", [](PPCToolbox& tb) { ThreadHelper::yieldImpl(tb, 0u); });
+    reg("YieldToThread",    [](PPCToolbox& tb) { ThreadHelper::yieldImpl(tb, tb.argU32(0)); });
+    reg("GetCurrentThread", [](PPCToolbox& tb) {
+        if (tb.argU32(0)) tb.mem_.write32(tb.argU32(0), tb.currentThreadId_);
+        tb.retI16(0);
+    });
+    reg("SetThreadState", [](PPCToolbox& tb) {
+        uint32_t id = tb.argU32(0);
+        uint16_t st = tb.argU16(1);
+        for (auto& th : tb.threads_) {
+            if (th.id == id) { th.state = st; tb.retI16(0); return; }
+        }
+        tb.retI16(-618);
+    });
+    reg("GetThreadState", [](PPCToolbox& tb) {
+        uint32_t id = tb.argU32(0);
+        uint32_t outSt = tb.argU32(1);
+        for (const auto& th : tb.threads_) {
+            if (th.id == id) {
+                if (outSt) tb.mem_.write16(outSt, th.state);
+                tb.retI16(0);
+                return;
+            }
+        }
+        tb.retI16(-618);
+    });
+    reg("ThreadBeginCritical", [](PPCToolbox& tb) { ++tb.criticalDepth_; tb.retI16(0); });
+    reg("ThreadEndCritical",   [](PPCToolbox& tb) { if (tb.criticalDepth_ > 0) --tb.criticalDepth_; tb.retI16(0); });
+
+    // ---- QuickTime Movie Toolbox (QuickTimeLib / Movies.h) ----
+    reg("EnterMovies", [](PPCToolbox& tb) { tb.moviesEntered_ = true; tb.moviesLastErr_ = 0; tb.retI16(0); });
+    reg("ExitMovies",  [](PPCToolbox& tb) { tb.moviesEntered_ = false; tb.movies_.clear(); });
+    reg("NewMovie",    [](PPCToolbox& tb) {
+        uint32_t p = tb.mem_.newPtr(64u, true);
+        if (!p) { tb.moviesLastErr_ = -108; tb.moviesStickyErr_ = -108; tb.retU32(0u); return; }
+        PPCMovie m; m.ptr = p;
+        tb.movies_[p] = m;
+        tb.moviesLastErr_ = 0;
+        tb.retU32(p);
+    });
+    reg("DisposeMovie", [](PPCToolbox& tb) {
+        uint32_t m = tb.argU32(0);
+        if (m) { tb.movies_.erase(m); tb.mem_.disposePtr(m); }
+        tb.moviesLastErr_ = 0;
+    });
+    reg("MoviesTask", [](PPCToolbox& tb) {
+        uint32_t target = tb.argU32(0);
+        for (auto& kv : tb.movies_) {
+            if (target != 0u && kv.first != target) continue;
+            if (kv.second.playing) {
+                kv.second.curTime += 10;
+                if (kv.second.curTime >= kv.second.duration) {
+                    kv.second.curTime = kv.second.duration;
+                    kv.second.playing = false;
+                }
+            }
+        }
+        tb.moviesLastErr_ = 0;
+    });
+    reg("GetMoviesError",       [](PPCToolbox& tb) { tb.retI16(tb.moviesLastErr_); });
+    reg("GetMoviesStickyError", [](PPCToolbox& tb) { tb.retI16(tb.moviesStickyErr_); });
+    reg("ClearMoviesStickyError",[](PPCToolbox& tb){ tb.moviesStickyErr_ = 0; });
+    reg("StartMovie", [](PPCToolbox& tb) {
+        auto it = tb.movies_.find(tb.argU32(0));
+        if (it != tb.movies_.end()) it->second.playing = true;
+        tb.moviesLastErr_ = 0;
+    });
+    reg("StopMovie", [](PPCToolbox& tb) {
+        auto it = tb.movies_.find(tb.argU32(0));
+        if (it != tb.movies_.end()) it->second.playing = false;
+        tb.moviesLastErr_ = 0;
+    });
+    reg("IsMovieDone", [](PPCToolbox& tb) {
+        auto it = tb.movies_.find(tb.argU32(0));
+        bool done = (it == tb.movies_.end()) || (!it->second.playing && it->second.curTime >= it->second.duration);
+        tb.retBool(done);
+    });
+    reg("GetMovieDuration", [](PPCToolbox& tb) {
+        auto it = tb.movies_.find(tb.argU32(0));
+        tb.retI32(it != tb.movies_.end() ? it->second.duration : 0);
+    });
+    reg("GetMovieTimeScale", [](PPCToolbox& tb) {
+        auto it = tb.movies_.find(tb.argU32(0));
+        tb.retI32(it != tb.movies_.end() ? it->second.timeScale : 600);
+    });
+    reg("GetMovieTimeValue", [](PPCToolbox& tb) {
+        auto it = tb.movies_.find(tb.argU32(0));
+        tb.retI32(it != tb.movies_.end() ? it->second.curTime : 0);
+    });
+    reg("SetMovieTimeValue", [](PPCToolbox& tb) {
+        auto it = tb.movies_.find(tb.argU32(0));
+        if (it != tb.movies_.end()) it->second.curTime = std::clamp(tb.argI32(1), 0, it->second.duration);
+        tb.moviesLastErr_ = 0;
+    });
+    reg("GetMovieBox", [](PPCToolbox& tb) {
+        auto it = tb.movies_.find(tb.argU32(0));
+        if (tb.argU32(1)) tb.mem_.writeRect(tb.argU32(1), it != tb.movies_.end() ? it->second.box : MacRect{0, 0, 240, 320});
+    });
+    reg("SetMovieBox", [](PPCToolbox& tb) {
+        auto it = tb.movies_.find(tb.argU32(0));
+        if (it != tb.movies_.end() && tb.argU32(1)) it->second.box = tb.mem_.readRect(tb.argU32(1));
+    });
+    reg("SetMovieVolume", [](PPCToolbox& tb) {
+        auto it = tb.movies_.find(tb.argU32(0));
+        if (it != tb.movies_.end()) it->second.volume = tb.argI16(1);
+    });
+    reg("GetMovieVolume", [](PPCToolbox& tb) {
+        auto it = tb.movies_.find(tb.argU32(0));
+        tb.retI16(it != tb.movies_.end() ? it->second.volume : 256);
+    });
+
+    // ---- Balloon Help Manager (InterfaceLib / Balloons.h) ----
+    reg("HMGetBalloons",   [](PPCToolbox& tb) { tb.retBool(tb.balloonsEnabled_); });
+    reg("HMSetBalloons",   [](PPCToolbox& tb) {
+        tb.balloonsEnabled_ = tb.argBool(0);
+        if (!tb.balloonsEnabled_) tb.balloonShowing_ = false;
+        tb.retI16(0);
+    });
+    reg("HMIsBalloon",     [](PPCToolbox& tb) { tb.retBool(tb.balloonShowing_); });
+    reg("HMShowBalloon",   [](PPCToolbox& tb) { tb.balloonShowing_ = true;  tb.retI16(0); });
+    reg("HMRemoveBalloon", [](PPCToolbox& tb) { tb.balloonShowing_ = false; tb.retI16(0); });
+
+    // ---- Speech Manager (SpeechLib / SpeechSynthesis.h) ----
+    reg("SpeechManagerVersion", [](PPCToolbox& tb) { tb.retU32(0x01048000u); }); // Speech Mgr 1.4
+    reg("SpeakString", [](PPCToolbox& tb) {
+        tb.lastSpokenText_ = tb.mem_.readPString(tb.argU32(0));
+        tb.retI16(0);
+    });
+    reg("SpeechBusy", [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("NewSpeechChannel", [](PPCToolbox& tb) {
+        uint32_t outPtr = tb.argU32(1);
+        uint32_t ch = tb.mem_.newPtr(16u, true);
+        if (!ch) { tb.retI16(-108); return; }
+        tb.speechChannels_[ch] = true;
+        if (outPtr) tb.mem_.write32(outPtr, ch);
+        tb.retI16(0);
+    });
+    reg("DisposeSpeechChannel", [](PPCToolbox& tb) {
+        uint32_t ch = tb.argU32(0);
+        if (ch) { tb.speechChannels_.erase(ch); tb.mem_.disposePtr(ch); }
+        tb.retI16(0);
+    });
+    reg("SpeakText", [](PPCToolbox& tb) {
+        uint32_t buf = tb.argU32(1), len = std::min<uint32_t>(tb.argU32(2), 512u);
+        if (buf && len > 0u) {
+            tb.lastSpokenText_.assign(len, '\0');
+            tb.mem_.readBytes(buf, &tb.lastSpokenText_[0], len);
+        }
+        tb.retI16(0);
+    });
+    reg("StopSpeech", [](PPCToolbox& tb) { tb.retI16(0); });
 }
 
 // =========================================================================
@@ -9062,6 +9325,7 @@ void PPCToolbox::registerMixedModeHandlers() {
     const char* uppTypes[] = {
         "ModalFilter", "UserItem", "ControlAction", "AEEventHandler",
         "SndCallBack", "GrowZone", "DragGrayRgn", "MenuDef", "WindowDef",
+        "ThreadEntry", "ThreadSwitch", "ThreadTermination",
         "ControlDef", "Timer", "QDText", "QDRect", "QDBits", "ListSearch",
         "FileFilter", "DlgHook"
     };
@@ -9136,6 +9400,7 @@ struct PPCAsm {
     void lha(uint32_t d, int16_t off, uint32_t a)    { emit((42u << 26) | (d << 21) | (a << 16) | static_cast<uint16_t>(off)); }
     void stw(uint32_t s, int16_t off, uint32_t a)    { emit((36u << 26) | (s << 21) | (a << 16) | static_cast<uint16_t>(off)); }
     void stwu(uint32_t s, int16_t off, uint32_t a)   { emit((37u << 26) | (s << 21) | (a << 16) | static_cast<uint16_t>(off)); }
+    void sth(uint32_t s, int16_t off, uint32_t a)    { emit((44u << 26) | (s << 21) | (a << 16) | static_cast<uint16_t>(off)); }
     void stb(uint32_t s, int16_t off, uint32_t a)    { emit((38u << 26) | (s << 21) | (a << 16) | static_cast<uint16_t>(off)); }
     void stbx(uint32_t s, uint32_t a, uint32_t b)    { emit((31u << 26) | (s << 21) | (a << 16) | (b << 11) | (215u << 1)); }
     void lfd(uint32_t d, int16_t off, uint32_t a)    { emit((50u << 26) | (d << 21) | (a << 16) | static_cast<uint16_t>(off)); }
@@ -9146,6 +9411,8 @@ struct PPCAsm {
     void fdiv(uint32_t d, uint32_t a, uint32_t b)    { emit((63u << 26) | (d << 21) | (a << 16) | (b << 11) | (18u << 1)); }
     void fmadd(uint32_t d, uint32_t a, uint32_t c, uint32_t b) { emit((63u << 26) | (d << 21) | (a << 16) | (b << 11) | (c << 6) | (29u << 1)); }
     void fmr(uint32_t d, uint32_t b)                 { emit((63u << 26) | (d << 21) | (b << 11) | (72u << 1)); }
+    void fneg(uint32_t d, uint32_t b)                { emit((63u << 26) | (d << 21) | (b << 11) | (40u << 1)); }
+    void fctiwz(uint32_t d, uint32_t b)              { emit((63u << 26) | (d << 21) | (b << 11) | (15u << 1)); }
     void fcmpu(uint32_t crfD, uint32_t a, uint32_t b){ emit((63u << 26) | (crfD << 23) | (a << 16) | (b << 11) | (0u << 1)); }
     void cmpwi(uint32_t a, int16_t simm)             { emit((11u << 26) | (a << 16) | static_cast<uint16_t>(simm)); }
     void cmpw(uint32_t a, uint32_t b)                { emit((31u << 26) | (a << 16) | (b << 11)); }
@@ -11464,6 +11731,1043 @@ bool buildBouncePPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
 
     if (!a.resolve()) return false;
     return packageSimplePPCApp("Bounce (PPC)", a.code, data, imps, outDataFork, outRsrc);
+}
+
+// =========================================================================
+// Built-in Iconic 1994 Power Macintosh Flagship: Graphing Calculator (PPC)!
+// Genuine 32-bit Big-Endian PowerPC IEEE-754 FPU + MathLib 3D Shaded Surface
+// (Ripple z=sin(r)/r, Waves sin(x)*cos(y), Saddle (x^2-y^2)/2, 2D Plot)
+// with Painter's-order shaded facets, 3D axes, mouse-drag rotation & Auto-Spin!
+// =========================================================================
+bool buildGraphingCalcPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc) {
+    const std::vector<std::pair<const char*, uint8_t>> imps = {
+        {"InitGraf",       kPEFTVectorSymbol}, // 0
+        {"InitFonts",      kPEFTVectorSymbol}, // 1
+        {"InitWindows",    kPEFTVectorSymbol}, // 2
+        {"InitMenus",      kPEFTVectorSymbol}, // 3
+        {"InitCursor",     kPEFTVectorSymbol}, // 4
+        {"NewMenu",        kPEFTVectorSymbol}, // 5
+        {"AppendMenu",     kPEFTVectorSymbol}, // 6
+        {"InsertMenu",     kPEFTVectorSymbol}, // 7
+        {"DrawMenuBar",    kPEFTVectorSymbol}, // 8
+        {"MenuSelect",     kPEFTVectorSymbol}, // 9
+        {"MenuKey",        kPEFTVectorSymbol}, // 10
+        {"HiliteMenu",     kPEFTVectorSymbol}, // 11
+        {"NewCWindow",     kPEFTVectorSymbol}, // 12
+        {"SetPort",        kPEFTVectorSymbol}, // 13
+        {"SetRect",        kPEFTVectorSymbol}, // 14
+        {"EraseRect",      kPEFTVectorSymbol}, // 15
+        {"PaintRect",      kPEFTVectorSymbol}, // 16
+        {"FrameRect",      kPEFTVectorSymbol}, // 17
+        {"PaintRoundRect", kPEFTVectorSymbol}, // 18
+        {"FrameRoundRect", kPEFTVectorSymbol}, // 19
+        {"MoveTo",         kPEFTVectorSymbol}, // 20
+        {"LineTo",         kPEFTVectorSymbol}, // 21
+        {"PenSize",        kPEFTVectorSymbol}, // 22
+        {"RGBForeColor",   kPEFTVectorSymbol}, // 23
+        {"TextFont",       kPEFTVectorSymbol}, // 24
+        {"TextSize",       kPEFTVectorSymbol}, // 25
+        {"DrawString",     kPEFTVectorSymbol}, // 26
+        {"PaintPoly",      kPEFTVectorSymbol}, // 27
+        {"FramePoly",      kPEFTVectorSymbol}, // 28
+        {"NewPtr",         kPEFTVectorSymbol}, // 29
+        {"NewHandle",      kPEFTVectorSymbol}, // 30
+        {"WaitNextEvent",  kPEFTVectorSymbol}, // 31
+        {"BeginUpdate",    kPEFTVectorSymbol}, // 32
+        {"EndUpdate",      kPEFTVectorSymbol}, // 33
+        {"FindWindow",     kPEFTVectorSymbol}, // 34
+        {"GlobalToLocal",  kPEFTVectorSymbol}, // 35
+        {"DragWindow",     kPEFTVectorSymbol}, // 36
+        {"TrackGoAway",    kPEFTVectorSymbol}, // 37
+        {"TrackBox",       kPEFTVectorSymbol}, // 38
+        {"ZoomWindow",     kPEFTVectorSymbol}, // 39
+        {"GetMouse",       kPEFTVectorSymbol}, // 40
+        {"Button",         kPEFTVectorSymbol}, // 41
+        {"ExitToShell",    kPEFTVectorSymbol}, // 42
+        {"sin",            kPEFTVectorSymbol}, // 43
+        {"cos",            kPEFTVectorSymbol}, // 44
+        {"sqrt",           kPEFTVectorSymbol}, // 45
+        {"exp",            kPEFTVectorSymbol}, // 46
+        {"sprintf",        kPEFTVectorSymbol}, // 47
+        {"strlen",         kPEFTVectorSymbol}, // 48
+        {"Microseconds",   kPEFTVectorSymbol}, // 49
+        {"qd",             kPEFDataSymbol},    // 50
+    };
+    auto impOff = [](int idx) -> int16_t { return static_cast<int16_t>(8 + idx * 4); };
+
+    constexpr int16_t kGridN     = 20;   // 20x20 = 400 shaded 3D quads, 21x21 = 441 vertices!
+    constexpr int16_t kVtxStride = 21;
+    constexpr int16_t kToolbarH  = 32;
+    constexpr int16_t kStatusH   = 22;
+
+    // RTOC Data Layout (all doubles 8-byte aligned; fits comfortably in <2.2 KB)
+    constexpr int16_t kYawOff         = 224;
+    constexpr int16_t kPitchOff       = 232;
+    constexpr int16_t kCosYOff        = 240;
+    constexpr int16_t kSinYOff        = 248;
+    constexpr int16_t kCosPOff        = 256;
+    constexpr int16_t kSinPOff        = 264;
+    constexpr int16_t kCenterXOff     = 272;
+    constexpr int16_t kCenterYOff     = 280;
+    constexpr int16_t kFocalOff       = 288;
+    constexpr int16_t kSpinStepOff    = 296;
+    constexpr int16_t kDragScaleXOff  = 304;
+    constexpr int16_t kDragScaleYOff  = 312;
+    constexpr int16_t kPitchMinOff    = 320;
+    constexpr int16_t kPitchMaxOff    = 328;
+    constexpr int16_t kRadToDegOff    = 336;
+    constexpr int16_t kTwoPiOff       = 344;
+    constexpr int16_t kZeroOff        = 352;
+    constexpr int16_t kHalfOff        = 360;
+    constexpr int16_t kQuarterOff     = 368;
+    constexpr int16_t kCamDistOff     = 376;
+    constexpr int16_t kDomainMinOff   = 384;
+    constexpr int16_t kDomainStepOff  = 392;
+    constexpr int16_t kEpsOff         = 400;
+    constexpr int16_t kRippleAmpOff   = 408;
+    constexpr int16_t kWaveFreqOff    = 416;
+    constexpr int16_t kWaveAmpOff     = 424;
+    constexpr int16_t kSaddleScaleOff = 432;
+    constexpr int16_t kColorBiasOff   = 440;
+    constexpr int16_t kColorScaleOff  = 448;
+    constexpr int16_t kLightScaleOff  = 456;
+    constexpr int16_t kPlotMinXOff    = 464;
+    constexpr int16_t kPlotStepXOff   = 472;
+    constexpr int16_t kThreeOff       = 480;
+    constexpr int16_t kPlotAmpYOff    = 488;
+    constexpr int16_t kPlotScaleXOff  = 496;
+    constexpr int16_t kIntBiasOff     = 504;
+    constexpr int16_t kIntTmpOff      = 512;
+    constexpr int16_t kFctTmpOff      = 520;
+    constexpr int16_t kAxisLenOff     = 528;
+    constexpr int16_t kAxisZLenOff    = 536;
+    constexpr int16_t kInitYawOff     = 544;
+    constexpr int16_t kInitPitchOff   = 552;
+    constexpr int16_t kFocalScaleOff  = 560;
+    constexpr int16_t kNudgeYawOff    = 568;
+    constexpr int16_t kNudgePitchOff  = 576;
+
+    constexpr int16_t kEvtOff         = 592; // 16B
+    constexpr int16_t kRectOff        = 608; // 8B
+    constexpr int16_t kPtOff          = 616; // 4B
+    constexpr int16_t kHitWinOff      = 620; // 4B
+    constexpr int16_t kT0Off          = 624; // 8B
+    constexpr int16_t kT1Off          = 632; // 8B
+    constexpr int16_t kLastDragXOff   = 640; // 4B
+    constexpr int16_t kLastDragYOff   = 644; // 4B
+    constexpr int16_t kAxisOriginOff  = 648; // 4B packed Point
+    constexpr int16_t kIxStartOff     = 652; // 4B
+    constexpr int16_t kIxStepOff      = 656; // 4B
+    constexpr int16_t kIyStartOff     = 660; // 4B
+    constexpr int16_t kIyStepOff      = 664; // 4B
+    constexpr int16_t kHudBufOff      = 672; // 128B Pascal string
+    constexpr int16_t kPalOff         = 800; // 64 x 8B = 512B smooth height+lighting gradient
+
+    constexpr int16_t kColBgOff        = 1312;
+    constexpr int16_t kColToolbarOff   = 1320;
+    constexpr int16_t kColWireOff      = 1328;
+    constexpr int16_t kColBtnActiveOff = 1336;
+    constexpr int16_t kColWhiteOff     = 1344;
+    constexpr int16_t kColBlackOff     = 1352;
+    constexpr int16_t kColGridOff      = 1360;
+    constexpr int16_t kColAxisXOff     = 1368;
+    constexpr int16_t kColAxisYOff     = 1376;
+    constexpr int16_t kColAxisZOff     = 1384;
+    constexpr int16_t kColCurve2DOff   = 1392;
+    constexpr int16_t kColBtnFillOff   = 1400;
+    constexpr int16_t kColHairlineOff  = 1408;
+
+    std::vector<uint8_t> data(1416, 0);
+    auto putDouble = [&](int16_t off, double v) {
+        uint64_t b = 0; std::memcpy(&b, &v, 8);
+        for (int i = 0; i < 8; ++i) {
+            data[static_cast<size_t>(off + i)] = static_cast<uint8_t>((b >> (56 - i * 8)) & 0xFFu);
+        }
+    };
+    auto putU32 = [&](int16_t off, uint32_t v) {
+        data[static_cast<size_t>(off + 0)] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        data[static_cast<size_t>(off + 1)] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        data[static_cast<size_t>(off + 2)] = static_cast<uint8_t>((v >> 8)  & 0xFFu);
+        data[static_cast<size_t>(off + 3)] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto putRGB = [&](int16_t off, uint8_t r, uint8_t g, uint8_t b) {
+        uint16_t r16 = static_cast<uint16_t>(r * 257u);
+        uint16_t g16 = static_cast<uint16_t>(g * 257u);
+        uint16_t b16 = static_cast<uint16_t>(b * 257u);
+        data[static_cast<size_t>(off + 0)] = static_cast<uint8_t>(r16 >> 8);
+        data[static_cast<size_t>(off + 1)] = static_cast<uint8_t>(r16 & 0xFFu);
+        data[static_cast<size_t>(off + 2)] = static_cast<uint8_t>(g16 >> 8);
+        data[static_cast<size_t>(off + 3)] = static_cast<uint8_t>(g16 & 0xFFu);
+        data[static_cast<size_t>(off + 4)] = static_cast<uint8_t>(b16 >> 8);
+        data[static_cast<size_t>(off + 5)] = static_cast<uint8_t>(b16 & 0xFFu);
+    };
+
+    putDouble(kYawOff,         0.62);
+    putDouble(kPitchOff,       0.48);
+    putDouble(kInitYawOff,     0.62);
+    putDouble(kInitPitchOff,   0.48);
+    putDouble(kSpinStepOff,    0.045);
+    putDouble(kDragScaleXOff,  0.014);
+    putDouble(kDragScaleYOff,  0.011);
+    putDouble(kPitchMinOff,    0.14);
+    putDouble(kPitchMaxOff,    1.36);
+    putDouble(kRadToDegOff,    57.29577951308232);
+    putDouble(kTwoPiOff,       6.283185307179586);
+    putDouble(kZeroOff,        0.0);
+    putDouble(kHalfOff,        0.5);
+    putDouble(kQuarterOff,     0.25);
+    putDouble(kCamDistOff,     18.5);
+    putDouble(kDomainMinOff,  -6.5);
+    putDouble(kDomainStepOff,  13.0 / static_cast<double>(kGridN));
+    putDouble(kEpsOff,         0.0001);
+    putDouble(kRippleAmpOff,   3.2);
+    putDouble(kWaveFreqOff,    0.58);
+    putDouble(kWaveAmpOff,     1.8);
+    putDouble(kSaddleScaleOff, 0.056);
+    putDouble(kColorBiasOff,   24.0);
+    putDouble(kColorScaleOff,  13.5);
+    putDouble(kLightScaleOff,  0.55);
+    putDouble(kPlotMinXOff,   -6.283185307179586);
+    putDouble(kPlotStepXOff,   12.566370614359172 / 220.0);
+    putDouble(kThreeOff,       3.0);
+    putDouble(kPlotAmpYOff,    105.0);
+    putDouble(kPlotScaleXOff,  46.0);
+    putDouble(kAxisLenOff,     8.4);
+    putDouble(kAxisZLenOff,    4.6);
+    putDouble(kFocalScaleOff,  1.04);
+    putDouble(kNudgeYawOff,    0.12);
+    putDouble(kNudgePitchOff,  0.08);
+    putU32(kIntBiasOff + 0, 0x43300000u);
+    putU32(kIntBiasOff + 4, 0x80000000u);
+    putU32(kIntTmpOff + 0,  0x43300000u);
+
+    // Populate 64-entry vibrant PowerMac NuCalc elevation+lighting gradient palette!
+    struct Stop { double t; uint8_t r, g, b; };
+    const Stop stops[] = {
+        {0.00,  22,  34, 122}, // Deep midnight royal indigo (low troughs)
+        {0.20,  28, 108, 214}, // Electric sapphire blue
+        {0.40,  24, 194, 208}, // Luminous cyan-teal
+        {0.58,  52, 218, 118}, // Crisp emerald green
+        {0.75, 246, 206,  38}, // Warm goldenrod
+        {0.90, 252,  98,  42}, // Vivid coral-vermilion
+        {1.00, 255, 224, 244}, // Specular radiant peak highlight
+    };
+    for (int i = 0; i < 64; ++i) {
+        double t = static_cast<double>(i) / 63.0;
+        size_t s = 0;
+        while (s + 2 < sizeof(stops) / sizeof(stops[0]) && t > stops[s + 1].t) ++s;
+        double f = (t - stops[s].t) / std::max(1e-6, stops[s + 1].t - stops[s].t);
+        f = std::clamp(f, 0.0, 1.0);
+        uint8_t r = static_cast<uint8_t>(std::round(stops[s].r + (stops[s + 1].r - stops[s].r) * f));
+        uint8_t g = static_cast<uint8_t>(std::round(stops[s].g + (stops[s + 1].g - stops[s].g) * f));
+        uint8_t b = static_cast<uint8_t>(std::round(stops[s].b + (stops[s + 1].b - stops[s].b) * f));
+        putRGB(static_cast<int16_t>(kPalOff + i * 8), r, g, b);
+    }
+
+    putRGB(kColBgOff,         16,  22,  38);
+    putRGB(kColToolbarOff,   234, 234, 238);
+    putRGB(kColWireOff,       18,  28,  48);
+    putRGB(kColBtnActiveOff,  36,  98, 206);
+    putRGB(kColWhiteOff,     255, 255, 255);
+    putRGB(kColBlackOff,       0,   0,   0);
+    putRGB(kColGridOff,       38,  54,  84);
+    putRGB(kColAxisXOff,     112, 184, 255);
+    putRGB(kColAxisYOff,      96, 236, 168);
+    putRGB(kColAxisZOff,     255, 218,  92);
+    putRGB(kColCurve2DOff,    56, 240, 255);
+    putRGB(kColBtnFillOff,   250, 250, 252);
+    putRGB(kColHairlineOff,  120, 124, 134);
+
+    auto addPStr = [&](const std::string& s) -> int16_t {
+        int16_t off = static_cast<int16_t>(data.size());
+        size_t n = std::min<size_t>(s.size(), 255);
+        data.push_back(static_cast<uint8_t>(n));
+        data.insert(data.end(), s.begin(), s.begin() + static_cast<ptrdiff_t>(n));
+        data.push_back(0);
+        while (data.size() & 3u) data.push_back(0);
+        return off;
+    };
+    auto addCStr = [&](const std::string& s) -> int16_t {
+        int16_t off = static_cast<int16_t>(data.size());
+        data.insert(data.end(), s.begin(), s.end());
+        data.push_back(0);
+        while (data.size() & 3u) data.push_back(0);
+        return off;
+    };
+
+    int16_t sTitle    = addPStr("Graphing Calculator (PowerPC 3D FPU)");
+    int16_t sMApple   = addPStr("\x14");
+    int16_t sMAppleIt = addPStr("About Graphing Calculator (PPC)...");
+    int16_t sMFile    = addPStr("File");
+    int16_t sMFileIt  = addPStr("Reset View/R;-;Quit/Q");
+    int16_t sMEq      = addPStr("Equation");
+    int16_t sMEqIt    = addPStr("Ripple: z=sin(r)/r/1;Waves: sin(x)*cos(y)/2;Saddle: (x^2-y^2)/2/3;2D Plot: sin(x)+0.5cos(3x)/4");
+    int16_t sMView    = addPStr("View");
+    int16_t sMViewIt  = addPStr("Toggle Auto-Spin/S;Reset Angles/R");
+
+    int16_t sBRipple  = addPStr("1:Ripple");
+    int16_t sBWaves   = addPStr("2:Waves");
+    int16_t sBSaddle  = addPStr("3:Saddle");
+    int16_t sB2D      = addPStr("4:2D Plot");
+    int16_t sBSpin    = addPStr("Spin");
+    int16_t sBReset   = addPStr("Reset");
+    int16_t sAxisX    = addPStr("X");
+    int16_t sAxisY    = addPStr("Y");
+    int16_t sAxisZ    = addPStr("Z");
+    int16_t sPlotLbl  = addPStr("2D Plot: y = sin(x) + 0.5*cos(3x)");
+
+    int16_t cEq0      = addCStr("z = sin(r)/r");
+    int16_t cEq1      = addCStr("z = sin(x)*cos(y)");
+    int16_t cEq2      = addCStr("z = (x^2 - y^2)/2");
+    int16_t cEq3      = addCStr("y = sin(x) + 0.5*cos(3x)");
+    int16_t cOn       = addCStr("ON");
+    int16_t cOff      = addCStr("OFF");
+    int16_t cHudFmt   = addCStr("%s  |  Yaw:%d deg  Pitch:%d deg  |  Spin:%s  |  %dms (%d FPS)  |  Drag to Rotate");
+
+    // Emit genuine 32-bit Big-Endian PowerPC FPU + QuickDraw code!
+    // Non-volatile register map:
+    //   r16 = dragging (0/1), r17 = autoSpin (0/1), r18 = eqMode (0..3)
+    //   r19 = vtxBase (441 * 16B on heap), r20 = winPtr, r21 = winW, r22 = winH
+    //   r23 = qdBase, r24 = polyH (reusable 30B Polygon Handle)
+    PPCAsm a;
+    a.mflr(0);
+    a.stw(0, 8, 1);
+    a.stwu(1, -128, 1);
+
+    // Helper: signed 32-bit int in reg `rIn` -> IEEE-754 double in `fOut` (uses scratch `rTmp`, `fBias`)
+    auto emitIntToDouble = [&](uint32_t fOut, uint32_t rIn, uint32_t rTmp, uint32_t fBias) {
+        a.xoris(rTmp, rIn, 0x8000u);
+        a.stw(rTmp, static_cast<int16_t>(kIntTmpOff + 4), 2);
+        a.lfd(fOut, kIntTmpOff, 2);
+        a.fsub(fOut, fOut, fBias);
+    };
+    // Helper: IEEE-754 double in `fIn` -> signed 32-bit int in `rOut` via genuine PPC `fctiwz`!
+    auto emitDoubleToInt = [&](uint32_t rOut, uint32_t fIn, uint32_t fTmp) {
+        a.fctiwz(fTmp, fIn);
+        a.stfd(fTmp, kFctTmpOff, 2);
+        a.lwz(rOut, static_cast<int16_t>(kFctTmpOff + 4), 2);
+    };
+
+    // Toolbox Init
+    a.lwz(23, impOff(50), 2); // qdBase
+    a.addi(3, 23, 202);
+    a.callTVector(impOff(0)); // InitGraf
+    a.callTVector(impOff(1)); // InitFonts
+    a.callTVector(impOff(2)); // InitWindows
+    a.callTVector(impOff(3)); // InitMenus
+    a.callTVector(impOff(4)); // InitCursor
+
+    auto addMenu = [&](int16_t id, int16_t titleOff, int16_t itemsOff) {
+        a.li(3, id); a.addi(4, 2, titleOff); a.callTVector(impOff(5));
+        a.mr(29, 3);
+        a.addi(4, 2, itemsOff); a.callTVector(impOff(6));
+        a.mr(3, 29); a.li(4, 0); a.callTVector(impOff(7));
+    };
+    addMenu(128, sMApple, sMAppleIt);
+    addMenu(129, sMFile,  sMFileIt);
+    addMenu(130, sMEq,    sMEqIt);
+    addMenu(131, sMView,  sMViewIt);
+    a.callTVector(impOff(8)); // DrawMenuBar
+
+    // Allocate vertex buffer (441 * 16 = 7056 -> 7168 B) and reusable 5-point Polygon Handle (30 B)
+    a.li(3, 7168); a.callTVector(impOff(29)); // NewPtr
+    a.mr(19, 3);
+    a.li(3, 30);   a.callTVector(impOff(30)); // NewHandle
+    a.mr(24, 3);
+
+    // Compute centered window geometry from qd.screenBits.bounds
+    a.lha(29, 92, 23); // screenW
+    a.lha(30, 90, 23); // screenH
+    a.addi(21, 29, -40);
+    a.addi(22, 30, -64);
+    a.cmpwi(21, 760); a.ble("gc_w_ok"); a.li(21, 760); a.label("gc_w_ok");
+    a.cmpwi(22, 540); a.ble("gc_h_ok"); a.li(22, 540); a.label("gc_h_ok");
+
+    a.subf(3, 21, 29); a.srwi(3, 3, 1); // left = (screenW - winW)/2
+    a.mr(4, 3);
+    a.li(5, 44);
+    a.add(6, 3, 21);
+    a.addi(7, 22, 44);
+    a.addi(3, 2, kRectOff);
+    a.callTVector(impOff(14)); // SetRect
+
+    a.li(3, 0); a.addi(4, 2, kRectOff); a.addi(5, 2, sTitle);
+    a.li(6, 1); a.li(7, 8); a.li(8, -1); a.li(9, 1); a.li(10, 0);
+    a.callTVector(impOff(12)); // NewCWindow
+    a.mr(20, 3);
+    a.callTVector(impOff(13)); // SetPort(winPtr)
+
+    // Initialize reusable Polygon header: size = 30, bbox = {0, 0, winH, winW}
+    a.lwz(3, 0, 24); // *polyH
+    a.li(4, 30); a.sth(4, 0, 3);
+    a.li(4, 0);  a.sth(4, 2, 3); a.sth(4, 4, 3);
+    a.sth(22, 6, 3); a.sth(21, 8, 3);
+
+    a.li(16, 0); // dragging = 0
+    a.li(17, 1); // autoSpin = 1 (live smooth rotation!)
+    a.li(18, 0); // eqMode = 0 (Ripple: z = sin(r)/r)
+
+    // =========================================================================
+    // RENDER FRAME (3D Shaded Heightfield OR 2D Plot + Chrome + HUD)
+    // =========================================================================
+    a.label("render_frame");
+    a.addi(3, 2, kT0Off); a.callTVector(impOff(49)); // Microseconds(&t0)
+    a.mr(3, 20); a.callTVector(impOff(13));          // SetPort(winPtr)
+
+    // Compute dynamic centerX = winW / 2, centerY = kToolbarH + (winH - kToolbarH - kStatusH)/2 + 12,
+    // focal = (winH - kToolbarH - kStatusH) * 1.22
+    a.lfd(28, kIntBiasOff, 2);
+    a.srwi(3, 21, 1);
+    emitIntToDouble(14, 3, 4, 28);
+    a.stfd(14, kCenterXOff, 2);
+
+    a.addi(3, 22, static_cast<int16_t>(-(kToolbarH + kStatusH))); // vpH
+    a.srwi(4, 3, 1);
+    a.addi(4, 4, static_cast<int16_t>(kToolbarH - 6));
+    emitIntToDouble(15, 4, 5, 28);
+    a.stfd(15, kCenterYOff, 2);
+
+    emitIntToDouble(16, 3, 5, 28);
+    a.lfd(17, kFocalScaleOff, 2);
+    a.fmul(16, 16, 17);
+    a.stfd(16, kFocalOff, 2);
+
+    // Clear dark workstation viewport (0, kToolbarH, winW, winH - kStatusH)
+    a.addi(3, 2, kColBgOff); a.callTVector(impOff(23)); // RGBForeColor(bg)
+    a.addi(3, 2, kRectOff); a.li(4, 0); a.li(5, kToolbarH); a.mr(6, 21); a.addi(7, 22, -kStatusH);
+    a.callTVector(impOff(14));
+    a.addi(3, 2, kRectOff); a.callTVector(impOff(16)); // PaintRect
+
+    // Branch to 2D Plot if eqMode == 3
+    a.cmpwi(18, 3);
+    a.beq("render_2d_plot");
+
+    // ---- 3D TRIG PRECOMPUTATION via MathLib sin() & cos() ----
+    a.lfd(1, kYawOff, 2);   a.callTVector(impOff(44)); a.stfd(1, kCosYOff, 2); // cos(yaw)
+    a.lfd(1, kYawOff, 2);   a.callTVector(impOff(43)); a.stfd(1, kSinYOff, 2); // sin(yaw)
+    a.lfd(1, kPitchOff, 2); a.callTVector(impOff(44)); a.stfd(1, kCosPOff, 2); // cos(pitch)
+    a.lfd(1, kPitchOff, 2); a.callTVector(impOff(43)); a.stfd(1, kSinPOff, 2); // sin(pitch)
+
+    // Helper lambda to project 3D point (fX, fY, fZ) into packed Mac Point (rSx, rSy) using non-volatile FPRs:
+    // Requires: f14=cosY, f15=sinY, f16=cosP, f17=sinP, f18=centerX, f19=centerY, f20=focal, f21=camDist
+    auto emitProject3D = [&](uint32_t fX, uint32_t fY, uint32_t fZ, uint32_t rOutX, uint32_t rOutY) {
+        // rx = x*cosY - y*sinY
+        a.fmul(6, fX, 14);
+        a.fmul(7, fY, 15);
+        a.fsub(6, 6, 7);        // f6 = rx
+        // ry = x*sinY + y*cosY
+        a.fmul(7, fX, 15);
+        a.fmadd(7, fY, 14, 7);  // f7 = ry
+        // depth = ry*cosP - z*sinP
+        a.fmul(8, 7, 16);
+        a.fmul(9, fZ, 17);
+        a.fsub(8, 8, 9);        // f8 = depth
+        // sy3d = z*cosP + ry*sinP
+        a.fmul(9, fZ, 16);
+        a.fmadd(9, 7, 17, 9);   // f9 = sy3d
+        // persp = focal / (camDist + depth)
+        a.fadd(10, 21, 8);
+        a.fdiv(10, 20, 10);     // f10 = persp
+        // sx = centerX + rx * persp; sy = centerY - sy3d * persp
+        a.fmadd(11, 6, 10, 18); // f11 = sx
+        a.fmul(12, 9, 10);
+        a.fsub(12, 19, 12);     // f12 = sy
+        emitDoubleToInt(rOutX, 11, 13);
+        emitDoubleToInt(rOutY, 12, 13);
+    };
+
+    // Load projection constants into non-volatile FPRs f14..f21
+    a.lfd(14, kCosYOff,    2);
+    a.lfd(15, kSinYOff,    2);
+    a.lfd(16, kCosPOff,    2);
+    a.lfd(17, kSinPOff,    2);
+    a.lfd(18, kCenterXOff, 2);
+    a.lfd(19, kCenterYOff, 2);
+    a.lfd(20, kFocalOff,   2);
+    a.lfd(21, kCamDistOff, 2);
+
+    // Draw projected 3D coordinate axes (Origin -> +X, +Y, +Z) cleanly behind/around surface!
+    a.lfd(2, kZeroOff, 2);
+    emitProject3D(2, 2, 2, 25, 26); // Origin -> (r25=ox, r26=oy)
+    a.sth(26, kAxisOriginOff + 0, 2);
+    a.sth(25, kAxisOriginOff + 2, 2);
+    a.li(3, 3); a.callTVector(impOff(24));  // Geneva
+    a.li(3, 12); a.callTVector(impOff(25));
+
+    auto drawAxis = [&](int16_t colOff, int16_t lblOff, int axisKind) {
+        a.lfd(2, kZeroOff, 2);
+        a.lfd(3, kZeroOff, 2);
+        a.lfd(4, kZeroOff, 2);
+        if (axisKind == 0) a.lfd(2, kAxisLenOff,  2);
+        if (axisKind == 1) a.lfd(3, kAxisLenOff,  2);
+        if (axisKind == 2) a.lfd(4, kAxisZLenOff, 2);
+        emitProject3D(2, 3, 4, 27, 28);
+        a.addi(3, 2, colOff); a.callTVector(impOff(23));
+        a.lha(3, kAxisOriginOff + 2, 2); a.lha(4, kAxisOriginOff + 0, 2);
+        a.callTVector(impOff(20)); // MoveTo(ox, oy)
+        a.mr(3, 27); a.mr(4, 28);
+        a.callTVector(impOff(21)); // LineTo(ax, ay)
+        a.addi(3, 27, 3); a.addi(4, 28, 3);
+        a.callTVector(impOff(20));
+        a.addi(3, 2, lblOff); a.callTVector(impOff(26)); // DrawString("X"/"Y"/"Z")
+    };
+    drawAxis(kColAxisXOff, sAxisX, 0);
+    drawAxis(kColAxisYOff, sAxisY, 1);
+    drawAxis(kColAxisZOff, sAxisZ, 2);
+
+    // ---- VERTEX EVALUATION & 3D PROJECTION LOOP (21 x 21 = 441 vertices) ----
+    // f22 = x, f23 = y, f24 = domainMin, f25 = domainStep
+    a.lfd(24, kDomainMinOff,  2);
+    a.lfd(25, kDomainStepOff, 2);
+    a.mr(27, 19);         // r27 = write ptr into vtxBase
+    a.fmr(23, 24);        // f23 = y = -6.5
+    a.li(25, 0);          // r25 = iy (0..20)
+
+    a.label("vtx_y_loop");
+    a.fmr(22, 24);        // f22 = x = -6.5
+    a.li(26, 0);          // r26 = ix (0..20)
+
+    a.label("vtx_x_loop");
+    a.cmpwi(18, 0); a.beq("eval_ripple");
+    a.cmpwi(18, 1); a.beq("eval_waves");
+    // Eq 2: Saddle z = (x^2 - y^2) * 0.056
+    a.fmul(2, 22, 22);
+    a.fmul(3, 23, 23);
+    a.fsub(2, 2, 3);
+    a.lfd(3, kSaddleScaleOff, 2);
+    a.fmul(26, 2, 3); // f26 = z
+    a.b("eval_done");
+
+    a.label("eval_ripple");
+    // Eq 0: Ripple z = 3.2 * sin(r) / r, r = sqrt(x^2 + y^2 + 0.0001)
+    a.fmul(2, 22, 22);
+    a.fmadd(2, 23, 23, 2);
+    a.lfd(3, kEpsOff, 2);
+    a.fadd(1, 2, 3);
+    a.callTVector(impOff(45)); // f1 = sqrt(x^2+y^2+eps)
+    a.fmr(27, 1);              // f27 = r (non-volatile across sin!)
+    a.callTVector(impOff(43)); // f1 = sin(r)
+    a.fdiv(2, 1, 27);
+    a.lfd(3, kRippleAmpOff, 2);
+    a.fmul(26, 2, 3);          // f26 = z
+    a.b("eval_done");
+
+    a.label("eval_waves");
+    // Eq 1: Waves z = 1.8 * sin(x * 0.58) * cos(y * 0.58)
+    a.lfd(2, kWaveFreqOff, 2);
+    a.fmul(1, 22, 2);
+    a.callTVector(impOff(43)); // f1 = sin(x*0.58)
+    a.fmr(27, 1);
+    a.lfd(2, kWaveFreqOff, 2);
+    a.fmul(1, 23, 2);
+    a.callTVector(impOff(44)); // f1 = cos(y*0.58)
+    a.fmul(2, 27, 1);
+    a.lfd(3, kWaveAmpOff, 2);
+    a.fmul(26, 2, 3);          // f26 = z
+
+    a.label("eval_done");
+    // Project (f22=x, f23=y, f26=z) -> (r28=sx, r29=sy) & store packed Point + double z!
+    emitProject3D(22, 23, 26, 28, 29);
+    a.sth(29, 0, 27);   // Point.v = sy
+    a.sth(28, 2, 27);   // Point.h = sx
+    a.stfd(26, 8, 27);  // z (double)
+    a.addi(27, 27, 16);
+
+    a.fadd(22, 22, 25); // x += step
+    a.addi(26, 26, 1);
+    a.cmpwi(26, kVtxStride);
+    a.blt("vtx_x_loop");
+
+    a.fadd(23, 23, 25); // y += step
+    a.addi(25, 25, 1);
+    a.cmpwi(25, kVtxStride);
+    a.blt("vtx_y_loop");
+
+    // ---- EXACT BACK-TO-FRONT PAINTER'S ORDER QUAD RENDERING (20 x 20 = 400 FACETS) ----
+    // Larger x*sinY + y*cosY is farther -> paint farthest quads first!
+    a.lfd(1, kZeroOff, 2);
+    a.fcmpu(0, 15, 1); // sinY >= 0?
+    a.blt("ix_asc");
+    a.li(3, kGridN - 1); a.li(4, -1); a.b("ix_set");
+    a.label("ix_asc");
+    a.li(3, 0);          a.li(4, 1);
+    a.label("ix_set");
+    a.stw(3, kIxStartOff, 2);
+    a.stw(4, kIxStepOff,  2);
+
+    a.fcmpu(0, 14, 1); // cosY >= 0?
+    a.blt("iy_asc");
+    a.li(3, kGridN - 1); a.li(4, -1); a.b("iy_set");
+    a.label("iy_asc");
+    a.li(3, 0);          a.li(4, 1);
+    a.label("iy_set");
+    a.stw(3, kIyStartOff, 2);
+    a.stw(4, kIyStepOff,  2);
+
+    // Load shading constants into f22..f25
+    a.lfd(22, kQuarterOff,    2);
+    a.lfd(23, kColorBiasOff,  2);
+    a.lfd(24, kColorScaleOff, 2);
+    a.lfd(25, kLightScaleOff, 2);
+
+    a.lwz(25, kIyStartOff, 2); // r25 = iy
+    a.li(27, kGridN);          // r27 = outer count
+
+    a.label("quad_y_loop");
+    a.lwz(26, kIxStartOff, 2); // r26 = ix
+    a.li(28, kGridN);          // r28 = inner count
+
+    a.label("quad_x_loop");
+    // Base vertex offset: (iy * 21 + ix) * 16 -> r29 = &vtx(ix, iy)
+    a.mulli(3, 25, kVtxStride);
+    a.add(3, 3, 26);
+    a.slwi(3, 3, 4);
+    a.add(29, 19, 3); // r29 = p00; p10 = r29+16; p01 = r29+336; p11 = r29+352 (21*16 = 336!)
+
+    // Copy 4 projected Mac Points into reusable Polygon handle (*r24)
+    a.lwz(3, 0, 24);        // r3 = *polyH
+    a.lwz(4,   0, 29);      // p00
+    a.lwz(5,  16, 29);      // p10
+    a.lwz(6, 352, 29);      // p11
+    a.lwz(7, 336, 29);      // p01
+    a.stw(4, 10, 3);
+    a.stw(5, 14, 3);
+    a.stw(6, 18, 3);
+    a.stw(7, 22, 3);
+    a.stw(4, 26, 3);        // close back to p00
+
+    // Compute height + directional slope shading -> palette index [0..63]
+    a.lfd(2,   8, 29);      // z00
+    a.lfd(3,  24, 29);      // z10
+    a.lfd(4, 360, 29);      // z11
+    a.lfd(5, 344, 29);      // z01
+    a.fadd(6, 2, 3);
+    a.fadd(7, 4, 5);
+    a.fadd(6, 6, 7);
+    a.fmul(6, 6, 22);       // zAvg = (z00+z10+z11+z01)*0.25
+    a.fsub(7, 3, 2);        // dx = z10 - z00
+    a.fsub(8, 5, 2);        // dy = z01 - z00
+    a.fsub(7, 7, 8);        // directional light term = dx - dy
+    a.fmadd(6, 7, 25, 6);   // shade = zAvg + 0.55*(dx - dy)
+    a.fmadd(6, 6, 24, 23);  // idx = 24.0 + shade * 13.5
+    emitDoubleToInt(3, 6, 9);
+    a.cmpwi(3, 0);  a.bge("cidx_lo"); a.li(3, 0);  a.label("cidx_lo");
+    a.cmpwi(3, 63); a.ble("cidx_hi"); a.li(3, 63); a.label("cidx_hi");
+    a.slwi(3, 3, 3); // idx * 8
+    a.addi(4, 2, kPalOff);
+    a.add(3, 4, 3);
+    a.callTVector(impOff(23)); // RGBForeColor(&pal[idx])
+    a.mr(3, 24);
+    a.callTVector(impOff(27)); // PaintPoly(polyH)
+
+    // Crisp dark wireframe mesh outline
+    a.addi(3, 2, kColWireOff);
+    a.callTVector(impOff(23));
+    a.mr(3, 24);
+    a.callTVector(impOff(28)); // FramePoly(polyH)
+
+    a.lwz(4, kIxStepOff, 2);
+    a.add(26, 26, 4);
+    a.addi(28, 28, -1);
+    a.cmpwi(28, 0);
+    a.bne("quad_x_loop");
+
+    a.lwz(4, kIyStepOff, 2);
+    a.add(25, 25, 4);
+    a.addi(27, 27, -1);
+    a.cmpwi(27, 0);
+    a.bne("quad_y_loop");
+    a.b("draw_chrome");
+
+    // =========================================================================
+    // 2D PLOT MODE (Eq 3: y = sin(x) + 0.5*cos(3x) with grid, axes & glow curve)
+    // =========================================================================
+    a.label("render_2d_plot");
+    a.addi(3, 2, kColGridOff); a.callTVector(impOff(23));
+    // Vertical grid lines every 46 px
+    a.li(25, 46);
+    a.label("grid_v_loop");
+    a.mr(3, 25); a.li(4, kToolbarH); a.callTVector(impOff(20));
+    a.mr(3, 25); a.addi(4, 22, -kStatusH); a.callTVector(impOff(21));
+    a.addi(25, 25, 46);
+    a.cmpw(25, 21);
+    a.blt("grid_v_loop");
+    // Horizontal grid lines every 44 px
+    a.li(25, kToolbarH + 44);
+    a.addi(26, 22, -kStatusH);
+    a.label("grid_h_loop");
+    a.li(3, 0); a.mr(4, 25); a.callTVector(impOff(20));
+    a.mr(3, 21); a.mr(4, 25); a.callTVector(impOff(21));
+    a.addi(25, 25, 44);
+    a.cmpw(25, 26);
+    a.blt("grid_h_loop");
+
+    // Bright center X & Y axes
+    a.addi(3, 2, kColAxisXOff); a.callTVector(impOff(23));
+    a.srwi(25, 21, 1); // cx
+    a.addi(26, 22, static_cast<int16_t>(-(kToolbarH + kStatusH)));
+    a.srwi(26, 26, 1);
+    a.addi(26, 26, kToolbarH); // cy
+    a.li(3, 0); a.mr(4, 26); a.callTVector(impOff(20));
+    a.mr(3, 21); a.mr(4, 26); a.callTVector(impOff(21));
+    a.mr(3, 25); a.li(4, kToolbarH); a.callTVector(impOff(20));
+    a.mr(3, 25); a.addi(4, 22, -kStatusH); a.callTVector(impOff(21));
+
+    // Legend label
+    a.addi(3, 2, kColWhiteOff); a.callTVector(impOff(23));
+    a.li(3, 3); a.callTVector(impOff(24));
+    a.li(3, 12); a.callTVector(impOff(25));
+    a.li(3, 14); a.li(4, kToolbarH + 18); a.callTVector(impOff(20));
+    a.addi(3, 2, sPlotLbl); a.callTVector(impOff(26));
+
+    // Plot smooth 220-segment curve in bold 2px glowing cyan!
+    a.addi(3, 2, kColCurve2DOff); a.callTVector(impOff(23));
+    a.li(3, 2); a.li(4, 2); a.callTVector(impOff(22)); // PenSize(2, 2)
+    a.lfd(18, kCenterXOff,  2);
+    a.lfd(19, kCenterYOff,  2);
+    a.lfd(22, kPlotMinXOff, 2);  // x = -2*pi
+    a.lfd(23, kPlotStepXOff, 2); // dx
+    a.lfd(24, kThreeOff,    2);
+    a.lfd(25, kHalfOff,     2);
+    a.lfd(26, kPlotScaleXOff, 2);
+    a.lfd(27, kPlotAmpYOff, 2);
+    a.lfd(29, kYawOff,      2);  // live phase offset from yaw!
+    a.li(27, 0);                 // sample index 0..220
+
+    a.label("plot2d_loop");
+    a.fadd(1, 22, 29);           // x + phase
+    a.callTVector(impOff(43));   // sin(x + phase)
+    a.fmr(28, 1);
+    a.fadd(2, 22, 29);
+    a.fmul(1, 2, 24);            // 3*(x + phase)
+    a.callTVector(impOff(44));   // cos(3*(x + phase))
+    a.fmadd(2, 1, 25, 28);       // y = sin(x+p) + 0.5*cos(3*(x+p))
+    a.fmadd(3, 22, 26, 18);      // sx = cx + x * 46.0
+    a.fmul(4, 2, 27);
+    a.fsub(4, 19, 4);            // sy = cy - y * 105.0
+    emitDoubleToInt(28, 3, 9);
+    emitDoubleToInt(29, 4, 9);
+    a.cmpwi(27, 0);
+    a.bne("plot2d_lineto");
+    a.mr(3, 28); a.mr(4, 29); a.callTVector(impOff(20)); // MoveTo
+    a.b("plot2d_next");
+    a.label("plot2d_lineto");
+    a.mr(3, 28); a.mr(4, 29); a.callTVector(impOff(21)); // LineTo
+    a.label("plot2d_next");
+    a.fadd(22, 22, 23);
+    a.addi(27, 27, 1);
+    a.cmpwi(27, 221);
+    a.blt("plot2d_loop");
+    a.li(3, 1); a.li(4, 1); a.callTVector(impOff(22)); // restore PenSize(1, 1)
+
+    // =========================================================================
+    // TOP PLATINUM TOOLBAR & BOTTOM STATUS HUD (drawn crisp on top!)
+    // =========================================================================
+    a.label("draw_chrome");
+    a.addi(3, 2, kColToolbarOff); a.callTVector(impOff(23));
+    a.addi(3, 2, kRectOff); a.li(4, 0); a.li(5, 0); a.mr(6, 21); a.li(7, kToolbarH);
+    a.callTVector(impOff(14));
+    a.addi(3, 2, kRectOff); a.callTVector(impOff(16)); // PaintRect top bar
+    a.addi(3, 2, kRectOff); a.li(4, 0); a.addi(5, 22, -kStatusH); a.mr(6, 21); a.mr(7, 22);
+    a.callTVector(impOff(14));
+    a.addi(3, 2, kRectOff); a.callTVector(impOff(16)); // PaintRect bottom bar
+
+    a.addi(3, 2, kColHairlineOff); a.callTVector(impOff(23));
+    a.li(3, 0); a.li(4, kToolbarH); a.callTVector(impOff(20));
+    a.mr(3, 21); a.li(4, kToolbarH); a.callTVector(impOff(21));
+    a.li(3, 0); a.addi(4, 22, -kStatusH); a.callTVector(impOff(20));
+    a.mr(3, 21); a.addi(4, 22, -kStatusH); a.callTVector(impOff(21));
+
+    a.li(3, 3); a.callTVector(impOff(24)); // Geneva
+    a.li(3, 12); a.callTVector(impOff(25));
+
+    // Helper: draw toolbar button with active-highlight check against reg `rTest == matchVal`
+    auto drawBtn = [&](int16_t l, int16_t r, int16_t lblOff, uint32_t rTest, int16_t matchVal, const std::string& pfx) {
+        a.addi(3, 2, kRectOff); a.li(4, l); a.li(5, 5); a.li(6, r); a.li(7, 26);
+        a.callTVector(impOff(14));
+        if (rTest != 0) {
+            a.cmpwi(rTest, matchVal);
+            a.bne(pfx + "_off");
+            a.addi(3, 2, kColBtnActiveOff); a.callTVector(impOff(23));
+            a.addi(3, 2, kRectOff); a.li(4, 8); a.li(5, 8); a.callTVector(impOff(18)); // PaintRoundRect
+            a.addi(3, 2, kColBlackOff); a.callTVector(impOff(23));
+            a.addi(3, 2, kRectOff); a.li(4, 8); a.li(5, 8); a.callTVector(impOff(19)); // FrameRoundRect
+            a.addi(3, 2, kColWhiteOff); a.callTVector(impOff(23));
+            a.b(pfx + "_txt");
+            a.label(pfx + "_off");
+        }
+        a.addi(3, 2, kColBtnFillOff); a.callTVector(impOff(23));
+        a.addi(3, 2, kRectOff); a.li(4, 8); a.li(5, 8); a.callTVector(impOff(18));
+        a.addi(3, 2, kColBlackOff); a.callTVector(impOff(23));
+        a.addi(3, 2, kRectOff); a.li(4, 8); a.li(5, 8); a.callTVector(impOff(19));
+        a.label(pfx + "_txt");
+        a.li(3, static_cast<int16_t>(l + 8)); a.li(4, 20); a.callTVector(impOff(20));
+        a.addi(3, 2, lblOff); a.callTVector(impOff(26));
+    };
+    drawBtn(  8,  82, sBRipple, 18, 0, "b0");
+    drawBtn( 88, 160, sBWaves,  18, 1, "b1");
+    drawBtn(166, 240, sBSaddle, 18, 2, "b2");
+    drawBtn(246, 326, sB2D,     18, 3, "b3");
+    drawBtn(340, 398, sBSpin,   17, 1, "b4");
+    drawBtn(404, 464, sBReset,   0, 0, "b5");
+
+    // Measure render time & format live HUD status string
+    a.addi(3, 2, kT1Off); a.callTVector(impOff(49)); // Microseconds(&t1)
+    a.lwz(3, static_cast<int16_t>(kT0Off + 4), 2);
+    a.lwz(4, static_cast<int16_t>(kT1Off + 4), 2);
+    a.subf(28, 3, 4); // elapsed us
+    a.li(5, 1000);
+    a.divw(28, 28, 5); // r28 = elapsed ms
+    a.cmpwi(28, 1); a.bge("ms_ok"); a.li(28, 1); a.label("ms_ok");
+    a.li(5, 1000);
+    a.divw(29, 5, 28); // r29 = FPS
+
+    // Yaw & Pitch in degrees via FPU
+    a.lfd(1, kYawOff, 2);   a.lfd(2, kRadToDegOff, 2); a.fmul(1, 1, 2); emitDoubleToInt(6, 1, 9); // r6 = yawDeg
+    a.lfd(1, kPitchOff, 2); a.lfd(2, kRadToDegOff, 2); a.fmul(1, 1, 2); emitDoubleToInt(7, 1, 9); // r7 = pitchDeg
+
+    // Select equation string -> r5
+    a.addi(5, 2, cEq0);
+    a.cmpwi(18, 1); a.bne("eqs1"); a.addi(5, 2, cEq1); a.label("eqs1");
+    a.cmpwi(18, 2); a.bne("eqs2"); a.addi(5, 2, cEq2); a.label("eqs2");
+    a.cmpwi(18, 3); a.bne("eqs3"); a.addi(5, 2, cEq3); a.label("eqs3");
+
+    // Spin ON/OFF -> r8
+    a.addi(8, 2, cOff);
+    a.cmpwi(17, 0); a.beq("sp_off_s"); a.addi(8, 2, cOn); a.label("sp_off_s");
+
+    // sprintf(&hudBuf[1], cHudFmt, eqStr, yawDeg, pitchDeg, spinStr, ms, fps)
+    a.addi(3, 2, static_cast<int16_t>(kHudBufOff + 1));
+    a.addi(4, 2, cHudFmt);
+    a.mr(9, 28);
+    a.mr(10, 29);
+    a.callTVector(impOff(47)); // sprintf
+    a.addi(3, 2, static_cast<int16_t>(kHudBufOff + 1));
+    a.callTVector(impOff(48)); // strlen
+    a.cmpwi(3, 120); a.ble("hud_len_ok"); a.li(3, 120); a.label("hud_len_ok");
+    a.stb(3, kHudBufOff, 2);
+
+    a.addi(3, 2, kColBlackOff); a.callTVector(impOff(23));
+    a.li(3, 8); a.addi(4, 22, -6); a.callTVector(impOff(20));
+    a.addi(3, 2, kHudBufOff); a.callTVector(impOff(26)); // DrawString HUD!
+
+    // =========================================================================
+    // MAIN EVENT LOOP (Cooperative Drag, Auto-Spin, Buttons, Menus, Hotkeys)
+    // =========================================================================
+    a.label("ev_loop");
+    a.li(3, -1); a.addi(4, 2, kEvtOff); a.li(5, 1); a.li(6, 0);
+    a.callTVector(impOff(31)); // WaitNextEvent
+    a.cmpwi(3, 0);
+    a.beq("ev_idle");
+
+    a.lhz(28, kEvtOff + 0, 2);
+    a.cmpwi(28, 1); a.beq("ev_mousedown");
+    a.cmpwi(28, 2); a.beq("ev_mouseup");
+    a.cmpwi(28, 3); a.beq("ev_keydown");
+    a.cmpwi(28, 5); a.beq("ev_keydown");
+    a.cmpwi(28, 6); a.beq("ev_update");
+    a.b("ev_loop");
+
+    a.label("ev_mouseup");
+    a.li(16, 0);
+    a.b("ev_loop");
+
+    a.label("ev_update");
+    a.mr(3, 20); a.callTVector(impOff(32)); // BeginUpdate
+    a.mr(3, 20); a.callTVector(impOff(33)); // EndUpdate
+    a.b("render_frame");
+
+    // Idle tick: handle live 3D mouse-drag OR Auto-Spin!
+    a.label("ev_idle");
+    a.cmpwi(16, 0);
+    a.beq("idle_check_spin");
+    a.callTVector(impOff(41)); // Button()
+    a.cmpwi(3, 0);
+    a.bne("drag_update");
+    a.li(16, 0);
+    a.b("ev_loop");
+
+    a.label("drag_update");
+    a.mr(3, 20); a.callTVector(impOff(13));
+    a.addi(3, 2, kPtOff); a.callTVector(impOff(40)); // GetMouse(&pt)
+    a.lha(28, kPtOff + 2, 2); // curX
+    a.lha(29, kPtOff + 0, 2); // curY
+    a.lwz(3, kLastDragXOff, 2);
+    a.lwz(4, kLastDragYOff, 2);
+    a.subf(5, 3, 28); // dx = curX - lastX
+    a.subf(6, 4, 29); // dy = curY - lastY
+    a.cmpwi(5, 0); a.bne("drag_apply");
+    a.cmpwi(6, 0); a.beq("ev_loop");
+    a.label("drag_apply");
+    a.stw(28, kLastDragXOff, 2);
+    a.stw(29, kLastDragYOff, 2);
+    a.lfd(28, kIntBiasOff, 2);
+    emitIntToDouble(1, 5, 7, 28);
+    a.lfd(2, kDragScaleXOff, 2);
+    a.lfd(3, kYawOff, 2);
+    a.fmadd(3, 1, 2, 3);
+    a.stfd(3, kYawOff, 2);
+    emitIntToDouble(1, 6, 7, 28);
+    a.lfd(2, kDragScaleYOff, 2);
+    a.lfd(3, kPitchOff, 2);
+    a.fmadd(3, 1, 2, 3);
+    a.lfd(4, kPitchMinOff, 2); a.fcmpu(0, 3, 4); a.bge("p_lo"); a.fmr(3, 4); a.label("p_lo");
+    a.lfd(4, kPitchMaxOff, 2); a.fcmpu(0, 3, 4); a.ble("p_hi"); a.fmr(3, 4); a.label("p_hi");
+    a.stfd(3, kPitchOff, 2);
+    a.b("render_frame");
+
+    a.label("idle_check_spin");
+    a.cmpwi(17, 0);
+    a.beq("ev_loop");
+    a.lfd(1, kYawOff, 2);
+    a.lfd(2, kSpinStepOff, 2);
+    a.lfd(3, kTwoPiOff, 2);
+    a.fadd(1, 1, 2);
+    a.fcmpu(0, 1, 3); a.blt("yaw_wrap_ok"); a.fsub(1, 1, 3); a.label("yaw_wrap_ok");
+    a.stfd(1, kYawOff, 2);
+    a.b("render_frame");
+
+    // Keyboard Shortcuts
+    a.label("ev_keydown");
+    a.lwz(28, kEvtOff + 2, 2); a.andi_(28, 28, 0xFFu);
+    a.lhz(29, kEvtOff + 14, 2);
+    a.andi_(3, 29, 0x0100u);
+    a.cmpwi(3, 0);
+    a.beq("key_plain");
+    a.mr(3, 28); a.callTVector(impOff(10)); // MenuKey
+    a.cmpwi(3, 0); a.bne("dispatch_menu");
+    a.label("key_plain");
+    a.cmpwi(28, '1'); a.beq("act_eq0");
+    a.cmpwi(28, '2'); a.beq("act_eq1");
+    a.cmpwi(28, '3'); a.beq("act_eq2");
+    a.cmpwi(28, '4'); a.beq("act_eq3");
+    a.cmpwi(28, ' '); a.beq("act_spin");
+    a.cmpwi(28, 's'); a.beq("act_spin");
+    a.cmpwi(28, 'S'); a.beq("act_spin");
+    a.cmpwi(28, 'r'); a.beq("act_reset");
+    a.cmpwi(28, 'R'); a.beq("act_reset");
+    a.cmpwi(28, 28);  a.beq("act_yaw_l");
+    a.cmpwi(28, 29);  a.beq("act_yaw_r");
+    a.cmpwi(28, 30);  a.beq("act_pitch_u");
+    a.cmpwi(28, 31);  a.beq("act_pitch_d");
+    a.cmpwi(28, 'q'); a.beq("do_exit");
+    a.cmpwi(28, 'Q'); a.beq("do_exit");
+    a.cmpwi(28, 27);  a.beq("do_exit");
+    a.b("ev_loop");
+
+    // Mouse Down
+    a.label("ev_mousedown");
+    a.lwz(3, kEvtOff + 10, 2); a.addi(4, 2, kHitWinOff);
+    a.callTVector(impOff(34)); // FindWindow
+    a.mr(28, 3);
+    a.cmpwi(28, 1); a.beq("do_menu");
+    a.cmpwi(28, 6); a.beq("do_goaway");
+    a.cmpwi(28, 4); a.beq("do_drag");
+    a.cmpwi(28, 7); a.beq("do_zoom");
+    a.cmpwi(28, 8); a.beq("do_zoom");
+    a.cmpwi(28, 3); a.bne("ev_loop");
+
+    a.mr(3, 20); a.callTVector(impOff(13));
+    a.lwz(3, kEvtOff + 10, 2); a.stw(3, kPtOff, 2);
+    a.addi(3, 2, kPtOff); a.callTVector(impOff(35)); // GlobalToLocal
+    a.lha(30, kPtOff + 0, 2); // localY
+    a.lha(29, kPtOff + 2, 2); // localX
+
+    a.cmpwi(30, kToolbarH);
+    a.bge("click_vp");
+    a.cmpwi(29,  84); a.blt("act_eq0");
+    a.cmpwi(29, 162); a.blt("act_eq1");
+    a.cmpwi(29, 242); a.blt("act_eq2");
+    a.cmpwi(29, 328); a.blt("act_eq3");
+    a.cmpwi(29, 400); a.blt("act_spin");
+    a.cmpwi(29, 466); a.blt("act_reset");
+    a.b("ev_loop");
+
+    // Start interactive 3D drag inside viewport
+    a.label("click_vp");
+    a.li(16, 1);
+    a.stw(29, kLastDragXOff, 2);
+    a.stw(30, kLastDragYOff, 2);
+    a.b("ev_loop");
+
+    // Menu Dispatch
+    a.label("do_menu");
+    a.lwz(3, kEvtOff + 10, 2); a.callTVector(impOff(9)); // MenuSelect
+    a.label("dispatch_menu");
+    a.mr(28, 3);
+    a.li(3, 0); a.callTVector(impOff(11)); // HiliteMenu(0)
+    a.cmpwi(28, 0); a.beq("ev_loop");
+    a.srwi16(29, 28); a.andi_(30, 28, 0xFFFFu);
+    a.cmpwi(29, 129); a.beq("mf_dis");
+    a.cmpwi(29, 130); a.beq("me_dis");
+    a.cmpwi(29, 131); a.beq("mv_dis");
+    a.b("ev_loop");
+
+    a.label("mf_dis");
+    a.cmpwi(30, 1); a.beq("act_reset");
+    a.cmpwi(30, 3); a.beq("do_exit");
+    a.b("ev_loop");
+
+    a.label("me_dis");
+    a.cmpwi(30, 1); a.beq("act_eq0");
+    a.cmpwi(30, 2); a.beq("act_eq1");
+    a.cmpwi(30, 3); a.beq("act_eq2");
+    a.cmpwi(30, 4); a.beq("act_eq3");
+    a.b("ev_loop");
+
+    a.label("mv_dis");
+    a.cmpwi(30, 1); a.beq("act_spin");
+    a.cmpwi(30, 2); a.beq("act_reset");
+    a.b("ev_loop");
+
+    // Actions
+    a.label("act_eq0"); a.li(18, 0); a.b("render_frame");
+    a.label("act_eq1"); a.li(18, 1); a.b("render_frame");
+    a.label("act_eq2"); a.li(18, 2); a.b("render_frame");
+    a.label("act_eq3"); a.li(18, 3); a.b("render_frame");
+    a.label("act_spin");
+    a.cmpwi(17, 0); a.beq("spin_set1"); a.li(17, 0); a.b("render_frame");
+    a.label("spin_set1"); a.li(17, 1); a.b("render_frame");
+    a.label("act_reset");
+    a.lfd(1, kInitYawOff, 2);   a.stfd(1, kYawOff, 2);
+    a.lfd(1, kInitPitchOff, 2); a.stfd(1, kPitchOff, 2);
+    a.b("render_frame");
+
+    a.label("act_yaw_l");
+    a.lfd(1, kYawOff, 2); a.lfd(2, kNudgeYawOff, 2); a.fsub(1, 1, 2); a.stfd(1, kYawOff, 2); a.b("render_frame");
+    a.label("act_yaw_r");
+    a.lfd(1, kYawOff, 2); a.lfd(2, kNudgeYawOff, 2); a.fadd(1, 1, 2); a.stfd(1, kYawOff, 2); a.b("render_frame");
+    a.label("act_pitch_u");
+    a.lfd(1, kPitchOff, 2); a.lfd(2, kNudgePitchOff, 2); a.fadd(1, 1, 2);
+    a.lfd(3, kPitchMaxOff, 2); a.fcmpu(0, 1, 3); a.ble("pu_ok"); a.fmr(1, 3); a.label("pu_ok");
+    a.stfd(1, kPitchOff, 2); a.b("render_frame");
+    a.label("act_pitch_d");
+    a.lfd(1, kPitchOff, 2); a.lfd(2, kNudgePitchOff, 2); a.fsub(1, 1, 2);
+    a.lfd(3, kPitchMinOff, 2); a.fcmpu(0, 1, 3); a.bge("pd_ok"); a.fmr(1, 3); a.label("pd_ok");
+    a.stfd(1, kPitchOff, 2); a.b("render_frame");
+
+    a.label("do_drag");
+    a.lwz(3, kHitWinOff, 2); a.lwz(4, kEvtOff + 10, 2); a.addi(5, 23, 86);
+    a.callTVector(impOff(36)); a.b("render_frame");
+
+    a.label("do_zoom");
+    a.lwz(3, kHitWinOff, 2); a.lwz(4, kEvtOff + 10, 2); a.mr(5, 28);
+    a.callTVector(impOff(38)); a.cmpwi(3, 0); a.beq("ev_loop");
+    a.lwz(3, kHitWinOff, 2); a.mr(4, 28); a.li(5, 1); a.callTVector(impOff(39));
+    a.lha(3, 18, 20); a.lha(4, 22, 20); a.subf(21, 3, 4);
+    a.lha(3, 16, 20); a.lha(4, 20, 20); a.subf(22, 3, 4);
+    a.b("render_frame");
+
+    a.label("do_goaway");
+    a.lwz(3, kHitWinOff, 2); a.lwz(4, kEvtOff + 10, 2);
+    a.callTVector(impOff(37)); a.cmpwi(3, 0); a.bne("do_exit"); a.b("ev_loop");
+
+    a.label("do_exit");
+    a.callTVector(impOff(42));
+    a.blr();
+
+    if (!a.resolve()) return false;
+    return packageSimplePPCApp("Graphing Calculator (PPC)", a.code, data, imps, outDataFork, outRsrc);
 }
 
 } // namespace mac

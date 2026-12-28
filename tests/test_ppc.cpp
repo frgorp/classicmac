@@ -3957,5 +3957,195 @@ TEST(PPCToolboxTest, PPCCFMCallLogDeduplicationAndBreakOnEvent) {
     EXPECT_FALSE(tb.isAppCrashed());
 }
 
+TEST(PPCToolboxTest, GraphingCalculatorPPC3DSurfaceRotationAndThreadsQuickTimeSpeechBalloon) {
+    // 1. Iconic PowerPC Graphing Calculator (PPC): launchDemo("graphcalc-ppc") -> 3D Ripple, Waves, Saddle, 2D Plot, Drag & Spin!
+    {
+        Memory mem;
+        PPCCPU cpu(mem);
+        QuickDraw qd(mem);
+        qd.setColorMode(true);
+        qd.setHiResMode(true);
+        PPCToolbox tb(mem, cpu, qd);
+
+        std::string err;
+        ASSERT_TRUE(tb.launchDemo("graphcalc-ppc", err)) << err;
+        EXPECT_TRUE(tb.isAppRunning());
+        EXPECT_FALSE(tb.isAppCrashed());
+        EXPECT_TRUE(tb.missingImports().empty());
+
+        for (int i = 0; i < 3; ++i) tb.tickFrame(3000000u);
+        ASSERT_TRUE(tb.isAppRunning());
+        ASSERT_FALSE(tb.isAppCrashed());
+
+        uint32_t winPtr = mem.read32(lm::WindowList);
+        ASSERT_NE(winPtr, 0u);
+        MacRect cont = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118u)) + 2u);
+        const uint8_t* cfb = qd.colorFramebuffer();
+        ASSERT_NE(cfb, nullptr);
+
+        auto sampleViewport = [&](int& vividPx, uint64_t& hash) {
+            vividPx = 0;
+            hash = 0;
+            std::unordered_map<uint32_t, int> uniq;
+            for (int y = cont.top + 38; y < cont.bottom - 26; y += 3) {
+                for (int x = cont.left + 12; x < cont.right - 12; x += 3) {
+                    size_t idx = (static_cast<size_t>(y) * mem.screenWidth() + static_cast<size_t>(x)) * 3u;
+                    uint8_t r = cfb[idx + 0], g = cfb[idx + 1], b = cfb[idx + 2];
+                    uint32_t rgb = (uint32_t(r) << 16) | (uint32_t(g) << 8) | uint32_t(b);
+                    uniq[rgb]++;
+                    hash = hash * 1315423911ull + rgb + 1ull;
+                    // Distinct from dark navy background (16, 22, 38)
+                    if (r > 40 || g > 60 || b > 80) ++vividPx;
+                }
+            }
+            return static_cast<int>(uniq.size());
+        };
+
+        // Frame 1: Ripple z = sin(r)/r renders rich shaded multi-color 3D surface!
+        int vivid1 = 0;
+        uint64_t hash1 = 0;
+        int uniq1 = sampleViewport(vivid1, hash1);
+        EXPECT_GT(uniq1, 16);
+        EXPECT_GT(vivid1, 1500);
+
+        // Auto-Spin rotates surface smoothly on subsequent frames (different frame hash!)
+        for (int i = 0; i < 3; ++i) tb.tickFrame(3000000u);
+        int vivid2 = 0;
+        uint64_t hash2 = 0;
+        sampleViewport(vivid2, hash2);
+        EXPECT_NE(hash2, hash1);
+
+        // Toggle Spin OFF via ' ' and switch to Waves ('2'), Saddle ('3'), and 2D Plot ('4')!
+        tb.postKeyDown(' ', 0x31, 0u);
+        tb.tickFrame(3000000u);
+        tb.postKeyDown('2', 0x13, 0u); // Waves
+        for (int i = 0; i < 2; ++i) tb.tickFrame(3000000u);
+        int vividWaves = 0; uint64_t hashWaves = 0;
+        EXPECT_GT(sampleViewport(vividWaves, hashWaves), 12);
+        EXPECT_GT(vividWaves, 1200);
+        EXPECT_NE(hashWaves, hash2);
+
+        tb.postKeyDown('3', 0x14, 0u); // Saddle
+        for (int i = 0; i < 2; ++i) tb.tickFrame(3000000u);
+        int vividSaddle = 0; uint64_t hashSaddle = 0;
+        EXPECT_GT(sampleViewport(vividSaddle, hashSaddle), 12);
+        EXPECT_NE(hashSaddle, hashWaves);
+
+        // Interactive mouse drag rotates Saddle surface!
+        int mx0 = cont.left + cont.width() / 2;
+        int my0 = cont.top + cont.height() / 2;
+        tb.postMouseDown(mx0, my0);
+        tb.tickFrame(1500000u);
+        tb.postMouseMove(mx0 + 60, my0 + 25, true);
+        for (int i = 0; i < 2; ++i) tb.tickFrame(3000000u);
+        tb.postMouseUp(mx0 + 60, my0 + 25);
+        tb.tickFrame(1500000u);
+        int vividDrag = 0; uint64_t hashDrag = 0;
+        sampleViewport(vividDrag, hashDrag);
+        EXPECT_NE(hashDrag, hashSaddle);
+
+        // 2D Plot ('4'): renders grid + axes + cyan curve!
+        tb.postKeyDown('4', 0x15, 0u);
+        for (int i = 0; i < 2; ++i) tb.tickFrame(3000000u);
+        int vivid2D = 0; uint64_t hash2D = 0;
+        sampleViewport(vivid2D, hash2D);
+        EXPECT_GT(vivid2D, 200);
+        EXPECT_NE(hash2D, hashDrag);
+
+        // Quit cleanly via 'q'
+        tb.postKeyDown('q', 0x0C, 0u);
+        for (int i = 0; i < 3; ++i) tb.tickFrame(500000u);
+        EXPECT_FALSE(tb.isAppRunning());
+        EXPECT_FALSE(tb.isAppCrashed());
+    }
+
+    // 2. PowerPC ThreadsLib, QuickTimeLib, SpeechLib & Balloon Help Managers
+    {
+        using namespace ppc_asm;
+        Memory mem;
+        PPCCPU cpu(mem);
+        QuickDraw qd(mem);
+        PPCToolbox tb(mem, cpu, qd);
+        cpu.setImportHandler([&](PPCCPU&, uint32_t id) { tb.handleImportCall(id); });
+
+        auto stub = [&](const char* lib, const char* sym) {
+            uint32_t tv = 0;
+            tb.registerImportStub(lib, sym, nullptr, &tv);
+            return tv;
+        };
+
+        // ThreadsLib: GetCurrentThread == 1, NewThread with real PPC entry -> YieldToThread executes it!
+        uint32_t curTidOut = mem.newPtr(4, true);
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("ThreadsLib", "GetCurrentThread"), &curTidOut, 1)), 0);
+        EXPECT_EQ(mem.read32(curTidOut), 1u);
+
+        uint32_t thLog = mem.newPtr(16, true);
+        uint32_t thCode = 0x061800u;
+        // threadEntry(r3=param): mem[r2 + 0] = r3 + 100; return r3 + 100
+        emitProgram(mem, thCode, {
+            addi(3, 3, 100), stw(3, 0, 2), blr()
+        });
+        uint32_t thTV = mem.newPtr(8, true);
+        mem.write32(thTV + 0u, thCode);
+        mem.write32(thTV + 4u, thLog);
+
+        uint32_t madeIdOut = mem.newPtr(4, true);
+        uint32_t ntArgs[7] = {0x636F6F70u /*'coop'*/, thTV, 42u, 32768u, 0u, 0u, madeIdOut};
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("ThreadsLib", "NewThread"), ntArgs, 7)), 0);
+        uint32_t tid = mem.read32(madeIdOut);
+        ASSERT_GE(tid, 2u);
+
+        uint32_t stOut = mem.newPtr(4, true);
+        uint32_t gtsArgs[2] = {tid, stOut};
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("ThreadsLib", "GetThreadState"), gtsArgs, 2)), 0);
+        EXPECT_EQ(mem.read16(stOut), 0u); // kReadyThreadState
+
+        // Critical section defers yielding; ending critical section lets YieldToAnyThread run our thread!
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("ThreadsLib", "ThreadBeginCritical"), nullptr, 0)), 0);
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("ThreadsLib", "YieldToAnyThread"), nullptr, 0)), 0);
+        EXPECT_EQ(mem.read32(thLog), 0u); // Still deferred!
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("ThreadsLib", "ThreadEndCritical"), nullptr, 0)), 0);
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("ThreadsLib", "YieldToThread"), &tid, 1)), 0);
+        EXPECT_EQ(mem.read32(thLog), 142u); // Executed real PPC thread entry (42 + 100)!
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("ThreadsLib", "GetThreadState"), gtsArgs, 2)), 0);
+        EXPECT_EQ(mem.read16(stOut), 1u); // kStoppedThreadState after completion
+
+        uint32_t stsArgs[3] = {tid, 0u, 0u};
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("ThreadsLib", "SetThreadState"), stsArgs, 3)), 0);
+        uint32_t dtArgs[3] = {tid, 0u, 0u};
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("ThreadsLib", "DisposeThread"), dtArgs, 3)), 0);
+
+        // QuickTimeLib: EnterMovies -> NewMovie -> StartMovie -> MoviesTask -> GetMovieTimeValue -> DisposeMovie -> ExitMovies
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("QuickTimeLib", "EnterMovies"), nullptr, 0)), 0);
+        uint32_t flags0 = 0u;
+        uint32_t mov = cpu.callTVector(stub("QuickTimeLib", "NewMovie"), &flags0, 1);
+        ASSERT_NE(mov, 0u);
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("QuickTimeLib", "GetMoviesError"), nullptr, 0)), 0);
+        cpu.callTVector(stub("QuickTimeLib", "StartMovie"), &mov, 1);
+        uint32_t mtArgs[2] = {mov, 16u};
+        cpu.callTVector(stub("QuickTimeLib", "MoviesTask"), mtArgs, 2);
+        EXPECT_GT(static_cast<int32_t>(cpu.callTVector(stub("QuickTimeLib", "GetMovieTimeValue"), &mov, 1)), 0);
+        cpu.callTVector(stub("QuickTimeLib", "DisposeMovie"), &mov, 1);
+        cpu.callTVector(stub("QuickTimeLib", "ExitMovies"), nullptr, 0);
+
+        // Balloon Help (InterfaceLib)
+        EXPECT_EQ(cpu.callTVector(stub("InterfaceLib", "HMGetBalloons"), nullptr, 0), 0u);
+        uint32_t bOn = 1u, bOff = 0u;
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("InterfaceLib", "HMSetBalloons"), &bOn, 1)), 0);
+        EXPECT_EQ(cpu.callTVector(stub("InterfaceLib", "HMGetBalloons"), nullptr, 0), 1u);
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("InterfaceLib", "HMShowBalloon"), nullptr, 0)), 0);
+        EXPECT_EQ(cpu.callTVector(stub("InterfaceLib", "HMIsBalloon"), nullptr, 0), 1u);
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("InterfaceLib", "HMSetBalloons"), &bOff, 1)), 0);
+        EXPECT_EQ(cpu.callTVector(stub("InterfaceLib", "HMIsBalloon"), nullptr, 0), 0u);
+
+        // SpeechLib
+        EXPECT_EQ(cpu.callTVector(stub("SpeechLib", "SpeechManagerVersion"), nullptr, 0), 0x01048000u);
+        uint32_t spP = mem.newPtr(64, true);
+        mem.writePString(spP, "Welcome to Power Macintosh!", 63);
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("SpeechLib", "SpeakString"), &spP, 1)), 0);
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("SpeechLib", "SpeechBusy"), nullptr, 0)), 0);
+    }
+}
+
 } // namespace
 } // namespace mac

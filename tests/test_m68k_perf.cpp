@@ -880,5 +880,67 @@ TEST(M68kPerfTest, CursorFlickerGuardDebouncesBlitHidesPreservesSustainedAndBoot
     EXPECT_FALSE(guard.cursorVisible);
 }
 
+TEST(M68kPerfTest, BreakpointsWatchpointsAndZeroOverheadWhenEmpty) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    const uint32_t watchAddr = 0x060100u;
+    mem.write32(watchAddr, 0x11111111u);
+
+    // Program:
+    //   +0:  MOVEQ #1, D0             (0x7001)
+    //   +2:  MOVE.L #$22222222, (A0)  (0x20BC 2222 2222)  <-- triggers watchpoint!
+    //   +8:  ADDQ.L #5, D0            (0x5A80)            <-- breakpoint target!
+    //   +10: ADDQ.L #7, D0            (0x5E80)
+    //   +12: STOP #$2700              (0x4E72 2700)
+    uint32_t base = 0x040A00u, pc = base;
+    emit16(mem, pc, 0x7001);
+    emit16(mem, pc, 0x20BC); emit32(mem, pc, 0x22222222u);
+    uint32_t bpAddr = pc;
+    emit16(mem, pc, 0x5A80);
+    emit16(mem, pc, 0x5E80);
+    emitStop(mem, pc);
+
+    // 1. Data Watchpoint catches write to watchAddr immediately with exact old/new values!
+    cpu.a[0] = watchAddr;
+    cpu.pc = base;
+    cpu.halted = false;
+    cpu.addWatchpoint(watchAddr);
+    EXPECT_TRUE(cpu.hasWatchpoint(watchAddr));
+    cpu.addBreakpoint(bpAddr);
+    EXPECT_TRUE(cpu.hasBreakpoint(bpAddr));
+
+    cpu.run(100);
+    EXPECT_TRUE(cpu.hitWatchpoint);
+    EXPECT_FALSE(cpu.hitBreakpoint);
+    EXPECT_EQ(cpu.lastWatchpointAddr, watchAddr);
+    EXPECT_EQ(cpu.lastWatchpointOldVal, 0x11111111u);
+    EXPECT_EQ(cpu.lastWatchpointNewVal, 0x22222222u);
+    EXPECT_EQ(cpu.pc, bpAddr); // Landed right on bpAddr!
+
+    // 2. Resuming from bpAddr executes bpAddr once without re-triggering, OR hitting bpAddr from base pauses!
+    cpu.clearWatchpoints();
+    EXPECT_FALSE(cpu.hasWatchpoint(watchAddr));
+    cpu.pc = base;
+    cpu.d[0] = 0u;
+    cpu.halted = false;
+    cpu.run(100);
+    EXPECT_TRUE(cpu.hitBreakpoint);
+    EXPECT_EQ(cpu.lastBreakpointPc, bpAddr);
+    EXPECT_EQ(cpu.pc, bpAddr);
+    EXPECT_EQ(cpu.d[0], 1u); // Executed MOVEQ + MOVE.L, paused BEFORE ADDQ #5!
+
+    // Resuming from bpAddr steps past bpAddr and runs cleanly to STOP!
+    cpu.run(100);
+    EXPECT_FALSE(cpu.hitBreakpoint);
+    EXPECT_TRUE(cpu.halted);
+    EXPECT_EQ(cpu.d[0], 13u); // 1 + 5 + 7!
+
+    // 3. Removing all traps restores zero-overhead fast path!
+    cpu.toggleBreakpoint(bpAddr);
+    EXPECT_FALSE(cpu.hasBreakpoint(bpAddr));
+    EXPECT_TRUE(cpu.breakpoints().empty());
+    EXPECT_TRUE(cpu.watchpoints().empty());
+}
+
 } // namespace
 } // namespace mac

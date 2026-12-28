@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 namespace mac {
 
@@ -73,6 +75,46 @@ public:
     // Cooperative yield hook for Toolbox idle traps (_WaitNextEvent/_GetNextEvent/_ModalDialog)
     void requestYield() { yieldRequested = true; }
 
+    // -------------------------------------------------------------------------
+    // Zero-Overhead 68000 PC Breakpoints & 32-bit Data Watchpoints
+    // -------------------------------------------------------------------------
+    struct Watchpoint {
+        uint32_t addr    = 0;
+        uint32_t lastVal = 0;
+    };
+
+    void addBreakpoint(uint32_t addr)    { breakpoints_.insert(addr & 0x00FFFFFEu); }
+    void removeBreakpoint(uint32_t addr) { breakpoints_.erase(addr & 0x00FFFFFEu); }
+    void toggleBreakpoint(uint32_t addr) {
+        uint32_t a = addr & 0x00FFFFFEu;
+        if (breakpoints_.count(a)) breakpoints_.erase(a);
+        else breakpoints_.insert(a);
+    }
+    bool hasBreakpoint(uint32_t addr) const { return breakpoints_.count(addr & 0x00FFFFFEu) != 0u; }
+    void clearBreakpoints() { breakpoints_.clear(); hitBreakpoint = false; }
+    const std::unordered_set<uint32_t>& breakpoints() const { return breakpoints_; }
+
+    void addWatchpoint(uint32_t addr) {
+        uint32_t a = addr & 0x00FFFFFEu;
+        for (auto& w : watchpoints_) {
+            if (w.addr == a) { w.lastVal = mem_.read32(a); return; }
+        }
+        watchpoints_.push_back({a, mem_.read32(a)});
+    }
+    void removeWatchpoint(uint32_t addr) {
+        uint32_t a = addr & 0x00FFFFFEu;
+        for (auto it = watchpoints_.begin(); it != watchpoints_.end(); ++it) {
+            if (it->addr == a) { watchpoints_.erase(it); return; }
+        }
+    }
+    bool hasWatchpoint(uint32_t addr) const {
+        uint32_t a = addr & 0x00FFFFFEu;
+        for (const auto& w : watchpoints_) if (w.addr == a) return true;
+        return false;
+    }
+    void clearWatchpoints() { watchpoints_.clear(); hitWatchpoint = false; }
+    const std::vector<Watchpoint>& watchpoints() const { return watchpoints_; }
+
     // Registers
     uint32_t d[8] = {};
     uint32_t a[8] = {}; // a[7] is SP
@@ -83,6 +125,12 @@ public:
 
     bool halted = false;
     bool yieldRequested = false;
+    bool hitBreakpoint = false;
+    uint32_t lastBreakpointPc = 0;
+    bool hitWatchpoint = false;
+    uint32_t lastWatchpointAddr = 0;
+    uint32_t lastWatchpointOldVal = 0;
+    uint32_t lastWatchpointNewVal = 0;
     uint64_t totalInstructions = 0;
     uint64_t totalCycles = 0;
     uint32_t zeroOpRun_ = 0;
@@ -140,6 +188,12 @@ public:
 private:
     Memory& mem_;
     TrapHandler trapHandler_;
+    std::unordered_set<uint32_t> breakpoints_;
+    std::vector<Watchpoint> watchpoints_;
+
+    int  runHot(int maxInstructions);
+    int  runWithDebugTraps(int maxInstructions);
+    bool checkWatchpoints();
 
     struct EA {
         bool isRegD = false;

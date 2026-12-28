@@ -31,6 +31,15 @@ struct EmulatorConfig {
     // [extensions]
     std::string disabled_extensions;      // Comma-separated disabled System Extension / Control Strip Module IDs
 
+    // [views] (Mac OS 7.5.5 Views Control Panel)
+    bool view_show_size = true;
+    bool view_show_kind = true;
+    bool view_show_label = true;
+    bool view_show_date = false;
+    bool view_snap_to_grid = false;
+    bool view_small_icons = false;
+    bool view_calc_folder_sizes = false;
+
     // [cpu]
     bool turboSpeed = true;
     std::string cpuArch = "auto"; // "auto" | "ppc" | "68k"

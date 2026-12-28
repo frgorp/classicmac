@@ -222,6 +222,14 @@ public:
                    const ResourceFork& rsrc,
                    std::string& errorMsg);
 
+    // Launch a built-in native PowerPC PEF/CFM demo ("graphcalc-ppc", "browser-ppc",
+    // "mandelbrot-ppc", "quickdraw-ppc", "bounce-ppc")
+    bool launchDemo(const std::string& name, std::string& errorMsg);
+    bool launchDemo(const std::string& name) {
+        std::string ignoredErr;
+        return launchDemo(name, ignoredErr);
+    }
+
     // Register a custom or standard import stub manually (returns stubId, emits [sc;blr;'STUB';id] + TVector)
     uint32_t registerImportStub(const std::string& library, const std::string& symbol,
                                 uint32_t* outStubAddr = nullptr, uint32_t* outTvecAddr = nullptr);
@@ -589,6 +597,38 @@ private:
     bool breakOnEvent_ = false;
     bool breakOnEventHit_ = false;
 
+    // Threads Manager (ThreadsLib), QuickTime (QuickTimeLib), Speech (SpeechLib) & Balloon Help state
+    struct PPCThread {
+        uint32_t id = 0;
+        uint32_t entryTvec = 0;
+        uint32_t param = 0;
+        uint16_t state = 0; // 0 = kReadyThreadState, 1 = kStoppedThreadState, 2 = kRunningThreadState
+        uint32_t stackSize = 0;
+        uint32_t result = 0;
+        bool     isMain = false;
+    };
+    struct PPCMovie {
+        uint32_t ptr = 0;
+        MacRect  box = {0, 0, 240, 320};
+        int32_t  timeScale = 600;
+        int32_t  duration = 6000;
+        int32_t  curTime = 0;
+        int16_t  volume = 256;
+        bool     playing = false;
+    };
+    std::vector<PPCThread> threads_;
+    uint32_t nextThreadId_ = 2u; // 1 == kApplicationThreadID
+    uint32_t currentThreadId_ = 1u;
+    int32_t  criticalDepth_ = 0;
+    bool     moviesEntered_ = false;
+    int16_t  moviesLastErr_ = 0;
+    int16_t  moviesStickyErr_ = 0;
+    std::unordered_map<uint32_t, PPCMovie> movies_;
+    bool     balloonsEnabled_ = false;
+    bool     balloonShowing_ = false;
+    std::string lastSpokenText_;
+    std::unordered_map<uint32_t, bool> speechChannels_;
+
     // Initialization & registration
     void initHandlerTable();
     void registerInterfaceLibHandlers();
@@ -680,8 +720,9 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
 // (uses IEEE-754 PPC FPU math: fmul/fadd/fsub/fmadd/fcmpu, click-to-zoom, P palette cycle, R reset).
 bool buildMandelbrotPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 
-// Built-in PowerPC QuickDraw Styled Text & Color Shapes showcase + Bounce animation demos
+// Built-in PowerPC QuickDraw Styled Text & Color Shapes showcase + Bounce + Graphing Calculator demos
 bool buildQuickDrawPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 bool buildBouncePPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
+bool buildGraphingCalcPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 
 } // namespace mac

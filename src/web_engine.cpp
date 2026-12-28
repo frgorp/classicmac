@@ -52,6 +52,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <unordered_set>
 #if !defined(MACWEB_REAL_MACOS)
 #  include <random>
 #endif
@@ -366,11 +367,14 @@ struct PaintStyle {
     RGBA stroke{0, 0, 0, 255, true, false, false, {}};
     bool strokeSet = false;
     float strokeWidth = 1.0f;
+    std::vector<float> strokeDashArray;
+    float strokeDashOffset = 0.0f;
     float opacity = 1.0f;
     float fillOpacity = 1.0f;
     float strokeOpacity = 1.0f;
     bool evenOdd = false;
     std::string clipPathId;
+    std::string filterId;
     float fontSize = 14.0f;
     std::string fontFamily;
     bool fontBold = false;
@@ -378,6 +382,37 @@ struct PaintStyle {
     std::string textAnchor;
     bool visible = true;
 };
+
+struct SvgFilterDef {
+    bool hasBlur = false;
+    float blurStdDevX = 0.0f;
+    float blurStdDevY = 0.0f;
+    bool hasDropShadow = false;
+    float dsDx = 0.0f;
+    float dsDy = 0.0f;
+    float dsStdDev = 0.0f;
+    RGBA dsColor{0, 0, 0, 255, false, false, false, {}};
+    float dsOpacity = 1.0f;
+};
+
+static std::vector<float> parseDashArrayStr(const std::string& raw) {
+    std::string low = toLowerASCII(trimASCII(raw));
+    if (low.empty() || low == "none") return {};
+    std::vector<float> out;
+    size_t i = 0;
+    while (i < low.size() && out.size() < 32) {
+        while (i < low.size() && (std::isspace(static_cast<unsigned char>(low[i])) || low[i] == ',')) ++i;
+        if (i >= low.size()) break;
+        const char* start = low.c_str() + i;
+        char* endPtr = nullptr;
+        float v = std::strtof(start, &endPtr);
+        if (endPtr == start) { ++i; continue; }
+        if (std::isfinite(v) && v >= 0.0f) out.push_back(v);
+        i = static_cast<size_t>(endPtr - low.c_str());
+        while (i < low.size() && (std::isalpha(static_cast<unsigned char>(low[i])) || low[i] == '%')) ++i;
+    }
+    return out;
+}
 
 static bool parseSvgColor(const std::string& raw, RGBA& out, RGBA currentColor) {
     std::string s = toLowerASCII(trimASCII(raw));
@@ -949,37 +984,208 @@ static void rasterizeSubpaths(std::vector<uint8_t>& rgba, int imgW, int imgH,
     }
 }
 
+static void boxBlurRgba(std::vector<uint8_t>& rgba, int w, int h, int radX, int radY) {
+    if (w <= 0 || h <= 0 || (radX <= 0 && radY <= 0)) return;
+    radX = std::clamp(radX, 0, 48);
+    radY = std::clamp(radY, 0, 48);
+    const size_t nPix = static_cast<size_t>(w) * static_cast<size_t>(h);
+    if (rgba.size() < nPix * 4u) return;
+
+    // Work in premultiplied RGBA so transparent boundaries blur smoothly without dark halos!
+    std::vector<float> cur(nPix * 4u, 0.0f);
+    std::vector<float> tmp(nPix * 4u, 0.0f);
+    for (size_t i = 0; i < nPix; ++i) {
+        float a = static_cast<float>(rgba[i * 4 + 3]) / 255.0f;
+        cur[i * 4 + 0] = static_cast<float>(rgba[i * 4 + 0]) * a;
+        cur[i * 4 + 1] = static_cast<float>(rgba[i * 4 + 1]) * a;
+        cur[i * 4 + 2] = static_cast<float>(rgba[i * 4 + 2]) * a;
+        cur[i * 4 + 3] = static_cast<float>(rgba[i * 4 + 3]);
+    }
+
+    // Two separable box-blur passes yield a smooth tent/Gaussian-like falloff.
+    for (int pass = 0; pass < 2; ++pass) {
+        if (radX > 0) {
+            float inv = 1.0f / static_cast<float>(2 * radX + 1);
+            for (int y = 0; y < h; ++y) {
+                const float* sRow = cur.data() + static_cast<size_t>(y * w) * 4u;
+                float* dRow = tmp.data() + static_cast<size_t>(y * w) * 4u;
+                float sum[4] = {0, 0, 0, 0};
+                for (int k = -radX; k <= radX; ++k) {
+                    int cx = std::clamp(k, 0, w - 1);
+                    for (int c = 0; c < 4; ++c) sum[c] += sRow[static_cast<size_t>(cx) * 4u + c];
+                }
+                for (int x = 0; x < w; ++x) {
+                    for (int c = 0; c < 4; ++c) dRow[static_cast<size_t>(x) * 4u + c] = sum[c] * inv;
+                    int xOut = std::clamp(x - radX, 0, w - 1);
+                    int xIn  = std::clamp(x + radX + 1, 0, w - 1);
+                    for (int c = 0; c < 4; ++c) {
+                        sum[c] += sRow[static_cast<size_t>(xIn) * 4u + c] - sRow[static_cast<size_t>(xOut) * 4u + c];
+                    }
+                }
+            }
+            cur.swap(tmp);
+        }
+        if (radY > 0) {
+            float inv = 1.0f / static_cast<float>(2 * radY + 1);
+            for (int x = 0; x < w; ++x) {
+                float sum[4] = {0, 0, 0, 0};
+                for (int k = -radY; k <= radY; ++k) {
+                    int cy = std::clamp(k, 0, h - 1);
+                    const float* sp = cur.data() + static_cast<size_t>(cy * w + x) * 4u;
+                    for (int c = 0; c < 4; ++c) sum[c] += sp[c];
+                }
+                for (int y = 0; y < h; ++y) {
+                    float* dp = tmp.data() + static_cast<size_t>(y * w + x) * 4u;
+                    for (int c = 0; c < 4; ++c) dp[c] = sum[c] * inv;
+                    int yOut = std::clamp(y - radY, 0, h - 1);
+                    int yIn  = std::clamp(y + radY + 1, 0, h - 1);
+                    const float* pOut = cur.data() + static_cast<size_t>(yOut * w + x) * 4u;
+                    const float* pIn  = cur.data() + static_cast<size_t>(yIn * w + x) * 4u;
+                    for (int c = 0; c < 4; ++c) sum[c] += pIn[c] - pOut[c];
+                }
+            }
+            cur.swap(tmp);
+        }
+    }
+
+    for (size_t i = 0; i < nPix; ++i) {
+        float a255 = std::clamp(cur[i * 4 + 3], 0.0f, 255.0f);
+        rgba[i * 4 + 3] = static_cast<uint8_t>(std::lround(a255));
+        if (a255 > 0.5f) {
+            float invA = 255.0f / a255;
+            rgba[i * 4 + 0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(cur[i * 4 + 0] * invA)), 0, 255));
+            rgba[i * 4 + 1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(cur[i * 4 + 1] * invA)), 0, 255));
+            rgba[i * 4 + 2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(cur[i * 4 + 2] * invA)), 0, 255));
+        } else {
+            rgba[i * 4 + 0] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = 0;
+        }
+    }
+}
+
+static void compositeRgbaOver(std::vector<uint8_t>& dst, const std::vector<uint8_t>& src,
+                              const std::vector<uint8_t>* clipMask = nullptr) {
+    const size_t nPix = std::min(dst.size(), src.size()) / 4u;
+    const bool hasMask = (clipMask && clipMask->size() >= nPix);
+    for (size_t i = 0; i < nPix; ++i) {
+        uint8_t sa8 = src[i * 4 + 3];
+        if (sa8 == 0) continue;
+        float sa = static_cast<float>(sa8) / 255.0f;
+        if (hasMask) {
+            uint8_t ma = (*clipMask)[i];
+            if (ma == 0) continue;
+            sa *= static_cast<float>(ma) / 255.0f;
+        }
+        uint8_t* dp = dst.data() + i * 4u;
+        float da = static_cast<float>(dp[3]) / 255.0f;
+        float outA = sa + da * (1.0f - sa);
+        if (outA > 1e-4f) {
+            dp[0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((src[i * 4 + 0] * sa + dp[0] * da * (1.0f - sa)) / outA)), 0, 255));
+            dp[1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((src[i * 4 + 1] * sa + dp[1] * da * (1.0f - sa)) / outA)), 0, 255));
+            dp[2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((src[i * 4 + 2] * sa + dp[2] * da * (1.0f - sa)) / outA)), 0, 255));
+            dp[3] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(outA * 255.0f)), 0, 255));
+        }
+    }
+}
+
 static void strokeSubpaths(std::vector<uint8_t>& rgba, int imgW, int imgH,
                            const std::vector<SubPath>& subs, const Mat2D& xform,
                            const RGBA& color, float strokeW, float opacity,
-                           const std::vector<uint8_t>* clipMask = nullptr) {
+                           const std::vector<uint8_t>* clipMask = nullptr,
+                           const std::vector<float>* dashArray = nullptr,
+                           float dashOffset = 0.0f) {
     if (subs.empty() || strokeW <= 0.0f || opacity <= 0.001f || color.a == 0) return;
     float scaleEst = std::sqrt(std::fabs(xform.a * xform.d - xform.b * xform.c));
+    if (scaleEst < 1e-4f) scaleEst = 1.0f;
     float halfW = std::max(0.5f, strokeW * scaleEst * 0.5f);
 
+    // Prepare normalized screen-space dash pattern (double odd-length patterns per SVG/Canvas2D spec)
+    std::vector<float> dashes;
+    float patternLen = 0.0f;
+    if (dashArray && !dashArray->empty()) {
+        dashes.reserve(dashArray->size() * 2u);
+        for (float d : *dashArray) {
+            float sd = std::max(0.0f, d * scaleEst);
+            dashes.push_back(sd);
+            patternLen += sd;
+        }
+        if ((dashes.size() & 1u) != 0u) {
+            size_t origN = dashes.size();
+            for (size_t k = 0; k < origN; ++k) {
+                dashes.push_back(dashes[k]);
+                patternLen += dashes[k];
+            }
+        }
+        if (patternLen < 1e-3f) dashes.clear();
+    }
+
     std::vector<SubPath> quads;
+    auto emitSegQuad = [&](float ax, float ay, float bx, float by) {
+        float dx = bx - ax, dy = by - ay;
+        float len = std::hypot(dx, dy);
+        if (len < 1e-4f) return;
+        float nx = (-dy / len) * halfW;
+        float ny = (dx / len) * halfW;
+        SubPath q;
+        q.closed = true;
+        q.pts.reserve(4);
+        q.pts.push_back({ax + nx, ay + ny});
+        q.pts.push_back({bx + nx, by + ny});
+        q.pts.push_back({bx - nx, by - ny});
+        q.pts.push_back({ax - nx, ay - ny});
+        quads.push_back(std::move(q));
+    };
+
     Mat2D ident;
     for (const auto& sp : subs) {
         if (sp.pts.size() < 2) continue;
         size_t count = sp.closed ? sp.pts.size() : (sp.pts.size() - 1);
-        for (size_t i = 0; i < count; ++i) {
-            size_t j = (i + 1) % sp.pts.size();
-            float ax, ay, bx, by;
-            xform.apply(sp.pts[i].x, sp.pts[i].y, ax, ay);
-            xform.apply(sp.pts[j].x, sp.pts[j].y, bx, by);
-            float dx = bx - ax, dy = by - ay;
-            float len = std::hypot(dx, dy);
-            if (len < 1e-4f) continue;
-            float nx = (-dy / len) * halfW;
-            float ny = (dx / len) * halfW;
-            SubPath q;
-            q.closed = true;
-            q.pts.reserve(4);
-            q.pts.push_back({ax + nx, ay + ny});
-            q.pts.push_back({bx + nx, by + ny});
-            q.pts.push_back({bx - nx, by - ny});
-            q.pts.push_back({ax - nx, ay - ny});
-            quads.push_back(std::move(q));
+        if (dashes.empty()) {
+            for (size_t i = 0; i < count; ++i) {
+                size_t j = (i + 1) % sp.pts.size();
+                float ax, ay, bx, by;
+                xform.apply(sp.pts[i].x, sp.pts[i].y, ax, ay);
+                xform.apply(sp.pts[j].x, sp.pts[j].y, bx, by);
+                emitSegQuad(ax, ay, bx, by);
+            }
+        } else {
+            float off = std::fmod(dashOffset * scaleEst, patternLen);
+            if (off < 0.0f) off += patternLen;
+            size_t di = 0;
+            while (di + 1 < dashes.size() && off >= dashes[di]) {
+                off -= dashes[di];
+                ++di;
+            }
+            float rem = std::max(0.0f, dashes[di] - off);
+            for (size_t i = 0; i < count; ++i) {
+                size_t j = (i + 1) % sp.pts.size();
+                float ax, ay, bx, by;
+                xform.apply(sp.pts[i].x, sp.pts[i].y, ax, ay);
+                xform.apply(sp.pts[j].x, sp.pts[j].y, bx, by);
+                float segLen = std::hypot(bx - ax, by - ay);
+                if (segLen < 1e-4f) continue;
+                float ux = (bx - ax) / segLen;
+                float uy = (by - ay) / segLen;
+                float pos = 0.0f;
+                int guard = 0;
+                while (pos < segLen - 1e-4f && guard++ < 4096) {
+                    if (rem <= 1e-4f) {
+                        di = (di + 1) % dashes.size();
+                        rem = dashes[di];
+                        continue;
+                    }
+                    float step = std::min(rem, segLen - pos);
+                    if ((di & 1u) == 0u && step > 1e-3f) {
+                        emitSegQuad(ax + ux * pos, ay + uy * pos,
+                                    ax + ux * (pos + step), ay + uy * (pos + step));
+                    }
+                    pos += step;
+                    rem -= step;
+                    if (rem <= 1e-4f) {
+                        di = (di + 1) % dashes.size();
+                        rem = dashes[di];
+                    }
+                }
+            }
         }
     }
     rasterizeSubpaths(rgba, imgW, imgH, quads, ident, color, opacity, false, nullptr, clipMask);
@@ -1203,6 +1409,8 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
                 if (k == "fill") { if (parseSvgColor(v, ps.fill, currentColor)) ps.fillSet = true; }
                 else if (k == "stroke") { if (parseSvgColor(v, ps.stroke, currentColor)) ps.strokeSet = true; }
                 else if (k == "stroke-width") { ps.strokeWidth = parseSvgFloat(v, ps.strokeWidth); }
+                else if (k == "stroke-dasharray") { ps.strokeDashArray = parseDashArrayStr(v); }
+                else if (k == "stroke-dashoffset") { ps.strokeDashOffset = parseSvgFloat(v, 0.0f); }
                 else if (k == "opacity") { ps.opacity *= std::clamp(parseSvgFloat(v, 1.0f), 0.0f, 1.0f); }
                 else if (k == "fill-opacity") { ps.fillOpacity = std::clamp(parseSvgFloat(v, 1.0f), 0.0f, 1.0f); }
                 else if (k == "stroke-opacity") { ps.strokeOpacity = std::clamp(parseSvgFloat(v, 1.0f), 0.0f, 1.0f); }
@@ -1210,6 +1418,11 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
                 else if (k == "clip-path") {
                     std::string cid = extractUrlRefId(v);
                     if (!cid.empty()) ps.clipPathId = cid;
+                }
+                else if (k == "filter") {
+                    std::string fid = extractUrlRefId(v);
+                    if (!fid.empty()) ps.filterId = fid;
+                    else if (toLowerASCII(v) == "none") ps.filterId.clear();
                 }
                 else if (k == "font-size") { ps.fontSize = std::max(4.0f, parseSvgFloat(v, ps.fontSize)); }
                 else if (k == "font-family") { ps.fontFamily = v; }
@@ -1243,6 +1456,8 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
         if (a.has("fill")) { if (parseSvgColor(a.get("fill"), ps.fill, currentColor)) ps.fillSet = true; }
         if (a.has("stroke")) { if (parseSvgColor(a.get("stroke"), ps.stroke, currentColor)) ps.strokeSet = true; }
         if (a.has("stroke-width")) ps.strokeWidth = parseSvgFloat(a.get("stroke-width"), ps.strokeWidth);
+        if (a.has("stroke-dasharray")) ps.strokeDashArray = parseDashArrayStr(a.get("stroke-dasharray"));
+        if (a.has("stroke-dashoffset")) ps.strokeDashOffset = parseSvgFloat(a.get("stroke-dashoffset"), 0.0f);
         if (a.has("opacity")) ps.opacity *= std::clamp(parseSvgFloat(a.get("opacity"), 1.0f), 0.0f, 1.0f);
         if (a.has("fill-opacity")) ps.fillOpacity = std::clamp(parseSvgFloat(a.get("fill-opacity"), 1.0f), 0.0f, 1.0f);
         if (a.has("stroke-opacity")) ps.strokeOpacity = std::clamp(parseSvgFloat(a.get("stroke-opacity"), 1.0f), 0.0f, 1.0f);
@@ -1250,6 +1465,11 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
         if (a.has("clip-path")) {
             std::string cid = extractUrlRefId(a.get("clip-path"));
             if (!cid.empty()) ps.clipPathId = cid;
+        }
+        if (a.has("filter")) {
+            std::string fid = extractUrlRefId(a.get("filter"));
+            if (!fid.empty()) ps.filterId = fid;
+            else if (toLowerASCII(a.get("filter")) == "none") ps.filterId.clear();
         }
         if (a.has("font-size")) ps.fontSize = std::max(4.0f, parseSvgFloat(a.get("font-size"), ps.fontSize));
         if (a.has("font-family")) ps.fontFamily = a.get("font-family");
@@ -1332,6 +1552,46 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
     std::unordered_map<std::string, std::vector<std::pair<std::vector<SubPath>, Mat2D>>> clipPathShapes;
     std::unordered_map<std::string, std::vector<uint8_t>> clipPathMasks;
     std::string activeClipPathId;
+    std::unordered_map<std::string, SvgFilterDef> svgFilters;
+    std::string activeFilterId;
+
+    auto applySvgFilterAndComposite = [&](const std::vector<uint8_t>& shapeBuf,
+                                          const SvgFilterDef& flt,
+                                          const std::vector<uint8_t>* cmask) {
+        if (flt.hasDropShadow) {
+            std::vector<uint8_t> shBuf(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0);
+            int dxPx = static_cast<int>(std::lround(flt.dsDx * s));
+            int dyPx = static_cast<int>(std::lround(flt.dsDy * s));
+            float opMul = std::clamp(flt.dsOpacity * (static_cast<float>(flt.dsColor.a) / 255.0f), 0.0f, 1.0f);
+            for (int py = 0; py < h; ++py) {
+                int sy = py - dyPx;
+                if (sy < 0 || sy >= h) continue;
+                for (int px = 0; px < w; ++px) {
+                    int sx = px - dxPx;
+                    if (sx < 0 || sx >= w) continue;
+                    uint8_t sa = shapeBuf[static_cast<size_t>(sy * w + sx) * 4u + 3u];
+                    if (sa == 0) continue;
+                    size_t di = static_cast<size_t>(py * w + px) * 4u;
+                    shBuf[di + 0] = flt.dsColor.r;
+                    shBuf[di + 1] = flt.dsColor.g;
+                    shBuf[di + 2] = flt.dsColor.b;
+                    shBuf[di + 3] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(sa * opMul)), 0, 255));
+                }
+            }
+            int rad = static_cast<int>(std::lround(flt.dsStdDev * s * 1.5f));
+            if (rad > 0) boxBlurRgba(shBuf, w, h, rad, rad);
+            compositeRgbaOver(out.rgba, shBuf, cmask);
+            compositeRgbaOver(out.rgba, shapeBuf, cmask);
+        } else if (flt.hasBlur) {
+            std::vector<uint8_t> blurred = shapeBuf;
+            int radX = static_cast<int>(std::lround(flt.blurStdDevX * s * 1.5f));
+            int radY = static_cast<int>(std::lround(flt.blurStdDevY * s * 1.5f));
+            if (radX > 0 || radY > 0) boxBlurRgba(blurred, w, h, radX, radY);
+            compositeRgbaOver(out.rgba, blurred, cmask);
+        } else {
+            compositeRgbaOver(out.rgba, shapeBuf, cmask);
+        }
+    };
 
     auto resolveClipMask = [&](const std::string& cid) -> const std::vector<uint8_t>* {
         if (cid.empty()) return nullptr;
@@ -1374,6 +1634,7 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
             std::string closeName = toLowerASCII(trimASCII(rawTag.substr(1)));
             if (closeName == "lineargradient" || closeName == "radialgradient") activeGradId.clear();
             if (closeName == "clippath") activeClipPathId.clear();
+            if (closeName == "filter") activeFilterId.clear();
             if (stack.size() > 1) {
                 for (int si = static_cast<int>(stack.size()) - 1; si >= 1; --si) {
                     if (stack[si].tag == closeName) {
@@ -1439,6 +1700,46 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
         }
         if (tag == "clippath") {
             activeClipPathId = attrs.get("id");
+            if (!selfClosing) {
+                stack.push_back({tag, stack.back().mat, stack.back().style, true});
+            }
+            continue;
+        }
+        if (tag == "filter") {
+            activeFilterId = attrs.get("id");
+            if (!activeFilterId.empty()) {
+                svgFilters[activeFilterId] = SvgFilterDef{};
+            }
+            if (!selfClosing) {
+                stack.push_back({tag, stack.back().mat, stack.back().style, true});
+            }
+            continue;
+        }
+        if (!activeFilterId.empty() && (tag == "fegaussianblur" || tag == "fedropshadow")) {
+            auto& flt = svgFilters[activeFilterId];
+            std::string sdStr = attrs.get("stddeviation");
+            float sdX = 0.0f, sdY = 0.0f;
+            if (!sdStr.empty()) {
+                std::string clean = sdStr;
+                for (char& ch : clean) if (ch == ',') ch = ' ';
+                int cnt = std::sscanf(clean.c_str(), "%f %f", &sdX, &sdY);
+                if (cnt == 1) sdY = sdX;
+                sdX = std::max(0.0f, sdX);
+                sdY = std::max(0.0f, sdY);
+            }
+            if (tag == "fegaussianblur") {
+                flt.hasBlur = true;
+                flt.blurStdDevX = sdX;
+                flt.blurStdDevY = sdY;
+            } else {
+                flt.hasDropShadow = true;
+                flt.dsDx = parseSvgFloat(attrs.get("dx"), 2.0f);
+                flt.dsDy = parseSvgFloat(attrs.get("dy"), 2.0f);
+                flt.dsStdDev = sdStr.empty() ? 2.0f : sdX;
+                std::string fc = attrs.get("flood-color");
+                if (!fc.empty()) parseSvgColor(fc, flt.dsColor, currentColor);
+                flt.dsOpacity = std::clamp(parseSvgFloat(attrs.get("flood-opacity"), 1.0f), 0.0f, 1.0f);
+            }
             if (!selfClosing) {
                 stack.push_back({tag, stack.back().mat, stack.back().style, true});
             }
@@ -1594,20 +1895,35 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
 
             if (!shapePaths.empty()) {
                 const std::vector<uint8_t>* cmask = resolveClipMask(localStyle.clipPathId);
+                const SvgFilterDef* activeFlt = nullptr;
+                if (!localStyle.filterId.empty()) {
+                    auto fit = svgFilters.find(localStyle.filterId);
+                    if (fit != svgFilters.end()) activeFlt = &fit->second;
+                }
+                std::vector<uint8_t> filterBuf;
+                std::vector<uint8_t>& drawTarget = activeFlt
+                    ? (filterBuf.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0), filterBuf)
+                    : out.rgba;
+                const std::vector<uint8_t>* drawMask = activeFlt ? nullptr : cmask;
                 if (!localStyle.fill.none && effTag != "line") {
                     const LinearGrad* grad = nullptr;
                     if (localStyle.fill.isUrl) {
                         auto git = gradients.find(localStyle.fill.urlId);
                         if (git != gradients.end()) grad = &git->second;
                     }
-                    rasterizeSubpaths(out.rgba, w, h, shapePaths, localMat,
+                    rasterizeSubpaths(drawTarget, w, h, shapePaths, localMat,
                                       localStyle.fill, localStyle.opacity * localStyle.fillOpacity,
-                                      localStyle.evenOdd, grad, cmask);
+                                      localStyle.evenOdd, grad, drawMask);
                 }
                 if (!localStyle.stroke.none && localStyle.strokeWidth > 0.0f) {
-                    strokeSubpaths(out.rgba, w, h, shapePaths, localMat,
+                    const std::vector<float>* dashPtr = localStyle.strokeDashArray.empty() ? nullptr : &localStyle.strokeDashArray;
+                    strokeSubpaths(drawTarget, w, h, shapePaths, localMat,
                                    localStyle.stroke, localStyle.strokeWidth,
-                                   localStyle.opacity * localStyle.strokeOpacity, cmask);
+                                   localStyle.opacity * localStyle.strokeOpacity, drawMask,
+                                   dashPtr, localStyle.strokeDashOffset);
+                }
+                if (activeFlt) {
+                    applySvgFilterAndComposite(filterBuf, *activeFlt, cmask);
                 }
             }
         }
@@ -2331,11 +2647,256 @@ static std::string rewriteCssFontVariantSmallCaps(const std::string& css) {
     return out;
 }
 
-// Resolve @media calc(...), CSS Generated Content alt-text, min()/max()/clamp(), letter-spacing, small-caps, and place-*!
+// =========================================================================
+// CSS @supports & CSS.supports() Feature Query Evaluator (not / and / or)
+// =========================================================================
+static bool evaluateCssSupportsDeclaration(const std::string& rawProp, const std::string& rawVal) {
+    std::string prop = toLowerASCII(trimASCII(rawProp));
+    std::string val = trimASCII(rawVal);
+    if (prop.empty() || val.empty()) return false;
+    // Strip trailing !important
+    std::string lowVal = toLowerASCII(val);
+    size_t impPos = lowVal.rfind("!important");
+    if (impPos != std::string::npos && impPos + 10 == lowVal.size()) {
+        lowVal = trimASCII(lowVal.substr(0, impPos));
+    }
+    if (lowVal.empty()) return false;
+    // CSS Custom Properties (--foo: bar) are always supported!
+    if (prop.rfind("--", 0) == 0 && prop.size() > 2) return true;
+    // Basic balanced-paren syntax check
+    int paren = 0;
+    for (char ch : lowVal) {
+        if (ch == '(') ++paren;
+        else if (ch == ')') { if (--paren < 0) return false; }
+    }
+    if (paren != 0) return false;
+
+    static const std::unordered_set<std::string> kSupportedProps = {
+        "display", "position", "float", "clear", "visibility", "overflow", "overflow-x", "overflow-y",
+        "z-index", "box-sizing", "width", "height", "min-width", "max-width", "min-height", "max-height",
+        "aspect-ratio", "top", "right", "bottom", "left", "inset", "vertical-align", "order",
+        "margin", "margin-top", "margin-right", "margin-bottom", "margin-left",
+        "padding", "padding-top", "padding-right", "padding-bottom", "padding-left",
+        "flex", "flex-direction", "flex-wrap", "flex-flow", "flex-grow", "flex-shrink", "flex-basis",
+        "justify-content", "justify-items", "justify-self", "align-items", "align-content", "align-self",
+        "place-items", "place-content", "place-self", "gap", "row-gap", "column-gap", "grid-gap",
+        "grid", "grid-template", "grid-template-columns", "grid-template-rows", "grid-template-areas",
+        "grid-column", "grid-column-start", "grid-column-end", "grid-row", "grid-row-start", "grid-row-end",
+        "grid-area", "grid-auto-flow", "grid-auto-columns", "grid-auto-rows",
+        "color", "background", "background-color", "background-image", "background-position",
+        "background-size", "background-repeat", "background-clip", "background-origin", "background-attachment",
+        "border", "border-width", "border-style", "border-color", "border-radius",
+        "border-top", "border-right", "border-bottom", "border-left",
+        "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
+        "border-top-style", "border-right-style", "border-bottom-style", "border-left-style",
+        "border-top-color", "border-right-color", "border-bottom-color", "border-left-color",
+        "border-top-left-radius", "border-top-right-radius", "border-bottom-left-radius", "border-bottom-right-radius",
+        "border-collapse", "border-spacing", "table-layout",
+        "outline", "outline-width", "outline-style", "outline-color", "outline-offset",
+        "box-shadow", "text-shadow", "opacity", "transform", "transform-origin",
+        "transition", "transition-property", "transition-duration", "transition-timing-function", "transition-delay",
+        "filter", "backdrop-filter", "mix-blend-mode", "clip-path", "cursor", "pointer-events",
+        "user-select", "appearance", "content", "quotes",
+        "font", "font-family", "font-size", "font-weight", "font-style", "font-variant",
+        "line-height", "letter-spacing", "word-spacing", "text-align", "text-decoration",
+        "text-decoration-line", "text-decoration-color", "text-decoration-style",
+        "text-transform", "text-indent", "text-overflow", "white-space",
+        "word-break", "overflow-wrap", "word-wrap",
+        "list-style", "list-style-type", "list-style-position", "list-style-image"
+    };
+    if (kSupportedProps.find(prop) == kSupportedProps.end()) return false;
+
+    // Validate specific value vocabularies for commonly feature-queried properties
+    if (lowVal == "inherit" || lowVal == "initial" || lowVal == "unset" || lowVal.find("var(") != std::string::npos) {
+        return true;
+    }
+    if (prop == "display") {
+        static const std::unordered_set<std::string> kDisplays = {
+            "block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid",
+            "table", "inline-table", "table-row", "table-cell", "table-row-group",
+            "table-header-group", "table-footer-group", "table-column", "table-column-group",
+            "table-caption", "list-item", "none", "flow-root", "contents"
+        };
+        return kDisplays.find(lowVal) != kDisplays.end();
+    }
+    if (prop == "position") {
+        return lowVal == "static" || lowVal == "relative" || lowVal == "absolute" ||
+               lowVal == "fixed" || lowVal == "sticky";
+    }
+    if (prop == "mix-blend-mode") {
+        return lowVal == "normal" || lowVal == "multiply" || lowVal == "screen" ||
+               lowVal == "overlay" || lowVal == "darken" || lowVal == "lighten" || lowVal == "difference";
+    }
+    if (prop == "backdrop-filter" || prop == "filter") {
+        return lowVal == "none" || lowVal.find("blur(") != std::string::npos ||
+               lowVal.find("brightness(") != std::string::npos || lowVal.find("contrast(") != std::string::npos ||
+               lowVal.find("grayscale(") != std::string::npos || lowVal.find("sepia(") != std::string::npos ||
+               lowVal.find("invert(") != std::string::npos || lowVal.find("saturate(") != std::string::npos ||
+               lowVal.find("opacity(") != std::string::npos || lowVal.find("drop-shadow(") != std::string::npos ||
+               lowVal.find("hue-rotate(") != std::string::npos;
+    }
+    if (prop == "clip-path") {
+        return lowVal == "none" || lowVal.find("circle(") != std::string::npos ||
+               lowVal.find("ellipse(") != std::string::npos || lowVal.find("inset(") != std::string::npos ||
+               lowVal.find("polygon(") != std::string::npos || lowVal.find("url(") != std::string::npos;
+    }
+    if (prop == "font-variant") {
+        return lowVal == "normal" || lowVal == "small-caps" || lowVal == "none";
+    }
+    if (prop == "word-break") {
+        return lowVal == "normal" || lowVal == "break-all" || lowVal == "keep-all" || lowVal == "break-word";
+    }
+    if (prop == "overflow-wrap" || prop == "word-wrap") {
+        return lowVal == "normal" || lowVal == "break-word" || lowVal == "anywhere";
+    }
+    return true;
+}
+
+static bool evaluateCssSupportsCondition(const std::string& rawCond, int depth = 0) {
+    if (depth > 16) return false;
+    std::string s = trimASCII(rawCond);
+    if (s.empty()) return false;
+
+    // Strip redundant outer balanced parens only if the opening '(' matches the very last ')'
+    while (s.size() >= 2 && s.front() == '(' && s.back() == ')') {
+        int d = 0;
+        bool closesEarly = false;
+        for (size_t i = 0; i + 1 < s.size(); ++i) {
+            if (s[i] == '(') ++d;
+            else if (s[i] == ')') { --d; if (d == 0) { closesEarly = true; break; } }
+        }
+        if (closesEarly || d != 1) break;
+        s = trimASCII(s.substr(1, s.size() - 2));
+    }
+    if (s.empty()) return false;
+
+    std::string low = toLowerASCII(s);
+    auto isWordSep = [](char ch) {
+        return std::isspace(static_cast<unsigned char>(ch)) || ch == '(' || ch == ')';
+    };
+
+    // Split top-level `or` (lowest precedence)
+    {
+        int d = 0;
+        std::vector<std::string> parts;
+        size_t start = 0;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '(') ++d;
+            else if (s[i] == ')') --d;
+            else if (d == 0 && i + 2 <= low.size() && low.compare(i, 2, "or") == 0 &&
+                     (i == 0 || isWordSep(low[i - 1])) &&
+                     (i + 2 == low.size() || isWordSep(low[i + 2]))) {
+                parts.push_back(s.substr(start, i - start));
+                start = i + 2;
+                i += 1;
+            }
+        }
+        if (!parts.empty()) {
+            parts.push_back(s.substr(start));
+            for (const auto& p : parts) {
+                if (evaluateCssSupportsCondition(p, depth + 1)) return true;
+            }
+            return false;
+        }
+    }
+
+    // Split top-level `and`
+    {
+        int d = 0;
+        std::vector<std::string> parts;
+        size_t start = 0;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '(') ++d;
+            else if (s[i] == ')') --d;
+            else if (d == 0 && i + 3 <= low.size() && low.compare(i, 3, "and") == 0 &&
+                     (i == 0 || isWordSep(low[i - 1])) &&
+                     (i + 3 == low.size() || isWordSep(low[i + 3]))) {
+                parts.push_back(s.substr(start, i - start));
+                start = i + 3;
+                i += 2;
+            }
+        }
+        if (!parts.empty()) {
+            parts.push_back(s.substr(start));
+            for (const auto& p : parts) {
+                if (!evaluateCssSupportsCondition(p, depth + 1)) return false;
+            }
+            return true;
+        }
+    }
+
+    // Unary `not (...)`
+    if (low.size() > 3 && low.compare(0, 3, "not") == 0 && isWordSep(low[3])) {
+        return !evaluateCssSupportsCondition(s.substr(3), depth + 1);
+    }
+
+    // Optional selector(...) function query
+    if (low.rfind("selector(", 0) == 0 && s.back() == ')') {
+        std::string inner = trimASCII(s.substr(9, s.size() - 10));
+        return !inner.empty() && inner.find(":has(") == std::string::npos;
+    }
+
+    // Leaf `prop: value` declaration
+    size_t colon = s.find(':');
+    if (colon == std::string::npos) return false;
+    return evaluateCssSupportsDeclaration(s.substr(0, colon), s.substr(colon + 1));
+}
+
+static std::string resolveCssSupportsRules(const std::string& css, int depth = 0) {
+    if (depth > 8) return css;
+    std::string low = toLowerASCII(css);
+    if (low.find("@supports") == std::string::npos) return css;
+    std::string out;
+    out.reserve(css.size());
+    size_t pos = 0;
+    while (pos < css.size()) {
+        size_t sp = low.find("@supports", pos);
+        if (sp == std::string::npos) {
+            out.append(css, pos, css.size() - pos);
+            break;
+        }
+        out.append(css, pos, sp - pos);
+        size_t brace = css.find('{', sp + 9);
+        if (brace == std::string::npos) {
+            out.append(css, sp, css.size() - sp);
+            break;
+        }
+        std::string cond = trimASCII(css.substr(sp + 9, brace - (sp + 9)));
+        int bdepth = 1;
+        size_t j = brace + 1;
+        bool inStr = false;
+        char strCh = 0;
+        while (j < css.size() && bdepth > 0) {
+            char ch = css[j];
+            if (inStr) {
+                if (ch == '\\' && j + 1 < css.size()) { j += 2; continue; }
+                if (ch == strCh) inStr = false;
+            } else {
+                if (ch == '"' || ch == '\'') { inStr = true; strCh = ch; }
+                else if (ch == '{') ++bdepth;
+                else if (ch == '}') --bdepth;
+            }
+            ++j;
+        }
+        if (bdepth != 0) {
+            out.append(css, sp, css.size() - sp);
+            break;
+        }
+        std::string body = css.substr(brace + 1, j - brace - 2);
+        if (evaluateCssSupportsCondition(cond)) {
+            out += resolveCssSupportsRules(body, depth + 1);
+        }
+        pos = j;
+    }
+    return out;
+}
+
+// Resolve @supports, @media calc(...), CSS Generated Content alt-text, min()/max()/clamp(), letter-spacing, small-caps, and place-*!
 static std::string preprocessCssForLitehtml(const std::string& rawCss, int viewportW = 1024, int viewportH = 768) {
     double vw = static_cast<double>(std::max(160, viewportW));
     double vh = static_cast<double>(std::max(120, viewportH));
-    std::string css = stripCssContentAltText(rawCss);
+    std::string css = resolveCssSupportsRules(rawCss);
+    css = stripCssContentAltText(css);
     css = resolveCssMathFunctions(css, vw, vh);
     css = rewriteCssFontVariantSmallCaps(css);
     css = rewriteCssLetterSpacing(css);
@@ -2421,6 +2982,7 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         lhtml.find("place-content") != std::string::npos ||
                         lhtml.find("place-self") != std::string::npos);
     bool hasStyleNeeds = hasStyleTag && (hasMathOrLs ||
+                        lhtml.find("@supports") != std::string::npos ||
                         (lhtml.find("@media") != std::string::npos && lhtml.find("calc(") != std::string::npos) ||
                         lhtml.find("content:") != std::string::npos);
     if (!hasStyleNeeds && !hasMathOrLs) return html;
@@ -3813,7 +4375,7 @@ class QuickDrawHtmlContainer;
 // =========================================================================
 class FormControlElement : public litehtml::html_tag {
 public:
-    enum class Kind { Hidden, Text, Password, Textarea, Submit, Reset, Button, Checkbox, Radio, Select, Range, Color, Date };
+    enum class Kind { Hidden, Text, Password, Textarea, Submit, Reset, Button, Checkbox, Radio, Select, Range, Color, Date, Number };
 
     struct SelectOption {
         std::string value;
@@ -3830,6 +4392,7 @@ public:
     }
 
     Kind kind = Kind::Text;
+    std::string inputType = "text";
     bool nativeCssButton = false;
     std::string ctrlName;
     std::string listId;
@@ -3838,6 +4401,16 @@ public:
     std::string placeholder;
     bool checked = false;
     bool defaultChecked = false;
+    bool requiredAttr = false;
+    std::string patternAttr;
+    int minLengthAttr = -1;
+    int maxLengthAttr = -1;
+    bool hasMinAttr = false;
+    bool hasMaxAttr = false;
+    double minNumAttr = 0.0;
+    double maxNumAttr = 0.0;
+    double stepNumAttr = 1.0;
+    bool stepAnyAttr = false;
     int sizeAttr = 20;
     int colsAttr = 24;
     int rowsAttr = 3;
@@ -4049,15 +4622,47 @@ public:
         const char* rw = get_attr("rows");
         if (rw) { try { rowsAttr = std::clamp(std::stoi(rw), 1, 12); } catch (...) {} }
         checked = defaultChecked = (get_attr("checked") != nullptr);
+        requiredAttr = (get_attr("required") != nullptr);
+        if (const char* pat = get_attr("pattern")) patternAttr = pat;
+        if (const char* minl = get_attr("minlength"); minl && *minl) {
+            int v = std::atoi(minl);
+            if (v >= 0) minLengthAttr = v;
+        }
+        if (const char* maxl = get_attr("maxlength"); maxl && *maxl) {
+            int v = std::atoi(maxl);
+            if (v >= 0) maxLengthAttr = v;
+        }
+        if (const char* mn = get_attr("min"); mn && *mn) {
+            char* ep = nullptr;
+            double v = std::strtod(mn, &ep);
+            if (ep && ep != mn && std::isfinite(v)) { hasMinAttr = true; minNumAttr = v; }
+        }
+        if (const char* mx = get_attr("max"); mx && *mx) {
+            char* ep = nullptr;
+            double v = std::strtod(mx, &ep);
+            if (ep && ep != mx && std::isfinite(v)) { hasMaxAttr = true; maxNumAttr = v; }
+        }
+        if (const char* st = get_attr("step"); st && *st) {
+            if (toLowerASCII(st) == "any") {
+                stepAnyAttr = true;
+            } else {
+                char* ep = nullptr;
+                double v = std::strtod(st, &ep);
+                if (ep && ep != st && std::isfinite(v) && v > 0.0) stepNumAttr = v;
+            }
+        }
 
         if (tagName_ == "select") {
             kind = Kind::Select;
+            inputType = "select-one";
         } else if (tagName_ == "textarea") {
             // Single-row <textarea rows="1"> or role="combobox"/"searchbox" (like Google's search bar)
             // behaves like a single-line search input visually & submits on Enter!
             kind = isSingleRowTextarea() ? Kind::Text : Kind::Textarea;
+            inputType = "textarea";
         } else if (tagName_ == "button") {
             std::string t = toLowerASCII(get_attr("type", "submit"));
+            inputType = t;
             if (t == "reset") kind = Kind::Reset;
             else if (t == "button") kind = Kind::Button;
             else kind = Kind::Submit;
@@ -4069,6 +4674,7 @@ public:
                               (get_attr("style") != nullptr);
         } else {
             std::string t = toLowerASCII(get_attr("type", "text"));
+            inputType = t;
             if (t == "hidden") kind = Kind::Hidden;
             else if (t == "submit" || t == "image") kind = Kind::Submit;
             else if (t == "reset") kind = Kind::Reset;
@@ -4076,7 +4682,9 @@ public:
             else if (t == "password") kind = Kind::Password;
             else if (t == "checkbox") kind = Kind::Checkbox;
             else if (t == "radio") kind = Kind::Radio;
-            else if (t == "range") {
+            else if (t == "number") {
+                kind = Kind::Number;
+            } else if (t == "range") {
                 kind = Kind::Range;
                 if (const char* mn = get_attr("min"); mn && *mn) rangeMin = std::atof(mn);
                 if (const char* mx = get_attr("max"); mx && *mx) rangeMax = std::atof(mx);
@@ -4101,7 +4709,12 @@ public:
             } else if (t == "date") {
                 kind = Kind::Date;
                 if (placeholder.empty()) placeholder = "YYYY-MM-DD";
-            } else kind = Kind::Text;
+            } else if (t == "time") {
+                kind = Kind::Text;
+                if (placeholder.empty()) placeholder = "HH:MM";
+            } else {
+                kind = Kind::Text;
+            }
         }
         collapseCursor(value.size());
     }
@@ -4155,7 +4768,84 @@ public:
     }
 
     bool isTextEditable() const {
-        return kind == Kind::Text || kind == Kind::Password || kind == Kind::Textarea || kind == Kind::Date;
+        return kind == Kind::Text || kind == Kind::Password || kind == Kind::Textarea ||
+               kind == Kind::Date || kind == Kind::Number;
+    }
+
+    bool stepNumber(int delta) {
+        if (kind != Kind::Number || delta == 0) return false;
+        double cur = 0.0;
+        bool parsed = false;
+        if (!value.empty()) {
+            char* ep = nullptr;
+            double v = std::strtod(value.c_str(), &ep);
+            if (ep && ep != value.c_str() && std::isfinite(v)) { cur = v; parsed = true; }
+        }
+        double step = (stepNumAttr > 1e-9) ? stepNumAttr : 1.0;
+        if (!parsed) {
+            cur = hasMinAttr ? minNumAttr : 0.0;
+            if (delta < 0 && hasMaxAttr && !hasMinAttr) cur = maxNumAttr;
+        } else {
+            cur += static_cast<double>(delta) * step;
+        }
+        if (hasMinAttr && cur < minNumAttr) cur = minNumAttr;
+        if (hasMaxAttr && cur > maxNumAttr) cur = maxNumAttr;
+        value = formatRangeValue(cur, stepAnyAttr ? 0.0 : step);
+        collapseCursor(value.size());
+        return true;
+    }
+
+    std::string validateNative() const {
+        if (kind == Kind::Hidden || kind == Kind::Submit || kind == Kind::Reset || kind == Kind::Button) return {};
+        if (get_attr("disabled") != nullptr) return {};
+        if (requiredAttr) {
+            if (kind == Kind::Checkbox || kind == Kind::Radio) {
+                if (!checked) return "Please check this box if you want to proceed.";
+            } else if (value.empty()) {
+                return "Please fill out this field.";
+            }
+        }
+        if (value.empty()) return {};
+        if (minLengthAttr >= 0 && static_cast<int>(value.size()) < minLengthAttr) {
+            return "Please lengthen this text to " + std::to_string(minLengthAttr) + " characters or more.";
+        }
+        if (maxLengthAttr >= 0 && static_cast<int>(value.size()) > maxLengthAttr) {
+            return "Please shorten this text to " + std::to_string(maxLengthAttr) + " characters or less.";
+        }
+        if (inputType == "email") {
+            size_t at = value.find('@');
+            size_t dot = (at != std::string::npos) ? value.find('.', at + 2) : std::string::npos;
+            if (at == std::string::npos || at == 0 || dot == std::string::npos || dot + 1 >= value.size() ||
+                value.find(' ') != std::string::npos) {
+                return "Please enter a valid email address.";
+            }
+        } else if (inputType == "url") {
+            size_t sch = value.find("://");
+            if (sch == std::string::npos || sch == 0 || sch + 3 >= value.size() ||
+                value.find(' ') != std::string::npos) {
+                return "Please enter a valid URL.";
+            }
+        } else if (inputType == "time") {
+            int hh = -1, mm = -1;
+            if (value.size() < 5 || value[2] != ':' ||
+                std::sscanf(value.c_str(), "%2d:%2d", &hh, &mm) != 2 ||
+                hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+                return "Please enter a valid time (HH:MM).";
+            }
+        } else if (kind == Kind::Number) {
+            char* ep = nullptr;
+            double v = std::strtod(value.c_str(), &ep);
+            if (!ep || ep == value.c_str() || *trimASCII(ep).c_str() != '\0' || !std::isfinite(v)) {
+                return "Please enter a number.";
+            }
+            if (hasMinAttr && v < minNumAttr) {
+                return "Value must be greater than or equal to " + formatRangeValue(minNumAttr, 0.0) + ".";
+            }
+            if (hasMaxAttr && v > maxNumAttr) {
+                return "Value must be less than or equal to " + formatRangeValue(maxNumAttr, 0.0) + ".";
+            }
+        }
+        return {};
     }
 
     const std::string& tagName() const { return tagName_; }
@@ -7264,6 +7954,12 @@ void FormControlElement::get_content_size(litehtml::size& sz, litehtml::pixel_t 
         sz.height = 22_px;
         return;
     }
+    if (kind == Kind::Number) {
+        int wantW = std::clamp(sizeAttr * 7 + 22, 84, 180);
+        sz.width = litehtml::pixel_t(std::min(mw, wantW));
+        sz.height = 22_px;
+        return;
+    }
     if ((kind == Kind::Textarea || tagName_ == "textarea") && value.empty()) {
         std::string txt;
         get_text(txt);
@@ -7458,6 +8154,40 @@ void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, liteh
     } else {
         MacToolboxWidgetAdapter fallback;
         fallback.drawControl(qd, st);
+    }
+
+    // For HTML5 <input type="number">, paint crisp right-hand up/down spinner buttons!
+    if (kind == Kind::Number && w >= 42 && h >= 14) {
+        int spinW = 16;
+        int sx0 = r.right - spinW;
+        int midY = r.top + h / 2;
+        MacRect spinR = {static_cast<int16_t>(r.top + 1), static_cast<int16_t>(sx0),
+                         static_cast<int16_t>(r.bottom - 1), static_cast<int16_t>(r.right - 1)};
+        if (qd.colorMode()) {
+            qd.fillRectRGB(spinR, {236, 239, 246});
+            qd.setForeColor({132, 140, 156});
+            qd.moveTo(sx0, r.top + 1);
+            qd.lineTo(sx0, r.bottom - 2);
+            qd.moveTo(sx0, midY);
+            qd.lineTo(r.right - 2, midY);
+        } else {
+            qd.fillRect(spinR, QuickDraw::PAT_WHITE);
+            qd.moveTo(sx0, r.top + 1);
+            qd.lineTo(sx0, r.bottom - 2);
+            qd.moveTo(sx0, midY);
+            qd.lineTo(r.right - 2, midY);
+        }
+        int cx = sx0 + spinW / 2;
+        int upBaseY = std::max<int>(r.top + 4, midY - 2);
+        int dnBaseY = std::min<int>(r.bottom - 4, midY + 2);
+        RGBColor arrowCol = qd.colorMode() ? RGBColor{48, 54, 66} : RGBColor{0, 0, 0};
+        if (qd.colorMode()) qd.setForeColor(arrowCol);
+        for (int k = 0; k < 3; ++k) {
+            qd.moveTo(cx - (2 - k), upBaseY - k);
+            qd.lineTo(cx + (2 - k), upBaseY - k);
+            qd.moveTo(cx - (2 - k), dnBaseY + k);
+            qd.lineTo(cx + (2 - k), dnBaseY + k);
+        }
     }
 
     // For HTML5 <input type="date">, paint a crisp mini calendar badge on the right side
@@ -10388,6 +11118,114 @@ static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
         svg::parseSvgColor(readStr(idx), outCol, black);
     };
 
+    auto readDashArray = [&](int idx) -> std::vector<float> {
+        std::vector<float> out;
+        if (idx < argc && JS_IsObject(argv[idx])) {
+            JSValue lenV = JS_GetPropertyStr(ctx, argv[idx], "length");
+            uint32_t len = 0;
+            JS_ToUint32(ctx, &len, lenV);
+            JS_FreeValue(ctx, lenV);
+            for (uint32_t i = 0; i < len && i < 32; ++i) {
+                JSValue dv = JS_GetPropertyUint32(ctx, argv[idx], i);
+                double d = 0.0;
+                if (JS_ToFloat64(ctx, &d, dv) == 0 && std::isfinite(d) && d >= 0.0) {
+                    out.push_back(static_cast<float>(d));
+                }
+                JS_FreeValue(ctx, dv);
+            }
+        }
+        return out;
+    };
+
+    if (op == "getImageData" && argc >= 8) {
+        int sx = static_cast<int>(std::floor(readDouble(4)));
+        int sy = static_cast<int>(std::floor(readDouble(5)));
+        int sw = static_cast<int>(std::trunc(readDouble(6)));
+        int sh = static_cast<int>(std::trunc(readDouble(7)));
+        if (sw < 0) { sx += sw; sw = -sw; }
+        if (sh < 0) { sy += sh; sh = -sh; }
+        sw = std::clamp(sw, 1, 1024);
+        sh = std::clamp(sh, 1, 1024);
+        std::vector<uint8_t> outBuf(static_cast<size_t>(sw) * static_cast<size_t>(sh) * 4u, 0);
+        for (int y = 0; y < sh; ++y) {
+            int cy = sy + y;
+            if (cy < 0 || cy >= surf.height) continue;
+            for (int x = 0; x < sw; ++x) {
+                int cx = sx + x;
+                if (cx < 0 || cx >= surf.width) continue;
+                const uint8_t* sp = surf.rgba.data() + static_cast<size_t>(cy * surf.width + cx) * 4u;
+                uint8_t* dp = outBuf.data() + static_cast<size_t>(y * sw + x) * 4u;
+                dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = sp[3];
+            }
+        }
+        return JS_NewArrayBufferCopy(ctx, outBuf.data(), outBuf.size());
+    }
+
+    if (op == "putImageData" && argc >= 9) {
+        int dx = static_cast<int>(std::floor(readDouble(4)));
+        int dy = static_cast<int>(std::floor(readDouble(5)));
+        int iw = static_cast<int>(std::trunc(readDouble(6)));
+        int ih = static_cast<int>(std::trunc(readDouble(7)));
+        if (iw <= 0 || ih <= 0) return JS_UNDEFINED;
+        std::vector<uint8_t> tmpBytes;
+        const uint8_t* srcBytes = nullptr;
+        size_t srcLen = 0;
+        size_t abOff = 0, abLen = 0, abBpe = 0;
+        JSValue abVal = JS_GetTypedArrayBuffer(ctx, argv[8], &abOff, &abLen, &abBpe);
+        if (!JS_IsException(abVal)) {
+            size_t totalLen = 0;
+            uint8_t* ptr = JS_GetArrayBuffer(ctx, &totalLen, abVal);
+            if (ptr && abOff + abLen <= totalLen) {
+                srcBytes = ptr + abOff;
+                srcLen = abLen;
+            }
+            JS_FreeValue(ctx, abVal);
+        } else {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            size_t totalLen = 0;
+            uint8_t* ptr = JS_GetArrayBuffer(ctx, &totalLen, argv[8]);
+            if (ptr && totalLen > 0) {
+                srcBytes = ptr;
+                srcLen = totalLen;
+            } else if (JS_IsObject(argv[8])) {
+                size_t want = static_cast<size_t>(iw) * static_cast<size_t>(ih) * 4u;
+                tmpBytes.assign(want, 0);
+                JSValue lv = JS_GetPropertyStr(ctx, argv[8], "length");
+                uint32_t plen = 0;
+                JS_ToUint32(ctx, &plen, lv);
+                JS_FreeValue(ctx, lv);
+                size_t copyN = std::min<size_t>(want, plen);
+                for (size_t i = 0; i < copyN; ++i) {
+                    JSValue v = JS_GetPropertyUint32(ctx, argv[8], static_cast<uint32_t>(i));
+                    int32_t iv = 0;
+                    JS_ToInt32(ctx, &iv, v);
+                    JS_FreeValue(ctx, v);
+                    tmpBytes[i] = static_cast<uint8_t>(std::clamp(iv, 0, 255));
+                }
+                srcBytes = tmpBytes.data();
+                srcLen = tmpBytes.size();
+            }
+        }
+        if (!srcBytes || srcLen < 4u) return JS_UNDEFINED;
+        for (int y = 0; y < ih; ++y) {
+            int ty = dy + y;
+            if (ty < 0 || ty >= surf.height) continue;
+            for (int x = 0; x < iw; ++x) {
+                int tx = dx + x;
+                if (tx < 0 || tx >= surf.width) continue;
+                size_t si = static_cast<size_t>(y * iw + x) * 4u;
+                if (si + 4u > srcLen) continue;
+                uint8_t* dp = surf.rgba.data() + static_cast<size_t>(ty * surf.width + tx) * 4u;
+                dp[0] = srcBytes[si + 0];
+                dp[1] = srcBytes[si + 1];
+                dp[2] = srcBytes[si + 2];
+                dp[3] = srcBytes[si + 3];
+            }
+        }
+        jctx->canvasDirty = true;
+        return JS_UNDEFINED;
+    }
+
     if (op == "toDataURL") {
         std::string b64 = encodeRgbaToPngBase64(surf.rgba.data(), surf.width, surf.height);
         std::string uri = "data:image/png;base64," + b64;
@@ -10554,8 +11392,11 @@ static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
             svg::rasterizeSubpaths(surf.rgba, surf.width, surf.height, subs, mat, col, alpha, false,
                                    hasGrad ? &grad : nullptr);
         } else {
+            auto dashes = readDashArray(12);
+            float dashOff = static_cast<float>(readDouble(13, 0.0));
             svg::strokeSubpaths(surf.rgba, surf.width, surf.height, subs, mat,
-                                hasGrad ? grad.stops.front().color : col, lineW, alpha);
+                                hasGrad ? grad.stops.front().color : col, lineW, alpha,
+                                nullptr, dashes.empty() ? nullptr : &dashes, dashOff);
         }
         jctx->canvasDirty = true;
         return JS_UNDEFINED;
@@ -10612,8 +11453,11 @@ static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
                 svg::rasterizeSubpaths(surf.rgba, surf.width, surf.height, subs, mat, col, alpha, false,
                                        hasGrad ? &grad : nullptr);
             } else {
+                auto dashes = readDashArray(9);
+                float dashOff = static_cast<float>(readDouble(10, 0.0));
                 svg::strokeSubpaths(surf.rgba, surf.width, surf.height, subs, mat,
-                                    hasGrad ? grad.stops.front().color : col, lineW, alpha);
+                                    hasGrad ? grad.stops.front().color : col, lineW, alpha,
+                                    nullptr, dashes.empty() ? nullptr : &dashes, dashOff);
             }
             jctx->canvasDirty = true;
         }
@@ -10650,14 +11494,66 @@ static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
         else if (baseline == "bottom") ty -= m.descent;
 
         uint8_t effA = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((col.a / 255.0f) * alpha * 255.0f)), 0, 255));
-        TrueTypeFonts::instance().drawTextToRgba(surf.rgba.data(), surf.width, surf.height,
-                                                 spec, txt.data(), txt.size(),
-                                                 tx, ty, {col.r, col.g, col.b}, effA);
+        if (op == "strokeText") {
+            // Render glyph alpha silhouette into temp buffer and extract crisp 1px outer contour!
+            std::vector<uint8_t> glyphBuf(static_cast<size_t>(surf.width) * static_cast<size_t>(surf.height) * 4u, 0);
+            TrueTypeFonts::instance().drawTextToRgba(glyphBuf.data(), surf.width, surf.height,
+                                                     spec, txt.data(), txt.size(),
+                                                     tx, ty, {col.r, col.g, col.b}, 255);
+            std::vector<uint8_t> outlineBuf(glyphBuf.size(), 0);
+            for (int py = 0; py < surf.height; ++py) {
+                for (int px = 0; px < surf.width; ++px) {
+                    size_t idx = static_cast<size_t>(py * surf.width + px);
+                    uint8_t cA = glyphBuf[idx * 4u + 3u];
+                    uint8_t maxN = 0;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        int ny = py + dy;
+                        if (ny < 0 || ny >= surf.height) continue;
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            int nx = px + dx;
+                            if (nx < 0 || nx >= surf.width) continue;
+                            maxN = std::max(maxN, glyphBuf[static_cast<size_t>(ny * surf.width + nx) * 4u + 3u]);
+                        }
+                    }
+                    int edgeA = static_cast<int>(maxN) - static_cast<int>(cA);
+                    if (edgeA < 48 && cA > 0 && cA < 220) edgeA = static_cast<int>(cA);
+                    if (edgeA > 0) {
+                        outlineBuf[idx * 4u + 0u] = col.r;
+                        outlineBuf[idx * 4u + 1u] = col.g;
+                        outlineBuf[idx * 4u + 2u] = col.b;
+                        outlineBuf[idx * 4u + 3u] = static_cast<uint8_t>(std::clamp((edgeA * static_cast<int>(effA)) / 255, 0, 255));
+                    }
+                }
+            }
+            svg::compositeRgbaOver(surf.rgba, outlineBuf);
+        } else {
+            TrueTypeFonts::instance().drawTextToRgba(surf.rgba.data(), surf.width, surf.height,
+                                                     spec, txt.data(), txt.size(),
+                                                     tx, ty, {col.r, col.g, col.b}, effA);
+        }
         jctx->canvasDirty = true;
         return JS_UNDEFINED;
     }
 
     return JS_UNDEFINED;
+}
+
+static JSValue jsCssSupports(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_NewBool(ctx, 0);
+    const char* a = JS_ToCString(ctx, argv[0]);
+    if (!a) return JS_NewBool(ctx, 0);
+    std::string sa(a);
+    JS_FreeCString(ctx, a);
+    bool res = false;
+    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+        const char* b = JS_ToCString(ctx, argv[1]);
+        std::string sb = b ? b : "";
+        if (b) JS_FreeCString(ctx, b);
+        res = evaluateCssSupportsDeclaration(sa, sb);
+    } else {
+        res = evaluateCssSupportsCondition(sa);
+    }
+    return JS_NewBool(ctx, res ? 1 : 0);
 }
 
 static JSValue jsMakeLiveDomWrapper(JSContext* ctx, const std::shared_ptr<litehtml::element>& el) {
@@ -11605,6 +12501,8 @@ static const char* kWebApiPolyfillJS = R"JS(
       fillStyle: '#000000',
       strokeStyle: '#000000',
       lineWidth: 1,
+      lineDashOffset: 0,
+      _lineDash: [],
       globalAlpha: 1,
       font: '12px sans-serif',
       textAlign: 'left',
@@ -11616,7 +12514,8 @@ static const char* kWebApiPolyfillJS = R"JS(
       save: function() {
         stateStack.push({
           fillStyle: this.fillStyle, strokeStyle: this.strokeStyle,
-          lineWidth: this.lineWidth, globalAlpha: this.globalAlpha,
+          lineWidth: this.lineWidth, lineDashOffset: this.lineDashOffset,
+          lineDash: this._lineDash.slice(), globalAlpha: this.globalAlpha,
           font: this.font, textAlign: this.textAlign, textBaseline: this.textBaseline,
           mat: this._mat.slice()
         });
@@ -11625,9 +12524,42 @@ static const char* kWebApiPolyfillJS = R"JS(
         var s = stateStack.pop();
         if (!s) return;
         this.fillStyle = s.fillStyle; this.strokeStyle = s.strokeStyle;
-        this.lineWidth = s.lineWidth; this.globalAlpha = s.globalAlpha;
+        this.lineWidth = s.lineWidth; this.lineDashOffset = s.lineDashOffset;
+        this._lineDash = s.lineDash; this.globalAlpha = s.globalAlpha;
         this.font = s.font; this.textAlign = s.textAlign; this.textBaseline = s.textBaseline;
         this._mat = s.mat;
+      },
+      setLineDash: function(segs) {
+        if (!Array.isArray(segs)) return;
+        var clean = [];
+        for (var i = 0; i < segs.length; i++) {
+          var v = Number(segs[i]);
+          if (!isFinite(v) || v < 0) return;
+          clean.push(v);
+        }
+        if ((clean.length & 1) === 1) clean = clean.concat(clean);
+        this._lineDash = clean;
+      },
+      getLineDash: function() { return this._lineDash.slice(); },
+      createImageData: function(a, b) {
+        var iw = (a && typeof a === 'object') ? (Number(a.width) || 1) : (Number(a) || 1);
+        var ih = (a && typeof a === 'object') ? (Number(a.height) || 1) : (Number(b) || 1);
+        iw = Math.max(1, Math.floor(Math.abs(iw)));
+        ih = Math.max(1, Math.floor(Math.abs(ih)));
+        return { width: iw, height: ih, data: new Uint8ClampedArray(iw * ih * 4) };
+      },
+      getImageData: function(sx, sy, sw, sh) {
+        var rw = Math.max(1, Math.floor(Math.abs(Number(sw) || 0)));
+        var rh = Math.max(1, Math.floor(Math.abs(Number(sh) || 0)));
+        var ab = g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'getImageData',
+                                      Number(sx) || 0, Number(sy) || 0, Number(sw) || 0, Number(sh) || 0);
+        return { width: rw, height: rh, data: ab ? new Uint8ClampedArray(ab) : new Uint8ClampedArray(rw * rh * 4) };
+      },
+      putImageData: function(imgData, dx, dy) {
+        if (!imgData || !imgData.data) return;
+        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'putImageData',
+                             Number(dx) || 0, Number(dy) || 0, Number(imgData.width) || 0, Number(imgData.height) || 0,
+                             imgData.data);
       },
       translate: function(x, y) { this._mat = mulMat(this._mat, [1, 0, 0, 1, Number(x)||0, Number(y)||0]); },
       scale: function(x, y) { this._mat = mulMat(this._mat, [Number(x)||1, 0, 0, Number(y)||1, 0, 0]); },
@@ -11654,7 +12586,7 @@ static const char* kWebApiPolyfillJS = R"JS(
       },
       strokeRect: function(x, y, w, h) {
         var ss = (this.strokeStyle && this.strokeStyle.__isGradient) ? this.strokeStyle : String(this.strokeStyle);
-        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'strokeRect', x, y, w, h, ss, this.globalAlpha, this.lineWidth, this._mat);
+        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'strokeRect', x, y, w, h, ss, this.globalAlpha, this.lineWidth, this._mat, this._lineDash, this.lineDashOffset);
       },
       drawImage: function(src) {
         if (!src) return;
@@ -11710,6 +12642,57 @@ static const char* kWebApiPolyfillJS = R"JS(
           else this.lineTo(px, py);
         }
       },
+      arcTo: function(x1, y1, x2, y2, r) {
+        x1 = Number(x1) || 0; y1 = Number(y1) || 0;
+        x2 = Number(x2) || 0; y2 = Number(y2) || 0;
+        r = Number(r) || 0;
+        if (r < 0) return;
+        if (!curSub) { this.moveTo(x1, y1); return; }
+        var x0 = curX, y0 = curY;
+        var dx0 = x0 - x1, dy0 = y0 - y1;
+        var dx2 = x2 - x1, dy2 = y2 - y1;
+        var l0 = Math.hypot(dx0, dy0), l2 = Math.hypot(dx2, dy2);
+        if (r === 0 || l0 < 1e-6 || l2 < 1e-6) { this.lineTo(x1, y1); return; }
+        var u0x = dx0 / l0, u0y = dy0 / l0;
+        var u2x = dx2 / l2, u2y = dy2 / l2;
+        var cross = u0x * u2y - u0y * u2x;
+        if (Math.abs(cross) < 1e-6) { this.lineTo(x1, y1); return; }
+        var dot = Math.max(-1, Math.min(1, u0x * u2x + u0y * u2y));
+        var halfAngle = Math.acos(dot) * 0.5;
+        var tanDist = r / Math.tan(halfAngle);
+        var t1x = x1 + u0x * tanDist, t1y = y1 + u0y * tanDist;
+        var t2x = x1 + u2x * tanDist, t2y = y1 + u2y * tanDist;
+        var sign = cross > 0 ? 1 : -1;
+        var cx = t1x - u0y * r * sign, cy = t1y + u0x * r * sign;
+        var a1 = Math.atan2(t1y - cy, t1x - cx);
+        var a2 = Math.atan2(t2y - cy, t2x - cx);
+        this.lineTo(t1x, t1y);
+        this.arc(cx, cy, r, a1, a2, cross > 0);
+      },
+      ellipse: function(cx, cy, rx, ry, rot, sa, ea, ccw) {
+        cx = Number(cx) || 0; cy = Number(cy) || 0;
+        rx = Math.max(0, Number(rx) || 0); ry = Math.max(0, Number(ry) || 0);
+        rot = Number(rot) || 0; sa = Number(sa) || 0; ea = Number(ea) || 0;
+        var diff = ea - sa;
+        if (ccw) {
+          if (diff >= 0) diff = diff - Math.PI * 2 * (Math.floor(diff / (Math.PI * 2)) + 1);
+          if (diff < -Math.PI * 2) diff = -Math.PI * 2;
+        } else {
+          if (diff <= 0) diff = diff + Math.PI * 2 * (Math.floor(-diff / (Math.PI * 2)) + 1);
+          if (diff > Math.PI * 2) diff = Math.PI * 2;
+        }
+        var maxR = Math.max(rx, ry);
+        var steps = Math.max(12, Math.min(72, Math.ceil(Math.abs(diff) * Math.max(6, maxR * 0.4))));
+        var cr = Math.cos(rot), sr = Math.sin(rot);
+        for (var i = 0; i <= steps; i++) {
+          var a = sa + (diff * i) / steps;
+          var ex = rx * Math.cos(a), ey = ry * Math.sin(a);
+          var px = cx + ex * cr - ey * sr;
+          var py = cy + ex * sr + ey * cr;
+          if (i === 0 && !curSub) this.moveTo(px, py);
+          else this.lineTo(px, py);
+        }
+      },
       quadraticCurveTo: function(cpx, cpy, x, y) {
         if (!curSub) this.moveTo(cpx, cpy);
         var x0 = curX, y0 = curY;
@@ -11733,7 +12716,7 @@ static const char* kWebApiPolyfillJS = R"JS(
       },
       stroke: function() {
         var ss = (this.strokeStyle && this.strokeStyle.__isGradient) ? this.strokeStyle : String(this.strokeStyle);
-        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'strokePath', subpaths, ss, this.globalAlpha, this.lineWidth, this._mat);
+        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'strokePath', subpaths, ss, this.globalAlpha, this.lineWidth, this._mat, this._lineDash, this.lineDashOffset);
       },
       fillText: function(txt, x, y) {
         g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'fillText', String(txt), x, y, String(this.fillStyle), this.globalAlpha, String(this.font), String(this.textAlign), String(this.textBaseline), this._mat);
@@ -12329,6 +13312,201 @@ static const char* kWebApiPolyfillJS = R"JS(
           }
         }
       });
+    } else if (upper === 'INPUT' || upper === 'TEXTAREA' || upper === 'SELECT') {
+      var _fVal = '';
+      var _customValMsg = '';
+      el.oninvalid = null;
+      el.oninput = null;
+      el.onchange = null;
+      el.setCustomValidity = function(msg) {
+        _customValMsg = String(msg === undefined || msg === null ? '' : msg);
+      };
+      var _computeValidity = function() {
+        var t = (upper === 'INPUT') ? String(el.type || el.attributes['type'] || 'text').toLowerCase()
+                                    : (upper === 'TEXTAREA' ? 'textarea' : 'select-one');
+        var v = String(_fVal === undefined || _fVal === null ? '' : _fVal);
+        var req = Object.prototype.hasOwnProperty.call(el.attributes, 'required');
+        var pat = Object.prototype.hasOwnProperty.call(el.attributes, 'pattern') ? String(el.attributes['pattern']) : '';
+        var minL = Object.prototype.hasOwnProperty.call(el.attributes, 'minlength') ? parseInt(el.attributes['minlength'], 10) : -1;
+        var maxL = Object.prototype.hasOwnProperty.call(el.attributes, 'maxlength') ? parseInt(el.attributes['maxlength'], 10) : -1;
+        var minS = Object.prototype.hasOwnProperty.call(el.attributes, 'min') ? String(el.attributes['min']).trim() : '';
+        var maxS = Object.prototype.hasOwnProperty.call(el.attributes, 'max') ? String(el.attributes['max']).trim() : '';
+        var valueMissing = req && ((t === 'checkbox' || t === 'radio') ? !el.checked : (v === ''));
+        var typeMismatch = false;
+        var badInput = false;
+        var patternMismatch = false;
+        var tooShort = false;
+        var tooLong = false;
+        var rangeUnderflow = false;
+        var rangeOverflow = false;
+        var stepMismatch = false;
+        if (v !== '') {
+          if (t === 'email') {
+            typeMismatch = !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
+          } else if (t === 'url') {
+            typeMismatch = !/^[a-z][a-z0-9+.-]*:\/\/[^\s]+$/i.test(v);
+          } else if (t === 'time') {
+            typeMismatch = !/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(v);
+          } else if (t === 'number' || t === 'range') {
+            var num = Number(v);
+            if (isNaN(num) || !isFinite(num)) {
+              badInput = true;
+            } else {
+              if (minS !== '' && !isNaN(Number(minS)) && num < Number(minS)) rangeUnderflow = true;
+              if (maxS !== '' && !isNaN(Number(maxS)) && num > Number(maxS)) rangeOverflow = true;
+            }
+          }
+          if (pat !== '') {
+            try {
+              var re = new RegExp('^(?:' + pat + ')$');
+              if (!re.test(v)) patternMismatch = true;
+            } catch (e) {}
+          }
+          if (!isNaN(minL) && minL >= 0 && v.length < minL) tooShort = true;
+          if (!isNaN(maxL) && maxL >= 0 && v.length > maxL) tooLong = true;
+        }
+        var customError = (_customValMsg !== '');
+        var valid = !(valueMissing || typeMismatch || badInput || patternMismatch ||
+                      tooShort || tooLong || rangeUnderflow || rangeOverflow || stepMismatch || customError);
+        return {
+          valid: valid,
+          valueMissing: valueMissing,
+          typeMismatch: typeMismatch,
+          patternMismatch: patternMismatch,
+          tooShort: tooShort,
+          tooLong: tooLong,
+          rangeUnderflow: rangeUnderflow,
+          rangeOverflow: rangeOverflow,
+          stepMismatch: stepMismatch,
+          badInput: badInput,
+          customError: customError
+        };
+      };
+      Object.defineProperties(el, {
+        value: {
+          enumerable: true,
+          get: function() { return _fVal; },
+          set: function(v) {
+            _fVal = String(v === undefined || v === null ? '' : v);
+            this.attributes['value'] = _fVal;
+            this.__dirtyInputValue = true;
+          }
+        },
+        name: {
+          enumerable: true,
+          get: function() { return this.attributes['name'] || ''; },
+          set: function(v) { this.attributes['name'] = String(v || ''); }
+        },
+        required: {
+          enumerable: true,
+          get: function() { return Object.prototype.hasOwnProperty.call(this.attributes, 'required'); },
+          set: function(v) { if (v) this.attributes['required'] = ''; else delete this.attributes['required']; }
+        },
+        pattern: {
+          enumerable: true,
+          get: function() { return this.attributes['pattern'] || ''; },
+          set: function(v) { this.attributes['pattern'] = String(v || ''); }
+        },
+        minLength: {
+          enumerable: true,
+          get: function() {
+            var n = parseInt(this.attributes['minlength'], 10);
+            return isNaN(n) ? -1 : n;
+          },
+          set: function(v) { this.attributes['minlength'] = String(parseInt(v, 10)); }
+        },
+        maxLength: {
+          enumerable: true,
+          get: function() {
+            var n = parseInt(this.attributes['maxlength'], 10);
+            return isNaN(n) ? -1 : n;
+          },
+          set: function(v) { this.attributes['maxlength'] = String(parseInt(v, 10)); }
+        },
+        min: {
+          enumerable: true,
+          get: function() { return this.attributes['min'] || ''; },
+          set: function(v) { this.attributes['min'] = String(v); }
+        },
+        max: {
+          enumerable: true,
+          get: function() { return this.attributes['max'] || ''; },
+          set: function(v) { this.attributes['max'] = String(v); }
+        },
+        step: {
+          enumerable: true,
+          get: function() { return this.attributes['step'] || ''; },
+          set: function(v) { this.attributes['step'] = String(v); }
+        },
+        validity: { enumerable: true, get: _computeValidity },
+        validationMessage: {
+          enumerable: true,
+          get: function() {
+            var v = _computeValidity();
+            if (v.valid) return '';
+            if (v.customError) return _customValMsg;
+            if (v.valueMissing) return 'Please fill out this field.';
+            if (v.typeMismatch) return 'Please enter a valid ' + (this.type || 'value') + '.';
+            if (v.badInput) return 'Please enter a number.';
+            if (v.patternMismatch) return 'Please match the requested format.';
+            if (v.tooShort) return 'Please lengthen this text to ' + this.minLength + ' characters or more.';
+            if (v.tooLong) return 'Please shorten this text to ' + this.maxLength + ' characters or less.';
+            if (v.rangeUnderflow) return 'Value must be greater than or equal to ' + this.min + '.';
+            if (v.rangeOverflow) return 'Value must be less than or equal to ' + this.max + '.';
+            return 'Invalid value.';
+          }
+        }
+      });
+      el.checkValidity = function() {
+        var ok = this.validity.valid;
+        if (!ok) this.dispatchEvent(new g.Event('invalid', { bubbles: false, cancelable: true }));
+        return ok;
+      };
+      el.reportValidity = function() { return this.checkValidity(); };
+      el.stepUp = function(n) {
+        var mult = (n === undefined) ? 1 : (Number(n) || 1);
+        var st = parseFloat(this.step);
+        if (isNaN(st) || st <= 0) st = 1;
+        var cur = parseFloat(this.value);
+        if (isNaN(cur)) cur = (this.min !== '' && !isNaN(Number(this.min))) ? Number(this.min) : 0;
+        else cur += st * mult;
+        if (this.max !== '' && !isNaN(Number(this.max)) && cur > Number(this.max)) cur = Number(this.max);
+        if (this.min !== '' && !isNaN(Number(this.min)) && cur < Number(this.min)) cur = Number(this.min);
+        this.value = String(cur);
+      };
+      el.stepDown = function(n) { this.stepUp(-((n === undefined) ? 1 : (Number(n) || 1))); };
+    } else if (upper === 'FORM') {
+      Object.defineProperty(el, 'elements', {
+        enumerable: true,
+        get: function() {
+          var out = [];
+          function walk(node) {
+            if (!node || !node.children) return;
+            for (var i = 0; i < node.children.length; i++) {
+              var ch = node.children[i];
+              if (ch.tagName === 'INPUT' || ch.tagName === 'TEXTAREA' || ch.tagName === 'SELECT' || ch.tagName === 'BUTTON') {
+                out.push(ch);
+              }
+              walk(ch);
+            }
+          }
+          walk(this);
+          return out;
+        }
+      });
+      el.checkValidity = function() {
+        var list = this.elements;
+        var allOk = true;
+        for (var i = 0; i < list.length; i++) {
+          var c = list[i];
+          if (c.tagName === 'BUTTON') continue;
+          var ct = String(c.type || '').toLowerCase();
+          if (ct === 'submit' || ct === 'reset' || ct === 'button' || ct === 'hidden') continue;
+          if (typeof c.checkValidity === 'function' && !c.checkValidity()) allOk = false;
+        }
+        return allOk;
+      };
+      el.reportValidity = function() { return this.checkValidity(); };
     }
     return el;
   }
@@ -12681,25 +13859,351 @@ static const char* kWebApiPolyfillJS = R"JS(
     };
     return Promise.resolve(resp);
   };
-  g.XMLHttpRequest = function() {
-    this.readyState = 0; this.status = 0; this.statusText = ''; this.responseText = ''; this._method = 'GET'; this._ct = '';
-    attachEventTarget(this);
-    this.open = function(m, u) { this._method = String(m || 'GET'); this._url = String(u || ''); this.readyState = 1; };
-    this.setRequestHeader = function() {};
-    this.getResponseHeader = function(k) { return String(k || '').toLowerCase() === 'content-type' ? (this._ct || null) : null; };
-    this.send = function(body) {
-      var r = g.__macweb_fetch_sync(this._url || '', this._method || 'GET', body !== undefined && body !== null ? String(body) : '');
-      this.status = r ? r.status : 0;
-      this.statusText = r ? (r.statusText || '') : '';
-      this._ct = r ? (r.contentType || '') : '';
-      this.responseText = r ? r.bodyText : '';
-      this.readyState = 4;
-      if (typeof this.onreadystatechange === 'function') this.onreadystatechange();
-      this.dispatchEvent(new g.Event('readystatechange'));
-      if (typeof this.onload === 'function') this.onload();
-      this.dispatchEvent(new g.Event('load'));
-    };
+  // CSS.supports(prop, val) / CSS.supports(conditionText)
+  g.CSS = {
+    supports: function(a, b) {
+      if (typeof g.__macweb_css_supports !== 'function') return false;
+      return arguments.length >= 2 ? !!g.__macweb_css_supports(String(a), String(b))
+                                   : !!g.__macweb_css_supports(String(a));
+    }
   };
+
+  // Full HTML5 XMLHttpRequest (HTTP/HTTPS + data: + blob: + headers + abort + events)
+  function XMLHttpRequest() {
+    this.UNSENT = 0; this.OPENED = 1; this.HEADERS_RECEIVED = 2; this.LOADING = 3; this.DONE = 4;
+    this.readyState = 0;
+    this.status = 0;
+    this.statusText = '';
+    this.responseText = '';
+    this.response = '';
+    this.responseURL = '';
+    this.responseType = '';
+    this.onreadystatechange = null;
+    this.onload = null;
+    this.onerror = null;
+    this.onabort = null;
+    this.onloadend = null;
+    this._method = 'GET';
+    this._url = '';
+    this._async = true;
+    this._aborted = false;
+    this._reqHeaders = Object.create(null);
+    this._respHeaders = Object.create(null);
+    attachEventTarget(this);
+  }
+  XMLHttpRequest.UNSENT = 0; XMLHttpRequest.OPENED = 1; XMLHttpRequest.HEADERS_RECEIVED = 2;
+  XMLHttpRequest.LOADING = 3; XMLHttpRequest.DONE = 4;
+  XMLHttpRequest.prototype.open = function(method, url, asyncFlag) {
+    this._method = String(method || 'GET').toUpperCase();
+    this._url = String(url || '');
+    this._async = (asyncFlag === undefined) ? true : !!asyncFlag;
+    this._aborted = false;
+    this._reqHeaders = Object.create(null);
+    this._respHeaders = Object.create(null);
+    this.status = 0;
+    this.statusText = '';
+    this.responseText = '';
+    this.response = '';
+    this.responseURL = '';
+    this.readyState = 1;
+    this.dispatchEvent(new g.Event('readystatechange'));
+  };
+  XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
+    var k = String(name || '').trim();
+    if (!k) return;
+    var lk = k.toLowerCase();
+    for (var existing in this._reqHeaders) {
+      if (existing.toLowerCase() === lk) {
+        this._reqHeaders[existing] = this._reqHeaders[existing] + ', ' + String(value);
+        return;
+      }
+    }
+    this._reqHeaders[k] = String(value);
+  };
+  XMLHttpRequest.prototype.getResponseHeader = function(name) {
+    var lk = String(name || '').toLowerCase();
+    return Object.prototype.hasOwnProperty.call(this._respHeaders, lk) ? this._respHeaders[lk] : null;
+  };
+  XMLHttpRequest.prototype.getAllResponseHeaders = function() {
+    var keys = Object.keys(this._respHeaders).sort();
+    var out = '';
+    for (var i = 0; i < keys.length; i++) {
+      out += keys[i] + ': ' + this._respHeaders[keys[i]] + '\r\n';
+    }
+    return out;
+  };
+  XMLHttpRequest.prototype.abort = function() {
+    this._aborted = true;
+    this.status = 0;
+    this.statusText = '';
+    this.responseText = '';
+    this.response = '';
+    this.readyState = 0;
+    this.dispatchEvent(new g.Event('abort'));
+    this.dispatchEvent(new g.Event('loadend'));
+  };
+  XMLHttpRequest.prototype.send = function(body) {
+    if (this._aborted || this.readyState < 1) return;
+    var bodyStr = '';
+    if (body !== undefined && body !== null) {
+      if (body instanceof FormData) {
+        var bnd = '----MacWebXHRFormBoundary7zP3qW';
+        var mp = '';
+        body.forEach(function(v, k) {
+          mp += '--' + bnd + '\r\nContent-Disposition: form-data; name="' + k.replace(/"/g, '_') + '"\r\n\r\n' + v + '\r\n';
+        });
+        mp += '--' + bnd + '--\r\n';
+        bodyStr = mp;
+        var hasCt = false;
+        for (var hk in this._reqHeaders) if (hk.toLowerCase() === 'content-type') hasCt = true;
+        if (!hasCt) this._reqHeaders['Content-Type'] = 'multipart/form-data; boundary=' + bnd;
+      } else {
+        bodyStr = String(body);
+      }
+    }
+    var r = g.__macweb_fetch_sync(this._url || '', this._method || 'GET', bodyStr, this._reqHeaders);
+    if (this._aborted) return;
+    this._respHeaders = Object.create(null);
+    if (r && r.headers && typeof r.headers === 'object') {
+      var hks = Object.keys(r.headers);
+      for (var i = 0; i < hks.length; i++) {
+        this._respHeaders[hks[i].toLowerCase()] = String(r.headers[hks[i]]);
+      }
+    }
+    if (r && r.contentType && !this._respHeaders['content-type']) {
+      this._respHeaders['content-type'] = String(r.contentType);
+    }
+    this.status = r ? (Number(r.status) || 0) : 0;
+    this.statusText = r ? String(r.statusText || '') : '';
+    this.responseURL = (r && r.url) ? String(r.url) : this._url;
+    this.responseText = (r && r.bodyText !== undefined) ? String(r.bodyText) : '';
+    if (this.responseType === 'json') {
+      try { this.response = JSON.parse(this.responseText || 'null'); } catch (e) { this.response = null; }
+    } else if (this.responseType === 'arraybuffer') {
+      var u8 = (r && r.bodyBase64) ? base64ToBytes(r.bodyBase64) : utf8EncodeStr(this.responseText);
+      this.response = u8.buffer;
+    } else if (this.responseType === 'blob') {
+      var u8b = (r && r.bodyBase64) ? base64ToBytes(r.bodyBase64) : utf8EncodeStr(this.responseText);
+      this.response = new g.Blob([u8b], { type: this._respHeaders['content-type'] || '' });
+    } else {
+      this.response = this.responseText;
+    }
+    this.readyState = 2;
+    this.dispatchEvent(new g.Event('readystatechange'));
+    if (this._aborted) return;
+    this.readyState = 3;
+    this.dispatchEvent(new g.Event('readystatechange'));
+    if (this._aborted) return;
+    this.readyState = 4;
+    this.dispatchEvent(new g.Event('readystatechange'));
+    if (r && (r.ok || this.status > 0)) {
+      this.dispatchEvent(new g.Event('load'));
+    } else {
+      this.dispatchEvent(new g.Event('error'));
+    }
+    this.dispatchEvent(new g.Event('loadend'));
+  };
+  g.XMLHttpRequest = XMLHttpRequest;
+
+  // Clean-room Intl.NumberFormat & Intl.DateTimeFormat
+  (function() {
+    function normLocale(loc) {
+      if (Array.isArray(loc) && loc.length) loc = loc[0];
+      return (typeof loc === 'string' && loc.trim()) ? loc.trim().replace(/_/g, '-') : 'en-US';
+    }
+    function langOf(loc) { return normLocale(loc).split('-')[0].toLowerCase(); }
+    var CURRENCY_SYMS = {
+      USD: '$', EUR: '\u20AC', GBP: '\u00A3', JPY: '\u00A5', CAD: 'CA$', AUD: 'A$',
+      CHF: 'CHF ', CNY: '\u00A5', KRW: '\u20A9', INR: '\u20B9', BRL: 'R$', MXN: 'MX$'
+    };
+    function NumberFormat(locales, options) {
+      if (!(this instanceof NumberFormat)) return new NumberFormat(locales, options);
+      var opts = options || {};
+      this._locale = normLocale(locales);
+      var lang = langOf(this._locale);
+      this._style = String(opts.style || 'decimal');
+      this._currency = opts.currency ? String(opts.currency).toUpperCase() : undefined;
+      this._currencyDisplay = String(opts.currencyDisplay || 'symbol');
+      this._useGrouping = (opts.useGrouping === undefined) ? true : !!opts.useGrouping;
+      var defMin = (this._style === 'currency') ? (this._currency === 'JPY' || this._currency === 'KRW' ? 0 : 2) : 0;
+      var defMax = (this._style === 'currency') ? defMin : (this._style === 'percent' ? 0 : 3);
+      this._minFrac = (opts.minimumFractionDigits !== undefined) ? Math.max(0, Math.min(20, Number(opts.minimumFractionDigits))) : defMin;
+      this._maxFrac = (opts.maximumFractionDigits !== undefined) ? Math.max(this._minFrac, Math.min(20, Number(opts.maximumFractionDigits))) : Math.max(this._minFrac, defMax);
+      this._minInt = (opts.minimumIntegerDigits !== undefined) ? Math.max(1, Number(opts.minimumIntegerDigits)) : 1;
+      this._decSep = (lang === 'de' || lang === 'fr' || lang === 'es' || lang === 'it' || lang === 'pt' || lang === 'nl') ? ',' : '.';
+      this._grpSep = (lang === 'de' || lang === 'es' || lang === 'it' || lang === 'pt' || lang === 'nl') ? '.' : (lang === 'fr' ? '\u00A0' : ',');
+      var self = this;
+      this.format = function(v) { return self._fmt(v); };
+    }
+    NumberFormat.prototype._fmt = function(raw) {
+      var n = Number(raw);
+      if (isNaN(n)) return 'NaN';
+      if (!isFinite(n)) return n < 0 ? '-\u221E' : '\u221E';
+      var neg = (n < 0) || (n === 0 && 1 / n === -Infinity);
+      var absVal = Math.abs(n);
+      if (this._style === 'percent') absVal *= 100;
+      var fixed = absVal.toFixed(this._maxFrac);
+      var parts = fixed.split('.');
+      var intPart = parts[0];
+      var fracPart = parts[1] || '';
+      while (fracPart.length > this._minFrac && fracPart.charAt(fracPart.length - 1) === '0') {
+        fracPart = fracPart.slice(0, -1);
+      }
+      while (intPart.length < this._minInt) intPart = '0' + intPart;
+      if (this._useGrouping && intPart.length > 3) {
+        var grp = '';
+        for (var i = 0; i < intPart.length; i++) {
+          if (i > 0 && (intPart.length - i) % 3 === 0) grp += this._grpSep;
+          grp += intPart.charAt(i);
+        }
+        intPart = grp;
+      }
+      var numStr = fracPart ? (intPart + this._decSep + fracPart) : intPart;
+      var sign = neg ? '-' : '';
+      if (this._style === 'percent') return sign + numStr + '%';
+      if (this._style === 'currency' && this._currency) {
+        var sym = (this._currencyDisplay === 'code' || this._currencyDisplay === 'name')
+            ? (this._currency + ' ')
+            : (CURRENCY_SYMS[this._currency] || (this._currency + ' '));
+        var lang = langOf(this._locale);
+        if (lang === 'de' || lang === 'fr') return sign + numStr + '\u00A0' + sym.trim();
+        return sign + sym + numStr;
+      }
+      return sign + numStr;
+    };
+    NumberFormat.prototype.resolvedOptions = function() {
+      var o = {
+        locale: this._locale,
+        style: this._style,
+        minimumIntegerDigits: this._minInt,
+        minimumFractionDigits: this._minFrac,
+        maximumFractionDigits: this._maxFrac,
+        useGrouping: this._useGrouping
+      };
+      if (this._currency) o.currency = this._currency;
+      return o;
+    };
+
+    var MONTHS_LONG = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+    var MONTHS_SHORT = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    var DAYS_LONG = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+    var DAYS_SHORT = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+    function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+    function DateTimeFormat(locales, options) {
+      if (!(this instanceof DateTimeFormat)) return new DateTimeFormat(locales, options);
+      var opts = options || {};
+      this._locale = normLocale(locales);
+      this._opts = {};
+      var ks = Object.keys(opts);
+      for (var i = 0; i < ks.length; i++) this._opts[ks[i]] = opts[ks[i]];
+      if (opts.dateStyle) {
+        if (opts.dateStyle === 'full') { this._opts.weekday = 'long'; this._opts.year = 'numeric'; this._opts.month = 'long'; this._opts.day = 'numeric'; }
+        else if (opts.dateStyle === 'long') { this._opts.year = 'numeric'; this._opts.month = 'long'; this._opts.day = 'numeric'; }
+        else if (opts.dateStyle === 'medium') { this._opts.year = 'numeric'; this._opts.month = 'short'; this._opts.day = 'numeric'; }
+        else if (opts.dateStyle === 'short') { this._opts.year = '2-digit'; this._opts.month = 'numeric'; this._opts.day = 'numeric'; }
+      }
+      if (opts.timeStyle) {
+        if (opts.timeStyle === 'short') { this._opts.hour = 'numeric'; this._opts.minute = '2-digit'; }
+        else if (opts.timeStyle === 'medium') { this._opts.hour = 'numeric'; this._opts.minute = '2-digit'; this._opts.second = '2-digit'; }
+        else { this._opts.hour = 'numeric'; this._opts.minute = '2-digit'; this._opts.second = '2-digit'; this._opts.timeZoneName = 'short'; }
+      }
+      if (!this._opts.year && !this._opts.month && !this._opts.day && !this._opts.weekday &&
+          !this._opts.hour && !this._opts.minute && !this._opts.second) {
+        this._opts.year = 'numeric'; this._opts.month = 'numeric'; this._opts.day = 'numeric';
+      }
+      var self = this;
+      this.format = function(d) { return self._fmt(d); };
+      this.formatToParts = function(d) { return self._parts(d); };
+    }
+    DateTimeFormat.prototype._parts = function(input) {
+      var d = (input === undefined) ? new Date() : (input instanceof Date ? input : new Date(input));
+      if (isNaN(d.getTime())) return [{ type: 'literal', value: 'Invalid Date' }];
+      var utc = String(this._opts.timeZone || '').toUpperCase() === 'UTC';
+      var yr = utc ? d.getUTCFullYear() : d.getFullYear();
+      var mo = utc ? d.getUTCMonth() : d.getMonth();
+      var dy = utc ? d.getUTCDate() : d.getDate();
+      var wd = utc ? d.getUTCDay() : d.getDay();
+      var hr = utc ? d.getUTCHours() : d.getHours();
+      var mn = utc ? d.getUTCMinutes() : d.getMinutes();
+      var sc = utc ? d.getUTCSeconds() : d.getSeconds();
+      var o = this._opts;
+      var lang = langOf(this._locale);
+      var region = (this._locale.split('-')[1] || '').toUpperCase();
+      var parts = [];
+
+      if (o.weekday) {
+        var wv = (o.weekday === 'long') ? DAYS_LONG[wd] : (o.weekday === 'narrow' ? DAYS_SHORT[wd].charAt(0) : DAYS_SHORT[wd]);
+        parts.push({ type: 'weekday', value: wv });
+        if (o.year || o.month || o.day) parts.push({ type: 'literal', value: ', ' });
+      }
+      var hasDate = !!(o.year || o.month || o.day);
+      if (hasDate) {
+        var mStr = '';
+        if (o.month === 'long') mStr = MONTHS_LONG[mo];
+        else if (o.month === 'short') mStr = MONTHS_SHORT[mo];
+        else if (o.month === 'narrow') mStr = MONTHS_SHORT[mo].charAt(0);
+        else if (o.month === '2-digit') mStr = pad2(mo + 1);
+        else if (o.month) mStr = String(mo + 1);
+        var dStr = (o.day === '2-digit') ? pad2(dy) : (o.day ? String(dy) : '');
+        var yStr = (o.year === '2-digit') ? pad2(yr % 100) : (o.year ? String(yr) : '');
+        var textualMonth = (o.month === 'long' || o.month === 'short' || o.month === 'narrow');
+        if (textualMonth) {
+          if (mStr) parts.push({ type: 'month', value: mStr });
+          if (dStr) { if (mStr) parts.push({ type: 'literal', value: ' ' }); parts.push({ type: 'day', value: dStr }); }
+          if (yStr) { parts.push({ type: 'literal', value: dStr ? ', ' : ' ' }); parts.push({ type: 'year', value: yStr }); }
+        } else if (lang === 'de') {
+          if (dStr) parts.push({ type: 'day', value: dStr });
+          if (mStr) { if (dStr) parts.push({ type: 'literal', value: '.' }); parts.push({ type: 'month', value: mStr }); }
+          if (yStr) { if (dStr || mStr) parts.push({ type: 'literal', value: '.' }); parts.push({ type: 'year', value: yStr }); }
+        } else if (lang === 'fr' || region === 'GB') {
+          if (dStr) parts.push({ type: 'day', value: dStr });
+          if (mStr) { if (dStr) parts.push({ type: 'literal', value: '/' }); parts.push({ type: 'month', value: mStr }); }
+          if (yStr) { if (dStr || mStr) parts.push({ type: 'literal', value: '/' }); parts.push({ type: 'year', value: yStr }); }
+        } else {
+          if (mStr) parts.push({ type: 'month', value: mStr });
+          if (dStr) { if (mStr) parts.push({ type: 'literal', value: '/' }); parts.push({ type: 'day', value: dStr }); }
+          if (yStr) { if (mStr || dStr) parts.push({ type: 'literal', value: '/' }); parts.push({ type: 'year', value: yStr }); }
+        }
+      }
+      var hasTime = !!(o.hour || o.minute || o.second);
+      if (hasTime) {
+        if (hasDate || o.weekday) parts.push({ type: 'literal', value: ', ' });
+        var h12 = (o.hour12 !== undefined) ? !!o.hour12 : (lang === 'en' && region !== 'GB');
+        var dispH = h12 ? ((hr % 12) || 12) : hr;
+        if (o.hour) parts.push({ type: 'hour', value: (o.hour === '2-digit') ? pad2(dispH) : String(dispH) });
+        if (o.minute) {
+          if (o.hour) parts.push({ type: 'literal', value: ':' });
+          parts.push({ type: 'minute', value: pad2(mn) });
+        }
+        if (o.second) {
+          if (o.hour || o.minute) parts.push({ type: 'literal', value: ':' });
+          parts.push({ type: 'second', value: pad2(sc) });
+        }
+        if (o.hour && h12) {
+          parts.push({ type: 'literal', value: ' ' });
+          parts.push({ type: 'dayPeriod', value: hr < 12 ? 'AM' : 'PM' });
+        }
+        if (o.timeZoneName) {
+          parts.push({ type: 'literal', value: ' ' });
+          parts.push({ type: 'timeZoneName', value: utc ? 'UTC' : 'Local' });
+        }
+      }
+      return parts;
+    };
+    DateTimeFormat.prototype._fmt = function(d) {
+      var ps = this._parts(d), s = '';
+      for (var i = 0; i < ps.length; i++) s += ps[i].value;
+      return s;
+    };
+    DateTimeFormat.prototype.resolvedOptions = function() {
+      var o = { locale: this._locale, timeZone: this._opts.timeZone || 'UTC' };
+      var ks = Object.keys(this._opts);
+      for (var i = 0; i < ks.length; i++) o[ks[i]] = this._opts[ks[i]];
+      return o;
+    };
+    g.Intl = { NumberFormat: NumberFormat, DateTimeFormat: DateTimeFormat };
+  })();
 
   doc.documentElement = makeElement('HTML');
   doc.head = makeElement('HEAD');
@@ -12884,6 +14388,7 @@ static void setupBrowserGlobals(JSContext* ctx, const std::string& url, const st
     JS_SetPropertyStr(ctx, global, "__macweb_btoa", JS_NewCFunction(ctx, jsBtoa, "__macweb_btoa", 1));
     JS_SetPropertyStr(ctx, global, "__macweb_atob", JS_NewCFunction(ctx, jsAtob, "__macweb_atob", 1));
     JS_SetPropertyStr(ctx, global, "__macweb_canvas_op", JS_NewCFunction(ctx, jsCanvasOp, "__macweb_canvas_op", 16));
+    JS_SetPropertyStr(ctx, global, "__macweb_css_supports", JS_NewCFunction(ctx, jsCssSupports, "__macweb_css_supports", 2));
     JS_SetPropertyStr(ctx, global, "__macweb_live_query", JS_NewCFunction(ctx, jsLiveQuery, "__macweb_live_query", 2));
     JS_SetPropertyStr(ctx, global, "__macweb_history_state", JS_NewCFunction(ctx, jsHistoryState, "__macweb_history_state", 2));
     JS_SetPropertyStr(ctx, global, "__macweb_scroll", JS_NewCFunction(ctx, jsScrollOp, "__macweb_scroll", 2));
@@ -13235,6 +14740,361 @@ static std::string buildNoscriptFallbackHtml(const std::string& url, const std::
 // WebEngine Implementation
 // =========================================================================
 
+struct CssTransitionSpec {
+    std::string prop;
+    int durationMs = 0;
+    int delayMs = 0;
+    bool linear = false;
+};
+
+struct ActiveCssTransition {
+    enum class ValueKind { Number, Length, Color, Transform };
+    std::string elId;
+    std::string prop;
+    ValueKind kind = ValueKind::Number;
+    double startNum = 0.0;
+    double endNum = 0.0;
+    std::string unit = "px";
+    svg::RGBA startCol{};
+    svg::RGBA endCol{};
+    // Transform components: translate(tx, ty), scale(sx), rotate(deg)
+    double startTx = 0.0, endTx = 0.0;
+    double startTy = 0.0, endTy = 0.0;
+    double startScale = 1.0, endScale = 1.0;
+    double startRot = 0.0, endRot = 0.0;
+    bool hasTx = false, hasTy = false, hasScale = false, hasRot = false;
+    std::string finalRawValue;
+    std::string lastAppliedValue;
+    int durationMs = 0;
+    int delayMs = 0;
+    bool linear = false;
+    std::chrono::steady_clock::time_point startTime{};
+};
+
+static bool isAnimatableCssProp(const std::string& prop) {
+    return prop == "opacity" || prop == "background-color" || prop == "color" ||
+           prop == "width" || prop == "height" || prop == "transform";
+}
+
+static int parseCssTimeTokenMs(const std::string& raw) {
+    std::string s = toLowerASCII(trimASCII(raw));
+    if (s.empty()) return -1;
+    char* ep = nullptr;
+    double v = std::strtod(s.c_str(), &ep);
+    if (!ep || ep == s.c_str() || !std::isfinite(v) || v < 0.0) return -1;
+    std::string u = trimASCII(ep);
+    if (u == "ms") return static_cast<int>(std::lround(v));
+    if (u == "s") return static_cast<int>(std::lround(v * 1000.0));
+    if (u.empty() && v == 0.0) return 0;
+    return -1;
+}
+
+static std::vector<CssTransitionSpec> parseCssTransitionSpecs(
+    const std::vector<std::pair<std::string, std::string>>& decls) {
+    std::vector<CssTransitionSpec> specs;
+    std::vector<std::string> props;
+    std::vector<int> durs;
+    std::vector<int> delays;
+    std::vector<bool> linears;
+
+    auto splitComma = [](const std::string& s) {
+        std::vector<std::string> parts;
+        size_t pos = 0;
+        int paren = 0;
+        size_t start = 0;
+        while (pos < s.size()) {
+            if (s[pos] == '(') ++paren;
+            else if (s[pos] == ')') --paren;
+            else if (s[pos] == ',' && paren == 0) {
+                parts.push_back(trimASCII(s.substr(start, pos - start)));
+                start = pos + 1;
+            }
+            ++pos;
+        }
+        parts.push_back(trimASCII(s.substr(start)));
+        return parts;
+    };
+
+    for (const auto& kv : decls) {
+        if (kv.first == "transition") {
+            for (const auto& item : splitComma(kv.second)) {
+                if (item.empty() || toLowerASCII(item) == "none") continue;
+                CssTransitionSpec sp;
+                sp.prop = "all";
+                std::istringstream iss(item);
+                std::string tok;
+                int timeCount = 0;
+                while (iss >> tok) {
+                    std::string lt = toLowerASCII(tok);
+                    int ms = parseCssTimeTokenMs(lt);
+                    if (ms >= 0) {
+                        if (timeCount == 0) sp.durationMs = ms;
+                        else if (timeCount == 1) sp.delayMs = ms;
+                        ++timeCount;
+                    } else if (lt == "linear") {
+                        sp.linear = true;
+                    } else if (lt == "ease" || lt == "ease-in" || lt == "ease-out" ||
+                               lt == "ease-in-out" || lt.rfind("cubic-bezier", 0) == 0) {
+                        sp.linear = false;
+                    } else {
+                        sp.prop = lt;
+                    }
+                }
+                if (sp.durationMs > 0 && sp.prop != "none") specs.push_back(std::move(sp));
+            }
+        } else if (kv.first == "transition-property") {
+            props.clear();
+            for (const auto& p : splitComma(kv.second)) props.push_back(toLowerASCII(p));
+        } else if (kv.first == "transition-duration") {
+            durs.clear();
+            for (const auto& d : splitComma(kv.second)) {
+                int ms = parseCssTimeTokenMs(d);
+                durs.push_back(ms > 0 ? ms : 0);
+            }
+        } else if (kv.first == "transition-delay") {
+            delays.clear();
+            for (const auto& d : splitComma(kv.second)) {
+                int ms = parseCssTimeTokenMs(d);
+                delays.push_back(ms > 0 ? ms : 0);
+            }
+        } else if (kv.first == "transition-timing-function") {
+            linears.clear();
+            for (const auto& tf : splitComma(kv.second)) {
+                linears.push_back(toLowerASCII(tf) == "linear");
+            }
+        }
+    }
+
+    if (!durs.empty()) {
+        if (props.empty()) props.push_back("all");
+        for (size_t i = 0; i < props.size(); ++i) {
+            int dMs = durs[i % durs.size()];
+            if (dMs <= 0 || props[i] == "none") continue;
+            CssTransitionSpec sp;
+            sp.prop = props[i];
+            sp.durationMs = dMs;
+            if (!delays.empty()) sp.delayMs = delays[i % delays.size()];
+            if (!linears.empty()) sp.linear = linears[i % linears.size()];
+            specs.push_back(std::move(sp));
+        }
+    }
+    return specs;
+}
+
+static void parseSimpleTransformForTransition(const std::string& raw,
+                                              double& tx, double& ty, double& sc, double& rot,
+                                              bool& hasTx, bool& hasTy, bool& hasScale, bool& hasRot) {
+    tx = 0.0; ty = 0.0; sc = 1.0; rot = 0.0;
+    hasTx = hasTy = hasScale = hasRot = false;
+    std::string low = toLowerASCII(trimASCII(raw));
+    if (low.empty() || low == "none") return;
+    size_t pos = 0;
+    while (pos < low.size()) {
+        size_t lp = low.find('(', pos);
+        if (lp == std::string::npos) break;
+        size_t rp = low.find(')', lp + 1);
+        if (rp == std::string::npos) break;
+        std::string fn = trimASCII(low.substr(pos, lp - pos));
+        // Keep only the function identifier right before '('
+        size_t sp = fn.find_last_of(" \t\r\n");
+        if (sp != std::string::npos) fn = fn.substr(sp + 1);
+        std::string args = trimASCII(low.substr(lp + 1, rp - lp - 1));
+        if (fn == "translatex") {
+            tx = std::atof(args.c_str()); hasTx = true;
+        } else if (fn == "translatey") {
+            ty = std::atof(args.c_str()); hasTy = true;
+        } else if (fn == "translate") {
+            size_t cm = args.find(',');
+            tx = std::atof(args.c_str()); hasTx = true;
+            if (cm != std::string::npos) { ty = std::atof(args.substr(cm + 1).c_str()); hasTy = true; }
+        } else if (fn == "scale" || fn == "scalex" || fn == "scaley") {
+            sc = std::atof(args.c_str()); hasScale = true;
+        } else if (fn == "rotate") {
+            rot = std::atof(args.c_str()); hasRot = true;
+        }
+        pos = rp + 1;
+    }
+}
+
+static bool buildActiveCssTransition(const std::string& elId, const std::string& prop,
+                                     const std::string& startRaw, const std::string& endRaw,
+                                     const CssTransitionSpec& spec,
+                                     ActiveCssTransition& out) {
+    out = ActiveCssTransition{};
+    out.elId = elId;
+    out.prop = prop;
+    out.finalRawValue = endRaw;
+    out.durationMs = std::clamp(spec.durationMs, 1, 30000);
+    out.delayMs = std::clamp(spec.delayMs, 0, 10000);
+    out.linear = spec.linear;
+    out.startTime = std::chrono::steady_clock::now();
+
+    if (prop == "opacity") {
+        out.kind = ActiveCssTransition::ValueKind::Number;
+        out.startNum = startRaw.empty() ? 1.0 : std::clamp(std::atof(startRaw.c_str()), 0.0, 1.0);
+        out.endNum = std::clamp(std::atof(endRaw.c_str()), 0.0, 1.0);
+        return std::fabs(out.endNum - out.startNum) > 1e-4;
+    }
+    if (prop == "width" || prop == "height") {
+        auto parseLen = [](const std::string& s, double& v, std::string& u) -> bool {
+            std::string t = toLowerASCII(trimASCII(s));
+            if (t.empty() || t == "auto") return false;
+            char* ep = nullptr;
+            v = std::strtod(t.c_str(), &ep);
+            if (!ep || ep == t.c_str() || !std::isfinite(v)) return false;
+            u = trimASCII(ep);
+            if (u.empty()) u = "px";
+            return (u == "px" || u == "%");
+        };
+        std::string u0, u1;
+        double v0 = 0.0, v1 = 0.0;
+        if (!parseLen(startRaw, v0, u0) || !parseLen(endRaw, v1, u1) || u0 != u1) return false;
+        out.kind = ActiveCssTransition::ValueKind::Length;
+        out.startNum = v0;
+        out.endNum = v1;
+        out.unit = u1;
+        return std::fabs(v1 - v0) > 0.1;
+    }
+    if (prop == "background-color" || prop == "color") {
+        svg::RGBA black{0, 0, 0, 255, false, false, false, {}};
+        svg::RGBA c0{255, 255, 255, 255, false, false, false, {}};
+        if (prop == "color") c0 = black;
+        svg::RGBA c1 = black;
+        if (!startRaw.empty() && !svg::parseSvgColor(startRaw, c0, black)) return false;
+        if (!svg::parseSvgColor(endRaw, c1, black)) return false;
+        out.kind = ActiveCssTransition::ValueKind::Color;
+        out.startCol = c0;
+        out.endCol = c1;
+        return c0.r != c1.r || c0.g != c1.g || c0.b != c1.b || c0.a != c1.a;
+    }
+    if (prop == "transform") {
+        bool htx0, hty0, hsc0, hrot0;
+        bool htx1, hty1, hsc1, hrot1;
+        parseSimpleTransformForTransition(startRaw, out.startTx, out.startTy, out.startScale, out.startRot, htx0, hty0, hsc0, hrot0);
+        parseSimpleTransformForTransition(endRaw, out.endTx, out.endTy, out.endScale, out.endRot, htx1, hty1, hsc1, hrot1);
+        out.kind = ActiveCssTransition::ValueKind::Transform;
+        out.hasTx = htx0 || htx1;
+        out.hasTy = hty0 || hty1;
+        out.hasScale = hsc0 || hsc1;
+        out.hasRot = hrot0 || hrot1;
+        return out.hasTx || out.hasTy || out.hasScale || out.hasRot;
+    }
+    return false;
+}
+
+static std::string formatInterpolatedTransition(const ActiveCssTransition& tr, double u) {
+    u = std::clamp(u, 0.0, 1.0);
+    char buf[96];
+    switch (tr.kind) {
+        case ActiveCssTransition::ValueKind::Number: {
+            double v = tr.startNum + (tr.endNum - tr.startNum) * u;
+            std::snprintf(buf, sizeof(buf), "%.3f", v);
+            return buf;
+        }
+        case ActiveCssTransition::ValueKind::Length: {
+            double v = tr.startNum + (tr.endNum - tr.startNum) * u;
+            std::snprintf(buf, sizeof(buf), "%.1f%s", v, tr.unit.c_str());
+            return buf;
+        }
+        case ActiveCssTransition::ValueKind::Color: {
+            int r = std::clamp(static_cast<int>(std::lround(tr.startCol.r + (tr.endCol.r - tr.startCol.r) * u)), 0, 255);
+            int g = std::clamp(static_cast<int>(std::lround(tr.startCol.g + (tr.endCol.g - tr.startCol.g) * u)), 0, 255);
+            int b = std::clamp(static_cast<int>(std::lround(tr.startCol.b + (tr.endCol.b - tr.startCol.b) * u)), 0, 255);
+            int a = std::clamp(static_cast<int>(std::lround(tr.startCol.a + (tr.endCol.a - tr.startCol.a) * u)), 0, 255);
+            if (a >= 254) {
+                std::snprintf(buf, sizeof(buf), "rgb(%d,%d,%d)", r, g, b);
+            } else {
+                std::snprintf(buf, sizeof(buf), "rgba(%d,%d,%d,%.3f)", r, g, b, static_cast<double>(a) / 255.0);
+            }
+            return buf;
+        }
+        case ActiveCssTransition::ValueKind::Transform: {
+            std::string res;
+            if (tr.hasTx || tr.hasTy) {
+                double tx = tr.startTx + (tr.endTx - tr.startTx) * u;
+                double ty = tr.startTy + (tr.endTy - tr.startTy) * u;
+                std::snprintf(buf, sizeof(buf), "translate(%.1fpx,%.1fpx)", tx, ty);
+                res += buf;
+            }
+            if (tr.hasScale) {
+                double sc = tr.startScale + (tr.endScale - tr.startScale) * u;
+                std::snprintf(buf, sizeof(buf), "%sscale(%.3f)", res.empty() ? "" : " ", sc);
+                res += buf;
+            }
+            if (tr.hasRot) {
+                double rot = tr.startRot + (tr.endRot - tr.startRot) * u;
+                std::snprintf(buf, sizeof(buf), "%srotate(%.1fdeg)", res.empty() ? "" : " ", rot);
+                res += buf;
+            }
+            return res.empty() ? "none" : res;
+        }
+    }
+    return tr.finalRawValue;
+}
+
+static std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>>
+extractCssSelectorRules(const std::string& html) {
+    std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> rules;
+    std::string low = toLowerASCII(html);
+    size_t sp = 0;
+    while ((sp = low.find("<style", sp)) != std::string::npos) {
+        size_t gt = html.find('>', sp);
+        size_t en = (gt != std::string::npos) ? low.find("</style>", gt + 1) : std::string::npos;
+        if (gt == std::string::npos || en == std::string::npos) break;
+        std::string css = resolveCssSupportsRules(html.substr(gt + 1, en - (gt + 1)));
+        size_t ci = 0;
+        while (ci < css.size()) {
+            // Skip comments
+            while (ci < css.size() && std::isspace(static_cast<unsigned char>(css[ci]))) ++ci;
+            if (ci + 1 < css.size() && css[ci] == '/' && css[ci + 1] == '*') {
+                size_t ce = css.find("*/", ci + 2);
+                ci = (ce == std::string::npos) ? css.size() : ce + 2;
+                continue;
+            }
+            size_t ob = css.find('{', ci);
+            if (ob == std::string::npos) break;
+            std::string selStr = trimASCII(css.substr(ci, ob - ci));
+            if (!selStr.empty() && selStr[0] == '@') {
+                // Skip @media/@keyframes block cleanly
+                int bd = 1;
+                size_t j = ob + 1;
+                while (j < css.size() && bd > 0) {
+                    if (css[j] == '{') ++bd;
+                    else if (css[j] == '}') --bd;
+                    ++j;
+                }
+                ci = j;
+                continue;
+            }
+            size_t cb = css.find('}', ob + 1);
+            if (cb == std::string::npos) break;
+            auto decls = parseInlineStyleMap(css.substr(ob + 1, cb - (ob + 1)));
+            if (!decls.empty()) {
+                size_t p = 0;
+                while (p <= selStr.size()) {
+                    size_t cm = selStr.find(',', p);
+                    std::string one = trimASCII(cm == std::string::npos ? selStr.substr(p) : selStr.substr(p, cm - p));
+                    if (!one.empty() && (one[0] == '#' || one[0] == '.')) {
+                        auto& dst = rules[one];
+                        for (const auto& kv : decls) {
+                            bool upd = false;
+                            for (auto& existing : dst) {
+                                if (existing.first == kv.first) { existing.second = kv.second; upd = true; break; }
+                            }
+                            if (!upd) dst.push_back(kv);
+                        }
+                    }
+                    if (cm == std::string::npos) break;
+                    p = cm + 1;
+                }
+            }
+            ci = cb + 1;
+        }
+        sp = en + 8;
+    }
+    return rules;
+}
+
 struct WebEngine::PageJsState {
     JSRuntime* rt = nullptr;
     JSContext* ctx = nullptr;
@@ -13251,6 +15111,11 @@ struct WebEngine::PageJsState {
     std::string origBodyClass;
     std::vector<std::pair<std::string, std::string>> origBodyStyleMap;
     std::chrono::steady_clock::time_point lastRafPump{};
+    std::chrono::steady_clock::time_point lastTransitionTick{};
+    std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> cssRulesBySelector;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> lastCommittedStyles;
+    std::unordered_map<std::string, std::string> lastCommittedClass;
+    std::vector<ActiveCssTransition> activeTransitions;
     std::vector<TrackedLink> trackedLinks;
     std::vector<std::string> trackedIds;
     std::vector<std::string> seenInjectedLinks;
@@ -14351,7 +16216,8 @@ std::string WebEngine::executePageScripts(const std::string& html) {
     }
     st->origHtmlStyleMap = parseInlineStyleMap(origHtmlStyle);
 
-    // Extract :root { --var: val; } declarations from inline <style> blocks for getComputedStyle()
+    // Extract :root { --var: val; } declarations & simple #id/.class rules for getComputedStyle() & CSS transitions!
+    st->cssRulesBySelector = extractCssSelectorRules(html);
     std::vector<std::pair<std::string, std::string>> rootCssVars;
     {
         size_t sp = 0;
@@ -14402,7 +16268,7 @@ std::string WebEngine::executePageScripts(const std::string& html) {
         }
     }
 
-    // Collect elements with id="..." and <canvas> tags so JS can inspect/mutate them live!
+    // Collect elements with id="...", <canvas>, <video>/<audio>, and form controls inside <form> so JS can inspect/mutate/validate them live!
     struct InitialDomEl {
         std::string tag;
         std::string id;
@@ -14415,6 +16281,16 @@ std::string WebEngine::executePageScripts(const std::string& html) {
         std::string href;
         std::string src;
         std::string canvasKey;
+        std::string inputType;
+        std::string ctrlName;
+        std::string patternAttr;
+        std::string minAttr;
+        std::string stepAttr;
+        std::string minLengthAttr;
+        std::string maxLengthAttr;
+        bool isRequired = false;
+        bool isChecked = false;
+        bool syntheticId = false;
         int mediaIdx = -1;
         int w = 0, h = 0;
         bool isOpen = false;
@@ -14426,6 +16302,7 @@ std::string WebEngine::executePageScripts(const std::string& html) {
         std::vector<OpenTagFrame> openStack;
         int canvasIdx = 0;
         int mediaIdxCounter = 0;
+        int syntheticFormElIdx = 0;
         size_t scan = 0;
         while (scan < html.size() && initialEls.size() < 256) {
             size_t lt = html.find('<', scan);
@@ -14460,16 +16337,32 @@ std::string WebEngine::executePageScripts(const std::string& html) {
             bool selfClosed = isHtmlVoidTag(tn) || (gt > lt && html[gt - 1] == '/');
             bool isCanvas = (tn == "canvas");
             bool isMedia = (tn == "video" || tn == "audio");
+            bool isFormCtrl = (tn == "input" || tn == "textarea" || tn == "select");
+            bool insideTrackedForm = false;
+            if (isFormCtrl) {
+                for (int si = static_cast<int>(openStack.size()) - 1; si >= 0; --si) {
+                    if (openStack[static_cast<size_t>(si)].tag == "form" && !openStack[static_cast<size_t>(si)].id.empty()) {
+                        insideTrackedForm = true;
+                        break;
+                    }
+                }
+            }
             bool hasIdToken = (lraw.find("id=") != std::string::npos || lraw.find("id ") != std::string::npos);
             std::string curId;
-            if ((isCanvas || isMedia || hasIdToken) && tn != "link" && tn != "html" && tn != "head" && tn != "body") {
+            if ((isCanvas || isMedia || hasIdToken || insideTrackedForm) && tn != "link" && tn != "html" && tn != "head" && tn != "body") {
                 svg::SvgAttrMap a = svg::parseTagAttrs(raw);
                 std::string eid = a.get("id");
+                bool isSynth = false;
+                if (eid.empty() && insideTrackedForm) {
+                    eid = "__mw_fctrl_" + std::to_string(syntheticFormElIdx++);
+                    isSynth = true;
+                }
                 if (isCanvas || isMedia || !eid.empty()) {
                     curId = eid;
                     InitialDomEl ide;
                     ide.tag = tn;
                     ide.id = eid;
+                    ide.syntheticId = isSynth;
                     for (int si = static_cast<int>(openStack.size()) - 1; si >= 0; --si) {
                         if (!openStack[static_cast<size_t>(si)].id.empty()) {
                             ide.parentId = openStack[static_cast<size_t>(si)].id;
@@ -14482,7 +16375,19 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                     ide.maxVal = a.get("max");
                     ide.href = a.get("href");
                     ide.src = a.get("src");
-                    ide.isOpen = hasTagBooleanAttr(html.substr(lt, gt - lt + 1), "open");
+                    std::string fullOpenTag = html.substr(lt, gt - lt + 1);
+                    ide.isOpen = hasTagBooleanAttr(fullOpenTag, "open");
+                    if (isFormCtrl) {
+                        ide.inputType = a.get("type");
+                        ide.ctrlName = a.get("name");
+                        ide.patternAttr = a.get("pattern");
+                        ide.minAttr = a.get("min");
+                        ide.stepAttr = a.get("step");
+                        ide.minLengthAttr = a.get("minlength");
+                        ide.maxLengthAttr = a.get("maxlength");
+                        ide.isRequired = hasTagBooleanAttr(fullOpenTag, "required");
+                        ide.isChecked = hasTagBooleanAttr(fullOpenTag, "checked");
+                    }
                     if (isMedia) {
                         ide.mediaIdx = mediaIdxCounter++;
                     }
@@ -14505,8 +16410,33 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                             ide.text = decodeHtmlEntitiesSimple(html.substr(gt + 1, nextTag - (gt + 1)));
                         }
                     }
-                    if (!eid.empty() && std::find(st->trackedIds.begin(), st->trackedIds.end(), eid) == st->trackedIds.end()) {
+                    if (tn == "textarea" && ide.value.empty() && !ide.text.empty()) {
+                        ide.value = ide.text;
+                    }
+                    if (!eid.empty() && !isSynth &&
+                        std::find(st->trackedIds.begin(), st->trackedIds.end(), eid) == st->trackedIds.end()) {
                         st->trackedIds.push_back(eid);
+                    }
+                    // Snapshot initial CSS values for tracked #id elements so CSS transitions know their starting state!
+                    if (!eid.empty() && !isSynth) {
+                        auto& snap = st->lastCommittedStyles[eid];
+                        st->lastCommittedClass[eid] = ide.cls;
+                        auto applyRuleToSnap = [&](const std::string& sel) {
+                            auto rit = st->cssRulesBySelector.find(sel);
+                            if (rit == st->cssRulesBySelector.end()) return;
+                            for (const auto& kv : rit->second) {
+                                if (isAnimatableCssProp(kv.first)) snap[kv.first] = kv.second;
+                            }
+                        };
+                        if (!ide.cls.empty()) {
+                            std::istringstream ciss(ide.cls);
+                            std::string cn;
+                            while (ciss >> cn) applyRuleToSnap("." + cn);
+                        }
+                        applyRuleToSnap("#" + eid);
+                        for (const auto& kv : parseInlineStyleMap(ide.style)) {
+                            if (isAnimatableCssProp(kv.first)) snap[kv.first] = kv.second;
+                        }
                     }
                     initialEls.push_back(std::move(ide));
                 }
@@ -14609,6 +16539,45 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                     };
                     JSValue elVal = JS_Call(ctx, regElFn, docObj, 14, argv);
                     for (int k = 0; k < 14; ++k) JS_FreeValue(ctx, argv[k]);
+                    if (JS_IsObject(elVal) && (ide.tag == "input" || ide.tag == "textarea" || ide.tag == "select")) {
+                        JSValue attrsObj = JS_GetPropertyStr(ctx, elVal, "attributes");
+                        if (!ide.inputType.empty()) {
+                            JS_SetPropertyStr(ctx, elVal, "type", JS_NewString(ctx, ide.inputType.c_str()));
+                            if (JS_IsObject(attrsObj)) JS_SetPropertyStr(ctx, attrsObj, "type", JS_NewString(ctx, ide.inputType.c_str()));
+                        }
+                        if (!ide.ctrlName.empty() && JS_IsObject(attrsObj)) {
+                            JS_SetPropertyStr(ctx, attrsObj, "name", JS_NewString(ctx, ide.ctrlName.c_str()));
+                        }
+                        if (ide.isRequired && JS_IsObject(attrsObj)) {
+                            JS_SetPropertyStr(ctx, attrsObj, "required", JS_NewString(ctx, ""));
+                        }
+                        if (ide.isChecked) {
+                            JS_SetPropertyStr(ctx, elVal, "checked", JS_NewBool(ctx, 1));
+                            if (JS_IsObject(attrsObj)) JS_SetPropertyStr(ctx, attrsObj, "checked", JS_NewString(ctx, ""));
+                        }
+                        if (!ide.patternAttr.empty() && JS_IsObject(attrsObj)) {
+                            JS_SetPropertyStr(ctx, attrsObj, "pattern", JS_NewString(ctx, ide.patternAttr.c_str()));
+                        }
+                        if (!ide.minAttr.empty() && JS_IsObject(attrsObj)) {
+                            JS_SetPropertyStr(ctx, attrsObj, "min", JS_NewString(ctx, ide.minAttr.c_str()));
+                        }
+                        if (!ide.maxVal.empty() && JS_IsObject(attrsObj)) {
+                            JS_SetPropertyStr(ctx, attrsObj, "max", JS_NewString(ctx, ide.maxVal.c_str()));
+                        }
+                        if (!ide.stepAttr.empty() && JS_IsObject(attrsObj)) {
+                            JS_SetPropertyStr(ctx, attrsObj, "step", JS_NewString(ctx, ide.stepAttr.c_str()));
+                        }
+                        if (!ide.minLengthAttr.empty() && JS_IsObject(attrsObj)) {
+                            JS_SetPropertyStr(ctx, attrsObj, "minlength", JS_NewString(ctx, ide.minLengthAttr.c_str()));
+                        }
+                        if (!ide.maxLengthAttr.empty() && JS_IsObject(attrsObj)) {
+                            JS_SetPropertyStr(ctx, attrsObj, "maxlength", JS_NewString(ctx, ide.maxLengthAttr.c_str()));
+                        }
+                        JS_SetPropertyStr(ctx, elVal, "__dirtyValue", JS_NewBool(ctx, 0));
+                        JS_SetPropertyStr(ctx, elVal, "__dirtyInputValue", JS_NewBool(ctx, 0));
+                        JS_SetPropertyStr(ctx, elVal, "__dirtyMax", JS_NewBool(ctx, 0));
+                        JS_FreeValue(ctx, attrsObj);
+                    }
                     if (JS_IsObject(elVal) && !ide.dataAttrs.empty()) {
                         JSValue ds = JS_GetPropertyStr(ctx, elVal, "dataset");
                         for (const auto& dk : ide.dataAttrs) {
@@ -14975,6 +16944,7 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                     bool dData = readBool("__dirtyDataset");
                     bool dOpen = readBool("__dirtyOpen");
                     bool dVal  = readBool("__dirtyValue");
+                    bool dInVal = readBool("__dirtyInputValue");
                     bool dMax  = readBool("__dirtyMax");
                     bool dHref = readBool("__dirtyHref");
                     std::string curSrc = jsReadPropOrAttr(ctx, el, "src");
@@ -15012,6 +16982,24 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                     }
                     JS_FreeValue(ctx, dsObj);
                     if (!curData.empty()) dData = true;
+
+                    if (dInVal) {
+                        std::string nv = jsReadPropOrAttr(ctx, el, "value");
+                        JS_SetPropertyStr(ctx, el, "__dirtyInputValue", JS_NewBool(ctx, 0));
+                        // Sync live JS input.value directly into FormControlElement without triggering destructive rebuildDocument()!
+                        if (container_) {
+                            for (const auto& wp : container_->formControls) {
+                                if (auto fc = wp.lock()) {
+                                    const char* fid = fc->get_attr("id");
+                                    if (fid && eid == fid) {
+                                        fc->value = nv;
+                                        fc->collapseCursor(fc->value.size());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     if (dHtml || dText || dClass || dStyle || dData || dOpen || dSrc || dVal || dMax || dHref) {
                         ElementPatch ep;
@@ -15158,7 +17146,7 @@ bool WebEngine::syncJsDomMutationsToHtml() {
         }
     }
 
-    // 5. Patch mutated #id elements (innerHTML / textContent / className / style / dataset)!
+    // 5. Patch mutated #id elements (innerHTML / textContent / className / style / dataset) + CSS transition detection!
     for (const auto& ep : patches) {
         size_t oStart = 0, oEnd = 0, cStart = std::string::npos;
         std::string tn;
@@ -15166,50 +17154,143 @@ bool WebEngine::syncJsDomMutationsToHtml() {
 
         std::string origOpen = out.substr(oStart, oEnd - oStart + 1);
         std::string newOpen = origOpen;
+        svg::SvgAttrMap origAttrs = svg::parseTagAttrs(origOpen.substr(1, origOpen.size() - 2));
+        std::string effClass = ep.hasClass ? ep.newClass : origAttrs.get("class");
         if (ep.hasClass) replaceOrInsertTagAttr(newOpen, "class", ep.newClass);
         if (ep.hasSrc) {
-            svg::SvgAttrMap curAttrs = svg::parseTagAttrs(origOpen.substr(1, origOpen.size() - 2));
-            if (curAttrs.get("src") != ep.newSrc) {
+            if (origAttrs.get("src") != ep.newSrc) {
                 replaceOrInsertTagAttr(newOpen, "src", ep.newSrc);
             }
         }
         if (ep.hasHref) {
-            svg::SvgAttrMap curAttrs = svg::parseTagAttrs(origOpen.substr(1, origOpen.size() - 2));
-            if (curAttrs.get("href") != ep.newHref) {
+            if (origAttrs.get("href") != ep.newHref) {
                 replaceOrInsertTagAttr(newOpen, "href", ep.newHref);
             }
         }
         if (ep.hasValue) {
-            svg::SvgAttrMap curAttrs = svg::parseTagAttrs(origOpen.substr(1, origOpen.size() - 2));
-            if (curAttrs.get("value") != ep.newValue) {
+            if (origAttrs.get("value") != ep.newValue) {
                 replaceOrInsertTagAttr(newOpen, "value", ep.newValue);
             }
         }
         if (ep.hasMax) {
-            svg::SvgAttrMap curAttrs = svg::parseTagAttrs(origOpen.substr(1, origOpen.size() - 2));
-            if (curAttrs.get("max") != ep.newMax) {
+            if (origAttrs.get("max") != ep.newMax) {
                 replaceOrInsertTagAttr(newOpen, "max", ep.newMax);
             }
         }
-        if (ep.hasStyle) {
-            svg::SvgAttrMap curAttrs = svg::parseTagAttrs(origOpen.substr(1, origOpen.size() - 2));
-            auto curStyleMap = parseInlineStyleMap(curAttrs.get("style"));
-            for (const auto& kv : ep.styleEntries) {
+        if (ep.hasStyle || ep.hasClass) {
+            auto curStyleMap = parseInlineStyleMap(origAttrs.get("style"));
+            // Gather transition specs & target animatable property values from <style> rules + inline styles!
+            std::vector<std::pair<std::string, std::string>> mergedDecls;
+            auto appendRuleDecls = [&](const std::string& sel) {
+                auto rit = pageJs_->cssRulesBySelector.find(sel);
+                if (rit == pageJs_->cssRulesBySelector.end()) return;
+                for (const auto& kv : rit->second) {
+                    bool upd = false;
+                    for (auto& m : mergedDecls) {
+                        if (m.first == kv.first) { m.second = kv.second; upd = true; break; }
+                    }
+                    if (!upd) mergedDecls.push_back(kv);
+                }
+            };
+            if (!effClass.empty()) {
+                std::istringstream ciss(effClass);
+                std::string cn;
+                while (ciss >> cn) appendRuleDecls("." + cn);
+            }
+            appendRuleDecls("#" + ep.id);
+            for (const auto& kv : curStyleMap) {
+                bool upd = false;
+                for (auto& m : mergedDecls) {
+                    if (m.first == kv.first) { m.second = kv.second; upd = true; break; }
+                }
+                if (!upd) mergedDecls.push_back(kv);
+            }
+            if (ep.hasStyle) {
+                for (const auto& kv : ep.styleEntries) {
+                    bool upd = false;
+                    for (auto& m : mergedDecls) {
+                        if (m.first == kv.first) { m.second = kv.second; upd = true; break; }
+                    }
+                    if (!upd) mergedDecls.push_back(kv);
+                }
+            }
+            auto transSpecs = parseCssTransitionSpecs(mergedDecls);
+            auto& committed = pageJs_->lastCommittedStyles[ep.id];
+            std::unordered_map<std::string, std::string> holdStartValues;
+
+            if (!transSpecs.empty()) {
+                for (const auto& kv : mergedDecls) {
+                    if (!isAnimatableCssProp(kv.first)) continue;
+                    // Check if a matching transition spec exists for this property
+                    const CssTransitionSpec* matchedSpec = nullptr;
+                    for (const auto& sp : transSpecs) {
+                        if (sp.prop == "all" || sp.prop == kv.first) matchedSpec = &sp;
+                    }
+                    if (!matchedSpec || matchedSpec->durationMs <= 0) continue;
+
+                    std::string prevVal;
+                    auto cit = committed.find(kv.first);
+                    if (cit != committed.end()) prevVal = cit->second;
+                    if (prevVal == kv.second) continue;
+
+                    // If there is already an in-flight transition for (ep.id, prop), start from its current value
+                    std::string startVal = prevVal;
+                    for (const auto& atr : pageJs_->activeTransitions) {
+                        if (atr.elId == ep.id && atr.prop == kv.first && !atr.lastAppliedValue.empty()) {
+                            startVal = atr.lastAppliedValue;
+                            break;
+                        }
+                    }
+                    ActiveCssTransition act;
+                    if (buildActiveCssTransition(ep.id, kv.first, startVal, kv.second, *matchedSpec, act)) {
+                        act.lastAppliedValue = formatInterpolatedTransition(act, 0.0);
+                        holdStartValues[kv.first] = act.lastAppliedValue;
+                        bool replaced = false;
+                        for (auto& existing : pageJs_->activeTransitions) {
+                            if (existing.elId == ep.id && existing.prop == kv.first) {
+                                existing = std::move(act);
+                                replaced = true;
+                                break;
+                            }
+                        }
+                        if (!replaced && pageJs_->activeTransitions.size() < 64) {
+                            pageJs_->activeTransitions.push_back(std::move(act));
+                        }
+                    }
+                }
+            }
+            for (const auto& kv : mergedDecls) {
+                if (isAnimatableCssProp(kv.first)) committed[kv.first] = kv.second;
+            }
+            pageJs_->lastCommittedClass[ep.id] = effClass;
+
+            if (ep.hasStyle) {
+                for (const auto& kv : ep.styleEntries) {
+                    std::string applyV = kv.second;
+                    auto hit = holdStartValues.find(kv.first);
+                    if (hit != holdStartValues.end()) applyV = hit->second;
+                    bool f = false;
+                    for (auto& okv : curStyleMap) {
+                        if (okv.first == kv.first) { okv.second = applyV; f = true; break; }
+                    }
+                    if (!f) curStyleMap.push_back({kv.first, applyV});
+                }
+            }
+            for (const auto& hkv : holdStartValues) {
                 bool f = false;
                 for (auto& okv : curStyleMap) {
-                    if (okv.first == kv.first) { okv.second = kv.second; f = true; break; }
+                    if (okv.first == hkv.first) { okv.second = hkv.second; f = true; break; }
                 }
-                if (!f) curStyleMap.push_back(kv);
+                if (!f) curStyleMap.push_back(hkv);
             }
             std::string ser = serializeInlineStyleMap(curStyleMap);
-            if (!ser.empty() && ser != curAttrs.get("style")) {
+            if (!ser.empty() && ser != origAttrs.get("style")) {
                 replaceOrInsertTagAttr(newOpen, "style", ser);
             }
         }
         if (ep.hasDataset) {
-            svg::SvgAttrMap curAttrs = svg::parseTagAttrs(origOpen.substr(1, origOpen.size() - 2));
             for (const auto& dk : ep.dataEntries) {
-                if (curAttrs.get(dk.first.c_str()) != dk.second) {
+                if (origAttrs.get(dk.first.c_str()) != dk.second) {
                     replaceOrInsertTagAttr(newOpen, dk.first, dk.second);
                 }
             }
@@ -15281,6 +17362,8 @@ bool WebEngine::dispatchJsElementEvent(const std::string& elId, const std::strin
     }
     if (!elValue.empty() || eventType == "input" || eventType == "change") {
         JS_SetPropertyStr(ctx, targetEl, "value", JS_NewString(ctx, elValue.c_str()));
+        JS_SetPropertyStr(ctx, targetEl, "__dirtyValue", JS_NewBool(ctx, 0));
+        JS_SetPropertyStr(ctx, targetEl, "__dirtyInputValue", JS_NewBool(ctx, 0));
         JS_SetPropertyStr(ctx, targetEl, "selectedIndex", JS_NewInt32(ctx, selectedIndex));
         JS_SetPropertyStr(ctx, targetEl, "checked", JS_NewBool(ctx, checked ? 1 : 0));
     }
@@ -15862,6 +17945,99 @@ bool WebEngine::poll() {
                     } else {
                         ++sit;
                     }
+                }
+                updated = true;
+            }
+        }
+    }
+
+    // Smoothly interpolate active CSS transitions at 60 Hz & dispatch 'transitionend' when complete!
+    if (jsEnabled_ && pageJs_ && pageJs_->ctx && pageJs_->rt && !pageJs_->activeTransitions.empty()) {
+        auto now = std::chrono::steady_clock::now();
+        bool anyFinishedSoon = false;
+        for (const auto& tr : pageJs_->activeTransitions) {
+            auto elMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - tr.startTime).count() - tr.delayMs;
+            if (elMs >= tr.durationMs) { anyFinishedSoon = true; break; }
+        }
+        if (anyFinishedSoon ||
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - pageJs_->lastTransitionTick).count() >= 15) {
+            pageJs_->lastTransitionTick = now;
+            struct FinishedTr { std::string elId; std::string prop; double elapsedSec; };
+            std::vector<FinishedTr> finished;
+            bool htmlPatched = false;
+
+            for (auto it = pageJs_->activeTransitions.begin(); it != pageJs_->activeTransitions.end(); ) {
+                auto& tr = *it;
+                double elMs = static_cast<double>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - tr.startTime).count() - tr.delayMs);
+                double t = (elMs <= 0.0) ? 0.0 : std::clamp(elMs / static_cast<double>(tr.durationMs), 0.0, 1.0);
+                double u = tr.linear ? t
+                                     : (t < 0.5 ? (2.0 * t * t) : (1.0 - std::pow(-2.0 * t + 2.0, 2.0) * 0.5));
+                std::string curVal = (t >= 1.0) ? tr.finalRawValue : formatInterpolatedTransition(tr, u);
+                if (curVal != tr.lastAppliedValue || t >= 1.0) {
+                    tr.lastAppliedValue = curVal;
+                    size_t oStart = 0, oEnd = 0, cStart = std::string::npos;
+                    std::string tn;
+                    if (findTagRangeById(currentHtml_, tr.elId, oStart, oEnd, cStart, tn)) {
+                        std::string origOpen = currentHtml_.substr(oStart, oEnd - oStart + 1);
+                        svg::SvgAttrMap a = svg::parseTagAttrs(origOpen.substr(1, origOpen.size() - 2));
+                        auto smap = parseInlineStyleMap(a.get("style"));
+                        bool f = false;
+                        for (auto& kv : smap) {
+                            if (kv.first == tr.prop) { kv.second = curVal; f = true; break; }
+                        }
+                        if (!f) smap.push_back({tr.prop, curVal});
+                        std::string newOpen = origOpen;
+                        replaceOrInsertTagAttr(newOpen, "style", serializeInlineStyleMap(smap));
+                        if (newOpen != origOpen) {
+                            currentHtml_.replace(oStart, oEnd - oStart + 1, newOpen);
+                            htmlPatched = true;
+                        }
+                    }
+                }
+                if (t >= 1.0) {
+                    finished.push_back({tr.elId, tr.prop, static_cast<double>(tr.durationMs) / 1000.0});
+                    it = pageJs_->activeTransitions.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (htmlPatched && doc_) {
+                int prevScroll = scrollY_;
+                rebuildDocument(layoutWidth_);
+                scrollTo(prevScroll);
+                updated = true;
+            }
+            if (!finished.empty() && pageJs_ && pageJs_->ctx && pageJs_->rt) {
+                JSContext* ctx = pageJs_->ctx;
+                pageJs_->jctx.liveDoc = doc_;
+                pageJs_->jctx.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+                JSValue glob = JS_GetGlobalObject(ctx);
+                JSValue docObj = JS_GetPropertyStr(ctx, glob, "document");
+                JSValue byId = JS_GetPropertyStr(ctx, docObj, "__elementsById");
+                for (const auto& fin : finished) {
+                    JSValue el = JS_IsObject(byId) ? JS_GetPropertyStr(ctx, byId, fin.elId.c_str()) : JS_UNDEFINED;
+                    if (JS_IsObject(el)) {
+                        JS_SetPropertyStr(ctx, glob, "__macweb_ev_el", JS_DupValue(ctx, el));
+                        char evJs[384];
+                        std::snprintf(evJs, sizeof(evJs),
+                            "(function(){var el=__macweb_ev_el;if(!el||typeof el.dispatchEvent!=='function')return;"
+                            "var ev=new Event('transitionend',{bubbles:true,cancelable:false});"
+                            "ev.propertyName='%s';ev.elapsedTime=%.4f;el.dispatchEvent(ev);})();",
+                            fin.prop.c_str(), fin.elapsedSec);
+                        JSValue r = JS_Eval(ctx, evJs, std::strlen(evJs), "<transitionend>", JS_EVAL_TYPE_GLOBAL);
+                        JS_FreeValue(ctx, r);
+                    }
+                    JS_FreeValue(ctx, el);
+                }
+                JS_FreeValue(ctx, byId);
+                JS_FreeValue(ctx, docObj);
+                JS_FreeValue(ctx, glob);
+                drainJsJobs(pageJs_->rt, pageJs_->jctx);
+                if (syncJsDomMutationsToHtml() && doc_) {
+                    int prevScroll = scrollY_;
+                    rebuildDocument(layoutWidth_);
+                    scrollTo(prevScroll);
                 }
                 updated = true;
             }
@@ -16733,7 +18909,27 @@ bool WebEngine::pasteIntoFocusedInput(const std::string& text) {
         s0 = std::min(fc->cursor, fc->value.size());
     }
     fc->value.insert(s0, clean);
-    fc->collapseCursor(s0 + clean.size());
+    if (fc->maxLengthAttr >= 0 && static_cast<int>(fc->value.size()) > fc->maxLengthAttr) {
+        fc->value.resize(static_cast<size_t>(fc->maxLengthAttr));
+    }
+    fc->collapseCursor(std::min(s0 + clean.size(), fc->value.size()));
+    if (jsEnabled_ && pageJs_ && pageJs_->ctx) {
+        const char* cid = fc->get_attr("id");
+        if (cid && *cid) {
+            JSValue glob = JS_GetGlobalObject(pageJs_->ctx);
+            JSValue docObj = JS_GetPropertyStr(pageJs_->ctx, glob, "document");
+            JSValue byId = JS_GetPropertyStr(pageJs_->ctx, docObj, "__elementsById");
+            JSValue jsEl = JS_GetPropertyStr(pageJs_->ctx, byId, cid);
+            if (JS_IsObject(jsEl)) {
+                JS_SetPropertyStr(pageJs_->ctx, jsEl, "value", JS_NewString(pageJs_->ctx, fc->value.c_str()));
+                JS_SetPropertyStr(pageJs_->ctx, jsEl, "__dirtyValue", JS_NewBool(pageJs_->ctx, 0));
+            }
+            JS_FreeValue(pageJs_->ctx, jsEl);
+            JS_FreeValue(pageJs_->ctx, byId);
+            JS_FreeValue(pageJs_->ctx, docObj);
+            JS_FreeValue(pageJs_->ctx, glob);
+        }
+    }
     return true;
 }
 
@@ -16889,6 +19085,34 @@ bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
         }
         return true;
     }
+    // Up/Down arrow stepping on HTML5 <input type="number">!
+    if (fc->kind == FormControlElement::Kind::Number && (ascii == 30 || ascii == 31)) {
+        if (fc->stepNumber(ascii == 30 ? +1 : -1)) {
+            const char* cid = fc->get_attr("id");
+            const char* oin = fc->get_attr("oninput");
+            const char* och = fc->get_attr("onchange");
+            if (jsEnabled_ && pageJs_ && pageJs_->ctx && cid && *cid) {
+                JSValue glob = JS_GetGlobalObject(pageJs_->ctx);
+                JSValue docObj = JS_GetPropertyStr(pageJs_->ctx, glob, "document");
+                JSValue byId = JS_GetPropertyStr(pageJs_->ctx, docObj, "__elementsById");
+                JSValue jsEl = JS_GetPropertyStr(pageJs_->ctx, byId, cid);
+                if (JS_IsObject(jsEl)) {
+                    JS_SetPropertyStr(pageJs_->ctx, jsEl, "value", JS_NewString(pageJs_->ctx, fc->value.c_str()));
+                    JS_SetPropertyStr(pageJs_->ctx, jsEl, "__dirtyValue", JS_NewBool(pageJs_->ctx, 0));
+                }
+                JS_FreeValue(pageJs_->ctx, jsEl);
+                JS_FreeValue(pageJs_->ctx, byId);
+                JS_FreeValue(pageJs_->ctx, docObj);
+                JS_FreeValue(pageJs_->ctx, glob);
+            }
+            if (jsEnabled_ && ((cid && *cid) || (oin && *oin) || (och && *och))) {
+                dispatchJsElementEvent(cid ? cid : "", oin ? oin : "", "input", fc->value);
+                dispatchJsElementEvent(cid ? cid : "", och ? och : "", "change", fc->value);
+            }
+        }
+        return true;
+    }
+
     bool isTextareaTag = (fc->tagName() == "textarea");
     bool singleRowSearchTextarea = fc->isSingleRowTextarea();
     bool multiline = (fc->kind == FormControlElement::Kind::Textarea) && !singleRowSearchTextarea;
@@ -16901,6 +19125,18 @@ bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
             return res;
         }
         auto form = findEnclosingForm(fc, doc_);
+        // Enforce HTML5 constraint validation before submitting (unless <form novalidate>)
+        if (!form || form->get_attr("novalidate") == nullptr) {
+            for (const auto& wp : container_->formControls) {
+                auto c = wp.lock();
+                if (!c || (form && findEnclosingForm(c, doc_) != form)) continue;
+                std::string verr = c->validateNative();
+                if (!verr.empty()) {
+                    statusText_ = verr;
+                    return true;
+                }
+            }
+        }
         std::string action = form ? form->get_attr("action", "") : "";
         std::string method = form ? toLowerASCII(form->get_attr("method", "get")) : "get";
         std::string enctype = form ? toLowerASCII(form->get_attr("enctype", "")) : "";
@@ -16924,7 +19160,8 @@ bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
                 c->kind == FormControlElement::Kind::Select ||
                 c->kind == FormControlElement::Kind::Range ||
                 c->kind == FormControlElement::Kind::Color ||
-                c->kind == FormControlElement::Kind::Date) {
+                c->kind == FormControlElement::Kind::Date ||
+                c->kind == FormControlElement::Kind::Number) {
                 appendField(c->ctrlName, c->value);
             } else if ((c->kind == FormControlElement::Kind::Checkbox ||
                         c->kind == FormControlElement::Kind::Radio) && c->checked) {
@@ -16949,10 +19186,34 @@ bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
     std::string beforeVal = fc->value;
     bool keyRes = widgetFw_->handleTextKeyEx(fc->value, fc->selAnchor, fc->selStart, fc->selEnd, ascii, shift, multiline);
     if (keyRes) {
-        fc->cursor = (fc->selAnchor == fc->selStart) ? fc->selEnd : fc->selStart;
-        if (!fc->listId.empty() && fc->value != beforeVal) {
-            container_->datalistDismissed = false;
-            container_->datalistSelIdx = -1;
+        if (fc->maxLengthAttr >= 0 && static_cast<int>(fc->value.size()) > fc->maxLengthAttr) {
+            fc->value.resize(static_cast<size_t>(fc->maxLengthAttr));
+            fc->collapseCursor(std::min(fc->cursor, fc->value.size()));
+        } else {
+            fc->cursor = (fc->selAnchor == fc->selStart) ? fc->selEnd : fc->selStart;
+        }
+        if (fc->value != beforeVal) {
+            if (!fc->listId.empty()) {
+                container_->datalistDismissed = false;
+                container_->datalistSelIdx = -1;
+            }
+            if (jsEnabled_ && pageJs_ && pageJs_->ctx) {
+                const char* cid = fc->get_attr("id");
+                if (cid && *cid) {
+                    JSValue glob = JS_GetGlobalObject(pageJs_->ctx);
+                    JSValue docObj = JS_GetPropertyStr(pageJs_->ctx, glob, "document");
+                    JSValue byId = JS_GetPropertyStr(pageJs_->ctx, docObj, "__elementsById");
+                    JSValue jsEl = JS_GetPropertyStr(pageJs_->ctx, byId, cid);
+                    if (JS_IsObject(jsEl)) {
+                        JS_SetPropertyStr(pageJs_->ctx, jsEl, "value", JS_NewString(pageJs_->ctx, fc->value.c_str()));
+                        JS_SetPropertyStr(pageJs_->ctx, jsEl, "__dirtyValue", JS_NewBool(pageJs_->ctx, 0));
+                    }
+                    JS_FreeValue(pageJs_->ctx, jsEl);
+                    JS_FreeValue(pageJs_->ctx, byId);
+                    JS_FreeValue(pageJs_->ctx, docObj);
+                    JS_FreeValue(pageJs_->ctx, glob);
+                }
+            }
         }
     }
     return keyRes;
@@ -17147,13 +19408,42 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                 clearTextSelection();
                 blurFocusedInput();
                 c->focused = true;
+                container_->focusedControl = c;
+                container_->datalistDismissed = false;
+                container_->datalistSelIdx = -1;
+                // Clicking right-hand up/down spinner buttons on <input type="number">!
+                if (c->kind == FormControlElement::Kind::Number && r.width.value() >= 42.0f &&
+                    static_cast<float>(docX) >= r.x.value() + r.width.value() - 16.0f) {
+                    bool isUp = (static_cast<float>(docY) < r.y.value() + r.height.value() * 0.5f);
+                    if (c->stepNumber(isUp ? +1 : -1)) {
+                        const char* cid = c->get_attr("id");
+                        const char* oin = c->get_attr("oninput");
+                        const char* och = c->get_attr("onchange");
+                        if (jsEnabled_ && pageJs_ && pageJs_->ctx && cid && *cid) {
+                            JSValue glob = JS_GetGlobalObject(pageJs_->ctx);
+                            JSValue docObj = JS_GetPropertyStr(pageJs_->ctx, glob, "document");
+                            JSValue byId = JS_GetPropertyStr(pageJs_->ctx, docObj, "__elementsById");
+                            JSValue jsEl = JS_GetPropertyStr(pageJs_->ctx, byId, cid);
+                            if (JS_IsObject(jsEl)) {
+                                JS_SetPropertyStr(pageJs_->ctx, jsEl, "value", JS_NewString(pageJs_->ctx, c->value.c_str()));
+                                JS_SetPropertyStr(pageJs_->ctx, jsEl, "__dirtyValue", JS_NewBool(pageJs_->ctx, 0));
+                            }
+                            JS_FreeValue(pageJs_->ctx, jsEl);
+                            JS_FreeValue(pageJs_->ctx, byId);
+                            JS_FreeValue(pageJs_->ctx, docObj);
+                            JS_FreeValue(pageJs_->ctx, glob);
+                        }
+                        if (jsEnabled_ && ((cid && *cid) || (oin && *oin) || (och && *och))) {
+                            dispatchJsElementEvent(cid ? cid : "", oin ? oin : "", "input", c->value);
+                            dispatchJsElementEvent(cid ? cid : "", och ? och : "", "change", c->value);
+                        }
+                    }
+                    return true;
+                }
                 size_t pos = c->value.empty()
                     ? 0
                     : widgetFw_->hitTestTextCursor2D(c->makeHitTestState(), docX, docY);
                 c->collapseCursor(pos);
-                container_->focusedControl = c;
-                container_->datalistDismissed = false;
-                container_->datalistSelIdx = -1;
                 selectingInput_ = true;
                 selLastContentW_ = std::max(40, viewport.width() - (hasScrollbar ? 16 : 0));
                 selLastViewportH_ = std::max(1, viewport.height());
@@ -17259,6 +19549,18 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                     if (jsEnabled_ && ((cid && *cid) || (onclick && *onclick))) {
                         dispatchJsElementEvent(cid ? cid : "", onclick ? onclick : "", "click", c->value, 0, c->checked);
                     }
+                    // Enforce HTML5 constraint validation before submitting (unless novalidate / formnovalidate)
+                    if (form->get_attr("novalidate") == nullptr && c->get_attr("formnovalidate") == nullptr) {
+                        for (const auto& owp : container_->formControls) {
+                            auto oc = owp.lock();
+                            if (!oc || findEnclosingForm(oc, doc_) != form) continue;
+                            std::string verr = oc->validateNative();
+                            if (!verr.empty()) {
+                                statusText_ = verr;
+                                return true;
+                            }
+                        }
+                    }
                     std::string action = form->get_attr("action", "");
                     std::string method = toLowerASCII(form->get_attr("method", "get"));
                     std::string enctype = toLowerASCII(form->get_attr("enctype", ""));
@@ -17281,7 +19583,8 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                             oc->kind == FormControlElement::Kind::Select ||
                             oc->kind == FormControlElement::Kind::Range ||
                             oc->kind == FormControlElement::Kind::Color ||
-                            oc->kind == FormControlElement::Kind::Date) {
+                            oc->kind == FormControlElement::Kind::Date ||
+                            oc->kind == FormControlElement::Kind::Number) {
                             appendField(oc->ctrlName, oc->value);
                         } else if ((oc->kind == FormControlElement::Kind::Checkbox ||
                                     oc->kind == FormControlElement::Kind::Radio) && oc->checked) {

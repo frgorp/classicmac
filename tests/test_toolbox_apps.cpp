@@ -3896,5 +3896,593 @@ TEST(ToolboxAppsTest, DebuggerIdleTrapDeduplicationAndBreakOnEvent68k) {
     EXPECT_TRUE(tb.isAppRunning());
 }
 
+TEST(ToolboxAppsTest, BalloonHelpAndEditionManager68kRoundTrip) {
+    // Verifies Mac OS 7.5.5 68k Balloon Help Manager (_Pack14 / 0xA830),
+    // Edition Manager (_EditionMgr / 0xA82D), and Gestalt 'edtn'/'thds'!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA912);               // _InitWindows
+    a.trap(0xA930);               // _InitMenus
+
+    // === 0. Gestalt 'edtn' & 'thds' ===
+    a.moveL_imm_d(fourCC("edtn"), 0); a.trap(0xA1AD);
+    a.moveW_d_a5(0, -196); a.moveL_a_a5(0, -200);
+    a.moveL_imm_d(fourCC("thds"), 0); a.trap(0xA1AD);
+    a.moveW_d_a5(0, -204); a.moveL_a_a5(0, -208);
+
+    // === 1. Balloon Help Manager (_Pack14 / 0xA830) ===
+    // HMGetHelpMenuHandle(&mh) [0x0200]
+    a.clrW_to_sp(); a.pea_a5(-216); a.moveW_imm_d(0x0200, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -212);
+
+    // HMGetBalloons() [0x0003] -> false initially
+    a.clrW_to_sp(); a.moveW_imm_d(0x0003, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -218);
+
+    // HMShowBalloon while disabled [0x0B01] -> -850 (hmHelpDisabled)
+    a.clrW_to_sp();
+    a.pea_pc("hm_msg");
+    a.moveL_imm_to_sp(0x00640080u); // tip = (v=100, h=128)
+    a.clrL_to_sp(); a.clrL_to_sp();
+    a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0);
+    a.moveW_imm_d(0x0B01, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -220);
+
+    // HMSetBalloons(true) [0x0104] -> 0; HMGetBalloons() -> true
+    a.clrW_to_sp(); a.moveW_imm_to_sp(0x0100); a.moveW_imm_d(0x0104, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -222);
+    a.clrW_to_sp(); a.moveW_imm_d(0x0003, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -224);
+
+    // HMShowBalloon while enabled -> 0; HMIsBalloon() -> true; HMGetBalloonWindow(&wp) -> non-null
+    a.clrW_to_sp();
+    a.pea_pc("hm_msg");
+    a.moveL_imm_to_sp(0x00640080u);
+    a.clrL_to_sp(); a.clrL_to_sp();
+    a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0);
+    a.moveW_imm_d(0x0B01, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -226);
+
+    a.clrW_to_sp(); a.moveW_imm_d(0x0007, 0); a.trap(0xA830); // HMIsBalloon
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -228);
+
+    a.clrW_to_sp(); a.pea_a5(-236); a.moveW_imm_d(0x0215, 0); a.trap(0xA830); // HMGetBalloonWindow
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -230);
+
+    // HMRemoveBalloon() -> 0; HMIsBalloon() -> false; second HMRemoveBalloon() -> -853
+    a.clrW_to_sp(); a.moveW_imm_d(0x0002, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -238);
+    a.clrW_to_sp(); a.moveW_imm_d(0x0007, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -240);
+    a.clrW_to_sp(); a.moveW_imm_d(0x0002, 0); a.trap(0xA830);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -242);
+
+    // HMSetFont(4) / HMSetFontSize(12) / HMGetFont(&f) / HMGetFontSize(&fs)
+    a.clrW_to_sp(); a.moveW_imm_to_sp(4);  a.moveW_imm_d(0x0108, 0); a.trap(0xA830); a.tstW_from_sp();
+    a.clrW_to_sp(); a.moveW_imm_to_sp(12); a.moveW_imm_d(0x0109, 0); a.trap(0xA830); a.tstW_from_sp();
+    a.clrW_to_sp(); a.pea_a5(-244); a.moveW_imm_d(0x020A, 0); a.trap(0xA830); a.tstW_from_sp();
+    a.clrW_to_sp(); a.pea_a5(-246); a.moveW_imm_d(0x020B, 0); a.trap(0xA830); a.tstW_from_sp();
+
+    // === 2. Edition Manager (_EditionMgr / 0xA82D) ===
+    // InitEditionPackVersion(0x0011) [0x0100]
+    a.clrW_to_sp(); a.moveW_imm_to_sp(0x0011); a.moveW_imm_d(0x0100, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -300);
+
+    // CreateEditionContainerFile(&ed_spec, 'ttxt', 0) [0x050E]
+    a.clrW_to_sp(); a.pea_pc("ed_spec"); a.moveL_imm_to_sp(fourCC("ttxt")); a.moveW_imm_to_sp(0);
+    a.moveW_imm_d(0x050E, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -302);
+
+    // NewSection(&ed_spec, &doc_spec, stPublisher=0x0A, 101, 0, &pubSecH) [0x0A02]
+    a.clrW_to_sp();
+    a.pea_pc("ed_spec"); a.pea_pc("doc_spec"); a.moveW_imm_to_sp(0x0A00);
+    a.moveL_imm_to_sp(101); a.moveW_imm_to_sp(0); a.pea_a5(-312);
+    a.moveW_imm_d(0x0A02, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -304);
+
+    // NewSection(&ed_spec, &doc_spec, stSubscriber=0x01, 102, 0, &subSecH) [0x0A02]
+    a.clrW_to_sp();
+    a.pea_pc("ed_spec"); a.pea_pc("doc_spec"); a.moveW_imm_to_sp(0x0100);
+    a.moveL_imm_to_sp(102); a.moveW_imm_to_sp(0); a.pea_a5(-316);
+    a.moveW_imm_d(0x0A02, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -306);
+
+    // IsRegisteredSection(pubSecH) before register -> -454; RegisterSection -> 0; IsRegisteredSection -> 0
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-312); a.moveW_imm_d(0x0208, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -318);
+    a.clrW_to_sp(); a.pea_pc("doc_spec"); a.moveL_a5_to_sp(-312); a.pea_a5(-320);
+    a.moveW_imm_d(0x0604, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -322);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-312); a.moveW_imm_d(0x0208, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -324);
+
+    // AssociateSection(pubSecH, &doc_spec) [0x040C]
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-312); a.pea_pc("doc_spec");
+    a.moveW_imm_d(0x040C, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -326);
+
+    // OpenNewEdition(pubSecH, 'ttxt', &doc_spec, &pubRef) [0x0814]
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-312); a.moveL_imm_to_sp(fourCC("ttxt"));
+    a.pea_pc("doc_spec"); a.pea_a5(-336);
+    a.moveW_imm_d(0x0814, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -328);
+
+    // WriteEdition(pubRef, 'TEXT', "ClassicMac755", 13) [0x081C]
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-336); a.moveL_imm_to_sp(fourCC("TEXT"));
+    a.pea_pc("ed_payload"); a.moveL_imm_to_sp(13);
+    a.moveW_imm_d(0x081C, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -330);
+
+    // CloseEdition(pubRef, true) [0x0316] -> commits!
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-336); a.moveW_imm_to_sp(0x0100);
+    a.moveW_imm_d(0x0316, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -332);
+
+    // OpenEdition(subSecH, &subRef) [0x0412]
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-316); a.pea_a5(-344);
+    a.moveW_imm_d(0x0412, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -338);
+
+    // EditionHasFormat(subRef, 'TEXT', &fmtSize) [0x0618] -> 0, fmtSize==13; 'PICT' -> -460
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-344); a.moveL_imm_to_sp(fourCC("TEXT")); a.pea_a5(-352);
+    a.moveW_imm_d(0x0618, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -346);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-344); a.moveL_imm_to_sp(fourCC("PICT")); a.pea_a5(-356);
+    a.moveW_imm_d(0x0618, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -348);
+
+    // ReadEdition(subRef, 'TEXT', &readBuf(-420), &readLen(-360)) [0x081A]
+    a.moveL_imm_d(13, 0); a.moveL_d_a5(0, -360);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-344); a.moveL_imm_to_sp(fourCC("TEXT"));
+    a.pea_a5(-420); a.pea_a5(-360);
+    a.moveW_imm_d(0x081A, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -362);
+
+    // CloseEdition(subRef, true) [0x0316]
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-344); a.moveW_imm_to_sp(0x0100);
+    a.moveW_imm_d(0x0316, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -364);
+
+    // GetEditionInfo(subSecH, &edInfo(-560)) [0x0422]
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-316); a.pea_a5(-560);
+    a.moveW_imm_d(0x0422, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -366);
+
+    // NewPublisherDialog / NewSubscriberDialog / SectionOptionsDialog -> canceled cleanly
+    a.clrW_to_sp(); a.pea_a5(-600); a.moveW_imm_d(0x0236, 0); a.trap(0xA82D); a.tstW_from_sp();
+    a.clrW_to_sp(); a.pea_a5(-620); a.moveW_imm_d(0x0232, 0); a.trap(0xA82D); a.tstW_from_sp();
+    a.clrW_to_sp(); a.pea_a5(-640); a.moveW_imm_d(0x023A, 0); a.trap(0xA82D); a.tstW_from_sp();
+
+    // UnRegisterSection(pubSecH) -> 0; IsRegisteredSection -> -454; DeleteEditionContainerFile -> 0
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-312); a.moveW_imm_d(0x0206, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -368);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-312); a.moveW_imm_d(0x0208, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -370);
+    a.clrW_to_sp(); a.pea_pc("ed_spec"); a.moveW_imm_d(0x0210, 0); a.trap(0xA82D);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -372);
+
+    a.trap(0xA9F4); // _ExitToShell
+
+    a.align2();
+    a.label("hm_msg");
+    a.emit16(1); // khmmString
+    a.emitPString("Click to save");
+    a.align2();
+    a.label("ed_spec");
+    a.emit16(static_cast<uint16_t>(static_cast<int16_t>(-1))); // vRefNum
+    a.emit32(2); // parID
+    a.emitPString("Report.edtn");
+    a.align2();
+    a.label("doc_spec");
+    a.emit16(static_cast<uint16_t>(static_cast<int16_t>(-1)));
+    a.emit32(2);
+    a.emitPString("Doc.txt");
+    a.align2();
+    a.label("ed_payload");
+    a.emitBytes("ClassicMac755", 13);
+    a.align2();
+
+    ResourceFork rf = a.buildMacApp();
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("BalloonEditionTest", rf, err)) << err;
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    // Gestalt
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 196)), 0);
+    EXPECT_EQ(mem.read32(a5 - 200), 1u); // 'edtn'
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 204)), 0);
+    EXPECT_EQ(mem.read32(a5 - 208), 1u); // 'thds'
+
+    // Balloon Help checks
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 212)), 0);
+    uint32_t hmH = mem.read32(a5 - 216);
+    EXPECT_NE(hmH, 0u);
+    if (uint32_t mp = hmH ? mem.derefHandle(hmH) : 0) {
+        EXPECT_EQ(static_cast<int16_t>(mem.read16(mp)), -16490);
+    }
+    EXPECT_EQ(mem.read16(a5 - 218), 0u);                               // initially off
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 220)), -850);       // hmHelpDisabled
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 222)), 0);
+    EXPECT_NE(mem.read16(a5 - 224) & 0xFF00u, 0u);                     // enabled
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 226)), 0);          // HMShowBalloon ok
+    EXPECT_NE(mem.read16(a5 - 228) & 0xFF00u, 0u);                     // HMIsBalloon true
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 230)), 0);
+    EXPECT_NE(mem.read32(a5 - 236), 0u);                               // HMGetBalloonWindow non-null
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 238)), 0);          // HMRemoveBalloon ok
+    EXPECT_EQ(mem.read16(a5 - 240), 0u);                               // HMIsBalloon false
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 242)), -853);       // hmNoBalloonUp
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 244)), 4);          // HMGetFont == 4
+    EXPECT_EQ(mem.read16(a5 - 246), 12u);                              // HMGetFontSize == 12
+
+    // Edition Manager checks
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 300)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 302)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 304)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 306)), 0);
+    EXPECT_NE(mem.read32(a5 - 312), 0u);
+    EXPECT_NE(mem.read32(a5 - 316), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 318)), -454);       // not registered yet
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 322)), 0);          // RegisterSection
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 324)), 0);          // IsRegisteredSection == 0
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 326)), 0);          // AssociateSection
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 328)), 0);          // OpenNewEdition
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 330)), 0);          // WriteEdition
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 332)), 0);          // CloseEdition(pub)
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 338)), 0);          // OpenEdition(sub)
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 346)), 0);          // EditionHasFormat('TEXT')
+    EXPECT_EQ(mem.read32(a5 - 352), 13u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 348)), -460);       // noTypeErr for 'PICT'
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 362)), 0);          // ReadEdition
+    EXPECT_EQ(mem.read32(a5 - 360), 13u);
+    std::string readStr(13, '\0');
+    mem.readBytes(a5 - 420, readStr.data(), 13);
+    EXPECT_EQ(readStr, "ClassicMac755");
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 364)), 0);          // CloseEdition(sub)
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 366)), 0);          // GetEditionInfo
+    EXPECT_EQ(mem.read32(a5 - 560 + 8), fourCC("ttxt"));
+    EXPECT_EQ(mem.read32(a5 - 560 + 12), fourCC("edtp"));
+    EXPECT_EQ(mem.readPString(a5 - 560 + 22), "Report.edtn");
+    EXPECT_EQ(mem.read8(a5 - 600), 1u);                                // NewPublisherDialog canceled
+    EXPECT_EQ(mem.read8(a5 - 620), 1u);                                // NewSubscriberDialog canceled
+    EXPECT_EQ(mem.read8(a5 - 640), 1u);                                // SectionOptionsDialog canceled
+    EXPECT_EQ(mem.read8(a5 - 640 + 1), 0u);                            // changed == false
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 368)), 0);          // UnRegisterSection
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 370)), -454);       // unregistered
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 372)), 0);          // DeleteEditionContainerFile
+}
+
+TEST(ToolboxAppsTest, QuickTimeMovieToolboxThreadsSerialDriversAndDefProcHardening68k) {
+    // Verifies 68k QuickTime Movie Toolbox (_MovieToolbox / 0xAAAA),
+    // Threads Manager (_ThreadDispatch / 0xABF2), Classic Serial Drivers (.AIn/-6, .AOut/-7, .BIn/-8, .BOut/-9),
+    // AND hardened WDEF/MDEF/CDEF/LDEF fault recovery with seamless fallback to built-in renderers!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA912);               // _InitWindows
+    a.trap(0xA930);               // _InitMenus
+
+    // === 1. Hardened WDEF 128 / CDEF 128 / MDEF 128 / LDEF 128 fault recovery ===
+    // Create window with procID = 2048 (WDEF 128 = ILLEGAL opcode 0x4AFC) -> must recover & draw!
+    a.pea_a5(-220);
+    a.moveW_imm_to_sp(40); a.moveW_imm_to_sp(40);
+    a.moveW_imm_to_sp(360); a.moveW_imm_to_sp(220);
+    a.trap(0xA8A7); // _SetRect
+    a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(-220); a.pea_pc("s_win");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(2048); // procID 2048 -> WDEF 128 (faulting!)
+    a.moveL_imm_to_sp(0xFFFFFFFFu); a.moveW_imm_to_sp(0x0100); a.clrL_to_sp();
+    a.trap(0xA913); // _NewWindow
+    a.moveL_from_sp(7); // D7 = win
+    a.moveL_d_a5(7, -230);
+    a.moveL_d_to_sp(7); a.trap(0xA873); // _SetPort
+
+    // Create control with procID = 2048 (CDEF 128 = ILLEGAL opcode) -> must recover & fall back to button hit-test!
+    a.pea_a5(-240);
+    a.moveW_imm_to_sp(10); a.moveW_imm_to_sp(10);
+    a.moveW_imm_to_sp(90); a.moveW_imm_to_sp(34);
+    a.trap(0xA8A7);
+    a.clrL_to_sp(); a.moveL_d_to_sp(7); a.pea_a5(-240); a.pea_pc("s_btn");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(1);
+    a.moveW_imm_to_sp(2048); // CDEF 128 (faulting!)
+    a.clrL_to_sp();
+    a.trap(0xA954); // _NewControl
+    a.moveL_from_sp(6); // D6 = ctlH
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.moveL_imm_to_sp(0x00160032u); // point (v=22, h=50) inside button
+    a.trap(0xA966); // _TestControl -> must fall back to built-in part 10!
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -244);
+
+    // Custom faulting MDEF 128 on MENU 128 -> _CalcMenuSize must recover & compute standard dimensions!
+    a.clrL_to_sp(); a.moveW_imm_to_sp(128); a.trap(0xA9BF); // _GetMenu(128)
+    a.moveL_from_sp(5); a.moveL_d_a5(5, -248);
+    a.moveL_d_to_sp(5); a.trap(0xA948); // _CalcMenuSize
+
+    // Custom faulting LDEF 128 in List Manager -> LNew/LSetCell/LDraw/LDispose must recover cleanly!
+    a.pea_a5(-260); a.moveW_imm_to_sp(10); a.moveW_imm_to_sp(50); a.moveW_imm_to_sp(150); a.moveW_imm_to_sp(110); a.trap(0xA8A7);
+    a.pea_a5(-268); a.moveW_imm_to_sp(0);  a.moveW_imm_to_sp(0);  a.moveW_imm_to_sp(1);   a.moveW_imm_to_sp(2);   a.trap(0xA8A7);
+    a.clrL_to_sp(); a.pea_a5(-260); a.pea_a5(-268); a.moveL_imm_to_sp(0x00100080u);
+    a.moveW_imm_to_sp(128); // LDEF 128 (faulting!)
+    a.moveL_d_to_sp(7); a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0);
+    a.moveW_imm_to_sp(0x0044); a.trap(0xA9E7); // LNew
+    a.moveL_from_sp(4); // D4 = listH
+    a.pea_pc("s_btn"); a.moveW_imm_to_sp(3); a.moveL_imm_to_sp(0); a.moveL_d_to_sp(4);
+    a.moveW_imm_to_sp(0x0058); a.trap(0xA9E7); // LSetCell
+    a.moveL_d_to_sp(4); a.moveW_imm_to_sp(0x0028); a.trap(0xA9E7); // LDispose
+
+    // === 2. QuickTime Movie Toolbox (_MovieToolbox / 0xAAAA) ===
+    a.clrW_to_sp(); a.moveW_imm_d(0x0001, 0); a.trap(0xAAAA); // EnterMovies
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -300);
+
+    a.clrL_to_sp(); a.clrL_to_sp(); a.moveW_imm_d(0x0187, 0); a.trap(0xAAAA); // NewMovie(0)
+    a.moveL_from_sp(6); a.moveL_d_a5(6, -304); // mov1
+
+    // SetMovieGWorld + GetMovieGWorld
+    a.moveL_d_to_sp(6); a.moveL_d_to_sp(7); a.clrL_to_sp(); a.moveW_imm_d(0x0015, 0); a.trap(0xAAAA);
+    a.moveL_d_to_sp(6); a.pea_a5(-308); a.pea_a5(-312); a.moveW_imm_d(0x0016, 0); a.trap(0xAAAA);
+
+    // SetMovieBox({10,20,170,260}) + GetMovieBox
+    a.pea_a5(-320); a.moveW_imm_to_sp(20); a.moveW_imm_to_sp(10); a.moveW_imm_to_sp(260); a.moveW_imm_to_sp(170); a.trap(0xA8A7);
+    a.moveL_d_to_sp(6); a.pea_a5(-320); a.moveW_imm_d(0x00FA, 0); a.trap(0xAAAA); // SetMovieBox
+    a.moveL_d_to_sp(6); a.pea_a5(-328); a.moveW_imm_d(0x00F9, 0); a.trap(0xAAAA); // GetMovieBox
+
+    // SetMovieVolume(0x00C0) + GetMovieVolume
+    a.moveL_d_to_sp(6); a.moveW_imm_to_sp(0x00C0); a.moveW_imm_d(0x0037, 0); a.trap(0xAAAA);
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.moveW_imm_d(0x0038, 0); a.trap(0xAAAA);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -330);
+
+    // GetMovieDuration / GetMovieTimeScale / PrerollMovie / UpdateMovie / SetMovieTimeValue / GetMovieTime
+    a.clrL_to_sp(); a.moveL_d_to_sp(6); a.moveW_imm_d(0x0026, 0); a.trap(0xAAAA); // Duration
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -336);
+    a.clrL_to_sp(); a.moveL_d_to_sp(6); a.moveW_imm_d(0x0029, 0); a.trap(0xAAAA); // TimeScale
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -340);
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.moveL_imm_to_sp(100); a.moveL_imm_to_sp(0x00010000u);
+    a.moveW_imm_d(0x0006, 0); a.trap(0xAAAA); // PrerollMovie
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -342);
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.moveW_imm_d(0x0017, 0); a.trap(0xAAAA); // UpdateMovie
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -344);
+    a.moveL_d_to_sp(6); a.moveL_imm_to_sp(5995); a.moveW_imm_d(0x002C, 0); a.trap(0xAAAA); // SetMovieTimeValue(5995)
+    a.clrL_to_sp(); a.moveL_d_to_sp(6); a.clrL_to_sp(); a.moveW_imm_d(0x002B, 0); a.trap(0xAAAA); // GetMovieTime
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -348);
+
+    // StartMovie + MoviesTask -> advances to duration -> IsMovieDone == true, then StopMovie
+    a.moveL_d_to_sp(6); a.moveW_imm_d(0x000B, 0); a.trap(0xAAAA); // StartMovie
+    a.moveL_d_to_sp(6); a.clrL_to_sp(); a.moveW_imm_d(0x0005, 0); a.trap(0xAAAA); // MoviesTask
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.moveW_imm_d(0x00DD, 0); a.trap(0xAAAA); // IsMovieDone
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -350);
+    a.moveL_d_to_sp(6); a.moveW_imm_d(0x000C, 0); a.trap(0xAAAA); // StopMovie
+
+    // OpenMovieFile + NewMovieFromFile + CloseMovieFile + DisposeMovie + GetMoviesError + ExitMovies
+    a.clrW_to_sp(); a.pea_pc("mov_spec"); a.pea_a5(-352); a.moveW_imm_to_sp(1);
+    a.moveW_imm_d(0x0192, 0); a.trap(0xAAAA); // OpenMovieFile
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -354);
+    a.clrW_to_sp(); a.pea_a5(-360); a.moveW_a5_to_sp(-352); a.pea_a5(-362);
+    a.clrL_to_sp(); a.moveW_imm_to_sp(0); a.pea_a5(-364);
+    a.moveW_imm_d(0x00F0, 0); a.trap(0xAAAA); // NewMovieFromFile
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -366);
+    a.clrW_to_sp(); a.moveW_a5_to_sp(-352); a.moveW_imm_d(0x0193, 0); a.trap(0xAAAA); // CloseMovieFile
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -368);
+    a.moveL_d_to_sp(6); a.moveW_imm_d(0x0023, 0); a.trap(0xAAAA); // DisposeMovie(mov1)
+    a.moveL_a5_to_sp(-360); a.moveW_imm_d(0x0023, 0); a.trap(0xAAAA); // DisposeMovie(mov2)
+    a.clrW_to_sp(); a.moveW_imm_d(0x0003, 0); a.trap(0xAAAA); // GetMoviesError
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -370);
+    a.clrW_to_sp(); a.moveW_imm_d(0x0004, 0); a.trap(0xAAAA); // GetMoviesStickyError
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -372);
+    a.moveW_imm_d(0x0002, 0); a.trap(0xAAAA); // ExitMovies
+
+    // === 3. Threads Manager (_ThreadDispatch / 0xABF2) ===
+    // CreateThreadPool(1, 4, 8192) [0x0501] + GetFreeThreadCount(1, &cnt) [0x0402]
+    a.clrW_to_sp(); a.moveL_imm_to_sp(1); a.moveW_imm_to_sp(4); a.moveL_imm_to_sp(8192);
+    a.moveW_imm_d(0x0501, 0); a.trap(0xABF2); a.tstW_from_sp();
+    a.clrW_to_sp(); a.moveL_imm_to_sp(1); a.pea_a5(-400);
+    a.moveW_imm_d(0x0402, 0); a.trap(0xABF2); a.tstW_from_sp();
+
+    // GetCurrentThread(&curTid) [0x0206] -> 2 (kApplicationThreadID)
+    a.clrW_to_sp(); a.pea_a5(-404); a.moveW_imm_d(0x0206, 0); a.trap(0xABF2); a.tstW_from_sp();
+
+    // NewThread(1, 0x10000, 0, 16384, kNewSuspend=1, 0, &tid1) [0x0E03]
+    a.clrW_to_sp();
+    a.moveL_imm_to_sp(1); a.moveL_imm_to_sp(0x00010000u); a.clrL_to_sp();
+    a.moveL_imm_to_sp(16384); a.moveL_imm_to_sp(1); a.clrL_to_sp(); a.pea_a5(-408);
+    a.moveW_imm_d(0x0E03, 0); a.trap(0xABF2);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -410);
+
+    // GetThreadState(tid1) -> 1 (stopped); SetThreadState(tid1, 0=ready) -> GetThreadState -> 0
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-408); a.pea_a5(-412); a.moveW_imm_d(0x0407, 0); a.trap(0xABF2); a.tstW_from_sp();
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-408); a.moveW_imm_to_sp(0); a.clrL_to_sp();
+    a.moveW_imm_d(0x0508, 0); a.trap(0xABF2); a.tstW_from_sp();
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-408); a.pea_a5(-414); a.moveW_imm_d(0x0407, 0); a.trap(0xABF2); a.tstW_from_sp();
+
+    // YieldToAnyThread(0) + YieldToThread(tid1) + ThreadBeginCritical + ThreadEndCritical
+    a.clrW_to_sp(); a.clrL_to_sp(); a.moveW_imm_d(0x0205, 0); a.trap(0xABF2);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -416);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-408); a.moveW_imm_d(0x0205, 0); a.trap(0xABF2);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -418);
+    a.clrW_to_sp(); a.moveW_imm_d(0x000B, 0); a.trap(0xABF2); a.tstW_from_sp();
+    a.clrW_to_sp(); a.moveW_imm_d(0x000C, 0); a.trap(0xABF2); a.tstW_from_sp();
+
+    // DisposeThread(tid1, 0, true) [0x0504] -> 0; subsequent GetThreadState -> -618
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-408); a.clrL_to_sp(); a.moveW_imm_to_sp(0x0100);
+    a.moveW_imm_d(0x0504, 0); a.trap(0xABF2);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -420);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-408); a.pea_a5(-422); a.moveW_imm_d(0x0407, 0); a.trap(0xABF2);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -424);
+
+    // === 4. Classic Serial Drivers (.AIn=-6, .AOut=-7, .BIn=-8, .BOut=-9) ===
+    // Use ParamBlockRec at -600(A5) (ioNamePtr at +18, ioRefNum at +24, csCode at +26, csParam at +28)
+    auto openSer = [&](const char* lbl, int16_t errOff, int16_t refOff) {
+        a.lea_a5(-600, 0);
+        a.lea_pc(lbl, 1);
+        a.moveL_a_a5(1, -600 + 18); // pb.ioNamePtr
+        a.trap(0xA000); // _Open
+        a.moveW_d_a5(0, errOff);
+        a.moveW_a5_d(-600 + 24, 1);
+        a.moveW_d_a5(1, refOff);
+    };
+    openSer("s_ain",  -450, -452);
+    openSer("s_aout", -454, -456);
+    openSer("s_bin",  -458, -460);
+    openSer("s_bout", -462, -464);
+
+    // _Control(ioRefNum=-7, csCode=13 SerSetBaud, csParam=19200)
+    a.lea_a5(-600, 0);
+    a.moveW_imm_a5(-7, -600 + 24);
+    a.moveW_imm_a5(13, -600 + 26);
+    a.moveW_imm_a5(19200, -600 + 28);
+    a.trap(0xA004); // _Control
+    a.moveW_d_a5(0, -466);
+
+    // _Status(ioRefNum=-6, csCode=2 SerGetBuf) -> 0 bytes available
+    a.lea_a5(-600, 0);
+    a.moveW_imm_a5(-6, -600 + 24);
+    a.moveW_imm_a5(2, -600 + 26);
+    a.moveL_imm_d(0x12345678u, 1); a.moveL_d_a5(1, -600 + 28);
+    a.trap(0xA005); // _Status
+    a.moveW_d_a5(0, -468);
+    a.moveL_a5_d(-600 + 28, 1); a.moveL_d_a5(1, -472);
+
+    // _Read(ioRefNum=-6, reqCount=16) -> noErr, actCount=0
+    a.lea_a5(-600, 0);
+    a.moveW_imm_a5(-6, -600 + 24);
+    a.lea_a5(-700, 1); a.moveL_a_a5(1, -600 + 32);
+    a.moveL_imm_d(16, 1); a.moveL_d_a5(1, -600 + 36);
+    a.trap(0xA002); // _Read
+    a.moveW_d_a5(0, -474);
+    a.moveL_a5_d(-600 + 40, 1); a.moveL_d_a5(1, -480);
+
+    // _Write(ioRefNum=-7, reqCount=5) -> noErr, actCount=5
+    a.lea_a5(-600, 0);
+    a.moveW_imm_a5(-7, -600 + 24);
+    a.lea_pc("s_win", 1); a.moveL_a_a5(1, -600 + 32);
+    a.moveL_imm_d(5, 1); a.moveL_d_a5(1, -600 + 36);
+    a.trap(0xA003); // _Write
+    a.moveW_d_a5(0, -482);
+    a.moveL_a5_d(-600 + 40, 1); a.moveL_d_a5(1, -488);
+
+    // _Close(ioRefNum=-6) -> noErr
+    a.lea_a5(-600, 0);
+    a.moveW_imm_a5(-6, -600 + 24);
+    a.trap(0xA001); // _Close
+    a.moveW_d_a5(0, -490);
+
+    a.trap(0xA9F4); // _ExitToShell
+
+    a.align2();
+    a.label("s_win");  a.emitPString("QTThr");
+    a.align2();
+    a.label("s_btn");  a.emitPString("OK!");
+    a.align2();
+    a.label("mov_spec");
+    a.emit16(static_cast<uint16_t>(static_cast<int16_t>(-1)));
+    a.emit32(2);
+    a.emitPString("Intro.mov");
+    a.align2();
+    a.label("s_ain");  a.emitPString(".AIn");
+    a.align2();
+    a.label("s_aout"); a.emitPString(".AOut");
+    a.align2();
+    a.label("s_bin");  a.emitPString(".BIn");
+    a.align2();
+    a.label("s_bout"); a.emitPString(".BOut");
+    a.align2();
+
+    ResourceFork rf = a.buildMacApp();
+    // Attach deliberately faulting 68k WDEF/CDEF/MDEF/LDEF 128 (ILLEGAL 0x4AFC) + MENU 128 using MDEF 128!
+    std::vector<uint8_t> faultProc = {0x4A, 0xFC, 0x4E, 0x75};
+    rf.addResource(fourCC("WDEF"), 128, faultProc, "FaultWDEF");
+    rf.addResource(fourCC("CDEF"), 128, faultProc, "FaultCDEF");
+    rf.addResource(fourCC("MDEF"), 128, faultProc, "FaultMDEF");
+    rf.addResource(fourCC("LDEF"), 128, faultProc, "FaultLDEF");
+    // MENU 128 referencing procID=128 (MDEF 128), title "Tools", item "Brush"
+    std::vector<uint8_t> menuRes = {
+        0x00, 0x80,             // menuID = 128
+        0x00, 0x00, 0x00, 0x00, // width, height
+        0x00, 0x80,             // procID = 128 -> MDEF 128
+        0x00, 0x00,             // filler
+        0xFF, 0xFF, 0xFF, 0xFF, // enableFlags
+        5, 'T', 'o', 'o', 'l', 's',
+        5, 'B', 'r', 'u', 's', 'h', 0, 0, 0, 0,
+        0
+    };
+    rf.addResource(fourCC("MENU"), 128, menuRes, "ToolsMenu");
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("QTThreadsSerialDefProcTest", rf, err)) << err;
+    for (int f = 0; f < 6 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    // DefProc hardening checks
+    EXPECT_NE(mem.read32(a5 - 230), 0u);                             // Window created despite faulting WDEF
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 244)), 10);       // CDEF fell back cleanly to button part 10!
+    uint32_t mh128 = mem.read32(a5 - 248);
+    ASSERT_NE(mh128, 0u);
+    if (uint32_t mp = mem.derefHandle(mh128)) {
+        EXPECT_GT(mem.read16(mp + 2), 0u);                           // MDEF fell back cleanly -> computed menu width!
+        EXPECT_GT(mem.read16(mp + 4), 0u);                           // computed menu height!
+    }
+
+    // QuickTime Movie Toolbox checks
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 300)), 0);        // EnterMovies
+    EXPECT_NE(mem.read32(a5 - 304), 0u);                             // mov1 != 0
+    EXPECT_EQ(mem.read32(a5 - 308), mem.read32(a5 - 230));           // GetMovieGWorld == win
+    MacRect mb = mem.readRect(a5 - 328);
+    EXPECT_EQ(mb.top, 10); EXPECT_EQ(mb.left, 20); EXPECT_EQ(mb.bottom, 170); EXPECT_EQ(mb.right, 260);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 330)), 0x00C0);   // GetMovieVolume
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(a5 - 336)), 6000);     // GetMovieDuration
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(a5 - 340)), 600);      // GetMovieTimeScale
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 342)), 0);        // PrerollMovie
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 344)), 0);        // UpdateMovie
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(a5 - 348)), 5995);     // GetMovieTime
+    EXPECT_NE(mem.read16(a5 - 350) & 0xFF00u, 0u);                   // IsMovieDone == true after MoviesTask!
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 354)), 0);        // OpenMovieFile
+    EXPECT_NE(static_cast<int16_t>(mem.read16(a5 - 352)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 366)), 0);        // NewMovieFromFile
+    EXPECT_NE(mem.read32(a5 - 360), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 368)), 0);        // CloseMovieFile
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 370)), 0);        // GetMoviesError
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 372)), 0);        // GetMoviesStickyError
+
+    // Threads Manager checks
+    EXPECT_EQ(mem.read16(a5 - 400), 4u);                             // GetFreeThreadCount == 4
+    EXPECT_EQ(mem.read32(a5 - 404), 2u);                             // kApplicationThreadID == 2
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 410)), 0);        // NewThread ok
+    EXPECT_EQ(mem.read32(a5 - 408), 3u);                             // tid1 == 3
+    EXPECT_EQ(mem.read16(a5 - 412), 1u);                             // kStoppedThreadState
+    EXPECT_EQ(mem.read16(a5 - 414), 0u);                             // kReadyThreadState
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 416)), 0);        // YieldToAnyThread
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 418)), 0);        // YieldToThread
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 420)), 0);        // DisposeThread
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 424)), -618);     // threadNotFoundErr
+
+    // Serial Drivers checks
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 450)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 452)), -6);       // .AIn
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 454)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 456)), -7);       // .AOut
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 458)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 460)), -8);       // .BIn
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 462)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 464)), -9);       // .BOut
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 466)), 0);        // _Control SerSetBaud
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 468)), 0);        // _Status SerGetBuf
+    EXPECT_EQ(mem.read32(a5 - 472), 0u);                             // 0 buffered bytes
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 474)), 0);        // _Read
+    EXPECT_EQ(mem.read32(a5 - 480), 0u);                             // 0 bytes read
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 482)), 0);        // _Write
+    EXPECT_EQ(mem.read32(a5 - 488), 5u);                             // 5 bytes written
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 490)), 0);        // _Close
+}
+
 } // namespace
 } // namespace mac

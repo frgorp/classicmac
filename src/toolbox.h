@@ -127,6 +127,8 @@ struct HLEList {
     int16_t lastClickRow = -1;
     int16_t lastClickCol = -1;
     uint32_t lastClickTick = 0;
+    uint32_t ldefHandle = 0;
+    bool ldefFailed = false;
     // Key = (uint32_t(uint16_t(row)) << 16) | uint16_t(col)
     std::unordered_map<uint32_t, std::vector<uint8_t>> cells;
     std::unordered_map<uint32_t, bool> selected;
@@ -393,6 +395,7 @@ private:
     uint32_t wdefFinishTramp_ = 0;
     uint32_t aeFinishTramp_ = 0;
     uint32_t nmFinishTramp_ = 0;
+    uint32_t ldefFinishTramp_ = 0;
     bool mixedModeActive_ = false;
     int cdefDepth_ = 0;
     bool cdefReturned_ = false;
@@ -414,6 +417,8 @@ private:
     bool aeReturned_ = false;
     int nmDepth_ = 0;
     bool nmReturned_ = false;
+    int ldefDepth_ = 0;
+    bool ldefReturned_ = false;
     std::unordered_set<uint32_t> classicGrafPorts_;
     struct MenuTrackState {
         bool active = false;
@@ -750,17 +755,20 @@ private:
     void syncPortFromQuickDraw(uint32_t portPtr);
     void syncControlRecordToRam(const HLEControl& c);
     void syncControlRecordFromRam(HLEControl& c);
-    int32_t callControlDefProc(HLEControl& c, int16_t message, uint32_t param);
+    int32_t callControlDefProc(HLEControl& c, int16_t message, uint32_t param, bool* okOut = nullptr);
     void initWindowDefProc(HLEWindow& w);
     void syncWindowRecordToRam(const HLEWindow& w);
     void syncWindowRegionsFromWDEF(HLEWindow& w);
     int32_t callWindowDefProc(HLEWindow& w, int16_t message, uint32_t param, bool* okOut = nullptr);
+    bool callListDefProc(HLEList& lst, int16_t message, bool selected,
+                         const MacRect* cellRect, uint32_t cellVal,
+                         int16_t dataOffset, int16_t dataLen);
     void drawControl(HLEControl& c);
     void drawWindowChrome(HLEWindow& w, bool active, bool eraseContent);
     void drawGrowIcon(HLEWindow& w, bool active);
     void syncListRecordToRam(const HLEList& lst);
     void clampListScroll(HLEList& lst);
-    void drawList(const HLEList& lst);
+    void drawList(HLEList& lst);
 
     // Font Manager metrics & lookup helpers
     int16_t resolveFontNum(const std::string& name) const;
@@ -790,7 +798,7 @@ private:
     void dispatchSoundCommand(uint32_t chan, uint32_t cmdPtr);
     void invokeDoubleBackProc(uint32_t procAddr, uint32_t chan, uint32_t dbPtr);
     void callUserItemProc(uint32_t procAddr, uint32_t dlgPtr, int16_t itemNo);
-    void callMenuDefProc(uint32_t procAddr, int16_t msg, uint32_t menuH,
+    bool callMenuDefProc(uint32_t procAddr, int16_t msg, uint32_t menuH,
                          uint32_t rectPtr, uint32_t hitPt, uint32_t whichItemPtr);
     void callControlActionProc(uint32_t procAddr, uint32_t ctrlHandle, int16_t partCode, bool noArgs = false);
     void callTimeMgrProc(uint32_t procAddr, uint32_t tmTaskPtr);
@@ -865,6 +873,101 @@ private:
     uint32_t nextDragRef_ = 0x00400001u;
     uint32_t intl0Handle_ = 0;
 
+    // Balloon Help Manager (_Pack14 / 0xA830) state
+    bool hmBalloonsEnabled_ = false;
+    bool hmBalloonVisible_ = false;
+    int16_t hmFont_ = FONT_GENEVA;
+    uint16_t hmFontSize_ = 9;
+    uint32_t hmHelpMenuHandle_ = 0;
+    uint32_t hmBalloonWindowPtr_ = 0;
+    std::string hmBalloonText_;
+    MacRect hmBalloonRect_{};
+    int16_t hmDialogResID_ = -1;
+    std::unordered_map<int16_t, int16_t> hmMenuResIDs_;
+
+    // Edition Manager (_EditionMgr / 0xA82D) state
+    struct EditionSectionInfo {
+        uint32_t handle = 0;
+        int8_t kind = 0; // 0 = stSubscriber, 1 = stPublisher
+        int16_t mode = 0;
+        int32_t sectionID = 0;
+        uint32_t mdDate = 0;
+        bool registered = false;
+        int16_t vRefNum = MacVFS::DEFAULT_VREFNUM;
+        int32_t parID = MacVFS::ROOT_DIR_ID;
+        std::string fileName;
+        int16_t docVRef = MacVFS::DEFAULT_VREFNUM;
+        int32_t docParID = MacVFS::ROOT_DIR_ID;
+        std::string docName;
+    };
+    struct EditionContainerData {
+        uint32_t crDate = 0;
+        uint32_t mdDate = 0;
+        uint32_t creator = 0;
+        uint32_t type = 0x65647470u; // 'edtp'
+        std::unordered_map<uint32_t, std::vector<uint8_t>> formats;
+    };
+    struct OpenEditionHandle {
+        uint32_t refNum = 0; // authentic 32-bit EditionRefNum Handle
+        std::string key;
+        bool forWrite = false;
+        uint32_t sectionHandle = 0;
+        std::unordered_map<uint32_t, uint32_t> marks;
+        std::unordered_map<uint32_t, std::vector<uint8_t>> stagedFormats;
+    };
+    bool editionMgrInited_ = false;
+    std::unordered_map<uint32_t, EditionSectionInfo> editionSections_;
+    std::unordered_map<std::string, EditionContainerData> editionContainers_;
+    std::unordered_map<uint32_t, OpenEditionHandle> openEditions_;
+
+    // QuickTime Movie Toolbox (_MovieToolbox / 0xAAAA) state
+    struct HLEMovie {
+        uint32_t id = 0;
+        int32_t timeScale = 600;
+        int32_t duration = 6000;
+        int32_t timeValue = 0;
+        bool playing = false;
+        bool done = false;
+        int16_t volume = 0x0100;
+        MacRect box{0, 0, 240, 320};
+        uint32_t gworld = 0;
+        uint32_t gdHandle = 0;
+        uint32_t lastTaskTick = 0;
+    };
+    bool moviesEntered_ = false;
+    int16_t moviesLastErr_ = 0;
+    int16_t moviesStickyErr_ = 0;
+    std::unordered_map<uint32_t, HLEMovie> movies_;
+    uint32_t nextMovieId_ = 0x00500001u;
+    std::unordered_map<int16_t, std::string> openMovieFiles_;
+    int16_t nextMovieFileRef_ = 300;
+
+    // 68k Threads Manager (_ThreadDispatch / 0xABF2) state
+    struct MacThreadRecord {
+        uint32_t id = 0;
+        uint32_t style = 1; // kCooperativeThread
+        uint32_t entry = 0;
+        uint32_t param = 0;
+        uint32_t stackSize = 16384;
+        uint16_t state = 0; // 0=kReadyThreadState, 1=kStoppedThreadState, 2=kRunningThreadState
+    };
+    std::unordered_map<uint32_t, MacThreadRecord> threads_;
+    uint32_t currentThreadId_ = 2; // kApplicationThreadID
+    uint32_t nextThreadId_ = 3;
+    int threadCriticalDepth_ = 0;
+    uint32_t threadPoolCount_ = 0;
+    void resetThreadsState();
+
+    // Classic Serial / Comm Driver state (.AIn=-6, .AOut=-7, .BIn=-8, .BOut=-9)
+    struct SerialPortConfig {
+        uint16_t baudConfig = 0;
+        uint32_t baudRate = 9600;
+        bool dtrAsserted = false;
+        bool breakAsserted = false;
+        std::array<uint8_t, 8> handshake{};
+    };
+    SerialPortConfig serialPorts_[2]{}; // 0 = Modem (.AIn/.AOut), 1 = Printer (.BIn/.BOut)
+
     bool isAppleMenu(const HLEMenu& m) const;
     HLEMenu effectiveMenuForDisplay(const HLEMenu& m) const;
 
@@ -873,6 +976,10 @@ private:
     bool handleDisplayDispatch();
     bool handleDragDispatch();
     bool handlePack6Intl();
+    bool handlePack14Help();
+    bool handleEditionMgr();
+    bool handleMovieToolbox();
+    bool handleThreadDispatch();
     bool handlePack0ListMgr();
     bool handlePrGlue();
     bool handleComponentDispatch();

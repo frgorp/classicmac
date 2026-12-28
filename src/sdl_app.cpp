@@ -557,6 +557,8 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     if (!opts_.runDemo.empty()) {
         if (opts_.runDemo == "browser-ppc" || opts_.runDemo == "macweb-ppc") {
             desktop_.launchBuiltinPPCApp("browser-ppc");
+        } else if (opts_.runDemo == "graphcalc-ppc" || opts_.runDemo == "graphcalc") {
+            launchBuiltinPPCDemo("graphcalc-ppc");
         } else if (opts_.runDemo == "mandelbrot-ppc" || opts_.runDemo == "mandelbrot") {
             launchBuiltinPPCDemo("mandelbrot-ppc");
         } else if (opts_.runDemo == "quickdraw-ppc" || opts_.runDemo == "qd-ppc") {
@@ -573,27 +575,12 @@ bool ClassicMacApp::launchBuiltinPPCDemo(const std::string& name) {
     if (name == "browser-ppc" || name == "macweb-ppc") {
         return desktop_.launchBuiltinPPCApp("browser-ppc");
     }
-    std::vector<uint8_t> dataFork;
-    ResourceFork rsrc;
-    std::string appLabel;
-    bool ok = false;
-    if (name == "mandelbrot-ppc" || name == "mandelbrot") {
-        ok = buildMandelbrotPPCApp(dataFork, rsrc);
-        appLabel = "Mandelbrot (PPC)";
-    } else if (name == "quickdraw-ppc" || name == "qd-ppc") {
-        ok = buildQuickDrawPPCApp(dataFork, rsrc);
-        appLabel = "QuickDraw (PPC)";
-    } else if (name == "bounce-ppc") {
-        ok = buildBouncePPCApp(dataFork, rsrc);
-        appLabel = "Bounce (PPC)";
-    }
-    if (!ok) return false;
     if (tb_.isAppRunning()) tb_.stopApplication();
     desktop_.ppcToolbox().setAudio(&audio_);
     desktop_.ppcToolbox().setWebEngine(&tb_.webEngine());
     std::string err;
-    if (!desktop_.ppcToolbox().launchApplication(appLabel, dataFork, rsrc, err)) {
-        alertMsg_ = appLabel + " launch failed: " + err;
+    if (!desktop_.ppcToolbox().launchDemo(name, err)) {
+        alertMsg_ = name + " launch failed: " + err;
         return false;
     }
     texDirty_ = true;
@@ -1331,7 +1318,10 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
                 if (sym == SDLK_MINUS || sym == SDLK_KP_MINUS) { zoomWindowBy(0.8); return; }
             }
             if (sym == SDLK_F5) {
-                if (cpuPaused_ && desktop_.isRunningPPCApp()) snapshotPPCDbgRegs();
+                if (cpuPaused_) {
+                    if (desktop_.isRunningPPCApp()) snapshotPPCDbgRegs();
+                    else if (tb_.isAppRunning())    snapshot68kDbgRegs();
+                }
                 cpuPaused_ = !cpuPaused_;
                 return;
             }
@@ -1366,6 +1356,7 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
                 } else if (tb_.isAppRunning()) {
                     if (sym == SDLK_F10) {
                         cpuPaused_ = true;
+                        snapshot68kDbgRegs();
                         if (!cpu_.halted) cpu_.step();
                         qd_.drawDesktopCorners();
                         texDirty_ = true;
@@ -1373,8 +1364,10 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
                     }
                     if (sym == SDLK_F11) {
                         cpuPaused_ = true;
+                        snapshot68kDbgRegs();
                         for (int si = 0; si < 10 && !cpu_.halted && tb_.isAppRunning(); ++si) {
                             cpu_.step();
+                            if (si > 0 && (cpu_.hitBreakpoint || cpu_.hitWatchpoint)) break;
                         }
                         qd_.drawDesktopCorners();
                         texDirty_ = true;
@@ -1551,6 +1544,7 @@ void ClassicMacApp::renderMainMenuBar() {
         if (ImGui::MenuItem("Save Settings (classicmac.ini)")) saveConfigNow(true);
         ImGui::Separator();
         if (ImGui::BeginMenu("Launch PPC Demo")) {
+            if (ImGui::MenuItem("Graphing Calculator (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("graphcalc-ppc"); }
             if (ImGui::MenuItem("MacWeb (PPC)")) { cpuPaused_ = false; desktop_.launchBuiltinPPCApp("browser-ppc"); }
             if (ImGui::MenuItem("Mandelbrot (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("mandelbrot-ppc"); }
             if (ImGui::MenuItem("QuickDraw (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("quickdraw-ppc"); }
@@ -1915,14 +1909,24 @@ void ClassicMacApp::renderDebuggerWindow() {
             auto step68kN = [&](int n) {
                 cpuPaused_ = true;
                 if (!m68kRunning) return;
+                snapshot68kDbgRegs();
                 for (int i = 0; i < n && !cpu_.halted && tb_.isAppRunning(); ++i) {
+                    if (i > 0 && cpu_.hasBreakpoint(cpu_.pc)) {
+                        cpu_.hitBreakpoint = true;
+                        cpu_.lastBreakpointPc = cpu_.pc & 0x00FFFFFFu;
+                        break;
+                    }
                     cpu_.step();
+                    if (cpu_.hitWatchpoint) break;
                 }
                 qd_.drawDesktopCorners();
                 texDirty_ = true;
             };
 
-            if (ImGui::Button(cpuPaused_ ? "Resume (F5)" : "Pause (F5)")) cpuPaused_ = !cpuPaused_;
+            if (ImGui::Button(cpuPaused_ ? "Resume (F5)" : "Pause (F5)")) {
+                if (cpuPaused_) snapshot68kDbgRegs();
+                cpuPaused_ = !cpuPaused_;
+            }
             ImGui::SameLine();
             if (ImGui::Button("Step 1 (F10)")) step68kN(1);
             ImGui::SameLine();
@@ -1933,12 +1937,14 @@ void ClassicMacApp::renderDebuggerWindow() {
             if (ImGui::Button("Next Trap")) {
                 cpuPaused_ = true;
                 if (m68kRunning && !cpu_.halted) {
+                    snapshot68kDbgRegs();
                     const auto& logRef = tb_.trapLog();
                     uint64_t beforeSeq = logRef.empty() ? 0u : logRef.back().seq;
                     for (int i = 0; i < 4096 && !cpu_.halted && tb_.isAppRunning(); ++i) {
                         cpu_.step();
                         const auto& curLog = tb_.trapLog();
                         if (!curLog.empty() && curLog.back().seq != beforeSeq) break;
+                        if (cpu_.hitWatchpoint) break;
                     }
                     qd_.drawDesktopCorners();
                     texDirty_ = true;
@@ -2044,23 +2050,82 @@ void ClassicMacApp::renderDebuggerWindow() {
                                        "Event Loop Idle — enable 'Break on Event' then click/type to catch live handler PC/ASM!");
                 }
             }
-            ImGui::Text("PC = $%06X   SR = $%04X  [%c%c%c%c%c%c]",
-                        cpu_.pc & 0x00FFFFFFu, cpu_.sr,
-                        (cpu_.sr & sr::S) ? 'S' : 'U',
-                        (cpu_.sr & sr::X) ? 'X' : '-', (cpu_.sr & sr::N) ? 'N' : '-',
-                        (cpu_.sr & sr::Z) ? 'Z' : '-', (cpu_.sr & sr::V) ? 'V' : '-',
-                        (cpu_.sr & sr::C) ? 'C' : '-');
-            ImGui::Text("USP= $%06X   SSP= $%06X", cpu_.usp & 0x00FFFFFFu, cpu_.ssp & 0x00FFFFFFu);
+            const ImVec4 kAmber68k(1.0f, 0.74f, 0.18f, 1.0f);
+            uint32_t curPc68 = cpu_.pc & 0x00FFFFFFu;
+            if (m68kPrevValid_ && curPc68 != m68kPrevPc_) {
+                ImGui::TextColored(kAmber68k, "PC = $%06X", curPc68);
+            } else {
+                ImGui::Text("PC = $%06X", curPc68);
+            }
+            ImGui::SameLine();
+            if (m68kPrevValid_ && cpu_.sr != m68kPrevSr_) {
+                ImGui::TextColored(kAmber68k, "  SR = $%04X  [%c%c%c%c%c%c]",
+                                   cpu_.sr,
+                                   (cpu_.sr & sr::S) ? 'S' : 'U',
+                                   (cpu_.sr & sr::X) ? 'X' : '-', (cpu_.sr & sr::N) ? 'N' : '-',
+                                   (cpu_.sr & sr::Z) ? 'Z' : '-', (cpu_.sr & sr::V) ? 'V' : '-',
+                                   (cpu_.sr & sr::C) ? 'C' : '-');
+            } else {
+                ImGui::Text("  SR = $%04X  [%c%c%c%c%c%c]",
+                            cpu_.sr,
+                            (cpu_.sr & sr::S) ? 'S' : 'U',
+                            (cpu_.sr & sr::X) ? 'X' : '-', (cpu_.sr & sr::N) ? 'N' : '-',
+                            (cpu_.sr & sr::Z) ? 'Z' : '-', (cpu_.sr & sr::V) ? 'V' : '-',
+                            (cpu_.sr & sr::C) ? 'C' : '-');
+            }
+            uint32_t curUsp = cpu_.usp & 0x00FFFFFFu;
+            uint32_t curSsp = cpu_.ssp & 0x00FFFFFFu;
+            if (m68kPrevValid_ && curUsp != m68kPrevUsp_) ImGui::TextColored(kAmber68k, "USP= $%06X", curUsp);
+            else ImGui::Text("USP= $%06X", curUsp);
+            ImGui::SameLine();
+            if (m68kPrevValid_ && curSsp != m68kPrevSsp_) ImGui::TextColored(kAmber68k, "  SSP= $%06X", curSsp);
+            else ImGui::Text("  SSP= $%06X", curSsp);
             ImGui::Separator();
             for (int i = 0; i < 8; ++i) {
-                ImGui::Text("D%d = $%08X    A%d = $%08X", i, cpu_.d[i], i, cpu_.a[i]);
+                bool chD = m68kPrevValid_ && (cpu_.d[i] != m68kPrevD_[static_cast<size_t>(i)]);
+                bool chA = m68kPrevValid_ && (cpu_.a[i] != m68kPrevA_[static_cast<size_t>(i)]);
+                if (chD) ImGui::TextColored(kAmber68k, "D%d = $%08X", i, cpu_.d[i]);
+                else     ImGui::Text("D%d = $%08X", i, cpu_.d[i]);
+                ImGui::SameLine(155.0f);
+                if (chA) ImGui::TextColored(kAmber68k, "A%d = $%08X", i, cpu_.a[i]);
+                else     ImGui::Text("A%d = $%08X", i, cpu_.a[i]);
             }
             ImGui::Separator();
-            ImGui::TextDisabled("Live 68k Disassembly (@ PC):");
+            ImGui::SetNextItemWidth(92.0f);
+            bool bp68Enter = ImGui::InputText("##bp68hex", m68kBpAddrHex_, sizeof(m68kBpAddrHex_),
+                                              ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Toggle BP##68") || bp68Enter) {
+                uint32_t addr = 0;
+                if (MemInspector::parseHexU32(m68kBpAddrHex_, addr)) {
+                    cpu_.toggleBreakpoint(addr);
+                    char msg[64];
+                    std::snprintf(msg, sizeof(msg), "%s 68k BP @ $%06X",
+                                  cpu_.hasBreakpoint(addr) ? "Set" : "Cleared", addr & 0x00FFFFFEu);
+                    regEditStatus_ = msg;
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Clear BPs##68")) {
+                cpu_.clearBreakpoints();
+                regEditStatus_ = "Cleared all 68k breakpoints";
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("BPs: %zu", cpu_.breakpoints().size());
+            ImGui::TextDisabled("Live 68k Disassembly (@ PC — click . / B to toggle BP):");
             uint32_t dpc = cpu_.pc & 0x00FFFFFFu;
             for (int i = 0; i < 12 && dpc < ROM_BASE + ROM_SIZE - 4; ++i) {
                 uint32_t nextPc = dpc + 2;
                 std::string ins = cpu_.disassemble(dpc, &nextPc);
+                bool hasBp = cpu_.hasBreakpoint(dpc);
+                ImGui::PushID(static_cast<int>(0x68000000u ^ dpc));
+                if (hasBp) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.3f, 0.3f, 1.0f));
+                if (ImGui::SmallButton(hasBp ? "B" : ".")) {
+                    cpu_.toggleBreakpoint(dpc);
+                }
+                if (hasBp) ImGui::PopStyleColor();
+                ImGui::PopID();
+                ImGui::SameLine();
                 if (i == 0) ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.35f, 1.0f), "> $%06X: %s", dpc, ins.c_str());
                 else ImGui::Text("  $%06X: %s", dpc, ins.c_str());
                 dpc = (nextPc > dpc) ? nextPc : (dpc + 2);
@@ -2133,6 +2198,47 @@ void ClassicMacApp::renderDebuggerWindow() {
                     }
                     ImGui::EndTabItem();
                 }
+
+                if (ImGui::BeginTabItem("Watchpoints##68")) {
+                    ImGui::TextDisabled("Break when 32-bit emulated RAM word changes (0 overhead when empty):");
+                    ImGui::SetNextItemWidth(100.0f);
+                    bool wp68Enter = ImGui::InputText("##wp68hex", m68kWpAddrHex_, sizeof(m68kWpAddrHex_),
+                                                      ImGuiInputTextFlags_EnterReturnsTrue);
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Add WP##68") || wp68Enter) {
+                        uint32_t addr = 0;
+                        if (MemInspector::parseHexU32(m68kWpAddrHex_, addr)) {
+                            cpu_.addWatchpoint(addr);
+                            char msg[64];
+                            std::snprintf(msg, sizeof(msg), "Added 68k watchpoint @ $%06X", addr & 0x00FFFFFEu);
+                            regEditStatus_ = msg;
+                        }
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Clear WPs##68")) {
+                        cpu_.clearWatchpoints();
+                        regEditStatus_ = "Cleared all 68k watchpoints";
+                    }
+                    ImGui::Separator();
+                    uint32_t removeAddr = 0xFFFFFFFFu;
+                    const auto& wps = cpu_.watchpoints();
+                    if (wps.empty()) {
+                        ImGui::TextDisabled("(no active 68k data watchpoints)");
+                    }
+                    for (size_t wi = 0; wi < wps.size(); ++wi) {
+                        const auto& wp = wps[wi];
+                        uint32_t curV = mem_.read32(wp.addr);
+                        ImGui::PushID(static_cast<int>(0x68100000u + wi));
+                        if (ImGui::SmallButton("X")) removeAddr = wp.addr;
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Mem")) jumpMemoryTo(wp.addr);
+                        ImGui::SameLine();
+                        ImGui::Text("$%06X = $%08X", wp.addr, curV);
+                        ImGui::PopID();
+                    }
+                    if (removeAddr != 0xFFFFFFFFu) cpu_.removeWatchpoint(removeAddr);
+                    ImGui::EndTabItem();
+                }
                 ImGui::EndTabBar();
             }
             ImGui::EndChild();
@@ -2154,6 +2260,8 @@ void ClassicMacApp::renderDebuggerWindow() {
 
             // Quick-launch PowerPC Showcase Bar
             ImGui::TextDisabled("Quick-Launch PowerPC PEF/CFM:");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("GraphCalc (PPC)"))  { cpuPaused_ = false; launchBuiltinPPCDemo("graphcalc-ppc"); }
             ImGui::SameLine();
             if (ImGui::SmallButton("MacWeb (PPC)"))     { cpuPaused_ = false; launchBuiltinPPCDemo("browser-ppc"); }
             ImGui::SameLine();
@@ -3208,6 +3316,18 @@ void ClassicMacApp::renderAlertModal() {
     ImGui::EndPopup();
 }
 
+void ClassicMacApp::snapshot68kDbgRegs() {
+    for (size_t i = 0; i < 8u; ++i) {
+        m68kPrevD_[i] = cpu_.d[i];
+        m68kPrevA_[i] = cpu_.a[i];
+    }
+    m68kPrevPc_    = cpu_.pc & 0x00FFFFFFu;
+    m68kPrevSr_    = cpu_.sr;
+    m68kPrevUsp_   = cpu_.usp & 0x00FFFFFFu;
+    m68kPrevSsp_   = cpu_.ssp & 0x00FFFFFFu;
+    m68kPrevValid_ = true;
+}
+
 void ClassicMacApp::snapshotPPCDbgRegs() {
     const auto& ppc = desktop_.ppcCpu();
     for (size_t i = 0; i < 32u; ++i) {
@@ -3453,6 +3573,7 @@ int ClassicMacApp::run() {
                 m68kPrevFrameInsns_  = cpu_.totalInstructions;
 
                 if (tb_.consumeBreakOnEventHit()) {
+                    snapshot68kDbgRegs();
                     cpuPaused_ = true;
                     showDebugWin_ = true;
                     debugArchTab_ = 0;
@@ -3460,6 +3581,25 @@ int ClassicMacApp::run() {
                     focusDebugWin_ = true;
                     char msg[96];
                     std::snprintf(msg, sizeof(msg), "Broke on live 68k event @ PC=$%06X", cpu_.pc & 0x00FFFFFFu);
+                    regEditStatus_ = msg;
+                    texDirty_ = true;
+                    break;
+                }
+                if (cpu_.hitBreakpoint || cpu_.hitWatchpoint) {
+                    cpuPaused_ = true;
+                    showDebugWin_ = true;
+                    debugArchTab_ = 0;
+                    debugRequestTabSwitch_ = true;
+                    focusDebugWin_ = true;
+                    char msg[96];
+                    if (cpu_.hitWatchpoint) {
+                        std::snprintf(msg, sizeof(msg), "68k Watchpoint $%06X: $%08X -> $%08X",
+                                      cpu_.lastWatchpointAddr, cpu_.lastWatchpointOldVal, cpu_.lastWatchpointNewVal);
+                        cpu_.hitWatchpoint = false;
+                    } else {
+                        std::snprintf(msg, sizeof(msg), "Paused at 68k breakpoint $%06X", cpu_.lastBreakpointPc);
+                        cpu_.hitBreakpoint = false;
+                    }
                     regEditStatus_ = msg;
                     texDirty_ = true;
                     break;

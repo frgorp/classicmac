@@ -2306,5 +2306,321 @@ TEST(EmulatorConfigOS755Test, DisplayResolutionImmersiveAndDisabledExtensionsRou
     EXPECT_EQ(loaded.disabled_extensions, "quicktime,csm_cpu,csm_arch");
 }
 
+TEST_F(DesktopOS755Fixture, ViewsControlPanelTabLiveFinderAndConfigPersistence) {
+    desktop.setHiResMode(true);
+
+    // 1. Open Control Panels via Apple Menu item 9 and click Tab 3 ("Views", lx=330, ly=12)
+    desktop.onMouseDown(16, 10, false, false, false);
+    int cpY = 21 + 7 * 16 + 2 * 9 + 8;
+    desktop.onMouseDown(24, cpY, false, false, false);
+    desktop.onMouseUp(24, cpY);
+    const DeskWindow* cp = desktop.activeWindow();
+    ASSERT_NE(cp, nullptr);
+    ASSERT_EQ(cp->kind, DeskWinKind::ControlPanel);
+
+    desktop.onMouseDown(cp->rect.left + 330, cp->rect.top + 12, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 330, cp->rect.top + 12);
+    EXPECT_EQ(desktop.controlPanelTab(), 3);
+
+    // 2. Toggle all Views Control Panel options via UI clicks!
+    EXPECT_TRUE(desktop.viewShowSize());
+    EXPECT_TRUE(desktop.viewShowKind());
+    EXPECT_TRUE(desktop.viewShowLabel());
+    EXPECT_FALSE(desktop.viewShowDate());
+    EXPECT_FALSE(desktop.viewSnapToGrid());
+    EXPECT_FALSE(desktop.viewSmallIcons());
+    EXPECT_FALSE(desktop.viewCalcFolderSizes());
+
+    // Toggle Show size off, Show date on, Calculate folder sizes on, Always snap to grid on, Small Icons on
+    desktop.onMouseDown(cp->rect.left + 40,  cp->rect.top + 52,  false, false, false);
+    desktop.onMouseUp(cp->rect.left + 40,    cp->rect.top + 52);
+    desktop.onMouseDown(cp->rect.left + 40,  cp->rect.top + 106, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 40,    cp->rect.top + 106);
+    desktop.onMouseDown(cp->rect.left + 200, cp->rect.top + 52,  false, false, false);
+    desktop.onMouseUp(cp->rect.left + 200,   cp->rect.top + 52);
+    desktop.onMouseDown(cp->rect.left + 40,  cp->rect.top + 154, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 40,    cp->rect.top + 154);
+    desktop.onMouseDown(cp->rect.left + 40,  cp->rect.top + 196, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 40,    cp->rect.top + 196);
+
+    EXPECT_FALSE(desktop.viewShowSize());
+    EXPECT_TRUE(desktop.viewShowDate());
+    EXPECT_TRUE(desktop.viewCalcFolderSizes());
+    EXPECT_TRUE(desktop.viewSnapToGrid());
+    EXPECT_TRUE(desktop.viewSmallIcons());
+
+    // 3. Snap-to-grid aligns desktop icon drops to 64x64 grid cells!
+    ASSERT_FALSE(desktop.desktopIcons().empty());
+    int hdX = desktop.desktopIcons()[0].x;
+    int hdY = desktop.desktopIcons()[0].y;
+    desktop.onMouseDown(hdX + 16, hdY + 16, false, false, false);
+    desktop.onMouseMove(hdX - 91, hdY + 53, true);
+    desktop.onMouseUp(hdX - 91, hdY + 53);
+    int snappedX = desktop.desktopIcons()[0].x;
+    int snappedY = desktop.desktopIcons()[0].y;
+    EXPECT_EQ((snappedX - 16) % 64, 0);
+    EXPECT_EQ((snappedY - 34) % 64, 0);
+
+    // 4. Verify live Finder rendering works in BOTH Small Icon View and List View with Date + Folder Sizes
+    desktop.render();
+    desktop.onMouseDown(120, 10, false, false, false); // View menu
+    desktop.onMouseDown(124, 21 + 16 + 8, false, false, false); // by Name (List View)
+    desktop.onMouseUp(124, 21 + 16 + 8);
+    EXPECT_TRUE(desktop.listView());
+    desktop.render();
+
+    // 5. EmulatorConfig [views] INI persistence round-trip
+    EmulatorConfig cfg;
+    cfg.view_show_size = false;
+    cfg.view_show_kind = true;
+    cfg.view_show_label = false;
+    cfg.view_show_date = true;
+    cfg.view_snap_to_grid = true;
+    cfg.view_small_icons = true;
+    cfg.view_calc_folder_sizes = true;
+
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[views]"), std::string::npos);
+    EXPECT_NE(ini.find("show_date = true"), std::string::npos);
+    EXPECT_NE(ini.find("snap_to_grid = true"), std::string::npos);
+    EXPECT_NE(ini.find("small_icons = true"), std::string::npos);
+    EXPECT_NE(ini.find("calc_folder_sizes = true"), std::string::npos);
+
+    EmulatorConfig loaded;
+    ASSERT_TRUE(loaded.parseString(ini));
+    EXPECT_FALSE(loaded.view_show_size);
+    EXPECT_TRUE(loaded.view_show_kind);
+    EXPECT_FALSE(loaded.view_show_label);
+    EXPECT_TRUE(loaded.view_show_date);
+    EXPECT_TRUE(loaded.view_snap_to_grid);
+    EXPECT_TRUE(loaded.view_small_icons);
+    EXPECT_TRUE(loaded.view_calc_folder_sizes);
+}
+
+TEST_F(DesktopOS755Fixture, DesktopTextClippingCreateViewerCopyGetInfoLabelAndTrash) {
+    desktop.setHiResMode(true);
+    std::string clip = "Classic Mac OS 7.5.5 Clipping!";
+    tb.onSetClipboard = [&](const std::string& s) { clip = s; };
+    tb.onGetClipboard = [&]() { return clip; };
+
+    // 1. Edit -> Create Text Clipping (Edit menu x=74..110, item 9: 6 regular + 3 separators -> 21 + 6*16 + 3*9 + 8 = 152)
+    desktop.onMouseDown(86, 10, false, false, false);
+    desktop.onMouseUp(86, 10);
+    int clipItemY = 21 + 6 * 16 + 3 * 9 + 8;
+    desktop.onMouseDown(96, clipItemY, false, false, false);
+    desktop.onMouseUp(96, clipItemY);
+
+    ASSERT_EQ(desktop.desktopClippings().size(), 1u);
+    EXPECT_EQ(desktop.desktopClippings()[0].name, "Text Clipping");
+    EXPECT_EQ(desktop.desktopClippings()[0].text, "Classic Mac OS 7.5.5 Clipping!");
+
+    // Find the Desktop Text Clipping icon
+    int clipIconIdx = -1;
+    for (size_t i = 0; i < desktop.desktopIcons().size(); ++i) {
+        if (desktop.desktopIcons()[i].iconKind == 3) {
+            clipIconIdx = static_cast<int>(i);
+            break;
+        }
+    }
+    ASSERT_GE(clipIconIdx, 0);
+    int cx = desktop.desktopIcons()[static_cast<size_t>(clipIconIdx)].x;
+    int cy = desktop.desktopIcons()[static_cast<size_t>(clipIconIdx)].y;
+
+    // 2. Apply Label 2 ("Hot") to selected Desktop Text Clipping icon & open Get Info (Cmd+I)
+    desktop.onMouseDown(170, 10, false, false, false); // Label menu
+    desktop.onMouseDown(176, 21 + 2 * 16 + 8, false, false, false); // Hot
+    desktop.onMouseUp(176, 21 + 2 * 16 + 8);
+    EXPECT_EQ(desktop.itemLabel("DESK:Text Clipping"), 2u);
+
+    // Close Macintosh HD first so Get Info targets the selected desktop clipping icon cleanly
+    if (const DeskWindow* hd = desktop.activeWindow()) {
+        desktop.onMouseDown(hd->rect.left + 14, hd->rect.top - 10, false, false, false);
+        desktop.onMouseUp(hd->rect.left + 14, hd->rect.top - 10);
+    }
+    desktop.onMouseDown(cx + 16, cy + 16, false, false, false);
+    desktop.onMouseUp(cx + 16, cy + 16);
+    desktop.onKeyDown('i', 0, false, true); // Cmd+I Get Info
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::GetInfo);
+    EXPECT_EQ(desktop.getInfoTarget().kind, "clipping");
+    EXPECT_EQ(desktop.getInfoTarget().fileType, fourCC("clpt"));
+    EXPECT_EQ(desktop.getInfoTarget().creator, fourCC("MACS"));
+    EXPECT_EQ(desktop.getInfoTarget().dataBytes, clip.size());
+
+    // 3. Double-click Desktop Text Clipping icon -> opens Clipping Viewer & Cmd+C copies to clipboard!
+    desktop.onMouseDown(cx + 16, cy + 16, false, false, true);
+    desktop.onMouseUp(cx + 16, cy + 16);
+    const DeskWindow* cv = desktop.activeWindow();
+    ASSERT_NE(cv, nullptr);
+    EXPECT_EQ(cv->kind, DeskWinKind::TextClipping);
+    clip.clear();
+    desktop.onKeyDown('c', 0, false, true);
+    EXPECT_EQ(clip, "Classic Mac OS 7.5.5 Clipping!");
+
+    // 4. Drag Desktop Text Clipping icon onto Trash -> moves to Trash cleanly!
+    int trashX = desktop.desktopIcons()[1].x;
+    int trashY = desktop.desktopIcons()[1].y;
+    desktop.onMouseDown(cx + 16, cy + 16, false, false, false);
+    desktop.onMouseMove(trashX + 16, trashY + 16, true);
+    desktop.onMouseUp(trashX + 16, trashY + 16);
+    EXPECT_TRUE(desktop.desktopClippings().empty());
+    EXPECT_EQ(desktop.trashItemCount(), 1);
+}
+
+TEST_F(DesktopOS755Fixture, AppleCDAudioPlayerTransportPlaybackShuffleRepeatAndEject) {
+    desktop.setHiResMode(true);
+
+    // 1. Open AppleCD Audio Player via Apple Menu item 22 (17 regular items + 5 separators above index 22)
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    int cdItemY = 21 + 17 * 16 + 5 * 9 + 8;
+    desktop.onMouseDown(40, cdItemY, false, false, false);
+    desktop.onMouseUp(40, cdItemY);
+
+    const DeskWindow* cd = desktop.activeWindow();
+    ASSERT_NE(cd, nullptr);
+    ASSERT_EQ(cd->kind, DeskWinKind::AudioCDPlayer);
+    EXPECT_TRUE(desktop.cdDiscInserted());
+    EXPECT_FALSE(desktop.cdIsPlaying());
+    EXPECT_EQ(desktop.cdTrackIndex(), 0);
+
+    // 2. Click Play (lx=236, ly=23) -> starts playing & advances elapsed time over 65 ticks!
+    desktop.onMouseDown(cd->rect.left + 236, cd->rect.top + 23, false, false, false);
+    desktop.onMouseUp(cd->rect.left + 236, cd->rect.top + 23);
+    EXPECT_TRUE(desktop.cdIsPlaying());
+    for (int i = 0; i < 65; ++i) desktop.tick();
+    EXPECT_GE(desktop.cdElapsedSeconds(), 1);
+
+    // 3. Click Pause (lx=236, ly=23) -> pauses cleanly
+    desktop.onMouseDown(cd->rect.left + 236, cd->rect.top + 23, false, false, false);
+    desktop.onMouseUp(cd->rect.left + 236, cd->rect.top + 23);
+    EXPECT_TRUE(desktop.cdIsPaused());
+    EXPECT_FALSE(desktop.cdIsPlaying());
+
+    // 4. Click Next Track (lx=284, ly=53) -> Track 2 ("Platinum Breeze"), then Track 4 button (lx=10+3*59+20, ly=130)
+    desktop.onMouseDown(cd->rect.left + 284, cd->rect.top + 53, false, false, false);
+    desktop.onMouseUp(cd->rect.left + 284, cd->rect.top + 53);
+    EXPECT_EQ(desktop.cdTrackIndex(), 1);
+    EXPECT_EQ(desktop.cdCurrentTrackTitle(), "Platinum Breeze");
+
+    desktop.onMouseDown(cd->rect.left + 10 + 3 * 59 + 20, cd->rect.top + 130, false, false, false);
+    desktop.onMouseUp(cd->rect.left + 10 + 3 * 59 + 20, cd->rect.top + 130);
+    EXPECT_EQ(desktop.cdTrackIndex(), 3);
+    EXPECT_TRUE(desktop.cdIsPlaying());
+
+    // 5. Toggle Shuffle, Repeat, Volume -, Stop, and Eject
+    desktop.onMouseDown(cd->rect.left + 40, cd->rect.top + 84, false, false, false);
+    desktop.onMouseUp(cd->rect.left + 40, cd->rect.top + 84);
+    EXPECT_TRUE(desktop.cdShuffle());
+    desktop.onMouseDown(cd->rect.left + 108, cd->rect.top + 84, false, false, false);
+    desktop.onMouseUp(cd->rect.left + 108, cd->rect.top + 84);
+    EXPECT_TRUE(desktop.cdRepeat());
+
+    int volBefore = desktop.cdVolume();
+    desktop.onMouseDown(cd->rect.left + 222, cd->rect.top + 84, false, false, false);
+    desktop.onMouseUp(cd->rect.left + 222, cd->rect.top + 84);
+    EXPECT_EQ(desktop.cdVolume(), volBefore - 1);
+
+    desktop.onMouseDown(cd->rect.left + 284, cd->rect.top + 23, false, false, false); // Stop
+    desktop.onMouseUp(cd->rect.left + 284, cd->rect.top + 23);
+    EXPECT_FALSE(desktop.cdIsPlaying());
+    EXPECT_EQ(desktop.cdElapsedSeconds(), 0);
+
+    desktop.onMouseDown(cd->rect.left + 175, cd->rect.top + 84, false, false, false); // Eject
+    desktop.onMouseUp(cd->rect.left + 175, cd->rect.top + 84);
+    EXPECT_FALSE(desktop.cdDiscInserted());
+}
+
+TEST_F(DesktopOS755Fixture, SpecialEjectCmdEAndEraseDiskConfirmProtectsStartupHD) {
+    desktop.setHiResMode(true);
+
+    // 1. Startup disk (Macintosh HD) is protected against BOTH Eject (Cmd+E) and Erase Disk...
+    EXPECT_FALSE(desktop.ejectSelectedDisk());
+    EXPECT_NE(desktop.statusText().find("Cannot eject"), std::string::npos);
+    EXPECT_FALSE(desktop.requestEraseSelectedDisk());
+    EXPECT_NE(desktop.statusText().find("cannot be erased"), std::string::npos);
+
+    // 2. Mount an external in-memory disk via BinHex/MacBinary buffer & select it
+    std::vector<uint8_t> bin(256, 0);
+    bin[1] = 8;
+    std::memcpy(&bin[2], "Note.txt", 8);
+    std::memcpy(&bin[65], "TEXTttxt", 8);
+    bin[86] = 5; // 5 bytes data fork
+    std::memcpy(&bin[128], "Hello", 5);
+    std::string msg;
+    ASSERT_TRUE(desktop.extractArchiveBuffer(bin, "FloppyDisk.bin", msg));
+    ASSERT_EQ(desktop.mountedVolumes().size(), 1u);
+    ASSERT_EQ(desktop.mountedVolumes()[0].files.size(), 1u);
+
+    // Click the mounted disk icon on the Desktop to select it
+    int volIconIdx = -1;
+    for (size_t i = 0; i < desktop.desktopIcons().size(); ++i) {
+        if (desktop.desktopIcons()[i].iconKind == 2) {
+            volIconIdx = static_cast<int>(i);
+            break;
+        }
+    }
+    ASSERT_GE(volIconIdx, 0);
+    int vx = desktop.desktopIcons()[static_cast<size_t>(volIconIdx)].x;
+    int vy = desktop.desktopIcons()[static_cast<size_t>(volIconIdx)].y;
+    desktop.onMouseDown(vx + 16, vy + 16, false, false, false);
+    desktop.onMouseUp(vx + 16, vy + 16);
+
+    // 3. Choose Special -> Erase Disk... (Special menu x=204..260, item 8: 6 regular + 2 sep -> 21 + 6*16 + 2*9 + 8 = 143)
+    desktop.onMouseDown(220, 10, false, false, false);
+    desktop.onMouseUp(220, 10);
+    int eraseY = 21 + 6 * 16 + 2 * 9 + 8;
+    desktop.onMouseDown(224, eraseY, false, false, false);
+    desktop.onMouseUp(224, eraseY);
+
+    const DeskWindow* dlg = desktop.activeWindow();
+    ASSERT_NE(dlg, nullptr);
+    ASSERT_EQ(dlg->kind, DeskWinKind::EraseDiskConfirm);
+    EXPECT_EQ(desktop.pendingEraseVolumeIndex(), 0);
+
+    // Click [Erase] button (right side bottom of dialog)
+    desktop.onMouseDown(dlg->rect.right - 50, dlg->rect.bottom - 24, false, false, false);
+    desktop.onMouseUp(dlg->rect.right - 50, dlg->rect.bottom - 24);
+    EXPECT_TRUE(desktop.mountedVolumes()[0].files.empty());
+    EXPECT_NE(desktop.statusText().find("Erased disk"), std::string::npos);
+
+    // 4. Press Cmd+E to eject the mounted disk cleanly!
+    desktop.onMouseDown(vx + 16, vy + 16, false, false, false);
+    desktop.onMouseUp(vx + 16, vy + 16);
+    desktop.onKeyDown('e', 0, false, true);
+    EXPECT_TRUE(desktop.mountedVolumes().empty());
+}
+
+TEST_F(DesktopOS755Fixture, GraphingCalculatorPPCIconOnHDAndAppleMenuLaunch) {
+    desktop.setHiResMode(true);
+
+    // Verify "Graphing Calculator (PPC)" appears on Macintosh HD
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+    bool foundIcon = false;
+    auto order = desktop.sortedFinderIndicesForWindow(*hd);
+    for (int idx : order) {
+        if (desktop.finderItemNameAt(*hd, idx) == "Graphing Calculator (PPC)") {
+            foundIcon = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(foundIcon);
+
+    // Launch via Apple Menu item 23 ("Graphing Calculator": 18 regular items + 5 separators above index 23)
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    int gcY = 21 + 18 * 16 + 5 * 9 + 8;
+    desktop.onMouseDown(40, gcY, false, false, false);
+    desktop.onMouseUp(40, gcY);
+
+    EXPECT_TRUE(desktop.isRunningPPCApp());
+    for (int f = 0; f < 5; ++f) desktop.tick();
+    EXPECT_FALSE(desktop.ppcToolbox().isAppCrashed());
+    desktop.forceQuitApp();
+    EXPECT_FALSE(desktop.isRunningPPCApp());
+}
+
 } // namespace
 } // namespace mac

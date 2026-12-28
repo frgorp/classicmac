@@ -71,6 +71,7 @@ void Toolbox::reset() {
     wdefFinishTramp_ = 0;
     aeFinishTramp_ = 0;
     nmFinishTramp_ = 0;
+    ldefFinishTramp_ = 0;
     mixedModeActive_ = false;
     cdefDepth_ = 0;
     cdefReturned_ = false;
@@ -92,6 +93,8 @@ void Toolbox::reset() {
     aeReturned_ = false;
     nmDepth_ = 0;
     nmReturned_ = false;
+    ldefDepth_ = 0;
+    ldefReturned_ = false;
     fScaleDisable_ = false;
     fmOutPtr_ = 0;
     scrapHandle_ = 0;
@@ -106,6 +109,30 @@ void Toolbox::reset() {
     dragSessions_.clear();
     nextDragRef_ = 0x00400001u;
     intl0Handle_ = 0;
+    hmBalloonsEnabled_ = false;
+    hmBalloonVisible_ = false;
+    hmFont_ = FONT_GENEVA;
+    hmFontSize_ = 9;
+    hmHelpMenuHandle_ = 0;
+    hmBalloonWindowPtr_ = 0;
+    hmBalloonText_.clear();
+    hmBalloonRect_ = {};
+    hmDialogResID_ = -1;
+    hmMenuResIDs_.clear();
+    editionMgrInited_ = false;
+    editionSections_.clear();
+    editionContainers_.clear();
+    openEditions_.clear();
+    moviesEntered_ = false;
+    moviesLastErr_ = 0;
+    moviesStickyErr_ = 0;
+    movies_.clear();
+    nextMovieId_ = 0x00500001u;
+    openMovieFiles_.clear();
+    nextMovieFileRef_ = 300;
+    resetThreadsState();
+    serialPorts_[0] = {};
+    serialPorts_[1] = {};
     classicGrafPorts_.clear();
     menuTrack_ = {};
     growTrack_ = {};
@@ -236,6 +263,7 @@ void Toolbox::stopApplication() {
     wdefFinishTramp_ = 0;
     aeFinishTramp_ = 0;
     nmFinishTramp_ = 0;
+    ldefFinishTramp_ = 0;
     mixedModeActive_ = false;
     cdefDepth_ = 0;
     cdefReturned_ = false;
@@ -257,6 +285,8 @@ void Toolbox::stopApplication() {
     aeReturned_ = false;
     nmDepth_ = 0;
     nmReturned_ = false;
+    ldefDepth_ = 0;
+    ldefReturned_ = false;
     fScaleDisable_ = false;
     fmOutPtr_ = 0;
     scrapHandle_ = 0;
@@ -271,6 +301,30 @@ void Toolbox::stopApplication() {
     dragSessions_.clear();
     nextDragRef_ = 0x00400001u;
     intl0Handle_ = 0;
+    hmBalloonsEnabled_ = false;
+    hmBalloonVisible_ = false;
+    hmFont_ = FONT_GENEVA;
+    hmFontSize_ = 9;
+    hmHelpMenuHandle_ = 0;
+    hmBalloonWindowPtr_ = 0;
+    hmBalloonText_.clear();
+    hmBalloonRect_ = {};
+    hmDialogResID_ = -1;
+    hmMenuResIDs_.clear();
+    editionMgrInited_ = false;
+    editionSections_.clear();
+    editionContainers_.clear();
+    openEditions_.clear();
+    moviesEntered_ = false;
+    moviesLastErr_ = 0;
+    moviesStickyErr_ = 0;
+    movies_.clear();
+    nextMovieId_ = 0x00500001u;
+    openMovieFiles_.clear();
+    nextMovieFileRef_ = 300;
+    resetThreadsState();
+    serialPorts_[0] = {};
+    serialPorts_[1] = {};
     classicGrafPorts_.clear();
     menuTrack_ = {};
     growTrack_ = {};
@@ -588,7 +642,7 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA817: return "_CopyMask";
         case 0xA81B: return "_HCreateResFile";
         case 0xA823: return "_AliasDispatch";
-        case 0xA830: return "_Pack14";
+        case 0xA830: return "_Pack14 (HelpMgr)";
         case 0xA83D: return "_TEDispatch";
         case 0xA83E: return "_TEStyleNew";
         case 0xA83F: return "_Long2Fix";
@@ -924,9 +978,12 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA94B: return "_PlotIcon";
         case 0xA94C: return "_FlashMenuBar";
         case 0xA952: return "_DeleteMenuItem";
+        case 0xA82D: return "_EditionMgr";
         case 0xA9ED: return "_Pack6 (IntlUtils)";
+        case 0xAAAA: return "_MovieToolbox";
         case 0xABEB: return "_DisplayDispatch";
         case 0xABED: return "_DragDispatch";
+        case 0xABF2: return "_ThreadDispatch";
         default:     return "_UnknownTrap";
     }
 }
@@ -1284,6 +1341,8 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     mem_.write16(aeFinishTramp_, 0xAE76);
     nmFinishTramp_ = mem_.newPtr(4, true);
     mem_.write16(nmFinishTramp_, 0xAE75);
+    ldefFinishTramp_ = mem_.newPtr(4, true);
+    mem_.write16(ldefFinishTramp_, 0xAE74);
 
     // Entry point is jump table entry 0 + 2 (either 0x3F3C ... _LoadSeg or patched 0x4EF9 JMP target)
     cpu_.pc = jtAddr_ + 2;
@@ -2511,6 +2570,13 @@ void Toolbox::handleTrap(uint16_t op) {
         return;
     }
 
+    // Internal completion trap for synchronous 68k custom LDEF execution
+    if (op == 0xAE74 && ldefDepth_ > 0) {
+        ldefReturned_ = true;
+        cpu_.requestYield();
+        return;
+    }
+
     // Reverse Mixed Mode (68k -> PPC): RoutineDescriptor (0xAAFE _MixedModeMagic)
     if (op == 0xAAFE && onInvokePPCDescriptor) {
         uint32_t rdAddr = trapPC;
@@ -2637,7 +2703,21 @@ bool Toolbox::handleOSTrap(uint16_t op) {
         if (pb) {
             uint32_t namePtr = mem_.read32(pb + 18) & 0x00FFFFFFu;
             if (namePtr && mem_.read8(namePtr) > 0 && mem_.read8(namePtr + 1) == '.') {
-                mem_.write16(pb + 24, static_cast<uint16_t>(-4)); // synthetic driver refNum
+                std::string drv = mem_.readPString(namePtr);
+                std::string low = drv;
+                for (char& ch : low) {
+                    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 32);
+                }
+                int16_t refNum = -4; // default (.Sound)
+                if (low == ".print")      refNum = -3;
+                else if (low == ".sound") refNum = -4;
+                else if (low == ".ain")   refNum = -6;
+                else if (low == ".aout")  refNum = -7;
+                else if (low == ".bin")   refNum = -8;
+                else if (low == ".bout")  refNum = -9;
+                else if (low == ".mpp")   refNum = -10;
+                else if (low == ".atp")   refNum = -11;
+                mem_.write16(pb + 24, static_cast<uint16_t>(refNum));
                 mem_.write16(pb + 16, 0);
                 cpu_.d[0] = 0;
                 return true;
@@ -2658,6 +2738,15 @@ bool Toolbox::handleOSTrap(uint16_t op) {
     }
 
     switch (base) {
+        case 0xA002: { // Device Manager _Read for negative driver refNums (e.g. .AIn=-6, .BIn=-8)
+            uint32_t pb = cpu_.a[0] & 0x00FFFFFFu;
+            if (pb) {
+                mem_.write32(pb + 40, 0u); // ioActCount = 0 bytes pending on idle serial port
+                mem_.write16(pb + 16, 0u); // ioResult = noErr
+            }
+            cpu_.d[0] = 0;
+            return true;
+        }
         case 0xA003: { // Device Manager _Write / _Write,ASYNC (e.g. .Sound ioRefNum == -4 for Shufflepuck Café!)
             uint32_t pb = cpu_.a[0] & 0x00FFFFFFu;
             bool isAsync = (op & 0x0400u) != 0;
@@ -2992,6 +3081,8 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             else if (sel == fourCC("exmn")) resp = 0x00000001u; // Extensions Manager present
             else if (sel == fourCC("sdev")) resp = 0x00000001u; // gestaltControlStripExists
             else if (sel == fourCC("qtim")) resp = 0x02508000u; // QuickTime 2.5.0
+            else if (sel == fourCC("edtn")) resp = 0x00000001u; // Edition Manager present
+            else if (sel == fourCC("thds")) resp = 0x00000001u; // Threads Manager present
             else if (sel == fourCC("pop!")) resp = 1u; // gestaltPopupAttr
             else if (sel == fourCC("icon")) resp = 1u; // gestaltIconUtilitiesPresent
             else if (sel == fourCC("rsrc")) resp = 1u; // gestaltPartialRsrcs
@@ -3206,8 +3297,52 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             cpu_.d[0] = 0;
             return true;
         }
-        case 0xA004: // _Control
-        case 0xA005: // _Status
+        case 0xA004: { // Device Manager _Control (supports Serial Drivers .AIn=-6/.AOut=-7/.BIn=-8/.BOut=-9!)
+            uint32_t pb = cpu_.a[0] & 0x00FFFFFFu;
+            if (pb && pb + 28u <= RAM_SIZE) {
+                int16_t refNum = static_cast<int16_t>(mem_.read16(pb + 24));
+                uint16_t csCode = mem_.read16(pb + 26);
+                if (refNum <= -6 && refNum >= -9) {
+                    auto& sp = serialPorts_[(refNum == -8 || refNum == -9) ? 1 : 0];
+                    if (csCode == 8) { // SerReset(configWord)
+                        sp.baudConfig = mem_.read16(pb + 28);
+                    } else if (csCode == 10 || csCode == 14) { // SerHShake
+                        if (pb + 36u <= RAM_SIZE) mem_.readBytes(pb + 28, sp.handshake.data(), 8);
+                    } else if (csCode == 11) { // SerSetBrk
+                        sp.breakAsserted = true;
+                    } else if (csCode == 12) { // SerClrBrk
+                        sp.breakAsserted = false;
+                    } else if (csCode == 13) { // SerSetBaud(baudRate: 16-bit)
+                        uint16_t br = mem_.read16(pb + 28);
+                        if (br > 0) sp.baudRate = br;
+                    } else if (csCode == 17) { // DTR assert
+                        sp.dtrAsserted = true;
+                    } else if (csCode == 18) { // DTR negate
+                        sp.dtrAsserted = false;
+                    }
+                }
+                mem_.write16(pb + 16, 0); // ioResult = noErr
+            }
+            cpu_.d[0] = 0;
+            return true;
+        }
+        case 0xA005: { // Device Manager _Status (supports Serial Drivers .AIn=-6/.AOut=-7/.BIn=-8/.BOut=-9!)
+            uint32_t pb = cpu_.a[0] & 0x00FFFFFFu;
+            if (pb && pb + 28u <= RAM_SIZE) {
+                int16_t refNum = static_cast<int16_t>(mem_.read16(pb + 24));
+                uint16_t csCode = mem_.read16(pb + 26);
+                if (refNum <= -6 && refNum >= -9) {
+                    if (csCode == 2) { // SerGetBuf -> 0 pending input bytes
+                        if (pb + 32u <= RAM_SIZE) mem_.write32(pb + 28, 0u);
+                    } else if (csCode == 8) { // SerStatus -> 6-byte SerStaRec (idle, no errors)
+                        if (pb + 34u <= RAM_SIZE) mem_.zeroBytes(pb + 28, 6);
+                    }
+                }
+                mem_.write16(pb + 16, 0); // ioResult = noErr
+            }
+            cpu_.d[0] = 0;
+            return true;
+        }
         case 0xA051: // _ReadXPRam
         case 0xA052: // _WriteXPRam
         case 0xA06E: // _SlotManager
@@ -6244,9 +6379,16 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
         if (menuTrack_.mdefProc && menuTrack_.rectRamAddr) {
             uint32_t curPt = (static_cast<uint32_t>(static_cast<uint16_t>(mousePos_.v)) << 16) |
                              static_cast<uint16_t>(mousePos_.h);
-            callMenuDefProc(menuTrack_.mdefProc, 1 /*mChooseMsg*/, menuTrack_.menuHandle,
-                            menuTrack_.rectRamAddr, curPt, menuTrack_.itemRamAddr);
-            menuTrack_.chosenItem = static_cast<int16_t>(mem_.read16(menuTrack_.itemRamAddr));
+            if (callMenuDefProc(menuTrack_.mdefProc, 1 /*mChooseMsg*/, menuTrack_.menuHandle,
+                                menuTrack_.rectRamAddr, curPt, menuTrack_.itemRamAddr)) {
+                menuTrack_.chosenItem = static_cast<int16_t>(mem_.read16(menuTrack_.itemRamAddr));
+            } else {
+                // Custom MDEF faulted during tracking -> cleanly fall back to built-in standard menu!
+                menuTrack_.mdefProc = 0;
+                if (menuTrack_.menuIdx < menus_.size()) {
+                    drawStandardMenuBox(effectiveMenuForDisplay(menus_[menuTrack_.menuIdx]), menuTrack_.menuRect, 0);
+                }
+            }
         } else if (menuTrack_.menuIdx < menus_.size()) {
             const HLEMenu m = effectiveMenuForDisplay(menus_[menuTrack_.menuIdx]);
             bool menuEnabled = (m.enableFlags & 1u) != 0;
@@ -6466,11 +6608,12 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
             uint32_t mprocAddr = mprocH ? (mem_.derefHandle(mprocH) & 0x00FFFFFFu) : 0;
             if (mprocAddr >= 0x000400u && mprocAddr < RAM_SIZE) {
                 uint32_t scratch = mem_.newPtr(12, true);
+                bool okMdef = false;
                 if (scratch) {
-                    callMenuDefProc(mprocAddr, 2 /*mSizeMsg*/, h, scratch, 0, scratch + 8);
+                    okMdef = callMenuDefProc(mprocAddr, 2 /*mSizeMsg*/, h, scratch, 0, scratch + 8);
                     mem_.disposePtr(scratch);
                 }
-                return true;
+                if (okMdef) return true;
             }
             for (const auto& m : menus_) {
                 if (m.handle == h) {
@@ -6588,7 +6731,11 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
                         qd_.frameRect(mr);
                         qd_.state() = saved;
                         qd_.setTargetSurface(savedSurf);
-                        callMenuDefProc(mprocAddr, 0 /*mDrawMsg*/, m.handle, menuTrack_.rectRamAddr, 0, menuTrack_.itemRamAddr);
+                        if (!callMenuDefProc(mprocAddr, 0 /*mDrawMsg*/, m.handle, menuTrack_.rectRamAddr, 0, menuTrack_.itemRamAddr)) {
+                            // Custom MDEF failed -> fall back cleanly to built-in Mac OS 7.5.5 menu renderer!
+                            menuTrack_.mdefProc = 0;
+                            drawStandardMenuBox(eff, mr, 0);
+                        }
                     }
                 } else {
                     drawStandardMenuBox(eff, mr, 0);
@@ -7549,7 +7696,7 @@ void Toolbox::drawDialog(uint32_t dlgPtr) {
         }
     }
     // Render any List Manager (Pack0) lists belonging to this dialog
-    for (const auto& lst : lists_) {
+    for (auto& lst : lists_) {
         if ((lst.windowPtr & 0x00FFFFFFu) == (dlg->ptr & 0x00FFFFFFu)) {
             drawList(lst);
         }
@@ -8071,7 +8218,9 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                     syncControlRecordFromRam(c);
                     if (!c.visible || c.hilite >= 254) break;
                     if (c.defProcHandle) {
-                        part = static_cast<int16_t>(callControlDefProc(c, 1 /*testCntl*/, ptVal));
+                        bool okCdef = false;
+                        part = static_cast<int16_t>(callControlDefProc(c, 1 /*testCntl*/, ptVal, &okCdef));
+                        if (!okCdef) part = hitTestControlPart(c, lh, lv);
                     } else {
                         part = hitTestControlPart(c, lh, lv);
                     }
@@ -8152,9 +8301,14 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                     return true;
                 }
 
-                int16_t startPart = c->defProcHandle
-                    ? static_cast<int16_t>(callControlDefProc(*c, 1 /*testCntl*/, ptVal))
-                    : hitTestControlPart(*c, lh, lv);
+                int16_t startPart = 0;
+                if (c->defProcHandle) {
+                    bool okCdef = false;
+                    startPart = static_cast<int16_t>(callControlDefProc(*c, 1 /*testCntl*/, ptVal, &okCdef));
+                    if (!okCdef) startPart = hitTestControlPart(*c, lh, lv);
+                } else {
+                    startPart = hitTestControlPart(*c, lh, lv);
+                }
                 if (startPart == 0) {
                     cpu_.pop32(); cpu_.pop32(); cpu_.pop32();
                     mem_.write16(cpu_.a[7], 0);
@@ -8200,8 +8354,13 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                 // Initial highlight & immediate actionProc invocation on press
                 c->hilite = static_cast<uint8_t>(startPart & 0xFF);
                 syncControlRecordToRam(*c);
-                if (c->defProcHandle) callControlDefProc(*c, 0 /*drawCntl*/, static_cast<uint32_t>(startPart));
-                else drawControl(*c);
+                if (c->defProcHandle) {
+                    bool okCdef = false;
+                    callControlDefProc(*c, 0 /*drawCntl*/, static_cast<uint32_t>(startPart), &okCdef);
+                    if (!okCdef) drawControl(*c);
+                } else {
+                    drawControl(*c);
+                }
 
                 if (effAct >= 0x000400u && effAct < RAM_SIZE) {
                     if (startPart == 129) {
@@ -8254,9 +8413,14 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                 }
                 ctrlTrack_.curPart = 129;
             } else {
-                int16_t nowPart = c->defProcHandle
-                    ? static_cast<int16_t>(callControlDefProc(*c, 1 /*testCntl*/, curPtVal))
-                    : hitTestControlPart(*c, curLocal.h, curLocal.v);
+                int16_t nowPart = 0;
+                if (c->defProcHandle) {
+                    bool okCdef = false;
+                    nowPart = static_cast<int16_t>(callControlDefProc(*c, 1 /*testCntl*/, curPtVal, &okCdef));
+                    if (!okCdef) nowPart = hitTestControlPart(*c, curLocal.h, curLocal.v);
+                } else {
+                    nowPart = hitTestControlPart(*c, curLocal.h, curLocal.v);
+                }
                 bool stillOnPart = (nowPart == ctrlTrack_.startPart);
                 ctrlTrack_.curPart = stillOnPart ? ctrlTrack_.startPart : 0;
 
@@ -8264,8 +8428,13 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                 if (c->hilite != wantHilite && !done) {
                     c->hilite = wantHilite;
                     syncControlRecordToRam(*c);
-                    if (c->defProcHandle) callControlDefProc(*c, 0 /*drawCntl*/, wantHilite);
-                    else drawControl(*c);
+                    if (c->defProcHandle) {
+                        bool okCdef = false;
+                        callControlDefProc(*c, 0 /*drawCntl*/, wantHilite, &okCdef);
+                        if (!okCdef) drawControl(*c);
+                    } else {
+                        drawControl(*c);
+                    }
                 }
 
                 // Periodic hold-repeat actionProc callback for scroll arrows / page regions!
@@ -8292,8 +8461,13 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                 syncControlRecordFromRam(*cEnd);
                 cEnd->hilite = 0;
                 syncControlRecordToRam(*cEnd);
-                if (cEnd->defProcHandle) callControlDefProc(*cEnd, 0 /*drawCntl*/, 0);
-                else drawControl(*cEnd);
+                if (cEnd->defProcHandle) {
+                    bool okCdef = false;
+                    callControlDefProc(*cEnd, 0 /*drawCntl*/, 0, &okCdef);
+                    if (!okCdef) drawControl(*cEnd);
+                } else {
+                    drawControl(*cEnd);
+                }
             }
             int16_t finalPart = ctrlTrack_.curPart;
             ctrlTrack_.active = false;
@@ -8336,7 +8510,9 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                 syncControlRecordFromRam(c);
                 if (!c.visible || c.hilite >= 254) continue;
                 if (c.defProcHandle) {
-                    int16_t p = static_cast<int16_t>(callControlDefProc(c, 1 /*testCntl*/, ptVal));
+                    bool okCdef = false;
+                    int16_t p = static_cast<int16_t>(callControlDefProc(c, 1 /*testCntl*/, ptVal, &okCdef));
+                    if (!okCdef && c.rect.contains(lh, lv)) p = hitTestControlPart(c, lh, lv);
                     if (p != 0) { hitCtl = c.handle; hitPart = p; break; }
                 } else if (c.rect.contains(lh, lv)) {
                     hitCtl = c.handle;
@@ -9031,24 +9207,16 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
         case 0xA9EB: return sane_.handleFP68K(cpu_, mem_);    // _Pack4 (Apple SANE FP68K!)
         case 0xA9EC: return sane_.handleElems68K(cpu_, mem_); // _Pack5 (Apple SANE Elems68K!)
         case 0xA9ED: return handlePack6Intl();    // _Pack6 (International Utilities!)
+        case 0xA82D: return handleEditionMgr();   // _EditionMgr (Publish & Subscribe!)
+        case 0xAAAA: return handleMovieToolbox(); // _MovieToolbox (QuickTime!)
         case 0xABEB: return handleDisplayDispatch(); // _DisplayDispatch (Display Manager!)
         case 0xABED: return handleDragDispatch();    // _DragDispatch (Drag Manager!)
+        case 0xABF2: return handleThreadDispatch();  // _ThreadDispatch (Threads Manager!)
         case 0xA816: return handleAppleEvents();  // _Pack8 (Apple Events!)
         case 0xA82A: return handleComponentDispatch(); // _ComponentDispatch (Component Manager!)
         case 0xA82E: return handlePack12ColorPicker(); // _Pack12 (Color Picker!)
         case 0xAA80: return handleGetColorCommon(false); // _GetColor direct trap alias
-        case 0xA830: { // _Pack14 (Help Manager): D0.W high byte = param word count, low byte = selector
-            uint16_t d0 = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
-            uint32_t paramBytes = ((d0 >> 8) & 0xFFu) * 2u;
-            uint8_t sel = static_cast<uint8_t>(d0 & 0xFFu);
-            if (paramBytes > 0) cpu_.a[7] += paramBytes;
-            if (sel == 0x07) { // HMGetBalloons() -> Boolean
-                mem_.write16(cpu_.a[7], 0x0000);
-            } else { // HMSetBalloons / HMRemoveBalloon / etc. -> OSErr
-                mem_.write16(cpu_.a[7], 0);
-            }
-            return true;
-        }
+        case 0xA830: return handlePack14Help();   // _Pack14 (Balloon Help Manager!)
         case 0xA823: { // _AliasDispatch / _FolderDispatch (FindFolder + Alias Manager!)
             return handleAliasDispatch();
         }
@@ -9783,10 +9951,18 @@ void Toolbox::syncControlRecordFromRam(HLEControl& c) {
     c.title      = mem_.readPString(p + 40);
 }
 
-int32_t Toolbox::callControlDefProc(HLEControl& c, int16_t message, uint32_t param) {
-    if (!c.defProcHandle || !cdefFinishTramp_ || cdefDepth_ >= 4) return 0;
+int32_t Toolbox::callControlDefProc(HLEControl& c, int16_t message, uint32_t param, bool* okOut) {
+    if (okOut) *okOut = false;
+    if (!c.defProcHandle || !cdefFinishTramp_ || cdefDepth_ >= 4 || cpu_.halted) return 0;
     uint32_t codeAddr = mem_.derefHandle(c.defProcHandle) & 0x00FFFFFFu;
-    if (!codeAddr || codeAddr >= RAM_SIZE || mem_.read32(codeAddr) == 0) return 0;
+    if (codeAddr < 0x000400u || codeAddr + 2u > RAM_SIZE || mem_.read16(codeAddr) == 0) {
+        c.defProcHandle = 0;
+        return 0;
+    }
+    if (cpu_.a[7] < 0x000800u || cpu_.a[7] > RAM_SIZE - 64u) {
+        c.defProcHandle = 0;
+        return 0;
+    }
 
     uint32_t savedD[8], savedA[8];
     for (int i = 0; i < 8; ++i) { savedD[i] = cpu_.d[i]; savedA[i] = cpu_.a[i]; }
@@ -9794,8 +9970,16 @@ int32_t Toolbox::callControlDefProc(HLEControl& c, int16_t message, uint32_t par
     uint16_t savedSR = cpu_.sr;
     bool savedYield  = cpu_.yieldRequested;
     bool savedIdle   = idleYieldFrame_;
+    bool savedHalted = cpu_.halted;
+    std::string savedErr = cpu_.lastError;
     uint32_t savedTrampRet = trampolineReturnPC_;
     uint32_t savedPort = currentPort_;
+    uint32_t savedCurrentA5 = mem_.read32(lm::CurrentA5);
+    PortSurface savedSurf = qd_.targetSurface();
+    GrafState savedQD = qd_.state();
+
+    if (cpu_.a[5] == 0 && savedCurrentA5) cpu_.a[5] = savedCurrentA5;
+    if (cpu_.a[5]) mem_.write32(lm::CurrentA5, cpu_.a[5]);
 
     if (c.windowPtr) {
         currentPort_ = c.windowPtr;
@@ -9805,6 +9989,7 @@ int32_t Toolbox::callControlDefProc(HLEControl& c, int16_t message, uint32_t par
 
     int16_t varCode = static_cast<int16_t>(c.procID & 0x000Fu);
     cpu_.push32(0);                                  // LongInt result slot
+    uint32_t resultSP = cpu_.a[7];
     cpu_.push16(static_cast<uint16_t>(varCode));     // varCode
     cpu_.push32(c.handle);                           // theControl
     cpu_.push16(static_cast<uint16_t>(message));     // message
@@ -9813,6 +9998,7 @@ int32_t Toolbox::callControlDefProc(HLEControl& c, int16_t message, uint32_t par
 
     cpu_.pc = codeAddr;
     cpu_.yieldRequested = false;
+    cpu_.lastError.clear();
     cdefDepth_++;
     bool prevReturned = cdefReturned_;
     cdefReturned_ = false;
@@ -9824,7 +10010,12 @@ int32_t Toolbox::callControlDefProc(HLEControl& c, int16_t message, uint32_t par
         if (ran == 0) break;
     }
 
-    int32_t result = cdefReturned_ ? static_cast<int32_t>(cpu_.pop32()) : 0;
+    bool ok = cdefReturned_ && !cpu_.halted && cpu_.lastError.empty() &&
+              cpu_.a[7] >= 0x000400u && cpu_.a[7] + 4u <= RAM_SIZE;
+    int32_t result = ok ? static_cast<int32_t>(mem_.read32(cpu_.a[7] == resultSP ? resultSP : cpu_.a[7])) : 0;
+    if (!ok) {
+        c.defProcHandle = 0; // permanently fall back to built-in standard CDEF
+    }
     cdefReturned_ = prevReturned;
     cdefDepth_--;
 
@@ -9833,10 +10024,16 @@ int32_t Toolbox::callControlDefProc(HLEControl& c, int16_t message, uint32_t par
     cpu_.sr = savedSR;
     cpu_.yieldRequested = savedYield;
     idleYieldFrame_ = savedIdle;
+    cpu_.halted = savedHalted;
+    cpu_.lastError = savedErr;
     trampolineReturnPC_ = savedTrampRet;
+    mem_.write32(lm::CurrentA5, savedCurrentA5);
     currentPort_ = savedPort;
     if (qdGlobalsPtr_ && currentPort_) mem_.write32(qdGlobalsPtr_, currentPort_);
+    qd_.setTargetSurface(savedSurf);
+    qd_.state() = savedQD;
     if (currentPort_) syncQuickDrawFromPort(currentPort_);
+    if (okOut) *okOut = ok;
     return result;
 }
 
@@ -9885,8 +10082,9 @@ void Toolbox::drawControl(HLEControl& c) {
     HLEWindow* w = findWindowByPtr(c.windowPtr);
     if (!w || !w->visible) return;
     if (c.defProcHandle) {
-        callControlDefProc(c, 0 /*drawCntl*/, 0);
-        return;
+        bool okCdef = false;
+        callControlDefProc(c, 0 /*drawCntl*/, 0, &okCdef);
+        if (okCdef) return;
     }
     PortSurface savedSurf = qd_.targetSurface();
     qd_.clearTargetSurface();
@@ -9977,7 +10175,105 @@ void Toolbox::syncListRecordToRam(const HLEList& lst) {
     mem_.write8(p + 39, lst.doDraw ? 0x08u : 0x00u);
     mem_.write32(p + 40, lst.lastClickTick);
     mem_.writePoint(p + 56, {lst.lastClickRow, lst.lastClickCol});
+    mem_.write32(p + 64, lst.ldefHandle);
     mem_.writeRect(p + 72, lst.dataBounds);
+}
+
+bool Toolbox::callListDefProc(HLEList& lst, int16_t message, bool selected,
+                              const MacRect* cellRect, uint32_t cellVal,
+                              int16_t dataOffset, int16_t dataLen) {
+    if (!lst.ldefHandle || lst.ldefFailed || !ldefFinishTramp_ || ldefDepth_ >= 4 || cpu_.halted) return false;
+    uint32_t codeAddr = mem_.derefHandle(lst.ldefHandle) & 0x00FFFFFFu;
+    if (codeAddr < 0x000400u || codeAddr + 2u > RAM_SIZE || mem_.read16(codeAddr) == 0) {
+        lst.ldefFailed = true;
+        return false;
+    }
+    if (cpu_.a[7] < 0x000800u || cpu_.a[7] > RAM_SIZE - 64u) {
+        lst.ldefFailed = true;
+        return false;
+    }
+
+    syncListRecordToRam(lst);
+
+    uint32_t savedD[8], savedA[8];
+    for (int i = 0; i < 8; ++i) { savedD[i] = cpu_.d[i]; savedA[i] = cpu_.a[i]; }
+    uint32_t savedPC = cpu_.pc;
+    uint16_t savedSR = cpu_.sr;
+    bool savedYield  = cpu_.yieldRequested;
+    bool savedIdle   = idleYieldFrame_;
+    bool savedHalted = cpu_.halted;
+    std::string savedErr = cpu_.lastError;
+    uint32_t savedTrampRet = trampolineReturnPC_;
+    uint32_t savedPort = currentPort_;
+    uint32_t savedCurrentA5 = mem_.read32(lm::CurrentA5);
+    PortSurface savedSurf = qd_.targetSurface();
+    GrafState savedQD = qd_.state();
+
+    if (cpu_.a[5] == 0 && savedCurrentA5) cpu_.a[5] = savedCurrentA5;
+    if (cpu_.a[5]) mem_.write32(lm::CurrentA5, cpu_.a[5]);
+
+    if (lst.windowPtr) {
+        currentPort_ = lst.windowPtr;
+        if (qdGlobalsPtr_) mem_.write32(qdGlobalsPtr_, currentPort_);
+        syncQuickDrawFromPort(currentPort_);
+    }
+
+    uint32_t rectPtr = 0;
+    if (cellRect) {
+        rectPtr = mem_.newPtr(8, true);
+        if (rectPtr) mem_.writeRect(rectPtr, *cellRect);
+    }
+
+    // Pascal LDEF signature:
+    // procedure MyLDEF(lMessage: Integer; lSelect: Boolean; lRect: RectPtr; lCell: Cell;
+    //                  lDataOffset: Integer; lDataLen: Integer; lHandle: ListHandle)
+    cpu_.push16(static_cast<uint16_t>(message));
+    cpu_.push16(selected ? 0x0100u : 0x0000u);
+    cpu_.push32(rectPtr);
+    cpu_.push32(cellVal);
+    cpu_.push16(static_cast<uint16_t>(dataOffset));
+    cpu_.push16(static_cast<uint16_t>(dataLen));
+    cpu_.push32(lst.handle);
+    cpu_.push32(ldefFinishTramp_);
+
+    cpu_.pc = codeAddr;
+    cpu_.yieldRequested = false;
+    cpu_.lastError.clear();
+    ldefDepth_++;
+    bool prevReturned = ldefReturned_;
+    ldefReturned_ = false;
+
+    int budget = 250000;
+    while (!ldefReturned_ && !cpu_.halted && budget > 0) {
+        int ran = cpu_.run(std::min(budget, 8192));
+        budget -= ran;
+        if (ran == 0) break;
+    }
+
+    bool ok = ldefReturned_ && !cpu_.halted && cpu_.lastError.empty();
+    if (!ok) {
+        lst.ldefFailed = true;
+    }
+
+    ldefReturned_ = prevReturned;
+    ldefDepth_--;
+    if (rectPtr) mem_.disposePtr(rectPtr);
+
+    for (int i = 0; i < 8; ++i) { cpu_.d[i] = savedD[i]; cpu_.a[i] = savedA[i]; }
+    cpu_.pc = savedPC;
+    cpu_.sr = savedSR;
+    cpu_.yieldRequested = savedYield;
+    idleYieldFrame_ = savedIdle;
+    cpu_.halted = savedHalted;
+    cpu_.lastError = savedErr;
+    trampolineReturnPC_ = savedTrampRet;
+    mem_.write32(lm::CurrentA5, savedCurrentA5);
+    currentPort_ = savedPort;
+    if (qdGlobalsPtr_ && currentPort_) mem_.write32(qdGlobalsPtr_, currentPort_);
+    qd_.setTargetSurface(savedSurf);
+    qd_.state() = savedQD;
+    if (currentPort_) syncQuickDrawFromPort(currentPort_);
+    return ok;
 }
 
 void Toolbox::clampListScroll(HLEList& lst) {
@@ -9993,7 +10289,7 @@ void Toolbox::clampListScroll(HLEList& lst) {
     lst.scrollCol = static_cast<int16_t>(std::clamp<int>(lst.scrollCol, 0, maxColScroll));
 }
 
-void Toolbox::drawList(const HLEList& lst) {
+void Toolbox::drawList(HLEList& lst) {
     if (!lst.doDraw) return;
     HLEWindow* w = findWindowByPtr(lst.windowPtr);
     if (!w || !w->visible) return;
@@ -10037,6 +10333,13 @@ void Toolbox::drawList(const HLEList& lst) {
                 static_cast<int16_t>(std::min<int>(lst.rView.bottom, y + cellH)),
                 static_cast<int16_t>(std::min<int>(lst.rView.right, x + cellW))
             };
+            if (lst.ldefHandle && !lst.ldefFailed) {
+                int16_t dLen = (it != lst.cells.end())
+                    ? static_cast<int16_t>(std::min<size_t>(it->second.size(), 32767u)) : 0;
+                if (callListDefProc(lst, 1 /*lDrawMsg*/, sel, &cr, key, 0, dLen)) {
+                    continue;
+                }
+            }
             if (sel) {
                 if (lst.active) {
                     if (qd_.colorMode()) qd_.fillRectRGB(cr, {176, 210, 255});
@@ -10372,6 +10675,9 @@ bool Toolbox::handlePack0ListMgr() {
         }
         case 0x0028: { // LDispose(lHandle:4)
             uint32_t lh = cpu_.pop32() & 0x00FFFFFFu;
+            if (auto* l = findListByHandle(lh); l && l->ldefHandle && !l->ldefFailed) {
+                callListDefProc(*l, 3 /*lCloseMsg*/, false, nullptr, 0, 0, 0);
+            }
             lists_.erase(std::remove_if(lists_.begin(), lists_.end(),
                                         [lh](const HLEList& l) { return (l.handle & 0x00FFFFFFu) == lh; }),
                          lists_.end());
@@ -10466,7 +10772,7 @@ bool Toolbox::handlePack0ListMgr() {
             bool hasGrow = (cpu_.pop16() & 0xFF00u) != 0;
             bool drawIt  = (cpu_.pop16() & 0xFF00u) != 0;
             uint32_t winPtr = cpu_.pop32() & 0x00FFFFFFu;
-            cpu_.pop16(); // theProc
+            int16_t theProc = static_cast<int16_t>(cpu_.pop16());
             uint32_t cSize = cpu_.pop32();
             uint32_t dbPtr = cpu_.pop32() & 0x00FFFFFFu;
             uint32_t rvPtr = cpu_.pop32() & 0x00FFFFFFu;
@@ -10479,6 +10785,9 @@ bool Toolbox::handlePack0ListMgr() {
             l.hasHScroll = scrollH;
             l.hasGrow = hasGrow;
             l.active = true;
+            if (theProc != 0) {
+                l.ldefHandle = loadResourceHandle(fourCC("LDEF"), theProc);
+            }
             if (rvPtr) l.rView = mem_.readRect(rvPtr);
             if (dbPtr) l.dataBounds = mem_.readRect(dbPtr);
             l.cellSize.v = static_cast<int16_t>((cSize >> 16) & 0xFFFF);
@@ -10487,6 +10796,9 @@ bool Toolbox::handlePack0ListMgr() {
             if (l.cellSize.h <= 0) l.cellSize.h = static_cast<int16_t>(std::max(16, l.rView.width()));
             lists_.push_back(std::move(l));
             syncListRecordToRam(lists_.back());
+            if (lists_.back().ldefHandle && !lists_.back().ldefFailed) {
+                callListDefProc(lists_.back(), 0 /*lInitMsg*/, false, nullptr, 0, 0, 0);
+            }
             if (lists_.back().doDraw) drawList(lists_.back());
             mem_.write32(cpu_.a[7], lh);
             return true;
@@ -12847,6 +13159,1151 @@ bool Toolbox::handlePack6Intl() {
     }
 }
 
+void Toolbox::resetThreadsState() {
+    threads_.clear();
+    MacThreadRecord appThread;
+    appThread.id = 2;    // kApplicationThreadID
+    appThread.style = 1; // kCooperativeThread
+    appThread.stackSize = 32768;
+    appThread.state = 2; // kRunningThreadState
+    threads_[2] = appThread;
+    currentThreadId_ = 2;
+    nextThreadId_ = 3;
+    threadCriticalDepth_ = 0;
+    threadPoolCount_ = 0;
+}
+
+bool Toolbox::handlePack14Help() {
+    // Mac OS 7.5.5 Balloon Help Manager (_Pack14 / 0xA830)
+    // D0.W = (paramWords << 8) | lowSelector
+    uint16_t sel = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+    uint8_t lowSel = static_cast<uint8_t>(sel & 0xFFu);
+
+    auto ensureHelpMenu = [&]() -> uint32_t {
+        if (hmHelpMenuHandle_) return hmHelpMenuHandle_;
+        uint32_t h = mem_.newHandle(48, true);
+        if (h) {
+            if (uint32_t p = mem_.derefHandle(h)) {
+                mem_.write16(p + 0, static_cast<uint16_t>(static_cast<int16_t>(-16490))); // kHMHelpMenuID
+                mem_.write16(p + 2, 140);
+                mem_.write16(p + 4, 48);
+                mem_.write32(p + 6, 0);
+                mem_.write32(p + 10, 0xFFFFFFFFu);
+                mem_.writePString(p + 14, "?");
+            }
+            HLEMenu hm;
+            hm.handle = h;
+            hm.menuID = -16490;
+            hm.title = "?";
+            HLEMenuItem it1; it1.text = "About Balloon Help..."; it1.enabled = true;
+            HLEMenuItem it2; it2.text = "-"; it2.enabled = false; it2.isSeparator = true;
+            HLEMenuItem it3; it3.text = "Show Balloons"; it3.enabled = true;
+            hm.items.push_back(std::move(it1));
+            hm.items.push_back(std::move(it2));
+            hm.items.push_back(std::move(it3));
+            menus_.push_back(std::move(hm));
+            hmHelpMenuHandle_ = h;
+        }
+        return hmHelpMenuHandle_;
+    };
+
+    auto ensureBalloonWindow = [&]() -> uint32_t {
+        if (hmBalloonWindowPtr_) return hmBalloonWindowPtr_;
+        uint32_t wp = mem_.newPtr(160, true);
+        if (wp) {
+            mem_.writeRect(wp + 16, hmBalloonRect_);
+            mem_.write16(wp + 108, 2); // windowKind = system/help
+            mem_.write8(wp + 110, 1);  // visible
+            hmBalloonWindowPtr_ = wp;
+        }
+        return hmBalloonWindowPtr_;
+    };
+
+    switch (lowSel) {
+        case 0x00u: { // HMGetHelpMenuHandle(VAR mh:4) -> OSErr(2) [0x0200]
+            uint32_t mhOut = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t h = ensureHelpMenu();
+            if (mhOut && mhOut + 4u <= RAM_SIZE) mem_.write32(mhOut, h);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x01u: { // HMShowBalloon(inHelpMessage:4, inTip:4, inHotRect:4, inTipProc:4, inWindowProcID:2, inBalloonVariant:2, inMethod:2) -> OSErr(2) [0x0B01]
+            cpu_.pop16(); // inMethod
+            cpu_.pop16(); // inBalloonVariant
+            cpu_.pop16(); // inWindowProcID
+            cpu_.pop32(); // inTipProc
+            cpu_.pop32(); // inHotRect
+            uint32_t tipVal = cpu_.pop32();
+            uint32_t msgPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (!hmBalloonsEnabled_) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-850))); // hmHelpDisabled
+                return true;
+            }
+            std::string txt;
+            if (msgPtr && msgPtr + 6u <= RAM_SIZE) {
+                int16_t msgType = static_cast<int16_t>(mem_.read16(msgPtr));
+                if (msgType == 1) { // khmmString
+                    txt = mem_.readPString(msgPtr + 2);
+                } else if (msgType == 3) { // khmmStringRes
+                    int16_t resId = static_cast<int16_t>(mem_.read16(msgPtr + 2));
+                    int16_t idx   = static_cast<int16_t>(mem_.read16(msgPtr + 4));
+                    if (uint32_t sh = loadResourceHandle(fourCC("STR#"), resId)) {
+                        uint32_t sp = mem_.derefHandle(sh) & 0x00FFFFFFu;
+                        uint32_t sz = mem_.getHandleSize(sh);
+                        if (sp && sz >= 2 && idx >= 1) {
+                            uint16_t cnt = mem_.read16(sp);
+                            uint32_t off = 2;
+                            for (uint16_t i = 1; i <= cnt && off < sz; ++i) {
+                                uint8_t slen = mem_.read8(sp + off);
+                                if (i == static_cast<uint16_t>(idx)) {
+                                    txt = mem_.readPString(sp + off);
+                                    break;
+                                }
+                                off += 1u + slen;
+                            }
+                        }
+                    }
+                } else if (msgType == 5) { // khmmTEHandle
+                    txt = teReadText(mem_.read32(msgPtr + 2));
+                } else if (msgType == 7) { // khmmStringHandle
+                    uint32_t sh = mem_.read32(msgPtr + 2);
+                    if (uint32_t sp = sh ? (mem_.derefHandle(sh) & 0x00FFFFFFu) : 0) {
+                        txt = mem_.readPString(sp);
+                    }
+                }
+            }
+            int16_t tipV = static_cast<int16_t>((tipVal >> 16) & 0xFFFFu);
+            int16_t tipH = static_cast<int16_t>(tipVal & 0xFFFFu);
+            int w = std::clamp<int>(BitmapFonts::stringWidth(FONT_GENEVA, txt.empty() ? "Help" : txt) + 18, 60, 260);
+            int h = 24;
+            int left = std::clamp<int>(tipH, 4, std::max<int>(4, qd_.screenWidth() - w - 4));
+            int top  = std::clamp<int>(tipV - h - 6, 22, std::max<int>(22, qd_.screenHeight() - h - 4));
+            hmBalloonRect_ = {static_cast<int16_t>(top), static_cast<int16_t>(left),
+                              static_cast<int16_t>(top + h), static_cast<int16_t>(left + w)};
+            hmBalloonText_ = txt;
+            hmBalloonVisible_ = true;
+            uint32_t wp = ensureBalloonWindow();
+            if (wp) mem_.writeRect(wp + 16, hmBalloonRect_);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x02u: { // HMRemoveBalloon() -> OSErr(2) [0x0002]
+            if (!hmBalloonVisible_) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-853))); // hmNoBalloonUp
+                return true;
+            }
+            hmBalloonVisible_ = false;
+            hmBalloonText_.clear();
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x03u: { // HMGetBalloons() -> Boolean(2) [0x0003]
+            mem_.write16(cpu_.a[7], hmBalloonsEnabled_ ? 0x0100u : 0x0000u);
+            return true;
+        }
+        case 0x04u: { // HMSetBalloons(flag:2) -> OSErr(2) [0x0104]
+            uint16_t flag = cpu_.pop16();
+            hmBalloonsEnabled_ = (flag != 0);
+            if (!hmBalloonsEnabled_) {
+                hmBalloonVisible_ = false;
+                hmBalloonText_.clear();
+            }
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x05u: { // HMShowMenuBalloon(...) -> OSErr(2) [0x0E05] (28 bytes)
+            cpu_.a[7] += 28;
+            if (!hmBalloonsEnabled_) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-850)));
+                return true;
+            }
+            hmBalloonVisible_ = true;
+            ensureBalloonWindow();
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x07u: { // HMIsBalloon() -> Boolean(2) [0x0007]
+            mem_.write16(cpu_.a[7], hmBalloonVisible_ ? 0x0100u : 0x0000u);
+            return true;
+        }
+        case 0x08u: { // HMSetFont(font:2) -> OSErr(2) [0x0108]
+            hmFont_ = static_cast<int16_t>(cpu_.pop16());
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x09u: { // HMSetFontSize(fontSize:2) -> OSErr(2) [0x0109]
+            hmFontSize_ = cpu_.pop16();
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0Au: { // HMGetFont(VAR font:4) -> OSErr(2) [0x020A]
+            uint32_t outP = cpu_.pop32() & 0x00FFFFFFu;
+            if (outP && outP + 2u <= RAM_SIZE) mem_.write16(outP, static_cast<uint16_t>(hmFont_));
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0Bu: { // HMGetFontSize(VAR fontSize:4) -> OSErr(2) [0x020B]
+            uint32_t outP = cpu_.pop32() & 0x00FFFFFFu;
+            if (outP && outP + 2u <= RAM_SIZE) mem_.write16(outP, hmFontSize_);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0Cu: { // HMSetDialogResID(resID:2) -> OSErr(2) [0x010C]
+            hmDialogResID_ = static_cast<int16_t>(cpu_.pop16());
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0Du: { // HMSetMenuResID(menuID:2, resID:2) -> OSErr(2) [0x020D]
+            int16_t resID = static_cast<int16_t>(cpu_.pop16());
+            int16_t menuID = static_cast<int16_t>(cpu_.pop16());
+            hmMenuResIDs_[menuID] = resID;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0Eu: { // HMBalloonRect(inMessage:4, VAR outRect:4) -> OSErr(2) [0x040E]
+            uint32_t outRect = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32(); // inMessage
+            if (outRect && outRect + 8u <= RAM_SIZE) mem_.writeRect(outRect, {0, 0, 24, 160});
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x13u: { // HMGetDialogResID(VAR resID:4) -> OSErr(2) [0x0213]
+            uint32_t outP = cpu_.pop32() & 0x00FFFFFFu;
+            if (outP && outP + 2u <= RAM_SIZE) mem_.write16(outP, static_cast<uint16_t>(hmDialogResID_));
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x14u: { // HMGetMenuResID(menuID:2, VAR resID:4) -> OSErr(2) [0x0314]
+            uint32_t outP = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t menuID = static_cast<int16_t>(cpu_.pop16());
+            int16_t resID = -1;
+            if (auto it = hmMenuResIDs_.find(menuID); it != hmMenuResIDs_.end()) resID = it->second;
+            if (outP && outP + 2u <= RAM_SIZE) mem_.write16(outP, static_cast<uint16_t>(resID));
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x15u: { // HMGetBalloonWindow(VAR window:4) -> OSErr(2) [0x0215]
+            uint32_t outP = cpu_.pop32() & 0x00FFFFFFu;
+            if (outP && outP + 4u <= RAM_SIZE) mem_.write32(outP, hmBalloonVisible_ ? hmBalloonWindowPtr_ : 0u);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        default: {
+            uint32_t paramWords = (sel >> 8) & 0xFFu;
+            cpu_.a[7] += paramWords * 2u;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+    }
+}
+
+bool Toolbox::handleEditionMgr() {
+    // Mac OS 7.5.5 Edition Manager (_EditionMgr / 0xA82D)
+    // D0.W = (paramWords << 8) | lowSelector
+    // Note: EditionRefNum is Handle (32-bit); stSubscriber = 0x01, stPublisher = 0x0A.
+    uint16_t sel = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+    uint8_t lowSel = static_cast<uint8_t>(sel & 0xFFu);
+
+    auto makeKey = [](int16_t vRef, int32_t parID, const std::string& name) -> std::string {
+        std::string lower = name;
+        for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return std::to_string(vRef) + ":" + std::to_string(parID) + ":" + lower;
+    };
+    auto readSpec = [&](uint32_t specPtr, int16_t& vRef, int32_t& parID, std::string& name) -> bool {
+        specPtr &= 0x00FFFFFFu;
+        if (!specPtr || specPtr + 7u > RAM_SIZE) return false;
+        vRef  = static_cast<int16_t>(mem_.read16(specPtr + 0));
+        parID = static_cast<int32_t>(mem_.read32(specPtr + 2));
+        name  = mem_.readPString(specPtr + 6);
+        if (vRef == 0) vRef = MacVFS::DEFAULT_VREFNUM;
+        if (parID == 0) parID = MacVFS::ROOT_DIR_ID;
+        return !name.empty();
+    };
+    auto macNow = [&]() -> uint32_t {
+        return static_cast<uint32_t>(std::time(nullptr)) + 2082844800u;
+    };
+
+    switch (lowSel) {
+        case 0x00u: { // InitEditionPack / InitEditionPackVersion(curVers:2) -> OSErr(2) [0x0100]
+            cpu_.pop16(); // curVers (0x0011)
+            editionMgrInited_ = true;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x02u: { // NewSection(container:4, sectionDoc:4, kind:2, sectionID:4, initialMode:2, VAR sectionH:4) -> OSErr(2) [0x0A02]
+            uint32_t secOut    = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t  initMode  = static_cast<int16_t>(cpu_.pop16());
+            int32_t  sectionID = static_cast<int32_t>(cpu_.pop32());
+            uint16_t kindWord  = cpu_.pop16();
+            uint32_t docPtr    = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t contPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            int8_t kind = (kindWord & 0xFF00u)
+                ? static_cast<int8_t>((kindWord >> 8) & 0xFFu)
+                : static_cast<int8_t>(kindWord & 0xFFu);
+
+            EditionSectionInfo info;
+            readSpec(contPtr, info.vRefNum, info.parID, info.fileName);
+            readSpec(docPtr, info.docVRef, info.docParID, info.docName);
+            info.kind = kind;
+            info.mode = initMode;
+            info.sectionID = sectionID;
+            info.mdDate = macNow();
+            info.registered = false;
+
+            uint32_t secH = mem_.newHandle(36, true);
+            if (!secH) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-108))); // memFullErr
+                return true;
+            }
+            info.handle = secH;
+            uint32_t aliasH = mem_.newHandle(32, true);
+            if (uint32_t sp = mem_.derefHandle(secH)) {
+                mem_.write8(sp + 0, 1); // version = 1
+                mem_.write8(sp + 1, static_cast<uint8_t>(info.kind));
+                mem_.write16(sp + 2, static_cast<uint16_t>(info.mode));
+                mem_.write32(sp + 4, info.mdDate);
+                mem_.write32(sp + 8, static_cast<uint32_t>(info.sectionID));
+                mem_.write32(sp + 16, aliasH);
+            }
+            editionSections_[secH & 0x00FFFFFFu] = std::move(info);
+            if (secOut && secOut + 4u <= RAM_SIZE) mem_.write32(secOut, secH);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x04u: { // RegisterSection(sectionDoc:4, sectionH:4, VAR aliasWasUpdated:4) -> OSErr(2) [0x0604]
+            uint32_t updPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t secH   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t docPtr = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = editionSections_.find(secH);
+            if (it == editionSections_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-454))); // notRegisteredSectionErr
+                return true;
+            }
+            if (docPtr) readSpec(docPtr, it->second.docVRef, it->second.docParID, it->second.docName);
+            it->second.registered = true;
+            if (updPtr && updPtr < RAM_SIZE) mem_.write8(updPtr, 0);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x06u: { // UnRegisterSection(sectionH:4) -> OSErr(2) [0x0206]
+            uint32_t secH = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = editionSections_.find(secH);
+            if (it == editionSections_.end() || !it->second.registered) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-454)));
+                return true;
+            }
+            it->second.registered = false;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x08u: { // IsRegisteredSection(sectionH:4) -> OSErr(2) [0x0208]
+            uint32_t secH = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = editionSections_.find(secH);
+            int16_t err = (it != editionSections_.end() && it->second.registered) ? 0 : -454;
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
+            return true;
+        }
+        case 0x0Cu: { // AssociateSection(sectionH:4, newSectionDoc:4) -> OSErr(2) [0x040C]
+            uint32_t docPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t secH   = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = editionSections_.find(secH);
+            if (it == editionSections_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-454)));
+                return true;
+            }
+            if (docPtr) readSpec(docPtr, it->second.docVRef, it->second.docParID, it->second.docName);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0Eu: { // CreateEditionContainerFile(editionFile:4, fdCreator:4, script:2) -> OSErr(2) [0x050E]
+            cpu_.pop16(); // editionFileNameScript
+            uint32_t creator = cpu_.pop32();
+            uint32_t specPtr = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t vRef = MacVFS::DEFAULT_VREFNUM;
+            int32_t parID = MacVFS::ROOT_DIR_ID;
+            std::string name;
+            if (!readSpec(specPtr, vRef, parID, name)) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-50))); // paramErr
+                return true;
+            }
+            std::string key = makeKey(vRef, parID, name);
+            EditionContainerData cd;
+            cd.crDate = cd.mdDate = macNow();
+            cd.creator = creator;
+            cd.type = fourCC("edtp");
+            editionContainers_[key] = std::move(cd);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x10u: { // DeleteEditionContainerFile(editionFile:4) -> OSErr(2) [0x0210]
+            uint32_t specPtr = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t vRef = MacVFS::DEFAULT_VREFNUM;
+            int32_t parID = MacVFS::ROOT_DIR_ID;
+            std::string name;
+            if (!readSpec(specPtr, vRef, parID, name)) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-43))); // fnfErr
+                return true;
+            }
+            std::string key = makeKey(vRef, parID, name);
+            auto it = editionContainers_.find(key);
+            if (it == editionContainers_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-43)));
+                return true;
+            }
+            editionContainers_.erase(it);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x12u: { // OpenEdition(subscriberSectionH:4, VAR refNum:4) -> OSErr(2) [0x0412]
+            uint32_t refOut = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t secH   = cpu_.pop32() & 0x00FFFFFFu;
+            auto sit = editionSections_.find(secH);
+            if (sit == editionSections_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-454)));
+                return true;
+            }
+            std::string key = makeKey(sit->second.vRefNum, sit->second.parID, sit->second.fileName);
+            if (editionContainers_.find(key) == editionContainers_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-43))); // fnfErr
+                return true;
+            }
+            uint32_t refH = mem_.newHandle(16, true);
+            OpenEditionHandle oh;
+            oh.refNum = refH;
+            oh.key = key;
+            oh.forWrite = false;
+            oh.sectionHandle = secH;
+            openEditions_[refH & 0x00FFFFFFu] = std::move(oh);
+            if (refOut && refOut + 4u <= RAM_SIZE) mem_.write32(refOut, refH);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x14u: { // OpenNewEdition(publisherSectionH:4, fdCreator:4, pubDoc:4, VAR refNum:4) -> OSErr(2) [0x0814]
+            uint32_t refOut  = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32(); // publisherSectionDocument
+            uint32_t creator = cpu_.pop32();
+            uint32_t secH    = cpu_.pop32() & 0x00FFFFFFu;
+            auto sit = editionSections_.find(secH);
+            if (sit == editionSections_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-454)));
+                return true;
+            }
+            std::string key = makeKey(sit->second.vRefNum, sit->second.parID, sit->second.fileName);
+            auto& cd = editionContainers_[key];
+            if (cd.crDate == 0) cd.crDate = macNow();
+            if (creator) cd.creator = creator;
+            if (cd.type == 0) cd.type = fourCC("edtp");
+            uint32_t refH = mem_.newHandle(16, true);
+            OpenEditionHandle oh;
+            oh.refNum = refH;
+            oh.key = key;
+            oh.forWrite = true;
+            oh.sectionHandle = secH;
+            openEditions_[refH & 0x00FFFFFFu] = std::move(oh);
+            if (refOut && refOut + 4u <= RAM_SIZE) mem_.write32(refOut, refH);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x16u: { // CloseEdition(whichEdition:4, successful:2) -> OSErr(2) [0x0316]
+            uint16_t okWord = cpu_.pop16();
+            uint32_t refH   = cpu_.pop32() & 0x00FFFFFFu;
+            bool successful = (okWord != 0);
+            auto it = openEditions_.find(refH);
+            if (it == openEditions_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-51))); // rfNumErr
+                return true;
+            }
+            if (it->second.forWrite && successful) {
+                auto& cd = editionContainers_[it->second.key];
+                cd.formats = std::move(it->second.stagedFormats);
+                cd.mdDate = macNow();
+                if (auto sit = editionSections_.find(it->second.sectionHandle); sit != editionSections_.end()) {
+                    sit->second.mdDate = cd.mdDate;
+                    if (uint32_t sp = mem_.derefHandle(sit->second.handle)) {
+                        mem_.write32(sp + 4, cd.mdDate);
+                    }
+                }
+            }
+            openEditions_.erase(it);
+            if (refH) mem_.disposeHandle(refH);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x18u: { // EditionHasFormat(whichEdition:4, whichFormat:4, VAR formatSize:4) -> OSErr(2) [0x0618]
+            uint32_t sizeOut = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t fmt     = cpu_.pop32();
+            uint32_t refH    = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = openEditions_.find(refH);
+            if (it == openEditions_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-51)));
+                return true;
+            }
+            const auto& mapRef = it->second.forWrite ? it->second.stagedFormats
+                                                     : editionContainers_[it->second.key].formats;
+            auto fit = mapRef.find(fmt);
+            if (fit == mapRef.end()) {
+                if (sizeOut && sizeOut + 4u <= RAM_SIZE) mem_.write32(sizeOut, 0);
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-460))); // noTypeErr
+                return true;
+            }
+            if (sizeOut && sizeOut + 4u <= RAM_SIZE) {
+                mem_.write32(sizeOut, static_cast<uint32_t>(fit->second.size()));
+            }
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x1Au: { // ReadEdition(whichEdition:4, whichFormat:4, buffPtr:4, VAR buffLen:4) -> OSErr(2) [0x081A]
+            uint32_t lenPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t buffPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t fmt     = cpu_.pop32();
+            uint32_t refH    = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = openEditions_.find(refH);
+            if (it == openEditions_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-51)));
+                return true;
+            }
+            auto cit = editionContainers_.find(it->second.key);
+            if (cit == editionContainers_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-43)));
+                return true;
+            }
+            auto fit = cit->second.formats.find(fmt);
+            if (fit == cit->second.formats.end()) {
+                if (lenPtr && lenPtr + 4u <= RAM_SIZE) mem_.write32(lenPtr, 0);
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-460)));
+                return true;
+            }
+            uint32_t req = (lenPtr && lenPtr + 4u <= RAM_SIZE) ? mem_.read32(lenPtr) : 0u;
+            uint32_t mark = it->second.marks[fmt];
+            uint32_t avail = (mark < fit->second.size())
+                ? static_cast<uint32_t>(fit->second.size() - mark) : 0u;
+            uint32_t toRead = std::min(req, avail);
+            if (toRead > 0 && buffPtr && buffPtr + toRead <= RAM_SIZE) {
+                mem_.writeBytes(buffPtr, fit->second.data() + mark, toRead);
+            }
+            it->second.marks[fmt] = mark + toRead;
+            if (lenPtr && lenPtr + 4u <= RAM_SIZE) mem_.write32(lenPtr, toRead);
+            int16_t err = (toRead < req) ? -39 /*eofErr*/ : 0;
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
+            return true;
+        }
+        case 0x1Cu: { // WriteEdition(whichEdition:4, whichFormat:4, buffPtr:4, buffLen:4) -> OSErr(2) [0x081C]
+            uint32_t len     = cpu_.pop32();
+            uint32_t buffPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t fmt     = cpu_.pop32();
+            uint32_t refH    = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = openEditions_.find(refH);
+            if (it == openEditions_.end() || !it->second.forWrite) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-51)));
+                return true;
+            }
+            auto& vec = it->second.stagedFormats[fmt];
+            uint32_t mark = it->second.marks[fmt];
+            uint32_t clamped = std::min<uint32_t>(len, 1024u * 1024u);
+            if (mark + clamped > vec.size()) vec.resize(mark + clamped);
+            if (clamped > 0 && buffPtr && buffPtr + clamped <= RAM_SIZE) {
+                mem_.readBytes(buffPtr, vec.data() + mark, clamped);
+            }
+            it->second.marks[fmt] = mark + clamped;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x1Eu: { // GetEditionFormatMark(whichEdition:4, whichFormat:4, VAR mark:4) -> OSErr(2) [0x061E]
+            uint32_t markOut = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t fmt     = cpu_.pop32();
+            uint32_t refH    = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = openEditions_.find(refH);
+            if (it == openEditions_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-51)));
+                return true;
+            }
+            if (markOut && markOut + 4u <= RAM_SIZE) mem_.write32(markOut, it->second.marks[fmt]);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x20u: { // SetEditionFormatMark(whichEdition:4, whichFormat:4, mark:4) -> OSErr(2) [0x0620]
+            uint32_t mark = cpu_.pop32();
+            uint32_t fmt  = cpu_.pop32();
+            uint32_t refH = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = openEditions_.find(refH);
+            if (it == openEditions_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-51)));
+                return true;
+            }
+            it->second.marks[fmt] = mark;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x22u: { // GetEditionInfo(sectionH:4, VAR editionInfo:4) -> OSErr(2) [0x0422]
+            uint32_t infoOut = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t secH    = cpu_.pop32() & 0x00FFFFFFu;
+            auto sit = editionSections_.find(secH);
+            if (sit == editionSections_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-454)));
+                return true;
+            }
+            std::string key = makeKey(sit->second.vRefNum, sit->second.parID, sit->second.fileName);
+            auto cit = editionContainers_.find(key);
+            if (infoOut && infoOut + 88u <= RAM_SIZE) {
+                uint32_t crDate  = (cit != editionContainers_.end()) ? cit->second.crDate : sit->second.mdDate;
+                uint32_t mdDate  = (cit != editionContainers_.end()) ? cit->second.mdDate : sit->second.mdDate;
+                uint32_t creator = (cit != editionContainers_.end()) ? cit->second.creator : fourCC("ttxt");
+                uint32_t type    = (cit != editionContainers_.end()) ? cit->second.type : fourCC("edtp");
+                mem_.write32(infoOut + 0, crDate);
+                mem_.write32(infoOut + 4, mdDate);
+                mem_.write32(infoOut + 8, creator);
+                mem_.write32(infoOut + 12, type);
+                mem_.write16(infoOut + 16, static_cast<uint16_t>(sit->second.vRefNum));
+                mem_.write32(infoOut + 18, static_cast<uint32_t>(sit->second.parID));
+                mem_.writePString(infoOut + 22, sit->second.fileName);
+            }
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x32u: { // NewSubscriberDialog(VAR reply:4) -> OSErr(2) [0x0232]
+            uint32_t replyPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (replyPtr && replyPtr + 2u <= RAM_SIZE) {
+                mem_.write8(replyPtr + 0, 1); // canceled = true
+            }
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x36u: { // NewPublisherDialog(VAR reply:4) -> OSErr(2) [0x0236]
+            uint32_t replyPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (replyPtr && replyPtr + 2u <= RAM_SIZE) {
+                mem_.write8(replyPtr + 0, 1); // canceled = true
+                mem_.write8(replyPtr + 1, 0); // replacing = false
+            }
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x3Au: { // SectionOptionsDialog(VAR reply:4) -> OSErr(2) [0x023A]
+            uint32_t replyPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (replyPtr && replyPtr + 10u <= RAM_SIZE) {
+                mem_.write8(replyPtr + 0, 1); // canceled = true
+                mem_.write8(replyPtr + 1, 0); // changed = false
+                mem_.write32(replyPtr + 6, 0); // action = 0
+            }
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        default: {
+            uint32_t paramWords = (sel >> 8) & 0xFFu;
+            cpu_.a[7] += paramWords * 2u;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+    }
+}
+
+bool Toolbox::handleMovieToolbox() {
+    // Mac OS 7.5.5 QuickTime Movie Toolbox (_MovieToolbox / 0xAAAA)
+    // Selector in D0.W
+    uint16_t sel = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+    auto setErr = [&](int16_t e) {
+        moviesLastErr_ = e;
+        if (e != 0 && moviesStickyErr_ == 0) moviesStickyErr_ = e;
+    };
+    auto findMovie = [&](uint32_t id) -> HLEMovie* {
+        auto it = movies_.find(id);
+        return (it != movies_.end()) ? &it->second : nullptr;
+    };
+
+    switch (sel) {
+        case 0x0001u: { // EnterMovies() -> OSErr(2)
+            moviesEntered_ = true;
+            setErr(0);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0002u: { // ExitMovies()
+            moviesEntered_ = false;
+            movies_.clear();
+            openMovieFiles_.clear();
+            setErr(0);
+            return true;
+        }
+        case 0x0003u: // GetMoviesError() -> OSErr(2)
+        case 0x00F5u: {
+            int16_t e = moviesLastErr_;
+            moviesLastErr_ = 0;
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(e));
+            return true;
+        }
+        case 0x0004u: // GetMoviesStickyError() -> OSErr(2)
+        case 0x00F6u: {
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(moviesStickyErr_));
+            return true;
+        }
+        case 0x0005u: { // MoviesTask(theMovie:4, maxMilliSecToUse:4)
+            cpu_.pop32(); // maxMilliSecToUse
+            uint32_t mid = cpu_.pop32();
+            auto advanceMovie = [&](HLEMovie& mv) {
+                if (!mv.playing || mv.done) return;
+                uint32_t dtTicks = (ticks_ > mv.lastTaskTick) ? (ticks_ - mv.lastTaskTick) : 1u;
+                mv.lastTaskTick = ticks_;
+                int32_t step = std::max<int32_t>(1, static_cast<int32_t>((static_cast<int64_t>(dtTicks) * mv.timeScale) / 60));
+                mv.timeValue += step;
+                if (mv.timeValue >= mv.duration) {
+                    mv.timeValue = mv.duration;
+                    mv.playing = false;
+                    mv.done = true;
+                }
+            };
+            if (mid == 0) {
+                for (auto& kv : movies_) advanceMovie(kv.second);
+            } else if (auto* mv = findMovie(mid)) {
+                advanceMovie(*mv);
+            }
+            setErr(0);
+            return true;
+        }
+        case 0x0006u: { // PrerollMovie(theMovie:4, time:4, Rate:4) -> OSErr(2)
+            cpu_.pop32(); // Rate
+            int32_t t = static_cast<int32_t>(cpu_.pop32());
+            uint32_t mid = cpu_.pop32();
+            if (auto* mv = findMovie(mid)) {
+                mv->timeValue = std::clamp<int32_t>(t, 0, mv->duration);
+                mv->done = (mv->timeValue >= mv->duration);
+                setErr(0);
+                mem_.write16(cpu_.a[7], 0);
+            } else {
+                setErr(-2010); // invalidMovie
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-2010)));
+            }
+            return true;
+        }
+        case 0x000Bu: { // StartMovie(theMovie:4)
+            uint32_t mid = cpu_.pop32();
+            if (auto* mv = findMovie(mid)) {
+                if (mv->timeValue >= mv->duration) mv->timeValue = 0;
+                mv->playing = true;
+                mv->done = false;
+                mv->lastTaskTick = ticks_;
+                setErr(0);
+            } else {
+                setErr(-2010);
+            }
+            return true;
+        }
+        case 0x000Cu: { // StopMovie(theMovie:4)
+            uint32_t mid = cpu_.pop32();
+            if (auto* mv = findMovie(mid)) {
+                mv->playing = false;
+                setErr(0);
+            } else {
+                setErr(-2010);
+            }
+            return true;
+        }
+        case 0x000Du: { // GoToBeginningOfMovie(theMovie:4)
+            uint32_t mid = cpu_.pop32();
+            if (auto* mv = findMovie(mid)) {
+                mv->timeValue = 0;
+                mv->done = false;
+                setErr(0);
+            } else {
+                setErr(-2010);
+            }
+            return true;
+        }
+        case 0x000Eu: { // GoToEndOfMovie(theMovie:4)
+            uint32_t mid = cpu_.pop32();
+            if (auto* mv = findMovie(mid)) {
+                mv->timeValue = mv->duration;
+                mv->playing = false;
+                mv->done = true;
+                setErr(0);
+            } else {
+                setErr(-2010);
+            }
+            return true;
+        }
+        case 0x0015u: { // SetMovieGWorld(theMovie:4, port:4, gdh:4)
+            uint32_t gdh  = cpu_.pop32();
+            uint32_t port = cpu_.pop32();
+            uint32_t mid  = cpu_.pop32();
+            if (auto* mv = findMovie(mid)) {
+                mv->gworld = port;
+                mv->gdHandle = gdh;
+                setErr(0);
+            } else {
+                setErr(-2010);
+            }
+            return true;
+        }
+        case 0x0016u: { // GetMovieGWorld(theMovie:4, VAR port:4, VAR gdh:4)
+            uint32_t gdhOut  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t portOut = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t mid     = cpu_.pop32();
+            if (auto* mv = findMovie(mid)) {
+                if (portOut && portOut + 4u <= RAM_SIZE) mem_.write32(portOut, mv->gworld);
+                if (gdhOut && gdhOut + 4u <= RAM_SIZE)   mem_.write32(gdhOut, mv->gdHandle);
+                setErr(0);
+            } else {
+                if (portOut && portOut + 4u <= RAM_SIZE) mem_.write32(portOut, 0);
+                if (gdhOut && gdhOut + 4u <= RAM_SIZE)   mem_.write32(gdhOut, 0);
+                setErr(-2010);
+            }
+            return true;
+        }
+        case 0x0017u: { // UpdateMovie(theMovie:4) -> OSErr(2)
+            uint32_t mid = cpu_.pop32();
+            if (findMovie(mid)) {
+                setErr(0);
+                mem_.write16(cpu_.a[7], 0);
+            } else {
+                setErr(-2010);
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-2010)));
+            }
+            return true;
+        }
+        case 0x0023u: { // DisposeMovie(theMovie:4)
+            uint32_t mid = cpu_.pop32();
+            movies_.erase(mid);
+            setErr(0);
+            return true;
+        }
+        case 0x0026u: { // GetMovieDuration(theMovie:4) -> TimeValue(4)
+            uint32_t mid = cpu_.pop32();
+            int32_t dur = 0;
+            if (auto* mv = findMovie(mid)) { dur = mv->duration; setErr(0); }
+            else setErr(-2010);
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(dur));
+            return true;
+        }
+        case 0x0029u: { // GetMovieTimeScale(theMovie:4) -> TimeScale(4)
+            uint32_t mid = cpu_.pop32();
+            int32_t ts = 600;
+            if (auto* mv = findMovie(mid)) { ts = mv->timeScale; setErr(0); }
+            else setErr(-2010);
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(ts));
+            return true;
+        }
+        case 0x002Bu: { // GetMovieTime(theMovie:4, currentTimePtr:4) -> TimeValue(4)
+            uint32_t trPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t mid   = cpu_.pop32();
+            int32_t tv = 0;
+            if (auto* mv = findMovie(mid)) {
+                tv = mv->timeValue;
+                if (trPtr && trPtr + 16u <= RAM_SIZE) {
+                    // TimeRecord: value(CompTimeValue:8), scale(4), base(4)
+                    mem_.write32(trPtr + 0, 0);
+                    mem_.write32(trPtr + 4, static_cast<uint32_t>(mv->timeValue));
+                    mem_.write32(trPtr + 8, static_cast<uint32_t>(mv->timeScale));
+                    mem_.write32(trPtr + 12, 0);
+                }
+                setErr(0);
+            } else {
+                setErr(-2010);
+            }
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(tv));
+            return true;
+        }
+        case 0x002Cu: { // SetMovieTimeValue(theMovie:4, newtime:4)
+            int32_t newTime = static_cast<int32_t>(cpu_.pop32());
+            uint32_t mid    = cpu_.pop32();
+            if (auto* mv = findMovie(mid)) {
+                mv->timeValue = std::clamp<int32_t>(newTime, 0, mv->duration);
+                mv->done = (mv->timeValue >= mv->duration);
+                setErr(0);
+            } else {
+                setErr(-2010);
+            }
+            return true;
+        }
+        case 0x002Eu: { // GetMovieTimeValue(theMovie:4) -> TimeValue(4)
+            uint32_t mid = cpu_.pop32();
+            int32_t tv = 0;
+            if (auto* mv = findMovie(mid)) { tv = mv->timeValue; setErr(0); }
+            else setErr(-2010);
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(tv));
+            return true;
+        }
+        case 0x0037u: { // SetMovieVolume(theMovie:4, volume:2)
+            int16_t vol  = static_cast<int16_t>(cpu_.pop16());
+            uint32_t mid = cpu_.pop32();
+            if (auto* mv = findMovie(mid)) { mv->volume = vol; setErr(0); }
+            else setErr(-2010);
+            return true;
+        }
+        case 0x0038u: { // GetMovieVolume(theMovie:4) -> int16(2)
+            uint32_t mid = cpu_.pop32();
+            int16_t vol = 0x0100;
+            if (auto* mv = findMovie(mid)) { vol = mv->volume; setErr(0); }
+            else setErr(-2010);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(vol));
+            return true;
+        }
+        case 0x00DDu: { // IsMovieDone(theMovie:4) -> Boolean(2)
+            uint32_t mid = cpu_.pop32();
+            bool done = true;
+            if (auto* mv = findMovie(mid)) { done = mv->done; setErr(0); }
+            else setErr(-2010);
+            mem_.write16(cpu_.a[7], done ? 0x0100u : 0x0000u);
+            return true;
+        }
+        case 0x00F0u: { // NewMovieFromFile(VAR theMovie:4, resRefNum:2, VAR resId:4, resName:4, newMovieFlags:2, VAR dataRefWasChanged:4) -> OSErr(2)
+            uint32_t changedPtr = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop16(); // newMovieFlags
+            uint32_t namePtr    = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t resIdPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t  refNum     = static_cast<int16_t>(cpu_.pop16());
+            uint32_t movieOut   = cpu_.pop32() & 0x00FFFFFFu;
+            if (openMovieFiles_.find(refNum) == openMovieFiles_.end()) {
+                if (movieOut && movieOut + 4u <= RAM_SIZE) mem_.write32(movieOut, 0);
+                setErr(-43); // fnfErr
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-43)));
+                return true;
+            }
+            HLEMovie mv;
+            mv.id = nextMovieId_++;
+            mv.gworld = currentPort_;
+            mv.lastTaskTick = ticks_;
+            uint32_t id = mv.id;
+            movies_[id] = mv;
+            if (movieOut && movieOut + 4u <= RAM_SIZE) mem_.write32(movieOut, id);
+            if (resIdPtr && resIdPtr + 2u <= RAM_SIZE) mem_.write16(resIdPtr, 128);
+            if (namePtr && namePtr < RAM_SIZE) mem_.writePString(namePtr, openMovieFiles_[refNum]);
+            if (changedPtr && changedPtr < RAM_SIZE) mem_.write8(changedPtr, 0);
+            setErr(0);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x00F9u: { // GetMovieBox(theMovie:4, VAR boxRect:4)
+            uint32_t rectOut = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t mid     = cpu_.pop32();
+            if (auto* mv = findMovie(mid)) {
+                if (rectOut && rectOut + 8u <= RAM_SIZE) mem_.writeRect(rectOut, mv->box);
+                setErr(0);
+            } else {
+                setErr(-2010);
+            }
+            return true;
+        }
+        case 0x00FAu: { // SetMovieBox(theMovie:4, boxRect:4)
+            uint32_t rectPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t mid     = cpu_.pop32();
+            if (auto* mv = findMovie(mid)) {
+                if (rectPtr && rectPtr + 8u <= RAM_SIZE) mv->box = mem_.readRect(rectPtr);
+                setErr(0);
+            } else {
+                setErr(-2010);
+            }
+            return true;
+        }
+        case 0x0187u: { // NewMovie(flags:4) -> Movie(4)
+            cpu_.pop32(); // flags
+            HLEMovie mv;
+            mv.id = nextMovieId_++;
+            mv.gworld = currentPort_;
+            mv.lastTaskTick = ticks_;
+            uint32_t id = mv.id;
+            movies_[id] = mv;
+            setErr(0);
+            mem_.write32(cpu_.a[7], id);
+            return true;
+        }
+        case 0x0192u: { // OpenMovieFile(fileSpec:4, VAR resRefNum:4, permission:2) -> OSErr(2)
+            cpu_.pop16(); // permission
+            uint32_t refOut  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t specPtr = cpu_.pop32() & 0x00FFFFFFu;
+            std::string name = (specPtr && specPtr + 7u <= RAM_SIZE) ? mem_.readPString(specPtr + 6) : "Movie";
+            if (name.empty()) name = "Movie";
+            int16_t ref = nextMovieFileRef_++;
+            openMovieFiles_[ref] = name;
+            if (refOut && refOut + 2u <= RAM_SIZE) mem_.write16(refOut, static_cast<uint16_t>(ref));
+            setErr(0);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0193u: { // CloseMovieFile(resRefNum:2) -> OSErr(2)
+            int16_t ref = static_cast<int16_t>(cpu_.pop16());
+            auto it = openMovieFiles_.find(ref);
+            if (it == openMovieFiles_.end()) {
+                setErr(-51);
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-51)));
+                return true;
+            }
+            openMovieFiles_.erase(it);
+            setErr(0);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x00CBu: { // ClearMoviesStickyError()
+            moviesStickyErr_ = 0;
+            return true;
+        }
+        default:
+            setErr(0);
+            return true;
+    }
+}
+
+bool Toolbox::handleThreadDispatch() {
+    // Mac OS 7.5.5 Threads Manager (_ThreadDispatch / 0xABF2)
+    // D0.W = (paramWords << 8) | lowSelector
+    // ThreadIDs: 0=kNoThreadID, 1=kCurrentThreadID, 2=kApplicationThreadID
+    // States: 0=kReadyThreadState, 1=kStoppedThreadState, 2=kRunningThreadState
+    uint16_t sel = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+    uint8_t lowSel = static_cast<uint8_t>(sel & 0xFFu);
+
+    auto resolveTid = [&](uint32_t tid) -> uint32_t {
+        return (tid == 1u) ? currentThreadId_ : tid;
+    };
+
+    switch (lowSel) {
+        case 0x01u: { // CreateThreadPool(threadStyle:4, numToCreate:2, stackSize:4) -> OSErr(2) [0x0501]
+            cpu_.pop32(); // stackSize
+            int16_t num = static_cast<int16_t>(cpu_.pop16());
+            cpu_.pop32(); // threadStyle
+            if (num > 0) threadPoolCount_ += static_cast<uint32_t>(num);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x02u: { // GetFreeThreadCount(threadStyle:4, VAR freeCount:4) -> OSErr(2) [0x0402]
+            uint32_t outP = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32(); // threadStyle
+            if (outP && outP + 2u <= RAM_SIZE) {
+                mem_.write16(outP, static_cast<uint16_t>(std::min<uint32_t>(threadPoolCount_, 32767u)));
+            }
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x03u: { // NewThread(style:4, entry:4, param:4, stackSize:4, options:4, threadResult:4, VAR threadMade:4) -> OSErr(2) [0x0E03]
+            uint32_t madeOut  = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32(); // threadResult
+            uint32_t options  = cpu_.pop32();
+            uint32_t stackSz  = cpu_.pop32();
+            uint32_t param    = cpu_.pop32();
+            uint32_t entry    = cpu_.pop32();
+            uint32_t style    = cpu_.pop32();
+            MacThreadRecord rec;
+            rec.id = nextThreadId_++;
+            rec.style = style ? style : 1u;
+            rec.entry = entry;
+            rec.param = param;
+            rec.stackSize = stackSz ? stackSz : 16384u;
+            rec.state = (options & 1u /*kNewSuspend*/) ? 1u /*kStoppedThreadState*/ : 0u /*kReadyThreadState*/;
+            uint32_t tid = rec.id;
+            threads_[tid] = rec;
+            if (threadPoolCount_ > 0) threadPoolCount_--;
+            if (madeOut && madeOut + 4u <= RAM_SIZE) mem_.write32(madeOut, tid);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x04u: { // DisposeThread(threadToDump:4, threadResult:4, recycleThread:2) -> OSErr(2) [0x0504]
+            uint16_t recycle = cpu_.pop16();
+            cpu_.pop32(); // threadResult
+            uint32_t tid = resolveTid(cpu_.pop32());
+            if (tid == 2u) {
+                // Cannot dispose the main application thread
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-617))); // threadTooManyReqsErr / bad thread
+                return true;
+            }
+            auto it = threads_.find(tid);
+            if (it == threads_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-618))); // threadNotFoundErr
+                return true;
+            }
+            threads_.erase(it);
+            if (recycle != 0) threadPoolCount_++;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x05u: { // YieldToThread(suggestedThread:4) / YieldToAnyThread(0) -> OSErr(2) [0x0205]
+            uint32_t suggested = cpu_.pop32();
+            if (suggested != 0u && suggested != 1u && suggested != 2u &&
+                threads_.find(suggested) == threads_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-618))); // threadNotFoundErr
+                return true;
+            }
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x06u: { // GetCurrentThread(VAR currentThreadID:4) -> OSErr(2) [0x0206]
+            uint32_t outP = cpu_.pop32() & 0x00FFFFFFu;
+            if (outP && outP + 4u <= RAM_SIZE) mem_.write32(outP, currentThreadId_);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x07u: { // GetThreadState(threadToGet:4, VAR threadState:4) -> OSErr(2) [0x0407]
+            uint32_t outP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t tid  = resolveTid(cpu_.pop32());
+            auto it = threads_.find(tid);
+            if (it == threads_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-618)));
+                return true;
+            }
+            if (outP && outP + 2u <= RAM_SIZE) mem_.write16(outP, it->second.state);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x08u: { // SetThreadState(threadToSet:4, newState:2, suggestedThread:4) -> OSErr(2) [0x0508]
+            cpu_.pop32(); // suggestedThread
+            uint16_t newState = cpu_.pop16();
+            uint32_t tid      = resolveTid(cpu_.pop32());
+            auto it = threads_.find(tid);
+            if (it == threads_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-618)));
+                return true;
+            }
+            it->second.state = newState;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0Bu: { // ThreadBeginCritical() -> OSErr(2) [0x000B]
+            threadCriticalDepth_++;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0Cu: { // ThreadEndCritical() -> OSErr(2) [0x000C]
+            if (threadCriticalDepth_ > 0) threadCriticalDepth_--;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x12u: { // SetThreadStateEndCritical(threadToSet:4, newState:2, suggestedThread:4) -> OSErr(2) [0x0512]
+            cpu_.pop32(); // suggestedThread
+            uint16_t newState = cpu_.pop16();
+            uint32_t tid      = resolveTid(cpu_.pop32());
+            if (threadCriticalDepth_ > 0) threadCriticalDepth_--;
+            auto it = threads_.find(tid);
+            if (it == threads_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-618)));
+                return true;
+            }
+            it->second.state = newState;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x13u: { // GetDefaultThreadStackSize(threadStyle:4, VAR stackSize:4) -> OSErr(2) [0x0413]
+            uint32_t outP = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32(); // threadStyle
+            if (outP && outP + 4u <= RAM_SIZE) mem_.write32(outP, 16384u);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x14u: { // ThreadCurrentStackSpace(thread:4, VAR freeStack:4) -> OSErr(2) [0x0414]
+            uint32_t outP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t tid  = resolveTid(cpu_.pop32());
+            auto it = threads_.find(tid);
+            if (it == threads_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(static_cast<int16_t>(-618)));
+                return true;
+            }
+            if (outP && outP + 4u <= RAM_SIZE) mem_.write32(outP, it->second.stackSize);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        default: {
+            uint32_t paramWords = (sel >> 8) & 0xFFu;
+            cpu_.a[7] += paramWords * 2u;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+    }
+}
+
 bool Toolbox::handleScriptUtil() {
     // _ScriptUtil (0xA8B5): 32-bit selector popped from stack;
     // bits 16..21 = legacy paramBytes, bit 30 (0x40000000) = extra explicit ScriptCode(2) on stack!
@@ -13306,10 +14763,16 @@ void Toolbox::callUserItemProc(uint32_t procAddr, uint32_t dlgPtr, int16_t itemN
     if (currentPort_) syncQuickDrawFromPort(currentPort_);
 }
 
-void Toolbox::callMenuDefProc(uint32_t procAddr, int16_t msg, uint32_t menuH,
+bool Toolbox::callMenuDefProc(uint32_t procAddr, int16_t msg, uint32_t menuH,
                               uint32_t rectPtr, uint32_t hitPt, uint32_t whichItemPtr) {
     procAddr &= 0x00FFFFFFu;
-    if (!procAddr || !mdefFinishTramp_ || mdefDepth_ > 0 || cpu_.halted) return;
+    if (procAddr < 0x000400u || procAddr + 2u > RAM_SIZE || mem_.read16(procAddr) == 0 ||
+        !mdefFinishTramp_ || mdefDepth_ > 0 || cpu_.halted) {
+        return false;
+    }
+    if (cpu_.a[7] < 0x000800u || cpu_.a[7] > RAM_SIZE - 64u) {
+        return false;
+    }
 
     uint32_t savedD[8], savedA[8];
     for (int i = 0; i < 8; ++i) { savedD[i] = cpu_.d[i]; savedA[i] = cpu_.a[i]; }
@@ -13317,8 +14780,16 @@ void Toolbox::callMenuDefProc(uint32_t procAddr, int16_t msg, uint32_t menuH,
     uint16_t savedSR = cpu_.sr;
     bool savedYield = cpu_.yieldRequested;
     bool savedIdle = idleYieldFrame_;
+    bool savedHalted = cpu_.halted;
+    std::string savedErr = cpu_.lastError;
     uint32_t savedTrampRet = trampolineReturnPC_;
     uint32_t savedPort = currentPort_;
+    uint32_t savedCurrentA5 = mem_.read32(lm::CurrentA5);
+    PortSurface savedSurf = qd_.targetSurface();
+    GrafState savedQD = qd_.state();
+
+    if (cpu_.a[5] == 0 && savedCurrentA5) cpu_.a[5] = savedCurrentA5;
+    if (cpu_.a[5]) mem_.write32(lm::CurrentA5, cpu_.a[5]);
 
     // MDEF draws in screen coordinates (WMgrPort / screenPort)
     currentPort_ = screenPort_;
@@ -13335,6 +14806,7 @@ void Toolbox::callMenuDefProc(uint32_t procAddr, int16_t msg, uint32_t menuH,
     cpu_.push32(mdefFinishTramp_);
     cpu_.pc = procAddr;
     cpu_.yieldRequested = false;
+    cpu_.lastError.clear();
     mdefDepth_++;
     mdefReturned_ = false;
 
@@ -13345,16 +14817,23 @@ void Toolbox::callMenuDefProc(uint32_t procAddr, int16_t msg, uint32_t menuH,
         if (ran == 0) break;
     }
 
+    bool ok = mdefReturned_ && !cpu_.halted && cpu_.lastError.empty();
     mdefDepth_--;
     for (int i = 0; i < 8; ++i) { cpu_.d[i] = savedD[i]; cpu_.a[i] = savedA[i]; }
     cpu_.pc = savedPC;
     cpu_.sr = savedSR;
     cpu_.yieldRequested = savedYield;
     idleYieldFrame_ = savedIdle;
+    cpu_.halted = savedHalted;
+    cpu_.lastError = savedErr;
     trampolineReturnPC_ = savedTrampRet;
+    mem_.write32(lm::CurrentA5, savedCurrentA5);
     currentPort_ = savedPort;
     if (qdGlobalsPtr_ && currentPort_) mem_.write32(qdGlobalsPtr_, currentPort_);
+    qd_.setTargetSurface(savedSurf);
+    qd_.state() = savedQD;
     if (currentPort_) syncQuickDrawFromPort(currentPort_);
+    return ok;
 }
 
 void Toolbox::callControlActionProc(uint32_t procAddr, uint32_t ctrlHandle, int16_t partCode, bool noArgs) {
@@ -14831,7 +16310,8 @@ int32_t Toolbox::callWindowDefProc(HLEWindow& w, int16_t message, uint32_t param
     if (okOut) *okOut = false;
     if (!w.wdefHandle || w.wdefFailed || !wdefFinishTramp_ || wdefDepth_ >= 4 || cpu_.halted) return 0;
     uint32_t codeAddr = mem_.derefHandle(w.wdefHandle) & 0x00FFFFFFu;
-    if (codeAddr < 0x000400u || codeAddr >= RAM_SIZE || mem_.read16(codeAddr) == 0) {
+    if (codeAddr < 0x000400u || codeAddr + 2u > RAM_SIZE || mem_.read16(codeAddr) == 0 ||
+        cpu_.a[7] < 0x000800u || cpu_.a[7] > RAM_SIZE - 64u) {
         w.wdefFailed = true;
         return 0;
     }
@@ -14848,8 +16328,12 @@ int32_t Toolbox::callWindowDefProc(HLEWindow& w, int16_t message, uint32_t param
     std::string savedErr = cpu_.lastError;
     uint32_t savedTrampRet = trampolineReturnPC_;
     uint32_t savedPort = currentPort_;
+    uint32_t savedCurrentA5 = mem_.read32(lm::CurrentA5);
     PortSurface savedSurf = qd_.targetSurface();
     GrafState savedQD = qd_.state();
+
+    if (cpu_.a[5] == 0 && savedCurrentA5) cpu_.a[5] = savedCurrentA5;
+    if (cpu_.a[5]) mem_.write32(lm::CurrentA5, cpu_.a[5]);
 
     if (screenPort_) {
         mem_.write32(0x09DE, screenPort_); // lm::WMgrPort
@@ -14900,6 +16384,7 @@ int32_t Toolbox::callWindowDefProc(HLEWindow& w, int16_t message, uint32_t param
     cpu_.halted = savedHalted;
     cpu_.lastError = savedErr;
     trampolineReturnPC_ = savedTrampRet;
+    mem_.write32(lm::CurrentA5, savedCurrentA5);
     currentPort_ = savedPort;
     if (qdGlobalsPtr_ && currentPort_) mem_.write32(qdGlobalsPtr_, currentPort_);
     qd_.setTargetSurface(savedSurf);

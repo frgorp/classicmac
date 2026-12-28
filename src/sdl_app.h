@@ -426,6 +426,18 @@ private:
     bool ppcUserTraceOverride_ = false;
     bool ppcAutoTraceActive_ = false;
 
+    // 68000 Debugger breakpoints, watchpoints & previous-step register snapshot for amber diff highlighting
+    char m68kBpAddrHex_[32] = "";
+    char m68kWpAddrHex_[32] = "";
+    bool m68kPrevValid_ = false;
+    std::array<uint32_t, 8> m68kPrevD_{};
+    std::array<uint32_t, 8> m68kPrevA_{};
+    uint32_t m68kPrevPc_  = 0;
+    uint16_t m68kPrevSr_  = 0;
+    uint32_t m68kPrevUsp_ = 0;
+    uint32_t m68kPrevSsp_ = 0;
+    void snapshot68kDbgRegs();
+
     // PowerPC Debugger previous-step register snapshot for changed-register amber highlighting
     bool ppcPrevValid_ = false;
     std::array<uint32_t, 32> ppcPrevGpr_{};

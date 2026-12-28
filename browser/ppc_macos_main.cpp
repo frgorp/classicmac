@@ -26,6 +26,14 @@
 #include <Memory.h>
 #include <Scrap.h>
 #include <ToolUtils.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
 #if defined(__has_include)
 #  if __has_include(<StandardFile.h>) && __has_include(<Files.h>)
 #    include <Files.h>
@@ -58,7 +66,23 @@ static inline void StandardPutFile(ConstStr255Param, ConstStr255Param, StandardF
 static inline short FSpCreate(const FSSpec*, unsigned long, unsigned long, short) { return 0; }
 static inline short FSpOpenDF(const FSSpec*, signed char, short*) { return -43; }
 static inline short FSWrite(short, long*, const void*) { return 0; }
+static inline short FSRead(short, long*, void*) { return -39; }
+static inline short SetEOF(short, long) { return 0; }
 static inline short FSClose(short) { return 0; }
+static inline short FSMakeFSSpec(short vRefNum, long dirID, ConstStr255Param fileName, FSSpec* spec) {
+    if (!spec) return -50;
+    spec->vRefNum = vRefNum;
+    spec->parID = dirID;
+    if (fileName) {
+        std::memcpy(spec->name, fileName, static_cast<size_t>(fileName[0]) + 1u);
+    } else {
+        spec->name[0] = 0;
+    }
+    return 0;
+}
+#  ifndef fsRdPerm
+#    define fsRdPerm 1
+#  endif
 #  ifndef fsWrPerm
 #    define fsWrPerm 2
 #  endif
@@ -130,7 +154,7 @@ static ClassicMenus setupClassicMenus() {
     copyStrToPStr("Debug",     tDebug);
 
     MenuHandle mFile = NewMenu(kMenuFile, tFile);
-    addMenuStr(mFile, "Open Location.../L;Save Page As HTML.../S;Reload/R;(-;Quit/Q");
+    addMenuStr(mFile, "New Tab/T;Close Tab/W;Next Tab/];Prev Tab/[;(-;Open Location.../L;Save Page As HTML.../S;Reload/R;(-;Quit/Q");
     InsertMenu(mFile, 0);
 
     MenuHandle mEdit = NewMenu(kMenuEdit, tEdit);
@@ -142,7 +166,7 @@ static ClassicMenus setupClassicMenus() {
     InsertMenu(mView, 0);
 
     MenuHandle mGo = NewMenu(kMenuGo, tGo);
-    addMenuStr(mGo, "Back/[;Forward/];Home/H;(-;About MacWeb");
+    addMenuStr(mGo, "Back;Forward;Home/H;Set Home Page to Current;(-;About MacWeb");
     InsertMenu(mGo, 0);
 
     MenuHandle mBook = NewMenu(kMenuBookmarks, tBook);
@@ -153,7 +177,7 @@ static ClassicMenus setupClassicMenus() {
     InsertMenu(mHistory, 0);
 
     MenuHandle mDebug = NewMenu(kMenuDebug, tDebug);
-    addMenuStr(mDebug, "DevTools Console (about:console)/K;Toggle JavaScript;Clear Console;(-;UA: Classic Mac PPC;UA: Classic Mac 68k");
+    addMenuStr(mDebug, "DevTools Console (about:console)/K;Toggle JavaScript;Clear Console;Save Preferences;(-;UA: Classic Mac PPC;UA: Classic Mac 68k");
     InsertMenu(mDebug, 0);
 
     DrawMenuBar();
@@ -215,6 +239,85 @@ static void blitBufferToWindow(WindowPtr win, GWorldPtr gw,
     UnlockPixels(pm);
 }
 
+struct MacWebPrefs {
+    std::string homeUrl = "about:home";
+    bool jsEnabled = true;
+    std::string uaTag = "PPC";
+    float zoomLevel = 1.0f;
+};
+
+static void applyUserAgentByTag(const std::string& uaTag) {
+    if (uaTag == "68k") {
+        mac::HttpClient::setUserAgent("MacWeb/7.5.5 (Macintosh; 68K; Mac OS 7.5.5) litehtml+QuickJS");
+    } else {
+        mac::HttpClient::setUserAgent("MacWeb/7.5.5 (Macintosh; PPC; Mac OS 7.5.5) litehtml+QuickJS");
+    }
+}
+
+static bool loadClassicPrefs(MacWebPrefs& prefs) {
+    Str255 prefName;
+    copyStrToPStr("MacWeb Preferences", prefName);
+    FSSpec spec{};
+    FSMakeFSSpec(0, 0, prefName, &spec);
+    short refNum = 0;
+    if (FSpOpenDF(&spec, fsRdPerm, &refNum) != 0) return false;
+    char buf[2048];
+    long count = static_cast<long>(sizeof(buf) - 1);
+    short err = FSRead(refNum, &count, buf);
+    FSClose(refNum);
+    if ((err != 0 && err != -39 /* eofErr */) || count <= 0) return false;
+    buf[count] = '\0';
+    std::string data(buf, static_cast<size_t>(count));
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t nl = data.find('\n', pos);
+        if (nl == std::string::npos) nl = data.size();
+        std::string line = data.substr(pos, nl - pos);
+        pos = nl + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq);
+        std::string v = line.substr(eq + 1);
+        if (k == "home" && !v.empty()) prefs.homeUrl = v;
+        else if (k == "js") prefs.jsEnabled = (v != "0" && v != "false");
+        else if (k == "ua" && (v == "PPC" || v == "68k")) prefs.uaTag = v;
+        else if (k == "zoom") {
+            float z = static_cast<float>(std::atof(v.c_str()));
+            if (z >= 0.5f && z <= 2.0f) prefs.zoomLevel = z;
+        }
+    }
+    return true;
+}
+
+static void saveClassicPrefs(const MacWebPrefs& prefs) {
+    Str255 prefName;
+    copyStrToPStr("MacWeb Preferences", prefName);
+    FSSpec spec{};
+    FSMakeFSSpec(0, 0, prefName, &spec);
+    FSpCreate(&spec, 0x4D574542UL /* 'MWEB' */, 0x50524546UL /* 'PREF' */, 0);
+    short refNum = 0;
+    if (FSpOpenDF(&spec, fsWrPerm, &refNum) == 0) {
+        char zbuf[24];
+        std::snprintf(zbuf, sizeof(zbuf), "%.2f", static_cast<double>(prefs.zoomLevel));
+        std::string body = "home=" + prefs.homeUrl + "\n"
+                         + "js=" + (prefs.jsEnabled ? "1" : "0") + "\n"
+                         + "ua=" + prefs.uaTag + "\n"
+                         + "zoom=" + zbuf + "\n";
+        SetEOF(refNum, 0);
+        long count = static_cast<long>(body.size());
+        FSWrite(refNum, &count, body.data());
+        FSClose(refNum);
+    }
+}
+
+struct BrowserTab {
+    std::string url = "about:home";
+    std::string title = "Home";
+    int scrollY = 0;
+    float zoom = 1.0f;
+};
+
 static void savePageHtmlViaStandardPutFile(const mac::WebEngine& web) {
     const std::string& html = web.pageHtml();
     if (html.empty()) return;
@@ -255,8 +358,13 @@ int main() {
     emuQd.setColorMode(true);
     emuQd.setHiResMode(true);
 
+    MacWebPrefs prefs;
+    loadClassicPrefs(prefs);
+    applyUserAgentByTag(prefs.uaTag);
+
     mac::WebEngine web(emuQd);
-    web.navigate("about:home", true);
+    web.setJsEnabled(prefs.jsEnabled);
+    web.navigate(prefs.homeUrl, true);
 
     short winW = 720;
     short winH = 520;
@@ -333,9 +441,13 @@ int main() {
         }
     };
 
-    std::string uaShortTag = "PPC";
+    std::string uaShortTag = prefs.uaTag;
     int loadAnimPhase = 0;
-    float zoomLevel = 1.0f;
+    float zoomLevel = prefs.zoomLevel;
+
+    std::vector<BrowserTab> tabs;
+    tabs.push_back({web.currentUrl(), web.pageTitle().empty() ? "Home" : web.pageTitle(), 0, zoomLevel});
+    int activeTab = 0;
 
     std::vector<std::string> visitedHistory;
     auto recordHistory = [&]() {
@@ -358,7 +470,9 @@ int main() {
     };
     recordHistory();
 
-    const short basePageTop = 56;
+    const short tabBarTop = 54;
+    const short tabBarH = 22;
+    const short basePageTop = static_cast<short>(tabBarTop + tabBarH);
     const short findBarH = 24;
     const short statusH = 18;
     short pageTop = basePageTop;
@@ -390,13 +504,14 @@ int main() {
         rUrl = {34, 42, 48, static_cast<short>(winW - 64)};
         (*teUrl)->destRect = rUrl;
         (*teUrl)->viewRect = rUrl;
+        short findTop = static_cast<short>(basePageTop + 3);
         short findRight = static_cast<short>(std::clamp<int>(winW - 180, 140, 280));
-        rFind = {59, 42, 73, findRight};
+        rFind = {static_cast<short>(findTop + 2), 42, static_cast<short>(findTop + 16), findRight};
         (*teFind)->destRect = rFind;
         (*teFind)->viewRect = rFind;
-        rFindPrev  = {57, static_cast<short>(findRight + 6), 75, static_cast<short>(findRight + 30)};
-        rFindNext  = {57, static_cast<short>(findRight + 34), 75, static_cast<short>(findRight + 58)};
-        rFindClose = {57, static_cast<short>(winW - 28), 75, static_cast<short>(winW - 8)};
+        rFindPrev  = {findTop, static_cast<short>(findRight + 6), static_cast<short>(findTop + 18), static_cast<short>(findRight + 30)};
+        rFindNext  = {findTop, static_cast<short>(findRight + 34), static_cast<short>(findTop + 18), static_cast<short>(findRight + 58)};
+        rFindClose = {findTop, static_cast<short>(winW - 28), static_cast<short>(findTop + 18), static_cast<short>(winW - 8)};
         recreateGWorld();
         InvalRect(&win->portRect);
     };
@@ -408,11 +523,85 @@ int main() {
         updateLayout();
     };
 
+    auto syncCurrentTabMeta = [&]() {
+        if (activeTab >= 0 && activeTab < static_cast<int>(tabs.size())) {
+            tabs[static_cast<size_t>(activeTab)].url = web.currentUrl();
+            std::string t = web.pageTitle();
+            if (t.empty()) t = web.currentUrl();
+            tabs[static_cast<size_t>(activeTab)].title = t;
+            tabs[static_cast<size_t>(activeTab)].scrollY = web.scrollY();
+            tabs[static_cast<size_t>(activeTab)].zoom = zoomLevel;
+        }
+    };
+
     auto syncUrlBar = [&]() {
         const std::string& u = web.currentUrl();
         TESetText(u.data(), static_cast<long>(u.size()), teUrl);
+        syncCurrentTabMeta();
         recordHistory();
         InvalRect(&rUrl);
+    };
+
+    auto switchToTab = [&](int idx) {
+        if (tabs.empty()) return;
+        idx = std::clamp(idx, 0, static_cast<int>(tabs.size()) - 1);
+        if (idx == activeTab) return;
+        syncCurrentTabMeta();
+        activeTab = idx;
+        const BrowserTab& dst = tabs[static_cast<size_t>(activeTab)];
+        zoomLevel = dst.zoom;
+        web.navigate(dst.url, false);
+        web.scrollTo(dst.scrollY);
+        syncUrlBar();
+    };
+
+    auto openNewTab = [&](const std::string& url) {
+        if (tabs.size() >= 8) return;
+        syncCurrentTabMeta();
+        tabs.push_back({url, "New Tab", 0, prefs.zoomLevel});
+        activeTab = static_cast<int>(tabs.size()) - 1;
+        zoomLevel = prefs.zoomLevel;
+        web.navigate(url, true);
+        syncUrlBar();
+    };
+
+    auto closeTabAt = [&](int idx) {
+        if (tabs.empty() || idx < 0 || idx >= static_cast<int>(tabs.size())) return;
+        if (tabs.size() == 1) {
+            tabs[0] = {prefs.homeUrl, "Home", 0, prefs.zoomLevel};
+            zoomLevel = prefs.zoomLevel;
+            web.navigate(prefs.homeUrl, true);
+            syncUrlBar();
+            return;
+        }
+        tabs.erase(tabs.begin() + idx);
+        if (activeTab >= static_cast<int>(tabs.size())) activeTab = static_cast<int>(tabs.size()) - 1;
+        else if (idx < activeTab) --activeTab;
+        const BrowserTab& dst = tabs[static_cast<size_t>(activeTab)];
+        zoomLevel = dst.zoom;
+        web.navigate(dst.url, false);
+        web.scrollTo(dst.scrollY);
+        syncUrlBar();
+    };
+
+    auto tabWidthPx = [&]() -> short {
+        int n = std::max(1, static_cast<int>(tabs.size()));
+        int avail = std::max(120, static_cast<int>(winW) - 34);
+        return static_cast<short>(std::clamp(avail / n, 72, 160));
+    };
+
+    auto tabRectAt = [&](int idx) -> Rect {
+        short tw = tabWidthPx();
+        short left = static_cast<short>(4 + idx * (tw + 2));
+        return {static_cast<short>(tabBarTop + 2), left,
+                static_cast<short>(tabBarTop + tabBarH), static_cast<short>(left + tw)};
+    };
+
+    auto newTabBtnRect = [&]() -> Rect {
+        short tw = tabWidthPx();
+        short left = static_cast<short>(4 + static_cast<int>(tabs.size()) * (tw + 2) + 2);
+        return {static_cast<short>(tabBarTop + 3), left,
+                static_cast<short>(tabBarTop + tabBarH - 2), static_cast<short>(left + 20)};
     };
 
     auto getFindText = [&]() -> std::string {
@@ -456,26 +645,40 @@ int main() {
         short item = LoWord(menuChoice);
         if (menuId == kMenuFile) {
             if (item == 1) {
+                openNewTab(prefs.homeUrl);
+            } else if (item == 2) {
+                closeTabAt(activeTab);
+            } else if (item == 3) {
+                if (tabs.size() > 1) switchToTab((activeTab + 1) % static_cast<int>(tabs.size()));
+            } else if (item == 4) {
+                if (tabs.size() > 1) switchToTab((activeTab - 1 + static_cast<int>(tabs.size())) % static_cast<int>(tabs.size()));
+            } else if (item == 6) {
                 web.blurFocusedInput();
                 TEDeactivate(teFind);
                 findActive = false;
                 TEActivate(teUrl);
                 TESetSelect(0, (*teUrl)->teLength, teUrl);
                 urlActive = true;
-            } else if (item == 2) {
+            } else if (item == 7) {
                 savePageHtmlViaStandardPutFile(web);
-            } else if (item == 3) {
+            } else if (item == 8) {
                 web.reload();
-            } else if (item == 5) {
+            } else if (item == 10) {
                 running = false;
             }
         } else if (menuId == kMenuView) {
             if (item == 1) {
                 zoomLevel = std::min(2.0f, zoomLevel + 0.15f);
+                prefs.zoomLevel = zoomLevel;
+                saveClassicPrefs(prefs);
             } else if (item == 2) {
                 zoomLevel = std::max(0.5f, zoomLevel - 0.15f);
+                prefs.zoomLevel = zoomLevel;
+                saveClassicPrefs(prefs);
             } else if (item == 3) {
                 zoomLevel = 1.0f;
+                prefs.zoomLevel = zoomLevel;
+                saveClassicPrefs(prefs);
             }
         } else if (menuId == kMenuEdit) {
             if (item == 6) {
@@ -518,8 +721,9 @@ int main() {
         } else if (menuId == kMenuGo) {
             if (item == 1) { web.goBack(); syncUrlBar(); }
             else if (item == 2) { web.goForward(); syncUrlBar(); }
-            else if (item == 3) { web.goHome(); syncUrlBar(); }
-            else if (item == 5) { web.navigate("about:version", true); syncUrlBar(); }
+            else if (item == 3) { web.navigate(prefs.homeUrl, true); syncUrlBar(); }
+            else if (item == 4) { prefs.homeUrl = web.currentUrl(); saveClassicPrefs(prefs); }
+            else if (item == 6) { web.navigate("about:version", true); syncUrlBar(); }
         } else if (menuId == kMenuBookmarks) {
             if (item == 1) {
                 addCurrentBookmark();
@@ -541,17 +745,28 @@ int main() {
                 syncUrlBar();
             } else if (item == 2) {
                 web.setJsEnabled(!web.jsEnabled());
+                prefs.jsEnabled = web.jsEnabled();
+                saveClassicPrefs(prefs);
                 web.reload();
             } else if (item == 3) {
                 web.clearConsole();
                 if (web.currentUrl() == "about:console") web.reload();
-            } else if (item == 5) {
-                mac::HttpClient::setUserAgent("MacWeb/7.5.5 (Macintosh; PPC; Mac OS 7.5.5) litehtml+QuickJS");
-                uaShortTag = "PPC";
-                web.reload();
+            } else if (item == 4) {
+                prefs.zoomLevel = zoomLevel;
+                prefs.jsEnabled = web.jsEnabled();
+                prefs.uaTag = uaShortTag;
+                saveClassicPrefs(prefs);
             } else if (item == 6) {
-                mac::HttpClient::setUserAgent("MacWeb/7.5.5 (Macintosh; 68K; Mac OS 7.5.5) litehtml+QuickJS");
+                uaShortTag = "PPC";
+                prefs.uaTag = uaShortTag;
+                applyUserAgentByTag(uaShortTag);
+                saveClassicPrefs(prefs);
+                web.reload();
+            } else if (item == 7) {
                 uaShortTag = "68k";
+                prefs.uaTag = uaShortTag;
+                applyUserAgentByTag(uaShortTag);
+                saveClassicPrefs(prefs);
                 web.reload();
             }
         }
@@ -574,14 +789,59 @@ int main() {
         FrameRect(&urlFrame);
         TEUpdate(&rUrl, teUrl);
 
+        // Authentic Classic Mac OS 7.5.5 folder-tab strip above the viewport!
+        MoveTo(0, tabBarTop);
+        LineTo(winW, tabBarTop);
+        MoveTo(0, basePageTop);
+        LineTo(winW, basePageTop);
+        for (int ti = 0; ti < static_cast<int>(tabs.size()); ++ti) {
+            Rect tr = tabRectAt(ti);
+            bool isAct = (ti == activeTab);
+            // Draw beveled Classic Mac folder-tab outline (open at bottom for active tab!)
+            MoveTo(tr.left, tr.bottom);
+            LineTo(tr.left, static_cast<short>(tr.top + 3));
+            LineTo(static_cast<short>(tr.left + 3), tr.top);
+            LineTo(static_cast<short>(tr.right - 3), tr.top);
+            LineTo(tr.right, static_cast<short>(tr.top + 3));
+            LineTo(tr.right, tr.bottom);
+            if (isAct) {
+                // Erase bottom baseline under active tab so it merges seamlessly into the page!
+                Rect openBase = {static_cast<short>(basePageTop - 1), static_cast<short>(tr.left + 1),
+                                 static_cast<short>(basePageTop + 1), static_cast<short>(tr.right - 1)};
+                EraseRect(&openBase);
+            }
+            std::string lbl = sanitizeMenuLabel(tabs[static_cast<size_t>(ti)].title);
+            size_t maxChars = static_cast<size_t>(std::max<int>(4, (tr.right - tr.left - 24) / 7));
+            if (lbl.size() > maxChars) lbl = lbl.substr(0, maxChars - 1) + ".";
+            MoveTo(static_cast<short>(tr.left + 6), static_cast<short>(tr.bottom - 6));
+            Str255 tps;
+            copyStrToPStr(lbl, tps);
+            DrawString(tps);
+            if (tabs.size() > 1) {
+                MoveTo(static_cast<short>(tr.right - 12), static_cast<short>(tr.bottom - 6));
+                Str255 xps;
+                copyStrToPStr("x", xps);
+                DrawString(xps);
+            }
+        }
+        if (tabs.size() < 8) {
+            Rect nr = newTabBtnRect();
+            FrameRect(&nr);
+            MoveTo(static_cast<short>(nr.left + 6), static_cast<short>(nr.bottom - 4));
+            Str255 pps;
+            copyStrToPStr("+", pps);
+            DrawString(pps);
+        }
+
         if (findOpen) {
-            MoveTo(0, 54);
-            LineTo(winW, 54);
-            MoveTo(8, 70);
+            MoveTo(0, basePageTop);
+            LineTo(winW, basePageTop);
+            short fTextY = static_cast<short>(rFind.bottom - 3);
+            MoveTo(8, fTextY);
             Str255 flbl;
             copyStrToPStr("Find:", flbl);
             DrawString(flbl);
-            Rect findFrame = {56, 39, 76, static_cast<short>(rFind.right + 3)};
+            Rect findFrame = {static_cast<short>(rFind.top - 3), 39, static_cast<short>(rFind.bottom + 3), static_cast<short>(rFind.right + 3)};
             FrameRect(&findFrame);
             TEUpdate(&rFind, teFind);
 
@@ -602,7 +862,7 @@ int main() {
             if (cnt > 0) stat = std::to_string(web.findCurrentIndex() + 1) + "/" + std::to_string(cnt);
             else if (!q.empty()) stat = "No matches";
             if (!stat.empty()) {
-                MoveTo(static_cast<short>(rFindNext.right + 8), 70);
+                MoveTo(static_cast<short>(rFindNext.right + 8), fTextY);
                 Str255 sps;
                 copyStrToPStr(stat, sps);
                 DrawString(sps);
@@ -697,7 +957,7 @@ int main() {
                                 if (hitCtrl == cBack)         { web.goBack(); syncUrlBar(); }
                                 else if (hitCtrl == cFwd)     { web.goForward(); syncUrlBar(); }
                                 else if (hitCtrl == cReload)  { web.reload(); }
-                                else if (hitCtrl == cHome)    { web.goHome(); syncUrlBar(); }
+                                else if (hitCtrl == cHome)    { web.navigate(prefs.homeUrl, true); syncUrlBar(); }
                                 else if (hitCtrl == cAbout)   { web.navigate("about:version", true); syncUrlBar(); }
                                 else if (hitCtrl == cConsole) { web.navigate("about:console", true); syncUrlBar(); }
                                 else if (hitCtrl == cGo) {
@@ -717,6 +977,28 @@ int main() {
                             urlActive = true;
                             TEClick(localPt, false, teUrl);
                             needRedraw = true;
+                        } else if (localPt.v >= tabBarTop && localPt.v < basePageTop) {
+                            bool hitTabBar = false;
+                            for (int ti = 0; ti < static_cast<int>(tabs.size()); ++ti) {
+                                Rect tr = tabRectAt(ti);
+                                if (PtInRect(localPt, &tr)) {
+                                    if (tabs.size() > 1 && localPt.h >= tr.right - 16) {
+                                        closeTabAt(ti);
+                                    } else {
+                                        switchToTab(ti);
+                                    }
+                                    hitTabBar = true;
+                                    break;
+                                }
+                            }
+                            if (!hitTabBar && tabs.size() < 8) {
+                                Rect nr = newTabBtnRect();
+                                if (PtInRect(localPt, &nr)) {
+                                    openNewTab(prefs.homeUrl);
+                                    hitTabBar = true;
+                                }
+                            }
+                            if (hitTabBar) needRedraw = true;
                         } else if (findOpen && PtInRect(localPt, &rFind)) {
                             web.blurFocusedInput();
                             TEDeactivate(teUrl);
@@ -792,18 +1074,44 @@ int main() {
                     char ch = static_cast<char>(ev.message & charCodeMask);
                     bool cmd = (ev.modifiers & cmdKey) != 0;
                     if (cmd) {
+                        if (ch == 't' || ch == 'T') {
+                            openNewTab(prefs.homeUrl);
+                            needRedraw = true;
+                            break;
+                        }
+                        if (ch == 'w' || ch == 'W') {
+                            closeTabAt(activeTab);
+                            needRedraw = true;
+                            break;
+                        }
+                        if (ch == ']') {
+                            if (tabs.size() > 1) switchToTab((activeTab + 1) % static_cast<int>(tabs.size()));
+                            needRedraw = true;
+                            break;
+                        }
+                        if (ch == '[') {
+                            if (tabs.size() > 1) switchToTab((activeTab - 1 + static_cast<int>(tabs.size())) % static_cast<int>(tabs.size()));
+                            needRedraw = true;
+                            break;
+                        }
                         if (ch == '+' || ch == '=') {
                             zoomLevel = std::min(2.0f, zoomLevel + 0.15f);
+                            prefs.zoomLevel = zoomLevel;
+                            saveClassicPrefs(prefs);
                             needRedraw = true;
                             break;
                         }
                         if (ch == '-') {
                             zoomLevel = std::max(0.5f, zoomLevel - 0.15f);
+                            prefs.zoomLevel = zoomLevel;
+                            saveClassicPrefs(prefs);
                             needRedraw = true;
                             break;
                         }
                         if (ch == '0') {
                             zoomLevel = 1.0f;
+                            prefs.zoomLevel = zoomLevel;
+                            saveClassicPrefs(prefs);
                             needRedraw = true;
                             break;
                         }
@@ -864,6 +1172,11 @@ int main() {
             }
         }
     }
+
+    prefs.zoomLevel = zoomLevel;
+    prefs.jsEnabled = web.jsEnabled();
+    prefs.uaTag = uaShortTag;
+    saveClassicPrefs(prefs);
 
     if (pageGw) DisposeGWorld(pageGw);
     TEDispose(teFind);

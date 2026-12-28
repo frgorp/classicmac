@@ -129,6 +129,15 @@ bool EmulatorConfig::parseString(const std::string& content) {
         if (section == "extensions" || section == "system" || section == "display" || section.empty()) {
             if (key == "disabled_extensions") disabled_extensions = val;
         }
+        if (section == "views" || section == "finder" || section == "system" || section.empty()) {
+            if (key == "show_size" || key == "view_show_size") view_show_size = parseBool(val, view_show_size);
+            else if (key == "show_kind" || key == "view_show_kind") view_show_kind = parseBool(val, view_show_kind);
+            else if (key == "show_label" || key == "view_show_label") view_show_label = parseBool(val, view_show_label);
+            else if (key == "show_date" || key == "view_show_date") view_show_date = parseBool(val, view_show_date);
+            else if (key == "snap_to_grid" || key == "view_snap_to_grid") view_snap_to_grid = parseBool(val, view_snap_to_grid);
+            else if (key == "small_icons" || key == "view_small_icons") view_small_icons = parseBool(val, view_small_icons);
+            else if (key == "calc_folder_sizes" || key == "view_calc_folder_sizes") view_calc_folder_sizes = parseBool(val, view_calc_folder_sizes);
+        }
     }
     return true;
 }
@@ -187,7 +196,15 @@ std::string EmulatorConfig::serialize() const {
         << "chooser_driver = " << (chooserDriver.empty() ? "LaserWriter 8" : chooserDriver) << "\n"
         << "chooser_device = " << (chooserDevice.empty() ? "LaserWriter Pro 630" : chooserDevice) << "\n\n"
         << "[extensions]\n"
-        << "disabled_extensions = " << disabled_extensions << "\n";
+        << "disabled_extensions = " << disabled_extensions << "\n\n"
+        << "[views]\n"
+        << "show_size = " << (view_show_size ? "true" : "false") << "\n"
+        << "show_kind = " << (view_show_kind ? "true" : "false") << "\n"
+        << "show_label = " << (view_show_label ? "true" : "false") << "\n"
+        << "show_date = " << (view_show_date ? "true" : "false") << "\n"
+        << "snap_to_grid = " << (view_snap_to_grid ? "true" : "false") << "\n"
+        << "small_icons = " << (view_small_icons ? "true" : "false") << "\n"
+        << "calc_folder_sizes = " << (view_calc_folder_sizes ? "true" : "false") << "\n";
     return oss.str();
 }
 

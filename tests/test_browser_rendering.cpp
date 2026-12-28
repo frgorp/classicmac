@@ -2546,3 +2546,331 @@ TEST_F(BrowserRenderingFixture, VideoScrubbingPastBufferAndOutOfBoundsDragClamps
                 hasRGBNear(qd, 12, 12, 244, 120, 20, 200, 40, 45));
     web.stopAllMedia();
 }
+
+TEST_F(BrowserRenderingFixture, CssSupportsFeatureQueriesAndAnimatedTransitions) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:supports_trans_s8",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; position:relative; }"
+        "#s1 { position:absolute; left:10px; top:10px; width:30px; height:30px; background:#cc0000; }"
+        "#s2 { position:absolute; left:50px; top:10px; width:30px; height:30px; background:#cc0000; }"
+        "#s3 { position:absolute; left:90px; top:10px; width:30px; height:30px; background:#cc0000; }"
+        "#s4 { position:absolute; left:130px; top:10px; width:30px; height:30px; background:#cc0000; }"
+        "@supports (display: grid) { #s1 { background:#00aa00; } }"
+        "@supports (display: bogus-layout) { #s2 { background:#00aa00; } }"
+        "@supports not (not-a-real-prop: 1) { #s3 { background:#0044dd; } }"
+        "@supports ((display: flex) and (backdrop-filter: blur(4px))) { #s4 { background:#8800cc; } }"
+        "#tbox { position:absolute; left:10px; top:60px; width:60px; height:40px; opacity:1; "
+        "  background-color:#ff0000; transition: opacity 70ms linear, background-color 70ms linear, width 70ms linear; }"
+        "</style></head><body>"
+        "<div id='s1'></div><div id='s2'></div><div id='s3'></div><div id='s4'></div>"
+        "<div id='tbox'></div>"
+        "<script>\n"
+        "window.teProps = [];\n"
+        "window.teTimes = [];\n"
+        "document.getElementById('tbox').addEventListener('transitionend', function(ev) {\n"
+        "  window.teProps.push(ev.propertyName);\n"
+        "  window.teTimes.push(ev.elapsedTime);\n"
+        "});\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+
+    // 1. Verify @supports rules evaluated accurately!
+    auto p1 = readRGB(qd, 25, 25); // @supports (display: grid) -> green
+    auto p2 = readRGB(qd, 65, 25); // @supports (display: bogus-layout) -> stays red
+    auto p3 = readRGB(qd, 105, 25); // @supports not (not-a-real-prop: 1) -> blue
+    auto p4 = readRGB(qd, 145, 25); // @supports (flex and backdrop-filter) -> purple
+    EXPECT_GT(p1.g, 140); EXPECT_LT(p1.r, 40);
+    EXPECT_GT(p2.r, 170); EXPECT_LT(p2.g, 40);
+    EXPECT_GT(p3.b, 180); EXPECT_LT(p3.r, 40);
+    EXPECT_GT(p4.r, 110); EXPECT_GT(p4.b, 160); EXPECT_LT(p4.g, 40);
+
+    // 2. Verify JS CSS.supports() 2-arg and 1-arg forms!
+    EXPECT_EQ(web.evalConsole("CSS.supports('display', 'grid')"), "true");
+    EXPECT_EQ(web.evalConsole("CSS.supports('display', 'bogus-layout')"), "false");
+    EXPECT_EQ(web.evalConsole("CSS.supports('--brand-accent', '#1e88e5')"), "true");
+    EXPECT_EQ(web.evalConsole("CSS.supports('(display: flex) and (not (fake-prop: 1))')"), "true");
+    EXPECT_EQ(web.evalConsole("CSS.supports('(display: bogus) or (mix-blend-mode: multiply)')"), "true");
+    EXPECT_EQ(web.evalConsole("CSS.supports('not (display: flex)')"), "false");
+
+    // 3. Trigger animated CSS transition on #tbox and confirm smooth mid-transition + final transitionend!
+    auto tBefore = readRGB(qd, 30, 80);
+    EXPECT_GT(tBefore.r, 220); EXPECT_LT(tBefore.b, 30);
+
+    web.evalConsole("var b = document.getElementById('tbox'); b.style.backgroundColor = '#0000ff'; b.style.width = '180px'; b.style.opacity = '0.5';");
+    // Mid-transition (~32ms into 70ms linear transition): should have started moving toward blue/wider without jumping straight to final!
+    std::this_thread::sleep_for(std::chrono::milliseconds(32));
+    web.poll();
+    web.render(vp, false);
+    auto tMid = readRGB(qd, 30, 80);
+    EXPECT_GT(tMid.b, 60); // already blending blue!
+
+    // Wait past completion (70ms) and pump poll() -> finishes transition & dispatches 'transitionend'!
+    for (int i = 0; i < 8; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        web.poll();
+        if (web.evalConsole("window.teProps.length") == "3") break;
+    }
+    web.render(vp, false);
+    auto tEnd = readRGB(qd, 150, 80); // x=150 is inside expanded 180px box (10..190)!
+    EXPECT_GT(tEnd.b, 180); // blue at 50% opacity over white -> ~(128, 128, 255)!
+    EXPECT_LT(tEnd.r, 170);
+    std::string endedProps = web.evalConsole("window.teProps.join(',')");
+    EXPECT_NE(endedProps.find("opacity"), std::string::npos);
+    EXPECT_NE(endedProps.find("background-color"), std::string::npos);
+    EXPECT_NE(endedProps.find("width"), std::string::npos);
+    EXPECT_GT(std::atof(web.evalConsole("window.teTimes[0]").c_str()), 0.05);
+}
+
+TEST_F(BrowserRenderingFixture, Html5FormValidationAndNumberSpinner) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:form_val_s8",
+        "<!DOCTYPE html><html><body style='margin:0;padding:8px;background:#ffffff;'>"
+        "<form id='f1' action='about:submitted'>"
+        "<input id='qty' name='qty' type='number' min='2' max='10' step='2' value='4' required style='width:96px;height:22px;'><br>"
+        "<input id='em' name='em' type='email' required value='bad-email'><br>"
+        "<input id='site' name='site' type='url' value='not-a-url'><br>"
+        "<input id='tel' name='tel' type='tel' pattern='[0-9]{3}-[0-9]{4}' value='123-4567'><br>"
+        "<input id='tm' name='tm' type='time' value='09:30'><br>"
+        "<input id='bio' name='bio' type='text' minlength='3' maxlength='5' value='hi'>"
+        "</form>"
+        "<script>\n"
+        "window.invalidCount = 0;\n"
+        "document.getElementById('em').addEventListener('invalid', function() { window.invalidCount++; });\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+
+    // 1. Check initial Constraint Validation states!
+    EXPECT_EQ(web.evalConsole("document.getElementById('qty').checkValidity()"), "true");
+    EXPECT_EQ(web.evalConsole("document.getElementById('em').validity.typeMismatch"), "true");
+    EXPECT_EQ(web.evalConsole("document.getElementById('em').checkValidity()"), "false");
+    EXPECT_EQ(web.evalConsole("window.invalidCount"), "1");
+    EXPECT_EQ(web.evalConsole("document.getElementById('site').validity.typeMismatch"), "true");
+    EXPECT_EQ(web.evalConsole("document.getElementById('tel').checkValidity()"), "true");
+    EXPECT_EQ(web.evalConsole("document.getElementById('tm').checkValidity()"), "true");
+    EXPECT_EQ(web.evalConsole("document.getElementById('bio').validity.tooShort"), "true");
+    EXPECT_EQ(web.evalConsole("document.getElementById('f1').checkValidity()"), "false");
+
+    // 2. Test rangeUnderflow / rangeOverflow / patternMismatch / valueMissing / setCustomValidity / form.checkValidity()!
+    web.evalConsole("document.getElementById('qty').value = '1';");
+    EXPECT_EQ(web.evalConsole("document.getElementById('qty').validity.rangeUnderflow"), "true");
+    web.evalConsole("document.getElementById('qty').value = '14';");
+    EXPECT_EQ(web.evalConsole("document.getElementById('qty').validity.rangeOverflow"), "true");
+    web.evalConsole("document.getElementById('qty').value = '';");
+    EXPECT_EQ(web.evalConsole("document.getElementById('qty').validity.valueMissing"), "true");
+    web.evalConsole("document.getElementById('tel').value = 'abc';");
+    EXPECT_EQ(web.evalConsole("document.getElementById('tel').validity.patternMismatch"), "true");
+    web.evalConsole("document.getElementById('bio').value = '1234567';");
+    EXPECT_EQ(web.evalConsole("document.getElementById('bio').validity.tooLong"), "true");
+
+    // Fix all fields -> form.checkValidity() becomes true; then setCustomValidity() makes it false!
+    web.evalConsole(
+        "document.getElementById('qty').value='6';"
+        "document.getElementById('em').value='user@mac.org';"
+        "document.getElementById('site').value='https://macweb.org';"
+        "document.getElementById('tel').value='555-1234';"
+        "document.getElementById('bio').value='hello';"
+    );
+    EXPECT_EQ(web.evalConsole("document.getElementById('f1').checkValidity()"), "true");
+    web.evalConsole("document.getElementById('em').setCustomValidity('Email already taken');");
+    EXPECT_EQ(web.evalConsole("document.getElementById('em').validity.customError"), "true");
+    EXPECT_EQ(web.evalConsole("document.getElementById('em').validationMessage"), "Email already taken");
+    EXPECT_EQ(web.evalConsole("document.getElementById('f1').checkValidity()"), "false");
+    web.evalConsole("document.getElementById('em').setCustomValidity('');");
+    EXPECT_EQ(web.evalConsole("document.getElementById('f1').checkValidity()"), "true");
+
+    // 3. Test interactive <input type="number"> right-hand spinner click & Up/Down arrow stepping!
+    // Reload clean page so native FormControlElement has value='4'
+    web.loadHtml("about:num_spin_s8",
+        "<!DOCTYPE html><html><body style='margin:0;padding:8px;background:#ffffff;'>"
+        "<input id='qty' name='qty' type='number' min='2' max='10' step='2' value='4' style='width:96px;height:24px;'>"
+        "<input id='lim' type='text' maxlength='4' style='width:96px;height:22px;'>"
+        "</body></html>", true);
+    web.render(vp, false);
+    // Right spinner column of #qty (x=8..104, y=8..32): up button is near (96, 14), down button near (96, 26)
+    EXPECT_TRUE(web.handleClick(96, 14, vp, false));
+    EXPECT_EQ(web.evalConsole("document.getElementById('qty').value"), "6");
+    EXPECT_TRUE(web.handleKeyDown(30)); // Up arrow -> 8
+    EXPECT_EQ(web.evalConsole("document.getElementById('qty').value"), "8");
+    EXPECT_TRUE(web.handleKeyDown(30)); // Up arrow -> 10 (clamped at max)
+    EXPECT_TRUE(web.handleKeyDown(30)); // stays 10
+    EXPECT_EQ(web.evalConsole("document.getElementById('qty').value"), "10");
+    EXPECT_TRUE(web.handleClick(96, 26, vp, false)); // Down spinner -> 8
+    EXPECT_EQ(web.evalConsole("document.getElementById('qty').value"), "8");
+
+    // Verify maxlength='4' enforces length cap on typing & paste!
+    EXPECT_TRUE(web.handleClick(130, 18, vp, false));
+    web.pasteIntoFocusedInput("ABCDEFGH");
+    EXPECT_EQ(web.evalConsole("document.getElementById('lim').value"), "ABCD");
+}
+
+TEST_F(BrowserRenderingFixture, Canvas2DTextCurvesImageDataAndDashedStrokes) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:canvas_s8",
+        "<!DOCTYPE html><html><body style='margin:0;padding:0;background:#ffffff;'>"
+        "<canvas id='cv' width='260' height='140'></canvas>"
+        "<script>\n"
+        "var c = document.getElementById('cv');\n"
+        "var ctx = c.getContext('2d');\n"
+        "ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, 260, 140);\n"
+        // 1. Dashed line at y=16 (x=10..130, dash 12px on / 12px off)
+        "ctx.setLineDash([12, 12]);\n"
+        "window.dashCheck = ctx.getLineDash().join(',');\n"
+        "ctx.strokeStyle = '#0000ee'; ctx.lineWidth = 4;\n"
+        "ctx.beginPath(); ctx.moveTo(10, 16); ctx.lineTo(130, 16); ctx.stroke();\n"
+        "ctx.setLineDash([]);\n"
+        // 2. ellipse() at (45, 65) + arcTo() rounded corner at (120, 45)
+        "ctx.fillStyle = '#22aa44';\n"
+        "ctx.beginPath(); ctx.ellipse(45, 65, 28, 16, 0, 0, Math.PI * 2); ctx.fill();\n"
+        "ctx.strokeStyle = '#dd5500'; ctx.lineWidth = 3;\n"
+        "ctx.beginPath(); ctx.moveTo(95, 45); ctx.arcTo(145, 45, 145, 95, 20); ctx.lineTo(145, 95); ctx.stroke();\n"
+        // 3. fillText + strokeText + measureText
+        "ctx.font = 'bold 16px sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';\n"
+        "window.textW = ctx.measureText('MacWeb 2D').width;\n"
+        "ctx.fillStyle = '#111111'; ctx.fillText('MacWeb 2D', 10, 102);\n"
+        "ctx.strokeStyle = '#aa00aa'; ctx.strokeText('HI', 155, 102);\n"
+        // 4. createImageData + putImageData + getImageData round-trip at (190, 20)
+        "var img = ctx.createImageData(24, 24);\n"
+        "for (var i = 0; i < img.data.length; i += 4) {\n"
+        "  img.data[i] = 255; img.data[i+1] = 0; img.data[i+2] = 200; img.data[i+3] = 255;\n"
+        "}\n"
+        "ctx.putImageData(img, 190, 20);\n"
+        "var readBack = ctx.getImageData(195, 25, 2, 2);\n"
+        "window.rbPx = [readBack.width, readBack.height, readBack.data[0], readBack.data[1], readBack.data[2], readBack.data[3]].join(',');\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+
+    // 1. Dashed stroke: dash (x=15) is blue, gap (x=28) is white, next dash (x=39) is blue!
+    EXPECT_EQ(web.evalConsole("window.dashCheck"), "12,12");
+    auto d1 = readRGB(qd, 15, 16);
+    auto g1 = readRGB(qd, 28, 16);
+    auto d2 = readRGB(qd, 39, 16);
+    EXPECT_GT(d1.b, 180); EXPECT_LT(d1.r, 40);
+    EXPECT_GT(g1.r, 230); EXPECT_GT(g1.g, 230); EXPECT_GT(g1.b, 230);
+    EXPECT_GT(d2.b, 180); EXPECT_LT(d2.r, 40);
+
+    // 2. Filled ellipse (green at center 45,65) + arcTo orange curve!
+    auto elPx = readRGB(qd, 45, 65);
+    EXPECT_GT(elPx.g, 140); EXPECT_LT(elPx.r, 70);
+    EXPECT_TRUE(hasRGBNear(qd, 120, 42, 152, 92, 221, 85, 0, 45));
+
+    // 3. measureText + fillText + strokeText painted crisp text!
+    EXPECT_GT(std::atof(web.evalConsole("window.textW").c_str()), 40.0);
+    EXPECT_GT(countNonWhiteRGB(qd, 10, 100, 120, 126), 40);
+    EXPECT_TRUE(hasRGBNear(qd, 152, 100, 195, 126, 170, 0, 170, 65));
+
+    // 4. createImageData -> putImageData -> getImageData exact RGBA round-trip + rendered magenta block!
+    EXPECT_EQ(web.evalConsole("window.rbPx"), "2,2,255,0,200,255");
+    auto imPx = readRGB(qd, 200, 30);
+    EXPECT_GE(imPx.r, 240); EXPECT_LE(imPx.g, 15); EXPECT_NEAR(imPx.b, 200, 15);
+}
+
+TEST_F(BrowserRenderingFixture, SvgStrokeDasharrayEvenOddFillRuleAndFilters) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:svg_s8",
+        "<!DOCTYPE html><html><body style='margin:0;padding:0;background:#ffffff;'>"
+        "<svg width='320' height='140' viewBox='0 0 320 140'>"
+        "<defs>"
+        "  <filter id='blurF'><feGaussianBlur stdDeviation='4'/></filter>"
+        "  <filter id='dsF'><feDropShadow dx='10' dy='10' stdDeviation='2' flood-color='#000000' flood-opacity='0.8'/></filter>"
+        "</defs>"
+        // 1. Dashed line (x=10..110, y=20, dash 14 on / 12 off)
+        "<line x1='10' y1='20' x2='110' y2='20' stroke='#cc0000' stroke-width='6' stroke-dasharray='14 12'/>"
+        // 2. fill-rule='evenodd' concentric CW squares -> hollow white center at (50, 85)!
+        "<path fill='#1a73e8' fill-rule='evenodd' d='M 20 55 L 80 55 L 80 115 L 20 115 Z M 38 73 L 62 73 L 62 97 L 38 97 Z'/>"
+        // 3. <feGaussianBlur> on red square (135..175, 55..95) -> soft reddish glow outside at x=131, y=75!
+        "<rect x='135' y='55' width='40' height='40' fill='#ff0000' filter='url(#blurF)'/>"
+        // 4. <feDropShadow> on green square (220..260, 45..85) -> dark offset shadow at (266, 91)!
+        "<rect x='220' y='45' width='40' height='40' fill='#22aa44' filter='url(#dsF)'/>"
+        "</svg></body></html>", false);
+    web.render(vp, false);
+
+    // 1. SVG stroke-dasharray: dash at x=16 is red, gap at x=30 is white, next dash at x=42 is red!
+    auto sd1 = readRGB(qd, 16, 20);
+    auto sg1 = readRGB(qd, 30, 20);
+    auto sd2 = readRGB(qd, 42, 20);
+    EXPECT_GT(sd1.r, 170); EXPECT_LT(sd1.g, 40);
+    EXPECT_GT(sg1.r, 235); EXPECT_GT(sg1.g, 235); EXPECT_GT(sg1.b, 235);
+    EXPECT_GT(sd2.r, 170); EXPECT_LT(sd2.g, 40);
+
+    // 2. SVG fill-rule="evenodd": ring at (28, 85) is blue, hollow center at (50, 85) is white!
+    auto ringPx = readRGB(qd, 28, 85);
+    auto holePx = readRGB(qd, 50, 85);
+    EXPECT_GT(ringPx.b, 180); EXPECT_LT(ringPx.r, 60);
+    EXPECT_GT(holePx.r, 235); EXPECT_GT(holePx.g, 235); EXPECT_GT(holePx.b, 235);
+
+    // 3. SVG <feGaussianBlur>: center is red AND blurred halo extends smoothly 4px outside the rect edge (x=131, y=75)!
+    auto blurCenter = readRGB(qd, 155, 75);
+    auto blurHalo = readRGB(qd, 131, 75);
+    EXPECT_GT(blurCenter.r, 200);
+    EXPECT_LT(blurHalo.g, 240); // tinted pink/red by Gaussian halo!
+    EXPECT_GT(blurHalo.r, blurHalo.g + 15);
+
+    // 4. SVG <feDropShadow>: green rect at (240, 65) + dark shadow offset at (266, 91)!
+    auto dsMain = readRGB(qd, 240, 65);
+    auto dsShad = readRGB(qd, 266, 91);
+    EXPECT_GT(dsMain.g, 140); EXPECT_LT(dsMain.r, 70);
+    EXPECT_LT(dsShad.r, 180); EXPECT_LT(dsShad.g, 180); EXPECT_LT(dsShad.b, 180);
+}
+
+TEST_F(BrowserRenderingFixture, FullXmlHttpRequestAndIntlFormatters) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/xhr-intl",
+        "<!DOCTYPE html><html><body>"
+        "<script>\n"
+        "// 1. Full XMLHttpRequest over blob: URL (readyStates, headers, responseURL, responseType='json', events)\n"
+        "var blobUrl = URL.createObjectURL(new Blob([JSON.stringify({ ok: true, ver: 8 })], { type: 'application/json' }));\n"
+        "var xhr = new XMLHttpRequest();\n"
+        "window.xhrStates = [];\n"
+        "window.xhrEvents = [];\n"
+        "xhr.onreadystatechange = function() { window.xhrStates.push(xhr.readyState); };\n"
+        "xhr.addEventListener('load', function() { window.xhrEvents.push('load'); });\n"
+        "xhr.onloadend = function() { window.xhrEvents.push('loadend'); };\n"
+        "xhr.open('GET', blobUrl, true);\n"
+        "xhr.setRequestHeader('X-MacWeb-Test', 'Sprint8');\n"
+        "xhr.responseType = 'json';\n"
+        "xhr.send();\n"
+        "window.xhrStatus = xhr.status;\n"
+        "window.xhrText = xhr.responseText;\n"
+        "window.xhrJsonVer = xhr.response ? xhr.response.ver : -1;\n"
+        "window.xhrCt = xhr.getResponseHeader('Content-Type');\n"
+        "window.xhrAllHdrs = xhr.getAllResponseHeaders();\n"
+        "window.xhrUrlOk = (xhr.responseURL === blobUrl);\n"
+        "// Abort test\n"
+        "var x2 = new XMLHttpRequest();\n"
+        "window.abortedEvt = false;\n"
+        "x2.onabort = function() { window.abortedEvt = true; };\n"
+        "x2.open('GET', blobUrl);\n"
+        "x2.abort();\n"
+        "window.x2State = x2.readyState;\n"
+        "// 2. Intl.NumberFormat & Intl.DateTimeFormat\n"
+        "window.nfUs  = new Intl.NumberFormat('en-US').format(1234567.89);\n"
+        "window.nfUsd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(-42.5);\n"
+        "window.nfPct = new Intl.NumberFormat('en-US', { style: 'percent', minimumFractionDigits: 1 }).format(0.875);\n"
+        "window.nfDe  = new Intl.NumberFormat('de-DE', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(1234.5);\n"
+        "var dt = new Date(Date.UTC(1996, 4, 15, 14, 5, 9));\n"
+        "window.dtLong = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', year: 'numeric', month: 'long', day: 'numeric' }).format(dt);\n"
+        "window.dtDe   = new Intl.DateTimeFormat('de-DE', { timeZone: 'UTC', year: 'numeric', month: '2-digit', day: '2-digit' }).format(dt);\n"
+        "window.dtTime = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', hour: '2-digit', minute: '2-digit', hour12: false }).format(dt);\n"
+        "window.dtParts = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', year: 'numeric', month: 'short', day: 'numeric' }).formatToParts(dt).map(function(p){ return p.type; }).join(',');\n"
+        "</script></body></html>", true);
+
+    EXPECT_EQ(web.evalConsole("window.xhrStatus"), "200");
+    EXPECT_EQ(web.evalConsole("window.xhrJsonVer"), "8");
+    EXPECT_EQ(web.evalConsole("window.xhrCt"), "application/json");
+    EXPECT_NE(web.evalConsole("window.xhrAllHdrs").find("content-type: application/json"), std::string::npos);
+    EXPECT_EQ(web.evalConsole("window.xhrUrlOk"), "true");
+    EXPECT_EQ(web.evalConsole("window.xhrStates.join(',')"), "1,2,3,4");
+    EXPECT_EQ(web.evalConsole("window.xhrEvents.join(',')"), "load,loadend");
+    EXPECT_EQ(web.evalConsole("window.abortedEvt"), "true");
+    EXPECT_EQ(web.evalConsole("window.x2State"), "0");
+
+    EXPECT_EQ(web.evalConsole("window.nfUs"), "1,234,567.89");
+    EXPECT_EQ(web.evalConsole("window.nfUsd"), "-$42.50");
+    EXPECT_EQ(web.evalConsole("window.nfPct"), "87.5%");
+    EXPECT_EQ(web.evalConsole("window.nfDe"), "1.234,50");
+    EXPECT_EQ(web.evalConsole("window.dtLong"), "May 15, 1996");
+    EXPECT_EQ(web.evalConsole("window.dtDe"), "15.05.1996");
+    EXPECT_EQ(web.evalConsole("window.dtTime"), "14:05");
+    EXPECT_EQ(web.evalConsole("window.dtParts"), "month,literal,day,literal,year");
+}

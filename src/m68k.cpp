@@ -404,6 +404,12 @@ void M68kCPU::reset() {
     sr = 0x2000;
     halted = true;
     yieldRequested = false;
+    hitBreakpoint = false;
+    lastBreakpointPc = 0;
+    hitWatchpoint = false;
+    lastWatchpointAddr = 0;
+    lastWatchpointOldVal = 0;
+    lastWatchpointNewVal = 0;
     totalInstructions = 0;
     totalCycles = 0;
     zeroOpRun_ = 0;
@@ -1443,13 +1449,65 @@ void M68kCPU::execSlow(uint16_t op, uint32_t opPC) {
 // Lean, Zero-Spill Threaded Execution Loop (run & step)
 // =========================================================================
 
+bool M68kCPU::checkWatchpoints() {
+    for (auto& wp : watchpoints_) {
+        uint32_t cur = mem_.read32(wp.addr);
+        if (cur != wp.lastVal) {
+            hitWatchpoint = true;
+            lastWatchpointAddr = wp.addr;
+            lastWatchpointOldVal = wp.lastVal;
+            lastWatchpointNewVal = cur;
+            wp.lastVal = cur;
+            return true;
+        }
+    }
+    return false;
+}
+
 int M68kCPU::step() {
     if (halted) return 0;
-    int ran = run(1);
+    hitBreakpoint = false;
+    hitWatchpoint = false;
+    int ran = runHot(1);
+    if (ran > 0 && CM_UNLIKELY(!watchpoints_.empty())) {
+        checkWatchpoints();
+    }
     return ran > 0 ? 8 : 0;
 }
 
+int M68kCPU::runWithDebugTraps(int maxInstructions) {
+    if (halted || maxInstructions <= 0) return 0;
+    yieldRequested = false;
+    hitBreakpoint = false;
+    hitWatchpoint = false;
+    const uint32_t startPc = pc & 0x00FFFFFFu;
+    int totalRan = 0;
+    for (int i = 0; i < maxInstructions && !halted && !yieldRequested; ++i) {
+        uint32_t curPc = pc & 0x00FFFFFFu;
+        if ((i > 0 || curPc != startPc) && !breakpoints_.empty() && breakpoints_.count(curPc) != 0u) {
+            hitBreakpoint = true;
+            lastBreakpointPc = curPc;
+            break;
+        }
+        int ran = runHot(1);
+        totalRan += ran;
+        if (ran == 0) break;
+        if (!watchpoints_.empty() && checkWatchpoints()) {
+            break;
+        }
+    }
+    return totalRan;
+}
+
 int M68kCPU::run(int maxInstructions) {
+    if (halted || maxInstructions <= 0) return 0;
+    if (CM_UNLIKELY(!breakpoints_.empty() || !watchpoints_.empty())) {
+        return runWithDebugTraps(maxInstructions);
+    }
+    return runHot(maxInstructions);
+}
+
+int M68kCPU::runHot(int maxInstructions) {
     if (halted || maxInstructions <= 0) return 0;
     yieldRequested = false;
 
