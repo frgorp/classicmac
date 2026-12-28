@@ -2,15 +2,15 @@
 
 #include "quickdraw.h"
 #include "http_client.h"
+#include "macweb_config.h"
+#include "ui_widget_adapter.h"
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <thread>
+#include "macweb_sync.h"
 #include <unordered_map>
 #include <vector>
 
@@ -66,6 +66,15 @@ public:
     std::string evalJsSnippet(const std::string& code, std::string* errorOut = nullptr);
     const std::vector<std::string>& consoleLog() const { return jsConsole_; }
 
+    // Pluggable UI Widget Framework Adapter (switch between MacToolbox emulation, Flat QD, or custom adapters!)
+    void setWidgetFramework(std::unique_ptr<IWidgetFramework> fw);
+    void setWidgetBackend(MacWebWidgetBackend kind);
+    const IWidgetFramework& widgetFramework() const;
+
+    // Network Mode configuration: Mode 1 (Proxy) vs Mode 3 (Standalone Direct TLS)
+    void setNetworkMode(MacWebNetMode mode, const std::string& proxyUrl = {});
+    MacWebBuildInfo buildInfo() const;
+
     // State queries
     const std::string& currentUrl() const { return currentUrl_; }
     const std::string& pageTitle() const { return pageTitle_; }
@@ -81,6 +90,7 @@ public:
 
 private:
     QuickDraw& qd_;
+    std::unique_ptr<IWidgetFramework> widgetFw_;
     std::unique_ptr<QuickDrawHtmlContainer> container_;
     std::shared_ptr<litehtml::document> doc_;
 
@@ -105,26 +115,32 @@ private:
 
     // Async HTTP fetch state
     std::atomic<bool> loading_{false};
-    std::mutex fetchMutex_;
+    sync::mutex fetchMutex_;
     bool fetchReady_ = false;
     std::string fetchRequestedUrl_;
     HttpResponse fetchResult_;
+#if !defined(MACWEB_NO_THREADS)
     std::thread fetchThread_;
+#endif
 
     // Async image fetch & decode state (PNG / JPEG / GIF / BMP via stb_image)
     struct ImageJob {
         std::string url;
         uint64_t generation = 0;
     };
-    mutable std::mutex imgQueueMutex_;
-    std::condition_variable imgQueueCv_;
+    mutable sync::mutex imgQueueMutex_;
+    sync::condition_variable imgQueueCv_;
     std::deque<ImageJob> imgQueue_;
     std::atomic<bool> imgStop_{false};
     std::atomic<uint64_t> pageGen_{1};
     std::atomic<bool> imagesDirty_{false};
     std::atomic<int> imgInFlight_{0};
     int pageQueuedImages_ = 0;
+#if !defined(MACWEB_NO_THREADS)
     std::thread imgWorker_;
+#else
+    void processOneImageJobSync();
+#endif
 
     void startImageWorker();
     void stopImageWorker();
@@ -133,7 +149,8 @@ private:
     std::string executePageScripts(const std::string& html);
     void rebuildDocument(int width);
 
-    static std::string builtinHomeHtml();
+    static std::string builtinHomeHtml(const MacWebBuildInfo& info);
+    static std::string builtinVersionHtml(const MacWebBuildInfo& info);
     static std::string builtinJsTestHtml();
     static std::string builtinErrorHtml(const std::string& url, const std::string& err);
 };

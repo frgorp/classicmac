@@ -1,9 +1,19 @@
 #include "http_client.h"
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
+#include "macweb_sync.h"
 
-#ifdef _WIN32
+#if defined(MACWEB_REAL_MACOS)
+#  include <OpenTransport.h>
+#  include <OpenTptInternet.h>
+#  ifdef MACWEB_HAS_MBEDTLS
+#    include <mbedtls/ssl.h>
+#    include <mbedtls/entropy.h>
+#    include <mbedtls/ctr_drbg.h>
+#  endif
+#elif defined(_WIN32)
 #  include <windows.h>
 #  include <winhttp.h>
 #else
@@ -11,6 +21,57 @@
 #endif
 
 namespace mac {
+
+namespace {
+struct HttpNetConfig {
+    sync::mutex mu;
+    MacWebNetMode mode =
+#if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
+        MacWebNetMode::Proxy;
+#else
+        MacWebNetMode::Standalone;
+#endif
+    std::string proxyUrl = MACWEB_DEFAULT_PROXY_URL;
+    bool envChecked = false;
+
+    void ensureEnv() {
+        if (envChecked) return;
+        envChecked = true;
+#if !defined(MACWEB_REAL_MACOS)
+        if (const char* envP = std::getenv("MACWEB_PROXY_URL"); envP && *envP) {
+            proxyUrl = envP;
+        }
+#endif
+    }
+};
+
+static HttpNetConfig& netCfg() {
+    static HttpNetConfig cfg;
+    return cfg;
+}
+} // namespace
+
+void HttpClient::setNetworkMode(MacWebNetMode mode, const std::string& proxyUrl) {
+    auto& cfg = netCfg();
+    sync::lock_guard<sync::mutex> lk(cfg.mu);
+    cfg.envChecked = true;
+    cfg.mode = mode;
+    if (!proxyUrl.empty()) cfg.proxyUrl = proxyUrl;
+}
+
+MacWebNetMode HttpClient::networkMode() {
+    auto& cfg = netCfg();
+    sync::lock_guard<sync::mutex> lk(cfg.mu);
+    cfg.ensureEnv();
+    return cfg.mode;
+}
+
+std::string HttpClient::proxyUrl() {
+    auto& cfg = netCfg();
+    sync::lock_guard<sync::mutex> lk(cfg.mu);
+    cfg.ensureEnv();
+    return cfg.proxyUrl;
+}
 
 static std::string toLowerCopy(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -82,7 +143,185 @@ bool HttpClient::isMacDownload(const std::string& url, const std::string& conten
     return false;
 }
 
-#ifdef _WIN32
+#if defined(MACWEB_REAL_MACOS)
+
+// =========================================================================
+// PowerPC / 68k Classic Mac OS Open Transport Transport (Mode 1 & Mode 3)
+// =========================================================================
+// - Mode 1 (Proxy): Connects over plain TCP via Open Transport to the
+//   companion proxy (host:port) and issues standard HTTP/1.0 proxy requests.
+// - Mode 3 (Standalone TLS): Connects directly to the origin server over
+//   Open Transport TCP and wraps the endpoint in mbedTLS (TLS 1.2/1.3) for
+//   https:// URLs (when built with -DMACWEB_HAS_MBEDTLS=ON).
+HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
+    (void)timeoutSec;
+    HttpResponse res;
+    res.finalUrl = url;
+    MacWebNetMode mode = networkMode();
+    std::string pUrl = proxyUrl();
+
+    std::string connectUrl = (mode == MacWebNetMode::Proxy && !pUrl.empty()) ? pUrl : url;
+    bool useTls = (mode == MacWebNetMode::Standalone && url.rfind("https://", 0) == 0);
+    size_t schemeEnd = connectUrl.find("://");
+    size_t hostStart = (schemeEnd == std::string::npos) ? 0 : schemeEnd + 3;
+    size_t pathStart = connectUrl.find('/', hostStart);
+    std::string hostPort = (pathStart == std::string::npos)
+                               ? connectUrl.substr(hostStart)
+                               : connectUrl.substr(hostStart, pathStart - hostStart);
+    std::string host = hostPort;
+    uint16_t port = useTls ? 443 : 80;
+    size_t colon = hostPort.rfind(':');
+    if (colon != std::string::npos) {
+        host = hostPort.substr(0, colon);
+        try { port = static_cast<uint16_t>(std::stoi(hostPort.substr(colon + 1))); } catch (...) {}
+    }
+
+    if (useTls) {
+#if !defined(MACWEB_HAS_MBEDTLS)
+        res.error = "Mode 3 HTTPS on Classic Mac OS requires building with mbedTLS (-DMACWEB_HAS_MBEDTLS=ON), "
+                    "or switch to Mode 1 (Proxy) with -DMACWEB_NETWORK_MODE=PROXY.";
+        return res;
+#endif
+    }
+
+    OSStatus err = InitOpenTransport();
+    if (err != noErr) {
+        res.error = "InitOpenTransport failed (" + std::to_string(err) + ").";
+        return res;
+    }
+
+    InetSvcRef inetSvc = OTOpenInternetServices(kDefaultInternetServicesPath, 0, &err);
+    if (err != noErr || !inetSvc) {
+        CloseOpenTransport();
+        res.error = "OTOpenInternetServices failed.";
+        return res;
+    }
+
+    InetHostInfo hinfo{};
+    err = OTInetStringToAddress(inetSvc, const_cast<char*>(host.c_str()), &hinfo);
+    OTCloseProvider(inetSvc);
+    if (err != noErr || hinfo.addrs[0] == 0) {
+        CloseOpenTransport();
+        res.error = "DNS lookup failed for " + host;
+        return res;
+    }
+
+    EndpointRef ep = OTOpenEndpoint(OTCreateConfiguration(kTCPName), 0, nullptr, &err);
+    if (err != noErr || !ep) {
+        CloseOpenTransport();
+        res.error = "OTOpenEndpoint(tcp) failed.";
+        return res;
+    }
+    OTSetSynchronous(ep);
+    OTSetBlocking(ep);
+    OTBind(ep, nullptr, nullptr);
+
+    InetAddress destAddr{};
+    OTInitInetAddress(&destAddr, port, hinfo.addrs[0]);
+    TCall sndCall{};
+    sndCall.addr.buf = reinterpret_cast<UInt8*>(&destAddr);
+    sndCall.addr.len = sizeof(destAddr);
+    err = OTConnect(ep, &sndCall, nullptr);
+    if (err != noErr) {
+        OTCloseProvider(ep);
+        CloseOpenTransport();
+        res.error = "OTConnect failed to " + host + ":" + std::to_string(port);
+        return res;
+    }
+
+    std::string reqTarget = (mode == MacWebNetMode::Proxy)
+                                ? url
+                                : ((pathStart == std::string::npos) ? "/" : connectUrl.substr(pathStart));
+    size_t origScheme = url.find("://");
+    size_t origHostS = (origScheme == std::string::npos) ? 0 : origScheme + 3;
+    size_t origPathS = url.find('/', origHostS);
+    std::string origHost = (origPathS == std::string::npos)
+                               ? url.substr(origHostS)
+                               : url.substr(origHostS, origPathS - origHostS);
+    std::string req = "GET " + reqTarget + " HTTP/1.0\r\n"
+                      "Host: " + origHost + "\r\n"
+                      "User-Agent: MacWeb/7.5.5 (Macintosh; PPC; Mac OS 7.5.5) litehtml+QuickJS\r\n"
+                      "Connection: close\r\n\r\n";
+
+    std::vector<uint8_t> raw;
+#if defined(MACWEB_HAS_MBEDTLS)
+    if (useTls) {
+        mbedtls_ssl_context ssl;
+        mbedtls_ssl_config conf;
+        mbedtls_entropy_context entropy;
+        mbedtls_ctr_drbg_context ctr_drbg;
+        mbedtls_ssl_init(&ssl);
+        mbedtls_ssl_config_init(&conf);
+        mbedtls_entropy_init(&entropy);
+        mbedtls_ctr_drbg_init(&ctr_drbg);
+        const char* pers = "macweb_ppc_tls";
+        mbedtls_ctr_drbg_seed(&ctr_drbg, mbedtls_entropy_func, &entropy,
+                              reinterpret_cast<const unsigned char*>(pers), std::strlen(pers));
+        mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT,
+                                      MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
+        mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_OPTIONAL);
+        mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &ctr_drbg);
+        mbedtls_ssl_setup(&ssl, &conf);
+        mbedtls_ssl_set_hostname(&ssl, origHost.c_str());
+
+        auto bioSend = [](void* ctx, const unsigned char* buf, size_t len) -> int {
+            OTResult r = OTSnd(static_cast<EndpointRef>(ctx), const_cast<unsigned char*>(buf), len, 0);
+            return (r < 0) ? MBEDTLS_ERR_SSL_INTERNAL_ERROR : static_cast<int>(r);
+        };
+        auto bioRecv = [](void* ctx, unsigned char* buf, size_t len) -> int {
+            OTFlags flags = 0;
+            OTResult r = OTRcv(static_cast<EndpointRef>(ctx), buf, len, &flags);
+            if (r == kOTLookErr) return 0;
+            return (r < 0) ? MBEDTLS_ERR_SSL_INTERNAL_ERROR : static_cast<int>(r);
+        };
+        mbedtls_ssl_set_bio(&ssl, ep, bioSend, bioRecv, nullptr);
+        if (mbedtls_ssl_handshake(&ssl) == 0) {
+            mbedtls_ssl_write(&ssl, reinterpret_cast<const unsigned char*>(req.data()), req.size());
+            unsigned char buf[4096];
+            int n = 0;
+            while ((n = mbedtls_ssl_read(&ssl, buf, sizeof(buf))) > 0 && raw.size() < 4 * 1024 * 1024) {
+                raw.insert(raw.end(), buf, buf + n);
+            }
+            mbedtls_ssl_close_notify(&ssl);
+        } else {
+            res.error = "mbedTLS handshake failed for " + origHost;
+        }
+        mbedtls_ssl_free(&ssl);
+        mbedtls_ssl_config_free(&conf);
+        mbedtls_ctr_drbg_free(&ctr_drbg);
+        mbedtls_entropy_free(&entropy);
+    } else
+#endif
+    {
+        OTSnd(ep, const_cast<char*>(req.data()), req.size(), 0);
+        uint8_t buf[4096];
+        OTFlags flags = 0;
+        OTResult n = 0;
+        while ((n = OTRcv(ep, buf, sizeof(buf), &flags)) > 0 && raw.size() < 4 * 1024 * 1024) {
+            raw.insert(raw.end(), buf, buf + n);
+        }
+    }
+
+    OTCloseProvider(ep);
+    CloseOpenTransport();
+
+    std::string rawStr(reinterpret_cast<const char*>(raw.data()), raw.size());
+    size_t hdrEnd = rawStr.find("\r\n\r\n");
+    if (hdrEnd != std::string::npos) {
+        std::string hdrs = rawStr.substr(0, hdrEnd);
+        size_t sp1 = hdrs.find(' ');
+        if (sp1 != std::string::npos) {
+            try { res.statusCode = std::stoi(hdrs.substr(sp1 + 1)); } catch (...) {}
+        }
+        res.body.assign(raw.begin() + static_cast<ptrdiff_t>(hdrEnd + 4), raw.end());
+        res.ok = (res.statusCode >= 200 && res.statusCode < 400);
+    } else if (res.error.empty()) {
+        res.error = "Malformed HTTP response from " + host;
+    }
+    return res;
+}
+
+#elif defined(_WIN32)
 
 static std::wstring utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
@@ -105,9 +344,26 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
     std::string currentUrl = url;
     res.finalUrl = currentUrl;
 
+    MacWebNetMode mode = networkMode();
+    std::string pUrl = proxyUrl();
+    std::wstring wProxy;
+    DWORD accessType = WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
+    LPCWSTR proxyName = WINHTTP_NO_PROXY_NAME;
+    if (mode == MacWebNetMode::Proxy && !pUrl.empty()) {
+        std::string stripped = pUrl;
+        size_t sp = stripped.find("://");
+        if (sp != std::string::npos) stripped = stripped.substr(sp + 3);
+        while (!stripped.empty() && stripped.back() == '/') stripped.pop_back();
+        if (!stripped.empty()) {
+            wProxy = utf8ToWide(stripped);
+            accessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+            proxyName = wProxy.c_str();
+        }
+    }
+
     HINTERNET hSession = WinHttpOpen(
         L"ClassicMac/7.5.5 (Macintosh; 68K; Mac OS 7.5.5) litehtml+QuickJS",
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        accessType, proxyName, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) {
         res.error = "WinHttpOpen failed.";
         return res;
@@ -245,6 +501,7 @@ using PFN_curl_easy_strerror = const char* (*)(CURLcode);
 
 // Standard stable libcurl option / info IDs
 static constexpr int CM_CURLOPT_URL            = 10002;
+static constexpr int CM_CURLOPT_PROXY          = 10004;
 static constexpr int CM_CURLOPT_WRITEDATA      = 10001;
 static constexpr int CM_CURLOPT_USERAGENT      = 10018;
 static constexpr int CM_CURLOPT_ACCEPT_ENCODING= 10102;
@@ -319,6 +576,11 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
     }
 
     gCurl.setopt(c, CM_CURLOPT_URL, url.c_str());
+    MacWebNetMode mode = networkMode();
+    std::string pUrl = proxyUrl();
+    if (mode == MacWebNetMode::Proxy && !pUrl.empty()) {
+        gCurl.setopt(c, CM_CURLOPT_PROXY, pUrl.c_str());
+    }
     gCurl.setopt(c, CM_CURLOPT_USERAGENT, "ClassicMac/7.5.5 (Macintosh; 68K; Mac OS 7.5.5) litehtml+QuickJS");
     gCurl.setopt(c, CM_CURLOPT_ACCEPT_ENCODING, ""); // Enable gzip/deflate automatically
     gCurl.setopt(c, CM_CURLOPT_FOLLOWLOCATION, 1L);

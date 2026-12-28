@@ -1,6 +1,7 @@
 build/
 build-linux/
 build-win64/
+build-macweb-*/
 .deps/
 *.ppm
 *.png

@@ -9,6 +9,8 @@
 #include "mem_inspector.h"
 #include "shader_pipeline.h"
 #include "mac_audio.h"
+#include "mac_toolbox_ui.h"
+#include "ui_widget_adapter.h"
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -718,6 +720,121 @@ TEST_F(EmulatorFixture, WebEngineFormInputsAndButtonsWork) {
     // <button>Go</button> follows the "Google Search" button around x ~ 360..410
     ASSERT_TRUE(web.handleClick(380, 28, vp, false));
     EXPECT_EQ(web.currentUrl(), "about:search?hl=en&q=mac&go=1");
+}
+
+TEST(MacToolboxUITest, ControlManagerAndTextEditEmulation) {
+    Memory mem;
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.clearScreen(false);
+
+    using namespace toolbox_ui;
+    // Control Manager: push button, checkbox, radio, popup
+    auto btn = NewControl({10, 10, 32, 110}, "Search", true, 0, 0, 1, pushButProc);
+    btn->isDefault = true;
+    EXPECT_EQ(TestControl(btn, 50, 20), kControlButtonPart);
+    EXPECT_EQ(TestControl(btn, 200, 20), kControlNoPart);
+    HiliteControl(btn, 255); // Disabled
+    EXPECT_EQ(TestControl(btn, 50, 20), kControlNoPart);
+    HiliteControl(btn, 0);
+    Draw1Control(qd, btn);
+
+    auto chk = NewControl({40, 10, 56, 120}, "Color", true, 0, 0, 1, checkBoxProc);
+    EXPECT_EQ(GetControlValue(chk), 0);
+    SetControlValue(chk, 1);
+    EXPECT_EQ(GetControlValue(chk), 1);
+    EXPECT_EQ(TestControl(chk, 16, 46), kControlCheckBoxPart);
+    Draw1Control(qd, chk);
+
+    auto rad = NewControl({64, 10, 80, 120}, "PPC", true, 1, 0, 1, radioButProc);
+    Draw1Control(qd, rad);
+
+    auto pop = NewControl({88, 10, 110, 140}, "Mode 3", true, 0, 0, 3, popupMenuProc);
+    EXPECT_EQ(TestControl(pop, 40, 96), kControlPopupPart);
+    Draw1Control(qd, pop);
+    EXPECT_GT(countBlackPixels(mem), 60);
+
+    // TextEdit: insert, backspace, left arrow, mid-string insert, TEClick, TEUpdate
+    auto te = TENew({120, 10, 142, 220}, {120, 10, 142, 220}, false, false);
+    TEActivate(te);
+    for (char c : std::string("MacOS")) EXPECT_TRUE(TEKey(te, static_cast<uint8_t>(c)));
+    EXPECT_EQ(TEGetText(te), "MacOS");
+    EXPECT_TRUE(TEKey(te, 28)); // Left
+    EXPECT_TRUE(TEKey(te, 28)); // Left -> before "OS"
+    EXPECT_TRUE(TEKey(te, ' '));
+    EXPECT_EQ(TEGetText(te), "Mac OS");
+    EXPECT_TRUE(TEKey(te, 4));  // End
+    EXPECT_TRUE(TEKey(te, '7'));
+    EXPECT_TRUE(TEKey(te, 8));  // Backspace
+    EXPECT_EQ(TEGetText(te), "Mac OS");
+    size_t pos = TEClick(te, 12, 130);
+    EXPECT_LE(pos, 1u);
+    TEUpdate(qd, te, "Placeholder");
+    TEDeactivate(te);
+    TEDispose(te);
+    DisposeControl(btn);
+    EXPECT_EQ(btn, nullptr);
+}
+
+TEST_F(EmulatorFixture, WidgetFrameworkAdapterSwitchingAndModeConfig) {
+    struct CountingMockAdapter : public IWidgetFramework {
+        mutable int measureCalls = 0;
+        mutable int drawCalls = 0;
+        const char* backendName() const override { return "CustomMockFramework"; }
+        MacWebWidgetBackend backendKind() const override { return MacWebWidgetBackend::QuickDrawFlat; }
+        void measureControl(WidgetControlKind, const std::string&, int, int, int, int& w, int& h) const override {
+            measureCalls++;
+            w = 120; h = 24;
+        }
+        void drawControl(QuickDraw& qdRef, const WidgetPaintState& st) const override {
+            drawCalls++;
+            qdRef.frameRect(st.bounds);
+        }
+        size_t hitTestTextCursor(const WidgetPaintState& st, int) const override { return st.text.size(); }
+        bool handleTextKey(std::string& v, size_t& c, uint8_t a, bool) const override {
+            if (a >= 32 && a < 127) { v.insert(c++, 1, static_cast<char>(a)); return true; }
+            return false;
+        }
+    };
+
+    auto& web = tb.webEngine();
+    MacRect vp = {0, 0, 200, 440};
+
+    // 1. Default backend is MacToolbox emulation
+    EXPECT_EQ(web.widgetFramework().backendKind(), MacWebWidgetBackend::MacToolboxEmu);
+
+    // 2. Switch to QuickDraw Flat adapter at runtime
+    web.setWidgetBackend(MacWebWidgetBackend::QuickDrawFlat);
+    EXPECT_EQ(web.widgetFramework().backendKind(), MacWebWidgetBackend::QuickDrawFlat);
+    EXPECT_STREQ(web.widgetFramework().backendName(), "QuickDraw Flat");
+
+    // 3. Plug in a custom IWidgetFramework adapter and confirm WebEngine routes form controls through it
+    auto mock = std::make_unique<CountingMockAdapter>();
+    const CountingMockAdapter* rawMock = mock.get();
+    web.setWidgetFramework(std::move(mock));
+    web.loadHtml("about:test", "<html><body><form><input name=\"q\"><button>Go</button></form></body></html>", false);
+    web.render(vp, false);
+    EXPECT_GE(rawMock->measureCalls, 2);
+    EXPECT_GE(rawMock->drawCalls, 2);
+    EXPECT_NE(web.buildInfo().bannerLine().find("CustomMockFramework"), std::string::npos);
+
+    // 4. Test Mode 1 (Proxy) vs Mode 3 (Standalone TLS) switching & about:version identification page
+    web.setNetworkMode(MacWebNetMode::Proxy, "http://192.168.1.99:8080");
+    auto info1 = web.buildInfo();
+    EXPECT_EQ(info1.activeNetMode, MacWebNetMode::Proxy);
+    EXPECT_EQ(info1.proxyUrl, "http://192.168.1.99:8080");
+    EXPECT_NE(info1.bannerLine().find("Mode 1 (Proxy)"), std::string::npos);
+    web.navigate("about:version", true);
+    EXPECT_EQ(web.currentUrl(), "about:version");
+    EXPECT_EQ(web.pageTitle(), "About MacWeb");
+    EXPECT_NE(web.statusText().find("[Mode 1]"), std::string::npos);
+
+    // Restore Mode 3 (Standalone) & default MacToolbox adapter
+    web.setNetworkMode(MacWebNetMode::Standalone);
+    web.setWidgetBackend(MacWebWidgetBackend::MacToolboxEmu);
+    auto info3 = web.buildInfo();
+    EXPECT_EQ(info3.activeNetMode, MacWebNetMode::Standalone);
+    EXPECT_NE(info3.bannerLine().find("Mode 3 (Standalone TLS)"), std::string::npos);
 }
 
 } // namespace

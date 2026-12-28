@@ -164,6 +164,26 @@ else()
 endif()
 
 # =========================================================================
+# MacWeb Browser Configuration (shared by ClassicMac + standalone MacWeb)
+# =========================================================================
+set(MACWEB_NETWORK_MODE "STANDALONE" CACHE STRING "Network mode: STANDALONE (Mode 3) or PROXY (Mode 1)")
+set_property(CACHE MACWEB_NETWORK_MODE PROPERTY STRINGS STANDALONE PROXY)
+set(MACWEB_PROXY_URL "http://127.0.0.1:8080" CACHE STRING "Default companion proxy URL for Mode 1 (PROXY)")
+set(MACWEB_WIDGET_BACKEND "TOOLBOX_EMU" CACHE STRING "UI widget adapter: TOOLBOX_EMU or QD_FLAT")
+set_property(CACHE MACWEB_WIDGET_BACKEND PROPERTY STRINGS TOOLBOX_EMU QD_FLAT)
+
+if(MACWEB_NETWORK_MODE STREQUAL "PROXY")
+    set(MACWEB_NET_MODE_DEF 1)
+else()
+    set(MACWEB_NET_MODE_DEF 3)
+endif()
+if(MACWEB_WIDGET_BACKEND STREQUAL "QD_FLAT")
+    set(MACWEB_WIDGET_DEF 2)
+else()
+    set(MACWEB_WIDGET_DEF 1)
+endif()
+
+# =========================================================================
 # ClassicMac Core Library (CPU, Memory, QuickDraw, Toolbox, OS 7.5.5, Web)
 # =========================================================================
 add_library(classicmac_core STATIC
@@ -171,6 +191,8 @@ add_library(classicmac_core STATIC
     src/m68k.cpp
     src/fonts.cpp
     src/quickdraw.cpp
+    src/mac_toolbox_ui.cpp
+    src/ui_widget_adapter.cpp
     src/resource_mgr.cpp
     src/disk_loader.cpp
     src/http_client.cpp
@@ -184,6 +206,11 @@ add_library(classicmac_core STATIC
 )
 target_include_directories(classicmac_core PUBLIC src PRIVATE "${STB_INC_DIR}")
 target_link_libraries(classicmac_core PUBLIC litehtml qjs SDL2::SDL2-static)
+target_compile_definitions(classicmac_core PUBLIC
+    MACWEB_NETWORK_MODE=${MACWEB_NET_MODE_DEF}
+    MACWEB_DEFAULT_PROXY_URL="${MACWEB_PROXY_URL}"
+    MACWEB_WIDGET_BACKEND=${MACWEB_WIDGET_DEF}
+)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(classicmac_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()

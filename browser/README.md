@@ -1,0 +1,116 @@
+# MacWeb Standalone Browser
+
+`MacWeb` can be built completely independently of the ClassicMac 68000 emulator (no M68k CPU, no Dear ImGui, no Finder desktop required). It shares the `macweb_core` library (`litehtml` + `QuickJS` + `stb_image` + Mac OS Toolkit UI Emulation + `IWidgetFramework` adapter) across:
+
+- **Linux x64** (`macweb`)
+- **Windows x64** (`macweb.exe`, static MinGW-w64)
+- **Real PowerPC Classic Mac OS 7.5.5 – 9.2.2** (PEF/CFM via [Retro68](https://github.com/autc04/Retro68))
+
+---
+
+## Mode 1 vs. Mode 3 Configuration
+
+Configure the network architecture at CMake configure time with `-DMACWEB_NETWORK_MODE=...`:
+
+| Mode | CMake Flag | How It Works | Best For |
+|---|---|---|---|
+| **Mode 1 — Companion Proxy** | `-DMACWEB_NETWORK_MODE=PROXY` | Routes all HTTP/HTTPS traffic over plain HTTP through a companion proxy (`-DMACWEB_PROXY_URL=http://host:port`, e.g., WebOne, Macproxy, or a Raspberry Pi proxy). Zero on-device TLS overhead. | Early PowerPC (601/603), low-RAM Classic Macs, or LAN retro-proxy setups |
+| **Mode 3 — Standalone TLS** *(default)* | `-DMACWEB_NETWORK_MODE=STANDALONE` | Connects directly to modern HTTPS sites with on-device TLS 1.2/1.3 (WinHTTP on Windows, `libcurl` on Linux, Open Transport + `mbedTLS` on PowerPC Classic Mac OS). | PowerPC G3/G4/G5 Macs and modern Linux/Windows desktops |
+
+---
+
+## How to Tell Which Version / Mode a Binary Is
+
+Every `MacWeb` build embeds its compiled mode, active mode, widget adapter, and target architecture in **four places**:
+
+1. **CLI `--version` flag** (Linux / Windows):
+   ```bash
+   ./build-macweb/macweb --version
+   # MacWeb 7.5.5 [Mode 3 (Standalone TLS)] [Widgets: MacToolbox (Emulated)] [Target: Linux x64]
+   #   Compiled default mode : Mode 3 (Mode 3 (Standalone TLS))
+   #   Active network mode   : Mode 3: Standalone Direct HTTPS / On-Device TLS
+   #   Widget framework      : MacToolbox (Emulated)
+   #   Target architecture   : Linux x64
+   ```
+2. **Built-in `about:version` page** (or click the **About** toolbar button): shows a table with the active mode, compiled default mode, proxy URL, widget framework, and target architecture.
+3. **Start page (`about:home`)**: prints the active mode and widget backend directly under the header.
+4. **Window title bar & bottom status bar**: always display `[Mode 1 (Proxy)]` or `[Mode 3 (Standalone TLS)]` and the active widget adapter.
+
+Runtime overrides on Linux / Windows:
+```bash
+./macweb --mode proxy --proxy http://192.168.1.10:8080 --widgets toolbox
+./macweb --mode standalone --widgets flat https://www.google.ca/
+```
+You can also set `MACWEB_PROXY_URL=http://host:port` in the environment, or click the top-right **Mode** / **UI** toolbar buttons to switch live.
+
+---
+
+## Building Standalone
+
+### Linux x64 (Mode 3 — Standalone TLS)
+```bash
+cmake -S browser -B build-macweb-linux -DCMAKE_BUILD_TYPE=Release \
+  -DMACWEB_NETWORK_MODE=STANDALONE \
+  -DMACWEB_WIDGET_BACKEND=TOOLBOX_EMU
+cmake --build build-macweb-linux -j$(nproc)
+./build-macweb-linux/macweb --version
+```
+
+### Linux x64 (Mode 1 — Companion Proxy)
+```bash
+cmake -S browser -B build-macweb-proxy -DCMAKE_BUILD_TYPE=Release \
+  -DMACWEB_NETWORK_MODE=PROXY \
+  -DMACWEB_PROXY_URL=http://192.168.1.10:8080
+cmake --build build-macweb-proxy -j$(nproc)
+./build-macweb-proxy/macweb --version
+```
+
+### Windows x64 Cross-Compile (Static MinGW-w64)
+```bash
+cmake -S browser -B build-macweb-win64 -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/toolchain-mingw64.cmake" \
+  -DMACWEB_NETWORK_MODE=STANDALONE
+cmake --build build-macweb-win64 -j$(nproc)
+```
+
+### PowerPC Classic Mac OS 7.5.5 – 9.2.2 (Retro68)
+Requires [Retro68](https://github.com/autc04/Retro68) built for `powerpc-apple-macos` (set `RETRO68_TOOLCHAIN_ROOT`):
+
+- **Mode 1 (Proxy — zero TLS dependency on Classic Mac OS):**
+  ```bash
+  cmake -S browser -B build-macweb-ppc-proxy -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/toolchain-ppc-retro68.cmake" \
+    -DRETRO68_TOOLCHAIN_ROOT=/opt/Retro68/toolchain \
+    -DMACWEB_NETWORK_MODE=PROXY \
+    -DMACWEB_PROXY_URL=http://192.168.1.10:8080
+  cmake --build build-macweb-ppc-proxy -j$(nproc)
+  ```
+- **Mode 3 (Standalone On-Device TLS 1.2/1.3 via Open Transport + mbedTLS):**
+  ```bash
+  cmake -S browser -B build-macweb-ppc-tls -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/toolchain-ppc-retro68.cmake" \
+    -DRETRO68_TOOLCHAIN_ROOT=/opt/Retro68/toolchain \
+    -DMACWEB_NETWORK_MODE=STANDALONE \
+    -DMACWEB_HAS_MBEDTLS=ON
+  cmake --build build-macweb-ppc-tls -j$(nproc)
+  ```
+
+Convenience `Makefile` shortcuts from the repository root:
+- `make macweb-linux` — Mode 3 standalone Linux build
+- `make macweb-proxy` — Mode 1 proxy Linux build
+- `make macweb-win64` — Mode 3 static Windows x64 build
+- `make macweb-ppc` — Retro68 PowerPC Classic Mac OS build
+
+---
+
+## Pluggable UI Widget Framework Adapter & Mac OS Toolkit Emulation
+
+HTML form controls (`<input>`, `<button>`, `<textarea>`, checkboxes, radios) and standalone browser chrome do **not** hardcode widget drawing. Instead they go through two layers:
+
+1. **Pluggable Widget Adapter (`src/ui_widget_adapter.h` / `IWidgetFramework`)**:
+   - `MacToolboxWidgetAdapter` (`-DMACWEB_WIDGET_BACKEND=TOOLBOX_EMU`, default)
+   - `QuickDrawFlatWidgetAdapter` (`-DMACWEB_WIDGET_BACKEND=QD_FLAT`)
+   - Swap at runtime via `web.setWidgetBackend(...)` or plug in any custom subclass via `web.setWidgetFramework(std::make_unique<MyAdapter>())`.
+2. **Mac OS Toolkit Emulation (`src/mac_toolbox_ui.h` / `.cpp`)**:
+   - Emulates Apple's Inside Macintosh **Control Manager** (`NewControl`, `DisposeControl`, `SetControlValue`, `GetControlValue`, `HiliteControl`, `TestControl`, `Draw1Control`) and **TextEdit** (`TENew`, `TEDispose`, `TESetText`, `TEGetText`, `TEActivate`, `TEDeactivate`, `TEKey`, `TEClick`, `TEUpdate`).
+   - Because `macweb_main.cpp` and `MacToolboxWidgetAdapter` program against these exact Classic Mac Toolbox records and functions, `browser/ppc_macos_main.cpp` reuses the same structure directly against real PowerPC Mac OS `<Controls.h>` + `<TextEdit.h>` + `<QDOffscreen.h>` + `<OpenTransport.h>`.

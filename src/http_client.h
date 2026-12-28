@@ -1,5 +1,6 @@
 #pragma once
 
+#include "macweb_config.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -21,7 +22,14 @@ struct HttpResponse {
 
 class HttpClient {
 public:
-    // Perform an HTTP or HTTPS GET request (native WinHTTP on Windows, dlopen libcurl on Linux)
+    // Configure Mode 1 (Companion Proxy) vs Mode 3 (Standalone Direct TLS)
+    static void setNetworkMode(MacWebNetMode mode, const std::string& proxyUrl = {});
+    static MacWebNetMode networkMode();
+    static std::string proxyUrl();
+
+    // Perform an HTTP or HTTPS GET request
+    // - Mode 3 (Standalone): WinHTTP on Windows, libcurl on Linux, Open Transport + mbedTLS on PPC Mac OS
+    // - Mode 1 (Proxy): routes traffic over HTTP through the configured companion proxy
     static HttpResponse get(const std::string& url, int timeoutSec = 15);
 
     // Resolve a relative href against a base URL (handles absolute, //proto, /root, relative)

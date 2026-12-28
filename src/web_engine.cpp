@@ -289,31 +289,26 @@ public:
         return "Submit";
     }
 
-    void get_content_size(litehtml::size& sz, int max_width) override {
-        int capW = std::max(80, max_width - 12);
-        if (kind == Kind::Hidden) {
-            sz.width = 0; sz.height = 0;
-        } else if (kind == Kind::Checkbox || kind == Kind::Radio) {
-            sz.width = 14; sz.height = 14;
-        } else if (kind == Kind::Submit || kind == Kind::Reset || kind == Kind::Button) {
-            std::string lbl = effectiveButtonLabel();
-            int tw = BitmapFonts::stringWidth(FONT_CHICAGO, lbl);
-            sz.width = std::clamp(tw + 22, 52, capW);
-            sz.height = 22;
-        } else if (kind == Kind::Textarea) {
-            if (value.empty()) {
-                litehtml::string txt;
-                get_text(txt);
-                if (!txt.empty()) { value = txt; defaultValue = txt; cursor = value.size(); }
-            }
-            sz.width = std::clamp(colsAttr * 6 + 14, 120, std::min(420, capW));
-            sz.height = std::clamp(rowsAttr * 13 + 8, 40, 120);
-        } else {
-            // Text / Search / Password input
-            sz.width = std::clamp(sizeAttr * 6 + 14, 96, std::min(420, capW));
-            sz.height = 22;
+    // Map HTML control kind -> framework-neutral widget kind (used by IWidgetFramework adapters)
+    WidgetControlKind widgetKind() const {
+        switch (kind) {
+            case Kind::Password: return WidgetControlKind::PasswordField;
+            case Kind::Textarea: return WidgetControlKind::TextArea;
+            case Kind::Submit:   return WidgetControlKind::DefaultButton;
+            case Kind::Reset:
+            case Kind::Button:   return WidgetControlKind::PushButton;
+            case Kind::Checkbox: return WidgetControlKind::Checkbox;
+            case Kind::Radio:    return WidgetControlKind::RadioButton;
+            default:             return WidgetControlKind::TextField;
         }
     }
+
+    bool isTextEditable() const {
+        return kind == Kind::Text || kind == Kind::Password || kind == Kind::Textarea;
+    }
+
+    // Measurement is delegated to the active widget framework (defined after the container)
+    void get_content_size(litehtml::size& sz, int max_width) override;
 
     std::shared_ptr<litehtml::render_item> create_render_item(const std::shared_ptr<litehtml::render_item>& parent_ri) override;
 
@@ -423,8 +418,9 @@ public:
 
     std::vector<std::weak_ptr<FormControlElement>> formControls;
     std::weak_ptr<FormControlElement> focusedControl;
+    const IWidgetFramework* widgets = nullptr; // Active pluggable widget framework (owned by WebEngine)
 
-    mutable std::mutex imgMutex;
+    mutable sync::mutex imgMutex;
     std::unordered_map<std::string, DecodedImage> imgCache;
     std::function<void(const std::string&)> onRequestImage;
 
@@ -522,7 +518,7 @@ public:
         if (low.find(".svg") != std::string::npos && low.rfind("data:image/png", 0) != 0) return;
 
         {
-            std::lock_guard<std::mutex> lk(imgMutex);
+            sync::lock_guard<sync::mutex> lk(imgMutex);
             if (imgCache.find(url) != imgCache.end()) return;
             if (imgCache.size() > 160) imgCache.clear();
             imgCache[url] = DecodedImage{};
@@ -535,12 +531,12 @@ public:
                 std::vector<uint8_t> raw = decodeBase64(url.substr(b64 + 8));
                 DecodedImage img;
                 if (decodeImageBytes(raw.data(), raw.size(), img)) {
-                    std::lock_guard<std::mutex> lk(imgMutex);
+                    sync::lock_guard<sync::mutex> lk(imgMutex);
                     imgCache[url] = std::move(img);
                     return;
                 }
             }
-            std::lock_guard<std::mutex> lk(imgMutex);
+            sync::lock_guard<sync::mutex> lk(imgMutex);
             imgCache[url].failed = true;
             return;
         }
@@ -556,7 +552,7 @@ public:
         std::string url = resolveImgUrl(src, baseurl);
         if (url.empty()) return;
 
-        std::lock_guard<std::mutex> lk(imgMutex);
+        sync::lock_guard<sync::mutex> lk(imgMutex);
         auto it = imgCache.find(url);
         if (it == imgCache.end() || !it->second.ready || it->second.width <= 0 || it->second.height <= 0) {
             return;
@@ -605,7 +601,7 @@ public:
             std::string url = resolveImgUrl(it->image.c_str(), it->baseurl.c_str());
             DecodedImage snap;
             {
-                std::lock_guard<std::mutex> lk(imgMutex);
+                sync::lock_guard<sync::mutex> lk(imgMutex);
                 auto found = imgCache.find(url);
                 if (found == imgCache.end() || !found->second.ready || found->second.rgba.empty()) continue;
                 snap = found->second;
@@ -752,6 +748,31 @@ private:
     QuickDraw& qd_;
 };
 
+void FormControlElement::get_content_size(litehtml::size& sz, int max_width) {
+    if (kind == Kind::Hidden) {
+        sz.width = 0;
+        sz.height = 0;
+        return;
+    }
+    if (kind == Kind::Textarea && value.empty()) {
+        litehtml::string txt;
+        get_text(txt);
+        if (!txt.empty()) { value = txt; defaultValue = txt; cursor = value.size(); }
+    }
+    std::string label = (kind == Kind::Submit || kind == Kind::Reset || kind == Kind::Button)
+                            ? effectiveButtonLabel() : std::string();
+    int cols = (kind == Kind::Textarea) ? colsAttr : sizeAttr;
+    int w = 0, h = 0;
+    if (owner_ && owner_->widgets) {
+        owner_->widgets->measureControl(widgetKind(), label, cols, rowsAttr, max_width, w, h);
+    } else {
+        MacToolboxWidgetAdapter fallback;
+        fallback.measureControl(widgetKind(), label, cols, rowsAttr, max_width, w, h);
+    }
+    sz.width = w;
+    sz.height = h;
+}
+
 void FormControlElement::draw(litehtml::uint_ptr, int x, int y, const litehtml::position* clip,
                               const std::shared_ptr<litehtml::render_item>& ri) {
     if (!owner_ || kind == Kind::Hidden) return;
@@ -773,135 +794,22 @@ void FormControlElement::draw(litehtml::uint_ptr, int x, int y, const litehtml::
     MacRect r = {static_cast<int16_t>(ly), static_cast<int16_t>(lx),
                  static_cast<int16_t>(ly + h), static_cast<int16_t>(lx + w)};
 
-    if (kind == Kind::Submit || kind == Kind::Reset || kind == Kind::Button) {
-        std::string lbl = effectiveButtonLabel();
-        if (qd.colorMode()) {
-            // Crisp rounded Classic Mac button fill (clipped cleanly inside the 6px rounded corners)
-            RGBColor fill = (kind == Kind::Submit) ? RGBColor{224, 230, 246} : RGBColor{238, 238, 242};
-            qd.fillRectRGB({static_cast<int16_t>(r.top + 1), static_cast<int16_t>(r.left + 2),
-                            static_cast<int16_t>(r.bottom - 1), static_cast<int16_t>(r.right - 2)}, fill);
-            qd.fillRectRGB({static_cast<int16_t>(r.top + 2), static_cast<int16_t>(r.left + 1),
-                            static_cast<int16_t>(r.bottom - 2), static_cast<int16_t>(r.right - 1)}, fill);
-            // Subtle Mac OS 7.5 Platinum top highlight & bottom bevel shadow
-            qd.setForeColor({255, 255, 255});
-            qd.moveTo(static_cast<int16_t>(r.left + 3), static_cast<int16_t>(r.top + 1));
-            qd.lineTo(static_cast<int16_t>(r.right - 4), static_cast<int16_t>(r.top + 1));
-            qd.setForeColor({176, 184, 210});
-            qd.moveTo(static_cast<int16_t>(r.left + 3), static_cast<int16_t>(r.bottom - 2));
-            qd.lineTo(static_cast<int16_t>(r.right - 4), static_cast<int16_t>(r.bottom - 2));
-            qd.setForeColor({44, 52, 92});
-            qd.frameRoundRect(r, 6, 6);
-            qd.setForeColor({0, 0, 0});
-        } else {
-            qd.fillRoundRect(r, 6, 6, QuickDraw::PAT_WHITE);
-            qd.frameRoundRect(r, 6, 6);
-        }
-        qd.state().txFont = FONT_CHICAGO;
-        qd.state().txFace = STYLE_PLAIN;
-        qd.state().txMode = srcOr;
-        qd.drawCenteredString(r, lbl);
-    } else if (kind == Kind::Checkbox) {
-        MacRect box = {static_cast<int16_t>(ly + 1), static_cast<int16_t>(lx + 1),
-                       static_cast<int16_t>(ly + 13), static_cast<int16_t>(lx + 13)};
-        qd.fillRect(box, QuickDraw::PAT_WHITE);
-        qd.frameRect(box);
-        if (checked) {
-            if (qd.colorMode()) qd.setForeColor({44, 92, 196});
-            qd.moveTo(static_cast<int16_t>(box.left + 2), static_cast<int16_t>(box.top + 2));
-            qd.lineTo(static_cast<int16_t>(box.right - 3), static_cast<int16_t>(box.bottom - 3));
-            qd.moveTo(static_cast<int16_t>(box.right - 3), static_cast<int16_t>(box.top + 2));
-            qd.lineTo(static_cast<int16_t>(box.left + 2), static_cast<int16_t>(box.bottom - 3));
-        }
-    } else if (kind == Kind::Radio) {
-        MacRect oval = {static_cast<int16_t>(ly + 1), static_cast<int16_t>(lx + 1),
-                        static_cast<int16_t>(ly + 13), static_cast<int16_t>(lx + 13)};
-        qd.fillOval(oval, QuickDraw::PAT_WHITE);
-        qd.frameOval(oval);
-        if (checked) {
-            MacRect dot = {static_cast<int16_t>(ly + 4), static_cast<int16_t>(lx + 4),
-                           static_cast<int16_t>(ly + 10), static_cast<int16_t>(lx + 10)};
-            qd.fillOval(dot, QuickDraw::PAT_BLACK);
-        }
+    // Delegate painting to the active pluggable widget framework adapter
+    WidgetPaintState st;
+    st.bounds = r;
+    st.kind = widgetKind();
+    st.text = (kind == Kind::Submit || kind == Kind::Reset || kind == Kind::Button)
+                  ? effectiveButtonLabel() : value;
+    st.placeholder = placeholder;
+    st.cursorPos = cursor;
+    st.focused = focused;
+    st.checked = checked;
+    if (owner_->widgets) {
+        owner_->widgets->drawControl(qd, st);
     } else {
-        // Text / Password / Textarea input box
-        qd.fillRect(r, QuickDraw::PAT_WHITE);
-        if (focused) {
-            qd.setForeColor(qd.colorMode() ? RGBColor{44, 92, 204} : RGBColor{0, 0, 0});
-            qd.frameRect(r);
-            qd.frameRect({static_cast<int16_t>(r.top + 1), static_cast<int16_t>(r.left + 1),
-                          static_cast<int16_t>(r.bottom - 1), static_cast<int16_t>(r.right - 1)});
-            qd.setForeColor({0, 0, 0});
-        } else {
-            qd.setForeColor(qd.colorMode() ? RGBColor{84, 90, 118} : RGBColor{0, 0, 0});
-            qd.frameRect(r);
-            qd.setForeColor({0, 0, 0});
-        }
-
-        // Clip text inside input box
-        MacRect innerGlobal = {
-            static_cast<int16_t>(saved.origin.v + r.top + 2),
-            static_cast<int16_t>(saved.origin.h + r.left + 4),
-            static_cast<int16_t>(saved.origin.v + r.bottom - 2),
-            static_cast<int16_t>(saved.origin.h + r.right - 4)
-        };
-        MacRect textClip = {
-            std::max(saved.clipRect.top, innerGlobal.top),
-            std::max(saved.clipRect.left, innerGlobal.left),
-            std::min(saved.clipRect.bottom, innerGlobal.bottom),
-            std::min(saved.clipRect.right, innerGlobal.right)
-        };
-        qd.setClipRect(textClip);
-        qd.state().txFont = FONT_GENEVA;
-        qd.state().txFace = STYLE_PLAIN;
-        qd.state().txMode = srcOr;
-
-        std::string shown;
-        bool isPlaceholder = false;
-        if (!value.empty()) {
-            shown = (kind == Kind::Password) ? std::string(value.size(), '*') : value;
-        } else if (!focused && !placeholder.empty()) {
-            shown = placeholder;
-            isPlaceholder = true;
-        }
-
-        size_t cur = std::min(cursor, shown.size());
-        if (focused) {
-            shown.insert(cur, 1, '|');
-        }
-
-        if (isPlaceholder && qd.colorMode()) qd.setForeColor({132, 136, 152});
-
-        if (kind == Kind::Textarea) {
-            int maxW = std::max(16, r.width() - 10);
-            int lh = BitmapFonts::lineHeight(FONT_GENEVA) + 1;
-            int tx = r.left + 5;
-            int ty = r.top + BitmapFonts::fontAscent(FONT_GENEVA) + 3;
-            for (char ch : shown) {
-                if (ch == '\n') {
-                    tx = r.left + 5;
-                    ty += lh;
-                    continue;
-                }
-                int cw = BitmapFonts::charWidth(FONT_GENEVA, static_cast<uint8_t>(ch));
-                if (tx + cw > r.left + 5 + maxW) {
-                    tx = r.left + 5;
-                    ty += lh;
-                }
-                if (ty > r.bottom + lh) break;
-                qd.moveTo(static_cast<int16_t>(tx), static_cast<int16_t>(ty));
-                qd.drawChar(static_cast<uint8_t>(ch));
-                tx += cw;
-            }
-        } else {
-            int maxW = std::max(16, r.width() - 10);
-            while (shown.size() > 1 && BitmapFonts::stringWidth(FONT_GENEVA, shown) > maxW) {
-                shown.erase(shown.begin());
-            }
-            int textY = r.top + std::max(11, (r.height() + BitmapFonts::fontAscent(FONT_GENEVA)) / 2 - 1);
-            qd.drawStringAt(static_cast<int16_t>(r.left + 5), static_cast<int16_t>(textY), shown);
-        }
+        MacToolboxWidgetAdapter fallback;
+        fallback.drawControl(qd, st);
     }
-
     qd.state() = saved;
 }
 
@@ -1004,7 +912,10 @@ static void setupBrowserGlobals(JSContext* ctx, const std::string& url, const st
 // =========================================================================
 
 WebEngine::WebEngine(QuickDraw& qd)
-    : qd_(qd), container_(std::make_unique<QuickDrawHtmlContainer>(qd)) {
+    : qd_(qd),
+      widgetFw_(createDefaultWidgetFramework()),
+      container_(std::make_unique<QuickDrawHtmlContainer>(qd)) {
+    container_->widgets = widgetFw_.get();
     container_->onRequestImage = [this](const std::string& url) {
         enqueueImageFetch(url);
     };
@@ -1019,11 +930,32 @@ WebEngine::~WebEngine() {
 
 void WebEngine::startImageWorker() {
     imgStop_.store(false);
+#if defined(MACWEB_NO_THREADS)
+    // No background worker on Classic Mac OS: poll() drains imgQueue_ synchronously.
+}
+
+void WebEngine::processOneImageJobSync() {
+    if (imgQueue_.empty()) return;
+    ImageJob job = std::move(imgQueue_.front());
+    imgQueue_.pop_front();
+    if (job.generation != pageGen_.load()) return;
+    HttpResponse resp = HttpClient::get(job.url, 8);
+    DecodedImage img;
+    bool ok = resp.ok && !resp.body.empty() &&
+              decodeImageBytes(resp.body.data(), resp.body.size(), img);
+    if (ok) {
+        container_->imgCache[job.url] = std::move(img);
+        imagesDirty_.store(true);
+    } else {
+        container_->imgCache[job.url].failed = true;
+    }
+}
+#else
     imgWorker_ = std::thread([this]() {
         while (!imgStop_.load()) {
             ImageJob job;
             {
-                std::unique_lock<std::mutex> lk(imgQueueMutex_);
+                sync::unique_lock<sync::mutex> lk(imgQueueMutex_);
                 imgQueueCv_.wait(lk, [this]() { return imgStop_.load() || !imgQueue_.empty(); });
                 if (imgStop_.load()) break;
                 job = std::move(imgQueue_.front());
@@ -1037,7 +969,7 @@ void WebEngine::startImageWorker() {
                 bool ok = resp.ok && !resp.body.empty() &&
                           decodeImageBytes(resp.body.data(), resp.body.size(), img);
                 {
-                    std::lock_guard<std::mutex> lk(container_->imgMutex);
+                    sync::lock_guard<sync::mutex> lk(container_->imgMutex);
                     if (ok) {
                         container_->imgCache[job.url] = std::move(img);
                         imagesDirty_.store(true);
@@ -1050,18 +982,21 @@ void WebEngine::startImageWorker() {
         }
     });
 }
+#endif
 
 void WebEngine::stopImageWorker() {
     imgStop_.store(true);
     imgQueueCv_.notify_all();
+#if !defined(MACWEB_NO_THREADS)
     if (imgWorker_.joinable()) imgWorker_.join();
+#endif
 }
 
 void WebEngine::enqueueImageFetch(const std::string& resolvedUrl) {
     if (pageQueuedImages_ >= 80) return; // Cap per-page image fetches so retro browsing stays fast
     pageQueuedImages_++;
     {
-        std::lock_guard<std::mutex> lk(imgQueueMutex_);
+        sync::lock_guard<sync::mutex> lk(imgQueueMutex_);
         imgQueue_.push_back({resolvedUrl, pageGen_.load()});
     }
     imgQueueCv_.notify_one();
@@ -1072,18 +1007,20 @@ void WebEngine::waitForImages(int maxMs) {
     while (std::chrono::steady_clock::now() < deadline) {
         bool idle = false;
         {
-            std::lock_guard<std::mutex> lk(imgQueueMutex_);
+            sync::lock_guard<sync::mutex> lk(imgQueueMutex_);
             idle = imgQueue_.empty() && imgInFlight_.load() == 0;
         }
         poll();
         if (idle) break;
+#if !defined(MACWEB_NO_THREADS)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+#endif
     }
     poll();
 }
 
 int WebEngine::loadedImageCount() const {
-    std::lock_guard<std::mutex> lk(container_->imgMutex);
+    sync::lock_guard<sync::mutex> lk(container_->imgMutex);
     int n = 0;
     for (const auto& kv : container_->imgCache) {
         if (kv.second.ready) n++;
@@ -1092,17 +1029,73 @@ int WebEngine::loadedImageCount() const {
 }
 
 void WebEngine::joinFetchThread() {
+#if !defined(MACWEB_NO_THREADS)
     if (fetchThread_.joinable()) {
         fetchThread_.join();
     }
+#endif
 }
 
-std::string WebEngine::builtinHomeHtml() {
+void WebEngine::setWidgetFramework(std::unique_ptr<IWidgetFramework> fw) {
+    if (!fw) return;
+    widgetFw_ = std::move(fw);
+    container_->widgets = widgetFw_.get();
+    // Different frameworks measure controls differently -> relayout
+    if (doc_) rebuildDocument(layoutWidth_);
+}
+
+void WebEngine::setWidgetBackend(MacWebWidgetBackend kind) {
+    setWidgetFramework(createWidgetFramework(kind));
+}
+
+const IWidgetFramework& WebEngine::widgetFramework() const {
+    return *widgetFw_;
+}
+
+void WebEngine::setNetworkMode(MacWebNetMode mode, const std::string& proxyUrl) {
+    HttpClient::setNetworkMode(mode, proxyUrl);
+}
+
+MacWebBuildInfo WebEngine::buildInfo() const {
+    MacWebBuildInfo info;
+    info.activeNetMode = HttpClient::networkMode();
+    info.proxyUrl = HttpClient::proxyUrl();
+    info.activeWidgetBackend = widgetFw_ ? widgetFw_->backendName() : MACWEB_WIDGET_DEFAULT_NAME;
+    return info;
+}
+
+std::string WebEngine::builtinVersionHtml(const MacWebBuildInfo& info) {
+    std::string compiled = (info.compiledModeNumber == 1) ? "Mode 1 (Proxy)" : "Mode 3 (Standalone TLS)";
+    return
+        "<html><head><title>About MacWeb</title></head><body>"
+        "<h1>About MacWeb " + escapeHtml(info.version) + "</h1>"
+        "<table border=\"1\">"
+        "<tr><th>Active network mode</th><td>" + escapeHtml(info.modeDetailLabel()) + "</td></tr>"
+        "<tr><th>Compiled default mode</th><td>" + compiled + "</td></tr>"
+        "<tr><th>Proxy URL</th><td>" + escapeHtml(info.proxyUrl) + "</td></tr>"
+        "<tr><th>Widget framework</th><td>" + escapeHtml(info.activeWidgetBackend) + "</td></tr>"
+        "<tr><th>Target</th><td>" + escapeHtml(info.targetArch) + "</td></tr>"
+        "</table>"
+        "<h2>Which version am I running?</h2>"
+        "<ul>"
+        "<li><b>Mode 1 (Proxy)</b>: all traffic goes as plain HTTP through a companion proxy. "
+        "The proxy handles TLS. Use this on 68k Macs or low-RAM PowerPC Macs.</li>"
+        "<li><b>Mode 3 (Standalone TLS)</b>: connects straight to HTTPS sites and does TLS on the machine "
+        "itself (WinHTTP, libcurl, or Open Transport + mbedTLS on PowerPC).</li>"
+        "</ul>"
+        "<p>The window title, the status bar, and the <code>--version</code> flag also show the mode.</p>"
+        "<p><a href=\"about:home\">Back to Start Page</a></p>"
+        "</body></html>";
+}
+
+std::string WebEngine::builtinHomeHtml(const MacWebBuildInfo& info) {
     return
         "<html><head><title>MacWeb 7.5 - Start Page</title></head><body>"
         "<h1>MacWeb 7.5 (litehtml + QuickJS)</h1>"
         "<p>Built-in Mac OS 7.5.5 Web Browser running <b>litehtml</b> (HTML/CSS) "
-        "+ embedded <b>QuickJS</b> JavaScript engine over native TLS 1.3 HTTPS.</p>"
+        "+ embedded <b>QuickJS</b> JavaScript engine.</p>"
+        "<p><b>" + escapeHtml(info.modeShortLabel()) + "</b> | Widgets: " +
+        escapeHtml(info.activeWidgetBackend) + " | <a href=\"about:version\">About this build</a></p>"
         "<hr>"
         "<h2>Classic Macintosh Bookmarks</h2>"
         "<ul>"
@@ -1271,7 +1264,7 @@ void WebEngine::loadHtml(const std::string& url, const std::string& html, bool r
     pageGen_.fetch_add(1);
     pageQueuedImages_ = 0;
     {
-        std::lock_guard<std::mutex> lk(imgQueueMutex_);
+        sync::lock_guard<sync::mutex> lk(imgQueueMutex_);
         imgQueue_.clear();
     }
 
@@ -1287,7 +1280,8 @@ void WebEngine::loadHtml(const std::string& url, const std::string& html, bool r
     rebuildDocument(layoutWidth_);
     if (!container_->caption.empty()) pageTitle_ = container_->caption;
     statusText_ = "Done (" + std::to_string(currentHtml_.size() / 1024 + 1) + " KB)" +
-                  (jsEnabled_ ? " [JS On]" : " [JS Off]");
+                  (jsEnabled_ ? " [JS On]" : " [JS Off]") +
+                  (HttpClient::networkMode() == MacWebNetMode::Proxy ? " [Mode 1]" : " [Mode 3]");
 }
 
 void WebEngine::rebuildDocument(int width) {
@@ -1325,7 +1319,11 @@ void WebEngine::navigate(const std::string& rawUrl, bool addToHistory) {
 
     currentUrl_ = url;
     if (url == "about:home") {
-        loadHtml(url, builtinHomeHtml(), true);
+        loadHtml(url, builtinHomeHtml(buildInfo()), true);
+        return;
+    }
+    if (url == "about:version" || url == "about:macweb") {
+        loadHtml(url, builtinVersionHtml(buildInfo()), false);
         return;
     }
     if (url == "about:jstest") {
@@ -1341,24 +1339,39 @@ void WebEngine::navigate(const std::string& rawUrl, bool addToHistory) {
     // Launch non-blocking background HTTPS GET!
     joinFetchThread();
     {
-        std::lock_guard<std::mutex> lk(fetchMutex_);
+        sync::lock_guard<sync::mutex> lk(fetchMutex_);
         fetchReady_ = false;
         fetchRequestedUrl_ = url;
     }
     loading_.store(true);
     statusText_ = "Connecting to " + url + "...";
 
+#if defined(MACWEB_NO_THREADS)
+    // Classic Mac OS: the blocking GET runs on the next poll(), so the host app
+    // gets a chance to paint "Connecting to ..." in the status bar first.
+#else
     fetchThread_ = std::thread([this, url]() {
         HttpResponse resp = HttpClient::get(url, 15);
-        std::lock_guard<std::mutex> lk(fetchMutex_);
+        sync::lock_guard<sync::mutex> lk(fetchMutex_);
         fetchResult_ = std::move(resp);
         fetchReady_ = true;
         loading_.store(false);
     });
+#endif
 }
 
 bool WebEngine::poll() {
     bool updated = false;
+
+#if defined(MACWEB_NO_THREADS)
+    if (loading_.load() && !fetchReady_) {
+        fetchResult_ = HttpClient::get(fetchRequestedUrl_, 15);
+        fetchReady_ = true;
+        loading_.store(false);
+    } else if (!imgQueue_.empty()) {
+        processOneImageJobSync(); // one image per poll keeps the event loop responsive
+    }
+#endif
 
     // Reflow cleanly when newly fetched background images finish decoding!
     if (imagesDirty_.exchange(false) && doc_) {
@@ -1372,7 +1385,7 @@ bool WebEngine::poll() {
     HttpResponse resp;
     std::string reqUrl;
     {
-        std::lock_guard<std::mutex> lk(fetchMutex_);
+        sync::lock_guard<sync::mutex> lk(fetchMutex_);
         if (!fetchReady_) return updated;
         fetchReady_ = false;
         resp = std::move(fetchResult_);
@@ -1538,40 +1551,10 @@ bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
         }
         return true;
     }
-    if (ascii == 8) { // Backspace
-        if (fc->cursor > 0 && !fc->value.empty()) {
-            fc->value.erase(fc->cursor - 1, 1);
-            fc->cursor--;
-        }
-        return true;
-    }
-    if (ascii == 127) { // Delete
-        if (fc->cursor < fc->value.size()) {
-            fc->value.erase(fc->cursor, 1);
-        }
-        return true;
-    }
-    if (ascii == 28) { // Left
-        if (fc->cursor > 0) fc->cursor--;
-        return true;
-    }
-    if (ascii == 29) { // Right
-        if (fc->cursor < fc->value.size()) fc->cursor++;
-        return true;
-    }
-    if (ascii == 1) { // Home
-        fc->cursor = 0;
-        return true;
-    }
-    if (ascii == 4) { // End
-        fc->cursor = fc->value.size();
-        return true;
-    }
+    bool multiline = (fc->kind == FormControlElement::Kind::Textarea);
     if (ascii == '\r' || ascii == '\n') {
-        if (fc->kind == FormControlElement::Kind::Textarea) {
-            fc->value.insert(fc->cursor, 1, '\n');
-            fc->cursor++;
-            return true;
+        if (multiline) {
+            return widgetFw_->handleTextKey(fc->value, fc->cursor, ascii, true);
         }
         // Submit the enclosing <form> when pressing Enter inside a single-line <input>!
         auto form = findEnclosingForm(fc);
@@ -1605,12 +1588,9 @@ bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
         navigate(baseTarget, true);
         return true;
     }
-    if (ascii >= 32 && ascii < 127) {
-        fc->value.insert(fc->cursor, 1, static_cast<char>(ascii));
-        fc->cursor++;
-        return true;
-    }
-    return false;
+    // Text editing (typing, Backspace, Delete, arrows, Home/End) goes through the widget framework's
+    // TextEdit-compatible handler so every adapter edits text the same way.
+    return widgetFw_->handleTextKey(fc->value, fc->cursor, ascii, multiline);
 }
 
 bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScrollbar) {
@@ -1658,18 +1638,12 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                 c->focused = true;
                 // Position cursor close to clicked horizontal offset for single-line inputs
                 if (c->kind != FormControlElement::Kind::Textarea && !c->value.empty()) {
-                    int clickRelX = docX - (r.x + 5);
-                    size_t best = c->value.size();
-                    int accW = 0;
-                    for (size_t i = 0; i < c->value.size(); ++i) {
-                        uint8_t ch = (c->kind == FormControlElement::Kind::Password)
-                                         ? static_cast<uint8_t>('*')
-                                         : static_cast<uint8_t>(c->value[i]);
-                        int cw = BitmapFonts::charWidth(FONT_GENEVA, ch);
-                        if (clickRelX < accW + cw / 2) { best = i; break; }
-                        accW += cw;
-                    }
-                    c->cursor = best;
+                    WidgetPaintState st;
+                    st.bounds = {static_cast<int16_t>(r.y), static_cast<int16_t>(r.x),
+                                 static_cast<int16_t>(r.y + r.height), static_cast<int16_t>(r.x + r.width)};
+                    st.kind = c->widgetKind();
+                    st.text = c->value;
+                    c->cursor = widgetFw_->hitTestTextCursor(st, docX);
                 } else {
                     c->cursor = c->value.size();
                 }
