@@ -150,6 +150,8 @@ public:
     bool loadImages() const { return loadImages_; }
     // Netscape bookmark file (importable by every browser) for (title, url) pairs
     static std::string buildBookmarksHtml(const std::vector<std::pair<std::string, std::string>>& bookmarks);
+    // Cookies & Storage inspector (cookie jar + localStorage/sessionStorage/IndexedDB of the current origin)
+    std::string buildStorageInspectorHtml() const;
     std::string buildPageInfoHtml() const;
 
     // Pluggable UI Widget Framework Adapter
@@ -221,6 +223,7 @@ private:
     bool jsEnabled_ = true;
     bool prefersDark_ = false;
     bool loadImages_ = true;
+    std::string lastWebUrl_;   // last http(s) page (Cookies & Storage inspector target)
 
     // HTML5 Drag & Drop pointer session (armed on press over draggable="true", active after 4px)
     bool dragPending_ = false;

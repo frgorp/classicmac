@@ -630,6 +630,10 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     desktop_.setMenuBlinkCount(cfg.menu_blink);
     desktop_.setCaretBlinkRate(cfg.caret_blink);
     desktop_.setShowLauncherAtStartup(cfg.show_launcher_at_startup);
+    // [input] Mouse & Keyboard control panel: double-click speed, key repeat rate / delay
+    desktop_.setDoubleClickSpeed(cfg.double_click_speed);
+    desktop_.setKeyRepeatRate(cfg.key_repeat_rate);
+    desktop_.setKeyRepeatDelay(cfg.key_repeat_delay);
     desktop_.reset(opts_.fastBoot);
     // Classic Mac Screen Saver preferences ([screensaver] in classicmac.ini; defaults when absent)
     desktop_.setScreenSaverModeById(cfg.screensaver_mode);
@@ -1273,6 +1277,9 @@ void ClassicMacApp::saveConfigNow(bool showNotice) {
     cfg.menu_blink = desktop_.menuBlinkCount();
     cfg.caret_blink = desktop_.caretBlinkRate();
     cfg.show_launcher_at_startup = desktop_.showLauncherAtStartup();
+    cfg.double_click_speed = desktop_.doubleClickSpeed();
+    cfg.key_repeat_rate = desktop_.keyRepeatRate();
+    cfg.key_repeat_delay = desktop_.keyRepeatDelay();
 
     if (cfg.saveToFile(configPath_)) {
         if (showNotice) alertMsg_ = "Saved settings to " + configPath_;
@@ -1667,6 +1674,22 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
         if (ev.key.windowID != mainId) return;
         if (io.WantCaptureKeyboard) return;
 
+        // Pace host auto-repeat with the Mouse & Keyboard control panel (delay before repeat, repeat interval)
+        {
+            uint32_t now = SDL_GetTicks();
+            if (ev.key.repeat == 0) {
+                keyFirstDownMs_ = now;
+                keyLastRepeatMs_ = now;
+                dropTextRepeat_ = false;
+            } else {
+                bool ok = (now - keyFirstDownMs_) >= static_cast<uint32_t>(desktop_.keyRepeatDelayMs()) &&
+                          (now - keyLastRepeatMs_) >= static_cast<uint32_t>(desktop_.keyRepeatIntervalMs());
+                dropTextRepeat_ = !ok;
+                if (!ok) return;
+                keyLastRepeatMs_ = now;
+            }
+        }
+
         // Drive live Apple ADB KeyMap immediately for EVERY key (Space, WASD, arrows, modifiers, numpad!)
         int macVk = sdlScancodeToMacKeyCode(static_cast<int>(ev.key.keysym.scancode));
         lastKeyDownMacVk_ = macVk;
@@ -1708,6 +1731,7 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
 
     if (ev.type == SDL_TEXTINPUT && ev.text.windowID == mainId) {
         if (io.WantCaptureKeyboard) return;
+        if (dropTextRepeat_) { dropTextRepeat_ = false; return; } // auto-repeat paced out above
         bool shift = (SDL_GetModState() & KMOD_SHIFT) != 0;
         for (const char* p = ev.text.text; *p; ++p) {
             uint8_t ch = static_cast<uint8_t>(*p);
@@ -1775,7 +1799,7 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
         SDL_Keymod mod = SDL_GetModState();
         bool shift = (mod & KMOD_SHIFT) != 0;
         bool cmd   = (mod & (KMOD_CTRL | KMOD_GUI | KMOD_ALT)) != 0;
-        bool dbl   = (ev.button.clicks >= 2);
+        bool dbl   = desktop_.registerClickAndCheckDouble(mx, my); // live Mouse control panel threshold
         desktop_.onMouseDown(mx, my, shift, cmd, dbl);
         return;
     }
@@ -3331,6 +3355,16 @@ void ClassicMacApp::renderMemoryWindow() {
     if (ImGui::Button("ROM")) jumpTo(ROM_BASE);
     ImGui::SameLine();
     if (ImGui::Button("VRAM")) jumpTo(COLOR_VRAM_BASE);
+
+    // 1-click Quick-Jump bar (zones resolved live from low-memory globals + current CPU stacks)
+    ImGui::TextDisabled("Quick-Jump:");
+    for (const auto& qj : mem_.quickJumpTargets(cpu_.a[7], cpu_.a[5], desktop_.ppcCpu().gpr[1])) {
+        ImGui::SameLine();
+        char lbl[48];
+        std::snprintf(lbl, sizeof(lbl), "%s##qj", qj.label);
+        if (ImGui::SmallButton(lbl)) jumpTo(qj.addr);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n$%06X", qj.tip, static_cast<unsigned>(qj.addr));
+    }
 
     // Search row
     ImGui::SetNextItemWidth(220.0f);

@@ -527,6 +527,10 @@ private:
         std::vector<uint8_t> savedBits1;
     };
     MenuTrackState menuTrack_{};
+    // Palette Manager pmUpdates per PaletteHandle + SoundLib SoundConverter instances
+    std::unordered_map<uint32_t, int16_t> paletteUpdates_;
+    std::unordered_map<uint32_t, MacAudio::SoundConverterState> soundConverters_;
+    uint32_t nextSoundConverter_ = 0x53430001u; // 'SC' + serial
     int16_t hilitedMenuID_ = 0;
 
     struct ControlTrackState {

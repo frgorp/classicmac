@@ -144,6 +144,17 @@ bool EmulatorConfig::parseString(const std::string& content) {
             else if (key == "show_day_of_week") show_day_of_week = parseBool(val, show_day_of_week);
             else if (key == "flash_separators") flash_separators = parseBool(val, flash_separators);
         }
+        if (section == "input") {
+            auto speed3 = [&](const std::string& v, int cur, const char* a, const char* b, const char* c) {
+                if (v == a) return 0;
+                if (v == b) return 1;
+                if (v == c) return 2;
+                return (v.empty() || !std::isdigit(static_cast<unsigned char>(v[0]))) ? cur : std::clamp(std::atoi(v.c_str()), 0, 2);
+            };
+            if (key == "double_click_speed") double_click_speed = speed3(val, double_click_speed, "slow", "medium", "fast");
+            else if (key == "key_repeat_rate") key_repeat_rate = speed3(val, key_repeat_rate, "slow", "medium", "fast");
+            else if (key == "key_repeat_delay") key_repeat_delay = speed3(val, key_repeat_delay, "long", "medium", "short");
+        }
         if (section == "general") {
             if (key == "menu_blink") menu_blink = std::clamp(std::atoi(val.c_str()), 0, 3);
             else if (key == "caret_blink") {
@@ -257,6 +268,10 @@ std::string EmulatorConfig::serialize() const {
         << "menu_blink = " << std::clamp(menu_blink, 0, 3) << "\n"
         << "caret_blink = " << (caret_blink <= 0 ? "slow" : (caret_blink == 1 ? "medium" : "fast")) << "\n"
         << "show_launcher_at_startup = " << (show_launcher_at_startup ? "true" : "false") << "\n\n"
+        << "[input]\n"
+        << "double_click_speed = " << (double_click_speed <= 0 ? "slow" : (double_click_speed == 1 ? "medium" : "fast")) << "\n"
+        << "key_repeat_rate = " << (key_repeat_rate <= 0 ? "slow" : (key_repeat_rate == 1 ? "medium" : "fast")) << "\n"
+        << "key_repeat_delay = " << (key_repeat_delay <= 0 ? "long" : (key_repeat_delay == 1 ? "medium" : "short")) << "\n\n"
         << "[bookmarks]\n";
     for (size_t i = 0; i < bookmarks.size(); ++i) {
         oss << "bookmark_" << i << " = " << bookmarks[i].first << "|" << bookmarks[i].second << "\n";

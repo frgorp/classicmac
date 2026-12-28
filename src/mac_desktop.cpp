@@ -1148,6 +1148,13 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     scriptStatus_ = "Ready";
     loadScriptPreset(0);
     menuBlinkTicks_ = 0;
+    printQueue_.clear();
+    printJobsCompleted_ = 0;
+    printJobsCancelled_ = 0;
+    dblTestCount_ = 0;
+    dblTestFlash_ = 0;
+    keyTestText_.clear();
+    lastClickValid_ = false;
     tb_.setImmersiveMode(immersiveMode_);
     ppcTb_.setImmersiveMode(immersiveMode_);
     dragPatternEditor_ = false;
@@ -1417,6 +1424,20 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             int16_t ty = static_cast<int16_t>((sh - 120) / 2);
             return {ty, lx, static_cast<int16_t>(ty + 120), static_cast<int16_t>(lx + 360)};
         }
+        case DeskWinKind::PageSetupDialog: {
+            int16_t lx = static_cast<int16_t>((sw - 380) / 2);
+            int16_t ty = static_cast<int16_t>(std::max(30, (sh - 200) / 2 - 40));
+            return {ty, lx, static_cast<int16_t>(ty + 200), static_cast<int16_t>(lx + 380)};
+        }
+        case DeskWinKind::PrintDialog: {
+            int16_t lx = static_cast<int16_t>((sw - 400) / 2);
+            int16_t ty = static_cast<int16_t>(std::max(30, (sh - 220) / 2 - 40));
+            return {ty, lx, static_cast<int16_t>(ty + 220), static_cast<int16_t>(lx + 400)};
+        }
+        case DeskWinKind::PrintMonitor:
+            return hi ? MacRect{420, 560, 640, 980} : MacRect{110, 60, 330, 470};
+        case DeskWinKind::MouseKeyboardCP:
+            return hi ? MacRect{100, 300, 390, 690} : MacRect{36, 60, 326, 450};
         case DeskWinKind::TextClipping:
             return hi ? MacRect{112, 260, 312, 560} : MacRect{70, 92, 254, 392};
         case DeskWinKind::AudioCDPlayer:
@@ -2149,6 +2170,11 @@ void MacDesktop::tick() {
         menuBlinkTicks_--;
         dirty_ = true;
     }
+    if (dblTestFlash_ > 0) {
+        dblTestFlash_--;
+        if (dblTestFlash_ == 0) dirty_ = true;
+    }
+    tickPrintMonitor();
     // Classic Mac Screen Saver animation & idle-timeout activation
     if (screenSaverActive_) {
         screenSaverFrame_++;
@@ -2774,7 +2800,7 @@ std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
 
     return {
         {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File...", "Key Caps", "Alarm Clock", "Scrapbook", "-", "Recent Applications", "Recent Documents", "Chooser", "Extensions Manager", "-", immersiveMode_ ? "Exit Immersive Mode" : "Enter Immersive Mode", "-", "AppleCD Audio Player", "Graphing Calculator", "Jigsaw Puzzle", "Launcher", "SimpleSound", "Disk First Aid", "Map", "Script Editor"}, false},
-        {"File",    36, 36, {"New SimpleText Doc", "New Folder", "New Sticky Note", "Open Selected", "Close Window", "-", "Get Info", "Duplicate", "Make Alias", "Find...", "-", "Launch Bounce (68k)", "Launch QuickDraw (68k)", "Launch MacWeb (PPC)", "Launch Mandelbrot (PPC)"}, false},
+        {"File",    36, 36, {"New SimpleText Doc", "New Folder", "New Sticky Note", "Open Selected", "Close Window", "-", "Get Info", "Duplicate", "Make Alias", "Find...", "-", "Launch Bounce (68k)", "Launch QuickDraw (68k)", "Launch MacWeb (PPC)", "Launch Mandelbrot (PPC)", "-", "Page Setup...", "Print..."}, false},
         {"Edit",    74, 36, {"Undo", "-", "Cut", "Copy", "Paste", "Clear", "-", "Select All", "-", "Create Text Clipping"}, false},
         {"View",    112, 42, {"by Small Icon", "by Icon", "by Name", "by Size", "by Kind", "by Label", "by Date", "-", "Clean Up by Name", "Clean Up Selection"}, false},
         {"Label",   156, 46, {"None", "Essential", "Hot", "In Progress", "Cool", "Personal", "Project 1", "Project 2"}, false},
@@ -3300,6 +3326,18 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
             break;
         case DeskWinKind::ScriptDialog:
             renderScriptDialog(w);
+            break;
+        case DeskWinKind::PageSetupDialog:
+            renderPageSetup(w);
+            break;
+        case DeskWinKind::PrintDialog:
+            renderPrintDialog(w);
+            break;
+        case DeskWinKind::PrintMonitor:
+            renderPrintMonitor(w);
+            break;
+        case DeskWinKind::MouseKeyboardCP:
+            renderMouseKeyboard(w, active);
             break;
     }
 
@@ -4108,6 +4146,7 @@ void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
     if (vw >= 436) drawBtn(348, 376, "+Bm", false);
     if (vw >= 470) drawBtn(379, 411, "Hist", webHistoryOpen_);
     if (vw >= 506) drawBtn(414, 446, "Dark", web.prefersDarkMode());
+    if (vw >= 540) drawBtn(449, 477, "Img", web.loadImages());
     drawBtn(vw - 54, vw - 30, "Up");
     drawBtn(vw - 28, vw - 4,  "Dn");
 
@@ -5048,6 +5087,7 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
             qd_.lineTo(static_cast<int16_t>(std::min(width - 8, 440)), 290);
         }
         qd_.drawCheckbox(14, 300, "Show Launcher at system startup", showLauncherAtStartup_);
+        qd_.drawButton({296, 300, 314, static_cast<int16_t>(std::min(width - 10, 436))}, "Mouse & Keys...", false);
     } else if (controlPanelTab_ == 1) {
         // Tab 1: Monitors & Sound
         qd_.state().txFont = FONT_CHICAGO;
@@ -6382,7 +6422,11 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
             recordRecentApp({"Script Editor", "desk_win", "scripteditor", -1, -1, static_cast<int>(DeskWinKind::ScriptEditor)});
         }
     } else if (menuIdx == 1) { // File Menu
-        if (itemIdx == 0) {
+        if (itemIdx == 16) {
+            openPageSetup();
+        } else if (itemIdx == 17) {
+            openPrintDialog();
+        } else if (itemIdx == 0) {
             textDocTitle_ = "Untitled";
             textDoc_.clear();
             textDocHostPath_.clear();
@@ -7573,6 +7617,18 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             case DeskWinKind::ScriptDialog:
                 if (ly >= fw->rect.height() - 32) closeWindow(fw->id);
                 break;
+            case DeskWinKind::PageSetupDialog:
+                handlePageSetupClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::PrintDialog:
+                handlePrintDialogClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::PrintMonitor:
+                handlePrintMonitorClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::MouseKeyboardCP:
+                handleMouseKeyboardClick(*fw, lx, ly);
+                break;
         }
         render();
         return;
@@ -8413,6 +8469,18 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
             return;
         }
     }
+    if (cmd && (ascii == 'p' || ascii == 'P')) {
+        openPrintDialog();
+        render();
+        return;
+    }
+    if (cmd && shift && (ascii == 'i' || ascii == 'I')) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
+            setWebLoadImages(!tb_.webEngine().loadImages());
+            render();
+            return;
+        }
+    }
     if (cmd && (ascii == 'i' || ascii == 'I')) {
         if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
             openWebPageInfo();
@@ -9045,6 +9113,16 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         handleScriptEditorKey(ascii);
     } else if (tw->kind == DeskWinKind::ScriptDialog) {
         if (ascii == '\r' || ascii == '\n' || ascii == 27 || ascii == 3) closeWindow(tw->id);
+    } else if (tw->kind == DeskWinKind::PageSetupDialog) {
+        if (ascii == '\r' || ascii == '\n' || ascii == 3) { showToast("Page Setup saved."); closeWindow(tw->id); }
+        else if (ascii == 27) closeWindow(tw->id);
+    } else if (tw->kind == DeskWinKind::PrintDialog) {
+        if (ascii == '\r' || ascii == '\n' || ascii == 3) submitPrintJob();
+        else if (ascii == 27) closeWindow(tw->id);
+    } else if (tw->kind == DeskWinKind::MouseKeyboardCP) {
+        if (ascii == 8) { if (!keyTestText_.empty()) keyTestText_.pop_back(); }
+        else if (ascii == 27) closeWindow(tw->id);
+        else if (ascii >= 32 && ascii < 127 && keyTestText_.size() < 48) keyTestText_.push_back(static_cast<char>(ascii));
     } else if (tw->kind == DeskWinKind::FinderFolder) {
         if ((ascii == '\r' || ascii == '\n') && tw->selectedItem >= 0) {
             const auto* items = folderItems(tw->volumeIndex);
@@ -10248,6 +10326,7 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool
             webBookmarksOpen_ = false;
         }
         else if (vw >= 506 && lx >= 414 && lx <= 446) { setWebDarkMode(!web.prefersDarkMode()); }
+        else if (vw >= 540 && lx >= 449 && lx <= 477) { setWebLoadImages(!web.loadImages()); }
         else if (lx >= vw - 54 && lx <= vw - 30) { web.scrollBy(-64); }
         else if (lx >= vw - 28 && lx <= vw - 4)  { web.scrollBy(64); }
         return;
@@ -10845,6 +10924,10 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
             for (int i = 0; i < 3; ++i) {
                 if (lx >= 306 + i * 44 && lx <= 346 + i * 44) { setCaretBlinkRate(i); return; }
             }
+            return;
+        }
+        if (lx >= 300 && lx <= 436 && ly >= 296 && ly <= 314) {
+            openMouseKeyboardPanel();
             return;
         }
         if (lx >= 14 && lx <= 260 && ly >= 296 && ly <= 314) {
@@ -18428,6 +18511,476 @@ void MacDesktop::renderScriptDialog(const DeskWindow& w) {
     }
     qd_.drawButton({static_cast<int16_t>(height - 30), static_cast<int16_t>(width - 84),
                     static_cast<int16_t>(height - 10), static_cast<int16_t>(width - 14)}, "OK", true);
+}
+
+
+// =========================================================================
+// Page Setup, Print & PrintMonitor background spooler
+// =========================================================================
+
+bool MacDesktop::printableSourceForTopWindow(std::string& docName, std::string& source, int& pages) const {
+    const DeskWindow* tw = nullptr;
+    for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+        const auto& w = windows_[static_cast<size_t>(i)];
+        if (!w.visible) continue;
+        if (w.kind == DeskWinKind::PageSetupDialog || w.kind == DeskWinKind::PrintDialog ||
+            w.kind == DeskWinKind::PrintMonitor) continue;
+        tw = &w;
+        break;
+    }
+    if (!tw || tw->shaded) return false;
+    switch (tw->kind) {
+        case DeskWinKind::TeachText: {
+            docName = textDocTitle_.empty() ? std::string("Untitled") : textDocTitle_;
+            source = "SimpleText";
+            int lines = 1 + static_cast<int>(std::count(textDoc_.begin(), textDoc_.end(), '\n'));
+            pages = std::max(1, (lines + 49) / 50);
+            return true;
+        }
+        case DeskWinKind::NotePad: {
+            docName = "Note Pad";
+            source = "Note Pad";
+            pages = 0;
+            for (const auto& pg : notePages_) if (!pg.empty()) ++pages;
+            pages = std::max(1, pages);
+            return true;
+        }
+        case DeskWinKind::MacPaint:
+            docName = "untitled painting";
+            source = "MacPaint";
+            pages = 1;
+            return true;
+        case DeskWinKind::Stickies: {
+            const StickyNote* sn = stickyNoteForWindow(*tw);
+            docName = "Sticky Note " + std::to_string(sn ? sn->id : 1);
+            source = "Stickies";
+            pages = 1;
+            return true;
+        }
+        case DeskWinKind::WebBrowser: {
+            const auto& web = tb_.webEngine();
+            docName = web.pageTitle().empty() ? web.currentUrl() : web.pageTitle();
+            source = "MacWeb";
+            pages = std::max(1, web.contentHeight() / 700 + 1);
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+void MacDesktop::openPageSetup() {
+    openOrFocusWindow(DeskWinKind::PageSetupDialog, "Page Setup", defaultRectForKind(DeskWinKind::PageSetupDialog));
+}
+
+bool MacDesktop::openPrintDialog() {
+    std::string doc, src;
+    int pages = 1;
+    if (!printableSourceForTopWindow(doc, src, pages)) {
+        showToast("There is nothing to print in the active window.");
+        if (onBeep) onBeep();
+        return false;
+    }
+    printDocName_ = doc;
+    printSource_ = src;
+    printDocPages_ = pages;
+    printAllPages_ = true;
+    printFrom_ = 1;
+    printTo_ = pages;
+    openOrFocusWindow(DeskWinKind::PrintDialog, "Print", defaultRectForKind(DeskWinKind::PrintDialog));
+    return true;
+}
+
+bool MacDesktop::submitPrintJob() {
+    if (printDocName_.empty()) return false;
+    PrintJobInfo job;
+    job.docName = printDocName_;
+    job.source = printSource_;
+    job.pages = printAllPages_ ? printDocPages_ : std::max(1, std::min(printTo_, printDocPages_) - printFrom_ + 1);
+    job.copies = printCopies_;
+    job.totalSheets = job.pages * job.copies;
+    job.toFile = printToFile_;
+    printQueue_.push_back(job);
+    for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+        if (windows_[static_cast<size_t>(i)].kind == DeskWinKind::PrintDialog) closeWindow(windows_[static_cast<size_t>(i)].id);
+    }
+    openOrFocusWindow(DeskWinKind::PrintMonitor, "PrintMonitor", defaultRectForKind(DeskWinKind::PrintMonitor));
+    showToast("Printing '" + job.docName + "' in the background...");
+    dirty_ = true;
+    return true;
+}
+
+bool MacDesktop::cancelCurrentPrintJob() {
+    if (printQueue_.empty()) return false;
+    std::string nm = printQueue_.front().docName;
+    printQueue_.erase(printQueue_.begin());
+    printJobsCancelled_++;
+    showToast("Printing of '" + nm + "' was cancelled.");
+    dirty_ = true;
+    return true;
+}
+
+void MacDesktop::tickPrintMonitor() {
+    if (printQueue_.empty()) return;
+    auto& j = printQueue_.front();
+    if (++j.tickInSheet >= kTicksPerPrintedSheet) {
+        j.tickInSheet = 0;
+        j.sheetsDone++;
+    }
+    if ((frameCount_ % 3) == 0) dirty_ = true; // Animate PrintMonitor progress stripes
+    if (j.sheetsDone < j.totalSheets) return;
+    PrintJobInfo done = j;
+    printQueue_.erase(printQueue_.begin());
+    printJobsCompleted_++;
+    if (done.toFile) {
+        std::string base = done.docName + ".ps";
+        std::string nm = base;
+        auto taken = [&](const std::string& n) { for (const auto& it : hdItems_) if (it.name == n) return true; return false; };
+        for (int k = 2; taken(nm) && k < 999; ++k) nm = done.docName + " " + std::to_string(k) + ".ps";
+        HDItem ps;
+        ps.name = nm;
+        ps.iconType = 2;
+        ps.actionId = "ps:" + nm;
+        ps.fileType = fourCC("TEXT");
+        ps.creator = fourCC("ttxt");
+        ps.sizeBytes = static_cast<uint32_t>(done.pages) * 14336u;
+        ps.userCreated = true;
+        hdItems_.push_back(std::move(ps));
+        showToast("Saved PostScript file '" + nm + "' to Macintosh HD.");
+    } else {
+        showToast("'" + done.docName + "' finished printing.");
+    }
+    dirty_ = true;
+}
+
+void MacDesktop::renderPageSetup(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {236, 236, 244});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+    auto radio = [&](int x, int y, const std::string& lbl, bool on) {
+        MacRect cr = {static_cast<int16_t>(y), static_cast<int16_t>(x), static_cast<int16_t>(y + 11), static_cast<int16_t>(x + 11)};
+        qd_.fillOval(cr, QuickDraw::PAT_WHITE);
+        qd_.frameOval(cr);
+        if (on) qd_.fillOval({static_cast<int16_t>(y + 3), static_cast<int16_t>(x + 3), static_cast<int16_t>(y + 8), static_cast<int16_t>(x + 8)}, QuickDraw::PAT_BLACK);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(static_cast<int16_t>(x + 16), static_cast<int16_t>(y + 9), lbl);
+    };
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = srcOr;
+    qd_.drawStringAt(14, 20, chooserDriverName() + " Page Setup");
+    qd_.moveTo(10, 26); qd_.lineTo(static_cast<int16_t>(width - 10), 26);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(14, 42, "Paper:");
+    static const char* kPaper[3] = {"US Letter (8.5 x 11 in)", "A4 (210 x 297 mm)", "US Legal (8.5 x 14 in)"};
+    for (int i = 0; i < 3; ++i) radio(20, 48 + i * 18, kPaper[i], paperSize_ == i);
+
+    qd_.drawStringAt(214, 42, "Orientation:");
+    MacRect por = {48, 214, 104, 264};
+    MacRect lan = {56, 276, 96, 346};
+    for (int i = 0; i < 2; ++i) {
+        MacRect r = (i == 0) ? por : lan;
+        bool sel = (pageLandscape_ == (i == 1));
+        MacRect frame = {static_cast<int16_t>(r.top - 3), static_cast<int16_t>(r.left - 3), static_cast<int16_t>(r.bottom + 3), static_cast<int16_t>(r.right + 3)};
+        if (sel) {
+            if (qd_.colorMode()) qd_.fillRectRGB(frame, {176, 206, 250});
+            else qd_.fillRect(frame, QuickDraw::PAT_LTGRAY);
+        }
+        qd_.fillRect(r, QuickDraw::PAT_WHITE);
+        qd_.frameRect(r);
+        // Little text lines on the page thumbnail
+        for (int ln = 0; ln < 4; ++ln) {
+            int ly = r.top + 8 + ln * 7;
+            if (ly > r.bottom - 6) break;
+            qd_.moveTo(static_cast<int16_t>(r.left + 6), static_cast<int16_t>(ly));
+            qd_.lineTo(static_cast<int16_t>(r.right - 6 - (ln == 3 ? 12 : 0)), static_cast<int16_t>(ly));
+        }
+    }
+    qd_.drawCenteredString({108, 210, 122, 268}, "Portrait");
+    qd_.drawCenteredString({108, 272, 122, 350}, "Landscape");
+
+    qd_.drawStringAt(20, 116, "Scale:");
+    qd_.drawButton({104, 70, 122, 92}, "-", false);
+    char sbuf[16];
+    std::snprintf(sbuf, sizeof(sbuf), "%d %%", printScale_);
+    qd_.drawCenteredString({104, 94, 122, 138}, sbuf);
+    qd_.drawButton({104, 140, 122, 162}, "+", false);
+
+    static const char* kPaperShort[3] = {"US Letter", "A4", "US Legal"};
+    std::string summary = std::string(kPaperShort[paperSize_]) + ", " + (pageLandscape_ ? "Landscape" : "Portrait");
+    qd_.drawStringAt(20, 146, summary);
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 180), static_cast<int16_t>(height - 12), static_cast<int16_t>(width - 100)}, "Cancel", false);
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 90), static_cast<int16_t>(height - 12), static_cast<int16_t>(width - 14)}, "OK", true);
+}
+
+void MacDesktop::handlePageSetupClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    if (lx >= 16 && lx <= 200 && ly >= 46 && ly < 46 + 3 * 18) { paperSize_ = std::clamp((ly - 46) / 18, 0, 2); return; }
+    if (ly >= 44 && ly <= 108) {
+        if (lx >= 210 && lx <= 268) { pageLandscape_ = false; return; }
+        if (lx >= 272 && lx <= 350) { pageLandscape_ = true; return; }
+    }
+    if (ly >= 104 && ly <= 122) {
+        if (lx >= 70 && lx <= 92) { printScale_ = std::max(25, printScale_ - 25); return; }
+        if (lx >= 140 && lx <= 162) { printScale_ = std::min(400, printScale_ + 25); return; }
+    }
+    if (ly >= height - 34 && ly <= height - 12) {
+        if (lx >= width - 180 && lx <= width - 100) { closeWindow(w.id); return; }
+        if (lx >= width - 90 && lx <= width - 14) { showToast("Page Setup saved."); closeWindow(w.id); return; }
+    }
+}
+
+void MacDesktop::renderPrintDialog(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {236, 236, 244});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+    auto radio = [&](int x, int y, const std::string& lbl, bool on) {
+        MacRect cr = {static_cast<int16_t>(y), static_cast<int16_t>(x), static_cast<int16_t>(y + 11), static_cast<int16_t>(x + 11)};
+        qd_.fillOval(cr, QuickDraw::PAT_WHITE);
+        qd_.frameOval(cr);
+        if (on) qd_.fillOval({static_cast<int16_t>(y + 3), static_cast<int16_t>(x + 3), static_cast<int16_t>(y + 8), static_cast<int16_t>(x + 8)}, QuickDraw::PAT_BLACK);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(static_cast<int16_t>(x + 16), static_cast<int16_t>(y + 9), lbl);
+    };
+    auto stepper = [&](int x, int y, int value) {
+        qd_.drawButton({static_cast<int16_t>(y), static_cast<int16_t>(x), static_cast<int16_t>(y + 16), static_cast<int16_t>(x + 18)}, "-", false);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawCenteredString({static_cast<int16_t>(y), static_cast<int16_t>(x + 18), static_cast<int16_t>(y + 16), static_cast<int16_t>(x + 46)}, std::to_string(value));
+        qd_.drawButton({static_cast<int16_t>(y), static_cast<int16_t>(x + 46), static_cast<int16_t>(y + 16), static_cast<int16_t>(x + 64)}, "+", false);
+    };
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = srcOr;
+    qd_.drawStringAt(14, 20, chooserDriverName() + "  (" + chooserSelectedDevice() + ")");
+    qd_.state().txFont = FONT_GENEVA;
+    std::string doc = printSource_ + ": " + printDocName_;
+    while (doc.size() > 4 && BitmapFonts::stringWidth(FONT_GENEVA, doc) > width - 30) doc.pop_back();
+    qd_.drawStringAt(14, 36, doc);
+    qd_.moveTo(10, 44); qd_.lineTo(static_cast<int16_t>(width - 10), 44);
+
+    qd_.drawStringAt(20, 64, "Copies:");
+    stepper(80, 52, printCopies_);
+    qd_.drawStringAt(20, 88, "Pages:");
+    radio(70, 78, "All", printAllPages_);
+    radio(70, 98, "From", !printAllPages_);
+    stepper(130, 96, printFrom_);
+    qd_.drawStringAt(202, 108, "to");
+    stepper(218, 96, printTo_);
+    qd_.drawStringAt(290, 108, "of " + std::to_string(printDocPages_));
+    qd_.drawStringAt(20, 136, "Destination:");
+    radio(100, 126, "Printer", !printToFile_);
+    radio(180, 126, "PostScript File", printToFile_);
+    static const char* kPaperShort[3] = {"US Letter", "A4", "US Legal"};
+    qd_.drawStringAt(20, 160, std::string("Paper: ") + kPaperShort[paperSize_] + ", " + (pageLandscape_ ? "Landscape" : "Portrait") +
+                                  ", " + std::to_string(printScale_) + "%");
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 180), static_cast<int16_t>(height - 12), static_cast<int16_t>(width - 100)}, "Cancel", false);
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 90), static_cast<int16_t>(height - 12), static_cast<int16_t>(width - 14)}, "Print", true);
+}
+
+void MacDesktop::handlePrintDialogClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    auto inStep = [&](int x, int y, int& value, int lo, int hi) {
+        if (ly < y || ly > y + 16) return false;
+        if (lx >= x && lx <= x + 18) { value = std::max(lo, value - 1); return true; }
+        if (lx >= x + 46 && lx <= x + 64) { value = std::min(hi, value + 1); return true; }
+        return false;
+    };
+    if (inStep(80, 52, printCopies_, 1, 99)) return;
+    if (inStep(130, 96, printFrom_, 1, printDocPages_)) { printAllPages_ = false; printTo_ = std::max(printTo_, printFrom_); return; }
+    if (inStep(218, 96, printTo_, 1, printDocPages_)) { printAllPages_ = false; printFrom_ = std::min(printFrom_, printTo_); return; }
+    if (lx >= 66 && lx <= 120 && ly >= 76 && ly <= 92) { printAllPages_ = true; return; }
+    if (lx >= 66 && lx <= 126 && ly >= 96 && ly <= 112) { printAllPages_ = false; return; }
+    if (ly >= 124 && ly <= 140) {
+        if (lx >= 96 && lx <= 170) { printToFile_ = false; return; }
+        if (lx >= 176 && lx <= 300) { printToFile_ = true; return; }
+    }
+    if (ly >= height - 34 && ly <= height - 12) {
+        if (lx >= width - 180 && lx <= width - 100) { closeWindow(w.id); return; }
+        if (lx >= width - 90 && lx <= width - 14) { submitPrintJob(); return; }
+    }
+}
+
+void MacDesktop::renderPrintMonitor(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+    qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = srcOr;
+    qd_.drawStringAt(14, 22, "Printing");
+    qd_.state().txFont = FONT_GENEVA;
+    if (printQueue_.empty()) {
+        qd_.drawStringAt(24, 44, "No documents are waiting to be printed.");
+        qd_.drawStringAt(24, 60, "Printer: " + chooserDriverName());
+    } else {
+        const auto& j = printQueue_.front();
+        qd_.state().txFont = FONT_CHICAGO;
+        qd_.drawStringAt(24, 44, j.docName);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(24, 60, std::string("Printer: ") + (j.toFile ? "PostScript File" : chooserDriverName()) + "   Source: " + j.source);
+        int sheet = std::min(j.totalSheets, j.sheetsDone + 1);
+        int page = ((sheet - 1) % std::max(1, j.pages)) + 1;
+        int copy = ((sheet - 1) / std::max(1, j.pages)) + 1;
+        char st[96];
+        std::snprintf(st, sizeof(st), "Status: printing page %d of %d (copy %d of %d)", page, j.pages, copy, j.copies);
+        qd_.drawStringAt(24, 76, st);
+        MacRect bar = {86, 24, 102, static_cast<int16_t>(width - 24)};
+        qd_.fillRect(bar, QuickDraw::PAT_WHITE);
+        double frac = (j.sheetsDone + static_cast<double>(j.tickInSheet) / kTicksPerPrintedSheet) / std::max(1, j.totalSheets);
+        int fillW = static_cast<int>((bar.width() - 2) * std::clamp(frac, 0.0, 1.0));
+        MacRect fill = {static_cast<int16_t>(bar.top + 1), static_cast<int16_t>(bar.left + 1),
+                        static_cast<int16_t>(bar.bottom - 1), static_cast<int16_t>(bar.left + 1 + fillW)};
+        if (qd_.colorMode()) qd_.fillRectRGB(fill, {72, 118, 204});
+        else qd_.fillRect(fill, QuickDraw::PAT_DKGRAY);
+        // Moving barber-pole stripes over the filled part
+        int phase = static_cast<int>(frameCount_ % 16);
+        for (int x = fill.left - 16 + phase; x < fill.right; x += 16) {
+            for (int k = 0; k < 6; ++k) {
+                int sx = x + k;
+                if (sx < fill.left || sx >= fill.right) continue;
+                MacRect stripe = {fill.top, static_cast<int16_t>(sx), fill.bottom, static_cast<int16_t>(sx + 1)};
+                if (qd_.colorMode()) qd_.fillRectRGB(stripe, {120, 160, 228});
+                else qd_.fillRect(stripe, QuickDraw::PAT_GRAY);
+            }
+        }
+        qd_.frameRect(bar);
+        qd_.drawButton({112, 24, 134, 150}, "Cancel Printing", false);
+    }
+    qd_.moveTo(10, 146); qd_.lineTo(static_cast<int16_t>(width - 10), 146);
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(14, 164, "Waiting");
+    qd_.state().txFont = FONT_GENEVA;
+    if (printQueue_.size() <= 1) {
+        qd_.drawStringAt(24, 182, "None");
+    } else {
+        for (size_t i = 1; i < printQueue_.size() && i <= 3; ++i) {
+            const auto& j = printQueue_[i];
+            std::string row = std::to_string(i) + ".  " + j.docName + "  (" + std::to_string(j.pages) + " page" +
+                              (j.pages == 1 ? "" : "s") + " x " + std::to_string(j.copies) + ")";
+            qd_.drawStringAt(24, static_cast<int16_t>(168 + static_cast<int>(i) * 14), row);
+        }
+    }
+    char foot[64];
+    std::snprintf(foot, sizeof(foot), "Completed: %d   Cancelled: %d", printJobsCompleted_, printJobsCancelled_);
+    qd_.drawStringAt(14, static_cast<int16_t>(height - 8), foot);
+}
+
+void MacDesktop::handlePrintMonitorClick(const DeskWindow& w, int lx, int ly) {
+    (void)w;
+    if (!printQueue_.empty() && lx >= 24 && lx <= 150 && ly >= 112 && ly <= 134) cancelCurrentPrintJob();
+}
+
+// =========================================================================
+// Mouse & Keyboard control panel
+// =========================================================================
+
+void MacDesktop::openMouseKeyboardPanel() {
+    openOrFocusWindow(DeskWinKind::MouseKeyboardCP, "Mouse & Keyboard", defaultRectForKind(DeskWinKind::MouseKeyboardCP));
+}
+
+bool MacDesktop::registerClickAndCheckDouble(int x, int y) {
+    bool dbl = lastClickValid_ && (frameCount_ - lastClickFrame_) <= static_cast<uint32_t>(doubleClickTicks()) &&
+               std::abs(x - lastClickX_) <= 4 && std::abs(y - lastClickY_) <= 4;
+    if (dbl) {
+        lastClickValid_ = false;
+    } else {
+        lastClickValid_ = true;
+        lastClickFrame_ = frameCount_;
+        lastClickX_ = x;
+        lastClickY_ = y;
+    }
+    return dbl;
+}
+
+void MacDesktop::renderMouseKeyboard(const DeskWindow& w, bool active) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {232, 232, 242});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+    auto seg = [&](int x0, int x1, int y0, const char* lbl, bool sel) {
+        MacRect br = {static_cast<int16_t>(y0), static_cast<int16_t>(x0), static_cast<int16_t>(y0 + 18), static_cast<int16_t>(x1)};
+        if (qd_.colorMode()) qd_.fillRectRGB(br, sel ? RGBColor{176, 206, 250} : RGBColor{250, 250, 254});
+        else qd_.fillRect(br, sel ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+        qd_.frameRect(br);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txMode = (!qd_.colorMode() && sel) ? srcBic : srcOr;
+        qd_.drawCenteredString(br, lbl);
+        qd_.state().txMode = srcOr;
+    };
+    static const int kX0[3] = {14, 84, 154};
+    static const int kX1[3] = {80, 150, 220};
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = srcOr;
+    qd_.drawStringAt(14, 22, "Mouse");
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(14, 42, "Double-Click Speed:");
+    static const char* kSpeed[3] = {"Slow", "Medium", "Fast"};
+    for (int i = 0; i < 3; ++i) seg(kX0[i], kX1[i], 48, kSpeed[i], dblClickSpeed_ == i);
+    qd_.drawStringAt(14, 84, std::to_string(doubleClickTicks()) + " ticks between clicks");
+
+    MacRect target = {40, 240, 104, static_cast<int16_t>(width - 14)};
+    if (dblTestFlash_ > 0) {
+        if (qd_.colorMode()) qd_.fillRectRGB(target, {198, 240, 208});
+        else qd_.fillRect(target, QuickDraw::PAT_LTGRAY);
+    } else {
+        qd_.fillRect(target, QuickDraw::PAT_WHITE);
+    }
+    qd_.frameRect(target);
+    qd_.drawCenteredString({static_cast<int16_t>(target.top + 8), target.left, static_cast<int16_t>(target.top + 30), target.right},
+                           dblTestFlash_ > 0 ? "Double-click!" : "Double-click here");
+    qd_.drawCenteredString({static_cast<int16_t>(target.top + 34), target.left, static_cast<int16_t>(target.top + 56), target.right},
+                           "Detected: " + std::to_string(dblTestCount_));
+
+    qd_.moveTo(10, 120); qd_.lineTo(static_cast<int16_t>(width - 10), 120);
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(14, 140, "Keyboard");
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(14, 160, "Key Repeat Rate:");
+    for (int i = 0; i < 3; ++i) seg(kX0[i], kX1[i], 166, kSpeed[i], keyRepeatRate_ == i);
+    qd_.drawStringAt(232, 179, std::to_string(keyRepeatIntervalMs()) + " ms");
+    qd_.drawStringAt(14, 204, "Delay Until Repeat:");
+    static const char* kDelay[3] = {"Long", "Medium", "Short"};
+    for (int i = 0; i < 3; ++i) seg(kX0[i], kX1[i], 210, kDelay[i], keyRepeatDelay_ == i);
+    qd_.drawStringAt(232, 223, std::to_string(keyRepeatDelayMs()) + " ms");
+    qd_.drawStringAt(14, 248, "Type here to test:");
+    MacRect field = {254, 14, 272, static_cast<int16_t>(width - 14)};
+    qd_.fillRect(field, QuickDraw::PAT_WHITE);
+    qd_.frameRect(field);
+    std::string shown = keyTestText_;
+    if (active && caretVisible()) shown += "|";
+    qd_.drawStringAt(19, 267, shown);
+}
+
+void MacDesktop::handleMouseKeyboardClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    static const int kX0[3] = {14, 84, 154};
+    static const int kX1[3] = {80, 150, 220};
+    for (int i = 0; i < 3; ++i) {
+        if (lx < kX0[i] || lx > kX1[i]) continue;
+        if (ly >= 48 && ly <= 66) { setDoubleClickSpeed(i); return; }
+        if (ly >= 166 && ly <= 184) { setKeyRepeatRate(i); return; }
+        if (ly >= 210 && ly <= 228) { setKeyRepeatDelay(i); return; }
+    }
+    if (lx >= 240 && lx <= width - 14 && ly >= 40 && ly <= 104) {
+        if (registerClickAndCheckDouble(w.rect.left + lx, w.rect.top + ly)) {
+            dblTestCount_++;
+            dblTestFlash_ = 30;
+        }
+    }
+}
+
+void MacDesktop::setWebLoadImages(bool on) {
+    auto& web = tb_.webEngine();
+    if (web.loadImages() == on) return;
+    web.setLoadImages(on);
+    if (!webLastVp_.empty()) web.render(webLastVp_);
+    showToast(on ? "MacWeb: Images on." : "MacWeb: Images off (Text-Only mode).");
+    dirty_ = true;
 }
 
 void MacDesktop::setWebDarkMode(bool on) {

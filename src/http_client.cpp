@@ -497,6 +497,22 @@ void HttpClient::clearCookies() {
     jar.cookies.clear();
 }
 
+std::vector<HttpClient::CookieInfo> HttpClient::listCookies() {
+    auto& jar = cookieJar();
+    sync::lock_guard<sync::mutex> lk(jar.mu);
+    std::vector<CookieInfo> out;
+    std::time_t now = std::time(nullptr);
+    for (const auto& c : jar.cookies) {
+        if (c.hasExpiry && c.expiresAt <= now) continue;
+        CookieInfo ci;
+        ci.name = c.name; ci.value = c.value; ci.domain = c.domain; ci.path = c.path;
+        ci.secure = c.secure; ci.hostOnly = c.hostOnly; ci.session = !c.hasExpiry;
+        ci.expiresAt = c.hasExpiry ? static_cast<long long>(c.expiresAt) : 0;
+        out.push_back(std::move(ci));
+    }
+    return out;
+}
+
 static std::string encodeUrlSpaces(const std::string& url) {
     std::string out;
     out.reserve(url.size() + 8);

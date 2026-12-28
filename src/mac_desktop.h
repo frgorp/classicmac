@@ -55,7 +55,22 @@ enum class DeskWinKind {
     ScreenSaverCP,     // Classic Mac Screen Saver control panel (module picker, live preview, idle timeout)
     FinderFolder,      // User-created folder window on Macintosh HD (New Folder / Cmd+N)
     ScriptEditor,      // Mac OS 7.5.5 Script Editor (clean-room mini AppleScript runner)
-    ScriptDialog       // AppleScript "display dialog" alert
+    ScriptDialog,      // AppleScript "display dialog" alert
+    PageSetupDialog,   // File -> Page Setup... (paper size, orientation, scale)
+    PrintDialog,       // File -> Print... (copies, page range, destination)
+    PrintMonitor,      // Background print spooler (progress + waiting queue)
+    MouseKeyboardCP    // Mouse & Keyboard control panel (double-click speed, key repeat)
+};
+
+struct PrintJobInfo {
+    std::string docName;
+    std::string source;   // "SimpleText", "Note Pad", "MacPaint", "Stickies", "MacWeb"
+    int pages = 1;
+    int copies = 1;
+    int totalSheets = 1;
+    int sheetsDone = 0;
+    int tickInSheet = 0;
+    bool toFile = false;  // PostScript File destination
 };
 
 struct AlertSoundEntry {
@@ -680,6 +695,45 @@ public:
     void setShowLauncherAtStartup(bool on) { showLauncherAtStartup_ = on; dirty_ = true; }
     bool isMenuBlinking() const { return menuBlinkTicks_ > 0; }
 
+    // Page Setup / Print / PrintMonitor background spooler
+    void openPageSetup();
+    bool openPrintDialog();
+    int paperSize() const { return paperSize_; }          // 0 US Letter, 1 A4, 2 Legal
+    void setPaperSize(int p) { paperSize_ = std::clamp(p, 0, 2); dirty_ = true; }
+    bool pageLandscape() const { return pageLandscape_; }
+    int printScale() const { return printScale_; }
+    int printCopies() const { return printCopies_; }
+    void setPrintCopies(int n) { printCopies_ = std::clamp(n, 1, 99); dirty_ = true; }
+    bool printAllPages() const { return printAllPages_; }
+    int printFromPage() const { return printFrom_; }
+    int printToPage() const { return printTo_; }
+    bool printToFile() const { return printToFile_; }
+    bool submitPrintJob();
+    bool cancelCurrentPrintJob();
+    const std::vector<PrintJobInfo>& printQueue() const { return printQueue_; }
+    int printJobsCompleted() const { return printJobsCompleted_; }
+    int printJobsCancelled() const { return printJobsCancelled_; }
+    static constexpr int kTicksPerPrintedSheet = 30;
+
+    // Mouse & Keyboard control panel
+    void openMouseKeyboardPanel();
+    int doubleClickSpeed() const { return dblClickSpeed_; }   // 0 Slow, 1 Medium, 2 Fast
+    void setDoubleClickSpeed(int s) { dblClickSpeed_ = std::clamp(s, 0, 2); dirty_ = true; }
+    int doubleClickTicks() const { return dblClickSpeed_ == 0 ? 48 : (dblClickSpeed_ == 1 ? 30 : 18); }
+    bool registerClickAndCheckDouble(int x, int y); // Host helper: true if this click completes a double-click
+    int keyRepeatRate() const { return keyRepeatRate_; }       // 0 Slow, 1 Medium, 2 Fast
+    void setKeyRepeatRate(int r) { keyRepeatRate_ = std::clamp(r, 0, 2); dirty_ = true; }
+    int keyRepeatDelay() const { return keyRepeatDelay_; }     // 0 Long, 1 Medium, 2 Short
+    void setKeyRepeatDelay(int d) { keyRepeatDelay_ = std::clamp(d, 0, 2); dirty_ = true; }
+    int keyRepeatIntervalMs() const { return keyRepeatRate_ == 0 ? 120 : (keyRepeatRate_ == 1 ? 66 : 33); }
+    int keyRepeatDelayMs() const { return keyRepeatDelay_ == 0 ? 750 : (keyRepeatDelay_ == 1 ? 500 : 250); }
+    int doubleClickTestCount() const { return dblTestCount_; }
+    const std::string& keyboardTestText() const { return keyTestText_; }
+
+    // Embedded MacWeb 7.5 Load Images (Text-Only mode)
+    bool isWebLoadImages() const { return tb_.webEngine().loadImages(); }
+    void setWebLoadImages(bool on);
+
     // Mac OS 7.5.5 SimpleSound App inspection & controls
     const std::vector<AlertSoundEntry>& simpleSounds() const { return simpleSounds_; }
     bool isSoundRecording() const { return soundRecording_; }
@@ -1083,6 +1137,33 @@ private:
     MacRect menuBlinkRect_{};
     std::string menuBlinkLabel_;
 
+    // Printing state
+    int paperSize_ = 0;
+    bool pageLandscape_ = false;
+    int printScale_ = 100;
+    int printCopies_ = 1;
+    bool printAllPages_ = true;
+    int printFrom_ = 1;
+    int printTo_ = 1;
+    bool printToFile_ = false;
+    std::string printDocName_;
+    std::string printSource_;
+    int printDocPages_ = 1;
+    std::vector<PrintJobInfo> printQueue_;
+    int printJobsCompleted_ = 0;
+    int printJobsCancelled_ = 0;
+
+    // Mouse & Keyboard state
+    int dblClickSpeed_ = 1;
+    int keyRepeatRate_ = 1;
+    int keyRepeatDelay_ = 1;
+    uint32_t lastClickFrame_ = 0;
+    int lastClickX_ = -1000, lastClickY_ = -1000;
+    bool lastClickValid_ = false;
+    int dblTestCount_ = 0;
+    int dblTestFlash_ = 0;
+    std::string keyTestText_;
+
     // Mac OS 7.5.5 SimpleSound App state
     std::vector<AlertSoundEntry> simpleSounds_;
     int simpleSoundSel_ = 1; // Default "Sosumi"
@@ -1226,6 +1307,16 @@ private:
     void handleScriptEditorKey(uint8_t ascii);
     void renderScriptDialog(const DeskWindow& w);
     void renderMenuBlink();
+    void renderPageSetup(const DeskWindow& w);
+    void handlePageSetupClick(const DeskWindow& w, int lx, int ly);
+    void renderPrintDialog(const DeskWindow& w);
+    void handlePrintDialogClick(const DeskWindow& w, int lx, int ly);
+    void renderPrintMonitor(const DeskWindow& w);
+    void handlePrintMonitorClick(const DeskWindow& w, int lx, int ly);
+    void tickPrintMonitor();
+    void renderMouseKeyboard(const DeskWindow& w, bool active);
+    void handleMouseKeyboardClick(const DeskWindow& w, int lx, int ly);
+    bool printableSourceForTopWindow(std::string& docName, std::string& source, int& pages) const;
     void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);
     void renderScreenSaverCP(const DeskWindow& w);
     void handleScreenSaverCPClick(const DeskWindow& w, int lx, int ly);

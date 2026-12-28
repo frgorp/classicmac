@@ -2690,5 +2690,243 @@ TEST_F(ColorQDFixture, CopyBitsComplexNonRectangularMaskRgnAnd16And32BitPixPat) 
     mem.disposePtr(winPort);
 }
 
+// =========================================================================
+// OpenCPicture -> ClosePicture -> DrawPicture round trip: 16/32-bit DirectBitsRect + polygons,
+// replayed 1:1 and 2x into the 8-bit screen port, an 8-bit offscreen port and a 32-bit offscreen port
+// =========================================================================
+
+TEST_F(ColorQDFixture, OpenCPictureDirectBitsAndPolygonsRoundTripReplay) {
+    qd.setDisplayMode(640, 480, 8);
+    cqd.initMainDevice(640, 480, 8);
+    uint32_t winPort = mem.newPtr(156, true);
+    cqd.initCGrafPort(winPort, {0, 0, 480, 640}, {0, 0, 480, 640});
+    cqd.syncQuickDrawFromPort(winPort);
+    qd.clearScreen(false);
+
+    auto makeDirectPM = [&](int w, int h, int depth, uint32_t& outPx) -> uint32_t {
+        int rb = w * depth / 8;
+        outPx = mem.newPtr(static_cast<uint32_t>(rb * h), true);
+        uint32_t pm = mem.newPtr(50, true);
+        mem.write32(pm + 0, outPx);
+        mem.write16(pm + 4, static_cast<uint16_t>(0x8000u | (rb & 0x3FFFu)));
+        mem.writeRect(pm + 6, {0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)});
+        mem.write32(pm + 22, 0x00480000u);
+        mem.write32(pm + 26, 0x00480000u);
+        mem.write16(pm + 30, 16u);
+        mem.write16(pm + 32, static_cast<uint16_t>(depth));
+        mem.write16(pm + 34, 3u);
+        mem.write16(pm + 36, static_cast<uint16_t>(depth == 32 ? 8 : 5));
+        return pm;
+    };
+    // 32-bit source: a solid red run in rows 0..1 (exercises PackBits repeat packets), then a varied
+    // pattern whose components lie on the 0x33 color cube (exact in the 8-bit standard CLUT).
+    auto src32 = [](int x, int y) -> uint32_t {
+        if (y < 2) return 0x00FF0000u;
+        uint32_t r = 0x33u * static_cast<uint32_t>(x % 6);
+        uint32_t g = 0x33u * static_cast<uint32_t>((y + 2) % 6);
+        uint32_t b = 0x33u * static_cast<uint32_t>((x + y) % 6);
+        return (r << 16) | (g << 8) | b;
+    };
+    // 16-bit 5-5-5 source: solid green rows 0..1, then 0/31 component combinations.
+    auto src16 = [](int x, int y) -> uint16_t {
+        if (y < 2) return 0x03E0u;
+        uint16_t r = ((x >> 1) & 1) ? 31u : 0u, g = (x & 1) ? 31u : 0u, b = (y & 1) ? 31u : 0u;
+        return static_cast<uint16_t>((r << 10) | (g << 5) | b);
+    };
+    auto expand16 = [](uint16_t v) -> uint32_t {
+        auto e = [](uint32_t c) { return (c << 3) | (c >> 2); };
+        return (e((v >> 10) & 31u) << 16) | (e((v >> 5) & 31u) << 8) | e(v & 31u);
+    };
+    uint32_t px32 = 0, px16 = 0;
+    uint32_t pm32 = makeDirectPM(8, 8, 32, px32);
+    uint32_t pm16 = makeDirectPM(8, 8, 16, px16);
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            mem.write32(px32 + static_cast<uint32_t>((y * 8 + x) * 4), src32(x, y));
+            mem.write16(px16 + static_cast<uint32_t>((y * 8 + x) * 2), src16(x, y));
+        }
+    }
+
+    auto makePoly = [&](const std::vector<MacPoint>& pts) -> uint32_t {
+        uint32_t h = mem.newHandle(static_cast<uint32_t>(10 + pts.size() * 4), true);
+        uint32_t p = mem.derefHandle(h);
+        mem.write16(p, static_cast<uint16_t>(10 + pts.size() * 4));
+        MacRect bb{pts[0].v, pts[0].h, pts[0].v, pts[0].h};
+        for (size_t i = 0; i < pts.size(); ++i) {
+            bb.top = std::min(bb.top, pts[i].v); bb.left = std::min(bb.left, pts[i].h);
+            bb.bottom = std::max(bb.bottom, pts[i].v); bb.right = std::max(bb.right, pts[i].h);
+            mem.write16(p + 10u + static_cast<uint32_t>(i * 4), static_cast<uint16_t>(pts[i].v));
+            mem.write16(p + 12u + static_cast<uint32_t>(i * 4), static_cast<uint16_t>(pts[i].h));
+        }
+        mem.writeRect(p + 2, bb);
+        return h;
+    };
+    // Concave L-shape (painted red) and a rectangle outline (framed blue), points are (v, h)
+    uint32_t lPolyH = makePoly({{20, 4}, {20, 24}, {30, 24}, {30, 14}, {40, 14}, {40, 4}, {20, 4}});
+    uint32_t boxPolyH = makePoly({{20, 40}, {20, 60}, {30, 60}, {30, 40}, {20, 40}});
+
+    // ---- Record ----
+    const MacRect picFrame{0, 0, 48, 64};
+    uint32_t params = mem.newPtr(24, true); // OpenCPicParams
+    mem.writeRect(params + 0, picFrame);
+    mem.write32(params + 8, 0x00480000u);
+    mem.write32(params + 12, 0x00480000u);
+    mem.write16(params + 16, static_cast<uint16_t>(-2));
+    int16_t origPnVis = qd.state().pnVis;
+    uint32_t picH = cqd.openCPicture(params);
+    ASSERT_NE(picH, 0u);
+    ASSERT_TRUE(cqd.isRecordingPicture());
+    cqd.picRecordCopyBits(winPort, pm32, {0, 0, 8, 8}, {4, 4, 12, 12}, srcCopy);   // packType 4
+    cqd.picRecordCopyBits(winPort, pm16, {0, 0, 8, 8}, {4, 20, 12, 28}, srcCopy);  // packType 3
+    cqd.picRecordCopyBits(winPort, pm32, {2, 2, 4, 3}, {4, 36, 6, 37}, srcCopy);   // 1 px wide: unpacked
+    cqd.picRecordRGBForeColor({0xFFFF, 0x0000, 0x0000});
+    cqd.picRecordPoly(ColorQD::kQDGrafPaint, lPolyH);
+    cqd.picRecordRGBForeColor({0x0000, 0x0000, 0xFFFF});
+    cqd.stdPoly(ColorQD::kQDGrafFrame, boxPolyH); // StdPoly bottleneck spools into the open picture
+    cqd.picRecordRGBForeColor({0x0000, 0x0000, 0x0000});
+    cqd.closePicture();
+    EXPECT_FALSE(cqd.isRecordingPicture());
+    EXPECT_EQ(qd.state().pnVis, origPnVis);
+    // Recording never drew: screen is still white
+    for (int y = 0; y < 48; ++y)
+        for (int x = 0; x < 64; ++x)
+            ASSERT_EQ(mem.read8(COLOR_VRAM_BASE + static_cast<uint32_t>(y * 640 + x)), 0u);
+
+    // ---- Picture bytes ----
+    uint32_t pSz = mem.getHandleSize(picH);
+    uint32_t pp = mem.derefHandle(picH);
+    ASSERT_GT(pSz, 40u);
+    std::vector<uint8_t> pic(pSz);
+    mem.readBytes(pp, pic.data(), pSz);
+    auto be16 = [&](size_t o) { return static_cast<uint16_t>((pic[o] << 8) | pic[o + 1]); };
+    EXPECT_EQ(be16(0), static_cast<uint16_t>(pSz & 0xFFFFu));
+    EXPECT_EQ(be16(10), 0x0011u);
+    EXPECT_EQ(be16(12), 0x02FFu);
+    EXPECT_EQ(be16(pSz - 2), 0x00FFu);
+    std::vector<int> directPackTypes;
+    bool sawPaintPoly = false, sawFramePoly = false;
+    for (size_t o = 10; o + 20 < pSz; o += 2) {
+        uint16_t op = be16(o);
+        if (op == 0x009A && be16(o + 2) == 0x0000u && be16(o + 4) == 0x00FFu) {
+            directPackTypes.push_back(be16(o + 18));
+            EXPECT_EQ(be16(o + 32), 16u) << "pixelType RGBDirect";
+        } else if (op == 0x0071 && be16(o + 2) == 38u) {
+            sawPaintPoly = true;
+            EXPECT_EQ(be16(o + 4), 20u); EXPECT_EQ(be16(o + 6), 4u);   // polyBBox top/left
+            EXPECT_EQ(be16(o + 8), 40u); EXPECT_EQ(be16(o + 10), 24u); // polyBBox bottom/right
+        } else if (op == 0x0070 && be16(o + 2) == 30u) {
+            sawFramePoly = true;
+        }
+    }
+    EXPECT_EQ(directPackTypes, (std::vector<int>{4, 3, 1}));
+    EXPECT_TRUE(sawPaintPoly);
+    EXPECT_TRUE(sawFramePoly);
+    PictStats stats;
+    qd.clearScreen(false);
+    ASSERT_TRUE(PictDecoder::drawPicture(mem, qd, cqd, winPort, picH, {300, 300, 348, 364}, &stats));
+    EXPECT_EQ(stats.pixMapCount, 3u);
+    EXPECT_EQ(stats.polyCount, 2u);
+    EXPECT_EQ(stats.maxDepth, 32);
+
+    // ---- Expected image (24-bit RGB) at dst-relative pixel (dx, dy) for integer scale s ----
+    auto expected = [&](int dx, int dy, int s) -> uint32_t {
+        bool onFrame = ((dy == 20 * s || dy == 30 * s) && dx >= 40 * s && dx <= 60 * s) ||
+                       ((dx == 40 * s || dx == 60 * s) && dy >= 20 * s && dy <= 30 * s);
+        if (onFrame) return 0x000000FFu; // pen stays 1x1 under DrawPicture scaling
+        int x = dx / s, y = dy / s;
+        if (x >= 4 && x < 12 && y >= 4 && y < 12) return src32(x - 4, y - 4);
+        if (x >= 20 && x < 28 && y >= 4 && y < 12) return expand16(src16(x - 20, y - 4));
+        if (x == 36 && y >= 4 && y < 6) return src32(2, 2 + (y - 4));
+        if ((y >= 20 && y < 30 && x >= 4 && x < 24) || (y >= 30 && y < 40 && x >= 4 && x < 14)) return 0x00FF0000u;
+        return 0x00FFFFFFu;
+    };
+    auto toIndex = [&](uint32_t rgb) -> uint32_t {
+        auto c = [](uint32_t v) { return static_cast<uint16_t>(v * 257u); };
+        return cqd.color2Index({c((rgb >> 16) & 0xFFu), c((rgb >> 8) & 0xFFu), c(rgb & 0xFFu)});
+    };
+    // Exhaustively compare dstRect plus a 2-pixel margin (margin must stay untouched/white)
+    auto verify = [&](const char* what, int s, int ox, int oy, int depth, const std::function<uint32_t(int, int)>& read) {
+        SCOPED_TRACE(::testing::Message() << what << " scale=" << s);
+        int mismatches = 0;
+        for (int dy = -2; dy < 48 * s + 2; ++dy) {
+            for (int dx = -2; dx < 64 * s + 2; ++dx) {
+                bool in = dx >= 0 && dy >= 0 && dx < 64 * s && dy < 48 * s;
+                uint32_t rgb = in ? expected(dx, dy, s) : 0x00FFFFFFu;
+                uint32_t want = depth == 32 ? rgb : toIndex(rgb);
+                uint32_t got = read(ox + dx, oy + dy);
+                if (got != want && ++mismatches <= 5) {
+                    ADD_FAILURE() << "pixel (" << dx << "," << dy << ") got 0x" << std::hex << got << " want 0x" << want;
+                }
+            }
+        }
+        EXPECT_EQ(mismatches, 0);
+    };
+
+    // ---- 8-bit screen port: 1:1 (translated) and 2x ----
+    auto readScreen = [&](int x, int y) -> uint32_t {
+        return mem.read8(COLOR_VRAM_BASE + static_cast<uint32_t>(y * 640 + x));
+    };
+    qd.clearScreen(false);
+    ASSERT_TRUE(PictDecoder::drawPicture(mem, qd, cqd, winPort, picH, {100, 200, 148, 264}));
+    verify("screen8", 1, 200, 100, 8, readScreen);
+    qd.clearScreen(false);
+    ASSERT_TRUE(PictDecoder::drawPicture(mem, qd, cqd, winPort, picH, {200, 300, 296, 428}));
+    verify("screen8", 2, 300, 200, 8, readScreen);
+
+    // ---- 8-bit indexed and 32-bit direct offscreen ports: 1:1 and 2x ----
+    for (int depth : {8, 32}) {
+        const int W = 140, H = 104;
+        uint32_t offPort = mem.newPtr(108, true);
+        cqd.initCGrafPort(offPort, {0, 0, H, W}, {0, 0, H, W});
+        int rb = W * depth / 8;
+        uint32_t buf = mem.newPtr(static_cast<uint32_t>(rb * H), true);
+        uint32_t pm = mem.derefHandle(mem.read32(offPort + 2));
+        mem.write32(pm + 0, buf);
+        mem.write16(pm + 4, static_cast<uint16_t>(0x8000u | static_cast<uint16_t>(rb)));
+        mem.writeRect(pm + 6, {0, 0, H, W});
+        mem.write16(pm + 30, depth == 32 ? 16u : 0u);
+        mem.write16(pm + 32, static_cast<uint16_t>(depth));
+        mem.write16(pm + 34, depth == 32 ? 3u : 1u);
+        mem.write16(pm + 36, 8u);
+        mem.write32(pm + 42, depth == 32 ? 0u : cqd.mainClut());
+        auto fillWhite = [&]() {
+            for (int i = 0; i < W * H; ++i) {
+                if (depth == 32) mem.write32(buf + static_cast<uint32_t>(i * 4), 0x00FFFFFFu);
+                else             mem.write8(buf + static_cast<uint32_t>(i), 0u);
+            }
+        };
+        auto readOff = [&](int x, int y) -> uint32_t {
+            uint32_t a = buf + static_cast<uint32_t>(y * rb);
+            return depth == 32 ? (mem.read32(a + static_cast<uint32_t>(x * 4)) & 0x00FFFFFFu)
+                               : mem.read8(a + static_cast<uint32_t>(x));
+        };
+        const char* name = depth == 32 ? "offscreen32" : "offscreen8";
+        qd.clearScreen(false);
+        fillWhite();
+        ASSERT_TRUE(PictDecoder::drawPicture(mem, qd, cqd, offPort, picH, {3, 5, 51, 69}));
+        verify(name, 1, 5, 3, depth, readOff);
+        fillWhite();
+        ASSERT_TRUE(PictDecoder::drawPicture(mem, qd, cqd, offPort, picH, {4, 6, 100, 134}));
+        verify(name, 2, 6, 4, depth, readOff);
+        // Offscreen replay never touches screen VRAM
+        EXPECT_EQ(readScreen(10, 10), 0u);
+        EXPECT_EQ(readScreen(150, 150), 0u);
+        cqd.closeCGrafPort(offPort);
+        mem.disposePtr(buf);
+        mem.disposePtr(offPort);
+    }
+
+    mem.disposeHandle(picH);
+    mem.disposePtr(params);
+    mem.disposeHandle(lPolyH);
+    mem.disposeHandle(boxPolyH);
+    mem.disposePtr(pm32);
+    mem.disposePtr(px32);
+    mem.disposePtr(pm16);
+    mem.disposePtr(px16);
+    cqd.closeCGrafPort(winPort);
+    mem.disposePtr(winPort);
+}
+
 } // namespace
 } // namespace mac

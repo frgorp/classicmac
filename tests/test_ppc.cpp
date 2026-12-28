@@ -5608,7 +5608,7 @@ TEST(PPCToolboxTest, MacWebPPCPreferDarkModeMenuToggle) {
     EXPECT_TRUE(tb.missingImports().empty());
     const PPCMenu* go = tb.menuByID(131);
     ASSERT_NE(go, nullptr);
-    ASSERT_EQ(go->items.size(), 13u);
+    ASSERT_EQ(go->items.size(), 14u);
     EXPECT_EQ(go->items[12].text, "Prefer Dark Mode");
     EXPECT_FALSE(go->items[12].checked);
     EXPECT_FALSE(web.prefersDarkMode());
@@ -6062,6 +6062,381 @@ TEST(PPCToolboxTest, MandelbrotPPCInteractiveZoomJuliaAndPaletteCycle) {
     tb.postKeyDown('q', 0x0C, 0);
     for (int i = 0; i < 4; ++i) tb.tickFrame(500000u);
     EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+}
+
+// =========================================================================
+// Sprint 15 Tests: PPC Palette Manager animation, SoundConverter, Alias
+//                  Manager search / Finder alias files, MacWeb Load Images
+// =========================================================================
+
+TEST(PPCToolboxTest, PPCPaletteManagerAnimateEntryAndCTabCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setDisplayMode(640, 480, 8);
+    qd.setColorMode(true);
+    PPCToolbox tb(mem, cpu, qd);
+    cpu.setImportHandler([&](PPCCPU&, uint32_t id) { tb.handleImportCall(id); });
+    cpu.gpr[1] = STACK_TOP - 256u;
+    ColorQD& cqd = tb.colorQD();
+    cqd.initMainDevice(640, 480, 8);
+    auto stub = [&](const char* sym) { uint32_t tv = 0; tb.registerImportStub("InterfaceLib", sym, nullptr, &tv); return tv; };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> a(args);
+        return cpu.callTVector(stub(sym), a.data(), static_cast<uint32_t>(a.size()));
+    };
+    uint32_t wRect = mem.newPtr(8, true), wTitle = mem.newPtr(16, true);
+    mem.writeRect(wRect, {60, 60, 300, 400});
+    mem.writePString(wTitle, "Palette");
+    uint32_t win = call("NewCWindow", {0, wRect, wTitle, 1, 0, 0xFFFFFFFFu, 1, 0});
+    ASSERT_NE(win, 0u);
+    call("SetPort", {win});
+
+    // 4-entry source CTab: red, green, blue, white
+    const MacRGB16 cols[4] = {{0xFFFF, 0, 0}, {0, 0xFFFF, 0}, {0, 0, 0xFFFF}, {0xFFFF, 0xFFFF, 0xFFFF}};
+    uint32_t ctH = mem.newHandle(8 + 4 * 8, true);
+    {
+        uint32_t p = mem.derefHandle(ctH);
+        mem.write32(p, 0x00001234u); mem.write16(p + 4u, 0u); mem.write16(p + 6u, 3u);
+        for (int i = 0; i < 4; ++i) {
+            uint32_t e = p + 8u + static_cast<uint32_t>(i) * 8u;
+            mem.write16(e, static_cast<uint16_t>(i));
+            mem.write16(e + 2u, cols[i].r); mem.write16(e + 4u, cols[i].g); mem.write16(e + 6u, cols[i].b);
+        }
+    }
+    uint32_t palH = call("NewPalette", {4u, ctH, 2u /* pmTolerant */, 0u});
+    ASSERT_NE(palH, 0u);
+    call("SetPalette", {win, palH, 1u});
+    EXPECT_EQ(call("GetPalette", {win}), palH);
+    call("ActivatePalette", {win});
+    uint32_t rgb = mem.newPtr(8, true);
+    call("GetEntryColor", {palH, 1u, rgb});
+    EXPECT_EQ(mem.read16(rgb), 0u);
+    EXPECT_EQ(mem.read16(rgb + 2u), 0xFFFFu);
+
+    // Usage / tolerance round trip
+    uint32_t usage = mem.newPtr(2, true), tol = mem.newPtr(2, true);
+    call("SetEntryUsage", {palH, 2u, 4u /* pmAnimated */, 0x1000u});
+    call("GetEntryUsage", {palH, 2u, usage, tol});
+    EXPECT_EQ(mem.read16(usage), 4u);
+    EXPECT_EQ(mem.read16(tol), 0x1000u);
+
+    // Entry2Index maps the front window's palette entry to the device index of its color
+    EXPECT_EQ(call("Entry2Index", {1u}), cqd.color2Index(cols[1]));
+
+    // AnimateEntry: device CLUT entry 10 changes live; pixels using index 10 change color without redraw
+    uint8_t* vram = mem.vram();
+    const int rb = mem.activeScreenRowBytes();
+    vram[200 * rb + 200] = 10;
+    mem.write16(rgb, 0x1200u); mem.write16(rgb + 2u, 0x5600u); mem.write16(rgb + 4u, 0x9A00u);
+    call("AnimateEntry", {win, 10u, rgb});
+    MacRGB16 dev10 = cqd.index2Color(10);
+    EXPECT_EQ(dev10.r >> 8, 0x12);
+    EXPECT_EQ(dev10.g >> 8, 0x56);
+    EXPECT_EQ(dev10.b >> 8, 0x9A);
+    std::vector<uint8_t> frame(640 * 480 * 3);
+    qd.renderIndexedToRGB(frame.data());
+    size_t pi = (static_cast<size_t>(200) * 640 + 200) * 3;
+    EXPECT_EQ(frame[pi + 0], 0x12u);
+    EXPECT_EQ(frame[pi + 1], 0x56u);
+    EXPECT_EQ(frame[pi + 2], 0x9Au);
+
+    // AnimatePalette: copy CTab entries 0..2 into device entries 20..22 (live color cycling)
+    call("AnimatePalette", {win, ctH, 0u, 20u, 3u});
+    for (int i = 0; i < 3; ++i) {
+        MacRGB16 d = cqd.index2Color(static_cast<uint32_t>(20 + i));
+        EXPECT_EQ(d.r, cols[i].r);
+        EXPECT_EQ(d.g, cols[i].g);
+        EXPECT_EQ(d.b, cols[i].b);
+    }
+    // Rotating the CTab one slot and animating again cycles the on-screen colors
+    vram[210 * rb + 210] = 20;
+    qd.renderIndexedToRGB(frame.data());
+    size_t pj = (static_cast<size_t>(210) * 640 + 210) * 3;
+    EXPECT_EQ(frame[pj + 0], 0xFFu);
+    call("AnimatePalette", {win, ctH, 1u, 20u, 3u});
+    qd.renderIndexedToRGB(frame.data());
+    EXPECT_EQ(frame[pj + 0], 0x00u);
+    EXPECT_EQ(frame[pj + 1], 0xFFu);
+
+    // PmForeColor uses the palette entry color
+    call("PmForeColor", {1u});
+    EXPECT_EQ(cqd.getRGBForeColor(win).g, 0xFFFFu);
+    EXPECT_EQ(cqd.getRGBForeColor(win).r, 0u);
+
+    // ResizePalette grows with zeroed entries; Palette2CTab / CTab2Palette round trip
+    call("ResizePalette", {palH, 8u});
+    EXPECT_EQ(mem.read16(mem.derefHandle(palH)), 8u);
+    call("GetEntryColor", {palH, 6u, rgb});
+    EXPECT_EQ(mem.read16(rgb) | mem.read16(rgb + 2u) | mem.read16(rgb + 4u), 0);
+    call("GetEntryColor", {palH, 2u, rgb});
+    EXPECT_EQ(mem.read16(rgb + 4u), 0xFFFFu);
+    uint32_t ct2 = mem.newHandle(8, true);
+    call("Palette2CTab", {palH, ct2});
+    uint32_t c2p = mem.derefHandle(ct2);
+    EXPECT_EQ(mem.read16(c2p + 6u), 7u); // ctSize = entries - 1
+    EXPECT_EQ(mem.read16(c2p + 8u + 2u * 8u + 6u), 0xFFFFu); // entry 2 blue
+    uint32_t pal2 = call("NewPalette", {8u, 0u, 0u, 0u});
+    call("CTab2Palette", {ct2, pal2, 2u, 0u});
+    call("GetEntryColor", {pal2, 0u, rgb});
+    EXPECT_EQ(mem.read16(rgb), 0xFFFFu);
+    EXPECT_EQ(mem.read16(rgb + 2u), 0u);
+
+    // pmUpdates, version, GetGray
+    call("SetPaletteUpdates", {palH, 0x4000u});
+    EXPECT_EQ(static_cast<int16_t>(call("GetPaletteUpdates", {palH})), 0x4000);
+    EXPECT_EQ(static_cast<int16_t>(call("GetPaletteUpdates", {pal2})), static_cast<int16_t>(0xE000));
+    EXPECT_EQ(static_cast<int16_t>(call("PMgrVersion", {})), 0x0202);
+    uint32_t back = mem.newPtr(8, true), fore = mem.newPtr(8, true);
+    mem.write16(back, 0xFFFFu); mem.write16(back + 2u, 0xFFFFu); mem.write16(back + 4u, 0xFFFFu);
+    mem.write16(fore, 0u); mem.write16(fore + 2u, 0u); mem.write16(fore + 4u, 0u);
+    EXPECT_EQ(call("GetGray", {0u, back, fore}) & 0xFFu, 1u);
+    uint16_t gr = mem.read16(fore);
+    EXPECT_GT(gr, 0x2000u);
+    EXPECT_LT(gr, 0xE000u);
+    call("DisposePalette", {pal2});
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCSoundConverterIMA4AndAliasManagerCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    cpu.setImportHandler([&](PPCCPU&, uint32_t id) { tb.handleImportCall(id); });
+    cpu.gpr[1] = STACK_TOP - 256u;
+    auto stub = [&](const char* lib, const char* sym) { uint32_t tv = 0; tb.registerImportStub(lib, sym, nullptr, &tv); return tv; };
+    auto callL = [&](const char* lib, const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> a(args);
+        return cpu.callTVector(stub(lib, sym), a.data(), static_cast<uint32_t>(a.size()));
+    };
+    auto snd = [&](const char* sym, std::initializer_list<uint32_t> args) { return static_cast<int16_t>(callL("SoundLib", sym, args)); };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) { return callL("InterfaceLib", sym, args); };
+
+    // ---- 1. SoundConverter: IMA4 (2 packets, mono) -> 16-bit 'twos', checked against the reference decoder ----
+    auto makeFmt = [&](uint32_t fmt, uint16_t ch, uint16_t bits) {
+        uint32_t p = mem.newPtr(28, true);
+        mem.write32(p + 4u, fmt); mem.write16(p + 8u, ch); mem.write16(p + 10u, bits);
+        mem.write32(p + 12u, 22050u << 16);
+        return p;
+    };
+    uint32_t inFmt = makeFmt(fourCC("ima4"), 1, 16), outFmt = makeFmt(fourCC("twos"), 1, 16);
+    uint32_t scOut = mem.newPtr(4, true);
+    ASSERT_EQ(snd("SoundConverterOpen", {inFmt, outFmt, scOut}), 0);
+    uint32_t sc = mem.read32(scOut);
+    ASSERT_NE(sc, 0u);
+    std::vector<uint8_t> ima(68);
+    uint32_t seed = 12345u;
+    for (size_t i = 0; i < ima.size(); ++i) { seed = seed * 1103515245u + 12345u; ima[i] = static_cast<uint8_t>(seed >> 16); }
+    ima[0] = 0x12; ima[1] = 0x05; ima[34] = 0xF0; ima[35] = 0x20; // predictor / step-index headers
+    uint32_t inBuf = mem.newPtr(68, true), outBuf = mem.newPtr(1024, true);
+    mem.writeBytes(inBuf, ima.data(), 68u);
+    uint32_t v1 = mem.newPtr(4, true), v2 = mem.newPtr(4, true), v3 = mem.newPtr(4, true);
+    EXPECT_EQ(snd("SoundConverterGetBufferSizes", {sc, 340u, v1, v2, v3}), 0);
+    EXPECT_EQ(mem.read32(v1), 10u);   // packets
+    EXPECT_EQ(mem.read32(v2), 340u);  // bytes
+    EXPECT_GE(mem.read32(v3), 1280u); // 640 samples * 2 bytes
+    uint32_t info = mem.newPtr(8, true);
+    EXPECT_EQ(snd("SoundConverterGetInfo", {sc, fourCC("cmpi"), info}), 0);
+    EXPECT_EQ(mem.read32(info), 64u);
+    EXPECT_EQ(mem.read32(info + 4u), 34u);
+    EXPECT_EQ(snd("SoundConverterBeginConversion", {sc}), 0);
+    EXPECT_EQ(snd("SoundConverterConvertBuffer", {sc, inBuf, 2u, outBuf, v1, v2}), 0);
+    EXPECT_EQ(mem.read32(v1), 128u);
+    EXPECT_EQ(mem.read32(v2), 256u);
+    std::vector<int16_t> ref;
+    ASSERT_EQ(MacAudio::decodeIMA4(ima.data(), ima.size(), 2, 1, ref), 2u); // returns packet count
+    ASSERT_EQ(ref.size(), 128u);
+    int mismatch = 0, nonZero = 0;
+    for (int i = 0; i < 128; ++i) {
+        int16_t got = static_cast<int16_t>(mem.read16(outBuf + static_cast<uint32_t>(i) * 2u));
+        mismatch += (got != ref[static_cast<size_t>(i)]);
+        nonZero += (got != 0);
+    }
+    EXPECT_EQ(mismatch, 0);
+    EXPECT_GT(nonZero, 64);
+    EXPECT_EQ(snd("SoundConverterEndConversion", {sc, outBuf, v1, v2}), 0);
+    EXPECT_EQ(mem.read32(v1), 0u);
+    EXPECT_EQ(snd("SoundConverterClose", {sc}), 0);
+    EXPECT_EQ(snd("SoundConverterClose", {sc}), -3000);
+    EXPECT_EQ(snd("SoundConverterBeginConversion", {sc}), -3000);
+    // 8-bit offset-binary 'raw ' -> 16-bit 'twos' (mono -> stereo)
+    uint32_t rawFmt = makeFmt(fourCC("raw "), 1, 8), st16 = makeFmt(fourCC("twos"), 2, 16);
+    ASSERT_EQ(snd("SoundConverterOpen", {rawFmt, st16, scOut}), 0);
+    uint32_t sc2 = mem.read32(scOut);
+    const uint8_t rawIn[3] = {0x80, 0xC0, 0x40};
+    mem.writeBytes(inBuf, rawIn, 3u);
+    snd("SoundConverterBeginConversion", {sc2});
+    EXPECT_EQ(snd("SoundConverterConvertBuffer", {sc2, inBuf, 3u, outBuf, v1, v2}), 0);
+    EXPECT_EQ(mem.read32(v1), 3u);
+    EXPECT_EQ(mem.read32(v2), 12u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(outBuf + 0u)), 0);
+    EXPECT_GT(static_cast<int16_t>(mem.read16(outBuf + 4u)), 0x3000);   // L of sample 1 (+64)
+    EXPECT_EQ(mem.read16(outBuf + 4u), mem.read16(outBuf + 6u));          // R duplicated
+    EXPECT_LT(static_cast<int16_t>(mem.read16(outBuf + 8u)), -0x3000);  // sample 2 (-64)
+    snd("SoundConverterClose", {sc2});
+    // Unsupported format -> badFormat
+    uint32_t badFmt = makeFmt(fourCC("xxxx"), 1, 16);
+    EXPECT_EQ(snd("SoundConverterOpen", {badFmt, outFmt, scOut}), -206);
+    EXPECT_EQ(mem.read32(scOut), 0u);
+
+    // ---- 2. Alias Manager: rename via node ID, same-name search, MatchAlias, Finder alias files ----
+    MacVFS& vfs = tb.vfs();
+    int32_t docsId = 0, planId = 0;
+    ASSERT_EQ(vfs.createDir(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, "Docs", docsId), 0);
+    ASSERT_EQ(vfs.createFile(MacVFS::DEFAULT_VREFNUM, docsId, "Plan.txt", fourCC("TEXT"), fourCC("ttxt"), &planId), 0);
+    uint32_t spec = mem.newPtr(72, true), out = mem.newPtr(72, true), changed = mem.newPtr(2, true);
+    auto setSpec = [&](uint32_t s, int32_t par, const char* name) {
+        mem.write16(s, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+        mem.write32(s + 2u, static_cast<uint32_t>(par));
+        mem.writePString(s + 6u, name, 63);
+    };
+    setSpec(spec, docsId, "Plan.txt");
+    uint32_t aliasOut = mem.newPtr(4, true);
+    ASSERT_EQ(static_cast<int16_t>(call("NewAlias", {0u, spec, aliasOut})), 0);
+    uint32_t aliasH = mem.read32(aliasOut);
+    ASSERT_NE(aliasH, 0u);
+    // Renamed in place -> found by node ID, wasChanged, record refreshed
+    ASSERT_EQ(vfs.renameItem(MacVFS::DEFAULT_VREFNUM, docsId, "Plan.txt", "Plan v2.txt"), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("ResolveAlias", {0u, aliasH, out, changed})), 0);
+    EXPECT_EQ(mem.readPString(out + 6u), "Plan v2.txt");
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(out + 2u)), docsId);
+    EXPECT_EQ(mem.read8(changed), 1u);
+    EXPECT_EQ(static_cast<int16_t>(call("ResolveAlias", {0u, aliasH, out, changed})), 0);
+    EXPECT_EQ(mem.read8(changed), 0u);
+    // MatchAlias: a second "Plan v2.txt" at the volume root is reported only with kARMSearchMore
+    ASSERT_EQ(vfs.createFile(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, "Plan v2.txt", fourCC("TEXT"), fourCC("ttxt")), 0);
+    uint32_t cnt = mem.newPtr(2, true), list = mem.newPtr(70 * 4, true), needs = mem.newPtr(2, true);
+    mem.write16(cnt, 4u);
+    EXPECT_EQ(static_cast<int16_t>(call("MatchAlias", {0u, 0x0100u, aliasH, cnt, list, needs, 0u, 0u})), 0);
+    EXPECT_EQ(mem.read16(cnt), 1u);
+    mem.write16(cnt, 4u);
+    EXPECT_EQ(static_cast<int16_t>(call("MatchAlias", {0u, 0x0300u, aliasH, cnt, list, needs, 0u, 0u})), 0);
+    EXPECT_EQ(mem.read16(cnt), 2u);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(list + 2u)), docsId);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(list + 70u + 2u)), MacVFS::ROOT_DIR_ID);
+    EXPECT_EQ(mem.readPString(list + 70u + 6u), "Plan v2.txt");
+    EXPECT_EQ(mem.read8(needs), 0u);
+    // Original deleted -> same-name search finds the root copy
+    ASSERT_EQ(vfs.deleteItem(MacVFS::DEFAULT_VREFNUM, docsId, "Plan v2.txt"), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("ResolveAlias", {0u, aliasH, out, changed})), 0);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(out + 2u)), MacVFS::ROOT_DIR_ID);
+    EXPECT_EQ(mem.read8(changed), 1u);
+    // Unique type/creator match in the original folder (node ID and name both gone)
+    int32_t memoId = 0;
+    ASSERT_EQ(vfs.createFile(MacVFS::DEFAULT_VREFNUM, docsId, "Memo.txt", fourCC("TEXT"), fourCC("ttxt"), &memoId), 0);
+    setSpec(spec, docsId, "Memo.txt");
+    uint32_t a2Out = mem.newPtr(4, true);
+    ASSERT_EQ(static_cast<int16_t>(call("NewAlias", {0u, spec, a2Out})), 0);
+    uint32_t alias2 = mem.read32(a2Out);
+    ASSERT_EQ(vfs.deleteItem(MacVFS::DEFAULT_VREFNUM, docsId, "Memo.txt"), 0);
+    ASSERT_EQ(vfs.createFile(MacVFS::DEFAULT_VREFNUM, docsId, "Memo (recovered)", fourCC("TEXT"), fourCC("ttxt")), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("ResolveAlias", {0u, alias2, out, changed})), 0);
+    EXPECT_EQ(mem.readPString(out + 6u), "Memo (recovered)");
+    EXPECT_EQ(mem.read8(changed), 1u);
+    ASSERT_EQ(vfs.deleteItem(MacVFS::DEFAULT_VREFNUM, docsId, "Memo (recovered)"), 0);
+    EXPECT_EQ(static_cast<int16_t>(call("ResolveAlias", {0u, alias2, out, changed})), -43); // fnfErr
+
+    // Finder alias file (kIsAlias + 'alis' 0 holding the PPC alias record) -> ResolveAliasFile follows it
+    auto makeAliasFile = [&](const char* name, const std::vector<uint8_t>& alis) {
+        EXPECT_EQ(vfs.createFile(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, name, fourCC("TEXT"), fourCC("ttxt")), 0);
+        MacVFS::VfsNode* n = vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, name);
+        ASSERT_NE(n, nullptr);
+        ResourceFork rf;
+        rf.addResource(fourCC("alis"), 0, alis);
+        n->resFork = rf.serialize();
+        n->finderFlags = static_cast<uint16_t>(n->finderFlags | 0x8000u);
+    };
+    std::vector<uint8_t> rec(mem.getHandleSize(aliasH));
+    mem.readBytes(mem.derefHandle(aliasH), rec.data(), static_cast<uint32_t>(rec.size()));
+    makeAliasFile("Plan alias", rec);
+    uint32_t isA = mem.newPtr(2, true), isF = mem.newPtr(2, true);
+    setSpec(spec, MacVFS::ROOT_DIR_ID, "Plan alias");
+    EXPECT_EQ(static_cast<int16_t>(call("IsAliasFile", {spec, isA, isF})), 0);
+    EXPECT_EQ(mem.read8(isA), 1u);
+    EXPECT_EQ(mem.read8(isF), 0u);
+    EXPECT_EQ(static_cast<int16_t>(call("ResolveAliasFile", {spec, 1u, isF, isA})), 0);
+    EXPECT_EQ(mem.readPString(spec + 6u), "Plan v2.txt");
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(spec + 2u)), MacVFS::ROOT_DIR_ID);
+    EXPECT_EQ(mem.read8(isA), 1u); // wasAliased
+    EXPECT_EQ(mem.read8(isF), 0u);
+    // 68k-format 'ALIS' record (as written by the 68k Alias Manager) pointing at the Docs folder
+    std::vector<uint8_t> alis;
+    auto p16 = [&](uint16_t v) { alis.push_back(static_cast<uint8_t>(v >> 8)); alis.push_back(static_cast<uint8_t>(v)); };
+    auto p32 = [&](uint32_t v) { p16(static_cast<uint16_t>(v >> 16)); p16(static_cast<uint16_t>(v)); };
+    auto pStr = [&](const std::string& s) { p16(static_cast<uint16_t>(s.size())); alis.insert(alis.end(), s.begin(), s.end()); };
+    p32(0); p16(0); p32(0x414C4953u); p16(3); p16(static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+    p32(static_cast<uint32_t>(docsId)); p32(static_cast<uint32_t>(MacVFS::ROOT_DIR_ID)); p16(1);
+    pStr("Docs"); pStr("Macintosh HD:Docs"); pStr("Macintosh HD"); p32(0); p32(0);
+    makeAliasFile("Docs alias", alis);
+    setSpec(spec, MacVFS::ROOT_DIR_ID, "Docs alias");
+    EXPECT_EQ(static_cast<int16_t>(call("ResolveAliasFile", {spec, 1u, isF, isA})), 0);
+    EXPECT_EQ(mem.readPString(spec + 6u), "Docs");
+    EXPECT_EQ(mem.read8(isF), 1u);
+    EXPECT_EQ(mem.read8(isA), 1u);
+    // Plain folder / file: not aliases
+    setSpec(spec, MacVFS::ROOT_DIR_ID, "Docs");
+    EXPECT_EQ(static_cast<int16_t>(call("IsAliasFile", {spec, isA, isF})), 0);
+    EXPECT_EQ(mem.read8(isA), 0u);
+    EXPECT_EQ(mem.read8(isF), 1u);
+    setSpec(spec, MacVFS::ROOT_DIR_ID, "Plan v2.txt");
+    EXPECT_EQ(static_cast<int16_t>(call("ResolveAliasFile", {spec, 1u, isF, isA})), 0);
+    EXPECT_EQ(mem.read8(isA), 0u);
+    setSpec(spec, MacVFS::ROOT_DIR_ID, "Missing");
+    EXPECT_EQ(static_cast<int16_t>(call("IsAliasFile", {spec, isA, isF})), -43);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, MacWebPPCToggleLoadImages) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(1024, 684, 1);
+    WebEngine web(qd);
+    PPCToolbox tb(mem, cpu, qd);
+    tb.setWebEngine(&web);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("browser-ppc", err)) << err;
+    for (int i = 0; i < 4; ++i) tb.tickFrame(400000u);
+    ASSERT_TRUE(tb.isAppRunning());
+    EXPECT_TRUE(tb.missingImports().empty());
+    const PPCMenu* go = tb.menuByID(131);
+    ASSERT_NE(go, nullptr);
+    ASSERT_EQ(go->items.size(), 14u);
+    EXPECT_EQ(go->items[13].text, "Load Images");
+    EXPECT_TRUE(go->items[13].checked);        // images load by default
+    EXPECT_TRUE(web.loadImages());
+
+    // Go -> Load Images (row 14) turns images off and clears the checkmark
+    tb.postMouseDown(118, 10);
+    tb.tickFrame(400000u);
+    tb.postMouseMove(150, 30 + 13 * 16, true);
+    tb.tickFrame(400000u);
+    tb.postMouseUp(150, 30 + 13 * 16);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    EXPECT_FALSE(web.loadImages());
+    EXPECT_FALSE(tb.menuByID(131)->items[13].checked);
+    EXPECT_FALSE(web.prefersDarkMode());       // neighbouring item untouched
+
+    // Cmd+Shift+I toggles back on; plain Cmd+I still opens Page Info (does not toggle images)
+    tb.postKeyDown('i', 0x22, 0x0100 | 0x0200);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    EXPECT_TRUE(web.loadImages());
+    EXPECT_TRUE(tb.menuByID(131)->items[13].checked);
+    tb.postKeyDown('i', 0x22, 0x0100);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    EXPECT_TRUE(web.loadImages());
+
+    // Host-side preference is reflected at launch
+    tb.stopApplication();
+    web.setLoadImages(false);
+    ASSERT_TRUE(tb.launchDemo("browser-ppc", err)) << err;
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    ASSERT_NE(tb.menuByID(131), nullptr);
+    EXPECT_FALSE(tb.menuByID(131)->items[13].checked);
+    EXPECT_TRUE(tb.isAppRunning());
     EXPECT_FALSE(tb.isAppCrashed());
 }
 

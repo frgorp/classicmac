@@ -4346,6 +4346,238 @@ static std::string resolveCssLightDark(const std::string& css) {
 }
 
 // =========================================================================
+// CSS Color Level 4: oklch() / oklab() / lab() / lch() and space-separated rgb() / hsl() -> legacy sRGB
+// =========================================================================
+static bool parseCssColor4Number(const std::string& tokRaw, double pctScale, double& out, bool& isNone) {
+    std::string t = toLowerASCII(trimASCII(tokRaw));
+    isNone = (t == "none");
+    if (isNone) { out = 0.0; return true; }
+    if (t.empty()) return false;
+    char* ep = nullptr;
+    double v = std::strtod(t.c_str(), &ep);
+    if (!ep || ep == t.c_str()) return false;
+    std::string unit = trimASCII(std::string(ep));
+    if (unit == "%") v = v / 100.0 * pctScale;
+    else if (unit == "deg" || unit.empty()) {}
+    else if (unit == "rad") v = v * 180.0 / 3.14159265358979323846;
+    else if (unit == "grad") v = v * 0.9;
+    else if (unit == "turn") v = v * 360.0;
+    else return false;
+    out = v;
+    return true;
+}
+
+static double srgbGammaEncode(double c) {
+    c = std::clamp(c, 0.0, 1.0);
+    return (c <= 0.0031308) ? 12.92 * c : 1.055 * std::pow(c, 1.0 / 2.4) - 0.055;
+}
+
+static void hslToRgb01(double h, double s, double l, double& r, double& g, double& b) {
+    h = std::fmod(std::fmod(h, 360.0) + 360.0, 360.0);
+    s = std::clamp(s, 0.0, 1.0);
+    l = std::clamp(l, 0.0, 1.0);
+    auto f = [&](double n) {
+        double k = std::fmod(n + h / 30.0, 12.0);
+        double a = s * std::min(l, 1.0 - l);
+        return l - a * std::max(-1.0, std::min({k - 3.0, 9.0 - k, 1.0}));
+    };
+    r = f(0.0); g = f(8.0); b = f(4.0);
+}
+
+static std::string formatCssRgb(double r01, double g01, double b01, double alpha) {
+    int r = static_cast<int>(std::lround(std::clamp(r01, 0.0, 1.0) * 255.0));
+    int g = static_cast<int>(std::lround(std::clamp(g01, 0.0, 1.0) * 255.0));
+    int b = static_cast<int>(std::lround(std::clamp(b01, 0.0, 1.0) * 255.0));
+    char buf[80];
+    if (alpha >= 0.9995) std::snprintf(buf, sizeof(buf), "rgb(%d, %d, %d)", r, g, b);
+    else std::snprintf(buf, sizeof(buf), "rgba(%d, %d, %d, %.3f)", r, g, b, std::clamp(alpha, 0.0, 1.0));
+    return buf;
+}
+
+// Converts one CSS Color 4 function (lowercase name + raw argument text) to rgb()/rgba(); false = leave as is
+static bool convertCssColor4Function(const std::string& fn, const std::string& args, std::string& out) {
+    std::string la = toLowerASCII(args);
+    if (la.find("var(") != std::string::npos || la.find("calc(") != std::string::npos || la.find("from ") != std::string::npos) return false;
+    const bool legacyRgbHsl = (fn == "rgb" || fn == "rgba" || fn == "hsl" || fn == "hsla");
+    if (legacyRgbHsl && args.find(',') != std::string::npos && args.find('/') == std::string::npos) return false;
+    std::string chan = args, alphaTok;
+    size_t slash = args.find('/');
+    if (slash != std::string::npos) { chan = args.substr(0, slash); alphaTok = args.substr(slash + 1); }
+    for (char& c : chan) if (c == ',') c = ' ';
+    std::vector<std::string> toks;
+    {
+        std::istringstream iss(chan);
+        std::string w;
+        while (iss >> w) toks.push_back(w);
+    }
+    if (legacyRgbHsl && toks.size() == 4 && alphaTok.empty()) { alphaTok = toks[3]; toks.pop_back(); }
+    if (toks.size() != 3) return false;
+    double alpha = 1.0;
+    if (!trimASCII(alphaTok).empty()) {
+        bool none = false;
+        if (!parseCssColor4Number(alphaTok, 1.0, alpha, none)) return false;
+        if (none) alpha = 0.0;
+    }
+    double c[3];
+    bool none[3];
+    double r = 0, g = 0, b = 0;
+    if (fn == "rgb" || fn == "rgba") {
+        for (int i = 0; i < 3; ++i) if (!parseCssColor4Number(toks[i], 255.0, c[i], none[i])) return false;
+        r = c[0] / 255.0; g = c[1] / 255.0; b = c[2] / 255.0;
+    } else if (fn == "hsl" || fn == "hsla") {
+        if (!parseCssColor4Number(toks[0], 360.0, c[0], none[0])) return false;
+        for (int i = 1; i < 3; ++i) {
+            if (!parseCssColor4Number(toks[i], 100.0, c[i], none[i])) return false;
+            c[i] /= 100.0;
+        }
+        hslToRgb01(c[0], c[1], c[2], r, g, b);
+    } else if (fn == "oklab" || fn == "oklch") {
+        if (!parseCssColor4Number(toks[0], 1.0, c[0], none[0])) return false;
+        if (!parseCssColor4Number(toks[1], 0.4, c[1], none[1])) return false;
+        if (!parseCssColor4Number(toks[2], fn == "oklab" ? 0.4 : 360.0, c[2], none[2])) return false;
+        double L = c[0], A = c[1], B = c[2];
+        if (fn == "oklch") {
+            double hr = c[2] * 3.14159265358979323846 / 180.0;
+            A = c[1] * std::cos(hr);
+            B = c[1] * std::sin(hr);
+        }
+        double l_ = L + 0.3963377774 * A + 0.2158037573 * B;
+        double m_ = L - 0.1055613458 * A - 0.0638541728 * B;
+        double s_ = L - 0.0894841775 * A - 1.2914855480 * B;
+        double l3 = l_ * l_ * l_, m3 = m_ * m_ * m_, s3 = s_ * s_ * s_;
+        r = srgbGammaEncode(4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3);
+        g = srgbGammaEncode(-1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3);
+        b = srgbGammaEncode(-0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3);
+    } else if (fn == "lab" || fn == "lch") {
+        if (!parseCssColor4Number(toks[0], 100.0, c[0], none[0])) return false;
+        if (!parseCssColor4Number(toks[1], fn == "lab" ? 125.0 : 150.0, c[1], none[1])) return false;
+        if (!parseCssColor4Number(toks[2], fn == "lab" ? 125.0 : 360.0, c[2], none[2])) return false;
+        double L = c[0], A = c[1], B = c[2];
+        if (fn == "lch") {
+            double hr = c[2] * 3.14159265358979323846 / 180.0;
+            A = c[1] * std::cos(hr);
+            B = c[1] * std::sin(hr);
+        }
+        const double kappa = 24389.0 / 27.0, eps = 216.0 / 24389.0;
+        double fy = (L + 16.0) / 116.0, fx = fy + A / 500.0, fz = fy - B / 200.0;
+        auto finv = [&](double t) { double t3 = t * t * t; return (t3 > eps) ? t3 : (116.0 * t - 16.0) / kappa; };
+        double X = 0.96422 * finv(fx);
+        double Y = (L > kappa * eps) ? fy * fy * fy : L / kappa;
+        double Z = 0.82521 * finv(fz);
+        double X65 = 0.9554734527042182 * X - 0.023098536874261423 * Y + 0.0632593086610217 * Z;
+        double Y65 = -0.028369706963208136 * X + 1.0099954580058226 * Y + 0.021041398966943008 * Z;
+        double Z65 = 0.012314001688319899 * X - 0.020507696433477912 * Y + 1.3303659366080753 * Z;
+        r = srgbGammaEncode(3.2409699419045226 * X65 - 1.537383177570094 * Y65 - 0.4986107602930034 * Z65);
+        g = srgbGammaEncode(-0.9692436362808796 * X65 + 1.8759675015077202 * Y65 + 0.04155505740717559 * Z65);
+        b = srgbGammaEncode(0.05563007969699366 * X65 - 0.20397695888897652 * Y65 + 1.0569715142428786 * Z65);
+    } else {
+        return false;
+    }
+    out = formatCssRgb(r, g, b, alpha);
+    return true;
+}
+
+static std::string resolveCssColor4(const std::string& css) {
+    std::string low = toLowerASCII(css);
+    if (low.find("oklch(") == std::string::npos && low.find("oklab(") == std::string::npos &&
+        low.find("lab(") == std::string::npos && low.find("lch(") == std::string::npos &&
+        low.find("rgb") == std::string::npos && low.find("hsl") == std::string::npos) {
+        return css;
+    }
+    static const char* kFns[] = {"oklch", "oklab", "lab", "lch", "rgba", "rgb", "hsla", "hsl"};
+    std::string out;
+    out.reserve(css.size());
+    size_t pos = 0;
+    while (pos < css.size()) {
+        size_t best = std::string::npos;
+        std::string bestFn;
+        for (const char* f : kFns) {
+            std::string needle = std::string(f) + "(";
+            size_t p = low.find(needle, pos);
+            while (p != std::string::npos && p > 0 &&
+                   (std::isalnum(static_cast<unsigned char>(low[p - 1])) || low[p - 1] == '-' || low[p - 1] == '_')) {
+                p = low.find(needle, p + 1);
+            }
+            if (p != std::string::npos && (best == std::string::npos || p < best)) { best = p; bestFn = f; }
+        }
+        if (best == std::string::npos) { out.append(css, pos, std::string::npos); break; }
+        size_t argStart = best + bestFn.size() + 1;
+        int depth = 1;
+        size_t j = argStart;
+        while (j < css.size() && depth > 0) {
+            if (css[j] == '(') ++depth;
+            else if (css[j] == ')') --depth;
+            if (depth > 0) ++j;
+        }
+        if (j >= css.size()) { out.append(css, pos, std::string::npos); break; }
+        std::string conv;
+        out.append(css, pos, best - pos);
+        if (convertCssColor4Function(bestFn, css.substr(argStart, j - argStart), conv)) out += conv;
+        else out.append(css, best, j + 1 - best);
+        pos = j + 1;
+    }
+    return out;
+}
+
+// =========================================================================
+// CSS border-image: the preprocessor registers (source, slice) specs and marks the element's border color
+// with a sentinel rgba(253, 1, N, 0.996); draw_borders paints the 9-slice image/gradient into the ring.
+// =========================================================================
+struct CssBorderImageRegistry {
+    sync::mutex mu;
+    std::vector<std::string> specs;
+};
+static CssBorderImageRegistry& cssBorderImageRegistry() {
+    static CssBorderImageRegistry r;
+    return r;
+}
+static int registerCssBorderImage(const std::string& spec) {
+    auto& r = cssBorderImageRegistry();
+    sync::lock_guard<sync::mutex> lk(r.mu);
+    for (size_t i = 0; i < r.specs.size(); ++i) if (r.specs[i] == spec) return static_cast<int>(i);
+    if (r.specs.size() >= 256) return -1;
+    r.specs.push_back(spec);
+    return static_cast<int>(r.specs.size()) - 1;
+}
+static std::string lookupCssBorderImage(int idx) {
+    auto& r = cssBorderImageRegistry();
+    sync::lock_guard<sync::mutex> lk(r.mu);
+    return (idx >= 0 && idx < static_cast<int>(r.specs.size())) ? r.specs[static_cast<size_t>(idx)] : std::string();
+}
+
+// Splits a border-image shorthand into "<source>\x01<slice tokens>" (empty when unsupported / none)
+static std::string parseCssBorderImageShorthand(const std::string& value, std::string& sliceOut) {
+    std::string source;
+    std::string slice;
+    size_t i = 0;
+    bool afterSlash = false;
+    while (i < value.size()) {
+        while (i < value.size() && std::isspace(static_cast<unsigned char>(value[i]))) ++i;
+        if (i >= value.size()) break;
+        size_t st = i;
+        int depth = 0;
+        while (i < value.size() && (depth > 0 || !std::isspace(static_cast<unsigned char>(value[i])))) {
+            if (value[i] == '(') ++depth;
+            else if (value[i] == ')') --depth;
+            ++i;
+        }
+        std::string tok = value.substr(st, i - st);
+        std::string lt = toLowerASCII(tok);
+        if (lt.find('(') != std::string::npos) { source = tok; continue; }
+        if (lt == "/") { afterSlash = true; continue; }
+        if (lt == "fill") { slice += " fill"; continue; }
+        if (afterSlash || lt == "stretch" || lt == "repeat" || lt == "round" || lt == "space" || lt == "none") continue;
+        if (!lt.empty() && (std::isdigit(static_cast<unsigned char>(lt[0])) || lt[0] == '.')) {
+            size_t sl = lt.find('/');
+            if (sl != std::string::npos) { slice += " " + lt.substr(0, sl); afterSlash = true; continue; }
+            slice += " " + lt;
+        }
+    }
+    sliceOut = trimASCII(slice);
+    return source;
+}
+
+// =========================================================================
 // Modern CSS typography rewrites: writing-mode, string list markers & text-underline-offset (encoded for
 // the font layer). Multi-column layout (column-count/-width/-gap/-rule/-span) is native in litehtml.
 // =========================================================================
@@ -4392,12 +4624,13 @@ static std::string rewriteModernLayoutDecls(const std::string& body, const std::
     std::string low = toLowerASCII(body);
     if (low.find("writing-mode") == std::string::npos &&
         low.find("underline-offset") == std::string::npos && low.find("list-style") == std::string::npos &&
-        low.find("text-orientation") == std::string::npos) {
+        low.find("text-orientation") == std::string::npos && low.find("border-image") == std::string::npos) {
         return body;
     }
     std::vector<std::string> decls = splitCssDeclarations(body);
     std::string out;
     bool changed = false;
+    std::string biSource, biSlice;
     for (const auto& d : decls) {
         size_t colon = d.find(':');
         if (colon == std::string::npos) { if (!trimASCII(d).empty()) out += d + ";"; continue; }
@@ -4417,6 +4650,17 @@ static std::string rewriteModernLayoutDecls(const std::string& body, const std::
             continue;
         }
         if (name == "text-orientation" || name == "-webkit-text-orientation") { changed = true; continue; }
+        if (name == "border-image" || name == "-webkit-border-image" || name == "-moz-border-image" || name == "-o-border-image") {
+            changed = true;
+            std::string sl;
+            std::string src = parseCssBorderImageShorthand(value, sl);
+            if (!src.empty()) biSource = src;
+            if (!sl.empty()) biSlice = sl;
+            continue;
+        }
+        if (name == "border-image-source") { changed = true; if (lval != "none") biSource = value; continue; }
+        if (name == "border-image-slice") { changed = true; biSlice = lval; continue; }
+        if (name == "border-image-width" || name == "border-image-outset" || name == "border-image-repeat") { changed = true; continue; }
         if (name == "text-underline-offset") {
             changed = true;
             char* ep = nullptr;
@@ -4448,6 +4692,14 @@ static std::string rewriteModernLayoutDecls(const std::string& body, const std::
         out += d + ";";
     }
     if (!changed) return body;
+    if (!biSource.empty()) {
+        int idx = registerCssBorderImage(biSource + "\x01" + biSlice);
+        if (idx >= 0) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "border-color:rgba(253, 1, %d, 0.996);", idx);
+            out += buf;
+        }
+    }
     return out;
 }
 
@@ -4489,7 +4741,7 @@ static std::string rewriteModernLayoutRules(const std::string& css, int depth = 
 
 static std::string rewriteModernLayoutCss(const std::string& css) {
     std::string low = toLowerASCII(css);
-    if (low.find("writing-mode") == std::string::npos &&
+    if (low.find("writing-mode") == std::string::npos && low.find("border-image") == std::string::npos &&
         low.find("underline-offset") == std::string::npos && low.find("list-style") == std::string::npos &&
         low.find("text-orientation") == std::string::npos) {
         return css;
@@ -4509,6 +4761,7 @@ static std::string preprocessCssForLitehtml(const std::string& rawCss, int viewp
     css = resolveUserPreferenceMediaFeatures(css);
     css = resolveCssCascadeLayers(css);
     css = resolveCssLightDark(css);
+    css = resolveCssColor4(css);
     css = flattenCssNesting(css);
     css = rewriteModernLayoutCss(css);
     css = expandCssIsWhereSelectors(css);
@@ -4588,6 +4841,26 @@ static std::string preprocessCssMediaCalc(const std::string& rawCss) {
     return preprocessCssForLitehtml(rawCss, 1024, 768);
 }
 
+// Quick scan (lowercase text): oklch/oklab/lab/lch or space-separated / slash-alpha rgb()/hsl()
+static bool hasCssColor4Syntax(const std::string& low) {
+    if (low.find("oklch(") != std::string::npos || low.find("oklab(") != std::string::npos) return true;
+    for (const char* fn : {"rgb(", "rgba(", "hsl(", "hsla(", "lab(", "lch("}) {
+        size_t p = 0;
+        while ((p = low.find(fn, p)) != std::string::npos) {
+            if (p > 0 && (std::isalnum(static_cast<unsigned char>(low[p - 1])) || low[p - 1] == '-')) { p += 3; continue; }
+            size_t close = low.find(')', p);
+            if (close == std::string::npos) break;
+            std::string inner = low.substr(p, close - p);
+            if (std::strcmp(fn, "lab(") == 0 || std::strcmp(fn, "lch(") == 0) return true;
+            if (inner.find(',') == std::string::npos || inner.find('/') != std::string::npos) {
+                if (inner.find("var(") == std::string::npos) return true;
+            }
+            p = close;
+        }
+    }
+    return false;
+}
+
 // Preprocess <style> blocks and inline style="..." attributes against live viewport (vw, vh)
 static std::string preprocessHtmlCssForLitehtml(const std::string& html, int viewportW, int viewportH) {
     std::string lhtml = toLowerASCII(html);
@@ -4610,7 +4883,9 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         lhtml.find("light-dark(") != std::string::npos ||
                         lhtml.find("writing-mode") != std::string::npos ||
                         lhtml.find("underline-offset") != std::string::npos ||
-                        lhtml.find("list-style") != std::string::npos);
+                        lhtml.find("list-style") != std::string::npos ||
+                        lhtml.find("border-image") != std::string::npos ||
+                        hasCssColor4Syntax(lhtml));
     bool hasPrefMedia = (lhtml.find("prefers-") != std::string::npos ||
                          lhtml.find("forced-colors") != std::string::npos);
     bool hasStyleNeeds = hasStyleTag && (hasMathOrLs || hasPrefMedia ||
@@ -4742,7 +5017,8 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                 lval.find("place-items") != std::string::npos || lval.find("place-content") != std::string::npos ||
                 lval.find("place-self") != std::string::npos || lval.find("light-dark(") != std::string::npos ||
                 lval.find("writing-mode") != std::string::npos ||
-                lval.find("underline-offset") != std::string::npos || lval.find("list-style") != std::string::npos) {
+                lval.find("underline-offset") != std::string::npos || lval.find("list-style") != std::string::npos ||
+                lval.find("border-image") != std::string::npos || hasCssColor4Syntax(lval)) {
                 std::string rewritten = preprocessCssForLitehtml(val, viewportW, viewportH);
                 out.append(work, p, vs + 1 - p);
                 out += rewritten;
@@ -9297,9 +9573,199 @@ public:
         }
     }
 
+    // CSS border-image painter: 9-slice mapping of a gradient or raster image into the border ring
+    bool paintCssBorderImage(const litehtml::borders& borders, const litehtml::position& draw_pos,
+                             const litehtml::clipping* clip) {
+        const auto& sc = borders.top.color;
+        if (!(sc.red == 253 && sc.green == 1 && sc.alpha == 254)) return false;
+        std::string spec = lookupCssBorderImage(sc.blue);
+        if (spec.empty()) return false;
+        size_t sep = spec.find('\x01');
+        std::string src = trimASCII(spec.substr(0, sep));
+        std::string sliceStr = (sep == std::string::npos) ? std::string() : toLowerASCII(spec.substr(sep + 1));
+        std::string lsrc = toLowerASCII(src);
+        auto bw = [](const litehtml::border& b) {
+            return (b.style == litehtml::border_style_none || b.style == litehtml::border_style_hidden) ? 0.0f : b.width.value();
+        };
+        const float bwT = bw(borders.top), bwR = bw(borders.right), bwB = bw(borders.bottom), bwL = bw(borders.left);
+        const float W = draw_pos.width.value(), H = draw_pos.height.value();
+        if (W <= 0.0f || H <= 0.0f) return true;
+
+        struct Stop { float pos; float r, g, b, a; };
+        std::vector<Stop> stops;
+        bool radial = false;
+        float angleDeg = 180.0f;
+        std::shared_ptr<const DecodedImage> img;
+        float IW = W, IH = H;
+        if (lsrc.rfind("url(", 0) == 0) {
+            size_t op = src.find('('), cl = src.rfind(')');
+            std::string u = trimASCII(src.substr(op + 1, cl - op - 1));
+            if (u.size() >= 2 && (u[0] == '"' || u[0] == '\'')) u = u.substr(1, u.size() - 2);
+            load_image(u, baseUrl, false);
+            std::string resolved = resolveImgUrl(u, baseUrl);
+            sync::lock_guard<sync::mutex> lk(imgMutex);
+            auto it = imgCache.find(resolved);
+            if (it == imgCache.end() || !it->second || !it->second->ready || it->second->rgba.empty()) return true;
+            img = it->second;
+            IW = static_cast<float>(img->width);
+            IH = static_cast<float>(img->height);
+        } else {
+            size_t op = src.find('('), cl = src.rfind(')');
+            if (op == std::string::npos || cl == std::string::npos || cl <= op) return true;
+            std::string fn = lsrc.substr(0, op);
+            radial = (fn.find("radial") != std::string::npos);
+            auto args = splitCssTopLevelList(src.substr(op + 1, cl - op - 1));
+            size_t first = 0;
+            if (!args.empty()) {
+                std::string a0 = toLowerASCII(trimASCII(args[0]));
+                svg::RGBA probe{0, 0, 0, 255, false, false, false, {}}, blk{0, 0, 0, 255, false, false, false, {}};
+                if (a0.rfind("to ", 0) == 0) {
+                    bool t = a0.find("top") != std::string::npos, b = a0.find("bottom") != std::string::npos;
+                    bool l = a0.find("left") != std::string::npos, r = a0.find("right") != std::string::npos;
+                    if (t && r) angleDeg = 45.0f; else if (b && r) angleDeg = 135.0f;
+                    else if (b && l) angleDeg = 225.0f; else if (t && l) angleDeg = 315.0f;
+                    else if (t) angleDeg = 0.0f; else if (r) angleDeg = 90.0f; else if (l) angleDeg = 270.0f; else angleDeg = 180.0f;
+                    first = 1;
+                } else if (!a0.empty() && (std::isdigit(static_cast<unsigned char>(a0[0])) || a0[0] == '-' || a0[0] == '.') &&
+                           (a0.find("deg") != std::string::npos || a0.find("turn") != std::string::npos || a0.find("rad") != std::string::npos)) {
+                    double v = 0.0;
+                    bool none = false;
+                    if (parseCssColor4Number(a0, 360.0, v, none)) angleDeg = static_cast<float>(v);
+                    first = 1;
+                } else if (radial && !svg::parseSvgColor(a0.substr(0, a0.find(' ')), probe, blk)) {
+                    first = 1;
+                }
+            }
+            for (size_t i = first; i < args.size(); ++i) {
+                std::string a = trimASCII(args[i]);
+                std::string colorPart = a, posPart;
+                size_t lastSp = a.find_last_of(' ');
+                if (lastSp != std::string::npos && a.find(')', lastSp) == std::string::npos) {
+                    std::string tail = toLowerASCII(a.substr(lastSp + 1));
+                    if (!tail.empty() && (std::isdigit(static_cast<unsigned char>(tail[0])) || tail[0] == '.' || tail[0] == '-')) {
+                        colorPart = trimASCII(a.substr(0, lastSp));
+                        posPart = tail;
+                    }
+                }
+                svg::RGBA col{0, 0, 0, 255, false, false, false, {}}, blk{0, 0, 0, 255, false, false, false, {}};
+                if (!svg::parseSvgColor(colorPart, col, blk)) continue;
+                float pos = -1.0f;
+                if (!posPart.empty()) {
+                    float v = std::strtof(posPart.c_str(), nullptr);
+                    pos = (posPart.back() == '%') ? v / 100.0f : v / std::max(1.0f, radial ? std::max(W, H) : W);
+                }
+                stops.push_back({pos, static_cast<float>(col.r), static_cast<float>(col.g), static_cast<float>(col.b), static_cast<float>(col.a)});
+            }
+            if (stops.empty()) return true;
+            if (stops.front().pos < 0.0f) stops.front().pos = 0.0f;
+            if (stops.back().pos < 0.0f) stops.back().pos = 1.0f;
+            for (size_t i = 1; i + 1 < stops.size(); ++i) {
+                if (stops[i].pos >= 0.0f) continue;
+                size_t j = i;
+                while (j < stops.size() && stops[j].pos < 0.0f) ++j;
+                float a = stops[i - 1].pos, b = stops[j].pos;
+                for (size_t k = i; k < j; ++k) stops[k].pos = a + (b - a) * static_cast<float>(k - i + 1) / static_cast<float>(j - i + 1);
+                i = j - 1;
+            }
+            for (size_t i = 1; i < stops.size(); ++i) stops[i].pos = std::max(stops[i].pos, stops[i - 1].pos);
+        }
+
+        // border-image-slice (image px or %; default 100%) + fill
+        bool fill = sliceStr.find("fill") != std::string::npos;
+        std::vector<float> sv;
+        std::vector<bool> spct;
+        {
+            std::istringstream iss(sliceStr);
+            std::string t;
+            while (iss >> t) {
+                if (t == "fill") continue;
+                sv.push_back(std::strtof(t.c_str(), nullptr));
+                spct.push_back(!t.empty() && t.back() == '%');
+            }
+        }
+        if (sv.empty()) { sv.push_back(100.0f); spct.push_back(true); }
+        while (sv.size() < 4) {
+            size_t n = sv.size();
+            size_t srcIdx = (n == 1) ? 0 : (n == 2 ? 0 : 1);
+            if (n == 3) srcIdx = 1;
+            sv.push_back(sv[srcIdx]);
+            spct.push_back(spct[srcIdx]);
+        }
+        float sT = spct[0] ? sv[0] / 100.0f * IH : sv[0];
+        float sR = spct[1] ? sv[1] / 100.0f * IW : sv[1];
+        float sB = spct[2] ? sv[2] / 100.0f * IH : sv[2];
+        float sL = spct[3] ? sv[3] / 100.0f * IW : sv[3];
+        if (sL + sR > IW) { float k = IW / (sL + sR); sL *= k; sR *= k; }
+        if (sT + sB > IH) { float k = IH / (sT + sB); sT *= k; sB *= k; }
+
+        int tdx = 0, tdy = 0;
+        currentTranslate(tdx, tdy);
+        ActiveClipBox cb = computeClipBox(qd_, originOffsetX + tdx, originOffsetY + tdy, clip);
+        const float X0 = static_cast<float>(qd_.state().origin.h + originOffsetX + tdx) + draw_pos.x.value();
+        const float Y0 = static_cast<float>(qd_.state().origin.v + originOffsetY + tdy) + draw_pos.y.value();
+        int px0 = std::max(cb.x0, static_cast<int>(std::floor(X0)));
+        int py0 = std::max(cb.y0, static_cast<int>(std::floor(Y0)));
+        int px1 = std::min(cb.x1, static_cast<int>(std::ceil(X0 + W)));
+        int py1 = std::min(cb.y1, static_cast<int>(std::ceil(Y0 + H)));
+        const float op = currentOpacity();
+        const float rad = angleDeg * kPi / 180.0f, sn = std::sin(rad), cs = std::cos(rad);
+        const float glen = std::max(1e-3f, std::fabs(IW * sn) + std::fabs(IH * cs));
+        for (int y = py0; y < py1; ++y) {
+            float fy = static_cast<float>(y) + 0.5f - Y0;
+            bool inT = fy < bwT, inB = fy >= H - bwB;
+            float iy;
+            if (inT) iy = (bwT > 0.0f) ? fy / bwT * sT : 0.0f;
+            else if (inB) iy = IH - ((bwB > 0.0f) ? (H - fy) / bwB * sB : 0.0f);
+            else { float innerH = H - bwT - bwB; iy = sT + ((innerH > 0.0f) ? (fy - bwT) / innerH : 0.0f) * (IH - sT - sB); }
+            for (int x = px0; x < px1; ++x) {
+                float fx = static_cast<float>(x) + 0.5f - X0;
+                bool inL = fx < bwL, inR = fx >= W - bwR;
+                if (!inL && !inR && !inT && !inB && !fill) continue;
+                float ix;
+                if (inL) ix = (bwL > 0.0f) ? fx / bwL * sL : 0.0f;
+                else if (inR) ix = IW - ((bwR > 0.0f) ? (W - fx) / bwR * sR : 0.0f);
+                else { float innerW = W - bwL - bwR; ix = sL + ((innerW > 0.0f) ? (fx - bwL) / innerW : 0.0f) * (IW - sL - sR); }
+                RGBColor col{0, 0, 0};
+                float a = 255.0f;
+                if (img) {
+                    int sx = std::clamp(static_cast<int>(ix), 0, img->width - 1);
+                    int sy = std::clamp(static_cast<int>(iy), 0, img->height - 1);
+                    const uint8_t* pp = img->rgba.data() + (static_cast<size_t>(sy) * static_cast<size_t>(img->width) + static_cast<size_t>(sx)) * 4u;
+                    col = {pp[0], pp[1], pp[2]};
+                    a = pp[3];
+                } else {
+                    float t;
+                    if (radial) {
+                        float dx = (ix - IW * 0.5f) / std::max(1.0f, IW * 0.70710678f);
+                        float dy = (iy - IH * 0.5f) / std::max(1.0f, IH * 0.70710678f);
+                        t = std::sqrt(dx * dx + dy * dy);
+                    } else {
+                        t = ((ix - IW * 0.5f) * sn - (iy - IH * 0.5f) * cs) / glen + 0.5f;
+                    }
+                    t = std::clamp(t, 0.0f, 1.0f);
+                    size_t k = 0;
+                    while (k + 1 < stops.size() && stops[k + 1].pos < t) ++k;
+                    const Stop& s0 = stops[k];
+                    const Stop& s1 = stops[std::min(k + 1, stops.size() - 1)];
+                    float span = s1.pos - s0.pos;
+                    float u = (span > 1e-6f) ? std::clamp((t - s0.pos) / span, 0.0f, 1.0f) : (t >= s1.pos ? 1.0f : 0.0f);
+                    col = {static_cast<uint8_t>(std::lround(s0.r + (s1.r - s0.r) * u)),
+                           static_cast<uint8_t>(std::lround(s0.g + (s1.g - s0.g) * u)),
+                           static_cast<uint8_t>(std::lround(s0.b + (s1.b - s0.b) * u))};
+                    a = s0.a + (s1.a - s0.a) * u;
+                }
+                uint8_t ea = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(a * op)), 0, 255));
+                if (hasActiveFilter()) applyActiveFilters(col, ea);
+                if (ea > 0) blendPixelFast(qd_, x, y, col, ea);
+            }
+        }
+        return true;
+    }
+
     void draw_borders(litehtml::uint_ptr, const litehtml::borders& borders,
                       const litehtml::position& draw_pos, bool, const litehtml::clipping* clip) override {
         if (skipPaint || !borders.is_visible()) return;
+        if (paintCssBorderImage(borders, draw_pos, clip)) return;
         float op = currentOpacity();
         auto visibleBorder = [](const litehtml::border& b) {
             return b.width.value() > 0.0f && b.style != litehtml::border_style_none &&
@@ -12739,6 +13205,7 @@ struct JsExecContext {
     std::function<int(int, bool)> onScroll;
     std::function<int()> getScrollY;
     std::function<void(const std::string&)> onClipboardWrite;
+    std::function<std::string()> getSelectionText;
     std::shared_ptr<litehtml::document> liveDoc;
     QuickDrawHtmlContainer* container = nullptr;
     std::unordered_map<std::string, CanvasSurface>* canvasSurfaces = nullptr;
@@ -13396,6 +13863,190 @@ static JSValue jsPbkdf2(JSContext* ctx, JSValueConst, int argc, JSValueConst* ar
     if (!(bitsD >= 8.0) || bitsD > 65536.0 || std::fmod(bitsD, 8.0) != 0.0) return JS_ThrowRangeError(ctx, "PBKDF2 length must be a positive multiple of 8");
     std::vector<uint8_t> out = computePbkdf2(alg, pass, salt, static_cast<uint32_t>(itD), static_cast<size_t>(bitsD / 8.0));
     return JS_NewArrayBufferCopy(ctx, out.data(), out.size());
+}
+
+// =========================================================================
+// Pure C++ AES (FIPS-197) + GCM (NIST SP 800-38D) for crypto.subtle AES-GCM encrypt/decrypt.
+// Byte-oriented throughout, so results are identical on little- and big-endian hosts.
+// =========================================================================
+static const uint8_t kAesSbox[256] = {
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,
+    0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,
+    0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,
+    0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,
+    0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,
+    0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16};
+
+struct AesKeySchedule {
+    uint8_t rk[240];
+    int rounds = 0;
+};
+
+static inline uint8_t aesXtime(uint8_t x) { return static_cast<uint8_t>((x << 1) ^ ((x & 0x80u) ? 0x1Bu : 0x00u)); }
+
+static bool aesExpandKey(const std::vector<uint8_t>& key, AesKeySchedule& ks) {
+    const size_t nk = key.size() / 4;
+    if (key.size() != 16 && key.size() != 24 && key.size() != 32) return false;
+    ks.rounds = static_cast<int>(nk) + 6;
+    const size_t total = 4u * static_cast<size_t>(ks.rounds + 1);
+    std::memcpy(ks.rk, key.data(), key.size());
+    uint8_t rcon = 1;
+    for (size_t i = nk; i < total; ++i) {
+        uint8_t t[4] = {ks.rk[(i - 1) * 4], ks.rk[(i - 1) * 4 + 1], ks.rk[(i - 1) * 4 + 2], ks.rk[(i - 1) * 4 + 3]};
+        if (i % nk == 0) {
+            uint8_t tmp = t[0];
+            t[0] = static_cast<uint8_t>(kAesSbox[t[1]] ^ rcon);
+            t[1] = kAesSbox[t[2]];
+            t[2] = kAesSbox[t[3]];
+            t[3] = kAesSbox[tmp];
+            rcon = aesXtime(rcon);
+        } else if (nk > 6 && i % nk == 4) {
+            for (auto& b : t) b = kAesSbox[b];
+        }
+        for (int k = 0; k < 4; ++k) ks.rk[i * 4 + static_cast<size_t>(k)] = static_cast<uint8_t>(ks.rk[(i - nk) * 4 + static_cast<size_t>(k)] ^ t[k]);
+    }
+    return true;
+}
+
+static void aesEncryptBlock(const AesKeySchedule& ks, const uint8_t in[16], uint8_t out[16]) {
+    uint8_t s[16];
+    for (int i = 0; i < 16; ++i) s[i] = static_cast<uint8_t>(in[i] ^ ks.rk[i]);
+    for (int r = 1; r <= ks.rounds; ++r) {
+        uint8_t t[16];
+        // SubBytes + ShiftRows (state is column-major: s[col*4 + row])
+        for (int c = 0; c < 4; ++c) {
+            for (int row = 0; row < 4; ++row) t[c * 4 + row] = kAesSbox[s[((c + row) & 3) * 4 + row]];
+        }
+        if (r != ks.rounds) {
+            for (int c = 0; c < 4; ++c) {
+                uint8_t* col = t + c * 4;
+                uint8_t a0 = col[0], a1 = col[1], a2 = col[2], a3 = col[3];
+                uint8_t all = static_cast<uint8_t>(a0 ^ a1 ^ a2 ^ a3);
+                col[0] = static_cast<uint8_t>(a0 ^ all ^ aesXtime(static_cast<uint8_t>(a0 ^ a1)));
+                col[1] = static_cast<uint8_t>(a1 ^ all ^ aesXtime(static_cast<uint8_t>(a1 ^ a2)));
+                col[2] = static_cast<uint8_t>(a2 ^ all ^ aesXtime(static_cast<uint8_t>(a2 ^ a3)));
+                col[3] = static_cast<uint8_t>(a3 ^ all ^ aesXtime(static_cast<uint8_t>(a3 ^ a0)));
+            }
+        }
+        for (int i = 0; i < 16; ++i) s[i] = static_cast<uint8_t>(t[i] ^ ks.rk[r * 16 + i]);
+    }
+    std::memcpy(out, s, 16);
+}
+
+// GF(2^128) multiply per SP 800-38D (bit 0 = MSB of byte 0)
+static void gcmGfMul(const uint8_t x[16], const uint8_t y[16], uint8_t out[16]) {
+    uint8_t z[16] = {0};
+    uint8_t v[16];
+    std::memcpy(v, y, 16);
+    for (int i = 0; i < 128; ++i) {
+        if (x[i / 8] & (0x80u >> (i % 8))) {
+            for (int k = 0; k < 16; ++k) z[k] ^= v[k];
+        }
+        bool lsb = (v[15] & 1u) != 0;
+        for (int k = 15; k > 0; --k) v[k] = static_cast<uint8_t>((v[k] >> 1) | ((v[k - 1] & 1u) << 7));
+        v[0] >>= 1;
+        if (lsb) v[0] ^= 0xE1u;
+    }
+    std::memcpy(out, z, 16);
+}
+
+static void gcmGhashUpdate(uint8_t y[16], const uint8_t h[16], const uint8_t* data, size_t len) {
+    for (size_t off = 0; off < len; off += 16) {
+        uint8_t blk[16] = {0};
+        std::memcpy(blk, data + off, std::min<size_t>(16, len - off));
+        for (int k = 0; k < 16; ++k) y[k] ^= blk[k];
+        gcmGfMul(y, h, y);
+    }
+}
+
+static void gcmGhashLengths(uint8_t y[16], const uint8_t h[16], uint64_t aadBits, uint64_t ctBits) {
+    uint8_t blk[16];
+    for (int i = 0; i < 8; ++i) {
+        blk[i] = static_cast<uint8_t>((aadBits >> (56 - 8 * i)) & 0xFFu);
+        blk[8 + i] = static_cast<uint8_t>((ctBits >> (56 - 8 * i)) & 0xFFu);
+    }
+    for (int k = 0; k < 16; ++k) y[k] ^= blk[k];
+    gcmGfMul(y, h, y);
+}
+
+// Returns false on bad parameters or (decrypt) authentication failure.
+static bool aesGcmCrypt(bool encrypt, const std::vector<uint8_t>& key, const std::vector<uint8_t>& iv,
+                        const std::vector<uint8_t>& aad, const std::vector<uint8_t>& input, size_t tagBytes,
+                        std::vector<uint8_t>& output) {
+    AesKeySchedule ks;
+    if (!aesExpandKey(key, ks) || iv.empty() || tagBytes < 4 || tagBytes > 16) return false;
+    if (!encrypt && input.size() < tagBytes) return false;
+    uint8_t h[16] = {0};
+    aesEncryptBlock(ks, h, h);
+    uint8_t j0[16] = {0};
+    if (iv.size() == 12) {
+        std::memcpy(j0, iv.data(), 12);
+        j0[15] = 1;
+    } else {
+        gcmGhashUpdate(j0, h, iv.data(), iv.size());
+        gcmGhashLengths(j0, h, 0, static_cast<uint64_t>(iv.size()) * 8u);
+    }
+    const size_t dataLen = encrypt ? input.size() : input.size() - tagBytes;
+    std::vector<uint8_t> data(input.begin(), input.begin() + static_cast<std::ptrdiff_t>(dataLen));
+    std::vector<uint8_t> result(dataLen);
+    uint8_t ctr[16];
+    std::memcpy(ctr, j0, 16);
+    for (size_t off = 0; off < dataLen; off += 16) {
+        for (int k = 15; k >= 12; --k) { if (++ctr[k] != 0) break; }
+        uint8_t ksb[16];
+        aesEncryptBlock(ks, ctr, ksb);
+        for (size_t k = 0; k < 16 && off + k < dataLen; ++k) result[off + k] = static_cast<uint8_t>(data[off + k] ^ ksb[k]);
+    }
+    const std::vector<uint8_t>& ct = encrypt ? result : data;
+    uint8_t s[16] = {0};
+    gcmGhashUpdate(s, h, aad.data(), aad.size());
+    gcmGhashUpdate(s, h, ct.data(), ct.size());
+    gcmGhashLengths(s, h, static_cast<uint64_t>(aad.size()) * 8u, static_cast<uint64_t>(ct.size()) * 8u);
+    uint8_t ej0[16];
+    aesEncryptBlock(ks, j0, ej0);
+    uint8_t tag[16];
+    for (int k = 0; k < 16; ++k) tag[k] = static_cast<uint8_t>(s[k] ^ ej0[k]);
+    if (encrypt) {
+        output = std::move(result);
+        output.insert(output.end(), tag, tag + tagBytes);
+        return true;
+    }
+    uint8_t diff = 0;
+    for (size_t k = 0; k < tagBytes; ++k) diff |= static_cast<uint8_t>(tag[k] ^ input[dataLen + k]);
+    if (diff != 0) return false;
+    output = std::move(result);
+    return true;
+}
+
+// __macweb_aes_gcm(encrypt, keyAB, ivAB, aadAB, dataAB, tagLengthBits) -> ArrayBuffer (throws on failure)
+static JSValue jsAesGcm(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 6) return JS_ThrowTypeError(ctx, "aes-gcm requires 6 arguments");
+    bool encrypt = JS_ToBool(ctx, argv[0]) > 0;
+    std::vector<uint8_t> key = jsArrayBufferBytes(ctx, argv[1]);
+    std::vector<uint8_t> iv = jsArrayBufferBytes(ctx, argv[2]);
+    std::vector<uint8_t> aad = jsArrayBufferBytes(ctx, argv[3]);
+    std::vector<uint8_t> data = jsArrayBufferBytes(ctx, argv[4]);
+    int32_t tagBits = 128;
+    JS_ToInt32(ctx, &tagBits, argv[5]);
+    if (tagBits % 8 != 0 || tagBits < 32 || tagBits > 128) return JS_ThrowRangeError(ctx, "Invalid AES-GCM tagLength");
+    std::vector<uint8_t> out;
+    if (!aesGcmCrypt(encrypt, key, iv, aad, data, static_cast<size_t>(tagBits / 8), out)) {
+        return JS_ThrowInternalError(ctx, encrypt ? "AES-GCM encryption failed" : "AES-GCM authentication failed");
+    }
+    static const uint8_t kEmptyAb[1] = {0};
+    return JS_NewArrayBufferCopy(ctx, out.empty() ? kEmptyAb : out.data(), out.size());
+}
+
+// __macweb_selection_text() -> the user's current native text selection (window.getSelection fallback)
+static JSValue jsSelectionText(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    auto* jctx = static_cast<JsExecContext*>(JS_GetContextOpaque(ctx));
+    std::string txt = (jctx && jctx->getSelectionText) ? jctx->getSelectionText() : std::string();
+    return JS_NewStringLen(ctx, txt.data(), txt.size());
 }
 
 static JSValue jsNativeFetchSync(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
@@ -20139,6 +20790,407 @@ static const char* kWebApiPolyfillJS = R"JS(
   })();
 
 
+
+  // ===== crypto.subtle AES-GCM (128/192/256) encrypt / decrypt, importKey / generateKey =====
+  (function() {
+    var subtle = g.crypto && g.crypto.subtle;
+    if (!subtle || typeof g.CryptoKey !== 'function') return;
+    var CK = g.CryptoKey;
+    function cErr(name, msg) {
+      if (typeof g.DOMException === 'function') return new g.DOMException(msg, name);
+      var e = new Error(msg); e.name = name; return e;
+    }
+    function bytesOf(data) {
+      if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(0));
+      if (ArrayBuffer.isView(data)) { var s = new Uint8Array(data.buffer, data.byteOffset, data.byteLength); var c = new Uint8Array(s.length); c.set(s); return c; }
+      return null;
+    }
+    function isAes(alg) { return String((alg && typeof alg === 'object') ? alg.name : alg).toUpperCase() === 'AES-GCM'; }
+    var prevImport = subtle.importKey, prevGen = subtle.generateKey;
+    subtle.importKey = function(format, keyData, alg, extractable, usages) {
+      if (!isAes(alg)) return prevImport.apply(this, arguments);
+      return new Promise(function(res, rej) {
+        var raw = null;
+        if (format === 'raw') raw = bytesOf(keyData);
+        else if (format === 'jwk' && keyData && keyData.kty === 'oct' && typeof keyData.k === 'string') {
+          var b64 = keyData.k.replace(/-/g, '+').replace(/_/g, '/');
+          while (b64.length % 4) b64 += '=';
+          var bin = g.atob(b64); raw = new Uint8Array(bin.length);
+          for (var i = 0; i < bin.length; i++) raw[i] = bin.charCodeAt(i) & 255;
+        } else { rej(cErr('NotSupportedError', 'Unsupported key format: ' + format)); return; }
+        if (!raw) { rej(new TypeError('keyData must be a BufferSource')); return; }
+        if (raw.length !== 16 && raw.length !== 24 && raw.length !== 32) { rej(cErr('DataError', 'AES key data must be 128, 192 or 256 bits')); return; }
+        res(new CK('secret', { name: 'AES-GCM', length: raw.length * 8 }, extractable, usages, raw));
+      });
+    };
+    subtle.generateKey = function(alg, extractable, usages) {
+      if (!isAes(alg)) return prevGen.apply(this, arguments);
+      return new Promise(function(res, rej) {
+        var bits = Number(alg.length);
+        if (bits !== 128 && bits !== 192 && bits !== 256) { rej(cErr('OperationError', 'AES key length must be 128, 192 or 256')); return; }
+        var raw = new Uint8Array(bits / 8); g.crypto.getRandomValues(raw);
+        res(new CK('secret', { name: 'AES-GCM', length: bits }, extractable, usages, raw));
+      });
+    };
+    function gcm(encrypt, alg, key, data) {
+      return new Promise(function(res, rej) {
+        if (!isAes(alg)) { rej(cErr('NotSupportedError', 'Unsupported algorithm')); return; }
+        if (!(key instanceof CK) || key.algorithm.name !== 'AES-GCM') { rej(cErr('InvalidAccessError', 'Key is not an AES-GCM key')); return; }
+        var use = encrypt ? 'encrypt' : 'decrypt';
+        if (key.usages.indexOf(use) < 0) { rej(cErr('InvalidAccessError', 'Key usages do not include ' + use)); return; }
+        var iv = bytesOf(alg.iv), aad = (alg.additionalData !== undefined) ? bytesOf(alg.additionalData) : new Uint8Array(0);
+        var bytes = bytesOf(data);
+        if (!iv || !iv.length) { rej(cErr('OperationError', 'AES-GCM iv must be a non-empty BufferSource')); return; }
+        if (!aad || !bytes) { rej(new TypeError('data must be a BufferSource')); return; }
+        var tagLength = (alg.tagLength === undefined) ? 128 : Number(alg.tagLength);
+        if ([32, 64, 96, 104, 112, 120, 128].indexOf(tagLength) < 0) { rej(cErr('OperationError', 'Invalid tagLength')); return; }
+        try {
+          res(g.__macweb_aes_gcm(encrypt, key._raw.slice(0).buffer, iv.buffer, aad.buffer, bytes.buffer, tagLength));
+        } catch (e) {
+          rej(cErr('OperationError', encrypt ? 'Encryption failed' : 'The operation failed for an operation-specific reason'));
+        }
+      });
+    }
+    subtle.encrypt = function(alg, key, data) { return gcm(true, alg, key, data); };
+    subtle.decrypt = function(alg, key, data) { return gcm(false, alg, key, data); };
+  })();
+
+  // ===== In-process Worker (blob: / data: / same-origin scripts): postMessage, onmessage, onerror, terminate =====
+  (function() {
+    function cloneMsg(v, depth) {
+      depth = depth || 0;
+      if (depth > 64) throw new Error('DataCloneError: value too deeply nested');
+      if (v === null || typeof v !== 'object') {
+        if (typeof v === 'function' || typeof v === 'symbol') {
+          var e = (typeof g.DOMException === 'function') ? new g.DOMException('Value could not be cloned', 'DataCloneError') : new Error('DataCloneError');
+          throw e;
+        }
+        return v;
+      }
+      if (v instanceof Date) return new Date(v.getTime());
+      if (v instanceof RegExp) return new RegExp(v.source, v.flags);
+      if (v instanceof ArrayBuffer) return v.slice(0);
+      if (ArrayBuffer.isView(v)) return new v.constructor(v);
+      if (g.Blob && v instanceof g.Blob) return v;
+      if (typeof Map !== 'undefined' && v instanceof Map) { var m = new Map(); v.forEach(function(val, k) { m.set(cloneMsg(k, depth + 1), cloneMsg(val, depth + 1)); }); return m; }
+      if (typeof Set !== 'undefined' && v instanceof Set) { var s = new Set(); v.forEach(function(val) { s.add(cloneMsg(val, depth + 1)); }); return s; }
+      if (Array.isArray(v)) return v.map(function(x) { return cloneMsg(x, depth + 1); });
+      var o = {};
+      for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k)) o[k] = cloneMsg(v[k], depth + 1);
+      return o;
+    }
+    function fireSafely(target, ev, onError) {
+      ev.target = ev.target || target; ev.currentTarget = target;
+      var t = ev.type;
+      var calls = [];
+      if (typeof target['on' + t] === 'function') calls.push(target['on' + t]);
+      var ls = target.__listeners && target.__listeners[t] ? target.__listeners[t].slice() : [];
+      calls = calls.concat(ls);
+      for (var i = 0; i < calls.length; i++) {
+        try { calls[i].call(target, ev); } catch (e) { if (onError) onError(e); else g.console.error('[Worker] ' + e); }
+      }
+    }
+    function Worker(url, opts) {
+      if (!(this instanceof Worker)) throw new TypeError("Constructor Worker requires 'new'");
+      attachEventTarget(this);
+      var self = this;
+      this.onmessage = null; this.onerror = null; this.onmessageerror = null;
+      this._terminated = false; this._started = false; this._queue = [];
+      var src = String(url);
+      var scope = { onmessage: null, onerror: null, onmessageerror: null, name: (opts && opts.name) ? String(opts.name) : '' };
+      attachEventTarget(scope);
+      scope.self = scope;
+      scope.location = { href: src, toString: function() { return src; } };
+      scope.navigator = g.navigator;
+      scope.postMessage = function(data) {
+        if (self._terminated) return;
+        var copy = cloneMsg(data);
+        Promise.resolve().then(function() {
+          if (self._terminated) return;
+          var ev = new g.Event('message'); ev.data = copy; ev.origin = ''; ev.ports = [];
+          fireSafely(self, ev);
+        });
+      };
+      scope.close = function() { self._terminated = true; };
+      scope.importScripts = function() {
+        for (var i = 0; i < arguments.length; i++) {
+          var r = g.__macweb_fetch_sync(String(arguments[i]), 'GET', '', {});
+          if (!r || !r.ok) throw new Error('NetworkError: Failed to execute importScripts for ' + arguments[i]);
+          (0, eval)(String(r.bodyText || ''));
+        }
+      };
+      this._scope = scope;
+      function reportError(e) {
+        var ev = new g.Event('error', { cancelable: true });
+        ev.message = 'Uncaught ' + ((e && e.name) ? e.name + ': ' : '') + String(e && e.message !== undefined ? e.message : e);
+        ev.error = e; ev.filename = src; ev.lineno = 0; ev.colno = 0;
+        var wev = new g.Event('error', { cancelable: true });
+        wev.message = ev.message; wev.error = e; wev.filename = src;
+        fireSafely(scope, wev, function() {});
+        if (!wev.defaultPrevented) Promise.resolve().then(function() { fireSafely(self, ev); });
+      }
+      this._reportError = reportError;
+      function runScript(code) {
+        (new Function('self', 'with (self) {\n' + code + '\n}')).call(scope, scope);
+      }
+      var r = null;
+      try { r = g.__macweb_fetch_sync(src, 'GET', '', {}); } catch (e) { r = null; }
+      Promise.resolve().then(function() {
+        if (self._terminated) return;
+        if (!r || !r.ok) {
+          var ev = new g.Event('error', { cancelable: true });
+          ev.message = 'Failed to load worker script: ' + src;
+          fireSafely(self, ev);
+          return;
+        }
+        try { runScript(String(r.bodyText || '')); } catch (e) { reportError(e); }
+        self._started = true;
+        var q = self._queue; self._queue = [];
+        q.forEach(function(m) { self._deliver(m); });
+      });
+    }
+    Worker.prototype._deliver = function(copy) {
+      var self = this;
+      Promise.resolve().then(function() {
+        if (self._terminated) return;
+        var ev = new g.Event('message'); ev.data = copy; ev.origin = ''; ev.ports = [];
+        fireSafely(self._scope, ev, function(e) { self._reportError(e); });
+      });
+    };
+    Worker.prototype.postMessage = function(data) {
+      if (this._terminated) return;
+      var copy = cloneMsg(data);
+      if (this._started) this._deliver(copy); else this._queue.push(copy);
+    };
+    Worker.prototype.terminate = function() { this._terminated = true; this._queue = []; };
+    g.Worker = Worker;
+  })();
+
+  // ===== DOM Range & Selection =====
+  (function() {
+    function txt(n) { return (n.data !== undefined) ? String(n.data) : (n.nodeValue !== undefined && n.nodeValue !== null ? String(n.nodeValue) : String(n.textContent || '')); }
+    function setTxt(n, v) { n.data = v; n.nodeValue = v; n.textContent = v; refreshChildInTrackedParent(n); }
+    function isCharData(n) { return n && (n.nodeType === 3 || n.nodeType === 4 || n.nodeType === 8); }
+    function nodeLen(n) { return isCharData(n) ? txt(n).length : (n && n.childNodes ? n.childNodes.length : 0); }
+    function idxOf(n) { var p = n.parentNode; return (p && p.childNodes) ? p.childNodes.indexOf(n) : -1; }
+    function chain(n) { var a = []; var d = 0; while (n && d < 256) { a.push(n); n = n.parentNode; d++; } return a; }
+    function contains(anc, n) { return chain(n).indexOf(anc) >= 0; }
+    function cmp(nA, oA, nB, oB) {
+      if (nA === nB) return oA < oB ? -1 : (oA > oB ? 1 : 0);
+      var cB = chain(nB), i = cB.indexOf(nA);
+      if (i > 0) return oA <= idxOf(cB[i - 1]) ? -1 : 1;
+      var cA = chain(nA), j = cA.indexOf(nB);
+      if (j > 0) return idxOf(cA[j - 1]) < oB ? -1 : 1;
+      for (var a = 1; a < cA.length; a++) {
+        var b = cB.indexOf(cA[a]);
+        if (b > 0) {
+          var kids = cA[a].childNodes || [];
+          return kids.indexOf(cA[a - 1]) < kids.indexOf(cB[b - 1]) ? -1 : 1;
+        }
+      }
+      return 0;
+    }
+    function idxErr() { return (typeof g.DOMException === 'function') ? new g.DOMException('The offset is out of range.', 'IndexSizeError') : new RangeError('IndexSizeError'); }
+    function Range() {
+      this.startContainer = doc.body || doc; this.startOffset = 0;
+      this.endContainer = this.startContainer; this.endOffset = 0;
+    }
+    Range.START_TO_START = 0; Range.START_TO_END = 1; Range.END_TO_END = 2; Range.END_TO_START = 3;
+    Object.defineProperty(Range.prototype, 'collapsed', { get: function() { return this.startContainer === this.endContainer && this.startOffset === this.endOffset; } });
+    Object.defineProperty(Range.prototype, 'commonAncestorContainer', { get: function() {
+      var a = chain(this.startContainer), b = chain(this.endContainer);
+      for (var i = 0; i < a.length; i++) if (b.indexOf(a[i]) >= 0) return a[i];
+      return null;
+    } });
+    Range.prototype.setStart = function(n, o) {
+      o = Number(o) || 0;
+      if (o < 0 || o > nodeLen(n)) throw idxErr();
+      this.startContainer = n; this.startOffset = o;
+      if (cmp(n, o, this.endContainer, this.endOffset) > 0 || chain(this.endContainer).pop() !== chain(n).pop()) { this.endContainer = n; this.endOffset = o; }
+    };
+    Range.prototype.setEnd = function(n, o) {
+      o = Number(o) || 0;
+      if (o < 0 || o > nodeLen(n)) throw idxErr();
+      this.endContainer = n; this.endOffset = o;
+      if (cmp(this.startContainer, this.startOffset, n, o) > 0 || chain(this.startContainer).pop() !== chain(n).pop()) { this.startContainer = n; this.startOffset = o; }
+    };
+    Range.prototype.setStartBefore = function(n) { this.setStart(n.parentNode, idxOf(n)); };
+    Range.prototype.setStartAfter = function(n) { this.setStart(n.parentNode, idxOf(n) + 1); };
+    Range.prototype.setEndBefore = function(n) { this.setEnd(n.parentNode, idxOf(n)); };
+    Range.prototype.setEndAfter = function(n) { this.setEnd(n.parentNode, idxOf(n) + 1); };
+    Range.prototype.selectNode = function(n) { var p = n.parentNode, i = idxOf(n); this.setStart(p, i); this.setEnd(p, i + 1); };
+    Range.prototype.selectNodeContents = function(n) { this.setStart(n, 0); this.setEnd(n, nodeLen(n)); };
+    Range.prototype.collapse = function(toStart) {
+      if (toStart) { this.endContainer = this.startContainer; this.endOffset = this.startOffset; }
+      else { this.startContainer = this.endContainer; this.startOffset = this.endOffset; }
+    };
+    Range.prototype.cloneRange = function() {
+      var r = new Range();
+      r.startContainer = this.startContainer; r.startOffset = this.startOffset;
+      r.endContainer = this.endContainer; r.endOffset = this.endOffset;
+      return r;
+    };
+    Range.prototype.detach = function() {};
+    Range.prototype.compareBoundaryPoints = function(how, other) {
+      var a = (how === 0 || how === 3) ? [this.startContainer, this.startOffset] : [this.endContainer, this.endOffset];
+      var b = (how === 0 || how === 1) ? [other.startContainer, other.startOffset] : [other.endContainer, other.endOffset];
+      if (how === 1) { a = [this.endContainer, this.endOffset]; b = [other.startContainer, other.startOffset]; }
+      if (how === 3) { a = [this.startContainer, this.startOffset]; b = [other.endContainer, other.endOffset]; }
+      return cmp(a[0], a[1], b[0], b[1]);
+    };
+    Range.prototype.comparePoint = function(n, o) {
+      if (cmp(n, o, this.startContainer, this.startOffset) < 0) return -1;
+      if (cmp(n, o, this.endContainer, this.endOffset) > 0) return 1;
+      return 0;
+    };
+    Range.prototype.isPointInRange = function(n, o) { return this.comparePoint(n, o) === 0; };
+    Range.prototype.intersectsNode = function(n) {
+      var p = n.parentNode; if (!p) return true;
+      var i = idxOf(n);
+      return cmp(p, i, this.endContainer, this.endOffset) < 0 && cmp(p, i + 1, this.startContainer, this.startOffset) > 0;
+    };
+    Range.prototype.toString = function() {
+      var sc = this.startContainer, so = this.startOffset, ec = this.endContainer, eo = this.endOffset;
+      if (sc === ec && isCharData(sc)) return txt(sc).slice(so, eo);
+      var out = '', root = this.commonAncestorContainer;
+      (function walk(n) {
+        if (n.nodeType === 3 || n.nodeType === 4) {
+          var len = txt(n).length, s = (n === sc) ? so : 0, e = (n === ec) ? eo : len;
+          if (s < e && cmp(n, s, sc, so) >= 0 && cmp(n, e, ec, eo) <= 0) out += txt(n).slice(s, e);
+          return;
+        }
+        var kids = n.childNodes || [];
+        for (var i = 0; i < kids.length; i++) walk(kids[i]);
+      })(root);
+      return out;
+    };
+    function processContents(range, mode) {   // mode: 'clone' | 'extract' | 'delete'
+      var frag = doc.createDocumentFragment();
+      var sc = range.startContainer, so = range.startOffset, ec = range.endContainer, eo = range.endOffset;
+      if (range.collapsed) return frag;
+      if (sc === ec && isCharData(sc)) {
+        var full = txt(sc);
+        if (mode !== 'delete') frag.appendChild(doc.createTextNode(full.slice(so, eo)));
+        if (mode !== 'clone') { setTxt(sc, full.slice(0, so) + full.slice(eo)); range.collapse(true); }
+        return frag;
+      }
+      var root = range.commonAncestorContainer;
+      var removals = [];
+      (function process(node, out) {
+        var kids = (node.childNodes || []).slice();
+        for (var i = 0; i < kids.length; i++) {
+          var c = kids[i];
+          var holdsStart = contains(c, sc), holdsEnd = contains(c, ec);
+          if (holdsStart || holdsEnd) {
+            if (isCharData(c)) {
+              var t = txt(c), s = (c === sc) ? so : 0, e = (c === ec) ? eo : t.length;
+              if (mode !== 'delete') out.appendChild(doc.createTextNode(t.slice(s, e)));
+              if (mode !== 'clone') setTxt(c, t.slice(0, s) + t.slice(e));
+            } else {
+              var shallow = (mode === 'delete') ? null : c.cloneNode(false);
+              if (shallow) out.appendChild(shallow);
+              process(c, shallow || doc.createDocumentFragment());
+            }
+          } else {
+            var ci = node.childNodes.indexOf(c);
+            if (cmp(node, ci, sc, so) >= 0 && cmp(node, ci + 1, ec, eo) <= 0) {
+              if (mode === 'clone') out.appendChild(c.cloneNode ? c.cloneNode(true) : doc.createTextNode(txt(c)));
+              else removals.push([node, c, out]);
+            }
+          }
+        }
+      })(root, frag);
+      for (var k = 0; k < removals.length; k++) {
+        var par = removals[k][0], child = removals[k][1], dest = removals[k][2];
+        par.removeChild(child);
+        if (mode === 'extract') dest.appendChild(child);
+      }
+      if (mode !== 'clone') range.collapse(true);
+      return frag;
+    }
+    Range.prototype.cloneContents = function() { return processContents(this, 'clone'); };
+    Range.prototype.extractContents = function() { return processContents(this, 'extract'); };
+    Range.prototype.deleteContents = function() { processContents(this, 'delete'); };
+    Range.prototype.insertNode = function(n) {
+      var sc = this.startContainer, so = this.startOffset;
+      if (isCharData(sc)) {
+        var t = txt(sc), rest = doc.createTextNode(t.slice(so));
+        setTxt(sc, t.slice(0, so));
+        var p = sc.parentNode, next = p.childNodes[idxOf(sc) + 1] || null;
+        p.insertBefore(rest, next);
+        p.insertBefore(n, rest);
+      } else {
+        sc.insertBefore(n, (sc.childNodes && sc.childNodes[so]) || null);
+      }
+    };
+    Range.prototype.surroundContents = function(np) {
+      var frag = this.extractContents();
+      while (np.childNodes && np.childNodes.length) np.removeChild(np.childNodes[0]);
+      np.appendChild(frag);
+      this.insertNode(np);
+      this.selectNode(np);
+    };
+    Range.prototype.getBoundingClientRect = function() { return { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; };
+    Range.prototype.getClientRects = function() { return []; };
+    Range.prototype.createContextualFragment = function(html) {
+      var t = parseHtmlIntoTree(String(html)), f = doc.createDocumentFragment();
+      t.body.childNodes.slice().forEach(function(c) { f.appendChild(c); });
+      return f;
+    };
+    g.Range = Range;
+    doc.createRange = function() { return new Range(); };
+
+    function Selection() { this._ranges = []; }
+    var selErr = function() { return (typeof g.DOMException === 'function') ? new g.DOMException('Index out of range', 'IndexSizeError') : new RangeError('IndexSizeError'); };
+    Object.defineProperty(Selection.prototype, 'rangeCount', { get: function() { return this._ranges.length; } });
+    Object.defineProperty(Selection.prototype, 'isCollapsed', { get: function() { return !this._ranges.length || this._ranges[0].collapsed; } });
+    Object.defineProperty(Selection.prototype, 'type', { get: function() {
+      var r0 = this._ranges[0];
+      if (!r0 || r0.collapsed) {
+        if (typeof g.__macweb_selection_text === 'function' && g.__macweb_selection_text()) return 'Range';
+        return r0 ? 'Caret' : 'None';
+      }
+      return 'Range';
+    } });
+    ['anchorNode', 'focusNode'].forEach(function(k, i) {
+      Object.defineProperty(Selection.prototype, k, { get: function() { var r = this._ranges[0]; return r ? (i ? r.endContainer : r.startContainer) : null; } });
+    });
+    ['anchorOffset', 'focusOffset'].forEach(function(k, i) {
+      Object.defineProperty(Selection.prototype, k, { get: function() { var r = this._ranges[0]; return r ? (i ? r.endOffset : r.startOffset) : 0; } });
+    });
+    Selection.prototype.getRangeAt = function(i) { if (i < 0 || i >= this._ranges.length) throw selErr(); return this._ranges[i]; };
+    Selection.prototype.addRange = function(r) { if (!this._ranges.length && r instanceof Range) this._ranges.push(r); };
+    Selection.prototype.removeRange = function(r) { var i = this._ranges.indexOf(r); if (i >= 0) this._ranges.splice(i, 1); };
+    Selection.prototype.removeAllRanges = function() { this._ranges = []; };
+    Selection.prototype.empty = Selection.prototype.removeAllRanges;
+    Selection.prototype.collapse = function(n, o) { if (!n) { this._ranges = []; return; } var r = new Range(); r.setStart(n, o || 0); r.collapse(true); this._ranges = [r]; };
+    Selection.prototype.setPosition = Selection.prototype.collapse;
+    Selection.prototype.collapseToStart = function() { if (this._ranges[0]) this._ranges[0].collapse(true); };
+    Selection.prototype.collapseToEnd = function() { if (this._ranges[0]) this._ranges[0].collapse(false); };
+    Selection.prototype.extend = function(n, o) { if (!this._ranges[0]) throw new Error('InvalidStateError'); this._ranges[0].setEnd(n, o || 0); };
+    Selection.prototype.setBaseAndExtent = function(a, ao, f, fo) {
+      var r = new Range();
+      if (cmp(a, ao, f, fo) <= 0) { r.setStart(a, ao); r.setEnd(f, fo); } else { r.setStart(f, fo); r.setEnd(a, ao); }
+      this._ranges = [r];
+    };
+    Selection.prototype.selectAllChildren = function(n) { var r = new Range(); r.selectNodeContents(n); this._ranges = [r]; };
+    Selection.prototype.containsNode = function(n, partial) {
+      var r = this._ranges[0]; if (!r) return false;
+      if (partial) return r.intersectsNode(n);
+      var p = n.parentNode, i = idxOf(n);
+      return !!p && cmp(p, i, r.startContainer, r.startOffset) >= 0 && cmp(p, i + 1, r.endContainer, r.endOffset) <= 0;
+    };
+    Selection.prototype.deleteFromDocument = function() { if (this._ranges[0]) this._ranges[0].deleteContents(); };
+    Selection.prototype.toString = function() {
+      if (this._ranges.length && !this._ranges[0].collapsed) return this._ranges[0].toString();
+      return (typeof g.__macweb_selection_text === 'function') ? String(g.__macweb_selection_text() || '') : '';
+    };
+    var __selection = new Selection();
+    g.Selection = Selection;
+    g.getSelection = function() { return __selection; };
+    doc.getSelection = g.getSelection;
+  })();
+
   doc.documentElement = makeElement('HTML');
   doc.head = makeElement('HEAD');
   doc.body = makeElement('BODY');
@@ -20566,6 +21618,8 @@ static void setupBrowserGlobals(JSContext* ctx, const std::string& url, const st
     JS_SetPropertyStr(ctx, global, "__macweb_idb_op", JS_NewCFunction(ctx, jsIdbOp, "__macweb_idb_op", 3));
     JS_SetPropertyStr(ctx, global, "__macweb_hmac", JS_NewCFunction(ctx, jsHmac, "__macweb_hmac", 3));
     JS_SetPropertyStr(ctx, global, "__macweb_pbkdf2", JS_NewCFunction(ctx, jsPbkdf2, "__macweb_pbkdf2", 5));
+    JS_SetPropertyStr(ctx, global, "__macweb_aes_gcm", JS_NewCFunction(ctx, jsAesGcm, "__macweb_aes_gcm", 6));
+    JS_SetPropertyStr(ctx, global, "__macweb_selection_text", JS_NewCFunction(ctx, jsSelectionText, "__macweb_selection_text", 0));
     JS_FreeValue(ctx, global);
 
     JSValue pf = JS_Eval(ctx, kWebApiPolyfillJS, std::strlen(kWebApiPolyfillJS), "<webapi>", JS_EVAL_TYPE_GLOBAL);
@@ -22134,6 +23188,7 @@ std::string WebEngine::evalConsole(const std::string& expr) {
             return scrollY_;
         };
         tempJctx.getScrollY = [this]() -> int { return scrollY_; };
+        tempJctx.getSelectionText = [this]() -> std::string { return selectedText(); };
         tempJctx.onClipboardWrite = [this](const std::string& txt) {
             if (onClipboardWrite_) onClipboardWrite_(txt);
         };
@@ -22860,6 +23915,7 @@ std::string WebEngine::executePageScripts(const std::string& html) {
         return scrollY_;
     };
     st->jctx.getScrollY = [this]() -> int { return scrollY_; };
+    st->jctx.getSelectionText = [this]() -> std::string { return selectedText(); };
     st->jctx.onClipboardWrite = [this](const std::string& txt) {
         if (onClipboardWrite_) onClipboardWrite_(txt);
     };
@@ -24816,6 +25872,7 @@ std::string WebEngine::buildPageInfoHtml() const {
 }
 
 void WebEngine::loadHtml(const std::string& url, const std::string& html, bool runScripts) {
+    if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) lastWebUrl_ = url;
     stopAllMedia();
     resetPageJs();
     clearTextSelection();
@@ -24943,6 +26000,84 @@ static std::string replaceImagesWithAltBoxes(const std::string& html) {
         pos = gt + 1;
     }
     return out;
+}
+
+std::string WebEngine::buildStorageInspectorHtml() const {
+    // about:/view-source: pages inspect the last real web page that was open
+    const std::string& srcUrl = (currentUrl_.rfind("http", 0) == 0 || lastWebUrl_.empty()) ? currentUrl_ : lastWebUrl_;
+    const std::string origin = extractOriginKey(srcUrl);
+    std::string host;
+    {
+        size_t sep = srcUrl.find("://");
+        if (sep != std::string::npos) {
+            size_t hs = sep + 3, he = srcUrl.find_first_of("/?#:", hs);
+            host = toLowerASCII(srcUrl.substr(hs, he == std::string::npos ? std::string::npos : he - hs));
+        }
+    }
+    std::string html =
+        "<!DOCTYPE html><html><head><title>Cookies &amp; Storage</title><style>"
+        "body{font-family:Geneva,Helvetica,sans-serif;font-size:12px;margin:12px;background:#f4f4f4;color:#111}"
+        "h1{font-size:18px;margin:0 0 4px 0}h2{font-size:14px;margin:14px 0 4px 0;border-bottom:1px solid #999}"
+        "table{border-collapse:collapse;width:100%;background:#fff}td,th{border:1px solid #bbb;padding:2px 6px;text-align:left;vertical-align:top}"
+        "th{background:#dde3ea}.mine td{background:#fff8d8}.empty{color:#777;font-style:italic}code{font-size:11px}"
+        "</style></head><body><h1>Cookies &amp; Storage</h1><div>Origin: <code>" + escapeHtml(origin.empty() ? std::string("(none)") : origin) + "</code></div>";
+    // Cookies
+    auto cookies = HttpClient::listCookies();
+    html += "<h2>Cookies (" + std::to_string(cookies.size()) + ")</h2>";
+    if (cookies.empty()) {
+        html += "<div class=\"empty\">No cookies stored.</div>";
+    } else {
+        html += "<table><tr><th>Name</th><th>Value</th><th>Domain</th><th>Path</th><th>Flags</th></tr>";
+        for (const auto& c : cookies) {
+            bool mine = !host.empty() && (host == c.domain || (!c.hostOnly && host.size() > c.domain.size() &&
+                        host.compare(host.size() - c.domain.size(), c.domain.size(), c.domain) == 0));
+            std::string val = c.value.size() > 80 ? c.value.substr(0, 77) + "..." : c.value;
+            std::string flags = std::string(c.secure ? "Secure " : "") + (c.hostOnly ? "HostOnly " : "") + (c.session ? "Session" : "Persistent");
+            html += std::string("<tr") + (mine ? " class=\"mine\"" : "") + "><td>" + escapeHtml(c.name) + "</td><td><code>" + escapeHtml(val) +
+                    "</code></td><td>" + escapeHtml(c.domain) + "</td><td>" + escapeHtml(c.path) + "</td><td>" + flags + "</td></tr>";
+        }
+        html += "</table>";
+    }
+    // Web Storage for this origin
+    auto emitStorage = [&](const char* title, bool session) {
+        std::vector<std::pair<std::string, std::string>> items;
+        {
+            auto& st = webStorageStore();
+            sync::lock_guard<sync::mutex> lk(st.mu);
+            auto& m = session ? st.session : st.local;
+            auto it = m.find(origin);
+            if (it != m.end()) for (const auto& kv : it->second) items.push_back(kv);
+        }
+        std::sort(items.begin(), items.end());
+        html += std::string("<h2>") + title + " (" + std::to_string(items.size()) + ")</h2>";
+        if (items.empty()) { html += "<div class=\"empty\">Empty.</div>"; return; }
+        html += "<table><tr><th>Key</th><th>Value</th></tr>";
+        for (const auto& kv : items) {
+            std::string v = kv.second.size() > 120 ? kv.second.substr(0, 117) + "..." : kv.second;
+            html += "<tr><td>" + escapeHtml(kv.first) + "</td><td><code>" + escapeHtml(v) + "</code></td></tr>";
+        }
+        html += "</table>";
+    };
+    emitStorage("Local Storage", false);
+    emitStorage("Session Storage", true);
+    // IndexedDB databases (session-persisted)
+    std::vector<std::pair<std::string, size_t>> dbs;
+    {
+        auto& st = idbSessionStore();
+        sync::lock_guard<sync::mutex> lk(st.mu);
+        auto it = st.dbs.find(origin);
+        if (it != st.dbs.end()) for (const auto& kv : it->second) dbs.push_back({kv.first, kv.second.size()});
+    }
+    html += "<h2>IndexedDB (" + std::to_string(dbs.size()) + ")</h2>";
+    if (dbs.empty()) {
+        html += "<div class=\"empty\">No databases.</div>";
+    } else {
+        html += "<table><tr><th>Database</th><th>Size</th></tr>";
+        for (const auto& d : dbs) html += "<tr><td>" + escapeHtml(d.first) + "</td><td>" + std::to_string(d.second) + " bytes</td></tr>";
+        html += "</table>";
+    }
+    html += "</body></html>";
+    return html;
 }
 
 void WebEngine::setLoadImages(bool on) {
@@ -25196,6 +26331,11 @@ void WebEngine::navigate(const std::string& rawUrl, bool addToHistory) {
     }
     if (url == "about:jstest") {
         loadHtml(url, builtinJsTestHtml(), true);
+        return;
+    }
+    if (url == "about:storage") {
+        std::string html = buildStorageInspectorHtml();
+        loadHtml("about:storage", html, false);
         return;
     }
     if (url == "about:console" || url.rfind("about:console?", 0) == 0) {

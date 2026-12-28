@@ -1136,5 +1136,36 @@ TEST(M68kPerfTest, M68kRunToCursorTemporaryBreakpoint) {
     EXPECT_EQ(cpu.tempBreakpoint(), 0u);
 }
 
+TEST(M68kPerfTest, DebuggerMemoryQuickJumpTargetsResolveZonesAndStacks) {
+    Memory mem;
+    // Memory::reset() sets ApplZone to HEAP_BASE; SysZone is unset -> HEAP_BASE fallback
+    auto t = mem.quickJumpTargets(0x003AFF00u, 0x003D0000u, 0x00500000u);
+    ASSERT_EQ(t.size(), 8u);
+    const char* labels[8] = {"LowMem $0000", "SysHeap", "AppHeap", "Framebuffer", "VRAM", "68k A7", "68k A5", "PPC r1"};
+    for (size_t i = 0; i < t.size(); ++i) {
+        EXPECT_STREQ(t[i].label, labels[i]);
+        EXPECT_NE(t[i].tip, nullptr);
+    }
+    EXPECT_EQ(t[0].addr, 0u);
+    EXPECT_EQ(t[1].addr, HEAP_BASE);
+    EXPECT_EQ(t[2].addr, HEAP_BASE);
+    EXPECT_EQ(t[3].addr, mem.activeScreenBase());
+    EXPECT_EQ(t[4].addr, COLOR_VRAM_BASE);
+    EXPECT_EQ(t[5].addr, 0x003AFF00u);
+    EXPECT_EQ(t[6].addr, 0x003D0000u);
+    EXPECT_EQ(t[7].addr, 0x00500000u);
+    // Live SysZone / ApplZone low-memory globals win; 24-bit masking and out-of-RAM stacks clamp to 0
+    mem.write32(lm::SysZone, 0x00021000u);
+    mem.write32(lm::ApplZone, 0x00431000u);
+    t = mem.quickJumpTargets(0xFF3AFF00u, 0x0F000000u, 0u);
+    EXPECT_EQ(t[1].addr, 0x00021000u);
+    EXPECT_EQ(t[2].addr, 0x00431000u);
+    EXPECT_EQ(t[5].addr, 0x003AFF00u);
+    EXPECT_EQ(t[6].addr, 0u);
+    // Garbage zone pointers fall back to the pools
+    mem.write32(lm::ApplZone, 0x00000010u);
+    EXPECT_EQ(mem.quickJumpTargets(0, 0, 0)[2].addr, HEAP2_BASE);
+}
+
 } // namespace
 } // namespace mac

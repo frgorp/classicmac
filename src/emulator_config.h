@@ -63,6 +63,11 @@ struct EmulatorConfig {
     int caret_blink = 1;                 // 0 = Slow, 1 = Medium, 2 = Fast
     bool show_launcher_at_startup = false;
 
+    // [input] (Mouse & Keyboard control panel)
+    int double_click_speed = 1;          // 0 = Slow, 1 = Medium, 2 = Fast
+    int key_repeat_rate = 1;             // 0 = Slow, 1 = Medium, 2 = Fast
+    int key_repeat_delay = 1;            // 0 = Long, 1 = Medium, 2 = Short
+
     // [cpu]
     bool turboSpeed = true;
     std::string cpuArch = "auto"; // "auto" | "ppc" | "68k"

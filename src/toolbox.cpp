@@ -9848,7 +9848,7 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
             int32_t  offset = static_cast<int32_t>(cpu_.pop32());
             uint32_t h      = cpu_.pop32() & 0x00FFFFFFu;
             int32_t result = -1;
-            if (h && offset >= 0) {
+            if (h && offset >= 0 && static_cast<uint32_t>(offset) <= mem_.getHandleSize(h)) {
                 uint32_t curSz = mem_.getHandleSize(h);
                 uint32_t p = mem_.derefHandle(h);
                 std::vector<uint8_t> buf(curSz);
@@ -9884,8 +9884,11 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
                         if (mem_.setHandleSize(h, static_cast<uint32_t>(buf.size()))) {
                             uint32_t np = mem_.derefHandle(h);
                             if (np && !buf.empty()) mem_.writeBytes(np, buf.data(), buf.size());
+                            result = matchPos + static_cast<int32_t>(repl.size());
+                            mem_.write16(lm::MemErr, 0);
+                        } else {
+                            mem_.write16(lm::MemErr, static_cast<uint16_t>(-108)); // memFullErr: handle unchanged
                         }
-                        result = matchPos + static_cast<int32_t>(repl.size());
                     }
                 }
             }
@@ -10046,10 +10049,17 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
                     mem_.write16(cpu_.a[7], static_cast<uint16_t>(vfs_.renameItem(vRef, parID, name, newName)));
                     return true;
                 }
-                case 0x000C: // FSpCatMove(source:4, dest:4) -> OSErr
+                case 0x000C:   // FSpCatMove(source:4, dest:4) -> OSErr (dest names the target directory)
                 case 0x000F: { // FSpExchangeFiles(source:4, dest:4) -> OSErr
-                    cpu_.pop32(); cpu_.pop32();
-                    mem_.write16(cpu_.a[7], 0);
+                    uint32_t dstPtr = cpu_.pop32() & 0x00FFFFFFu;
+                    uint32_t srcPtr = cpu_.pop32() & 0x00FFFFFFu;
+                    int16_t sVRef = 0, dVRef = 0; int32_t sPar = 0, dPar = 0; std::string sName, dName;
+                    readSpec(srcPtr, sVRef, sPar, sName);
+                    readSpec(dstPtr, dVRef, dPar, dName);
+                    int16_t err = (!srcPtr || !dstPtr) ? MacVFS::paramErr
+                                : (sel == 0x000C) ? vfs_.catMove(sVRef, sPar, sName, dPar, dName)
+                                                  : vfs_.exchangeFiles(sVRef, sPar, sName, dVRef, dPar, dName);
+                    mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
                     return true;
                 }
                 case 0x000D: { // FSpOpenResFile(spec:4, permission:2) -> int16 refNum
@@ -10118,46 +10128,51 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
             cpu_.lastError = "DebugStr: " + msg;
             return true;
         }
-        case 0xA9E2: { // _PtrToXHand(A0=srcPtr, A1=dstHandle, D0=size) -> A0=dstHandle, D0=err
-            uint32_t src = cpu_.a[0], h = cpu_.a[1], sz = cpu_.d[0];
-            bool ok = mem_.setHandleSize(h, sz);
-            if (ok && src && sz > 0) mem_.blockMove(src, mem_.derefHandle(h), sz);
-            cpu_.a[0] = h;
-            cpu_.d[0] = ok ? 0u : static_cast<uint32_t>(-108);
-            return true;
-        }
-        case 0xA9E4: { // _HandAndHand(A0=srcH, A1=dstH) -> D0=err
-            uint32_t sH = cpu_.a[0], dH = cpu_.a[1];
-            uint32_t sSz = mem_.getHandleSize(sH), dSz = mem_.getHandleSize(dH);
-            bool ok = mem_.setHandleSize(dH, dSz + sSz);
-            if (ok && sSz > 0) mem_.blockMove(mem_.derefHandle(sH), mem_.derefHandle(dH) + dSz, sSz);
-            cpu_.d[0] = ok ? 0u : static_cast<uint32_t>(-108);
-            return true;
-        }
-        case 0xA9EF: { // _PtrAndHand(A0=ptr, A1=dstH, D0=size) -> D0=err
-            uint32_t ptr = cpu_.a[0], dH = cpu_.a[1], sSz = cpu_.d[0];
-            uint32_t dSz = mem_.getHandleSize(dH);
-            bool ok = mem_.setHandleSize(dH, dSz + sSz);
-            if (ok && ptr && sSz > 0) mem_.blockMove(ptr, mem_.derefHandle(dH) + dSz, sSz);
-            cpu_.d[0] = ok ? 0u : static_cast<uint32_t>(-108);
-            return true;
-        }
-        case 0xA9E1: { // _HandToHand(A0=Handle) -> A0=copyHandle, D0=err
-            uint32_t srcH = cpu_.a[0];
-            uint32_t sz = mem_.getHandleSize(srcH);
-            uint32_t dstH = mem_.newHandle(sz, false);
-            if (dstH && srcH && sz > 0) mem_.blockMove(mem_.derefHandle(srcH), mem_.derefHandle(dstH), sz);
-            cpu_.a[0] = dstH;
-            cpu_.d[0] = dstH ? 0u : static_cast<uint32_t>(-108);
-            return true;
-        }
+        case 0xA9E2:   // _PtrToXHand(A0=srcPtr, A1=dstHandle, D0=size) -> A0=dstHandle, D0=err
+        case 0xA9E4:   // _HandAndHand(A0=srcH, A1=dstH) -> A0=dstH, D0=err
+        case 0xA9EF:   // _PtrAndHand(A0=ptr, A1=dstH, D0=size) -> A0=dstH, D0=err
+        case 0xA9E1:   // _HandToHand(A0=Handle) -> A0=copyHandle, D0=err
         case 0xA9E3: { // _PtrToHand(A0=srcPtr, D0=size) -> A0=Handle, D0=err
-            uint32_t src = cpu_.a[0];
-            uint32_t sz = cpu_.d[0];
-            uint32_t h = mem_.newHandle(sz, false);
-            if (h && src && sz > 0) mem_.blockMove(src, mem_.derefHandle(h), sz);
-            cpu_.a[0] = h;
-            cpu_.d[0] = h ? 0u : static_cast<uint32_t>(-108);
+            // Handle utilities (Inside Macintosh: Memory): nilHandleErr (-109) for NIL/purged handles,
+            // memFullErr (-108) when the destination can't grow; MemErr low-memory global mirrors D0.
+            constexpr int16_t kNilHandleErr = -109, kMemFullErr = -108;
+            auto validH = [&](uint32_t h) { h &= 0x00FFFFFFu; return h && h < RAM_SIZE && mem_.derefHandle(h) != 0; };
+            int16_t err = 0;
+            uint32_t a0 = cpu_.a[0] & 0x00FFFFFFu, a1 = cpu_.a[1] & 0x00FFFFFFu;
+            uint32_t d0 = cpu_.d[0];
+            if (op == 0xA9E1) {
+                uint32_t sz = validH(a0) ? mem_.getHandleSize(a0) : 0;
+                uint32_t dstH = validH(a0) ? mem_.newHandle(sz, false) : 0;
+                err = !validH(a0) ? kNilHandleErr : (dstH ? 0 : kMemFullErr);
+                if (!err && sz > 0) mem_.blockMove(mem_.derefHandle(a0), mem_.derefHandle(dstH), sz);
+                cpu_.a[0] = dstH;
+            } else if (op == 0xA9E3) {
+                uint32_t sz = (d0 < RAM_SIZE) ? d0 : 0;
+                uint32_t h = (d0 < RAM_SIZE) ? mem_.newHandle(sz, false) : 0;
+                err = h ? 0 : kMemFullErr;
+                if (h && a0 && sz > 0 && a0 + sz <= RAM_SIZE) mem_.blockMove(a0, mem_.derefHandle(h), sz);
+                cpu_.a[0] = h;
+            } else if (!a1 || (op != 0xA9E2 && !validH(a1))) {
+                err = kNilHandleErr;
+            } else if (op == 0xA9E2) {
+                if (d0 >= RAM_SIZE || !mem_.setHandleSize(a1, d0)) err = kMemFullErr;
+                else if (a0 && d0 > 0) mem_.blockMove(a0, mem_.derefHandle(a1), d0);
+                cpu_.a[0] = a1;
+            } else {
+                uint32_t addSz = (op == 0xA9E4) ? (validH(a0) ? mem_.getHandleSize(a0) : 0) : d0;
+                if (op == 0xA9E4 && !validH(a0)) err = kNilHandleErr;
+                else {
+                    uint32_t dSz = mem_.getHandleSize(a1);
+                    if (addSz >= RAM_SIZE || !mem_.setHandleSize(a1, dSz + addSz)) err = kMemFullErr;
+                    else if (addSz > 0) {
+                        uint32_t srcP = (op == 0xA9E4) ? mem_.derefHandle(a0) : a0;
+                        if (srcP) mem_.blockMove(srcP, mem_.derefHandle(a1) + dSz, addSz);
+                    }
+                }
+                cpu_.a[0] = a1;
+            }
+            mem_.write16(lm::MemErr, static_cast<uint16_t>(err));
+            cpu_.d[0] = static_cast<uint32_t>(static_cast<int32_t>(err));
             return true;
         }
         case 0xA858: { // _BitAnd(v1, v2) -> long
@@ -10281,32 +10296,27 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
                 case 22: { mem_.write32(cpu_.a[7], RAM_SIZE); break; } // TempTopMem -> Ptr
                 case 24: { mem_.write32(cpu_.a[7], mem_.freeMem()); break; } // TempFreeMem -> Size
                 case 29: { // TempNewHandle(logicalSize, VAR resultCode) -> Handle
-                    uint32_t errPtr = cpu_.pop32();
-                    uint32_t sz = cpu_.pop32();
-                    uint32_t h = mem_.newHandle(sz, false);
+                    uint32_t errPtr = cpu_.pop32() & 0x00FFFFFFu;
+                    int32_t req = static_cast<int32_t>(cpu_.pop32());
+                    uint32_t h = (req >= 0 && static_cast<uint32_t>(req) < RAM_SIZE) ? mem_.newHandle(static_cast<uint32_t>(req), false) : 0;
+                    mem_.write16(lm::MemErr, h ? 0 : static_cast<uint16_t>(-108));
                     if (errPtr) mem_.write16(errPtr, h ? 0 : static_cast<uint16_t>(-108));
                     mem_.write32(cpu_.a[7], h);
                     break;
                 }
-                case 30: { // TempHLock(h, VAR resultCode)
-                    uint32_t errPtr = cpu_.pop32();
-                    uint32_t h = cpu_.pop32();
-                    mem_.hLock(h);
-                    if (errPtr) mem_.write16(errPtr, 0);
-                    break;
-                }
-                case 31: { // TempHUnlock(h, VAR resultCode)
-                    uint32_t errPtr = cpu_.pop32();
-                    uint32_t h = cpu_.pop32();
-                    mem_.hUnlock(h);
-                    if (errPtr) mem_.write16(errPtr, 0);
-                    break;
-                }
+                case 30:   // TempHLock(h, VAR resultCode)
+                case 31:   // TempHUnlock(h, VAR resultCode)
                 case 32: { // TempDisposeHandle(h, VAR resultCode)
-                    uint32_t errPtr = cpu_.pop32();
-                    uint32_t h = cpu_.pop32();
-                    if (h) mem_.disposeHandle(h);
-                    if (errPtr) mem_.write16(errPtr, 0);
+                    uint32_t errPtr = cpu_.pop32() & 0x00FFFFFFu;
+                    uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+                    int16_t err = 0;
+                    if (!h || h >= RAM_SIZE) err = -109;                 // nilHandleErr
+                    else if (!mem_.derefHandle(h) && sel != 32) err = -109;
+                    else if (sel == 30) mem_.hLock(h);
+                    else if (sel == 31) mem_.hUnlock(h);
+                    else mem_.disposeHandle(h);
+                    mem_.write16(lm::MemErr, static_cast<uint16_t>(err));
+                    if (errPtr) mem_.write16(errPtr, static_cast<uint16_t>(err));
                     break;
                 }
                 case 0x0037: { // GetCurrentProcess(VAR PSN: ProcessSerialNumber*) -> OSErr
@@ -22013,9 +22023,10 @@ bool Toolbox::handlePack12ColorPicker() {
         return static_cast<uint16_t>(std::lround(std::clamp(v, 0.0, 1.0) * 65535.0));
     };
     switch (sel) {
-        case 1: { // Fix2SmallFract(f: Fixed) -> SmallFract(2)
-            uint32_t f = cpu_.pop32();
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(f & 0xFFFFu));
+        case 1: { // Fix2SmallFract(f: Fixed) -> SmallFract(2): fractional part, saturating to [0, 0xFFFF]
+            int32_t f = static_cast<int32_t>(cpu_.pop32());
+            uint16_t sf = (f <= 0) ? 0u : (f >= 0x10000) ? 0xFFFFu : static_cast<uint16_t>(f);
+            mem_.write16(cpu_.a[7], sf);
             return true;
         }
         case 2: { // SmallFract2Fix(s: SmallFract) -> Fixed(4)

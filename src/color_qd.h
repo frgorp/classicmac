@@ -286,6 +286,9 @@ public:
                        MacPoint penLoc, const std::string& text);
     void picRecordCopyBits(uint32_t currentPort, uint32_t srcBitsPtr,
                            const MacRect& srcRect, const MacRect& dstRect, int16_t mode);
+    // Polygons -> opcodes 0x0070..0x0074 (frame/paint/erase/invert/fill; fill preceded by 0x000A FillPat)
+    void picRecordPoly(uint8_t verb, uint32_t polyH, const Pattern* fillPat = nullptr);
+    void picRecordPolyPoints(uint8_t verb, const MacPoint* pts, size_t count, const Pattern* fillPat = nullptr);
     void picRecordComment(int16_t kind, int16_t dataSize, const uint8_t* data);
 
     int16_t qdError() const { return lastQDErr_; }

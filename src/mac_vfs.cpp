@@ -2319,14 +2319,42 @@ int16_t MacVFS::pbCatMove(uint32_t pb, Memory& mem) {
     uint32_t newNamePtr = mem.read32(pb + 28) & 0x00FFFFFFu;
     int32_t newDirID    = static_cast<int32_t>(mem.read32(pb + 36));
     int32_t dirID       = static_cast<int32_t>(mem.read32(pb + 48));
+    return catMove(vRefNum, dirID, namePtr ? mem.readPString(namePtr) : "", newDirID,
+                   newNamePtr ? mem.readPString(newNamePtr) : "");
+}
 
-    std::string srcPath = namePtr ? mem.readPString(namePtr) : "";
+int16_t MacVFS::exchangeFiles(int16_t vRef1, int32_t dir1, const std::string& path1,
+                              int16_t vRef2, int32_t dir2, const std::string& path2) {
+    int16_t err = noErr;
+    VfsNode* a = resolveNode(vRef1, dir1, path1, &err);
+    if (!a) return err != noErr ? err : fnfErr;
+    VfsNode* b = resolveNode(vRef2, dir2, path2, &err);
+    if (!b) return err != noErr ? err : fnfErr;
+    if (a->isDir || b->isDir) return -1302; // notAFileErr
+    if (a == b) return noErr;
+    for (const auto& rf : openResFiles_) {  // cached resource maps can't follow a swap
+        if (rf.nodeId == a->id || rf.nodeId == b->id) return fBsyErr;
+    }
+    std::swap(a->dataFork, b->dataFork);
+    std::swap(a->resFork, b->resFork);
+    std::swap(a->resForkSizeHint, b->resForkSizeHint);
+    std::swap(a->modDate, b->modDate);
+    for (auto& f : openFiles_) {           // FCBs follow the data they were reading
+        if (f.nodeId == a->id) f.nodeId = b->id;
+        else if (f.nodeId == b->id) f.nodeId = a->id;
+    }
+    if (a->userOwned) persistNodeIfEnabled(*a);
+    if (b->userOwned) persistNodeIfEnabled(*b);
+    return noErr;
+}
+
+int16_t MacVFS::catMove(int16_t vRefNum, int32_t dirID, const std::string& srcPath, int32_t newDirID,
+                        const std::string& dstPath) {
     int16_t err = noErr;
     VfsNode* src = resolveNode(vRefNum, dirID, srcPath, &err);
     if (!src) return err;
     if (src->id == ROOT_DIR_ID) return badMovErr;
 
-    std::string dstPath = newNamePtr ? mem.readPString(newNamePtr) : "";
     VfsNode* dstDir = resolveNode(vRefNum, newDirID, dstPath, &err);
     if (!dstDir || !dstDir->isDir) return dirNFErr;
 

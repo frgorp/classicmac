@@ -157,6 +157,12 @@ public:
     int16_t createDir(int16_t vRefNum, int32_t dirID, const std::string& macPath, int32_t& outDirID);
     int16_t deleteItem(int16_t vRefNum, int32_t dirID, const std::string& macPath);
     int16_t renameItem(int16_t vRefNum, int32_t dirID, const std::string& oldPath, const std::string& newName);
+    // FSpCatMove / PBCatMove: move an item into the directory named by (dstDirID, dstPath)
+    int16_t catMove(int16_t vRefNum, int32_t srcDirID, const std::string& srcPath, int32_t dstDirID, const std::string& dstPath);
+    // FSpExchangeFiles / PBExchangeFiles: atomically swap two files' data & resource forks (and mod dates);
+    // names, catalog/file IDs and Finder info stay put; open data-fork access paths follow the data.
+    int16_t exchangeFiles(int16_t vRef1, int32_t dir1, const std::string& path1,
+                          int16_t vRef2, int32_t dir2, const std::string& path2);
 
     // Low-level File Fork I/O (FCB)
     int16_t openFork(int16_t vRefNum, int32_t dirID, const std::string& macPath,

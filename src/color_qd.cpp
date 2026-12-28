@@ -4074,6 +4074,10 @@ void ColorQD::stdArc(uint8_t verb, const MacRect& r, int16_t startAngle, int16_t
 }
 
 void ColorQD::stdPoly(uint8_t verb, uint32_t polyH) {
+    if (picRecording_) { // StdPoly is where QuickDraw spools polygons into an open picture
+        picRecordPoly(verb, polyH, verb == kQDGrafFill ? &qd_.state().penPat : nullptr);
+        return;
+    }
     switch (verb) {
         case kQDGrafFrame:  qd_.framePoly(polyH); break;
         case kQDGrafPaint:  qd_.paintPoly(polyH); break;
@@ -4422,29 +4426,82 @@ void ColorQD::picRecordCopyBits(uint32_t currentPort, uint32_t srcBitsPtr,
     }
 
     if (src.pixelSize == 16 || src.pixelSize == 32) {
-        // Direct color PixMap -> Opcode 0x009A (DirectBitsRect, packType=0 raw rows)
-        int bpp = src.pixelSize / 8;
-        int rb = w * bpp;
+        // Direct color PixMap -> Opcode 0x009A (DirectBitsRect). Per Imaging With QuickDraw:
+        //   32-bit: packType 4 (PackBits over the R, G, B component planes of each row, alpha dropped)
+        //   16-bit: packType 3 (word-wise PackBits of the 5-5-5 pixels)
+        //   rowBytes < 8: packType 1 (raw, unpacked rows)
+        // Each packed row is preceded by its byte count (u8, or u16 when rowBytes > 250).
+        const bool is32 = (src.pixelSize == 32);
+        const int bpp = src.pixelSize / 8;
+        const int rb = w * bpp;
+        const bool packed = rb >= 8;
+        const uint16_t packType = !packed ? 1u : (is32 ? 4u : 3u);
         picAlign2();
         picU16(0x009Au);
         picU32(0x000000FFu); // dummy baseAddr
         picU16(static_cast<uint16_t>(0x8000u | (rb & 0x3FFFu)));
         picRect({0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)});
-        picU16(0u); picU16(0u); picU32(0u); // pmVersion, packType=0 (unpacked), packSize
+        picU16(0u); picU16(packType); picU32(0u); // pmVersion, packType, packSize
         picU32(0x00480000u); picU32(0x00480000u);
-        picU16(16u); picU16(static_cast<uint16_t>(src.pixelSize));
-        picU16(3u); picU16(src.pixelSize == 16 ? 5u : 8u);
+        picU16(16u); picU16(static_cast<uint16_t>(src.pixelSize)); // pixelType = RGBDirect
+        picU16(3u); picU16(is32 ? 8u : 5u);                          // cmpCount, cmpSize
         picU32(0u); picU32(0u); picU32(0u);
         picRect({0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)});
         picRect(dstRect);
         picU16(static_cast<uint16_t>(mode));
+
+        auto packBitsWords = [](const uint8_t* in, int words, std::vector<uint8_t>& out) {
+            out.clear();
+            auto wordAt = [in](int i) { return static_cast<uint16_t>((in[i * 2] << 8) | in[i * 2 + 1]); };
+            int i = 0;
+            while (i < words) {
+                int run = 1;
+                while (i + run < words && run < 128 && wordAt(i + run) == wordAt(i)) ++run;
+                if (run >= 2) {
+                    out.push_back(static_cast<uint8_t>(1 - run)); // -(run-1)
+                    out.push_back(in[i * 2]);
+                    out.push_back(in[i * 2 + 1]);
+                    i += run;
+                } else {
+                    int litStart = i;
+                    int litLen = 0;
+                    while (i < words && litLen < 128) {
+                        if (i + 1 < words && wordAt(i + 1) == wordAt(i) && litLen > 0) break;
+                        ++i;
+                        ++litLen;
+                    }
+                    out.push_back(static_cast<uint8_t>(litLen - 1));
+                    out.insert(out.end(), in + litStart * 2, in + (litStart + litLen) * 2);
+                }
+            }
+        };
+
         std::vector<uint8_t> row(static_cast<size_t>(rb), 0u);
+        std::vector<uint8_t> planes(static_cast<size_t>(w) * 3u, 0u);
+        std::vector<uint8_t> packedRow;
+        packedRow.reserve(static_cast<size_t>(rb + rb / 64 + 16));
+        const int sxByte = (crop.left - src.bounds.left) * bpp;
         for (int y = 0; y < h; ++y) {
             int sy = (crop.top + y) - src.bounds.top;
-            int sxByte = ((crop.left - src.bounds.left) * bpp);
             mem_.readBytes(src.baseAddr + static_cast<uint32_t>(sy * src.rowBytes + sxByte),
                            row.data(), static_cast<uint32_t>(rb));
-            picBytes(row.data(), row.size());
+            if (!packed) {
+                picBytes(row.data(), row.size());
+                continue;
+            }
+            if (is32) {
+                for (int x = 0; x < w; ++x) {
+                    planes[static_cast<size_t>(x)]         = row[static_cast<size_t>(x * 4 + 1)];
+                    planes[static_cast<size_t>(w + x)]     = row[static_cast<size_t>(x * 4 + 2)];
+                    planes[static_cast<size_t>(2 * w + x)] = row[static_cast<size_t>(x * 4 + 3)];
+                }
+                packBitsRow(planes.data(), w * 3, packedRow);
+            } else {
+                packBitsWords(row.data(), w, packedRow);
+            }
+            if (rb > 250) picU16(static_cast<uint16_t>(packedRow.size()));
+            else picU8(static_cast<uint8_t>(packedRow.size()));
+            picBytes(packedRow.data(), packedRow.size());
         }
         return;
     }
@@ -4514,6 +4571,43 @@ void ColorQD::picRecordCopyBits(uint32_t currentPort, uint32_t srcBitsPtr,
             picBytes(packed.data(), packed.size());
         }
     }
+}
+
+void ColorQD::picRecordPolyPoints(uint8_t verb, const MacPoint* pts, size_t count, const Pattern* fillPat) {
+    if (!picRecording_ || verb > 4u || !pts || count < 2u) return;
+    // Polygon data: polySize (10 + 4n), polyBBox, n points (each v, h). polySize is a 16-bit field.
+    count = std::min<size_t>(count, (0x7FFFu - 10u) / 4u);
+    MacRect bbox{pts[0].v, pts[0].h, pts[0].v, pts[0].h};
+    for (size_t i = 1; i < count; ++i) {
+        bbox.top    = std::min(bbox.top, pts[i].v);
+        bbox.left   = std::min(bbox.left, pts[i].h);
+        bbox.bottom = std::max(bbox.bottom, pts[i].v);
+        bbox.right  = std::max(bbox.right, pts[i].h);
+    }
+    if (verb == kQDGrafFill && fillPat) {
+        picAlign2();
+        picU16(0x000Au);
+        picBytes(fillPat->data(), 8u);
+    }
+    picAlign2();
+    picU16(static_cast<uint16_t>(0x0070u + verb)); // FramePoly / PaintPoly / ErasePoly / InvertPoly / FillPoly
+    picU16(static_cast<uint16_t>(10u + count * 4u));
+    picRect(bbox);
+    for (size_t i = 0; i < count; ++i) picPoint(pts[i]);
+}
+
+void ColorQD::picRecordPoly(uint8_t verb, uint32_t polyH, const Pattern* fillPat) {
+    if (!picRecording_ || !polyH) return;
+    uint32_t p = mem_.derefHandle(polyH);
+    if (!p) return;
+    uint32_t hSz = mem_.getHandleSize(polyH);
+    uint16_t polySize = mem_.read16(p);
+    if (polySize < 14u || hSz < 14u) return;
+    size_t n = (std::min<uint32_t>(polySize, hSz) - 10u) / 4u;
+    std::vector<MacPoint> pts;
+    pts.reserve(n);
+    for (size_t i = 0; i < n; ++i) pts.push_back(mem_.readPoint(p + 10u + static_cast<uint32_t>(i * 4u)));
+    picRecordPolyPoints(verb, pts.data(), pts.size(), fillPat);
 }
 
 void ColorQD::picRecordComment(int16_t kind, int16_t dataSize, const uint8_t* data) {

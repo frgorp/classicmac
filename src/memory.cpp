@@ -342,6 +342,24 @@ void Memory::zeroBytes(uint32_t addr, uint32_t len) {
     }
 }
 
+std::vector<Memory::QuickJump> Memory::quickJumpTargets(uint32_t m68kA7, uint32_t m68kA5, uint32_t ppcR1) const {
+    auto zone = [&](uint32_t global, uint32_t fallback) {
+        uint32_t z = read32(global) & 0x00FFFFFFu;
+        return (z >= HEAP_BASE && z < RAM_SIZE) ? z : fallback;
+    };
+    auto clampRam = [](uint32_t a) { a &= 0x00FFFFFFu; return a < RAM_SIZE ? a : 0u; };
+    return {
+        {"LowMem $0000", 0x000000u,                          "Low-memory globals ($0000-$0FFF)"},
+        {"SysHeap",      zone(lm::SysZone, HEAP_BASE),       "System heap zone (SysZone $02A6)"},
+        {"AppHeap",      zone(lm::ApplZone, HEAP2_BASE),     "Application heap zone (ApplZone $02AA)"},
+        {"Framebuffer",  activeScreenBase_,                  "Active screen framebuffer (ScrnBase)"},
+        {"VRAM",         COLOR_VRAM_BASE,                    "8-bit Color VRAM"},
+        {"68k A7",       clampRam(m68kA7),                   "68k stack pointer"},
+        {"68k A5",       clampRam(m68kA5),                   "68k A5 world (application globals)"},
+        {"PPC r1",       clampRam(ppcR1),                    "PowerPC stack pointer (r1)"},
+    };
+}
+
 std::string Memory::readPString(uint32_t addr) const {
     addr &= 0x00FFFFFFu;
     if (addr == 0) return {};

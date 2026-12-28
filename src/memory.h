@@ -115,6 +115,7 @@ namespace lm {
     static constexpr uint32_t Time          = 0x020C;
     static constexpr uint32_t MemErr        = 0x0220;
     static constexpr uint32_t ROM85         = 0x028E; // $7FFF on Mac Plus+, $3FFF on Mac II Color QD
+    static constexpr uint32_t SysZone       = 0x02A6;
     static constexpr uint32_t ApplZone      = 0x02AA;
     static constexpr uint32_t ROMBase       = 0x02AE;
     static constexpr uint32_t RAMBase       = 0x02B2;
@@ -275,6 +276,11 @@ public:
     bool indexedColorMode() const { return screenDepth_ == 8; }
     uint32_t activeScreenBase() const { return activeScreenBase_; }
     int activeScreenRowBytes() const { return activeScreenRowBytes_; }
+
+    // Debugger Memory Quick-Jump targets (LowMem, SysHeap, AppHeap, Framebuffer, VRAM, 68k A7/A5, PPC r1).
+    // Zone pointers come from the SysZone / ApplZone low-memory globals, falling back to the heap pools.
+    struct QuickJump { const char* label; uint32_t addr; const char* tip; };
+    std::vector<QuickJump> quickJumpTargets(uint32_t m68kA7, uint32_t m68kA5, uint32_t ppcR1) const;
 
     // Macintosh Pascal string & geometry helpers
     std::string readPString(uint32_t addr) const;

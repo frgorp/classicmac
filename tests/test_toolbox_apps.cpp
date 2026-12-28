@@ -6563,7 +6563,7 @@ TEST(ToolboxAppsTest, AliasManagerResolveMatchUpdateAndGetAliasInfo68k) {
     a.label("n_paint");   a.emitPString("Typed Doc"); a.align2();
     a.label("n_paint2");  a.emitPString("Retitled Doc"); a.align2();
 
-    ResourceFork rf = a.buildMacApp(1200);
+    ResourceFork rf = a.buildMacApp(1400);
     std::string err;
     ASSERT_TRUE(tb.launchApplication("AliasTest", rf, err)) << err;
     tb.tickFrame(50000);
@@ -6590,6 +6590,312 @@ TEST(ToolboxAppsTest, AliasManagerResolveMatchUpdateAndGetAliasInfo68k) {
     EXPECT_EQ(mem.readPString(at(TGT4) + 6), "Alias Renamed");
     EXPECT_EQ(mem.readPString(at(TGT3) + 6), "Retitled Doc");      // minimal alias found via type/creator
     EXPECT_EQ(mem.read8(at(CH5)), 1u);
+
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
+TEST(ToolboxAppsTest, TempMemMungerAndHandleUtilities68k) {
+    // Verifies Sprint 15 68k Temporary Memory (_OSDispatch 0xA88F: TempNewHandle/TempHLock/TempHUnlock/
+    // TempDisposeHandle/TempMaxMem/TempFreeMem/TempTopMem + nilHandleErr), Apple _Munger (0xA9E0) find / replace /
+    // insert / delete / not-found / offset-past-end, and _HandToHand/_PtrToHand/_PtrToXHand/_HandAndHand/_PtrAndHand.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t TH = -300, TERR = -302, TERR2 = -304, TERR3 = -306, TERR4 = -308, TMAX = -312, TFREE = -316;
+    constexpr int16_t TTOP = -320, STATE1 = -322, STATE2 = -324, MH = -328, M1 = -332, M2 = -336, M3 = -340;
+    constexpr int16_t M4 = -344, M5 = -348, M6 = -352, H2H = -356, E1 = -358, P2H = -362, E2 = -364, E3 = -366;
+    constexpr int16_t E4 = -368, E5 = -370, E6 = -372, XH = -376, GROW = -380, M7 = -384;
+
+    M68kAsm a;
+    auto os = [&](int16_t sel) { a.moveW_imm_to_sp(sel); a.trap(0xA88F); };
+    auto munger = [&](uint32_t off, const char* p1, uint32_t l1, const char* p2, uint32_t l2, int16_t out) {
+        a.clrL_to_sp(); a.moveL_a5_to_sp(MH); a.moveL_imm_to_sp(off);
+        if (p1) a.pea_pc(p1); else a.clrL_to_sp();
+        a.moveL_imm_to_sp(l1);
+        if (p2) a.pea_pc(p2); else a.clrL_to_sp();
+        a.moveL_imm_to_sp(l2); a.trap(0xA9E0); a.moveL_from_sp(0); a.moveL_d_a5(0, out);
+    };
+    a.pea_a5(-4); a.trap(0xA86E);
+    a.clrL_to_sp(); a.moveL_imm_to_sp(64); a.pea_a5(TERR); os(29); a.moveL_from_sp(0); a.moveL_d_a5(0, TH);  // TempNewHandle
+    a.moveL_a5_to_sp(TH); a.pea_a5(TERR2); os(30);                                                          // TempHLock
+    a.emit16(0x206D); a.emit16(static_cast<uint16_t>(TH)); a.trap(0xA069); a.moveW_d_a5(0, STATE1);       // HGetState
+    a.moveL_a5_to_sp(TH); a.pea_a5(TERR3); os(31);                                                          // TempHUnlock
+    a.emit16(0x206D); a.emit16(static_cast<uint16_t>(TH)); a.trap(0xA069); a.moveW_d_a5(0, STATE2);
+    a.clrL_to_sp(); a.pea_a5(GROW); os(21); a.moveL_from_sp(0); a.moveL_d_a5(0, TMAX);                      // TempMaxMem
+    a.clrL_to_sp(); os(24); a.moveL_from_sp(0); a.moveL_d_a5(0, TFREE);                                     // TempFreeMem
+    a.clrL_to_sp(); os(22); a.moveL_from_sp(0); a.moveL_d_a5(0, TTOP);                                      // TempTopMem
+    a.moveL_a5_to_sp(TH); a.pea_a5(TERR4); os(32);                                                          // TempDisposeHandle
+    a.clrL_to_sp(); a.pea_a5(TERR3); os(30);                                                                // TempHLock(NIL)
+
+    // _Munger on "Hello World Hello" (17 bytes)
+    a.lea_pc("hw", 0); a.moveL_imm_d(17, 0); a.trap(0xA9E3); a.moveL_a_a5(0, MH); a.moveW_d_a5(0, E2);    // PtrToHand
+    munger(0, "world", 5, nullptr, 0, M1);       // find-only (ptr2 = NIL) -> 6
+    munger(1, "hello", 5, "Howdy", 5, M2);       // replace the 2nd "Hello" (search starts at 1) -> 17
+    munger(0, "hw", 0, "Oh ", 3, M3);            // len1 = 0: insert at offset 0 -> 3
+    munger(3, nullptr, 6, nullptr, 0, M4);       // ptr1 = NIL: 6 bytes at 3 replaced by nothing (find-only form) -> 3
+    munger(3, nullptr, 6, "x", 0, M5);           // ptr1 = NIL, len2 = 0: delete "Hello " -> 3
+    munger(0, "zzz", 3, "y", 1, M6);             // not found -> negative, unchanged
+    munger(99, "Oh", 2, "y", 1, M7);             // offset past the end -> negative
+    // Handle utilities
+    a.emit16(0x206D); a.emit16(static_cast<uint16_t>(MH)); a.trap(0xA9E1); a.moveL_a_a5(0, H2H); a.moveW_d_a5(0, E1); // HandToHand
+    a.lea_pc("abc", 0); a.emit16(0x226D); a.emit16(static_cast<uint16_t>(H2H)); a.moveL_imm_d(3, 0); a.trap(0xA9EF);
+    a.moveW_d_a5(0, E3);                                                                                    // PtrAndHand
+    a.emit16(0x206D); a.emit16(static_cast<uint16_t>(MH)); a.emit16(0x226D); a.emit16(static_cast<uint16_t>(H2H));
+    a.trap(0xA9E4); a.moveW_d_a5(0, E4);                                                                    // HandAndHand
+    a.lea_pc("abc", 0); a.moveL_imm_d(2, 0); a.trap(0xA9E3); a.moveL_a_a5(0, P2H);                       // PtrToHand "ab"
+    a.lea_pc("hw", 0); a.emit16(0x226D); a.emit16(static_cast<uint16_t>(P2H)); a.moveL_imm_d(5, 0); a.trap(0xA9E2);
+    a.moveL_a_a5(0, XH); a.moveW_d_a5(0, E5);                                                              // PtrToXHand
+    a.emit16(0x91C8); /* SUBA.L A0,A0 */ a.trap(0xA9E1); a.moveW_d_a5(0, E6);                             // HandToHand(NIL)
+    a.label("wait");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait");
+    a.trap(0xA9F4);
+    a.align2();
+    a.label("hw"); a.emitBytes("Hello World Hello", 17); a.align2();
+    a.label("world"); a.emitBytes("World", 5); a.align2();
+    a.label("hello"); a.emitBytes("Hello", 5); a.align2();
+    a.label("Howdy"); a.emitBytes("Howdy", 5); a.align2();
+    a.label("Oh "); a.emitBytes("Oh ", 3); a.align2();
+    a.label("zzz"); a.emitBytes("zzz", 3); a.align2();
+    a.label("Oh"); a.emitBytes("Oh", 2); a.align2();
+    a.label("x"); a.emitBytes("x", 1); a.align2();
+    a.label("y"); a.emitBytes("y", 1); a.align2();
+    a.label("abc"); a.emitBytes("abc", 3); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1200);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("TempMemTest", rf, err)) << err;
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int16_t off) { return a5 + static_cast<uint32_t>(static_cast<int32_t>(off)); };
+    auto e16 = [&](int16_t off) { return static_cast<int16_t>(mem.read16(at(off))); };
+    auto r32 = [&](int16_t off) { return static_cast<int32_t>(mem.read32(at(off))); };
+    auto handleText = [&](int16_t off) {
+        uint32_t h = static_cast<uint32_t>(r32(off)) & 0x00FFFFFFu;
+        std::string s(mem.getHandleSize(h), '\0');
+        for (size_t i = 0; i < s.size(); ++i) s[i] = static_cast<char>(mem.read8(mem.derefHandle(h) + static_cast<uint32_t>(i)));
+        return s;
+    };
+
+    EXPECT_NE(r32(TH), 0);
+    EXPECT_EQ(e16(TERR), 0);
+    EXPECT_EQ(e16(TERR2), 0);
+    EXPECT_NE(e16(STATE1) & 0x80, 0);                    // locked by TempHLock
+    EXPECT_EQ(e16(STATE2) & 0x80, 0);                    // unlocked by TempHUnlock
+    EXPECT_GT(r32(TMAX), 0);
+    EXPECT_GT(r32(TFREE), 0);
+    EXPECT_GT(r32(TTOP), 0);
+    EXPECT_EQ(e16(TERR4), 0);
+    EXPECT_EQ(e16(TERR3), -109);                         // TempHLock(NIL) -> nilHandleErr
+    EXPECT_EQ(e16(E2), 0);
+    EXPECT_EQ(r32(M1), 6);                               // "World" found at 6 (case-sensitive)
+    EXPECT_EQ(r32(M2), 17);                              // "Hello World Howdy"
+    EXPECT_EQ(r32(M3), 3);                               // "Oh Hello World Howdy"
+    EXPECT_EQ(r32(M4), 3);                               // find-only form leaves the text alone
+    EXPECT_EQ(r32(M5), 3);                               // "Oh World Howdy"
+    EXPECT_LT(r32(M6), 0);
+    EXPECT_LT(r32(M7), 0);
+    EXPECT_EQ(handleText(MH), "Oh World Howdy");
+    EXPECT_EQ(e16(E1), 0);
+    EXPECT_EQ(e16(E3), 0);
+    EXPECT_EQ(e16(E4), 0);
+    EXPECT_EQ(handleText(H2H), "Oh World HowdyabcOh World Howdy"); // HandToHand + PtrAndHand + HandAndHand
+    EXPECT_EQ(e16(E5), 0);
+    EXPECT_EQ(r32(XH), r32(P2H));                        // PtrToXHand returns the destination handle
+    EXPECT_EQ(handleText(P2H), "Hello");
+    EXPECT_EQ(e16(E6), -109);                            // HandToHand(NIL)
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(0x0220)), -109); // MemErr mirrors the last result
+
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
+TEST(ToolboxAppsTest, ColorPickerSmallFractHsvHslCmyRoundTrips68k) {
+    // Verifies Sprint 15 68k Color Picker Package (_Pack12 0xA82E): Fix2SmallFract (saturating) / SmallFract2Fix,
+    // RGB2HSV/HSV2RGB, RGB2HSL/HSL2RGB, RGB2CMY/CMY2RGB round trips and known primaries.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    M68kAsm a;
+    auto p12 = [&](int16_t sel) { a.moveW_imm_to_sp(sel); a.trap(0xA82E); };
+    auto rgb = [&](int16_t off, uint16_t r, uint16_t g, uint16_t b) {
+        a.moveW_imm_a5(static_cast<int16_t>(r), off); a.moveW_imm_a5(static_cast<int16_t>(g), static_cast<int16_t>(off + 2));
+        a.moveW_imm_a5(static_cast<int16_t>(b), static_cast<int16_t>(off + 4));
+    };
+    auto conv = [&](int16_t sel, int16_t src, int16_t dst) { a.pea_a5(src); a.pea_a5(dst); p12(sel); };
+    a.pea_a5(-4); a.trap(0xA86E);
+    int16_t f2s[4] = {-500, -502, -504, -506};
+    uint32_t fixIn[4] = {0x00008000u, 0x00010000u, 0xFFFF8000u, 0x00004000u};
+    for (int i = 0; i < 4; ++i) { a.clrW_to_sp(); a.moveL_imm_to_sp(fixIn[i]); p12(1); a.moveW_from_sp(0); a.moveW_d_a5(0, f2s[i]); }
+    a.clrL_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(0xFFFF)); p12(2); a.moveL_from_sp(0); a.moveL_d_a5(0, -512); // SmallFract2Fix
+    rgb(-300, 0x1234, 0xABCD, 0x5678);                    // arbitrary colour
+    conv(8, -300, -310); conv(7, -310, -320);             // RGB -> HSV -> RGB
+    conv(6, -300, -330); conv(5, -330, -340);             // RGB -> HSL -> RGB
+    conv(4, -300, -350); conv(3, -350, -360);             // RGB -> CMY -> RGB
+    rgb(-370, 0xFFFF, 0, 0); conv(8, -370, -380);         // red -> HSV
+    rgb(-390, 0x8000, 0x8000, 0x8000); conv(6, -390, -400); // gray -> HSL
+    rgb(-410, 0x5555, 0xFFFF, 0x8000); conv(7, -410, -420); // HSV(1/3, 1, 0.5) -> pure green at half value
+    a.label("wait");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait");
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1200);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("ColorPicker", rf, err)) << err;
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto r16 = [&](int off) { return static_cast<int>(mem.read16(a5 + static_cast<uint32_t>(off))); };
+    EXPECT_EQ(r16(-500), 0x8000);                        // 0.5
+    EXPECT_EQ(r16(-502), 0xFFFF);                        // 1.0 saturates
+    EXPECT_EQ(r16(-504), 0);                             // negatives clamp to 0
+    EXPECT_EQ(r16(-506), 0x4000);
+    EXPECT_EQ(mem.read32(a5 - 512), 0x0000FFFFu);
+    for (int k = 0; k < 6; k += 2) {
+        EXPECT_NEAR(r16(-320 + k), r16(-300 + k), 2) << "HSV " << k;
+        EXPECT_NEAR(r16(-340 + k), r16(-300 + k), 2) << "HSL " << k;
+        EXPECT_EQ(r16(-360 + k), r16(-300 + k)) << "CMY " << k;
+    }
+    EXPECT_EQ(r16(-350), 0xFFFF - 0x1234);               // cyan = 1 - red
+    EXPECT_EQ(r16(-380), 0);                             // red: hue 0
+    EXPECT_EQ(r16(-378), 0xFFFF);                        // saturation 1
+    EXPECT_EQ(r16(-376), 0xFFFF);                        // value 1
+    EXPECT_EQ(r16(-398), 0);                             // gray: saturation 0
+    EXPECT_NEAR(r16(-400 + 4), 0x8000, 1);               // lightness 0.5
+    EXPECT_NEAR(r16(-420), 0, 2);                        // HSV(120 deg, 1, 0.5) -> R = 0
+    EXPECT_NEAR(r16(-418), 0x8000, 2);                   //                         G = 0.5
+    EXPECT_NEAR(r16(-416), 0, 2);                        //                         B = 0
+
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
+TEST(ToolboxAppsTest, HighLevelFSExchangeFilesLockRenameCatMoveAndResFile68k) {
+    // Verifies Sprint 15 68k _HighLevelFSDispatch (0xAA52): FSMakeFSSpec, FSpCreate, FSpExchangeFiles (forks swap,
+    // catalog IDs stay with the names), FSpGetFInfo/FSpSetFInfo, FSpSetFLock -> fLckdErr on rename/delete,
+    // FSpRstFLock + FSpRename, FSpDirCreate + FSpCatMove, FSpCreateResFile + FSpOpenResFile, FSpDelete.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t SA = -300, SB = -380, SSUB = -460, SC = -540, SMOVED = -620, FI = -640, DIRID = -644, RREF = -646;
+    constexpr int R0 = -1300;
+
+    M68kAsm a;
+    auto hfs = [&](uint16_t sel) { a.moveL_imm_d(sel, 0); a.trap(0xAA52); };
+    int resSlot = 0;
+    auto res = [&]() { a.moveW_from_sp(0); a.moveW_d_a5(0, static_cast<int16_t>(R0 - 2 * resSlot)); ++resSlot; };
+    auto mk = [&](const char* name, int16_t spec) {
+        a.clrW_to_sp(); a.moveW_imm_to_sp(0); a.clrL_to_sp(); a.pea_pc(name); a.pea_a5(spec); hfs(1); a.tstW_from_sp();
+    };
+    a.pea_a5(-4); a.trap(0xA86E);
+    mk("n_a", SA); mk("n_b", SB); mk("n_sub", SSUB); mk("n_c", SC);
+    a.clrW_to_sp(); a.pea_a5(SA); a.moveL_imm_to_sp(fourCC("ttxt")); a.moveL_imm_to_sp(fourCC("TEXT")); a.moveW_imm_to_sp(0); hfs(4); res(); // 0
+    a.clrW_to_sp(); a.pea_a5(SB); a.moveL_imm_to_sp(fourCC("ttxt")); a.moveL_imm_to_sp(fourCC("TEXT")); a.moveW_imm_to_sp(0); hfs(4); res(); // 1
+    a.label("wait1");                                                     // host fills the forks here
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait1");
+    a.clrW_to_sp(); a.pea_a5(SA); a.pea_a5(SB); hfs(0x0F); res();                                            // 2 FSpExchangeFiles
+    a.clrW_to_sp(); a.pea_a5(SA); a.pea_a5(FI); hfs(7); res();                                               // 3 FSpGetFInfo
+    a.moveL_imm_d(fourCC("PREF"), 0); a.moveL_d_a5(0, FI);
+    a.clrW_to_sp(); a.pea_a5(SA); a.pea_a5(FI); hfs(8); res();                                               // 4 FSpSetFInfo
+    a.clrW_to_sp(); a.pea_a5(SA); hfs(9); res();                                                             // 5 FSpSetFLock
+    a.clrW_to_sp(); a.pea_a5(SA); a.pea_pc("n_a2"); hfs(0x0B); res();                                       // 6 rename locked
+    a.clrW_to_sp(); a.pea_a5(SA); hfs(6); res();                                                             // 7 delete locked
+    a.clrW_to_sp(); a.pea_a5(SA); hfs(0x0A); res();                                                          // 8 FSpRstFLock
+    a.clrW_to_sp(); a.pea_a5(SA); a.pea_pc("n_a2"); hfs(0x0B); res();                                       // 9 rename
+    mk("n_a2", SA);                                                                                          // refresh the spec
+    a.clrW_to_sp(); a.pea_a5(SSUB); a.moveW_imm_to_sp(0); a.pea_a5(DIRID); hfs(5); res();                  // 10 FSpDirCreate
+    a.clrW_to_sp(); a.pea_a5(SB); a.pea_a5(SSUB); hfs(0x0C); res();                                         // 11 FSpCatMove B -> Sub
+    a.clrW_to_sp(); a.pea_a5(SB); a.pea_a5(SSUB); hfs(0x0C); res();                                         // 12 move again (B gone)
+    a.pea_a5(SC); a.moveL_imm_to_sp(fourCC("RSED")); a.moveL_imm_to_sp(fourCC("rsrc")); a.moveW_imm_to_sp(0); hfs(0x0E); // FSpCreateResFile
+    a.clrW_to_sp(); a.pea_a5(SC); a.moveW_imm_to_sp(0x0300); hfs(0x0D); a.moveW_from_sp(0); a.moveW_d_a5(0, RREF); // FSpOpenResFile
+    a.moveW_a5_to_sp(RREF); a.trap(0xA99A);                                                                  // CloseResFile
+    a.clrW_to_sp(); a.pea_a5(SC); a.pea_a5(SC); hfs(0x0F); res();                                            // 13 exchange a file with itself
+    a.clrW_to_sp(); a.pea_a5(SA); a.pea_a5(SSUB); hfs(0x0F); res();                                          // 14 exchange file<->dir
+    a.clrW_to_sp(); a.pea_a5(SC); hfs(6); res();                                                             // 15 FSpDelete C
+    a.label("wait2");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait2");
+    a.trap(0xA9F4);
+    a.align2();
+    a.label("n_a"); a.emitPString("Exch Alpha"); a.align2();
+    a.label("n_b"); a.emitPString("Exch Beta"); a.align2();
+    a.label("n_sub"); a.emitPString("Exch Sub"); a.align2();
+    a.label("n_c"); a.emitPString("Exch Res"); a.align2();
+    a.label("n_a2"); a.emitPString("Exch Alpha 2"); a.align2();
+    (void)SMOVED;
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("FSpTest", rf, err)) << err;
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+    auto rs = [&](int i) { return static_cast<int16_t>(mem.read16(at(R0 - 2 * i))); };
+    EXPECT_EQ(rs(0), 0);
+    EXPECT_EQ(rs(1), 0);
+    auto& vfs = tb.vfs();
+    auto specNode = [&](int off) {
+        return vfs.resolveNode(static_cast<int16_t>(mem.read16(at(off))), static_cast<int32_t>(mem.read32(at(off + 2))),
+                               mem.readPString(at(off + 6)));
+    };
+    MacVFS::VfsNode* na = specNode(SA);
+    MacVFS::VfsNode* nb = specNode(SB);
+    ASSERT_NE(na, nullptr);
+    ASSERT_NE(nb, nullptr);
+    int32_t idA = na->id, idB = nb->id;
+    na->dataFork = {'A', 'A', 'A', 'A'};
+    nb->dataFork = {'B', 'B', 'B', 'B', 'B', 'B'};
+    nb->resFork = {1, 2, 3};
+    tb.postKeyDown('k', 40, 0);
+    for (int f = 0; f < 3; ++f) tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+
+    EXPECT_EQ(rs(2), 0);                                   // FSpExchangeFiles
+    const auto* a2 = vfs.findNodeById(idA);
+    const auto* b2 = vfs.findNodeById(idB);
+    ASSERT_NE(a2, nullptr);
+    ASSERT_NE(b2, nullptr);
+    EXPECT_EQ(std::string(a2->dataFork.begin(), a2->dataFork.end()), "BBBBBB"); // data moved...
+    EXPECT_EQ(a2->resFork.size(), 3u);
+    EXPECT_EQ(std::string(b2->dataFork.begin(), b2->dataFork.end()), "AAAA");
+    EXPECT_EQ(a2->name, "Exch Alpha 2");                   // ...catalog ID stayed with the (renamed) name
+    EXPECT_EQ(rs(3), 0);
+    EXPECT_EQ(mem.read32(at(FI + 4)), fourCC("ttxt"));
+    EXPECT_EQ(rs(4), 0);
+    EXPECT_EQ(a2->fileType, fourCC("PREF"));               // FSpSetFInfo
+    EXPECT_EQ(rs(5), 0);
+    EXPECT_EQ(rs(6), -45);                                 // fLckdErr: rename locked file
+    EXPECT_EQ(rs(7), -45);                                 // fLckdErr: delete locked file
+    EXPECT_EQ(rs(8), 0);
+    EXPECT_EQ(rs(9), 0);
+    EXPECT_FALSE(a2->locked);
+    EXPECT_EQ(rs(10), 0);
+    int32_t subId = static_cast<int32_t>(mem.read32(at(DIRID)));
+    EXPECT_GT(subId, 0);
+    EXPECT_EQ(rs(11), 0);                                  // FSpCatMove
+    EXPECT_EQ(b2->parentId, subId);
+    EXPECT_EQ(rs(12), -43);                                // fnfErr: no "Exch Beta" left in the old folder
+    EXPECT_GT(static_cast<int16_t>(mem.read16(at(RREF))), 0); // FSpOpenResFile on the new resource file
+    EXPECT_EQ(rs(13), 0);                                  // exchanging a file with itself is a no-op
+    EXPECT_EQ(rs(14), -1302);                              // notAFileErr: can't exchange with a folder
+    EXPECT_EQ(rs(15), 0);                                  // FSpDelete
+    EXPECT_EQ(specNode(SC), nullptr);
 
     tb.postKeyDown('q', 12, 0);
     for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);

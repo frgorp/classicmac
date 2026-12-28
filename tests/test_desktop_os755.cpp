@@ -4539,5 +4539,274 @@ TEST_F(DesktopOS755Fixture, GeneralControlsMenuBlinkingCaretRateAndStartupLaunch
     EXPECT_EQ(desktop.caretBlinkRate(), 2);
 }
 
+TEST_F(DesktopOS755Fixture, PageSetupPrintDialogAndPrintMonitorSpoolQueue) {
+    desktop.setHiResMode(true);
+
+    // Open SimpleText (Apple menu item 7) with a ~3 page document
+    desktop.onMouseDown(10, 8, false, false, false);
+    desktop.onMouseDown(20, 21 + 16 * 6 + 9 + 4, false, false, false);
+    desktop.onMouseUp(20, 21 + 16 * 6 + 9 + 4);
+    ASSERT_EQ(desktop.activeWindow()->kind, DeskWinKind::TeachText);
+    std::string doc;
+    for (int i = 0; i < 120; ++i) doc += "Line " + std::to_string(i + 1) + " of the quarterly report\n";
+    desktop.setSimpleTextDocument(doc);
+
+    // 1. File -> Page Setup... (item 16: 13 regular items + 3 separators above it)
+    int psY = 21 + 13 * 16 + 3 * 9 + 8;
+    desktop.onMouseDown(48, 10, false, false, false);
+    desktop.onMouseDown(60, psY, false, false, false);
+    desktop.onMouseUp(60, psY);
+    const DeskWindow* ps = desktop.activeWindow();
+    ASSERT_NE(ps, nullptr);
+    ASSERT_EQ(ps->kind, DeskWinKind::PageSetupDialog);
+    int pl = ps->rect.left, pt = ps->rect.top, pw = ps->rect.width(), ph = ps->rect.height();
+    auto clickAt = [&](int x, int y) { desktop.onMouseDown(x, y, false, false, false); desktop.onMouseUp(x, y); };
+    clickAt(pl + 40, pt + 46 + 18 + 5);   // A4
+    clickAt(pl + 310, pt + 76);           // Landscape
+    clickAt(pl + 151, pt + 113);          // Scale +
+    EXPECT_EQ(desktop.paperSize(), 1);
+    EXPECT_TRUE(desktop.pageLandscape());
+    EXPECT_EQ(desktop.printScale(), 125);
+    desktop.render();
+    clickAt(pl + pw - 52, pt + ph - 23);  // [OK]
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::TeachText);
+
+    // 2. Cmd+P -> Print dialog: 2 copies, pages 1..2 of 3
+    desktop.onKeyDown('p', 0x23, false, true);
+    const DeskWindow* pd = desktop.activeWindow();
+    ASSERT_NE(pd, nullptr);
+    ASSERT_EQ(pd->kind, DeskWinKind::PrintDialog);
+    int dl = pd->rect.left, dt = pd->rect.top, dw = pd->rect.width(), dh = pd->rect.height();
+    clickAt(dl + 80 + 46 + 9, dt + 60);   // Copies +
+    EXPECT_EQ(desktop.printCopies(), 2);
+    clickAt(dl + 80, dt + 104);           // "From" radio
+    EXPECT_FALSE(desktop.printAllPages());
+    EXPECT_EQ(desktop.printToPage(), 3);
+    clickAt(dl + 218 + 9, dt + 104);      // To -
+    EXPECT_EQ(desktop.printToPage(), 2);
+    desktop.render();
+    clickAt(dl + dw - 52, dt + dh - 23);  // [Print]
+
+    // 3. PrintMonitor spools the job in the background with live progress
+    const DeskWindow* pm = desktop.activeWindow();
+    ASSERT_NE(pm, nullptr);
+    EXPECT_EQ(pm->kind, DeskWinKind::PrintMonitor);
+    EXPECT_EQ(pm->title, "PrintMonitor");
+    ASSERT_EQ(desktop.printQueue().size(), 1u);
+    const PrintJobInfo& job = desktop.printQueue()[0];
+    EXPECT_EQ(job.source, "SimpleText");
+    EXPECT_EQ(job.pages, 2);
+    EXPECT_EQ(job.copies, 2);
+    EXPECT_EQ(job.totalSheets, 4);
+    EXPECT_FALSE(job.docName.empty());
+    for (int i = 0; i < 2 * MacDesktop::kTicksPerPrintedSheet + 5; ++i) desktop.tick();
+    EXPECT_EQ(desktop.printQueue()[0].sheetsDone, 2);
+    desktop.render();
+    for (int i = 0; i < 4 * MacDesktop::kTicksPerPrintedSheet; ++i) desktop.tick();
+    EXPECT_TRUE(desktop.printQueue().empty());
+    EXPECT_EQ(desktop.printJobsCompleted(), 1);
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, PrintMonitorMultipleJobsAndCancelPrinting) {
+    desktop.setHiResMode(true);
+
+    // Nothing printable in the Finder: Cmd+P only beeps
+    int beeps = 0;
+    desktop.onBeep = [&]() { ++beeps; };
+    desktop.onKeyDown('p', 0x23, false, true);
+    EXPECT_TRUE(desktop.printQueue().empty());
+    EXPECT_GT(beeps, 0);
+
+    // Job 1: MacPaint (Launcher -> Applications -> MacPaint), Return = Print
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    int lnchY = 21 + 20 * 16 + 5 * 9 + 8;
+    desktop.onMouseDown(40, lnchY, false, false, false);
+    desktop.onMouseUp(40, lnchY);
+    const DeskWindow* lw = desktop.activeWindow();
+    ASSERT_EQ(lw->kind, DeskWinKind::Launcher);
+    int lx = lw->rect.left + 16 + 228 + 50, ly = lw->rect.top + 44 + 40;
+    desktop.onMouseDown(lx, ly, false, false, false);
+    desktop.onMouseUp(lx, ly);
+    ASSERT_EQ(desktop.activeWindow()->kind, DeskWinKind::MacPaint);
+    desktop.onKeyDown('p', 0x23, false, true);
+    ASSERT_EQ(desktop.activeWindow()->kind, DeskWinKind::PrintDialog);
+    desktop.onKeyDown('\r', 0x24, false, false);
+    ASSERT_EQ(desktop.printQueue().size(), 1u);
+    EXPECT_EQ(desktop.printQueue()[0].source, "MacPaint");
+
+    // Job 2: Note Pad (Apple menu item 4) to a PostScript File
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    int npY = 21 + 3 * 16 + 1 * 9 + 8;
+    desktop.onMouseDown(40, npY, false, false, false);
+    desktop.onMouseUp(40, npY);
+    ASSERT_EQ(desktop.activeWindow()->kind, DeskWinKind::NotePad);
+    desktop.onKeyDown('p', 0x23, false, true);
+    const DeskWindow* pd = desktop.activeWindow();
+    ASSERT_EQ(pd->kind, DeskWinKind::PrintDialog);
+    int dx = pd->rect.left + 200, dy = pd->rect.top + 132;
+    desktop.onMouseDown(dx, dy, false, false, false); // "PostScript File"
+    desktop.onMouseUp(dx, dy);
+    EXPECT_TRUE(desktop.printToFile());
+    desktop.onKeyDown('\r', 0x24, false, false);
+    ASSERT_EQ(desktop.printQueue().size(), 2u);
+    EXPECT_TRUE(desktop.printQueue()[1].toFile);
+
+    // Job 3: SimpleText
+    desktop.onMouseDown(10, 8, false, false, false);
+    desktop.onMouseDown(20, 21 + 16 * 6 + 9 + 4, false, false, false);
+    desktop.onMouseUp(20, 21 + 16 * 6 + 9 + 4);
+    ASSERT_EQ(desktop.activeWindow()->kind, DeskWinKind::TeachText);
+    desktop.onKeyDown('p', 0x23, false, true);
+    ASSERT_EQ(desktop.activeWindow()->kind, DeskWinKind::PrintDialog);
+    desktop.onKeyDown('\r', 0x24, false, false);
+    ASSERT_EQ(desktop.printQueue().size(), 3u);
+    EXPECT_EQ(desktop.printQueue()[2].source, "SimpleText");
+    const DeskWindow* pm = desktop.activeWindow();
+    ASSERT_EQ(pm->kind, DeskWinKind::PrintMonitor);
+    desktop.render(); // Waiting list shows 2 queued documents
+
+    // [Cancel Printing] removes only the active MacPaint job
+    int cx = pm->rect.left + 80, cy = pm->rect.top + 123;
+    desktop.onMouseDown(cx, cy, false, false, false);
+    desktop.onMouseUp(cx, cy);
+    ASSERT_EQ(desktop.printQueue().size(), 2u);
+    EXPECT_EQ(desktop.printJobsCancelled(), 1);
+    EXPECT_EQ(desktop.printQueue()[0].source, "Note Pad");
+
+    // Let the spooler finish: the PostScript job saves "Note Pad.ps" on Macintosh HD
+    for (int i = 0; i < 20000 && !desktop.printQueue().empty(); ++i) desktop.tick();
+    EXPECT_TRUE(desktop.printQueue().empty());
+    EXPECT_EQ(desktop.printJobsCompleted(), 2);
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    bool psFound = false;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "Note Pad.ps") psFound = true;
+    }
+    EXPECT_TRUE(psFound);
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, MouseDoubleClickSpeedKeyboardRepeatAndConfigPersistence) {
+    desktop.setHiResMode(true);
+
+    // Control Panels -> General -> [Mouse & Keys...]
+    desktop.onMouseDown(16, 10, false, false, false);
+    int cpY = 21 + 7 * 16 + 2 * 9 + 8;
+    desktop.onMouseDown(24, cpY, false, false, false);
+    desktop.onMouseUp(24, cpY);
+    const DeskWindow* cp = desktop.activeWindow();
+    ASSERT_EQ(cp->kind, DeskWinKind::ControlPanel);
+    int bx = cp->rect.left + 360, by = cp->rect.top + 305;
+    desktop.onMouseDown(bx, by, false, false, false);
+    desktop.onMouseUp(bx, by);
+    const DeskWindow* mk = desktop.activeWindow();
+    ASSERT_NE(mk, nullptr);
+    ASSERT_EQ(mk->kind, DeskWinKind::MouseKeyboardCP);
+    EXPECT_FALSE(desktop.showLauncherAtStartup()); // Button click did not hit the checkbox
+    int ml = mk->rect.left, mt = mk->rect.top;
+    auto click = [&](int x, int y) { desktop.onMouseDown(ml + x, mt + y, false, false, false); desktop.onMouseUp(ml + x, mt + y); };
+
+    // 1. Double-Click Speed changes the live double-click threshold
+    EXPECT_EQ(desktop.doubleClickTicks(), 30);
+    click(187, 57); // Fast
+    EXPECT_EQ(desktop.doubleClickSpeed(), 2);
+    EXPECT_EQ(desktop.doubleClickTicks(), 18);
+    click(300, 70);
+    click(300, 70);
+    EXPECT_EQ(desktop.doubleClickTestCount(), 1);
+    desktop.render(); // "Double-click!" flash
+    click(300, 70);
+    for (int i = 0; i < 20; ++i) desktop.tick();
+    click(300, 70);
+    EXPECT_EQ(desktop.doubleClickTestCount(), 1); // 20 ticks is too slow for Fast
+    click(47, 57); // Slow (48 ticks)
+    EXPECT_EQ(desktop.doubleClickTicks(), 48);
+    click(300, 70);
+    for (int i = 0; i < 20; ++i) desktop.tick();
+    click(300, 70);
+    EXPECT_EQ(desktop.doubleClickTestCount(), 2);
+    EXPECT_FALSE(desktop.registerClickAndCheckDouble(100, 100));
+    EXPECT_FALSE(desktop.registerClickAndCheckDouble(140, 100)); // Moved too far
+    EXPECT_TRUE(desktop.registerClickAndCheckDouble(141, 101));
+
+    // 2. Keyboard: Key Repeat Rate + Delay Until Repeat, and the live test field
+    click(187, 175); // Fast repeat
+    EXPECT_EQ(desktop.keyRepeatRate(), 2);
+    EXPECT_EQ(desktop.keyRepeatIntervalMs(), 33);
+    click(187, 219); // Short delay
+    EXPECT_EQ(desktop.keyRepeatDelay(), 2);
+    EXPECT_EQ(desktop.keyRepeatDelayMs(), 250);
+    click(47, 219);  // Long delay
+    EXPECT_EQ(desktop.keyRepeatDelayMs(), 750);
+    for (char c : std::string("hello")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    desktop.onKeyDown(8, 0x33, false, false);
+    EXPECT_EQ(desktop.keyboardTestText(), "hell");
+    desktop.render();
+
+    // 3. classicmac.ini [input] round-trip
+    EmulatorConfig cfg;
+    EXPECT_EQ(cfg.double_click_speed, 1);
+    cfg.double_click_speed = desktop.doubleClickSpeed();
+    cfg.key_repeat_rate = desktop.keyRepeatRate();
+    cfg.key_repeat_delay = desktop.keyRepeatDelay();
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[input]"), std::string::npos);
+    EXPECT_NE(ini.find("double_click_speed = slow"), std::string::npos);
+    EXPECT_NE(ini.find("key_repeat_rate = fast"), std::string::npos);
+    EXPECT_NE(ini.find("key_repeat_delay = long"), std::string::npos);
+    EmulatorConfig loaded;
+    ASSERT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.double_click_speed, 0);
+    EXPECT_EQ(loaded.key_repeat_rate, 2);
+    EXPECT_EQ(loaded.key_repeat_delay, 0);
+    EmulatorConfig nums;
+    ASSERT_TRUE(nums.parseString("[input]\ndouble_click_speed = 2\nkey_repeat_rate = 9\nkey_repeat_delay = bogus\n"));
+    EXPECT_EQ(nums.double_click_speed, 2);
+    EXPECT_EQ(nums.key_repeat_rate, 2);
+    EXPECT_EQ(nums.key_repeat_delay, 1);
+    desktop.reset(true);
+    EXPECT_EQ(desktop.doubleClickSpeed(), 0); // Settings survive restart
+}
+
+TEST_F(DesktopOS755Fixture, EmbeddedMacWebToggleImagesCmdShiftI) {
+    desktop.setHiResMode(true);
+    int sh = qd.screenHeight();
+    desktop.onMouseDown(4 + 3 * 48 + 16, sh - 15, false, false, false);
+    desktop.onMouseUp(4 + 3 * 48 + 16, sh - 15);
+    const DeskWindow* wb = desktop.activeWindow();
+    ASSERT_NE(wb, nullptr);
+    ASSERT_EQ(wb->kind, DeskWinKind::WebBrowser);
+    EXPECT_TRUE(desktop.isWebLoadImages());
+
+    tb.webEngine().loadHtml("https://classic.test/gallery",
+        "<html><head><title>Gallery</title></head><body><h1>Photos</h1>"
+        "<img src='https://classic.test/photo.png' alt='Sunset photo' width='200' height='120'></body></html>");
+    desktop.render();
+
+    // Cmd+Shift+I -> Text-Only mode (images off)
+    desktop.onKeyDown('i', 0x22, true, true);
+    EXPECT_FALSE(desktop.isWebLoadImages());
+    EXPECT_FALSE(tb.webEngine().loadImages());
+    desktop.render();
+
+    // [Img] toolbar toggle (lx=463, ly=11) turns images back on
+    desktop.onMouseDown(wb->rect.left + 463, wb->rect.top + 11, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 463, wb->rect.top + 11);
+    EXPECT_TRUE(desktop.isWebLoadImages());
+    EXPECT_TRUE(tb.webEngine().loadImages());
+
+    // Plain Cmd+I still opens Page Info in a new tab
+    int tabs = desktop.webTabCount();
+    desktop.onKeyDown('i', 0x22, false, true);
+    EXPECT_EQ(desktop.webTabCount(), tabs + 1);
+    desktop.render();
+}
+
 } // namespace
 } // namespace mac

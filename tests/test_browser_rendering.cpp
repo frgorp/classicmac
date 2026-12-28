@@ -4370,3 +4370,205 @@ TEST_F(BrowserRenderingFixture, TextOnlyModeAltBoxesAndBookmarksHtmlExport) {
     EXPECT_NE(bm.find(">https://www.macintoshrepository.org/</A>"), std::string::npos) << bm;
     EXPECT_NE(bm.find("<DL><p>"), std::string::npos);
 }
+
+// =========================================================================
+// Sprint 15: CSS Color 4 + border-image + calc(var()), AES-GCM, Worker, DOM Range/Selection, storage inspector
+// =========================================================================
+TEST_F(BrowserRenderingFixture, CssColor4OklchOklabModernRgbHslBorderImageAndCalcVar) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s15-color",
+        "<!DOCTYPE html><html><head><style>"
+        ":root { --gap: 7px; }"
+        "body { margin:0; padding:0; background:#ffffff; } .a { position:absolute; top:10px; width:40px; height:30px; }"
+        ".c1 { left:10px; background: oklch(62.8% 0.2577 29.23); }"
+        ".c2 { left:60px; background: oklab(0.5198 -0.1403 0.1077); }"
+        ".c3 { left:110px; background: rgb(0 0 255 / 50%); }"
+        ".c4 { left:160px; background: hsl(120deg 100% 25%); }"
+        ".c5 { left:210px; background: lab(54.29 80.81 69.89); }"
+        ".c6 { left:260px; background: oklch(70% 0.1 200 / 1); }"
+        ".cv { position:absolute; left:10px; top:60px; height:20px; background:#000000; width: calc(var(--gap) * 2 + 10px); }"
+        ".bi { position:absolute; left:10px; top:100px; width:100px; height:40px; border:10px solid;"
+        "  border-image: linear-gradient(to right, #ff0000, #0000ff) 1; }"
+        "</style></head><body>"
+        "<div class='a c1'></div><div class='a c2'></div><div class='a c3'></div><div class='a c4'></div>"
+        "<div class='a c5'></div><div class='a c6'></div><div class='cv'></div><div class='bi'></div>"
+        "<div id='inl' style='position:absolute; left:310px; top:10px; width:40px; height:30px; background: hsl(240 100% 50%)'></div>"
+        "</body></html>", false);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 20, 20, 30, 30, 255, 0, 0, 8));       // oklch red
+    EXPECT_TRUE(hasRGBNear(qd, 70, 20, 80, 30, 0, 128, 0, 8));       // oklab green
+    EXPECT_TRUE(hasRGBNear(qd, 120, 20, 130, 30, 127, 127, 255, 10)); // rgb(... / 50%) over white
+    EXPECT_TRUE(hasRGBNear(qd, 170, 20, 180, 30, 0, 128, 0, 4));     // space-separated hsl
+    EXPECT_TRUE(hasRGBNear(qd, 220, 20, 230, 30, 255, 0, 0, 12));    // CIE lab red
+    EXPECT_TRUE(hasRGBNear(qd, 270, 20, 280, 30, 64, 177, 183, 8));  // oklch teal
+    EXPECT_TRUE(hasRGBNear(qd, 320, 20, 340, 30, 0, 0, 255, 4));     // inline hsl(240 100% 50%)
+    // calc(var(--gap) * 2 + 10px) = 24px
+    EXPECT_LT(readRGB(qd, 32, 70).r, 30);
+    EXPECT_GT(readRGB(qd, 36, 70).r, 220);
+    // border-image gradient ring: red on the left edge, blue on the right edge, interior untouched
+    EXPECT_TRUE(hasRGBNear(qd, 11, 110, 18, 130, 0xff, 0x00, 0x00, 40));
+    EXPECT_TRUE(hasRGBNear(qd, 122, 110, 129, 130, 0x00, 0x00, 0xff, 40));
+    auto topMid = readRGB(qd, 70, 104);
+    EXPECT_GT(topMid.r, 60);
+    EXPECT_GT(topMid.b, 60);
+    EXPECT_LT(topMid.g, 40);
+    EXPECT_FALSE(hasRGBNear(qd, 25, 115, 115, 135, 0xfd, 0x01, 0x00, 30));
+    EXPECT_EQ(countNonWhiteRGB(qd, 25, 115, 115, 135), 0);
+}
+
+TEST_F(BrowserRenderingFixture, CryptoSubtleAesGcmNistVectorsAndTamperRejection) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s15-aes",
+        "<!DOCTYPE html><html><body><script>\n"
+        "function hex(buf) { return Array.prototype.map.call(new Uint8Array(buf), function(b) { return (b < 16 ? '0' : '') + b.toString(16); }).join(''); }\n"
+        "function fromHex(h) { var u = new Uint8Array(h.length / 2); for (var i = 0; i < u.length; i++) u[i] = parseInt(h.substr(i * 2, 2), 16); return u; }\n"
+        "window.r = {};\n"
+        "var P = fromHex('d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39');\n"
+        "var A = fromHex('feedfacedeadbeeffeedfacedeadbeefabaddad2'), IV = fromHex('cafebabefacedbaddecaf888');\n"
+        "function enc(tag, keyHex, iv, pt, aad) {\n"
+        "  return crypto.subtle.importKey('raw', fromHex(keyHex), 'AES-GCM', false, ['encrypt', 'decrypt']).then(function(k) {\n"
+        "    var alg = { name: 'AES-GCM', iv: iv }; if (aad) alg.additionalData = aad;\n"
+        "    return crypto.subtle.encrypt(alg, k, pt).then(function(ct) {\n"
+        "      window.r[tag] = hex(ct);\n"
+        "      return crypto.subtle.decrypt(alg, k, ct).then(function(back) { window.r[tag + '_rt'] = (hex(back) === hex(pt));\n"
+        "        var bad = new Uint8Array(ct); bad[0] ^= 1;\n"
+        "        return crypto.subtle.decrypt(alg, k, bad).then(function() { window.r[tag + '_tamper'] = 'accepted'; }, function(e) { window.r[tag + '_tamper'] = e.name; });\n"
+        "      });\n"
+        "    });\n"
+        "  });\n"
+        "}\n"
+        "enc('tc2', '00000000000000000000000000000000', new Uint8Array(12), new Uint8Array(16));\n"
+        "enc('tc4', 'feffe9928665731c6d6a8f9467308308', IV, P, A);\n"
+        "enc('tc14', '0000000000000000000000000000000000000000000000000000000000000000', new Uint8Array(12), new Uint8Array(16));\n"
+        "enc('tc16', 'feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308', IV, P, A);\n"
+        "crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']).then(function(k) {\n"
+        "  var iv = crypto.getRandomValues(new Uint8Array(12)), msg = new TextEncoder().encode('System 7.5.5');\n"
+        "  return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv, tagLength: 96 }, k, msg).then(function(ct) {\n"
+        "    window.r.genLen = ct.byteLength;\n"
+        "    return crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv, tagLength: 96 }, k, ct);\n"
+        "  }).then(function(pt) { window.r.gen = new TextDecoder().decode(pt);\n"
+        "    return crypto.subtle.exportKey('raw', k); }).then(function(raw) { window.r.genKeyLen = raw.byteLength; });\n"
+        "});\n"
+        "crypto.subtle.importKey('raw', new Uint8Array(15), 'AES-GCM', false, ['encrypt']).catch(function(e) { window.r.badKey = e.name; });\n"
+        "</script></body></html>", true);
+    for (int i = 0; i < 5 && web.evalConsole("window.r.genKeyLen !== undefined && window.r.tc16_tamper !== undefined") != "true"; ++i) web.poll();
+    EXPECT_EQ(web.evalConsole("r.tc2"), "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf");
+    EXPECT_EQ(web.evalConsole("r.tc4"),
+              "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"
+              "5bc94fbc3221a5db94fae95ae7121a47");
+    EXPECT_EQ(web.evalConsole("r.tc14"), "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919");
+    EXPECT_EQ(web.evalConsole("r.tc16"),
+              "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662"
+              "76fc6ece0f4e1768cddf8853bb2d551b");
+    for (const char* tc : {"tc2", "tc4", "tc14", "tc16"}) {
+        EXPECT_EQ(web.evalConsole(std::string("r.") + tc + "_rt"), "true") << tc;
+        EXPECT_EQ(web.evalConsole(std::string("r.") + tc + "_tamper"), "OperationError") << tc;
+    }
+    EXPECT_EQ(web.evalConsole("r.gen"), "System 7.5.5");
+    EXPECT_EQ(web.evalConsole("r.genLen"), "24");
+    EXPECT_EQ(web.evalConsole("r.genKeyLen"), "32");
+    EXPECT_EQ(web.evalConsole("r.badKey"), "DataError");
+}
+
+TEST_F(BrowserRenderingFixture, WorkerBlobAndDataUrlPostMessageErrorsAndTerminate) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s15-worker",
+        "<!DOCTYPE html><html><body><script>\n"
+        "var code = \"var count = 0; self.onmessage = function(e) { count++;\" +\n"
+        "  \" if (e.data.cmd === 'square') postMessage({ result: e.data.n * e.data.n, count: count });\" +\n"
+        "  \" else if (e.data.cmd === 'boom') { throw new Error('kaboom'); } };\" +\n"
+        "  \" postMessage({ ready: true, name: self.name });\";\n"
+        "var url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));\n"
+        "var w = new Worker(url, { name: 'calc' });\n"
+        "window.wlog = [];\n"
+        "w.onmessage = function(e) { window.wlog.push(JSON.stringify(e.data)); };\n"
+        "w.onerror = function(e) { window.wlog.push('error:' + e.message); };\n"
+        "w.postMessage({ cmd: 'square', n: 7 });\n"
+        "w.postMessage({ cmd: 'boom' });\n"
+        "w.postMessage({ cmd: 'square', n: 9 });\n"
+        "var w2 = new Worker('data:text/javascript,' + encodeURIComponent(\"onmessage = function(e) { postMessage(e.data.toUpperCase()); };\"));\n"
+        "window.w2log = [];\n"
+        "w2.onmessage = function(e) { window.w2log.push(e.data); w2.terminate(); w2.postMessage('again'); };\n"
+        "w2.postMessage('classic mac');\n"
+        "var w3 = new Worker('data:text/javascript,' + encodeURIComponent(\"importScripts('data:text/javascript,' + encodeURIComponent('var helper = function(x) { return x + 1; };')); onmessage = function(e) { postMessage(helper(e.data)); };\"));\n"
+        "w3.onmessage = function(e) { window.w3 = e.data; };\n"
+        "w3.postMessage(41);\n"
+        "window.typeOk = (typeof Worker) + ':' + (typeof w.terminate);\n"
+        "</script></body></html>", true);
+    for (int i = 0; i < 5 && web.evalConsole("window.wlog.length >= 4") != "true"; ++i) web.poll();
+    EXPECT_EQ(web.evalConsole("window.wlog.join('|')"),
+              "{\"ready\":true,\"name\":\"calc\"}|{\"result\":49,\"count\":1}|error:Uncaught Error: kaboom|{\"result\":81,\"count\":3}");
+    EXPECT_EQ(web.evalConsole("window.w2log.join('|')"), "CLASSIC MAC");
+    EXPECT_EQ(web.evalConsole("window.w3"), "42");
+    EXPECT_NE(web.evalConsole("typeof window.onmessage"), "function");
+    EXPECT_EQ(web.evalConsole("window.typeOk"), "function:function");
+}
+
+TEST_F(BrowserRenderingFixture, DomRangeCloneExtractAndWindowSelection) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s15-range",
+        "<!DOCTYPE html><html><body><div id='host'></div><p>Page text for native selection.</p><script>\n"
+        "var host = document.getElementById('host');\n"
+        "var p = document.createElement('p');\n"
+        "var t1 = document.createTextNode('Hello ');\n"
+        "var b = document.createElement('b'); var t2 = document.createTextNode('brave'); b.appendChild(t2);\n"
+        "var t3 = document.createTextNode(' new world');\n"
+        "p.appendChild(t1); p.appendChild(b); p.appendChild(t3);\n"
+        "host.appendChild(p);\n"
+        "var r = document.createRange();\n"
+        "r.setStart(t1, 2); r.setEnd(t3, 4);\n"
+        "window.rs = r.toString() + '|' + r.collapsed + '|' + (r.commonAncestorContainer === p);\n"
+        "var d = document.createElement('div'); d.appendChild(r.cloneContents());\n"
+        "window.rc = d.childNodes.length + ':' + d.childNodes[1].tagName + ':' + d.innerHTML;\n"
+        "var r2 = document.createRange(); r2.selectNodeContents(b);\n"
+        "window.r2 = r2.toString() + '|' + r2.startOffset + '-' + r2.endOffset + '|' + r.compareBoundaryPoints(Range.START_TO_START, r2);\n"
+        "var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);\n"
+        "window.sel = sel.rangeCount + '|' + sel.toString() + '|' + sel.type + '|' + (sel.anchorNode === t1) + '|' + sel.containsNode(b, false) + '|' + (document.getSelection() === sel);\n"
+        "var frag = r.extractContents();\n"
+        "window.after = p.innerHTML + '|' + r.collapsed + '|' + frag.childNodes.length;\n"
+        "var r3 = document.createRange(); r3.setStart(t1, 2); r3.collapse(true); var em = document.createElement('em'); em.textContent = '!'; r3.insertNode(em);\n"
+        "window.ins = p.innerHTML;\n"
+        "sel.removeAllRanges();\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.rs"), "llo brave new|false|true");
+    EXPECT_EQ(web.evalConsole("window.rc"), "3:B:llo <b>brave</b> new");
+    EXPECT_EQ(web.evalConsole("window.r2"), "brave|0-1|-1");
+    EXPECT_EQ(web.evalConsole("window.sel"), "1|llo brave new|Range|true|true|true");
+    EXPECT_EQ(web.evalConsole("window.after"), "He world|true|3");
+    EXPECT_EQ(web.evalConsole("window.ins"), "He<em>!</em> world");
+    web.render(vp, false);
+    web.selectAllText();
+    std::string all = web.selectedText();
+    EXPECT_NE(all.find("He! world"), std::string::npos) << all;   // DOM edits re-rendered
+    EXPECT_EQ(all.find("brave"), std::string::npos) << all;
+    // With no JS ranges, getSelection() reflects the user's native text selection
+    EXPECT_EQ(web.evalConsole("getSelection().toString().indexOf('Page text for native selection') >= 0"), "true");
+    EXPECT_EQ(web.evalConsole("getSelection().type"), "Range");
+}
+
+TEST_F(BrowserRenderingFixture, StorageInspectorCookiesLocalSessionAndIndexedDb) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://store.classic.example/page",
+        "<!DOCTYPE html><html><body><script>\n"
+        "localStorage.setItem('theme', 'platinum'); localStorage.setItem('fontSize', '12');\n"
+        "sessionStorage.setItem('tab', 'three');\n"
+        "document.cookie = 'sid=abc123; path=/';\n"
+        "indexedDB.open('inspect-db', 1).onupgradeneeded = function(e) { e.target.result.createObjectStore('notes'); };\n"
+        "</script></body></html>", true);
+    web.poll();
+    std::string html = web.buildStorageInspectorHtml();
+    for (const char* want : {"Cookies &amp; Storage", "https://store.classic.example", "Local Storage (2)", "theme", "platinum",
+                             "fontSize", "Session Storage (1)", "three", "sid", "abc123", "IndexedDB (1)", "inspect-db"}) {
+        EXPECT_NE(html.find(want), std::string::npos) << want << " missing in inspector";
+    }
+    // about:storage renders the inspector for the page that was open
+    web.navigate("about:storage", true);
+    for (int i = 0; i < 20 && web.isLoading(); ++i) web.poll();
+    EXPECT_EQ(web.pageTitle(), "Cookies & Storage");
+    web.render(vp, false);
+    web.selectAllText();
+    std::string sel = web.selectedText();
+    EXPECT_NE(sel.find("platinum"), std::string::npos) << sel;
+    EXPECT_NE(sel.find("abc123"), std::string::npos) << sel;
+}

@@ -3903,12 +3903,26 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         }
     });
     reg("KillPoly",   [](PPCToolbox& tb) { tb.mem_.disposeHandle(tb.argU32(0)); });
-    reg("FramePoly",  [](PPCToolbox& tb) { tb.qd_.framePoly(tb.argU32(0)); });
-    reg("PaintPoly",  [](PPCToolbox& tb) { tb.qd_.paintPoly(tb.argU32(0)); });
-    reg("ErasePoly",  [](PPCToolbox& tb) { tb.qd_.erasePoly(tb.argU32(0)); });
-    reg("InvertPoly", [](PPCToolbox& tb) { tb.qd_.invertPoly(tb.argU32(0)); });
+    // Polygons: spooled into an open picture (0x0070..0x0074) like StdPoly, else drawn directly
+    reg("FramePoly",  [](PPCToolbox& tb) {
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordPoly(ColorQD::kQDGrafFrame, tb.argU32(0)); return; }
+        tb.qd_.framePoly(tb.argU32(0));
+    });
+    reg("PaintPoly",  [](PPCToolbox& tb) {
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordPoly(ColorQD::kQDGrafPaint, tb.argU32(0)); return; }
+        tb.qd_.paintPoly(tb.argU32(0));
+    });
+    reg("ErasePoly",  [](PPCToolbox& tb) {
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordPoly(ColorQD::kQDGrafErase, tb.argU32(0)); return; }
+        tb.qd_.erasePoly(tb.argU32(0));
+    });
+    reg("InvertPoly", [](PPCToolbox& tb) {
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordPoly(ColorQD::kQDGrafInvert, tb.argU32(0)); return; }
+        tb.qd_.invertPoly(tb.argU32(0));
+    });
     reg("FillPoly",   [](PPCToolbox& tb) {
         Pattern p{}; tb.mem_.readBytes(tb.argU32(1), p.data(), 8);
+        if (tb.cqd_.isRecordingPicture()) { tb.cqd_.picRecordPoly(ColorQD::kQDGrafFill, tb.argU32(0), &p); return; }
         tb.qd_.fillPoly(tb.argU32(0), p);
     });
 
@@ -4156,13 +4170,18 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         }
     });
     reg("OpenPicture", [](PPCToolbox& tb) {
-        tb.retU32(tb.cqd_.openPicture(tb.mem_.readRect(tb.argU32(0))));
+        uint32_t h = tb.cqd_.openPicture(tb.mem_.readRect(tb.argU32(0)));
+        if (tb.currentPort_) tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
+        tb.retU32(h);
     });
     reg("OpenCPicture", [](PPCToolbox& tb) {
-        tb.retU32(tb.cqd_.openCPicture(tb.argU32(0)));
+        uint32_t h = tb.cqd_.openCPicture(tb.argU32(0));
+        if (tb.currentPort_) tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
+        tb.retU32(h);
     });
     reg("ClosePicture", [](PPCToolbox& tb) {
         tb.cqd_.closePicture();
+        if (tb.currentPort_) tb.cqd_.syncPortFromQuickDraw(tb.currentPort_);
     });
     reg("KillPicture",  [](PPCToolbox& tb) { tb.mem_.disposeHandle(tb.argU32(0)); });
     reg("NewPixMap",    [](PPCToolbox& tb) { tb.retU32(tb.cqd_.newPixMap()); });
@@ -4400,6 +4419,91 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("RestoreFore",    [](PPCToolbox& tb) { tb.cqd_.restoreFore(tb.currentPort_, tb.argU32(0)); });
     reg("SaveBack",       [](PPCToolbox& tb) { tb.cqd_.saveBack(tb.currentPort_, tb.argU32(0)); });
     reg("RestoreBack",    [](PPCToolbox& tb) { tb.cqd_.restoreBack(tb.currentPort_, tb.argU32(0)); });
+    // Palette Manager animation, usage, sizing and device queries (PaletteDispatch parity with 68k)
+    reg("AnimateEntry",   [](PPCToolbox& tb) {
+        tb.cqd_.animateEntry(tb.argU32(0), tb.argI16(1), readMacRGB(tb.mem_, tb.argU32(2)));
+        tb.mem_.markDisplayDirty();
+        if (tb.mem_.indexedColorMode()) tb.mem_.markVramDirty();
+    });
+    reg("AnimatePalette", [](PPCToolbox& tb) {
+        tb.cqd_.animatePalette(tb.argU32(0), tb.argU32(1), tb.argI16(2), tb.argI16(3), tb.argI16(4));
+        tb.mem_.markDisplayDirty();
+        if (tb.mem_.indexedColorMode()) tb.mem_.markVramDirty();
+    });
+    reg("GetEntryUsage",  [](PPCToolbox& tb) {
+        int16_t usage = 0, tol = 0;
+        tb.cqd_.getEntryUsage(tb.argU32(0), tb.argI16(1), usage, tol);
+        if (uint32_t p = tb.argU32(2)) tb.mem_.write16(p, static_cast<uint16_t>(usage));
+        if (uint32_t p = tb.argU32(3)) tb.mem_.write16(p, static_cast<uint16_t>(tol));
+    });
+    reg("SetEntryUsage",  [](PPCToolbox& tb) { tb.cqd_.setEntryUsage(tb.argU32(0), tb.argI16(1), tb.argI16(2), tb.argI16(3)); });
+    reg("CopyPalette",    [](PPCToolbox& tb) {
+        tb.cqd_.copyPalette(tb.argU32(0), tb.argU32(1), tb.argI16(2), tb.argI16(3), tb.argI16(4));
+    });
+    reg("Entry2Index",    [](PPCToolbox& tb) {
+        int16_t entry = tb.argI16(0);
+        uint32_t pal = tb.cqd_.getPalette(tb.currentPort_);
+        tb.retU32(pal ? tb.cqd_.color2Index(tb.cqd_.getEntryColor(pal, entry))
+                      : static_cast<uint32_t>(std::max<int16_t>(0, entry)));
+    });
+    reg("ResizePalette",  [](PPCToolbox& tb) {
+        uint32_t pal = tb.argU32(0);
+        int16_t size = tb.argI16(1);
+        if (!pal || size < 0 || size > 4096) return;
+        uint32_t pp = tb.mem_.derefHandle(pal);
+        int16_t old = pp ? static_cast<int16_t>(tb.mem_.read16(pp)) : 0;
+        if (pp && tb.mem_.setHandleSize(pal, 16u + 16u * static_cast<uint32_t>(size))) {
+            pp = tb.mem_.derefHandle(pal);
+            for (int i = std::max<int>(0, old); i < size; ++i) tb.mem_.zeroBytes(pp + 16u + 16u * static_cast<uint32_t>(i), 16u);
+            tb.mem_.write16(pp, static_cast<uint16_t>(size));
+        }
+    });
+    reg("SetPaletteUpdates", [](PPCToolbox& tb) { if (uint32_t p = tb.argU32(0)) tb.paletteUpdates_[p] = tb.argI16(1); });
+    reg("GetPaletteUpdates", [](PPCToolbox& tb) {
+        auto it = tb.paletteUpdates_.find(tb.argU32(0));
+        tb.retI16(it != tb.paletteUpdates_.end() ? it->second : static_cast<int16_t>(0xE000)); // pmAllUpdates
+    });
+    reg("PMgrVersion",       [](PPCToolbox& tb) { tb.retI16(0x0202); });
+    reg("RestoreDeviceClut", [](PPCToolbox& tb) { tb.cqd_.restoreDeviceClut(tb.argU32(0)); });
+    // GetGray(device, const RGBColor* backGround, RGBColor* foreGround) -> Boolean
+    reg("GetGray", [](PPCToolbox& tb) {
+        uint32_t gdH = tb.argU32(0), backP = tb.argU32(1), foreP = tb.argU32(2);
+        if (!gdH) gdH = tb.cqd_.mainGDevice();
+        int depth = tb.qd_.colorMode() ? 8 : 1;
+        if (uint32_t gd = gdH ? tb.mem_.derefHandle(gdH) : 0u) {
+            if (uint32_t pm = tb.mem_.derefHandle(tb.mem_.read32(gd + 22u))) {
+                int ps = static_cast<int16_t>(tb.mem_.read16(pm + 32u));
+                if (ps > 0 && ps <= 32) depth = ps;
+            }
+        }
+        if (!foreP || !backP) { tb.retBool(false); return; }
+        MacRGB16 b = readMacRGB(tb.mem_, backP), f = readMacRGB(tb.mem_, foreP);
+        MacRGB16 mid{static_cast<uint16_t>((b.r + f.r) / 2), static_cast<uint16_t>((b.g + f.g) / 2),
+                     static_cast<uint16_t>((b.b + f.b) / 2)};
+        auto same = [](const MacRGB16& x, const MacRGB16& y) { return x.r == y.r && x.g == y.g && x.b == y.b; };
+        auto dist = [](const MacRGB16& x, const MacRGB16& y) {
+            double dr = double(x.r) - y.r, dg = double(x.g) - y.g, db = double(x.b) - y.b;
+            return dr * dr + dg * dg + db * db;
+        };
+        if (depth >= 16) { // direct devices can always show the exact midpoint
+            writeMacRGB(tb.mem_, foreP, mid);
+            tb.retBool(!same(mid, b) && !same(mid, f));
+            return;
+        }
+        MacRGB16 got{};
+        double best = -1.0;
+        int n = depth > 1 ? std::min(256, 1 << std::min(depth, 8)) : 2;
+        for (int i = 0; i < n; ++i) {
+            MacRGB16 c = depth > 1 ? tb.cqd_.index2Color(static_cast<uint32_t>(i))
+                                   : (i ? MacRGB16{0, 0, 0} : MacRGB16{0xFFFF, 0xFFFF, 0xFFFF});
+            if (same(c, b) || same(c, f)) continue;
+            double d = dist(c, mid);
+            if (best < 0 || d < best) { best = d; got = c; }
+        }
+        bool ok = best >= 0 && best < dist(mid, b) && best < dist(mid, f);
+        if (ok) writeMacRGB(tb.mem_, foreP, got);
+        tb.retBool(ok);
+    });
     reg("Random", [](PPCToolbox& tb) {
         uint32_t seed = tb.mem_.read32(lm::RndSeed);
         if (seed == 0u) seed = 1u;
@@ -4980,6 +5084,15 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     });
     reg("WebPrefersDarkMode", [](PPCToolbox& tb) {
         tb.retI32((tb.web_ && tb.web_->prefersDarkMode()) ? 1 : 0);
+    });
+    // Text-only browsing: Go -> Load Images (Cmd+Shift+I)
+    reg("WebSetLoadImages", [](PPCToolbox& tb) {
+        if (!tb.web_) return;
+        tb.web_->setLoadImages(tb.argBool(0));
+        tb.webNeedsRepaint_ = true;
+    });
+    reg("WebLoadImages", [](PPCToolbox& tb) {
+        tb.retI32((!tb.web_ || tb.web_->loadImages()) ? 1 : 0);
     });
     reg("WebFindInPage", [](PPCToolbox& tb) {
         if (!tb.web_) { tb.retI32(0); return; }
@@ -7961,6 +8074,113 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.retI16(0);
     });
     reg("SndSoundManagerVersion", [](PPCToolbox& tb) { tb.retU32(0x03208000u); }); // 3.2
+
+    // ---- SoundLib SoundConverter (Sound Manager 3.x): raw/twos/MAC3/MAC6/ima4 -> raw/twos PCM ----
+    // SoundComponentData = {flags@0, format@4, numChannels@8, sampleSize@10, sampleRate@12, sampleCount@16, buffer@20}
+    struct SCHelper {
+        enum : int16_t { kBadFormat = -206, kInvalidComponentID = -3000, kBadComponentSelector = static_cast<int16_t>(0x8002) };
+        static MacAudio::SoundFormat readFmt(PPCToolbox& tb, uint32_t p) {
+            MacAudio::SoundFormat f;
+            if (!p) return f;
+            f.format      = tb.mem_.read32(p + 4u);
+            f.numChannels = tb.mem_.read16(p + 8u);
+            f.sampleSize  = tb.mem_.read16(p + 10u);
+            f.sampleRate  = tb.mem_.read32(p + 12u);
+            if (f.format == fourCC("NONE")) f.format = fourCC("raw ");
+            if (f.sampleSize == 0) f.sampleSize = 8;
+            if (f.numChannels == 0) f.numChannels = 1;
+            return f;
+        }
+        static MacAudio::SoundConverterState* find(PPCToolbox& tb, uint32_t sc) {
+            auto it = tb.soundConverters_.find(sc);
+            return it == tb.soundConverters_.end() ? nullptr : &it->second;
+        }
+    };
+    reg("SoundConverterOpen", [](PPCToolbox& tb) {
+        uint32_t inP = tb.argU32(0), outP = tb.argU32(1), scPtr = tb.argU32(2);
+        MacAudio::SoundConverterState st;
+        st.in  = SCHelper::readFmt(tb, inP);
+        st.out = SCHelper::readFmt(tb, outP);
+        if (!inP || !outP || !MacAudio::soundConverterSupports(st.in, st.out)) {
+            if (scPtr) tb.mem_.write32(scPtr, 0u);
+            tb.retI16(SCHelper::kBadFormat);
+            return;
+        }
+        uint32_t ref = tb.nextSoundConverter_++;
+        tb.soundConverters_[ref] = st;
+        if (scPtr) tb.mem_.write32(scPtr, ref);
+        tb.retI16(0);
+    });
+    reg("SoundConverterClose", [](PPCToolbox& tb) {
+        tb.retI16(tb.soundConverters_.erase(tb.argU32(0)) ? 0 : SCHelper::kInvalidComponentID);
+    });
+    reg("SoundConverterGetBufferSizes", [](PPCToolbox& tb) {
+        auto* st = SCHelper::find(tb, tb.argU32(0));
+        if (!st) { tb.retI16(SCHelper::kInvalidComponentID); return; }
+        uint32_t target = tb.argU32(1);
+        size_t spf = 1, bpf = 1;
+        MacAudio::soundFormatPacketInfo(st->in, spf, bpf);
+        size_t frames = bpf ? target / bpf : 0;
+        double ratio = (st->in.sampleRate && st->out.sampleRate)
+                           ? static_cast<double>(st->out.sampleRate) / st->in.sampleRate : 1.0;
+        size_t outSamples = static_cast<size_t>(std::ceil(static_cast<double>(frames * spf) * ratio)) + 1u;
+        size_t outBytes = outSamples * st->out.numChannels * (st->out.sampleSize == 16 ? 2u : 1u);
+        if (uint32_t p = tb.argU32(2)) tb.mem_.write32(p, static_cast<uint32_t>(frames));
+        if (uint32_t p = tb.argU32(3)) tb.mem_.write32(p, static_cast<uint32_t>(frames * bpf));
+        if (uint32_t p = tb.argU32(4)) tb.mem_.write32(p, static_cast<uint32_t>(outBytes));
+        tb.retI16(0);
+    });
+    reg("SoundConverterBeginConversion", [](PPCToolbox& tb) {
+        auto* st = SCHelper::find(tb, tb.argU32(0));
+        if (!st) { tb.retI16(SCHelper::kInvalidComponentID); return; }
+        st->begun = true;
+        st->maceState.clear();
+        st->ratePhase = 0.0;
+        tb.retI16(0);
+    });
+    reg("SoundConverterConvertBuffer", [](PPCToolbox& tb) {
+        auto* st = SCHelper::find(tb, tb.argU32(0));
+        if (!st) { tb.retI16(SCHelper::kInvalidComponentID); return; }
+        uint32_t inPtr = tb.argU32(1), inFrames = tb.argU32(2), outPtr = tb.argU32(3);
+        uint32_t outFramesP = tb.argU32(4), outBytesP = tb.argU32(5);
+        size_t spf = 1, bpf = 1;
+        MacAudio::soundFormatPacketInfo(st->in, spf, bpf);
+        size_t inBytes = static_cast<size_t>(inFrames) * bpf;
+        if ((!inPtr && inBytes) || inBytes > 0x00400000u) { tb.retI16(-50); return; }
+        std::vector<uint8_t> in(inBytes), out;
+        if (inBytes) tb.mem_.readBytes(inPtr, in.data(), static_cast<uint32_t>(inBytes));
+        size_t outFrames = 0;
+        if (!MacAudio::soundConvertBuffer(*st, in.data(), inFrames, out, outFrames)) { tb.retI16(SCHelper::kBadFormat); return; }
+        if (outPtr && !out.empty()) tb.mem_.writeBytes(outPtr, out.data(), static_cast<uint32_t>(out.size()));
+        if (outFramesP) tb.mem_.write32(outFramesP, static_cast<uint32_t>(outFrames));
+        if (outBytesP) tb.mem_.write32(outBytesP, static_cast<uint32_t>(out.size()));
+        tb.retI16(0);
+    });
+    reg("SoundConverterEndConversion", [](PPCToolbox& tb) {
+        auto* st = SCHelper::find(tb, tb.argU32(0));
+        if (!st) { tb.retI16(SCHelper::kInvalidComponentID); return; }
+        st->begun = false; // conversion is packet-exact: no buffered tail
+        if (uint32_t p = tb.argU32(2)) tb.mem_.write32(p, 0u);
+        if (uint32_t p = tb.argU32(3)) tb.mem_.write32(p, 0u);
+        tb.retI16(0);
+    });
+    reg("SoundConverterGetInfo", [](PPCToolbox& tb) {
+        auto* st = SCHelper::find(tb, tb.argU32(0));
+        if (!st) { tb.retI16(SCHelper::kInvalidComponentID); return; }
+        uint32_t what = tb.argU32(1), infoPtr = tb.argU32(2);
+        if (what == fourCC("cmpi") && infoPtr) { // samples / bytes per packet
+            size_t spf = 1, bpf = 1;
+            MacAudio::soundFormatPacketInfo(st->in, spf, bpf);
+            tb.mem_.write32(infoPtr + 0u, static_cast<uint32_t>(spf));
+            tb.mem_.write32(infoPtr + 4u, static_cast<uint32_t>(bpf));
+            tb.retI16(0);
+            return;
+        }
+        tb.retI16(SCHelper::kBadComponentSelector);
+    });
+    reg("SoundConverterSetInfo", [](PPCToolbox& tb) {
+        tb.retI16(SCHelper::find(tb, tb.argU32(0)) ? SCHelper::kBadComponentSelector : SCHelper::kInvalidComponentID);
+    });
     reg("SndGetSysBeepState", [](PPCToolbox& tb) {
         if (tb.argU32(0)) tb.mem_.write16(tb.argU32(0), static_cast<uint16_t>(tb.sysBeepState_));
     });
@@ -9662,7 +9882,7 @@ void PPCToolbox::registerInterfaceLibHandlers() {
 
     // ---- Mac OS 7.5.5 Alias Manager (Aliases.h) & Navigation Services (Navigation.h) ----
     struct AliasNavHelper {
-        enum : uint32_t { kAliasMagic = 0x434D414Cu, kAliasRecSize = 500u }; // 'CMAL'
+        enum : uint32_t { kAliasMagic = 0x434D414Cu, kAliasRecSize = 512u }; // 'CMAL'
 
         static bool writeAliasRecord(PPCToolbox& tb, uint32_t aliasH, int16_t vRef, int32_t parID,
                                      const std::string& fileName, const std::string& fullPathIn,
@@ -9707,7 +9927,111 @@ void PPCToolbox::registerInterfaceLibHandlers() {
             tb.mem_.writePString(p + 176u, zoneName, 32);                   // zoneName
             tb.mem_.writePString(p + 210u, serverName, 31);                 // serverName
             tb.mem_.writePString(p + 244u, fullPath, 255);                  // fullPath
+            // Target identity for moved / renamed resolution: node ID + Finder type/creator
+            if (const auto* tn = fileName.empty() ? nullptr : tb.vfs_.resolveNode(vRef, parID, fileName)) {
+                tb.mem_.write32(p + 500u, static_cast<uint32_t>(tn->id));
+                tb.mem_.write32(p + 504u, tn->fileType);
+                tb.mem_.write32(p + 508u, tn->creator);
+            }
             return true;
+        }
+
+        // Decoded alias (PPC 'CMAL' handles or 68k 'ALIS' records inside Finder alias files)
+        struct Info {
+            int16_t vRef = MacVFS::DEFAULT_VREFNUM;
+            int32_t parID = MacVFS::ROOT_DIR_ID;
+            int32_t nodeId = 0;
+            uint32_t fileType = 0, creator = 0;
+            std::string name, fullPath, zone, server;
+        };
+        static bool readInfo(PPCToolbox& tb, uint32_t aliasH, Info& out) {
+            if (!aliasH || tb.mem_.getHandleSize(aliasH) < kAliasRecSize) return false;
+            uint32_t p = tb.mem_.derefHandle(aliasH);
+            if (!p || tb.mem_.read32(p + 6u) != kAliasMagic) return false;
+            out.vRef     = static_cast<int16_t>(tb.mem_.read16(p + 10u));
+            out.parID    = static_cast<int32_t>(tb.mem_.read32(p + 12u));
+            out.name     = tb.mem_.readPString(p + 48u);
+            out.zone     = tb.mem_.readPString(p + 176u);
+            out.server   = tb.mem_.readPString(p + 210u);
+            out.fullPath = tb.mem_.readPString(p + 244u);
+            out.nodeId   = static_cast<int32_t>(tb.mem_.read32(p + 500u));
+            out.fileType = tb.mem_.read32(p + 504u);
+            out.creator  = tb.mem_.read32(p + 508u);
+            return true;
+        }
+        static bool parseAliasBytes(const std::vector<uint8_t>& d, Info& out) {
+            auto be16 = [&](size_t o) { return static_cast<uint16_t>((d[o] << 8) | d[o + 1]); };
+            auto be32 = [&](size_t o) {
+                return (uint32_t(d[o]) << 24) | (uint32_t(d[o + 1]) << 16) | (uint32_t(d[o + 2]) << 8) | d[o + 3];
+            };
+            if (d.size() < 24u) return false;
+            uint32_t magic = be32(6);
+            if (magic == kAliasMagic && d.size() >= 500u) {
+                auto pstr = [&](size_t o) { size_t n = std::min<size_t>(d[o], d.size() - o - 1); return std::string(reinterpret_cast<const char*>(&d[o + 1]), n); };
+                out.vRef = static_cast<int16_t>(be16(10)); out.parID = static_cast<int32_t>(be32(12));
+                out.name = pstr(48); out.fullPath = pstr(244);
+                if (d.size() >= 512u) { out.nodeId = static_cast<int32_t>(be32(500)); out.fileType = be32(504); out.creator = be32(508); }
+                return true;
+            }
+            if (magic != 0x414C4953u) return false; // 68k Toolbox 'ALIS' serialized record
+            size_t off = 10;
+            uint16_t ver = be16(off); off += 2;
+            out.vRef = static_cast<int16_t>(be16(off)); off += 2;
+            out.nodeId = static_cast<int32_t>(be32(off)); off += 4;
+            out.parID = static_cast<int32_t>(be32(off)); off += 4;
+            off += 2; // isDir
+            auto getStr = [&](std::string& s) {
+                if (off + 2 > d.size()) return false;
+                size_t n = be16(off); off += 2;
+                if (off + n > d.size()) return false;
+                s.assign(reinterpret_cast<const char*>(&d[off]), n); off += n;
+                return true;
+            };
+            std::string vol;
+            if (!getStr(out.name) || !getStr(out.fullPath) || !getStr(vol)) return false;
+            if (ver >= 3 && off + 8 <= d.size()) { out.fileType = be32(off); out.creator = be32(off + 4); }
+            return true;
+        }
+        // Candidate targets in Alias Manager search order. method: 1 = parent + name (exact),
+        // 2 = full path, 3 = node ID, 4 = same name elsewhere on the volume, 5 = unique type/creator in folder
+        static std::vector<std::pair<const MacVFS::VfsNode*, int>> candidates(PPCToolbox& tb, const Info& a) {
+            std::vector<std::pair<const MacVFS::VfsNode*, int>> out;
+            auto add = [&](const MacVFS::VfsNode* n, int m) {
+                if (!n || n->id == MacVFS::ROOT_DIR_ID) return;
+                for (const auto& c : out) if (c.first->id == n->id) return;
+                out.emplace_back(n, m);
+            };
+            int16_t vRef = a.vRef ? a.vRef : static_cast<int16_t>(MacVFS::DEFAULT_VREFNUM);
+            if (!a.name.empty()) add(tb.vfs_.resolveNode(vRef, a.parID, a.name), 1);
+            if (!a.fullPath.empty()) add(tb.vfs_.resolveNode(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, a.fullPath), 2);
+            if (a.nodeId > 0) add(tb.vfs_.findNodeById(a.nodeId), 3);
+            if (!a.name.empty()) {
+                std::vector<int32_t> stack{MacVFS::ROOT_DIR_ID};
+                size_t visited = 0;
+                while (!stack.empty() && visited < 20000u) {
+                    int32_t dir = stack.back(); stack.pop_back();
+                    for (const auto* ch : tb.vfs_.listChildren(dir)) {
+                        ++visited;
+                        if (ch->name == a.name) add(ch, 4);
+                        if (ch->isDir) stack.push_back(ch->id);
+                    }
+                }
+            }
+            if (a.fileType != 0) {
+                const MacVFS::VfsNode* only = nullptr;
+                int count = 0;
+                for (const auto* ch : tb.vfs_.listChildren(a.parID)) {
+                    if (!ch->isDir && ch->fileType == a.fileType && ch->creator == a.creator) { only = ch; ++count; }
+                }
+                if (count == 1) add(only, 5);
+            }
+            return out;
+        }
+        static void writeSpec(PPCToolbox& tb, uint32_t spec, int16_t vRef, int32_t parID, const std::string& name) {
+            if (!spec) return;
+            tb.mem_.write16(spec + 0u, static_cast<uint16_t>(vRef));
+            tb.mem_.write32(spec + 2u, static_cast<uint32_t>(parID));
+            tb.mem_.writePString(spec + 6u, name, 63);
         }
 
         static void createAliasFromSpec(PPCToolbox& tb, uint32_t targetSpec, uint32_t aliasOut) {
@@ -9741,29 +10065,68 @@ void PPCToolbox::registerInterfaceLibHandlers() {
                 tb.retI16(MacVFS::paramErr);
                 return;
             }
-            int16_t vRef  = static_cast<int16_t>(tb.mem_.read16(p + 10u));
-            int32_t parID = static_cast<int32_t>(tb.mem_.read32(p + 12u));
-            std::string name     = tb.mem_.readPString(p + 48u);
-            std::string zoneName = tb.mem_.readPString(p + 176u);
-            std::string srvName  = tb.mem_.readPString(p + 210u);
-            std::string fullPath = tb.mem_.readPString(p + 244u);
+            Info a;
+            readInfo(tb, aliasH, a);
+            auto cands = candidates(tb, a);
+            const MacVFS::VfsNode* node = cands.empty() ? nullptr : cands.front().first;
             bool changed = false;
-            const auto* node = tb.vfs_.resolveNode(vRef, parID, name);
-            if (!node && !fullPath.empty()) {
-                node = tb.vfs_.resolveNode(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, fullPath);
-                if (node) {
-                    vRef  = MacVFS::DEFAULT_VREFNUM;
-                    parID = node->parentId;
-                    name  = node->name;
-                    changed = true;
-                    writeAliasRecord(tb, aliasH, vRef, parID, name, fullPath, zoneName, srvName);
-                }
+            int16_t vRef = a.vRef;
+            int32_t parID = a.parID;
+            std::string name = a.name;
+            if (node && cands.front().second != 1) {
+                // Found by full path / node ID / search: report wasChanged and refresh the record
+                vRef  = MacVFS::DEFAULT_VREFNUM;
+                parID = node->parentId;
+                name  = node->name;
+                changed = true;
+                writeAliasRecord(tb, aliasH, vRef, parID, name, cands.front().second == 2 ? a.fullPath : std::string(),
+                                 a.zone, a.server);
             }
-            tb.mem_.write16(targetOut + 0u, static_cast<uint16_t>(vRef));
-            tb.mem_.write32(targetOut + 2u, static_cast<uint32_t>(parID));
-            tb.mem_.writePString(targetOut + 6u, name, 63);
+            writeSpec(tb, targetOut, vRef, parID, name);
             if (changedOut) tb.mem_.write8(changedOut, changed ? 1u : 0u);
             tb.retI16(node ? 0 : MacVFS::fnfErr);
+        }
+
+        // Follow a Finder alias file (kIsAlias + 'alis' 0) to its target; returns false if not an alias file
+        static bool followAliasFile(PPCToolbox& tb, const MacVFS::VfsNode* n, const MacVFS::VfsNode*& target) {
+            target = nullptr;
+            if (!n || n->isDir || !(n->finderFlags & 0x8000u) || n->resFork.empty()) return false;
+            ResourceFork rf;
+            if (!rf.parse(n->resFork)) return true;
+            const ResourceEntry* e = rf.find(fourCC("alis"), 0);
+            Info a;
+            if (!e || !parseAliasBytes(e->data, a)) return true;
+            auto cands = candidates(tb, a);
+            if (!cands.empty()) target = cands.front().first;
+            return true;
+        }
+        // ResolveAliasFile[WithMountFlags](FSSpec* theSpec, Boolean chains, Boolean* targetIsFolder, Boolean* wasAliased)
+        static void resolveAliasFileImpl(PPCToolbox& tb) {
+            uint32_t spec = tb.argU32(0);
+            bool chains = tb.argBool(1);
+            uint32_t isFolderOut = tb.argU32(2), wasAliasedOut = tb.argU32(3);
+            if (isFolderOut) tb.mem_.write8(isFolderOut, 0u);
+            if (wasAliasedOut) tb.mem_.write8(wasAliasedOut, 0u);
+            if (!spec) { tb.retI16(MacVFS::paramErr); return; }
+            int16_t vRef = static_cast<int16_t>(tb.mem_.read16(spec));
+            int32_t parID = static_cast<int32_t>(tb.mem_.read32(spec + 2u));
+            const MacVFS::VfsNode* n = tb.vfs_.resolveNode(vRef ? vRef : static_cast<int16_t>(MacVFS::DEFAULT_VREFNUM),
+                                                           parID ? parID : MacVFS::ROOT_DIR_ID,
+                                                           tb.mem_.readPString(spec + 6u));
+            if (!n) { tb.retI16(MacVFS::fnfErr); return; }
+            bool aliased = false;
+            for (int hop = 0; hop < 10; ++hop) {
+                const MacVFS::VfsNode* target = nullptr;
+                if (!followAliasFile(tb, n, target)) break;
+                if (!target) { tb.retI16(MacVFS::fnfErr); return; }
+                aliased = true;
+                n = target;
+                writeSpec(tb, spec, MacVFS::DEFAULT_VREFNUM, n->parentId, n->name);
+                if (!chains) break;
+            }
+            if (isFolderOut) tb.mem_.write8(isFolderOut, n->isDir ? 1u : 0u);
+            if (wasAliasedOut) tb.mem_.write8(wasAliasedOut, aliased ? 1u : 0u);
+            tb.retI16(0);
         }
 
         static PPCAppleEventDesc makeFssAEDesc(int16_t vRef, int32_t parID, const std::string& name) {
@@ -9820,6 +10183,43 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     });
     reg("ResolveAlias",               &AliasNavHelper::resolveAliasImpl);
     reg("ResolveAliasWithMountFlags", &AliasNavHelper::resolveAliasImpl);
+    reg("ResolveAliasFile",               &AliasNavHelper::resolveAliasFileImpl);
+    reg("ResolveAliasFileWithMountFlags", &AliasNavHelper::resolveAliasFileImpl);
+    // MatchAlias(fromFile, rulesMask, alias, short* aliasCount, FSSpec* aliasList, Boolean* needsUpdate, filter, data)
+    reg("MatchAlias", [](PPCToolbox& tb) {
+        uint32_t rules = tb.argU32(1), aliasH = tb.argU32(2), countP = tb.argU32(3);
+        uint32_t listP = tb.argU32(4), needsUpdP = tb.argU32(5);
+        AliasNavHelper::Info a;
+        if (!countP || !listP || !AliasNavHelper::readInfo(tb, aliasH, a)) { tb.retI16(MacVFS::paramErr); return; }
+        int maxOut = std::clamp<int>(static_cast<int16_t>(tb.mem_.read16(countP)), 1, 64);
+        auto cands = AliasNavHelper::candidates(tb, a);
+        const bool searchMore = (rules & 0x0200u) != 0; // kARMSearchMore: report every plausible match
+        int n = 0;
+        for (const auto& c : cands) {
+            if (n >= maxOut || (!searchMore && n >= 1)) break;
+            AliasNavHelper::writeSpec(tb, listP + static_cast<uint32_t>(n) * 70u, MacVFS::DEFAULT_VREFNUM,
+                                      c.first->parentId, c.first->name);
+            ++n;
+        }
+        tb.mem_.write16(countP, static_cast<uint16_t>(n));
+        if (needsUpdP) tb.mem_.write8(needsUpdP, (!cands.empty() && cands.front().second != 1) ? 1u : 0u);
+        tb.retI16(n > 0 ? 0 : MacVFS::fnfErr);
+    });
+    // IsAliasFile(const FSSpec*, Boolean* aliasFileFlag, Boolean* folderFlag)
+    reg("IsAliasFile", [](PPCToolbox& tb) {
+        uint32_t spec = tb.argU32(0), aliasP = tb.argU32(1), folderP = tb.argU32(2);
+        if (aliasP) tb.mem_.write8(aliasP, 0u);
+        if (folderP) tb.mem_.write8(folderP, 0u);
+        if (!spec) { tb.retI16(MacVFS::paramErr); return; }
+        int16_t vRef = static_cast<int16_t>(tb.mem_.read16(spec));
+        int32_t parID = static_cast<int32_t>(tb.mem_.read32(spec + 2u));
+        const auto* n = tb.vfs_.resolveNode(vRef ? vRef : static_cast<int16_t>(MacVFS::DEFAULT_VREFNUM),
+                                            parID ? parID : MacVFS::ROOT_DIR_ID, tb.mem_.readPString(spec + 6u));
+        if (!n) { tb.retI16(MacVFS::fnfErr); return; }
+        if (aliasP) tb.mem_.write8(aliasP, (!n->isDir && (n->finderFlags & 0x8000u)) ? 1u : 0u);
+        if (folderP) tb.mem_.write8(folderP, n->isDir ? 1u : 0u);
+        tb.retI16(0);
+    });
     reg("GetAliasInfo", [](PPCToolbox& tb) {
         uint32_t aliasH = tb.argU32(0);
         int16_t index   = tb.argI16(1);
@@ -11528,6 +11928,8 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
         {"WebSetPrefersDarkMode", kPEFTVectorSymbol}, // 80
         {"WebPrefersDarkMode",    kPEFTVectorSymbol}, // 81
         {"CheckItem",             kPEFTVectorSymbol}, // 82
+        {"WebSetLoadImages",      kPEFTVectorSymbol}, // 83
+        {"WebLoadImages",         kPEFTVectorSymbol}, // 84
     };
     auto impOff = [](int idx) -> int16_t { return static_cast<int16_t>(8 + idx * 4); };
 
@@ -11574,8 +11976,9 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     constexpr int16_t kRgbFindBgOff   = 3080; // 8 B Find bar platinum backdrop
     constexpr int16_t kGoMenuOff      = 3088; // 4 B Go MenuHandle (Prefer Dark Mode checkmark)
     constexpr int16_t kGoDarkItem     = 13;   // Go -> Prefer Dark Mode
+    constexpr int16_t kGoImgItem      = 14;   // Go -> Load Images (Cmd+Shift+I)
     constexpr int16_t kFindH          = 22;   // Find bar height (sits between viewport and status bar)
-    static_assert(8 + 83 * 4 <= kEvtOff, "import slots overlap EventRecord");
+    static_assert(8 + 85 * 4 <= kEvtOff, "import slots overlap EventRecord");
     static_assert(kTabSlotsOff + kMaxTabs * kTabStride <= kFindOpenOff, "tab slots overlap find state");
 
     std::vector<uint8_t> data(3096, 0);
@@ -11620,7 +12023,7 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     int16_t sMEdit      = addPStr("Edit");
     int16_t sMEditIt    = addPStr("Copy/C;Select All/A;-;Find.../F;Find Again/G");
     int16_t sMGo        = addPStr("Go");
-    int16_t sMGoIt      = addPStr("Back/[;Forward/];JS Test/K;Console;Toggle JS/J;-;Reader Mode;View Page Source/U;Page Info/I;-;Bookmarks.../B;-;Prefer Dark Mode");
+    int16_t sMGoIt      = addPStr("Back/[;Forward/];JS Test/K;Console;Toggle JS/J;-;Reader Mode;View Page Source/U;Page Info/I;-;Bookmarks.../B;-;Prefer Dark Mode;Load Images");
     int16_t sMBk        = addPStr("Bookmarks");
     int16_t sMBkIt      = addPStr("Add Bookmark/D;Show All Bookmarks;-");
     int16_t sFindLbl    = addPStr("Find:");
@@ -11709,6 +12112,10 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.mr(5, 3);
     a.lwz(3, kGoMenuOff, 2); a.li(4, kGoDarkItem);
     a.callTVector(impOff(82));            // CheckItem(goMenu, Prefer Dark Mode, state)
+    a.callTVector(impOff(84));            // WebLoadImages() -> initial checkmark
+    a.mr(5, 3);
+    a.lwz(3, kGoMenuOff, 2); a.li(4, kGoImgItem);
+    a.callTVector(impOff(82));            // CheckItem(goMenu, Load Images, state)
     addMenu(132, sMBk,    sMBkIt);
     a.stw(28, kBkMenuOff, 2);             // keep Bookmarks MenuHandle for live AppendMenu
     // Re-populate Bookmarks menu with any bookmarks saved earlier this session
@@ -12118,6 +12525,8 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.cmpwi(28, 'R'); a.beq("act_reader");
     a.cmpwi(28, 'g'); a.beq("act_find_prev"); // Cmd+Shift+G: Find Previous
     a.cmpwi(28, 'G'); a.beq("act_find_prev");
+    a.cmpwi(28, 'i'); a.beq("act_loadimg");   // Cmd+Shift+I: Load Images toggle (plain Cmd+I = Page Info)
+    a.cmpwi(28, 'I'); a.beq("act_loadimg");
     a.label("cmd_not_shift_r");
     // Cmd+L: focus & highlight URL bar (classic browser shortcut!)
     a.cmpwi(28, 'l'); a.beq("cmd_focus_url");
@@ -12511,6 +12920,7 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.cmpwi(30, 9); a.beq("act_pageinfo");
     a.cmpwi(30, 11); a.beq("act_bk_show");
     a.cmpwi(30, kGoDarkItem); a.beq("act_dark");
+    a.cmpwi(30, kGoImgItem); a.beq("act_loadimg");
     a.b("ev_loop");
 
     // Window Management (GoAway, DragWindow w/ live XOR frame, GrowWindow, ZoomWindow)
@@ -12630,6 +13040,20 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.mr(3, 28);
     a.callTVector(impOff(80));             // WebSetPrefersDarkMode(new)
     a.lwz(3, kGoMenuOff, 2); a.li(4, kGoDarkItem); a.mr(5, 28);
+    a.callTVector(impOff(82));             // CheckItem
+    a.b("redraw");
+
+    // Go -> Load Images: text-only browsing toggle + live checkmark
+    a.label("act_loadimg");
+    a.callTVector(impOff(84));             // WebLoadImages()
+    a.li(28, 1);
+    a.cmpwi(3, 0);
+    a.beq("act_loadimg_set");
+    a.li(28, 0);
+    a.label("act_loadimg_set");
+    a.mr(3, 28);
+    a.callTVector(impOff(83));             // WebSetLoadImages(new)
+    a.lwz(3, kGoMenuOff, 2); a.li(4, kGoImgItem); a.mr(5, 28);
     a.callTVector(impOff(82));             // CheckItem
     a.b("redraw");
 

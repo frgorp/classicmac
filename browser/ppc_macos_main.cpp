@@ -205,7 +205,7 @@ static ClassicMenus setupClassicMenus() {
     InsertMenu(mView, 0);
 
     MenuHandle mGo = NewMenu(kMenuGo, tGo);
-    addMenuStr(mGo, "Back;Forward;Home/H;Set Home Page to Current;(-;About MacWeb");
+    addMenuStr(mGo, "Back;Forward;Home/H;Set Home Page to Current;(-;About MacWeb;Cookies & Storage...");
     InsertMenu(mGo, 0);
 
     MenuHandle mBook = NewMenu(kMenuBookmarks, tBook);
@@ -854,6 +854,10 @@ int main() {
             else if (item == 3) { web.navigate(prefs.homeUrl, true); syncUrlBar(); }
             else if (item == 4) { prefs.homeUrl = web.currentUrl(); saveClassicPrefs(prefs); }
             else if (item == 6) { web.navigate("about:version", true); syncUrlBar(); }
+            else if (item == 7) {
+                // Cookies & Storage inspector for the current page's origin, opened in a new tab
+                openNewTabWithHtml("about:storage", "Storage", web.buildStorageInspectorHtml());
+            }
         } else if (menuId == kMenuBookmarks) {
             if (item == 1) {
                 addCurrentBookmark();

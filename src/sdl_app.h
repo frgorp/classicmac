@@ -315,6 +315,10 @@ private:
     bool macMouseCaptured_ = false;
     std::array<bool, 128> heldMacKeys_{};
     int lastKeyDownMacVk_ = -1;
+    // Mouse & Keyboard control panel key-repeat pacing (Delay Until Repeat / Key Repeat Rate)
+    uint32_t keyFirstDownMs_ = 0;
+    uint32_t keyLastRepeatMs_ = 0;
+    bool dropTextRepeat_ = false;
 
     // Display / OpenGL state
     int scale_ = 2;

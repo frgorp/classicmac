@@ -70,6 +70,13 @@ public:
     static void storeSetCookie(const std::string& requestUrl, const std::string& setCookieHeader);
     static std::string cookieHeaderForUrl(const std::string& requestUrl);
     static void clearCookies();
+    // Snapshot of the cookie jar (for the Cookies & Storage inspector)
+    struct CookieInfo {
+        std::string name, value, domain, path;
+        bool secure = false, hostOnly = true, session = true;
+        long long expiresAt = 0;  // seconds since epoch (0 for session cookies)
+    };
+    static std::vector<CookieInfo> listCookies();
 
     // Resolve a relative href against a base URL (handles absolute, //proto, /root, relative, ../, ./)
     static std::string resolveUrl(const std::string& baseUrl, const std::string& href);
