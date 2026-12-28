@@ -16,6 +16,8 @@ Toolbox::Toolbox(Memory& mem, M68kCPU& cpu, QuickDraw& qd)
 
 void Toolbox::reset() {
     appRunning_ = false;
+    appCrashed_ = false;
+    crashDialogDrawn_ = false;
     appHasHiResHeader_ = false;
     savedDesktopHiRes_ = false;
     resolutionFallbackActive_ = false;
@@ -32,6 +34,9 @@ void Toolbox::reset() {
     qdGlobalsPtr_ = 0;
     currentPort_ = 0;
     screenPort_ = 0;
+    mainGDeviceHandle_ = 0;
+    mainPixMapHandle_ = 0;
+    resLoadEnabled_ = true;
     hilitedMenuID_ = 0;
     openMenuIdx_ = -1;
     ticks_ = 0;
@@ -43,6 +48,8 @@ void Toolbox::stopApplication() {
     bool restoreHiRes = resolutionFallbackActive_;
     bool targetHiRes = savedDesktopHiRes_;
     appRunning_ = false;
+    appCrashed_ = false;
+    crashDialogDrawn_ = false;
     appHasHiResHeader_ = false;
     resolutionFallbackActive_ = false;
     cpu_.halted = true;
@@ -52,6 +59,8 @@ void Toolbox::stopApplication() {
     loadedSegments_.clear();
     events_.clear();
     appName_.clear();
+    mainGDeviceHandle_ = 0;
+    mainPixMapHandle_ = 0;
     scrapInfoPtr_ = 0;
     if (restoreHiRes) {
         qd_.setHiResMode(targetHiRes);
@@ -167,14 +176,37 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA8E8: return "_PtInRgn";
         case 0xA8EC: return "_CopyBits";
         case 0xA8EF: return "_ScrollRect";
-        case 0xA8F0: return "_WebNavigate";
-        case 0xA8F1: return "_WebRender";
-        case 0xA8F2: return "_WebClick";
-        case 0xA8F3: return "_WebScroll";
-        case 0xA8F4: return "_WebGetURL";
-        case 0xA8F5: return "_WebToggleJS";
-        case 0xA8F6: return "_WebGetStatus";
-        case 0xA8F7: return "_WebKey";
+        case 0xA8F3: return "_OpenPicture";
+        case 0xA8F4: return "_PicComment";
+        case 0xA8F5: return "_ClosePicture";
+        case 0xA8F6: return "_DrawPicture";
+        case 0xA8F7: return "_KillPicture";
+        case 0xAE00: return "_WebNavigate";
+        case 0xAE01: return "_WebRender";
+        case 0xAE02: return "_WebClick";
+        case 0xAE03: return "_WebScroll";
+        case 0xAE04: return "_WebGetURL";
+        case 0xAE05: return "_WebToggleJS";
+        case 0xAE06: return "_WebGetStatus";
+        case 0xAE07: return "_WebKey";
+        case 0xAA00: return "_OpenCPort";
+        case 0xAA01: return "_InitCPort";
+        case 0xAA29: return "_GetDeviceList";
+        case 0xAA2A: return "_GetMainDevice";
+        case 0xAA2B: return "_GetNextDevice";
+        case 0xAA31: return "_SetGDevice";
+        case 0xAA32: return "_GetGDevice";
+        case 0xAA45: return "_NewCWindow";
+        case 0xAA46: return "_GetNewCWindow";
+        case 0xAA48: return "_GetCWMgrPort";
+        case 0xAB1D: return "_QDExtensions";
+        case 0xA88F: return "_OSDispatch";
+        case 0xA800: return "_SoundDispatch";
+        case 0xA805: return "_SndPlay";
+        case 0xA807: return "_SndNewChannel";
+        case 0xAA52: return "_HighLevelFSDispatch";
+        case 0xA146: case 0xA346: case 0xA746: return "_GetTrapAddress";
+        case 0xA193: case 0xA393: case 0xA593: case 0xA793: return "_NGetTrapAddress";
         case 0xA870: return "_LocalToGlobal";
         case 0xA871: return "_GlobalToLocal";
         // Fonts
@@ -424,11 +456,16 @@ uint32_t Toolbox::loadCodeSegment(int16_t segID) {
     const ResourceEntry* res = appResources_.find(fourCC("CODE"), segID);
     if (!res || res->data.size() < 4) return 0;
 
-    // Standard Classic Mac CODE segment has a 4-byte header (offset to first JT entry, num entries)
-    uint32_t codeLen = static_cast<uint32_t>(res->data.size() - 4);
+    // Standard Classic Mac CODE segment has a 4-byte header (offset to first JT entry, num entries).
+    // MPW / THINK C / CodeWarrior 32-bit "far model" CODE segments start with 0xFFFF and use a 40-byte header.
+    size_t hdrLen = 4;
+    if (res->data.size() >= 40 && res->data[0] == 0xFF && res->data[1] == 0xFF) {
+        hdrLen = 40;
+    }
+    uint32_t codeLen = static_cast<uint32_t>(res->data.size() - hdrLen);
     uint32_t codeAddr = mem_.newPtr(codeLen + 16, true);
     if (!codeAddr) return 0;
-    mem_.writeBytes(codeAddr, res->data.data() + 4, codeLen);
+    mem_.writeBytes(codeAddr, res->data.data() + hdrLen, codeLen);
     loadedSegments_[segID] = codeAddr;
 
     // Patch jump table entries referencing this segID
@@ -441,7 +478,6 @@ uint32_t Toolbox::loadCodeSegment(int16_t segID) {
             if (pushOp == 0x3F3C && trapOp == 0xA9F0 && static_cast<int16_t>(eSeg) == segID) {
                 uint16_t entryOffset = mem_.read16(eAddr + 0);
                 uint32_t target = codeAddr + entryOffset;
-                // Patch to: MOVE.W #segID, ... or JMP target.L (0x4EF9 target)
                 mem_.write16(eAddr + 0, static_cast<uint16_t>(segID));
                 mem_.write16(eAddr + 2, 0x4EF9); // JMP xxx.L
                 mem_.write32(eAddr + 4, target);
@@ -493,10 +529,15 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     uint32_t jtOff   = rd32(12);
     (void)aboveA5;
 
-    // Set up A5 world
+    // Set up A5 world (safely sized so belowA5 globals never collide with stack!)
     uint32_t a5 = A5_DEFAULT;
-    if (belowA5 > 0 && belowA5 < 0x40000) {
-        mem_.zeroBytes(a5 - belowA5, belowA5);
+    uint32_t clampedBelow = std::min<uint32_t>(belowA5, 0x60000u);
+    if (clampedBelow > 0) {
+        mem_.zeroBytes(a5 - clampedBelow, clampedBelow);
+    }
+    uint32_t stackTop = STACK_TOP;
+    if (a5 - clampedBelow <= stackTop + 0x2000u) {
+        stackTop = (a5 - clampedBelow > 0x28000u) ? (a5 - clampedBelow - 0x2000u) : HEAP_END;
     }
     jtAddr_ = a5 + jtOff;
     jtSize_ = std::min<uint32_t>(jtSize, static_cast<uint32_t>(code0->data.size() - 16));
@@ -505,10 +546,38 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     int16_t scrW = static_cast<int16_t>(mem_.screenWidth());
     int16_t scrH = static_cast<int16_t>(mem_.screenHeight());
 
-    // Create default screen GrafPort
+    // Create default screen GrafPort & synthetic Color QuickDraw GDevice + PixMap
     screenPort_ = mem_.newPtr(108, true);
     initGrafPortStruct(screenPort_, {0, 0, scrH, scrW}, {0, 0, scrH, scrW});
     currentPort_ = screenPort_;
+
+    mainPixMapHandle_ = mem_.newHandle(50, true);
+    if (mainPixMapHandle_) {
+        uint32_t pm = mem_.derefHandle(mainPixMapHandle_);
+        mem_.write32(pm + 0, mem_.screenBase());
+        mem_.write16(pm + 4, static_cast<uint16_t>(0x8000u | mem_.screenRowBytes()));
+        mem_.writeRect(pm + 6, {0, 0, scrH, scrW});
+        mem_.write16(pm + 28, qd_.colorMode() ? 8 : 1); // pixelSize (8-bit indexed / 1-bit)
+        mem_.write16(pm + 30, 1);                       // cmpCount
+        mem_.write16(pm + 32, qd_.colorMode() ? 8 : 1); // cmpSize
+    }
+    mainGDeviceHandle_ = mem_.newHandle(62, true);
+    if (mainGDeviceHandle_) {
+        uint32_t gd = mem_.derefHandle(mainGDeviceHandle_);
+        mem_.write16(gd + 0, 1);                      // gdRefNum
+        mem_.write16(gd + 4, 0);                      // gdType (clutType)
+        mem_.write16(gd + 14, qd_.colorMode() ? 0xB801 : 0xB800); // gdFlags (mainScreen+screenDevice+deviceActive+color)
+        mem_.write32(gd + 22, mainPixMapHandle_);     // gdPMap
+        mem_.writeRect(gd + 34, {0, 0, scrH, scrW});  // gdRect
+    }
+
+    // Set essential low-memory globals for System 7 apps
+    mem_.write16(lm::ROM85, qd_.colorMode() ? 0x3FFF : 0x7FFF);
+    mem_.write32(0x031A, 0x00FFFFFFu); // Lo3Bytes
+    mem_.write16(0x0900, 2);           // CurApRefNum
+    mem_.write16(lm::CurMap, 2);       // CurMap
+    mem_.write32(0x0130, HEAP_END);    // ApplLimit
+    mem_.write32(0x0114, HEAP_END);    // HeapEnd
 
     // Preload CODE 1 so first jump table entry is ready immediately (and LoadSeg still works for any other segment!)
     uint32_t seg1 = loadCodeSegment(1);
@@ -519,9 +588,9 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
 
     // Set up CPU registers
     cpu_.a[5] = a5;
-    cpu_.a[7] = STACK_TOP;
+    cpu_.a[7] = stackTop;
     mem_.write32(lm::CurrentA5, a5);
-    mem_.write32(lm::CurStackBase, STACK_TOP);
+    mem_.write32(lm::CurStackBase, stackTop);
 
     // Push synthetic ExitToShell trampoline return address so if main does RTS it cleanly exits!
     uint32_t exitTramp = mem_.newPtr(4, true);
@@ -627,7 +696,14 @@ void Toolbox::tickFrame(int maxInstructions) {
     uint32_t macTime = static_cast<uint32_t>(std::time(nullptr)) + 2082844800u;
     mem_.write32(lm::Time, macTime);
 
-    if (!appRunning_ || cpu_.halted) return;
+    if (!appRunning_) return;
+    if (cpu_.halted) {
+        if (!cpu_.lastError.empty() && !crashDialogDrawn_) {
+            appCrashed_ = true;
+            drawCrashDialog();
+        }
+        return;
+    }
 
     consecutiveNullEvents_ = 0;
     idleYieldFrame_ = false;
@@ -644,7 +720,67 @@ void Toolbox::tickFrame(int maxInstructions) {
         // Classic Mode / legacy fallback: authentic 16 MHz-class 68000 per-frame instruction budget
         cpu_.run(maxInstructions);
     }
+
+    if (appRunning_ && cpu_.halted && !cpu_.lastError.empty() && !crashDialogDrawn_) {
+        appCrashed_ = true;
+        drawCrashDialog();
+    }
     qd_.drawDesktopCorners();
+}
+
+void Toolbox::drawCrashDialog() {
+    crashDialogDrawn_ = true;
+    GrafState saved = qd_.state();
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+
+    int sw = static_cast<int>(mem_.screenWidth());
+    int sh = static_cast<int>(mem_.screenHeight());
+    int bw = std::min(430, sw - 24);
+    int bh = 132;
+    int bx = (sw - bw) / 2;
+    int by = (sh - bh) / 2;
+    MacRect box = {static_cast<int16_t>(by), static_cast<int16_t>(bx),
+                   static_cast<int16_t>(by + bh), static_cast<int16_t>(bx + bw)};
+
+    // Classic Mac System Error (Bomb) Dialog
+    qd_.fillRect({static_cast<int16_t>(box.top + 3), box.right,
+                  static_cast<int16_t>(box.bottom + 3), static_cast<int16_t>(box.right + 3)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect({box.bottom, static_cast<int16_t>(box.left + 3),
+                  static_cast<int16_t>(box.bottom + 3), static_cast<int16_t>(box.right + 3)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect(box, QuickDraw::PAT_WHITE);
+    qd_.frameRect(box);
+    qd_.frameRect({static_cast<int16_t>(box.top + 3), static_cast<int16_t>(box.left + 3),
+                   static_cast<int16_t>(box.bottom - 3), static_cast<int16_t>(box.right - 3)});
+
+    // Little retro bomb badge on left
+    MacRect bombBox = {static_cast<int16_t>(by + 16), static_cast<int16_t>(bx + 16),
+                       static_cast<int16_t>(by + 48), static_cast<int16_t>(bx + 48)};
+    qd_.fillOval(bombBox, QuickDraw::PAT_BLACK);
+    qd_.moveTo(static_cast<int16_t>(bx + 32), static_cast<int16_t>(by + 16));
+    qd_.lineTo(static_cast<int16_t>(bx + 42), static_cast<int16_t>(by + 10));
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = srcOr;
+    qd_.setForeColor({0, 0, 0});
+    qd_.drawStringAt(static_cast<int16_t>(bx + 60), static_cast<int16_t>(by + 28),
+                     "Sorry, a system error occurred.");
+    qd_.state().txFont = FONT_GENEVA;
+    std::string appLine = "Application: \"" + (appName_.empty() ? std::string("68k App") : appName_) + "\"";
+    qd_.drawStringAt(static_cast<int16_t>(bx + 60), static_cast<int16_t>(by + 48), appLine);
+
+    std::string errLine = cpu_.lastError;
+    if (errLine.size() > 54) errLine = errLine.substr(0, 51) + "...";
+    qd_.drawStringAt(static_cast<int16_t>(bx + 60), static_cast<int16_t>(by + 66), errLine);
+    qd_.drawStringAt(static_cast<int16_t>(bx + 60), static_cast<int16_t>(by + 84),
+                     "Press Ctrl+D for Debugger, or click Return to Finder.");
+
+    MacRect btn = {static_cast<int16_t>(by + bh - 34), static_cast<int16_t>(bx + bw - 142),
+                   static_cast<int16_t>(by + bh - 14), static_cast<int16_t>(bx + bw - 16)};
+    qd_.drawButton(btn, "Return to Finder", true);
+    qd_.drawDesktopCorners();
+    qd_.state() = saved;
 }
 
 void Toolbox::postMouseDown(int x, int y, uint16_t modifiers) {
@@ -746,9 +882,11 @@ void Toolbox::handleTrap(uint16_t op) {
     if (trapLog_.size() >= 200) trapLog_.pop_front();
     trapLog_.push_back({cpu_.pc - 2, op, trapName(op)});
 
-    // OS Traps: bit 11 == 0 (0xA000..0xA7FF)
+    // OS Traps: bit 11 == 0 (0xA000..0xA7FF) — register-based, never touch stack!
     if ((op & 0x0800) == 0) {
         if (handleOSTrap(op)) return;
+        cpu_.d[0] = 0; // Safe noErr fallback for unhandled register-based OS traps
+        return;
     } else {
         if (handleQuickDrawTrap(op)) return;
         if (handleWindowTrap(op)) return;
@@ -758,7 +896,14 @@ void Toolbox::handleTrap(uint16_t op) {
         if (handleControlDialogTrap(op)) return;
         if (handleUtilityTrap(op)) return;
     }
-    // Unimplemented non-fatal traps simply return safely
+
+    // Unimplemented Pascal-stack Toolbox trap (0xA800..0xAFFF): halting cleanly prevents
+    // silent stack misalignment and infinite hangs!
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "Unimplemented Toolbox trap $%04X (%s) at $%06X",
+                  op, trapName(op), (cpu_.pc - 2) & 0x00FFFFFFu);
+    cpu_.lastError = buf;
+    cpu_.halted = true;
 }
 
 bool Toolbox::handleOSTrap(uint16_t op) {
@@ -855,17 +1000,124 @@ bool Toolbox::handleOSTrap(uint16_t op) {
         case 0xA0AD: { // _Gestalt
             uint32_t sel = cpu_.d[0];
             uint32_t resp = 0;
+            bool known = true;
             if (sel == fourCC("sysv")) resp = 0x0755; // Mac OS 7.5.5
             else if (sel == fourCC("mach")) resp = qd_.colorMode() ? 6 : 4; // Mac II / Mac Plus
             else if (sel == fourCC("proc")) resp = 1; // 68000
             else if (sel == fourCC("qdrw")) resp = qd_.colorMode() ? 0x0100 : 0; // Color QuickDraw vs Original QD
             else if (sel == fourCC("lram")) resp = RAM_SIZE;
+            else if (sel == fourCC("ram ")) resp = RAM_SIZE;
+            else if (sel == fourCC("fpu ")) resp = 0; // No FPU
+            else if (sel == fourCC("snd ")) resp = 0x0001; // Basic sound
+            else if (sel == fourCC("os  ")) resp = 0x0000;
+            else if (sel == fourCC("fs  ")) resp = 0x0003;
+            else if (sel == fourCC("kbd ")) resp = 1;
             else if (sel == fourCC("hres")) resp = (mem_.screenWidth() << 16) | (mem_.screenHeight() & 0xFFFFu);
             else if (sel == fourCC("clk ")) resp = isSpeedUnlocked() ? 0xFFFFFFFFu : 16000000u;
+            else known = false;
             cpu_.a[0] = resp;
+            cpu_.d[0] = known ? 0u : static_cast<uint32_t>(-5551); // gestaltUndefSelectorErr
+            return true;
+        }
+        case 0xA046: // _GetTrapAddress
+        case 0xA093: { // _NGetTrapAddress(D0=trapNum) -> A0=addr
+            uint16_t tnum = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+            bool isToolbox = (op & 0x0400) != 0 || (tnum & 0x0800) != 0 || (tnum >= 0x100 && tnum < 0x800);
+            uint16_t fullOp = (tnum >= 0xA000) ? tnum : static_cast<uint16_t>((isToolbox ? 0xA800u : 0xA000u) | (tnum & 0x03FFu));
+            if (fullOp == 0xA89F || std::strcmp(trapName(fullOp), "_UnknownTrap") == 0) {
+                cpu_.a[0] = ROM_BASE + 0x0FFFCu; // _Unimplemented sentinel!
+            } else {
+                cpu_.a[0] = ROM_BASE + 0x100u + static_cast<uint32_t>(fullOp & 0x0FFFu) * 4u;
+            }
             cpu_.d[0] = 0;
             return true;
         }
+        case 0xA047: // _SetTrapAddress
+        case 0xA092: // _NSetTrapAddress
+            cpu_.d[0] = 0;
+            return true;
+        case 0xA055: // _StripAddress(D0) -> D0 (24-bit clean)
+            cpu_.d[0] &= 0x00FFFFFFu;
+            return true;
+        case 0xA05D: // _SwapMMUMode(D0) -> D0 (previous mode = 0/24-bit)
+            cpu_.d[0] = 0;
+            return true;
+        case 0xA098: // _HWPriv / _FlushInstructionCache
+        case 0xA02C: // _InitApplZone
+        case 0xA02D: // _SetApplLimit
+        case 0xA01B: // _SetZone
+        case 0xA040: // _ReserveMem
+        case 0xA049: // _HPurge
+        case 0xA04A: // _HNoPurge
+        case 0xA064: // _MoveHHi
+            cpu_.d[0] = 0;
+            return true;
+        case 0xA01A: // _GetZone -> A0
+            cpu_.a[0] = mem_.read32(lm::TheZone);
+            cpu_.d[0] = 0;
+            return true;
+        case 0xA04C: // _CompactMem -> D0 = maxBlock
+        case 0xA04D: // _PurgeMem
+            cpu_.d[0] = mem_.maxBlock();
+            return true;
+        case 0xA020: // _SetPtrSize
+            cpu_.d[0] = 0;
+            return true;
+        case 0xA02B: // _EmptyHandle
+            cpu_.d[0] = 0;
+            return true;
+        case 0xA027: // _ReallocHandle
+            cpu_.d[0] = mem_.setHandleSize(cpu_.a[0], cpu_.d[0]) ? 0 : static_cast<uint32_t>(-108);
+            return true;
+        case 0xA066: // _NewEmptyHandle
+            cpu_.a[0] = mem_.newHandle(0, true);
+            cpu_.d[0] = 0;
+            return true;
+        case 0xA065: // _StackSpace -> D0
+            cpu_.d[0] = (cpu_.a[7] > HEAP_END) ? (cpu_.a[7] - HEAP_END) : 0x4000u;
+            return true;
+        case 0xA039: // _ReadDateTime
+            if (cpu_.a[0]) mem_.write32(cpu_.a[0], mem_.read32(lm::Time));
+            cpu_.d[0] = 0;
+            return true;
+        case 0xA03C: { // _CmpString / _EqualString
+            uint16_t len1 = static_cast<uint16_t>((cpu_.d[0] >> 16) & 0xFFFF);
+            uint16_t len2 = static_cast<uint16_t>(cpu_.d[0] & 0xFFFF);
+            bool eq = (len1 == len2);
+            for (uint16_t i = 0; eq && i < len1; ++i) {
+                uint8_t c1 = mem_.read8(cpu_.a[0] + i);
+                uint8_t c2 = mem_.read8(cpu_.a[1] + i);
+                if ((op & 0x0400) == 0) { // case-insensitive unless bit 10 set
+                    if (c1 >= 'a' && c1 <= 'z') c1 -= 32;
+                    if (c2 >= 'a' && c2 <= 'z') c2 -= 32;
+                }
+                if (c1 != c2) eq = false;
+            }
+            cpu_.d[0] = eq ? 0u : 1u;
+            return true;
+        }
+        case 0xA054: { // _UprString
+            uint16_t len = static_cast<uint16_t>(cpu_.d[0] & 0xFFFF);
+            for (uint16_t i = 0; i < len; ++i) {
+                uint8_t c = mem_.read8(cpu_.a[0] + i);
+                if (c >= 'a' && c <= 'z') mem_.write8(cpu_.a[0] + i, static_cast<uint8_t>(c - 32));
+            }
+            cpu_.d[0] = 0;
+            return true;
+        }
+        case 0xA000: // _Open
+        case 0xA002: // _Read
+        case 0xA003: // _Write
+        case 0xA060: // _HFSDispatch
+            cpu_.d[0] = static_cast<uint32_t>(-43); // fnfErr
+            return true;
+        case 0xA001: // _Close
+        case 0xA011: // _GetEOF
+        case 0xA012: // _SetEOF
+        case 0xA018: // _GetFPos
+        case 0xA044: // _SetFPos
+            cpu_.d[0] = 0;
+            return true;
     }
     return false;
 }
@@ -874,6 +1126,8 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
     switch (op) {
         case 0xA86E: { // _InitGraf(globalPtr)
             qdGlobalsPtr_ = cpu_.pop32();
+            // Store pointer to QuickDraw globals at 0(A5) as required by MPW/THINK C/Pascal!
+            mem_.write32(cpu_.a[5], qdGlobalsPtr_);
             // Fill standard QuickDraw globals below globalPtr (thePort at 0, white -8, black -16, gray -24, ltGray -32, dkGray -40, screenBits -122)
             mem_.write32(qdGlobalsPtr_, screenPort_);
             mem_.writeBytes(qdGlobalsPtr_ - 8,  QuickDraw::PAT_WHITE.data(), 8);
@@ -1215,8 +1469,171 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             qd_.scrollRect(mem_.readRect(rPtr), dh, dv);
             return true;
         }
-        // Mac OS 7.5.5 HLE Web Browser Extension Traps (litehtml + QuickJS)
-        case 0xA8F0: { // _WebNavigate(urlPStringPtr)
+        // QuickDraw Picture Traps (0xA8F3..0xA8F7)
+        case 0xA8F3: { // _OpenPicture(picFrame) -> PicHandle
+            uint32_t framePtr = cpu_.pop32();
+            uint32_t h = mem_.newHandle(12, true);
+            if (h && framePtr) {
+                uint32_t p = mem_.derefHandle(h);
+                mem_.write16(p + 0, 12);
+                mem_.writeRect(p + 2, mem_.readRect(framePtr));
+                mem_.write16(p + 10, 0x00FF);
+            }
+            mem_.write32(cpu_.a[7], h);
+            return true;
+        }
+        case 0xA8F4: { // _PicComment(kind: int16, dataSize: int16, dataHandle: Handle)
+            cpu_.pop32(); cpu_.pop16(); cpu_.pop16();
+            return true;
+        }
+        case 0xA8F5: // _ClosePicture()
+            return true;
+        case 0xA8F6: { // _DrawPicture(myPicture: PicHandle, dstRect: Rect*)
+            /*uint32_t dstRect =*/ cpu_.pop32();
+            /*uint32_t picH =*/ cpu_.pop32();
+            return true;
+        }
+        case 0xA8F7: { // _KillPicture(myPicture: PicHandle)
+            uint32_t picH = cpu_.pop32();
+            if (picH) mem_.disposeHandle(picH);
+            return true;
+        }
+        // Color QuickDraw / GDevice / Palette / Port Helpers
+        case 0xAA00: // _OpenCPort(port)
+        case 0xAA01: { // _InitCPort(port)
+            uint32_t port = cpu_.pop32();
+            int16_t scrW = static_cast<int16_t>(mem_.screenWidth());
+            int16_t scrH = static_cast<int16_t>(mem_.screenHeight());
+            initGrafPortStruct(port, {0, 0, scrH, scrW}, {0, 0, scrH, scrW});
+            currentPort_ = port;
+            if (qdGlobalsPtr_) mem_.write32(qdGlobalsPtr_, currentPort_);
+            syncQuickDrawFromPort(currentPort_);
+            return true;
+        }
+        case 0xA875: { // _SetPortBits(bm)
+            uint32_t bm = cpu_.pop32();
+            if (currentPort_ && bm) {
+                uint8_t tmp[14];
+                mem_.readBytes(bm, tmp, 14);
+                mem_.writeBytes(currentPort_ + 2, tmp, 14);
+                syncQuickDrawFromPort(currentPort_);
+            }
+            return true;
+        }
+        case 0xA876: { // _PortSize(width, height)
+            int16_t h = static_cast<int16_t>(cpu_.pop16());
+            int16_t w = static_cast<int16_t>(cpu_.pop16());
+            if (currentPort_) {
+                MacRect pr = mem_.readRect(currentPort_ + 16);
+                pr.right = static_cast<int16_t>(pr.left + w);
+                pr.bottom = static_cast<int16_t>(pr.top + h);
+                mem_.writeRect(currentPort_ + 16, pr);
+                syncQuickDrawFromPort(currentPort_);
+            }
+            return true;
+        }
+        case 0xA877: { // _MovePortTo(leftGlobal, topGlobal)
+            int16_t topG = static_cast<int16_t>(cpu_.pop16());
+            int16_t leftG = static_cast<int16_t>(cpu_.pop16());
+            if (currentPort_) {
+                MacRect b = mem_.readRect(currentPort_ + 8);
+                int16_t bw = static_cast<int16_t>(b.width());
+                int16_t bh = static_cast<int16_t>(b.height());
+                mem_.writeRect(currentPort_ + 8, {static_cast<int16_t>(-topG), static_cast<int16_t>(-leftG),
+                                                  static_cast<int16_t>(bh - topG), static_cast<int16_t>(bw - leftG)});
+                syncQuickDrawFromPort(currentPort_);
+            }
+            return true;
+        }
+        case 0xA878: { // _SetOrigin(h, v)
+            int16_t v = static_cast<int16_t>(cpu_.pop16());
+            int16_t h = static_cast<int16_t>(cpu_.pop16());
+            if (currentPort_) {
+                MacRect pr = mem_.readRect(currentPort_ + 16);
+                int16_t dh = static_cast<int16_t>(h - pr.left);
+                int16_t dv = static_cast<int16_t>(v - pr.top);
+                MacRect b = mem_.readRect(currentPort_ + 8);
+                mem_.writeRect(currentPort_ + 8, {static_cast<int16_t>(b.top + dv), static_cast<int16_t>(b.left + dh),
+                                                  static_cast<int16_t>(b.bottom + dv), static_cast<int16_t>(b.right + dh)});
+                mem_.writeRect(currentPort_ + 16, {v, h, static_cast<int16_t>(pr.bottom + dv), static_cast<int16_t>(pr.right + dh)});
+                syncQuickDrawFromPort(currentPort_);
+            }
+            return true;
+        }
+        case 0xAA29: // _GetDeviceList() -> GDHandle
+        case 0xAA2A: // _GetMainDevice() -> GDHandle
+        case 0xAA32: { // _GetGDevice() -> GDHandle
+            mem_.write32(cpu_.a[7], mainGDeviceHandle_);
+            return true;
+        }
+        case 0xAA27: { // _GetMaxDevice(globalRect) -> GDHandle
+            cpu_.pop32();
+            mem_.write32(cpu_.a[7], mainGDeviceHandle_);
+            return true;
+        }
+        case 0xAA2B: { // _GetNextDevice(curDevice) -> GDHandle
+            cpu_.pop32();
+            mem_.write32(cpu_.a[7], 0);
+            return true;
+        }
+        case 0xAA31: { // _SetGDevice(gd)
+            cpu_.pop32();
+            return true;
+        }
+        case 0xAA2C: { // _TestDeviceAttribute(gdh, attribute) -> Boolean
+            int16_t attr = static_cast<int16_t>(cpu_.pop16());
+            cpu_.pop32();
+            bool has = (attr == 0 && qd_.colorMode()) || attr == 11 || attr == 13 || attr == 15;
+            mem_.write16(cpu_.a[7], has ? 0x0100 : 0x0000);
+            return true;
+        }
+        case 0xAA19: { // _GetForeColor(color: RGBColor*)
+            uint32_t ptr = cpu_.pop32();
+            if (ptr) {
+                RGBColor c = qd_.state().foreColor;
+                mem_.write16(ptr + 0, static_cast<uint16_t>(c.r * 257));
+                mem_.write16(ptr + 2, static_cast<uint16_t>(c.g * 257));
+                mem_.write16(ptr + 4, static_cast<uint16_t>(c.b * 257));
+            }
+            return true;
+        }
+        case 0xAA1A: { // _GetBackColor(color: RGBColor*)
+            uint32_t ptr = cpu_.pop32();
+            if (ptr) {
+                RGBColor c = qd_.state().backColor;
+                mem_.write16(ptr + 0, static_cast<uint16_t>(c.r * 257));
+                mem_.write16(ptr + 2, static_cast<uint16_t>(c.g * 257));
+                mem_.write16(ptr + 4, static_cast<uint16_t>(c.b * 257));
+            }
+            return true;
+        }
+        case 0xAA03: { // _NewPixMap() -> PixMapHandle
+            mem_.write32(cpu_.a[7], mem_.newHandle(50, true));
+            return true;
+        }
+        case 0xAA04: { // _DisposPixMap(pm)
+            uint32_t h = cpu_.pop32();
+            if (h) mem_.disposeHandle(h);
+            return true;
+        }
+        case 0xAA91: { // _NewPalette(entries, srcColors, srcUsage, srcTolerance) -> PaletteHandle
+            cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); cpu_.pop16();
+            mem_.write32(cpu_.a[7], mem_.newHandle(16, true));
+            return true;
+        }
+        case 0xAA92: { // _GetNewPalette(paletteID) -> PaletteHandle
+            cpu_.pop16();
+            mem_.write32(cpu_.a[7], mem_.newHandle(16, true));
+            return true;
+        }
+        case 0xAA93: { uint32_t h = cpu_.pop32(); if (h) mem_.disposeHandle(h); return true; } // _DisposePalette
+        case 0xAA94: { cpu_.pop32(); return true; } // _ActivatePalette(srcWindow)
+        case 0xAA95: { cpu_.pop16(); cpu_.pop32(); cpu_.pop32(); return true; } // _SetPalette(dstWindow, srcPalette, cUpdates)
+        case 0xAA96: { cpu_.pop32(); mem_.write32(cpu_.a[7], 0); return true; } // _GetPalette(srcWindow) -> PaletteHandle
+        case 0xAA97: // _PmForeColor(dstEntry)
+        case 0xAA98: { cpu_.pop16(); return true; } // _PmBackColor(dstEntry)
+        // Mac OS 7.5.5 HLE Web Browser Extension Traps (0xAE00..0xAE07 — non-conflicting!)
+        case 0xAE00: { // _WebNavigate(urlPStringPtr)
             uint32_t strPtr = cpu_.pop32();
             std::string url = mem_.readPString(strPtr);
             if (url == "@back") web_.goBack();
@@ -1226,14 +1643,14 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             else web_.navigate(url);
             return true;
         }
-        case 0xA8F1: { // _WebRender(viewportRectPtr)
+        case 0xAE01: { // _WebRender(viewportRectPtr)
             uint32_t rPtr = cpu_.pop32();
             web_.poll();
             syncQuickDrawFromPort(currentPort_);
             web_.render(mem_.readRect(rPtr), true);
             return true;
         }
-        case 0xA8F2: { // _WebClick(localPtLong, viewportRectPtr)
+        case 0xAE02: { // _WebClick(localPtLong, viewportRectPtr)
             uint32_t rPtr = cpu_.pop32();
             uint32_t ptVal = cpu_.pop32();
             int16_t lv = static_cast<int16_t>((ptVal >> 16) & 0xFFFF);
@@ -1244,27 +1661,27 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             }
             return true;
         }
-        case 0xA8F3: { // _WebScroll(deltaY: int16)
+        case 0xAE03: { // _WebScroll(deltaY: int16)
             int16_t dy = static_cast<int16_t>(cpu_.pop16());
             web_.scrollBy(dy);
             return true;
         }
-        case 0xA8F4: { // _WebGetURL(outPStringPtr)
+        case 0xAE04: { // _WebGetURL(outPStringPtr)
             uint32_t strPtr = cpu_.pop32();
             if (strPtr) mem_.writePString(strPtr, web_.currentUrl(), 62);
             return true;
         }
-        case 0xA8F5: { // _WebToggleJS()
+        case 0xAE05: { // _WebToggleJS()
             web_.setJsEnabled(!web_.jsEnabled());
             web_.reload();
             return true;
         }
-        case 0xA8F6: { // _WebGetStatus(outPStringPtr)
+        case 0xAE06: { // _WebGetStatus(outPStringPtr)
             uint32_t strPtr = cpu_.pop32();
             if (strPtr) mem_.writePString(strPtr, web_.statusText(), 62);
             return true;
         }
-        case 0xA8F7: { // _WebKey(ascii: int16) -> D0 = 1 if consumed by focused HTML input, 0 otherwise
+        case 0xAE07: { // _WebKey(ascii: int16) -> D0 = 1 if consumed by focused HTML input, 0 otherwise
             uint8_t ch = static_cast<uint8_t>(cpu_.pop16() & 0xFF);
             bool used = web_.hasFocusedInput() && web_.handleKeyDown(ch, false, false);
             cpu_.d[0] = used ? 1u : 0u;
@@ -1349,7 +1766,8 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             redrawDesktopAndWindows();
             return true;
 
-        case 0xA913: { // _NewWindow(wStorage, boundsRect, title, visible, procID, behind, goAwayFlag, refCon) -> WindowPtr
+        case 0xA913: // _NewWindow
+        case 0xAA45: { // _NewCWindow(wStorage, boundsRect, title, visible, procID, behind, goAwayFlag, refCon) -> WindowPtr
             uint32_t refCon     = cpu_.pop32();
             bool goAway         = (cpu_.pop16() & 0xFF00) != 0;
             uint32_t behind     = cpu_.pop32();
@@ -1839,6 +2257,30 @@ uint32_t Toolbox::loadResourceHandle(uint32_t type, int16_t id) {
 
 bool Toolbox::handleResourceTrap(uint16_t op) {
     switch (op) {
+        case 0xA994: { // _CurResFile() -> int16
+            mem_.write16(cpu_.a[7], 2);
+            return true;
+        }
+        case 0xA998: { cpu_.pop16(); return true; } // _UseResFile(refNum)
+        case 0xA9A4: { cpu_.pop32(); mem_.write16(cpu_.a[7], 2); return true; } // _HomeResFile(theResource) -> int16
+        case 0xA99B: { resLoadEnabled_ = (cpu_.pop16() & 0xFF00) != 0; return true; } // _SetResLoad(load)
+        case 0xA99C: // _CountResources(theType) -> int16
+        case 0xA80D: { // _Count1Resources(theType) -> int16
+            uint32_t type = cpu_.pop32();
+            auto list = appResources_.listType(type);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(list.size()));
+            return true;
+        }
+        case 0xA99D: // _GetIndResource(theType, index) -> Handle
+        case 0xA80E: { // _Get1IndResource(theType, index) -> Handle
+            int16_t idx = static_cast<int16_t>(cpu_.pop16());
+            uint32_t type = cpu_.pop32();
+            auto list = appResources_.listType(type);
+            uint32_t h = (idx >= 1 && idx <= static_cast<int16_t>(list.size()))
+                         ? loadResourceHandle(type, list[static_cast<size_t>(idx - 1)]->id) : 0;
+            mem_.write32(cpu_.a[7], h);
+            return true;
+        }
         case 0xA9A0: // _GetResource(theType, theID) -> Handle
         case 0xA81F: { // _Get1Resource
             int16_t id = static_cast<int16_t>(cpu_.pop16());
@@ -1847,6 +2289,76 @@ bool Toolbox::handleResourceTrap(uint16_t op) {
             mem_.write32(cpu_.a[7], h);
             return true;
         }
+        case 0xA9A1: // _GetNamedResource(theType, name) -> Handle
+        case 0xA820: { // _Get1NamedResource
+            uint32_t namePtr = cpu_.pop32();
+            uint32_t type = cpu_.pop32();
+            std::string name = mem_.readPString(namePtr);
+            uint32_t h = 0;
+            for (const auto* e : appResources_.listType(type)) {
+                if (e->name == name) { h = loadResourceHandle(type, e->id); break; }
+            }
+            mem_.write32(cpu_.a[7], h);
+            return true;
+        }
+        case 0xA9BC: { // _GetPicture(picID) -> PicHandle
+            int16_t id = static_cast<int16_t>(cpu_.pop16());
+            mem_.write32(cpu_.a[7], loadResourceHandle(fourCC("PICT"), id));
+            return true;
+        }
+        case 0xA9B9: { // _GetCursor(cursorID) -> CursHandle
+            int16_t id = static_cast<int16_t>(cpu_.pop16());
+            mem_.write32(cpu_.a[7], loadResourceHandle(fourCC("CURS"), id));
+            return true;
+        }
+        case 0xA9B8: { // _GetPattern(patID) -> PatHandle
+            int16_t id = static_cast<int16_t>(cpu_.pop16());
+            mem_.write32(cpu_.a[7], loadResourceHandle(fourCC("PAT "), id));
+            return true;
+        }
+        case 0xA9BB: { // _GetIcon(iconID) -> Handle
+            int16_t id = static_cast<int16_t>(cpu_.pop16());
+            mem_.write32(cpu_.a[7], loadResourceHandle(fourCC("ICON"), id));
+            return true;
+        }
+        case 0xA9BA: { // _GetString(stringID) -> StringHandle
+            int16_t id = static_cast<int16_t>(cpu_.pop16());
+            mem_.write32(cpu_.a[7], loadResourceHandle(fourCC("STR "), id));
+            return true;
+        }
+        case 0xA992: { cpu_.pop32(); return true; } // _DetachResource(theResource)
+        case 0xA9A5: { // _SizeResource(theResource) -> long
+            uint32_t h = cpu_.pop32();
+            mem_.write32(cpu_.a[7], h ? mem_.getHandleSize(h) : static_cast<uint32_t>(-1));
+            return true;
+        }
+        case 0xA9A6: { // _GetResAttrs(theResource) -> int16
+            cpu_.pop32();
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0xA9A8: { // _GetResInfo(theResource, VAR theID, VAR theType, VAR name)
+            uint32_t namePtr = cpu_.pop32();
+            uint32_t typePtr = cpu_.pop32();
+            uint32_t idPtr   = cpu_.pop32();
+            uint32_t h       = cpu_.pop32();
+            for (const auto& e : appResources_.entries()) {
+                if (e.handle == h && h != 0) {
+                    if (idPtr) mem_.write16(idPtr, static_cast<uint16_t>(e.id));
+                    if (typePtr) mem_.write32(typePtr, e.type);
+                    if (namePtr) mem_.writePString(namePtr, e.name);
+                    break;
+                }
+            }
+            return true;
+        }
+        case 0xA997: { // _OpenResFile(fileName) -> int16 (-1 = not found)
+            cpu_.pop32();
+            mem_.write16(lm::ResErr, static_cast<uint16_t>(-43));
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(-1));
+            return true;
+        }
+        case 0xA99A: { cpu_.pop16(); return true; } // _CloseResFile(refNum)
         case 0xA9A2: { cpu_.pop32(); return true; } // _LoadResource
         case 0xA9A3: { cpu_.pop32(); return true; } // _ReleaseResource
         case 0xA9AF: { // _ResError() -> int16
@@ -1855,12 +2367,16 @@ bool Toolbox::handleResourceTrap(uint16_t op) {
         }
         case 0xA9F0: { // _LoadSeg(segID)
             int16_t segID = static_cast<int16_t>(cpu_.pop16());
-            uint32_t retAddr = cpu_.pop32(); // Points right after 0xA9F0 (retAddr - 8 is start of JT entry)
-            uint32_t jtEntry = retAddr - 8;
-            uint16_t entryOffset = mem_.read16(jtEntry);
+            // cpu_.pc points right after 0xA9F0 inside the 8-byte jump table entry (cpu_.pc - 8).
+            // The caller's return address MUST remain untouched on the stack!
+            uint32_t jtEntry = cpu_.pc - 8;
+            bool fromJT = (jtAddr_ != 0 && jtEntry >= jtAddr_ && jtEntry + 8 <= jtAddr_ + jtSize_);
+            uint16_t entryOffset = fromJT ? mem_.read16(jtEntry) : 0;
             uint32_t codeAddr = loadCodeSegment(segID);
             if (codeAddr) {
-                cpu_.pc = codeAddr + entryOffset;
+                if (fromJT) {
+                    cpu_.pc = codeAddr + entryOffset;
+                }
             } else {
                 cpu_.halted = true;
                 cpu_.lastError = "LoadSeg failed for CODE " + std::to_string(segID);
@@ -1910,8 +2426,125 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
             beepPending_ = true;
             return true;
         }
+        case 0xA9E6: // _InitAllPacks
         case 0xA9E7: // _MoreMasters
             return true;
+        case 0xA9E1: { // _HandToHand(A0=Handle) -> A0=copyHandle, D0=err
+            uint32_t srcH = cpu_.a[0];
+            uint32_t sz = mem_.getHandleSize(srcH);
+            uint32_t dstH = mem_.newHandle(sz, false);
+            if (dstH && srcH && sz > 0) mem_.blockMove(mem_.derefHandle(srcH), mem_.derefHandle(dstH), sz);
+            cpu_.a[0] = dstH;
+            cpu_.d[0] = dstH ? 0u : static_cast<uint32_t>(-108);
+            return true;
+        }
+        case 0xA9E3: { // _PtrToHand(A0=srcPtr, D0=size) -> A0=Handle, D0=err
+            uint32_t src = cpu_.a[0];
+            uint32_t sz = cpu_.d[0];
+            uint32_t h = mem_.newHandle(sz, false);
+            if (h && src && sz > 0) mem_.blockMove(src, mem_.derefHandle(h), sz);
+            cpu_.a[0] = h;
+            cpu_.d[0] = h ? 0u : static_cast<uint32_t>(-108);
+            return true;
+        }
+        case 0xA858: { // _BitAnd(v1, v2) -> long
+            uint32_t v2 = cpu_.pop32(); uint32_t v1 = cpu_.pop32();
+            mem_.write32(cpu_.a[7], v1 & v2); return true;
+        }
+        case 0xA859: { // _BitXor(v1, v2) -> long
+            uint32_t v2 = cpu_.pop32(); uint32_t v1 = cpu_.pop32();
+            mem_.write32(cpu_.a[7], v1 ^ v2); return true;
+        }
+        case 0xA85A: { // _BitNot(v) -> long
+            uint32_t v = cpu_.pop32();
+            mem_.write32(cpu_.a[7], ~v); return true;
+        }
+        case 0xA85B: { // _BitOr(v1, v2) -> long
+            uint32_t v2 = cpu_.pop32(); uint32_t v1 = cpu_.pop32();
+            mem_.write32(cpu_.a[7], v1 | v2); return true;
+        }
+        case 0xA85C: { // _BitShift(v, count: int16) -> long
+            int16_t cnt = static_cast<int16_t>(cpu_.pop16());
+            uint32_t v = cpu_.pop32();
+            int s = cnt % 32;
+            uint32_t r = (s >= 0) ? (v << s) : (v >> (-s));
+            mem_.write32(cpu_.a[7], r); return true;
+        }
+        case 0xA85D: { // _BitTst(bytePtr, bitNum: long) -> Boolean
+            uint32_t bit = cpu_.pop32();
+            uint32_t ptr = cpu_.pop32();
+            uint8_t b = mem_.read8(ptr + (bit >> 3));
+            bool set = (b & (0x80u >> (bit & 7))) != 0;
+            mem_.write16(cpu_.a[7], set ? 0x0100 : 0x0000);
+            return true;
+        }
+        case 0xA85E: { // _BitSet(bytePtr, bitNum: long)
+            uint32_t bit = cpu_.pop32(); uint32_t ptr = cpu_.pop32();
+            uint32_t a = ptr + (bit >> 3);
+            mem_.write8(a, static_cast<uint8_t>(mem_.read8(a) | (0x80u >> (bit & 7))));
+            return true;
+        }
+        case 0xA85F: { // _BitClr(bytePtr, bitNum: long)
+            uint32_t bit = cpu_.pop32(); uint32_t ptr = cpu_.pop32();
+            uint32_t a = ptr + (bit >> 3);
+            mem_.write8(a, static_cast<uint8_t>(mem_.read8(a) & ~(0x80u >> (bit & 7))));
+            return true;
+        }
+        case 0xA86A: { // _HiWord(x: long) -> int16
+            uint32_t x = cpu_.pop32();
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>((x >> 16) & 0xFFFF)); return true;
+        }
+        case 0xA86B: { // _LoWord(x: long) -> int16
+            uint32_t x = cpu_.pop32();
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(x & 0xFFFF)); return true;
+        }
+        case 0xA868: { // _FixMul(a, b: Fixed) -> Fixed
+            int64_t b = static_cast<int32_t>(cpu_.pop32());
+            int64_t a = static_cast<int32_t>(cpu_.pop32());
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>((a * b) >> 16));
+            return true;
+        }
+        case 0xA869: { // _FixRatio(numer, denom: int16) -> Fixed
+            int32_t d = static_cast<int16_t>(cpu_.pop16());
+            int32_t n = static_cast<int16_t>(cpu_.pop16());
+            int32_t r = (d == 0) ? (n < 0 ? INT32_MIN : INT32_MAX) : ((n << 16) / d);
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(r));
+            return true;
+        }
+        case 0xA86C: { // _FixRound(x: Fixed) -> int16
+            int32_t x = static_cast<int32_t>(cpu_.pop32());
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>((x + 0x8000) >> 16));
+            return true;
+        }
+        case 0xA84D: { // _FixDiv(a, b: Fixed) -> Fixed
+            int64_t b = static_cast<int32_t>(cpu_.pop32());
+            int64_t a = static_cast<int32_t>(cpu_.pop32());
+            int32_t r = (b == 0) ? (a < 0 ? INT32_MIN : INT32_MAX) : static_cast<int32_t>((a << 16) / b);
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(r));
+            return true;
+        }
+        case 0xA807: { // _SndNewChannel(VAR chan, synth, init, userRoutine) -> OSErr
+            cpu_.pop32(); cpu_.pop32(); cpu_.pop16();
+            uint32_t chanPtr = cpu_.pop32();
+            if (chanPtr) mem_.write32(chanPtr, mem_.newPtr(64, true));
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0xA801: { // _SndDisposeChannel(chan, quietNow) -> OSErr
+            cpu_.pop16(); cpu_.pop32();
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0xA804: { // _SndDoCommand(chan, cmd, noWait) -> OSErr
+            cpu_.pop16(); cpu_.pop32(); cpu_.pop32();
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0xA805: { // _SndPlay(chan, sndHdl, async) -> OSErr
+            cpu_.pop16(); cpu_.pop32(); cpu_.pop32();
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
         case 0xA9EE: { // _Pack7 (NumToString / StringToNum)
             int16_t sel = static_cast<int16_t>(cpu_.pop16());
             if (sel == 0) { // NumToString: D0 = num, A0 = strPtr

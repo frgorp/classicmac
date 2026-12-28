@@ -695,7 +695,7 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
 
     // Navigate to about:home initially
     a.pea_pc("str_home_url");
-    a.trap(0xA8F0); // _WebNavigate
+    a.trap(0xAE00); // _WebNavigate
 
     // Initialize lastTick at -298(A5)
     a.moveL_imm_d(0, 0);
@@ -741,7 +741,7 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.trap(0xA8A7);
     a.pea_a5(-256); a.trap(0xA8A1); // _FrameRect
     a.pea_a5(-340);
-    a.trap(0xA8F4); // _WebGetURL(&strBuf)
+    a.trap(0xAE04); // _WebGetURL(&strBuf)
     a.moveW_imm_to_sp(8); a.moveW_imm_to_sp(34); a.trap(0xA893);
     a.pea_a5(-340); a.trap(0xA884); // _DrawString
 
@@ -755,7 +755,7 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.moveW_a5_to_sp(-368); a.moveW_a5_to_sp(-364);
     a.trap(0xA8A7);
     a.pea_a5(-256);
-    a.trap(0xA8F1); // _WebRender(&viewport)
+    a.trap(0xAE01); // _WebRender(&viewport)
 
     // Status bar at bottom (0, stTop, winW, winH)
     a.pea_a5(-256);
@@ -766,7 +766,7 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.moveW_imm_to_sp(0); a.moveW_a5_to_sp(-370); a.trap(0xA893);
     a.moveW_a5_to_sp(-360); a.moveW_a5_to_sp(-370); a.trap(0xA891);
     a.pea_a5(-340);
-    a.trap(0xA8F6); // _WebGetStatus(&strBuf)
+    a.trap(0xAE06); // _WebGetStatus(&strBuf)
     a.moveW_imm_to_sp(6); a.moveW_a5_to_sp(-372); a.trap(0xA893);
     a.pea_a5(-340); a.trap(0xA884);
 
@@ -791,7 +791,7 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     // If an HTML <input>/<textarea> on the page is focused, forward keystroke directly via _WebKey!
     a.moveW_d_d(0, 2); // save ascii in D2
     a.moveW_d_to_sp(0);
-    a.trap(0xA8F7); // _WebKey(ascii) -> D0 = 1 if consumed
+    a.trap(0xAE07); // _WebKey(ascii) -> D0 = 1 if consumed
     a.tstW_d(0);
     a.bne("redraw");
     a.moveW_d_d(2, 0); // restore ascii to D0
@@ -846,20 +846,20 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.trap(0xA8A7);
     a.moveL_a5_to_sp(-230);
     a.pea_a5(-256);
-    a.trap(0xA8F2); // _WebClick(localPt, &viewport)
+    a.trap(0xAE02); // _WebClick(localPt, &viewport)
     a.bra("redraw");
 
-    a.label("go_back");   a.pea_pc("str_cmd_back"); a.trap(0xA8F0); a.bra("redraw");
-    a.label("go_home");   a.pea_pc("str_home_url"); a.trap(0xA8F0); a.bra("redraw");
-    a.label("go_repo");   a.pea_pc("str_repo_url"); a.trap(0xA8F0); a.bra("redraw");
-    a.label("go_jstest"); a.pea_pc("str_js_url");   a.trap(0xA8F0); a.bra("redraw");
-    a.label("go_togjs");  a.trap(0xA8F5);           a.bra("redraw");
-    a.label("key_up");    a.moveW_imm_to_sp(-36);   a.trap(0xA8F3); a.bra("redraw");
-    a.label("key_down");  a.moveW_imm_to_sp(36);    a.trap(0xA8F3); a.bra("redraw");
-    a.label("key_pgup");  a.moveW_imm_to_sp(-180);  a.trap(0xA8F3); a.bra("redraw");
-    a.label("key_pgdn");  a.moveW_imm_to_sp(180);   a.trap(0xA8F3); a.bra("redraw");
-    a.label("key_home");  a.moveW_imm_to_sp(-30000); a.trap(0xA8F3); a.bra("redraw");
-    a.label("key_end");   a.moveW_imm_to_sp(30000);  a.trap(0xA8F3); a.bra("redraw");
+    a.label("go_back");   a.pea_pc("str_cmd_back"); a.trap(0xAE00); a.bra("redraw");
+    a.label("go_home");   a.pea_pc("str_home_url"); a.trap(0xAE00); a.bra("redraw");
+    a.label("go_repo");   a.pea_pc("str_repo_url"); a.trap(0xAE00); a.bra("redraw");
+    a.label("go_jstest"); a.pea_pc("str_js_url");   a.trap(0xAE00); a.bra("redraw");
+    a.label("go_togjs");  a.trap(0xAE05);           a.bra("redraw");
+    a.label("key_up");    a.moveW_imm_to_sp(-36);   a.trap(0xAE03); a.bra("redraw");
+    a.label("key_down");  a.moveW_imm_to_sp(36);    a.trap(0xAE03); a.bra("redraw");
+    a.label("key_pgup");  a.moveW_imm_to_sp(-180);  a.trap(0xAE03); a.bra("redraw");
+    a.label("key_pgdn");  a.moveW_imm_to_sp(180);   a.trap(0xAE03); a.bra("redraw");
+    a.label("key_home");  a.moveW_imm_to_sp(-30000); a.trap(0xAE03); a.bra("redraw");
+    a.label("key_end");   a.moveW_imm_to_sp(30000);  a.trap(0xAE03); a.bra("redraw");
 
     // Periodically refresh (every 4 ticks) so async HTTPS loads & scrollbar drags update smoothly!
     a.label("check_refresh");

@@ -44,6 +44,7 @@ public:
     bool halted = false;
     uint64_t totalInstructions = 0;
     uint64_t totalCycles = 0;
+    uint32_t zeroOpRun_ = 0;
     std::string lastError;
 
     // Stack helpers (big-endian on A7)

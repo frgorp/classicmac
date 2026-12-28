@@ -103,6 +103,7 @@ public:
     bool launchApplication(const std::string& appName, const ResourceFork& rsrc, std::string& errorMsg);
     void stopApplication();
     bool isAppRunning() const { return appRunning_; }
+    bool isAppCrashed() const { return appCrashed_; }
     bool currentAppSupportsHiRes() const { return appHasHiResHeader_; }
     bool isResolutionFallbackActive() const { return resolutionFallbackActive_; }
     bool isSpeedUnlocked() const { return appRunning_ && qd_.hiResMode() && appHasHiResHeader_; }
@@ -144,6 +145,7 @@ public:
     // Render current 68k app's menu bar and window frames (called on redraw / updates)
     void drawAppChrome();
     void drawAppMenuBar();
+    void drawCrashDialog();
 
     // Shared litehtml + QuickJS web engine (used by both OS-embedded browser & 68k MacWeb app!)
     WebEngine& webEngine() { return web_; }
@@ -162,6 +164,8 @@ private:
     ResourceFork appResources_;
     std::string appName_;
     bool appRunning_ = false;
+    bool appCrashed_ = false;
+    bool crashDialogDrawn_ = false;
     bool appHasHiResHeader_ = false;
     bool savedDesktopHiRes_ = false;
     bool resolutionFallbackActive_ = false;
@@ -174,6 +178,9 @@ private:
     uint32_t qdGlobalsPtr_ = 0; // Address of thePort (A5-relative usually)
     uint32_t currentPort_  = 0;
     uint32_t screenPort_   = 0;
+    uint32_t mainGDeviceHandle_ = 0;
+    uint32_t mainPixMapHandle_  = 0;
+    bool resLoadEnabled_   = true;
 
     // Window / Menu / Control tables
     std::vector<HLEWindow> windows_;

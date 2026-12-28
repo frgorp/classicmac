@@ -2736,6 +2736,13 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
     }
 
     if (tb_.isAppRunning()) {
+        if (tb_.isAppCrashed()) {
+            // Click anywhere on the Bomb dialog to return cleanly to Finder!
+            std::string err = cpu_.lastError;
+            forceQuitApp();
+            if (!err.empty()) showToast(err);
+            return;
+        }
         uint16_t mods = (shift ? 0x0200 : 0) | (cmd ? 0x0100 : 0);
         tb_.postMouseDown(x, y, mods);
         return;
@@ -3043,6 +3050,12 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
     }
 
     if (tb_.isAppRunning()) {
+        if (tb_.isAppCrashed() && (ascii == '\r' || ascii == '\n' || ascii == 27 || (cmd && (ascii == 'q' || ascii == 'Q')))) {
+            std::string err = cpu_.lastError;
+            forceQuitApp();
+            if (!err.empty()) showToast(err);
+            return;
+        }
         if (cmd && (ascii == 'q' || ascii == 'Q')) {
             forceQuitApp();
             return;

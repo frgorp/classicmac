@@ -408,8 +408,8 @@ TEST_F(EmulatorFixture, BothEmbeddedAndNative68kBrowserModesWork) {
     for (int step = 0; step < 30 && !(sawWebNav && sawWebRender); ++step) {
         cpu.run(50);
         for (const auto& entry : tb.trapLog()) {
-            if (entry.trap == 0xA8F0) sawWebNav = true;
-            if (entry.trap == 0xA8F1) sawWebRender = true;
+            if (entry.trap == 0xAE00) sawWebNav = true;
+            if (entry.trap == 0xAE01) sawWebRender = true;
         }
     }
     EXPECT_GT(cpu.totalInstructions, 50u);
@@ -1540,6 +1540,78 @@ TEST_F(EmulatorFixture, RightClickExecutableToggleAndHostVolumePersistence) {
     EXPECT_EQ(persisted, "!Initial");
 
     fs::remove_all(tmpDir, ec);
+}
+
+TEST_F(EmulatorFixture, MultiSegmentLoadSegA5InitGrafAndCleanCrashRecovery) {
+    // 1. Build a real 2-segment 68000 application (CODE 0 + CODE 1 + CODE 2):
+    //    - CODE 1 calls JSR 0x28(A5) (Jump Table Entry 1 -> _LoadSeg CODE 2)
+    //    - CODE 2 writes 0x1234 into D0 and returns via RTS to CODE 1!
+    //    - CODE 1 verifies A5(0) after _InitGraf and exits via _ExitToShell!
+    ResourceFork rf;
+
+    // CODE 0: aboveA5=0x40, belowA5=0x100, jtSize=16 (2 entries), jtOffset=0x20
+    std::vector<uint8_t> code0 = {
+        0x00, 0x00, 0x00, 0x40, // aboveA5
+        0x00, 0x00, 0x01, 0x00, // belowA5
+        0x00, 0x00, 0x00, 0x10, // jtSize = 16
+        0x00, 0x00, 0x00, 0x20, // jtOffset = 0x20
+        // JT Entry 0 (offset 0x20): entryOffset=0, MOVE.W #1,-(SP), _LoadSeg
+        0x00, 0x00, 0x3F, 0x3C, 0x00, 0x01, 0xA9, 0xF0,
+        // JT Entry 1 (offset 0x28): entryOffset=0, MOVE.W #2,-(SP), _LoadSeg
+        0x00, 0x00, 0x3F, 0x3C, 0x00, 0x02, 0xA9, 0xF0
+    };
+
+    // CODE 1: 4-byte header + PEA -4(A5); _InitGraf; JSR 0x2A(A5); _ExitToShell
+    std::vector<uint8_t> code1 = {
+        0x00, 0x00, 0x00, 0x01, // segment header
+        0x48, 0x6D, 0xFF, 0xFC, // PEA -4(A5)
+        0xA8, 0x6E,             // _InitGraf
+        0x4E, 0xAD, 0x00, 0x2A, // JSR 0x2A(A5) -> JT Entry 1 + 2 -> _LoadSeg(2)!
+        0xA9, 0xF4              // _ExitToShell
+    };
+
+    // CODE 2: 4-byte header + MOVE.W #$1234, D0; RTS
+    std::vector<uint8_t> code2 = {
+        0x00, 0x08, 0x00, 0x01, // segment header
+        0x30, 0x3C, 0x12, 0x34, // MOVE.W #$1234, D0
+        0x4E, 0x75              // RTS back to CODE 1!
+    };
+
+    rf.addResource(fourCC("CODE"), 0, code0);
+    rf.addResource(fourCC("CODE"), 1, code1);
+    rf.addResource(fourCC("CODE"), 2, code2);
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("MultiSegApp", rf, err)) << err;
+    tb.tickFrame(1000);
+    // Must have jumped to CODE 2, set D0=0x1234, RTS'd cleanly back to CODE 1, and exited cleanly!
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+    EXPECT_EQ(cpu.d[0] & 0xFFFFu, 0x1234u);
+    EXPECT_EQ(mem.read32(cpu.a[5]), cpu.a[5] - 4u); // _InitGraf wrote qdGlobalsPtr at 0(A5)!
+
+    // 2. Verify unimplemented Toolbox trap halts cleanly with Bomb dialog instead of hanging!
+    ResourceFork badRf;
+    std::vector<uint8_t> badCode1 = {
+        0x00, 0x00, 0x00, 0x01,
+        0xAA, 0xFE,             // Unimplemented Toolbox trap
+        0x60, 0xFE              // BRA.S self (would hang forever if trap didn't halt!)
+    };
+    badRf.addResource(fourCC("CODE"), 0, code0);
+    badRf.addResource(fourCC("CODE"), 1, badCode1);
+
+    MacDesktop desktop(mem, cpu, qd, tb);
+    desktop.reset(true);
+    ASSERT_TRUE(tb.launchApplication("BadTrapApp", badRf, err)) << err;
+    desktop.tick();
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_TRUE(tb.isAppCrashed());
+    EXPECT_NE(cpu.lastError.find("AAFE"), std::string::npos);
+
+    // Clicking the Bomb dialog returns cleanly to Finder!
+    desktop.onMouseDown(256, 200, false, false, false);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
 }
 
 } // namespace

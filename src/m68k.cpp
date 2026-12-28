@@ -47,6 +47,7 @@ void M68kCPU::reset() {
     halted = true;
     totalInstructions = 0;
     totalCycles = 0;
+    zeroOpRun_ = 0;
     lastError.clear();
 }
 
@@ -127,9 +128,10 @@ uint32_t M68kCPU::calcEffectiveAddr(uint8_t mode, uint8_t reg) {
             uint8_t xreg = (ext >> 12) & 7;
             bool isA = (ext & 0x8000) != 0;
             bool isLong = (ext & 0x0800) != 0;
+            int scale = (ext >> 9) & 3;
             uint32_t xval = isA ? a[xreg] : d[xreg];
             int32_t idx = isLong ? static_cast<int32_t>(xval) : static_cast<int16_t>(xval & 0xFFFF);
-            return a[reg] + static_cast<int32_t>(disp) + idx;
+            return a[reg] + static_cast<int32_t>(disp) + (idx << scale);
         }
         case 7: {
             switch (reg) {
@@ -147,9 +149,10 @@ uint32_t M68kCPU::calcEffectiveAddr(uint8_t mode, uint8_t reg) {
                     uint8_t xreg = (ext >> 12) & 7;
                     bool isA = (ext & 0x8000) != 0;
                     bool isLong = (ext & 0x0800) != 0;
+                    int scale = (ext >> 9) & 3;
                     uint32_t xval = isA ? a[xreg] : d[xreg];
                     int32_t idx = isLong ? static_cast<int32_t>(xval) : static_cast<int16_t>(xval & 0xFFFF);
-                    return base + static_cast<int32_t>(disp) + idx;
+                    return base + static_cast<int32_t>(disp) + (idx << scale);
                 }
             }
             break;
@@ -278,7 +281,26 @@ int M68kCPU::step() {
     if (halted) return 0;
 
     uint32_t opPC = pc;
+    if (opPC < 0x100 || opPC >= RAM_SIZE + ROM_SIZE || (opPC & 1u) != 0) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "Invalid PC $%06X (bus/address fault)", opPC);
+        lastError = buf;
+        halted = true;
+        return 0;
+    }
+
     uint16_t op = fetch16();
+    if (op == 0x0000) {
+        if (++zeroOpRun_ >= 32) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "Runaway zero-memory execution at PC $%06X", opPC);
+            lastError = buf;
+            halted = true;
+            return 0;
+        }
+    } else {
+        zeroOpRun_ = 0;
+    }
     totalInstructions++;
     uint8_t group = (op >> 12) & 0xF;
 
@@ -581,7 +603,7 @@ void M68kCPU::execGroup4(uint16_t op) {
         return;
     }
 
-    // EXT.W / EXT.L
+    // EXT.W / EXT.L / EXTB.L (68020)
     if ((op & 0xFFB8) == 0x4880 && mode == 0) {
         if (op & 0x0040) { // EXT.L
             uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(d[reg] & 0xFFFF)));
@@ -594,6 +616,80 @@ void M68kCPU::execGroup4(uint16_t op) {
         }
         setFlag(sr::V, false);
         setFlag(sr::C, false);
+        return;
+    }
+    if ((op & 0xFFF8) == 0x49C0) { // EXTB.L Dn (68020)
+        uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(d[reg] & 0xFF)));
+        d[reg] = v;
+        setNZ(v, 4);
+        setFlag(sr::V, false);
+        setFlag(sr::C, false);
+        return;
+    }
+    if ((op & 0xFFF8) == 0x4808) { // LINK.L An, #disp32 (68020)
+        int32_t disp = static_cast<int32_t>(fetch32());
+        push32(a[reg]);
+        a[reg] = a[7];
+        a[7] += disp;
+        return;
+    }
+    if ((op & 0xFFC0) == 0x4C00) { // MULS.L / MULU.L (68020)
+        uint16_t ext = fetch16();
+        EA ea = decodeEA(mode, reg, 4);
+        uint32_t src = readEA(ea, 4);
+        int dl = (ext >> 12) & 7;
+        int dh = ext & 7;
+        bool isSigned = (ext & 0x0800) != 0;
+        bool is64 = (ext & 0x0400) != 0;
+        if (isSigned) {
+            int64_t r = static_cast<int64_t>(static_cast<int32_t>(d[dl])) * static_cast<int64_t>(static_cast<int32_t>(src));
+            d[dl] = static_cast<uint32_t>(r & 0xFFFFFFFFull);
+            if (is64) d[dh] = static_cast<uint32_t>((static_cast<uint64_t>(r) >> 32) & 0xFFFFFFFFull);
+            setFlag(sr::N, is64 ? (r < 0) : ((d[dl] & 0x80000000u) != 0));
+            setFlag(sr::Z, is64 ? (r == 0) : (d[dl] == 0));
+            setFlag(sr::V, !is64 && (r < INT32_MIN || r > INT32_MAX));
+        } else {
+            uint64_t r = static_cast<uint64_t>(d[dl]) * static_cast<uint64_t>(src);
+            d[dl] = static_cast<uint32_t>(r & 0xFFFFFFFFull);
+            if (is64) d[dh] = static_cast<uint32_t>((r >> 32) & 0xFFFFFFFFull);
+            setFlag(sr::N, is64 ? ((d[dh] & 0x80000000u) != 0) : ((d[dl] & 0x80000000u) != 0));
+            setFlag(sr::Z, is64 ? (r == 0) : (d[dl] == 0));
+            setFlag(sr::V, !is64 && (r > 0xFFFFFFFFull));
+        }
+        setFlag(sr::C, false);
+        return;
+    }
+    if ((op & 0xFFC0) == 0x4C40) { // DIVS.L / DIVU.L (68020)
+        uint16_t ext = fetch16();
+        EA ea = decodeEA(mode, reg, 4);
+        uint32_t divisor = readEA(ea, 4);
+        int dq = (ext >> 12) & 7;
+        int dr = ext & 7;
+        bool isSigned = (ext & 0x0800) != 0;
+        bool is64 = (ext & 0x0400) != 0;
+        setFlag(sr::C, false);
+        if (divisor == 0) { setFlag(sr::V, true); return; }
+        if (isSigned) {
+            int64_t dividend = is64
+                ? ((static_cast<int64_t>(static_cast<int32_t>(d[dr])) << 32) | static_cast<uint32_t>(d[dq]))
+                : static_cast<int64_t>(static_cast<int32_t>(d[dq]));
+            int64_t q = dividend / static_cast<int32_t>(divisor);
+            int64_t r = dividend % static_cast<int32_t>(divisor);
+            if (q < INT32_MIN || q > INT32_MAX) { setFlag(sr::V, true); return; }
+            if (dr != dq) d[dr] = static_cast<uint32_t>(static_cast<int32_t>(r));
+            d[dq] = static_cast<uint32_t>(static_cast<int32_t>(q));
+            setNZ(d[dq], 4); setFlag(sr::V, false);
+        } else {
+            uint64_t dividend = is64
+                ? ((static_cast<uint64_t>(d[dr]) << 32) | d[dq])
+                : static_cast<uint64_t>(d[dq]);
+            uint64_t q = dividend / divisor;
+            uint64_t r = dividend % divisor;
+            if (q > 0xFFFFFFFFull) { setFlag(sr::V, true); return; }
+            if (dr != dq) d[dr] = static_cast<uint32_t>(r);
+            d[dq] = static_cast<uint32_t>(q);
+            setNZ(d[dq], 4); setFlag(sr::V, false);
+        }
         return;
     }
 
@@ -740,6 +836,8 @@ void M68kCPU::execGroup6(uint16_t op) {
     int32_t disp = static_cast<int8_t>(op & 0xFF);
     if (disp == 0) {
         disp = static_cast<int16_t>(fetch16());
+    } else if (disp == -1) {
+        disp = static_cast<int32_t>(fetch32());
     }
 
     if (cc == 0x0) { // BRA
