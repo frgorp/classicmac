@@ -260,12 +260,12 @@ void QuickDraw::penNormal() {
 void QuickDraw::clearScreen(bool black) {
     if (mem_.indexedColorMode()) {
         size_t sz = static_cast<size_t>(mem_.activeScreenRowBytes()) * mem_.screenHeight();
-        if (sz <= COLOR_VRAM_SIZE) {
+        if (sz <= mem_.vramSize()) {
             std::memset(mem_.vram(), black ? 0xFF : 0x00, sz);
         }
         mem_.markVramDirty();
     }
-    if (mem_.screenSize() > 0 && mem_.screenBase() + mem_.screenSize() <= RAM_SIZE) {
+    if (mem_.screenSize() > 0 && (mem_.isExtMonoFramebuffer() || mem_.screenBase() + mem_.screenSize() <= RAM_SIZE)) {
         std::memset(mem_.framebuffer(), black ? 0xFF : 0x00, mem_.screenSize());
     }
     size_t wantSize = static_cast<size_t>(mem_.screenWidth()) * mem_.screenHeight() * 3;
@@ -282,6 +282,7 @@ void QuickDraw::renderIndexedToRGB(uint8_t* dstRGB) const {
     const uint8_t* vram = mem_.vram();
     const uint32_t* clut = mem_.clutRGBA();
     if (!vram || !clut || rb <= 0) return;
+    if (static_cast<size_t>(sh) * static_cast<size_t>(rb) > mem_.vramSize()) return;
 
     if (rb == sw) {
         const size_t n = static_cast<size_t>(sw) * sh;
@@ -316,6 +317,7 @@ void QuickDraw::renderIndexedToRGBA(uint32_t* dstRGBA) const {
     const uint8_t* vram = mem_.vram();
     const uint32_t* clut = mem_.clutRGBA();
     if (!vram || !clut || rb <= 0) return;
+    if (static_cast<size_t>(sh) * static_cast<size_t>(rb) > mem_.vramSize()) return;
 
     if (rb == sw) {
         const size_t n = static_cast<size_t>(sw) * sh;
@@ -408,8 +410,9 @@ uint8_t* QuickDraw::resolveHostPtr(uint32_t addr, uint32_t byteLen) const {
     if (addr < RAM_SIZE && byteLen <= RAM_SIZE - addr) {
         return mem_.rawRam() + addr;
     }
-    if (addr >= COLOR_VRAM_BASE && addr < COLOR_VRAM_BASE + COLOR_VRAM_SIZE &&
-        byteLen <= (COLOR_VRAM_BASE + COLOR_VRAM_SIZE) - addr) {
+    const uint32_t vramSz = mem_.vramMappedSize();
+    if (addr >= COLOR_VRAM_BASE && addr < COLOR_VRAM_BASE + vramSz &&
+        byteLen <= (COLOR_VRAM_BASE + vramSz) - addr) {
         return mem_.vram() + (addr - COLOR_VRAM_BASE);
     }
     return nullptr;

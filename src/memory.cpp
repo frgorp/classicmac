@@ -20,7 +20,8 @@ Memory::Memory()
 
 void Memory::reset() {
     std::memset(ramPtr_, 0, RAM_SIZE + ROM_SIZE);
-    std::memset(vramPtr_, 0, COLOR_VRAM_SIZE);
+    std::memset(vramPtr_, 0, vram_.size());
+    if (!extMonoFB_.empty()) std::memset(extMonoFB_.data(), 0, extMonoFB_.size());
     vramDirty_ = true;
     displayDirty_ = true;
     initDefaultClut();
@@ -167,6 +168,7 @@ void Memory::setScreenMode(bool hiRes) {
     screenHeight_         = hiRes ? HIRES_SCREEN_HEIGHT : SCREEN_HEIGHT;
     screenRowBytes_       = screenWidth_ / 8;
     screenBase_           = hiRes ? HIRES_SCREEN_BASE   : SCREEN_BASE;
+    useExtMonoFB_         = false;
     activeScreenBase_     = screenBase_;
     activeScreenRowBytes_ = static_cast<int>(screenRowBytes_);
     write32(lm::ScrnBase, activeScreenBase_);
@@ -175,8 +177,8 @@ void Memory::setScreenMode(bool hiRes) {
 }
 
 void Memory::setDisplayMode(int width, int height, int depth) {
-    uint32_t w = static_cast<uint32_t>(std::clamp(width, 64, 2048));
-    uint32_t h = static_cast<uint32_t>(std::clamp(height, 64, 2048));
+    uint32_t w = static_cast<uint32_t>(std::clamp(width, 64, static_cast<int>(MAX_DISPLAY_WIDTH)));
+    uint32_t h = static_cast<uint32_t>(std::clamp(height, 64, static_cast<int>(MAX_DISPLAY_HEIGHT)));
     int d = (depth == 8 || depth == 24 || depth == 32) ? depth : 1;
 
     screenWidth_  = w;
@@ -184,14 +186,33 @@ void Memory::setDisplayMode(int width, int height, int depth) {
     screenDepth_  = d;
     screenRowBytes_ = (w + 7u) / 8u;
 
+    // Keep classic 512x342 at authentic SCREEN_BASE; larger resolutions start at HIRES_SCREEN_BASE
+    // and automatically spill 1-bit backing to host-side extMonoFB_ so HEAP2_BASE (0x420000) is NEVER touched!
+    screenBase_ = (w <= SCREEN_WIDTH && h <= SCREEN_HEIGHT) ? SCREEN_BASE : HIRES_SCREEN_BASE;
+    const uint32_t monoBytes = screenRowBytes_ * screenHeight_;
+    if (screenBase_ + monoBytes > MONO_RAM_SAFE_LIMIT) {
+        useExtMonoFB_ = true;
+        if (extMonoFB_.size() != monoBytes) {
+            extMonoFB_.assign(monoBytes, 0);
+        } else {
+            std::memset(extMonoFB_.data(), 0, monoBytes);
+        }
+    } else {
+        useExtMonoFB_ = false;
+    }
+
     if (d == 8) {
-        // 8-bit indexed color mode backed by dedicated 1 MB VRAM at COLOR_VRAM_BASE
-        screenBase_           = (w == SCREEN_WIDTH && h == SCREEN_HEIGHT) ? SCREEN_BASE : HIRES_SCREEN_BASE;
+        // 8-bit indexed color mode backed by VRAM at COLOR_VRAM_BASE (dynamically expanded for widescreen!)
         activeScreenBase_     = COLOR_VRAM_BASE;
         activeScreenRowBytes_ = static_cast<int>((w + 1u) & ~1u); // even rowBytes (640 for 640x480)
-        vramDirty_            = true;
+        size_t needVram = std::max<size_t>(COLOR_VRAM_SIZE,
+                                           static_cast<size_t>(activeScreenRowBytes_) * h);
+        if (vram_.size() < needVram) {
+            vram_.assign(needVram, 0);
+            vramPtr_ = vram_.data();
+        }
+        vramDirty_ = true;
     } else {
-        screenBase_           = (w > SCREEN_WIDTH) ? HIRES_SCREEN_BASE : SCREEN_BASE;
         activeScreenBase_     = screenBase_;
         activeScreenRowBytes_ = static_cast<int>(screenRowBytes_);
     }
@@ -202,14 +223,16 @@ void Memory::setDisplayMode(int width, int height, int depth) {
 }
 
 uint8_t Memory::read8Slow(uint32_t addr) const {
-    if (addr >= COLOR_VRAM_BASE && addr < COLOR_VRAM_BASE + COLOR_VRAM_SIZE) {
+    const uint32_t vramSz = vramMappedSize();
+    if (addr >= COLOR_VRAM_BASE && addr < COLOR_VRAM_BASE + vramSz) {
         return vramPtr_[addr - COLOR_VRAM_BASE];
     }
     return 0;
 }
 
 uint16_t Memory::read16Slow(uint32_t addr) const {
-    if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + COLOR_VRAM_SIZE - 2u) {
+    const uint32_t vramSz = vramMappedSize();
+    if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + vramSz - 2u) {
         uint16_t v;
         std::memcpy(&v, vramPtr_ + (addr - COLOR_VRAM_BASE), 2);
         return detail::be16(v);
@@ -219,7 +242,8 @@ uint16_t Memory::read16Slow(uint32_t addr) const {
 }
 
 uint32_t Memory::read32Slow(uint32_t addr) const {
-    if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + COLOR_VRAM_SIZE - 4u) {
+    const uint32_t vramSz = vramMappedSize();
+    if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + vramSz - 4u) {
         uint32_t v;
         std::memcpy(&v, vramPtr_ + (addr - COLOR_VRAM_BASE), 4);
         return detail::be32(v);
@@ -229,14 +253,16 @@ uint32_t Memory::read32Slow(uint32_t addr) const {
 }
 
 void Memory::write8Slow(uint32_t addr, uint8_t val) {
-    if (addr >= COLOR_VRAM_BASE && addr < COLOR_VRAM_BASE + COLOR_VRAM_SIZE) {
+    const uint32_t vramSz = vramMappedSize();
+    if (addr >= COLOR_VRAM_BASE && addr < COLOR_VRAM_BASE + vramSz) {
         vramPtr_[addr - COLOR_VRAM_BASE] = val;
         vramDirty_ = true;
     }
 }
 
 void Memory::write16Slow(uint32_t addr, uint16_t val) {
-    if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + COLOR_VRAM_SIZE - 2u) {
+    const uint32_t vramSz = vramMappedSize();
+    if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + vramSz - 2u) {
         uint16_t be = detail::be16(val);
         std::memcpy(vramPtr_ + (addr - COLOR_VRAM_BASE), &be, 2);
         vramDirty_ = true;
@@ -247,7 +273,8 @@ void Memory::write16Slow(uint32_t addr, uint16_t val) {
 }
 
 void Memory::write32Slow(uint32_t addr, uint32_t val) {
-    if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + COLOR_VRAM_SIZE - 4u) {
+    const uint32_t vramSz = vramMappedSize();
+    if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + vramSz - 4u) {
         uint32_t be = detail::be32(val);
         std::memcpy(vramPtr_ + (addr - COLOR_VRAM_BASE), &be, 4);
         vramDirty_ = true;
@@ -264,8 +291,9 @@ void Memory::readBytes(uint32_t addr, void* dst, uint32_t len) const {
         std::memcpy(dst, ramPtr_ + addr, len);
         return;
     }
-    if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + COLOR_VRAM_SIZE &&
-        len <= (COLOR_VRAM_BASE + COLOR_VRAM_SIZE) - addr) {
+    const uint32_t vramSz = vramMappedSize();
+    if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + vramSz &&
+        len <= (COLOR_VRAM_BASE + vramSz) - addr) {
         std::memcpy(dst, vramPtr_ + (addr - COLOR_VRAM_BASE), len);
         return;
     }
@@ -282,8 +310,9 @@ void Memory::writeBytes(uint32_t addr, const void* src, uint32_t len) {
         std::memcpy(ramPtr_ + addr, src, len);
         return;
     }
-    if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + COLOR_VRAM_SIZE &&
-        len <= (COLOR_VRAM_BASE + COLOR_VRAM_SIZE) - addr) {
+    const uint32_t vramSz = vramMappedSize();
+    if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + vramSz &&
+        len <= (COLOR_VRAM_BASE + vramSz) - addr) {
         std::memcpy(vramPtr_ + (addr - COLOR_VRAM_BASE), src, len);
         vramDirty_ = true;
         return;
@@ -301,8 +330,9 @@ void Memory::zeroBytes(uint32_t addr, uint32_t len) {
         std::memset(ramPtr_ + addr, 0, len);
         return;
     }
-    if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + COLOR_VRAM_SIZE &&
-        len <= (COLOR_VRAM_BASE + COLOR_VRAM_SIZE) - addr) {
+    const uint32_t vramSz = vramMappedSize();
+    if (addr >= COLOR_VRAM_BASE && addr <= COLOR_VRAM_BASE + vramSz &&
+        len <= (COLOR_VRAM_BASE + vramSz) - addr) {
         std::memset(vramPtr_ + (addr - COLOR_VRAM_BASE), 0, len);
         vramDirty_ = true;
         return;
@@ -897,26 +927,27 @@ void Memory::blockMove(uint32_t src, uint32_t dst, uint32_t count) {
         std::memmove(ramPtr_ + dst, ramPtr_ + src, count);
         return;
     }
+    const uint32_t vramSz = vramMappedSize();
     // Fast path: RAM -> Color VRAM
     if (src <= RAM_SIZE + ROM_SIZE && count <= (RAM_SIZE + ROM_SIZE) - src &&
-        dst >= COLOR_VRAM_BASE && dst <= COLOR_VRAM_BASE + COLOR_VRAM_SIZE &&
-        count <= (COLOR_VRAM_BASE + COLOR_VRAM_SIZE) - dst) {
+        dst >= COLOR_VRAM_BASE && dst <= COLOR_VRAM_BASE + vramSz &&
+        count <= (COLOR_VRAM_BASE + vramSz) - dst) {
         std::memcpy(vramPtr_ + (dst - COLOR_VRAM_BASE), ramPtr_ + src, count);
         vramDirty_ = true;
         return;
     }
     // Fast path: Color VRAM -> RAM
-    if (src >= COLOR_VRAM_BASE && src <= COLOR_VRAM_BASE + COLOR_VRAM_SIZE &&
-        count <= (COLOR_VRAM_BASE + COLOR_VRAM_SIZE) - src &&
+    if (src >= COLOR_VRAM_BASE && src <= COLOR_VRAM_BASE + vramSz &&
+        count <= (COLOR_VRAM_BASE + vramSz) - src &&
         dst <= RAM_SIZE && count <= RAM_SIZE - dst) {
         std::memcpy(ramPtr_ + dst, vramPtr_ + (src - COLOR_VRAM_BASE), count);
         return;
     }
     // Fast path: Color VRAM -> Color VRAM
-    if (src >= COLOR_VRAM_BASE && src <= COLOR_VRAM_BASE + COLOR_VRAM_SIZE &&
-        count <= (COLOR_VRAM_BASE + COLOR_VRAM_SIZE) - src &&
-        dst >= COLOR_VRAM_BASE && dst <= COLOR_VRAM_BASE + COLOR_VRAM_SIZE &&
-        count <= (COLOR_VRAM_BASE + COLOR_VRAM_SIZE) - dst) {
+    if (src >= COLOR_VRAM_BASE && src <= COLOR_VRAM_BASE + vramSz &&
+        count <= (COLOR_VRAM_BASE + vramSz) - src &&
+        dst >= COLOR_VRAM_BASE && dst <= COLOR_VRAM_BASE + vramSz &&
+        count <= (COLOR_VRAM_BASE + vramSz) - dst) {
         std::memmove(vramPtr_ + (dst - COLOR_VRAM_BASE), vramPtr_ + (src - COLOR_VRAM_BASE), count);
         vramDirty_ = true;
         return;

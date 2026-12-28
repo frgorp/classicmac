@@ -183,6 +183,10 @@ void PPCToolbox::reset() {
     dragTrackHandlers_.clear();
     dragReceiveHandlers_.clear();
     stdProcTvecs_.fill(0u);
+    callLog_.clear();
+    callLogSeq_ = 0;
+    idleInEventLoop_ = false;
+    breakOnEventHit_ = false;
     outputVolume_ = 0x01000100u;
     sysBeepVolume_ = 0x01000100u;
     sysBeepState_ = 1;
@@ -673,6 +677,44 @@ void PPCToolbox::handleImportCall(uint32_t stubId) {
     }
     StubBinding& sb = stubs_[stubId];
     ++sb.callCount;
+
+    // Record live CFM import call log, deduplicating consecutive/alternating idle polls
+    // (WaitNextEvent / GetNextEvent / EventAvail / TickCount / WebPoll) with live (xN) counters!
+    const bool isIdleSym = (sb.symbol == "WaitNextEvent" || sb.symbol == "GetNextEvent" ||
+                            sb.symbol == "EventAvail"    || sb.symbol == "TickCount" ||
+                            sb.symbol == "WebPoll");
+    const uint32_t callPc = (cpu_.pc >= 4u) ? (cpu_.pc - 4u) : cpu_.pc;
+    const uint32_t callLr = cpu_.lr;
+    if (!isIdleSym) idleInEventLoop_ = false;
+
+    bool mergedIdle = false;
+    if (isIdleSym && !callLog_.empty()) {
+        // Scan trailing contiguous idle entries (up to 4) so WaitNextEvent<->WebPoll cycles
+        // tick in place rather than flooding the 128-entry ring buffer and hiding real calls!
+        size_t scanned = 0;
+        for (auto it = callLog_.rbegin(); it != callLog_.rend() && scanned < 4u; ++it, ++scanned) {
+            if (!it->idle) break;
+            if (it->symbol == sb.symbol && it->lr == callLr) {
+                ++it->count;
+                it->seq = ++callLogSeq_;
+                mergedIdle = true;
+                break;
+            }
+        }
+    }
+    if (!mergedIdle) {
+        if (callLog_.size() >= kCallLogCap) callLog_.pop_front();
+        PPCCallLogEntry ent;
+        ent.pc      = callPc;
+        ent.lr      = callLr;
+        ent.library = sb.library;
+        ent.symbol  = sb.symbol;
+        ent.count   = 1u;
+        ent.seq     = ++callLogSeq_;
+        ent.idle    = isIdleSym;
+        callLog_.push_back(std::move(ent));
+    }
+
     if (sb.fn) {
         sb.fn(*this);
     } else {
@@ -1899,17 +1941,43 @@ void PPCToolbox::handleMenuSelect() {
         return nullptr;
     };
 
+    auto isAppleMenu = [](const PPCMenu& m) -> bool {
+        return (!m.title.empty() && static_cast<uint8_t>(m.title[0]) == 0x14u) ||
+               m.title == "@" || m.menuID == 128;
+    };
+    auto effectiveMenu = [&](const PPCMenu& m) -> PPCMenu {
+        if (!immersiveMode_ || !isAppleMenu(m)) return m;
+        PPCMenu copy = m;
+        bool hasExit = false;
+        for (const auto& it : copy.items) {
+            if (it.text == "Exit Immersive Mode") { hasExit = true; break; }
+        }
+        if (!hasExit) {
+            PPCMenuItem sep;
+            sep.text = "-";
+            sep.isSeparator = true;
+            sep.enabled = false;
+            copy.items.push_back(sep);
+            PPCMenuItem exitIt;
+            exitIt.text = "Exit Immersive Mode";
+            exitIt.enabled = true;
+            copy.items.push_back(exitIt);
+        }
+        return copy;
+    };
+
     auto openSlot = [&](const MenuBarSlot& sl) {
         if (menuTrack_.active && menuTrack_.openMenuH != 0u) {
             restoreScreenRect(menuTrack_.savedRect, menuTrack_.savedPixels, menuTrack_.savedBits1);
         }
         PPCMenu* m = findMenuByHandle(sl.handle);
         if (!m) { menuTrack_ = MenuTrackState{}; return; }
+        PPCMenu eff = effectiveMenu(*m);
         menuTrack_.active     = true;
         menuTrack_.isPopup    = false;
         menuTrack_.openMenuH  = sl.handle;
         menuTrack_.openMenuID = sl.menuID;
-        menuTrack_.popupRect  = computeDropdownRect(*m, sl.rect.left, static_cast<int16_t>(mbarH));
+        menuTrack_.popupRect  = computeDropdownRect(eff, sl.rect.left, static_cast<int16_t>(mbarH));
         menuTrack_.hoverItem  = -1;
         MacRect saveBox = {
             menuTrack_.popupRect.top, menuTrack_.popupRect.left,
@@ -1944,11 +2012,12 @@ void PPCToolbox::handleMenuSelect() {
         return;
     }
 
-    int hover = hitTestMenuItem(*curMenu, menuTrack_.popupRect, mousePos_);
+    PPCMenu effCur = effectiveMenu(*curMenu);
+    int hover = hitTestMenuItem(effCur, menuTrack_.popupRect, mousePos_);
     if (mouseBtnDown_) {
         if (hover != menuTrack_.hoverItem) {
             menuTrack_.hoverItem = hover;
-            drawMenuDropdown(*curMenu, menuTrack_.popupRect, hover);
+            drawMenuDropdown(effCur, menuTrack_.popupRect, hover);
         }
         cpu_.pc -= 4u;
         cpu_.yieldRequested = true;
@@ -1958,11 +2027,19 @@ void PPCToolbox::handleMenuSelect() {
     // Released: restore framebuffer behind dropdown & return (menuID << 16) | item
     restoreScreenRect(menuTrack_.savedRect, menuTrack_.savedPixels, menuTrack_.savedBits1);
     int16_t chosenMenuID = menuTrack_.openMenuID;
+    bool choseExitImmersive = (immersiveMode_ && isAppleMenu(*curMenu) &&
+                               hover == static_cast<int>(effCur.items.size()) &&
+                               hover > static_cast<int>(curMenu->items.size()));
     menuTrack_ = MenuTrackState{};
     for (auto it = events_.begin(); it != events_.end(); ++it) {
         if (it->what == 2u) { events_.erase(it); break; }
     }
-    if (hover > 0) {
+    if (choseExitImmersive) {
+        hilitedMenuID_ = 0;
+        drawAppMenuBar();
+        retU32(0u);
+        if (onExitImmersive) onExitImmersive();
+    } else if (hover > 0) {
         hilitedMenuID_ = chosenMenuID;
         drawAppMenuBar();
         retU32((static_cast<uint32_t>(static_cast<uint16_t>(chosenMenuID)) << 16) |
@@ -5799,14 +5876,24 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("WaitNextEvent", [](PPCToolbox& tb) {
         bool got = tb.nextEventInternal(tb.argU16(0), tb.argU32(1), true);
         uint32_t sleep = tb.argU32(2);
-        if (!got && (sleep > 0u || ++tb.consecutiveNullEvents_ >= 4)) {
+        tb.idleInEventLoop_ = !got;
+        if (got && tb.breakOnEvent_) {
+            tb.breakOnEventHit_ = true;
+            tb.cpu_.yieldRequested = true;
+        } else if (!got && (sleep > 0u || ++tb.consecutiveNullEvents_ >= 4)) {
             tb.cpu_.yieldRequested = true;
         }
         tb.retBool(got);
     });
     reg("GetNextEvent", [](PPCToolbox& tb) {
         bool got = tb.nextEventInternal(tb.argU16(0), tb.argU32(1), true);
-        if (!got && ++tb.consecutiveNullEvents_ >= 8) tb.cpu_.yieldRequested = true;
+        tb.idleInEventLoop_ = !got;
+        if (got && tb.breakOnEvent_) {
+            tb.breakOnEventHit_ = true;
+            tb.cpu_.yieldRequested = true;
+        } else if (!got && ++tb.consecutiveNullEvents_ >= 8) {
+            tb.cpu_.yieldRequested = true;
+        }
         tb.retBool(got);
     });
     reg("EventAvail", [](PPCToolbox& tb) { tb.retBool(tb.nextEventInternal(tb.argU16(0), tb.argU32(1), false)); });
@@ -5905,6 +5992,11 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         else if (sel == fourCC("font")) val = 1;            // TrueType/Outline fonts
         else if (sel == fourCC("te  ")) val = 5;            // TextEdit 5
         else if (sel == fourCC("scri")) val = 1;            // Roman Script Manager
+        else if (sel == fourCC("sdev")) val = 1;            // Control Strip Manager
+        else if (sel == fourCC("dply")) val = 0x00000200;   // Display Manager 2.0
+        else if (sel == fourCC("exmn")) val = 1;            // Extensions Manager
+        else if (sel == fourCC("drag")) val = 1;            // Drag Manager
+        else if (sel == fourCC("nav ")) val = 0x02008000;   // Navigation Services 2.0
         else err = -5551; // gestaltUndefSelectorErr
         if (out && err == 0) tb.mem_.write32(out, static_cast<uint32_t>(val));
         tb.retI16(err);
@@ -8071,6 +8163,78 @@ void PPCToolbox::registerInterfaceLibHandlers() {
             tb.mem_.write32(replyPtr + 6u, fourCC("null"));
             tb.mem_.write32(replyPtr + 10u, 0u);
         }
+        tb.retI16(0);
+    });
+
+    // ---- Mac OS 7.5.5 Control Strip Manager (ControlStrip.h) ----
+    reg("SBIsControlStripVisible", [](PPCToolbox& tb) {
+        tb.retBool(tb.controlStripVisible_);
+    });
+    reg("SBShowHideControlStrip", [](PPCToolbox& tb) {
+        tb.controlStripVisible_ = tb.argBool(0);
+    });
+    reg("SBGetShowHideHotKey", [](PPCToolbox& tb) {
+        uint32_t modPtr = tb.argU32(0);
+        uint32_t keyPtr = tb.argU32(1);
+        if (modPtr) tb.mem_.write16(modPtr, 0x1100u); // cmdKey | controlKey
+        if (keyPtr) tb.mem_.write8(keyPtr, 0x01u);    // ADB 'S'
+        tb.retI16(0);
+    });
+    reg("SBSetShowHideHotKey", [](PPCToolbox& tb) {
+        tb.retI16(0);
+    });
+
+    // ---- Mac OS 7.5.5 Display Manager (Displays.h / Video.h) ----
+    reg("DMGetFirstScreenDevice", [](PPCToolbox& tb) {
+        uint32_t gd = tb.cqd_.mainGDevice();
+        if (!gd) {
+            tb.cqd_.initMainDevice(static_cast<int>(tb.mem_.screenWidth()),
+                                   static_cast<int>(tb.mem_.screenHeight()),
+                                   tb.mem_.indexedColorMode() ? 8 : 1);
+            gd = tb.cqd_.mainGDevice();
+        }
+        tb.retU32(gd);
+    });
+    reg("DMGetNextScreenDevice", [](PPCToolbox& tb) {
+        tb.retU32(0u); // Single virtual display
+    });
+    reg("DMGetDisplayMode", [](PPCToolbox& tb) {
+        uint32_t swPtr = tb.argU32(1);
+        if (!swPtr) { tb.retI16(MacVFS::paramErr); return; }
+        uint16_t csMode = tb.mem_.indexedColorMode() ? 0x0083u
+                        : (tb.qd_.colorMode() ? 0x0085u : 0x0080u);
+        uint32_t csData = (tb.mem_.screenWidth() << 16) | (tb.mem_.screenHeight() & 0xFFFFu);
+        tb.mem_.write16(swPtr + 0u, csMode);
+        tb.mem_.write32(swPtr + 2u, csData);
+        tb.mem_.write16(swPtr + 6u, 0u);
+        tb.mem_.write32(swPtr + 8u, tb.mem_.activeScreenBase());
+        tb.mem_.write32(swPtr + 12u, 0u);
+        tb.retI16(0);
+    });
+    reg("DMGetGDeviceByDisplayID", [](PPCToolbox& tb) {
+        uint32_t dispID   = tb.argU32(0);
+        uint32_t outGdPtr = tb.argU32(1);
+        bool failToMain   = tb.argBool(2);
+        if (!outGdPtr) { tb.retI16(MacVFS::paramErr); return; }
+        uint32_t gd = tb.cqd_.mainGDevice();
+        if (!gd) {
+            tb.cqd_.initMainDevice(static_cast<int>(tb.mem_.screenWidth()),
+                                   static_cast<int>(tb.mem_.screenHeight()),
+                                   tb.mem_.indexedColorMode() ? 8 : 1);
+            gd = tb.cqd_.mainGDevice();
+        }
+        if (dispID == 0u || dispID == 1u || failToMain) {
+            tb.mem_.write32(outGdPtr, gd);
+            tb.retI16(0);
+        } else {
+            tb.mem_.write32(outGdPtr, 0u);
+            tb.retI16(-6220); // kDMDisplayNotFoundErr
+        }
+    });
+    reg("DMGetDisplayIDByGDevice", [](PPCToolbox& tb) {
+        uint32_t outIdPtr = tb.argU32(1);
+        if (!outIdPtr) { tb.retI16(MacVFS::paramErr); return; }
+        tb.mem_.write32(outIdPtr, 1u);
         tb.retI16(0);
     });
 }

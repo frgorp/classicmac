@@ -10,6 +10,10 @@ struct EmulatorConfig {
     bool colorMode = true;
     bool hiResMode = true;
     bool force640x480 = false;
+    int display_width = 1024;
+    int display_height = 684;
+    bool auto_fit_resolution = false;
+    bool immersive_mode = false;
     int scale = 2;
     bool dynamicScale = true;
     bool sharpScale = true;
@@ -23,6 +27,9 @@ struct EmulatorConfig {
     bool crtPreset = false;
     bool scanlines = false;
     std::string customShaderFile;
+
+    // [extensions]
+    std::string disabled_extensions;      // Comma-separated disabled System Extension / Control Strip Module IDs
 
     // [cpu]
     bool turboSpeed = true;

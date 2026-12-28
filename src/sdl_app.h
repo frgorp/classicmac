@@ -191,6 +191,10 @@ struct LaunchOptions {
     bool scanlines = false;
     bool muteAudio = false;
     int scale = 2;
+    int displayWidth = 0;         // >0 from --res WxH
+    int displayHeight = 0;        // >0 from --res WxH
+    bool autoFitResolution = false; // --auto-res
+    bool immersiveMode = false;     // --immersive
     std::string customShaderFile;
     std::string openFile;
     std::string sharedDir;
@@ -210,6 +214,9 @@ struct LaunchOptions {
     bool cliSetScanlines = false;
     bool cliSetMuteAudio = false;
     bool cliSetScale = false;
+    bool cliSetDisplayRes = false;
+    bool cliSetAutoFitRes = false;
+    bool cliSetImmersive = false;
 };
 
 // Debounces transient 1-2 frame HideCursor/ShowCursor blips (e.g. DinoPark Tycoon CopyBits blits)
@@ -315,6 +322,18 @@ private:
     bool sharpScale_ = true;  // Sharp-Bilinear pixel-art filter on fractional scales + 1:1 snap
     bool smoothFilter_ = false;
     bool bezel_ = true;
+    bool autoFitResolution_ = false;
+    bool immersiveMode_ = false;
+    bool hasPreImmState_ = false;
+    int preImmWinX_ = 0;
+    int preImmWinY_ = 0;
+    int preImmWinW_ = 1024;
+    int preImmWinH_ = 740;
+    int preImmMacW_ = 1024;
+    int preImmMacH_ = 684;
+    bool preImmAutoFit_ = false;
+    int lastAutoFitW_ = 0;
+    int lastAutoFitH_ = 0;
     PhosphorMode phosphor_ = PhosphorMode::ClassicCRT;
     std::vector<uint32_t> srcRGBA_;
     uint32_t texId_ = 0;
@@ -399,6 +418,13 @@ private:
     double ppcLiveMips_ = 0.0;
     uint64_t ppcPrevFrameInsns_ = 0;
     uint64_t ppcFrameInsnsDelta_ = 0;
+    uint64_t m68kMipsLastInsns_ = 0;
+    double m68kMipsLastSec_ = 0.0;
+    double m68kLiveMips_ = 0.0;
+    uint64_t m68kPrevFrameInsns_ = 0;
+    uint64_t m68kFrameInsnsDelta_ = 0;
+    bool ppcUserTraceOverride_ = false;
+    bool ppcAutoTraceActive_ = false;
 
     // PowerPC Debugger previous-step register snapshot for changed-register amber highlighting
     bool ppcPrevValid_ = false;
@@ -449,6 +475,9 @@ private:
     // Actions
     void snapWindowToScale(int s);
     void zoomWindowBy(double factor);
+    void applyDisplayResolution(int width, int height, bool resizeWindow = true, bool persist = true);
+    void setImmersiveMode(bool active);
+    void syncAutoFitResolution(int winW, int winH);
     void triggerOpenMacFile();
     void triggerExtractArchive();
     void triggerMountHostFolder();

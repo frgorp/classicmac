@@ -90,6 +90,9 @@ static constexpr uint32_t SCREEN_BASE        = 0x3FA700;        // Authentic 4MB
 static constexpr uint32_t HIRES_SCREEN_WIDTH  = 1024;
 static constexpr uint32_t HIRES_SCREEN_HEIGHT = 684;
 static constexpr uint32_t HIRES_SCREEN_BASE   = 0x3E4000;        // 0x3E4000..0x3F9600 (safe above A5 world)
+static constexpr uint32_t MONO_RAM_SAFE_LIMIT = 0x410000;        // Guard band below HEAP2_BASE (0x420000)
+static constexpr uint32_t MAX_DISPLAY_WIDTH   = 3840;            // Up to 4K UHD dynamic desktop
+static constexpr uint32_t MAX_DISPLAY_HEIGHT  = 2160;
 
 // Memory regions in RAM
 static constexpr uint32_t MASTER_PTR_BASE   = 0x010000; // 16384 Handle master pointers (64 KB)
@@ -235,12 +238,17 @@ public:
     // Direct pointers for fast framebuffer, VRAM, CPU fetch & debug access
     uint8_t* rawRam() { return ramPtr_; }
     const uint8_t* rawRam() const { return ramPtr_; }
-    uint8_t* framebuffer() { return ramPtr_ + screenBase_; }
-    const uint8_t* framebuffer() const { return ramPtr_ + screenBase_; }
+    uint8_t* framebuffer() { return useExtMonoFB_ ? extMonoFB_.data() : (ramPtr_ + screenBase_); }
+    const uint8_t* framebuffer() const { return useExtMonoFB_ ? extMonoFB_.data() : (ramPtr_ + screenBase_); }
+    bool isExtMonoFramebuffer() const { return useExtMonoFB_; }
 
-    // 8-bit Color VRAM & CLUT (Mac II / Color QuickDraw)
+    // 8-bit Color VRAM & CLUT (Mac II / Color QuickDraw; dynamically expandable for widescreen)
     uint8_t* vram() { return vramPtr_; }
     const uint8_t* vram() const { return vramPtr_; }
+    size_t vramSize() const { return vram_.size(); }
+    uint32_t vramMappedSize() const {
+        return static_cast<uint32_t>(std::min<size_t>(vram_.size(), 0x01000000u - COLOR_VRAM_BASE));
+    }
     bool vramDirty() const { return vramDirty_; }
     void markVramDirty() { vramDirty_ = true; }
     void clearVramDirty() { vramDirty_ = false; }
@@ -254,10 +262,10 @@ public:
     void setClutEntry(uint8_t idx, uint8_t r, uint8_t g, uint8_t b);
     const uint32_t* clutRGBA() const { return clutRGBA_.data(); }
 
-    // Dynamic Display Resolution & Color Depth (Classic 512x342, HiRes 1024x684, Mac II 640x480 8-bit)
+    // Dynamic Display Resolution & Color Depth (Classic 512x342 .. 4K 3840x2160, 1/8/24/32-bit)
     void setScreenMode(bool hiRes);
     void setDisplayMode(int width, int height, int depth);
-    bool isHiRes() const { return screenWidth_ > SCREEN_WIDTH && screenDepth_ != 8; }
+    bool isHiRes() const { return (screenWidth_ > SCREEN_WIDTH || screenHeight_ > SCREEN_HEIGHT) && screenDepth_ != 8; }
     uint32_t screenWidth() const { return screenWidth_; }
     uint32_t screenHeight() const { return screenHeight_; }
     uint32_t screenRowBytes() const { return screenRowBytes_; }
@@ -314,8 +322,10 @@ public:
 private:
     std::vector<uint8_t> ram_;  // Contiguous [0..RAM_SIZE-1] RAM + [ROM_BASE..ROM_BASE+ROM_SIZE-1] ROM
     uint8_t* ramPtr_ = nullptr;
-    std::vector<uint8_t> vram_; // 1 MB 8-bit Color VRAM mapped at COLOR_VRAM_BASE
+    std::vector<uint8_t> vram_; // 8-bit Color VRAM mapped at COLOR_VRAM_BASE (grows past 1 MB for widescreen)
     uint8_t* vramPtr_ = nullptr;
+    std::vector<uint8_t> extMonoFB_; // Host-side 1-bit framebuffer when resolution exceeds in-RAM safe window
+    bool useExtMonoFB_ = false;
     bool vramDirty_ = true;
     bool displayDirty_ = true;
     std::array<uint32_t, 256> clutRGBA_{};

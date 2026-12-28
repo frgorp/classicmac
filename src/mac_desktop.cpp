@@ -881,6 +881,14 @@ MacDesktop::MacDesktop(Memory& mem, M68kCPU& cpu, QuickDraw& qd, Toolbox& tb)
         showToast("Returned to Finder.");
         render();
     };
+    tb_.onExitImmersive = [this]() {
+        setImmersiveMode(false);
+        if (onRequestImmersiveMode) onRequestImmersiveMode(false);
+    };
+    ppcTb_.onExitImmersive = [this]() {
+        setImmersiveMode(false);
+        if (onRequestImmersiveMode) onRequestImmersiveMode(false);
+    };
     tb_.webEngine().onDownloadFile = [this](const std::string& fname, const std::vector<uint8_t>& data) {
         MountedVolume vol;
         bool isArch = ArchiveExtractor::isArchiveFilename(fname) || ArchiveExtractor::isArchiveBuffer(data, fname);
@@ -918,7 +926,7 @@ MacDesktop::MacDesktop(Memory& mem, M68kCPU& cpu, QuickDraw& qd, Toolbox& tb)
     reset(false);
 }
 
-void MacDesktop::reset(bool fastBoot) {
+void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     tb_.reset();
     ppcTb_.reset();
     mem_.reset();
@@ -928,8 +936,21 @@ void MacDesktop::reset(bool fastBoot) {
 
     bootPhase_ = fastBoot ? 2 : 0;
     bootTimer_ = 0;
+    extensionsOffBoot_ = extensionsOff;
+    bootExtShownCount_ = 0;
     shutDownScreen_ = false;
     frameCount_ = 0;
+    if (extensions_.empty()) {
+        seedDefaultExtensions();
+    }
+    extMgrScrollY_ = 0;
+    extMgrSelected_ = -1;
+    controlStripScrollOff_ = 0;
+    openStripModuleIdx_ = -1;
+    hoverStripPopupItem_ = -1;
+    systemFolderSelected_ = -1;
+    tb_.setImmersiveMode(immersiveMode_);
+    ppcTb_.setImmersiveMode(immersiveMode_);
     dragPatternEditor_ = false;
     listView_ = false;
     finderSortCol_ = FinderSortCol::Name;
@@ -1027,6 +1048,7 @@ void MacDesktop::reset(bool fastBoot) {
     hdItems_.push_back(mkHD("QuickDraw (68k)",  3, "68k:qd",         fourCC("APPL"), fourCC("QDDM"),  28672, false));
     hdItems_.push_back(mkHD("Mandelbrot (PPC)", 3, "ppc:mandelbrot", fourCC("APPL"), fourCC("MNDL"), 131072, false));
     hdItems_.push_back(mkHD("QuickDraw (PPC)",  3, "ppc:quickdraw",  fourCC("APPL"), fourCC("QDPP"),  98304, false));
+    hdItems_.push_back(mkHD("System Folder",    5, "sysfolder",      fourCC("fldr"), fourCC("MACS"), 393216, true));
 
     webUrlInput_ = "about:home";
     webUrlCursor_ = webUrlInput_.size();
@@ -1142,10 +1164,22 @@ void MacDesktop::reset(bool fastBoot) {
 
 MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
     bool hi = qd_.hiResMode();
+    int sw = qd_.screenWidth();
+    int sh = qd_.screenHeight();
     switch (kind) {
         case DeskWinKind::WebBrowser:
+            if (sw > 1024 || sh > 684) {
+                return {44, 24,
+                        static_cast<int16_t>(std::min(sh - 38, 860)),
+                        static_cast<int16_t>(std::min(sw - 78, 1280))};
+            }
             return hi ? MacRect{44, 24, 646, 946} : MacRect{42, 18, 316, 486};
         case DeskWinKind::TeachText:
+            if (sw > 1024 || sh > 684) {
+                return {56, 60,
+                        static_cast<int16_t>(std::min(sh - 48, 660)),
+                        static_cast<int16_t>(std::min(sw - 96, 820))};
+            }
             return hi ? MacRect{56, 60, 560, 740} : MacRect{54, 72, 290, 434};
         case DeskWinKind::FinderHD:
             return hi ? MacRect{52, 24, 380, 540} : MacRect{48, 22, 280, 422};
@@ -1155,6 +1189,15 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             return hi ? MacRect{92, 84, 340, 480} : MacRect{78, 56, 286, 404};
         case DeskWinKind::ControlPanel:
             return hi ? MacRect{68, 120, 336, 444} : MacRect{40, 94, 308, 418};
+        case DeskWinKind::ExtensionsManager:
+            if (hi) {
+                int16_t lx = static_cast<int16_t>(std::clamp((sw - 456) / 2, 24, std::max(24, sw - 472)));
+                int16_t ty = static_cast<int16_t>(std::clamp((sh - 348) / 2, 46, std::max(46, sh - 376)));
+                return {ty, lx, static_cast<int16_t>(ty + 348), static_cast<int16_t>(lx + 456)};
+            }
+            return {38, 32, 312, 476};
+        case DeskWinKind::SystemFolder:
+            return hi ? MacRect{96, 110, 318, 496} : MacRect{62, 58, 272, 430};
         case DeskWinKind::KeyCaps:
             return hi ? MacRect{110, 180, 286, 540} : MacRect{76, 76, 252, 436};
         case DeskWinKind::AlarmClock:
@@ -1164,16 +1207,12 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
         case DeskWinKind::Chooser:
             return hi ? MacRect{72, 160, 344, 560} : MacRect{44, 56, 316, 456};
         case DeskWinKind::StickyCloseConfirm: {
-            int sw = qd_.screenWidth();
-            int sh = qd_.screenHeight();
             int16_t lx = static_cast<int16_t>((sw - 332) / 2);
             int16_t ty = static_cast<int16_t>((sh - 122) / 2);
             return {ty, lx, static_cast<int16_t>(ty + 122), static_cast<int16_t>(lx + 332)};
         }
         case DeskWinKind::RestartConfirm:
         case DeskWinKind::ShutDownConfirm: {
-            int sw = qd_.screenWidth();
-            int sh = qd_.screenHeight();
             int16_t lx = static_cast<int16_t>((sw - 336) / 2);
             int16_t ty = static_cast<int16_t>((sh - 118) / 2);
             return {ty, lx, static_cast<int16_t>(ty + 118), static_cast<int16_t>(lx + 336)};
@@ -1185,8 +1224,6 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
         case DeskWinKind::FindFile:
             return hi ? MacRect{76, 180, 356, 600} : MacRect{46, 64, 302, 448};
         case DeskWinKind::EmptyTrashConfirm: {
-            int sw = qd_.screenWidth();
-            int sh = qd_.screenHeight();
             int16_t lx = static_cast<int16_t>((sw - 324) / 2);
             int16_t ty = static_cast<int16_t>((sh - 122) / 2);
             return {ty, lx, static_cast<int16_t>(ty + 122), static_cast<int16_t>(lx + 324)};
@@ -1207,27 +1244,89 @@ void MacDesktop::repositionDesktopIconsForScreen() {
     }
 }
 
-void MacDesktop::setHiResMode(bool hiRes) {
-    if (qd_.hiResMode() == hiRes) return;
-    qd_.setHiResMode(hiRes);
-    repositionDesktopIconsForScreen();
+void MacDesktop::applyDisplayResolution(int width, int height) {
+    int reqW = std::clamp(width, 512, 3840);
+    int reqH = std::clamp(height, 342, 2160);
+    bool prevHi = qd_.hiResMode();
+
+    if (reqW == static_cast<int>(SCREEN_WIDTH) && reqH == static_cast<int>(SCREEN_HEIGHT)) {
+        qd_.setHiResMode(false);
+    } else if (reqW == static_cast<int>(HIRES_SCREEN_WIDTH) && reqH == static_cast<int>(HIRES_SCREEN_HEIGHT)) {
+        qd_.setHiResMode(true);
+    } else {
+        qd_.setDisplayMode(reqW, reqH, 1);
+    }
+
     int sw = qd_.screenWidth();
     int sh = qd_.screenHeight();
+    bool newHi = qd_.hiResMode();
+
+    openMenu_ = -1;
+    hoverMenuItem_ = -1;
+    openSubmenu_ = -1;
+    hoverSubmenuItem_ = -1;
+    contextMenu_.open = false;
+    openStripModuleIdx_ = -1;
+    hoverStripPopupItem_ = -1;
+    controlStripScrollOff_ = 0;
+
+    repositionDesktopIconsForScreen();
+
     for (auto& w : windows_) {
-        if (w.kind == DeskWinKind::WebBrowser || w.kind == DeskWinKind::TeachText) {
+        if (w.zoomed) {
+            w.rect = {42, 8, static_cast<int16_t>(sh - 32), static_cast<int16_t>(sw - 64)};
+        } else if ((w.kind == DeskWinKind::WebBrowser || w.kind == DeskWinKind::TeachText) &&
+                   (prevHi != newHi || w.rect.right > sw - 16 || w.rect.bottom > sh - 24)) {
             w.rect = defaultRectForKind(w.kind);
             w.zoomed = false;
         } else {
-            int ww = std::min(w.rect.width(), sw - 40);
-            int wh = std::min(w.rect.height(), sh - 56);
+            int maxW = std::max(140, sw - 40);
+            int maxH = std::max(96, sh - 56);
+            int ww = std::min(w.rect.width(), maxW);
+            int wh = std::min(w.rect.height(), maxH);
             int nx = std::clamp<int>(w.rect.left, 8, std::max(8, sw - ww - 16));
             int ny = std::clamp<int>(w.rect.top, 42, std::max(42, sh - wh - 24));
             w.rect = {static_cast<int16_t>(ny), static_cast<int16_t>(nx),
                       static_cast<int16_t>(ny + wh), static_cast<int16_t>(nx + ww)};
         }
+        int sPos = 0, maxS = 0, pageS = 1;
+        getWindowScrollMetrics(w, sPos, maxS, pageS);
+        setWindowScrollY(w, sPos);
+        int hPos = 0, maxHS = 0, hPage = 1;
+        getWindowHScrollMetrics(w, hPos, maxHS, hPage);
+        setWindowScrollX(w, hPos);
     }
-    showToast(hiRes ? "Switched to High-Resolution Mode (1024x684)." : "Switched to Classic Resolution (512x342).");
+
+    mousePos_.h = static_cast<int16_t>(std::clamp<int>(mousePos_.h, 0, std::max(0, sw - 1)));
+    mousePos_.v = static_cast<int16_t>(std::clamp<int>(mousePos_.v, 0, std::max(0, sh - 1)));
+
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "Display resolution set to %dx%d.", sw, sh);
+    showToast(buf);
     render();
+}
+
+void MacDesktop::setImmersiveMode(bool active) {
+    immersiveMode_ = active;
+    tb_.setImmersiveMode(active);
+    ppcTb_.setImmersiveMode(active);
+    openMenu_ = -1;
+    openSubmenu_ = -1;
+    openStripModuleIdx_ = -1;
+    hoverStripPopupItem_ = -1;
+    if (!tb_.isAppRunning() && !ppcTb_.isAppRunning()) {
+        showToast(active ? "Immersive Mode active (Apple menu -> Exit Immersive Mode)."
+                         : "Exited Immersive Mode.");
+        render();
+    }
+}
+
+void MacDesktop::setHiResMode(bool hiRes) {
+    int targetW = hiRes ? static_cast<int>(HIRES_SCREEN_WIDTH) : static_cast<int>(SCREEN_WIDTH);
+    int targetH = hiRes ? static_cast<int>(HIRES_SCREEN_HEIGHT) : static_cast<int>(SCREEN_HEIGHT);
+    if (qd_.hiResMode() == hiRes && qd_.screenWidth() == targetW && qd_.screenHeight() == targetH) return;
+    applyDisplayResolution(targetW, targetH);
+    showToast(hiRes ? "Switched to High-Resolution Mode (1024x684)." : "Switched to Classic Resolution (512x342).");
 }
 
 void MacDesktop::showToast(const std::string& msg) {
@@ -1767,8 +1866,20 @@ void MacDesktop::tick() {
         if (bootPhase_ == 0 && bootTimer_ >= 24) {
             bootPhase_ = 1;
             bootTimer_ = 0;
-        } else if (bootPhase_ == 1 && bootTimer_ >= 42) {
-            bootPhase_ = 2;
+            bootExtShownCount_ = 0;
+        } else if (bootPhase_ == 1) {
+            if (extensionsOffBoot_) {
+                bootExtShownCount_ = 0;
+            } else {
+                int enabledSys = 0;
+                for (const auto& ext : extensions_) {
+                    if (ext.category == "System Extension" && ext.enabled) enabledSys++;
+                }
+                bootExtShownCount_ = std::min(enabledSys, (bootTimer_ + 3) / 4);
+            }
+            if (bootTimer_ >= 42) {
+                bootPhase_ = 2;
+            }
         }
         render();
         return;
@@ -1956,8 +2067,11 @@ void MacDesktop::render() {
         renderDragPreview();
     }
 
-    // 4. Mac OS 7.5.5 Control Strip (bottom-left floating bar)
+    // 4. Mac OS 7.5.5 Modular Control Strip (bottom-left floating bar + upward popup menus)
     renderControlStrip();
+    if (openStripModuleIdx_ >= 0) {
+        renderControlStripPopup();
+    }
 
     // 5. Top Menu Bar, open dropdown, cascading submenu, and right-click context menu
     renderMenuBar();
@@ -2022,9 +2136,20 @@ void MacDesktop::renderBootScreen() {
         qd_.drawStringAt(static_cast<int16_t>(box.left + 76), static_cast<int16_t>(box.top + 68), "Welcome to Macintosh.");
 
         qd_.state().txFont = FONT_GENEVA;
-        qd_.drawStringAt(static_cast<int16_t>(box.left + 76), static_cast<int16_t>(box.top + 88),
-                         "Clean-Room 68000 HLE  -  Zero ROM required");
-        qd_.drawStringAt(static_cast<int16_t>(box.left + 76), static_cast<int16_t>(box.top + 106), "Starting Up...");
+        if (extensionsOffBoot_) {
+            if (qd_.colorMode()) qd_.setForeColor({176, 36, 36});
+            qd_.state().txFont = FONT_CHICAGO;
+            qd_.drawStringAt(static_cast<int16_t>(box.left + 76), static_cast<int16_t>(box.top + 88), "Extensions Off");
+            qd_.setForeColor({0, 0, 0});
+            qd_.state().txFont = FONT_GENEVA;
+            qd_.drawStringAt(static_cast<int16_t>(box.left + 76), static_cast<int16_t>(box.top + 106),
+                             "Starting Up without System Extensions...");
+        } else {
+            qd_.drawStringAt(static_cast<int16_t>(box.left + 76), static_cast<int16_t>(box.top + 88),
+                             "Clean-Room 68000/PPC HLE  -  Zero ROM required");
+            qd_.drawStringAt(static_cast<int16_t>(box.left + 76), static_cast<int16_t>(box.top + 106),
+                             "Starting Up... (Hold Shift for Extensions Off)");
+        }
 
         // Classic System 7.5 startup progress bar!
         MacRect bar = {static_cast<int16_t>(box.top + 114), static_cast<int16_t>(box.left + 76),
@@ -2039,15 +2164,160 @@ void MacDesktop::renderBootScreen() {
             else qd_.fillRect(fill, QuickDraw::PAT_GRAY);
         }
 
-        // Marching Mac OS 7.5 startup extension icons along bottom of screen!
-        int numExt = std::min(4, 1 + bootTimer_ / 9);
-        for (int e = 0; e < numExt; ++e) {
-            int ex = 14 + e * 38;
-            int ey = sh - 40;
-            if (e == 0) qd_.drawColorIcon32(colorArt68kChip(), ex, ey);
-            else if (e == 1) qd_.drawColorIcon32(colorArtPaintApp(), ex, ey);
-            else if (e == 2) qd_.drawColorIcon32(colorArtAppDiamond(), ex, ey);
-            else qd_.drawColorIcon32(colorArtHardDisk(), ex, ey);
+        // Marching Mac OS 7.5.5 Startup Extension Icon Parade along bottom-left!
+        if (!extensionsOffBoot_) {
+            std::vector<const SystemExtensionInfo*> activeSysExts;
+            activeSysExts.reserve(extensions_.size());
+            for (const auto& ext : extensions_) {
+                if (ext.category == "System Extension" && ext.enabled) {
+                    activeSysExts.push_back(&ext);
+                }
+            }
+            int toShow = std::min<int>(bootExtShownCount_, static_cast<int>(activeSysExts.size()));
+            int perRow = std::max(1, (sw - 28) / 38);
+            auto drawExtBadge32 = [&](int kind, int ex, int ey) {
+                if (kind == 0) {
+                    // Color QuickDraw palette badge
+                    MacRect r = {static_cast<int16_t>(ey), static_cast<int16_t>(ex),
+                                 static_cast<int16_t>(ey + 32), static_cast<int16_t>(ex + 32)};
+                    if (qd_.colorMode()) qd_.fillRectRGB(r, {244, 244, 250});
+                    else qd_.fillRect(r, QuickDraw::PAT_WHITE);
+                    qd_.frameRect(r);
+                    static const RGBColor kStripes[6] = {
+                        {94, 184, 62}, {248, 200, 32}, {244, 128, 36},
+                        {224, 56, 56}, {152, 68, 178}, {52, 132, 218}
+                    };
+                    for (int s = 0; s < 6; ++s) {
+                        MacRect sr = {static_cast<int16_t>(ey + 4 + s * 4), static_cast<int16_t>(ex + 4),
+                                      static_cast<int16_t>(ey + 8 + s * 4), static_cast<int16_t>(ex + 28)};
+                        if (qd_.colorMode()) qd_.fillRectRGB(sr, kStripes[s]);
+                        else qd_.fillRect(sr, (s & 1) ? QuickDraw::PAT_GRAY : QuickDraw::PAT_BLACK);
+                    }
+                } else if (kind == 1) {
+                    // Sound Manager speaker icon
+                    MacRect r = {static_cast<int16_t>(ey), static_cast<int16_t>(ex),
+                                 static_cast<int16_t>(ey + 32), static_cast<int16_t>(ex + 32)};
+                    if (qd_.colorMode()) qd_.fillRectRGB(r, {238, 244, 254});
+                    else qd_.fillRect(r, QuickDraw::PAT_WHITE);
+                    qd_.frameRect(r);
+                    MacRect spk = {static_cast<int16_t>(ey + 11), static_cast<int16_t>(ex + 6),
+                                   static_cast<int16_t>(ey + 21), static_cast<int16_t>(ex + 13)};
+                    if (qd_.colorMode()) qd_.fillRectRGB(spk, {86, 108, 148});
+                    else qd_.fillRect(spk, QuickDraw::PAT_BLACK);
+                    qd_.frameRect(spk);
+                    MacRect cone = {static_cast<int16_t>(ey + 7), static_cast<int16_t>(ex + 13),
+                                    static_cast<int16_t>(ey + 25), static_cast<int16_t>(ex + 18)};
+                    if (qd_.colorMode()) qd_.fillRectRGB(cone, {136, 158, 198});
+                    else qd_.fillRect(cone, QuickDraw::PAT_GRAY);
+                    qd_.frameRect(cone);
+                    qd_.moveTo(static_cast<int16_t>(ex + 21), static_cast<int16_t>(ey + 11));
+                    qd_.lineTo(static_cast<int16_t>(ex + 24), static_cast<int16_t>(ey + 16));
+                    qd_.lineTo(static_cast<int16_t>(ex + 21), static_cast<int16_t>(ey + 21));
+                    qd_.moveTo(static_cast<int16_t>(ex + 25), static_cast<int16_t>(ey + 8));
+                    qd_.lineTo(static_cast<int16_t>(ex + 28), static_cast<int16_t>(ey + 16));
+                    qd_.lineTo(static_cast<int16_t>(ex + 25), static_cast<int16_t>(ey + 24));
+                } else if (kind == 2) {
+                    // Control Strip mini bar icon
+                    MacRect r = {static_cast<int16_t>(ey), static_cast<int16_t>(ex),
+                                 static_cast<int16_t>(ey + 32), static_cast<int16_t>(ex + 32)};
+                    if (qd_.colorMode()) qd_.fillRectRGB(r, {226, 232, 246});
+                    else qd_.fillRect(r, QuickDraw::PAT_WHITE);
+                    qd_.frameRect(r);
+                    MacRect barR = {static_cast<int16_t>(ey + 11), static_cast<int16_t>(ex + 3),
+                                    static_cast<int16_t>(ey + 22), static_cast<int16_t>(ex + 29)};
+                    if (qd_.colorMode()) qd_.fillRectRGB(barR, {186, 206, 242});
+                    else qd_.fillRect(barR, QuickDraw::PAT_LTGRAY);
+                    qd_.frameRect(barR);
+                    for (int t = 0; t < 3; ++t) {
+                        qd_.frameRect({static_cast<int16_t>(ey + 13), static_cast<int16_t>(ex + 5 + t * 7),
+                                       static_cast<int16_t>(ey + 20), static_cast<int16_t>(ex + 11 + t * 7)});
+                    }
+                } else if (kind == 3) {
+                    // WindowShade rolled titlebar icon
+                    MacRect r = {static_cast<int16_t>(ey), static_cast<int16_t>(ex),
+                                 static_cast<int16_t>(ey + 32), static_cast<int16_t>(ex + 32)};
+                    if (qd_.colorMode()) qd_.fillRectRGB(r, {244, 244, 250});
+                    else qd_.fillRect(r, QuickDraw::PAT_WHITE);
+                    qd_.frameRect(r);
+                    MacRect tbR = {static_cast<int16_t>(ey + 7), static_cast<int16_t>(ex + 4),
+                                   static_cast<int16_t>(ey + 16), static_cast<int16_t>(ex + 28)};
+                    if (qd_.colorMode()) qd_.fillRectRGB(tbR, {194, 210, 244});
+                    else qd_.fillRect(tbR, QuickDraw::PAT_GRAY);
+                    qd_.frameRect(tbR);
+                    qd_.frameRect({static_cast<int16_t>(ey + 18), static_cast<int16_t>(ex + 4),
+                                   static_cast<int16_t>(ey + 26), static_cast<int16_t>(ex + 28)});
+                } else if (kind == 4) {
+                    // AppleTalk network icon
+                    MacRect r = {static_cast<int16_t>(ey), static_cast<int16_t>(ex),
+                                 static_cast<int16_t>(ey + 32), static_cast<int16_t>(ex + 32)};
+                    if (qd_.colorMode()) qd_.fillRectRGB(r, {236, 248, 240});
+                    else qd_.fillRect(r, QuickDraw::PAT_WHITE);
+                    qd_.frameRect(r);
+                    MacRect n1 = {static_cast<int16_t>(ey + 5), static_cast<int16_t>(ex + 5),
+                                  static_cast<int16_t>(ey + 15), static_cast<int16_t>(ex + 15)};
+                    MacRect n2 = {static_cast<int16_t>(ey + 17), static_cast<int16_t>(ex + 17),
+                                  static_cast<int16_t>(ey + 27), static_cast<int16_t>(ex + 27)};
+                    if (qd_.colorMode()) {
+                        qd_.fillRectRGB(n1, {96, 178, 124});
+                        qd_.fillRectRGB(n2, {68, 138, 216});
+                    } else {
+                        qd_.fillRect(n1, QuickDraw::PAT_LTGRAY);
+                        qd_.fillRect(n2, QuickDraw::PAT_GRAY);
+                    }
+                    qd_.frameRect(n1);
+                    qd_.frameRect(n2);
+                    qd_.moveTo(static_cast<int16_t>(ex + 15), static_cast<int16_t>(ey + 10));
+                    qd_.lineTo(static_cast<int16_t>(ex + 22), static_cast<int16_t>(ey + 10));
+                    qd_.lineTo(static_cast<int16_t>(ex + 22), static_cast<int16_t>(ey + 17));
+                } else if (kind == 5) {
+                    // QuickTime 2.5 blue 'Q' badge
+                    MacRect r = {static_cast<int16_t>(ey), static_cast<int16_t>(ex),
+                                 static_cast<int16_t>(ey + 32), static_cast<int16_t>(ex + 32)};
+                    if (qd_.colorMode()) qd_.fillRectRGB(r, {234, 242, 255});
+                    else qd_.fillRect(r, QuickDraw::PAT_WHITE);
+                    qd_.frameRect(r);
+                    MacRect ov = {static_cast<int16_t>(ey + 5), static_cast<int16_t>(ex + 5),
+                                  static_cast<int16_t>(ey + 25), static_cast<int16_t>(ex + 25)};
+                    if (qd_.colorMode()) qd_.setForeColor({36, 108, 214});
+                    qd_.state().penW = 2; qd_.state().penH = 2;
+                    qd_.frameOval(ov);
+                    qd_.moveTo(static_cast<int16_t>(ex + 17), static_cast<int16_t>(ey + 17));
+                    qd_.lineTo(static_cast<int16_t>(ex + 27), static_cast<int16_t>(ey + 27));
+                    qd_.penNormal();
+                    qd_.setForeColor({0, 0, 0});
+                } else if (kind == 6) {
+                    // Open Transport TCP/IP globe badge
+                    MacRect r = {static_cast<int16_t>(ey), static_cast<int16_t>(ex),
+                                 static_cast<int16_t>(ey + 32), static_cast<int16_t>(ex + 32)};
+                    if (qd_.colorMode()) qd_.fillRectRGB(r, {236, 246, 254});
+                    else qd_.fillRect(r, QuickDraw::PAT_WHITE);
+                    qd_.frameRect(r);
+                    MacRect gl = {static_cast<int16_t>(ey + 4), static_cast<int16_t>(ex + 4),
+                                  static_cast<int16_t>(ey + 28), static_cast<int16_t>(ex + 28)};
+                    if (qd_.colorMode()) qd_.fillOval(gl, QuickDraw::PAT_LTGRAY);
+                    qd_.frameOval(gl);
+                    qd_.moveTo(static_cast<int16_t>(ex + 4), static_cast<int16_t>(ey + 16));
+                    qd_.lineTo(static_cast<int16_t>(ex + 28), static_cast<int16_t>(ey + 16));
+                    qd_.moveTo(static_cast<int16_t>(ex + 16), static_cast<int16_t>(ey + 4));
+                    qd_.lineTo(static_cast<int16_t>(ex + 16), static_cast<int16_t>(ey + 28));
+                } else if (kind == 7) {
+                    if (qd_.colorMode()) qd_.drawColorIcon32(colorArtAppDiamond(), ex, ey);
+                    else qd_.drawIcon32(iconAppDiamond().img, iconAppDiamond().mask, ex, ey);
+                } else if (kind == 8) {
+                    if (qd_.colorMode()) qd_.drawColorIcon32(colorArt68kChip(), ex, ey);
+                    else qd_.drawIcon32(icon68kChip().img, icon68kChip().mask, ex, ey);
+                } else {
+                    if (qd_.colorMode()) qd_.drawColorIcon32(colorArtHardDisk(), ex, ey);
+                    else qd_.drawIcon32(iconHardDisk().img, iconHardDisk().mask, ex, ey);
+                }
+            };
+            for (int e = 0; e < toShow; ++e) {
+                int row = e / perRow;
+                int col = e % perRow;
+                int ex = 14 + col * 38;
+                int ey = sh - 40 - row * 38;
+                drawExtBadge32(activeSysExts[static_cast<size_t>(e)]->iconKind, ex, ey);
+            }
         }
     }
     qd_.drawDesktopCorners();
@@ -2132,7 +2402,7 @@ std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
     }
 
     return {
-        {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File...", "Key Caps", "Alarm Clock", "Scrapbook", "-", "Recent Applications", "Recent Documents", "Chooser"}, false},
+        {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File...", "Key Caps", "Alarm Clock", "Scrapbook", "-", "Recent Applications", "Recent Documents", "Chooser", "Extensions Manager", "-", immersiveMode_ ? "Exit Immersive Mode" : "Enter Immersive Mode"}, false},
         {"File",    36, 36, {"New SimpleText Doc", "New Folder", "New Sticky Note", "Open Selected", "Close Window", "-", "Get Info", "Duplicate", "Make Alias", "Find...", "-", "Launch Bounce (68k)", "Launch QuickDraw (68k)", "Launch MacWeb (PPC)", "Launch Mandelbrot (PPC)"}, false},
         {"Edit",    74, 36, {"Undo", "-", "Cut", "Copy", "Paste", "Clear", "-", "Select All"}, false},
         {"View",    112, 42, {"by Icon", "by Name", "by Size", "by Kind", "by Label", "-", "Clean Up by Name", "Clean Up Selection"}, false},
@@ -2541,7 +2811,7 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
 
     // Clip to window content area and set origin to window top-left
     bool hasGrow = windowHasGrowBox(w);
-    int rightInset = hasGrow ? 16 : (w.kind == DeskWinKind::Stickies ? 14 : 1);
+    int rightInset = hasGrow ? 16 : (w.kind == DeskWinKind::Stickies ? 14 : (w.kind == DeskWinKind::ExtensionsManager ? 16 : 1));
     int botInset   = hasGrow ? 16 : 1;
     MacRect clip = {
         static_cast<int16_t>(std::max<int>(20, w.rect.top + 1)),
@@ -2614,6 +2884,12 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
             break;
         case DeskWinKind::ShutDownConfirm:
             renderShutDownConfirm(w);
+            break;
+        case DeskWinKind::ExtensionsManager:
+            renderExtensionsManager(w);
+            break;
+        case DeskWinKind::SystemFolder:
+            renderSystemFolder(w);
             break;
     }
 
@@ -3363,14 +3639,296 @@ void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
     qd_.drawStringAt(6, static_cast<int16_t>(vh - 4), hovUrl.empty() ? web.statusText() : hovUrl);
 }
 
+void MacDesktop::seedDefaultExtensions() {
+    extensions_.clear();
+    extensions_.reserve(19);
+    auto addExt = [&](const char* id, const char* name, const char* cat, const char* desc, bool base, int iconKind) {
+        SystemExtensionInfo info;
+        info.id = id;
+        info.name = name;
+        info.category = cat;
+        info.description = desc;
+        info.enabled = true;
+        info.baseSet = base;
+        info.iconKind = iconKind;
+        extensions_.push_back(std::move(info));
+    };
+
+    // 10 Authentic Mac OS 7.5.5 System Extensions (marched during Startup Extension Icon Parade)
+    addExt("color_qd",      "Color QuickDraw 32-Bit", "System Extension", "32-bit Color QuickDraw graphics engine", true,  0);
+    addExt("sound_mgr",     "Sound Manager 3.2",      "System Extension", "Digital audio & classic alert sound synth", true, 1);
+    addExt("control_strip", "Control Strip",          "System Extension", "Bottom-left floating quick-control bar", true,  2);
+    addExt("windowshade",   "WindowShade 1.3",        "System Extension", "Double-click title bar to roll up windows", true, 3);
+    addExt("appletalk",     "AppleTalk Network",      "System Extension", "LocalTalk & Chooser printer networking", true,  4);
+    addExt("quicktime",     "QuickTime 2.5",          "System Extension", "Video, PICT & multimedia acceleration", false, 5);
+    addExt("opentransport", "Open Transport TCP/IP",  "System Extension", "TCP/IP & HTTPS networking for MacWeb", false, 6);
+    addExt("macweb_js",     "QuickJS Web Engine",     "System Extension", "JavaScript & CSS layout for MacWeb 7.5", false, 7);
+    addExt("ppc_cfm",       "PowerPC CFM Enabler",    "System Extension", "Code Fragment Manager for PowerPC apps", true,  8);
+    addExt("host_bridge",   "Host Shared Volumes",    "System Extension", "Persistent host folder volume bridge", false, 9);
+
+    // 9 Modular Mac OS 7.5.5 Control Strip Modules (Slot 0..3 preserve legacy quick-click coordinates!)
+    addExt("csm_depth",     "Monitor Depth Module",   "Control Strip Module", "Switch Color / Black & White depth", true,  0);
+    addExt("csm_sound",     "Sound Volume Module",    "Control Strip Module", "Alert volume, mute & test sound popup", true, 1);
+    addExt("csm_sticky",    "Stickies Module",        "Control Strip Module", "Open Stickies or create colored notes", true, 2);
+    addExt("csm_web",       "MacWeb Module",          "Control Strip Module", "Launch MacWeb 7.5 (OS, PowerPC, or 68k)", true, 7);
+    addExt("csm_res",       "Resolution Module",      "Control Strip Module", "Dynamic desktop resolution & Immersive Mode", true, 3);
+    addExt("csm_appletalk", "AppleTalk Module",       "Control Strip Module", "Toggle AppleTalk Active/Inactive & Chooser", false, 4);
+    addExt("csm_cpu",       "CPU Speed Module",       "Control Strip Module", "Toggle 68k Turbo Speed vs Classic 16 MHz", false, 8);
+    addExt("csm_arch",      "Architecture Module",    "Control Strip Module", "Select Auto / PowerPC / 68k preference", false, 8);
+    addExt("csm_ext",       "Extensions Module",      "Control Strip Module", "Open Extensions Manager & quick presets", true, 9);
+}
+
+bool MacDesktop::isExtensionEnabled(const std::string& id) const {
+    for (const auto& ext : extensions_) {
+        if (ext.id == id) return ext.enabled;
+    }
+    return false;
+}
+
+void MacDesktop::setExtensionEnabled(const std::string& id, bool enabled) {
+    for (auto& ext : extensions_) {
+        if (ext.id == id) {
+            ext.enabled = enabled;
+            if (id == "appletalk") {
+                appleTalkActive_ = enabled;
+            }
+            openStripModuleIdx_ = -1;
+            hoverStripPopupItem_ = -1;
+            int visCount = static_cast<int>(visibleControlStripModuleIds().size());
+            if (controlStripScrollOff_ >= visCount) {
+                controlStripScrollOff_ = std::max(0, visCount - 1);
+            }
+            dirty_ = true;
+            return;
+        }
+    }
+}
+
+std::string MacDesktop::serializeDisabledExtensions() const {
+    std::string out;
+    for (const auto& ext : extensions_) {
+        if (!ext.enabled) {
+            if (!out.empty()) out += ",";
+            out += ext.id;
+        }
+    }
+    return out;
+}
+
+void MacDesktop::applyDisabledExtensions(const std::string& csv) {
+    if (extensions_.empty()) seedDefaultExtensions();
+    std::unordered_set<std::string> disabledSet;
+    size_t pos = 0;
+    while (pos < csv.size()) {
+        size_t comma = csv.find(',', pos);
+        std::string tok = (comma == std::string::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+        size_t s = 0;
+        while (s < tok.size() && std::isspace(static_cast<unsigned char>(tok[s]))) s++;
+        size_t e = tok.size();
+        while (e > s && std::isspace(static_cast<unsigned char>(tok[e - 1]))) e--;
+        tok = tok.substr(s, e - s);
+        if (!tok.empty()) disabledSet.insert(tok);
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    for (auto& ext : extensions_) {
+        ext.enabled = (disabledSet.count(ext.id) == 0);
+    }
+    openStripModuleIdx_ = -1;
+    hoverStripPopupItem_ = -1;
+    controlStripScrollOff_ = 0;
+    dirty_ = true;
+}
+
+void MacDesktop::applyExtensionPreset(int preset) {
+    if (extensions_.empty()) seedDefaultExtensions();
+    for (auto& ext : extensions_) {
+        if (preset == 0) ext.enabled = true;             // Mac OS 7.5.5 All
+        else if (preset == 1) ext.enabled = ext.baseSet; // Base Set
+        else ext.enabled = false;                        // All Off
+    }
+    openStripModuleIdx_ = -1;
+    hoverStripPopupItem_ = -1;
+    controlStripScrollOff_ = 0;
+    if (preset == 0) showToast("Extensions Preset: Mac OS 7.5.5 All enabled.");
+    else if (preset == 1) showToast("Extensions Preset: Mac OS 7.5.5 Base Set enabled.");
+    else showToast("Extensions Preset: All Extensions Off.");
+    dirty_ = true;
+}
+
+bool MacDesktop::isControlStripVisible() const {
+    return !extensionsOffBoot_ && isExtensionEnabled("control_strip");
+}
+
+std::vector<std::string> MacDesktop::visibleControlStripModuleIds() const {
+    std::vector<std::string> ids;
+    ids.reserve(9);
+    for (const auto& ext : extensions_) {
+        if (ext.category == "Control Strip Module" && ext.enabled) {
+            ids.push_back(ext.id);
+        }
+    }
+    return ids;
+}
+
+bool MacDesktop::controlStripTileRect(const std::string& moduleId, MacRect& outRect) const {
+    if (!isControlStripVisible() || !controlStripExpanded_) return false;
+    auto mods = visibleControlStripModuleIds();
+    int total = static_cast<int>(mods.size());
+    if (total <= 0) return false;
+
+    int sw = qd_.screenWidth();
+    int sh = qd_.screenHeight();
+    int stripH = 22;
+    int top = sh - stripH - 4;
+    constexpr int tileStep = 48;
+    constexpr int tileW = 44;
+
+    bool needsScroll = (4 + total * tileStep + 22 > sw - 16);
+    int leftPad = needsScroll ? 20 : 4;
+    int rightArrowsW = needsScroll ? 16 : 0;
+    int maxVisible = std::max(1, (sw - 16 - leftPad - rightArrowsW - 22) / tileStep);
+    int visibleCount = std::min(total, maxVisible);
+    int scrollOff = needsScroll ? std::clamp(controlStripScrollOff_, 0, std::max(0, total - visibleCount)) : 0;
+
+    for (int slot = 0; slot < visibleCount; ++slot) {
+        if (mods[static_cast<size_t>(scrollOff + slot)] == moduleId) {
+            int x0 = leftPad + slot * tileStep;
+            outRect = {static_cast<int16_t>(top + 3), static_cast<int16_t>(x0),
+                       static_cast<int16_t>(top + stripH - 3), static_cast<int16_t>(x0 + tileW)};
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<MacDesktop::StripPopupItem> MacDesktop::stripPopupItemsForModule(const std::string& modId) const {
+    std::vector<StripPopupItem> items;
+    items.reserve(10);
+    auto add = [&](const char* lbl, const char* act, bool chk = false, bool sep = false) {
+        StripPopupItem it;
+        it.label = lbl;
+        it.action = act;
+        it.checked = chk;
+        it.separator = sep;
+        items.push_back(std::move(it));
+    };
+
+    if (modId == "csm_depth") {
+        add("Color (24-bit)",         "depth_color", qd_.colorMode());
+        add("Black & White (1-bit)",  "depth_mono",  !qd_.colorMode());
+    } else if (modId == "csm_sound") {
+        add("Volume 7 (Max)",         "vol_7", alertVolume_ == 7);
+        add("Volume 5",               "vol_5", alertVolume_ == 5 || alertVolume_ == 6);
+        add("Volume 3",               "vol_3", alertVolume_ == 3 || alertVolume_ == 4);
+        add("Volume 1 (Quiet)",       "vol_1", alertVolume_ == 1 || alertVolume_ == 2);
+        add("Mute (0)",               "vol_0", alertVolume_ == 0);
+        add("-",                      "",      false, true);
+        add("Test Alert Sound",       "vol_test", false);
+        add("Monitors & Sound...",    "vol_cp",   false);
+    } else if (modId == "csm_sticky") {
+        add("Open Stickies",          "sticky_open",   false);
+        add("New Yellow Note",        "sticky_new_0",  false);
+        add("New Blue Note",          "sticky_new_1",  false);
+        add("New Green Note",         "sticky_new_2",  false);
+    } else if (modId == "csm_web") {
+        add("MacWeb 7.5 (OS)",        "web_os",  false);
+        add("MacWeb (PowerPC)",       "web_ppc", false);
+        add("MacWeb (68k)",           "web_68k", false);
+    } else if (modId == "csm_res") {
+        int sw = qd_.screenWidth();
+        int sh = qd_.screenHeight();
+        add("512 x 342 (Classic)",    "res_512x342",   sw == 512  && sh == 342);
+        add("640 x 480",              "res_640x480",   sw == 640  && sh == 480);
+        add("800 x 600",              "res_800x600",   sw == 800  && sh == 600);
+        add("1024 x 684 (HiRes)",     "res_1024x684",  sw == 1024 && sh == 684);
+        add("1280 x 800",             "res_1280x800",  sw == 1280 && sh == 800);
+        add("1440 x 900",             "res_1440x900",  sw == 1440 && sh == 900);
+        add("1920 x 1080",            "res_1920x1080", sw == 1920 && sh == 1080);
+        add("-",                      "",              false, true);
+        add(immersiveMode_ ? "Exit Immersive Mode" : "Enter Immersive Mode",
+            "res_immersive", immersiveMode_);
+    } else if (modId == "csm_appletalk") {
+        add("AppleTalk Active",       "atalk_on",      appleTalkActive_);
+        add("AppleTalk Inactive",     "atalk_off",     !appleTalkActive_);
+        add("-",                      "",              false, true);
+        add("Open Chooser...",        "atalk_chooser", false);
+    } else if (modId == "csm_cpu") {
+        add("Turbo Speed (Uncapped)", "cpu_turbo",     turboSpeed());
+        add("Classic 16 MHz",         "cpu_16mhz",     !turboSpeed());
+    } else if (modId == "csm_arch") {
+        add("Auto (Prefer PPC)",      "arch_auto",     archPref_ == ArchPref::Auto);
+        add("PowerPC Only (PEF)",     "arch_ppc",      archPref_ == ArchPref::PPC);
+        add("Motorola 68k Only",      "arch_68k",      archPref_ == ArchPref::M68k);
+    } else if (modId == "csm_ext") {
+        add("Extensions Manager...",  "ext_open",      false);
+        add("-",                      "",              false, true);
+        add("Mac OS 7.5.5 All",       "ext_all",       false);
+        add("Base Set",               "ext_base",      false);
+        add("All Off",                "ext_off",       false);
+    }
+    return items;
+}
+
+MacRect MacDesktop::activeStripPopupRect() const {
+    if (openStripModuleIdx_ < 0 || !isControlStripVisible() || !controlStripExpanded_) {
+        return {0, 0, 0, 0};
+    }
+    auto mods = visibleControlStripModuleIds();
+    if (openStripModuleIdx_ >= static_cast<int>(mods.size())) return {0, 0, 0, 0};
+    const std::string& modId = mods[static_cast<size_t>(openStripModuleIdx_)];
+    MacRect tile{};
+    if (!controlStripTileRect(modId, tile)) return {0, 0, 0, 0};
+
+    auto items = stripPopupItemsForModule(modId);
+    if (items.empty()) return {0, 0, 0, 0};
+
+    int popW = 128;
+    int totalH = 4;
+    for (const auto& it : items) {
+        if (it.separator) {
+            totalH += 9;
+        } else {
+            popW = std::max(popW, BitmapFonts::stringWidth(FONT_CHICAGO, it.label) + 28);
+            totalH += 16;
+        }
+    }
+
+    int sw = qd_.screenWidth();
+    int stripTop = qd_.screenHeight() - 26;
+    int left = std::clamp<int>(tile.left, 2, std::max(2, sw - popW - 4));
+    int bottom = stripTop + 1;
+    int top = std::max(22, bottom - totalH);
+    return {static_cast<int16_t>(top), static_cast<int16_t>(left),
+            static_cast<int16_t>(bottom), static_cast<int16_t>(left + popW)};
+}
+
 void MacDesktop::renderControlStrip() {
+    if (!isControlStripVisible()) return;
     qd_.resetClip();
     qd_.setOrigin(0, 0);
     qd_.penNormal();
 
+    auto mods = visibleControlStripModuleIds();
+    int total = static_cast<int>(mods.size());
+    int sw = qd_.screenWidth();
+    int sh = qd_.screenHeight();
     int stripH = 22;
-    int top = qd_.screenHeight() - stripH - 4;
-    int stripW = controlStripExpanded_ ? 310 : 24;
+    int top = sh - stripH - 4;
+    constexpr int tileStep = 48;
+    constexpr int tileW = 44;
+
+    bool needsScroll = controlStripExpanded_ && (4 + total * tileStep + 22 > sw - 16);
+    int leftPad = needsScroll ? 20 : 4;
+    int rightArrowsW = needsScroll ? 16 : 0;
+    int maxVisible = std::max(1, (sw - 16 - leftPad - rightArrowsW - 22) / tileStep);
+    int visibleCount = controlStripExpanded_ ? std::min(total, maxVisible) : 0;
+    int scrollOff = needsScroll ? std::clamp(controlStripScrollOff_, 0, std::max(0, total - visibleCount)) : 0;
+
+    int stripW = controlStripExpanded_
+        ? (leftPad + visibleCount * tileStep + rightArrowsW + 22)
+        : 24;
+    stripW = std::min(stripW, sw - 4);
     MacRect r = {static_cast<int16_t>(top), 0, static_cast<int16_t>(top + stripH), static_cast<int16_t>(stripW)};
 
     // Drop shadow
@@ -3383,22 +3941,74 @@ void MacDesktop::renderControlStrip() {
 
     qd_.state().txFont = FONT_GENEVA;
     if (controlStripExpanded_) {
-        const char* labels[6] = {
-            qd_.colorMode() ? "Color" : "Mono",
-            "Desk",
-            "Sticky",
-            "Web",
-            "7.5.5",
-            qd_.hiResMode() ? "HiRes" : "512px"
-        };
-        for (int i = 0; i < 6; ++i) {
-            MacRect cell = {static_cast<int16_t>(top + 3), static_cast<int16_t>(4 + i * 48),
-                            static_cast<int16_t>(top + stripH - 3), static_cast<int16_t>(48 + i * 48)};
-            bool lit = (i == 0 && qd_.colorMode()) || (i == 5 && qd_.hiResMode());
-            if (qd_.colorMode()) qd_.fillRectRGB(cell, lit ? RGBColor{188, 212, 246} : RGBColor{240, 242, 248});
-            else qd_.fillRect(cell, QuickDraw::PAT_WHITE);
+        if (needsScroll) {
+            MacRect lArr = {static_cast<int16_t>(top + 3), 3, static_cast<int16_t>(top + stripH - 3), 17};
+            if (qd_.colorMode()) qd_.fillRectRGB(lArr, {204, 208, 224});
+            else qd_.fillRect(lArr, QuickDraw::PAT_WHITE);
+            qd_.frameRect(lArr);
+            qd_.drawCenteredString(lArr, "<");
+        }
+
+        for (int slot = 0; slot < visibleCount; ++slot) {
+            int modIdx = scrollOff + slot;
+            const std::string& modId = mods[static_cast<size_t>(modIdx)];
+            int x0 = leftPad + slot * tileStep;
+            MacRect cell = {static_cast<int16_t>(top + 3), static_cast<int16_t>(x0),
+                            static_cast<int16_t>(top + stripH - 3), static_cast<int16_t>(x0 + tileW)};
+            bool isOpen = (openStripModuleIdx_ == modIdx);
+            bool lit = isOpen ||
+                       (modId == "csm_depth" && qd_.colorMode()) ||
+                       (modId == "csm_appletalk" && appleTalkActive_) ||
+                       (modId == "csm_res" && (qd_.hiResMode() || immersiveMode_)) ||
+                       (modId == "csm_cpu" && turboSpeed());
+            if (qd_.colorMode()) {
+                qd_.fillRectRGB(cell, isOpen ? RGBColor{51, 102, 204}
+                                             : (lit ? RGBColor{188, 212, 246} : RGBColor{240, 242, 248}));
+            } else {
+                qd_.fillRect(cell, isOpen ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+            }
             qd_.frameRect(cell);
-            qd_.drawCenteredString(cell, labels[i]);
+
+            std::string lbl = "Mod";
+            if (modId == "csm_depth")          lbl = qd_.colorMode() ? "Color" : "Mono";
+            else if (modId == "csm_sound")     lbl = (alertVolume_ == 0) ? "Mute" : ("Vol" + std::to_string(alertVolume_));
+            else if (modId == "csm_sticky")    lbl = "Sticky";
+            else if (modId == "csm_web")       lbl = "Web";
+            else if (modId == "csm_res")       lbl = immersiveMode_ ? "Full" : (qd_.hiResMode() ? "Res" : "512");
+            else if (modId == "csm_appletalk") lbl = appleTalkActive_ ? "ATalk" : "AToff";
+            else if (modId == "csm_cpu")       lbl = turboSpeed() ? "Turbo" : "16MHz";
+            else if (modId == "csm_arch")      lbl = (archPref_ == ArchPref::PPC) ? "PPC" : ((archPref_ == ArchPref::M68k) ? "68k" : "Auto");
+            else if (modId == "csm_ext")       lbl = "Ext";
+
+            MacRect lblR = {cell.top, static_cast<int16_t>(cell.left + 1),
+                            cell.bottom, static_cast<int16_t>(cell.right - 9)};
+            qd_.state().txMode = isOpen ? srcBic : srcOr;
+            qd_.drawCenteredString(lblR, lbl);
+
+            // Subtle upward popup chevron triangle on right side of each Control Strip tile!
+            int cx = cell.right - 6;
+            int cy = cell.top + 6;
+            for (int row = 0; row < 4; ++row) {
+                for (int col = -row; col <= row; ++col) {
+                    if (isOpen) {
+                        if (qd_.colorMode()) qd_.setPixelRGBGlobal(cx + col, cy + row, {255, 255, 255});
+                        else qd_.plotPixelLocal(cx + col, cy + row, QuickDraw::PAT_WHITE, patCopy);
+                    } else {
+                        qd_.plotPixelLocal(cx + col, cy + row, QuickDraw::PAT_BLACK, patCopy);
+                    }
+                }
+            }
+            qd_.state().txMode = srcOr;
+        }
+
+        if (needsScroll) {
+            int rx = leftPad + visibleCount * tileStep;
+            MacRect rArr = {static_cast<int16_t>(top + 3), static_cast<int16_t>(rx),
+                            static_cast<int16_t>(top + stripH - 3), static_cast<int16_t>(rx + 14)};
+            if (qd_.colorMode()) qd_.fillRectRGB(rArr, {204, 208, 224});
+            else qd_.fillRect(rArr, QuickDraw::PAT_WHITE);
+            qd_.frameRect(rArr);
+            qd_.drawCenteredString(rArr, ">");
         }
     }
 
@@ -3406,8 +4016,234 @@ void MacDesktop::renderControlStrip() {
     MacRect tab = {static_cast<int16_t>(top + 2), static_cast<int16_t>(stripW - 18),
                    static_cast<int16_t>(top + stripH - 2), static_cast<int16_t>(stripW - 2)};
     if (qd_.colorMode()) qd_.fillRectRGB(tab, {188, 192, 212});
+    else qd_.fillRect(tab, QuickDraw::PAT_WHITE);
     qd_.frameRect(tab);
     qd_.drawCenteredString(tab, controlStripExpanded_ ? "<" : ">");
+}
+
+void MacDesktop::renderControlStripPopup() {
+    MacRect pr = activeStripPopupRect();
+    if (pr.empty()) return;
+
+    auto mods = visibleControlStripModuleIds();
+    if (openStripModuleIdx_ < 0 || openStripModuleIdx_ >= static_cast<int>(mods.size())) return;
+    auto items = stripPopupItemsForModule(mods[static_cast<size_t>(openStripModuleIdx_)]);
+    if (items.empty()) return;
+
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+
+    // Classic Mac OS 7.5.5 drop shadow + upward popup box
+    qd_.fillRect({static_cast<int16_t>(pr.top + 2), pr.right, static_cast<int16_t>(pr.bottom + 2), static_cast<int16_t>(pr.right + 2)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect({pr.bottom, static_cast<int16_t>(pr.left + 2), static_cast<int16_t>(pr.bottom + 2), static_cast<int16_t>(pr.right + 2)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect(pr, QuickDraw::PAT_WHITE);
+    qd_.frameRect(pr);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    int y = pr.top + 2;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& it = items[i];
+        if (it.separator) {
+            qd_.fillRect({static_cast<int16_t>(y + 4), static_cast<int16_t>(pr.left + 1),
+                          static_cast<int16_t>(y + 5), static_cast<int16_t>(pr.right - 1)}, QuickDraw::PAT_GRAY);
+            y += 9;
+        } else {
+            MacRect ir = {static_cast<int16_t>(y), static_cast<int16_t>(pr.left + 1),
+                          static_cast<int16_t>(y + 16), static_cast<int16_t>(pr.right - 1)};
+            bool hov = (static_cast<int>(i) == hoverStripPopupItem_);
+            if (hov) {
+                if (qd_.colorMode()) qd_.fillRectRGB(ir, {51, 102, 204});
+                else qd_.fillRect(ir, QuickDraw::PAT_BLACK);
+                qd_.state().txMode = srcBic;
+            } else {
+                qd_.state().txMode = srcOr;
+            }
+            if (it.checked) {
+                qd_.drawStringAt(static_cast<int16_t>(pr.left + 4), static_cast<int16_t>(y + 12),
+                                 std::string(1, static_cast<char>(CHAR_CHECK_MARK)));
+            }
+            qd_.drawStringAt(static_cast<int16_t>(pr.left + 16), static_cast<int16_t>(y + 12), it.label);
+            qd_.state().txMode = srcOr;
+            y += 16;
+        }
+    }
+}
+
+void MacDesktop::renderExtensionsManager(const DeskWindow& w) {
+    int width = w.rect.width() - 16; // Inset for vertical scrollbar
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {244, 245, 250});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    // Header band with title & live enabled count
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, 50, static_cast<int16_t>(width)}, {226, 230, 242});
+    else qd_.fillRect({0, 0, 50, static_cast<int16_t>(width)}, QuickDraw::PAT_LTGRAY);
+    qd_.moveTo(0, 50); qd_.lineTo(static_cast<int16_t>(width), 50);
+
+    int enabledCount = 0;
+    for (const auto& ext : extensions_) {
+        if (ext.enabled) enabledCount++;
+    }
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(10, 17, "Extensions Manager");
+    qd_.state().txFont = FONT_GENEVA;
+    char countBuf[48];
+    std::snprintf(countBuf, sizeof(countBuf), "%d of %d enabled", enabledCount, static_cast<int>(extensions_.size()));
+    int cw = BitmapFonts::stringWidth(FONT_GENEVA, countBuf);
+    qd_.drawStringAt(static_cast<int16_t>(std::max(150, width - cw - 10)), 16, countBuf);
+
+    // Preset action buttons row (y = 24..44)
+    auto drawPresetBtn = [&](int x0, int x1, const char* lbl) {
+        MacRect br = {24, static_cast<int16_t>(x0), 44, static_cast<int16_t>(x1)};
+        if (qd_.colorMode()) qd_.fillRectRGB(br, {246, 246, 252});
+        else qd_.fillRect(br, QuickDraw::PAT_WHITE);
+        qd_.frameRoundRect(br, 6, 6);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawCenteredString(br, lbl);
+    };
+    drawPresetBtn(10,  136, "Mac OS 7.5.5 All");
+    drawPresetBtn(142, 218, "Base Set");
+    drawPresetBtn(224, 290, "All Off");
+    drawPresetBtn(298, 380, "Restart...");
+
+    // Column header bar (y = 50..66)
+    if (qd_.colorMode()) qd_.fillRectRGB({51, 0, 66, static_cast<int16_t>(width)}, {236, 238, 246});
+    else qd_.fillRect({51, 0, 66, static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+    qd_.moveTo(0, 66); qd_.lineTo(static_cast<int16_t>(width), 66);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(8, 61, "On");
+    qd_.drawStringAt(34, 61, "Extension / Control Strip Module");
+    qd_.drawStringAt(static_cast<int16_t>(std::max(220, width - 118)), 61, "Category");
+
+    // Scrollable checkbox list (y = 67 .. height - 24)
+    int listTop = 67;
+    int listBot = std::max(listTop + 18, height - 24);
+    MacRect listR = {static_cast<int16_t>(listTop), 0, static_cast<int16_t>(listBot), static_cast<int16_t>(width)};
+    qd_.fillRect(listR, QuickDraw::PAT_WHITE);
+
+    MacRect prevClip = qd_.state().clipRect;
+    MacRect listGlobalClip = {
+        static_cast<int16_t>(std::max<int>(prevClip.top, w.rect.top + listTop)),
+        prevClip.left,
+        static_cast<int16_t>(std::min<int>(prevClip.bottom, w.rect.top + listBot)),
+        prevClip.right
+    };
+    qd_.setClipRect(listGlobalClip);
+
+    for (size_t i = 0; i < extensions_.size(); ++i) {
+        int ry = listTop + static_cast<int>(i) * 18 - w.scrollY;
+        if (ry + 18 < listTop || ry > listBot) continue;
+
+        const auto& ext = extensions_[i];
+        bool sel = (static_cast<int>(i) == extMgrSelected_);
+        MacRect rowR = {static_cast<int16_t>(ry), 0, static_cast<int16_t>(ry + 18), static_cast<int16_t>(width)};
+        if (sel) {
+            if (qd_.colorMode()) qd_.fillRectRGB(rowR, {51, 102, 204});
+            else qd_.fillRect(rowR, QuickDraw::PAT_BLACK);
+        } else if ((i & 1) == 1 && qd_.colorMode()) {
+            qd_.fillRectRGB(rowR, {246, 248, 254});
+        }
+
+        // Checkbox at x = 8..20, y = ry + 3..ry + 15
+        MacRect cb = {static_cast<int16_t>(ry + 3), 8, static_cast<int16_t>(ry + 15), 20};
+        qd_.fillRect(cb, QuickDraw::PAT_WHITE);
+        qd_.frameRect(cb);
+        if (ext.enabled) {
+            qd_.moveTo(10, static_cast<int16_t>(ry + 5)); qd_.lineTo(18, static_cast<int16_t>(ry + 13));
+            qd_.moveTo(18, static_cast<int16_t>(ry + 5)); qd_.lineTo(10, static_cast<int16_t>(ry + 13));
+        }
+
+        // Category pill color dot
+        MacRect dot = {static_cast<int16_t>(ry + 5), 24, static_cast<int16_t>(ry + 13), 30};
+        bool isCsm = (ext.category == "Control Strip Module");
+        if (qd_.colorMode()) {
+            qd_.fillRectRGB(dot, isCsm ? RGBColor{68, 152, 92} : RGBColor{72, 118, 204});
+        } else {
+            qd_.fillRect(dot, isCsm ? QuickDraw::PAT_GRAY : QuickDraw::PAT_BLACK);
+        }
+        qd_.frameRect(dot);
+
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txMode = sel ? srcBic : srcOr;
+        qd_.drawStringAt(34, static_cast<int16_t>(ry + 13), ext.name);
+        qd_.drawStringAt(static_cast<int16_t>(std::max(220, width - 118)), static_cast<int16_t>(ry + 13),
+                         isCsm ? "Control Strip" : "Extension");
+        qd_.state().txMode = srcOr;
+    }
+
+    qd_.setClipRect(prevClip);
+
+    // Bottom info / description bar
+    MacRect botR = {static_cast<int16_t>(listBot), 0, static_cast<int16_t>(height), static_cast<int16_t>(width)};
+    if (qd_.colorMode()) qd_.fillRectRGB(botR, {232, 234, 244});
+    else qd_.fillRect(botR, QuickDraw::PAT_LTGRAY);
+    qd_.moveTo(0, static_cast<int16_t>(listBot)); qd_.lineTo(static_cast<int16_t>(width), static_cast<int16_t>(listBot));
+    qd_.state().txFont = FONT_GENEVA;
+    std::string desc = "Hold Shift during startup for Extensions Off.";
+    if (extMgrSelected_ >= 0 && extMgrSelected_ < static_cast<int>(extensions_.size())) {
+        desc = extensions_[static_cast<size_t>(extMgrSelected_)].description;
+    }
+    qd_.drawStringAt(8, static_cast<int16_t>(height - 8), desc);
+}
+
+void MacDesktop::renderSystemFolder(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, 18, static_cast<int16_t>(width)}, {232, 236, 246});
+    qd_.moveTo(0, 18); qd_.lineTo(static_cast<int16_t>(width), 18);
+
+    int sysEnabled = 0, csmEnabled = 0;
+    for (const auto& ext : extensions_) {
+        if (ext.enabled) {
+            if (ext.category == "Control Strip Module") csmEnabled++;
+            else sysEnabled++;
+        }
+    }
+    qd_.state().txFont = FONT_GENEVA;
+    char hdr[96];
+    std::snprintf(hdr, sizeof(hdr), "4 folders  |  %d Extensions, %d Control Strip Modules active",
+                  sysEnabled, csmEnabled);
+    qd_.drawCenteredString({0, 0, 18, static_cast<int16_t>(width)}, hdr);
+
+    struct SysSubFolder { const char* name; const char* sub; };
+    static const SysSubFolder kFolders[4] = {
+        {"Extensions",            "System Extensions"},
+        {"Control Strip Modules", "Bottom Bar Tiles"},
+        {"Control Panels",        "System Settings"},
+        {"Preferences",           "MacVFS Prefs"}
+    };
+    for (int i = 0; i < 4; ++i) {
+        int col = i % 2;
+        int row = i / 2;
+        int ix = 54 + col * 170;
+        int iy = 32 + row * 82;
+        bool sel = (systemFolderSelected_ == i);
+        if (qd_.colorMode()) qd_.drawColorIcon32(colorArtFolder(), ix, iy, sel);
+        else qd_.drawIcon32(iconFolder().img, iconFolder().mask, ix, iy, sel);
+
+        int tw = BitmapFonts::stringWidth(FONT_GENEVA, kFolders[i].name);
+        MacRect lr = {static_cast<int16_t>(iy + 35), static_cast<int16_t>(ix + 16 - tw / 2 - 4),
+                      static_cast<int16_t>(iy + 48), static_cast<int16_t>(ix + 16 + tw / 2 + 4)};
+        if (sel) {
+            if (qd_.colorMode()) qd_.fillRectRGB(lr, {51, 102, 204});
+            else qd_.fillRect(lr, QuickDraw::PAT_BLACK);
+            qd_.state().txMode = srcBic;
+        } else {
+            qd_.fillRect(lr, QuickDraw::PAT_WHITE);
+            qd_.state().txMode = srcOr;
+        }
+        qd_.drawCenteredString(lr, kFolders[i].name);
+        qd_.state().txMode = srcOr;
+
+        int sw2 = BitmapFonts::stringWidth(FONT_GENEVA, kFolders[i].sub);
+        qd_.drawStringAt(static_cast<int16_t>(ix + 16 - sw2 / 2), static_cast<int16_t>(iy + 60), kFolders[i].sub);
+    }
 }
 
 void MacDesktop::renderControlPanel(const DeskWindow& w) {
@@ -3562,6 +4398,7 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
         qd_.drawCheckbox(14, 212, "Color Macintosh", qd_.colorMode());
         qd_.drawCheckbox(156, 212, "HiRes 1024x684", qd_.hiResMode());
         qd_.drawCheckbox(14, 230, "Show Balloon Help", balloonHelpEnabled_);
+        qd_.drawButton({226, 178, 245, 312}, "Extensions...", false);
 
         qd_.state().txFont = FONT_GENEVA;
         char dispInfo[96];
@@ -4663,9 +5500,12 @@ std::string MacDesktop::balloonTextAt(int x, int y) const {
     }
 
     int stripTop = qd_.screenHeight() - 26;
-    int stripW = controlStripExpanded_ ? 310 : 24;
-    if (x >= 0 && x < stripW && y >= stripTop && y < stripTop + 22) {
-        return "Control Strip: Quick toggles for Color/Mono, Desktop Pattern, Stickies, MacWeb & HiRes.";
+    if (isControlStripVisible() && y >= stripTop && y < stripTop + 22) {
+        int modsCount = static_cast<int>(visibleControlStripModuleIds().size());
+        int stripW = controlStripExpanded_ ? std::min(sw - 4, 4 + modsCount * 48 + 22) : 24;
+        if (x >= 0 && x < stripW) {
+            return "Control Strip: Modular Mac OS 7.5.5 bar with upward popups for Depth, Sound, Resolution, AppleTalk & Extensions.";
+        }
     }
 
     for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
@@ -4810,6 +5650,15 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
         else if (itemIdx == 17) {
             openOrFocusWindow(DeskWinKind::Chooser, "Chooser", defaultRectForKind(DeskWinKind::Chooser));
             recordRecentApp({"Chooser", "desk_win", "chooser", -1, -1, static_cast<int>(DeskWinKind::Chooser)});
+        }
+        else if (itemIdx == 18) {
+            openOrFocusWindow(DeskWinKind::ExtensionsManager, "Extensions Manager", defaultRectForKind(DeskWinKind::ExtensionsManager));
+            recordRecentApp({"Extensions Manager", "desk_win", "extmgr", -1, -1, static_cast<int>(DeskWinKind::ExtensionsManager)});
+        }
+        else if (itemIdx == 20) {
+            bool nextImmersive = !immersiveMode_;
+            if (onRequestImmersiveMode) onRequestImmersiveMode(nextImmersive);
+            else setImmersiveMode(nextImmersive);
         }
     } else if (menuIdx == 1) { // File Menu
         if (itemIdx == 0) {
@@ -5073,6 +5922,9 @@ void MacDesktop::launchHDItem(const HDItem& item) {
     } else if (item.actionId == "controlpanel") {
         openOrFocusWindow(DeskWinKind::ControlPanel, "Control Panels", defaultRectForKind(DeskWinKind::ControlPanel));
         recordRecentApp({item.name, "hd", "controlpanel", -1, -1, -1});
+    } else if (item.actionId == "sysfolder") {
+        openOrFocusWindow(DeskWinKind::SystemFolder, "System Folder", defaultRectForKind(DeskWinKind::SystemFolder));
+        recordRecentApp({item.name, "desk_win", "sysfolder", -1, -1, static_cast<int>(DeskWinKind::SystemFolder)});
     } else if (item.actionId.rfind("68k:", 0) == 0) {
         launchBuiltin68kApp(item.actionId.substr(4));
     } else if (item.actionId.rfind("ppc:", 0) == 0) {
@@ -5608,6 +6460,22 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
         return;
     }
 
+    // 0.5 If a Control Strip upward popup menu is open, handle click or dismiss it
+    if (openStripModuleIdx_ >= 0) {
+        if (handleControlStripPopupClick(x, y)) {
+            render();
+            return;
+        }
+        if (handleControlStripClick(x, y)) {
+            render();
+            return;
+        }
+        openStripModuleIdx_ = -1;
+        hoverStripPopupItem_ = -1;
+        render();
+        return;
+    }
+
     // 1. Check Menu Bar click
     if (y < 20) {
         int sw = qd_.screenWidth();
@@ -5745,9 +6613,13 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
                 getWindowHScrollMetrics(*fw, hPos, maxHS, hPage);
                 setWindowScrollX(*fw, hPos);
             } else if (doubleClick && fw->kind != DeskWinKind::Calculator) {
-                // Iconic Mac OS 7.5.5 WindowShade: double-click title bar to roll up / unroll!
-                fw->shaded = !fw->shaded;
-                showToast(fw->shaded ? "WindowShade: collapsed window." : "WindowShade: expanded window.");
+                if (!extensionsOffBoot_ && isExtensionEnabled("windowshade")) {
+                    // Iconic Mac OS 7.5.5 WindowShade: double-click title bar to roll up / unroll!
+                    fw->shaded = !fw->shaded;
+                    showToast(fw->shaded ? "WindowShade: collapsed window." : "WindowShade: expanded window.");
+                } else {
+                    showToast("WindowShade extension is disabled.");
+                }
             } else {
                 dragWinId_ = wid;
                 dragOffX_ = x - fw->rect.left;
@@ -5847,6 +6719,12 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             case DeskWinKind::ShutDownConfirm:
                 handleShutDownConfirmClick(*fw, lx, ly);
                 break;
+            case DeskWinKind::ExtensionsManager:
+                handleExtensionsManagerClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::SystemFolder:
+                handleSystemFolderClick(*fw, lx, ly, doubleClick);
+                break;
         }
         render();
         return;
@@ -5918,6 +6796,31 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
 
     if (contextMenu_.open) {
         updateContextMenuHover(x, y);
+        return;
+    }
+
+    if (openStripModuleIdx_ >= 0) {
+        MacRect pr = activeStripPopupRect();
+        int newHov = -1;
+        if (!pr.empty() && pr.contains(x, y)) {
+            auto mods = visibleControlStripModuleIds();
+            if (openStripModuleIdx_ < static_cast<int>(mods.size())) {
+                auto items = stripPopupItemsForModule(mods[static_cast<size_t>(openStripModuleIdx_)]);
+                int yy = pr.top + 2;
+                for (size_t i = 0; i < items.size(); ++i) {
+                    int ih = items[i].separator ? 9 : 16;
+                    if (!items[i].separator && y >= yy && y < yy + ih) {
+                        newHov = static_cast<int>(i);
+                        break;
+                    }
+                    yy += ih;
+                }
+            }
+        }
+        if (newHov != hoverStripPopupItem_) {
+            hoverStripPopupItem_ = newHov;
+            render();
+        }
         return;
     }
 
@@ -6336,6 +7239,12 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
     }
 
     if (bootPhase_ < 2) {
+        if (shift && (ascii == 0 || macKeyCode == 0x38)) {
+            extensionsOffBoot_ = true;
+            bootExtShownCount_ = 0;
+            render();
+            return;
+        }
         bootPhase_ = 2;
         render();
         return;
@@ -6923,13 +7832,15 @@ void MacDesktop::setVfsPersistDir(const std::string& dir) {
 void MacDesktop::stepDebugCPU(int n) {
     if (n <= 0) return;
     if (ppcTb_.isAppRunning()) {
-        if (!ppcCpu_.halted) {
-            ppcCpu_.run(static_cast<uint32_t>(n));
+        for (int i = 0; i < n && !ppcCpu_.halted && ppcTb_.isAppRunning(); ++i) {
+            ppcCpu_.step();
         }
         return;
     }
-    if (tb_.isAppRunning() && !cpu_.halted) {
-        cpu_.run(n);
+    if (tb_.isAppRunning()) {
+        for (int i = 0; i < n && !cpu_.halted && tb_.isAppRunning(); ++i) {
+            cpu_.step();
+        }
     }
 }
 
@@ -7295,7 +8206,9 @@ void MacDesktop::handleFinderClick(DeskWindow& w, int lx, int ly, bool shift, bo
             if (row.isFolder && !row.folderKey.empty()) {
                 int triX = 14 + row.depth * 14 - w.scrollX;
                 bool clickedTri = (lx >= triX - 4 && lx <= triX + 12);
-                if (clickedTri || dbl) {
+                if (clickedTri || (dbl && !(w.kind == DeskWinKind::FinderHD && row.itemIndex >= 0 &&
+                                            row.itemIndex < static_cast<int>(hdItems_.size()) &&
+                                            !hdItems_[static_cast<size_t>(row.itemIndex)].actionId.empty()))) {
                     if (expandedFolders_.count(row.folderKey)) expandedFolders_.erase(row.folderKey);
                     else expandedFolders_.insert(row.folderKey);
                     int sPos = 0, maxS = 0, pageS = 1;
@@ -7375,7 +8288,7 @@ void MacDesktop::handleFinderClick(DeskWindow& w, int lx, int ly, bool shift, bo
         dragFinderItemIdx_ = -1;
         dragFinderActive_ = false;
         if (w.kind == DeskWinKind::FinderHD && hit < static_cast<int>(hdItems_.size())) {
-            if (hdItems_[hit].isFolder) {
+            if (hdItems_[hit].isFolder && hdItems_[hit].actionId.empty()) {
                 showToast("Folder '" + hdItems_[hit].name + "' is empty.");
             } else {
                 launchHDItem(hdItems_[hit]);
@@ -7982,37 +8895,255 @@ void MacDesktop::renderSingleLineFieldText(const std::string& text, size_t curso
     qd_.setClipRect(savedClip);
 }
 
+void MacDesktop::executeStripPopupAction(const std::string& modId, const std::string& action) {
+    (void)modId;
+    if (action == "depth_color") {
+        qd_.setColorMode(true);
+        showToast("Display depth: Color (24-bit).");
+    } else if (action == "depth_mono") {
+        qd_.setColorMode(false);
+        showToast("Display depth: Black & White (1-bit).");
+    } else if (action == "vol_7") {
+        setAlertVolume(7); playAlertSound();
+    } else if (action == "vol_5") {
+        setAlertVolume(5); playAlertSound();
+    } else if (action == "vol_3") {
+        setAlertVolume(3); playAlertSound();
+    } else if (action == "vol_1") {
+        setAlertVolume(1); playAlertSound();
+    } else if (action == "vol_0") {
+        setAlertVolume(0); showToast("Alert Sound muted (0/7).");
+    } else if (action == "vol_test") {
+        playAlertSound(); showToast("Alert sound tested.");
+    } else if (action == "vol_cp") {
+        controlPanelTab_ = 1;
+        openOrFocusWindow(DeskWinKind::ControlPanel, "Control Panels", defaultRectForKind(DeskWinKind::ControlPanel));
+    } else if (action == "sticky_open") {
+        openOrFocusWindow(DeskWinKind::Stickies, "Stickies", {96, 270, 244, 466});
+    } else if (action == "sticky_new_0") {
+        createNewStickyNote("", 0);
+    } else if (action == "sticky_new_1") {
+        createNewStickyNote("", 1);
+    } else if (action == "sticky_new_2") {
+        createNewStickyNote("", 2);
+    } else if (action == "web_os") {
+        webUrlInput_ = tb_.webEngine().currentUrl();
+        openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", defaultRectForKind(DeskWinKind::WebBrowser));
+    } else if (action == "web_ppc") {
+        launchBuiltinPPCApp("browser-ppc");
+    } else if (action == "web_68k") {
+        launchBuiltin68kApp("browser");
+    } else if (action.rfind("res_", 0) == 0) {
+        if (action == "res_immersive") {
+            bool nextImm = !immersiveMode_;
+            if (onRequestImmersiveMode) onRequestImmersiveMode(nextImm);
+            else setImmersiveMode(nextImm);
+        } else {
+            int rw = 0, rh = 0;
+            if (std::sscanf(action.c_str() + 4, "%dx%d", &rw, &rh) == 2 && rw >= 512 && rh >= 342) {
+                applyDisplayResolution(rw, rh);
+                if (onRequestResolution) onRequestResolution(rw, rh);
+            }
+        }
+    } else if (action == "atalk_on") {
+        appleTalkActive_ = true;
+        showToast("AppleTalk set to Active.");
+    } else if (action == "atalk_off") {
+        appleTalkActive_ = false;
+        showToast("AppleTalk set to Inactive.");
+    } else if (action == "atalk_chooser") {
+        openOrFocusWindow(DeskWinKind::Chooser, "Chooser", defaultRectForKind(DeskWinKind::Chooser));
+    } else if (action == "cpu_turbo") {
+        setTurboSpeed(true);
+        showToast("68k CPU speed set to Turbo.");
+    } else if (action == "cpu_16mhz") {
+        setTurboSpeed(false);
+        showToast("68k CPU speed set to Classic 16 MHz.");
+    } else if (action == "arch_auto") {
+        setArchPref(ArchPref::Auto);
+        showToast("CPU architecture preference: Auto (Prefer PPC).");
+    } else if (action == "arch_ppc") {
+        setArchPref(ArchPref::PPC);
+        showToast("CPU architecture preference: PowerPC Only.");
+    } else if (action == "arch_68k") {
+        setArchPref(ArchPref::M68k);
+        showToast("CPU architecture preference: Motorola 68k Only.");
+    } else if (action == "ext_open") {
+        openOrFocusWindow(DeskWinKind::ExtensionsManager, "Extensions Manager", defaultRectForKind(DeskWinKind::ExtensionsManager));
+    } else if (action == "ext_all") {
+        applyExtensionPreset(0);
+    } else if (action == "ext_base") {
+        applyExtensionPreset(1);
+    } else if (action == "ext_off") {
+        applyExtensionPreset(2);
+    }
+}
+
+bool MacDesktop::handleControlStripPopupClick(int x, int y) {
+    MacRect pr = activeStripPopupRect();
+    if (pr.empty() || !pr.contains(x, y)) return false;
+
+    auto mods = visibleControlStripModuleIds();
+    if (openStripModuleIdx_ < 0 || openStripModuleIdx_ >= static_cast<int>(mods.size())) return false;
+    std::string modId = mods[static_cast<size_t>(openStripModuleIdx_)];
+    auto items = stripPopupItemsForModule(modId);
+
+    int yy = pr.top + 2;
+    std::string chosenAction;
+    for (const auto& it : items) {
+        int ih = it.separator ? 9 : 16;
+        if (!it.separator && y >= yy && y < yy + ih) {
+            chosenAction = it.action;
+            break;
+        }
+        yy += ih;
+    }
+    openStripModuleIdx_ = -1;
+    hoverStripPopupItem_ = -1;
+    if (!chosenAction.empty()) {
+        executeStripPopupAction(modId, chosenAction);
+    }
+    return true;
+}
+
 bool MacDesktop::handleControlStripClick(int x, int y) {
+    if (!isControlStripVisible()) return false;
+    auto mods = visibleControlStripModuleIds();
+    int total = static_cast<int>(mods.size());
+    int sw = qd_.screenWidth();
+    int sh = qd_.screenHeight();
     int stripH = 22;
-    int top = qd_.screenHeight() - stripH - 4;
-    int stripW = controlStripExpanded_ ? 310 : 24;
+    int top = sh - stripH - 4;
+    constexpr int tileStep = 48;
+    constexpr int tileW = 44;
+
+    bool needsScroll = controlStripExpanded_ && (4 + total * tileStep + 22 > sw - 16);
+    int leftPad = needsScroll ? 20 : 4;
+    int rightArrowsW = needsScroll ? 16 : 0;
+    int maxVisible = std::max(1, (sw - 16 - leftPad - rightArrowsW - 22) / tileStep);
+    int visibleCount = controlStripExpanded_ ? std::min(total, maxVisible) : 0;
+    int scrollOff = needsScroll ? std::clamp(controlStripScrollOff_, 0, std::max(0, total - visibleCount)) : 0;
+
+    int stripW = controlStripExpanded_
+        ? (leftPad + visibleCount * tileStep + rightArrowsW + 22)
+        : 24;
+    stripW = std::min(stripW, sw - 4);
     if (x < 0 || x >= stripW || y < top || y >= top + stripH) return false;
 
     // Right collapse/expand tab
     if (x >= stripW - 18) {
         controlStripExpanded_ = !controlStripExpanded_;
+        openStripModuleIdx_ = -1;
+        hoverStripPopupItem_ = -1;
         return true;
     }
     if (!controlStripExpanded_) return true;
 
-    int idx = (x - 4) / 48;
-    if (idx == 0) {
-        qd_.setColorMode(!qd_.colorMode());
-        showToast(qd_.colorMode() ? "Switched to Mac OS 7.5.5 Color mode." : "Switched to 1-bit Monochrome mode.");
-    } else if (idx == 1) {
-        deskPatternIdx_ = (deskPatternIdx_ + 1) % 16;
-        mem_.writeBytes(lm::DeskPattern, QuickDraw::pattern(deskPatternIdx_).data(), 8);
-    } else if (idx == 2) {
-        openOrFocusWindow(DeskWinKind::Stickies, "Stickies", {96, 270, 244, 466});
-    } else if (idx == 3) {
-        webUrlInput_ = tb_.webEngine().currentUrl();
-        openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", defaultRectForKind(DeskWinKind::WebBrowser));
-    } else if (idx == 4) {
-        openOrFocusWindow(DeskWinKind::AboutMac, "About This Macintosh", defaultRectForKind(DeskWinKind::AboutMac));
-    } else if (idx == 5) {
-        setHiResMode(!qd_.hiResMode());
+    // Optional horizontal scroll arrows when strip exceeds screen width
+    if (needsScroll) {
+        if (x >= 3 && x < 18) {
+            controlStripScrollOff_ = std::max(0, scrollOff - 1);
+            openStripModuleIdx_ = -1;
+            return true;
+        }
+        int rx = leftPad + visibleCount * tileStep;
+        if (x >= rx && x < rx + 15) {
+            controlStripScrollOff_ = std::min(std::max(0, total - visibleCount), scrollOff + 1);
+            openStripModuleIdx_ = -1;
+            return true;
+        }
+    }
+
+    for (int slot = 0; slot < visibleCount; ++slot) {
+        int x0 = leftPad + slot * tileStep;
+        if (x >= x0 && x < x0 + tileW) {
+            int modIdx = scrollOff + slot;
+            const std::string& modId = mods[static_cast<size_t>(modIdx)];
+            bool clickedChevron = (x >= x0 + tileW - 12);
+
+            // Preserve legacy one-click actions on the left body of Color, Sticky & Web tiles,
+            // while clicking their right '^' chevron (or anywhere on all other modules) opens upward popup!
+            if (!clickedChevron && modId == "csm_depth") {
+                openStripModuleIdx_ = -1;
+                qd_.setColorMode(!qd_.colorMode());
+                showToast(qd_.colorMode() ? "Switched to Mac OS 7.5.5 Color mode." : "Switched to 1-bit Monochrome mode.");
+                return true;
+            }
+            if (!clickedChevron && modId == "csm_sticky") {
+                openStripModuleIdx_ = -1;
+                openOrFocusWindow(DeskWinKind::Stickies, "Stickies", {96, 270, 244, 466});
+                return true;
+            }
+            if (!clickedChevron && modId == "csm_web") {
+                openStripModuleIdx_ = -1;
+                webUrlInput_ = tb_.webEngine().currentUrl();
+                openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", defaultRectForKind(DeskWinKind::WebBrowser));
+                return true;
+            }
+
+            // Toggle authentic upward popup menu for this Control Strip module
+            openStripModuleIdx_ = (openStripModuleIdx_ == modIdx) ? -1 : modIdx;
+            hoverStripPopupItem_ = -1;
+            return true;
+        }
     }
     return true;
+}
+
+void MacDesktop::handleExtensionsManagerClick(const DeskWindow& w, int lx, int ly) {
+    int height = w.rect.height();
+    // Preset buttons row (y = 24..44)
+    if (ly >= 24 && ly <= 44) {
+        if (lx >= 10 && lx <= 136) { applyExtensionPreset(0); return; }
+        if (lx >= 142 && lx <= 218) { applyExtensionPreset(1); return; }
+        if (lx >= 224 && lx <= 290) { applyExtensionPreset(2); return; }
+        if (lx >= 298 && lx <= 380) {
+            openOrFocusWindow(DeskWinKind::RestartConfirm, "Restart", defaultRectForKind(DeskWinKind::RestartConfirm));
+            return;
+        }
+    }
+
+    int listTop = 67;
+    int listBot = std::max(listTop + 18, height - 24);
+    if (ly >= listTop && ly < listBot) {
+        int idx = (ly - listTop + w.scrollY) / 18;
+        if (idx >= 0 && idx < static_cast<int>(extensions_.size())) {
+            extMgrSelected_ = idx;
+            auto& ext = extensions_[static_cast<size_t>(idx)];
+            setExtensionEnabled(ext.id, !ext.enabled);
+            showToast(ext.name + (ext.enabled ? " enabled." : " disabled."));
+        }
+    }
+}
+
+void MacDesktop::handleSystemFolderClick(const DeskWindow& w, int lx, int ly, bool dbl) {
+    (void)w;
+    int hit = -1;
+    for (int i = 0; i < 4; ++i) {
+        int col = i % 2;
+        int row = i / 2;
+        int ix = 54 + col * 170;
+        int iy = 32 + row * 82;
+        if (lx >= ix - 24 && lx <= ix + 56 && ly >= iy && ly <= iy + 62) {
+            hit = i;
+            break;
+        }
+    }
+    systemFolderSelected_ = hit;
+    if (dbl && hit >= 0) {
+        if (hit == 0) {
+            openOrFocusWindow(DeskWinKind::ExtensionsManager, "Extensions Manager", defaultRectForKind(DeskWinKind::ExtensionsManager));
+        } else if (hit == 1) {
+            auto* ew = openOrFocusWindow(DeskWinKind::ExtensionsManager, "Extensions Manager", defaultRectForKind(DeskWinKind::ExtensionsManager));
+            if (ew) setWindowScrollY(*ew, 180);
+        } else if (hit == 2) {
+            openOrFocusWindow(DeskWinKind::ControlPanel, "Control Panels", defaultRectForKind(DeskWinKind::ControlPanel));
+        } else if (hit == 3) {
+            showToast(vfsPersistDir_.empty()
+                ? "Preferences: In-memory MacVFS Preferences folder."
+                : ("Preferences persisted in " + vfsPersistDir_));
+        }
+    }
 }
 
 void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
@@ -8094,9 +9225,13 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
             setHiResMode(!qd_.hiResMode());
             return;
         }
-        if (lx >= 14 && lx <= 220 && ly >= 226 && ly <= 244) {
+        if (lx >= 14 && lx <= 168 && ly >= 226 && ly <= 244) {
             balloonHelpEnabled_ = !balloonHelpEnabled_;
             showToast(balloonHelpEnabled_ ? "Balloon Help enabled." : "Balloon Help disabled.");
+            return;
+        }
+        if (lx >= 178 && lx <= 312 && ly >= 226 && ly <= 245) {
+            openOrFocusWindow(DeskWinKind::ExtensionsManager, "Extensions Manager", defaultRectForKind(DeskWinKind::ExtensionsManager));
             return;
         }
     } else if (controlPanelTab_ == 1) {
@@ -8966,7 +10101,7 @@ void MacDesktop::openSelectedInFinderOrDesktop() {
         if (tw->kind == DeskWinKind::FinderHD && tw->selectedItem >= 0 &&
             tw->selectedItem < static_cast<int>(hdItems_.size())) {
             const auto& it = hdItems_[static_cast<size_t>(tw->selectedItem)];
-            if (it.isFolder) showToast("Folder '" + it.name + "' is empty.");
+            if (it.isFolder && it.actionId.empty()) showToast("Folder '" + it.name + "' is empty.");
             else launchHDItem(it);
             return;
         }
@@ -9060,12 +10195,16 @@ bool MacDesktop::windowHasVScrollBar(const DeskWindow& w) const {
     return (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
             w.kind == DeskWinKind::FinderTrash ||
             w.kind == DeskWinKind::TeachText || w.kind == DeskWinKind::WebBrowser ||
-            w.kind == DeskWinKind::Stickies);
+            w.kind == DeskWinKind::Stickies || w.kind == DeskWinKind::ExtensionsManager);
 }
 
 MacRect MacDesktop::windowVScrollRect(const DeskWindow& w) const {
     if (w.kind == DeskWinKind::Stickies) {
         return {w.rect.top, static_cast<int16_t>(w.rect.right - 14),
+                w.rect.bottom, w.rect.right};
+    }
+    if (w.kind == DeskWinKind::ExtensionsManager) {
+        return {w.rect.top, static_cast<int16_t>(w.rect.right - 16),
                 w.rect.bottom, w.rect.right};
     }
     // Stops cleanly above the 16x16 grow box (shares the 1px border row at bottom - 16)
@@ -9226,6 +10365,11 @@ void MacDesktop::getWindowScrollMetrics(const DeskWindow& w, int& scrollPos, int
         pageSize = std::max(24, w.rect.height() - 24);
         const auto* sn = stickyNoteForWindow(w);
         int contentH = computeWrappedTextHeight(sn ? sn->text : std::string(), FONT_GENEVA, w.rect.width() - 22);
+        maxScroll = std::max(0, contentH - pageSize);
+        scrollPos = std::clamp(w.scrollY, 0, maxScroll);
+    } else if (w.kind == DeskWinKind::ExtensionsManager) {
+        pageSize = std::max(36, w.rect.height() - 92);
+        int contentH = static_cast<int>(extensions_.size()) * 18 + 6;
         maxScroll = std::max(0, contentH - pageSize);
         scrollPos = std::clamp(w.scrollY, 0, maxScroll);
     } else if (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
@@ -9543,6 +10687,8 @@ void MacDesktop::relaunchRecentEntry(const RecentEntry& entry) {
         else if (k == DeskWinKind::AlarmClock) openOrFocusWindow(k, "Alarm Clock", defaultRectForKind(k));
         else if (k == DeskWinKind::Scrapbook) openOrFocusWindow(k, "Scrapbook", defaultRectForKind(k));
         else if (k == DeskWinKind::Chooser) openOrFocusWindow(k, "Chooser", defaultRectForKind(k));
+        else if (k == DeskWinKind::ExtensionsManager) openOrFocusWindow(k, "Extensions Manager", defaultRectForKind(k));
+        else if (k == DeskWinKind::SystemFolder) openOrFocusWindow(k, "System Folder", defaultRectForKind(k));
         recordRecentApp(entry);
         return;
     }

@@ -2290,12 +2290,54 @@ static std::string expandCssPlaceShorthands(const std::string& css) {
     return out;
 }
 
-// Resolve @media calc(...), CSS Generated Content alt-text, min()/max()/clamp(), letter-spacing, and place-*!
+// Forward CSS `font-variant: small-caps` via litehtml's inherited `text-emphasis-style`
+static std::string rewriteCssFontVariantSmallCaps(const std::string& css) {
+    std::string lcss = toLowerASCII(css);
+    if (lcss.find("font-variant") == std::string::npos || lcss.find("small-caps") == std::string::npos) return css;
+    std::string out;
+    out.reserve(css.size() + 64);
+    size_t pos = 0;
+    while (pos < css.size()) {
+        size_t fp = lcss.find("font-variant", pos);
+        if (fp == std::string::npos) {
+            out.append(css, pos, css.size() - pos);
+            break;
+        }
+        bool okBefore = (fp == 0 || css[fp - 1] == '{' || css[fp - 1] == ';' || std::isspace(static_cast<unsigned char>(css[fp - 1])));
+        size_t after = fp + 12;
+        if (after < css.size() && css[after] == '-') {
+            // e.g. font-variant-caps
+            while (after < css.size() && (std::isalnum(static_cast<unsigned char>(css[after])) || css[after] == '-')) ++after;
+        }
+        while (after < css.size() && std::isspace(static_cast<unsigned char>(css[after]))) ++after;
+        if (!okBefore || after >= css.size() || css[after] != ':') {
+            out.append(css, pos, fp + 12 - pos);
+            pos = fp + 12;
+            continue;
+        }
+        size_t valStart = after + 1;
+        size_t valEnd = valStart;
+        while (valEnd < css.size() && css[valEnd] != ';' && css[valEnd] != '}') ++valEnd;
+        std::string lowVal = toLowerASCII(trimASCII(css.substr(valStart, valEnd - valStart)));
+        out.append(css, pos, fp - pos);
+        if (lowVal.find("small-caps") != std::string::npos) {
+            bool imp = (lowVal.find("!important") != std::string::npos);
+            out += "text-emphasis-style:__mwsc" + std::string(imp ? " !important" : "");
+        } else {
+            out.append(css, fp, valEnd - fp);
+        }
+        pos = valEnd;
+    }
+    return out;
+}
+
+// Resolve @media calc(...), CSS Generated Content alt-text, min()/max()/clamp(), letter-spacing, small-caps, and place-*!
 static std::string preprocessCssForLitehtml(const std::string& rawCss, int viewportW = 1024, int viewportH = 768) {
     double vw = static_cast<double>(std::max(160, viewportW));
     double vh = static_cast<double>(std::max(120, viewportH));
     std::string css = stripCssContentAltText(rawCss);
     css = resolveCssMathFunctions(css, vw, vh);
+    css = rewriteCssFontVariantSmallCaps(css);
     css = rewriteCssLetterSpacing(css);
     css = expandCssPlaceShorthands(css);
     if (css.find("calc(") == std::string::npos || css.find("@media") == std::string::npos) {
@@ -2374,6 +2416,7 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         lhtml.find("max(") != std::string::npos ||
                         lhtml.find("clamp(") != std::string::npos ||
                         lhtml.find("letter-spacing") != std::string::npos ||
+                        lhtml.find("small-caps") != std::string::npos ||
                         lhtml.find("place-items") != std::string::npos ||
                         lhtml.find("place-content") != std::string::npos ||
                         lhtml.find("place-self") != std::string::npos);
@@ -2412,10 +2455,8 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
         lhtml = toLowerASCII(work);
     }
 
-    // Rewrite inline style="..." attributes containing min()/max()/clamp()/letter-spacing
-    if (lhtml.find("style=") != std::string::npos &&
-        (lhtml.find("min(") != std::string::npos || lhtml.find("max(") != std::string::npos ||
-         lhtml.find("clamp(") != std::string::npos || lhtml.find("letter-spacing") != std::string::npos)) {
+    // Rewrite inline style="..." attributes containing min()/max()/clamp()/letter-spacing/small-caps/place-*
+    if (lhtml.find("style=") != std::string::npos && hasMathOrLs) {
         std::string out;
         out.reserve(work.size() + 64);
         size_t p = 0;
@@ -2442,6 +2483,7 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
             std::string lval = toLowerASCII(val);
             if (lval.find("min(") != std::string::npos || lval.find("max(") != std::string::npos ||
                 lval.find("clamp(") != std::string::npos || lval.find("letter-spacing") != std::string::npos ||
+                lval.find("small-caps") != std::string::npos ||
                 lval.find("place-items") != std::string::npos || lval.find("place-content") != std::string::npos ||
                 lval.find("place-self") != std::string::npos) {
                 std::string rewritten = preprocessCssForLitehtml(val, viewportW, viewportH);
@@ -3128,6 +3170,202 @@ static std::string extractInlineClipPathValue(const std::string& styleStr) {
     return extractInlineCssProp(styleStr, "clip-path");
 }
 
+static std::string extractInlineBackdropFilterValue(const std::string& styleStr) {
+    std::string v = extractInlineCssProp(styleStr, "backdrop-filter");
+    if (v.empty()) v = extractInlineCssProp(styleStr, "-webkit-backdrop-filter");
+    return v;
+}
+
+static std::string extractInlineMixBlendModeValue(const std::string& styleStr) {
+    return extractInlineCssProp(styleStr, "mix-blend-mode");
+}
+
+enum class CssBlendMode : uint8_t { Normal = 0, Multiply, Screen, Overlay, Difference };
+
+static CssBlendMode parseCssBlendModeString(const std::string& raw) {
+    std::string low = toLowerASCII(trimASCII(raw));
+    if (low == "multiply")   return CssBlendMode::Multiply;
+    if (low == "screen")     return CssBlendMode::Screen;
+    if (low == "overlay")    return CssBlendMode::Overlay;
+    if (low == "difference") return CssBlendMode::Difference;
+    return CssBlendMode::Normal;
+}
+
+static float parseBackdropBlurPx(const std::string& raw) {
+    std::string low = toLowerASCII(raw);
+    size_t bp = low.find("blur(");
+    if (bp == std::string::npos) return 0.0f;
+    size_t cl = low.find(')', bp + 5);
+    if (cl == std::string::npos) return 0.0f;
+    float v = std::strtof(low.substr(bp + 5, cl - (bp + 5)).c_str(), nullptr);
+    return std::clamp(v, 0.0f, 24.0f);
+}
+
+static void applyBackdropBlurRegion(QuickDraw& qd, int gx0, int gy0, int gx1, int gy1, float blurPx) {
+    if (!qd.colorMode() || blurPx < 0.5f) return;
+    int sw = qd.screenWidth();
+    int sh = qd.screenHeight();
+    int x0 = std::clamp(gx0, 0, sw);
+    int y0 = std::clamp(gy0, 0, sh);
+    int x1 = std::clamp(gx1, 0, sw);
+    int y1 = std::clamp(gy1, 0, sh);
+    int w = x1 - x0;
+    int h = y1 - y0;
+    if (w <= 1 || h <= 1 || w * h > 1024 * 1024) return;
+
+    int rad = std::clamp(static_cast<int>(std::lround(blurPx)), 1, 16);
+    const uint8_t* cfb = qd.colorFramebuffer();
+    std::vector<uint8_t> bufA(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
+    std::vector<uint8_t> bufB(bufA.size());
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* src = cfb + static_cast<size_t>((y0 + y) * sw + x0) * 3u;
+        std::memcpy(bufA.data() + static_cast<size_t>(y * w) * 3u, src, static_cast<size_t>(w) * 3u);
+    }
+
+    // Two separable box-blur passes approximate a smooth Gaussian frosted-glass backdrop!
+    for (int pass = 0; pass < 2; ++pass) {
+        // Horizontal pass: bufA -> bufB
+        for (int y = 0; y < h; ++y) {
+            const uint8_t* row = bufA.data() + static_cast<size_t>(y * w) * 3u;
+            uint8_t* dst = bufB.data() + static_cast<size_t>(y * w) * 3u;
+            int sumR = 0, sumG = 0, sumB = 0;
+            int win = 2 * rad + 1;
+            for (int k = -rad; k <= rad; ++k) {
+                int sx = std::clamp(k, 0, w - 1);
+                sumR += row[sx * 3 + 0];
+                sumG += row[sx * 3 + 1];
+                sumB += row[sx * 3 + 2];
+            }
+            for (int x = 0; x < w; ++x) {
+                dst[x * 3 + 0] = static_cast<uint8_t>(sumR / win);
+                dst[x * 3 + 1] = static_cast<uint8_t>(sumG / win);
+                dst[x * 3 + 2] = static_cast<uint8_t>(sumB / win);
+                int outX = std::clamp(x - rad, 0, w - 1);
+                int inX  = std::clamp(x + rad + 1, 0, w - 1);
+                sumR += row[inX * 3 + 0] - row[outX * 3 + 0];
+                sumG += row[inX * 3 + 1] - row[outX * 3 + 1];
+                sumB += row[inX * 3 + 2] - row[outX * 3 + 2];
+            }
+        }
+        // Vertical pass: bufB -> bufA
+        for (int x = 0; x < w; ++x) {
+            int sumR = 0, sumG = 0, sumB = 0;
+            int win = 2 * rad + 1;
+            for (int k = -rad; k <= rad; ++k) {
+                int sy = std::clamp(k, 0, h - 1);
+                size_t off = static_cast<size_t>(sy * w + x) * 3u;
+                sumR += bufB[off + 0];
+                sumG += bufB[off + 1];
+                sumB += bufB[off + 2];
+            }
+            for (int y = 0; y < h; ++y) {
+                size_t doff = static_cast<size_t>(y * w + x) * 3u;
+                bufA[doff + 0] = static_cast<uint8_t>(sumR / win);
+                bufA[doff + 1] = static_cast<uint8_t>(sumG / win);
+                bufA[doff + 2] = static_cast<uint8_t>(sumB / win);
+                int outY = std::clamp(y - rad, 0, h - 1);
+                int inY  = std::clamp(y + rad + 1, 0, h - 1);
+                size_t oOff = static_cast<size_t>(outY * w + x) * 3u;
+                size_t iOff = static_cast<size_t>(inY * w + x) * 3u;
+                sumR += bufB[iOff + 0] - bufB[oOff + 0];
+                sumG += bufB[iOff + 1] - bufB[oOff + 1];
+                sumB += bufB[iOff + 2] - bufB[oOff + 2];
+            }
+        }
+    }
+
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* src = bufA.data() + static_cast<size_t>(y * w) * 3u;
+        for (int x = 0; x < w; ++x) {
+            qd.setPixelRGBGlobal(x0 + x, y0 + y, {src[x * 3 + 0], src[x * 3 + 1], src[x * 3 + 2]});
+        }
+    }
+}
+
+static inline uint8_t blendChannelCss(uint8_t d, uint8_t s, CssBlendMode mode) {
+    switch (mode) {
+        case CssBlendMode::Multiply:
+            return static_cast<uint8_t>((static_cast<uint32_t>(d) * static_cast<uint32_t>(s) + 127u) / 255u);
+        case CssBlendMode::Screen:
+            return static_cast<uint8_t>(255u - ((static_cast<uint32_t>(255u - d) * static_cast<uint32_t>(255u - s) + 127u) / 255u));
+        case CssBlendMode::Overlay:
+            if (d < 128u) {
+                return static_cast<uint8_t>((2u * static_cast<uint32_t>(d) * static_cast<uint32_t>(s) + 127u) / 255u);
+            }
+            return static_cast<uint8_t>(255u - ((2u * static_cast<uint32_t>(255u - d) * static_cast<uint32_t>(255u - s) + 127u) / 255u));
+        case CssBlendMode::Difference:
+            return static_cast<uint8_t>((d >= s) ? (d - s) : (s - d));
+        default:
+            return s;
+    }
+}
+
+// =========================================================================
+// In-Memory Blob / ObjectURL Store (`blob:` scheme for <img>/<video>/<audio>/<a>/fetch)
+// =========================================================================
+struct WebBlobEntry {
+    std::vector<uint8_t> bytes;
+    std::string mimeType;
+};
+
+struct WebBlobStore {
+    sync::mutex mu;
+    std::unordered_map<std::string, WebBlobEntry> entries;
+    std::deque<std::string> order;
+    size_t totalBytes = 0;
+    uint64_t nextSeq = 1;
+};
+
+static WebBlobStore& webBlobStore() {
+    static WebBlobStore s;
+    return s;
+}
+
+static std::string createBlobObjectUrl(std::vector<uint8_t>&& data, const std::string& mimeType, const std::string& origin) {
+    auto& st = webBlobStore();
+    sync::lock_guard<sync::mutex> lk(st.mu);
+    constexpr size_t kMaxTotal = 32u * 1024u * 1024u;
+    while ((!st.order.empty()) && (st.entries.size() >= 64 || st.totalBytes + data.size() > kMaxTotal)) {
+        std::string oldKey = st.order.front();
+        st.order.pop_front();
+        auto it = st.entries.find(oldKey);
+        if (it != st.entries.end()) {
+            st.totalBytes = (st.totalBytes > it->second.bytes.size()) ? (st.totalBytes - it->second.bytes.size()) : 0;
+            st.entries.erase(it);
+        }
+    }
+    std::string orig = origin.empty() ? "null" : origin;
+    uint64_t id = st.nextSeq++;
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%llu-%08x", static_cast<unsigned long long>(id),
+                  static_cast<unsigned>(id * 2654435761u));
+    std::string url = "blob:" + orig + "/" + buf;
+    st.totalBytes += data.size();
+    st.entries[url] = WebBlobEntry{std::move(data), mimeType};
+    st.order.push_back(url);
+    return url;
+}
+
+static bool lookupBlobObjectUrl(const std::string& url, std::vector<uint8_t>& outBytes, std::string& outMime) {
+    auto& st = webBlobStore();
+    sync::lock_guard<sync::mutex> lk(st.mu);
+    auto it = st.entries.find(url);
+    if (it == st.entries.end()) return false;
+    outBytes = it->second.bytes;
+    outMime = it->second.mimeType;
+    return true;
+}
+
+static void revokeBlobObjectUrl(const std::string& url) {
+    auto& st = webBlobStore();
+    sync::lock_guard<sync::mutex> lk(st.mu);
+    auto it = st.entries.find(url);
+    if (it != st.entries.end()) {
+        st.totalBytes = (st.totalBytes > it->second.bytes.size()) ? (st.totalBytes - it->second.bytes.size()) : 0;
+        st.entries.erase(it);
+    }
+}
+
 struct ClipVal {
     float val = 0.0f;
     bool pct = false;
@@ -3218,7 +3456,9 @@ static ActiveClipPath parseCssClipPathString(const std::string& raw) {
 static std::string propagateCssFilterRules(const std::string& html) {
     std::string low = toLowerASCII(html);
     if (low.find("<style") == std::string::npos ||
-        (low.find("filter") == std::string::npos && low.find("clip-path") == std::string::npos)) {
+        (low.find("filter") == std::string::npos &&
+         low.find("clip-path") == std::string::npos &&
+         low.find("mix-blend-mode") == std::string::npos)) {
         return html;
     }
     struct FilterRule {
@@ -3227,6 +3467,8 @@ static std::string propagateCssFilterRules(const std::string& html) {
         std::string cls;
         std::string filterVal;
         std::string clipPathVal;
+        std::string backdropVal;
+        std::string blendVal;
     };
     std::vector<FilterRule> rules;
     size_t sp = 0;
@@ -3250,9 +3492,13 @@ static std::string propagateCssFilterRules(const std::string& html) {
             if (!selList.empty() && selList[0] == '@') continue;
             std::string fval = extractInlineFilterValue(body);
             std::string cpval = extractInlineClipPathValue(body);
+            std::string bfval = extractInlineBackdropFilterValue(body);
+            std::string bmval = extractInlineMixBlendModeValue(body);
             if (toLowerASCII(fval) == "none") fval.clear();
             if (toLowerASCII(cpval) == "none") cpval.clear();
-            if (fval.empty() && cpval.empty()) continue;
+            if (toLowerASCII(bfval) == "none") bfval.clear();
+            if (toLowerASCII(bmval) == "normal") bmval.clear();
+            if (fval.empty() && cpval.empty() && bfval.empty() && bmval.empty()) continue;
 
             size_t sStart = 0;
             while (sStart < selList.size() && rules.size() < 64) {
@@ -3267,6 +3513,8 @@ static std::string propagateCssFilterRules(const std::string& html) {
                 FilterRule r;
                 r.filterVal = fval;
                 r.clipPathVal = cpval;
+                r.backdropVal = bfval;
+                r.blendVal = bmval;
                 if (sel[0] == '#') {
                     r.id = sel.substr(1);
                 } else if (sel[0] == '.') {
@@ -3348,23 +3596,27 @@ static std::string propagateCssFilterRules(const std::string& html) {
         std::string ecls = attrs.get("class");
         std::string matchedF;
         std::string matchedCp;
+        std::string matchedBf;
+        std::string matchedBm;
         for (const auto& r : rules) {
             if (!r.tag.empty() && r.tag != tn) continue;
             if (!r.id.empty() && r.id != eid) continue;
             if (!r.cls.empty() && !classListHas(ecls, r.cls)) continue;
             if (!r.filterVal.empty()) matchedF = r.filterVal;
             if (!r.clipPathVal.empty()) matchedCp = r.clipPathVal;
+            if (!r.backdropVal.empty()) matchedBf = r.backdropVal;
+            if (!r.blendVal.empty()) matchedBm = r.blendVal;
         }
-        if (!matchedF.empty() && !attrs.has("data-mw-filter")) {
+        auto insertAttr = [&](const char* name, const std::string& val) {
+            if (val.empty() || attrs.has(name)) return;
             size_t ins = tag.size() - 1;
             if (ins > 0 && tag[ins - 1] == '/') --ins;
-            tag.insert(ins, " data-mw-filter=\"" + escapeHtml(matchedF) + "\"");
-        }
-        if (!matchedCp.empty() && !attrs.has("data-mw-clip-path")) {
-            size_t ins = tag.size() - 1;
-            if (ins > 0 && tag[ins - 1] == '/') --ins;
-            tag.insert(ins, " data-mw-clip-path=\"" + escapeHtml(matchedCp) + "\"");
-        }
+            tag.insert(ins, " " + std::string(name) + "=\"" + escapeHtml(val) + "\"");
+        };
+        insertAttr("data-mw-filter", matchedF);
+        insertAttr("data-mw-clip-path", matchedCp);
+        insertAttr("data-mw-backdrop-filter", matchedBf);
+        insertAttr("data-mw-mix-blend-mode", matchedBm);
         out += tag;
         pos = gt + 1;
     }
@@ -4076,6 +4328,10 @@ public:
 
     ~MediaElement() override {
         stopPlayback();
+        if (!cachedMediaFile.empty()) {
+            std::remove(cachedMediaFile.c_str());
+            cachedMediaFile.clear();
+        }
     }
 
     bool isAudio_ = false;
@@ -4085,8 +4341,13 @@ public:
     int attrWidth = 0;
     int attrHeight = 0;
     double durationSec = 0.0;
+    double bufferedSec = 0.0;
+    bool codecEverWorked = false;
+    std::string cachedMediaFile;
     bool sourcesParsed = false;
     bool muted = false;
+    bool loopAttr = false;
+    float volume = 1.0f;
     litehtml::position lastDocPos{0_px, 0_px, 0_px, 0_px};
     litehtml::uint_ptr posterImgId = 0;
 
@@ -4099,9 +4360,12 @@ public:
         DecodedImage predecoded;
     };
     std::atomic<bool> playing{false};
+    std::atomic<bool> ended{false};
     std::atomic<bool> stopFlag{false};
     std::atomic<bool> frameDirty{false};
     std::atomic<uint32_t> currentTimeMs{0};
+    bool endedDispatchedForJs = false;
+    uint32_t lastTimeupdateMs = 0;
     mutable sync::mutex frameMutex;
     DecodedImage liveFrame;
     std::string statusNote;
@@ -4122,6 +4386,14 @@ public:
     std::thread audioThread;
 #endif
 
+    double clampSeekSec(double seekSec) const {
+        if (!std::isfinite(seekSec) || seekSec <= 0.0) return 0.0;
+        if (durationSec > 0.25) return std::clamp(seekSec, 0.0, std::max(0.0, durationSec - 0.15));
+        if (durationSec > 0.01) return std::clamp(seekSec, 0.0, durationSec * 0.95);
+        return seekSec;
+    }
+
+    bool initBuiltinFromBytes(std::vector<uint8_t>&& payload, double seekSec);
     bool tickBuiltinPlayback();
 
     bool is_replaced() const override { return true; }
@@ -4143,6 +4415,7 @@ public:
             durationSec = std::max(0.0, std::atof(d));
         }
         muted = (get_attr("muted") != nullptr);
+        loopAttr = (get_attr("loop") != nullptr);
     }
 
     void ensureSourcesParsed();
@@ -4402,33 +4675,40 @@ public:
 
     ActiveFilter filter_;
     ActiveClipPath clipPath_;
+    float backdropBlurPx_ = 0.0f;
+    CssBlendMode blendMode_ = CssBlendMode::Normal;
 
     void parse_attributes() override {
         litehtml::html_tag::parse_attributes();
-        std::string fstr;
-        std::string cpstr;
+        std::string fstr, cpstr, bfstr, bmstr;
         if (const char* st = get_attr("style"); st && *st) {
             fstr = extractInlineFilterValue(st);
             cpstr = extractInlineClipPathValue(st);
+            bfstr = extractInlineBackdropFilterValue(st);
+            bmstr = extractInlineMixBlendModeValue(st);
         }
-        if (fstr.empty()) {
-            if (const char* mf = get_attr("data-mw-filter"); mf && *mf) fstr = mf;
-        }
-        if (cpstr.empty()) {
-            if (const char* mcp = get_attr("data-mw-clip-path"); mcp && *mcp) cpstr = mcp;
-        }
+        if (fstr.empty())  { if (const char* v = get_attr("data-mw-filter"); v && *v) fstr = v; }
+        if (cpstr.empty()) { if (const char* v = get_attr("data-mw-clip-path"); v && *v) cpstr = v; }
+        if (bfstr.empty()) { if (const char* v = get_attr("data-mw-backdrop-filter"); v && *v) bfstr = v; }
+        if (bmstr.empty()) { if (const char* v = get_attr("data-mw-mix-blend-mode"); v && *v) bmstr = v; }
         filter_ = parseCssFilterString(fstr);
         clipPath_ = parseCssClipPathString(cpstr);
+        backdropBlurPx_ = parseBackdropBlurPx(bfstr);
+        blendMode_ = parseCssBlendModeString(bmstr);
     }
 
     void compute_styles(bool recursive = true) override {
         litehtml::html_tag::compute_styles(recursive);
-        // Both CSS `filter` and `clip-path` create a stacking context; ensuring opacity < 1.0
-        // (0.9995 rounds identically to 255/255) lets litehtml wrap this element AND all children!
-        if ((!filter_.isIdentity() || clipPath_.isActive()) && m_css->get_opacity() >= 1.0f) {
+        // CSS `filter`, `clip-path`, `backdrop-filter`, and `mix-blend-mode` create a stacking context;
+        // ensuring opacity < 1.0 (0.9995 rounds identically to 255/255) lets litehtml wrap this element AND children!
+        if ((!filter_.isIdentity() || clipPath_.isActive() || blendMode_ != CssBlendMode::Normal) &&
+            m_css->get_opacity() >= 1.0f) {
             m_css->set_opacity(0.9995f);
         }
     }
+
+    void draw_background(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y, const litehtml::position* clip,
+                         const litehtml::clipping* clip_chain, const std::shared_ptr<litehtml::render_item>& ri) override;
 
     void draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y, const litehtml::position* clip,
               const litehtml::clipping* clip_chain, const std::shared_ptr<litehtml::render_item>& ri) override;
@@ -4448,23 +4728,22 @@ public:
 
     ActiveFilter filter_;
     ActiveClipPath clipPath_;
+    CssBlendMode blendMode_ = CssBlendMode::Normal;
 
     void parse_attributes() override {
         litehtml::el_image::parse_attributes();
-        std::string fstr;
-        std::string cpstr;
+        std::string fstr, cpstr, bmstr;
         if (const char* st = get_attr("style"); st && *st) {
             fstr = extractInlineFilterValue(st);
             cpstr = extractInlineClipPathValue(st);
+            bmstr = extractInlineMixBlendModeValue(st);
         }
-        if (fstr.empty()) {
-            if (const char* mf = get_attr("data-mw-filter"); mf && *mf) fstr = mf;
-        }
-        if (cpstr.empty()) {
-            if (const char* mcp = get_attr("data-mw-clip-path"); mcp && *mcp) cpstr = mcp;
-        }
+        if (fstr.empty())  { if (const char* v = get_attr("data-mw-filter"); v && *v) fstr = v; }
+        if (cpstr.empty()) { if (const char* v = get_attr("data-mw-clip-path"); v && *v) cpstr = v; }
+        if (bmstr.empty()) { if (const char* v = get_attr("data-mw-mix-blend-mode"); v && *v) bmstr = v; }
         filter_ = parseCssFilterString(fstr);
         clipPath_ = parseCssClipPathString(cpstr);
+        blendMode_ = parseCssBlendModeString(bmstr);
     }
 
     void draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y, const litehtml::position* clip,
@@ -4621,6 +4900,7 @@ struct WebFontHandle {
     float decorationThickness = 1.0f;
     TTFontMetrics cachedMetrics;
     bool useTrueType = false;
+    bool smallCaps = false;
 };
 
 struct SvgEntry {
@@ -4846,6 +5126,9 @@ public:
     std::vector<std::weak_ptr<FormControlElement>> formControls;
     std::vector<std::weak_ptr<ContentEditableElement>> contentEditables;
     std::vector<std::weak_ptr<MediaElement>> mediaElements;
+    std::weak_ptr<MediaElement> scrubbingMedia;
+    double scrubbingTargetSec = 0.0;
+    bool scrubbingDragged = false;
     std::vector<std::weak_ptr<DetailsElement>> detailsElements;
     std::vector<std::weak_ptr<SummaryElement>> summaryElements;
     int nextCanvasIdx = 0;
@@ -4870,6 +5153,76 @@ public:
 
     // Opacity, Masking & full 2D affine CSS transform stacks
     std::vector<float> opacityStack;
+    struct ActiveBlendLayer {
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        CssBlendMode mode = CssBlendMode::Normal;
+        size_t opacityDepth = 0;
+        std::vector<uint8_t> backdropRgb;
+    };
+    std::vector<ActiveBlendLayer> blendStack;
+
+    void pushBlendLayer(int gx0, int gy0, int gx1, int gy1, CssBlendMode mode, size_t opDepth) {
+        if (!qd_.colorMode() || mode == CssBlendMode::Normal) return;
+        int sw = qd_.screenWidth();
+        int sh = qd_.screenHeight();
+        int x0 = std::clamp(gx0, 0, sw);
+        int y0 = std::clamp(gy0, 0, sh);
+        int x1 = std::clamp(gx1, 0, sw);
+        int y1 = std::clamp(gy1, 0, sh);
+        int w = x1 - x0;
+        int h = y1 - y0;
+        if (w <= 0 || h <= 0 || w * h > 1024 * 1024) return;
+        ActiveBlendLayer bl;
+        bl.x0 = x0; bl.y0 = y0; bl.x1 = x1; bl.y1 = y1;
+        bl.mode = mode;
+        bl.opacityDepth = opDepth;
+        bl.backdropRgb.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
+        const uint8_t* cfb = qd_.colorFramebuffer();
+        for (int y = 0; y < h; ++y) {
+            const uint8_t* row = cfb + static_cast<size_t>((y0 + y) * sw + x0) * 3u;
+            uint8_t* dst = bl.backdropRgb.data() + static_cast<size_t>(y * w) * 3u;
+            std::memcpy(dst, row, static_cast<size_t>(w) * 3u);
+            // Write imperceptible LSB sentinel (r^1, g^2, b^1) so untouched transparent pixels restore bit-for-bit!
+            for (int x = 0; x < w; ++x) {
+                qd_.setPixelRGBGlobal(x0 + x, y0 + y, {
+                    static_cast<uint8_t>(dst[x * 3 + 0] ^ 1u),
+                    static_cast<uint8_t>(dst[x * 3 + 1] ^ 2u),
+                    static_cast<uint8_t>(dst[x * 3 + 2] ^ 1u)
+                });
+            }
+        }
+        blendStack.push_back(std::move(bl));
+    }
+
+    void compositeAndPopBlendLayer() {
+        if (blendStack.empty()) return;
+        ActiveBlendLayer bl = std::move(blendStack.back());
+        blendStack.pop_back();
+        if (!qd_.colorMode()) return;
+        int sw = qd_.screenWidth();
+        int w = bl.x1 - bl.x0;
+        int h = bl.y1 - bl.y0;
+        const uint8_t* cfb = qd_.colorFramebuffer();
+        for (int y = 0; y < h; ++y) {
+            const uint8_t* curRow = cfb + static_cast<size_t>((bl.y0 + y) * sw + bl.x0) * 3u;
+            const uint8_t* bgRow  = bl.backdropRgb.data() + static_cast<size_t>(y * w) * 3u;
+            for (int x = 0; x < w; ++x) {
+                uint8_t dr = bgRow[x * 3 + 0], dg = bgRow[x * 3 + 1], db = bgRow[x * 3 + 2];
+                uint8_t sr = curRow[x * 3 + 0], sg = curRow[x * 3 + 1], sb = curRow[x * 3 + 2];
+                if (sr == static_cast<uint8_t>(dr ^ 1u) &&
+                    sg == static_cast<uint8_t>(dg ^ 2u) &&
+                    sb == static_cast<uint8_t>(db ^ 1u)) {
+                    qd_.setPixelRGBGlobal(bl.x0 + x, bl.y0 + y, {dr, dg, db});
+                } else {
+                    qd_.setPixelRGBGlobal(bl.x0 + x, bl.y0 + y, {
+                        blendChannelCss(dr, sr, bl.mode),
+                        blendChannelCss(dg, sg, bl.mode),
+                        blendChannelCss(db, sb, bl.mode)
+                    });
+                }
+            }
+        }
+    }
     float currentOpacity() const {
         float a = 1.0f;
         for (float v : opacityStack) a *= v;
@@ -5114,8 +5467,10 @@ public:
         fh->decorationColor = descr.decoration_color;
         fh->decorationThickness = std::max(1.0f, sz / 14.0f);
 
-        // Parse CSS letter-spacing forwarded via text-emphasis-style: __mwls_<val>
-        if (descr.emphasis_style.rfind("__mwls_", 0) == 0) {
+        // Parse CSS letter-spacing / font-variant: small-caps forwarded via text-emphasis-style
+        if (descr.emphasis_style == "__mwsc") {
+            fh->smallCaps = true;
+        } else if (descr.emphasis_style.rfind("__mwls_", 0) == 0) {
             std::string raw = toLowerASCII(descr.emphasis_style.substr(7));
             if (raw != "normal") {
                 char* ep = nullptr;
@@ -5157,16 +5512,46 @@ public:
         delete reinterpret_cast<WebFontHandle*>(hFont);
     }
 
+    static float measureSmallCapsTT(const WebFontHandle& fh, const char* text, size_t len) {
+        auto& tt = TrueTypeFonts::instance();
+        TTFontSpec scSpec = fh.ttSpec;
+        scSpec.sizePx = std::max(6.0f, fh.ttSpec.sizePx * 0.74f);
+        float totalW = 0.0f;
+        size_t i = 0;
+        while (i < len) {
+            bool isLower = (text[i] >= 'a' && text[i] <= 'z');
+            size_t j = i + 1;
+            while (j < len && ((text[j] >= 'a' && text[j] <= 'z') == isLower)) ++j;
+            if (isLower) {
+                std::string up(text + i, j - i);
+                for (char& ch : up) ch = static_cast<char>(ch - 'a' + 'A');
+                totalW += tt.measureText(scSpec, up.data(), up.size());
+            } else {
+                totalW += tt.measureText(fh.ttSpec, text + i, j - i);
+            }
+            i = j;
+        }
+        return totalW;
+    }
+
     litehtml::pixel_t text_width(const char* text, litehtml::uint_ptr hFont) override {
         if (!text || !*text) return 0_px;
         auto* fh = reinterpret_cast<WebFontHandle*>(hFont);
         if (!fh) return litehtml::pixel_t(BitmapFonts::stringWidth(FONT_GENEVA, text));
+        size_t len = std::strlen(text);
         if (fh->useTrueType) {
-            return litehtml::pixel_t(TrueTypeFonts::instance().measureText(fh->ttSpec, text, std::strlen(text)));
+            if (fh->smallCaps) return litehtml::pixel_t(measureSmallCapsTT(*fh, text, len));
+            return litehtml::pixel_t(TrueTypeFonts::instance().measureText(fh->ttSpec, text, len));
         }
-        float w = static_cast<float>(BitmapFonts::stringWidth(fh->bmpFontId, text, fh->bmpStyle));
+        std::string bmpTxt(text, len);
+        if (fh->smallCaps) {
+            for (char& ch : bmpTxt) {
+                if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+            }
+        }
+        float w = static_cast<float>(BitmapFonts::stringWidth(fh->bmpFontId, bmpTxt, fh->bmpStyle));
         if (std::fabs(fh->ttSpec.letterSpacingPx) > 0.01f) {
-            w = std::max(0.0f, w + fh->ttSpec.letterSpacingPx * static_cast<float>(std::strlen(text)));
+            w = std::max(0.0f, w + fh->ttSpec.letterSpacingPx * static_cast<float>(bmpTxt.size()));
         }
         return litehtml::pixel_t(w);
     }
@@ -5298,7 +5683,30 @@ public:
 
             float baselineY = ly + fh->cachedMetrics.ascent;
             size_t tlen = std::strlen(text);
-            TrueTypeFonts::instance().drawText(qd_, fh->ttSpec, text, tlen, lx, baselineY, col, effAlpha);
+            if (fh->smallCaps) {
+                auto& tt = TrueTypeFonts::instance();
+                TTFontSpec scSpec = fh->ttSpec;
+                scSpec.sizePx = std::max(6.0f, fh->ttSpec.sizePx * 0.74f);
+                float curX = lx;
+                size_t i = 0;
+                while (i < tlen) {
+                    bool isLower = (text[i] >= 'a' && text[i] <= 'z');
+                    size_t j = i + 1;
+                    while (j < tlen && ((text[j] >= 'a' && text[j] <= 'z') == isLower)) ++j;
+                    if (isLower) {
+                        std::string up(text + i, j - i);
+                        for (char& ch : up) ch = static_cast<char>(ch - 'a' + 'A');
+                        tt.drawText(qd_, scSpec, up.data(), up.size(), curX, baselineY, col, effAlpha);
+                        curX += tt.measureText(scSpec, up.data(), up.size());
+                    } else {
+                        tt.drawText(qd_, fh->ttSpec, text + i, j - i, curX, baselineY, col, effAlpha);
+                        curX += tt.measureText(fh->ttSpec, text + i, j - i);
+                    }
+                    i = j;
+                }
+            } else {
+                TrueTypeFonts::instance().drawText(qd_, fh->ttSpec, text, tlen, lx, baselineY, col, effAlpha);
+            }
 
             if (fh->decorationLine != litehtml::text_decoration_line_none) {
                 float w = opt.pos.width.value();
@@ -5524,7 +5932,16 @@ public:
         }
 
         if (needFetch) {
-            if (url.rfind("data:", 0) == 0) {
+            if (url.rfind("blob:", 0) == 0) {
+                std::vector<uint8_t> bdata;
+                std::string bmime;
+                auto img = std::make_shared<DecodedImage>();
+                bool ok = (lookupBlobObjectUrl(url, bdata, bmime) && !bdata.empty() &&
+                           decodeImageBytes(bdata.data(), bdata.size(), *img));
+                if (!ok) img->failed = true;
+                sync::lock_guard<sync::mutex> lk(imgMutex);
+                imgCache[url] = std::move(img);
+            } else if (url.rfind("data:", 0) == 0) {
                 auto img = std::make_shared<DecodedImage>();
                 if (decodeDataUriImage(url, *img)) {
                     sync::lock_guard<sync::mutex> lk(imgMutex);
@@ -6478,6 +6895,9 @@ public:
     }
     void pop_opacity(litehtml::uint_ptr) override {
         size_t depth = opacityStack.size();
+        while (!blendStack.empty() && blendStack.back().opacityDepth >= depth) {
+            compositeAndPopBlendLayer();
+        }
         while (!filterStack.empty() && filterStack.back().opacityDepth >= depth) {
             filterStack.pop_back();
         }
@@ -6765,18 +7185,22 @@ public:
                 return el;
             }
         }
-        // Check for CSS `filter:` or `clip-path:` (inline style or propagated attributes)
+        // Check for CSS `filter:`, `clip-path:`, `backdrop-filter:`, or `mix-blend-mode:`
         bool hasFx = false;
-        auto itMf = attributes.find("data-mw-filter");
-        auto itMcp = attributes.find("data-mw-clip-path");
-        if ((itMf != attributes.end() && !itMf->second.empty()) ||
-            (itMcp != attributes.end() && !itMcp->second.empty())) {
+        auto hasAttrNonEmpty = [&](const char* k) {
+            auto it = attributes.find(k);
+            return it != attributes.end() && !it->second.empty();
+        };
+        if (hasAttrNonEmpty("data-mw-filter") || hasAttrNonEmpty("data-mw-clip-path") ||
+            hasAttrNonEmpty("data-mw-backdrop-filter") || hasAttrNonEmpty("data-mw-mix-blend-mode")) {
             hasFx = true;
         } else {
             auto itSt = attributes.find("style");
             if (itSt != attributes.end() &&
                 (!extractInlineFilterValue(itSt->second).empty() ||
-                 !extractInlineClipPathValue(itSt->second).empty())) {
+                 !extractInlineClipPathValue(itSt->second).empty() ||
+                 !extractInlineBackdropFilterValue(itSt->second).empty() ||
+                 !extractInlineMixBlendModeValue(itSt->second).empty())) {
                 hasFx = true;
             }
         }
@@ -7238,6 +7662,35 @@ void DialogElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::
     litehtml::html_tag::draw(hdc, x, y, clip, clip_chain, ri);
 }
 
+void FilteredElement::draw_background(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y,
+                                      const litehtml::position* clip, const litehtml::clipping* clip_chain,
+                                      const std::shared_ptr<litehtml::render_item>& ri) {
+    if (owner_ && !owner_->skipPaint && ri) {
+        int tdx = 0, tdy = 0;
+        owner_->currentTranslate(tdx, tdy);
+        litehtml::position bpos = ri->pos();
+        bpos.x += x - ri->padding_left() - ri->border_left();
+        bpos.y += y - ri->padding_top() - ri->border_top();
+        bpos.width += ri->padding_left() + ri->padding_right() + ri->border_left() + ri->border_right();
+        bpos.height += ri->padding_top() + ri->padding_bottom() + ri->border_top() + ri->border_bottom();
+        int gxOff = owner_->qd().state().origin.h + owner_->originOffsetX + tdx;
+        int gyOff = owner_->qd().state().origin.v + owner_->originOffsetY + tdy;
+        ActiveClipBox cb = computeClipBox(owner_->qd(), owner_->originOffsetX + tdx, owner_->originOffsetY + tdy, clip_chain);
+        int bx0 = std::max(cb.x0, gxOff + static_cast<int>(std::floor(bpos.x.value())));
+        int by0 = std::max(cb.y0, gyOff + static_cast<int>(std::floor(bpos.y.value())));
+        int bx1 = std::min(cb.x1, gxOff + static_cast<int>(std::ceil(bpos.x.value() + bpos.width.value())));
+        int by1 = std::min(cb.y1, gyOff + static_cast<int>(std::ceil(bpos.y.value() + bpos.height.value())));
+
+        if (backdropBlurPx_ >= 0.5f && bx0 < bx1 && by0 < by1) {
+            applyBackdropBlurRegion(owner_->qd(), bx0, by0, bx1, by1, backdropBlurPx_);
+        }
+        if (blendMode_ != CssBlendMode::Normal && !owner_->opacityStack.empty() && bx0 < bx1 && by0 < by1) {
+            owner_->pushBlendLayer(bx0, by0, bx1, by1, blendMode_, owner_->opacityStack.size());
+        }
+    }
+    litehtml::html_tag::draw_background(hdc, x, y, clip, clip_chain, ri);
+}
+
 void FilteredElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y,
                            const litehtml::position* clip, const litehtml::clipping* clip_chain,
                            const std::shared_ptr<litehtml::render_item>& ri) {
@@ -7290,7 +7743,8 @@ void FilteredImageElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, lit
                                 const std::shared_ptr<litehtml::render_item>& ri) {
     bool hasF = (owner_ && !filter_.isIdentity());
     bool hasCp = (owner_ && clipPath_.isActive());
-    if (!owner_ || owner_->skipPaint || (!hasF && !hasCp)) {
+    bool hasBm = (owner_ && blendMode_ != CssBlendMode::Normal);
+    if (!owner_ || owner_->skipPaint || (!hasF && !hasCp && !hasBm)) {
         litehtml::el_image::draw(hdc, x, y, clip, clip_chain, ri);
         return;
     }
@@ -7309,11 +7763,24 @@ void FilteredImageElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, lit
     cpi.bw = bpos.width.value();
     cpi.bh = bpos.height.value();
 
+    bool pushedBlend = false;
+    if (hasBm) {
+        ActiveClipBox cb = computeClipBox(owner_->qd(), owner_->originOffsetX + tdx, owner_->originOffsetY + tdy, clip_chain);
+        int bx0 = std::max(cb.x0, gxOff + static_cast<int>(std::floor(bpos.x.value())));
+        int by0 = std::max(cb.y0, gyOff + static_cast<int>(std::floor(bpos.y.value())));
+        int bx1 = std::min(cb.x1, gxOff + static_cast<int>(std::ceil(bpos.x.value() + bpos.width.value())));
+        int by1 = std::min(cb.y1, gyOff + static_cast<int>(std::ceil(bpos.y.value() + bpos.height.value())));
+        if (bx0 < bx1 && by0 < by1) {
+            owner_->pushBlendLayer(bx0, by0, bx1, by1, blendMode_, 0);
+            pushedBlend = true;
+        }
+    }
     if (hasF) owner_->filterStack.push_back(filter_);
     if (hasCp) owner_->clipPathStack.push_back(cpi);
     litehtml::el_image::draw(hdc, x, y, clip, clip_chain, ri);
     if (hasCp) owner_->clipPathStack.pop_back();
     if (hasF) owner_->filterStack.pop_back();
+    if (pushedBlend) owner_->compositeAndPopBlendLayer();
 }
 
 IframeElement::~IframeElement() = default;
@@ -8038,6 +8505,9 @@ static bool parseAnimatedGifVideo(const std::vector<uint8_t>& bytes,
 static bool loadMediaPayload(const std::string& url, std::vector<uint8_t>& outBytes, std::string& outContentType) {
     outBytes.clear();
     outContentType.clear();
+    if (url.rfind("blob:", 0) == 0) {
+        return lookupBlobObjectUrl(url, outBytes, outContentType) && !outBytes.empty();
+    }
     if (url.rfind("data:", 0) == 0) {
         size_t comma = url.find(',');
         if (comma == std::string::npos) return false;
@@ -8178,95 +8648,196 @@ static bool runWinMediaFoundationPlayback(MediaElement* elem, const std::string&
         return false;
     }
 
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, url.c_str(), -1, nullptr, 0);
-    std::wstring wurl(static_cast<size_t>(std::max(1, wlen)), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, url.c_str(), -1, wurl.data(), wlen);
-
     IMFAttributes* attrs = nullptr;
     if (SUCCEEDED(gWinMF.createAttributes(&attrs, 1)) && attrs) {
         attrs->SetUINT32(kEnableVidProc, 1);
     }
 
-    IMFSourceReader* reader = nullptr;
-    HRESULT hr = gWinMF.createReaderFromURL(wurl.c_str(), attrs, &reader);
-    if (attrs) attrs->Release();
-    if (FAILED(hr) || !reader) {
-        if (gWinMF.shutdown) gWinMF.shutdown();
-        if (didCom) gWinMF.coUninit();
-        return false;
-    }
+    auto toWide = [](const std::string& utf8) -> std::wstring {
+        int wl = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+        std::wstring ws(static_cast<size_t>(std::max(1, wl)), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, ws.data(), wl);
+        return ws;
+    };
 
-    // Query duration if available
-    PROPVARIANT pvDur{};
-    if (SUCCEEDED(reader->GetPresentationAttribute(static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE), kPD_Duration, &pvDur))) {
-        if (pvDur.vt == VT_UI8 && pvDur.uhVal.QuadPart > 0) {
-            elem->durationSec = static_cast<double>(pvDur.uhVal.QuadPart) / 10000000.0;
+    auto ensureLocalCacheFile = [&]() -> bool {
+        if (!elem->cachedMediaFile.empty()) {
+            DWORD fa = GetFileAttributesA(elem->cachedMediaFile.c_str());
+            if (fa != INVALID_FILE_ATTRIBUTES) return true;
+            elem->cachedMediaFile.clear();
         }
-        if (gWinMF.propVariantClear) gWinMF.propVariantClear(&pvDur);
-    }
+        std::vector<uint8_t> fetched;
+        std::string ct;
+        if (!loadMediaPayload(url, fetched, ct) || fetched.empty() || fetched.size() > 64u * 1024u * 1024u) {
+            return false;
+        }
+        char tmpDir[MAX_PATH] = {};
+        DWORD tdLen = GetTempPathA(MAX_PATH, tmpDir);
+        if (tdLen == 0 || tdLen >= MAX_PATH) return false;
+        static std::atomic<uint32_t> sTmpSeq{1};
+        std::string ext = ".mp4";
+        std::string lct = toLowerASCII(ct);
+        std::string lu = toLowerASCII(url);
+        if (lct.find("mpeg") != std::string::npos || lu.find(".mp3") != std::string::npos) ext = ".mp3";
+        else if (lct.find("wav") != std::string::npos || lu.find(".wav") != std::string::npos) ext = ".wav";
+        else if (lct.find("m4a") != std::string::npos || lu.find(".m4a") != std::string::npos) ext = ".m4a";
+        else if (lct.find("quicktime") != std::string::npos || lu.find(".mov") != std::string::npos) ext = ".mov";
+        else if (lct.find("webm") != std::string::npos || lu.find(".webm") != std::string::npos) ext = ".webm";
+        std::string path = std::string(tmpDir) + "macweb_mf_" +
+                           std::to_string(GetCurrentProcessId()) + "_" +
+                           std::to_string(sTmpSeq.fetch_add(1)) + ext;
+        FILE* tf = std::fopen(path.c_str(), "wb");
+        if (!tf) return false;
+        size_t written = std::fwrite(fetched.data(), 1, fetched.size(), tf);
+        std::fclose(tf);
+        if (written != fetched.size()) {
+            DeleteFileA(path.c_str());
+            return false;
+        }
+        elem->cachedMediaFile = std::move(path);
+        return true;
+    };
 
-    bool hasVideo = false;
+    bool usingLocalFile = false;
+    auto openAndConfigureReader = [&](bool forceLocal, IMFSourceReader*& outReader,
+                                      bool& outHasVideo, int& outVidW, int& outVidH, int32_t& outVidStride,
+                                      bool& outHasAudio) -> bool {
+        outReader = nullptr;
+        outHasVideo = false; outVidW = 0; outVidH = 0; outVidStride = 0; outHasAudio = false;
+        HRESULT hrOpen = E_FAIL;
+        if (!forceLocal && !elem->cachedMediaFile.empty()) {
+            DWORD fa = GetFileAttributesA(elem->cachedMediaFile.c_str());
+            if (fa != INVALID_FILE_ATTRIBUTES) {
+                std::wstring tw = toWide(elem->cachedMediaFile);
+                hrOpen = gWinMF.createReaderFromURL(tw.c_str(), attrs, &outReader);
+                if (SUCCEEDED(hrOpen) && outReader) usingLocalFile = true;
+            }
+        }
+        if ((FAILED(hrOpen) || !outReader) && !forceLocal && url.rfind("blob:", 0) != 0) {
+            std::wstring wu = toWide(url);
+            hrOpen = gWinMF.createReaderFromURL(wu.c_str(), attrs, &outReader);
+            if (SUCCEEDED(hrOpen) && outReader) usingLocalFile = false;
+        }
+        if ((FAILED(hrOpen) || !outReader) && !elem->stopFlag.load()) {
+            if (ensureLocalCacheFile()) {
+                std::wstring tw = toWide(elem->cachedMediaFile);
+                hrOpen = gWinMF.createReaderFromURL(tw.c_str(), attrs, &outReader);
+                if (SUCCEEDED(hrOpen) && outReader) usingLocalFile = true;
+            }
+        }
+        if (FAILED(hrOpen) || !outReader) return false;
+
+        // Query real presentation duration from Media Foundation!
+        PROPVARIANT pvDur{};
+        if (SUCCEEDED(outReader->GetPresentationAttribute(static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE), kPD_Duration, &pvDur))) {
+            if (pvDur.vt == VT_UI8 && pvDur.uhVal.QuadPart > 0) {
+                elem->durationSec = static_cast<double>(pvDur.uhVal.QuadPart) / 10000000.0;
+                if (usingLocalFile) elem->bufferedSec = elem->durationSec;
+            }
+            if (gWinMF.propVariantClear) gWinMF.propVariantClear(&pvDur);
+        }
+
+        if (!isAudioOnly) {
+            IMFMediaType* vType = nullptr;
+            if (SUCCEEDED(gWinMF.createMediaType(&vType)) && vType) {
+                vType->SetGUID(kMT_MajorType, kMedia_Video);
+                vType->SetGUID(kMT_SubType, kFmt_RGB32);
+                if (SUCCEEDED(outReader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, vType))) {
+                    IMFMediaType* curV = nullptr;
+                    if (SUCCEEDED(outReader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &curV)) && curV) {
+                        UINT64 fsz = 0;
+                        if (SUCCEEDED(curV->GetUINT64(kMT_FrameSize, &fsz))) {
+                            outVidW = static_cast<int>(fsz >> 32);
+                            outVidH = static_cast<int>(fsz & 0xFFFFFFFFu);
+                        }
+                        UINT32 stVal = 0;
+                        if (SUCCEEDED(curV->GetUINT32(kMT_DefStride, &stVal))) {
+                            outVidStride = static_cast<int32_t>(stVal);
+                        } else {
+                            outVidStride = outVidW * 4;
+                        }
+                        curV->Release();
+                    }
+                    outHasVideo = (outVidW > 0 && outVidH > 0);
+                }
+                vType->Release();
+            }
+        }
+
+        if (audioCbPtr || isAudioOnly) {
+            IMFMediaType* aType = nullptr;
+            if (SUCCEEDED(gWinMF.createMediaType(&aType)) && aType) {
+                aType->SetGUID(kMT_MajorType, kMedia_Audio);
+                aType->SetGUID(kMT_SubType, kFmt_PCM);
+                aType->SetUINT32(kMT_AudCh, 2);
+                aType->SetUINT32(kMT_AudRate, 44100);
+                aType->SetUINT32(kMT_AudBits, 16);
+                if (SUCCEEDED(outReader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr, aType))) {
+                    outHasAudio = true;
+                }
+                aType->Release();
+            }
+        }
+
+        if (!outHasVideo && !outHasAudio) {
+            outReader->Release();
+            outReader = nullptr;
+            return false;
+        }
+        return true;
+    };
+
+    IMFSourceReader* reader = nullptr;
+    bool hasVideo = false, hasAudio = false;
     int vidW = 0, vidH = 0;
     int32_t vidStride = 0;
-    if (!isAudioOnly) {
-        IMFMediaType* vType = nullptr;
-        if (SUCCEEDED(gWinMF.createMediaType(&vType)) && vType) {
-            vType->SetGUID(kMT_MajorType, kMedia_Video);
-            vType->SetGUID(kMT_SubType, kFmt_RGB32);
-            if (SUCCEEDED(reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, vType))) {
-                IMFMediaType* curV = nullptr;
-                if (SUCCEEDED(reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &curV)) && curV) {
-                    UINT64 fsz = 0;
-                    if (SUCCEEDED(curV->GetUINT64(kMT_FrameSize, &fsz))) {
-                        vidW = static_cast<int>(fsz >> 32);
-                        vidH = static_cast<int>(fsz & 0xFFFFFFFFu);
-                    }
-                    UINT32 stVal = 0;
-                    if (SUCCEEDED(curV->GetUINT32(kMT_DefStride, &stVal))) {
-                        vidStride = static_cast<int32_t>(stVal);
-                    } else {
-                        vidStride = vidW * 4;
-                    }
-                    curV->Release();
-                }
-                hasVideo = (vidW > 0 && vidH > 0);
-            }
-            vType->Release();
-        }
-    }
-
-    bool hasAudio = false;
-    if (audioCbPtr || isAudioOnly) {
-        IMFMediaType* aType = nullptr;
-        if (SUCCEEDED(gWinMF.createMediaType(&aType)) && aType) {
-            aType->SetGUID(kMT_MajorType, kMedia_Audio);
-            aType->SetGUID(kMT_SubType, kFmt_PCM);
-            aType->SetUINT32(kMT_AudCh, 2);
-            aType->SetUINT32(kMT_AudRate, 44100);
-            aType->SetUINT32(kMT_AudBits, 16);
-            if (SUCCEEDED(reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr, aType))) {
-                hasAudio = true;
-            }
-            aType->Release();
-        }
-    }
-
-    if (!hasVideo && !hasAudio) {
-        reader->Release();
+    if (!openAndConfigureReader(false, reader, hasVideo, vidW, vidH, vidStride, hasAudio)) {
+        if (attrs) attrs->Release();
         if (gWinMF.shutdown) gWinMF.shutdown();
         if (didCom) gWinMF.coUninit();
         return false;
     }
 
-    if (seekSec > 0.05) {
+    elem->codecEverWorked = true;
+    double safeSeek = elem->clampSeekSec(seekSec);
+    if (safeSeek > 0.05) {
         PROPVARIANT pvPos{};
         pvPos.vt = VT_I8;
-        pvPos.hVal.QuadPart = static_cast<LONGLONG>(seekSec * 10000000.0);
-        reader->SetCurrentPosition(GUID_NULL, pvPos);
+        pvPos.hVal.QuadPart = static_cast<LONGLONG>(safeSeek * 10000000.0);
+        HRESULT hrSeek = reader->SetCurrentPosition(GUID_NULL, pvPos);
+        if (FAILED(hrSeek) && !usingLocalFile && !elem->stopFlag.load()) {
+            // Seeking past the unbuffered HTTP window: cache locally once & reopen so any scrub succeeds!
+            reader->Release();
+            reader = nullptr;
+            if (openAndConfigureReader(true, reader, hasVideo, vidW, vidH, vidStride, hasAudio)) {
+                safeSeek = elem->clampSeekSec(safeSeek);
+                pvPos.hVal.QuadPart = static_cast<LONGLONG>(safeSeek * 10000000.0);
+                hrSeek = reader->SetCurrentPosition(GUID_NULL, pvPos);
+            } else {
+                // Reopen remote stream at 0.0 rather than wedging!
+                if (!openAndConfigureReader(false, reader, hasVideo, vidW, vidH, vidStride, hasAudio)) {
+                    if (attrs) attrs->Release();
+                    if (gWinMF.shutdown) gWinMF.shutdown();
+                    if (didCom) gWinMF.coUninit();
+                    return true;
+                }
+                safeSeek = 0.0;
+                hrSeek = S_OK;
+            }
+        }
+        if (FAILED(hrSeek)) {
+            // Non-seekable stream fallback: reset cleanly to 0.0 instead of failing!
+            pvPos.hVal.QuadPart = 0;
+            reader->SetCurrentPosition(GUID_NULL, pvPos);
+            safeSeek = 0.0;
+        }
+        elem->currentTimeMs.store(static_cast<uint32_t>(safeSeek * 1000.0));
     }
+    if (attrs) { attrs->Release(); attrs = nullptr; }
 
     auto wallStart = std::chrono::steady_clock::now();
     LONGLONG firstPts = -1;
+    bool gotAnySample = false;
 
     while (!elem->stopFlag.load()) {
         DWORD streamIdx = 0, flags = 0;
@@ -8274,13 +8845,29 @@ static bool runWinMediaFoundationPlayback(MediaElement* elem, const std::string&
         IMFSample* sample = nullptr;
         DWORD reqStream = hasVideo ? static_cast<DWORD>(MF_SOURCE_READER_ANY_STREAM)
                                    : static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM);
-        hr = reader->ReadSample(reqStream, 0, &streamIdx, &flags, &pts, &sample);
+        HRESULT hr = reader->ReadSample(reqStream, 0, &streamIdx, &flags, &pts, &sample);
         if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
             if (sample) sample->Release();
+            if (!gotAnySample && safeSeek > 0.05 && !elem->stopFlag.load()) {
+                // Seek landed past stream buffer/EOF: recover cleanly to start instead of wedging!
+                PROPVARIANT pvZero{};
+                pvZero.vt = VT_I8;
+                pvZero.hVal.QuadPart = 0;
+                if (SUCCEEDED(reader->SetCurrentPosition(GUID_NULL, pvZero))) {
+                    safeSeek = 0.0;
+                    firstPts = -1;
+                    wallStart = std::chrono::steady_clock::now();
+                    elem->currentTimeMs.store(0);
+                    continue;
+                }
+            }
             break;
         }
         if (!sample) continue;
+        gotAnySample = true;
         if (firstPts < 0) firstPts = pts;
+        double ptsSec = static_cast<double>(std::max<LONGLONG>(0, pts)) / 10000000.0;
+        if (ptsSec > elem->bufferedSec) elem->bufferedSec = ptsSec;
 
         IMFMediaBuffer* buf = nullptr;
         if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
@@ -8323,7 +8910,17 @@ static bool runWinMediaFoundationPlayback(MediaElement* elem, const std::string&
                 } else if (hasAudio && std::memcmp(&maj, &kMedia_Audio, sizeof(GUID)) == 0) {
                     size_t sampleCount = curLen / sizeof(int16_t);
                     if (sampleCount > 0 && !elem->muted && audioCbPtr && *audioCbPtr) {
-                        (*audioCbPtr)(reinterpret_cast<const int16_t*>(ptr), sampleCount, 44100, 2);
+                        float vol = std::clamp(elem->volume, 0.0f, 1.0f);
+                        if (vol >= 0.99f) {
+                            (*audioCbPtr)(reinterpret_cast<const int16_t*>(ptr), sampleCount, 44100, 2);
+                        } else if (vol > 0.001f) {
+                            const auto* srcPcm = reinterpret_cast<const int16_t*>(ptr);
+                            std::vector<int16_t> scaled(sampleCount);
+                            for (size_t si = 0; si < sampleCount; ++si) {
+                                scaled[si] = static_cast<int16_t>(std::clamp(static_cast<int>(std::lround(srcPcm[si] * vol)), -32768, 32767));
+                            }
+                            (*audioCbPtr)(scaled.data(), sampleCount, 44100, 2);
+                        }
                     }
                     if (!hasVideo) {
                         elem->currentTimeMs.store(static_cast<uint32_t>(std::max<LONGLONG>(0, pts / 10000)));
@@ -8349,6 +8946,9 @@ static bool runWinMediaFoundationPlayback(MediaElement* elem, const std::string&
         }
     }
 
+    if (!elem->stopFlag.load()) {
+        elem->ended.store(true);
+    }
     reader->Release();
     if (gWinMF.shutdown) gWinMF.shutdown();
     if (didCom) gWinMF.coUninit();
@@ -8395,7 +8995,16 @@ bool MediaElement::tickBuiltinPlayback() {
         while (builtinPcmPos < targetSamples) {
             size_t chunk = std::min<size_t>(4096u, targetSamples - builtinPcmPos);
             if (!muted) {
-                (*audioCbPtr)(builtinPcm.data() + builtinPcmPos, chunk, 44100, 2);
+                float vol = std::clamp(volume, 0.0f, 1.0f);
+                if (vol >= 0.99f) {
+                    (*audioCbPtr)(builtinPcm.data() + builtinPcmPos, chunk, 44100, 2);
+                } else if (vol > 0.001f) {
+                    std::vector<int16_t> scaled(chunk);
+                    for (size_t si = 0; si < chunk; ++si) {
+                        scaled[si] = static_cast<int16_t>(std::clamp(static_cast<int>(std::lround(builtinPcm[builtinPcmPos + si] * vol)), -32768, 32767));
+                    }
+                    (*audioCbPtr)(scaled.data(), chunk, 44100, 2);
+                }
             }
             builtinPcmPos += chunk;
         }
@@ -8438,19 +9047,60 @@ bool MediaElement::tickBuiltinPlayback() {
     }
 
     if (durationSec > 0.05 && elapsed >= durationSec) {
-        if (isAudio_) {
-            builtinActive = false;
-            playing.store(false);
-            changed = true;
-        } else {
-            // Loop short video / animated GIF clips cleanly
+        if (loopAttr) {
             builtinSeekBase = 0.0;
             builtinStartWall = now;
             builtinPcmPos = 0;
             builtinCurFrame = -1;
+        } else {
+            builtinActive = false;
+            playing.store(false);
+            ended.store(true);
+            currentTimeMs.store(static_cast<uint32_t>(durationSec * 1000.0));
+            changed = true;
         }
     }
     return changed;
+}
+
+bool MediaElement::initBuiltinFromBytes(std::vector<uint8_t>&& payload, double seekSec) {
+    if (payload.empty()) return false;
+    std::vector<BuiltInVideoFrame> frames;
+    std::vector<int16_t> pcm;
+    double dur = 0.0;
+    bool ok = false;
+    if (media_dec::parseAviMjpegPcm(payload, frames, pcm, dur)) {
+        ok = true;
+    } else if (media_dec::parseWavPcm(payload.data(), payload.size(), pcm, dur)) {
+        ok = true;
+    } else if (!isAudio_ && media_dec::parseAnimatedGifVideo(payload, frames, dur)) {
+        ok = true;
+    } else if (!isAudio_ && media_dec::parseRawMjpeg(payload, frames, dur)) {
+        ok = true;
+    }
+    if (!ok) return false;
+    builtinRaw = std::move(payload);
+    builtinFrames = std::move(frames);
+    builtinPcm = std::move(pcm);
+    if (dur > 0.01) {
+        durationSec = dur;
+        bufferedSec = dur;
+    }
+    codecEverWorked = true;
+    double clamped = clampSeekSec(seekSec);
+    builtinSeekBase = clamped;
+    builtinPcmPos = std::min(builtinPcm.size(), static_cast<size_t>(clamped * 44100.0) * 2u);
+    builtinStartWall = std::chrono::steady_clock::now();
+    builtinCurFrame = -1;
+    builtinLoaded = true;
+    builtinActive = true;
+    {
+        sync::lock_guard<sync::mutex> lk(frameMutex);
+        statusNote = isAudio_ ? "Playing WAV" : "";
+    }
+    tickBuiltinPlayback();
+    frameDirty.store(true);
+    return true;
 }
 
 void MediaElement::startPlayback(double seekSec) {
@@ -8464,53 +9114,26 @@ void MediaElement::startPlayback(double seekSec) {
         return;
     }
 
+    seekSec = clampSeekSec(seekSec);
     stopFlag.store(false);
+    ended.store(false);
+    endedDispatchedForJs = false;
     playing.store(true);
     currentTimeMs.store(static_cast<uint32_t>(std::max(0.0, seekSec) * 1000.0));
     statusNote = "Buffering...";
 
-    auto tryInitBuiltinFromBytes = [&](std::vector<uint8_t>&& payload) -> bool {
-        if (payload.empty()) return false;
-        std::vector<BuiltInVideoFrame> frames;
-        std::vector<int16_t> pcm;
-        double dur = 0.0;
-        bool ok = false;
-        if (media_dec::parseAviMjpegPcm(payload, frames, pcm, dur)) {
-            ok = true;
-        } else if (media_dec::parseWavPcm(payload.data(), payload.size(), pcm, dur)) {
-            ok = true;
-        } else if (!isAudio_ && media_dec::parseAnimatedGifVideo(payload, frames, dur)) {
-            ok = true;
-        } else if (!isAudio_ && media_dec::parseRawMjpeg(payload, frames, dur)) {
-            ok = true;
-        }
-        if (!ok) return false;
-        builtinRaw = std::move(payload);
-        builtinFrames = std::move(frames);
-        builtinPcm = std::move(pcm);
-        if (dur > 0.01) durationSec = dur;
-        builtinSeekBase = std::clamp(seekSec, 0.0, std::max(0.0, durationSec));
-        builtinPcmPos = std::min(builtinPcm.size(), static_cast<size_t>(builtinSeekBase * 44100.0) * 2u);
+    // Fast path: already loaded into built-in decoder (instant seek / resume on ALL platforms!)
+    if (builtinLoaded && (!builtinFrames.empty() || !builtinPcm.empty())) {
+        double clamped = clampSeekSec(seekSec);
+        builtinSeekBase = clamped;
+        builtinPcmPos = std::min(builtinPcm.size(), static_cast<size_t>(clamped * 44100.0) * 2u);
         builtinStartWall = std::chrono::steady_clock::now();
         builtinCurFrame = -1;
-        builtinLoaded = true;
         builtinActive = true;
         {
             sync::lock_guard<sync::mutex> lk(frameMutex);
             statusNote = isAudio_ ? "Playing WAV" : "";
         }
-        tickBuiltinPlayback();
-        frameDirty.store(true);
-        return true;
-    };
-
-    // Fast path: already loaded into built-in decoder (instant seek / resume on ALL platforms!)
-    if (builtinLoaded && (!builtinFrames.empty() || !builtinPcm.empty())) {
-        builtinSeekBase = std::clamp(seekSec, 0.0, std::max(0.0, durationSec));
-        builtinPcmPos = std::min(builtinPcm.size(), static_cast<size_t>(builtinSeekBase * 44100.0) * 2u);
-        builtinStartWall = std::chrono::steady_clock::now();
-        builtinCurFrame = -1;
-        builtinActive = true;
         tickBuiltinPlayback();
         frameDirty.store(true);
         return;
@@ -8521,24 +9144,28 @@ void MediaElement::startPlayback(double seekSec) {
     {
         std::vector<uint8_t> bytes;
         std::string ct;
-        if (media_dec::loadMediaPayload(playUrl, bytes, ct) && tryInitBuiltinFromBytes(std::move(bytes))) {
+        if (media_dec::loadMediaPayload(playUrl, bytes, ct) && initBuiltinFromBytes(std::move(bytes), seekSec)) {
             return;
         }
-        statusNote = "Unsupported media format (AVI-MJPEG/WAV/GIF supported)";
+        if (!codecEverWorked) {
+            statusNote = "Unsupported media format (AVI-MJPEG/WAV/GIF supported)";
+        }
         playing.store(false);
         return;
     }
 #else
-    bool isDataUri = (playUrl.rfind("data:", 0) == 0);
-    if (isDataUri) {
+    bool isInlineOrBlob = (playUrl.rfind("data:", 0) == 0 || playUrl.rfind("blob:", 0) == 0);
+    if (isInlineOrBlob) {
         std::vector<uint8_t> bytes;
         std::string ct;
-        if (media_dec::loadMediaPayload(playUrl, bytes, ct) && tryInitBuiltinFromBytes(std::move(bytes))) {
+        if (media_dec::loadMediaPayload(playUrl, bytes, ct) && initBuiltinFromBytes(std::move(bytes), seekSec)) {
             return;
         }
-        statusNote = "Unsupported inline media format";
+#if !defined(_WIN32)
+        if (!codecEverWorked) statusNote = "Unsupported inline media format";
         playing.store(false);
         return;
+#endif
     }
 
     int targetW = std::clamp(attrWidth > 0 ? attrWidth : 640, 160, 720);
@@ -8550,11 +9177,11 @@ void MediaElement::startPlayback(double seekSec) {
 
 #if defined(_WIN32)
     // Tier A (Windows): Built-in decoder for AVI/WAV/GIF, then Native Windows Media Foundation (mfplat.dll + mfreadwrite.dll)
-    videoThread = std::thread([this, playUrl, seekSec, isAudioOnly, audioCbPtr, tryInitBuiltinFromBytes]() {
+    videoThread = std::thread([this, playUrl, seekSec, isAudioOnly, audioCbPtr]() {
         if (media_dec::isLikelyBuiltInMediaUrl(playUrl)) {
             std::vector<uint8_t> bytes;
             std::string ct;
-            if (media_dec::loadMediaPayload(playUrl, bytes, ct) && tryInitBuiltinFromBytes(std::move(bytes))) {
+            if (media_dec::loadMediaPayload(playUrl, bytes, ct) && initBuiltinFromBytes(std::move(bytes), seekSec)) {
                 return;
             }
         }
@@ -8566,12 +9193,16 @@ void MediaElement::startPlayback(double seekSec) {
         // Final Windows fallback: try built-in decoder on fetched payload
         std::vector<uint8_t> bytes;
         std::string ct;
-        if (media_dec::loadMediaPayload(playUrl, bytes, ct) && tryInitBuiltinFromBytes(std::move(bytes))) {
+        if (media_dec::loadMediaPayload(playUrl, bytes, ct) && initBuiltinFromBytes(std::move(bytes), seekSec)) {
             return;
         }
         {
             sync::lock_guard<sync::mutex> lk(frameMutex);
-            statusNote = "Codec unavailable on host";
+            if (!codecEverWorked) {
+                statusNote = "Codec unavailable on host";
+            } else {
+                statusNote.clear();
+            }
         }
         playing.store(false);
         frameDirty.store(true);
@@ -8579,15 +9210,19 @@ void MediaElement::startPlayback(double seekSec) {
 #else
     // Tier C (Linux/macOS): Built-in decoder for AVI/WAV/GIF or when ffmpeg absent; optional runtime PATH ffmpeg for H.264/VP9/MP3!
     if (media_dec::isLikelyBuiltInMediaUrl(playUrl) || !media_dec::hasSystemFfmpeg()) {
-        videoThread = std::thread([this, playUrl, tryInitBuiltinFromBytes]() {
+        videoThread = std::thread([this, playUrl, seekSec]() {
             std::vector<uint8_t> bytes;
             std::string ct;
-            if (media_dec::loadMediaPayload(playUrl, bytes, ct) && tryInitBuiltinFromBytes(std::move(bytes))) {
+            if (media_dec::loadMediaPayload(playUrl, bytes, ct) && initBuiltinFromBytes(std::move(bytes), seekSec)) {
                 return;
             }
             {
                 sync::lock_guard<sync::mutex> lk(frameMutex);
-                statusNote = media_dec::hasSystemFfmpeg() ? "Media decode failed" : "Install ffmpeg for MP4/WebM (AVI/WAV/GIF built-in)";
+                if (!codecEverWorked) {
+                    statusNote = media_dec::hasSystemFfmpeg() ? "Media decode failed" : "Install ffmpeg for MP4/WebM (AVI/WAV/GIF built-in)";
+                } else {
+                    statusNote.clear();
+                }
             }
             playing.store(false);
             frameDirty.store(true);
@@ -9426,7 +10061,22 @@ static JSValue jsNativeFetchSync(JSContext* ctx, JSValueConst, int argc, JSValue
 
     auto t0 = std::chrono::steady_clock::now();
     HttpResponse resp;
-    if (resolved.rfind("data:", 0) == 0) {
+    if (resolved.rfind("blob:", 0) == 0) {
+        std::vector<uint8_t> bbytes;
+        std::string bmime;
+        if (lookupBlobObjectUrl(resolved, bbytes, bmime)) {
+            resp.ok = true;
+            resp.statusCode = 200;
+            resp.finalUrl = resolved;
+            resp.contentType = bmime;
+            resp.body = std::move(bbytes);
+            if (!resp.contentType.empty()) resp.responseHeaders["content-type"] = resp.contentType;
+        } else {
+            resp.ok = false;
+            resp.statusCode = 404;
+            resp.error = "Blob URL not found";
+        }
+    } else if (resolved.rfind("data:", 0) == 0) {
         size_t comma = resolved.find(',');
         if (comma != std::string::npos) {
             std::string meta = resolved.substr(5, comma - 5);
@@ -9468,7 +10118,144 @@ static JSValue jsNativeFetchSync(JSContext* ctx, JSValueConst, int argc, JSValue
     JS_SetPropertyStr(ctx, obj, "headers", hdrObj);
     std::string body = resp.bodyAsString();
     JS_SetPropertyStr(ctx, obj, "bodyText", JS_NewStringLen(ctx, body.data(), body.size()));
+    std::string bodyB64 = encodeBase64(body);
+    JS_SetPropertyStr(ctx, obj, "bodyBase64", JS_NewStringLen(ctx, bodyB64.data(), bodyB64.size()));
     return obj;
+}
+
+static JSValue jsBlobCreate(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    auto* jctx = static_cast<JsExecContext*>(JS_GetContextOpaque(ctx));
+    std::string b64, mime;
+    if (argc >= 1) {
+        const char* s = JS_ToCString(ctx, argv[0]);
+        if (s) { b64 = s; JS_FreeCString(ctx, s); }
+    }
+    if (argc >= 2) {
+        const char* s = JS_ToCString(ctx, argv[1]);
+        if (s) { mime = s; JS_FreeCString(ctx, s); }
+    }
+    std::vector<uint8_t> bytes = b64.empty() ? std::vector<uint8_t>{} : decodeBase64(b64);
+    std::string origin = extractOriginKey(jctx ? jctx->pageUrl : "");
+    std::string url = createBlobObjectUrl(std::move(bytes), mime, origin);
+    return JS_NewStringLen(ctx, url.data(), url.size());
+}
+
+static JSValue jsBlobRevoke(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc >= 1) {
+        const char* s = JS_ToCString(ctx, argv[0]);
+        if (s) {
+            revokeBlobObjectUrl(s);
+            JS_FreeCString(ctx, s);
+        }
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue jsBlobRead(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    JSValue obj = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, obj, "ok", JS_NewBool(ctx, 0));
+    if (argc < 1) return obj;
+    const char* s = JS_ToCString(ctx, argv[0]);
+    if (!s) return obj;
+    std::string url(s);
+    JS_FreeCString(ctx, s);
+    std::vector<uint8_t> bytes;
+    std::string mime;
+    if (lookupBlobObjectUrl(url, bytes, mime)) {
+        std::string raw(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        std::string b64 = encodeBase64(raw);
+        JS_SetPropertyStr(ctx, obj, "ok", JS_NewBool(ctx, 1));
+        JS_SetPropertyStr(ctx, obj, "mimeType", JS_NewString(ctx, mime.c_str()));
+        JS_SetPropertyStr(ctx, obj, "base64", JS_NewStringLen(ctx, b64.data(), b64.size()));
+    }
+    return obj;
+}
+
+static JSValue jsMediaOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    auto* jctx = static_cast<JsExecContext*>(JS_GetContextOpaque(ctx));
+    JSValue res = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, res, "found", JS_NewBool(ctx, 0));
+    if (!jctx || !jctx->container || argc < 3) return res;
+
+    std::string elId, op;
+    int32_t mediaIdx = -1;
+    if (const char* s = JS_ToCString(ctx, argv[0])) { elId = s; JS_FreeCString(ctx, s); }
+    JS_ToInt32(ctx, &mediaIdx, argv[1]);
+    if (const char* s = JS_ToCString(ctx, argv[2])) { op = s; JS_FreeCString(ctx, s); }
+
+    std::shared_ptr<MediaElement> target;
+    int curIdx = 0;
+    for (const auto& wp : jctx->container->mediaElements) {
+        auto m = wp.lock();
+        if (!m) continue;
+        const char* mid = m->get_attr("id");
+        if (!elId.empty() && mid && elId == mid) {
+            target = m;
+            break;
+        }
+        if (elId.empty() && mediaIdx >= 0 && curIdx == mediaIdx) {
+            target = m;
+            break;
+        }
+        ++curIdx;
+    }
+    if (!target && !elId.empty() && mediaIdx >= 0) {
+        int i = 0;
+        for (const auto& wp : jctx->container->mediaElements) {
+            auto m = wp.lock();
+            if (!m) continue;
+            if (i == mediaIdx) { target = m; break; }
+            ++i;
+        }
+    }
+    if (!target) return res;
+
+    if (op == "setSrc" && argc >= 4) {
+        if (const char* s = JS_ToCString(ctx, argv[3])) {
+            std::string newUrl = trimASCII(s);
+            JS_FreeCString(ctx, s);
+            if (!newUrl.empty()) {
+                target->stopPlayback();
+                target->mediaUrl = HttpClient::resolveUrl(jctx->pageUrl, newUrl);
+                target->sourcesParsed = true;
+                target->builtinLoaded = false;
+                target->builtinFrames.clear();
+                target->builtinPcm.clear();
+                target->ended.store(false);
+                target->currentTimeMs.store(0);
+            }
+        }
+    } else if (op == "play") {
+        double seek = target->ended.load() ? 0.0 : (static_cast<double>(target->currentTimeMs.load()) / 1000.0);
+        target->startPlayback(seek);
+    } else if (op == "pause") {
+        target->stopPlayback();
+    } else if (op == "setCurrentTime" && argc >= 4) {
+        double t = 0.0;
+        JS_ToFloat64(ctx, &t, argv[3]);
+        t = target->clampSeekSec(t);
+        target->currentTimeMs.store(static_cast<uint32_t>(t * 1000.0));
+        if (target->playing.load()) {
+            target->startPlayback(t);
+        } else {
+            target->ended.store(false);
+        }
+    } else if (op == "setMuted" && argc >= 4) {
+        target->muted = (JS_ToBool(ctx, argv[3]) > 0);
+    } else if (op == "setVolume" && argc >= 4) {
+        double v = 1.0;
+        JS_ToFloat64(ctx, &v, argv[3]);
+        if (std::isfinite(v)) target->volume = std::clamp(static_cast<float>(v), 0.0f, 1.0f);
+    }
+
+    JS_SetPropertyStr(ctx, res, "found", JS_NewBool(ctx, 1));
+    JS_SetPropertyStr(ctx, res, "currentTime", JS_NewFloat64(ctx, static_cast<double>(target->currentTimeMs.load()) / 1000.0));
+    JS_SetPropertyStr(ctx, res, "duration", JS_NewFloat64(ctx, target->durationSec));
+    JS_SetPropertyStr(ctx, res, "paused", JS_NewBool(ctx, target->playing.load() ? 0 : 1));
+    JS_SetPropertyStr(ctx, res, "ended", JS_NewBool(ctx, target->ended.load() ? 1 : 0));
+    JS_SetPropertyStr(ctx, res, "muted", JS_NewBool(ctx, target->muted ? 1 : 0));
+    JS_SetPropertyStr(ctx, res, "volume", JS_NewFloat64(ctx, static_cast<double>(target->volume)));
+    return res;
 }
 
 static TTFontSpec parseCanvasFontSpec(const std::string& cssFont) {
@@ -9630,7 +10417,18 @@ static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
                 }
             }
         } else if (!srcId.empty()) {
-            if (srcId.rfind("data:", 0) == 0) {
+            if (srcId.rfind("blob:", 0) == 0) {
+                std::vector<uint8_t> bdata;
+                std::string bmime;
+                auto dec = std::make_shared<DecodedImage>();
+                if (lookupBlobObjectUrl(srcId, bdata, bmime) && !bdata.empty() &&
+                    decodeImageBytes(bdata.data(), bdata.size(), *dec) && dec->ready && !dec->rgba.empty()) {
+                    imgW = dec->width;
+                    imgH = dec->height;
+                    srcRgba = dec->rgba.data();
+                    decodedHold = std::move(dec);
+                }
+            } else if (srcId.rfind("data:", 0) == 0) {
                 auto dec = std::make_shared<DecodedImage>();
                 if (decodeDataUriImage(srcId, *dec) && dec->ready && !dec->rgba.empty()) {
                     imgW = dec->width;
@@ -10226,6 +11024,172 @@ static const char* kWebApiPolyfillJS = R"JS(
     });
     self.toString = buildHref;
     self.toJSON = buildHref;
+  };
+
+  // Blob, File, FileReader & URL.createObjectURL / revokeObjectURL backed by C++ BlobStore!
+  function utf8EncodeStr(str) {
+    var out = [];
+    var s = String(str);
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c < 0x80) {
+        out.push(c);
+      } else if (c < 0x800) {
+        out.push(0xC0 | (c >> 6), 0x80 | (c & 0x3F));
+      } else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+        var c2 = s.charCodeAt(++i);
+        var cp = 0x10000 + (((c & 0x3FF) << 10) | (c2 & 0x3FF));
+        out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+      } else {
+        out.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 0x3F), 0x80 | (c & 0x3F));
+      }
+    }
+    return new Uint8Array(out);
+  }
+  function utf8DecodeBytes(u8) {
+    var out = '';
+    var i = 0;
+    while (i < u8.length) {
+      var b = u8[i++];
+      if (b < 0x80) { out += String.fromCharCode(b); }
+      else if ((b & 0xE0) === 0xC0 && i < u8.length) {
+        out += String.fromCharCode(((b & 0x1F) << 6) | (u8[i++] & 0x3F));
+      } else if ((b & 0xF0) === 0xE0 && i + 1 < u8.length) {
+        out += String.fromCharCode(((b & 0x0F) << 12) | ((u8[i++] & 0x3F) << 6) | (u8[i++] & 0x3F));
+      } else if ((b & 0xF8) === 0xF0 && i + 2 < u8.length) {
+        var cp = ((b & 0x07) << 18) | ((u8[i++] & 0x3F) << 12) | ((u8[i++] & 0x3F) << 6) | (u8[i++] & 0x3F);
+        cp -= 0x10000;
+        out += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
+      } else {
+        out += String.fromCharCode(b);
+      }
+    }
+    return out;
+  }
+  var _b64Chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  function bytesToBase64(u8) {
+    var out = '';
+    for (var i = 0; i < u8.length; i += 3) {
+      var b0 = u8[i];
+      var b1 = (i + 1 < u8.length) ? u8[i + 1] : 0;
+      var b2 = (i + 2 < u8.length) ? u8[i + 2] : 0;
+      var tri = (b0 << 16) | (b1 << 8) | b2;
+      out += _b64Chars[(tri >> 18) & 63];
+      out += _b64Chars[(tri >> 12) & 63];
+      out += (i + 1 < u8.length) ? _b64Chars[(tri >> 6) & 63] : '=';
+      out += (i + 2 < u8.length) ? _b64Chars[tri & 63] : '=';
+    }
+    return out;
+  }
+  function base64ToBytes(b64) {
+    var bin = g.atob(String(b64 || ''));
+    var u8 = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i) & 0xFF;
+    return u8;
+  }
+
+  function Blob(parts, opts) {
+    var chunks = [];
+    var total = 0;
+    if (parts && typeof parts.length === 'number') {
+      for (var i = 0; i < parts.length; i++) {
+        var p = parts[i];
+        var arr = null;
+        if (p instanceof Blob) {
+          arr = p._bytes;
+        } else if (p instanceof ArrayBuffer) {
+          arr = new Uint8Array(p);
+        } else if (ArrayBuffer.isView(p)) {
+          arr = new Uint8Array(p.buffer, p.byteOffset, p.byteLength);
+        } else {
+          arr = utf8EncodeStr(p === undefined || p === null ? '' : String(p));
+        }
+        chunks.push(arr);
+        total += arr.length;
+      }
+    }
+    var merged = new Uint8Array(total);
+    var off = 0;
+    for (var ci = 0; ci < chunks.length; ci++) {
+      merged.set(chunks[ci], off);
+      off += chunks[ci].length;
+    }
+    this._bytes = merged;
+    this.size = merged.length;
+    this.type = (opts && opts.type !== undefined) ? String(opts.type).toLowerCase() : '';
+  }
+  Blob.prototype.slice = function(start, end, contentType) {
+    var sz = this._bytes.length;
+    var s = (start === undefined) ? 0 : Number(start);
+    var e = (end === undefined) ? sz : Number(end);
+    if (s < 0) s = Math.max(0, sz + s); else s = Math.min(sz, s);
+    if (e < 0) e = Math.max(0, sz + e); else e = Math.min(sz, e);
+    var sub = (e > s) ? this._bytes.slice(s, e) : new Uint8Array(0);
+    return new Blob([sub], { type: contentType !== undefined ? String(contentType) : '' });
+  };
+  Blob.prototype.text = function() { return Promise.resolve(utf8DecodeBytes(this._bytes)); };
+  Blob.prototype.arrayBuffer = function() {
+    var copy = new Uint8Array(this._bytes.length);
+    copy.set(this._bytes);
+    return Promise.resolve(copy.buffer);
+  };
+  g.Blob = Blob;
+
+  function File(parts, name, opts) {
+    Blob.call(this, parts, opts);
+    this.name = String(name || '');
+    this.lastModified = (opts && opts.lastModified !== undefined) ? Number(opts.lastModified) : Date.now();
+  }
+  File.prototype = Object.create(Blob.prototype);
+  File.prototype.constructor = File;
+  g.File = File;
+
+  function FileReader() {
+    this.readyState = 0;
+    this.result = null;
+    this.error = null;
+    this.onload = null;
+    this.onloadend = null;
+    this.onerror = null;
+    attachEventTarget(this);
+  }
+  FileReader.EMPTY = 0; FileReader.LOADING = 1; FileReader.DONE = 2;
+  FileReader.prototype._finish = function(resVal) {
+    this.result = resVal;
+    this.readyState = 2;
+    var ev = new g.Event('load', { bubbles: false });
+    ev.target = this;
+    this.dispatchEvent(ev);
+    var evEnd = new g.Event('loadend', { bubbles: false });
+    evEnd.target = this;
+    this.dispatchEvent(evEnd);
+  };
+  FileReader.prototype.readAsText = function(blob) {
+    this.readyState = 1;
+    var u8 = (blob && blob._bytes) ? blob._bytes : new Uint8Array(0);
+    this._finish(utf8DecodeBytes(u8));
+  };
+  FileReader.prototype.readAsDataURL = function(blob) {
+    this.readyState = 1;
+    var u8 = (blob && blob._bytes) ? blob._bytes : new Uint8Array(0);
+    var mime = (blob && blob.type) ? blob.type : 'application/octet-stream';
+    this._finish('data:' + mime + ';base64,' + bytesToBase64(u8));
+  };
+  FileReader.prototype.readAsArrayBuffer = function(blob) {
+    this.readyState = 1;
+    var u8 = (blob && blob._bytes) ? blob._bytes : new Uint8Array(0);
+    var copy = new Uint8Array(u8.length);
+    copy.set(u8);
+    this._finish(copy.buffer);
+  };
+  g.FileReader = FileReader;
+
+  g.URL.createObjectURL = function(blob) {
+    if (!blob || !blob._bytes) return '';
+    return g.__macweb_blob_create(bytesToBase64(blob._bytes), String(blob.type || ''));
+  };
+  g.URL.revokeObjectURL = function(url) {
+    g.__macweb_blob_revoke(String(url || ''));
   };
 
   if (g.location && g.location.href) {
@@ -11227,6 +12191,144 @@ static const char* kWebApiPolyfillJS = R"JS(
         get: function() { return _outVal || _textContent; },
         set: function(v) { _outVal = String(v === undefined || v === null ? '' : v); el.textContent = _outVal; }
       });
+    } else if (upper === 'PROGRESS' || upper === 'METER') {
+      var _pmVal = 0;
+      var _pmMax = 1;
+      Object.defineProperty(el, 'value', {
+        enumerable: true,
+        get: function() { return _pmVal; },
+        set: function(v) {
+          var n = Number(v);
+          _pmVal = isNaN(n) ? 0 : n;
+          this.attributes['value'] = String(_pmVal);
+          this.__dirtyValue = true;
+        }
+      });
+      Object.defineProperty(el, 'max', {
+        enumerable: true,
+        get: function() { return _pmMax; },
+        set: function(v) {
+          var n = Number(v);
+          _pmMax = (isNaN(n) || n <= 0) ? 1 : n;
+          this.attributes['max'] = String(_pmMax);
+          this.__dirtyMax = true;
+        }
+      });
+    } else if (upper === 'DETAILS') {
+      var _detOpen = false;
+      el.ontoggle = null;
+      Object.defineProperty(el, 'open', {
+        enumerable: true,
+        get: function() { return _detOpen; },
+        set: function(v) {
+          var nv = !!v;
+          if (nv !== _detOpen) {
+            _detOpen = nv;
+            if (_detOpen) this.attributes['open'] = '';
+            else delete this.attributes['open'];
+            this.__dirtyOpen = true;
+            if (!this.__suppressToggleEvent) {
+              var tev = new g.Event('toggle', { bubbles: false });
+              this.dispatchEvent(tev);
+            }
+          }
+        }
+      });
+    } else if (upper === 'A') {
+      var _aHref = '';
+      Object.defineProperty(el, 'href', {
+        enumerable: true,
+        get: function() { return _aHref; },
+        set: function(v) {
+          _aHref = String(v === undefined || v === null ? '' : v);
+          this.attributes['href'] = _aHref;
+          this.__dirtyHref = true;
+        }
+      });
+    } else if (upper === 'VIDEO' || upper === 'AUDIO') {
+      var _mSrc = '';
+      var _mCurTime = 0;
+      var _mDur = 0;
+      var _mPaused = true;
+      var _mEnded = false;
+      var _mMuted = false;
+      var _mVol = 1.0;
+      el.__mediaIdx = -1;
+      el.onplay = null; el.onpause = null; el.ontimeupdate = null; el.onended = null;
+      var _syncFromNative = function() {
+        var st = g.__macweb_media_op(el.id || '', el.__mediaIdx, 'getState', 0);
+        if (st && st.found) {
+          _mCurTime = st.currentTime;
+          _mDur = st.duration;
+          _mPaused = st.paused;
+          _mEnded = st.ended;
+          _mMuted = st.muted;
+          _mVol = st.volume;
+        }
+        return st;
+      };
+      el.play = function() {
+        var st = g.__macweb_media_op(this.id || '', this.__mediaIdx, 'play', 0);
+        if (st && st.found) {
+          _mCurTime = st.currentTime; _mDur = st.duration; _mPaused = st.paused; _mEnded = st.ended;
+        } else {
+          _mPaused = false; _mEnded = false;
+        }
+        var ev = new g.Event('play', { bubbles: false });
+        this.dispatchEvent(ev);
+        return Promise.resolve();
+      };
+      el.pause = function() {
+        var st = g.__macweb_media_op(this.id || '', this.__mediaIdx, 'pause', 0);
+        if (st && st.found) {
+          _mCurTime = st.currentTime; _mDur = st.duration; _mPaused = st.paused; _mEnded = st.ended;
+        } else {
+          _mPaused = true;
+        }
+        var ev = new g.Event('pause', { bubbles: false });
+        this.dispatchEvent(ev);
+      };
+      Object.defineProperties(el, {
+        src: {
+          enumerable: true,
+          get: function() { return _mSrc; },
+          set: function(v) {
+            _mSrc = String(v === undefined || v === null ? '' : v);
+            this.attributes['src'] = _mSrc;
+            g.__macweb_media_op(this.id || '', this.__mediaIdx, 'setSrc', _mSrc);
+          }
+        },
+        currentTime: {
+          enumerable: true,
+          get: function() { _syncFromNative(); return _mCurTime; },
+          set: function(v) {
+            var t = Number(v);
+            _mCurTime = (isNaN(t) || t < 0) ? 0 : t;
+            g.__macweb_media_op(this.id || '', this.__mediaIdx, 'setCurrentTime', _mCurTime);
+          }
+        },
+        duration: { enumerable: true, get: function() { _syncFromNative(); return _mDur; } },
+        paused:   { enumerable: true, get: function() { _syncFromNative(); return _mPaused; } },
+        ended:    { enumerable: true, get: function() { _syncFromNative(); return _mEnded; } },
+        muted: {
+          enumerable: true,
+          get: function() { _syncFromNative(); return _mMuted; },
+          set: function(v) {
+            _mMuted = !!v;
+            g.__macweb_media_op(this.id || '', this.__mediaIdx, 'setMuted', _mMuted ? 1 : 0);
+          }
+        },
+        volume: {
+          enumerable: true,
+          get: function() { _syncFromNative(); return _mVol; },
+          set: function(v) {
+            var n = Number(v);
+            if (isNaN(n)) return;
+            _mVol = Math.max(0, Math.min(1, n));
+            g.__macweb_media_op(this.id || '', this.__mediaIdx, 'setVolume', _mVol);
+          }
+        }
+      });
     }
     return el;
   }
@@ -11567,7 +12669,15 @@ static const char* kWebApiPolyfillJS = R"JS(
       url: r ? r.url : String(url),
       headers: respHdrs,
       text: function() { return Promise.resolve(r ? r.bodyText : ''); },
-      json: function() { return Promise.resolve(JSON.parse(r && r.bodyText ? r.bodyText : '{}')); }
+      json: function() { return Promise.resolve(JSON.parse(r && r.bodyText ? r.bodyText : '{}')); },
+      arrayBuffer: function() {
+        var u8 = (r && r.bodyBase64) ? base64ToBytes(r.bodyBase64) : utf8EncodeStr(r ? r.bodyText : '');
+        return Promise.resolve(u8.buffer);
+      },
+      blob: function() {
+        var u8 = (r && r.bodyBase64) ? base64ToBytes(r.bodyBase64) : utf8EncodeStr(r ? r.bodyText : '');
+        return Promise.resolve(new g.Blob([u8], { type: (r && r.contentType) ? r.contentType : '' }));
+      }
     };
     return Promise.resolve(resp);
   };
@@ -11605,7 +12715,7 @@ static const char* kWebApiPolyfillJS = R"JS(
   doc.__applyInlineStyle = function(el, cssText) {
     if (el && el.style) applyInlineStyleString(el.style, cssText);
   };
-  doc.__registerPageElement = function(tag, id, cls, styleStr, textVal, valueVal, w, h, canvasKey, isOpen, srcVal) {
+  doc.__registerPageElement = function(tag, id, cls, styleStr, textVal, valueVal, w, h, canvasKey, isOpen, srcVal, maxVal, hrefVal, mediaIdx) {
     var el = makeElement(tag);
     el.id = String(id || '');
     el.parentNode = doc.body;
@@ -11613,15 +12723,22 @@ static const char* kWebApiPolyfillJS = R"JS(
     if (cls) { el.className = String(cls); el.__dirtyClass = false; }
     if (styleStr) { applyInlineStyleString(el.style, styleStr); el.__dirtyStyle = false; }
     if (textVal) { el.textContent = String(textVal); el.__dirtyText = false; el.__dirtyHtml = false; }
-    if (valueVal) el.value = String(valueVal);
-    if (isOpen) { el.open = true; el.attributes['open'] = ''; el.__dirtyOpen = false; }
+    if (valueVal !== '' && valueVal !== undefined && valueVal !== null) { el.value = String(valueVal); el.__dirtyValue = false; }
+    if (maxVal !== '' && maxVal !== undefined && maxVal !== null) { el.max = Number(maxVal); el.__dirtyMax = false; }
+    if (hrefVal) { el.href = String(hrefVal); el.attributes['href'] = el.href; el.__dirtyHref = false; }
+    if (isOpen) { el.__suppressToggleEvent = true; el.open = true; el.__suppressToggleEvent = false; el.attributes['open'] = ''; el.__dirtyOpen = false; }
     if (srcVal) { el.src = String(srcVal); el.attributes['src'] = el.src; }
+    if (mediaIdx >= 0) el.__mediaIdx = mediaIdx;
     if (w > 0) el.width = w;
     if (h > 0) el.height = h;
     if (canvasKey) el.__canvasKey = String(canvasKey);
     el.__trackedPageEl = true;
     if (el.id) doc.__elementsById[el.id] = el;
     if (el.tagName === 'CANVAS') doc.__canvases.push(el);
+    if (el.tagName === 'VIDEO' || el.tagName === 'AUDIO') {
+      if (!doc.__mediaEls) doc.__mediaEls = [];
+      doc.__mediaEls.push(el);
+    }
     return el;
   };
   doc.__registerLink = function(idx, id, href, media, rel) {
@@ -11661,6 +12778,11 @@ static const char* kWebApiPolyfillJS = R"JS(
     if (t === 'HEAD') return [doc.head];
     if (t === 'BODY') return [doc.body];
     if (t === 'CANVAS') return doc.__canvases.slice();
+    if ((t === 'VIDEO' || t === 'AUDIO') && doc.__mediaEls) {
+      var ms = [];
+      for (var mi = 0; mi < doc.__mediaEls.length; mi++) if (doc.__mediaEls[mi].tagName === t) ms.push(doc.__mediaEls[mi]);
+      if (ms.length) return ms;
+    }
     if (t === 'SCRIPT') {
       var sc = doc.head.getElementsByTagName('SCRIPT').concat(doc.body.getElementsByTagName('SCRIPT'));
       return sc.length ? sc : [doc.__defaultScript];
@@ -11769,6 +12891,10 @@ static void setupBrowserGlobals(JSContext* ctx, const std::string& url, const st
     JS_SetPropertyStr(ctx, global, "__macweb_random_bytes", JS_NewCFunction(ctx, jsRandomBytes, "__macweb_random_bytes", 1));
     JS_SetPropertyStr(ctx, global, "__macweb_clipboard_write", JS_NewCFunction(ctx, jsClipboardWrite, "__macweb_clipboard_write", 1));
     JS_SetPropertyStr(ctx, global, "__macweb_clipboard_read", JS_NewCFunction(ctx, jsClipboardRead, "__macweb_clipboard_read", 0));
+    JS_SetPropertyStr(ctx, global, "__macweb_blob_create", JS_NewCFunction(ctx, jsBlobCreate, "__macweb_blob_create", 2));
+    JS_SetPropertyStr(ctx, global, "__macweb_blob_revoke", JS_NewCFunction(ctx, jsBlobRevoke, "__macweb_blob_revoke", 1));
+    JS_SetPropertyStr(ctx, global, "__macweb_blob_read", JS_NewCFunction(ctx, jsBlobRead, "__macweb_blob_read", 1));
+    JS_SetPropertyStr(ctx, global, "__macweb_media_op", JS_NewCFunction(ctx, jsMediaOp, "__macweb_media_op", 4));
     JS_FreeValue(ctx, global);
 
     JSValue pf = JS_Eval(ctx, kWebApiPolyfillJS, std::strlen(kWebApiPolyfillJS), "<webapi>", JS_EVAL_TYPE_GLOBAL);
@@ -13285,8 +14411,11 @@ std::string WebEngine::executePageScripts(const std::string& html) {
         std::string style;
         std::string text;
         std::string value;
+        std::string maxVal;
+        std::string href;
         std::string src;
         std::string canvasKey;
+        int mediaIdx = -1;
         int w = 0, h = 0;
         bool isOpen = false;
         std::vector<std::pair<std::string, std::string>> dataAttrs;
@@ -13296,6 +14425,7 @@ std::string WebEngine::executePageScripts(const std::string& html) {
         struct OpenTagFrame { std::string tag; std::string id; };
         std::vector<OpenTagFrame> openStack;
         int canvasIdx = 0;
+        int mediaIdxCounter = 0;
         size_t scan = 0;
         while (scan < html.size() && initialEls.size() < 256) {
             size_t lt = html.find('<', scan);
@@ -13329,12 +14459,13 @@ std::string WebEngine::executePageScripts(const std::string& html) {
             }
             bool selfClosed = isHtmlVoidTag(tn) || (gt > lt && html[gt - 1] == '/');
             bool isCanvas = (tn == "canvas");
+            bool isMedia = (tn == "video" || tn == "audio");
             bool hasIdToken = (lraw.find("id=") != std::string::npos || lraw.find("id ") != std::string::npos);
             std::string curId;
-            if ((isCanvas || hasIdToken) && tn != "link" && tn != "html" && tn != "head" && tn != "body") {
+            if ((isCanvas || isMedia || hasIdToken) && tn != "link" && tn != "html" && tn != "head" && tn != "body") {
                 svg::SvgAttrMap a = svg::parseTagAttrs(raw);
                 std::string eid = a.get("id");
-                if (isCanvas || !eid.empty()) {
+                if (isCanvas || isMedia || !eid.empty()) {
                     curId = eid;
                     InitialDomEl ide;
                     ide.tag = tn;
@@ -13348,8 +14479,13 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                     ide.cls = a.get("class");
                     ide.style = a.get("style");
                     ide.value = a.get("value");
+                    ide.maxVal = a.get("max");
+                    ide.href = a.get("href");
                     ide.src = a.get("src");
                     ide.isOpen = hasTagBooleanAttr(html.substr(lt, gt - lt + 1), "open");
+                    if (isMedia) {
+                        ide.mediaIdx = mediaIdxCounter++;
+                    }
                     if (isCanvas) {
                         int cw = a.has("width") ? std::clamp(std::atoi(a.get("width").c_str()), 1, 1024) : 300;
                         int ch = a.has("height") ? std::clamp(std::atoi(a.get("height").c_str()), 1, 1024) : 150;
@@ -13455,7 +14591,7 @@ std::string WebEngine::executePageScripts(const std::string& html) {
             JSValue regElFn = JS_GetPropertyStr(ctx, docObj, "__registerPageElement");
             if (JS_IsFunction(ctx, regElFn)) {
                 for (const auto& ide : initialEls) {
-                    JSValue argv[11] = {
+                    JSValue argv[14] = {
                         JS_NewString(ctx, ide.tag.c_str()),
                         JS_NewString(ctx, ide.id.c_str()),
                         JS_NewString(ctx, ide.cls.c_str()),
@@ -13466,10 +14602,13 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                         JS_NewInt32(ctx, ide.h),
                         JS_NewString(ctx, ide.canvasKey.c_str()),
                         JS_NewBool(ctx, ide.isOpen ? 1 : 0),
-                        JS_NewString(ctx, ide.src.c_str())
+                        JS_NewString(ctx, ide.src.c_str()),
+                        JS_NewString(ctx, ide.maxVal.c_str()),
+                        JS_NewString(ctx, ide.href.c_str()),
+                        JS_NewInt32(ctx, ide.mediaIdx)
                     };
-                    JSValue elVal = JS_Call(ctx, regElFn, docObj, 11, argv);
-                    for (int k = 0; k < 11; ++k) JS_FreeValue(ctx, argv[k]);
+                    JSValue elVal = JS_Call(ctx, regElFn, docObj, 14, argv);
+                    for (int k = 0; k < 14; ++k) JS_FreeValue(ctx, argv[k]);
                     if (JS_IsObject(elVal) && !ide.dataAttrs.empty()) {
                         JSValue ds = JS_GetPropertyStr(ctx, elVal, "dataset");
                         for (const auto& dk : ide.dataAttrs) {
@@ -13643,6 +14782,12 @@ bool WebEngine::syncJsDomMutationsToHtml() {
         bool newModal = false;
         bool hasSrc = false;
         std::string newSrc;
+        bool hasHref = false;
+        std::string newHref;
+        bool hasValue = false;
+        std::string newValue;
+        bool hasMax = false;
+        std::string newMax;
     };
     std::vector<ElementPatch> patches;
 
@@ -13829,6 +14974,9 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                     bool dStyle = readBool("__dirtyStyle");
                     bool dData = readBool("__dirtyDataset");
                     bool dOpen = readBool("__dirtyOpen");
+                    bool dVal  = readBool("__dirtyValue");
+                    bool dMax  = readBool("__dirtyMax");
+                    bool dHref = readBool("__dirtyHref");
                     std::string curSrc = jsReadPropOrAttr(ctx, el, "src");
                     bool dSrc = !curSrc.empty();
 
@@ -13865,12 +15013,27 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                     JS_FreeValue(ctx, dsObj);
                     if (!curData.empty()) dData = true;
 
-                    if (dHtml || dText || dClass || dStyle || dData || dOpen || dSrc) {
+                    if (dHtml || dText || dClass || dStyle || dData || dOpen || dSrc || dVal || dMax || dHref) {
                         ElementPatch ep;
                         ep.id = eid;
                         if (dSrc) {
                             ep.hasSrc = true;
                             ep.newSrc = std::move(curSrc);
+                        }
+                        if (dHref) {
+                            ep.hasHref = true;
+                            ep.newHref = jsReadPropOrAttr(ctx, el, "href");
+                            JS_SetPropertyStr(ctx, el, "__dirtyHref", JS_NewBool(ctx, 0));
+                        }
+                        if (dVal) {
+                            ep.hasValue = true;
+                            ep.newValue = jsReadPropOrAttr(ctx, el, "value");
+                            JS_SetPropertyStr(ctx, el, "__dirtyValue", JS_NewBool(ctx, 0));
+                        }
+                        if (dMax) {
+                            ep.hasMax = true;
+                            ep.newMax = jsReadPropOrAttr(ctx, el, "max");
+                            JS_SetPropertyStr(ctx, el, "__dirtyMax", JS_NewBool(ctx, 0));
                         }
                         if (dOpen) {
                             ep.hasOpen = true;
@@ -14010,6 +15173,24 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                 replaceOrInsertTagAttr(newOpen, "src", ep.newSrc);
             }
         }
+        if (ep.hasHref) {
+            svg::SvgAttrMap curAttrs = svg::parseTagAttrs(origOpen.substr(1, origOpen.size() - 2));
+            if (curAttrs.get("href") != ep.newHref) {
+                replaceOrInsertTagAttr(newOpen, "href", ep.newHref);
+            }
+        }
+        if (ep.hasValue) {
+            svg::SvgAttrMap curAttrs = svg::parseTagAttrs(origOpen.substr(1, origOpen.size() - 2));
+            if (curAttrs.get("value") != ep.newValue) {
+                replaceOrInsertTagAttr(newOpen, "value", ep.newValue);
+            }
+        }
+        if (ep.hasMax) {
+            svg::SvgAttrMap curAttrs = svg::parseTagAttrs(origOpen.substr(1, origOpen.size() - 2));
+            if (curAttrs.get("max") != ep.newMax) {
+                replaceOrInsertTagAttr(newOpen, "max", ep.newMax);
+            }
+        }
         if (ep.hasStyle) {
             svg::SvgAttrMap curAttrs = svg::parseTagAttrs(origOpen.substr(1, origOpen.size() - 2));
             auto curStyleMap = parseInlineStyleMap(curAttrs.get("style"));
@@ -14098,9 +15279,11 @@ bool WebEngine::dispatchJsElementEvent(const std::string& elId, const std::strin
         targetEl = JS_NewObject(ctx);
         JS_SetPropertyStr(ctx, targetEl, "id", JS_NewString(ctx, elId.c_str()));
     }
-    JS_SetPropertyStr(ctx, targetEl, "value", JS_NewString(ctx, elValue.c_str()));
-    JS_SetPropertyStr(ctx, targetEl, "selectedIndex", JS_NewInt32(ctx, selectedIndex));
-    JS_SetPropertyStr(ctx, targetEl, "checked", JS_NewBool(ctx, checked ? 1 : 0));
+    if (!elValue.empty() || eventType == "input" || eventType == "change") {
+        JS_SetPropertyStr(ctx, targetEl, "value", JS_NewString(ctx, elValue.c_str()));
+        JS_SetPropertyStr(ctx, targetEl, "selectedIndex", JS_NewInt32(ctx, selectedIndex));
+        JS_SetPropertyStr(ctx, targetEl, "checked", JS_NewBool(ctx, checked ? 1 : 0));
+    }
     JS_SetPropertyStr(ctx, global, "__macweb_ev_el", JS_DupValue(ctx, targetEl));
 
     bool fired = false;
@@ -14117,10 +15300,11 @@ bool WebEngine::dispatchJsElementEvent(const std::string& elId, const std::strin
         fired = true;
     }
 
-    // Dispatch EventTarget listeners (addEventListener / bubbling)
+    // Dispatch EventTarget listeners (dispatchEvent invokes both on<event> property and addEventListener listeners once!)
     if (!elId.empty()) {
-        std::string disp = "if(__macweb_ev_el && typeof __macweb_ev_el.dispatchEvent==='function'){"
-                           "__macweb_ev_el.dispatchEvent(new Event('" + eventType + "',{bubbles:true,cancelable:true}));}";
+        std::string disp = "(function(){var el=__macweb_ev_el;if(!el)return;"
+                           "var ev=new Event('" + eventType + "',{bubbles:true,cancelable:true});"
+                           "if(typeof el.dispatchEvent==='function')el.dispatchEvent(ev);})();";
         JSValue dv = JS_Eval(ctx, disp.c_str(), disp.size(), "<dispatch>", JS_EVAL_TYPE_GLOBAL);
         JS_FreeValue(ctx, dv);
         fired = true;
@@ -14215,6 +15399,9 @@ void WebEngine::loadHtml(const std::string& url, const std::string& html, bool r
     container_->baseUrl = url;
     container_->clickedUrl.clear();
     container_->formControls.clear();
+    container_->mediaElements.clear();
+    container_->scrubbingMedia.reset();
+    container_->scrubbingDragged = false;
     container_->contentEditables.clear();
     container_->editableTexts.clear();
     container_->nextEditableIdx = 0;
@@ -14249,6 +15436,35 @@ void WebEngine::loadHtml(const std::string& url, const std::string& html, bool r
 }
 
 void WebEngine::rebuildDocument(int width) {
+    struct SavedMediaState {
+        std::string id;
+        std::string mediaUrl;
+        bool wasPlaying = false;
+        double curSec = 0.0;
+        bool muted = false;
+        float volume = 1.0f;
+        bool ended = false;
+        bool endedDispatched = false;
+        uint32_t lastTuMs = 0;
+    };
+    std::vector<SavedMediaState> savedMedia;
+    for (const auto& wp : container_->mediaElements) {
+        if (auto m = wp.lock()) {
+            const char* mid = m->get_attr("id");
+            savedMedia.push_back({
+                mid ? std::string(mid) : std::string(),
+                m->mediaUrl,
+                m->playing.load(),
+                static_cast<double>(m->currentTimeMs.load()) / 1000.0,
+                m->muted,
+                m->volume,
+                m->ended.load(),
+                m->endedDispatchedForJs,
+                m->lastTimeupdateMs
+            });
+        }
+    }
+
     stopAllMedia();
     layoutWidth_ = std::max(160, width);
     int vpH = std::max(260, container_->clientRect.height());
@@ -14272,8 +15488,13 @@ void WebEngine::rebuildDocument(int width) {
     }
 
     container_->formControls.clear();
+    container_->mediaElements.clear();
+    container_->scrubbingMedia.reset();
+    container_->scrubbingDragged = false;
     container_->contentEditables.clear();
     container_->mediaElements.clear();
+    container_->scrubbingMedia.reset();
+    container_->scrubbingDragged = false;
     container_->detailsElements.clear();
     container_->summaryElements.clear();
     container_->nextCanvasIdx = 0;
@@ -14289,6 +15510,7 @@ void WebEngine::rebuildDocument(int width) {
     container_->datalistMenuVpRect = {0, 0, 0, 0};
     container_->activeDatalistItems.clear();
     container_->opacityStack.clear();
+    container_->blendStack.clear();
     container_->transformStack.clear();
     container_->maskStack.clear();
     container_->filterStack.clear();
@@ -14312,7 +15534,24 @@ void WebEngine::rebuildDocument(int width) {
                     nc->checked = savedControls[i].checked;
                     nc->selectedIdx = savedControls[i].selectedIdx;
                     nc->rangeVal = savedControls[i].rangeVal;
-                    nc->cursor = nc->value.size();
+                    nc->collapseCursor(nc->value.size());
+                }
+            }
+        }
+        if (savedMedia.size() == container_->mediaElements.size()) {
+            for (size_t i = 0; i < savedMedia.size(); ++i) {
+                auto nm = container_->mediaElements[i].lock();
+                if (!nm) continue;
+                const auto& sm = savedMedia[i];
+                if (!sm.mediaUrl.empty() && nm->mediaUrl.empty()) nm->mediaUrl = sm.mediaUrl;
+                nm->muted = sm.muted;
+                nm->volume = sm.volume;
+                nm->ended.store(sm.ended);
+                nm->endedDispatchedForJs = sm.endedDispatched;
+                nm->lastTimeupdateMs = sm.lastTuMs;
+                nm->currentTimeMs.store(static_cast<uint32_t>(std::max(0.0, sm.curSec) * 1000.0));
+                if (sm.wasPlaying) {
+                    nm->startPlayback(sm.curSec);
                 }
             }
         }
@@ -14339,7 +15578,8 @@ void WebEngine::navigate(const std::string& rawUrl, bool addToHistory) {
     clearTextSelection();
     clearFind();
 
-    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0 && url.rfind("about:", 0) != 0) {
+    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0 &&
+        url.rfind("about:", 0) != 0 && url.rfind("blob:", 0) != 0) {
         url = "https://" + url;
     }
 
@@ -14352,6 +15592,33 @@ void WebEngine::navigate(const std::string& rawUrl, bool addToHistory) {
     }
 
     currentUrl_ = url;
+    if (url.rfind("blob:", 0) == 0) {
+        std::vector<uint8_t> bbytes;
+        std::string bmime;
+        if (!lookupBlobObjectUrl(url, bbytes, bmime)) {
+            loadHtml(url, builtinErrorHtml(url, "Blob object URL not found or revoked"), false);
+            return;
+        }
+        std::string lm = toLowerASCII(bmime);
+        if (lm.find("html") != std::string::npos || lm.find("svg") != std::string::npos) {
+            loadHtml(url, std::string(reinterpret_cast<const char*>(bbytes.data()), bbytes.size()), true);
+        } else if (lm.find("image/") == 0) {
+            loadHtml(url, "<!DOCTYPE html><html><body style='margin:0;padding:12px;background:#222;text-align:center;'>"
+                          "<img src=\"" + escapeHtml(url) + "\"></body></html>", false);
+        } else if (lm.empty() || lm.find("text/") == 0 || lm.find("json") != std::string::npos || lm.find("xml") != std::string::npos) {
+            std::string txt(reinterpret_cast<const char*>(bbytes.data()), bbytes.size());
+            loadHtml(url, "<!DOCTYPE html><html><head><title>Blob Document</title></head>"
+                          "<body style='margin:12px;font-family:Monaco,monospace;white-space:pre-wrap;'>" +
+                          escapeHtml(txt) + "</body></html>", false);
+        } else if (onDownloadFile) {
+            onDownloadFile("blob_download.bin", bbytes);
+            statusText_ = "Saved Blob (" + std::to_string(bbytes.size()) + " bytes)";
+        } else {
+            loadHtml(url, "<!DOCTYPE html><html><body><h2>Blob (" + escapeHtml(bmime) + ", " +
+                          std::to_string(bbytes.size()) + " bytes)</h2></body></html>", false);
+        }
+        return;
+    }
     if (url == "about:home") {
         loadHtml(url, builtinHomeHtml(buildInfo()), true);
         return;
@@ -14546,11 +15813,29 @@ bool WebEngine::poll() {
     }
 #endif
 
-    // Check if any playing <video>/<audio> produced a new frame (built-in decoder, MF, or ffmpeg)
+    // Check if any playing <video>/<audio> produced a new frame & dispatch HTMLMediaElement timeupdate/ended JS events!
+    std::vector<std::pair<std::string, std::string>> mediaJsEvents;
     for (const auto& wp : container_->mediaElements) {
         if (auto m = wp.lock()) {
             if (m->tickBuiltinPlayback()) updated = true;
             if (m->frameDirty.exchange(false)) updated = true;
+            const char* mid = m->get_attr("id");
+            if (mid && *mid) {
+                uint32_t curMs = m->currentTimeMs.load();
+                if (m->playing.load() && (curMs >= m->lastTimeupdateMs + 40u || (m->lastTimeupdateMs == 0 && curMs > 0))) {
+                    m->lastTimeupdateMs = curMs;
+                    mediaJsEvents.push_back({mid, "timeupdate"});
+                }
+                if (m->ended.load() && !m->endedDispatchedForJs) {
+                    m->endedDispatchedForJs = true;
+                    mediaJsEvents.push_back({mid, "ended"});
+                }
+            }
+        }
+    }
+    if (jsEnabled_ && !mediaJsEvents.empty()) {
+        for (const auto& ev : mediaJsEvents) {
+            dispatchJsElementEvent(ev.first, "", ev.second);
         }
     }
 
@@ -15806,26 +17091,42 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
         if (docX >= r.x.value() && docX < r.x.value() + r.width.value() &&
             docY >= r.y.value() && docY < r.y.value() + r.height.value()) {
             blurFocusedInput();
+            bool wasPlaying = m->playing.load();
+            const char* midC = m->get_attr("id");
+            std::string midStr = midC ? midC : "";
             float relX = static_cast<float>(docX) - r.x.value();
             float relY = static_cast<float>(docY) - r.y.value();
             if (m->isAudio_) {
                 if (r.width.value() >= 140.0f && relX >= r.width.value() - 34.0f) {
                     m->muted = !m->muted;
                 } else if (m->durationSec > 0.1 && relX >= 114.0f && relX <= r.width.value() - 36.0f) {
-                    float frac = std::clamp((relX - 114.0f) / std::max(1.0f, r.width.value() - 150.0f), 0.0f, 1.0f);
-                    m->startPlayback(frac * m->durationSec);
+                    float frac = std::clamp((relX - 114.0f) / std::max(1.0f, r.width.value() - 150.0f), 0.0f, 0.99f);
+                    double targetSec = m->clampSeekSec(frac * m->durationSec);
+                    container_->scrubbingMedia = m;
+                    container_->scrubbingTargetSec = targetSec;
+                    container_->scrubbingDragged = false;
+                    m->startPlayback(targetSec);
                 } else {
                     m->togglePlayback();
                 }
-            } else if (m->durationSec > 0.5 &&
+            } else if (m->durationSec > 0.05 &&
                        relY >= r.height.value() - 36.0f && relY <= r.height.value() - 20.0f &&
                        relX >= 12.0f && relX <= r.width.value() - 12.0f) {
-                float frac = std::clamp((relX - 12.0f) / std::max(1.0f, r.width.value() - 24.0f), 0.0f, 1.0f);
-                m->startPlayback(frac * m->durationSec);
+                float frac = std::clamp((relX - 12.0f) / std::max(1.0f, r.width.value() - 24.0f), 0.0f, 0.99f);
+                double targetSec = m->clampSeekSec(frac * m->durationSec);
+                container_->scrubbingMedia = m;
+                container_->scrubbingTargetSec = targetSec;
+                container_->scrubbingDragged = false;
+                m->startPlayback(targetSec);
             } else if (r.width.value() >= 160.0f && relY >= r.height.value() - 22.0f && relX >= r.width.value() - 32.0f) {
                 m->muted = !m->muted;
             } else {
                 m->togglePlayback();
+            }
+            bool nowPlaying = m->playing.load();
+            if (jsEnabled_ && !midStr.empty() && nowPlaying != wasPlaying) {
+                const char* attrEvt = nowPlaying ? m->get_attr("onplay") : m->get_attr("onpause");
+                dispatchJsElementEvent(midStr, attrEvt ? attrEvt : "", nowPlaying ? "play" : "pause");
             }
             return true;
         }
@@ -16046,10 +17347,34 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
             if (auto p = sum->parent()) {
                 if (auto* det = dynamic_cast<DetailsElement*>(p.get())) {
                     bool nextOpen = !det->isOpen;
+                    const char* detIdC = det->get_attr("id");
+                    const char* onTogC = det->get_attr("ontoggle");
+                    std::string detId = detIdC ? detIdC : "";
+                    std::string onTog = onTogC ? onTogC : "";
                     toggleDetailsOpenInHtml(currentHtml_, det->detailsIdx, nextOpen);
                     int prevScroll = scrollY_;
                     rebuildDocument(layoutWidth_);
                     scrollTo(prevScroll);
+                    if (jsEnabled_ && pageJs_ && pageJs_->ctx && !detId.empty()) {
+                        JSContext* ctx = pageJs_->ctx;
+                        JSValue glob = JS_GetGlobalObject(ctx);
+                        JSValue docObj = JS_GetPropertyStr(ctx, glob, "document");
+                        JSValue byId = JS_GetPropertyStr(ctx, docObj, "__elementsById");
+                        JSValue jsEl = JS_GetPropertyStr(ctx, byId, detId.c_str());
+                        if (JS_IsObject(jsEl)) {
+                            JS_SetPropertyStr(ctx, jsEl, "__suppressToggleEvent", JS_NewBool(ctx, 1));
+                            JS_SetPropertyStr(ctx, jsEl, "open", JS_NewBool(ctx, nextOpen ? 1 : 0));
+                            JS_SetPropertyStr(ctx, jsEl, "__suppressToggleEvent", JS_NewBool(ctx, 0));
+                            JS_SetPropertyStr(ctx, jsEl, "__dirtyOpen", JS_NewBool(ctx, 0));
+                        }
+                        JS_FreeValue(ctx, jsEl);
+                        JS_FreeValue(ctx, byId);
+                        JS_FreeValue(ctx, docObj);
+                        JS_FreeValue(ctx, glob);
+                    }
+                    if (jsEnabled_ && (!detId.empty() || !onTog.empty())) {
+                        dispatchJsElementEvent(detId, onTog, "toggle");
+                    }
                     return true;
                 }
             }
@@ -16352,6 +17677,22 @@ bool WebEngine::beginTextSelection(int vx, int vy, const MacRect& viewport, bool
 }
 
 bool WebEngine::updateTextSelection(int vx, int vy) {
+    if (auto m = container_->scrubbingMedia.lock()) {
+        const auto& r = m->lastDocPos;
+        float relX = static_cast<float>(vx) - r.x.value();
+        float frac = 0.0f;
+        if (m->isAudio_) {
+            frac = std::clamp((relX - 114.0f) / std::max(1.0f, r.width.value() - 150.0f), 0.0f, 0.99f);
+        } else {
+            frac = std::clamp((relX - 12.0f) / std::max(1.0f, r.width.value() - 24.0f), 0.0f, 0.99f);
+        }
+        double targetSec = m->clampSeekSec(frac * m->durationSec);
+        container_->scrubbingTargetSec = targetSec;
+        container_->scrubbingDragged = true;
+        uint32_t newMs = static_cast<uint32_t>(std::max(0.0, targetSec) * 1000.0);
+        return m->currentTimeMs.exchange(newMs) != newMs;
+    }
+
     if (selectingInput_) {
         int docX = vx;
         int docY = vy + scrollY_;
@@ -16394,6 +17735,15 @@ bool WebEngine::updateTextSelection(int vx, int vy) {
 }
 
 void WebEngine::endTextSelection() {
+    if (auto m = container_->scrubbingMedia.lock()) {
+        bool didDrag = container_->scrubbingDragged;
+        double targetSec = container_->scrubbingTargetSec;
+        container_->scrubbingMedia.reset();
+        container_->scrubbingDragged = false;
+        if (didDrag) {
+            m->startPlayback(targetSec);
+        }
+    }
     selectingText_ = false;
     selectingInput_ = false;
     if (!container_->selectAllActive) {
@@ -16402,7 +17752,7 @@ void WebEngine::endTextSelection() {
 }
 
 bool WebEngine::isSelectingText() const {
-    return selectingText_ || selectingInput_;
+    return selectingText_ || selectingInput_ || (container_ && !container_->scrubbingMedia.expired());
 }
 
 bool WebEngine::hasTextSelection() const {
@@ -16546,6 +17896,7 @@ int WebEngine::findInPage(const std::string& query) {
     container_->originOffsetX = 0;
     container_->originOffsetY = 0;
     container_->opacityStack.clear();
+    container_->blendStack.clear();
     container_->transformStack.clear();
     container_->maskStack.clear();
     container_->filterStack.clear();

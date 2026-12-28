@@ -447,6 +447,12 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
         if (!opts_.cliSetHiResMode)    opts_.hiResMode    = cfg.hiResMode;
         if (!opts_.cliSetTurboSpeed)   opts_.turboSpeed   = cfg.turboSpeed;
         if (!opts_.cliSetForce640x480) opts_.force640x480 = cfg.force640x480;
+        if (!opts_.cliSetDisplayRes && cfg.display_width >= 512 && cfg.display_height >= 342) {
+            opts_.displayWidth  = cfg.display_width;
+            opts_.displayHeight = cfg.display_height;
+        }
+        if (!opts_.cliSetAutoFitRes) autoFitResolution_ = cfg.auto_fit_resolution;
+        if (!opts_.cliSetImmersive)  immersiveMode_     = cfg.immersive_mode;
         if (!MacDesktop::defaultArchPrefFromCli()) {
             if (cfg.cpuArch == "ppc")      desktop_.setArchPref(ArchPref::PPC);
             else if (cfg.cpuArch == "68k") desktop_.setArchPref(ArchPref::M68k);
@@ -471,8 +477,17 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
         hostVolumeDir_  = cfg.hostVolumeDir;
         hostVolumeName_ = cfg.hostVolumeName;
     }
+    if (opts_.cliSetAutoFitRes) autoFitResolution_ = opts_.autoFitResolution;
+    if (opts_.cliSetImmersive)  immersiveMode_     = opts_.immersiveMode;
     desktop_.setTurboSpeed(opts_.turboSpeed);
     desktop_.setForce640x480(opts_.force640x480);
+    desktop_.onRequestResolution = [this](int w, int h) {
+        autoFitResolution_ = false;
+        applyDisplayResolution(w, h, /*resizeWindow=*/!immersiveMode_, /*persist=*/true);
+    };
+    desktop_.onRequestImmersiveMode = [this](bool active) {
+        setImmersiveMode(active);
+    };
     if (!opts_.sharedDir.empty()) {
         hostVolumeDir_ = opts_.sharedDir;
     }
@@ -506,6 +521,18 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
         }
     }
     desktop_.reset(opts_.fastBoot);
+
+    // Apply arbitrary configured or --res WxH dynamic resolution on startup
+    if (opts_.cliSetDisplayRes && opts_.displayWidth >= 512 && opts_.displayHeight >= 342) {
+        desktop_.applyDisplayResolution(opts_.displayWidth, opts_.displayHeight);
+    } else if (!opts_.cliSetHiResMode && opts_.displayWidth >= 512 && opts_.displayHeight >= 342 &&
+               (opts_.displayWidth != static_cast<int>(mem_.screenWidth()) ||
+                opts_.displayHeight != static_cast<int>(mem_.screenHeight()))) {
+        desktop_.applyDisplayResolution(opts_.displayWidth, opts_.displayHeight);
+    }
+    if (immersiveMode_) {
+        desktop_.setImmersiveMode(true);
+    }
 
     // Enable host-backed VFS persistence in interactive mode (kept off in headless/test runs!)
     if (opts_.headlessScreenshot.empty()) {
@@ -574,6 +601,8 @@ bool ClassicMacApp::launchBuiltinPPCDemo(const std::string& name) {
 }
 
 ClassicMacApp::~ClassicMacApp() {
+    desktop_.onRequestResolution = nullptr;
+    desktop_.onRequestImmersiveMode = nullptr;
     tb_.webEngine().onAudioPcm = nullptr;
     audio_.stopStream(3000);
     tb_.setAudio(nullptr);
@@ -764,14 +793,28 @@ void ClassicMacApp::uploadFramebufferTexture(bool useLinear) {
 }
 
 void ClassicMacApp::computeDisplayRect(int winW, int winH, int fbW, int fbH) {
+    int srcW = std::max(1, static_cast<int>(mem_.screenWidth()));
+    int srcH = std::max(1, static_cast<int>(mem_.screenHeight()));
+
+    if (immersiveMode_) {
+        // Fullscreen Immersive Mode: zero bezel, zero host menu/status bar!
+        // Desktop matches monitor 1:1 edge-to-edge; fixed-res legacy apps scale maximally with black bars.
+        double sx = static_cast<double>(winW) / static_cast<double>(srcW);
+        double sy = static_cast<double>(winH) / static_cast<double>(srcH);
+        double s = std::max(0.25, std::min(sx, sy));
+        dispW_ = std::min(winW, static_cast<int>(std::round(srcW * s)));
+        dispH_ = std::min(winH, static_cast<int>(std::round(srcH * s)));
+        dispX_ = (winW - dispW_) / 2;
+        dispY_ = (winH - dispH_) / 2;
+        return;
+    }
+
     int pad = bezel_ ? 24 : 0;
     int areaTop = menuBarH_;
     int areaH = std::max(64, winH - menuBarH_ - statusBarH_);
     int aw = std::max(64, winW - pad);
     int ah = std::max(64, areaH - pad);
 
-    int srcW = std::max(1, static_cast<int>(mem_.screenWidth()));
-    int srcH = std::max(1, static_cast<int>(mem_.screenHeight()));
     double dpiX = (winW > 0) ? (static_cast<double>(fbW) / static_cast<double>(winW)) : 1.0;
     double dpiY = (winH > 0) ? (static_cast<double>(fbH) / static_cast<double>(winH)) : 1.0;
 
@@ -830,7 +873,10 @@ void ClassicMacApp::renderMacDisplayGL(int winW, int winH, int fbW, int fbH) {
     uploadFramebufferTexture(useLinearTex);
 
     glViewport(0, 0, fbW, fbH);
-    if (bezel_) {
+    const bool drawBezel = bezel_ && !immersiveMode_;
+    if (immersiveMode_) {
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    } else if (drawBezel) {
         glClearColor(0.847f, 0.831f, 0.784f, 1.0f); // Classic Platinum Macintosh putty beige
     } else {
         glClearColor(0.08f, 0.08f, 0.09f, 1.0f);
@@ -843,7 +889,7 @@ void ClassicMacApp::renderMacDisplayGL(int winW, int winH, int fbW, int fbH) {
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
 
-    if (bezel_) {
+    if (drawBezel) {
         glDisable(GL_TEXTURE_2D);
         if (glslReady_ && gGL.UseProgram) gGL.UseProgram(0);
         // Subtle recessed CRT bezel frame
@@ -937,9 +983,110 @@ void ClassicMacApp::zoomWindowBy(double factor) {
     int pad = bezel_ ? 24 : 0;
     int srcW = std::max(1, static_cast<int>(mem_.screenWidth()));
     int srcH = std::max(1, static_cast<int>(mem_.screenHeight()));
-    int newContentW = std::clamp(static_cast<int>(std::round(std::max(256, curW - pad) * factor)), 512, 2048);
+    int newContentW = std::clamp(static_cast<int>(std::round(std::max(256, curW - pad) * factor)), 512, 3840);
     int newContentH = static_cast<int>(std::round(newContentW * (static_cast<double>(srcH) / srcW)));
     SDL_SetWindowSize(window_, newContentW + pad, newContentH + pad + menuBarH_ + statusBarH_);
+}
+
+void ClassicMacApp::applyDisplayResolution(int width, int height, bool resizeWindow, bool persist) {
+    int w = std::clamp(width & ~1, 512, static_cast<int>(MAX_DISPLAY_WIDTH));
+    int h = std::clamp(height, 342, static_cast<int>(MAX_DISPLAY_HEIGHT));
+    desktop_.applyDisplayResolution(w, h);
+    lastAutoFitW_ = w;
+    lastAutoFitH_ = h;
+    texDirty_ = true;
+
+    if (resizeWindow && window_ && !immersiveMode_) {
+        int pad = bezel_ ? 24 : 0;
+        int wantW = w + pad;
+        int wantH = h + pad + menuBarH_ + statusBarH_;
+        int dispIdx = SDL_GetWindowDisplayIndex(window_);
+        SDL_Rect usable{};
+        if (dispIdx >= 0 && SDL_GetDisplayUsableBounds(dispIdx, &usable) == 0 &&
+            usable.w > 512 && usable.h > 390) {
+            wantW = std::min(wantW, usable.w - 32);
+            wantH = std::min(wantH, usable.h - 48);
+        }
+        SDL_SetWindowSize(window_, std::max(512, wantW), std::max(390, wantH));
+    }
+    if (persist) {
+        saveConfigNow(false);
+    }
+}
+
+void ClassicMacApp::syncAutoFitResolution(int winW, int winH) {
+    if (!autoFitResolution_ || immersiveMode_) return;
+    if (desktop_.isRunning68kApp() || desktop_.isRunningPPCApp()) return;
+    int pad = bezel_ ? 24 : 0;
+    int targetW = std::clamp((winW - pad) & ~1, 512, static_cast<int>(MAX_DISPLAY_WIDTH));
+    int targetH = std::clamp(winH - menuBarH_ - statusBarH_ - pad, 342, static_cast<int>(MAX_DISPLAY_HEIGHT));
+    if (targetW == static_cast<int>(mem_.screenWidth()) &&
+        targetH == static_cast<int>(mem_.screenHeight())) {
+        lastAutoFitW_ = targetW;
+        lastAutoFitH_ = targetH;
+        return;
+    }
+    if (targetW == lastAutoFitW_ && targetH == lastAutoFitH_) return;
+    lastAutoFitW_ = targetW;
+    lastAutoFitH_ = targetH;
+    desktop_.applyDisplayResolution(targetW, targetH);
+    texDirty_ = true;
+}
+
+void ClassicMacApp::setImmersiveMode(bool active) {
+    if (active) {
+        if (!hasPreImmState_) {
+            preImmMacW_    = static_cast<int>(mem_.screenWidth());
+            preImmMacH_    = static_cast<int>(mem_.screenHeight());
+            preImmAutoFit_ = autoFitResolution_;
+            if (window_) {
+                SDL_GetWindowPosition(window_, &preImmWinX_, &preImmWinY_);
+                SDL_GetWindowSize(window_, &preImmWinW_, &preImmWinH_);
+            }
+            hasPreImmState_ = true;
+        }
+        immersiveMode_ = true;
+        desktop_.setImmersiveMode(true);
+        if (window_) {
+            SDL_SetWindowFullscreen(window_, SDL_WINDOW_FULLSCREEN_DESKTOP);
+            int fsW = 0, fsH = 0;
+            SDL_GetWindowSize(window_, &fsW, &fsH);
+            if (fsW < 512 || fsH < 342) {
+                int dispIdx = SDL_GetWindowDisplayIndex(window_);
+                SDL_DisplayMode dm{};
+                if (dispIdx >= 0 && SDL_GetCurrentDisplayMode(dispIdx, &dm) == 0 && dm.w >= 512 && dm.h >= 342) {
+                    fsW = dm.w;
+                    fsH = dm.h;
+                }
+            }
+            if (fsW >= 512 && fsH >= 342 && !desktop_.isRunning68kApp() && !desktop_.isRunningPPCApp()) {
+                int targetW = std::clamp(fsW & ~1, 512, static_cast<int>(MAX_DISPLAY_WIDTH));
+                int targetH = std::clamp(fsH, 342, static_cast<int>(MAX_DISPLAY_HEIGHT));
+                desktop_.applyDisplayResolution(targetW, targetH);
+            }
+        }
+        texDirty_ = true;
+        return;
+    }
+
+    immersiveMode_ = false;
+    desktop_.setImmersiveMode(false);
+    if (window_) {
+        SDL_SetWindowFullscreen(window_, 0);
+        if (hasPreImmState_ && preImmWinW_ >= 512 && preImmWinH_ >= 390) {
+            SDL_SetWindowSize(window_, preImmWinW_, preImmWinH_);
+            SDL_SetWindowPosition(window_, preImmWinX_, preImmWinY_);
+        }
+    }
+    if (hasPreImmState_) {
+        autoFitResolution_ = preImmAutoFit_;
+        if (!desktop_.isRunning68kApp() && !desktop_.isRunningPPCApp() &&
+            preImmMacW_ >= 512 && preImmMacH_ >= 342) {
+            desktop_.applyDisplayResolution(preImmMacW_, preImmMacH_);
+        }
+        hasPreImmState_ = false;
+    }
+    texDirty_ = true;
 }
 
 void ClassicMacApp::triggerOpenMacFile() {
@@ -983,9 +1130,14 @@ void ClassicMacApp::triggerMountHostFolder() {
 
 void ClassicMacApp::saveConfigNow(bool showNotice) {
     EmulatorConfig cfg;
+    cfg.loadFromFile(configPath_); // Preserve Extensions Manager, Pattern Editor & Chooser settings!
     cfg.colorMode = desktop_.colorMode();
     cfg.hiResMode = desktop_.hiResMode();
     cfg.force640x480 = tb_.force640x480();
+    cfg.display_width = hasPreImmState_ ? preImmMacW_ : static_cast<int>(mem_.screenWidth());
+    cfg.display_height = hasPreImmState_ ? preImmMacH_ : static_cast<int>(mem_.screenHeight());
+    cfg.auto_fit_resolution = hasPreImmState_ ? preImmAutoFit_ : autoFitResolution_;
+    cfg.immersive_mode = immersiveMode_;
     cfg.scale = scale_;
     cfg.dynamicScale = dynamicScale_;
     cfg.sharpScale = sharpScale_;
@@ -1083,6 +1235,11 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
             running_ = false;
             return;
         }
+        if ((ev.window.event == SDL_WINDOWEVENT_RESIZED ||
+             ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) &&
+            autoFitResolution_ && !immersiveMode_) {
+            syncAutoFitResolution(ev.window.data1, ev.window.data2);
+        }
         if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
             if (macMouseCaptured_) {
                 SDL_CaptureMouse(SDL_FALSE);
@@ -1131,6 +1288,11 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
         if (sym == SDLK_F12 || (ctrl && shift && !alt && sym == SDLK_i)) {
             showDevToolsWin_ = !showDevToolsWin_;
             if (showDevToolsWin_) focusDevToolsWin_ = true;
+            return;
+        }
+        // Fullscreen Immersive Mode toggle (Ctrl+Shift+F works globally!)
+        if (ctrl && shift && !alt && sym == SDLK_f) {
+            setImmersiveMode(!immersiveMode_);
             return;
         }
 
@@ -1201,9 +1363,23 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
                         texDirty_ = true;
                         return;
                     }
-                } else {
-                    if (sym == SDLK_F10) { cpuPaused_ = true; desktop_.stepDebugCPU(1); texDirty_ = true; return; }
-                    if (sym == SDLK_F11) { cpuPaused_ = true; desktop_.stepDebugCPU(10); texDirty_ = true; return; }
+                } else if (tb_.isAppRunning()) {
+                    if (sym == SDLK_F10) {
+                        cpuPaused_ = true;
+                        if (!cpu_.halted) cpu_.step();
+                        qd_.drawDesktopCorners();
+                        texDirty_ = true;
+                        return;
+                    }
+                    if (sym == SDLK_F11) {
+                        cpuPaused_ = true;
+                        for (int si = 0; si < 10 && !cpu_.halted && tb_.isAppRunning(); ++si) {
+                            cpu_.step();
+                        }
+                        qd_.drawDesktopCorners();
+                        texDirty_ = true;
+                        return;
+                    }
                 }
             }
         }
@@ -1444,6 +1620,45 @@ void ClassicMacApp::renderMainMenuBar() {
             desktop_.setForce640x480(force640);
             saveConfigNow(false);
         }
+        if (ImGui::BeginMenu("Display Resolution")) {
+            bool autoFit = autoFitResolution_;
+            if (ImGui::MenuItem("Auto-Fit Window", nullptr, &autoFit, !immersiveMode_)) {
+                autoFitResolution_ = autoFit;
+                if (autoFitResolution_ && window_) {
+                    int cw = 0, ch = 0;
+                    SDL_GetWindowSize(window_, &cw, &ch);
+                    syncAutoFitResolution(cw, ch);
+                }
+                saveConfigNow(false);
+            }
+            ImGui::Separator();
+            struct ResPreset { const char* label; int w; int h; };
+            static constexpr ResPreset kPresets[] = {
+                {"512x342 (Classic Mac Plus)", 512, 342},
+                {"640x480 (Macintosh II)",     640, 480},
+                {"800x600 (SVGA)",             800, 600},
+                {"1024x684 (Daily Driver)",   1024, 684},
+                {"1280x800 (WXGA)",           1280, 800},
+                {"1440x900 (Widescreen)",     1440, 900},
+                {"1920x1080 (Full HD)",       1920, 1080},
+                {"2560x1440 (QHD)",           2560, 1440},
+            };
+            const int curW = static_cast<int>(mem_.screenWidth());
+            const int curH = static_cast<int>(mem_.screenHeight());
+            const bool canChange = !desktop_.isRunning68kApp() && !desktop_.isRunningPPCApp();
+            for (const auto& p : kPresets) {
+                bool sel = (!autoFitResolution_ && curW == p.w && curH == p.h);
+                if (ImGui::MenuItem(p.label, nullptr, sel, canChange)) {
+                    autoFitResolution_ = false;
+                    applyDisplayResolution(p.w, p.h, /*resizeWindow=*/!immersiveMode_, /*persist=*/true);
+                }
+            }
+            ImGui::EndMenu();
+        }
+        bool imm = immersiveMode_;
+        if (ImGui::MenuItem("Immersive Mode (Fullscreen)", "Ctrl+Shift+F", &imm)) {
+            setImmersiveMode(imm);
+        }
         ImGui::Separator();
         if (ImGui::MenuItem("GPU Shader Modifiers...", "Ctrl+G", &showShaderWin_) && showShaderWin_) {
             focusShaderWin_ = true;
@@ -1607,7 +1822,13 @@ void ClassicMacApp::renderShaderWindow() {
 }
 
 void ClassicMacApp::renderDebuggerWindow() {
-    if (!showDebugWin_) return;
+    if (!showDebugWin_) {
+        if (ppcAutoTraceActive_ && !ppcUserTraceOverride_) {
+            desktop_.ppcCpu().traceEnabled = false;
+            ppcAutoTraceActive_ = false;
+        }
+        return;
+    }
     ImGuiViewport* vp = ImGui::GetMainViewport();
     float initW = std::min(920.0f, std::max(540.0f, vp->Size.x - 48.0f));
     float initH = std::min(620.0f, std::max(360.0f, vp->Size.y - 72.0f));
@@ -1618,31 +1839,46 @@ void ClassicMacApp::renderDebuggerWindow() {
         focusDebugWin_ = false;
     }
     if (!ImGui::Begin("CPU Debugger (Motorola 68000 & PowerPC G3/604)", &showDebugWin_)) {
+        if (ppcAutoTraceActive_ && !ppcUserTraceOverride_) {
+            desktop_.ppcCpu().traceEnabled = false;
+            ppcAutoTraceActive_ = false;
+        }
         ImGui::End();
         return;
     }
 
-    const bool ppcRunning = desktop_.isRunningPPCApp();
-    const bool appActive  = desktop_.isRunning68kApp();
+    const bool ppcRunning  = desktop_.isRunningPPCApp();
+    const bool m68kRunning = tb_.isAppRunning();
     if (ppcRunning && !lastSawPPCActive_) {
         debugArchTab_ = 1;
         debugRequestTabSwitch_ = true;
     }
     lastSawPPCActive_ = ppcRunning;
 
-    // Update rolling live PowerPC MIPS every 0.25s
+    // Update rolling live PowerPC & 68000 MIPS every 0.25s
     {
         double nowSec = ImGui::GetTime();
-        uint64_t curInsns = desktop_.ppcCpu().totalInstructions;
-        if (ppcMipsLastSec_ <= 0.0 || curInsns < ppcMipsLastInsns_) {
+        uint64_t curPpc = desktop_.ppcCpu().totalInstructions;
+        if (ppcMipsLastSec_ <= 0.0 || curPpc < ppcMipsLastInsns_) {
             ppcMipsLastSec_ = nowSec;
-            ppcMipsLastInsns_ = curInsns;
+            ppcMipsLastInsns_ = curPpc;
             ppcLiveMips_ = 0.0;
         } else if (nowSec - ppcMipsLastSec_ >= 0.25) {
             double dt = nowSec - ppcMipsLastSec_;
-            ppcLiveMips_ = static_cast<double>(curInsns - ppcMipsLastInsns_) / (dt * 1e6);
+            ppcLiveMips_ = static_cast<double>(curPpc - ppcMipsLastInsns_) / (dt * 1e6);
             ppcMipsLastSec_ = nowSec;
-            ppcMipsLastInsns_ = curInsns;
+            ppcMipsLastInsns_ = curPpc;
+        }
+        uint64_t cur68k = cpu_.totalInstructions;
+        if (m68kMipsLastSec_ <= 0.0 || cur68k < m68kMipsLastInsns_) {
+            m68kMipsLastSec_ = nowSec;
+            m68kMipsLastInsns_ = cur68k;
+            m68kLiveMips_ = 0.0;
+        } else if (nowSec - m68kMipsLastSec_ >= 0.25) {
+            double dt = nowSec - m68kMipsLastSec_;
+            m68kLiveMips_ = static_cast<double>(cur68k - m68kMipsLastInsns_) / (dt * 1e6);
+            m68kMipsLastSec_ = nowSec;
+            m68kMipsLastInsns_ = cur68k;
         }
     }
 
@@ -1656,9 +1892,14 @@ void ClassicMacApp::renderDebuggerWindow() {
         // =====================================================================
         if (ImGui::BeginTabItem("Motorola 68000", nullptr, f68k)) {
             debugArchTab_ = 0;
-            if (!appActive) {
-                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.35f, 1.0f),
-                                   "Mac OS 7.5.5 HLE Desktop active (68000 CPU is idle until a 68k app runs).");
+            if (ppcAutoTraceActive_ && !ppcUserTraceOverride_) {
+                desktop_.ppcCpu().traceEnabled = false;
+                ppcAutoTraceActive_ = false;
+            }
+            if (!m68kRunning) {
+                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.35f, 1.0f), "%s",
+                                   ppcRunning ? "PowerPC app active (68000 CPU is idle — switch to PowerPC tab)."
+                                              : "Mac OS 7.5.5 HLE Desktop active (68000 CPU is idle until a 68k app runs).");
                 if (ImGui::SmallButton("Launch Bounce")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("bounce"); }
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Launch MacWeb (68k)")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("browser"); }
@@ -1671,38 +1912,48 @@ void ClassicMacApp::renderDebuggerWindow() {
                 ImGui::Separator();
             }
 
+            auto step68kN = [&](int n) {
+                cpuPaused_ = true;
+                if (!m68kRunning) return;
+                for (int i = 0; i < n && !cpu_.halted && tb_.isAppRunning(); ++i) {
+                    cpu_.step();
+                }
+                qd_.drawDesktopCorners();
+                texDirty_ = true;
+            };
+
             if (ImGui::Button(cpuPaused_ ? "Resume (F5)" : "Pause (F5)")) cpuPaused_ = !cpuPaused_;
             ImGui::SameLine();
-            if (ImGui::Button("Step 1 (F10)")) {
-                cpuPaused_ = true;
-                if (appActive) { desktop_.stepDebugCPU(1); texDirty_ = true; }
-            }
+            if (ImGui::Button("Step 1 (F10)")) step68kN(1);
             ImGui::SameLine();
-            if (ImGui::Button("Step 10 (F11)")) {
-                cpuPaused_ = true;
-                if (appActive) { desktop_.stepDebugCPU(10); texDirty_ = true; }
-            }
+            if (ImGui::Button("Step 10 (F11)")) step68kN(10);
             ImGui::SameLine();
-            if (ImGui::Button("Step 100")) {
-                cpuPaused_ = true;
-                if (appActive) { desktop_.stepDebugCPU(100); texDirty_ = true; }
-            }
+            if (ImGui::Button("Step 100")) step68kN(100);
             ImGui::SameLine();
             if (ImGui::Button("Next Trap")) {
                 cpuPaused_ = true;
-                if (appActive && !ppcRunning && !cpu_.halted) {
-                    size_t before = tb_.trapLog().size();
-                    uint32_t lastPc = before ? tb_.trapLog().back().pc : 0xFFFFFFFFu;
-                    for (int i = 0; i < 4096 && !cpu_.halted && desktop_.isRunning68kApp(); ++i) {
+                if (m68kRunning && !cpu_.halted) {
+                    const auto& logRef = tb_.trapLog();
+                    uint64_t beforeSeq = logRef.empty() ? 0u : logRef.back().seq;
+                    for (int i = 0; i < 4096 && !cpu_.halted && tb_.isAppRunning(); ++i) {
                         cpu_.step();
-                        if (tb_.trapLog().size() != before ||
-                            (!tb_.trapLog().empty() && tb_.trapLog().back().pc != lastPc)) {
-                            break;
-                        }
+                        const auto& curLog = tb_.trapLog();
+                        if (!curLog.empty() && curLog.back().seq != beforeSeq) break;
                     }
                     qd_.drawDesktopCorners();
                     texDirty_ = true;
                 }
+            }
+            ImGui::SameLine();
+            {
+                bool boe68 = tb_.breakOnEvent();
+                if (boe68) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.78f, 0.2f, 1.0f));
+                if (ImGui::Checkbox("Break on Event", &boe68)) {
+                    tb_.setBreakOnEvent(boe68);
+                    regEditStatus_ = boe68 ? "Armed: click/type in Mac window to break in live 68k handler!"
+                                           : "Break on Event disarmed";
+                }
+                if (boe68) ImGui::PopStyleColor();
             }
             ImGui::SameLine();
             if (ImGui::Button("Force Quit App")) { desktop_.forceQuitApp(); cpuPaused_ = false; }
@@ -1774,14 +2025,24 @@ void ClassicMacApp::renderDebuggerWindow() {
             ImGui::Separator();
 
             ImGui::BeginChild("##DbgLeft68k", ImVec2(ImGui::GetContentRegionAvail().x * 0.52f, 0), true);
-            const char* stateStr = !appActive ? "IDLE (HLE Desktop)"
+            const char* stateStr = !m68kRunning ? (ppcRunning ? "IDLE (PowerPC app active)" : "IDLE (HLE Desktop)")
                                  : (cpuPaused_ ? "PAUSED" : (cpu_.halted ? "HALTED" : "RUNNING"));
-            ImGui::Text("State: %s   |   Instrs: %llu",
-                        stateStr, static_cast<unsigned long long>(cpu_.totalInstructions));
-            if (appActive && !ppcRunning) {
+            if (m68kRunning && !cpuPaused_ && !cpu_.halted) {
+                ImGui::Text("State: %s (+%llu insns/f) | Live: %.2f MIPS",
+                            stateStr, static_cast<unsigned long long>(m68kFrameInsnsDelta_), m68kLiveMips_);
+                ImGui::TextDisabled("Total Instrs: %llu", static_cast<unsigned long long>(cpu_.totalInstructions));
+            } else {
+                ImGui::Text("State: %s   |   Instrs: %llu",
+                            stateStr, static_cast<unsigned long long>(cpu_.totalInstructions));
+            }
+            if (m68kRunning) {
                 const char* clockStr = tb_.isSpeedUnlocked() ? "HRES Unlocked"
                                      : (tb_.turboSpeed() ? "Turbo (Full Speed)" : "16 MHz Classic");
                 ImGui::TextDisabled("App: %s  |  Clock: %s", tb_.currentAppName().c_str(), clockStr);
+                if (!cpuPaused_ && !cpu_.halted && tb_.isIdleEventLoop()) {
+                    ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.32f, 1.0f),
+                                       "Event Loop Idle — enable 'Break on Event' then click/type to catch live handler PC/ASM!");
+                }
             }
             ImGui::Text("PC = $%06X   SR = $%04X  [%c%c%c%c%c%c]",
                         cpu_.pc & 0x00FFFFFFu, cpu_.sr,
@@ -1808,19 +2069,71 @@ void ClassicMacApp::renderDebuggerWindow() {
 
             ImGui::SameLine();
             ImGui::BeginChild("##DbgRight68k", ImVec2(0, 0), true);
-            ImGui::TextDisabled("Recent Executed Instructions:");
-            std::string traceStr = cpu_.formatRecentTrace(8);
-            ImGui::TextWrapped("%s", traceStr.empty() ? "(none)" : traceStr.c_str());
-            ImGui::Separator();
-            ImGui::TextDisabled("A-Line Macintosh Toolbox Trap Log (recent first):");
-            ImGui::Separator();
-            const auto& log = tb_.trapLog();
-            for (auto it = log.rbegin(); it != log.rend(); ++it) {
-                if (it->detail.empty()) {
-                    ImGui::Text("$%06X  [$%04X]  %s", it->pc & 0x00FFFFFFu, it->trap, it->name.c_str());
-                } else {
-                    ImGui::Text("$%06X  [$%04X]  %s  %s", it->pc & 0x00FFFFFFu, it->trap, it->name.c_str(), it->detail.c_str());
+            if (ImGui::BeginTabBar("##DbgRight68kTabs")) {
+                if (ImGui::BeginTabItem("Trap Log & Trace")) {
+                    ImGui::TextDisabled("Recent Executed Instructions:");
+                    std::string traceStr = cpu_.formatRecentTrace(8);
+                    ImGui::TextWrapped("%s", traceStr.empty() ? "(none)" : traceStr.c_str());
+                    ImGui::Separator();
+                    ImGui::TextDisabled("A-Line Macintosh Toolbox Trap Log (recent first):");
+                    if (tb_.lastActiveTrapPC() != 0u) {
+                        ImGui::TextDisabled("Last active non-idle trap: $%06X [$%04X] %s",
+                                            tb_.lastActiveTrapPC() & 0x00FFFFFFu, tb_.lastActiveTrapOp(),
+                                            Toolbox::trapName(tb_.lastActiveTrapOp()));
+                    }
+                    ImGui::Separator();
+                    const auto& log = tb_.trapLog();
+                    for (auto it = log.rbegin(); it != log.rend(); ++it) {
+                        if (it->detail.empty()) {
+                            ImGui::Text("$%06X  [$%04X]  %s", it->pc & 0x00FFFFFFu, it->trap, it->name.c_str());
+                        } else {
+                            ImGui::Text("$%06X  [$%04X]  %s  %s", it->pc & 0x00FFFFFFu, it->trap, it->name.c_str(), it->detail.c_str());
+                        }
+                    }
+                    ImGui::EndTabItem();
                 }
+
+                if (ImGui::BeginTabItem("Call Stack (A6/A7)")) {
+                    ImGui::TextDisabled("Motorola 68000 Call Stack (walking A6 LINK/UNLK frame chain):");
+                    ImGui::Separator();
+                    uint32_t pc0 = cpu_.pc & 0x00FFFFFFu;
+                    uint32_t next0 = pc0 + 2;
+                    ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.35f, 1.0f),
+                                       "#0  PC=$%06X  %s", pc0, cpu_.disassemble(pc0, &next0).c_str());
+                    int frameCount = 0;
+                    uint32_t fp = cpu_.a[6] & 0x00FFFFFFu;
+                    for (int depth = 1; depth < 20 && fp >= 0x1000u && (fp & 1u) == 0u && fp + 8u <= RAM_SIZE; ++depth) {
+                        uint32_t retPc  = mem_.read32(fp + 4u) & 0x00FFFFFFu;
+                        uint32_t nextFp = mem_.read32(fp) & 0x00FFFFFFu;
+                        if (retPc == 0u || (retPc & 1u) != 0u || retPc >= RAM_SIZE + ROM_SIZE - 4u) break;
+                        uint32_t nxt = retPc + 2;
+                        ImGui::Text("#%-2d A6=$%06X -> Ret=$%06X  %s",
+                                    depth, fp, retPc, cpu_.disassemble(retPc, &nxt).c_str());
+                        ++frameCount;
+                        if (nextFp <= fp || nextFp == 0u || (nextFp & 1u) != 0u || nextFp + 8u > RAM_SIZE) break;
+                        fp = nextFp;
+                    }
+                    if (frameCount == 0) {
+                        ImGui::Separator();
+                        ImGui::TextDisabled("Flat/Leaf Frame — Return Candidates on A7 Stack ($%06X):",
+                                            cpu_.a[7] & 0x00FFFFFFu);
+                        uint32_t sp = cpu_.a[7] & 0x00FFFFFFu;
+                        int shown = 0;
+                        for (int off = 0; off < 64 && shown < 10 && sp + static_cast<uint32_t>(off) + 4u <= RAM_SIZE; off += 2) {
+                            uint32_t cand = mem_.read32(sp + static_cast<uint32_t>(off)) & 0x00FFFFFFu;
+                            bool inCode = (cand >= HEAP_BASE && cand < HEAP_END && (cand & 1u) == 0u) ||
+                                          (cand >= ROM_BASE  && cand < ROM_BASE + ROM_SIZE - 4u && (cand & 1u) == 0u);
+                            if (inCode) {
+                                uint32_t nxt = cand + 2;
+                                ImGui::Text("SP+$%02X -> $%06X  %s", off, cand, cpu_.disassemble(cand, &nxt).c_str());
+                                ++shown;
+                            }
+                        }
+                        if (shown == 0) ImGui::TextDisabled("(no code return addresses on stack)");
+                    }
+                    ImGui::EndTabItem();
+                }
+                ImGui::EndTabBar();
             }
             ImGui::EndChild();
             ImGui::EndTabItem();
@@ -1833,6 +2146,11 @@ void ClassicMacApp::renderDebuggerWindow() {
             debugArchTab_ = 1;
             auto& ppc   = desktop_.ppcCpu();
             auto& ppcTb = desktop_.ppcToolbox();
+            // Auto-enable PPC instruction trace while PowerPC Debugger tab is visible!
+            if (!ppc.traceEnabled && !ppcUserTraceOverride_) {
+                ppc.traceEnabled = true;
+                ppcAutoTraceActive_ = true;
+            }
 
             // Quick-launch PowerPC Showcase Bar
             ImGui::TextDisabled("Quick-Launch PowerPC PEF/CFM:");
@@ -1887,7 +2205,21 @@ void ClassicMacApp::renderDebuggerWindow() {
                 ppcDbgStatus_ = "PowerPC CPU reset";
             }
             ImGui::SameLine();
-            ImGui::Checkbox("Trace", &ppc.traceEnabled);
+            if (ImGui::Checkbox("Trace", &ppc.traceEnabled)) {
+                ppcUserTraceOverride_ = true;
+                ppcAutoTraceActive_ = false;
+            }
+            ImGui::SameLine();
+            {
+                bool boePpc = ppcTb.breakOnEvent();
+                if (boePpc) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.78f, 0.2f, 1.0f));
+                if (ImGui::Checkbox("Break on Event##ppc", &boePpc)) {
+                    ppcTb.setBreakOnEvent(boePpc);
+                    ppcDbgStatus_ = boePpc ? "Armed: click/type in Mac window to break inside live PPC handler!"
+                                           : "Break on Event disarmed";
+                }
+                if (boePpc) ImGui::PopStyleColor();
+            }
             ImGui::SameLine();
             if (ImGui::Button("Copy Report##ppc")) {
                 std::string rep;
@@ -1918,13 +2250,17 @@ void ClassicMacApp::renderDebuggerWindow() {
             if (ImGui::SmallButton("r3##jmpr3"))        jumpMemoryTo(ppc.gpr[3]);
 
             // Live SPR & Decoded CR/XER Banner
-            const char* ppcState = !ppcRunning ? "IDLE"
+            const char* ppcState = !ppcRunning ? (m68kRunning ? "IDLE (68000 app active)" : "IDLE")
                                  : (cpuPaused_ ? "PAUSED" : (ppc.halted ? "HALTED" : "RUNNING"));
             if (ppcRunning && !cpuPaused_ && !ppc.halted) {
                 ImGui::Text("State: %s (+%llu insns/f) | App: %s | Instrs: %llu | Live: %.1f MIPS",
                             ppcState, static_cast<unsigned long long>(ppcFrameInsnsDelta_),
                             ppcTb.currentAppName().c_str(),
                             static_cast<unsigned long long>(ppc.totalInstructions), ppcLiveMips_);
+                if (ppcTb.isIdleInEventLoop()) {
+                    ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.32f, 1.0f),
+                                       "Event Loop Idle (waiting at WaitNextEvent) — enable 'Break on Event' then click/type to catch live handler PC/ASM!");
+                }
             } else {
                 ImGui::Text("State: %s | App: %s | Instrs: %llu | Live: %.1f MIPS",
                             ppcState, ppcRunning ? ppcTb.currentAppName().c_str() : "(none)",
@@ -2168,6 +2504,40 @@ void ClassicMacApp::renderDebuggerWindow() {
             ImGui::SameLine();
             ImGui::BeginChild("##PpcRight", ImVec2(0, 0), true);
             if (ImGui::BeginTabBar("##PpcRightTabs")) {
+                if (ImGui::BeginTabItem("CFM Calls")) {
+                    const auto& clog = ppcTb.callLog();
+                    ImGui::TextDisabled("Recent CFM Import Calls (%zu / %zu, live xN idle counter):",
+                                        clog.size(), PPCToolbox::kCallLogCap);
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Clear##cfmlog")) ppcTb.clearCallLog();
+                    ImGui::Separator();
+                    if (clog.empty()) {
+                        ImGui::TextDisabled("(no CFM calls recorded yet)");
+                    }
+                    for (auto it = clog.rbegin(); it != clog.rend(); ++it) {
+                        if (it->idle) {
+                            if (it->count > 1u) {
+                                ImGui::TextDisabled("#%-5llu LR=$%06X  %s::%s (x%u)",
+                                                    static_cast<unsigned long long>(it->seq),
+                                                    it->lr & 0x00FFFFFFu,
+                                                    it->library.c_str(), it->symbol.c_str(), it->count);
+                            } else {
+                                ImGui::TextDisabled("#%-5llu LR=$%06X  %s::%s",
+                                                    static_cast<unsigned long long>(it->seq),
+                                                    it->lr & 0x00FFFFFFu,
+                                                    it->library.c_str(), it->symbol.c_str());
+                            }
+                        } else {
+                            ImGui::TextColored(ImVec4(0.55f, 0.92f, 1.0f, 1.0f),
+                                               "#%-5llu LR=$%06X  %s::%s",
+                                               static_cast<unsigned long long>(it->seq),
+                                               it->lr & 0x00FFFFFFu,
+                                               it->library.c_str(), it->symbol.c_str());
+                        }
+                    }
+                    ImGui::EndTabItem();
+                }
+
                 if (ImGui::BeginTabItem("Call Stack")) {
                     ImGui::TextDisabled("PowerPC ABI Backchain (walking r1 -> saved LR):");
                     ImGui::Separator();
@@ -2920,8 +3290,10 @@ void ClassicMacApp::renderImGui(int winW, int winH) {
     ImGui_ImplSDL2_NewFrame();
     ImGui::NewFrame();
 
-    renderMainMenuBar();
-    renderStatusBar(winW, winH);
+    if (!immersiveMode_) {
+        renderMainMenuBar();
+        renderStatusBar(winW, winH);
+    }
     renderShaderWindow();
     renderDebuggerWindow();
     renderMemoryWindow();
@@ -2979,8 +3351,19 @@ int ClassicMacApp::run() {
     SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
 
     int pad = bezel_ ? 24 : 0;
-    int initW = static_cast<int>(SCREEN_WIDTH) * scale_ + pad;
-    int initH = static_cast<int>(SCREEN_HEIGHT) * scale_ + pad + menuBarH_ + statusBarH_;
+    int curScrW = static_cast<int>(mem_.screenWidth());
+    int curScrH = static_cast<int>(mem_.screenHeight());
+    int initW = (curScrW > static_cast<int>(HIRES_SCREEN_WIDTH) || curScrH > static_cast<int>(HIRES_SCREEN_HEIGHT))
+                    ? (curScrW + pad)
+                    : (static_cast<int>(SCREEN_WIDTH) * scale_ + pad);
+    int initH = (curScrW > static_cast<int>(HIRES_SCREEN_WIDTH) || curScrH > static_cast<int>(HIRES_SCREEN_HEIGHT))
+                    ? (curScrH + pad + menuBarH_ + statusBarH_)
+                    : (static_cast<int>(SCREEN_HEIGHT) * scale_ + pad + menuBarH_ + statusBarH_);
+    SDL_Rect primaryUsable{};
+    if (SDL_GetDisplayUsableBounds(0, &primaryUsable) == 0 && primaryUsable.w > 512 && primaryUsable.h > 390) {
+        initW = std::min(initW, primaryUsable.w - 32);
+        initH = std::min(initH, primaryUsable.h - 48);
+    }
 
     window_ = SDL_CreateWindow(
         "ClassicMac - Mac OS 7.5.5 (ROM-Free 68000 SDL2 + OpenGL Emulator)",
@@ -3029,6 +3412,10 @@ int ClassicMacApp::run() {
     ImGui_ImplOpenGL2_Init();
     SDL_StartTextInput();
 
+    if (immersiveMode_) {
+        setImmersiveMode(true);
+    }
+
     using Clock = std::chrono::steady_clock;
     auto startClock = Clock::now();
     startTimeSec_ = std::chrono::duration<double>(startClock.time_since_epoch()).count();
@@ -3057,10 +3444,40 @@ int ClassicMacApp::run() {
         while (tickAccumMs >= kFrameMs && ticksRan < kMaxCatchupTicks) {
             const bool appCpuRunning = desktop_.isRunning68kApp() || desktop_.isRunningPPCApp();
             if (!cpuPaused_ || !appCpuRunning) {
-                uint64_t ppcInsnsBefore = desktop_.ppcCpu().totalInstructions;
+                uint64_t ppcInsnsBefore  = desktop_.ppcCpu().totalInstructions;
+                uint64_t m68kInsnsBefore = cpu_.totalInstructions;
                 desktop_.tick();
-                ppcFrameInsnsDelta_ = desktop_.ppcCpu().totalInstructions - ppcInsnsBefore;
-                ppcPrevFrameInsns_  = desktop_.ppcCpu().totalInstructions;
+                ppcFrameInsnsDelta_  = desktop_.ppcCpu().totalInstructions - ppcInsnsBefore;
+                ppcPrevFrameInsns_   = desktop_.ppcCpu().totalInstructions;
+                m68kFrameInsnsDelta_ = cpu_.totalInstructions - m68kInsnsBefore;
+                m68kPrevFrameInsns_  = cpu_.totalInstructions;
+
+                if (tb_.consumeBreakOnEventHit()) {
+                    cpuPaused_ = true;
+                    showDebugWin_ = true;
+                    debugArchTab_ = 0;
+                    debugRequestTabSwitch_ = true;
+                    focusDebugWin_ = true;
+                    char msg[96];
+                    std::snprintf(msg, sizeof(msg), "Broke on live 68k event @ PC=$%06X", cpu_.pc & 0x00FFFFFFu);
+                    regEditStatus_ = msg;
+                    texDirty_ = true;
+                    break;
+                }
+                if (desktop_.ppcToolbox().consumeBreakOnEventHit()) {
+                    snapshotPPCDbgRegs();
+                    cpuPaused_ = true;
+                    showDebugWin_ = true;
+                    debugArchTab_ = 1;
+                    debugRequestTabSwitch_ = true;
+                    focusDebugWin_ = true;
+                    char msg[96];
+                    std::snprintf(msg, sizeof(msg), "Broke on live PPC event @ PC=$%06X",
+                                  desktop_.ppcCpu().pc & 0x00FFFFFFu);
+                    ppcDbgStatus_ = msg;
+                    texDirty_ = true;
+                    break;
+                }
                 if (desktop_.ppcCpu().hitBreakpoint || desktop_.ppcCpu().hitWatchpoint) {
                     cpuPaused_ = true;
                     showDebugWin_ = true;
@@ -3094,6 +3511,10 @@ int ClassicMacApp::run() {
         int winW = initW, winH = initH, fbW = initW, fbH = initH;
         SDL_GetWindowSize(window_, &winW, &winH);
         SDL_GL_GetDrawableSize(window_, &fbW, &fbH);
+
+        if (autoFitResolution_ && !immersiveMode_) {
+            syncAutoFitResolution(winW, winH);
+        }
 
         SDL_GL_MakeCurrent(window_, glContext_);
         renderMacDisplayGL(winW, winH, fbW, fbH);

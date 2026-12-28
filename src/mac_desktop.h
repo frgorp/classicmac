@@ -39,7 +39,19 @@ enum class DeskWinKind {
     Chooser,           // Classic Mac OS 7.5.5 Chooser Desk Accessory
     StickyCloseConfirm,// Mac OS 7.5.5 Stickies close-note confirmation dialog
     RestartConfirm,    // Authentic Special -> Restart... confirmation dialog
-    ShutDownConfirm    // Authentic Special -> Shut Down... confirmation dialog
+    ShutDownConfirm,   // Authentic Special -> Shut Down... confirmation dialog
+    ExtensionsManager, // Mac OS 7.5.5 Extensions Manager
+    SystemFolder       // Classic Macintosh HD -> System Folder window
+};
+
+struct SystemExtensionInfo {
+    std::string id;          // Canonical ID (e.g. "color_qd", "csm_sound")
+    std::string name;        // Display name
+    std::string category;    // "System Extension" or "Control Strip Module"
+    std::string description;
+    bool enabled = true;
+    bool baseSet = true;
+    int iconKind = 0;
 };
 
 struct FinderListRow {
@@ -160,7 +172,7 @@ class MacDesktop {
 public:
     MacDesktop(Memory& mem, M68kCPU& cpu, QuickDraw& qd, Toolbox& tb);
 
-    void reset(bool fastBoot = false);
+    void reset(bool fastBoot = false, bool extensionsOff = false);
     void tick(); // Called at 60 Hz
     void render();
 
@@ -232,6 +244,8 @@ public:
     // State queries
     bool isBooting() const { return bootPhase_ < 2; }
     bool isShutDown() const { return shutDownScreen_; }
+    bool extensionsOffBoot() const { return extensionsOffBoot_; }
+    int bootExtensionsShownCount() const { return bootExtShownCount_; }
     bool isRunning68kApp() const { return tb_.isAppRunning() || ppcTb_.isAppRunning(); }
     bool isRunningPPCApp() const { return ppcTb_.isAppRunning(); }
     PPCCPU& ppcCpu() { return ppcCpu_; }
@@ -301,6 +315,22 @@ public:
     bool colorMode() const { return qd_.colorMode(); }
     void setHiResMode(bool hiRes);
     bool hiResMode() const { return qd_.hiResMode(); }
+    void applyDisplayResolution(int width, int height);
+    void setImmersiveMode(bool active);
+    bool isImmersiveMode() const { return immersiveMode_; }
+
+    // System Extensions Manager & Modular Control Strip APIs
+    const std::vector<SystemExtensionInfo>& extensions() const { return extensions_; }
+    bool isExtensionEnabled(const std::string& id) const;
+    void setExtensionEnabled(const std::string& id, bool enabled);
+    std::string serializeDisabledExtensions() const;
+    void applyDisabledExtensions(const std::string& csv);
+    void applyExtensionPreset(int preset); // 0=Mac OS 7.5.5 All, 1=Base Set, 2=All Off
+    bool isControlStripVisible() const;
+    std::vector<std::string> visibleControlStripModuleIds() const;
+    int openControlStripModule() const { return openStripModuleIdx_; }
+    MacRect activeStripPopupRect() const;
+    bool controlStripTileRect(const std::string& moduleId, MacRect& outRect) const;
     std::string statusText() const;
     MacPoint cursorPos() const { return mousePos_; }
     CursorType activeCursor() const;
@@ -384,6 +414,8 @@ public:
     std::function<void()> onRequestExtractArchive;
     std::function<void()> onRequestOpenFile;
     std::function<void()> onRequestMountHostFolder;
+    std::function<void(bool)> onRequestImmersiveMode;
+    std::function<void(int, int)> onRequestResolution;
 
 private:
     Memory& mem_;
@@ -397,7 +429,10 @@ private:
 
     int bootPhase_ = 0; // 0=HappyMac, 1=WelcomeToMac, 2=Desktop
     int bootTimer_ = 0;
+    bool extensionsOffBoot_ = false;
+    int bootExtShownCount_ = 0;
     bool shutDownScreen_ = false; // Authentic "It is now safe to switch off your Macintosh." screen
+    bool immersiveMode_ = false;  // Fullscreen Immersive Mode (shows Apple -> Exit Immersive Mode)
     uint32_t frameCount_ = 0;
 
     int deskPatternIdx_ = 2; // Classic 50% gray
@@ -626,8 +661,15 @@ private:
     int alertVolume_ = 6;                // 0..7 System 7.5.5 Alert Volume
     std::string alertSound_ = "sosumi";  // "simple_beep" | "sosumi" | "quack" | "wild_eep" | "droplet"
 
-    // Mac OS 7.5.5 Control Strip (bottom-left collapsible bar)
+    // Mac OS 7.5.5 System Extensions Manager & Modular Control Strip
+    std::vector<SystemExtensionInfo> extensions_;
+    int extMgrScrollY_ = 0;
+    int extMgrSelected_ = -1;
     bool controlStripExpanded_ = true;
+    int controlStripScrollOff_ = 0;
+    int openStripModuleIdx_ = -1;      // Index into visible Control Strip modules (-1 = closed)
+    int hoverStripPopupItem_ = -1;
+    int systemFolderSelected_ = -1;
 
     // Embedded MacWeb 7.5 URL bar, Find-in-Page bar, auto-refresh & text selection state
     std::string webUrlInput_ = "about:home";
@@ -719,6 +761,9 @@ private:
     void renderStickyCloseConfirm(const DeskWindow& w);
     void renderRestartConfirm(const DeskWindow& w);
     void renderShutDownConfirm(const DeskWindow& w);
+    void renderExtensionsManager(const DeskWindow& w);
+    void renderSystemFolder(const DeskWindow& w);
+    void renderControlStripPopup();
     void renderOpenSubmenu();
     void renderWindowDragOutline();
     void renderDragPreview();
@@ -772,7 +817,14 @@ private:
     void handleStickyCloseConfirmClick(const DeskWindow& w, int lx, int ly);
     void handleRestartConfirmClick(const DeskWindow& w, int lx, int ly);
     void handleShutDownConfirmClick(const DeskWindow& w, int lx, int ly);
+    void handleExtensionsManagerClick(const DeskWindow& w, int lx, int ly);
+    void handleSystemFolderClick(const DeskWindow& w, int lx, int ly, bool dbl);
     void handleTeachTextClick(const DeskWindow& w, int lx, int ly, bool shift, bool dbl);
+    void seedDefaultExtensions();
+    struct StripPopupItem { std::string label; std::string action; bool checked = false; bool separator = false; };
+    std::vector<StripPopupItem> stripPopupItemsForModule(const std::string& modId) const;
+    void executeStripPopupAction(const std::string& modId, const std::string& action);
+    bool handleControlStripPopupClick(int x, int y);
     void performRestartWithChime();
     void performShutDown();
     void updateControlPanelAlertVolumeAt(int lx);

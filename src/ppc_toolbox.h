@@ -187,6 +187,16 @@ struct PPCImportInfo {
     bool        missing   = false;
 };
 
+struct PPCCallLogEntry {
+    uint32_t    pc = 0;
+    uint32_t    lr = 0;
+    std::string library;
+    std::string symbol;
+    uint32_t    count = 1;
+    uint64_t    seq   = 0;
+    bool        idle  = false;
+};
+
 // Classic Mac OS PowerPC CFM Runtime & ABI Bridge:
 // Implements InterfaceLib, ControlsLib, WindowsLib, MenusLib, DialogsLib, AppearanceLib,
 // SoundLib, DrawSprocketLib, ThreadsLib, StdCLib, MathLib, and Mixed Mode Manager.
@@ -270,6 +280,24 @@ public:
 
     // Callback when PPC app calls ExitToShell / exit()
     std::function<void()> onExitToShell;
+
+    // Immersive Fullscreen Mode: injects "Exit Immersive Mode" into running PPC app Apple menu
+    void setImmersiveMode(bool active) { immersiveMode_ = active; }
+    bool isImmersiveMode() const { return immersiveMode_; }
+    std::function<void()> onExitImmersive;
+
+    // Control Strip Manager visibility state (synchronized with SBShowHideControlStrip)
+    void setControlStripVisible(bool visible) { controlStripVisible_ = visible; }
+    bool isControlStripVisible() const { return controlStripVisible_; }
+
+    // Live CFM Import Call Log (deduplicated idle calls with live xN counter) & Break-on-Event hook
+    static constexpr size_t kCallLogCap = 128u;
+    const std::deque<PPCCallLogEntry>& callLog() const { return callLog_; }
+    void clearCallLog() { callLog_.clear(); }
+    bool isIdleInEventLoop() const { return idleInEventLoop_; }
+    void setBreakOnEvent(bool enabled) { breakOnEvent_ = enabled; if (!enabled) breakOnEventHit_ = false; }
+    bool breakOnEvent() const { return breakOnEvent_; }
+    bool consumeBreakOnEventHit() { bool hit = breakOnEventHit_; breakOnEventHit_ = false; return hit; }
 
     // Mixed Mode PPC -> 68k callback bridge (invoked when CallUniversalProc targets a 68k ProcPtr
     // or a RoutineDescriptor with ISA == kM68kISA (0), such as Wolfenstein 3D's 68k MDRV #11 synth!)
@@ -553,6 +581,13 @@ private:
     std::vector<PPCDragHandlerEntry> dragTrackHandlers_;
     std::vector<PPCDragHandlerEntry> dragReceiveHandlers_;
     std::array<uint32_t, 14> stdProcTvecs_{};
+    bool immersiveMode_ = false;
+    bool controlStripVisible_ = true;
+    std::deque<PPCCallLogEntry> callLog_;
+    uint64_t callLogSeq_ = 0;
+    bool idleInEventLoop_ = false;
+    bool breakOnEvent_ = false;
+    bool breakOnEventHit_ = false;
 
     // Initialization & registration
     void initHandlerTable();

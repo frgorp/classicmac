@@ -13,6 +13,9 @@ static void printUsage(const char* prog) {
         "  --mono                       Start in 1-bit Monochrome Macintosh Plus mode\n"
         "  --hires                      Start in High-Resolution 1024x684 mode (default)\n"
         "  --classic-res                Start in Classic 512x342 Macintosh Plus resolution\n"
+        "  --res <WxH>                  Start at custom desktop resolution (512x342 .. 3840x2160)\n"
+        "  --auto-res                   Automatically fit Mac OS desktop resolution to host display\n"
+        "  --immersive                  Start in fullscreen bezel-free Immersive Mac OS Mode\n"
         "  --640x480                    Force Mac II 640x480 256-color mode for launched 68k apps\n"
         "  --turbo                      Unlock 68k CPU to full host speed (default)\n"
         "  --classic-speed              Cap 68k CPU to vintage ~16 MHz speed\n"
@@ -51,6 +54,23 @@ int main(int argc, char** argv) {
             opts.hiResMode = true; opts.cliSetHiResMode = true;
         } else if (arg == "--classic-res" || arg == "--lowres") {
             opts.hiResMode = false; opts.cliSetHiResMode = true;
+        } else if ((arg == "--res" && i + 1 < argc) || arg.rfind("--res=", 0) == 0) {
+            std::string resVal = (arg == "--res") ? argv[++i] : arg.substr(6);
+            int rw = 0, rh = 0;
+            if (std::sscanf(resVal.c_str(), "%dx%d", &rw, &rh) == 2 ||
+                std::sscanf(resVal.c_str(), "%dX%d", &rw, &rh) == 2) {
+                if (rw >= 512 && rh >= 342) {
+                    opts.displayWidth = rw;
+                    opts.displayHeight = rh;
+                    opts.cliSetDisplayRes = true;
+                    opts.hiResMode = (rw > 512);
+                    opts.cliSetHiResMode = true;
+                }
+            }
+        } else if (arg == "--auto-res") {
+            opts.autoFitResolution = true; opts.cliSetAutoFitRes = true;
+        } else if (arg == "--immersive") {
+            opts.immersiveMode = true; opts.cliSetImmersive = true;
         } else if (arg == "--640x480") {
             opts.force640x480 = true; opts.cliSetForce640x480 = true;
         } else if (arg == "--turbo") {

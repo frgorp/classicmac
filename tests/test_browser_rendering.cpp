@@ -2247,3 +2247,302 @@ TEST_F(BrowserRenderingFixture, TextInputHighlightingToolboxHtmlInputTextareaAnd
     EXPECT_TRUE(web.handleKeyDown('X', false, false)); // typing replaces entire selection!
     EXPECT_EQ(web.copyFocusedInput(), "X");
 }
+
+TEST_F(BrowserRenderingFixture, HtmlMediaElementJsApiAndBlobFileFileReaderObjectUrl) {
+    // Build a short 180ms 440Hz WAV payload in memory so ended event completes rapidly!
+    std::vector<uint8_t> wavBytes = makeTestWav(22050, 180);
+    std::string wavB64 = b64EncodeBytes(wavBytes);
+
+    int pcmCallbacks = 0;
+    int maxAbsPcmFull = 0;
+    int maxAbsPcmQuiet = 0;
+    bool quietPhase = false;
+
+    mac::WebEngine web(qd);
+    web.onAudioPcm = [&](const int16_t* samples, size_t count, int, int) {
+        ++pcmCallbacks;
+        for (size_t i = 0; i < count; ++i) {
+            int a = std::abs(static_cast<int>(samples[i]));
+            if (quietPhase) maxAbsPcmQuiet = std::max(maxAbsPcmQuiet, a);
+            else maxAbsPcmFull = std::max(maxAbsPcmFull, a);
+        }
+    };
+
+    std::string html =
+        "<!DOCTYPE html><html><body style='margin:0;padding:8px;background:#ffffff;'>"
+        "<img id='blobImg' width='48' height='48' style='display:block;'><br>"
+        "<audio id='aud'></audio><br>"
+        "<a id='blobLink' href='#'>Open Blob Page</a>"
+        "<script>\n"
+        "// 1. Blob, File, FileReader (readAsText, readAsDataURL, readAsArrayBuffer)\n"
+        "var b1 = new Blob(['Hello ', new Uint8Array([77, 97, 99])], { type: 'text/plain' });\n"
+        "window.blobSize = b1.size; window.blobType = b1.type;\n"
+        "var f1 = new File(['System 7.5.5'], 'readme.txt', { type: 'text/plain', lastModified: 123456 });\n"
+        "window.fileInfo = f1.name + ':' + f1.size + ':' + f1.lastModified;\n"
+        "var frTxt = new FileReader(); frTxt.onload = function(e) { window.frTextRes = e.target.result; }; frTxt.readAsText(b1);\n"
+        "var frUrl = new FileReader(); frUrl.readAsDataURL(b1); window.frDataUrlRes = frUrl.result;\n"
+        "var frBuf = new FileReader(); frBuf.readAsArrayBuffer(b1); window.frBufLen = frBuf.result.byteLength;\n"
+        "// 2. URL.createObjectURL + fetch('blob:...') + revokeObjectURL\n"
+        "var txtUrl = URL.createObjectURL(b1);\n"
+        "window.txtBlobUrl = txtUrl;\n"
+        "fetch(txtUrl).then(function(r) { window.fetchBlobStatus = r.status; return r.text(); }).then(function(t) { window.fetchBlobText = t; });\n"
+        "var revUrl = URL.createObjectURL(new Blob(['temp'], { type: 'text/plain' }));\n"
+        "URL.revokeObjectURL(revUrl);\n"
+        "fetch(revUrl).then(function(r) { window.revokedStatus = r.status; });\n"
+        "// 3. <img src='blob:...'> with inline green SVG Blob!\n"
+        "var svgBlob = new Blob(['<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"48\" height=\"48\"><rect width=\"48\" height=\"48\" fill=\"#2e7d32\"/></svg>'], { type: 'image/svg+xml' });\n"
+        "document.getElementById('blobImg').src = URL.createObjectURL(svgBlob);\n"
+        "// 4. <a href='blob:...'> navigable HTML Blob!\n"
+        "var pageBlob = new Blob(['<!DOCTYPE html><html><head><title>Blob Page OK</title></head><body><h1>Hello From Blob!</h1></body></html>'], { type: 'text/html' });\n"
+        "document.getElementById('blobLink').href = URL.createObjectURL(pageBlob);\n"
+        "// 5. <audio src='blob:...'> from decoded WAV bytes!\n"
+        "var rawStr = atob('" + wavB64 + "');\n"
+        "var wavU8 = new Uint8Array(rawStr.length);\n"
+        "for (var i = 0; i < rawStr.length; i++) wavU8[i] = rawStr.charCodeAt(i);\n"
+        "var wavUrl = URL.createObjectURL(new Blob([wavU8], { type: 'audio/wav' }));\n"
+        "document.getElementById('aud').src = wavUrl;\n"
+        "window.evLog = [];\n"
+        "var a = document.getElementById('aud');\n"
+        "a.addEventListener('play', function() { window.evLog.push('play'); });\n"
+        "a.addEventListener('pause', function() { window.evLog.push('pause'); });\n"
+        "a.addEventListener('timeupdate', function() { if (window.evLog.indexOf('timeupdate') < 0) window.evLog.push('timeupdate'); });\n"
+        "a.addEventListener('ended', function() { window.evLog.push('ended'); });\n"
+        "</script></body></html>";
+
+    web.loadHtml("https://classic.example/media-blob", html, true);
+    web.render(vp, false);
+
+    // Verify Blob / File / FileReader / fetch('blob:...') / revokeObjectURL
+    EXPECT_EQ(web.evalConsole("window.blobSize"), "9");
+    EXPECT_EQ(web.evalConsole("window.blobType"), "text/plain");
+    EXPECT_EQ(web.evalConsole("window.fileInfo"), "readme.txt:12:123456");
+    EXPECT_EQ(web.evalConsole("window.frTextRes"), "Hello Mac");
+    EXPECT_EQ(web.evalConsole("window.frDataUrlRes"), "data:text/plain;base64,SGVsbG8gTWFj");
+    EXPECT_EQ(web.evalConsole("window.frBufLen"), "9");
+    EXPECT_EQ(web.evalConsole("window.fetchBlobStatus"), "200");
+    EXPECT_EQ(web.evalConsole("window.fetchBlobText"), "Hello Mac");
+    EXPECT_EQ(web.evalConsole("window.revokedStatus"), "404");
+
+    // Verify <img src="blob:..."> painted green (#2e7d32)!
+    auto imgPx = readRGB(qd, 24, 24);
+    EXPECT_NEAR(imgPx.g, 125, 18);
+    EXPECT_LE(imgPx.r, 70);
+
+    // Verify HTMLMediaElement JS API: play(), pause(), muted, volume, currentTime, duration, ended + events!
+    EXPECT_EQ(web.evalConsole("document.getElementById('aud').paused"), "true");
+    web.evalConsole("document.getElementById('aud').play()");
+    EXPECT_EQ(web.evalConsole("document.getElementById('aud').paused"), "false");
+    EXPECT_GT(std::atof(web.evalConsole("document.getElementById('aud').duration").c_str()), 0.10);
+    std::this_thread::sleep_for(std::chrono::milliseconds(55));
+    web.poll();
+    EXPECT_GT(pcmCallbacks, 0);
+    EXPECT_GT(maxAbsPcmFull, 4000);
+
+    // Pause, adjust volume to 0.25, seek to 0.0, resume and let it finish cleanly -> ended === true!
+    web.evalConsole("var a = document.getElementById('aud'); a.pause(); a.volume = 0.25; a.currentTime = 0;");
+    EXPECT_EQ(web.evalConsole("document.getElementById('aud').paused"), "true");
+    EXPECT_EQ(web.evalConsole("document.getElementById('aud').volume"), "0.25");
+    quietPhase = true;
+    web.evalConsole("document.getElementById('aud').play()");
+    for (int i = 0; i < 12; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        web.poll();
+        if (web.evalConsole("document.getElementById('aud').ended") == "true") break;
+    }
+    EXPECT_GT(maxAbsPcmQuiet, 200);
+    EXPECT_LT(maxAbsPcmQuiet, maxAbsPcmFull / 2);
+    EXPECT_EQ(web.evalConsole("document.getElementById('aud').ended"), "true");
+    std::string evs = web.evalConsole("window.evLog.join(',')");
+    EXPECT_NE(evs.find("play"), std::string::npos);
+    EXPECT_NE(evs.find("pause"), std::string::npos);
+    EXPECT_NE(evs.find("timeupdate"), std::string::npos);
+    EXPECT_NE(evs.find("ended"), std::string::npos);
+
+    // Verify navigating to <a href="blob:..."> renders the Blob HTML document!
+    std::string linkBlobUrl = web.evalConsole("document.getElementById('blobLink').href");
+    EXPECT_EQ(linkBlobUrl.rfind("blob:", 0), 0u);
+    web.navigate(linkBlobUrl, true);
+    web.render(vp, false);
+    EXPECT_EQ(web.pageTitle(), "Blob Page OK");
+    web.selectAllText();
+    EXPECT_NE(web.selectedText().find("Hello From Blob!"), std::string::npos);
+}
+
+TEST_F(BrowserRenderingFixture, Css3BackdropFilterBlurMixBlendModeSmallCapsAndWordBreak) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:css3_s7",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; position:relative; }"
+        ".glass { position:absolute; left:30px; top:10px; width:80px; height:60px; "
+        "  backdrop-filter:blur(6px); background:rgba(255,255,255,0.12); }"
+        ".bm-mul  { position:absolute; left:150px; top:10px; width:40px; height:40px; background:#ff0000; mix-blend-mode:multiply; }"
+        ".bm-scr  { position:absolute; left:210px; top:10px; width:40px; height:40px; background:#ff0000; mix-blend-mode:screen; }"
+        ".bm-diff { position:absolute; left:270px; top:10px; width:40px; height:40px; background:#ffffff; mix-blend-mode:difference; }"
+        ".bm-ovl  { position:absolute; left:330px; top:10px; width:40px; height:40px; background:#808080; mix-blend-mode:overlay; }"
+        ".sc { position:absolute; left:10px; top:90px; font-size:24px; font-variant:small-caps; color:#111; }"
+        ".norm { position:absolute; left:160px; top:90px; font-size:24px; color:#111; }"
+        ".wb { position:absolute; left:10px; top:140px; width:56px; font-size:12px; word-break:break-all; border:1px solid #888; background:#fff; }"
+        ".ow { position:absolute; left:90px; top:140px; width:56px; font-size:12px; overflow-wrap:break-word; border:1px solid #888; background:#fff; }"
+        "</style></head><body>"
+        // Sharp red | blue vertical split at x=70 under the glass panel!
+        "<div style='position:absolute;left:10px;top:0;width:60px;height:80px;background:#ff0000;'></div>"
+        "<div style='position:absolute;left:70px;top:0;width:60px;height:80px;background:#0000ff;'></div>"
+        "<div class='glass'></div>"
+        // Backdrops for mix-blend-mode
+        "<div style='position:absolute;left:150px;top:10px;width:40px;height:40px;background:#00ffff;'></div>"
+        "<div class='bm-mul'></div>"
+        "<div style='position:absolute;left:210px;top:10px;width:40px;height:40px;background:#0000ff;'></div>"
+        "<div class='bm-scr'></div>"
+        "<div style='position:absolute;left:270px;top:10px;width:40px;height:40px;background:#ff0000;'></div>"
+        "<div class='bm-diff'></div>"
+        "<div style='position:absolute;left:330px;top:10px;width:40px;height:40px;background:#4080c0;'></div>"
+        "<div class='bm-ovl'></div>"
+        // font-variant: small-caps vs normal
+        "<div class='sc'>Macweb</div><div class='norm'>Macweb</div>"
+        // word-break: break-all & overflow-wrap: break-word
+        "<div id='wbBox' class='wb'>Supercalifragilisticexpialidocious</div>"
+        "<div id='owBox' class='ow'>Supercalifragilisticexpialidocious</div>"
+        "</body></html>", false);
+    web.render(vp, false);
+
+    // 1. backdrop-filter: blur(6px) softens the sharp x=70 red/blue split into blended purple inside glass (y=40),
+    // while outside glass (y=4) x=68 stays pure red and x=72 stays pure blue!
+    auto outRed = readRGB(qd, 68, 4);
+    auto outBlue = readRGB(qd, 72, 4);
+    auto inBlur = readRGB(qd, 70, 40);
+    EXPECT_GT(outRed.r, 230); EXPECT_LT(outRed.b, 20);
+    EXPECT_GT(outBlue.b, 230); EXPECT_LT(outBlue.r, 20);
+    EXPECT_GT(inBlur.r, 60); EXPECT_GT(inBlur.b, 60); // blurred mix of red + blue!
+
+    // 2. mix-blend-mode: multiply (#ff0000 * #00ffff -> #000000), screen (#ff0000 + #0000ff -> #ff00ff),
+    //    difference (|#ffffff - #ff0000| -> #00ffff), overlay (#808080 over #4080c0 -> ~(64,128,192))!
+    auto pxMul = readRGB(qd, 170, 30);
+    EXPECT_LE(pxMul.r, 10); EXPECT_LE(pxMul.g, 10); EXPECT_LE(pxMul.b, 10);
+    auto pxScr = readRGB(qd, 230, 30);
+    EXPECT_GE(pxScr.r, 245); EXPECT_LE(pxScr.g, 10); EXPECT_GE(pxScr.b, 245);
+    auto pxDiff = readRGB(qd, 290, 30);
+    EXPECT_LE(pxDiff.r, 10); EXPECT_GE(pxDiff.g, 245); EXPECT_GE(pxDiff.b, 245);
+    auto pxOvl = readRGB(qd, 350, 30);
+    EXPECT_NEAR(pxOvl.r, 64, 10); EXPECT_NEAR(pxOvl.g, 128, 10); EXPECT_NEAR(pxOvl.b, 192, 10);
+
+    // 3. font-variant: small-caps renders distinct glyphs from normal lowercase!
+    int diffSmallCaps = 0;
+    for (int y = 90; y < 126; ++y) {
+        for (int x = 0; x < 100; ++x) {
+            auto a = readRGB(qd, 10 + x, y);
+            auto b = readRGB(qd, 160 + x, y);
+            if (std::abs(int(a.r) - int(b.r)) > 25) ++diffSmallCaps;
+        }
+    }
+    EXPECT_GT(diffSmallCaps, 25);
+
+    // 4. word-break: break-all & overflow-wrap: break-word wrap long strings into multi-line boxes (>= 36px tall)!
+    int wbInkBot = countNonWhiteRGB(qd, 12, 170, 66, 220);
+    int owInkBot = countNonWhiteRGB(qd, 92, 170, 146, 220);
+    EXPECT_GT(wbInkBot, 10);
+    EXPECT_GT(owInkBot, 10);
+}
+
+TEST_F(BrowserRenderingFixture, LiveJsProgressMeterWritebackAndDetailsToggleEvents) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:pm_det_s7",
+        "<!DOCTYPE html><html><body style='margin:0;padding:10px;background:#ffffff;color:#111111;'>"
+        "<progress id='p1' value='15' max='100' style='width:200px;height:16px;'></progress><br>"
+        "<meter id='m1' value='0.2' min='0' max='1' low='0.3' high='0.8' optimum='0.9' style='width:200px;height:16px;margin-top:8px;'></meter><br>"
+        "<details id='d1' style='margin-top:10px;'><summary>Release Notes</summary><p>MacWeb Sprint 7 Secret</p></details>"
+        "<script>\n"
+        "window.toggleCount = 0;\n"
+        "window.lastOpenState = false;\n"
+        "document.getElementById('d1').addEventListener('toggle', function() {\n"
+        "  window.toggleCount++;\n"
+        "  window.lastOpenState = this.open;\n"
+        "});\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+
+    // 1. Initial <progress value="15"> is NOT filled at x=160; mutating p1.value = 95 fills x=160 with blue!
+    auto pBefore = readRGB(qd, 160, 18);
+    EXPECT_GT(pBefore.r, 180); // unfilled light track
+    web.evalConsole("document.getElementById('p1').value = 95; document.getElementById('m1').value = 0.92;");
+    web.render(vp, false);
+    auto pAfter = readRGB(qd, 160, 18);
+    EXPECT_LT(pAfter.r, 90);
+    EXPECT_GT(pAfter.b, 170); // blue progress fill!
+    // <meter value="0.92"> filled green at x=160!
+    EXPECT_TRUE(hasRGBNear(qd, 140, 26, 180, 56, 46, 160, 67, 45));
+
+    // 2. Click <summary> -> opens <details>, dispatches 'toggle' event, reveals body text!
+    web.selectAllText();
+    EXPECT_EQ(web.selectedText().find("MacWeb Sprint 7 Secret"), std::string::npos);
+    bool toggled = false;
+    for (int y = 52; y <= 96 && !toggled; y += 6) {
+        if (web.handleClick(40, y, vp, false) && web.evalConsole("window.toggleCount") == "1") {
+            toggled = true;
+        }
+    }
+    EXPECT_TRUE(toggled);
+    EXPECT_EQ(web.evalConsole("window.lastOpenState"), "true");
+    web.render(vp, false);
+    web.selectAllText();
+    EXPECT_NE(web.selectedText().find("MacWeb Sprint 7 Secret"), std::string::npos);
+
+    // 3. Mutate d1.open = false via JS -> fires 'toggle' again and collapses body text!
+    web.evalConsole("document.getElementById('d1').open = false;");
+    EXPECT_EQ(web.evalConsole("window.toggleCount"), "2");
+    EXPECT_EQ(web.evalConsole("window.lastOpenState"), "false");
+    web.render(vp, false);
+    web.selectAllText();
+    EXPECT_EQ(web.selectedText().find("MacWeb Sprint 7 Secret"), std::string::npos);
+}
+
+TEST_F(BrowserRenderingFixture, VideoScrubbingPastBufferAndOutOfBoundsDragClampsCleanlyWithoutCodecError) {
+    std::vector<uint8_t> aviBytes = makeTestAviWithAudio();
+    std::string aviUri = "data:video/x-msvideo;base64," + b64EncodeBytes(aviBytes);
+
+    mac::WebEngine web(qd);
+    web.loadHtml("about:scrub_clamp_s7",
+        "<!DOCTYPE html><html><body style='margin:0;padding:8px;background:#ffffff;'>"
+        "<video id='vscrub' width='240' height='150' src='" + aviUri + "'></video>"
+        "</body></html>", true);
+    web.render(vp, false);
+
+    // 1. Start playback & confirm live frames decode cleanly
+    EXPECT_TRUE(web.playFirstVideo(1500));
+    EXPECT_TRUE(web.hasPlayingMedia());
+    double dur = std::atof(web.evalConsole("document.getElementById('vscrub').duration").c_str());
+    EXPECT_GT(dur, 0.15);
+
+    // 2. Scrub via JS far beyond durationSec (5x past EOF) -> clamps safely & stays playing!
+    web.evalConsole("document.getElementById('vscrub').currentTime = " + std::to_string(dur * 5.0));
+    double curAfterHigh = std::atof(web.evalConsole("document.getElementById('vscrub').currentTime").c_str());
+    EXPECT_GE(curAfterHigh, 0.0);
+    EXPECT_LE(curAfterHigh, dur + 0.01);
+    EXPECT_TRUE(web.hasPlayingMedia());
+
+    // 3. Interactive scrub-bar click & drag FAR past right edge (vx = 9999) -> clamps cleanly without wedging!
+    // Video box is at (8, 8) size 240x150 -> scrub bar is at y = 8 + 150 - 28 = 130, x = 20..236
+    EXPECT_TRUE(web.handleClick(120, 130, vp, false));
+    EXPECT_TRUE(web.isSelectingText());
+    web.updateTextSelection(9999, 130);
+    web.endTextSelection();
+    EXPECT_FALSE(web.isSelectingText());
+    double curAfterRightDrag = std::atof(web.evalConsole("document.getElementById('vscrub').currentTime").c_str());
+    EXPECT_LE(curAfterRightDrag, dur);
+    EXPECT_TRUE(web.hasPlayingMedia());
+
+    // 4. Interactive scrub-bar drag FAR past left edge (vx = -500) -> clamps to 0.0 and resumes cleanly!
+    EXPECT_TRUE(web.handleClick(120, 130, vp, false));
+    web.updateTextSelection(-500, 130);
+    web.endTextSelection();
+    double curAfterLeftDrag = std::atof(web.evalConsole("document.getElementById('vscrub').currentTime").c_str());
+    EXPECT_GE(curAfterLeftDrag, 0.0);
+    EXPECT_LT(curAfterLeftDrag, 0.25);
+    EXPECT_TRUE(web.hasPlayingMedia());
+
+    // 5. Render after aggressive scrubbing & confirm video frame still paints cleanly (no error banner!)
+    web.poll();
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 12, 12, 244, 120, 220, 20, 20, 45) ||
+                hasRGBNear(qd, 12, 12, 244, 120, 20, 200, 40, 45));
+    web.stopAllMedia();
+}

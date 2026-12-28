@@ -1976,5 +1976,335 @@ TEST_F(DesktopOS755Fixture, EmbeddedMacWebUrlAndFindBarRangeHighlightDragShiftCo
     EXPECT_TRUE(desktop.webFindQuery().empty());
 }
 
+TEST_F(DesktopOS755Fixture, ModularControlStripUpwardPopupsAndLegacyQuickClicks) {
+    desktop.setHiResMode(true);
+    int sh = qd.screenHeight();
+
+    // 1. All 9 modular Control Strip tiles are visible by default
+    auto mods = desktop.visibleControlStripModuleIds();
+    ASSERT_EQ(mods.size(), 9u);
+    EXPECT_TRUE(desktop.isControlStripVisible());
+
+    // 2. Legacy quick-click coordinates preserved: Slot 0 toggles Color, Slot 2 opens Stickies, Slot 3 opens MacWeb
+    desktop.setColorMode(true);
+    desktop.onMouseDown(20, sh - 12, false, false, false);
+    desktop.onMouseUp(20, sh - 12);
+    EXPECT_FALSE(desktop.colorMode());
+    desktop.onMouseDown(20, sh - 12, false, false, false);
+    desktop.onMouseUp(20, sh - 12);
+    EXPECT_TRUE(desktop.colorMode());
+
+    // 3. Clicking csm_depth right '^' chevron opens upward Monitor Depth popup!
+    MacRect depthTile{};
+    ASSERT_TRUE(desktop.controlStripTileRect("csm_depth", depthTile));
+    desktop.onMouseDown(depthTile.right - 4, depthTile.top + 8, false, false, false);
+    desktop.onMouseUp(depthTile.right - 4, depthTile.top + 8);
+    EXPECT_GE(desktop.openControlStripModule(), 0);
+    MacRect depthPop = desktop.activeStripPopupRect();
+    EXPECT_FALSE(depthPop.empty());
+    EXPECT_LE(depthPop.bottom, sh - 24);
+    // Select item 1 ("Black & White (1-bit)")
+    desktop.onMouseDown(depthPop.left + 20, depthPop.top + 2 + 16 + 8, false, false, false);
+    desktop.onMouseUp(depthPop.left + 20, depthPop.top + 2 + 16 + 8);
+    EXPECT_FALSE(desktop.colorMode());
+    EXPECT_EQ(desktop.openControlStripModule(), -1);
+    desktop.setColorMode(true);
+
+    // 4. Sound module upward popup -> Mute (0) (item index 4)
+    MacRect soundTile{};
+    ASSERT_TRUE(desktop.controlStripTileRect("csm_sound", soundTile));
+    desktop.onMouseDown(soundTile.left + 12, soundTile.top + 8, false, false, false);
+    desktop.onMouseUp(soundTile.left + 12, soundTile.top + 8);
+    MacRect soundPop = desktop.activeStripPopupRect();
+    ASSERT_FALSE(soundPop.empty());
+    desktop.onMouseDown(soundPop.left + 20, soundPop.top + 2 + 4 * 16 + 8, false, false, false);
+    desktop.onMouseUp(soundPop.left + 20, soundPop.top + 2 + 4 * 16 + 8);
+    EXPECT_EQ(desktop.alertVolume(), 0);
+
+    // 5. AppleTalk module upward popup -> AppleTalk Inactive (item index 1)
+    EXPECT_TRUE(desktop.appleTalkActive());
+    MacRect atTile{};
+    ASSERT_TRUE(desktop.controlStripTileRect("csm_appletalk", atTile));
+    desktop.onMouseDown(atTile.left + 12, atTile.top + 8, false, false, false);
+    desktop.onMouseUp(atTile.left + 12, atTile.top + 8);
+    MacRect atPop = desktop.activeStripPopupRect();
+    ASSERT_FALSE(atPop.empty());
+    desktop.onMouseDown(atPop.left + 20, atPop.top + 2 + 16 + 8, false, false, false);
+    desktop.onMouseUp(atPop.left + 20, atPop.top + 2 + 16 + 8);
+    EXPECT_FALSE(desktop.appleTalkActive());
+
+    // 6. CPU Speed module upward popup -> Classic 16 MHz (item index 1)
+    desktop.setTurboSpeed(true);
+    MacRect cpuTile{};
+    ASSERT_TRUE(desktop.controlStripTileRect("csm_cpu", cpuTile));
+    desktop.onMouseDown(cpuTile.left + 12, cpuTile.top + 8, false, false, false);
+    desktop.onMouseUp(cpuTile.left + 12, cpuTile.top + 8);
+    MacRect cpuPop = desktop.activeStripPopupRect();
+    ASSERT_FALSE(cpuPop.empty());
+    desktop.onMouseDown(cpuPop.left + 20, cpuPop.top + 2 + 16 + 8, false, false, false);
+    desktop.onMouseUp(cpuPop.left + 20, cpuPop.top + 2 + 16 + 8);
+    EXPECT_FALSE(desktop.turboSpeed());
+
+    // 7. Arch module upward popup -> PowerPC Only (item index 1)
+    MacRect archTile{};
+    ASSERT_TRUE(desktop.controlStripTileRect("csm_arch", archTile));
+    desktop.onMouseDown(archTile.left + 12, archTile.top + 8, false, false, false);
+    desktop.onMouseUp(archTile.left + 12, archTile.top + 8);
+    MacRect archPop = desktop.activeStripPopupRect();
+    ASSERT_FALSE(archPop.empty());
+    desktop.onMouseDown(archPop.left + 20, archPop.top + 2 + 16 + 8, false, false, false);
+    desktop.onMouseUp(archPop.left + 20, archPop.top + 2 + 16 + 8);
+    EXPECT_EQ(desktop.archPref(), ArchPref::PPC);
+
+    // 8. Resolution module upward popup -> 1440 x 900 (item index 5) fires onRequestResolution!
+    int reqW = 0, reqH = 0;
+    desktop.onRequestResolution = [&](int w, int h) { reqW = w; reqH = h; };
+    MacRect resTile{};
+    ASSERT_TRUE(desktop.controlStripTileRect("csm_res", resTile));
+    desktop.onMouseDown(resTile.left + 12, resTile.top + 8, false, false, false);
+    desktop.onMouseUp(resTile.left + 12, resTile.top + 8);
+    MacRect resPop = desktop.activeStripPopupRect();
+    ASSERT_FALSE(resPop.empty());
+    desktop.onMouseDown(resPop.left + 20, resPop.top + 2 + 5 * 16 + 8, false, false, false);
+    desktop.onMouseUp(resPop.left + 20, resPop.top + 2 + 5 * 16 + 8);
+    EXPECT_EQ(reqW, 1440);
+    EXPECT_EQ(reqH, 900);
+    EXPECT_EQ(qd.screenWidth(), 1440);
+    EXPECT_EQ(qd.screenHeight(), 900);
+}
+
+TEST_F(DesktopOS755Fixture, ExtensionsManagerTogglesPresetsPersistenceAndSystemFolder) {
+    desktop.setHiResMode(true);
+
+    // 1. Open Extensions Manager via Apple Menu item 18 (15 regular items + 3 separators above index 18)
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    int extMgrY = 21 + 15 * 16 + 3 * 9 + 8;
+    desktop.onMouseDown(40, extMgrY, false, false, false);
+    desktop.onMouseUp(40, extMgrY);
+    const DeskWindow* em = desktop.activeWindow();
+    ASSERT_NE(em, nullptr);
+    ASSERT_EQ(em->kind, DeskWinKind::ExtensionsManager);
+    EXPECT_EQ(desktop.extensions().size(), 19u);
+
+    // 2. Disabling a Control Strip module immediately removes it from the bottom bar!
+    desktop.setExtensionEnabled("csm_appletalk", false);
+    auto mods = desktop.visibleControlStripModuleIds();
+    EXPECT_EQ(mods.size(), 8u);
+    EXPECT_EQ(std::find(mods.begin(), mods.end(), "csm_appletalk"), mods.end());
+    EXPECT_NE(desktop.serializeDisabledExtensions().find("csm_appletalk"), std::string::npos);
+
+    // 3. Click "Base Set" preset button (lx=180, ly=34) -> disables non-base items, keeps base items
+    desktop.onMouseDown(em->rect.left + 180, em->rect.top + 34, false, false, false);
+    desktop.onMouseUp(em->rect.left + 180, em->rect.top + 34);
+    EXPECT_TRUE(desktop.isExtensionEnabled("color_qd"));
+    EXPECT_TRUE(desktop.isExtensionEnabled("csm_depth"));
+    EXPECT_FALSE(desktop.isExtensionEnabled("quicktime"));
+    EXPECT_FALSE(desktop.isExtensionEnabled("csm_appletalk"));
+
+    // 4. Click "All Off" preset button (lx=256, ly=34) -> hides Control Strip completely!
+    desktop.onMouseDown(em->rect.left + 256, em->rect.top + 34, false, false, false);
+    desktop.onMouseUp(em->rect.left + 256, em->rect.top + 34);
+    EXPECT_FALSE(desktop.isControlStripVisible());
+    EXPECT_TRUE(desktop.visibleControlStripModuleIds().empty());
+
+    // 5. Click "Mac OS 7.5.5 All" preset button (lx=70, ly=34) -> restores all 19 extensions
+    desktop.onMouseDown(em->rect.left + 70, em->rect.top + 34, false, false, false);
+    desktop.onMouseUp(em->rect.left + 70, em->rect.top + 34);
+    EXPECT_TRUE(desktop.isControlStripVisible());
+    EXPECT_EQ(desktop.visibleControlStripModuleIds().size(), 9u);
+    EXPECT_TRUE(desktop.serializeDisabledExtensions().empty());
+
+    // 6. Clicking row 0 ("Color QuickDraw 32-Bit") in Extensions Manager toggles it off & back on
+    desktop.onMouseDown(em->rect.left + 14, em->rect.top + 74, false, false, false);
+    desktop.onMouseUp(em->rect.left + 14, em->rect.top + 74);
+    EXPECT_FALSE(desktop.isExtensionEnabled("color_qd"));
+    desktop.onMouseDown(em->rect.left + 14, em->rect.top + 74, false, false, false);
+    desktop.onMouseUp(em->rect.left + 14, em->rect.top + 74);
+    EXPECT_TRUE(desktop.isExtensionEnabled("color_qd"));
+
+    // 7. CSV persistence round-trip via applyDisabledExtensions / serializeDisabledExtensions
+    desktop.applyDisabledExtensions("quicktime, csm_cpu, csm_arch");
+    EXPECT_FALSE(desktop.isExtensionEnabled("quicktime"));
+    EXPECT_FALSE(desktop.isExtensionEnabled("csm_cpu"));
+    EXPECT_FALSE(desktop.isExtensionEnabled("csm_arch"));
+    EXPECT_EQ(desktop.visibleControlStripModuleIds().size(), 7u);
+    desktop.applyExtensionPreset(0);
+
+    // 8. System Folder exists on Macintosh HD and double-clicking its folders opens Extensions Manager & Control Panels!
+    desktop.onMouseDown(em->rect.left + 14, em->rect.top - 10, false, false, false); // Close Extensions Manager
+    desktop.onMouseUp(em->rect.left + 14, em->rect.top - 10);
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+    // Double-click System Folder (index 11 in HD icon view -> cols = (516-24)/92 = 5, row=2, col=1)
+    int cols = std::max(1, (hd->rect.width() - 24) / 92);
+    int sfCol = 11 % cols;
+    int sfRow = 11 / cols;
+    int sfX = hd->rect.left + 18 + sfCol * 92 + 30;
+    int sfY = hd->rect.top + 28 + sfRow * 64 + 16;
+    desktop.onMouseDown(sfX, sfY, false, false, true);
+    desktop.onMouseUp(sfX, sfY);
+    const DeskWindow* sf = desktop.activeWindow();
+    ASSERT_NE(sf, nullptr);
+    ASSERT_EQ(sf->kind, DeskWinKind::SystemFolder);
+
+    // Double-click "Extensions" folder inside System Folder (col=0, row=0 -> lx=70, ly=48)
+    desktop.onMouseDown(sf->rect.left + 70, sf->rect.top + 48, false, false, true);
+    desktop.onMouseUp(sf->rect.left + 70, sf->rect.top + 48);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::ExtensionsManager);
+}
+
+TEST_F(DesktopOS755Fixture, StartupExtensionIconParadeAndShiftExtensionsOffBoot) {
+    desktop.setHiResMode(true);
+
+    // 1. Animated boot with extensions enabled marches all 10 System Extension icons across bottom-left
+    desktop.reset(false, false);
+    EXPECT_TRUE(desktop.isBooting());
+    EXPECT_FALSE(desktop.extensionsOffBoot());
+    for (int i = 0; i < 24; ++i) desktop.tick(); // Happy Mac -> Welcome to Macintosh
+    EXPECT_TRUE(desktop.isBooting());
+
+    for (int i = 0; i < 20; ++i) desktop.tick();
+    EXPECT_GE(desktop.bootExtensionsShownCount(), 5);
+
+    for (int i = 0; i < 20; ++i) desktop.tick();
+    EXPECT_EQ(desktop.bootExtensionsShownCount(), 10);
+
+    for (int i = 0; i < 5; ++i) desktop.tick(); // Finish boot into Desktop
+    EXPECT_FALSE(desktop.isBooting());
+    EXPECT_TRUE(desktop.isControlStripVisible());
+
+    // 2. Booting with extensionsOff=true suppresses startup extension icons & Control Strip
+    desktop.reset(false, true);
+    EXPECT_TRUE(desktop.extensionsOffBoot());
+    for (int i = 0; i < 45; ++i) desktop.tick();
+    EXPECT_TRUE(desktop.isBooting());
+    EXPECT_EQ(desktop.bootExtensionsShownCount(), 0);
+    for (int i = 0; i < 30; ++i) desktop.tick();
+    EXPECT_FALSE(desktop.isBooting());
+    EXPECT_FALSE(desktop.isControlStripVisible());
+
+    // 3. Holding Shift during startup activates "Extensions Off" without skipping boot!
+    desktop.reset(false, false);
+    for (int i = 0; i < 10; ++i) desktop.tick();
+    desktop.onKeyDown(0, 0x38, true, false); // Shift key held during boot!
+    EXPECT_TRUE(desktop.isBooting());
+    EXPECT_TRUE(desktop.extensionsOffBoot());
+    for (int i = 0; i < 36; ++i) desktop.tick();
+    EXPECT_EQ(desktop.bootExtensionsShownCount(), 0);
+    for (int i = 0; i < 30; ++i) desktop.tick();
+    EXPECT_FALSE(desktop.isBooting());
+    EXPECT_FALSE(desktop.isControlStripVisible());
+}
+
+TEST_F(DesktopOS755Fixture, DynamicResolutionReflowAndImmersiveModeAppleMenu) {
+    desktop.setHiResMode(true);
+
+    // Open & zoom FinderHD, then dynamically reflow across 1440x900, 1920x1080, and 512x342!
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    // Click Zoom box on FinderHD title bar
+    desktop.onMouseDown(hd->rect.right - 14, hd->rect.top - 10, false, false, false);
+    desktop.onMouseUp(hd->rect.right - 14, hd->rect.top - 10);
+    ASSERT_TRUE(desktop.activeWindow()->zoomed);
+
+    desktop.applyDisplayResolution(1440, 900);
+    EXPECT_EQ(qd.screenWidth(), 1440);
+    EXPECT_EQ(qd.screenHeight(), 900);
+    // Desktop icons right-aligned at 1440x900
+    ASSERT_GE(desktop.desktopIcons().size(), 2u);
+    EXPECT_EQ(desktop.desktopIcons()[0].x, 1440 - 56);
+    EXPECT_EQ(desktop.desktopIcons()[1].x, 1440 - 56);
+    EXPECT_EQ(desktop.desktopIcons()[1].y, 900 - 60);
+    // Zoomed window reflowed cleanly to fill 1440x900
+    EXPECT_EQ(desktop.activeWindow()->rect.right, 1440 - 64);
+    EXPECT_EQ(desktop.activeWindow()->rect.bottom, 900 - 32);
+
+    desktop.applyDisplayResolution(1920, 1080);
+    EXPECT_EQ(qd.screenWidth(), 1920);
+    EXPECT_EQ(qd.screenHeight(), 1080);
+    EXPECT_EQ(desktop.desktopIcons()[0].x, 1920 - 56);
+    EXPECT_EQ(desktop.desktopIcons()[1].y, 1080 - 60);
+
+    // Shrink back to Classic 512x342 -> all windows stay cleanly inside bounds
+    desktop.applyDisplayResolution(512, 342);
+    EXPECT_EQ(qd.screenWidth(), 512);
+    EXPECT_EQ(qd.screenHeight(), 342);
+    EXPECT_LE(desktop.activeWindow()->rect.right, 512);
+    EXPECT_LE(desktop.activeWindow()->rect.bottom, 342);
+
+    // Immersive Mode toggling via setImmersiveMode, Apple Menu item 20, and 68k/PPC Toolbox callbacks!
+    std::vector<bool> requests;
+    desktop.onRequestImmersiveMode = [&](bool want) {
+        requests.push_back(want);
+        desktop.setImmersiveMode(want);
+    };
+
+    EXPECT_FALSE(desktop.isImmersiveMode());
+    // Apple Menu item 20 ("Enter Immersive Mode"): 16 regular items + 4 separators above index 20
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    int immItemY = 21 + 16 * 16 + 4 * 9 + 8;
+    desktop.onMouseDown(40, immItemY, false, false, false);
+    desktop.onMouseUp(40, immItemY);
+    ASSERT_EQ(requests.size(), 1u);
+    EXPECT_TRUE(requests[0]);
+    EXPECT_TRUE(desktop.isImmersiveMode());
+    EXPECT_TRUE(tb.isImmersiveMode());
+    EXPECT_TRUE(desktop.ppcToolbox().isImmersiveMode());
+
+    // Click Apple Menu item 20 again ("Exit Immersive Mode")
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    desktop.onMouseDown(40, immItemY, false, false, false);
+    desktop.onMouseUp(40, immItemY);
+    ASSERT_EQ(requests.size(), 2u);
+    EXPECT_FALSE(requests[1]);
+    EXPECT_FALSE(desktop.isImmersiveMode());
+    EXPECT_FALSE(tb.isImmersiveMode());
+    EXPECT_FALSE(desktop.ppcToolbox().isImmersiveMode());
+
+    // Verify 68k Toolbox & PowerPC Toolbox Exit Immersive callbacks route cleanly back to host!
+    desktop.setImmersiveMode(true);
+    ASSERT_TRUE(tb.onExitImmersive);
+    tb.onExitImmersive();
+    EXPECT_FALSE(desktop.isImmersiveMode());
+    ASSERT_EQ(requests.size(), 3u);
+    EXPECT_FALSE(requests[2]);
+
+    desktop.setImmersiveMode(true);
+    ASSERT_TRUE(desktop.ppcToolbox().onExitImmersive);
+    desktop.ppcToolbox().onExitImmersive();
+    EXPECT_FALSE(desktop.isImmersiveMode());
+    ASSERT_EQ(requests.size(), 4u);
+    EXPECT_FALSE(requests[3]);
+}
+
+TEST(EmulatorConfigOS755Test, DisplayResolutionImmersiveAndDisabledExtensionsRoundTrip) {
+    EmulatorConfig cfg;
+    cfg.display_width = 1440;
+    cfg.display_height = 900;
+    cfg.auto_fit_resolution = true;
+    cfg.immersive_mode = true;
+    cfg.disabled_extensions = "quicktime,csm_cpu,csm_arch";
+
+    std::string serialized = cfg.serialize();
+    EXPECT_NE(serialized.find("display_width = 1440"), std::string::npos);
+    EXPECT_NE(serialized.find("display_height = 900"), std::string::npos);
+    EXPECT_NE(serialized.find("auto_fit_resolution = true"), std::string::npos);
+    EXPECT_NE(serialized.find("immersive_mode = true"), std::string::npos);
+    EXPECT_NE(serialized.find("disabled_extensions = quicktime,csm_cpu,csm_arch"), std::string::npos);
+
+    EmulatorConfig loaded;
+    ASSERT_TRUE(loaded.parseString(serialized));
+    EXPECT_EQ(loaded.display_width, 1440);
+    EXPECT_EQ(loaded.display_height, 900);
+    EXPECT_TRUE(loaded.auto_fit_resolution);
+    EXPECT_TRUE(loaded.immersive_mode);
+    EXPECT_EQ(loaded.disabled_extensions, "quicktime,csm_cpu,csm_arch");
+}
+
 } // namespace
 } // namespace mac

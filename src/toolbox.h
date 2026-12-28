@@ -155,6 +155,8 @@ struct TrapLogEntry {
     uint16_t trap = 0;
     std::string name;
     std::string detail;
+    uint32_t count = 1;
+    uint64_t seq = 0;
 };
 
 class Toolbox {
@@ -221,6 +223,21 @@ public:
     uint32_t ticks() const { return ticks_; }
     bool beepRequested() { bool b = beepPending_; beepPending_ = false; return b; }
 
+    // Debugger "Break on Next Real Event" & idle-loop inspection hooks
+    void setBreakOnEvent(bool enabled) {
+        breakOnEvent_ = enabled;
+        if (!enabled) breakOnEventHit_ = false;
+    }
+    bool breakOnEvent() const { return breakOnEvent_; }
+    bool consumeBreakOnEventHit() {
+        bool hit = breakOnEventHit_;
+        breakOnEventHit_ = false;
+        return hit;
+    }
+    uint32_t lastActiveTrapPC() const { return lastActiveTrapPC_; }
+    uint16_t lastActiveTrapOp() const { return lastActiveTrapOp_; }
+    bool isIdleEventLoop() const { return idleYieldFrame_; }
+
     // Callback when an app calls _ExitToShell
     std::function<void()> onExitToShell;
 
@@ -234,6 +251,11 @@ public:
     // Host OS clipboard bridge callbacks (wired to SDL_GetClipboardText / SDL_SetClipboardText)
     std::function<std::string()> onGetClipboard;
     std::function<void(const std::string&)> onSetClipboard;
+
+    // Immersive fullscreen mode hook (adds "Exit Immersive Mode" to running 68k app's Apple Menu)
+    void setImmersiveMode(bool active) { immersiveMode_ = active; }
+    bool isImmersiveMode() const { return immersiveMode_; }
+    std::function<void()> onExitImmersive;
 
     std::string getHostClipboardText() const;
     void setHostClipboardText(const std::string& text);
@@ -307,6 +329,7 @@ private:
     bool turboSpeed_ = false;
     bool force640x480_ = false;
     bool colorQD640Active_ = false;
+    bool immersiveMode_ = false;
     int consecutiveNullEvents_ = 0;
     int consecutiveTickPolls_ = 0;
     bool idleYieldFrame_ = false;
@@ -415,6 +438,7 @@ private:
         bool hasSavedSubPixels = false;
         MacRect savedSubRect{};
         std::vector<uint8_t> savedSubVram;
+        int16_t exitImmersiveItem = 0;
     };
     MenuTrackState menuTrack_{};
     struct ControlTrackState {
@@ -705,11 +729,18 @@ private:
     struct RawTrapLogEntry {
         uint32_t pc = 0;
         uint16_t trap = 0;
+        uint32_t count = 1;
+        uint64_t seq = 0;
     };
     static constexpr size_t kTrapLogCap = 200;
     std::array<RawTrapLogEntry, kTrapLogCap> rawTrapLog_{};
     size_t rawTrapHead_ = 0;
     size_t rawTrapCount_ = 0;
+    uint64_t trapSeq_ = 0;
+    uint32_t lastActiveTrapPC_ = 0;
+    uint16_t lastActiveTrapOp_ = 0;
+    bool breakOnEvent_ = false;
+    bool breakOnEventHit_ = false;
     mutable std::deque<TrapLogEntry> trapLogCache_;
     mutable bool trapLogDirty_ = true;
 
@@ -813,8 +844,35 @@ private:
     bool handleControlDialogTrap(uint16_t op);
     bool handleUtilityTrap(uint16_t op);
 
+    // Drag Manager (_DragDispatch / 0xABED) state
+    struct DragFlavorData {
+        uint32_t flavorType = 0;
+        uint32_t flags = 0;
+        std::vector<uint8_t> data;
+    };
+    struct DragItemRecord {
+        uint32_t itemRef = 0;
+        MacRect bounds{};
+        std::vector<DragFlavorData> flavors;
+    };
+    struct DragSessionRecord {
+        uint32_t id = 0;
+        uint32_t attrs = 0;
+        MacPoint mousePt{};
+        std::vector<DragItemRecord> items;
+    };
+    std::unordered_map<uint32_t, DragSessionRecord> dragSessions_;
+    uint32_t nextDragRef_ = 0x00400001u;
+    uint32_t intl0Handle_ = 0;
+
+    bool isAppleMenu(const HLEMenu& m) const;
+    HLEMenu effectiveMenuForDisplay(const HLEMenu& m) const;
+
     // Specialized dispatcher helpers
     bool handleAliasDispatch();
+    bool handleDisplayDispatch();
+    bool handleDragDispatch();
+    bool handlePack6Intl();
     bool handlePack0ListMgr();
     bool handlePrGlue();
     bool handleComponentDispatch();

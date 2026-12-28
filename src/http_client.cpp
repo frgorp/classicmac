@@ -510,7 +510,8 @@ static std::string encodeUrlSpaces(const std::string& url) {
 std::string HttpClient::resolveUrl(const std::string& baseUrl, const std::string& rawHref) {
     std::string href = trimWS(rawHref);
     if (href.empty()) return baseUrl;
-    if (href.rfind("data:", 0) == 0 || href.rfind("about:", 0) == 0 || href.rfind("javascript:", 0) == 0) {
+    if (href.rfind("data:", 0) == 0 || href.rfind("blob:", 0) == 0 ||
+        href.rfind("about:", 0) == 0 || href.rfind("javascript:", 0) == 0) {
         return href;
     }
     if (href.rfind("http://", 0) == 0 || href.rfind("https://", 0) == 0) {

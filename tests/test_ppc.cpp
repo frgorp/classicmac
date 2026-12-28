@@ -3758,5 +3758,204 @@ TEST(PPCToolboxTest, PPCAliasManagerAndNavigationServices) {
     EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("NavUnload"), nullptr, 0)), 0);
 }
 
+TEST(PPCToolboxTest, PPCImmersiveAppleMenuExitDisplayManagerAndControlStrip) {
+    // 1. Control Strip Manager + Display Manager + Gestalt selectors at widescreen 1440x900
+    {
+        Memory mem;
+        PPCCPU cpu(mem);
+        QuickDraw qd(mem);
+        qd.setColorMode(true);
+        qd.setDisplayMode(1440, 900, 1);
+        PPCToolbox tb(mem, cpu, qd);
+        cpu.setImportHandler([&](PPCCPU&, uint32_t id) { tb.handleImportCall(id); });
+
+        auto stub = [&](const char* sym) {
+            uint32_t tv = 0;
+            tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+            return tv;
+        };
+
+        // Control Strip Manager
+        EXPECT_EQ(cpu.callTVector(stub("SBIsControlStripVisible"), nullptr, 0), 1u);
+        uint32_t hideArg[1] = {0u};
+        cpu.callTVector(stub("SBShowHideControlStrip"), hideArg, 1);
+        EXPECT_EQ(cpu.callTVector(stub("SBIsControlStripVisible"), nullptr, 0), 0u);
+        EXPECT_FALSE(tb.isControlStripVisible());
+        uint32_t showArg[1] = {1u};
+        cpu.callTVector(stub("SBShowHideControlStrip"), showArg, 1);
+        EXPECT_EQ(cpu.callTVector(stub("SBIsControlStripVisible"), nullptr, 0), 1u);
+
+        uint32_t modPtr = mem.newPtr(4, true), keyPtr = mem.newPtr(4, true);
+        uint32_t hkArgs[2] = {modPtr, keyPtr};
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("SBGetShowHideHotKey"), hkArgs, 2)), 0);
+        EXPECT_EQ(mem.read16(modPtr), 0x1100u);
+        EXPECT_EQ(mem.read8(keyPtr), 0x01u);
+
+        // Display Manager
+        uint32_t firstArgs[1] = {1u};
+        uint32_t mainGD = cpu.callTVector(stub("DMGetFirstScreenDevice"), firstArgs, 1);
+        ASSERT_NE(mainGD, 0u);
+        uint32_t nextArgs[2] = {mainGD, 1u};
+        EXPECT_EQ(cpu.callTVector(stub("DMGetNextScreenDevice"), nextArgs, 2), 0u);
+
+        uint32_t swInfo = mem.newPtr(32, true);
+        uint32_t dmArgs[2] = {mainGD, swInfo};
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("DMGetDisplayMode"), dmArgs, 2)), 0);
+        EXPECT_EQ(mem.read16(swInfo + 0u), 0x0085u); // 32-bit Color QD desktop mode
+        EXPECT_EQ(mem.read32(swInfo + 2u), (1440u << 16) | 900u);
+
+        uint32_t outGdPtr = mem.newPtr(4, true), outIdPtr = mem.newPtr(4, true);
+        uint32_t byId1[3] = {1u, outGdPtr, 0u};
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("DMGetGDeviceByDisplayID"), byId1, 3)), 0);
+        EXPECT_EQ(mem.read32(outGdPtr), mainGD);
+
+        uint32_t byIdBad[3] = {99u, outGdPtr, 0u};
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("DMGetGDeviceByDisplayID"), byIdBad, 3)), -6220);
+
+        uint32_t byIdFailMain[3] = {99u, outGdPtr, 1u};
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("DMGetGDeviceByDisplayID"), byIdFailMain, 3)), 0);
+        EXPECT_EQ(mem.read32(outGdPtr), mainGD);
+
+        uint32_t idByGd[3] = {mainGD, outIdPtr, 0u};
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("DMGetDisplayIDByGDevice"), idByGd, 3)), 0);
+        EXPECT_EQ(mem.read32(outIdPtr), 1u);
+
+        // Gestalt selectors for Extensions / Control Strip / Display Manager
+        uint32_t gOut = mem.newPtr(4, true);
+        uint32_t gSdev[2] = {fourCC("sdev"), gOut};
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("Gestalt"), gSdev, 2)), 0);
+        EXPECT_EQ(mem.read32(gOut), 1u);
+        uint32_t gDply[2] = {fourCC("dply"), gOut};
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("Gestalt"), gDply, 2)), 0);
+        EXPECT_EQ(mem.read32(gOut), 0x00000200u);
+        uint32_t gExmn[2] = {fourCC("exmn"), gOut};
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("Gestalt"), gExmn, 2)), 0);
+        EXPECT_EQ(mem.read32(gOut), 1u);
+    }
+
+    // 2. Widescreen 1440x900 MacWeb (PPC) + Apple Menu "Exit Immersive Mode" callback!
+    {
+        std::vector<uint8_t> dataFork;
+        ResourceFork rsrc;
+        ASSERT_TRUE(buildMacWebPPCApp(dataFork, rsrc));
+
+        Memory mem;
+        PPCCPU cpu(mem);
+        QuickDraw qd(mem);
+        qd.setColorMode(true);
+        qd.setDisplayMode(1440, 900, 1);
+        WebEngine web(qd);
+        PPCToolbox tb(mem, cpu, qd);
+        tb.setWebEngine(&web);
+
+        bool exitImmersiveCalled = false;
+        tb.setImmersiveMode(true);
+        EXPECT_TRUE(tb.isImmersiveMode());
+        tb.onExitImmersive = [&]() { exitImmersiveCalled = true; };
+
+        std::string err;
+        ASSERT_TRUE(tb.launchApplication("MacWeb (PPC)", dataFork, rsrc, err)) << err;
+        EXPECT_TRUE(tb.isImmersiveMode()); // Preserved across launchApplication/reset!
+        for (int i = 0; i < 4; ++i) tb.tickFrame(300000u);
+
+        // Verify MacWeb (PPC) automatically adapted to full widescreen 1440x900!
+        EXPECT_EQ(mem.screenWidth(), 1440u);
+        EXPECT_EQ(mem.screenHeight(), 900u);
+        uint32_t winPtr = mem.read32(lm::WindowList);
+        ASSERT_NE(winPtr, 0u);
+        MacRect cont = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118u)) + 2u);
+        EXPECT_EQ(cont.width(), 1408); // 1440 - 32
+        EXPECT_EQ(cont.height(), 846); // 900 - 54
+
+        // Click Apple Menu (x=14, y=10), hover injected item 3 ("Exit Immersive Mode" at y=62), release!
+        tb.postMouseDown(14, 10);
+        tb.tickFrame(300000u);
+        tb.postMouseMove(28, 62, true); // Row 0: About (22..38), Row 1: '-' (38..54), Row 2: Exit Immersive (54..70)
+        tb.tickFrame(300000u);
+        tb.postMouseUp(28, 62);
+        tb.tickFrame(300000u);
+        EXPECT_TRUE(exitImmersiveCalled);
+        EXPECT_TRUE(tb.isAppRunning());
+        EXPECT_FALSE(tb.isAppCrashed());
+
+        // When NOT in immersive mode, clicking y=62 under Apple menu must NOT fire onExitImmersive!
+        exitImmersiveCalled = false;
+        tb.setImmersiveMode(false);
+        tb.postMouseDown(14, 10);
+        tb.tickFrame(300000u);
+        tb.postMouseMove(28, 62, true);
+        tb.tickFrame(300000u);
+        tb.postMouseUp(28, 62);
+        tb.tickFrame(300000u);
+        EXPECT_FALSE(exitImmersiveCalled);
+    }
+}
+
+TEST(PPCToolboxTest, PPCCFMCallLogDeduplicationAndBreakOnEvent) {
+    std::vector<uint8_t> dataFork;
+    ResourceFork rsrc;
+    ASSERT_TRUE(buildMacWebPPCApp(dataFork, rsrc));
+
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setHiResMode(true);
+    WebEngine web(qd);
+    PPCToolbox tb(mem, cpu, qd);
+    tb.setWebEngine(&web);
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("MacWeb (PPC)", dataFork, rsrc, err)) << err;
+    for (int i = 0; i < 4; ++i) tb.tickFrame(300000u);
+
+    // 1. Pump 40 idle frames: WaitNextEvent <-> WebPoll alternating loop MUST deduplicate in place
+    //    with live (xN) counters instead of flooding kCallLogCap and wiping out real startup/render calls!
+    for (int i = 0; i < 40; ++i) tb.tickFrame(200000u);
+    EXPECT_TRUE(tb.isIdleInEventLoop());
+    const auto& log = tb.callLog();
+    ASSERT_FALSE(log.empty());
+    EXPECT_LE(log.size(), PPCToolbox::kCallLogCap);
+
+    bool foundRealWebRender = false;
+    uint32_t wneCount = 0u, wpCount = 0u;
+    for (const auto& e : log) {
+        if (e.symbol == "WebRender") foundRealWebRender = true;
+        if (e.symbol == "WaitNextEvent" && e.idle && e.count > wneCount) wneCount = e.count;
+        if (e.symbol == "WebPoll"       && e.idle && e.count > wpCount)  wpCount  = e.count;
+    }
+    EXPECT_TRUE(foundRealWebRender); // Real non-idle calls stayed visible!
+    EXPECT_GE(wneCount, 30u);        // Live xN idle repeat counter ticked cleanly!
+    EXPECT_GE(wpCount,  30u);
+
+    // 2. Arm Break on Event: idle frames do NOT trip it, real keyDown IMMEDIATELY trips it & yields
+    //    right at the live event handler (NOT inside a synthetic CFM stub)!
+    tb.setBreakOnEvent(true);
+    EXPECT_TRUE(tb.breakOnEvent());
+    tb.tickFrame(200000u);
+    EXPECT_FALSE(tb.consumeBreakOnEventHit());
+
+    tb.postKeyDown('h', 0x04, 0u);
+    tb.tickFrame(200000u);
+    EXPECT_TRUE(tb.consumeBreakOnEventHit());
+    EXPECT_FALSE(tb.consumeBreakOnEventHit()); // Consumed cleanly
+    EXPECT_FALSE(tb.isIdleInEventLoop());
+    // PC returned cleanly out of WaitNextEvent stub to real app code with r3 == 1 (got event)!
+    EXPECT_NE(mem.read32(cpu.pc), 0x4E800020u); // Not stuck on stub blr
+    EXPECT_EQ(cpu.gpr[3], 1u);
+
+    // Stepping from the break point advances live PC through the event handler!
+    uint32_t breakPc = cpu.pc;
+    EXPECT_EQ(cpu.step(), 1u);
+    EXPECT_NE(cpu.pc, breakPc);
+
+    // Disarm and resume cleanly
+    tb.setBreakOnEvent(false);
+    EXPECT_FALSE(tb.breakOnEvent());
+    for (int i = 0; i < 3; ++i) tb.tickFrame(300000u);
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+}
+
 } // namespace
 } // namespace mac

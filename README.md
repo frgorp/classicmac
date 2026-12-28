@@ -8,9 +8,17 @@ Just build and run `./classicmac` (Linux) or `classicmac.exe` (Windows x64) to b
 
 ## Screenshots
 
-| Mac OS 7.5.5 Startup | Mac OS 7.5.5 Hi-Res Desktop (`1024×684` Daily Driver) |
+| Mac OS 7.5.5 Startup Extension Parade (`Shift` = Extensions Off) | Widescreen `1440×900` Desktop, Extensions Manager & Control Strip |
 | :---: | :---: |
-| ![Mac OS 7.5.5 Boot](docs/screenshots/boot_os755.png) | ![Mac OS 7.5.5 Hi-Res Desktop](docs/screenshots/desktop_hires_1024x684.png) |
+| ![Mac OS 7.5.5 Boot Extensions](docs/screenshots/os755_boot_extensions.png) | ![Extensions Manager & Modular Control Strip](docs/screenshots/os755_extensions_control_strip.png) |
+
+| Edge-to-Edge `1440×900` Immersive Mode (` → Exit Immersive Mode`) | `1280×800` Desktop with ` → Extensions Manager` & Immersive Exit |
+| :---: | :---: |
+| ![Immersive MacWeb PPC 1440x900](docs/screenshots/macweb_ppc_1440x900_immersive.png) | ![Immersive Apple Menu](docs/screenshots/os755_immersive_apple_menu.png) |
+
+| CSS3 `backdrop-filter: blur()`, `mix-blend-mode`, `Blob`/`ObjectURL` & Media API | Mac OS 7.5.5 Hi-Res Desktop (`1024×684` Daily Driver) |
+| :---: | :---: |
+| ![MacWeb Sprint 7 Standards](docs/screenshots/macweb_standards_sprint7.png) | ![Mac OS 7.5.5 Hi-Res Desktop](docs/screenshots/desktop_hires_1024x684.png) |
 
 | Key Caps, Alarm Clock, 3-Tab Control Panels & Text Highlighting | Scrapbook, Recent Apps Submenu, Finder Tree & Sound Controls |
 | :---: | :---: |
@@ -90,17 +98,21 @@ ClassicMac uses **clean-room High-Level Emulation (HLE)** for both Motorola 68k 
 
 - **Zero ROM / Zero Setup**: Launch straight into Mac OS 7.5.5, or pass `--open <archive-or-disk>` to boot directly into a classic Mac app.
 - **MacWeb Modern Retro Browser (`litehtml` + `QuickJS-ng` + TrueType/MacRoman Fonts)**:
-  - Renders modern HTTPS pages (Macintosh Repository in authentic Classic Mac mode, Wikipedia, Google, Hacker News, Wikimedia video) with TrueType anti-aliased fonts (`stb_truetype`) + full MacRoman bitmap fallback, inline SVG (`<radialGradient>`, `<clipPath>`, `<use>`, `<text>`), HTML5 `<canvas>` 2D (`createLinearGradient`, `drawImage`, `toDataURL`), `<iframe>`, `<dialog>`, `<datalist>`, `contenteditable`, CSS `min()`/`max()`/`clamp()`, `aspect-ratio`, `position: fixed`/`sticky`, `filter`, `clip-path`, `box-shadow: inset`, interactive text highlighting & copy, Find-in-Page (`Ctrl+F`/`Cmd+F`), Chrome-style **DevTools (`F12` / `about:console`)**, RFC 6265 cookies, and live `QuickJS-ng` DOM scripting (`URL`, `DOMParser`, `CustomEvent`, `fetch`, `localStorage`, `MutationObserver`, `ResizeObserver`, `structuredClone`).
-  - Available **OS-Embedded (`MacWeb 7.5`)**, as a **Native 68000 App (`MacWeb (68k)`)**, as a **Native PowerPC App (`MacWeb (PPC)`)**, and as a **Standalone Browser (`browser/`)** cross-compiled for **Linux x64**, **Windows x64**, **Motorola m68k**, **PowerPC 32-bit BE**, and **real Classic Mac OS (`MACWEB_REAL_MACOS=1`)**.
-- **Authentic Mac OS 7.5.5 Desktop & Desk Accessories**:
-  - Live dotted gray XOR window drag outlines, grow boxes, marquee rubber-band multi-select (`Shift+Click`), List View subfolder disclosure triangles, Get Info (`Cmd+I`), 7-color Labels, Duplicate (`Cmd+D`), italic Aliases (`Cmd+M`), Find File (`Cmd+F`), Balloon Help, Application Menu, Recent Apps/Docs submenus, **Chooser**, **Scrapbook**, **Key Caps**, **Alarm Clock**, 6-color **Stickies**, **SimpleText**, **Note Pad**, and 3-tab **Control Panels** (`General`, `Monitors & Sound`, `Memory`).
+  - Renders modern HTTPS pages (Macintosh Repository in authentic Classic Mac mode, Wikipedia, Google, Hacker News, Wikimedia video) with TrueType anti-aliased fonts (`stb_truetype`) + full MacRoman bitmap fallback, inline SVG (`<radialGradient>`, `<clipPath>`, `<use>`, `<text>`), HTML5 `<canvas>` 2D (`createLinearGradient`, `drawImage`, `toDataURL`), zero-bloat `<video>`/`<audio>` playback with interactive scrub-bar dragging & `HTMLMediaElement` JS API, `<iframe>`, `<dialog>`, `<datalist>`, `contenteditable`, CSS Custom Properties (`var()`), `grid-template-areas`, `backdrop-filter: blur()`, `mix-blend-mode`, `font-variant: small-caps`, `min()`/`max()`/`clamp()`, `aspect-ratio`, `position: fixed`/`sticky`, `filter`, `clip-path`, `box-shadow: inset`, interactive text & input highlighting, Find-in-Page (`Ctrl+F`/`Cmd+F`), Chrome-style **DevTools (`F12` / `about:console`)**, RFC 6265 cookies, and live `QuickJS-ng` DOM scripting (`Blob`, `File`, `FileReader`, `URL.createObjectURL`, `URL`, `DOMParser`, `CustomEvent`, `fetch`, `localStorage`, `requestAnimationFrame`, `MutationObserver`, `ResizeObserver`, `IntersectionObserver`, `structuredClone`).
+  - Available **OS-Embedded (`MacWeb 7.5`)**, as a **Native 68000 App (`MacWeb (68k)`)**, as a **Native PowerPC App (`MacWeb (PPC)`)**, and as a **Standalone Browser (`browser/`)** cross-compiled for **Linux x64**, **Windows x64**, **Motorola m68k**, **PowerPC 32-bit BE**, and **real Classic Mac OS (`MACWEB_REAL_MACOS=1`, with Zoom `Cmd+`/`-`/`0`, live Bookmarks, UA Switcher, and `File → Save Page As HTML...`)**.
+- **Authentic Mac OS 7.5.5 Desktop, Extensions Manager & Modular Control Strip**:
+  - **Extensions Manager** (` → Extensions Manager` & `Macintosh HD → System Folder`) managing 19 authentic Mac OS 7.5.5 System Extensions & Control Strip Modules (`Mac OS 7.5.5 All`, `Base Set`, `All Off`, persisted in `classicmac.ini`), complete with the iconic **Startup Extension Icon Parade** (hold `Shift` at boot for *"Extensions Off"*).
+  - **Modular Bottom Control Strip** with authentic upward System 7.5.5 popup menus (`Color Depth`, `Sound Volume`, `Stickies`, `MacWeb`, `Resolution`, `AppleTalk`, `CPU Speed`, `Architecture`, `Extensions`) and collapse/expand tab.
+  - Live dotted gray XOR window drag outlines, grow boxes, marquee rubber-band multi-select (`Shift+Click`), List View subfolder disclosure triangles, Get Info (`Cmd+I`), 7-color Labels, Duplicate (`Cmd+D`), italic Aliases (`Cmd+M`), `View → Clean Up by Name`, Find File (`Cmd+F`), Balloon Help, Application Menu, Recent Apps/Docs submenus, **Chooser**, **Scrapbook**, **Key Caps**, **Alarm Clock**, 6-color **Stickies**, **SimpleText**, **Note Pad**, live 8×8 Desktop Pattern Editor, authentic Shut Down screen, and 3-tab **Control Panels** (`General`, `Monitors & Sound`, `Memory`).
 - **Archive & Disk Loader**: Drag-and-drop or `--open` `.sit` (StuffIt 1–5), `.sea`, `.hqx` (BinHex), `.bin` (MacBinary), `.dsk`/`.img`/`.hfv` (HFS/MFS/DC42), and `.rsrc`, plus `--shared-dir` for persistent host folder volumes.
-- **High-Resolution Daily-Driver Mode (`1024×684`) & Mac II `640×480` 256-Color Mode**:
-  - Automatic mode selection (`1024×684` Hi-Res desktop, `640×480×8` Color QuickDraw for color apps, or `512×342` classic fallback), live Color/Monochrome toggle (`Ctrl+M`), and persistent full-speed Turbo vs vintage 16 MHz Classic Speed modes (`classicmac.ini`).
+- **Arbitrary Dynamic Resolution (up to 4K `3840×2160`) & Fullscreen Immersive Mode**:
+  - Switch seamlessly via `View → Display Resolution` (`Auto-Fit Window`, `512×342` .. `2560×1440`), the Control Strip `Res` popup, or `--res WxH` / `--auto-res`.
+  - **Fullscreen Immersive Mode** (`View → Immersive Mode`, `Ctrl+Shift+F`, `--immersive`, or Control Strip `Res → Enter Immersive Mode`) hides the host menu bar, status bar, and bezel for edge-to-edge Classic Mac immersion — and dynamically injects **` → Exit Immersive Mode`** into the Apple Menu on the desktop and inside every running 68k or PowerPC application.
+  - Automatic `640×480×8` Color QuickDraw for color apps, live Color/Monochrome toggle (`Ctrl+M`), and persistent full-speed Turbo vs vintage 16 MHz Classic Speed modes (`classicmac.ini`).
 - **Hardware-Accelerated OpenGL Shader Pipeline (`Ctrl+G`)**:
   - 7 stackable GLSL CRT/phosphor shader modifiers + custom `.frag` loading (`shaders/example_night_phosphor.frag`).
 - **Multi-Viewport Dual-CPU Debugger, Browser DevTools & Hex Memory Inspector (Dear ImGui Docking)**:
-  - **68000 & PowerPC G3/604 Debugger (`Ctrl+D` / `Ctrl+P`)**: Tabbed 68k + PowerPC debugger with editable 32 GPRs & 32 FPRs, decoded `CR0..7`/`XER`/`LR`/`CTR`/`FPSCR`/`MSR`, live MIPS & `insns/f`, live disassembly with CFM import annotations & clickable PC breakpoints, zero-overhead 32-bit **Data Watchpoints**, `r1` call stack backchain, Jump-to-Memory buttons, and `F5`/`F8`/`Shift+F8`/`F10`/`F11` stepping.
+  - **68000 & PowerPC G3/604 Debugger (`Ctrl+D` / `Ctrl+P`)**: Tabbed 68k + PowerPC debugger with editable 32 GPRs & 32 FPRs (with amber register-change diff highlights), decoded `CR0..7`/`XER`/`LR`/`CTR`/`FPSCR`/`MSR`, live MIPS & `insns/f` for both CPUs, live disassembly with CFM import annotations & clickable PC breakpoints, **`Break on Event`** checkboxes (auto-pauses on the next click/keypress right at the guest's event handler), deduplicated `(xN)` live 68k Trap Log & 128-entry PowerPC **`CFM Calls`** log, `A6`/`A7` (68k) & `r1` (PPC) Call Stacks, zero-overhead 32-bit **Data Watchpoints**, Jump-to-Memory buttons, and `F5`/`F8`/`Shift+F8`/`F10`/`F11` stepping.
   - **Main Memory Inspector (`Ctrl+E`)**: Live hex/ASCII viewer, search, and live memory editor across RAM/VRAM/ROM.
   - **Browser DevTools (`F12`)**: Live Console JS REPL, Network inspector, and Elements DOM tree viewer.
 
@@ -112,7 +124,7 @@ Dependencies (`SDL2`, `Dear ImGui`, `GoogleTest`, `litehtml`, `QuickJS-ng`) are 
 
 ```bash
 make linux             # -> build-linux/classicmac (Linux x64)
-make test              # -> builds & runs all 227+ GoogleTest unit & emulator tests
+make test              # -> builds & runs all 242 GoogleTest unit & emulator tests
 make win64             # -> build-win64/classicmac.exe (static MinGW-w64 x64 binary)
 make macweb-linux      # -> build-macweb-linux/macweb (Standalone TLS browser)
 make macweb-proxy      # -> build-macweb-proxy/macweb (Companion proxy browser)
@@ -142,6 +154,8 @@ CLI options:
 - `--fast-boot` — skip the startup animation
 - `--color` / `--mono` — start in Color QuickDraw (default) or 1-bit Monochrome mode
 - `--hires` / `--classic-res` — start in `1024×684` High-Resolution mode (default) or classic `512×342`
+- `--res <WxH>` / `--auto-res` — set an arbitrary display resolution (up to `3840×2160`) or automatically fit the host window
+- `--immersive` — start in Fullscreen Immersive Mode (exit anytime via ` → Exit Immersive Mode` or `Ctrl+Shift+F`)
 - `--shared-dir <folder>` — mount a host directory as a persistent Classic Mac volume
 - `--config <classicmac.ini>` — load/save emulator settings from a custom INI file
 - `--crt` / `--shader <file.frag>` / `--scanlines` / `--no-bezel` / `--scale <1|2|3>` / `--mute`

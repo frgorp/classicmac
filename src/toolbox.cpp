@@ -34,6 +34,7 @@ void Toolbox::reset() {
     appRunning_ = false;
     appCrashed_ = false;
     crashDialogDrawn_ = false;
+    breakOnEventHit_ = false;
     appHasHiResHeader_ = false;
     savedDesktopHiRes_ = false;
     resolutionFallbackActive_ = false;
@@ -102,6 +103,9 @@ void Toolbox::reset() {
     nmQueue_.clear();
     lastNotificationText_.clear();
     colorPicker_ = {};
+    dragSessions_.clear();
+    nextDragRef_ = 0x00400001u;
+    intl0Handle_ = 0;
     classicGrafPorts_.clear();
     menuTrack_ = {};
     growTrack_ = {};
@@ -147,6 +151,7 @@ void Toolbox::reset() {
     pendingLoadSeg_ = {};
     events_.clear();
     clearTrapLog();
+    breakOnEventHit_ = false;
     qdGlobalsPtr_ = 0;
     currentPort_ = 0;
     screenPort_ = 0;
@@ -201,6 +206,7 @@ void Toolbox::stopApplication() {
     appRunning_ = false;
     appCrashed_ = false;
     crashDialogDrawn_ = false;
+    breakOnEventHit_ = false;
     appHasHiResHeader_ = false;
     resolutionFallbackActive_ = false;
     colorQD640Active_ = false;
@@ -262,6 +268,9 @@ void Toolbox::stopApplication() {
     nmQueue_.clear();
     lastNotificationText_.clear();
     colorPicker_ = {};
+    dragSessions_.clear();
+    nextDragRef_ = 0x00400001u;
+    intl0Handle_ = 0;
     classicGrafPorts_.clear();
     menuTrack_ = {};
     growTrack_ = {};
@@ -339,7 +348,11 @@ const std::deque<TrapLogEntry>& Toolbox::trapLog() const {
         size_t start = (rawTrapCount_ < kTrapLogCap) ? 0 : rawTrapHead_;
         for (size_t i = 0; i < rawTrapCount_; ++i) {
             const auto& r = rawTrapLog_[(start + i) % kTrapLogCap];
-            trapLogCache_.push_back({r.pc, r.trap, trapName(r.trap), {}});
+            std::string detail;
+            if (r.count > 1u) {
+                detail = "(x" + std::to_string(r.count) + ")";
+            }
+            trapLogCache_.push_back({r.pc, r.trap, trapName(r.trap), std::move(detail), r.count, r.seq});
         }
         trapLogDirty_ = false;
     }
@@ -349,6 +362,9 @@ const std::deque<TrapLogEntry>& Toolbox::trapLog() const {
 void Toolbox::clearTrapLog() {
     rawTrapHead_ = 0;
     rawTrapCount_ = 0;
+    trapSeq_ = 0;
+    lastActiveTrapPC_ = 0;
+    lastActiveTrapOp_ = 0;
     trapLogCache_.clear();
     trapLogDirty_ = false;
 }
@@ -418,6 +434,7 @@ const char* Toolbox::trapName(uint16_t op) {
             case 0xA04A: return "_HNoPurge";
             case 0xA04C: return "_CompactMem";
             case 0xA04D: return "_PurgeMem";
+            case 0xA050: return "_RelString";
             case 0xA051: return "_ReadXPRam";
             case 0xA052: return "_WriteXPRam";
             case 0xA054: return "_UprString";
@@ -907,6 +924,9 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA94B: return "_PlotIcon";
         case 0xA94C: return "_FlashMenuBar";
         case 0xA952: return "_DeleteMenuItem";
+        case 0xA9ED: return "_Pack6 (IntlUtils)";
+        case 0xABEB: return "_DisplayDispatch";
+        case 0xABED: return "_DragDispatch";
         default:     return "_UnknownTrap";
     }
 }
@@ -1111,6 +1131,7 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     sane_.reset();
     colorQD_.reset();
     clearTrapLog();
+    breakOnEventHit_ = false;
     resLoadEnabled_ = true;
     mem_.write8(0x0A5Eu, 0xFFu); // ResLoad = true
     hasCustomCursor_ = false;
@@ -2384,15 +2405,37 @@ uint32_t Toolbox::romTrampolineForTrap(uint16_t fullOp) {
 }
 
 void Toolbox::handleTrap(uint16_t op) {
-    // Zero-allocation POD ring buffer for live 68000 debugger (deduplicate idle _ModalDialog re-polls)
+    // Zero-allocation POD ring buffer for live 68000 debugger:
+    // Deduplicate consecutive idle event-loop polling traps (including short multi-trap idle cycles
+    // like _GetNextEvent + _WebPoll or _SystemTask + _GetNextEvent + _TickCount) with a live (xN) counter
+    // so real traps stay visible and the debugger visibly ticks at 60 Hz!
     uint32_t trapPC = (cpu_.pc - 2) & 0x00FFFFFFu;
-    bool dupModal = false;
-    if (op == 0xA991 && rawTrapCount_ > 0) {
-        const auto& prev = rawTrapLog_[(rawTrapHead_ + kTrapLogCap - 1) % kTrapLogCap];
-        dupModal = (prev.trap == 0xA991 && prev.pc == trapPC);
+    auto isIdlePollTrap = [](uint16_t t) -> bool {
+        return t == 0xA970u || t == 0xA860u || t == 0xA971u ||
+               t == 0xA975u || t == 0xA9B4u || t == 0xAE08u || t == 0xA991u;
+    };
+    const bool idleTrap = isIdlePollTrap(op);
+    if (!idleTrap) {
+        lastActiveTrapPC_ = trapPC;
+        lastActiveTrapOp_ = op;
     }
-    if (!dupModal) {
-        rawTrapLog_[rawTrapHead_] = {trapPC, op};
+    bool mergedIdle = false;
+    if (idleTrap && rawTrapCount_ > 0) {
+        size_t scanLim = std::min<size_t>(rawTrapCount_, 4u);
+        for (size_t back = 1; back <= scanLim; ++back) {
+            auto& entry = rawTrapLog_[(rawTrapHead_ + kTrapLogCap - back) % kTrapLogCap];
+            if (!isIdlePollTrap(entry.trap)) break;
+            if (entry.trap == op && entry.pc == trapPC) {
+                entry.count++;
+                entry.seq = ++trapSeq_;
+                trapLogDirty_ = true;
+                mergedIdle = true;
+                break;
+            }
+        }
+    }
+    if (!mergedIdle) {
+        rawTrapLog_[rawTrapHead_] = {trapPC, op, 1u, ++trapSeq_};
         rawTrapHead_ = (rawTrapHead_ + 1) % kTrapLogCap;
         if (rawTrapCount_ < kTrapLogCap) rawTrapCount_++;
         trapLogDirty_ = true;
@@ -2943,7 +2986,12 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             else if (sel == fourCC("tmgr")) resp = 3u; // gestaltExtendedTimeMgr
             else if (sel == fourCC("stdf")) resp = 1u; // gestaltStandardFile58
             else if (sel == fourCC("te  ")) resp = 5u; // gestaltTE5
-            else if (sel == fourCC("dply")) resp = 1u; // gestaltDisplayMgrPresent
+            else if (sel == fourCC("dply")) resp = 0x00000007u; // gestaltDisplayMgrPresent + switching + notifies
+            else if (sel == fourCC("dplv")) resp = 0x00020000u; // Display Manager 2.0
+            else if (sel == fourCC("drag")) resp = 0x00000007u; // gestaltDragMgrPresent + FloatingWind + PPCDragLib
+            else if (sel == fourCC("exmn")) resp = 0x00000001u; // Extensions Manager present
+            else if (sel == fourCC("sdev")) resp = 0x00000001u; // gestaltControlStripExists
+            else if (sel == fourCC("qtim")) resp = 0x02508000u; // QuickTime 2.5.0
             else if (sel == fourCC("pop!")) resp = 1u; // gestaltPopupAttr
             else if (sel == fourCC("icon")) resp = 1u; // gestaltIconUtilitiesPresent
             else if (sel == fourCC("rsrc")) resp = 1u; // gestaltPartialRsrcs
@@ -3053,27 +3101,107 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             if (cpu_.a[0]) mem_.write32(cpu_.a[0], mem_.read32(lm::Time));
             cpu_.d[0] = 0;
             return true;
-        case 0xA03C: { // _CmpString / _EqualString
+        case 0xA03C: { // _CmpString / _EqualString (bit 9 = marks/diac, bit 10 = case)
             uint16_t len1 = static_cast<uint16_t>((cpu_.d[0] >> 16) & 0xFFFF);
             uint16_t len2 = static_cast<uint16_t>(cpu_.d[0] & 0xFFFF);
+            bool caseSens = (op & 0x0400) != 0;
+            bool diacSens = (op & 0x0200) != 0;
+            auto foldChar = [&](uint8_t c) -> uint8_t {
+                if (!diacSens) {
+                    if (c == 0x80 || c == 0x81 || c == 0xCB || c == 0xCC || c == 0xE5 || c == 0xE7) c = 'A';
+                    else if (c == 0x87 || c == 0x88 || c == 0x89 || c == 0x8A || c == 0x8B || c == 0x8C) c = 'a';
+                    else if (c == 0x82) c = 'C';
+                    else if (c == 0x8D) c = 'c';
+                    else if (c == 0x83 || c == 0xE6 || c == 0xE8 || c == 0xE9) c = 'E';
+                    else if (c == 0x8E || c == 0x8F || c == 0x90 || c == 0x91) c = 'e';
+                    else if (c == 0xEA || c == 0xEB || c == 0xEC || c == 0xED) c = 'I';
+                    else if (c == 0x92 || c == 0x93 || c == 0x94 || c == 0x95) c = 'i';
+                    else if (c == 0x84) c = 'N';
+                    else if (c == 0x96) c = 'n';
+                    else if (c == 0x85 || c == 0xCD || c == 0xEE || c == 0xEF || c == 0xF1) c = 'O';
+                    else if (c == 0x97 || c == 0x98 || c == 0x99 || c == 0x9A || c == 0x9B) c = 'o';
+                    else if (c == 0x86 || c == 0xF2 || c == 0xF3 || c == 0xF4) c = 'U';
+                    else if (c == 0x9C || c == 0x9D || c == 0x9E || c == 0x9F) c = 'u';
+                }
+                if (!caseSens && c >= 'a' && c <= 'z') c = static_cast<uint8_t>(c - 32);
+                return c;
+            };
             bool eq = (len1 == len2);
             for (uint16_t i = 0; eq && i < len1; ++i) {
-                uint8_t c1 = mem_.read8(cpu_.a[0] + i);
-                uint8_t c2 = mem_.read8(cpu_.a[1] + i);
-                if ((op & 0x0400) == 0) { // case-insensitive unless bit 10 set
-                    if (c1 >= 'a' && c1 <= 'z') c1 -= 32;
-                    if (c2 >= 'a' && c2 <= 'z') c2 -= 32;
-                }
+                uint8_t c1 = foldChar(mem_.read8((cpu_.a[0] & 0x00FFFFFFu) + i));
+                uint8_t c2 = foldChar(mem_.read8((cpu_.a[1] & 0x00FFFFFFu) + i));
                 if (c1 != c2) eq = false;
             }
             cpu_.d[0] = eq ? 0u : 1u;
             return true;
         }
-        case 0xA054: { // _UprString
+        case 0xA050: { // _RelString (bit 9 = marks/diac, bit 10 = case) -> D0 = -1, 0, +1
+            uint16_t len1 = static_cast<uint16_t>((cpu_.d[0] >> 16) & 0xFFFF);
+            uint16_t len2 = static_cast<uint16_t>(cpu_.d[0] & 0xFFFF);
+            bool caseSens = (op & 0x0400) != 0;
+            bool diacSens = (op & 0x0200) != 0;
+            auto foldChar = [&](uint8_t c) -> uint8_t {
+                if (!diacSens) {
+                    if (c == 0x80 || c == 0x81 || c == 0xCB || c == 0xCC || c == 0xE5 || c == 0xE7) c = 'A';
+                    else if (c == 0x87 || c == 0x88 || c == 0x89 || c == 0x8A || c == 0x8B || c == 0x8C) c = 'a';
+                    else if (c == 0x82) c = 'C';
+                    else if (c == 0x8D) c = 'c';
+                    else if (c == 0x83 || c == 0xE6 || c == 0xE8 || c == 0xE9) c = 'E';
+                    else if (c == 0x8E || c == 0x8F || c == 0x90 || c == 0x91) c = 'e';
+                    else if (c == 0xEA || c == 0xEB || c == 0xEC || c == 0xED) c = 'I';
+                    else if (c == 0x92 || c == 0x93 || c == 0x94 || c == 0x95) c = 'i';
+                    else if (c == 0x84) c = 'N';
+                    else if (c == 0x96) c = 'n';
+                    else if (c == 0x85 || c == 0xCD || c == 0xEE || c == 0xEF || c == 0xF1) c = 'O';
+                    else if (c == 0x97 || c == 0x98 || c == 0x99 || c == 0x9A || c == 0x9B) c = 'o';
+                    else if (c == 0x86 || c == 0xF2 || c == 0xF3 || c == 0xF4) c = 'U';
+                    else if (c == 0x9C || c == 0x9D || c == 0x9E || c == 0x9F) c = 'u';
+                }
+                if (!caseSens && c >= 'a' && c <= 'z') c = static_cast<uint8_t>(c - 32);
+                return c;
+            };
+            uint32_t p1 = cpu_.a[0] & 0x00FFFFFFu;
+            uint32_t p2 = cpu_.a[1] & 0x00FFFFFFu;
+            uint16_t minLen = std::min(len1, len2);
+            int32_t cmp = 0;
+            for (uint16_t i = 0; i < minLen; ++i) {
+                uint8_t c1 = foldChar(mem_.read8(p1 + i));
+                uint8_t c2 = foldChar(mem_.read8(p2 + i));
+                if (c1 != c2) { cmp = (c1 < c2) ? -1 : 1; break; }
+            }
+            if (cmp == 0 && len1 != len2) cmp = (len1 < len2) ? -1 : 1;
+            cpu_.d[0] = static_cast<uint32_t>(cmp);
+            return true;
+        }
+        case 0xA054: { // _UprString (bit 9 = marks/diacSensitive: 0 strips diacritics, 1 keeps them)
             uint16_t len = static_cast<uint16_t>(cpu_.d[0] & 0xFFFF);
+            bool keepDiac = (op & 0x0200) != 0;
+            uint32_t p = cpu_.a[0] & 0x00FFFFFFu;
             for (uint16_t i = 0; i < len; ++i) {
-                uint8_t c = mem_.read8(cpu_.a[0] + i);
-                if (c >= 'a' && c <= 'z') mem_.write8(cpu_.a[0] + i, static_cast<uint8_t>(c - 32));
+                uint8_t c = mem_.read8(p + i);
+                if (c >= 'a' && c <= 'z') {
+                    mem_.write8(p + i, static_cast<uint8_t>(c - 32));
+                } else if (c >= 0x80u) {
+                    uint8_t out = c;
+                    if (!keepDiac) {
+                        if (c == 0x80 || c == 0x81 || c == 0x87 || c == 0x88 || c == 0x89 || c == 0x8A || c == 0x8B || c == 0x8C || c == 0xCB || c == 0xCC || c == 0xE5 || c == 0xE7) out = 'A';
+                        else if (c == 0x82 || c == 0x8D) out = 'C';
+                        else if (c == 0x83 || c == 0x8E || c == 0x8F || c == 0x90 || c == 0x91 || c == 0xE6 || c == 0xE8 || c == 0xE9) out = 'E';
+                        else if (c == 0x92 || c == 0x93 || c == 0x94 || c == 0x95 || c == 0xEA || c == 0xEB || c == 0xEC || c == 0xED) out = 'I';
+                        else if (c == 0x84 || c == 0x96) out = 'N';
+                        else if (c == 0x85 || c == 0x97 || c == 0x98 || c == 0x99 || c == 0x9A || c == 0x9B || c == 0xCD || c == 0xEE || c == 0xEF || c == 0xF1) out = 'O';
+                        else if (c == 0x86 || c == 0x9C || c == 0x9D || c == 0x9E || c == 0x9F || c == 0xF2 || c == 0xF3 || c == 0xF4) out = 'U';
+                    } else {
+                        if (c == 0x8A) out = 0x80;      // ä -> Ä
+                        else if (c == 0x8C) out = 0x81; // å -> Å
+                        else if (c == 0x8D) out = 0x82; // ç -> Ç
+                        else if (c == 0x8E) out = 0x83; // é -> É
+                        else if (c == 0x96) out = 0x84; // ñ -> Ñ
+                        else if (c == 0x9A) out = 0x85; // ö -> Ö
+                        else if (c == 0x9F) out = 0x86; // ü -> Ü
+                    }
+                    if (out != c) mem_.write8(p + i, out);
+                }
             }
             cpu_.d[0] = 0;
             return true;
@@ -5827,6 +5955,28 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
     return false;
 }
 
+bool Toolbox::isAppleMenu(const HLEMenu& m) const {
+    return (!m.title.empty() && static_cast<uint8_t>(m.title[0]) == 0x14u) ||
+           (m.title == "Apple") || (m.menuID == 128 && m.inMenuBar);
+}
+
+HLEMenu Toolbox::effectiveMenuForDisplay(const HLEMenu& m) const {
+    if (!immersiveMode_ || !isAppleMenu(m)) return m;
+    HLEMenu eff = m;
+    if (!eff.items.empty() && !eff.items.back().isSeparator) {
+        HLEMenuItem sep;
+        sep.text = "-";
+        sep.isSeparator = true;
+        sep.enabled = false;
+        eff.items.push_back(std::move(sep));
+    }
+    HLEMenuItem exitItem;
+    exitItem.text = "Exit Immersive Mode";
+    exitItem.enabled = true;
+    eff.items.push_back(std::move(exitItem));
+    return eff;
+}
+
 MacRect Toolbox::computeMenuRect(const HLEMenu& m, int left, int top, int minW) const {
     int mw = std::max(minW, BitmapFonts::stringWidth(FONT_CHICAGO, m.title) + 28);
     for (const auto& it : m.items) {
@@ -5890,7 +6040,8 @@ void Toolbox::restoreMenuPixels(bool isSub) {
     } else {
         redrawDesktopAndWindows();
         if (isSub && menuTrack_.active && menuTrack_.menuIdx < menus_.size()) {
-            drawStandardMenuBox(menus_[menuTrack_.menuIdx], menuTrack_.menuRect, menuTrack_.chosenItem);
+            HLEMenu eff = effectiveMenuForDisplay(menus_[menuTrack_.menuIdx]);
+            drawStandardMenuBox(eff, menuTrack_.menuRect, menuTrack_.chosenItem);
         }
     }
 }
@@ -6097,7 +6248,7 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
                             menuTrack_.rectRamAddr, curPt, menuTrack_.itemRamAddr);
             menuTrack_.chosenItem = static_cast<int16_t>(mem_.read16(menuTrack_.itemRamAddr));
         } else if (menuTrack_.menuIdx < menus_.size()) {
-            const HLEMenu& m = menus_[menuTrack_.menuIdx];
+            const HLEMenu m = effectiveMenuForDisplay(menus_[menuTrack_.menuIdx]);
             bool menuEnabled = (m.enableFlags & 1u) != 0;
 
             // Check submenu hit first if a hierarchical submenu is currently open!
@@ -6178,8 +6329,12 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
             return true;
         }
 
+        bool triggeredExitImmersive = (!isPopUp && menuTrack_.exitImmersiveItem > 0 &&
+                                       menuTrack_.chosenItem == menuTrack_.exitImmersiveItem);
         uint32_t result = 0;
-        if (menuTrack_.subActive && menuTrack_.subChosenItem > 0) {
+        if (triggeredExitImmersive) {
+            result = 0; // Handled directly by ClassicMac host shell (never forwarded as app item!)
+        } else if (menuTrack_.subActive && menuTrack_.subChosenItem > 0) {
             result = (static_cast<uint32_t>(static_cast<uint16_t>(menuTrack_.subMenuID)) << 16) |
                      static_cast<uint16_t>(menuTrack_.subChosenItem);
         } else if (menuTrack_.chosenItem > 0) {
@@ -6222,6 +6377,9 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
             cpu_.pop32(); // startPt
         }
         mem_.write32(cpu_.a[7], result);
+        if (triggeredExitImmersive && onExitImmersive) {
+            onExitImmersive();
+        }
         return true;
     };
 
@@ -6368,11 +6526,13 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
                     return true;
                 }
                 const HLEMenu& m = menus_[static_cast<size_t>(foundIdx)];
+                HLEMenu eff = effectiveMenuForDisplay(m);
+                bool hasExitImmersive = (immersiveMode_ && isAppleMenu(m));
                 uint32_t mp = m.handle ? mem_.derefHandle(m.handle) : 0;
                 uint32_t mprocH = (mp && mem_.getHandleSize(m.handle) >= 10) ? (mem_.read32(mp + 6) & 0x00FFFFFFu) : 0;
                 uint32_t mprocAddr = mprocH ? (mem_.derefHandle(mprocH) & 0x00FFFFFFu) : 0;
-                bool hasCustomMDEF = (mprocAddr >= 0x000400u && mprocAddr < RAM_SIZE);
-                if (!hasCustomMDEF && m.items.empty()) {
+                bool hasCustomMDEF = !hasExitImmersive && (mprocAddr >= 0x000400u && mprocAddr < RAM_SIZE);
+                if (!hasCustomMDEF && eff.items.empty()) {
                     cpu_.pop32();
                     mem_.write32(cpu_.a[7], 0);
                     return true;
@@ -6391,7 +6551,7 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
                     int bot = std::min(sh - 4, 20 + mh);
                     mr = {20, static_cast<int16_t>(left), static_cast<int16_t>(bot), static_cast<int16_t>(left + mw)};
                 } else {
-                    mr = computeMenuRect(m, foundX, 20, 100);
+                    mr = computeMenuRect(eff, foundX, 20, 100);
                 }
 
                 menuTrack_ = {};
@@ -6403,6 +6563,7 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
                 menuTrack_.menuID = m.menuID;
                 menuTrack_.menuRect = mr;
                 menuTrack_.chosenItem = 0;
+                menuTrack_.exitImmersiveItem = hasExitImmersive ? static_cast<int16_t>(eff.items.size()) : 0;
 
                 hilitedMenuID_ = m.menuID;
                 drawAppMenuBar();
@@ -6430,7 +6591,7 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
                         callMenuDefProc(mprocAddr, 0 /*mDrawMsg*/, m.handle, menuTrack_.rectRamAddr, 0, menuTrack_.itemRamAddr);
                     }
                 } else {
-                    drawStandardMenuBox(m, mr, 0);
+                    drawStandardMenuBox(eff, mr, 0);
                 }
             }
             return trackStandardMenuLoop(false);
@@ -6887,6 +7048,11 @@ bool Toolbox::handleEventTrap(uint16_t op) {
             mem_.write16(cpu_.a[7], gotEvent ? 0x0100 : 0x0000);
             if (gotEvent) {
                 consecutiveNullEvents_ = 0;
+                if (op != 0xA971 && out.what != nullEvent && breakOnEvent_) {
+                    breakOnEventHit_ = true;
+                    idleYieldFrame_ = true;
+                    cpu_.requestYield();
+                }
             } else if (op != 0xA971) {
                 consecutiveNullEvents_++;
                 bool fastIdle = (isSpeedUnlocked() || turboSpeed_) && (op == 0xA860 && sleep > 0);
@@ -8864,6 +9030,9 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
         case 0xA9EA: return handlePack3StdFile(); // _Pack3 (Standard File!)
         case 0xA9EB: return sane_.handleFP68K(cpu_, mem_);    // _Pack4 (Apple SANE FP68K!)
         case 0xA9EC: return sane_.handleElems68K(cpu_, mem_); // _Pack5 (Apple SANE Elems68K!)
+        case 0xA9ED: return handlePack6Intl();    // _Pack6 (International Utilities!)
+        case 0xABEB: return handleDisplayDispatch(); // _DisplayDispatch (Display Manager!)
+        case 0xABED: return handleDragDispatch();    // _DragDispatch (Drag Manager!)
         case 0xA816: return handleAppleEvents();  // _Pack8 (Apple Events!)
         case 0xA82A: return handleComponentDispatch(); // _ComponentDispatch (Component Manager!)
         case 0xA82E: return handlePack12ColorPicker(); // _Pack12 (Color Picker!)
@@ -9426,10 +9595,26 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
             int16_t sel = static_cast<int16_t>(cpu_.pop16());
             if (sel == 0) { // NumToString: D0 = num, A0 = strPtr
                 int32_t num = static_cast<int32_t>(cpu_.d[0]);
-                mem_.writePString(cpu_.a[0], std::to_string(num));
+                mem_.writePString(cpu_.a[0] & 0x00FFFFFFu, std::to_string(num));
             } else if (sel == 1) { // StringToNum: A0 = strPtr -> D0 = num
-                std::string s = mem_.readPString(cpu_.a[0]);
-                try { cpu_.d[0] = static_cast<uint32_t>(std::stoi(s)); } catch (...) { cpu_.d[0] = 0; }
+                std::string s = mem_.readPString(cpu_.a[0] & 0x00FFFFFFu);
+                size_t i = 0;
+                while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+                bool neg = false;
+                if (i < s.size() && (s[i] == '+' || s[i] == '-')) {
+                    neg = (s[i] == '-');
+                    ++i;
+                }
+                int64_t val = 0;
+                while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+                    val = val * 10 + (s[i] - '0');
+                    if (val > 0x80000000LL) val = 0x80000000LL;
+                    ++i;
+                }
+                if (neg) val = -val;
+                if (val < -2147483648LL) val = -2147483648LL;
+                if (val > 2147483647LL) val = 2147483647LL;
+                cpu_.d[0] = static_cast<uint32_t>(static_cast<int32_t>(val));
             }
             return true;
         }
@@ -11914,6 +12099,751 @@ bool Toolbox::handleAliasDispatch() {
             mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::fnfErr));
             return true;
         }
+    }
+}
+
+bool Toolbox::handleDisplayDispatch() {
+    // Classic Mac OS 7.5.5 Display Manager (_DisplayDispatch / 0xABEB):
+    // D0.W low byte = routine selector; high byte = parameter word count (when > 0).
+    uint16_t d0 = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+    uint8_t sel = static_cast<uint8_t>(d0 & 0xFFu);
+    uint32_t paramBytes = ((d0 >> 8) & 0xFFu) * 2u;
+
+    constexpr uint32_t kMainDisplayID = 1u;
+    constexpr int16_t  kDMDisplayNotFoundErr = -6220;
+
+    auto ensureMainGD = [&]() -> uint32_t {
+        uint32_t gd = colorQD_.mainGDevice();
+        if (!gd) {
+            colorQD_.initMainDevice(static_cast<int>(mem_.screenWidth()),
+                                    static_cast<int>(mem_.screenHeight()),
+                                    qd_.colorMode() ? 8 : 1);
+            gd = colorQD_.mainGDevice();
+            mainGDeviceHandle_ = gd;
+            mainPixMapHandle_ = colorQD_.mainPixMap();
+        }
+        return gd;
+    };
+
+    switch (sel) {
+        case 0x00: { // DMGetFirstScreenDevice(activeOnly: Boolean(2)) -> GDHandle(4)
+            cpu_.pop16(); // activeOnly
+            mem_.write32(cpu_.a[7], ensureMainGD());
+            return true;
+        }
+        case 0x01: { // DMGetNextScreenDevice(theDevice:4, activeOnly:2) -> GDHandle(4)
+            cpu_.pop16(); // activeOnly
+            cpu_.pop32(); // theDevice
+            mem_.write32(cpu_.a[7], 0u); // Single main display
+            return true;
+        }
+        case 0x02: // DMDrawDesktopRect(globalRect:4) -> void
+        case 0x03: { // DMDrawDesktopRegion(globalRgn:4) -> void
+            cpu_.pop32();
+            redrawDesktopAndWindows();
+            return true;
+        }
+        case 0x06: { // DMBeginConfigureDisplays(VAR displayState:4) -> OSErr(2)
+            uint32_t statePtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t h = mem_.newHandle(16, true);
+            if (statePtr) mem_.write32(statePtr, h);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(h ? 0 : -108));
+            return true;
+        }
+        case 0x07: { // DMEndConfigureDisplays(displayState:4) -> OSErr(2)
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            if (h) mem_.disposeHandle(h);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x11: { // DMSetDisplayMode(theDevice:4, mode:4, VAR depthMode:4, reserved:4, displayState:4) -> OSErr(2)
+            cpu_.pop32(); // displayState
+            cpu_.pop32(); // reserved
+            uint32_t depthModePtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t mode = cpu_.pop32();
+            uint32_t gd   = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t err = 0;
+            uint32_t dm = depthModePtr ? mem_.read32(depthModePtr) : mode;
+            int16_t bpp = 8;
+            if (dm == 0x80u || dm == 1u) bpp = 1;
+            else if (dm == 0x81u || dm == 2u) bpp = 2;
+            else if (dm == 0x82u || dm == 4u) bpp = 4;
+            else if (dm == 0x83u || dm == 8u) bpp = 8;
+            if (gd) err = colorQD_.setDepth(gd, bpp, 0, 0);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
+            return true;
+        }
+        case 0x12: { // DMCheckDisplayMode(theDevice:4, mode:4, depthMode:4, VAR switchFlags:4, reserved:4, VAR modeOk:4) -> OSErr(2)
+            uint32_t modeOkPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32(); // reserved
+            uint32_t flagsPtr    = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32(); // depthMode
+            cpu_.pop32(); // mode
+            cpu_.pop32(); // theDevice
+            if (flagsPtr) mem_.write32(flagsPtr, 0u);
+            if (modeOkPtr) mem_.write8(modeOkPtr, 1u);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x13: { // DMGetDeskRegion(VAR desktopRegion:4) -> OSErr(2)
+            uint32_t rgnPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t rgn = createRectRegion({20, 0,
+                                             static_cast<int16_t>(mem_.screenHeight()),
+                                             static_cast<int16_t>(mem_.screenWidth())});
+            if (rgnPtr) mem_.write32(rgnPtr, rgn);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x14: // DMRegisterNotifyProc(proc:4, whichPSN:4) -> OSErr(2)
+        case 0x15: { // DMRemoveNotifyProc(proc:4, whichPSN:4) -> OSErr(2)
+            cpu_.pop32();
+            cpu_.pop32();
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x16: // DMQDIsMirroringCapable(VAR bool:4) -> OSErr(2)
+        case 0x17: // DMCanMirrorNow(VAR bool:4) -> OSErr(2)
+        case 0x18: { // DMIsMirroringOn(VAR bool:4) -> OSErr(2)
+            uint32_t bPtr = cpu_.pop32() & 0x00FFFFFFu;
+            if (bPtr) mem_.write8(bPtr, 0u);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x1F: { // DMGetDisplayIDByGDevice(displayDevice:4, VAR displayID:4, failToMain:2) -> OSErr(2)
+            uint16_t failToMain = cpu_.pop16();
+            uint32_t idPtr      = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t gd         = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t mainGD     = ensureMainGD();
+            if (gd == mainGD || gd == 0 || failToMain != 0) {
+                if (idPtr) mem_.write32(idPtr, kMainDisplayID);
+                mem_.write16(cpu_.a[7], 0);
+            } else {
+                if (idPtr) mem_.write32(idPtr, 0u);
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kDMDisplayNotFoundErr));
+            }
+            return true;
+        }
+        case 0x20: { // DMGetGDeviceByDisplayID(displayID:4, VAR displayDevice:4, failToMain:2) -> OSErr(2)
+            uint16_t failToMain = cpu_.pop16();
+            uint32_t gdPtr      = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t dispID     = cpu_.pop32();
+            uint32_t mainGD     = ensureMainGD();
+            if (dispID == kMainDisplayID || dispID == 0 || failToMain != 0) {
+                if (gdPtr) mem_.write32(gdPtr, mainGD);
+                mem_.write16(cpu_.a[7], 0);
+            } else {
+                if (gdPtr) mem_.write32(gdPtr, 0u);
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kDMDisplayNotFoundErr));
+            }
+            return true;
+        }
+        case 0x3E: { // DMGetDisplayMode(theDevice:4, switchInfo:4) -> OSErr(2)
+            uint32_t swPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t gd    = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t mainGD = ensureMainGD();
+            if (!gd) gd = mainGD;
+            uint16_t csMode = qd_.colorMode() ? 0x0083u : 0x0080u;
+            if (uint32_t gdp = mem_.derefHandle(gd)) {
+                uint32_t pmH = mem_.read32(gdp + 22) & 0x00FFFFFFu;
+                if (uint32_t pmp = pmH ? mem_.derefHandle(pmH) : 0) {
+                    int16_t pixSize = static_cast<int16_t>(mem_.read16(pmp + 32));
+                    if (pixSize == 1) csMode = 0x0080u;
+                    else if (pixSize == 2) csMode = 0x0081u;
+                    else if (pixSize == 4) csMode = 0x0082u;
+                    else if (pixSize == 8) csMode = 0x0083u;
+                    else if (pixSize == 16) csMode = 0x0084u;
+                    else if (pixSize == 32) csMode = 0x0085u;
+                }
+            }
+            if (swPtr && swPtr + 16u <= RAM_SIZE) {
+                uint32_t csData = (mem_.screenWidth() << 16) | (mem_.screenHeight() & 0xFFFFu);
+                uint32_t baseAddr = mem_.indexedColorMode() ? COLOR_VRAM_BASE : mem_.screenBase();
+                mem_.write16(swPtr + 0, csMode);
+                mem_.write32(swPtr + 2, csData);
+                mem_.write16(swPtr + 6, 0u);
+                mem_.write32(swPtr + 8, baseAddr);
+                mem_.write32(swPtr + 12, 0u);
+            }
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        default: {
+            if (paramBytes > 0) cpu_.a[7] += paramBytes;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+    }
+}
+
+bool Toolbox::handleDragDispatch() {
+    // Classic Mac OS 7.5.5 Drag Manager (_DragDispatch / 0xABED):
+    // D0.W = routine selector (Drag.h TWOWORDINLINE(0x70xx, 0xABED)).
+    uint8_t sel = static_cast<uint8_t>(cpu_.d[0] & 0xFFu);
+    constexpr int16_t kBadDragRefErr       = -1850;
+    constexpr int16_t kBadDragItemErr      = -1851;
+    constexpr int16_t kBadDragFlavorErr    = -1852;
+    constexpr int16_t kDuplicateFlavorErr  = -1853;
+
+    auto findSession = [&](uint32_t dragRef) -> DragSessionRecord* {
+        auto it = dragSessions_.find(dragRef);
+        return (it != dragSessions_.end()) ? &it->second : nullptr;
+    };
+    auto findItem = [&](DragSessionRecord& sess, uint32_t itemRef) -> DragItemRecord* {
+        for (auto& it : sess.items) {
+            if (it.itemRef == itemRef) return &it;
+        }
+        return nullptr;
+    };
+    auto findFlavor = [&](DragItemRecord& item, uint32_t flavorType) -> DragFlavorData* {
+        for (auto& fl : item.flavors) {
+            if (fl.flavorType == flavorType) return &fl;
+        }
+        return nullptr;
+    };
+
+    switch (sel) {
+        case 0x01: // InstallTrackingHandler(handler:4, win:4, refCon:4) -> OSErr(2)
+        case 0x02: { // InstallReceiveHandler(handler:4, win:4, refCon:4) -> OSErr(2)
+            cpu_.a[7] += 12;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x03: // RemoveTrackingHandler(handler:4, win:4) -> OSErr(2)
+        case 0x04: { // RemoveReceiveHandler(handler:4, win:4) -> OSErr(2)
+            cpu_.a[7] += 8;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x05: { // NewDrag(VAR theDrag:4) -> OSErr(2)
+            uint32_t outPtr = cpu_.pop32() & 0x00FFFFFFu;
+            DragSessionRecord rec;
+            rec.id = nextDragRef_++;
+            rec.mousePt = mousePos_;
+            uint32_t id = rec.id;
+            dragSessions_[id] = std::move(rec);
+            if (outPtr) mem_.write32(outPtr, id);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x06: { // DisposeDrag(theDrag:4) -> OSErr(2)
+            uint32_t dragRef = cpu_.pop32();
+            auto it = dragSessions_.find(dragRef);
+            if (it == dragSessions_.end()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr));
+                return true;
+            }
+            dragSessions_.erase(it);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x07: { // AddDragItemFlavor(theDrag:4, theItemRef:4, theType:4, dataPtr:4, dataSize:4, theFlags:4) -> OSErr(2)
+            uint32_t flags      = cpu_.pop32();
+            uint32_t dataSize   = cpu_.pop32();
+            uint32_t dataPtr    = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t flavorType = cpu_.pop32();
+            uint32_t itemRef    = cpu_.pop32();
+            uint32_t dragRef    = cpu_.pop32();
+            auto* sess = findSession(dragRef);
+            if (!sess) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr));
+                return true;
+            }
+            auto* item = findItem(*sess, itemRef);
+            if (!item) {
+                DragItemRecord nr;
+                nr.itemRef = itemRef;
+                sess->items.push_back(std::move(nr));
+                item = &sess->items.back();
+            }
+            if (findFlavor(*item, flavorType) != nullptr) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kDuplicateFlavorErr));
+                return true;
+            }
+            DragFlavorData fl;
+            fl.flavorType = flavorType;
+            fl.flags = flags;
+            if (dataPtr && dataSize > 0 && dataPtr < RAM_SIZE) {
+                uint32_t clamped = std::min<uint32_t>(dataSize, std::min<uint32_t>(RAM_SIZE - dataPtr, 1024u * 1024u));
+                fl.data.resize(clamped);
+                mem_.readBytes(dataPtr, fl.data.data(), clamped);
+            }
+            item->flavors.push_back(std::move(fl));
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x09: { // SetDragItemFlavorData(theDrag:4, itemRef:4, type:4, dataPtr:4, dataSize:4, offset:4) -> OSErr(2)
+            uint32_t offset     = cpu_.pop32();
+            uint32_t dataSize   = cpu_.pop32();
+            uint32_t dataPtr    = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t flavorType = cpu_.pop32();
+            uint32_t itemRef    = cpu_.pop32();
+            uint32_t dragRef    = cpu_.pop32();
+            auto* sess = findSession(dragRef);
+            if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
+            auto* item = findItem(*sess, itemRef);
+            if (!item) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragItemErr)); return true; }
+            auto* fl = findFlavor(*item, flavorType);
+            if (!fl) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragFlavorErr)); return true; }
+            if (dataPtr && dataSize > 0 && dataPtr < RAM_SIZE) {
+                uint32_t clamped = std::min<uint32_t>(dataSize, std::min<uint32_t>(RAM_SIZE - dataPtr, 1024u * 1024u));
+                if (static_cast<size_t>(offset) + clamped > fl->data.size()) {
+                    fl->data.resize(static_cast<size_t>(offset) + clamped, 0);
+                }
+                mem_.readBytes(dataPtr, fl->data.data() + offset, clamped);
+            }
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0A: // SetDragSendProc
+        case 0x0B: // SetDragInputProc
+        case 0x0C: { // SetDragDrawingProc
+            cpu_.a[7] += 12;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0D: { // TrackDrag(theDrag:4, theEvent:4, theRegion:4) -> OSErr(2)
+            cpu_.pop32(); // theRegion
+            uint32_t evPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t dragRef = cpu_.pop32();
+            auto* sess = findSession(dragRef);
+            if (!sess) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr));
+                return true;
+            }
+            if (evPtr && evPtr + 16u <= RAM_SIZE) {
+                sess->mousePt = mem_.readPoint(evPtr + 10);
+            } else {
+                sess->mousePt = mousePos_;
+            }
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0E: { // CountDragItems(theDrag:4, VAR numItems:4) -> OSErr(2)
+            uint32_t numPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t dragRef = cpu_.pop32();
+            auto* sess = findSession(dragRef);
+            if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
+            if (numPtr) mem_.write16(numPtr, static_cast<uint16_t>(sess->items.size()));
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x0F: { // GetDragItemReferenceNumber(theDrag:4, index:2, VAR theItemRef:4) -> OSErr(2)
+            uint32_t outPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            uint16_t index   = cpu_.pop16();
+            uint32_t dragRef = cpu_.pop32();
+            auto* sess = findSession(dragRef);
+            if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
+            if (index == 0 || index > sess->items.size()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragItemErr));
+                return true;
+            }
+            if (outPtr) mem_.write32(outPtr, sess->items[index - 1].itemRef);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x10: { // CountDragItemFlavors(theDrag:4, itemRef:4, VAR numFlavors:4) -> OSErr(2)
+            uint32_t numPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t itemRef = cpu_.pop32();
+            uint32_t dragRef = cpu_.pop32();
+            auto* sess = findSession(dragRef);
+            if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
+            auto* item = findItem(*sess, itemRef);
+            if (!item) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragItemErr)); return true; }
+            if (numPtr) mem_.write16(numPtr, static_cast<uint16_t>(item->flavors.size()));
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x11: { // GetFlavorType(theDrag:4, itemRef:4, index:2, VAR theType:4) -> OSErr(2)
+            uint32_t typePtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint16_t index   = cpu_.pop16();
+            uint32_t itemRef = cpu_.pop32();
+            uint32_t dragRef = cpu_.pop32();
+            auto* sess = findSession(dragRef);
+            if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
+            auto* item = findItem(*sess, itemRef);
+            if (!item) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragItemErr)); return true; }
+            if (index == 0 || index > item->flavors.size()) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragFlavorErr));
+                return true;
+            }
+            if (typePtr) mem_.write32(typePtr, item->flavors[index - 1].flavorType);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x12: { // GetFlavorFlags(theDrag:4, itemRef:4, type:4, VAR flags:4) -> OSErr(2)
+            uint32_t flagsPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t flavorType = cpu_.pop32();
+            uint32_t itemRef    = cpu_.pop32();
+            uint32_t dragRef    = cpu_.pop32();
+            auto* sess = findSession(dragRef);
+            if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
+            auto* item = findItem(*sess, itemRef);
+            if (!item) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragItemErr)); return true; }
+            auto* fl = findFlavor(*item, flavorType);
+            if (!fl) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragFlavorErr)); return true; }
+            if (flagsPtr) mem_.write32(flagsPtr, fl->flags);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x13: { // GetFlavorDataSize(theDrag:4, itemRef:4, type:4, VAR dataSize:4) -> OSErr(2)
+            uint32_t sizePtr    = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t flavorType = cpu_.pop32();
+            uint32_t itemRef    = cpu_.pop32();
+            uint32_t dragRef    = cpu_.pop32();
+            auto* sess = findSession(dragRef);
+            if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
+            auto* item = findItem(*sess, itemRef);
+            if (!item) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragItemErr)); return true; }
+            auto* fl = findFlavor(*item, flavorType);
+            if (!fl) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragFlavorErr)); return true; }
+            if (sizePtr) mem_.write32(sizePtr, static_cast<uint32_t>(fl->data.size()));
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x14: { // GetFlavorData(theDrag:4, itemRef:4, type:4, dataPtr:4, VAR dataSize:4, dataOffset:4) -> OSErr(2)
+            uint32_t dataOffset = cpu_.pop32();
+            uint32_t sizePtr    = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t dataPtr    = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t flavorType = cpu_.pop32();
+            uint32_t itemRef    = cpu_.pop32();
+            uint32_t dragRef    = cpu_.pop32();
+            auto* sess = findSession(dragRef);
+            if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
+            auto* item = findItem(*sess, itemRef);
+            if (!item) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragItemErr)); return true; }
+            auto* fl = findFlavor(*item, flavorType);
+            if (!fl) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragFlavorErr)); return true; }
+            uint32_t req = sizePtr ? mem_.read32(sizePtr) : 0u;
+            uint32_t avail = (dataOffset < fl->data.size()) ? static_cast<uint32_t>(fl->data.size() - dataOffset) : 0u;
+            uint32_t toCopy = std::min(req, avail);
+            if (dataPtr && toCopy > 0 && dataPtr + toCopy <= RAM_SIZE) {
+                mem_.writeBytes(dataPtr, fl->data.data() + dataOffset, toCopy);
+            }
+            if (sizePtr) mem_.write32(sizePtr, toCopy);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x15: { // GetDragItemBounds(theDrag:4, itemRef:4, VAR bounds:4) -> OSErr(2)
+            uint32_t rPtr    = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t itemRef = cpu_.pop32();
+            uint32_t dragRef = cpu_.pop32();
+            auto* sess = findSession(dragRef);
+            if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
+            auto* item = findItem(*sess, itemRef);
+            if (!item) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragItemErr)); return true; }
+            if (rPtr) mem_.writeRect(rPtr, item->bounds);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x16: { // SetDragItemBounds(theDrag:4, itemRef:4, bounds:4) -> OSErr(2)
+            uint32_t rPtr    = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t itemRef = cpu_.pop32();
+            uint32_t dragRef = cpu_.pop32();
+            auto* sess = findSession(dragRef);
+            if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
+            auto* item = findItem(*sess, itemRef);
+            if (!item) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragItemErr)); return true; }
+            if (rPtr) item->bounds = mem_.readRect(rPtr);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x19: { // GetDragAttributes(theDrag:4, VAR flags:4) -> OSErr(2)
+            uint32_t flagsPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t dragRef  = cpu_.pop32();
+            auto* sess = findSession(dragRef);
+            if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
+            if (flagsPtr) mem_.write32(flagsPtr, sess->attrs);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x1A: { // GetDragMouse(theDrag:4, VAR mouse:4, VAR pinned:4) -> OSErr(2)
+            uint32_t pinnedPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t mousePtr  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t dragRef   = cpu_.pop32();
+            auto* sess = findSession(dragRef);
+            if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
+            if (mousePtr) mem_.writePoint(mousePtr, sess->mousePt);
+            if (pinnedPtr) mem_.writePoint(pinnedPtr, sess->mousePt);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x1B: { // SetDragMouse(theDrag:4, globalPinnedMouse:4) -> OSErr(2)
+            uint32_t ptVal   = cpu_.pop32();
+            uint32_t dragRef = cpu_.pop32();
+            auto* sess = findSession(dragRef);
+            if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
+            sess->mousePt = {static_cast<int16_t>((ptVal >> 16) & 0xFFFFu),
+                             static_cast<int16_t>(ptVal & 0xFFFFu)};
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x1C: { // GetDragOrigin(theDrag:4, VAR globalInitialMouse:4) -> OSErr(2)
+            uint32_t ptPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t dragRef = cpu_.pop32();
+            auto* sess = findSession(dragRef);
+            if (!sess) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
+            if (ptPtr) mem_.writePoint(ptPtr, sess->mousePt);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x1D: { // GetDragModifiers(theDrag:4, VAR mods:4, VAR downMods:4, VAR upMods:4) -> OSErr(2)
+            uint32_t upPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t downPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t modsPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t dragRef = cpu_.pop32();
+            if (!findSession(dragRef)) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr)); return true; }
+            if (modsPtr) mem_.write16(modsPtr, curModifiers_);
+            if (downPtr) mem_.write16(downPtr, curModifiers_);
+            if (upPtr)   mem_.write16(upPtr, curModifiers_);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x27: { // SetDragImage(theDrag:4, pm:4, rgn:4, offset:4, flags:4) -> OSErr(2)
+            cpu_.a[7] += 20;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x28: { // ChangeDragBehaviors(theDrag:4, set:4, clear:4) -> OSErr(2)
+            cpu_.a[7] += 12;
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        default: {
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(kBadDragRefErr));
+            return true;
+        }
+    }
+}
+
+bool Toolbox::handlePack6Intl() {
+    // Classic Mac OS 7.5.5 International Utilities Package (_Pack6 / 0xA9ED):
+    // 16-bit routine selector popped from stack.
+    uint16_t sel = cpu_.pop16();
+
+    auto decodeMacDate = [](uint32_t macSecs, int& year, int& mon, int& day,
+                            int& hour, int& min, int& sec, int& dow) {
+        uint64_t totalDays = macSecs / 86400u;
+        uint32_t rem = macSecs % 86400u;
+        hour = static_cast<int>(rem / 3600u);
+        min  = static_cast<int>((rem % 3600u) / 60u);
+        sec  = static_cast<int>(rem % 60u);
+        dow  = static_cast<int>((totalDays + 5u) % 7u); // Jan 1, 1904 = Friday (5)
+        int y = 1904;
+        auto isLeap = [](int yr) { return (yr % 4 == 0) && (yr % 100 != 0 || yr % 400 == 0); };
+        while (true) {
+            uint64_t yd = isLeap(y) ? 366u : 365u;
+            if (totalDays < yd) break;
+            totalDays -= yd;
+            ++y;
+        }
+        static constexpr int kMonDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        int m = 0;
+        while (m < 11) {
+            int md = kMonDays[m] + ((m == 1 && isLeap(y)) ? 1 : 0);
+            if (totalDays < static_cast<uint64_t>(md)) break;
+            totalDays -= static_cast<uint64_t>(md);
+            ++m;
+        }
+        year = y;
+        mon  = m + 1;
+        day  = static_cast<int>(totalDays) + 1;
+    };
+
+    auto formatMacDate = [&](uint32_t macSecs, uint16_t formRaw) -> std::string {
+        int y = 1904, m = 1, d = 1, hh = 0, mm = 0, ss = 0, dow = 5;
+        decodeMacDate(macSecs, y, m, d, hh, mm, ss, dow);
+        // Handle both Pascal high-byte DateForm (0x0100/0x0200) and low-byte (1/2)
+        int form = 0;
+        if (formRaw == 1u || formRaw == 0x0100u) form = 1;      // longDate
+        else if (formRaw == 2u || formRaw == 0x0200u) form = 2; // abbrevDate
+        static const char* const kDaysFull[7] = {
+            "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"
+        };
+        static const char* const kDaysAbbr[7] = {
+            "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
+        };
+        static const char* const kMonsFull[12] = {
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December"
+        };
+        static const char* const kMonsAbbr[12] = {
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+        };
+        char buf[96];
+        if (form == 1) {
+            std::snprintf(buf, sizeof(buf), "%s, %s %d, %d",
+                          kDaysFull[dow % 7], kMonsFull[(m - 1) % 12], d, y);
+        } else if (form == 2) {
+            std::snprintf(buf, sizeof(buf), "%s, %s %d, %d",
+                          kDaysAbbr[dow % 7], kMonsAbbr[(m - 1) % 12], d, y);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%d/%d/%02d", m, d, y % 100);
+        }
+        return std::string(buf);
+    };
+
+    auto formatMacTime = [&](uint32_t macSecs, bool wantSec) -> std::string {
+        int y = 1904, m = 1, d = 1, hh = 0, mm = 0, ss = 0, dow = 5;
+        decodeMacDate(macSecs, y, m, d, hh, mm, ss, dow);
+        const char* ampm = (hh >= 12) ? "PM" : "AM";
+        int h12 = hh % 12;
+        if (h12 == 0) h12 = 12;
+        char buf[48];
+        if (wantSec) std::snprintf(buf, sizeof(buf), "%d:%02d:%02d %s", h12, mm, ss, ampm);
+        else         std::snprintf(buf, sizeof(buf), "%d:%02d %s", h12, mm, ampm);
+        return std::string(buf);
+    };
+
+    auto primaryWeight = [](uint8_t c) -> uint8_t {
+        if (c >= 'a' && c <= 'z') return static_cast<uint8_t>(c - 32);
+        if (c == 0x80 || c == 0x81 || c == 0x87 || c == 0x88 || c == 0x89 || c == 0x8A || c == 0x8B || c == 0x8C || c == 0xCB || c == 0xCC || c == 0xE5 || c == 0xE7) return 'A';
+        if (c == 0x82 || c == 0x8D) return 'C';
+        if (c == 0x83 || c == 0x8E || c == 0x8F || c == 0x90 || c == 0x91 || c == 0xE6 || c == 0xE8 || c == 0xE9) return 'E';
+        if (c == 0x92 || c == 0x93 || c == 0x94 || c == 0x95 || c == 0xEA || c == 0xEB || c == 0xEC || c == 0xED) return 'I';
+        if (c == 0x84 || c == 0x96) return 'N';
+        if (c == 0x85 || c == 0x97 || c == 0x98 || c == 0x99 || c == 0x9A || c == 0x9B || c == 0xCD || c == 0xEE || c == 0xEF || c == 0xF1) return 'O';
+        if (c == 0x86 || c == 0x9C || c == 0x9D || c == 0x9E || c == 0x9F || c == 0xF2 || c == 0xF3 || c == 0xF4) return 'U';
+        return c;
+    };
+
+    auto compareIntlBytes = [&](uint32_t aPtr, uint32_t bPtr, int16_t aLen, int16_t bLen, bool primaryOnly) -> int16_t {
+        aPtr &= 0x00FFFFFFu;
+        bPtr &= 0x00FFFFFFu;
+        int nA = std::max<int>(0, aLen);
+        int nB = std::max<int>(0, bLen);
+        int minN = std::min(nA, nB);
+        int secondaryDiff = 0;
+        for (int i = 0; i < minN; ++i) {
+            uint8_t ca = (aPtr && aPtr + static_cast<uint32_t>(i) < RAM_SIZE) ? mem_.read8(aPtr + static_cast<uint32_t>(i)) : 0;
+            uint8_t cb = (bPtr && bPtr + static_cast<uint32_t>(i) < RAM_SIZE) ? mem_.read8(bPtr + static_cast<uint32_t>(i)) : 0;
+            uint8_t pa = primaryWeight(ca);
+            uint8_t pb = primaryWeight(cb);
+            if (pa != pb) return (pa < pb) ? -1 : 1;
+            if (!primaryOnly && secondaryDiff == 0 && ca != cb) {
+                secondaryDiff = (ca < cb) ? -1 : 1;
+            }
+        }
+        if (nA != nB) return (nA < nB) ? -1 : 1;
+        return primaryOnly ? 0 : static_cast<int16_t>(secondaryDiff);
+    };
+
+    switch (sel) {
+        case 0x0000u: { // IUDateString(dateTime:4, form:2, result:4)
+            uint32_t resPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint16_t formRaw  = cpu_.pop16();
+            uint32_t dateTime = cpu_.pop32();
+            if (resPtr) mem_.writePString(resPtr, formatMacDate(dateTime, formRaw));
+            return true;
+        }
+        case 0x0002u: { // IUTimeString(dateTime:4, wantSeconds:2, result:4)
+            uint32_t resPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint16_t wantRaw  = cpu_.pop16();
+            uint32_t dateTime = cpu_.pop32();
+            if (resPtr) mem_.writePString(resPtr, formatMacTime(dateTime, wantRaw != 0));
+            return true;
+        }
+        case 0x0004u: { // IUMetric() -> Boolean(2)
+            mem_.write16(cpu_.a[7], 0x0000u); // US Imperial (false)
+            return true;
+        }
+        case 0x0006u: { // IUGetIntl(theID:2) -> Handle(4)
+            cpu_.pop16(); // theID
+            if (!intl0Handle_) {
+                intl0Handle_ = mem_.newHandle(32, true);
+                if (uint32_t p = intl0Handle_ ? mem_.derefHandle(intl0Handle_) : 0) {
+                    mem_.write8(p + 0, '.');  // decimalPt
+                    mem_.write8(p + 1, ',');  // thousSep
+                    mem_.write8(p + 2, ',');  // listSep
+                    mem_.write8(p + 3, '$');  // currSym1
+                    mem_.write8(p + 7, '/');  // dateSep
+                    mem_.write8(p + 8, ':');  // timeSep
+                }
+            }
+            mem_.write32(cpu_.a[7], intl0Handle_);
+            return true;
+        }
+        case 0x0008u: { // IUSetIntl(refNum:2, theID:2, intlHandle:4)
+            cpu_.a[7] += 8;
+            return true;
+        }
+        case 0x000Au: // IUMagString(aPtr:4, bPtr:4, aLen:2, bLen:2) -> int16(2)
+        case 0x000Cu: { // IUMagIDString(aPtr:4, bPtr:4, aLen:2, bLen:2) -> int16(2)
+            int16_t bLen = static_cast<int16_t>(cpu_.pop16());
+            int16_t aLen = static_cast<int16_t>(cpu_.pop16());
+            uint32_t bPtr = cpu_.pop32();
+            uint32_t aPtr = cpu_.pop32();
+            int16_t r = compareIntlBytes(aPtr, bPtr, aLen, bLen, sel == 0x000Cu);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(r));
+            return true;
+        }
+        case 0x000Eu: { // IUDatePString(dateTime:4, form:2, result:4, intlParam:4)
+            cpu_.pop32(); // intlParam
+            uint32_t resPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint16_t formRaw  = cpu_.pop16();
+            uint32_t dateTime = cpu_.pop32();
+            if (resPtr) mem_.writePString(resPtr, formatMacDate(dateTime, formRaw));
+            return true;
+        }
+        case 0x0010u: { // IUTimePString(dateTime:4, wantSeconds:2, result:4, intlParam:4)
+            cpu_.pop32(); // intlParam
+            uint32_t resPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            uint16_t wantRaw  = cpu_.pop16();
+            uint32_t dateTime = cpu_.pop32();
+            if (resPtr) mem_.writePString(resPtr, formatMacTime(dateTime, wantRaw != 0));
+            return true;
+        }
+        case 0x0014u: { // IULDateString(longDateTimePtr:4, form:2, result:4, intlParam:4)
+            cpu_.pop32(); // intlParam
+            uint32_t resPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            uint16_t formRaw = cpu_.pop16();
+            uint32_t ldtPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t secs    = (ldtPtr && ldtPtr + 8u <= RAM_SIZE) ? mem_.read32(ldtPtr + 4) : 0u;
+            if (resPtr) mem_.writePString(resPtr, formatMacDate(secs, formRaw));
+            return true;
+        }
+        case 0x0016u: { // IULTimeString(longDateTimePtr:4, wantSeconds:2, result:4, intlParam:4)
+            cpu_.pop32(); // intlParam
+            uint32_t resPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            uint16_t wantRaw = cpu_.pop16();
+            uint32_t ldtPtr  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t secs    = (ldtPtr && ldtPtr + 8u <= RAM_SIZE) ? mem_.read32(ldtPtr + 4) : 0u;
+            if (resPtr) mem_.writePString(resPtr, formatMacTime(secs, wantRaw != 0));
+            return true;
+        }
+        case 0x0018u: // IUClearCache()
+            return true;
+        case 0x001Au: // IUMagPString(aPtr:4, bPtr:4, aLen:2, bLen:2, itl2Handle:4) -> int16(2)
+        case 0x001Cu: { // IUMagIDPString(aPtr:4, bPtr:4, aLen:2, bLen:2, itl2Handle:4) -> int16(2)
+            cpu_.pop32(); // itl2Handle
+            int16_t bLen = static_cast<int16_t>(cpu_.pop16());
+            int16_t aLen = static_cast<int16_t>(cpu_.pop16());
+            uint32_t bPtr = cpu_.pop32();
+            uint32_t aPtr = cpu_.pop32();
+            int16_t r = compareIntlBytes(aPtr, bPtr, aLen, bLen, sel == 0x001Cu);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(r));
+            return true;
+        }
+        case 0x001Eu: // IUScriptOrder(script1:2, script2:2) -> int16(2)
+        case 0x0020u: { // IULangOrder(lang1:2, lang2:2) -> int16(2)
+            int16_t b = static_cast<int16_t>(cpu_.pop16());
+            int16_t a = static_cast<int16_t>(cpu_.pop16());
+            int16_t r = (a < b) ? -1 : ((a > b) ? 1 : 0);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(r));
+            return true;
+        }
+        case 0x0022u: { // IUTextOrder(aPtr:4, bPtr:4, aLen:2, bLen:2, aScript:2, bScript:2, aLang:2, bLang:2) -> int16(2)
+            cpu_.a[7] += 8; // aScript, bScript, aLang, bLang
+            int16_t bLen = static_cast<int16_t>(cpu_.pop16());
+            int16_t aLen = static_cast<int16_t>(cpu_.pop16());
+            uint32_t bPtr = cpu_.pop32();
+            uint32_t aPtr = cpu_.pop32();
+            int16_t r = compareIntlBytes(aPtr, bPtr, aLen, bLen, false);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(r));
+            return true;
+        }
+        default:
+            return true;
     }
 }
 

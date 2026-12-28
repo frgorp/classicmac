@@ -3557,5 +3557,344 @@ TEST(ToolboxAppsTest, AliasManagerScriptManagerAndSoundManager3x68k) {
     EXPECT_EQ(mem.read32(a5 - 228), 0x00400040u);             // GetSysBeepVolume
 }
 
+TEST(ToolboxAppsTest, AppleMenuExitImmersiveModeInRunning68kApp) {
+    // Verifies P0 Sprint 7 feature: when immersiveMode_ is active in a running 68k app
+    // (e.g. MacWeb 68k), the Apple Menu dynamically shows "Exit Immersive Mode" and clicking
+    // it fires onExitImmersive() cleanly without crashing or confusing the 68k guest app!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    Toolbox tb(mem, cpu, qd);
+    MacDesktop desktop(mem, cpu, qd, tb);
+    tb.setStdFileMode(Toolbox::StdFileMode::Headless);
+    desktop.reset(true);
+
+    ASSERT_TRUE(desktop.launchBuiltin68kApp("browser"));
+    ASSERT_TRUE(tb.isAppRunning());
+    for (int f = 0; f < 4; ++f) desktop.tick();
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+
+    int exitCalls = 0;
+    tb.setImmersiveMode(true);
+    ASSERT_TRUE(tb.isImmersiveMode());
+    tb.onExitImmersive = [&]() {
+        ++exitCalls;
+        tb.setImmersiveMode(false);
+    };
+
+    // Open Apple menu (top-left, menuID 128). MacWeb's Apple menu has:
+    //   item 1 (y=21..36): About..., item 2 (y=37..52): separator, item 3 (y=53..68): Exit Immersive Mode
+    desktop.onMouseDown(14, 10, false, false, false);
+    desktop.tick();
+    EXPECT_EQ(tb.hilitedMenuID(), 128);
+
+    // Move onto "Exit Immersive Mode" (item 3 -> y = 20 + 1 + 2*16 + 8 = 61) and release!
+    desktop.onMouseMove(40, 61, true);
+    desktop.tick();
+    desktop.onMouseUp(40, 61);
+    for (int f = 0; f < 3; ++f) desktop.tick();
+
+    EXPECT_EQ(exitCalls, 1);
+    EXPECT_FALSE(tb.isImmersiveMode());
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+
+    // Opening Apple Menu again after exiting immersive mode must NOT fire onExitImmersive!
+    desktop.onMouseDown(14, 10, false, false, false);
+    desktop.tick();
+    desktop.onMouseMove(40, 61, true);
+    desktop.tick();
+    desktop.onMouseUp(40, 61);
+    for (int f = 0; f < 2; ++f) desktop.tick();
+    EXPECT_EQ(exitCalls, 1);
+    EXPECT_TRUE(tb.isAppRunning());
+}
+
+TEST(ToolboxAppsTest, DisplayManagerDragManagerIntlUtilsAndGestaltExtensions68k) {
+    // End-to-end 68k test covering:
+    // 1. Gestalt Extension Selectors ('exmn', 'sdev', 'dply', 'qtim', 'alis', 'drag')
+    // 2. Display Manager (_DisplayDispatch / 0xABEB): DMGetFirstScreenDevice, DMGetNextScreenDevice,
+    //    DMGetDisplayIDByGDevice, DMGetGDeviceByDisplayID, DMGetDisplayMode, DMGetDeskRegion
+    // 3. Drag Manager (_DragDispatch / 0xABED): NewDrag, AddDragItemFlavor, CountDragItems,
+    //    GetDragItemReferenceNumber, GetFlavorDataSize, GetFlavorData, TrackDrag, DisposeDrag
+    // 4. International & Text Utilities (_Pack6 0xA9ED, _Pack7 0xA9EE, _RelString 0xA050,
+    //    _CmpString 0xA03C, _UprString 0xA054)
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    Toolbox tb(mem, cpu, qd);
+
+    // Compute exact Mac epoch seconds (since Jan 1, 1904) for Monday, May 15, 1995 15:05:09:
+    // 1904..1994 = 91 years; leap years = 1904,1908,...,1992 => (1992-1904)/4 + 1 = 23 leap years
+    // Days before May 15 in non-leap 1995 = 31(Jan)+28(Feb)+31(Mar)+30(Apr)+14 = 134 days
+    constexpr uint32_t kTestMacSecs =
+        (91u * 365u + 23u + 134u) * 86400u + 15u * 3600u + 5u * 60u + 9u;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA9FE);               // _InitFonts
+    a.trap(0xA912);               // _InitWindows
+
+    // === 1. Gestalt Extensions Selectors (_Gestalt 0xA1AD) ===
+    const uint32_t gestaltSels[6] = {
+        fourCC("exmn"), fourCC("sdev"), fourCC("dply"),
+        fourCC("qtim"), fourCC("alis"), fourCC("drag")
+    };
+    for (int i = 0; i < 6; ++i) {
+        a.moveL_imm_d(gestaltSels[i], 0);
+        a.trap(0xA1AD);
+        a.moveW_d_a5(0, static_cast<int16_t>(-100 - i * 8));     // err (2B)
+        a.moveL_a_a5(0, static_cast<int16_t>(-104 - i * 8));     // response (4B)
+    }
+
+    // === 2. Display Manager (_DisplayDispatch 0xABEB) ===
+    // DMGetFirstScreenDevice(true) -> GDHandle at -200(A5)
+    a.clrL_to_sp(); a.moveW_imm_to_sp(0x0100); a.moveq(0, 0); a.trap(0xABEB);
+    a.moveL_from_sp(6); a.moveL_d_a5(6, -200);
+    // DMGetNextScreenDevice(D6, true) -> 0 at -204(A5)
+    a.clrL_to_sp(); a.moveL_d_to_sp(6); a.moveW_imm_to_sp(0x0100); a.moveq(1, 0); a.trap(0xABEB);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -204);
+    // DMGetDisplayIDByGDevice(D6, &-208(A5), false) -> err at -210(A5), id at -208(A5)
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.pea_a5(-208); a.moveW_imm_to_sp(0);
+    a.moveW_imm_d(0x051F, 0); a.trap(0xABEB); a.moveW_from_sp(0); a.moveW_d_a5(0, -210);
+    // DMGetGDeviceByDisplayID(1, &-216(A5), false) -> err at -218(A5), gd at -216(A5)
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-208); a.pea_a5(-216); a.moveW_imm_to_sp(0);
+    a.moveW_imm_d(0x0520, 0); a.trap(0xABEB); a.moveW_from_sp(0); a.moveW_d_a5(0, -218);
+    // DMGetDisplayMode(D6, &-240(A5)) -> initial mode (1bpp = 0x0080)
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.pea_a5(-240);
+    a.moveW_imm_d(0x043E, 0); a.trap(0xABEB); a.moveW_from_sp(0); a.moveW_d_a5(0, -220);
+    // DMSetDisplayMode(D6, 0x83, nil, 0, nil) -> switch to 8bpp, then re-read DMGetDisplayMode at -356(A5)!
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.moveL_imm_to_sp(0x83u); a.clrL_to_sp(); a.clrL_to_sp(); a.clrL_to_sp();
+    a.moveW_imm_d(0x0A11, 0); a.trap(0xABEB); a.tstW_from_sp();
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.pea_a5(-356);
+    a.moveW_imm_d(0x043E, 0); a.trap(0xABEB); a.tstW_from_sp();
+    // DMGetDeskRegion(&-244(A5)) -> err at -246(A5)
+    a.clrW_to_sp(); a.pea_a5(-244);
+    a.moveW_imm_d(0x0213, 0); a.trap(0xABEB); a.moveW_from_sp(0); a.moveW_d_a5(0, -246);
+
+    // === 3. Drag Manager (_DragDispatch 0xABED) ===
+    // NewDrag(&-260(A5)) -> err at -262(A5), dragRef in D5 & -260(A5)
+    a.clrW_to_sp(); a.pea_a5(-260); a.moveq(5, 0); a.trap(0xABED);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -262);
+    a.moveL_a5_d(-260, 5);
+    // AddDragItemFlavor(D5, 101, 'TEXT', "Hello Drag!", 11, 0)
+    a.clrW_to_sp(); a.moveL_d_to_sp(5); a.moveL_imm_to_sp(101); a.moveL_imm_to_sp(fourCC("TEXT"));
+    a.pea_pc("str_drag_text"); a.moveL_imm_to_sp(11); a.moveL_imm_to_sp(0);
+    a.moveq(7, 0); a.trap(0xABED); a.moveW_from_sp(0); a.moveW_d_a5(0, -264);
+    // AddDragItemFlavor(D5, 202, 'URL ', "about:home", 10, 1)
+    a.clrW_to_sp(); a.moveL_d_to_sp(5); a.moveL_imm_to_sp(202); a.moveL_imm_to_sp(fourCC("URL "));
+    a.pea_pc("str_drag_url"); a.moveL_imm_to_sp(10); a.moveL_imm_to_sp(1);
+    a.moveq(7, 0); a.trap(0xABED); a.moveW_from_sp(0); a.moveW_d_a5(0, -266);
+    // CountDragItems(D5, &-268(A5)) -> 2
+    a.clrW_to_sp(); a.moveL_d_to_sp(5); a.pea_a5(-268); a.moveq(0x0E, 0); a.trap(0xABED); a.tstW_from_sp();
+    // GetDragItemReferenceNumber(D5, 1, &-276(A5)) and (D5, 2, &-280(A5))
+    a.clrW_to_sp(); a.moveL_d_to_sp(5); a.moveW_imm_to_sp(1); a.pea_a5(-276); a.moveq(0x0F, 0); a.trap(0xABED); a.tstW_from_sp();
+    a.clrW_to_sp(); a.moveL_d_to_sp(5); a.moveW_imm_to_sp(2); a.pea_a5(-280); a.moveq(0x0F, 0); a.trap(0xABED); a.tstW_from_sp();
+    // GetFlavorDataSize(D5, 101, 'TEXT', &-284(A5)) -> 11
+    a.clrW_to_sp(); a.moveL_d_to_sp(5); a.moveL_imm_to_sp(101); a.moveL_imm_to_sp(fourCC("TEXT"));
+    a.pea_a5(-284); a.moveq(0x13, 0); a.trap(0xABED); a.tstW_from_sp();
+    // GetFlavorData(D5, 101, 'TEXT', &-320(A5), &-284(A5), 0) -> "Hello Drag!"
+    a.clrW_to_sp(); a.moveL_d_to_sp(5); a.moveL_imm_to_sp(101); a.moveL_imm_to_sp(fourCC("TEXT"));
+    a.pea_a5(-320); a.pea_a5(-284); a.moveL_imm_to_sp(0); a.moveq(0x14, 0); a.trap(0xABED);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -286);
+    // TrackDrag(D5, 0, 0) -> noErr at -288(A5)
+    a.clrW_to_sp(); a.moveL_d_to_sp(5); a.clrL_to_sp(); a.clrL_to_sp();
+    a.moveq(0x0D, 0); a.trap(0xABED); a.moveW_from_sp(0); a.moveW_d_a5(0, -288);
+    // DisposeDrag(D5) -> noErr at -290(A5), then CountDragItems -> badDragRefErr(-1850) at -292(A5)
+    a.clrW_to_sp(); a.moveL_d_to_sp(5); a.moveq(6, 0); a.trap(0xABED); a.moveW_from_sp(0); a.moveW_d_a5(0, -290);
+    a.clrW_to_sp(); a.moveL_d_to_sp(5); a.pea_a5(-296); a.moveq(0x0E, 0); a.trap(0xABED); a.moveW_from_sp(0); a.moveW_d_a5(0, -292);
+
+    // === 4. International & Text Utilities (_Pack6 0xA9ED, _Pack7 0xA9EE, _RelString, _CmpString, _UprString) ===
+    // IUDateString(shortDate=0 -> -400, longDate=1 -> -480), IUDatePString(abbrevDate=2 -> -560)
+    a.moveL_imm_to_sp(kTestMacSecs); a.moveW_imm_to_sp(0);      a.pea_a5(-400); a.clrW_to_sp(); a.trap(0xA9ED);
+    a.moveL_imm_to_sp(kTestMacSecs); a.moveW_imm_to_sp(0x0100); a.pea_a5(-480); a.clrW_to_sp(); a.trap(0xA9ED);
+    a.moveL_imm_to_sp(kTestMacSecs); a.moveW_imm_to_sp(0x0200); a.pea_a5(-560); a.clrL_to_sp(); a.moveW_imm_to_sp(0x000E); a.trap(0xA9ED);
+    // IUTimeString(false -> -640), IUTimePString(true -> -720)
+    a.moveL_imm_to_sp(kTestMacSecs); a.moveW_imm_to_sp(0);      a.pea_a5(-640); a.moveW_imm_to_sp(0x0002); a.trap(0xA9ED);
+    a.moveL_imm_to_sp(kTestMacSecs); a.moveW_imm_to_sp(0x0100); a.pea_a5(-720); a.clrL_to_sp(); a.moveW_imm_to_sp(0x0010); a.trap(0xA9ED);
+
+    // IUMagString("Apple", "apple") -> -1 at -740; IUMagIDString("Apple", "apple") -> 0 at -742
+    a.clrW_to_sp(); a.pea_pc("str_Apple"); a.pea_pc("str_apple"); a.moveW_imm_to_sp(5); a.moveW_imm_to_sp(5);
+    a.moveW_imm_to_sp(0x000A); a.trap(0xA9ED); a.moveW_from_sp(0); a.moveW_d_a5(0, -740);
+    a.clrW_to_sp(); a.pea_pc("str_Apple"); a.pea_pc("str_apple"); a.moveW_imm_to_sp(5); a.moveW_imm_to_sp(5);
+    a.moveW_imm_to_sp(0x000C); a.trap(0xA9ED); a.moveW_from_sp(0); a.moveW_d_a5(0, -742);
+    // IUMagIDString("cafe", "caf\x8E") -> 0 (diacritic-insensitive!) at -744
+    a.clrW_to_sp(); a.pea_pc("str_cafe_ascii"); a.pea_pc("str_cafe_mac"); a.moveW_imm_to_sp(4); a.moveW_imm_to_sp(4);
+    a.moveW_imm_to_sp(0x000C); a.trap(0xA9ED); a.moveW_from_sp(0); a.moveW_d_a5(0, -744);
+
+    // _RelString: case-insensitive (0xA050 -> 0 at -746) & case-sensitive (0xA450 -> -1 at -748)
+    a.lea_pc("str_Apple", 0); a.lea_pc("str_apple", 1); a.moveL_imm_d(0x00050005u, 0);
+    a.trap(0xA050); a.moveW_d_a5(0, -746);
+    a.lea_pc("str_Apple", 0); a.lea_pc("str_apple", 1); a.moveL_imm_d(0x00050005u, 0);
+    a.trap(0xA450); a.moveW_d_a5(0, -748);
+
+    // _CmpString / _EqualString: case-insensitive (0xA03C -> 0 at -750) & case-sensitive (0xA43C -> 1 at -752)
+    a.lea_pc("str_Apple", 0); a.lea_pc("str_apple", 1); a.moveL_imm_d(0x00050005u, 0);
+    a.trap(0xA03C); a.moveW_d_a5(0, -750);
+    a.lea_pc("str_Apple", 0); a.lea_pc("str_apple", 1); a.moveL_imm_d(0x00050005u, 0);
+    a.trap(0xA43C); a.moveW_d_a5(0, -752);
+
+    // _UprString: copy "caf\x8E" to -760(A5) & -770(A5); 0xA054 strips diacritic ("CAFE"), 0xA254 keeps it ("CAF\x83")
+    a.lea_pc("str_cafe_mac", 0); a.lea_a5(-760, 1); a.moveq(4, 0); a.trap(0xA02E);
+    a.lea_a5(-760, 0); a.moveq(4, 0); a.trap(0xA054);
+    a.lea_pc("str_cafe_mac", 0); a.lea_a5(-770, 1); a.moveq(4, 0); a.trap(0xA02E);
+    a.lea_a5(-770, 0); a.moveq(4, 0); a.trap(0xA254);
+
+    // _Pack7 (0xA9EE): NumToString(-42075 -> -820(A5)) & StringToNum(-820(A5) -> -828(A5))
+    a.moveL_imm_d(static_cast<uint32_t>(-42075), 0);
+    a.lea_a5(-820, 0);
+    a.moveW_imm_to_sp(0); a.trap(0xA9EE);
+    a.lea_a5(-820, 0);
+    a.moveW_imm_to_sp(1); a.trap(0xA9EE);
+    a.moveL_d_a5(0, -828);
+
+    a.trap(0xA9F4); // _ExitToShell
+
+    a.label("str_drag_text");  a.emitBytes("Hello Drag!", 11); a.align2();
+    a.label("str_drag_url");   a.emitBytes("about:home", 10);  a.align2();
+    a.label("str_Apple");      a.emitBytes("Apple", 5);        a.align2();
+    a.label("str_apple");      a.emitBytes("apple", 5);        a.align2();
+    a.label("str_cafe_ascii"); a.emitBytes("cafe", 4);         a.align2();
+    a.label("str_cafe_mac");   a.emitBytes("caf\x8E", 4);      a.align2();
+
+    ResourceFork rf = a.buildMacApp(1024);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("DispDragIntlTest", rf, err)) << err;
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    ASSERT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    // 1. Gestalt Extensions checks
+    for (int i = 0; i < 6; ++i) {
+        EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 100 - i * 8)), 0) << "Gestalt #" << i;
+    }
+    EXPECT_EQ(mem.read32(a5 - 104 - 0 * 8), 0x00000001u); // 'exmn'
+    EXPECT_EQ(mem.read32(a5 - 104 - 1 * 8), 0x00000001u); // 'sdev'
+    EXPECT_EQ(mem.read32(a5 - 104 - 2 * 8), 0x00000007u); // 'dply'
+    EXPECT_EQ(mem.read32(a5 - 104 - 3 * 8), 0x02508000u); // 'qtim'
+    EXPECT_EQ(mem.read32(a5 - 104 - 4 * 8), 0x00000001u); // 'alis'
+    EXPECT_EQ(mem.read32(a5 - 104 - 5 * 8), 0x00000007u); // 'drag'
+
+    // 2. Display Manager checks
+    uint32_t firstGD = mem.read32(a5 - 200);
+    EXPECT_NE(firstGD, 0u);
+    EXPECT_EQ(mem.read32(a5 - 204), 0u);                      // DMGetNextScreenDevice -> nil
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 210)), 0); // DMGetDisplayIDByGDevice
+    EXPECT_EQ(mem.read32(a5 - 208), 1u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 218)), 0); // DMGetGDeviceByDisplayID
+    EXPECT_EQ(mem.read32(a5 - 216), firstGD);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 220)), 0); // DMGetDisplayMode
+    EXPECT_EQ(mem.read16(a5 - 240 + 0), 0x0080u);             // csMode = 1bpp initial
+    EXPECT_EQ(mem.read32(a5 - 240 + 2), (512u << 16) | 342u); // initial 512x342 resolution
+    EXPECT_EQ(mem.read16(a5 - 356 + 0), 0x0083u);             // csMode = 8bpp after DMSetDisplayMode(0x83)!
+    EXPECT_EQ(mem.read32(a5 - 356 + 2), (mem.screenWidth() << 16) | (mem.screenHeight() & 0xFFFFu));
+    EXPECT_NE(mem.read32(a5 - 240 + 8), 0u);                  // csBaseAddr non-zero
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 246)), 0); // DMGetDeskRegion
+    EXPECT_NE(mem.read32(a5 - 244), 0u);
+
+    // 3. Drag Manager checks
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 262)), 0);
+    EXPECT_NE(mem.read32(a5 - 260), 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 264)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 266)), 0);
+    EXPECT_EQ(mem.read16(a5 - 268), 2u);                      // CountDragItems == 2
+    EXPECT_EQ(mem.read32(a5 - 276), 101u);                    // item 1 ref
+    EXPECT_EQ(mem.read32(a5 - 280), 202u);                    // item 2 ref
+    EXPECT_EQ(mem.read32(a5 - 284), 11u);                     // GetFlavorDataSize / copied bytes == 11
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 286)), 0);
+    std::string dragged(11, '\0');
+    mem.readBytes(a5 - 320, dragged.data(), 11);
+    EXPECT_EQ(dragged, "Hello Drag!");
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 288)), 0); // TrackDrag noErr
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 290)), 0); // DisposeDrag noErr
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 292)), -1850); // badDragRefErr after dispose!
+
+    // 4. International & Text Utilities checks
+    EXPECT_EQ(mem.readPString(a5 - 400), "5/15/95");
+    EXPECT_EQ(mem.readPString(a5 - 480), "Monday, May 15, 1995");
+    EXPECT_EQ(mem.readPString(a5 - 560), "Mon, May 15, 1995");
+    EXPECT_EQ(mem.readPString(a5 - 640), "3:05 PM");
+    EXPECT_EQ(mem.readPString(a5 - 720), "3:05:09 PM");
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 740)), -1); // IUMagString("Apple", "apple")
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 742)), 0);  // IUMagIDString("Apple", "apple")
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 744)), 0);  // IUMagIDString("cafe", "café")
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 746)), 0);  // _RelString case-insensitive
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 748)), -1); // _RelString case-sensitive
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 750)), 0);  // _CmpString case-insensitive equal
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 752)), 1);  // _CmpString case-sensitive unequal
+    std::string uprStrip(4, '\0'), uprKeep(4, '\0');
+    mem.readBytes(a5 - 760, uprStrip.data(), 4);
+    mem.readBytes(a5 - 770, uprKeep.data(), 4);
+    EXPECT_EQ(uprStrip, "CAFE");
+    EXPECT_EQ(uprKeep, std::string("CAF\x83", 4));
+    EXPECT_EQ(mem.readPString(a5 - 820), "-42075");
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(a5 - 828)), -42075);
+}
+
+TEST(ToolboxAppsTest, DebuggerIdleTrapDeduplicationAndBreakOnEvent68k) {
+    // Verifies #137 P0 68k Debugger fixes:
+    // 1. Consecutive idle event-loop polling traps (_GetNextEvent + _WebPoll in MacWeb 68k)
+    //    are deduplicated in-place with a live (xN) counter instead of flooding all 200 log slots,
+    //    preserving real earlier traps & recording lastActiveTrapOp()/lastActiveTrapPC()!
+    // 2. setBreakOnEvent(true) yields immediately when _GetNextEvent returns a real non-null event
+    //    (e.g. keyDown), setting consumeBreakOnEventHit() == true right at the event handler entry!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    MacDesktop desktop(mem, cpu, qd, tb);
+    tb.setStdFileMode(Toolbox::StdFileMode::Headless);
+    desktop.reset(true);
+
+    ASSERT_TRUE(desktop.launchBuiltin68kApp("browser"));
+    ASSERT_TRUE(tb.isAppRunning());
+    // Tick 60 idle frames (~1 second of 68k MacWeb idle polling: _GetNextEvent + _WebPoll)
+    for (int f = 0; f < 60; ++f) desktop.tick();
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+
+    const auto& logAfterIdle = tb.trapLog();
+    ASSERT_FALSE(logAfterIdle.empty());
+    // Must NOT flood all 200 slots — earlier real init/draw traps (e.g. _WebRender 0xAE01) must remain visible!
+    EXPECT_LT(logAfterIdle.size(), 150u);
+    bool foundRealTrap = false;
+    uint32_t idleCount = 0;
+    bool hasRepeatDetail = false;
+    for (const auto& e : logAfterIdle) {
+        if (e.trap == 0xAE01u) foundRealTrap = true;
+        if (e.trap == 0xA970u && e.count > 10u) {
+            idleCount = std::max(idleCount, e.count);
+            if (e.detail.find("(x") != std::string::npos) hasRepeatDetail = true;
+        }
+    }
+    EXPECT_TRUE(foundRealTrap);
+    EXPECT_GT(idleCount, 30u);
+    EXPECT_TRUE(hasRepeatDetail);
+    EXPECT_NE(tb.lastActiveTrapOp(), 0u);
+    EXPECT_NE(tb.lastActiveTrapOp(), 0xA970u);
+    EXPECT_NE(tb.lastActiveTrapPC(), 0u);
+
+    // Enable Break on Event: idle frames must NOT trigger a break!
+    tb.setBreakOnEvent(true);
+    EXPECT_TRUE(tb.breakOnEvent());
+    for (int f = 0; f < 5; ++f) desktop.tick();
+    EXPECT_FALSE(tb.consumeBreakOnEventHit());
+
+    // Post a real keyDown event ('h') -> _GetNextEvent returns keyDown and immediately breaks!
+    tb.postKeyDown('h', 4, 0);
+    desktop.tick();
+    EXPECT_TRUE(tb.consumeBreakOnEventHit());
+    // Second call returns false (consumed!)
+    EXPECT_FALSE(tb.consumeBreakOnEventHit());
+    // Disable breakOnEvent -> subsequent events run normally without breaking
+    tb.setBreakOnEvent(false);
+    tb.postKeyDown('h', 4, 0);
+    desktop.tick();
+    EXPECT_FALSE(tb.consumeBreakOnEventHit());
+    EXPECT_TRUE(tb.isAppRunning());
+}
+
 } // namespace
 } // namespace mac

@@ -58,6 +58,10 @@ bool EmulatorConfig::parseString(const std::string& content) {
             if (key == "color_mode") colorMode = parseBool(val, colorMode);
             else if (key == "hires_mode") hiResMode = parseBool(val, hiResMode);
             else if (key == "force_640x480") force640x480 = parseBool(val, force640x480);
+            else if (key == "display_width") display_width = std::clamp(std::atoi(val.c_str()), 512, 3840);
+            else if (key == "display_height") display_height = std::clamp(std::atoi(val.c_str()), 342, 2160);
+            else if (key == "auto_fit_resolution") auto_fit_resolution = parseBool(val, auto_fit_resolution);
+            else if (key == "immersive_mode") immersive_mode = parseBool(val, immersive_mode);
             else if (key == "scale") scale = std::clamp(std::atoi(val.c_str()), 1, 3);
             else if (key == "dynamic_scale") dynamicScale = parseBool(val, dynamicScale);
             else if (key == "sharp_scale") sharpScale = parseBool(val, sharpScale);
@@ -122,6 +126,9 @@ bool EmulatorConfig::parseString(const std::string& content) {
             else if (key == "chooser_driver") { if (!val.empty()) chooserDriver = val; }
             else if (key == "chooser_device") { if (!val.empty()) chooserDevice = val; }
         }
+        if (section == "extensions" || section == "system" || section == "display" || section.empty()) {
+            if (key == "disabled_extensions") disabled_extensions = val;
+        }
     }
     return true;
 }
@@ -143,6 +150,10 @@ std::string EmulatorConfig::serialize() const {
         << "color_mode = " << (colorMode ? "true" : "false") << "\n"
         << "hires_mode = " << (hiResMode ? "true" : "false") << "\n"
         << "force_640x480 = " << (force640x480 ? "true" : "false") << "\n"
+        << "display_width = " << std::clamp(display_width, 512, 3840) << "\n"
+        << "display_height = " << std::clamp(display_height, 342, 2160) << "\n"
+        << "auto_fit_resolution = " << (auto_fit_resolution ? "true" : "false") << "\n"
+        << "immersive_mode = " << (immersive_mode ? "true" : "false") << "\n"
         << "scale = " << std::clamp(scale, 1, 3) << "\n"
         << "dynamic_scale = " << (dynamicScale ? "true" : "false") << "\n"
         << "sharp_scale = " << (sharpScale ? "true" : "false") << "\n"
@@ -174,7 +185,9 @@ std::string EmulatorConfig::serialize() const {
         << "user_name = " << userName << "\n"
         << "appletalk_active = " << (appleTalkActive ? "true" : "false") << "\n"
         << "chooser_driver = " << (chooserDriver.empty() ? "LaserWriter 8" : chooserDriver) << "\n"
-        << "chooser_device = " << (chooserDevice.empty() ? "LaserWriter Pro 630" : chooserDevice) << "\n";
+        << "chooser_device = " << (chooserDevice.empty() ? "LaserWriter Pro 630" : chooserDevice) << "\n\n"
+        << "[extensions]\n"
+        << "disabled_extensions = " << disabled_extensions << "\n";
     return oss.str();
 }
 

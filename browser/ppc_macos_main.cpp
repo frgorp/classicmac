@@ -26,6 +26,43 @@
 #include <Memory.h>
 #include <Scrap.h>
 #include <ToolUtils.h>
+#if defined(__has_include)
+#  if __has_include(<StandardFile.h>) && __has_include(<Files.h>)
+#    include <Files.h>
+#    include <StandardFile.h>
+#    define MACWEB_HAS_CLASSIC_STDFILE 1
+#  endif
+#endif
+#if !defined(MACWEB_HAS_CLASSIC_STDFILE)
+#  define MACWEB_HAS_CLASSIC_STDFILE 0
+struct FSSpec {
+    short vRefNum;
+    long parID;
+    Str255 name;
+};
+struct StandardFileReply {
+    unsigned char sfGood;
+    unsigned char sfReplacing;
+    unsigned long sfType;
+    FSSpec sfFile;
+    short sfScript;
+    short sfFlags;
+    unsigned char sfIsFolder;
+    unsigned char sfIsVolume;
+    long sfReserved1;
+    short sfReserved2;
+};
+static inline void StandardPutFile(ConstStr255Param, ConstStr255Param, StandardFileReply* reply) {
+    if (reply) reply->sfGood = 0;
+}
+static inline short FSpCreate(const FSSpec*, unsigned long, unsigned long, short) { return 0; }
+static inline short FSpOpenDF(const FSSpec*, signed char, short*) { return -43; }
+static inline short FSWrite(short, long*, const void*) { return 0; }
+static inline short FSClose(short) { return 0; }
+#  ifndef fsWrPerm
+#    define fsWrPerm 2
+#  endif
+#endif
 
 #include "memory.h"
 #include "quickdraw.h"
@@ -35,6 +72,7 @@
 #include "web_engine.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -42,10 +80,11 @@
 enum {
     kMenuFile      = 128,
     kMenuEdit      = 129,
-    kMenuGo        = 130,
-    kMenuBookmarks = 131,
-    kMenuHistory   = 132,
-    kMenuDebug     = 133
+    kMenuView      = 130,
+    kMenuGo        = 131,
+    kMenuBookmarks = 132,
+    kMenuHistory   = 133,
+    kMenuDebug     = 134
 };
 
 static void copyStrToPStr(const std::string& s, Str255 out) {
@@ -81,21 +120,26 @@ struct ClassicMenus {
 };
 
 static ClassicMenus setupClassicMenus() {
-    Str255 tFile, tEdit, tGo, tBook, tHist, tDebug;
+    Str255 tFile, tEdit, tView, tGo, tBook, tHist, tDebug;
     copyStrToPStr("File",      tFile);
     copyStrToPStr("Edit",      tEdit);
+    copyStrToPStr("View",      tView);
     copyStrToPStr("Go",        tGo);
     copyStrToPStr("Bookmarks", tBook);
     copyStrToPStr("History",   tHist);
     copyStrToPStr("Debug",     tDebug);
 
     MenuHandle mFile = NewMenu(kMenuFile, tFile);
-    addMenuStr(mFile, "Open Location.../L;Reload/R;(-;Quit/Q");
+    addMenuStr(mFile, "Open Location.../L;Save Page As HTML.../S;Reload/R;(-;Quit/Q");
     InsertMenu(mFile, 0);
 
     MenuHandle mEdit = NewMenu(kMenuEdit, tEdit);
     addMenuStr(mEdit, "Cut/X;Copy/C;Paste/V;Select All/A;(-;Find.../F;Find Again/G;Find Previous");
     InsertMenu(mEdit, 0);
+
+    MenuHandle mView = NewMenu(kMenuView, tView);
+    addMenuStr(mView, "Zoom In/=;Zoom Out/-;Actual Size/0");
+    InsertMenu(mView, 0);
 
     MenuHandle mGo = NewMenu(kMenuGo, tGo);
     addMenuStr(mGo, "Back/[;Forward/];Home/H;(-;About MacWeb");
@@ -117,30 +161,48 @@ static ClassicMenus setupClassicMenus() {
 }
 
 // Blit our software QuickDraw 24-bit RGB framebuffer into a native 32-bit ARGB GWorld
-// and CopyBits it cleanly into the real Classic Mac OS window!
+// (supporting smooth View -> Zoom scaling) and CopyBits it cleanly into the real Classic Mac OS window!
 static void blitBufferToWindow(WindowPtr win, GWorldPtr gw,
                                const mac::QuickDraw& qd,
-                               const Rect& dstRect) {
+                               const Rect& dstRect,
+                               int renderW, int renderH) {
     PixMapHandle pm = GetGWorldPixMap(gw);
     if (!LockPixels(pm)) return;
 
-    int srcW = qd.screenWidth();
-    int srcH = qd.screenHeight();
-    int dstW = std::min<int>(srcW, dstRect.right - dstRect.left);
-    int dstH = std::min<int>(srcH, dstRect.bottom - dstRect.top);
+    int fbW = qd.screenWidth();
+    int fbH = qd.screenHeight();
+    int srcW = std::clamp(renderW, 1, fbW);
+    int srcH = std::clamp(renderH, 1, fbH);
+    int dstW = std::max(1, static_cast<int>(dstRect.right - dstRect.left));
+    int dstH = std::max(1, static_cast<int>(dstRect.bottom - dstRect.top));
     int rowBytes = (*pm)->rowBytes & 0x3FFF;
     uint8_t* base = reinterpret_cast<uint8_t*>(GetPixBaseAddr(pm));
     const uint8_t* src = qd.colorFramebuffer();
 
     // Big-endian PowerPC/68k 32-bit PixMap byte order: [0x00, R, G, B]
-    for (int y = 0; y < dstH; ++y) {
-        uint8_t* dRow = base + y * rowBytes;
-        const uint8_t* sRow = src + static_cast<size_t>(y * srcW) * 3;
-        for (int x = 0; x < dstW; ++x) {
-            dRow[x * 4 + 0] = 0x00;
-            dRow[x * 4 + 1] = sRow[x * 3 + 0];
-            dRow[x * 4 + 2] = sRow[x * 3 + 1];
-            dRow[x * 4 + 3] = sRow[x * 3 + 2];
+    if (srcW == dstW && srcH == dstH) {
+        for (int y = 0; y < dstH; ++y) {
+            uint8_t* dRow = base + y * rowBytes;
+            const uint8_t* sRow = src + static_cast<size_t>(y * fbW) * 3;
+            for (int x = 0; x < dstW; ++x) {
+                dRow[x * 4 + 0] = 0x00;
+                dRow[x * 4 + 1] = sRow[x * 3 + 0];
+                dRow[x * 4 + 2] = sRow[x * 3 + 1];
+                dRow[x * 4 + 3] = sRow[x * 3 + 2];
+            }
+        }
+    } else {
+        for (int y = 0; y < dstH; ++y) {
+            int sy = std::min(srcH - 1, (y * srcH) / dstH);
+            uint8_t* dRow = base + y * rowBytes;
+            const uint8_t* sRow = src + static_cast<size_t>(sy * fbW) * 3;
+            for (int x = 0; x < dstW; ++x) {
+                int sx = std::min(srcW - 1, (x * srcW) / dstW);
+                dRow[x * 4 + 0] = 0x00;
+                dRow[x * 4 + 1] = sRow[sx * 3 + 0];
+                dRow[x * 4 + 2] = sRow[sx * 3 + 1];
+                dRow[x * 4 + 3] = sRow[sx * 3 + 2];
+            }
         }
     }
 
@@ -151,6 +213,28 @@ static void blitBufferToWindow(WindowPtr win, GWorldPtr gw,
     CopyBits(reinterpret_cast<BitMap*>(*pm), &win->portBits, &srcR, &dstRect, srcCopy, nullptr);
     SetPort(savedPort);
     UnlockPixels(pm);
+}
+
+static void savePageHtmlViaStandardPutFile(const mac::WebEngine& web) {
+    const std::string& html = web.pageHtml();
+    if (html.empty()) return;
+    Str255 prompt, defName;
+    copyStrToPStr("Save Page As HTML:", prompt);
+    std::string suggested = sanitizeMenuLabel(web.pageTitle());
+    if (suggested.size() > 24) suggested.resize(24);
+    suggested += ".html";
+    copyStrToPStr(suggested, defName);
+
+    StandardFileReply reply{};
+    StandardPutFile(prompt, defName, &reply);
+    if (!reply.sfGood) return;
+    FSpCreate(&reply.sfFile, 0x4D574542UL /* 'MWEB' */, 0x54455854UL /* 'TEXT' */, reply.sfScript);
+    short refNum = 0;
+    if (FSpOpenDF(&reply.sfFile, fsWrPerm, &refNum) == 0) {
+        long count = static_cast<long>(html.size());
+        FSWrite(refNum, &count, html.data());
+        FSClose(refNum);
+    }
 }
 
 int main() {
@@ -251,6 +335,7 @@ int main() {
 
     std::string uaShortTag = "PPC";
     int loadAnimPhase = 0;
+    float zoomLevel = 1.0f;
 
     std::vector<std::string> visitedHistory;
     auto recordHistory = [&]() {
@@ -280,6 +365,12 @@ int main() {
     short pageH = static_cast<short>(winH - pageTop - statusH);
     Rect pageDst = {pageTop, 0, static_cast<short>(pageTop + pageH), winW};
     GWorldPtr pageGw = nullptr;
+
+    auto scaledPageViewport = [&]() -> mac::MacRect {
+        int rw = std::clamp(static_cast<int>(std::lround(static_cast<float>(winW) / zoomLevel)), 240, emuQd.screenWidth());
+        int rh = std::clamp(static_cast<int>(std::lround(static_cast<float>(pageH) / zoomLevel)), 120, emuQd.screenHeight());
+        return {0, 0, static_cast<int16_t>(rh), static_cast<int16_t>(rw)};
+    };
 
     auto recreateGWorld = [&]() {
         if (pageGw) { DisposeGWorld(pageGw); pageGw = nullptr; }
@@ -372,9 +463,19 @@ int main() {
                 TESetSelect(0, (*teUrl)->teLength, teUrl);
                 urlActive = true;
             } else if (item == 2) {
+                savePageHtmlViaStandardPutFile(web);
+            } else if (item == 3) {
                 web.reload();
-            } else if (item == 4) {
+            } else if (item == 5) {
                 running = false;
+            }
+        } else if (menuId == kMenuView) {
+            if (item == 1) {
+                zoomLevel = std::min(2.0f, zoomLevel + 0.15f);
+            } else if (item == 2) {
+                zoomLevel = std::max(0.5f, zoomLevel - 0.15f);
+            } else if (item == 3) {
+                zoomLevel = 1.0f;
             }
         } else if (menuId == kMenuEdit) {
             if (item == 6) {
@@ -508,23 +609,25 @@ int main() {
             }
         }
 
-        // Render HTML page into software QuickDraw buffer & CopyBits to window
+        // Render HTML page into software QuickDraw buffer & CopyBits to window (with View -> Zoom scaling)
         emuQd.resetClip();
         emuQd.setOrigin(0, 0);
         emuQd.clearScreen(false);
-        mac::MacRect vp = {0, 0, pageH, winW};
+        mac::MacRect vp = scaledPageViewport();
         web.render(vp, true);
-        if (pageGw) blitBufferToWindow(win, pageGw, emuQd, pageDst);
+        if (pageGw) blitBufferToWindow(win, pageGw, emuQd, pageDst, vp.width(), vp.height());
 
-        // Bottom status bar with hover preview / UA / loading progress bar + real GrowIcon!
+        // Bottom status bar with hover preview / UA / zoom / loading progress bar + real GrowIcon!
         Rect stRect = {static_cast<short>(winH - statusH), 0, winH, static_cast<short>(winW - 16)};
         MoveTo(0, stRect.top);
         LineTo(winW, stRect.top);
         MoveTo(6, static_cast<short>(winH - 4));
         bool loadingNow = web.isLoading();
+        int zoomPct = static_cast<int>(std::lround(zoomLevel * 100.0f));
+        std::string zoomTag = (zoomPct != 100) ? (" | " + std::to_string(zoomPct) + "%") : "";
         std::string st = !web.hoveredUrl().empty()
             ? ("Link: " + web.hoveredUrl())
-            : (web.statusText() + " | " + uaShortTag + " | " + web.buildInfo().modeShortLabel());
+            : (web.statusText() + " | " + uaShortTag + zoomTag + " | " + web.buildInfo().modeShortLabel());
         Str255 stP;
         copyStrToPStr(st, stP);
         DrawString(stP);
@@ -636,9 +739,15 @@ int main() {
                             urlActive = false;
                             TEDeactivate(teFind);
                             findActive = false;
-                            mac::MacRect vp = {0, 0, pageH, winW};
-                            int vx = localPt.h - pageDst.left;
-                            int vy = localPt.v - pageDst.top;
+                            mac::MacRect vp = scaledPageViewport();
+                            auto toPageCoord = [&](Point pt, int& outVx, int& outVy) {
+                                int dstW = std::max(1, static_cast<int>(pageDst.right - pageDst.left));
+                                int dstH = std::max(1, static_cast<int>(pageDst.bottom - pageDst.top));
+                                outVx = ((pt.h - pageDst.left) * vp.width()) / dstW;
+                                outVy = ((pt.v - pageDst.top) * vp.height()) / dstH;
+                            };
+                            int vx = 0, vy = 0;
+                            toPageCoord(localPt, vx, vy);
                             bool isDbl = (ev.when - lastClickTicks <= GetDblTime()) &&
                                          (std::abs(localPt.h - lastClickPt.h) <= 4) &&
                                          (std::abs(localPt.v - lastClickPt.v) <= 4);
@@ -652,7 +761,9 @@ int main() {
                                     while (StillDown()) {
                                         Point curPt;
                                         GetMouse(&curPt);
-                                        if (web.updateTextSelection(curPt.h - pageDst.left, curPt.v - pageDst.top)) {
+                                        int dvx = 0, dvy = 0;
+                                        toPageCoord(curPt, dvx, dvy);
+                                        if (web.updateTextSelection(dvx, dvy)) {
                                             paintAll();
                                         }
                                     }
@@ -663,7 +774,9 @@ int main() {
                                 while (StillDown()) {
                                     Point curPt;
                                     GetMouse(&curPt);
-                                    if (web.updateTextSelection(curPt.h - pageDst.left, curPt.v - pageDst.top)) {
+                                    int dvx = 0, dvy = 0;
+                                    toPageCoord(curPt, dvx, dvy);
+                                    if (web.updateTextSelection(dvx, dvy)) {
                                         paintAll();
                                     }
                                 }
@@ -679,6 +792,26 @@ int main() {
                     char ch = static_cast<char>(ev.message & charCodeMask);
                     bool cmd = (ev.modifiers & cmdKey) != 0;
                     if (cmd) {
+                        if (ch == '+' || ch == '=') {
+                            zoomLevel = std::min(2.0f, zoomLevel + 0.15f);
+                            needRedraw = true;
+                            break;
+                        }
+                        if (ch == '-') {
+                            zoomLevel = std::max(0.5f, zoomLevel - 0.15f);
+                            needRedraw = true;
+                            break;
+                        }
+                        if (ch == '0') {
+                            zoomLevel = 1.0f;
+                            needRedraw = true;
+                            break;
+                        }
+                        if (ch == 's' || ch == 'S') {
+                            savePageHtmlViaStandardPutFile(web);
+                            needRedraw = true;
+                            break;
+                        }
                         long mc = MenuKey(ch);
                         if (HiWord(mc) != 0) {
                             handleMenuCommand(mc);

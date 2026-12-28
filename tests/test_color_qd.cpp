@@ -1789,5 +1789,83 @@ TEST_F(ColorQDFixture, PictV2RecordingAndReplayRoundTrip) {
     mem.disposePtr(winPort);
 }
 
+// =========================================================================
+// 22. Arbitrary Dynamic Resolution up to 4K (3840x2160) + Zero HEAP2 Corruption
+// =========================================================================
+
+TEST_F(ColorQDFixture, Arbitrary4KDynamicResolutionsAndZeroHeap2Corruption) {
+    // Plant sentinel pattern at HEAP2_BASE (0x420000..0x4200FF) to prove high resolutions
+    // NEVER overflow in-RAM framebuffer into Pool 2!
+    for (uint32_t off = 0; off < 256u; off += 4u) {
+        mem.write32(HEAP2_BASE + off, 0xA55A0000u | off);
+    }
+    auto verifyHeap2Intact = [&]() {
+        for (uint32_t off = 0; off < 256u; off += 4u) {
+            ASSERT_EQ(mem.read32(HEAP2_BASE + off), 0xA55A0000u | off) << "HEAP2 corrupted at +" << off;
+        }
+    };
+
+    struct ModeCase { int w; int h; bool expectExtMono; };
+    const ModeCase cases[] = {
+        {1280, 800,  false}, // 128,000 B < 180,224 B -> fits in RAM window
+        {1440, 900,  false}, // 162,000 B < 180,224 B -> fits in RAM window
+        {1920, 1080, true},  // 259,200 B > 180,224 B -> spills safely to extMonoFB_
+        {2560, 1440, true},  // 460,800 B -> extMonoFB_
+        {3840, 2160, true},  // 1,036,800 B (4K UHD!) -> extMonoFB_
+    };
+
+    for (const auto& mc : cases) {
+        // Test 24-bit Color + 1-bit Mono dual framebuffer
+        qd.setColorMode(true);
+        qd.setDisplayMode(mc.w, mc.h, 1);
+        EXPECT_EQ(mem.screenWidth(),  static_cast<uint32_t>(mc.w));
+        EXPECT_EQ(mem.screenHeight(), static_cast<uint32_t>(mc.h));
+        EXPECT_EQ(mem.isExtMonoFramebuffer(), mc.expectExtMono);
+
+        qd.clearScreen(true);  // Full black fill across entire resolution!
+        verifyHeap2Intact();
+        qd.clearScreen(false); // Full white clear
+        verifyHeap2Intact();
+
+        // Paint a vibrant magenta rect right in the bottom-right corner
+        qd.setForeColor({220, 40, 180});
+        MacRect corner = {static_cast<int16_t>(mc.h - 20), static_cast<int16_t>(mc.w - 24),
+                          static_cast<int16_t>(mc.h - 4),  static_cast<int16_t>(mc.w - 4)};
+        qd.paintRect(corner);
+        verifyHeap2Intact();
+
+        // Verify both 1-bit framebuffer AND 24-bit colorFB_ recorded the bottom-right pixel!
+        int px = mc.w - 10;
+        int py = mc.h - 10;
+        EXPECT_TRUE(qd.getPixelGlobal(px, py));
+        const uint8_t* cfb = qd.colorFramebuffer();
+        ASSERT_NE(cfb, nullptr);
+        size_t ci = (static_cast<size_t>(py) * static_cast<size_t>(mc.w) + static_cast<size_t>(px)) * 3u;
+        EXPECT_EQ(cfb[ci + 0], 220u);
+        EXPECT_EQ(cfb[ci + 1], 40u);
+        EXPECT_EQ(cfb[ci + 2], 180u);
+    }
+
+    // Also test 8-bit Indexed Color Mode at widescreen 1280x800, 1920x1080, and 2560x1440!
+    const int idxCases[][2] = {{1280, 800}, {1920, 1080}, {2560, 1440}};
+    for (const auto& ic : idxCases) {
+        qd.setDisplayMode(ic[0], ic[1], 8);
+        EXPECT_TRUE(mem.indexedColorMode());
+        EXPECT_GE(mem.vramSize(), static_cast<size_t>(ic[0]) * static_cast<size_t>(ic[1]));
+        qd.clearScreen(false);
+        verifyHeap2Intact();
+        uint32_t addr = COLOR_VRAM_BASE + static_cast<uint32_t>((ic[1] - 5) * mem.activeScreenRowBytes() + (ic[0] - 5));
+        mem.write8(addr, 35u);
+        EXPECT_EQ(mem.read8(addr), 35u);
+        verifyHeap2Intact();
+    }
+
+    // Switching back to Classic 512x342 restores authentic SCREEN_BASE and disables extMonoFB_
+    qd.setDisplayMode(512, 342, 1);
+    EXPECT_EQ(mem.screenBase(), SCREEN_BASE);
+    EXPECT_FALSE(mem.isExtMonoFramebuffer());
+    verifyHeap2Intact();
+}
+
 } // namespace
 } // namespace mac

@@ -326,8 +326,9 @@ uint8_t* ColorQD::resolveHostPtr(uint32_t addr, uint32_t byteLen) const {
     if (addr < RAM_SIZE && byteLen <= RAM_SIZE - addr) {
         return mem_.rawRam() + addr;
     }
-    if (addr >= COLOR_VRAM_BASE && addr < COLOR_VRAM_BASE + COLOR_VRAM_SIZE &&
-        byteLen <= (COLOR_VRAM_BASE + COLOR_VRAM_SIZE) - addr) {
+    const uint32_t vramSz = mem_.vramMappedSize();
+    if (addr >= COLOR_VRAM_BASE && addr < COLOR_VRAM_BASE + vramSz &&
+        byteLen <= (COLOR_VRAM_BASE + vramSz) - addr) {
         return mem_.vram() + (addr - COLOR_VRAM_BASE);
     }
     return nullptr;
@@ -2221,7 +2222,7 @@ void ColorQD::blitCore(uint32_t currentPort,
                 uint8_t* dRow = dstHost + (dstBaseY + ry) * dst.rowBytes + dstBaseX;
                 std::memmove(dRow, sRow, static_cast<size_t>(cw));
             }
-            if (dst.baseAddr >= COLOR_VRAM_BASE && dst.baseAddr < COLOR_VRAM_BASE + COLOR_VRAM_SIZE) {
+            if (dst.baseAddr >= COLOR_VRAM_BASE && dst.baseAddr < COLOR_VRAM_BASE + mem_.vramMappedSize()) {
                 mem_.markVramDirty();
             }
             return;
@@ -2314,7 +2315,7 @@ void ColorQD::blitCore(uint32_t currentPort,
             goto general_path;
         }
 
-        if (dst.baseAddr >= COLOR_VRAM_BASE && dst.baseAddr < COLOR_VRAM_BASE + COLOR_VRAM_SIZE) {
+        if (dst.baseAddr >= COLOR_VRAM_BASE && dst.baseAddr < COLOR_VRAM_BASE + mem_.vramMappedSize()) {
             mem_.markVramDirty();
         }
         return;
@@ -2468,7 +2469,7 @@ void ColorQD::blitCore(uint32_t currentPort,
             }
         }
 
-        if (dst.baseAddr >= COLOR_VRAM_BASE && dst.baseAddr < COLOR_VRAM_BASE + COLOR_VRAM_SIZE) {
+        if (dst.baseAddr >= COLOR_VRAM_BASE && dst.baseAddr < COLOR_VRAM_BASE + mem_.vramMappedSize()) {
             mem_.markVramDirty();
         }
         return;
@@ -2839,7 +2840,7 @@ general_path:
         }
     }
 
-    if (dst.baseAddr >= COLOR_VRAM_BASE && dst.baseAddr < COLOR_VRAM_BASE + COLOR_VRAM_SIZE) {
+    if (dst.baseAddr >= COLOR_VRAM_BASE && dst.baseAddr < COLOR_VRAM_BASE + mem_.vramMappedSize()) {
         mem_.markVramDirty();
     } else if (dst.baseAddr == mem_.screenBase()) {
         mem_.markDisplayDirty();
