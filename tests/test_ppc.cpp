@@ -6962,5 +6962,400 @@ TEST(PPCToolboxTest, MacWebPPCLiveCssCursorAtReflection) {
     EXPECT_FALSE(tb.isAppCrashed());
 }
 
+TEST(PPCToolboxTest, SynthPPCOscilloscopeWaveformsAndKeyboardCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("synth-ppc", err)) << err;
+    for (int i = 0; i < 6; ++i) tb.tickFrame(1500000u);
+    ASSERT_TRUE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+    EXPECT_EQ(tb.currentAppName(), "Synth & Oscilloscope (PPC)");
+    EXPECT_TRUE(tb.missingImports().empty());
+
+    std::vector<uint8_t> rgb(640 * 480 * 3);
+    auto hashRegion = [&](int x0, int y0, int x1, int y1) -> uint64_t {
+        qd.renderIndexedToRGB(rgb.data());
+        uint64_t h = 1469598103934665603ULL;
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                size_t idx = static_cast<size_t>((y * 640 + x) * 3);
+                h = (h ^ rgb[idx + 0]) * 1099511628211ULL;
+                h = (h ^ rgb[idx + 1]) * 1099511628211ULL;
+                h = (h ^ rgb[idx + 2]) * 1099511628211ULL;
+            }
+        }
+        return h;
+    };
+    auto stepKey = [&](uint8_t ascii, uint8_t vk) {
+        tb.postKeyDown(ascii, vk, 0);
+        for (int i = 0; i < 5; ++i) tb.tickFrame(1500000u);
+    };
+
+    // Window content origin is (left=40, top=42); scope=(12..368, 38..216), spectrum=(380..548, 38..216)
+    const uint64_t scopeSine = hashRegion(52, 80, 408, 296);
+    const uint64_t specSine  = hashRegion(420, 80, 588, 296);
+    const uint64_t pianoA4   = hashRegion(52, 272, 588, 406);
+
+    stepKey('2', 0x13); // Square
+    const uint64_t scopeSq = hashRegion(52, 80, 408, 296);
+    const uint64_t specSq  = hashRegion(420, 80, 588, 296);
+    stepKey('3', 0x14); // Saw
+    const uint64_t scopeSaw = hashRegion(52, 80, 408, 296);
+    const uint64_t specSaw  = hashRegion(420, 80, 588, 296);
+    stepKey('4', 0x15); // Triangle
+    const uint64_t scopeTri = hashRegion(52, 80, 408, 296);
+    const uint64_t specTri  = hashRegion(420, 80, 588, 296);
+
+    // All 4 waveforms produce distinct oscilloscope traces and distinct 16-band harmonic spectra
+    EXPECT_NE(scopeSine, scopeSq);
+    EXPECT_NE(scopeSine, scopeSaw);
+    EXPECT_NE(scopeSine, scopeTri);
+    EXPECT_NE(scopeSq, scopeSaw);
+    EXPECT_NE(scopeSq, scopeTri);
+    EXPECT_NE(scopeSaw, scopeTri);
+    EXPECT_NE(specSine, specSq);
+    EXPECT_NE(specSine, specSaw);
+    EXPECT_NE(specSq, specSaw);
+    EXPECT_NE(specSaw, specTri);
+
+    // Click C4 piano key (leftmost key: x=40+30, y=42+330) -> highlight moves from A4 to C4
+    tb.postMouseDown(70, 372, 0);
+    tb.postMouseUp(70, 372, 0);
+    for (int i = 0; i < 5; ++i) tb.tickFrame(1500000u);
+    const uint64_t pianoC4 = hashRegion(52, 272, 588, 406);
+    EXPECT_NE(pianoC4, pianoA4);
+
+    // Press 'k' -> C5 key highlight differs from both A4 and C4
+    stepKey('k', 0x28);
+    const uint64_t pianoC5 = hashRegion(52, 272, 588, 406);
+    EXPECT_NE(pianoC5, pianoC4);
+    EXPECT_NE(pianoC5, pianoA4);
+
+    // Quit cleanly with 'q'
+    stepKey('q', 0x0C);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCDialogManagerAppendDITLAndGuestModalFilterCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 1);
+    PPCToolbox tb(mem, cpu, qd);
+    tb.colorQD().initMainDevice(640, 480, 8);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    auto makeDitl = [&](const std::vector<std::tuple<int16_t, int16_t, int16_t, int16_t, uint8_t, std::string>>& items) {
+        std::vector<uint8_t> raw;
+        uint16_t nMinus1 = static_cast<uint16_t>(items.size() - 1u);
+        raw.push_back(static_cast<uint8_t>(nMinus1 >> 8));
+        raw.push_back(static_cast<uint8_t>(nMinus1 & 0xFFu));
+        for (const auto& [t, l, b, r, ty, txt] : items) {
+            raw.insert(raw.end(), {0, 0, 0, 0});
+            auto push16 = [&](int16_t v) {
+                raw.push_back(static_cast<uint8_t>((static_cast<uint16_t>(v) >> 8) & 0xFFu));
+                raw.push_back(static_cast<uint8_t>(static_cast<uint16_t>(v) & 0xFFu));
+            };
+            push16(t); push16(l); push16(b); push16(r);
+            raw.push_back(ty);
+            raw.push_back(static_cast<uint8_t>(txt.size()));
+            raw.insert(raw.end(), txt.begin(), txt.end());
+            if (txt.size() & 1u) raw.push_back(0);
+        }
+        uint32_t h = mem.newHandle(static_cast<uint32_t>(raw.size()), true);
+        mem.writeBytes(mem.derefHandle(h), raw.data(), static_cast<uint32_t>(raw.size()));
+        return h;
+    };
+
+    uint32_t qdG = tb.qdGlobalsAddr();
+    call("InitGraf", {qdG + 202u});
+    call("InitWindows", {});
+
+    uint32_t ditlBase = makeDitl({
+        {60, 180, 80, 240, 4, "OK"},
+        {60, 100, 80, 160, 4, "Cancel"},
+    });
+    uint32_t rectP = mem.newPtr(16u, true);
+    mem.writeRect(rectP, {80, 120, 180, 380}); // 260 x 100
+    uint32_t titleP = mem.newPtr(32u, true);
+    mem.writePString(titleP, "TestDlg");
+    uint32_t dlg = call("NewDialog", {0u, rectP, titleP, 1u, 1u, 0xFFFFFFFFu, 0u, 0u, ditlBase});
+    ASSERT_NE(dlg, 0u);
+    EXPECT_EQ(s16(call("CountDITL", {dlg})), 2);
+
+    // Append 2 items at bottom (method=2) and check window grew taller
+    uint32_t ditlExt = makeDitl({
+        {8, 16, 26, 180, 5, "Option"},
+        {32, 16, 48, 220, 8, "Extra"},
+    });
+    call("AppendDITL", {dlg, ditlExt, 2u});
+    EXPECT_EQ(s16(call("CountDITL", {dlg})), 4);
+    MacRect afterPr = mem.readRect(dlg + 16u);
+    EXPECT_GT(afterPr.height(), 100);
+
+    // ShortenDITL removes 1 trailing item
+    call("ShortenDITL", {dlg, 1u});
+    EXPECT_EQ(s16(call("CountDITL", {dlg})), 3);
+
+    // Default / Cancel / TracksCursor
+    EXPECT_EQ(s16(call("SetDialogDefaultItem", {dlg, 1u})), 0);
+    EXPECT_EQ(s16(call("SetDialogCancelItem", {dlg, 2u})), 0);
+    EXPECT_EQ(s16(call("SetDialogTracksCursor", {dlg, 1u})), 0);
+
+    // GetStdFilterProc returns a callable TVector
+    uint32_t procOut = mem.newPtr(8u, true);
+    EXPECT_EQ(s16(call("GetStdFilterProc", {procOut})), 0);
+    uint32_t stdProc = mem.read32(procOut);
+    ASSERT_NE(stdProc, 0u);
+
+    uint32_t itemHitP = mem.newPtr(4u, true);
+    // Return -> defaultItem (1)
+    tb.postKeyDown(0x0D, 0x24, 0);
+    call("ModalDialog", {0u, itemHitP});
+    EXPECT_EQ(s16(mem.read16(itemHitP)), 1);
+    // Esc -> cancelItem (2)
+    tb.postKeyDown(0x1B, 0x35, 0);
+    call("ModalDialog", {0u, itemHitP});
+    EXPECT_EQ(s16(mem.read16(itemHitP)), 2);
+    // Cmd+. -> cancelItem (2)
+    tb.postKeyDown('.', 0x2F, 0x0100);
+    call("ModalDialog", {0u, itemHitP});
+    EXPECT_EQ(s16(mem.read16(itemHitP)), 2);
+
+    // Direct invocation of stdProc TVector with synthetic Esc event
+    uint32_t synEvt = mem.newPtr(20u, true);
+    mem.write16(synEvt + 0u, 3u); // keyDown
+    mem.write32(synEvt + 2u, 0x1Bu);
+    mem.write16(itemHitP, 99u);
+    uint32_t stdArgs[3] = {dlg, synEvt, itemHitP};
+    EXPECT_EQ(cpu.callTVector(stdProc, stdArgs, 3u) & 0xFFu, 1u);
+    EXPECT_EQ(s16(mem.read16(itemHitP)), 2);
+
+    // Guest 32-bit BE PPC ModalFilterProc wrapped in a real 0xAAFE RoutineDescriptor (kPowerPCISA = 1)
+    uint32_t codeP = mem.newPtr(32u, true);
+    uint32_t tvecP = mem.newPtr(16u, true);
+    uint32_t uppP  = mem.newPtr(32u, true);
+    mem.write32(codeP + 0u,  0x38600003u); // li r3, 3
+    mem.write32(codeP + 4u,  0xB0650000u); // sth r3, 0(r5)
+    mem.write32(codeP + 8u,  0x38600001u); // li r3, 1
+    mem.write32(codeP + 12u, 0x4E800020u); // blr
+    mem.write32(tvecP + 0u, codeP);
+    mem.write32(tvecP + 4u, 0u);
+    mem.write16(uppP + 0u,  0xAAFEu);      // _MixedModeMagic
+    mem.write16(uppP + 10u, 0u);           // routineCount - 1 = 0
+    mem.write8 (uppP + 12u + 5u, 1u);      // ISA = kPowerPCISA (1)
+    mem.write32(uppP + 12u + 8u, tvecP);   // procDescriptor = TVector*
+    mem.write16(itemHitP, 0u);
+    tb.postKeyDown('x', 0x07, 0);
+    call("ModalDialog", {uppP, itemHitP});
+    EXPECT_EQ(s16(mem.read16(itemHitP)), 3);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCWindowManagerZoomColorTablesAndInvalRgnCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 1);
+    PPCToolbox tb(mem, cpu, qd);
+    tb.colorQD().initMainDevice(640, 480, 8);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+
+    call("InitGraf", {tb.qdGlobalsAddr() + 202u});
+    call("InitWindows", {});
+
+    uint32_t rectP = mem.newPtr(16u, true);
+    mem.writeRect(rectP, {60, 50, 260, 350}); // 300 x 200
+    uint32_t titleP = mem.newPtr(32u, true);
+    mem.writePString(titleP, "WMgrTest");
+    uint32_t win = call("NewCWindow", {0u, rectP, titleP, 1u, 8u /*zoomDocProc*/, 0xFFFFFFFFu, 1u, 0u});
+    ASSERT_NE(win, 0u);
+    call("SetPort", {win});
+
+    // GetAuxWin before SetWinColor returns false (default table)
+    uint32_t auxOut = mem.newPtr(8u, true);
+    EXPECT_EQ(call("GetAuxWin", {win, auxOut}) & 0xFFu, 0u);
+    uint32_t defAuxH = mem.read32(auxOut);
+    ASSERT_NE(defAuxH, 0u);
+    EXPECT_NE(mem.read32(mem.derefHandle(defAuxH) + 8u), 0u);
+
+    // Custom WinCTab via SetWinColor -> GetAuxWin returns true and exact handle
+    uint32_t ctabH = mem.newHandle(48u, true);
+    uint32_t cp = mem.derefHandle(ctabH);
+    mem.write32(cp + 0u, 7u);
+    mem.write16(cp + 6u, 4u);
+    mem.write16(cp + 8u, 0u);
+    mem.write16(cp + 10u, 0x2000u);
+    mem.write16(cp + 12u, 0x8000u);
+    mem.write16(cp + 14u, 0xA000u);
+    call("SetWinColor", {win, ctabH});
+    EXPECT_EQ(call("GetAuxWin", {win, auxOut}) & 0xFFu, 1u);
+    uint32_t custAuxH = mem.read32(auxOut);
+    EXPECT_EQ(mem.read32(mem.derefHandle(custAuxH) + 8u), ctabH);
+
+    // SetDeskCPat changes desktop background pixels cleanly
+    std::vector<uint8_t> deskRgb(640 * 480 * 3);
+    auto sampleDesk = [&]() -> uint32_t {
+        qd.renderIndexedToRGB(deskRgb.data());
+        size_t i = static_cast<size_t>((400 * 640 + 500) * 3);
+        return (static_cast<uint32_t>(deskRgb[i]) << 16) |
+               (static_cast<uint32_t>(deskRgb[i + 1]) << 8) | deskRgb[i + 2];
+    };
+    const uint32_t deskBefore = sampleDesk();
+    uint32_t ppH = call("NewPixPat", {});
+    ASSERT_NE(ppH, 0u);
+    uint32_t rgbP = mem.newPtr(8u, true);
+    mem.write16(rgbP + 0u, 0x1000u);
+    mem.write16(rgbP + 2u, 0x6000u);
+    mem.write16(rgbP + 4u, 0xB000u);
+    call("MakeRGBPat", {ppH, rgbP});
+    call("SetDeskCPat", {ppH});
+    const uint32_t deskAfter = sampleDesk();
+    EXPECT_NE(deskAfter, deskBefore);
+    call("SetDeskCPat", {0u}); // revert cleanly
+
+    // Exact updateRgn algebra: EndUpdate clears; InvalRect/ValidRect/InvalRgn/ValidRgn update it
+    call("EndUpdate", {win});
+    uint32_t ur = mem.read32(win + 122u);
+    ASSERT_NE(ur, 0u);
+    EXPECT_TRUE(tb.colorQD().emptyRgn(ur));
+
+    mem.writeRect(rectP, {10, 20, 90, 120});
+    call("InvalRect", {rectP});
+    EXPECT_FALSE(tb.colorQD().emptyRgn(ur));
+    // ValidRect half of it -> still non-empty
+    mem.writeRect(rectP, {10, 20, 50, 120});
+    call("ValidRect", {rectP});
+    EXPECT_FALSE(tb.colorQD().emptyRgn(ur));
+    // ValidRect remaining half -> empty!
+    mem.writeRect(rectP, {50, 20, 90, 120});
+    call("ValidRect", {rectP});
+    EXPECT_TRUE(tb.colorQD().emptyRgn(ur));
+
+    // InvalRgn + ValidRgn round-trip
+    uint32_t rgn = call("NewRgn", {});
+    tb.colorQD().setRectRgn(rgn, 5, 5, 45, 55);
+    call("InvalRgn", {rgn});
+    EXPECT_FALSE(tb.colorQD().emptyRgn(ur));
+    call("ValidRgn", {rgn});
+    EXPECT_TRUE(tb.colorQD().emptyRgn(ur));
+
+    // ZoomWindow out -> stdState (bigger than 300x200), ZoomWindow in -> restores 300x200
+    call("ZoomWindow", {win, 8u /*inZoomOut*/, 1u});
+    MacRect zoomed = mem.readRect(win + 16u);
+    EXPECT_GT(zoomed.width(), 300);
+    EXPECT_GT(zoomed.height(), 200);
+    call("ZoomWindow", {win, 7u /*inZoomIn*/, 1u});
+    MacRect restored = mem.readRect(win + 16u);
+    EXPECT_EQ(restored.width(), 300);
+    EXPECT_EQ(restored.height(), 200);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCMultiFileResourceChainReadOnlyAndUnique1ID) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    uint32_t pBase = mem.newPtr(32u, true);
+    uint32_t pOver = mem.newPtr(32u, true);
+    uint32_t pName = mem.newPtr(32u, true);
+    mem.writePString(pBase, "BaseRes");
+    mem.writePString(pOver, "OverRes");
+    mem.writePString(pName, "item");
+
+    const uint32_t kType = fourCC("TEST");
+    int16_t vRef = tb.vfs().curVolRefNum();
+
+    // Create & populate BaseRes (read-write first)
+    call("CreateResFile", {pBase});
+    int16_t baseRW = s16(call("OpenRFPerm", {pBase, static_cast<uint32_t>(vRef), 3u /*fsRdWrPerm*/}));
+    ASSERT_GT(baseRW, 1);
+    uint32_t hB = mem.newHandle(4u, true);
+    mem.write32(mem.derefHandle(hB), 0x42415345u); // 'BASE'
+    call("AddResource", {hB, kType, 128u, pName});
+    EXPECT_EQ(s16(call("ResError", {})), 0);
+    call("UpdateResFile", {static_cast<uint32_t>(baseRW)});
+    call("CloseResFile", {static_cast<uint32_t>(baseRW)});
+
+    // Reopen BaseRes read-only via OpenRFPerm(fsRdPerm=1) -> AddResource fails with mapReadOnly (-199)
+    int16_t baseRO = s16(call("OpenRFPerm", {pBase, static_cast<uint32_t>(vRef), 1u /*fsRdPerm*/}));
+    ASSERT_GT(baseRO, 1);
+    uint32_t hRO = mem.newHandle(4u, true);
+    mem.write32(mem.derefHandle(hRO), 0x4E4F5045u);
+    call("AddResource", {hRO, kType, 200u, pName});
+    EXPECT_EQ(s16(call("ResError", {})), MacVFS::mapReadOnly);
+
+    // Create & open OverRes via HOpenResFile read-write, add 128 and 129
+    call("CreateResFile", {pOver});
+    int16_t overRef = s16(call("HOpenResFile", {static_cast<uint32_t>(vRef), 0u, pOver, 3u}));
+    ASSERT_GT(overRef, 1);
+    EXPECT_EQ(s16(call("CurResFile", {})), overRef);
+    uint32_t hO1 = mem.newHandle(4u, true);
+    uint32_t hO2 = mem.newHandle(4u, true);
+    mem.write32(mem.derefHandle(hO1), 0x4F565231u);
+    mem.write32(mem.derefHandle(hO2), 0x4F565232u);
+    call("AddResource", {hO1, kType, 128u, pName});
+    EXPECT_EQ(s16(call("ResError", {})), 0);
+    call("AddResource", {hO2, kType, 129u, pName});
+    EXPECT_EQ(s16(call("ResError", {})), 0);
+
+    // Unique1ID avoids 128 and 129 in OverRes
+    int16_t uid = s16(call("Unique1ID", {kType}));
+    EXPECT_NE(uid, 128);
+    EXPECT_NE(uid, 129);
+
+    // Get1Resource finds OverRes's 128; switching UseResFile(baseRO) finds BaseRes's 128
+    uint32_t gotOver = call("Get1Resource", {kType, 128u});
+    ASSERT_NE(gotOver, 0u);
+    EXPECT_EQ(s16(call("HomeResFile", {gotOver})), overRef);
+    EXPECT_EQ(mem.read32(mem.derefHandle(gotOver)), 0x4F565231u);
+
+    call("UseResFile", {static_cast<uint32_t>(baseRO)});
+    EXPECT_EQ(s16(call("CurResFile", {})), baseRO);
+    uint32_t gotBase = call("Get1Resource", {kType, 128u});
+    ASSERT_NE(gotBase, 0u);
+    EXPECT_EQ(s16(call("HomeResFile", {gotBase})), baseRO);
+    EXPECT_EQ(mem.read32(mem.derefHandle(gotBase)), 0x42415345u);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
 } // namespace
 } // namespace mac

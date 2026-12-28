@@ -1258,6 +1258,7 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     hdItems_.push_back(mkHD("Graphing Calculator (PPC)", 3, "ppc:graphcalc", fourCC("APPL"), fourCC("GRPH"), 245760, false));
     hdItems_.push_back(mkHD("Launcher",         4, "launcher",       fourCC("APPL"), fourCC("LNCH"),  65536, false));
     hdItems_.push_back(mkHD("Raytracer (PPC)",  3, "ppc:raytrace",   fourCC("APPL"), fourCC("RAYT"), 196608, false));
+    hdItems_.push_back(mkHD("Synth (PPC)",      3, "ppc:synth",      fourCC("APPL"), fourCC("SNTH"), 163840, false));
 
     webUrlInput_ = "about:home";
     webUrlCursor_ = webUrlInput_.size();
@@ -1364,6 +1365,9 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     sysProfScroll_ = 0;
     sharingFocusField_ = 0;
     windowShadeSoundCount_ = 0;
+    sleeping_ = false;
+    sleepFrame_ = 0;
+    savedTextDocs_.clear();
     lastExportedBookmarksHtml_.clear();
     alarmExpanded_ = false;
     alarmEnabled_ = false;
@@ -1451,6 +1455,8 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             return hi ? MacRect{62, 70, 412, 560} : MacRect{26, 22, 332, 488};
         case DeskWinKind::SharingSetup:
             return hi ? MacRect{96, 80, 404, 510} : MacRect{32, 40, 332, 470};
+        case DeskWinKind::EnergySaver:
+            return hi ? MacRect{92, 92, 372, 512} : MacRect{36, 46, 316, 466};
         case DeskWinKind::Calculator: {
             int16_t cw = calcTapeOpen_ ? 312 : 126;
             return {66, 330, 260, static_cast<int16_t>(330 + cw)};
@@ -1874,7 +1880,8 @@ bool MacDesktop::launchBuiltin68kApp(const std::string& id) {
         id == "mandelbrot-ppc" || id == "mandelbrot" ||
         id == "quickdraw-ppc" || id == "qd-ppc" || id == "bounce-ppc" ||
         id == "graphcalc-ppc" || id == "graphcalc" ||
-        id == "raytrace-ppc" || id == "raytrace" || id == "raytracer-ppc" || id == "raytracer") {
+        id == "raytrace-ppc" || id == "raytrace" || id == "raytracer-ppc" || id == "raytracer" ||
+        id == "synth-ppc" || id == "synth") {
         return launchBuiltinPPCApp(id);
     }
     bootPhase_ = 2;
@@ -1928,6 +1935,25 @@ bool MacDesktop::launchBuiltinPPCApp(const std::string& id) {
             showToast("Launched PowerPC native 32-bit Raytracer (PPC).");
         } else {
             showToast(err.empty() ? "Failed to launch Raytracer (PPC)." : ("Raytracer (PPC): " + err));
+        }
+        return ok;
+    }
+    if (id == "synth-ppc" || id == "synth") {
+        lastPPCRequest_ = "synth-ppc";
+        bootPhase_ = 2;
+        if (tb_.isAppRunning()) tb_.stopApplication();
+        ppcTb_.setAudio(tb_.audio());
+        ppcTb_.setWebEngine(&tb_.webEngine());
+        if (!vfsPersistDir_.empty()) {
+            ppcTb_.vfs().setHostPersistDir(vfsPersistDir_);
+        }
+        std::string err;
+        bool ok = ppcTb_.launchDemo("synth-ppc", err);
+        if (ok) {
+            recordRecentApp({"Synth (PPC)", "builtin_ppc", "synth-ppc", -1, -1, -1});
+            showToast("Launched PowerPC native 32-bit Synth (PPC).");
+        } else {
+            showToast(err.empty() ? "Failed to launch Synth (PPC)." : ("Synth (PPC): " + err));
         }
         return ok;
     }
@@ -2207,14 +2233,25 @@ void MacDesktop::tick() {
         if (dblTestFlash_ == 0) dirty_ = true;
     }
     tickPrintMonitor();
+    // Energy Saver sleep screen breathing LED & idle auto-sleep
+    if (sleeping_) {
+        sleepFrame_++;
+        if ((sleepFrame_ % 4) == 0) dirty_ = true;
+        if (dirty_) render();
+        return;
+    }
     // Classic Mac Screen Saver animation & idle-timeout activation
     if (screenSaverActive_) {
         screenSaverFrame_++;
         if (screenSaverGrace_ > 0) screenSaverGrace_--;
         dirty_ = true;
-    } else if (screenSaverTimeoutMin_ > 0 && bootPhase_ >= 2 && !shutDownScreen_ &&
-               !tb_.isAppRunning() && !ppcTb_.isAppRunning()) {
-        if (++idleTicks_ >= screenSaverTimeoutMin_ * 3600) startScreenSaver();
+    } else if (bootPhase_ >= 2 && !shutDownScreen_ && !tb_.isAppRunning() && !ppcTb_.isAppRunning()) {
+        int activeSleepMin = (separateDispSleep_ && dispSleepMin_ > 0) ? dispSleepMin_ : sysSleepMin_;
+        if (screenSaverTimeoutMin_ > 0 || activeSleepMin > 0) {
+            idleTicks_++;
+            if (activeSleepMin > 0 && idleTicks_ >= activeSleepMin * 3600) enterSleep();
+            else if (screenSaverTimeoutMin_ > 0 && idleTicks_ >= screenSaverTimeoutMin_ * 3600) startScreenSaver();
+        }
     }
 
     if (shutDownScreen_) {
@@ -2438,6 +2475,11 @@ void MacDesktop::render() {
 
     if (tb_.isAppRunning() || ppcTb_.isAppRunning()) {
         return; // Running 68k/PowerPC application owns the QuickDraw framebuffer!
+    }
+
+    if (sleeping_) {
+        renderSleepScreen();
+        return;
     }
 
     if (screenSaverActive_) {
@@ -2813,13 +2855,26 @@ std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
     int sw = qd_.screenWidth();
     std::string apple(1, static_cast<char>(CHAR_APPLE_LOGO));
 
-    // Build live Application Menu items (Hide Finder / Hide Others / Show All / open windows)
+    // Build live Application Menu items (preserve items 0..4 for Finder compatibility + Hide <Active App>)
+    std::string hideActiveLabel = "Hide Active";
+    if (!windows_.empty()) {
+        for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+            if (!windows_[static_cast<size_t>(i)].visible) continue;
+            std::string t = windows_[static_cast<size_t>(i)].title;
+            size_t dash = t.find(" - ");
+            if (dash != std::string::npos) t = t.substr(0, dash);
+            if (t.size() > 18) t = t.substr(0, 17) + ".";
+            hideActiveLabel = "Hide " + t;
+            break;
+        }
+    }
     std::vector<std::string> appItems = {
         finderHidden_ ? "Show Finder" : "Hide Finder",
         "Hide Others",
         "Show All",
         "-",
-        "Finder"
+        "Finder",
+        hideActiveLabel
     };
     for (const auto& w : windows_) {
         if (w.kind == DeskWinKind::EmptyTrashConfirm || w.kind == DeskWinKind::StickyCloseConfirm ||
@@ -2836,7 +2891,7 @@ std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
         {"Edit",    74, 36, {"Undo", "-", "Cut", "Copy", "Paste", "Clear", "-", "Select All", "-", "Create Text Clipping"}, false},
         {"View",    112, 42, {"by Small Icon", "by Icon", "by Name", "by Size", "by Kind", "by Label", "by Date", "-", "Clean Up by Name", "Clean Up Selection"}, false},
         {"Label",   156, 46, {"None", "Essential", "Hot", "In Progress", "Cool", "Personal", "Project 1", "Project 2"}, false},
-        {"Special", 204, 56, {"Clean Up Window", "Clean Up Desktop", "Empty Trash...", "-", "Restart...", "Shut Down...", "-", "Eject", "Erase Disk...", "-", "Start Screen Saver"}, false},
+        {"Special", 204, 56, {"Clean Up Window", "Clean Up Desktop", "Empty Trash...", "-", "Restart...", "Shut Down...", "-", "Eject", "Erase Disk...", "-", "Start Screen Saver", "Sleep"}, false},
         {"?",       sw - 44, 18, {"About Balloon Help...", "-", balloonHelpEnabled_ ? "Hide Balloons" : "Show Balloons", "Finder Shortcuts", "-", "Macintosh Guide"}, true},
         {"App",     sw - 25, 23, std::move(appItems), true}
     };
@@ -3377,6 +3432,9 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
         case DeskWinKind::SharingSetup:
             renderSharingSetup(w, active);
             break;
+        case DeskWinKind::EnergySaver:
+            renderEnergySaver(w);
+            break;
     }
 
     qd_.resetClip();
@@ -3818,6 +3876,7 @@ void MacDesktop::renderTeachText(const DeskWindow& w, bool active) {
     drawTool(262, 316, speakingTicks_ > 0 ? "Speaking" : "Speak", speakingTicks_ > 0, STYLE_PLAIN);
     drawTool(318, 386, std::string("Voice: ") + speechVoiceName(speechVoice_), false, STYLE_PLAIN);
     drawTool(392, 428, "Find", textFindOpen_, STYLE_PLAIN);
+    drawTool(432, 468, "Save", false, STYLE_PLAIN);
 
     // Text rendering with word/line wrap, vertical scroll offset & blinking caret
     MacRect savedClip = qd_.state().clipRect;
@@ -5009,6 +5068,9 @@ void MacDesktop::renderSystemFolder(const DeskWindow& w) {
         qd_.drawStringAt(static_cast<int16_t>(ix + 16 - sw2 / 2), static_cast<int16_t>(iy + 60), kFolders[i].sub);
     }
     if (height >= 200) {
+        qd_.drawButton({static_cast<int16_t>(height - 22), static_cast<int16_t>(width - 236),
+                        static_cast<int16_t>(height - 4), static_cast<int16_t>(width - 128)},
+                       "Energy Saver...", false);
         qd_.drawButton({static_cast<int16_t>(height - 22), static_cast<int16_t>(width - 122),
                         static_cast<int16_t>(height - 4), static_cast<int16_t>(width - 12)},
                        "Sharing Setup...", false);
@@ -5178,6 +5240,7 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
                       qd_.screenWidth(), qd_.screenHeight(),
                       qd_.colorMode() ? "Color" : "Mono");
         qd_.drawStringAt(14, 258, dispInfo);
+        qd_.drawButton({246, 360, 263, static_cast<int16_t>(std::min(width - 10, 436))}, "Energy...", false);
 
         // General Controls: Menu Blinking, Insertion Point Blinking & Launcher at startup
         qd_.moveTo(10, 266); qd_.lineTo(static_cast<int16_t>(width - 12), 266);
@@ -6661,6 +6724,8 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
     } else if (menuIdx == 5) { // Special Menu
         if (itemIdx == 10) { // Start Screen Saver
             startScreenSaver();
+        } else if (itemIdx == 11) { // Sleep
+            enterSleep();
         } else if (itemIdx == 0) { // Clean Up Window
             if (auto* tw = topWindow(); tw && (tw->kind == DeskWinKind::FinderHD ||
                 tw->kind == DeskWinKind::FinderVolume || tw->kind == DeskWinKind::FinderTrash)) {
@@ -6713,11 +6778,13 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
                     break;
                 }
             }
-        } else if (itemIdx >= 5) {
+        } else if (itemIdx == 5) {
+            hideActiveWindow();
+        } else if (itemIdx >= 6) {
             size_t wIdx = 0;
             for (auto& w : windows_) {
                 if (w.kind == DeskWinKind::EmptyTrashConfirm) continue;
-                if (static_cast<int>(5 + wIdx) == itemIdx) {
+                if (static_cast<int>(6 + wIdx) == itemIdx) {
                     w.visible = true;
                     w.shaded = false;
                     if (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
@@ -6825,6 +6892,8 @@ void MacDesktop::launchHDItem(const HDItem& item) {
     } else if (item.actionId == "launcher") {
         openOrFocusWindow(DeskWinKind::Launcher, "Launcher", defaultRectForKind(DeskWinKind::Launcher));
         recordRecentApp({item.name, "desk_win", "launcher", -1, -1, static_cast<int>(DeskWinKind::Launcher)});
+    } else if (item.actionId.rfind("stdoc:", 0) == 0) {
+        openSavedSimpleTextDoc(item.actionId.substr(6));
     } else if (item.actionId.rfind("bookmarks:", 0) == 0 && !lastExportedBookmarksHtml_.empty()) {
         openOrFocusWindow(DeskWinKind::WebBrowser, "MacWeb 7.5 (litehtml + QuickJS)", defaultRectForKind(DeskWinKind::WebBrowser));
         openWebGeneratedTab("about:bookmarks", lastExportedBookmarksHtml_);
@@ -7324,6 +7393,11 @@ void MacDesktop::executeContextMenuAction(const ContextMenuItem& item) {
 void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClick) {
     idleTicks_ = 0;
     menuBlinkTicks_ = 0;
+    if (sleeping_) {
+        mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
+        wakeFromSleep();
+        return;
+    }
     if (screenSaverActive_) { // Any click wakes the Mac without passing the click through
         mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
         stopScreenSaver();
@@ -7755,6 +7829,9 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             case DeskWinKind::SharingSetup:
                 handleSharingSetupClick(*fw, lx, ly);
                 break;
+            case DeskWinKind::EnergySaver:
+                handleEnergySaverClick(*fw, lx, ly);
+                break;
         }
         render();
         return;
@@ -7830,6 +7907,7 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
 
 void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
     idleTicks_ = 0;
+    if (sleeping_) return;
     if (screenSaverActive_) {
         int dx = x - screenSaverAnchor_.h;
         int dy = y - screenSaverAnchor_.v;
@@ -8227,7 +8305,7 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
 
 void MacDesktop::onMouseUp(int x, int y) {
     idleTicks_ = 0;
-    if (screenSaverActive_) return;
+    if (sleeping_ || screenSaverActive_) return;
     mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
     mouseDown_ = false;
 
@@ -8495,6 +8573,10 @@ void MacDesktop::onMouseWheel(int deltaY) {
 void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool cmd) {
     idleTicks_ = 0;
     menuBlinkTicks_ = 0;
+    if (sleeping_) {
+        wakeFromSleep();
+        return;
+    }
     if (screenSaverActive_) {
         stopScreenSaver();
         return;
@@ -8566,6 +8648,18 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
             render();
         }
         return;
+    }
+    if (cmd && (ascii == 's' || ascii == 'S') && !shift) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::TeachText && !tw->shaded) {
+            if (!textDocHostPath_.empty()) {
+                std::string statusMsg;
+                saveCurrentTextDocument(statusMsg);
+            } else {
+                saveSimpleTextToHD();
+            }
+            render();
+            return;
+        }
     }
     if (cmd && (ascii == 't' || ascii == 'T')) {
         if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
@@ -9279,6 +9373,8 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         }
     } else if (tw->kind == DeskWinKind::SharingSetup) {
         handleSharingSetupKey(ascii);
+    } else if (tw->kind == DeskWinKind::EnergySaver) {
+        if (ascii == 27) closeWindow(tw->id);
     } else if (tw->kind == DeskWinKind::FinderFolder) {
         if ((ascii == '\r' || ascii == '\n') && tw->selectedItem >= 0) {
             const auto* items = folderItems(tw->volumeIndex);
@@ -10064,6 +10160,15 @@ void MacDesktop::handleTeachTextClick(const DeskWindow& w, int lx, int ly, bool 
         if (inTool(392, 428)) {
             if (textFindOpen_) closeTextFind();
             else openTextFind();
+            return;
+        }
+        if (inTool(432, 468)) {
+            if (!textDocHostPath_.empty()) {
+                std::string statusMsg;
+                saveCurrentTextDocument(statusMsg);
+            } else {
+                saveSimpleTextToHD();
+            }
             return;
         }
     } else {
@@ -10992,9 +11097,15 @@ void MacDesktop::handleExtensionsManagerClick(const DeskWindow& w, int lx, int l
 void MacDesktop::handleSystemFolderClick(const DeskWindow& w, int lx, int ly, bool dbl) {
     int width = w.rect.width();
     int height = w.rect.height();
-    if (height >= 200 && ly >= height - 22 && ly <= height - 4 && lx >= width - 122 && lx <= width - 12) {
-        openSharingSetup();
-        return;
+    if (height >= 200 && ly >= height - 22 && ly <= height - 4) {
+        if (lx >= width - 236 && lx <= width - 128) {
+            openEnergySaver();
+            return;
+        }
+        if (lx >= width - 122 && lx <= width - 12) {
+            openSharingSetup();
+            return;
+        }
     }
     int hit = -1;
     for (int i = 0; i < 4; ++i) {
@@ -11125,6 +11236,10 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
             for (int i = 0; i < 3; ++i) {
                 if (lx >= 306 + i * 44 && lx <= 346 + i * 44) { setCaretBlinkRate(i); return; }
             }
+            return;
+        }
+        if (lx >= 360 && lx <= 436 && ly >= 246 && ly <= 263) {
+            openEnergySaver();
             return;
         }
         if (lx >= 214 && lx <= 294 && ly >= 296 && ly <= 314) {
@@ -14872,6 +14987,7 @@ static std::vector<LauncherTileSpec> launcherTilesForTab(int tab) {
         out.push_back({"QuickDraw PPC",  "ppc:quickdraw",  3});
         out.push_back({"MacWeb (PPC)",   "ppc:browser",    3});
         out.push_back({"Raytracer",      "ppc:raytrace",   3});
+        out.push_back({"Synth (PPC)",    "ppc:synth",      3});
     } else { // Utilities
         out.push_back({"Control Panels", "controlpanel", 0});
         out.push_back({"Extensions Mgr", "extmgr",       0});
@@ -19962,6 +20078,331 @@ void MacDesktop::handleSharingSetupKey(uint8_t ascii) {
     }
     if (sharingFocusField_ == 0) chooserUserCursor_ = chooserUserName_.size();
     dirty_ = true;
+}
+
+// =========================================================================
+// Sprint 18: Energy Saver, Sleep Screen, SimpleText Save & App Menu Hide
+// =========================================================================
+
+bool MacDesktop::hideActiveWindow() {
+    auto isFinderKind = [](DeskWinKind k) {
+        return k == DeskWinKind::FinderHD || k == DeskWinKind::FinderVolume || k == DeskWinKind::FinderTrash;
+    };
+    DeskWindow* tw = topWindow();
+    if (!tw || isFinderKind(tw->kind)) {
+        setFinderWindowsVisible(finderHidden_);
+        return true;
+    }
+    tw->visible = false;
+    showToast("Hidden: " + tw->title);
+    dirty_ = true;
+    return true;
+}
+
+void MacDesktop::openEnergySaver() {
+    openOrFocusWindow(DeskWinKind::EnergySaver, "Energy Saver", defaultRectForKind(DeskWinKind::EnergySaver));
+}
+
+void MacDesktop::setSystemSleepMin(int m) {
+    static constexpr int kSteps[5] = {0, 5, 15, 30, 60};
+    int best = kSteps[0];
+    int bestDiff = std::abs(m - best);
+    for (int s : kSteps) {
+        if (std::abs(m - s) < bestDiff) { best = s; bestDiff = std::abs(m - s); }
+    }
+    sysSleepMin_ = best;
+    if (!separateDispSleep_) dispSleepMin_ = best;
+    dirty_ = true;
+}
+
+void MacDesktop::setDisplaySleepMin(int m) {
+    static constexpr int kSteps[5] = {0, 5, 15, 30, 60};
+    int best = kSteps[0];
+    int bestDiff = std::abs(m - best);
+    for (int s : kSteps) {
+        if (std::abs(m - s) < bestDiff) { best = s; bestDiff = std::abs(m - s); }
+    }
+    dispSleepMin_ = best;
+    dirty_ = true;
+}
+
+void MacDesktop::setSeparateDisplaySleep(bool on) {
+    separateDispSleep_ = on;
+    if (!on) dispSleepMin_ = sysSleepMin_;
+    dirty_ = true;
+}
+
+void MacDesktop::enterSleep() {
+    if (sleeping_ || shutDownScreen_ || tb_.isAppRunning() || ppcTb_.isAppRunning()) return;
+    screenSaverActive_ = false;
+    sleeping_ = true;
+    sleepFrame_ = 0;
+    openMenu_ = -1;
+    openSubmenu_ = -1;
+    if (auto* aud = tb_.audio()) aud->playTone(330.0f, 0.05f, 0.10f);
+    dirty_ = true;
+    render();
+}
+
+void MacDesktop::wakeFromSleep() {
+    if (!sleeping_) return;
+    sleeping_ = false;
+    sleepFrame_ = 0;
+    idleTicks_ = 0;
+    if (auto* aud = tb_.audio()) aud->playTone(520.0f, 0.05f, 0.10f);
+    showToast("Macintosh woke from sleep.");
+    dirty_ = true;
+    render();
+}
+
+void MacDesktop::renderSleepScreen() {
+    int sw = qd_.screenWidth();
+    int sh = qd_.screenHeight();
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(sh), static_cast<int16_t>(sw)}, {6, 8, 12});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(sh), static_cast<int16_t>(sw)}, QuickDraw::PAT_BLACK);
+
+    // Subtle breathing power LED in bottom-right corner
+    double phase = 0.5 + 0.5 * std::sin(static_cast<double>(sleepFrame_) * 0.08);
+    int16_t cx = static_cast<int16_t>(sw - 26);
+    int16_t cy = static_cast<int16_t>(sh - 22);
+    MacRect led = {static_cast<int16_t>(cy - 5), static_cast<int16_t>(cx - 5),
+                   static_cast<int16_t>(cy + 5), static_cast<int16_t>(cx + 5)};
+    if (qd_.colorMode()) {
+        uint8_t g = static_cast<uint8_t>(48 + phase * 192.0);
+        uint8_t r = static_cast<uint8_t>(12 + phase * 36.0);
+        qd_.setForeColor({r, g, static_cast<uint8_t>(r + 24)});
+        qd_.fillOval(led, QuickDraw::PAT_BLACK);
+        qd_.setForeColor({92, 100, 118});
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawCenteredString({static_cast<int16_t>(sh / 2 - 10), 0, static_cast<int16_t>(sh / 2 + 12), static_cast<int16_t>(sw)},
+                               "System Sleeping  -  Press any key or click to wake");
+        qd_.setForeColor({0, 0, 0});
+    } else {
+        if (phase > 0.35) qd_.fillOval(led, QuickDraw::PAT_WHITE);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.state().txMode = srcBic;
+        qd_.drawCenteredString({static_cast<int16_t>(sh / 2 - 10), 0, static_cast<int16_t>(sh / 2 + 12), static_cast<int16_t>(sw)},
+                               "System Sleeping  -  Press any key or click to wake");
+        qd_.state().txMode = srcOr;
+    }
+}
+
+void MacDesktop::renderEnergySaver(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {224, 226, 238});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    // Header badge: glowing green energy circle
+    MacRect badge = {10, 16, 36, 42};
+    if (qd_.colorMode()) {
+        qd_.setForeColor({44, 152, 76});
+        qd_.fillOval(badge, QuickDraw::PAT_BLACK);
+        qd_.setForeColor({0, 0, 0});
+    } else {
+        qd_.fillOval(badge, QuickDraw::PAT_BLACK);
+    }
+    qd_.frameOval(badge);
+    qd_.state().txFont = FONT_CHICAGO;
+    if (qd_.colorMode()) qd_.setForeColor({255, 255, 255});
+    else qd_.state().txMode = srcBic;
+    qd_.drawCenteredString(badge, "E");
+    qd_.state().txMode = srcOr;
+    qd_.setForeColor({0, 0, 0});
+
+    if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
+    qd_.drawStringAt(52, 22, "Energy Saver");
+    qd_.setForeColor({0, 0, 0});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(52, 36, "System & Display Sleep Schedule");
+
+    static constexpr int kSteps[5] = {0, 5, 15, 30, 60};
+    static const char* kLabels[5] = {"Never", "5 min", "15 min", "30 min", "1 hr"};
+    auto stepIdx = [&](int mins) {
+        for (int i = 0; i < 5; ++i) if (kSteps[i] == mins) return i;
+        return 0;
+    };
+
+    auto drawSlider = [&](int topY, const char* title, int mins, bool enabled) {
+        int idx = stepIdx(mins);
+        qd_.state().txFont = FONT_CHICAGO;
+        if (!enabled && qd_.colorMode()) qd_.setForeColor({132, 136, 148});
+        qd_.drawStringAt(20, static_cast<int16_t>(topY + 12), title);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(static_cast<int16_t>(width - 70), static_cast<int16_t>(topY + 12), kLabels[idx]);
+
+        int x0 = 24;
+        int x1 = width - 84;
+        int trackY = topY + 26;
+        MacRect track = {static_cast<int16_t>(trackY - 3), static_cast<int16_t>(x0),
+                         static_cast<int16_t>(trackY + 3), static_cast<int16_t>(x1)};
+        if (qd_.colorMode()) qd_.fillRectRGB(track, enabled ? RGBColor{202, 206, 222} : RGBColor{228, 230, 236});
+        else qd_.fillRect(track, QuickDraw::PAT_LTGRAY);
+        qd_.frameRect(track);
+
+        for (int i = 0; i < 5; ++i) {
+            int tx = x0 + (i * (x1 - x0)) / 4;
+            qd_.moveTo(static_cast<int16_t>(tx), static_cast<int16_t>(trackY + 5));
+            qd_.lineTo(static_cast<int16_t>(tx), static_cast<int16_t>(trackY + 9));
+            int lw = BitmapFonts::stringWidth(FONT_GENEVA, kLabels[i]);
+            int lx = std::clamp(tx - lw / 2, 16, width - 16 - lw);
+            qd_.drawStringAt(static_cast<int16_t>(lx), static_cast<int16_t>(trackY + 19), kLabels[i]);
+        }
+
+        int kx = x0 + (idx * (x1 - x0)) / 4;
+        MacRect knob = {static_cast<int16_t>(trackY - 8), static_cast<int16_t>(kx - 6),
+                        static_cast<int16_t>(trackY + 8), static_cast<int16_t>(kx + 6)};
+        if (qd_.colorMode()) qd_.fillRectRGB(knob, enabled ? RGBColor{66, 114, 206} : RGBColor{180, 184, 196});
+        else qd_.fillRect(knob, enabled ? QuickDraw::PAT_BLACK : QuickDraw::PAT_LTGRAY);
+        qd_.frameRect(knob);
+        qd_.setForeColor({0, 0, 0});
+    };
+
+    MacRect card = {48, 12, static_cast<int16_t>(height - 44), static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) qd_.fillRectRGB(card, {248, 249, 255});
+    else qd_.fillRect(card, QuickDraw::PAT_WHITE);
+    qd_.frameRect(card);
+
+    drawSlider(60, "System Sleep:", sysSleepMin_, true);
+    qd_.drawCheckbox(22, 122, "Separate timing for display sleep", separateDispSleep_);
+    drawSlider(146, "Display Sleep:", separateDispSleep_ ? dispSleepMin_ : sysSleepMin_, separateDispSleep_);
+
+    // Footer status + Sleep Now default button
+    qd_.state().txFont = FONT_GENEVA;
+    std::string summary = (sysSleepMin_ == 0 && (!separateDispSleep_ || dispSleepMin_ == 0))
+        ? "Auto-sleep: Never"
+        : ("System: " + std::string(kLabels[stepIdx(sysSleepMin_)]) +
+           "  |  Display: " + std::string(kLabels[stepIdx(separateDispSleep_ ? dispSleepMin_ : sysSleepMin_)]));
+    qd_.drawStringAt(16, static_cast<int16_t>(height - 19), summary);
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 114),
+                    static_cast<int16_t>(height - 12), static_cast<int16_t>(width - 16)}, "Sleep Now", true);
+}
+
+void MacDesktop::handleEnergySaverClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    static constexpr int kSteps[5] = {0, 5, 15, 30, 60};
+    int x0 = 24;
+    int x1 = width - 84;
+    auto pickStep = [&](int px) {
+        int span = std::max(1, x1 - x0);
+        int t = std::clamp(static_cast<int>(std::lround(static_cast<double>(px - x0) * 4.0 / span)), 0, 4);
+        return kSteps[t];
+    };
+
+    // System Sleep slider (y = 74..108)
+    if (lx >= x0 - 10 && lx <= x1 + 10 && ly >= 74 && ly <= 108) {
+        setSystemSleepMin(pickStep(lx));
+        return;
+    }
+    // Separate display sleep checkbox (y = 118..138)
+    if (lx >= 18 && lx <= width - 20 && ly >= 118 && ly <= 138) {
+        setSeparateDisplaySleep(!separateDispSleep_);
+        return;
+    }
+    // Display Sleep slider (y = 160..194)
+    if (separateDispSleep_ && lx >= x0 - 10 && lx <= x1 + 10 && ly >= 160 && ly <= 194) {
+        setDisplaySleepMin(pickStep(lx));
+        return;
+    }
+    // Sleep Now button
+    if (ly >= height - 34 && ly <= height - 12 && lx >= width - 114 && lx <= width - 16) {
+        enterSleep();
+    }
+}
+
+std::string MacDesktop::saveSimpleTextToHD(const std::string& requestedName) {
+    std::string nm = requestedName;
+    if (nm.empty()) {
+        if (!textDocTitle_.empty() && textDocTitle_ != "Untitled") {
+            nm = textDocTitle_;
+        } else {
+            nm = "Untitled Note";
+            auto taken = [&](const std::string& n) {
+                for (const auto& it : hdItems_) if (it.name == n) return true;
+                return false;
+            };
+            for (int k = 2; taken(nm) && k < 999; ++k) {
+                nm = "Untitled Note " + std::to_string(k);
+            }
+        }
+    }
+
+    textDocTitle_ = nm;
+    for (auto& w : windows_) {
+        if (w.kind == DeskWinKind::TeachText) w.title = "SimpleText - " + nm;
+    }
+
+    SavedTextDoc doc;
+    doc.name = nm;
+    doc.text = textDoc_;
+    doc.fontId = textFont_;
+    doc.face = textFace_;
+    savedTextDocs_[nm] = doc;
+
+    bool existsHD = false;
+    for (auto& it : hdItems_) {
+        if (it.actionId == "stdoc:" + nm || it.name == nm) {
+            it.name = nm;
+            it.actionId = "stdoc:" + nm;
+            it.sizeBytes = static_cast<uint32_t>(std::max<size_t>(1, textDoc_.size()));
+            existsHD = true;
+            break;
+        }
+    }
+    if (!existsHD) {
+        HDItem item;
+        item.name = nm;
+        item.iconType = 2;
+        item.actionId = "stdoc:" + nm;
+        item.fileType = fourCC("TEXT");
+        item.creator = fourCC("ttxt");
+        item.sizeBytes = static_cast<uint32_t>(std::max<size_t>(1, textDoc_.size()));
+        item.userCreated = true;
+        hdItems_.push_back(std::move(item));
+    }
+
+    // Mirror bytes into root MacVFS so Disk First Aid / filesystem callers see the saved file
+    if (auto* existing = tb_.vfs().resolveNode(-1, MacVFS::ROOT_DIR_ID, nm)) {
+        existing->dataFork.assign(textDoc_.begin(), textDoc_.end());
+    } else {
+        int32_t vfsId = 0;
+        if (tb_.vfs().createFile(-1, MacVFS::ROOT_DIR_ID, nm, fourCC("TEXT"), fourCC("ttxt"), &vfsId) == 0 && vfsId > 0) {
+            if (auto* node = tb_.vfs().findNodeById(vfsId)) {
+                node->dataFork.assign(textDoc_.begin(), textDoc_.end());
+            }
+        }
+    }
+
+    showToast("Saved '" + nm + "' to Macintosh HD.");
+    dirty_ = true;
+    return nm;
+}
+
+bool MacDesktop::openSavedSimpleTextDoc(const std::string& name) {
+    auto it = savedTextDocs_.find(name);
+    if (it == savedTextDocs_.end()) return false;
+    const auto& doc = it->second;
+    textDocTitle_ = doc.name;
+    textDoc_ = doc.text;
+    textFont_ = doc.fontId;
+    textFace_ = doc.face;
+    textCursor_ = textSelAnchor_ = 0;
+    textFindIdx_ = -1;
+    auto* w = openOrFocusWindow(DeskWinKind::TeachText, "SimpleText - " + doc.name,
+                                defaultRectForKind(DeskWinKind::TeachText));
+    if (w) {
+        w->title = "SimpleText - " + doc.name;
+        w->scrollY = 0;
+    }
+    recordRecentDoc({doc.name, "hd", "stdoc:" + doc.name, -1, -1, -1});
+    dirty_ = true;
+    return true;
 }
 
 } // namespace mac

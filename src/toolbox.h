@@ -80,6 +80,7 @@ struct HLEMenuItem {
     char cmdKey = 0;       // Command shortcut char, or 0x1B (hMenuCmd) for hierarchical submenu
     uint8_t markChar = 0;  // Mark char (0x12 = checkmark; if cmdKey == 0x1B, submenu menuID)
     uint8_t style = 0;     // QuickDraw TextStyleFlags
+    uint8_t iconIndex = 0; // Menu item icon index (1..255 = ICON 256+iconIndex)
     bool enabled = true;
     bool checked = false;
     bool isSeparator = false;
@@ -218,6 +219,7 @@ public:
 
     // Active custom 16x16 Macintosh CURS bitmap (set via _SetCursor) and visibility (_HideCursor/_ShowCursor)
     const MacCursor* activeCustomCursor() const { return hasCustomCursor_ ? &customCursor_ : nullptr; }
+    const std::string& webCursorName() const { return webCursorName_; }
     bool isCursorHidden() const { return cursorHidden_; }
 
     // Advance one frame (60 Hz): update Ticks, run 68k CPU slice (full unlocked speed in HRES mode,
@@ -620,7 +622,9 @@ private:
     int webUrlScrollX_ = 0;
     MacRect webUrlRectLocal_{};
     MacRect webUrlRectGlobal_{};
-    bool webUrlHoverCursor_ = false;
+    std::string webCursorName_ = "default";
+    bool webHoverCursor_ = false;
+    uint32_t updateWebCursorAt(int vx, int vy);
     uint32_t webUrlBlinkStartTick_ = 0;
     uint32_t webUrlLastBlinkPhase_ = 0;
     uint32_t lastWebUrlClickTick_ = 0;

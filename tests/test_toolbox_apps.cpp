@@ -3157,7 +3157,7 @@ TEST(ToolboxAppsTest, MacWeb68kEditableUrlBarHighlightClickTypeCmdLPasteBackspac
     ASSERT_NE(cur, nullptr);
     MacCursor ibeam = QuickDraw::standardCursor(CURSOR_IBEAM);
     EXPECT_EQ(std::memcmp(cur->data, ibeam.data, sizeof(ibeam.data)), 0);
-    desktop.onMouseMove(cont.left + 80, cont.top + 120, false);
+    desktop.onMouseMove(cont.left + 80, cont.top + 8, false); // outside URL bar & viewport -> cleared!
     EXPECT_EQ(tb.activeCustomCursor(), nullptr);
 
     // 2. Click inside URL bar -> focuses & selects all with blue focus ring + soft-blue highlight!
@@ -7793,6 +7793,280 @@ TEST(ToolboxAppsTest, MultiFileResourceChainReadOnlyAndUnique1ID68k) {
     EXPECT_NE(mem.read32(at(H_APP_128)), 0u);
     EXPECT_EQ(static_cast<int16_t>(mem.read16(at(HOME_APP_128))), 2);
     EXPECT_EQ(mem.read32(at(H_APP_130)), 0u);
+}
+
+TEST(ToolboxAppsTest, MenuManagerCompleteMarksStylesIconsResMenusAndPopUp68k) {
+    // Verifies Sprint 18 Menu Manager completeness:
+    // InsMenuItem (0xA826, multi-item ';'), DelMenuItem (0xA952), CountMItems (0xA950),
+    // Set/GetItemMark (0xA944/0xA943 incl. 0x1B submenu cmd), Set/GetItemStyle (0xA942/0xA941),
+    // Set/GetItemIcon (0xA940/0xA93F), AppendResMenu (0xA94D), InsertResMenu (0xA951),
+    // and live _PopUpMenuSelect (0xA80B) tracking!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t MH = -100, CNT1 = -102, CNT2 = -104, CNT3 = -106, CNT4 = -108, CNT5 = -110;
+    constexpr int16_t MK1 = -112, ST1 = -114, IC1 = -116, CMD1 = -118, POP = -124;
+    constexpr int16_t IT1 = -180, IT2 = -220, IT3 = -260, IT4 = -300, IT5 = -340, IT6 = -380;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+    a.trap(0xA912);
+    a.trap(0xA930); // _InitMenus
+
+    // NewMenu(200, "Tools")
+    a.clrL_to_sp(); a.moveW_imm_to_sp(200); a.pea_pc("m_title"); a.trap(0xA931);
+    a.moveL_from_sp(6); a.moveL_d_a5(6, MH);
+    // AppendMenu("Alpha;Beta") -> CountMItems == 2
+    a.moveL_d_to_sp(6); a.pea_pc("m_init"); a.trap(0xA933);
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.trap(0xA950); a.moveW_from_sp(0); a.moveW_d_a5(0, CNT1);
+    // InsMenuItem("Gamma;Delta", afterItem=1) -> 4 items: Alpha, Gamma, Delta, Beta
+    a.moveL_d_to_sp(6); a.pea_pc("m_ins"); a.moveW_imm_to_sp(1); a.trap(0xA826);
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.trap(0xA950); a.moveW_from_sp(0); a.moveW_d_a5(0, CNT2);
+    // DelMenuItem(2 = "Gamma") -> 3 items: Alpha, Delta, Beta
+    a.moveL_d_to_sp(6); a.moveW_imm_to_sp(2); a.trap(0xA952);
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.trap(0xA950); a.moveW_from_sp(0); a.moveW_d_a5(0, CNT3);
+
+    // Mark, submenu cmd 0x1B, Style (bold|italic=3), Icon (7) on item 1 & 2
+    a.moveL_d_to_sp(6); a.moveW_imm_to_sp(1); a.moveW_imm_to_sp(0x0012); a.trap(0xA944); // SetItemMark(check)
+    a.moveL_d_to_sp(6); a.moveW_imm_to_sp(1); a.pea_a5(MK1); a.trap(0xA943);            // GetItemMark
+    a.moveL_d_to_sp(6); a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(0x001B); a.trap(0xA84F); // SetItemCmd(hMenuCmd)
+    a.moveL_d_to_sp(6); a.moveW_imm_to_sp(2); a.pea_a5(CMD1); a.trap(0xA84E);           // GetItemCmd
+    a.moveL_d_to_sp(6); a.moveW_imm_to_sp(1); a.moveW_imm_to_sp(3); a.trap(0xA942);      // SetItemStyle(bold|italic)
+    a.moveL_d_to_sp(6); a.moveW_imm_to_sp(1); a.pea_a5(ST1); a.trap(0xA941);            // GetItemStyle
+    a.moveL_d_to_sp(6); a.moveW_imm_to_sp(1); a.moveW_imm_to_sp(7); a.trap(0xA940);      // SetItemIcon(7)
+    a.moveL_d_to_sp(6); a.moveW_imm_to_sp(1); a.pea_a5(IC1); a.trap(0xA93F);            // GetItemIcon (high byte)
+
+    // AppendResMenu('SND ') -> adds sorted "Boing", "Quack" (skips ".Hidden")
+    a.moveL_d_to_sp(6); a.moveL_imm_to_sp(fourCC("SND ")); a.trap(0xA94D);
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.trap(0xA950); a.moveW_from_sp(0); a.moveW_d_a5(0, CNT4);
+    // InsertResMenu('FOND', afterItem=0) -> prepends "Athens", "Chicago"
+    a.moveL_d_to_sp(6); a.moveL_imm_to_sp(fourCC("FOND")); a.moveW_imm_to_sp(0); a.trap(0xA951);
+    a.clrW_to_sp(); a.moveL_d_to_sp(6); a.trap(0xA950); a.moveW_from_sp(0); a.moveW_d_a5(0, CNT5);
+
+    auto getIt = [&](int16_t idx, int16_t off) {
+        a.moveL_d_to_sp(6); a.moveW_imm_to_sp(idx); a.pea_a5(off); a.trap(0xA946);
+    };
+    getIt(1, IT1); getIt(2, IT2); getIt(3, IT3); getIt(4, IT4); getIt(6, IT5); getIt(7, IT6);
+
+    // PopUpMenuSelect(menu, top=100, left=100, popUpItem=1)
+    a.clrL_to_sp(); a.moveL_d_to_sp(6); a.moveW_imm_to_sp(100); a.moveW_imm_to_sp(100); a.moveW_imm_to_sp(1);
+    a.trap(0xA80B); a.moveL_from_sp(0); a.moveL_d_a5(0, POP);
+    a.trap(0xA9F4);
+
+    a.align2();
+    a.label("m_title"); a.emitPString("Tools"); a.align2();
+    a.label("m_init");  a.emitPString("Alpha;Beta"); a.align2();
+    a.label("m_ins");   a.emitPString("Gamma;Delta"); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    rf.addResource(fourCC("SND "), 128, {0, 0}, "Quack");
+    rf.addResource(fourCC("SND "), 129, {0, 0}, "Boing");
+    rf.addResource(fourCC("SND "), 130, {0, 0}, ".Hidden");
+    rf.addResource(fourCC("FOND"), 200, {0, 0}, "Chicago");
+    rf.addResource(fourCC("FOND"), 201, {0, 0}, "Athens");
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("MenuExtTest", rf, err)) << err;
+    tb.postMouseDown(130, 124, 0); // PopUpMenuSelect is invoked while mouse button is held down
+    tb.tickFrame(50000); // opens PopUpMenuSelect and tracks live
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    // Move to item 2 (y = 100 + 24) and release mouse
+    tb.postMouseMove(130, 124, true);
+    tb.tickFrame(50000);
+    tb.postMouseUp(130, 124, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+    EXPECT_EQ(mem.read16(at(CNT1)), 2u);
+    EXPECT_EQ(mem.read16(at(CNT2)), 4u);
+    EXPECT_EQ(mem.read16(at(CNT3)), 3u);
+    EXPECT_EQ(mem.read16(at(CNT4)), 5u);
+    EXPECT_EQ(mem.read16(at(CNT5)), 7u);
+    EXPECT_EQ(mem.read16(at(MK1)), 0x0012u);
+    EXPECT_EQ(mem.read16(at(CMD1)), 0x001Bu);
+    EXPECT_EQ(mem.read8(at(ST1)), 3u);
+    EXPECT_EQ(mem.read16(at(IC1)), 0x0700u); // high byte of short*
+    EXPECT_EQ(mem.readPString(at(IT1)), "Athens");
+    EXPECT_EQ(mem.readPString(at(IT2)), "Chicago");
+    EXPECT_EQ(mem.readPString(at(IT3)), "Alpha");
+    EXPECT_EQ(mem.readPString(at(IT4)), "Delta");
+    EXPECT_EQ(mem.readPString(at(IT5)), "Boing");
+    EXPECT_EQ(mem.readPString(at(IT6)), "Quack");
+    EXPECT_EQ(mem.read32(at(POP)), (200u << 16) | 2u);
+}
+
+TEST(ToolboxAppsTest, MemoryManagerHandleStatesAndBlockMoveOverlap68k) {
+    // Verifies Sprint 18 Memory Manager handle states & BlockMove variants:
+    // HGetState (0xA069), HSetState (0xA06A), HLock (0xA029), HUnlock (0xA02A),
+    // HPurge (0xA049), HNoPurge (0xA04A), MoveHHi (0xA064), nilHandleErr (-109) + MemErr,
+    // and BlockMove/BlockMoveData/BlockMoveUncached (0xA02E/A22E/A42E/A62E) with overlap!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t H = -100;
+    constexpr int16_t S0 = -110, S1 = -112, S2 = -114, S3 = -116, S4 = -118, S5 = -120;
+    constexpr int16_t E0 = -130, E1 = -132, E2 = -134, E3 = -136, E4 = -138, EMEM = -140;
+    constexpr int16_t BUF_FWD = -200, BUF_BWD = -240, BUF_DATA = -280, BUF_NEG = -320;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+
+    // NewHandle(32)
+    a.moveq(32, 0); a.trap(0xA122); a.moveL_a_a5(0, H);
+    a.emit16(0x2C08); // MOVE.L A0, D6 (handle)
+    auto getSt = [&](int16_t off) { a.moveL_d_to_sp(6); a.moveL_from_sp_a(0); a.trap(0xA069); a.moveW_d_a5(0, off); };
+    auto setSt = [&](uint8_t flg) { a.moveL_d_to_sp(6); a.moveL_from_sp_a(0); a.moveq(static_cast<int8_t>(flg), 0); a.trap(0xA06A); };
+    getSt(S0); // 0
+    a.moveL_d_to_sp(6); a.moveL_from_sp_a(0); a.trap(0xA029); getSt(S1); // HLock -> 0x80
+    setSt(0xC0); getSt(S2);                                               // HSetState -> 0xC0
+    a.moveL_d_to_sp(6); a.moveL_from_sp_a(0); a.trap(0xA04A); getSt(S3); // HNoPurge -> 0x80
+    a.moveL_d_to_sp(6); a.moveL_from_sp_a(0); a.trap(0xA049); getSt(S4); // HPurge -> 0xC0
+    a.moveL_d_to_sp(6); a.moveL_from_sp_a(0); a.trap(0xA02A); getSt(S5); // HUnlock -> 0x40
+    a.moveL_d_to_sp(6); a.moveL_from_sp_a(0); a.trap(0xA064);            // MoveHHi
+
+    // Nil-handle validation -> -109 & MemErr($0220) == -109
+    auto nilCall = [&](uint16_t trapOp, int16_t off) {
+        a.moveq(0, 0); a.moveL_d_to_sp(0); a.moveL_from_sp_a(0); a.trap(trapOp); a.moveW_d_a5(0, off);
+    };
+    nilCall(0xA069, E0);
+    nilCall(0xA06A, E1);
+    nilCall(0xA049, E2);
+    nilCall(0xA04A, E3);
+    nilCall(0xA064, E4);
+    a.emit16(0x3B78); a.emit16(0x0220); a.emit16(static_cast<uint16_t>(EMEM)); // MOVE.W $0220.W, EMEM(A5)
+
+    // Seed BUF_FWD/BUF_BWD/BUF_NEG = "ABCDEFGH", then test overlap + all BlockMove variants
+    auto seed = [&](int16_t off, const char* lbl) {
+        a.lea_pc(lbl, 1); a.lea_a5(off, 0);
+        a.emit16(0x20D9); a.emit16(0x20D9); // 8 bytes
+    };
+    seed(BUF_FWD, "d_abc"); seed(BUF_BWD, "d_abc"); seed(BUF_NEG, "d_abc");
+    // Forward overlap (dst > src): move [0..6) -> [2..8) via BlockMove (0xA02E) => "ABABCDEF"
+    a.lea_a5(BUF_FWD, 0); a.lea_a5(BUF_FWD + 2, 1); a.moveq(6, 0); a.trap(0xA02E);
+    // Backward overlap (dst < src): move [2..8) -> [0..6) via BlockMoveData (0xA22E) => "CDEFGHGH"
+    a.lea_a5(BUF_BWD + 2, 0); a.lea_a5(BUF_BWD, 1); a.moveq(6, 0); a.trap(0xA22E);
+    // BlockMoveUncached (0xA42E) & BlockMoveDataUncached (0xA62E)
+    a.lea_pc("d_abc", 0); a.lea_a5(BUF_DATA, 1); a.moveq(4, 0); a.trap(0xA42E);
+    a.lea_pc("d_xyz", 0); a.lea_a5(BUF_DATA + 4, 1); a.moveq(4, 0); a.trap(0xA62E);
+    // Negative byteCount -> no-op
+    a.lea_pc("d_xyz", 0); a.lea_a5(BUF_NEG, 1); a.moveq(-4, 0); a.trap(0xA22E);
+
+    a.trap(0xA9F4);
+    a.align2();
+    a.label("d_abc"); a.emitBytes("ABCDEFGH", 8); a.align2();
+    a.label("d_xyz"); a.emitBytes("WXYZ1234", 8); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("MemStateTest", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+    EXPECT_EQ(mem.read16(at(S0)), 0x00u);
+    EXPECT_EQ(mem.read16(at(S1)), 0x80u);
+    EXPECT_EQ(mem.read16(at(S2)), 0xC0u);
+    EXPECT_EQ(mem.read16(at(S3)), 0x80u);
+    EXPECT_EQ(mem.read16(at(S4)), 0xC0u);
+    EXPECT_EQ(mem.read16(at(S5)), 0x40u);
+    for (int16_t eo : {E0, E1, E2, E3, E4, EMEM}) {
+        EXPECT_EQ(static_cast<int16_t>(mem.read16(at(eo))), -109);
+    }
+    auto rdStr = [&](int16_t off) {
+        char buf[9] = {};
+        mem.readBytes(at(off), reinterpret_cast<uint8_t*>(buf), 8);
+        return std::string(buf, 8);
+    };
+    EXPECT_EQ(rdStr(BUF_FWD),  "ABABCDEF");
+    EXPECT_EQ(rdStr(BUF_BWD),  "CDEFGHGH");
+    EXPECT_EQ(rdStr(BUF_DATA), "ABCDWXYZ");
+    EXPECT_EQ(rdStr(BUF_NEG),  "ABCDEFGH");
+}
+
+TEST(ToolboxAppsTest, MacWeb68kLiveCssCursorAtTrap0xAE10) {
+    // Verifies Sprint 18 MacWeb (68k) live CSS cursor reflection via 0xAE10 (_WebCursorAt)
+    // and live postMouseMove updates producing clean-room 16x16 custom cursors!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t C0 = -100;
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+    // Pause so host loads HTML & renders AFTER launchApplication resets toolbox state
+    a.label("wait");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait");
+    auto callCur = [&](int16_t x, int16_t y, int idx) {
+        a.moveW_imm_to_sp(x); a.moveW_imm_to_sp(y); a.trap(0xAE10);
+        a.moveW_d_a5(0, static_cast<int16_t>(C0 - 2 * idx));
+    };
+    callCur(20, 15, 0);  // pointer -> 1
+    callCur(80, 15, 1);  // move -> 4
+    callCur(140, 15, 2); // not-allowed -> 6
+    callCur(200, 15, 3); // text -> 2
+    callCur(260, 15, 4); // crosshair -> 3
+    callCur(20, 55, 5);  // wait -> 5
+    callCur(80, 55, 6);  // grab -> 7
+    callCur(200, 150, 7); // default -> 0
+    callCur(20, 15, 8);  // pointer again so activeCustomCursor() is the hand cursor!
+    a.label("wait2");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait2");
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("WebCursorTest", rf, err)) << err;
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    tb.webEngine().loadHtml(
+        "https://cursor.local/",
+        "<!doctype html><html><body style='margin:0;padding:0'>"
+        "<div style='position:absolute;left:0;top:0;width:60px;height:30px;cursor:pointer'>A</div>"
+        "<div style='position:absolute;left:60px;top:0;width:60px;height:30px;cursor:move'>B</div>"
+        "<div style='position:absolute;left:120px;top:0;width:60px;height:30px;cursor:not-allowed'>C</div>"
+        "<div style='position:absolute;left:180px;top:0;width:60px;height:30px;cursor:text'>D</div>"
+        "<div style='position:absolute;left:240px;top:0;width:60px;height:30px;cursor:crosshair'>E</div>"
+        "<div style='position:absolute;left:0;top:40px;width:60px;height:30px;cursor:wait'>F</div>"
+        "<div style='position:absolute;left:60px;top:40px;width:60px;height:30px;cursor:grab'>G</div>"
+        "</body></html>",
+        false);
+    tb.webEngine().render(MacRect{0, 0, 200, 320}, false);
+    tb.postKeyDown('g', 5, 0);
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto rc = [&](int idx) { return mem.read16(a5 + static_cast<uint32_t>(C0 - 2 * idx)); };
+    EXPECT_EQ(rc(0), 1u); // pointer
+    EXPECT_EQ(rc(1), 4u); // move
+    EXPECT_EQ(rc(2), 6u); // not-allowed
+    EXPECT_EQ(rc(3), 2u); // text
+    EXPECT_EQ(rc(4), 3u); // crosshair
+    EXPECT_EQ(rc(5), 5u); // wait
+    EXPECT_EQ(rc(6), 7u); // grab
+    EXPECT_EQ(rc(7), 0u); // default
+    EXPECT_EQ(rc(8), 1u); // pointer
+    EXPECT_EQ(tb.webCursorName(), "pointer");
+    ASSERT_NE(tb.activeCustomCursor(), nullptr);
+    EXPECT_EQ(tb.activeCustomCursor()->hotV, 1);
+    EXPECT_EQ(tb.activeCustomCursor()->hotH, 5);
+
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
 }
 
 } // namespace

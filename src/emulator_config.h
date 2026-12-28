@@ -97,6 +97,11 @@ struct EmulatorConfig {
     bool file_sharing = false;
     bool program_linking = false;
 
+    // [energy] (Mac OS 7.5.5 Energy Saver control panel)
+    int system_sleep_min = 0;            // 0 = Never, 5, 15, 30, 60
+    int display_sleep_min = 0;           // 0 = Never, 5, 15, 30, 60
+    bool separate_display_sleep = false;
+
     // Load settings from an INI file. Returns true if the file existed and was parsed.
     bool loadFromFile(const std::string& path);
 

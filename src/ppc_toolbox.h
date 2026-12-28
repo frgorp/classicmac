@@ -102,10 +102,13 @@ struct PPCDialogItem {
 struct PPCDialog {
     uint32_t ptr = 0;
     MacRect  bounds{};
-    int16_t  procID      = 1;
+    int16_t  procID       = 1;
     std::string title;
-    bool     visible     = true;
-    uint32_t itemsHandle = 0;
+    bool     visible      = true;
+    uint32_t itemsHandle  = 0;
+    int16_t  defaultItem  = 1;
+    int16_t  cancelItem   = 0;
+    bool     tracksCursor = false;
     std::vector<PPCDialogItem> items;
 };
 
@@ -441,6 +444,10 @@ private:
     std::vector<uint32_t>   menuBar_;     // Menu handles inserted into top menu bar (beforeID != -1)
     std::vector<PPCControl> controls_;
     std::vector<PPCDialog>  dialogs_;
+    std::unordered_map<uint32_t, uint32_t> winColorTables_; // winPtr (0=default) -> WCTabHandle
+    std::unordered_map<uint32_t, uint32_t> auxWinHandles_;  // winPtr (0=default) -> AuxWinHandle
+    uint32_t                deskCPatHandle_ = 0;
+    uint32_t                stdFilterTVec_  = 0;
     std::vector<PPCList>    lists_;
     std::string             paramText_[4];
     std::deque<PPCEvent>    events_;
@@ -778,6 +785,15 @@ private:
     void     drawControl(const PPCControl& c);
     void     drawDialog(uint32_t dlgPtr);
     void     parseDitlItems(PPCDialog& dlg, const uint8_t* data, size_t len);
+    void     parseDitlItemsAppend(PPCDialog& dlg, const uint8_t* data, size_t len, int16_t dx, int16_t dy,
+                                  MacRect* outAddedBounds = nullptr);
+    bool     runStdDialogFilter(uint32_t dlgPtr, uint32_t evtPtr, uint32_t itemHitPtr);
+    void     invalWindowRect(PPCWindow& w, const MacRect& localR);
+    void     validWindowRect(PPCWindow& w, const MacRect& localR);
+    void     invalWindowRgn(PPCWindow& w, uint32_t rgnH);
+    void     validWindowRgn(PPCWindow& w, uint32_t rgnH);
+    uint32_t ensureDefaultWinColorTable();
+    uint32_t ensureAuxWinHandle(uint32_t winPtr, uint32_t ctabH);
     uint32_t createWindowInternal(uint32_t wStorage, const MacRect& bounds, const std::string& title,
                                   bool visible, int16_t procID, bool goAway, uint32_t refCon, bool isColor);
     uint32_t createDialogInternal(uint32_t dStorage, const MacRect& bounds, const std::string& title,
@@ -834,5 +850,10 @@ bool buildGraphingCalcPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& ou
 constexpr int kRaytracerPPCRenderW = 320;
 constexpr int kRaytracerPPCRenderH = 200;
 bool buildRaytracerPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
+
+// Built-in genuine 32-bit Big-Endian PowerPC FPU + MathLib::sin + SoundLib Synth & Oscilloscope (PPC):
+// 4 waveforms (Sine/Square/Saw/Triangle), 8-key playable piano (C4..C5 / A..K), phosphor-green CRT scope,
+// 16-band harmonic spectrum analyzer, and stdSH PCM audio playback. launchDemo("synth-ppc").
+bool buildSynthPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 
 } // namespace mac

@@ -61,7 +61,8 @@ enum class DeskWinKind {
     PrintMonitor,      // Background print spooler (progress + waiting queue)
     MouseKeyboardCP,   // Mouse & Keyboard control panel (double-click speed, key repeat)
     SystemProfiler,    // Mac OS 7.5.5 Apple System Profiler live diagnostic utility
-    SharingSetup       // Mac OS 7.5.5 Sharing Setup control panel
+    SharingSetup,      // Mac OS 7.5.5 Sharing Setup control panel
+    EnergySaver        // Mac OS 7.5.5 Energy Saver control panel
 };
 
 struct PrintJobInfo {
@@ -777,6 +778,26 @@ public:
     int cycleWindows(bool forward = true);
     int windowShadeSoundCount() const { return windowShadeSoundCount_; }
 
+    // Mac OS 7.5.5 Energy Saver control panel & Special -> Sleep
+    void openEnergySaver();
+    int systemSleepMin() const { return sysSleepMin_; }
+    void setSystemSleepMin(int m);
+    int displaySleepMin() const { return dispSleepMin_; }
+    void setDisplaySleepMin(int m);
+    bool separateDisplaySleep() const { return separateDispSleep_; }
+    void setSeparateDisplaySleep(bool on);
+    bool isSleeping() const { return sleeping_; }
+    void enterSleep();
+    void wakeFromSleep();
+
+    // SimpleText Save-to-Macintosh HD & reopen (preserves text, font & B/I/U style)
+    std::string saveSimpleTextToHD(const std::string& requestedName = "");
+    bool openSavedSimpleTextDoc(const std::string& name);
+    const std::string& simpleTextTitle() const { return textDocTitle_; }
+
+    // Application Menu helper: hide current active window/app
+    bool hideActiveWindow();
+
     // Mac OS 7.5.5 SimpleSound App inspection & controls
     const std::vector<AlertSoundEntry>& simpleSounds() const { return simpleSounds_; }
     bool isSoundRecording() const { return soundRecording_; }
@@ -1112,6 +1133,22 @@ private:
     bool programLinkingActive_ = false;
     int sharingFocusField_ = 0; // 0=Owner Name, 1=Owner Password, 2=Macintosh Name
     int windowShadeSoundCount_ = 0;
+
+    // Energy Saver control panel & Sleep screen state
+    int sysSleepMin_ = 0;       // 0=Never, 5, 15, 30, 60
+    int dispSleepMin_ = 0;      // 0=Never, 5, 15, 30, 60
+    bool separateDispSleep_ = false;
+    bool sleeping_ = false;
+    int sleepFrame_ = 0;
+
+    // SimpleText documents saved onto Macintosh HD (with font & style metadata)
+    struct SavedTextDoc {
+        std::string name;
+        std::string text;
+        int16_t fontId = FONT_GENEVA;
+        uint8_t face = STYLE_PLAIN;
+    };
+    std::unordered_map<std::string, SavedTextDoc> savedTextDocs_;
     bool webHistoryOpen_ = false;
     int webHistoryHover_ = -1;
     std::string lastPPCRequest_;
@@ -1381,6 +1418,9 @@ private:
     void renderSharingSetup(const DeskWindow& w, bool active);
     void handleSharingSetupClick(const DeskWindow& w, int lx, int ly);
     void handleSharingSetupKey(uint8_t ascii);
+    void renderEnergySaver(const DeskWindow& w);
+    void handleEnergySaverClick(const DeskWindow& w, int lx, int ly);
+    void renderSleepScreen();
     bool printableSourceForTopWindow(std::string& docName, std::string& source, int& pages) const;
     void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);
     void renderScreenSaverCP(const DeskWindow& w);

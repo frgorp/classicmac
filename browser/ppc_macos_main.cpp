@@ -193,7 +193,7 @@ static ClassicMenus setupClassicMenus() {
     copyStrToPStr("Debug",     tDebug);
 
     MenuHandle mFile = NewMenu(kMenuFile, tFile);
-    addMenuStr(mFile, "New Tab/T;Close Tab/W;Next Tab/];Prev Tab/[;(-;Open Location.../L;Save Page As HTML.../S;Export Bookmarks HTML...;Reload/R;(-;Quit/Q");
+    addMenuStr(mFile, "New Tab/T;Duplicate Tab/D;Close Tab/W;Next Tab/];Prev Tab/[;(-;Open Location.../L;Save Page As HTML.../S;Export Bookmarks HTML...;Reload/R;(-;Quit/Q");
     InsertMenu(mFile, 0);
 
     MenuHandle mEdit = NewMenu(kMenuEdit, tEdit);
@@ -756,25 +756,27 @@ int main() {
             if (item == 1) {
                 openNewTab(prefs.homeUrl);
             } else if (item == 2) {
-                closeTabAt(activeTab);
+                if (tabs.size() < 8) openNewTab(web.currentUrl());
             } else if (item == 3) {
-                if (tabs.size() > 1) switchToTab((activeTab + 1) % static_cast<int>(tabs.size()));
+                closeTabAt(activeTab);
             } else if (item == 4) {
+                if (tabs.size() > 1) switchToTab((activeTab + 1) % static_cast<int>(tabs.size()));
+            } else if (item == 5) {
                 if (tabs.size() > 1) switchToTab((activeTab - 1 + static_cast<int>(tabs.size())) % static_cast<int>(tabs.size()));
-            } else if (item == 6) {
+            } else if (item == 7) {
                 web.blurFocusedInput();
                 TEDeactivate(teFind);
                 findActive = false;
                 TEActivate(teUrl);
                 TESetSelect(0, (*teUrl)->teLength, teUrl);
                 urlActive = true;
-            } else if (item == 7) {
-                savePageHtmlViaStandardPutFile(web);
             } else if (item == 8) {
-                exportBookmarks();
+                savePageHtmlViaStandardPutFile(web);
             } else if (item == 9) {
+                exportBookmarks();
+            } else if (item == 10) {
                 web.reload();
-            } else if (item == 11) {
+            } else if (item == 12) {
                 running = false;
             }
         } else if (menuId == kMenuView) {
@@ -1318,6 +1320,19 @@ int main() {
                         if (ch == 't' || ch == 'T') {
                             openNewTab(prefs.homeUrl);
                             needRedraw = true;
+                            break;
+                        }
+                        if (ch == 'd' || ch == 'D') {
+                            if (tabs.size() < 8) openNewTab(web.currentUrl());
+                            needRedraw = true;
+                            break;
+                        }
+                        if (ch >= '1' && ch <= '8') {
+                            int idx = ch - '1';
+                            if (idx < static_cast<int>(tabs.size())) {
+                                switchToTab(idx);
+                                needRedraw = true;
+                            }
                             break;
                         }
                         if (ch == 'w' || ch == 'W') {

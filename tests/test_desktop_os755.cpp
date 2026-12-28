@@ -5248,5 +5248,199 @@ TEST_F(DesktopOS755Fixture, SystemProfilerReflectsUpdatedMacAndOwnerName) {
     desktop.render();
 }
 
+TEST_F(DesktopOS755Fixture, EnergySaverSlidersSleepScreenWakeAndPersistence) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // Open via Control Panels -> General -> Energy... button (lx=360..436, ly=246..263)
+    clickAppleMenuItem(desktop, 9); // Control Panels
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    desktop.onMouseDown(cp->rect.left + 398, cp->rect.top + 255, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 398, cp->rect.top + 255);
+    const DeskWindow* es = findTopWin(desktop);
+    ASSERT_NE(es, nullptr);
+    EXPECT_EQ(es->kind, DeskWinKind::EnergySaver);
+    EXPECT_EQ(desktop.systemSleepMin(), 0);
+    EXPECT_EQ(desktop.displaySleepMin(), 0);
+    EXPECT_FALSE(desktop.separateDisplaySleep());
+
+    // Click System Sleep slider stop 2 (15 min)
+    int x0 = 24, x1 = es->rect.width() - 84;
+    int stop15 = x0 + (2 * (x1 - x0)) / 4;
+    desktop.onMouseDown(es->rect.left + stop15, es->rect.top + 86, false, false, false);
+    desktop.onMouseUp(es->rect.left + stop15, es->rect.top + 86);
+    EXPECT_EQ(desktop.systemSleepMin(), 15);
+    EXPECT_EQ(desktop.displaySleepMin(), 15); // Mirrors System Sleep when checkbox off
+
+    // Enable "Separate timing for display sleep" and set Display Sleep to 5 min (stop 1)
+    desktop.onMouseDown(es->rect.left + 60, es->rect.top + 128, false, false, false);
+    desktop.onMouseUp(es->rect.left + 60, es->rect.top + 128);
+    EXPECT_TRUE(desktop.separateDisplaySleep());
+    int stop5 = x0 + (1 * (x1 - x0)) / 4;
+    desktop.onMouseDown(es->rect.left + stop5, es->rect.top + 172, false, false, false);
+    desktop.onMouseUp(es->rect.left + stop5, es->rect.top + 172);
+    EXPECT_EQ(desktop.systemSleepMin(), 15);
+    EXPECT_EQ(desktop.displaySleepMin(), 5);
+    desktop.render();
+
+    // Click Sleep Now button -> dims into sleep screen; tick animates breathing LED; key wakes cleanly
+    desktop.onMouseDown(es->rect.left + es->rect.width() - 60, es->rect.top + es->rect.height() - 22, false, false, false);
+    desktop.onMouseUp(es->rect.left + es->rect.width() - 60, es->rect.top + es->rect.height() - 22);
+    EXPECT_TRUE(desktop.isSleeping());
+    for (int i = 0; i < 8; ++i) desktop.tick();
+    desktop.onKeyDown(' ', 0x31, false, false);
+    EXPECT_FALSE(desktop.isSleeping());
+
+    // Persistence round-trip under [energy]
+    EmulatorConfig cfg;
+    cfg.system_sleep_min = desktop.systemSleepMin();
+    cfg.display_sleep_min = desktop.displaySleepMin();
+    cfg.separate_display_sleep = desktop.separateDisplaySleep();
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[energy]"), std::string::npos);
+    EXPECT_NE(ini.find("system_sleep_min = 15"), std::string::npos);
+    EXPECT_NE(ini.find("display_sleep_min = 5"), std::string::npos);
+    EXPECT_NE(ini.find("separate_display_sleep = true"), std::string::npos);
+
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.system_sleep_min, 15);
+    EXPECT_EQ(loaded.display_sleep_min, 5);
+    EXPECT_TRUE(loaded.separate_display_sleep);
+}
+
+TEST_F(DesktopOS755Fixture, SimpleTextSaveToMacintoshHDAndReopenRoundTrip) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    clickAppleMenuItem(desktop, 7); // SimpleText
+    const DeskWindow* st = findTopWin(desktop);
+    ASSERT_NE(st, nullptr);
+    ASSERT_EQ(st->kind, DeskWinKind::TeachText);
+
+    // Select Monaco, toggle Bold + Underline, set body text, and save via Cmd+S
+    desktop.onMouseDown(st->rect.left + 150, st->rect.top + 10, false, false, false); // Monaco
+    desktop.onMouseUp(st->rect.left + 150, st->rect.top + 10);
+    desktop.onMouseDown(st->rect.left + 205, st->rect.top + 10, false, false, false); // B
+    desktop.onMouseUp(st->rect.left + 205, st->rect.top + 10);
+    desktop.onMouseDown(st->rect.left + 245, st->rect.top + 10, false, false, false); // U
+    desktop.onMouseUp(st->rect.left + 245, st->rect.top + 10);
+    desktop.setSimpleTextDocument("Saved from Mac OS 7.5.5 SimpleText!");
+
+    desktop.onKeyDown('s', 0x01, false, true); // Cmd+S
+    std::string savedName = desktop.simpleTextTitle();
+    EXPECT_NE(savedName, "Untitled");
+    EXPECT_NE(tb.vfs().resolveNode(-1, MacVFS::ROOT_DIR_ID, savedName), nullptr);
+
+    // Verify icon exists on Macintosh HD
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    bool foundOnHD = false;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == savedName) foundOnHD = true;
+    }
+    EXPECT_TRUE(foundOnHD);
+
+    // Also test toolbar Save button after modifying text
+    desktop.setSimpleTextDocument("Updated note body!");
+    st = findTopWin(desktop);
+    ASSERT_NE(st, nullptr);
+    desktop.onMouseDown(st->rect.left + 450, st->rect.top + 10, false, false, false); // Save button
+    desktop.onMouseUp(st->rect.left + 450, st->rect.top + 10);
+
+    // Clobber active SimpleText state, then reopen saved doc and verify round-trip
+    st = findTopWin(desktop);
+    ASSERT_NE(st, nullptr);
+    desktop.onMouseDown(st->rect.left + 36, st->rect.top + 10, false, false, false); // Chicago
+    desktop.onMouseUp(st->rect.left + 36, st->rect.top + 10);
+    desktop.setSimpleTextFace(STYLE_PLAIN);
+    desktop.setSimpleTextDocument("Temp buffer");
+    EXPECT_TRUE(desktop.openSavedSimpleTextDoc(savedName));
+    EXPECT_EQ(desktop.simpleTextDocument(), "Updated note body!");
+    EXPECT_EQ(desktop.simpleTextFont(), FONT_MONACO);
+    EXPECT_EQ(desktop.simpleTextFace(), static_cast<uint8_t>(STYLE_BOLD | STYLE_UNDERLINE));
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, ApplicationMenuHideCurrentHideOthersAndShowAll) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    clickAppleMenuItem(desktop, 3);  // Calculator
+    clickAppleMenuItem(desktop, 11); // Key Caps
+    desktop.openEnergySaver();       // Energy Saver (frontmost)
+    ASSERT_GE(desktop.windows().size(), 4u);
+
+    auto clickAppMenu = [&](int itemIdx) {
+        int sw = qd.screenWidth();
+        desktop.onMouseDown(sw - 12, 10, false, false, false);
+        int y = 21;
+        for (int i = 0; i < itemIdx; ++i) y += (i == 3) ? 9 : 16;
+        desktop.onMouseDown(sw - 80, y + 8, false, false, false);
+        desktop.onMouseUp(sw - 80, y + 8);
+    };
+
+    // Item 5 ("Hide Energy Saver") hides only Energy Saver
+    clickAppMenu(5); // Hide Energy Saver
+    int hiddenCount = 0;
+    for (const auto& w : desktop.windows()) {
+        if (w.kind == DeskWinKind::EnergySaver) { EXPECT_FALSE(w.visible); }
+        if (!w.visible) hiddenCount++;
+    }
+    EXPECT_EQ(hiddenCount, 1);
+
+    // Item 1: Hide Others (keeps current active window visible, hides all others)
+    clickAppMenu(1);
+    int visAfterHideOthers = 0;
+    for (const auto& w : desktop.windows()) if (w.visible) visAfterHideOthers++;
+    EXPECT_EQ(visAfterHideOthers, 1);
+
+    // Item 2: Show All restores every desktop window
+    clickAppMenu(2);
+    for (const auto& w : desktop.windows()) EXPECT_TRUE(w.visible);
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, SynthPPCLauncherAndSpecialSleep) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // 1. Synth (PPC) exists on Macintosh HD and Launcher -> PowerPC
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    bool synthOnHD = false;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "Synth (PPC)") synthOnHD = true;
+    }
+    EXPECT_TRUE(synthOnHD);
+
+    // Forward call through launchBuiltin68kApp records lastBuiltinPPCRequest() = "synth-ppc"
+    desktop.launchBuiltin68kApp("synth-ppc");
+    EXPECT_EQ(desktop.lastBuiltinPPCRequest(), "synth-ppc");
+    if (desktop.isRunningPPCApp()) desktop.ppcToolbox().stopApplication();
+
+    // 2. Special -> Sleep (menu 5, item 11) enters sleep screen; click wakes cleanly
+    EXPECT_FALSE(desktop.isSleeping());
+    desktop.onMouseDown(220, 10, false, false, false); // Special menu
+    // Separators in Special menu: indices 3, 6, 9
+    int y = 21;
+    for (int i = 0; i < 11; ++i) y += (i == 3 || i == 6 || i == 9) ? 9 : 16;
+    desktop.onMouseDown(240, y + 8, false, false, false);
+    desktop.onMouseUp(240, y + 8);
+    EXPECT_TRUE(desktop.isSleeping());
+
+    desktop.onMouseDown(512, 384, false, false, false);
+    desktop.onMouseUp(512, 384);
+    EXPECT_FALSE(desktop.isSleeping());
+    desktop.render();
+}
+
 } // namespace
 } // namespace mac

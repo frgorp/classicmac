@@ -640,6 +640,10 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     desktop_.setMacintoshName(cfg.macintosh_name);
     desktop_.setFileSharingActive(cfg.file_sharing);
     desktop_.setProgramLinkingActive(cfg.program_linking);
+    // [energy] Energy Saver control panel: System sleep, display sleep, separate display sleep
+    desktop_.setSystemSleepMin(cfg.system_sleep_min);
+    desktop_.setDisplaySleepMin(cfg.display_sleep_min);
+    desktop_.setSeparateDisplaySleep(cfg.separate_display_sleep);
     desktop_.reset(opts_.fastBoot);
     // Classic Mac Screen Saver preferences ([screensaver] in classicmac.ini; defaults when absent)
     desktop_.setScreenSaverModeById(cfg.screensaver_mode);
@@ -692,6 +696,8 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
             launchBuiltinPPCDemo("bounce-ppc");
         } else if (opts_.runDemo == "raytrace-ppc" || opts_.runDemo == "raytracer-ppc") {
             launchBuiltinPPCDemo("raytrace-ppc");
+        } else if (opts_.runDemo == "synth-ppc" || opts_.runDemo == "synth") {
+            launchBuiltinPPCDemo("synth-ppc");
         } else {
             desktop_.launchBuiltin68kApp(opts_.runDemo);
         }
@@ -1290,6 +1296,9 @@ void ClassicMacApp::saveConfigNow(bool showNotice) {
     cfg.macintosh_name = desktop_.macintoshName();
     cfg.file_sharing = desktop_.isFileSharingActive();
     cfg.program_linking = desktop_.isProgramLinkingActive();
+    cfg.system_sleep_min = desktop_.systemSleepMin();
+    cfg.display_sleep_min = desktop_.displaySleepMin();
+    cfg.separate_display_sleep = desktop_.separateDisplaySleep();
 
     if (cfg.saveToFile(configPath_)) {
         if (showNotice) alertMsg_ = "Saved settings to " + configPath_;
@@ -1885,6 +1894,7 @@ void ClassicMacApp::renderMainMenuBar() {
             if (ImGui::MenuItem("QuickDraw (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("quickdraw-ppc"); }
             if (ImGui::MenuItem("Bounce (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("bounce-ppc"); }
             if (ImGui::MenuItem("Raytracer (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("raytrace-ppc"); }
+            if (ImGui::MenuItem("Synth (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("synth-ppc"); }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Launch 68k Demo")) {
@@ -2696,6 +2706,8 @@ void ClassicMacApp::renderDebuggerWindow() {
             if (ImGui::SmallButton("QuickDraw (PPC)"))  { cpuPaused_ = false; launchBuiltinPPCDemo("quickdraw-ppc"); }
             ImGui::SameLine();
             if (ImGui::SmallButton("Raytracer (PPC)"))  { cpuPaused_ = false; launchBuiltinPPCDemo("raytrace-ppc"); }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Synth (PPC)"))      { cpuPaused_ = false; launchBuiltinPPCDemo("synth-ppc"); }
             ImGui::Separator();
 
             // Execution Control Toolbar

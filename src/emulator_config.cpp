@@ -176,6 +176,11 @@ bool EmulatorConfig::parseString(const std::string& content) {
             else if (key == "file_sharing") file_sharing = parseBool(val, file_sharing);
             else if (key == "program_linking") program_linking = parseBool(val, program_linking);
         }
+        if (section == "energy") {
+            if (key == "system_sleep_min") system_sleep_min = std::clamp(std::atoi(val.c_str()), 0, 60);
+            else if (key == "display_sleep_min") display_sleep_min = std::clamp(std::atoi(val.c_str()), 0, 60);
+            else if (key == "separate_display_sleep") separate_display_sleep = parseBool(val, separate_display_sleep);
+        }
         if (section == "screensaver") {
             if (key == "screensaver_mode" || key == "mode") {
                 if (val == "paper_planes" || val == "starfield" || val == "bouncing_macs") screensaver_mode = val;
@@ -286,6 +291,10 @@ std::string EmulatorConfig::serialize() const {
         << "macintosh_name = " << macintosh_name << "\n"
         << "file_sharing = " << (file_sharing ? "true" : "false") << "\n"
         << "program_linking = " << (program_linking ? "true" : "false") << "\n\n"
+        << "[energy]\n"
+        << "system_sleep_min = " << std::clamp(system_sleep_min, 0, 60) << "\n"
+        << "display_sleep_min = " << std::clamp(display_sleep_min, 0, 60) << "\n"
+        << "separate_display_sleep = " << (separate_display_sleep ? "true" : "false") << "\n\n"
         << "[bookmarks]\n";
     for (size_t i = 0; i < bookmarks.size(); ++i) {
         oss << "bookmark_" << i << " = " << bookmarks[i].first << "|" << bookmarks[i].second << "\n";

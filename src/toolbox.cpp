@@ -149,6 +149,52 @@ void macCivilFromDays(int64_t z, int64_t& y, int& m, int& d, int& dow1, int& doy
     week1 = static_cast<int>(((doy1 - 1 + jan1Dow0) / 7) + 1);
 }
 
+// Clean-room 16x16 Classic Mac CSS cursors for MacWeb (68k)
+MacCursor makeCleanHandCursor() {
+    static constexpr uint16_t kData[16] = {
+        0x0C00, 0x1200, 0x1200, 0x1200, 0x1200, 0x1380, 0x1260, 0x7250,
+        0x9248, 0x8008, 0x4008, 0x4008, 0x2010, 0x1010, 0x1FF0, 0x0000
+    };
+    static constexpr uint16_t kMask[16] = {
+        0x0C00, 0x1E00, 0x1E00, 0x1E00, 0x1E00, 0x1F80, 0x1FE0, 0x7FF0,
+        0xFFF8, 0xFFF8, 0x7FF8, 0x7FF8, 0x3FF0, 0x1FF0, 0x1FF0, 0x0000
+    };
+    MacCursor c{};
+    for (int i = 0; i < 16; ++i) { c.data[i] = kData[i]; c.mask[i] = kMask[i]; }
+    c.hotV = 1; c.hotH = 5;
+    return c;
+}
+
+MacCursor makeCleanMoveCursor() {
+    static constexpr uint16_t kData[16] = {
+        0x0100, 0x0380, 0x07C0, 0x0100, 0x0100, 0x2108, 0x610C, 0xFFFE,
+        0x610C, 0x2108, 0x0100, 0x0100, 0x07C0, 0x0380, 0x0100, 0x0000
+    };
+    static constexpr uint16_t kMask[16] = {
+        0x0380, 0x07C0, 0x0FE0, 0x0FE0, 0x2388, 0x738E, 0xFFFE, 0xFFFF,
+        0xFFFE, 0x738E, 0x2388, 0x0FE0, 0x0FE0, 0x07C0, 0x0380, 0x0000
+    };
+    MacCursor c{};
+    for (int i = 0; i < 16; ++i) { c.data[i] = kData[i]; c.mask[i] = kMask[i]; }
+    c.hotV = 7; c.hotH = 7;
+    return c;
+}
+
+MacCursor makeCleanNotAllowedCursor() {
+    static constexpr uint16_t kData[16] = {
+        0x0000, 0x07C0, 0x1830, 0x2008, 0x4804, 0x4404, 0x8202, 0x8102,
+        0x8082, 0x8042, 0x4024, 0x4014, 0x2008, 0x1830, 0x07C0, 0x0000
+    };
+    static constexpr uint16_t kMask[16] = {
+        0x07C0, 0x1FF0, 0x3C78, 0x783C, 0xFC0E, 0xFE0E, 0xC707, 0xC387,
+        0xC1C7, 0xC0E7, 0xE07E, 0xE03E, 0x783C, 0x3C78, 0x1FF0, 0x07C0
+    };
+    MacCursor c{};
+    for (int i = 0; i < 16; ++i) { c.data[i] = kData[i]; c.mask[i] = kMask[i]; }
+    c.hotV = 7; c.hotH = 7;
+    return c;
+}
+
 } // namespace
 
 Toolbox::Toolbox(Memory& mem, M68kCPU& cpu, QuickDraw& qd)
@@ -364,7 +410,8 @@ void Toolbox::reset() {
     webUrlScrollX_ = 0;
     webUrlRectLocal_ = {};
     webUrlRectGlobal_ = {};
-    webUrlHoverCursor_ = false;
+    webCursorName_ = "default";
+    webHoverCursor_ = false;
     webUrlBlinkStartTick_ = 0;
     webUrlLastBlinkPhase_ = 0;
     lastWebUrlClickTick_ = 0;
@@ -619,7 +666,8 @@ void Toolbox::stopApplication() {
     webUrlScrollX_ = 0;
     webUrlRectLocal_ = {};
     webUrlRectGlobal_ = {};
-    webUrlHoverCursor_ = false;
+    webCursorName_ = "default";
+    webHoverCursor_ = false;
     webUrlBlinkStartTick_ = 0;
     webUrlLastBlinkPhase_ = 0;
     lastWebUrlClickTick_ = 0;
@@ -741,7 +789,10 @@ const char* Toolbox::trapName(uint16_t op) {
             case 0xA02B: return "_EmptyHandle";
             case 0xA02C: return "_InitApplZone";
             case 0xA02D: return "_SetApplLimit";
-            case 0xA02E: return "_BlockMove";
+            case 0xA02E:
+                if (op == 0xA22E || op == 0xA62E) return "_BlockMoveData";
+                if (op == 0xA42E) return "_BlockMoveUncached";
+                return "_BlockMove";
             case 0xA02F: return "_PostEvent";
             case 0xA032: return "_FlushEvents";
             case 0xA033: return "_VInstall";
@@ -1002,6 +1053,7 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xAE0D: return "_WebUrlKey";
         case 0xAE0E: return "_WebPaste";
         case 0xAE0F: return "_WebToggleReader";
+        case 0xAE10: return "_WebCursorAt";
         case 0xAA00: return "_OpenCPort";
         case 0xAA01: return "_InitCPort";
         case 0xAA02: return "_CloseCPort";
@@ -1272,7 +1324,15 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA826: return "_InsertMenuItem";
         case 0xA83A: return "_ZoomWindow";
         case 0xA83B: return "_TrackBox";
+        case 0xA93F: return "_GetItmIcon";
+        case 0xA940: return "_SetItmIcon";
+        case 0xA941: return "_GetItmStyle";
         case 0xA942: return "_SetItmStyle";
+        case 0xA943: return "_GetItmMark";
+        case 0xA944: return "_SetItmMark";
+        case 0xA946: return "_GetItem";
+        case 0xA947: return "_SetItem";
+        case 0xA951: return "_InsertResMenu";
         case 0xA94A:
         case 0xA94B: return "_PlotIcon";
         case 0xA94C: return "_FlashMenuBar";
@@ -2594,20 +2654,55 @@ void Toolbox::postMouseUp(int x, int y, uint16_t modifiers) {
     events_.push_back(ev);
 }
 
+uint32_t Toolbox::updateWebCursorAt(int vx, int vy) {
+    std::string cur = web_.cursorAt(vx, vy);
+    webCursorName_ = cur.empty() ? "default" : cur;
+    if (cur == "pointer") {
+        customCursor_ = makeCleanHandCursor(); hasCustomCursor_ = true; webHoverCursor_ = true; return 1u;
+    }
+    if (cur == "text") {
+        customCursor_ = QuickDraw::standardCursor(CURSOR_IBEAM); hasCustomCursor_ = true; webHoverCursor_ = true; return 2u;
+    }
+    if (cur == "crosshair") {
+        customCursor_ = QuickDraw::standardCursor(CURSOR_CROSS); hasCustomCursor_ = true; webHoverCursor_ = true; return 3u;
+    }
+    if (cur == "move" || cur == "all-scroll") {
+        customCursor_ = makeCleanMoveCursor(); hasCustomCursor_ = true; webHoverCursor_ = true; return 4u;
+    }
+    if (cur == "wait" || cur == "progress") {
+        customCursor_ = QuickDraw::standardCursor(CURSOR_WATCH); hasCustomCursor_ = true; webHoverCursor_ = true; return 5u;
+    }
+    if (cur == "not-allowed" || cur == "no-drop") {
+        customCursor_ = makeCleanNotAllowedCursor(); hasCustomCursor_ = true; webHoverCursor_ = true; return 6u;
+    }
+    if (cur == "grab" || cur == "grabbing") {
+        customCursor_ = makeCleanHandCursor(); hasCustomCursor_ = true; webHoverCursor_ = true; return 7u;
+    }
+    if (webHoverCursor_) {
+        webHoverCursor_ = false;
+        hasCustomCursor_ = false;
+    }
+    return 0u;
+}
+
 void Toolbox::postMouseMove(int x, int y, bool buttonDown) {
     mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
     mouseBtnDown_ = buttonDown;
     mem_.writePoint(lm::Mouse, mousePos_);
     mem_.write8(lm::MBState, buttonDown ? 0x00 : 0x80);
-    if (webUsedInApp_ && !webUrlRectGlobal_.empty()) {
-        if (webUrlRectGlobal_.contains(x, y)) {
-            customCursor_ = QuickDraw::standardCursor(CURSOR_IBEAM);
-            hasCustomCursor_ = true;
-            webUrlHoverCursor_ = true;
-        } else if (webUrlHoverCursor_) {
-            webUrlHoverCursor_ = false;
-            hasCustomCursor_ = false;
-        }
+    bool inUrlBar = webUsedInApp_ && !webUrlRectGlobal_.empty() && webUrlRectGlobal_.contains(x, y);
+    if (inUrlBar) {
+        customCursor_ = QuickDraw::standardCursor(CURSOR_IBEAM);
+        hasCustomCursor_ = true;
+        webCursorName_ = "text";
+        webHoverCursor_ = true;
+    } else if (!buttonDown && webUsedInApp_ && !webViewportGlobal_.empty() &&
+               webViewportGlobal_.contains(x, y)) {
+        // Updated below after handleMouseMove so hover states stay current
+    } else if (webHoverCursor_) {
+        webHoverCursor_ = false;
+        hasCustomCursor_ = false;
+        webCursorName_ = "default";
     }
     if (buttonDown && webUsedInApp_ && webUrlDragging_ && webUrlFocused_) {
         if (!webUrlDragMoved_ && std::abs(x - webUrlDragStartX_) >= 3) {
@@ -2638,6 +2733,7 @@ void Toolbox::postMouseMove(int x, int y, bool buttonDown) {
         int vx = x - webViewportGlobal_.left;
         int vy = y - webViewportGlobal_.top;
         web_.handleMouseMove(vx, vy, webViewportLocal_, true);
+        if (!inUrlBar) updateWebCursorAt(vx, vy);
     }
 }
 
@@ -3158,10 +3254,13 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             mem_.hUnlock(cpu_.a[0]);
             cpu_.d[0] = 0;
             return true;
-        case 0xA02E: // _BlockMove
-            mem_.blockMove(cpu_.a[0], cpu_.a[1], cpu_.d[0]);
+        case 0xA02E: { // _BlockMove (0xA02E), _BlockMoveData (0xA22E), _BlockMoveUncached (0xA42E), _BlockMoveDataUncached (0xA62E)
+            int32_t cnt = static_cast<int32_t>(cpu_.d[0]);
+            if (cnt > 0) mem_.blockMove(cpu_.a[0], cpu_.a[1], static_cast<uint32_t>(cnt));
+            mem_.setMemErr(0);
             cpu_.d[0] = 0;
             return true;
+        }
         case 0xA02F: { // _PostEvent (0xA02F) / _PPostEvent (0xA12F)
             MacEvent ev;
             ev.what = static_cast<uint16_t>(cpu_.a[0] & 0xFFFF);
@@ -3468,13 +3567,28 @@ bool Toolbox::handleOSTrap(uint16_t op) {
         case 0xA063: // _MaxApplZone
             cpu_.d[0] = 0;
             return true;
-        case 0xA069: // _HGetState
-            cpu_.d[0] = mem_.hGetState(cpu_.a[0]);
+        case 0xA069: { // _HGetState(A0=h) -> D0=SignedByte (or nilHandleErr -109)
+            uint32_t h = cpu_.a[0] & 0x00FFFFFFu;
+            if (h == 0 || h >= RAM_SIZE) {
+                mem_.setMemErr(-109);
+                cpu_.d[0] = static_cast<uint32_t>(-109);
+            } else {
+                mem_.setMemErr(0);
+                cpu_.d[0] = mem_.hGetState(h);
+            }
             return true;
-        case 0xA06A: // _HSetState
-            mem_.hSetState(cpu_.a[0], static_cast<uint8_t>(cpu_.d[0] & 0xFF));
-            cpu_.d[0] = 0;
+        }
+        case 0xA06A: { // _HSetState(A0=h, D0=flags)
+            uint32_t h = cpu_.a[0] & 0x00FFFFFFu;
+            if (h == 0 || h >= RAM_SIZE) {
+                mem_.setMemErr(-109);
+                cpu_.d[0] = static_cast<uint32_t>(-109);
+            } else {
+                mem_.hSetState(h, static_cast<uint8_t>(cpu_.d[0] & 0xFF));
+                cpu_.d[0] = 0;
+            }
             return true;
+        }
         case 0xA090: { // _SysEnvirons
             uint32_t rec = cpu_.a[0];
             if (rec) {
@@ -3598,18 +3712,24 @@ bool Toolbox::handleOSTrap(uint16_t op) {
         case 0xA040: // _ReserveMem
             cpu_.d[0] = 0;
             return true;
-        case 0xA049: // _HPurge
-            mem_.hPurge(cpu_.a[0]);
-            cpu_.d[0] = 0;
+        case 0xA049: { // _HPurge
+            uint32_t h = cpu_.a[0] & 0x00FFFFFFu;
+            if (h == 0 || h >= RAM_SIZE) { mem_.setMemErr(-109); cpu_.d[0] = static_cast<uint32_t>(-109); }
+            else { mem_.hPurge(h); cpu_.d[0] = 0; }
             return true;
-        case 0xA04A: // _HNoPurge
-            mem_.hNoPurge(cpu_.a[0]);
-            cpu_.d[0] = 0;
+        }
+        case 0xA04A: { // _HNoPurge
+            uint32_t h = cpu_.a[0] & 0x00FFFFFFu;
+            if (h == 0 || h >= RAM_SIZE) { mem_.setMemErr(-109); cpu_.d[0] = static_cast<uint32_t>(-109); }
+            else { mem_.hNoPurge(h); cpu_.d[0] = 0; }
             return true;
-        case 0xA064: // _MoveHHi
-            mem_.moveHHi(cpu_.a[0]);
-            cpu_.d[0] = 0;
+        }
+        case 0xA064: { // _MoveHHi
+            uint32_t h = cpu_.a[0] & 0x00FFFFFFu;
+            if (h == 0 || h >= RAM_SIZE) { mem_.setMemErr(-109); cpu_.d[0] = static_cast<uint32_t>(-109); }
+            else { mem_.moveHHi(h); cpu_.d[0] = 0; }
             return true;
+        }
         case 0xA01A: // _GetZone -> A0
             cpu_.a[0] = mem_.read32(lm::TheZone);
             cpu_.d[0] = 0;
@@ -5405,6 +5525,13 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             mem_.markDisplayDirty();
             return true;
         }
+        case 0xAE10: { // _WebCursorAt(x: int16, y: int16) -> D0 = cursor code (0=default..7=grab)
+            int16_t vy = static_cast<int16_t>(cpu_.pop16());
+            int16_t vx = static_cast<int16_t>(cpu_.pop16());
+            webUsedInApp_ = true;
+            cpu_.d[0] = updateWebCursorAt(vx, vy);
+            return true;
+        }
         case 0xA870: { // _LocalToGlobal(VAR pt)
             uint32_t ptPtr = cpu_.pop32();
             syncQuickDrawFromPort(currentPort_);
@@ -5425,7 +5552,8 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
         }
         case 0xA850: { // _InitCursor
             hasCustomCursor_ = false;
-            webUrlHoverCursor_ = false;
+            webHoverCursor_ = false;
+            webCursorName_ = "default";
             cursorHidden_ = false;
             cursorHideLevel_ = 0;
             cursorHiddenConsecutiveFrames_ = 0;
@@ -5455,7 +5583,7 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
                 customCursor_.hotV = static_cast<int16_t>(mem_.read16(ptr + 64));
                 customCursor_.hotH = static_cast<int16_t>(mem_.read16(ptr + 66));
                 hasCustomCursor_ = true;
-                webUrlHoverCursor_ = false;
+                webHoverCursor_ = false;
             }
             return true;
         }
@@ -7955,30 +8083,87 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
             }
             return true;
         }
-        case 0xA826: { // _InsertMenuItem(theMenu, itemString, afterItem)
+        case 0xA826: { // _InsertMenuItem / _InsMenuItem(theMenu, itemString, afterItem)
             int16_t afterItem = static_cast<int16_t>(cpu_.pop16());
             uint32_t strPtr   = cpu_.pop32();
             uint32_t h        = cpu_.pop32() & 0x00FFFFFFu;
             std::string txt   = strPtr ? mem_.readPString(strPtr) : "";
             for (auto& m : menus_) {
                 if (m.handle == h) {
-                    HLEMenuItem it = parseMenuItemSpec(txt);
                     size_t idx = std::min<size_t>(std::max<int>(0, afterItem), m.items.size());
-                    m.items.insert(m.items.begin() + static_cast<ptrdiff_t>(idx), std::move(it));
+                    size_t start = 0;
+                    while (start <= txt.size()) {
+                        size_t sep = txt.find_first_of(";\r", start);
+                        std::string part = (sep == std::string::npos) ? txt.substr(start) : txt.substr(start, sep - start);
+                        if (!part.empty()) {
+                            HLEMenuItem it = parseMenuItemSpec(part);
+                            m.items.insert(m.items.begin() + static_cast<ptrdiff_t>(idx), std::move(it));
+                            ++idx;
+                        }
+                        if (sep == std::string::npos) break;
+                        start = sep + 1;
+                    }
+                    syncMenuEnableFlagsToRam(m);
                     break;
                 }
             }
             return true;
         }
-        case 0xA952: { // _DeleteMenuItem(theMenu, item)
+        case 0xA952: { // _DeleteMenuItem / _DelMenuItem(theMenu, item)
             int16_t item = static_cast<int16_t>(cpu_.pop16());
             uint32_t h   = cpu_.pop32() & 0x00FFFFFFu;
             for (auto& m : menus_) {
                 if (m.handle == h && item >= 1 && item <= static_cast<int16_t>(m.items.size())) {
                     m.items.erase(m.items.begin() + (item - 1));
+                    if (item <= 31) {
+                        uint32_t low = m.enableFlags & ((1u << item) - 1u);
+                        uint32_t high = (item < 31) ? ((m.enableFlags >> (item + 1)) << item) : 0u;
+                        m.enableFlags = low | high | (1u << 31);
+                    }
+                    syncMenuEnableFlagsToRam(m);
                     break;
                 }
             }
+            return true;
+        }
+        case 0xA93F: { // _GetItemIcon(theMenu, item, VAR iconIndex: short*) — returned in high byte
+            uint32_t iconPtr = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t item     = static_cast<int16_t>(cpu_.pop16());
+            uint32_t h       = cpu_.pop32() & 0x00FFFFFFu;
+            uint8_t idx = 0;
+            for (const auto& m : menus_) {
+                if (m.handle == h && item >= 1 && item <= static_cast<int16_t>(m.items.size())) {
+                    idx = m.items[static_cast<size_t>(item - 1)].iconIndex;
+                    break;
+                }
+            }
+            if (iconPtr && iconPtr + 2u <= RAM_SIZE) mem_.write16(iconPtr, static_cast<uint16_t>(idx) << 8);
+            return true;
+        }
+        case 0xA940: { // _SetItemIcon(theMenu, item, iconIndex: short)
+            uint8_t idx  = static_cast<uint8_t>(cpu_.pop16() & 0xFFu);
+            int16_t item = static_cast<int16_t>(cpu_.pop16());
+            uint32_t h   = cpu_.pop32() & 0x00FFFFFFu;
+            for (auto& m : menus_) {
+                if (m.handle == h && item >= 1 && item <= static_cast<int16_t>(m.items.size())) {
+                    m.items[static_cast<size_t>(item - 1)].iconIndex = idx;
+                    break;
+                }
+            }
+            return true;
+        }
+        case 0xA941: { // _GetItemStyle(theMenu, item, VAR chStyle: Style*)
+            uint32_t stylePtr = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t item      = static_cast<int16_t>(cpu_.pop16());
+            uint32_t h        = cpu_.pop32() & 0x00FFFFFFu;
+            uint8_t st = 0;
+            for (const auto& m : menus_) {
+                if (m.handle == h && item >= 1 && item <= static_cast<int16_t>(m.items.size())) {
+                    st = m.items[static_cast<size_t>(item - 1)].style;
+                    break;
+                }
+            }
+            if (stylePtr && stylePtr < RAM_SIZE) mem_.write8(stylePtr, st);
             return true;
         }
         case 0xA942: { // _SetItemStyle(menu, item, style)
@@ -7993,7 +8178,42 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
             }
             return true;
         }
-        case 0xA94D: { cpu_.pop32(); cpu_.pop32(); return true; } // _AddResMenu
+        case 0xA94D:   // _AddResMenu / _AppendResMenu(theMenu, theType)
+        case 0xA951: { // _InsertResMenu(theMenu, theType, afterItem)
+            int16_t afterItem = (op == 0xA951) ? static_cast<int16_t>(cpu_.pop16()) : -1;
+            uint32_t resType  = cpu_.pop32();
+            uint32_t h        = cpu_.pop32() & 0x00FFFFFFu;
+            for (auto& m : menus_) {
+                if (m.handle == h) {
+                    int16_t total = vfs_.countResources(resType, false);
+                    std::vector<std::string> names;
+                    for (int16_t i = 1; i <= total; ++i) {
+                        uint32_t rh = vfs_.getIndResourceHandle(mem_, resType, i, false, false /*resLoad=false*/);
+                        if (!rh) continue;
+                        int16_t rid = 0; uint32_t rt = 0; std::string rname;
+                        if (vfs_.getResInfo(rh, rid, rt, rname, &mem_) && !rname.empty()) {
+                            if (rname[0] == '.' || rname[0] == '%') continue;
+                            if (std::find(names.begin(), names.end(), rname) == names.end()) {
+                                names.push_back(std::move(rname));
+                            }
+                        }
+                    }
+                    std::sort(names.begin(), names.end());
+                    size_t pos = (afterItem < 0) ? m.items.size()
+                                                 : std::min<size_t>(static_cast<size_t>(afterItem), m.items.size());
+                    for (const auto& nm : names) {
+                        HLEMenuItem it;
+                        it.text = nm;
+                        it.enabled = true;
+                        m.items.insert(m.items.begin() + static_cast<ptrdiff_t>(pos), std::move(it));
+                        ++pos;
+                    }
+                    syncMenuEnableFlagsToRam(m);
+                    break;
+                }
+            }
+            return true;
+        }
     }
     return false;
 }

@@ -5021,3 +5021,191 @@ TEST_F(BrowserRenderingFixture, LiveCssCursorIntegrationForRealMacAndDesktop) {
     EXPECT_EQ(web.cursorAt(125, 95), "not-allowed");
     EXPECT_EQ(web.cursorAt(500, 350), "default");
 }
+
+// =========================================================================
+// Sprint 18: Dark color-scheme form controls, nested CSS counters(), el.scrollTop,
+// pure-C++ CompressionStream/DecompressionStream, Canvas 2D radial/conic/pattern & toBlob
+// =========================================================================
+TEST_F(BrowserRenderingFixture, DarkColorSchemeFormControlsNestedCssCountersAndOverflowScrollTop) {
+    mac::WebEngine web(qd);
+    web.setPrefersDarkMode(true);
+    web.loadHtml("https://classic.example/s18-dark",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:10px; background:#141820; color:#e5e7eb; font-size:14px; }"
+        "ol.outline { counter-reset: item; list-style:none; padding-left:16px; margin:4px 0; }"
+        "ol.outline li { counter-increment: item; margin:2px 0; }"
+        "ol.outline li::before { content: counters(item, \".\") \". \"; color:#60a5fa; }"
+        "</style></head><body>"
+        "<input id='inp' type='text' value='Dark Input' style='width:140px; height:24px;'><br>"
+        "<button id='btn' style='margin-top:6px; width:100px; height:26px;'>Dark Btn</button><br>"
+        "<progress id='pg' value='60' max='100' style='margin-top:6px; width:140px; height:12px;'></progress>"
+        "<ol class='outline'>"
+        "  <li>Root A<ol class='outline'><li>Child A1</li><li>Child A2</li></ol></li>"
+        "  <li>Root B<ol class='outline'><li>Child B1</li></ol></li>"
+        "</ol>"
+        "<div id='sc' style='width:200px; height:60px; overflow:auto;'>"
+        "  <p style='margin:0;height:30px;'>Row 1</p><p style='margin:0;height:30px;'>Row 2</p>"
+        "  <p style='margin:0;height:30px;'>Row 3</p><p style='margin:0;height:30px;'>Row 4</p>"
+        "  <p style='margin:0;height:30px;'>Row 5</p>"
+        "</div>"
+        "</body></html>", true);
+    web.render(vp, false);
+    // Dark theme paints dark input surface (far below white 255)
+    auto inpBg = readRGB(qd, 120, 22);
+    EXPECT_LT(inpBg.r, 90);
+    EXPECT_LT(inpBg.g, 95);
+    EXPECT_LT(inpBg.b, 105);
+
+    // Nested CSS counters(item, ".") render 1., 1.1., 1.2., 2., 2.1.
+    web.selectAllText();
+    std::string sel = web.selectedText();
+    for (const char* want : {"1. Root A", "1.1. Child A1", "1.2. Child A2", "2. Root B", "2.1. Child B1"}) {
+        EXPECT_NE(sel.find(want), std::string::npos) << want << " missing in:\n" << sel;
+    }
+
+    // Scrollable overflow sub-container exposes real clientHeight, scrollHeight, scrollTop clamping & 'scroll' event
+    EXPECT_EQ(web.evalConsole("var s = document.getElementById('sc'); window.scEvt = 0; s.addEventListener('scroll', function(){ window.scEvt++; }); s.clientHeight + ':' + (s.scrollHeight > s.clientHeight)"), "60:true");
+    EXPECT_EQ(web.evalConsole("var s = document.getElementById('sc'); s.scrollTop = 45; s.scrollTop + ':' + window.scEvt"), "45:1");
+    EXPECT_EQ(web.evalConsole("var s = document.getElementById('sc'); s.scrollTop = 9999; s.scrollTop === (s.scrollHeight - s.clientHeight)"), "true");
+}
+
+TEST_F(BrowserRenderingFixture, CompressionStreamDecompressionStreamGzipDeflateRawAndBadCrc) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s18-zip",
+        "<!DOCTYPE html><html><body><script>\n"
+        "var sample = '';\n"
+        "for (var i = 0; i < 40; i++) sample += 'Classic Mac OS 7.5.5 + MacWeb CompressionStream! ';\n"
+        "var src = new TextEncoder().encode(sample);\n"
+        "window.r = {};\n"
+        "function roundTrip(fmt) {\n"
+        "  var cs = new CompressionStream(fmt);\n"
+        "  var rs = new ReadableStream({ start: function(c) { c.enqueue(src.subarray(0, 500)); c.enqueue(src.subarray(500)); c.close(); } });\n"
+        "  return new Response(rs.pipeThrough(cs)).arrayBuffer().then(function(comp) {\n"
+        "    window.r[fmt + '_smaller'] = (comp.byteLength < src.byteLength);\n"
+        "    var ds = new DecompressionStream(fmt);\n"
+        "    var crs = new ReadableStream({ start: function(c) { c.enqueue(new Uint8Array(comp)); c.close(); } });\n"
+        "    return new Response(crs.pipeThrough(ds)).arrayBuffer().then(function(back) {\n"
+        "      window.r[fmt + '_ok'] = (new TextDecoder().decode(back) === sample);\n"
+        "      if (fmt === 'gzip' || fmt === 'deflate') {\n"
+        "        var bad = new Uint8Array(comp.slice(0)); bad[bad.length - 1] ^= 0xFF;\n"
+        "        var ds2 = new DecompressionStream(fmt);\n"
+        "        var brs = new ReadableStream({ start: function(c) { c.enqueue(bad); c.close(); } });\n"
+        "        return new Response(brs.pipeThrough(ds2)).arrayBuffer().then(\n"
+        "          function() { window.r[fmt + '_bad'] = 'accepted'; },\n"
+        "          function() { window.r[fmt + '_bad'] = 'rejected'; });\n"
+        "      }\n"
+        "    });\n"
+        "  });\n"
+        "}\n"
+        "roundTrip('gzip'); roundTrip('deflate'); roundTrip('deflate-raw');\n"
+        "try { new CompressionStream('brotli'); } catch (e) { window.r.badFmt = e.name; }\n"
+        "</script></body></html>", true);
+    for (int i = 0; i < 8 && web.evalConsole("window.r.gzip_bad !== undefined && window.r.deflate_bad !== undefined && window.r['deflate-raw_ok'] !== undefined") != "true"; ++i) {
+        web.poll();
+    }
+    for (const char* fmt : {"gzip", "deflate", "deflate-raw"}) {
+        EXPECT_EQ(web.evalConsole(std::string("window.r['") + fmt + "_smaller']"), "true") << fmt;
+        EXPECT_EQ(web.evalConsole(std::string("window.r['") + fmt + "_ok']"), "true") << fmt;
+    }
+    EXPECT_EQ(web.evalConsole("window.r.gzip_bad"), "rejected");
+    EXPECT_EQ(web.evalConsole("window.r.deflate_bad"), "rejected");
+    EXPECT_EQ(web.evalConsole("window.r.badFmt"), "TypeError");
+}
+
+TEST_F(BrowserRenderingFixture, Canvas2DRadialConicGradientsAndCreatePattern) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s18-canvas",
+        "<!DOCTYPE html><html><body style='margin:0;padding:0;background:#ffffff;'>"
+        "<canvas id='tile' width='16' height='16' style='display:none;'></canvas>"
+        "<canvas id='cv' width='360' height='120' style='display:block;'></canvas>"
+        "<script>"
+        "var t = document.getElementById('tile').getContext('2d');"
+        "t.fillStyle = '#ff0000'; t.fillRect(0, 0, 8, 8); t.fillRect(8, 8, 8, 8);"
+        "t.fillStyle = '#0000ff'; t.fillRect(8, 0, 8, 8); t.fillRect(0, 8, 8, 8);"
+        "var ctx = document.getElementById('cv').getContext('2d');"
+        "var rg = ctx.createRadialGradient(60, 60, 4, 60, 60, 50);"
+        "rg.addColorStop(0, '#ffffff'); rg.addColorStop(1, '#0000ff');"
+        "ctx.fillStyle = rg; ctx.fillRect(10, 10, 100, 100);"
+        "var cg = ctx.createConicGradient(0, 180, 60);"
+        "cg.addColorStop(0, '#ff0000'); cg.addColorStop(0.5, '#00ff00'); cg.addColorStop(1, '#ff0000');"
+        "ctx.fillStyle = cg; ctx.fillRect(130, 10, 100, 100);"
+        "var pat = ctx.createPattern(document.getElementById('tile'), 'repeat');"
+        "ctx.fillStyle = pat; ctx.fillRect(250, 10, 96, 96);"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    // Radial gradient: bright center, blue outer edge
+    auto rCenter = readRGB(qd, 60, 60);
+    auto rEdge = readRGB(qd, 15, 60);
+    EXPECT_GT(rCenter.r, 220);
+    EXPECT_GT(rCenter.g, 220);
+    EXPECT_GT(rEdge.b, 200);
+    EXPECT_LT(rEdge.r, 60);
+    // Conic gradient: red on right (+x, angle 0), green on left (-x, angle pi)
+    auto cRight = readRGB(qd, 215, 60);
+    auto cLeft = readRGB(qd, 145, 60);
+    EXPECT_GT(cRight.r, 200);
+    EXPECT_LT(cRight.g, 50);
+    EXPECT_GT(cLeft.g, 200);
+    EXPECT_LT(cLeft.r, 50);
+    // Tiled checkerboard pattern repeats at offset (+32, +32)
+    auto pA = readRGB(qd, 252, 12);
+    auto pB = readRGB(qd, 260, 12);
+    auto pA2 = readRGB(qd, 284, 44);
+    EXPECT_GT(pA.r, 220);
+    EXPECT_GT(pB.b, 220);
+    EXPECT_GT(pA2.r, 220);
+}
+
+TEST_F(BrowserRenderingFixture, CanvasToBlobObjectUrlImgRoundTrip) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s18-blob",
+        "<!DOCTYPE html><html><body style='margin:0;padding:0;background:#ffffff;'>"
+        "<canvas id='src' width='64' height='48' style='display:none;'></canvas>"
+        "<img id='out' width='64' height='48' style='position:absolute;left:10px;top:10px;'>"
+        "<script>"
+        "var c = document.getElementById('src'), ctx = c.getContext('2d');"
+        "ctx.fillStyle = '#00aa55'; ctx.fillRect(0, 0, 64, 48);"
+        "ctx.fillStyle = '#ffcc00'; ctx.fillRect(16, 12, 32, 24);"
+        "c.toBlob(function(blob) {"
+        "  window.bType = blob.type; window.bSize = blob.size;"
+        "  var url = URL.createObjectURL(blob);"
+        "  window.bUrl = url;"
+        "  document.getElementById('out').src = url;"
+        "}, 'image/png');"
+        "</script></body></html>", true);
+    for (int i = 0; i < 6 && web.evalConsole("window.bUrl !== undefined") != "true"; ++i) web.poll();
+    web.waitForImages(2000);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.bType"), "image/png");
+    EXPECT_GT(std::stoi(web.evalConsole("window.bSize")), 100);
+    EXPECT_TRUE(web.evalConsole("window.bUrl.indexOf('blob:') === 0") == "true");
+    // Decoded blob PNG renders green outer frame and yellow center inside <img id='out'>
+    EXPECT_TRUE(hasRGBNear(qd, 14, 14, 22, 22, 0x00, 0xaa, 0x55, 16));
+    EXPECT_TRUE(hasRGBNear(qd, 36, 28, 48, 40, 0xff, 0xcc, 0x00, 16));
+}
+
+TEST_F(BrowserRenderingFixture, RealSiteSmokeStylesheetVisibilityFormsAndCursors) {
+    mac::WebEngine web(qd);
+    // Smoke-checks the combined patterns of Macintosh Repository (dynamic CSS reveals hidden body),
+    // Google (single-row textarea rows="1" form), and Wikipedia (#fragment + scroll-margin-top + cursorAt).
+    web.loadHtml("https://smoke.classic.example/page",
+        "<!DOCTYPE html><html><head><style>"
+        "h2 { scroll-margin-top: 20px; margin:0; }"
+        ".sp { height: 520px; }"
+        "</style></head><body style='visibility:hidden;'>"
+        "<form action='/search'><textarea id='q' rows='1' name='q' role='combobox'>Mac</textarea></form>"
+        "<div class='sp'></div>"
+        "<h2 id='hist'>History</h2>"
+        "<a id='lnk' href='#hist' style='position:absolute;left:10px;top:60px;'>Jump</a>"
+        "<script>"
+        "var s = document.createElement('style');"
+        "s.textContent = 'body { visibility: visible !important; }';"
+        "document.getElementsByTagName('HEAD')[0].appendChild(s);"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.cursorAt(20, 66), "pointer");
+    EXPECT_GT(web.findFragmentY("hist"), 200);
+    EXPECT_TRUE(web.handleClick(20, 66, vp, false));
+    EXPECT_EQ(web.currentUrl(), "https://smoke.classic.example/page#hist");
+    EXPECT_GT(web.scrollY(), 0);
+}
