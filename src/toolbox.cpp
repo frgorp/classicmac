@@ -28,6 +28,8 @@ void Toolbox::reset() {
     windows_.clear();
     menus_.clear();
     controls_.clear();
+    dialogs_.clear();
+    for (auto& s : paramText_) s.clear();
     loadedSegments_.clear();
     events_.clear();
     trapLog_.clear();
@@ -56,6 +58,8 @@ void Toolbox::stopApplication() {
     windows_.clear();
     menus_.clear();
     controls_.clear();
+    dialogs_.clear();
+    for (auto& s : paramText_) s.clear();
     loadedSegments_.clear();
     events_.clear();
     appName_.clear();
@@ -78,9 +82,21 @@ const char* Toolbox::trapName(uint16_t op) {
             case 0xA004: return "_Control";
             case 0xA005: return "_Status";
             case 0xA007: return "_GetVInfo";
+            case 0xA008: return "_Create";
+            case 0xA009: return "_Delete";
+            case 0xA00C: return "_GetFileInfo";
+            case 0xA00D: return "_SetFileInfo";
+            case 0xA00E: return "_UnmountVol";
+            case 0xA00F: return "_MountVol";
             case 0xA011: return "_GetEOF";
             case 0xA012: return "_SetEOF";
+            case 0xA013: return "_Allocate";
+            case 0xA014: return "_GetVol";
+            case 0xA015: return "_SetVol";
+            case 0xA016: return "_FInitQueue";
+            case 0xA017: return "_Eject";
             case 0xA018: return "_GetFPos";
+            case 0xA019: return "_InitZone";
             case 0xA01A: return "_GetZone";
             case 0xA01B: return "_SetZone";
             case 0xA01C: return "_FreeMem";
@@ -359,26 +375,84 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA9B4: return "_SystemTask";
         case 0xA9B2: return "_SystemEvent";
         // Controls & Dialogs
+        case 0xA953: return "_UpdtControl";
         case 0xA954: return "_NewControl";
         case 0xA955: return "_DisposControl";
-        case 0xA969: return "_DrawControls";
-        case 0xA96C: return "_FindControl";
-        case 0xA968: return "_TrackControl";
-        case 0xA963: return "_SetCtlValue";
+        case 0xA956: return "_KillControls";
+        case 0xA957: return "_ShowControl";
+        case 0xA958: return "_HideControl";
+        case 0xA959: return "_MoveControl";
+        case 0xA95A: return "_GetCRefCon";
+        case 0xA95B: return "_SetCRefCon";
+        case 0xA95C: return "_SizeControl";
+        case 0xA95D: return "_HiliteControl";
+        case 0xA95E: return "_GetCTitle";
+        case 0xA95F: return "_SetCTitle";
         case 0xA960: return "_GetCtlValue";
+        case 0xA961: return "_GetCtlMin";
+        case 0xA962: return "_GetCtlMax";
+        case 0xA963: return "_SetCtlValue";
+        case 0xA964: return "_SetCtlMin";
+        case 0xA965: return "_SetCtlMax";
+        case 0xA966: return "_TestControl";
+        case 0xA967: return "_DragControl";
+        case 0xA968: return "_TrackControl";
+        case 0xA969: return "_DrawControls";
+        case 0xA96A: return "_GetCtlAction";
+        case 0xA96B: return "_SetCtlAction";
+        case 0xA96C: return "_FindControl";
+        case 0xA9BE: return "_GetNewControl";
+        case 0xA978: return "_UpdtDialog";
+        case 0xA979: return "_CouldDialog";
+        case 0xA97A: return "_FreeDialog";
         case 0xA97B: return "_InitDialogs";
         case 0xA97D: return "_NewDialog";
+        case 0xAA4B: return "_NewCDialog";
         case 0xA97C: return "_GetNewDialog";
-        case 0xA983: return "_DisposDialog";
+        case 0xA97E: return "_SelIText";
+        case 0xA97F: return "_IsDialogEvent";
+        case 0xA980: return "_DialogSelect";
+        case 0xA981: return "_DrawDialog";
         case 0xA982: return "_CloseDialog";
-        case 0xA991: return "_ModalDialog";
+        case 0xA983: return "_DisposDialog";
+        case 0xA984: return "_FindDItem";
         case 0xA985: return "_Alert";
         case 0xA986: return "_StopAlert";
         case 0xA987: return "_NoteAlert";
         case 0xA988: return "_CautionAlert";
+        case 0xA989: return "_CouldAlert";
+        case 0xA98A: return "_FreeAlert";
         case 0xA98B: return "_ParamText";
+        case 0xA98C: return "_ErrorSound";
+        case 0xA98D: return "_GetDItem";
+        case 0xA98E: return "_SetDItem";
+        case 0xA98F: return "_SetIText";
+        case 0xA990: return "_GetIText";
+        case 0xA991: return "_ModalDialog";
+        case 0xA827: return "_HideDItem";
+        case 0xA828: return "_ShowDItem";
         // TextEdit
+        case 0xA9CB: return "_TEGetText";
         case 0xA9CC: return "_TEInit";
+        case 0xA9CD: return "_TEDispose";
+        case 0xA9CE: return "_TextBox";
+        case 0xA9CF: return "_TESetText";
+        case 0xA9D0: return "_TECalText";
+        case 0xA9D1: return "_TESetSelect";
+        case 0xA9D2: return "_TENew";
+        case 0xA9D3: return "_TEUpdate";
+        case 0xA9D4: return "_TEClick";
+        case 0xA9D5: return "_TECopy";
+        case 0xA9D6: return "_TECut";
+        case 0xA9D7: return "_TEDelete";
+        case 0xA9D8: return "_TEActivate";
+        case 0xA9D9: return "_TEDeactivate";
+        case 0xA9DA: return "_TEIdle";
+        case 0xA9DB: return "_TEPaste";
+        case 0xA9DC: return "_TEKey";
+        case 0xA9DD: return "_TEScroll";
+        case 0xA9DE: return "_TEInsert";
+        case 0xA9DF: return "_TESetJust";
         // Resources & Segment Loader
         case 0xA992: return "_DetachResource";
         case 0xA994: return "_CurResFile";
@@ -932,7 +1006,13 @@ void Toolbox::tickFrame(int maxInstructions) {
         }
     } else {
         // Classic Mode / legacy fallback: authentic 16 MHz-class 68000 per-frame instruction budget
-        cpu_.run(maxInstructions);
+        int remaining = maxInstructions;
+        while (remaining > 0 && appRunning_ && !cpu_.halted && !idleYieldFrame_) {
+            int chunk = std::min(remaining, 4096);
+            int ran = cpu_.run(chunk);
+            remaining -= ran;
+            if (ran == 0) break;
+        }
     }
 
     if (appRunning_ && cpu_.halted && !cpu_.lastError.empty() && !crashDialogDrawn_) {
@@ -1354,15 +1434,39 @@ bool Toolbox::handleOSTrap(uint16_t op) {
         case 0xA000: // _Open
         case 0xA002: // _Read
         case 0xA003: // _Write
+        case 0xA00C: // _GetFileInfo
         case 0xA060: // _HFSDispatch
             cpu_.d[0] = static_cast<uint32_t>(-43); // fnfErr
             return true;
+        case 0xA007: { // _GetVInfo(A0=ParamBlockPtr)
+            uint32_t pb = cpu_.a[0] & 0x00FFFFFFu;
+            if (pb) {
+                uint32_t namePtr = mem_.read32(pb + 18);
+                if (namePtr) mem_.writePString(namePtr, "Macintosh HD", 27);
+                mem_.write16(pb + 22, static_cast<uint16_t>(-1)); // ioVRefNum
+                mem_.write16(pb + 34, 8192);                      // ioVNmAlBlks
+                mem_.write32(pb + 36, 512);                       // ioVAlBlkSiz
+                mem_.write16(pb + 48, 4096);                      // ioVFrBlk
+            }
+            cpu_.d[0] = 0;
+            return true;
+        }
+        case 0xA014: { // _GetVol(A0=ParamBlockPtr)
+            uint32_t pb = cpu_.a[0] & 0x00FFFFFFu;
+            if (pb) {
+                uint32_t namePtr = mem_.read32(pb + 18);
+                if (namePtr) mem_.writePString(namePtr, "Macintosh HD", 27);
+                mem_.write16(pb + 22, static_cast<uint16_t>(-1)); // ioVRefNum
+            }
+            cpu_.d[0] = 0;
+            return true;
+        }
         case 0xA001: // _Close
         case 0xA004: // _Control
         case 0xA005: // _Status
-        case 0xA007: // _GetVInfo
         case 0xA011: // _GetEOF
         case 0xA012: // _SetEOF
+        case 0xA015: // _SetVol
         case 0xA018: // _GetFPos
         case 0xA044: // _SetFPos
         case 0xA051: // _ReadXPRam
@@ -2995,15 +3099,342 @@ bool Toolbox::handleResourceTrap(uint16_t op) {
     return false;
 }
 
+HLEDialog* Toolbox::findDialogByPtr(uint32_t ptr) {
+    ptr &= 0x00FFFFFFu;
+    for (auto& d : dialogs_) {
+        if (d.ptr == ptr) return &d;
+    }
+    return nullptr;
+}
+
+void Toolbox::parseDitlItems(HLEDialog& dlg, const uint8_t* data, size_t len) {
+    dlg.items.clear();
+    if (!data || len < 2) return;
+    uint16_t cntMinus1 = static_cast<uint16_t>((static_cast<uint16_t>(data[0]) << 8) | data[1]);
+    if (cntMinus1 == 0xFFFF) return;
+    int count = static_cast<int>(cntMinus1) + 1;
+    size_t pos = 2;
+    for (int i = 0; i < count && pos + 14 <= len; ++i) {
+        HLEDialogItem it;
+        auto rd16 = [&](size_t o) -> int16_t {
+            return static_cast<int16_t>((static_cast<uint16_t>(data[o]) << 8) | data[o + 1]);
+        };
+        it.box.top    = rd16(pos + 4);
+        it.box.left   = rd16(pos + 6);
+        it.box.bottom = rd16(pos + 8);
+        it.box.right  = rd16(pos + 10);
+        it.itemType   = static_cast<int16_t>(data[pos + 12]);
+        uint8_t dlen  = data[pos + 13];
+        pos += 14;
+        if (pos + dlen > len) break;
+        int baseType = it.itemType & 0x7F;
+        if (baseType == 4 || baseType == 5 || baseType == 6 || baseType == 8 || baseType == 16) {
+            it.text.assign(reinterpret_cast<const char*>(data + pos), dlen);
+        }
+        // Allocate a real Handle for item text or control so _GetDItem / _SetIText / _GetIText work cleanly!
+        if (baseType == 8 || baseType == 16) {
+            it.handle = mem_.newHandle(static_cast<uint32_t>(it.text.size()), true);
+            if (it.handle && !it.text.empty()) {
+                mem_.writeBytes(mem_.derefHandle(it.handle),
+                                reinterpret_cast<const uint8_t*>(it.text.data()), it.text.size());
+            }
+        } else if (baseType == 4 || baseType == 5 || baseType == 6 || baseType == 7) {
+            it.handle = mem_.newHandle(40, true);
+        }
+        pos += dlen;
+        if (dlen & 1u) pos += 1; // Word-aligned
+        dlg.items.push_back(std::move(it));
+    }
+}
+
+uint32_t Toolbox::createDialogInternal(uint32_t dStorage, const MacRect& bounds, const std::string& title,
+                                       bool visible, int16_t procID, bool goAway, uint32_t refCon,
+                                       uint32_t itemsHandle, const std::vector<uint8_t>* rawDitl) {
+    uint32_t dlgPtr = (dStorage & 0x00FFFFFFu) ? (dStorage & 0x00FFFFFFu) : mem_.newPtr(170, true);
+    if (!dlgPtr) return 0;
+    MacRect localPort = {0, 0, static_cast<int16_t>(bounds.height()), static_cast<int16_t>(bounds.width())};
+    initGrafPortStruct(dlgPtr, bounds, localPort);
+    mem_.write16(dlgPtr + 108, 2); // windowKind = dialogKind (2)
+    mem_.write8(dlgPtr + 110, visible ? 1 : 0);
+    mem_.write8(dlgPtr + 111, 1); // hilited
+    mem_.write8(dlgPtr + 112, goAway ? 1 : 0);
+    mem_.write32(dlgPtr + 148, refCon);
+    mem_.write32(dlgPtr + 156, itemsHandle);
+    mem_.write32(dlgPtr + 160, 0);
+    mem_.write16(dlgPtr + 164, static_cast<uint16_t>(-1));
+    mem_.write16(dlgPtr + 168, 1); // aDefItem = 1
+
+    HLEWindow win;
+    win.ptr = dlgPtr;
+    win.contentRect = bounds;
+    win.title = title;
+    win.visible = visible;
+    win.hilited = true;
+    win.hasGoAway = goAway;
+    win.procID = procID;
+    win.refCon = refCon;
+    win.needsUpdate = true;
+    windows_.push_back(win);
+
+    HLEDialog dlg;
+    dlg.ptr = dlgPtr;
+    dlg.bounds = bounds;
+    dlg.procID = procID;
+    dlg.title = title;
+    dlg.visible = visible;
+    dlg.itemsHandle = itemsHandle;
+    if (rawDitl && !rawDitl->empty()) {
+        parseDitlItems(dlg, rawDitl->data(), rawDitl->size());
+    } else if (itemsHandle) {
+        uint32_t sz = mem_.getHandleSize(itemsHandle);
+        uint32_t dp = mem_.derefHandle(itemsHandle);
+        if (dp && sz >= 2 && sz <= 65536) {
+            std::vector<uint8_t> buf(sz);
+            mem_.readBytes(dp, buf.data(), sz);
+            parseDitlItems(dlg, buf.data(), buf.size());
+        }
+    }
+    dialogs_.push_back(std::move(dlg));
+    currentPort_ = dlgPtr;
+    if (visible) drawDialog(dlgPtr);
+    return dlgPtr;
+}
+
+void Toolbox::drawDialog(uint32_t dlgPtr) {
+    HLEDialog* dlg = findDialogByPtr(dlgPtr);
+    if (!dlg || !dlg->visible) return;
+    GrafState saved = qd_.state();
+    qd_.resetClip();
+    qd_.setOrigin(0, 0);
+    qd_.penNormal();
+    qd_.setForeColor({0, 0, 0});
+    qd_.setBackColor({255, 255, 255});
+
+    const MacRect& r = dlg->bounds;
+    // Drop shadow + classic modal dialog double border
+    qd_.fillRect({static_cast<int16_t>(r.top + 3), r.right,
+                  static_cast<int16_t>(r.bottom + 3), static_cast<int16_t>(r.right + 3)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect({r.bottom, static_cast<int16_t>(r.left + 3),
+                  static_cast<int16_t>(r.bottom + 3), static_cast<int16_t>(r.right + 3)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect(r, QuickDraw::PAT_WHITE);
+    qd_.frameRect(r);
+    if (dlg->procID == 1) {
+        qd_.frameRect({static_cast<int16_t>(r.top + 3), static_cast<int16_t>(r.left + 3),
+                       static_cast<int16_t>(r.bottom - 3), static_cast<int16_t>(r.right - 3)});
+    }
+
+    auto substParams = [&](std::string s) {
+        for (int p = 0; p < 4; ++p) {
+            std::string tok = "^" + std::to_string(p);
+            size_t pos = 0;
+            while ((pos = s.find(tok, pos)) != std::string::npos) {
+                s.replace(pos, 2, paramText_[p]);
+                pos += paramText_[p].size();
+            }
+        }
+        return s;
+    };
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = srcOr;
+
+    for (size_t i = 0; i < dlg->items.size(); ++i) {
+        const auto& it = dlg->items[i];
+        if (it.hidden) continue;
+        MacRect gr = {
+            static_cast<int16_t>(r.top + it.box.top),
+            static_cast<int16_t>(r.left + it.box.left),
+            static_cast<int16_t>(r.top + it.box.bottom),
+            static_cast<int16_t>(r.left + it.box.right)
+        };
+        int baseType = it.itemType & 0x7F;
+        if (baseType == 4) { // Push button
+            qd_.drawButton(gr, it.text.empty() ? "OK" : it.text, i == 0);
+        } else if (baseType == 5 || baseType == 6) { // CheckBox / RadioButton
+            MacRect cb = {static_cast<int16_t>(gr.top + 2), gr.left,
+                          static_cast<int16_t>(gr.top + 14), static_cast<int16_t>(gr.left + 12)};
+            if (baseType == 5) qd_.frameRect(cb); else qd_.frameOval(cb);
+            qd_.drawStringAt(static_cast<int16_t>(gr.left + 18), static_cast<int16_t>(gr.top + 12), it.text);
+        } else if (baseType == 8 || baseType == 16) { // StaticText / EditText
+            if (baseType == 16) qd_.frameRect(gr);
+            std::string txt = substParams(it.text);
+            int maxW = std::max(24, gr.width() - 4);
+            int curY = gr.top + 12;
+            size_t p = 0;
+            while (p < txt.size() && curY <= gr.bottom + 4) {
+                size_t lineEnd = p;
+                size_t lastSpace = std::string::npos;
+                while (lineEnd < txt.size() && txt[lineEnd] != '\r' && txt[lineEnd] != '\n') {
+                    if (txt[lineEnd] == ' ') lastSpace = lineEnd;
+                    std::string cand = txt.substr(p, lineEnd - p + 1);
+                    if (BitmapFonts::stringWidth(FONT_CHICAGO, cand) > maxW && lineEnd > p) {
+                        if (lastSpace != std::string::npos && lastSpace > p) lineEnd = lastSpace;
+                        break;
+                    }
+                    ++lineEnd;
+                }
+                qd_.drawStringAt(static_cast<int16_t>(gr.left + 2), static_cast<int16_t>(curY),
+                                 txt.substr(p, lineEnd - p));
+                p = lineEnd;
+                while (p < txt.size() && (txt[p] == ' ' || txt[p] == '\r' || txt[p] == '\n')) ++p;
+                curY += 14;
+            }
+        }
+    }
+    qd_.drawDesktopCorners();
+    qd_.state() = saved;
+}
+
 bool Toolbox::handleControlDialogTrap(uint16_t op) {
     switch (op) {
         case 0xA97B: // _InitDialogs(resumeProc)
             cpu_.pop32();
             return true;
-        case 0xA9CC: // _TEInit
+        case 0xA97C: { // _GetNewDialog(dialogID, dStorage, behind) -> DialogPtr
+            cpu_.pop32(); // behind
+            uint32_t dStorage = cpu_.pop32();
+            int16_t dlgID = static_cast<int16_t>(cpu_.pop16());
+            MacRect bounds = {80, 96, 220, 416};
+            int16_t procID = 1;
+            bool visible = true;
+            bool goAway = false;
+            uint32_t refCon = 0;
+            int16_t itemsID = dlgID;
+            std::string title;
+            if (const ResourceEntry* res = appResources_.find(fourCC("DLOG"), dlgID); res && res->data.size() >= 20) {
+                auto rd16 = [&](size_t o) -> int16_t {
+                    return static_cast<int16_t>((static_cast<uint16_t>(res->data[o]) << 8) | res->data[o + 1]);
+                };
+                auto rd32 = [&](size_t o) -> uint32_t {
+                    return (static_cast<uint32_t>(res->data[o]) << 24) | (static_cast<uint32_t>(res->data[o+1]) << 16) |
+                           (static_cast<uint32_t>(res->data[o+2]) << 8) | res->data[o+3];
+                };
+                bounds = {rd16(0), rd16(2), rd16(4), rd16(6)};
+                procID = rd16(8);
+                visible = res->data[10] != 0;
+                goAway = res->data[12] != 0;
+                refCon = rd32(14);
+                itemsID = rd16(18);
+                if (res->data.size() > 20) {
+                    uint8_t tlen = res->data[20];
+                    if (21u + tlen <= res->data.size()) {
+                        title.assign(reinterpret_cast<const char*>(&res->data[21]), tlen);
+                    }
+                }
+            }
+            const ResourceEntry* ditlRes = appResources_.find(fourCC("DITL"), itemsID);
+            uint32_t itemsH = loadResourceHandle(fourCC("DITL"), itemsID);
+            uint32_t dlgPtr = createDialogInternal(dStorage, bounds, title, visible, procID, goAway,
+                                                   refCon, itemsH, ditlRes ? &ditlRes->data : nullptr);
+            mem_.write32(cpu_.a[7], dlgPtr);
+            if (!trapLog_.empty()) {
+                char db[64];
+                std::snprintf(db, sizeof(db), "DLOG #%d (DITL #%d) -> $%06X", dlgID, itemsID, dlgPtr);
+                trapLog_.back().detail = db;
+            }
             return true;
+        }
+        case 0xA97D: // _NewDialog(dStorage, boundsRect, title, visible, procID, behind, goAwayFlag, refCon, items) -> DialogPtr
+        case 0xAA4B: { // _NewCDialog
+            uint32_t itemsH   = cpu_.pop32();
+            uint32_t refCon   = cpu_.pop32();
+            bool goAway       = (cpu_.pop16() & 0xFF00) != 0;
+            cpu_.pop32(); // behind
+            int16_t procID    = static_cast<int16_t>(cpu_.pop16());
+            bool visible      = (cpu_.pop16() & 0xFF00) != 0;
+            uint32_t titlePtr = cpu_.pop32();
+            uint32_t rectPtr  = cpu_.pop32();
+            uint32_t dStorage = cpu_.pop32();
+            MacRect bounds = rectPtr ? mem_.readRect(rectPtr) : MacRect{80, 96, 220, 416};
+            std::string title = titlePtr ? mem_.readPString(titlePtr) : "";
+            uint32_t dlgPtr = createDialogInternal(dStorage, bounds, title, visible, procID, goAway, refCon, itemsH, nullptr);
+            mem_.write32(cpu_.a[7], dlgPtr);
+            return true;
+        }
+        case 0xA982: // _CloseDialog(theDialog)
+        case 0xA983: { // _DisposDialog(theDialog)
+            uint32_t dlgPtr = cpu_.pop32() & 0x00FFFFFFu;
+            dialogs_.erase(std::remove_if(dialogs_.begin(), dialogs_.end(),
+                                          [dlgPtr](const HLEDialog& d) { return d.ptr == dlgPtr; }),
+                           dialogs_.end());
+            windows_.erase(std::remove_if(windows_.begin(), windows_.end(),
+                                          [dlgPtr](const HLEWindow& w) { return w.ptr == dlgPtr; }),
+                           windows_.end());
+            if (op == 0xA983 && dlgPtr) mem_.disposePtr(dlgPtr);
+            if (currentPort_ == dlgPtr) currentPort_ = frontWindow() ? frontWindow()->ptr : screenPort_;
+            redrawDesktopAndWindows();
+            return true;
+        }
+        case 0xA991: { // _ModalDialog(filterProc, VAR itemHit)
+            HLEDialog* dlg = dialogs_.empty() ? nullptr : &dialogs_.back();
+            if (dlg) drawDialog(dlg->ptr);
+            // Wait non-blockingly for user click or Return/Enter/Esc so the user can read & interact with the dialog!
+            int16_t hitItem = 0;
+            while (!events_.empty()) {
+                MacEvent ev = events_.front();
+                events_.pop_front();
+                if (ev.what == MacEventWhat::keyDown) {
+                    uint8_t ch = static_cast<uint8_t>(ev.message & 0xFF);
+                    if (ch == '\r' || ch == '\n' || ch == 0x03) { hitItem = 1; break; }
+                    if (ch == 0x1B) { hitItem = (dlg && dlg->items.size() >= 2) ? 2 : 1; break; }
+                } else if (ev.what == MacEventWhat::mouseDown) {
+                    if (dlg) {
+                        int lx = ev.where.h - dlg->bounds.left;
+                        int ly = ev.where.v - dlg->bounds.top;
+                        for (size_t i = 0; i < dlg->items.size(); ++i) {
+                            const auto& it = dlg->items[i];
+                            int baseType = it.itemType & 0x7F;
+                            if (!it.hidden && (baseType == 4 || baseType == 5 || baseType == 6) &&
+                                it.box.contains(lx, ly)) {
+                                hitItem = static_cast<int16_t>(i + 1);
+                                break;
+                            }
+                        }
+                        if (hitItem == 0 && dlg->bounds.contains(ev.where.h, ev.where.v)) {
+                            hitItem = 1; // Clicking inside dialog falls back to default OK button
+                        }
+                    } else {
+                        hitItem = 1;
+                    }
+                    if (hitItem > 0) break;
+                }
+            }
+            if (hitItem == 0) {
+                // No user click/key yet: rewind PC to re-enter _ModalDialog on next 60Hz frame and yield cleanly!
+                cpu_.pc = (cpu_.pc - 2) & 0x00FFFFFFu;
+                idleYieldFrame_ = true;
+                return true;
+            }
+            uint32_t itemHitPtr = cpu_.pop32();
+            cpu_.pop32(); // filterProc
+            if (itemHitPtr) mem_.write16(itemHitPtr, static_cast<uint16_t>(hitItem));
+            return true;
+        }
+        case 0xA978: { // _UpdtDialog(theDialog, updateRgn)
+            cpu_.pop32();
+            uint32_t dlgPtr = cpu_.pop32();
+            drawDialog(dlgPtr);
+            return true;
+        }
+        case 0xA979: // _CouldDialog
+        case 0xA97A: // _FreeDialog
+        case 0xA989: // _CouldAlert
+        case 0xA98A: { cpu_.pop16(); return true; } // _FreeAlert
+        case 0xA98C: { cpu_.pop32(); return true; } // _ErrorSound(soundProc)
+        case 0xA984: { // _FindDItem(theDialog, thePt) -> int16 (-1 = none)
+            cpu_.pop32(); cpu_.pop32();
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(-1));
+            return true;
+        }
         case 0xA98B: { // _ParamText(p0, p1, p2, p3)
-            cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); cpu_.pop32();
+            uint32_t p3 = cpu_.pop32();
+            uint32_t p2 = cpu_.pop32();
+            uint32_t p1 = cpu_.pop32();
+            uint32_t p0 = cpu_.pop32();
+            paramText_[0] = p0 ? mem_.readPString(p0) : "";
+            paramText_[1] = p1 ? mem_.readPString(p1) : "";
+            paramText_[2] = p2 ? mem_.readPString(p2) : "";
+            paramText_[3] = p3 ? mem_.readPString(p3) : "";
             return true;
         }
         case 0xA985: // _Alert
@@ -3016,7 +3447,92 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
             mem_.write16(cpu_.a[7], 1); // OK button
             return true;
         }
+        // Control Manager
+        case 0xA954: { // _NewControl(theWindow, boundsRect, title, visible, value, min, max, procID, refCon) -> ControlHandle
+            uint32_t refCon = cpu_.pop32();
+            int16_t procID  = static_cast<int16_t>(cpu_.pop16());
+            int16_t maxV    = static_cast<int16_t>(cpu_.pop16());
+            int16_t minV    = static_cast<int16_t>(cpu_.pop16());
+            int16_t val     = static_cast<int16_t>(cpu_.pop16());
+            bool vis        = (cpu_.pop16() & 0xFF00) != 0;
+            uint32_t titleP = cpu_.pop32();
+            uint32_t rectP  = cpu_.pop32();
+            uint32_t winP   = cpu_.pop32();
+            uint32_t h = mem_.newHandle(40, true);
+            HLEControl c;
+            c.handle = h; c.windowPtr = winP; c.visible = vis;
+            c.value = val; c.minVal = minV; c.maxVal = maxV; c.procID = procID; c.refCon = refCon;
+            if (rectP) c.rect = mem_.readRect(rectP);
+            if (titleP) c.title = mem_.readPString(titleP);
+            controls_.push_back(c);
+            mem_.write32(cpu_.a[7], h);
+            return true;
+        }
+        case 0xA9BE: { // _GetNewControl(controlID, owner) -> ControlHandle
+            uint32_t winP = cpu_.pop32();
+            cpu_.pop16(); // controlID
+            uint32_t h = mem_.newHandle(40, true);
+            HLEControl c; c.handle = h; c.windowPtr = winP;
+            controls_.push_back(c);
+            mem_.write32(cpu_.a[7], h);
+            return true;
+        }
+        case 0xA955: { // _DisposControl(theControl)
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            controls_.erase(std::remove_if(controls_.begin(), controls_.end(),
+                                           [h](const HLEControl& c) { return c.handle == h; }),
+                            controls_.end());
+            if (h) mem_.disposeHandle(h);
+            return true;
+        }
+        case 0xA956: { // _KillControls(theWindow)
+            uint32_t w = cpu_.pop32() & 0x00FFFFFFu;
+            controls_.erase(std::remove_if(controls_.begin(), controls_.end(),
+                                           [w](const HLEControl& c) { return (c.windowPtr & 0x00FFFFFFu) == w; }),
+                            controls_.end());
+            return true;
+        }
+        case 0xA953: { cpu_.pop32(); cpu_.pop32(); return true; } // _UpdtControl(theWindow, updateRgn)
+        case 0xA95A: { // _GetCRefCon(theControl) -> long
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t rc = 0;
+            for (const auto& c : controls_) if (c.handle == h) { rc = c.refCon; break; }
+            mem_.write32(cpu_.a[7], rc);
+            return true;
+        }
+        case 0xA95B: { // _SetCRefCon(theControl, data)
+            uint32_t rc = cpu_.pop32();
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            for (auto& c : controls_) if (c.handle == h) { c.refCon = rc; break; }
+            return true;
+        }
+        case 0xA960: { // _GetCtlValue(theControl) -> int16
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t v = 0;
+            for (const auto& c : controls_) if (c.handle == h) { v = c.value; break; }
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(v));
+            return true;
+        }
+        case 0xA963: { // _SetCtlValue(theControl, theValue)
+            int16_t v = static_cast<int16_t>(cpu_.pop16());
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            for (auto& c : controls_) if (c.handle == h) { c.value = v; break; }
+            return true;
+        }
+        case 0xA966: { cpu_.pop32(); cpu_.pop32(); mem_.write16(cpu_.a[7], 0); return true; } // _TestControl
+        case 0xA967: { cpu_.pop16(); cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); return true; } // _DragControl
+        case 0xA968: { cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); mem_.write16(cpu_.a[7], 0); return true; } // _TrackControl
         case 0xA969: { cpu_.pop32(); return true; } // _DrawControls
+        case 0xA96A: { cpu_.pop32(); mem_.write32(cpu_.a[7], 0); return true; } // _GetCtlAction
+        case 0xA96B: { cpu_.pop32(); cpu_.pop32(); return true; } // _SetCtlAction
+        case 0xA96C: { // _FindControl(thePoint, theWindow, VAR theControl) -> int16
+            uint32_t ctlOut = cpu_.pop32();
+            cpu_.pop32(); // theWindow
+            cpu_.pop32(); // thePoint
+            if (ctlOut) mem_.write32(ctlOut, 0);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
         case 0xA957: // _ShowControl(theControl)
         case 0xA958: { cpu_.pop32(); return true; } // _HideControl(theControl)
         case 0xA959: // _MoveControl(theControl, h, v)
@@ -3024,27 +3540,135 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
         case 0xA95D: { cpu_.pop16(); cpu_.pop32(); return true; } // _HiliteControl(theControl, hiliteState)
         case 0xA95E: { uint32_t s = cpu_.pop32(); cpu_.pop32(); if (s) mem_.writePString(s, ""); return true; } // _GetCTitle
         case 0xA95F: { cpu_.pop32(); cpu_.pop32(); return true; } // _SetCTitle
-        case 0xA961: // _GetCtlMin
-        case 0xA962: { cpu_.pop32(); mem_.write16(cpu_.a[7], 0); return true; } // _GetCtlMax
-        case 0xA964: // _SetCtlMin
-        case 0xA965: { cpu_.pop16(); cpu_.pop32(); return true; } // _SetCtlMax
+        case 0xA961: { uint32_t h = cpu_.pop32() & 0x00FFFFFFu; int16_t v = 0; for (const auto& c : controls_) if (c.handle == h) { v = c.minVal; break; } mem_.write16(cpu_.a[7], static_cast<uint16_t>(v)); return true; }
+        case 0xA962: { uint32_t h = cpu_.pop32() & 0x00FFFFFFu; int16_t v = 1; for (const auto& c : controls_) if (c.handle == h) { v = c.maxVal; break; } mem_.write16(cpu_.a[7], static_cast<uint16_t>(v)); return true; }
+        case 0xA964: { int16_t v = static_cast<int16_t>(cpu_.pop16()); uint32_t h = cpu_.pop32() & 0x00FFFFFFu; for (auto& c : controls_) if (c.handle == h) { c.minVal = v; break; } return true; }
+        case 0xA965: { int16_t v = static_cast<int16_t>(cpu_.pop16()); uint32_t h = cpu_.pop32() & 0x00FFFFFFu; for (auto& c : controls_) if (c.handle == h) { c.maxVal = v; break; } return true; }
         case 0xA97E: { cpu_.pop16(); cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); return true; } // _SelIText
         case 0xA97F: { cpu_.pop32(); mem_.write16(cpu_.a[7], 0); return true; } // _IsDialogEvent -> false
         case 0xA980: { cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); mem_.write16(cpu_.a[7], 0); return true; } // _DialogSelect -> false
-        case 0xA981: { cpu_.pop32(); return true; } // _DrawDialog
+        case 0xA981: { drawDialog(cpu_.pop32()); return true; } // _DrawDialog
         case 0xA98D: { // _GetDItem(theDialog, itemNo, VAR itemType, VAR item, VAR box)
-            uint32_t box = cpu_.pop32(); uint32_t item = cpu_.pop32(); uint32_t itype = cpu_.pop32();
-            cpu_.pop16(); cpu_.pop32();
-            if (itype) mem_.write16(itype, 0);
-            if (item) mem_.write32(item, 0);
-            if (box) mem_.zeroBytes(box, 8);
+            uint32_t boxPtr   = cpu_.pop32();
+            uint32_t itemPtr  = cpu_.pop32();
+            uint32_t typePtr  = cpu_.pop32();
+            int16_t itemNo    = static_cast<int16_t>(cpu_.pop16());
+            uint32_t dlgPtr   = cpu_.pop32();
+            HLEDialog* dlg = findDialogByPtr(dlgPtr);
+            if (dlg && itemNo >= 1 && itemNo <= static_cast<int16_t>(dlg->items.size())) {
+                const auto& it = dlg->items[static_cast<size_t>(itemNo - 1)];
+                if (typePtr) mem_.write16(typePtr, static_cast<uint16_t>(it.itemType));
+                if (itemPtr) mem_.write32(itemPtr, it.handle);
+                if (boxPtr)  mem_.writeRect(boxPtr, it.box);
+            } else {
+                if (typePtr) mem_.write16(typePtr, 0);
+                if (itemPtr) mem_.write32(itemPtr, 0);
+                if (boxPtr)  mem_.zeroBytes(boxPtr, 8);
+            }
             return true;
         }
-        case 0xA98E: { cpu_.pop32(); cpu_.pop32(); cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); return true; } // _SetDItem
-        case 0xA98F: { cpu_.pop32(); cpu_.pop32(); return true; } // _SetIText(item, text)
-        case 0xA990: { uint32_t t = cpu_.pop32(); cpu_.pop32(); if (t) mem_.writePString(t, ""); return true; } // _GetIText
+        case 0xA98E: { // _SetDItem(theDialog, itemNo, itemType, item, box)
+            uint32_t boxPtr  = cpu_.pop32();
+            uint32_t itemH   = cpu_.pop32();
+            int16_t itype    = static_cast<int16_t>(cpu_.pop16());
+            int16_t itemNo   = static_cast<int16_t>(cpu_.pop16());
+            uint32_t dlgPtr  = cpu_.pop32();
+            HLEDialog* dlg = findDialogByPtr(dlgPtr);
+            if (dlg && itemNo >= 1 && itemNo <= static_cast<int16_t>(dlg->items.size())) {
+                auto& it = dlg->items[static_cast<size_t>(itemNo - 1)];
+                it.itemType = itype;
+                it.handle = itemH;
+                if (boxPtr) it.box = mem_.readRect(boxPtr);
+            }
+            return true;
+        }
+        case 0xA98F: { // _SetIText(item, text)
+            uint32_t textPtr = cpu_.pop32();
+            uint32_t itemH   = cpu_.pop32() & 0x00FFFFFFu;
+            std::string s = textPtr ? mem_.readPString(textPtr) : "";
+            for (auto& d : dialogs_) {
+                for (auto& it : d.items) {
+                    if ((it.handle & 0x00FFFFFFu) == itemH) it.text = s;
+                }
+            }
+            if (itemH && mem_.setHandleSize(itemH, static_cast<uint32_t>(s.size()))) {
+                if (!s.empty()) mem_.writeBytes(mem_.derefHandle(itemH), reinterpret_cast<const uint8_t*>(s.data()), s.size());
+            }
+            return true;
+        }
+        case 0xA990: { // _GetIText(item, VAR text)
+            uint32_t textPtr = cpu_.pop32();
+            uint32_t itemH   = cpu_.pop32() & 0x00FFFFFFu;
+            std::string s;
+            for (const auto& d : dialogs_) {
+                for (const auto& it : d.items) {
+                    if ((it.handle & 0x00FFFFFFu) == itemH) { s = it.text; break; }
+                }
+            }
+            if (textPtr) mem_.writePString(textPtr, s);
+            return true;
+        }
         case 0xA827: // _HideDItem(theDialog, itemNo)
-        case 0xA828: { cpu_.pop16(); cpu_.pop32(); return true; } // _ShowDItem(theDialog, itemNo)
+        case 0xA828: { // _ShowDItem(theDialog, itemNo)
+            int16_t itemNo = static_cast<int16_t>(cpu_.pop16());
+            uint32_t dlgPtr = cpu_.pop32();
+            if (HLEDialog* dlg = findDialogByPtr(dlgPtr)) {
+                if (itemNo >= 1 && itemNo <= static_cast<int16_t>(dlg->items.size())) {
+                    dlg->items[static_cast<size_t>(itemNo - 1)].hidden = (op == 0xA827);
+                }
+            }
+            return true;
+        }
+        // TextEdit Manager
+        case 0xA9CC: return true; // _TEInit
+        case 0xA9D2: { // _TENew(destRect, viewRect) -> TEHandle
+            cpu_.pop32(); cpu_.pop32();
+            uint32_t hTE = mem_.newHandle(104, true);
+            if (hTE) {
+                uint32_t te = mem_.derefHandle(hTE);
+                uint32_t txtH = mem_.newHandle(0, true);
+                mem_.write32(te + 64, txtH); // hText
+            }
+            mem_.write32(cpu_.a[7], hTE);
+            return true;
+        }
+        case 0xA9CD: { uint32_t h = cpu_.pop32(); if (h) mem_.disposeHandle(h); return true; } // _TEDispose
+        case 0xA9CB: { // _TEGetText(hTE) -> CharsHandle
+            uint32_t hTE = cpu_.pop32();
+            uint32_t txtH = hTE ? mem_.read32(mem_.derefHandle(hTE) + 64) : 0;
+            mem_.write32(cpu_.a[7], txtH);
+            return true;
+        }
+        case 0xA9CF: { // _TESetText(text, length, hTE)
+            uint32_t hTE = cpu_.pop32();
+            uint32_t len = cpu_.pop32();
+            uint32_t ptr = cpu_.pop32();
+            if (hTE) {
+                uint32_t te = mem_.derefHandle(hTE);
+                uint32_t txtH = mem_.read32(te + 64);
+                if (txtH && mem_.setHandleSize(txtH, len)) {
+                    if (ptr && len > 0) mem_.blockMove(ptr, mem_.derefHandle(txtH), len);
+                    mem_.write16(te + 60, static_cast<uint16_t>(len)); // teLength
+                }
+            }
+            return true;
+        }
+        case 0xA9D0: // _TECalText
+        case 0xA9D5: // _TECopy
+        case 0xA9D6: // _TECut
+        case 0xA9D7: // _TEDelete
+        case 0xA9D8: // _TEActivate
+        case 0xA9D9: // _TEDeactivate
+        case 0xA9DA: // _TEIdle
+        case 0xA9DB: { cpu_.pop32(); return true; } // _TEPaste
+        case 0xA9D1: { cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); return true; } // _TESetSelect(selStart, selEnd, hTE)
+        case 0xA9D3: { cpu_.pop32(); cpu_.pop32(); return true; } // _TEUpdate(rUpdate, hTE)
+        case 0xA9D4: { cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); return true; } // _TEClick(pt, extend, hTE)
+        case 0xA9DC: { cpu_.pop32(); cpu_.pop16(); return true; } // _TEKey(key, hTE)
+        case 0xA9DD: { cpu_.pop32(); cpu_.pop16(); cpu_.pop16(); return true; } // _TEScroll(dh, dv, hTE)
+        case 0xA9DE: { cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); return true; } // _TEInsert(text, length, hTE)
+        case 0xA9DF: { cpu_.pop32(); cpu_.pop16(); return true; } // _TESetJust(just, hTE)
+        case 0xA9CE: { cpu_.pop16(); cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); return true; } // _TextBox(text, length, box, just)
     }
     return false;
 }

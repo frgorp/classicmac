@@ -87,6 +87,24 @@ struct HLEControl {
     uint32_t refCon = 0;
 };
 
+struct HLEDialogItem {
+    int16_t itemType = 0;
+    MacRect box;
+    uint32_t handle = 0;
+    std::string text;
+    bool hidden = false;
+};
+
+struct HLEDialog {
+    uint32_t ptr = 0;
+    MacRect bounds;
+    int16_t procID = 1;
+    std::string title;
+    bool visible = true;
+    uint32_t itemsHandle = 0;
+    std::vector<HLEDialogItem> items;
+};
+
 struct TrapLogEntry {
     uint32_t pc = 0;
     uint16_t trap = 0;
@@ -184,10 +202,12 @@ private:
     uint32_t mainPixMapHandle_  = 0;
     bool resLoadEnabled_   = true;
 
-    // Window / Menu / Control tables
+    // Window / Menu / Control / Dialog tables
     std::vector<HLEWindow> windows_;
     std::vector<HLEMenu> menus_;
     std::vector<HLEControl> controls_;
+    std::vector<HLEDialog> dialogs_;
+    std::string paramText_[4];
     int16_t hilitedMenuID_ = 0;
     int openMenuIdx_ = -1;
 
@@ -217,6 +237,12 @@ private:
 
     HLEWindow* findWindowByPtr(uint32_t ptr);
     HLEWindow* frontWindow();
+    HLEDialog* findDialogByPtr(uint32_t ptr);
+    uint32_t createDialogInternal(uint32_t dStorage, const MacRect& bounds, const std::string& title,
+                                  bool visible, int16_t procID, bool goAway, uint32_t refCon,
+                                  uint32_t itemsHandle, const std::vector<uint8_t>* rawDitl);
+    void parseDitlItems(HLEDialog& dlg, const uint8_t* data, size_t len);
+    void drawDialog(uint32_t dlgPtr);
     void redrawDesktopAndWindows();
     uint32_t loadCodeSegment(int16_t segID);
     uint32_t loadResourceHandle(uint32_t type, int16_t id);

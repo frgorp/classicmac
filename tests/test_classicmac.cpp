@@ -1922,6 +1922,20 @@ TEST_F(EmulatorFixture, CurStackBaseMatchesA5MinusBelowA5ForDataZeroUnpacker) {
     uint32_t pm = cpu.pop32();
     ASSERT_NE(pm, 0u);
     EXPECT_EQ(cpu.a[7], STACK_TOP);
+
+    // Verify _GetNewDialog ($A97C) + _ModalDialog ($A991) + _DisposDialog ($A983)
+    cpu.push32(0); cpu.push16(128); cpu.push32(0); cpu.push32(0xFFFFFFFFu);
+    tb.handleTrap(0xA97C);
+    uint32_t dlgPtr = cpu.pop32();
+    ASSERT_NE(dlgPtr, 0u);
+    uint32_t hitOut = mem.newPtr(4, true);
+    tb.postKeyDown('\r', 0x24, 0);
+    cpu.push32(0); cpu.push32(hitOut);
+    tb.handleTrap(0xA991);
+    EXPECT_EQ(mem.read16(hitOut), 1u);
+    cpu.push32(dlgPtr);
+    tb.handleTrap(0xA983);
+    EXPECT_EQ(cpu.a[7], STACK_TOP);
 }
 
 } // namespace
