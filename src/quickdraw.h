@@ -279,6 +279,11 @@ public:
     void invertPoly(uint32_t polyHandle);
     void fillPoly(uint32_t polyHandle, const Pattern& pat);
     void drawPolyPoints(const MacPoint* pts, size_t count, bool frameOnly, const Pattern& pat, int16_t mode);
+    // Exact even-odd scanline polygon rasterizer shared by QuickDraw, ColorQD & the PICT decoder:
+    // pixel-center sampling (x+0.5, y+0.5), half-open edges, implicit closing edge; concave, star and
+    // self-intersecting polygons fill with the even-odd rule. Emits [x0, x1) spans for yMin <= y < yMax.
+    static void rasterizePolygonSpans(const MacPoint* pts, size_t count, int yMin, int yMax,
+                                      const std::function<void(int y, int x0, int x1)>& emitSpan);
 
     // Text drawing & exact styled metrics (Bold, Italic, Underline, Outline, Shadow, Condense, Extend)
     static int styledCharWidth(int16_t fontId, uint8_t ch, uint8_t face);

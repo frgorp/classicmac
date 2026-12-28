@@ -1,5 +1,6 @@
 #include "quickdraw.h"
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <queue>
@@ -2334,6 +2335,63 @@ void QuickDraw::fillRgn(uint32_t rgnHandle, const Pattern& pat) { drawRgnImpl(rg
 // Polygon Primitives (Classic Mac PolyHandle & Scanline Fill)
 // =========================================================================
 
+void QuickDraw::rasterizePolygonSpans(const MacPoint* pts, size_t count, int yMin, int yMax,
+                                      const std::function<void(int y, int x0, int x1)>& emitSpan) {
+    if (!pts || count < 3 || yMin >= yMax || !emitSpan) return;
+    // Edge with exact rational crossing: x(yc) = ax + (2y + 1 - 2ay) * dx / (2 * dy), dy > 0
+    struct Edge { int yTop, yBot; int64_t ax, ay, dx, dy; };
+    std::vector<Edge> edges;
+    edges.reserve(count);
+    int pyMin = INT_MAX, pyMax = INT_MIN;
+    for (size_t i = 0; i < count; ++i) {
+        MacPoint a = pts[i];
+        MacPoint b = pts[(i + 1) % count];
+        if (a.v == b.v) continue;                 // horizontal edges never cross a pixel-center row
+        if (a.v > b.v) std::swap(a, b);
+        Edge e;
+        e.yTop = a.v; e.yBot = b.v;
+        e.ax = a.h; e.ay = a.v; e.dx = b.h - a.h; e.dy = b.v - a.v;
+        edges.push_back(e);
+        pyMin = std::min(pyMin, e.yTop);
+        pyMax = std::max(pyMax, e.yBot);
+    }
+    if (edges.size() < 2) return;
+    std::sort(edges.begin(), edges.end(), [](const Edge& l, const Edge& r) { return l.yTop < r.yTop; });
+    auto floorDiv = [](int64_t n, int64_t d) { int64_t q = n / d; return (n % d != 0 && ((n < 0) != (d < 0))) ? q - 1 : q; };
+    struct Cross { double x; int boundary; };
+    const int y0 = std::max(pyMin, yMin);
+    const int y1 = std::min(pyMax, yMax);
+    std::vector<size_t> active;
+    std::vector<Cross> xs;
+    active.reserve(edges.size());
+    xs.reserve(edges.size());
+    size_t next = 0;
+    for (int y = y0; y < y1; ++y) {
+        while (next < edges.size() && edges[next].yTop <= y) {
+            if (edges[next].yBot > y) active.push_back(next);
+            ++next;
+        }
+        active.erase(std::remove_if(active.begin(), active.end(),
+                                    [&](size_t k) { return edges[k].yBot <= y; }), active.end());
+        if (active.size() < 2) continue;
+        xs.clear();
+        for (size_t k : active) {
+            const Edge& e = edges[k];
+            const int64_t den = 2 * e.dy;
+            const int64_t X = e.ax * den + (2 * static_cast<int64_t>(y) + 1 - 2 * e.ay) * e.dx; // crossing * den
+            // First pixel ix whose center ix + 0.5 >= crossing: ix = ceil((2X - den) / (2 den)), exactly
+            const int64_t n = 2 * X - den, d = 2 * den;
+            const int boundary = static_cast<int>(-floorDiv(-n, d));
+            xs.push_back({static_cast<double>(X) / static_cast<double>(den), boundary});
+        }
+        std::sort(xs.begin(), xs.end(), [](const Cross& l, const Cross& r) { return l.x < r.x; });
+        // Even-odd: pixel ix is inside iff crossing[2k] <= ix + 0.5 < crossing[2k+1]
+        for (size_t i = 0; i + 1 < xs.size(); i += 2) {
+            if (xs[i].boundary < xs[i + 1].boundary) emitSpan(y, xs[i].boundary, xs[i + 1].boundary);
+        }
+    }
+}
+
 void QuickDraw::drawPolyPoints(const MacPoint* pts, size_t count, bool frameOnly,
                                const Pattern& pat, int16_t mode) {
     if (!pts || count < 2) return;
@@ -2346,35 +2404,8 @@ void QuickDraw::drawPolyPoints(const MacPoint* pts, size_t count, bool frameOnly
         st_.penLoc = savedPen;
         return;
     }
-
-    int minY = pts[0].v, maxY = pts[0].v;
-    for (size_t i = 1; i < count; ++i) {
-        minY = std::min<int>(minY, pts[i].v);
-        maxY = std::max<int>(maxY, pts[i].v);
-    }
-    int y0 = std::max<int>(minY, st_.clipRect.top - st_.origin.v);
-    int y1 = std::min<int>(maxY, st_.clipRect.bottom - st_.origin.v);
-    std::vector<int> xs;
-    xs.reserve(count);
-
-    for (int y = y0; y < y1; ++y) {
-        xs.clear();
-        for (size_t i = 0; i < count; ++i) {
-            MacPoint a = pts[i];
-            MacPoint b = pts[(i + 1) % count];
-            if (a.v == b.v) continue;
-            if (a.v > b.v) std::swap(a, b);
-            if (y < a.v || y >= b.v) continue;
-            int ix = a.h + ((y - a.v) * (b.h - a.h)) / (b.v - a.v);
-            xs.push_back(ix);
-        }
-        std::sort(xs.begin(), xs.end());
-        for (size_t i = 0; i + 1 < xs.size(); i += 2) {
-            if (xs[i] < xs[i + 1]) {
-                fillSpanLocal(y, xs[i], xs[i + 1], pat, mode);
-            }
-        }
-    }
+    rasterizePolygonSpans(pts, count, st_.clipRect.top - st_.origin.v, st_.clipRect.bottom - st_.origin.v,
+                          [&](int y, int x0, int x1) { fillSpanLocal(y, x0, x1, pat, mode); });
 }
 
 static std::vector<MacPoint> readPolyHandle(const Memory& mem, uint32_t polyHandle) {

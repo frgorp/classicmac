@@ -55,6 +55,9 @@ struct EmulatorConfig {
     std::string screensaver_mode = "paper_planes";
     int screensaver_timeout_min = 0; // 0 = Never (manual Special -> Start Screen Saver only)
 
+    // [macweb] (Embedded MacWeb 7.5 preferences)
+    bool prefer_dark_mode = false;   // prefers-color-scheme: dark
+
     // [cpu]
     bool turboSpeed = true;
     std::string cpuArch = "auto"; // "auto" | "ppc" | "68k"

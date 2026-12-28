@@ -5291,5 +5291,352 @@ TEST(PPCToolboxTest, MacWebPPCFindInPageCmdFAndBookmarks) {
     EXPECT_FALSE(tb.isAppCrashed());
 }
 
+// =========================================================================
+// Sprint 13: PowerPC CFM parity -- Icon Utilities, AppleEvents, Picture Utilities, MacWeb Dark Mode
+// =========================================================================
+
+TEST(PPCToolboxTest, IconUtilitiesSuitesPlotLabelsAndMaskHitTesting) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) { uint32_t tv = 0; tb.registerImportStub("InterfaceLib", sym, nullptr, &tv); return tv; };
+
+    // ICN#: 32x32 1-bit data (solid) + circular mask; icl8: 32x32 pure red (std CLUT index 35)
+    uint32_t icnH = mem.newHandle(256, true), icl8H = mem.newHandle(1024, true);
+    uint32_t icn = mem.derefHandle(icnH), icl8 = mem.derefHandle(icl8H);
+    for (int y = 0; y < 32; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            bool inCircle = (x - 15.5) * (x - 15.5) + (y - 15.5) * (y - 15.5) <= 15.0 * 15.0;
+            uint32_t off = static_cast<uint32_t>(y * 4 + x / 8);
+            mem.write8(icn + off, static_cast<uint8_t>(mem.read8(icn + off) | (0x80u >> (x & 7))));
+            if (inCircle) mem.write8(icn + 128u + off, static_cast<uint8_t>(mem.read8(icn + 128u + off) | (0x80u >> (x & 7))));
+            mem.write8(icl8 + static_cast<uint32_t>(y * 32 + x), 35u);
+        }
+    }
+    uint32_t suiteOut = mem.newPtr(4, true);
+    uint32_t a1[1] = {suiteOut};
+    ASSERT_EQ(cpu.callTVector(stub("NewIconSuite"), a1, 1) & 0xFFFFu, 0u);
+    uint32_t suite = mem.read32(suiteOut);
+    ASSERT_NE(suite, 0u);
+    uint32_t add1[3] = {icnH, suite, 0x49434E23u /* 'ICN#' */};
+    uint32_t add2[3] = {icl8H, suite, 0x69636C38u /* 'icl8' */};
+    EXPECT_EQ(cpu.callTVector(stub("AddIconToSuite"), add1, 3) & 0xFFFFu, 0u);
+    EXPECT_EQ(cpu.callTVector(stub("AddIconToSuite"), add2, 3) & 0xFFFFu, 0u);
+    uint32_t got = mem.newPtr(4, true);
+    uint32_t g1[3] = {got, suite, 0x69636C38u};
+    EXPECT_EQ(cpu.callTVector(stub("GetIconFromSuite"), g1, 3) & 0xFFFFu, 0u);
+    EXPECT_EQ(mem.read32(got), icl8H);
+    uint32_t g2[3] = {got, suite, 0x69637338u /* 'ics8' */};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("GetIconFromSuite"), g2, 3)), -2582); // noSuchIconErr
+
+    // Finder labels
+    uint32_t rgb = mem.newPtr(8, true), str = mem.newPtr(256, true);
+    uint32_t gl[3] = {2u, rgb, str};
+    EXPECT_EQ(cpu.callTVector(stub("GetLabel"), gl, 3) & 0xFFFFu, 0u);
+    EXPECT_EQ(mem.readPString(str), "Hot");
+    EXPECT_GT(mem.read16(rgb), 0xC000u);
+    mem.write16(rgb, 0x1111u); mem.write16(rgb + 2u, 0x2222u); mem.write16(rgb + 4u, 0x3333u);
+    mem.writePString(str, "Urgent");
+    EXPECT_EQ(cpu.callTVector(stub("SetLabel"), gl, 3) & 0xFFFFu, 0u);
+    mem.write16(rgb, 0u); mem.writePString(str, "");
+    cpu.callTVector(stub("GetLabel"), gl, 3);
+    EXPECT_EQ(mem.readPString(str), "Urgent");
+    EXPECT_EQ(mem.read16(rgb + 2u), 0x2222u);
+    uint32_t sl0[3] = {0u, rgb, str};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("SetLabel"), sl0, 3)), -50); // label 0 is fixed
+    uint32_t ssl[2] = {suite, 5u};
+    EXPECT_EQ(cpu.callTVector(stub("SetSuiteLabel"), ssl, 2) & 0xFFFFu, 0u);
+    uint32_t gsl[1] = {suite};
+    EXPECT_EQ(cpu.callTVector(stub("GetSuiteLabel"), gsl, 1) & 0xFFFFu, 5u);
+    uint32_t ssl0[2] = {suite, 0u};
+    cpu.callTVector(stub("SetSuiteLabel"), ssl0, 2);
+
+    // PlotIconSuite: 8-bit icl8 masked by the ICN# circle, centered in a 48x48 rect
+    uint32_t rect = mem.newPtr(8, true);
+    mem.writeRect(rect, {100, 100, 148, 148}); // icon lands at (108,108)-(140,140)
+    uint32_t pl[4] = {rect, 0u, 0u, suite};
+    EXPECT_EQ(cpu.callTVector(stub("PlotIconSuite"), pl, 4) & 0xFFFFu, 0u);
+    const uint8_t* vram = mem.vram();
+    const int rb = mem.activeScreenRowBytes();
+    const uint8_t redIdx = qd.nearestClutIndex({255, 0, 0});
+    EXPECT_EQ(vram[124 * rb + 124], redIdx);     // icon center (inside mask)
+    EXPECT_NE(vram[108 * rb + 108], redIdx);     // corner (outside circular mask) untouched
+    // Selected transform darkens the icon
+    uint32_t plSel[4] = {rect, 0u, 0x4000u, suite};
+    cpu.callTVector(stub("PlotIconSuite"), plSel, 4);
+    EXPECT_NE(vram[124 * rb + 124], redIdx);
+    // Mask-accurate hit testing (Point passed by value: v << 16 | h)
+    uint32_t hitIn[4] = {(124u << 16) | 124u, rect, 0u, suite};
+    uint32_t hitCorner[4] = {(109u << 16) | 109u, rect, 0u, suite};
+    uint32_t hitOut[4] = {(10u << 16) | 10u, rect, 0u, suite};
+    EXPECT_EQ(cpu.callTVector(stub("PtInIconSuite"), hitIn, 4) & 0xFFu, 1u);
+    EXPECT_EQ(cpu.callTVector(stub("PtInIconSuite"), hitCorner, 4) & 0xFFu, 0u);
+    EXPECT_EQ(cpu.callTVector(stub("PtInIconSuite"), hitOut, 4) & 0xFFu, 0u);
+    // GetIconSuite / PlotIconID with no resources -> resNotFound
+    uint32_t gis[3] = {suiteOut, 128u, 0x707u};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("GetIconSuite"), gis, 3)), -192);
+    // DisposeIconSuite(disposeData = true)
+    uint32_t dis[2] = {suite, 1u};
+    EXPECT_EQ(cpu.callTVector(stub("DisposeIconSuite"), dis, 2) & 0xFFFFu, 0u);
+    EXPECT_EQ(cpu.callTVector(stub("GetSuiteLabel"), gsl, 1) & 0xFFFFu, 0u);
+}
+
+TEST(PPCToolboxTest, AppleEventsListsRecordsCoercionDuplicateAndAESend) {
+    using namespace ppc_asm;
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    cpu.setImportHandler([&](PPCCPU&, uint32_t id) { tb.handleImportCall(id); });
+    auto stub = [&](const char* sym) { uint32_t tv = 0; tb.registerImportStub("InterfaceLib", sym, nullptr, &tv); return tv; };
+    auto fcc = [](const char* s) { return (uint32_t(uint8_t(s[0])) << 24) | (uint32_t(uint8_t(s[1])) << 16) | (uint32_t(uint8_t(s[2])) << 8) | uint8_t(s[3]); };
+
+    // 1. List of mixed shor/TEXT items with coercion on read
+    uint32_t list = mem.newPtr(8, true), buf = mem.newPtr(64, true), tOut = mem.newPtr(4, true), szOut = mem.newPtr(4, true);
+    uint32_t cl[4] = {0u, 0u, 0u, list};
+    ASSERT_EQ(cpu.callTVector(stub("AECreateList"), cl, 4) & 0xFFFFu, 0u);
+    EXPECT_EQ(mem.read32(list), fcc("list"));
+    mem.write16(buf, 42u);
+    uint32_t p1[5] = {list, 0u, fcc("shor"), buf, 2u};
+    EXPECT_EQ(cpu.callTVector(stub("AEPutPtr"), p1, 5) & 0xFFFFu, 0u);
+    mem.write16(buf, 7u);
+    EXPECT_EQ(cpu.callTVector(stub("AEPutPtr"), p1, 5) & 0xFFFFu, 0u);
+    tb.writeCString(buf, "123");
+    uint32_t p3[5] = {list, 0u, fcc("TEXT"), buf, 3u};
+    EXPECT_EQ(cpu.callTVector(stub("AEPutPtr"), p3, 5) & 0xFFFFu, 0u);
+    uint32_t cntOut = mem.newPtr(4, true);
+    uint32_t ci[2] = {list, cntOut};
+    cpu.callTVector(stub("AECountItems"), ci, 2);
+    EXPECT_EQ(mem.read32(cntOut), 3u);
+    uint32_t gn3[8] = {list, 3u, fcc("long"), 0u, tOut, buf, 16u, szOut};
+    EXPECT_EQ(cpu.callTVector(stub("AEGetNthPtr"), gn3, 8) & 0xFFFFu, 0u); // TEXT "123" -> long
+    EXPECT_EQ(mem.read32(tOut), fcc("long"));
+    EXPECT_EQ(mem.read32(buf), 123u);
+    uint32_t gn1[8] = {list, 1u, fcc("TEXT"), 0u, tOut, buf, 16u, szOut};
+    EXPECT_EQ(cpu.callTVector(stub("AEGetNthPtr"), gn1, 8) & 0xFFFFu, 0u); // shor 42 -> "42"
+    EXPECT_EQ(mem.read32(szOut), 2u);
+    EXPECT_EQ(mem.read8(buf), '4');
+    EXPECT_EQ(mem.read8(buf + 1u), '2');
+    uint32_t gnBad[8] = {list, 1u, fcc("PICT"), 0u, tOut, buf, 16u, szOut};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("AEGetNthPtr"), gnBad, 8)), -1700); // errAECoercionFail
+
+    // 2. AEDuplicateDesc is a deep copy
+    uint32_t dup = mem.newPtr(8, true);
+    uint32_t dd[2] = {list, dup};
+    EXPECT_EQ(cpu.callTVector(stub("AEDuplicateDesc"), dd, 2) & 0xFFFFu, 0u);
+    uint32_t del[2] = {dup, 1u};
+    EXPECT_EQ(cpu.callTVector(stub("AEDeleteItem"), del, 2) & 0xFFFFu, 0u);
+    uint32_t ciDup[2] = {dup, cntOut};
+    cpu.callTVector(stub("AECountItems"), ciDup, 2);
+    EXPECT_EQ(mem.read32(cntOut), 2u);
+    cpu.callTVector(stub("AECountItems"), ci, 2);
+    EXPECT_EQ(mem.read32(cntOut), 3u);
+
+    // 3. AERecord keyword access + AECoerceDesc / AECoercePtr
+    uint32_t rec = mem.newPtr(8, true);
+    uint32_t cr[4] = {0u, 0u, 1u, rec};
+    cpu.callTVector(stub("AECreateList"), cr, 4);
+    EXPECT_EQ(mem.read32(rec), fcc("reco"));
+    tb.writeCString(buf, "Mac");
+    uint32_t pk[5] = {rec, fcc("name"), fcc("TEXT"), buf, 3u};
+    EXPECT_EQ(cpu.callTVector(stub("AEPutKeyPtr"), pk, 5) & 0xFFFFu, 0u);
+    mem.zeroBytes(buf, 16);
+    uint32_t gk[7] = {rec, fcc("name"), fcc("TEXT"), tOut, buf, 16u, szOut};
+    EXPECT_EQ(cpu.callTVector(stub("AEGetKeyPtr"), gk, 7) & 0xFFFFu, 0u);
+    EXPECT_EQ(tb.readCString(buf), "Mac");
+    uint32_t shDesc = mem.newPtr(8, true), txtDesc = mem.newPtr(8, true);
+    mem.write16(buf, 7u);
+    uint32_t cd[4] = {fcc("shor"), buf, 2u, shDesc};
+    cpu.callTVector(stub("AECreateDesc"), cd, 4);
+    uint32_t co[3] = {shDesc, fcc("TEXT"), txtDesc};
+    EXPECT_EQ(cpu.callTVector(stub("AECoerceDesc"), co, 3) & 0xFFFFu, 0u);
+    EXPECT_EQ(mem.read32(txtDesc), fcc("TEXT"));
+    EXPECT_EQ(mem.read8(mem.derefHandle(mem.read32(txtDesc + 4u))), '7');
+    tb.writeCString(buf, "abc");
+    uint32_t cp[5] = {fcc("TEXT"), buf, 3u, fcc("long"), txtDesc};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("AECoercePtr"), cp, 5)), -1700);
+
+    // 4. AESend dispatches to the installed guest handler (refcon delivered, kAEWaitReply reply)
+    uint32_t hCode = 0x05C000u, hit = 0x05C800u;
+    emitProgram(mem, hCode, {
+        lis(6, static_cast<int16_t>(hit >> 16)), ori(6, 6, static_cast<uint16_t>(hit & 0xFFFFu)),
+        stw(5, 0, 6),            // *hit = refcon
+        lwz(7, 4, 6),            // r7 = *(hit+4) = desired result
+        mr(3, 7),
+        blr()
+    });
+    uint32_t hTvec = mem.newPtr(8, true);
+    mem.write32(hTvec, hCode); mem.write32(hTvec + 4u, 0u);
+    uint32_t nu[1] = {hTvec};
+    uint32_t upp = cpu.callTVector(stub("NewAEEventHandlerUPP"), nu, 1);
+    ASSERT_NE(upp, 0u);
+    uint32_t ins[5] = {fcc("ccls"), fcc("eevt"), upp, 0x1234u, 0u};
+    EXPECT_EQ(cpu.callTVector(stub("AEInstallEventHandler"), ins, 5) & 0xFFFFu, 0u);
+    uint32_t ae = mem.newPtr(8, true), reply = mem.newPtr(8, true);
+    uint32_t cae[6] = {fcc("ccls"), fcc("eevt"), 0u, 0xFFFFu, 0u, ae};
+    EXPECT_EQ(cpu.callTVector(stub("AECreateAppleEvent"), cae, 6) & 0xFFFFu, 0u);
+    mem.write32(hit + 4u, 0u);
+    uint32_t snd[7] = {ae, reply, 3u /* kAEWaitReply */, 0u, 0xFFFFFFFFu, 0u, 0u};
+    EXPECT_EQ(cpu.callTVector(stub("AESend"), snd, 7) & 0xFFFFu, 0u);
+    EXPECT_EQ(mem.read32(hit), 0x1234u);
+    EXPECT_EQ(mem.read32(reply), fcc("aevt"));
+    // Handler failure is reported in the reply's 'errn' parameter
+    mem.write32(hit + 4u, static_cast<uint32_t>(-1712));
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("AESend"), snd, 7)), -1712);
+    uint32_t ge[7] = {reply, fcc("errn"), fcc("shor"), tOut, buf, 4u, szOut};
+    EXPECT_EQ(cpu.callTVector(stub("AEGetParamPtr"), ge, 7) & 0xFFFFu, 0u);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(buf)), -1712);
+    // Unhandled event class -> errAEEventNotHandled
+    uint32_t cae2[6] = {fcc("zzzz"), fcc("none"), 0u, 0xFFFFu, 0u, ae};
+    cpu.callTVector(stub("AECreateAppleEvent"), cae2, 6);
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("AESend"), snd, 7)), -1708);
+    uint32_t dz[1] = {list};
+    EXPECT_EQ(cpu.callTVector(stub("AEDisposeDesc"), dz, 1) & 0xFFFFu, 0u);
+    EXPECT_EQ(mem.read32(list + 4u), 0u);
+}
+
+TEST(PPCToolboxTest, PictureUtilitiesGetPictInfoPixMapInfoAndRecordRetrieve) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) { uint32_t tv = 0; tb.registerImportStub("InterfaceLib", sym, nullptr, &tv); return tv; };
+
+    // PICT v2: red rect, blue oval, green polygon, 2 comments, 1 font, 1 text run
+    std::vector<uint8_t> p;
+    auto u8 = [&](uint8_t v) { p.push_back(v); };
+    auto u16 = [&](uint16_t v) { u8(static_cast<uint8_t>(v >> 8)); u8(static_cast<uint8_t>(v)); };
+    auto u32 = [&](uint32_t v) { u16(static_cast<uint16_t>(v >> 16)); u16(static_cast<uint16_t>(v)); };
+    auto rect = [&](int16_t t, int16_t l, int16_t b, int16_t r) { u16(uint16_t(t)); u16(uint16_t(l)); u16(uint16_t(b)); u16(uint16_t(r)); };
+    u16(0); rect(0, 0, 40, 60);
+    u16(0x0011); u16(0x02FF);
+    u16(0x0C00); u16(0xFFFE); u16(0); u32(0x00900000u); u32(0x00900000u); rect(0, 0, 40, 60); u32(0); // ext v2 header, 144 dpi
+    u16(0x001A); u16(0xFFFF); u16(0); u16(0);          // red
+    u16(0x0031); rect(4, 4, 20, 30);                   // paintRect
+    u16(0x001A); u16(0); u16(0); u16(0xFFFF);          // blue
+    u16(0x0051); rect(20, 30, 36, 56);                 // paintOval
+    u16(0x001A); u16(0); u16(0xFFFF); u16(0);          // green
+    u16(0x0071); u16(22); rect(2, 40, 18, 58); u16(2); u16(49); u16(18); u16(58); u16(18); u16(40); // triangle (v,h)
+    u16(0x00A0); u16(100);                             // short comment kind 100
+    u16(0x00A1); u16(200); u16(4); u32(0xCAFEF00Du);   // long comment kind 200
+    u16(0x0003); u16(3);                               // TxFont Geneva
+    u16(0x00FF);
+    uint32_t picH = mem.newHandle(static_cast<uint32_t>(p.size()), true);
+    mem.writeBytes(mem.derefHandle(picH), p.data(), static_cast<uint32_t>(p.size()));
+
+    uint32_t info = mem.newPtr(104, true);
+    uint32_t gpi[6] = {picH, info, 1u | 2u | 4u | 8u, 16u, 0u, 0u};
+    ASSERT_EQ(cpu.callTVector(stub("GetPictInfo"), gpi, 6) & 0xFFFFu, 0u);
+    EXPECT_EQ(mem.read32(info + 2u), 4u);           // uniqueColors: white, red, blue, green
+    EXPECT_EQ(mem.read32(info + 14u), 0x00900000u); // hRes 144 dpi
+    EXPECT_EQ(mem.readRect(info + 24u).right, 60);  // sourceRect
+    EXPECT_EQ(mem.read32(info + 40u), 1u);          // rectCount
+    EXPECT_EQ(mem.read32(info + 48u), 1u);          // ovalCount
+    EXPECT_EQ(mem.read32(info + 56u), 1u);          // polyCount
+    EXPECT_EQ(mem.read32(info + 72u), 2u);          // commentCount
+    EXPECT_EQ(mem.read32(info + 76u), 2u);          // uniqueComments (recordComments)
+    EXPECT_EQ(mem.read32(info + 84u), 1u);          // uniqueFonts (recordFontInfo)
+    uint32_t ctH = mem.read32(info + 10u), palH = mem.read32(info + 6u);
+    ASSERT_NE(ctH, 0u);
+    ASSERT_NE(palH, 0u);
+    EXPECT_EQ(mem.read16(mem.derefHandle(ctH) + 6u), 3u); // ctSize = 4 colors - 1
+    EXPECT_EQ(mem.read16(mem.derefHandle(palH)), 4u);     // pmEntries
+    EXPECT_EQ(mem.read16(mem.derefHandle(ctH) + 8u + 2u), 0xFFFFu); // most popular = white background
+    // suppressBlackAndWhite drops white from the census
+    uint32_t gpi2[6] = {picH, info, 16u, 16u, 0u, 0u};
+    cpu.callTVector(stub("GetPictInfo"), gpi2, 6);
+    EXPECT_EQ(mem.read32(info + 2u), 3u);
+    // version / colorsRequested validation
+    uint32_t gpiBadVer[6] = {picH, info, 0u, 16u, 0u, 1u};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("GetPictInfo"), gpiBadVer, 6)), -11000);
+    uint32_t gpiBadCol[6] = {picH, info, 0u, 300u, 0u, 0u};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("GetPictInfo"), gpiBadCol, 6)), -11004);
+
+    // GetPixMapInfo on a 32-bit PixMap with exactly 3 colors
+    uint32_t pmH = mem.newHandle(50, true);
+    uint32_t pm = mem.derefHandle(pmH);
+    uint32_t px = mem.newPtr(8 * 8 * 4, true);
+    for (int i = 0; i < 64; ++i) mem.write32(px + static_cast<uint32_t>(i * 4), i < 32 ? 0x00FF0000u : (i < 48 ? 0x0000FF00u : 0x000000FFu));
+    mem.write32(pm, px); mem.write16(pm + 4u, 0x8000u | 32u); mem.writeRect(pm + 6u, {0, 0, 8, 8});
+    mem.write32(pm + 22u, 0x00480000u); mem.write32(pm + 26u, 0x00480000u);
+    mem.write16(pm + 30u, 16u); mem.write16(pm + 32u, 32u); mem.write16(pm + 34u, 3u); mem.write16(pm + 36u, 8u);
+    uint32_t gpm[6] = {pmH, info, 0u, 0u, 0u, 0u};
+    ASSERT_EQ(cpu.callTVector(stub("GetPixMapInfo"), gpm, 6) & 0xFFFFu, 0u);
+    EXPECT_EQ(mem.read32(info + 2u), 3u);
+    EXPECT_EQ(mem.read16(info + 22u), 32u);   // depth
+    EXPECT_EQ(mem.read32(info + 68u), 1u);    // pixMapCount
+
+    // NewPictInfo + RecordPictInfo + RecordPixMapInfo + RetrievePictInfo accumulate across sources
+    uint32_t idOut = mem.newPtr(4, true);
+    uint32_t npi[5] = {idOut, 1u, 8u, 0u, 0u};
+    ASSERT_EQ(cpu.callTVector(stub("NewPictInfo"), npi, 5) & 0xFFFFu, 0u);
+    uint32_t id = mem.read32(idOut);
+    uint32_t rpi[2] = {id, picH};
+    uint32_t rpm[2] = {id, pmH};
+    EXPECT_EQ(cpu.callTVector(stub("RecordPictInfo"), rpi, 2) & 0xFFFFu, 0u);
+    EXPECT_EQ(cpu.callTVector(stub("RecordPixMapInfo"), rpm, 2) & 0xFFFFu, 0u);
+    uint32_t rtv[3] = {id, info, 8u};
+    EXPECT_EQ(cpu.callTVector(stub("RetrievePictInfo"), rtv, 3) & 0xFFFFu, 0u);
+    EXPECT_EQ(mem.read32(info + 40u), 1u);    // rectCount from the PICT
+    EXPECT_EQ(mem.read32(info + 68u), 1u);    // pixMapCount from the PixMap
+    EXPECT_EQ(mem.read32(info + 2u), 4u);     // union of {white, red, blue, green} and {red, green, blue}
+    EXPECT_EQ(mem.read16(info + 22u), 32u);
+    uint32_t dpi[1] = {id};
+    EXPECT_EQ(cpu.callTVector(stub("DisposPictInfo"), dpi, 1) & 0xFFFFu, 0u);
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("DisposePictInfo"), dpi, 1)), -11001); // pictInfoIDErr
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("RetrievePictInfo"), rtv, 3)), -11001);
+}
+
+TEST(PPCToolboxTest, MacWebPPCPreferDarkModeMenuToggle) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(1024, 684, 1);
+    WebEngine web(qd);
+    PPCToolbox tb(mem, cpu, qd);
+    tb.setWebEngine(&web);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("browser-ppc", err)) << err;
+    for (int i = 0; i < 4; ++i) tb.tickFrame(400000u);
+    ASSERT_TRUE(tb.isAppRunning());
+    EXPECT_TRUE(tb.missingImports().empty());
+    const PPCMenu* go = tb.menuByID(131);
+    ASSERT_NE(go, nullptr);
+    ASSERT_EQ(go->items.size(), 13u);
+    EXPECT_EQ(go->items[12].text, "Prefer Dark Mode");
+    EXPECT_FALSE(go->items[12].checked);
+    EXPECT_FALSE(web.prefersDarkMode());
+
+    auto pickGoItem13 = [&]() {
+        tb.postMouseDown(118, 10);                 // "Go" menu title
+        tb.tickFrame(400000u);
+        tb.postMouseMove(150, 30 + 12 * 16, true); // row 13 (16px rows from y=22)
+        tb.tickFrame(400000u);
+        tb.postMouseUp(150, 30 + 12 * 16);
+        for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    };
+    pickGoItem13();
+    EXPECT_TRUE(web.prefersDarkMode());
+    EXPECT_TRUE(tb.menuByID(131)->items[12].checked);
+    pickGoItem13();
+    EXPECT_FALSE(web.prefersDarkMode());
+    EXPECT_FALSE(tb.menuByID(131)->items[12].checked);
+    // Host-side preference (e.g. classicmac.ini prefer_dark_mode) is reflected at app launch
+    tb.stopApplication();
+    web.setPrefersDarkMode(true);
+    ASSERT_TRUE(tb.launchDemo("browser-ppc", err)) << err;
+    for (int i = 0; i < 3; ++i) tb.tickFrame(400000u);
+    ASSERT_NE(tb.menuByID(131), nullptr);
+    EXPECT_TRUE(tb.menuByID(131)->items[12].checked);
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+}
+
 } // namespace
 } // namespace mac

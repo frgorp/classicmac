@@ -115,6 +115,13 @@ void Toolbox::reset() {
     aeInteractionLevel_ = 0;
     iconSuites_.clear();
     resetFinderLabels();
+    teStyles_.clear();
+    teStyleScrap_.clear();
+    popupCtls_.clear();
+    popupCtlTrack_ = {};
+    sfHookDialog_ = 0;
+    teStyleScrapText_.clear();
+    teUnstyledFeatures_ = 0;
     oappAutoQueued_ = false;
     nmQueue_.clear();
     lastNotificationText_.clear();
@@ -357,6 +364,13 @@ void Toolbox::stopApplication() {
     aeInteractionLevel_ = 0;
     iconSuites_.clear();
     resetFinderLabels();
+    teStyles_.clear();
+    teStyleScrap_.clear();
+    popupCtls_.clear();
+    popupCtlTrack_ = {};
+    sfHookDialog_ = 0;
+    teStyleScrapText_.clear();
+    teUnstyledFeatures_ = 0;
     oappAutoQueued_ = false;
     nmQueue_.clear();
     lastNotificationText_.clear();
@@ -752,9 +766,22 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA830: return "_Pack14 (HelpMgr)";
         case 0xA831: return "_PictUtilDispatch";
         case 0xA895: return "_ShutDown";
+        case 0xA83C: return "_TEGetOffset";
         case 0xA83D: return "_TEDispatch";
         case 0xA83E: return "_TEStyleNew";
         case 0xA83F: return "_Long2Fix";
+        case 0xA841: return "_Fix2Frac";
+        case 0xA842: return "_Frac2Fix";
+        case 0xA843: return "_Fix2X";
+        case 0xA844: return "_X2Fix";
+        case 0xA845: return "_Frac2X";
+        case 0xA846: return "_X2Frac";
+        case 0xA847: return "_FracCos";
+        case 0xA848: return "_FracSin";
+        case 0xA849: return "_FracSqrt";
+        case 0xA84A: return "_FracMul";
+        case 0xA84B: return "_FracDiv";
+        case 0xA818: return "_FixATan2";
         case 0xA840: return "_Fix2Long";
         case 0xA866: return "_StuffHex";
         case 0xA86A: return "_HiWord";
@@ -6873,6 +6900,39 @@ void Toolbox::drawStandardMenuBox(const HLEMenu& m, const MacRect& mr, int16_t h
     mem_.markDisplayDirty();
 }
 
+void Toolbox::parseMenuBytes(const uint8_t* data, size_t len, HLEMenu& m) {
+    if (!data || len < 15) return;
+    m.menuID = static_cast<int16_t>((static_cast<uint16_t>(data[0]) << 8) | data[1]);
+    m.enableFlags = (static_cast<uint32_t>(data[10]) << 24) |
+                    (static_cast<uint32_t>(data[11]) << 16) |
+                    (static_cast<uint32_t>(data[12]) << 8) |
+                     static_cast<uint32_t>(data[13]);
+    uint8_t tlen = data[14];
+    if (15u + tlen <= len) {
+        m.title.assign(reinterpret_cast<const char*>(&data[15]), tlen);
+    }
+    size_t pos = 15u + tlen;
+    size_t itemNum = 1;
+    while (pos < len) {
+        uint8_t ilen = data[pos++];
+        if (ilen == 0 || pos + ilen + 4 > len) break;
+        HLEMenuItem it;
+        it.text.assign(reinterpret_cast<const char*>(&data[pos]), ilen);
+        it.isSeparator = (!it.text.empty() && it.text[0] == '-');
+        pos += ilen;
+        // +0 = iconNum, +1 = cmdKey, +2 = markChar, +3 = style
+        it.cmdKey   = static_cast<char>(data[pos + 1]);
+        it.markChar = data[pos + 2];
+        it.style    = data[pos + 3];
+        it.checked  = (it.cmdKey != 0x1B && it.markChar != 0);
+        bool flagEn = (itemNum <= 31) ? ((m.enableFlags & (1u << itemNum)) != 0) : true;
+        it.enabled  = !it.isSeparator && flagEn;
+        pos += 4;
+        m.items.push_back(std::move(it));
+        ++itemNum;
+    }
+}
+
 bool Toolbox::handleMenuTrap(uint16_t op) {
     auto parseMenuItemSpec = [](const std::string& rawSpec) -> HLEMenuItem {
         HLEMenuItem it;
@@ -6917,38 +6977,7 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
         }
     };
 
-    auto parseMenuResourceBytes = [&](const uint8_t* data, size_t len, HLEMenu& m) {
-        if (!data || len < 15) return;
-        m.menuID = static_cast<int16_t>((static_cast<uint16_t>(data[0]) << 8) | data[1]);
-        m.enableFlags = (static_cast<uint32_t>(data[10]) << 24) |
-                        (static_cast<uint32_t>(data[11]) << 16) |
-                        (static_cast<uint32_t>(data[12]) << 8) |
-                         static_cast<uint32_t>(data[13]);
-        uint8_t tlen = data[14];
-        if (15u + tlen <= len) {
-            m.title.assign(reinterpret_cast<const char*>(&data[15]), tlen);
-        }
-        size_t pos = 15u + tlen;
-        size_t itemNum = 1;
-        while (pos < len) {
-            uint8_t ilen = data[pos++];
-            if (ilen == 0 || pos + ilen + 4 > len) break;
-            HLEMenuItem it;
-            it.text.assign(reinterpret_cast<const char*>(&data[pos]), ilen);
-            it.isSeparator = (!it.text.empty() && it.text[0] == '-');
-            pos += ilen;
-            // +0 = iconNum, +1 = cmdKey, +2 = markChar, +3 = style
-            it.cmdKey   = static_cast<char>(data[pos + 1]);
-            it.markChar = data[pos + 2];
-            it.style    = data[pos + 3];
-            it.checked  = (it.cmdKey != 0x1B && it.markChar != 0);
-            bool flagEn = (itemNum <= 31) ? ((m.enableFlags & (1u << itemNum)) != 0) : true;
-            it.enabled  = !it.isSeparator && flagEn;
-            pos += 4;
-            m.items.push_back(std::move(it));
-            ++itemNum;
-        }
-    };
+    auto parseMenuResourceBytes = [&](const uint8_t* data, size_t len, HLEMenu& m) { parseMenuBytes(data, len, m); };
 
     auto findMenuIndexByID = [&](int16_t mid) -> int {
         for (size_t i = 0; i < menus_.size(); ++i) {
@@ -8668,6 +8697,7 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                     }
                 }
             }
+            if ((c.procID & 0xFFF0) == 1008 && !c.defProcHandle) initPopupControl(c);
             syncControlRecordToRam(c);
             controls_.push_back(c);
             if (controls_.back().defProcHandle) {
@@ -8720,6 +8750,7 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                     }
                 }
             }
+            if ((c.procID & 0xFFF0) == 1008 && !c.defProcHandle) initPopupControl(c);
             syncControlRecordToRam(c);
             controls_.push_back(c);
             if (controls_.back().defProcHandle) {
@@ -8741,6 +8772,10 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
             controls_.erase(std::remove_if(controls_.begin(), controls_.end(),
                                            [h](const HLEControl& c) { return c.handle == h; }),
                             controls_.end());
+            if (auto pit = popupCtls_.find(h); pit != popupCtls_.end()) {
+                if (pit->second.dataH) mem_.disposeHandle(pit->second.dataH);
+                popupCtls_.erase(pit);
+            }
             if (h) mem_.disposeHandle(h);
             return true;
         }
@@ -8750,6 +8785,7 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                 if ((c.windowPtr & 0x00FFFFFFu) == w && c.defProcHandle) {
                     callControlDefProc(c, 4 /*dispCntl*/, 0);
                 }
+                if ((c.windowPtr & 0x00FFFFFFu) == w) popupCtls_.erase(c.handle & 0x00FFFFFFu);
             }
             controls_.erase(std::remove_if(controls_.begin(), controls_.end(),
                                            [w](const HLEControl& c) { return (c.windowPtr & 0x00FFFFFFu) == w; }),
@@ -8880,6 +8916,7 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                 }
             };
 
+            if (!ctrlTrack_.active && popupCtlTrack_.active) return trackPopupControlFrame();
             if (!ctrlTrack_.active) {
                 uint32_t actArg = mem_.read32(cpu_.a[7] + 0);
                 uint32_t ptVal  = mem_.read32(cpu_.a[7] + 4);
@@ -8900,6 +8937,37 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                     return true;
                 }
 
+                if (!c->defProcHandle && popupCtls_.count(h) && hitTestControlPart(*c, lh, lv) != 0) {
+                    // System 7 pop-up menu: open the attached MENU over the control, current item under the box
+                    const PopupCtlInfo& pinfo = popupCtls_[h];
+                    size_t midx = menus_.size();
+                    for (size_t i = 0; i < menus_.size(); ++i) if (menus_[i].handle == pinfo.menuH) { midx = i; break; }
+                    HLEWindow* pw = findWindowByPtr(c->windowPtr);
+                    if (midx >= menus_.size() || menus_[midx].items.empty() || !pw) {
+                        cpu_.pop32(); cpu_.pop32(); cpu_.pop32();
+                        mem_.write16(cpu_.a[7], 0);
+                        return true;
+                    }
+                    MacRect pr = mem_.readRect(pw->ptr + 16);
+                    MacRect box = popupBoxRect(*c);
+                    int gTop = box.top - pr.top + pw->contentRect.top;
+                    int gLeft = box.left - pr.left + pw->contentRect.left;
+                    int alignIdx = std::clamp<int>(c->value, 1, static_cast<int>(menus_[midx].items.size())) - 1;
+                    int menuTop = std::max(21, gTop - alignIdx * 16);
+                    MacRect mr = computeMenuRect(menus_[midx], gLeft, menuTop, box.width());
+                    c->hilite = 1;
+                    syncControlRecordToRam(*c);
+                    drawControl(*c);
+                    saveMenuPixels(mr, false);
+                    drawStandardMenuBox(menus_[midx], mr, static_cast<int16_t>(alignIdx + 1));
+                    popupCtlTrack_ = {};
+                    popupCtlTrack_.active = true;
+                    popupCtlTrack_.ctlH = h;
+                    popupCtlTrack_.menuIdx = midx;
+                    popupCtlTrack_.menuRect = mr;
+                    popupCtlTrack_.hiItem = static_cast<int16_t>(alignIdx + 1);
+                    return trackPopupControlFrame();
+                }
                 int16_t startPart = 0;
                 if (c->defProcHandle) {
                     bool okCdef = false;
@@ -9280,6 +9348,13 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
         // just+58, teLength+60, hText+62, txFont+74, txFace+76, txMode+78, txSize+80, inPort+82, nLines+94)
         case 0xA9CC: return true; // _TEInit
         case 0xA83D: return handleTEDispatch(); // _TEDispatch
+        case 0xA83C: { // _TEGetOffset(pt, hTE) -> short
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t pt  = cpu_.pop32();
+            MacPoint lp{static_cast<int16_t>(pt >> 16), static_cast<int16_t>(pt & 0xFFFFu)};
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(hTE ? tePointToOffset(hTE, lp) : 0));
+            return true;
+        }
         case 0xA83E: // _TEStyleNew(destRect, viewRect) -> TEHandle
         case 0xA9D2: { // _TENew(destRect, viewRect) -> TEHandle
             uint32_t viewR = cpu_.pop32();
@@ -9305,12 +9380,24 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                 mem_.write32(te + 82, currentPort_);                   // inPort
                 mem_.write16(te + 94, 1);                              // nLines
             }
+            if (op == 0xA83E && hTE) { // Styled TextEdit record
+                TEStyleState st;
+                if (currentPort_) {
+                    st.base.font = static_cast<int16_t>(mem_.read16(currentPort_ + 68));
+                    st.base.face = mem_.read8(currentPort_ + 70);
+                    int16_t sz = static_cast<int16_t>(mem_.read16(currentPort_ + 74));
+                    st.base.size = sz > 0 ? sz : 12;
+                }
+                teStyles_[hTE & 0x00FFFFFFu] = st;
+                teStyleWriteGuest(hTE);
+            }
             mem_.write32(cpu_.a[7], hTE);
             return true;
         }
         case 0xA9CD: { // _TEDispose(hTE)
             uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
             if (teClickTrack_.active && teClickTrack_.hTE == h) teClickTrack_ = {};
+            teDisposeStyles(h);
             if (h) {
                 uint32_t te = mem_.derefHandle(h);
                 if (te) {
@@ -9517,6 +9604,7 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                 size_t b = std::min<size_t>(mem_.read16(te + 34), text.size());
                 if (b > a) {
                     teScrapText_ = text.substr(a, b - a);
+                    teCaptureStyleScrap(hTE, a, b);
                     setHostClipboardText(teScrapText_);
                 }
             }
@@ -9530,6 +9618,7 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                 size_t b = std::min<size_t>(mem_.read16(te + 34), text.size());
                 if (b > a) {
                     teScrapText_ = text.substr(a, b - a);
+                    teCaptureStyleScrap(hTE, a, b);
                     setHostClipboardText(teScrapText_);
                     text.erase(a, b - a);
                     teWriteText(hTE, text);
@@ -9989,14 +10078,14 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
         }
         case 0xA8B5: return handleScriptUtil();    // _ScriptUtil (StyledLineBreak / VisibleLength / DrawJust)
         case 0xA800: return handleSoundDispatch(); // _SoundDispatch (MIDI Mgr + Sound Mgr 3.0)
-        case 0xA83F: { // _Long2Fix(x: long) -> Fixed
+        case 0xA83F: { // _Long2Fix(x: long) -> Fixed (saturating)
             int32_t x = static_cast<int32_t>(cpu_.pop32());
-            mem_.write32(cpu_.a[7], static_cast<uint32_t>(x << 16));
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(fixmath::long2Fix(x)));
             return true;
         }
-        case 0xA840: { // _Fix2Long(x: Fixed) -> long
+        case 0xA840: { // _Fix2Long(x: Fixed) -> long (rounded)
             int32_t x = static_cast<int32_t>(cpu_.pop32());
-            mem_.write32(cpu_.a[7], static_cast<uint32_t>((x + (x >= 0 ? 0x8000 : -0x8000)) >> 16));
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(fixmath::fix2Long(x)));
             return true;
         }
         case 0xA96E: // _Dequeue(A0=qElem, A1=qHdr) -> D0 (register-based!)
@@ -10118,29 +10207,62 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
             uint32_t x = cpu_.pop32();
             mem_.write16(cpu_.a[7], static_cast<uint16_t>(x & 0xFFFF)); return true;
         }
-        case 0xA868: { // _FixMul(a, b: Fixed) -> Fixed
-            int64_t b = static_cast<int32_t>(cpu_.pop32());
-            int64_t a = static_cast<int32_t>(cpu_.pop32());
-            mem_.write32(cpu_.a[7], static_cast<uint32_t>((a * b) >> 16));
+        case 0xA868: { // _FixMul(a, b: Fixed) -> Fixed (rounded, saturating)
+            int32_t b = static_cast<int32_t>(cpu_.pop32());
+            int32_t a = static_cast<int32_t>(cpu_.pop32());
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(fixmath::fixMul(a, b)));
             return true;
         }
         case 0xA869: { // _FixRatio(numer, denom: int16) -> Fixed
-            int32_t d = static_cast<int16_t>(cpu_.pop16());
-            int32_t n = static_cast<int16_t>(cpu_.pop16());
-            int32_t r = (d == 0) ? (n < 0 ? INT32_MIN : INT32_MAX) : ((n << 16) / d);
-            mem_.write32(cpu_.a[7], static_cast<uint32_t>(r));
+            int16_t d = static_cast<int16_t>(cpu_.pop16());
+            int16_t n = static_cast<int16_t>(cpu_.pop16());
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(fixmath::fixRatio(n, d)));
             return true;
         }
         case 0xA86C: { // _FixRound(x: Fixed) -> int16
             int32_t x = static_cast<int32_t>(cpu_.pop32());
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>((x + 0x8000) >> 16));
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(fixmath::fixRound(x)));
             return true;
         }
-        case 0xA84D: { // _FixDiv(a, b: Fixed) -> Fixed
-            int64_t b = static_cast<int32_t>(cpu_.pop32());
-            int64_t a = static_cast<int32_t>(cpu_.pop32());
-            int32_t r = (b == 0) ? (a < 0 ? INT32_MIN : INT32_MAX) : static_cast<int32_t>((a << 16) / b);
+        case 0xA84D:   // _FixDiv(a, b: Fixed) -> Fixed
+        case 0xA84A:   // _FracMul(a, b: Fract) -> Fract
+        case 0xA84B: { // _FracDiv(a, b: Fract) -> Fract
+            int32_t b = static_cast<int32_t>(cpu_.pop32());
+            int32_t a = static_cast<int32_t>(cpu_.pop32());
+            int32_t r = (op == 0xA84D) ? fixmath::fixDiv(a, b) : (op == 0xA84A) ? fixmath::fracMul(a, b) : fixmath::fracDiv(a, b);
             mem_.write32(cpu_.a[7], static_cast<uint32_t>(r));
+            return true;
+        }
+        case 0xA841:   // _Fix2Frac(x: Fixed) -> Fract
+        case 0xA842:   // _Frac2Fix(x: Fract) -> Fixed
+        case 0xA847:   // _FracCos(x: Fixed) -> Fract
+        case 0xA848:   // _FracSin(x: Fixed) -> Fract
+        case 0xA849: { // _FracSqrt(x: Fract) -> Fract
+            int32_t x = static_cast<int32_t>(cpu_.pop32());
+            int32_t r = (op == 0xA841) ? fixmath::fix2Frac(x) : (op == 0xA842) ? fixmath::frac2Fix(x)
+                      : (op == 0xA847) ? fixmath::fracCos(x) : (op == 0xA848) ? fixmath::fracSin(x) : fixmath::fracSqrt(x);
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(r));
+            return true;
+        }
+        case 0xA818: { // _FixATan2(x, y: long) -> Fixed radians
+            int32_t y = static_cast<int32_t>(cpu_.pop32());
+            int32_t x = static_cast<int32_t>(cpu_.pop32());
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(fixmath::fixATan2(x, y)));
+            return true;
+        }
+        case 0xA843:   // _Fix2X(x: Fixed) -> Extended   (result returned through the address in the result slot)
+        case 0xA845: { // _Frac2X(x: Fract) -> Extended
+            int32_t x = static_cast<int32_t>(cpu_.pop32());
+            uint32_t resPtr = mem_.read32(cpu_.a[7]) & 0x00FFFFFFu;
+            long double v = (op == 0xA843) ? fixmath::fix2X(x) : fixmath::frac2X(x);
+            if (resPtr && resPtr + 10u <= RAM_SIZE) SaneFP::writeExt80(mem_, resPtr, SaneFP::longDoubleToExt80(v));
+            return true;
+        }
+        case 0xA844:   // _X2Fix(x: Extended (by address)) -> Fixed
+        case 0xA846: { // _X2Frac(x: Extended (by address)) -> Fract
+            uint32_t xPtr = cpu_.pop32() & 0x00FFFFFFu;
+            long double v = (xPtr && xPtr + 10u <= RAM_SIZE) ? SaneFP::ext80ToLongDouble(SaneFP::readExt80(mem_, xPtr)) : 0.0L;
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(op == 0xA844 ? fixmath::x2Fix(v) : fixmath::x2Frac(v)));
             return true;
         }
         case 0xA88F: { // _OSDispatch (MultiFinder Temporary Memory & Process Manager)
@@ -10642,6 +10764,7 @@ int32_t Toolbox::callControlDefProc(HLEControl& c, int16_t message, uint32_t par
 
 int16_t Toolbox::hitTestControlPart(const HLEControl& c, int16_t lh, int16_t lv) const {
     if (!c.rect.contains(lh, lv)) return 0;
+    if (popupCtls_.count(c.handle & 0x00FFFFFFu)) return 1; // pop-up menu part
     if (c.procID == 16) {
         int maxS = std::max(0, static_cast<int>(c.maxVal) - static_cast<int>(c.minVal));
         int pos  = std::clamp(static_cast<int>(c.value) - static_cast<int>(c.minVal), 0, maxS);
@@ -10698,7 +10821,9 @@ void Toolbox::drawControl(HLEControl& c) {
     qd_.setForeColor({0, 0, 0});
     qd_.setBackColor({255, 255, 255});
     int16_t baseProc = static_cast<int16_t>(c.procID & 0x000Fu);
-    if (c.procID == 16) {
+    if (popupCtls_.count(c.handle & 0x00FFFFFFu)) {
+        drawPopupControlBody(c);
+    } else if (c.procID == 16) {
         int maxS = std::max(0, static_cast<int>(c.maxVal) - static_cast<int>(c.minVal));
         int pos  = std::clamp(static_cast<int>(c.value) - static_cast<int>(c.minVal), 0, maxS);
         if (c.rect.width() > c.rect.height()) {
@@ -18852,7 +18977,8 @@ void Toolbox::refreshStdFileEntries() {
         if (!n) continue;
         if (n->isDir) {
             dirs.push_back({n->id, n->name, true, 0});
-        } else if (n->id != vfs_.appNodeID() && n->id != MacVFS::SYS_FILE_NODE_ID && typeMatches(*n)) {
+        } else if (n->id != vfs_.appNodeID() && n->id != MacVFS::SYS_FILE_NODE_ID && typeMatches(*n) &&
+                   !stdFileFilterHides(*n, stdFile_.fileFilter, stdFile_.yourData, stdFile_.filterYD)) {
             files.push_back({n->id, n->name, false, n->fileType});
         }
     }
@@ -19009,6 +19135,8 @@ void Toolbox::writeStdFileReply(uint32_t replyPtr, bool isPut, bool isStd7, bool
 }
 
 bool Toolbox::handlePack3StdFile() {
+    uint32_t sfFilterP = 0, sfHookP = 0, sfYourData = 0;
+    bool sfYD = false;
     auto peekArgs = [&](int16_t& sel, uint32_t& replyPtr, uint32_t& origNamePtr, uint32_t& promptPtr,
                         int16_t& numTypes, uint32_t& typeListPtr, bool& isPut, bool& isStd7, uint32_t& totalPopBytes) -> bool {
         uint32_t sp = cpu_.a[7];
@@ -19022,6 +19150,7 @@ bool Toolbox::handlePack3StdFile() {
             case 2: // SFGetFile(where:4, prompt:4, fileFilter:4, numTypes:2, typeList:4, dlgHook:4, reply:4) = 26B
                 replyPtr = mem_.read32(sp + 2); typeListPtr = mem_.read32(sp + 10);
                 numTypes = static_cast<int16_t>(mem_.read16(sp + 14)); promptPtr = mem_.read32(sp + 20);
+                sfFilterP = mem_.read32(sp + 16) & 0x00FFFFFFu;
                 totalPopBytes = 28; return true;
             case 3: // SFPPutFile(where:4, prompt:4, origName:4, dlgHook:4, reply:4, dlgID:2, filterProc:4) = 26B
                 replyPtr = mem_.read32(sp + 8); origNamePtr = mem_.read32(sp + 16); promptPtr = mem_.read32(sp + 20);
@@ -19029,6 +19158,7 @@ bool Toolbox::handlePack3StdFile() {
             case 4: // SFPGetFile(where:4, prompt:4, fileFilter:4, numTypes:2, typeList:4, dlgHook:4, reply:4, dlgID:2, filterProc:4) = 32B
                 replyPtr = mem_.read32(sp + 8); typeListPtr = mem_.read32(sp + 16);
                 numTypes = static_cast<int16_t>(mem_.read16(sp + 20)); promptPtr = mem_.read32(sp + 26);
+                sfFilterP = mem_.read32(sp + 22) & 0x00FFFFFFu;
                 totalPopBytes = 34; return true;
             case 5: // StandardPutFile(prompt:4, defaultName:4, reply:4) = 12B
                 replyPtr = mem_.read32(sp + 2); origNamePtr = mem_.read32(sp + 6); promptPtr = mem_.read32(sp + 10);
@@ -19036,7 +19166,19 @@ bool Toolbox::handlePack3StdFile() {
             case 6: // StandardGetFile(fileFilter:4, numTypes:2, typeList:4, reply:4) = 14B
                 replyPtr = mem_.read32(sp + 2); typeListPtr = mem_.read32(sp + 6);
                 numTypes = static_cast<int16_t>(mem_.read16(sp + 10));
+                sfFilterP = mem_.read32(sp + 12) & 0x00FFFFFFu;
                 isStd7 = true; totalPopBytes = 16; return true;
+            case 7: // CustomPutFile(prompt:4, defaultName:4, reply:4, dlgID:2, where:4, dlgHook:4, filterProc:4,
+                    //               activeList:4, activateProc:4, yourDataPtr:4) = 38B
+                sfYourData = mem_.read32(sp + 2); sfHookP = mem_.read32(sp + 18) & 0x00FFFFFFu; sfYD = true;
+                replyPtr = mem_.read32(sp + 28); origNamePtr = mem_.read32(sp + 32); promptPtr = mem_.read32(sp + 36);
+                isPut = true; isStd7 = true; totalPopBytes = 40; return true;
+            case 8: // CustomGetFile(fileFilter:4, numTypes:2, typeList:4, reply:4, dlgID:2, where:4, dlgHook:4,
+                    //               filterProc:4, activeList:4, activateProc:4, yourDataPtr:4) = 40B
+                sfYourData = mem_.read32(sp + 2); sfHookP = mem_.read32(sp + 18) & 0x00FFFFFFu; sfYD = true;
+                replyPtr = mem_.read32(sp + 28); typeListPtr = mem_.read32(sp + 32);
+                numTypes = static_cast<int16_t>(mem_.read16(sp + 36)); sfFilterP = mem_.read32(sp + 38) & 0x00FFFFFFu;
+                isStd7 = true; totalPopBytes = 42; return true;
             default:
                 return false;
         }
@@ -19054,6 +19196,12 @@ bool Toolbox::handlePack3StdFile() {
     if (!isInteractiveModal() && !stdFile_.active) {
         cpu_.a[7] += totalPopBytes;
         if (!replyPtr) return true;
+        auto hookLast = [&]() { if (sfHookP && sfYD) callStdFileDlgHook(sfHookP, -2, sfYourData); }; // sfHookLastCall
+        if (sfHookP && sfYD && callStdFileDlgHook(sfHookP, -1, sfYourData) == 2) {                  // sfHookFirstCall
+            writeStdFileReply(replyPtr, isPut, isStd7, false, MacVFS::PREFS_DIR_ID, "", 0);          // -> sfItemCancelButton
+            hookLast();
+            return true;
+        }
         if (isPut) {
             std::string fname = origNamePtr ? mem_.readPString(origNamePtr) : "";
             bool printable = !fname.empty();
@@ -19065,6 +19213,7 @@ bool Toolbox::handlePack3StdFile() {
                 if (fname.size() > 31) fname.resize(31);
             }
             writeStdFileReply(replyPtr, true, isStd7, true, MacVFS::PREFS_DIR_ID, fname, 0);
+            hookLast();
             return true;
         }
 
@@ -19085,6 +19234,7 @@ bool Toolbox::handlePack3StdFile() {
             const MacVFS::VfsNode* n = vfs_.findNodeById(id);
             if (!n || n->isDir || n->id == vfs_.appNodeID()) continue;
             if (!typeMatches(*n)) continue;
+            if (stdFileFilterHides(*n, sfFilterP, sfYourData, sfYD)) continue;
             if (!best) best = n;
             else if (n->userOwned && !best->userOwned) best = n;
             else if (n->userOwned == best->userOwned && n->id > best->id) best = n;
@@ -19094,6 +19244,7 @@ bool Toolbox::handlePack3StdFile() {
         } else {
             writeStdFileReply(replyPtr, false, isStd7, false, MacVFS::PREFS_DIR_ID, "", 0);
         }
+        hookLast();
         return true;
     }
 
@@ -19105,6 +19256,10 @@ bool Toolbox::handlePack3StdFile() {
         stdFile_.isPut = isPut;
         stdFile_.isStd7 = isStd7;
         stdFile_.replyPtr = replyPtr;
+        stdFile_.fileFilter = sfFilterP;
+        stdFile_.dlgHook = sfYD ? sfHookP : 0;
+        stdFile_.yourData = sfYourData;
+        stdFile_.filterYD = sfYD;
         stdFile_.prompt = promptPtr ? mem_.readPString(promptPtr) : "";
         stdFile_.curDirId = MacVFS::PREFS_DIR_ID;
         if (numTypes > 0 && typeListPtr) {
@@ -19133,6 +19288,7 @@ bool Toolbox::handlePack3StdFile() {
             }
         }
         drawStdFileDialog();
+        if (stdFile_.dlgHook && callStdFileDlgHook(stdFile_.dlgHook, -1, stdFile_.yourData) == 2) stdFile_.hookCancel = true;
     }
 
     int sw = static_cast<int>(mem_.screenWidth());
@@ -19274,6 +19430,7 @@ bool Toolbox::handlePack3StdFile() {
         }
     }
 
+    if (stdFile_.hookCancel) { finished = true; accepted = false; }
     if (!finished) {
         if (stdFile_.needsRedraw) drawStdFileDialog();
         cpu_.pc = (cpu_.pc - 2) & 0x00FFFFFFu;
@@ -19286,63 +19443,955 @@ bool Toolbox::handlePack3StdFile() {
     uint32_t finalReply = stdFile_.replyPtr;
     bool finalPut = stdFile_.isPut;
     bool finalStd7 = stdFile_.isStd7;
+    uint32_t finalHook = stdFile_.dlgHook, finalYourData = stdFile_.yourData;
     stdFile_.active = false;
     redrawDesktopAndWindows();
 
     cpu_.a[7] += totalPopBytes;
     writeStdFileReply(finalReply, finalPut, finalStd7, accepted, finalDir, chosenName, chosenType);
+    if (finalHook) callStdFileDlgHook(finalHook, -2, finalYourData);
     return true;
 }
 
+// --- Generic guest Pascal function calls (Standard File hooks, filters, ...) ---
+int32_t Toolbox::callGuestPascalFunction(uint32_t procAddr, const std::vector<std::pair<uint32_t, uint8_t>>& args,
+                                         uint8_t resultBytes, bool* ok) {
+    if (ok) *ok = false;
+    procAddr &= 0x00FFFFFFu;
+    if (procAddr < 0x000400u || procAddr + 2u > RAM_SIZE || mem_.read16(procAddr) == 0 ||
+        !aeFinishTramp_ || aeDepth_ >= 4 || cpu_.halted || cpu_.a[7] < 0x000800u) {
+        return 0;
+    }
+    uint32_t savedD[8], savedA[8];
+    for (int i = 0; i < 8; ++i) { savedD[i] = cpu_.d[i]; savedA[i] = cpu_.a[i]; }
+    uint32_t savedPC = cpu_.pc;
+    uint16_t savedSR = cpu_.sr;
+    bool savedYield = cpu_.yieldRequested;
+    bool savedIdle = idleYieldFrame_;
+    uint32_t savedTrampRet = trampolineReturnPC_;
+    uint32_t savedPort = currentPort_;
+    uint32_t savedCurrentA5 = mem_.read32(lm::CurrentA5);
+    if (cpu_.a[5] == 0 && savedCurrentA5) cpu_.a[5] = savedCurrentA5;
+
+    if (resultBytes == 2) cpu_.push16(0);
+    else if (resultBytes == 4) cpu_.push32(0);
+    for (const auto& a : args) {
+        if (a.second == 2) cpu_.push16(static_cast<uint16_t>(a.first));
+        else cpu_.push32(a.first);
+    }
+    cpu_.push32(aeFinishTramp_); // returns through the 0xAE76 finish trampoline
+    cpu_.pc = procAddr;
+    cpu_.yieldRequested = false;
+    aeDepth_++;
+    bool prevReturned = aeReturned_;
+    aeReturned_ = false;
+    int budget = 500000;
+    while (!aeReturned_ && !cpu_.halted && budget > 0) {
+        int ran = cpu_.run(std::min(budget, 8192));
+        budget -= ran;
+        if (ran == 0) break;
+    }
+    int32_t result = 0;
+    bool returned = aeReturned_;
+    if (returned) {
+        if (resultBytes == 2) result = static_cast<int16_t>(cpu_.pop16());
+        else if (resultBytes == 4) result = static_cast<int32_t>(cpu_.pop32());
+    }
+    aeReturned_ = prevReturned;
+    aeDepth_--;
+    for (int i = 0; i < 8; ++i) { cpu_.d[i] = savedD[i]; cpu_.a[i] = savedA[i]; }
+    cpu_.pc = savedPC;
+    cpu_.sr = savedSR;
+    cpu_.yieldRequested = savedYield;
+    idleYieldFrame_ = savedIdle;
+    trampolineReturnPC_ = savedTrampRet;
+    mem_.write32(lm::CurrentA5, savedCurrentA5);
+    currentPort_ = savedPort;
+    if (qdGlobalsPtr_ && currentPort_) mem_.write32(qdGlobalsPtr_, currentPort_);
+    if (ok) *ok = returned;
+    return result;
+}
+
+bool Toolbox::stdFileFilterHides(const MacVFS::VfsNode& n, uint32_t filter, uint32_t yourData, bool yd) {
+    filter &= 0x00FFFFFFu;
+    if (!filter) return false;
+    // CInfoPBRec (108 bytes) + Str63 name, as PBGetCatInfo would fill it
+    uint32_t pb = mem_.newPtr(108 + 64, true);
+    if (!pb) return false;
+    uint32_t namePtr = pb + 108;
+    mem_.writePString(namePtr, n.name, 63);
+    mem_.write32(pb + 18, namePtr);                                         // ioNamePtr
+    mem_.write16(pb + 22, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));  // ioVRefNum
+    mem_.write8(pb + 30, n.isDir ? 0x10 : 0x00);                            // ioFlAttrib
+    mem_.write32(pb + 32, n.fileType);                                      // ioFlFndrInfo.fdType
+    mem_.write32(pb + 36, n.creator);                                       // ioFlFndrInfo.fdCreator
+    mem_.write32(pb + 48, static_cast<uint32_t>(n.id));                     // ioDirID / ioFlNum
+    mem_.write32(pb + 54, static_cast<uint32_t>(n.dataFork.size()));        // ioFlLgLen
+    mem_.write32(pb + 100, static_cast<uint32_t>(n.parentId));              // ioFlParID
+    std::vector<std::pair<uint32_t, uint8_t>> args = {{pb, 4}};
+    if (yd) args.push_back({yourData, 4});
+    bool ok = false;
+    int32_t r = callGuestPascalFunction(filter, args, 2, &ok);
+    mem_.disposePtr(pb);
+    sfFilterCalls_++;
+    return ok && (r & 0xFF00) != 0; // Boolean TRUE => exclude from the list
+}
+
+int16_t Toolbox::callStdFileDlgHook(uint32_t hook, int16_t item, uint32_t yourData) {
+    hook &= 0x00FFFFFFu;
+    if (!hook) return item;
+    if (!sfHookDialog_) {
+        sfHookDialog_ = mem_.newPtr(170, true); // stand-in DialogRecord for headless hooks
+        if (sfHookDialog_) mem_.write32(sfHookDialog_ + 152, fourCC("stdf")); // refCon = sfMainDialogRefCon
+    }
+    bool ok = false;
+    // Pascal: FUNCTION DlgHookYD(item: INTEGER; theDialog: DialogPtr; yourDataPtr: Ptr): INTEGER
+    int32_t r = callGuestPascalFunction(hook, {{static_cast<uint16_t>(item), 2}, {sfHookDialog_, 4}, {yourData, 4}}, 2, &ok);
+    return ok ? static_cast<int16_t>(r) : item;
+}
+
+// --- System 7 pop-up menu control (CDEF 63) ---
+void Toolbox::initPopupControl(HLEControl& c) {
+    PopupCtlInfo info;
+    info.menuID = c.minVal;       // contrlMin on entry = menu ID
+    info.titleWidth = c.maxVal;   // contrlMax on entry = title width
+    info.titleStyle = static_cast<uint16_t>(c.value); // contrlValue on entry = title style/justification
+    uint32_t h = 0;
+    for (const auto& m : menus_) if (m.menuID == info.menuID) { h = m.handle; break; }
+    if (!h) {
+        h = loadResourceHandle(fourCC("MENU"), info.menuID);
+        HLEMenu m;
+        m.menuID = info.menuID;
+        if (!h) {
+            h = mem_.newHandle(16, true);
+            if (uint32_t mp = h ? mem_.derefHandle(h) : 0) { mem_.write16(mp, static_cast<uint16_t>(info.menuID)); mem_.write32(mp + 10, 0xFFFFFFFFu); }
+        }
+        m.handle = h;
+        uint32_t mp = h ? mem_.derefHandle(h) : 0;
+        uint32_t msz = h ? mem_.getHandleSize(h) : 0;
+        if (mp && msz >= 15) {
+            std::vector<uint8_t> buf(msz);
+            mem_.readBytes(mp, buf.data(), msz);
+            parseMenuBytes(buf.data(), buf.size(), m);
+        } else if (const ResourceEntry* res = findAppResource(fourCC("MENU"), info.menuID); res && res->data.size() >= 15) {
+            parseMenuBytes(res->data.data(), res->data.size(), m);
+        }
+        menus_.push_back(std::move(m));
+    }
+    info.menuH = h & 0x00FFFFFFu;
+    size_t items = 0;
+    for (const auto& m : menus_) if (m.handle == info.menuH) { items = m.items.size(); break; }
+    c.minVal = 1;
+    c.maxVal = static_cast<int16_t>(std::max<size_t>(1, items));
+    c.value = 1;
+    info.dataH = mem_.newHandle(6, true) & 0x00FFFFFFu; // PopupPrivateData { mHandle, mID }
+    if (uint32_t dp = info.dataH ? mem_.derefHandle(info.dataH) : 0) {
+        mem_.write32(dp + 0, info.menuH);
+        mem_.write16(dp + 4, static_cast<uint16_t>(info.menuID));
+    }
+    if (uint32_t p = c.handle ? mem_.derefHandle(c.handle) : 0) mem_.write32(p + 28, info.dataH); // contrlData
+    popupCtls_[c.handle & 0x00FFFFFFu] = info;
+}
+
+MacRect Toolbox::popupBoxRect(const HLEControl& c) const {
+    MacRect box = c.rect;
+    auto it = popupCtls_.find(c.handle & 0x00FFFFFFu);
+    int titleW = (it != popupCtls_.end()) ? std::max<int>(0, it->second.titleWidth) : 0;
+    box.left = static_cast<int16_t>(std::min<int>(c.rect.right - 24, c.rect.left + titleW));
+    box.right = static_cast<int16_t>(c.rect.right - 1);   // room for the drop shadow
+    box.bottom = static_cast<int16_t>(c.rect.bottom - 1);
+    if ((c.procID & 0x0001) == 0 && it != popupCtls_.end()) { // not popupFixedWidth: shrink to the widest item
+        for (const auto& m : menus_) {
+            if (m.handle != it->second.menuH) continue;
+            int widest = 0;
+            for (const auto& item : m.items) widest = std::max(widest, BitmapFonts::stringWidth(FONT_CHICAGO, item.text));
+            box.right = static_cast<int16_t>(std::min<int>(box.right, box.left + widest + 32));
+            break;
+        }
+    }
+    return box;
+}
+
+void Toolbox::drawPopupControlBody(HLEControl& c) {
+    auto it = popupCtls_.find(c.handle & 0x00FFFFFFu);
+    if (it == popupCtls_.end()) return;
+    const HLEMenu* menu = nullptr;
+    for (const auto& m : menus_) if (m.handle == it->second.menuH) { menu = &m; break; }
+    std::string cur;
+    if (menu && c.value >= 1 && static_cast<size_t>(c.value) <= menu->items.size()) cur = menu->items[static_cast<size_t>(c.value - 1)].text;
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txSize = 12;
+    qd_.state().txFace = static_cast<uint8_t>(it->second.titleStyle & 0x7F);
+    qd_.state().txMode = srcOr;
+    MacRect box = popupBoxRect(c);
+    int base = c.rect.top + std::max(12, (c.rect.height() + 9) / 2);
+    qd_.fillRect(c.rect, QuickDraw::PAT_WHITE);
+    if (!c.title.empty() && it->second.titleWidth > 0) { // title (popupTitleLeftJust / Center / Right)
+        int tw = BitmapFonts::stringWidth(FONT_CHICAGO, c.title);
+        int16_t just = static_cast<int16_t>(it->second.titleStyle >> 8);
+        int tx = c.rect.left + 2;
+        if (just == 1) tx = c.rect.left + std::max(0, (it->second.titleWidth - tw) / 2);
+        else if (just == -1) tx = c.rect.left + std::max(0, it->second.titleWidth - tw - 4);
+        qd_.drawStringAt(static_cast<int16_t>(tx), static_cast<int16_t>(base), c.title);
+    }
+    qd_.state().txFace = 0;
+    qd_.frameRect(box);
+    qd_.fillRect({static_cast<int16_t>(box.top + 2), box.right, static_cast<int16_t>(box.bottom + 1), static_cast<int16_t>(box.right + 1)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect({box.bottom, static_cast<int16_t>(box.left + 2), static_cast<int16_t>(box.bottom + 1), static_cast<int16_t>(box.right + 1)}, QuickDraw::PAT_BLACK);
+    // Current item, clipped before the arrow
+    int maxTextW = std::max(0, box.width() - 30);
+    while (!cur.empty() && BitmapFonts::stringWidth(FONT_CHICAGO, cur) > maxTextW) cur.pop_back();
+    if (!cur.empty()) qd_.drawStringAt(static_cast<int16_t>(box.left + 8), static_cast<int16_t>(base), cur);
+    // Downward-pointing triangle
+    int tx = box.right - 18;
+    int ty = box.top + (box.height() - 6) / 2;
+    for (int row = 0; row < 6; ++row) {
+        qd_.fillRect({static_cast<int16_t>(ty + row), static_cast<int16_t>(tx + row), static_cast<int16_t>(ty + row + 1),
+                      static_cast<int16_t>(tx + 11 - row)}, QuickDraw::PAT_BLACK);
+    }
+    if (c.hilite == 1) qd_.invertRect({static_cast<int16_t>(box.top + 1), static_cast<int16_t>(box.left + 1),
+                                       static_cast<int16_t>(box.bottom - 1), static_cast<int16_t>(box.right - 1)});
+    if (c.hilite == 255) { // inactive: gray out
+        static const Pattern kGray = {0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55};
+        qd_.state().penMode = patBic;
+        qd_.fillRect(c.rect, kGray);
+        qd_.state().penMode = patCopy;
+    }
+}
+
+bool Toolbox::trackPopupControlFrame() {
+    bool done = !mouseBtnDown_;
+    while (!events_.empty()) {
+        MacEvent ev = events_.front();
+        if (ev.what == MacEventWhat::mouseUp) {
+            events_.pop_front();
+            mousePos_ = ev.where;
+            mouseBtnDown_ = false;
+            done = true;
+            break;
+        } else if (ev.what == MacEventWhat::nullEvent) {
+            events_.pop_front();
+        } else {
+            break;
+        }
+    }
+    PopupCtlTrack& t = popupCtlTrack_;
+    int16_t hi = 0;
+    if (t.menuIdx < menus_.size()) {
+        const HLEMenu& m = menus_[t.menuIdx];
+        if (t.menuRect.contains(mousePos_.h, mousePos_.v) && (m.enableFlags & 1u)) {
+            int i = (mousePos_.v - t.menuRect.top - 1) / 16;
+            if (i >= 0 && static_cast<size_t>(i) < m.items.size() && m.items[static_cast<size_t>(i)].enabled &&
+                !m.items[static_cast<size_t>(i)].isSeparator) {
+                hi = static_cast<int16_t>(i + 1);
+            }
+        }
+        if (hi != t.hiItem) {
+            drawStandardMenuBox(m, t.menuRect, hi);
+            t.hiItem = hi;
+        }
+    }
+    if (!done) {
+        cpu_.pc = (cpu_.pc - 2) & 0x00FFFFFFu;
+        idleYieldFrame_ = true;
+        cpu_.requestYield();
+        return true;
+    }
+    restoreMenuPixels(false);
+    int16_t part = 0;
+    for (auto& c : controls_) {
+        if (c.handle != t.ctlH) continue;
+        if (hi > 0) { c.value = hi; part = 1; }
+        c.hilite = 0;
+        syncControlRecordToRam(c);
+        drawControl(c);
+        break;
+    }
+    popupCtlTrack_ = {};
+    cpu_.pop32(); cpu_.pop32(); cpu_.pop32();
+    mem_.write16(cpu_.a[7], static_cast<uint16_t>(part));
+    return true;
+}
+
+// --- Styled TextEdit helpers ---
+Toolbox::TEStyleEntry Toolbox::teStyleAt(uint32_t hTE, size_t off) const {
+    auto it = teStyles_.find(hTE & 0x00FFFFFFu);
+    if (it == teStyles_.end()) {
+        TEStyleEntry s;
+        if (uint32_t te = hTE ? mem_.derefHandle(hTE & 0x00FFFFFFu) : 0) {
+            s.font = static_cast<int16_t>(mem_.read16(te + 74));
+            s.face = mem_.read8(te + 76);
+            int16_t sz = static_cast<int16_t>(mem_.read16(te + 80));
+            s.size = sz > 0 ? sz : 12;
+        }
+        return s;
+    }
+    const auto& st = it->second;
+    if (st.chars.empty()) return st.hasNullStyle ? st.nullStyle : st.base;
+    return st.chars[std::min(off, st.chars.size() - 1)];
+}
+
+void Toolbox::teStyleMetrics(const TEStyleEntry& s, int16_t& height, int16_t& ascent) const {
+    int16_t asc = 0, desc = 0, widMax = 0, lead = 0;
+    computeFontInfo(s.font, s.size, s.face, asc, desc, widMax, lead);
+    ascent = asc;
+    height = static_cast<int16_t>(asc + desc + lead);
+}
+
+int Toolbox::teOffsetX(uint32_t hTE, const std::string& text, const TELine& ln, size_t off) const {
+    off = std::clamp(off, ln.start, std::max(ln.start, ln.end));
+    if (!teIsStyled(hTE)) {
+        uint32_t te = mem_.derefHandle(hTE & 0x00FFFFFFu);
+        int16_t font = te ? static_cast<int16_t>(mem_.read16(te + 74)) : 0;
+        return BitmapFonts::stringWidth(font, text.substr(ln.start, off - ln.start));
+    }
+    int x = 0;
+    for (size_t i = ln.start; i < off && i < text.size(); ++i) {
+        TEStyleEntry s = teStyleAt(hTE, i);
+        x += measureCharWidth(s.font, s.size, s.face, static_cast<uint8_t>(text[i]));
+    }
+    return x;
+}
+
+std::vector<Toolbox::TELine> Toolbox::teLayoutLinesStyled(uint32_t hTE, const std::string& text) const {
+    std::vector<TELine> lines;
+    uint32_t te = hTE ? mem_.derefHandle(hTE & 0x00FFFFFFu) : 0;
+    if (!te) return lines;
+    MacRect dest = mem_.readRect(te + 0);
+    int maxW = std::max(16, dest.width());
+    int16_t curY = dest.top;
+    auto finish = [&](size_t start, size_t end) {
+        TELine ln{start, end, curY, 0, 0};
+        size_t last = std::max(end, start + 1);
+        for (size_t i = start; i < last; ++i) {
+            int16_t h = 0, a = 0;
+            teStyleMetrics(teStyleAt(hTE, std::min(i, text.empty() ? 0 : text.size())), h, a);
+            ln.height = std::max(ln.height, h);
+            ln.ascent = std::max(ln.ascent, a);
+            if (i >= text.size()) break;
+        }
+        lines.push_back(ln);
+        curY = static_cast<int16_t>(curY + ln.height);
+    };
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t start = pos, end = start, lastSp = std::string::npos;
+        int w = 0;
+        while (end < text.size() && text[end] != '\r' && text[end] != '\n') {
+            TEStyleEntry s = teStyleAt(hTE, end);
+            int cw = measureCharWidth(s.font, s.size, s.face, static_cast<uint8_t>(text[end]));
+            if (text[end] != ' ' && w + cw > maxW && end > start) {
+                if (lastSp != std::string::npos && lastSp > start) end = lastSp;
+                break;
+            }
+            if (text[end] == ' ') lastSp = end;
+            w += cw;
+            ++end;
+        }
+        finish(start, end);
+        if (end >= text.size()) break;
+        if (text[end] == '\r' || text[end] == '\n') {
+            pos = end + 1;
+            if (pos == text.size()) { finish(pos, pos); break; }
+        } else {
+            pos = (text[end] == ' ') ? (end + 1) : end;
+        }
+    }
+    if (lines.empty()) finish(0, 0);
+    return lines;
+}
+
+void Toolbox::teDrawStyledLines(uint32_t hTE, const std::string& text, const std::vector<TELine>& lines,
+                                const MacRect& dest, int16_t just, size_t selStart, size_t selEnd, bool active) {
+    GrafState base = qd_.state();
+    for (const auto& ln : lines) {
+        int lw = teOffsetX(hTE, text, ln, ln.end);
+        int x0 = dest.left;
+        if (just == 1) x0 = dest.left + std::max(0, (dest.width() - lw) / 2);
+        else if (just == -1) x0 = dest.right - lw;
+        int16_t lh = ln.height > 0 ? ln.height : 14;
+        int16_t asc = ln.ascent > 0 ? ln.ascent : 11;
+        bool hasSel = selEnd > selStart && selEnd > ln.start && (selStart < ln.end || (selStart == ln.end && selEnd > ln.end));
+        MacRect selR{};
+        if (hasSel) {
+            int sx0 = x0 + teOffsetX(hTE, text, ln, std::max(selStart, ln.start));
+            int sx1 = x0 + teOffsetX(hTE, text, ln, std::min(selEnd, ln.end));
+            if (selEnd > ln.end) sx1 = std::max(sx1 + 4, static_cast<int>(dest.right));
+            selR = {ln.yTop, static_cast<int16_t>(sx0), static_cast<int16_t>(ln.yTop + lh), static_cast<int16_t>(sx1)};
+            if (qd_.colorMode() && !selR.empty()) qd_.fillRectRGB(selR, {176, 210, 255});
+        }
+        // Draw each style run with its own font / face / size / colour on a shared baseline
+        int x = x0;
+        size_t i = ln.start;
+        while (i < ln.end && i < text.size()) {
+            TEStyleEntry s = teStyleAt(hTE, i);
+            size_t j = i + 1;
+            while (j < ln.end && j < text.size() && teStyleAt(hTE, j) == s) ++j;
+            std::string run = text.substr(i, j - i);
+            qd_.state().txFont = s.font;
+            qd_.state().txFace = s.face;
+            qd_.state().txSize = s.size;
+            qd_.state().txMode = srcOr;
+            qd_.setForeColor({static_cast<uint8_t>(s.r >> 8), static_cast<uint8_t>(s.g >> 8), static_cast<uint8_t>(s.b >> 8)});
+            qd_.drawStringAt(static_cast<int16_t>(x), static_cast<int16_t>(ln.yTop + asc), run);
+            for (char c : run) x += measureCharWidth(s.font, s.size, s.face, static_cast<uint8_t>(c));
+            i = j;
+        }
+        qd_.state() = base;
+        qd_.setForeColor({0, 0, 0});
+        if (hasSel && !qd_.colorMode() && !selR.empty()) {
+            qd_.invertRect(selR);
+        } else if (selStart == selEnd && active && selStart >= ln.start && selStart <= ln.end) {
+            int cx = x0 + teOffsetX(hTE, text, ln, selStart);
+            qd_.moveTo(static_cast<int16_t>(cx), ln.yTop);
+            qd_.lineTo(static_cast<int16_t>(cx), static_cast<int16_t>(ln.yTop + lh - 1));
+        }
+    }
+}
+
+void Toolbox::teStyleSyncText(uint32_t hTE, const std::string& newText) {
+    auto it = teStyles_.find(hTE & 0x00FFFFFFu);
+    if (it == teStyles_.end()) return;
+    TEStyleState& st = it->second;
+    const std::string& old = st.lastText;
+    if (st.chars.size() != old.size()) st.chars.resize(old.size(), st.base);
+    size_t oldLen = old.size(), newLen = newText.size();
+    size_t a = 0, removed = 0;
+    bool found = false;
+    // Prefer the TERec selection (callers replace [selStart, selEnd) before updating it)
+    if (uint32_t te = mem_.derefHandle(hTE & 0x00FFFFFFu)) {
+        size_t s0 = mem_.read16(te + 32), s1 = mem_.read16(te + 34);
+        if (s0 > s1) std::swap(s0, s1);
+        if (s1 <= oldLen && newLen + (s1 - s0) >= oldLen) {
+            size_t ins = newLen + (s1 - s0) - oldLen;
+            if (old.compare(0, s0, newText, 0, s0) == 0 &&
+                old.compare(s1, std::string::npos, newText, s0 + ins, std::string::npos) == 0) {
+                a = s0; removed = s1 - s0; found = true;
+            }
+        }
+    }
+    if (!found) { // common prefix / suffix diff
+        while (a < oldLen && a < newLen && old[a] == newText[a]) ++a;
+        size_t s = 0;
+        while (s < oldLen - a && s < newLen - a && old[oldLen - 1 - s] == newText[newLen - 1 - s]) ++s;
+        removed = oldLen - a - s;
+    }
+    size_t inserted = newLen + removed - oldLen;
+    TEStyleEntry insStyle = st.hasNullStyle ? st.nullStyle
+                          : (a > 0 ? st.chars[a - 1] : (!st.chars.empty() ? st.chars[0] : st.base));
+    st.chars.erase(st.chars.begin() + static_cast<ptrdiff_t>(a), st.chars.begin() + static_cast<ptrdiff_t>(a + removed));
+    st.chars.insert(st.chars.begin() + static_cast<ptrdiff_t>(a), inserted, insStyle);
+    if (inserted > 0) st.hasNullStyle = false;
+    if (st.chars.empty()) st.base = insStyle;
+    st.lastText = newText;
+}
+
+void Toolbox::teStyleWriteGuest(uint32_t hTE) {
+    hTE &= 0x00FFFFFFu;
+    auto it = teStyles_.find(hTE);
+    if (it == teStyles_.end()) return;
+    std::string text = it->second.lastText;
+    auto lines = teLayoutLinesStyled(hTE, text);
+    it = teStyles_.find(hTE);
+    TEStyleState& st = it->second;
+    // Compress per-character styles into runs + a unique style table
+    std::vector<TEStyleEntry> table;
+    std::vector<int> counts;
+    std::vector<std::pair<int16_t, int16_t>> runs;
+    auto styleIndex = [&](const TEStyleEntry& s) -> int16_t {
+        for (size_t k = 0; k < table.size(); ++k) if (table[k] == s) return static_cast<int16_t>(k);
+        table.push_back(s);
+        counts.push_back(0);
+        return static_cast<int16_t>(table.size() - 1);
+    };
+    if (st.chars.empty()) {
+        runs.emplace_back(0, styleIndex(st.base));
+        counts[0]++;
+    } else {
+        for (size_t i = 0; i < st.chars.size(); ++i) {
+            if (i == 0 || !(st.chars[i] == st.chars[i - 1])) {
+                int16_t idx = styleIndex(st.chars[i]);
+                runs.emplace_back(static_cast<int16_t>(i), idx);
+                counts[static_cast<size_t>(idx)]++;
+            }
+        }
+    }
+    auto ensure = [&](uint32_t& h, uint32_t size) {
+        if (!h) h = mem_.newHandle(size, true) & 0x00FFFFFFu;
+        else mem_.setHandleSize(h, size);
+    };
+    uint32_t styleH = st.styleH, styleTabH = st.styleTabH, lhTabH = st.lhTabH, nullStH = st.nullStH, nullScrapH = st.nullScrapH;
+    int32_t refCon = 0;
+    if (styleH) if (uint32_t p = mem_.derefHandle(styleH)) refCon = static_cast<int32_t>(mem_.read32(p + 12));
+    ensure(styleH, static_cast<uint32_t>(16 + 4 * (runs.size() + 1)));
+    ensure(styleTabH, static_cast<uint32_t>(20 * table.size()));
+    ensure(lhTabH, static_cast<uint32_t>(4 * (lines.size() + 1)));
+    ensure(nullStH, 8);
+    ensure(nullScrapH, 22);
+    auto writeST = [&](uint32_t p, const TEStyleEntry& s, int16_t h, int16_t a) {
+        mem_.write16(p + 0, static_cast<uint16_t>(h));
+        mem_.write16(p + 2, static_cast<uint16_t>(a));
+        mem_.write16(p + 4, static_cast<uint16_t>(s.font));
+        mem_.write16(p + 6, static_cast<uint16_t>(s.face << 8));
+        mem_.write16(p + 8, static_cast<uint16_t>(s.size));
+        mem_.write16(p + 10, s.r); mem_.write16(p + 12, s.g); mem_.write16(p + 14, s.b);
+    };
+    if (uint32_t p = mem_.derefHandle(styleTabH)) {
+        for (size_t k = 0; k < table.size(); ++k) {
+            int16_t h = 0, a = 0;
+            teStyleMetrics(table[k], h, a);
+            mem_.write16(p + static_cast<uint32_t>(20 * k), static_cast<uint16_t>(counts[k])); // stCount
+            writeST(p + static_cast<uint32_t>(20 * k) + 2, table[k], h, a);
+        }
+    }
+    if (uint32_t p = mem_.derefHandle(lhTabH)) {
+        for (size_t k = 0; k < lines.size(); ++k) {
+            mem_.write16(p + static_cast<uint32_t>(4 * k), static_cast<uint16_t>(lines[k].height));
+            mem_.write16(p + static_cast<uint32_t>(4 * k + 2), static_cast<uint16_t>(lines[k].ascent));
+        }
+    }
+    if (uint32_t p = mem_.derefHandle(nullScrapH)) {
+        TEStyleEntry ns = st.hasNullStyle ? st.nullStyle : st.base;
+        int16_t h = 0, a = 0;
+        teStyleMetrics(ns, h, a);
+        mem_.write16(p + 0, 1);  // scrpNStyles
+        mem_.write32(p + 2, 0);  // scrpStartChar
+        writeST(p + 6, ns, h, a);
+    }
+    if (uint32_t p = mem_.derefHandle(nullStH)) { mem_.write32(p + 0, 0); mem_.write32(p + 4, nullScrapH); }
+    if (uint32_t p = mem_.derefHandle(styleH)) {
+        mem_.write16(p + 0, static_cast<uint16_t>(runs.size()));
+        mem_.write16(p + 2, static_cast<uint16_t>(table.size()));
+        mem_.write32(p + 4, styleTabH);
+        mem_.write32(p + 8, lhTabH);
+        mem_.write32(p + 12, static_cast<uint32_t>(refCon));
+        mem_.write32(p + 16, nullStH);
+        for (size_t k = 0; k < runs.size(); ++k) {
+            mem_.write16(p + 20 + static_cast<uint32_t>(4 * k), static_cast<uint16_t>(runs[k].first));
+            mem_.write16(p + 22 + static_cast<uint32_t>(4 * k), static_cast<uint16_t>(runs[k].second));
+        }
+        mem_.write16(p + 20 + static_cast<uint32_t>(4 * runs.size()), static_cast<uint16_t>(text.size() + 1)); // dummy run
+        mem_.write16(p + 22 + static_cast<uint32_t>(4 * runs.size()), 0);
+    }
+    it = teStyles_.find(hTE);
+    if (it == teStyles_.end()) return;
+    it->second.styleH = styleH; it->second.styleTabH = styleTabH; it->second.lhTabH = lhTabH;
+    it->second.nullStH = nullStH; it->second.nullScrapH = nullScrapH;
+    if (uint32_t te = mem_.derefHandle(hTE)) {
+        mem_.write32(te + 74, styleH);                  // txFont/txFace hold the TEStyleHandle
+        mem_.write16(te + 80, static_cast<uint16_t>(-1)); // txSize = -1 => styled record
+        mem_.write16(te + 24, static_cast<uint16_t>(-1)); // lineHeight = -1 (variable)
+        mem_.write16(te + 26, static_cast<uint16_t>(-1)); // fontAscent = -1 (variable)
+    }
+}
+
+void Toolbox::teStyleReadGuest(uint32_t hTE, uint32_t styleH) {
+    auto it = teStyles_.find(hTE & 0x00FFFFFFu);
+    uint32_t p = styleH ? mem_.derefHandle(styleH & 0x00FFFFFFu) : 0;
+    if (it == teStyles_.end() || !p) return;
+    TEStyleState& st = it->second;
+    uint16_t nRuns = mem_.read16(p + 0), nStyles = mem_.read16(p + 2);
+    uint32_t tab = mem_.derefHandle(mem_.read32(p + 4) & 0x00FFFFFFu);
+    if (!tab || nRuns == 0 || nRuns > 8000 || nStyles > 1777) return;
+    auto readST = [&](uint32_t q) {
+        TEStyleEntry s;
+        s.font = static_cast<int16_t>(mem_.read16(q + 4));
+        s.face = static_cast<uint8_t>(mem_.read16(q + 6) >> 8);
+        s.size = static_cast<int16_t>(mem_.read16(q + 8));
+        s.r = mem_.read16(q + 10); s.g = mem_.read16(q + 12); s.b = mem_.read16(q + 14);
+        return s;
+    };
+    size_t len = st.lastText.size();
+    st.chars.assign(len, st.base);
+    for (uint16_t k = 0; k < nRuns; ++k) {
+        size_t s0 = mem_.read16(p + 20 + 4u * k);
+        size_t s1 = (k + 1 < nRuns) ? mem_.read16(p + 20 + 4u * (k + 1)) : len;
+        uint16_t idx = mem_.read16(p + 22 + 4u * k);
+        if (idx >= nStyles) continue;
+        TEStyleEntry s = readST(tab + 20u * idx + 2u);
+        if (k == 0) st.base = s;
+        for (size_t i = s0; i < std::min(s1, len); ++i) st.chars[i] = s;
+    }
+    st.styleH = styleH & 0x00FFFFFFu;
+}
+
+void Toolbox::teCaptureStyleScrap(uint32_t hTE, size_t a, size_t b) {
+    teStyleScrap_.clear();
+    teStyleScrapText_.clear();
+    if (!teIsStyled(hTE) || b <= a) return;
+    std::string text = teReadText(hTE);
+    b = std::min(b, text.size());
+    for (size_t i = a; i < b; ++i) teStyleScrap_.push_back(teStyleAt(hTE, i));
+    teStyleScrapText_ = text.substr(a, b - a);
+}
+
+void Toolbox::teDisposeStyles(uint32_t hTE) {
+    auto it = teStyles_.find(hTE & 0x00FFFFFFu);
+    if (it == teStyles_.end()) return;
+    for (uint32_t h : {it->second.styleH, it->second.styleTabH, it->second.lhTabH, it->second.nullStH, it->second.nullScrapH}) {
+        if (h) mem_.disposeHandle(h);
+    }
+    teStyles_.erase(it);
+}
+
 bool Toolbox::handleTEDispatch() {
+    // _TEDispatch (0xA83D): selector word on top of the stack (TextEdit.h)
     int16_t sel = static_cast<int16_t>(cpu_.pop16());
+    constexpr uint16_t doFont = 1, doFace = 2, doSize = 4, doColor = 8, addSize = 16, doToggle = 32;
+    auto readTextStyle = [&](uint32_t p) {
+        TEStyleEntry s;
+        if (!p || p + 12u > RAM_SIZE) return s;
+        s.font = static_cast<int16_t>(mem_.read16(p + 0));
+        s.face = static_cast<uint8_t>(mem_.read16(p + 2) >> 8);
+        s.size = static_cast<int16_t>(mem_.read16(p + 4));
+        s.r = mem_.read16(p + 6); s.g = mem_.read16(p + 8); s.b = mem_.read16(p + 10);
+        return s;
+    };
+    auto writeTextStyle = [&](uint32_t p, const TEStyleEntry& s) {
+        if (!p || p + 12u > RAM_SIZE) return;
+        mem_.write16(p + 0, static_cast<uint16_t>(s.font));
+        mem_.write16(p + 2, static_cast<uint16_t>(s.face << 8));
+        mem_.write16(p + 4, static_cast<uint16_t>(s.size));
+        mem_.write16(p + 6, s.r); mem_.write16(p + 8, s.g); mem_.write16(p + 10, s.b);
+    };
+    auto selection = [&](uint32_t hTE, size_t& a, size_t& b) -> bool {
+        uint32_t te = hTE ? mem_.derefHandle(hTE) : 0;
+        if (!te) return false;
+        size_t len = mem_.read16(te + 60);
+        a = std::min<size_t>(mem_.read16(te + 32), len);
+        b = std::min<size_t>(mem_.read16(te + 34), len);
+        if (a > b) std::swap(a, b);
+        return true;
+    };
+    auto applyMode = [&](TEStyleEntry& s, uint16_t mode, const TEStyleEntry& ns, bool faceContinuous) {
+        if (mode & doFont) s.font = ns.font;
+        if (mode & doFace) {
+            if (mode & doToggle) s.face = faceContinuous ? static_cast<uint8_t>(s.face & ~ns.face) : static_cast<uint8_t>(s.face | ns.face);
+            else s.face = ns.face ? static_cast<uint8_t>(s.face | ns.face) : 0;
+        }
+        if (mode & addSize) s.size = static_cast<int16_t>(std::clamp<int>(s.size + ns.size, 1, 127));
+        else if (mode & doSize) s.size = ns.size;
+        if (mode & doColor) { s.r = ns.r; s.g = ns.g; s.b = ns.b; }
+    };
+    auto refresh = [&](uint32_t hTE, bool redraw) {
+        teStyleWriteGuest(hTE);
+        if (uint32_t te = mem_.derefHandle(hTE)) {
+            auto lines = teLayoutLines(hTE, teReadText(hTE));
+            mem_.write16(te + 94, static_cast<uint16_t>(std::max<size_t>(1, lines.size())));
+        }
+        if (redraw) teDraw(hTE, nullptr);
+    };
+    auto applyScrap = [&](uint32_t hTE, uint32_t scrapH, size_t a, size_t b) {
+        auto it = teStyles_.find(hTE);
+        uint32_t p = scrapH ? mem_.derefHandle(scrapH & 0x00FFFFFFu) : 0;
+        if (it == teStyles_.end() || !p) return;
+        uint16_t n = mem_.read16(p);
+        if (n == 0 || n > 1600) return;
+        for (uint16_t k = 0; k < n; ++k) {
+            uint32_t q = p + 2u + 20u * k;
+            size_t s0 = a + mem_.read32(q);
+            size_t s1 = (k + 1 < n) ? a + mem_.read32(q + 20) : b;
+            TEStyleEntry s;
+            s.font = static_cast<int16_t>(mem_.read16(q + 8));
+            s.face = static_cast<uint8_t>(mem_.read16(q + 10) >> 8);
+            s.size = static_cast<int16_t>(mem_.read16(q + 12));
+            s.r = mem_.read16(q + 14); s.g = mem_.read16(q + 16); s.b = mem_.read16(q + 18);
+            for (size_t i = s0; i < std::min(s1, it->second.chars.size()); ++i) it->second.chars[i] = s;
+        }
+    };
+    auto insertText = [&](uint32_t hTE, const std::string& ins) -> size_t {
+        size_t a = 0, b = 0;
+        if (!selection(hTE, a, b)) return 0;
+        std::string text = teReadText(hTE);
+        text.replace(a, b - a, ins);
+        if (text.size() > 32767u) text.resize(32767u);
+        teWriteText(hTE, text);
+        if (uint32_t te = mem_.derefHandle(hTE)) {
+            uint16_t pos = static_cast<uint16_t>(std::min<size_t>(a + ins.size(), text.size()));
+            mem_.write16(te + 32, pos);
+            mem_.write16(te + 34, pos);
+        }
+        return a;
+    };
+
     switch (sel) {
-        case 0x0009: { // TEGetHeight(endLine:4, startLine:4, hTE:4) -> long(4)
+        case 0x0000: { // TEStylePaste(hTE) (4B)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            std::string clip = getHostClipboardText();
+            if (clip.empty()) clip = teScrapText_;
+            size_t a = insertText(hTE, clip);
+            if (teIsStyled(hTE) && clip == teStyleScrapText_ && teStyleScrap_.size() == clip.size()) {
+                auto& chars = teStyles_[hTE].chars;
+                for (size_t i = 0; i < clip.size() && a + i < chars.size(); ++i) chars[a + i] = teStyleScrap_[i];
+            }
+            refresh(hTE, true);
+            return true;
+        }
+        case 0x0001:   // TESetStyle(mode, newStyle, fRedraw, hTE) (12B)
+        case 0x0002: { // TEReplaceStyle(mode, oldStyle, newStyle, fRedraw, hTE) (16B)
+            uint32_t hTE  = cpu_.pop32() & 0x00FFFFFFu;
+            bool redraw   = (cpu_.pop16() & 0xFF00u) != 0;
+            uint32_t newP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t oldP = (sel == 0x0002) ? (cpu_.pop32() & 0x00FFFFFFu) : 0;
+            uint16_t mode = cpu_.pop16();
+            auto it = teStyles_.find(hTE);
+            size_t a = 0, b = 0;
+            if (it == teStyles_.end() || !selection(hTE, a, b)) return true;
+            TEStyleEntry ns = readTextStyle(newP);
+            TEStyleEntry os = readTextStyle(oldP);
+            auto& st = it->second;
+            if (a == b && sel == 0x0001) { // null selection: style for the next typed characters
+                TEStyleEntry cur = st.hasNullStyle ? st.nullStyle : teStyleAt(hTE, a > 0 ? a - 1 : 0);
+                applyMode(cur, mode, ns, (cur.face & ns.face) == ns.face);
+                st.nullStyle = cur;
+                st.hasNullStyle = true;
+                refresh(hTE, false);
+                return true;
+            }
+            bool faceCont = true;
+            for (size_t i = a; i < b && i < st.chars.size(); ++i) faceCont &= (st.chars[i].face & ns.face) == ns.face;
+            for (size_t i = a; i < b && i < st.chars.size(); ++i) {
+                TEStyleEntry& c = st.chars[i];
+                if (sel == 0x0002) {
+                    bool match = (!(mode & doFont) || c.font == os.font) && (!(mode & doFace) || c.face == os.face) &&
+                                 (!(mode & (doSize | addSize)) || c.size == os.size) &&
+                                 (!(mode & doColor) || (c.r == os.r && c.g == os.g && c.b == os.b));
+                    if (!match) continue;
+                    if (mode & doFace) c.face = ns.face;
+                    applyMode(c, static_cast<uint16_t>(mode & ~doFace & ~doToggle), ns, faceCont);
+                } else {
+                    applyMode(c, mode, ns, faceCont);
+                }
+            }
+            refresh(hTE, redraw);
+            return true;
+        }
+        case 0x0003: { // TEGetStyle(offset, theStyle, lineHeight, fontAscent, hTE) (18B)
+            uint32_t hTE   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t ascP  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t lhP   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t styP  = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t offset = static_cast<int16_t>(cpu_.pop16());
+            std::string text = teReadText(hTE);
+            size_t off = static_cast<size_t>(std::clamp<int>(offset, 0, static_cast<int>(text.size())));
+            TEStyleEntry s = teStyleAt(hTE, off < text.size() ? off : (off > 0 ? off - 1 : 0));
+            writeTextStyle(styP, s);
+            auto lines = teLayoutLines(hTE, text);
+            int16_t lh = 0, asc = 0;
+            for (const auto& ln : lines) {
+                if (off >= ln.start && (off < ln.end || &ln == &lines.back() || ln.start == ln.end)) {
+                    lh = ln.height; asc = ln.ascent;
+                    break;
+                }
+            }
+            if (lh <= 0) teStyleMetrics(s, lh, asc);
+            if (lhP) mem_.write16(lhP, static_cast<uint16_t>(lh));
+            if (ascP) mem_.write16(ascP, static_cast<uint16_t>(asc));
+            return true;
+        }
+        case 0x0004: { // TEGetStyleHandle(hTE) -> TEStyleHandle (4B)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            auto it = teStyles_.find(hTE);
+            mem_.write32(cpu_.a[7], it == teStyles_.end() ? 0u : it->second.styleH);
+            return true;
+        }
+        case 0x0005: { // TESetStyleHandle(theHandle, hTE) (8B)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t h   = cpu_.pop32() & 0x00FFFFFFu;
+            teStyleReadGuest(hTE, h);
+            refresh(hTE, false);
+            return true;
+        }
+        case 0x0006: { // TEGetStyleScrapHandle(hTE) -> StScrpHandle (4B)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            size_t a = 0, b = 0;
+            if (!teIsStyled(hTE) || !selection(hTE, a, b)) { mem_.write32(cpu_.a[7], 0); return true; }
+            std::vector<std::pair<size_t, TEStyleEntry>> runs;
+            if (a == b) runs.emplace_back(0, teStyleAt(hTE, a > 0 ? a - 1 : 0));
+            for (size_t i = a; i < b; ++i) {
+                TEStyleEntry s = teStyleAt(hTE, i);
+                if (runs.empty() || !(runs.back().second == s)) runs.emplace_back(i - a, s);
+            }
+            uint32_t h = mem_.newHandle(static_cast<uint32_t>(2 + 20 * runs.size()), true);
+            if (uint32_t p = h ? mem_.derefHandle(h) : 0) {
+                mem_.write16(p, static_cast<uint16_t>(runs.size()));
+                for (size_t k = 0; k < runs.size(); ++k) {
+                    uint32_t q = p + 2u + 20u * static_cast<uint32_t>(k);
+                    int16_t hgt = 0, asc = 0;
+                    teStyleMetrics(runs[k].second, hgt, asc);
+                    mem_.write32(q + 0, static_cast<uint32_t>(runs[k].first));
+                    mem_.write16(q + 4, static_cast<uint16_t>(hgt));
+                    mem_.write16(q + 6, static_cast<uint16_t>(asc));
+                    writeTextStyle(q + 8, runs[k].second);
+                }
+            }
+            mem_.write32(cpu_.a[7], h);
+            return true;
+        }
+        case 0x0007: { // TEStyleInsert(text, length, hST, hTE) (16B)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t hST = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t len = std::min<uint32_t>(cpu_.pop32(), 32767u);
+            uint32_t ptr = cpu_.pop32() & 0x00FFFFFFu;
+            std::string ins(len, '\0');
+            if (ptr && len && ptr + len <= RAM_SIZE) mem_.readBytes(ptr, ins.data(), len);
+            size_t a = insertText(hTE, ins);
+            if (hST) applyScrap(hTE, hST, a, a + ins.size());
+            if (teIsStyled(hTE)) refresh(hTE, false);
+            teDraw(hTE, nullptr);
+            return true;
+        }
+        case 0x0008: { // TEGetPoint(offset, hTE) -> Point (6B)
+            uint32_t hTE   = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t offset = static_cast<int16_t>(cpu_.pop16());
+            uint32_t te = hTE ? mem_.derefHandle(hTE) : 0;
+            if (!te) { mem_.write32(cpu_.a[7], 0); return true; }
+            std::string text = teReadText(hTE);
+            size_t off = static_cast<size_t>(std::clamp<int>(offset, 0, static_cast<int>(text.size())));
+            auto lines = teLayoutLines(hTE, text);
+            MacRect dest = mem_.readRect(te + 0);
+            int16_t just = static_cast<int16_t>(mem_.read16(te + 58));
+            size_t li = 0;
+            for (size_t k = 0; k < lines.size(); ++k) if (off >= lines[k].start) li = k;
+            const TELine& ln = lines[li];
+            int lw = teOffsetX(hTE, text, ln, ln.end);
+            int x0 = dest.left;
+            if (just == 1) x0 = dest.left + std::max(0, (dest.width() - lw) / 2);
+            else if (just == -1) x0 = dest.right - lw;
+            int16_t lh = ln.height > 0 ? ln.height : static_cast<int16_t>(mem_.read16(te + 24));
+            if (lh <= 0) lh = 14;
+            int16_t h = static_cast<int16_t>(x0 + teOffsetX(hTE, text, ln, off));
+            int16_t v = static_cast<int16_t>(ln.yTop + lh); // bottom of the line (IM: Text 2-89)
+            mem_.write32(cpu_.a[7], (static_cast<uint32_t>(static_cast<uint16_t>(v)) << 16) | static_cast<uint16_t>(h));
+            return true;
+        }
+        case 0x0009: { // TEGetHeight(endLine, startLine, hTE) -> long (12B)
             uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
             int32_t startLine = static_cast<int32_t>(cpu_.pop32());
             int32_t endLine   = static_cast<int32_t>(cpu_.pop32());
-            int32_t lh = 14;
-            if (uint32_t te = hTE ? mem_.derefHandle(hTE) : 0) {
-                int16_t v = static_cast<int16_t>(mem_.read16(te + 24));
-                if (v > 0) lh = v;
-            }
-            int32_t lines = std::max<int32_t>(1, endLine - startLine + 1);
-            mem_.write32(cpu_.a[7], static_cast<uint32_t>(lines * lh));
-            return true;
-        }
-        case 0x000B: { // TEUseStyleScrap(rangeStart:4, rangeEnd:4, newStyles:4, redraw:2, hTE:4) -> void (18B)
-            cpu_.pop32(); // hTE
-            cpu_.pop16(); // redraw
-            cpu_.pop32(); // newStyles
-            cpu_.pop32(); // rangeEnd
-            cpu_.pop32(); // rangeStart
-            return true;
-        }
-        case 0x0007: { // TEStyleInsert(text:4, length:4, hST:4, hTE:4) -> void (16B)
-            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
-            cpu_.pop32(); // hST
-            uint32_t len = cpu_.pop32();
-            uint32_t ptr = cpu_.pop32() & 0x00FFFFFFu;
-            if (uint32_t te = hTE ? mem_.derefHandle(hTE) : 0) {
-                uint32_t safeLen = std::min<uint32_t>(len, 32767u);
-                std::string ins(safeLen, '\0');
-                if (ptr && safeLen > 0 && ptr + safeLen <= RAM_SIZE) mem_.readBytes(ptr, ins.data(), safeLen);
-                std::string text = teReadText(hTE);
-                size_t a = std::min<size_t>(mem_.read16(te + 32), text.size());
-                size_t b = std::min<size_t>(mem_.read16(te + 34), text.size());
-                if (b > a) text.erase(a, b - a);
-                text.insert(a, ins);
-                teWriteText(hTE, text);
-                if (uint32_t te2 = mem_.derefHandle(hTE)) {
-                    mem_.write16(te2 + 32, static_cast<uint16_t>(a + ins.size()));
-                    mem_.write16(te2 + 34, static_cast<uint16_t>(a + ins.size()));
+            uint32_t te = hTE ? mem_.derefHandle(hTE) : 0;
+            int32_t total = 0;
+            if (te) {
+                auto lines = teLayoutLines(hTE, teReadText(hTE));
+                if (startLine > endLine) std::swap(startLine, endLine);
+                int32_t n = static_cast<int32_t>(lines.size());
+                startLine = std::clamp(startLine, 1, std::max(1, n));
+                endLine = std::clamp(endLine, 1, std::max(1, n));
+                int16_t lhDefault = static_cast<int16_t>(mem_.read16(te + 24));
+                if (lhDefault <= 0) lhDefault = 14;
+                for (int32_t k = startLine; k <= endLine && k <= n; ++k) {
+                    int16_t h = lines[static_cast<size_t>(k - 1)].height;
+                    total += (h > 0) ? h : lhDefault;
                 }
-                teDraw(hTE, nullptr);
+            }
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(total));
+            return true;
+        }
+        case 0x000A: { // TEContinuousStyle(VAR mode, VAR aStyle, hTE) -> Boolean (12B)
+            uint32_t hTE   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t styP  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t modeP = cpu_.pop32() & 0x00FFFFFFu;
+            uint16_t mode = modeP ? mem_.read16(modeP) : 0;
+            size_t a = 0, b = 0;
+            selection(hTE, a, b);
+            TEStyleEntry first;
+            auto it = teStyles_.find(hTE);
+            if (a == b) first = (it != teStyles_.end() && it->second.hasNullStyle) ? it->second.nullStyle
+                                                                              : teStyleAt(hTE, a > 0 ? a - 1 : 0);
+            else first = teStyleAt(hTE, a);
+            TEStyleEntry out = first;
+            uint16_t cont = mode;
+            uint8_t faceAnd = first.face;
+            for (size_t i = a + 1; i < b; ++i) {
+                TEStyleEntry s = teStyleAt(hTE, i);
+                if (s.font != first.font) cont = static_cast<uint16_t>(cont & ~doFont);
+                if (s.face != first.face) cont = static_cast<uint16_t>(cont & ~doFace);
+                if (s.size != first.size) cont = static_cast<uint16_t>(cont & ~doSize);
+                if (s.r != first.r || s.g != first.g || s.b != first.b) cont = static_cast<uint16_t>(cont & ~doColor);
+                faceAnd &= s.face;
+            }
+            out.face = faceAnd; // styles common to every character
+            writeTextStyle(styP, out);
+            if (modeP) mem_.write16(modeP, cont);
+            mem_.write16(cpu_.a[7], (cont == mode) ? 0x0100u : 0u);
+            return true;
+        }
+        case 0x000B: { // TEUseStyleScrap(rangeStart, rangeEnd, newStyles, fRedraw, hTE) (18B)
+            uint32_t hTE    = cpu_.pop32() & 0x00FFFFFFu;
+            bool redraw     = (cpu_.pop16() & 0xFF00u) != 0;
+            uint32_t scrapH = cpu_.pop32() & 0x00FFFFFFu;
+            int32_t rEnd    = static_cast<int32_t>(cpu_.pop32());
+            int32_t rStart  = static_cast<int32_t>(cpu_.pop32());
+            if (teIsStyled(hTE) && rEnd > rStart && rStart >= 0) {
+                applyScrap(hTE, scrapH, static_cast<size_t>(rStart), static_cast<size_t>(rEnd));
+                refresh(hTE, redraw);
             }
             return true;
         }
-        case 0x0003: { // TESetStyle(mode:2, newStyle:4, redraw:2, hTE:4) -> void (12B)
-            cpu_.a[7] += 12;
+        case 0x000C: { // TECustomHook(which, VAR addr, hTE) (10B)
+            uint32_t hTE   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t addrP = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t which  = static_cast<int16_t>(cpu_.pop16());
+            auto it = teStyles_.find(hTE);
+            if (it != teStyles_.end() && addrP) {
+                uint32_t prev = it->second.hooks.count(which) ? it->second.hooks[which] : 0;
+                it->second.hooks[which] = mem_.read32(addrP);
+                mem_.write32(addrP, prev);
+            }
+            return true;
+        }
+        case 0x000D: { // TENumStyles(rangeStart, rangeEnd, hTE) -> long (12B)
+            uint32_t hTE   = cpu_.pop32() & 0x00FFFFFFu;
+            int32_t rEnd   = static_cast<int32_t>(cpu_.pop32());
+            int32_t rStart = static_cast<int32_t>(cpu_.pop32());
+            int32_t n = 1;
+            if (teIsStyled(hTE) && rEnd > rStart) {
+                const auto& chars = teStyles_[hTE].chars;
+                size_t e = std::min<size_t>(static_cast<size_t>(rEnd), chars.size());
+                for (size_t i = static_cast<size_t>(std::max(0, rStart)) + 1; i < e; ++i) if (!(chars[i] == chars[i - 1])) n++;
+            }
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(n));
+            return true;
+        }
+        case 0x000E: { // TEFeatureFlag(feature, action, hTE) -> short (8B)
+            uint32_t hTE   = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t action = static_cast<int16_t>(cpu_.pop16());
+            int16_t feat   = static_cast<int16_t>(cpu_.pop16());
+            auto it = teStyles_.find(hTE);
+            uint16_t bit = (feat >= 0 && feat < 16) ? static_cast<uint16_t>(1u << feat) : 0;
+            uint16_t* flags = (it != teStyles_.end()) ? &it->second.features : &teUnstyledFeatures_;
+            int16_t prev = (*flags & bit) ? 1 : 0;
+            if (action == 1) *flags = static_cast<uint16_t>(*flags | bit);       // teBitSet
+            else if (action == 0) *flags = static_cast<uint16_t>(*flags & ~bit); // teBitClear
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(prev));
+            return true;
+        }
+        case 0x000F: { // TEGetHiliteRgn(region, hTE) -> OSErr (8B)
+            uint32_t hTE = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t rgn = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t te = hTE ? mem_.derefHandle(hTE) : 0;
+            size_t a = 0, b = 0;
+            if (!te || !rgn || !selection(hTE, a, b)) { mem_.write16(cpu_.a[7], static_cast<uint16_t>(-50)); return true; }
+            std::vector<QuickDraw::RgnBand> bands;
+            if (b > a) {
+                std::string text = teReadText(hTE);
+                MacRect dest = mem_.readRect(te + 0);
+                for (const auto& ln : teLayoutLines(hTE, text)) {
+                    if (!(b > ln.start && (a < ln.end || (a == ln.end && b > ln.end)))) continue;
+                    int16_t lh = ln.height > 0 ? ln.height : std::max<int16_t>(1, static_cast<int16_t>(mem_.read16(te + 24)));
+                    int x0 = dest.left + teOffsetX(hTE, text, ln, std::max(a, ln.start));
+                    int x1 = dest.left + teOffsetX(hTE, text, ln, std::min(b, ln.end));
+                    if (b > ln.end) x1 = dest.right;
+                    if (x1 <= x0) continue;
+                    QuickDraw::RgnBand band;
+                    band.y0 = ln.yTop;
+                    band.y1 = static_cast<int16_t>(ln.yTop + lh);
+                    band.xs = {static_cast<int16_t>(x0), static_cast<int16_t>(x1)};
+                    bands.push_back(std::move(band));
+                }
+            }
+            qd_.writeRegionHandle(rgn, bands);
+            mem_.write16(cpu_.a[7], 0);
             return true;
         }
         default:
@@ -19368,6 +20417,7 @@ std::string Toolbox::teReadText(uint32_t hTE) const {
 void Toolbox::teWriteText(uint32_t hTE, const std::string& text) {
     uint32_t te = hTE ? mem_.derefHandle(hTE & 0x00FFFFFFu) : 0;
     if (!te) return;
+    if (teIsStyled(hTE)) teStyleSyncText(hTE, text.size() > 32767u ? text.substr(0, 32767u) : text);
     uint32_t txtH = mem_.read32(te + 62) & 0x00FFFFFFu;
     if (!txtH) {
         txtH = mem_.newHandle(0, true);
@@ -19386,9 +20436,11 @@ void Toolbox::teWriteText(uint32_t hTE, const std::string& text) {
             mem_.write16(te + 94, static_cast<uint16_t>(std::max<size_t>(1, lines.size())));
         }
     }
+    if (teIsStyled(hTE)) teStyleWriteGuest(hTE);
 }
 
 std::vector<Toolbox::TELine> Toolbox::teLayoutLines(uint32_t hTE, const std::string& text) const {
+    if (teIsStyled(hTE)) return teLayoutLinesStyled(hTE, text);
     std::vector<TELine> lines;
     uint32_t te = hTE ? mem_.derefHandle(hTE & 0x00FFFFFFu) : 0;
     if (!te) return lines;
@@ -19433,6 +20485,29 @@ std::vector<Toolbox::TELine> Toolbox::teLayoutLines(uint32_t hTE, const std::str
 int16_t Toolbox::tePointToOffset(uint32_t hTE, MacPoint localPt) const {
     uint32_t te = hTE ? mem_.derefHandle(hTE & 0x00FFFFFFu) : 0;
     if (!te) return 0;
+    if (teIsStyled(hTE)) {
+        std::string text = teReadText(hTE);
+        auto lines = teLayoutLinesStyled(hTE, text);
+        if (lines.empty()) return 0;
+        MacRect dest = mem_.readRect(te + 0);
+        int16_t just = static_cast<int16_t>(mem_.read16(te + 58));
+        size_t li = lines.size() - 1;
+        if (localPt.v < lines.front().yTop) li = 0;
+        else for (size_t k = 0; k < lines.size(); ++k) if (localPt.v < lines[k].yTop + lines[k].height) { li = k; break; }
+        const TELine& ln = lines[li];
+        int lw = teOffsetX(hTE, text, ln, ln.end);
+        int x0 = dest.left;
+        if (just == 1) x0 = dest.left + std::max(0, (dest.width() - lw) / 2);
+        else if (just == -1) x0 = dest.right - lw;
+        int relX = localPt.h - x0, prevW = 0;
+        for (size_t i = ln.start; i < ln.end; ++i) {
+            TEStyleEntry s = teStyleAt(hTE, i);
+            int curW = prevW + measureCharWidth(s.font, s.size, s.face, static_cast<uint8_t>(text[i]));
+            if (relX < (prevW + curW) / 2) return static_cast<int16_t>(i);
+            prevW = curW;
+        }
+        return static_cast<int16_t>(ln.end);
+    }
     std::string text = teReadText(hTE);
     auto lines = teLayoutLines(hTE, text);
     if (lines.empty()) return 0;
@@ -19517,6 +20592,13 @@ void Toolbox::teDraw(uint32_t hTE, const MacRect* updateRect) {
         bool active     = (mem_.read16(te + 36) != 0);
         if (selStart > selEnd) std::swap(selStart, selEnd);
 
+        if (teIsStyled(hTE)) {
+            teDrawStyledLines(hTE, text, lines, dest, just, selStart, selEnd, active);
+            mem_.markDisplayDirty();
+            qd_.state() = saved;
+            qd_.setTargetSurface(savedSurf);
+            return;
+        }
         qd_.state().txFont = font;
         qd_.state().txMode = srcOr;
 

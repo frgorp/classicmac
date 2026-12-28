@@ -80,4 +80,46 @@ private:
     void execX2Dec(Memory& mem, uint16_t fmt, uint32_t fmtPtr, uint32_t srcPtr, uint32_t dstPtr);
 };
 
+// Toolbox FixMath: Fixed (16.16), Fract (2.30) and 64-bit Wide arithmetic with the Toolbox rounding
+// (sign-magnitude, half away from zero) and saturation rules (0x7FFFFFFF / 0x80000000 on overflow).
+// The Fixed/Fract routines back the 68k traps (_FixMul 0xA868 ... _FixATan2 0xA818); the Wide routines are
+// linked glue on 68k and InterfaceLib exports on PowerPC, so they are exposed here for both runtimes.
+namespace fixmath {
+struct Wide {
+    int32_t hi = 0;
+    uint32_t lo = 0;
+};
+int64_t wideToInt64(const Wide& w);
+Wide int64ToWide(int64_t v);
+int32_t saturate32(int64_t v);
+int32_t fixMul(int32_t a, int32_t b);
+int32_t fixDiv(int32_t a, int32_t b);
+int32_t fixRatio(int16_t numer, int16_t denom);
+int16_t fixRound(int32_t x);
+int32_t long2Fix(int32_t x);
+int32_t fix2Long(int32_t x);
+int32_t fix2Frac(int32_t x);
+int32_t frac2Fix(int32_t x);
+int32_t fracMul(int32_t a, int32_t b);
+int32_t fracDiv(int32_t a, int32_t b);
+int32_t fracSqrt(int32_t x);
+int32_t fracSin(int32_t fixedRadians);
+int32_t fracCos(int32_t fixedRadians);
+int32_t fixATan2(int32_t x, int32_t y);
+long double fix2X(int32_t x);
+long double frac2X(int32_t x);
+int32_t x2Fix(long double x);
+int32_t x2Frac(long double x);
+void wideAdd(Wide& target, const Wide& source);
+void wideSubtract(Wide& target, const Wide& source);
+void wideNegate(Wide& target);
+int16_t wideCompare(const Wide& a, const Wide& b);
+Wide wideMultiply(int32_t a, int32_t b);
+int32_t wideDivide(const Wide& dividend, int32_t divisor, int32_t* remainder);
+Wide wideWideDivide(const Wide& dividend, int32_t divisor, int32_t* remainder);
+void wideShift(Wide& target, int32_t shift);
+void wideBitShift(Wide& target, int32_t shift);
+uint32_t wideSquareRoot(const Wide& source);
+} // namespace fixmath
+
 } // namespace mac

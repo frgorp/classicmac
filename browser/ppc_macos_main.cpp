@@ -27,6 +27,7 @@
 #include <Scrap.h>
 #include <ToolUtils.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -96,6 +97,7 @@ static inline short FSMakeFSSpec(short vRefNum, long dirID, ConstStr255Param fil
 #include "web_engine.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -108,8 +110,44 @@ enum {
     kMenuGo        = 131,
     kMenuBookmarks = 132,
     kMenuHistory   = 133,
-    kMenuDebug     = 134
+    kMenuDebug     = 134,
+    kMenuWindow    = 135
 };
+
+// Normalize what the user typed into the URL bar: bare hostnames ("wikipedia.org", "localhost:8080/x")
+// get https:// (http:// for localhost / LAN IPs), free text becomes a FrogFind search, and explicit
+// schemes (http, https, about, view-source, data, file, javascript) pass through untouched.
+static std::string normalizeTypedUrl(const std::string& raw) {
+    size_t b = 0, e = raw.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+    std::string s = raw.substr(b, e - b);
+    if (s.empty()) return s;
+    std::string low = s;
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    static const char* kSchemes[] = {"http://", "https://", "about:", "view-source:", "data:", "file:",
+                                     "javascript:", "blob:", "ftp://", "gopher://"};
+    for (const char* sc : kSchemes) {
+        if (low.rfind(sc, 0) == 0) return s;
+    }
+    if (low.rfind("//", 0) == 0) return "https:" + s;
+    bool hasSpace = s.find(' ') != std::string::npos;
+    size_t hostEnd = s.find_first_of("/?#");
+    std::string host = low.substr(0, hostEnd);
+    bool looksLikeHost = !hasSpace && (host.find('.') != std::string::npos || host.rfind("localhost", 0) == 0);
+    if (!looksLikeHost) {
+        std::string q;
+        for (unsigned char c : s) {
+            if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') q.push_back(static_cast<char>(c));
+            else if (c == ' ') q.push_back('+');
+            else { char buf[4]; std::snprintf(buf, sizeof(buf), "%%%02X", c); q += buf; }
+        }
+        return "http://frogfind.com/?q=" + q;
+    }
+    bool lan = host.rfind("localhost", 0) == 0 || host.rfind("127.", 0) == 0 || host.rfind("192.168.", 0) == 0 ||
+               host.rfind("10.", 0) == 0;
+    return (lan ? "http://" : "https://") + s;
+}
 
 static void copyStrToPStr(const std::string& s, Str255 out) {
     size_t n = std::min<size_t>(s.size(), 255);
@@ -144,10 +182,11 @@ struct ClassicMenus {
 };
 
 static ClassicMenus setupClassicMenus() {
-    Str255 tFile, tEdit, tView, tGo, tBook, tHist, tDebug;
+    Str255 tFile, tEdit, tView, tGo, tBook, tHist, tDebug, tWindow;
     copyStrToPStr("File",      tFile);
     copyStrToPStr("Edit",      tEdit);
     copyStrToPStr("View",      tView);
+    copyStrToPStr("Window",    tWindow);
     copyStrToPStr("Go",        tGo);
     copyStrToPStr("Bookmarks", tBook);
     copyStrToPStr("History",   tHist);
@@ -162,7 +201,7 @@ static ClassicMenus setupClassicMenus() {
     InsertMenu(mEdit, 0);
 
     MenuHandle mView = NewMenu(kMenuView, tView);
-    addMenuStr(mView, "Zoom In/=;Zoom Out/-;Actual Size/0;(-;Reader Mode;View Page Source/U;Page Info/I;(-;Prefer Dark Mode");
+    addMenuStr(mView, "Zoom In/=;Zoom Out/-;Actual Size/0;(-;Reader Mode;View Page Source/U;Page Info/I;(-;Prefer Dark Mode;Reload Fresh/E");
     InsertMenu(mView, 0);
 
     MenuHandle mGo = NewMenu(kMenuGo, tGo);
@@ -180,6 +219,10 @@ static ClassicMenus setupClassicMenus() {
     MenuHandle mDebug = NewMenu(kMenuDebug, tDebug);
     addMenuStr(mDebug, "DevTools Console (about:console)/K;Toggle JavaScript;Clear Console;Save Preferences;(-;UA: Classic Mac PPC;UA: Classic Mac 68k");
     InsertMenu(mDebug, 0);
+
+    MenuHandle mWindow = NewMenu(kMenuWindow, tWindow);
+    addMenuStr(mWindow, "Zoom Window/M;Standard Size");
+    InsertMenu(mWindow, 0);
 
     DrawMenuBar();
     return {mBook, mHistory};
@@ -537,6 +580,10 @@ int main() {
         updateLayout();
     };
 
+    bool windowZoomed = false;
+    short unzoomedW = winW;
+    short unzoomedH = winH;
+
     auto syncCurrentTabMeta = [&]() {
         if (activeTab >= 0 && activeTab < static_cast<int>(tabs.size())) {
             tabs[static_cast<size_t>(activeTab)].url = web.currentUrl();
@@ -727,6 +774,10 @@ int main() {
                 web.setPrefersDarkMode(!web.prefersDarkMode());
                 prefs.darkMode = web.prefersDarkMode();
                 saveClassicPrefs(prefs);
+            } else if (item == 10) {
+                // Reload Fresh: drop cached responses so every resource is refetched from the network
+                mac::HttpClient::clearCache();
+                web.reload();
             }
         } else if (menuId == kMenuEdit) {
             if (item == 6) {
@@ -821,6 +872,22 @@ int main() {
                 applyUserAgentByTag(uaShortTag);
                 saveClassicPrefs(prefs);
                 web.reload();
+            }
+        } else if (menuId == kMenuWindow) {
+            if (item == 1) {
+                // Zoom Window: toggle between the user size and the largest size fitting the screen
+                if (!windowZoomed) {
+                    unzoomedW = winW;
+                    unzoomedH = winH;
+                    applyWindowSize(static_cast<short>(emuQd.screenWidth() - 8), static_cast<short>(emuQd.screenHeight() - 44));
+                    windowZoomed = true;
+                } else {
+                    applyWindowSize(unzoomedW, unzoomedH);
+                    windowZoomed = false;
+                }
+            } else if (item == 2) {
+                applyWindowSize(720, 520);
+                windowZoomed = false;
             }
         }
         HiliteMenu(0);
@@ -1020,7 +1087,9 @@ int main() {
                                     std::string target(*h, static_cast<size_t>((*teUrl)->teLength));
                                     TEDeactivate(teUrl);
                                     urlActive = false;
-                                    web.navigate(target, true);
+                                    target = normalizeTypedUrl(target);
+                                    if (!target.empty()) web.navigate(target, true);
+                                    syncUrlBar();
                                 }
                                 needRedraw = true;
                             }
@@ -1240,7 +1309,9 @@ int main() {
                             std::string target(*h, static_cast<size_t>((*teUrl)->teLength));
                             TEDeactivate(teUrl);
                             urlActive = false;
-                            web.navigate(target, true);
+                            target = normalizeTypedUrl(target);
+                            if (!target.empty()) web.navigate(target, true);
+                            syncUrlBar();
                         } else {
                             TEKey(ch, teUrl);
                         }

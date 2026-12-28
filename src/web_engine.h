@@ -69,6 +69,7 @@ public:
     bool updateTextSelection(int vx, int vy);
     void endTextSelection();
     bool isSelectingText() const;
+    bool isDragging() const { return dragActive_; }  // HTML5 drag session in progress
     bool hasTextSelection() const;
     void clearTextSelection();
     void selectAllText();
@@ -212,6 +213,20 @@ private:
     int contentHeight_ = 0;
     bool jsEnabled_ = true;
     bool prefersDark_ = false;
+
+    // HTML5 Drag & Drop pointer session (armed on press over draggable="true", active after 4px)
+    bool dragPending_ = false;
+    bool dragActive_ = false;
+    bool dragDropAllowed_ = false;
+    int dragStartX_ = 0, dragStartY_ = 0, dragLastX_ = 0, dragLastY_ = 0;
+    std::vector<std::string> dragSrcPath_;
+    std::vector<std::string> dragOverPath_;
+    bool maybeBeginDrag(int vx, int vy);
+    bool dragPointerMove(int vx, int vy);
+    bool dragPointerUp();
+    std::vector<std::string> dndPathAt(int vx, int vy) const;
+    std::string dispatchDnd(const char* phase, const std::vector<std::string>& path, int vx, int vy);
+    void syncDndMutations();
     bool jsFallbackActive_ = false;
     std::vector<std::string> jsConsole_;
     std::vector<ConsoleEntry> consoleEntries_;

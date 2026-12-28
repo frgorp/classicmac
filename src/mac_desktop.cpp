@@ -908,6 +908,9 @@ static std::string formatSizeK(uint32_t bytes, bool isFolder, bool calcFolderSiz
     return formatWithCommas(k) + " K";
 }
 
+// Upgraded Color MacPaint 16-swatch palette (QuickDraw::macColor indices; 0 = white)
+static const int kPaintPalette16[16] = {1, 8, 7, 6, 5, 3, 10, 2, 9, 4, 13, 11, 12, 14, 15, 0};
+
 // Deterministic per-item Finder "Date Modified" (days since Jan 1, 1993 -> spans 1993..1996)
 static int finderModDays(const std::string& name) {
     uint32_t h = 2166136261u;
@@ -1122,6 +1125,13 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     screenSaverFrame_ = 0;
     screenSaverGrace_ = 0;
     idleTicks_ = 0;
+    paintBrushSize_ = 3;
+    renameActive_ = false;
+    renameKind_ = 0;
+    renameIndex_ = -1;
+    renameWinId_ = -1;
+    renameBuffer_.clear();
+    userFolderName_.clear();
     tb_.setImmersiveMode(immersiveMode_);
     ppcTb_.setImmersiveMode(immersiveMode_);
     dragPatternEditor_ = false;
@@ -1379,6 +1389,8 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             return hi ? MacRect{64, 600, 400, 980} : MacRect{28, 100, 336, 480};
         case DeskWinKind::ScreenSaverCP:
             return hi ? MacRect{120, 320, 404, 720} : MacRect{40, 56, 324, 456};
+        case DeskWinKind::FinderFolder:
+            return hi ? MacRect{110, 150, 370, 560} : MacRect{80, 60, 290, 400};
         case DeskWinKind::TextClipping:
             return hi ? MacRect{112, 260, 312, 560} : MacRect{70, 92, 254, 392};
         case DeskWinKind::AudioCDPlayer:
@@ -2384,6 +2396,9 @@ void MacDesktop::render() {
     if (guideCoachTimer_ > 0) {
         renderGuideCoachMark();
     }
+    if (renameActive_) {
+        renderRenameOverlay();
+    }
 
     // 5. Top Menu Bar, open dropdown, cascading submenu, and right-click context menu
     renderMenuBar();
@@ -3234,6 +3249,9 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
         case DeskWinKind::ScreenSaverCP:
             renderScreenSaverCP(w);
             break;
+        case DeskWinKind::FinderFolder:
+            renderUserFolder(w);
+            break;
     }
 
     qd_.resetClip();
@@ -3582,6 +3600,20 @@ void MacDesktop::renderMacPaint(const DeskWindow& w) {
     qd_.drawButton({122, 4, 140, 44}, "Undo", false, false);
     qd_.drawButton({144, 4, 162, 44}, "Clr", false, false);
 
+    // Brush size selector (1px / 3px / 6px) at y = 166..182
+    static const int kSizes[3] = {1, 3, 6};
+    for (int i = 0; i < 3; ++i) {
+        MacRect sr = {166, static_cast<int16_t>(4 + i * 14), 182, static_cast<int16_t>(17 + i * 14)};
+        bool sel = (paintBrushSize_ == kSizes[i]);
+        qd_.fillRect(sr, sel ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+        qd_.frameRect(sr);
+        int cx = sr.left + 6, cy = sr.top + 8;
+        int half = kSizes[i] / 2;
+        MacRect dot = {static_cast<int16_t>(cy - half), static_cast<int16_t>(cx - half),
+                       static_cast<int16_t>(cy - half + kSizes[i]), static_cast<int16_t>(cx - half + kSizes[i])};
+        qd_.fillRect(dot, sel ? QuickDraw::PAT_WHITE : QuickDraw::PAT_BLACK);
+    }
+
     // Canvas frame at (48, 4) size 290x180
     MacRect cv = {4, 48, static_cast<int16_t>(4 + PAINT_H), static_cast<int16_t>(48 + PAINT_W)};
     qd_.frameRect({static_cast<int16_t>(cv.top - 1), static_cast<int16_t>(cv.left - 1),
@@ -3600,24 +3632,23 @@ void MacDesktop::renderMacPaint(const DeskWindow& w) {
         }
     }
 
-    // Bottom palette strip: 12 Classic Mac Colors in Color Mode, or 12 QuickDraw patterns in Mono Mode!
-    static const int kPaintColors[12] = {1, 8, 7, 6, 5, 3, 10, 2, 9, 4, 13, 0};
-    for (int i = 0; i < 12; ++i) {
-        MacRect pr = {189, static_cast<int16_t>(48 + i * 24), 205, static_cast<int16_t>(70 + i * 24)};
+    // Bottom palette strip: 16 Classic Mac Colors in Color Mode, or 16 QuickDraw patterns in Mono Mode!
+    for (int i = 0; i < 16; ++i) {
+        MacRect pr = {189, static_cast<int16_t>(48 + i * 18), 205, static_cast<int16_t>(64 + i * 18)};
         if (qd_.colorMode()) {
-            qd_.fillRectRGB(pr, QuickDraw::macColor(kPaintColors[i]));
+            qd_.fillRectRGB(pr, QuickDraw::macColor(kPaintPalette16[i]));
         } else {
             qd_.fillRect(pr, QuickDraw::pattern(i));
         }
         qd_.frameRect(pr);
-        bool selected = qd_.colorMode() ? (paintColorIdx_ == kPaintColors[i]) : (paintPatIdx_ == i);
+        bool selected = qd_.colorMode() ? (paintColorIdx_ == kPaintPalette16[i]) : (paintPatIdx_ == i);
         if (selected) {
-            qd_.frameRect({static_cast<int16_t>(pr.top - 2), static_cast<int16_t>(pr.left - 2),
-                           static_cast<int16_t>(pr.bottom + 2), static_cast<int16_t>(pr.right + 2)});
+            qd_.frameRect({static_cast<int16_t>(pr.top - 2), static_cast<int16_t>(pr.left - 1),
+                           static_cast<int16_t>(pr.bottom + 2), static_cast<int16_t>(pr.right + 1)});
         }
     }
     // Active color/pattern preview box bottom-left
-    MacRect curP = {186, 6, 206, 42};
+    MacRect curP = {188, 6, 206, 42};
     if (qd_.colorMode()) qd_.fillRectRGB(curP, QuickDraw::macColor(paintColorIdx_));
     else qd_.fillRect(curP, QuickDraw::pattern(paintPatIdx_));
     qd_.frameRect(curP);
@@ -4027,6 +4058,7 @@ void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
     if (vw >= 406) drawBtn(301, 345, "Bkmk", webBookmarksOpen_);
     if (vw >= 436) drawBtn(348, 376, "+Bm", false);
     if (vw >= 470) drawBtn(379, 411, "Hist", webHistoryOpen_);
+    if (vw >= 506) drawBtn(414, 446, "Dark", web.prefersDarkMode());
     drawBtn(vw - 54, vw - 30, "Up");
     drawBtn(vw - 28, vw - 4,  "Dn");
 
@@ -6336,7 +6368,7 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
             createDesktopTextClipping();
         } else if (auto* tw = topWindow()) {
             if (tw->kind == DeskWinKind::MacPaint) {
-                if (itemIdx == 0) paintCanvas_ = paintUndo_;
+                if (itemIdx == 0) paintUndoSwap();
                 else if (itemIdx == 5) { paintUndo_ = paintCanvas_; std::fill(paintCanvas_.begin(), paintCanvas_.end(), 0); }
             } else if (tw->kind == DeskWinKind::TeachText && itemIdx == 5) {
                 textDoc_.clear();
@@ -6494,6 +6526,10 @@ static std::vector<uint8_t> buildVolumeAliasData(const std::string& volName, con
 }
 
 void MacDesktop::launchHDItem(const HDItem& item) {
+    if (item.isFolder && item.actionId.rfind("folder:", 0) == 0) {
+        openUserFolder(item.name);
+        return;
+    }
     // Resolve alias to its target cleanly!
     if (item.isAlias) {
         if (item.aliasTargetVolIdx >= 0 && item.aliasTargetVolIdx < static_cast<int>(mountedVolumes_.size())) {
@@ -7051,6 +7087,7 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
     }
     mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
     mouseDown_ = true;
+    if (renameActive_) commitRename(); // Clicking elsewhere commits the inline rename
 
     if (shutDownScreen_) {
         int sw = qd_.screenWidth();
@@ -7431,6 +7468,8 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             case DeskWinKind::ScreenSaverCP:
                 handleScreenSaverCPClick(*fw, lx, ly);
                 break;
+            case DeskWinKind::FinderFolder:
+                break; // Empty user folder: nothing to hit-test
         }
         render();
         return;
@@ -8064,6 +8103,16 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         stopScreenSaver();
         return;
     }
+    if (renameActive_) { // Inline Finder rename captures the keyboard
+        if (ascii == '\r' || ascii == '\n' || ascii == 3) commitRename();
+        else if (ascii == 27) cancelRename();
+        else if (ascii == 8) { if (!renameBuffer_.empty()) renameBuffer_.pop_back(); }
+        else if (!cmd && ascii >= 32 && ascii < 127 && ascii != ':' && renameBuffer_.size() < 31) {
+            renameBuffer_.push_back(static_cast<char>(ascii));
+        }
+        render();
+        return;
+    }
     if (shutDownScreen_) {
         if (ascii == '\r' || ascii == '\n' || ascii == ' ') {
             performRestartWithChime();
@@ -8166,6 +8215,13 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         openGetInfoForSelection();
         render();
         return;
+    }
+    if (cmd && (ascii == 'z' || ascii == 'Z')) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::MacPaint && !tw->shaded) {
+            paintUndoSwap();
+            render();
+            return;
+        }
     }
     if (cmd && (ascii == 'j' || ascii == 'J')) {
         if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::TeachText && !tw->shaded) {
@@ -8345,6 +8401,18 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
     }
 
     DeskWindow* tw = topWindow();
+    if ((ascii == '\r' || ascii == '\n') && !cmd &&
+        (!tw || (tw->kind != DeskWinKind::FinderHD && tw->kind != DeskWinKind::FinderVolume &&
+                 tw->kind != DeskWinKind::FinderTrash && tw->kind != DeskWinKind::TeachText &&
+                 tw->kind != DeskWinKind::WebBrowser && tw->kind != DeskWinKind::Stickies &&
+                 tw->kind != DeskWinKind::NotePad))) {
+        for (const auto& ic : desktopIcons_) {
+            if (ic.selected && ic.iconKind == 3) {
+                if (beginRenameSelection()) { render(); return; }
+                break;
+            }
+        }
+    }
     if (!tw || tw->shaded) return;
 
     auto handleEditableTextKey = [&](std::string& doc, size_t& cursor, size_t& anchor, int16_t fontId, int maxX,
@@ -8564,7 +8632,11 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
                    selectedFinderItemCount(*tw) > 0) {
             moveSelectedFinderItemsToTrash(*tw);
         } else if ((ascii == '\r' || ascii == '\n') && tw->selectedItem >= 0) {
-            openSelectedInFinderOrDesktop();
+            if (tw->kind == DeskWinKind::FinderHD && !tw->selectedAll && isRenamableHDItem(tw->selectedItem)) {
+                beginRenameSelection(); // System 7 Finder: Return edits a user item's name
+            } else {
+                openSelectedInFinderOrDesktop();
+            }
         } else if (!cmd && ascii >= 32 && ascii < 127 && count > 0) {
             // Classic Mac OS 7.5.5 Finder type-to-select!
             if (frameCount_ - typeSelectLastTick_ > 60) typeSelectBuf_.clear();
@@ -9282,14 +9354,15 @@ void MacDesktop::paintLine(int x0, int y0, int x1, int y1, bool thick, bool eras
     int dx = std::abs(x1 - x0), dy = std::abs(y1 - y0);
     int sx = (x0 < x1) ? 1 : -1, sy = (y0 < y1) ? 1 : -1;
     int err = dx - dy;
+    const int brushR = (paintBrushSize_ <= 1) ? 0 : (paintBrushSize_ <= 3 ? 1 : 3);
+    const int r = erase ? std::max(2, brushR + 2) : brushR;
     while (true) {
-        if (thick || erase) {
-            int r = erase ? 4 : 2;
+        if ((thick || erase) && r > 0) {
             for (int oy = -r; oy <= r; ++oy)
                 for (int ox = -r; ox <= r; ++ox)
-                    paintPlot(x0 + ox, y0 + oy, !erase);
+                    if (ox * ox + oy * oy <= r * r + r) paintPlot(x0 + ox, y0 + oy, !erase);
         } else {
-            paintPlot(x0, y0, true);
+            paintPlot(x0, y0, !erase);
         }
         if (x0 == x1 && y0 == y1) break;
         int e2 = 2 * err;
@@ -9299,26 +9372,52 @@ void MacDesktop::paintLine(int x0, int y0, int x1, int y1, bool thick, bool eras
 }
 
 void MacDesktop::paintFloodFill(int sx, int sy) {
+    // Bounded scanline (span) flood fill: fills the 4-connected region sharing the seed's value
     if (sx < 0 || sx >= PAINT_W || sy < 0 || sy >= PAINT_H) return;
-    uint8_t target = paintCanvas_[static_cast<size_t>(sy * PAINT_W + sx)];
-    std::vector<uint8_t> vis(PAINT_W * PAINT_H, 0);
-    std::queue<std::pair<int, int>> q;
-    q.push({sx, sy});
-    vis[static_cast<size_t>(sy * PAINT_W + sx)] = 1;
-    while (!q.empty()) {
-        auto [cx, cy] = q.front(); q.pop();
-        paintPlot(cx, cy, true);
-        const int dirs[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
-        for (auto& d : dirs) {
-            int nx = cx + d[0], ny = cy + d[1];
-            if (nx < 0 || nx >= PAINT_W || ny < 0 || ny >= PAINT_H) continue;
-            size_t idx = static_cast<size_t>(ny * PAINT_W + nx);
-            if (!vis[idx] && paintCanvas_[idx] == target) {
-                vis[idx] = 1;
-                q.push({nx, ny});
+    const uint8_t target = paintCanvas_[static_cast<size_t>(sy * PAINT_W + sx)];
+    std::vector<uint8_t> done(PAINT_W * PAINT_H, 0);
+    auto fillable = [&](int x, int y) {
+        size_t idx = static_cast<size_t>(y * PAINT_W + x);
+        return !done[idx] && paintCanvas_[idx] == target;
+    };
+    std::vector<std::pair<int, int>> stack;
+    stack.reserve(256);
+    stack.push_back({sx, sy});
+    while (!stack.empty()) {
+        auto [x, y] = stack.back();
+        stack.pop_back();
+        if (!fillable(x, y)) continue;
+        int lx = x, rx = x;
+        while (lx > 0 && fillable(lx - 1, y)) --lx;
+        while (rx < PAINT_W - 1 && fillable(rx + 1, y)) ++rx;
+        for (int fx = lx; fx <= rx; ++fx) {
+            done[static_cast<size_t>(y * PAINT_W + fx)] = 1;
+            paintPlot(fx, y, true);
+        }
+        for (int ny : {y - 1, y + 1}) {
+            if (ny < 0 || ny >= PAINT_H) continue;
+            bool inSpan = false;
+            for (int fx = lx; fx <= rx; ++fx) {
+                bool f = fillable(fx, ny);
+                if (f && !inSpan) { stack.push_back({fx, ny}); inSpan = true; }
+                else if (!f) inSpan = false;
             }
         }
     }
+}
+
+uint8_t MacDesktop::paintPixel(int x, int y) const {
+    if (x < 0 || x >= PAINT_W || y < 0 || y >= PAINT_H) return 0;
+    return paintCanvas_[static_cast<size_t>(y * PAINT_W + x)];
+}
+
+int MacDesktop::paintCountPixels(uint8_t value) const {
+    return static_cast<int>(std::count(paintCanvas_.begin(), paintCanvas_.end(), value));
+}
+
+void MacDesktop::paintUndoSwap() {
+    std::swap(paintCanvas_, paintUndo_); // Classic MacPaint Undo toggles (Undo / Redo)
+    dirty_ = true;
 }
 
 void MacDesktop::handleMacPaintDown(const DeskWindow& w, int lx, int ly) {
@@ -9332,19 +9431,21 @@ void MacDesktop::handleMacPaintDown(const DeskWindow& w, int lx, int ly) {
         }
     }
     // Undo / Clear buttons
-    if (lx >= 4 && lx <= 44 && ly >= 122 && ly <= 140) { paintCanvas_ = paintUndo_; return; }
+    if (lx >= 4 && lx <= 44 && ly >= 122 && ly <= 140) { paintUndoSwap(); return; }
     if (lx >= 4 && lx <= 44 && ly >= 144 && ly <= 162) { paintUndo_ = paintCanvas_; std::fill(paintCanvas_.begin(), paintCanvas_.end(), 0); return; }
+    // Brush size buttons (1 / 3 / 6 px)
+    if (ly >= 166 && ly <= 182 && lx >= 4 && lx <= 45) {
+        static const int kSizes[3] = {1, 3, 6};
+        paintBrushSize_ = kSizes[std::clamp((lx - 4) / 14, 0, 2)];
+        return;
+    }
 
-    // Pattern / Color strip click
-    if (ly >= 187 && ly <= 207) {
-        static const int kPaintColors[12] = {1, 8, 7, 6, 5, 3, 10, 2, 9, 4, 13, 0};
-        for (int i = 0; i < 12; ++i) {
-            if (lx >= 48 + i * 24 && lx <= 70 + i * 24) {
-                if (qd_.colorMode()) paintColorIdx_ = kPaintColors[i];
-                else paintPatIdx_ = i;
-                return;
-            }
-        }
+    // 16-entry Pattern / Color strip click
+    if (ly >= 187 && ly <= 207 && lx >= 48 && lx < 48 + 16 * 18) {
+        int i = std::clamp((lx - 48) / 18, 0, 15);
+        if (qd_.colorMode()) paintColorIdx_ = kPaintPalette16[i];
+        else paintPatIdx_ = i;
+        return;
     }
 
     // Canvas click
@@ -9364,10 +9465,13 @@ void MacDesktop::handleMacPaintDown(const DeskWindow& w, int lx, int ly) {
         } else if (paintTool_ == PaintTool::Eraser) {
             paintLine(cx, cy, cx, cy, false, true);
         } else if (paintTool_ == PaintTool::Spray) {
+            int rad = 4 + paintBrushSize_;
             for (int k = 0; k < 18; ++k) {
-                int ox = (static_cast<int>(frameCount_ * 37 + k * 73) % 13) - 6;
-                int oy = (static_cast<int>(frameCount_ * 53 + k * 41) % 13) - 6;
-                if (ox * ox + oy * oy <= 36) paintPlot(cx + ox, cy + oy, true);
+                uint32_t h = static_cast<uint32_t>(frameCount_ * 2654435761u) ^ static_cast<uint32_t>(k * 40503u + 977u);
+                h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+                int ox = static_cast<int>(h % static_cast<uint32_t>(2 * rad + 1)) - rad;
+                int oy = static_cast<int>((h >> 12) % static_cast<uint32_t>(2 * rad + 1)) - rad;
+                if (ox * ox + oy * oy <= rad * rad) paintPlot(cx + ox, cy + oy, true);
             }
         }
     }
@@ -9384,10 +9488,14 @@ void MacDesktop::handleMacPaintDrag(const DeskWindow& w, int lx, int ly) {
     } else if (paintTool_ == PaintTool::Eraser) {
         paintLine(paintLastX_, paintLastY_, cx, cy, false, true);
     } else if (paintTool_ == PaintTool::Spray) {
-        for (int k = 0; k < 14; ++k) {
-            int ox = (static_cast<int>(frameCount_ * 29 + cx * 7 + k * 59) % 15) - 7;
-            int oy = (static_cast<int>(frameCount_ * 43 + cy * 11 + k * 31) % 15) - 7;
-            if (ox * ox + oy * oy <= 49) paintPlot(cx + ox, cy + oy, true);
+        int rad = 5 + paintBrushSize_;
+        for (int k = 0; k < 16; ++k) {
+            uint32_t h = static_cast<uint32_t>(frameCount_ * 2246822519u) ^ static_cast<uint32_t>(cx * 73856093u) ^
+                         static_cast<uint32_t>(cy * 19349663u) ^ static_cast<uint32_t>(k * 83492791u);
+            h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+            int ox = static_cast<int>(h % static_cast<uint32_t>(2 * rad + 1)) - rad;
+            int oy = static_cast<int>((h >> 12) % static_cast<uint32_t>(2 * rad + 1)) - rad;
+            if (ox * ox + oy * oy <= rad * rad) paintPlot(cx + ox, cy + oy, true);
         }
     }
     paintLastX_ = cx;
@@ -9400,32 +9508,38 @@ void MacDesktop::handleMacPaintUp(const DeskWindow& w, int lx, int ly) {
     int cy = std::clamp(ly - 4, 0, PAINT_H - 1);
     int x0 = std::min(paintStartX_, cx), x1 = std::max(paintStartX_, cx);
     int y0 = std::min(paintStartY_, cy), y1 = std::max(paintStartY_, cy);
+    const bool thick = paintBrushSize_ > 1;
 
     if (paintTool_ == PaintTool::Line) {
-        paintLine(paintStartX_, paintStartY_, cx, cy, false, false);
+        paintLine(paintStartX_, paintStartY_, cx, cy, thick, false);
     } else if (paintTool_ == PaintTool::Rect) {
-        paintLine(x0, y0, x1, y0); paintLine(x0, y1, x1, y1);
-        paintLine(x0, y0, x0, y1); paintLine(x1, y0, x1, y1);
+        paintLine(x0, y0, x1, y0, thick); paintLine(x0, y1, x1, y1, thick);
+        paintLine(x0, y0, x0, y1, thick); paintLine(x1, y0, x1, y1, thick);
     } else if (paintTool_ == PaintTool::FillRect) {
         for (int y = y0; y <= y1; ++y)
             for (int x = x0; x <= x1; ++x) paintPlot(x, y, true);
     } else if (paintTool_ == PaintTool::Oval || paintTool_ == PaintTool::FillOval) {
         double rx = (x1 - x0) * 0.5, ry = (y1 - y0) * 0.5;
         double mx = x0 + rx, my = y0 + ry;
+        double t = std::max(1.0, static_cast<double>(paintBrushSize_));
         if (rx > 0.5 && ry > 0.5) {
+            double irx = std::max(0.1, rx - t), iry = std::max(0.1, ry - t);
             for (int y = y0; y <= y1; ++y) {
                 for (int x = x0; x <= x1; ++x) {
                     double dx = (x - mx) / rx, dy = (y - my) / ry;
                     double d = dx * dx + dy * dy;
+                    if (d > 1.0) continue;
                     if (paintTool_ == PaintTool::FillOval) {
-                        if (d <= 1.0) paintPlot(x, y, true);
+                        paintPlot(x, y, true);
                     } else {
-                        if (d <= 1.0 && d >= 0.78) paintPlot(x, y, true);
+                        double ix = (x - mx) / irx, iy = (y - my) / iry;
+                        if (ix * ix + iy * iy >= 1.0) paintPlot(x, y, true);
                     }
                 }
             }
         }
     }
+    paintDrawing_ = false;
 }
 
 void MacDesktop::handleTeachTextClick(const DeskWindow& w, int lx, int ly, bool shift, bool dbl) {
@@ -9877,6 +9991,7 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool
             webHistoryHover_ = -1;
             webBookmarksOpen_ = false;
         }
+        else if (vw >= 506 && lx >= 414 && lx <= 446) { setWebDarkMode(!web.prefersDarkMode()); }
         else if (lx >= vw - 54 && lx <= vw - 30) { web.scrollBy(-64); }
         else if (lx >= vw - 28 && lx <= vw - 4)  { web.scrollBy(64); }
         return;
@@ -11285,6 +11400,7 @@ void MacDesktop::createNewFolderInActiveFinder() {
         folder.creator = fourCC("MACS");
         folder.sizeBytes = 0;
         folder.isFolder = true;
+        folder.userCreated = true;
         hdItems_.push_back(std::move(folder));
         tw->selectedAll = false;
         tw->selectedItems.clear();
@@ -12323,6 +12439,7 @@ bool MacDesktop::duplicateSelectionInActiveFinder() {
                 return false;
             });
             uint8_t origLbl = itemLabel(metaKeyForHDItem(idx));
+            dup.userCreated = true;
             hdItems_.push_back(dup);
             int newIdx = static_cast<int>(hdItems_.size()) - 1;
             if (origLbl != 0) itemMeta_[metaKeyForHDItem(newIdx)].label = origLbl;
@@ -12424,6 +12541,7 @@ bool MacDesktop::makeAliasForSelectionInActiveFinder() {
         al.sizeBytes = 1024;
         al.isFolder = false;
         al.isAlias = true;
+        al.userCreated = true;
         al.aliasTargetName = orig.isAlias ? orig.aliasTargetName : orig.name;
         al.aliasTargetActionId = orig.isAlias ? orig.aliasTargetActionId : orig.actionId;
         al.aliasTargetVolIdx = orig.aliasTargetVolIdx;
@@ -16241,6 +16359,236 @@ void MacDesktop::handleScreenSaverCPClick(const DeskWindow& w, int lx, int ly) {
         if (lx >= 14 && lx <= 120) startScreenSaver();
         else if (lx >= 128 && lx <= 234) closeWindow(w.id);
     }
+}
+
+// =========================================================================
+// Finder inline rename, user folder windows & embedded MacWeb Dark Mode
+// =========================================================================
+
+bool MacDesktop::isRenamableHDItem(int idx) const {
+    if (idx < 0 || idx >= static_cast<int>(hdItems_.size())) return false;
+    const auto& it = hdItems_[static_cast<size_t>(idx)];
+    return it.userCreated || it.isAlias || it.actionId.rfind("folder:", 0) == 0;
+}
+
+bool MacDesktop::beginRenameSelection() {
+    if (renameActive_) return true;
+    DeskWindow* tw = topWindow();
+    if (tw && tw->kind == DeskWinKind::FinderHD && !tw->shaded && tw->selectedItem >= 0) {
+        if (!isRenamableHDItem(tw->selectedItem)) {
+            showToast("System items cannot be renamed.");
+            if (onBeep) onBeep();
+            return false;
+        }
+        renameActive_ = true;
+        renameKind_ = 1;
+        renameIndex_ = tw->selectedItem;
+        renameWinId_ = tw->id;
+        renameOriginal_ = hdItems_[static_cast<size_t>(renameIndex_)].name;
+        renameBuffer_ = renameOriginal_;
+        dirty_ = true;
+        return true;
+    }
+    for (const auto& ic : desktopIcons_) {
+        if (!ic.selected || ic.iconKind != 3) continue;
+        for (size_t i = 0; i < desktopClippings_.size(); ++i) {
+            if (desktopClippings_[i].id == ic.clippingId) {
+                renameActive_ = true;
+                renameKind_ = 2;
+                renameIndex_ = static_cast<int>(i);
+                renameWinId_ = -1;
+                renameOriginal_ = desktopClippings_[i].name;
+                renameBuffer_ = renameOriginal_;
+                dirty_ = true;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void MacDesktop::cancelRename() {
+    renameActive_ = false;
+    renameKind_ = 0;
+    renameIndex_ = -1;
+    renameWinId_ = -1;
+    renameBuffer_.clear();
+    dirty_ = true;
+}
+
+bool MacDesktop::commitRename() {
+    if (!renameActive_) return false;
+    std::string nm = renameBuffer_;
+    size_t s = nm.find_first_not_of(' ');
+    size_t e = nm.find_last_not_of(' ');
+    nm = (s == std::string::npos) ? std::string() : nm.substr(s, e - s + 1);
+    bool ok = false;
+    if (nm.empty() || nm == renameOriginal_) {
+        cancelRename();
+        return false;
+    }
+    if (renameKind_ == 1 && renameIndex_ >= 0 && renameIndex_ < static_cast<int>(hdItems_.size())) {
+        bool taken = false;
+        for (size_t i = 0; i < hdItems_.size(); ++i) {
+            if (static_cast<int>(i) != renameIndex_ && hdItems_[i].name == nm) { taken = true; break; }
+        }
+        if (taken) {
+            showToast("The name \"" + nm + "\" is already taken. Please use a different name.");
+            if (onBeep) onBeep();
+            cancelRename();
+            return false;
+        }
+        auto& it = hdItems_[static_cast<size_t>(renameIndex_)];
+        std::string oldKey = "HD:" + it.name;
+        it.name = nm;
+        if (it.actionId.rfind("folder:", 0) == 0) it.actionId = "folder:" + nm;
+        else if (it.isAlias) it.actionId = "alias:" + nm;
+        auto mit = itemMeta_.find(oldKey);
+        if (mit != itemMeta_.end()) {
+            itemMeta_["HD:" + nm] = mit->second;
+            itemMeta_.erase(oldKey);
+        }
+        for (auto& w : windows_) {
+            if (w.kind == DeskWinKind::FinderFolder && userFolderName_ == renameOriginal_) w.title = nm;
+        }
+        if (userFolderName_ == renameOriginal_) userFolderName_ = nm;
+        ok = true;
+    } else if (renameKind_ == 2 && renameIndex_ >= 0 && renameIndex_ < static_cast<int>(desktopClippings_.size())) {
+        auto& clip = desktopClippings_[static_cast<size_t>(renameIndex_)];
+        std::string oldKey = "DESK:" + clip.name;
+        clip.name = nm;
+        for (auto& ic : desktopIcons_) {
+            if (ic.iconKind == 3 && ic.clippingId == clip.id) ic.label = nm;
+        }
+        auto mit = itemMeta_.find(oldKey);
+        if (mit != itemMeta_.end()) {
+            itemMeta_["DESK:" + nm] = mit->second;
+            itemMeta_.erase(oldKey);
+        }
+        ok = true;
+    }
+    if (ok) showToast("Renamed '" + renameOriginal_ + "' to '" + nm + "'.");
+    cancelRename();
+    return ok;
+}
+
+void MacDesktop::renderRenameOverlay() {
+    MacRect box{};
+    if (renameKind_ == 1) {
+        const DeskWindow* w = findWindowById(renameWinId_);
+        if (!w || !w->visible || w->shaded || w->kind != DeskWinKind::FinderHD) return;
+        int width = w->rect.width();
+        int textW = BitmapFonts::stringWidth(FONT_GENEVA, renameBuffer_) + 10;
+        if (!listView_) {
+            auto order = sortedFinderIndicesForWindow(*w);
+            int d = -1;
+            for (size_t i = 0; i < order.size(); ++i) {
+                if (order[i] == renameIndex_) { d = static_cast<int>(i); break; }
+            }
+            if (d < 0) return;
+            if (viewSmallIcons_) {
+                int cols = std::max(1, (width - 20) / 146);
+                int ix = 12 + (d % cols) * 146;
+                int iy = 26 + (d / cols) * 24 - w->scrollY;
+                box = {static_cast<int16_t>(iy + 2), static_cast<int16_t>(ix + 18),
+                       static_cast<int16_t>(iy + 18), static_cast<int16_t>(ix + 18 + std::max(60, textW))};
+            } else {
+                int cols = std::max(1, (width - 24) / 92);
+                int ix = 32 + (d % cols) * 92;
+                int iy = 30 + (d / cols) * 64 - w->scrollY;
+                int bw = std::max(64, textW);
+                box = {static_cast<int16_t>(iy + 34), static_cast<int16_t>(ix + 16 - bw / 2),
+                       static_cast<int16_t>(iy + 49), static_cast<int16_t>(ix + 16 + bw / 2)};
+            }
+        } else {
+            auto rows = finderListRows(*w);
+            int r = -1;
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (rows[i].itemIndex == renameIndex_) { r = static_cast<int>(i); break; }
+            }
+            if (r < 0) return;
+            int ry = 38 + r * 16 - w->scrollY;
+            box = {static_cast<int16_t>(ry), 28, static_cast<int16_t>(ry + 16), static_cast<int16_t>(28 + std::max(90, textW))};
+        }
+        box = {static_cast<int16_t>(box.top + w->rect.top), static_cast<int16_t>(box.left + w->rect.left),
+               static_cast<int16_t>(box.bottom + w->rect.top), static_cast<int16_t>(box.right + w->rect.left)};
+        if (box.top < w->rect.top + 20 || box.bottom > w->rect.bottom) return; // Scrolled out of view
+        qd_.resetClip();
+        qd_.setOrigin(0, 0);
+        qd_.setClipRect({w->rect.top, w->rect.left, w->rect.bottom, static_cast<int16_t>(w->rect.right - 16)});
+    } else if (renameKind_ == 2) {
+        const DesktopIcon* icon = nullptr;
+        if (renameIndex_ >= 0 && renameIndex_ < static_cast<int>(desktopClippings_.size())) {
+            for (const auto& ic : desktopIcons_) {
+                if (ic.iconKind == 3 && ic.clippingId == desktopClippings_[static_cast<size_t>(renameIndex_)].id) { icon = &ic; break; }
+            }
+        }
+        if (!icon) return;
+        int bw = std::max(64, BitmapFonts::stringWidth(FONT_GENEVA, renameBuffer_) + 10);
+        box = {static_cast<int16_t>(icon->y + 34), static_cast<int16_t>(icon->x + 16 - bw / 2),
+               static_cast<int16_t>(icon->y + 49), static_cast<int16_t>(icon->x + 16 + bw / 2)};
+        qd_.resetClip();
+        qd_.setOrigin(0, 0);
+    } else {
+        return;
+    }
+    qd_.penNormal();
+    qd_.fillRect(box, QuickDraw::PAT_WHITE);
+    qd_.frameRect(box);
+    if (qd_.colorMode()) {
+        qd_.setForeColor({44, 92, 196});
+        qd_.frameRect({static_cast<int16_t>(box.top - 1), static_cast<int16_t>(box.left - 1),
+                       static_cast<int16_t>(box.bottom + 1), static_cast<int16_t>(box.right + 1)});
+        qd_.setForeColor({0, 0, 0});
+    }
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.state().txMode = srcOr;
+    std::string shown = renameBuffer_;
+    if (((frameCount_ / 20) & 1) == 0) shown += "|";
+    qd_.drawStringAt(static_cast<int16_t>(box.left + 4), static_cast<int16_t>(box.bottom - 4), shown);
+    qd_.resetClip();
+}
+
+void MacDesktop::openUserFolder(const std::string& name) {
+    userFolderName_ = name;
+    openOrFocusWindow(DeskWinKind::FinderFolder, name, defaultRectForKind(DeskWinKind::FinderFolder));
+}
+
+void MacDesktop::renderUserFolder(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+    qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    // Classic Finder info bar: item count + disk usage
+    bool exists = false;
+    for (const auto& it : hdItems_) {
+        if (it.isFolder && it.name == userFolderName_) { exists = true; break; }
+    }
+    MacRect info = {0, 0, 19, static_cast<int16_t>(width)};
+    if (qd_.colorMode()) qd_.fillRectRGB(info, {236, 238, 246});
+    qd_.moveTo(0, 19); qd_.lineTo(static_cast<int16_t>(width), 19);
+    qd_.moveTo(0, 21); qd_.lineTo(static_cast<int16_t>(width), 21);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.state().txMode = srcOr;
+    qd_.drawCenteredString(info, "0 items         2,366 K in disk         6,912 K available");
+
+    if (qd_.colorMode()) qd_.drawColorIcon32(colorArtFolder(), width / 2 - 16, height / 2 - 40, false);
+    else qd_.drawIcon32(iconFolder().img, iconFolder().mask, width / 2 - 16, height / 2 - 40, false);
+    if (qd_.colorMode()) qd_.setForeColor({128, 132, 148});
+    qd_.drawCenteredString({static_cast<int16_t>(height / 2), 0, static_cast<int16_t>(height / 2 + 16), static_cast<int16_t>(width)},
+                           exists ? "This folder is empty." : "This folder has been moved to the Trash.");
+    qd_.setForeColor({0, 0, 0});
+}
+
+void MacDesktop::setWebDarkMode(bool on) {
+    auto& web = tb_.webEngine();
+    if (web.prefersDarkMode() == on) return;
+    web.setPrefersDarkMode(on);
+    if (!webLastVp_.empty()) web.render(webLastVp_);
+    showToast(on ? "MacWeb: Prefer Dark Mode on (prefers-color-scheme: dark)."
+                 : "MacWeb: Prefer Dark Mode off (light).");
+    dirty_ = true;
 }
 
 } // namespace mac

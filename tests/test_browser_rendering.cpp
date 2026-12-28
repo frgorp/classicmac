@@ -3896,3 +3896,260 @@ TEST_F(BrowserRenderingFixture, LiveRealSiteSmokeTestsSprint12DarkModeToggle) {
         GTEST_SKIP() << "Live network unavailable; skipping real-site smoke test.";
     }
 }
+
+// =========================================================================
+// Sprint 13: HTML5 Drag & Drop, IndexedDB, crypto.subtle.digest, CSS lists/underline, writing-mode & columns
+// =========================================================================
+TEST_F(BrowserRenderingFixture, Html5DragAndDropDataTransferKanbanPointerDrag) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s13-dnd",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; }"
+        ".col { position:absolute; top:10px; width:200px; height:300px; background:#eeeeee; }"
+        "#todo { left:10px; } #done { left:260px; background:#ddeedd; }"
+        ".card { display:block; margin:8px; height:40px; background:#3366cc; color:#ffffff; }"
+        "</style></head><body>"
+        "<div id='todo' class='col'><div class='card' draggable='true' id='c1'>Task 1</div>"
+        "<div class='card' draggable='true' id='c2'>Task 2</div></div>"
+        "<div id='done' class='col'></div>"
+        "<script>\n"
+        "window.log = [];\n"
+        "var c1 = document.getElementById('c1');\n"
+        "c1.addEventListener('dragstart', function(e) { e.dataTransfer.setData('text/plain', this.id); e.dataTransfer.effectAllowed = 'move'; window.log.push('start:' + this.id); });\n"
+        "c1.addEventListener('dragend', function(e) { window.log.push('end:' + e.dataTransfer.dropEffect); });\n"
+        "document.getElementById('c2').addEventListener('dragstart', function(e) { e.preventDefault(); window.log.push('blocked'); });\n"
+        "var done = document.getElementById('done');\n"
+        "done.addEventListener('dragenter', function(e) { e.preventDefault(); window.log.push('enter:' + e.dataTransfer.types.join('|') + ':' + e.dataTransfer.getData('text/plain')); });\n"
+        "done.addEventListener('dragover', function(e) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; window.overCount = (window.overCount || 0) + 1; });\n"
+        "done.addEventListener('dragleave', function() { window.log.push('leave'); });\n"
+        "done.addEventListener('drop', function(e) { e.preventDefault(); var id = e.dataTransfer.getData('text'); window.log.push('drop:' + id);\n"
+        "  done.appendChild(document.getElementById(id)); });\n"
+        "var dt = new DataTransfer(); dt.setData('URL', 'https://macweb.example/'); dt.setData('text', 'hi');\n"
+        "window.dtTest = dt.types.join(',') + '|' + dt.getData('url') + '|' + dt.getData('text/plain');\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_EQ(web.evalConsole("window.dtTest"), "text/uri-list,text/plain|https://macweb.example/|hi");
+    EXPECT_FALSE(hasRGBNear(qd, 270, 20, 450, 60, 0x33, 0x66, 0xcc, 10));
+
+    // Press on card 1, drag it across into the "done" column and release
+    web.handleClick(100, 38, vp, false);
+    EXPECT_TRUE(web.isSelectingText());   // drag armed: GUI keeps routing pointer moves to the engine
+    web.updateTextSelection(110, 45);
+    EXPECT_TRUE(web.isDragging());
+    web.updateTextSelection(200, 120);
+    web.updateTextSelection(300, 100);
+    web.updateTextSelection(350, 100);
+    web.endTextSelection();
+    EXPECT_FALSE(web.isDragging());
+    EXPECT_EQ(web.evalConsole("window.log.join(',')"), "start:c1,enter:text/plain:,drop:c1,end:move");
+    EXPECT_EQ(web.evalConsole("window.overCount >= 2"), "true");
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 270, 20, 450, 60, 0x33, 0x66, 0xcc, 10));   // card now in the done column
+
+    // dragstart canceled with preventDefault(): no drag session
+    web.evalConsole("window.log = []");
+    web.handleClick(100, 38, vp, false);   // card 2 moved up into the first slot
+    web.updateTextSelection(150, 60);
+    web.updateTextSelection(350, 100);
+    web.endTextSelection();
+    EXPECT_EQ(web.evalConsole("window.log.join(',')"), "blocked");
+}
+
+TEST_F(BrowserRenderingFixture, IndexedDbCrudIndexesCursorsAndSessionPersistence) {
+    const char* kPage =
+        "<!DOCTYPE html><html><body><script>\n"
+        "window.idbLog = [];\n"
+        "var req = indexedDB.open('macweb-test', 1);\n"
+        "req.onupgradeneeded = function(e) {\n"
+        "  var db = e.target.result;\n"
+        "  window.idbLog.push('upgrade:' + e.oldVersion + '->' + e.newVersion);\n"
+        "  var st = db.createObjectStore('apps', { keyPath: 'id', autoIncrement: true });\n"
+        "  st.createIndex('by_cat', 'cat', { unique: false });\n"
+        "  st.createIndex('by_name', 'name', { unique: true });\n"
+        "  st.add({ name: 'MacPaint', cat: 'graphics', year: 1984 });\n"
+        "  st.add({ name: 'HyperCard', cat: 'dev', year: 1987 });\n"
+        "  st.add({ name: 'MacDraw', cat: 'graphics', year: 1984 });\n"
+        "};\n"
+        "req.onsuccess = function(e) {\n"
+        "  var db = e.target.result;\n"
+        "  window.idbLog.push('open:v' + db.version + ':' + db.objectStoreNames.contains('apps'));\n"
+        "  if (window.secondVisit) {\n"
+        "    var t = db.transaction('apps');\n"
+        "    t.objectStore('apps').getAll().onsuccess = function(ev) { window.idbLog.push('persisted:' + ev.target.result.map(function(a) { return a.name; }).join('+')); };\n"
+        "    return;\n"
+        "  }\n"
+        "  var tx = db.transaction('apps', 'readwrite');\n"
+        "  var st = tx.objectStore('apps');\n"
+        "  st.put({ id: 2, name: 'HyperCard', cat: 'dev', year: 1990 });\n"
+        "  st.get(2).onsuccess = function(ev) { window.idbLog.push('get2:' + ev.target.result.year); };\n"
+        "  st.count().onsuccess = function(ev) { window.idbLog.push('count:' + ev.target.result); };\n"
+        "  st.index('by_cat').getAll('graphics').onsuccess = function(ev) {\n"
+        "    window.idbLog.push('graphics:' + ev.target.result.map(function(a) { return a.name; }).join('+')); };\n"
+        "  var dup = st.add({ name: 'MacPaint', cat: 'x' });\n"
+        "  dup.onerror = function(ev) { ev.preventDefault(); window.idbLog.push('dup:' + dup.error.name); };\n"
+        "  var names = [];\n"
+        "  st.openCursor(IDBKeyRange.lowerBound(1), 'prev').onsuccess = function(ev) {\n"
+        "    var c = ev.target.result;\n"
+        "    if (c) { names.push(c.key + '=' + c.value.name); c.continue(); } else window.idbLog.push('cursor:' + names.join(','));\n"
+        "  };\n"
+        "  st.delete(3);\n"
+        "  tx.oncomplete = function() {\n"
+        "    window.idbLog.push('complete');\n"
+        "    var tx2 = db.transaction(['apps']);\n"
+        "    tx2.objectStore('apps').getAll().onsuccess = function(ev) { window.idbLog.push('after:' + ev.target.result.length); };\n"
+        "    tx2.objectStore('apps').index('by_name').get('HyperCard').onsuccess = function(ev) { window.idbLog.push('byname:' + ev.target.result.id); };\n"
+        "    tx2.objectStore('apps').getAllKeys(IDBKeyRange.bound(1, 2)).onsuccess = function(ev) { window.idbLog.push('keys:' + ev.target.result.join('|')); };\n"
+        "    try { tx2.objectStore('apps').put({ name: 'x' }); } catch (err) { window.idbLog.push('ro:' + err.name); }\n"
+        "  };\n"
+        "};\n"
+        "window.cmp = indexedDB.cmp(1, 'a') + ':' + indexedDB.cmp([1, 2], [1, 2]) + ':' + indexedDB.cmp('b', 'a');\n"
+        "</script></body></html>";
+    mac::WebEngine web(qd);
+    web.loadHtml("https://idb.classic.example/app", kPage, true);
+    for (int i = 0; i < 5 && web.evalConsole("window.idbLog.length >= 11") != "true"; ++i) web.poll();
+    EXPECT_EQ(web.evalConsole("window.idbLog.join(',')"),
+              "upgrade:0->1,open:v1:true,get2:1990,count:3,graphics:MacPaint+MacDraw,dup:ConstraintError,"
+              "cursor:3=MacDraw,2=HyperCard,1=MacPaint,complete,ro:ReadOnlyError,after:2,byname:2,keys:1|2");
+    EXPECT_EQ(web.evalConsole("window.cmp"), "-1:0:1");
+
+    // Same origin, new page: the database persists for the session (no upgrade, data intact)
+    std::string second = kPage;
+    second.replace(second.find("window.idbLog = [];"), 19, "window.idbLog = []; window.secondVisit = true;");
+    web.loadHtml("https://idb.classic.example/other", second, true);
+    for (int i = 0; i < 5 && web.evalConsole("window.idbLog.length >= 2") != "true"; ++i) web.poll();
+    EXPECT_EQ(web.evalConsole("window.idbLog.join(',')"), "open:v1:true,persisted:MacPaint+HyperCard");
+
+    web.evalConsole("window.delDone = ''; var d = indexedDB.deleteDatabase('macweb-test'); d.onsuccess = function(e) { window.delDone = 'deleted:' + e.oldVersion; };");
+    EXPECT_EQ(web.evalConsole("window.delDone"), "deleted:1");
+}
+
+TEST_F(BrowserRenderingFixture, CryptoSubtleDigestSha1Sha256Sha384Sha512NistVectors) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s13-crypto",
+        "<!DOCTYPE html><html><body><script>\n"
+        "function hex(buf) { return Array.prototype.map.call(new Uint8Array(buf), function(b) { return (b < 16 ? '0' : '') + b.toString(16); }).join(''); }\n"
+        "var enc = new TextEncoder(); window.h = {};\n"
+        "function run(key, alg, text) { crypto.subtle.digest(alg, enc.encode(text)).then(function(b) { window.h[key] = hex(b); }); }\n"
+        "run('sha1_abc', 'SHA-1', 'abc');\n"
+        "run('sha1_448', 'SHA-1', 'abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq');\n"
+        "run('sha256_abc', 'SHA-256', 'abc');\n"
+        "run('sha256_empty', { name: 'SHA-256' }, '');\n"
+        "run('sha256_448', 'SHA-256', 'abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq');\n"
+        "run('sha384_abc', 'SHA-384', 'abc');\n"
+        "run('sha512_abc', 'SHA-512', 'abc');\n"
+        "run('sha512_896', 'SHA-512', 'abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu');\n"
+        "var million = new Uint8Array(1000000); million.fill(97);\n"
+        "crypto.subtle.digest('SHA-256', million).then(function(b) { window.h.sha256_million = hex(b); });\n"
+        "crypto.subtle.digest('MD5', new Uint8Array(1)).catch(function(e) { window.h.md5 = e.name; });\n"
+        "crypto.subtle.digest('SHA-256', 'not-a-buffer').catch(function(e) { window.h.str = e.name; });\n"
+        "crypto.subtle.digest('SHA-256', new Uint8Array([97, 98, 99]).buffer).then(function(b) { window.h.ab = (b instanceof ArrayBuffer) + ':' + b.byteLength; });\n"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("h.sha1_abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    EXPECT_EQ(web.evalConsole("h.sha1_448"), "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+    EXPECT_EQ(web.evalConsole("h.sha256_abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    EXPECT_EQ(web.evalConsole("h.sha256_empty"), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    EXPECT_EQ(web.evalConsole("h.sha256_448"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    EXPECT_EQ(web.evalConsole("h.sha384_abc"),
+              "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7");
+    EXPECT_EQ(web.evalConsole("h.sha512_abc"),
+              "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+    EXPECT_EQ(web.evalConsole("h.sha512_896"),
+              "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909");
+    EXPECT_EQ(web.evalConsole("h.sha256_million"), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    EXPECT_EQ(web.evalConsole("h.md5"), "NotSupportedError");
+    EXPECT_EQ(web.evalConsole("h.str"), "TypeError");
+    EXPECT_EQ(web.evalConsole("h.ab"), "true:32");
+}
+
+TEST_F(BrowserRenderingFixture, CssListsReversedRomanAlphaCustomMarkersAndUnderlineOffsetThickness) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s13-lists",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0 0 0 40px; background:#ffffff; font-size:16px; }"
+        ".arrows { list-style-type: '=> '; }"
+        ".lz { list-style-type: decimal-leading-zero; }"
+        ".u { position:absolute; top:400px; font-size:24px; color:#cc0000; text-decoration:underline; }"
+        "#u1 { left:20px; } #u2 { left:300px; text-underline-offset:8px; text-decoration-thickness:4px; }"
+        "</style></head><body>"
+        "<ol start='5' reversed style='list-style-type: upper-roman'><li>Alpha</li><li>Beta</li><li>Gamma</li></ol>"
+        "<ol reversed><li>Ten</li><li>Nine</li><li>Eight</li></ol>"
+        "<ol style='list-style-type: lower-alpha'><li>Apple</li><li value='10'>Jay</li><li>Kay</li></ol>"
+        "<ol class='lz'><li>Zero-led</li></ol>"
+        "<ul class='arrows'><li>Arrow item</li></ul>"
+        "<span class='u' id='u1'>MacWeb</span><span class='u' id='u2'>MacWeb</span>"
+        "</body></html>", false);
+    web.render(vp, false);
+    // List numbering: <ol start=5 reversed> counts down, <ol reversed> starts at the item count,
+    // <li value> restarts the counter; markers appear in the DevTools DOM tree as ::marker
+    std::string dom = web.domTreeSummary(400);
+    size_t at = 0;
+    for (const char* want : {"::marker \"V.\"", "::marker \"IV.\"", "::marker \"III.\"",
+                             "::marker \"3.\"", "::marker \"2.\"", "::marker \"1.\"",
+                             "::marker \"a.\"", "::marker \"j.\"", "::marker \"k.\"", "::marker \"01.\""}) {
+        size_t f = dom.find(want, at);
+        EXPECT_NE(f, std::string::npos) << want << " missing/out of order in: " << dom;
+        if (f != std::string::npos) at = f + 1;
+    }
+    EXPECT_EQ(dom.find("::marker \"VI.\""), std::string::npos) << dom;
+    // Custom string marker renders as real text before the item
+    web.selectAllText();
+    std::string sel = web.selectedText();
+    EXPECT_NE(sel.find("=> Arrow item"), std::string::npos) << sel;
+
+    // Underline geometry: find the red underline rows below each word
+    auto underlineRows = [&](int x0, int x1, int& lowest) {
+        int rows = 0;
+        lowest = -1;
+        for (int y = 400; y < 450; ++y) {
+            int run = 0, best = 0;
+            for (int x = x0; x < x1; ++x) {
+                auto p = readRGB(qd, x, y);
+                if (p.r > 150 && p.g < 90 && p.b < 90) { ++run; best = std::max(best, run); } else run = 0;
+            }
+            if (best >= 50) { ++rows; lowest = y; }
+        }
+        return rows;
+    };
+    int low1 = -1, low2 = -1;
+    int rows1 = underlineRows(20, 200, low1);
+    int rows2 = underlineRows(300, 480, low2);
+    EXPECT_GE(rows1, 1);
+    EXPECT_GE(rows2, 4);           // text-decoration-thickness: 4px
+    EXPECT_GT(rows2, rows1);
+    EXPECT_GE(low2 - low1, 4);     // text-underline-offset: 8px pushes the line further below the baseline
+}
+
+TEST_F(BrowserRenderingFixture, CssWritingModeVerticalAndMultiColumnCountGapRule) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s13-columns",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:10px 0 0 100px; background:#ffffff; }"
+        "#v { position:absolute; left:10px; top:10px; writing-mode:vertical-rl; font-size:16px; background:#ffcc66; }"
+        ".cols { width:420px; column-count:3; column-gap:20px; column-rule:2px solid #ff0000; font-size:14px; color:#000000; }"
+        ".span { column-span:all; height:20px; background:#00aa00; margin-bottom:6px; }"
+        ".cols p { margin:0; }"
+        "</style></head><body>"
+        "<div id='v'>MACWEB</div>"
+        "<div class='cols'><div class='span'></div><p>The Macintosh Repository preserves classic software for the"
+        " Motorola 68k and PowerPC Macintosh. System 7.5.5 brought faster virtual memory, better networking and"
+        " improved stability. MacWeb renders modern pages on vintage hardware with litehtml and QuickJS, now with"
+        " multi-column layout, drag and drop, IndexedDB and Web Crypto digests for everyone to enjoy today.</p></div>"
+        "</body></html>", false);
+    web.render(vp, false);
+    // vertical-rl: a narrow, tall box with one glyph per line
+    EXPECT_TRUE(hasRGBNear(qd, 12, 80, 22, 90, 0xff, 0xcc, 0x66, 12));
+    EXPECT_FALSE(hasRGBNear(qd, 50, 12, 60, 20, 0xff, 0xcc, 0x66, 12));
+    web.selectAllText();
+    EXPECT_NE(web.selectedText().find("MACWEB"), std::string::npos) << web.selectedText();  // copies as logical text
+    // column-span: all spans the full multicol width above the columns
+    EXPECT_TRUE(hasRGBNear(qd, 105, 15, 115, 25, 0x00, 0xaa, 0x00, 10));
+    EXPECT_TRUE(hasRGBNear(qd, 505, 15, 515, 25, 0x00, 0xaa, 0x00, 10));
+    // column-count: 3 -> text flows into three side-by-side columns (balanced)
+    EXPECT_GT(countNonWhiteRGB(qd, 100, 40, 226, 110), 60);
+    EXPECT_GT(countNonWhiteRGB(qd, 247, 40, 373, 110), 60);
+    EXPECT_GT(countNonWhiteRGB(qd, 394, 40, 520, 110), 60);
+    EXPECT_EQ(countNonWhiteRGB(qd, 530, 40, 630, 200), 0);
+    // column-rule painted in both gaps
+    EXPECT_TRUE(hasRGBNear(qd, 227, 45, 246, 90, 0xff, 0x00, 0x00, 10));
+    EXPECT_TRUE(hasRGBNear(qd, 374, 45, 393, 90, 0xff, 0x00, 0x00, 10));
+}

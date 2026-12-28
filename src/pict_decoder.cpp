@@ -249,7 +249,8 @@ void writeRectRegion10(uint8_t out[10], const MacRect& r) {
 } // namespace
 
 bool PictDecoder::drawPicture(Memory& mem, QuickDraw& qd, ColorQD& cqd,
-                              uint32_t currentPort, uint32_t picHandle, const MacRect& dstRect) {
+                              uint32_t currentPort, uint32_t picHandle, const MacRect& dstRect,
+                              PictStats* stats) {
     if (!picHandle || dstRect.empty()) return false;
     uint32_t sz = mem.getHandleSize(picHandle);
     uint32_t p  = mem.derefHandle(picHandle);
@@ -257,12 +258,56 @@ bool PictDecoder::drawPicture(Memory& mem, QuickDraw& qd, ColorQD& cqd,
 
     std::vector<uint8_t> buf(sz);
     mem.readBytes(p, buf.data(), sz);
-    return drawPictureBytes(mem, qd, cqd, currentPort, buf.data(), buf.size(), dstRect);
+    return drawPictureBytes(mem, qd, cqd, currentPort, buf.data(), buf.size(), dstRect, stats);
 }
+
+namespace {
+// Peek-only opcode census for Picture Utilities (never consumes bytes from the interpreter stream)
+void accumulatePictStats(uint16_t op, const uint8_t* d, size_t avail, PictStats& st) {
+    auto s16 = [&](size_t o) -> int16_t {
+        return (o + 2 <= avail) ? static_cast<int16_t>((d[o] << 8) | d[o + 1]) : 0;
+    };
+    auto u16 = [&](size_t o) -> uint16_t { return static_cast<uint16_t>(s16(o)); };
+    auto u32 = [&](size_t o) -> uint32_t {
+        return (o + 4 <= avail) ? (static_cast<uint32_t>(d[o]) << 24) | (static_cast<uint32_t>(d[o + 1]) << 16) |
+                                  (static_cast<uint32_t>(d[o + 2]) << 8) | d[o + 3] : 0u;
+    };
+    auto inFamily = [&](uint16_t base) { return (op >= base && op <= base + 4u) || (op >= base + 8u && op <= base + 12u); };
+    if (op >= 0x0020 && op <= 0x0023) ++st.lineCount;
+    else if (op >= 0x0028 && op <= 0x002B) ++st.textCount;
+    else if (inFamily(0x0030)) ++st.rectCount;
+    else if (inFamily(0x0040)) ++st.rRectCount;
+    else if (inFamily(0x0050)) ++st.ovalCount;
+    else if (inFamily(0x0060)) ++st.arcCount;
+    else if (inFamily(0x0070)) ++st.polyCount;
+    else if (inFamily(0x0080)) ++st.regionCount;
+    else if (op == 0x0090 || op == 0x0091 || op == 0x0098 || op == 0x0099) {
+        uint16_t rb = u16(0);
+        if (rb & 0x8000u) {
+            ++st.pixMapCount;
+            st.maxDepth = std::max<int16_t>(st.maxDepth, s16(28)); // rowBytes,bounds,pmVersion,packType,packSize,hRes,vRes,pixelType -> pixelSize
+        } else {
+            ++st.bitMapCount;
+        }
+    } else if (op == 0x009A || op == 0x009B) {
+        ++st.pixMapCount;
+        st.maxDepth = std::max<int16_t>(st.maxDepth, s16(4 + 28)); // baseAddr(4) precedes the PixMap header
+    } else if (op == 0x00A0 || op == 0x00A1) {
+        ++st.commentCount;
+        st.commentKinds.insert(s16(0));
+    } else if (op == 0x0003) {
+        st.fontIds.insert(s16(0));
+    } else if (op == 0x002C) {
+        st.fontIds.insert(s16(2));
+    } else if (op == 0x0C00) {
+        if (s16(0) == -2) { st.hRes = u32(4); st.vRes = u32(8); }
+    }
+}
+} // namespace
 
 bool PictDecoder::drawPictureBytes(Memory& mem, QuickDraw& qd, ColorQD& cqd,
                                    uint32_t currentPort, const uint8_t* data, size_t len,
-                                   const MacRect& dstRect) {
+                                   const MacRect& dstRect, PictStats* stats) {
     (void)mem;
     if (!data || len < 12 || dstRect.empty()) return false;
 
@@ -270,6 +315,7 @@ bool PictDecoder::drawPictureBytes(Memory& mem, QuickDraw& qd, ColorQD& cqd,
     /*uint16_t picSize =*/ br.u16();
     MacRect picFrame = br.rect();
     if (picFrame.empty()) return false;
+    if (stats) stats->frame = picFrame;
 
     // Detect PICT v1 vs PICT v2
     bool isV2 = false;
@@ -547,6 +593,10 @@ bool PictDecoder::drawPictureBytes(Memory& mem, QuickDraw& qd, ColorQD& cqd,
 
         uint16_t op = isV2 ? br.u16() : br.u8();
         if (op == 0x00FF) break; // OpEndPic
+        if (stats) {
+            stats->isV2 = isV2;
+            accumulatePictStats(op, br.data + br.pos, br.len - br.pos, *stats);
+        }
 
         switch (op) {
             case 0x0000: // NOP

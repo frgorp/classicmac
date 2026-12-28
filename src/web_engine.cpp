@@ -4342,6 +4342,162 @@ static std::string resolveCssLightDark(const std::string& css) {
     return cur;
 }
 
+// =========================================================================
+// Modern CSS typography rewrites: writing-mode, string list markers & text-underline-offset (encoded for
+// the font layer). Multi-column layout (column-count/-width/-gap/-rule/-span) is native in litehtml.
+// =========================================================================
+static std::vector<std::string> splitCssDeclarations(const std::string& body) {
+    std::vector<std::string> out;
+    int paren = 0;
+    bool inStr = false;
+    char q = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < body.size(); ++i) {
+        char ch = body[i];
+        if (inStr) {
+            if (ch == '\\' && i + 1 < body.size()) { ++i; continue; }
+            if (ch == q) inStr = false;
+            continue;
+        }
+        if (ch == '"' || ch == '\'') { inStr = true; q = ch; }
+        else if (ch == '(') ++paren;
+        else if (ch == ')' && paren > 0) --paren;
+        else if (ch == ';' && paren == 0) { out.push_back(body.substr(start, i - start)); start = i + 1; }
+    }
+    if (start < body.size()) out.push_back(body.substr(start));
+    return out;
+}
+
+static std::string cssListMarkerSelector(const std::string& selectorList) {
+    std::string out;
+    for (const auto& part : splitCssTopLevelList(selectorList)) {
+        std::string sel = trimASCII(part);
+        if (sel.empty()) continue;
+        size_t lastSp = sel.find_last_of(" >+~");
+        std::string lastComp = toLowerASCII(lastSp == std::string::npos ? sel : sel.substr(lastSp + 1));
+        bool targetsLi = (lastComp.rfind("li", 0) == 0 &&
+                          (lastComp.size() == 2 || !std::isalnum(static_cast<unsigned char>(lastComp[2]))));
+        if (!out.empty()) out += ", ";
+        out += targetsLi ? (sel + "::before") : (sel + " > li::before");
+    }
+    return out;
+}
+
+// Rewrites one declaration block. `selector` (may be null for inline styles) is used to emit extra rules
+// (string list markers) into `extraRules`.
+static std::string rewriteModernLayoutDecls(const std::string& body, const std::string* selector, std::string& extraRules) {
+    std::string low = toLowerASCII(body);
+    if (low.find("writing-mode") == std::string::npos &&
+        low.find("underline-offset") == std::string::npos && low.find("list-style") == std::string::npos &&
+        low.find("text-orientation") == std::string::npos) {
+        return body;
+    }
+    std::vector<std::string> decls = splitCssDeclarations(body);
+    std::string out;
+    bool changed = false;
+    for (const auto& d : decls) {
+        size_t colon = d.find(':');
+        if (colon == std::string::npos) { if (!trimASCII(d).empty()) out += d + ";"; continue; }
+        std::string name = toLowerASCII(trimASCII(d.substr(0, colon)));
+        std::string value = trimASCII(d.substr(colon + 1));
+        std::string lval = toLowerASCII(value);
+        std::string important;
+        size_t imp = lval.find("!important");
+        if (imp != std::string::npos) { important = " !important"; value = trimASCII(value.substr(0, imp)); lval = toLowerASCII(value); }
+        if (name == "writing-mode" || name == "-webkit-writing-mode" || name == "-ms-writing-mode") {
+            changed = true;
+            if (lval.rfind("vertical", 0) == 0 || lval.rfind("sideways", 0) == 0 || lval.rfind("tb", 0) == 0) {
+                // Upright vertical text: one glyph per line box, stacked top-to-bottom
+                out += "width:1.3em" + important + ";word-break:break-all;overflow-wrap:anywhere;"
+                       "text-align:center;line-height:1.2;white-space:normal;";
+            }
+            continue;
+        }
+        if (name == "text-orientation" || name == "-webkit-text-orientation") { changed = true; continue; }
+        if (name == "text-underline-offset") {
+            changed = true;
+            char* ep = nullptr;
+            double v = std::strtod(lval.c_str(), &ep);
+            if (ep && ep != lval.c_str()) {
+                std::string unit = trimASCII(std::string(ep));
+                int g = 77, r;
+                if (unit == "em") { g = 78; r = static_cast<int>(std::lround(v * 10.0)) + 64; }
+                else r = static_cast<int>(std::lround(v)) + 64;
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "text-emphasis-color:rgb(%d,%d,87);", std::clamp(r, 0, 255), g);
+                out += buf;
+            }
+            continue;
+        }
+        if ((name == "list-style-type" || name == "list-style") && (lval.find('"') != std::string::npos || lval.find('\'') != std::string::npos)) {
+            changed = true;
+            size_t q0 = value.find_first_of("\"'");
+            size_t q1 = (q0 == std::string::npos) ? std::string::npos : value.find(value[q0], q0 + 1);
+            out += "list-style-type:none" + important + ";";
+            if (name == "list-style") {
+                if (lval.find("inside") != std::string::npos) out += "list-style-position:inside;";
+            }
+            if (selector && q1 != std::string::npos) {
+                extraRules += cssListMarkerSelector(*selector) + "{content:" + value.substr(q0, q1 - q0 + 1) + ";}";
+            }
+            continue;
+        }
+        out += d + ";";
+    }
+    if (!changed) return body;
+    return out;
+}
+
+static std::string rewriteModernLayoutRules(const std::string& css, int depth = 0) {
+    if (depth > 8) return css;
+    std::string out;
+    out.reserve(css.size() + 64);
+    size_t i = 0;
+    while (i < css.size()) {
+        size_t s = skipCssWsAndComments(css, i);
+        out.append(css, i, s - i);
+        i = s;
+        if (i >= css.size()) break;
+        size_t e = findCssPreludeEnd(css, i);
+        if (e == std::string::npos) { out.append(css, i, std::string::npos); break; }
+        if (css[e] != '{') { out.append(css, i, e + 1 - i); i = e + 1; continue; }
+        size_t close = findMatchingCssBrace(css, e);
+        if (close == std::string::npos) { out.append(css, i, std::string::npos); break; }
+        std::string prelude = css.substr(i, e - i);
+        std::string body = css.substr(e + 1, close - e - 1);
+        if (!prelude.empty() && prelude[0] == '@') {
+            std::string lp = toLowerASCII(prelude);
+            if (lp.rfind("@media", 0) == 0 || lp.rfind("@supports", 0) == 0 || lp.rfind("@container", 0) == 0 ||
+                lp.rfind("@layer", 0) == 0 || lp.rfind("@document", 0) == 0) {
+                out += prelude + "{" + rewriteModernLayoutRules(body, depth + 1) + "}";
+            } else {
+                out.append(css, i, close + 1 - i);
+            }
+        } else {
+            std::string extra;
+            std::string trimmedSel = trimASCII(prelude);
+            out += prelude + "{" + rewriteModernLayoutDecls(body, &trimmedSel, extra) + "}";
+            out += extra;
+        }
+        i = close + 1;
+    }
+    return out;
+}
+
+static std::string rewriteModernLayoutCss(const std::string& css) {
+    std::string low = toLowerASCII(css);
+    if (low.find("writing-mode") == std::string::npos &&
+        low.find("underline-offset") == std::string::npos && low.find("list-style") == std::string::npos &&
+        low.find("text-orientation") == std::string::npos) {
+        return css;
+    }
+    if (css.find('{') == std::string::npos) {
+        std::string extra;
+        return rewriteModernLayoutDecls(css, nullptr, extra);
+    }
+    return rewriteModernLayoutRules(css);
+}
+
 // Resolve @supports, CSS Nesting, :is()/:where(), logical properties, color-mix(), @media calc(...), CSS Generated Content alt-text, min()/max()/clamp(), letter-spacing, small-caps, and place-*!
 static std::string preprocessCssForLitehtml(const std::string& rawCss, int viewportW = 1024, int viewportH = 768) {
     double vw = static_cast<double>(std::max(160, viewportW));
@@ -4351,6 +4507,7 @@ static std::string preprocessCssForLitehtml(const std::string& rawCss, int viewp
     css = resolveCssCascadeLayers(css);
     css = resolveCssLightDark(css);
     css = flattenCssNesting(css);
+    css = rewriteModernLayoutCss(css);
     css = expandCssIsWhereSelectors(css);
     css = expandCssLogicalProperties(css);
     css = resolveCssColorMix(css);
@@ -4447,7 +4604,10 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                         lhtml.find("place-items") != std::string::npos ||
                         lhtml.find("place-content") != std::string::npos ||
                         lhtml.find("place-self") != std::string::npos ||
-                        lhtml.find("light-dark(") != std::string::npos);
+                        lhtml.find("light-dark(") != std::string::npos ||
+                        lhtml.find("writing-mode") != std::string::npos ||
+                        lhtml.find("underline-offset") != std::string::npos ||
+                        lhtml.find("list-style") != std::string::npos);
     bool hasPrefMedia = (lhtml.find("prefers-") != std::string::npos ||
                          lhtml.find("forced-colors") != std::string::npos);
     bool hasStyleNeeds = hasStyleTag && (hasMathOrLs || hasPrefMedia ||
@@ -4577,7 +4737,9 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
                 lval.find("inset") != std::string::npos || lval.find("letter-spacing") != std::string::npos ||
                 lval.find("small-caps") != std::string::npos ||
                 lval.find("place-items") != std::string::npos || lval.find("place-content") != std::string::npos ||
-                lval.find("place-self") != std::string::npos || lval.find("light-dark(") != std::string::npos) {
+                lval.find("place-self") != std::string::npos || lval.find("light-dark(") != std::string::npos ||
+                lval.find("writing-mode") != std::string::npos ||
+                lval.find("underline-offset") != std::string::npos || lval.find("list-style") != std::string::npos) {
                 std::string rewritten = preprocessCssForLitehtml(val, viewportW, viewportH);
                 out.append(work, p, vs + 1 - p);
                 out += rewritten;
@@ -4590,6 +4752,36 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
         work = std::move(out);
     }
     return work;
+}
+
+// Map a device pixel into the gradient's background tile (background-size / -position / -repeat).
+// Returns false when the pixel lies outside a non-repeating tile.
+static bool mapGradientTile(const litehtml::background_layer& layer, int gxOff, int gyOff,
+                            float fx, float fy, float& tx, float& ty) {
+    tx = fx;
+    ty = fy;
+    const float ow = layer.origin_box.width.value();
+    const float oh = layer.origin_box.height.value();
+    if (ow <= 0.5f || oh <= 0.5f) return true;
+    const float ox = static_cast<float>(gxOff) + layer.origin_box.x.value();
+    const float oy = static_cast<float>(gyOff) + layer.origin_box.y.value();
+    const bool repX = (layer.repeat == litehtml::background_repeat_repeat || layer.repeat == litehtml::background_repeat_repeat_x);
+    const bool repY = (layer.repeat == litehtml::background_repeat_repeat || layer.repeat == litehtml::background_repeat_repeat_y);
+    if (repX) {
+        float d = std::fmod(fx - ox, ow);
+        if (d < 0.0f) d += ow;
+        tx = ox + d;
+    } else if (fx < ox || fx >= ox + ow) {
+        return false;
+    }
+    if (repY) {
+        float d = std::fmod(fy - oy, oh);
+        if (d < 0.0f) d += oh;
+        ty = oy + d;
+    } else if (fy < oy || fy >= oy + oh) {
+        return false;
+    }
+    return true;
 }
 
 static bool hasAnyRadius(const litehtml::border_radiuses& r) {
@@ -6684,6 +6876,72 @@ private:
 // HTML5 <progress>, <meter>, <canvas> (2D), and <details>/<summary> Elements
 // =========================================================================
 
+// Marker text for numbered list-style-types (mirrors litehtml's list marker rendering)
+static std::string cssListMarkerText(int index, litehtml::list_style_type type) {
+    auto alpha = [](int n, char base) {
+        std::string out;
+        if (n <= 0) return std::to_string(n);
+        while (n > 0) { --n; out.insert(out.begin(), static_cast<char>(base + n % 26)); n /= 26; }
+        return out;
+    };
+    auto roman = [](int n, bool upper) {
+        if (n <= 0 || n >= 4000) return std::to_string(n);
+        static const int vals[] = {1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1};
+        static const char* syms[] = {"m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"};
+        std::string out;
+        for (int i = 0; i < 13; ++i) while (n >= vals[i]) { out += syms[i]; n -= vals[i]; }
+        if (upper) for (char& c : out) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return out;
+    };
+    switch (type) {
+        case litehtml::list_style_type_decimal: return std::to_string(index);
+        case litehtml::list_style_type_decimal_leading_zero:
+            return (index >= 0 && index < 10) ? "0" + std::to_string(index) : std::to_string(index);
+        case litehtml::list_style_type_lower_alpha:
+        case litehtml::list_style_type_lower_latin: return alpha(index, 'a');
+        case litehtml::list_style_type_upper_alpha:
+        case litehtml::list_style_type_upper_latin: return alpha(index, 'A');
+        case litehtml::list_style_type_lower_roman: return roman(index, false);
+        case litehtml::list_style_type_upper_roman: return roman(index, true);
+        default: return {};
+    }
+}
+
+// <li> honoring <ol reversed> (counting down from start or the item count) and <li value="N"> overrides
+class ListItemElement : public litehtml::html_tag {
+public:
+    explicit ListItemElement(const std::shared_ptr<litehtml::document>& doc) : litehtml::html_tag(doc) {}
+    void set_attr(const char* name, const char* val) override {
+        if (name && val && std::strcmp(name, "list_index") == 0) {
+            if (auto p = parent()) {
+                bool reversed = p->get_attr("reversed") != nullptr;
+                bool anyValue = false;
+                std::vector<litehtml::element::ptr> items;
+                for (const auto& ch : p->children()) {
+                    if (ch->css().get_display() == litehtml::display_list_item) {
+                        items.push_back(ch);
+                        if (ch->get_attr("value")) anyValue = true;
+                    }
+                }
+                if (reversed || anyValue) {
+                    const char* st = p->get_attr("start");
+                    int counter = st ? std::atoi(st) : (reversed ? static_cast<int>(items.size()) : 1);
+                    for (const auto& it : items) {
+                        if (const char* v = it->get_attr("value")) counter = std::atoi(v);
+                        if (it.get() == static_cast<litehtml::element*>(this)) {
+                            std::string sv = std::to_string(counter);
+                            litehtml::html_tag::set_attr(name, sv.c_str());
+                            return;
+                        }
+                        counter += reversed ? -1 : 1;
+                    }
+                }
+            }
+        }
+        litehtml::html_tag::set_attr(name, val);
+    }
+};
+
 class ProgressMeterElement : public litehtml::html_tag {
 public:
     ProgressMeterElement(const std::shared_ptr<litehtml::document>& doc,
@@ -7132,6 +7390,8 @@ struct WebFontHandle {
     litehtml::text_decoration_style decorationStyle = litehtml::text_decoration_style_solid;
     litehtml::web_color decorationColor = litehtml::web_color::current_color;
     float decorationThickness = 1.0f;
+    bool hasUnderlineOffset = false;   // CSS text-underline-offset (px below the alphabetic baseline)
+    float underlineOffset = 0.0f;
     TTFontMetrics cachedMetrics;
     bool useTrueType = false;
     bool smallCaps = false;
@@ -7700,6 +7960,24 @@ public:
         fh->decorationStyle = descr.decoration_style;
         fh->decorationColor = descr.decoration_color;
         fh->decorationThickness = std::max(1.0f, sz / 14.0f);
+        // CSS text-decoration-thickness (px / em / %), ignoring auto & from-font
+        if (!descr.decoration_thickness.is_predefined() && descr.decoration_thickness.val() > 0.0f) {
+            float tv = descr.decoration_thickness.val();
+            switch (descr.decoration_thickness.units()) {
+                case litehtml::css_units_em: tv *= sz; break;
+                case litehtml::css_units_percentage: tv = tv * sz / 100.0f; break;
+                case litehtml::css_units_pt: tv *= 96.0f / 72.0f; break;
+                default: break;
+            }
+            fh->decorationThickness = std::clamp(tv, 1.0f, 24.0f);
+        }
+        // CSS text-underline-offset, forwarded by the preprocessor through text-emphasis-color rgb(R, 77|78, 87)
+        if (descr.emphasis_color.blue == 87 && (descr.emphasis_color.green == 77 || descr.emphasis_color.green == 78)) {
+            float off = static_cast<float>(static_cast<int>(descr.emphasis_color.red) - 64);
+            if (descr.emphasis_color.green == 78) off = off / 10.0f * sz;
+            fh->hasUnderlineOffset = true;
+            fh->underlineOffset = off;
+        }
 
         // Parse CSS letter-spacing / font-variant: small-caps forwarded via text-emphasis-style
         if (descr.emphasis_style == "__mwsc") {
@@ -7996,7 +8274,8 @@ public:
                     }
                 };
                 if (fh->decorationLine & litehtml::text_decoration_line_underline) {
-                    drawDecoLine(curSt.origin.v + static_cast<int>(std::lround(baselineY + fh->cachedMetrics.underlinePos)));
+                    float ulY = fh->hasUnderlineOffset ? (baselineY + fh->underlineOffset) : (baselineY + fh->cachedMetrics.underlinePos);
+                    drawDecoLine(curSt.origin.v + static_cast<int>(std::lround(ulY)));
                 }
                 if (fh->decorationLine & litehtml::text_decoration_line_line_through) {
                     drawDecoLine(curSt.origin.v + static_cast<int>(std::lround(baselineY - fh->cachedMetrics.xHeight * 0.45f)));
@@ -8589,7 +8868,9 @@ public:
                     cov *= sampleMaskStack(gx, gy);
                     if (cov <= 0.002f) continue;
                 }
-                float t = (len2 > 1e-6f) ? ((fx - sx) * vx + (fy - sy) * vy) / len2 : 0.0f;
+                float tfx = fx, tfy = fy;
+                if (!mapGradientTile(layer, gxOff, gyOff, fx, fy, tfx, tfy)) continue;
+                float t = (len2 > 1e-6f) ? ((tfx - sx) * vx + (tfy - sy) * vy) / len2 : 0.0f;
                 auto c = sampleGradientStops(grad.color_points, t);
                 uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(c.alpha * cov * op)), 0, 255));
                 RGBColor gc{c.red, c.green, c.blue};
@@ -8645,7 +8926,9 @@ public:
                     cov *= sampleMaskStack(gx, gy);
                     if (cov <= 0.002f) continue;
                 }
-                float dxn = (fx - cx) / rx, dyn = (fy - cy) / ry;
+                float tfx = fx, tfy = fy;
+                if (!mapGradientTile(layer, gxOff, gyOff, fx, fy, tfx, tfy)) continue;
+                float dxn = (tfx - cx) / rx, dyn = (tfy - cy) / ry;
                 float t = std::sqrt(dxn * dxn + dyn * dyn);
                 auto c = sampleGradientStops(grad.color_points, t);
                 uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(c.alpha * cov * op)), 0, 255));
@@ -8701,7 +8984,9 @@ public:
                     cov *= sampleMaskStack(gx, gy);
                     if (cov <= 0.002f) continue;
                 }
-                float ang = std::atan2(fx - cx, -(fy - cy)) - startRad;
+                float tfx = fx, tfy = fy;
+                if (!mapGradientTile(layer, gxOff, gyOff, fx, fy, tfx, tfy)) continue;
+                float ang = std::atan2(tfx - cx, -(tfy - cy)) - startRad;
                 while (ang < 0.0f) ang += 2.0f * kPi;
                 while (ang >= 2.0f * kPi) ang -= 2.0f * kPi;
                 float t = ang / (2.0f * kPi);
@@ -9467,6 +9752,9 @@ public:
         }
         if (t == "progress" || t == "meter") {
             return std::make_shared<ProgressMeterElement>(doc, this, t == "meter");
+        }
+        if (t == "li") {
+            return std::make_shared<ListItemElement>(doc);
         }
         if (t == "canvas") {
             return std::make_shared<CanvasElement>(doc, this, nextCanvasIdx++);
@@ -12449,6 +12737,238 @@ static JSValue jsStorageOp(JSContext* ctx, JSValueConst, int argc, JSValueConst*
             JS_SetPropertyUint32(ctx, arr, idx++, JS_NewString(ctx, kv.first.c_str()));
         }
         return arr;
+    }
+    return JS_NULL;
+}
+
+// =========================================================================
+// Pure C++ SHA-1 / SHA-256 / SHA-384 / SHA-512 (FIPS 180-4) for crypto.subtle.digest
+// Byte-oriented big-endian word assembly keeps this correct on x86, PowerPC & 68k alike.
+// =========================================================================
+static std::vector<uint8_t> shaPadMessage(const uint8_t* data, size_t len, size_t blockBytes) {
+    const size_t lenFieldBytes = (blockBytes == 128) ? 16u : 8u;
+    std::vector<uint8_t> msg(data, data + len);
+    msg.push_back(0x80);
+    while ((msg.size() + lenFieldBytes) % blockBytes != 0) msg.push_back(0);
+    const uint64_t bitLen = static_cast<uint64_t>(len) * 8u;
+    for (size_t i = 0; i + 8 < lenFieldBytes; ++i) msg.push_back(0);
+    for (int i = 7; i >= 0; --i) msg.push_back(static_cast<uint8_t>((bitLen >> (i * 8)) & 0xFFu));
+    return msg;
+}
+
+static inline uint32_t shaRotl32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
+static inline uint32_t shaRotr32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+static inline uint64_t shaRotr64(uint64_t x, int n) { return (x >> n) | (x << (64 - n)); }
+
+static std::vector<uint8_t> computeSha1(const uint8_t* data, size_t len) {
+    std::vector<uint8_t> msg = shaPadMessage(data, len, 64);
+    uint32_t h[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
+    uint32_t w[80];
+    for (size_t off = 0; off < msg.size(); off += 64) {
+        for (int i = 0; i < 16; ++i) {
+            const uint8_t* p = msg.data() + off + static_cast<size_t>(i) * 4u;
+            w[i] = (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+                   (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+        }
+        for (int i = 16; i < 80; ++i) w[i] = shaRotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; ++i) {
+            uint32_t f, k;
+            if (i < 20)      { f = (b & c) | (~b & d);          k = 0x5A827999u; }
+            else if (i < 40) { f = b ^ c ^ d;                   k = 0x6ED9EBA1u; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+            else             { f = b ^ c ^ d;                   k = 0xCA62C1D6u; }
+            uint32_t t = shaRotl32(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = shaRotl32(b, 30); b = a; a = t;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+    }
+    std::vector<uint8_t> out;
+    for (uint32_t v : h) for (int s = 24; s >= 0; s -= 8) out.push_back(static_cast<uint8_t>((v >> s) & 0xFFu));
+    return out;
+}
+
+static std::vector<uint8_t> computeSha256(const uint8_t* data, size_t len) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+    std::vector<uint8_t> msg = shaPadMessage(data, len, 64);
+    uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    uint32_t w[64];
+    for (size_t off = 0; off < msg.size(); off += 64) {
+        for (int i = 0; i < 16; ++i) {
+            const uint8_t* p = msg.data() + off + static_cast<size_t>(i) * 4u;
+            w[i] = (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+                   (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = shaRotr32(w[i - 15], 7) ^ shaRotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = shaRotr32(w[i - 2], 17) ^ shaRotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = shaRotr32(e, 6) ^ shaRotr32(e, 11) ^ shaRotr32(e, 25);
+            uint32_t ch = (e & f) ^ (~e & g);
+            uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+            uint32_t S0 = shaRotr32(a, 2) ^ shaRotr32(a, 13) ^ shaRotr32(a, 22);
+            uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + mj;
+            hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+    std::vector<uint8_t> out;
+    for (uint32_t v : h) for (int s = 24; s >= 0; s -= 8) out.push_back(static_cast<uint8_t>((v >> s) & 0xFFu));
+    return out;
+}
+
+static std::vector<uint8_t> computeSha512Family(const uint8_t* data, size_t len, bool is384) {
+    static const uint64_t k[80] = {
+        0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+        0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+        0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+        0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+        0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+        0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+        0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+        0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+        0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+        0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+        0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+        0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+        0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+        0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+        0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+        0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+        0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+        0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+        0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+        0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL};
+    uint64_t h[8];
+    if (is384) {
+        const uint64_t init[8] = {0xcbbb9d5dc1059ed8ULL, 0x629a292a367cd507ULL, 0x9159015a3070dd17ULL, 0x152fecd8f70e5939ULL,
+                                  0x67332667ffc00b31ULL, 0x8eb44a8768581511ULL, 0xdb0c2e0d64f98fa7ULL, 0x47b5481dbefa4fa4ULL};
+        for (int i = 0; i < 8; ++i) h[i] = init[i];
+    } else {
+        const uint64_t init[8] = {0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+                                  0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL};
+        for (int i = 0; i < 8; ++i) h[i] = init[i];
+    }
+    std::vector<uint8_t> msg = shaPadMessage(data, len, 128);
+    uint64_t w[80];
+    for (size_t off = 0; off < msg.size(); off += 128) {
+        for (int i = 0; i < 16; ++i) {
+            uint64_t v = 0;
+            for (int b = 0; b < 8; ++b) v = (v << 8) | msg[off + static_cast<size_t>(i) * 8u + static_cast<size_t>(b)];
+            w[i] = v;
+        }
+        for (int i = 16; i < 80; ++i) {
+            uint64_t s0 = shaRotr64(w[i - 15], 1) ^ shaRotr64(w[i - 15], 8) ^ (w[i - 15] >> 7);
+            uint64_t s1 = shaRotr64(w[i - 2], 19) ^ shaRotr64(w[i - 2], 61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint64_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 80; ++i) {
+            uint64_t S1 = shaRotr64(e, 14) ^ shaRotr64(e, 18) ^ shaRotr64(e, 41);
+            uint64_t ch = (e & f) ^ (~e & g);
+            uint64_t t1 = hh + S1 + ch + k[i] + w[i];
+            uint64_t S0 = shaRotr64(a, 28) ^ shaRotr64(a, 34) ^ shaRotr64(a, 39);
+            uint64_t mj = (a & b) ^ (a & c) ^ (b & c);
+            uint64_t t2 = S0 + mj;
+            hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+    std::vector<uint8_t> out;
+    const int words = is384 ? 6 : 8;
+    for (int i = 0; i < words; ++i) for (int s = 56; s >= 0; s -= 8) out.push_back(static_cast<uint8_t>((h[i] >> s) & 0xFFu));
+    return out;
+}
+
+static JSValue jsDigest(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 2) return JS_ThrowTypeError(ctx, "digest requires (algorithm, ArrayBuffer)");
+    const char* algS = JS_ToCString(ctx, argv[0]);
+    std::string alg = algS ? algS : "";
+    if (algS) JS_FreeCString(ctx, algS);
+    size_t len = 0;
+    uint8_t* bytes = JS_GetArrayBuffer(ctx, &len, argv[1]);
+    if (!bytes && len != 0) return JS_EXCEPTION;
+    if (!bytes) JS_FreeValue(ctx, JS_GetException(ctx));
+    static const uint8_t kEmpty[1] = {0};
+    const uint8_t* src = bytes ? bytes : kEmpty;
+    std::vector<uint8_t> out;
+    if (alg == "SHA-1") out = computeSha1(src, len);
+    else if (alg == "SHA-256") out = computeSha256(src, len);
+    else if (alg == "SHA-384") out = computeSha512Family(src, len, true);
+    else if (alg == "SHA-512") out = computeSha512Family(src, len, false);
+    else return JS_ThrowTypeError(ctx, "Unsupported digest algorithm");
+    return JS_NewArrayBufferCopy(ctx, out.data(), out.size());
+}
+
+// IndexedDB session persistence: per-origin database name -> serialized JSON snapshot
+struct IdbSessionStore {
+    sync::mutex mu;
+    std::map<std::string, std::map<std::string, std::string>> dbs;
+};
+static IdbSessionStore& idbSessionStore() {
+    static IdbSessionStore s;
+    return s;
+}
+
+static JSValue jsIdbOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    auto* jctx = static_cast<JsExecContext*>(JS_GetContextOpaque(ctx));
+    if (argc < 1) return JS_NULL;
+    auto readArg = [&](int i) -> std::string {
+        if (i >= argc) return {};
+        size_t n = 0;
+        const char* s = JS_ToCStringLen(ctx, &n, argv[i]);
+        std::string r = s ? std::string(s, n) : std::string();
+        if (s) JS_FreeCString(ctx, s);
+        return r;
+    };
+    std::string op = readArg(0);
+    std::string origin = extractOriginKey(jctx ? jctx->pageUrl : "");
+    auto& st = idbSessionStore();
+    sync::lock_guard<sync::mutex> lk(st.mu);
+    auto& m = st.dbs[origin];
+    if (op == "load") {
+        auto it = m.find(readArg(1));
+        if (it == m.end()) return JS_NULL;
+        return JS_NewStringLen(ctx, it->second.data(), it->second.size());
+    }
+    if (op == "save") {
+        std::string name = readArg(1);
+        std::string data = readArg(2);
+        if (!name.empty() && data.size() <= 8u * 1024u * 1024u && (m.size() < 64 || m.count(name))) m[name] = std::move(data);
+        return JS_UNDEFINED;
+    }
+    if (op == "delete") {
+        m.erase(readArg(1));
+        return JS_UNDEFINED;
+    }
+    if (op == "list") {
+        std::string json = "[";
+        bool first = true;
+        for (const auto& kv : m) {
+            if (!first) json += ",";
+            first = false;
+            json += "\"";
+            for (char c : kv.first) {
+                if (c == '"' || c == '\\') { json += '\\'; json += c; }
+                else if (static_cast<unsigned char>(c) < 0x20) json += ' ';
+                else json += c;
+            }
+            json += "\"";
+        }
+        json += "]";
+        return JS_NewStringLen(ctx, json.data(), json.size());
     }
     return JS_NULL;
 }
@@ -15748,6 +16268,14 @@ static const char* kWebApiPolyfillJS = R"JS(
           for (var i = 0; i < copy.length; i++) this.appendChild(copy[i]);
           return c;
         }
+        // DOM move semantics: inserting a node that already has a parent first detaches it. Page-source
+        // elements moved for the first time are also removed from their original HTML location.
+        if (c.parentNode && typeof c.parentNode.removeChild === 'function') c.parentNode.removeChild(c);
+        if (c.nodeType === 1 && c.__fromPage && !c.__movedOut && c.id && this.__trackedPageEl && !this.__isShadowRoot) {
+          c.__movedOut = true;
+          if (!doc.__movedIds) doc.__movedIds = [];
+          doc.__movedIds.push(c.id);
+        }
         c.parentNode = this;
         c.parentElement = this;
         this.childNodes.push(c);
@@ -15804,6 +16332,15 @@ static const char* kWebApiPolyfillJS = R"JS(
           c.childNodes = []; c.children = [];
           for (var i = 0; i < copy.length; i++) this.insertBefore(copy[i], ref);
           return c;
+        }
+        if (c === ref) return c;
+        // DOM move semantics: inserting a node that already has a parent first detaches it. Page-source
+        // elements moved for the first time are also removed from their original HTML location.
+        if (c.parentNode && typeof c.parentNode.removeChild === 'function') c.parentNode.removeChild(c);
+        if (c.nodeType === 1 && c.__fromPage && !c.__movedOut && c.id && this.__trackedPageEl && !this.__isShadowRoot) {
+          c.__movedOut = true;
+          if (!doc.__movedIds) doc.__movedIds = [];
+          doc.__movedIds.push(c.id);
         }
         c.parentNode = this;
         c.parentElement = this;
@@ -17480,6 +18017,813 @@ static const char* kWebApiPolyfillJS = R"JS(
   };
   g.EventSource = EventSource;
 
+  // ===== Web Crypto: crypto.subtle.digest (pure C++ SHA-1 / SHA-256 / SHA-384 / SHA-512) =====
+  (function() {
+    function cryptoErr(name, msg) {
+      if (typeof g.DOMException === 'function') return new g.DOMException(msg, name);
+      var e = new Error(msg); e.name = name; return e;
+    }
+    function toBytes(data) {
+      if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(0));
+      if (ArrayBuffer.isView(data)) {
+        var src = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        var cp = new Uint8Array(src.length); cp.set(src); return cp;
+      }
+      return null;
+    }
+    var subtle = {
+      digest: function(alg, data) {
+        var name = String((alg && typeof alg === 'object') ? alg.name : alg).toUpperCase().replace(/^SHA(\d)/, 'SHA-$1');
+        if (name !== 'SHA-1' && name !== 'SHA-256' && name !== 'SHA-384' && name !== 'SHA-512') {
+          return Promise.reject(cryptoErr('NotSupportedError', 'Unrecognized digest algorithm: ' + name));
+        }
+        var bytes = toBytes(data);
+        if (!bytes) return Promise.reject(new TypeError('crypto.subtle.digest: data must be a BufferSource'));
+        try {
+          var out = g.__macweb_digest(name, bytes.buffer);
+          return Promise.resolve(out);
+        } catch (e) { return Promise.reject(e); }
+      }
+    };
+    ['encrypt', 'decrypt', 'sign', 'verify', 'generateKey', 'deriveKey', 'deriveBits', 'importKey', 'exportKey',
+     'wrapKey', 'unwrapKey'].forEach(function(m) {
+      subtle[m] = function() { return Promise.reject(cryptoErr('NotSupportedError', 'crypto.subtle.' + m + ' is not supported')); };
+    });
+    if (g.crypto) g.crypto.subtle = subtle;
+    g.SubtleCrypto = function SubtleCrypto() { throw new TypeError('Illegal constructor'); };
+  })();
+
+  // ===== IndexedDB (clean-room, transactional, persisted per origin for the browser session) =====
+  (function() {
+    function idbErr(name, msg) {
+      if (typeof g.DOMException === 'function') return new g.DOMException(msg || name, name);
+      var e = new Error(msg || name); e.name = name; return e;
+    }
+    var queue = [], scheduled = false;
+    function runQueue() {
+      while (queue.length) {
+        var t = queue.shift();
+        try { t(); } catch (e) { g.console.error('[IndexedDB] ' + e); }
+      }
+      scheduled = false;
+    }
+    function schedule(fn) {
+      queue.push(fn);
+      if (!scheduled) { scheduled = true; Promise.resolve().then(runQueue); }
+    }
+    function fire(target, type, props) {
+      var ev = new g.Event(type, { bubbles: false, cancelable: type === 'error' });
+      if (props) for (var k in props) ev[k] = props[k];
+      target.dispatchEvent(ev);
+      return ev;
+    }
+    function domList(arr) {
+      var l = arr.slice().sort();
+      l.contains = function(s) { return this.indexOf(String(s)) >= 0; };
+      l.item = function(i) { return (i >= 0 && i < this.length) ? this[i] : null; };
+      return l;
+    }
+    function clone(v, depth) {
+      depth = depth || 0;
+      if (depth > 64) throw idbErr('DataCloneError', 'Value is too deeply nested');
+      if (v === null || typeof v !== 'object') {
+        if (typeof v === 'function' || typeof v === 'symbol') throw idbErr('DataCloneError', 'Value could not be cloned');
+        return v;
+      }
+      if (v instanceof Date) return new Date(v.getTime());
+      if (v instanceof RegExp) return new RegExp(v.source, v.flags);
+      if (v instanceof ArrayBuffer) return v.slice(0);
+      if (ArrayBuffer.isView(v)) return new v.constructor(v);
+      if (g.Blob && v instanceof g.Blob) return v;
+      if (typeof Map !== 'undefined' && v instanceof Map) {
+        var m = new Map(); v.forEach(function(val, key) { m.set(clone(key, depth + 1), clone(val, depth + 1)); }); return m;
+      }
+      if (typeof Set !== 'undefined' && v instanceof Set) {
+        var s = new Set(); v.forEach(function(val) { s.add(clone(val, depth + 1)); }); return s;
+      }
+      if (Array.isArray(v)) { var a = new Array(v.length); for (var i = 0; i < v.length; i++) a[i] = clone(v[i], depth + 1); return a; }
+      var o = {};
+      for (var k in v) { if (Object.prototype.hasOwnProperty.call(v, k)) o[k] = clone(v[k], depth + 1); }
+      return o;
+    }
+    function keyType(k) {
+      if (typeof k === 'number') return isNaN(k) ? -1 : 1;
+      if (k instanceof Date) return isNaN(k.getTime()) ? -1 : 2;
+      if (typeof k === 'string') return 3;
+      if (k instanceof ArrayBuffer || ArrayBuffer.isView(k)) return 4;
+      if (Array.isArray(k)) return 5;
+      return -1;
+    }
+    function validKey(k, depth) {
+      var t = keyType(k);
+      if (t < 0) return false;
+      if (t === 5) {
+        if ((depth || 0) > 16) return false;
+        for (var i = 0; i < k.length; i++) if (!validKey(k[i], (depth || 0) + 1)) return false;
+      }
+      return true;
+    }
+    function bytesOf(k) { return (k instanceof ArrayBuffer) ? new Uint8Array(k) : new Uint8Array(k.buffer, k.byteOffset, k.byteLength); }
+    function cmp(a, b) {
+      var ta = keyType(a), tb = keyType(b);
+      if (ta !== tb) return ta < tb ? -1 : 1;
+      if (ta === 2) { a = a.getTime(); b = b.getTime(); }
+      if (ta === 1 || ta === 2 || ta === 3) return a < b ? -1 : (a > b ? 1 : 0);
+      if (ta === 4) {
+        var x = bytesOf(a), y = bytesOf(b), n = Math.min(x.length, y.length);
+        for (var i = 0; i < n; i++) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;
+        return x.length === y.length ? 0 : (x.length < y.length ? -1 : 1);
+      }
+      if (ta === 5) {
+        var m = Math.min(a.length, b.length);
+        for (var j = 0; j < m; j++) { var c = cmp(a[j], b[j]); if (c !== 0) return c; }
+        return a.length === b.length ? 0 : (a.length < b.length ? -1 : 1);
+      }
+      return 0;
+    }
+    function extract(value, kp) {
+      if (Array.isArray(kp)) {
+        var out = [];
+        for (var i = 0; i < kp.length; i++) { var v = extract(value, kp[i]); if (v === undefined) return undefined; out.push(v); }
+        return out;
+      }
+      if (kp === '') return value;
+      var parts = String(kp).split('.'), cur = value;
+      for (var p = 0; p < parts.length; p++) {
+        if (cur === null || cur === undefined) return undefined;
+        if (typeof cur === 'string' && parts[p] === 'length') { cur = cur.length; continue; }
+        if (typeof cur !== 'object') return undefined;
+        cur = cur[parts[p]];
+      }
+      return cur;
+    }
+    function inject(value, kp, key) {
+      var parts = String(kp).split('.'), cur = value;
+      for (var i = 0; i < parts.length - 1; i++) {
+        if (cur[parts[i]] === undefined || cur[parts[i]] === null) cur[parts[i]] = {};
+        cur = cur[parts[i]];
+      }
+      cur[parts[parts.length - 1]] = key;
+    }
+    function find(records, key) {
+      var lo = 0, hi = records.length;
+      while (lo < hi) { var mid = (lo + hi) >> 1; if (cmp(records[mid].k, key) < 0) lo = mid + 1; else hi = mid; }
+      return { i: lo, found: lo < records.length && cmp(records[lo].k, key) === 0 };
+    }
+
+    function IDBKeyRange(lower, upper, lo, uo) {
+      this.lower = lower; this.upper = upper; this.lowerOpen = !!lo; this.upperOpen = !!uo;
+    }
+    IDBKeyRange.only = function(v) { if (!validKey(v)) throw idbErr('DataError', 'Invalid key'); return new IDBKeyRange(v, v, false, false); };
+    IDBKeyRange.lowerBound = function(v, open) { if (!validKey(v)) throw idbErr('DataError', 'Invalid key'); return new IDBKeyRange(v, undefined, open, true); };
+    IDBKeyRange.upperBound = function(v, open) { if (!validKey(v)) throw idbErr('DataError', 'Invalid key'); return new IDBKeyRange(undefined, v, true, open); };
+    IDBKeyRange.bound = function(l, u, lo, uo) {
+      if (!validKey(l) || !validKey(u)) throw idbErr('DataError', 'Invalid key');
+      if (cmp(l, u) > 0) throw idbErr('DataError', 'Lower bound is greater than upper bound');
+      return new IDBKeyRange(l, u, lo, uo);
+    };
+    IDBKeyRange.prototype.includes = function(k) {
+      if (this.lower !== undefined) { var c = cmp(k, this.lower); if (c < 0 || (c === 0 && this.lowerOpen)) return false; }
+      if (this.upper !== undefined) { var d = cmp(k, this.upper); if (d > 0 || (d === 0 && this.upperOpen)) return false; }
+      return true;
+    };
+    function toRange(q) {
+      if (q === undefined || q === null) return null;
+      if (q instanceof IDBKeyRange) return q;
+      if (!validKey(q)) throw idbErr('DataError', 'The parameter is not a valid key.');
+      return IDBKeyRange.only(q);
+    }
+    function inRange(r, k) { return !r || r.includes(k); }
+
+    // Session persistence (native per-origin store), Date/binary-aware JSON
+    function save(data) {
+      if (typeof g.__macweb_idb_op !== 'function') return;
+      try {
+        var json = JSON.stringify(data, function(k, v) {
+          var o = this[k];
+          if (o instanceof Date) return { __mwD: o.getTime() };
+          if (o instanceof ArrayBuffer) return { __mwAB: Array.prototype.slice.call(new Uint8Array(o)) };
+          if (o && ArrayBuffer.isView(o)) return { __mwU8: Array.prototype.slice.call(new Uint8Array(o.buffer, o.byteOffset, o.byteLength)) };
+          return v;
+        });
+        g.__macweb_idb_op('save', data.name, json);
+      } catch (e) { g.console.warn('[IndexedDB] persist failed: ' + e); }
+    }
+    var dbs = Object.create(null);
+    function load(name) {
+      if (dbs[name]) return dbs[name];
+      if (typeof g.__macweb_idb_op !== 'function') return null;
+      var json = g.__macweb_idb_op('load', name);
+      if (!json) return null;
+      try {
+        var d = JSON.parse(json, function(k, v) {
+          if (v && typeof v === 'object') {
+            if (v.__mwD !== undefined) return new Date(v.__mwD);
+            if (v.__mwAB) return new Uint8Array(v.__mwAB).buffer;
+            if (v.__mwU8) return new Uint8Array(v.__mwU8);
+          }
+          return v;
+        });
+        dbs[name] = d;
+        return d;
+      } catch (e) { return null; }
+    }
+
+    function IDBRequest(source, tx) {
+      attachEventTarget(this);
+      this.result = undefined; this.error = null; this.source = source || null; this.transaction = tx || null;
+      this.readyState = 'pending'; this.onsuccess = null; this.onerror = null;
+    }
+    function IDBOpenDBRequest() { IDBRequest.call(this, null, null); this.onupgradeneeded = null; this.onblocked = null; }
+    IDBOpenDBRequest.prototype = Object.create(IDBRequest.prototype);
+
+    function IDBTransaction(db, names, mode) {
+      attachEventTarget(this);
+      this.db = db; this.mode = mode; this._names = names.slice(); this._pending = 0; this._done = false;
+      this._aborted = false; this._snapshot = null; this.error = null;
+      this.oncomplete = null; this.onerror = null; this.onabort = null; this._onFinish = null;
+      var self = this;
+      schedule(function() { self._maybeComplete(); });
+    }
+    Object.defineProperty(IDBTransaction.prototype, 'objectStoreNames', { get: function() { return domList(this._names); } });
+    IDBTransaction.prototype.objectStore = function(name) {
+      if (this._done) throw idbErr('InvalidStateError', 'The transaction has finished.');
+      if (this._names.indexOf(name) < 0 || !this.db._data.stores[name]) throw idbErr('NotFoundError', 'No objectStore named ' + name + ' in this transaction');
+      return new IDBObjectStore(this, name);
+    };
+    IDBTransaction.prototype._snap = function() {
+      if (this._snapshot || this.mode === 'readonly') return;
+      var stores = this.db._data.stores, snap = {};
+      var names = (this.mode === 'versionchange') ? Object.keys(stores) : this._names;
+      for (var i = 0; i < names.length; i++) {
+        var s = stores[names[i]];
+        if (!s) continue;
+        snap[names[i]] = { name: s.name, keyPath: s.keyPath, autoIncrement: s.autoIncrement, nextKey: s.nextKey,
+                           records: s.records.slice(), indexes: clone(s.indexes) };
+      }
+      this._snapshot = { stores: snap, all: this.mode === 'versionchange' };
+    };
+    IDBTransaction.prototype._request = function(source, op, reuse) {
+      if (this._done) throw idbErr('TransactionInactiveError', 'The transaction has finished.');
+      var req = reuse || new IDBRequest(source, this);
+      req.readyState = 'pending';
+      var self = this;
+      this._pending++;
+      schedule(function() {
+        self._pending--;
+        if (self._aborted) {
+          req.readyState = 'done'; req.result = undefined; req.error = idbErr('AbortError', 'The transaction was aborted.');
+          fire(req, 'error');
+          return;
+        }
+        var res, err = null;
+        try { res = op(); } catch (e) { err = e; }
+        req.readyState = 'done';
+        if (err) {
+          req.error = err; req.result = undefined;
+          var ev = fire(req, 'error');
+          if (!ev.defaultPrevented) { fire(self, 'error', { error: err }); self._abort(err); }
+        } else {
+          req.error = null; req.result = res;
+          fire(req, 'success');
+        }
+        if (self._pending === 0 && !self._done) schedule(function() { self._maybeComplete(); });
+      });
+      return req;
+    };
+    IDBTransaction.prototype._maybeComplete = function() {
+      if (this._done || this._pending > 0) return;
+      this._done = true;
+      if (this.mode !== 'readonly') save(this.db._data);
+      fire(this, 'complete');
+      if (this._onFinish) this._onFinish(true);
+    };
+    IDBTransaction.prototype._abort = function(err) {
+      if (this._done) return;
+      this._done = true; this._aborted = true; this.error = err || null;
+      if (this._snapshot) {
+        var stores = this.db._data.stores;
+        if (this._snapshot.all) { for (var k in stores) if (!this._snapshot.stores[k]) delete stores[k]; }
+        for (var n in this._snapshot.stores) stores[n] = this._snapshot.stores[n];
+      }
+      fire(this, 'abort');
+      if (this._onFinish) this._onFinish(false);
+    };
+    IDBTransaction.prototype.abort = function() {
+      if (this._done) throw idbErr('InvalidStateError', 'The transaction has finished.');
+      this._abort(idbErr('AbortError', 'The transaction was aborted.'));
+    };
+    IDBTransaction.prototype.commit = function() { var self = this; schedule(function() { self._maybeComplete(); }); };
+
+    function IDBObjectStore(tx, name) {
+      this.transaction = tx; this.name = name;
+      var s = tx.db._data.stores[name];
+      this.keyPath = s.keyPath; this.autoIncrement = !!s.autoIncrement;
+    }
+    Object.defineProperty(IDBObjectStore.prototype, 'indexNames', { get: function() { return domList(Object.keys(this._s().indexes)); } });
+    IDBObjectStore.prototype._s = function() {
+      var s = this.transaction.db._data.stores[this.name];
+      if (!s) throw idbErr('InvalidStateError', 'The object store has been deleted.');
+      return s;
+    };
+    IDBObjectStore.prototype._checkWrite = function() {
+      if (this.transaction.mode === 'readonly') throw idbErr('ReadOnlyError', 'The transaction is read-only.');
+      if (this.transaction._done) throw idbErr('TransactionInactiveError', 'The transaction has finished.');
+    };
+    IDBObjectStore.prototype._write = function(value, key, noOverwrite) {
+      this._checkWrite();
+      var s = this._s(), v = clone(value), k = key, tx = this.transaction;
+      if (s.keyPath !== null && s.keyPath !== undefined) {
+        if (key !== undefined) throw idbErr('DataError', 'The object store uses in-line keys and the key parameter was provided.');
+        k = extract(v, s.keyPath);
+        if (k === undefined && !s.autoIncrement) throw idbErr('DataError', 'Evaluating the object store\'s key path did not yield a value.');
+      } else if (k === undefined && !s.autoIncrement) {
+        throw idbErr('DataError', 'The object store uses out-of-line keys and has no key generator and the key parameter was not provided.');
+      }
+      if (k !== undefined && !validKey(k)) throw idbErr('DataError', 'The key is not a valid key.');
+      k = (k === undefined) ? undefined : clone(k);
+      return tx._request(this, function() {
+        tx._snap();
+        var kk = k;
+        if (kk === undefined) {
+          kk = s.nextKey++;
+          if (s.keyPath !== null && s.keyPath !== undefined) inject(v, s.keyPath, kk);
+        } else if (s.autoIncrement && typeof kk === 'number' && kk >= s.nextKey) {
+          s.nextKey = Math.floor(kk) + 1;
+        }
+        var pos = find(s.records, kk);
+        if (pos.found && noOverwrite) throw idbErr('ConstraintError', 'Key already exists in the object store.');
+        for (var iname in s.indexes) {
+          var ix = s.indexes[iname];
+          if (!ix.unique) continue;
+          var ik = extract(v, ix.keyPath);
+          if (ik === undefined || !validKey(ik)) continue;
+          for (var r = 0; r < s.records.length; r++) {
+            if (cmp(s.records[r].k, kk) === 0) continue;
+            var ok2 = extract(s.records[r].v, ix.keyPath);
+            if (ok2 !== undefined && validKey(ok2) && cmp(ok2, ik) === 0) {
+              throw idbErr('ConstraintError', 'Unable to add key to index \'' + iname + '\': at least one key does not satisfy the uniqueness requirements.');
+            }
+          }
+        }
+        if (pos.found) s.records[pos.i] = { k: kk, v: v };
+        else s.records.splice(pos.i, 0, { k: kk, v: v });
+        return clone(kk);
+      });
+    };
+    IDBObjectStore.prototype.put = function(value, key) { return this._write(value, key, false); };
+    IDBObjectStore.prototype.add = function(value, key) { return this._write(value, key, true); };
+    IDBObjectStore.prototype._entries = function() {
+      var recs = this._s().records, out = [];
+      for (var i = 0; i < recs.length; i++) out.push({ k: recs[i].k, pk: recs[i].k, v: recs[i].v });
+      return out;
+    };
+    function readOp(src, fn) {
+      var tx = src.transaction || src.objectStore.transaction;
+      return tx._request(src, fn);
+    }
+    function queryEntries(src, query, count) {
+      var r = toRange(query), es = src._entries(), out = [];
+      var lim = (count === undefined || count === 0) ? Infinity : Number(count);
+      for (var i = 0; i < es.length && out.length < lim; i++) if (inRange(r, es[i].k)) out.push(es[i]);
+      return out;
+    }
+    IDBObjectStore.prototype.get = function(q) {
+      var self = this; toRange(q);
+      return readOp(this, function() { var e = queryEntries(self, q, 1)[0]; return e ? clone(e.v) : undefined; });
+    };
+    IDBObjectStore.prototype.getKey = function(q) {
+      var self = this; toRange(q);
+      return readOp(this, function() { var e = queryEntries(self, q, 1)[0]; return e ? clone(e.pk) : undefined; });
+    };
+    IDBObjectStore.prototype.getAll = function(q, count) {
+      var self = this; toRange(q);
+      return readOp(this, function() { return queryEntries(self, q, count).map(function(e) { return clone(e.v); }); });
+    };
+    IDBObjectStore.prototype.getAllKeys = function(q, count) {
+      var self = this; toRange(q);
+      return readOp(this, function() { return queryEntries(self, q, count).map(function(e) { return clone(e.pk); }); });
+    };
+    IDBObjectStore.prototype.count = function(q) {
+      var self = this; toRange(q);
+      return readOp(this, function() { return queryEntries(self, q).length; });
+    };
+    IDBObjectStore.prototype['delete'] = function(q) {
+      this._checkWrite();
+      var self = this, r = toRange(q), tx = this.transaction;
+      if (!r) throw idbErr('DataError', 'No key or key range specified.');
+      return tx._request(this, function() {
+        tx._snap();
+        var s = self._s();
+        s.records = s.records.filter(function(rec) { return !r.includes(rec.k); });
+        return undefined;
+      });
+    };
+    IDBObjectStore.prototype.clear = function() {
+      this._checkWrite();
+      var self = this, tx = this.transaction;
+      return tx._request(this, function() { tx._snap(); self._s().records = []; return undefined; });
+    };
+    IDBObjectStore.prototype.createIndex = function(name, keyPath, opts) {
+      var tx = this.transaction;
+      if (tx.mode !== 'versionchange') throw idbErr('InvalidStateError', 'createIndex is only allowed in a versionchange transaction.');
+      var s = this._s();
+      if (s.indexes[name]) throw idbErr('ConstraintError', 'An index with the specified name already exists.');
+      tx._snap();
+      s.indexes[name] = { name: String(name), keyPath: keyPath, unique: !!(opts && opts.unique), multiEntry: !!(opts && opts.multiEntry) };
+      return new IDBIndex(this, name);
+    };
+    IDBObjectStore.prototype.deleteIndex = function(name) {
+      if (this.transaction.mode !== 'versionchange') throw idbErr('InvalidStateError', 'deleteIndex is only allowed in a versionchange transaction.');
+      var s = this._s();
+      if (!s.indexes[name]) throw idbErr('NotFoundError', 'No index named ' + name);
+      this.transaction._snap();
+      delete s.indexes[name];
+    };
+    IDBObjectStore.prototype.index = function(name) {
+      if (!this._s().indexes[name]) throw idbErr('NotFoundError', 'No index named ' + name);
+      return new IDBIndex(this, name);
+    };
+    IDBObjectStore.prototype.openCursor = function(q, dir) { return openCursor(this, q, dir, true); };
+    IDBObjectStore.prototype.openKeyCursor = function(q, dir) { return openCursor(this, q, dir, false); };
+
+    function IDBIndex(store, name) {
+      this.objectStore = store; this.name = String(name);
+      var ix = store._s().indexes[name];
+      this.keyPath = ix.keyPath; this.unique = ix.unique; this.multiEntry = ix.multiEntry;
+    }
+    IDBIndex.prototype._entries = function() {
+      var s = this.objectStore._s(), ix = s.indexes[this.name], out = [];
+      if (!ix) throw idbErr('InvalidStateError', 'The index has been deleted.');
+      for (var i = 0; i < s.records.length; i++) {
+        var rec = s.records[i], ik = extract(rec.v, ix.keyPath);
+        if (ik === undefined) continue;
+        if (ix.multiEntry && Array.isArray(ik)) {
+          var seen = [];
+          for (var j = 0; j < ik.length; j++) {
+            if (!validKey(ik[j])) continue;
+            var dup = false;
+            for (var d = 0; d < seen.length; d++) if (cmp(seen[d], ik[j]) === 0) { dup = true; break; }
+            if (!dup) { seen.push(ik[j]); out.push({ k: ik[j], pk: rec.k, v: rec.v }); }
+          }
+        } else if (validKey(ik)) {
+          out.push({ k: ik, pk: rec.k, v: rec.v });
+        }
+      }
+      out.sort(function(a, b) { return cmp(a.k, b.k) || cmp(a.pk, b.pk); });
+      return out;
+    };
+    ['get', 'getKey', 'getAll', 'getAllKeys', 'count'].forEach(function(m) {
+      IDBIndex.prototype[m] = IDBObjectStore.prototype[m];
+    });
+    IDBIndex.prototype.openCursor = function(q, dir) { return openCursor(this, q, dir, true); };
+    IDBIndex.prototype.openKeyCursor = function(q, dir) { return openCursor(this, q, dir, false); };
+
+    function IDBCursor(src, range, dir, withValue) {
+      this.source = src; this.direction = dir; this._range = range; this._withValue = withValue;
+      this.key = undefined; this.primaryKey = undefined; this._last = null; this._req = null; this._target = undefined;
+      this._advance = 1;
+      if (withValue) this.value = undefined;
+    }
+    IDBCursor.prototype._store = function() { return this.source.objectStore || this.source; };
+    IDBCursor.prototype._step = function() {
+      var es = this.source._entries(), rev = (this.direction === 'prev' || this.direction === 'prevunique');
+      var unique = (this.direction === 'nextunique' || this.direction === 'prevunique');
+      if (rev) es.reverse();
+      var last = this._last, need = this._advance, target = this._target, found = null;
+      this._advance = 1; this._target = undefined;
+      for (var i = 0; i < es.length; i++) {
+        var e = es[i];
+        if (!inRange(this._range, e.k)) continue;
+        if (last) {
+          var c = cmp(e.k, last.k);
+          if (rev) c = -c;
+          if (c < 0) continue;
+          if (c === 0) {
+            if (unique) continue;
+            var cp = cmp(e.pk, last.pk);
+            if (rev) cp = -cp;
+            if (cp <= 0) continue;
+          }
+        }
+        if (target !== undefined) { var ct = cmp(e.k, target); if (rev ? ct > 0 : ct < 0) continue; }
+        if (unique && rev) {
+          // prevunique yields the lowest primary key for each index key
+          while (i + 1 < es.length && cmp(es[i + 1].k, e.k) === 0) { i++; e = es[i]; }
+        }
+        if (--need > 0) { last = e; continue; }
+        found = e;
+        break;
+      }
+      if (!found) {
+        this.key = undefined; this.primaryKey = undefined; if (this._withValue) this.value = undefined;
+        this._last = null; this._finished = true;
+        return null;
+      }
+      this._last = found;
+      this.key = clone(found.k); this.primaryKey = clone(found.pk);
+      if (this._withValue) this.value = clone(found.v);
+      return this;
+    };
+    IDBCursor.prototype['continue'] = function(key) {
+      if (this._finished) throw idbErr('InvalidStateError', 'The cursor is being iterated or has iterated past its end.');
+      if (key !== undefined) { if (!validKey(key)) throw idbErr('DataError', 'Invalid key'); this._target = key; }
+      var self = this, tx = this._store().transaction;
+      tx._request(this.source, function() { return self._step(); }, this._req);
+    };
+    IDBCursor.prototype.advance = function(n) {
+      n = Number(n);
+      if (!(n > 0)) throw new TypeError('advance count must be positive');
+      this._advance = Math.floor(n);
+      this['continue']();
+    };
+    IDBCursor.prototype.continuePrimaryKey = function(key, pk) {
+      this._target = key; this._last = { k: key, pk: pk }; this['continue']();
+    };
+    IDBCursor.prototype.update = function(value) {
+      var st = this._store();
+      if (st.keyPath !== null && st.keyPath !== undefined) return st.put(value);
+      return st.put(value, this.primaryKey);
+    };
+    IDBCursor.prototype['delete'] = function() { return this._store()['delete'](this.primaryKey); };
+    function openCursor(src, q, dir, withValue) {
+      var range = toRange(q);
+      dir = dir || 'next';
+      if (['next', 'nextunique', 'prev', 'prevunique'].indexOf(dir) < 0) throw new TypeError('Invalid cursor direction');
+      var cur = new IDBCursor(src, range, dir, withValue);
+      var tx = (src.objectStore || src).transaction;
+      var req = tx._request(src, function() { return cur._step(); });
+      cur._req = req;
+      cur.request = req;
+      return req;
+    }
+
+    function IDBDatabase(name, data) {
+      attachEventTarget(this);
+      this.name = name; this._data = data; this.version = data.version;
+      this.onversionchange = null; this.onclose = null; this.onerror = null; this.onabort = null;
+      this._closed = false; this._vtx = null;
+    }
+    Object.defineProperty(IDBDatabase.prototype, 'objectStoreNames', { get: function() { return domList(Object.keys(this._data.stores)); } });
+    IDBDatabase.prototype.createObjectStore = function(name, opts) {
+      if (!this._vtx || this._vtx._done) throw idbErr('InvalidStateError', 'createObjectStore is only allowed in a versionchange transaction.');
+      name = String(name);
+      if (this._data.stores[name]) throw idbErr('ConstraintError', 'An object store with the specified name already exists.');
+      var kp = (opts && opts.keyPath !== undefined) ? opts.keyPath : null;
+      var ai = !!(opts && opts.autoIncrement);
+      if (ai && (kp === '' || Array.isArray(kp))) throw idbErr('InvalidAccessError', 'autoIncrement requires a non-empty, non-array keyPath');
+      this._vtx._snap();
+      this._data.stores[name] = { name: name, keyPath: kp, autoIncrement: ai, nextKey: 1, records: [], indexes: {} };
+      if (this._vtx._names.indexOf(name) < 0) this._vtx._names.push(name);
+      return new IDBObjectStore(this._vtx, name);
+    };
+    IDBDatabase.prototype.deleteObjectStore = function(name) {
+      if (!this._vtx || this._vtx._done) throw idbErr('InvalidStateError', 'deleteObjectStore is only allowed in a versionchange transaction.');
+      if (!this._data.stores[name]) throw idbErr('NotFoundError', 'No objectStore named ' + name);
+      this._vtx._snap();
+      delete this._data.stores[name];
+    };
+    IDBDatabase.prototype.transaction = function(names, mode) {
+      if (this._closed) throw idbErr('InvalidStateError', 'The database connection is closing.');
+      var list = Array.isArray(names) ? names.map(String) : [String(names)];
+      if (!list.length) throw idbErr('InvalidAccessError', 'The storeNames parameter was empty.');
+      for (var i = 0; i < list.length; i++) {
+        if (!this._data.stores[list[i]]) throw idbErr('NotFoundError', 'One of the specified object stores was not found.');
+      }
+      mode = mode || 'readonly';
+      if (mode !== 'readonly' && mode !== 'readwrite') throw new TypeError('Invalid transaction mode: ' + mode);
+      return new IDBTransaction(this, list, mode);
+    };
+    IDBDatabase.prototype.close = function() { this._closed = true; };
+
+    var factory = {
+      open: function(name, version) {
+        if (name === undefined) throw new TypeError('indexedDB.open requires a name');
+        name = String(name);
+        if (version !== undefined) {
+          version = Number(version);
+          if (!(version >= 1) || version !== Math.floor(version)) throw new TypeError('The version provided must be a positive integer.');
+        }
+        var req = new IDBOpenDBRequest();
+        schedule(function() {
+          var data = load(name);
+          if (!data) data = { name: name, version: 0, stores: {} };
+          var newVer = (version === undefined) ? Math.max(1, data.version) : version;
+          if (newVer < data.version) {
+            req.readyState = 'done';
+            req.error = idbErr('VersionError', 'The requested version (' + newVer + ') is less than the existing version (' + data.version + ').');
+            fire(req, 'error');
+            return;
+          }
+          dbs[name] = data;
+          var db = new IDBDatabase(name, data);
+          if (newVer > data.version) {
+            var oldVer = data.version;
+            data.version = newVer;
+            db.version = newVer;
+            var vtx = new IDBTransaction(db, Object.keys(data.stores), 'versionchange');
+            vtx._snap();
+            db._vtx = vtx;
+            req.result = db; req.transaction = vtx; req.readyState = 'done';
+            vtx._onFinish = function(ok) {
+              db._vtx = null; req.transaction = null;
+              if (ok) { fire(req, 'success'); }
+              else {
+                data.version = oldVer; db.version = oldVer; db._closed = true;
+                if (oldVer === 0) delete dbs[name];
+                req.result = undefined; req.error = idbErr('AbortError', 'Version change transaction was aborted.');
+                fire(req, 'error');
+              }
+            };
+            fire(req, 'upgradeneeded', { oldVersion: oldVer, newVersion: newVer });
+          } else {
+            req.result = db; req.readyState = 'done';
+            fire(req, 'success');
+          }
+        });
+        return req;
+      },
+      deleteDatabase: function(name) {
+        name = String(name);
+        var req = new IDBOpenDBRequest();
+        schedule(function() {
+          var d = load(name), oldVer = d ? d.version : 0;
+          delete dbs[name];
+          if (typeof g.__macweb_idb_op === 'function') g.__macweb_idb_op('delete', name);
+          req.readyState = 'done'; req.result = undefined;
+          fire(req, 'success', { oldVersion: oldVer, newVersion: null });
+        });
+        return req;
+      },
+      databases: function() {
+        var names = Object.create(null);
+        for (var n in dbs) names[n] = dbs[n].version;
+        if (typeof g.__macweb_idb_op === 'function') {
+          try {
+            var list = JSON.parse(g.__macweb_idb_op('list') || '[]');
+            for (var i = 0; i < list.length; i++) if (!(list[i] in names)) { var d = load(list[i]); names[list[i]] = d ? d.version : 1; }
+          } catch (e) {}
+        }
+        return Promise.resolve(Object.keys(names).map(function(k) { return { name: k, version: names[k] }; }));
+      },
+      cmp: function(a, b) {
+        if (!validKey(a) || !validKey(b)) throw idbErr('DataError', 'The parameter is not a valid key.');
+        return cmp(a, b);
+      }
+    };
+    g.indexedDB = factory;
+    g.IDBFactory = function IDBFactory() {};
+    g.IDBKeyRange = IDBKeyRange;
+    g.IDBRequest = IDBRequest;
+    g.IDBOpenDBRequest = IDBOpenDBRequest;
+    g.IDBTransaction = IDBTransaction;
+    g.IDBObjectStore = IDBObjectStore;
+    g.IDBIndex = IDBIndex;
+    g.IDBCursor = IDBCursor;
+    g.IDBCursorWithValue = IDBCursor;
+    g.IDBDatabase = IDBDatabase;
+  })();
+
+  // ===== HTML5 Drag & Drop: DataTransfer, DragEvent & native pointer-driven drag sessions =====
+  function DataTransfer() {
+    if (!(this instanceof DataTransfer)) return new DataTransfer();
+    var self = this;
+    this._data = Object.create(null);
+    this._order = [];
+    this._mode = 'rw';
+    this.dropEffect = 'none';
+    this.effectAllowed = 'uninitialized';
+    this.files = [];
+    this.items = {
+      add: function(d, t) { if (typeof d === 'string') self.setData(t, d); },
+      clear: function() { self.clearData(); },
+      remove: function(i) { var f = self._order[i]; if (f) self.clearData(f); }
+    };
+    Object.defineProperty(this.items, 'length', { get: function() { return self._order.length; } });
+  }
+  function dtNorm(f) {
+    f = String(f || '').toLowerCase().trim();
+    if (f === 'text') return 'text/plain';
+    if (f === 'url') return 'text/uri-list';
+    return f;
+  }
+  Object.defineProperty(DataTransfer.prototype, 'types', { get: function() { return this._order.slice(); } });
+  DataTransfer.prototype.setData = function(f, d) {
+    if (this._mode !== 'rw') return;
+    f = dtNorm(f);
+    if (!(f in this._data)) this._order.push(f);
+    this._data[f] = String(d);
+  };
+  DataTransfer.prototype.getData = function(f) {
+    if (this._mode === 'protected') return '';
+    var v = this._data[dtNorm(f)];
+    if (v === undefined) return '';
+    if (dtNorm(f) === 'text/uri-list' && String(f).toLowerCase() === 'url') {
+      var lines = v.split(/\r?\n/);
+      for (var i = 0; i < lines.length; i++) if (lines[i] && lines[i].charAt(0) !== '#') return lines[i];
+      return '';
+    }
+    return v;
+  };
+  DataTransfer.prototype.clearData = function(f) {
+    if (this._mode !== 'rw') return;
+    if (f === undefined) { this._data = Object.create(null); this._order = []; return; }
+    f = dtNorm(f);
+    if (f in this._data) { delete this._data[f]; this._order.splice(this._order.indexOf(f), 1); }
+  };
+  DataTransfer.prototype.setDragImage = function() {};
+  g.DataTransfer = DataTransfer;
+  g.DragEvent = function DragEvent(type, init) {
+    var ev = new g.Event(type, init);
+    ev.dataTransfer = (init && init.dataTransfer) || null;
+    ev.clientX = (init && init.clientX) || 0;
+    ev.clientY = (init && init.clientY) || 0;
+    return ev;
+  };
+
+  var __dndSession = null;
+  function dndDefaultEffect(ea) {
+    switch (ea) {
+      case 'none': return 'none';
+      case 'copy': case 'copyLink': return 'copy';
+      case 'link': return 'link';
+      default: return 'move';
+    }
+  }
+  function dndEffectAllowed(ea, eff) {
+    if (eff === 'none') return true;
+    if (ea === 'uninitialized' || ea === 'all') return true;
+    return ea.toLowerCase().indexOf(eff) >= 0;
+  }
+  // phase: start|drag|enter|leave|over|drop|end ; path: [{id, inl}] innermost first. Returns "<prevented>:<dropEffect>"
+  g.__macweb_dnd = function(phase, pathJson, x, y) {
+    var path = [];
+    try { path = JSON.parse(pathJson) || []; } catch (e) { path = []; }
+    if (phase === 'start') __dndSession = { dt: new DataTransfer(), accepted: false };
+    var sess = __dndSession;
+    if (!sess) return '0:none';
+    var dt = sess.dt;
+    var type = { start: 'dragstart', drag: 'drag', enter: 'dragenter', leave: 'dragleave', over: 'dragover',
+                 drop: 'drop', end: 'dragend' }[phase];
+    if (!type) return '0:none';
+    dt._mode = (phase === 'start') ? 'rw' : (phase === 'drop' ? 'ro' : 'protected');
+    if (phase === 'enter' || phase === 'over') dt.dropEffect = dndDefaultEffect(dt.effectAllowed);
+    if (phase === 'end' && !sess.accepted) dt.dropEffect = 'none';
+    var cancelable = (phase !== 'leave' && phase !== 'end');
+    var ev = new g.Event(type, { bubbles: true, cancelable: cancelable });
+    ev.dataTransfer = dt;
+    ev.clientX = x; ev.clientY = y; ev.screenX = x; ev.screenY = y;
+    ev.pageX = x; ev.pageY = y + (Number(g.scrollY) || 0); ev.x = x; ev.y = y;
+    ev.button = 0; ev.buttons = (phase === 'drop' || phase === 'end') ? 0 : 1;
+    var nodes = [];
+    for (var i = 0; i < path.length; i++) {
+      var el = doc.__elementsById ? doc.__elementsById[path[i].id] : null;
+      if (!el && typeof doc.getElementById === 'function') el = doc.getElementById(path[i].id);
+      if (el) nodes.push({ el: el, inl: path[i].inl || '' });
+    }
+    if (!nodes.length) return '0:' + dt.dropEffect;
+    ev.target = nodes[0].el; ev.srcElement = ev.target;
+    if (nodes[0].el.getBoundingClientRect) {
+      try { var rc = nodes[0].el.getBoundingClientRect(); ev.offsetX = x - (rc.left || 0); ev.offsetY = y - (rc.top || 0); } catch (e) {}
+    }
+    var callOn = function(node, inl) {
+      var onProp = node['on' + type];
+      if (typeof onProp === 'function') {
+        try { onProp.call(node, ev); } catch (e) { g.console.error('[DnD] ' + e); }
+      } else if (inl) {
+        try { (new Function('event', inl)).call(node, ev); } catch (e2) { g.console.error('[DnD] ' + e2); }
+      }
+      var arr = node.__listeners && node.__listeners[type] ? node.__listeners[type].slice() : null;
+      if (arr) {
+        for (var k = 0; k < arr.length; k++) {
+          try { arr[k].call(node, ev); } catch (e3) { g.console.error('[DnD] ' + e3); }
+          if (ev._stoppedImmediate) break;
+        }
+      }
+    };
+    for (var n = 0; n < nodes.length; n++) {
+      ev.currentTarget = nodes[n].el;
+      ev.eventPhase = (n === 0) ? 2 : 3;
+      callOn(nodes[n].el, nodes[n].inl);
+      if (ev._stopped || ev._stoppedImmediate) break;
+    }
+    if (!ev._stopped && !ev._stoppedImmediate) {
+      ev.eventPhase = 3;
+      ev.currentTarget = doc; callOn(doc, '');
+      if (!ev._stopped && !ev._stoppedImmediate) { ev.currentTarget = g; callOn(g, ''); }
+    }
+    ev.eventPhase = 0;
+    var prevented = !!ev.defaultPrevented;
+    if (phase === 'over' || phase === 'enter') {
+      if (!prevented || !dndEffectAllowed(dt.effectAllowed, dt.dropEffect)) dt.dropEffect = prevented ? 'none' : dt.dropEffect;
+    }
+    if (phase === 'drop') sess.accepted = prevented;
+    if (phase === 'start' && dt.effectAllowed === 'uninitialized') dt.effectAllowed = 'all';
+    var res = (prevented ? '1' : '0') + ':' + dt.dropEffect;
+    if (phase === 'end') __dndSession = null;
+    return res;
+  };
+
   // BroadcastChannel in-page pub/sub messaging API
   var __bcRegistry = Object.create(null);
   function BroadcastChannel(name) {
@@ -17984,6 +19328,7 @@ static const char* kWebApiPolyfillJS = R"JS(
     el.id = String(id || '');
     el.parentNode = doc.body;
     el.parentElement = doc.body;
+    el.__fromPage = true;
     if (cls) { el.className = String(cls); el.__dirtyClass = false; }
     if (styleStr) { applyInlineStyleString(el.style, styleStr); el.__dirtyStyle = false; }
     if (el.tagName === 'TEMPLATE') {
@@ -18387,6 +19732,8 @@ static void setupBrowserGlobals(JSContext* ctx, const std::string& url, const st
     JS_SetPropertyStr(ctx, global, "__macweb_blob_revoke", JS_NewCFunction(ctx, jsBlobRevoke, "__macweb_blob_revoke", 1));
     JS_SetPropertyStr(ctx, global, "__macweb_blob_read", JS_NewCFunction(ctx, jsBlobRead, "__macweb_blob_read", 1));
     JS_SetPropertyStr(ctx, global, "__macweb_media_op", JS_NewCFunction(ctx, jsMediaOp, "__macweb_media_op", 4));
+    JS_SetPropertyStr(ctx, global, "__macweb_digest", JS_NewCFunction(ctx, jsDigest, "__macweb_digest", 2));
+    JS_SetPropertyStr(ctx, global, "__macweb_idb_op", JS_NewCFunction(ctx, jsIdbOp, "__macweb_idb_op", 3));
     JS_FreeValue(ctx, global);
 
     JSValue pf = JS_Eval(ctx, kWebApiPolyfillJS, std::strlen(kWebApiPolyfillJS), "<webapi>", JS_EVAL_TYPE_GLOBAL);
@@ -19594,6 +20941,75 @@ static void replaceOrInsertTagAttr(std::string& tag, const std::string& attrName
 
 // Give every autonomous custom element (<my-widget>) a stable id so customElements upgrades,
 // Shadow DOM renders, and attributeChangedCallback re-renders can be patched back into the live HTML!
+// Does a lowercased start tag contain attribute `name` (or, with prefix=true, any attribute starting with it)?
+static bool lowTagHasAttr(const std::string& ltag, const char* name, bool prefix) {
+    const size_t nlen = std::strlen(name);
+    size_t p = 0;
+    while ((p = ltag.find(name, p)) != std::string::npos) {
+        bool before = (p > 0 && std::isspace(static_cast<unsigned char>(ltag[p - 1])));
+        size_t after = p + nlen;
+        bool afterOk = prefix || after >= ltag.size() || ltag[after] == '=' || ltag[after] == '/' ||
+                       std::isspace(static_cast<unsigned char>(ltag[after]));
+        if (before && afterOk) return true;
+        p = after;
+    }
+    return false;
+}
+
+// Give draggable="..." / ondrag* / ondrop elements stable ids so native pointer drag sessions can
+// dispatch HTML5 DragEvents to their live JS element objects.
+static std::string injectDragDropIds(const std::string& html) {
+    std::string low = toLowerASCII(html);
+    if (low.find("draggable") == std::string::npos && low.find("ondrag") == std::string::npos &&
+        low.find("ondrop") == std::string::npos) {
+        return html;
+    }
+    std::string out;
+    out.reserve(html.size() + 256);
+    size_t pos = 0;
+    int counter = 0;
+    while (pos < html.size()) {
+        size_t lt = html.find('<', pos);
+        if (lt == std::string::npos) { out.append(html, pos, std::string::npos); break; }
+        out.append(html, pos, lt - pos);
+        if (low.compare(lt, 4, "<!--") == 0) {
+            size_t ce = low.find("-->", lt + 4);
+            size_t end = (ce == std::string::npos) ? html.size() : ce + 3;
+            out.append(html, lt, end - lt);
+            pos = end;
+            continue;
+        }
+        if (low.compare(lt, 7, "<script") == 0 || low.compare(lt, 6, "<style") == 0) {
+            const char* closeTag = (low.compare(lt, 7, "<script") == 0) ? "</script" : "</style";
+            size_t ce = low.find(closeTag, lt + 1);
+            size_t cg = (ce == std::string::npos) ? std::string::npos : low.find('>', ce);
+            size_t end = (cg == std::string::npos) ? html.size() : cg + 1;
+            out.append(html, lt, end - lt);
+            pos = end;
+            continue;
+        }
+        size_t gt = html.find('>', lt + 1);
+        if (gt == std::string::npos) { out.append(html, lt, std::string::npos); break; }
+        bool isOpen = (lt + 1 < html.size() && std::isalpha(static_cast<unsigned char>(html[lt + 1])));
+        if (isOpen && counter < 4096) {
+            std::string ltag = low.substr(lt, gt - lt);
+            if ((lowTagHasAttr(ltag, "draggable", false) || lowTagHasAttr(ltag, "ondrag", true) ||
+                 lowTagHasAttr(ltag, "ondrop", false)) && !lowTagHasAttr(ltag, "id", false)) {
+                size_t tnEnd = lt + 1;
+                while (tnEnd < gt && (std::isalnum(static_cast<unsigned char>(html[tnEnd])) || html[tnEnd] == '-')) ++tnEnd;
+                out.append(html, lt, tnEnd - lt);
+                out += " id=\"__mw_dnd_" + std::to_string(counter++) + "\"";
+                out.append(html, tnEnd, gt + 1 - tnEnd);
+                pos = gt + 1;
+                continue;
+            }
+        }
+        out.append(html, lt, gt + 1 - lt);
+        pos = gt + 1;
+    }
+    return out;
+}
+
 static std::string injectCustomElementIds(const std::string& html) {
     std::string low = toLowerASCII(html);
     if (low.find('-') == std::string::npos) return html;
@@ -20023,6 +21439,11 @@ std::string WebEngine::domTreeSummary(int maxLines) const {
             oss << " src=\"" << s << "\"";
         }
         oss << ">";
+        // DevTools-style ::marker annotation for numbered list items (reflects <ol start/reversed>, <li value>)
+        if (const char* li = el->get_attr("list_index"); li && *li) {
+            std::string mk = cssListMarkerText(std::atoi(li), el->css().get_list_style_type());
+            if (!mk.empty()) oss << " ::marker \"" << mk << ".\"";
+        }
 
         auto* tag = dynamic_cast<litehtml::html_tag*>(el.get());
         bool hasElementChildren = false;
@@ -21331,6 +22752,37 @@ bool WebEngine::syncJsDomMutationsToHtml() {
         if (ts) JS_FreeCString(ctx, ts);
         JS_FreeValue(ctx, tval);
 
+        // Page-source elements moved elsewhere by appendChild/insertBefore: drop their original markup
+        // (the new parent's innerHTML patch below re-inserts them at the destination).
+        JSValue movedArr = JS_GetPropertyStr(ctx, docObj, "__movedIds");
+        if (JS_IsObject(movedArr)) {
+            JSValue mlenV = JS_GetPropertyStr(ctx, movedArr, "length");
+            uint32_t mlen = 0;
+            JS_ToUint32(ctx, &mlen, mlenV);
+            JS_FreeValue(ctx, mlenV);
+            for (uint32_t mi = 0; mi < mlen && mi < 1024; ++mi) {
+                JSValue idv = JS_GetPropertyUint32(ctx, movedArr, mi);
+                const char* ids = JS_ToCString(ctx, idv);
+                if (ids && *ids) {
+                    size_t oS = 0, oE = 0, cS = 0;
+                    std::string tagNm;
+                    if (findTagRangeById(out, ids, oS, oE, cS, tagNm)) {
+                        size_t endPos = oE + 1;
+                        if (cS != std::string::npos) {
+                            size_t cg = out.find('>', cS);
+                            endPos = (cg == std::string::npos) ? out.size() : cg + 1;
+                        }
+                        out.erase(oS, endPos - oS);
+                        changed = true;
+                    }
+                }
+                if (ids) JS_FreeCString(ctx, ids);
+                JS_FreeValue(ctx, idv);
+            }
+            JS_SetPropertyStr(ctx, docObj, "__movedIds", JS_NewArray(ctx));
+        }
+        JS_FreeValue(ctx, movedArr);
+
         JSValue docEl = JS_GetPropertyStr(ctx, docObj, "documentElement");
         if (JS_IsObject(docEl)) {
             JSValue cn = JS_GetPropertyStr(ctx, docEl, "className");
@@ -22563,6 +24015,7 @@ void WebEngine::loadHtml(const std::string& url, const std::string& html, bool r
     std::string processed = preprocessModernHtml(url, utf8Html, layoutWidth_);
     if (runScripts && jsEnabled_) {
         processed = injectCustomElementIds(processed);
+        processed = injectDragDropIds(processed);
         processed = executePageScripts(processed);
     } else if (!jsEnabled_) {
         jsConsole_.clear();
@@ -24548,6 +26001,7 @@ bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
 }
 
 bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScrollbar) {
+    if (!hasScrollbar || vx < std::max(40, viewport.width() - 16)) maybeBeginDrag(vx, vy);
     if (hasScrollbar) {
         int sbW = 16;
         int contentW = std::max(40, viewport.width() - sbW);
@@ -25200,6 +26654,8 @@ bool WebEngine::handleMouseMove(int vx, int vy, const MacRect& viewport, bool ha
 // =========================================================================
 
 bool WebEngine::beginTextSelection(int vx, int vy, const MacRect& viewport, bool hasScrollbar, bool doubleClick) {
+    // Pressing on a draggable="true" element arms an HTML5 drag session instead of text selection
+    if (!doubleClick && maybeBeginDrag(vx, vy)) return true;
     int sbW = hasScrollbar ? 16 : 0;
     selLastContentW_ = std::max(40, viewport.width() - sbW);
     selLastViewportH_ = std::max(1, viewport.height());
@@ -25370,6 +26826,7 @@ bool WebEngine::beginTextSelection(int vx, int vy, const MacRect& viewport, bool
 }
 
 bool WebEngine::updateTextSelection(int vx, int vy) {
+    if (dragPending_ || dragActive_) return dragPointerMove(vx, vy);
     if (auto m = container_->scrubbingMedia.lock()) {
         const auto& r = m->lastDocPos;
         float relX = static_cast<float>(vx) - r.x.value();
@@ -25428,6 +26885,7 @@ bool WebEngine::updateTextSelection(int vx, int vy) {
 }
 
 void WebEngine::endTextSelection() {
+    if (dragPending_ || dragActive_) dragPointerUp();
     if (auto m = container_->scrubbingMedia.lock()) {
         bool didDrag = container_->scrubbingDragged;
         double targetSec = container_->scrubbingTargetSec;
@@ -25445,7 +26903,206 @@ void WebEngine::endTextSelection() {
 }
 
 bool WebEngine::isSelectingText() const {
-    return selectingText_ || selectingInput_ || (container_ && !container_->scrubbingMedia.expired());
+    return selectingText_ || selectingInput_ || dragPending_ || dragActive_ ||
+           (container_ && !container_->scrubbingMedia.expired());
+}
+
+// =========================================================================
+// HTML5 Drag & Drop: native pointer-driven drag sessions dispatching DragEvents into live JS
+// =========================================================================
+static void collectDndIdPath(litehtml::element::ptr cur, std::vector<std::string>& out) {
+    int depth = 0;
+    while (cur && depth < 64) {
+        if (!cur->is_text()) {
+            const char* id = cur->get_attr("id");
+            if (id && *id) out.push_back(id);
+        }
+        cur = cur->parent();
+        ++depth;
+    }
+}
+
+static litehtml::element::ptr findElementByIdAttr(const litehtml::element::ptr& root, const std::string& id) {
+    if (!root) return nullptr;
+    std::vector<litehtml::element::ptr> stack{root};
+    while (!stack.empty()) {
+        auto el = stack.back();
+        stack.pop_back();
+        if (!el->is_text()) {
+            const char* eid = el->get_attr("id");
+            if (eid && id == eid) return el;
+        }
+        for (auto it = el->children().rbegin(); it != el->children().rend(); ++it) stack.push_back(*it);
+    }
+    return nullptr;
+}
+
+std::vector<std::string> WebEngine::dndPathAt(int vx, int vy) const {
+    std::vector<std::string> path;
+    if (!doc_ || !doc_->root_render()) return path;
+    float docX = static_cast<float>(vx);
+    float docY = static_cast<float>(vy + scrollY_);
+    auto hit = doc_->root_render()->get_element_by_point(
+        litehtml::pixel_t(docX), litehtml::pixel_t(docY),
+        litehtml::pixel_t(vx), litehtml::pixel_t(vy),
+        litehtml::pixel_t(docX), litehtml::pixel_t(docY), nullptr);
+    collectDndIdPath(hit, path);
+    return path;
+}
+
+bool WebEngine::maybeBeginDrag(int vx, int vy) {
+    if (dragActive_) return true;
+    dragPending_ = false;
+    if (!jsEnabled_ || !pageJs_ || !pageJs_->ctx || !doc_ || !doc_->root_render()) return false;
+    float docX = static_cast<float>(vx);
+    float docY = static_cast<float>(vy + scrollY_);
+    auto hit = doc_->root_render()->get_element_by_point(
+        litehtml::pixel_t(docX), litehtml::pixel_t(docY),
+        litehtml::pixel_t(vx), litehtml::pixel_t(vy),
+        litehtml::pixel_t(docX), litehtml::pixel_t(docY), nullptr);
+    litehtml::element::ptr src;
+    for (auto cur = hit; cur; cur = cur->parent()) {
+        if (cur->is_text()) continue;
+        const char* dg = cur->get_attr("draggable");
+        if (dg) {
+            if (toLowerASCII(trimASCII(dg)) == "true") src = cur;
+            break;
+        }
+    }
+    if (!src) return false;
+    std::vector<std::string> path;
+    collectDndIdPath(src, path);
+    if (path.empty()) return false;
+    dragSrcPath_ = std::move(path);
+    dragOverPath_.clear();
+    dragPending_ = true;
+    dragDropAllowed_ = false;
+    dragStartX_ = dragLastX_ = vx;
+    dragStartY_ = dragLastY_ = vy;
+    return true;
+}
+
+std::string WebEngine::dispatchDnd(const char* phase, const std::vector<std::string>& path, int vx, int vy) {
+    if (!jsEnabled_ || !pageJs_ || !pageJs_->ctx || !pageJs_->rt || path.empty()) return {};
+    JSContext* ctx = pageJs_->ctx;
+    JsExecContext& jctx = pageJs_->jctx;
+    jctx.liveDoc = doc_;
+    jctx.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    static const struct { const char* phase; const char* attr; } kAttrs[] = {
+        {"start", "ondragstart"}, {"drag", "ondrag"}, {"enter", "ondragenter"}, {"leave", "ondragleave"},
+        {"over", "ondragover"}, {"drop", "ondrop"}, {"end", "ondragend"},
+    };
+    const char* attrName = "ondrag";
+    for (const auto& a : kAttrs) {
+        if (std::strcmp(a.phase, phase) == 0) attrName = a.attr;
+    }
+    auto jsonQuote = [](const std::string& v) {
+        std::string o = "\"";
+        for (unsigned char c : v) {
+            if (c == '"' || c == '\\') { o += '\\'; o += static_cast<char>(c); }
+            else if (c == '\n') o += "\\n";
+            else if (c == '\r') o += "\\r";
+            else if (c == '\t') o += "\\t";
+            else if (c < 0x20) { char b[8]; std::snprintf(b, sizeof(b), "\\u%04x", c); o += b; }
+            else o += static_cast<char>(c);
+        }
+        return o + "\"";
+    };
+    std::string json = "[";
+    for (size_t i = 0; i < path.size(); ++i) {
+        auto el = doc_ ? findElementByIdAttr(doc_->root(), path[i]) : nullptr;
+        const char* inl = el ? el->get_attr(attrName) : nullptr;
+        if (i) json += ",";
+        json += "{\"id\":" + jsonQuote(path[i]) + ",\"inl\":" + jsonQuote(inl ? inl : "") + "}";
+    }
+    json += "]";
+    std::string res;
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue fn = JS_GetPropertyStr(ctx, global, "__macweb_dnd");
+    if (JS_IsFunction(ctx, fn)) {
+        JSValue args[4] = {JS_NewString(ctx, phase), JS_NewStringLen(ctx, json.data(), json.size()),
+                           JS_NewInt32(ctx, vx), JS_NewInt32(ctx, vy)};
+        JSValue r = JS_Call(ctx, fn, global, 4, args);
+        for (auto& a : args) JS_FreeValue(ctx, a);
+        if (JS_IsException(r)) {
+            JSValue ex = JS_GetException(ctx);
+            const char* es = JS_ToCString(ctx, ex);
+            if (es) { pushJsConsoleEntry(&jctx, ConsoleEntry::Level::Error, std::string("[DnD] ") + es); JS_FreeCString(ctx, es); }
+            JS_FreeValue(ctx, ex);
+        } else {
+            const char* rs = JS_ToCString(ctx, r);
+            if (rs) { res = rs; JS_FreeCString(ctx, rs); }
+        }
+        JS_FreeValue(ctx, r);
+    }
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, global);
+    drainJsJobs(pageJs_->rt, jctx);
+    return res;
+}
+
+void WebEngine::syncDndMutations() {
+    if (syncJsDomMutationsToHtml()) {
+        int prevScroll = scrollY_;
+        rebuildDocument(layoutWidth_);
+        scrollTo(prevScroll);
+    }
+}
+
+bool WebEngine::dragPointerMove(int vx, int vy) {
+    dragLastX_ = vx;
+    dragLastY_ = vy;
+    if (dragPending_ && !dragActive_) {
+        if (std::abs(vx - dragStartX_) + std::abs(vy - dragStartY_) < 4) return false;
+        dragActive_ = true;
+        std::string r = dispatchDnd("start", dragSrcPath_, dragStartX_, dragStartY_);
+        if (r.rfind("1:", 0) == 0) {  // dragstart canceled with preventDefault()
+            dragActive_ = false;
+            dragPending_ = false;
+            dragSrcPath_.clear();
+            syncDndMutations();
+            return true;
+        }
+    }
+    if (!dragActive_) return false;
+    dispatchDnd("drag", dragSrcPath_, vx, vy);
+    std::vector<std::string> path = dndPathAt(vx, vy);
+    const std::string newTarget = path.empty() ? std::string() : path.front();
+    const std::string oldTarget = dragOverPath_.empty() ? std::string() : dragOverPath_.front();
+    if (newTarget != oldTarget) {
+        if (!path.empty()) dispatchDnd("enter", path, vx, vy);
+        if (!dragOverPath_.empty()) dispatchDnd("leave", dragOverPath_, vx, vy);
+        dragOverPath_ = path;
+    }
+    dragDropAllowed_ = false;
+    if (!path.empty()) {
+        std::string r = dispatchDnd("over", path, vx, vy);
+        dragDropAllowed_ = (r.size() > 2 && r.rfind("1:", 0) == 0 && r.substr(2) != "none");
+    }
+    syncDndMutations();
+    return true;
+}
+
+bool WebEngine::dragPointerUp() {
+    bool wasActive = dragActive_;
+    dragPending_ = false;
+    dragActive_ = false;
+    if (!wasActive) {
+        dragSrcPath_.clear();
+        dragOverPath_.clear();
+        return false;
+    }
+    if (dragDropAllowed_ && !dragOverPath_.empty()) {
+        dispatchDnd("drop", dragOverPath_, dragLastX_, dragLastY_);
+    } else if (!dragOverPath_.empty()) {
+        dispatchDnd("leave", dragOverPath_, dragLastX_, dragLastY_);
+    }
+    dispatchDnd("end", dragSrcPath_, dragLastX_, dragLastY_);
+    dragSrcPath_.clear();
+    dragOverPath_.clear();
+    dragDropAllowed_ = false;
+    syncDndMutations();
+    return true;
 }
 
 bool WebEngine::hasTextSelection() const {

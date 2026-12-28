@@ -1048,4 +1048,141 @@ bool SaneFP::handleElems68K(M68kCPU& cpu, Memory& mem) {
     }
 }
 
+namespace fixmath {
+namespace {
+constexpr int32_t kMax = 0x7FFFFFFF;
+constexpr int32_t kMin = static_cast<int32_t>(0x80000000u);
+uint64_t mag(int64_t v) { return v < 0 ? static_cast<uint64_t>(-(v + 1)) + 1u : static_cast<uint64_t>(v); }
+int32_t signedSat(bool neg, uint64_t m) {
+    if (neg) return m >= 0x80000000ull ? kMin : -static_cast<int32_t>(m);
+    return m > 0x7FFFFFFFull ? kMax : static_cast<int32_t>(m);
+}
+int32_t mulShift(int32_t a, int32_t b, int shift) {
+    uint64_t m = mag(a) * mag(b);
+    m = (m + (1ull << (shift - 1))) >> shift;
+    return signedSat((a < 0) != (b < 0) && m != 0, m);
+}
+int32_t divShift(int32_t a, int32_t b, int shift) {
+    if (b == 0) return a < 0 ? kMin : kMax;
+    uint64_t mb = mag(b);
+    uint64_t m = ((mag(a) << shift) + mb / 2) / mb;
+    return signedSat((a < 0) != (b < 0) && m != 0, m);
+}
+int32_t roundShift(int32_t x, int shift) {
+    uint64_t m = (mag(x) + (1ull << (shift - 1))) >> shift;
+    return signedSat(x < 0 && m != 0, m);
+}
+uint64_t isqrt64(uint64_t v) {
+    uint64_t r = std::min<uint64_t>(0xFFFFFFFFull, static_cast<uint64_t>(std::sqrt(static_cast<long double>(v))));
+    while (r > 0 && r * r > v) --r;
+    while (r < 0xFFFFFFFFull && (r + 1) * (r + 1) <= v) ++r;
+    return r;
+}
+int32_t roundLD(long double v) {
+    if (std::isnan(v)) return kMin;
+    long double r = (v < 0) ? -std::floor(-v + 0.5L) : std::floor(v + 0.5L);
+    if (r >= 2147483647.0L) return kMax;
+    if (r <= -2147483648.0L) return kMin;
+    return static_cast<int32_t>(r);
+}
+} // namespace
+
+int64_t wideToInt64(const Wide& w) {
+    return static_cast<int64_t>((static_cast<uint64_t>(static_cast<uint32_t>(w.hi)) << 32) | w.lo);
+}
+Wide int64ToWide(int64_t v) {
+    Wide w;
+    w.hi = static_cast<int32_t>(static_cast<uint64_t>(v) >> 32);
+    w.lo = static_cast<uint32_t>(static_cast<uint64_t>(v) & 0xFFFFFFFFull);
+    return w;
+}
+int32_t saturate32(int64_t v) { return v > kMax ? kMax : (v < kMin ? kMin : static_cast<int32_t>(v)); }
+int32_t fixMul(int32_t a, int32_t b) { return mulShift(a, b, 16); }
+int32_t fixDiv(int32_t a, int32_t b) { return divShift(a, b, 16); }
+int32_t fixRatio(int16_t numer, int16_t denom) { return divShift(numer, denom, 16); }
+int16_t fixRound(int32_t x) { return static_cast<int16_t>((static_cast<int64_t>(x) + 0x8000) >> 16); }
+int32_t long2Fix(int32_t x) { return x > 32767 ? kMax : (x < -32768 ? kMin : static_cast<int32_t>(static_cast<uint32_t>(x) << 16)); }
+int32_t fix2Long(int32_t x) { return roundShift(x, 16); }
+int32_t fix2Frac(int32_t x) { return saturate32(static_cast<int64_t>(x) * 16384); }
+int32_t frac2Fix(int32_t x) { return roundShift(x, 14); }
+int32_t fracMul(int32_t a, int32_t b) { return mulShift(a, b, 30); }
+int32_t fracDiv(int32_t a, int32_t b) { return divShift(a, b, 30); }
+int32_t fracSqrt(int32_t x) {
+    uint64_t v = static_cast<uint64_t>(static_cast<uint32_t>(x)) << 30; // x is an unsigned 2.30 value in [0, 4)
+    uint64_t r = isqrt64(v);
+    if (v - r * r > r) ++r; // round to nearest
+    return r > 0x7FFFFFFFull ? kMax : static_cast<int32_t>(r);
+}
+int32_t fracSin(int32_t fixedRadians) { return roundLD(std::sin(fixedRadians / 65536.0L) * 1073741824.0L); }
+int32_t fracCos(int32_t fixedRadians) { return roundLD(std::cos(fixedRadians / 65536.0L) * 1073741824.0L); }
+int32_t fixATan2(int32_t x, int32_t y) {
+    if (x == 0 && y == 0) return 0;
+    return roundLD(std::atan2(static_cast<long double>(y), static_cast<long double>(x)) * 65536.0L);
+}
+long double fix2X(int32_t x) { return x / 65536.0L; }
+long double frac2X(int32_t x) { return x / 1073741824.0L; }
+int32_t x2Fix(long double x) { return roundLD(x * 65536.0L); }
+int32_t x2Frac(long double x) { return roundLD(x * 1073741824.0L); }
+void wideAdd(Wide& target, const Wide& source) {
+    target = int64ToWide(static_cast<int64_t>(static_cast<uint64_t>(wideToInt64(target)) + static_cast<uint64_t>(wideToInt64(source))));
+}
+void wideSubtract(Wide& target, const Wide& source) {
+    target = int64ToWide(static_cast<int64_t>(static_cast<uint64_t>(wideToInt64(target)) - static_cast<uint64_t>(wideToInt64(source))));
+}
+void wideNegate(Wide& target) { target = int64ToWide(static_cast<int64_t>(0ull - static_cast<uint64_t>(wideToInt64(target)))); }
+int16_t wideCompare(const Wide& a, const Wide& b) {
+    int64_t x = wideToInt64(a), y = wideToInt64(b);
+    return static_cast<int16_t>(x < y ? -1 : (x > y ? 1 : 0));
+}
+Wide wideMultiply(int32_t a, int32_t b) { return int64ToWide(static_cast<int64_t>(a) * static_cast<int64_t>(b)); }
+int32_t wideDivide(const Wide& dividend, int32_t divisor, int32_t* remainder) {
+    int64_t n = wideToInt64(dividend);
+    if (divisor == 0 || (n == INT64_MIN && divisor == -1)) {
+        if (remainder) *remainder = kMin;
+        return n < 0 ? kMin : kMax; // overflow
+    }
+    int64_t q = n / divisor;
+    if (q > kMax || q < kMin) {
+        if (remainder) *remainder = kMin;
+        return q < 0 ? kMin : kMax;
+    }
+    if (remainder) *remainder = static_cast<int32_t>(n % divisor);
+    return static_cast<int32_t>(q);
+}
+Wide wideWideDivide(const Wide& dividend, int32_t divisor, int32_t* remainder) {
+    int64_t n = wideToInt64(dividend);
+    if (divisor == 0 || (n == INT64_MIN && divisor == -1)) {
+        if (remainder) *remainder = kMin;
+        return int64ToWide(n < 0 ? INT64_MIN : INT64_MAX);
+    }
+    if (remainder) *remainder = static_cast<int32_t>(n % divisor);
+    return int64ToWide(n / divisor);
+}
+void wideShift(Wide& target, int32_t shift) { // arithmetic shift, rounding on right shifts (shift > 0)
+    int64_t v = wideToInt64(target);
+    if (shift > 0) {
+        if (shift >= 64) v = 0;
+        else {
+            int64_t half = static_cast<int64_t>(1ull << (shift - 1));
+            v = (v >= INT64_MAX - half) ? (v >> shift) : ((v + half) >> shift);
+        }
+    } else if (shift < 0) {
+        v = (shift <= -64) ? 0 : static_cast<int64_t>(static_cast<uint64_t>(v) << (-shift));
+    }
+    target = int64ToWide(v);
+}
+void wideBitShift(Wide& target, int32_t shift) { // plain shift: right (shift > 0) is arithmetic, no rounding
+    int64_t v = wideToInt64(target);
+    if (shift > 0) v = (shift >= 64) ? (v < 0 ? -1 : 0) : (v >> shift);
+    else if (shift < 0) v = (shift <= -64) ? 0 : static_cast<int64_t>(static_cast<uint64_t>(v) << (-shift));
+    target = int64ToWide(v);
+}
+uint32_t wideSquareRoot(const Wide& source) {
+    uint64_t v = static_cast<uint64_t>(wideToInt64(source)); // treated as unsigned
+    uint64_t r = isqrt64(v);
+    if (v - r * r > r) ++r;
+    return r > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(r);
+}
+} // namespace fixmath
+
 } // namespace mac

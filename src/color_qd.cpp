@@ -3551,30 +3551,10 @@ void ColorQD::fillRgnBytesWithPixPat(const uint8_t* rgnData, size_t rgnLen, cons
 
 void ColorQD::fillPolyPointsWithPixPat(const MacPoint* pts, size_t count, const DecodedPixPat& pp) {
     if (!pts || count < 3) return;
-    int minY = pts[0].v, maxY = pts[0].v;
-    for (size_t i = 1; i < count; ++i) {
-        minY = std::min<int>(minY, pts[i].v);
-        maxY = std::max<int>(maxY, pts[i].v);
-    }
-    int y0 = std::max<int>(minY, qd_.state().clipRect.top - qd_.state().origin.v);
-    int y1 = std::min<int>(maxY, qd_.state().clipRect.bottom - qd_.state().origin.v);
-    std::vector<int> xs;
-    xs.reserve(count);
-    for (int y = y0; y < y1; ++y) {
-        xs.clear();
-        for (size_t i = 0; i < count; ++i) {
-            MacPoint a = pts[i];
-            MacPoint b = pts[(i + 1) % count];
-            if (a.v == b.v) continue;
-            if (a.v > b.v) std::swap(a, b);
-            if (y < a.v || y >= b.v) continue;
-            xs.push_back(a.h + ((y - a.v) * (b.h - a.h)) / (b.v - a.v));
-        }
-        std::sort(xs.begin(), xs.end());
-        for (size_t i = 0; i + 1 < xs.size(); i += 2) {
-            if (xs[i] < xs[i + 1]) fillSpanWithPixPat(y, xs[i], xs[i + 1], pp);
-        }
-    }
+    QuickDraw::rasterizePolygonSpans(pts, count,
+                                     qd_.state().clipRect.top - qd_.state().origin.v,
+                                     qd_.state().clipRect.bottom - qd_.state().origin.v,
+                                     [&](int y, int x0, int x1) { fillSpanWithPixPat(y, x0, x1, pp); });
 }
 
 void ColorQD::fillCRect(uint32_t currentPort, const MacRect& r, uint32_t ppH) {

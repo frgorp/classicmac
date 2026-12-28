@@ -144,6 +144,9 @@ bool EmulatorConfig::parseString(const std::string& content) {
             else if (key == "show_day_of_week") show_day_of_week = parseBool(val, show_day_of_week);
             else if (key == "flash_separators") flash_separators = parseBool(val, flash_separators);
         }
+        if (section == "macweb" || section == "browser") {
+            if (key == "prefer_dark_mode" || key == "dark_mode") prefer_dark_mode = parseBool(val, prefer_dark_mode);
+        }
         if (section == "screensaver") {
             if (key == "screensaver_mode" || key == "mode") {
                 if (val == "paper_planes" || val == "starfield" || val == "bouncing_macs") screensaver_mode = val;
@@ -239,6 +242,8 @@ std::string EmulatorConfig::serialize() const {
         << "[screensaver]\n"
         << "screensaver_mode = " << screensaver_mode << "\n"
         << "screensaver_timeout_min = " << screensaver_timeout_min << "\n\n"
+        << "[macweb]\n"
+        << "prefer_dark_mode = " << (prefer_dark_mode ? "true" : "false") << "\n\n"
         << "[bookmarks]\n";
     for (size_t i = 0; i < bookmarks.size(); ++i) {
         oss << "bookmark_" << i << " = " << bookmarks[i].first << "|" << bookmarks[i].second << "\n";

@@ -11,6 +11,7 @@
 #include "quickdraw.h"
 #include "resource_mgr.h"
 #include <array>
+#include <set>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -624,6 +625,29 @@ private:
     // AppleEvent handlers (key = (uint64_t(eventClass)<<32) | eventID) & live descriptor store
     std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> aeHandlers_;
     std::unordered_map<uint32_t, PPCAppleEventDesc> aeDescs_;
+    // Icon Utilities: IconSuiteRef handle -> {ResType -> icon data Handle} + suite label
+    struct PPCIconSuite {
+        std::unordered_map<uint32_t, uint32_t> icons;
+        int16_t label = 0;
+    };
+    std::unordered_map<uint32_t, PPCIconSuite> iconSuites_;
+    struct PPCFinderLabel { uint16_t r = 0, g = 0, b = 0; std::string name; };
+    std::array<PPCFinderLabel, 8> finderLabels_{};
+    bool finderLabelsInit_ = false;
+    // Picture Utilities: PictInfoID -> accumulated census + RGB histogram
+    struct PPCPictInfoAccum {
+        int16_t verb = 0, colorsRequested = 0, colorPickMethod = 0, version = 0;
+        uint32_t textCount = 0, lineCount = 0, rectCount = 0, rRectCount = 0, ovalCount = 0, arcCount = 0;
+        uint32_t polyCount = 0, regionCount = 0, bitMapCount = 0, pixMapCount = 0, commentCount = 0;
+        std::set<int16_t> commentKinds, fontIds;
+        int16_t  depth = 1;
+        uint32_t hRes = 0x00480000u, vRes = 0x00480000u;
+        MacRect  bounds{};
+        bool     hasBounds = false;
+        std::unordered_map<uint32_t, uint32_t> hist; // 0x00RRGGBB -> pixel count
+    };
+    std::unordered_map<uint32_t, PPCPictInfoAccum> pictInfos_;
+    uint32_t nextPictInfoID_ = 0x50490001u;
     bool oappPosted_ = false;
 
     // PowerPC TextEdit records & Drag Manager state

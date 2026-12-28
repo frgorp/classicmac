@@ -52,7 +52,8 @@ enum class DeskWinKind {
     DiskFirstAid,      // Mac OS 7.5.5 Disk First Aid HFS Volume Verifier/Repair
     MapDA,             // Classic Mac Map Desk Accessory (cities, lat/long, time zones, distance)
     MacGuide,          // Mac OS 7.5.5 Macintosh Guide (Apple Guide) interactive help viewer
-    ScreenSaverCP      // Classic Mac Screen Saver control panel (module picker, live preview, idle timeout)
+    ScreenSaverCP,     // Classic Mac Screen Saver control panel (module picker, live preview, idle timeout)
+    FinderFolder       // User-created folder window on Macintosh HD (New Folder / Cmd+N)
 };
 
 struct AlertSoundEntry {
@@ -616,6 +617,29 @@ public:
     static int finderItemModDays(const std::string& name);
     static std::string finderItemModDate(const std::string& name);
 
+    // Upgraded Color MacPaint (16 colors, brush sizes, scanline Bucket, swap Undo)
+    uint8_t paintPixel(int x, int y) const;
+    int paintToolIndex() const { return static_cast<int>(paintTool_); }
+    int paintColorIndex() const { return paintColorIdx_; }
+    int paintBrushSize() const { return paintBrushSize_; }
+    int paintCountPixels(uint8_t value) const;
+    void paintUndoSwap();
+    static constexpr int paintCanvasWidth() { return PAINT_W; }
+    static constexpr int paintCanvasHeight() { return PAINT_H; }
+
+    // Finder inline rename (Return on a user folder / alias / duplicate / Desktop Text Clipping)
+    bool isRenaming() const { return renameActive_; }
+    const std::string& renameBuffer() const { return renameBuffer_; }
+    bool beginRenameSelection();
+    bool commitRename();
+    void cancelRename();
+    bool isRenamableHDItem(int idx) const;
+    void openUserFolder(const std::string& name);
+
+    // Embedded MacWeb 7.5 Dark Mode (prefers-color-scheme)
+    bool isWebDarkMode() const { return tb_.webEngine().prefersDarkMode(); }
+    void setWebDarkMode(bool on);
+
     // Mac OS 7.5.5 SimpleSound App inspection & controls
     const std::vector<AlertSoundEntry>& simpleSounds() const { return simpleSounds_; }
     bool isSoundRecording() const { return soundRecording_; }
@@ -729,6 +753,7 @@ private:
         uint32_t sizeBytes = 0;
         bool isFolder = false;
         bool isAlias = false;
+        bool userCreated = false; // New Folder / Duplicate / Make Alias (renamable)
         std::string aliasTargetName{};
         std::string aliasTargetActionId{};
         int aliasTargetVolIdx = -1;
@@ -973,6 +998,16 @@ private:
     int idleTicks_ = 0;
     MacPoint screenSaverAnchor_{};
 
+    // MacPaint brush size & Finder inline rename state
+    int paintBrushSize_ = 1;  // 1, 3, or 6 px
+    bool renameActive_ = false;
+    int renameKind_ = 0;      // 1 = Macintosh HD item, 2 = Desktop Text Clipping
+    int renameIndex_ = -1;    // hdItems_ index or desktopClippings_ index
+    int renameWinId_ = -1;
+    std::string renameBuffer_;
+    std::string renameOriginal_;
+    std::string userFolderName_;
+
     // Mac OS 7.5.5 SimpleSound App state
     std::vector<AlertSoundEntry> simpleSounds_;
     int simpleSoundSel_ = 1; // Default "Sosumi"
@@ -1102,6 +1137,8 @@ private:
     void renderMapDA(const DeskWindow& w);
     void renderMacGuide(const DeskWindow& w);
     void renderGuideCoachMark();
+    void renderRenameOverlay();
+    void renderUserFolder(const DeskWindow& w);
     void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);
     void renderScreenSaverCP(const DeskWindow& w);
     void handleScreenSaverCPClick(const DeskWindow& w, int lx, int ly);

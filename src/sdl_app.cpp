@@ -630,6 +630,8 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     // Classic Mac Screen Saver preferences ([screensaver] in classicmac.ini; defaults when absent)
     desktop_.setScreenSaverModeById(cfg.screensaver_mode);
     desktop_.setScreenSaverTimeoutMin(cfg.screensaver_timeout_min);
+    // MacWeb prefers-color-scheme preference ([macweb] prefer_dark_mode)
+    desktop_.setWebDarkMode(cfg.prefer_dark_mode);
 
     // Apply arbitrary configured or --res WxH dynamic resolution on startup
     if (opts_.cliSetDisplayRes && opts_.displayWidth >= 512 && opts_.displayHeight >= 342) {
@@ -1263,6 +1265,7 @@ void ClassicMacApp::saveConfigNow(bool showNotice) {
         cfg.screensaver_mode = ssId;
     }
     cfg.screensaver_timeout_min = desktop_.screenSaverTimeoutMin();
+    cfg.prefer_dark_mode = desktop_.isWebDarkMode();
 
     if (cfg.saveToFile(configPath_)) {
         if (showNotice) alertMsg_ = "Saved settings to " + configPath_;

@@ -3731,5 +3731,342 @@ TEST_F(DesktopOS755Fixture, ScreenSaverConfigPersistenceRoundTrip) {
     EXPECT_EQ(desktop.screenSaverTimeoutMin(), 0);
 }
 
+TEST_F(DesktopOS755Fixture, MacPaintColorToolsFloodFillSprayAndUndo) {
+    desktop.setHiResMode(true);
+
+    // Open MacPaint via Launcher -> Applications -> "MacPaint" tile (col=2, row=0)
+    desktop.onMouseDown(12, 8, false, false, false);
+    desktop.onMouseUp(12, 8);
+    int lnchY = 21 + 20 * 16 + 5 * 9 + 8;
+    desktop.onMouseDown(40, lnchY, false, false, false);
+    desktop.onMouseUp(40, lnchY);
+    const DeskWindow* lw = desktop.activeWindow();
+    ASSERT_NE(lw, nullptr);
+    ASSERT_EQ(lw->kind, DeskWinKind::Launcher);
+    desktop.onMouseDown(lw->rect.left + 16 + 228 + 50, lw->rect.top + 44 + 40, false, false, false);
+    desktop.onMouseUp(lw->rect.left + 16 + 228 + 50, lw->rect.top + 44 + 40);
+    const DeskWindow* pw = desktop.activeWindow();
+    ASSERT_NE(pw, nullptr);
+    ASSERT_EQ(pw->kind, DeskWinKind::MacPaint);
+    int pl = pw->rect.left, pt = pw->rect.top;
+    const int total = MacDesktop::paintCanvasWidth() * MacDesktop::paintCanvasHeight();
+    auto click = [&](int lx, int ly) {
+        desktop.onMouseDown(pl + lx, pt + ly, false, false, false);
+        desktop.onMouseUp(pl + lx, pt + ly);
+    };
+    auto drag = [&](int cx0, int cy0, int cx1, int cy1) { // Canvas coordinates
+        desktop.onMouseDown(pl + 48 + cx0, pt + 4 + cy0, false, false, false);
+        desktop.onMouseMove(pl + 48 + (cx0 + cx1) / 2, pt + 4 + (cy0 + cy1) / 2, true);
+        desktop.onMouseMove(pl + 48 + cx1, pt + 4 + cy1, true);
+        desktop.onMouseUp(pl + 48 + cx1, pt + 4 + cy1);
+    };
+    auto swatch = [&](int i) { click(48 + i * 18 + 8, 197); };
+
+    // 1. Clear the canvas, pick colors from the 16-swatch strip
+    click(24, 150); // [Clr]
+    EXPECT_EQ(desktop.paintCountPixels(0), total);
+    swatch(13);
+    EXPECT_EQ(desktop.paintColorIndex(), 14);
+    swatch(2);
+    EXPECT_EQ(desktop.paintColorIndex(), 7);
+
+    // 2. 1px Rect outline (tool 4) from (20,20) to (80,60)
+    click(10, 174); // Brush size 1
+    EXPECT_EQ(desktop.paintBrushSize(), 1);
+    click(14, 60);
+    EXPECT_EQ(desktop.paintToolIndex(), 4);
+    drag(20, 20, 80, 60);
+    EXPECT_EQ(desktop.paintPixel(20, 40), 7);
+    EXPECT_EQ(desktop.paintPixel(80, 40), 7);
+    EXPECT_EQ(desktop.paintPixel(50, 40), 0);
+
+    // 3. Paint Bucket (tool 8) fills ONLY the bounded interior with a new color
+    click(14, 104);
+    EXPECT_EQ(desktop.paintToolIndex(), 8);
+    swatch(3);
+    EXPECT_EQ(desktop.paintColorIndex(), 6);
+    click(48 + 50, 4 + 40);
+    EXPECT_EQ(desktop.paintPixel(50, 40), 6);
+    EXPECT_EQ(desktop.paintPixel(20, 40), 7);
+    EXPECT_EQ(desktop.paintPixel(100, 100), 0);
+    EXPECT_EQ(desktop.paintCountPixels(6), 59 * 39);
+
+    // 4. Spray Can (tool 2) airbrushes scattered dots; Cmd+Z undoes and re-does (classic toggle)
+    click(14, 38);
+    EXPECT_EQ(desktop.paintToolIndex(), 2);
+    for (int i = 0; i < 3; ++i) desktop.tick();
+    drag(150, 100, 190, 120);
+    int sprayed = desktop.paintCountPixels(6) - 59 * 39;
+    EXPECT_GT(sprayed, 5);
+    desktop.onKeyDown('z', 0x06, false, true);
+    EXPECT_EQ(desktop.paintCountPixels(6), 59 * 39);
+    desktop.onKeyDown('z', 0x06, false, true);
+    EXPECT_EQ(desktop.paintCountPixels(6), 59 * 39 + sprayed);
+    desktop.render();
+
+    // 5. Brush (tool 1) at 6px draws a thick stroke
+    click(34, 16);
+    EXPECT_EQ(desktop.paintToolIndex(), 1);
+    click(38, 174); // Brush size 6
+    EXPECT_EQ(desktop.paintBrushSize(), 6);
+    drag(200, 150, 260, 150);
+    EXPECT_NE(desktop.paintPixel(230, 150), 0);
+    EXPECT_NE(desktop.paintPixel(230, 152), 0);
+    EXPECT_NE(desktop.paintPixel(230, 148), 0);
+    EXPECT_EQ(desktop.paintPixel(230, 160), 0);
+
+    // 6. Line (tool 3) + Oval (tool 6) outlines, Eraser (tool 9) wipes
+    click(34, 38);
+    EXPECT_EQ(desktop.paintToolIndex(), 3);
+    click(10, 174);
+    drag(100, 170, 140, 170);
+    EXPECT_EQ(desktop.paintPixel(120, 170), 6);
+    click(14, 82);
+    EXPECT_EQ(desktop.paintToolIndex(), 6);
+    drag(200, 20, 260, 80);
+    EXPECT_EQ(desktop.paintPixel(230, 20), 6);
+    EXPECT_EQ(desktop.paintPixel(230, 50), 0);
+    click(34, 104);
+    EXPECT_EQ(desktop.paintToolIndex(), 9);
+    drag(110, 170, 130, 170);
+    EXPECT_EQ(desktop.paintPixel(120, 170), 0);
+
+    // 7. [Clr] then [Undo] restores the artwork
+    int painted = total - desktop.paintCountPixels(0);
+    EXPECT_GT(painted, 2500);
+    click(24, 150);
+    EXPECT_EQ(desktop.paintCountPixels(0), total);
+    click(24, 131); // [Undo]
+    EXPECT_EQ(total - desktop.paintCountPixels(0), painted);
+    desktop.render();
+}
+
+TEST_F(DesktopOS755Fixture, FinderNewFolderCmdNInlineRenameAndEmptyTrashModal) {
+    desktop.setHiResMode(true);
+    std::string clip = "Renamable clipping text";
+    tb.onSetClipboard = [&](const std::string& s) { clip = s; };
+    tb.onGetClipboard = [&]() { return clip; };
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+    auto hasItem = [&](const std::string& name) {
+        for (int idx : desktop.sortedFinderIndicesForWindow(*desktop.activeWindow())) {
+            if (desktop.finderItemNameAt(*desktop.activeWindow(), idx) == name) return true;
+        }
+        return false;
+    };
+    auto typeText = [&](const std::string& s) {
+        for (char c : s) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    };
+    auto resetTypeSelect = [&]() { for (int i = 0; i < 62; ++i) desktop.tick(); };
+
+    // 1. Cmd+N twice -> "untitled folder" and "untitled folder 2"
+    desktop.onKeyDown('n', 0x2D, false, true);
+    desktop.onKeyDown('n', 0x2D, false, true);
+    EXPECT_TRUE(hasItem("untitled folder"));
+    EXPECT_TRUE(hasItem("untitled folder 2"));
+
+    // 2. Return on the new (selected) folder -> inline rename -> type "Projects" -> Return commits
+    desktop.onKeyDown('\r', 0x24, false, false);
+    ASSERT_TRUE(desktop.isRenaming());
+    EXPECT_EQ(desktop.renameBuffer(), "untitled folder 2");
+    for (int i = 0; i < 20; ++i) desktop.onKeyDown(8, 0x33, false, false);
+    typeText("Projects");
+    EXPECT_EQ(desktop.renameBuffer(), "Projects");
+    desktop.render(); // Blinking rename field over the icon label
+    desktop.onKeyDown('\r', 0x24, false, false);
+    EXPECT_FALSE(desktop.isRenaming());
+    EXPECT_TRUE(hasItem("Projects"));
+    EXPECT_FALSE(hasItem("untitled folder 2"));
+
+    // 3. Esc cancels a rename; duplicates are renamable too
+    resetTypeSelect();
+    typeText("untitled");
+    desktop.onKeyDown('\r', 0x24, false, false);
+    ASSERT_TRUE(desktop.isRenaming());
+    typeText("XYZ");
+    desktop.onKeyDown(27, 0x35, false, false);
+    EXPECT_FALSE(desktop.isRenaming());
+    EXPECT_TRUE(hasItem("untitled folder"));
+    resetTypeSelect();
+    typeText("macp");
+    desktop.onKeyDown('d', 0x02, false, true); // Cmd+D Duplicate -> "MacPaint copy" (selected)
+    EXPECT_TRUE(hasItem("MacPaint copy"));
+    desktop.onKeyDown('\r', 0x24, false, false);
+    EXPECT_TRUE(desktop.isRenaming());
+    desktop.onKeyDown(27, 0x35, false, false);
+
+    // 4. System items are protected: Return on "System Folder" opens it instead of renaming
+    resetTypeSelect();
+    typeText("sys");
+    desktop.onKeyDown('\r', 0x24, false, false);
+    EXPECT_FALSE(desktop.isRenaming());
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::SystemFolder);
+    desktop.onKeyDown('w', 0x0D, false, true);
+    ASSERT_EQ(desktop.activeWindow()->kind, DeskWinKind::FinderHD);
+
+    // 5. Move "Projects" to Trash, then Special -> Empty Trash... confirmation (Cancel, then OK)
+    resetTypeSelect();
+    typeText("proj");
+    desktop.onKeyDown(8, 0x33, false, true); // Cmd+Delete -> Move to Trash
+    EXPECT_EQ(desktop.trashItemCount(), 1);
+    EXPECT_FALSE(hasItem("Projects"));
+    int emptyY = 21 + 2 * 16 + 8;
+    desktop.onMouseDown(220, 10, false, false, false);
+    desktop.onMouseDown(224, emptyY, false, false, false);
+    desktop.onMouseUp(224, emptyY);
+    const DeskWindow* dlg = desktop.activeWindow();
+    ASSERT_NE(dlg, nullptr);
+    ASSERT_EQ(dlg->kind, DeskWinKind::EmptyTrashConfirm);
+    desktop.render();
+    desktop.onMouseDown(dlg->rect.right - 133, dlg->rect.bottom - 18, false, false, false); // [Cancel]
+    desktop.onMouseUp(dlg->rect.right - 133, dlg->rect.bottom - 18);
+    EXPECT_EQ(desktop.trashItemCount(), 1);
+    desktop.onMouseDown(220, 10, false, false, false);
+    desktop.onMouseDown(224, emptyY, false, false, false);
+    desktop.onMouseUp(224, emptyY);
+    dlg = desktop.activeWindow();
+    ASSERT_NE(dlg, nullptr);
+    ASSERT_EQ(dlg->kind, DeskWinKind::EmptyTrashConfirm);
+    desktop.onMouseDown(dlg->rect.right - 50, dlg->rect.bottom - 18, false, false, false); // [OK]
+    desktop.onMouseUp(dlg->rect.right - 50, dlg->rect.bottom - 18);
+    EXPECT_EQ(desktop.trashItemCount(), 0);
+
+    // 6. Desktop Text Clipping: Return renames it inline (Edit -> Create Text Clipping, item 9)
+    desktop.onMouseDown(86, 10, false, false, false);
+    desktop.onMouseUp(86, 10);
+    int clipItemY = 21 + 6 * 16 + 3 * 9 + 8;
+    desktop.onMouseDown(96, clipItemY, false, false, false);
+    desktop.onMouseUp(96, clipItemY);
+    ASSERT_EQ(desktop.desktopClippings().size(), 1u);
+    if (const DeskWindow* h = desktop.activeWindow(); h && h->kind == DeskWinKind::FinderHD) {
+        desktop.onMouseDown(h->rect.left + 14, h->rect.top - 10, false, false, false); // Close box
+        desktop.onMouseUp(h->rect.left + 14, h->rect.top - 10);
+    }
+    int cx = -1, cy = -1;
+    for (const auto& ic : desktop.desktopIcons()) {
+        if (ic.iconKind == 3) { cx = ic.x; cy = ic.y; }
+    }
+    ASSERT_GE(cx, 0);
+    desktop.onMouseDown(cx + 16, cy + 16, false, false, false);
+    desktop.onMouseUp(cx + 16, cy + 16);
+    desktop.onKeyDown('\r', 0x24, false, false);
+    ASSERT_TRUE(desktop.isRenaming());
+    for (int i = 0; i < 20; ++i) desktop.onKeyDown(8, 0x33, false, false);
+    typeText("Recipe Notes");
+    desktop.render();
+    desktop.onMouseDown(300, 300, false, false, false); // Clicking elsewhere commits
+    desktop.onMouseUp(300, 300);
+    EXPECT_FALSE(desktop.isRenaming());
+    EXPECT_EQ(desktop.desktopClippings()[0].name, "Recipe Notes");
+}
+
+TEST_F(DesktopOS755Fixture, EmbeddedMacWebPrefersDarkModeToggleAndPersistence) {
+    desktop.setHiResMode(true);
+    int sh = qd.screenHeight();
+    desktop.onMouseDown(4 + 3 * 48 + 16, sh - 15, false, false, false);
+    desktop.onMouseUp(4 + 3 * 48 + 16, sh - 15);
+    const DeskWindow* wb = desktop.activeWindow();
+    ASSERT_NE(wb, nullptr);
+    ASSERT_EQ(wb->kind, DeskWinKind::WebBrowser);
+    EXPECT_FALSE(desktop.isWebDarkMode());
+
+    tb.webEngine().loadHtml("https://classic.test/theme",
+        "<html><head><style>body{background:#ffffff;color:#000}"
+        "@media (prefers-color-scheme: dark){body{background:#101418;color:#eee}}</style></head>"
+        "<body><p>Theme test page</p><div style='height:600px'></div></body></html>");
+    desktop.render();
+    const uint8_t* fb = qd.colorFramebuffer();
+    int sw = qd.screenWidth();
+    auto lum = [&](int x, int y) { size_t o = static_cast<size_t>(y * sw + x) * 3; return fb[o] + fb[o + 1] + fb[o + 2]; };
+    int px = wb->rect.left + 300, py = wb->rect.top + 300;
+    EXPECT_GT(lum(px, py), 600); // Light page
+
+    // [Dark] toolbar button (lx=430, ly=11) -> prefers-color-scheme: dark
+    desktop.onMouseDown(wb->rect.left + 430, wb->rect.top + 11, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 430, wb->rect.top + 11);
+    EXPECT_TRUE(desktop.isWebDarkMode());
+    EXPECT_TRUE(tb.webEngine().prefersDarkMode());
+    EXPECT_EQ(tb.webEngine().evalConsole("matchMedia('(prefers-color-scheme: dark)').matches"), "true");
+    desktop.render();
+    EXPECT_LT(lum(px, py), 150); // Dark page
+
+    desktop.onMouseDown(wb->rect.left + 430, wb->rect.top + 11, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 430, wb->rect.top + 11);
+    EXPECT_FALSE(desktop.isWebDarkMode());
+    EXPECT_EQ(tb.webEngine().evalConsole("matchMedia('(prefers-color-scheme: dark)').matches"), "false");
+
+    // classicmac.ini [macweb] prefer_dark_mode round-trip
+    EmulatorConfig cfg;
+    EXPECT_FALSE(cfg.prefer_dark_mode);
+    cfg.prefer_dark_mode = true;
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[macweb]"), std::string::npos);
+    EXPECT_NE(ini.find("prefer_dark_mode = true"), std::string::npos);
+    EmulatorConfig loaded;
+    ASSERT_TRUE(loaded.parseString(ini));
+    EXPECT_TRUE(loaded.prefer_dark_mode);
+    desktop.setWebDarkMode(loaded.prefer_dark_mode);
+    EXPECT_TRUE(desktop.isWebDarkMode());
+    desktop.setWebDarkMode(false);
+}
+
+TEST_F(DesktopOS755Fixture, UserFolderOpenAndItemDragToTrash) {
+    desktop.setHiResMode(true);
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+
+    // New Folder (Cmd+N), switch to List View (View -> by Name)
+    desktop.onKeyDown('n', 0x2D, false, true);
+    desktop.onMouseDown(124, 10, false, false, false);
+    desktop.onMouseDown(124, 21 + 2 * 16 + 8, false, false, false);
+    desktop.onMouseUp(124, 21 + 2 * 16 + 8);
+    ASSERT_TRUE(desktop.listView());
+    auto rowOf = [&](const std::string& name) {
+        auto rows = desktop.finderListRows(*hd);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i].displayName == name) return static_cast<int>(i);
+        }
+        return -1;
+    };
+    int r = rowOf("untitled folder");
+    ASSERT_GE(r, 0);
+    desktop.onKeyDown(31, 0x7D, false, false); // Down arrow keeps the (last) folder selected & scrolls it into view
+    int rx = hd->rect.left + 60;
+    int ry = hd->rect.top + 38 + r * 16 + 8 - hd->scrollY;
+    ASSERT_LT(ry, hd->rect.bottom - 16);
+
+    // 1. Double-click opens the user folder window
+    desktop.onMouseDown(rx, ry, false, false, false);
+    desktop.onMouseUp(rx, ry);
+    desktop.onMouseDown(rx, ry, false, false, true);
+    desktop.onMouseUp(rx, ry);
+    const DeskWindow* fw = desktop.activeWindow();
+    ASSERT_NE(fw, nullptr);
+    EXPECT_EQ(fw->kind, DeskWinKind::FinderFolder);
+    EXPECT_EQ(fw->title, "untitled folder");
+    desktop.render();
+    desktop.onKeyDown('w', 0x0D, false, true);
+    ASSERT_EQ(desktop.activeWindow()->kind, DeskWinKind::FinderHD);
+
+    // Cmd+O on the selected folder opens it again
+    desktop.onKeyDown('o', 0x1F, false, true);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::FinderFolder);
+    desktop.onKeyDown('w', 0x0D, false, true);
+
+    // 2. Drag the folder row onto the desktop Trash icon -> moved to Trash
+    int trashX = desktop.desktopIcons()[1].x;
+    int trashY = desktop.desktopIcons()[1].y;
+    desktop.onMouseDown(rx, ry, false, false, false);
+    desktop.onMouseMove(rx + 40, ry + 20, true);
+    desktop.onMouseMove(trashX + 16, trashY + 16, true);
+    desktop.onMouseUp(trashX + 16, trashY + 16);
+    EXPECT_EQ(desktop.trashItemCount(), 1);
+    EXPECT_LT(rowOf("untitled folder"), 0);
+}
+
 } // namespace
 } // namespace mac

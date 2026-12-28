@@ -6044,5 +6044,358 @@ TEST(ToolboxAppsTest, ScriptUtilTruncStringTruncTextLineBreakPixelCharAndFindWor
     EXPECT_FALSE(tb.isAppRunning());
 }
 
+TEST(ToolboxAppsTest, StyledTextEditRunsContinuousStyleGetPointOffsetAndStylePaste68k) {
+    // Verifies Sprint 13 68k Styled TextEdit: TEStyleNew (0xA83E) + _TEDispatch (0xA83D) TESetStyle (doFace/doSize/
+    // doColor + null-selection style), TEGetStyle, TENumStyles, TEContinuousStyle, TEGetStyleHandle (guest TEStyleRec),
+    // TEGetHeight, TEGetPoint / _TEGetOffset (0xA83C), TEGetStyleScrapHandle, TECopy + TEStylePaste, TEFeatureFlag!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t HTE = -280, STY = -300, OUT1 = -320, LH1 = -332, ASC1 = -334, OUT2 = -350, LH2 = -362, ASC2 = -364;
+    constexpr int16_t NSTY = -460, MODE = -372, CSTY = -480, STH = -376, HGT = -380, PT = -384, OFF1 = -386, OFF2 = -388;
+    constexpr int16_t SCR = -394, FF1 = -396, FF2 = -398, OUT3 = -420, OUT4 = -440, HGT2 = -444, CONT = -446;
+
+    M68kAsm a;
+    auto te = [&](int16_t sel) { a.moveL_a5_to_sp(HTE); a.moveW_imm_to_sp(sel); a.trap(0xA83D); };
+    auto setSel = [&](uint32_t s0, uint32_t s1) { a.moveL_imm_to_sp(s0); a.moveL_imm_to_sp(s1); a.moveL_a5_to_sp(HTE); a.trap(0xA9D1); };
+    auto setStyle = [&](uint16_t mode) { a.moveW_imm_to_sp(static_cast<int16_t>(mode)); a.pea_a5(STY); a.moveW_imm_to_sp(0x0100); te(1); };
+    auto getStyle = [&](int16_t off, int16_t out, int16_t lh, int16_t asc) {
+        a.moveW_imm_to_sp(off); a.pea_a5(out); a.pea_a5(lh); a.pea_a5(asc); te(3);
+    };
+    a.pea_a5(-4); a.trap(0xA86E); a.trap(0xA912);                 // _InitGraf, _InitWindows
+    a.pea_a5(-256); a.moveW_imm_to_sp(40); a.moveW_imm_to_sp(40); a.moveW_imm_to_sp(400); a.moveW_imm_to_sp(240); a.trap(0xA8A7);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(-256); a.pea_pc("str_win");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(0); a.moveL_imm_to_sp(0xFFFFFFFFu); a.moveW_imm_to_sp(0x0100); a.clrL_to_sp();
+    a.trap(0xA913); a.moveL_from_sp(0); a.moveL_d_a5(0, -220); a.moveL_d_to_sp(0); a.trap(0xA873); // _NewWindow, _SetPort
+    a.pea_a5(-256); a.moveW_imm_to_sp(10); a.moveW_imm_to_sp(10); a.moveW_imm_to_sp(340); a.moveW_imm_to_sp(180); a.trap(0xA8A7);
+    a.clrL_to_sp(); a.pea_a5(-256); a.pea_a5(-256); a.trap(0xA83E); a.moveL_from_sp(0); a.moveL_d_a5(0, HTE); // _TEStyleNew
+    a.pea_pc("txt"); a.moveL_imm_to_sp(18); a.moveL_a5_to_sp(HTE); a.trap(0xA9CF);                         // _TESetText
+
+    for (int16_t k = 0; k < 12; k += 2) a.moveW_imm_a5(0, static_cast<int16_t>(STY + k));
+    setSel(6, 12);
+    a.moveW_imm_a5(0x0100, STY + 2); a.moveW_imm_a5(18, STY + 4); setStyle(2 | 4);    // "Styled" -> bold 18pt
+    setSel(13, 18);
+    a.moveW_imm_a5(static_cast<int16_t>(0xFFFF), STY + 6); setStyle(8);              // "World" -> red
+    getStyle(7, OUT1, LH1, ASC1);
+    getStyle(2, OUT2, LH2, ASC2);
+    a.clrL_to_sp(); a.moveL_imm_to_sp(0); a.moveL_imm_to_sp(18); te(0x0D); a.moveL_from_sp(0); a.moveL_d_a5(0, NSTY - 2); // TENumStyles
+    a.moveW_imm_a5(15, MODE);
+    a.clrW_to_sp(); a.pea_a5(MODE); a.pea_a5(CSTY); te(0x0A); a.moveW_from_sp(0); a.moveW_d_a5(0, CONT);   // TEContinuousStyle
+    a.clrL_to_sp(); te(4); a.moveL_from_sp(0); a.moveL_d_a5(0, STH);                                        // TEGetStyleHandle
+    a.clrL_to_sp(); a.moveL_imm_to_sp(1); a.moveL_imm_to_sp(1); te(9); a.moveL_from_sp(0); a.moveL_d_a5(0, HGT); // TEGetHeight
+    a.clrL_to_sp(); a.moveW_imm_to_sp(6); te(8); a.moveL_from_sp(0); a.moveL_d_a5(0, PT);                     // TEGetPoint(6)
+    a.clrW_to_sp(); a.moveL_a5_to_sp(PT); a.moveL_a5_to_sp(HTE); a.trap(0xA83C); a.moveW_from_sp(0); a.moveW_d_a5(0, OFF1);
+    a.clrW_to_sp(); a.moveL_imm_to_sp((15u << 16) | 12u); a.moveL_a5_to_sp(HTE); a.trap(0xA83C); a.moveW_from_sp(0); a.moveW_d_a5(0, OFF2);
+    setSel(6, 12);
+    a.clrL_to_sp(); te(6); a.moveL_from_sp(0); a.moveL_d_a5(0, SCR);                                        // TEGetStyleScrapHandle
+    a.moveL_a5_to_sp(HTE); a.trap(0xA9D5);                                                                  // _TECopy
+    setSel(18, 18);
+    for (int16_t k = 0; k < 12; k += 2) a.moveW_imm_a5(0, static_cast<int16_t>(STY + k));
+    a.moveW_imm_a5(0x0200, STY + 2); setStyle(2);                                     // null selection -> italic
+    a.moveW_imm_to_sp('!'); a.moveL_a5_to_sp(HTE); a.trap(0xA9DC);                     // _TEKey('!')
+    te(0);                                                                            // TEStylePaste "Styled"
+    getStyle(18, OUT3, LH1, ASC1);
+    getStyle(21, OUT4, LH2, ASC2);
+    a.clrL_to_sp(); a.moveL_imm_to_sp(1); a.moveL_imm_to_sp(1); te(9); a.moveL_from_sp(0); a.moveL_d_a5(0, HGT2);
+    a.clrW_to_sp(); a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(1); te(0x0E); a.moveW_from_sp(0); a.moveW_d_a5(0, FF1);  // set
+    a.clrW_to_sp(); a.moveW_imm_to_sp(2); a.moveW_imm_to_sp(-1); te(0x0E); a.moveW_from_sp(0); a.moveW_d_a5(0, FF2); // test
+
+    a.label("wait");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait");
+    a.trap(0xA9F4);
+    a.align2();
+    a.label("txt"); a.emitBytes("Hello Styled World", 18); a.align2();
+    a.label("str_win"); a.emitPString("Styled TE"); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1200);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("StyledTE", rf, err)) << err;
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int16_t off) { return a5 + static_cast<uint32_t>(static_cast<int32_t>(off)); };
+    auto r16 = [&](int16_t off) { return static_cast<int16_t>(mem.read16(at(off))); };
+    auto r32 = [&](int16_t off) { return mem.read32(at(off)); };
+
+    uint32_t hTE = r32(HTE) & 0x00FFFFFFu;
+    ASSERT_NE(hTE, 0u);
+    uint32_t teP = mem.derefHandle(hTE);
+    EXPECT_EQ(r16(OUT1 + 2), 0x0100);                   // offset 7 is bold...
+    EXPECT_EQ(r16(OUT1 + 4), 18);                       // ...18 point
+    EXPECT_GE(r16(LH1), 20);                            // line height reflects the tallest (18pt) run...
+    EXPECT_EQ(r16(LH1), r16(LH2));                      // ...for every offset on that line
+    EXPECT_EQ(r16(OUT2 + 2), 0);                        // offset 2 is plain
+    EXPECT_EQ(r32(NSTY - 2), 4u);                       // "Hello " | "Styled" | " " | "World"
+    EXPECT_EQ(r16(CONT), 0x0100);                       // "World" is continuous in all attributes
+    EXPECT_EQ(mem.read16(at(CSTY + 6)), 0xFFFFu);       // ... and red
+    uint32_t sth = r32(STH) & 0x00FFFFFFu;
+    ASSERT_NE(sth, 0u);
+    uint32_t sp = mem.derefHandle(sth);
+    EXPECT_EQ(mem.read32(teP + 74) & 0x00FFFFFFu, sth); // txFont/txFace hold the TEStyleHandle
+    EXPECT_EQ(mem.read16(teP + 80), 0xFFFFu);           // txSize = -1 => styled record
+    EXPECT_GE(mem.read16(sp + 2), 3u);                  // nStyles (plain, bold 18, red [, italic])
+    uint32_t tab = mem.derefHandle(mem.read32(sp + 4) & 0x00FFFFFFu);
+    ASSERT_NE(tab, 0u);
+    EXPECT_GT(r32(HGT), 0u);
+    EXPECT_EQ(static_cast<int32_t>(r32(HGT)), r16(LH1));
+    EXPECT_EQ(r16(OFF1), 6);                            // TEGetOffset(TEGetPoint(6)) round-trips
+    EXPECT_EQ(r16(OFF2), 0);
+    uint32_t scr = r32(SCR) & 0x00FFFFFFu;
+    ASSERT_NE(scr, 0u);
+    EXPECT_EQ(mem.read16(mem.derefHandle(scr)), 1u);    // one style in the "Styled" scrap
+    EXPECT_EQ(mem.read16(mem.derefHandle(scr) + 2 + 12), 18u);
+    std::string text;
+    uint32_t txtH = mem.read32(teP + 62) & 0x00FFFFFFu;
+    for (uint16_t i = 0; i < mem.read16(teP + 60); ++i) text.push_back(static_cast<char>(mem.read8(mem.derefHandle(txtH) + i)));
+    EXPECT_EQ(text, "Hello Styled World!Styled");
+    EXPECT_EQ(r16(OUT3 + 2), 0x0200);                   // typed '!' picked up the null-selection italic style
+    EXPECT_EQ(r16(OUT4 + 2), 0x0100);                   // pasted "Styled" keeps bold...
+    EXPECT_EQ(r16(OUT4 + 4), 18);                       // ...18 point (TEStylePaste)
+    EXPECT_EQ(r16(FF1), 0);
+    EXPECT_EQ(r16(FF2), 1);
+
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
+TEST(ToolboxAppsTest, PopupMenuCDEFTrackControlAndCustomGetPutFileHooks68k) {
+    // Verifies Sprint 13: System 7 pop-up menu control (procID 1008 / CDEF 63: menu ID in contrlMin, title width in
+    // contrlMax -> min=1, max=item count, value=1), live _TrackControl popup selection updating the value, plus
+    // CustomGetFile / CustomPutFile (_Pack3 sel 8 / 7) calling guest FileFilterYD and DlgHookYD procs.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t CTL = -284, MAXV = -400, VAL = -402, MINV = -404, PART = -410, VAL2 = -412;
+    constexpr int16_t FCOUNT = -420, FDATA = -424, HCOUNT = -434, HPREV = -430, HLAST = -432, PCOUNT = -440;
+    constexpr int16_t REPLY1 = -700, REPLY2 = -800, REPLY3 = -900, PB = -1000;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); a.trap(0xA912);
+    for (int16_t off : {FCOUNT, HCOUNT, HPREV, HLAST, PCOUNT}) a.moveW_imm_a5(0, off);
+    a.pea_a5(-256); a.moveW_imm_to_sp(40); a.moveW_imm_to_sp(40); a.moveW_imm_to_sp(360); a.moveW_imm_to_sp(240); a.trap(0xA8A7);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(-256); a.pea_pc("str_win");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(0); a.moveL_imm_to_sp(0xFFFFFFFFu); a.moveW_imm_to_sp(0x0100); a.clrL_to_sp();
+    a.trap(0xA913); a.moveL_from_sp(0); a.moveL_d_a5(0, -220); a.moveL_d_to_sp(0); a.trap(0xA873);
+    a.pea_a5(-256); a.moveW_imm_to_sp(20); a.moveW_imm_to_sp(20); a.moveW_imm_to_sp(200); a.moveW_imm_to_sp(40); a.trap(0xA8A7);
+    a.clrL_to_sp(); a.moveL_a5_to_sp(-220); a.pea_a5(-256); a.pea_pc("str_title");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(200); a.moveW_imm_to_sp(60);
+    a.moveW_imm_to_sp(1008); a.clrL_to_sp(); a.trap(0xA954); a.moveL_from_sp(0); a.moveL_d_a5(0, CTL);    // popup control
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CTL); a.trap(0xA962); a.moveW_from_sp(0); a.moveW_d_a5(0, MAXV);       // GetCtlMax
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CTL); a.trap(0xA960); a.moveW_from_sp(0); a.moveW_d_a5(0, VAL);        // GetCtlValue
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CTL); a.trap(0xA961); a.moveW_from_sp(0); a.moveW_d_a5(0, MINV);       // GetCtlMin
+
+    // Standard File: create a document, then CustomGetFile with a hide-everything filter + dialog hook
+    for (int16_t k = 0; k < 80; k += 2) a.moveW_imm_a5(0, static_cast<int16_t>(PB + k));
+    a.pea_pc("str_doc"); a.emit16(0x2B5F); a.emit16(static_cast<uint16_t>(PB + 18)); // MOVE.L (SP)+,ioNamePtr(A5)
+    a.lea_a5(PB, 0); a.trap(0xA008);                                                  // _Create
+    auto customGet = [&](const char* filter, const char* hook, int16_t reply) {
+        a.pea_pc(filter); a.moveW_imm_to_sp(-1); a.clrL_to_sp(); a.pea_a5(reply); a.moveW_imm_to_sp(-6042);
+        a.moveL_imm_to_sp(0xFFFFFFFFu);
+        if (hook) a.pea_pc(hook); else a.clrL_to_sp();
+        a.clrL_to_sp(); a.clrL_to_sp(); a.clrL_to_sp(); a.moveL_imm_to_sp(0x00001234u);
+        a.moveW_imm_to_sp(8); a.trap(0xA9EA);                                         // CustomGetFile
+    };
+    customGet("filter_hide", "hook_rec", REPLY1);
+    customGet("filter_show", nullptr, REPLY2);
+    a.pea_pc("str_title"); a.pea_pc("str_doc"); a.pea_a5(REPLY3); a.moveW_imm_to_sp(-6043); a.moveL_imm_to_sp(0xFFFFFFFFu);
+    a.pea_pc("hook_cancel"); a.clrL_to_sp(); a.clrL_to_sp(); a.clrL_to_sp(); a.moveL_imm_to_sp(0);
+    a.moveW_imm_to_sp(7); a.trap(0xA9EA);                                             // CustomPutFile
+
+    // Wait for a click in the popup, then FindControl + TrackControl
+    a.label("wait_click");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << mouseDown)); a.pea_a5(-240);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait_click");
+    a.pea_a5(-230); a.trap(0xA871);                                                   // _GlobalToLocal
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-230); a.moveL_a5_to_sp(-220); a.pea_a5(-290); a.trap(0xA96C); a.tstW_from_sp();
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-290); a.moveL_a5_to_sp(-230); a.clrL_to_sp(); a.trap(0xA968);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, PART);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CTL); a.trap(0xA960); a.moveW_from_sp(0); a.moveW_d_a5(0, VAL2);
+    a.label("wait_key");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait_key");
+    a.trap(0xA9F4);
+
+    // FUNCTION Filter(pb: CInfoPBPtr; yourDataPtr: Ptr): Boolean  -- TRUE hides the file
+    a.label("filter_hide");
+    a.addqW_a5(1, FCOUNT);
+    a.emit16(0x202F); a.emit16(4); a.moveL_d_a5(0, FDATA);       // MOVE.L 4(SP),D0 (yourDataPtr)
+    a.emit16(0x205F); a.emit16(0x508F);                          // MOVEA.L (SP)+,A0 ; ADDQ.L #8,SP
+    a.emit16(0x3EBC); a.emit16(0x0100);                          // MOVE.W #$0100,(SP) -> TRUE
+    a.emit16(0x4ED0);
+    a.label("filter_show");
+    a.emit16(0x205F); a.emit16(0x508F); a.emit16(0x4257); a.emit16(0x4ED0); // FALSE
+    // FUNCTION Hook(item: INTEGER; theDialog: DialogPtr; yourDataPtr: Ptr): INTEGER
+    a.label("hook_rec");
+    a.addqW_a5(1, HCOUNT);
+    a.emit16(0x302F); a.emit16(12);                              // MOVE.W 12(SP),D0 (item)
+    a.emit16(0x3B6D); a.emit16(static_cast<uint16_t>(HLAST)); a.emit16(static_cast<uint16_t>(HPREV)); // prev = last
+    a.moveW_d_a5(0, HLAST);
+    a.emit16(0x205F); a.emit16(0x4FEF); a.emit16(10);            // MOVEA.L (SP)+,A0 ; LEA 10(SP),SP
+    a.emit16(0x3E80); a.emit16(0x4ED0);                          // MOVE.W D0,(SP) ; JMP (A0)
+    a.label("hook_cancel");
+    a.addqW_a5(1, PCOUNT);
+    a.emit16(0x302F); a.emit16(12);
+    a.emit16(0x0C40); a.emit16(0xFFFF);                          // CMPI.W #-1,D0 (sfHookFirstCall)
+    a.emit16(0x6602); a.emit16(0x7002);                          // BNE.S +2 ; MOVEQ #2,D0 (sfItemCancelButton)
+    a.emit16(0x205F); a.emit16(0x4FEF); a.emit16(10);
+    a.emit16(0x3E80); a.emit16(0x4ED0);
+    a.align2();
+    a.label("str_win");   a.emitPString("Popup"); a.align2();
+    a.label("str_title"); a.emitPString("Color:"); a.align2();
+    a.label("str_doc");   a.emitPString("Hook Notes"); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1200);
+    std::vector<uint8_t> menu = {0x00, 0xC8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 5, 'C', 'o', 'l', 'o', 'r'};
+    for (const char* item : {"Red", "Green", "Blue"}) {
+        menu.push_back(static_cast<uint8_t>(std::strlen(item)));
+        menu.insert(menu.end(), item, item + std::strlen(item));
+        menu.insert(menu.end(), {0, 0, 0, 0});
+    }
+    menu.push_back(0);
+    rf.addResource(fourCC("MENU"), 200, menu);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("PopupTest", rf, err)) << err;
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int16_t off) { return a5 + static_cast<uint32_t>(static_cast<int32_t>(off)); };
+    auto r16 = [&](int16_t off) { return static_cast<int16_t>(mem.read16(at(off))); };
+
+    EXPECT_TRUE(tb.isPopupControl(mem.read32(at(CTL))));
+    EXPECT_EQ(r16(MAXV), 3);                              // contrlMax = number of menu items
+    EXPECT_EQ(r16(VAL), 1);
+    EXPECT_EQ(r16(MINV), 1);
+    EXPECT_EQ(mem.read8(at(REPLY1)), 0u);                 // every file hidden by the filter -> sfGood FALSE
+    EXPECT_GT(r16(FCOUNT), 0);
+    EXPECT_EQ(mem.read32(at(FDATA)), 0x1234u);            // yourDataPtr forwarded to the filter
+    EXPECT_EQ(r16(HCOUNT), 2);                            // dialog hook: sfHookFirstCall then sfHookLastCall
+    EXPECT_EQ(r16(HPREV), -1);
+    EXPECT_EQ(r16(HLAST), -2);
+    EXPECT_EQ(mem.read8(at(REPLY2)), 1u);                 // filter shows the files -> a document is chosen
+    EXPECT_GT(mem.read8(at(REPLY2) + 12), 0u);            // sfFile.name
+    EXPECT_EQ(mem.read8(at(REPLY3)), 0u);                 // CustomPutFile cancelled by its hook
+    EXPECT_EQ(r16(PCOUNT), 2);
+    EXPECT_GT(tb.stdFileFilterCalls(), 0u);
+
+    // Click the pop-up box (local (80..199, 20..39) -> global +40), drag to "Blue", release
+    tb.postMouseDown(150, 70, 0);
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    tb.postMouseMove(150, 100, true);
+    tb.tickFrame(50000);
+    tb.postMouseUp(150, 100, 0);
+    for (int f = 0; f < 3; ++f) tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    EXPECT_EQ(r16(PART), 1);                              // popup part
+    EXPECT_EQ(r16(VAL2), 3);                              // "Blue"
+
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
+TEST(ToolboxAppsTest, FixMathFixedFractSaturationTrigAndExtendedTraps68k) {
+    // Verifies Sprint 13 68k FixMath traps: _FixMul/_FixDiv/_FixRatio/_FixRound with rounding + saturation,
+    // _Long2Fix/_Fix2Long, _Fix2Frac/_Frac2Fix, _FracMul/_FracDiv/_FracSqrt/_FracSin/_FracCos, _FixATan2,
+    // and the SANE-extended conversions _Fix2X/_X2Fix/_Frac2X!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E);
+    int16_t slot = -400;
+    std::vector<int16_t> slots;
+    auto bin = [&](uint16_t trap, uint32_t x, uint32_t y) {
+        a.clrL_to_sp(); a.moveL_imm_to_sp(x); a.moveL_imm_to_sp(y); a.trap(trap);
+        a.moveL_from_sp(0); a.moveL_d_a5(0, slot); slots.push_back(slot); slot = static_cast<int16_t>(slot - 4);
+    };
+    auto un = [&](uint16_t trap, uint32_t x) {
+        a.clrL_to_sp(); a.moveL_imm_to_sp(x); a.trap(trap);
+        a.moveL_from_sp(0); a.moveL_d_a5(0, slot); slots.push_back(slot); slot = static_cast<int16_t>(slot - 4);
+    };
+    auto un16 = [&](uint16_t trap, uint32_t x) { // 16-bit results (FixRound)
+        a.clrW_to_sp(); a.moveL_imm_to_sp(x); a.trap(trap);
+        a.moveW_from_sp(0); a.emit16(0x48C0); /* EXT.L D0 */ a.moveL_d_a5(0, slot); slots.push_back(slot); slot = static_cast<int16_t>(slot - 4);
+    };
+    bin(0xA868, 0x00018000u, 0x00020000u);   // 0  FixMul(1.5, 2) = 3
+    bin(0xA868, 0x7FFF0000u, 0x00020000u);   // 1  FixMul overflow -> 0x7FFFFFFF
+    bin(0xA868, 0xFFFE8000u, 0x00020000u);   // 2  FixMul(-1.5, 2) = -3
+    bin(0xA84D, 0x00010000u, 0x00030000u);   // 3  FixDiv(1, 3) = 0x5555
+    bin(0xA84D, 0x00010000u, 0u);            // 4  FixDiv(1, 0) = 0x7FFFFFFF
+    bin(0xA84D, 0xFFFF0000u, 0u);            // 5  FixDiv(-1, 0) = 0x80000000
+    a.clrL_to_sp(); a.moveW_imm_to_sp(1); a.moveW_imm_to_sp(4); a.trap(0xA869);
+    a.moveL_from_sp(0); a.moveL_d_a5(0, slot); slots.push_back(slot); slot = static_cast<int16_t>(slot - 4); // 6 FixRatio(1,4)
+    un16(0xA86C, 0x00018000u);               // 7  FixRound(1.5) = 2
+    un16(0xA86C, 0x00014000u);               // 8  FixRound(1.25) = 1
+    un(0xA83F, 40000u);                      // 9  Long2Fix(40000) saturates
+    un(0xA83F, static_cast<uint32_t>(-3));   // 10 Long2Fix(-3)
+    un(0xA840, 0xFFFEC000u);                 // 11 Fix2Long(-1.25) = -1
+    un(0xA841, 0x00008000u);                 // 12 Fix2Frac(0.5) = 0x20000000
+    un(0xA842, 0x40000000u);                 // 13 Frac2Fix(1.0) = 0x10000
+    bin(0xA84A, 0x40000000u, 0x20000000u);   // 14 FracMul(1, 0.5)
+    bin(0xA84B, 0x20000000u, 0x40000000u);   // 15 FracDiv(0.5, 1)
+    un(0xA849, 0x40000000u);                 // 16 FracSqrt(1.0) = 1.0
+    un(0xA849, 0x80000000u);                 // 17 FracSqrt(2.0) = sqrt(2)
+    un(0xA848, 0x0001921Fu);                 // 18 FracSin(pi/2) ~ 1.0
+    un(0xA847, 0u);                          // 19 FracCos(0) = 1.0
+    bin(0xA818, 1u, 1u);                     // 20 FixATan2(1, 1) = pi/4
+    a.pea_a5(-600); a.moveL_imm_to_sp(0x00018000u); a.trap(0xA843); a.emit16(0x588F); // Fix2X(1.5) -> -600 ; ADDQ.L #4,SP
+    a.pea_a5(-620); a.moveL_imm_to_sp(0x20000000u); a.trap(0xA845); a.emit16(0x588F); // Frac2X(0.5) -> -620
+    a.clrL_to_sp(); a.pea_a5(-600); a.trap(0xA844); a.moveL_from_sp(0); a.moveL_d_a5(0, -640); // X2Fix(1.5)
+    a.clrL_to_sp(); a.pea_a5(-620); a.trap(0xA846); a.moveL_from_sp(0); a.moveL_d_a5(0, -644); // X2Frac(0.5)
+    a.label("wait");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << keyDown)); a.pea_a5(-1100);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait");
+    a.trap(0xA9F4);
+
+    ResourceFork rf = a.buildMacApp(1200);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("FixMath", rf, err)) << err;
+    tb.tickFrame(50000);
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto v = [&](size_t i) { return mem.read32(a5 + static_cast<uint32_t>(static_cast<int32_t>(slots[i]))); };
+    EXPECT_EQ(v(0), 0x00030000u);
+    EXPECT_EQ(v(1), 0x7FFFFFFFu);
+    EXPECT_EQ(v(2), 0xFFFD0000u);
+    EXPECT_EQ(v(3), 0x00005555u);
+    EXPECT_EQ(v(4), 0x7FFFFFFFu);
+    EXPECT_EQ(v(5), 0x80000000u);
+    EXPECT_EQ(v(6), 0x00004000u);
+    EXPECT_EQ(v(7), 2u);
+    EXPECT_EQ(v(8), 1u);
+    EXPECT_EQ(v(9), 0x7FFFFFFFu);
+    EXPECT_EQ(v(10), 0xFFFD0000u);
+    EXPECT_EQ(v(11), 0xFFFFFFFFu);
+    EXPECT_EQ(v(12), 0x20000000u);
+    EXPECT_EQ(v(13), 0x00010000u);
+    EXPECT_EQ(v(14), 0x20000000u);
+    EXPECT_EQ(v(15), 0x20000000u);
+    EXPECT_EQ(v(16), 0x40000000u);
+    EXPECT_EQ(v(17), 0x5A82799Au);
+    EXPECT_NEAR(static_cast<double>(static_cast<int32_t>(v(18))), 1073741824.0, 4.0);
+    EXPECT_EQ(v(19), 0x40000000u);
+    EXPECT_EQ(v(20), 0x0000C910u);
+    EXPECT_EQ(mem.read32(a5 - 640), 0x00018000u);       // Fix2X -> X2Fix round trip
+    EXPECT_EQ(mem.read32(a5 - 644), 0x20000000u);       // Frac2X -> X2Frac round trip
+    EXPECT_EQ(mem.read16(a5 - 600), 0x3FFFu);           // SANE extended 1.5: exponent 16383
+    EXPECT_EQ(mem.read32(a5 - 598), 0xC0000000u);       // mantissa 1.1b
+
+    tb.postKeyDown('q', 12, 0);
+    for (int f = 0; f < 4 && tb.isAppRunning(); ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+}
+
 } // namespace
 } // namespace mac

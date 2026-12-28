@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -2169,6 +2170,273 @@ TEST_F(ColorQDFixture, DirectColor16And32BitCopyMaskDeepMaskAndBilinearScaling) 
     mem.disposePtr(pmMask1);  mem.disposePtr(pxMask1);
     mem.disposePtr(pmMask4);  mem.disposePtr(pxMask4);
     mem.disposePtr(pmMask8);  mem.disposePtr(pxMask8);
+    cqd.closeCGrafPort(winPort);
+    mem.disposePtr(winPort);
+}
+
+// =========================================================================
+// 24. Sprint 13: Exact Even-Odd Scanline Polygon Rasterizer (concave / star / self-intersecting)
+//     across 1-bit QuickDraw, 8-bit ColorQD screen, 16/32-bit direct PixMaps + PICT v2 polygon opcodes
+// =========================================================================
+
+std::vector<MacPoint> makeStarPoints(int cx, int cy, int r, int n, int step) {
+    std::vector<MacPoint> pts;
+    for (int i = 0; i < n; ++i) {
+        double a = -1.5707963267948966 + 6.283185307179586 * static_cast<double>((i * step) % n) / n;
+        pts.push_back({static_cast<int16_t>(std::lround(cy + r * std::sin(a))),
+                       static_cast<int16_t>(std::lround(cx + r * std::cos(a)))});
+    }
+    return pts;
+}
+
+uint32_t makePolyHandle(Memory& mem, const std::vector<MacPoint>& pts) {
+    int16_t t = INT16_MAX, l = INT16_MAX, b = INT16_MIN, r = INT16_MIN;
+    for (const auto& p : pts) {
+        t = std::min(t, p.v); l = std::min(l, p.h); b = std::max(b, p.v); r = std::max(r, p.h);
+    }
+    uint16_t sz = static_cast<uint16_t>(10 + 4 * pts.size());
+    uint32_t h = mem.newHandle(sz, true);
+    uint32_t p = mem.derefHandle(h);
+    mem.write16(p, sz);
+    mem.writeRect(p + 2, {t, l, b, r});
+    for (size_t i = 0; i < pts.size(); ++i) mem.writePoint(p + 10u + static_cast<uint32_t>(i * 4), pts[i]);
+    return h;
+}
+
+// Reference even-odd point-in-polygon at pixel centers (half-open edges, crossings strictly right),
+// evaluated with exact integer arithmetic so boundary ties are decided identically every time.
+bool bruteForceInside(const std::vector<MacPoint>& pts, int px, int py) {
+    bool inside = false;
+    for (size_t i = 0; i < pts.size(); ++i) {
+        MacPoint a = pts[i], b = pts[(i + 1) % pts.size()];
+        if (a.v == b.v) continue;
+        if (a.v > b.v) std::swap(a, b);
+        if (py < a.v || py >= b.v) continue;
+        // center (px+0.5) < crossing  <=>  (2px+1)*2dy < 2*(ax*2dy + (2py+1-2ay)*dx)
+        int64_t dy = b.v - a.v, dx = b.h - a.h;
+        int64_t lhs = (2 * int64_t(px) + 1) * 2 * dy;
+        int64_t rhs = 2 * (int64_t(a.h) * 2 * dy + (2 * int64_t(py) + 1 - 2 * int64_t(a.v)) * dx);
+        if (lhs < rhs) inside = !inside;
+    }
+    return inside;
+}
+
+TEST(PolygonRasterizerTest, EvenOddSpansMatchBruteForceForConcaveStarAndSelfIntersecting) {
+    std::vector<std::vector<MacPoint>> polys = {
+        {{10, 10}, {10, 20}, {20, 20}, {20, 10}},                                      // axis-aligned square
+        {{5, 40}, {60, 10}, {60, 70}},                                                  // triangle
+        {{0, 0}, {0, 30}, {30, 30}, {30, 20}, {10, 20}, {10, 10}, {30, 10}, {30, 0}},  // concave "C"
+        {{10, 10}, {40, 40}, {10, 40}, {40, 10}},                                      // self-intersecting bow-tie
+        makeStarPoints(50, 50, 40, 5, 2),                                              // pentagram (hollow center)
+        makeStarPoints(60, 60, 50, 7, 3),                                              // {7/3} heptagram
+        {{3, 7}, {41, 2}, {17, 33}, {58, 51}, {9, 47}, {44, 19}, {28, 60}, {1, 29}},   // random self-crossing
+    };
+    for (size_t pi = 0; pi < polys.size(); ++pi) {
+        const auto& pts = polys[pi];
+        std::set<std::pair<int, int>> covered;
+        int lastY = INT_MIN, lastX1 = INT_MIN;
+        QuickDraw::rasterizePolygonSpans(pts.data(), pts.size(), -1000, 1000, [&](int y, int x0, int x1) {
+            EXPECT_LT(x0, x1);
+            if (y == lastY) {
+                EXPECT_LE(lastX1, x0) << "spans must be sorted & non-overlapping"; // half-open [x0,x1)
+            }
+            lastY = y; lastX1 = x1;
+            for (int x = x0; x < x1; ++x) covered.insert({x, y});
+        });
+        size_t expectedCount = 0;
+        for (int y = -5; y < 130; ++y) {
+            for (int x = -5; x < 130; ++x) {
+                bool in = bruteForceInside(pts, x, y);
+                if (in) ++expectedCount;
+                ASSERT_EQ(in, covered.count({x, y}) != 0u) << "poly " << pi << " pixel (" << x << "," << y << ")";
+            }
+        }
+        EXPECT_EQ(covered.size(), expectedCount);
+        EXPECT_GT(expectedCount, 0u);
+    }
+    // Axis-aligned square covers exactly its 10x10 interior (Mac rectangle semantics)
+    std::set<std::pair<int, int>> sq;
+    std::vector<MacPoint> square = {{10, 10}, {10, 20}, {20, 20}, {20, 10}};
+    QuickDraw::rasterizePolygonSpans(square.data(), square.size(), -1000, 1000,
+                                     [&](int y, int x0, int x1) { for (int x = x0; x < x1; ++x) sq.insert({x, y}); });
+    EXPECT_EQ(sq.size(), 100u);
+    EXPECT_TRUE(sq.count({10, 10}) && sq.count({19, 19}) && !sq.count({20, 19}) && !sq.count({19, 20}));
+    // Pentagram: center is OUTSIDE under even-odd, star tips are inside
+    auto star = makeStarPoints(50, 50, 40, 5, 2);
+    EXPECT_FALSE(bruteForceInside(star, 50, 50));
+    // yMin/yMax clipping emits only rows inside the band
+    int minRow = INT_MAX, maxRow = INT_MIN;
+    QuickDraw::rasterizePolygonSpans(star.data(), star.size(), 30, 40, [&](int y, int, int) {
+        minRow = std::min(minRow, y); maxRow = std::max(maxRow, y);
+    });
+    EXPECT_EQ(minRow, 30);
+    EXPECT_EQ(maxRow, 39);
+}
+
+TEST(PolygonRasterizerTest, OneBitQuickDrawPaintFillInvertErasePoly) {
+    Memory mem;
+    QuickDraw qd(mem);
+    qd.clearScreen(false);
+    qd.resetClip();
+    auto star = makeStarPoints(100, 100, 60, 5, 2);
+    uint32_t h = makePolyHandle(mem, star);
+    qd.paintPoly(h);
+    EXPECT_TRUE(qd.getPixelGlobal(100, 50));    // top tip region (inside)
+    EXPECT_FALSE(qd.getPixelGlobal(100, 101));  // hollow even-odd center
+    EXPECT_FALSE(qd.getPixelGlobal(20, 20));    // outside
+    int black = 0;
+    for (int y = 30; y < 170; ++y) for (int x = 30; x < 170; ++x) black += qd.getPixelGlobal(x, y) ? 1 : 0;
+    // InvertPoly toggles exactly the covered pixels: star -> cleared, center -> still white
+    qd.invertPoly(h);
+    int afterInvert = 0;
+    for (int y = 30; y < 170; ++y) for (int x = 30; x < 170; ++x) afterInvert += qd.getPixelGlobal(x, y) ? 1 : 0;
+    EXPECT_GT(black, 2000);
+    EXPECT_EQ(afterInvert, 0);
+    // FillPoly with 50% gray pattern: alternating pixels inside a concave "C"
+    std::vector<MacPoint> cShape = {{200, 200}, {200, 260}, {260, 260}, {260, 240}, {220, 240}, {220, 220}, {260, 220}, {260, 200}};
+    uint32_t hc = makePolyHandle(mem, cShape);
+    qd.fillPoly(hc, QuickDraw::PAT_GRAY);
+    EXPECT_NE(qd.getPixelGlobal(205, 205), qd.getPixelGlobal(206, 205));
+    EXPECT_FALSE(qd.getPixelGlobal(230, 245)); // the C's open mouth stays empty (concave)
+    EXPECT_TRUE(qd.getPixelGlobal(250, 245) || qd.getPixelGlobal(251, 245)); // right leg is filled
+    // ErasePoly restores white everywhere it covers
+    qd.erasePoly(hc);
+    int remaining = 0;
+    for (int y = 195; y < 265; ++y) for (int x = 195; x < 265; ++x) remaining += qd.getPixelGlobal(x, y) ? 1 : 0;
+    EXPECT_EQ(remaining, 0);
+    mem.disposeHandle(h);
+    mem.disposeHandle(hc);
+}
+
+TEST_F(ColorQDFixture, EvenOddPolygonsAcross8And16And32BitAndPictV2PolygonOpcodes) {
+    qd.setDisplayMode(640, 480, 8);
+    cqd.initMainDevice(640, 480, 8);
+    uint32_t winPort = mem.newPtr(156, true);
+    cqd.initCGrafPort(winPort, {0, 0, 480, 640}, {0, 0, 480, 640});
+    cqd.syncQuickDrawFromPort(winPort);
+    qd.clearScreen(false);
+    const uint8_t redIdx = static_cast<uint8_t>(cqd.color2Index({0xFFFF, 0x0000, 0x0000}));
+    const uint8_t whiteIdx = static_cast<uint8_t>(cqd.color2Index({0xFFFF, 0xFFFF, 0xFFFF}));
+    auto vram = [&](int x, int y) { return mem.read8(COLOR_VRAM_BASE + static_cast<uint32_t>(y * 640 + x)); };
+
+    // 1) 8-bit indexed screen: RGBForeColor red + PaintPoly pentagram -> hollow center
+    auto star = makeStarPoints(100, 100, 60, 5, 2);
+    uint32_t hStar = makePolyHandle(mem, star);
+    cqd.setRGBForeColor(winPort, {0xFFFF, 0x0000, 0x0000});
+    qd.paintPoly(hStar);
+    EXPECT_EQ(vram(100, 50), redIdx);
+    EXPECT_EQ(vram(100, 101), whiteIdx);
+    EXPECT_EQ(vram(10, 10), whiteIdx);
+    // {7/3} heptagram self-intersection: exact pixel agreement with the reference rule on screen
+    auto hept = makeStarPoints(300, 120, 80, 7, 3);
+    uint32_t hHept = makePolyHandle(mem, hept);
+    cqd.setRGBForeColor(winPort, {0x0000, 0x0000, 0xFFFF});
+    qd.paintPoly(hHept);
+    const uint8_t blueIdx = static_cast<uint8_t>(cqd.color2Index({0x0000, 0x0000, 0xFFFF}));
+    int mismatches = 0;
+    for (int y = 30; y < 210; ++y)
+        for (int x = 210; x < 390; ++x)
+            mismatches += ((vram(x, y) == blueIdx) != bruteForceInside(hept, x, y)) ? 1 : 0;
+    EXPECT_EQ(mismatches, 0);
+
+    // 2) 16-bit and 32-bit direct PixMap offscreen ports
+    auto makeDirectPort = [&](int depth, uint32_t& outPixels, uint32_t& outPMH) -> uint32_t {
+        int w = 120, h = 120, bpp = depth / 8, rb = w * bpp;
+        outPixels = mem.newPtr(static_cast<uint32_t>(rb * h), true);
+        outPMH = cqd.newPixMap();
+        uint32_t pm = mem.derefHandle(outPMH);
+        mem.write32(pm + 0, outPixels);
+        mem.write16(pm + 4, static_cast<uint16_t>(0x8000u | (rb & 0x3FFFu)));
+        mem.writeRect(pm + 6, {0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)});
+        mem.write16(pm + 30, 16u);
+        mem.write16(pm + 32, static_cast<uint16_t>(depth));
+        mem.write16(pm + 34, 3u);
+        mem.write16(pm + 36, static_cast<uint16_t>(depth == 32 ? 8 : 5));
+        mem.write32(pm + 42, 0u);
+        uint32_t port = mem.newPtr(156, true);
+        cqd.initCGrafPort(port, {0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)},
+                          {0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)}, outPMH);
+        return port;
+    };
+    auto star2 = makeStarPoints(60, 60, 50, 5, 2);
+    uint32_t hStar2 = makePolyHandle(mem, star2);
+    for (int depth : {16, 32}) {
+        uint32_t px = 0, pmh = 0;
+        uint32_t port = makeDirectPort(depth, px, pmh);
+        cqd.syncQuickDrawFromPort(port);
+        cqd.setRGBBackColor(port, {0xFFFF, 0xFFFF, 0xFFFF});
+        qd.eraseRect({0, 0, 120, 120});
+        cqd.setRGBForeColor(port, {0x0000, 0xFFFF, 0x0000});
+        qd.paintPoly(hStar2);
+        auto pix = [&](int x, int y) {
+            return depth == 32 ? mem.read32(px + static_cast<uint32_t>((y * 120 + x) * 4)) & 0x00FFFFFFu
+                               : static_cast<uint32_t>(mem.read16(px + static_cast<uint32_t>((y * 120 + x) * 2)));
+        };
+        const uint32_t green = depth == 32 ? 0x0000FF00u : 0x03E0u;
+        const uint32_t white = depth == 32 ? 0x00FFFFFFu : 0x7FFFu;
+        EXPECT_EQ(pix(60, 15), green) << depth;
+        EXPECT_EQ(pix(60, 61), white) << depth;  // even-odd hollow center
+        int bad = 0;
+        for (int y = 0; y < 120; ++y)
+            for (int x = 0; x < 120; ++x)
+                bad += ((pix(x, y) == green) != bruteForceInside(star2, x, y)) ? 1 : 0;
+        EXPECT_EQ(bad, 0) << depth;
+        // InvertPoly twice restores the original PixMap bit-for-bit
+        std::vector<uint8_t> before(static_cast<size_t>(120 * 120 * depth / 8));
+        mem.readBytes(px, before.data(), static_cast<uint32_t>(before.size()));
+        qd.invertPoly(hStar2);
+        EXPECT_NE(pix(60, 15), green) << depth;
+        qd.invertPoly(hStar2);
+        std::vector<uint8_t> after(before.size());
+        mem.readBytes(px, after.data(), static_cast<uint32_t>(after.size()));
+        EXPECT_EQ(before, after) << depth;
+        cqd.closeCGrafPort(port);
+        cqd.disposePixMap(pmh);
+        mem.disposePtr(port);
+        mem.disposePtr(px);
+    }
+    cqd.syncQuickDrawFromPort(winPort);
+
+    // 3) PICT v2 polygon opcodes: RGBFgCol + PaintPoly (0x0071), FillPat + FillPoly (0x0074),
+    //    FrameSamePoly (0x0078), InvertSamePoly (0x007B) on a concave shape, EraseSamePoly (0x007A)
+    auto writePoly = [](BigEndianWriter& w, const std::vector<MacPoint>& pts) {
+        int16_t t = INT16_MAX, l = INT16_MAX, b = INT16_MIN, r = INT16_MIN;
+        for (const auto& p : pts) { t = std::min(t, p.v); l = std::min(l, p.h); b = std::max(b, p.v); r = std::max(r, p.h); }
+        w.u16(static_cast<uint16_t>(10 + 4 * pts.size()));
+        w.rect({t, l, b, r});
+        for (const auto& p : pts) { w.i16(p.v); w.i16(p.h); }
+    };
+    BigEndianWriter p;
+    p.u16(0); p.rect({0, 0, 100, 200});
+    p.u16(0x0011); p.u16(0x02FF);
+    p.u16(0x0C00); for (int i = 0; i < 6; ++i) p.u32(0);
+    p.u16(0x001A); p.u16(0xFFFF); p.u16(0x0000); p.u16(0x0000);      // RGBFgCol red
+    p.u16(0x0071); writePoly(p, makeStarPoints(50, 50, 45, 5, 2));     // paintPoly pentagram
+    p.u16(0x000A); for (int i = 0; i < 4; ++i) { p.u8(0xAA); p.u8(0x55); } // FillPat 50% checker
+    std::vector<MacPoint> cPoly = {{10, 110}, {10, 190}, {90, 190}, {90, 170}, {30, 170}, {30, 130}, {90, 130}, {90, 110}};
+    p.u16(0x0074); writePoly(p, cPoly);                                 // fillPoly concave "C"
+    p.u16(0x0078);                                                      // frameSamePoly
+    p.u16(0x00FF);
+    ASSERT_TRUE(PictDecoder::drawPictureBytes(mem, qd, cqd, winPort, p.buf.data(), p.buf.size(), {300, 100, 400, 300}));
+    EXPECT_EQ(vram(150, 310), redIdx);      // pentagram top tip
+    EXPECT_EQ(vram(150, 351), whiteIdx);    // hollow center
+    EXPECT_NE(vram(225, 330), vram(226, 330)); // checker fill inside the C
+    EXPECT_EQ(vram(250, 350), whiteIdx);    // concave mouth untouched by fill
+    EXPECT_EQ(vram(210, 310), redIdx);      // framed outline (pen = red fore color) on the C's top edge
+    // Same-poly invert + erase replays on the last polygon (the C)
+    BigEndianWriter q;
+    q.u16(0); q.rect({0, 0, 100, 200});
+    q.u16(0x0011); q.u16(0x02FF);
+    q.u16(0x0C00); for (int i = 0; i < 6; ++i) q.u32(0);
+    q.u16(0x0074); writePoly(q, cPoly);
+    q.u16(0x007A);                                                      // eraseSamePoly -> white
+    q.u16(0x00FF);
+    ASSERT_TRUE(PictDecoder::drawPictureBytes(mem, qd, cqd, winPort, q.buf.data(), q.buf.size(), {300, 100, 400, 300}));
+    EXPECT_EQ(vram(225, 330), whiteIdx);
+    EXPECT_EQ(vram(226, 330), whiteIdx);
+    EXPECT_EQ(vram(150, 310), redIdx);      // pentagram from the first picture untouched
+
+    mem.disposeHandle(hStar); mem.disposeHandle(hHept); mem.disposeHandle(hStar2);
     cqd.closeCGrafPort(winPort);
     mem.disposePtr(winPort);
 }

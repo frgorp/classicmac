@@ -187,6 +187,8 @@ public:
     uint64_t aeSendCount() const { return aeSendCount_; }
     uint64_t aeDispatchCount() const { return aeDispatchCount_; }
     size_t iconSuiteCount() const { return iconSuites_.size(); }
+    uint64_t stdFileFilterCalls() const { return sfFilterCalls_; }
+    bool isPopupControl(uint32_t ctlHandle) const { return popupCtls_.count(ctlHandle & 0x00FFFFFFu) != 0; }
     uint64_t iconPlotCount() const { return iconPlotCount_; }
     static bool coerceAEData(uint32_t fromType, const std::vector<uint8_t>& in,
                              uint32_t toType, std::vector<uint8_t>& out);
@@ -509,8 +511,42 @@ private:
         uint32_t lastClickTick = 0;
         int lastClickIdx = -1;
         bool needsRedraw = true;
+        uint32_t fileFilter = 0; // FileFilter(YD)ProcPtr: TRUE hides the file
+        uint32_t dlgHook = 0;    // DlgHookYDProcPtr (CustomGetFile / CustomPutFile)
+        uint32_t yourData = 0;
+        bool filterYD = false;
+        bool hookCancel = false;
     };
     StdFileTrackState stdFile_{};
+    uint32_t sfHookDialog_ = 0;
+    uint64_t sfFilterCalls_ = 0;
+    bool stdFileFilterHides(const MacVFS::VfsNode& n, uint32_t filter, uint32_t yourData, bool yd);
+    int16_t callStdFileDlgHook(uint32_t hook, int16_t item, uint32_t yourData);
+    // Generic guest Pascal FUNCTION call (args pushed left-to-right; each 2 or 4 bytes; result 0/2/4 bytes)
+    int32_t callGuestPascalFunction(uint32_t procAddr, const std::vector<std::pair<uint32_t, uint8_t>>& args,
+                                    uint8_t resultBytes, bool* ok = nullptr);
+    // System 7 pop-up menu control (CDEF 63, procID 1008..1023) rendered & tracked by the HLE toolbox
+    struct PopupCtlInfo {
+        int16_t menuID = 0;
+        int16_t titleWidth = 0;
+        uint16_t titleStyle = 0;
+        uint32_t menuH = 0;
+        uint32_t dataH = 0;
+    };
+    struct PopupCtlTrack {
+        bool active = false;
+        uint32_t ctlH = 0;
+        size_t menuIdx = 0;
+        MacRect menuRect{};
+        int16_t hiItem = 0;
+    };
+    std::unordered_map<uint32_t, PopupCtlInfo> popupCtls_;
+    PopupCtlTrack popupCtlTrack_{};
+    void parseMenuBytes(const uint8_t* data, size_t len, HLEMenu& m);
+    void initPopupControl(HLEControl& c);
+    MacRect popupBoxRect(const HLEControl& c) const;
+    void drawPopupControlBody(HLEControl& c);
+    bool trackPopupControlFrame();
     struct AlertTrackState {
         bool active = false;
         uint16_t trapOp = 0;
@@ -897,7 +933,46 @@ private:
         size_t start = 0;
         size_t end = 0;
         int16_t yTop = 0;
+        int16_t height = 0; // styled TE: tallest style on the line (0 => TERec.lineHeight)
+        int16_t ascent = 0; // styled TE: largest ascent on the line
     };
+    // Styled TextEdit (TEStyleNew 0xA83E / _TEDispatch 0xA83D): one TextStyle per character, mirrored into
+    // the guest TEStyleRec (runs + styleTab + lhTab + nullStyle) after every edit.
+    struct TEStyleEntry {
+        int16_t font = 0;
+        uint8_t face = 0;
+        int16_t size = 12;
+        uint16_t r = 0, g = 0, b = 0;
+        bool operator==(const TEStyleEntry& o) const {
+            return font == o.font && face == o.face && size == o.size && r == o.r && g == o.g && b == o.b;
+        }
+    };
+    struct TEStyleState {
+        std::vector<TEStyleEntry> chars;
+        TEStyleEntry base;
+        TEStyleEntry nullStyle;
+        bool hasNullStyle = false;
+        std::string lastText;
+        uint32_t styleH = 0, styleTabH = 0, lhTabH = 0, nullStH = 0, nullScrapH = 0;
+        uint16_t features = 0;
+        std::unordered_map<int16_t, uint32_t> hooks;
+    };
+    std::unordered_map<uint32_t, TEStyleState> teStyles_;
+    std::vector<TEStyleEntry> teStyleScrap_;
+    std::string teStyleScrapText_;
+    uint16_t teUnstyledFeatures_ = 0;
+    bool teIsStyled(uint32_t hTE) const { return teStyles_.count(hTE & 0x00FFFFFFu) != 0; }
+    TEStyleEntry teStyleAt(uint32_t hTE, size_t off) const;
+    void teStyleMetrics(const TEStyleEntry& s, int16_t& height, int16_t& ascent) const;
+    int teOffsetX(uint32_t hTE, const std::string& text, const TELine& ln, size_t off) const;
+    void teStyleSyncText(uint32_t hTE, const std::string& newText);
+    void teStyleWriteGuest(uint32_t hTE);
+    void teStyleReadGuest(uint32_t hTE, uint32_t styleH);
+    void teCaptureStyleScrap(uint32_t hTE, size_t a, size_t b);
+    void teDisposeStyles(uint32_t hTE);
+    std::vector<TELine> teLayoutLinesStyled(uint32_t hTE, const std::string& text) const;
+    void teDrawStyledLines(uint32_t hTE, const std::string& text, const std::vector<TELine>& lines,
+                           const MacRect& dest, int16_t just, size_t selStart, size_t selEnd, bool active);
     std::string teReadText(uint32_t hTE) const;
     void teWriteText(uint32_t hTE, const std::string& text);
     std::vector<TELine> teLayoutLines(uint32_t hTE, const std::string& text) const;

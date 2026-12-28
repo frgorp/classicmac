@@ -2184,5 +2184,66 @@ TEST(MacVFSTest, ResourceRmveDetachUpdateRoundTripAndCorruptMapHardening) {
     EXPECT_EQ(parsed.countResources(fourCC("TEXT")), 0u);
 }
 
+TEST(SubsystemsTest, FixMathWide64BitArithmeticGoldenVectors) {
+    // Sprint 13: FixMath Wide (64-bit) routines shared by 68k glue & PowerPC InterfaceLib + Fixed/Fract edge cases.
+    using namespace fixmath;
+    Wide w = wideMultiply(0x7FFFFFFF, 0x7FFFFFFF);
+    EXPECT_EQ(w.hi, 0x3FFFFFFF);
+    EXPECT_EQ(w.lo, 0x00000001u);
+    Wide n = wideMultiply(-2, 3);
+    EXPECT_EQ(wideToInt64(n), -6);
+    Wide a = int64ToWide(0x00000000FFFFFFFFLL), one = int64ToWide(1);
+    wideAdd(a, one);                                    // carry into the high word
+    EXPECT_EQ(a.hi, 1);
+    EXPECT_EQ(a.lo, 0u);
+    wideSubtract(a, one);
+    EXPECT_EQ(wideToInt64(a), 0xFFFFFFFFLL);
+    wideNegate(a);
+    EXPECT_EQ(wideToInt64(a), -0xFFFFFFFFLL);
+    EXPECT_EQ(wideCompare(a, one), -1);
+    EXPECT_EQ(wideCompare(one, a), 1);
+    EXPECT_EQ(wideCompare(one, int64ToWide(1)), 0);
+    int32_t rem = 0;
+    EXPECT_EQ(wideDivide(int64ToWide(1000000000007LL), 1000, &rem), 1000000000);
+    EXPECT_EQ(rem, 7);
+    EXPECT_EQ(wideDivide(int64ToWide(-7), 2, &rem), -3);  // truncates toward zero
+    EXPECT_EQ(rem, -1);
+    EXPECT_EQ(wideDivide(int64ToWide(1LL << 40), 2, &rem), 0x7FFFFFFF); // quotient overflow saturates
+    EXPECT_EQ(rem, static_cast<int32_t>(0x80000000u));
+    EXPECT_EQ(wideDivide(int64ToWide(5), 0, nullptr), 0x7FFFFFFF);
+    Wide q = wideWideDivide(int64ToWide(1LL << 40), 3, &rem);
+    EXPECT_EQ(wideToInt64(q), (1LL << 40) / 3);
+    EXPECT_EQ(rem, static_cast<int32_t>((1LL << 40) % 3));
+    Wide s = int64ToWide(5);
+    wideShift(s, 1);                                    // 2.5 rounds to 3
+    EXPECT_EQ(wideToInt64(s), 3);
+    s = int64ToWide(5);
+    wideBitShift(s, 1);                                 // plain shift: 2
+    EXPECT_EQ(wideToInt64(s), 2);
+    s = int64ToWide(3);
+    wideShift(s, -4);                                   // negative = left shift
+    EXPECT_EQ(wideToInt64(s), 48);
+    s = int64ToWide(-8);
+    wideBitShift(s, 70);
+    EXPECT_EQ(wideToInt64(s), -1);
+    EXPECT_EQ(wideSquareRoot(int64ToWide(1LL << 62)), 0x80000000u);
+    EXPECT_EQ(wideSquareRoot(int64ToWide(15)), 4u);     // sqrt(15) = 3.87 rounds to 4
+    EXPECT_EQ(wideSquareRoot(int64ToWide(-1)), 0xFFFFFFFFu); // treated as unsigned 2^64-1
+    // Fixed / Fract edge cases
+    EXPECT_EQ(fixMul(0x00008000, 0x00008000), 0x00004000);  // 0.5 * 0.5
+    EXPECT_EQ(fixMul(static_cast<int32_t>(0x80000000u), static_cast<int32_t>(0x80000000u)), 0x7FFFFFFF);
+    EXPECT_EQ(fixDiv(0, 0), 0x7FFFFFFF);
+    EXPECT_EQ(fixRatio(-1, 0), static_cast<int32_t>(0x80000000u));
+    EXPECT_EQ(fix2Long(0x00018000), 2);
+    EXPECT_EQ(fix2Long(static_cast<int32_t>(0xFFFE8000u)), -2);  // -1.5 rounds away from zero
+    EXPECT_EQ(fix2Frac(0x00020000), 0x7FFFFFFF);              // 2.0 is outside the Fract range
+    EXPECT_EQ(fracSqrt(0), 0);
+    EXPECT_EQ(fracCos(0), 0x40000000);
+    EXPECT_EQ(fixATan2(0, 0), 0);
+    EXPECT_EQ(fixATan2(-1, 0), 0x0003243F);                   // pi
+    EXPECT_EQ(x2Fix(fix2X(0x12345678)), 0x12345678);
+    EXPECT_EQ(x2Frac(1e9L), 0x7FFFFFFF);
+}
+
 } // namespace
 } // namespace mac
