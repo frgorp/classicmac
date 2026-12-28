@@ -10,6 +10,14 @@
 #include <cstdlib>
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define CM_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define CM_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define CM_LIKELY(x)   (x)
+#define CM_UNLIKELY(x) (x)
+#endif
+
 namespace mac {
 
 namespace detail {
@@ -164,7 +172,7 @@ public:
     // Fast inline 24-bit big-endian memory access (zero ROM branch on reads!)
     inline uint8_t read8(uint32_t addr) const {
         addr &= 0x00FFFFFFu;
-        if (__builtin_expect(addr < RAM_SIZE + ROM_SIZE, 1)) {
+        if (CM_LIKELY(addr < RAM_SIZE + ROM_SIZE)) {
             return ramPtr_[addr];
         }
         return read8Slow(addr);
@@ -172,7 +180,7 @@ public:
 
     inline uint16_t read16(uint32_t addr) const {
         addr &= 0x00FFFFFFu;
-        if (__builtin_expect(addr < RAM_SIZE + ROM_SIZE - 1u, 1)) {
+        if (CM_LIKELY(addr < RAM_SIZE + ROM_SIZE - 1u)) {
             uint16_t v;
             std::memcpy(&v, ramPtr_ + addr, 2);
             return detail::be16(v);
@@ -182,7 +190,7 @@ public:
 
     inline uint32_t read32(uint32_t addr) const {
         addr &= 0x00FFFFFFu;
-        if (__builtin_expect(addr < RAM_SIZE + ROM_SIZE - 3u, 1)) {
+        if (CM_LIKELY(addr < RAM_SIZE + ROM_SIZE - 3u)) {
             uint32_t v;
             std::memcpy(&v, ramPtr_ + addr, 4);
             return detail::be32(v);
@@ -192,7 +200,7 @@ public:
 
     inline void write8(uint32_t addr, uint8_t val) {
         addr &= 0x00FFFFFFu;
-        if (__builtin_expect(addr < RAM_SIZE, 1)) {
+        if (CM_LIKELY(addr < RAM_SIZE)) {
             ramPtr_[addr] = val;
             return;
         }
@@ -201,7 +209,7 @@ public:
 
     inline void write16(uint32_t addr, uint16_t val) {
         addr &= 0x00FFFFFFu;
-        if (__builtin_expect(addr < RAM_SIZE - 1u, 1)) {
+        if (CM_LIKELY(addr < RAM_SIZE - 1u)) {
             uint16_t be = detail::be16(val);
             std::memcpy(ramPtr_ + addr, &be, 2);
             return;
@@ -211,7 +219,7 @@ public:
 
     inline void write32(uint32_t addr, uint32_t val) {
         addr &= 0x00FFFFFFu;
-        if (__builtin_expect(addr < RAM_SIZE - 3u, 1)) {
+        if (CM_LIKELY(addr < RAM_SIZE - 3u)) {
             uint32_t be = detail::be32(val);
             std::memcpy(ramPtr_ + addr, &be, 4);
             return;

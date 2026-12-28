@@ -696,6 +696,7 @@ MacDesktop::MacDesktop(Memory& mem, M68kCPU& cpu, QuickDraw& qd, Toolbox& tb)
         render();
     };
     ppcTb_.onExitToShell = [this]() {
+        tb_.stopApplication();
         showToast("Returned to Finder.");
         render();
     };
@@ -911,6 +912,20 @@ bool MacDesktop::launchMacAppRecord(const MacFileRecord& f, const MountedVolume*
         ppcTb_.setAudio(tb_.audio());
         std::string launchErr;
         if (ppcTb_.launchApplication(f.name, f.dataFork, rf, launchErr, vol)) {
+            // Wire bidirectional Mixed Mode Manager (PPC <-> 68k) so PPC apps like Wolfenstein 3D
+            // can invoke 68k MDRV #11 sound drivers and stream live 68k double-buffered music!
+            tb_.prepareForMixedModeBridge(rf, vol);
+            ppcTb_.setM68kCallBridge([this](uint32_t proc68k, uint32_t procInfo,
+                                            const uint32_t* args, int nargs) -> uint32_t {
+                return tb_.call68kMixedMode(proc68k, procInfo, args, nargs);
+            });
+            ppcTb_.setM68kFrameTick([this]() {
+                tb_.pumpMixedModeFrame();
+            });
+            tb_.onInvokePPCDescriptor = [this](uint32_t rdAddr, const uint32_t* args,
+                                               uint32_t argCount, uint32_t& outResult) -> bool {
+                return ppcTb_.invokePPCRoutineDescriptor(rdAddr, args, argCount, outResult);
+            };
             statusOut = "Launched PowerPC app: " + f.name;
             return true;
         }

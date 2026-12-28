@@ -940,5 +940,94 @@ TEST_F(ColorQDFixture, OffscreenCustomClutCopyMaskCachingAndSeedZeroMutation) {
     mem.disposePtr(offPort);
 }
 
+// =========================================================================
+// 13. 1bpp->8bpp & 1bpp->1bpp Fast CopyBits / CopyMask & Empty-Title Frame
+// =========================================================================
+
+TEST_F(ColorQDFixture, OneBitToEightBitAndOneBitToOneBitFastPaths) {
+    uint32_t winPort = mem.newPtr(156, true);
+    cqd.initCGrafPort(winPort, {0, 0, 480, 640}, {0, 0, 480, 640});
+    cqd.syncQuickDrawFromPort(winPort);
+    cqd.setRGBForeColor(winPort, {0xFFFF, 0x0000, 0x0000}); // red = 35
+    cqd.setRGBBackColor(winPort, {0xFFFF, 0xFFFF, 0xFFFF}); // white = 0
+
+    // 40x8 1-bit source (rowBytes=6): bit pattern 0xA5 repeated (10100101)
+    uint32_t srcBits = mem.newPtr(6 * 8, true);
+    for (int i = 0; i < 6 * 8; ++i) mem.write8(srcBits + static_cast<uint32_t>(i), 0xA5u);
+    uint32_t srcBM = mem.newPtr(14, true);
+    mem.write32(srcBM + 0, srcBits);
+    mem.write16(srcBM + 4, 6);
+    mem.writeRect(srcBM + 6, {0, 0, 8, 48});
+
+    // Test unaligned srcRect.left = 3, width = 29 (covers lead + middle bytes + tail!) across all 8 modes + transparent
+    const int modes[] = {srcCopy, srcOr, srcXor, srcBic, notSrcCopy, notSrcOr, notSrcXor, notSrcBic, transparent};
+    for (int m : modes) {
+        // Pre-fill dst region with index 77
+        for (int y = 0; y < 8; ++y) {
+            for (int x = 0; x < 29; ++x) {
+                mem.write8(COLOR_VRAM_BASE + (20 + y) * 640 + (20 + x), 77u);
+            }
+        }
+        cqd.copyBits(winPort, srcBM, winPort + 2, {0, 3, 8, 32}, {20, 20, 28, 49}, static_cast<int16_t>(m));
+        for (int rx = 0; rx < 29; ++rx) {
+            int sx = 3 + rx;
+            bool srcBit = ((0xA5u & (0x80u >> (sx & 7))) != 0);
+            if (m >= 4 && m <= 7) srcBit = !srcBit;
+            int op = (m == transparent) ? 1 : (m & 3);
+            uint8_t expect = 77u;
+            if (op == 0) expect = srcBit ? 35u : 0u;
+            else if (op == 1 && srcBit) expect = 35u;
+            else if (op == 2 && srcBit) expect = static_cast<uint8_t>(77u ^ 0xFFu);
+            else if (op == 3 && srcBit) expect = 0u;
+            EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 23 * 640 + 20 + rx), expect) << "mode=" << m << " rx=" << rx;
+        }
+    }
+
+    // 1bpp -> 8bpp CopyMask (1-bit mask 0xF0 = left 4 bits on, right 4 bits off)
+    uint32_t maskBits = mem.newPtr(6 * 8, true);
+    for (int i = 0; i < 6 * 8; ++i) mem.write8(maskBits + static_cast<uint32_t>(i), 0xF0u);
+    uint32_t maskBM = mem.newPtr(14, true);
+    mem.write32(maskBM + 0, maskBits);
+    mem.write16(maskBM + 4, 6);
+    mem.writeRect(maskBM + 6, {0, 0, 8, 48});
+    for (int x = 0; x < 16; ++x) mem.write8(COLOR_VRAM_BASE + 40 * 640 + 10 + x, 88u);
+    cqd.copyMask(winPort, srcBM, maskBM, winPort + 2, {0, 0, 8, 16}, {0, 0, 8, 16}, {40, 10, 48, 26}, srcCopy);
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 40 * 640 + 10), 35u); // bit 0=1, mask=1 -> fg
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 40 * 640 + 11), 0u);  // bit 1=0, mask=1 -> bg
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 40 * 640 + 14), 88u); // mask=0 -> preserved!
+
+    // 1bpp -> 1bpp offscreen RAM CopyBits (aligned + shifted bitDelta + self-overlap)
+    uint32_t dst1Bits = mem.newPtr(6 * 8, true);
+    uint32_t dst1BM = mem.newPtr(14, true);
+    mem.write32(dst1BM + 0, dst1Bits);
+    mem.write16(dst1BM + 4, 6);
+    mem.writeRect(dst1BM + 6, {0, 0, 8, 48});
+    // Shifted blit: src x=[3..28) -> dst x=[5..30) (bitDelta = -2)
+    cqd.copyBits(0, srcBM, dst1BM, {0, 3, 8, 28}, {0, 5, 8, 30}, srcCopy);
+    for (int rx = 0; rx < 25; ++rx) {
+        int sx = 3 + rx;
+        int dx = 5 + rx;
+        bool sBit = ((0xA5u & (0x80u >> (sx & 7))) != 0);
+        bool dBit = ((mem.read8(dst1Bits + 2 * 6 + static_cast<uint32_t>(dx >> 3)) & (0x80u >> (dx & 7))) != 0);
+        EXPECT_EQ(dBit, sBit) << "1->1 shifted rx=" << rx;
+    }
+
+    // Empty-title drawWindowFrame in 8-bit indexed mode: unbroken pure-black pinstripes (no center white notch)
+    qd.clearScreen(false);
+    qd.drawWindowFrame({60, 60, 200, 300}, "", true, false, false, false, false, 4, false);
+    // Title bar top = 60 - 19 = 41, first pinstripe sy = 45; center x = 180 must be pure black (255)!
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 45 * 640 + 180), 255u);
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 46 * 640 + 180), 0u);
+
+    mem.disposePtr(dst1BM);
+    mem.disposePtr(dst1Bits);
+    mem.disposePtr(maskBM);
+    mem.disposePtr(maskBits);
+    mem.disposePtr(srcBM);
+    mem.disposePtr(srcBits);
+    cqd.closeCGrafPort(winPort);
+    mem.disposePtr(winPort);
+}
+
 } // namespace
 } // namespace mac

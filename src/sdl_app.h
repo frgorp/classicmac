@@ -70,12 +70,12 @@ public:
 
 private:
     LaunchOptions opts_;
+    MacAudio audio_; // Declared before tb_/desktop_ so audio_ outlives them during teardown!
     Memory mem_;
     M68kCPU cpu_;
     QuickDraw qd_;
     Toolbox tb_;
     MacDesktop desktop_;
-    MacAudio audio_;
     ShaderPipeline shaders_;
 
     SDL_Window* window_ = nullptr;

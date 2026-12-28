@@ -738,6 +738,50 @@ TEST(MacVFSTest, OpenWDByRelativeColonPathAndIndexedCatInfoPreservesWD) {
     EXPECT_EQ(found[2], "3 Die");
 }
 
+TEST(MacVFSTest, DeviceDriverRefNumsPassThrough) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    MacVFS vfs;
+    ResourceFork appRf;
+    vfs.initApplication("Shufflepuck Cafe", appRf, {}, fourCC("SHUF"));
+
+    uint32_t pb = 0x030000;
+    uint32_t nameBuf = 0x030200;
+
+    // 1. _Open (0xA000) on ".Sound" must pass through (return false) to Toolbox Device Manager
+    mem.zeroBytes(pb, 128);
+    mem.writePString(nameBuf, ".Sound");
+    mem.write32(pb + 18, nameBuf);
+    cpu.a[0] = pb;
+    EXPECT_FALSE(vfs.handleOSTrap(0xA000, cpu, mem));
+
+    // 2. _Write (0xA003 & async 0xA403), _Read (0xA002), _Close (0xA001) on ioRefNum = -4 (.Sound) pass through
+    mem.zeroBytes(pb, 128);
+    mem.write16(pb + 24, static_cast<uint16_t>(-4)); // ioRefNum = -4 (.Sound)
+    mem.write32(pb + 32, 0x031000);
+    mem.write32(pb + 36, 128);
+    cpu.a[0] = pb;
+    EXPECT_FALSE(vfs.handleOSTrap(0xA003, cpu, mem)); // _Write sync
+    EXPECT_FALSE(vfs.handleOSTrap(0xA403, cpu, mem)); // _Write async (StartSound)
+    EXPECT_FALSE(vfs.handleOSTrap(0xA002, cpu, mem)); // _Read
+    EXPECT_FALSE(vfs.handleOSTrap(0xA001, cpu, mem)); // _Close
+
+    // 3. Regular positive HFS file refNum still handled cleanly by MacVFS
+    ASSERT_EQ(vfs.createFile(MacVFS::DEFAULT_VREFNUM, vfs.appDirID(), "Score.dat"), MacVFS::noErr);
+    int16_t fref = 0;
+    ASSERT_EQ(vfs.openFork(MacVFS::DEFAULT_VREFNUM, vfs.appDirID(), "Score.dat", false, 3, fref), MacVFS::noErr);
+    ASSERT_GT(fref, 0);
+    mem.zeroBytes(pb, 128);
+    mem.write16(pb + 24, static_cast<uint16_t>(fref));
+    mem.write32(pb + 32, 0x031000);
+    mem.write32(pb + 36, 4);
+    cpu.a[0] = pb;
+    EXPECT_TRUE(vfs.handleOSTrap(0xA003, cpu, mem));
+    EXPECT_EQ(static_cast<int16_t>(cpu.d[0] & 0xFFFFu), MacVFS::noErr);
+    EXPECT_TRUE(vfs.handleOSTrap(0xA001, cpu, mem));
+    EXPECT_EQ(static_cast<int16_t>(cpu.d[0] & 0xFFFFu), MacVFS::noErr);
+}
+
 // =========================================================================
 // MacAudio Multi-Channel PCM 'snd ' Mixer Tests
 // =========================================================================
@@ -900,6 +944,159 @@ TEST(MacAudioPCMTest, PhaseContinuousDoubleBufferStreaming) {
     audio.advancePlayback(0.1f);
     EXPECT_EQ(audio.queuedStreamFrames(7), 0u);
     EXPECT_FALSE(audio.isChannelBusy(7));
+}
+
+TEST(MacAudioPCMTest, Mace3AndMace6ExpansionAndCmpSHDecode) {
+    // 1. MACE 3:1 (Exp1to3): single-shot vs multi-chunk StateBlock continuity (including inState==outState aliasing)
+    const std::vector<uint8_t> mac3In = {
+        0x6B, 0x6B, 0x6B, 0x94, 0x94, 0x6B, 0x29, 0xD6,
+        0x49, 0xB6, 0x6B, 0x94, 0x00, 0xFF, 0x55, 0xAA
+    }; // 8 mono packets = 48 output samples
+    std::vector<uint8_t> mac3Full(8 * 6, 0);
+    MacAudio::exp1to3(mac3In.data(), mac3Full.data(), 8);
+
+    std::vector<uint8_t> mac3Split(8 * 6, 0);
+    uint8_t state3[MacAudio::MACE_STATE_BLOCK_SIZE] = {};
+    MacAudio::exp1to3(mac3In.data(), mac3Split.data(), 3, state3, state3);
+    MacAudio::exp1to3(mac3In.data() + 3 * 2, mac3Split.data() + 3 * 6, 5, state3, state3);
+    EXPECT_EQ(mac3Full, mac3Split);
+
+    // Verify dynamic non-silent waveform (must swing both above and below 0x80)
+    int min3 = 255, max3 = 0;
+    for (uint8_t s : mac3Full) {
+        min3 = std::min(min3, static_cast<int>(s));
+        max3 = std::max(max3, static_cast<int>(s));
+    }
+    EXPECT_LT(min3, 96);
+    EXPECT_GT(max3, 160);
+
+    // 2. MACE 3:1 stereo packet-per-channel layout ([L0, L1, R0, R1]): ch 1 & ch 2 decode independently
+    std::vector<uint8_t> mac3Stereo;
+    const std::vector<uint8_t> mac3Right = {0x94, 0x94, 0x6B, 0x6B, 0x00, 0x00, 0xFF, 0xFF}; // 4 packets
+    for (size_t p = 0; p < 4; ++p) {
+        mac3Stereo.push_back(mac3In[p * 2]);
+        mac3Stereo.push_back(mac3In[p * 2 + 1]);
+        mac3Stereo.push_back(mac3Right[p * 2]);
+        mac3Stereo.push_back(mac3Right[p * 2 + 1]);
+    }
+    std::vector<uint8_t> stL(24), stR(24), refR(24);
+    MacAudio::exp1to3(mac3Stereo.data(), stL.data(), 4, nullptr, nullptr, 2, 1);
+    MacAudio::exp1to3(mac3Stereo.data(), stR.data(), 4, nullptr, nullptr, 2, 2);
+    MacAudio::exp1to3(mac3Right.data(), refR.data(), 4);
+    EXPECT_EQ(stL, std::vector<uint8_t>(mac3Full.begin(), mac3Full.begin() + 24));
+    EXPECT_EQ(stR, refR);
+
+    // 3. MACE 6:1 (Exp1to6): single-shot vs multi-chunk StateBlock continuity + stereo channel extraction
+    const std::vector<uint8_t> mac6In = {0x6B, 0x6B, 0x6B, 0x94, 0x94, 0x6B, 0x49, 0xB6}; // 8 mono packets = 48 samples
+    std::vector<uint8_t> mac6Full(8 * 6, 0);
+    MacAudio::exp1to6(mac6In.data(), mac6Full.data(), 8);
+
+    std::vector<uint8_t> mac6Split(8 * 6, 0);
+    uint8_t state6[MacAudio::MACE_STATE_BLOCK_SIZE] = {};
+    MacAudio::exp1to6(mac6In.data(), mac6Split.data(), 3, state6, state6);
+    MacAudio::exp1to6(mac6In.data() + 3, mac6Split.data() + 3 * 6, 5, state6, state6);
+    EXPECT_EQ(mac6Full, mac6Split);
+
+    int min6 = 255, max6 = 0;
+    for (uint8_t s : mac6Full) {
+        min6 = std::min(min6, static_cast<int>(s));
+        max6 = std::max(max6, static_cast<int>(s));
+    }
+    EXPECT_LT(min6, 100);
+    EXPECT_GT(max6, 156);
+
+    std::vector<uint8_t> mac6Stereo;
+    for (size_t p = 0; p < 8; ++p) {
+        mac6Stereo.push_back(mac6In[p]);
+        mac6Stereo.push_back(0x00); // quiet right channel
+    }
+    std::vector<uint8_t> st6L(48);
+    MacAudio::exp1to6(mac6Stereo.data(), st6L.data(), 8, nullptr, nullptr, 2, 1);
+    EXPECT_EQ(st6L, mac6Full);
+
+    // 4. Compressed SoundHeader (cmpSH, encode=0xFE) decodes real MAC3 & MAC6 PCM (no silent stub!)
+    auto makeCmpSH = [](uint32_t numCh, uint32_t numPkts, uint32_t fmt, int16_t compID,
+                        const std::vector<uint8_t>& payload) {
+        std::vector<uint8_t> hdr(64, 0);
+        auto wr16 = [&](size_t o, uint16_t v) { hdr[o] = static_cast<uint8_t>(v >> 8); hdr[o + 1] = static_cast<uint8_t>(v & 0xFF); };
+        auto wr32 = [&](size_t o, uint32_t v) { wr16(o, static_cast<uint16_t>(v >> 16)); wr16(o + 2, static_cast<uint16_t>(v & 0xFFFF)); };
+        wr32(4, numCh);
+        wr32(8, 0x56EE8BA3u); // 22254.545 Hz
+        hdr[20] = 0xFE;       // cmpSH
+        wr32(22, numPkts);
+        wr32(40, fmt);
+        wr16(56, static_cast<uint16_t>(compID));
+        wr16(62, 8);
+        hdr.insert(hdr.end(), payload.begin(), payload.end());
+        return hdr;
+    };
+
+    auto cmp3 = makeCmpSH(1, 8, fourCC("MAC3"), 3, mac3In);
+    std::vector<float> dec3;
+    double rate3 = 0.0;
+    ASSERT_TRUE(MacAudio::decodeSoundHeader(cmp3.data(), cmp3.size(), dec3, rate3));
+    ASSERT_EQ(dec3.size(), 48u);
+    float peak3 = 0.0f;
+    for (float v : dec3) peak3 = std::max(peak3, std::fabs(v));
+    EXPECT_GT(peak3, 0.3f);
+
+    auto cmp6 = makeCmpSH(2, 8, fourCC("MAC6"), 4, mac6Stereo);
+    std::vector<float> dec6;
+    double rate6 = 0.0;
+    ASSERT_TRUE(MacAudio::decodeSoundHeader(cmp6.data(), cmp6.size(), dec6, rate6));
+    ASSERT_EQ(dec6.size(), 48u);
+    float peak6 = 0.0f;
+    for (float v : dec6) peak6 = std::max(peak6, std::fabs(v));
+    EXPECT_GT(peak6, 0.15f);
+}
+
+TEST(MacAudioPCMTest, ClassicSoundDriverFFSynthAndSWSynth) {
+    MacAudio audio;
+    audio.setVolume(0.8f);
+    audio.setMuted(false);
+
+    // 1. Free-Form Synthesizer (FFSynthRec, mode=0, count=0x00008000 = 11127.27 Hz like Shufflepuck ASND)
+    std::vector<uint8_t> ffRec(6 + 200, 0);
+    ffRec[0] = 0x00; ffRec[1] = 0x00; // mode = 0 (ffMode)
+    ffRec[2] = 0x00; ffRec[3] = 0x00; ffRec[4] = 0x80; ffRec[5] = 0x00; // FixRatio(1, 2) -> 11127.27 Hz
+    for (size_t i = 0; i < 200; ++i) {
+        ffRec[6 + i] = ((i / 6) & 1) ? 230 : 26;
+    }
+    ASSERT_TRUE(audio.playSoundDriverBuffer(ffRec.data(), ffRec.size()));
+    EXPECT_TRUE(audio.isChannelBusy(MacAudio::SOUND_DRIVER_CHANNEL));
+
+    std::vector<float> out(512, 0.0f);
+    audio.renderSamples(out.data(), 512);
+    float peak = 0.0f;
+    for (float v : out) peak = std::max(peak, std::fabs(v));
+    EXPECT_GT(peak, 0.15f);
+
+    // Starting a new .Sound buffer replaces the previous one without clobbering Sound Manager channel 1
+    std::vector<uint8_t> pcmCh1(2000, 220); // ~90 ms so it stays busy past a 512-sample (11.6 ms) render
+    ASSERT_TRUE(audio.playPcm8(pcmCh1.data(), pcmCh1.size(), 22254.545, 1));
+    EXPECT_TRUE(audio.isChannelBusy(1));
+
+    // 2. Square-Wave Synthesizer (SWSynthRec, mode=-1, 440 Hz tone for 6 ticks = 0.1s)
+    std::vector<uint8_t> swRec = {
+        0xFF, 0xFF,             // mode = -1 (swMode)
+        0x06, 0xF4,             // count = 1780 -> 783360 / 1780 ≈ 440.1 Hz
+        0x00, 0xC8,             // amplitude = 200
+        0x00, 0x06,             // duration = 6 ticks (0.1 s)
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00 // terminator
+    };
+    ASSERT_TRUE(audio.playSoundDriverBuffer(swRec.data(), swRec.size()));
+    EXPECT_TRUE(audio.isChannelBusy(MacAudio::SOUND_DRIVER_CHANNEL));
+    EXPECT_TRUE(audio.isChannelBusy(1)); // Sound Manager channel 1 untouched!
+
+    std::fill(out.begin(), out.end(), 0.0f);
+    audio.renderSamples(out.data(), 512);
+    float swPeak = 0.0f;
+    for (float v : out) swPeak = std::max(swPeak, std::fabs(v));
+    EXPECT_GT(swPeak, 0.1f);
+
+    audio.stopChannel(MacAudio::SOUND_DRIVER_CHANNEL);
+    EXPECT_FALSE(audio.isChannelBusy(MacAudio::SOUND_DRIVER_CHANNEL));
+    EXPECT_TRUE(audio.isChannelBusy(1));
 }
 
 // =========================================================================

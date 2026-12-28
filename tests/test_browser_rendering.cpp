@@ -278,3 +278,61 @@ TEST(BrowserHttpClientTest, ResolveUrlDotSegmentNormalization) {
     EXPECT_EQ(mac::HttpClient::resolveUrl("https://a.com/x/y/", "../../root.css"),
               "https://a.com/root.css");
 }
+
+TEST(BrowserFontTest, MacRomanExtendedGlyphsInBitmapFonts) {
+    // Verify iconic MacRoman glyphs render non-empty bitmaps across Chicago, Geneva, and Monaco!
+    const uint8_t codes[] = {
+        0x8E, // é ("Shufflepuck Café")
+        0xAA, // ™ ("Wolfenstein 3D™")
+        0xA9, // ©
+        0xA8, // ®
+        0xA5, // •
+        0xC9, // …
+        0xD0, // –
+        0xD1, // —
+        0xA1, // °
+        0xC3, // √
+        0xB2, // ≤
+        0xB3, // ≥
+        0xAD, // ≠
+        0xB1, // ±
+        0xD6, // ÷
+        0xDB, // €
+        0xF0  //  Apple logo
+    };
+    const int16_t fonts[] = {mac::FONT_CHICAGO, mac::FONT_GENEVA, mac::FONT_MONACO};
+    for (int16_t fid : fonts) {
+        for (uint8_t ch : codes) {
+            const auto& g = mac::BitmapFonts::getGlyph(fid, ch);
+            EXPECT_GT(g.width, 0) << "font=" << fid << " ch=0x" << std::hex << static_cast<int>(ch);
+            uint32_t anyBits = 0;
+            for (int r = 0; r < g.height && r < 14; ++r) anyBits |= g.rows[r];
+            EXPECT_NE(anyBits, 0u) << "blank MacRoman glyph font=" << fid << " ch=0x" << std::hex << static_cast<int>(ch);
+        }
+        // Check authentic Classic Mac strings measure cleanly with extended glyphs
+        int wCafe = mac::BitmapFonts::stringWidth(fid, "Shufflepuck Caf\x8E v1.0");
+        int wWolf = mac::BitmapFonts::stringWidth(fid, "Wolfenstein 3D\xAA");
+        EXPECT_GT(wCafe, mac::BitmapFonts::stringWidth(fid, "Shufflepuck Caf v1.0"));
+        EXPECT_GT(wWolf, mac::BitmapFonts::stringWidth(fid, "Wolfenstein 3D"));
+    }
+}
+
+TEST_F(BrowserRenderingFixture, CssTransformRotateAndSvgTitlePreservesPageTitle) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:xformtest",
+        "<!DOCTYPE html><html><head><title>Real Page Title</title><style>"
+        ".sep { display: inline-block; width: 4px; height: 24px; margin: 40px 0 0 80px;"
+        " border-right: 2px solid #2255aa; transform: rotate(15deg); }"
+        "</style></head><body style='margin:0;background:#fff;'>"
+        "<span class='sep'></span>"
+        "<svg width='16' height='16' viewBox='0 0 16 16'><title>Donate icon</title>"
+        "<rect width='16' height='16' fill='#00aa00'/></svg>"
+        "</body></html>", false);
+    web.render(vp, false);
+
+    // Inline <svg><title> must NOT overwrite <head><title>!
+    EXPECT_EQ(web.pageTitle(), "Real Page Title");
+    // Rotated border must paint right around (80, 40..64), NOT shifted up out of place by pivot y0!
+    EXPECT_TRUE(hasRGBNear(qd, 74, 36, 94, 70, 34, 85, 170, 40));
+    EXPECT_FALSE(hasRGBNear(qd, 70, 0, 96, 25, 34, 85, 170, 40));
+}

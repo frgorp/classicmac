@@ -3,6 +3,7 @@
 #include "memory.h"
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <string>
 

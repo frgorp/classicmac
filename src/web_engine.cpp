@@ -1973,8 +1973,62 @@ static std::string maybeEnhanceYouTubeWatchHtml(const std::string& url, const st
         "</div></body></html>";
 }
 
+static std::string extractMetaContent(const std::string& html, const std::string& propName) {
+    std::string low = toLowerASCII(html);
+    std::string key = toLowerASCII(propName);
+    size_t pos = 0;
+    while ((pos = low.find("<meta", pos)) != std::string::npos) {
+        size_t end = html.find('>', pos);
+        if (end == std::string::npos) break;
+        svg::SvgAttrMap a = svg::parseTagAttrs(html.substr(pos + 1, end - pos - 1));
+        pos = end + 1;
+        if (toLowerASCII(a.get("property")) == key || toLowerASCII(a.get("name")) == key) {
+            std::string val = a.get("content");
+            if (!val.empty()) return val;
+        }
+    }
+    return {};
+}
+
+static std::string maybeEnhanceArchiveOrgHtml(const std::string& url, const std::string& html) {
+    std::string lowUrl = toLowerASCII(url);
+    if (lowUrl.find("archive.org/details/") == std::string::npos) return html;
+    std::string low = toLowerASCII(html);
+    if (low.find("<video") != std::string::npos || low.find("<audio") != std::string::npos) return html;
+
+    std::string mediaUrl = extractMetaContent(html, "og:video");
+    bool isAudio = false;
+    if (mediaUrl.empty()) {
+        mediaUrl = extractMetaContent(html, "og:audio");
+        isAudio = !mediaUrl.empty();
+    }
+    if (mediaUrl.empty()) return html;
+    std::string posterUrl = extractMetaContent(html, "og:image");
+
+    size_t wrapPos = low.find("id=\"theatre-ia-wrap\"");
+    if (wrapPos == std::string::npos) wrapPos = low.find("id='theatre-ia-wrap'");
+    if (wrapPos == std::string::npos) return html;
+    size_t gt = html.find('>', wrapPos);
+    if (gt == std::string::npos) return html;
+
+    std::string playerHtml;
+    if (isAudio) {
+        playerHtml = "<div style=\"display:flex;justify-content:center;padding:24px 0;background:#111;\">"
+                     "<audio controls src=\"" + escapeHtml(mediaUrl) + "\"></audio></div>";
+    } else {
+        playerHtml = "<div style=\"display:flex;justify-content:center;align-items:center;padding:12px 0;background:#000;\">"
+                     "<video width=\"640\" height=\"360\" controls"
+                     + (posterUrl.empty() ? std::string() : (" poster=\"" + escapeHtml(posterUrl) + "\""))
+                     + " src=\"" + escapeHtml(mediaUrl) + "\"></video></div>";
+    }
+    std::string out = html;
+    out.insert(gt + 1, playerHtml);
+    return out;
+}
+
 static std::string preprocessModernHtml(const std::string& url, const std::string& html) {
     std::string work = maybeEnhanceYouTubeWatchHtml(url, html);
+    work = maybeEnhanceArchiveOrgHtml(url, work);
     // Promote data-src / srcset on <img> elements that lack a real src (lazy-loading images)
     std::string out;
     out.reserve(work.size() + 256);
@@ -2572,19 +2626,50 @@ public:
     const IWidgetFramework* widgets = nullptr;
     std::function<void(const int16_t*, size_t, int, int)>* onAudioPcmRef = nullptr;
 
-    // Opacity, Masking & 2D translation transform stacks
+    // Opacity, Masking & full 2D affine CSS transform stacks
     std::vector<float> opacityStack;
     float currentOpacity() const {
         float a = 1.0f;
         for (float v : opacityStack) a *= v;
         return std::clamp(a, 0.0f, 1.0f);
     }
-    std::vector<std::pair<float, float>> translateStack;
+    std::vector<litehtml::transform_matrix> transformStack;
+    litehtml::transform_matrix currentTransform() const {
+        litehtml::transform_matrix acc;
+        for (const auto& m : transformStack) {
+            acc = litehtml::transform_multiply(acc, m);
+        }
+        return acc;
+    }
+    static bool hasLinearTransform(const litehtml::transform_matrix& m) {
+        return std::fabs(m.xx - 1.0) > 1e-4 || std::fabs(m.yy - 1.0) > 1e-4 ||
+               std::fabs(m.xy) > 1e-4 || std::fabs(m.yx) > 1e-4;
+    }
     void currentTranslate(int& dx, int& dy) const {
-        float sx = 0.0f, sy = 0.0f;
-        for (const auto& t : translateStack) { sx += t.first; sy += t.second; }
-        dx = static_cast<int>(std::lround(sx));
-        dy = static_cast<int>(std::lround(sy));
+        if (transformStack.empty()) { dx = 0; dy = 0; return; }
+        auto m = currentTransform();
+        if (!hasLinearTransform(m)) {
+            dx = static_cast<int>(std::lround(m.x0));
+            dy = static_cast<int>(std::lround(m.y0));
+        } else {
+            dx = 0;
+            dy = 0;
+        }
+    }
+    void currentTranslateForBox(float x, float y, float w, float h, int& dx, int& dy) const {
+        if (transformStack.empty()) { dx = 0; dy = 0; return; }
+        auto m = currentTransform();
+        if (!hasLinearTransform(m)) {
+            dx = static_cast<int>(std::lround(m.x0));
+            dy = static_cast<int>(std::lround(m.y0));
+            return;
+        }
+        double cx = static_cast<double>(x) + static_cast<double>(w) * 0.5;
+        double cy = static_cast<double>(y) + static_cast<double>(h) * 0.5;
+        double tx = m.xx * cx + m.xy * cy + m.x0;
+        double ty = m.yx * cx + m.yy * cy + m.y0;
+        dx = static_cast<int>(std::lround(tx - cx));
+        dy = static_cast<int>(std::lround(ty - cy));
     }
 
     struct ActiveMaskLayer {
@@ -2717,7 +2802,7 @@ public:
 
         auto* fh = reinterpret_cast<WebFontHandle*>(opt.font);
         int tdx = 0, tdy = 0;
-        currentTranslate(tdx, tdy);
+        currentTranslateForBox(opt.pos.x.value(), opt.pos.y.value(), opt.pos.width.value(), opt.pos.height.value(), tdx, tdy);
         ActiveClipBox clip = computeClipBox(qd_, originOffsetX + tdx, originOffsetY + tdy, opt.clip);
         if (clip.x0 >= clip.x1 || clip.y0 >= clip.y1) return;
 
@@ -2995,13 +3080,62 @@ public:
         uint8_t effA = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(color.alpha * op)), 0, 255));
         if (effA == 0) return;
 
+        auto mat = currentTransform();
+        if (hasLinearTransform(mat)) {
+            double det = mat.xx * mat.yy - mat.xy * mat.yx;
+            if (std::fabs(det) < 1e-8) return;
+            ActiveClipBox cb = computeClipBox(qd_, originOffsetX, originOffsetY, clip);
+            if (cb.x0 >= cb.x1 || cb.y0 >= cb.y1) return;
+            int gxOff = qd_.state().origin.h + originOffsetX;
+            int gyOff = qd_.state().origin.v + originOffsetY;
+            float rx0 = layer.clip_box.x.value(), ry0 = layer.clip_box.y.value();
+            float rw = layer.clip_box.width.value(), rh = layer.clip_box.height.value();
+            if (rw <= 0.0f || rh <= 0.0f) return;
+            double xs[4] = {rx0, rx0 + rw, rx0 + rw, rx0};
+            double ys[4] = {ry0, ry0, ry0 + rh, ry0 + rh};
+            double minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+            for (int k = 0; k < 4; ++k) {
+                double tx = mat.xx * xs[k] + mat.xy * ys[k] + mat.x0;
+                double ty = mat.yx * xs[k] + mat.yy * ys[k] + mat.y0;
+                minX = std::min(minX, tx); maxX = std::max(maxX, tx);
+                minY = std::min(minY, ty); maxY = std::max(maxY, ty);
+            }
+            int x0 = std::max(cb.x0, gxOff + static_cast<int>(std::floor(minX - 1.0)));
+            int y0 = std::max(cb.y0, gyOff + static_cast<int>(std::floor(minY - 1.0)));
+            int x1 = std::min(cb.x1, gxOff + static_cast<int>(std::ceil(maxX + 1.0)));
+            int y1 = std::min(cb.y1, gyOff + static_cast<int>(std::ceil(maxY + 1.0)));
+            RGBColor rgb{color.red, color.green, color.blue};
+            bool rounded = hasAnyRadius(layer.border_radius);
+            bool masked = !maskStack.empty();
+            float scaleApprox = std::max(0.25f, static_cast<float>(std::sqrt(std::fabs(det))));
+            for (int gy = y0; gy < y1; ++gy) {
+                double py = static_cast<double>(gy - gyOff) + 0.5 - mat.y0;
+                for (int gx = x0; gx < x1; ++gx) {
+                    double px = static_cast<double>(gx - gxOff) + 0.5 - mat.x0;
+                    float lx = static_cast<float>((mat.yy * px - mat.xy * py) / det);
+                    float ly = static_cast<float>((-mat.yx * px + mat.xx * py) / det);
+                    float sd = rounded
+                        ? roundedRectSDF(lx, ly, layer.border_box.x.value(), layer.border_box.y.value(),
+                                         layer.border_box.width.value(), layer.border_box.height.value(), layer.border_radius)
+                        : std::max(std::max(rx0 - lx, lx - (rx0 + rw)), std::max(ry0 - ly, ly - (ry0 + rh)));
+                    float cov = std::clamp(0.5f - sd * scaleApprox, 0.0f, 1.0f);
+                    if (cov <= 0.004f) continue;
+                    if (!cb.roundedClips.empty()) cov *= cb.coverage(gx, gy);
+                    if (masked) cov *= sampleMaskStack(gx, gy);
+                    uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(cov * effA)), 0, 255));
+                    if (a > 0) blendPixelFast(qd_, gx, gy, rgb, a);
+                }
+            }
+            return;
+        }
+
         int tdx = 0, tdy = 0;
         currentTranslate(tdx, tdy);
         ActiveClipBox cb = computeClipBox(qd_, originOffsetX + tdx, originOffsetY + tdy, clip);
         int gxOff = qd_.state().origin.h + originOffsetX + tdx;
         int gyOff = qd_.state().origin.v + originOffsetY + tdy;
 
-        const auto& box = layer.is_root ? layer.clip_box : layer.clip_box;
+        const auto& box = layer.clip_box;
         float bx = static_cast<float>(gxOff) + box.x.value();
         float by = static_cast<float>(gyOff) + box.y.value();
         float bw = box.width.value();
@@ -3216,6 +3350,69 @@ public:
     void draw_borders(litehtml::uint_ptr, const litehtml::borders& borders,
                       const litehtml::position& draw_pos, bool, const litehtml::clipping* clip) override {
         if (!borders.is_visible()) return;
+        float op = currentOpacity();
+        auto visibleBorder = [](const litehtml::border& b) {
+            return b.width.value() > 0.0f && b.style != litehtml::border_style_none &&
+                   b.style != litehtml::border_style_hidden && b.color.alpha > 0;
+        };
+
+        // Exact inverse-affine rasterizer when CSS transform includes rotation/scale/skew
+        // (e.g. GitHub breadcrumb `/` separator using border-right + transform: rotate(15deg)!)
+        auto mat = currentTransform();
+        if (hasLinearTransform(mat)) {
+            double det = mat.xx * mat.yy - mat.xy * mat.yx;
+            if (std::fabs(det) < 1e-8) return;
+            ActiveClipBox cb = computeClipBox(qd_, originOffsetX, originOffsetY, clip);
+            if (cb.x0 >= cb.x1 || cb.y0 >= cb.y1) return;
+            int gxOff = qd_.state().origin.h + originOffsetX;
+            int gyOff = qd_.state().origin.v + originOffsetY;
+            float rx0 = draw_pos.x.value(), ry0 = draw_pos.y.value();
+            float rw = draw_pos.width.value(), rh = draw_pos.height.value();
+            if (rw <= 0.0f && rh <= 0.0f) return;
+            float scaleApprox = std::max(0.25f, static_cast<float>(std::sqrt(std::fabs(det))));
+            auto drawTransformedSide = [&](const litehtml::border& b, float sx0, float sy0, float sx1, float sy1) {
+                if (!visibleBorder(b) || sx1 <= sx0 || sy1 <= sy0) return;
+                double xs[4] = {sx0, sx1, sx1, sx0};
+                double ys[4] = {sy0, sy0, sy1, sy1};
+                double minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+                for (int k = 0; k < 4; ++k) {
+                    double tx = mat.xx * xs[k] + mat.xy * ys[k] + mat.x0;
+                    double ty = mat.yx * xs[k] + mat.yy * ys[k] + mat.y0;
+                    minX = std::min(minX, tx); maxX = std::max(maxX, tx);
+                    minY = std::min(minY, ty); maxY = std::max(maxY, ty);
+                }
+                int x0 = std::max(cb.x0, gxOff + static_cast<int>(std::floor(minX - 1.0)));
+                int y0 = std::max(cb.y0, gyOff + static_cast<int>(std::floor(minY - 1.0)));
+                int x1 = std::min(cb.x1, gxOff + static_cast<int>(std::ceil(maxX + 1.0)));
+                int y1 = std::min(cb.y1, gyOff + static_cast<int>(std::ceil(maxY + 1.0)));
+                RGBColor col = qd_.colorMode() ? RGBColor{b.color.red, b.color.green, b.color.blue} : RGBColor{0, 0, 0};
+                float baseA = static_cast<float>(b.color.alpha) * op;
+                for (int gy = y0; gy < y1; ++gy) {
+                    double py = static_cast<double>(gy - gyOff) + 0.5 - mat.y0;
+                    for (int gx = x0; gx < x1; ++gx) {
+                        double px = static_cast<double>(gx - gxOff) + 0.5 - mat.x0;
+                        float lx = static_cast<float>((mat.yy * px - mat.xy * py) / det);
+                        float ly = static_cast<float>((-mat.yx * px + mat.xx * py) / det);
+                        float sd = std::max(std::max(sx0 - lx, lx - sx1), std::max(sy0 - ly, ly - sy1));
+                        float cov = std::clamp(0.5f - sd * scaleApprox, 0.0f, 1.0f);
+                        if (cov <= 0.005f) continue;
+                        if (!cb.roundedClips.empty()) cov *= cb.coverage(gx, gy);
+                        uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(cov * baseA)), 0, 255));
+                        if (a > 0) blendPixelFast(qd_, gx, gy, col, a);
+                    }
+                }
+            };
+            float tw = std::max(0.0f, borders.top.width.value());
+            float bwE = std::max(0.0f, borders.bottom.width.value());
+            float lw = std::max(0.0f, borders.left.width.value());
+            float rwE = std::max(0.0f, borders.right.width.value());
+            drawTransformedSide(borders.top,    rx0, ry0, rx0 + rw, ry0 + tw);
+            drawTransformedSide(borders.bottom, rx0, ry0 + rh - bwE, rx0 + rw, ry0 + rh);
+            drawTransformedSide(borders.left,   rx0, ry0, rx0 + lw, ry0 + rh);
+            drawTransformedSide(borders.right,  rx0 + rw - rwE, ry0, rx0 + rw, ry0 + rh);
+            return;
+        }
+
         int tdx = 0, tdy = 0;
         currentTranslate(tdx, tdy);
         ActiveClipBox cb = computeClipBox(qd_, originOffsetX + tdx, originOffsetY + tdy, clip);
@@ -3228,12 +3425,6 @@ public:
         float bw = draw_pos.width.value();
         float bh = draw_pos.height.value();
         if (bw <= 0.0f || bh <= 0.0f) return;
-
-        float op = currentOpacity();
-        auto visibleBorder = [](const litehtml::border& b) {
-            return b.width.value() > 0.0f && b.style != litehtml::border_style_none &&
-                   b.style != litehtml::border_style_hidden && b.color.alpha > 0;
-        };
 
         bool rounded = hasAnyRadius(borders.radius);
         bool allFour = visibleBorder(borders.top) && visibleBorder(borders.bottom) &&
@@ -3506,10 +3697,10 @@ public:
     }
 
     void push_transform(litehtml::uint_ptr, const litehtml::transform_matrix& matrix) override {
-        translateStack.push_back({static_cast<float>(matrix.x0), static_cast<float>(matrix.y0)});
+        transformStack.push_back(matrix);
     }
     void pop_transform(litehtml::uint_ptr) override {
-        if (!translateStack.empty()) translateStack.pop_back();
+        if (!transformStack.empty()) transformStack.pop_back();
     }
 
     // Native CSS form control markers (used if litehtml paints built-in controls)
@@ -3615,7 +3806,9 @@ public:
     }
 
     void set_caption(const char* cap) override {
-        if (cap) caption = cap;
+        // Keep the first non-empty <head><title> so later inline <svg><title> tooltip tags
+        // never hijack the document's page title!
+        if (cap && *cap && caption.empty()) caption = trimASCII(cap);
     }
     void set_base_url(const char* url) override {
         if (url && *url) baseUrl = HttpClient::resolveUrl(baseUrl, url);
@@ -5416,7 +5609,7 @@ void WebEngine::rebuildDocument(int width) {
     container_->openSelect.reset();
     container_->openSelectScroll = 0;
     container_->opacityStack.clear();
-    container_->translateStack.clear();
+    container_->transformStack.clear();
     container_->maskStack.clear();
 
     static const std::string kCombinedMasterCSS = std::string(litehtml::master_css) + "\n" + kExtraUserAgentCSS;
@@ -5678,7 +5871,8 @@ void WebEngine::render(const MacRect& viewport, bool drawScrollbar) {
         container_->originOffsetX = contentVp.left;
         container_->originOffsetY = contentVp.top - scrollY_;
         container_->opacityStack.clear();
-        container_->translateStack.clear();
+        container_->transformStack.clear();
+        container_->maskStack.clear();
         litehtml::position clipPos(0_px, litehtml::pixel_t(scrollY_), litehtml::pixel_t(vw), litehtml::pixel_t(vh));
         doc_->draw(0, 0_px, 0_px, &clipPos);
     }

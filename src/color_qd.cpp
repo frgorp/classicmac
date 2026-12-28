@@ -2069,11 +2069,14 @@ void ColorQD::blitCore(uint32_t currentPort,
     bool indexed8FastModes = (srcPixelSize <= 8 && dst.pixelSize == 8 &&
                               (baseMode == srcCopy || baseMode == srcOr ||
                                baseMode == srcXor || baseMode == srcBic ||
-                               baseMode == transparent));
-    bool needPortIndices = (!indexed8FastModes) || (srcPixelSize == 1) ||
-                           (baseMode == transparent) || (baseMode == srcBic);
+                               baseMode == transparent ||
+                               (srcPixelSize == 1 && baseMode >= 0 && baseMode <= 7)));
+    bool mono1To1Fast = (srcPixelSize == 1 && dst.pixelSize == 1 && baseMode >= 0 && baseMode <= 7);
+    bool needPortIndices = (!mono1To1Fast) &&
+                           ((!indexed8FastModes) || (srcPixelSize == 1) ||
+                            (baseMode == transparent) || (baseMode == srcBic));
     bool needDstInv = false;
-    if (dst.pixelSize <= 8) {
+    if (dst.pixelSize <= 8 && !mono1To1Fast) {
         if (!indexed8FastModes) {
             needDstInv = true;
         } else {
@@ -2081,9 +2084,10 @@ void ColorQD::blitCore(uint32_t currentPort,
             if (needPortIndices && !isColorCurPort) needDstInv = true;
         }
     }
-    bool needDstClut = needDstInv || (dst.pixelSize > 8) ||
-                       (baseMode == transparent || baseMode == srcOr || baseMode == srcBic) ||
-                       !indexed8FastModes;
+    bool needDstClut = (!mono1To1Fast) &&
+                       (needDstInv || (dst.pixelSize > 8) ||
+                        (baseMode == transparent || baseMode == srcOr || baseMode == srcBic) ||
+                        !indexed8FastModes);
 
     const MacRGB16* dstClut = activeClut_.data();
     int dstClutCount = activeClutCount_;
@@ -2302,6 +2306,252 @@ void ColorQD::blitCore(uint32_t currentPort,
 
         if (dst.baseAddr >= COLOR_VRAM_BASE && dst.baseAddr < COLOR_VRAM_BASE + COLOR_VRAM_SIZE) {
             mem_.markVramDirty();
+        }
+        return;
+    }
+
+    // =====================================================================
+    // ULTRA-FAST PATH: 1-bit -> 8-bit Unscaled Blit (Shufflepuck Cafe & B&W -> 256c!)
+    // =====================================================================
+    if (srcPixelSize == 1 && dst.pixelSize == 8 && unscaled && unscaledMask &&
+        srcHost && dstHost && !useRgnMask && !sameBuffer &&
+        ((baseMode >= 0 && baseMode <= 7) || baseMode == transparent) &&
+        (!hasMaskBits || (maskHost && maskPixelSize == 1))) {
+
+        int srcBaseX = srcRect.left + dx0 - srcBounds.left;
+        int srcBaseY = srcRect.top  + dy0 - srcBounds.top;
+        int dstBaseX = dstOffX + dx0;
+        int dstBaseY = dstOffY + dy0;
+        int srcMaxW  = srcRowBytes * 8;
+
+        if (srcBaseX < 0) { int d = -srcBaseX; srcBaseX = 0; dstBaseX += d; cw -= d; dx0 += d; }
+        if (srcBaseY < 0) { int d = -srcBaseY; srcBaseY = 0; dstBaseY += d; ch -= d; dy0 += d; }
+        if (srcBaseX + cw > srcMaxW) cw = srcMaxW - srcBaseX;
+        if (srcBaseY + ch > srcSurfH) ch = srcSurfH - srcBaseY;
+        if (cw <= 0 || ch <= 0) return;
+
+        int op = (baseMode == transparent) ? 1 : (baseMode & 3);
+        uint8_t xorMask = (baseMode >= 4 && baseMode <= 7) ? 0xFFu : 0x00u;
+        uint8_t fg = portFgIdx;
+        uint8_t bg = portBkIdx;
+
+        auto applySingleBit = [op, fg, bg](uint8_t& dstPx, bool bit) {
+            if (op == 0) dstPx = bit ? fg : bg;
+            else if (op == 1) { if (bit) dstPx = fg; }
+            else if (op == 2) { if (bit) dstPx ^= 0xFFu; }
+            else { if (bit) dstPx = bg; }
+        };
+
+        if (!hasMaskBits) {
+            int lead = (8 - (srcBaseX & 7)) & 7;
+            if (lead > cw) lead = cw;
+            int midBytes = (cw - lead) >> 3;
+            int tailStart = lead + (midBytes << 3);
+
+            for (int ry = 0; ry < ch; ++ry) {
+                const uint8_t* sRow = srcHost + (srcBaseY + ry) * srcRowBytes;
+                uint8_t* dRow = dstHost + (dstBaseY + ry) * dst.rowBytes + dstBaseX;
+
+                // Leading unaligned bits (0..7)
+                for (int rx = 0; rx < lead; ++rx) {
+                    int sx = srcBaseX + rx;
+                    bool bit = (((sRow[sx >> 3] ^ xorMask) & (0x80u >> (sx & 7))) != 0);
+                    applySingleBit(dRow[rx], bit);
+                }
+
+                // Byte-aligned 8-pixel chunks
+                const uint8_t* sp = sRow + ((srcBaseX + lead) >> 3);
+                uint8_t* d = dRow + lead;
+                if (op == 0) {
+                    for (int bi = 0; bi < midBytes; ++bi, d += 8) {
+                        uint8_t b = sp[bi] ^ xorMask;
+                        if (b == 0x00u) {
+                            std::memset(d, bg, 8);
+                        } else if (b == 0xFFu) {
+                            std::memset(d, fg, 8);
+                        } else {
+                            d[0] = (b & 0x80u) ? fg : bg;
+                            d[1] = (b & 0x40u) ? fg : bg;
+                            d[2] = (b & 0x20u) ? fg : bg;
+                            d[3] = (b & 0x10u) ? fg : bg;
+                            d[4] = (b & 0x08u) ? fg : bg;
+                            d[5] = (b & 0x04u) ? fg : bg;
+                            d[6] = (b & 0x02u) ? fg : bg;
+                            d[7] = (b & 0x01u) ? fg : bg;
+                        }
+                    }
+                } else if (op == 1) {
+                    for (int bi = 0; bi < midBytes; ++bi, d += 8) {
+                        uint8_t b = sp[bi] ^ xorMask;
+                        if (b == 0x00u) continue;
+                        if (b == 0xFFu) { std::memset(d, fg, 8); continue; }
+                        if (b & 0x80u) d[0] = fg;
+                        if (b & 0x40u) d[1] = fg;
+                        if (b & 0x20u) d[2] = fg;
+                        if (b & 0x10u) d[3] = fg;
+                        if (b & 0x08u) d[4] = fg;
+                        if (b & 0x04u) d[5] = fg;
+                        if (b & 0x02u) d[6] = fg;
+                        if (b & 0x01u) d[7] = fg;
+                    }
+                } else if (op == 2) {
+                    for (int bi = 0; bi < midBytes; ++bi, d += 8) {
+                        uint8_t b = sp[bi] ^ xorMask;
+                        if (b == 0x00u) continue;
+                        if (b == 0xFFu) {
+                            for (int k = 0; k < 8; ++k) d[k] ^= 0xFFu;
+                            continue;
+                        }
+                        if (b & 0x80u) d[0] ^= 0xFFu;
+                        if (b & 0x40u) d[1] ^= 0xFFu;
+                        if (b & 0x20u) d[2] ^= 0xFFu;
+                        if (b & 0x10u) d[3] ^= 0xFFu;
+                        if (b & 0x08u) d[4] ^= 0xFFu;
+                        if (b & 0x04u) d[5] ^= 0xFFu;
+                        if (b & 0x02u) d[6] ^= 0xFFu;
+                        if (b & 0x01u) d[7] ^= 0xFFu;
+                    }
+                } else { // op == 3 (srcBic / notSrcBic)
+                    for (int bi = 0; bi < midBytes; ++bi, d += 8) {
+                        uint8_t b = sp[bi] ^ xorMask;
+                        if (b == 0x00u) continue;
+                        if (b == 0xFFu) { std::memset(d, bg, 8); continue; }
+                        if (b & 0x80u) d[0] = bg;
+                        if (b & 0x40u) d[1] = bg;
+                        if (b & 0x20u) d[2] = bg;
+                        if (b & 0x10u) d[3] = bg;
+                        if (b & 0x08u) d[4] = bg;
+                        if (b & 0x04u) d[5] = bg;
+                        if (b & 0x02u) d[6] = bg;
+                        if (b & 0x01u) d[7] = bg;
+                    }
+                }
+
+                // Trailing bits (0..7)
+                for (int rx = tailStart; rx < cw; ++rx) {
+                    int sx = srcBaseX + rx;
+                    bool bit = (((sRow[sx >> 3] ^ xorMask) & (0x80u >> (sx & 7))) != 0);
+                    applySingleBit(dRow[rx], bit);
+                }
+            }
+        } else {
+            // 1-bit source + 1-bit mask -> 8-bit dst
+            int mBaseX = maskRect.left + dx0 - maskBounds.left;
+            int mBaseY = maskRect.top  + dy0 - maskBounds.top;
+            int rxStart = std::max(0, -mBaseX);
+            int rxEnd   = std::min(cw, maskRowBytes * 8 - mBaseX);
+            if (rxStart < rxEnd) {
+                for (int ry = 0; ry < ch; ++ry) {
+                    int my = mBaseY + ry;
+                    if (my < 0 || my >= maskSurfH) continue;
+                    const uint8_t* sRow = srcHost + (srcBaseY + ry) * srcRowBytes;
+                    const uint8_t* mRow = maskHost + my * maskRowBytes;
+                    uint8_t* dRow = dstHost + (dstBaseY + ry) * dst.rowBytes + dstBaseX;
+                    for (int rx = rxStart; rx < rxEnd; ++rx) {
+                        int mx = mBaseX + rx;
+                        if ((mRow[mx >> 3] & (0x80u >> (mx & 7))) == 0) continue;
+                        int sx = srcBaseX + rx;
+                        bool bit = (((sRow[sx >> 3] ^ xorMask) & (0x80u >> (sx & 7))) != 0);
+                        applySingleBit(dRow[rx], bit);
+                    }
+                }
+            }
+        }
+
+        if (dst.baseAddr >= COLOR_VRAM_BASE && dst.baseAddr < COLOR_VRAM_BASE + COLOR_VRAM_SIZE) {
+            mem_.markVramDirty();
+        }
+        return;
+    }
+
+    // =====================================================================
+    // ULTRA-FAST PATH: 1-bit -> 1-bit Unscaled Blit (MacPaint offscreen BitMaps!)
+    // =====================================================================
+    if (mono1To1Fast && unscaled && !hasMaskBits && srcHost && dstHost && !useRgnMask) {
+        int srcBaseX = srcRect.left + dx0 - srcBounds.left;
+        int srcBaseY = srcRect.top  + dy0 - srcBounds.top;
+        int dstBaseX = dstOffX + dx0;
+        int dstBaseY = dstOffY + dy0;
+        int srcMaxW  = srcRowBytes * 8;
+        int dstMaxW  = dst.rowBytes * 8;
+
+        if (srcBaseX < 0) { int d = -srcBaseX; srcBaseX = 0; dstBaseX += d; cw -= d; }
+        if (srcBaseY < 0) { int d = -srcBaseY; srcBaseY = 0; dstBaseY += d; ch -= d; }
+        if (dstBaseX < 0) { int d = -dstBaseX; dstBaseX = 0; srcBaseX += d; cw -= d; }
+        if (dstBaseY < 0) { int d = -dstBaseY; dstBaseY = 0; srcBaseY += d; ch -= d; }
+        if (srcBaseX + cw > srcMaxW) cw = srcMaxW - srcBaseX;
+        if (dstBaseX + cw > dstMaxW) cw = dstMaxW - dstBaseX;
+        if (srcBaseY + ch > srcSurfH) ch = srcSurfH - srcBaseY;
+        if (dstBaseY + ch > dstSurfH) ch = dstSurfH - dstBaseY;
+        if (cw <= 0 || ch <= 0) return;
+
+        // Snapshot source rows on overlapping self-blit
+        const uint8_t* sBuf = srcHost;
+        int sStride = srcRowBytes;
+        int sOffY = srcBaseY;
+        if (sameBuffer) {
+            size_t need = static_cast<size_t>(ch) * static_cast<size_t>(srcRowBytes);
+            if (copyTmpBuf_.size() < need) copyTmpBuf_.resize(need);
+            std::memcpy(copyTmpBuf_.data(), srcHost + srcBaseY * srcRowBytes, need);
+            sBuf = copyTmpBuf_.data();
+            sOffY = 0;
+        }
+
+        int op = baseMode & 3;
+        uint8_t xorMask = (baseMode >= 4) ? 0xFFu : 0x00u;
+        int dstFirstByte = dstBaseX >> 3;
+        int dstLastByte  = (dstBaseX + cw - 1) >> 3;
+        uint8_t leftMask  = static_cast<uint8_t>(0xFFu >> (dstBaseX & 7));
+        uint8_t rightMask = static_cast<uint8_t>(0xFFu << (7 - ((dstBaseX + cw - 1) & 7)));
+        int bitDelta = (srcBaseX & 7) - (dstBaseX & 7); // -7..+7
+        int srcStartByte = (srcBaseX >> 3) - dstFirstByte;
+
+        auto applyByte = [op](uint8_t& dstB, uint8_t srcB, uint8_t mask) {
+            if (op == 0)      dstB = static_cast<uint8_t>((dstB & ~mask) | (srcB & mask));
+            else if (op == 1) dstB |= static_cast<uint8_t>(srcB & mask);
+            else if (op == 2) dstB ^= static_cast<uint8_t>(srcB & mask);
+            else              dstB &= static_cast<uint8_t>(~(srcB & mask));
+        };
+
+        for (int ry = 0; ry < ch; ++ry) {
+            const uint8_t* sRow = sBuf + (sOffY + ry) * sStride;
+            uint8_t* dRow = dstHost + (dstBaseY + ry) * dst.rowBytes;
+            if (bitDelta == 0) {
+                if (dstFirstByte == dstLastByte) {
+                    uint8_t sb = sRow[dstFirstByte + srcStartByte] ^ xorMask;
+                    applyByte(dRow[dstFirstByte], sb, static_cast<uint8_t>(leftMask & rightMask));
+                } else {
+                    applyByte(dRow[dstFirstByte], sRow[dstFirstByte + srcStartByte] ^ xorMask, leftMask);
+                    if (op == 0 && xorMask == 0 && dstLastByte > dstFirstByte + 1) {
+                        std::memcpy(dRow + dstFirstByte + 1,
+                                    sRow + dstFirstByte + 1 + srcStartByte,
+                                    static_cast<size_t>(dstLastByte - dstFirstByte - 1));
+                    } else {
+                        for (int db = dstFirstByte + 1; db < dstLastByte; ++db) {
+                            applyByte(dRow[db], sRow[db + srcStartByte] ^ xorMask, 0xFFu);
+                        }
+                    }
+                    applyByte(dRow[dstLastByte], sRow[dstLastByte + srcStartByte] ^ xorMask, rightMask);
+                }
+            } else {
+                // Shifted byte-at-a-time extraction (8 pixels per iteration!)
+                int shift = (bitDelta > 0) ? bitDelta : (bitDelta + 8);
+                int baseByteAdj = (bitDelta > 0) ? srcStartByte : (srcStartByte - 1);
+                for (int db = dstFirstByte; db <= dstLastByte; ++db) {
+                    uint8_t mask = 0xFFu;
+                    if (db == dstFirstByte) mask &= leftMask;
+                    if (db == dstLastByte)  mask &= rightMask;
+                    int sbIdx = db + baseByteAdj;
+                    uint8_t b0 = (sbIdx >= 0 && sbIdx < srcRowBytes) ? sRow[sbIdx] : 0u;
+                    uint8_t b1 = (sbIdx + 1 >= 0 && sbIdx + 1 < srcRowBytes) ? sRow[sbIdx + 1] : 0u;
+                    uint8_t sb = static_cast<uint8_t>(((b0 << shift) | (b1 >> (8 - shift))) ^ xorMask);
+                    applyByte(dRow[db], sb, mask);
+                }
+            }
+        }
+
+        if (dst.baseAddr == mem_.screenBase()) {
+            mem_.markDisplayDirty();
         }
         return;
     }

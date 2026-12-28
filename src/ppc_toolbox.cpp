@@ -143,6 +143,10 @@ void PPCToolbox::reset() {
     sndChannels_.clear();
     sndCallbacks_.clear();
     doubleBufStreams_.clear();
+    tmTasks_.clear();
+    vblTasks_.clear();
+    sysOwnerNameHandle_ = 0;
+    sysResErrClear_ = false;
     dspContextPtr_ = 0;
     dspBackBufGWorld_ = 0;
     dspState_ = 0;
@@ -305,6 +309,7 @@ bool PPCToolbox::launchApplication(const std::string& appName,
     }
 
     mem_.writePString(lm::CurApName, appName, 31);
+    mem_.write8(0x0260u, 7u); // SdVolume = 7 (full Mac speaker volume; 68k MDRV #11 checks $0260!)
     initDataExports();
 
     auto resolver = makeImportResolver();
@@ -347,7 +352,84 @@ void PPCToolbox::stopApplication() {
     appRunning_ = false;
     cpu_.halted = true;
     doubleBufStreams_.clear();
+    vblTasks_.clear();
     if (audio_) audio_->stopChannel(-1);
+}
+
+uint32_t PPCToolbox::invokeAsyncTVector(uint32_t tvecAddr, const uint32_t* args, uint32_t argCount) {
+    // Save full volatile + non-volatile PPC CPU context so async VBL/audio interrupts never clobber
+    // interrupted computation registers (r0, r3..r12, CR, CTR, XER, FPRs, FPSCR, yieldRequested).
+    uint32_t savedGpr[32];
+    double   savedFpr[32];
+    std::memcpy(savedGpr, cpu_.gpr, sizeof(savedGpr));
+    std::memcpy(savedFpr, cpu_.fpr, sizeof(savedFpr));
+    uint32_t savedCr     = cpu_.cr;
+    uint32_t savedLr     = cpu_.lr;
+    uint32_t savedCtr    = cpu_.ctr;
+    uint32_t savedXer    = cpu_.xer;
+    uint32_t savedFpscr  = cpu_.fpscr;
+    uint32_t savedPc     = cpu_.pc;
+    bool     savedYield  = cpu_.yieldRequested;
+    bool     savedHalted = cpu_.halted;
+
+    // Reserve 256 bytes below current r1 to protect the PowerPC ABI 224-byte red zone
+    if (cpu_.gpr[1] > HEAP_BASE + 512u) {
+        cpu_.gpr[1] = (cpu_.gpr[1] - 256u) & ~15u;
+    }
+    uint32_t ret = cpu_.callTVector(tvecAddr, args, argCount, 2000000u);
+
+    std::memcpy(cpu_.gpr, savedGpr, sizeof(savedGpr));
+    std::memcpy(cpu_.fpr, savedFpr, sizeof(savedFpr));
+    cpu_.cr             = savedCr;
+    cpu_.lr             = savedLr;
+    cpu_.ctr            = savedCtr;
+    cpu_.xer            = savedXer;
+    cpu_.fpscr          = savedFpscr;
+    cpu_.pc             = savedPc;
+    cpu_.yieldRequested = savedYield;
+    if (!cpu_.lastError.empty()) {
+        // Preserve real crash state if callback faulted
+    } else {
+        cpu_.halted = savedHalted;
+    }
+    return ret;
+}
+
+void PPCToolbox::tickVBLTasks() {
+    if (vblTasks_.empty()) return;
+    // Copy list in case a VBL task calls VRemove/VInstall re-entrantly
+    std::vector<uint32_t> tasks = vblTasks_;
+    for (uint32_t taskPtr : tasks) {
+        if (!taskPtr || !appRunning_ || appCrashed_) break;
+        uint16_t cnt = mem_.read16(taskPtr + 10u);
+        if (cnt == 0u) continue;
+        --cnt;
+        mem_.write16(taskPtr + 10u, cnt);
+        if (cnt == 0u) {
+            uint32_t vblAddr = mem_.read32(taskPtr + 6u);
+            if (!vblAddr) continue;
+            uint32_t tvec = resolveUPPToTVector(vblAddr);
+            if (tvec != 0u) {
+                uint32_t cbArgs[1] = {taskPtr};
+                invokeAsyncTVector(tvec, cbArgs, 1u);
+            } else if (m68kCallBridge_) {
+                uint32_t proc68k = 0u, effInfo = 0u;
+                if (resolveUPPToM68k(vblAddr, 0u, proc68k, effInfo)) {
+                    uint32_t cbArgs[1] = {taskPtr};
+                    m68kCallBridge_(proc68k, effInfo, cbArgs, 1);
+                }
+            }
+        }
+    }
+}
+
+bool PPCToolbox::invokePPCRoutineDescriptor(uint32_t rdAddr, const uint32_t* args,
+                                            uint32_t argCount, uint32_t& outResult) {
+    outResult = 0u;
+    uint32_t tvec = resolveUPPToTVector(rdAddr);
+    if (!tvec) return false;
+    outResult = invokeAsyncTVector(tvec, args, argCount);
+    return true;
 }
 
 void PPCToolbox::pumpDoubleBufferStream(PPCDoubleBufStream& s) {
@@ -388,7 +470,7 @@ void PPCToolbox::pumpDoubleBufferStream(PPCDoubleBufStream& s) {
             uint32_t tvec = resolveUPPToTVector(s.doubleBackUPP);
             if (tvec != 0u) {
                 uint32_t cbArgs[2] = {s.chanPtr, dbPtr};
-                cpu_.callTVector(tvec, cbArgs, 2u, 2000000u);
+                invokeAsyncTVector(tvec, cbArgs, 2u);
             }
         }
         if (numFrames == 0u) break;
@@ -420,13 +502,16 @@ void PPCToolbox::tickFrame(uint32_t maxCycles) {
 
     if (!appRunning_ || appCrashed_) return;
 
+    tickVBLTasks();
     pumpDoubleBufferStreams();
+    if (m68kFrameTick_) m68kFrameTick_();
 
     consecutiveNullEvents_ = 0;
     cpu_.yieldRequested = false;
     cpu_.runUntil(PPCCPU::CALLBACK_RETURN_ADDR, maxCycles);
     if (appRunning_ && !appCrashed_ && !cpu_.halted) {
         pumpDoubleBufferStreams();
+        if (m68kFrameTick_) m68kFrameTick_();
     }
 
     if (cpu_.pc == PPCCPU::CALLBACK_RETURN_ADDR) {
@@ -570,23 +655,77 @@ uint32_t PPCToolbox::createRoutineDescriptor(uint32_t tvecAddr, uint32_t procInf
     mem_.write8 (rd + 3u,  0u);      // flags
     mem_.write16(rd + 10u, 0u);      // routineCount (0 = 1 record)
     mem_.write32(rd + 12u, procInfo);
-    mem_.write8 (rd + 17u, isa);     // 1 = kPowerPCISA
+    mem_.write8 (rd + 17u, isa);     // 1 = kPowerPCISA, 0 = kM68kISA
     mem_.write32(rd + 20u, tvecAddr);
+    return rd;
+}
+
+uint32_t PPCToolbox::createFatRoutineDescriptor(uint32_t m68kProc, uint32_t ppcProc, uint32_t procInfo) {
+    if (!m68kProc && !ppcProc) return 0u;
+    if (!m68kProc) return createRoutineDescriptor(ppcProc, procInfo, 1u);
+    if (!ppcProc)  return createRoutineDescriptor(m68kProc, procInfo, 0u);
+    uint32_t rd = mem_.newPtr(52u, true);
+    if (!rd) return 0u;
+    mem_.write16(rd + 0u,  0xAAFEu);
+    mem_.write8 (rd + 2u,  7u);
+    mem_.write16(rd + 10u, 1u); // routineCount = 1 (2 records)
+    // Record 0: PowerPC
+    mem_.write32(rd + 12u, procInfo);
+    mem_.write8 (rd + 17u, 1u);
+    mem_.write32(rd + 20u, ppcProc);
+    // Record 1: 68k
+    mem_.write32(rd + 32u, procInfo);
+    mem_.write8 (rd + 37u, 0u);
+    mem_.write32(rd + 40u, m68kProc);
     return rd;
 }
 
 uint32_t PPCToolbox::resolveUPPToTVector(uint32_t upp) const {
     if (!upp) return 0u;
     // In Classic Mac OS Mixed Mode, PowerPC UPPs are ALWAYS RoutineDescriptors (0xAAFE)
-    // with ISA == kPowerPCISA (1). Raw non-0xAAFE pointers or ISA == 0 (kM68kISA) are
-    // 68k code resources (e.g. MDRV MIDI Synth, WDEF, CDEF) — never execute them on PPCCPU!
+    // with a RoutineRecord whose ISA == kPowerPCISA (1).
     if (mem_.read16(upp) == 0xAAFEu) {
-        if (mem_.read8(upp + 17u) == 1u) {
-            return mem_.read32(upp + 20u);
+        uint16_t count = std::min<uint16_t>(static_cast<uint16_t>(mem_.read16(upp + 10u) + 1u), 8u);
+        for (uint16_t i = 0; i < count; ++i) {
+            uint32_t rr = upp + 12u + static_cast<uint32_t>(i) * 20u;
+            if (mem_.read8(rr + 5u) == 1u) {
+                uint32_t desc = mem_.read32(rr + 8u);
+                if (desc != 0u) return desc;
+            }
         }
         return 0u;
     }
     return 0u;
+}
+
+bool PPCToolbox::resolveUPPToM68k(uint32_t upp, uint32_t fallbackProcInfo,
+                                  uint32_t& outProc68k, uint32_t& outProcInfo) const {
+    outProc68k = 0u;
+    outProcInfo = fallbackProcInfo;
+    if (!upp) return false;
+    if (mem_.read16(upp) == 0xAAFEu) {
+        uint16_t count = std::min<uint16_t>(static_cast<uint16_t>(mem_.read16(upp + 10u) + 1u), 8u);
+        for (uint16_t i = 0; i < count; ++i) {
+            uint32_t rr = upp + 12u + static_cast<uint32_t>(i) * 20u;
+            if (mem_.read8(rr + 5u) == 0u) { // kM68kISA
+                uint32_t desc = mem_.read32(rr + 8u);
+                if (desc != 0u) {
+                    outProc68k = desc;
+                    uint32_t rrInfo = mem_.read32(rr + 0u);
+                    outProcInfo = rrInfo ? rrInfo : fallbackProcInfo;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    // Raw 68k ProcPtr inside emulated RAM
+    if (upp >= HEAP_BASE && upp < RAM_SIZE) {
+        outProc68k = upp;
+        outProcInfo = fallbackProcInfo;
+        return true;
+    }
+    return false;
 }
 
 // =========================================================================
@@ -761,6 +900,17 @@ uint32_t PPCToolbox::createWindowInternal(uint32_t wStorage, const MacRect& boun
     w.refCon = refCon;
     w.needsUpdate = visible;
     w.isColorPort = isColor;
+    // Deactivate previous front visible window chrome before activating new front window
+    if (visible) {
+        for (auto it = windows_.rbegin(); it != windows_.rend(); ++it) {
+            if (it->visible && it->hilited) {
+                it->hilited = false;
+                mem_.write8(it->ptr + 111u, 0u);
+                drawWindowChrome(*it, false, false);
+                break;
+            }
+        }
+    }
     windows_.push_back(w);
     mem_.write32(lm::WindowList, windows_.back().ptr);
 
@@ -788,8 +938,50 @@ void PPCToolbox::parseDitlItems(PPCDialog& dlg, const uint8_t* data, size_t len)
         uint8_t dataLen = data[pos++];
         if (pos + dataLen > len) dataLen = static_cast<uint8_t>(len - pos);
         int baseType = item.itemType & 0x7F;
-        if (baseType == 4 || baseType == 5 || baseType == 6 || baseType == 8 || baseType == 16) {
+        if (baseType == 4 || baseType == 5 || baseType == 6) {
             item.text.assign(reinterpret_cast<const char*>(data + pos), dataLen);
+            PPCControl c;
+            c.handle    = mem_.newHandle(48u, true);
+            c.windowPtr = dlg.ptr;
+            c.rect      = item.box;
+            c.title     = item.text;
+            c.visible   = true;
+            c.value     = 0;
+            c.minVal    = 0;
+            c.maxVal    = 1;
+            c.procID    = static_cast<int16_t>(baseType == 4 ? 0 : (baseType == 5 ? 1 : 2));
+            item.handle = c.handle;
+            controls_.push_back(std::move(c));
+        } else if (baseType == 7 && dataLen >= 2u) {
+            int16_t cntlID = static_cast<int16_t>((data[pos] << 8) | data[pos + 1]);
+            PPCControl c;
+            c.handle    = mem_.newHandle(48u, true);
+            c.windowPtr = dlg.ptr;
+            c.rect      = item.box;
+            c.visible   = true;
+            c.minVal    = 0;
+            c.maxVal    = 1;
+            if (auto* rf = vfs_.appResourceFork()) {
+                if (const auto* ce = rf->find(fourCC("CNTL"), cntlID); ce && ce->data.size() >= 22u) {
+                    const uint8_t* cd = ce->data.data();
+                    c.value  = static_cast<int16_t>((cd[8] << 8) | cd[9]);
+                    c.minVal = static_cast<int16_t>((cd[12] << 8) | cd[13]);
+                    c.maxVal = static_cast<int16_t>((cd[14] << 8) | cd[15]);
+                    c.procID = static_cast<int16_t>((cd[16] << 8) | cd[17]);
+                    uint8_t tl = cd[22];
+                    if (23u + tl <= ce->data.size()) c.title.assign(reinterpret_cast<const char*>(cd + 23), tl);
+                }
+            }
+            item.text   = c.title;
+            item.handle = c.handle;
+            controls_.push_back(std::move(c));
+        } else if (baseType == 8 || baseType == 16) {
+            item.text.assign(reinterpret_cast<const char*>(data + pos), dataLen);
+            uint32_t th = mem_.newHandle(std::max<uint32_t>(static_cast<uint32_t>(item.text.size()), 1u), true);
+            if (th && !item.text.empty()) {
+                mem_.writeBytes(mem_.derefHandle(th), item.text.data(), static_cast<uint32_t>(item.text.size()));
+            }
+            item.handle = th;
         } else if (baseType == 64 && dataLen >= 2u) {
             int16_t pictID = static_cast<int16_t>((data[pos] << 8) | data[pos + 1]);
             item.handle = vfs_.loadResourceHandle(mem_, fourCC("PICT"), pictID, false, true);
@@ -813,7 +1005,11 @@ void PPCToolbox::drawDialog(uint32_t dlgPtr) {
         if (baseType == 4) {
             qd_.drawButton(it.box, it.text, i == 0, false);
         } else if (baseType == 5 || baseType == 6) {
-            qd_.drawCheckbox(it.box.left, it.box.top, it.text, false);
+            bool checked = false;
+            for (const auto& c : controls_) {
+                if (c.handle == it.handle) { checked = (c.value != 0); break; }
+            }
+            qd_.drawCheckbox(it.box.left, it.box.top, it.text, checked);
         } else if (baseType == 8 || baseType == 16) {
             qd_.drawStringAt(it.box.left, static_cast<int16_t>(it.box.top + 12), it.text);
         } else if (baseType == 64 && it.handle) {
@@ -2074,9 +2270,24 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         uint32_t p = tb.argU32(0);
         for (size_t i = 0; i < tb.windows_.size(); ++i) {
             if (tb.windows_[i].ptr == p) {
-                PPCWindow tmp = tb.windows_[i];
-                tb.windows_.erase(tb.windows_.begin() + static_cast<ptrdiff_t>(i));
-                tb.windows_.push_back(tmp);
+                if (i + 1u < tb.windows_.size()) {
+                    // Redraw previously active front window inactive (clears active pinstripes)
+                    for (auto it = tb.windows_.rbegin(); it != tb.windows_.rend(); ++it) {
+                        if (it->visible && it->hilited && it->ptr != p) {
+                            it->hilited = false;
+                            tb.mem_.write8(it->ptr + 111u, 0u);
+                            tb.drawWindowChrome(*it, false, false);
+                            break;
+                        }
+                    }
+                    PPCWindow tmp = tb.windows_[i];
+                    tmp.hilited = true;
+                    tb.mem_.write8(tmp.ptr + 111u, 1u);
+                    tb.windows_.erase(tb.windows_.begin() + static_cast<ptrdiff_t>(i));
+                    tb.windows_.push_back(tmp);
+                    tb.mem_.write32(lm::WindowList, tb.windows_.back().ptr);
+                    if (tmp.visible) tb.drawWindowChrome(tb.windows_.back(), true, false);
+                }
                 break;
             }
         }
@@ -2345,6 +2556,8 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         std::tm lt{};
 #if defined(_MSC_VER)
         localtime_s(&lt, &now);
+#elif defined(_WIN32)
+        if (std::tm* ptm = std::localtime(&now)) lt = *ptm;
 #else
         localtime_r(&now, &lt);
 #endif
@@ -2375,11 +2588,66 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         uint8_t b = tb.mem_.read8(ptr + static_cast<uint32_t>(bit >> 3));
         tb.retBool((b & (0x80u >> (bit & 7))) != 0u);
     });
-    reg("InsTime",     [](PPCToolbox&) {});
-    reg("PrimeTime",   [](PPCToolbox&) {});
-    reg("RmvTime",     [](PPCToolbox&) {});
-    reg("VInstall",    [](PPCToolbox& tb) { tb.retI16(0); });
-    reg("VRemove",     [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("InsTime", [](PPCToolbox& tb) {
+        uint32_t qElem = tb.argU32(0);
+        if (!qElem) return;
+        uint16_t qt = tb.mem_.read16(qElem + 4u) & 0x7FFFu;
+        tb.mem_.write16(qElem + 4u, qt);
+        PPCTMTask task;
+        task.addr = qElem;
+        tb.tmTasks_[qElem] = task;
+    });
+    reg("InsXTime", handlerTable_["InsTime"]);
+    reg("PrimeTime", [](PPCToolbox& tb) {
+        uint32_t qElem = tb.argU32(0);
+        int32_t  count = tb.argI32(1);
+        if (!qElem) return;
+        auto& task = tb.tmTasks_[qElem];
+        task.addr         = qElem;
+        task.initialCount = count;
+        task.active       = true;
+        task.startTime    = std::chrono::steady_clock::now();
+        uint16_t qt = tb.mem_.read16(qElem + 4u) | 0x8000u; // active bit
+        tb.mem_.write16(qElem + 4u, qt);
+        tb.mem_.write32(qElem + 10u, static_cast<uint32_t>(count)); // tmCount
+    });
+    reg("RmvTime", [](PPCToolbox& tb) {
+        uint32_t qElem = tb.argU32(0);
+        if (!qElem) return;
+        auto it = tb.tmTasks_.find(qElem);
+        if (it != tb.tmTasks_.end() && it->second.active) {
+            auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - it->second.startTime).count();
+            int32_t rem = 0;
+            if (it->second.initialCount < 0) {
+                // Extended Time Manager negative count = microseconds (counts up toward 0)
+                int64_t r = static_cast<int64_t>(it->second.initialCount) + std::max<int64_t>(1, elapsedUs);
+                rem = (r > 0) ? 0 : static_cast<int32_t>(r);
+            } else {
+                // Positive count = milliseconds (counts down toward 0)
+                int64_t r = static_cast<int64_t>(it->second.initialCount) - (elapsedUs / 1000LL);
+                rem = (r < 0) ? 0 : static_cast<int32_t>(r);
+            }
+            tb.mem_.write32(qElem + 10u, static_cast<uint32_t>(rem));
+            tb.mem_.write16(qElem + 4u, tb.mem_.read16(qElem + 4u) & 0x7FFFu);
+            tb.tmTasks_.erase(it);
+        } else {
+            tb.mem_.write16(qElem + 4u, tb.mem_.read16(qElem + 4u) & 0x7FFFu);
+        }
+    });
+    reg("VInstall",    [](PPCToolbox& tb) {
+        uint32_t qElem = tb.argU32(0);
+        if (qElem && std::find(tb.vblTasks_.begin(), tb.vblTasks_.end(), qElem) == tb.vblTasks_.end()) {
+            tb.vblTasks_.push_back(qElem);
+        }
+        tb.retI16(0);
+    });
+    reg("VRemove",     [](PPCToolbox& tb) {
+        uint32_t qElem = tb.argU32(0);
+        auto it = std::find(tb.vblTasks_.begin(), tb.vblTasks_.end(), qElem);
+        if (it != tb.vblTasks_.end()) tb.vblTasks_.erase(it);
+        tb.retI16(0);
+    });
     reg("EnableIdle",  [](PPCToolbox&) {});
     reg("DisableIdle", [](PPCToolbox&) {});
     reg("ZeroScrap",   [](PPCToolbox& tb) { tb.scrapText_.clear(); ++tb.scrapCount_; tb.retI32(0); });
@@ -2777,6 +3045,13 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         else if (sel == fourCC("mach")) val = 65;           // Power Macintosh 8100/80
         else if (sel == fourCC("qtim")) val = 0x02508000;   // QuickTime 2.5
         else if (sel == fourCC("appr")) val = 0x00000001;   // Appearance Mgr
+        else if (sel == fourCC("addr")) val = 0x00000007;   // 32-bit clean addressing
+        else if (sel == fourCC("tmgr")) val = 3;            // Extended Time Manager
+        else if (sel == fourCC("fndr")) val = 0x0000000F;   // System 7.5 Finder
+        else if (sel == fourCC("evnt")) val = 1;            // AppleEvents/HighLevelEvents
+        else if (sel == fourCC("font")) val = 1;            // TrueType/Outline fonts
+        else if (sel == fourCC("te  ")) val = 5;            // TextEdit 5
+        else if (sel == fourCC("scri")) val = 1;            // Roman Script Manager
         else err = -5551; // gestaltUndefSelectorErr
         if (out && err == 0) tb.mem_.write32(out, static_cast<uint32_t>(val));
         tb.retI16(err);
@@ -2845,10 +3120,10 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("SetResInfo", [](PPCToolbox& tb) {
         tb.vfs_.setResInfo(tb.argU32(0), tb.argI16(1), tb.mem_.readPString(tb.argU32(2)), &tb.mem_);
     });
-    reg("GetResource",    [](PPCToolbox& tb) { tb.retU32(tb.vfs_.loadResourceHandle(tb.mem_, tb.argU32(0), tb.argI16(1), false, tb.resLoadEnabled_)); });
-    reg("Get1Resource",   [](PPCToolbox& tb) { tb.retU32(tb.vfs_.loadResourceHandle(tb.mem_, tb.argU32(0), tb.argI16(1), true, tb.resLoadEnabled_)); });
-    reg("GetNamedResource",  [](PPCToolbox& tb) { tb.retU32(tb.vfs_.loadNamedResourceHandle(tb.mem_, tb.argU32(0), tb.mem_.readPString(tb.argU32(1)), false, tb.resLoadEnabled_)); });
-    reg("Get1NamedResource", [](PPCToolbox& tb) { tb.retU32(tb.vfs_.loadNamedResourceHandle(tb.mem_, tb.argU32(0), tb.mem_.readPString(tb.argU32(1)), true, tb.resLoadEnabled_)); });
+    reg("GetResource",    [](PPCToolbox& tb) { tb.sysResErrClear_ = false; tb.retU32(tb.vfs_.loadResourceHandle(tb.mem_, tb.argU32(0), tb.argI16(1), false, tb.resLoadEnabled_)); });
+    reg("Get1Resource",   [](PPCToolbox& tb) { tb.sysResErrClear_ = false; tb.retU32(tb.vfs_.loadResourceHandle(tb.mem_, tb.argU32(0), tb.argI16(1), true, tb.resLoadEnabled_)); });
+    reg("GetNamedResource",  [](PPCToolbox& tb) { tb.sysResErrClear_ = false; tb.retU32(tb.vfs_.loadNamedResourceHandle(tb.mem_, tb.argU32(0), tb.mem_.readPString(tb.argU32(1)), false, tb.resLoadEnabled_)); });
+    reg("Get1NamedResource", [](PPCToolbox& tb) { tb.sysResErrClear_ = false; tb.retU32(tb.vfs_.loadNamedResourceHandle(tb.mem_, tb.argU32(0), tb.mem_.readPString(tb.argU32(1)), true, tb.resLoadEnabled_)); });
     reg("CountResources", [](PPCToolbox& tb) { tb.retI16(tb.vfs_.countResources(tb.argU32(0), false)); });
     reg("Count1Resources",[](PPCToolbox& tb) { tb.retI16(tb.vfs_.countResources(tb.argU32(0), true)); });
     reg("GetIndResource", [](PPCToolbox& tb) { tb.retU32(tb.vfs_.getIndResourceHandle(tb.mem_, tb.argU32(0), tb.argI16(1), false, tb.resLoadEnabled_)); });
@@ -2864,10 +3139,26 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("GetResourceSizeOnDisk", [](PPCToolbox& tb) { tb.retI32(tb.vfs_.sizeResource(tb.mem_, tb.argU32(0))); });
     reg("SizeResource",   [](PPCToolbox& tb) { tb.retI32(tb.vfs_.sizeResource(tb.mem_, tb.argU32(0))); });
     reg("SetResLoad",     [](PPCToolbox& tb) { tb.resLoadEnabled_ = tb.argBool(0); });
-    reg("ResError",       [](PPCToolbox& tb) { tb.retI16(tb.vfs_.resError()); });
-    reg("UniqueID",       [](PPCToolbox& tb) { tb.retI16(tb.vfs_.uniqueID(tb.argU32(0), false)); });
-    reg("Unique1ID",      [](PPCToolbox& tb) { tb.retI16(tb.vfs_.uniqueID(tb.argU32(0), true)); });
-    reg("GetString",      [](PPCToolbox& tb) { tb.retU32(tb.vfs_.loadResourceHandle(tb.mem_, fourCC("STR "), tb.argI16(0), false, true)); });
+    reg("ResError",       [](PPCToolbox& tb) {
+        tb.retI16(tb.sysResErrClear_ ? 0 : tb.vfs_.resError());
+    });
+    reg("UniqueID",       [](PPCToolbox& tb) { tb.sysResErrClear_ = false; tb.retI16(tb.vfs_.uniqueID(tb.argU32(0), false)); });
+    reg("Unique1ID",      [](PPCToolbox& tb) { tb.sysResErrClear_ = false; tb.retI16(tb.vfs_.uniqueID(tb.argU32(0), true)); });
+    reg("GetString",      [](PPCToolbox& tb) {
+        int16_t id = tb.argI16(0);
+        tb.sysResErrClear_ = false;
+        uint32_t h = tb.vfs_.loadResourceHandle(tb.mem_, fourCC("STR "), id, false, true);
+        if (!h && id == -16096) { // Classic Mac System 7 Owner Name ('STR ' -16096)
+            if (!tb.sysOwnerNameHandle_) {
+                const std::string owner = "ClassicMac User";
+                tb.sysOwnerNameHandle_ = tb.mem_.newHandle(static_cast<uint32_t>(owner.size() + 2u), true);
+                if (tb.sysOwnerNameHandle_) tb.mem_.writePString(tb.mem_.derefHandle(tb.sysOwnerNameHandle_), owner);
+            }
+            h = tb.sysOwnerNameHandle_;
+            tb.sysResErrClear_ = true;
+        }
+        tb.retU32(h);
+    });
     reg("GetIndString",   [](PPCToolbox& tb) {
         uint32_t outStr = tb.argU32(0); int16_t listID = tb.argI16(1), idx = tb.argI16(2);
         std::string found;
@@ -2881,6 +3172,17 @@ void PPCToolbox::registerInterfaceLibHandlers() {
                     if (i == idx) { found.assign(reinterpret_cast<const char*>(e->data.data() + pos), sl); break; }
                     pos += sl;
                 }
+            }
+        }
+        // System 7 machine name resource (kMachineNameStrID = -16395)
+        if (found.empty() && listID == -16395) {
+            switch (idx) {
+                case 65:  found = "Power Macintosh 8100/80"; break;
+                case 67:  found = "Power Macintosh 6100/60"; break;
+                case 75:  found = "Power Macintosh 7100/66"; break;
+                case 68:  found = "Power Macintosh 8500";    break;
+                case 512: found = "Power Macintosh 9500";    break;
+                default:  found = "Power Macintosh";         break;
             }
         }
         if (outStr) tb.mem_.writePString(outStr, found);
@@ -3098,20 +3400,35 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("GetDialogItemText", [](PPCToolbox& tb) {
         uint32_t h = tb.argU32(0), out = tb.argU32(1);
         std::string txt;
-        for (const auto& d : tb.dialogs_) {
-            for (const auto& it : d.items) {
-                if (it.handle == h) { txt = it.text; break; }
+        if (h) {
+            bool matched = false;
+            for (const auto& d : tb.dialogs_) {
+                for (const auto& it : d.items) {
+                    if (it.handle == h) { txt = it.text; matched = true; break; }
+                }
+                if (matched) break;
+            }
+            if (!matched) {
+                uint32_t sz = tb.mem_.getHandleSize(h), p = tb.mem_.derefHandle(h);
+                if (p && sz > 0u && sz <= 255u) {
+                    txt.resize(sz);
+                    tb.mem_.readBytes(p, &txt[0], sz);
+                }
             }
         }
         if (out) tb.mem_.writePString(out, txt);
     });
     reg("SetDialogItemText", [](PPCToolbox& tb) {
         uint32_t h = tb.argU32(0); std::string txt = tb.mem_.readPString(tb.argU32(1));
+        if (!h) return;
         for (auto& d : tb.dialogs_) {
             for (auto& it : d.items) {
                 if (it.handle == h) { it.text = txt; break; }
             }
         }
+        tb.mem_.setHandleSize(h, static_cast<uint32_t>(txt.size()));
+        uint32_t p = tb.mem_.derefHandle(h);
+        if (p && !txt.empty()) tb.mem_.writeBytes(p, txt.data(), static_cast<uint32_t>(txt.size()));
     });
     reg("SelectDialogItemText", [](PPCToolbox&) {});
 
@@ -3302,12 +3619,19 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     });
     reg("PBAllocateSync", [](PPCToolbox& tb) {
         uint32_t pb = tb.argU32(0);
+        int16_t err = 0;
         if (pb) {
-            uint32_t req = tb.mem_.read32(pb + 36u);
-            tb.mem_.write32(pb + 40u, req); // ioActCount = req
-            tb.mem_.write16(pb + 16u, 0u);
+            int16_t  refNum = static_cast<int16_t>(tb.mem_.read16(pb + 24u));
+            uint32_t req    = tb.mem_.read32(pb + 36u);
+            uint32_t curEof = 0u;
+            if (refNum > 0 && tb.vfs_.getEOF(refNum, curEof) == 0) {
+                uint32_t newEof = curEof + req;
+                err = tb.vfs_.setEOF(refNum, newEof);
+            }
+            tb.mem_.write32(pb + 40u, err == 0 ? req : 0u); // ioActCount
+            tb.mem_.write16(pb + 16u, static_cast<uint16_t>(err));
         }
-        tb.retI16(0);
+        tb.retI16(err);
     });
     reg("PBAllocContigSync", handlerTable_["PBAllocateSync"]);
     // Standard File dialogs (return cancelled cleanly so headless apps never stall)
@@ -3315,7 +3639,21 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("SFGetFile",       [](PPCToolbox& tb) { if (tb.argU32(6)) tb.mem_.write8(tb.argU32(6), 0u); });
     reg("SFPutFile",       [](PPCToolbox& tb) { if (tb.argU32(4)) tb.mem_.write8(tb.argU32(4), 0u); });
     reg("SFPGetFile",      [](PPCToolbox& tb) { if (tb.argU32(6)) tb.mem_.write8(tb.argU32(6), 0u); });
-    reg("SFPPutFile",      [](PPCToolbox& tb) { if (tb.argU32(4)) tb.mem_.write8(tb.argU32(4), 0u); });
+    reg("SFPPutFile",      [](PPCToolbox& tb) {
+        // SFPPutFile(where, prompt, origName, dlgHook, reply, dlgID, filterProc)
+        uint32_t origNamePtr = tb.argU32(2);
+        uint32_t replyPtr    = tb.argU32(4);
+        if (replyPtr) {
+            std::string fname = origNamePtr ? tb.mem_.readPString(origNamePtr) : "";
+            if (fname.empty()) fname = "SpeedoTest";
+            tb.mem_.write8(replyPtr + 0u, 1u); // good = true
+            tb.mem_.write8(replyPtr + 1u, 0u); // copy = false
+            tb.mem_.write32(replyPtr + 2u, fourCC("TEXT"));
+            tb.mem_.write16(replyPtr + 6u, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+            tb.mem_.write16(replyPtr + 8u, 0u);
+            tb.mem_.writePString(replyPtr + 10u, fname, 63);
+        }
+    });
     // AppleEvents extra helpers + HFS WDs / HOpen / HCreate / HDelete / HGetFInfo / PB* / MIDI / MACE
     reg("AECountItems",      [](PPCToolbox& tb) { if (tb.argU32(1)) tb.mem_.write32(tb.argU32(1), 0u); tb.retI16(0); });
     reg("AEGetNthPtr",       [](PPCToolbox& tb) { tb.retI16(-1701); });
@@ -3418,19 +3756,42 @@ void PPCToolbox::registerInterfaceLibHandlers() {
     reg("MIDIAddPort",    [](PPCToolbox& tb) { tb.retI16(-250); });
     reg("MIDIRemovePort", [](PPCToolbox&) {});
     reg("Exp1to3", [](PPCToolbox& tb) {
-        // MACE 3:1 expansion: write silent 0x80 PCM bytes cleanly into dstBuffer
-        uint32_t dst = tb.argU32(1), cnt = tb.argU32(2);
-        if (dst && cnt > 0u) {
-            uint32_t outBytes = cnt * 6u;
-            for (uint32_t i = 0; i < outBytes; ++i) tb.mem_.write8(dst + i, 0x80u);
-        }
+        uint32_t src = tb.argU32(0), dst = tb.argU32(1), cnt = tb.argU32(2);
+        uint32_t inStPtr = tb.argU32(3), outStPtr = tb.argU32(4);
+        uint32_t numCh = std::max<uint32_t>(1u, tb.argU32(5)), whichCh = tb.argU32(6);
+        if (!src || !dst || cnt == 0u || cnt > 1024u * 1024u) return;
+        uint64_t inBytes = static_cast<uint64_t>(cnt) * 2u * numCh;
+        uint64_t outBytes = static_cast<uint64_t>(cnt) * 6u;
+        if (inBytes > 4u * 1024u * 1024u || outBytes > 4u * 1024u * 1024u) return;
+        std::vector<uint8_t> inBuf(static_cast<size_t>(inBytes));
+        std::vector<uint8_t> outBuf(static_cast<size_t>(outBytes), 0x80u);
+        tb.mem_.readBytes(src, inBuf.data(), static_cast<uint32_t>(inBytes));
+        uint8_t inSt[MacAudio::MACE_STATE_BLOCK_SIZE]{}, outSt[MacAudio::MACE_STATE_BLOCK_SIZE]{};
+        if (inStPtr) tb.mem_.readBytes(inStPtr, inSt, sizeof(inSt));
+        MacAudio::exp1to3(inBuf.data(), outBuf.data(), cnt,
+                          inStPtr ? inSt : nullptr, outStPtr ? outSt : nullptr,
+                          numCh, whichCh);
+        tb.mem_.writeBytes(dst, outBuf.data(), static_cast<uint32_t>(outBytes));
+        if (outStPtr) tb.mem_.writeBytes(outStPtr, outSt, sizeof(outSt));
     });
     reg("Exp1to6", [](PPCToolbox& tb) {
-        uint32_t dst = tb.argU32(1), cnt = tb.argU32(2);
-        if (dst && cnt > 0u) {
-            uint32_t outBytes = cnt * 6u;
-            for (uint32_t i = 0; i < outBytes; ++i) tb.mem_.write8(dst + i, 0x80u);
-        }
+        uint32_t src = tb.argU32(0), dst = tb.argU32(1), cnt = tb.argU32(2);
+        uint32_t inStPtr = tb.argU32(3), outStPtr = tb.argU32(4);
+        uint32_t numCh = std::max<uint32_t>(1u, tb.argU32(5)), whichCh = tb.argU32(6);
+        if (!src || !dst || cnt == 0u || cnt > 1024u * 1024u) return;
+        uint64_t inBytes = static_cast<uint64_t>(cnt) * numCh;
+        uint64_t outBytes = static_cast<uint64_t>(cnt) * 6u;
+        if (inBytes > 4u * 1024u * 1024u || outBytes > 4u * 1024u * 1024u) return;
+        std::vector<uint8_t> inBuf(static_cast<size_t>(inBytes));
+        std::vector<uint8_t> outBuf(static_cast<size_t>(outBytes), 0x80u);
+        tb.mem_.readBytes(src, inBuf.data(), static_cast<uint32_t>(inBytes));
+        uint8_t inSt[MacAudio::MACE_STATE_BLOCK_SIZE]{}, outSt[MacAudio::MACE_STATE_BLOCK_SIZE]{};
+        if (inStPtr) tb.mem_.readBytes(inStPtr, inSt, sizeof(inSt));
+        MacAudio::exp1to6(inBuf.data(), outBuf.data(), cnt,
+                          inStPtr ? inSt : nullptr, outStPtr ? outSt : nullptr,
+                          numCh, whichCh);
+        tb.mem_.writeBytes(dst, outBuf.data(), static_cast<uint32_t>(outBytes));
+        if (outStPtr) tb.mem_.writeBytes(outStPtr, outSt, sizeof(outSt));
     });
 
     // ---- Sound Manager (backed by MacAudio!) ----
@@ -4400,7 +4761,7 @@ void PPCToolbox::registerMixedModeHandlers() {
     });
     reg("NewFatRoutineDescriptor", [](PPCToolbox& tb) {
         // NewFatRoutineDescriptor(m68kProc, ppcProc, procInfo, isa)
-        tb.retU32(tb.createRoutineDescriptor(tb.argU32(1), tb.argU32(2), 1u));
+        tb.retU32(tb.createFatRoutineDescriptor(tb.argU32(0), tb.argU32(1), tb.argU32(2)));
     });
     reg("DisposeRoutineDescriptor", [](PPCToolbox& tb) {
         uint32_t rd = tb.argU32(0);
@@ -4408,12 +4769,23 @@ void PPCToolbox::registerMixedModeHandlers() {
     });
     reg("CallUniversalProc", [](PPCToolbox& tb) {
         uint32_t upp = tb.argU32(0);
-        uint32_t tvec = tb.resolveUPPToTVector(upp);
-        if (!tvec) { tb.retU32(0u); return; }
-        // Forward args starting at slot 2 (r5..r10 + stack slots 8..9) into callee's r3..r10
+        uint32_t procInfo = tb.argU32(1);
+        // Forward args starting at slot 2 (r5..r10 + stack slots 8..9)
         uint32_t fwdArgs[8];
         for (uint32_t i = 0; i < 8u; ++i) fwdArgs[i] = tb.argU32(2u + i);
-        tb.retU32(tb.cpu_.callTVector(tvec, fwdArgs, 8u));
+
+        uint32_t tvec = tb.resolveUPPToTVector(upp);
+        if (tvec) {
+            tb.retU32(tb.cpu_.callTVector(tvec, fwdArgs, 8u));
+            return;
+        }
+        // Fallback: Mixed Mode PPC -> 68k callback bridge (e.g. Wolfenstein 3D's 68k MDRV #11 synth!)
+        uint32_t proc68k = 0u, effProcInfo = procInfo;
+        if (tb.m68kCallBridge_ && tb.resolveUPPToM68k(upp, procInfo, proc68k, effProcInfo)) {
+            tb.retU32(tb.m68kCallBridge_(proc68k, effProcInfo, fwdArgs, 8));
+            return;
+        }
+        tb.retU32(0u);
     });
     reg("CallOSTrapUniversalProc", handlerTable_["CallUniversalProc"]);
 

@@ -12,6 +12,14 @@
 #include <intrin.h>
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define PPC_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define PPC_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define PPC_LIKELY(x)   (x)
+#define PPC_UNLIKELY(x) (x)
+#endif
+
 namespace mac {
 
 namespace {
@@ -124,7 +132,7 @@ inline double roundNearestEven(double v) {
 
 inline uint64_t readMem64(const Memory& mem, const uint8_t* ram, uint32_t ea) {
     uint32_t a = ea & 0x00FFFFFFu;
-    if (__builtin_expect(a < RAM_SIZE + ROM_SIZE - 7u, 1)) {
+    if (PPC_LIKELY(a < RAM_SIZE + ROM_SIZE - 7u)) {
         uint64_t raw;
         std::memcpy(&raw, ram + a, 8);
         return be64ToHost(raw);
@@ -136,7 +144,7 @@ inline uint64_t readMem64(const Memory& mem, const uint8_t* ram, uint32_t ea) {
 
 inline void writeMem64(Memory& mem, uint8_t* ram, uint32_t ea, uint64_t val) {
     uint32_t a = ea & 0x00FFFFFFu;
-    if (__builtin_expect(a < RAM_SIZE - 7u, 1)) {
+    if (PPC_LIKELY(a < RAM_SIZE - 7u)) {
         uint64_t raw = be64ToHost(val);
         std::memcpy(ram + a, &raw, 8);
         return;
@@ -1143,7 +1151,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
     uint32_t insn = 0;
     uint32_t tPos = this->tracePos;
 
-    if (__builtin_expect((curPc & 3u) != 0u, 0)) {
+    if (PPC_UNLIKELY((curPc & 3u) != 0u)) {
         raiseFault("PowerPC unaligned PC", curPc, 0);
         return 0u;
     }
@@ -1151,12 +1159,12 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
     // Fast inline RAM read/write helpers inside runLoop
     auto fastRead8 = [&](uint32_t ea) -> uint8_t {
         uint32_t a = ea & 0x00FFFFFFu;
-        if (__builtin_expect(a < RAM_SIZE + ROM_SIZE, 1)) return ram[a];
+        if (PPC_LIKELY(a < RAM_SIZE + ROM_SIZE)) return ram[a];
         return mem_.read8(ea);
     };
     auto fastRead16 = [&](uint32_t ea) -> uint16_t {
         uint32_t a = ea & 0x00FFFFFFu;
-        if (__builtin_expect(a < RAM_SIZE + ROM_SIZE - 1u, 1)) {
+        if (PPC_LIKELY(a < RAM_SIZE + ROM_SIZE - 1u)) {
             uint16_t v;
             std::memcpy(&v, ram + a, 2);
             return be16ToHost(v);
@@ -1165,7 +1173,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
     };
     auto fastRead32 = [&](uint32_t ea) -> uint32_t {
         uint32_t a = ea & 0x00FFFFFFu;
-        if (__builtin_expect(a < RAM_SIZE + ROM_SIZE - 3u, 1)) {
+        if (PPC_LIKELY(a < RAM_SIZE + ROM_SIZE - 3u)) {
             uint32_t v;
             std::memcpy(&v, ram + a, 4);
             return be32ToHost(v);
@@ -1174,12 +1182,12 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
     };
     auto fastWrite8 = [&](uint32_t ea, uint8_t val) {
         uint32_t a = ea & 0x00FFFFFFu;
-        if (__builtin_expect(a < RAM_SIZE, 1)) { ram[a] = val; return; }
+        if (PPC_LIKELY(a < RAM_SIZE)) { ram[a] = val; return; }
         mem_.write8(ea, val);
     };
     auto fastWrite16 = [&](uint32_t ea, uint16_t val) {
         uint32_t a = ea & 0x00FFFFFFu;
-        if (__builtin_expect(a < RAM_SIZE - 1u, 1)) {
+        if (PPC_LIKELY(a < RAM_SIZE - 1u)) {
             uint16_t be = be16ToHost(val);
             std::memcpy(ram + a, &be, 2);
             return;
@@ -1188,7 +1196,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
     };
     auto fastWrite32 = [&](uint32_t ea, uint32_t val) {
         uint32_t a = ea & 0x00FFFFFFu;
-        if (__builtin_expect(a < RAM_SIZE - 3u, 1)) {
+        if (PPC_LIKELY(a < RAM_SIZE - 3u)) {
             uint32_t be = be32ToHost(val);
             std::memcpy(ram + a, &be, 4);
             return;
@@ -1210,11 +1218,11 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
     };
 #define PPC_DISPATCH_NEXT()                                                   \
     do {                                                                      \
-        if (__builtin_expect(remaining == 0u, 0)) goto loop_done;             \
+        if (PPC_UNLIKELY(remaining == 0u)) goto loop_done;                    \
         if constexpr (CheckStopPc) {                                          \
-            if (__builtin_expect(curPc == stopPc, 0)) goto loop_done;         \
+            if (PPC_UNLIKELY(curPc == stopPc)) goto loop_done;                \
         }                                                                     \
-        if (__builtin_expect(curPc >= RAM_SIZE + ROM_SIZE - 3u, 0)) {         \
+        if (PPC_UNLIKELY(curPc >= RAM_SIZE + ROM_SIZE - 3u)) {                \
             curPc &= 0x00FFFFFFu;                                             \
             if (curPc >= RAM_SIZE + ROM_SIZE - 3u) goto fetch_fault;          \
         }                                                                     \
@@ -1264,7 +1272,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
         uint32_t rA = (insn >> 16) & 31u;
         uint32_t simm = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(insn)));
         execTrap(to, g[rA], simm, curPc - 4u);
-        if (__builtin_expect(halted, 0)) goto loop_done;
+        if (PPC_UNLIKELY(halted)) goto loop_done;
         PPC_BREAK();
     }
 
@@ -1386,7 +1394,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
         curCtr = this->ctr;
         curXer = this->xer;
         tPos   = this->tracePos;
-        if (__builtin_expect(halted || yieldRequested, 0)) goto loop_done;
+        if (PPC_UNLIKELY(halted || yieldRequested)) goto loop_done;
         PPC_BREAK();
     }
 
@@ -1402,7 +1410,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
     // ---- Op 19: bclr / bcctr / CR logical ----
     PPC_CASE(19): {
         uint32_t xo = (insn >> 1) & 0x3FFu;
-        if (__builtin_expect(xo == 16u, 1)) { // bclr / blr
+        if (PPC_LIKELY(xo == 16u)) { // bclr / blr
             uint32_t bo = (insn >> 21) & 31u;
             uint32_t bi = (insn >> 16) & 31u;
             uint32_t target = curLr & ~3u;
@@ -1420,7 +1428,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
             PPC_BREAK();
         } else {
             execOp19Cold(insn, curPc, curCr, curLr, curCtr);
-            if (__builtin_expect(halted, 0)) goto loop_done;
+            if (PPC_UNLIKELY(halted)) goto loop_done;
         }
         PPC_BREAK();
     }
@@ -1530,8 +1538,74 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
+            case 10: { // addc (11.4% of Wolf3D 3D wall-scaler!)
+                uint64_t sum = uint64_t(g[rA]) + uint64_t(g[rB]);
+                uint32_t res = static_cast<uint32_t>(sum);
+                g[rD] = res;
+                setXerCarry(curXer, sum > 0xFFFFFFFFULL);
+                if (insn & 1u) updateCR0(curCr, res, curXer);
+                PPC_BREAK();
+            }
+            case 138: { // adde (11.4% of Wolf3D 3D wall-scaler!)
+                uint64_t sum = uint64_t(g[rA]) + uint64_t(g[rB]) + uint64_t((curXer >> 29) & 1u);
+                uint32_t res = static_cast<uint32_t>(sum);
+                g[rD] = res;
+                setXerCarry(curXer, sum > 0xFFFFFFFFULL);
+                if (insn & 1u) updateCR0(curCr, res, curXer);
+                PPC_BREAK();
+            }
             case 40: { // subf (rB - rA)
                 uint32_t res = g[rB] - g[rA];
+                g[rD] = res;
+                if (insn & 1u) updateCR0(curCr, res, curXer);
+                PPC_BREAK();
+            }
+            case 8: { // subfc
+                uint64_t sum = uint64_t(~g[rA]) + uint64_t(g[rB]) + 1ULL;
+                uint32_t res = static_cast<uint32_t>(sum);
+                g[rD] = res;
+                setXerCarry(curXer, sum > 0xFFFFFFFFULL);
+                if (insn & 1u) updateCR0(curCr, res, curXer);
+                PPC_BREAK();
+            }
+            case 136: { // subfe
+                uint64_t sum = uint64_t(~g[rA]) + uint64_t(g[rB]) + uint64_t((curXer >> 29) & 1u);
+                uint32_t res = static_cast<uint32_t>(sum);
+                g[rD] = res;
+                setXerCarry(curXer, sum > 0xFFFFFFFFULL);
+                if (insn & 1u) updateCR0(curCr, res, curXer);
+                PPC_BREAK();
+            }
+            case 202: { // addze
+                uint64_t sum = uint64_t(g[rA]) + uint64_t((curXer >> 29) & 1u);
+                uint32_t res = static_cast<uint32_t>(sum);
+                g[rD] = res;
+                setXerCarry(curXer, sum > 0xFFFFFFFFULL);
+                if (insn & 1u) updateCR0(curCr, res, curXer);
+                PPC_BREAK();
+            }
+            case 104: { // neg
+                uint32_t res = 0u - g[rA];
+                g[rD] = res;
+                if (insn & 1u) updateCR0(curCr, res, curXer);
+                PPC_BREAK();
+            }
+            case 235: { // mullw
+                uint32_t res = static_cast<uint32_t>(static_cast<int32_t>(g[rA]) * static_cast<int32_t>(g[rB]));
+                g[rD] = res;
+                if (insn & 1u) updateCR0(curCr, res, curXer);
+                PPC_BREAK();
+            }
+            case 75: { // mulhw
+                int64_t p = int64_t(int32_t(g[rA])) * int64_t(int32_t(g[rB]));
+                uint32_t res = static_cast<uint32_t>(static_cast<uint64_t>(p) >> 32);
+                g[rD] = res;
+                if (insn & 1u) updateCR0(curCr, res, curXer);
+                PPC_BREAK();
+            }
+            case 11: { // mulhwu
+                uint64_t p = uint64_t(g[rA]) * uint64_t(g[rB]);
+                uint32_t res = static_cast<uint32_t>(p >> 32);
                 g[rD] = res;
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
@@ -1550,6 +1624,18 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
             }
             case 316: { // xor
                 uint32_t res = g[rD] ^ g[rB];
+                g[rA] = res;
+                if (insn & 1u) updateCR0(curCr, res, curXer);
+                PPC_BREAK();
+            }
+            case 922: { // extsh
+                uint32_t res = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(g[rD])));
+                g[rA] = res;
+                if (insn & 1u) updateCR0(curCr, res, curXer);
+                PPC_BREAK();
+            }
+            case 954: { // extsb
+                uint32_t res = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(g[rD])));
                 g[rA] = res;
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
@@ -1583,6 +1669,41 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
+            case 824: { // srawi
+                int32_t s = static_cast<int32_t>(g[rD]);
+                uint32_t sh = rB;
+                uint32_t res;
+                bool ca = false;
+                if (sh == 0u) {
+                    res = g[rD];
+                } else {
+                    res = static_cast<uint32_t>(s >> sh);
+                    if (s < 0 && (g[rD] & ((1u << sh) - 1u)) != 0u) ca = true;
+                }
+                g[rA] = res;
+                setXerCarry(curXer, ca);
+                if (insn & 1u) updateCR0(curCr, res, curXer);
+                PPC_BREAK();
+            }
+            case 792: { // sraw
+                int32_t s = static_cast<int32_t>(g[rD]);
+                uint32_t sh = g[rB] & 0x3Fu;
+                uint32_t res;
+                bool ca = false;
+                if (sh == 0u) {
+                    res = g[rD];
+                } else if (sh < 32u) {
+                    res = static_cast<uint32_t>(s >> sh);
+                    if (s < 0 && (g[rD] & ((1u << sh) - 1u)) != 0u) ca = true;
+                } else {
+                    res = (s < 0) ? 0xFFFFFFFFu : 0u;
+                    ca = (s < 0);
+                }
+                g[rA] = res;
+                setXerCarry(curXer, ca);
+                if (insn & 1u) updateCR0(curCr, res, curXer);
+                PPC_BREAK();
+            }
             case 23: { // lwzx
                 uint32_t ea = (rA ? g[rA] : 0u) + g[rB];
                 g[rD] = fastRead32(ea);
@@ -1603,6 +1724,21 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 fastWrite8(ea, static_cast<uint8_t>(g[rD]));
                 PPC_BREAK();
             }
+            case 279: { // lhzx
+                uint32_t ea = (rA ? g[rA] : 0u) + g[rB];
+                g[rD] = fastRead16(ea);
+                PPC_BREAK();
+            }
+            case 343: { // lhax
+                uint32_t ea = (rA ? g[rA] : 0u) + g[rB];
+                g[rD] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(fastRead16(ea))));
+                PPC_BREAK();
+            }
+            case 407: { // sthx
+                uint32_t ea = (rA ? g[rA] : 0u) + g[rB];
+                fastWrite16(ea, static_cast<uint16_t>(g[rD]));
+                PPC_BREAK();
+            }
             case 339: { // mfspr (fast path for LR/CTR/XER)
                 uint32_t spr = rA | (rB << 5);
                 if (spr == 8u)      g[rD] = curLr;
@@ -1610,7 +1746,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 else if (spr == 1u) g[rD] = curXer;
                 else {
                     execOp31Cold(insn, curPc, curCr, curLr, curCtr, curXer, batchStart - remaining);
-                    if (__builtin_expect(halted, 0)) goto loop_done;
+                    if (PPC_UNLIKELY(halted)) goto loop_done;
                 }
                 PPC_BREAK();
             }
@@ -1621,13 +1757,13 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 else if (spr == 1u) curXer = g[rD];
                 else {
                     execOp31Cold(insn, curPc, curCr, curLr, curCtr, curXer, batchStart - remaining);
-                    if (__builtin_expect(halted, 0)) goto loop_done;
+                    if (PPC_UNLIKELY(halted)) goto loop_done;
                 }
                 PPC_BREAK();
             }
             default:
                 execOp31Cold(insn, curPc, curCr, curLr, curCtr, curXer, batchStart - remaining);
-                if (__builtin_expect(halted, 0)) goto loop_done;
+                if (PPC_UNLIKELY(halted)) goto loop_done;
                 break;
         }
         PPC_BREAK();
@@ -1850,31 +1986,50 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
         PPC_BREAK();
     }
 
-    // ---- Op 59: Single-Precision FP Arithmetic ----
+    // ---- Op 59: Single-Precision FP Arithmetic (inline hot ops) ----
     PPC_CASE(59): {
-        this->pc = curPc - 4u;
-        execFloatSingle(insn, curCr);
-        if (__builtin_expect(halted, 0)) goto loop_done;
-        PPC_BREAK();
-    }
-
-    // ---- Op 63: Double-Precision FP Arithmetic (inline fmadd/fadd/fsub/fmul/fdiv) ----
-    PPC_CASE(63): {
-        uint32_t xo5 = (insn >> 1) & 31u;
-        if (__builtin_expect((insn & 1u) == 0u, 1)) {
+        if (PPC_LIKELY((insn & 1u) == 0u)) {
+            uint32_t xo5 = (insn >> 1) & 31u;
             uint32_t frD = (insn >> 21) & 31u;
             uint32_t frA = (insn >> 16) & 31u;
             uint32_t frB = (insn >> 11) & 31u;
             uint32_t frC = (insn >> 6)  & 31u;
-            if (xo5 == 29u)      { f[frD] = f[frA] * f[frC] + f[frB]; PPC_BREAK(); }
-            else if (xo5 == 21u) { f[frD] = f[frA] + f[frB]; PPC_BREAK(); }
-            else if (xo5 == 20u) { f[frD] = f[frA] - f[frB]; PPC_BREAK(); }
-            else if (xo5 == 25u) { f[frD] = f[frA] * f[frC]; PPC_BREAK(); }
-            else if (xo5 == 18u) { f[frD] = f[frA] / f[frB]; PPC_BREAK(); }
+            if (xo5 == 29u)      { f[frD] = static_cast<double>(static_cast<float>(f[frA] * f[frC] + f[frB])); PPC_BREAK(); }
+            else if (xo5 == 21u) { f[frD] = static_cast<double>(static_cast<float>(f[frA] + f[frB])); PPC_BREAK(); }
+            else if (xo5 == 20u) { f[frD] = static_cast<double>(static_cast<float>(f[frA] - f[frB])); PPC_BREAK(); }
+            else if (xo5 == 25u) { f[frD] = static_cast<double>(static_cast<float>(f[frA] * f[frC])); PPC_BREAK(); }
+            else if (xo5 == 18u) { f[frD] = static_cast<double>(static_cast<float>(f[frA] / f[frB])); PPC_BREAK(); }
+        }
+        this->pc = curPc - 4u;
+        execFloatSingle(insn, curCr);
+        if (PPC_UNLIKELY(halted)) goto loop_done;
+        PPC_BREAK();
+    }
+
+    // ---- Op 63: Double-Precision FP Arithmetic (inline hot ops) ----
+    PPC_CASE(63): {
+        if (PPC_LIKELY((insn & 1u) == 0u)) {
+            uint32_t xo10 = (insn >> 1) & 0x3FFu;
+            uint32_t xo5  = xo10 & 31u;
+            uint32_t frD  = (insn >> 21) & 31u;
+            uint32_t frA  = (insn >> 16) & 31u;
+            uint32_t frB  = (insn >> 11) & 31u;
+            uint32_t frC  = (insn >> 6)  & 31u;
+            if (xo5 == 29u)       { f[frD] = f[frA] * f[frC] + f[frB]; PPC_BREAK(); }
+            else if (xo5 == 28u)  { f[frD] = f[frA] * f[frC] - f[frB]; PPC_BREAK(); }
+            else if (xo5 == 21u)  { f[frD] = f[frA] + f[frB]; PPC_BREAK(); }
+            else if (xo5 == 20u)  { f[frD] = f[frA] - f[frB]; PPC_BREAK(); }
+            else if (xo5 == 25u)  { f[frD] = f[frA] * f[frC]; PPC_BREAK(); }
+            else if (xo5 == 18u)  { f[frD] = f[frA] / f[frB]; PPC_BREAK(); }
+            else if (xo5 == 31u)  { f[frD] = -(f[frA] * f[frC] + f[frB]); PPC_BREAK(); }
+            else if (xo5 == 30u)  { f[frD] = -(f[frA] * f[frC] - f[frB]); PPC_BREAK(); }
+            else if (xo10 == 72u) { f[frD] = f[frB]; PPC_BREAK(); }
+            else if (xo10 == 40u) { setFprBits(frD, fprBits(frB) ^ 0x8000000000000000ULL); PPC_BREAK(); }
+            else if (xo10 == 264u){ setFprBits(frD, fprBits(frB) & 0x7FFFFFFFFFFFFFFFULL); PPC_BREAK(); }
         }
         this->pc = curPc - 4u;
         execFloatDouble(insn, curCr);
-        if (__builtin_expect(halted, 0)) goto loop_done;
+        if (PPC_UNLIKELY(halted)) goto loop_done;
         PPC_BREAK();
     }
 

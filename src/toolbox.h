@@ -16,6 +16,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mac {
@@ -204,6 +205,13 @@ public:
     // Callback when an app calls _ExitToShell
     std::function<void()> onExitToShell;
 
+    // Mixed Mode PPC <-> 68k bridge support (allows PPC apps like Wolfenstein 3D to invoke
+    // 68k sound drivers / callbacks such as MDRV #11 and pump 68k double-buffer audio per frame!)
+    void prepareForMixedModeBridge(const ResourceFork& rsrc, const MountedVolume* volume = nullptr);
+    uint32_t call68kMixedMode(uint32_t proc68k, uint32_t procInfo, const uint32_t* args, int nargs);
+    void pumpMixedModeFrame();
+    std::function<bool(uint32_t rdAddr, const uint32_t* args, uint32_t argCount, uint32_t& outResult)> onInvokePPCDescriptor;
+
     // Host OS clipboard bridge callbacks (wired to SDL_GetClipboardText / SDL_SetClipboardText)
     std::function<std::string()> onGetClipboard;
     std::function<void(const std::string&)> onSetClipboard;
@@ -245,6 +253,7 @@ private:
     bool force640x480_ = false;
     bool colorQD640Active_ = false;
     int consecutiveNullEvents_ = 0;
+    int consecutiveTickPolls_ = 0;
     bool idleYieldFrame_ = false;
     bool beepPending_ = false;
     uint32_t ticks_ = 0;
@@ -291,10 +300,36 @@ private:
     uint32_t loadSegFinishTramp_ = 0;
     uint32_t cdefFinishTramp_ = 0;
     uint32_t dbBackFinishTramp_ = 0;
+    uint32_t userItemFinishTramp_ = 0;
+    uint32_t mdefFinishTramp_ = 0;
+    uint32_t mixedModeFinishTramp_ = 0;
+    bool mixedModeActive_ = false;
     int cdefDepth_ = 0;
     bool cdefReturned_ = false;
     int dbBackDepth_ = 0;
     bool dbBackReturned_ = false;
+    int userItemDepth_ = 0;
+    bool userItemReturned_ = false;
+    int mdefDepth_ = 0;
+    bool mdefReturned_ = false;
+    int mixedModeDepth_ = 0;
+    bool mixedModeReturned_ = false;
+    std::unordered_set<uint32_t> classicGrafPorts_;
+    struct MenuTrackState {
+        bool active = false;
+        size_t menuIdx = 0;
+        uint32_t menuHandle = 0;
+        uint32_t mdefProc = 0;
+        int16_t menuID = 0;
+        int16_t chosenItem = 0;
+        MacRect menuRect{};
+        uint32_t rectRamAddr = 0;
+        uint32_t itemRamAddr = 0;
+        bool hasSavedPixels = false;
+        MacRect savedRect{};
+        std::vector<uint8_t> savedVram;
+    };
+    MenuTrackState menuTrack_{};
     struct DoubleBufferStream {
         bool active = false;
         uint32_t chan = 0;
@@ -307,6 +342,7 @@ private:
         int nextBuf = 0;
     };
     DoubleBufferStream dbStream_{};
+    uint32_t soundDriverAsyncPB_ = 0;
     struct PendingLoadSeg {
         bool active = false;
         int16_t segID = 0;
@@ -370,6 +406,9 @@ private:
     static uint32_t romTrampolineForTrap(uint16_t fullOp);
     void dispatchSoundCommand(uint32_t chan, uint32_t cmdPtr);
     void invokeDoubleBackProc(uint32_t procAddr, uint32_t chan, uint32_t dbPtr);
+    void callUserItemProc(uint32_t procAddr, uint32_t dlgPtr, int16_t itemNo);
+    void callMenuDefProc(uint32_t procAddr, int16_t msg, uint32_t menuH,
+                         uint32_t rectPtr, uint32_t hitPt, uint32_t whichItemPtr);
     void pumpDoubleBufferAudio();
 
     // Helper to convert QuickDraw Region handle -> bounding MacRect

@@ -7,6 +7,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 #include <GL/gl.h>
@@ -402,6 +405,8 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
 }
 
 ClassicMacApp::~ClassicMacApp() {
+    tb_.setAudio(nullptr);
+    desktop_.ppcToolbox().setAudio(nullptr);
     audio_.shutdown();
     shutdownGL();
     if (glContext_) {
@@ -537,8 +542,9 @@ void ClassicMacApp::uploadFramebufferTexture(bool useLinear) {
         }
     }
 
+    uint64_t totalCpuInsns = cpu_.totalInstructions + desktop_.ppcCpu().totalInstructions;
     bool cpuDirectRamChanged = (!indexedMode && desktop_.isRunning68kApp() &&
-                                cpu_.totalInstructions != lastUploadedCpuInsns_);
+                                totalCpuInsns != lastUploadedCpuInsns_);
     bool needUpload = texDirty_ || mem_.displayDirty() ||
                       sw != texW_ || sh != texH_ ||
                       colorMode != lastUploadedColor_ ||
@@ -574,7 +580,7 @@ void ClassicMacApp::uploadFramebufferTexture(bool useLinear) {
     lastUploadedCursor_ = curPtr;
     if (curPtr) lastUploadedCursorData_ = *curPtr;
     lastUploadedCursorPos_ = curPos;
-    lastUploadedCpuInsns_ = cpu_.totalInstructions;
+    lastUploadedCpuInsns_ = totalCpuInsns;
 }
 
 void ClassicMacApp::computeDisplayRect(int winW, int winH, int fbW, int fbH) {
@@ -1121,6 +1127,13 @@ void ClassicMacApp::renderMainMenuBar() {
         if (ImGui::MenuItem("Turbo 68k CPU (Full Speed)", nullptr, &turbo)) {
             desktop_.setTurboSpeed(turbo);
         }
+        if (ImGui::BeginMenu("CPU Architecture (Fat Apps)")) {
+            ArchPref ap = desktop_.archPref();
+            if (ImGui::MenuItem("Auto (Prefer PowerPC)", nullptr, ap == ArchPref::Auto)) desktop_.setArchPref(ArchPref::Auto);
+            if (ImGui::MenuItem("PowerPC (G3 / PEF)", nullptr, ap == ArchPref::PPC)) desktop_.setArchPref(ArchPref::PPC);
+            if (ImGui::MenuItem("Motorola 68000 / 68020", nullptr, ap == ArchPref::M68k)) desktop_.setArchPref(ArchPref::M68k);
+            ImGui::EndMenu();
+        }
         ImGui::Separator();
         if (ImGui::MenuItem("Copy to Host Clipboard", "Ctrl+C")) desktop_.copyToHostClipboard();
         if (ImGui::MenuItem("Cut to Host Clipboard", "Ctrl+X")) desktop_.cutToHostClipboard();
@@ -1426,38 +1439,61 @@ void ClassicMacApp::renderDebuggerWindow() {
 
     // Left column: Registers + Live Disassembly; Right column: A-Line Trap Log
     ImGui::BeginChild("##DbgLeft", ImVec2(ImGui::GetContentRegionAvail().x * 0.52f, 0), true);
-    const char* stateStr = !appActive ? "IDLE (HLE Desktop)"
-                         : (cpuPaused_ ? "PAUSED" : (cpu_.halted ? "HALTED" : "RUNNING"));
-    ImGui::Text("State: %s   |   Instrs: %llu",
-                stateStr,
-                static_cast<unsigned long long>(cpu_.totalInstructions));
-    if (appActive) {
-        const char* clockStr = tb_.isSpeedUnlocked() ? "HRES Unlocked"
-                             : (tb_.turboSpeed() ? "Turbo (Full Speed)" : "16 MHz Classic");
-        ImGui::TextDisabled("App: %s  |  Clock: %s",
-                            tb_.currentAppName().c_str(),
-                            clockStr);
-    }
-    ImGui::Text("PC = $%06X   SR = $%04X  [%c%c%c%c%c%c]",
-                cpu_.pc & 0x00FFFFFFu, cpu_.sr,
-                (cpu_.sr & sr::S) ? 'S' : 'U',
-                (cpu_.sr & sr::X) ? 'X' : '-', (cpu_.sr & sr::N) ? 'N' : '-',
-                (cpu_.sr & sr::Z) ? 'Z' : '-', (cpu_.sr & sr::V) ? 'V' : '-',
-                (cpu_.sr & sr::C) ? 'C' : '-');
-    ImGui::Text("USP= $%06X   SSP= $%06X", cpu_.usp & 0x00FFFFFFu, cpu_.ssp & 0x00FFFFFFu);
-    ImGui::Separator();
-    for (int i = 0; i < 8; ++i) {
-        ImGui::Text("D%d = $%08X    A%d = $%08X", i, cpu_.d[i], i, cpu_.a[i]);
-    }
-    ImGui::Separator();
-    ImGui::TextDisabled("Live Disassembly (@ PC):");
-    uint32_t dpc = cpu_.pc & 0x00FFFFFFu;
-    for (int i = 0; i < 12 && dpc < ROM_BASE + ROM_SIZE - 4; ++i) {
-        uint32_t nextPc = dpc + 2;
-        std::string ins = cpu_.disassemble(dpc, &nextPc);
-        if (i == 0) ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.35f, 1.0f), "> $%06X: %s", dpc, ins.c_str());
-        else ImGui::Text("  $%06X: %s", dpc, ins.c_str());
-        dpc = (nextPc > dpc) ? nextPc : (dpc + 2);
+    if (desktop_.isRunningPPCApp()) {
+        const auto& ppc = desktop_.ppcCpu();
+        const char* ppcState = cpuPaused_ ? "PAUSED" : (ppc.halted ? "HALTED" : "RUNNING");
+        ImGui::Text("Arch: PowerPC (G3) | State: %s", ppcState);
+        ImGui::Text("Instrs: %llu", static_cast<unsigned long long>(ppc.totalInstructions));
+        ImGui::TextDisabled("App: %s", desktop_.ppcToolbox().currentAppName().c_str());
+        ImGui::Text("PC =$%08X  LR =$%08X  CTR=$%08X", ppc.pc, ppc.lr, ppc.ctr);
+        ImGui::Text("CR =$%08X  XER=$%08X  SP =$%08X", ppc.cr, ppc.xer, ppc.gpr[1]);
+        ImGui::Separator();
+        for (int i = 0; i < 16; ++i) {
+            ImGui::Text("r%-2d=$%08X   r%-2d=$%08X", i, ppc.gpr[i], i + 16, ppc.gpr[i + 16]);
+        }
+        ImGui::Separator();
+        ImGui::TextDisabled("Live PPC Disassembly (@ PC):");
+        uint32_t dpc = ppc.pc & 0x00FFFFFCu;
+        for (int i = 0; i < 8 && dpc < ROM_BASE + ROM_SIZE - 4; ++i, dpc += 4u) {
+            uint32_t w = mem_.read32(dpc);
+            std::string ins = PPCCPU::disassemble(w, dpc);
+            if (i == 0) ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.35f, 1.0f), "> $%06X: %s", dpc, ins.c_str());
+            else ImGui::Text("  $%06X: %s", dpc, ins.c_str());
+        }
+    } else {
+        const char* stateStr = !appActive ? "IDLE (HLE Desktop)"
+                             : (cpuPaused_ ? "PAUSED" : (cpu_.halted ? "HALTED" : "RUNNING"));
+        ImGui::Text("State: %s   |   Instrs: %llu",
+                    stateStr,
+                    static_cast<unsigned long long>(cpu_.totalInstructions));
+        if (appActive) {
+            const char* clockStr = tb_.isSpeedUnlocked() ? "HRES Unlocked"
+                                 : (tb_.turboSpeed() ? "Turbo (Full Speed)" : "16 MHz Classic");
+            ImGui::TextDisabled("App: %s  |  Clock: %s",
+                                tb_.currentAppName().c_str(),
+                                clockStr);
+        }
+        ImGui::Text("PC = $%06X   SR = $%04X  [%c%c%c%c%c%c]",
+                    cpu_.pc & 0x00FFFFFFu, cpu_.sr,
+                    (cpu_.sr & sr::S) ? 'S' : 'U',
+                    (cpu_.sr & sr::X) ? 'X' : '-', (cpu_.sr & sr::N) ? 'N' : '-',
+                    (cpu_.sr & sr::Z) ? 'Z' : '-', (cpu_.sr & sr::V) ? 'V' : '-',
+                    (cpu_.sr & sr::C) ? 'C' : '-');
+        ImGui::Text("USP= $%06X   SSP= $%06X", cpu_.usp & 0x00FFFFFFu, cpu_.ssp & 0x00FFFFFFu);
+        ImGui::Separator();
+        for (int i = 0; i < 8; ++i) {
+            ImGui::Text("D%d = $%08X    A%d = $%08X", i, cpu_.d[i], i, cpu_.a[i]);
+        }
+        ImGui::Separator();
+        ImGui::TextDisabled("Live Disassembly (@ PC):");
+        uint32_t dpc = cpu_.pc & 0x00FFFFFFu;
+        for (int i = 0; i < 12 && dpc < ROM_BASE + ROM_SIZE - 4; ++i) {
+            uint32_t nextPc = dpc + 2;
+            std::string ins = cpu_.disassemble(dpc, &nextPc);
+            if (i == 0) ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.35f, 1.0f), "> $%06X: %s", dpc, ins.c_str());
+            else ImGui::Text("  $%06X: %s", dpc, ins.c_str());
+            dpc = (nextPc > dpc) ? nextPc : (dpc + 2);
+        }
     }
     ImGui::EndChild();
 

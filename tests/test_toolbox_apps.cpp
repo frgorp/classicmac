@@ -254,5 +254,228 @@ TEST(ToolboxAppsTest, MacDesktopScrollbarThumbDragAndHoldRepeat) {
     EXPECT_GT(botScroll, midScroll);
 }
 
+TEST(ToolboxAppsTest, ClassicGrafPortSetPortBitsFromColorPortStaysBlackAndWhite) {
+    // Regression test for Shufflepuck Café 1.0 royal-blue / hot-magenta tint:
+    // A classic B&W GrafPort (_OpenPort) borrowing a CGrafPort window's portBits via _SetPortBits
+    // must never misread bkPat/fillPat (+36..+46) as RGB(0,0,255) or old bkColor=30 (+80) as magenta!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    qd.setColorMode(true);
+    tb.setForce640x480(true);
+
+    std::vector<uint8_t> code;
+    auto emit16 = [&](uint16_t w) {
+        code.push_back(static_cast<uint8_t>((w >> 8) & 0xFF));
+        code.push_back(static_cast<uint8_t>(w & 0xFF));
+    };
+    // Create a visible CGrafPort window via _NewCWindow(nil, &bounds[A5-200], &title[A5-220], true, 2, -1, false, 0)
+    // Bounds = (40, 40, 200, 200)
+    emit16(0x45ED); emit16(0xFF38);                             // LEA -200(A5), A2
+    emit16(0x357C); emit16(40); emit16(0);
+    emit16(0x357C); emit16(40); emit16(2);
+    emit16(0x357C); emit16(200); emit16(4);
+    emit16(0x357C); emit16(200); emit16(6);
+    emit16(0x426D); emit16(0xFF24);                             // CLR.W -220(A5) (empty pstring)
+    emit16(0x594F);                                             // SUBQ.W #4, SP (WindowPtr result)
+    emit16(0x42A7);                                             // wStorage = nil
+    emit16(0x2F0A);                                             // boundsRect = A2
+    emit16(0x486D); emit16(0xFF24);                             // title = -220(A5)
+    emit16(0x3F3C); emit16(0x0100);                             // visible = true
+    emit16(0x3F3C); emit16(0x0002);                             // procID = plainDBox
+    emit16(0x2F3C); emit16(0xFFFF); emit16(0xFFFF);             // behind = -1
+    emit16(0x4267);                                             // goAway = false
+    emit16(0x42A7);                                             // refCon = 0
+    emit16(0xAA45);                                             // _NewCWindow
+    emit16(0x265F);                                             // MOVEA.L (SP)+, A3 (winPtr)
+
+    // Open a classic B&W GrafPort at A5-400 and borrow winPtr->portBits via _SetPortBits
+    emit16(0x49ED); emit16(0xFE70);                             // LEA -400(A5), A4
+    emit16(0x2F0C);                                             // PEA (A4)
+    emit16(0xA86F);                                             // _OpenPort(A4)
+    emit16(0x486B); emit16(0x0002);                             // PEA 2(A3) (&win->portBits)
+    emit16(0xA875);                                             // _SetPortBits
+    // Paint a solid rect (10, 10, 50, 50) inside the classic port -> must be pure black (idx 255)!
+    emit16(0x45ED); emit16(0xFF38);                             // LEA -200(A5), A2
+    emit16(0x357C); emit16(10); emit16(0);
+    emit16(0x357C); emit16(10); emit16(2);
+    emit16(0x357C); emit16(50); emit16(4);
+    emit16(0x357C); emit16(50); emit16(6);
+    emit16(0x2F0A);
+    emit16(0xA8A2);                                             // _PaintRect
+    emit16(0xA9F4);                                             // _ExitToShell
+
+    ResourceFork rf = makeMinimal68kApp(code);
+    std::vector<uint8_t> code0 = {
+        0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x04, 0x00,
+        0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x20,
+        0x00, 0x00, 0x3F, 0x3C, 0x00, 0x01, 0xA9, 0xF0
+    };
+    rf.addResource(fourCC("CODE"), 0, code0);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("PortBitsTest", rf, err)) << err;
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(20000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+    // Global pixel at (40+25, 40+25) = (65, 65) must be black (index 255), never blue (210) or magenta (30)!
+    uint8_t px = mem.read8(COLOR_VRAM_BASE + 65u * 640u + 65u);
+    EXPECT_EQ(px, 255u);
+    EXPECT_EQ(qd.state().foreColor, (RGBColor{0, 0, 0}));
+}
+
+TEST(ToolboxAppsTest, SoundDriverAsyncWriteAndMaceSoundDispatch) {
+    // Regression test for Shufflepuck Café .Sound (ioRefNum=-4) async Write/KillIO
+    // and SoundDispatch MACE Exp1to3 (0x00080010) / Exp1to6 (0x000C0010)!
+    MacAudio audio;
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    tb.setAudio(&audio);
+
+    std::vector<uint8_t> code;
+    auto emit16 = [&](uint16_t w) {
+        code.push_back(static_cast<uint8_t>((w >> 8) & 0xFF));
+        code.push_back(static_cast<uint8_t>(w & 0xFF));
+    };
+    // Build FFSynthRec at A5-1000: mode=0 (2B), count=0x00010000 (4B = 1.0x @ 22254.5Hz), 200 bytes alternating $E0/$20
+    emit16(0x45ED); emit16(0xFC18);                             // LEA -1000(A5), A2
+    emit16(0x4252);                                             // CLR.W (A2) (mode=0 = ffMode)
+    emit16(0x257C); emit16(0x0001); emit16(0x0000); emit16(2);  // count = 1.0 (16.16 Fixed)
+    emit16(0x43EA); emit16(0x0006);                             // LEA 6(A2), A1
+    emit16(0x303C); emit16(199);                                // MOVE.W #199, D0
+    // loop: 12 bytes
+    emit16(0x0800); emit16(0x0003);                             // BTST #3, D0
+    emit16(0x6706);                                             // BEQ.S +6
+    emit16(0x12FC); emit16(0x00E0);                             // MOVE.B #$E0, (A1)+
+    emit16(0x6004);                                             // BRA.S +4
+    emit16(0x12FC); emit16(0x0020);                             // MOVE.B #$20, (A1)+
+    emit16(0x51C8); emit16(0xFFEE);                             // DBRA D0, loop (-18)
+
+    // ParamBlockRec at A5-1200: ioRefNum(+24)=-4, ioBuffer(+32)=A2, ioReqCount(+36)=206
+    emit16(0x41ED); emit16(0xFB50);                             // LEA -1200(A5), A0
+    emit16(0x317C); emit16(0xFFFC); emit16(24);                 // ioRefNum = -4 (.Sound)
+    emit16(0x214A); emit16(32);                                 // ioBuffer = A2
+    emit16(0x217C); emit16(0x0000); emit16(206); emit16(36);    // ioReqCount = 206
+    emit16(0xA403);                                             // _Write,ASYNC
+    emit16(0x3C28); emit16(16);                                 // MOVE.W 16(A0), D6 (ioResult should be 1 = inProgress!)
+
+    // Also test MACE Exp1to3 via _SoundDispatch (D0 = 0x00080010): 2 packets -> 12 bytes at A5-500
+    emit16(0x47ED); emit16(0xFE0C);                             // LEA -500(A5), A3 (inBuf: 4B)
+    emit16(0x26BC); emit16(0x73A5); emit16(0x1C8E);             // non-zero MACE3 input packets
+    emit16(0x49ED); emit16(0xFE20);                             // LEA -480(A5), A4 (outBuf: 12B)
+    emit16(0x2F0B);                                             // inBuf
+    emit16(0x2F0C);                                             // outBuf
+    emit16(0x2F3C); emit16(0x0000); emit16(0x0002);             // cnt = 2 packets
+    emit16(0x42A7);                                             // inState = nil
+    emit16(0x42A7);                                             // outState = nil
+    emit16(0x2F3C); emit16(0x0000); emit16(0x0001);             // numChannels = 1
+    emit16(0x2F3C); emit16(0x0000); emit16(0x0001);             // whichChannel = 1
+    emit16(0x203C); emit16(0x0008); emit16(0x0010);             // D0 = Exp1to3
+    emit16(0xA800);                                             // _SoundDispatch
+    // Idle via WaitNextEvent so _ExitToShell doesn't call audio->stopChannel(-1) before renderSamples()!
+    emit16(0x554F);                                             // Boolean slot
+    emit16(0x3F3C); emit16(0xFFFF);                             // eventMask
+    emit16(0x486D); emit16(0xFFF0);                             // PEA -16(A5)
+    emit16(0x2F3C); emit16(0x0000); emit16(0x0001);             // sleep = 1
+    emit16(0x42A7);                                             // mouseRgn = nil
+    emit16(0xA860);                                             // _WaitNextEvent
+    emit16(0x544F);                                             // pop Boolean
+    emit16(0x60E8);                                             // BRA.S back to WaitNextEvent (-24)
+
+    ResourceFork rf = makeMinimal68kApp(code);
+    std::vector<uint8_t> code0 = {
+        0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x08, 0x00,
+        0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x20,
+        0x00, 0x00, 0x3F, 0x3C, 0x00, 0x01, 0xA9, 0xF0
+    };
+    rf.addResource(fourCC("CODE"), 0, code0);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("SoundDrvTest", rf, err)) << err;
+    uint32_t a5 = cpu.a[5];
+    tb.tickFrame(20000);
+    EXPECT_FALSE(cpu.halted) << cpu.lastError;
+    EXPECT_EQ(cpu.d[6] & 0xFFFFu, 1u); // Async _Write set ioResult = 1 (inProgress)
+
+    std::vector<float> pcm(1024, 0.0f);
+    audio.renderSamples(pcm.data(), static_cast<int>(pcm.size()));
+    float peak = 0.0f;
+    for (float s : pcm) peak = std::max(peak, std::fabs(s));
+    EXPECT_GT(peak, 0.1f);
+
+    // MACE Exp1to3 expanded 2 packets -> 12 non-constant 8-bit PCM bytes at A5-480
+    bool anyDiff = false;
+    uint8_t first = mem.read8(a5 - 480);
+    for (uint32_t i = 1; i < 12; ++i) {
+        if (mem.read8(a5 - 480 + i) != first) anyDiff = true;
+    }
+    EXPECT_TRUE(anyDiff);
+}
+
+TEST(ToolboxAppsTest, MixedMode68kBridgePascalCAndRegisterConventions) {
+    // Verifies Toolbox::prepareForMixedModeBridge + call68kMixedMode across Apple Mixed Mode
+    // kPascalStackBased (0), kCStackBased (1), and kRegisterBased (2) calling conventions!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    ResourceFork rf;
+    tb.prepareForMixedModeBridge(rf, nullptr);
+
+    // 1. kPascalStackBased: function AddPascal(a: LongInt, b: Integer): LongInt -> a + b
+    // Stack on entry: SP+0=retPC, SP+4=b(2B), SP+6=a(4B), SP+10=result(4B)
+    uint32_t pProc = mem.newPtr(32, true);
+    ASSERT_NE(pProc, 0u);
+    {
+        uint16_t insns[] = {
+            0x202F, 0x0006, // MOVE.L 6(SP), D0
+            0x322F, 0x0004, // MOVE.W 4(SP), D1
+            0x48C1,         // EXT.L D1
+            0xD081,         // ADD.L D1, D0
+            0x2F40, 0x000A, // MOVE.L D0, 10(SP)
+            0x205F,         // MOVEA.L (SP)+, A0
+            0x5C8F,         // ADDQ.L #6, SP (clean 6 param bytes)
+            0x4ED0          // JMP (A0)
+        };
+        for (size_t i = 0; i < sizeof(insns)/2; ++i) mem.write16(pProc + static_cast<uint32_t>(i * 2), insns[i]);
+    }
+    // ProcInfo: conv=0 (Pascal), res=3 (4B @4), arg1=3 (4B @6), arg2=2 (2B @8)
+    uint32_t pInfo = 0u | (3u << 4) | (3u << 6) | (2u << 8);
+    uint32_t pArgs[2] = {1000u, 234u};
+    EXPECT_EQ(tb.call68kMixedMode(pProc, pInfo, pArgs, 2), 1234u);
+
+    // 2. kCStackBased: long SubC(long a, long b) -> a - b in D0 (caller cleans stack!)
+    uint32_t cProc = mem.newPtr(16, true);
+    ASSERT_NE(cProc, 0u);
+    {
+        uint16_t insns[] = {
+            0x202F, 0x0004, // MOVE.L 4(SP), D0 (a)
+            0x90AF, 0x0008, // SUB.L 8(SP), D0 (a - b)
+            0x4E75          // RTS
+        };
+        for (size_t i = 0; i < sizeof(insns)/2; ++i) mem.write16(cProc + static_cast<uint32_t>(i * 2), insns[i]);
+    }
+    uint32_t cInfo = 1u | (3u << 4) | (3u << 6) | (3u << 8);
+    uint32_t cArgs[2] = {5000u, 777u};
+    EXPECT_EQ(tb.call68kMixedMode(cProc, cInfo, cArgs, 2), 4223u);
+
+    // 3. kRegisterBased: D0 = A0 + D1
+    uint32_t rProc = mem.newPtr(16, true);
+    ASSERT_NE(rProc, 0u);
+    {
+        uint16_t insns[] = {
+            0x2008, // MOVE.L A0, D0
+            0xD081, // ADD.L D1, D0
+            0x4E75  // RTS
+        };
+        for (size_t i = 0; i < sizeof(insns)/2; ++i) mem.write16(rProc + static_cast<uint32_t>(i * 2), insns[i]);
+    }
+    // conv=2, resSize=3 (@4), resReg=D0(0 @6), arg1=A0(4)/4B(3) @11, arg2=D1(1)/4B(3) @16
+    uint32_t rInfo = 2u | (3u << 4) | (0u << 6) | (((4u << 2) | 3u) << 11) | (((1u << 2) | 3u) << 16);
+    uint32_t rArgs[2] = {0x12000u, 0x345u};
+    EXPECT_EQ(tb.call68kMixedMode(rProc, rInfo, rArgs, 2), 0x12345u);
+}
+
 } // namespace
 } // namespace mac

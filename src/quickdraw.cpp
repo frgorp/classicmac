@@ -2220,27 +2220,29 @@ void QuickDraw::drawWindowFrame(const MacRect& bounds, const std::string& title,
         }
     }
 
-    // Title text centered with backdrop clearing pinstripes
-    st_.txFont = FONT_CHICAGO;
-    st_.txFace = STYLE_PLAIN;
-    st_.txMode = srcOr;
-    int tw = BitmapFonts::stringWidth(FONT_CHICAGO, title);
-    int tx = full.left + (full.width() - tw) / 2;
-    if (hasCloseBox && tx < full.left + 24) tx = full.left + 24;
-    int maxRight = hasZoomBox ? (full.right - 24) : (full.right - 6);
-    if (tx + tw > maxRight) tx = std::max<int>(full.left + (hasCloseBox ? 24 : 6), maxRight - tw);
+    // Title text centered with backdrop clearing pinstripes (skip notch when title is empty!)
+    if (!title.empty()) {
+        st_.txFont = FONT_CHICAGO;
+        st_.txFace = STYLE_PLAIN;
+        st_.txMode = srcOr;
+        int tw = BitmapFonts::stringWidth(FONT_CHICAGO, title);
+        int tx = full.left + (full.width() - tw) / 2;
+        if (hasCloseBox && tx < full.left + 24) tx = full.left + 24;
+        int maxRight = hasZoomBox ? (full.right - 24) : (full.right - 6);
+        if (tx + tw > maxRight) tx = std::max<int>(full.left + (hasCloseBox ? 24 : 6), maxRight - tw);
 
-    MacRect titleClear = {static_cast<int16_t>(full.top + 2), static_cast<int16_t>(tx - 6),
-                          static_cast<int16_t>(bounds.top - 2), static_cast<int16_t>(tx + tw + 6)};
-    if (usePlatinum) {
-        fillRectRGB(titleClear, active ? RGBColor{228, 228, 240} : RGBColor{242, 242, 246});
-        setForeColor(active ? RGBColor{0, 0, 0} : RGBColor{110, 110, 128});
-    } else {
-        fillRect(titleClear, PAT_WHITE);
+        MacRect titleClear = {static_cast<int16_t>(full.top + 2), static_cast<int16_t>(tx - 6),
+                              static_cast<int16_t>(bounds.top - 2), static_cast<int16_t>(tx + tw + 6)};
+        if (usePlatinum) {
+            fillRectRGB(titleClear, active ? RGBColor{228, 228, 240} : RGBColor{242, 242, 246});
+            setForeColor(active ? RGBColor{0, 0, 0} : RGBColor{110, 110, 128});
+        } else {
+            fillRect(titleClear, PAT_WHITE);
+        }
+        drawStringAt(static_cast<int16_t>(tx), static_cast<int16_t>(full.top + 13), title);
+        st_.foreColor = {0, 0, 0};
+        st_.foreIndex = 255;
     }
-    drawStringAt(static_cast<int16_t>(tx), static_cast<int16_t>(full.top + 13), title);
-    st_.foreColor = {0, 0, 0};
-    st_.foreIndex = 255;
 
     // Classic bottom-right resize Grow Box & System 7.5 scrollbar strips
     if (!shaded && hasGrowBox) {

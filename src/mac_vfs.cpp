@@ -1953,16 +1953,26 @@ bool MacVFS::handleOSTrap(uint16_t op, M68kCPU& cpu, Memory& mem) {
     };
 
     switch (base) {
-        case 0xA000: // _Open / _HOpen
+        case 0xA000: { // _Open / _HOpen
+            // Pass Device Manager driver opens ('.'-prefixed names like ".Sound") back to Toolbox
+            if (!isHFS && pb) {
+                uint32_t namePtr = mem.read32(pb + 18) & 0x00FFFFFFu;
+                if (namePtr && mem.read8(namePtr) > 0 && mem.read8(namePtr + 1) == '.') {
+                    return false;
+                }
+            }
             return finish(pb ? pbOpenFork(pb, isHFS, false, mem) : paramErr);
+        }
         case 0xA001: { // _Close
             if (!pb) return finish(paramErr);
             int16_t refNum = static_cast<int16_t>(mem.read16(pb + 24));
+            if (refNum < 0) return false; // Device Manager driver refNum (e.g. -4 = .Sound)
             return finish(closeFork(refNum));
         }
         case 0xA002: { // _Read
             if (!pb) return finish(paramErr);
             int16_t refNum   = static_cast<int16_t>(mem.read16(pb + 24));
+            if (refNum < 0) return false; // Device Manager driver refNum
             uint32_t bufPtr  = mem.read32(pb + 32) & 0x00FFFFFFu;
             uint32_t reqCnt  = mem.read32(pb + 36);
             uint16_t posMode = mem.read16(pb + 44);
@@ -1978,6 +1988,7 @@ bool MacVFS::handleOSTrap(uint16_t op, M68kCPU& cpu, Memory& mem) {
         case 0xA003: { // _Write
             if (!pb) return finish(paramErr);
             int16_t refNum   = static_cast<int16_t>(mem.read16(pb + 24));
+            if (refNum < 0) return false; // Device Manager driver refNum (e.g. -4 = .Sound StartSound)
             uint32_t bufPtr  = mem.read32(pb + 32) & 0x00FFFFFFu;
             uint32_t reqCnt  = mem.read32(pb + 36);
             uint16_t posMode = mem.read16(pb + 44);

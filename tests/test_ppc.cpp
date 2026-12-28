@@ -1193,6 +1193,176 @@ TEST(PPCToolboxTest, SoundManagerDoubleBufferStreamingAndVolumeCommands) {
     uint32_t dispArgs[2] = {chanPtr, 1u};
     EXPECT_EQ(cpu.callTVector(sndDispTvec, dispArgs, 2), 0u);
     EXPECT_EQ(audio.queuedStreamFrames(-1), 0u);
+
+    // Verify authentic Apple MACE 3:1 (Exp1to3) and 6:1 (Exp1to6) via PPCToolbox!
+    uint32_t exp3Tvec = 0, exp6Tvec = 0;
+    tb.registerImportStub("InterfaceLib", "Exp1to3", nullptr, &exp3Tvec);
+    tb.registerImportStub("InterfaceLib", "Exp1to6", nullptr, &exp6Tvec);
+    uint32_t maceIn  = mem.newPtr(64, true);
+    uint32_t maceOut = mem.newPtr(256, true);
+    uint32_t maceSt  = mem.newPtr(128, true);
+    for (uint32_t i = 0; i < 16u; ++i) mem.write8(maceIn + i, static_cast<uint8_t>((i * 53u + 0x5Au) & 0xFFu));
+
+    uint32_t e3Args[7] = {maceIn, maceOut, 8u, 0u, maceSt, 1u, 1u};
+    cpu.callTVector(exp3Tvec, e3Args, 7);
+    uint8_t mn3 = 255, mx3 = 0;
+    for (uint32_t i = 0; i < 48u; ++i) {
+        uint8_t v = mem.read8(maceOut + i);
+        mn3 = std::min(mn3, v); mx3 = std::max(mx3, v);
+    }
+    EXPECT_GT(mx3 - mn3, 10); // Real non-silent decoded MACE 3:1 waveform!
+
+    uint32_t e6Args[7] = {maceIn, maceOut, 8u, 0u, maceSt, 1u, 1u};
+    cpu.callTVector(exp6Tvec, e6Args, 7);
+    uint8_t mn6 = 255, mx6 = 0;
+    for (uint32_t i = 0; i < 48u; ++i) {
+        uint8_t v = mem.read8(maceOut + i);
+        mn6 = std::min(mn6, v); mx6 = std::max(mx6, v);
+    }
+    EXPECT_GT(mx6 - mn6, 10); // Real non-silent decoded MACE 6:1 waveform!
+}
+
+TEST(PPCToolboxTest, MixedModePPCto68kBridgeVBLQueueAndExtendedTimeManager) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    using namespace ppc_asm;
+
+    uint32_t newRdTvec = 0, newFatTvec = 0, callUppTvec = 0;
+    uint32_t vInstTvec = 0, vRemTvec = 0, insTmTvec = 0, primeTmTvec = 0, rmvTmTvec = 0;
+    tb.registerImportStub("InterfaceLib", "NewRoutineDescriptor", nullptr, &newRdTvec);
+    tb.registerImportStub("InterfaceLib", "NewFatRoutineDescriptor", nullptr, &newFatTvec);
+    tb.registerImportStub("InterfaceLib", "CallUniversalProc", nullptr, &callUppTvec);
+    tb.registerImportStub("InterfaceLib", "VInstall", nullptr, &vInstTvec);
+    tb.registerImportStub("InterfaceLib", "VRemove", nullptr, &vRemTvec);
+    tb.registerImportStub("InterfaceLib", "InsTime", nullptr, &insTmTvec);
+    tb.registerImportStub("InterfaceLib", "PrimeTime", nullptr, &primeTmTvec);
+    tb.registerImportStub("InterfaceLib", "RmvTime", nullptr, &rmvTmTvec);
+
+    // 1. Mixed Mode PPC -> 68k bridge (both ISA==0 RoutineDescriptor AND raw 68k ProcPtr!)
+    uint32_t lastProc68k = 0, lastProcInfo = 0, lastA0 = 0, lastA1 = 0;
+    int bridgeCalls = 0;
+    tb.setM68kCallBridge([&](uint32_t proc68k, uint32_t procInfo, const uint32_t* args, int nargs) -> uint32_t {
+        ++bridgeCalls;
+        lastProc68k = proc68k;
+        lastProcInfo = procInfo;
+        lastA0 = (nargs > 0) ? args[0] : 0u;
+        lastA1 = (nargs > 1) ? args[1] : 0u;
+        return lastA0 + lastA1 + 1000u;
+    });
+
+    uint32_t fake68kCode = mem.newPtr(32, true);
+    uint32_t rd68Args[3] = {fake68kCode, 0x000003F1u, 0u}; // ISA = 0 (kM68kISA)
+    uint32_t upp68k = cpu.callTVector(newRdTvec, rd68Args, 3);
+    ASSERT_NE(upp68k, 0u);
+    EXPECT_EQ(tb.resolveUPPToTVector(upp68k), 0u); // Must NOT execute as PPC!
+
+    uint32_t call1Args[4] = {upp68k, 0x000003F1u, 0x2Bu, 0x7Fu};
+    EXPECT_EQ(cpu.callTVector(callUppTvec, call1Args, 4), 0x2Bu + 0x7Fu + 1000u);
+    EXPECT_EQ(bridgeCalls, 1);
+    EXPECT_EQ(lastProc68k, fake68kCode);
+    EXPECT_EQ(lastProcInfo, 0x000003F1u);
+
+    // Raw 68k ProcPtr directly in RAM also routes to m68kCallBridge!
+    uint32_t call2Args[4] = {fake68kCode, 0x000000F1u, 17u, 25u};
+    EXPECT_EQ(cpu.callTVector(callUppTvec, call2Args, 4), 1042u);
+    EXPECT_EQ(bridgeCalls, 2);
+
+    // Fat RoutineDescriptor prefers PPC TVector when present (and supports reverse invokePPCRoutineDescriptor!)
+    uint32_t ppcCbCode = mem.newPtr(64, true);
+    uint32_t ppcCbData = mem.newPtr(64, true);
+    uint32_t ppcCbTvec = mem.newPtr(16, true);
+    mem.write32(ppcCbTvec + 0, ppcCbCode);
+    mem.write32(ppcCbTvec + 4, ppcCbData);
+    emitProgram(mem, ppcCbCode, {
+        // VBL/Fat callback: increment counter at r2+0, reset task->vblCount (+10) to 1 if r3 != 0, return r3+7
+        lwz(5, 0, 2),
+        addi(5, 5, 1),
+        stw(5, 0, 2),
+        cmpwi(0, 3, 0),
+        beq(12),
+        li(6, 1),
+        sth(6, 10, 3),
+        addi(3, 3, 7),
+        blr()
+    });
+    uint32_t fatArgs[4] = {fake68kCode, ppcCbTvec, 0x000000F1u, 1u};
+    uint32_t fatUpp = cpu.callTVector(newFatTvec, fatArgs, 4);
+    ASSERT_NE(fatUpp, 0u);
+    uint32_t revOut = 0;
+    uint32_t revArg = 0;
+    EXPECT_TRUE(tb.invokePPCRoutineDescriptor(fatUpp, &revArg, 1u, revOut));
+    EXPECT_EQ(revOut, 7u);
+    EXPECT_EQ(mem.read32(ppcCbData), 1u);
+
+    // 2. VInstall / VRemove 60 Hz VBL task queue!
+    // Create a minimal running PPC app context so tickFrame() ticks VBLs
+    uint32_t vblTask = mem.newPtr(32, true);
+    mem.write32(vblTask + 6, fatUpp);
+    mem.write16(vblTask + 10, 1u); // fire every tick
+    uint32_t vInstArgs[1] = {vblTask};
+    EXPECT_EQ(cpu.callTVector(vInstTvec, vInstArgs, 1), 0u);
+
+    // Extended Time Manager (negative count = microseconds)
+    uint32_t tmElem = mem.newPtr(32, true);
+    uint32_t tm1[1] = {tmElem};
+    uint32_t tm2[2] = {tmElem, static_cast<uint32_t>(-1000000)}; // -1,000,000 us
+    cpu.callTVector(insTmTvec, tm1, 1);
+    cpu.callTVector(primeTmTvec, tm2, 2);
+    EXPECT_NE(mem.read16(tmElem + 4) & 0x8000u, 0u);
+    cpu.callTVector(rmvTmTvec, tm1, 1);
+    EXPECT_EQ(mem.read16(tmElem + 4) & 0x8000u, 0u);
+    int32_t remUs = static_cast<int32_t>(mem.read32(tmElem + 10));
+    EXPECT_GT(remUs, -1000000); // Counted up toward 0 by >= 1 us!
+    EXPECT_LE(remUs, 0);
+
+    // Clean VRemove
+    EXPECT_EQ(cpu.callTVector(vRemTvec, vInstArgs, 1), 0u);
+}
+
+TEST(PPCCPUTest, Wolf3DHotFastPathOpsCarryMulExtAndHalfIndexed) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    using namespace ppc_asm;
+    uint32_t base = 0x050000;
+    uint32_t data = 0x060000;
+    mem.write16(data + 4, 0xFF80u); // -128 signed halfword
+
+    // Exercise addc/adde (64-bit add: 0x00000001_FFFF0000 + 0x00000002_00020000 = 0x00000004_00010000),
+    // extsh, extsb, srawi, mullw, mulhw, lhax, lhzx, sthx
+    std::vector<uint32_t> code = {
+        lis(3, static_cast<int16_t>(0xFFFF)),             // r3 = 0xFFFF0000
+        lis(4, 2),                                        // r4 = 0x00020000
+        li(5, 1),                                         // r5 = hi1 = 1
+        li(6, 2),                                         // r6 = hi2 = 2
+        op31(7, 3, 4, 10),                                // addc r7, r3, r4 -> 0x00010000, CA=1
+        op31(8, 5, 6, 138),                               // adde r8, r5, r6 -> 4, CA=0
+        li(9, 4),                                         // idx = 4
+        lis(10, static_cast<int16_t>(data >> 16)),        // base = data
+        op31(11, 10, 9, 343),                             // lhax r11, r10, r9 -> -128 (0xFFFFFF80)
+        op31(12, 10, 9, 279),                             // lhzx r12, r10, r9 -> 0x0000FF80
+        op31(12, 13, 0, 922),                             // extsh r13, r12 -> 0xFFFFFF80
+        op31(11, 14, 2, 824),                             // srawi r14, r11, 2 -> -32 (0xFFFFFFE0)
+        li(15, 7),
+        op31(16, 14, 15, 235),                            // mullw r16, r14, r15 -> -224
+        li(17, 6),
+        op31(16, 10, 17, 407),                            // sthx r16, r10, r17 -> mem[data+6] = -224
+        blr()
+    };
+    emitProgram(mem, base, code);
+    cpu.pc = base;
+    cpu.lr = PPCCPU::CALLBACK_RETURN_ADDR;
+    cpu.runUntil(PPCCPU::CALLBACK_RETURN_ADDR, 1000);
+
+    EXPECT_EQ(cpu.gpr[7], 0x00010000u);
+    EXPECT_EQ(cpu.gpr[8], 4u);
+    EXPECT_EQ(static_cast<int32_t>(cpu.gpr[11]), -128);
+    EXPECT_EQ(cpu.gpr[12], 0xFF80u);
+    EXPECT_EQ(static_cast<int32_t>(cpu.gpr[13]), -128);
+    EXPECT_EQ(static_cast<int32_t>(cpu.gpr[14]), -32);
+    EXPECT_EQ(static_cast<int32_t>(cpu.gpr[16]), -224);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(data + 6)), -224);
 }
 
 // =========================================================================

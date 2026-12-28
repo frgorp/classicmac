@@ -400,6 +400,603 @@ struct FontTable {
         chicago[CHAR_DIAMOND] = diaG;
         geneva[CHAR_DIAMOND]  = diaG;
         monaco[CHAR_DIAMOND]  = diaG;
+
+        // =================================================================
+        // Complete Authentic MacRoman Extended Glyphs (0x80..0xFF)
+        // Ensures Classic Mac titles/menus/dialogs render accurately:
+        //   0x8E 'é' ("Shufflepuck Café"), 0xAA '™' ("Wolfenstein 3D™"),
+        //   0xA9 '©', 0xA8 '®', 0xA5 '•', 0xC9 '…', 0xD1 '—', 0xA1 '°',
+        //   0xC3 '√', 0xB2/0xB3/0xAD '≤/≥/≠', 0xF0 '', plus full accents!
+        // =================================================================
+        auto setAll3 = [&](uint8_t code,
+                           uint8_t chiW, const char* const* chiArt, int chiRows,
+                           uint8_t genW, const char* const* genArt, int genRows) {
+            chicago[code] = bakeGlyph(code, chiW, 12, 9, chiArt, chiRows);
+            geneva[code]  = bakeGlyph(code, genW, 9, 7, genArt, genRows);
+            GlyphBitmap mg = bakeGlyph(code, std::max<uint8_t>(6, genW), 10, 8, genArt, genRows);
+            // Shift Monaco 1px down so baseline aligns with ascent=8
+            for (int r = 9; r >= 1; --r) mg.rows[r] = mg.rows[r - 1];
+            mg.rows[0] = 0;
+            monaco[code] = mg;
+        };
+
+        // Helper to compose accented MacRoman Latin glyphs cleanly from each font's base glyph!
+        enum class Diacritic { Acute, Grave, Circumflex, Diaeresis, Tilde, Ring, Cedilla };
+        auto makeAccented = [&](uint8_t code, uint8_t baseChar, Diacritic dia) {
+            auto composeFor = [&](std::array<GlyphBitmap, 256>& arr, bool isChicago) {
+                GlyphBitmap g = arr[baseChar];
+                bool isLower = (baseChar >= 'a' && baseChar <= 'z');
+                bool isDotlessI = (baseChar == 'i');
+
+                // Find active horizontal span of the base glyph so accents center nicely
+                uint16_t mask = 0;
+                for (int r = 0; r < g.height; ++r) mask |= g.rows[r];
+                int minX = 15, maxX = 0;
+                for (int x = 0; x < 16; ++x) {
+                    if (mask & (0x8000u >> x)) {
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                    }
+                }
+                if (minX > maxX) { minX = 1; maxX = std::max(1, static_cast<int>(g.width) - 2); }
+                int cx = (minX + maxX) / 2;
+
+                auto setPx = [&](int x, int y) {
+                    if (x >= 0 && x < 16 && y >= 0 && y < 14) {
+                        g.rows[y] |= static_cast<uint16_t>(0x8000u >> x);
+                    }
+                };
+
+                if (dia == Diacritic::Cedilla) {
+                    int baseY = isChicago ? 10 : (g.ascent + 1);
+                    setPx(cx, baseY - 1);
+                    setPx(cx, baseY);
+                    setPx(cx - 1, baseY);
+                    if (isChicago) { setPx(cx + 1, baseY - 1); setPx(cx, baseY + 1); setPx(cx - 1, baseY + 1); }
+                    arr[code] = g;
+                    return;
+                }
+
+                // Clear the dot on 'i' so accents sit cleanly over the stem
+                if (isDotlessI) {
+                    if (isChicago) { g.rows[1] = 0; g.rows[2] = 0; g.rows[3] = 0; }
+                    else { g.rows[0] = 0; g.rows[1] = 0; }
+                }
+
+                // For tall uppercase letters, nudge rows down 1px if top row is occupied
+                int topRow = 0;
+                if (isChicago) {
+                    if (!isLower) {
+                        if (g.rows[0] != 0 || g.rows[1] != 0) {
+                            // Keep baseline fixed by compacting upper accent into rows 0..1
+                            topRow = 0;
+                            if (g.rows[1] != 0 && g.rows[2] != 0) {
+                                g.rows[1] = 0;
+                            }
+                        }
+                    } else {
+                        topRow = isDotlessI ? 1 : 2;
+                    }
+                } else {
+                    if (!isLower) {
+                        if (g.rows[1] != 0) {
+                            // Shift cap down 1px into unused descender row so accent fits cleanly on row 0
+                            for (int r = 8; r >= 2; --r) g.rows[r] = g.rows[r - 1];
+                            g.rows[1] = 0;
+                        }
+                        topRow = 0;
+                    } else {
+                        topRow = 0;
+                    }
+                }
+
+                switch (dia) {
+                    case Diacritic::Acute:
+                        setPx(cx + 1, topRow);
+                        if (isChicago) setPx(cx + 2, topRow);
+                        setPx(cx, topRow + 1);
+                        if (isChicago) setPx(cx + 1, topRow + 1);
+                        break;
+                    case Diacritic::Grave:
+                        setPx(cx - 1, topRow);
+                        if (isChicago) setPx(cx, topRow);
+                        setPx(cx, topRow + 1);
+                        if (isChicago) setPx(cx + 1, topRow + 1);
+                        break;
+                    case Diacritic::Circumflex:
+                        setPx(cx, topRow);
+                        setPx(cx - 1, topRow + 1);
+                        setPx(cx + 1, topRow + 1);
+                        if (isChicago) { setPx(cx + 1, topRow); setPx(cx + 2, topRow + 1); }
+                        break;
+                    case Diacritic::Diaeresis:
+                        setPx(cx - 1, topRow + (isChicago && isLower ? 1 : 0));
+                        setPx(cx + 1, topRow + (isChicago && isLower ? 1 : 0));
+                        if (isChicago) {
+                            setPx(cx + 2, topRow + (isLower ? 1 : 0));
+                            if (cx >= 2) setPx(cx - 2, topRow + (isLower ? 1 : 0));
+                        }
+                        break;
+                    case Diacritic::Tilde:
+                        setPx(cx - 1, topRow + 1);
+                        setPx(cx, topRow);
+                        setPx(cx + 1, topRow + 1);
+                        setPx(cx + 2, topRow);
+                        break;
+                    case Diacritic::Ring:
+                        setPx(cx, topRow);
+                        setPx(cx - 1, topRow + 1);
+                        setPx(cx + 1, topRow + 1);
+                        if (isChicago) setPx(cx, topRow + 2);
+                        break;
+                    case Diacritic::Cedilla:
+                        break;
+                }
+                arr[code] = g;
+            };
+            composeFor(chicago, true);
+            composeFor(geneva, false);
+            composeFor(monaco, false);
+        };
+
+        // Standard MacRoman accented Latin letters (0x80..0x9F, 0xCB..0xCD, 0xD8..0xD9, 0xE5..0xF4)
+        makeAccented(0x80, 'A', Diacritic::Diaeresis);  // Ä
+        makeAccented(0x81, 'A', Diacritic::Ring);       // Å
+        makeAccented(0x82, 'C', Diacritic::Cedilla);    // Ç
+        makeAccented(0x83, 'E', Diacritic::Acute);      // É
+        makeAccented(0x84, 'N', Diacritic::Tilde);      // Ñ
+        makeAccented(0x85, 'O', Diacritic::Diaeresis);  // Ö
+        makeAccented(0x86, 'U', Diacritic::Diaeresis);  // Ü
+        makeAccented(0x87, 'a', Diacritic::Acute);      // á
+        makeAccented(0x88, 'a', Diacritic::Grave);      // à
+        makeAccented(0x89, 'a', Diacritic::Circumflex); // â
+        makeAccented(0x8A, 'a', Diacritic::Diaeresis);  // ä
+        makeAccented(0x8B, 'a', Diacritic::Tilde);      // ã
+        makeAccented(0x8C, 'a', Diacritic::Ring);       // å
+        makeAccented(0x8D, 'c', Diacritic::Cedilla);    // ç
+        makeAccented(0x8E, 'e', Diacritic::Acute);      // é ("Shufflepuck Café")
+        makeAccented(0x8F, 'e', Diacritic::Grave);      // è
+        makeAccented(0x90, 'e', Diacritic::Circumflex); // ê
+        makeAccented(0x91, 'e', Diacritic::Diaeresis);  // ë
+        makeAccented(0x92, 'i', Diacritic::Acute);      // í
+        makeAccented(0x93, 'i', Diacritic::Grave);      // ì
+        makeAccented(0x94, 'i', Diacritic::Circumflex); // î
+        makeAccented(0x95, 'i', Diacritic::Diaeresis);  // ï
+        makeAccented(0x96, 'n', Diacritic::Tilde);      // ñ
+        makeAccented(0x97, 'o', Diacritic::Acute);      // ó
+        makeAccented(0x98, 'o', Diacritic::Grave);      // ò
+        makeAccented(0x99, 'o', Diacritic::Circumflex); // ô
+        makeAccented(0x9A, 'o', Diacritic::Diaeresis);  // ö
+        makeAccented(0x9B, 'o', Diacritic::Tilde);      // õ
+        makeAccented(0x9C, 'u', Diacritic::Acute);      // ú
+        makeAccented(0x9D, 'u', Diacritic::Grave);      // ù
+        makeAccented(0x9E, 'u', Diacritic::Circumflex); // û
+        makeAccented(0x9F, 'u', Diacritic::Diaeresis);  // ü
+        makeAccented(0xCB, 'A', Diacritic::Grave);      // À
+        makeAccented(0xCC, 'A', Diacritic::Tilde);      // Ã
+        makeAccented(0xCD, 'O', Diacritic::Tilde);      // Õ
+        makeAccented(0xD8, 'y', Diacritic::Diaeresis);  // ÿ
+        makeAccented(0xD9, 'Y', Diacritic::Diaeresis);  // Ÿ
+        makeAccented(0xE5, 'A', Diacritic::Circumflex); // Â
+        makeAccented(0xE6, 'E', Diacritic::Circumflex); // Ê
+        makeAccented(0xE7, 'A', Diacritic::Acute);      // Á
+        makeAccented(0xE8, 'E', Diacritic::Diaeresis);  // Ë
+        makeAccented(0xE9, 'E', Diacritic::Grave);      // È
+        makeAccented(0xEA, 'I', Diacritic::Acute);      // Í
+        makeAccented(0xEB, 'I', Diacritic::Circumflex); // Î
+        makeAccented(0xEC, 'I', Diacritic::Diaeresis);  // Ï
+        makeAccented(0xED, 'I', Diacritic::Grave);      // Ì
+        makeAccented(0xEE, 'O', Diacritic::Acute);      // Ó
+        makeAccented(0xEF, 'O', Diacritic::Circumflex); // Ô
+        makeAccented(0xF1, 'O', Diacritic::Grave);      // Ò
+        makeAccented(0xF2, 'U', Diacritic::Acute);      // Ú
+        makeAccented(0xF3, 'U', Diacritic::Circumflex); // Û
+        makeAccented(0xF4, 'U', Diacritic::Grave);      // Ù
+
+        // 0xAA: ™ Trademark ("Wolfenstein 3D™")
+        {
+            const char* chi[12] = {
+                "..........","###.#...#.",".#..##.##.",".#..#.#.#.",
+                ".#..#...#.","..........","..........","..........",
+                "..........","..........","..........",".........."
+            };
+            const char* gen[9] = {
+                ".........","###.#...#",".#..##.##",".#..#.#.#",
+                ".#..#...#",".........",".........",".........","........."
+            };
+            setAll3(0xAA, 10, chi, 12, 10, gen, 9);
+        }
+        // 0xA9: © Copyright
+        {
+            const char* chi[12] = {
+                "..........","..######..",".#......#.","#..####..#",
+                "#.#....#.#","#.#......#","#.#....#.#","#..####..#",
+                ".#......#.","..######..","..........",".........."
+            };
+            const char* gen[9] = {
+                "........",".#####..","#.....#.","#..##.#.",
+                "#.#...#.","#..##.#.","#.....#.",".#####..","........"
+            };
+            setAll3(0xA9, 11, chi, 12, 8, gen, 9);
+        }
+        // 0xA8: ® Registered Trademark
+        {
+            const char* chi[12] = {
+                "..........","..######..",".#......#.","#..####..#",
+                "#..#...#.#","#..####..#","#..#..#..#","#..#...#.#",
+                ".#......#.","..######..","..........",".........."
+            };
+            const char* gen[9] = {
+                "........",".#####..","#.....#.","#.###.#.",
+                "#.##..#.","#.#.#.#.","#.....#.",".#####..","........"
+            };
+            setAll3(0xA8, 11, chi, 12, 8, gen, 9);
+        }
+        // 0xA5: • Bullet
+        {
+            const char* chi[12] = {
+                ".......",".......",".......","..###..",
+                ".#####.",".#####.",".#####.","..###..",
+                ".......",".......",".......","......."
+            };
+            const char* gen[9] = {
+                ".....",".....",".....",".##..","####.",".##..",".....",".....","....."
+            };
+            setAll3(0xA5, 7, chi, 12, 5, gen, 9);
+        }
+        // 0xC9: … Ellipsis ("Open…", "Save As…")
+        {
+            const char* chi[12] = {
+                "..........","..........","..........","..........",
+                "..........","..........","..........","..........",
+                "##..##..##","##..##..##","..........",".........."
+            };
+            const char* gen[9] = {
+                "........","........","........","........",
+                "........","........","#..#..#.","#..#..#.","........"
+            };
+            setAll3(0xC9, 11, chi, 12, 8, gen, 9);
+        }
+        // 0xD0: – En-dash & 0xD1: — Em-dash
+        {
+            const char* chiEn[12] = {
+                ".......",".......",".......",".......",
+                ".......","######.","######.",".......",
+                ".......",".......",".......","......."
+            };
+            const char* genEn[9] = {
+                "......","......","......","......","#####.","......","......","......","......"
+            };
+            setAll3(0xD0, 7, chiEn, 12, 6, genEn, 9);
+
+            const char* chiEm[12] = {
+                "...........","...........","...........","...........",
+                "...........","##########.","##########.","...........",
+                "...........","...........","...........","..........."
+            };
+            const char* genEm[9] = {
+                ".........",".........",".........",".........","########.",".........",".........",".........","........."
+            };
+            setAll3(0xD1, 11, chiEm, 12, 9, genEm, 9);
+        }
+        // 0xA1: ° Degree
+        {
+            const char* chi[12] = {
+                "......","..##..",".#..#.",".#..#.","..##..",
+                "......","......","......","......","......","......","......"
+            };
+            const char* gen[9] = {
+                ".....",".##..","#..#.",".##..",".....",".....",".....",".....","....."
+            };
+            setAll3(0xA1, 6, chi, 12, 5, gen, 9);
+        }
+        // 0xC3: √ Square Root
+        {
+            const char* chi[12] = {
+                ".........",".....####",".....#...","....##...",
+                "....#....","###.#....","..###....","...##....",
+                "...#.....","...#.....",".........","........."
+            };
+            const char* gen[9] = {
+                ".......","...####","...#...","...#...","##.#...","..##...","..#....","..#....","......."
+            };
+            setAll3(0xC3, 9, chi, 12, 7, gen, 9);
+        }
+        // 0xAD: ≠ Not Equal, 0xB2: ≤ Less-or-Equal, 0xB3: ≥ Greater-or-Equal, 0xB1: ± Plus-Minus
+        {
+            const char* chiNe[12] = {
+                "........",".....##.","....##..","########",
+                "...##...","..##....","########",".##.....",
+                "##......","........","........","........"
+            };
+            const char* genNe[9] = {
+                "......","....#.","...#..","#####.","..#...","#####.",".#....","#.....","......"
+            };
+            setAll3(0xAD, 9, chiNe, 12, 6, genNe, 9);
+
+            const char* chiLe[12] = {
+                "........",".....##.","...###..",".###....",
+                "...###..",".....##.","........","########",
+                "########","........","........","........"
+            };
+            const char* genLe[9] = {
+                "......","...#..","..#...",".#....","..#...","...#..","#####.","......","......"
+            };
+            setAll3(0xB2, 9, chiLe, 12, 6, genLe, 9);
+
+            const char* chiGe[12] = {
+                "........",".##.....","..###...","....###.",
+                "..###...",".##.....","........","########",
+                "########","........","........","........"
+            };
+            const char* genGe[9] = {
+                "......",".#....","..#...","...#..","..#...",".#....","#####.","......","......"
+            };
+            setAll3(0xB3, 9, chiGe, 12, 6, genGe, 9);
+
+            const char* chiPm[12] = {
+                "........","...##...","...##...","########",
+                "...##...","...##...","........","########",
+                "########","........","........","........"
+            };
+            const char* genPm[9] = {
+                "......","..#...","..#...","#####.","..#...","..#...","#####.","......","......"
+            };
+            setAll3(0xB1, 9, chiPm, 12, 6, genPm, 9);
+        }
+        // 0xB0: ∞ Infinity, 0xC5: ≈ Approx, 0xD6: ÷ Division, 0xB9: π Pi, 0xB5: µ Micro
+        {
+            const char* chiInf[12] = {
+                "..........","..........","..........",".###..###.",
+                "##.####.##","##..##..##","##.####.##",".###..###.",
+                "..........","..........","..........",".........."
+            };
+            const char* genInf[9] = {
+                "........","........","........",".##..##.","#..##..#","#..##..#",".##..##.","........","........"
+            };
+            setAll3(0xB0, 11, chiInf, 12, 9, genInf, 9);
+
+            const char* chiApp[12] = {
+                "........","........","........",".##..##.",
+                "##.##.##","........",".##..##.","##.##.##",
+                "........","........","........","........"
+            };
+            const char* genApp[9] = {
+                "......","......","......",".#..#.","#.##..",".#..#.","#.##..","......","......"
+            };
+            setAll3(0xC5, 9, chiApp, 12, 6, genApp, 9);
+
+            const char* chiDiv[12] = {
+                "........","........","...##...","...##...",
+                "........","########","........","...##...",
+                "...##...","........","........","........"
+            };
+            const char* genDiv[9] = {
+                "......","......","..#...","......","#####.","......","..#...","......","......"
+            };
+            setAll3(0xD6, 9, chiDiv, 12, 6, genDiv, 9);
+
+            const char* chiPi[12] = {
+                "........","........","........","########",
+                ".##..##.",".##..##.",".##..##.",".##..##.",
+                ".##..##.",".##...##","........","........"
+            };
+            const char* genPi[9] = {
+                "......","......","......","#####.",".#.#..",".#.#..",".#.#..",".#..#.","......"
+            };
+            setAll3(0xB9, 9, chiPi, 12, 6, genPi, 9);
+
+            const char* chiMu[12] = {
+                "........","........","........","##...##.",
+                "##...##.","##...##.","##...##.","##..###.",
+                "#####.##","##......","##......","........"
+            };
+            const char* genMu[9] = {
+                "......","......","......","#..#..","#..#..","#..#..","####..","#.....","#....."
+            };
+            setAll3(0xB5, 9, chiMu, 12, 6, genMu, 9);
+        }
+        // Currency & Legal: 0xA2 ¢, 0xA3 £, 0xB4 ¥, 0xDB €, 0xA4 §, 0xA6 ¶, 0xA7 ß
+        {
+            const char* chiCent[12] = {
+                ".......","...#...","..####.",".##..##",
+                "##.#...","##.#...",".##..##","..####.",
+                "...#...",".......",".......","......."
+            };
+            const char* genCent[9] = {
+                "......","..#...",".###..","#.#...","#.#...",".###..","..#...","......","......"
+            };
+            setAll3(0xA2, 8, chiCent, 12, 6, genCent, 9);
+
+            const char* chiPound[12] = {
+                "........","..####..",".##..##.",".##.....",
+                "######..",".##.....",".##.....",".##.....",
+                "########","........","........","........"
+            };
+            const char* genPound[9] = {
+                "......","..###.",".#..#.",".#....","####..",".#....","#####.","......","......"
+            };
+            setAll3(0xA3, 9, chiPound, 12, 6, genPound, 9);
+
+            const char* chiYen[12] = {
+                "........","##....##",".##..##.","..####..",
+                "########","...##...","########","...##...",
+                "...##...","...##...","........","........"
+            };
+            const char* genYen[9] = {
+                "......","#...#.",".#.#..","#####.","..#...","#####.","..#...","..#...","......"
+            };
+            setAll3(0xB4, 9, chiYen, 12, 6, genYen, 9);
+
+            const char* chiEuro[12] = {
+                "........","..#####.",".##...##","######..",
+                "##......","######..","##......",".##...##",
+                "..#####.","........","........","........"
+            };
+            const char* genEuro[9] = {
+                "......","..###.",".#....","####..",".#....","####..",".#....","..###.","......"
+            };
+            setAll3(0xDB, 9, chiEuro, 12, 6, genEuro, 9);
+
+            const char* chiSec[12] = {
+                ".......","..####.",".##..##",".##....",
+                "..####.",".##..##","..####.","....##.",
+                ".##..##","..####.",".......","......."
+            };
+            const char* genSec[9] = {
+                ".....",".###.","#....",".###.","#..#.",".###.","...#.",".###.","....."
+            };
+            setAll3(0xA4, 8, chiSec, 12, 5, genSec, 9);
+
+            const char* chiPil[12] = {
+                "........",".#######","####.##.","####.##.",
+                ".###.##.","...#.##.","...#.##.","...#.##.",
+                "...#.##.","...#.##.","........","........"
+            };
+            const char* genPil[9] = {
+                "......",".#####","###.#.","###.#.","..#.#.","..#.#.","..#.#.","..#.#.","......"
+            };
+            setAll3(0xA6, 9, chiPil, 12, 6, genPil, 9);
+
+            const char* chiSz[12] = {
+                "........","..####..",".##..##.",".##..##.",
+                ".##.##..",".##..##.",".##..##.",".##..##.",
+                ".##.##..",".##.....","........","........"
+            };
+            const char* genSz[9] = {
+                "......",".###..","#..#..","#.#...","#..#..","#..#..","#.#...","#.....","......"
+            };
+            setAll3(0xA7, 9, chiSz, 12, 6, genSz, 9);
+        }
+        // Quotes & Punctuation: 0xD2 “, 0xD3 ”, 0xD4 ‘, 0xD5 ’, 0xC7 «, 0xC8 », 0xC0 ¿, 0xC1 ¡, 0xE1 ·, 0xCA NBSP
+        {
+            const char* chiLQ[12] = {".......",".##.##.","##.##..","##.##..",".......",".......",".......",".......",".......",".......",".......","......."};
+            const char* genLQ[9]  = {"......",".#.#..","#.#...","#.#...","......","......","......","......","......"};
+            setAll3(0xD2, 7, chiLQ, 12, 5, genLQ, 9);
+
+            const char* chiRQ[12] = {".......",".##.##.",".##.##.","##.##..",".......",".......",".......",".......",".......",".......",".......","......."};
+            const char* genRQ[9]  = {"......",".#.#..",".#.#..","#.#...","......","......","......","......","......"};
+            setAll3(0xD3, 7, chiRQ, 12, 5, genRQ, 9);
+
+            const char* chiLSQ[12] = {"....",".##.","##..","##..","....","....","....","....","....","....","....","...."};
+            const char* genLSQ[9]  = {"...",".#.","#..","#..","...","...","...","...","..."};
+            setAll3(0xD4, 4, chiLSQ, 12, 3, genLSQ, 9);
+
+            const char* chiRSQ[12] = {"....",".##.",".##.","##..","....","....","....","....","....","....","....","...."};
+            const char* genRSQ[9]  = {"...",".#.",".#.","#..","...","...","...","...","..."};
+            setAll3(0xD5, 4, chiRSQ, 12, 3, genRSQ, 9);
+
+            const char* chiGuiL[12] = {"........","........","........","..##.##.",".##.##..","##.##...",".##.##..","..##.##.","........","........","........","........"};
+            const char* genGuiL[9]  = {".......",".......",".......","..#.#..",".#.#...","..#.#..",".......",".......","......."};
+            setAll3(0xC7, 8, chiGuiL, 12, 6, genGuiL, 9);
+
+            const char* chiGuiR[12] = {"........","........","........","##.##...",".##.##..","..##.##.",".##.##..","##.##...","........","........","........","........"};
+            const char* genGuiR[9]  = {".......",".......",".......","#.#....",".#.#...","#.#....",".......",".......","......."};
+            setAll3(0xC8, 8, chiGuiR, 12, 6, genGuiR, 9);
+
+            const char* chiIQ[12] = {".......",".......","...##..",".......","...##..","..###..",".###...","##..##.",".####..",".......",".......","......."};
+            const char* genIQ[9]  = {"......","......","..#...","......","..#...",".#....","#..#..",".##...","......"};
+            setAll3(0xC0, 7, chiIQ, 12, 5, genIQ, 9);
+
+            const char* chiIE[12] = {"....","....",".##.","....",".##.",".##.",".##.",".##.",".##.",".##.","....","...."};
+            const char* genIE[9]  = {"...","...","#..","...","#..","#..","#..","#..","..."};
+            setAll3(0xC1, 4, chiIE, 12, 3, genIE, 9);
+
+            const char* chiDot[12] = {"....","....","....","....",".##.",".##.","....","....","....","....","....","...."};
+            const char* genDot[9]  = {"...","...","...","...","#..","...","...","...","..."};
+            setAll3(0xE1, 4, chiDot, 12, 3, genDot, 9);
+
+            // 0xCA: Non-breaking space
+            chicago[0xCA] = chicago[' '];
+            geneva[0xCA]  = geneva[' '];
+            monaco[0xCA]  = monaco[' '];
+        }
+        // Ligatures & Slashed O: 0xAE Æ, 0xBE æ, 0xAF Ø, 0xBF ø, 0xCE Œ, 0xCF œ, 0xA0 †, 0xD7 ◊, 0xF0 
+        {
+            const char* chiAE[12] = {
+                "..........","..########",".##.##....","##..##....",
+                "########..","##..##....","##..##....","##..##....",
+                "##..######","..........","..........",".........."
+            };
+            const char* genAE[9] = {
+                "........",".#######","#..#....","######..","#..#....","#..#....","#..#####","........","........"
+            };
+            setAll3(0xAE, 11, chiAE, 12, 9, genAE, 9);
+
+            const char* chiae[12] = {
+                "..........","..........","..........","..........",
+                ".###..###.","...####.##",".#####.###","##..###...",
+                ".####.####","..........","..........",".........."
+            };
+            const char* genae[9] = {
+                "........","........","........",".######.","..##..#.",".#####..","#.##....",".######.","........"
+            };
+            setAll3(0xBE, 11, chiae, 12, 8, genae, 9);
+
+            const char* chiOs[12] = {
+                ".........","..#####.#",".##...##.","##...####",
+                "##..##.##","##.##..##","####...##",".##...##.",
+                "#.#####..",".........",".........","........."
+            };
+            const char* genOs[9] = {
+                "......",".###.#","#..##.","#.#.#.","##..#.","#.###.","......","......","......"
+            };
+            setAll3(0xAF, 10, chiOs, 12, 7, genOs, 9);
+
+            const char* chios[12] = {
+                "........","........","........","......##",
+                ".######.","##..###.","##.##.##","###..##.",
+                ".######.","##......","........","........"
+            };
+            const char* genos[9] = {
+                "......","......","....#.",".####.","#.##.#","###.#.",".###..","#.....","......"
+            };
+            setAll3(0xBF, 9, chios, 12, 6, genos, 9);
+
+            // 0xCE Œ, 0xCF œ, 0xA0 †, 0xD7 ◊
+            const char* chiOE[12] = {
+                "..........",".#########","##..##....","##..##....",
+                "##..#####.","##..##....","##..##....","##..##....",
+                ".#########","..........","..........",".........."
+            };
+            const char* genOE[9] = {
+                "........",".#######","#..#....","#..####.","#..#....","#..#....",".#######","........","........"
+            };
+            setAll3(0xCE, 11, chiOE, 12, 9, genOE, 9);
+
+            const char* chioe[12] = {
+                "..........","..........","..........","..........",
+                ".###..###.","##..##..##","##..######","##..##....",
+                ".###..####","..........","..........",".........."
+            };
+            const char* genoe[9] = {
+                "........","........","........",".######.","#..#..#.","#..####.","#..#....",".######.","........"
+            };
+            setAll3(0xCF, 11, chioe, 12, 8, genoe, 9);
+
+            const char* chiDag[12] = {
+                ".......","...#...","...#...",".#####.","...#...",
+                "...#...","...#...","...#...","...#...",".......",".......","......."
+            };
+            const char* genDag[9] = {
+                ".....","..#..",".###.","..#..","..#..","..#..","..#..",".....","....."
+            };
+            setAll3(0xA0, 7, chiDag, 12, 5, genDag, 9);
+
+            const char* chiLoz[12] = {
+                "........","...##...","..#..#..",".#....#.","#......#",
+                ".#....#.","..#..#..","...##...","........","........","........","........"
+            };
+            const char* genLoz[9] = {
+                "......","..#...",".#.#..","#...#.",".#.#..","..#...","......","......","......"
+            };
+            setAll3(0xD7, 9, chiLoz, 12, 6, genLoz, 9);
+
+            // 0xF0:  Classic Mac Apple Logo (same authentic glyph as CHAR_APPLE_LOGO!)
+            chicago[0xF0] = appleG;
+            geneva[0xF0]  = appleG;
+            monaco[0xF0]  = appleG;
+        }
     }
 };
 

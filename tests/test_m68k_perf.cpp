@@ -594,5 +594,64 @@ TEST(M68kPerfTest, StackPointerAliasingAndThinkCFastOps) {
     EXPECT_EQ(cpu.a[2], 0u);
 }
 
+TEST(M68kPerfTest, Mc68020ScaledIndexedAndMulDivLongFastPaths) {
+    Memory mem;
+    M68kCPU cpu(mem);
+
+    // Prepare indexed tables at 0x070000
+    cpu.a[0] = 0x070000u;
+    cpu.a[3] = 0x070100u;
+    cpu.d[0] = 3u;           // index = 3
+    cpu.d[2] = 0x123456ABu;  // value to store
+    mem.write32(0x070100u + 8u + 3u * 4u, 0x0009ABCDu); // 8(A3, D0.L*4)
+    mem.write32(0x070000u + 4u + 3u * 4u, 0xDEADBEEFu); // 4(A0, D0.L*4)
+
+    uint32_t base = 0x040900u, pc = base;
+    // 1. Wolf3D 68k #1 hot op: MOVE.B D2, 0(A0, D0.L) -> 0x1182, ext=0x0800 (D0.L * 1 + 0)
+    emit16(mem, pc, 0x1182); emit16(mem, pc, 0x0800);
+    // 2. DinoPark #1 slow op: MOVEA.L 8(A3, D0.L*4), A2 -> 0x2473, ext=0x0C08 (D0.L * 4 + 8)
+    emit16(mem, pc, 0x2473); emit16(mem, pc, 0x0C08);
+    // 3. Scaled read: MOVE.L 4(A0, D0.L*4), D4 -> 0x2830, ext=0x0C04
+    emit16(mem, pc, 0x2830); emit16(mem, pc, 0x0C04);
+    // 4. 68020 MULS.L D1, D5:D6 (64-bit) & 32-bit MULS.L D1, D7
+    cpu.d[1] = 0x00010000u; // 65536
+    cpu.d[6] = 0xFFFE0000u; // -131072 -> product = -8589934592 = 0xFFFFFFFE_00000000
+    cpu.d[7] = 7u;
+    emit16(mem, pc, 0x4C01); emit16(mem, pc, 0x6C05); // MULS.L D1, D5:D6 (signed 64-bit)
+    emit16(mem, pc, 0x4C01); emit16(mem, pc, 0x7800); // MULS.L D1, D7 (signed 32-bit -> 0x00070000)
+    // 5. 68020 DIVS.L D1, D5:D6 (64-bit dividend / 32-bit divisor) -> quotient=-131072, rem=0
+    emit16(mem, pc, 0x4C41); emit16(mem, pc, 0x6C05);
+    emitStop(mem, pc);
+
+    cpu.pc = base;
+    cpu.halted = false;
+    cpu.run(100);
+    ASSERT_TRUE(cpu.halted);
+    EXPECT_TRUE(cpu.lastError.empty());
+
+    EXPECT_EQ(mem.read8(0x070003u), 0xABu);
+    EXPECT_EQ(cpu.a[2], 0x0009ABCDu);
+    EXPECT_EQ(cpu.d[4], 0xDEADBEEFu);
+    EXPECT_EQ(cpu.d[7], 0x00070000u);
+    EXPECT_EQ(static_cast<int32_t>(cpu.d[6]), -131072);
+    EXPECT_EQ(cpu.d[5], 0u);
+
+    // 6. Verify DIVS.L INT64_MIN / -1 sets V=1 safely without host SIGFPE!
+    cpu.reset();
+    cpu.d[1] = 0xFFFFFFFFu; // -1
+    cpu.d[5] = 0x80000000u; // high word of INT64_MIN
+    cpu.d[6] = 0x00000000u; // low word of INT64_MIN
+    pc = 0x040A00u;
+    emit16(mem, pc, 0x4C41); emit16(mem, pc, 0x6C05); // DIVS.L D1, D5:D6
+    emit16(mem, pc, 0x4E71);
+    cpu.pc = 0x040A00u;
+    cpu.halted = false;
+    EXPECT_EQ(cpu.run(1), 1);
+    EXPECT_TRUE(cpu.flagV());
+    EXPECT_FALSE(cpu.flagC());
+    EXPECT_EQ(cpu.d[5], 0x80000000u); // unchanged on overflow
+    EXPECT_EQ(cpu.d[6], 0x00000000u);
+}
+
 } // namespace
 } // namespace mac

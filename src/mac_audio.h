@@ -32,6 +32,28 @@ public:
     bool playSoundHeader(const uint8_t* hdrData, size_t maxLen, int channelId = 0);
     bool playPcm8(const uint8_t* samples, size_t count, double sampleRate, int channelId = 0);
 
+    // Classic Mac Sound Driver (.Sound, ioRefNum = -4) buffer playback:
+    // Dedicated positive MacAudio channel ID (negative channelIds are "all channels" wildcards).
+    static constexpr int SOUND_DRIVER_CHANNEL = 4000;
+    // Supports Free-Form Synthesizer (mode == 0, FFSynthRec: 16.16 Fixed rate ratio @ 22254.545 Hz + 8-bit PCM at +6)
+    // and Square-Wave Synthesizer (mode == -1, SWSynthRec: Tone triplets {count, amp, duration}).
+    bool playSoundDriverBuffer(const uint8_t* synthRec, size_t byteCount,
+                               int channelId = SOUND_DRIVER_CHANNEL);
+
+    // Clean-room Apple MACE 3:1 (Exp1to3) and 6:1 (Exp1to6) audio decompression.
+    // Expands `packetCount` MACE packets into `6 * packetCount` 8-bit unsigned PCM samples (0x80 = silence)
+    // for `whichChannel` (1-based: 1..numChannels; 0 defaults to channel 1).
+    // Input packet stride: 2 * numChannels bytes (Exp1to3), 1 * numChannels bytes (Exp1to6).
+    // Optional `inState` / `outState` point to 128-byte Apple StateBlock buffers (null or all-zeros = fresh state;
+    // inState == outState aliasing is supported safely).
+    static constexpr size_t MACE_STATE_BLOCK_SIZE = 128;
+    static void exp1to3(const uint8_t* inBuf, uint8_t* outBuf, size_t packetCount,
+                        const uint8_t* inState = nullptr, uint8_t* outState = nullptr,
+                        uint32_t numChannels = 1, uint32_t whichChannel = 1);
+    static void exp1to6(const uint8_t* inBuf, uint8_t* outBuf, size_t packetCount,
+                        const uint8_t* inState = nullptr, uint8_t* outState = nullptr,
+                        uint32_t numChannels = 1, uint32_t whichChannel = 1);
+
     // Classic Mac Sound Manager Continuous Streaming PCM (SndPlayDoubleBuffer / MDRV MIDI synth)
     // Supports 8-bit unsigned & 16-bit big-endian signed mono/stereo PCM, linearly resampled to 44.1 kHz
     // with exact fractional phase continuity across chunk boundaries (zero clicks/pops).

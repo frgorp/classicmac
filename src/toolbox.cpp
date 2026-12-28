@@ -37,6 +37,7 @@ void Toolbox::reset() {
     resolutionFallbackActive_ = false;
     colorQD640Active_ = false;
     consecutiveNullEvents_ = 0;
+    consecutiveTickPolls_ = 0;
     idleYieldFrame_ = false;
     appName_.clear();
     vfs_.reset();
@@ -59,11 +60,24 @@ void Toolbox::reset() {
     loadSegFinishTramp_ = 0;
     cdefFinishTramp_ = 0;
     dbBackFinishTramp_ = 0;
+    userItemFinishTramp_ = 0;
+    mdefFinishTramp_ = 0;
+    mixedModeFinishTramp_ = 0;
+    mixedModeActive_ = false;
     cdefDepth_ = 0;
     cdefReturned_ = false;
     dbBackDepth_ = 0;
     dbBackReturned_ = false;
+    userItemDepth_ = 0;
+    userItemReturned_ = false;
+    mdefDepth_ = 0;
+    mdefReturned_ = false;
+    mixedModeDepth_ = 0;
+    mixedModeReturned_ = false;
+    classicGrafPorts_.clear();
+    menuTrack_ = {};
     dbStream_ = {};
+    soundDriverAsyncPB_ = 0;
     pendingLoadSeg_ = {};
     events_.clear();
     clearTrapLog();
@@ -115,11 +129,24 @@ void Toolbox::stopApplication() {
     loadSegFinishTramp_ = 0;
     cdefFinishTramp_ = 0;
     dbBackFinishTramp_ = 0;
+    userItemFinishTramp_ = 0;
+    mdefFinishTramp_ = 0;
+    mixedModeFinishTramp_ = 0;
+    mixedModeActive_ = false;
     cdefDepth_ = 0;
     cdefReturned_ = false;
     dbBackDepth_ = 0;
     dbBackReturned_ = false;
+    userItemDepth_ = 0;
+    userItemReturned_ = false;
+    mdefDepth_ = 0;
+    mdefReturned_ = false;
+    mixedModeDepth_ = 0;
+    mixedModeReturned_ = false;
+    classicGrafPorts_.clear();
+    menuTrack_ = {};
     dbStream_ = {};
+    soundDriverAsyncPB_ = 0;
     pendingLoadSeg_ = {};
     events_.clear();
     appName_.clear();
@@ -696,16 +723,20 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA942: return "_SetItmStyle";
         case 0xA94A:
         case 0xA94B: return "_PlotIcon";
+        case 0xA94C: return "_FlashMenuBar";
         case 0xA952: return "_DeleteMenuItem";
         default:     return "_UnknownTrap";
     }
 }
 
 void Toolbox::initGrafPortStruct(uint32_t portPtr, const MacRect& bounds, const MacRect& portRect, bool isColor) {
+    uint32_t cleanPort = portPtr & 0x00FFFFFFu;
     if (isColor) {
+        classicGrafPorts_.erase(cleanPort);
         colorQD_.initCGrafPort(portPtr, bounds, portRect);
         return;
     }
+    classicGrafPorts_.insert(cleanPort);
     mem_.zeroBytes(portPtr, 108);
     // Classic GrafPort: portBits at +2: baseAddr(4), rowBytes(2), bounds(8)
     mem_.write32(portPtr + 2, mem_.screenBase());
@@ -730,11 +761,27 @@ void Toolbox::initGrafPortStruct(uint32_t portPtr, const MacRect& bounds, const 
     mem_.write16(portPtr + 68, FONT_CHICAGO);
     mem_.write16(portPtr + 72, srcOr);
     mem_.write16(portPtr + 74, 12);
+    // Classic QuickDraw fgColor (+76) = blackColor (33), bkColor (+80) = whiteColor (30)
+    mem_.write32(portPtr + 76, 33u);
+    mem_.write32(portPtr + 80, 30u);
 }
 
 void Toolbox::syncQuickDrawFromPort(uint32_t portPtr) {
     if (!portPtr) return;
     colorQD_.syncQuickDrawFromPort(portPtr);
+    uint32_t cleanPort = portPtr & 0x00FFFFFFu;
+    if (!colorQD_.isColorPort(portPtr)) {
+        // Restore classic B&W GrafPort foreground/background colors from +76/+80 (default black/white).
+        int32_t fgId = static_cast<int32_t>(mem_.read32(portPtr + 76));
+        int32_t bkId = static_cast<int32_t>(mem_.read32(portPtr + 80));
+        qd_.setForeColor(fgId ? QuickDraw::quickDrawOldColor(fgId) : RGBColor{0, 0, 0});
+        qd_.setBackColor(bkId ? QuickDraw::quickDrawOldColor(bkId) : RGBColor{255, 255, 255});
+    } else if (classicGrafPorts_.count(cleanPort)) {
+        // Classic B&W GrafPort temporarily borrowing a CGrafPort's PixMap via _SetPortBits:
+        // Never misread bkPat/fillPat (+36..+46) or old bkColor=30 (+80 = hot magenta!) as CGrafPort colors!
+        qd_.setForeColor({0, 0, 0});
+        qd_.setBackColor({255, 255, 255});
+    }
 }
 
 void Toolbox::syncPortFromQuickDraw(uint32_t portPtr) {
@@ -1000,13 +1047,19 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     mem_.write16(exitTramp, 0xA9F4); // _ExitToShell
     cpu_.push32(exitTramp);
 
-    // Allocate internal _FinishLoadSeg, _FinishCDEF, and _FinishDoubleBack stubs
+    // Allocate internal _FinishLoadSeg, _FinishCDEF, _FinishDoubleBack, _FinishUserItem, _FinishMDEF, _FinishMixedMode stubs
     loadSegFinishTramp_ = mem_.newPtr(4, true);
     mem_.write16(loadSegFinishTramp_, 0xAE7F);
     cdefFinishTramp_ = mem_.newPtr(4, true);
     mem_.write16(cdefFinishTramp_, 0xAE7E);
     dbBackFinishTramp_ = mem_.newPtr(4, true);
     mem_.write16(dbBackFinishTramp_, 0xAE7D);
+    userItemFinishTramp_ = mem_.newPtr(4, true);
+    mem_.write16(userItemFinishTramp_, 0xAE7C);
+    mdefFinishTramp_ = mem_.newPtr(4, true);
+    mem_.write16(mdefFinishTramp_, 0xAE7A);
+    mixedModeFinishTramp_ = mem_.newPtr(4, true);
+    mem_.write16(mixedModeFinishTramp_, 0xAE7B);
 
     // Entry point is jump table entry 0 + 2 (either 0x3F3C ... _LoadSeg or patched 0x4EF9 JMP target)
     cpu_.pc = jtAddr_ + 2;
@@ -1163,7 +1216,7 @@ void Toolbox::drawWindowChrome(const HLEWindow& w, bool active, bool eraseConten
 
     const MacRect& r = w.contentRect;
     int16_t baseProc = static_cast<int16_t>(w.procID & 0x000Fu);
-    bool isFloatingWDEF = (w.procID >= 2048);
+    bool isFloatingWDEF = (w.procID >= 2048 || w.procID == 544);
 
     if (!isFloatingWDEF && (baseProc == 1 || baseProc == 2 || baseProc == 3)) {
         // dBoxProc (1), plainDBox (2), altDBoxProc (3): NO title bar!
@@ -1192,69 +1245,36 @@ void Toolbox::drawWindowChrome(const HLEWindow& w, bool active, bool eraseConten
             }
         }
     } else if (isFloatingWDEF) {
-        // Compact floating utility window (WDEF 128)
+        // Compact floating utility / tear-off palette window (WDEF 128 or MacPaint 2.0 WDEF 34)
         int16_t titleH = 11;
         MacRect tb = {static_cast<int16_t>(r.top - titleH), r.left, r.top, r.right};
         if (eraseContent) qd_.fillRect(r, QuickDraw::PAT_WHITE);
         qd_.fillRect(tb, QuickDraw::PAT_WHITE);
-        if (active) {
-            for (int sy = tb.top + 2; sy <= tb.bottom - 3; sy += 2) {
-                qd_.moveTo(static_cast<int16_t>(tb.left + 2), static_cast<int16_t>(sy));
-                qd_.lineTo(static_cast<int16_t>(tb.right - 3), static_cast<int16_t>(sy));
+        if (active || w.procID == 544) {
+            qd_.fillRect({static_cast<int16_t>(tb.top + 1), static_cast<int16_t>(tb.left + 1),
+                          static_cast<int16_t>(tb.bottom - 1), static_cast<int16_t>(tb.right - 1)},
+                         QuickDraw::PAT_GRAY);
+            if (w.hasGoAway || w.procID == 544) {
+                MacRect cb = {static_cast<int16_t>(tb.top + 2), static_cast<int16_t>(tb.left + 6),
+                              static_cast<int16_t>(tb.top + 9), static_cast<int16_t>(tb.left + 13)};
+                qd_.fillRect(cb, QuickDraw::PAT_WHITE);
+                qd_.frameRect(cb);
             }
         }
+        // Subtle 1px drop shadow + outer frame
+        qd_.fillRect({static_cast<int16_t>(tb.top + 1), r.right,
+                      static_cast<int16_t>(r.bottom + 1), static_cast<int16_t>(r.right + 1)}, QuickDraw::PAT_BLACK);
+        qd_.fillRect({r.bottom, static_cast<int16_t>(r.left + 1),
+                      static_cast<int16_t>(r.bottom + 1), static_cast<int16_t>(r.right + 1)}, QuickDraw::PAT_BLACK);
         qd_.frameRect({tb.top, r.left, r.bottom, r.right});
         qd_.moveTo(r.left, static_cast<int16_t>(r.top - 1));
         qd_.lineTo(static_cast<int16_t>(r.right - 1), static_cast<int16_t>(r.top - 1));
-    } else if (eraseContent) {
-        // Standard document window (0=documentProc, 4=noGrowDocProc, 8=zoomDocProc, 12=zoomNoGrow)
+    } else {
+        // Standard document window (0=documentProc, 4=noGrowDocProc, 8=zoomDocProc, 12=zoomNoGrow).
+        // Always delegate to QuickDraw::drawWindowFrame so custom-CLUT games get crisp B&W chrome!
         bool hasGrow = (baseProc == 0 || baseProc == 8);
         bool hasZoom = (baseProc == 8 || baseProc == 12);
-        qd_.drawWindowFrame(r, w.title, active, w.hasGoAway, hasGrow, hasZoom, false);
-    } else {
-        // Draw ONLY the title bar + outer border WITHOUT erasing content!
-        const int16_t titleH = 19;
-        MacRect full = {static_cast<int16_t>(r.top - titleH), r.left, r.bottom, r.right};
-        MacRect titleBar = {full.top, full.left, r.top, full.right};
-        qd_.fillRect({static_cast<int16_t>(full.top + 1), full.right,
-                      static_cast<int16_t>(full.bottom + 1), static_cast<int16_t>(full.right + 1)}, QuickDraw::PAT_BLACK);
-        qd_.fillRect({full.bottom, static_cast<int16_t>(full.left + 1),
-                      static_cast<int16_t>(full.bottom + 1), static_cast<int16_t>(full.right + 1)}, QuickDraw::PAT_BLACK);
-        qd_.fillRect(titleBar, QuickDraw::PAT_WHITE);
-        if (qd_.colorMode()) {
-            RGBColor titleBg = active ? RGBColor{228, 228, 240} : RGBColor{242, 242, 246};
-            qd_.fillRectRGB({static_cast<int16_t>(full.top + 1), static_cast<int16_t>(full.left + 1),
-                             static_cast<int16_t>(r.top - 1), static_cast<int16_t>(full.right - 1)}, titleBg);
-        }
-        qd_.frameRect(full);
-        qd_.moveTo(full.left, static_cast<int16_t>(r.top - 1));
-        qd_.lineTo(static_cast<int16_t>(full.right - 1), static_cast<int16_t>(r.top - 1));
-        if (active) {
-            if (qd_.colorMode()) qd_.setForeColor({104, 108, 152});
-            for (int sy = full.top + 4; sy <= full.top + 14; sy += 2) {
-                qd_.moveTo(static_cast<int16_t>(full.left + 2), static_cast<int16_t>(sy));
-                qd_.lineTo(static_cast<int16_t>(full.right - 3), static_cast<int16_t>(sy));
-            }
-            qd_.setForeColor({0, 0, 0});
-        }
-        if (active && w.hasGoAway) {
-            MacRect cb = {static_cast<int16_t>(full.top + 4), static_cast<int16_t>(full.left + 8),
-                          static_cast<int16_t>(full.top + 15), static_cast<int16_t>(full.left + 19)};
-            qd_.fillRect({static_cast<int16_t>(full.top + 3), static_cast<int16_t>(full.left + 7),
-                          static_cast<int16_t>(full.top + 16), static_cast<int16_t>(full.left + 20)}, QuickDraw::PAT_WHITE);
-            qd_.frameRect(cb);
-        }
-        if (!w.title.empty()) {
-            qd_.state().txFont = FONT_CHICAGO;
-            qd_.state().txMode = srcOr;
-            int tw = BitmapFonts::stringWidth(FONT_CHICAGO, w.title);
-            int tx = full.left + (full.width() - tw) / 2;
-            MacRect tr = {static_cast<int16_t>(full.top + 2), static_cast<int16_t>(tx - 6),
-                          static_cast<int16_t>(r.top - 2), static_cast<int16_t>(tx + tw + 6)};
-            if (qd_.colorMode()) qd_.fillRectRGB(tr, active ? RGBColor{228, 228, 240} : RGBColor{242, 242, 246});
-            else qd_.fillRect(tr, QuickDraw::PAT_WHITE);
-            qd_.drawStringAt(static_cast<int16_t>(tx), static_cast<int16_t>(full.top + 13), w.title);
-        }
+        qd_.drawWindowFrame(r, w.title, active, w.hasGoAway, hasGrow, hasZoom, false, w.procID, eraseContent);
     }
     qd_.state() = saved;
     qd_.setTargetSurface(savedSurf);
@@ -1307,6 +1327,7 @@ void Toolbox::tickFrame(int maxInstructions) {
     }
 
     consecutiveNullEvents_ = 0;
+    consecutiveTickPolls_ = 0;
     idleYieldFrame_ = false;
     cpu_.yieldRequested = false;
 
@@ -1334,6 +1355,10 @@ void Toolbox::tickFrame(int maxInstructions) {
 
     if (appRunning_ && !cpu_.halted && dbStream_.active) {
         pumpDoubleBufferAudio();
+    }
+    if (soundDriverAsyncPB_ != 0 && (!audio_ || !audio_->isChannelBusy(MacAudio::SOUND_DRIVER_CHANNEL))) {
+        mem_.write16(soundDriverAsyncPB_ + 16, 0); // ioResult = noErr (async .Sound Write completed!)
+        soundDriverAsyncPB_ = 0;
     }
     if (appRunning_ && web_.isHoldingScrollbar() && web_.tickScrollbarHold(16)) {
         if (auto* fw = frontWindow()) fw->needsUpdate = true;
@@ -1572,6 +1597,45 @@ void Toolbox::handleTrap(uint16_t op) {
         return;
     }
 
+    // Internal completion trap for synchronous 68k Dialog userItem draw proc
+    if (op == 0xAE7C && userItemDepth_ > 0) {
+        userItemReturned_ = true;
+        cpu_.requestYield();
+        return;
+    }
+
+    // Internal completion trap for synchronous 68k custom MDEF invocation
+    if (op == 0xAE7A && mdefDepth_ > 0) {
+        mdefReturned_ = true;
+        cpu_.requestYield();
+        return;
+    }
+
+    // Internal completion trap for PPC -> 68k Mixed Mode bridge calls
+    if (op == 0xAE7B && mixedModeDepth_ > 0) {
+        mixedModeReturned_ = true;
+        cpu_.requestYield();
+        return;
+    }
+
+    // Reverse Mixed Mode (68k -> PPC): RoutineDescriptor (0xAAFE _MixedModeMagic)
+    if (op == 0xAAFE && onInvokePPCDescriptor) {
+        uint32_t rdAddr = trapPC;
+        uint32_t retAddr = cpu_.pop32();
+        uint32_t ppcArgs[8] = {cpu_.d[0], cpu_.d[1], cpu_.a[0], cpu_.a[1], 0, 0, 0, 0};
+        uint32_t res = 0;
+        if (onInvokePPCDescriptor(rdAddr, ppcArgs, 4, res)) {
+            cpu_.d[0] = res;
+        }
+        cpu_.pc = retAddr & 0x00FFFFFFu;
+        return;
+    }
+
+    // Reset _TickCount spin-wait counter whenever the app performs real work
+    if (op != 0xA975 && op != 0xA972 && op != 0xA973 && op != 0xA974 && op != 0xA976 && op != 0xA977) {
+        consecutiveTickPolls_ = 0;
+    }
+
     // Internal completion trap for _LoadSeg when _GetResource (0xA9A0) is patched (e.g. Shufflepuck Café)
     if (op == 0xAE7F && pendingLoadSeg_.active) {
         PendingLoadSeg pl = pendingLoadSeg_;
@@ -1701,6 +1765,47 @@ bool Toolbox::handleOSTrap(uint16_t op) {
     }
 
     switch (base) {
+        case 0xA003: { // Device Manager _Write / _Write,ASYNC (e.g. .Sound ioRefNum == -4 for Shufflepuck Café!)
+            uint32_t pb = cpu_.a[0] & 0x00FFFFFFu;
+            bool isAsync = (op & 0x0400u) != 0;
+            if (pb) {
+                int16_t refNum = static_cast<int16_t>(mem_.read16(pb + 24));
+                uint32_t bufPtr = mem_.read32(pb + 32) & 0x00FFFFFFu;
+                uint32_t reqCnt = mem_.read32(pb + 36);
+                bool startedAudio = false;
+                if (refNum == -4 && audio_ && bufPtr && bufPtr < RAM_SIZE && reqCnt > 0) {
+                    uint32_t clamped = std::min<uint32_t>(reqCnt, std::min<uint32_t>(RAM_SIZE - bufPtr, 2u * 1024u * 1024u));
+                    std::vector<uint8_t> buf(clamped);
+                    mem_.readBytes(bufPtr, buf.data(), clamped);
+                    startedAudio = audio_->playSoundDriverBuffer(buf.data(), buf.size());
+                }
+                mem_.write32(pb + 40, reqCnt); // ioActCount
+                if (isAsync && startedAudio && audio_ && audio_->isChannelBusy(MacAudio::SOUND_DRIVER_CHANNEL)) {
+                    mem_.write16(pb + 16, 1); // ioResult = inProgress (cleared to 0 when playback finishes)
+                    soundDriverAsyncPB_ = pb;
+                } else {
+                    mem_.write16(pb + 16, 0); // ioResult = noErr
+                }
+            }
+            cpu_.d[0] = 0;
+            return true;
+        }
+        case 0xA006: { // Device Manager _KillIO (stops .Sound ioRefNum == -4)
+            uint32_t pb = cpu_.a[0] & 0x00FFFFFFu;
+            if (pb) {
+                int16_t refNum = static_cast<int16_t>(mem_.read16(pb + 24));
+                if (refNum == -4) {
+                    if (audio_) audio_->stopChannel(MacAudio::SOUND_DRIVER_CHANNEL);
+                    if (soundDriverAsyncPB_) {
+                        mem_.write16(soundDriverAsyncPB_ + 16, 0);
+                        soundDriverAsyncPB_ = 0;
+                    }
+                }
+                mem_.write16(pb + 16, 0); // ioResult = noErr
+            }
+            cpu_.d[0] = 0;
+            return true;
+        }
         case 0xA01C: // _FreeMem
             cpu_.d[0] = mem_.freeMem();
             return true;
@@ -2715,6 +2820,7 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
         case 0xAA00: // _OpenCPort(port)
         case 0xAA01: { // _InitCPort(port)
             uint32_t port = cpu_.pop32();
+            classicGrafPorts_.erase(port & 0x00FFFFFFu);
             int16_t scrW = static_cast<int16_t>(mem_.screenWidth());
             int16_t scrH = static_cast<int16_t>(mem_.screenHeight());
             colorQD_.initCGrafPort(port, {0, 0, scrH, scrW}, {0, 0, scrH, scrW});
@@ -2729,6 +2835,17 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
                 uint8_t tmp[14];
                 mem_.readBytes(bm, tmp, 14);
                 mem_.writeBytes(currentPort_ + 2, tmp, 14);
+                // If a classic B&W GrafPort borrows a CGrafPort's PixMap via _SetPortBits,
+                // keep CGrafPort fgColor/bkColor index slots (+80/+84) at black(255)/white(0) so
+                // ColorQD::blitCore never reads old bkColor=30 (hot magenta index!) as portFgIdx!
+                if (classicGrafPorts_.count(currentPort_ & 0x00FFFFFFu)) {
+                    if ((mem_.read16(currentPort_ + 6) & 0xC000u) == 0xC000u) {
+                        mem_.write32(currentPort_ + 80, mem_.indexedColorMode() ? 255u : 33u);
+                        mem_.write32(currentPort_ + 84, 0u);
+                    } else {
+                        mem_.write32(currentPort_ + 80, 30u); // restore classic whiteColor
+                    }
+                }
                 syncQuickDrawFromPort(currentPort_);
             }
             return true;
@@ -3481,11 +3598,19 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
             return true;
         }
         case 0xA862: { // _ForeColor(color: LongInt)
-            colorQD_.setOldForeColor(currentPort_, static_cast<int32_t>(cpu_.pop32()));
+            int32_t cid = static_cast<int32_t>(cpu_.pop32());
+            if (currentPort_ && (!colorQD_.isColorPort(currentPort_) || classicGrafPorts_.count(currentPort_ & 0x00FFFFFFu))) {
+                mem_.write32(currentPort_ + 76, static_cast<uint32_t>(cid));
+            }
+            colorQD_.setOldForeColor(currentPort_, cid);
             return true;
         }
         case 0xA863: { // _BackColor(color: LongInt)
-            colorQD_.setOldBackColor(currentPort_, static_cast<int32_t>(cpu_.pop32()));
+            int32_t cid = static_cast<int32_t>(cpu_.pop32());
+            if (currentPort_ && (!colorQD_.isColorPort(currentPort_) || classicGrafPorts_.count(currentPort_ & 0x00FFFFFFu))) {
+                mem_.write32(currentPort_ + 80, static_cast<uint32_t>(cid));
+            }
+            colorQD_.setOldBackColor(currentPort_, cid);
             return true;
         }
         case 0xAA14: { // _RGBForeColor(color: RGBColor*)
@@ -3562,7 +3687,9 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             if (auto* d = findDialogByPtr(wPtr)) d->visible = show;
             if (auto* w = findWindowByPtr(wPtr)) {
                 w->visible = show;
+                mem_.write8(w->ptr + 110, show ? 1 : 0);
                 if (show) {
+                    w->needsUpdate = true;
                     if (findDialogByPtr(wPtr)) drawDialog(wPtr);
                     else { drawWindowChrome(*w, (w == frontWindow()), !w->frameDrawn); w->frameDrawn = true; }
                 } else {
@@ -3589,13 +3716,31 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             return true;
         }
         case 0xA905: { // _DragGrayRgn(theRgn, startPt, limitRect, slopRect, axis, actionProc) -> long
+            // Consume any queued mouseUp so tear-off / region drag sees final drop position
+            while (!events_.empty() && events_.front().what == MacEventWhat::mouseUp) {
+                mousePos_ = events_.front().where;
+                mouseBtnDown_ = false;
+                events_.pop_front();
+            }
+            if (mouseBtnDown_ && mdefDepth_ == 0) {
+                cpu_.pc = (cpu_.pc - 2) & 0x00FFFFFFu;
+                idleYieldFrame_ = true;
+                cpu_.requestYield();
+                return true;
+            }
             cpu_.pop32(); // actionProc
-            cpu_.pop16(); // axis
+            int16_t axis = static_cast<int16_t>(cpu_.pop16());
             cpu_.pop32(); // slopRect
             cpu_.pop32(); // limitRect
-            cpu_.pop32(); // startPt
+            uint32_t startPt = cpu_.pop32();
             cpu_.pop32(); // theRgn
-            mem_.write32(cpu_.a[7], 0);
+            int16_t sv = static_cast<int16_t>((startPt >> 16) & 0xFFFF);
+            int16_t sh = static_cast<int16_t>(startPt & 0xFFFF);
+            int16_t dv = (axis == 1) ? 0 : static_cast<int16_t>(mousePos_.v - sv);
+            int16_t dh = (axis == 2) ? 0 : static_cast<int16_t>(mousePos_.h - sh);
+            uint32_t delta = (static_cast<uint32_t>(static_cast<uint16_t>(dv)) << 16) |
+                             static_cast<uint16_t>(dh);
+            mem_.write32(cpu_.a[7], delta);
             return true;
         }
         case 0xA927: // _InvalRgn(badRgn)
@@ -3635,7 +3780,7 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             mem_.write8(wPtr + 112, goAway ? 1 : 0);
             {
                 int16_t bp = static_cast<int16_t>(procID & 0x000Fu);
-                int16_t th = (procID >= 2048) ? 11 : ((bp == 1 || bp == 2 || bp == 3) ? 0 : 19);
+                int16_t th = (procID >= 2048 || procID == 544) ? 11 : ((bp == 1 || bp == 2 || bp == 3) ? 0 : 19);
                 MacRect strucR = {static_cast<int16_t>(content.top - th), static_cast<int16_t>(content.left - 1),
                                   static_cast<int16_t>(content.bottom + 1), static_cast<int16_t>(content.right + 1)};
                 mem_.write32(wPtr + 114, createRectRegion(strucR));  // strucRgn
@@ -3748,7 +3893,7 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             mem_.write8(wPtr + 112, goAway ? 1 : 0);
             {
                 int16_t bp = static_cast<int16_t>(procID & 0x000Fu);
-                int16_t th = (procID >= 2048) ? 11 : ((bp == 1 || bp == 2 || bp == 3) ? 0 : 19);
+                int16_t th = (procID >= 2048 || procID == 544) ? 11 : ((bp == 1 || bp == 2 || bp == 3) ? 0 : 19);
                 MacRect strucR = {static_cast<int16_t>(content.top - th), static_cast<int16_t>(content.left - 1),
                                   static_cast<int16_t>(content.bottom + 1), static_cast<int16_t>(content.right + 1)};
                 mem_.write32(wPtr + 114, createRectRegion(strucR));  // strucRgn
@@ -3922,9 +4067,9 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
                 for (auto it = windows_.rbegin(); it != windows_.rend(); ++it) {
                     if (!it->visible) continue;
                     int16_t baseProc = static_cast<int16_t>(it->procID & 0x000Fu);
-                    bool hasTitleBar = (it->procID >= 2048) || !(baseProc == 1 || baseProc == 2 || baseProc == 3);
+                    bool hasTitleBar = (it->procID >= 2048 || it->procID == 544) || !(baseProc == 1 || baseProc == 2 || baseProc == 3);
                     if (hasTitleBar) {
-                        int16_t titleH = (it->procID >= 2048) ? 11 : 19;
+                        int16_t titleH = (it->procID >= 2048 || it->procID == 544) ? 11 : 19;
                         MacRect titleBar = {
                             static_cast<int16_t>(it->contentRect.top - titleH),
                             it->contentRect.left,
@@ -3975,17 +4120,31 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             return true;
         }
         case 0xA925: { // _DragWindow(win, startPt, boundsRect)
+            while (!events_.empty() && events_.front().what == MacEventWhat::mouseUp) {
+                mousePos_ = events_.front().where;
+                mouseBtnDown_ = false;
+                events_.pop_front();
+            }
+            if (mouseBtnDown_) {
+                cpu_.pc = (cpu_.pc - 2) & 0x00FFFFFFu;
+                idleYieldFrame_ = true;
+                cpu_.requestYield();
+                return true;
+            }
             /*uint32_t boundsPtr =*/ cpu_.pop32();
             uint32_t startPt = cpu_.pop32();
-            uint32_t wPtr = cpu_.pop32();
+            uint32_t wPtr = cpu_.pop32() & 0x00FFFFFFu;
             int16_t sv = static_cast<int16_t>((startPt >> 16) & 0xFFFF);
             int16_t sh = static_cast<int16_t>(startPt & 0xFFFF);
             if (auto* w = findWindowByPtr(wPtr)) {
-                int16_t dh = mousePos_.h - sh;
-                int16_t dv = mousePos_.v - sv;
-                w->contentRect.left += dh;
-                w->contentRect.right += dh;
-                w->contentRect.top = std::max<int16_t>(39, static_cast<int16_t>(w->contentRect.top + dv));
+                int16_t dh = static_cast<int16_t>(mousePos_.h - sh);
+                int16_t dv = static_cast<int16_t>(mousePos_.v - sv);
+                int16_t bp = static_cast<int16_t>(w->procID & 0x000Fu);
+                int16_t th = (w->procID >= 2048 || w->procID == 544) ? 11 : ((bp == 1 || bp == 2 || bp == 3) ? 0 : 19);
+                int16_t minTop = static_cast<int16_t>(20 + th);
+                w->contentRect.left = static_cast<int16_t>(w->contentRect.left + dh);
+                w->contentRect.right = static_cast<int16_t>(w->contentRect.right + dh);
+                w->contentRect.top = std::max<int16_t>(minTop, static_cast<int16_t>(w->contentRect.top + dv));
                 w->contentRect.bottom = static_cast<int16_t>(w->contentRect.top + mem_.readRect(wPtr + 16).height());
                 MacRect portBounds = {
                     static_cast<int16_t>(-w->contentRect.top),
@@ -3993,7 +4152,16 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
                     static_cast<int16_t>(static_cast<int>(mem_.screenHeight()) - w->contentRect.top),
                     static_cast<int16_t>(static_cast<int>(mem_.screenWidth()) - w->contentRect.left)
                 };
-                mem_.writeRect(wPtr + 8, portBounds);
+                if ((mem_.read16(wPtr + 6) & 0xC000u) == 0xC000u) {
+                    uint32_t pm = mem_.derefHandle(mem_.read32(wPtr + 2));
+                    if (pm) mem_.writeRect(pm + 6, portBounds);
+                } else {
+                    mem_.writeRect(wPtr + 8, portBounds);
+                }
+                MacRect strucR = {static_cast<int16_t>(w->contentRect.top - th), static_cast<int16_t>(w->contentRect.left - 1),
+                                  static_cast<int16_t>(w->contentRect.bottom + 1), static_cast<int16_t>(w->contentRect.right + 1)};
+                if (uint32_t sr = mem_.read32(wPtr + 114)) setRegionRect(sr, strucR);
+                if (uint32_t cr = mem_.read32(wPtr + 118)) setRegionRect(cr, w->contentRect);
                 redrawDesktopAndWindows();
             }
             return true;
@@ -4122,6 +4290,17 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
         }
         case 0xA948: { // _CalcMenuSize(theMenu)
             uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t mp = h ? mem_.derefHandle(h) : 0;
+            uint32_t mprocH = (mp && mem_.getHandleSize(h) >= 10) ? (mem_.read32(mp + 6) & 0x00FFFFFFu) : 0;
+            uint32_t mprocAddr = mprocH ? (mem_.derefHandle(mprocH) & 0x00FFFFFFu) : 0;
+            if (mprocAddr >= 0x000400u && mprocAddr < RAM_SIZE) {
+                uint32_t scratch = mem_.newPtr(12, true);
+                if (scratch) {
+                    callMenuDefProc(mprocAddr, 2 /*mSizeMsg*/, h, scratch, 0, scratch + 8);
+                    mem_.disposePtr(scratch);
+                }
+                return true;
+            }
             for (const auto& m : menus_) {
                 if (m.handle == h) {
                     int maxW = BitmapFonts::stringWidth(FONT_CHICAGO, m.title) + 16;
@@ -4129,7 +4308,7 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
                         maxW = std::max(maxW, BitmapFonts::stringWidth(FONT_CHICAGO, it.text) + 32);
                     }
                     int totH = static_cast<int>(m.items.size()) * 16;
-                    if (uint32_t mp = mem_.derefHandle(h); mp && mem_.getHandleSize(h) >= 6) {
+                    if (mp && mem_.getHandleSize(h) >= 6) {
                         mem_.write16(mp + 2, static_cast<uint16_t>(maxW));
                         mem_.write16(mp + 4, static_cast<uint16_t>(totH));
                     }
@@ -4146,21 +4325,252 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
             drawAppMenuBar();
             return true;
         }
+        case 0xA94C: { // _FlashMenuBar(menuID)
+            cpu_.pop16();
+            return true;
+        }
         case 0xA93D: { // _MenuSelect(startPt) -> long (menuID<<16 | item)
-            uint32_t ptVal = cpu_.pop32();
-            int16_t h = static_cast<int16_t>(ptVal & 0xFFFF);
-            uint32_t result = 0;
-            int x = 10;
-            for (const auto& m : menus_) {
-                if (!m.inMenuBar) continue;
-                int w = BitmapFonts::stringWidth(FONT_CHICAGO, m.title);
-                if (h >= x - 6 && h <= x + w + 6 && !m.items.empty()) {
-                    // For simple click on menu bar in 68k app, pick first enabled item (e.g., Quit or About)
-                    result = (static_cast<uint32_t>(static_cast<uint16_t>(m.menuID)) << 16) | 1u;
+            auto saveUnderMenu = [&](const MacRect& r) {
+                int sw = static_cast<int>(mem_.screenWidth());
+                int sh = static_cast<int>(mem_.screenHeight());
+                MacRect sr = {
+                    static_cast<int16_t>(std::max<int>(0, r.top - 2)),
+                    static_cast<int16_t>(std::max<int>(0, r.left - 2)),
+                    static_cast<int16_t>(std::min<int>(sh, r.bottom + 4)),
+                    static_cast<int16_t>(std::min<int>(sw, r.right + 4))
+                };
+                menuTrack_.savedRect = sr;
+                menuTrack_.hasSavedPixels = false;
+                if (mem_.indexedColorMode() && !sr.empty()) {
+                    int w = sr.width(), h = sr.height();
+                    menuTrack_.savedVram.resize(static_cast<size_t>(w * h));
+                    for (int y = 0; y < h; ++y) {
+                        mem_.readBytes(COLOR_VRAM_BASE + static_cast<uint32_t>((sr.top + y) * sw + sr.left),
+                                       menuTrack_.savedVram.data() + static_cast<size_t>(y * w),
+                                       static_cast<uint32_t>(w));
+                    }
+                    menuTrack_.hasSavedPixels = true;
+                }
+            };
+            auto restoreUnderMenu = [&]() {
+                if (menuTrack_.hasSavedPixels && mem_.indexedColorMode()) {
+                    int sw = static_cast<int>(mem_.screenWidth());
+                    const MacRect& sr = menuTrack_.savedRect;
+                    int w = sr.width(), h = sr.height();
+                    for (int y = 0; y < h; ++y) {
+                        mem_.writeBytes(COLOR_VRAM_BASE + static_cast<uint32_t>((sr.top + y) * sw + sr.left),
+                                        menuTrack_.savedVram.data() + static_cast<size_t>(y * w),
+                                        static_cast<uint32_t>(w));
+                    }
+                    mem_.markDisplayDirty();
+                    menuTrack_.hasSavedPixels = false;
+                    menuTrack_.savedVram.clear();
+                } else {
+                    redrawDesktopAndWindows();
+                }
+            };
+            auto drawStandardMenu = [&](const HLEMenu& m, const MacRect& mr, int16_t hiItem) {
+                PortSurface savedSurf = qd_.targetSurface();
+                qd_.clearTargetSurface();
+                GrafState saved = qd_.state();
+                qd_.resetClip();
+                qd_.setOrigin(0, 0);
+                qd_.penNormal();
+                qd_.setForeColor({0, 0, 0});
+                qd_.setBackColor({255, 255, 255});
+                qd_.fillRect({static_cast<int16_t>(mr.top + 2), mr.right,
+                              static_cast<int16_t>(mr.bottom + 2), static_cast<int16_t>(mr.right + 2)}, QuickDraw::PAT_BLACK);
+                qd_.fillRect({mr.bottom, static_cast<int16_t>(mr.left + 2),
+                              static_cast<int16_t>(mr.bottom + 2), static_cast<int16_t>(mr.right + 2)}, QuickDraw::PAT_BLACK);
+                qd_.fillRect(mr, QuickDraw::PAT_WHITE);
+                qd_.frameRect(mr);
+                qd_.state().txFont = FONT_CHICAGO;
+                qd_.state().txMode = srcOr;
+                int y = mr.top + 1;
+                for (size_t i = 0; i < m.items.size(); ++i) {
+                    const auto& it = m.items[i];
+                    MacRect ir = {static_cast<int16_t>(y), static_cast<int16_t>(mr.left + 1),
+                                  static_cast<int16_t>(y + 16), static_cast<int16_t>(mr.right - 1)};
+                    if (it.isSeparator) {
+                        qd_.fillRect({static_cast<int16_t>(y + 7), ir.left, static_cast<int16_t>(y + 8), ir.right},
+                                     QuickDraw::PAT_GRAY);
+                    } else {
+                        bool sel = (static_cast<int16_t>(i + 1) == hiItem && it.enabled);
+                        if (sel) {
+                            qd_.fillRect(ir, QuickDraw::PAT_BLACK);
+                            qd_.state().txMode = srcBic;
+                        } else {
+                            qd_.state().txMode = srcOr;
+                        }
+                        if (it.checked) qd_.drawStringAt(static_cast<int16_t>(ir.left + 4), static_cast<int16_t>(y + 12), "\x12");
+                        qd_.drawStringAt(static_cast<int16_t>(ir.left + 14), static_cast<int16_t>(y + 12), it.text);
+                        if (it.cmdKey != 0) {
+                            std::string ks = std::string(1, static_cast<char>(0x11)) + std::string(1, it.cmdKey);
+                            int kw = BitmapFonts::stringWidth(FONT_CHICAGO, ks);
+                            qd_.drawStringAt(static_cast<int16_t>(ir.right - kw - 6), static_cast<int16_t>(y + 12), ks);
+                        }
+                        qd_.state().txMode = srcOr;
+                    }
+                    y += 16;
+                }
+                qd_.state() = saved;
+                qd_.setTargetSurface(savedSurf);
+            };
+
+            if (!menuTrack_.active) {
+                uint32_t ptVal = mem_.read32(cpu_.a[7]);
+                int16_t startH = static_cast<int16_t>(ptVal & 0xFFFF);
+                int x = 10;
+                int foundIdx = -1;
+                int foundX = 10;
+                for (size_t i = 0; i < menus_.size(); ++i) {
+                    const auto& m = menus_[i];
+                    if (!m.inMenuBar) continue;
+                    int w = BitmapFonts::stringWidth(FONT_CHICAGO, m.title);
+                    if (startH >= x - 6 && startH <= x + w + 6) {
+                        foundIdx = static_cast<int>(i);
+                        foundX = x - 6;
+                        break;
+                    }
+                    x += w + 14;
+                }
+                if (foundIdx < 0) {
+                    cpu_.pop32();
+                    mem_.write32(cpu_.a[7], 0);
+                    return true;
+                }
+                const HLEMenu& m = menus_[static_cast<size_t>(foundIdx)];
+                uint32_t mp = m.handle ? mem_.derefHandle(m.handle) : 0;
+                uint32_t mprocH = (mp && mem_.getHandleSize(m.handle) >= 10) ? (mem_.read32(mp + 6) & 0x00FFFFFFu) : 0;
+                uint32_t mprocAddr = mprocH ? (mem_.derefHandle(mprocH) & 0x00FFFFFFu) : 0;
+                bool hasCustomMDEF = (mprocAddr >= 0x000400u && mprocAddr < RAM_SIZE);
+                if (!hasCustomMDEF && m.items.empty()) {
+                    cpu_.pop32();
+                    mem_.write32(cpu_.a[7], 0);
+                    return true;
+                }
+
+                int mw = 120, mh = static_cast<int>(m.items.size()) * 16 + 2;
+                if (hasCustomMDEF && mp) {
+                    int rmw = static_cast<int>(mem_.read16(mp + 2));
+                    int rmh = static_cast<int>(mem_.read16(mp + 4));
+                    if (rmw > 8) mw = rmw;
+                    if (rmh > 8) mh = rmh;
+                } else {
+                    mw = BitmapFonts::stringWidth(FONT_CHICAGO, m.title) + 28;
+                    for (const auto& it : m.items) {
+                        mw = std::max(mw, BitmapFonts::stringWidth(FONT_CHICAGO, it.text) + 46);
+                    }
+                }
+                int sw = static_cast<int>(mem_.screenWidth());
+                int sh = static_cast<int>(mem_.screenHeight());
+                int left = std::clamp(foundX, 2, std::max(2, sw - mw - 4));
+                int top = 20;
+                int bot = std::min(sh - 4, top + mh);
+                MacRect mr = {static_cast<int16_t>(top), static_cast<int16_t>(left),
+                              static_cast<int16_t>(bot), static_cast<int16_t>(left + mw)};
+
+                menuTrack_ = {};
+                menuTrack_.active = true;
+                menuTrack_.menuIdx = static_cast<size_t>(foundIdx);
+                menuTrack_.menuHandle = m.handle;
+                menuTrack_.mdefProc = hasCustomMDEF ? mprocAddr : 0;
+                menuTrack_.menuID = m.menuID;
+                menuTrack_.menuRect = mr;
+                menuTrack_.chosenItem = 0;
+
+                hilitedMenuID_ = m.menuID;
+                drawAppMenuBar();
+                saveUnderMenu(mr);
+
+                if (hasCustomMDEF) {
+                    menuTrack_.rectRamAddr = mem_.newPtr(12, true);
+                    menuTrack_.itemRamAddr = menuTrack_.rectRamAddr ? (menuTrack_.rectRamAddr + 8) : 0;
+                    if (menuTrack_.rectRamAddr) {
+                        mem_.writeRect(menuTrack_.rectRamAddr, mr);
+                        mem_.write16(menuTrack_.itemRamAddr, 0);
+                        // Draw menu shadow & white box, then call real 68k MDEF mDrawMsg (0)
+                        PortSurface savedSurf = qd_.targetSurface();
+                        qd_.clearTargetSurface();
+                        GrafState saved = qd_.state();
+                        qd_.resetClip(); qd_.setOrigin(0, 0); qd_.penNormal();
+                        qd_.setForeColor({0, 0, 0}); qd_.setBackColor({255, 255, 255});
+                        qd_.fillRect({static_cast<int16_t>(mr.top + 2), mr.right,
+                                      static_cast<int16_t>(mr.bottom + 2), static_cast<int16_t>(mr.right + 2)}, QuickDraw::PAT_BLACK);
+                        qd_.fillRect({mr.bottom, static_cast<int16_t>(mr.left + 2),
+                                      static_cast<int16_t>(mr.bottom + 2), static_cast<int16_t>(mr.right + 2)}, QuickDraw::PAT_BLACK);
+                        qd_.fillRect(mr, QuickDraw::PAT_WHITE);
+                        qd_.frameRect(mr);
+                        qd_.state() = saved;
+                        qd_.setTargetSurface(savedSurf);
+                        callMenuDefProc(mprocAddr, 0 /*mDrawMsg*/, m.handle, menuTrack_.rectRamAddr, 0, menuTrack_.itemRamAddr);
+                    }
+                } else {
+                    drawStandardMenu(m, mr, 0);
+                }
+            }
+
+            // Consume queued mouse events during active menu tracking
+            bool done = !mouseBtnDown_;
+            while (!events_.empty()) {
+                MacEvent ev = events_.front();
+                if (ev.what == MacEventWhat::mouseUp) {
+                    events_.pop_front();
+                    mousePos_ = ev.where;
+                    done = true;
+                    break;
+                } else if (ev.what == MacEventWhat::nullEvent) {
+                    events_.pop_front();
+                } else {
                     break;
                 }
-                x += w + 14;
             }
+
+            if (menuTrack_.mdefProc && menuTrack_.rectRamAddr) {
+                uint32_t curPt = (static_cast<uint32_t>(static_cast<uint16_t>(mousePos_.v)) << 16) |
+                                 static_cast<uint16_t>(mousePos_.h);
+                callMenuDefProc(menuTrack_.mdefProc, 1 /*mChooseMsg*/, menuTrack_.menuHandle,
+                                menuTrack_.rectRamAddr, curPt, menuTrack_.itemRamAddr);
+                menuTrack_.chosenItem = static_cast<int16_t>(mem_.read16(menuTrack_.itemRamAddr));
+            } else if (menuTrack_.menuIdx < menus_.size()) {
+                const HLEMenu& m = menus_[menuTrack_.menuIdx];
+                int16_t hover = 0;
+                if (menuTrack_.menuRect.contains(mousePos_.h, mousePos_.v)) {
+                    int idx = (mousePos_.v - menuTrack_.menuRect.top - 1) / 16;
+                    if (idx >= 0 && idx < static_cast<int>(m.items.size()) &&
+                        !m.items[static_cast<size_t>(idx)].isSeparator &&
+                        m.items[static_cast<size_t>(idx)].enabled) {
+                        hover = static_cast<int16_t>(idx + 1);
+                    }
+                }
+                if (hover != menuTrack_.chosenItem) {
+                    menuTrack_.chosenItem = hover;
+                    drawStandardMenu(m, menuTrack_.menuRect, hover);
+                }
+            }
+
+            if (!done) {
+                cpu_.pc = (cpu_.pc - 2) & 0x00FFFFFFu;
+                idleYieldFrame_ = true;
+                cpu_.requestYield();
+                return true;
+            }
+
+            uint32_t result = 0;
+            if (menuTrack_.chosenItem > 0) {
+                result = (static_cast<uint32_t>(static_cast<uint16_t>(menuTrack_.menuID)) << 16) |
+                         static_cast<uint16_t>(menuTrack_.chosenItem);
+            }
+            if (menuTrack_.rectRamAddr) {
+                mem_.disposePtr(menuTrack_.rectRamAddr);
+                menuTrack_.rectRamAddr = 0;
+                menuTrack_.itemRamAddr = 0;
+            }
+            restoreUnderMenu();
+            hilitedMenuID_ = 0;
+            drawAppMenuBar();
+            menuTrack_.active = false;
+            cpu_.pop32(); // startPt
             mem_.write32(cpu_.a[7], result);
             return true;
         }
@@ -4497,6 +4907,14 @@ bool Toolbox::handleEventTrap(uint16_t op) {
         }
         case 0xA975: { // _TickCount() -> uint32
             mem_.write32(cpu_.a[7], ticks_);
+            // Yield frame early when an app busy-waits in a tight TickCount() loop
+            // (e.g. Shufflepuck Café / MacPaint 2.0 splash/animation delays: ~100x lower host CPU!)
+            if ((isSpeedUnlocked() || turboSpeed_) && cdefDepth_ == 0 && dbBackDepth_ == 0 && userItemDepth_ == 0) {
+                if (++consecutiveTickPolls_ >= 16) {
+                    idleYieldFrame_ = true;
+                    cpu_.requestYield();
+                }
+            }
             return true;
         }
         case 0xA976: { // _GetKeys(VAR theKeys)
@@ -4843,6 +5261,9 @@ void Toolbox::drawDialog(uint32_t dlgPtr) {
         qd_.frameRect({static_cast<int16_t>(r.top + 3), static_cast<int16_t>(r.left + 3),
                        static_cast<int16_t>(r.bottom - 3), static_cast<int16_t>(r.right - 3)});
     }
+    // Clip all dialog items to the dialog content rect (exact Mac Dialog Manager clipping:
+    // hides intentionally off-screen buttons like DinoPark DLOG 301's hidden "OK" button!)
+    qd_.setClipRect(r);
 
     auto substParams = [&](std::string s) {
         for (int p = 0; p < 4; ++p) {
@@ -4935,8 +5356,29 @@ void Toolbox::drawDialog(uint32_t dlgPtr) {
                 while (p < txt.size() && (txt[p] == ' ' || txt[p] == '\r' || txt[p] == '\n')) ++p;
                 curY += 14;
             }
+        } else if (baseType == 0 && it.handle != 0) {
+            // Execute real 68k Pascal userItem draw proc: procedure MyItem(theWindow: WindowPtr; itemNo: Integer)
+            uint32_t procAddr = it.handle & 0x00FFFFFFu;
+            if (procAddr >= 0x000400u && procAddr < RAM_SIZE) {
+                qd_.state() = saved;
+                qd_.setTargetSurface(savedSurf);
+                callUserItemProc(procAddr, dlg->ptr, static_cast<int16_t>(i + 1));
+                qd_.clearTargetSurface();
+                qd_.setClipRect(r);
+                qd_.setOrigin(0, 0);
+                qd_.penNormal();
+                qd_.setForeColor({0, 0, 0});
+                qd_.setBackColor({255, 255, 255});
+            }
         }
     }
+    // Render any List Manager (Pack0) lists belonging to this dialog
+    for (const auto& lst : lists_) {
+        if ((lst.windowPtr & 0x00FFFFFFu) == (dlg->ptr & 0x00FFFFFFu)) {
+            drawList(lst);
+        }
+    }
+    qd_.resetClip();
     qd_.drawDesktopCorners();
     qd_.state() = saved;
     qd_.setTargetSurface(savedSurf);
@@ -5080,15 +5522,27 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                         int lx = ev.where.h - dlg->bounds.left;
                         int ly = ev.where.v - dlg->bounds.top;
                         // Hit-test all enabled dialog items (itemDisable bit 0x80 clear) in DITL order
+                        bool anyVisibleButton = false;
+                        MacRect localBounds = {0, 0, static_cast<int16_t>(dlg->bounds.height()),
+                                               static_cast<int16_t>(dlg->bounds.width())};
                         for (size_t i = 0; i < dlg->items.size(); ++i) {
                             const auto& it = dlg->items[i];
                             bool disabled = (it.itemType & 0x80) != 0;
                             int baseType = it.itemType & 0x7F;
                             bool clickable = !disabled || (baseType == 4 || baseType == 5 || baseType == 6 || baseType == 7);
+                            if (!it.hidden && (baseType == 4 || baseType == 5 || baseType == 6 || baseType == 7) &&
+                                it.box.left < localBounds.right && it.box.right > localBounds.left &&
+                                it.box.top < localBounds.bottom && it.box.bottom > localBounds.top) {
+                                anyVisibleButton = true;
+                            }
                             if (!it.hidden && clickable && it.box.contains(lx, ly)) {
                                 hitItem = static_cast<int16_t>(i + 1);
                                 break;
                             }
+                        }
+                        // Dismiss-on-click dialogs with off-screen hidden OK button (e.g. DinoPark DLOG 301 "Click Here!")
+                        if (hitItem == 0 && !anyVisibleButton && dlg->bounds.contains(ev.where.h, ev.where.v)) {
+                            hitItem = 1;
                         }
                     } else {
                         hitItem = 1;
@@ -7026,8 +7480,297 @@ void Toolbox::invokeDoubleBackProc(uint32_t procAddr, uint32_t chan, uint32_t db
     trampolineReturnPC_ = savedTrampRet;
 }
 
+void Toolbox::callUserItemProc(uint32_t procAddr, uint32_t dlgPtr, int16_t itemNo) {
+    procAddr &= 0x00FFFFFFu;
+    if (!procAddr || !userItemFinishTramp_ || userItemDepth_ > 0 || cpu_.halted) return;
+
+    uint32_t savedD[8], savedA[8];
+    for (int i = 0; i < 8; ++i) { savedD[i] = cpu_.d[i]; savedA[i] = cpu_.a[i]; }
+    uint32_t savedPC = cpu_.pc;
+    uint16_t savedSR = cpu_.sr;
+    bool savedYield = cpu_.yieldRequested;
+    bool savedIdle = idleYieldFrame_;
+    uint32_t savedTrampRet = trampolineReturnPC_;
+    uint32_t savedPort = currentPort_;
+
+    currentPort_ = dlgPtr & 0x00FFFFFFu;
+    if (qdGlobalsPtr_ && currentPort_) mem_.write32(qdGlobalsPtr_, currentPort_);
+    if (currentPort_) syncQuickDrawFromPort(currentPort_);
+
+    // Pascal calling convention: procedure UserItem(theWindow: WindowPtr; itemNo: Integer)
+    cpu_.push32(dlgPtr);
+    cpu_.push16(static_cast<uint16_t>(itemNo));
+    cpu_.push32(userItemFinishTramp_);
+    cpu_.pc = procAddr;
+    cpu_.yieldRequested = false;
+    userItemDepth_++;
+    userItemReturned_ = false;
+
+    int budget = 500000;
+    while (!userItemReturned_ && !cpu_.halted && budget > 0) {
+        int ran = cpu_.run(std::min(budget, 8192));
+        budget -= ran;
+        if (ran == 0) break;
+    }
+
+    userItemDepth_--;
+    for (int i = 0; i < 8; ++i) { cpu_.d[i] = savedD[i]; cpu_.a[i] = savedA[i]; }
+    cpu_.pc = savedPC;
+    cpu_.sr = savedSR;
+    cpu_.yieldRequested = savedYield;
+    idleYieldFrame_ = savedIdle;
+    trampolineReturnPC_ = savedTrampRet;
+    currentPort_ = savedPort;
+    if (qdGlobalsPtr_ && currentPort_) mem_.write32(qdGlobalsPtr_, currentPort_);
+    if (currentPort_) syncQuickDrawFromPort(currentPort_);
+}
+
+void Toolbox::callMenuDefProc(uint32_t procAddr, int16_t msg, uint32_t menuH,
+                              uint32_t rectPtr, uint32_t hitPt, uint32_t whichItemPtr) {
+    procAddr &= 0x00FFFFFFu;
+    if (!procAddr || !mdefFinishTramp_ || mdefDepth_ > 0 || cpu_.halted) return;
+
+    uint32_t savedD[8], savedA[8];
+    for (int i = 0; i < 8; ++i) { savedD[i] = cpu_.d[i]; savedA[i] = cpu_.a[i]; }
+    uint32_t savedPC = cpu_.pc;
+    uint16_t savedSR = cpu_.sr;
+    bool savedYield = cpu_.yieldRequested;
+    bool savedIdle = idleYieldFrame_;
+    uint32_t savedTrampRet = trampolineReturnPC_;
+    uint32_t savedPort = currentPort_;
+
+    // MDEF draws in screen coordinates (WMgrPort / screenPort)
+    currentPort_ = screenPort_;
+    if (qdGlobalsPtr_ && currentPort_) mem_.write32(qdGlobalsPtr_, currentPort_);
+    if (currentPort_) syncQuickDrawFromPort(currentPort_);
+
+    // Pascal calling convention:
+    // procedure MyMenu(message: Integer; theMenu: MenuHandle; VAR menuRect: Rect; hitPt: Point; VAR whichItem: Integer)
+    cpu_.push16(static_cast<uint16_t>(msg));
+    cpu_.push32(menuH);
+    cpu_.push32(rectPtr);
+    cpu_.push32(hitPt);
+    cpu_.push32(whichItemPtr);
+    cpu_.push32(mdefFinishTramp_);
+    cpu_.pc = procAddr;
+    cpu_.yieldRequested = false;
+    mdefDepth_++;
+    mdefReturned_ = false;
+
+    int budget = 500000;
+    while (!mdefReturned_ && !cpu_.halted && budget > 0) {
+        int ran = cpu_.run(std::min(budget, 8192));
+        budget -= ran;
+        if (ran == 0) break;
+    }
+
+    mdefDepth_--;
+    for (int i = 0; i < 8; ++i) { cpu_.d[i] = savedD[i]; cpu_.a[i] = savedA[i]; }
+    cpu_.pc = savedPC;
+    cpu_.sr = savedSR;
+    cpu_.yieldRequested = savedYield;
+    idleYieldFrame_ = savedIdle;
+    trampolineReturnPC_ = savedTrampRet;
+    currentPort_ = savedPort;
+    if (qdGlobalsPtr_ && currentPort_) mem_.write32(qdGlobalsPtr_, currentPort_);
+    if (currentPort_) syncQuickDrawFromPort(currentPort_);
+}
+
+void Toolbox::prepareForMixedModeBridge(const ResourceFork& rsrc, const MountedVolume* volume) {
+    // Initialize lightweight 68k execution environment inside the active PPC app's shared RAM
+    // without touching PPC display/heap state, so CallUniversalProc -> 68k MDRV #11 works natively!
+    appRunning_ = false;
+    appCrashed_ = false;
+    mixedModeActive_ = true;
+    dbStream_ = {};
+    soundDriverAsyncPB_ = 0;
+    dbBackDepth_ = 0;
+    dbBackReturned_ = false;
+    mixedModeDepth_ = 0;
+    mixedModeReturned_ = false;
+    vfs_.reset();
+    vfs_.initApplication("", rsrc, {}, 0);
+    if (volume) {
+        vfs_.mountVolume(*volume, MacVFS::APP_DIR_ID);
+    }
+
+    // Ensure 68k stack, SdVolume (unmuted!), and finish trampolines are allocated in shared heap
+    uint32_t stackBuf = mem_.newPtr(65536u, true);
+    cpu_.reset();
+    cpu_.halted = false;
+    cpu_.a[7] = stackBuf ? ((stackBuf + 65024u) & 0x00FFFFFCu) : (HEAP_END - 4096u);
+    cpu_.a[5] = mem_.read32(lm::CurrentA5);
+    mem_.write8(0x0260, 7); // SdVolume = max (required by MDRV #11 synth!)
+    dbBackFinishTramp_ = mem_.newPtr(4, true);
+    if (dbBackFinishTramp_) mem_.write16(dbBackFinishTramp_, 0xAE7D);
+    mixedModeFinishTramp_ = mem_.newPtr(4, true);
+    if (mixedModeFinishTramp_) mem_.write16(mixedModeFinishTramp_, 0xAE7B);
+    cpu_.setTrapHandler([this](uint16_t op, M68kCPU&) { handleTrap(op); });
+}
+
+uint32_t Toolbox::call68kMixedMode(uint32_t proc68k, uint32_t procInfo, const uint32_t* args, int nargs) {
+    proc68k &= 0x00FFFFFFu;
+    if (!proc68k || proc68k >= RAM_SIZE || !mixedModeFinishTramp_ || mixedModeDepth_ >= 4 || cpu_.halted) {
+        return 0;
+    }
+
+    uint32_t savedD[8], savedA[8];
+    for (int i = 0; i < 8; ++i) { savedD[i] = cpu_.d[i]; savedA[i] = cpu_.a[i]; }
+    uint32_t savedPC = cpu_.pc;
+    uint16_t savedSR = cpu_.sr;
+    bool savedYield = cpu_.yieldRequested;
+    bool savedIdle = idleYieldFrame_;
+    uint32_t savedTrampRet = trampolineReturnPC_;
+
+    uint32_t conv = procInfo & 0x0Fu;
+    uint32_t resSize = (procInfo >> 4) & 0x03u;
+    uint32_t cStackCleanBytes = 0;
+
+    auto setRegByMixedModeCode = [&](uint32_t code, uint32_t val) {
+        switch (code & 0x0Fu) {
+            case 0: cpu_.d[0] = val; break;
+            case 1: cpu_.d[1] = val; break;
+            case 2: cpu_.d[2] = val; break;
+            case 3: cpu_.d[3] = val; break;
+            case 4: cpu_.a[0] = val; break;
+            case 5: cpu_.a[1] = val; break;
+            case 6: cpu_.a[2] = val; break;
+            case 7: cpu_.a[3] = val; break;
+            case 8: cpu_.d[4] = val; break;
+            case 9: cpu_.d[5] = val; break;
+            case 10: cpu_.d[6] = val; break;
+            case 11: cpu_.d[7] = val; break;
+            case 12: cpu_.a[4] = val; break;
+            case 13: cpu_.a[5] = val; break;
+            case 14: cpu_.a[6] = val; break;
+            default: break;
+        }
+    };
+    auto getRegByMixedModeCode = [&](uint32_t code) -> uint32_t {
+        switch (code & 0x0Fu) {
+            case 0: return cpu_.d[0];
+            case 1: return cpu_.d[1];
+            case 2: return cpu_.d[2];
+            case 3: return cpu_.d[3];
+            case 4: return cpu_.a[0];
+            case 5: return cpu_.a[1];
+            case 6: return cpu_.a[2];
+            case 7: return cpu_.a[3];
+            case 8: return cpu_.d[4];
+            case 9: return cpu_.d[5];
+            case 10: return cpu_.d[6];
+            case 11: return cpu_.d[7];
+            case 12: return cpu_.a[4];
+            case 13: return cpu_.a[5];
+            case 14: return cpu_.a[6];
+            default: return cpu_.d[0];
+        }
+    };
+
+    if (procInfo == 0u) {
+        // Legacy VBL / raw ProcPtr call without ProcInfo: pass arg[0] in A0 and push on stack
+        if (nargs > 0 && args) {
+            cpu_.a[0] = args[0];
+            cpu_.d[0] = args[0];
+        }
+    } else if (conv == 2u) { // kRegisterBased
+        for (int i = 0; i < 4 && i < nargs && args; ++i) {
+            uint32_t field = (procInfo >> (11 + i * 5)) & 0x1Fu;
+            uint32_t sz = field & 0x03u;
+            if (sz == 0) break;
+            uint32_t regCode = (field >> 2) & 0x07u;
+            uint32_t v = args[i];
+            if (sz == 1) v &= 0xFFu;
+            else if (sz == 2) v &= 0xFFFFu;
+            setRegByMixedModeCode(regCode, v);
+        }
+    } else if (conv == 1u || conv == 8u) { // kCStackBased / kThinkCStackBased
+        uint32_t pSizes[13];
+        int pCount = 0;
+        for (int i = 0; i < 13 && i < nargs; ++i) {
+            uint32_t sz = (procInfo >> (6 + i * 2)) & 0x03u;
+            if (sz == 0) break;
+            pSizes[pCount++] = sz;
+        }
+        for (int i = pCount - 1; i >= 0; --i) {
+            uint32_t v = args ? args[i] : 0;
+            if (pSizes[i] == 3) { cpu_.push32(v); cStackCleanBytes += 4; }
+            else { cpu_.push16(static_cast<uint16_t>(v & 0xFFFFu)); cStackCleanBytes += 2; }
+        }
+    } else { // kPascalStackBased (0) or dispatched Pascal (4, 5, 7)
+        if (resSize == 3) cpu_.push32(0);
+        else if (resSize == 1 || resSize == 2) cpu_.push16(0);
+
+        int shift = (conv == 4u || conv == 5u || conv == 7u) ? 10 : 6;
+        if ((conv == 4u || conv == 5u) && nargs > 0 && args) {
+            if (conv == 4u) cpu_.d[0] = args[0];
+            else cpu_.d[1] = args[0];
+        }
+        int startIdx = (conv == 4u || conv == 5u) ? 1 : 0;
+        for (int i = startIdx; i < nargs && shift <= 30; ++i, shift += 2) {
+            uint32_t sz = (procInfo >> shift) & 0x03u;
+            if (sz == 0) break;
+            uint32_t v = args ? args[i] : 0;
+            if (sz == 1) cpu_.push16(static_cast<uint16_t>((v & 0xFFu) << 8));
+            else if (sz == 2) cpu_.push16(static_cast<uint16_t>(v & 0xFFFFu));
+            else cpu_.push32(v);
+        }
+    }
+
+    cpu_.push32(mixedModeFinishTramp_);
+    cpu_.pc = proc68k;
+    cpu_.yieldRequested = false;
+    mixedModeDepth_++;
+    mixedModeReturned_ = false;
+
+    int budget = 1000000;
+    while (!mixedModeReturned_ && !cpu_.halted && budget > 0) {
+        int ran = cpu_.run(std::min(budget, 8192));
+        budget -= ran;
+        if (ran == 0) break;
+    }
+
+    uint32_t result = 0;
+    if (procInfo == 0u) {
+        result = cpu_.d[0];
+    } else if (conv == 2u) {
+        if (resSize != 0) {
+            uint32_t rReg = (procInfo >> 6) & 0x1Fu;
+            result = getRegByMixedModeCode(rReg);
+            if (resSize == 1) result &= 0xFFu;
+            else if (resSize == 2) result &= 0xFFFFu;
+        }
+    } else if (conv == 1u || conv == 8u) {
+        cpu_.a[7] += cStackCleanBytes;
+        result = cpu_.d[0];
+        if (resSize == 1) result &= 0xFFu;
+        else if (resSize == 2) result &= 0xFFFFu;
+    } else {
+        if (resSize == 1) result = (cpu_.pop16() >> 8) & 0xFFu;
+        else if (resSize == 2) result = cpu_.pop16();
+        else if (resSize == 3) result = cpu_.pop32();
+    }
+
+    mixedModeDepth_--;
+    for (int i = 0; i < 8; ++i) { cpu_.d[i] = savedD[i]; cpu_.a[i] = savedA[i]; }
+    cpu_.pc = savedPC;
+    cpu_.sr = savedSR;
+    cpu_.yieldRequested = savedYield;
+    idleYieldFrame_ = savedIdle;
+    trampolineReturnPC_ = savedTrampRet;
+    return result;
+}
+
+void Toolbox::pumpMixedModeFrame() {
+    if (!mixedModeActive_ || cpu_.halted) return;
+    ticks_ = mem_.read32(lm::Ticks);
+    if (dbStream_.active) {
+        pumpDoubleBufferAudio();
+    }
+}
+
 void Toolbox::pumpDoubleBufferAudio() {
-    if (!dbStream_.active || !audio_ || !appRunning_ || cpu_.halted || dbBackDepth_ > 0) return;
+    if (!dbStream_.active || !audio_ || (!appRunning_ && !mixedModeActive_) || cpu_.halted || dbBackDepth_ > 0) return;
     int chId = static_cast<int>(dbStream_.chan & 0x00FFFFFFu);
     int safety = 0;
     while (dbStream_.active && !cpu_.halted && audio_->queuedStreamFrames(chId) < 4096u && safety++ < 8) {
@@ -7091,6 +7834,46 @@ bool Toolbox::handleSoundDispatch() {
             cpu_.pop32();
             return true;
         }
+        case 0x00000010u: { // MACEVersion() -> NumVersion(4)
+            mem_.write32(cpu_.a[7], 0x01008000u); // MACE 1.0
+            return true;
+        }
+        case 0x00080010u: // Exp1to3(inBuf, outBuf, cnt, inState, outState, numCh, whichCh)
+        case 0x0E080010u:
+        case 0x000C0010u: // Exp1to6(inBuf, outBuf, cnt, inState, outState, numCh, whichCh)
+        case 0x0E0C0010u: {
+            uint32_t whichCh = cpu_.pop32();
+            uint32_t numCh   = std::max<uint32_t>(1u, cpu_.pop32());
+            uint32_t outStP  = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t inStP   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t cnt     = cpu_.pop32();
+            uint32_t outBufP = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t inBufP  = cpu_.pop32() & 0x00FFFFFFu;
+            bool is1to6 = ((d0 & 0x00FF0000u) == 0x000C0000u);
+            if (inBufP && outBufP && cnt > 0 && inBufP < RAM_SIZE && outBufP < RAM_SIZE) {
+                uint32_t inStride = (is1to6 ? 1u : 2u) * numCh;
+                uint32_t maxPkts = std::min<uint32_t>(cnt, std::min<uint32_t>((RAM_SIZE - inBufP) / inStride,
+                                                                              (RAM_SIZE - outBufP) / 6u));
+                if (maxPkts > 0) {
+                    std::vector<uint8_t> inBuf(static_cast<size_t>(maxPkts) * inStride);
+                    std::vector<uint8_t> outBuf(static_cast<size_t>(maxPkts) * 6u);
+                    mem_.readBytes(inBufP, inBuf.data(), static_cast<uint32_t>(inBuf.size()));
+                    uint8_t stIn[MacAudio::MACE_STATE_BLOCK_SIZE]{};
+                    uint8_t stOut[MacAudio::MACE_STATE_BLOCK_SIZE]{};
+                    const uint8_t* pInSt = nullptr;
+                    if (inStP && inStP + MacAudio::MACE_STATE_BLOCK_SIZE <= RAM_SIZE) {
+                        mem_.readBytes(inStP, stIn, MacAudio::MACE_STATE_BLOCK_SIZE);
+                        pInSt = stIn;
+                    }
+                    uint8_t* pOutSt = (outStP && outStP + MacAudio::MACE_STATE_BLOCK_SIZE <= RAM_SIZE) ? stOut : nullptr;
+                    if (is1to6) MacAudio::exp1to6(inBuf.data(), outBuf.data(), maxPkts, pInSt, pOutSt, numCh, whichCh);
+                    else        MacAudio::exp1to3(inBuf.data(), outBuf.data(), maxPkts, pInSt, pOutSt, numCh, whichCh);
+                    mem_.writeBytes(outBufP, outBuf.data(), static_cast<uint32_t>(outBuf.size()));
+                    if (pOutSt) mem_.writeBytes(outStP, stOut, MacAudio::MACE_STATE_BLOCK_SIZE);
+                }
+            }
+            return true;
+        }
         case 0x000C0008u: { // SndSoundManagerVersion() -> NumVersion(4)
             mem_.write32(cpu_.a[7], 0x03008000u); // Sound Manager 3.0.0
             return true;
@@ -7110,6 +7893,7 @@ bool Toolbox::handleSoundDispatch() {
             uint32_t chan   = cpu_.pop32() & 0x00FFFFFFu;
             if (params && params + 24u <= RAM_SIZE) {
                 dbStream_ = {};
+    soundDriverAsyncPB_ = 0;
                 dbStream_.active = true;
                 dbStream_.chan = chan;
                 dbStream_.headerPtr = params;

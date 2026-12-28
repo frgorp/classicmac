@@ -179,6 +179,16 @@ public:
     // Callback when PPC app calls ExitToShell / exit()
     std::function<void()> onExitToShell;
 
+    // Mixed Mode PPC -> 68k callback bridge (invoked when CallUniversalProc targets a 68k ProcPtr
+    // or a RoutineDescriptor with ISA == kM68kISA (0), such as Wolfenstein 3D's 68k MDRV #11 synth!)
+    using M68kCallBridge = std::function<uint32_t(uint32_t proc68k, uint32_t procInfo,
+                                                  const uint32_t* args, int nargs)>;
+    void setM68kCallBridge(M68kCallBridge bridge) { m68kCallBridge_ = std::move(bridge); }
+    // Optional per-frame 68k tick hook (pumps 68k MDRV double-buffer music/VBL while PPC app runs)
+    void setM68kFrameTick(std::function<void()> hook) { m68kFrameTick_ = std::move(hook); }
+    // Reverse Mixed Mode (68k -> PPC): invoke a PPC RoutineDescriptor (0xAAFE) hit by M68kCPU
+    bool invokePPCRoutineDescriptor(uint32_t rdAddr, const uint32_t* args, uint32_t argCount, uint32_t& outResult);
+
     // PowerPC CFM ABI argument / return helpers (public for modular dispatch helpers)
     inline uint32_t argU32(uint32_t idx) const {
         if (idx < 8u) return cpu_.gpr[3u + idx];
@@ -202,9 +212,12 @@ public:
     std::string readCString(uint32_t addr, size_t maxLen = 65536) const;
     void writeCString(uint32_t addr, const std::string& s, size_t maxBufSize = 0);
 
-    // Mixed Mode helper: unwrap a RoutineDescriptor UPP (0xAAFE) or direct TVector
+    // Mixed Mode helpers: unwrap a RoutineDescriptor UPP (0xAAFE) to PPC TVector or 68k ProcPtr
     uint32_t resolveUPPToTVector(uint32_t upp) const;
+    bool     resolveUPPToM68k(uint32_t upp, uint32_t fallbackProcInfo,
+                              uint32_t& outProc68k, uint32_t& outProcInfo) const;
     uint32_t createRoutineDescriptor(uint32_t tvecAddr, uint32_t procInfo, uint8_t isa = 1u);
+    uint32_t createFatRoutineDescriptor(uint32_t m68kProc, uint32_t ppcProc, uint32_t procInfo);
 
     // Draw app chrome (menu bar + windows)
     void drawAppChrome();
@@ -320,11 +333,29 @@ private:
 
     void pumpDoubleBufferStream(PPCDoubleBufStream& stream);
     void pumpDoubleBufferStreams();
+    void tickVBLTasks();
+    uint32_t invokeAsyncTVector(uint32_t tvecAddr, const uint32_t* args, uint32_t argCount);
 
     // DrawSprocket context state
     uint32_t dspContextPtr_ = 0;
     uint32_t dspBackBufGWorld_ = 0;
     uint32_t dspState_ = 0; // 0=active, 1=paused, 2=inactive
+
+    // Extended Time Manager task tracking (for high-precision InsTime/PrimeTime/RmvTime)
+    struct PPCTMTask {
+        uint32_t addr = 0;
+        int32_t  initialCount = 0;
+        bool     active = false;
+        std::chrono::steady_clock::time_point startTime{};
+    };
+    std::unordered_map<uint32_t, PPCTMTask> tmTasks_;
+    std::vector<uint32_t> vblTasks_;
+    uint32_t sysOwnerNameHandle_ = 0;
+    bool     sysResErrClear_     = false;
+
+    // Mixed Mode PPC -> 68k bridge & per-frame tick hook
+    M68kCallBridge m68kCallBridge_;
+    std::function<void()> m68kFrameTick_;
 
     // AppleEvent handlers (key = (uint64_t(eventClass)<<32) | eventID)
     std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> aeHandlers_;

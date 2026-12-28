@@ -22,6 +22,48 @@ uint32_t rd32be(const uint8_t* p) {
     return (static_cast<uint32_t>(rd16be(p)) << 16) | rd16be(p + 2);
 }
 
+// Clean-room Apple MACE 3:1 & 6:1 codec parameters and state serialization.
+// All-zero state matches fresh initialization so zero-filled Apple StateBlocks work seamlessly.
+struct MaceState {
+    int32_t index = 0;      // Adaptive step-size index (>= 0, lookup uses (index >> 4) & 0x7F)
+    float level = 0.0f;     // Leaky predictor state (MAC3) / previous output sample (MAC6)
+    float prevDelta = 0.0f; // Previous quantized delta for MAC6 2-tap zero (d[n] + d[n-1])
+    float factor = 0.0f;    // Adaptive 1-pole predictor coefficient in [-1.0, +0.985] (MAC6)
+};
+static_assert(sizeof(MaceState) <= MacAudio::MACE_STATE_BLOCK_SIZE, "MaceState fits in 128-byte StateBlock");
+
+constexpr int32_t kMaceStep3[8] = {-13, 8, 76, 222, 222, 76, 8, -13};
+constexpr int32_t kMaceStep2[4] = {-18, 140, 140, -18};
+constexpr float   kMaceMag3[4]  = {0.11f, 0.34f, 0.64f, 1.00f};
+constexpr float   kMaceMag2[2]  = {0.27f, 0.72f};
+
+const float* maceScaleTable3() {
+    static const struct Init {
+        float t[128];
+        Init() {
+            for (int i = 0; i < 128; ++i) {
+                t[i] = 1.25f * std::pow(2.0f, static_cast<float>(i) / 16.0f);
+            }
+        }
+    } tbl;
+    return tbl.t;
+}
+
+inline uint8_t floatToPcm8(float v) {
+    int s = static_cast<int>(std::lround(v)) + 128;
+    return static_cast<uint8_t>(std::clamp(s, 0, 255));
+}
+
+inline void decodeMaceCode(uint8_t code, bool is3Bit, float scale, float& outDelta, int32_t& outStep) {
+    if (is3Bit) {
+        outDelta = (code < 4u) ? (kMaceMag3[code] * scale) : (-kMaceMag3[7u - code] * scale);
+        outStep  = kMaceStep3[code & 7u];
+    } else {
+        outDelta = (code < 2u) ? (kMaceMag2[code] * scale) : (-kMaceMag2[3u - code] * scale);
+        outStep  = kMaceStep2[code & 3u];
+    }
+}
+
 } // namespace
 
 MacAudio::~MacAudio() {
@@ -299,7 +341,36 @@ bool MacAudio::decodeSoundHeader(const uint8_t* hdr, size_t maxLen,
             return true;
         }
 
-        // Unsupported compressed codec (e.g. MACE 3:1/6:1): graceful silent stub of matching short duration
+        constexpr uint32_t kMac3 = 0x4D414333u; // 'MAC3'
+        constexpr uint32_t kMac6 = 0x4D414336u; // 'MAC6'
+        bool isMac3 = (compID == 3 || fmt == kMac3);
+        bool isMac6 = (compID == 4 || fmt == kMac6);
+        if (isMac3 || isMac6) {
+            size_t pktBytes = static_cast<size_t>(numChannels) * (isMac3 ? 2u : 1u);
+            size_t maxPkts = (maxLen - 64) / pktBytes;
+            size_t packets = std::min<size_t>(numFrames, maxPkts);
+            if (packets == 0) return false;
+
+            size_t totalSamples = packets * 6u;
+            outSamples.assign(totalSamples, 0.0f);
+            std::vector<uint8_t> chPcm(totalSamples);
+            const uint8_t* payload = hdr + 64;
+            float invCh = 1.0f / static_cast<float>(numChannels);
+
+            for (uint32_t ch = 1; ch <= numChannels; ++ch) {
+                if (isMac3) {
+                    exp1to3(payload, chPcm.data(), packets, nullptr, nullptr, numChannels, ch);
+                } else {
+                    exp1to6(payload, chPcm.data(), packets, nullptr, nullptr, numChannels, ch);
+                }
+                for (size_t i = 0; i < totalSamples; ++i) {
+                    outSamples[i] += ((static_cast<float>(chPcm[i]) - 128.0f) * (1.0f / 128.0f)) * invCh;
+                }
+            }
+            return true;
+        }
+
+        // Unsupported compressed codec: graceful silent stub of matching short duration
         size_t stubFrames = std::min<size_t>(numFrames, static_cast<size_t>(rate * 0.25));
         if (stubFrames == 0) stubFrames = 256;
         outSamples.assign(stubFrames, 0.0f);
@@ -418,6 +489,183 @@ bool MacAudio::playPcm8(const uint8_t* samples, size_t count, double sampleRate,
     }
     enqueuePcm(std::move(pcm), sampleRate, channelId);
     return true;
+}
+
+bool MacAudio::playSoundDriverBuffer(const uint8_t* synthRec, size_t byteCount, int channelId) {
+    if (!synthRec || byteCount < 6) return false;
+    // Guard against negative wildcard channelId accidentally clearing Sound Manager channels
+    int ch = (channelId >= 0) ? channelId : SOUND_DRIVER_CHANNEL;
+
+    int16_t mode = static_cast<int16_t>(rd16be(synthRec));
+    if (mode == 0) {
+        // Free-Form Synthesizer (FFSynthRec):
+        //   +0: int16 mode = 0 (ffMode)
+        //   +2: Fixed count (16.16 ratio relative to 22254.54545 Hz; e.g. 0x00008000 = 11127.27 Hz)
+        //   +6: raw 8-bit unsigned PCM samples (0x80 = center)
+        uint32_t fixedCount = rd32be(synthRec + 2);
+        double rate = (static_cast<double>(fixedCount) / 65536.0) * 22254.54545;
+        if (fixedCount == 0 || rate < 1000.0 || rate > 96000.0) {
+            rate = 22254.54545;
+        }
+        size_t sampleCount = byteCount - 6;
+        if (sampleCount == 0) return false;
+
+        std::vector<float> pcm(sampleCount);
+        const uint8_t* wave = synthRec + 6;
+        for (size_t i = 0; i < sampleCount; ++i) {
+            pcm[i] = (static_cast<float>(wave[i]) - 128.0f) * (1.0f / 128.0f);
+        }
+        // Classic .Sound driver is monophonic: a new StartSound replaces any active .Sound buffer
+        stopChannel(ch);
+        enqueuePcm(std::move(pcm), rate, ch);
+        return true;
+    }
+
+    if (mode == -1) {
+        // Square-Wave Synthesizer (SWSynthRec):
+        //   +0: int16 mode = -1 (swMode)
+        //   +2: array of Tone triplets { uint16 count, uint16 amplitude (0..255), uint16 duration (ticks) }
+        //       terminated by {0, 0, 0}. Frequency = 783360.0 / count Hz.
+        constexpr double kSwRate = 22254.54545;
+        constexpr size_t kMaxSwSamples = 222545; // Cap at 10 seconds
+        std::vector<float> pcm;
+        double phase = 0.0;
+
+        for (size_t off = 2; off + 6 <= byteCount && pcm.size() < kMaxSwSamples; off += 6) {
+            uint16_t count = rd16be(synthRec + off);
+            uint16_t amp   = rd16be(synthRec + off + 2);
+            uint16_t dur   = rd16be(synthRec + off + 4);
+            if (count == 0 && amp == 0 && dur == 0) break;
+            if (dur == 0) continue;
+
+            size_t nSamp = static_cast<size_t>(std::lround((static_cast<double>(dur) / 60.0) * kSwRate));
+            nSamp = std::min(nSamp, kMaxSwSamples - pcm.size());
+            double freq = (count > 0) ? std::clamp(783360.0 / static_cast<double>(count), 30.0, 10000.0) : 0.0;
+            float gain = std::clamp(static_cast<float>(amp) / 255.0f, 0.0f, 1.0f) * 0.45f;
+            double dPhase = freq / kSwRate;
+
+            size_t base = pcm.size();
+            pcm.resize(base + nSamp, 0.0f);
+            if (freq > 0.0 && gain > 0.0f) {
+                for (size_t i = 0; i < nSamp; ++i) {
+                    pcm[base + i] = (phase < 0.5) ? gain : -gain;
+                    phase += dPhase;
+                    if (phase >= 1.0) phase -= std::floor(phase);
+                }
+            }
+        }
+        if (pcm.empty()) return false;
+        stopChannel(ch);
+        enqueuePcm(std::move(pcm), kSwRate, ch);
+        return true;
+    }
+
+    return false;
+}
+
+void MacAudio::exp1to3(const uint8_t* inBuf, uint8_t* outBuf, size_t packetCount,
+                       const uint8_t* inState, uint8_t* outState,
+                       uint32_t numChannels, uint32_t whichChannel) {
+    if (!inBuf || !outBuf || packetCount == 0) return;
+    uint32_t nCh = std::max<uint32_t>(1u, numChannels);
+    uint32_t chIdx = (whichChannel >= 1u && whichChannel <= nCh) ? (whichChannel - 1u) : 0u;
+
+    MaceState st{};
+    if (inState) {
+        std::memcpy(&st, inState, sizeof(MaceState));
+        if (st.index < 0) st.index = 0;
+        if (!std::isfinite(st.level)) st.level = 0.0f;
+    }
+
+    const float* scaleTbl = maceScaleTable3();
+    size_t outPos = 0;
+
+    for (size_t pkt = 0; pkt < packetCount; ++pkt) {
+        const uint8_t* p = inBuf + (pkt * static_cast<size_t>(nCh) + static_cast<size_t>(chIdx)) * 2u;
+        for (int b = 0; b < 2; ++b) {
+            uint8_t byte = p[b];
+            // MACE 3:1 packs 3 codes per byte LSB-first: bits [2:0] (3-bit), [4:3] (2-bit), [7:5] (3-bit)
+            const uint8_t codes[3] = {
+                static_cast<uint8_t>(byte & 0x07u),
+                static_cast<uint8_t>((byte >> 3) & 0x03u),
+                static_cast<uint8_t>((byte >> 5) & 0x07u)
+            };
+            const bool is3Bit[3] = {true, false, true};
+
+            for (int k = 0; k < 3; ++k) {
+                float sc = scaleTbl[(static_cast<uint32_t>(st.index) >> 4) & 0x7Fu];
+                float delta = 0.0f;
+                int32_t step = 0;
+                decodeMaceCode(codes[k], is3Bit[k], sc, delta, step);
+                st.index = std::max<int32_t>(0, st.index + step - (st.index >> 5));
+                st.level = std::clamp(st.level * 0.875f + delta, -128.0f, 127.0f);
+                outBuf[outPos++] = floatToPcm8(st.level);
+            }
+        }
+    }
+
+    if (outState) {
+        std::memcpy(outState, &st, sizeof(MaceState));
+    }
+}
+
+void MacAudio::exp1to6(const uint8_t* inBuf, uint8_t* outBuf, size_t packetCount,
+                       const uint8_t* inState, uint8_t* outState,
+                       uint32_t numChannels, uint32_t whichChannel) {
+    if (!inBuf || !outBuf || packetCount == 0) return;
+    uint32_t nCh = std::max<uint32_t>(1u, numChannels);
+    uint32_t chIdx = (whichChannel >= 1u && whichChannel <= nCh) ? (whichChannel - 1u) : 0u;
+
+    MaceState st{};
+    if (inState) {
+        std::memcpy(&st, inState, sizeof(MaceState));
+        if (st.index < 0) st.index = 0;
+        if (!std::isfinite(st.level)) st.level = 0.0f;
+        if (!std::isfinite(st.prevDelta)) st.prevDelta = 0.0f;
+        if (!std::isfinite(st.factor)) st.factor = 0.0f;
+        st.factor = std::clamp(st.factor, -1.0f, 0.985f);
+    }
+
+    const float* scaleTbl = maceScaleTable3();
+    size_t outPos = 0;
+
+    for (size_t pkt = 0; pkt < packetCount; ++pkt) {
+        uint8_t byte = inBuf[pkt * static_cast<size_t>(nCh) + static_cast<size_t>(chIdx)];
+        // MACE 6:1 packs 3 codes per byte MSB-first: bits [7:5] (3-bit), [4:3] (2-bit), [2:0] (3-bit)
+        const uint8_t codes[3] = {
+            static_cast<uint8_t>((byte >> 5) & 0x07u),
+            static_cast<uint8_t>((byte >> 3) & 0x03u),
+            static_cast<uint8_t>(byte & 0x07u)
+        };
+        const bool is3Bit[3] = {true, false, true};
+
+        for (int k = 0; k < 3; ++k) {
+            float sc = 0.5f * scaleTbl[(static_cast<uint32_t>(st.index) >> 4) & 0x7Fu];
+            float delta = 0.0f;
+            int32_t step = 0;
+            decodeMaceCode(codes[k], is3Bit[k], sc, delta, step);
+            st.index = std::max<int32_t>(0, st.index + step - (st.index >> 5));
+
+            // 1-pole adaptive predictor + 2-tap zero (d[n] + d[n-1])
+            float rawCur = st.factor * st.level + delta + st.prevDelta;
+            float cur = std::clamp(rawCur, -128.0f, 127.0f);
+
+            float prod = rawCur * st.level;
+            float sgn = (prod > 0.0f) ? 1.0f : ((prod < 0.0f) ? -1.0f : 0.0f);
+            st.factor = std::clamp(st.factor * (255.0f / 256.0f) + (1.0f / 128.0f) * sgn, -1.0f, 0.985f);
+
+            // Quarter-sample linear 2x upsampling: (3*prev + cur)/4 and (prev + 3*cur)/4
+            outBuf[outPos++] = floatToPcm8((3.0f * st.level + cur) * 0.25f);
+            outBuf[outPos++] = floatToPcm8((st.level + 3.0f * cur) * 0.25f);
+
+            st.prevDelta = delta;
+            st.level = cur;
+        }
+    }
+
+    if (outState) {
+        std::memcpy(outState, &st, sizeof(MaceState));
+    }
 }
 
 void MacAudio::enqueueStreamPcm(int channelId, const uint8_t* data, size_t numFrames,

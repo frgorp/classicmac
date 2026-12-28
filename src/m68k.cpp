@@ -1,7 +1,11 @@
 #include "m68k.h"
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstring>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 namespace mac {
 
@@ -145,6 +149,8 @@ enum FastOp : uint8_t {
     FOP_MOVE_B_D_DISP,
     FOP_MOVE_W_D_DISP,
     FOP_MOVE_L_D_DISP,
+    FOP_MOVE_D_IDX,
+    FOP_MOVE_IDX_D,
     FOP_MOVE_W_IMM_D,
     FOP_MOVE_L_IMM_D,
     FOP_MOVE_W_IMM_PUSH,
@@ -154,6 +160,7 @@ enum FastOp : uint8_t {
     FOP_MOVEA_IND,
     FOP_MOVEA_POST,
     FOP_MOVEA_REG,
+    FOP_MOVEA_IDX,
 
     // Branches, loops, quick ops
     FOP_MOVEQ,
@@ -179,6 +186,8 @@ enum FastOp : uint8_t {
     FOP_JMP_IND,
     FOP_MOVEM_L_PUSH,
     FOP_MOVEM_L_POP,
+    FOP_MULL_REG,
+    FOP_DIVL_REG,
     FOP_EXT,
     FOP_SWAP,
     FOP_TST_D,
@@ -236,6 +245,7 @@ static void initFastOpTable() {
                     else if (sz != 1 && mode == 2) cls = FOP_MOVEA_IND;
                     else if (sz != 1 && mode == 3) cls = FOP_MOVEA_POST;
                     else if (sz != 1 && mode <= 1) cls = FOP_MOVEA_REG;
+                    else if (sz != 1 && mode == 6) cls = FOP_MOVEA_IDX;
                 } else {
                     bool safePostSrc = !(sz == 1 && reg == 7);
                     bool safePostDst = !(sz == 1 && dreg == 7);
@@ -263,6 +273,10 @@ static void initFastOpTable() {
                         cls = FOP_MOVE_DISP_PRE;
                     } else if (mode == 0 && dstMode == 5) {
                         cls = (sz == 1) ? FOP_MOVE_B_D_DISP : (sz == 2 ? FOP_MOVE_W_D_DISP : FOP_MOVE_L_D_DISP);
+                    } else if (mode == 0 && dstMode == 6) {
+                        cls = FOP_MOVE_D_IDX;
+                    } else if (mode == 6 && dstMode == 0) {
+                        cls = FOP_MOVE_IDX_D;
                     } else if (mode == 7 && reg == 4 && dstMode == 0 && sz != 1) {
                         cls = (sz == 2) ? FOP_MOVE_W_IMM_D : FOP_MOVE_L_IMM_D;
                     } else if (mode == 7 && reg == 4 && dstMode == 4 && dreg == 7 && sz != 1) {
@@ -284,6 +298,8 @@ static void initFastOpTable() {
                 else if ((op & 0xFFF8u) == 0x4ED0u) cls = FOP_JMP_IND;
                 else if ((op & 0xFFF8u) == 0x48E0u) cls = FOP_MOVEM_L_PUSH;
                 else if ((op & 0xFFF8u) == 0x4CD8u) cls = FOP_MOVEM_L_POP;
+                else if ((op & 0xFFF8u) == 0x4C00u) cls = FOP_MULL_REG;
+                else if ((op & 0xFFF8u) == 0x4C40u) cls = FOP_DIVL_REG;
                 else if ((op & 0xFFB8u) == 0x4880u && mode == 0) cls = FOP_EXT;
                 else if ((op & 0xFFF8u) == 0x4840u) cls = FOP_SWAP;
                 else if ((op & 0xFFF8u) == 0x4868u) cls = FOP_PEA_DISP;
@@ -909,8 +925,10 @@ void M68kCPU::execGroup4Misc(uint16_t op) {
             int64_t dividend = is64
                 ? ((static_cast<int64_t>(static_cast<int32_t>(d[dr])) << 32) | static_cast<uint32_t>(d[dq]))
                 : static_cast<int64_t>(static_cast<int32_t>(d[dq]));
-            int64_t q = dividend / static_cast<int32_t>(divisor);
-            int64_t r = dividend % static_cast<int32_t>(divisor);
+            int32_t sdiv = static_cast<int32_t>(divisor);
+            if (dividend == INT64_MIN && sdiv == -1) { setFlag(sr::V, true); return; }
+            int64_t q = dividend / sdiv;
+            int64_t r = dividend % sdiv;
             if (q < INT32_MIN || q > INT32_MAX) { setFlag(sr::V, true); return; }
             if (dr != dq) d[dr] = static_cast<uint32_t>(static_cast<int32_t>(r));
             d[dq] = static_cast<uint32_t>(static_cast<int32_t>(q));
@@ -1436,7 +1454,7 @@ int M68kCPU::run(int maxInstructions) {
     int flushRem = maxInstructions;
 
     #define M68K_VALIDATE_PC_OR_RET() do { \
-        if (__builtin_expect((lpc - 0x100u) >= (kCodeLimit - 0x100u) || (lpc & 1u) != 0u, 0)) { \
+        if (CM_UNLIKELY((lpc - 0x100u) >= (kCodeLimit - 0x100u) || (lpc & 1u) != 0u)) { \
             int done_ = flushRem - rem; \
             pc = lpc; sr = lsr; tracePos = ltp; \
             totalInstructions += static_cast<uint64_t>(done_); \
@@ -1467,14 +1485,15 @@ int M68kCPU::run(int maxInstructions) {
         &&L_MOVE_A_D, &&L_MOVE_A_PRE, &&L_MOVE_DISP_PRE,
         &&L_MOVE_B_DISP_D, &&L_MOVE_W_DISP_D, &&L_MOVE_L_DISP_D,
         &&L_MOVE_B_D_DISP, &&L_MOVE_W_D_DISP, &&L_MOVE_L_D_DISP,
+        &&L_MOVE_D_IDX, &&L_MOVE_IDX_D,
         &&L_MOVE_W_IMM_D, &&L_MOVE_L_IMM_D,
         &&L_MOVE_W_IMM_PUSH, &&L_MOVE_L_IMM_PUSH,
-        &&L_MOVEA_L_IMM, &&L_MOVEA_DISP, &&L_MOVEA_IND, &&L_MOVEA_POST, &&L_MOVEA_REG,
+        &&L_MOVEA_L_IMM, &&L_MOVEA_DISP, &&L_MOVEA_IND, &&L_MOVEA_POST, &&L_MOVEA_REG, &&L_MOVEA_IDX,
         &&L_MOVEQ, &&L_ADDQ_SUBQ_A, &&L_ADDQ_SUBQ_D,
         &&L_DBRA, &&L_DBCC, &&L_BRA_S, &&L_BRA_W, &&L_BSR, &&L_BCC_S, &&L_BCC_W,
         &&L_LEA_DISP, &&L_PEA_DISP, &&L_LINK_W, &&L_UNLK,
         &&L_JSR_ABS_L, &&L_JSR_PC, &&L_JSR_DISP, &&L_JMP_ABS_L, &&L_JMP_IND,
-        &&L_MOVEM_L_PUSH, &&L_MOVEM_L_POP,
+        &&L_MOVEM_L_PUSH, &&L_MOVEM_L_POP, &&L_MULL_REG, &&L_DIVL_REG,
         &&L_EXT, &&L_SWAP, &&L_TST_D, &&L_TST_DISP, &&L_CLR_D, &&L_NEG_D, &&L_NOT_D,
         &&L_CMPI_D, &&L_ADD_DD, &&L_SUB_DD, &&L_ADDA_SUBA_REG,
         &&L_CMP_DD, &&L_CMP_POST_D, &&L_CMP_DISP_D,
@@ -1482,9 +1501,9 @@ int M68kCPU::run(int maxInstructions) {
     };
 
     #define M68K_DISPATCH() do { \
-        if (__builtin_expect(rem <= 0, 0)) goto L_DONE; \
+        if (CM_UNLIKELY(rem <= 0)) goto L_DONE; \
         opPC = lpc; \
-        if (__builtin_expect(lpc >= kCodeLimit - 1u, 0)) { M68K_VALIDATE_PC_OR_RET(); } \
+        if (CM_UNLIKELY(lpc >= kCodeLimit - 1u)) { M68K_VALIDATE_PC_OR_RET(); } \
         uint16_t raw_; \
         std::memcpy(&raw_, ram + lpc, 2); \
         lpc += 2u; \
@@ -1495,7 +1514,7 @@ int M68kCPU::run(int maxInstructions) {
     } while (0)
 
     #define M68K_DISPATCH_CHECK_PC() do { \
-        if (__builtin_expect((lpc - 0x100u) >= (kCodeLimit - 0x100u) || (lpc & 1u) != 0u, 0)) { \
+        if (CM_UNLIKELY((lpc - 0x100u) >= (kCodeLimit - 0x100u) || (lpc & 1u) != 0u)) { \
             if (rem <= 0) goto L_DONE; \
             M68K_VALIDATE_PC_OR_RET(); \
         } \
@@ -1521,6 +1540,7 @@ L_LOOP_NEXT:
 #endif
 
     M68K_CASE(SLOW) {
+    L_SLOW_FALLBACK:
         int done_ = flushRem - rem;
         pc = lpc;
         sr = lsr;
@@ -1545,7 +1565,7 @@ L_LOOP_NEXT:
     }
 
     M68K_CASE(ATRAP) {
-        if (__builtin_expect(static_cast<bool>(trapHandler_), 1)) {
+        if (CM_LIKELY(static_cast<bool>(trapHandler_))) {
             int done_ = flushRem - rem;
             pc = lpc;
             sr = lsr;
@@ -1811,6 +1831,53 @@ L_LOOP_NEXT:
         lsr = setNZ_L(lsr, v);
         M68K_DISPATCH();
     }
+    M68K_CASE(MOVE_D_IDX) {
+        uint16_t ext; M68K_FETCH16(ext);
+        if (CM_UNLIKELY((ext & 0x0100u) != 0u)) { lpc -= 2u; goto L_SLOW_FALLBACK; }
+        uint8_t xreg = (ext >> 12) & 7;
+        uint32_t xval = (ext & 0x8000u) ? a[xreg] : d[xreg];
+        int32_t idx = ((ext & 0x0800u) ? static_cast<int32_t>(xval) : static_cast<int16_t>(xval & 0xFFFFu)) << ((ext >> 9) & 3);
+        uint32_t addr = a[(op >> 9) & 7] + static_cast<int32_t>(static_cast<int8_t>(ext & 0xFFu)) + static_cast<uint32_t>(idx);
+        uint32_t v = d[op & 7];
+        uint8_t grp = (op >> 12) & 3u;
+        if (grp == 1u) {
+            uint8_t b = static_cast<uint8_t>(v);
+            mem_.write8(addr, b);
+            lsr = setNZ_B(lsr, b);
+        } else if (grp == 3u) {
+            uint16_t w = static_cast<uint16_t>(v);
+            mem_.write16(addr, w);
+            lsr = setNZ_W(lsr, w);
+        } else {
+            mem_.write32(addr, v);
+            lsr = setNZ_L(lsr, v);
+        }
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVE_IDX_D) {
+        uint16_t ext; M68K_FETCH16(ext);
+        if (CM_UNLIKELY((ext & 0x0100u) != 0u)) { lpc -= 2u; goto L_SLOW_FALLBACK; }
+        uint8_t xreg = (ext >> 12) & 7;
+        uint32_t xval = (ext & 0x8000u) ? a[xreg] : d[xreg];
+        int32_t idx = ((ext & 0x0800u) ? static_cast<int32_t>(xval) : static_cast<int16_t>(xval & 0xFFFFu)) << ((ext >> 9) & 3);
+        uint32_t addr = a[op & 7] + static_cast<int32_t>(static_cast<int8_t>(ext & 0xFFu)) + static_cast<uint32_t>(idx);
+        int dr = (op >> 9) & 7;
+        uint8_t grp = (op >> 12) & 3u;
+        if (grp == 1u) {
+            uint8_t b = mem_.read8(addr);
+            d[dr] = (d[dr] & 0xFFFFFF00u) | b;
+            lsr = setNZ_B(lsr, b);
+        } else if (grp == 3u) {
+            uint16_t w = mem_.read16(addr);
+            d[dr] = (d[dr] & 0xFFFF0000u) | w;
+            lsr = setNZ_W(lsr, w);
+        } else {
+            uint32_t l = mem_.read32(addr);
+            d[dr] = l;
+            lsr = setNZ_L(lsr, l);
+        }
+        M68K_DISPATCH();
+    }
     M68K_CASE(MOVE_W_IMM_D) {
         uint16_t v; M68K_FETCH16(v);
         int dr = (op >> 9) & 7;
@@ -1873,6 +1940,18 @@ L_LOOP_NEXT:
         uint32_t v = (op & 0x0008u) ? a[srR] : d[srR];
         if (op & 0x1000u) v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(v & 0xFFFFu)));
         a[dr] = v;
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MOVEA_IDX) {
+        uint16_t ext; M68K_FETCH16(ext);
+        if (CM_UNLIKELY((ext & 0x0100u) != 0u)) { lpc -= 2u; goto L_SLOW_FALLBACK; }
+        uint8_t xreg = (ext >> 12) & 7;
+        uint32_t xval = (ext & 0x8000u) ? a[xreg] : d[xreg];
+        int32_t idx = ((ext & 0x0800u) ? static_cast<int32_t>(xval) : static_cast<int16_t>(xval & 0xFFFFu)) << ((ext >> 9) & 3);
+        uint32_t addr = a[op & 7] + static_cast<int32_t>(static_cast<int8_t>(ext & 0xFFu)) + static_cast<uint32_t>(idx);
+        int dr = (op >> 9) & 7;
+        if (op & 0x1000u) a[dr] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(mem_.read16(addr))));
+        else a[dr] = mem_.read32(addr);
         M68K_DISPATCH();
     }
 
@@ -2060,6 +2139,83 @@ L_LOOP_NEXT:
             addr += 4u;
         }
         if ((mask & (1u << (8 + rn))) == 0u) a[rn] = addr;
+        M68K_DISPATCH();
+    }
+    M68K_CASE(MULL_REG) {
+        uint16_t ext; M68K_FETCH16(ext);
+        uint32_t src = d[op & 7];
+        int dl = (ext >> 12) & 7, dh = ext & 7;
+        bool isSigned = (ext & 0x0800u) != 0u;
+        bool is64 = (ext & 0x0400u) != 0u;
+        uint16_t fl = 0;
+        if (isSigned) {
+            int64_t r = static_cast<int64_t>(static_cast<int32_t>(d[dl])) * static_cast<int64_t>(static_cast<int32_t>(src));
+            uint32_t lo = static_cast<uint32_t>(r & 0xFFFFFFFFull);
+            d[dl] = lo;
+            if (is64) {
+                d[dh] = static_cast<uint32_t>((static_cast<uint64_t>(r) >> 32) & 0xFFFFFFFFull);
+                if (r < 0) fl |= sr::N;
+                if (r == 0) fl |= sr::Z;
+            } else {
+                if (lo & 0x80000000u) fl |= sr::N;
+                if (lo == 0) fl |= sr::Z;
+                if (r < INT32_MIN || r > INT32_MAX) fl |= sr::V;
+            }
+        } else {
+            uint64_t r = static_cast<uint64_t>(d[dl]) * static_cast<uint64_t>(src);
+            uint32_t lo = static_cast<uint32_t>(r & 0xFFFFFFFFull);
+            d[dl] = lo;
+            if (is64) {
+                uint32_t hi = static_cast<uint32_t>(r >> 32);
+                d[dh] = hi;
+                if (hi & 0x80000000u) fl |= sr::N;
+                if (r == 0) fl |= sr::Z;
+            } else {
+                if (lo & 0x80000000u) fl |= sr::N;
+                if (lo == 0) fl |= sr::Z;
+                if (r > 0xFFFFFFFFull) fl |= sr::V;
+            }
+        }
+        lsr = static_cast<uint16_t>((lsr & ~0x0Fu) | fl);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(DIVL_REG) {
+        uint16_t ext; M68K_FETCH16(ext);
+        uint32_t divisor = d[op & 7];
+        int dq = (ext >> 12) & 7, dr = ext & 7;
+        bool isSigned = (ext & 0x0800u) != 0u;
+        bool is64 = (ext & 0x0400u) != 0u;
+        lsr = static_cast<uint16_t>(lsr & ~sr::C);
+        if (CM_UNLIKELY(divisor == 0u)) { lsr = static_cast<uint16_t>(lsr | sr::V); M68K_DISPATCH(); }
+        if (isSigned) {
+            int64_t dividend = is64
+                ? ((static_cast<int64_t>(static_cast<int32_t>(d[dr])) << 32) | static_cast<uint32_t>(d[dq]))
+                : static_cast<int64_t>(static_cast<int32_t>(d[dq]));
+            int32_t sdiv = static_cast<int32_t>(divisor);
+            if (CM_UNLIKELY(dividend == INT64_MIN && sdiv == -1)) {
+                lsr = static_cast<uint16_t>(lsr | sr::V); M68K_DISPATCH();
+            }
+            int64_t q = dividend / sdiv;
+            int64_t r = dividend % sdiv;
+            if (CM_UNLIKELY(q < INT32_MIN || q > INT32_MAX)) {
+                lsr = static_cast<uint16_t>(lsr | sr::V); M68K_DISPATCH();
+            }
+            if (dr != dq) d[dr] = static_cast<uint32_t>(static_cast<int32_t>(r));
+            uint32_t q32 = static_cast<uint32_t>(static_cast<int32_t>(q));
+            d[dq] = q32;
+            lsr = setNZ_L(lsr, q32);
+        } else {
+            uint64_t dividend = is64 ? ((static_cast<uint64_t>(d[dr]) << 32) | d[dq]) : static_cast<uint64_t>(d[dq]);
+            uint64_t q = dividend / divisor;
+            uint64_t r = dividend % divisor;
+            if (CM_UNLIKELY(q > 0xFFFFFFFFull)) {
+                lsr = static_cast<uint16_t>(lsr | sr::V); M68K_DISPATCH();
+            }
+            if (dr != dq) d[dr] = static_cast<uint32_t>(r);
+            uint32_t q32 = static_cast<uint32_t>(q);
+            d[dq] = q32;
+            lsr = setNZ_L(lsr, q32);
+        }
         M68K_DISPATCH();
     }
     M68K_CASE(EXT) {
