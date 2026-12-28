@@ -3496,7 +3496,13 @@ uint32_t Toolbox::createDialogInternal(uint32_t dStorage, const MacRect& bounds,
     uint32_t dlgPtr = (dStorage & 0x00FFFFFFu) ? (dStorage & 0x00FFFFFFu) : mem_.newPtr(170, true);
     if (!dlgPtr) return 0;
     MacRect localPort = {0, 0, static_cast<int16_t>(bounds.height()), static_cast<int16_t>(bounds.width())};
-    initGrafPortStruct(dlgPtr, bounds, localPort);
+    MacRect portBounds = {
+        static_cast<int16_t>(-bounds.top),
+        static_cast<int16_t>(-bounds.left),
+        static_cast<int16_t>(static_cast<int>(mem_.screenHeight()) - bounds.top),
+        static_cast<int16_t>(static_cast<int>(mem_.screenWidth()) - bounds.left)
+    };
+    initGrafPortStruct(dlgPtr, portBounds, localPort);
     mem_.write16(dlgPtr + 108, 2); // windowKind = dialogKind (2)
     mem_.write8(dlgPtr + 110, visible ? 1 : 0);
     mem_.write8(dlgPtr + 111, 1); // hilited
@@ -3745,7 +3751,10 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
             HLEDialog* dlg = dialogs_.empty() ? nullptr : &dialogs_.back();
             if (dlg) {
                 dlg->visible = true;
-                if (auto* w = findWindowByPtr(dlg->ptr)) w->visible = true;
+                if (auto* w = findWindowByPtr(dlg->ptr)) {
+                    w->visible = true;
+                    dlg->bounds = w->contentRect;
+                }
                 drawDialog(dlg->ptr);
             }
             // Wait non-blockingly for user click or Return/Enter/Esc so the user can read & interact with the dialog!
@@ -3761,17 +3770,16 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
                     if (dlg) {
                         int lx = ev.where.h - dlg->bounds.left;
                         int ly = ev.where.v - dlg->bounds.top;
+                        // Hit-test all enabled dialog items (itemDisable bit 0x80 clear) in DITL order
                         for (size_t i = 0; i < dlg->items.size(); ++i) {
                             const auto& it = dlg->items[i];
+                            bool disabled = (it.itemType & 0x80) != 0;
                             int baseType = it.itemType & 0x7F;
-                            if (!it.hidden && (baseType == 4 || baseType == 5 || baseType == 6 || baseType == 7) &&
-                                it.box.contains(lx, ly)) {
+                            bool clickable = !disabled || (baseType == 4 || baseType == 5 || baseType == 6 || baseType == 7);
+                            if (!it.hidden && clickable && it.box.contains(lx, ly)) {
                                 hitItem = static_cast<int16_t>(i + 1);
                                 break;
                             }
-                        }
-                        if (hitItem == 0 && dlg->bounds.contains(ev.where.h, ev.where.v)) {
-                            hitItem = 1; // Clicking inside dialog falls back to default OK button
                         }
                     } else {
                         hitItem = 1;
@@ -3901,16 +3909,40 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
         }
         case 0xA966: { cpu_.pop32(); cpu_.pop32(); mem_.write16(cpu_.a[7], 0); return true; } // _TestControl
         case 0xA967: { cpu_.pop16(); cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); return true; } // _DragControl
-        case 0xA968: { cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); mem_.write16(cpu_.a[7], 0); return true; } // _TrackControl
+        case 0xA968: { // _TrackControl(theControl, startPt, actionProc) -> int16
+            cpu_.pop32(); // actionProc
+            cpu_.pop32(); // startPt
+            uint32_t h = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t part = 0;
+            for (const auto& c : controls_) {
+                if (c.handle == h) {
+                    part = (c.procID == 1 || c.procID == 2) ? 11 : 10; // inCheckBox / inButton
+                    break;
+                }
+            }
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(part));
+            return true;
+        }
         case 0xA969: { cpu_.pop32(); return true; } // _DrawControls
         case 0xA96A: { cpu_.pop32(); mem_.write32(cpu_.a[7], 0); return true; } // _GetCtlAction
         case 0xA96B: { cpu_.pop32(); cpu_.pop32(); return true; } // _SetCtlAction
         case 0xA96C: { // _FindControl(thePoint, theWindow, VAR theControl) -> int16
             uint32_t ctlOut = cpu_.pop32();
-            cpu_.pop32(); // theWindow
-            cpu_.pop32(); // thePoint
-            if (ctlOut) mem_.write32(ctlOut, 0);
-            mem_.write16(cpu_.a[7], 0);
+            uint32_t winP   = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t ptVal  = cpu_.pop32();
+            int16_t lv = static_cast<int16_t>((ptVal >> 16) & 0xFFFF);
+            int16_t lh = static_cast<int16_t>(ptVal & 0xFFFF);
+            uint32_t hitCtl = 0;
+            int16_t hitPart = 0;
+            for (const auto& c : controls_) {
+                if ((c.windowPtr & 0x00FFFFFFu) == winP && c.visible && c.rect.contains(lh, lv)) {
+                    hitCtl = c.handle;
+                    hitPart = (c.procID == 1 || c.procID == 2) ? 11 : 10;
+                    break;
+                }
+            }
+            if (ctlOut) mem_.write32(ctlOut, hitCtl);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(hitPart));
             return true;
         }
         case 0xA957: // _ShowControl(theControl)

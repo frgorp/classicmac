@@ -1923,11 +1923,21 @@ TEST_F(EmulatorFixture, CurStackBaseMatchesA5MinusBelowA5ForDataZeroUnpacker) {
     ASSERT_NE(pm, 0u);
     EXPECT_EQ(cpu.a[7], STACK_TOP);
 
-    // Verify _GetNewDialog ($A97C) + _ModalDialog ($A991) + _DisposDialog ($A983)
+    // Verify _GetNewDialog ($A97C) + _GlobalToLocal ($A871) + _ModalDialog ($A991) + _DisposDialog ($A983)
     cpu.push32(0); cpu.push16(128); cpu.push32(0); cpu.push32(0xFFFFFFFFu);
     tb.handleTrap(0xA97C);
     uint32_t dlgPtr = cpu.pop32();
     ASSERT_NE(dlgPtr, 0u);
+    // Default DLOG #128 bounds are {top=80, left=96, bottom=220, right=416}:
+    // Global (h=116, v=110) must convert to local (h=20, v=30) via _GlobalToLocal!
+    uint32_t ptPtr = mem.newPtr(4, true);
+    mem.writePoint(ptPtr, {110, 116});
+    cpu.push32(ptPtr);
+    tb.handleTrap(0xA871); // _GlobalToLocal
+    MacPoint locPt = mem.readPoint(ptPtr);
+    EXPECT_EQ(locPt.h, 20);
+    EXPECT_EQ(locPt.v, 30);
+
     uint32_t hitOut = mem.newPtr(4, true);
     tb.postKeyDown('\r', 0x24, 0);
     cpu.push32(0); cpu.push32(hitOut);
