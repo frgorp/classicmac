@@ -134,6 +134,13 @@ public:
     // Callback when an app calls _ExitToShell
     std::function<void()> onExitToShell;
 
+    // Host OS clipboard bridge callbacks (wired to SDL_GetClipboardText / SDL_SetClipboardText)
+    std::function<std::string()> onGetClipboard;
+    std::function<void(const std::string&)> onSetClipboard;
+
+    std::string getHostClipboardText() const;
+    void setHostClipboardText(const std::string& text);
+
     // Render current 68k app's menu bar and window frames (called on redraw / updates)
     void drawAppChrome();
     void drawAppMenuBar();
@@ -179,6 +186,11 @@ private:
     std::unordered_map<int16_t, uint32_t> loadedSegments_;
     uint32_t jtAddr_ = 0;
     uint32_t jtSize_ = 0;
+
+    // Scrap Manager (Macintosh Clipboard <-> Host Clipboard) state
+    std::string scrapText_;
+    int16_t scrapCount_ = 1;
+    uint32_t scrapInfoPtr_ = 0;
 
     // Event queue & input state
     std::deque<MacEvent> events_;

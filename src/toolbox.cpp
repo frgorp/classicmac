@@ -36,6 +36,7 @@ void Toolbox::reset() {
     openMenuIdx_ = -1;
     ticks_ = 0;
     beepPending_ = false;
+    scrapInfoPtr_ = 0;
 }
 
 void Toolbox::stopApplication() {
@@ -51,6 +52,7 @@ void Toolbox::stopApplication() {
     loadedSegments_.clear();
     events_.clear();
     appName_.clear();
+    scrapInfoPtr_ = 0;
     if (restoreHiRes) {
         qd_.setHiResMode(targetHiRes);
     }
@@ -276,6 +278,10 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xA9E3: return "_PtrToHand";
         case 0xA9E7: return "_MoreMasters";
         case 0xA9EE: return "_Pack7 (NumToString)";
+        case 0xA9F9: return "_InfoScrap";
+        case 0xA9FC: return "_ZeroScrap";
+        case 0xA9FD: return "_GetScrap";
+        case 0xA9FE: return "_PutScrap";
         case 0xA94A: return "_PlotIcon";
         default:     return "_UnknownTrap";
     }
@@ -682,7 +688,40 @@ void Toolbox::postMouseMove(int x, int y, bool buttonDown) {
     }
 }
 
+std::string Toolbox::getHostClipboardText() const {
+    if (onGetClipboard) {
+        return onGetClipboard();
+    }
+    return scrapText_;
+}
+
+void Toolbox::setHostClipboardText(const std::string& text) {
+    scrapText_ = text;
+    scrapCount_++;
+    if (onSetClipboard) {
+        onSetClipboard(text);
+    }
+}
+
 void Toolbox::postKeyDown(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers) {
+    // Allow Cmd/Ctrl+C/X/V directly into focused HTML inputs inside native 68k MacWeb!
+    if ((modifiers & 0x0100u) != 0 && web_.hasFocusedInput()) {
+        uint8_t lo = (ascii >= 'A' && ascii <= 'Z') ? static_cast<uint8_t>(ascii + 32) : ascii;
+        if (lo == 'c') {
+            std::string s = web_.copyFocusedInput();
+            if (!s.empty()) setHostClipboardText(s);
+            return;
+        }
+        if (lo == 'x') {
+            std::string s = web_.cutFocusedInput();
+            if (!s.empty()) setHostClipboardText(s);
+            return;
+        }
+        if (lo == 'v') {
+            web_.pasteIntoFocusedInput(getHostClipboardText());
+            return;
+        }
+    }
     MacEvent ev;
     ev.what = keyDown;
     ev.message = (static_cast<uint32_t>(macKeyCode) << 8) | ascii;
@@ -1882,6 +1921,75 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
                 std::string s = mem_.readPString(cpu_.a[0]);
                 try { cpu_.d[0] = static_cast<uint32_t>(std::stoi(s)); } catch (...) { cpu_.d[0] = 0; }
             }
+            return true;
+        }
+        case 0xA9F9: { // _InfoScrap() -> PScrapStuff
+            if (!scrapInfoPtr_) scrapInfoPtr_ = mem_.newPtr(16, true);
+            if (scrapInfoPtr_) {
+                std::string cur = getHostClipboardText();
+                mem_.write32(scrapInfoPtr_ + 0, static_cast<uint32_t>(cur.size())); // scrapSize
+                mem_.write32(scrapInfoPtr_ + 4, 0);                                 // scrapHandle
+                mem_.write16(scrapInfoPtr_ + 8, static_cast<uint16_t>(scrapCount_));
+                mem_.write16(scrapInfoPtr_ + 10, 1);                                // scrapState (>0 = in memory)
+                mem_.write32(scrapInfoPtr_ + 12, 0);                                // scrapName
+            }
+            mem_.write32(cpu_.a[7], scrapInfoPtr_);
+            return true;
+        }
+        case 0xA9FC: { // _ZeroScrap() -> int32 (noErr)
+            scrapText_.clear();
+            scrapCount_++;
+            mem_.write32(cpu_.a[7], 0);
+            return true;
+        }
+        case 0xA9FE: { // _PutScrap(length: long, theType: ResType, source: Ptr) -> long
+            uint32_t srcPtr  = cpu_.pop32();
+            uint32_t theType = cpu_.pop32();
+            int32_t  length  = static_cast<int32_t>(cpu_.pop32());
+            if (theType == fourCC("TEXT") && srcPtr && length > 0 && length <= 65536) {
+                std::string hostText;
+                hostText.reserve(static_cast<size_t>(length));
+                for (int32_t i = 0; i < length; ++i) {
+                    char ch = static_cast<char>(mem_.read8(srcPtr + static_cast<uint32_t>(i)));
+                    hostText.push_back(ch == '\r' ? '\n' : ch); // Classic Mac CR -> host LF
+                }
+                setHostClipboardText(hostText);
+            }
+            mem_.write32(cpu_.a[7], 0); // noErr
+            return true;
+        }
+        case 0xA9FD: { // _GetScrap(hDest: Handle, theType: ResType, offset: long*) -> long (byteCount or <0)
+            uint32_t offPtr  = cpu_.pop32();
+            uint32_t theType = cpu_.pop32();
+            uint32_t hDest   = cpu_.pop32();
+            if (theType != fourCC("TEXT")) {
+                mem_.write32(cpu_.a[7], static_cast<uint32_t>(-102)); // noTypeErr
+                return true;
+            }
+            std::string hostText = getHostClipboardText();
+            std::string macText;
+            macText.reserve(hostText.size());
+            for (size_t i = 0; i < hostText.size(); ++i) {
+                char ch = hostText[i];
+                if (ch == '\r') {
+                    if (i + 1 < hostText.size() && hostText[i + 1] == '\n') ++i;
+                    macText.push_back('\r');
+                } else if (ch == '\n') {
+                    macText.push_back('\r'); // Host LF -> Classic Mac CR
+                } else {
+                    macText.push_back(ch);
+                }
+            }
+            if (offPtr) mem_.write32(offPtr, 0);
+            if (hDest) {
+                if (mem_.setHandleSize(hDest, static_cast<uint32_t>(macText.size()))) {
+                    uint32_t dst = mem_.derefHandle(hDest);
+                    if (dst && !macText.empty()) {
+                        mem_.writeBytes(dst, reinterpret_cast<const uint8_t*>(macText.data()), macText.size());
+                    }
+                }
+            }
+            mem_.write32(cpu_.a[7], static_cast<uint32_t>(macText.size()));
             return true;
         }
     }

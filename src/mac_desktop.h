@@ -81,6 +81,11 @@ public:
     void onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool cmd);
     void onKeyUp(uint8_t ascii, uint8_t macKeyCode);
 
+    // Cross-host <-> emulator clipboard actions (synced via Toolbox::onGetClipboard / onSetClipboard)
+    bool copyToHostClipboard();
+    bool cutToHostClipboard();
+    bool pasteFromHostClipboard();
+
     // Mount an external disk image / MacBinary / rsrc onto the desktop
     bool mountExternalFile(const std::string& path, std::string& statusMsg);
 

@@ -1204,7 +1204,7 @@ std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
     return {
         {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels"}},
         {"File",    36, 36, {"New SimpleText Doc", "Open Selected", "Close Window", "-", "Launch Bounce (68k)", "Launch QuickDraw (68k)"}},
-        {"Edit",    74, 36, {"Undo", "-", "Clear Canvas / Text"}},
+        {"Edit",    74, 36, {"Undo", "-", "Cut", "Copy", "Paste", "Clear"}},
         {"View",    112, 42, {"by Icon", "by Name"}},
         {"Label",   156, 46, {"None", "Essential (Red)", "Hot (Orange)", "Cool (Blue)", "Personal (Green)"}},
         {"Special", 204, 56, {"Clean Up Desktop", "Empty Trash", "-", "Restart"}}
@@ -2050,13 +2050,25 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
             launchBuiltin68kApp("qd");
         }
     } else if (menuIdx == 2) { // Edit Menu
-        if (auto* tw = topWindow()) {
+        if (itemIdx == 2) {
+            cutToHostClipboard();
+        } else if (itemIdx == 3) {
+            copyToHostClipboard();
+        } else if (itemIdx == 4) {
+            pasteFromHostClipboard();
+        } else if (auto* tw = topWindow()) {
             if (tw->kind == DeskWinKind::MacPaint) {
                 if (itemIdx == 0) paintCanvas_ = paintUndo_;
-                else if (itemIdx == 2) { paintUndo_ = paintCanvas_; std::fill(paintCanvas_.begin(), paintCanvas_.end(), 0); }
-            } else if (tw->kind == DeskWinKind::TeachText && itemIdx == 2) {
+                else if (itemIdx == 5) { paintUndo_ = paintCanvas_; std::fill(paintCanvas_.begin(), paintCanvas_.end(), 0); }
+            } else if (tw->kind == DeskWinKind::TeachText && itemIdx == 5) {
                 textDoc_.clear();
                 textCursor_ = 0;
+            } else if (tw->kind == DeskWinKind::NotePad && itemIdx == 5) {
+                notePages_[notePage_].clear();
+                noteCursors_[notePage_] = 0;
+            } else if (tw->kind == DeskWinKind::Stickies && itemIdx == 5) {
+                stickyText_.clear();
+                stickyCursor_ = 0;
             }
         }
     } else if (menuIdx == 3) { // View Menu
@@ -2445,6 +2457,18 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         render();
         return;
     }
+    if (cmd && (ascii == 'c' || ascii == 'C')) {
+        if (copyToHostClipboard()) render();
+        return;
+    }
+    if (cmd && (ascii == 'x' || ascii == 'X')) {
+        if (cutToHostClipboard()) render();
+        return;
+    }
+    if (cmd && (ascii == 'v' || ascii == 'V')) {
+        if (pasteFromHostClipboard()) render();
+        return;
+    }
 
     DeskWindow* tw = topWindow();
     if (!tw || tw->shaded) return;
@@ -2594,6 +2618,202 @@ void MacDesktop::onKeyUp(uint8_t ascii, uint8_t macKeyCode) {
     if (tb_.isAppRunning()) {
         tb_.postKeyUp(ascii, macKeyCode, 0);
     }
+}
+
+static std::string sanitizeClipboardText(const std::string& raw, bool allowNewlines) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c == '\r') {
+            if (i + 1 < raw.size() && raw[i + 1] == '\n') ++i;
+            if (allowNewlines) out.push_back('\n');
+        } else if (c == '\n') {
+            if (allowNewlines) out.push_back('\n');
+        } else if (c == '\t') {
+            out.push_back(' ');
+        } else if (c >= 32 && c < 127) {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+bool MacDesktop::copyToHostClipboard() {
+    if (tb_.isAppRunning()) {
+        if (tb_.webEngine().hasFocusedInput()) {
+            std::string s = tb_.webEngine().copyFocusedInput();
+            if (!s.empty()) {
+                tb_.setHostClipboardText(s);
+                return true;
+            }
+        }
+        return false;
+    }
+    DeskWindow* tw = topWindow();
+    if (!tw || tw->shaded) return false;
+
+    std::string copied;
+    switch (tw->kind) {
+        case DeskWinKind::TeachText:
+            copied = textDoc_;
+            break;
+        case DeskWinKind::NotePad:
+            copied = notePages_[notePage_];
+            break;
+        case DeskWinKind::Stickies:
+            copied = stickyText_;
+            break;
+        case DeskWinKind::Calculator:
+            copied = calcDisplay_;
+            break;
+        case DeskWinKind::WebBrowser:
+            if (webUrlFocused_) copied = webUrlInput_;
+            else if (tb_.webEngine().hasFocusedInput()) copied = tb_.webEngine().copyFocusedInput();
+            else copied = tb_.webEngine().currentUrl();
+            break;
+        default:
+            return false;
+    }
+    if (copied.empty()) return false;
+    tb_.setHostClipboardText(copied);
+    showToast("Copied to host clipboard.");
+    return true;
+}
+
+bool MacDesktop::cutToHostClipboard() {
+    if (tb_.isAppRunning()) {
+        if (tb_.webEngine().hasFocusedInput()) {
+            std::string s = tb_.webEngine().cutFocusedInput();
+            if (!s.empty()) {
+                tb_.setHostClipboardText(s);
+                return true;
+            }
+        }
+        return false;
+    }
+    DeskWindow* tw = topWindow();
+    if (!tw || tw->shaded) return false;
+
+    std::string cut;
+    switch (tw->kind) {
+        case DeskWinKind::TeachText:
+            cut = textDoc_;
+            textDoc_.clear();
+            textCursor_ = 0;
+            break;
+        case DeskWinKind::NotePad:
+            cut = notePages_[notePage_];
+            notePages_[notePage_].clear();
+            noteCursors_[notePage_] = 0;
+            break;
+        case DeskWinKind::Stickies:
+            cut = stickyText_;
+            stickyText_.clear();
+            stickyCursor_ = 0;
+            break;
+        case DeskWinKind::WebBrowser:
+            if (webUrlFocused_) {
+                cut = webUrlInput_;
+                webUrlInput_.clear();
+                webUrlCursor_ = 0;
+            } else if (tb_.webEngine().hasFocusedInput()) {
+                cut = tb_.webEngine().cutFocusedInput();
+            }
+            break;
+        default:
+            return false;
+    }
+    if (cut.empty()) return false;
+    tb_.setHostClipboardText(cut);
+    showToast("Cut to host clipboard.");
+    dirty_ = true;
+    return true;
+}
+
+bool MacDesktop::pasteFromHostClipboard() {
+    std::string raw = tb_.getHostClipboardText();
+    if (raw.empty()) return false;
+
+    if (tb_.isAppRunning()) {
+        if (tb_.webEngine().hasFocusedInput()) {
+            return tb_.webEngine().pasteIntoFocusedInput(raw);
+        }
+        // Forward printable text as keyDown events to running 68k app
+        std::string clean = sanitizeClipboardText(raw, true);
+        for (char ch : clean) {
+            tb_.postKeyDown(static_cast<uint8_t>(ch == '\n' ? '\r' : ch), 0, 0);
+        }
+        return !clean.empty();
+    }
+
+    DeskWindow* tw = topWindow();
+    if (!tw || tw->shaded) return false;
+
+    if (tw->kind == DeskWinKind::TeachText) {
+        std::string clean = sanitizeClipboardText(raw, true);
+        if (clean.empty()) return false;
+        textCursor_ = std::min(textCursor_, textDoc_.size());
+        textDoc_.insert(textCursor_, clean);
+        textCursor_ += clean.size();
+        int maxX = tw->rect.width() - 24;
+        int viewH = std::max(20, tw->rect.height() - 16 - 22);
+        ensureTextCursorVisible(*tw, textDoc_, textCursor_, textFont_, 24, maxX, viewH);
+        dirty_ = true;
+        return true;
+    }
+    if (tw->kind == DeskWinKind::NotePad) {
+        std::string clean = sanitizeClipboardText(raw, true);
+        if (clean.empty()) return false;
+        auto& page = notePages_[notePage_];
+        auto& cur = noteCursors_[notePage_];
+        cur = std::min(cur, page.size());
+        page.insert(cur, clean);
+        cur += clean.size();
+        dirty_ = true;
+        return true;
+    }
+    if (tw->kind == DeskWinKind::Stickies) {
+        std::string clean = sanitizeClipboardText(raw, true);
+        if (clean.empty()) return false;
+        stickyCursor_ = std::min(stickyCursor_, stickyText_.size());
+        stickyText_.insert(stickyCursor_, clean);
+        stickyCursor_ += clean.size();
+        int maxX = tw->rect.width() - 22;
+        int viewH = std::max(20, tw->rect.height() - 24);
+        ensureTextCursorVisible(*tw, stickyText_, stickyCursor_, FONT_GENEVA, 16, maxX, viewH);
+        dirty_ = true;
+        return true;
+    }
+    if (tw->kind == DeskWinKind::Calculator) {
+        bool any = false;
+        for (char ch : raw) {
+            if ((ch >= '0' && ch <= '9') || ch == '.' || ch == '+' || ch == '-' ||
+                ch == '*' || ch == '/' || ch == '=' || ch == '\r' || ch == '\n') {
+                handleCalculatorKey(ch);
+                any = true;
+            }
+        }
+        if (any) dirty_ = true;
+        return any;
+    }
+    if (tw->kind == DeskWinKind::WebBrowser) {
+        if (webUrlFocused_) {
+            std::string clean = sanitizeClipboardText(raw, false);
+            if (clean.empty()) return false;
+            webUrlCursor_ = std::min(webUrlCursor_, webUrlInput_.size());
+            webUrlInput_.insert(webUrlCursor_, clean);
+            webUrlCursor_ += clean.size();
+            dirty_ = true;
+            return true;
+        }
+        if (tb_.webEngine().hasFocusedInput()) {
+            bool ok = tb_.webEngine().pasteIntoFocusedInput(raw);
+            if (ok) dirty_ = true;
+            return ok;
+        }
+    }
+    return false;
 }
 
 void MacDesktop::handleFinderClick(DeskWindow& w, int lx, int ly, bool dbl) {

@@ -241,6 +241,16 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
       bezel_(opts.bezel),
       srcRGB_(SCREEN_WIDTH * SCREEN_HEIGHT * 3, 255) {
     desktop_.onBeep = [this]() { audio_.playBeep(); };
+    tb_.onGetClipboard = []() -> std::string {
+        char* raw = SDL_GetClipboardText();
+        if (!raw) return {};
+        std::string text(raw);
+        SDL_free(raw);
+        return text;
+    };
+    tb_.onSetClipboard = [](const std::string& text) {
+        SDL_SetClipboardText(text.c_str());
+    };
     audio_.setMuted(opts_.muteAudio);
     qd_.setColorMode(opts_.colorMode);
     qd_.setHiResMode(opts_.hiResMode);
@@ -709,8 +719,8 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
             case SDLK_UP:        ascii = 30; break;
             case SDLK_DOWN:      ascii = 31; break;
             default:
-                // Forward Cmd+letter (Meta/Alt+key) even when SDL_TEXTINPUT won't fire
-                if ((gui || alt) && sym >= 32 && sym < 127) {
+                // Forward Cmd/Ctrl/Alt+letter shortcuts (e.g. Ctrl+C/X/V/W) since SDL_TEXTINPUT won't fire
+                if ((ctrl || gui || alt) && sym >= 32 && sym < 127) {
                     ascii = static_cast<uint8_t>(sym);
                 }
                 break;
@@ -803,8 +813,13 @@ void ClassicMacApp::renderMainMenuBar() {
         }
         if (ImGui::MenuItem("Reset Macintosh", "Ctrl+R")) {
             desktop_.reset(false);
+            cpuPaused_ = false;
             audio_.playStartupChime();
         }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Copy to Host Clipboard", "Ctrl+C")) desktop_.copyToHostClipboard();
+        if (ImGui::MenuItem("Cut to Host Clipboard", "Ctrl+X")) desktop_.cutToHostClipboard();
+        if (ImGui::MenuItem("Paste from Host Clipboard", "Ctrl+V")) desktop_.pasteFromHostClipboard();
         ImGui::Separator();
         if (ImGui::MenuItem("Save Screenshot (PPM)...")) triggerSaveScreenshot();
         ImGui::Separator();

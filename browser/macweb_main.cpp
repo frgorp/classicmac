@@ -301,6 +301,41 @@ int main(int argc, char** argv) {
                     dirty = true;
                     continue;
                 }
+                if (cmd && (sym == SDLK_c || sym == SDLK_x || sym == SDLK_v)) {
+                    if (sym == SDLK_c) {
+                        std::string copied;
+                        if (bar.urlEdit && bar.urlEdit->active) copied = mac::toolbox_ui::TEGetText(bar.urlEdit);
+                        else if (web.hasFocusedInput()) copied = web.copyFocusedInput();
+                        else copied = web.currentUrl();
+                        if (!copied.empty()) SDL_SetClipboardText(copied.c_str());
+                    } else if (sym == SDLK_x) {
+                        std::string cut;
+                        if (bar.urlEdit && bar.urlEdit->active) {
+                            cut = mac::toolbox_ui::TEGetText(bar.urlEdit);
+                            mac::toolbox_ui::TESetText(bar.urlEdit, "");
+                        } else if (web.hasFocusedInput()) {
+                            cut = web.cutFocusedInput();
+                        }
+                        if (!cut.empty()) SDL_SetClipboardText(cut.c_str());
+                    } else if (sym == SDLK_v) {
+                        char* raw = SDL_GetClipboardText();
+                        if (raw) {
+                            std::string clip(raw);
+                            SDL_free(raw);
+                            if (bar.urlEdit && bar.urlEdit->active) {
+                                for (char ch : clip) {
+                                    if (ch >= 32 && ch < 127) {
+                                        mac::toolbox_ui::TEKey(bar.urlEdit, static_cast<uint8_t>(ch));
+                                    }
+                                }
+                            } else if (web.hasFocusedInput()) {
+                                web.pasteIntoFocusedInput(clip);
+                            }
+                        }
+                    }
+                    dirty = true;
+                    continue;
+                }
                 uint8_t ascii = sdlKeyToMacAscii(sym);
                 if (ascii != 0) {
                     if (bar.urlEdit && bar.urlEdit->active) {

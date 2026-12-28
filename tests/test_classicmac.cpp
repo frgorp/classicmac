@@ -837,5 +837,71 @@ TEST_F(EmulatorFixture, WidgetFrameworkAdapterSwitchingAndModeConfig) {
               std::string::npos);
 }
 
+TEST_F(EmulatorFixture, HostClipboardCopyPasteAcrossDesktopBrowserAnd68kScrap) {
+    std::string hostClipboard = "Hello from Host!\nLine 2";
+    tb.onGetClipboard = [&]() -> std::string { return hostClipboard; };
+    tb.onSetClipboard = [&](const std::string& s) { hostClipboard = s; };
+
+    // 1. Desktop SimpleText: Ctrl+V pastes from host clipboard, Ctrl+X cuts back to host clipboard
+    MacDesktop desk(mem, cpu, qd, tb);
+    desk.reset(true);
+    // Open SimpleText via File -> New (menu 1, item 0) by clicking menu bar File -> New? Or open TeachText directly via key/click!
+    // Click File menu (x=42, y=10) then New (x=45, y=28)
+    desk.onMouseDown(42, 10, false, false, false);
+    desk.onMouseDown(45, 28, false, false, false);
+    desk.onKeyDown('v', 0, false, true); // Cmd/Ctrl+V paste
+    hostClipboard.clear();
+    desk.onKeyDown('c', 0, false, true); // Cmd/Ctrl+C copy back to host
+    EXPECT_EQ(hostClipboard, "Hello from Host!\nLine 2");
+
+    // 2. WebEngine HTML <input>: paste from host (newlines stripped) & copy back
+    auto& web = tb.webEngine();
+    web.loadHtml("https://example.com/", "<html><body><form><input name=\"q\" size=\"24\"></form></body></html>", false);
+    MacRect vp = {0, 0, 120, 320};
+    web.render(vp, false);
+    ASSERT_TRUE(web.handleClick(40, 24, vp, false));
+    ASSERT_TRUE(web.hasFocusedInput());
+    EXPECT_TRUE(web.pasteIntoFocusedInput("classic\r\nmac"));
+    EXPECT_EQ(web.copyFocusedInput(), "classicmac");
+    EXPECT_EQ(web.cutFocusedInput(), "classicmac");
+    EXPECT_EQ(web.copyFocusedInput(), "");
+
+    // 3. 68000 Scrap Manager HLE traps: _ZeroScrap, _PutScrap ('TEXT' CR -> host LF), _GetScrap (host LF -> CR)
+    uint32_t srcBuf = mem.newPtr(32, true);
+    const char macMsg[] = "68k\rScrap";
+    mem.writeBytes(srcBuf, reinterpret_cast<const uint8_t*>(macMsg), 9);
+
+    // Call _ZeroScrap() -> returns long on stack
+    cpu.a[7] = 0x050000;
+    cpu.push32(0); // return slot
+    tb.handleTrap(0xA9FC);
+    EXPECT_EQ(cpu.pop32(), 0u);
+
+    // Call _PutScrap(length=9, type='TEXT', source=srcBuf)
+    cpu.push32(0); // return slot
+    cpu.push32(9);
+    cpu.push32(fourCC("TEXT"));
+    cpu.push32(srcBuf);
+    tb.handleTrap(0xA9FE);
+    EXPECT_EQ(cpu.pop32(), 0u);
+    EXPECT_EQ(hostClipboard, "68k\nScrap"); // CR converted to host LF!
+
+    // Update host clipboard with CRLF and pull via _GetScrap(hDest, 'TEXT', &offset)
+    hostClipboard = "Host\r\nPaste";
+    uint32_t hDest = mem.newHandle(4, true);
+    uint32_t offPtr = mem.newPtr(4, true);
+    cpu.push32(0); // return slot
+    cpu.push32(hDest);
+    cpu.push32(fourCC("TEXT"));
+    cpu.push32(offPtr);
+    tb.handleTrap(0xA9FD);
+    uint32_t gotLen = cpu.pop32();
+    ASSERT_EQ(gotLen, 10u); // "Host\rPaste"
+    uint32_t dataPtr = mem.derefHandle(hDest);
+    std::string macOut(10, '\0');
+    for (uint32_t i = 0; i < 10; ++i) macOut[i] = static_cast<char>(mem.read8(dataPtr + i));
+    EXPECT_EQ(macOut, "Host\rPaste");
+}
+
 } // namespace
 } // namespace mac

@@ -54,6 +54,9 @@ public:
     bool handleKeyDown(uint8_t ascii, bool shift = false, bool cmd = false);
     bool hasFocusedInput() const;
     void blurFocusedInput();
+    std::string copyFocusedInput() const;
+    std::string cutFocusedInput();
+    bool pasteIntoFocusedInput(const std::string& text);
     bool handleScrollbarDrag(int globalY);
     void endScrollbarDrag() { draggingScrollbar_ = false; }
     bool isDraggingScrollbar() const { return draggingScrollbar_; }

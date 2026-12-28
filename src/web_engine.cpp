@@ -1515,6 +1515,47 @@ void WebEngine::blurFocusedInput() {
     container_->focusedControl.reset();
 }
 
+std::string WebEngine::copyFocusedInput() const {
+    auto fc = container_->focusedControl.lock();
+    if (!fc || !fc->focused || fc->kind == FormControlElement::Kind::Password) return {};
+    return fc->value;
+}
+
+std::string WebEngine::cutFocusedInput() {
+    auto fc = container_->focusedControl.lock();
+    if (!fc || !fc->focused || fc->kind == FormControlElement::Kind::Password) return {};
+    std::string out = fc->value;
+    fc->value.clear();
+    fc->cursor = 0;
+    return out;
+}
+
+bool WebEngine::pasteIntoFocusedInput(const std::string& text) {
+    auto fc = container_->focusedControl.lock();
+    if (!fc || !fc->focused || !fc->isTextEditable()) return false;
+    bool multiline = (fc->kind == FormControlElement::Kind::Textarea);
+    std::string clean;
+    clean.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(text[i]);
+        if (c == '\r') {
+            if (i + 1 < text.size() && text[i + 1] == '\n') ++i;
+            if (multiline) clean.push_back('\n');
+        } else if (c == '\n') {
+            if (multiline) clean.push_back('\n');
+        } else if (c == '\t') {
+            clean.push_back(' ');
+        } else if (c >= 32 && c < 127) {
+            clean.push_back(static_cast<char>(c));
+        }
+    }
+    if (clean.empty()) return false;
+    size_t pos = std::min(fc->cursor, fc->value.size());
+    fc->value.insert(pos, clean);
+    fc->cursor = pos + clean.size();
+    return true;
+}
+
 bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
     (void)shift; (void)cmd;
     auto fc = container_->focusedControl.lock();
