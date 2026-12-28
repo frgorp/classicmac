@@ -503,9 +503,85 @@ void M68kCPU::execGroup0(uint16_t op) {
         return;
     }
 
-    // Immediate ops: ORI, ANDI, SUBI, ADDI, EORI, CMPI
+    // Immediate ops: ORI, ANDI, SUBI, ADDI, EORI, CMPI — plus 68020 MOVES / CAS / CAS2 / CMP2 / CHK2
     uint8_t subop = (op >> 8) & 0xF;
     int sz = decodeSize2((op >> 6) & 3);
+
+    // 68010/68020 MOVES (0x0E00..0x0EBF)
+    if (subop == 0xE && sz != 0) {
+        uint16_t ext = fetch16();
+        EA ea = decodeEA(mode, reg, sz);
+        uint8_t r = (ext >> 12) & 7;
+        bool isA = (ext & 0x8000) != 0;
+        bool regToMem = (ext & 0x0800) != 0;
+        if (regToMem) {
+            writeEA(ea, sz, isA ? a[r] : d[r]);
+        } else {
+            uint32_t v = readEA(ea, sz);
+            if (isA) a[r] = (sz == 2) ? static_cast<uint32_t>(signExtend(v, 2)) : v;
+            else { uint32_t m = maskForSize(sz); d[r] = (d[r] & ~m) | (v & m); }
+        }
+        return;
+    }
+
+    // 68020 sz == 0 (bits 7..6 == 11): CMP2/CHK2 (subop 0,2,4), CAS (subop A,C,E), CAS2 (0x0CFC, 0x0EFC)
+    if (sz == 0) {
+        if ((op == 0x0CFC || op == 0x0EFC)) { // CAS2.W / CAS2.L
+            int csz = (op == 0x0CFC) ? 2 : 4;
+            uint16_t e1 = fetch16();
+            uint16_t e2 = fetch16();
+            int rn1 = (e1 >> 12) & 7, du1 = (e1 >> 6) & 7, dc1 = e1 & 7;
+            int rn2 = (e2 >> 12) & 7, du2 = (e2 >> 6) & 7, dc2 = e2 & 7;
+            uint32_t addr1 = (e1 & 0x8000) ? a[rn1] : d[rn1];
+            uint32_t addr2 = (e2 & 0x8000) ? a[rn2] : d[rn2];
+            uint32_t m = maskForSize(csz);
+            uint32_t v1 = (csz == 2) ? mem_.read16(addr1) : mem_.read32(addr1);
+            uint32_t v2 = (csz == 2) ? mem_.read16(addr2) : mem_.read32(addr2);
+            doSub(v1, d[dc1], csz, false, false);
+            if ((v1 & m) == (d[dc1] & m)) {
+                doSub(v2, d[dc2], csz, false, false);
+                if ((v2 & m) == (d[dc2] & m)) {
+                    if (csz == 2) { mem_.write16(addr1, static_cast<uint16_t>(d[du1])); mem_.write16(addr2, static_cast<uint16_t>(d[du2])); }
+                    else { mem_.write32(addr1, d[du1]); mem_.write32(addr2, d[du2]); }
+                    return;
+                }
+            }
+            d[dc1] = (d[dc1] & ~m) | (v1 & m);
+            d[dc2] = (d[dc2] & ~m) | (v2 & m);
+            return;
+        }
+        if (subop == 0xA || subop == 0xC || subop == 0xE) { // CAS.B / CAS.W / CAS.L
+            int csz = (subop == 0xA) ? 1 : (subop == 0xC ? 2 : 4);
+            uint16_t ext = fetch16();
+            int du = (ext >> 6) & 7;
+            int dc = ext & 7;
+            EA ea = decodeEA(mode, reg, csz);
+            uint32_t m = maskForSize(csz);
+            uint32_t cur = readEA(ea, csz) & m;
+            doSub(cur, d[dc], csz, false, false);
+            if (cur == (d[dc] & m)) {
+                writeEA(ea, csz, d[du] & m);
+            } else {
+                d[dc] = (d[dc] & ~m) | cur;
+            }
+            return;
+        }
+        if (subop == 0x0 || subop == 0x2 || subop == 0x4) { // CMP2 / CHK2
+            int csz = (subop == 0x0) ? 1 : (subop == 0x2 ? 2 : 4);
+            uint16_t ext = fetch16();
+            uint32_t addr = calcEffectiveAddr(mode, reg);
+            int rn = (ext >> 12) & 7;
+            bool isA = (ext & 0x8000) != 0;
+            uint32_t lo = (csz == 1) ? mem_.read8(addr) : (csz == 2 ? mem_.read16(addr) : mem_.read32(addr));
+            uint32_t hi = (csz == 1) ? mem_.read8(addr + 1) : (csz == 2 ? mem_.read16(addr + 2) : mem_.read32(addr + 4));
+            uint32_t rv = isA ? a[rn] : d[rn];
+            int32_t sv = signExtend(rv, csz), slo = signExtend(lo, csz), shi = signExtend(hi, csz);
+            setFlag(sr::Z, sv == slo || sv == shi);
+            setFlag(sr::C, sv < slo || sv > shi);
+            return;
+        }
+        return;
+    }
 
     // Special CCR/SR forms
     if (mode == 7 && reg == 4) {
@@ -570,12 +646,13 @@ void M68kCPU::execGroup4(uint16_t op) {
         return;
     }
 
-    // CHK <ea>, Dn
-    if ((op & 0x01C0) == 0x0180) {
+    // CHK.W <ea>, Dn (0x4180) and 68020 CHK.L <ea>, Dn (0x4100)
+    if ((op & 0x01C0) == 0x0180 || (op & 0x01C0) == 0x0100) {
         uint8_t dreg = (op >> 9) & 7;
-        EA ea = decodeEA(mode, reg, 2);
-        int16_t bound = static_cast<int16_t>(readEA(ea, 2));
-        int16_t val = static_cast<int16_t>(d[dreg] & 0xFFFF);
+        int csz = ((op & 0x01C0) == 0x0180) ? 2 : 4;
+        EA ea = decodeEA(mode, reg, csz);
+        int32_t bound = signExtend(readEA(ea, csz), csz);
+        int32_t val = signExtend(d[dreg], csz);
         if (val < 0) setFlag(sr::N, true);
         else if (val > bound) setFlag(sr::N, false);
         return;
@@ -1004,6 +1081,44 @@ void M68kCPU::execGroup8(uint16_t op) {
         else mem_.write8(a[dreg], out);
         setFlag(sr::C, c); setFlag(sr::X, c);
         if (out != 0) setFlag(sr::Z, false);
+        return;
+    }
+
+    // 68020 PACK (opmode=5, mode=0/1) and UNPK (opmode=6, mode=0/1) — fetch 16-bit adjustment word!
+    if ((opmode == 5 || opmode == 6) && (mode == 0 || mode == 1)) {
+        uint16_t adj = fetch16();
+        if (opmode == 5) { // PACK
+            uint16_t src = 0;
+            if (mode == 0) {
+                src = static_cast<uint16_t>(d[reg] & 0xFFFFu);
+            } else {
+                a[reg] -= 2;
+                src = mem_.read16(a[reg]);
+            }
+            uint16_t sum = static_cast<uint16_t>(src + adj);
+            uint8_t packed = static_cast<uint8_t>(((sum >> 4) & 0xF0u) | (sum & 0x0Fu));
+            if (mode == 0) {
+                d[dreg] = (d[dreg] & ~0xFFu) | packed;
+            } else {
+                a[dreg] -= (dreg == 7 ? 2 : 1);
+                mem_.write8(a[dreg], packed);
+            }
+        } else { // UNPK
+            uint8_t src = 0;
+            if (mode == 0) {
+                src = static_cast<uint8_t>(d[reg] & 0xFFu);
+            } else {
+                a[reg] -= (reg == 7 ? 2 : 1);
+                src = mem_.read8(a[reg]);
+            }
+            uint16_t unp = static_cast<uint16_t>((((static_cast<uint16_t>(src) & 0xF0u) << 4) | (src & 0x0Fu)) + adj);
+            if (mode == 0) {
+                d[dreg] = (d[dreg] & 0xFFFF0000u) | unp;
+            } else {
+                a[dreg] -= 2;
+                mem_.write16(a[dreg], unp);
+            }
+        }
         return;
     }
 

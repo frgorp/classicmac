@@ -1746,5 +1746,45 @@ TEST_F(EmulatorFixture, M68020FullExtensionBitfieldsAndRomTrapTrampolines) {
     EXPECT_FALSE(cpu.formatRecentTrace().empty());
 }
 
+TEST_F(EmulatorFixture, M68020CasCmp2ChkLPackAndUnpkInstructions) {
+    uint32_t pc = 0x020300;
+    cpu.reset();
+    // Set up memory at 0x030100 for CAS.L and bounds [10, 50] at 0x030110 for CMP2.W
+    mem.write32(0x030100, 0x11223344u);
+    mem.write16(0x030110, 10);
+    mem.write16(0x030112, 50);
+
+    cpu.a[0] = 0x030100;
+    cpu.a[1] = 0x030110;
+    cpu.d[0] = 0x11223344u; // compare value (matches!)
+    cpu.d[1] = 0x55667788u; // update value
+    cpu.d[2] = 0x0305u;     // PACK source -> 0x35 (with adj 0)
+    cpu.d[4] = 0x0042u;     // UNPK source -> 0x0402 + adj 0x3030 = 0x3432 ('4','2')
+    cpu.d[6] = 25;          // CMP2.W in bounds [10, 50] -> C=0, Z=0
+
+    std::vector<uint16_t> words = {
+        0x0ED0, 0x0040,         // CAS.L D0, D1, (A0) -> ext: du=1<<6 | dc=0 = 0x0040
+        0x02D1, 0x6000,         // CMP2.W (A1), D6 -> ext: rn=6<<12 = 0x6000
+        0x8742, 0x0000,         // PACK D2, D3, #$0000
+        0x8B84, 0x3030,         // UNPK D4, D5, #$3030
+        0x4E72, 0x2000          // STOP #$2000
+    };
+    for (size_t i = 0; i < words.size(); ++i) {
+        mem.write16(pc + static_cast<uint32_t>(i * 2), words[i]);
+    }
+
+    cpu.pc = pc;
+    cpu.a[7] = STACK_TOP;
+    cpu.halted = false;
+    cpu.run(20);
+
+    EXPECT_TRUE(cpu.halted);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_EQ(mem.read32(0x030100), 0x55667788u); // CAS.L swapped cleanly!
+    EXPECT_EQ(cpu.d[3] & 0xFFu, 0x35u);           // PACK produced 0x35!
+    EXPECT_EQ(cpu.d[5] & 0xFFFFu, 0x3432u);       // UNPK produced "42" (0x3432)!
+    EXPECT_FALSE(cpu.flagC());                    // CMP2.W in bounds!
+}
+
 } // namespace
 } // namespace mac

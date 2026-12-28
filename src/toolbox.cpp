@@ -1149,12 +1149,35 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             cpu_.d[0] = static_cast<uint32_t>(-43); // fnfErr
             return true;
         case 0xA001: // _Close
+        case 0xA004: // _Control
+        case 0xA005: // _Status
+        case 0xA007: // _GetVInfo
         case 0xA011: // _GetEOF
         case 0xA012: // _SetEOF
         case 0xA018: // _GetFPos
         case 0xA044: // _SetFPos
+        case 0xA051: // _ReadXPRam
+        case 0xA052: // _WriteXPRam
+        case 0xA06E: // _SlotManager
             cpu_.d[0] = 0;
             return true;
+        case 0xA028: { // _RecoverHandle(A0=ptr) -> A0=handle
+            uint32_t ptr = cpu_.a[0] & 0x00FFFFFFu;
+            uint32_t found = 0;
+            for (uint32_t i = 0; i < MASTER_PTR_COUNT; ++i) {
+                uint32_t mp = MASTER_PTR_BASE + i * 4u;
+                if ((mem_.read32(mp) & 0x00FFFFFFu) == ptr && ptr != 0) { found = mp; break; }
+            }
+            cpu_.a[0] = found;
+            cpu_.d[0] = 0;
+            return true;
+        }
+        case 0xA062: { // _PurgeSpace -> D0=total, A0=contig
+            uint32_t fm = mem_.freeMem();
+            cpu_.d[0] = fm;
+            cpu_.a[0] = mem_.maxBlock();
+            return true;
+        }
     }
     return false;
 }
@@ -1748,6 +1771,71 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
         case 0xA856: // _ObscureCursor
             return true;
         case 0xA851: cpu_.pop32(); return true; // _SetCursor(crsr)
+        case 0xA854: { cpu_.pop32(); cpu_.pop32(); return true; } // _ShieldCursor(shieldRect, offsetPt)
+        case 0xA8DA: return true; // _OpenRgn()
+        case 0xA8DB: { cpu_.pop32(); return true; } // _CloseRgn(dstRgn)
+        case 0xA8E2: { cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); return true; } // _MapRgn(rgn, fromRect, toRect)
+        case 0xA8E3: { // _XorRgn(srcA, srcB, dst)
+            uint32_t dst = cpu_.pop32(); uint32_t b = cpu_.pop32(); uint32_t a = cpu_.pop32();
+            (void)b; setRegionRect(dst, regionToRect(a)); return true;
+        }
+        case 0xA8E9: { // _RectInRgn(r, rgn) -> Boolean
+            uint32_t rgn = cpu_.pop32(); uint32_t rPtr = cpu_.pop32();
+            MacRect a = mem_.readRect(rPtr), b = regionToRect(rgn);
+            bool hit = (a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top);
+            mem_.write16(cpu_.a[7], hit ? 0x0100 : 0x0000);
+            return true;
+        }
+        case 0xA8EA: { // _EqualRgn(rgnA, rgnB) -> Boolean
+            MacRect b = regionToRect(cpu_.pop32()), a = regionToRect(cpu_.pop32());
+            bool eq = (a.top == b.top && a.left == b.left && a.bottom == b.bottom && a.right == b.right);
+            mem_.write16(cpu_.a[7], eq ? 0x0100 : 0x0000);
+            return true;
+        }
+        case 0xA8EB: { // _EmptyRgn(rgn) -> Boolean
+            MacRect r = regionToRect(cpu_.pop32());
+            mem_.write16(cpu_.a[7], r.empty() ? 0x0100 : 0x0000);
+            return true;
+        }
+        case 0xAA07: { mem_.write32(cpu_.a[7], mem_.newHandle(28, true)); return true; } // _NewPixPat() -> PixPatHandle
+        case 0xAA08: { uint32_t h = cpu_.pop32(); if (h) mem_.disposeHandle(h); return true; } // _DisposPixPat
+        case 0xAA0A: // _PenPixPat(ppat)
+        case 0xAA0B: { cpu_.pop32(); return true; } // _BackPixPat(ppat)
+        case 0xAA0C: { int16_t id = static_cast<int16_t>(cpu_.pop16()); mem_.write32(cpu_.a[7], loadResourceHandle(fourCC("ppat"), id)); return true; }
+        case 0xAA0D: { cpu_.pop32(); cpu_.pop32(); return true; } // _MakeRGBPat(ppat, myColor)
+        case 0xAA16: { cpu_.pop32(); cpu_.pop16(); cpu_.pop16(); return true; } // _SetCPixel(h, v, cPix)
+        case 0xAA17: { uint32_t p = cpu_.pop32(); cpu_.pop16(); cpu_.pop16(); if (p) mem_.zeroBytes(p, 6); return true; } // _GetCPixel
+        case 0xAA1B: { int16_t id = static_cast<int16_t>(cpu_.pop16()); mem_.write32(cpu_.a[7], loadResourceHandle(fourCC("crsr"), id)); return true; } // _GetCCursor
+        case 0xAA1C: { cpu_.pop32(); return true; } // _SetCCursor
+        case 0xAA1E: { int16_t id = static_cast<int16_t>(cpu_.pop16()); mem_.write32(cpu_.a[7], loadResourceHandle(fourCC("cicn"), id)); return true; } // _GetCIcon
+        case 0xAA1F: { cpu_.pop32(); cpu_.pop32(); return true; } // _PlotCIcon(theRect, theIcon)
+        case 0xAA21: // _OpColor(color)
+        case 0xAA22: { cpu_.pop32(); return true; } // _HiliteColor(color)
+        case 0xAA24: // _DisposeCTable
+        case 0xAA25: // _DisposCIcon
+        case 0xAA26: { uint32_t h = cpu_.pop32(); if (h) mem_.disposeHandle(h); return true; } // _DisposCCursor
+        case 0xAA28: { mem_.write32(cpu_.a[7], 0x00000401u); return true; } // _GetCTSeed() -> long
+        case 0xAA2D: { cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); return true; } // _SetDeviceAttribute(gdh, attr, val)
+        case 0xAA2E: { cpu_.pop32(); cpu_.pop32(); cpu_.pop16(); return true; } // _InitGDevice(qdRefNum, mode, gdh)
+        case 0xAA33: { cpu_.pop32(); mem_.write32(cpu_.a[7], 0); return true; } // _RGB2Index(color) -> long
+        case 0xAA34: { uint32_t c = cpu_.pop32(); cpu_.pop32(); if (c) mem_.zeroBytes(c, 6); return true; } // _Index2Color(idx, color)
+        case 0xAA42: { // _GetCTable(ctID) -> CTabHandle
+            cpu_.pop16();
+            uint32_t h = mem_.newHandle(16, true);
+            if (h) {
+                uint32_t p = mem_.derefHandle(h);
+                mem_.write32(p + 0, 0x00000401u); // ctSeed
+                mem_.write16(p + 4, 0);           // ctFlags
+                mem_.write16(p + 6, 0);           // ctSize (1 entry - 1)
+            }
+            mem_.write32(cpu_.a[7], h);
+            return true;
+        }
+        case 0xAA48: { // _GetCWMgrPort(VAR wMgrCPort)
+            uint32_t ptr = cpu_.pop32();
+            if (ptr) mem_.write32(ptr, screenPort_);
+            return true;
+        }
         case 0xA861: { // _Random() -> int16
             uint32_t seed = mem_.read32(lm::RndSeed);
             if (seed == 0) seed = 1;
@@ -1803,6 +1891,26 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             redrawDesktopAndWindows();
             return true;
 
+        case 0xA917: { // _GetWRefCon(theWindow) -> long
+            uint32_t wp = cpu_.pop32();
+            HLEWindow* w = findWindowByPtr(wp);
+            mem_.write32(cpu_.a[7], w ? w->refCon : 0);
+            return true;
+        }
+        case 0xA918: { // _SetWRefCon(theWindow, data)
+            uint32_t data = cpu_.pop32();
+            uint32_t wp = cpu_.pop32();
+            if (HLEWindow* w = findWindowByPtr(wp)) w->refCon = data;
+            return true;
+        }
+        case 0xA80A: { // _GetWVariant(theWindow) -> int16
+            uint32_t wp = cpu_.pop32();
+            HLEWindow* w = findWindowByPtr(wp);
+            mem_.write16(cpu_.a[7], w ? static_cast<uint16_t>(w->procID & 0x0F) : 0);
+            return true;
+        }
+        case 0xA927: // _InvalRgn(badRgn)
+        case 0xA929: { cpu_.pop32(); return true; } // _ValidRgn(goodRgn)
         case 0xA913: // _NewWindow
         case 0xAA45: { // _NewCWindow(wStorage, boundsRect, title, visible, procID, behind, goAwayFlag, refCon) -> WindowPtr
             uint32_t refCon     = cpu_.pop32();
@@ -1849,7 +1957,8 @@ bool Toolbox::handleWindowTrap(uint16_t op) {
             return true;
         }
 
-        case 0xA9BD: { // _GetNewWindow(windowID, wStorage, behind) -> WindowPtr
+        case 0xA9BD: // _GetNewWindow(windowID, wStorage, behind) -> WindowPtr
+        case 0xAA46: { // _GetNewCWindow(windowID, wStorage, behind) -> CWindowPtr
             uint32_t behind   = cpu_.pop32();
             uint32_t wStorage = cpu_.pop32();
             int16_t  winID    = static_cast<int16_t>(cpu_.pop16());
@@ -2177,6 +2286,15 @@ bool Toolbox::handleMenuTrap(uint16_t op) {
             mem_.write32(cpu_.a[7], result);
             return true;
         }
+        case 0xA93B: { mem_.write32(cpu_.a[7], mem_.newHandle(8, true)); return true; } // _GetMenuBar() -> Handle
+        case 0xA93C: { cpu_.pop32(); return true; } // _SetMenuBar(menuList)
+        case 0xA9C0: { cpu_.pop16(); mem_.write32(cpu_.a[7], mem_.newHandle(8, true)); return true; } // _GetNewMBar(menuBarID)
+        case 0xA943: { uint32_t m = cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); if (m) mem_.write16(m, 0); return true; } // _GetItemMark
+        case 0xA944: { cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); return true; } // _SetItemMark
+        case 0xA946: { uint32_t s = cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); if (s) mem_.writePString(s, ""); return true; } // _GetItem
+        case 0xA947: { cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); return true; } // _SetItem
+        case 0xA84E: { uint32_t c = cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); if (c) mem_.write16(c, 0); return true; } // _GetItemCmd
+        case 0xA84F: { cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); return true; } // _SetItemCmd
         case 0xA94D: { cpu_.pop32(); cpu_.pop32(); return true; } // _AddResMenu
     }
     return false;
@@ -2395,6 +2513,17 @@ bool Toolbox::handleResourceTrap(uint16_t op) {
             mem_.write16(cpu_.a[7], static_cast<uint16_t>(-1));
             return true;
         }
+        case 0xA999: { cpu_.pop16(); return true; } // _UpdateResFile(refNum)
+        case 0xA9A7: { cpu_.pop16(); cpu_.pop32(); return true; } // _SetResAttrs(theResource, attrs)
+        case 0xA9A9: { cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); return true; } // _SetResInfo(theResource, theID, name)
+        case 0xA9AA: { cpu_.pop32(); return true; } // _ChangedResource(theResource)
+        case 0xA9AB: { cpu_.pop32(); cpu_.pop16(); cpu_.pop32(); cpu_.pop32(); return true; } // _AddResource
+        case 0xA9AC: { cpu_.pop32(); return true; } // _RmveResource
+        case 0xA9C1: // _UniqueID(theType) -> int16
+        case 0xA810: { cpu_.pop32(); mem_.write16(cpu_.a[7], 128); return true; } // _Unique1ID
+        case 0xA81A: { cpu_.pop16(); cpu_.pop32(); cpu_.pop32(); cpu_.pop16(); mem_.write16(cpu_.a[7], static_cast<uint16_t>(-1)); return true; } // _HOpenResFile
+        case 0xA9F6: { cpu_.pop16(); mem_.write16(cpu_.a[7], 0); return true; } // _GetResFileAttrs
+        case 0xA9F7: { cpu_.pop16(); cpu_.pop16(); return true; } // _SetResFileAttrs
         case 0xA99A: { cpu_.pop16(); return true; } // _CloseResFile(refNum)
         case 0xA9A2: { cpu_.pop32(); return true; } // _LoadResource
         case 0xA9A3: { cpu_.pop32(); return true; } // _ReleaseResource
@@ -2452,6 +2581,34 @@ bool Toolbox::handleControlDialogTrap(uint16_t op) {
             return true;
         }
         case 0xA969: { cpu_.pop32(); return true; } // _DrawControls
+        case 0xA957: // _ShowControl(theControl)
+        case 0xA958: { cpu_.pop32(); return true; } // _HideControl(theControl)
+        case 0xA959: // _MoveControl(theControl, h, v)
+        case 0xA95C: { cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); return true; } // _SizeControl(theControl, w, h)
+        case 0xA95D: { cpu_.pop16(); cpu_.pop32(); return true; } // _HiliteControl(theControl, hiliteState)
+        case 0xA95E: { uint32_t s = cpu_.pop32(); cpu_.pop32(); if (s) mem_.writePString(s, ""); return true; } // _GetCTitle
+        case 0xA95F: { cpu_.pop32(); cpu_.pop32(); return true; } // _SetCTitle
+        case 0xA961: // _GetCtlMin
+        case 0xA962: { cpu_.pop32(); mem_.write16(cpu_.a[7], 0); return true; } // _GetCtlMax
+        case 0xA964: // _SetCtlMin
+        case 0xA965: { cpu_.pop16(); cpu_.pop32(); return true; } // _SetCtlMax
+        case 0xA97E: { cpu_.pop16(); cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); return true; } // _SelIText
+        case 0xA97F: { cpu_.pop32(); mem_.write16(cpu_.a[7], 0); return true; } // _IsDialogEvent -> false
+        case 0xA980: { cpu_.pop32(); cpu_.pop32(); cpu_.pop32(); mem_.write16(cpu_.a[7], 0); return true; } // _DialogSelect -> false
+        case 0xA981: { cpu_.pop32(); return true; } // _DrawDialog
+        case 0xA98D: { // _GetDItem(theDialog, itemNo, VAR itemType, VAR item, VAR box)
+            uint32_t box = cpu_.pop32(); uint32_t item = cpu_.pop32(); uint32_t itype = cpu_.pop32();
+            cpu_.pop16(); cpu_.pop32();
+            if (itype) mem_.write16(itype, 0);
+            if (item) mem_.write32(item, 0);
+            if (box) mem_.zeroBytes(box, 8);
+            return true;
+        }
+        case 0xA98E: { cpu_.pop32(); cpu_.pop32(); cpu_.pop16(); cpu_.pop16(); cpu_.pop32(); return true; } // _SetDItem
+        case 0xA98F: { cpu_.pop32(); cpu_.pop32(); return true; } // _SetIText(item, text)
+        case 0xA990: { uint32_t t = cpu_.pop32(); cpu_.pop32(); if (t) mem_.writePString(t, ""); return true; } // _GetIText
+        case 0xA827: // _HideDItem(theDialog, itemNo)
+        case 0xA828: { cpu_.pop16(); cpu_.pop32(); return true; } // _ShowDItem(theDialog, itemNo)
     }
     return false;
 }
@@ -2466,6 +2623,55 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
         case 0xA9E6: // _InitAllPacks
         case 0xA9E7: // _MoreMasters
             return true;
+        case 0xA96E: // _Dequeue(A0=qElem, A1=qHdr) -> D0 (register-based!)
+        case 0xA96F: // _Enqueue(A0=qElem, A1=qHdr) (register-based!)
+            cpu_.d[0] = 0;
+            return true;
+        case 0xA9C2: { cpu_.pop16(); mem_.write16(cpu_.a[7], 0); return true; } // _SysEdit(editCmd) -> Boolean
+        case 0xA9C6: // _Secs2Date(D0=secs, A0=DateTimeRec*)
+            if (cpu_.a[0]) mem_.zeroBytes(cpu_.a[0], 14);
+            return true;
+        case 0xA9C7: // _Date2Secs(A0=DateTimeRec*) -> D0=secs
+            cpu_.d[0] = mem_.read32(lm::Time);
+            return true;
+        case 0xA9C9: { // _SysError(D0=errorID)
+            char buf[80];
+            std::snprintf(buf, sizeof(buf), "Application invoked _SysError(ID=%d)", static_cast<int16_t>(cpu_.d[0] & 0xFFFF));
+            cpu_.lastError = buf;
+            cpu_.halted = true;
+            return true;
+        }
+        case 0xA9FF: // _DebugStr(aString)
+        case 0xABFF: {
+            uint32_t s = cpu_.pop32();
+            std::string msg = s ? mem_.readPString(s) : std::string("DebugStr");
+            cpu_.lastError = "DebugStr: " + msg;
+            return true;
+        }
+        case 0xA9E2: { // _PtrToXHand(A0=srcPtr, A1=dstHandle, D0=size) -> A0=dstHandle, D0=err
+            uint32_t src = cpu_.a[0], h = cpu_.a[1], sz = cpu_.d[0];
+            bool ok = mem_.setHandleSize(h, sz);
+            if (ok && src && sz > 0) mem_.blockMove(src, mem_.derefHandle(h), sz);
+            cpu_.a[0] = h;
+            cpu_.d[0] = ok ? 0u : static_cast<uint32_t>(-108);
+            return true;
+        }
+        case 0xA9E4: { // _HandAndHand(A0=srcH, A1=dstH) -> D0=err
+            uint32_t sH = cpu_.a[0], dH = cpu_.a[1];
+            uint32_t sSz = mem_.getHandleSize(sH), dSz = mem_.getHandleSize(dH);
+            bool ok = mem_.setHandleSize(dH, dSz + sSz);
+            if (ok && sSz > 0) mem_.blockMove(mem_.derefHandle(sH), mem_.derefHandle(dH) + dSz, sSz);
+            cpu_.d[0] = ok ? 0u : static_cast<uint32_t>(-108);
+            return true;
+        }
+        case 0xA9EF: { // _PtrAndHand(A0=ptr, A1=dstH, D0=size) -> D0=err
+            uint32_t ptr = cpu_.a[0], dH = cpu_.a[1], sSz = cpu_.d[0];
+            uint32_t dSz = mem_.getHandleSize(dH);
+            bool ok = mem_.setHandleSize(dH, dSz + sSz);
+            if (ok && ptr && sSz > 0) mem_.blockMove(ptr, mem_.derefHandle(dH) + dSz, sSz);
+            cpu_.d[0] = ok ? 0u : static_cast<uint32_t>(-108);
+            return true;
+        }
         case 0xA9E1: { // _HandToHand(A0=Handle) -> A0=copyHandle, D0=err
             uint32_t srcH = cpu_.a[0];
             uint32_t sz = mem_.getHandleSize(srcH);
