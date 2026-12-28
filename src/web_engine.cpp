@@ -2296,12 +2296,16 @@ static bool parseCssMathNumber(const std::string& s, size_t& pos, double vw, dou
     while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
     if (pos >= s.size()) return false;
 
-    // Handle nested min(...), max(...), clamp(...), calc(...)
+    // Handle nested min/max/clamp/calc, CSS trig/exponential/stepped math functions, and pi/e constants
     if (std::isalpha(static_cast<unsigned char>(s[pos]))) {
         size_t fStart = pos;
         while (pos < s.size() && (std::isalnum(static_cast<unsigned char>(s[pos])) || s[pos] == '-')) ++pos;
         std::string fname = toLowerASCII(s.substr(fStart, pos - fStart));
-        if (pos >= s.size() || s[pos] != '(') return false;
+        if (pos >= s.size() || s[pos] != '(') {
+            if (fname == "pi") { out.num = 3.14159265358979323846; out.isPercent = false; out.valid = true; return true; }
+            if (fname == "e")  { out.num = 2.71828182845904523536; out.isPercent = false; out.valid = true; return true; }
+            return false;
+        }
         int depth = 1;
         size_t argStart = pos + 1;
         ++pos;
@@ -2317,6 +2321,14 @@ static bool parseCssMathNumber(const std::string& s, size_t& pos, double vw, dou
         }
         auto args = splitCssTopLevelCommas(inner);
         if (args.empty()) return false;
+        std::string roundMode = "nearest";
+        if (fname == "round" && args.size() >= 2) {
+            std::string m0 = toLowerASCII(trimASCII(args[0]));
+            if (m0 == "nearest" || m0 == "up" || m0 == "down" || m0 == "to-zero") {
+                roundMode = m0;
+                args.erase(args.begin());
+            }
+        }
         // Check if every argument evaluates as pure percentage
         bool allPct = true;
         std::vector<CssMathVal> vals;
@@ -2351,6 +2363,71 @@ static bool parseCssMathNumber(const std::string& s, size_t& pos, double vw, dou
         }
         if (fname == "clamp" && vals.size() == 3) {
             out.num = std::max(vals[0].num, std::min(vals[1].num, vals[2].num));
+            return true;
+        }
+        if (fname == "sin" && vals.size() == 1) { out.num = std::sin(vals[0].num); out.isPercent = false; return true; }
+        if (fname == "cos" && vals.size() == 1) { out.num = std::cos(vals[0].num); out.isPercent = false; return true; }
+        if (fname == "tan" && vals.size() == 1) { out.num = std::tan(vals[0].num); out.isPercent = false; return true; }
+        if (fname == "asin" && vals.size() == 1) {
+            if (vals[0].num < -1.0 || vals[0].num > 1.0) return false;
+            out.num = std::asin(vals[0].num); out.isPercent = false; return true;
+        }
+        if (fname == "acos" && vals.size() == 1) {
+            if (vals[0].num < -1.0 || vals[0].num > 1.0) return false;
+            out.num = std::acos(vals[0].num); out.isPercent = false; return true;
+        }
+        if (fname == "atan" && vals.size() == 1) { out.num = std::atan(vals[0].num); out.isPercent = false; return true; }
+        if (fname == "atan2" && vals.size() == 2) { out.num = std::atan2(vals[0].num, vals[1].num); out.isPercent = false; return true; }
+        if (fname == "sqrt" && vals.size() == 1) {
+            if (vals[0].num < 0.0) return false;
+            out.num = std::sqrt(vals[0].num); out.isPercent = false; return true;
+        }
+        if (fname == "pow" && vals.size() == 2) { out.num = std::pow(vals[0].num, vals[1].num); out.isPercent = false; return true; }
+        if (fname == "hypot" && !vals.empty()) {
+            double sumSq = 0.0;
+            for (const auto& v : vals) sumSq += v.num * v.num;
+            out.num = std::sqrt(sumSq);
+            return true;
+        }
+        if (fname == "log" && (vals.size() == 1 || vals.size() == 2)) {
+            if (vals[0].num <= 0.0) return false;
+            if (vals.size() == 2) {
+                if (vals[1].num <= 0.0 || std::fabs(vals[1].num - 1.0) < 1e-12) return false;
+                out.num = std::log(vals[0].num) / std::log(vals[1].num);
+            } else {
+                out.num = std::log(vals[0].num);
+            }
+            out.isPercent = false;
+            return true;
+        }
+        if (fname == "exp" && vals.size() == 1) { out.num = std::exp(vals[0].num); out.isPercent = false; return true; }
+        if (fname == "abs" && vals.size() == 1) { out.num = std::fabs(vals[0].num); return true; }
+        if (fname == "sign" && vals.size() == 1) {
+            out.num = (vals[0].num > 0.0) ? 1.0 : ((vals[0].num < 0.0) ? -1.0 : 0.0);
+            out.isPercent = false;
+            return true;
+        }
+        if (fname == "mod" && vals.size() == 2) {
+            if (std::fabs(vals[1].num) < 1e-12) return false;
+            double r = std::fmod(vals[0].num, vals[1].num);
+            if ((r < 0.0 && vals[1].num > 0.0) || (r > 0.0 && vals[1].num < 0.0)) r += vals[1].num;
+            out.num = r;
+            return true;
+        }
+        if (fname == "rem" && vals.size() == 2) {
+            if (std::fabs(vals[1].num) < 1e-12) return false;
+            out.num = std::fmod(vals[0].num, vals[1].num);
+            return true;
+        }
+        if (fname == "round" && vals.size() >= 1) {
+            double step = (vals.size() >= 2) ? vals[1].num : 1.0;
+            if (std::fabs(step) < 1e-12) return false;
+            double q = vals[0].num / step;
+            double rq = (roundMode == "up") ? std::ceil(q)
+                      : (roundMode == "down") ? std::floor(q)
+                      : (roundMode == "to-zero") ? std::trunc(q)
+                      : std::floor(q + 0.5);
+            out.num = rq * step;
             return true;
         }
         return false;
@@ -2403,6 +2480,14 @@ static bool parseCssMathNumber(const std::string& s, size_t& pos, double vw, dou
         out.num = val * (96.0 / 72.0);
     } else if (unit == "ch") {
         out.num = val * 8.0;
+    } else if (unit == "deg") {
+        out.num = val * (3.14159265358979323846 / 180.0);
+    } else if (unit == "rad") {
+        out.num = val;
+    } else if (unit == "grad") {
+        out.num = val * (3.14159265358979323846 / 200.0);
+    } else if (unit == "turn") {
+        out.num = val * (2.0 * 3.14159265358979323846);
     } else {
         return false;
     }
@@ -2445,20 +2530,25 @@ static bool evalCssMathExpression(const std::string& expr, double vw, double vh,
 }
 
 static std::string resolveCssMathFunctions(const std::string& css, double vw, double vh) {
+    static const char* kMathKws[] = {
+        "min(", "max(", "clamp(",
+        "sin(", "cos(", "tan(", "asin(", "acos(", "atan(", "atan2(",
+        "sqrt(", "pow(", "hypot(", "log(", "exp(", "abs(", "sign(",
+        "mod(", "rem(", "round("
+    };
     std::string lcss = toLowerASCII(css);
-    if (lcss.find("min(") == std::string::npos &&
-        lcss.find("max(") == std::string::npos &&
-        lcss.find("clamp(") == std::string::npos) {
-        return css;
+    bool any = false;
+    for (const char* kw : kMathKws) {
+        if (lcss.find(kw) != std::string::npos) { any = true; break; }
     }
+    if (!any) return css;
     std::string out;
     out.reserve(css.size());
     size_t pos = 0;
     while (pos < css.size()) {
-        // Find earliest min(, max(, or clamp(
         size_t best = std::string::npos;
         size_t nameLen = 0;
-        for (const char* kw : {"min(", "max(", "clamp("}) {
+        for (const char* kw : kMathKws) {
             size_t kwLen = std::strlen(kw);
             size_t f = lcss.find(kw, pos);
             while (f != std::string::npos) {
@@ -2473,6 +2563,30 @@ static std::string resolveCssMathFunctions(const std::string& css, double vw, do
                 }
                 f = lcss.find(kw, f + 1);
             }
+        }
+        // Also evaluate calc(...) enclosing any trig/math function or pi/e constant
+        size_t cf = lcss.find("calc(", pos);
+        while (cf != std::string::npos) {
+            bool okBefore = (cf == 0) || !(std::isalnum(static_cast<unsigned char>(css[cf - 1])) || css[cf - 1] == '-' || css[cf - 1] == '_');
+            if (okBefore) {
+                int d = 1;
+                size_t k = cf + 5;
+                while (k < css.size() && d > 0) {
+                    if (css[k] == '(') ++d;
+                    else if (css[k] == ')') --d;
+                    ++k;
+                }
+                std::string lin = (d == 0) ? lcss.substr(cf + 5, k - cf - 6) : "";
+                bool hasTrig = false;
+                for (const char* kw : kMathKws) if (lin.find(kw) != std::string::npos) { hasTrig = true; break; }
+                if (!hasTrig && (lin.find("pi") != std::string::npos || lin.find("deg") != std::string::npos)) hasTrig = true;
+                if (hasTrig && (best == std::string::npos || cf < best)) {
+                    best = cf;
+                    nameLen = 5;
+                    break;
+                }
+            }
+            cf = lcss.find("calc(", cf + 5);
         }
         if (best == std::string::npos) {
             out.append(css, pos, css.size() - pos);
@@ -2491,15 +2605,39 @@ static std::string resolveCssMathFunctions(const std::string& css, double vw, do
             break;
         }
         std::string fullCall = css.substr(best, j - best);
+        // Check if this is a bare unitless trig/math call (e.g. sin(90deg), pow(2, 3)) vs length-bearing expression
+        std::string lCall = toLowerASCII(fullCall);
+        bool isCalc = (lCall.rfind("calc(", 0) == 0);
+        bool isBareUnitless = (lCall.rfind("sin(", 0) == 0 || lCall.rfind("cos(", 0) == 0 || lCall.rfind("tan(", 0) == 0 ||
+                               lCall.rfind("sqrt(", 0) == 0 || lCall.rfind("pow(", 0) == 0 || lCall.rfind("log(", 0) == 0 ||
+                               lCall.rfind("exp(", 0) == 0 || lCall.rfind("sign(", 0) == 0) &&
+                              (lCall.find("px") == std::string::npos && lCall.find('%') == std::string::npos);
+        bool isAngleOut = (lCall.rfind("asin(", 0) == 0 || lCall.rfind("acos(", 0) == 0 ||
+                           lCall.rfind("atan(", 0) == 0 || lCall.rfind("atan2(", 0) == 0);
+        bool isCalcUnitless = isCalc &&
+                              lCall.find("px") == std::string::npos && lCall.find("em") == std::string::npos &&
+                              lCall.find("vw") == std::string::npos && lCall.find("vh") == std::string::npos &&
+                              lCall.find("pt") == std::string::npos && lCall.find('%') == std::string::npos;
         CssMathVal res;
         size_t p0 = 0;
         if (parseCssMathNumber(fullCall, p0, vw, vh, true, res) && p0 == fullCall.size() && res.valid) {
             char buf[48];
-            const char* unit = res.isPercent ? "%" : "px";
-            if (std::fabs(res.num - std::round(res.num)) < 0.01) {
-                std::snprintf(buf, sizeof(buf), "%d%s", static_cast<int>(std::lround(res.num)), unit);
+            if (isAngleOut) {
+                double deg = res.num * (180.0 / 3.14159265358979323846);
+                std::snprintf(buf, sizeof(buf), "%.2fdeg", deg);
+            } else if (isBareUnitless || isCalcUnitless) {
+                if (std::fabs(res.num - std::round(res.num)) < 0.001) {
+                    std::snprintf(buf, sizeof(buf), "%d", static_cast<int>(std::lround(res.num)));
+                } else {
+                    std::snprintf(buf, sizeof(buf), "%.4f", res.num);
+                }
             } else {
-                std::snprintf(buf, sizeof(buf), "%.2f%s", res.num, unit);
+                const char* unit = res.isPercent ? "%" : "px";
+                if (std::fabs(res.num - std::round(res.num)) < 0.01) {
+                    std::snprintf(buf, sizeof(buf), "%d%s", static_cast<int>(std::lround(res.num)), unit);
+                } else {
+                    std::snprintf(buf, sizeof(buf), "%.2f%s", res.num, unit);
+                }
             }
             out += buf;
         } else {
@@ -8702,6 +8840,233 @@ static std::string decodeMathEntities(const std::string& in) {
     return out;
 }
 
+// =========================================================================
+// CSS background-clip: text / -webkit-background-clip: text Gradient Clipping
+// =========================================================================
+static std::string applyBgClipTextTransforms(const std::string& html) {
+    std::string lhtml = toLowerASCII(html);
+    if (lhtml.find("background-clip") == std::string::npos) return html;
+
+    struct ParsedGrad {
+        bool isRadial = false;
+        float angleDeg = 90.0f;
+        std::vector<std::pair<RGBColor, float>> stops;
+    };
+    auto parseGrad = [](const std::string& val, ParsedGrad& out) -> bool {
+        std::string lv = toLowerASCII(val);
+        size_t gp = lv.find("linear-gradient(");
+        bool rad = false;
+        if (gp == std::string::npos) {
+            gp = lv.find("radial-gradient(");
+            if (gp == std::string::npos) return false;
+            rad = true;
+            gp += 16;
+        } else {
+            gp += 16;
+        }
+        int d = 1;
+        size_t ge = gp;
+        while (ge < val.size() && d > 0) {
+            if (val[ge] == '(') ++d;
+            else if (val[ge] == ')') --d;
+            ++ge;
+        }
+        if (d != 0) return false;
+        std::string inner = val.substr(gp, ge - gp - 1);
+        auto parts = splitCssTopLevelList(inner);
+        if (parts.empty()) return false;
+        out.isRadial = rad;
+        out.angleDeg = rad ? 0.0f : 180.0f;
+        size_t startIdx = 0;
+        std::string p0 = toLowerASCII(trimASCII(parts[0]));
+        if (!rad) {
+            if (p0 == "to right") { out.angleDeg = 90.0f; startIdx = 1; }
+            else if (p0 == "to left") { out.angleDeg = 270.0f; startIdx = 1; }
+            else if (p0 == "to bottom") { out.angleDeg = 180.0f; startIdx = 1; }
+            else if (p0 == "to top") { out.angleDeg = 0.0f; startIdx = 1; }
+            else if (p0 == "to bottom right" || p0 == "to right bottom") { out.angleDeg = 135.0f; startIdx = 1; }
+            else if (p0 == "to top right" || p0 == "to right top") { out.angleDeg = 45.0f; startIdx = 1; }
+            else if (p0 == "to bottom left" || p0 == "to left bottom") { out.angleDeg = 225.0f; startIdx = 1; }
+            else if (p0 == "to top left" || p0 == "to left top") { out.angleDeg = 315.0f; startIdx = 1; }
+            else if (p0.size() > 3 && p0.compare(p0.size() - 3, 3, "deg") == 0) {
+                out.angleDeg = std::strtof(p0.c_str(), nullptr);
+                startIdx = 1;
+            }
+        } else if (p0.find("circle") != std::string::npos || p0.find("ellipse") != std::string::npos || p0.find("at ") != std::string::npos) {
+            startIdx = 1;
+        }
+        std::vector<std::pair<RGBColor, float>> rawStops;
+        for (size_t i = startIdx; i < parts.size(); ++i) {
+            std::string tok = trimASCII(parts[i]);
+            if (tok.empty()) continue;
+            std::string colStr = tok;
+            float posPct = -1.0f;
+            int pd = 0;
+            size_t sp = std::string::npos;
+            for (size_t k = 0; k < tok.size(); ++k) {
+                if (tok[k] == '(') ++pd;
+                else if (tok[k] == ')' && pd > 0) --pd;
+                else if (std::isspace(static_cast<unsigned char>(tok[k])) && pd == 0) sp = k;
+            }
+            if (sp != std::string::npos) {
+                std::string tail = trimASCII(tok.substr(sp + 1));
+                if (!tail.empty() && tail.back() == '%') {
+                    posPct = std::clamp(std::strtof(tail.c_str(), nullptr) / 100.0f, 0.0f, 1.0f);
+                    colStr = trimASCII(tok.substr(0, sp));
+                }
+            }
+            uint8_t r = 0, g = 0, b = 0, a = 255;
+            if (parseCssBackdropRgba(colStr, r, g, b, a)) {
+                rawStops.push_back({{r, g, b}, posPct});
+            }
+        }
+        if (rawStops.size() < 2) return false;
+        if (rawStops.front().second < 0.0f) rawStops.front().second = 0.0f;
+        if (rawStops.back().second < 0.0f) rawStops.back().second = 1.0f;
+        for (size_t i = 0; i < rawStops.size(); ++i) {
+            if (rawStops[i].second < 0.0f) {
+                size_t j = i + 1;
+                while (j < rawStops.size() && rawStops[j].second < 0.0f) ++j;
+                float pA = rawStops[i - 1].second, pB = rawStops[j].second;
+                rawStops[i].second = pA + (pB - pA) * (1.0f / static_cast<float>(j - (i - 1)));
+            }
+        }
+        out.stops = std::move(rawStops);
+        return true;
+    };
+
+    std::string bctMetas;
+    int nextId = 0;
+    auto encodeMeta = [&](const ParsedGrad& pg) -> int {
+        int id = nextId++;
+        std::ostringstream oss;
+        oss << id << '|' << (pg.isRadial ? 1 : 0) << '|' << pg.angleDeg << '|';
+        for (size_t i = 0; i < pg.stops.size(); ++i) {
+            if (i) oss << ';';
+            oss << static_cast<int>(pg.stops[i].first.r) << ','
+                << static_cast<int>(pg.stops[i].first.g) << ','
+                << static_cast<int>(pg.stops[i].first.b) << ','
+                << pg.stops[i].second;
+        }
+        bctMetas += "<meta name=\"mw-bct\" content=\"" + oss.str() + "\">";
+        return id;
+    };
+    auto rewriteDecls = [&](const std::string& body) -> std::string {
+        auto decls = splitCssDeclarations(body);
+        bool hasClipText = false;
+        std::string bgVal;
+        for (const auto& d : decls) {
+            size_t cp = d.find(':');
+            if (cp == std::string::npos) continue;
+            std::string p = toLowerASCII(trimASCII(d.substr(0, cp)));
+            std::string v = trimASCII(d.substr(cp + 1));
+            std::string lv = toLowerASCII(v);
+            size_t imp = lv.find("!important");
+            if (imp != std::string::npos) lv = trimASCII(lv.substr(0, imp));
+            if ((p == "background-clip" || p == "-webkit-background-clip") && lv == "text") hasClipText = true;
+            else if (p == "background-image" || p == "background") {
+                if (lv.find("gradient(") != std::string::npos) bgVal = v;
+            }
+        }
+        if (!hasClipText || bgVal.empty()) return body;
+        ParsedGrad pg;
+        if (!parseGrad(bgVal, pg)) return body;
+        int id = encodeMeta(pg);
+        std::string nb;
+        for (const auto& d : decls) {
+            size_t cp = d.find(':');
+            if (cp == std::string::npos) continue;
+            std::string p = toLowerASCII(trimASCII(d.substr(0, cp)));
+            if (p == "background" || p == "background-image" || p == "background-clip" ||
+                p == "-webkit-background-clip") continue;
+            nb += trimASCII(d) + "; ";
+        }
+        nb += "background:none; text-emphasis-style:__mwbct_" + std::to_string(id) + ";";
+        return nb;
+    };
+
+    std::function<std::string(const std::string&)> rewriteCss = [&](const std::string& css) -> std::string {
+        std::string outCss;
+        outCss.reserve(css.size() + 32);
+        size_t i = 0;
+        while (i < css.size()) {
+            size_t ps = skipCssWsAndComments(css, i);
+            outCss.append(css, i, ps - i);
+            if (ps >= css.size()) break;
+            size_t pe = findCssPreludeEnd(css, ps);
+            if (pe == std::string::npos) { outCss.append(css, ps, std::string::npos); break; }
+            std::string prelude = trimASCII(css.substr(ps, pe - ps));
+            if (css[pe] == ';') { outCss.append(css, ps, pe - ps + 1); i = pe + 1; continue; }
+            size_t closeB = findMatchingCssBrace(css, pe);
+            if (closeB == std::string::npos) { outCss.append(css, ps, std::string::npos); break; }
+            std::string body = css.substr(pe + 1, closeB - pe - 1);
+            if (!prelude.empty() && prelude[0] == '@') {
+                outCss += prelude + " {" + rewriteCss(body) + "}";
+            } else {
+                outCss += prelude + " {" + rewriteDecls(body) + "}";
+            }
+            i = closeB + 1;
+        }
+        return outCss;
+    };
+
+    std::string work;
+    work.reserve(html.size() + 128);
+    size_t sp = 0;
+    while (sp < html.size()) {
+        size_t st = lhtml.find("<style", sp);
+        if (st == std::string::npos) { work.append(html, sp, html.size() - sp); break; }
+        size_t gt = html.find('>', st);
+        size_t en = (gt != std::string::npos) ? lhtml.find("</style>", gt + 1) : std::string::npos;
+        if (gt == std::string::npos || en == std::string::npos) { work.append(html, sp, html.size() - sp); break; }
+        work.append(html, sp, gt + 1 - sp);
+        work += rewriteCss(html.substr(gt + 1, en - (gt + 1)));
+        work.append(html, en, 8);
+        sp = en + 8;
+    }
+
+    // Also handle inline style="...background-clip:text..."
+    std::string lw = toLowerASCII(work);
+    if (lw.find("background-clip") != std::string::npos) {
+        std::string out;
+        out.reserve(work.size() + 64);
+        size_t p = 0;
+        while (p < work.size()) {
+            size_t stPos = lw.find("style=", p);
+            if (stPos == std::string::npos) { out.append(work, p, std::string::npos); break; }
+            bool okBefore = (stPos == 0 || std::isspace(static_cast<unsigned char>(work[stPos - 1])));
+            size_t vs = stPos + 6;
+            if (!okBefore || vs >= work.size() || (work[vs] != '"' && work[vs] != '\'')) {
+                out.append(work, p, vs - p);
+                p = vs;
+                continue;
+            }
+            char q = work[vs];
+            size_t ve = work.find(q, vs + 1);
+            if (ve == std::string::npos) { out.append(work, p, std::string::npos); break; }
+            std::string val = work.substr(vs + 1, ve - vs - 1);
+            std::string lv = toLowerASCII(val);
+            if (lv.find("background-clip") != std::string::npos) {
+                out.append(work, p, vs + 1 - p);
+                out += rewriteDecls(val);
+                out.push_back(q);
+            } else {
+                out.append(work, p, ve + 1 - p);
+            }
+            p = ve + 1;
+        }
+        work = std::move(out);
+    }
+
+    if (!bctMetas.empty()) {
+        std::string lw2 = toLowerASCII(work);
+        size_t headEnd = lw2.find("</head>");
+        if (headEnd != std::string::npos) work.insert(headEnd, bctMetas);
+        else work = bctMetas + work;
+    }
+    return work;
+}
+
 static std::string applyMathMlTransforms(const std::string& html) {
     std::string lhtml = toLowerASCII(html);
     if (lhtml.find("<math") == std::string::npos) return html;
@@ -9100,6 +9465,24 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
     bool hasMathOrLs = (lhtml.find("min(") != std::string::npos ||
                         lhtml.find("max(") != std::string::npos ||
                         lhtml.find("clamp(") != std::string::npos ||
+                        lhtml.find("sin(") != std::string::npos ||
+                        lhtml.find("cos(") != std::string::npos ||
+                        lhtml.find("tan(") != std::string::npos ||
+                        lhtml.find("asin(") != std::string::npos ||
+                        lhtml.find("acos(") != std::string::npos ||
+                        lhtml.find("atan(") != std::string::npos ||
+                        lhtml.find("atan2(") != std::string::npos ||
+                        lhtml.find("sqrt(") != std::string::npos ||
+                        lhtml.find("pow(") != std::string::npos ||
+                        lhtml.find("hypot(") != std::string::npos ||
+                        lhtml.find("log(") != std::string::npos ||
+                        lhtml.find("exp(") != std::string::npos ||
+                        lhtml.find("abs(") != std::string::npos ||
+                        lhtml.find("sign(") != std::string::npos ||
+                        lhtml.find("mod(") != std::string::npos ||
+                        lhtml.find("rem(") != std::string::npos ||
+                        lhtml.find("round(") != std::string::npos ||
+                        lhtml.find("background-clip") != std::string::npos ||
                         lhtml.find("color-mix(") != std::string::npos ||
                         lhtml.find("accent-color") != std::string::npos ||
                         lhtml.find("-inline") != std::string::npos ||
@@ -9340,6 +9723,9 @@ static std::string preprocessHtmlCssForLitehtml(const std::string& html, int vie
     }
     if (hasMathML) {
         work = applyMathMlTransforms(work);
+    }
+    if (toLowerASCII(work).find("background-clip") != std::string::npos) {
+        work = applyBgClipTextTransforms(work);
     }
     return work;
 }
@@ -12209,6 +12595,7 @@ struct WebFontHandle {
     int teShape = 0; // 1=dot, 2=circle, 3=double-circle, 4=triangle, 5=sesame
     bool hasTeColor = false;
     RGBColor teColor{0, 0, 0};
+    int bgClipTextId = -1;
 };
 
 struct SvgEntry {
@@ -12507,6 +12894,13 @@ public:
         RGBColor fg{0, 0, 0};
     };
     std::vector<CustomHighlightStyle> customHighlightStyles;
+    struct BgClipTextGrad {
+        int id = -1;
+        bool isRadial = false;
+        float angleDeg = 90.0f;
+        std::vector<std::pair<RGBColor, float>> stops;
+    };
+    std::vector<BgClipTextGrad> bgClipTextGrads;
     std::weak_ptr<FormControlElement> draggingRange;
     bool colorSchemeDark = false;
     const IWidgetFramework* widgets = nullptr;
@@ -12974,6 +13368,8 @@ public:
         // Parse CSS letter-spacing / font-variant: small-caps forwarded via text-emphasis-style
         if (descr.emphasis_style == "__mwsc") {
             fh->smallCaps = true;
+        } else if (descr.emphasis_style.rfind("__mwbct_", 0) == 0) {
+            fh->bgClipTextId = std::atoi(descr.emphasis_style.c_str() + 8);
         } else if (descr.emphasis_style.rfind("__mwls_", 0) == 0) {
             std::string raw = toLowerASCII(descr.emphasis_style.substr(7));
             if (raw != "normal") {
@@ -13166,7 +13562,7 @@ public:
 
         float op = currentOpacity();
         uint8_t effAlpha = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(opt.color.alpha * op)), 0, 255));
-        if (effAlpha == 0) return;
+        if (effAlpha == 0 && (!fh || fh->bgClipTextId < 0)) return;
 
         // Fast viewport reject BEFORE constructing ActiveClipBox or saving GrafState!
         const GrafState& curSt = qd_.state();
@@ -13247,7 +13643,65 @@ public:
 
             float baselineY = ly + fh->cachedMetrics.ascent;
             size_t tlen = std::strlen(text);
-            if (fh->smallCaps) {
+            const QuickDrawHtmlContainer::BgClipTextGrad* bct = nullptr;
+            if (fh->bgClipTextId >= 0) {
+                for (const auto& g : bgClipTextGrads) {
+                    if (g.id == fh->bgClipTextId && g.stops.size() >= 2) { bct = &g; break; }
+                }
+            }
+            if (bct) {
+                auto& tt = TrueTypeFonts::instance();
+                float tw = std::max(1.0f, tt.measureText(fh->ttSpec, text, tlen));
+                float th = std::max(10.0f, fh->cachedMetrics.ascent + fh->cachedMetrics.descent + 4.0f);
+                int maskW = std::clamp(static_cast<int>(std::ceil(tw + 4.0f)), 4, 2048);
+                int maskH = std::clamp(static_cast<int>(std::ceil(th + 4.0f)), 8, 256);
+                std::vector<uint8_t> mask(static_cast<size_t>(maskW) * static_cast<size_t>(maskH) * 4, 0);
+                tt.drawTextToRgba(mask.data(), maskW, maskH, fh->ttSpec, text, tlen,
+                                  2.0f, fh->cachedMetrics.ascent + 2.0f, {255, 255, 255}, 255);
+                float rad = bct->angleDeg * (3.14159265358979323846f / 180.0f);
+                float dx = std::sin(rad), dy = -std::cos(rad);
+                float span = std::max(1.0f, std::fabs(dx) * static_cast<float>(maskW) + std::fabs(dy) * static_cast<float>(maskH));
+                int gradAlpha = std::clamp(static_cast<int>(std::lround(255.0f * op)), 0, 255);
+                int baseGx = curSt.origin.h + static_cast<int>(std::lround(lx)) - 2;
+                int baseGy = curSt.origin.v + static_cast<int>(std::lround(ly)) - 2;
+                auto sampleStop = [&](float t) -> RGBColor {
+                    t = std::clamp(t, 0.0f, 1.0f);
+                    for (size_t s = 1; s < bct->stops.size(); ++s) {
+                        if (t <= bct->stops[s].second) {
+                            float p0 = bct->stops[s - 1].second, p1 = bct->stops[s].second;
+                            float f = (p1 > p0 + 1e-5f) ? ((t - p0) / (p1 - p0)) : 0.0f;
+                            const auto& c0 = bct->stops[s - 1].first;
+                            const auto& c1 = bct->stops[s].first;
+                            return {static_cast<uint8_t>(std::lround(c0.r + (c1.r - c0.r) * f)),
+                                    static_cast<uint8_t>(std::lround(c0.g + (c1.g - c0.g) * f)),
+                                    static_cast<uint8_t>(std::lround(c0.b + (c1.b - c0.b) * f))};
+                        }
+                    }
+                    return bct->stops.back().first;
+                };
+                for (int my = 0; my < maskH; ++my) {
+                    int gy = baseGy + my;
+                    if (gy < clipY0 || gy >= clipY1) continue;
+                    for (int mx = 0; mx < maskW; ++mx) {
+                        uint8_t ma = mask[(static_cast<size_t>(my) * static_cast<size_t>(maskW) + static_cast<size_t>(mx)) * 4 + 3];
+                        if (ma == 0) continue;
+                        int gx = baseGx + mx;
+                        if (gx < clipX0 || gx >= clipX1) continue;
+                        float t = 0.0f;
+                        if (bct->isRadial) {
+                            float nx = (static_cast<float>(mx) / static_cast<float>(maskW)) - 0.5f;
+                            float ny = (static_cast<float>(my) / static_cast<float>(maskH)) - 0.5f;
+                            t = std::clamp(std::sqrt(nx * nx + ny * ny) * 2.0f, 0.0f, 1.0f);
+                        } else {
+                            float cx = static_cast<float>(mx) - static_cast<float>(maskW) * 0.5f;
+                            float cy = static_cast<float>(my) - static_cast<float>(maskH) * 0.5f;
+                            t = std::clamp(0.5f + (cx * dx + cy * dy) / span, 0.0f, 1.0f);
+                        }
+                        uint8_t pa = static_cast<uint8_t>((static_cast<int>(ma) * gradAlpha) / 255);
+                        if (pa > 0) blendPixelFast(qd_, gx, gy, sampleStop(t), pa);
+                    }
+                }
+            } else if (fh->smallCaps) {
                 auto& tt = TrueTypeFonts::instance();
                 TTFontSpec scSpec = fh->ttSpec;
                 scSpec.sizePx = std::max(6.0f, fh->ttSpec.sizePx * 0.74f);
@@ -15215,6 +15669,15 @@ void FormControlElement::get_content_size(litehtml::size& sz, litehtml::pixel_t 
     }
     sz.width = litehtml::pixel_t(w);
     sz.height = litehtml::pixel_t(h);
+    if ((kind == Kind::Submit || kind == Kind::Reset || kind == Kind::Button) && !label.empty()) {
+        auto& tt = TrueTypeFonts::instance();
+        if (tt.available()) {
+            float fsz = std::clamp(css().get_font_size().value(), 10.0f, 24.0f);
+            int ttw = static_cast<int>(std::ceil(tt.measureText({TTFontFamily::Sans, fsz, false, false}, label)));
+            int wantW = std::clamp(ttw + 28, 56, std::max(80, mw - 12));
+            if (wantW > w) sz.width = litehtml::pixel_t(wantW);
+        }
+    }
 }
 
 // CSS accent-color lookup via inherited `--mw-accent-color` custom property (see rewriteCssAccentColor)
@@ -23879,6 +24342,12 @@ static const char* kWebApiPolyfillJS = R"JS(
         notifyMutation(this, 'childList', { addedNodes: [c] });
         return c;
       },
+      setHTML: function(html) {
+        var clean = _sanitizeHtmlForSetHtml(html);
+        this.innerHTML = clean;
+        this.__dirtyHtml = true;
+        return undefined;
+      },
       append: function() {
         for (var i = 0; i < arguments.length; i++) {
           var a = arguments[i];
@@ -25040,9 +25509,44 @@ static const char* kWebApiPolyfillJS = R"JS(
     return pDoc;
   }
 
+  function _sanitizeHtmlForSetHtml(raw) {
+    var s = String(raw === undefined || raw === null ? '' : raw);
+    // Strip dangerous container elements (script, iframe, object, embed, style, noscript, template)
+    var dropTags = ['script', 'iframe', 'object', 'embed', 'style', 'noscript', 'template'];
+    for (var d = 0; d < dropTags.length; d++) {
+      var tn = dropTags[d];
+      var reBlock = new RegExp('<' + tn + '\\b[^>]*>[\\s\\S]*?<\\/' + tn + '\\s*>', 'gi');
+      var reSelf = new RegExp('<' + tn + '\\b[^>]*\\/?>', 'gi');
+      s = s.replace(reBlock, '').replace(reSelf, '');
+    }
+    // Strip inline on* event handler attributes and javascript:/vbscript:/data:text/html URLs
+    s = s.replace(/<([a-zA-Z][a-zA-Z0-9-]*)(\s[^>]*)?>/g, function(full, tag, attrs) {
+      if (!attrs) return full;
+      var outAttrs = '';
+      var reAttr = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+      var m;
+      while ((m = reAttr.exec(attrs)) !== null) {
+        var k = m[1], lk = k.toLowerCase();
+        if (lk.indexOf('on') === 0) continue;
+        var hasVal = (m[2] !== undefined || m[3] !== undefined || m[4] !== undefined);
+        var v = m[2] !== undefined ? m[2] : (m[3] !== undefined ? m[3] : (m[4] !== undefined ? m[4] : ''));
+        if (lk === 'href' || lk === 'src' || lk === 'action' || lk === 'formaction' || lk === 'xlink:href') {
+          var norm = v.replace(/[\x00-\x20]+/g, '').toLowerCase();
+          if (norm.indexOf('javascript:') === 0 || norm.indexOf('vbscript:') === 0 || norm.indexOf('data:text/html') === 0) continue;
+        }
+        outAttrs += hasVal ? (' ' + k + '="' + v.replace(/"/g, '&quot;') + '"') : (' ' + k);
+      }
+      return '<' + tag + outAttrs + (full.slice(-2) === '/>' ? '/>' : '>');
+    });
+    return s;
+  }
   g.DOMParser = function() {};
   g.DOMParser.prototype.parseFromString = function(str, mimeType) {
     return parseHtmlIntoTree(str);
+  };
+  if (typeof g.Document !== 'function') g.Document = function() {};
+  g.Document.parseHTML = function(html) {
+    return parseHtmlIntoTree(_sanitizeHtmlForSetHtml(html));
   };
 
   // Functional MutationObserver
@@ -26098,6 +26602,24 @@ static const char* kWebApiPolyfillJS = R"JS(
     g.Blob.prototype.stream = function() {
       var b = this;
       return new ReadableStream({ start: function(c) { c.enqueue(new Uint8Array(b._bytes)); c.close(); } });
+    };
+  }
+  if (typeof Response.prototype.bytes !== 'function') {
+    Response.prototype.bytes = function() {
+      return this.arrayBuffer().then(function(ab) { return new Uint8Array(ab); });
+    };
+  }
+  if (typeof Request.prototype.bytes !== 'function') {
+    Request.prototype.bytes = function() {
+      if (typeof this.arrayBuffer === 'function') {
+        return this.arrayBuffer().then(function(ab) { return new Uint8Array(ab); });
+      }
+      return Promise.resolve(new Uint8Array(this._bodyRaw || 0));
+    };
+  }
+  if (g.Blob && g.Blob.prototype && typeof g.Blob.prototype.bytes !== 'function') {
+    g.Blob.prototype.bytes = function() {
+      return Promise.resolve(new Uint8Array(this._bytes));
     };
   }
 
@@ -35334,6 +35856,40 @@ void WebEngine::rebuildDocument(int width) {
                          static_cast<uint8_t>(std::clamp(fb, 0, 255))};
             }
             container_->customHighlightStyles.push_back(std::move(hs));
+        }
+        container_->bgClipTextGrads.clear();
+        size_t bcp = 0;
+        while ((bcp = renderHtml.find("name=\"mw-bct\" content=\"", bcp)) != std::string::npos) {
+            bcp += 23;
+            size_t bce = renderHtml.find('"', bcp);
+            if (bce == std::string::npos) break;
+            std::string spec = renderHtml.substr(bcp, bce - bcp);
+            bcp = bce + 1;
+            size_t p1 = spec.find('|');
+            size_t p2 = (p1 != std::string::npos) ? spec.find('|', p1 + 1) : std::string::npos;
+            size_t p3 = (p2 != std::string::npos) ? spec.find('|', p2 + 1) : std::string::npos;
+            if (p1 == std::string::npos || p2 == std::string::npos || p3 == std::string::npos) continue;
+            QuickDrawHtmlContainer::BgClipTextGrad bg;
+            bg.id = std::atoi(spec.substr(0, p1).c_str());
+            bg.isRadial = (std::atoi(spec.substr(p1 + 1, p2 - p1 - 1).c_str()) != 0);
+            bg.angleDeg = std::strtof(spec.substr(p2 + 1, p3 - p2 - 1).c_str(), nullptr);
+            std::string stopsStr = spec.substr(p3 + 1);
+            size_t sp0 = 0;
+            while (sp0 < stopsStr.size()) {
+                size_t sc = stopsStr.find(';', sp0);
+                std::string tok = stopsStr.substr(sp0, (sc == std::string::npos) ? std::string::npos : sc - sp0);
+                int rr = 0, gg = 0, bb = 0;
+                float pp = 0.0f;
+                if (std::sscanf(tok.c_str(), "%d,%d,%d,%f", &rr, &gg, &bb, &pp) == 4) {
+                    bg.stops.push_back({{static_cast<uint8_t>(std::clamp(rr, 0, 255)),
+                                         static_cast<uint8_t>(std::clamp(gg, 0, 255)),
+                                         static_cast<uint8_t>(std::clamp(bb, 0, 255))},
+                                        std::clamp(pp, 0.0f, 1.0f)});
+                }
+                if (sc == std::string::npos) break;
+                sp0 = sc + 1;
+            }
+            if (bg.stops.size() >= 2) container_->bgClipTextGrads.push_back(std::move(bg));
         }
     }
     doc_ = litehtml::document::createFromString(renderHtml, container_.get(), masterCss);

@@ -6397,3 +6397,140 @@ TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint26) {
     EXPECT_FALSE(web.canGoBack());
     EXPECT_FALSE(web.canGoForward());
 }
+
+TEST_F(BrowserRenderingFixture, BackgroundClipTextGradientAndCssTrigMathFunctions) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s27-css",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:0; background:#ffffff; color:#0f172a; }"
+        ".grad {"
+        "  font-family: sans-serif; font-size: 32px; font-weight: bold;"
+        "  background: linear-gradient(90deg, #ef4444, #3b82f6);"
+        "  -webkit-background-clip: text; background-clip: text;"
+        "  color: transparent; -webkit-text-fill-color: transparent;"
+        "  margin: 4px 10px;"
+        "}"
+        ".trig {"
+        "  width: calc(sin(90deg) * 60px + sqrt(16) * 10px + abs(-20px));"
+        "  height: calc(pow(2, 3) * 4px);"
+        "  background: #10b981; margin: 4px 10px;"
+        "}"
+        ".rad { width: round(up, 42px, 20px); height: 14px; background: #6366f1; margin: 4px 10px; }"
+        "</style></head><body>"
+        "<div class='grad'>GRADIENT</div>"
+        "<div class='trig'></div>"
+        "<div class='rad'></div>"
+        "</body></html>", true);
+    web.render(vp, false);
+    // Gradient text: red-ish pixels on the left side, blue-ish pixels on the right side, white background between glyphs!
+    EXPECT_TRUE(hasRGBNear(qd, 10, 6, 75, 42, 0xef, 0x44, 0x44, 65));
+    EXPECT_TRUE(hasRGBNear(qd, 110, 6, 190, 42, 0x3b, 0x82, 0xf6, 65));
+    // Trig bar width = 60 + 40 + 20 = 120px, height = 32px (#10b981)
+    EXPECT_TRUE(hasRGBNear(qd, 115, 50, 128, 76, 0x10, 0xb9, 0x81, 16));
+    EXPECT_FALSE(hasRGBNear(qd, 134, 50, 160, 76, 0x10, 0xb9, 0x81, 16));
+    // round(up, 42px, 20px) = 60px (#6366f1)
+    EXPECT_TRUE(hasRGBNear(qd, 60, 82, 68, 96, 0x63, 0x66, 0xf1, 16));
+    EXPECT_FALSE(hasRGBNear(qd, 74, 82, 100, 96, 0x63, 0x66, 0xf1, 16));
+}
+
+TEST_F(BrowserRenderingFixture, ReadableStreamFromAsyncIterAndResponseRequestBlobBytes) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s27-streams",
+        "<!DOCTYPE html><html><body><script>"
+        "var rs = ReadableStream.from([1, 2, 3]);"
+        "var chunks = [];"
+        "var it = rs[Symbol.asyncIterator]();"
+        "function drain() {"
+        "  return it.next().then(function(r) {"
+        "    if (r.done) return chunks.join(',');"
+        "    chunks.push(r.value);"
+        "    return drain();"
+        "  });"
+        "}"
+        "var rj = Response.json({ ok: true, n: 7 });"
+        "var rr = Response.redirect('https://classic.example/next', 302);"
+        "var re = Response.error();"
+        "var b = new Blob(['Mac']);"
+        "var req = new Request('https://classic.example/p', { method: 'POST', body: 'Hi' });"
+        "Promise.all([drain(), rj.bytes(), b.bytes(), req.bytes()]).then(function(vals) {"
+        "  var rjTxt = new TextDecoder().decode(vals[1]);"
+        "  var bArr = Array.from(vals[2]).join(',');"
+        "  var qArr = Array.from(vals[3]).join(',');"
+        "  window.out = [vals[0], rjTxt, rr.status, re.type, bArr, qArr].join('|');"
+        "});"
+        "</script></body></html>", true);
+    web.poll();
+    EXPECT_EQ(web.evalConsole("window.out"),
+              "1,2,3|{\"ok\":true,\"n\":7}|302|error|77,97,99|72,105");
+}
+
+TEST_F(BrowserRenderingFixture, ElementSetHtmlAndDocumentParseHtmlXssSanitizer) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s27-sanitizer",
+        "<!DOCTYPE html><html><body><div id='box'></div><script>"
+        "var dirty = '<b onclick=\"alert(1)\" onmouseover=evil()>Safe</b>' +"
+        "  '<script>window.pwned=1;</' + 'script>' +"
+        "  '<iframe src=\"https://bad.example\"></iframe>' +"
+        "  '<a href=\"javascript:alert(2)\" id=\"lnk\">Link</a>' +"
+        "  '<img src=\"ok.png\" onerror=\"x()\">';"
+        "var box = document.getElementById('box');"
+        "box.setHTML(dirty);"
+        "var pdoc = Document.parseHTML(dirty);"
+        "window.out = ["
+        "  !window.pwned,"
+        "  box.innerHTML.toLowerCase().indexOf('script') < 0,"
+        "  box.innerHTML.toLowerCase().indexOf('iframe') < 0,"
+        "  box.innerHTML.toLowerCase().indexOf('onclick') < 0,"
+        "  box.innerHTML.toLowerCase().indexOf('onerror') < 0,"
+        "  box.innerHTML.toLowerCase().indexOf('javascript:') < 0,"
+        "  box.innerHTML.indexOf('<b>Safe</b>') >= 0,"
+        "  pdoc.body.innerHTML.toLowerCase().indexOf('onclick') < 0"
+        "].join('|');"
+        "</script></body></html>", true);
+    EXPECT_EQ(web.evalConsole("window.out"), "true|true|true|true|true|true|true|true");
+}
+
+TEST_F(BrowserRenderingFixture, ButtonHorizontalWidthZeroClippingForLongLabels) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/s27-btn",
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin:0; padding:12px; background:#ffffff; font-family:sans-serif; }"
+        "input[type=submit] { font-size:14px; }"
+        "</style></head><body>"
+        "<input type='submit' value=\"I'm Feeling Lucky\">"
+        "</body></html>", true);
+    web.render(vp, false);
+    // Find button border horizontal span; must be wide enough for "I'm Feeling Lucky" + comfortable padding (> 128px)
+    int minX = 999, maxX = -1;
+    for (int y = 10; y <= 44; ++y) {
+        for (int x = 0; x < 300; ++x) {
+            auto c = readRGB(qd, x, y);
+            if (c.r < 240 || c.g < 240 || c.b < 240) {
+                minX = std::min(minX, x);
+                maxX = std::max(maxX, x);
+            }
+        }
+    }
+    EXPECT_GT(maxX - minX, 128);
+}
+
+TEST_F(BrowserRenderingFixture, LiveSitePatternRegressionSmokeSprint27) {
+    mac::WebEngine web(qd);
+    web.loadHtml("https://smoke27.classic.example/",
+        "<!DOCTYPE html><html><head><style>"
+        ".t { font-size:20px; font-weight:bold; background:linear-gradient(90deg,#ef4444,#2563eb); -webkit-background-clip:text; color:transparent; }"
+        ".b { width:calc(cos(0deg)*120px); height:18px; background:#22c55e; }"
+        "</style></head><body style='visibility:hidden;'>"
+        "<div class='t'>Hello</div><div class='b'></div>"
+        "<form action='/search'><textarea rows='1' name='q'>mac</textarea></form>"
+        "<div style='height:480px;'></div><h2 id='dest'>Dest</h2>"
+        "<script>"
+        "var s = document.createElement('style'); s.textContent = 'body { visibility: visible !important; }';"
+        "document.getElementsByTagName('HEAD')[0].appendChild(s);"
+        "</script></body></html>", true);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 40, 26, 115, 42, 0x22, 0xc5, 0x5e, 16));
+    EXPECT_GT(web.findFragmentY("dest"), 420);
+    web.navigate("https://smoke27.classic.example/#dest", true);
+    EXPECT_GT(web.scrollY(), 0);
+}

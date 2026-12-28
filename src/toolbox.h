@@ -417,6 +417,9 @@ private:
     uint32_t cdefFinishTramp_ = 0;
     uint32_t dbBackFinishTramp_ = 0;
     uint32_t userItemFinishTramp_ = 0;
+    uint32_t sndCallBackFinishTramp_ = 0;
+    int sndCallBackDepth_ = 0;
+    bool sndCallBackReturned_ = false;
     uint32_t mdefFinishTramp_ = 0;
     uint32_t mixedModeFinishTramp_ = 0;
     uint32_t actionFinishTramp_ = 0;
@@ -882,6 +885,10 @@ private:
     uint16_t resolveGetSetTrapKey(uint16_t op, uint16_t d0) const;
     static uint32_t romTrampolineForTrap(uint16_t fullOp);
     void dispatchSoundCommand(uint32_t chan, uint32_t cmdPtr);
+    void invokeSndCallBackProc(uint32_t procAddr, uint32_t chan, uint32_t cmdPtr);
+    void initDeviceUnitTable();
+    uint32_t findDCtlEntry(int16_t refNum) const;
+    void updateDCtlFlags(int16_t refNum, uint16_t setMask, uint16_t clearMask, bool touchTicks = false);
     void invokeDoubleBackProc(uint32_t procAddr, uint32_t chan, uint32_t dbPtr);
     void callUserItemProc(uint32_t procAddr, uint32_t dlgPtr, int16_t itemNo);
     bool callMenuDefProc(uint32_t procAddr, int16_t msg, uint32_t menuH,
@@ -1050,6 +1057,28 @@ private:
     std::unordered_map<uint32_t, DragSessionRecord> dragSessions_;
     uint32_t nextDragRef_ = 0x00400001u;
     uint32_t intl0Handle_ = 0;
+    uint32_t intl1Handle_ = 0;
+    uint32_t intl2Handle_ = 0;
+    uint32_t intl4Handle_ = 0;
+
+    // Classic Mac OS 7.5.5 Sound Manager per-channel state
+    struct SndChannelState {
+        uint32_t ptr = 0;
+        uint16_t synth = 0;
+        uint32_t init = 0;
+        uint32_t callBackProc = 0;
+        uint32_t volume = 0x01000100u; // right<<16 | left (1.0 / 1.0)
+        uint32_t rate = 0x00010000u;   // Fixed 16.16 (1.0x)
+        bool busy = false;
+        bool paused = false;
+        bool disposed = false;
+        bool owned = false;
+    };
+    std::unordered_map<uint32_t, SndChannelState> soundChannels_;
+
+    // Classic Mac OS 7.5.5 Device Manager Unit Table (UTableBase $011C / UnitNtryCnt $01D2)
+    static constexpr uint16_t kUnitTableCount = 64;
+    uint32_t uTableBase_ = 0;
 
     // Balloon Help Manager (_Pack14 / 0xA830) state
     bool hmBalloonsEnabled_ = false;

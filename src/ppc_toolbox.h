@@ -603,6 +603,7 @@ private:
     uint32_t nextComponentInstId_ = 0x00810001u;
     uint32_t componentModSeed_    = 1u;
     uint32_t theZone_             = HEAP_BASE;
+    uint32_t processLaunchDate_   = 1u;
     bool     fractEnable_         = false;
     uint32_t widthTabHandle_      = 0u;
     void initBuiltinComponents();
@@ -918,5 +919,10 @@ bool buildBlocksPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
 // 288x192 32-bit GWorld scaled 2x via CopyBits: rotating cyan ship + exhaust flame, 3 sizes
 // of splitting jagged asteroids, plasma bolts, phosphor trail fade, neon sparks, Auto-Pilot (A).
 bool buildAsteroidsPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
+
+// Built-in genuine 32-bit Big-Endian PowerPC Classic Reversi AI (PPC):
+// 8x8 emerald baize board with beveled mahogany border, 3D obsidian/ivory discs, legal-move dots,
+// gold last-move ring, corner-weighted positional AI, AI vs AI (A) / Human (H), Undo (U), New (N).
+bool buildReversiPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 
 } // namespace mac

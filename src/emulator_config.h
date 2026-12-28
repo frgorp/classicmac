@@ -178,6 +178,14 @@ struct EmulatorConfig {
     std::string appleTalkZone = "ClassicNet"; // "ClassicNet" | "Engineering" | "LocalTalk"
     std::string appleTalkPort = "Ethernet";   // "Ethernet" | "Printer Port" | "Modem Port"
 
+    // [startupdisk] (Mac OS 7.5.5 Startup Disk control panel)
+    std::string startupVolume = "Macintosh HD";
+    bool playBootChime = true;
+
+    // [users] (Mac OS 7.5.5 Users & Groups control panel)
+    bool guestAccessEnabled = true;
+    std::vector<std::string> extraUsers;
+
     // [sharing] (Mac OS 7.5.5 Sharing Setup control panel)
     std::string owner_name = "Macintosh User";
     std::string macintosh_name = "Macintosh";

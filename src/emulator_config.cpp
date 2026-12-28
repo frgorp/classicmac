@@ -274,6 +274,14 @@ bool EmulatorConfig::parseString(const std::string& content) {
             else if (key == "zone" && !val.empty()) appleTalkZone = val;
             else if (key == "port" && !val.empty()) appleTalkPort = val;
         }
+        if (section == "startupdisk") {
+            if (key == "startup_volume" && !val.empty()) startupVolume = val;
+            else if (key == "play_boot_chime") playBootChime = parseBool(val, playBootChime);
+        }
+        if (section == "users") {
+            if (key == "guest_access_enabled" || key == "guest_enabled") guestAccessEnabled = parseBool(val, guestAccessEnabled);
+            else if (key.rfind("user_", 0) == 0 && !val.empty()) extraUsers.push_back(val);
+        }
         if (section == "screensaver") {
             if (key == "screensaver_mode" || key == "mode") {
                 if (val == "paper_planes" || val == "starfield" || val == "bouncing_macs") screensaver_mode = val;
@@ -462,6 +470,15 @@ std::string EmulatorConfig::serialize() const {
         << "active = " << (appleTalkActive ? "true" : "false") << "\n"
         << "zone = " << appleTalkZone << "\n"
         << "port = " << appleTalkPort << "\n"
+        << "\n[startupdisk]\n"
+        << "startup_volume = " << (startupVolume.empty() ? "Macintosh HD" : startupVolume) << "\n"
+        << "play_boot_chime = " << (playBootChime ? "true" : "false") << "\n"
+        << "\n[users]\n"
+        << "guest_access_enabled = " << (guestAccessEnabled ? "true" : "false") << "\n";
+    for (size_t i = 0; i < extraUsers.size(); ++i) {
+        oss << "user_" << i << " = " << extraUsers[i] << "\n";
+    }
+    oss
         << "\n[bookmarks]\n";
     for (size_t i = 0; i < bookmarks.size(); ++i) {
         oss << "bookmark_" << i << " = " << bookmarks[i].first << "|" << bookmarks[i].second << "\n";

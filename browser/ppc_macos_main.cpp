@@ -202,7 +202,7 @@ static ClassicMenus setupClassicMenus() {
     InsertMenu(mEdit, 0);
 
     MenuHandle mView = NewMenu(kMenuView, tView);
-    addMenuStr(mView, "Zoom In/=;Zoom Out/-;Actual Size/0;(-;Reader Mode;View Page Source/U;Page Info/I;(-;Prefer Dark Mode;Reload Fresh/E;Load Images");
+    addMenuStr(mView, "Zoom In/=;Zoom Out/-;Actual Size/0;(-;Reader Mode;View Page Source/U;Page Info/I;(-;Prefer Dark Mode;Reload Fresh/E;Load Images;Show Status Bar");
     InsertMenu(mView, 0);
 
     MenuHandle mGo = NewMenu(kMenuGo, tGo);
@@ -524,6 +524,7 @@ int main() {
     float zoomLevel = prefs.zoomLevel;
     int zoomStatusFlash = 0;
     int historyStatusFlash = 0;
+    bool showStatusBar = true; // View -> Show Status Bar
 
     std::vector<BrowserTab> tabs;
     tabs.push_back({web.currentUrl(), web.pageTitle().empty() ? "Home" : web.pageTitle(), 0, zoomLevel, {}});
@@ -566,7 +567,7 @@ int main() {
     const short findBarH = 24;
     const short statusH = 18;
     short pageTop = basePageTop;
-    short pageH = static_cast<short>(winH - pageTop - statusH);
+    short pageH = static_cast<short>(winH - pageTop - (showStatusBar ? statusH : 0));
     Rect pageDst = {pageTop, 0, static_cast<short>(pageTop + pageH), winW};
     GWorldPtr pageGw = nullptr;
 
@@ -587,7 +588,7 @@ int main() {
 
     auto updateLayout = [&]() {
         pageTop = findOpen ? static_cast<short>(basePageTop + findBarH) : basePageTop;
-        pageH = static_cast<short>(std::max<int>(80, winH - pageTop - statusH));
+        pageH = static_cast<short>(std::max<int>(80, winH - pageTop - (showStatusBar ? statusH : 0)));
         pageDst = {pageTop, 0, static_cast<short>(pageTop + pageH), winW};
         MoveControl(cGo, static_cast<short>(winW - 56), 32);
         SizeControl(cGo, 48, 18);
@@ -868,6 +869,10 @@ int main() {
                 web.reload();
             } else if (item == 11) {
                 toggleLoadImages();
+            } else if (item == 12) {
+                showStatusBar = !showStatusBar;
+                updateLayout();
+                recreateGWorld();
             }
         } else if (menuId == kMenuEdit) {
             if (item == 6) {
@@ -1103,42 +1108,44 @@ int main() {
         if (pageGw) blitBufferToWindow(win, pageGw, emuQd, pageDst, vp.width(), vp.height());
 
         // Bottom status bar with hover preview / UA / zoom / loading progress bar + real GrowIcon!
-        Rect stRect = {static_cast<short>(winH - statusH), 0, winH, static_cast<short>(winW - 16)};
-        MoveTo(0, stRect.top);
-        LineTo(winW, stRect.top);
-        MoveTo(6, static_cast<short>(winH - 4));
-        bool loadingNow = web.isLoading();
-        int zoomPct = static_cast<int>(std::lround(zoomLevel * 100.0f));
-        std::string zoomTag = (zoomPct != 100) ? (" | " + std::to_string(zoomPct) + "%") : "";
-        std::string readerTag = web.isReaderMode() ? " | Reader" : "";
-        if (web.prefersDarkMode()) readerTag += " | Dark";
-        if (!web.loadImages()) readerTag += " | No Images";
-        std::string tabTag = "[" + std::to_string(activeTab + 1) + "/" + std::to_string(tabs.size()) + "] ";
-        std::string st = (historyStatusFlash > 0)
-            ? (tabTag + "History cleared | " + web.statusText() + " | " + uaShortTag + zoomTag + readerTag + " | " + web.buildInfo().modeShortLabel())
-            : ((zoomStatusFlash > 0)
-                ? (tabTag + "Zoom: " + std::to_string(zoomPct) + "% | " + web.statusText() + " | " + uaShortTag + readerTag + " | " + web.buildInfo().modeShortLabel())
-                : (!web.hoveredTitle().empty()
-                    ? (tabTag + "Tip: " + web.hoveredTitle())
-                    : (!web.hoveredUrl().empty()
-                        ? (tabTag + "Link: " + web.hoveredUrl())
-                        : (tabTag + web.statusText() + " | " + uaShortTag + zoomTag + readerTag + " | " + web.buildInfo().modeShortLabel()))));
-        if (historyStatusFlash > 0) --historyStatusFlash;
-        if (zoomStatusFlash > 0) --zoomStatusFlash;
-        Str255 stP;
-        copyStrToPStr(st, stP);
-        DrawString(stP);
+        if (showStatusBar) {
+            Rect stRect = {static_cast<short>(winH - statusH), 0, winH, static_cast<short>(winW - 16)};
+            MoveTo(0, stRect.top);
+            LineTo(winW, stRect.top);
+            MoveTo(6, static_cast<short>(winH - 4));
+            bool loadingNow = web.isLoading();
+            int zoomPct = static_cast<int>(std::lround(zoomLevel * 100.0f));
+            std::string zoomTag = (zoomPct != 100) ? (" | " + std::to_string(zoomPct) + "%") : "";
+            std::string readerTag = web.isReaderMode() ? " | Reader" : "";
+            if (web.prefersDarkMode()) readerTag += " | Dark";
+            if (!web.loadImages()) readerTag += " | No Images";
+            std::string tabTag = "[" + std::to_string(activeTab + 1) + "/" + std::to_string(tabs.size()) + "] ";
+            std::string st = (historyStatusFlash > 0)
+                ? (tabTag + "History cleared | " + web.statusText() + " | " + uaShortTag + zoomTag + readerTag + " | " + web.buildInfo().modeShortLabel())
+                : ((zoomStatusFlash > 0)
+                    ? (tabTag + "Zoom: " + std::to_string(zoomPct) + "% | " + web.statusText() + " | " + uaShortTag + readerTag + " | " + web.buildInfo().modeShortLabel())
+                    : (!web.hoveredTitle().empty()
+                        ? (tabTag + "Tip: " + web.hoveredTitle())
+                        : (!web.hoveredUrl().empty()
+                            ? (tabTag + "Link: " + web.hoveredUrl())
+                            : (tabTag + web.statusText() + " | " + uaShortTag + zoomTag + readerTag + " | " + web.buildInfo().modeShortLabel()))));
+            if (historyStatusFlash > 0) --historyStatusFlash;
+            if (zoomStatusFlash > 0) --zoomStatusFlash;
+            Str255 stP;
+            copyStrToPStr(st, stP);
+            DrawString(stP);
 
-        if (loadingNow && winW >= 320) {
-            Rect progBox = {static_cast<short>(winH - 13), static_cast<short>(winW - 116),
-                            static_cast<short>(winH - 3),  static_cast<short>(winW - 22)};
-            EraseRect(&progBox);
-            FrameRect(&progBox);
-            // Animated Classic Mac OS 7.5.5 diagonal barber-pole loading stripes
-            for (short px = static_cast<short>(progBox.left + 2); px < static_cast<short>(progBox.right - 2); ++px) {
-                if (((px + loadAnimPhase) & 7) < 4) {
-                    MoveTo(px, static_cast<short>(progBox.top + 2));
-                    LineTo(px, static_cast<short>(progBox.bottom - 3));
+            if (loadingNow && winW >= 320) {
+                Rect progBox = {static_cast<short>(winH - 13), static_cast<short>(winW - 116),
+                                static_cast<short>(winH - 3),  static_cast<short>(winW - 22)};
+                EraseRect(&progBox);
+                FrameRect(&progBox);
+                // Animated Classic Mac OS 7.5.5 diagonal barber-pole loading stripes
+                for (short px = static_cast<short>(progBox.left + 2); px < static_cast<short>(progBox.right - 2); ++px) {
+                    if (((px + loadAnimPhase) & 7) < 4) {
+                        MoveTo(px, static_cast<short>(progBox.top + 2));
+                        LineTo(px, static_cast<short>(progBox.bottom - 3));
+                    }
                 }
             }
         }

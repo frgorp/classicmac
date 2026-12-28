@@ -254,6 +254,9 @@ void Toolbox::reset() {
     cdefFinishTramp_ = 0;
     dbBackFinishTramp_ = 0;
     userItemFinishTramp_ = 0;
+    sndCallBackFinishTramp_ = 0;
+    sndCallBackDepth_ = 0;
+    sndCallBackReturned_ = false;
     mdefFinishTramp_ = 0;
     mixedModeFinishTramp_ = 0;
     actionFinishTramp_ = 0;
@@ -327,6 +330,11 @@ void Toolbox::reset() {
     dragSessions_.clear();
     nextDragRef_ = 0x00400001u;
     intl0Handle_ = 0;
+    intl1Handle_ = 0;
+    intl2Handle_ = 0;
+    intl4Handle_ = 0;
+    soundChannels_.clear();
+    uTableBase_ = 0;
     hmBalloonsEnabled_ = false;
     hmBalloonVisible_ = false;
     hmFont_ = FONT_GENEVA;
@@ -520,6 +528,9 @@ void Toolbox::stopApplication() {
     cdefFinishTramp_ = 0;
     dbBackFinishTramp_ = 0;
     userItemFinishTramp_ = 0;
+    sndCallBackFinishTramp_ = 0;
+    sndCallBackDepth_ = 0;
+    sndCallBackReturned_ = false;
     mdefFinishTramp_ = 0;
     mixedModeFinishTramp_ = 0;
     actionFinishTramp_ = 0;
@@ -593,6 +604,11 @@ void Toolbox::stopApplication() {
     dragSessions_.clear();
     nextDragRef_ = 0x00400001u;
     intl0Handle_ = 0;
+    intl1Handle_ = 0;
+    intl2Handle_ = 0;
+    intl4Handle_ = 0;
+    soundChannels_.clear();
+    uTableBase_ = 0;
     hmBalloonsEnabled_ = false;
     hmBalloonVisible_ = false;
     hmFont_ = FONT_GENEVA;
@@ -1699,6 +1715,7 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     mem_.write32(lm::GrayRgn, grayRgnH);
     uint32_t appParmH = mem_.newHandle(4, true); // AppParmHandle (0 Finder files)
     mem_.write32(0x0AEC, appParmH);
+    initDeviceUnitTable();
 
     // Preload ONLY the entry CODE segment referenced by JT entry 0 (usually CODE 1, or CODE 4 in
     // self-decrypting apps like Shufflepuck Café so CODE 1 remains unloaded until _GetResource is patched!)
@@ -1758,6 +1775,8 @@ bool Toolbox::launchApplication(const std::string& appName, const ResourceFork& 
     stdFilterStub_ = mem_.newPtr(4, true);
     mem_.write16(stdFilterStub_, 0xAE72);
     mem_.write16(stdFilterStub_ + 2, 0x4E75); // RTS
+    sndCallBackFinishTramp_ = mem_.newPtr(4, true);
+    mem_.write16(sndCallBackFinishTramp_, 0xAE71);
 
     // Entry point is jump table entry 0 + 2 (either 0x3F3C ... _LoadSeg or patched 0x4EF9 JMP target)
     cpu_.pc = jtAddr_ + 2;
@@ -2971,6 +2990,13 @@ void Toolbox::handleTrap(uint16_t op) {
         return;
     }
 
+    // Internal completion trap for synchronous 68k Sound Manager callBackCmd SndCallBackUPP
+    if (op == 0xAE71 && sndCallBackDepth_ > 0) {
+        sndCallBackReturned_ = true;
+        cpu_.requestYield();
+        return;
+    }
+
     // Internal completion trap for synchronous 68k Dialog userItem draw proc
     if (op == 0xAE7C && userItemDepth_ > 0) {
         userItemReturned_ = true;
@@ -3196,6 +3222,7 @@ bool Toolbox::handleOSTrap(uint16_t op) {
                 else if (low == ".display_video" || low.rfind(".display", 0) == 0 || low.rfind(".video", 0) == 0) refNum = -49;
                 mem_.write16(pb + 24, static_cast<uint16_t>(refNum));
                 mem_.write16(pb + 16, 0);
+                updateDCtlFlags(refNum, 0x0020u /* dOpened */, 0u, true);
                 cpu_.d[0] = 0;
                 return true;
             }
@@ -3203,6 +3230,8 @@ bool Toolbox::handleOSTrap(uint16_t op) {
     } else if (base == 0xA001) {
         uint32_t pb = cpu_.a[0] & 0x00FFFFFFu;
         if (pb && static_cast<int16_t>(mem_.read16(pb + 24)) < 0) {
+            int16_t refNum = static_cast<int16_t>(mem_.read16(pb + 24));
+            updateDCtlFlags(refNum, 0u, 0x0020u /* dOpened */, true);
             mem_.write16(pb + 16, 0);
             cpu_.d[0] = 0;
             return true;
@@ -4007,6 +4036,7 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             if (pb && pb + 28u <= RAM_SIZE) {
                 int16_t refNum = static_cast<int16_t>(mem_.read16(pb + 24));
                 uint16_t csCode = mem_.read16(pb + 26);
+                updateDCtlFlags(refNum, 0u, 0u, true);
                 if (refNum <= -6 && refNum >= -9) {
                     auto& sp = serialPorts_[(refNum == -8 || refNum == -9) ? 1 : 0];
                     if (csCode == 8) { // SerReset(configWord)
@@ -4376,6 +4406,7 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             if (pb && pb + 28u <= RAM_SIZE) {
                 int16_t refNum = static_cast<int16_t>(mem_.read16(pb + 24));
                 uint16_t csCode = mem_.read16(pb + 26);
+                updateDCtlFlags(refNum, 0u, 0u, true);
                 if (refNum <= -6 && refNum >= -9) {
                     if (csCode == 2) { // SerGetBuf -> 0 pending input bytes
                         if (pb + 32u <= RAM_SIZE) mem_.write32(pb + 28, 0u);
@@ -11769,12 +11800,37 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
             return true;
         }
         case 0xA807: { // _SndNewChannel(VAR chan, synth, init, userRoutine) -> OSErr
-            cpu_.pop32(); cpu_.pop32(); cpu_.pop16();
-            uint32_t chanPtr = cpu_.pop32();
-            if (chanPtr && mem_.read32(chanPtr) == 0) {
-                mem_.write32(chanPtr, mem_.newPtr(64, true));
+            uint32_t userRoutine = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t initFlags   = cpu_.pop32();
+            uint16_t synth       = cpu_.pop16();
+            uint32_t chanPtr     = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t chan = 0;
+            bool owned = false;
+            if (chanPtr && chanPtr + 4u <= RAM_SIZE) {
+                chan = mem_.read32(chanPtr) & 0x00FFFFFFu;
+                if (chan == 0) {
+                    chan = mem_.newPtr(64, true);
+                    if (chan) {
+                        mem_.write32(chanPtr, chan);
+                        owned = true;
+                    }
+                }
             }
-            mem_.write16(cpu_.a[7], 0);
+            if (chan && chan + 32u <= RAM_SIZE) {
+                mem_.write32(chan + 8u, userRoutine); // SndChannel.callBack
+                SndChannelState st;
+                st.ptr = chan;
+                st.synth = synth;
+                st.init = initFlags;
+                st.callBackProc = userRoutine;
+                st.volume = 0x01000100u;
+                st.rate = 0x00010000u;
+                st.owned = owned;
+                soundChannels_[chan] = st;
+                mem_.write16(cpu_.a[7], 0);
+            } else {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(-108)); // memFullErr
+            }
             return true;
         }
         case 0xA801: { // _SndDisposeChannel(chan, quietNow) -> OSErr
@@ -11785,6 +11841,12 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
             }
             if (audio_ && (quiet != 0 || chan == dbStream_.chan)) {
                 audio_->stopChannel(static_cast<int>(chan));
+            }
+            auto it = soundChannels_.find(chan);
+            if (it != soundChannels_.end()) {
+                it->second.busy = false;
+                it->second.paused = false;
+                it->second.disposed = true;
             }
             mem_.write16(cpu_.a[7], 0);
             return true;
@@ -15583,19 +15645,89 @@ bool Toolbox::handlePack6Intl() {
             return true;
         }
         case 0x0006u: { // IUGetIntl(theID:2) -> Handle(4)
-            cpu_.pop16(); // theID
-            if (!intl0Handle_) {
-                intl0Handle_ = mem_.newHandle(32, true);
-                if (uint32_t p = intl0Handle_ ? mem_.derefHandle(intl0Handle_) : 0) {
-                    mem_.write8(p + 0, '.');  // decimalPt
-                    mem_.write8(p + 1, ',');  // thousSep
-                    mem_.write8(p + 2, ',');  // listSep
-                    mem_.write8(p + 3, '$');  // currSym1
-                    mem_.write8(p + 7, '/');  // dateSep
-                    mem_.write8(p + 8, ':');  // timeSep
+            int16_t theID = static_cast<int16_t>(cpu_.pop16());
+            uint32_t h = 0;
+            if (theID == 0) { // 'itl0' (Intl0Rec, 32 bytes)
+                h = loadResourceHandle(fourCC("itl0"), 0);
+                if (!h) {
+                    if (!intl0Handle_) {
+                        intl0Handle_ = mem_.newHandle(32, true);
+                        if (uint32_t p = intl0Handle_ ? mem_.derefHandle(intl0Handle_) : 0) {
+                            mem_.write8(p + 0, '.');   // decimalPt
+                            mem_.write8(p + 1, ',');   // thousSep
+                            mem_.write8(p + 2, ',');   // listSep
+                            mem_.write8(p + 3, '$');   // currSym1
+                            mem_.write8(p + 6, 0x40u); // currFmt: currSymLead
+                            mem_.write8(p + 7, 0);     // dateOrder: mdy
+                            mem_.write8(p + 9, '/');   // dateSep
+                            mem_.write8(p + 10, 0xFFu);// timeCycle: 12-hour
+                            mem_.writeBytes(p + 12, " AM\0", 4); // mornStr
+                            mem_.writeBytes(p + 16, " PM\0", 4); // eveStr
+                            mem_.write8(p + 20, ':');  // timeSep
+                            mem_.write8(p + 29, 0);    // metricSys: US
+                            mem_.write16(p + 30, 0x0001u); // intl0Vers
+                        }
+                    }
+                    h = intl0Handle_;
+                }
+            } else if (theID == 1) { // 'itl1' (Intl1Rec, 332 bytes)
+                h = loadResourceHandle(fourCC("itl1"), 0);
+                if (!h) {
+                    if (!intl1Handle_) {
+                        intl1Handle_ = mem_.newHandle(332, true);
+                        if (uint32_t p = intl1Handle_ ? mem_.derefHandle(intl1Handle_) : 0) {
+                            static const char* const kDays[7] = {
+                                "Sunday", "Monday", "Tuesday", "Wednesday",
+                                "Thursday", "Friday", "Saturday"
+                            };
+                            static const char* const kMonths[12] = {
+                                "January", "February", "March", "April", "May", "June",
+                                "July", "August", "September", "October", "November", "December"
+                            };
+                            for (int i = 0; i < 7; ++i) {
+                                mem_.writePString(p + static_cast<uint32_t>(i * 16), kDays[i], 15);
+                            }
+                            for (int i = 0; i < 12; ++i) {
+                                mem_.writePString(p + 112u + static_cast<uint32_t>(i * 16), kMonths[i], 15);
+                            }
+                            mem_.write8(p + 307u, 3u); // abbrLen
+                            mem_.writeBytes(p + 308u, ", \0\0", 4); // st0
+                            mem_.writeBytes(p + 312u, " \0\0\0", 4); // st1
+                            mem_.writeBytes(p + 316u, ", \0\0", 4); // st2
+                            mem_.write16(p + 328u, 0x0001u); // intl1Vers
+                            mem_.write16(p + 330u, 0x4E75u); // localRtn = RTS
+                        }
+                    }
+                    h = intl1Handle_;
+                }
+            } else if (theID == 2) { // 'itl2' (sorting/case tables)
+                h = loadResourceHandle(fourCC("itl2"), 0);
+                if (!h) {
+                    if (!intl2Handle_) {
+                        intl2Handle_ = mem_.newHandle(32, true);
+                        if (uint32_t p = intl2Handle_ ? mem_.derefHandle(intl2Handle_) : 0) {
+                            mem_.write16(p + 0, 0x0001u); // version
+                            mem_.write16(p + 2, 0x0000u); // flags
+                        }
+                    }
+                    h = intl2Handle_;
+                }
+            } else if (theID == 4) { // 'itl4' (tokenizer/number parts)
+                h = loadResourceHandle(fourCC("itl4"), 0);
+                if (!h) {
+                    if (!intl4Handle_) {
+                        intl4Handle_ = mem_.newHandle(64, true);
+                        if (uint32_t p = intl4Handle_ ? mem_.derefHandle(intl4Handle_) : 0) {
+                            mem_.write16(p + 0, 0x0001u); // flags
+                            mem_.write32(p + 2, fourCC("itl4")); // resourceType
+                            mem_.write16(p + 6, 0x0000u); // resourceID
+                            mem_.write16(p + 8, 0x0001u); // version
+                        }
+                    }
+                    h = intl4Handle_;
                 }
             }
-            mem_.write32(cpu_.a[7], intl0Handle_);
+            mem_.write32(cpu_.a[7], h);
             return true;
         }
         case 0x0008u: { // IUSetIntl(refNum:2, theID:2, intlHandle:4)
@@ -19819,10 +19951,84 @@ bool Toolbox::handleScriptUtil() {
     return true;
 }
 
+void Toolbox::initDeviceUnitTable() {
+    uTableBase_ = mem_.newPtr(static_cast<uint32_t>(kUnitTableCount) * 4u, true);
+    if (!uTableBase_) return;
+    mem_.write32(0x011Cu, uTableBase_); // UTableBase
+    mem_.write16(0x01D2u, kUnitTableCount); // UnitNtryCnt
+
+    struct BuiltinDrvrSpec {
+        int16_t refNum;
+        const char* name;
+        uint16_t flags;
+    };
+    static constexpr BuiltinDrvrSpec kBuiltinDrivers[] = {
+        { -3,  ".Print",         0x0F00u },
+        { -4,  ".Sound",         0x0F00u },
+        { -6,  ".AIn",           0x0D00u },
+        { -7,  ".AOut",          0x0E00u },
+        { -8,  ".BIn",           0x0D00u },
+        { -9,  ".BOut",          0x0E00u },
+        { -10, ".IPP",           0x0F00u },
+        { -11, ".ATP",           0x0F00u },
+        { -12, ".MPP",           0x0F00u },
+        { -41, ".XPP",           0x0F00u },
+        { -49, ".Display_Video", 0x0C00u },
+    };
+
+    for (const auto& d : kBuiltinDrivers) {
+        int unitNum = -static_cast<int>(d.refNum) - 1;
+        if (unitNum < 0 || unitNum >= kUnitTableCount) continue;
+        uint32_t drvrPtr = mem_.newPtr(48, true);
+        if (drvrPtr) {
+            mem_.write16(drvrPtr + 0, d.flags);
+            mem_.writePString(drvrPtr + 18u, d.name, 29);
+        }
+        uint32_t dctlH = mem_.newHandle(40, true); // sizeof(DCtlEntry) = 40
+        if (dctlH) {
+            if (uint32_t dp = mem_.derefHandle(dctlH)) {
+                mem_.write32(dp + 0, drvrPtr);                       // dCtlDriver
+                mem_.write16(dp + 4, d.flags);                       // dCtlFlags
+                mem_.write32(dp + 20, mem_.newHandle(16, true));     // dCtlStorage
+                mem_.write16(dp + 24, static_cast<uint16_t>(d.refNum)); // dCtlRefNum
+                mem_.write32(dp + 26, ticks_);                       // dCtlCurTicks
+            }
+            mem_.write32(uTableBase_ + static_cast<uint32_t>(unitNum) * 4u, dctlH);
+        }
+    }
+}
+
+uint32_t Toolbox::findDCtlEntry(int16_t refNum) const {
+    if (!uTableBase_ || refNum >= 0) return 0;
+    int unitNum = -static_cast<int>(refNum) - 1;
+    if (unitNum < 0 || unitNum >= kUnitTableCount) return 0;
+    uint32_t h = mem_.read32(uTableBase_ + static_cast<uint32_t>(unitNum) * 4u) & 0x00FFFFFFu;
+    if (!h) return 0;
+    uint32_t p = mem_.derefHandle(h) & 0x00FFFFFFu;
+    return (p && p + 40u <= RAM_SIZE) ? p : 0;
+}
+
+void Toolbox::updateDCtlFlags(int16_t refNum, uint16_t setMask, uint16_t clearMask, bool touchTicks) {
+    uint32_t dp = findDCtlEntry(refNum);
+    if (!dp) return;
+    uint16_t f = mem_.read16(dp + 4);
+    f = static_cast<uint16_t>((f & ~clearMask) | setMask);
+    mem_.write16(dp + 4, f);
+    if (touchTicks) mem_.write32(dp + 26, ticks_);
+}
+
 void Toolbox::dispatchSoundCommand(uint32_t chan, uint32_t cmdPtr) {
-    if (!audio_ || !cmdPtr) return;
+    cmdPtr &= 0x00FFFFFFu;
+    if (!cmdPtr || cmdPtr + 8u > RAM_SIZE) return;
     uint32_t chanAddr = chan & 0x00FFFFFFu;
     int chId = static_cast<int>(chanAddr);
+    auto& st = soundChannels_[chanAddr];
+    if (st.ptr == 0) {
+        st.ptr = chanAddr;
+        if (chanAddr && chanAddr + 12u <= RAM_SIZE) {
+            st.callBackProc = mem_.read32(chanAddr + 8u) & 0x00FFFFFFu;
+        }
+    }
     uint16_t cmd = mem_.read16(cmdPtr + 0) & 0x7FFFu;
     uint16_t param1 = mem_.read16(cmdPtr + 2);
     uint32_t param2 = mem_.read32(cmdPtr + 4);
@@ -19830,31 +20036,121 @@ void Toolbox::dispatchSoundCommand(uint32_t chan, uint32_t cmdPtr) {
         case 3: // quietCmd
         case 4: // flushCmd
             if (dbStream_.active && dbStream_.chan == chanAddr) dbStream_.active = false;
-            audio_->stopChannel(chId);
+            if (audio_) audio_->stopChannel(chId);
+            st.busy = false;
+            st.paused = false;
             break;
-        case 43: // ampCmd (param1 = 0..255)
-            audio_->setChannelVolume(chId, std::min(1.0f, static_cast<float>(param1 & 0xFFu) / 255.0f));
+        case 11: // pauseCmd
+            st.paused = true;
             break;
+        case 12: // resumeCmd
+            st.paused = false;
+            break;
+        case 13: { // callBackCmd: invoke guest 68k SndCallBackUPP(chan, cmd)
+            uint32_t cb = st.callBackProc;
+            if (!cb && chanAddr && chanAddr + 12u <= RAM_SIZE) {
+                cb = mem_.read32(chanAddr + 8u) & 0x00FFFFFFu;
+            }
+            if (cb) invokeSndCallBackProc(cb, chanAddr, cmdPtr);
+            break;
+        }
+        case 43: { // ampCmd (param1 = 0..255)
+            uint16_t amp = static_cast<uint16_t>(param1 & 0xFFu);
+            uint32_t vol = std::min<uint32_t>(0x0100u, (amp == 255u) ? 0x0100u : amp);
+            st.volume = (vol << 16) | vol;
+            if (audio_) audio_->setChannelVolume(chId, std::min(1.0f, static_cast<float>(amp) / 255.0f));
+            break;
+        }
+        case 45: { // getAmpCmd (param2 = Ptr to int16 amp)
+            uint32_t outPtr = param2 & 0x00FFFFFFu;
+            if (outPtr && outPtr + 2u <= RAM_SIZE) {
+                uint16_t v = static_cast<uint16_t>(std::max(st.volume & 0xFFFFu, (st.volume >> 16) & 0xFFFFu));
+                mem_.write16(outPtr, static_cast<uint16_t>(std::min<uint32_t>(255u, (v >= 0x0100u) ? 255u : v)));
+            }
+            break;
+        }
         case 46: { // volumeCmd (param2 = right<<16 | left, 0..0x0100)
             uint16_t l = static_cast<uint16_t>(param2 & 0xFFFFu);
             uint16_t r = static_cast<uint16_t>((param2 >> 16) & 0xFFFFu);
-            float v = (param2 != 0) ? (static_cast<float>(std::max(l, r)) / 256.0f)
-                                    : (static_cast<float>(param1 & 0xFFu) / 255.0f);
-            audio_->setChannelVolume(chId, std::min(1.0f, v));
+            if (param2 != 0 || param1 == 0) {
+                st.volume = param2;
+                if (audio_) {
+                    audio_->setChannelVolume(chId, std::min(1.0f, static_cast<float>(std::max(l, r)) / 256.0f));
+                }
+            } else {
+                uint32_t amp = param1 & 0xFFu;
+                st.volume = (amp << 16) | amp;
+                if (audio_) audio_->setChannelVolume(chId, std::min(1.0f, static_cast<float>(amp) / 255.0f));
+            }
+            break;
+        }
+        case 47: { // getVolumeCmd (param2 = Ptr to uint32 right<<16 | left)
+            uint32_t outPtr = param2 & 0x00FFFFFFu;
+            if (outPtr && outPtr + 4u <= RAM_SIZE) {
+                mem_.write32(outPtr, st.volume);
+            }
             break;
         }
         case 80: // soundCmd
         case 81: { // bufferCmd: param2 points to a SoundHeader in emulated RAM
             uint32_t hdrAddr = param2 & 0x00FFFFFFu;
-            if (hdrAddr && hdrAddr < RAM_SIZE) {
+            if (audio_ && hdrAddr && hdrAddr < RAM_SIZE) {
                 uint32_t maxBytes = std::min<uint32_t>(RAM_SIZE - hdrAddr, 512u * 1024u);
                 audio_->playSoundHeader(mem_.rawRam() + hdrAddr, maxBytes, chId);
+                st.busy = audio_->isChannelBusy(chId);
+            }
+            break;
+        }
+        case 82: // rateCmd (param2 = Fixed 16.16 playback rate)
+            st.rate = param2;
+            break;
+        case 85: { // getRateCmd (Sound.h: 85; param2 = Ptr to Fixed 16.16)
+            uint32_t outPtr = param2 & 0x00FFFFFFu;
+            if (outPtr && outPtr + 4u <= RAM_SIZE) {
+                mem_.write32(outPtr, st.rate);
             }
             break;
         }
         default:
             break;
     }
+}
+
+void Toolbox::invokeSndCallBackProc(uint32_t procAddr, uint32_t chan, uint32_t cmdPtr) {
+    procAddr &= 0x00FFFFFFu;
+    if (!procAddr || !sndCallBackFinishTramp_ || sndCallBackDepth_ > 0 || cpu_.halted) return;
+
+    uint32_t savedD[8], savedA[8];
+    for (int i = 0; i < 8; ++i) { savedD[i] = cpu_.d[i]; savedA[i] = cpu_.a[i]; }
+    uint32_t savedPC = cpu_.pc;
+    uint16_t savedSR = cpu_.sr;
+    bool savedYield = cpu_.yieldRequested;
+    bool savedIdle = idleYieldFrame_;
+    uint32_t savedTrampRet = trampolineReturnPC_;
+
+    // Pascal calling convention: pascal void MyCallBack(SndChannelPtr chan, SndCommand *cmd)
+    cpu_.push32(chan);
+    cpu_.push32(cmdPtr);
+    cpu_.push32(sndCallBackFinishTramp_);
+    cpu_.pc = procAddr;
+    cpu_.yieldRequested = false;
+    sndCallBackDepth_++;
+    sndCallBackReturned_ = false;
+
+    int budget = 200000;
+    while (!sndCallBackReturned_ && !cpu_.halted && budget > 0) {
+        int ran = cpu_.run(std::min(budget, 8192));
+        budget -= ran;
+        if (ran == 0) break;
+    }
+
+    sndCallBackDepth_--;
+    for (int i = 0; i < 8; ++i) { cpu_.d[i] = savedD[i]; cpu_.a[i] = savedA[i]; }
+    cpu_.pc = savedPC;
+    cpu_.sr = savedSR;
+    cpu_.yieldRequested = savedYield;
+    idleYieldFrame_ = savedIdle;
+    trampolineReturnPC_ = savedTrampRet;
 }
 
 void Toolbox::invokeDoubleBackProc(uint32_t procAddr, uint32_t chan, uint32_t dbPtr) {
@@ -20755,16 +21051,24 @@ bool Toolbox::handleSoundDispatch() {
         }
         case 0x05100008u: // SndChannelStatus(chan:4, theLength:2, theStatus:4) -> OSErr(2)
         case 0x00100008u: {
-            uint32_t statusPtr = cpu_.pop32();
+            uint32_t statusPtr = cpu_.pop32() & 0x00FFFFFFu;
             uint16_t len       = cpu_.pop16();
-            uint32_t chan      = cpu_.pop32();
-            if (statusPtr && len > 0) {
-                mem_.zeroBytes(statusPtr, std::min<uint32_t>(len, 64u));
-                if (len >= 18) {
-                    bool busy = audio_ ? audio_->isChannelBusy(static_cast<int>(chan & 0x00FFFFFFu)) : false;
-                    mem_.write8(statusPtr + 16, busy ? 1 : 0); // scChannelBusy
-                    mem_.write8(statusPtr + 17, 0);            // scChannelPaused
-                }
+            uint32_t chan      = cpu_.pop32() & 0x00FFFFFFu;
+            if (statusPtr && len > 0 && statusPtr < RAM_SIZE) {
+                uint32_t safeLen = std::min<uint32_t>(std::min<uint32_t>(len, 64u), RAM_SIZE - statusPtr);
+                mem_.zeroBytes(statusPtr, safeLen);
+                auto it = soundChannels_.find(chan);
+                bool busy = (audio_ && audio_->isChannelBusy(static_cast<int>(chan))) ||
+                            (dbStream_.active && dbStream_.chan == chan) ||
+                            (it != soundChannels_.end() && it->second.busy);
+                bool disposed = (it != soundChannels_.end() && it->second.disposed);
+                bool paused = (it != soundChannels_.end() && it->second.paused);
+                uint32_t attrs = (it != soundChannels_.end()) ? it->second.init : 0u;
+                // Authentic SCStatus layout (Sound.h): +12 busy, +13 disposed, +14 paused, +16 attrs
+                if (safeLen >= 13u) mem_.write8(statusPtr + 12u, busy ? 1 : 0);
+                if (safeLen >= 14u) mem_.write8(statusPtr + 13u, disposed ? 1 : 0);
+                if (safeLen >= 15u) mem_.write8(statusPtr + 14u, paused ? 1 : 0);
+                if (safeLen >= 20u) mem_.write32(statusPtr + 16u, attrs);
             }
             mem_.write16(cpu_.a[7], 0);
             return true;

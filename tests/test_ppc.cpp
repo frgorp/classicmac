@@ -9336,5 +9336,196 @@ TEST(PPCToolboxTest, PPCEventManagerFlushStopMaskAndOSEventAvailCFM) {
     EXPECT_TRUE(tb.missingImports().empty());
 }
 
+TEST(PPCToolboxTest, ReversiPPCDemoRulesFlippingAIUndoAndNewGame) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setDisplayMode(640, 480, 8);
+    PPCToolbox tb(mem, cpu, qd);
+    std::string err;
+    ASSERT_TRUE(tb.launchDemo("reversi-ppc", err)) << err;
+    ASSERT_TRUE(tb.isAppRunning());
+    EXPECT_EQ(tb.currentAppName(), "Classic Reversi AI (PPC)");
+
+    std::vector<uint8_t> rgb(640 * 480 * 3);
+    auto hashView = [&]() -> uint64_t {
+        qd.renderIndexedToRGB(rgb.data());
+        uint64_t h = 14695981039346656037ULL;
+        for (int y = 60; y < 440; y += 2) {
+            for (int x = 32; x < 608; x += 2) {
+                size_t i = static_cast<size_t>(y * 640 + x) * 3;
+                h = (h ^ rgb[i]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 1]) * 1099511628211ULL;
+                h = (h ^ rgb[i + 2]) * 1099511628211ULL;
+            }
+        }
+        return h;
+    };
+    auto tickN = [&](int n) {
+        for (int i = 0; i < n; ++i) tb.tickFrame(5000000u);
+    };
+
+    tickN(2);
+    uint64_t hStart = hashView();
+    // AI vs AI plays moves and flips discs cleanly across the 8x8 emerald board
+    tickN(40);
+    uint64_t hMid = hashView();
+    EXPECT_NE(hMid, hStart);
+
+    // Host origin reset recovery check
+    qd.setOrigin(0, 0);
+    tickN(2);
+    EXPECT_EQ(qd.state().origin.h, 24);
+    EXPECT_EQ(qd.state().origin.v, 34);
+
+    // Switch to Human vs AI ('h'), undo ('u'), and verify board reverts
+    tb.postKeyDown('h', 0x04, 0); tickN(2);
+    uint64_t hBeforeUndo = hashView();
+    tb.postKeyDown('u', 0x20, 0); tickN(2);
+    EXPECT_NE(hashView(), hBeforeUndo);
+
+    // New game ('n') resets board to opening 4 discs
+    tb.postKeyDown('n', 0x2D, 0); tickN(2);
+    EXPECT_NE(hashView(), hBeforeUndo);
+
+    tb.postKeyDown('q', 0x0C, 0); tickN(2);
+    EXPECT_FALSE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCProcessManagerGetInfoAndSameProcessCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    uint32_t psnCur = mem.newPtr(8u, true), psnFront = mem.newPtr(8u, true), psnNext = mem.newPtr(8u, true);
+    uint32_t sameOut = mem.newPtr(4u, true), info = mem.newPtr(64u, true), nameP = mem.newPtr(64u, true);
+    ASSERT_EQ(s16(call("GetCurrentProcess", {psnCur})), 0);
+    ASSERT_EQ(s16(call("GetFrontProcess", {psnFront})), 0);
+    ASSERT_EQ(s16(call("SameProcess", {psnCur, psnFront, sameOut})), 0);
+    EXPECT_EQ(mem.read8(sameOut), 1u);
+    ASSERT_EQ(s16(call("SetFrontProcess", {psnCur})), 0);
+    ASSERT_EQ(s16(call("WakeUpProcess", {psnCur})), 0);
+
+    mem.write32(psnNext, 0u); mem.write32(psnNext + 4u, 0u);
+    ASSERT_EQ(s16(call("GetNextProcess", {psnNext})), 0);
+    EXPECT_EQ(mem.read32(psnNext + 4u), 1u); // Finder
+
+    mem.write32(info + 0u, 60u);
+    mem.write32(info + 4u, nameP);
+    ASSERT_EQ(s16(call("GetProcessInformation", {psnCur, info})), 0);
+    EXPECT_EQ(mem.read32(info + 16u), fourCC("APPL"));
+    EXPECT_EQ(mem.read32(info + 24u), 0x000018C0u);
+    EXPECT_GT(mem.read32(info + 48u), 0u);
+    EXPECT_LE(mem.read32(info + 36u), mem.read32(info + 32u));
+    EXPECT_EQ(s16(call("SameProcess", {0u, psnCur, sameOut})), -50);
+    EXPECT_EQ(s16(call("SetFrontProcess", {0u})), -50);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCResourceManagerLazyLoadSetInfoAndWriteCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    uint32_t pFile = mem.newPtr(32u, true), pName = mem.newPtr(32u, true), pNew = mem.newPtr(32u, true);
+    mem.writePString(pFile, "LazyS27.rsrc");
+    mem.writePString(pName, "Orig");
+    mem.writePString(pNew, "Renamed");
+    constexpr uint32_t kType = 0x4C415A59u; // 'LAZY'
+
+    call("CreateResFile", {pFile});
+    int16_t rf = s16(call("OpenRFPerm", {pFile, static_cast<uint32_t>(tb.vfs().curVolRefNum()), 3u}));
+    ASSERT_GT(rf, 1);
+    uint32_t h = mem.newHandle(8u, true);
+    mem.write32(mem.derefHandle(h), 0x12345678u);
+    mem.write32(mem.derefHandle(h) + 4u, 0x9ABCDEF0u);
+    call("AddResource", {h, kType, 128u, pName});
+    call("WriteResource", {h});
+    call("SetResInfo", {h, 129u, pNew});
+    EXPECT_EQ(s16(call("GetMaxResourceSize", {h})), 8);
+    call("UpdateResFile", {static_cast<uint32_t>(rf)});
+    call("CloseResFile", {static_cast<uint32_t>(rf)});
+
+    // Reopen with SetResLoad(false): unloaded handle until LoadResource populates it
+    call("SetResLoad", {0u});
+    int16_t rf2 = s16(call("OpenRFPerm", {pFile, static_cast<uint32_t>(tb.vfs().curVolRefNum()), 3u}));
+    ASSERT_GT(rf2, 1);
+    uint32_t lazyH = call("Get1Resource", {kType, 129u});
+    ASSERT_NE(lazyH, 0u);
+    EXPECT_EQ(s16(call("GetMaxResourceSize", {lazyH})), 8);
+    call("LoadResource", {lazyH});
+    EXPECT_EQ(mem.getHandleSize(lazyH), 8u);
+    EXPECT_EQ(mem.read32(mem.derefHandle(lazyH)), 0x12345678u);
+    call("SetResLoad", {1u});
+    call("RmveResource", {lazyH});
+    EXPECT_EQ(call("GetMaxResourceSize", {mem.newHandle(4u, true)}), 0xFFFFFFFFu);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
+TEST(PPCToolboxTest, PPCPrintManagerPrDefaultValidateAndDocCycleCFM) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+    auto call = [&](const char* sym, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> v(args);
+        return cpu.callTVector(stub(sym), v.empty() ? nullptr : v.data(), static_cast<uint32_t>(v.size()));
+    };
+    auto s16 = [](uint32_t v) { return static_cast<int16_t>(v & 0xFFFFu); };
+
+    call("PrOpen", {});
+    EXPECT_EQ(s16(call("PrError", {})), 0);
+    uint32_t hPrint = mem.newHandle(120u, true);
+    call("PrintDefault", {hPrint});
+    uint32_t p = mem.derefHandle(hPrint);
+    EXPECT_EQ(mem.read16(p + 0u), 3u);  // iPrVersion
+    EXPECT_EQ(mem.read16(p + 2u), 72u); // iHRes
+    EXPECT_EQ(mem.read16(p + 4u), 72u); // iVRes
+    EXPECT_FALSE(call("PrValidate", {hPrint}) & 0xFFu);
+    // Corrupt version triggers PrValidate repair
+    mem.write16(p + 0u, 99u);
+    EXPECT_TRUE(call("PrValidate", {hPrint}) & 0xFFu);
+    EXPECT_EQ(mem.read16(p + 0u), 3u);
+
+    uint32_t prPort = call("PrOpenDoc", {hPrint, 0u, 0u});
+    ASSERT_NE(prPort, 0u);
+    call("PrOpenPage", {prPort, 0u});
+    call("PrClosePage", {prPort});
+    call("PrCloseDoc", {prPort});
+    call("PrClose", {});
+    EXPECT_EQ(s16(call("PrError", {})), 0);
+    EXPECT_TRUE(tb.missingImports().empty());
+}
+
 } // namespace
 } // namespace mac

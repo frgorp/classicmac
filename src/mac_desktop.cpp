@@ -1168,6 +1168,12 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     appleTalkZone_ = "ClassicNet";
     appleTalkPort_ = "Ethernet";
     ramDiskEnabled_ = false;
+    startupVolume_ = "Macintosh HD";
+    playBootChime_ = true;
+    guestAccessEnabled_ = true;
+    extraUsers_.clear();
+    usersSelectedIdx_ = -2;
+    nextUserNum_ = 1;
     useDesktopPatternPreset_ = false;
     desktopPatternPresetIdx_ = 0;
     patternBrowserIdx_ = 0;
@@ -1326,6 +1332,7 @@ void MacDesktop::reset(bool fastBoot, bool extensionsOff) {
     hdItems_.push_back(mkHD("Brick Breaker (PPC)",    3, "ppc:breakout",  fourCC("APPL"), fourCC("BRKT"), 131072, false));
     hdItems_.push_back(mkHD("Falling Blocks (PPC)",   3, "ppc:blocks",    fourCC("APPL"), fourCC("BLKS"), 131072, false));
     hdItems_.push_back(mkHD("Space Rocks (PPC)",      3, "ppc:asteroids", fourCC("APPL"), fourCC("ASTR"), 131072, false));
+    hdItems_.push_back(mkHD("Reversi AI (PPC)",       3, "ppc:reversi",   fourCC("APPL"), fourCC("RVRS"), 131072, false));
     hdItems_.push_back(mkHD("MoviePlayer",            0, "movieplayer",   fourCC("APPL"), fourCC("TVOD"),  98304, false));
 
     webUrlInput_ = "about:home";
@@ -1575,6 +1582,10 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             return hi ? MacRect{64, 34, 384, 466} : MacRect{26, 26, 336, 458};
         case DeskWinKind::AppleTalkCP:
             return hi ? MacRect{64, 488, 360, 888} : MacRect{32, 56, 328, 456};
+        case DeskWinKind::StartupDiskCP:
+            return hi ? MacRect{64, 34, 376, 444} : MacRect{30, 36, 336, 446};
+        case DeskWinKind::UsersGroupsCP:
+            return hi ? MacRect{64, 466, 380, 886} : MacRect{28, 46, 338, 466};
         case DeskWinKind::Calculator: {
             int16_t cw = calcTapeOpen_ ? 312 : 126;
             return {66, 330, 260, static_cast<int16_t>(330 + cw)};
@@ -1596,7 +1607,7 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             }
             return {38, 32, 312, 476};
         case DeskWinKind::SystemFolder:
-            return hi ? MacRect{96, 48, 364, 572} : MacRect{62, 6, 318, 506};
+            return hi ? MacRect{96, 48, 386, 572} : MacRect{62, 6, 338, 506};
         case DeskWinKind::KeyCaps:
             return hi ? MacRect{110, 180, 286, 540} : MacRect{76, 76, 252, 436};
         case DeskWinKind::AlarmClock:
@@ -2006,7 +2017,8 @@ bool MacDesktop::launchBuiltin68kApp(const std::string& id) {
         id == "maze3d-ppc" || id == "maze-ppc" || id == "maze3d" ||
         id == "breakout-ppc" || id == "breakout" ||
         id == "blocks-ppc" || id == "blocks" ||
-        id == "asteroids-ppc" || id == "asteroids") {
+        id == "asteroids-ppc" || id == "asteroids" ||
+        id == "reversi-ppc" || id == "reversi") {
         return launchBuiltinPPCApp(id);
     }
     bootPhase_ = 2;
@@ -2231,6 +2243,25 @@ bool MacDesktop::launchBuiltinPPCApp(const std::string& id) {
             showToast("Launched PowerPC native 32-bit Space Rocks (PPC).");
         } else {
             showToast(err.empty() ? "Failed to launch Space Rocks (PPC)." : ("Space Rocks (PPC): " + err));
+        }
+        return ok;
+    }
+    if (id == "reversi-ppc" || id == "reversi") {
+        lastPPCRequest_ = "reversi-ppc";
+        bootPhase_ = 2;
+        if (tb_.isAppRunning()) tb_.stopApplication();
+        ppcTb_.setAudio(tb_.audio());
+        ppcTb_.setWebEngine(&tb_.webEngine());
+        if (!vfsPersistDir_.empty()) {
+            ppcTb_.vfs().setHostPersistDir(vfsPersistDir_);
+        }
+        std::string err;
+        bool ok = ppcTb_.launchDemo("reversi-ppc", err);
+        if (ok) {
+            recordRecentApp({"Reversi AI (PPC)", "builtin_ppc", "reversi-ppc", -1, -1, -1});
+            showToast("Launched PowerPC native 32-bit Reversi AI (PPC).");
+        } else {
+            showToast(err.empty() ? "Failed to launch Reversi AI (PPC)." : ("Reversi AI (PPC): " + err));
         }
         return ok;
     }
@@ -3822,6 +3853,12 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
             break;
         case DeskWinKind::AppleTalkCP:
             renderAppleTalkPanel(w);
+            break;
+        case DeskWinKind::StartupDiskCP:
+            renderStartupDiskPanel(w);
+            break;
+        case DeskWinKind::UsersGroupsCP:
+            renderUsersGroupsPanel(w);
             break;
     }
 
@@ -5457,8 +5494,8 @@ void MacDesktop::renderSystemFolder(const DeskWindow& w) {
         qd_.drawStringAt(static_cast<int16_t>(ix + 16 - sw2 / 2), static_cast<int16_t>(iy + 60), kFolders[i].sub);
     }
     if (height >= 200) {
-        int16_t r1y0 = static_cast<int16_t>(height - 66);
-        int16_t r1y1 = static_cast<int16_t>(height - 48);
+        int16_t r1y0 = static_cast<int16_t>(height - 88);
+        int16_t r1y1 = static_cast<int16_t>(height - 70);
         qd_.drawButton({r1y0, 10,  r1y1, 66},  "TCP/IP",   false);
         qd_.drawButton({r1y0, 70,  r1y1, 124}, "Labels",   false);
         qd_.drawButton({r1y0, 128, r1y1, 190}, "Numbers",  false);
@@ -5467,20 +5504,24 @@ void MacDesktop::renderSystemFolder(const DeskWindow& w) {
         qd_.drawButton({r1y0, 312, r1y1, 368}, "Sharing",  false);
         qd_.drawButton({r1y0, 372, r1y1, 434}, "Patterns", false);
         qd_.drawButton({r1y0, 438, r1y1, static_cast<int16_t>(std::max(490, width - 10))}, "Speech", false);
-        int16_t r2y0 = static_cast<int16_t>(height - 44);
-        int16_t r2y1 = static_cast<int16_t>(height - 26);
+        int16_t r2y0 = static_cast<int16_t>(height - 66);
+        int16_t r2y1 = static_cast<int16_t>(height - 48);
         qd_.drawButton({r2y0, 10,  r2y1, 114}, "Apple Menu", false);
         qd_.drawButton({r2y0, 118, r2y1, 218}, "Easy Access", false);
         qd_.drawButton({r2y0, 222, r2y1, 326}, "WindowShade", false);
         qd_.drawButton({r2y0, 330, r2y1, 396}, "Fonts", false);
         qd_.drawButton({r2y0, 400, r2y1, static_cast<int16_t>(std::max(490, width - 10))}, "MoviePlayer", false);
-        int16_t r3y0 = static_cast<int16_t>(height - 22);
-        int16_t r3y1 = static_cast<int16_t>(height - 4);
+        int16_t r3y0 = static_cast<int16_t>(height - 44);
+        int16_t r3y1 = static_cast<int16_t>(height - 26);
         qd_.drawButton({r3y0, 10,  r3y1, 90},  "Modem", false);
         qd_.drawButton({r3y0, 94,  r3y1, 152}, "Text", false);
         qd_.drawButton({r3y0, 156, r3y1, 266}, "Show Clipboard", false);
         qd_.drawButton({r3y0, 270, r3y1, 382}, "PC Exchange", false);
         qd_.drawButton({r3y0, 386, r3y1, static_cast<int16_t>(std::max(490, width - 10))}, "AppleTalk", false);
+        int16_t r4y0 = static_cast<int16_t>(height - 22);
+        int16_t r4y1 = static_cast<int16_t>(height - 4);
+        qd_.drawButton({r4y0, 10,  r4y1, 246}, "Startup Disk", false);
+        qd_.drawButton({r4y0, 254, r4y1, static_cast<int16_t>(std::max(490, width - 10))}, "Users & Groups", false);
     }
 }
 
@@ -5647,6 +5688,8 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
         qd_.moveTo(10, 204); qd_.lineTo(static_cast<int16_t>(width - 12), 204);
         qd_.drawCheckbox(14, 212, "Color Macintosh", qd_.colorMode());
         qd_.drawCheckbox(156, 212, "HiRes 1024x684", qd_.hiResMode());
+        qd_.drawButton({206, 302, 223, 374}, "Startup Disk...", false);
+        qd_.drawButton({206, 378, 223, static_cast<int16_t>(std::min(width - 10, 434))}, "Users...", false);
         qd_.drawCheckbox(14, 230, "Show Balloon Help", balloonHelpEnabled_);
         qd_.drawButton({226, 178, 245, 312}, "Extensions...", false);
         qd_.drawButton({226, 318, 245, static_cast<int16_t>(std::min(width - 10, 436))}, "Screen Saver...", false);
@@ -5909,6 +5952,8 @@ MemoryReport MacDesktop::computeMemoryReport() const {
             case DeskWinKind::TextCP:
             case DeskWinKind::PCExchangeCP:
             case DeskWinKind::AppleTalkCP:
+            case DeskWinKind::StartupDiskCP:
+            case DeskWinKind::UsersGroupsCP:
             case DeskWinKind::NumbersCP:
             case DeskWinKind::EnergySaver:
             case DeskWinKind::SharingSetup:
@@ -8606,6 +8651,12 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
             case DeskWinKind::AppleTalkCP:
                 handleAppleTalkPanelClick(*fw, lx, ly);
                 break;
+            case DeskWinKind::StartupDiskCP:
+                handleStartupDiskPanelClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::UsersGroupsCP:
+                handleUsersGroupsPanelClick(*fw, lx, ly);
+                break;
         }
         render();
         return;
@@ -10280,7 +10331,8 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
                tw->kind == DeskWinKind::AppleMenuOpt || tw->kind == DeskWinKind::EasyAccessCP ||
                tw->kind == DeskWinKind::WindowShadeCP || tw->kind == DeskWinKind::ModemCP ||
                tw->kind == DeskWinKind::TextCP || tw->kind == DeskWinKind::ShowClipboard ||
-               tw->kind == DeskWinKind::PCExchangeCP || tw->kind == DeskWinKind::AppleTalkCP) {
+               tw->kind == DeskWinKind::PCExchangeCP || tw->kind == DeskWinKind::AppleTalkCP ||
+               tw->kind == DeskWinKind::StartupDiskCP || tw->kind == DeskWinKind::UsersGroupsCP) {
         if (ascii == 27) closeWindow(tw->id);
     } else if (tw->kind == DeskWinKind::MoviePlayer) {
         handleMoviePlayerKey(ascii, macKeyCode);
@@ -12012,7 +12064,7 @@ void MacDesktop::handleExtensionsManagerClick(const DeskWindow& w, int lx, int l
 void MacDesktop::handleSystemFolderClick(const DeskWindow& w, int lx, int ly, bool dbl) {
     int width = w.rect.width();
     int height = w.rect.height();
-    if (height >= 200 && ly >= height - 66 && ly <= height - 48) {
+    if (height >= 200 && ly >= height - 88 && ly <= height - 70) {
         if (lx >= 10 && lx <= 66) { openTcpIp(); return; }
         if (lx >= 70 && lx <= 124) { openLabelsPanel(); return; }
         if (lx >= 128 && lx <= 190) { openNumbersPanel(); return; }
@@ -12022,19 +12074,23 @@ void MacDesktop::handleSystemFolderClick(const DeskWindow& w, int lx, int ly, bo
         if (lx >= 372 && lx <= 434) { openDesktopPatterns(); return; }
         if (lx >= 438 && lx <= std::max(490, width - 10)) { openSpeechPanel(); return; }
     }
-    if (height >= 200 && ly >= height - 44 && ly <= height - 26) {
+    if (height >= 200 && ly >= height - 66 && ly <= height - 48) {
         if (lx >= 10 && lx <= 114) { openAppleMenuOptions(); return; }
         if (lx >= 118 && lx <= 218) { openEasyAccessPanel(); return; }
         if (lx >= 222 && lx <= 326) { openWindowShadePanel(); return; }
         if (lx >= 330 && lx <= 396) { openFontSuitcase(); return; }
         if (lx >= 400 && lx <= std::max(490, width - 10)) { openMoviePlayer(); return; }
     }
-    if (height >= 200 && ly >= height - 22 && ly <= height - 4) {
+    if (height >= 200 && ly >= height - 44 && ly <= height - 26) {
         if (lx >= 10 && lx <= 90) { openModemPanel(); return; }
         if (lx >= 94 && lx <= 152) { openTextPanel(); return; }
         if (lx >= 156 && lx <= 266) { openShowClipboard(); return; }
         if (lx >= 270 && lx <= 382) { openPCExchangePanel(); return; }
         if (lx >= 386 && lx <= std::max(490, width - 10)) { openAppleTalkPanel(); return; }
+    }
+    if (height >= 200 && ly >= height - 22 && ly <= height - 4) {
+        if (lx >= 10 && lx <= 246) { openStartupDiskPanel(); return; }
+        if (lx >= 254 && lx <= std::max(490, width - 10)) { openUsersGroupsPanel(); return; }
     }
     int hit = -1;
     for (int i = 0; i < 4; ++i) {
@@ -12144,6 +12200,14 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
         }
         if (lx >= 156 && lx <= 300 && ly >= 208 && ly <= 224) {
             setHiResMode(!qd_.hiResMode());
+            return;
+        }
+        if (lx >= 302 && lx <= 374 && ly >= 206 && ly <= 223) {
+            openStartupDiskPanel();
+            return;
+        }
+        if (lx >= 378 && lx <= 434 && ly >= 206 && ly <= 223) {
+            openUsersGroupsPanel();
             return;
         }
         if (lx >= 14 && lx <= 168 && ly >= 226 && ly <= 244) {
@@ -14843,8 +14907,10 @@ void MacDesktop::setCustomPatternColors(int fgIdx, int bgIdx) {
 
 void MacDesktop::performRestartWithChime() {
     shutDownScreen_ = false;
-    if (auto* aud = tb_.audio()) {
-        aud->playStartupChime();
+    if (playBootChime_) {
+        if (auto* aud = tb_.audio()) {
+            aud->playStartupChime();
+        }
     }
     reset(false);
 }
@@ -16032,6 +16098,7 @@ static std::vector<LauncherTileSpec> launcherTilesForTab(int tab) {
         out.push_back({"Brick Breaker",  "ppc:breakout",   3});
         out.push_back({"Falling Blocks", "ppc:blocks",     3});
         out.push_back({"Space Rocks",    "ppc:asteroids",  3});
+        out.push_back({"Reversi AI",     "ppc:reversi",    3});
     } else { // Utilities
         out.push_back({"Control Panels", "controlpanel", 0});
         out.push_back({"Extensions Mgr", "extmgr",       0});
@@ -24200,6 +24267,12 @@ void MacDesktop::setRamDiskEnabled(bool on) {
     } else {
         if (idx >= 0) ejectVolume(idx);
         ramDiskEnabled_ = false;
+    startupVolume_ = "Macintosh HD";
+    playBootChime_ = true;
+    guestAccessEnabled_ = true;
+    extraUsers_.clear();
+    usersSelectedIdx_ = -2;
+    nextUserNum_ = 1;
         showToast("RAM Disk unmounted.");
     }
     dirty_ = true;
@@ -24210,6 +24283,263 @@ void MacDesktop::openRamDisk() {
     if (idx < 0) return;
     openOrFocusWindow(DeskWinKind::FinderVolume, "RAM Disk",
                       {120, 520, 340, 880}, idx);
+}
+
+// =========================================================================
+// Sprint 27: Startup Disk CP & Users & Groups CP
+// =========================================================================
+
+void MacDesktop::openStartupDiskPanel() {
+    openOrFocusWindow(DeskWinKind::StartupDiskCP, "Startup Disk", defaultRectForKind(DeskWinKind::StartupDiskCP));
+}
+
+void MacDesktop::renderStartupDiskPanel(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, windowColorRGB());
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    MacRect badge = {10, 14, 34, 42};
+    if (qd_.colorMode()) qd_.fillRectRGB(badge, {236, 240, 248});
+    else qd_.fillRect(badge, QuickDraw::PAT_WHITE);
+    qd_.frameRect(badge);
+    qd_.fillRect({18, 17, 26, 39}, QuickDraw::PAT_LTGRAY);
+    qd_.frameRect({18, 17, 26, 39});
+    if (qd_.colorMode()) qd_.fillRectRGB({21, 33, 24, 36}, {82, 208, 96});
+
+    qd_.state().txFont = FONT_CHICAGO;
+    if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
+    qd_.drawStringAt(52, 22, "Startup Disk");
+    qd_.setForeColor({0, 0, 0});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(52, 35, "Select a volume to use at the next Restart");
+
+    MacRect card = {46, 12, static_cast<int16_t>(height - 44), static_cast<int16_t>(width - 12)};
+    if (qd_.colorMode()) qd_.fillRectRGB(card, {250, 251, 255});
+    else qd_.fillRect(card, QuickDraw::PAT_WHITE);
+    qd_.frameRect(card);
+
+    struct DiskEntry { std::string name; std::string idTag; bool isRam; };
+    std::vector<DiskEntry> disks;
+    disks.push_back({"Macintosh HD", "SCSI ID 0", false});
+    for (size_t i = 0; i < mountedVolumes_.size(); ++i) {
+        const auto& mv = mountedVolumes_[i];
+        bool isRam = (mv.format == "RAM Disk");
+        disks.push_back({mv.name, isRam ? "RAM" : ("Ext " + std::to_string(i + 1)), isRam});
+    }
+
+    int maxShow = std::min(static_cast<int>(disks.size()), 4);
+    for (int i = 0; i < maxShow; ++i) {
+        int dx = 24 + i * 92;
+        int dy = 60;
+        bool sel = (startupVolume_ == disks[static_cast<size_t>(i)].name);
+        MacRect tile = {static_cast<int16_t>(dy), static_cast<int16_t>(dx),
+                        static_cast<int16_t>(dy + 86), static_cast<int16_t>(dx + 84)};
+        if (sel) {
+            if (qd_.colorMode()) qd_.fillRectRGB(tile, highlightColorRGB());
+            else qd_.fillRect(tile, QuickDraw::PAT_LTGRAY);
+            qd_.frameRect({static_cast<int16_t>(dy - 2), static_cast<int16_t>(dx - 2),
+                           static_cast<int16_t>(dy + 88), static_cast<int16_t>(dx + 86)});
+        }
+        qd_.frameRect(tile);
+
+        // Mini drive icon
+        if (qd_.colorMode()) {
+            qd_.drawColorIcon32(disks[static_cast<size_t>(i)].isRam ? colorArtFloppy() : colorArtHardDisk(),
+                                dx + 26, dy + 10, sel);
+        } else {
+            qd_.drawIcon32(iconHardDisk().img, iconHardDisk().mask, dx + 26, dy + 10, sel);
+        }
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawCenteredString({static_cast<int16_t>(dy + 46), static_cast<int16_t>(dx + 2),
+                                static_cast<int16_t>(dy + 60), static_cast<int16_t>(dx + 82)},
+                               disks[static_cast<size_t>(i)].name);
+        MacRect pill = {static_cast<int16_t>(dy + 63), static_cast<int16_t>(dx + 12),
+                        static_cast<int16_t>(dy + 79), static_cast<int16_t>(dx + 72)};
+        if (qd_.colorMode()) qd_.fillRectRGB(pill, {230, 236, 248});
+        else qd_.fillRect(pill, QuickDraw::PAT_WHITE);
+        qd_.frameRect(pill);
+        qd_.drawCenteredString(pill, disks[static_cast<size_t>(i)].idTag);
+    }
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(24, 174, "Selected:  " + startupVolume_);
+    qd_.moveTo(22, 188); qd_.lineTo(static_cast<int16_t>(width - 22), 188);
+
+    qd_.drawCheckbox(24, 204, "Play startup chime on Restart", playBootChime_);
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(40, 232, "Changes take effect on the next Restart.");
+
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 90),
+                    static_cast<int16_t>(height - 10), static_cast<int16_t>(width - 14)}, "OK", true);
+}
+
+void MacDesktop::handleStartupDiskPanelClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+
+    std::vector<std::string> names;
+    names.push_back("Macintosh HD");
+    for (const auto& mv : mountedVolumes_) names.push_back(mv.name);
+    int maxShow = std::min(static_cast<int>(names.size()), 4);
+
+    if (ly >= 58 && ly <= 150) {
+        for (int i = 0; i < maxShow; ++i) {
+            int dx = 24 + i * 92;
+            if (lx >= dx && lx <= dx + 84) {
+                setStartupVolume(names[static_cast<size_t>(i)]);
+                showToast("Startup disk set to " + startupVolume_ + ".");
+                return;
+            }
+        }
+    }
+    if (ly >= 200 && ly <= 222 && lx >= 20 && lx <= width - 20) {
+        setPlayBootChimeEnabled(!playBootChime_);
+        return;
+    }
+    if (ly >= height - 34 && ly <= height - 10 && lx >= width - 90 && lx <= width - 14) {
+        closeWindow(w.id);
+    }
+}
+
+void MacDesktop::openUsersGroupsPanel() {
+    openOrFocusWindow(DeskWinKind::UsersGroupsCP, "Users & Groups", defaultRectForKind(DeskWinKind::UsersGroupsCP));
+}
+
+void MacDesktop::addExtraUser(const std::string& name) {
+    std::string nm = name.empty() ? ("User " + std::to_string(nextUserNum_++)) : name;
+    extraUsers_.push_back(nm);
+    usersSelectedIdx_ = static_cast<int>(extraUsers_.size()) - 1;
+    dirty_ = true;
+}
+
+void MacDesktop::removeExtraUser(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(extraUsers_.size())) return;
+    extraUsers_.erase(extraUsers_.begin() + idx);
+    if (extraUsers_.empty()) usersSelectedIdx_ = -1;
+    else if (usersSelectedIdx_ >= static_cast<int>(extraUsers_.size())) {
+        usersSelectedIdx_ = static_cast<int>(extraUsers_.size()) - 1;
+    }
+    dirty_ = true;
+}
+
+void MacDesktop::renderUsersGroupsPanel(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, windowColorRGB());
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    // Header badge (two-face motif)
+    MacRect badge = {10, 14, 34, 42};
+    if (qd_.colorMode()) qd_.fillRectRGB(badge, {244, 240, 255});
+    else qd_.fillRect(badge, QuickDraw::PAT_WHITE);
+    qd_.frameRect(badge);
+    qd_.fillOval({14, 18, 22, 26}, QuickDraw::PAT_BLACK);
+    qd_.fillOval({16, 28, 24, 36}, QuickDraw::PAT_DKGRAY);
+    qd_.frameRect({23, 17, 31, 27});
+    qd_.frameRect({25, 27, 32, 37});
+
+    qd_.state().txFont = FONT_CHICAGO;
+    if (qd_.colorMode()) qd_.setForeColor({36, 74, 158});
+    qd_.drawStringAt(52, 22, "Users & Groups");
+    qd_.setForeColor({0, 0, 0});
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(52, 35, "Owner, Guest & Shared Access Accounts");
+
+    MacRect grid = {48, 12, 232, static_cast<int16_t>(width - 12)};
+    qd_.fillRect(grid, QuickDraw::PAT_WHITE);
+    qd_.frameRect(grid);
+
+    auto drawUserIcon = [&](int x, int y, const std::string& label, const std::string& sub, bool sel, bool dim, bool isOwner) {
+        MacRect tr = {static_cast<int16_t>(y), static_cast<int16_t>(x),
+                      static_cast<int16_t>(y + 72), static_cast<int16_t>(x + 86)};
+        if (sel) {
+            if (qd_.colorMode()) qd_.fillRectRGB(tr, highlightColorRGB());
+            else qd_.fillRect(tr, QuickDraw::PAT_LTGRAY);
+        }
+        // Simple clean-room user head & shoulders portrait
+        int cx = x + 43;
+        MacRect head = {static_cast<int16_t>(y + 8), static_cast<int16_t>(cx - 9),
+                        static_cast<int16_t>(y + 26), static_cast<int16_t>(cx + 9)};
+        MacRect body = {static_cast<int16_t>(y + 28), static_cast<int16_t>(cx - 14),
+                        static_cast<int16_t>(y + 42), static_cast<int16_t>(cx + 14)};
+        if (qd_.colorMode()) {
+            RGBColor col = dim ? RGBColor{190, 194, 206} : (isOwner ? RGBColor{72, 126, 212} : RGBColor{116, 178, 132});
+            qd_.setForeColor(col);
+        }
+        qd_.fillOval(head, dim ? QuickDraw::PAT_LTGRAY : QuickDraw::PAT_BLACK);
+        qd_.fillRect(body, dim ? QuickDraw::PAT_LTGRAY : QuickDraw::PAT_BLACK);
+        qd_.setForeColor({0, 0, 0});
+        qd_.frameOval(head);
+        qd_.frameRect(body);
+
+        qd_.state().txFont = FONT_GENEVA;
+        std::string shown = label;
+        if (shown.size() > 14) shown = shown.substr(0, 13) + ".";
+        qd_.drawCenteredString({static_cast<int16_t>(y + 46), static_cast<int16_t>(x + 2),
+                                static_cast<int16_t>(y + 59), static_cast<int16_t>(x + 84)}, shown);
+        qd_.drawCenteredString({static_cast<int16_t>(y + 59), static_cast<int16_t>(x + 2),
+                                static_cast<int16_t>(y + 71), static_cast<int16_t>(x + 84)}, sub);
+    };
+
+    drawUserIcon(22, 58, ownerName().empty() ? "Owner" : ownerName(), "<Owner>", usersSelectedIdx_ == -2, false, true);
+    drawUserIcon(118, 58, "Guest", guestAccessEnabled_ ? "<Guest>" : "<Off>", usersSelectedIdx_ == -1, !guestAccessEnabled_, false);
+
+    int maxExtra = std::min(static_cast<int>(extraUsers_.size()), 6);
+    for (int i = 0; i < maxExtra; ++i) {
+        int slot = i + 2;
+        int col = slot % 4;
+        int row = slot / 4;
+        drawUserIcon(22 + col * 96, 58 + row * 82, extraUsers_[static_cast<size_t>(i)], "User", usersSelectedIdx_ == i, false, false);
+    }
+
+    qd_.drawCheckbox(16, 244, "Allow guests to connect", guestAccessEnabled_);
+
+    qd_.drawButton({static_cast<int16_t>(height - 34), 14,
+                    static_cast<int16_t>(height - 10), 108}, "New User", false);
+    qd_.drawButton({static_cast<int16_t>(height - 34), 116,
+                    static_cast<int16_t>(height - 10), 218}, "Remove User", false);
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 90),
+                    static_cast<int16_t>(height - 10), static_cast<int16_t>(width - 14)}, "OK", true);
+}
+
+void MacDesktop::handleUsersGroupsPanelClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+
+    if (ly >= 56 && ly <= 226 && lx >= 16 && lx <= width - 16) {
+        int maxExtra = std::min(static_cast<int>(extraUsers_.size()), 6);
+        int total = 2 + maxExtra;
+        for (int slot = 0; slot < total; ++slot) {
+            int col = slot % 4;
+            int row = slot / 4;
+            int ix = 22 + col * 96;
+            int iy = 58 + row * 82;
+            if (lx >= ix && lx <= ix + 86 && ly >= iy && ly <= iy + 72) {
+                usersSelectedIdx_ = slot - 2;
+                dirty_ = true;
+                return;
+            }
+        }
+    }
+    if (ly >= 240 && ly <= 262 && lx >= 12 && lx <= width - 16) {
+        guestAccessEnabled_ = !guestAccessEnabled_;
+        showToast(guestAccessEnabled_ ? "Guest access enabled." : "Guest access disabled.");
+        dirty_ = true;
+        return;
+    }
+    if (ly >= height - 34 && ly <= height - 10) {
+        if (lx >= 14 && lx <= 108) { addExtraUser(""); return; }
+        if (lx >= 116 && lx <= 218) {
+            if (usersSelectedIdx_ >= 0) removeExtraUser(usersSelectedIdx_);
+            return;
+        }
+        if (lx >= width - 90 && lx <= width - 14) { closeWindow(w.id); return; }
+    }
 }
 
 } // namespace mac

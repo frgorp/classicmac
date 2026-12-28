@@ -117,12 +117,14 @@ static void drawAuthorStyledControl(QuickDraw& qd, const WidgetPaintState& state
 
     drawModernRoundedBox(qd, r, rad, bgA > 0, bg, bgA, stroke, borderC, state.borderWidth);
 
-    // Clip text inside padding
+    // Clip text inside padding (tighter inner clip for centered buttons so edge glyphs never clip)
+    int clipPadL = isButton ? 2 : 4;
+    int clipPadR = (state.kind == WidgetControlKind::PopupSelect) ? 16 : (isButton ? 2 : 4);
     MacRect innerG{
         static_cast<int16_t>(saved.origin.v + r.top + 1),
-        static_cast<int16_t>(saved.origin.h + r.left + 4),
+        static_cast<int16_t>(saved.origin.h + r.left + clipPadL),
         static_cast<int16_t>(saved.origin.v + r.bottom - 1),
-        static_cast<int16_t>(saved.origin.h + r.right - (state.kind == WidgetControlKind::PopupSelect ? 16 : 4))
+        static_cast<int16_t>(saved.origin.h + r.right - clipPadR)
     };
     MacRect clip{
         std::max(saved.clipRect.top, innerG.top),
@@ -352,9 +354,9 @@ void MacToolboxWidgetAdapter::measureControl(WidgetControlKind kind,
         case WidgetControlKind::PushButton:
         case WidgetControlKind::DefaultButton: {
             int tw = tt.available()
-                         ? static_cast<int>(std::ceil(tt.measureText({TTFontFamily::Sans, 13.5f, false, false}, label)))
+                         ? static_cast<int>(std::ceil(tt.measureText({TTFontFamily::Sans, 14.0f, false, false}, label)))
                          : BitmapFonts::stringWidth(FONT_CHICAGO, label);
-            outW = std::clamp(tw + 24, 52, capW);
+            outW = std::clamp(tw + 28, 56, capW);
             outH = 24;
             break;
         }

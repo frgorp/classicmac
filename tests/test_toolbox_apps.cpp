@@ -11037,5 +11037,354 @@ TEST(ToolboxAppsTest, SegLoadGetAppParmsAndPrGlueHardeningS26) {
     EXPECT_EQ(mem.read16(at(RSL_BLK + 22)), 72u); // rgRslRec[0].iYRsl
 }
 
+TEST(ToolboxAppsTest, SoundManagerChannelCommandsAndCallBackS27) {
+    // Verifies Sprint 27 68k Sound Manager hardening:
+    // - SndNewChannel stores userRoutine at chan+8 and init flags
+    // - volumeCmd (46) / getVolumeCmd (47) & rateCmd (82) / getRateCmd (85, per Sound.h)
+    // - pauseCmd (11) / resumeCmd (12) reflected in SCStatus (+12 busy, +13 disposed, +14 paused, +16 attrs)
+    // - callBackCmd (13) invokes genuine guest 68k SndCallBackUPP(chan, cmdPtr)
+    // - quietCmd (3) / flushCmd (4) / SndDisposeChannel mark scChannelDisposed==1
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t CHAN = -300;
+    constexpr int16_t CMD  = -320; // 8 bytes
+    constexpr int16_t VOL_OUT  = -332;
+    constexpr int16_t RATE_OUT = -336;
+    constexpr int16_t STATUS1  = -370; // 24 bytes (paused)
+    constexpr int16_t STATUS2  = -400; // 24 bytes (resumed)
+    constexpr int16_t STATUS3  = -430; // 24 bytes (disposed)
+    constexpr int16_t CB_CNT   = -440;
+    constexpr int16_t CB_P1    = -442;
+    constexpr int16_t CB_P2    = -448;
+    constexpr int16_t CB_CHAN  = -452;
+    constexpr int16_t ERR_NEW  = -456;
+    constexpr int16_t ERR_DISP = -458;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.moveL_imm_d(0, 0);
+    a.moveL_d_a5(0, CHAN);
+    a.moveW_d_a5(0, CB_CNT);
+
+    // SndNewChannel(&CHAN, sampledSynth=5, initStereo=0x00C0, &snd_cb)
+    a.clrW_to_sp();
+    a.pea_a5(CHAN);
+    a.moveW_imm_to_sp(5);
+    a.moveL_imm_to_sp(0x00C0u);
+    a.pea_pc("snd_cb");
+    a.trap(0xA807);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_NEW);
+
+    // volumeCmd (46): param2 = 0x00800040 (R=0x80, L=0x40)
+    a.moveW_imm_a5(46, CMD); a.moveW_imm_a5(0, CMD + 2);
+    a.moveL_imm_d(0x00800040u, 0); a.moveL_d_a5(0, CMD + 4);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.moveW_imm_to_sp(0); a.trap(0xA804); a.moveW_from_sp(0);
+
+    // getVolumeCmd (47): param2 = &VOL_OUT
+    a.moveW_imm_a5(47, CMD); a.moveW_imm_a5(0, CMD + 2);
+    a.lea_a5(VOL_OUT, 0); a.moveL_a_a5(0, CMD + 4);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA803); a.moveW_from_sp(0);
+
+    // rateCmd (82): param2 = 0x00018000 (1.5x)
+    a.moveW_imm_a5(82, CMD); a.moveW_imm_a5(0, CMD + 2);
+    a.moveL_imm_d(0x00018000u, 0); a.moveL_d_a5(0, CMD + 4);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA803); a.moveW_from_sp(0);
+
+    // getRateCmd (85 per Sound.h): param2 = &RATE_OUT
+    a.moveW_imm_a5(85, CMD); a.moveW_imm_a5(0, CMD + 2);
+    a.lea_a5(RATE_OUT, 0); a.moveL_a_a5(0, CMD + 4);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA803); a.moveW_from_sp(0);
+
+    // pauseCmd (11) -> SndChannelStatus(24, &STATUS1)
+    a.moveW_imm_a5(11, CMD); a.moveW_imm_a5(0, CMD + 2);
+    a.moveL_imm_d(0, 0); a.moveL_d_a5(0, CMD + 4);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA803); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.moveW_imm_to_sp(24); a.pea_a5(STATUS1);
+    a.moveL_imm_d(0x05100008u, 0); a.trap(0xA800); a.moveW_from_sp(0);
+
+    // resumeCmd (12) -> SndChannelStatus(24, &STATUS2)
+    a.moveW_imm_a5(12, CMD);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA803); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.moveW_imm_to_sp(24); a.pea_a5(STATUS2);
+    a.moveL_imm_d(0x05100008u, 0); a.trap(0xA800); a.moveW_from_sp(0);
+
+    // callBackCmd (13, 0x1234, 0xCAFEBABE)
+    a.moveW_imm_a5(13, CMD); a.moveW_imm_a5(0x1234, CMD + 2);
+    a.moveL_imm_d(0xCAFEBABEu, 0); a.moveL_d_a5(0, CMD + 4);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.moveW_imm_to_sp(0); a.trap(0xA804); a.moveW_from_sp(0);
+
+    // quietCmd (3), flushCmd (4), SndDisposeChannel(chan, true) -> STATUS3
+    a.moveW_imm_a5(3, CMD);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA803); a.moveW_from_sp(0);
+    a.moveW_imm_a5(4, CMD);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.pea_a5(CMD); a.trap(0xA803); a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.moveW_imm_to_sp(0x0100); a.trap(0xA801);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, ERR_DISP);
+    a.clrW_to_sp(); a.moveL_a5_to_sp(CHAN); a.moveW_imm_to_sp(24); a.pea_a5(STATUS3);
+    a.moveL_imm_d(0x05100008u, 0); a.trap(0xA800); a.moveW_from_sp(0);
+
+    a.trap(0xA9F4);
+
+    // Guest 68k SndCallBackUPP: pascal void snd_cb(SndChannelPtr chan, SndCommand* cmd)
+    // On entry: (SP)=ret, 4(SP)=cmdPtr, 8(SP)=chan
+    a.label("snd_cb");
+    a.addqW_a5(1, CB_CNT);
+    a.emit16(0x206F); a.emit16(4);      // MOVEA.L 4(SP),A0 (cmdPtr)
+    a.emit16(0x3028); a.emit16(2);      // MOVE.W 2(A0),D0 (param1)
+    a.moveW_d_a5(0, CB_P1);
+    a.emit16(0x2028); a.emit16(4);      // MOVE.L 4(A0),D0 (param2)
+    a.moveL_d_a5(0, CB_P2);
+    a.emit16(0x206F); a.emit16(8);      // MOVEA.L 8(SP),A0 (chan)
+    a.moveL_a_a5(0, CB_CHAN);
+    a.emit16(0x205F);                   // MOVEA.L (SP)+,A0
+    a.emit16(0xDEFC); a.emit16(8);      // ADDA.W #8,SP
+    a.emit16(0x4ED0);                   // JMP (A0)
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("SndS27Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    uint32_t chanPtr = mem.read32(at(CHAN));
+    ASSERT_NE(chanPtr, 0u);
+    EXPECT_NE(mem.read32(chanPtr + 8u), 0u); // callBack stored in SndChannel
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_NEW))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_DISP))), 0);
+    EXPECT_EQ(mem.read32(at(VOL_OUT)), 0x00800040u);
+    EXPECT_EQ(mem.read32(at(RATE_OUT)), 0x00018000u);
+    // SCStatus: +12 busy, +13 disposed, +14 paused, +16 attrs
+    EXPECT_EQ(mem.read8(at(STATUS1 + 14)), 1u);
+    EXPECT_EQ(mem.read32(at(STATUS1 + 16)), 0x00C0u);
+    EXPECT_EQ(mem.read8(at(STATUS2 + 14)), 0u);
+    EXPECT_EQ(mem.read8(at(STATUS3 + 12)), 0u);
+    EXPECT_EQ(mem.read8(at(STATUS3 + 13)), 1u);
+    // Guest callback assertions
+    EXPECT_EQ(mem.read16(at(CB_CNT)), 1u);
+    EXPECT_EQ(mem.read16(at(CB_P1)), 0x1234u);
+    EXPECT_EQ(mem.read32(at(CB_P2)), 0xCAFEBABEu);
+    EXPECT_EQ(mem.read32(at(CB_CHAN)), chanPtr);
+}
+
+TEST(ToolboxAppsTest, DeviceManagerUnitTableAndDCtlEntryS27) {
+    // Verifies Sprint 27 Device Manager Unit Table (UTableBase $011C / UnitNtryCnt $01D2)
+    // and live DCtlEntry updates across _Open, _Status, _Control, and _Close for .AIn & .MPP.
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t PB = -360; // 64 bytes
+    constexpr int16_t ERR_OPEN_AIN = -380, REF_AIN = -382, FLG_AIN_OPEN = -384;
+    constexpr int16_t ERR_STAT_AIN = -386, ERR_CTL_AIN = -388;
+    constexpr int16_t ERR_CLOSE_AIN = -390, FLG_AIN_CLOSED = -392;
+    constexpr int16_t ERR_OPEN_MPP = -394, REF_MPP = -396, MPP_NODE = -398, MPP_NET = -400;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+
+    auto readDCtlFlags = [&](int16_t refDisp, int16_t outDisp) {
+        // unitNum = -refNum - 1; dctlH = ((uint32_t*)UTableBase)[unitNum]
+        a.moveW_a5_d(refDisp, 0); a.extL(0); a.negW_d(0); a.subW_imm_d(1, 0);
+        a.emit16(0xE548); // LSL.W #2,D0 (unit * 4)
+        a.emit16(0x2078); a.emit16(0x011Cu); // MOVEA.L ($011C).W,A0 (UTableBase)
+        a.emit16(0x2070); a.emit16(0x0000u); // MOVEA.L 0(A0,D0.W),A0 (dctlH)
+        a.emit16(0x2050);                    // MOVEA.L (A0),A0 (DCtlPtr)
+        a.emit16(0x3028); a.emit16(4);       // MOVE.W 4(A0),D0 (dCtlFlags)
+        a.moveW_d_a5(0, outDisp);
+    };
+
+    // _Open(".AIn")
+    a.lea_pc("str_ain", 1); a.moveL_a_a5(1, PB + 18);
+    a.lea_a5(PB, 0); a.trap(0xA000); a.moveW_d_a5(0, ERR_OPEN_AIN);
+    a.moveW_a5_d(PB + 24, 0); a.moveW_d_a5(0, REF_AIN);
+    readDCtlFlags(REF_AIN, FLG_AIN_OPEN);
+
+    // _Status(-6, csCode=8 SerStatus)
+    a.moveW_imm_a5(8, PB + 26);
+    a.lea_a5(PB, 0); a.trap(0xA005); a.moveW_d_a5(0, ERR_STAT_AIN);
+
+    // _Control(-6, csCode=13 SerSetBaud, 9600)
+    a.moveW_imm_a5(13, PB + 26); a.moveW_imm_a5(9600, PB + 28);
+    a.lea_a5(PB, 0); a.trap(0xA004); a.moveW_d_a5(0, ERR_CTL_AIN);
+
+    // _Close(-6)
+    a.lea_a5(PB, 0); a.trap(0xA001); a.moveW_d_a5(0, ERR_CLOSE_AIN);
+    readDCtlFlags(REF_AIN, FLG_AIN_CLOSED);
+
+    // _Open(".MPP") + _Status(-12, csCode=1 GetNodeAddress)
+    a.lea_pc("str_mpp", 1); a.moveL_a_a5(1, PB + 18);
+    a.lea_a5(PB, 0); a.trap(0xA000); a.moveW_d_a5(0, ERR_OPEN_MPP);
+    a.moveW_a5_d(PB + 24, 0); a.moveW_d_a5(0, REF_MPP);
+    a.moveW_imm_a5(1, PB + 26);
+    a.lea_a5(PB, 0); a.trap(0xA005);
+    a.moveW_a5_d(PB + 28, 0); a.moveW_d_a5(0, MPP_NODE);
+    a.moveW_a5_d(PB + 30, 0); a.moveW_d_a5(0, MPP_NET);
+
+    a.trap(0xA9F4);
+
+    a.label("str_ain"); a.emitPString(".AIn"); a.align2();
+    a.label("str_mpp"); a.emitPString(".MPP"); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("DevS27Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t uTable = mem.read32(0x011Cu);
+    ASSERT_NE(uTable, 0u);
+    EXPECT_EQ(mem.read16(0x01D2u), 64u);
+
+    auto checkDriver = [&](int16_t refNum, const char* expectedName) {
+        uint32_t unit = static_cast<uint32_t>(-static_cast<int>(refNum) - 1);
+        uint32_t h = mem.read32(uTable + unit * 4u);
+        ASSERT_NE(h, 0u) << expectedName;
+        uint32_t dp = mem.derefHandle(h);
+        ASSERT_NE(dp, 0u) << expectedName;
+        EXPECT_EQ(static_cast<int16_t>(mem.read16(dp + 24u)), refNum);
+        EXPECT_NE(mem.read32(dp + 20u), 0u); // dCtlStorage
+        uint32_t drvr = mem.read32(dp + 0u);
+        ASSERT_NE(drvr, 0u);
+        EXPECT_EQ(mem.readPString(drvr + 18u), expectedName);
+    };
+    checkDriver(-3,  ".Print");
+    checkDriver(-4,  ".Sound");
+    checkDriver(-6,  ".AIn");
+    checkDriver(-7,  ".AOut");
+    checkDriver(-12, ".MPP");
+    checkDriver(-49, ".Display_Video");
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_OPEN_AIN))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(REF_AIN))), -6);
+    EXPECT_NE(mem.read16(at(FLG_AIN_OPEN)) & 0x0020u, 0u);   // dOpened set
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_STAT_AIN))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_CTL_AIN))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_CLOSE_AIN))), 0);
+    EXPECT_EQ(mem.read16(at(FLG_AIN_CLOSED)) & 0x0020u, 0u); // dOpened cleared
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(ERR_OPEN_MPP))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(REF_MPP))), -12);
+    EXPECT_EQ(mem.read16(at(MPP_NODE)), 42u);
+    EXPECT_EQ(mem.read16(at(MPP_NET)), 1u);
+}
+
+TEST(ToolboxAppsTest, Pack6IntlUtilsResourcesAndFormattingS27) {
+    // Verifies Sprint 27 _Pack6 (0xA9ED):
+    // - IUGetIntl returns populated 'itl0' (32B), 'itl1' (332B), 'itl2' (32B), 'itl4' (64B), NULL for 99
+    // - IUDateString, IUTimeString, IUDatePString, IUTimePString, IULDateString, IULTimeString
+    // - IUMagString (case-sensitive tiebreak) & IUMagIDString (primary-only)
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    constexpr int16_t H_ITL0 = -300, H_ITL1 = -304, H_ITL2 = -308, H_ITL4 = -312, H_BAD = -316;
+    constexpr int16_t LDT = -336; // 8 bytes
+    constexpr int16_t S_DATE_SHORT = -390, S_DATE_LONG = -440, S_TIME = -480;
+    constexpr int16_t S_PDATE = -530, S_PTIME = -570, S_LDATE = -620, S_LTIME = -660;
+    constexpr int16_t CMP_MAG_CASE = -670, CMP_ID_CASE = -672, CMP_ID_ORD = -674;
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+
+    // IUGetIntl(0, 1, 2, 4, 99)
+    auto getIntl = [&](int16_t id, int16_t outDisp) {
+        a.clrL_to_sp(); a.moveW_imm_to_sp(id); a.moveW_imm_to_sp(0x0006); a.trap(0xA9ED);
+        a.moveL_from_sp(0); a.moveL_d_a5(0, outDisp);
+    };
+    getIntl(0, H_ITL0);
+    getIntl(1, H_ITL1);
+    getIntl(2, H_ITL2);
+    getIntl(4, H_ITL4);
+    getIntl(99, H_BAD);
+
+    // DateTime = 3725 seconds past Jan 1, 1904 (Friday, January 1, 1904, 1:02:05 AM)
+    a.moveL_imm_to_sp(3725u); a.moveW_imm_to_sp(0); a.pea_a5(S_DATE_SHORT);
+    a.moveW_imm_to_sp(0x0000); a.trap(0xA9ED); // IUDateString short
+    a.moveL_imm_to_sp(3725u); a.moveW_imm_to_sp(0x0100); a.pea_a5(S_DATE_LONG);
+    a.moveW_imm_to_sp(0x0000); a.trap(0xA9ED); // IUDateString long
+    a.moveL_imm_to_sp(3725u); a.moveW_imm_to_sp(0x0100); a.pea_a5(S_TIME);
+    a.moveW_imm_to_sp(0x0002); a.trap(0xA9ED); // IUTimeString wantSeconds=true
+
+    a.moveL_imm_to_sp(3725u); a.moveW_imm_to_sp(0x0100); a.pea_a5(S_PDATE); a.moveL_a5_to_sp(H_ITL1);
+    a.moveW_imm_to_sp(0x000E); a.trap(0xA9ED); // IUDatePString
+    a.moveL_imm_to_sp(3725u); a.moveW_imm_to_sp(0x0000); a.pea_a5(S_PTIME); a.moveL_a5_to_sp(H_ITL0);
+    a.moveW_imm_to_sp(0x0010); a.trap(0xA9ED); // IUTimePString
+
+    a.moveL_imm_d(0, 0); a.moveL_d_a5(0, LDT);
+    a.moveL_imm_d(3725u, 0); a.moveL_d_a5(0, LDT + 4);
+    a.pea_a5(LDT); a.moveW_imm_to_sp(0x0100); a.pea_a5(S_LDATE); a.moveL_a5_to_sp(H_ITL1);
+    a.moveW_imm_to_sp(0x0014); a.trap(0xA9ED); // IULDateString
+    a.pea_a5(LDT); a.moveW_imm_to_sp(0x0100); a.pea_a5(S_LTIME); a.moveL_a5_to_sp(H_ITL0);
+    a.moveW_imm_to_sp(0x0016); a.trap(0xA9ED); // IULTimeString
+
+    // IUMagString("Abc", "abc", 3, 3) != 0; IUMagIDString("Abc", "abc", 3, 3) == 0; IUMagIDString("abc", "abd", 3, 3) == -1
+    a.clrW_to_sp(); a.pea_pc("s_Abc"); a.pea_pc("s_abc"); a.moveW_imm_to_sp(3); a.moveW_imm_to_sp(3);
+    a.moveW_imm_to_sp(0x000A); a.trap(0xA9ED); a.moveW_from_sp(0); a.moveW_d_a5(0, CMP_MAG_CASE);
+    a.clrW_to_sp(); a.pea_pc("s_Abc"); a.pea_pc("s_abc"); a.moveW_imm_to_sp(3); a.moveW_imm_to_sp(3);
+    a.moveW_imm_to_sp(0x000C); a.trap(0xA9ED); a.moveW_from_sp(0); a.moveW_d_a5(0, CMP_ID_CASE);
+    a.clrW_to_sp(); a.pea_pc("s_abc"); a.pea_pc("s_abd"); a.moveW_imm_to_sp(3); a.moveW_imm_to_sp(3);
+    a.moveW_imm_to_sp(0x000C); a.trap(0xA9ED); a.moveW_from_sp(0); a.moveW_d_a5(0, CMP_ID_ORD);
+
+    a.trap(0xA9F4);
+
+    a.label("s_Abc"); a.emitBytes("Abc", 3); a.align2();
+    a.label("s_abc"); a.emitBytes("abc", 3); a.align2();
+    a.label("s_abd"); a.emitBytes("abd", 3); a.align2();
+
+    ResourceFork rf = a.buildMacApp(1400);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("Pack6S27Test", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    auto at = [&](int off) { return a5 + static_cast<uint32_t>(off); };
+
+    uint32_t p0 = mem.derefHandle(mem.read32(at(H_ITL0)));
+    uint32_t p1 = mem.derefHandle(mem.read32(at(H_ITL1)));
+    uint32_t p2 = mem.derefHandle(mem.read32(at(H_ITL2)));
+    uint32_t p4 = mem.derefHandle(mem.read32(at(H_ITL4)));
+    ASSERT_NE(p0, 0u);
+    ASSERT_NE(p1, 0u);
+    ASSERT_NE(p2, 0u);
+    ASSERT_NE(p4, 0u);
+    EXPECT_EQ(mem.read32(at(H_BAD)), 0u);
+
+    EXPECT_EQ(mem.read8(p0 + 0), '.');
+    EXPECT_EQ(mem.read8(p0 + 3), '$');
+    EXPECT_EQ(mem.read8(p0 + 9), '/');
+    EXPECT_EQ(mem.read8(p0 + 20), ':');
+    EXPECT_EQ(mem.read16(p0 + 30), 1u);
+    EXPECT_EQ(mem.readPString(p1 + 0), "Sunday");
+    EXPECT_EQ(mem.readPString(p1 + 112u + 11u * 16u), "December");
+    EXPECT_EQ(mem.read8(p1 + 307u), 3u);
+    EXPECT_EQ(mem.read16(p1 + 330u), 0x4E75u);
+    EXPECT_EQ(mem.read32(p4 + 2u), fourCC("itl4"));
+
+    EXPECT_EQ(mem.readPString(at(S_DATE_SHORT)), "1/1/04");
+    EXPECT_EQ(mem.readPString(at(S_DATE_LONG)), "Friday, January 1, 1904");
+    EXPECT_EQ(mem.readPString(at(S_TIME)), "1:02:05 AM");
+    EXPECT_EQ(mem.readPString(at(S_PDATE)), "Friday, January 1, 1904");
+    EXPECT_EQ(mem.readPString(at(S_PTIME)), "1:02 AM");
+    EXPECT_EQ(mem.readPString(at(S_LDATE)), "Friday, January 1, 1904");
+    EXPECT_EQ(mem.readPString(at(S_LTIME)), "1:02:05 AM");
+    EXPECT_NE(static_cast<int16_t>(mem.read16(at(CMP_MAG_CASE))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(CMP_ID_CASE))), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(at(CMP_ID_ORD))), -1);
+}
+
 } // namespace
 } // namespace mac

@@ -79,7 +79,9 @@ enum class DeskWinKind {
     TextCP,            // Mac OS 7.5.5 Text control panel (behavior, smart quotes, tab width)
     ShowClipboard,     // Finder Edit -> Show Clipboard live scrap viewer
     PCExchangeCP,      // Mac OS 7.5.5 PC Exchange control panel (extension -> Creator/Type)
-    AppleTalkCP        // Mac OS 7.5.5 AppleTalk control panel (Active/Zone/Port/Network ID)
+    AppleTalkCP,       // Mac OS 7.5.5 AppleTalk control panel (Active/Zone/Port/Network ID)
+    StartupDiskCP,     // Mac OS 7.5.5 Startup Disk control panel (boot volume & chime)
+    UsersGroupsCP      // Mac OS 7.5.5 Users & Groups control panel (owner, guest, extra users)
 };
 
 struct PCExchangeMapping {
@@ -1023,6 +1025,25 @@ public:
     int findRamDiskVolumeIndex() const;
     void openRamDisk();
 
+    // Mac OS 7.5.5 Startup Disk Control Panel
+    void openStartupDiskPanel();
+    const std::string& startupVolume() const { return startupVolume_; }
+    void setStartupVolume(const std::string& name) { startupVolume_ = name; dirty_ = true; }
+    bool playBootChimeEnabled() const { return playBootChime_; }
+    void setPlayBootChimeEnabled(bool on) { playBootChime_ = on; dirty_ = true; }
+
+    // Mac OS 7.5.5 Users & Groups Control Panel (owner synced live with Sharing Setup)
+    void openUsersGroupsPanel();
+    bool guestAccessEnabled() const { return guestAccessEnabled_; }
+    void setGuestAccessEnabled(bool on) { guestAccessEnabled_ = on; dirty_ = true; }
+    const std::vector<std::string>& extraUsers() const { return extraUsers_; }
+    void addExtraUser(const std::string& name);
+    void removeExtraUser(int idx);
+    void setExtraUsers(const std::vector<std::string>& users) { extraUsers_ = users; dirty_ = true; }
+
+    // Finder Type-Select active prefix buffer
+    const std::string& finderTypeSelectBuffer() const { return typeSelectBuf_; }
+
     // Mac OS 7.5.5 Color Control Panel (Highlight & Window tint + WindowShade sound toggle)
     void openColorPanel();
     const std::string& highlightColorName() const { return highlightColorName_; }
@@ -1503,6 +1524,16 @@ private:
 
     // RAM Disk state
     bool ramDiskEnabled_ = false;
+
+    // Startup Disk control panel state
+    std::string startupVolume_ = "Macintosh HD";
+    bool playBootChime_ = true;
+
+    // Users & Groups control panel state
+    bool guestAccessEnabled_ = true;
+    std::vector<std::string> extraUsers_;
+    int usersSelectedIdx_ = -1; // -2=Owner, -1=Guest, 0..N-1=extraUsers_
+    int nextUserNum_ = 1;
     bool webHistoryOpen_ = false;
     int webHistoryHover_ = -1;
     std::string lastPPCRequest_;
@@ -1815,6 +1846,10 @@ private:
     void handlePCExchangePanelClick(const DeskWindow& w, int lx, int ly);
     void renderAppleTalkPanel(const DeskWindow& w);
     void handleAppleTalkPanelClick(const DeskWindow& w, int lx, int ly);
+    void renderStartupDiskPanel(const DeskWindow& w);
+    void handleStartupDiskPanelClick(const DeskWindow& w, int lx, int ly);
+    void renderUsersGroupsPanel(const DeskWindow& w);
+    void handleUsersGroupsPanelClick(const DeskWindow& w, int lx, int ly);
     void renderCloseViewLens();
     bool printableSourceForTopWindow(std::string& docName, std::string& source, int& pages) const;
     void renderScreenSaverScene(const MacRect& area, int frame, int mode, double scale);

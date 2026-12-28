@@ -6899,5 +6899,151 @@ TEST_F(DesktopOS755Fixture, AsteroidsPPCLauncherIntegration) {
     desktop.render();
 }
 
+TEST_F(DesktopOS755Fixture, StartupDiskControlPanelVolumesSelectionAndPersistence) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // Mount RAM Disk so Startup Disk shows both Macintosh HD and RAM Disk
+    desktop.setRamDiskEnabled(true);
+
+    // 1. Open Startup Disk CP from Control Panels -> General -> Startup Disk...
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    desktop.onMouseDown(cp->rect.left + 340, cp->rect.top + 214, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 340, cp->rect.top + 214);
+    const DeskWindow* sd = findTopWin(desktop);
+    ASSERT_NE(sd, nullptr);
+    ASSERT_EQ(sd->kind, DeskWinKind::StartupDiskCP);
+    EXPECT_EQ(desktop.startupVolume(), "Macintosh HD");
+    EXPECT_TRUE(desktop.playBootChimeEnabled());
+
+    // 2. Select RAM Disk (tile index 1: x=24+92..+84, y=60..146) & toggle chime off
+    desktop.onMouseDown(sd->rect.left + 150, sd->rect.top + 100, false, false, false);
+    desktop.onMouseUp(sd->rect.left + 150, sd->rect.top + 100);
+    EXPECT_EQ(desktop.startupVolume(), "RAM Disk");
+
+    desktop.onMouseDown(sd->rect.left + 40, sd->rect.top + 210, false, false, false);
+    desktop.onMouseUp(sd->rect.left + 40, sd->rect.top + 210);
+    EXPECT_FALSE(desktop.playBootChimeEnabled());
+    desktop.render();
+
+    // 3. [startupdisk] EmulatorConfig INI roundtrip
+    EmulatorConfig cfg;
+    cfg.startupVolume = "RAM Disk";
+    cfg.playBootChime = false;
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[startupdisk]"), std::string::npos);
+    EXPECT_NE(ini.find("startup_volume = RAM Disk"), std::string::npos);
+    EXPECT_NE(ini.find("play_boot_chime = false"), std::string::npos);
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.startupVolume, "RAM Disk");
+    EXPECT_FALSE(loaded.playBootChime);
+}
+
+TEST_F(DesktopOS755Fixture, UsersGroupsControlPanelOwnerGuestAddRemoveAndSync) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    // Sync owner name from Sharing Setup
+    desktop.setOwnerName("Ada Lovelace");
+
+    // 1. Open Users & Groups CP from Control Panels -> General -> Users...
+    clickAppleMenuItem(desktop, 9);
+    const DeskWindow* cp = findTopWin(desktop);
+    ASSERT_NE(cp, nullptr);
+    desktop.onMouseDown(cp->rect.left + 406, cp->rect.top + 214, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 406, cp->rect.top + 214);
+    const DeskWindow* ug = findTopWin(desktop);
+    ASSERT_NE(ug, nullptr);
+    ASSERT_EQ(ug->kind, DeskWinKind::UsersGroupsCP);
+    EXPECT_EQ(desktop.ownerName(), "Ada Lovelace");
+    EXPECT_TRUE(desktop.guestAccessEnabled());
+    EXPECT_TRUE(desktop.extraUsers().empty());
+
+    // 2. Toggle Guest access off, add two users, remove one
+    desktop.onMouseDown(ug->rect.left + 40, ug->rect.top + 250, false, false, false);
+    desktop.onMouseUp(ug->rect.left + 40, ug->rect.top + 250);
+    EXPECT_FALSE(desktop.guestAccessEnabled());
+
+    desktop.onMouseDown(ug->rect.left + 60, ug->rect.bottom - 22, false, false, false);
+    desktop.onMouseUp(ug->rect.left + 60, ug->rect.bottom - 22);
+    desktop.onMouseDown(ug->rect.left + 60, ug->rect.bottom - 22, false, false, false);
+    desktop.onMouseUp(ug->rect.left + 60, ug->rect.bottom - 22);
+    ASSERT_EQ(desktop.extraUsers().size(), 2u);
+
+    desktop.onMouseDown(ug->rect.left + 160, ug->rect.bottom - 22, false, false, false);
+    desktop.onMouseUp(ug->rect.left + 160, ug->rect.bottom - 22);
+    ASSERT_EQ(desktop.extraUsers().size(), 1u);
+    desktop.render();
+
+    // 3. [users] EmulatorConfig INI roundtrip
+    EmulatorConfig cfg;
+    cfg.guestAccessEnabled = false;
+    cfg.extraUsers = {"Ada", "Grace"};
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("[users]"), std::string::npos);
+    EXPECT_NE(ini.find("guest_access_enabled = false"), std::string::npos);
+    EXPECT_NE(ini.find("user_0 = Ada"), std::string::npos);
+    EXPECT_NE(ini.find("user_1 = Grace"), std::string::npos);
+    EmulatorConfig loaded;
+    EXPECT_TRUE(loaded.parseString(ini));
+    EXPECT_FALSE(loaded.guestAccessEnabled);
+    ASSERT_EQ(loaded.extraUsers.size(), 2u);
+    EXPECT_EQ(loaded.extraUsers[0], "Ada");
+    EXPECT_EQ(loaded.extraUsers[1], "Grace");
+}
+
+TEST_F(DesktopOS755Fixture, FinderKeyboardTypeSelectPrefixJump) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    desktop.onMouseDown(hd->rect.left + 40, hd->rect.top + 10, false, false, false);
+    desktop.onMouseUp(hd->rect.left + 40, hd->rect.top + 10);
+
+    // Type "rev" -> selects "Reversi AI (PPC)"!
+    for (char c : std::string("rev")) {
+        desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    }
+    EXPECT_EQ(desktop.finderTypeSelectBuffer(), "rev");
+    ASSERT_GE(hd->selectedItem, 0);
+    EXPECT_EQ(desktop.finderItemNameAt(*hd, hd->selectedItem), "Reversi AI (PPC)");
+
+    // Advance > 60 ticks to reset prefix buffer, then type "sy" -> jumps to "Synth (PPC)" or "System Folder"!
+    for (int i = 0; i < 65; ++i) desktop.tick();
+    desktop.onKeyDown('s', 0, false, false);
+    desktop.onKeyDown('y', 0, false, false);
+    EXPECT_EQ(desktop.finderTypeSelectBuffer(), "sy");
+    std::string selName = desktop.finderItemNameAt(*hd, hd->selectedItem);
+    EXPECT_TRUE(selName.rfind("Sy", 0) == 0);
+}
+
+TEST_F(DesktopOS755Fixture, ReversiPPCLauncherIntegration) {
+    qd.setHiResMode(true);
+    qd.setColorMode(true);
+    desktop.applyDisplayResolution(1024, 768);
+
+    const DeskWindow* hd = nullptr;
+    for (const auto& w : desktop.windows()) if (w.kind == DeskWinKind::FinderHD) hd = &w;
+    ASSERT_NE(hd, nullptr);
+    bool reversiOnHD = false;
+    for (int idx : desktop.sortedFinderIndicesForWindow(*hd)) {
+        if (desktop.finderItemNameAt(*hd, idx) == "Reversi AI (PPC)") reversiOnHD = true;
+    }
+    EXPECT_TRUE(reversiOnHD);
+
+    desktop.launchBuiltin68kApp("reversi-ppc");
+    EXPECT_EQ(desktop.lastBuiltinPPCRequest(), "reversi-ppc");
+    if (desktop.isRunningPPCApp()) desktop.ppcToolbox().stopApplication();
+    desktop.render();
+}
+
 } // namespace
 } // namespace mac

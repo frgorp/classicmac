@@ -705,6 +705,11 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     desktop_.setAppleTalkActive(cfg.appleTalkActive);
     desktop_.setAppleTalkZone(cfg.appleTalkZone);
     desktop_.setAppleTalkPort(cfg.appleTalkPort);
+    // [startupdisk] Startup Disk & [users] Users & Groups control panels
+    desktop_.setStartupVolume(cfg.startupVolume);
+    desktop_.setPlayBootChimeEnabled(cfg.playBootChime);
+    desktop_.setGuestAccessEnabled(cfg.guestAccessEnabled);
+    desktop_.setExtraUsers(cfg.extraUsers);
     desktop_.reset(opts_.fastBoot);
     lastAlertVolume_ = desktop_.alertVolume();
     // Classic Mac Screen Saver preferences ([screensaver] in classicmac.ini; defaults when absent)
@@ -776,6 +781,8 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
             launchBuiltinPPCDemo("blocks-ppc");
         } else if (opts_.runDemo == "asteroids-ppc" || opts_.runDemo == "asteroids") {
             launchBuiltinPPCDemo("asteroids-ppc");
+        } else if (opts_.runDemo == "reversi-ppc" || opts_.runDemo == "reversi") {
+            launchBuiltinPPCDemo("reversi-ppc");
         } else {
             desktop_.launchBuiltin68kApp(opts_.runDemo);
         }
@@ -1433,6 +1440,10 @@ void ClassicMacApp::saveConfigNow(bool showNotice) {
     cfg.appleTalkActive = desktop_.appleTalkActive();
     cfg.appleTalkZone = desktop_.appleTalkZone();
     cfg.appleTalkPort = desktop_.appleTalkPort();
+    cfg.startupVolume = desktop_.startupVolume();
+    cfg.playBootChime = desktop_.playBootChimeEnabled();
+    cfg.guestAccessEnabled = desktop_.guestAccessEnabled();
+    cfg.extraUsers = desktop_.extraUsers();
 
     if (cfg.saveToFile(configPath_)) {
         if (showNotice) alertMsg_ = "Saved settings to " + configPath_;
@@ -2080,6 +2091,7 @@ void ClassicMacApp::renderMainMenuBar() {
             if (ImGui::MenuItem("Brick Breaker (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("breakout-ppc"); }
             if (ImGui::MenuItem("Falling Blocks (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("blocks-ppc"); }
             if (ImGui::MenuItem("Space Rocks (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("asteroids-ppc"); }
+            if (ImGui::MenuItem("Reversi AI (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("reversi-ppc"); }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Launch 68k Demo")) {
@@ -2919,6 +2931,8 @@ void ClassicMacApp::renderDebuggerWindow() {
             if (ImGui::SmallButton("Blocks (PPC)"))     { cpuPaused_ = false; launchBuiltinPPCDemo("blocks-ppc"); }
             ImGui::SameLine();
             if (ImGui::SmallButton("Asteroids (PPC)"))  { cpuPaused_ = false; launchBuiltinPPCDemo("asteroids-ppc"); }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Reversi (PPC)"))    { cpuPaused_ = false; launchBuiltinPPCDemo("reversi-ppc"); }
             ImGui::Separator();
 
             // Execution Control Toolbar
