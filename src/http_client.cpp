@@ -113,17 +113,49 @@ std::string HttpClient::resolveUrl(const std::string& baseUrl, const std::string
     return encodeUrlSpaces(origin + dir + href);
 }
 
-bool HttpClient::isMacDownload(const std::string& url, const std::string& contentType) {
+std::string HttpClient::parseContentDispositionFilename(const std::string& headerValue) {
+    if (headerValue.empty()) return {};
+    std::string low = toLowerCopy(headerValue);
+    size_t pos = low.find("filename=");
+    if (pos == std::string::npos) return {};
+    pos += 9;
+    while (pos < headerValue.size() && std::isspace(static_cast<unsigned char>(headerValue[pos]))) ++pos;
+    if (pos >= headerValue.size()) return {};
+    std::string fname;
+    if (headerValue[pos] == '"' || headerValue[pos] == '\'') {
+        char q = headerValue[pos++];
+        size_t end = headerValue.find(q, pos);
+        fname = (end == std::string::npos) ? headerValue.substr(pos) : headerValue.substr(pos, end - pos);
+    } else {
+        size_t end = headerValue.find(';', pos);
+        fname = (end == std::string::npos) ? headerValue.substr(pos) : headerValue.substr(pos, end - pos);
+        while (!fname.empty() && std::isspace(static_cast<unsigned char>(fname.back()))) fname.pop_back();
+    }
+    size_t sl = fname.find_last_of("/\\");
+    if (sl != std::string::npos) fname = fname.substr(sl + 1);
+    return fname;
+}
+
+bool HttpClient::isMacDownload(const std::string& url, const std::string& contentType,
+                               const std::string& suggestedFilename) {
+    if (!suggestedFilename.empty()) return true;
     std::string lu = toLowerCopy(url);
     size_t q = lu.find('?');
     if (q != std::string::npos) lu.resize(q);
-    static const char* exts[] = {".bin", ".dsk", ".img", ".hfv", ".image", ".rsrc"};
+    static const char* exts[] = {
+        ".bin", ".dsk", ".img", ".hfv", ".image", ".rsrc",
+        ".sit", ".hqx", ".sea", ".cpt", ".toast", ".iso", ".zip"
+    };
     for (const char* e : exts) {
         size_t elen = std::strlen(e);
         if (lu.size() >= elen && lu.compare(lu.size() - elen, elen, e) == 0) return true;
     }
     std::string ct = toLowerCopy(contentType);
-    if (ct.find("macbinary") != std::string::npos || ct.find("octet-stream") != std::string::npos) {
+    if (ct.find("macbinary") != std::string::npos ||
+        ct.find("octet-stream") != std::string::npos ||
+        ct.find("stuffit") != std::string::npos ||
+        ct.find("binhex") != std::string::npos ||
+        ct.find("application/zip") != std::string::npos) {
         return true;
     }
     return false;
@@ -139,13 +171,14 @@ bool HttpClient::isMacDownload(const std::string& url, const std::string& conten
 // - Mode 3 (Standalone TLS): Connects directly to the origin server over
 //   Open Transport TCP and wraps the endpoint in mbedTLS (TLS 1.2/1.3) for
 //   https:// URLs (when built with -DMACWEB_HAS_MBEDTLS=ON).
-HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
+static HttpResponse macosHttpRequest(bool isPost, const std::string& url,
+                                     const std::string& postBody, int timeoutSec) {
     (void)timeoutSec;
     HttpResponse res;
     res.finalUrl = url;
 
 #if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
-    std::string pUrl = proxyUrl();
+    std::string pUrl = HttpClient::proxyUrl();
     std::string connectUrl = pUrl.empty() ? url : pUrl;
     constexpr bool useTls = false;
 #else
@@ -230,10 +263,20 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
     std::string origHost = (origPathS == std::string::npos)
                                ? url.substr(origHostS)
                                : url.substr(origHostS, origPathS - origHostS);
-    std::string req = "GET " + reqTarget + " HTTP/1.0\r\n"
-                      "Host: " + origHost + "\r\n"
-                      "User-Agent: MacWeb/7.5.5 (Macintosh; PPC; Mac OS 7.5.5) litehtml+QuickJS\r\n"
-                      "Connection: close\r\n\r\n";
+    std::string req;
+    if (isPost) {
+        req = "POST " + reqTarget + " HTTP/1.0\r\n"
+              "Host: " + origHost + "\r\n"
+              "User-Agent: MacWeb/7.5.5 (Macintosh; PPC; Mac OS 7.5.5) litehtml+QuickJS\r\n"
+              "Content-Type: application/x-www-form-urlencoded\r\n"
+              "Content-Length: " + std::to_string(postBody.size()) + "\r\n"
+              "Connection: close\r\n\r\n" + postBody;
+    } else {
+        req = "GET " + reqTarget + " HTTP/1.0\r\n"
+              "Host: " + origHost + "\r\n"
+              "User-Agent: MacWeb/7.5.5 (Macintosh; PPC; Mac OS 7.5.5) litehtml+QuickJS\r\n"
+              "Connection: close\r\n\r\n";
+    }
 
     std::vector<uint8_t> raw;
 #if (MACWEB_NETWORK_MODE == MACWEB_NET_MODE_STANDALONE) && defined(MACWEB_HAS_MBEDTLS)
@@ -313,6 +356,14 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
     return res;
 }
 
+HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
+    return macosHttpRequest(false, url, {}, timeoutSec);
+}
+
+HttpResponse HttpClient::post(const std::string& url, const std::string& formBody, int timeoutSec) {
+    return macosHttpRequest(true, url, formBody, timeoutSec);
+}
+
 #elif defined(_WIN32)
 
 static std::wstring utf8ToWide(const std::string& s) {
@@ -331,13 +382,15 @@ static std::string wideToUtf8(const std::wstring& w) {
     return s;
 }
 
-HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
+static HttpResponse winHttpRequest(bool isPost, const std::string& url,
+                                   const std::string& postBody, int timeoutSec) {
     HttpResponse res;
     std::string currentUrl = url;
     res.finalUrl = currentUrl;
+    bool sendAsPost = isPost;
 
 #if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
-    std::string pUrl = proxyUrl();
+    std::string pUrl = HttpClient::proxyUrl();
     std::wstring wProxy;
     DWORD accessType = WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
     LPCWSTR proxyName = WINHTTP_NO_PROXY_NAME;
@@ -402,7 +455,8 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
 
         DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
         const wchar_t* reqPath = (path[0] != 0) ? path : L"/";
-        HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", reqPath, nullptr,
+        const wchar_t* verb = sendAsPost ? L"POST" : L"GET";
+        HINTERNET hRequest = WinHttpOpenRequest(hConnect, verb, reqPath, nullptr,
                                                 WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
         if (!hRequest) {
             WinHttpCloseHandle(hConnect);
@@ -418,7 +472,12 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
         DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
         WinHttpSetOption(hRequest, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
 
-        if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        LPCWSTR extraHdrs = sendAsPost ? L"Content-Type: application/x-www-form-urlencoded\r\n" : WINHTTP_NO_ADDITIONAL_HEADERS;
+        DWORD extraLen = sendAsPost ? static_cast<DWORD>(-1L) : 0;
+        LPVOID optData = (sendAsPost && !postBody.empty()) ? const_cast<char*>(postBody.data()) : WINHTTP_NO_REQUEST_DATA;
+        DWORD optLen = sendAsPost ? static_cast<DWORD>(postBody.size()) : 0;
+
+        if (!WinHttpSendRequest(hRequest, extraHdrs, extraLen, optData, optLen, optLen, 0) ||
             !WinHttpReceiveResponse(hRequest, nullptr)) {
             DWORD err = GetLastError();
             WinHttpCloseHandle(hRequest);
@@ -443,7 +502,10 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
                 WinHttpCloseHandle(hRequest);
                 WinHttpCloseHandle(hConnect);
                 if (!loc.empty()) {
-                    currentUrl = resolveUrl(currentUrl, loc);
+                    currentUrl = HttpClient::resolveUrl(currentUrl, loc);
+                    if (statusCode == 301 || statusCode == 302 || statusCode == 303) {
+                        sendAsPost = false; // Standard Post/Redirect/Get switch
+                    }
                     continue;
                 }
             }
@@ -456,7 +518,14 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
             res.contentType = wideToUtf8(ctBuf);
         }
 
-        constexpr size_t MAX_BODY = 8 * 1024 * 1024;
+        wchar_t cdBuf[512] = {};
+        DWORD cdSize = sizeof(cdBuf);
+        if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CUSTOM, L"Content-Disposition",
+                                cdBuf, &cdSize, WINHTTP_NO_HEADER_INDEX)) {
+            res.suggestedFilename = HttpClient::parseContentDispositionFilename(wideToUtf8(cdBuf));
+        }
+
+        constexpr size_t MAX_BODY = 32 * 1024 * 1024;
         DWORD avail = 0;
         while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0 && res.body.size() < MAX_BODY) {
             size_t chunk = std::min<size_t>(avail, MAX_BODY - res.body.size());
@@ -482,6 +551,14 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
     return res;
 }
 
+HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
+    return winHttpRequest(false, url, {}, timeoutSec);
+}
+
+HttpResponse HttpClient::post(const std::string& url, const std::string& formBody, int timeoutSec) {
+    return winHttpRequest(true, url, formBody, timeoutSec);
+}
+
 #else // Linux: self-contained dlopen("libcurl.so.4") — zero dev-header dependency!
 
 namespace {
@@ -499,9 +576,13 @@ using PFN_curl_easy_strerror = const char* (*)(CURLcode);
 static constexpr int CM_CURLOPT_URL            = 10002;
 static constexpr int CM_CURLOPT_PROXY          = 10004;
 static constexpr int CM_CURLOPT_WRITEDATA      = 10001;
+static constexpr int CM_CURLOPT_POSTFIELDS     = 10015;
 static constexpr int CM_CURLOPT_USERAGENT      = 10018;
+static constexpr int CM_CURLOPT_HEADERDATA     = 10029;
 static constexpr int CM_CURLOPT_ACCEPT_ENCODING= 10102;
 static constexpr int CM_CURLOPT_WRITEFUNCTION  = 20011;
+static constexpr int CM_CURLOPT_HEADERFUNCTION = 20079;
+static constexpr int CM_CURLOPT_POSTFIELDSIZE  = 60;
 static constexpr int CM_CURLOPT_FOLLOWLOCATION = 52;
 static constexpr int CM_CURLOPT_MAXREDIRS      = 68;
 static constexpr int CM_CURLOPT_TIMEOUT        = 13;
@@ -547,16 +628,29 @@ static DynCurl gCurl;
 static size_t curlWriteCB(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* body = static_cast<std::vector<uint8_t>*>(userdata);
     size_t total = size * nmemb;
-    constexpr size_t MAX_BODY = 8 * 1024 * 1024;
+    constexpr size_t MAX_BODY = 32 * 1024 * 1024;
     if (body->size() >= MAX_BODY) return 0;
     size_t take = std::min(total, MAX_BODY - body->size());
     body->insert(body->end(), reinterpret_cast<uint8_t*>(ptr), reinterpret_cast<uint8_t*>(ptr) + take);
     return total;
 }
 
+static size_t curlHeaderCB(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    auto* suggested = static_cast<std::string*>(userdata);
+    size_t total = size * nmemb;
+    std::string line(ptr, total);
+    std::string low = toLowerCopy(line);
+    if (low.rfind("content-disposition:", 0) == 0) {
+        std::string fn = HttpClient::parseContentDispositionFilename(line.substr(20));
+        if (!fn.empty()) *suggested = fn;
+    }
+    return total;
+}
+
 } // namespace
 
-HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
+static HttpResponse curlHttpRequest(bool isPost, const std::string& url,
+                                    const std::string& postBody, int timeoutSec) {
     HttpResponse res;
     res.finalUrl = url;
 
@@ -573,7 +667,7 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
 
     gCurl.setopt(c, CM_CURLOPT_URL, url.c_str());
 #if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
-    std::string pUrl = proxyUrl();
+    std::string pUrl = HttpClient::proxyUrl();
     if (!pUrl.empty()) {
         gCurl.setopt(c, CM_CURLOPT_PROXY, pUrl.c_str());
     }
@@ -585,6 +679,12 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
     gCurl.setopt(c, CM_CURLOPT_TIMEOUT, static_cast<long>(timeoutSec));
     gCurl.setopt(c, CM_CURLOPT_WRITEFUNCTION, reinterpret_cast<void*>(&curlWriteCB));
     gCurl.setopt(c, CM_CURLOPT_WRITEDATA, &res.body);
+    gCurl.setopt(c, CM_CURLOPT_HEADERFUNCTION, reinterpret_cast<void*>(&curlHeaderCB));
+    gCurl.setopt(c, CM_CURLOPT_HEADERDATA, &res.suggestedFilename);
+    if (isPost) {
+        gCurl.setopt(c, CM_CURLOPT_POSTFIELDS, postBody.c_str());
+        gCurl.setopt(c, CM_CURLOPT_POSTFIELDSIZE, static_cast<long>(postBody.size()));
+    }
 
     CURLcode rc = gCurl.perform(c);
     if (rc != 0) {
@@ -610,6 +710,14 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
     if (!res.ok) res.error = "HTTP status " + std::to_string(res.statusCode);
     gCurl.cleanup(c);
     return res;
+}
+
+HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
+    return curlHttpRequest(false, url, {}, timeoutSec);
+}
+
+HttpResponse HttpClient::post(const std::string& url, const std::string& formBody, int timeoutSec) {
+    return curlHttpRequest(true, url, formBody, timeoutSec);
 }
 
 #endif

@@ -705,7 +705,7 @@ MacDesktop::MacDesktop(Memory& mem, M68kCPU& cpu, QuickDraw& qd, Toolbox& tb)
         }
         int idx = static_cast<int>(mountedVolumes_.size());
         mountedVolumes_.push_back(std::move(vol));
-        desktopIcons_.push_back({mountedVolumes_.back().name, 456, 98 + idx * 62, 2, idx, false});
+        desktopIcons_.push_back({mountedVolumes_.back().name, qd_.screenWidth() - 56, 98 + idx * 62, 2, idx, false});
         showToast("Downloaded & mounted: " + mountedVolumes_.back().name);
     };
     reset(false);

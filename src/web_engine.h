@@ -33,6 +33,7 @@ public:
 
     // Navigation
     void navigate(const std::string& url, bool addToHistory = true);
+    void navigatePost(const std::string& url, const std::string& formBody, bool addToHistory = true);
     void loadHtml(const std::string& url, const std::string& html, bool runScripts = true);
     void goBack();
     void goForward();
@@ -79,6 +80,7 @@ public:
 
     // State queries
     const std::string& currentUrl() const { return currentUrl_; }
+    const std::string& lastPostBody() const { return lastPostBody_; }
     const std::string& pageTitle() const { return pageTitle_; }
     const std::string& statusText() const { return statusText_; }
     bool isLoading() const { return loading_.load(); }
@@ -120,6 +122,9 @@ private:
     sync::mutex fetchMutex_;
     bool fetchReady_ = false;
     std::string fetchRequestedUrl_;
+    std::string fetchPostBody_;
+    bool fetchIsPost_ = false;
+    std::string lastPostBody_;
     HttpResponse fetchResult_;
 #if !defined(MACWEB_NO_THREADS)
     std::thread fetchThread_;

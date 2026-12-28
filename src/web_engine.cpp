@@ -1515,22 +1515,73 @@ void WebEngine::navigate(const std::string& rawUrl, bool addToHistory) {
         return;
     }
 
-    // Launch non-blocking background HTTPS GET!
+    // Launch non-blocking background HTTP/HTTPS GET!
     joinFetchThread();
     {
         sync::lock_guard<sync::mutex> lk(fetchMutex_);
         fetchReady_ = false;
         fetchRequestedUrl_ = url;
+        fetchPostBody_.clear();
+        fetchIsPost_ = false;
     }
     loading_.store(true);
     statusText_ = "Connecting to " + url + "...";
 
 #if defined(MACWEB_NO_THREADS)
-    // Classic Mac OS: the blocking GET runs on the next poll(), so the host app
-    // gets a chance to paint "Connecting to ..." in the status bar first.
+    // Classic Mac OS: the blocking request runs on the next poll()
 #else
     fetchThread_ = std::thread([this, url]() {
         HttpResponse resp = HttpClient::get(url, 15);
+        sync::lock_guard<sync::mutex> lk(fetchMutex_);
+        fetchResult_ = std::move(resp);
+        fetchReady_ = true;
+        loading_.store(false);
+    });
+#endif
+}
+
+void WebEngine::navigatePost(const std::string& rawUrl, const std::string& formBody, bool addToHistory) {
+    std::string url = rawUrl;
+    while (!url.empty() && std::isspace(static_cast<unsigned char>(url.front()))) url.erase(url.begin());
+    while (!url.empty() && std::isspace(static_cast<unsigned char>(url.back()))) url.pop_back();
+    if (url.empty()) return;
+
+    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0 && url.rfind("about:", 0) != 0) {
+        url = "https://" + url;
+    }
+
+    lastPostBody_ = formBody;
+    if (addToHistory) {
+        if (historyIdx_ + 1 < static_cast<int>(history_.size())) {
+            history_.resize(static_cast<size_t>(historyIdx_ + 1));
+        }
+        history_.push_back(url);
+        historyIdx_ = static_cast<int>(history_.size()) - 1;
+    }
+
+    currentUrl_ = url;
+    if (url.rfind("about:", 0) == 0) {
+        loadHtml(url, "<html><head><title>POST " + escapeHtml(url) + "</title></head><body>"
+                      "<h1>POST " + escapeHtml(url) + "</h1><pre>" + escapeHtml(formBody) + "</pre></body></html>", false);
+        return;
+    }
+
+    joinFetchThread();
+    {
+        sync::lock_guard<sync::mutex> lk(fetchMutex_);
+        fetchReady_ = false;
+        fetchRequestedUrl_ = url;
+        fetchPostBody_ = formBody;
+        fetchIsPost_ = true;
+    }
+    loading_.store(true);
+    statusText_ = "Posting to " + url + "...";
+
+#if defined(MACWEB_NO_THREADS)
+    // Classic Mac OS: the blocking POST runs on the next poll()
+#else
+    fetchThread_ = std::thread([this, url, formBody]() {
+        HttpResponse resp = HttpClient::post(url, formBody, 30);
         sync::lock_guard<sync::mutex> lk(fetchMutex_);
         fetchResult_ = std::move(resp);
         fetchReady_ = true;
@@ -1544,7 +1595,9 @@ bool WebEngine::poll() {
 
 #if defined(MACWEB_NO_THREADS)
     if (loading_.load() && !fetchReady_) {
-        fetchResult_ = HttpClient::get(fetchRequestedUrl_, 15);
+        fetchResult_ = fetchIsPost_
+            ? HttpClient::post(fetchRequestedUrl_, fetchPostBody_, 30)
+            : HttpClient::get(fetchRequestedUrl_, 15);
         fetchReady_ = true;
         loading_.store(false);
     } else if (!imgQueue_.empty()) {
@@ -1581,11 +1634,14 @@ bool WebEngine::poll() {
     }
 
     std::string effUrl = resp.finalUrl.empty() ? reqUrl : resp.finalUrl;
-    if (HttpClient::isMacDownload(effUrl, resp.contentType) && !resp.body.empty()) {
-        size_t sl = effUrl.find_last_of('/');
-        std::string fname = (sl != std::string::npos && sl + 1 < effUrl.size()) ? effUrl.substr(sl + 1) : "download.bin";
-        size_t q = fname.find('?');
-        if (q != std::string::npos) fname.resize(q);
+    if (HttpClient::isMacDownload(effUrl, resp.contentType, resp.suggestedFilename) && !resp.body.empty()) {
+        std::string fname = resp.suggestedFilename;
+        if (fname.empty()) {
+            size_t sl = effUrl.find_last_of('/');
+            fname = (sl != std::string::npos && sl + 1 < effUrl.size()) ? effUrl.substr(sl + 1) : "download.bin";
+            size_t q = fname.find('?');
+            if (q != std::string::npos) fname.resize(q);
+        }
         statusText_ = "Downloaded " + fname + " (" + std::to_string(resp.body.size() / 1024) + " KB)";
         if (onDownloadFile) onDownloadFile(fname, resp.body);
         return true;
@@ -1932,15 +1988,13 @@ bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
         // Submit the enclosing <form> when pressing Enter inside a single-line <input>!
         auto form = findEnclosingForm(fc);
         std::string action = form ? form->get_attr("action", "") : "";
+        std::string method = form ? toLowerASCII(form->get_attr("method", "get")) : "get";
         std::string target = action.empty() ? currentUrl_ : HttpClient::resolveUrl(currentUrl_, action);
-        // Strip existing query string from action base before appending form fields
-        size_t qPos = target.find('?');
-        std::string baseTarget = (qPos == std::string::npos) ? target : target.substr(0, qPos);
-        std::string query;
+        std::string payload;
         auto appendField = [&](const std::string& k, const std::string& v) {
             if (k.empty()) return;
-            if (!query.empty()) query.push_back('&');
-            query += percentEncodeQuery(k) + "=" + percentEncodeQuery(v);
+            if (!payload.empty()) payload.push_back('&');
+            payload += percentEncodeQuery(k) + "=" + percentEncodeQuery(v);
         };
         for (const auto& wp : container_->formControls) {
             auto c = wp.lock();
@@ -1958,8 +2012,15 @@ bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
             }
         }
         blurFocusedInput();
-        if (!query.empty()) baseTarget += "?" + query;
-        navigate(baseTarget, true);
+        if (method == "post") {
+            // Preserve full action URL INCLUDING query params (e.g. download.php?u=0&id=6710&go=1)!
+            navigatePost(target, payload, true);
+        } else {
+            size_t qPos = target.find('?');
+            std::string baseTarget = (qPos == std::string::npos) ? target : target.substr(0, qPos);
+            if (!payload.empty()) baseTarget += "?" + payload;
+            navigate(baseTarget, true);
+        }
         return true;
     }
     // Text editing (typing, Backspace, Delete, arrows, Home/End) goes through the widget framework's
@@ -2107,14 +2168,13 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                 auto form = findEnclosingForm(c);
                 if (form) {
                     std::string action = form->get_attr("action", "");
+                    std::string method = toLowerASCII(form->get_attr("method", "get"));
                     std::string target = action.empty() ? currentUrl_ : HttpClient::resolveUrl(currentUrl_, action);
-                    size_t qPos = target.find('?');
-                    std::string baseTarget = (qPos == std::string::npos) ? target : target.substr(0, qPos);
-                    std::string query;
+                    std::string payload;
                     auto appendField = [&](const std::string& k, const std::string& v) {
                         if (k.empty()) return;
-                        if (!query.empty()) query.push_back('&');
-                        query += percentEncodeQuery(k) + "=" + percentEncodeQuery(v);
+                        if (!payload.empty()) payload.push_back('&');
+                        payload += percentEncodeQuery(k) + "=" + percentEncodeQuery(v);
                     };
                     for (const auto& owp : container_->formControls) {
                         auto oc = owp.lock();
@@ -2135,8 +2195,15 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                         appendField(c->ctrlName, c->value.empty() ? c->effectiveButtonLabel() : c->value);
                     }
                     blurFocusedInput();
-                    if (!query.empty()) baseTarget += "?" + query;
-                    navigate(baseTarget, true);
+                    if (method == "post") {
+                        // Preserve full action URL INCLUDING query params (e.g. download.php?u=0&id=6710&go=1)!
+                        navigatePost(target, payload, true);
+                    } else {
+                        size_t qPos = target.find('?');
+                        std::string baseTarget = (qPos == std::string::npos) ? target : target.substr(0, qPos);
+                        if (!payload.empty()) baseTarget += "?" + payload;
+                        navigate(baseTarget, true);
+                    }
                     return true;
                 }
                 // Standalone <button> with onclick (e.g. Macintosh Repository's onclick="window.location = ...")

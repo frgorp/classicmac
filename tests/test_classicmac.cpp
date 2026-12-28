@@ -951,5 +951,33 @@ TEST_F(EmulatorFixture, WebEngineSelectDropdownAndOnChangeWork) {
     EXPECT_EQ(web.currentUrl(), "about:register");
 }
 
+TEST_F(EmulatorFixture, WebEnginePostFormPreservesActionQueryAndContentDisposition) {
+    // 1. Verify Content-Disposition filename parsing & StuffIt download recognition
+    EXPECT_EQ(HttpClient::parseContentDispositionFilename("attachment; filename=\"dinopark-tycoon-01.sit\""),
+              "dinopark-tycoon-01.sit");
+    EXPECT_TRUE(HttpClient::isMacDownload("http://www.macintoshrepository.org/download.php?u=0&id=6710&go=1",
+                                          "application/octet-stream", "dinopark-tycoon-01.sit"));
+    EXPECT_TRUE(HttpClient::isMacDownload("http://example.com/archive.sit", "text/plain"));
+
+    // 2. Reproduce exact Macintosh Repository download.php POST form (query params MUST survive!)
+    auto& web = tb.webEngine();
+    const std::string dlHtml =
+        "<html><body>"
+        "<form id=\"d_form1\" action=\"about:download?u=0&id=6710&go=1\" method=\"POST\">"
+        "<input type=\"hidden\" name=\"d\" value=\"abc/def+123\" />"
+        "<input type=\"hidden\" name=\"via_http\" value=\"1\" />"
+        "<button type=\"submit\">Download via HTTP dinopark-tycoon-01.sit</button>"
+        "</form>"
+        "</body></html>";
+
+    web.loadHtml("http://www.macintoshrepository.org/download.php?id=6710&form=1", dlHtml, false);
+    MacRect vp = {0, 0, 200, 460};
+    web.render(vp, false);
+    ASSERT_TRUE(web.handleClick(60, 26, vp, false));
+    // Action URL's ?u=0&id=6710&go=1 MUST be preserved (not stripped to id=0!), and hidden inputs sent in POST body!
+    EXPECT_EQ(web.currentUrl(), "about:download?u=0&id=6710&go=1");
+    EXPECT_EQ(web.lastPostBody(), "d=abc%2Fdef%2B123&via_http=1");
+}
+
 } // namespace
 } // namespace mac

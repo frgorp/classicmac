@@ -12,6 +12,7 @@ struct HttpResponse {
     int statusCode = 0;
     std::string finalUrl;
     std::string contentType;
+    std::string suggestedFilename;
     std::vector<uint8_t> body;
     std::string error;
 
@@ -29,14 +30,19 @@ public:
     static void setProxyUrl(const std::string& proxyUrl);
     static std::string proxyUrl();
 
-    // Perform an HTTP or HTTPS GET request using the build-time configured transport
+    // Perform an HTTP/HTTPS GET or POST (application/x-www-form-urlencoded) request
     static HttpResponse get(const std::string& url, int timeoutSec = 15);
+    static HttpResponse post(const std::string& url, const std::string& formBody, int timeoutSec = 25);
 
     // Resolve a relative href against a base URL (handles absolute, //proto, /root, relative)
     static std::string resolveUrl(const std::string& baseUrl, const std::string& href);
 
-    // Returns true if URL/Content-Type looks like a Classic Mac downloadable file (.bin/.dsk/.img/.rsrc)
-    static bool isMacDownload(const std::string& url, const std::string& contentType);
+    // Extract filename from a Content-Disposition header if present
+    static std::string parseContentDispositionFilename(const std::string& headerValue);
+
+    // Returns true if URL/Content-Type/Content-Disposition looks like a Classic Mac downloadable file
+    static bool isMacDownload(const std::string& url, const std::string& contentType,
+                              const std::string& suggestedFilename = {});
 };
 
 } // namespace mac
