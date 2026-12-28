@@ -48,7 +48,21 @@ void M68kCPU::reset() {
     totalInstructions = 0;
     totalCycles = 0;
     zeroOpRun_ = 0;
+    tracePos = 0;
+    for (auto& e : traceBuf) e = TraceEntry{};
     lastError.clear();
+}
+
+std::string M68kCPU::formatRecentTrace(int maxEntries) const {
+    int count = std::min<int>(maxEntries, static_cast<int>(std::min<uint64_t>(totalInstructions, 16)));
+    std::string out;
+    for (int i = count; i > 0; --i) {
+        const auto& e = traceBuf[(tracePos - static_cast<uint32_t>(i)) & 15u];
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%s$%06X:%04X", out.empty() ? "" : " -> ", e.pc, e.op);
+        out += buf;
+    }
+    return out;
 }
 
 void M68kCPU::push16(uint16_t val) {
@@ -124,14 +138,41 @@ uint32_t M68kCPU::calcEffectiveAddr(uint8_t mode, uint8_t reg) {
         }
         case 6: {
             uint16_t ext = fetch16();
-            int8_t disp = static_cast<int8_t>(ext & 0xFF);
             uint8_t xreg = (ext >> 12) & 7;
             bool isA = (ext & 0x8000) != 0;
             bool isLong = (ext & 0x0800) != 0;
             int scale = (ext >> 9) & 3;
             uint32_t xval = isA ? a[xreg] : d[xreg];
-            int32_t idx = isLong ? static_cast<int32_t>(xval) : static_cast<int16_t>(xval & 0xFFFF);
-            return a[reg] + static_cast<int32_t>(disp) + (idx << scale);
+            int32_t idx = (isLong ? static_cast<int32_t>(xval) : static_cast<int16_t>(xval & 0xFFFF)) << scale;
+            if ((ext & 0x0100) == 0) {
+                // 68000/68020 Brief Extension Word
+                int8_t disp = static_cast<int8_t>(ext & 0xFF);
+                return a[reg] + static_cast<int32_t>(disp) + idx;
+            }
+            // 68020 Full Extension Word (base displacement + optional memory indirect + outer displacement)
+            bool bs = (ext & 0x0080) != 0;
+            bool is = (ext & 0x0040) != 0;
+            int bdSize = (ext >> 4) & 3;
+            int iis = ext & 7;
+            int32_t bd = 0;
+            if (bdSize == 2) bd = static_cast<int16_t>(fetch16());
+            else if (bdSize == 3) bd = static_cast<int32_t>(fetch32());
+            int32_t od = 0;
+            if ((iis & 3) == 2) od = static_cast<int16_t>(fetch16());
+            else if ((iis & 3) == 3) od = static_cast<int32_t>(fetch32());
+            uint32_t base = bs ? 0u : a[reg];
+            int32_t indexVal = is ? 0 : idx;
+            if (iis == 0) {
+                return base + static_cast<uint32_t>(bd) + static_cast<uint32_t>(indexVal);
+            } else if (iis <= 3) {
+                // Pre-indexed memory indirect: ([bd, An, Xn], od)
+                uint32_t ptr = mem_.read32(base + static_cast<uint32_t>(bd) + static_cast<uint32_t>(indexVal));
+                return ptr + static_cast<uint32_t>(od);
+            } else {
+                // Post-indexed memory indirect: ([bd, An], Xn, od)
+                uint32_t ptr = mem_.read32(base + static_cast<uint32_t>(bd));
+                return ptr + static_cast<uint32_t>(indexVal) + static_cast<uint32_t>(od);
+            }
         }
         case 7: {
             switch (reg) {
@@ -143,16 +184,39 @@ uint32_t M68kCPU::calcEffectiveAddr(uint8_t mode, uint8_t reg) {
                     return base + static_cast<int32_t>(disp);
                 }
                 case 3: {
-                    uint32_t base = pc;
+                    uint32_t basePC = pc;
                     uint16_t ext = fetch16();
-                    int8_t disp = static_cast<int8_t>(ext & 0xFF);
                     uint8_t xreg = (ext >> 12) & 7;
                     bool isA = (ext & 0x8000) != 0;
                     bool isLong = (ext & 0x0800) != 0;
                     int scale = (ext >> 9) & 3;
                     uint32_t xval = isA ? a[xreg] : d[xreg];
-                    int32_t idx = isLong ? static_cast<int32_t>(xval) : static_cast<int16_t>(xval & 0xFFFF);
-                    return base + static_cast<int32_t>(disp) + (idx << scale);
+                    int32_t idx = (isLong ? static_cast<int32_t>(xval) : static_cast<int16_t>(xval & 0xFFFF)) << scale;
+                    if ((ext & 0x0100) == 0) {
+                        int8_t disp = static_cast<int8_t>(ext & 0xFF);
+                        return basePC + static_cast<int32_t>(disp) + idx;
+                    }
+                    bool bs = (ext & 0x0080) != 0;
+                    bool is = (ext & 0x0040) != 0;
+                    int bdSize = (ext >> 4) & 3;
+                    int iis = ext & 7;
+                    int32_t bd = 0;
+                    if (bdSize == 2) bd = static_cast<int16_t>(fetch16());
+                    else if (bdSize == 3) bd = static_cast<int32_t>(fetch32());
+                    int32_t od = 0;
+                    if ((iis & 3) == 2) od = static_cast<int16_t>(fetch16());
+                    else if ((iis & 3) == 3) od = static_cast<int32_t>(fetch32());
+                    uint32_t base = bs ? 0u : basePC;
+                    int32_t indexVal = is ? 0 : idx;
+                    if (iis == 0) {
+                        return base + static_cast<uint32_t>(bd) + static_cast<uint32_t>(indexVal);
+                    } else if (iis <= 3) {
+                        uint32_t ptr = mem_.read32(base + static_cast<uint32_t>(bd) + static_cast<uint32_t>(indexVal));
+                        return ptr + static_cast<uint32_t>(od);
+                    } else {
+                        uint32_t ptr = mem_.read32(base + static_cast<uint32_t>(bd));
+                        return ptr + static_cast<uint32_t>(indexVal) + static_cast<uint32_t>(od);
+                    }
                 }
             }
             break;
@@ -290,6 +354,7 @@ int M68kCPU::step() {
     }
 
     uint16_t op = fetch16();
+    traceBuf[tracePos++ & 15u] = {opPC, op};
     if (op == 0x0000) {
         if (++zeroOpRun_ >= 32) {
             char buf[96];
@@ -538,9 +603,17 @@ void M68kCPU::execGroup4(uint16_t op) {
     if (op == 0x4E71) { return; } // NOP
     if (op == 0x4E72) { sr = fetch16(); halted = true; return; } // STOP
     if (op == 0x4E73) { sr = pop16(); pc = pop32() & 0x00FFFFFFu; return; } // RTE
+    if (op == 0x4E74) { // RTD #disp16 (68010/68020)
+        int16_t disp = static_cast<int16_t>(fetch16());
+        uint32_t ret = pop32();
+        a[7] += static_cast<int32_t>(disp);
+        pc = ret & 0x00FFFFFFu;
+        return;
+    }
     if (op == 0x4E75) { pc = pop32() & 0x00FFFFFFu; return; } // RTS
     if (op == 0x4E76) { return; } // TRAPV
     if (op == 0x4E77) { uint16_t c = pop16(); sr = (sr & 0xFF00) | (c & 0x1F); pc = pop32() & 0x00FFFFFFu; return; } // RTR
+    if (op == 0x4E7A || op == 0x4E7B) { (void)fetch16(); return; } // MOVEC (68010/68020)
 
     // JSR / JMP
     if ((op & 0xFFC0) == 0x4E80) {
@@ -691,7 +764,7 @@ void M68kCPU::execGroup4(uint16_t op) {
         return;
     }
 
-    // SWAP Dn
+    // SWAP Dn (0x4840..0x4847) / BKPT #vec (0x4848..0x484F)
     if ((op & 0xFFF8) == 0x4840) {
         d[reg] = ((d[reg] & 0xFFFFu) << 16) | ((d[reg] >> 16) & 0xFFFFu);
         setNZ(d[reg], 4);
@@ -699,6 +772,7 @@ void M68kCPU::execGroup4(uint16_t op) {
         setFlag(sr::C, false);
         return;
     }
+    if ((op & 0xFFF8) == 0x4848) { return; } // BKPT (68010+)
 
     // PEA <ea>
     if ((op & 0xFFC0) == 0x4840) {
@@ -808,6 +882,10 @@ void M68kCPU::execGroup5(uint16_t op) {
                     pc = (dispPC + static_cast<int32_t>(disp)) & 0x00FFFFFFu;
                 }
             }
+        } else if (mode == 7 && (reg == 2 || reg == 3 || reg == 4)) {
+            // 68020 TRAPcc / TRAPcc.W #imm16 / TRAPcc.L #imm32
+            if (reg == 2) (void)fetch16();
+            else if (reg == 3) (void)fetch32();
         } else {
             // Scc <ea>
             EA ea = decodeEA(mode, reg, 1);
@@ -1148,6 +1226,94 @@ void M68kCPU::execGroupE(uint16_t op) {
     int sz = 2;
     uint32_t count = 1;
     EA ea;
+
+    if (sizeBits == 3 && (op & 0x0800) != 0) {
+        // 68020 Bitfield instructions: BFTST(0), BFEXTU(1), BFCHG(2), BFEXTS(3), BFCLR(4), BFFFO(5), BFSET(6), BFINS(7)
+        uint16_t ext = fetch16();
+        uint8_t bfOp = (op >> 8) & 7;
+        uint8_t mode = (op >> 3) & 7;
+        uint8_t reg  = op & 7;
+        uint8_t dreg = (ext >> 12) & 7;
+        int32_t offset = (ext & 0x0800) ? static_cast<int32_t>(d[(ext >> 6) & 7])
+                                        : static_cast<int32_t>((ext >> 6) & 31);
+        int width = (ext & 0x0020) ? static_cast<int>(d[ext & 7] & 31u) : static_cast<int>(ext & 31u);
+        if (width == 0) width = 32;
+
+        uint32_t fieldVal = 0;
+        uint32_t eaAddr = 0;
+        if (mode == 0) {
+            int bitOff = ((offset % 32) + 32) % 32;
+            uint32_t rv = d[reg];
+            for (int i = 0; i < width; ++i) {
+                int b = (bitOff + i) & 31;
+                fieldVal = (fieldVal << 1) | ((rv >> (31 - b)) & 1u);
+            }
+            if (bfOp == 2 || bfOp == 4 || bfOp == 6 || bfOp == 7) {
+                uint32_t insVal = (bfOp == 7) ? d[dreg] : 0;
+                for (int i = 0; i < width; ++i) {
+                    int b = (bitOff + i) & 31;
+                    uint32_t mask = 1u << (31 - b);
+                    if (bfOp == 2) rv ^= mask;
+                    else if (bfOp == 4) rv &= ~mask;
+                    else if (bfOp == 6) rv |= mask;
+                    else {
+                        bool bit = ((insVal >> (width - 1 - i)) & 1u) != 0;
+                        if (bit) rv |= mask; else rv &= ~mask;
+                    }
+                }
+                d[reg] = rv;
+            }
+        } else {
+            eaAddr = calcEffectiveAddr(mode, reg);
+            int32_t byteOff = (offset >= 0) ? (offset >> 3) : -(((-offset) + 7) >> 3);
+            int bitInByte = offset - byteOff * 8;
+            uint32_t base = eaAddr + static_cast<uint32_t>(byteOff);
+            for (int i = 0; i < width; ++i) {
+                int pos = bitInByte + i;
+                uint8_t bv = mem_.read8(base + static_cast<uint32_t>(pos >> 3));
+                fieldVal = (fieldVal << 1) | ((bv >> (7 - (pos & 7))) & 1u);
+            }
+            if (bfOp == 2 || bfOp == 4 || bfOp == 6 || bfOp == 7) {
+                uint32_t insVal = (bfOp == 7) ? d[dreg] : 0;
+                for (int i = 0; i < width; ++i) {
+                    int pos = bitInByte + i;
+                    uint32_t addr = base + static_cast<uint32_t>(pos >> 3);
+                    uint8_t mask = static_cast<uint8_t>(0x80u >> (pos & 7));
+                    uint8_t bv = mem_.read8(addr);
+                    if (bfOp == 2) bv ^= mask;
+                    else if (bfOp == 4) bv &= static_cast<uint8_t>(~mask);
+                    else if (bfOp == 6) bv |= mask;
+                    else {
+                        bool bit = ((insVal >> (width - 1 - i)) & 1u) != 0;
+                        if (bit) bv |= mask; else bv &= static_cast<uint8_t>(~mask);
+                    }
+                    mem_.write8(addr, bv);
+                }
+            }
+        }
+
+        uint32_t signBit = 1u << (width - 1);
+        setFlag(sr::N, (fieldVal & signBit) != 0);
+        setFlag(sr::Z, fieldVal == 0);
+        setFlag(sr::V, false);
+        setFlag(sr::C, false);
+
+        if (bfOp == 1) { // BFEXTU
+            d[dreg] = fieldVal;
+        } else if (bfOp == 3) { // BFEXTS
+            if ((fieldVal & signBit) != 0 && width < 32) {
+                fieldVal |= (~0u << width);
+            }
+            d[dreg] = fieldVal;
+        } else if (bfOp == 5) { // BFFFO
+            int found = width;
+            for (int i = 0; i < width; ++i) {
+                if ((fieldVal & (1u << (width - 1 - i))) != 0) { found = i; break; }
+            }
+            d[dreg] = static_cast<uint32_t>(offset + found);
+        }
+        return;
+    }
 
     if (sizeBits == 3) {
         // Memory shift/rotate by 1 (word)

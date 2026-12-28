@@ -899,8 +899,15 @@ void Toolbox::postKeyUp(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers) {
 
 void Toolbox::handleTrap(uint16_t op) {
     // Log trap for live 68000 debugger (keep last 200 entries)
+    uint32_t trapPC = (cpu_.pc - 2) & 0x00FFFFFFu;
     if (trapLog_.size() >= 200) trapLog_.pop_front();
-    trapLog_.push_back({cpu_.pc - 2, op, trapName(op)});
+    trapLog_.push_back({trapPC, op, trapName(op)});
+
+    // If invoked via our synthetic ROM trap trampoline table (ROM_BASE + 0x10000..0x13FFF)
+    // by an app doing _GetTrapAddress + JSR (A0), pop the JSR return address before running
+    // a Pascal-stack Toolbox trap and return directly to it afterward!
+    bool viaRomTrampoline = (trapPC >= ROM_BASE + 0x10000u && trapPC < ROM_BASE + 0x14000u);
+    uint32_t savedTrampRet = 0;
 
     // OS Traps: bit 11 == 0 (0xA000..0xA7FF) — register-based, never touch stack!
     if ((op & 0x0800) == 0) {
@@ -908,20 +915,29 @@ void Toolbox::handleTrap(uint16_t op) {
         cpu_.d[0] = 0; // Safe noErr fallback for unhandled register-based OS traps
         return;
     } else {
-        if (handleQuickDrawTrap(op)) return;
-        if (handleWindowTrap(op)) return;
-        if (handleMenuTrap(op)) return;
-        if (handleEventTrap(op)) return;
-        if (handleResourceTrap(op)) return;
-        if (handleControlDialogTrap(op)) return;
-        if (handleUtilityTrap(op)) return;
+        if (viaRomTrampoline) {
+            savedTrampRet = cpu_.pop32();
+        }
+        bool handled = handleQuickDrawTrap(op) ||
+                       handleWindowTrap(op) ||
+                       handleMenuTrap(op) ||
+                       handleEventTrap(op) ||
+                       handleResourceTrap(op) ||
+                       handleControlDialogTrap(op) ||
+                       handleUtilityTrap(op);
+        if (handled) {
+            if (viaRomTrampoline && !cpu_.halted) {
+                cpu_.pc = savedTrampRet & 0x00FFFFFFu;
+            }
+            return;
+        }
     }
 
     // Unimplemented Pascal-stack Toolbox trap (0xA800..0xAFFF): halting cleanly prevents
     // silent stack misalignment and infinite hangs!
     char buf[96];
     std::snprintf(buf, sizeof(buf), "Unimplemented Toolbox trap $%04X (%s) at $%06X",
-                  op, trapName(op), (cpu_.pc - 2) & 0x00FFFFFFu);
+                  op, trapName(op), trapPC);
     cpu_.lastError = buf;
     cpu_.halted = true;
 }
@@ -1045,9 +1061,10 @@ bool Toolbox::handleOSTrap(uint16_t op) {
             bool isToolbox = (op & 0x0400) != 0 || (tnum & 0x0800) != 0 || (tnum >= 0x100 && tnum < 0x800);
             uint16_t fullOp = (tnum >= 0xA000) ? tnum : static_cast<uint16_t>((isToolbox ? 0xA800u : 0xA000u) | (tnum & 0x03FFu));
             if (fullOp == 0xA89F || std::strcmp(trapName(fullOp), "_UnknownTrap") == 0) {
-                cpu_.a[0] = ROM_BASE + 0x0FFFCu; // _Unimplemented sentinel!
+                cpu_.a[0] = ROM_BASE + 0x1FFFCu; // _Unimplemented sentinel (contains RTS)!
             } else {
-                cpu_.a[0] = ROM_BASE + 0x100u + static_cast<uint32_t>(fullOp & 0x0FFFu) * 4u;
+                // Points directly to our clean-room [0xAxxx, RTS] trampoline in synthetic ROM!
+                cpu_.a[0] = ROM_BASE + 0x10000u + static_cast<uint32_t>(fullOp & 0x0FFFu) * 4u;
             }
             cpu_.d[0] = 0;
             return true;

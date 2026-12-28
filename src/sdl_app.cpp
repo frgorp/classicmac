@@ -1253,6 +1253,10 @@ void ClassicMacApp::renderDebuggerWindow() {
 
     ImGui::SameLine();
     ImGui::BeginChild("##DbgRight", ImVec2(0, 0), true);
+    ImGui::TextDisabled("Recent Executed Instructions:");
+    std::string traceStr = cpu_.formatRecentTrace(8);
+    ImGui::TextWrapped("%s", traceStr.empty() ? "(none)" : traceStr.c_str());
+    ImGui::Separator();
     ImGui::TextDisabled("A-Line Macintosh Toolbox Trap Log (recent first):");
     ImGui::Separator();
     const auto& log = tb_.trapLog();

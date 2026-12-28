@@ -1698,5 +1698,53 @@ TEST_F(EmulatorFixture, BrowserRetainsCookiesAcrossNavigationsAndJsDocumentCooki
     HttpClient::clearCookies();
 }
 
+TEST_F(EmulatorFixture, M68020FullExtensionBitfieldsAndRomTrapTrampolines) {
+    // 1. Test 68020 Full Extension Word: MOVE.L (-4, A5, D0.W*4), D1
+    //    Opcode: 0x2235 (MOVE.L (d, A5, Xn), D1), Full Ext Word: 0x0320 (D0.W*4, full=1, bd=word), bd = 0xFFFC (-4)
+    uint32_t pc = 0x020200;
+    cpu.reset();
+    cpu.a[5] = 0x030000;
+    cpu.d[0] = 2; // 2 * 4 = +8, + (-4) = +4 -> reads from 0x030004!
+    mem.write32(0x030004, 0xCAFEBABEu);
+
+    // 2. Test EXTB.L D2 (0x49C2) on 0x000000FE -> 0xFFFFFFFE
+    cpu.d[2] = 0x000000FEu;
+    // 3. Test BFEXTU D1{8:8}, D3 -> 0x000000FE (from 0xCAFEBABE bits 8..15 = 0xFE!)
+    //    Opcode: 0xE9C1 (BFEXTU D1), Ext: (dreg=3 << 12) | (off=8 << 6) | (width=8) = 0x3208
+    // 4. Test _NGetTrapAddress(_TickCount = 0xA975) + JSR (A0) via clean-room ROM trampoline!
+    std::vector<uint16_t> words = {
+        0x2235, 0x0520, 0xFFFC, // MOVE.L (-4, A5, D0.W*4), D1 (scale=2 -> *4, full=1, bd=word)
+        0x49C2,                 // EXTB.L D2
+        0xE9C1, 0x3208,         // BFEXTU D1{8:8}, D3
+        0x303C, 0xA975,         // MOVE.W #$A975, D0 (_TickCount)
+        0xA793,                 // _NGetTrapAddress -> A0 = ROM trampoline
+        0x598F,                 // SUBQ.L #4, SP (return slot for _TickCount)
+        0x4E90,                 // JSR (A0) -> runs _TickCount via ROM trampoline and returns!
+        0x281F,                 // MOVE.L (SP)+, D4
+        0x4E72, 0x2000          // STOP #$2000
+    };
+    for (size_t i = 0; i < words.size(); ++i) {
+        mem.write16(pc + static_cast<uint32_t>(i * 2), words[i]);
+    }
+
+    // Advance ticks so _TickCount returns non-zero
+    tb.tickFrame(0);
+    tb.tickFrame(0);
+
+    cpu.pc = pc;
+    cpu.a[7] = STACK_TOP;
+    cpu.halted = false;
+    cpu.run(50);
+
+    EXPECT_TRUE(cpu.halted);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_EQ(cpu.d[1], 0xCAFEBABEu);
+    EXPECT_EQ(cpu.d[2], 0xFFFFFFFEu);
+    EXPECT_EQ(cpu.d[3], 0x000000FEu);
+    EXPECT_GE(cpu.d[4], 2u); // _TickCount returned cleanly via ROM trampoline!
+    EXPECT_EQ(cpu.a[7], STACK_TOP); // Stack perfectly balanced!
+    EXPECT_FALSE(cpu.formatRecentTrace().empty());
+}
+
 } // namespace
 } // namespace mac

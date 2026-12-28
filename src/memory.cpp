@@ -54,6 +54,17 @@ void Memory::initSyntheticRom() {
     // Clean-room identification string at +0x100
     const char* banner = "ClassicMac HLE Clean-Room ROM v1.0 (No Proprietary ROM Required)";
     std::memcpy(rom_.data() + 0x100, banner, std::strlen(banner));
+
+    // Clean-room synthetic A-line trap trampoline table at ROM_BASE + 0x10000..0x13FFF:
+    // Each trap 0xA000..0xAFFF gets a 4-byte [0xAxxx, RTS] stub so apps that call
+    // _GetTrapAddress / _NGetTrapAddress and JSR (A0) execute the trap cleanly!
+    for (uint32_t t = 0; t < 0x1000u; ++t) {
+        uint32_t off = 0x10000u + t * 4u;
+        put16(off + 0, static_cast<uint16_t>(0xA000u | t));
+        put16(off + 2, 0x4E75u); // RTS
+    }
+    // _Unimplemented sentinel at ROM_BASE + 0x1FFFC: RTS
+    put16(0x1FFFCu, 0x4E75u);
 }
 
 void Memory::initLowMemory() {

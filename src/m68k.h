@@ -47,6 +47,12 @@ public:
     uint32_t zeroOpRun_ = 0;
     std::string lastError;
 
+    // Ring buffer of last 16 executed (PC, opcode) pairs for instant fault diagnosis
+    struct TraceEntry { uint32_t pc = 0; uint16_t op = 0; };
+    TraceEntry traceBuf[16]{};
+    uint32_t tracePos = 0;
+    std::string formatRecentTrace(int maxEntries = 6) const;
+
     // Stack helpers (big-endian on A7)
     void push16(uint16_t val);
     void push32(uint32_t val);
