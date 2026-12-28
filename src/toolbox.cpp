@@ -1499,11 +1499,17 @@ void Toolbox::setHostClipboardText(const std::string& text) {
     }
 }
 
+void Toolbox::setKeyMapBit(uint8_t macVk, bool down) {
+    if (macVk >= 128) return;
+    if (down) keyMap_[macVk >> 3] |= static_cast<uint8_t>(1u << (macVk & 7));
+    else      keyMap_[macVk >> 3] &= static_cast<uint8_t>(~(1u << (macVk & 7)));
+    mem_.writeBytes(lm::KeyMap, keyMap_.data(), 16);
+}
+
 void Toolbox::postKeyDown(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers) {
-    // Update Classic Mac 128-bit KeyMap in RAM (lm::KeyMap = 0x0174)
+    // Update Classic Mac 128-bit KeyMap in RAM (lm::KeyMap = 0x0174); 0xFF = text-only input (preserve KeyMap!)
     if (macKeyCode < 128) {
-        keyMap_[macKeyCode >> 3] |= static_cast<uint8_t>(1u << (macKeyCode & 7));
-        mem_.writeBytes(lm::KeyMap, keyMap_.data(), 16);
+        setKeyMapBit(macKeyCode, true);
     }
     // Allow Cmd/Ctrl+C/X/V directly into focused HTML inputs inside native 68k MacWeb!
     if ((modifiers & 0x0100u) != 0 && web_.hasFocusedInput()) {
@@ -1525,7 +1531,8 @@ void Toolbox::postKeyDown(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers)
     }
     MacEvent ev;
     ev.what = keyDown;
-    ev.message = (static_cast<uint32_t>(macKeyCode) << 8) | ascii;
+    uint8_t evVk = (macKeyCode < 128) ? macKeyCode : 0u;
+    ev.message = (static_cast<uint32_t>(evVk) << 8) | ascii;
     ev.when = ticks_;
     ev.where = mousePos_;
     ev.modifiers = modifiers | (mouseBtnDown_ ? 0 : 0x0080u);
@@ -1534,12 +1541,12 @@ void Toolbox::postKeyDown(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers)
 
 void Toolbox::postKeyUp(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers) {
     if (macKeyCode < 128) {
-        keyMap_[macKeyCode >> 3] &= static_cast<uint8_t>(~(1u << (macKeyCode & 7)));
-        mem_.writeBytes(lm::KeyMap, keyMap_.data(), 16);
+        setKeyMapBit(macKeyCode, false);
     }
     MacEvent ev;
     ev.what = keyUp;
-    ev.message = (static_cast<uint32_t>(macKeyCode) << 8) | ascii;
+    uint8_t evVk = (macKeyCode < 128) ? macKeyCode : 0u;
+    ev.message = (static_cast<uint32_t>(evVk) << 8) | ascii;
     ev.when = ticks_;
     ev.where = mousePos_;
     ev.modifiers = modifiers | (mouseBtnDown_ ? 0 : 0x0080u);
@@ -8026,36 +8033,157 @@ bool Toolbox::handlePaletteDispatch() {
 bool Toolbox::handlePack3StdFile() {
     int16_t sel = static_cast<int16_t>(cpu_.pop16());
     uint32_t replyPtr = 0;
+    uint32_t origNamePtr = 0;
+    int16_t  numTypes = 0;
+    uint32_t typeListPtr = 0;
+    bool isPut = false;
+    bool isStd7 = false;
+
     switch (sel) {
         case 1: { // SFPutFile(where:4, prompt:4, origName:4, dlgHook:4, reply:4) = 20B
-            replyPtr = cpu_.pop32();
-            cpu_.a[7] += 16;
+            replyPtr    = cpu_.pop32();
+            cpu_.pop32(); // dlgHook
+            origNamePtr = cpu_.pop32();
+            cpu_.pop32(); // prompt
+            cpu_.pop32(); // where
+            isPut = true;
             break;
         }
         case 2: { // SFGetFile(where:4, prompt:4, fileFilter:4, numTypes:2, typeList:4, dlgHook:4, reply:4) = 26B
-            replyPtr = cpu_.pop32();
-            cpu_.a[7] += 22;
+            replyPtr    = cpu_.pop32();
+            cpu_.pop32(); // dlgHook
+            typeListPtr = cpu_.pop32();
+            numTypes    = static_cast<int16_t>(cpu_.pop16());
+            cpu_.pop32(); // fileFilter
+            cpu_.pop32(); // prompt
+            cpu_.pop32(); // where
             break;
         }
         case 3: { // SFPPutFile(where:4, prompt:4, origName:4, dlgHook:4, reply:4, dlgID:2, filterProc:4) = 26B
             cpu_.pop32(); // filterProc
             cpu_.pop16(); // dlgID
-            replyPtr = cpu_.pop32();
-            cpu_.a[7] += 16;
+            replyPtr    = cpu_.pop32();
+            cpu_.pop32(); // dlgHook
+            origNamePtr = cpu_.pop32();
+            cpu_.pop32(); // prompt
+            cpu_.pop32(); // where
+            isPut = true;
             break;
         }
         case 4: { // SFPGetFile(where:4, prompt:4, fileFilter:4, numTypes:2, typeList:4, dlgHook:4, reply:4, dlgID:2, filterProc:4) = 32B
             cpu_.pop32(); // filterProc
             cpu_.pop16(); // dlgID
-            replyPtr = cpu_.pop32();
-            cpu_.a[7] += 22;
+            replyPtr    = cpu_.pop32();
+            cpu_.pop32(); // dlgHook
+            typeListPtr = cpu_.pop32();
+            numTypes    = static_cast<int16_t>(cpu_.pop16());
+            cpu_.pop32(); // fileFilter
+            cpu_.pop32(); // prompt
+            cpu_.pop32(); // where
+            break;
+        }
+        case 5: { // StandardPutFile(prompt:4, defaultName:4, reply:4) = 12B
+            replyPtr    = cpu_.pop32();
+            origNamePtr = cpu_.pop32();
+            cpu_.pop32(); // prompt
+            isPut = true;
+            isStd7 = true;
+            break;
+        }
+        case 6: { // StandardGetFile(fileFilter:4, numTypes:2, typeList:4, reply:4) = 14B
+            replyPtr    = cpu_.pop32();
+            typeListPtr = cpu_.pop32();
+            numTypes    = static_cast<int16_t>(cpu_.pop16());
+            cpu_.pop32(); // fileFilter
+            isStd7 = true;
             break;
         }
         default:
             return false;
     }
-    if (replyPtr) {
-        mem_.write8(replyPtr + 0, 0); // reply.good = false (user cancelled)
+
+    if (!replyPtr) return true;
+    mem_.zeroBytes(replyPtr, isStd7 ? 88u : 74u);
+
+    if (isPut) {
+        std::string fname = origNamePtr ? mem_.readPString(origNamePtr) : "";
+        bool printable = !fname.empty();
+        for (unsigned char c : fname) {
+            if (c < 0x20u || c >= 0x7Fu || c == ':') { printable = false; break; }
+        }
+        if (!printable) {
+            fname = appName_.empty() ? "Saved Game" : (appName_ + " Save");
+            if (fname.size() > 31) fname.resize(31);
+        }
+        if (isStd7) {
+            bool replacing = (vfs_.resolveNode(MacVFS::DEFAULT_VREFNUM, MacVFS::PREFS_DIR_ID, fname) != nullptr);
+            mem_.write8(replyPtr + 0, 1);                      // sfGood = true
+            mem_.write8(replyPtr + 1, replacing ? 1 : 0);      // sfReplacing
+            mem_.write16(replyPtr + 6, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+            mem_.write32(replyPtr + 8, static_cast<uint32_t>(MacVFS::PREFS_DIR_ID));
+            mem_.writePString(replyPtr + 12, fname, 63);
+        } else {
+            mem_.write8(replyPtr + 0, 1);                      // good = true
+            mem_.write8(replyPtr + 1, 0);                      // copy = false
+            mem_.write32(replyPtr + 2, 0);                     // fType
+            mem_.write16(replyPtr + 6, static_cast<uint16_t>(MacVFS::PREFS_WD_REFNUM));
+            mem_.write16(replyPtr + 8, 0);                     // version
+            mem_.writePString(replyPtr + 10, fname, 63);       // fName
+        }
+        return true;
+    }
+
+    // GetFile: collect allowed 4CC fileTypes from typeList (if numTypes > 0)
+    std::vector<uint32_t> wantedTypes;
+    if (numTypes > 0 && typeListPtr) {
+        int lim = std::min<int>(numTypes, 16);
+        for (int i = 0; i < lim; ++i) {
+            wantedTypes.push_back(mem_.read32(typeListPtr + static_cast<uint32_t>(i * 4)));
+        }
+    }
+    auto typeMatches = [&](const MacVFS::VfsNode& n) -> bool {
+        if (wantedTypes.empty()) return true;
+        for (uint32_t t : wantedTypes) {
+            if (n.fileType == t) return true;
+        }
+        return false;
+    };
+
+    // Prefer user-owned saved files (in Preferences or App dir) that match typeList
+    const MacVFS::VfsNode* best = nullptr;
+    for (int32_t id = 100; id < 4096; ++id) {
+        const MacVFS::VfsNode* n = vfs_.findNodeById(id);
+        if (!n || n->isDir || n->id == vfs_.appNodeID()) continue;
+        if (!typeMatches(*n)) continue;
+        if (!best) {
+            best = n;
+        } else {
+            // Prefer user-created saved files and higher IDs (most recently saved)
+            if (n->userOwned && !best->userOwned) best = n;
+            else if (n->userOwned == best->userOwned && n->id > best->id) best = n;
+        }
+    }
+
+    if (best) {
+        if (isStd7) {
+            mem_.write8(replyPtr + 0, 1);                      // sfGood = true
+            mem_.write32(replyPtr + 2, best->fileType);        // sfType
+            mem_.write16(replyPtr + 6, static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM));
+            mem_.write32(replyPtr + 8, static_cast<uint32_t>(best->parentId));
+            mem_.writePString(replyPtr + 12, best->name, 63);
+        } else {
+            int16_t wd = (best->parentId == MacVFS::PREFS_DIR_ID) ? MacVFS::PREFS_WD_REFNUM
+                       : (best->parentId == vfs_.appDirID() ? MacVFS::APP_WD_REFNUM : MacVFS::PREFS_WD_REFNUM);
+            if (best->parentId != MacVFS::PREFS_DIR_ID && best->parentId != vfs_.appDirID()) {
+                vfs_.openWD(MacVFS::DEFAULT_VREFNUM, best->parentId, fourCC("STDF"), wd);
+            }
+            mem_.write8(replyPtr + 0, 1);                      // good = true
+            mem_.write8(replyPtr + 1, 0);
+            mem_.write32(replyPtr + 2, best->fileType);        // fType
+            mem_.write16(replyPtr + 6, static_cast<uint16_t>(wd));
+            mem_.write16(replyPtr + 8, 0);
+            mem_.writePString(replyPtr + 10, best->name, 63);
+        }
     }
     return true;
 }

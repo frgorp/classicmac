@@ -179,6 +179,17 @@ inline bool evalBranchCond(uint32_t bo, uint32_t bi, uint32_t cr, uint32_t& ctr)
     return ctrOk && condOk;
 }
 
+    constexpr std::array<uint8_t, 1024> makeOp31SlotTable() {
+        std::array<uint8_t, 1024> t{};
+        t[266] = 1;  t[10]  = 2;  t[138] = 3;  t[40]  = 4;  t[8]   = 5;  t[136] = 6;
+        t[202] = 7;  t[104] = 8;  t[235] = 9;  t[75]  = 10; t[11]  = 11; t[444] = 12;
+        t[28]  = 13; t[316] = 14; t[922] = 15; t[954] = 16; t[0]   = 17; t[32]  = 18;
+        t[24]  = 19; t[536] = 20; t[824] = 21; t[792] = 22; t[23]  = 23; t[151] = 24;
+        t[87]  = 25; t[215] = 26; t[279] = 27; t[343] = 28; t[407] = 29; t[339] = 30;
+        t[467] = 31;
+        return t;
+    }
+    constexpr std::array<uint8_t, 1024> kOp31Slot = makeOp31SlotTable();
 } // namespace
 
 const std::array<std::array<uint32_t, 32>, 32> PPCCPU::kMaskTable = buildMaskTable();
@@ -1526,19 +1537,20 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
     }
 
     // ---- Op 31: Extended Integer / Indexed Load-Store / SPR ----
+    // Dense O(1) 1 KB slot table -> single contiguous jump table (0..31) with zero binary search!
     PPC_CASE(31): {
         uint32_t xo = (insn >> 1) & 0x3FFu;
         uint32_t rD = (insn >> 21) & 31u;
         uint32_t rA = (insn >> 16) & 31u;
         uint32_t rB = (insn >> 11) & 31u;
-        switch (xo) {
-            case 266: { // add
+        switch (kOp31Slot[xo]) {
+            case 1: { // 266: add
                 uint32_t res = g[rA] + g[rB];
                 g[rD] = res;
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 10: { // addc (11.4% of Wolf3D 3D wall-scaler!)
+            case 2: { // 10: addc (11.4% of Wolf3D 3D wall-scaler!)
                 uint64_t sum = uint64_t(g[rA]) + uint64_t(g[rB]);
                 uint32_t res = static_cast<uint32_t>(sum);
                 g[rD] = res;
@@ -1546,7 +1558,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 138: { // adde (11.4% of Wolf3D 3D wall-scaler!)
+            case 3: { // 138: adde (11.4% of Wolf3D 3D wall-scaler!)
                 uint64_t sum = uint64_t(g[rA]) + uint64_t(g[rB]) + uint64_t((curXer >> 29) & 1u);
                 uint32_t res = static_cast<uint32_t>(sum);
                 g[rD] = res;
@@ -1554,13 +1566,13 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 40: { // subf (rB - rA)
+            case 4: { // 40: subf (rB - rA)
                 uint32_t res = g[rB] - g[rA];
                 g[rD] = res;
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 8: { // subfc
+            case 5: { // 8: subfc
                 uint64_t sum = uint64_t(~g[rA]) + uint64_t(g[rB]) + 1ULL;
                 uint32_t res = static_cast<uint32_t>(sum);
                 g[rD] = res;
@@ -1568,7 +1580,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 136: { // subfe
+            case 6: { // 136: subfe
                 uint64_t sum = uint64_t(~g[rA]) + uint64_t(g[rB]) + uint64_t((curXer >> 29) & 1u);
                 uint32_t res = static_cast<uint32_t>(sum);
                 g[rD] = res;
@@ -1576,7 +1588,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 202: { // addze
+            case 7: { // 202: addze
                 uint64_t sum = uint64_t(g[rA]) + uint64_t((curXer >> 29) & 1u);
                 uint32_t res = static_cast<uint32_t>(sum);
                 g[rD] = res;
@@ -1584,63 +1596,63 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 104: { // neg
+            case 8: { // 104: neg
                 uint32_t res = 0u - g[rA];
                 g[rD] = res;
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 235: { // mullw
+            case 9: { // 235: mullw
                 uint32_t res = static_cast<uint32_t>(static_cast<int32_t>(g[rA]) * static_cast<int32_t>(g[rB]));
                 g[rD] = res;
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 75: { // mulhw
+            case 10: { // 75: mulhw
                 int64_t p = int64_t(int32_t(g[rA])) * int64_t(int32_t(g[rB]));
                 uint32_t res = static_cast<uint32_t>(static_cast<uint64_t>(p) >> 32);
                 g[rD] = res;
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 11: { // mulhwu
+            case 11: { // 11: mulhwu
                 uint64_t p = uint64_t(g[rA]) * uint64_t(g[rB]);
                 uint32_t res = static_cast<uint32_t>(p >> 32);
                 g[rD] = res;
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 444: { // or (mr when rS == rB)
+            case 12: { // 444: or (mr when rS == rB)
                 uint32_t res = g[rD] | g[rB];
                 g[rA] = res;
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 28: { // and
+            case 13: { // 28: and
                 uint32_t res = g[rD] & g[rB];
                 g[rA] = res;
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 316: { // xor
+            case 14: { // 316: xor
                 uint32_t res = g[rD] ^ g[rB];
                 g[rA] = res;
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 922: { // extsh
+            case 15: { // 922: extsh
                 uint32_t res = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(g[rD])));
                 g[rA] = res;
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 954: { // extsb
+            case 16: { // 954: extsb
                 uint32_t res = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(g[rD])));
                 g[rA] = res;
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 0: { // cmp
+            case 17: { // 0: cmp
                 uint32_t crfD = (insn >> 23) & 7u;
                 int32_t a = static_cast<int32_t>(g[rA]);
                 int32_t b = static_cast<int32_t>(g[rB]);
@@ -1648,44 +1660,37 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 setCRFieldLocal(curCr, crfD, c | (curXer >> 31));
                 PPC_BREAK();
             }
-            case 32: { // cmpl
+            case 18: { // 32: cmpl
                 uint32_t crfD = (insn >> 23) & 7u;
                 uint32_t a = g[rA], b = g[rB];
                 uint32_t c = (a < b) ? 0x8u : ((a > b) ? 0x4u : 0x2u);
                 setCRFieldLocal(curCr, crfD, c | (curXer >> 31));
                 PPC_BREAK();
             }
-            case 24: { // slw
+            case 19: { // 24: slw
                 uint32_t sh = g[rB] & 0x3Fu;
                 uint32_t res = (sh < 32u) ? (g[rD] << sh) : 0u;
                 g[rA] = res;
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 536: { // srw
+            case 20: { // 536: srw
                 uint32_t sh = g[rB] & 0x3Fu;
                 uint32_t res = (sh < 32u) ? (g[rD] >> sh) : 0u;
                 g[rA] = res;
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 824: { // srawi
+            case 21: { // 824: srawi (branchless!)
                 int32_t s = static_cast<int32_t>(g[rD]);
-                uint32_t sh = rB;
-                uint32_t res;
-                bool ca = false;
-                if (sh == 0u) {
-                    res = g[rD];
-                } else {
-                    res = static_cast<uint32_t>(s >> sh);
-                    if (s < 0 && (g[rD] & ((1u << sh) - 1u)) != 0u) ca = true;
-                }
+                uint32_t res = static_cast<uint32_t>(s >> rB);
+                uint32_t mask = (1u << rB) - 1u;
                 g[rA] = res;
-                setXerCarry(curXer, ca);
+                setXerCarry(curXer, (s < 0) && ((g[rD] & mask) != 0u));
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 792: { // sraw
+            case 22: { // 792: sraw
                 int32_t s = static_cast<int32_t>(g[rD]);
                 uint32_t sh = g[rB] & 0x3Fu;
                 uint32_t res;
@@ -1704,42 +1709,42 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 if (insn & 1u) updateCR0(curCr, res, curXer);
                 PPC_BREAK();
             }
-            case 23: { // lwzx
+            case 23: { // 23: lwzx
                 uint32_t ea = (rA ? g[rA] : 0u) + g[rB];
                 g[rD] = fastRead32(ea);
                 PPC_BREAK();
             }
-            case 151: { // stwx
+            case 24: { // 151: stwx
                 uint32_t ea = (rA ? g[rA] : 0u) + g[rB];
                 fastWrite32(ea, g[rD]);
                 PPC_BREAK();
             }
-            case 87: { // lbzx
+            case 25: { // 87: lbzx
                 uint32_t ea = (rA ? g[rA] : 0u) + g[rB];
                 g[rD] = fastRead8(ea);
                 PPC_BREAK();
             }
-            case 215: { // stbx
+            case 26: { // 215: stbx
                 uint32_t ea = (rA ? g[rA] : 0u) + g[rB];
                 fastWrite8(ea, static_cast<uint8_t>(g[rD]));
                 PPC_BREAK();
             }
-            case 279: { // lhzx
+            case 27: { // 279: lhzx
                 uint32_t ea = (rA ? g[rA] : 0u) + g[rB];
                 g[rD] = fastRead16(ea);
                 PPC_BREAK();
             }
-            case 343: { // lhax
+            case 28: { // 343: lhax
                 uint32_t ea = (rA ? g[rA] : 0u) + g[rB];
                 g[rD] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(fastRead16(ea))));
                 PPC_BREAK();
             }
-            case 407: { // sthx
+            case 29: { // 407: sthx
                 uint32_t ea = (rA ? g[rA] : 0u) + g[rB];
                 fastWrite16(ea, static_cast<uint16_t>(g[rD]));
                 PPC_BREAK();
             }
-            case 339: { // mfspr (fast path for LR/CTR/XER)
+            case 30: { // 339: mfspr (fast path for LR/CTR/XER)
                 uint32_t spr = rA | (rB << 5);
                 if (spr == 8u)      g[rD] = curLr;
                 else if (spr == 9u) g[rD] = curCtr;
@@ -1750,7 +1755,7 @@ uint32_t PPCCPU::runLoop(uint32_t maxCycles, uint32_t stopPc) {
                 }
                 PPC_BREAK();
             }
-            case 467: { // mtspr (fast path for LR/CTR/XER)
+            case 31: { // 467: mtspr (fast path for LR/CTR/XER)
                 uint32_t spr = rA | (rB << 5);
                 if (spr == 8u)      curLr  = g[rD];
                 else if (spr == 9u) curCtr = g[rD];

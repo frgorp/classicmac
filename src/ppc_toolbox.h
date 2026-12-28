@@ -155,6 +155,11 @@ public:
     void postMouseMove(int x, int y, bool buttonDown);
     void postKeyDown(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers = 0);
     void postKeyUp(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers = 0);
+    // Directly update a Mac ADB virtual keycode bit (0x00..0x7F) in lm::KeyMap without queuing keyDown/keyUp
+    void setKeyMapBit(uint8_t macVk, bool down);
+
+    // Optional host directory for persisting MacVFS Preferences/saved files (empty = purely in-memory)
+    void setVfsPersistDir(const std::string& dir) { vfs_.setHostPersistDir(dir); }
 
     // Direct dispatch entry point (installed on PPCCPU::setImportHandler)
     void handleImportCall(uint32_t stubId);

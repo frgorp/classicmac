@@ -1,67 +1,93 @@
+export PATH := $(HOME)/.local/bin:$(HOME)/.local/cross/bin:$(PATH)
+
+CMAKE              ?= cmake
+CTEST              ?= ctest
 BUILD_LINUX        ?= build-linux
 BUILD_WIN64        ?= build-win64
 BUILD_MACWEB_LINUX ?= build-macweb-linux
 BUILD_MACWEB_PROXY ?= build-macweb-proxy
 BUILD_MACWEB_WIN64 ?= build-macweb-win64
 BUILD_MACWEB_PPC   ?= build-macweb-ppc
+BUILD_MACWEB_M68K  ?= build-macweb-m68k-linux
+BUILD_MACWEB_PPCL  ?= build-macweb-ppc-linux
 MACWEB_PROXY_URL   ?= http://127.0.0.1:8080
 MACWEB_MODE        ?= STANDALONE
 MACWEB_WIDGETS     ?= TOOLBOX_EMU
 JOBS               ?= $(shell nproc 2>/dev/null || echo 4)
 
-.PHONY: all linux win64 macweb-linux macweb-proxy macweb-win64 macweb-ppc test clean
+.PHONY: all linux win64 macweb-linux macweb-proxy macweb-win64 macweb-ppc \
+        macweb-m68k-linux macweb-ppc-linux test check-all clean
 
 all: linux win64
 
 linux:
-	cmake -S . -B $(BUILD_LINUX) -DCMAKE_BUILD_TYPE=Release \
+	$(CMAKE) -S . -B $(BUILD_LINUX) -DCMAKE_BUILD_TYPE=Release \
 		-DMACWEB_NETWORK_MODE=$(MACWEB_MODE) -DMACWEB_WIDGET_BACKEND=$(MACWEB_WIDGETS)
-	cmake --build $(BUILD_LINUX) -j$(JOBS)
+	$(CMAKE) --build $(BUILD_LINUX) -j$(JOBS)
 	@ls -lh $(BUILD_LINUX)/classicmac
 
 win64:
-	cmake -S . -B $(BUILD_WIN64) -DCMAKE_BUILD_TYPE=Release \
+	$(CMAKE) -S . -B $(BUILD_WIN64) -DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-mingw64.cmake \
 		-DMACWEB_NETWORK_MODE=$(MACWEB_MODE) -DMACWEB_WIDGET_BACKEND=$(MACWEB_WIDGETS)
-	cmake --build $(BUILD_WIN64) -j$(JOBS)
+	$(CMAKE) --build $(BUILD_WIN64) -j$(JOBS)
 	@ls -lh $(BUILD_WIN64)/classicmac.exe
 
 # Standalone MacWeb browser (Mode 3: Standalone Direct TLS by default)
 macweb-linux:
-	cmake -S browser -B $(BUILD_MACWEB_LINUX) -DCMAKE_BUILD_TYPE=Release \
+	$(CMAKE) -S browser -B $(BUILD_MACWEB_LINUX) -DCMAKE_BUILD_TYPE=Release \
 		-DMACWEB_NETWORK_MODE=STANDALONE -DMACWEB_WIDGET_BACKEND=$(MACWEB_WIDGETS)
-	cmake --build $(BUILD_MACWEB_LINUX) -j$(JOBS)
+	$(CMAKE) --build $(BUILD_MACWEB_LINUX) -j$(JOBS)
 	@ls -lh $(BUILD_MACWEB_LINUX)/macweb
 	@$(BUILD_MACWEB_LINUX)/macweb --version
 
 # Standalone MacWeb browser configured for Mode 1 (Companion Proxy)
 macweb-proxy:
-	cmake -S browser -B $(BUILD_MACWEB_PROXY) -DCMAKE_BUILD_TYPE=Release \
+	$(CMAKE) -S browser -B $(BUILD_MACWEB_PROXY) -DCMAKE_BUILD_TYPE=Release \
 		-DMACWEB_NETWORK_MODE=PROXY -DMACWEB_PROXY_URL="$(MACWEB_PROXY_URL)" \
 		-DMACWEB_WIDGET_BACKEND=$(MACWEB_WIDGETS)
-	cmake --build $(BUILD_MACWEB_PROXY) -j$(JOBS)
+	$(CMAKE) --build $(BUILD_MACWEB_PROXY) -j$(JOBS)
 	@ls -lh $(BUILD_MACWEB_PROXY)/macweb
 	@$(BUILD_MACWEB_PROXY)/macweb --version
 
 # Standalone MacWeb Windows x64 static cross-compile
 macweb-win64:
-	cmake -S browser -B $(BUILD_MACWEB_WIN64) -DCMAKE_BUILD_TYPE=Release \
+	$(CMAKE) -S browser -B $(BUILD_MACWEB_WIN64) -DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-mingw64.cmake \
 		-DMACWEB_NETWORK_MODE=$(MACWEB_MODE) -DMACWEB_PROXY_URL="$(MACWEB_PROXY_URL)" \
 		-DMACWEB_WIDGET_BACKEND=$(MACWEB_WIDGETS)
-	cmake --build $(BUILD_MACWEB_WIN64) -j$(JOBS)
+	$(CMAKE) --build $(BUILD_MACWEB_WIN64) -j$(JOBS)
 	@ls -lh $(BUILD_MACWEB_WIN64)/macweb.exe
 
 # Standalone MacWeb PowerPC Classic Mac OS 7.5.5 - 9.2.2 (requires Retro68 PPC toolchain)
 macweb-ppc:
-	cmake -S browser -B $(BUILD_MACWEB_PPC) -DCMAKE_BUILD_TYPE=Release \
+	$(CMAKE) -S browser -B $(BUILD_MACWEB_PPC) -DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-ppc-retro68.cmake \
 		-DMACWEB_NETWORK_MODE=$(MACWEB_MODE) -DMACWEB_PROXY_URL="$(MACWEB_PROXY_URL)"
-	cmake --build $(BUILD_MACWEB_PPC) -j$(JOBS)
+	$(CMAKE) --build $(BUILD_MACWEB_PPC) -j$(JOBS)
+
+# Standalone MacWeb Motorola m68k (68020 big-endian Linux cross-compile)
+macweb-m68k-linux:
+	$(CMAKE) -S browser -B $(BUILD_MACWEB_M68K) -DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-m68k-linux.cmake \
+		-DMACWEB_NETWORK_MODE=PROXY -DMACWEB_PROXY_URL="$(MACWEB_PROXY_URL)"
+	$(CMAKE) --build $(BUILD_MACWEB_M68K) -j$(JOBS)
+	@file $(BUILD_MACWEB_M68K)/macweb
+
+# Standalone MacWeb PowerPC 32-bit big-endian Linux cross-compile
+macweb-ppc-linux:
+	$(CMAKE) -S browser -B $(BUILD_MACWEB_PPCL) -DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/cmake/toolchain-ppc-linux.cmake \
+		-DMACWEB_NETWORK_MODE=PROXY -DMACWEB_PROXY_URL="$(MACWEB_PROXY_URL)"
+	$(CMAKE) --build $(BUILD_MACWEB_PPCL) -j$(JOBS)
+	@file $(BUILD_MACWEB_PPCL)/macweb
 
 test: linux
-	ctest --test-dir $(BUILD_LINUX) --output-on-failure
+	$(CTEST) --test-dir $(BUILD_LINUX) --output-on-failure
+
+# Full multi-platform release verification matrix (Linux x64, Win64, m68k BE, PowerPC BE + tests)
+check-all: test macweb-linux macweb-proxy win64 macweb-win64 macweb-m68k-linux macweb-ppc-linux
 
 clean:
 	rm -rf $(BUILD_LINUX) $(BUILD_WIN64) $(BUILD_MACWEB_LINUX) $(BUILD_MACWEB_PROXY) \
-		$(BUILD_MACWEB_WIN64) $(BUILD_MACWEB_PPC) build
+		$(BUILD_MACWEB_WIN64) $(BUILD_MACWEB_PPC) $(BUILD_MACWEB_M68K) $(BUILD_MACWEB_PPCL) build

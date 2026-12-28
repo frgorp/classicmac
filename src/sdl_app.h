@@ -8,6 +8,7 @@
 #include "mac_audio.h"
 #include "shader_pipeline.h"
 #include "emulator_config.h"
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -15,6 +16,163 @@
 struct SDL_Window;
 
 namespace mac {
+
+// Map SDL2 / USB HID scancode (SDL_SCANCODE_*) to authentic Classic Macintosh ADB virtual keycode
+// (0x00..0x7E, matching Inside Macintosh / HIToolbox/Events.h kVK_* for GetKeys() KeyMap).
+// Returns -1 if unmapped.
+inline int sdlScancodeToMacKeyCode(int sc) {
+    switch (sc) {
+        // Letters A..Z (USB HID 4..29 -> Apple ADB)
+        case 4:  return 0x00; // A
+        case 5:  return 0x0B; // B
+        case 6:  return 0x08; // C
+        case 7:  return 0x02; // D
+        case 8:  return 0x0E; // E
+        case 9:  return 0x03; // F
+        case 10: return 0x05; // G
+        case 11: return 0x04; // H
+        case 12: return 0x22; // I
+        case 13: return 0x26; // J
+        case 14: return 0x28; // K
+        case 15: return 0x25; // L
+        case 16: return 0x2E; // M
+        case 17: return 0x2D; // N
+        case 18: return 0x1F; // O
+        case 19: return 0x23; // P
+        case 20: return 0x0C; // Q
+        case 21: return 0x0F; // R
+        case 22: return 0x01; // S
+        case 23: return 0x11; // T
+        case 24: return 0x20; // U
+        case 25: return 0x09; // V
+        case 26: return 0x0D; // W
+        case 27: return 0x07; // X
+        case 28: return 0x10; // Y
+        case 29: return 0x06; // Z
+
+        // Top-row digits 1..9, 0 (USB HID 30..39)
+        case 30: return 0x12; // 1
+        case 31: return 0x13; // 2
+        case 32: return 0x14; // 3
+        case 33: return 0x15; // 4
+        case 34: return 0x17; // 5
+        case 35: return 0x16; // 6
+        case 36: return 0x1A; // 7
+        case 37: return 0x1C; // 8
+        case 38: return 0x19; // 9
+        case 39: return 0x1D; // 0
+
+        // Control & punctuation (USB HID 40..57)
+        case 40: return 0x24; // Return
+        case 41: return 0x35; // Escape
+        case 42: return 0x33; // Backspace (Mac Delete)
+        case 43: return 0x30; // Tab
+        case 44: return 0x31; // Space
+        case 45: return 0x1B; // -
+        case 46: return 0x18; // =
+        case 47: return 0x21; // [
+        case 48: return 0x1E; // ]
+        case 49: return 0x2A; // Backslash
+        case 51: return 0x29; // ;
+        case 52: return 0x27; // '
+        case 53: return 0x32; // `
+        case 54: return 0x2B; // ,
+        case 55: return 0x2F; // .
+        case 56: return 0x2C; // /
+        case 57: return 0x39; // Caps Lock
+
+        // Function keys F1..F12 (USB HID 58..69)
+        case 58: return 0x7A; // F1
+        case 59: return 0x78; // F2
+        case 60: return 0x63; // F3
+        case 61: return 0x76; // F4
+        case 62: return 0x60; // F5
+        case 63: return 0x61; // F6
+        case 64: return 0x62; // F7
+        case 65: return 0x64; // F8
+        case 66: return 0x65; // F9
+        case 67: return 0x6D; // F10
+        case 68: return 0x67; // F11
+        case 69: return 0x6F; // F12
+
+        // Navigation & arrow keys (USB HID 73..82)
+        case 73: return 0x72; // Insert / Help
+        case 74: return 0x73; // Home
+        case 75: return 0x74; // Page Up
+        case 76: return 0x75; // Forward Delete
+        case 77: return 0x77; // End
+        case 78: return 0x79; // Page Down
+        case 79: return 0x7C; // Right Arrow
+        case 80: return 0x7B; // Left Arrow
+        case 81: return 0x7D; // Down Arrow
+        case 82: return 0x7E; // Up Arrow
+
+        // Numeric keypad (USB HID 83..103)
+        case 83: return 0x47; // NumLock / Clear
+        case 84: return 0x4B; // KP /
+        case 85: return 0x43; // KP *
+        case 86: return 0x4E; // KP -
+        case 87: return 0x45; // KP +
+        case 88: return 0x4C; // KP Enter
+        case 89: return 0x53; // KP 1
+        case 90: return 0x54; // KP 2
+        case 91: return 0x55; // KP 3
+        case 92: return 0x56; // KP 4
+        case 93: return 0x57; // KP 5
+        case 94: return 0x58; // KP 6
+        case 95: return 0x59; // KP 7
+        case 96: return 0x5B; // KP 8
+        case 97: return 0x5C; // KP 9
+        case 98: return 0x52; // KP 0
+        case 99: return 0x41; // KP .
+        case 103: return 0x51; // KP =
+
+        // Modifiers (both left & right map to standard Classic Mac ADB Shift/Option/Control/Command)
+        case 224: case 228: return 0x3B; // Control
+        case 225: case 229: return 0x38; // Shift
+        case 226: case 230: return 0x3A; // Option (Alt)
+        case 227: case 231: return 0x37; // Command (GUI)
+        default: return -1;
+    }
+}
+
+// Fallback ASCII -> Apple ADB virtual keycode for text-input events (returns 0xFF if unmapped
+// so KeyMap bit 0 ['A'] is never spuriously set!).
+inline uint8_t asciiToMacKeyCode(uint8_t ch) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<uint8_t>(ch - 'A' + 'a');
+    if (ch >= 'a' && ch <= 'z') {
+        static constexpr uint8_t kLetterVk[26] = {
+            0x00, 0x0B, 0x08, 0x02, 0x0E, 0x03, 0x05, 0x04, 0x22, 0x26, 0x28, 0x25, 0x2E,
+            0x2D, 0x1F, 0x23, 0x0C, 0x0F, 0x01, 0x11, 0x20, 0x09, 0x0D, 0x07, 0x10, 0x06
+        };
+        return kLetterVk[ch - 'a'];
+    }
+    if (ch >= '0' && ch <= '9') {
+        static constexpr uint8_t kDigitVk[10] = {
+            0x1D, 0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1A, 0x1C, 0x19
+        };
+        return kDigitVk[ch - '0'];
+    }
+    switch (ch) {
+        case ' ':  return 0x31;
+        case '\r': case '\n': return 0x24;
+        case '\t': return 0x30;
+        case 8:    return 0x33;
+        case 27:   return 0x35;
+        case '-':  case '_': return 0x1B;
+        case '=':  case '+': return 0x18;
+        case '[':  case '{': return 0x21;
+        case ']':  case '}': return 0x1E;
+        case '\\': case '|': return 0x2A;
+        case ';':  case ':': return 0x29;
+        case '\'': case '"': return 0x27;
+        case '`':  case '~': return 0x32;
+        case ',':  case '<': return 0x2B;
+        case '.':  case '>': return 0x2F;
+        case '/':  case '?': return 0x2C;
+        default:   return 0xFF;
+    }
+}
 
 enum class PhosphorMode {
     ClassicCRT = 0, // Subtle cool P4 white phosphor
@@ -84,6 +242,8 @@ private:
     bool cpuPaused_ = false;
     bool hostCursorHidden_ = false;
     bool macMouseCaptured_ = false;
+    std::array<bool, 128> heldMacKeys_{};
+    int lastKeyDownMacVk_ = -1;
 
     // Display / OpenGL state
     int scale_ = 2;

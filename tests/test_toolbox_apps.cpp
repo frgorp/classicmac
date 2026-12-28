@@ -7,6 +7,7 @@
 #include "mac_audio.h"
 #include "m68k_asm.h"
 #include <cmath>
+#include <filesystem>
 #include <vector>
 
 namespace mac {
@@ -475,6 +476,135 @@ TEST(ToolboxAppsTest, MixedMode68kBridgePascalCAndRegisterConventions) {
     uint32_t rInfo = 2u | (3u << 4) | (0u << 6) | (((4u << 2) | 3u) << 11) | (((1u << 2) | 3u) << 16);
     uint32_t rArgs[2] = {0x12000u, 0x345u};
     EXPECT_EQ(tb.call68kMixedMode(rProc, rInfo, rArgs, 2), 0x12345u);
+}
+
+TEST(ToolboxAppsTest, KeyMapBitVfsPersistenceAndStandardFileRoundTrip) {
+    // Verifies Wave 4 MacDesktop::setKeyMapBit (without spurious events), stepDebugCPU,
+    // and Pack3 SFPutFile/SFGetFile round-trip persistence across a full emulator restart!
+    namespace fs = std::filesystem;
+    fs::path tmpDir = fs::temp_directory_path() / "classicmac_wave4_vfs_test";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+
+    // Build a tiny 68k app: if D6 == 0, saves 4 bytes via SFPutFile + _Create + _Open + _Write + _Close;
+    // on second run, loads via SFGetFile + _Open + _Read + _Close into D5!
+    auto makeCode = [&](bool doSave) {
+        std::vector<uint8_t> code;
+        auto emit16 = [&](uint16_t w) {
+            code.push_back(static_cast<uint8_t>((w >> 8) & 0xFF));
+            code.push_back(static_cast<uint8_t>(w & 0xFF));
+        };
+        if (doSave) {
+            // Prepare origName "ParkSave" at A5-300
+            emit16(0x45ED); emit16(0xFED4);                             // LEA -300(A5), A2
+            emit16(0x357C); emit16(0x0850); emit16(0);                  // len=8, 'P'
+            emit16(0x357C); emit16(0x6172); emit16(2);                  // "ar"
+            emit16(0x357C); emit16(0x6B53); emit16(4);                  // "kS"
+            emit16(0x357C); emit16(0x6176); emit16(6);                  // "av"
+            emit16(0x157C); emit16(0x0065); emit16(8);                  // 'e'
+            // SFPutFile(where=0, prompt=0, origName=A2, dlgHook=0, reply=A5-200) -> Pack3 sel=1
+            emit16(0x42A7);                                             // where
+            emit16(0x42A7);                                             // prompt
+            emit16(0x2F0A);                                             // origName = A2
+            emit16(0x42A7);                                             // dlgHook
+            emit16(0x486D); emit16(0xFF38);                             // PEA -200(A5) (reply)
+            emit16(0x3F3C); emit16(0x0001);                             // sel = 1 (SFPutFile)
+            emit16(0xA9EA);                                             // _Pack3
+            // Build ParamBlock at A5-400 using reply.vRefNum(+6) and &reply.fName(+10)
+            emit16(0x41ED); emit16(0xFE70);                             // LEA -400(A5), A0
+            emit16(0x47ED); emit16(0xFF42);                             // LEA -190(A5), A3 (&reply.fName)
+            emit16(0x214B); emit16(18);                                 // ioNamePtr = A3
+            emit16(0x316D); emit16(0xFF3E); emit16(22);                 // ioVRefNum = reply.vRefNum (-194(A5))
+            emit16(0xA008);                                             // _Create
+            emit16(0x117C); emit16(0x0003); emit16(27);                 // ioPermssn = fsRdWrPerm
+            emit16(0xA000);                                             // _Open
+            // Write magic 0xCAFEBABE from A5-100
+            emit16(0x2B7C); emit16(0xCAFE); emit16(0xBABE); emit16(0xFF9C);
+            emit16(0x49ED); emit16(0xFF9C);                             // LEA -100(A5), A4
+            emit16(0x214C); emit16(32);                                 // ioBuffer = A4
+            emit16(0x217C); emit16(0x0000); emit16(0x0004); emit16(36); // ioReqCount = 4
+            emit16(0xA003);                                             // _Write
+            emit16(0xA001);                                             // _Close
+            emit16(0xA9F4);                                             // _ExitToShell
+        } else {
+            // SFGetFile(where=0, prompt=0, filter=0, numTypes=-1, typeList=0, dlgHook=0, reply=A5-200) -> sel=2
+            emit16(0x42A7);                                             // where
+            emit16(0x42A7);                                             // prompt
+            emit16(0x42A7);                                             // filter
+            emit16(0x3F3C); emit16(0xFFFF);                             // numTypes = -1 (any file)
+            emit16(0x42A7);                                             // typeList
+            emit16(0x42A7);                                             // dlgHook
+            emit16(0x486D); emit16(0xFF38);                             // PEA -200(A5) (reply)
+            emit16(0x3F3C); emit16(0x0002);                             // sel = 2 (SFGetFile)
+            emit16(0xA9EA);                                             // _Pack3
+            emit16(0x41ED); emit16(0xFE70);                             // LEA -400(A5), A0
+            emit16(0x47ED); emit16(0xFF42);                             // LEA -190(A5), A3 (&reply.fName)
+            emit16(0x214B); emit16(18);                                 // ioNamePtr = A3
+            emit16(0x316D); emit16(0xFF3E); emit16(22);                 // ioVRefNum = reply.vRefNum
+            emit16(0x117C); emit16(0x0001); emit16(27);                 // ioPermssn = fsRdPerm
+            emit16(0xA000);                                             // _Open
+            emit16(0x49ED); emit16(0xFF9C);                             // LEA -100(A5), A4
+            emit16(0x214C); emit16(32);                                 // ioBuffer = A4
+            emit16(0x217C); emit16(0x0000); emit16(0x0004); emit16(36); // ioReqCount = 4
+            emit16(0xA002);                                             // _Read
+            emit16(0xA001);                                             // _Close
+            emit16(0x2A2D); emit16(0xFF9C);                             // MOVE.L -100(A5), D5
+            emit16(0xA9F4);                                             // _ExitToShell
+        }
+        ResourceFork rf = makeMinimal68kApp(code);
+        std::vector<uint8_t> code0 = {
+            0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x04, 0x00,
+            0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x20,
+            0x00, 0x00, 0x3F, 0x3C, 0x00, 0x01, 0xA9, 0xF0
+        };
+        rf.addResource(fourCC("CODE"), 0, code0);
+        return rf;
+    };
+
+    // Session 1: Save file + verify setKeyMapBit + stepDebugCPU
+    {
+        Memory mem; M68kCPU cpu(mem); QuickDraw qd(mem);
+        Toolbox tb(mem, cpu, qd); MacDesktop desktop(mem, cpu, qd, tb);
+        desktop.setVfsPersistDir(tmpDir.string());
+        desktop.reset(true);
+        ResourceFork rf = makeCode(true);
+        std::string err;
+        ASSERT_TRUE(tb.launchApplication("SaveApp", rf, err)) << err;
+
+        // Verify setKeyMapBit sets exact Apple ADB KeyMap bits without corrupting bit 0 ('A')
+        desktop.setKeyMapBit(0x7E, true);  // Up arrow
+        desktop.setKeyMapBit(0x31, true);  // Spacebar
+        EXPECT_NE(mem.read8(lm::KeyMap + (0x7E >> 3)) & (1u << (0x7E & 7)), 0u);
+        EXPECT_NE(mem.read8(lm::KeyMap + (0x31 >> 3)) & (1u << (0x31 & 7)), 0u);
+        EXPECT_EQ(mem.read8(lm::KeyMap) & 1u, 0u); // 'A' (0x00) untouched!
+        desktop.onKeyDown('z', 0xFF, false, false); // text-only sentinel must NOT set bit 0
+        EXPECT_EQ(mem.read8(lm::KeyMap) & 1u, 0u);
+        desktop.setKeyMapBit(0x7E, false);
+        EXPECT_EQ(mem.read8(lm::KeyMap + (0x7E >> 3)) & (1u << (0x7E & 7)), 0u);
+
+        // Step 2 instructions via MacDesktop::stepDebugCPU, then finish saving
+        uint64_t beforeIns = cpu.totalInstructions;
+        desktop.stepDebugCPU(2);
+        EXPECT_GT(cpu.totalInstructions, beforeIns);
+        for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(10000);
+        EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    }
+
+    // Session 2: Brand-new emulator instance pointing at same persistDir reloads 0xCAFEBABE via SFGetFile!
+    {
+        Memory mem; M68kCPU cpu(mem); QuickDraw qd(mem);
+        Toolbox tb(mem, cpu, qd); MacDesktop desktop(mem, cpu, qd, tb);
+        desktop.setVfsPersistDir(tmpDir.string());
+        desktop.reset(true);
+        ResourceFork rf = makeCode(false);
+        std::string err;
+        ASSERT_TRUE(tb.launchApplication("LoadApp", rf, err)) << err;
+        for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(10000);
+        EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+        EXPECT_EQ(cpu.d[5], 0xCAFEBABEu);
+    }
+
+    fs::remove_all(tmpDir, ec);
 }
 
 } // namespace

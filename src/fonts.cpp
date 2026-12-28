@@ -1194,6 +1194,8 @@ struct LoadedFace {
     int descent = 0;
     int lineGap = 0;
     bool loaded = false;
+    bool hasKern = false;
+    std::array<int, 128> asciiGlyph{};
 
     bool loadFromFile(const char* path) {
         FILE* f = std::fopen(path, "rb");
@@ -1218,6 +1220,10 @@ struct LoadedFace {
             return false;
         }
         stbtt_GetFontVMetrics(&info, &ascent, &descent, &lineGap);
+        hasKern = (info.kern != 0 || info.gpos != 0);
+        for (int c = 0; c < 128; ++c) {
+            asciiGlyph[c] = (c >= 32) ? stbtt_FindGlyphIndex(&info, c) : 0;
+        }
         loaded = true;
         return true;
     }
@@ -1228,8 +1234,16 @@ struct CachedGlyph {
     int height = 0;
     int xoff = 0;
     int yoff = 0;
+    int glyphIdx = 0;
     float advance = 0.0f;
-    std::vector<uint8_t> alpha;
+    std::vector<uint8_t> alpha; // Pre-gamma-corrected alpha coverage!
+};
+
+struct AsciiFontPage {
+    int faceSlot = 0;
+    float scale = 1.0f;
+    std::array<CachedGlyph, 128> glyphs;
+    std::array<uint8_t, 128> ready{};
 };
 
 struct GlyphKey {
@@ -1263,6 +1277,9 @@ static constexpr int kTotalSlots    = kNumFamilies * kNumVariants + 2;
 struct TrueTypeState {
     std::array<LoadedFace, kTotalSlots> faces;
     std::unordered_map<GlyphKey, CachedGlyph, GlyphKeyHash> cache;
+    std::unordered_map<uint32_t, std::unique_ptr<AsciiFontPage>> asciiPages;
+    uint32_t lastAsciiPageKey = 0xFFFFFFFFu;
+    AsciiFontPage* lastAsciiPage = nullptr;
     std::array<uint8_t, 256> gammaLut{};
     bool anyLoaded = false;
 
@@ -1467,19 +1484,8 @@ struct TrueTypeState {
         return primarySlot;
     }
 
-    const CachedGlyph& getGlyph(int faceSlot, int glyphIdx, float sizePx, uint32_t cp) {
-        float clampedSz = std::clamp(sizePx, 6.0f, 144.0f);
-        uint16_t sizeQ2 = static_cast<uint16_t>(std::lround(clampedSz * 4.0f));
-        GlyphKey key{static_cast<uint8_t>(faceSlot), sizeQ2, cp};
-        auto it = cache.find(key);
-        if (it != cache.end()) return it->second;
-
-        if (cache.size() > 16384) cache.clear();
-
-        CachedGlyph cg;
-        const LoadedFace& face = faces[faceSlot];
-        // Use MappingForEmToPixels so CSS font-size (16px) matches Chromium's exact em-square height!
-        float scale = stbtt_ScaleForMappingEmToPixels(&face.info, clampedSz);
+    void rasterizeInto(const LoadedFace& face, int glyphIdx, float scale, CachedGlyph& cg) const {
+        cg.glyphIdx = glyphIdx;
         int adv = 0, lsb = 0;
         stbtt_GetGlyphHMetrics(&face.info, glyphIdx, &adv, &lsb);
         cg.advance = static_cast<float>(adv) * scale;
@@ -1495,7 +1501,62 @@ struct TrueTypeState {
             cg.yoff = y0;
             cg.alpha.resize(static_cast<size_t>(w * h));
             stbtt_MakeGlyphBitmap(&face.info, cg.alpha.data(), w, h, w, scale, scale, glyphIdx);
+            // Pre-bake gamma curve once at rasterization time so drawText hot loop has 0 LUT lookups!
+            for (uint8_t& px : cg.alpha) {
+                if (px != 0) px = gammaLut[px];
+            }
         }
+    }
+
+    AsciiFontPage* getAsciiPage(int faceSlot, float sizePx) {
+        float clampedSz = std::clamp(sizePx, 6.0f, 144.0f);
+        uint16_t sizeQ2 = static_cast<uint16_t>(clampedSz * 4.0f + 0.5f);
+        uint32_t pageKey = (static_cast<uint32_t>(faceSlot) << 16) | sizeQ2;
+        if (pageKey == lastAsciiPageKey && lastAsciiPage) return lastAsciiPage;
+        auto it = asciiPages.find(pageKey);
+        if (it != asciiPages.end()) {
+            lastAsciiPageKey = pageKey;
+            lastAsciiPage = it->second.get();
+            return lastAsciiPage;
+        }
+        if (asciiPages.size() > 192) {
+            asciiPages.clear();
+            lastAsciiPageKey = 0xFFFFFFFFu;
+            lastAsciiPage = nullptr;
+        }
+        auto pg = std::make_unique<AsciiFontPage>();
+        pg->faceSlot = faceSlot;
+        pg->scale = stbtt_ScaleForMappingEmToPixels(&faces[faceSlot].info, clampedSz);
+        AsciiFontPage* raw = pg.get();
+        asciiPages.emplace(pageKey, std::move(pg));
+        lastAsciiPageKey = pageKey;
+        lastAsciiPage = raw;
+        return raw;
+    }
+
+    const CachedGlyph& getAsciiGlyph(AsciiFontPage* page, uint8_t ch) const {
+        if (!page->ready[ch]) {
+            const LoadedFace& face = faces[page->faceSlot];
+            int gidx = face.asciiGlyph[ch];
+            rasterizeInto(face, gidx, page->scale, page->glyphs[ch]);
+            page->ready[ch] = 1;
+        }
+        return page->glyphs[ch];
+    }
+
+    const CachedGlyph& getGlyph(int faceSlot, int glyphIdx, float sizePx, uint32_t cp) {
+        float clampedSz = std::clamp(sizePx, 6.0f, 144.0f);
+        uint16_t sizeQ2 = static_cast<uint16_t>(std::lround(clampedSz * 4.0f));
+        GlyphKey key{static_cast<uint8_t>(faceSlot), sizeQ2, cp};
+        auto it = cache.find(key);
+        if (it != cache.end()) return it->second;
+
+        if (cache.size() > 16384) cache.clear();
+
+        CachedGlyph cg;
+        const LoadedFace& face = faces[faceSlot];
+        float scale = stbtt_ScaleForMappingEmToPixels(&face.info, clampedSz);
+        rasterizeInto(face, glyphIdx, scale, cg);
 
         auto res = cache.emplace(key, std::move(cg));
         return res.first->second;
@@ -1574,12 +1635,27 @@ float TrueTypeFonts::measureText(const TTFontSpec& spec, const char* utf8, size_
         return static_cast<float>(BitmapFonts::stringWidth(fid, std::string(utf8, len), style));
     }
     float sz = std::clamp(spec.sizePx, 6.0f, 144.0f);
-    float primaryScale = stbtt_ScaleForMappingEmToPixels(&st.faces[primary].info, sz);
+    AsciiFontPage* asciiPage = st.getAsciiPage(primary, sz);
+    const LoadedFace& primaryFace = st.faces[primary];
+    float primaryScale = asciiPage->scale;
     float total = 0.0f;
     int prevGlyph = 0;
     int prevSlot = -1;
     size_t i = 0;
     while (i < len) {
+        unsigned char raw = static_cast<unsigned char>(utf8[i]);
+        if (raw < 0x80u) {
+            ++i;
+            if (raw < 32u) continue;
+            const CachedGlyph& cg = st.getAsciiGlyph(asciiPage, raw);
+            if (primaryFace.hasKern && prevGlyph != 0 && prevSlot == primary && cg.glyphIdx != 0) {
+                total += static_cast<float>(stbtt_GetGlyphKernAdvance(&primaryFace.info, prevGlyph, cg.glyphIdx)) * primaryScale;
+            }
+            total += cg.advance;
+            prevGlyph = cg.glyphIdx;
+            prevSlot = primary;
+            continue;
+        }
         uint32_t cp = nextUtf8(utf8, len, i);
         if (cp == 0 || cp == '\r' || cp == '\n') continue;
         if (cp == 0x00A0u) cp = ' '; // Non-breaking space
@@ -1587,7 +1663,7 @@ float TrueTypeFonts::measureText(const TTFontSpec& spec, const char* utf8, size_
         int gidx = 0;
         int slot = st.resolveFaceForCodepoint(primary, cp, gidx);
         if (slot < 0) continue;
-        if (prevGlyph != 0 && prevSlot == slot) {
+        if (st.faces[slot].hasKern && prevGlyph != 0 && prevSlot == slot) {
             float sc = (slot == primary)
                            ? primaryScale
                            : stbtt_ScaleForMappingEmToPixels(&st.faces[slot].info, sz);
@@ -1639,38 +1715,54 @@ void TrueTypeFonts::drawText(QuickDraw& qd, const TTFontSpec& spec, const char* 
     const bool colorMode = qd.colorMode();
     const uint8_t* cfb = qd.colorFramebuffer();
     float sz = std::clamp(spec.sizePx, 6.0f, 144.0f);
-    float primaryScale = stbtt_ScaleForMappingEmToPixels(&st.faces[primary].info, sz);
 
     float penX = localX + static_cast<float>(qst.origin.h);
     int baseY = static_cast<int>(std::lround(localBaselineY)) + qst.origin.v;
 
-    // Quick vertical reject before decoding glyphs
+    // Quick vertical & right-edge reject before any cache lookup
     int approxTop = baseY - static_cast<int>(std::ceil(sz * 1.4f));
     int approxBot = baseY + static_cast<int>(std::ceil(sz * 0.6f));
-    if (approxBot < clipT || approxTop >= clipB) return;
+    if (approxBot < clipT || approxTop >= clipB || penX > static_cast<float>(clipR) + 16.0f) return;
+
+    AsciiFontPage* asciiPage = st.getAsciiPage(primary, sz);
+    const LoadedFace& primaryFace = st.faces[primary];
+    float primaryScale = asciiPage->scale;
 
     int prevGlyph = 0;
     int prevSlot = -1;
     size_t i = 0;
     while (i < len) {
-        uint32_t cp = nextUtf8(utf8, len, i);
-        if (cp == 0 || cp == '\r' || cp == '\n') continue;
-        if (cp == 0x00A0u) cp = ' ';
-        if (cp == 0x200Bu || cp == 0xFEFFu) continue;
-
-        int gidx = 0;
-        int slot = st.resolveFaceForCodepoint(primary, cp, gidx);
-        if (slot < 0) continue;
-
-        if (prevGlyph != 0 && prevSlot == slot) {
-            float sc = (slot == primary)
-                           ? primaryScale
-                           : stbtt_ScaleForMappingEmToPixels(&st.faces[slot].info, sz);
-            penX += static_cast<float>(stbtt_GetGlyphKernAdvance(&st.faces[slot].info, prevGlyph, gidx)) * sc;
+        const CachedGlyph* cgPtr = nullptr;
+        int curSlot = primary;
+        int curGlyph = 0;
+        unsigned char raw = static_cast<unsigned char>(utf8[i]);
+        if (raw < 0x80u) {
+            ++i;
+            if (raw < 32u) continue;
+            const CachedGlyph& cg = st.getAsciiGlyph(asciiPage, raw);
+            curGlyph = cg.glyphIdx;
+            if (primaryFace.hasKern && prevGlyph != 0 && prevSlot == primary && curGlyph != 0) {
+                penX += static_cast<float>(stbtt_GetGlyphKernAdvance(&primaryFace.info, prevGlyph, curGlyph)) * primaryScale;
+            }
+            cgPtr = &cg;
+        } else {
+            uint32_t cp = nextUtf8(utf8, len, i);
+            if (cp == 0 || cp == '\r' || cp == '\n') continue;
+            if (cp == 0x00A0u) cp = ' ';
+            if (cp == 0x200Bu || cp == 0xFEFFu) continue;
+            curSlot = st.resolveFaceForCodepoint(primary, cp, curGlyph);
+            if (curSlot < 0) continue;
+            if (st.faces[curSlot].hasKern && prevGlyph != 0 && prevSlot == curSlot) {
+                float sc = (curSlot == primary)
+                               ? primaryScale
+                               : stbtt_ScaleForMappingEmToPixels(&st.faces[curSlot].info, sz);
+                penX += static_cast<float>(stbtt_GetGlyphKernAdvance(&st.faces[curSlot].info, prevGlyph, curGlyph)) * sc;
+            }
+            cgPtr = &st.getGlyph(curSlot, curGlyph, sz, cp);
         }
 
-        const CachedGlyph& cg = st.getGlyph(slot, gidx, sz, cp);
-        int gx0 = static_cast<int>(std::lround(penX)) + cg.xoff;
+        const CachedGlyph& cg = *cgPtr;
+        int gx0 = static_cast<int>(penX + (penX >= 0.0f ? 0.5f : -0.5f)) + cg.xoff;
         int gy0 = baseY + cg.yoff;
 
         if (cg.width > 0 && cg.height > 0 && !cg.alpha.empty()) {
@@ -1680,33 +1772,70 @@ void TrueTypeFonts::drawText(QuickDraw& qd, const TTFontSpec& spec, const char* 
             int yEnd = std::min(cg.height, clipB - gy0);
 
             if (xStart < xEnd && yStart < yEnd) {
-                for (int row = yStart; row < yEnd; ++row) {
-                    int dy = gy0 + row;
-                    const uint8_t* aRow = cg.alpha.data() + row * cg.width;
-                    for (int col = xStart; col < xEnd; ++col) {
-                        uint8_t rawA = aRow[col];
-                        if (rawA == 0) continue;
-                        uint8_t cov = st.gammaLut[rawA];
-                        uint16_t effA = (alpha == 255) ? cov : static_cast<uint16_t>((cov * alpha + 127) / 255);
-                        if (effA == 0) continue;
-
-                        int dx = gx0 + col;
-                        if (colorMode) {
-                            if (effA >= 253) {
-                                qd.setPixelRGBGlobal(dx, dy, color);
-                            } else {
-                                size_t off = static_cast<size_t>((dy * sw + dx) * 3);
-                                uint16_t inv = static_cast<uint16_t>(255 - effA);
-                                RGBColor blended{
-                                    static_cast<uint8_t>((color.r * effA + cfb[off + 0] * inv + 127) / 255),
-                                    static_cast<uint8_t>((color.g * effA + cfb[off + 1] * inv + 127) / 255),
-                                    static_cast<uint8_t>((color.b * effA + cfb[off + 2] * inv + 127) / 255)
-                                };
-                                qd.setPixelRGBGlobal(dx, dy, blended);
+                if (colorMode) {
+                    const uint32_t cr = color.r;
+                    const uint32_t cgCol = color.g;
+                    const uint32_t cbCol = color.b;
+                    if (alpha == 255) {
+                        for (int row = yStart; row < yEnd; ++row) {
+                            int dy = gy0 + row;
+                            const uint8_t* aRow = cg.alpha.data() + row * cg.width;
+                            const uint8_t* cRow = cfb + static_cast<size_t>(dy * sw) * 3;
+                            for (int col = xStart; col < xEnd; ++col) {
+                                uint32_t cov = aRow[col]; // Already gamma-baked!
+                                if (cov == 0) continue;
+                                int dx = gx0 + col;
+                                if (cov >= 253) {
+                                    qd.setPixelRGBGlobal(dx, dy, color);
+                                } else {
+                                    const uint8_t* dst = cRow + static_cast<size_t>(dx) * 3;
+                                    uint32_t inv = 255u - cov;
+                                    RGBColor blended{
+                                        static_cast<uint8_t>(((cr * cov + dst[0] * inv + 128u) * 257u) >> 16),
+                                        static_cast<uint8_t>(((cgCol * cov + dst[1] * inv + 128u) * 257u) >> 16),
+                                        static_cast<uint8_t>(((cbCol * cov + dst[2] * inv + 128u) * 257u) >> 16)
+                                    };
+                                    qd.setPixelRGBGlobal(dx, dy, blended);
+                                }
                             }
-                        } else {
+                        }
+                    } else {
+                        const uint32_t aMul = alpha;
+                        for (int row = yStart; row < yEnd; ++row) {
+                            int dy = gy0 + row;
+                            const uint8_t* aRow = cg.alpha.data() + row * cg.width;
+                            const uint8_t* cRow = cfb + static_cast<size_t>(dy * sw) * 3;
+                            for (int col = xStart; col < xEnd; ++col) {
+                                uint32_t cov = aRow[col];
+                                if (cov == 0) continue;
+                                uint32_t effA = ((cov * aMul + 128u) * 257u) >> 16;
+                                if (effA == 0) continue;
+                                int dx = gx0 + col;
+                                if (effA >= 253) {
+                                    qd.setPixelRGBGlobal(dx, dy, color);
+                                } else {
+                                    const uint8_t* dst = cRow + static_cast<size_t>(dx) * 3;
+                                    uint32_t inv = 255u - effA;
+                                    RGBColor blended{
+                                        static_cast<uint8_t>(((cr * effA + dst[0] * inv + 128u) * 257u) >> 16),
+                                        static_cast<uint8_t>(((cgCol * effA + dst[1] * inv + 128u) * 257u) >> 16),
+                                        static_cast<uint8_t>(((cbCol * effA + dst[2] * inv + 128u) * 257u) >> 16)
+                                    };
+                                    qd.setPixelRGBGlobal(dx, dy, blended);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (int row = yStart; row < yEnd; ++row) {
+                        int dy = gy0 + row;
+                        const uint8_t* aRow = cg.alpha.data() + row * cg.width;
+                        for (int col = xStart; col < xEnd; ++col) {
+                            uint32_t cov = aRow[col];
+                            if (cov == 0) continue;
+                            uint32_t effA = (alpha == 255) ? cov : (((cov * alpha + 128u) * 257u) >> 16);
                             if (effA >= 96) {
-                                qd.setPixelGlobal(dx, dy, true);
+                                qd.setPixelGlobal(gx0 + col, dy, true);
                             }
                         }
                     }
@@ -1715,8 +1844,8 @@ void TrueTypeFonts::drawText(QuickDraw& qd, const TTFontSpec& spec, const char* 
         }
 
         penX += cg.advance;
-        prevGlyph = gidx;
-        prevSlot = slot;
+        prevGlyph = curGlyph;
+        prevSlot = curSlot;
         if (penX > static_cast<float>(clipR) + 16.0f) break;
     }
 }

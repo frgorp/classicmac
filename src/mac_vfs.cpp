@@ -26,9 +26,14 @@ std::string sanitizeHostFilename(const std::string& name) {
     std::string out;
     out.reserve(name.size());
     for (char c : name) {
-        if (c == '/' || c == '\\' || c == ':' || c == '\0') out.push_back('_');
-        else out.push_back(c);
+        if (c == '/' || c == '\\' || c == ':' || c == '\0' ||
+            c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+            out.push_back('_');
+        } else {
+            out.push_back(c);
+        }
     }
+    while (!out.empty() && (out.back() == ' ' || out.back() == '.')) out.pop_back();
     return out.empty() ? "unnamed" : out;
 }
 
@@ -541,8 +546,10 @@ int16_t MacVFS::createFile(int16_t vRefNum, int32_t dirID, const std::string& ma
     node.isDir = false;
     node.fileType = fileType;
     node.creator = creator;
+    node.userOwned = true;
     int32_t id = node.id;
     nodes_[id] = std::move(node);
+    persistNodeIfEnabled(nodes_[id]);
     if (outFileId) *outFileId = id;
     return noErr;
 }
@@ -568,6 +575,7 @@ int16_t MacVFS::deleteItem(int16_t vRefNum, int32_t dirID, const std::string& ma
     if (!node) return err;
     if (node->id == ROOT_DIR_ID || node->locked) return fLckdErr;
     if (node->isDir && !listChildren(node->id).empty()) return fLckdErr;
+    if (node->userOwned) removePersistedNodeIfEnabled(*node);
     nodes_.erase(node->id);
     return noErr;
 }
@@ -587,7 +595,9 @@ int16_t MacVFS::renameItem(int16_t vRefNum, int32_t dirID, const std::string& ol
     VfsNode* conflict = findChild(node->parentId, leaf);
     if (conflict && conflict->id != node->id) return dupFNErr;
 
+    if (node->userOwned) removePersistedNodeIfEnabled(*node);
     node->name = leaf;
+    if (node->userOwned) persistNodeIfEnabled(*node);
     return noErr;
 }
 
@@ -734,6 +744,7 @@ int16_t MacVFS::setEOF(int16_t refNum, uint32_t newEOF) {
     auto& buf = f->isResFork ? node->resFork : node->dataFork;
     buf.resize(newEOF, 0);
     if (f->pos > newEOF) f->pos = newEOF;
+    if (node->id != appNodeID_) node->userOwned = true;
     return noErr;
 }
 
@@ -797,6 +808,7 @@ int16_t MacVFS::writeFork(int16_t refNum, const uint8_t* src, uint32_t reqCount,
     f->pos += reqCount;
     outActCount = reqCount;
     outNewPos = f->pos;
+    if (node->id != appNodeID_) node->userOwned = true;
     return noErr;
 }
 
@@ -882,6 +894,7 @@ void MacVFS::hCreateResFile(int16_t vRefNum, int32_t dirID, const std::string& m
             return;
         }
         existing->resFork = ResourceFork::createEmpty().serialize();
+        if (existing->id != appNodeID_) existing->userOwned = true;
         persistNodeIfEnabled(*existing);
         setResErr(noErr, mem);
         return;
@@ -894,6 +907,7 @@ void MacVFS::hCreateResFile(int16_t vRefNum, int32_t dirID, const std::string& m
     node.isDir = false;
     node.fileType = fourCC("rsrc");
     node.creator = fourCC("CMAC");
+    node.userOwned = true;
     node.resFork = ResourceFork::createEmpty().serialize();
     int32_t id = node.id;
     nodes_[id] = std::move(node);
@@ -955,6 +969,7 @@ void MacVFS::updateResFile(int16_t refNum, Memory* mem) {
         if (VfsNode* node = findNodeById(rf->nodeId)) {
             node->resFork = rf->fork.serialize();
             node->resForkSizeHint = static_cast<uint32_t>(node->resFork.size());
+            if (node->id != appNodeID_) node->userOwned = true;
             persistNodeIfEnabled(*node);
         }
         rf->dirty = false;
@@ -1436,64 +1451,199 @@ void MacVFS::setResFileAttrs(int16_t refNum, uint16_t attrs, Memory* mem) {
 }
 
 // =========================================================================
-// Optional Host Persistence for Preferences (Disabled by Default)
+// Optional Host Persistence for User Files & Preferences (Disabled by Default)
 // =========================================================================
 
+std::string MacVFS::buildNodeRelDir(int32_t parentId) const {
+    std::vector<std::string> parts;
+    int32_t cur = parentId;
+    int guard = 0;
+    while (cur > ROOT_DIR_ID && guard++ < 32) {
+        const VfsNode* dn = findNodeById(cur);
+        if (!dn || !dn->isDir) break;
+        parts.push_back(sanitizeHostFilename(dn->name));
+        cur = dn->parentId;
+    }
+    std::string rel;
+    for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
+        if (!rel.empty()) rel.push_back('/');
+        rel += *it;
+    }
+    return rel;
+}
+
 void MacVFS::persistNodeIfEnabled(const VfsNode& node) {
-    if (hostPersistDir_.empty() || node.isDir || node.parentId != PREFS_DIR_ID) return;
+    if (hostPersistDir_.empty() || node.isDir || !node.userOwned || node.id == appNodeID_) return;
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::create_directories(hostPersistDir_, ec);
+    fs::path dirPath(hostPersistDir_);
+    std::string relDir = buildNodeRelDir(node.parentId);
+    if (!relDir.empty()) dirPath /= fs::path(relDir);
+    fs::create_directories(dirPath, ec);
+
     std::string safe = sanitizeHostFilename(node.name);
+    fs::path rsrcPath = dirPath / (safe + ".rsrc");
+    fs::path dataPath = dirPath / (safe + ".data");
+    fs::path metaPath = dirPath / (safe + ".meta");
+
     if (!node.resFork.empty()) {
-        std::ofstream out(fs::path(hostPersistDir_) / (safe + ".rsrc"), std::ios::binary);
+        std::ofstream out(rsrcPath, std::ios::binary | std::ios::trunc);
         if (out) out.write(reinterpret_cast<const char*>(node.resFork.data()),
                            static_cast<std::streamsize>(node.resFork.size()));
+    } else {
+        fs::remove(rsrcPath, ec);
     }
+
     if (!node.dataFork.empty()) {
-        std::ofstream out(fs::path(hostPersistDir_) / (safe + ".data"), std::ios::binary);
+        std::ofstream out(dataPath, std::ios::binary | std::ios::trunc);
         if (out) out.write(reinterpret_cast<const char*>(node.dataFork.data()),
                            static_cast<std::streamsize>(node.dataFork.size()));
+    } else {
+        fs::remove(dataPath, ec);
     }
+
+    // 12-byte big-endian Finder metadata header + original Mac filename
+    uint16_t nameLen = static_cast<uint16_t>(std::min<size_t>(node.name.size(), 255u));
+    std::vector<uint8_t> meta(12u + nameLen, 0);
+    meta[0]  = static_cast<uint8_t>(node.fileType >> 24);
+    meta[1]  = static_cast<uint8_t>(node.fileType >> 16);
+    meta[2]  = static_cast<uint8_t>(node.fileType >> 8);
+    meta[3]  = static_cast<uint8_t>(node.fileType & 0xFF);
+    meta[4]  = static_cast<uint8_t>(node.creator >> 24);
+    meta[5]  = static_cast<uint8_t>(node.creator >> 16);
+    meta[6]  = static_cast<uint8_t>(node.creator >> 8);
+    meta[7]  = static_cast<uint8_t>(node.creator & 0xFF);
+    meta[8]  = static_cast<uint8_t>(node.finderFlags >> 8);
+    meta[9]  = static_cast<uint8_t>(node.finderFlags & 0xFF);
+    meta[10] = static_cast<uint8_t>(nameLen >> 8);
+    meta[11] = static_cast<uint8_t>(nameLen & 0xFF);
+    if (nameLen > 0) std::memcpy(&meta[12], node.name.data(), nameLen);
+    std::ofstream mout(metaPath, std::ios::binary | std::ios::trunc);
+    if (mout) mout.write(reinterpret_cast<const char*>(meta.data()),
+                         static_cast<std::streamsize>(meta.size()));
+}
+
+void MacVFS::removePersistedNodeIfEnabled(const VfsNode& node) {
+    if (hostPersistDir_.empty() || node.isDir) return;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path dirPath(hostPersistDir_);
+    std::string relDir = buildNodeRelDir(node.parentId);
+    if (!relDir.empty()) dirPath /= fs::path(relDir);
+    std::string safe = sanitizeHostFilename(node.name);
+    fs::remove(dirPath / (safe + ".rsrc"), ec);
+    fs::remove(dirPath / (safe + ".data"), ec);
+    fs::remove(dirPath / (safe + ".meta"), ec);
 }
 
 void MacVFS::loadPersistedPrefsIfEnabled() {
     if (hostPersistDir_.empty()) return;
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (!fs::is_directory(hostPersistDir_, ec)) return;
-    for (const auto& entry : fs::directory_iterator(hostPersistDir_, ec)) {
+    fs::path rootPath(hostPersistDir_);
+    if (!fs::is_directory(rootPath, ec)) return;
+
+    struct PendingItem {
+        int32_t parentId = PREFS_DIR_ID;
+        std::string keyName;
+        std::string macName;
+        bool hasMeta = false;
+        uint32_t fileType = 0;
+        uint32_t creator = 0;
+        uint16_t finderFlags = 0;
+        bool hasData = false;
+        bool hasRsrc = false;
+        std::vector<uint8_t> dataFork;
+        std::vector<uint8_t> resFork;
+    };
+    std::unordered_map<std::string, PendingItem> items;
+
+    for (const auto& entry : fs::recursive_directory_iterator(rootPath, ec)) {
         if (!entry.is_regular_file(ec)) continue;
         std::string fname = entry.path().filename().string();
-        bool isRsrc = false;
-        std::string baseName;
-        if (fname.size() > 5 && fname.substr(fname.size() - 5) == ".rsrc") {
-            isRsrc = true;
-            baseName = fname.substr(0, fname.size() - 5);
-        } else if (fname.size() > 5 && fname.substr(fname.size() - 5) == ".data") {
-            isRsrc = false;
-            baseName = fname.substr(0, fname.size() - 5);
-        } else {
-            continue;
+        if (fname.size() <= 5) continue;
+        std::string ext = fname.substr(fname.size() - 5);
+        if (ext != ".rsrc" && ext != ".data" && ext != ".meta") continue;
+        std::string baseName = fname.substr(0, fname.size() - 5);
+
+        fs::path relParent = fs::relative(entry.path().parent_path(), rootPath, ec);
+        std::string relStr = ec ? "" : relParent.generic_string();
+        if (relStr == ".") relStr.clear();
+
+        int32_t parentId = PREFS_DIR_ID;
+        if (!relStr.empty()) {
+            std::string dummyLeaf;
+            parentId = ensureSubdirChain(ROOT_DIR_ID, relStr + "/", dummyLeaf);
         }
+
+        std::string mapKey = std::to_string(parentId) + "/" + baseName;
+        PendingItem& item = items[mapKey];
+        if (item.keyName.empty()) {
+            item.parentId = parentId;
+            item.keyName = baseName;
+            item.macName = baseName;
+        }
+
         std::ifstream in(entry.path(), std::ios::binary);
         if (!in) continue;
         std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        VfsNode* node = findChild(PREFS_DIR_ID, baseName);
+
+        if (ext == ".meta") {
+            if (bytes.size() >= 12) {
+                item.hasMeta = true;
+                item.fileType = (static_cast<uint32_t>(bytes[0]) << 24) |
+                                (static_cast<uint32_t>(bytes[1]) << 16) |
+                                (static_cast<uint32_t>(bytes[2]) << 8)  | bytes[3];
+                item.creator  = (static_cast<uint32_t>(bytes[4]) << 24) |
+                                (static_cast<uint32_t>(bytes[5]) << 16) |
+                                (static_cast<uint32_t>(bytes[6]) << 8)  | bytes[7];
+                item.finderFlags = static_cast<uint16_t>((static_cast<uint16_t>(bytes[8]) << 8) | bytes[9]);
+                uint16_t nlen = static_cast<uint16_t>((static_cast<uint16_t>(bytes[10]) << 8) | bytes[11]);
+                if (nlen > 0 && 12u + nlen <= bytes.size()) {
+                    item.macName.assign(reinterpret_cast<const char*>(bytes.data() + 12), nlen);
+                }
+            }
+        } else if (ext == ".rsrc") {
+            item.hasRsrc = true;
+            item.resFork = std::move(bytes);
+        } else if (ext == ".data") {
+            item.hasData = true;
+            item.dataFork = std::move(bytes);
+        }
+    }
+
+    for (auto& [k, item] : items) {
+        VfsNode* node = findChild(item.parentId, item.macName);
+        if (node && node->id == appNodeID_) continue; // Never overwrite launched app binary
         if (!node) {
             VfsNode n;
             n.id = nextNodeId_++;
-            n.parentId = PREFS_DIR_ID;
-            n.name = baseName;
+            n.parentId = item.parentId;
+            n.name = item.macName;
             n.isDir = false;
-            n.fileType = fourCC("PREF");
-            n.creator = fourCC("CMAC");
+            n.fileType = item.hasMeta ? item.fileType
+                                      : (item.parentId == PREFS_DIR_ID ? fourCC("PREF") : fourCC("TEXT"));
+            n.creator = item.hasMeta ? item.creator : fourCC("CMAC");
+            n.finderFlags = item.finderFlags;
+            n.userOwned = true;
             int32_t id = n.id;
             nodes_[id] = std::move(n);
             node = &nodes_[id];
+        } else {
+            node->userOwned = true;
+            if (item.hasMeta) {
+                node->fileType = item.fileType;
+                node->creator = item.creator;
+                node->finderFlags = item.finderFlags;
+            }
         }
-        if (isRsrc) node->resFork = std::move(bytes);
-        else node->dataFork = std::move(bytes);
+        if (item.hasRsrc) {
+            node->resFork = std::move(item.resFork);
+            node->resForkSizeHint = static_cast<uint32_t>(node->resFork.size());
+        }
+        if (item.hasData) {
+            node->dataFork = std::move(item.dataFork);
+        }
     }
 }
 
@@ -1715,6 +1865,7 @@ int16_t MacVFS::pbSetCatInfo(uint32_t pb, Memory& mem) {
     }
     node->createDate = mem.read32(pb + 72);
     node->modDate    = mem.read32(pb + 76);
+    if (!node->isDir && node->userOwned) persistNodeIfEnabled(*node);
     return noErr;
 }
 
@@ -1735,7 +1886,9 @@ int16_t MacVFS::pbCatMove(uint32_t pb, Memory& mem) {
     if (!dstDir || !dstDir->isDir) return dirNFErr;
 
     if (findChild(dstDir->id, src->name)) return dupFNErr;
+    if (src->userOwned) removePersistedNodeIfEnabled(*src);
     src->parentId = dstDir->id;
+    if (src->userOwned) persistNodeIfEnabled(*src);
     return noErr;
 }
 
@@ -1854,6 +2007,7 @@ int16_t MacVFS::pbSetFileInfo(uint32_t pb, bool isHFS, Memory& mem) {
     node->finderFlags = mem.read16(pb + 40);
     node->createDate  = mem.read32(pb + 72);
     node->modDate     = mem.read32(pb + 76);
+    if (node->userOwned) persistNodeIfEnabled(*node);
     return noErr;
 }
 
@@ -2037,7 +2191,13 @@ bool MacVFS::handleOSTrap(uint16_t op, M68kCPU& cpu, Memory& mem) {
             return finish(pb ? pbSetFileInfo(pb, isHFS, mem) : paramErr);
         case 0xA00E: // _UnmountVol
         case 0xA010: // _Allocate
+            return finish(noErr);
         case 0xA013: // _FlushVol
+            if (!hostPersistDir_.empty()) {
+                for (const auto& [nid, n] : nodes_) {
+                    if (n.userOwned) persistNodeIfEnabled(n);
+                }
+            }
             return finish(noErr);
         case 0xA011: { // _GetEOF
             if (!pb) return finish(paramErr);

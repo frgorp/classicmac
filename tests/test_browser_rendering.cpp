@@ -8,6 +8,7 @@
 #include "ui_widget_adapter.h"
 #include "web_engine.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -335,4 +336,55 @@ TEST_F(BrowserRenderingFixture, CssTransformRotateAndSvgTitlePreservesPageTitle)
     // Rotated border must paint right around (80, 40..64), NOT shifted up out of place by pivot y0!
     EXPECT_TRUE(hasRGBNear(qd, 74, 36, 94, 70, 34, 85, 170, 40));
     EXPECT_FALSE(hasRGBNear(qd, 70, 0, 96, 25, 34, 85, 170, 40));
+}
+
+TEST_F(BrowserRenderingFixture, HeavyRoundedCardsAndTypographyScrollsSmoothly) {
+    mac::WebEngine web(qd);
+    std::string html =
+        "<!DOCTYPE html><html><head><title>Perf Regression</title><style>"
+        "body{margin:0;padding:12px;background:#f6f8fa;font-family:Arial,sans-serif;font-size:14px;color:#1f2328;}"
+        ".pill{width:460px;height:40px;margin:0 auto 14px;border-radius:20px;background:#ffffff;"
+        " border:1px solid #d0d7de;box-shadow:0 3px 10px rgba(0,0,0,0.14);padding:8px 16px;}"
+        ".card{border:1px solid #d0d7de;border-radius:8px;background:#ffffff;overflow:hidden;"
+        " box-shadow:0 2px 6px rgba(31,35,40,0.08);margin-bottom:10px;padding:10px 14px;}"
+        ".badge{display:inline-block;padding:2px 8px;border-radius:12px;background:#ddf4ff;color:#0969da;font-weight:bold;}"
+        "</style></head><body>"
+        "<div class='pill'>Search ClassicMac <b>MacWeb</b> rendering benchmark</div>";
+    for (int i = 0; i < 40; ++i) {
+        html += "<div class='card'><div style='background:#f6f8fa;padding:4px 8px;margin-bottom:6px;'>"
+                "<span class='badge'>Card #" + std::to_string(i) + "</span> "
+                "<svg width='14' height='14' viewBox='0 0 14 14'><circle cx='7' cy='7' r='6' fill='#1f883d'/></svg>"
+                " <b>Repository Item " + std::to_string(i) + "</b></div>"
+                "<p style='margin:0'>Anti-aliased TrueType glyph pages, 3-band rounded rects, convex clip fast-path, "
+                "and erfc LUT box-shadows render complex modern pages well above 60 FPS.</p></div>";
+    }
+    html += "</body></html>";
+
+    web.loadHtml("about:perfscroll", html, false);
+    // Warm up font/glyph/SVG caches on frame 0
+    web.render(vp, true);
+    ASSERT_GT(web.contentHeight(), vp.height() * 4);
+
+    // Verify key pixels on top frame: pill interior white, green badge SVG, blue badge tint
+    EXPECT_TRUE(hasRGBNear(qd, 12, 60, 620, 140, 31, 136, 61, 20));
+    EXPECT_TRUE(hasRGBNear(qd, 12, 60, 620, 140, 221, 244, 255, 15));
+
+    constexpr int kScrollFrames = 24;
+    const int maxS = std::max(1, web.contentHeight() - vp.height());
+    auto t0 = std::chrono::steady_clock::now();
+    for (int f = 0; f < kScrollFrames; ++f) {
+        web.scrollTo((f * maxS) / kScrollFrames);
+        web.render(vp, true);
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    double avgMs = std::chrono::duration<double, std::milli>(t1 - t0).count() / kScrollFrames;
+
+    // Must render far faster than 60 FPS (16.67ms) in optimized builds; generous cap for unoptimized Debug builds.
+#ifdef NDEBUG
+    EXPECT_LT(avgMs, 16.0) << "Optimized scroll frame exceeded 60 FPS budget: " << avgMs << " ms";
+#else
+    EXPECT_LT(avgMs, 60.0) << "Debug scroll frame unexpectedly slow: " << avgMs << " ms";
+#endif
+    // Final scrolled frame must still render visible card content (non-blank)
+    EXPECT_GT(countNonWhiteRGB(qd, 0, 0, 624, 480), 5000);
 }

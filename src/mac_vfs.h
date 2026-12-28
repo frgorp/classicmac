@@ -68,6 +68,7 @@ public:
         uint32_t createDate = 0xA8B00000u;
         uint32_t modDate = 0xA8B00000u;
         bool locked = false;
+        bool userOwned = false; // Created or modified by guest app (eligible for host persistence)
         std::vector<uint8_t> dataFork;
         std::vector<uint8_t> resFork;
         uint32_t resForkSizeHint = 0; // Fast size hint when resFork bytes aren't materialized yet
@@ -252,7 +253,9 @@ private:
 
     uint32_t materializeHandle(Memory& mem, ResourceEntry& entry, bool resLoad);
     void syncHandleToEntry(const Memory& mem, ResourceEntry& entry);
+    std::string buildNodeRelDir(int32_t parentId) const;
     void persistNodeIfEnabled(const VfsNode& node);
+    void removePersistedNodeIfEnabled(const VfsNode& node);
     void loadPersistedPrefsIfEnabled();
     uint32_t nodeResForkLength(const VfsNode& node) const;
 

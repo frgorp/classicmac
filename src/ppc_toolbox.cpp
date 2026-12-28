@@ -570,9 +570,18 @@ void PPCToolbox::postMouseMove(int x, int y, bool buttonDown) {
     mouseBtnDown_ = buttonDown;
 }
 
+void PPCToolbox::setKeyMapBit(uint8_t macVk, bool down) {
+    if (macVk >= 128u) return;
+    uint8_t mask = static_cast<uint8_t>(1u << (macVk & 7u));
+    if (down) keyMap_[macVk >> 3] |= mask;
+    else      keyMap_[macVk >> 3] &= static_cast<uint8_t>(~mask);
+    mem_.writeBytes(lm::KeyMap, keyMap_.data(), 16u);
+}
+
 void PPCToolbox::postKeyDown(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers) {
-    if (macKeyCode < 128u) {
-        keyMap_[macKeyCode >> 3] |= static_cast<uint8_t>(1u << (macKeyCode & 7u));
+    // Avoid corrupting KeyMap[0] ('A' key) when host SDL_TEXTINPUT passes macKeyCode == 0 for non-'A' chars
+    if (macKeyCode < 128u && (macKeyCode != 0u || ascii == 'a' || ascii == 'A' || ascii == 0x01u)) {
+        setKeyMapBit(macKeyCode, true);
     }
     PPCEvent e;
     e.what = 3; // keyDown
@@ -584,8 +593,8 @@ void PPCToolbox::postKeyDown(uint8_t ascii, uint8_t macKeyCode, uint16_t modifie
 }
 
 void PPCToolbox::postKeyUp(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers) {
-    if (macKeyCode < 128u) {
-        keyMap_[macKeyCode >> 3] &= static_cast<uint8_t>(~(1u << (macKeyCode & 7u)));
+    if (macKeyCode < 128u && (macKeyCode != 0u || ascii == 'a' || ascii == 'A' || ascii == 0x01u)) {
+        setKeyMapBit(macKeyCode, false);
     }
     PPCEvent e;
     e.what = 4; // keyUp

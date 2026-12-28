@@ -1436,15 +1436,22 @@ static float roundedRectSDF(float px, float py, float rx, float ry, float rw, fl
     float dx = edgeX + radX;
     float dy = edgeY + radY;
     if (dx > 0.0f && dy > 0.0f && radX > 0.01f && radY > 0.01f) {
-        float nx = dx / radX;
-        float ny = dy / radY;
-        float k0 = std::hypot(nx, ny);
+        if (std::fabs(radX - radY) < 0.01f) {
+            return std::sqrt(dx * dx + dy * dy) - radX;
+        }
+        float invRx = 1.0f / radX;
+        float invRy = 1.0f / radY;
+        float nx = dx * invRx;
+        float ny = dy * invRy;
+        float k0 = std::sqrt(nx * nx + ny * ny);
         if (k0 < 1e-6f) return -std::min(radX, radY);
-        float k1 = std::hypot(nx / radX, ny / radY);
+        float gx = nx * invRx;
+        float gy = ny * invRy;
+        float k1 = std::sqrt(gx * gx + gy * gy);
         return (k0 - 1.0f) * k0 / std::max(1e-6f, k1);
     }
     if (edgeX > 0.0f && edgeY > 0.0f) {
-        return std::hypot(edgeX, edgeY);
+        return std::sqrt(edgeX * edgeX + edgeY * edgeY);
     }
     return std::max(edgeX, edgeY);
 }
@@ -1611,14 +1618,38 @@ struct ActiveClipBox {
         float x, y, w, h;
         litehtml::border_radiuses rad;
     };
-    std::vector<RoundedNode> roundedClips;
+    static constexpr int kMaxRoundedClips = 8;
+    RoundedNode roundedClips[kMaxRoundedClips];
+    int roundedClipCount = 0;
+
+    bool hasRoundedClips() const { return roundedClipCount > 0; }
+
+    // A rounded rectangle is convex, so [rx0, rx1) x [ry0, ry1) has 100% coverage iff all 4 corners have sd <= -0.5!
+    bool isRectFullyInsideRoundedClips(int rx0, int ry0, int rx1, int ry1) const {
+        if (roundedClipCount == 0) return true;
+        if (rx0 >= rx1 || ry0 >= ry1) return true;
+        float fx0 = static_cast<float>(rx0) + 0.5f;
+        float fy0 = static_cast<float>(ry0) + 0.5f;
+        float fx1 = static_cast<float>(rx1 - 1) + 0.5f;
+        float fy1 = static_cast<float>(ry1 - 1) + 0.5f;
+        for (int i = 0; i < roundedClipCount; ++i) {
+            const auto& rc = roundedClips[i];
+            if (roundedRectSDF(fx0, fy0, rc.x, rc.y, rc.w, rc.h, rc.rad) > -0.5f) return false;
+            if (roundedRectSDF(fx1, fy0, rc.x, rc.y, rc.w, rc.h, rc.rad) > -0.5f) return false;
+            if (roundedRectSDF(fx0, fy1, rc.x, rc.y, rc.w, rc.h, rc.rad) > -0.5f) return false;
+            if (roundedRectSDF(fx1, fy1, rc.x, rc.y, rc.w, rc.h, rc.rad) > -0.5f) return false;
+        }
+        return true;
+    }
 
     float coverage(int gx, int gy) const {
         if (gx < x0 || gx >= x1 || gy < y0 || gy >= y1) return 0.0f;
         float cov = 1.0f;
-        for (const auto& rc : roundedClips) {
-            float sd = roundedRectSDF(static_cast<float>(gx) + 0.5f, static_cast<float>(gy) + 0.5f,
-                                      rc.x, rc.y, rc.w, rc.h, rc.rad);
+        float fx = static_cast<float>(gx) + 0.5f;
+        float fy = static_cast<float>(gy) + 0.5f;
+        for (int i = 0; i < roundedClipCount; ++i) {
+            const auto& rc = roundedClips[i];
+            float sd = roundedRectSDF(fx, fy, rc.x, rc.y, rc.w, rc.h, rc.rad);
             if (sd >= 0.5f) return 0.0f;
             if (sd > -0.5f) cov = std::min(cov, std::clamp(0.5f - sd, 0.0f, 1.0f));
         }
@@ -1648,14 +1679,14 @@ static ActiveClipBox computeClipBox(const QuickDraw& qd, int originOffX, int ori
                 out.y0 = std::max(out.y0, gyOff + static_cast<int>(std::floor(p.y.value())));
                 out.y1 = std::min(out.y1, gyOff + static_cast<int>(std::ceil(p.y.value() + p.height.value())));
             }
-            if (hasAnyRadius(node.radius())) {
-                out.roundedClips.push_back({
+            if (hasAnyRadius(node.radius()) && out.roundedClipCount < ActiveClipBox::kMaxRoundedClips) {
+                out.roundedClips[out.roundedClipCount++] = {
                     static_cast<float>(gxOff) + p.x.value(),
                     static_cast<float>(gyOff) + p.y.value(),
                     p.width.value(),
                     p.height.value(),
                     node.radius()
-                });
+                };
             }
         });
     }
@@ -1678,11 +1709,12 @@ static inline void blendPixelFast(QuickDraw& qd, int gx, int gy, RGBColor src, u
     int sw = qd.screenWidth();
     const uint8_t* cfb = qd.colorFramebuffer();
     size_t off = static_cast<size_t>((gy * sw + gx) * 3);
-    uint16_t inv = static_cast<uint16_t>(255 - alpha);
+    uint32_t a = alpha;
+    uint32_t inv = 255u - a;
     qd.setPixelRGBGlobal(gx, gy, {
-        static_cast<uint8_t>((src.r * alpha + cfb[off + 0] * inv + 127) / 255),
-        static_cast<uint8_t>((src.g * alpha + cfb[off + 1] * inv + 127) / 255),
-        static_cast<uint8_t>((src.b * alpha + cfb[off + 2] * inv + 127) / 255)
+        static_cast<uint8_t>(((src.r * a + cfb[off + 0] * inv + 128u) * 257u) >> 16),
+        static_cast<uint8_t>(((src.g * a + cfb[off + 1] * inv + 128u) * 257u) >> 16),
+        static_cast<uint8_t>(((src.b * a + cfb[off + 2] * inv + 128u) * 257u) >> 16)
     });
 }
 
@@ -1735,6 +1767,33 @@ static void blitRgbaBilinear(QuickDraw& qd, const DecodedImage& img,
     const uint8_t* rgba = img.rgba.data();
     const bool useRad = (radBox && rad && hasAnyRadius(*rad));
     const bool exactSize = (sw == dstW && sh == dstH);
+    const bool needRoundClip = clip.hasRoundedClips() && !clip.isRectFullyInsideRoundedClips(cx0, cy0, cx1, cy1);
+
+    // Ultra-fast integer 1:1 blit for unclipped, unrounded, unmasked opaque/alpha images (95% of scroll frames!)
+    if (exactSize && !useRad && !maskFn && !needRoundClip && opacityMul >= 0.996f && color) {
+        const int fbW = qd.screenWidth();
+        const uint8_t* cfb = qd.colorFramebuffer();
+        for (int gy = cy0; gy < cy1; ++gy) {
+            const uint8_t* srcRow = rgba + static_cast<size_t>((gy - dstY) * sw + (cx0 - dstX)) * 4;
+            const uint8_t* dstRow = cfb + static_cast<size_t>(gy * fbW) * 3;
+            for (int gx = cx0; gx < cx1; ++gx, srcRow += 4) {
+                uint32_t a = srcRow[3];
+                if (a == 0) continue;
+                if (a >= 253) {
+                    qd.setPixelRGBGlobal(gx, gy, {srcRow[0], srcRow[1], srcRow[2]});
+                } else {
+                    const uint8_t* d = dstRow + static_cast<size_t>(gx) * 3;
+                    uint32_t inv = 255u - a;
+                    qd.setPixelRGBGlobal(gx, gy, {
+                        static_cast<uint8_t>(((srcRow[0] * a + d[0] * inv + 128u) * 257u) >> 16),
+                        static_cast<uint8_t>(((srcRow[1] * a + d[1] * inv + 128u) * 257u) >> 16),
+                        static_cast<uint8_t>(((srcRow[2] * a + d[2] * inv + 128u) * 257u) >> 16)
+                    });
+                }
+            }
+        }
+        return;
+    }
 
     for (int gy = cy0; gy < cy1; ++gy) {
         float fy = (static_cast<float>(gy - dstY) + 0.5f) * static_cast<float>(sh) / static_cast<float>(dstH) - 0.5f;
@@ -1743,7 +1802,7 @@ static void blitRgbaBilinear(QuickDraw& qd, const DecodedImage& img,
         float ty = std::clamp(fy - static_cast<float>(sy0), 0.0f, 1.0f);
 
         for (int gx = cx0; gx < cx1; ++gx) {
-            float cov = clip.roundedClips.empty() ? 1.0f : clip.coverage(gx, gy);
+            float cov = !needRoundClip ? 1.0f : clip.coverage(gx, gy);
             if (cov <= 0.001f) continue;
             if (useRad) {
                 float sd = roundedRectSDF(static_cast<float>(gx) + 0.5f, static_cast<float>(gy) + 0.5f,
@@ -2673,7 +2732,7 @@ public:
     }
 
     struct ActiveMaskLayer {
-        DecodedImage img;
+        std::shared_ptr<const DecodedImage> img;
         int originX = 0, originY = 0, originW = 0, originH = 0;
         int clipX0 = 0, clipY0 = 0, clipX1 = 0, clipY1 = 0;
         bool noClip = false;
@@ -2689,7 +2748,7 @@ public:
         for (const auto& group : maskStack) {
             float groupA = 0.0f;
             for (const auto& ml : group) {
-                if (!ml.valid || !ml.img.ready || ml.originW <= 0 || ml.originH <= 0) continue;
+                if (!ml.valid || !ml.img || !ml.img->ready || ml.originW <= 0 || ml.originH <= 0) continue;
                 if (!ml.noClip && (gx < ml.clipX0 || gx >= ml.clipX1 || gy < ml.clipY0 || gy >= ml.clipY1)) continue;
                 int rx = gx - ml.originX;
                 int ry = gy - ml.originY;
@@ -2700,21 +2759,31 @@ public:
                 if (repY) { ry %= ml.originH; if (ry < 0) ry += ml.originH; }
                 else if (ry < 0 || ry >= ml.originH) continue;
 
+                // Exact 1:1 fast path when mask image matches destination box size!
+                const DecodedImage& im = *ml.img;
+                if (im.width == ml.originW && im.height == ml.originH) {
+                    const uint8_t* p = im.rgba.data() + static_cast<size_t>(ry * im.width + rx) * 4;
+                    float a = static_cast<float>(p[3]) * (1.0f / 255.0f);
+                    float ma = ml.luminance ? ((0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2]) * (1.0f / 255.0f) * a) : a;
+                    groupA = std::min(1.0f, groupA + ma);
+                    continue;
+                }
+
                 // Bilinear sample mask image alpha (or luminance)
-                float fx = (static_cast<float>(rx) + 0.5f) * static_cast<float>(ml.img.width) / static_cast<float>(ml.originW) - 0.5f;
-                float fy = (static_cast<float>(ry) + 0.5f) * static_cast<float>(ml.img.height) / static_cast<float>(ml.originH) - 0.5f;
-                int sx0 = std::clamp(static_cast<int>(std::floor(fx)), 0, ml.img.width - 1);
-                int sy0 = std::clamp(static_cast<int>(std::floor(fy)), 0, ml.img.height - 1);
-                int sx1 = std::min(ml.img.width - 1, sx0 + 1);
-                int sy1 = std::min(ml.img.height - 1, sy0 + 1);
+                float fx = (static_cast<float>(rx) + 0.5f) * static_cast<float>(im.width) / static_cast<float>(ml.originW) - 0.5f;
+                float fy = (static_cast<float>(ry) + 0.5f) * static_cast<float>(im.height) / static_cast<float>(ml.originH) - 0.5f;
+                int sx0 = std::clamp(static_cast<int>(std::floor(fx)), 0, im.width - 1);
+                int sy0 = std::clamp(static_cast<int>(std::floor(fy)), 0, im.height - 1);
+                int sx1 = std::min(im.width - 1, sx0 + 1);
+                int sy1 = std::min(im.height - 1, sy0 + 1);
                 float tx = std::clamp(fx - static_cast<float>(sx0), 0.0f, 1.0f);
                 float ty = std::clamp(fy - static_cast<float>(sy0), 0.0f, 1.0f);
 
                 auto valAt = [&](int sx, int sy) -> float {
-                    const uint8_t* p = ml.img.rgba.data() + static_cast<size_t>(sy * ml.img.width + sx) * 4;
-                    float a = static_cast<float>(p[3]) / 255.0f;
+                    const uint8_t* p = im.rgba.data() + static_cast<size_t>(sy * im.width + sx) * 4;
+                    float a = static_cast<float>(p[3]) * (1.0f / 255.0f);
                     if (!ml.luminance) return a;
-                    float lum = (0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2]) / 255.0f;
+                    float lum = (0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2]) * (1.0f / 255.0f);
                     return lum * a;
                 };
                 float v00 = valAt(sx0, sy0), v10 = valAt(sx1, sy0);
@@ -2728,13 +2797,112 @@ public:
         return total;
     }
 
-    // Image registry (ID -> URL) + decoded cache (URL -> DecodedImage)
+    // Zero-copy shared image cache (URL -> shared_ptr<DecodedImage>) + resized SVG/raster image cache!
     mutable sync::mutex imgMutex;
-    std::unordered_map<std::string, DecodedImage> imgCache;
+    std::unordered_map<std::string, std::shared_ptr<DecodedImage>> imgCache;
+    std::unordered_map<std::string, std::shared_ptr<DecodedImage>> sizedImgCache;
+    size_t sizedImgBytes = 0;
     std::unordered_map<std::string, litehtml::uint_ptr> urlToImgId;
     std::unordered_map<litehtml::uint_ptr, std::string> imgIdToUrl;
     litehtml::uint_ptr nextImgId = 1;
     std::function<void(const std::string&)> onRequestImage;
+
+    std::shared_ptr<const DecodedImage> getOrResizeImage(
+        const std::string& url, const std::shared_ptr<const DecodedImage>& base, int dstW, int dstH) {
+        if (!base || !base->ready || (base->width == dstW && base->height == dstH) ||
+            dstW <= 0 || dstH <= 0 || dstW > 1024 || dstH > 1024) {
+            return base;
+        }
+        std::string key = url + "#" + std::to_string(dstW) + "x" + std::to_string(dstH);
+        {
+            sync::lock_guard<sync::mutex> lk(imgMutex);
+            auto it = sizedImgCache.find(key);
+            if (it != sizedImgCache.end()) return it->second;
+        }
+        std::shared_ptr<DecodedImage> resized;
+        if (base->isSvg && !base->svgSource.empty()) {
+            auto crisp = std::make_shared<DecodedImage>();
+            svg::RGBA black{0, 0, 0, 255, false, false, false, {}};
+            if (svg::rasterizeSvg(base->svgSource, dstW, dstH, black, false, black, *crisp)) {
+                resized = std::move(crisp);
+            }
+        } else if (!base->rgba.empty() && base->width > 0 && base->height > 0) {
+            // Pre-scale raster image ONCE using premultiplied bilinear interpolation so every scroll frame is 1:1!
+            auto scaled = std::make_shared<DecodedImage>();
+            scaled->width = dstW;
+            scaled->height = dstH;
+            scaled->ready = true;
+            scaled->rgba.resize(static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4u);
+            const int sw = base->width;
+            const int sh = base->height;
+            const uint8_t* src = base->rgba.data();
+            uint8_t* dst = scaled->rgba.data();
+            std::vector<int> sx0v(static_cast<size_t>(dstW)), sx1v(static_cast<size_t>(dstW));
+            std::vector<float> txv(static_cast<size_t>(dstW));
+            const float xScale = static_cast<float>(sw) / static_cast<float>(dstW);
+            const float yScale = static_cast<float>(sh) / static_cast<float>(dstH);
+            for (int x = 0; x < dstW; ++x) {
+                float fx = (static_cast<float>(x) + 0.5f) * xScale - 0.5f;
+                int s0 = std::clamp(static_cast<int>(std::floor(fx)), 0, sw - 1);
+                sx0v[static_cast<size_t>(x)] = s0;
+                sx1v[static_cast<size_t>(x)] = std::min(sw - 1, s0 + 1);
+                txv[static_cast<size_t>(x)] = std::clamp(fx - static_cast<float>(s0), 0.0f, 1.0f);
+            }
+            for (int y = 0; y < dstH; ++y) {
+                float fy = (static_cast<float>(y) + 0.5f) * yScale - 0.5f;
+                int sy0 = std::clamp(static_cast<int>(std::floor(fy)), 0, sh - 1);
+                int sy1 = std::min(sh - 1, sy0 + 1);
+                float ty = std::clamp(fy - static_cast<float>(sy0), 0.0f, 1.0f);
+                const uint8_t* r0 = src + static_cast<size_t>(sy0 * sw) * 4;
+                const uint8_t* r1 = src + static_cast<size_t>(sy1 * sw) * 4;
+                uint8_t* outRow = dst + static_cast<size_t>(y * dstW) * 4;
+                for (int x = 0; x < dstW; ++x) {
+                    int s0 = sx0v[static_cast<size_t>(x)] * 4;
+                    int s1 = sx1v[static_cast<size_t>(x)] * 4;
+                    float tx = txv[static_cast<size_t>(x)];
+                    float w00 = (1.0f - tx) * (1.0f - ty);
+                    float w10 = tx * (1.0f - ty);
+                    float w01 = (1.0f - tx) * ty;
+                    float w11 = tx * ty;
+                    const uint8_t* p00 = r0 + s0;
+                    const uint8_t* p10 = r0 + s1;
+                    const uint8_t* p01 = r1 + s0;
+                    const uint8_t* p11 = r1 + s1;
+                    float fa = p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11;
+                    uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(fa + 0.5f), 0, 255));
+                    uint8_t* op = outRow + x * 4;
+                    if (a == 0) {
+                        op[0] = op[1] = op[2] = op[3] = 0;
+                    } else {
+                        float pa00 = p00[3] * w00, pa10 = p10[3] * w10, pa01 = p01[3] * w01, pa11 = p11[3] * w11;
+                        float aSum = pa00 + pa10 + pa01 + pa11;
+                        if (aSum > 1e-3f) {
+                            float invSum = 1.0f / aSum;
+                            op[0] = static_cast<uint8_t>(std::clamp(static_cast<int>((p00[0] * pa00 + p10[0] * pa10 + p01[0] * pa01 + p11[0] * pa11) * invSum + 0.5f), 0, 255));
+                            op[1] = static_cast<uint8_t>(std::clamp(static_cast<int>((p00[1] * pa00 + p10[1] * pa10 + p01[1] * pa01 + p11[1] * pa11) * invSum + 0.5f), 0, 255));
+                            op[2] = static_cast<uint8_t>(std::clamp(static_cast<int>((p00[2] * pa00 + p10[2] * pa10 + p01[2] * pa01 + p11[2] * pa11) * invSum + 0.5f), 0, 255));
+                            op[3] = a;
+                        } else {
+                            op[0] = op[1] = op[2] = op[3] = 0;
+                        }
+                    }
+                }
+            }
+            resized = std::move(scaled);
+        }
+        if (resized) {
+            sync::lock_guard<sync::mutex> lk(imgMutex);
+            size_t addBytes = resized->rgba.size();
+            if (sizedImgCache.size() > 256 || sizedImgBytes + addBytes > 24u * 1024u * 1024u) {
+                sizedImgCache.clear();
+                sizedImgBytes = 0;
+            }
+            sizedImgBytes += addBytes;
+            sizedImgCache[key] = resized;
+            return resized;
+        }
+        return base;
+    }
 
     // Inline SVG registry
     std::unordered_map<litehtml::uint_ptr, SvgEntry> svgEntries;
@@ -2803,18 +2971,44 @@ public:
         auto* fh = reinterpret_cast<WebFontHandle*>(opt.font);
         int tdx = 0, tdy = 0;
         currentTranslateForBox(opt.pos.x.value(), opt.pos.y.value(), opt.pos.width.value(), opt.pos.height.value(), tdx, tdy);
-        ActiveClipBox clip = computeClipBox(qd_, originOffsetX + tdx, originOffsetY + tdy, opt.clip);
-        if (clip.x0 >= clip.x1 || clip.y0 >= clip.y1) return;
 
-        GrafState saved = qd_.state();
-        qd_.setClipRect({static_cast<int16_t>(clip.y0), static_cast<int16_t>(clip.x0),
-                         static_cast<int16_t>(clip.y1), static_cast<int16_t>(clip.x1)});
-
+        // Fast viewport reject BEFORE constructing ActiveClipBox or saving GrafState!
+        const GrafState& curSt = qd_.state();
         float lx = static_cast<float>(originOffsetX + tdx) + opt.pos.x.value();
         float ly = static_cast<float>(originOffsetY + tdy) + opt.pos.y.value();
+        float gTop = static_cast<float>(curSt.origin.v) + ly;
+        float gBot = gTop + std::max(opt.pos.height.value(), fh ? fh->cachedMetrics.height * 1.4f : 20.0f);
+        float gLeft = static_cast<float>(curSt.origin.h) + lx;
+        if (gBot < static_cast<float>(curSt.clipRect.top) ||
+            gTop >= static_cast<float>(curSt.clipRect.bottom) ||
+            gLeft >= static_cast<float>(curSt.clipRect.right)) {
+            return;
+        }
+        if (opt.pos.width.value() > 0.0f &&
+            gLeft + opt.pos.width.value() < static_cast<float>(curSt.clipRect.left)) {
+            return;
+        }
+
         RGBColor col = qd_.colorMode() ? RGBColor{opt.color.red, opt.color.green, opt.color.blue} : RGBColor{0, 0, 0};
 
         if (fh && fh->useTrueType) {
+            MacRect prevClip = curSt.clipRect;
+            int clipX0 = std::max<int>(0, prevClip.left);
+            int clipY0 = std::max<int>(0, prevClip.top);
+            int clipX1 = std::min<int>(qd_.screenWidth(), prevClip.right);
+            int clipY1 = std::min<int>(qd_.screenHeight(), prevClip.bottom);
+            bool modifiedClip = false;
+            if (opt.clip) {
+                ActiveClipBox clip = computeClipBox(qd_, originOffsetX + tdx, originOffsetY + tdy, opt.clip);
+                if (clip.x0 >= clip.x1 || clip.y0 >= clip.y1) return;
+                clipX0 = clip.x0; clipY0 = clip.y0; clipX1 = clip.x1; clipY1 = clip.y1;
+                qd_.setClipRect({static_cast<int16_t>(clipY0), static_cast<int16_t>(clipX0),
+                                 static_cast<int16_t>(clipY1), static_cast<int16_t>(clipX1)});
+                modifiedClip = true;
+            } else if (clipX0 >= clipX1 || clipY0 >= clipY1) {
+                return;
+            }
+
             float baselineY = ly + fh->cachedMetrics.ascent;
             size_t tlen = std::strlen(text);
             TrueTypeFonts::instance().drawText(qd_, fh->ttSpec, text, tlen, lx, baselineY, col, effAlpha);
@@ -2826,28 +3020,34 @@ public:
                                     ? col
                                     : RGBColor{fh->decorationColor.red, fh->decorationColor.green, fh->decorationColor.blue};
                 int thick = std::max(1, static_cast<int>(std::lround(fh->decorationThickness)));
-                int gx0 = saved.origin.h + static_cast<int>(std::lround(lx));
-                int gx1 = saved.origin.h + static_cast<int>(std::lround(lx + w));
+                int gx0 = curSt.origin.h + static_cast<int>(std::lround(lx));
+                int gx1 = curSt.origin.h + static_cast<int>(std::lround(lx + w));
                 auto drawDecoLine = [&](int lineGy) {
                     for (int dy = 0; dy < thick; ++dy) {
                         int y = lineGy + dy;
-                        if (y < clip.y0 || y >= clip.y1) continue;
-                        int a = std::max(gx0, clip.x0);
-                        int b = std::min(gx1, clip.x1);
+                        if (y < clipY0 || y >= clipY1) continue;
+                        int a = std::max(gx0, clipX0);
+                        int b = std::min(gx1, clipX1);
                         for (int x = a; x < b; ++x) blendPixelFast(qd_, x, y, dcol, effAlpha);
                     }
                 };
                 if (fh->decorationLine & litehtml::text_decoration_line_underline) {
-                    drawDecoLine(saved.origin.v + static_cast<int>(std::lround(baselineY + fh->cachedMetrics.underlinePos)));
+                    drawDecoLine(curSt.origin.v + static_cast<int>(std::lround(baselineY + fh->cachedMetrics.underlinePos)));
                 }
                 if (fh->decorationLine & litehtml::text_decoration_line_line_through) {
-                    drawDecoLine(saved.origin.v + static_cast<int>(std::lround(baselineY - fh->cachedMetrics.xHeight * 0.45f)));
+                    drawDecoLine(curSt.origin.v + static_cast<int>(std::lround(baselineY - fh->cachedMetrics.xHeight * 0.45f)));
                 }
                 if (fh->decorationLine & litehtml::text_decoration_line_overline) {
-                    drawDecoLine(saved.origin.v + static_cast<int>(std::lround(ly + 1.0f)));
+                    drawDecoLine(curSt.origin.v + static_cast<int>(std::lround(ly + 1.0f)));
                 }
             }
+            if (modifiedClip) qd_.setClipRect(prevClip);
         } else {
+            ActiveClipBox clip = computeClipBox(qd_, originOffsetX + tdx, originOffsetY + tdy, opt.clip);
+            if (clip.x0 >= clip.x1 || clip.y0 >= clip.y1) return;
+            GrafState saved = curSt;
+            qd_.setClipRect({static_cast<int16_t>(clip.y0), static_cast<int16_t>(clip.x0),
+                             static_cast<int16_t>(clip.y1), static_cast<int16_t>(clip.x1)});
             qd_.state().txFont = fh ? fh->bmpFontId : static_cast<int16_t>(FONT_GENEVA);
             qd_.state().txFace = fh ? fh->bmpStyle  : static_cast<uint8_t>(STYLE_PLAIN);
             qd_.state().txMode = srcOr;
@@ -2855,8 +3055,8 @@ public:
             int asc = BitmapFonts::fontAscent(qd_.state().txFont);
             qd_.drawStringAt(static_cast<int16_t>(std::lround(lx)),
                              static_cast<int16_t>(std::lround(ly + asc)), text);
+            qd_.state() = saved;
         }
-        qd_.state() = saved;
     }
 
     void draw_text_shadow(litehtml::uint_ptr hdc, const char* text,
@@ -2963,20 +3163,22 @@ public:
 
             if (imgCache.find(url) == imgCache.end()) {
                 if (imgCache.size() > 320) imgCache.clear();
-                imgCache[url] = DecodedImage{};
+                imgCache[url] = std::make_shared<DecodedImage>();
                 needFetch = true;
             }
         }
 
         if (needFetch) {
             if (url.rfind("data:", 0) == 0) {
-                DecodedImage img;
-                if (decodeDataUriImage(url, img)) {
+                auto img = std::make_shared<DecodedImage>();
+                if (decodeDataUriImage(url, *img)) {
                     sync::lock_guard<sync::mutex> lk(imgMutex);
                     imgCache[url] = std::move(img);
                 } else {
                     sync::lock_guard<sync::mutex> lk(imgMutex);
-                    imgCache[url].failed = true;
+                    auto failed = std::make_shared<DecodedImage>();
+                    failed->failed = true;
+                    imgCache[url] = std::move(failed);
                 }
             } else if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) {
                 if (onRequestImage) onRequestImage(url);
@@ -2993,37 +3195,15 @@ public:
         auto itUrl = imgIdToUrl.find(image_id);
         if (itUrl == imgIdToUrl.end()) return;
         auto it = imgCache.find(itUrl->second);
-        if (it == imgCache.end() || !it->second.ready || it->second.width <= 0 || it->second.height <= 0) return;
-        sz.width  = litehtml::pixel_t(it->second.width);
-        sz.height = litehtml::pixel_t(it->second.height);
+        if (it == imgCache.end() || !it->second || !it->second->ready ||
+            it->second->width <= 0 || it->second->height <= 0) return;
+        sz.width  = litehtml::pixel_t(it->second->width);
+        sz.height = litehtml::pixel_t(it->second->height);
     }
 
     void draw_image(litehtml::uint_ptr, const litehtml::background_layer& layer,
                     litehtml::uint_ptr image_id, const litehtml::clipping* clip) override {
         if (image_id == 0) return;
-        DecodedImage snap;
-        {
-            sync::lock_guard<sync::mutex> lk(imgMutex);
-            auto itUrl = imgIdToUrl.find(image_id);
-            if (itUrl == imgIdToUrl.end()) return;
-            auto found = imgCache.find(itUrl->second);
-            if (found == imgCache.end() || !found->second.ready || found->second.rgba.empty()) return;
-            snap = found->second;
-        }
-
-        int dstW = static_cast<int>(std::lround(layer.origin_box.width.value()));
-        int dstH = static_cast<int>(std::lround(layer.origin_box.height.value()));
-        if (dstW <= 0 || dstH <= 0) return;
-
-        // Re-rasterize SVG background images at exact target size for razor-sharp edges!
-        if (snap.isSvg && !snap.svgSource.empty() && (snap.width != dstW || snap.height != dstH) &&
-            dstW <= 1024 && dstH <= 1024) {
-            DecodedImage crisp;
-            svg::RGBA black{0, 0, 0, 255, false, false, false, {}};
-            if (svg::rasterizeSvg(snap.svgSource, dstW, dstH, black, false, black, crisp)) {
-                snap = std::move(crisp);
-            }
-        }
 
         int tdx = 0, tdy = 0;
         currentTranslate(tdx, tdy);
@@ -3031,12 +3211,33 @@ public:
         int gxOff = qd_.state().origin.h + originOffsetX + tdx;
         int gyOff = qd_.state().origin.v + originOffsetY + tdy;
 
-        // Intersect with layer.clip_box
+        // Intersect with layer.clip_box BEFORE touching mutex or SVG cache!
         cb.x0 = std::max(cb.x0, gxOff + static_cast<int>(std::floor(layer.clip_box.x.value())));
         cb.y0 = std::max(cb.y0, gyOff + static_cast<int>(std::floor(layer.clip_box.y.value())));
         cb.x1 = std::min(cb.x1, gxOff + static_cast<int>(std::ceil(layer.clip_box.x.value() + layer.clip_box.width.value())));
         cb.y1 = std::min(cb.y1, gyOff + static_cast<int>(std::ceil(layer.clip_box.y.value() + layer.clip_box.height.value())));
         if (cb.x0 >= cb.x1 || cb.y0 >= cb.y1) return;
+
+        int dstW = static_cast<int>(std::lround(layer.origin_box.width.value()));
+        int dstH = static_cast<int>(std::lround(layer.origin_box.height.value()));
+        if (dstW <= 0 || dstH <= 0) return;
+
+        std::string imgUrl;
+        std::shared_ptr<const DecodedImage> snap;
+        {
+            sync::lock_guard<sync::mutex> lk(imgMutex);
+            auto itUrl = imgIdToUrl.find(image_id);
+            if (itUrl == imgIdToUrl.end()) return;
+            imgUrl = itUrl->second;
+            auto found = imgCache.find(imgUrl);
+            if (found == imgCache.end() || !found->second || !found->second->ready || found->second->rgba.empty()) return;
+            snap = found->second;
+        }
+
+        // Cached crisp SVG rasterization & pre-scaled bilinear raster cache (computed ONCE, 1:1 on every scroll frame!)
+        if (snap->width != dstW || snap->height != dstH) {
+            snap = getOrResizeImage(imgUrl, snap, dstW, dstH);
+        }
 
         litehtml::position radBox(
             litehtml::pixel_t(static_cast<float>(gxOff) + layer.border_box.x.value()),
@@ -3056,7 +3257,7 @@ public:
         }
 
         if (layer.repeat == litehtml::background_repeat_no_repeat) {
-            blitRgbaBilinear(qd_, snap, ox, oy, dstW, dstH, cb, &radBox, &layer.border_radius, op, maskPtr);
+            blitRgbaBilinear(qd_, *snap, ox, oy, dstW, dstH, cb, &radBox, &layer.border_radius, op, maskPtr);
         } else {
             bool repX = (layer.repeat == litehtml::background_repeat_repeat || layer.repeat == litehtml::background_repeat_repeat_x);
             bool repY = (layer.repeat == litehtml::background_repeat_repeat || layer.repeat == litehtml::background_repeat_repeat_y);
@@ -3067,7 +3268,7 @@ public:
             int tiles = 0;
             for (int ty = startY; ty < endY && tiles < 512; ty += dstH) {
                 for (int tx = startX; tx < endX && tiles < 512; tx += dstW) {
-                    blitRgbaBilinear(qd_, snap, tx, ty, dstW, dstH, cb, &radBox, &layer.border_radius, op, maskPtr);
+                    blitRgbaBilinear(qd_, *snap, tx, ty, dstW, dstH, cb, &radBox, &layer.border_radius, op, maskPtr);
                     ++tiles;
                 }
             }
@@ -3120,7 +3321,7 @@ public:
                         : std::max(std::max(rx0 - lx, lx - (rx0 + rw)), std::max(ry0 - ly, ly - (ry0 + rh)));
                     float cov = std::clamp(0.5f - sd * scaleApprox, 0.0f, 1.0f);
                     if (cov <= 0.004f) continue;
-                    if (!cb.roundedClips.empty()) cov *= cb.coverage(gx, gy);
+                    if (cb.hasRoundedClips()) cov *= cb.coverage(gx, gy);
                     if (masked) cov *= sampleMaskStack(gx, gy);
                     uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(cov * effA)), 0, 255));
                     if (a > 0) blendPixelFast(qd_, gx, gy, rgb, a);
@@ -3151,9 +3352,10 @@ public:
         RGBColor rgb{color.red, color.green, color.blue};
         bool rounded = hasAnyRadius(layer.border_radius);
         bool masked = !maskStack.empty();
+        bool needRoundClip = cb.hasRoundedClips() && !cb.isRectFullyInsideRoundedClips(x0, y0, x1, y1);
 
-        // Ultra-fast path for opaque unrounded unmasked rects without rounded parent clips!
-        if (!rounded && !masked && cb.roundedClips.empty() && effA >= 253) {
+        // Ultra-fast path for opaque unrounded unmasked rects (including children fully inside rounded clips!)
+        if (!rounded && !masked && !needRoundClip && effA >= 253) {
             MacRect localR{
                 static_cast<int16_t>(y0 - qd_.state().origin.v),
                 static_cast<int16_t>(x0 - qd_.state().origin.h),
@@ -3176,12 +3378,78 @@ public:
         float rbw = layer.border_box.width.value();
         float rbh = layer.border_box.height.value();
 
+        // Fast 3-band fill for opaque unmasked rounded rects (e.g., GitHub 800x4000 cards, pills!):
+        // fills straight interior bands with fillRectRGB and runs SDF ONLY on the 4 tiny corner boxes!
+        if (rounded && !masked && !needRoundClip && effA >= 253 && qd_.colorMode()) {
+            float topR = std::max(layer.border_radius.top_left_y.value(), layer.border_radius.top_right_y.value());
+            float botR = std::max(layer.border_radius.bottom_left_y.value(), layer.border_radius.bottom_right_y.value());
+            float tlRx = layer.border_radius.top_left_x.value();
+            float trRx = layer.border_radius.top_right_x.value();
+            float blRx = layer.border_radius.bottom_left_x.value();
+            float brRx = layer.border_radius.bottom_right_x.value();
+
+            int midY0 = std::clamp(static_cast<int>(std::ceil(rby + topR)) + 1, y0, y1);
+            int midY1 = std::clamp(static_cast<int>(std::floor(rby + rbh - botR)) - 1, midY0, y1);
+
+            auto fillGlobalSpan = [&](int fx0, int fy0, int fx1, int fy1) {
+                fx0 = std::max(fx0, x0); fx1 = std::min(fx1, x1);
+                fy0 = std::max(fy0, y0); fy1 = std::min(fy1, y1);
+                if (fx0 < fx1 && fy0 < fy1) {
+                    qd_.fillRectRGB({
+                        static_cast<int16_t>(fy0 - qd_.state().origin.v),
+                        static_cast<int16_t>(fx0 - qd_.state().origin.h),
+                        static_cast<int16_t>(fy1 - qd_.state().origin.v),
+                        static_cast<int16_t>(fx1 - qd_.state().origin.h)
+                    }, rgb);
+                }
+            };
+            auto fillCornerBand = [&](int cx0, int cy0, int cx1, int cy1) {
+                cx0 = std::max(cx0, x0); cx1 = std::min(cx1, x1);
+                cy0 = std::max(cy0, y0); cy1 = std::min(cy1, y1);
+                for (int gy = cy0; gy < cy1; ++gy) {
+                    float fy = static_cast<float>(gy) + 0.5f;
+                    for (int gx = cx0; gx < cx1; ++gx) {
+                        float sd = roundedRectSDF(static_cast<float>(gx) + 0.5f, fy, rbx, rby, rbw, rbh, layer.border_radius);
+                        if (sd >= 0.5f) continue;
+                        if (sd <= -0.5f) qd_.setPixelRGBGlobal(gx, gy, rgb);
+                        else blendPixelFast(qd_, gx, gy, rgb, static_cast<uint8_t>(std::lround((0.5f - sd) * 255.0f)));
+                    }
+                }
+            };
+
+            // 1. Center horizontal slab (0 SDF calls!)
+            fillGlobalSpan(x0, midY0, x1, midY1);
+            // 2. Top slab (left corner SDF, straight middle fill, right corner SDF)
+            if (midY0 > y0) {
+                int topX0 = std::clamp(static_cast<int>(std::ceil(rbx + tlRx)) + 1, x0, x1);
+                int topX1 = std::clamp(static_cast<int>(std::floor(rbx + rbw - trRx)) - 1, topX0, x1);
+                fillCornerBand(x0, y0, topX0, midY0);
+                fillGlobalSpan(topX0, y0, topX1, midY0);
+                fillCornerBand(topX1, y0, x1, midY0);
+            }
+            // 3. Bottom slab (left corner SDF, straight middle fill, right corner SDF)
+            if (y1 > midY1) {
+                int botX0 = std::clamp(static_cast<int>(std::ceil(rbx + blRx)) + 1, x0, x1);
+                int botX1 = std::clamp(static_cast<int>(std::floor(rbx + rbw - brRx)) - 1, botX0, x1);
+                fillCornerBand(x0, midY1, botX0, y1);
+                fillGlobalSpan(botX0, midY1, botX1, y1);
+                fillCornerBand(botX1, midY1, x1, y1);
+            }
+            return;
+        }
+
+        int coreX0 = rounded ? (static_cast<int>(std::ceil(rbx + std::max(layer.border_radius.top_left_x.value(), layer.border_radius.bottom_left_x.value()))) + 1) : x0;
+        int coreX1 = rounded ? (static_cast<int>(std::floor(rbx + rbw - std::max(layer.border_radius.top_right_x.value(), layer.border_radius.bottom_right_x.value()))) - 1) : x1;
+        int coreY0 = rounded ? (static_cast<int>(std::ceil(rby + std::max(layer.border_radius.top_left_y.value(), layer.border_radius.top_right_y.value()))) + 1) : y0;
+        int coreY1 = rounded ? (static_cast<int>(std::floor(rby + rbh - std::max(layer.border_radius.bottom_left_y.value(), layer.border_radius.bottom_right_y.value()))) - 1) : y1;
+
         for (int gy = y0; gy < y1; ++gy) {
             float fy = static_cast<float>(gy) + 0.5f;
+            bool inCoreY = (gy >= coreY0 && gy < coreY1);
             for (int gx = x0; gx < x1; ++gx) {
-                float cov = cb.roundedClips.empty() ? 1.0f : cb.coverage(gx, gy);
+                float cov = !needRoundClip ? 1.0f : cb.coverage(gx, gy);
                 if (cov <= 0.001f) continue;
-                if (rounded) {
+                if (rounded && !(inCoreY || (gx >= coreX0 && gx < coreX1))) {
                     float sd = roundedRectSDF(static_cast<float>(gx) + 0.5f, fy, rbx, rby, rbw, rbh, layer.border_radius);
                     if (sd >= 0.5f) continue;
                     if (sd > -0.5f) cov = std::min(cov, std::clamp(0.5f - sd, 0.0f, 1.0f));
@@ -3226,10 +3494,11 @@ public:
         bool masked = !maskStack.empty();
         float op = currentOpacity();
 
+        bool needRoundClip = cb.hasRoundedClips() && !cb.isRectFullyInsideRoundedClips(x0, y0, x1, y1);
         for (int gy = y0; gy < y1; ++gy) {
             float fy = static_cast<float>(gy) + 0.5f;
             for (int gx = x0; gx < x1; ++gx) {
-                float cov = cb.roundedClips.empty() ? 1.0f : cb.coverage(gx, gy);
+                float cov = !needRoundClip ? 1.0f : cb.coverage(gx, gy);
                 if (cov <= 0.001f) continue;
                 float fx = static_cast<float>(gx) + 0.5f;
                 if (rounded) {
@@ -3277,11 +3546,12 @@ public:
         float rbh = layer.border_box.height.value();
         bool rounded = hasAnyRadius(layer.border_radius);
         float op = currentOpacity();
+        bool needRoundClip = cb.hasRoundedClips() && !cb.isRectFullyInsideRoundedClips(x0, y0, x1, y1);
 
         for (int gy = y0; gy < y1; ++gy) {
             float fy = static_cast<float>(gy) + 0.5f;
             for (int gx = x0; gx < x1; ++gx) {
-                float cov = cb.roundedClips.empty() ? 1.0f : cb.coverage(gx, gy);
+                float cov = !needRoundClip ? 1.0f : cb.coverage(gx, gy);
                 if (cov <= 0.001f) continue;
                 float fx = static_cast<float>(gx) + 0.5f;
                 if (rounded) {
@@ -3289,7 +3559,8 @@ public:
                     if (sd >= 0.5f) continue;
                     if (sd > -0.5f) cov = std::min(cov, std::clamp(0.5f - sd, 0.0f, 1.0f));
                 }
-                float t = std::hypot((fx - cx) / rx, (fy - cy) / ry);
+                float dxn = (fx - cx) / rx, dyn = (fy - cy) / ry;
+                float t = std::sqrt(dxn * dxn + dyn * dyn);
                 auto c = sampleGradientStops(grad.color_points, t);
                 uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(c.alpha * cov * op)), 0, 255));
                 if (a > 0) blendPixelFast(qd_, gx, gy, {c.red, c.green, c.blue}, a);
@@ -3324,11 +3595,12 @@ public:
         float rbh = layer.border_box.height.value();
         bool rounded = hasAnyRadius(layer.border_radius);
         float op = currentOpacity();
+        bool needRoundClip = cb.hasRoundedClips() && !cb.isRectFullyInsideRoundedClips(x0, y0, x1, y1);
 
         for (int gy = y0; gy < y1; ++gy) {
             float fy = static_cast<float>(gy) + 0.5f;
             for (int gx = x0; gx < x1; ++gx) {
-                float cov = cb.roundedClips.empty() ? 1.0f : cb.coverage(gx, gy);
+                float cov = !needRoundClip ? 1.0f : cb.coverage(gx, gy);
                 if (cov <= 0.001f) continue;
                 float fx = static_cast<float>(gx) + 0.5f;
                 if (rounded) {
@@ -3396,7 +3668,7 @@ public:
                         float sd = std::max(std::max(sx0 - lx, lx - sx1), std::max(sy0 - ly, ly - sy1));
                         float cov = std::clamp(0.5f - sd * scaleApprox, 0.0f, 1.0f);
                         if (cov <= 0.005f) continue;
-                        if (!cb.roundedClips.empty()) cov *= cb.coverage(gx, gy);
+                        if (cb.hasRoundedClips()) cov *= cb.coverage(gx, gy);
                         uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(cov * baseA)), 0, 255));
                         if (a > 0) blendPixelFast(qd_, gx, gy, col, a);
                     }
@@ -3454,15 +3726,30 @@ public:
             int y0 = std::max(cb.y0, static_cast<int>(std::floor(by)));
             int x1 = std::min(cb.x1, static_cast<int>(std::ceil(bx + bw)));
             int y1 = std::min(cb.y1, static_cast<int>(std::ceil(by + bh)));
+            if (x0 >= x1 || y0 >= y1) return;
+
+            int skipX0 = static_cast<int>(std::ceil(bx + lw + std::max(borders.radius.top_left_x.value(), borders.radius.bottom_left_x.value()))) + 1;
+            int skipX1 = static_cast<int>(std::floor(bx + bw - rw - std::max(borders.radius.top_right_x.value(), borders.radius.bottom_right_x.value()))) - 1;
+            int skipY0 = static_cast<int>(std::ceil(by + tw)) + 1;
+            int skipY1 = static_cast<int>(std::floor(by + bh - bwEdge)) - 1;
+            int sideSkipX0 = static_cast<int>(std::ceil(bx + lw)) + 1;
+            int sideSkipX1 = static_cast<int>(std::floor(bx + bw - rw)) - 1;
+            int sideSkipY0 = static_cast<int>(std::ceil(by + tw + std::max(borders.radius.top_left_y.value(), borders.radius.top_right_y.value()))) + 1;
+            int sideSkipY1 = static_cast<int>(std::floor(by + bh - bwEdge - std::max(borders.radius.bottom_left_y.value(), borders.radius.bottom_right_y.value()))) - 1;
+            bool needRoundClip = cb.hasRoundedClips() && !cb.isRectFullyInsideRoundedClips(x0, y0, x1, y1);
 
             for (int gy = y0; gy < y1; ++gy) {
                 float fy = static_cast<float>(gy) + 0.5f;
+                int rowSkipX0 = 1, rowSkipX1 = 0;
+                if (gy >= sideSkipY0 && gy < sideSkipY1 && sideSkipX0 < sideSkipX1) {
+                    rowSkipX0 = sideSkipX0; rowSkipX1 = sideSkipX1;
+                } else if (gy >= skipY0 && gy < skipY1 && skipX0 < skipX1) {
+                    rowSkipX0 = skipX0; rowSkipX1 = skipX1;
+                }
                 for (int gx = x0; gx < x1; ++gx) {
-                    // Quick interior skip for fast rendering of large rounded boxes
-                    if (gx > x0 + static_cast<int>(std::ceil(lw + borders.radius.top_left_x.value() + borders.radius.bottom_left_x.value())) &&
-                        gx < x1 - static_cast<int>(std::ceil(rw + borders.radius.top_right_x.value() + borders.radius.bottom_right_x.value())) &&
-                        gy > y0 + static_cast<int>(std::ceil(tw)) + 1 &&
-                        gy < y1 - static_cast<int>(std::ceil(bwEdge)) - 1) {
+                    // O(1) horizontal scanline jump across the empty interior of large cards AND pills!
+                    if (gx >= rowSkipX0 && gx < rowSkipX1) {
+                        gx = rowSkipX1 - 1;
                         continue;
                     }
                     float fx = static_cast<float>(gx) + 0.5f;
@@ -3476,7 +3763,7 @@ public:
                     }
                     float ring = std::clamp(covOut - covIn, 0.0f, 1.0f);
                     if (ring <= 0.005f) continue;
-                    if (!cb.roundedClips.empty()) ring *= cb.coverage(gx, gy);
+                    if (needRoundClip) ring *= cb.coverage(gx, gy);
                     // Pick nearest side color
                     float dTop = fy - by, dBot = (by + bh) - fy, dLeft = fx - bx, dRight = (bx + bw) - fx;
                     const litehtml::border* sb = &borders.top;
@@ -3500,6 +3787,16 @@ public:
             RGBColor col = qd_.colorMode() ? RGBColor{b.color.red, b.color.green, b.color.blue} : RGBColor{0, 0, 0};
             uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(b.color.alpha * op)), 0, 255));
             int bwPx = std::max(1, static_cast<int>(std::lround(b.width.value())));
+            bool needRoundClip = cb.hasRoundedClips() && !cb.isRectFullyInsideRoundedClips(sx0, sy0, sx1, sy1);
+            if (!needRoundClip && b.style == litehtml::border_style_solid && a >= 253 && qd_.colorMode()) {
+                qd_.fillRectRGB({
+                    static_cast<int16_t>(sy0 - qd_.state().origin.v),
+                    static_cast<int16_t>(sx0 - qd_.state().origin.h),
+                    static_cast<int16_t>(sy1 - qd_.state().origin.v),
+                    static_cast<int16_t>(sx1 - qd_.state().origin.h)
+                }, col);
+                return;
+            }
             for (int y = sy0; y < sy1; ++y) {
                 for (int x = sx0; x < sx1; ++x) {
                     if (b.style == litehtml::border_style_dashed) {
@@ -3509,7 +3806,7 @@ public:
                         int coord = horizontal ? x : y;
                         if (((coord / std::max(1, bwPx * 2)) & 1) != 0) continue;
                     }
-                    float cov = cb.roundedClips.empty() ? 1.0f : cb.coverage(x, y);
+                    float cov = !needRoundClip ? 1.0f : cb.coverage(x, y);
                     if (cov > 0.01f) blendPixelFast(qd_, x, y, col, static_cast<uint8_t>(std::lround(cov * a)));
                 }
             }
@@ -3578,27 +3875,91 @@ public:
             int y1 = std::min(cb.y1, static_cast<int>(std::ceil(sy + sh + pad)));
             if (x0 >= x1 || y0 >= y1) return;
 
+            // Precomputed 512-entry 0.5 * erfc(u) LUT over [-3.5, +3.5] (~20x faster than libm std::erfc!)
+            static const std::array<float, 512> kErfcHalfLut = []() {
+                std::array<float, 512> lut{};
+                for (int i = 0; i < 512; ++i) {
+                    float u = -3.5f + (7.0f * static_cast<float>(i)) / 511.0f;
+                    lut[i] = 0.5f * std::erfc(u);
+                }
+                return lut;
+            }();
+            auto fastErfcHalf = [&](float u) -> float {
+                if (u <= -3.5f) return 1.0f;
+                if (u >= 3.5f)  return 0.0f;
+                return kErfcHalfLut[static_cast<size_t>((u + 3.5f) * (511.0f / 7.0f))];
+            };
+            float invSqrt2Sigma = 1.0f / (1.41421356f * sigma);
+
+            // Pill-safe O(1) scanline skip across the opaque interior of the box + row-constant straight top/bottom shadow spans!
+            float bMaxL = std::min(bw * 0.5f, std::max(radius.top_left_x.value(), radius.bottom_left_x.value()));
+            float bMaxR = std::min(bw * 0.5f, std::max(radius.top_right_x.value(), radius.bottom_right_x.value()));
+            float bMaxT = std::min(bh * 0.5f, std::max(radius.top_left_y.value(), radius.top_right_y.value()));
+            float bMaxB = std::min(bh * 0.5f, std::max(radius.bottom_left_y.value(), radius.bottom_right_y.value()));
+            int coreX0 = static_cast<int>(std::ceil(bx + bMaxL)) + 1;
+            int coreX1 = static_cast<int>(std::floor(bx + bw - bMaxR)) - 1;
+            int coreY0 = static_cast<int>(std::ceil(by + bMaxT)) + 1;
+            int coreY1 = static_cast<int>(std::floor(by + bh - bMaxB)) - 1;
+            int boxInX0 = static_cast<int>(std::ceil(bx)) + 1;
+            int boxInX1 = static_cast<int>(std::floor(bx + bw)) - 1;
+            int boxInY0 = static_cast<int>(std::ceil(by)) + 1;
+            int boxInY1 = static_cast<int>(std::floor(by + bh)) - 1;
+
+            float sMaxL = std::min(sw * 0.5f, std::max(sRad.top_left_x.value(), sRad.bottom_left_x.value()));
+            float sMaxR = std::min(sw * 0.5f, std::max(sRad.top_right_x.value(), sRad.bottom_right_x.value()));
+            int flatX0 = std::max(x0, std::max(coreX0, static_cast<int>(std::ceil(sx + sMaxL)) + 1));
+            int flatX1 = std::min(x1, std::min(coreX1, static_cast<int>(std::floor(sx + sw - sMaxR)) - 1));
+            bool needRoundClip = cb.hasRoundedClips() && !cb.isRectFullyInsideRoundedClips(x0, y0, x1, y1);
+
             for (int gy = y0; gy < y1; ++gy) {
                 float fy = static_cast<float>(gy) + 0.5f;
+                int skipX0 = 1, skipX1 = 0;
+                if (gy >= coreY0 && gy < coreY1 && boxInX0 < boxInX1) {
+                    skipX0 = boxInX0; skipX1 = boxInX1;
+                } else if (gy >= boxInY0 && gy < boxInY1 && coreX0 < coreX1) {
+                    skipX0 = coreX0; skipX1 = coreX1;
+                }
+
+                // Above or below the box, the entire straight middle X-interval [flatX0, flatX1) has constant alpha!
+                bool hasFlatSpan = (!needRoundClip && flatX0 < flatX1 && (fy <= by - 0.5f || fy >= by + bh + 0.5f));
+                uint8_t flatAlpha = 0;
+                if (hasFlatSpan) {
+                    float sdSh = std::max(sy - fy, fy - (sy + sh));
+                    float falloff = (blur < 0.5f)
+                                        ? std::clamp(0.5f - sdSh, 0.0f, 1.0f)
+                                        : fastErfcHalf(sdSh * invSqrt2Sigma);
+                    float fa = falloff * maxAlpha;
+                    if (fa > 0.004f) flatAlpha = static_cast<uint8_t>(std::clamp(static_cast<int>(fa * 255.0f + 0.5f), 0, 255));
+                }
+
                 for (int gx = x0; gx < x1; ++gx) {
+                    if (gx >= skipX0 && gx < skipX1) {
+                        gx = skipX1 - 1;
+                        continue;
+                    }
+                    if (hasFlatSpan && gx >= flatX0 && gx < flatX1) {
+                        if (flatAlpha > 0) {
+                            for (int fxI = flatX0; fxI < flatX1; ++fxI) {
+                                blendPixelFast(qd_, fxI, gy, col, flatAlpha);
+                            }
+                        }
+                        gx = flatX1 - 1;
+                        continue;
+                    }
                     float fx = static_cast<float>(gx) + 0.5f;
                     // Outset shadow paints ONLY outside the element's border box
                     float sdBox = roundedRectSDF(fx, fy, bx, by, bw, bh, radius);
                     if (sdBox <= -0.5f) continue;
-                    float outsideMask = std::clamp(sdBox + 0.5f, 0.0f, 1.0f);
+                    float outsideMask = (sdBox >= 0.5f) ? 1.0f : (sdBox + 0.5f);
 
                     float sdSh = roundedRectSDF(fx, fy, sx, sy, sw, sh, sRad);
-                    float falloff = 0.0f;
-                    if (blur < 0.5f) {
-                        falloff = std::clamp(0.5f - sdSh, 0.0f, 1.0f);
-                    } else {
-                        // Smooth Gaussian-like CDF approximation: 0.5 * erfc(sd / (sqrt(2)*sigma))
-                        falloff = 0.5f * std::erfc(sdSh / (1.41421356f * sigma));
-                    }
+                    float falloff = (blur < 0.5f)
+                                        ? std::clamp(0.5f - sdSh, 0.0f, 1.0f)
+                                        : fastErfcHalf(sdSh * invSqrt2Sigma);
                     float a = falloff * outsideMask * maxAlpha;
                     if (a > 0.004f) {
-                        if (!cb.roundedClips.empty()) a *= cb.coverage(gx, gy);
-                        blendPixelFast(qd_, gx, gy, col, static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(a * 255.0f)), 0, 255)));
+                        if (needRoundClip) a *= cb.coverage(gx, gy);
+                        blendPixelFast(qd_, gx, gy, col, static_cast<uint8_t>(std::clamp(static_cast<int>(a * 255.0f + 0.5f), 0, 255)));
                     }
                 }
             }
@@ -3613,6 +3974,7 @@ public:
             float sy = by + shadow.y.value() + spread;
             float sw = std::max(0.0f, bw - spread * 2.0f);
             float sh = std::max(0.0f, bh - spread * 2.0f);
+            bool needRoundClip = cb.hasRoundedClips() && !cb.isRectFullyInsideRoundedClips(x0, y0, x1, y1);
             for (int gy = y0; gy < y1; ++gy) {
                 float fy = static_cast<float>(gy) + 0.5f;
                 for (int gx = x0; gx < x1; ++gx) {
@@ -3625,8 +3987,8 @@ public:
                                                   : (0.5f * std::erfc(-sdIn / (1.41421356f * sigma)));
                     float a = falloff * insideMask * maxAlpha;
                     if (a > 0.004f) {
-                        if (!cb.roundedClips.empty()) a *= cb.coverage(gx, gy);
-                        blendPixelFast(qd_, gx, gy, col, static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(a * 255.0f)), 0, 255)));
+                        if (needRoundClip) a *= cb.coverage(gx, gy);
+                        blendPixelFast(qd_, gx, gy, col, static_cast<uint8_t>(std::clamp(static_cast<int>(a * 255.0f + 0.5f), 0, 255)));
                     }
                 }
             }
@@ -3664,24 +4026,22 @@ public:
 
             if (ml.source.type == litehtml::image::type_url && ml.source.image_id.has_value()) {
                 litehtml::uint_ptr imgId = *ml.source.image_id;
-                DecodedImage snap;
+                std::string imgUrl;
+                std::shared_ptr<const DecodedImage> snap;
                 {
                     sync::lock_guard<sync::mutex> lk(imgMutex);
                     auto itU = imgIdToUrl.find(imgId);
                     if (itU != imgIdToUrl.end()) {
-                        auto itI = imgCache.find(itU->second);
-                        if (itI != imgCache.end() && itI->second.ready) snap = itI->second;
+                        imgUrl = itU->second;
+                        auto itI = imgCache.find(imgUrl);
+                        if (itI != imgCache.end() && itI->second && itI->second->ready) snap = itI->second;
                     }
                 }
-                if (snap.ready && snap.width > 0 && snap.height > 0) {
-                    if (snap.isSvg && !snap.svgSource.empty() && am.originW > 0 && am.originH > 0 &&
-                        (snap.width != am.originW || snap.height != am.originH) &&
+                if (snap && snap->ready && snap->width > 0 && snap->height > 0) {
+                    if (snap->isSvg && am.originW > 0 && am.originH > 0 &&
+                        (snap->width != am.originW || snap->height != am.originH) &&
                         am.originW <= 512 && am.originH <= 512) {
-                        DecodedImage crisp;
-                        svg::RGBA black{0, 0, 0, 255, false, false, false, {}};
-                        if (svg::rasterizeSvg(snap.svgSource, am.originW, am.originH, black, false, black, crisp)) {
-                            snap = std::move(crisp);
-                        }
+                        snap = getOrResizeImage(imgUrl, snap, am.originW, am.originH);
                     }
                     am.img = std::move(snap);
                     am.valid = true;
@@ -4372,23 +4732,23 @@ void MediaElement::draw(litehtml::uint_ptr, litehtml::pixel_t x, litehtml::pixel
     if (hasLiveFrame) {
         blitRgbaBilinear(qd, frameSnap, gx0, gy0, w, h, cb, nullptr, nullptr, 1.0f);
     } else if (posterImgId != 0) {
-        DecodedImage posterSnap;
+        std::shared_ptr<const DecodedImage> posterSnap;
         {
             sync::lock_guard<sync::mutex> lk(owner_->imgMutex);
             auto itU = owner_->imgIdToUrl.find(posterImgId);
             if (itU != owner_->imgIdToUrl.end()) {
                 auto itI = owner_->imgCache.find(itU->second);
-                if (itI != owner_->imgCache.end() && itI->second.ready) posterSnap = itI->second;
+                if (itI != owner_->imgCache.end() && itI->second && itI->second->ready) posterSnap = itI->second;
             }
         }
-        if (posterSnap.ready && posterSnap.width > 0 && posterSnap.height > 0) {
+        if (posterSnap && posterSnap->ready && posterSnap->width > 0 && posterSnap->height > 0) {
             // Aspect-ratio preserving fit inside video frame
-            float scale = std::min(static_cast<float>(w) / posterSnap.width, static_cast<float>(h) / posterSnap.height);
-            int dw = std::max(1, static_cast<int>(std::lround(posterSnap.width * scale)));
-            int dh = std::max(1, static_cast<int>(std::lround(posterSnap.height * scale)));
+            float scale = std::min(static_cast<float>(w) / posterSnap->width, static_cast<float>(h) / posterSnap->height);
+            int dw = std::max(1, static_cast<int>(std::lround(posterSnap->width * scale)));
+            int dh = std::max(1, static_cast<int>(std::lround(posterSnap->height * scale)));
             int dx = gx0 + (w - dw) / 2;
             int dy = gy0 + (h - dh) / 2;
-            blitRgbaBilinear(qd, posterSnap, dx, dy, dw, dh, cb, nullptr, nullptr, 1.0f);
+            blitRgbaBilinear(qd, *posterSnap, dx, dy, dw, dh, cb, nullptr, nullptr, 1.0f);
         }
     }
 
@@ -4889,14 +5249,15 @@ void WebEngine::processOneImageJobSync() {
     imgQueue_.pop_front();
     if (job.generation != pageGen_.load()) return;
     HttpResponse resp = HttpClient::getCached(job.url, job.referer, 8);
-    DecodedImage img;
+    auto img = std::make_shared<DecodedImage>();
     bool ok = resp.ok && !resp.body.empty() &&
-              decodeImageBytes(resp.body.data(), resp.body.size(), img);
+              decodeImageBytes(resp.body.data(), resp.body.size(), *img);
     if (ok) {
         container_->imgCache[job.url] = std::move(img);
         imagesDirty_.store(true);
     } else {
-        container_->imgCache[job.url].failed = true;
+        img->failed = true;
+        container_->imgCache[job.url] = std::move(img);
     }
 }
 #else
@@ -4917,16 +5278,17 @@ void WebEngine::processOneImageJobSync() {
 
                 if (job.generation == pageGen_.load()) {
                     HttpResponse resp = HttpClient::getCached(job.url, job.referer, 8);
-                    DecodedImage img;
+                    auto img = std::make_shared<DecodedImage>();
                     bool ok = resp.ok && !resp.body.empty() &&
-                              decodeImageBytes(resp.body.data(), resp.body.size(), img);
+                              decodeImageBytes(resp.body.data(), resp.body.size(), *img);
                     {
                         sync::lock_guard<sync::mutex> lk(container_->imgMutex);
                         if (ok) {
                             container_->imgCache[job.url] = std::move(img);
                             imagesDirty_.store(true);
                         } else {
-                            container_->imgCache[job.url].failed = true;
+                            img->failed = true;
+                            container_->imgCache[job.url] = std::move(img);
                         }
                     }
                 }
@@ -5029,7 +5391,7 @@ int WebEngine::loadedImageCount() const {
     sync::lock_guard<sync::mutex> lk(container_->imgMutex);
     int n = 0;
     for (const auto& kv : container_->imgCache) {
-        if (kv.second.ready) n++;
+        if (kv.second && kv.second->ready) n++;
     }
     return n;
 }

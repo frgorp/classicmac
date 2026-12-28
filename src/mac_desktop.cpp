@@ -910,11 +910,17 @@ bool MacDesktop::launchMacAppRecord(const MacFileRecord& f, const MountedVolume*
     if (tryPPC) {
         if (tb_.isAppRunning()) tb_.stopApplication();
         ppcTb_.setAudio(tb_.audio());
+        if (!vfsPersistDir_.empty()) {
+            ppcTb_.vfs().setHostPersistDir(vfsPersistDir_);
+        }
         std::string launchErr;
         if (ppcTb_.launchApplication(f.name, f.dataFork, rf, launchErr, vol)) {
             // Wire bidirectional Mixed Mode Manager (PPC <-> 68k) so PPC apps like Wolfenstein 3D
             // can invoke 68k MDRV #11 sound drivers and stream live 68k double-buffered music!
             tb_.prepareForMixedModeBridge(rf, vol);
+            if (!vfsPersistDir_.empty()) {
+                tb_.vfs().setHostPersistDir(vfsPersistDir_);
+            }
             ppcTb_.setM68kCallBridge([this](uint32_t proc68k, uint32_t procInfo,
                                             const uint32_t* args, int nargs) -> uint32_t {
                 return tb_.call68kMixedMode(proc68k, procInfo, args, nargs);
@@ -938,6 +944,9 @@ bool MacDesktop::launchMacAppRecord(const MacFileRecord& f, const MountedVolume*
 
     if (try68k) {
         if (ppcTb_.isAppRunning()) ppcTb_.stopApplication();
+        if (!vfsPersistDir_.empty()) {
+            tb_.vfs().setHostPersistDir(vfsPersistDir_);
+        }
         std::string launchErr;
         if (tb_.launchApplication(f.name, rf, launchErr, vol, f.dataFork, f.creator)) {
             statusOut = "Launched 68k app: " + f.name;
@@ -3465,6 +3474,34 @@ void MacDesktop::onKeyUp(uint8_t ascii, uint8_t macKeyCode) {
     }
     if (tb_.isAppRunning()) {
         tb_.postKeyUp(ascii, macKeyCode, 0);
+    }
+}
+
+void MacDesktop::setKeyMapBit(uint8_t macVk, bool down) {
+    if (macVk >= 128) return;
+    if (ppcTb_.isAppRunning()) {
+        ppcTb_.setKeyMapBit(macVk, down);
+        return;
+    }
+    tb_.setKeyMapBit(macVk, down);
+}
+
+void MacDesktop::setVfsPersistDir(const std::string& dir) {
+    vfsPersistDir_ = dir;
+    tb_.vfs().setHostPersistDir(dir);
+    ppcTb_.vfs().setHostPersistDir(dir);
+}
+
+void MacDesktop::stepDebugCPU(int n) {
+    if (n <= 0) return;
+    if (ppcTb_.isAppRunning()) {
+        if (!ppcCpu_.halted) {
+            ppcCpu_.run(static_cast<uint32_t>(n));
+        }
+        return;
+    }
+    if (tb_.isAppRunning() && !cpu_.halted) {
+        cpu_.run(n);
     }
 }
 

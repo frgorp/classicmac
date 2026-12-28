@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -30,6 +31,35 @@
 namespace mac {
 
 namespace {
+
+// Compile-time verification that SDL2 USB HID scancode constants match sdlScancodeToMacKeyCode()
+static_assert(SDL_SCANCODE_A == 4 && SDL_SCANCODE_Z == 29, "SDL_SCANCODE_A..Z mismatch");
+static_assert(SDL_SCANCODE_1 == 30 && SDL_SCANCODE_0 == 39, "SDL_SCANCODE_1..0 mismatch");
+static_assert(SDL_SCANCODE_RETURN == 40 && SDL_SCANCODE_ESCAPE == 41 && SDL_SCANCODE_SPACE == 44, "SDL control scancode mismatch");
+static_assert(SDL_SCANCODE_RIGHT == 79 && SDL_SCANCODE_LEFT == 80 && SDL_SCANCODE_DOWN == 81 && SDL_SCANCODE_UP == 82, "SDL arrow scancode mismatch");
+static_assert(SDL_SCANCODE_LCTRL == 224 && SDL_SCANCODE_LSHIFT == 225 && SDL_SCANCODE_LALT == 226 && SDL_SCANCODE_LGUI == 227, "SDL modifier scancode mismatch");
+
+std::string resolveDefaultVfsPersistDir(const std::string& configPath, const std::string& optConfigFile) {
+    namespace fs = std::filesystem;
+    if (!optConfigFile.empty() && optConfigFile != "classicmac.ini") {
+        fs::path parent = fs::path(configPath).parent_path();
+        return (parent.empty() ? fs::path("classicmac_vfs") : (parent / "classicmac_vfs")).string();
+    }
+#ifdef _WIN32
+    if (const char* appData = std::getenv("APPDATA"); appData && *appData) {
+        return (fs::path(appData) / "ClassicMac" / "vfs").string();
+    }
+    return "classicmac_vfs";
+#else
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
+        return (fs::path(xdg) / "classicmac" / "vfs").string();
+    }
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        return (fs::path(home) / ".config" / "classicmac" / "vfs").string();
+    }
+    return "classicmac_vfs";
+#endif
+}
 
 // Self-contained OpenGL 2.0+ shader function pointers (resolved via SDL_GL_GetProcAddress — zero GLEW/GLAD!)
 #ifndef GL_FRAGMENT_SHADER
@@ -386,6 +416,14 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
         }
     }
     desktop_.reset(opts_.fastBoot);
+
+    // Enable host-backed VFS persistence in interactive mode (kept off in headless/test runs!)
+    if (opts_.headlessScreenshot.empty()) {
+        std::string vfsDir = resolveDefaultVfsPersistDir(configPath_, opts_.configFile);
+        if (!vfsDir.empty()) {
+            desktop_.setVfsPersistDir(vfsDir);
+        }
+    }
 
     // Auto-mount persistent host directory volume if configured in classicmac.ini or --shared-dir
     if (!hostVolumeDir_.empty()) {
@@ -898,11 +936,20 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
             running_ = false;
             return;
         }
-        if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST && macMouseCaptured_) {
-            SDL_CaptureMouse(SDL_FALSE);
-            macMouseCaptured_ = false;
-            desktop_.onMouseUp(desktop_.cursorPos().h, desktop_.cursorPos().v);
-            texDirty_ = true;
+        if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+            if (macMouseCaptured_) {
+                SDL_CaptureMouse(SDL_FALSE);
+                macMouseCaptured_ = false;
+                desktop_.onMouseUp(desktop_.cursorPos().h, desktop_.cursorPos().v);
+                texDirty_ = true;
+            }
+            for (int vk = 0; vk < 128; ++vk) {
+                if (heldMacKeys_[vk]) {
+                    heldMacKeys_[vk] = false;
+                    desktop_.setKeyMapBit(static_cast<uint8_t>(vk), false);
+                }
+            }
+            lastKeyDownMacVk_ = -1;
         }
     }
 
@@ -957,14 +1004,23 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
                 if (sym == SDLK_MINUS || sym == SDLK_KP_MINUS) { zoomWindowBy(0.8); return; }
             }
             if (sym == SDLK_F5) { cpuPaused_ = !cpuPaused_; return; }
-            if (showDebugWin_ && desktop_.isRunning68kApp() && !cpu_.halted) {
-                if (sym == SDLK_F10) { cpuPaused_ = true; cpu_.step(); qd_.drawDesktopCorners(); return; }
-                if (sym == SDLK_F11) { cpuPaused_ = true; cpu_.run(10); qd_.drawDesktopCorners(); return; }
+            if (showDebugWin_ && desktop_.isRunning68kApp()) {
+                if (sym == SDLK_F10) { cpuPaused_ = true; desktop_.stepDebugCPU(1); texDirty_ = true; return; }
+                if (sym == SDLK_F11) { cpuPaused_ = true; desktop_.stepDebugCPU(10); texDirty_ = true; return; }
             }
         }
 
         if (ev.key.windowID != mainId) return;
         if (io.WantCaptureKeyboard) return;
+
+        // Drive live Apple ADB KeyMap immediately for EVERY key (Space, WASD, arrows, modifiers, numpad!)
+        int macVk = sdlScancodeToMacKeyCode(static_cast<int>(ev.key.keysym.scancode));
+        lastKeyDownMacVk_ = macVk;
+        if (macVk >= 0 && macVk < 128) {
+            heldMacKeys_[macVk] = true;
+            desktop_.setKeyMapBit(static_cast<uint8_t>(macVk), true);
+        }
+        uint8_t macKeyCode = (macVk >= 0 && macVk < 128) ? static_cast<uint8_t>(macVk) : 0xFFu;
 
         // Special & navigation keys -> exact Classic Macintosh ASCII codes!
         uint8_t ascii = 0;
@@ -984,34 +1040,47 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
             case SDLK_UP:        ascii = 30; break;
             case SDLK_DOWN:      ascii = 31; break;
             default:
-                // Forward Cmd/Ctrl/Alt+letter shortcuts (e.g. Ctrl+C/X/V/W) since SDL_TEXTINPUT won't fire
+                // Forward Cmd/Ctrl/Alt+letter shortcuts (e.g. Cmd+N, Ctrl+C/X/V/W) since SDL_TEXTINPUT won't fire
                 if ((ctrl || gui || alt) && sym >= 32 && sym < 127) {
                     ascii = static_cast<uint8_t>(sym);
                 }
                 break;
         }
         if (ascii != 0) {
-            desktop_.onKeyDown(ascii, static_cast<uint8_t>(ev.key.keysym.scancode & 0x7F), shift, gui || alt || ctrl);
+            desktop_.onKeyDown(ascii, macKeyCode, shift, gui || alt || ctrl);
         }
         return;
     }
 
     if (ev.type == SDL_TEXTINPUT && ev.text.windowID == mainId) {
         if (io.WantCaptureKeyboard) return;
+        bool shift = (SDL_GetModState() & KMOD_SHIFT) != 0;
         for (const char* p = ev.text.text; *p; ++p) {
             uint8_t ch = static_cast<uint8_t>(*p);
             if (ch >= 32 && ch < 127) {
-                desktop_.onKeyDown(ch, 0, false, false);
+                // Only attach the real ADB keycode when that key is actively held (so SDL_KEYUP will clear it);
+                // otherwise pass 0xFF so IME/synthetic text commits never leave a KeyMap bit stuck or touch bit 0!
+                uint8_t vk = (lastKeyDownMacVk_ >= 0 && lastKeyDownMacVk_ < 128 && heldMacKeys_[lastKeyDownMacVk_])
+                                 ? static_cast<uint8_t>(lastKeyDownMacVk_)
+                                 : 0xFFu;
+                desktop_.onKeyDown(ch, vk, shift, false);
             }
         }
         return;
     }
 
-    if (ev.type == SDL_KEYUP && ev.key.windowID == mainId) {
-        if (io.WantCaptureKeyboard) return;
+    if (ev.type == SDL_KEYUP) {
+        int macVk = sdlScancodeToMacKeyCode(static_cast<int>(ev.key.keysym.scancode));
+        if (macVk >= 0 && macVk < 128) {
+            heldMacKeys_[macVk] = false;
+            desktop_.setKeyMapBit(static_cast<uint8_t>(macVk), false);
+        }
+        if (lastKeyDownMacVk_ == macVk) lastKeyDownMacVk_ = -1;
+        if (ev.key.windowID != mainId || io.WantCaptureKeyboard) return;
         SDL_Keycode sym = ev.key.keysym.sym;
         uint8_t ch = (sym >= 32 && sym < 127) ? static_cast<uint8_t>(sym) : 0;
-        desktop_.onKeyUp(ch, static_cast<uint8_t>(ev.key.keysym.scancode & 0x7F));
+        uint8_t macKeyCode = (macVk >= 0 && macVk < 128) ? static_cast<uint8_t>(macVk) : 0xFFu;
+        desktop_.onKeyUp(ch, macKeyCode);
         return;
     }
 
@@ -1340,22 +1409,22 @@ void ClassicMacApp::renderDebuggerWindow() {
     ImGui::SameLine();
     if (ImGui::Button("Step 1 (F10)")) {
         cpuPaused_ = true;
-        if (appActive && !cpu_.halted) { cpu_.step(); qd_.drawDesktopCorners(); }
+        if (appActive) { desktop_.stepDebugCPU(1); texDirty_ = true; }
     }
     ImGui::SameLine();
     if (ImGui::Button("Step 10 (F11)")) {
         cpuPaused_ = true;
-        if (appActive && !cpu_.halted) { cpu_.run(10); qd_.drawDesktopCorners(); }
+        if (appActive) { desktop_.stepDebugCPU(10); texDirty_ = true; }
     }
     ImGui::SameLine();
     if (ImGui::Button("Step 100")) {
         cpuPaused_ = true;
-        if (appActive && !cpu_.halted) { cpu_.run(100); qd_.drawDesktopCorners(); }
+        if (appActive) { desktop_.stepDebugCPU(100); texDirty_ = true; }
     }
     ImGui::SameLine();
     if (ImGui::Button("Next Trap")) {
         cpuPaused_ = true;
-        if (appActive && !cpu_.halted) {
+        if (appActive && !desktop_.isRunningPPCApp() && !cpu_.halted) {
             size_t before = tb_.trapLog().size();
             uint32_t lastPc = before ? tb_.trapLog().back().pc : 0xFFFFFFFFu;
             for (int i = 0; i < 4096 && !cpu_.halted && desktop_.isRunning68kApp(); ++i) {
@@ -1366,13 +1435,15 @@ void ClassicMacApp::renderDebuggerWindow() {
                 }
             }
             qd_.drawDesktopCorners();
+            texDirty_ = true;
         }
     }
     ImGui::SameLine();
     if (ImGui::Button("Force Quit App")) { desktop_.forceQuitApp(); cpuPaused_ = false; }
     ImGui::SameLine();
     if (ImGui::Button("Mem @ PC")) {
-        memViewAddr_ = (cpu_.pc & 0x00FFFFFFu) & ~0xFu;
+        uint32_t curPc = desktop_.isRunningPPCApp() ? desktop_.ppcCpu().pc : cpu_.pc;
+        memViewAddr_ = (curPc & 0x00FFFFFFu) & ~0xFu;
         std::snprintf(memJumpHex_, sizeof(memJumpHex_), "%06X", memViewAddr_);
         showMemWin_ = true;
         focusMemWin_ = true;
@@ -1412,23 +1483,36 @@ void ClassicMacApp::renderDebuggerWindow() {
     if (ImGui::Button("Copy Debug Report")) {
         std::string rep;
         char b[256];
-        std::snprintf(b, sizeof(b), "App: %s | PC=$%06X SR=$%04X | Error: %s\n",
-                      tb_.currentAppName().c_str(), cpu_.pc & 0x00FFFFFFu, cpu_.sr,
-                      cpu_.lastError.empty() ? "(none)" : cpu_.lastError.c_str());
-        rep += b;
-        for (int i = 0; i < 8; ++i) {
-            std::snprintf(b, sizeof(b), "D%d=$%08X  A%d=$%08X\n", i, cpu_.d[i], i, cpu_.a[i]);
+        if (desktop_.isRunningPPCApp()) {
+            const auto& ppc = desktop_.ppcCpu();
+            std::snprintf(b, sizeof(b), "App (PPC): %s | PC=$%08X LR=$%08X CTR=$%08X CR=$%08X | Error: %s\n",
+                          desktop_.ppcToolbox().currentAppName().c_str(), ppc.pc, ppc.lr, ppc.ctr, ppc.cr,
+                          ppc.lastError.empty() ? "(none)" : ppc.lastError.c_str());
             rep += b;
-        }
-        rep += "Recent: " + cpu_.formatRecentTrace(16) + "\nTraps (recent first):\n";
-        const auto& tlog = tb_.trapLog();
-        int shown = 0;
-        for (auto it = tlog.rbegin(); it != tlog.rend() && shown < 30; ++it, ++shown) {
-            std::snprintf(b, sizeof(b), "  $%06X [$%04X] %s %s\n",
-                          it->pc & 0x00FFFFFFu, it->trap, it->name.c_str(), it->detail.c_str());
+            for (int i = 0; i < 16; ++i) {
+                std::snprintf(b, sizeof(b), "r%-2d=$%08X  r%-2d=$%08X\n", i, ppc.gpr[i], i + 16, ppc.gpr[i + 16]);
+                rep += b;
+            }
+            rep += "Recent: " + ppc.formatRecentTrace(16) + "\n";
+        } else {
+            std::snprintf(b, sizeof(b), "App: %s | PC=$%06X SR=$%04X | Error: %s\n",
+                          tb_.currentAppName().c_str(), cpu_.pc & 0x00FFFFFFu, cpu_.sr,
+                          cpu_.lastError.empty() ? "(none)" : cpu_.lastError.c_str());
             rep += b;
+            for (int i = 0; i < 8; ++i) {
+                std::snprintf(b, sizeof(b), "D%d=$%08X  A%d=$%08X\n", i, cpu_.d[i], i, cpu_.a[i]);
+                rep += b;
+            }
+            rep += "Recent: " + cpu_.formatRecentTrace(16) + "\nTraps (recent first):\n";
+            const auto& tlog = tb_.trapLog();
+            int shown = 0;
+            for (auto it = tlog.rbegin(); it != tlog.rend() && shown < 30; ++it, ++shown) {
+                std::snprintf(b, sizeof(b), "  $%06X [$%04X] %s %s\n",
+                              it->pc & 0x00FFFFFFu, it->trap, it->name.c_str(), it->detail.c_str());
+                rep += b;
+            }
+            rep += tb_.formatCrashDiagnostics();
         }
-        rep += tb_.formatCrashDiagnostics();
         SDL_SetClipboardText(rep.c_str());
         regEditStatus_ = "Copied debug report to clipboard";
     }
@@ -1500,7 +1584,9 @@ void ClassicMacApp::renderDebuggerWindow() {
     ImGui::SameLine();
     ImGui::BeginChild("##DbgRight", ImVec2(0, 0), true);
     ImGui::TextDisabled("Recent Executed Instructions:");
-    std::string traceStr = cpu_.formatRecentTrace(8);
+    std::string traceStr = desktop_.isRunningPPCApp()
+                               ? desktop_.ppcCpu().formatRecentTrace(12)
+                               : cpu_.formatRecentTrace(8);
     ImGui::TextWrapped("%s", traceStr.empty() ? "(none)" : traceStr.c_str());
     ImGui::Separator();
     ImGui::TextDisabled("A-Line Macintosh Toolbox Trap Log (recent first):");

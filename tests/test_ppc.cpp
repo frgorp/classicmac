@@ -1319,6 +1319,17 @@ TEST(PPCToolboxTest, MixedModePPCto68kBridgeVBLQueueAndExtendedTimeManager) {
 
     // Clean VRemove
     EXPECT_EQ(cpu.callTVector(vRemTvec, vInstArgs, 1), 0u);
+
+    // 3. setKeyMapBit directly updates lm::KeyMap without queuing spurious events (and protects KeyMap[0] from TEXTINPUT)
+    tb.setKeyMapBit(0x7Eu, true);  // Up arrow
+    tb.setKeyMapBit(0x31u, true);  // Space
+    EXPECT_NE(mem.read8(lm::KeyMap + (0x7Eu >> 3)) & (1u << (0x7Eu & 7u)), 0u);
+    EXPECT_NE(mem.read8(lm::KeyMap + (0x31u >> 3)) & (1u << (0x31u & 7u)), 0u);
+    tb.postKeyDown('z', 0u, 0u); // SDL_TEXTINPUT passes macKeyCode=0 for 'z' -> must NOT set KeyMap[0] ('A')!
+    EXPECT_EQ(mem.read8(lm::KeyMap + 0u) & 1u, 0u);
+    tb.setKeyMapBit(0x7Eu, false);
+    tb.setKeyMapBit(0x31u, false);
+    EXPECT_EQ(mem.read8(lm::KeyMap + (0x7Eu >> 3)) & (1u << (0x7Eu & 7u)), 0u);
 }
 
 TEST(PPCCPUTest, Wolf3DHotFastPathOpsCarryMulExtAndHalfIndexed) {

@@ -188,6 +188,9 @@ public:
     void postMouseMove(int x, int y, bool buttonDown);
     void postKeyDown(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers);
     void postKeyUp(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers);
+    // Update Classic Mac 128-bit KeyMap (lm::KeyMap = $0174) directly without queuing keyDown/keyUp events
+    // (macVk in 0..127 Apple ADB virtual keycode space; macKeyCode == 0xFF in postKeyDown/Up leaves KeyMap untouched)
+    void setKeyMapBit(uint8_t macVk, bool down);
 
     // Dispatch an A-line trap (0xA000-0xAFFF)
     void handleTrap(uint16_t opcode);

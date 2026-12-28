@@ -89,6 +89,17 @@ public:
     void onMouseWheel(int deltaY);
     void onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool cmd);
     void onKeyUp(uint8_t ascii, uint8_t macKeyCode);
+    // Update Classic Mac 128-bit KeyMap ($0174) for real-time GetKeys() games (Wolf3D, etc.)
+    // without injecting spurious keyDown/keyUp events into the event queue!
+    void setKeyMapBit(uint8_t macVk, bool down);
+
+    // Optional host directory for persisting MacVFS Preferences / saved files across runs
+    // (empty by default so headless runs & unit tests stay 100% hermetic!)
+    void setVfsPersistDir(const std::string& dir);
+    const std::string& vfsPersistDir() const { return vfsPersistDir_; }
+
+    // Step the active guest CPU (PowerPC if a PPC app is running, else 68000) for debugger F10/F11
+    void stepDebugCPU(int n);
 
     // Cross-host <-> emulator clipboard actions (synced via Toolbox::onGetClipboard / onSetClipboard)
     bool copyToHostClipboard();
@@ -168,6 +179,7 @@ private:
     PPCCPU ppcCpu_;
     PPCToolbox ppcTb_;
     ArchPref archPref_ = ArchPref::Auto;
+    std::string vfsPersistDir_;
 
     int bootPhase_ = 0; // 0=HappyMac, 1=WelcomeToMac, 2=Desktop
     int bootTimer_ = 0;

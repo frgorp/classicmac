@@ -782,6 +782,85 @@ TEST(MacVFSTest, DeviceDriverRefNumsPassThrough) {
     EXPECT_EQ(static_cast<int16_t>(cpu.d[0] & 0xFFFFu), MacVFS::noErr);
 }
 
+TEST(MacVFSTest, FullTreeHostPersistenceWithMetadataRenameAndDelete) {
+    namespace fs = std::filesystem;
+    fs::path tmpDir = fs::temp_directory_path() / "classicmac_vfs_persist_test";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+
+    ResourceFork appRf;
+    appRf.addResource(fourCC("CODE"), 0, {0, 0, 0, 0});
+
+    // Session 1: Save a game in app folder (with custom Finder type/creator) + prefs in Preferences folder
+    {
+        Memory mem;
+        MacVFS vfs;
+        vfs.setHostPersistDir(tmpDir.string());
+        vfs.initApplication("DinoPark-Tycoon-01/DinoPark Tycoon", appRf, {}, fourCC("DiNo"));
+
+        // Save game data fork + resource fork + custom Finder metadata in app directory
+        ASSERT_EQ(vfs.createFile(MacVFS::DEFAULT_VREFNUM, vfs.appDirID(), "My Jurassic Park",
+                                 fourCC("DPTS"), fourCC("DiNo")), MacVFS::noErr);
+        int16_t fref = 0;
+        ASSERT_EQ(vfs.openFork(MacVFS::DEFAULT_VREFNUM, vfs.appDirID(), "My Jurassic Park", false, 3, fref),
+                  MacVFS::noErr);
+        const std::string saveData = "CASH=50000;DINOS=T-Rex";
+        uint32_t act = 0, pos = 0;
+        ASSERT_EQ(vfs.writeFork(fref, reinterpret_cast<const uint8_t*>(saveData.data()),
+                                static_cast<uint32_t>(saveData.size()), 0, 0, act, pos), MacVFS::noErr);
+        ASSERT_EQ(vfs.closeFork(fref), MacVFS::noErr);
+
+        // Save prefs resource file in Preferences folder
+        vfs.hCreateResFile(MacVFS::DEFAULT_VREFNUM, MacVFS::PREFS_DIR_ID, "DinoPark Prefs", &mem);
+        int16_t prefRef = vfs.hOpenResFile(MacVFS::DEFAULT_VREFNUM, MacVFS::PREFS_DIR_ID, "DinoPark Prefs", 3, &mem);
+        ASSERT_GT(prefRef, 2);
+        uint32_t h = mem.newHandle(4, false);
+        mem.write32(mem.derefHandle(h), 0xDEADBEEFu);
+        vfs.addResource(mem, h, fourCC("PREF"), 128, "Opts");
+        vfs.closeResFile(prefRef, &mem);
+
+        // Create a temporary file, rename it, and create + delete another file
+        ASSERT_EQ(vfs.createFile(MacVFS::DEFAULT_VREFNUM, vfs.appDirID(), "OldName", fourCC("PNTG"), fourCC("MPNT")),
+                  MacVFS::noErr);
+        ASSERT_EQ(vfs.renameItem(MacVFS::DEFAULT_VREFNUM, vfs.appDirID(), "OldName", "Painting 1"), MacVFS::noErr);
+        ASSERT_EQ(vfs.createFile(MacVFS::DEFAULT_VREFNUM, vfs.appDirID(), "TempFile", fourCC("TEMP"), fourCC("TEST")),
+                  MacVFS::noErr);
+        ASSERT_EQ(vfs.deleteItem(MacVFS::DEFAULT_VREFNUM, vfs.appDirID(), "TempFile"), MacVFS::noErr);
+    }
+
+    // Session 2: Fresh MacVFS instance (simulating emulator restart; setHostPersistDir AFTER initApplication!)
+    {
+        Memory mem;
+        MacVFS vfs;
+        vfs.initApplication("DinoPark-Tycoon-01/DinoPark Tycoon", appRf, {}, fourCC("DiNo"));
+        vfs.setHostPersistDir(tmpDir.string());
+
+        // App-folder save game reloads with exact data AND Finder fileType/creator (critical for SFGetFile filtering!)
+        const auto* saveNode = vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, vfs.appDirID(), "My Jurassic Park");
+        ASSERT_NE(saveNode, nullptr);
+        EXPECT_EQ(saveNode->fileType, fourCC("DPTS"));
+        EXPECT_EQ(saveNode->creator, fourCC("DiNo"));
+        EXPECT_EQ(std::string(saveNode->dataFork.begin(), saveNode->dataFork.end()), "CASH=50000;DINOS=T-Rex");
+
+        // Preferences resource file reloads cleanly
+        int16_t prefRef = vfs.hOpenResFile(MacVFS::DEFAULT_VREFNUM, MacVFS::PREFS_DIR_ID, "DinoPark Prefs", 1, &mem);
+        ASSERT_GT(prefRef, 2);
+        uint32_t h = vfs.loadResourceHandle(mem, fourCC("PREF"), 128, true, true);
+        ASSERT_NE(h, 0u);
+        EXPECT_EQ(mem.read32(mem.derefHandle(h)), 0xDEADBEEFu);
+
+        // Renamed file survived under new name; old name and deleted file are gone
+        EXPECT_EQ(vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, vfs.appDirID(), "OldName"), nullptr);
+        EXPECT_EQ(vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, vfs.appDirID(), "TempFile"), nullptr);
+        const auto* paintNode = vfs.resolveNode(MacVFS::DEFAULT_VREFNUM, vfs.appDirID(), "Painting 1");
+        ASSERT_NE(paintNode, nullptr);
+        EXPECT_EQ(paintNode->fileType, fourCC("PNTG"));
+        EXPECT_EQ(paintNode->creator, fourCC("MPNT"));
+    }
+
+    fs::remove_all(tmpDir, ec);
+}
+
 // =========================================================================
 // MacAudio Multi-Channel PCM 'snd ' Mixer Tests
 // =========================================================================

@@ -1,6 +1,7 @@
 #include "memory.h"
 #include "m68k.h"
 #include "mem_inspector.h"
+#include "sdl_app.h"
 
 #include <gtest/gtest.h>
 #include <array>
@@ -651,6 +652,62 @@ TEST(M68kPerfTest, Mc68020ScaledIndexedAndMulDivLongFastPaths) {
     EXPECT_FALSE(cpu.flagC());
     EXPECT_EQ(cpu.d[5], 0x80000000u); // unchanged on overflow
     EXPECT_EQ(cpu.d[6], 0x00000000u);
+}
+
+TEST(M68kPerfTest, AppleAdbScancodeMappingForGetKeys) {
+    // Wolfenstein 3D & Classic Mac core gameplay keys (USB HID -> Apple ADB virtual keycodes)
+    EXPECT_EQ(sdlScancodeToMacKeyCode(4),  0x00); // A
+    EXPECT_EQ(sdlScancodeToMacKeyCode(22), 0x01); // S
+    EXPECT_EQ(sdlScancodeToMacKeyCode(7),  0x02); // D
+    EXPECT_EQ(sdlScancodeToMacKeyCode(26), 0x0D); // W
+    EXPECT_EQ(sdlScancodeToMacKeyCode(17), 0x2D); // N
+    EXPECT_EQ(sdlScancodeToMacKeyCode(29), 0x06); // Z
+    EXPECT_EQ(sdlScancodeToMacKeyCode(30), 0x12); // 1
+    EXPECT_EQ(sdlScancodeToMacKeyCode(39), 0x1D); // 0
+    EXPECT_EQ(sdlScancodeToMacKeyCode(40), 0x24); // Return
+    EXPECT_EQ(sdlScancodeToMacKeyCode(41), 0x35); // Escape
+    EXPECT_EQ(sdlScancodeToMacKeyCode(42), 0x33); // Backspace
+    EXPECT_EQ(sdlScancodeToMacKeyCode(43), 0x30); // Tab
+    EXPECT_EQ(sdlScancodeToMacKeyCode(44), 0x31); // Space (Open Door!)
+    EXPECT_EQ(sdlScancodeToMacKeyCode(80), 0x7B); // Left Arrow
+    EXPECT_EQ(sdlScancodeToMacKeyCode(79), 0x7C); // Right Arrow
+    EXPECT_EQ(sdlScancodeToMacKeyCode(81), 0x7D); // Down Arrow
+    EXPECT_EQ(sdlScancodeToMacKeyCode(82), 0x7E); // Up Arrow
+    // Modifiers (both left & right map to standard Classic Mac ADB keys)
+    EXPECT_EQ(sdlScancodeToMacKeyCode(227), 0x37); // LCmd (Fire!)
+    EXPECT_EQ(sdlScancodeToMacKeyCode(231), 0x37); // RCmd
+    EXPECT_EQ(sdlScancodeToMacKeyCode(225), 0x38); // LShift (Run!)
+    EXPECT_EQ(sdlScancodeToMacKeyCode(229), 0x38); // RShift
+    EXPECT_EQ(sdlScancodeToMacKeyCode(226), 0x3A); // LOption (Strafe!)
+    EXPECT_EQ(sdlScancodeToMacKeyCode(230), 0x3A); // ROption
+    EXPECT_EQ(sdlScancodeToMacKeyCode(224), 0x3B); // LCtrl (Fire!)
+    EXPECT_EQ(sdlScancodeToMacKeyCode(228), 0x3B); // RCtrl
+    // Keypad & function keys
+    EXPECT_EQ(sdlScancodeToMacKeyCode(98), 0x52); // KP 0
+    EXPECT_EQ(sdlScancodeToMacKeyCode(96), 0x5B); // KP 8
+    EXPECT_EQ(sdlScancodeToMacKeyCode(88), 0x4C); // KP Enter
+    EXPECT_EQ(sdlScancodeToMacKeyCode(58), 0x7A); // F1
+    EXPECT_EQ(sdlScancodeToMacKeyCode(69), 0x6F); // F12
+    EXPECT_EQ(sdlScancodeToMacKeyCode(0),  -1);   // Unmapped
+    EXPECT_EQ(sdlScancodeToMacKeyCode(999), -1);  // Unmapped
+
+    // Verify all 26 letters map to unique Apple ADB keycodes in [0x00..0x2E]
+    std::array<bool, 128> seen{};
+    for (int sc = 4; sc <= 29; ++sc) {
+        int vk = sdlScancodeToMacKeyCode(sc);
+        ASSERT_GE(vk, 0);
+        ASSERT_LT(vk, 128);
+        EXPECT_FALSE(seen[vk]) << "Duplicate ADB keycode for sc=" << sc;
+        seen[vk] = true;
+    }
+
+    // ASCII fallback never corrupts KeyMap[0] ('A') for non-'A' keys
+    EXPECT_EQ(asciiToMacKeyCode('a'), 0x00u);
+    EXPECT_EQ(asciiToMacKeyCode('A'), 0x00u);
+    EXPECT_EQ(asciiToMacKeyCode(' '), 0x31u);
+    EXPECT_EQ(asciiToMacKeyCode('\r'), 0x24u);
+    EXPECT_EQ(asciiToMacKeyCode('w'), 0x0Du);
+    EXPECT_EQ(asciiToMacKeyCode(0x01), 0xFFu); // unmapped -> 0xFF, NOT 0!
 }
 
 } // namespace
