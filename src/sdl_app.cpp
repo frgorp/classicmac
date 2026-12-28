@@ -241,6 +241,8 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
       bezel_(opts.bezel),
       srcRGB_(SCREEN_WIDTH * SCREEN_HEIGHT * 3, 255) {
     desktop_.onBeep = [this]() { audio_.playBeep(); };
+    desktop_.onRequestExtractArchive = [this]() { triggerExtractArchive(); };
+    desktop_.onRequestOpenFile = [this]() { triggerOpenMacFile(); };
     tb_.onGetClipboard = []() -> std::string {
         char* raw = SDL_GetClipboardText();
         if (!raw) return {};
@@ -574,8 +576,21 @@ void ClassicMacApp::zoomWindowBy(double factor) {
 }
 
 void ClassicMacApp::triggerOpenMacFile() {
-    auto res = nativeOpenFileDialog("Open Classic Mac App (.bin, .rsrc) or Disk Image (.dsk, .img)",
-                                    "Classic Mac Files", "*.bin *.dsk *.img *.hfv *.image *.rsrc");
+    auto res = nativeOpenFileDialog("Open Classic Mac App, Archive (.sit, .hqx, .bin) or Disk Image (.dsk, .img)",
+                                    "Classic Mac Files", "*.sit *.hqx *.sea *.bin *.dsk *.img *.hfv *.image *.rsrc");
+    if (res.nativeAvailable) {
+        if (res.accepted) executeFileAction(0, res.path);
+        return;
+    }
+    fileModalMode_ = 0;
+    fileModalPath_[0] = '\0';
+    fileModalError_.clear();
+    showFileModal_ = true;
+}
+
+void ClassicMacApp::triggerExtractArchive() {
+    auto res = nativeOpenFileDialog("Extract Classic Mac Archive (.sit, .hqx, .sea, .bin)",
+                                    "Classic Mac Archives", "*.sit *.hqx *.sea *.bin");
     if (res.nativeAvailable) {
         if (res.accepted) executeFileAction(0, res.path);
         return;
@@ -772,6 +787,14 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
         return;
     }
 
+    if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.windowID == mainId && ev.button.button == SDL_BUTTON_RIGHT) {
+        if (io.WantCaptureMouse) return;
+        int mx = 0, my = 0;
+        if (!windowToMacCoords(ev.button.x, ev.button.y, mx, my)) return;
+        desktop_.onRightClick(mx, my);
+        return;
+    }
+
     if (ev.type == SDL_MOUSEBUTTONUP && ev.button.windowID == mainId && ev.button.button == SDL_BUTTON_LEFT) {
         if (io.WantCaptureMouse) return;
         int mx = 0, my = 0;
@@ -800,6 +823,7 @@ void ClassicMacApp::renderMainMenuBar() {
 
     if (ImGui::BeginMenu("Emulator")) {
         if (ImGui::MenuItem("Open Mac App or Disk Image...", "Ctrl+O")) triggerOpenMacFile();
+        if (ImGui::MenuItem("Extract Archive (.sit, .hqx)...")) triggerExtractArchive();
         if (ImGui::BeginMenu("Launch 68k Demo")) {
             if (ImGui::MenuItem("MacWeb Browser (68000)")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("browser"); }
             if (ImGui::MenuItem("Bounce (68000)")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("bounce"); }
@@ -1283,7 +1307,7 @@ void ClassicMacApp::renderFileModal() {
     }
     if (!ImGui::BeginPopupModal("Select File", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
 
-    const char* heading = (fileModalMode_ == 0) ? "Open Classic Mac App (.bin, .rsrc) or Disk Image (.dsk, .img):"
+    const char* heading = (fileModalMode_ == 0) ? "Open / Extract Classic Mac File (.sit, .hqx, .bin, .dsk, .img, .rsrc):"
                         : (fileModalMode_ == 1) ? "Load Custom GLSL Fragment Shader (.frag, .glsl):"
                                                 : "Save Screenshot Path (.ppm):";
     ImGui::TextUnformatted(heading);

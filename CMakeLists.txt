@@ -194,6 +194,7 @@ add_library(classicmac_core STATIC
     src/mac_toolbox_ui.cpp
     src/ui_widget_adapter.cpp
     src/resource_mgr.cpp
+    src/archive_extractor.cpp
     src/disk_loader.cpp
     src/http_client.cpp
     src/web_engine.cpp

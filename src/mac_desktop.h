@@ -73,8 +73,9 @@ public:
     void tick(); // Called at 60 Hz
     void render();
 
-    // Host input events (in 512x342 Mac coordinates)
+    // Host input events (in active Mac screen coordinates)
     void onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClick);
+    void onRightClick(int x, int y);
     void onMouseMove(int x, int y, bool buttonDown);
     void onMouseUp(int x, int y);
     void onMouseWheel(int deltaY);
@@ -86,8 +87,15 @@ public:
     bool cutToHostClipboard();
     bool pasteFromHostClipboard();
 
-    // Mount an external disk image / MacBinary / rsrc onto the desktop
+    // Mount an external disk image / StuffIt (.sit/.sea) / BinHex (.hqx) / MacBinary / rsrc onto the desktop
     bool mountExternalFile(const std::string& path, std::string& statusMsg);
+
+    // Extract an in-memory Classic Mac archive (.sit/.sea/.hqx/.bin) and mount the extracted volume
+    bool extractArchiveBuffer(const std::vector<uint8_t>& raw, const std::string& filename, std::string& statusMsg);
+
+    // Query mounted volumes & context menu state (for UI & tests)
+    const std::vector<MountedVolume>& mountedVolumes() const { return mountedVolumes_; }
+    bool isContextMenuOpen() const { return contextMenu_.open; }
 
     // Launch one of the built-in 68000 native apps by name ("bounce", "qd", "moire", "hello")
     bool launchBuiltin68kApp(const std::string& id);
@@ -106,8 +114,10 @@ public:
     MacPoint cursorPos() const { return mousePos_; }
     CursorType activeCursor() const;
 
-    // Host notification callback (e.g., for SysBeep)
+    // Host notification callbacks
     std::function<void()> onBeep;
+    std::function<void()> onRequestExtractArchive;
+    std::function<void()> onRequestOpenFile;
 
 private:
     Memory& mem_;
@@ -204,6 +214,25 @@ private:
     bool dirty_ = true;
     int lastBlinkPhase_ = -1;
 
+    // Right-click contextual menu (Extract Archive, Open, Get Info, Eject, etc.)
+    struct ContextMenuItem {
+        std::string label;
+        std::string action;
+        bool enabled = true;
+        bool separatorAfter = false;
+    };
+    struct ContextMenuState {
+        bool open = false;
+        int x = 0;
+        int y = 0;
+        int width = 160;
+        int hoverIndex = -1;
+        int targetVolumeIdx = -1;
+        int targetFileIdx = -1;
+        std::vector<ContextMenuItem> items;
+    };
+    ContextMenuState contextMenu_;
+
     // Helpers
     DeskWindow* openOrFocusWindow(DeskWinKind kind, const std::string& title, MacRect rect, int volIdx = -1);
     MacRect defaultRectForKind(DeskWinKind kind) const;
@@ -217,6 +246,7 @@ private:
     void renderBootScreen();
     void renderMenuBar();
     void renderOpenDropdown();
+    void renderContextMenu();
     void renderDesktopIcons();
     void renderWindow(const DeskWindow& w, bool active);
     void renderFinderWindow(const DeskWindow& w, bool active);
@@ -278,6 +308,11 @@ private:
     void shufflePuzzle();
     void launchHDItem(const HDItem& item);
     void launchVolumeFile(const MacFileRecord& f);
+    bool handleContextMenuClick(int x, int y);
+    void updateContextMenuHover(int x, int y);
+    void executeContextMenuAction(const ContextMenuItem& item);
+    void ejectVolume(int volIdx);
+    int hitTestFinderItem(const DeskWindow& w, int lx, int ly) const;
     void showToast(const std::string& msg);
 };
 

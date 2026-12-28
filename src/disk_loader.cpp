@@ -1,4 +1,5 @@
 #include "disk_loader.h"
+#include "archive_extractor.h"
 #include "resource_mgr.h"
 #include <algorithm>
 #include <cstring>
@@ -244,6 +245,79 @@ bool DiskLoader::parseHFS(const std::vector<uint8_t>& raw, MountedVolume& outVol
     return true;
 }
 
+bool DiskLoader::loadBuffer(const std::vector<uint8_t>& raw, const std::string& filename,
+                            MountedVolume& outVol, std::string& errorMsg) {
+    if (raw.empty()) {
+        errorMsg = "File is empty.";
+        return false;
+    }
+
+    // 1. Try StuffIt (.sit/.sea) or BinHex 4.0 (.hqx) (including .sit.bin/.sit.hqx wrappers)
+    if (ArchiveExtractor::isArchiveBuffer(raw, filename)) {
+        std::string archErr;
+        if (ArchiveExtractor::extract(raw, filename, outVol, archErr)) {
+            return true;
+        }
+        // If it explicitly had a StuffIt/BinHex signature or extension, surface its error
+        if (ArchiveExtractor::isArchiveFilename(filename)) {
+            errorMsg = archErr;
+            return false;
+        }
+    }
+
+    // 2. Check for Disk Copy 4.2 header (84 bytes, magic 0x0100 at offset 82)
+    if (raw.size() > 84 + 2048 && raw[82] == 0x01 && raw[83] == 0x00) {
+        uint32_t dataSize = r32(raw, 64);
+        if (84 + dataSize <= raw.size()) {
+            std::vector<uint8_t> stripped(raw.begin() + 84, raw.begin() + 84 + static_cast<ptrdiff_t>(dataSize));
+            if (parseHFS(stripped, outVol) || parseMFS(stripped, outVol)) {
+                return true;
+            }
+        }
+    }
+
+    // 3. Try HFS disk image
+    if (parseHFS(raw, outVol)) {
+        return true;
+    }
+
+    // 4. Try MFS disk image
+    if (parseMFS(raw, outVol)) {
+        return true;
+    }
+
+    // 5. Try MacBinary (.bin)
+    MacFileRecord binFile;
+    if (parseMacBinary(raw, binFile)) {
+        outVol = MountedVolume{};
+        outVol.name = binFile.name;
+        outVol.format = "MacBinary";
+        outVol.totalBytes = static_cast<uint32_t>(raw.size());
+        outVol.files.push_back(std::move(binFile));
+        return true;
+    }
+
+    // 6. Try raw Macintosh Resource Fork (.rsrc)
+    ResourceFork rf;
+    if (rf.parse(raw)) {
+        outVol = MountedVolume{};
+        std::string fname = baseFilename(filename);
+        outVol.name = fname;
+        outVol.format = "ResourceFork";
+        outVol.totalBytes = static_cast<uint32_t>(raw.size());
+        MacFileRecord f;
+        f.name = fname;
+        f.fileType = rf.find(fourCC("CODE"), 0) ? fourCC("APPL") : fourCC("rsrc");
+        f.creator = fourCC("CMAC");
+        f.resourceFork = raw;
+        outVol.files.push_back(std::move(f));
+        return true;
+    }
+
+    errorMsg = "Unrecognized Classic Mac format (supported: StuffIt .sit/.sea, BinHex .hqx, MacBinary .bin, HFS/MFS .dsk/.img, Disk Copy .image, Resource Fork .rsrc).";
+    return false;
+}
+
 bool DiskLoader::loadFile(const std::string& path, MountedVolume& outVol, std::string& errorMsg) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
@@ -251,67 +325,11 @@ bool DiskLoader::loadFile(const std::string& path, MountedVolume& outVol, std::s
         return false;
     }
     std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (raw.empty()) {
-        errorMsg = "File is empty.";
+    if (!loadBuffer(raw, baseFilename(path), outVol, errorMsg)) {
         return false;
     }
-
-    // Check for Disk Copy 4.2 header (84 bytes, magic 0x0100 at offset 82)
-    if (raw.size() > 84 + 2048 && raw[82] == 0x01 && raw[83] == 0x00) {
-        uint32_t dataSize = r32(raw, 64);
-        if (84 + dataSize <= raw.size()) {
-            std::vector<uint8_t> stripped(raw.begin() + 84, raw.begin() + 84 + static_cast<ptrdiff_t>(dataSize));
-            if (parseHFS(stripped, outVol) || parseMFS(stripped, outVol)) {
-                outVol.sourcePath = path;
-                return true;
-            }
-        }
-    }
-
-    // Try HFS disk image
-    if (parseHFS(raw, outVol)) {
-        outVol.sourcePath = path;
-        return true;
-    }
-
-    // Try MFS disk image
-    if (parseMFS(raw, outVol)) {
-        outVol.sourcePath = path;
-        return true;
-    }
-
-    // Try MacBinary (.bin)
-    MacFileRecord binFile;
-    if (parseMacBinary(raw, binFile)) {
-        outVol = MountedVolume{};
-        outVol.name = binFile.name;
-        outVol.sourcePath = path;
-        outVol.format = "MacBinary";
-        outVol.totalBytes = static_cast<uint32_t>(raw.size());
-        outVol.files.push_back(std::move(binFile));
-        return true;
-    }
-
-    // Try raw Macintosh Resource Fork (.rsrc)
-    ResourceFork rf;
-    if (rf.parse(raw)) {
-        outVol = MountedVolume{};
-        std::string fname = baseFilename(path);
-        outVol.name = fname;
-        outVol.sourcePath = path;
-        outVol.format = "ResourceFork";
-        outVol.totalBytes = static_cast<uint32_t>(raw.size());
-        MacFileRecord f;
-        f.name = fname;
-        f.fileType = rf.find(fourCC("CODE"), 0) ? fourCC("APPL") : fourCC("rsrc");
-        f.creator = fourCC("CMAC");
-        f.resourceFork = std::move(raw);
-        outVol.files.push_back(std::move(f));
-        return true;
-    }
-
-    errorMsg = "Unrecognized Classic Mac format (supported: MacBinary .bin, HFS/MFS .dsk/.img, Disk Copy .image, Resource Fork .rsrc).";
-    return false;
+    outVol.sourcePath = path;
+    return true;
 }
 
 } // namespace mac

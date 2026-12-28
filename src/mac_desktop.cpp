@@ -1,4 +1,5 @@
 #include "mac_desktop.h"
+#include "archive_extractor.h"
 #include "m68k_asm.h"
 #include <algorithm>
 #include <cmath>
@@ -688,25 +689,37 @@ MacDesktop::MacDesktop(Memory& mem, M68kCPU& cpu, QuickDraw& qd, Toolbox& tb)
     };
     tb_.webEngine().onDownloadFile = [this](const std::string& fname, const std::vector<uint8_t>& data) {
         MountedVolume vol;
-        MacFileRecord binFile;
-        if (DiskLoader::parseMacBinary(data, binFile)) {
-            vol.name = binFile.name;
-            vol.format = "MacBinary";
-            vol.totalBytes = static_cast<uint32_t>(data.size());
-            vol.files.push_back(std::move(binFile));
-        } else if (!DiskLoader::parseHFS(data, vol) && !DiskLoader::parseMFS(data, vol)) {
+        bool isArch = ArchiveExtractor::isArchiveFilename(fname) || ArchiveExtractor::isArchiveBuffer(data, fname);
+        if (isArch) {
             vol.name = fname;
-            vol.format = "Download";
+            vol.format = "Archive";
             vol.totalBytes = static_cast<uint32_t>(data.size());
             MacFileRecord f;
             f.name = fname;
+            f.fileType = fourCC("SIT!");
+            f.creator = fourCC("SIT!");
             f.dataFork = data;
             vol.files.push_back(std::move(f));
+        } else {
+            std::string err;
+            if (!DiskLoader::loadBuffer(data, fname, vol, err)) {
+                vol.name = fname;
+                vol.format = "Download";
+                vol.totalBytes = static_cast<uint32_t>(data.size());
+                MacFileRecord f;
+                f.name = fname;
+                f.dataFork = data;
+                vol.files.push_back(std::move(f));
+            }
         }
         int idx = static_cast<int>(mountedVolumes_.size());
         mountedVolumes_.push_back(std::move(vol));
         desktopIcons_.push_back({mountedVolumes_.back().name, qd_.screenWidth() - 56, 98 + idx * 62, 2, idx, false});
-        showToast("Downloaded & mounted: " + mountedVolumes_.back().name);
+        if (isArch) {
+            showToast("Downloaded " + mountedVolumes_.back().name + " — right-click to Extract!");
+        } else {
+            showToast("Downloaded & mounted: " + mountedVolumes_.back().name);
+        }
     };
     reset(false);
 }
@@ -722,6 +735,7 @@ void MacDesktop::reset(bool fastBoot) {
     frameCount_ = 0;
     openMenu_ = -1;
     hoverMenuItem_ = -1;
+    contextMenu_ = ContextMenuState{};
     dragWinId_ = -1;
     dragIconIdx_ = -1;
     dragScrollWinId_ = -1;
@@ -877,7 +891,7 @@ bool MacDesktop::mountExternalFile(const std::string& path, std::string& statusM
     const auto& mv = mountedVolumes_.back();
 
     // Add floppy/disk icon to desktop
-    desktopIcons_.push_back({mv.name, 456, 98 + idx * 62, 2, idx, false});
+    desktopIcons_.push_back({mv.name, qd_.screenWidth() - 56, 98 + idx * 62, 2, idx, false});
 
     // If it's a single MacBinary or ResourceFork app, offer immediate launch!
     if ((mv.format == "MacBinary" || mv.format == "ResourceFork") &&
@@ -898,6 +912,33 @@ bool MacDesktop::mountExternalFile(const std::string& path, std::string& statusM
                       {static_cast<int16_t>(68 + idx * 14), static_cast<int16_t>(48 + idx * 14),
                        static_cast<int16_t>(296 + idx * 14), static_cast<int16_t>(430 + idx * 14)}, idx);
     statusMsg = "Mounted " + mv.format + " volume: " + mv.name + " (" + std::to_string(mv.files.size()) + " files)";
+    showToast(statusMsg);
+    render();
+    return true;
+}
+
+bool MacDesktop::extractArchiveBuffer(const std::vector<uint8_t>& raw, const std::string& filename,
+                                      std::string& statusMsg) {
+    MountedVolume vol;
+    std::string err;
+    if (!ArchiveExtractor::extract(raw, filename, vol, err)) {
+        if (!DiskLoader::loadBuffer(raw, filename, vol, err)) {
+            statusMsg = err.empty() ? ("Could not extract " + filename) : err;
+            showToast(statusMsg);
+            return false;
+        }
+    }
+
+    int idx = static_cast<int>(mountedVolumes_.size());
+    mountedVolumes_.push_back(std::move(vol));
+    const auto& mv = mountedVolumes_.back();
+
+    desktopIcons_.push_back({mv.name, qd_.screenWidth() - 56, 98 + idx * 62, 2, idx, false});
+    bootPhase_ = 2;
+    openOrFocusWindow(DeskWinKind::FinderVolume, mv.name,
+                      {static_cast<int16_t>(68 + (idx % 6) * 14), static_cast<int16_t>(48 + (idx % 6) * 14),
+                       static_cast<int16_t>(296 + (idx % 6) * 14), static_cast<int16_t>(430 + (idx % 6) * 14)}, idx);
+    statusMsg = "Extracted " + mv.format + ": " + mv.name + " (" + std::to_string(mv.files.size()) + " files)";
     showToast(statusMsg);
     render();
     return true;
@@ -1116,10 +1157,13 @@ void MacDesktop::render() {
     // 4. Mac OS 7.5.5 Control Strip (bottom-left floating bar)
     renderControlStrip();
 
-    // 5. Top Menu Bar & open dropdown
+    // 5. Top Menu Bar, open dropdown, and right-click context menu
     renderMenuBar();
     if (openMenu_ >= 0) {
         renderOpenDropdown();
+    }
+    if (contextMenu_.open) {
+        renderContextMenu();
     }
 
     // 6. Rounded CRT corners
@@ -1306,6 +1350,64 @@ void MacDesktop::renderOpenDropdown() {
             qd_.drawStringAt(static_cast<int16_t>(r.left + 16), static_cast<int16_t>(y + 12), m.items[i]);
             qd_.state().txMode = srcOr;
             y += 16;
+        }
+    }
+}
+
+void MacDesktop::renderContextMenu() {
+    if (!contextMenu_.open || contextMenu_.items.empty()) return;
+
+    int totalH = 4;
+    for (const auto& it : contextMenu_.items) {
+        totalH += 16;
+        if (it.separatorAfter) totalH += 7;
+    }
+
+    MacRect r = {static_cast<int16_t>(contextMenu_.y),
+                 static_cast<int16_t>(contextMenu_.x),
+                 static_cast<int16_t>(contextMenu_.y + totalH),
+                 static_cast<int16_t>(contextMenu_.x + contextMenu_.width)};
+    // Classic Mac OS drop shadow
+    qd_.fillRect({static_cast<int16_t>(r.top + 2), r.right,
+                  static_cast<int16_t>(r.bottom + 2), static_cast<int16_t>(r.right + 2)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect({r.bottom, static_cast<int16_t>(r.left + 2),
+                  static_cast<int16_t>(r.bottom + 2), static_cast<int16_t>(r.right + 2)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect(r, QuickDraw::PAT_WHITE);
+    qd_.frameRect(r);
+
+    qd_.state().txFont = FONT_CHICAGO;
+    int y = r.top + 2;
+    for (size_t i = 0; i < contextMenu_.items.size(); ++i) {
+        const auto& it = contextMenu_.items[i];
+        MacRect ir = {static_cast<int16_t>(y), static_cast<int16_t>(r.left + 1),
+                      static_cast<int16_t>(y + 16), static_cast<int16_t>(r.right - 1)};
+        bool hov = (static_cast<int>(i) == contextMenu_.hoverIndex) && it.enabled;
+        if (hov) {
+            if (qd_.colorMode()) qd_.fillRectRGB(ir, {42, 86, 178});
+            else qd_.fillRect(ir, QuickDraw::PAT_BLACK);
+            qd_.state().txMode = srcBic;
+            qd_.drawStringAt(static_cast<int16_t>(r.left + 12), static_cast<int16_t>(y + 11), it.label);
+            qd_.state().txMode = srcOr;
+        } else if (!it.enabled) {
+            if (qd_.colorMode()) {
+                qd_.state().txMode = srcOr;
+                qd_.setForeColor({140, 140, 140});
+                qd_.drawStringAt(static_cast<int16_t>(r.left + 12), static_cast<int16_t>(y + 11), it.label);
+                qd_.setForeColor({0, 0, 0});
+            } else {
+                qd_.state().txMode = srcOr;
+                qd_.drawStringAt(static_cast<int16_t>(r.left + 12), static_cast<int16_t>(y + 11), it.label);
+                qd_.fillRect(ir, QuickDraw::PAT_LTGRAY);
+            }
+        } else {
+            qd_.state().txMode = srcOr;
+            qd_.drawStringAt(static_cast<int16_t>(r.left + 12), static_cast<int16_t>(y + 11), it.label);
+        }
+        y += 16;
+        if (it.separatorAfter) {
+            qd_.fillRect({static_cast<int16_t>(y + 3), static_cast<int16_t>(r.left + 1),
+                          static_cast<int16_t>(y + 4), static_cast<int16_t>(r.right - 1)}, QuickDraw::PAT_GRAY);
+            y += 7;
         }
     }
 }
@@ -2124,6 +2226,12 @@ void MacDesktop::launchVolumeFile(const MacFileRecord& f) {
             return;
         }
     }
+    if (!f.dataFork.empty() &&
+        (ArchiveExtractor::isArchiveFilename(f.name) || ArchiveExtractor::isArchiveBuffer(f.dataFork, f.name))) {
+        std::string msg;
+        extractArchiveBuffer(f.dataFork, f.name, msg);
+        return;
+    }
     if (!f.dataFork.empty()) {
         textDocTitle_ = f.name;
         textDoc_.assign(reinterpret_cast<const char*>(f.dataFork.data()),
@@ -2134,6 +2242,253 @@ void MacDesktop::launchVolumeFile(const MacFileRecord& f) {
         return;
     }
     showToast("Cannot open " + f.name + " (no CODE or text data)");
+}
+
+int MacDesktop::hitTestFinderItem(const DeskWindow& w, int lx, int ly) const {
+    int width = w.rect.width();
+    int count = (w.kind == DeskWinKind::FinderHD)
+        ? static_cast<int>(hdItems_.size())
+        : (w.volumeIndex >= 0 && w.volumeIndex < static_cast<int>(mountedVolumes_.size())
+           ? static_cast<int>(mountedVolumes_[w.volumeIndex].files.size()) : 0);
+
+    if (!listView_) {
+        int cols = std::max(1, (width - 24) / 92);
+        for (int i = 0; i < count; ++i) {
+            int col = i % cols;
+            int row = i / cols;
+            int ix = 32 + col * 92;
+            int iy = 30 + row * 64 - w.scrollY;
+            if (ly >= 20 && lx >= ix - 20 && lx <= ix + 52 && ly >= iy && ly <= iy + 48) {
+                return i;
+            }
+        }
+    } else if (ly >= 24) {
+        int idx = (ly - 24 + w.scrollY) / 16;
+        if (idx >= 0 && idx < count) return idx;
+    }
+    return -1;
+}
+
+void MacDesktop::ejectVolume(int volIdx) {
+    if (volIdx < 0 || volIdx >= static_cast<int>(mountedVolumes_.size())) return;
+    std::string vname = mountedVolumes_[volIdx].name;
+
+    // Close any FinderVolume window pointing to this volume, and shift indices > volIdx
+    windows_.erase(std::remove_if(windows_.begin(), windows_.end(),
+        [volIdx](const DeskWindow& w) {
+            return w.kind == DeskWinKind::FinderVolume && w.volumeIndex == volIdx;
+        }), windows_.end());
+    for (auto& w : windows_) {
+        if (w.kind == DeskWinKind::FinderVolume && w.volumeIndex > volIdx) w.volumeIndex--;
+    }
+
+    // Remove desktop icon and shift remaining volume indices
+    desktopIcons_.erase(std::remove_if(desktopIcons_.begin(), desktopIcons_.end(),
+        [volIdx](const DesktopIcon& ic) {
+            return ic.iconKind == 2 && ic.volumeIndex == volIdx;
+        }), desktopIcons_.end());
+    for (auto& ic : desktopIcons_) {
+        if (ic.iconKind == 2 && ic.volumeIndex > volIdx) ic.volumeIndex--;
+    }
+
+    mountedVolumes_.erase(mountedVolumes_.begin() + volIdx);
+    repositionDesktopIconsForScreen();
+    showToast("Ejected: " + vname);
+}
+
+void MacDesktop::onRightClick(int x, int y) {
+    mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
+    if (bootPhase_ < 2 || tb_.isAppRunning()) return;
+
+    openMenu_ = -1;
+    hoverMenuItem_ = -1;
+    contextMenu_ = ContextMenuState{};
+
+    // 1. Check if right-clicked inside a visible window (top to bottom)
+    bool hitWindow = false;
+    for (int i = static_cast<int>(windows_.size()) - 1; i >= 0; --i) {
+        auto& w = windows_[i];
+        if (!w.visible) continue;
+        MacRect full = {static_cast<int16_t>(w.rect.top - 19), w.rect.left,
+                        w.shaded ? w.rect.top : w.rect.bottom, w.rect.right};
+        if (!full.contains(x, y)) continue;
+        hitWindow = true;
+        int winId = w.id;
+        bringToFront(winId);
+        DeskWindow* tw = topWindow();
+        if (tw && !tw->shaded && tw->kind == DeskWinKind::FinderVolume &&
+            tw->volumeIndex >= 0 && tw->volumeIndex < static_cast<int>(mountedVolumes_.size()) &&
+            tw->rect.contains(x, y)) {
+            int lx = x - tw->rect.left;
+            int ly = y - tw->rect.top;
+            int itemIdx = hitTestFinderItem(*tw, lx, ly);
+            if (itemIdx >= 0) {
+                tw->selectedItem = itemIdx;
+                const auto& f = mountedVolumes_[tw->volumeIndex].files[itemIdx];
+                bool canExtract = !f.dataFork.empty() &&
+                                  (ArchiveExtractor::isArchiveFilename(f.name) ||
+                                   ArchiveExtractor::isArchiveBuffer(f.dataFork, f.name));
+                contextMenu_.targetVolumeIdx = tw->volumeIndex;
+                contextMenu_.targetFileIdx = itemIdx;
+                contextMenu_.items.push_back({"Extract Archive", "extract_file", canExtract, true});
+                contextMenu_.items.push_back({"Open", "open_file", true, false});
+                contextMenu_.items.push_back({"Get Info", "get_info", true, false});
+            } else {
+                contextMenu_.items.push_back({"Extract Archive (.sit/.hqx)...", "extract_host", true, true});
+                contextMenu_.items.push_back({"Open Mac App or Disk...", "open_host", true, false});
+            }
+        } else {
+            contextMenu_.items.push_back({"Extract Archive (.sit/.hqx)...", "extract_host", true, true});
+            contextMenu_.items.push_back({"Open Mac App or Disk...", "open_host", true, false});
+        }
+        break;
+    }
+
+    // 2. If no window hit, check Desktop Icons (e.g. downloaded .sit/.hqx volume!)
+    if (!hitWindow) {
+        int hitIcon = -1;
+        for (int i = static_cast<int>(desktopIcons_.size()) - 1; i >= 0; --i) {
+            const auto& ic = desktopIcons_[i];
+            if (x >= ic.x - 16 && x <= ic.x + 48 && y >= ic.y && y <= ic.y + 46) {
+                hitIcon = i;
+                break;
+            }
+        }
+        if (hitIcon >= 0 && desktopIcons_[hitIcon].iconKind == 2 &&
+            desktopIcons_[hitIcon].volumeIndex >= 0 &&
+            desktopIcons_[hitIcon].volumeIndex < static_cast<int>(mountedVolumes_.size())) {
+            for (auto& ic : desktopIcons_) ic.selected = false;
+            desktopIcons_[hitIcon].selected = true;
+            int vIdx = desktopIcons_[hitIcon].volumeIndex;
+            const auto& mv = mountedVolumes_[vIdx];
+            int archFileIdx = -1;
+            for (size_t fi = 0; fi < mv.files.size(); ++fi) {
+                const auto& f = mv.files[fi];
+                if (!f.dataFork.empty() &&
+                    (ArchiveExtractor::isArchiveFilename(f.name) ||
+                     ArchiveExtractor::isArchiveBuffer(f.dataFork, f.name))) {
+                    archFileIdx = static_cast<int>(fi);
+                    break;
+                }
+            }
+            contextMenu_.targetVolumeIdx = vIdx;
+            contextMenu_.targetFileIdx = archFileIdx;
+            contextMenu_.items.push_back({"Extract Archive", "extract_vol", archFileIdx >= 0, true});
+            contextMenu_.items.push_back({"Open Volume", "open_vol", true, false});
+            contextMenu_.items.push_back({"Eject", "eject_vol", true, false});
+        } else {
+            contextMenu_.items.push_back({"Extract Archive (.sit/.hqx)...", "extract_host", true, true});
+            contextMenu_.items.push_back({"Open Mac App or Disk...", "open_host", true, false});
+            contextMenu_.items.push_back({"Clean Up Desktop", "cleanup", true, false});
+        }
+    }
+
+    if (contextMenu_.items.empty()) return;
+
+    int maxW = 136;
+    int totalH = 4;
+    for (const auto& it : contextMenu_.items) {
+        maxW = std::max(maxW, BitmapFonts::stringWidth(FONT_CHICAGO, it.label) + 26);
+        totalH += 16;
+        if (it.separatorAfter) totalH += 7;
+    }
+    contextMenu_.width = maxW;
+    contextMenu_.x = std::clamp(x, 4, std::max(4, qd_.screenWidth() - maxW - 4));
+    contextMenu_.y = std::clamp(y, 22, std::max(22, qd_.screenHeight() - totalH - 4));
+    contextMenu_.hoverIndex = -1;
+    contextMenu_.open = true;
+    render();
+}
+
+void MacDesktop::updateContextMenuHover(int x, int y) {
+    if (!contextMenu_.open) return;
+    int yy = contextMenu_.y + 2;
+    int newHover = -1;
+    for (size_t i = 0; i < contextMenu_.items.size(); ++i) {
+        const auto& it = contextMenu_.items[i];
+        if (x >= contextMenu_.x && x < contextMenu_.x + contextMenu_.width &&
+            y >= yy && y < yy + 16) {
+            if (it.enabled) newHover = static_cast<int>(i);
+            break;
+        }
+        yy += 16;
+        if (it.separatorAfter) yy += 7;
+    }
+    if (newHover != contextMenu_.hoverIndex) {
+        contextMenu_.hoverIndex = newHover;
+        dirty_ = true;
+    }
+}
+
+bool MacDesktop::handleContextMenuClick(int x, int y) {
+    if (!contextMenu_.open) return false;
+    updateContextMenuHover(x, y);
+    int idx = contextMenu_.hoverIndex;
+    ContextMenuItem chosen;
+    bool hasChosen = (idx >= 0 && idx < static_cast<int>(contextMenu_.items.size()) &&
+                      contextMenu_.items[idx].enabled);
+    if (hasChosen) chosen = contextMenu_.items[idx];
+
+    int targetVol = contextMenu_.targetVolumeIdx;
+    int targetFile = contextMenu_.targetFileIdx;
+    contextMenu_.open = false;
+    contextMenu_.items.clear();
+    contextMenu_.hoverIndex = -1;
+
+    if (hasChosen) {
+        contextMenu_.targetVolumeIdx = targetVol;
+        contextMenu_.targetFileIdx = targetFile;
+        executeContextMenuAction(chosen);
+    }
+    render();
+    return true;
+}
+
+void MacDesktop::executeContextMenuAction(const ContextMenuItem& item) {
+    int vIdx = contextMenu_.targetVolumeIdx;
+    int fIdx = contextMenu_.targetFileIdx;
+
+    if (item.action == "extract_file" || item.action == "extract_vol") {
+        if (vIdx >= 0 && vIdx < static_cast<int>(mountedVolumes_.size()) &&
+            fIdx >= 0 && fIdx < static_cast<int>(mountedVolumes_[vIdx].files.size())) {
+            // Copy name & dataFork before extractArchiveBuffer mutates mountedVolumes_!
+            std::string fname = mountedVolumes_[vIdx].files[fIdx].name;
+            std::vector<uint8_t> raw = mountedVolumes_[vIdx].files[fIdx].dataFork;
+            std::string msg;
+            extractArchiveBuffer(raw, fname, msg);
+        }
+    } else if (item.action == "open_file") {
+        if (vIdx >= 0 && vIdx < static_cast<int>(mountedVolumes_.size()) &&
+            fIdx >= 0 && fIdx < static_cast<int>(mountedVolumes_[vIdx].files.size())) {
+            MacFileRecord copy = mountedVolumes_[vIdx].files[fIdx];
+            launchVolumeFile(copy);
+        }
+    } else if (item.action == "get_info") {
+        if (vIdx >= 0 && vIdx < static_cast<int>(mountedVolumes_.size()) &&
+            fIdx >= 0 && fIdx < static_cast<int>(mountedVolumes_[vIdx].files.size())) {
+            const auto& f = mountedVolumes_[vIdx].files[fIdx];
+            char info[160];
+            std::snprintf(info, sizeof(info), "%s [%s/%s] Data: %zu B, Rsrc: %zu B",
+                          f.name.c_str(), fourCCToString(f.fileType).c_str(),
+                          fourCCToString(f.creator).c_str(),
+                          f.dataFork.size(), f.resourceFork.size());
+            showToast(info);
+        }
+    } else if (item.action == "open_vol") {
+        if (vIdx >= 0 && vIdx < static_cast<int>(mountedVolumes_.size())) {
+            openOrFocusWindow(DeskWinKind::FinderVolume, mountedVolumes_[vIdx].name,
+                              defaultRectForKind(DeskWinKind::FinderVolume), vIdx);
+        }
+    } else if (item.action == "eject_vol") {
+        ejectVolume(vIdx);
+    } else if (item.action == "extract_host") {
+        if (onRequestExtractArchive) onRequestExtractArchive();
+    } else if (item.action == "open_host") {
+        if (onRequestOpenFile) onRequestOpenFile();
+    } else if (item.action == "cleanup") {
+        repositionDesktopIconsForScreen();
+        showToast("Desktop icons cleaned up.");
+    }
 }
 
 void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClick) {
@@ -2149,6 +2504,12 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
     if (tb_.isAppRunning()) {
         uint16_t mods = (shift ? 0x0200 : 0) | (cmd ? 0x0100 : 0);
         tb_.postMouseDown(x, y, mods);
+        return;
+    }
+
+    // 0. If a right-click context menu is open, handle click or dismiss it
+    if (contextMenu_.open) {
+        handleContextMenuClick(x, y);
         return;
     }
 
@@ -2342,6 +2703,11 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
 
     if (tb_.isAppRunning()) {
         tb_.postMouseMove(x, y, buttonDown);
+        return;
+    }
+
+    if (contextMenu_.open) {
+        updateContextMenuHover(x, y);
         return;
     }
 

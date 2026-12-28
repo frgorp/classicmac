@@ -28,9 +28,13 @@ struct MountedVolume {
 
 class DiskLoader {
 public:
-    // Auto-detect and load a MacBinary (.bin), HFS/MFS disk image (.dsk/.img/.hfv/.image),
-    // or raw Resource Fork (.rsrc) from host disk.
+    // Auto-detect and load a StuffIt (.sit/.sea), BinHex (.hqx), MacBinary (.bin),
+    // HFS/MFS disk image (.dsk/.img/.hfv/.image), or raw Resource Fork (.rsrc) from host disk.
     static bool loadFile(const std::string& path, MountedVolume& outVol, std::string& errorMsg);
+
+    // Same auto-detection on an in-memory byte buffer.
+    static bool loadBuffer(const std::vector<uint8_t>& raw, const std::string& filename,
+                           MountedVolume& outVol, std::string& errorMsg);
 
     // Individual parsers (also directly testable)
     static bool parseMacBinary(const std::vector<uint8_t>& raw, MacFileRecord& outFile);

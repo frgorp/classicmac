@@ -136,6 +136,7 @@ private:
     void snapWindowToScale(int s);
     void zoomWindowBy(double factor);
     void triggerOpenMacFile();
+    void triggerExtractArchive();
     void triggerLoadShaderFile();
     void triggerSaveScreenshot();
     void executeFileAction(int mode, const std::string& path);

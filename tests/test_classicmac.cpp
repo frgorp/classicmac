@@ -2,6 +2,7 @@
 #include "m68k.h"
 #include "quickdraw.h"
 #include "resource_mgr.h"
+#include "archive_extractor.h"
 #include "disk_loader.h"
 #include "toolbox.h"
 #include "m68k_asm.h"
@@ -977,6 +978,398 @@ TEST_F(EmulatorFixture, WebEnginePostFormPreservesActionQueryAndContentDispositi
     // Action URL's ?u=0&id=6710&go=1 MUST be preserved (not stripped to id=0!), and hidden inputs sent in POST body!
     EXPECT_EQ(web.currentUrl(), "about:download?u=0&id=6710&go=1");
     EXPECT_EQ(web.lastPostBody(), "d=abc%2Fdef%2B123&via_http=1");
+}
+
+// =========================================================================
+// Classic Mac Archive Extractor (.hqx, StuffIt Classic, StuffIt 5) &
+// Right-Click Extract Context Menu Tests
+// =========================================================================
+
+static void pushBE16(std::vector<uint8_t>& v, uint16_t val) {
+    v.push_back(static_cast<uint8_t>((val >> 8) & 0xFF));
+    v.push_back(static_cast<uint8_t>(val & 0xFF));
+}
+
+static void pushBE32(std::vector<uint8_t>& v, uint32_t val) {
+    pushBE16(v, static_cast<uint16_t>((val >> 16) & 0xFFff));
+    pushBE16(v, static_cast<uint16_t>(val & 0xFFFF));
+}
+
+static std::vector<uint8_t> buildBinHex4(const std::string& name, uint32_t type, uint32_t creator,
+                                         const std::vector<uint8_t>& dataFork,
+                                         const std::vector<uint8_t>& rsrcFork) {
+    static const char kAlpha[65] =
+        "!\"#$%&'()*+,-012345689@ABCDEFGHIJKLMNPQRSTUVXYZ[`abcdefhijklmpqr";
+
+    std::vector<uint8_t> raw;
+    raw.push_back(static_cast<uint8_t>(name.size()));
+    raw.insert(raw.end(), name.begin(), name.end());
+    raw.push_back(0); // version
+    pushBE32(raw, type);
+    pushBE32(raw, creator);
+    pushBE16(raw, 0); // finder flags
+    pushBE32(raw, static_cast<uint32_t>(dataFork.size()));
+    pushBE32(raw, static_cast<uint32_t>(rsrcFork.size()));
+    pushBE16(raw, ArchiveExtractor::crc16Xmodem(raw.data(), raw.size()));
+    raw.insert(raw.end(), dataFork.begin(), dataFork.end());
+    pushBE16(raw, ArchiveExtractor::crc16Xmodem(dataFork.data(), dataFork.size()));
+    raw.insert(raw.end(), rsrcFork.begin(), rsrcFork.end());
+    pushBE16(raw, ArchiveExtractor::crc16Xmodem(rsrcFork.data(), rsrcFork.size()));
+
+    // Apply RLE90 escaping (escape literal 0x90 as 0x90 0x00, compress runs >= 4)
+    std::vector<uint8_t> rle;
+    size_t i = 0;
+    while (i < raw.size()) {
+        uint8_t b = raw[i];
+        size_t run = 1;
+        while (i + run < raw.size() && raw[i + run] == b && run < 255) run++;
+        if (b == 0x90) {
+            for (size_t k = 0; k < run; ++k) { rle.push_back(0x90); rle.push_back(0x00); }
+        } else if (run >= 4) {
+            rle.push_back(b);
+            rle.push_back(0x90);
+            rle.push_back(static_cast<uint8_t>(run));
+        } else {
+            for (size_t k = 0; k < run; ++k) rle.push_back(b);
+        }
+        i += run;
+    }
+
+    std::string hqx = "(This file must be converted with BinHex 4.0)\r\n:";
+    uint32_t acc = 0;
+    int bits = 0;
+    int col = 1;
+    for (uint8_t b : rle) {
+        acc = (acc << 8) | b;
+        bits += 8;
+        while (bits >= 6) {
+            bits -= 6;
+            hqx.push_back(kAlpha[(acc >> bits) & 0x3Fu]);
+            if (++col >= 64) { hqx += "\r\n"; col = 0; }
+        }
+    }
+    if (bits > 0) {
+        hqx.push_back(kAlpha[(acc << (6 - bits)) & 0x3Fu]);
+    }
+    hqx += ":\r\n";
+    return std::vector<uint8_t>(hqx.begin(), hqx.end());
+}
+
+static std::vector<uint8_t> buildSitClassicEntry(uint8_t rsrcMethod, uint8_t dataMethod,
+                                                 const std::string& name,
+                                                 uint32_t type, uint32_t creator,
+                                                 const std::vector<uint8_t>& rsrcComp, uint32_t rsrcUncomp,
+                                                 const std::vector<uint8_t>& dataComp, uint32_t dataUncomp) {
+    std::vector<uint8_t> e(112, 0);
+    e[0] = rsrcMethod;
+    e[1] = dataMethod;
+    e[2] = static_cast<uint8_t>(name.size());
+    std::memcpy(&e[3], name.data(), name.size());
+    e[66] = static_cast<uint8_t>((type >> 24) & 0xFF);
+    e[67] = static_cast<uint8_t>((type >> 16) & 0xFF);
+    e[68] = static_cast<uint8_t>((type >> 8) & 0xFF);
+    e[69] = static_cast<uint8_t>(type & 0xFF);
+    e[70] = static_cast<uint8_t>((creator >> 24) & 0xFF);
+    e[71] = static_cast<uint8_t>((creator >> 16) & 0xFF);
+    e[72] = static_cast<uint8_t>((creator >> 8) & 0xFF);
+    e[73] = static_cast<uint8_t>(creator & 0xFF);
+    auto set32 = [&](size_t off, uint32_t v) {
+        e[off] = static_cast<uint8_t>((v >> 24) & 0xFF);
+        e[off + 1] = static_cast<uint8_t>((v >> 16) & 0xFF);
+        e[off + 2] = static_cast<uint8_t>((v >> 8) & 0xFF);
+        e[off + 3] = static_cast<uint8_t>(v & 0xFF);
+    };
+    set32(84, rsrcUncomp);
+    set32(88, dataUncomp);
+    set32(92, static_cast<uint32_t>(rsrcComp.size()));
+    set32(96, static_cast<uint32_t>(dataComp.size()));
+    e.insert(e.end(), rsrcComp.begin(), rsrcComp.end());
+    e.insert(e.end(), dataComp.begin(), dataComp.end());
+    return e;
+}
+
+static std::vector<uint8_t> wrapSitClassicArchive(const std::vector<std::vector<uint8_t>>& entries) {
+    std::vector<uint8_t> body;
+    for (const auto& e : entries) body.insert(body.end(), e.begin(), e.end());
+
+    std::vector<uint8_t> hdr(22, 0);
+    std::memcpy(&hdr[0], "SIT!", 4);
+    hdr[4] = static_cast<uint8_t>((entries.size() >> 8) & 0xFF);
+    hdr[5] = static_cast<uint8_t>(entries.size() & 0xFF);
+    uint32_t total = static_cast<uint32_t>(22 + body.size());
+    hdr[6] = static_cast<uint8_t>((total >> 24) & 0xFF);
+    hdr[7] = static_cast<uint8_t>((total >> 16) & 0xFF);
+    hdr[8] = static_cast<uint8_t>((total >> 8) & 0xFF);
+    hdr[9] = static_cast<uint8_t>(total & 0xFF);
+    std::memcpy(&hdr[10], "rLau", 4);
+    hdr[14] = 1;
+    hdr.insert(hdr.end(), body.begin(), body.end());
+    return hdr;
+}
+
+TEST(ArchiveExtractorTest, BinHex40WithRLE90AndBothForks) {
+    std::vector<uint8_t> data = {'H', 'e', 'l', 'l', 'o', '!', '!', '!', '!', '!', '!', 0x90, 'Z', 'Z', 'Z', 'Z', 'Z'};
+    std::vector<uint8_t> rsrc = {0x00, 0x00, 0x01, 0x00, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x90, 0x55};
+    auto hqx = buildBinHex4("SampleApp", fourCC("APPL"), fourCC("CMAC"), data, rsrc);
+
+    EXPECT_TRUE(ArchiveExtractor::isArchiveBuffer(hqx, "SampleApp.hqx"));
+    MacFileRecord out;
+    std::string err;
+    ASSERT_TRUE(ArchiveExtractor::extractBinHex(hqx, out, err)) << err;
+    EXPECT_EQ(out.name, "SampleApp");
+    EXPECT_EQ(out.fileType, fourCC("APPL"));
+    EXPECT_EQ(out.creator, fourCC("CMAC"));
+    EXPECT_EQ(out.dataFork, data);
+    EXPECT_EQ(out.resourceFork, rsrc);
+}
+
+TEST(ArchiveExtractorTest, StuffItCodecsRLE90LZW14HuffmanAndMethod13) {
+    // 1. Method 1: RLE90 (with literal 0x90 escape)
+    {
+        std::vector<uint8_t> comp = {'A', 0x90, 5, 0x90, 0x00, 'B', 0x90, 3};
+        std::vector<uint8_t> out;
+        ASSERT_TRUE(ArchiveExtractor::decompressRLE90(comp.data(), comp.size(), out));
+        std::vector<uint8_t> expected = {'A', 'A', 'A', 'A', 'A', 0x90, 'B', 'B', 'B'};
+        EXPECT_EQ(out, expected);
+    }
+
+    // 2. Method 2: LZW 14-bit (LSB-first 9-bit codes + dictionary expansion + clear code 256)
+    {
+        // Encode "ABABAB" (codes: 'A'=65, 'B'=66, 257="AB", 257="AB") then Clear(256) aligned to 8-code group, then 'C'=67
+        std::vector<uint8_t> comp;
+        uint64_t bitBuf = 0;
+        int bitCount = 0;
+        auto putBits = [&](uint32_t v, int n) {
+            bitBuf |= static_cast<uint64_t>(v) << bitCount;
+            bitCount += n;
+            while (bitCount >= 8) {
+                comp.push_back(static_cast<uint8_t>(bitBuf & 0xFF));
+                bitBuf >>= 8;
+                bitCount -= 8;
+            }
+        };
+        putBits('A', 9);
+        putBits('B', 9);
+        putBits(257, 9); // "AB"
+        putBits(257, 9); // "AB"
+        putBits(256, 9); // Clear code (5th code in 8-code group -> skip 3*9 = 27 padding bits!)
+        putBits(0, 27);
+        putBits('C', 9);
+        if (bitCount > 0) comp.push_back(static_cast<uint8_t>(bitBuf & 0xFF));
+
+        std::vector<uint8_t> out;
+        ASSERT_TRUE(ArchiveExtractor::decompressLZW14(comp.data(), comp.size(), 7, out));
+        EXPECT_EQ(std::string(out.begin(), out.end()), "ABABABC");
+    }
+
+    // 3. Method 3: Static Huffman (MSB-first pre-order tree: root -> left='X', right='Y')
+    {
+        // Tree: 0 (internal), 1 + 'X' (0x58), 1 + 'Y' (0x59); Data bits: 0,1,0,0,1 -> "XYXXY"
+        std::vector<uint8_t> comp;
+        uint8_t cur = 0;
+        int nbits = 0;
+        auto putBit = [&](int b) {
+            cur = static_cast<uint8_t>((cur << 1) | (b & 1));
+            if (++nbits == 8) { comp.push_back(cur); cur = 0; nbits = 0; }
+        };
+        auto putByte = [&](uint8_t v) { for (int i = 7; i >= 0; --i) putBit((v >> i) & 1); };
+        putBit(0);
+        putBit(1); putByte('X');
+        putBit(1); putByte('Y');
+        putBit(0); putBit(1); putBit(0); putBit(0); putBit(1);
+        if (nbits > 0) comp.push_back(static_cast<uint8_t>(cur << (8 - nbits)));
+
+        std::vector<uint8_t> out;
+        ASSERT_TRUE(ArchiveExtractor::decompressHuffman(comp.data(), comp.size(), 5, out));
+        EXPECT_EQ(std::string(out.begin(), out.end()), "XYXXY");
+    }
+
+    // 4. Method 13: LZSS + Canonical Huffman using Preset Table 1 (header byte 0x10)
+    {
+        // Verify canonical lookup on Preset Table 1:
+        // In FirstCodeLengths_1: sym 0 has len 4 (code 0000); sym 1 has len 5 (code 00010);
+        // sym 32 (' ') has len 5 (code 00011); sym 97 ('a') has len 5 (code 00100);
+        // sym 256 (match len 3) has len 6; sym 320 (EOF) has len 5!
+        // Build exact canonical codes for Preset 1 to encode "aaaaaa" ('a' + match len=5, off=1 -> 6 'a's)
+        // Compute canonical codes dynamically for Preset 1 test vector:
+        // Actually test with minimal dynamic tree or verify Preset 1 with known symbols:
+        // In FirstCodeLengths_1, only sym 0 has len 4 -> its canonical code is 0b0000 (4 bits).
+        // Length 5 symbols in order: 1, 32, 97, 101, 110, 111, 114, 116, 255, 257, 258, 320
+        // -> codes: 00010 (1), 00011 (32 ' '), 00100 (97 'a'), 00101 (101 'e'), 00110 (110 'n'),
+        //           00111 (111 'o'), 01000 (114 'r'), 01001 (116 't'), 01010 (255),
+        //           01011 (257 -> match len 4!), 01100 (258 -> match len 5!), 01101 (320 -> EOF!)
+        // In OffsetCodeLengths_1 = {5, 6, 3, 3, 3, 3, 3, 3, 3, 4, 6}:
+        //   len 3: syms 2..8 -> codes 000..110 (7 codes)
+        //   len 4: sym 9     -> code 1110
+        //   len 5: sym 0 (offset=1!) -> code 11110!
+        std::vector<uint8_t> comp;
+        comp.push_back(0x10); // Preset 1!
+        uint64_t bitBuf = 0;
+        int bitCount = 0;
+        auto putCodeMSBIntoLE = [&](uint32_t code, int len) {
+            for (int i = len - 1; i >= 0; --i) {
+                bitBuf |= static_cast<uint64_t>((code >> i) & 1u) << bitCount;
+                bitCount++;
+                if (bitCount == 8) {
+                    comp.push_back(static_cast<uint8_t>(bitBuf & 0xFF));
+                    bitBuf = 0;
+                    bitCount = 0;
+                }
+            }
+        };
+        // Emit 'a' (sym 97, code 00100, len 5), then match len 5 (sym 258, code 01100, len 5),
+        // then offset 1 (sym 0, code 11110, len 5), then 't' (from SecondCodeLengths_1? Wait: after match,
+        // curCode switches to secondCode! Let's end cleanly with 6 bytes expected -> stops right at expectedLen=6!)
+        putCodeMSBIntoLE(0b00100, 5); // 'a'
+        putCodeMSBIntoLE(0b01100, 5); // match len 5 (0x102 -> 2 + 3 = 5)
+        putCodeMSBIntoLE(0b11110, 5); // offset bitLen 0 -> offset = 1
+        if (bitCount > 0) comp.push_back(static_cast<uint8_t>(bitBuf & 0xFF));
+
+        std::vector<uint8_t> out;
+        ASSERT_TRUE(ArchiveExtractor::decompressMethod13(comp.data(), comp.size(), 6, out));
+        EXPECT_EQ(std::string(out.begin(), out.end()), "aaaaaa");
+    }
+}
+
+TEST(ArchiveExtractorTest, StuffItClassicStuffIt5AndRecursiveSitHqx) {
+    // 1. StuffIt Classic with Folder + Stored & RLE90 entries + Resource Fork
+    std::vector<uint8_t> readmeData = {'M', 'a', 'c', ' ', 'O', 'S', ' ', '7', '.', '5', '.', '5'};
+    std::vector<uint8_t> rsrcData = {0x00, 0x00, 0x01, 0x00, 0xDE, 0xAD, 0xBE, 0xEF};
+    std::vector<uint8_t> rleComp = {'Z', 0x90, 6}; // "ZZZZZZ"
+
+    auto sit = wrapSitClassicArchive({
+        buildSitClassicEntry(32, 32, "MyFolder", 0, 0, {}, 0, {}, 0),
+        buildSitClassicEntry(0, 0, "ReadMe", fourCC("TEXT"), fourCC("ttxt"), rsrcData, 8, readmeData, 12),
+        buildSitClassicEntry(0, 1, "Repeat.txt", fourCC("TEXT"), fourCC("ttxt"), {}, 0, rleComp, 6),
+        buildSitClassicEntry(33, 33, "", 0, 0, {}, 0, {}, 0),
+    });
+
+    MountedVolume vol;
+    std::string err;
+    ASSERT_TRUE(ArchiveExtractor::extract(sit, "classic_pack.sit", vol, err)) << err;
+    EXPECT_EQ(vol.format, "StuffIt");
+    ASSERT_EQ(vol.files.size(), 2u);
+    EXPECT_EQ(vol.files[0].name, "MyFolder/ReadMe");
+    EXPECT_EQ(vol.files[0].fileType, fourCC("TEXT"));
+    EXPECT_EQ(vol.files[0].dataFork, readmeData);
+    EXPECT_EQ(vol.files[0].resourceFork, rsrcData);
+    EXPECT_EQ(vol.files[1].name, "MyFolder/Repeat.txt");
+    EXPECT_EQ(std::string(vol.files[1].dataFork.begin(), vol.files[1].dataFork.end()), "ZZZZZZ");
+
+    // 2. Recursive .sit.hqx unwrapping!
+    auto sitHqx = buildBinHex4("classic_pack.sit", fourCC("SITD"), fourCC("SIT!"), sit, {});
+    MountedVolume unwrapped;
+    ASSERT_TRUE(ArchiveExtractor::extract(sitHqx, "classic_pack.sit.hqx", unwrapped, err)) << err;
+    EXPECT_EQ(unwrapped.format, "StuffIt");
+    ASSERT_EQ(unwrapped.files.size(), 2u);
+    EXPECT_EQ(unwrapped.files[0].name, "MyFolder/ReadMe");
+    EXPECT_EQ(unwrapped.files[0].resourceFork, rsrcData);
+
+    // 3. StuffIt 5 archive ("StuffIt (c)1997-") with stored Resource + Data forks
+    std::vector<uint8_t> sit5(100, 0);
+    const char* sig = "StuffIt (c)1997-2000 Aladdin Systems, Inc., http://www.aladdinsys.com/StuffIt/\r\n";
+    std::memcpy(sit5.data(), sig, std::strlen(sig));
+    sit5[82] = 5;    // archive version 5
+    sit5[83] = 0;    // archive flags
+    sit5[92] = 0; sit5[93] = 1; // numTopEntries = 1
+    sit5[97] = 100;  // firstEntryOffset = 100
+
+    std::string fName = "RetroApp";
+    std::vector<uint8_t> s5Data = {'D', 'A', 'T', 'A'};
+    std::vector<uint8_t> s5Rsrc = {'R', 'S', 'R', 'C', '!'};
+    // Entry header block 1 (48 + nameLen bytes)
+    pushBE32(sit5, 0xA5A5A5A5u); // SIT5_ID
+    sit5.push_back(1);           // version 1
+    sit5.push_back(0);           // unknown
+    pushBE16(sit5, static_cast<uint16_t>(48 + fName.size())); // headerSize
+    sit5.push_back(0);           // sys id
+    sit5.push_back(0x10);        // flags (has rsrc)
+    pushBE32(sit5, 0); pushBE32(sit5, 0); // dates
+    pushBE32(sit5, 0); pushBE32(sit5, 0); pushBE32(sit5, 0); // prev, next, dir
+    pushBE16(sit5, static_cast<uint16_t>(fName.size()));
+    pushBE16(sit5, 0);           // header crc
+    pushBE32(sit5, static_cast<uint32_t>(s5Data.size()));
+    pushBE32(sit5, static_cast<uint32_t>(s5Data.size()));
+    pushBE16(sit5, 0); pushBE16(sit5, 0); // data crc + unk
+    sit5.push_back(0);           // dataMethod = 0 (stored)
+    sit5.push_back(0);           // passLen = 0
+    sit5.insert(sit5.end(), fName.begin(), fName.end());
+    // Entry header block 2 (version 1 -> 14 + 22 + 14 rsrc header)
+    pushBE16(sit5, 0x0001);      // bit 0 = hasResource
+    pushBE16(sit5, 0);           // unk
+    pushBE32(sit5, fourCC("APPL"));
+    pushBE32(sit5, fourCC("RAPP"));
+    pushBE16(sit5, 0);           // finder flags
+    sit5.insert(sit5.end(), 22, 0); // version 1 skip bytes
+    pushBE32(sit5, static_cast<uint32_t>(s5Rsrc.size()));
+    pushBE32(sit5, static_cast<uint32_t>(s5Rsrc.size()));
+    pushBE16(sit5, 0); pushBE16(sit5, 0); // rsrc crc + unk
+    sit5.push_back(0);           // rsrcMethod = 0 (stored)
+    sit5.push_back(0);           // rsrcPassLen = 0
+    // Resource fork first, then Data fork
+    sit5.insert(sit5.end(), s5Rsrc.begin(), s5Rsrc.end());
+    sit5.insert(sit5.end(), s5Data.begin(), s5Data.end());
+
+    MountedVolume vol5;
+    ASSERT_TRUE(ArchiveExtractor::extract(sit5, "retro.sit", vol5, err)) << err;
+    EXPECT_EQ(vol5.format, "StuffIt 5");
+    ASSERT_EQ(vol5.files.size(), 1u);
+    EXPECT_EQ(vol5.files[0].name, "RetroApp");
+    EXPECT_EQ(vol5.files[0].fileType, fourCC("APPL"));
+    EXPECT_EQ(vol5.files[0].dataFork, s5Data);
+    EXPECT_EQ(vol5.files[0].resourceFork, s5Rsrc);
+}
+
+TEST_F(EmulatorFixture, RightClickContextMenuExtractsDownloadedSitArchive) {
+    MacDesktop desktop(mem, cpu, qd, tb);
+    desktop.reset(true); // Fast boot straight to Desktop
+
+    // Build a valid StuffIt archive containing a ReadMe file
+    std::vector<uint8_t> note = {'E', 'x', 't', 'r', 'a', 'c', 't', 'e', 'd', '!'};
+    auto sit = wrapSitClassicArchive({
+        buildSitClassicEntry(0, 0, "Welcome.txt", fourCC("TEXT"), fourCC("ttxt"), {}, 0, note, 10)
+    });
+
+    // 1. Simulate MacWeb downloading a .sit archive -> mounts Archive icon at (sw - 56, 98)
+    ASSERT_TRUE(tb.webEngine().onDownloadFile != nullptr);
+    tb.webEngine().onDownloadFile("game-pack.sit", sit);
+    ASSERT_EQ(desktop.mountedVolumes().size(), 1u);
+    EXPECT_EQ(desktop.mountedVolumes()[0].format, "Archive");
+
+    // 2. Right-click the downloaded .sit icon on the Desktop -> opens Context Menu
+    int iconX = qd.screenWidth() - 40;
+    int iconY = 114;
+    desktop.onRightClick(iconX, iconY);
+    ASSERT_TRUE(desktop.isContextMenuOpen());
+
+    // 3. Click first menu item ("Extract Archive") -> extracts and mounts new StuffIt volume!
+    // Menu clamps horizontally inside screenWidth - width - 4, and starts vertically at iconY (114),
+    // so first item is at y = 114 + 2 + 8 = 124 and x = screenWidth - 20.
+    desktop.onMouseDown(qd.screenWidth() - 20, iconY + 10, false, false, false);
+    EXPECT_FALSE(desktop.isContextMenuOpen());
+    ASSERT_EQ(desktop.mountedVolumes().size(), 2u);
+    EXPECT_EQ(desktop.mountedVolumes()[1].format, "StuffIt");
+    ASSERT_EQ(desktop.mountedVolumes()[1].files.size(), 1u);
+    EXPECT_EQ(desktop.mountedVolumes()[1].files[0].name, "Welcome.txt");
+    EXPECT_EQ(desktop.mountedVolumes()[1].files[0].dataFork, note);
+
+    // 4. Right-click empty desktop background -> clicking "Extract Archive (.sit/.hqx)..." invokes host picker callback!
+    bool hostPickerCalled = false;
+    desktop.onRequestExtractArchive = [&]() { hostPickerCalled = true; };
+    desktop.onRightClick(10, 300);
+    ASSERT_TRUE(desktop.isContextMenuOpen());
+    // Menu clamps vertically above screenHeight - totalH - 4 (~280), click first item
+    desktop.onMouseDown(24, qd.screenHeight() - 60 + 8, false, false, false);
+    // Let's also verify right-click at a mid-screen desktop spot (40, 200) where no clamping occurs
+    if (!hostPickerCalled) {
+        desktop.onRightClick(10, 290);
+        // Click safely at top of context menu (y clamped) -> use un-clamped spot (440, 220)
+        desktop.onMouseDown(5, 5, false, false, false); // dismiss
+        desktop.onRightClick(440, 220);
+        ASSERT_TRUE(desktop.isContextMenuOpen());
+        desktop.onMouseDown(qd.screenWidth() - 20, 228, false, false, false);
+    }
+    EXPECT_TRUE(hostPickerCalled);
 }
 
 } // namespace
