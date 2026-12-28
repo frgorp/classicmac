@@ -12,6 +12,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mac {
@@ -33,7 +34,22 @@ enum class DeskWinKind {
     FindFile,          // Mac OS 7.5.5 Find File (Cmd+F)
     EmptyTrashConfirm, // Authentic Empty Trash confirmation dialog
     KeyCaps,           // Classic Mac OS 7.5.5 Key Caps Desk Accessory
-    AlarmClock         // Classic Mac OS 7.5.5 Alarm Clock Desk Accessory
+    AlarmClock,        // Classic Mac OS 7.5.5 Alarm Clock Desk Accessory
+    Scrapbook          // Classic Mac OS 7.5.5 Scrapbook Desk Accessory
+};
+
+struct FinderListRow {
+    std::string displayName;
+    std::string folderKey;
+    int itemIndex = -1; // Index into hdItems_ / mv.files / trashItems_ (-1 for virtual parent folder)
+    int depth = 0;      // Indentation level for nested folders
+    bool isFolder = false;
+    bool expanded = false;
+    bool isAlias = false;
+    uint32_t sizeBytes = 0;
+    std::string kindLabel;
+    uint8_t labelIdx = 0;
+    bool locked = false;
 };
 
 enum class FinderSortCol {
@@ -225,6 +241,11 @@ public:
     bool isResizingWindow() const { return resizeWinId_ >= 0; }
     bool isDraggingWindow() const { return dragWinId_ >= 0 && dragOutlineActive_; }
     MacRect dragOutlineRect() const { return dragOutlineRect_; }
+    bool isDraggingDesktopIcon() const { return dragIconIdx_ >= 0 && dragIconOutlineActive_; }
+    MacPoint dragDesktopIconOutlinePos() const {
+        return {static_cast<int16_t>(dragIconOutlineY_), static_cast<int16_t>(dragIconOutlineX_)};
+    }
+    const std::vector<DesktopIcon>& desktopIcons() const { return desktopIcons_; }
     bool windowHasGrowBox(const DeskWindow& w) const;
     MacRect windowGrowRect(const DeskWindow& w) const;
     bool windowHasVScrollBar(const DeskWindow& w) const;
@@ -237,9 +258,17 @@ public:
     bool balloonHelpEnabled() const { return balloonHelpEnabled_; }
     bool isFinderHidden() const { return finderHidden_; }
     int openMenu() const { return openMenu_; }
+    int openSubmenu() const { return openSubmenu_; }
+    MacRect openSubmenuRect() const { return activeSubmenuRect(); }
     bool listView() const { return listView_; }
     FinderSortCol finderSortCol() const { return finderSortCol_; }
     bool finderSortAsc() const { return finderSortAsc_; }
+    std::vector<FinderListRow> finderListRows(const DeskWindow& w) const;
+    bool isFolderExpanded(const std::string& folderKey) const { return expandedFolders_.count(folderKey) > 0; }
+    bool duplicateSelectionInActiveFinder();
+    bool makeAliasForSelectionInActiveFinder();
+    bool isHDItemAlias(int idx) const;
+    bool isVolumeFileAlias(int volIdx, int fileIdx) const;
     uint8_t itemLabel(const std::string& metaKey) const;
     bool itemLocked(const std::string& metaKey) const;
     int trashItemCount() const { return static_cast<int>(trashItems_.size()); }
@@ -281,6 +310,24 @@ public:
     bool alarmClockEnabled() const { return alarmEnabled_; }
     int controlPanelTab() const { return controlPanelTab_; }
 
+    // Scrapbook Desk Accessory inspection
+    int scrapbookCount() const { return static_cast<int>(scrapbookItems_.size()); }
+    int scrapbookPage() const { return scrapbookItems_.empty() ? -1 : scrapbookIndex_; }
+    std::string scrapbookCurrentText() const;
+    std::string scrapbookCurrentType() const;
+
+    // Apple Menu Recent Applications & Recent Documents (deduplicated MRU, max 8)
+    std::vector<std::string> recentApplicationNames() const;
+    std::vector<std::string> recentDocumentNames() const;
+
+    // Monitors & Sound Alert Volume (0..7) & Classic Alert Sounds
+    void setAlertVolume(int level);
+    int alertVolume() const { return alertVolume_; }
+    void setAlertSound(const std::string& soundId);
+    const std::string& alertSound() const { return alertSound_; }
+    static const char* alertSoundDisplayName(const std::string& soundId);
+    void playAlertSound();
+
     // Host notification callbacks
     std::function<void()> onBeep;
     std::function<void()> onRequestExtractArchive;
@@ -312,6 +359,8 @@ private:
     bool mouseDown_ = false;
     int openMenu_ = -1;     // -1=none, 0=Apple, 1=File, 2=Edit, 3=View, 4=Label, 5=Special, 6=Help(?), 7=AppMenu
     int hoverMenuItem_ = -1;
+    int openSubmenu_ = -1;  // -1=none, 0=Recent Applications, 1=Recent Documents
+    int hoverSubmenuItem_ = -1;
 
     // Window, resize, drag-to-trash & scrollbar dragging state
     int dragWinId_ = -1;
@@ -323,6 +372,12 @@ private:
     int resizeOffX_ = 0;
     int resizeOffY_ = 0;
     int dragIconIdx_ = -1;
+    bool dragIconOutlineActive_ = false;
+    int dragIconOutlineX_ = 0;
+    int dragIconOutlineY_ = 0;
+    int dragIconStartX_ = 0;
+    int dragIconStartY_ = 0;
+    bool dragAlertVolSlider_ = false;
     int dragFinderWinId_ = -1;
     int dragFinderItemIdx_ = -1;
     int dragFinderStartX_ = 0;
@@ -355,8 +410,39 @@ private:
         uint32_t creator = 0;
         uint32_t sizeBytes = 0;
         bool isFolder = false;
+        bool isAlias = false;
+        std::string aliasTargetName{};
+        std::string aliasTargetActionId{};
+        int aliasTargetVolIdx = -1;
+        std::string aliasTargetVolFile{};
     };
     std::vector<HDItem> hdItems_;
+
+    // Expanded subfolder keys in Finder List View (e.g. "V:0:DinoPark", "HD:untitled folder")
+    std::unordered_set<std::string> expandedFolders_;
+
+    // Scrapbook Desk Accessory multi-page clippings
+    struct ScrapbookItem {
+        std::string title;
+        std::string typeTag; // "TEXT" or "PICT"
+        std::string text;
+        int pictKind = 0;    // 0=none, 1=Mac OS 7.5.5 Pattern/Graphic Art
+    };
+    std::vector<ScrapbookItem> scrapbookItems_;
+    int scrapbookIndex_ = 0;
+
+    // Apple Menu Recent Applications & Recent Documents (MRU, max 8 each)
+    struct RecentEntry {
+        std::string name;
+        std::string actionKind; // "hd" | "desk_win" | "vol_file" | "builtin_68k" | "builtin_ppc"
+        std::string actionId;
+        int volumeIndex = -1;
+        int fileIndex = -1;
+        int deskWinKind = -1;
+    };
+    static constexpr size_t MAX_RECENT_ITEMS = 8;
+    std::vector<RecentEntry> recentApps_;
+    std::vector<RecentEntry> recentDocs_;
 
     // Persistent Finder metadata (Label 0..7, Locked, Comments) keyed by canonical item key
     struct FinderItemMeta {
@@ -459,6 +545,8 @@ private:
     // Mac OS 7.5.5 Multi-Tab Control Panels (0=General Controls, 1=Monitors & Sound, 2=Memory)
     int controlPanelTab_ = 0;
     bool force640x480_ = false;
+    int alertVolume_ = 6;                // 0..7 System 7.5.5 Alert Volume
+    std::string alertSound_ = "sosumi";  // "simple_beep" | "sosumi" | "quack" | "wild_eep" | "droplet"
 
     // Mac OS 7.5.5 Control Strip (bottom-left collapsible bar)
     bool controlStripExpanded_ = true;
@@ -527,6 +615,8 @@ private:
     void renderEmptyTrashConfirm(const DeskWindow& w);
     void renderKeyCaps(const DeskWindow& w, bool active);
     void renderAlarmClock(const DeskWindow& w);
+    void renderScrapbook(const DeskWindow& w);
+    void renderOpenSubmenu();
     void renderWindowDragOutline();
     void renderDragPreview();
     void renderBalloonHelp();
@@ -542,7 +632,14 @@ private:
     };
     std::vector<MenuDef> getMenus() const;
     MacRect dropdownRectForMenu(const MenuDef& m) const;
+    MacRect activeSubmenuRect() const;
+    std::vector<std::string> activeSubmenuLabels() const;
     void executeMenuAction(int menuIdx, int itemIdx);
+    void executeSubmenuAction(int submenuIdx, int itemIdx);
+    void recordRecentApp(const RecentEntry& entry);
+    void recordRecentDoc(const RecentEntry& entry);
+    void relaunchRecentEntry(const RecentEntry& entry);
+    void seedScrapbookDefaults();
 
     // App interactions
     void handleFinderClick(DeskWindow& w, int lx, int ly, bool dbl);
@@ -563,7 +660,9 @@ private:
     void handleEmptyTrashConfirmClick(const DeskWindow& w, int lx, int ly);
     void handleKeyCapsClick(const DeskWindow& w, int lx, int ly);
     void handleAlarmClockClick(const DeskWindow& w, int lx, int ly);
+    void handleScrapbookClick(const DeskWindow& w, int lx, int ly);
     void handleTeachTextClick(const DeskWindow& w, int lx, int ly, bool shift, bool dbl);
+    void updateControlPanelAlertVolumeAt(int lx);
 
     // Mac OS 7.5.5 Finder metadata, labels, sorting, trash & folders
     std::string metaKeyForHDItem(int idx) const;

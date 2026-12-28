@@ -51,13 +51,16 @@ enum QDMode : int16_t {
     ditherCopy  = 64
 };
 
-// Classic Mac text styles
+// Classic Mac text styles (Inside Macintosh: QuickDraw Style bits)
 enum TextStyleFlags : uint8_t {
     STYLE_PLAIN     = 0x00,
     STYLE_BOLD      = 0x01,
     STYLE_ITALIC    = 0x02,
     STYLE_UNDERLINE = 0x04,
-    STYLE_OUTLINE   = 0x08
+    STYLE_OUTLINE   = 0x08,
+    STYLE_SHADOW    = 0x10,
+    STYLE_CONDENSE  = 0x20,
+    STYLE_EXTEND    = 0x40
 };
 
 struct GrafState {
@@ -277,7 +280,11 @@ public:
     void fillPoly(uint32_t polyHandle, const Pattern& pat);
     void drawPolyPoints(const MacPoint* pts, size_t count, bool frameOnly, const Pattern& pat, int16_t mode);
 
-    // Text drawing
+    // Text drawing & exact styled metrics (Bold, Italic, Underline, Outline, Shadow, Condense, Extend)
+    static int styledCharWidth(int16_t fontId, uint8_t ch, uint8_t face);
+    static int styledStringWidth(int16_t fontId, const std::string& s, uint8_t face);
+    int charWidth(uint8_t ch) const;
+    int stringWidth(const std::string& s) const;
     void drawChar(uint8_t ch);
     void drawString(const std::string& s);
     void drawStringAt(int16_t x, int16_t y, const std::string& s);

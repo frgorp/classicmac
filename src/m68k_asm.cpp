@@ -677,6 +677,32 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     // Embeds the hidden 'HRES' resource header and dynamically adapts to 512x342 OR 1024x684 via qd.screenBits.bounds!
     emitStandardMacInit(a, "str_title", 44, 20, 328, 492, 0, /*fillScreen=*/true);
 
+    // Add Edit (130) and Go (131) menus with Reload/R!
+    a.clrL_to_sp();
+    a.moveW_imm_to_sp(130);
+    a.pea_pc("str_edit_menu");
+    a.trap(0xA931); // _NewMenu
+    a.moveL_from_sp(0);
+    a.moveL_d_to_sp(0);
+    a.pea_pc("str_edit_items");
+    a.trap(0xA933); // _AppendMenu
+    a.moveL_d_to_sp(0);
+    a.moveW_imm_to_sp(0);
+    a.trap(0xA935); // _InsertMenu
+
+    a.clrL_to_sp();
+    a.moveW_imm_to_sp(131);
+    a.pea_pc("str_go_menu");
+    a.trap(0xA931); // _NewMenu
+    a.moveL_from_sp(0);
+    a.moveL_d_to_sp(0);
+    a.pea_pc("str_go_items");
+    a.trap(0xA933); // _AppendMenu
+    a.moveL_d_to_sp(0);
+    a.moveW_imm_to_sp(0);
+    a.trap(0xA935); // _InsertMenu
+    a.trap(0xA937); // _DrawMenuBar
+
     // Compute dynamic content dimensions from qd.screenBits.bounds (-114(A5)=W, -116(A5)=H):
     //   -360(A5) = winW (screenW - 40: 472 or 984)
     //   -362(A5) = winH (screenH - 58: 284 or 626)
@@ -711,12 +737,13 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
 
     // Toolbar buttons (y=3..20)
     struct Btn { int16_t l, r; const char* lbl; };
-    const Btn btns[7] = {
+    const Btn btns[8] = {
         {  4,  44, "str_b_back"},
-        { 48,  92, "str_b_home"},
-        { 96, 162, "str_b_repo"},
-        {166, 222, "str_b_js"},
-        {226, 274, "str_b_tog"},
+        { 48,  94, "str_b_reload"},
+        { 98, 140, "str_b_home"},
+        {144, 206, "str_b_repo"},
+        {210, 260, "str_b_js"},
+        {264, 312, "str_b_tog"},
         {392, 428, "str_b_up"},
         {432, 468, "str_b_dn"},
     };
@@ -800,7 +827,7 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.label("ev_keydown");
     a.moveL_a5_d(-238, 0);
     a.andW_imm_d(0x00FF, 0);
-    // Cmd+A (Select All), Cmd+C (Copy), Cmd+Q (Quit) via EventRecord.modifiers (-226(A5)) bit 8 (0x0100)
+    // Cmd+A (Select All), Cmd+C (Copy), Cmd+R (Reload), Cmd+Q (Quit) via EventRecord.modifiers (-226(A5)) bit 8 (0x0100)
     a.moveW_a5_d(-226, 3);
     a.andW_imm_d(0x0100, 3);
     a.beq("key_no_cmd");
@@ -808,6 +835,12 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.cmpW_imm_d('A', 0); a.beq("do_sel_all");
     a.cmpW_imm_d('c', 0); a.beq("do_copy");
     a.cmpW_imm_d('C', 0); a.beq("do_copy");
+    a.cmpW_imm_d('r', 0); a.beq("go_reload");
+    a.cmpW_imm_d('R', 0); a.beq("go_reload");
+    a.cmpW_imm_d('b', 0); a.beq("go_back");
+    a.cmpW_imm_d('B', 0); a.beq("go_back");
+    a.cmpW_imm_d('h', 0); a.beq("go_home");
+    a.cmpW_imm_d('H', 0); a.beq("go_home");
     a.cmpW_imm_d('q', 0); a.beq("do_exit");
     a.cmpW_imm_d('Q', 0); a.beq("do_exit");
     a.label("key_no_cmd");
@@ -831,6 +864,8 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.cmpW_imm_d('m', 0); a.beq("go_repo");
     a.cmpW_imm_d('h', 0); a.beq("go_home");
     a.cmpW_imm_d('b', 0); a.beq("go_back");
+    a.cmpW_imm_d('r', 0); a.beq("go_reload");
+    a.cmpW_imm_d('R', 0); a.beq("go_reload");
     a.cmpW_imm_d('j', 0); a.beq("go_togjs");
     a.bra("ev_loop");
 
@@ -841,7 +876,7 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.trap(0xA92C); // _FindWindow
     a.moveW_from_sp(0);
     a.cmpW_imm_d(6, 0); a.beq("do_exit");
-    a.cmpW_imm_d(1, 0); a.beq("do_exit");
+    a.cmpW_imm_d(1, 0); a.beq("do_menu");
     a.cmpW_imm_d(4, 0); a.beq("do_drag");
     a.cmpW_imm_d(5, 0); a.beq("do_grow");
     a.cmpW_imm_d(3, 0); a.bne("ev_loop");
@@ -856,12 +891,43 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.cmpW_imm_d(22, 1);
     a.bge("check_viewport_click");
     a.cmpW_imm_d(46, 0);  a.blt("go_back");
-    a.cmpW_imm_d(94, 0);  a.blt("go_home");
-    a.cmpW_imm_d(164, 0); a.blt("go_repo");
-    a.cmpW_imm_d(224, 0); a.blt("go_jstest");
-    a.cmpW_imm_d(276, 0); a.blt("go_togjs");
+    a.cmpW_imm_d(96, 0);  a.blt("go_reload");
+    a.cmpW_imm_d(142, 0); a.blt("go_home");
+    a.cmpW_imm_d(208, 0); a.blt("go_repo");
+    a.cmpW_imm_d(262, 0); a.blt("go_jstest");
+    a.cmpW_imm_d(314, 0); a.blt("go_togjs");
     a.cmpW_imm_d(430, 0); a.blt("key_up");
     a.bra("key_down");
+
+    a.label("do_menu");
+    a.clrL_to_sp();
+    a.moveL_a5_to_sp(-230); // startPt
+    a.trap(0xA93D); // _MenuSelect -> (menuID << 16) | item
+    a.moveL_from_sp(0); // D0.W = item, high word = menuID
+    a.moveL_d_d(0, 1);
+    a.swap(1);          // D1.W = menuID, D0.W = item
+    a.moveW_imm_to_sp(0);
+    a.trap(0xA938);     // _HiliteMenu(0)
+    a.cmpW_imm_d(129, 1); a.beq("menu_file");
+    a.cmpW_imm_d(130, 1); a.beq("menu_edit");
+    a.cmpW_imm_d(131, 1); a.beq("menu_go");
+    a.bra("ev_loop");
+
+    a.label("menu_file");
+    a.cmpW_imm_d(1, 0); a.beq("do_exit");
+    a.bra("ev_loop");
+
+    a.label("menu_edit");
+    a.cmpW_imm_d(1, 0); a.beq("do_copy");
+    a.cmpW_imm_d(2, 0); a.beq("do_sel_all");
+    a.bra("ev_loop");
+
+    a.label("menu_go");
+    a.cmpW_imm_d(1, 0); a.beq("go_back");
+    a.cmpW_imm_d(2, 0); a.beq("go_fwd");
+    a.cmpW_imm_d(3, 0); a.beq("go_reload");
+    a.cmpW_imm_d(4, 0); a.beq("go_home");
+    a.bra("ev_loop");
 
     a.label("check_viewport_click");
     // Forward click into litehtml viewport + built-in scrollbar (2, 43, vpRight, vpBottom)!
@@ -916,8 +982,10 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
 
     a.label("do_sel_all"); a.trap(0xAE09); a.bra("redraw");
     a.label("do_copy");    a.trap(0xAE0A); a.bra("ev_loop");
-    a.label("go_back");   a.pea_pc("str_cmd_back"); a.trap(0xAE00); a.bra("redraw");
-    a.label("go_home");   a.pea_pc("str_home_url"); a.trap(0xAE00); a.bra("redraw");
+    a.label("go_back");   a.pea_pc("str_cmd_back");   a.trap(0xAE00); a.bra("redraw");
+    a.label("go_fwd");    a.pea_pc("str_cmd_fwd");    a.trap(0xAE00); a.bra("redraw");
+    a.label("go_reload"); a.pea_pc("str_cmd_reload"); a.trap(0xAE00); a.bra("redraw");
+    a.label("go_home");   a.pea_pc("str_home_url");   a.trap(0xAE00); a.bra("redraw");
     a.label("go_repo");   a.pea_pc("str_repo_url"); a.trap(0xAE00); a.bra("redraw");
     a.label("go_jstest"); a.pea_pc("str_js_url");   a.trap(0xAE00); a.bra("redraw");
     a.label("go_togjs");  a.trap(0xAE05);           a.bra("redraw");
@@ -942,8 +1010,15 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.label("str_home_url"); a.emitPString("about:home");
     a.label("str_repo_url"); a.emitPString("https://www.macintoshrepository.org/");
     a.label("str_js_url");   a.emitPString("about:jstest");
-    a.label("str_cmd_back"); a.emitPString("@back");
-    a.label("str_b_back");   a.emitPString("<Back");
+    a.label("str_cmd_back");   a.emitPString("@back");
+    a.label("str_cmd_fwd");    a.emitPString("@forward");
+    a.label("str_cmd_reload"); a.emitPString("@reload");
+    a.label("str_edit_menu");  a.emitPString("Edit");
+    a.label("str_edit_items"); a.emitPString("Copy/C;Select All/A");
+    a.label("str_go_menu");    a.emitPString("Go");
+    a.label("str_go_items");   a.emitPString("Back/B;Forward;Reload/R;Home/H");
+    a.label("str_b_back");     a.emitPString("<Back");
+    a.label("str_b_reload");   a.emitPString("Reload");
     a.label("str_b_home");   a.emitPString("Home");
     a.label("str_b_repo");   a.emitPString("MacRepo");
     a.label("str_b_js");     a.emitPString("JSTest");

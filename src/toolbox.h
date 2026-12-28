@@ -23,15 +23,17 @@ namespace mac {
 
 // Classic Macintosh Event Types
 enum MacEventWhat : uint16_t {
-    nullEvent    = 0,
-    mouseDown    = 1,
-    mouseUp      = 2,
-    keyDown      = 3,
-    keyUp        = 4,
-    autoKey      = 5,
-    updateEvt    = 6,
-    diskEvt      = 7,
-    activateEvt  = 8
+    nullEvent       = 0,
+    mouseDown       = 1,
+    mouseUp         = 2,
+    keyDown         = 3,
+    keyUp           = 4,
+    autoKey         = 5,
+    updateEvt       = 6,
+    diskEvt         = 7,
+    activateEvt     = 8,
+    osEvt           = 15,
+    kHighLevelEvent = 23
 };
 
 // Classic Macintosh FindWindow Part Codes
@@ -68,6 +70,9 @@ struct HLEWindow {
     bool needsUpdate = true;
     bool isColorPort = false;
     bool frameDrawn = false;
+    uint32_t wdefHandle = 0;   // Custom 68k WDEF resource handle (0 = built-in Mac OS 7.5.5 WDEF 0)
+    bool wdefFailed = false;   // Set if custom WDEF faulted -> safe fallback to built-in WDEF 0
+    uint32_t titleHandle = 0;  // StringHandle at WindowRecord +134
 };
 
 struct HLEMenuItem {
@@ -249,6 +254,19 @@ public:
     StdFileMode stdFileMode() const { return stdFileMode_; }
     int16_t hilitedMenuID() const { return hilitedMenuID_; }
 
+    // AppleEvents & Notification Manager / Color Picker host hooks
+    void postAppleEvent(uint32_t eventClass, uint32_t eventID,
+                        const std::vector<std::pair<uint32_t, std::pair<uint32_t, std::vector<uint8_t>>>>& params = {});
+    void postOpenDocumentsAppleEvent(const std::vector<std::string>& docNames);
+    bool requestQuitViaAppleEvent();
+    size_t activeNotificationCount() const { return nmQueue_.size(); }
+    const std::string& lastNotificationText() const { return lastNotificationText_; }
+    void setColorPickerOverride(bool enabled, bool accept, MacRGB16 chosenColor = {0, 0, 0}) {
+        cpOverrideEnabled_ = enabled;
+        cpOverrideAccept_ = accept;
+        cpOverrideColor_ = chosenColor;
+    }
+
 private:
     Memory& mem_;
     M68kCPU& cpu_;
@@ -322,6 +340,9 @@ private:
     uint32_t mixedModeFinishTramp_ = 0;
     uint32_t actionFinishTramp_ = 0;
     uint32_t tmFinishTramp_ = 0;
+    uint32_t wdefFinishTramp_ = 0;
+    uint32_t aeFinishTramp_ = 0;
+    uint32_t nmFinishTramp_ = 0;
     bool mixedModeActive_ = false;
     int cdefDepth_ = 0;
     bool cdefReturned_ = false;
@@ -337,6 +358,12 @@ private:
     bool actionReturned_ = false;
     int tmDepth_ = 0;
     bool tmReturned_ = false;
+    int wdefDepth_ = 0;
+    bool wdefReturned_ = false;
+    int aeDepth_ = 0;
+    bool aeReturned_ = false;
+    int nmDepth_ = 0;
+    bool nmReturned_ = false;
     std::unordered_set<uint32_t> classicGrafPorts_;
     struct MenuTrackState {
         bool active = false;
@@ -496,10 +523,88 @@ private:
     uint32_t jtAddr_ = 0;
     uint32_t jtSize_ = 0;
 
-    // Scrap Manager (Macintosh Clipboard <-> Host Clipboard) state
+    // Font Manager state
+    bool fScaleDisable_ = false;
+    uint32_t fmOutPtr_ = 0;
+
+    // Multi-Flavor Scrap Manager (Macintosh Clipboard <-> Host Clipboard) state
+    struct ScrapEntry {
+        uint32_t type = 0;
+        std::vector<uint8_t> data;
+    };
+    std::vector<ScrapEntry> scrapEntries_;
+    std::vector<ScrapEntry> unloadedScrapEntries_;
     std::string scrapText_;
+    std::string lastSyncedHostClip_;
     int16_t scrapCount_ = 1;
+    int16_t scrapState_ = 1; // >0 = in memory, 0 = unloaded to virtual Clipboard File
+    uint32_t scrapHandle_ = 0;
     uint32_t scrapInfoPtr_ = 0;
+    uint32_t scrapNamePtr_ = 0;
+    void syncHostClipboardToScrap();
+    void rebuildScrapHandle();
+
+    // AppleEvents Core (_Pack8 / 0xA816) state
+    struct AEHandlerEntry {
+        uint32_t eventClass = 0;
+        uint32_t eventID = 0;
+        uint32_t procAddr = 0;
+        uint32_t refCon = 0;
+        bool isSysHandler = false;
+    };
+    struct AEDescItem {
+        uint32_t keyword = 0; // 0 for positional AEDescList items
+        uint32_t descType = 0;
+        std::vector<uint8_t> data;
+        uint32_t childHandle = 0; // non-zero when item itself is a nested AEDescList/AERecord
+    };
+    struct AEDescStore {
+        uint32_t descType = 0;
+        bool isList = false;
+        bool isRecord = false;
+        std::vector<uint8_t> rawData;
+        std::vector<AEDescItem> items;
+        // Event attributes (when descType == 'aevt')
+        uint32_t eventClass = 0;
+        uint32_t eventID = 0;
+        int16_t returnID = 0;
+        int32_t transactionID = 0;
+    };
+    struct QueuedAppleEvent {
+        uint32_t eventClass = 0;
+        uint32_t eventID = 0;
+        std::vector<AEDescItem> params;
+    };
+    std::vector<AEHandlerEntry> aeHandlers_;
+    std::unordered_map<uint32_t, AEDescStore> aeDescs_;
+    std::deque<QueuedAppleEvent> pendingAEEvents_;
+    bool oappAutoQueued_ = false;
+
+    // Notification Manager (NMInstall 0xA05E / NMRemove 0xA05F) state
+    struct NMQueueEntry {
+        uint32_t recPtr = 0;
+        uint32_t respProc = 0;
+        std::string message;
+        bool fired = false;
+    };
+    std::vector<NMQueueEntry> nmQueue_;
+    std::string lastNotificationText_;
+
+    // Color Picker (_Pack12 0xA82E / GetColor 0xAA80) state
+    struct ColorPickerTrackState {
+        bool active = false;
+        bool viaPack12 = false;
+        uint32_t outColorPtr = 0;
+        std::string prompt;
+        MacRGB16 inColor{0, 0, 0};
+        MacRGB16 curColor{0, 0, 0};
+        int selectedSwatch = -1;
+        bool needsRedraw = true;
+    };
+    ColorPickerTrackState colorPicker_{};
+    bool cpOverrideEnabled_ = false;
+    bool cpOverrideAccept_ = true;
+    MacRGB16 cpOverrideColor_{0, 0, 0};
 
     // Event queue & input state
     std::deque<MacEvent> events_;
@@ -526,10 +631,23 @@ private:
     void syncControlRecordToRam(const HLEControl& c);
     void syncControlRecordFromRam(HLEControl& c);
     int32_t callControlDefProc(HLEControl& c, int16_t message, uint32_t param);
+    void initWindowDefProc(HLEWindow& w);
+    void syncWindowRecordToRam(const HLEWindow& w);
+    void syncWindowRegionsFromWDEF(HLEWindow& w);
+    int32_t callWindowDefProc(HLEWindow& w, int16_t message, uint32_t param, bool* okOut = nullptr);
     void drawControl(HLEControl& c);
-    void drawWindowChrome(const HLEWindow& w, bool active, bool eraseContent);
-    void drawGrowIcon(const HLEWindow& w, bool active);
+    void drawWindowChrome(HLEWindow& w, bool active, bool eraseContent);
+    void drawGrowIcon(HLEWindow& w, bool active);
     void drawList(const HLEList& lst);
+
+    // Font Manager metrics & lookup helpers
+    int16_t resolveFontNum(const std::string& name) const;
+    std::string resolveFontName(int16_t fontNum) const;
+    bool isRealFont(int16_t fontNum, int16_t size) const;
+    int measureCharWidth(int16_t font, int16_t size, uint8_t face, uint8_t ch) const;
+    int measureTextWidth(int16_t font, int16_t size, uint8_t face, const uint8_t* bytes, size_t len) const;
+    void computeFontInfo(int16_t font, int16_t size, uint8_t face,
+                         int16_t& ascent, int16_t& descent, int16_t& widMax, int16_t& leading) const;
 
     HLEWindow* findWindowByPtr(uint32_t ptr);
     HLEWindow* frontWindow();
@@ -554,8 +672,16 @@ private:
                          uint32_t rectPtr, uint32_t hitPt, uint32_t whichItemPtr);
     void callControlActionProc(uint32_t procAddr, uint32_t ctrlHandle, int16_t partCode, bool noArgs = false);
     void callTimeMgrProc(uint32_t procAddr, uint32_t tmTaskPtr);
+    int16_t invokeAEHandlerProc(uint32_t procAddr, uint32_t aePtr, uint32_t replyPtr, uint32_t refCon);
+    void invokeNMResponseProc(uint32_t procAddr, uint32_t nmRecPtr);
     void pumpTimeManagerTasks();
+    void pumpNotifications();
     void pumpDoubleBufferAudio();
+    uint32_t createAEDescHandle(const AEDescStore& store);
+    void disposeAEDescRecursive(uint32_t h);
+    void drawColorPickerDialog();
+    bool handlePack12ColorPicker();
+    bool handleGetColorCommon(bool viaPack12);
 
     bool isInteractiveModal() const;
     int16_t hitTestControlPart(const HLEControl& c, int16_t lh, int16_t lv) const;

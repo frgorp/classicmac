@@ -54,6 +54,7 @@ static void printUsage(const char* argv0) {
     std::printf("  --click <x,y>            Click at viewport coordinate (x,y) before final screenshot\n");
     std::printf("  --type <text>            Type text into focused input before final screenshot\n");
     std::printf("  --enter                  Press Enter and wait for navigation\n");
+    std::printf("  --find <query>           Open Find-in-Page and highlight matches for <query>\n");
     std::printf("  --play-video             Start playback of first <video> and wait for decoded frames\n");
     std::printf("  --widgets toolbox|flat   Select UI widget framework adapter at startup\n");
     std::printf("  --mono                   Start in 1-bit Classic Monochrome mode\n");
@@ -341,7 +342,82 @@ struct DevToolsPanel {
     }
 };
 
-static void paintChrome(mac::QuickDraw& qd, MacWebToolbar& bar, DevToolsPanel& devtools,
+struct FindBar {
+    static constexpr int kHeight = 24;
+    bool open = false;
+    mac::toolbox_ui::TERef findEdit;
+    mac::toolbox_ui::ControlRef btnPrev;
+    mac::toolbox_ui::ControlRef btnNext;
+    mac::toolbox_ui::ControlRef btnClose;
+    mac::MacRect barRect{};
+    int countX = 0;
+
+    void layout(int fbW, int topY) {
+        using namespace mac::toolbox_ui;
+        barRect = {static_cast<int16_t>(topY), 0,
+                   static_cast<int16_t>(topY + kHeight), static_cast<int16_t>(fbW)};
+        int editRight = std::clamp(fbW - 190, 140, 340);
+        mac::MacRect editR = {static_cast<int16_t>(topY + 3), 44,
+                              static_cast<int16_t>(topY + 21), static_cast<int16_t>(editRight)};
+        if (!findEdit) {
+            findEdit = TENew(editR, editR, false, false);
+        } else {
+            findEdit->destRect = editR;
+            findEdit->viewRect = editR;
+        }
+        btnPrev  = NewControl({static_cast<int16_t>(topY + 3), static_cast<int16_t>(editRight + 6),
+                               static_cast<int16_t>(topY + 21), static_cast<int16_t>(editRight + 32)},
+                              "<", true, 0, 0, 1, pushButProc);
+        btnNext  = NewControl({static_cast<int16_t>(topY + 3), static_cast<int16_t>(editRight + 36),
+                               static_cast<int16_t>(topY + 21), static_cast<int16_t>(editRight + 62)},
+                              ">", true, 0, 0, 1, pushButProc);
+        countX = editRight + 70;
+        btnClose = NewControl({static_cast<int16_t>(topY + 3), static_cast<int16_t>(std::max(editRight + 74, fbW - 26)),
+                               static_cast<int16_t>(topY + 21), static_cast<int16_t>(fbW - 6)},
+                              "X", true, 0, 0, 1, pushButProc);
+    }
+
+    void paint(mac::QuickDraw& qd, const mac::WebEngine& web) {
+        if (!open) return;
+        qd.resetClip();
+        qd.setOrigin(0, 0);
+        qd.penNormal();
+        if (qd.colorMode()) qd.fillRectRGB(barRect, {236, 238, 246});
+        else qd.fillRect(barRect, mac::QuickDraw::PAT_WHITE);
+        qd.setForeColor({110, 116, 134});
+        qd.moveTo(barRect.left, static_cast<int16_t>(barRect.bottom - 1));
+        qd.lineTo(barRect.right, static_cast<int16_t>(barRect.bottom - 1));
+        qd.setForeColor({0, 0, 0});
+        qd.state().txFont = mac::FONT_CHICAGO;
+        qd.state().txFace = mac::STYLE_PLAIN;
+        qd.state().txMode = mac::srcOr;
+        qd.drawStringAt(8, static_cast<int16_t>(barRect.top + 16), "Find:");
+        mac::toolbox_ui::TEUpdate(qd, findEdit, "Find in page...");
+        mac::toolbox_ui::Draw1Control(qd, btnPrev);
+        mac::toolbox_ui::Draw1Control(qd, btnNext);
+        mac::toolbox_ui::Draw1Control(qd, btnClose);
+
+        std::string q = mac::toolbox_ui::TEGetText(findEdit);
+        int cnt = web.findMatchCount();
+        int cur = web.findCurrentIndex();
+        std::string status;
+        mac::RGBColor col{48, 54, 72};
+        if (cnt > 0) {
+            status = std::to_string(cur + 1) + "/" + std::to_string(cnt);
+        } else if (!q.empty()) {
+            status = "No matches";
+            col = {180, 32, 32};
+        }
+        if (!status.empty()) {
+            qd.setForeColor(col);
+            qd.state().txFont = mac::FONT_GENEVA;
+            qd.drawStringAt(static_cast<int16_t>(countX), static_cast<int16_t>(barRect.top + 16), status);
+            qd.setForeColor({0, 0, 0});
+        }
+    }
+};
+
+static void paintChrome(mac::QuickDraw& qd, MacWebToolbar& bar, FindBar& findBar, DevToolsPanel& devtools,
                         mac::WebEngine& web,
                         int fbW, int fbH, int toolbarH, int statusH, const mac::MacRect& vp) {
     qd.resetClip();
@@ -372,6 +448,11 @@ static void paintChrome(mac::QuickDraw& qd, MacWebToolbar& bar, DevToolsPanel& d
     qd.state().txMode = mac::srcOr;
     qd.drawStringAt(8, 39, "URL:");
     TEUpdate(qd, bar.urlEdit, "Enter URL (e.g. https://www.google.ca/)");
+
+    if (findBar.open) {
+        findBar.layout(fbW, toolbarH);
+        findBar.paint(qd, web);
+    }
 
     web.render(vp, true);
     // Chrome-style bottom-left hover link URL preview pill when hovering over an anchor
@@ -456,7 +537,7 @@ int main(int argc, char** argv) {
     int reqHeight = 0;
     int waitMs = 4000;
     struct HeadlessStep {
-        enum class Kind { Click, Type, Enter, Scroll, SelectAll, DragSelect };
+        enum class Kind { Click, Type, Enter, Scroll, SelectAll, DragSelect, Find };
         Kind kind = Kind::Click;
         int x = 0;
         int y = 0;
@@ -527,6 +608,11 @@ int main(int argc, char** argv) {
             HeadlessStep st;
             st.kind = HeadlessStep::Kind::Enter;
             steps.push_back(std::move(st));
+        } else if (arg == "--find" && i + 1 < argc) {
+            HeadlessStep st;
+            st.kind = HeadlessStep::Kind::Find;
+            st.text = argv[++i];
+            steps.push_back(std::move(st));
         } else if (arg == "--select-all") {
             HeadlessStep st;
             st.kind = HeadlessStep::Kind::SelectAll;
@@ -574,16 +660,19 @@ int main(int argc, char** argv) {
 
         const int TOOLBAR_H = 48;
         const int STATUS_H  = 18;
+        FindBar findBar;
         DevToolsPanel devtools;
         devtools.open = startDevTools;
         if (devtools.open) devtools.layout(fbW, fbH, STATUS_H);
-        int vpBottom = showChromeInHeadless
-            ? (devtools.open ? static_cast<int>(devtools.panelRect.top) : (fbH - STATUS_H))
-            : fbH;
-        mac::MacRect vp = showChromeInHeadless
-            ? mac::MacRect{static_cast<int16_t>(TOOLBAR_H), 0,
-                           static_cast<int16_t>(vpBottom), static_cast<int16_t>(fbW)}
-            : mac::MacRect{0, 0, static_cast<int16_t>(fbH), static_cast<int16_t>(fbW)};
+        auto computeHeadlessVp = [&]() -> mac::MacRect {
+            int vpTop = showChromeInHeadless ? (TOOLBAR_H + (findBar.open ? FindBar::kHeight : 0)) : 0;
+            int vpBottom = showChromeInHeadless
+                ? (devtools.open ? static_cast<int>(devtools.panelRect.top) : (fbH - STATUS_H))
+                : fbH;
+            return mac::MacRect{static_cast<int16_t>(vpTop), 0,
+                                static_cast<int16_t>(vpBottom), static_cast<int16_t>(fbW)};
+        };
+        mac::MacRect vp = computeHeadlessVp();
 
         web.navigate(startUrl, true);
         waitForPageAndResources(web, waitMs);
@@ -594,7 +683,7 @@ int main(int argc, char** argv) {
         qd.clearScreen(false);
         web.render(vp, showChromeInHeadless);
 
-        // Replay optional headless interactions in EXACT CLI order (--click / --type / --enter / --scroll)!
+        // Replay optional headless interactions in EXACT CLI order (--click / --type / --enter / --scroll / --find)!
         for (const auto& st : steps) {
             if (st.kind == HeadlessStep::Kind::Click) {
                 web.handleClick(st.x, st.y, vp, showChromeInHeadless);
@@ -619,6 +708,14 @@ int main(int argc, char** argv) {
                     web.updateTextSelection(st.x2, st.y2);
                     web.endTextSelection();
                 }
+            } else if (st.kind == HeadlessStep::Kind::Find) {
+                findBar.open = true;
+                findBar.layout(fbW, TOOLBAR_H);
+                mac::toolbox_ui::TESetText(findBar.findEdit, st.text);
+                vp = computeHeadlessVp();
+                web.render(vp, showChromeInHeadless);
+                web.findInPage(st.text);
+                web.render(vp, showChromeInHeadless);
             }
         }
         if (playVideo) {
@@ -639,7 +736,7 @@ int main(int argc, char** argv) {
                                      ? "UI: Flat QD" : "UI: Toolbox";
             bar.layout(fbW, web.jsEnabled(), devtools.open, widLbl);
             mac::toolbox_ui::TESetText(bar.urlEdit, web.currentUrl());
-            paintChrome(qd, bar, devtools, web, fbW, fbH, TOOLBAR_H, STATUS_H, vp);
+            paintChrome(qd, bar, findBar, devtools, web, fbW, fbH, TOOLBAR_H, STATUS_H, vp);
         } else {
             qd.resetClip();
             qd.setOrigin(0, 0);
@@ -749,6 +846,7 @@ int main(int argc, char** argv) {
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
     MacWebToolbar bar;
+    FindBar findBar;
     DevToolsPanel devtools;
     devtools.open = startDevTools;
     const int TOOLBAR_H = 48;
@@ -757,14 +855,16 @@ int main(int argc, char** argv) {
         std::string widLbl = (web.widgetFramework().backendKind() == mac::MacWebWidgetBackend::QuickDrawFlat)
                                  ? "UI: Flat QD" : "UI: Toolbox";
         bar.layout(fbW, web.jsEnabled(), devtools.open, widLbl);
+        findBar.layout(fbW, TOOLBAR_H);
         devtools.layout(fbW, fbH, STATUS_H);
     };
     relayoutBar();
     mac::toolbox_ui::TESetText(bar.urlEdit, web.currentUrl());
 
     auto pageViewport = [&]() -> mac::MacRect {
+        int vpTop = TOOLBAR_H + (findBar.open ? FindBar::kHeight : 0);
         int vpBot = devtools.open ? static_cast<int>(devtools.panelRect.top) : (fbH - STATUS_H);
-        return {static_cast<int16_t>(TOOLBAR_H), 0,
+        return {static_cast<int16_t>(vpTop), 0,
                 static_cast<int16_t>(vpBot), static_cast<int16_t>(fbW)};
     };
 
@@ -869,11 +969,29 @@ int main(int argc, char** argv) {
                     web.navigate(TEGetText(bar.urlEdit), true);
                 } else if (bar.urlEdit && bar.urlEdit->viewRect.contains(fx, fy)) {
                     web.blurFocusedInput();
+                    if (findBar.findEdit) TEDeactivate(findBar.findEdit);
                     if (devtools.replEdit) TEDeactivate(devtools.replEdit);
                     TEActivate(bar.urlEdit);
                     TEClick(bar.urlEdit, hx, hy);
+                } else if (findBar.open && findBar.barRect.contains(fx, fy)) {
+                    TEDeactivate(bar.urlEdit);
+                    if (devtools.replEdit) TEDeactivate(devtools.replEdit);
+                    web.blurFocusedInput();
+                    if (TestControl(findBar.btnPrev, hx, hy) != kControlNoPart) {
+                        web.findPrev();
+                    } else if (TestControl(findBar.btnNext, hx, hy) != kControlNoPart) {
+                        web.findNext();
+                    } else if (TestControl(findBar.btnClose, hx, hy) != kControlNoPart) {
+                        findBar.open = false;
+                        if (findBar.findEdit) TEDeactivate(findBar.findEdit);
+                        web.clearFind();
+                    } else if (findBar.findEdit && findBar.findEdit->viewRect.contains(fx, fy)) {
+                        TEActivate(findBar.findEdit);
+                        TEClick(findBar.findEdit, hx, hy);
+                    }
                 } else if (devtools.open && devtools.panelRect.contains(fx, fy)) {
                     TEDeactivate(bar.urlEdit);
+                    if (findBar.findEdit) TEDeactivate(findBar.findEdit);
                     web.blurFocusedInput();
                     if (devtools.tabConsoleRect.contains(fx, fy)) {
                         devtools.tab = DevToolsPanel::Tab::Console;
@@ -901,6 +1019,7 @@ int main(int argc, char** argv) {
                     }
                 } else {
                     TEDeactivate(bar.urlEdit);
+                    if (findBar.findEdit) TEDeactivate(findBar.findEdit);
                     if (devtools.replEdit) TEDeactivate(devtools.replEdit);
                     auto vp = pageViewport();
                     if (vp.contains(fx, fy)) {
@@ -942,6 +1061,7 @@ int main(int argc, char** argv) {
                             if (web.handleMouseMove(-1, -1, vp, true)) dirty = true;
                         }
                         bool inTextBar = (bar.urlEdit && bar.urlEdit->viewRect.contains(fx, fy)) ||
+                                         (findBar.open && findBar.findEdit && findBar.findEdit->viewRect.contains(fx, fy)) ||
                                          (devtools.open && devtools.replEdit && devtools.replRect.contains(fx, fy));
                         setHostCursor(inTextBar ? ibeamCursor : arrowCursor);
                     }
@@ -963,14 +1083,45 @@ int main(int argc, char** argv) {
                 }
                 if (cmd && sym == SDLK_l) {
                     web.blurFocusedInput();
+                    if (findBar.findEdit) mac::toolbox_ui::TEDeactivate(findBar.findEdit);
                     if (devtools.replEdit) mac::toolbox_ui::TEDeactivate(devtools.replEdit);
                     mac::toolbox_ui::TEActivate(bar.urlEdit);
                     mac::toolbox_ui::TESetSelect(bar.urlEdit, 0, mac::toolbox_ui::TEGetText(bar.urlEdit).size());
                     dirty = true;
                     continue;
                 }
+                if (cmd && sym == SDLK_f) {
+                    web.blurFocusedInput();
+                    mac::toolbox_ui::TEDeactivate(bar.urlEdit);
+                    if (devtools.replEdit) mac::toolbox_ui::TEDeactivate(devtools.replEdit);
+                    findBar.open = true;
+                    findBar.layout(fbW, TOOLBAR_H);
+                    mac::toolbox_ui::TEActivate(findBar.findEdit);
+                    mac::toolbox_ui::TESetSelect(findBar.findEdit, 0, mac::toolbox_ui::TEGetText(findBar.findEdit).size());
+                    std::string curQ = mac::toolbox_ui::TEGetText(findBar.findEdit);
+                    if (!curQ.empty()) web.findInPage(curQ);
+                    dirty = true;
+                    continue;
+                }
+                if ((cmd && sym == SDLK_g) || sym == SDLK_F3) {
+                    if (web.findMatchCount() > 0) {
+                        if (shift) web.findPrev();
+                        else web.findNext();
+                    } else if (findBar.open && findBar.findEdit) {
+                        web.findInPage(mac::toolbox_ui::TEGetText(findBar.findEdit));
+                    }
+                    dirty = true;
+                    continue;
+                }
+                if ((cmd && sym == SDLK_r) || sym == SDLK_F5) {
+                    web.reload();
+                    dirty = true;
+                    continue;
+                }
                 if (cmd && sym == SDLK_a) {
-                    if (devtools.open && devtools.replEdit && devtools.replEdit->active) {
+                    if (findBar.open && findBar.findEdit && findBar.findEdit->active) {
+                        mac::toolbox_ui::TESetSelect(findBar.findEdit, 0, mac::toolbox_ui::TEGetText(findBar.findEdit).size());
+                    } else if (devtools.open && devtools.replEdit && devtools.replEdit->active) {
                         mac::toolbox_ui::TESetSelect(devtools.replEdit, 0, mac::toolbox_ui::TEGetText(devtools.replEdit).size());
                     } else if (bar.urlEdit && bar.urlEdit->active) {
                         mac::toolbox_ui::TESetSelect(bar.urlEdit, 0, mac::toolbox_ui::TEGetText(bar.urlEdit).size());
@@ -983,7 +1134,8 @@ int main(int argc, char** argv) {
                 if (cmd && (sym == SDLK_c || sym == SDLK_x || sym == SDLK_v)) {
                     if (sym == SDLK_c) {
                         std::string copied;
-                        if (bar.urlEdit && bar.urlEdit->active) copied = mac::toolbox_ui::TEGetText(bar.urlEdit);
+                        if (findBar.open && findBar.findEdit && findBar.findEdit->active) copied = mac::toolbox_ui::TEGetText(findBar.findEdit);
+                        else if (bar.urlEdit && bar.urlEdit->active) copied = mac::toolbox_ui::TEGetText(bar.urlEdit);
                         else if (devtools.open && devtools.replEdit && devtools.replEdit->active) copied = mac::toolbox_ui::TEGetText(devtools.replEdit);
                         else if (web.hasFocusedInput()) copied = web.copyFocusedInput();
                         else if (web.hasTextSelection()) copied = web.selectedText();
@@ -991,7 +1143,11 @@ int main(int argc, char** argv) {
                         if (!copied.empty()) SDL_SetClipboardText(copied.c_str());
                     } else if (sym == SDLK_x) {
                         std::string cut;
-                        if (bar.urlEdit && bar.urlEdit->active) {
+                        if (findBar.open && findBar.findEdit && findBar.findEdit->active) {
+                            cut = mac::toolbox_ui::TEGetText(findBar.findEdit);
+                            mac::toolbox_ui::TESetText(findBar.findEdit, "");
+                            web.clearFind();
+                        } else if (bar.urlEdit && bar.urlEdit->active) {
                             cut = mac::toolbox_ui::TEGetText(bar.urlEdit);
                             mac::toolbox_ui::TESetText(bar.urlEdit, "");
                         } else if (web.hasFocusedInput()) {
@@ -1003,7 +1159,14 @@ int main(int argc, char** argv) {
                         if (raw) {
                             std::string clip(raw);
                             SDL_free(raw);
-                            if (bar.urlEdit && bar.urlEdit->active) {
+                            if (findBar.open && findBar.findEdit && findBar.findEdit->active) {
+                                for (char ch : clip) {
+                                    if (ch >= 32 && ch < 127) {
+                                        mac::toolbox_ui::TEKey(findBar.findEdit, static_cast<uint8_t>(ch));
+                                    }
+                                }
+                                web.findInPage(mac::toolbox_ui::TEGetText(findBar.findEdit));
+                            } else if (bar.urlEdit && bar.urlEdit->active) {
                                 for (char ch : clip) {
                                     if (ch >= 32 && ch < 127) {
                                         mac::toolbox_ui::TEKey(bar.urlEdit, static_cast<uint8_t>(ch));
@@ -1019,7 +1182,23 @@ int main(int argc, char** argv) {
                 }
                 uint8_t ascii = sdlKeyToMacAscii(sym);
                 if (ascii != 0) {
-                    if (devtools.open && devtools.replEdit && devtools.replEdit->active) {
+                    if (findBar.open && findBar.findEdit && findBar.findEdit->active) {
+                        if (ascii == '\r') {
+                            if (web.findMatchCount() > 0) {
+                                if (shift) web.findPrev();
+                                else web.findNext();
+                            } else {
+                                web.findInPage(mac::toolbox_ui::TEGetText(findBar.findEdit));
+                            }
+                        } else if (ascii == 27) {
+                            findBar.open = false;
+                            mac::toolbox_ui::TEDeactivate(findBar.findEdit);
+                            web.clearFind();
+                        } else {
+                            mac::toolbox_ui::TEKey(findBar.findEdit, ascii);
+                            web.findInPage(mac::toolbox_ui::TEGetText(findBar.findEdit));
+                        }
+                    } else if (devtools.open && devtools.replEdit && devtools.replEdit->active) {
                         if (ascii == '\r') {
                             std::string expr = mac::toolbox_ui::TEGetText(devtools.replEdit);
                             if (!expr.empty()) {
@@ -1048,7 +1227,11 @@ int main(int argc, char** argv) {
                             mac::toolbox_ui::TESetText(bar.urlEdit, web.currentUrl());
                         }
                     } else {
-                        if (ascii == 30) web.scrollBy(-36);
+                        if (ascii == 27 && findBar.open) {
+                            findBar.open = false;
+                            if (findBar.findEdit) mac::toolbox_ui::TEDeactivate(findBar.findEdit);
+                            web.clearFind();
+                        } else if (ascii == 30) web.scrollBy(-36);
                         else if (ascii == 31) web.scrollBy(36);
                         else if (ascii == 11) web.scrollBy(-(fbH - TOOLBAR_H - STATUS_H - 24));
                         else if (ascii == 12) web.scrollBy(fbH - TOOLBAR_H - STATUS_H - 24);
@@ -1061,7 +1244,10 @@ int main(int argc, char** argv) {
                 for (const char* p = ev.text.text; *p; ++p) {
                     uint8_t ch = static_cast<uint8_t>(*p);
                     if (ch < 32 || ch >= 127) continue;
-                    if (devtools.open && devtools.replEdit && devtools.replEdit->active) {
+                    if (findBar.open && findBar.findEdit && findBar.findEdit->active) {
+                        mac::toolbox_ui::TEKey(findBar.findEdit, ch);
+                        web.findInPage(mac::toolbox_ui::TEGetText(findBar.findEdit));
+                    } else if (devtools.open && devtools.replEdit && devtools.replEdit->active) {
                         mac::toolbox_ui::TEKey(devtools.replEdit, ch);
                     } else if (bar.urlEdit && bar.urlEdit->active) {
                         mac::toolbox_ui::TEKey(bar.urlEdit, ch);
@@ -1091,7 +1277,7 @@ int main(int argc, char** argv) {
 
         if (dirty) {
             dirty = false;
-            paintChrome(qd, bar, devtools, web, fbW, fbH, TOOLBAR_H, STATUS_H, pageViewport());
+            paintChrome(qd, bar, findBar, devtools, web, fbW, fbH, TOOLBAR_H, STATUS_H, pageViewport());
             extractFramebufferRGB(mem, qd, fbW, fbH, rgbBuf);
 
             int dw = fbW, dh = fbH;

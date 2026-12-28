@@ -513,10 +513,47 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     if (!opts_.runDemo.empty()) {
         if (opts_.runDemo == "browser-ppc" || opts_.runDemo == "macweb-ppc") {
             desktop_.launchBuiltinPPCApp("browser-ppc");
+        } else if (opts_.runDemo == "mandelbrot-ppc" || opts_.runDemo == "mandelbrot") {
+            launchBuiltinPPCDemo("mandelbrot-ppc");
+        } else if (opts_.runDemo == "quickdraw-ppc" || opts_.runDemo == "qd-ppc") {
+            launchBuiltinPPCDemo("quickdraw-ppc");
+        } else if (opts_.runDemo == "bounce-ppc") {
+            launchBuiltinPPCDemo("bounce-ppc");
         } else {
             desktop_.launchBuiltin68kApp(opts_.runDemo);
         }
     }
+}
+
+bool ClassicMacApp::launchBuiltinPPCDemo(const std::string& name) {
+    if (name == "browser-ppc" || name == "macweb-ppc") {
+        return desktop_.launchBuiltinPPCApp("browser-ppc");
+    }
+    std::vector<uint8_t> dataFork;
+    ResourceFork rsrc;
+    std::string appLabel;
+    bool ok = false;
+    if (name == "mandelbrot-ppc" || name == "mandelbrot") {
+        ok = buildMandelbrotPPCApp(dataFork, rsrc);
+        appLabel = "Mandelbrot (PPC)";
+    } else if (name == "quickdraw-ppc" || name == "qd-ppc") {
+        ok = buildQuickDrawPPCApp(dataFork, rsrc);
+        appLabel = "QuickDraw (PPC)";
+    } else if (name == "bounce-ppc") {
+        ok = buildBouncePPCApp(dataFork, rsrc);
+        appLabel = "Bounce (PPC)";
+    }
+    if (!ok) return false;
+    if (tb_.isAppRunning()) tb_.stopApplication();
+    desktop_.ppcToolbox().setAudio(&audio_);
+    desktop_.ppcToolbox().setWebEngine(&tb_.webEngine());
+    std::string err;
+    if (!desktop_.ppcToolbox().launchApplication(appLabel, dataFork, rsrc, err)) {
+        alertMsg_ = appLabel + " launch failed: " + err;
+        return false;
+    }
+    texDirty_ = true;
+    return true;
 }
 
 ClassicMacApp::~ClassicMacApp() {
@@ -1094,12 +1131,29 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
                 }
                 if (sym == SDLK_g) { showShaderWin_ = !showShaderWin_; if (showShaderWin_) focusShaderWin_ = true; return; }
                 if (sym == SDLK_d) { showDebugWin_ = !showDebugWin_; if (showDebugWin_) focusDebugWin_ = true; return; }
+                if (sym == SDLK_p) {
+                    if (!showDebugWin_ || debugArchTab_ != 1) {
+                        showDebugWin_ = true;
+                        debugArchTab_ = 1;
+                        debugRequestTabSwitch_ = true;
+                        focusDebugWin_ = true;
+                    } else {
+                        showDebugWin_ = false;
+                    }
+                    return;
+                }
                 if (sym == SDLK_e) { showMemWin_ = !showMemWin_; if (showMemWin_) focusMemWin_ = true; return; }
                 if (sym == SDLK_EQUALS || sym == SDLK_PLUS || sym == SDLK_KP_PLUS) { zoomWindowBy(1.25); return; }
                 if (sym == SDLK_MINUS || sym == SDLK_KP_MINUS) { zoomWindowBy(0.8); return; }
             }
             if (sym == SDLK_F5) { cpuPaused_ = !cpuPaused_; return; }
             if (showDebugWin_ && desktop_.isRunning68kApp()) {
+                if (sym == SDLK_F8 && desktop_.isRunningPPCApp()) {
+                    cpuPaused_ = true;
+                    desktop_.ppcCpu().stepOver();
+                    texDirty_ = true;
+                    return;
+                }
                 if (sym == SDLK_F10) { cpuPaused_ = true; desktop_.stepDebugCPU(1); texDirty_ = true; return; }
                 if (sym == SDLK_F11) { cpuPaused_ = true; desktop_.stepDebugCPU(10); texDirty_ = true; return; }
             }
@@ -1273,6 +1327,9 @@ void ClassicMacApp::renderMainMenuBar() {
         ImGui::Separator();
         if (ImGui::BeginMenu("Launch PPC Demo")) {
             if (ImGui::MenuItem("MacWeb (PPC)")) { cpuPaused_ = false; desktop_.launchBuiltinPPCApp("browser-ppc"); }
+            if (ImGui::MenuItem("Mandelbrot (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("mandelbrot-ppc"); }
+            if (ImGui::MenuItem("QuickDraw (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("quickdraw-ppc"); }
+            if (ImGui::MenuItem("Bounce (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("bounce-ppc"); }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Launch 68k Demo")) {
@@ -1342,6 +1399,12 @@ void ClassicMacApp::renderMainMenuBar() {
         if (ImGui::MenuItem("GPU Shader Modifiers...", "Ctrl+G", &showShaderWin_) && showShaderWin_) {
             focusShaderWin_ = true;
         }
+        if (ImGui::MenuItem("PowerPC Debugger...", "Ctrl+P")) {
+            showDebugWin_ = true;
+            debugArchTab_ = 1;
+            debugRequestTabSwitch_ = true;
+            focusDebugWin_ = true;
+        }
         if (ImGui::MenuItem("Browser DevTools...", "F12", &showDevToolsWin_) && showDevToolsWin_) {
             focusDevToolsWin_ = true;
         }
@@ -1386,7 +1449,13 @@ void ClassicMacApp::renderMainMenuBar() {
     }
 
     if (ImGui::BeginMenu("Debug")) {
-        if (ImGui::MenuItem("68000 CPU & Registers...", "Ctrl+D", &showDebugWin_) && showDebugWin_) {
+        if (ImGui::MenuItem("68000 / PowerPC CPU Debugger...", "Ctrl+D", &showDebugWin_) && showDebugWin_) {
+            focusDebugWin_ = true;
+        }
+        if (ImGui::MenuItem("PowerPC G3/604 Debugger...", "Ctrl+P")) {
+            showDebugWin_ = true;
+            debugArchTab_ = 1;
+            debugRequestTabSwitch_ = true;
             focusDebugWin_ = true;
         }
         if (ImGui::MenuItem("Main Memory Viewer & Editor...", "Ctrl+E", &showMemWin_) && showMemWin_) {
@@ -1396,7 +1465,7 @@ void ClassicMacApp::renderMainMenuBar() {
             focusDevToolsWin_ = true;
         }
         ImGui::Separator();
-        ImGui::MenuItem("Pause 68k CPU", "F5", &cpuPaused_);
+        ImGui::MenuItem("Pause Guest CPU", "F5", &cpuPaused_);
         ImGui::EndMenu();
     }
 
@@ -1491,233 +1560,523 @@ void ClassicMacApp::renderShaderWindow() {
 void ClassicMacApp::renderDebuggerWindow() {
     if (!showDebugWin_) return;
     ImGuiViewport* vp = ImGui::GetMainViewport();
-    float initW = std::min(760.0f, std::max(460.0f, vp->Size.x - 48.0f));
-    float initH = std::min(540.0f, std::max(320.0f, vp->Size.y - 72.0f));
+    float initW = std::min(920.0f, std::max(540.0f, vp->Size.x - 48.0f));
+    float initH = std::min(620.0f, std::max(360.0f, vp->Size.y - 72.0f));
     ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + 24.0f, vp->Pos.y + 36.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(initW, initH), ImGuiCond_FirstUseEver);
     if (focusDebugWin_) {
         ImGui::SetNextWindowFocus();
         focusDebugWin_ = false;
     }
-    if (!ImGui::Begin("68000 CPU State, Registers & Trap Monitor", &showDebugWin_)) {
+    if (!ImGui::Begin("CPU Debugger (Motorola 68000 & PowerPC G3/604)", &showDebugWin_)) {
         ImGui::End();
         return;
     }
 
-    bool appActive = desktop_.isRunning68kApp();
-    if (!appActive) {
-        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.35f, 1.0f),
-                           "Mac OS 7.5.5 HLE Desktop active (68000 CPU is idle until a 68k app runs).");
-        ImGui::TextDisabled("Quick-launch a 68000 app to inspect live registers, stepping, and A-line traps:");
-        if (ImGui::SmallButton("Launch Bounce")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("bounce"); }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Launch MacWeb (PPC)")) { cpuPaused_ = false; desktop_.launchBuiltinPPCApp("browser-ppc"); }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Launch MacWeb (68k)")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("browser"); }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Launch QuickDraw")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("qd"); }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Launch Moire")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("moire"); }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Launch Hello")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("hello"); }
-        ImGui::Separator();
+    const bool ppcRunning = desktop_.isRunningPPCApp();
+    const bool appActive  = desktop_.isRunning68kApp();
+    if (ppcRunning && !lastSawPPCActive_) {
+        debugArchTab_ = 1;
+        debugRequestTabSwitch_ = true;
+    }
+    lastSawPPCActive_ = ppcRunning;
+
+    // Update rolling live PowerPC MIPS every 0.25s
+    {
+        double nowSec = ImGui::GetTime();
+        uint64_t curInsns = desktop_.ppcCpu().totalInstructions;
+        if (ppcMipsLastSec_ <= 0.0 || curInsns < ppcMipsLastInsns_) {
+            ppcMipsLastSec_ = nowSec;
+            ppcMipsLastInsns_ = curInsns;
+            ppcLiveMips_ = 0.0;
+        } else if (nowSec - ppcMipsLastSec_ >= 0.25) {
+            double dt = nowSec - ppcMipsLastSec_;
+            ppcLiveMips_ = static_cast<double>(curInsns - ppcMipsLastInsns_) / (dt * 1e6);
+            ppcMipsLastSec_ = nowSec;
+            ppcMipsLastInsns_ = curInsns;
+        }
     }
 
-    if (ImGui::Button(cpuPaused_ ? "Resume (F5)" : "Pause (F5)")) cpuPaused_ = !cpuPaused_;
-    ImGui::SameLine();
-    if (ImGui::Button("Step 1 (F10)")) {
-        cpuPaused_ = true;
-        if (appActive) { desktop_.stepDebugCPU(1); texDirty_ = true; }
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Step 10 (F11)")) {
-        cpuPaused_ = true;
-        if (appActive) { desktop_.stepDebugCPU(10); texDirty_ = true; }
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Step 100")) {
-        cpuPaused_ = true;
-        if (appActive) { desktop_.stepDebugCPU(100); texDirty_ = true; }
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Next Trap")) {
-        cpuPaused_ = true;
-        if (appActive && !desktop_.isRunningPPCApp() && !cpu_.halted) {
-            size_t before = tb_.trapLog().size();
-            uint32_t lastPc = before ? tb_.trapLog().back().pc : 0xFFFFFFFFu;
-            for (int i = 0; i < 4096 && !cpu_.halted && desktop_.isRunning68kApp(); ++i) {
-                cpu_.step();
-                if (tb_.trapLog().size() != before ||
-                    (!tb_.trapLog().empty() && tb_.trapLog().back().pc != lastPc)) {
-                    break;
+    if (ImGui::BeginTabBar("##CpuArchTabs")) {
+        ImGuiTabItemFlags f68k = (debugRequestTabSwitch_ && debugArchTab_ == 0) ? ImGuiTabItemFlags_SetSelected : 0;
+        ImGuiTabItemFlags fPpc = (debugRequestTabSwitch_ && debugArchTab_ == 1) ? ImGuiTabItemFlags_SetSelected : 0;
+        debugRequestTabSwitch_ = false;
+
+        // =====================================================================
+        // TAB 1: MOTOROLA 68000 DEBUGGER
+        // =====================================================================
+        if (ImGui::BeginTabItem("Motorola 68000", nullptr, f68k)) {
+            debugArchTab_ = 0;
+            if (!appActive) {
+                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.35f, 1.0f),
+                                   "Mac OS 7.5.5 HLE Desktop active (68000 CPU is idle until a 68k app runs).");
+                if (ImGui::SmallButton("Launch Bounce")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("bounce"); }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Launch MacWeb (68k)")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("browser"); }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Launch QuickDraw")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("qd"); }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Launch Moire")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("moire"); }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Launch Hello")) { cpuPaused_ = false; desktop_.launchBuiltin68kApp("hello"); }
+                ImGui::Separator();
+            }
+
+            if (ImGui::Button(cpuPaused_ ? "Resume (F5)" : "Pause (F5)")) cpuPaused_ = !cpuPaused_;
+            ImGui::SameLine();
+            if (ImGui::Button("Step 1 (F10)")) {
+                cpuPaused_ = true;
+                if (appActive) { desktop_.stepDebugCPU(1); texDirty_ = true; }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Step 10 (F11)")) {
+                cpuPaused_ = true;
+                if (appActive) { desktop_.stepDebugCPU(10); texDirty_ = true; }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Step 100")) {
+                cpuPaused_ = true;
+                if (appActive) { desktop_.stepDebugCPU(100); texDirty_ = true; }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Next Trap")) {
+                cpuPaused_ = true;
+                if (appActive && !ppcRunning && !cpu_.halted) {
+                    size_t before = tb_.trapLog().size();
+                    uint32_t lastPc = before ? tb_.trapLog().back().pc : 0xFFFFFFFFu;
+                    for (int i = 0; i < 4096 && !cpu_.halted && desktop_.isRunning68kApp(); ++i) {
+                        cpu_.step();
+                        if (tb_.trapLog().size() != before ||
+                            (!tb_.trapLog().empty() && tb_.trapLog().back().pc != lastPc)) {
+                            break;
+                        }
+                    }
+                    qd_.drawDesktopCorners();
+                    texDirty_ = true;
                 }
             }
-            qd_.drawDesktopCorners();
-            texDirty_ = true;
-        }
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Force Quit App")) { desktop_.forceQuitApp(); cpuPaused_ = false; }
-    ImGui::SameLine();
-    if (ImGui::Button("Mem @ PC")) {
-        uint32_t curPc = desktop_.isRunningPPCApp() ? desktop_.ppcCpu().pc : cpu_.pc;
-        memViewAddr_ = (curPc & 0x00FFFFFFu) & ~0xFu;
-        std::snprintf(memJumpHex_, sizeof(memJumpHex_), "%06X", memViewAddr_);
-        showMemWin_ = true;
-        focusMemWin_ = true;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Clear Log")) tb_.clearTrapLog();
-
-    static const char* kRegNames[] = {
-        "D0","D1","D2","D3","D4","D5","D6","D7",
-        "A0","A1","A2","A3","A4","A5","A6","A7","PC","SR"
-    };
-    ImGui::SetNextItemWidth(70.0f);
-    ImGui::Combo("Reg", &editRegIdx_, kRegNames, 18);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(110.0f);
-    bool regEnter = ImGui::InputText("Hex", editRegHex_, sizeof(editRegHex_), ImGuiInputTextFlags_EnterReturnsTrue);
-    ImGui::SameLine();
-    if (ImGui::Button("Set Reg") || regEnter) {
-        uint32_t v = 0;
-        if (MemInspector::parseHexU32(editRegHex_, v)) {
-            if (editRegIdx_ < 8) cpu_.d[editRegIdx_] = v;
-            else if (editRegIdx_ < 16) cpu_.a[editRegIdx_ - 8] = v;
-            else if (editRegIdx_ == 16) cpu_.pc = v & 0x00FFFFFFu;
-            else if (editRegIdx_ == 17) cpu_.sr = static_cast<uint16_t>(v & 0xFFFFu);
-            char msg[64];
-            std::snprintf(msg, sizeof(msg), "Set %s = $%08X", kRegNames[editRegIdx_], v);
-            regEditStatus_ = msg;
-        } else {
-            regEditStatus_ = "Invalid hex value";
-        }
-    }
-    if (!regEditStatus_.empty()) {
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", regEditStatus_.c_str());
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Copy Debug Report")) {
-        std::string rep;
-        char b[256];
-        if (desktop_.isRunningPPCApp()) {
-            const auto& ppc = desktop_.ppcCpu();
-            std::snprintf(b, sizeof(b), "App (PPC): %s | PC=$%08X LR=$%08X CTR=$%08X CR=$%08X | Error: %s\n",
-                          desktop_.ppcToolbox().currentAppName().c_str(), ppc.pc, ppc.lr, ppc.ctr, ppc.cr,
-                          ppc.lastError.empty() ? "(none)" : ppc.lastError.c_str());
-            rep += b;
-            for (int i = 0; i < 16; ++i) {
-                std::snprintf(b, sizeof(b), "r%-2d=$%08X  r%-2d=$%08X\n", i, ppc.gpr[i], i + 16, ppc.gpr[i + 16]);
-                rep += b;
+            ImGui::SameLine();
+            if (ImGui::Button("Force Quit App")) { desktop_.forceQuitApp(); cpuPaused_ = false; }
+            ImGui::SameLine();
+            if (ImGui::Button("Mem @ PC")) {
+                memViewAddr_ = (cpu_.pc & 0x00FFFFFFu) & ~0xFu;
+                std::snprintf(memJumpHex_, sizeof(memJumpHex_), "%06X", memViewAddr_);
+                showMemWin_ = true;
+                focusMemWin_ = true;
             }
-            rep += "Recent: " + ppc.formatRecentTrace(16) + "\n";
-        } else {
-            std::snprintf(b, sizeof(b), "App: %s | PC=$%06X SR=$%04X | Error: %s\n",
-                          tb_.currentAppName().c_str(), cpu_.pc & 0x00FFFFFFu, cpu_.sr,
-                          cpu_.lastError.empty() ? "(none)" : cpu_.lastError.c_str());
-            rep += b;
+            ImGui::SameLine();
+            if (ImGui::Button("Clear Log")) tb_.clearTrapLog();
+
+            static const char* kRegNames[] = {
+                "D0","D1","D2","D3","D4","D5","D6","D7",
+                "A0","A1","A2","A3","A4","A5","A6","A7","PC","SR"
+            };
+            ImGui::SetNextItemWidth(70.0f);
+            ImGui::Combo("Reg", &editRegIdx_, kRegNames, 18);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(110.0f);
+            bool regEnter = ImGui::InputText("Hex", editRegHex_, sizeof(editRegHex_), ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::SameLine();
+            if (ImGui::Button("Set Reg") || regEnter) {
+                uint32_t v = 0;
+                if (MemInspector::parseHexU32(editRegHex_, v)) {
+                    if (editRegIdx_ < 8) cpu_.d[editRegIdx_] = v;
+                    else if (editRegIdx_ < 16) cpu_.a[editRegIdx_ - 8] = v;
+                    else if (editRegIdx_ == 16) cpu_.pc = v & 0x00FFFFFFu;
+                    else if (editRegIdx_ == 17) cpu_.sr = static_cast<uint16_t>(v & 0xFFFFu);
+                    char msg[64];
+                    std::snprintf(msg, sizeof(msg), "Set %s = $%08X", kRegNames[editRegIdx_], v);
+                    regEditStatus_ = msg;
+                } else {
+                    regEditStatus_ = "Invalid hex value";
+                }
+            }
+            if (!regEditStatus_.empty()) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", regEditStatus_.c_str());
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Copy Debug Report")) {
+                std::string rep;
+                char b[256];
+                std::snprintf(b, sizeof(b), "App: %s | PC=$%06X SR=$%04X | Error: %s\n",
+                              tb_.currentAppName().c_str(), cpu_.pc & 0x00FFFFFFu, cpu_.sr,
+                              cpu_.lastError.empty() ? "(none)" : cpu_.lastError.c_str());
+                rep += b;
+                for (int i = 0; i < 8; ++i) {
+                    std::snprintf(b, sizeof(b), "D%d=$%08X  A%d=$%08X\n", i, cpu_.d[i], i, cpu_.a[i]);
+                    rep += b;
+                }
+                rep += "Recent: " + cpu_.formatRecentTrace(16) + "\nTraps (recent first):\n";
+                const auto& tlog = tb_.trapLog();
+                int shown = 0;
+                for (auto it = tlog.rbegin(); it != tlog.rend() && shown < 30; ++it, ++shown) {
+                    std::snprintf(b, sizeof(b), "  $%06X [$%04X] %s %s\n",
+                                  it->pc & 0x00FFFFFFu, it->trap, it->name.c_str(), it->detail.c_str());
+                    rep += b;
+                }
+                rep += tb_.formatCrashDiagnostics();
+                SDL_SetClipboardText(rep.c_str());
+                regEditStatus_ = "Copied debug report to clipboard";
+            }
+            if (!cpu_.lastError.empty()) {
+                ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "CPU Notice: %s", cpu_.lastError.c_str());
+            }
+            ImGui::Separator();
+
+            ImGui::BeginChild("##DbgLeft68k", ImVec2(ImGui::GetContentRegionAvail().x * 0.52f, 0), true);
+            const char* stateStr = !appActive ? "IDLE (HLE Desktop)"
+                                 : (cpuPaused_ ? "PAUSED" : (cpu_.halted ? "HALTED" : "RUNNING"));
+            ImGui::Text("State: %s   |   Instrs: %llu",
+                        stateStr, static_cast<unsigned long long>(cpu_.totalInstructions));
+            if (appActive && !ppcRunning) {
+                const char* clockStr = tb_.isSpeedUnlocked() ? "HRES Unlocked"
+                                     : (tb_.turboSpeed() ? "Turbo (Full Speed)" : "16 MHz Classic");
+                ImGui::TextDisabled("App: %s  |  Clock: %s", tb_.currentAppName().c_str(), clockStr);
+            }
+            ImGui::Text("PC = $%06X   SR = $%04X  [%c%c%c%c%c%c]",
+                        cpu_.pc & 0x00FFFFFFu, cpu_.sr,
+                        (cpu_.sr & sr::S) ? 'S' : 'U',
+                        (cpu_.sr & sr::X) ? 'X' : '-', (cpu_.sr & sr::N) ? 'N' : '-',
+                        (cpu_.sr & sr::Z) ? 'Z' : '-', (cpu_.sr & sr::V) ? 'V' : '-',
+                        (cpu_.sr & sr::C) ? 'C' : '-');
+            ImGui::Text("USP= $%06X   SSP= $%06X", cpu_.usp & 0x00FFFFFFu, cpu_.ssp & 0x00FFFFFFu);
+            ImGui::Separator();
             for (int i = 0; i < 8; ++i) {
-                std::snprintf(b, sizeof(b), "D%d=$%08X  A%d=$%08X\n", i, cpu_.d[i], i, cpu_.a[i]);
-                rep += b;
+                ImGui::Text("D%d = $%08X    A%d = $%08X", i, cpu_.d[i], i, cpu_.a[i]);
             }
-            rep += "Recent: " + cpu_.formatRecentTrace(16) + "\nTraps (recent first):\n";
-            const auto& tlog = tb_.trapLog();
-            int shown = 0;
-            for (auto it = tlog.rbegin(); it != tlog.rend() && shown < 30; ++it, ++shown) {
-                std::snprintf(b, sizeof(b), "  $%06X [$%04X] %s %s\n",
-                              it->pc & 0x00FFFFFFu, it->trap, it->name.c_str(), it->detail.c_str());
-                rep += b;
+            ImGui::Separator();
+            ImGui::TextDisabled("Live 68k Disassembly (@ PC):");
+            uint32_t dpc = cpu_.pc & 0x00FFFFFFu;
+            for (int i = 0; i < 12 && dpc < ROM_BASE + ROM_SIZE - 4; ++i) {
+                uint32_t nextPc = dpc + 2;
+                std::string ins = cpu_.disassemble(dpc, &nextPc);
+                if (i == 0) ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.35f, 1.0f), "> $%06X: %s", dpc, ins.c_str());
+                else ImGui::Text("  $%06X: %s", dpc, ins.c_str());
+                dpc = (nextPc > dpc) ? nextPc : (dpc + 2);
             }
-            rep += tb_.formatCrashDiagnostics();
-        }
-        SDL_SetClipboardText(rep.c_str());
-        regEditStatus_ = "Copied debug report to clipboard";
-    }
-    if (!cpu_.lastError.empty()) {
-        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "CPU Notice: %s", cpu_.lastError.c_str());
-    }
-    ImGui::Separator();
+            ImGui::EndChild();
 
-    // Left column: Registers + Live Disassembly; Right column: A-Line Trap Log
-    ImGui::BeginChild("##DbgLeft", ImVec2(ImGui::GetContentRegionAvail().x * 0.52f, 0), true);
-    if (desktop_.isRunningPPCApp()) {
-        const auto& ppc = desktop_.ppcCpu();
-        const char* ppcState = cpuPaused_ ? "PAUSED" : (ppc.halted ? "HALTED" : "RUNNING");
-        ImGui::Text("Arch: PowerPC (G3) | State: %s", ppcState);
-        ImGui::Text("Instrs: %llu", static_cast<unsigned long long>(ppc.totalInstructions));
-        ImGui::TextDisabled("App: %s", desktop_.ppcToolbox().currentAppName().c_str());
-        ImGui::Text("PC =$%08X  LR =$%08X  CTR=$%08X", ppc.pc, ppc.lr, ppc.ctr);
-        ImGui::Text("CR =$%08X  XER=$%08X  SP =$%08X", ppc.cr, ppc.xer, ppc.gpr[1]);
-        ImGui::Separator();
-        for (int i = 0; i < 16; ++i) {
-            ImGui::Text("r%-2d=$%08X   r%-2d=$%08X", i, ppc.gpr[i], i + 16, ppc.gpr[i + 16]);
+            ImGui::SameLine();
+            ImGui::BeginChild("##DbgRight68k", ImVec2(0, 0), true);
+            ImGui::TextDisabled("Recent Executed Instructions:");
+            std::string traceStr = cpu_.formatRecentTrace(8);
+            ImGui::TextWrapped("%s", traceStr.empty() ? "(none)" : traceStr.c_str());
+            ImGui::Separator();
+            ImGui::TextDisabled("A-Line Macintosh Toolbox Trap Log (recent first):");
+            ImGui::Separator();
+            const auto& log = tb_.trapLog();
+            for (auto it = log.rbegin(); it != log.rend(); ++it) {
+                if (it->detail.empty()) {
+                    ImGui::Text("$%06X  [$%04X]  %s", it->pc & 0x00FFFFFFu, it->trap, it->name.c_str());
+                } else {
+                    ImGui::Text("$%06X  [$%04X]  %s  %s", it->pc & 0x00FFFFFFu, it->trap, it->name.c_str(), it->detail.c_str());
+                }
+            }
+            ImGui::EndChild();
+            ImGui::EndTabItem();
         }
-        ImGui::Separator();
-        ImGui::TextDisabled("Live PPC Disassembly (@ PC):");
-        uint32_t dpc = ppc.pc & 0x00FFFFFCu;
-        for (int i = 0; i < 8 && dpc < ROM_BASE + ROM_SIZE - 4; ++i, dpc += 4u) {
-            uint32_t w = mem_.read32(dpc);
-            std::string ins = PPCCPU::disassemble(w, dpc);
-            if (i == 0) ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.35f, 1.0f), "> $%06X: %s", dpc, ins.c_str());
-            else ImGui::Text("  $%06X: %s", dpc, ins.c_str());
-        }
-    } else {
-        const char* stateStr = !appActive ? "IDLE (HLE Desktop)"
-                             : (cpuPaused_ ? "PAUSED" : (cpu_.halted ? "HALTED" : "RUNNING"));
-        ImGui::Text("State: %s   |   Instrs: %llu",
-                    stateStr,
-                    static_cast<unsigned long long>(cpu_.totalInstructions));
-        if (appActive) {
-            const char* clockStr = tb_.isSpeedUnlocked() ? "HRES Unlocked"
-                                 : (tb_.turboSpeed() ? "Turbo (Full Speed)" : "16 MHz Classic");
-            ImGui::TextDisabled("App: %s  |  Clock: %s",
-                                tb_.currentAppName().c_str(),
-                                clockStr);
-        }
-        ImGui::Text("PC = $%06X   SR = $%04X  [%c%c%c%c%c%c]",
-                    cpu_.pc & 0x00FFFFFFu, cpu_.sr,
-                    (cpu_.sr & sr::S) ? 'S' : 'U',
-                    (cpu_.sr & sr::X) ? 'X' : '-', (cpu_.sr & sr::N) ? 'N' : '-',
-                    (cpu_.sr & sr::Z) ? 'Z' : '-', (cpu_.sr & sr::V) ? 'V' : '-',
-                    (cpu_.sr & sr::C) ? 'C' : '-');
-        ImGui::Text("USP= $%06X   SSP= $%06X", cpu_.usp & 0x00FFFFFFu, cpu_.ssp & 0x00FFFFFFu);
-        ImGui::Separator();
-        for (int i = 0; i < 8; ++i) {
-            ImGui::Text("D%d = $%08X    A%d = $%08X", i, cpu_.d[i], i, cpu_.a[i]);
-        }
-        ImGui::Separator();
-        ImGui::TextDisabled("Live Disassembly (@ PC):");
-        uint32_t dpc = cpu_.pc & 0x00FFFFFFu;
-        for (int i = 0; i < 12 && dpc < ROM_BASE + ROM_SIZE - 4; ++i) {
-            uint32_t nextPc = dpc + 2;
-            std::string ins = cpu_.disassemble(dpc, &nextPc);
-            if (i == 0) ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.35f, 1.0f), "> $%06X: %s", dpc, ins.c_str());
-            else ImGui::Text("  $%06X: %s", dpc, ins.c_str());
-            dpc = (nextPc > dpc) ? nextPc : (dpc + 2);
-        }
-    }
-    ImGui::EndChild();
 
-    ImGui::SameLine();
-    ImGui::BeginChild("##DbgRight", ImVec2(0, 0), true);
-    ImGui::TextDisabled("Recent Executed Instructions:");
-    std::string traceStr = desktop_.isRunningPPCApp()
-                               ? desktop_.ppcCpu().formatRecentTrace(12)
-                               : cpu_.formatRecentTrace(8);
-    ImGui::TextWrapped("%s", traceStr.empty() ? "(none)" : traceStr.c_str());
-    ImGui::Separator();
-    ImGui::TextDisabled("A-Line Macintosh Toolbox Trap Log (recent first):");
-    ImGui::Separator();
-    const auto& log = tb_.trapLog();
-    for (auto it = log.rbegin(); it != log.rend(); ++it) {
-        if (it->detail.empty()) {
-            ImGui::Text("$%06X  [$%04X]  %s", it->pc & 0x00FFFFFFu, it->trap, it->name.c_str());
-        } else {
-            ImGui::Text("$%06X  [$%04X]  %s  %s", it->pc & 0x00FFFFFFu, it->trap, it->name.c_str(), it->detail.c_str());
+        // =====================================================================
+        // TAB 2: POWERPC G3 / 604 INTERACTIVE DEBUGGER
+        // =====================================================================
+        if (ImGui::BeginTabItem("PowerPC (G3 / 604)", nullptr, fPpc)) {
+            debugArchTab_ = 1;
+            auto& ppc   = desktop_.ppcCpu();
+            auto& ppcTb = desktop_.ppcToolbox();
+
+            // Quick-launch PowerPC Showcase Bar
+            ImGui::TextDisabled("Quick-Launch PowerPC PEF/CFM:");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("MacWeb (PPC)"))     { cpuPaused_ = false; launchBuiltinPPCDemo("browser-ppc"); }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Mandelbrot (PPC)")) { cpuPaused_ = false; launchBuiltinPPCDemo("mandelbrot-ppc"); }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Bounce (PPC)"))     { cpuPaused_ = false; launchBuiltinPPCDemo("bounce-ppc"); }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("QuickDraw (PPC)"))  { cpuPaused_ = false; launchBuiltinPPCDemo("quickdraw-ppc"); }
+            ImGui::Separator();
+
+            // Execution Control Toolbar
+            if (ImGui::Button(cpuPaused_ ? "Run (F5)##ppc" : "Pause (F5)##ppc")) cpuPaused_ = !cpuPaused_;
+            ImGui::SameLine();
+            if (ImGui::Button("Step 1 (F10)##ppc")) {
+                cpuPaused_ = true;
+                if (ppcRunning && !ppc.halted) { ppc.step(); texDirty_ = true; }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Step 10 (F11)##ppc")) {
+                cpuPaused_ = true;
+                if (ppcRunning && !ppc.halted) { for (int i = 0; i < 10 && !ppc.halted; ++i) ppc.step(); texDirty_ = true; }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Step Over (F8)##ppc")) {
+                cpuPaused_ = true;
+                if (ppcRunning && !ppc.halted) { ppc.stepOver(); texDirty_ = true; }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Reset PPC")) {
+                ppcTb.stopApplication();
+                ppc.reset();
+                cpuPaused_ = false;
+                ppcDbgStatus_ = "PowerPC CPU reset";
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Mem @ PC##ppc")) {
+                memViewAddr_ = (ppc.pc & 0x00FFFFFFu) & ~0xFu;
+                std::snprintf(memJumpHex_, sizeof(memJumpHex_), "%06X", memViewAddr_);
+                showMemWin_ = true;
+                focusMemWin_ = true;
+            }
+            ImGui::SameLine();
+            ImGui::Checkbox("Trace", &ppc.traceEnabled);
+            ImGui::SameLine();
+            if (ImGui::Button("Copy Report##ppc")) {
+                std::string rep;
+                char b[256];
+                std::snprintf(b, sizeof(b),
+                              "PowerPC App: %s | PC=$%08X LR=$%08X CTR=$%08X CR=$%08X XER=$%08X FPSCR=$%08X MSR=$%08X | Instrs=%llu\n",
+                              ppcTb.currentAppName().c_str(), ppc.pc, ppc.lr, ppc.ctr, ppc.cr,
+                              ppc.xer, ppc.fpscr, ppc.msr, static_cast<unsigned long long>(ppc.totalInstructions));
+                rep += b;
+                for (int i = 0; i < 16; ++i) {
+                    std::snprintf(b, sizeof(b), "r%-2d=$%08X  r%-2d=$%08X\n", i, ppc.gpr[i], i + 16, ppc.gpr[i + 16]);
+                    rep += b;
+                }
+                rep += ppcTb.formatDiagnostics() + "\nRecent:\n" + ppc.formatRecentTrace(24);
+                SDL_SetClipboardText(rep.c_str());
+                ppcDbgStatus_ = "Copied PowerPC debug report";
+            }
+
+            // Live SPR & Decoded CR/XER Banner
+            const char* ppcState = !ppcRunning ? "IDLE"
+                                 : (cpuPaused_ ? "PAUSED" : (ppc.halted ? "HALTED" : "RUNNING"));
+            ImGui::Text("State: %s | App: %s | Instrs: %llu | Live: %.1f MIPS",
+                        ppcState, ppcRunning ? ppcTb.currentAppName().c_str() : "(none)",
+                        static_cast<unsigned long long>(ppc.totalInstructions), ppcLiveMips_);
+            if (!ppc.lastError.empty()) {
+                ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "PPC Fault: %s", ppc.lastError.c_str());
+            } else if (!ppcDbgStatus_.empty()) {
+                ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "%s", ppcDbgStatus_.c_str());
+            }
+
+            ImGui::Text("PC=$%08X  LR=$%08X  CTR=$%08X  MSR=$%08X  FPSCR=$%08X",
+                        ppc.pc, ppc.lr, ppc.ctr, ppc.msr, ppc.fpscr);
+            ImGui::Text("XER=$%08X [%s%s%s]   CR=$%08X",
+                        ppc.xer,
+                        (ppc.xer & ppc_xer::SO) ? "SO " : "-- ",
+                        (ppc.xer & ppc_xer::OV) ? "OV " : "-- ",
+                        (ppc.xer & ppc_xer::CA) ? "CA"  : "--",
+                        ppc.cr);
+            // Decode CR0..CR7 individually as LT/GT/EQ/SO
+            std::string crLine;
+            for (uint32_t cf = 0; cf < 8u; ++cf) {
+                uint32_t v = ppc.getCRField(cf);
+                char seg[24];
+                std::snprintf(seg, sizeof(seg), "CR%u[%c%c%c%c] ", cf,
+                              (v & 8u) ? 'L' : '.', (v & 4u) ? 'G' : '.',
+                              (v & 2u) ? 'E' : '.', (v & 1u) ? 'S' : '.');
+                crLine += seg;
+            }
+            ImGui::TextDisabled("%s", crLine.c_str());
+            ImGui::Separator();
+
+            // Split panes: Left (Registers + Disassembly/Breakpoints), Right (Call Stack + PEF/Imports + Trace)
+            ImGui::BeginChild("##PpcLeft", ImVec2(ImGui::GetContentRegionAvail().x * 0.56f, 0), true);
+            if (ImGui::BeginTabBar("##PpcLeftTabs")) {
+                if (ImGui::BeginTabItem("Disassembly & Breakpoints")) {
+                    // Breakpoint address bar
+                    ImGui::SetNextItemWidth(100.0f);
+                    bool bpEnter = ImGui::InputText("##bphex", ppcBpAddrHex_, sizeof(ppcBpAddrHex_),
+                                                    ImGuiInputTextFlags_EnterReturnsTrue);
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Toggle BP") || bpEnter) {
+                        uint32_t addr = 0;
+                        if (MemInspector::parseHexU32(ppcBpAddrHex_, addr)) {
+                            ppc.toggleBreakpoint(addr & ~3u);
+                            char msg[64];
+                            std::snprintf(msg, sizeof(msg), "%s breakpoint at $%08X",
+                                          ppc.hasBreakpoint(addr) ? "Set" : "Cleared", addr & ~3u);
+                            ppcDbgStatus_ = msg;
+                        }
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Clear All BPs")) {
+                        ppc.clearBreakpoints();
+                        ppcDbgStatus_ = "Cleared all PowerPC breakpoints";
+                    }
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("Active BPs: %zu", ppc.breakpoints().size());
+                    ImGui::Separator();
+
+                    uint32_t curPc = ppc.pc & 0x00FFFFFCu;
+                    uint32_t startAddr = (curPc >= 16u) ? (curPc - 16u) : 0u;
+                    for (int i = 0; i < 18; ++i) {
+                        uint32_t addr = startAddr + static_cast<uint32_t>(i * 4);
+                        if (addr >= ROM_BASE + ROM_SIZE - 4u) break;
+                        bool isPc = (addr == curPc);
+                        bool hasBp = ppc.hasBreakpoint(addr);
+                        ImGui::PushID(static_cast<int>(addr));
+                        if (hasBp) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.3f, 0.3f, 1.0f));
+                        if (ImGui::SmallButton(hasBp ? "B" : ".")) {
+                            ppc.toggleBreakpoint(addr);
+                        }
+                        if (hasBp) ImGui::PopStyleColor();
+                        ImGui::PopID();
+                        ImGui::SameLine();
+                        uint32_t w = mem_.read32(addr);
+                        std::string dis = PPCCPU::disassemble(w, addr);
+                        if (isPc) {
+                            ImGui::TextColored(ImVec4(1.0f, 0.92f, 0.32f, 1.0f),
+                                               "> $%06X: %08X  %s", addr, w, dis.c_str());
+                        } else {
+                            ImGui::Text("  $%06X: %08X  %s", addr, w, dis.c_str());
+                        }
+                    }
+                    ImGui::EndTabItem();
+                }
+
+                if (ImGui::BeginTabItem("GPRs (r0-r31)")) {
+                    static const char* const kGprAbi[32] = {
+                        "r0",      "r1/sp",   "r2/toc",  "r3/a0",   "r4/a1",  "r5/a2",  "r6/a3",  "r7/a4",
+                        "r8/a5",   "r9/a6",   "r10/a7",  "r11/env", "r12/tv", "r13",    "r14",    "r15",
+                        "r16",     "r17",     "r18",     "r19",     "r20",    "r21",    "r22",    "r23",
+                        "r24",     "r25",     "r26",     "r27",     "r28",    "r29",    "r30",    "r31"
+                    };
+                    ImGui::SetNextItemWidth(85.0f);
+                    ImGui::Combo("##gpred", &ppcEditGprIdx_, kGprAbi, 32);
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(105.0f);
+                    bool enterG = ImGui::InputText("##gprhex", ppcEditGprHex_, sizeof(ppcEditGprHex_),
+                                                   ImGuiInputTextFlags_EnterReturnsTrue);
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Set GPR") || enterG) {
+                        uint32_t val = 0;
+                        if (MemInspector::parseHexU32(ppcEditGprHex_, val)) {
+                            ppc.gpr[ppcEditGprIdx_ & 31] = val;
+                            char msg[64];
+                            std::snprintf(msg, sizeof(msg), "Set %s = $%08X", kGprAbi[ppcEditGprIdx_ & 31], val);
+                            ppcDbgStatus_ = msg;
+                        }
+                    }
+                    ImGui::Separator();
+                    for (int i = 0; i < 16; ++i) {
+                        ImGui::Text("%-7s=$%08X   %-7s=$%08X",
+                                    kGprAbi[i], ppc.gpr[i], kGprAbi[i + 16], ppc.gpr[i + 16]);
+                    }
+                    ImGui::EndTabItem();
+                }
+
+                if (ImGui::BeginTabItem("FPRs (f0-f31)")) {
+                    static const char* const kFprNames[32] = {
+                        "f0","f1","f2","f3","f4","f5","f6","f7","f8","f9","f10","f11","f12","f13","f14","f15",
+                        "f16","f17","f18","f19","f20","f21","f22","f23","f24","f25","f26","f27","f28","f29","f30","f31"
+                    };
+                    ImGui::SetNextItemWidth(64.0f);
+                    ImGui::Combo("##fpred", &ppcEditFprIdx_, kFprNames, 32);
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(120.0f);
+                    bool enterF = ImGui::InputText("##fprval", ppcEditFprVal_, sizeof(ppcEditFprVal_),
+                                                   ImGuiInputTextFlags_EnterReturnsTrue);
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Set FPR") || enterF) {
+                        char* ep = nullptr;
+                        double dv = std::strtod(ppcEditFprVal_, &ep);
+                        if (ep && ep != ppcEditFprVal_) {
+                            ppc.fpr[ppcEditFprIdx_ & 31] = dv;
+                            char msg[64];
+                            std::snprintf(msg, sizeof(msg), "Set f%d = %.6g", ppcEditFprIdx_ & 31, dv);
+                            ppcDbgStatus_ = msg;
+                        }
+                    }
+                    ImGui::Separator();
+                    for (int i = 0; i < 32; ++i) {
+                        uint64_t bits = ppc.fprBits(static_cast<uint32_t>(i));
+                        ImGui::Text("f%-2d = %-14.6g  [$%016llX]", i, ppc.fpr[i],
+                                    static_cast<unsigned long long>(bits));
+                    }
+                    ImGui::EndTabItem();
+                }
+                ImGui::EndTabBar();
+            }
+            ImGui::EndChild();
+
+            ImGui::SameLine();
+            ImGui::BeginChild("##PpcRight", ImVec2(0, 0), true);
+            if (ImGui::BeginTabBar("##PpcRightTabs")) {
+                if (ImGui::BeginTabItem("Call Stack")) {
+                    ImGui::TextDisabled("PowerPC ABI Backchain (walking r1 -> saved LR):");
+                    ImGui::Separator();
+                    uint32_t curPc = ppc.pc & 0x00FFFFFCu;
+                    ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.35f, 1.0f),
+                                       "#0  PC=$%06X  %s", curPc, PPCCPU::disassemble(mem_.read32(curPc), curPc).c_str());
+                    if (ppc.lr >= 4u && ppc.lr < RAM_SIZE + ROM_SIZE) {
+                        ImGui::Text("#1  LR=$%06X  (return addr)", ppc.lr & 0x00FFFFFFu);
+                    }
+                    uint32_t sp = ppc.gpr[1] & 0x00FFFFFFu;
+                    for (int depth = 2; depth < 24 && sp >= 0x100u && sp + 12u < RAM_SIZE; ++depth) {
+                        uint32_t nextSp = mem_.read32(sp) & 0x00FFFFFFu;
+                        if (nextSp <= sp || nextSp == 0u || nextSp + 12u >= RAM_SIZE) break;
+                        uint32_t savedLr = mem_.read32(nextSp + 8u) & 0x00FFFFFFu;
+                        if (savedLr == 0u) break;
+                        ImGui::Text("#%-2d SP=$%06X -> LR=$%06X", depth, nextSp, savedLr);
+                        sp = nextSp;
+                    }
+                    ImGui::EndTabItem();
+                }
+
+                if (ImGui::BeginTabItem("PEF & Imports")) {
+                    const auto& frag = ppcTb.loadedFragment();
+                    ImGui::Text("Fragment: %s", frag.name.empty() ? "(none)" : frag.name.c_str());
+                    ImGui::Text("Entry Code: $%06X | TOC: $%06X | MainTV: $%06X",
+                                frag.entryCodeAddr, frag.entryTocAddr, frag.mainTVectorAddr);
+                    ImGui::Text("Stack Top: $%06X | Stubs: $%06X", frag.stackTop, frag.stubBlockAddr);
+                    for (size_t si = 0; si < frag.sections.size(); ++si) {
+                        const auto& s = frag.sections[si];
+                        ImGui::TextDisabled("  Sec %zu: kind=%u addr=$%06X size=%u B",
+                                            si, static_cast<unsigned>(s.sectionKind), s.loadedAddr, s.totalSize);
+                    }
+                    ImGui::Separator();
+                    ImGui::SetNextItemWidth(160.0f);
+                    ImGui::InputText("Filter", ppcImportFilter_, sizeof(ppcImportFilter_));
+                    ImGui::Separator();
+                    auto imps = ppcTb.loadedImports();
+                    std::string flt(ppcImportFilter_);
+                    for (auto& ch : flt) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    for (const auto& imp : imps) {
+                        if (!flt.empty()) {
+                            std::string low = imp.symbol;
+                            for (auto& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                            if (low.find(flt) == std::string::npos) continue;
+                        }
+                        if (imp.missing) {
+                            ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f),
+                                               "[MISS] %s::%s (%llu)", imp.library.c_str(), imp.symbol.c_str(),
+                                               static_cast<unsigned long long>(imp.callCount));
+                        } else {
+                            ImGui::Text("%s::%s (%llu)", imp.library.c_str(), imp.symbol.c_str(),
+                                        static_cast<unsigned long long>(imp.callCount));
+                        }
+                    }
+                    ImGui::EndTabItem();
+                }
+
+                if (ImGui::BeginTabItem("Trace")) {
+                    if (!ppc.traceEnabled) {
+                        ImGui::TextDisabled("Enable 'Trace' checkbox above to record every PPC instruction during Run().");
+                    }
+                    std::string tr = ppc.formatRecentTrace(32);
+                    ImGui::TextUnformatted(tr.empty() ? "(empty)" : tr.c_str());
+                    ImGui::EndTabItem();
+                }
+                ImGui::EndTabBar();
+            }
+            ImGui::EndChild();
+            ImGui::EndTabItem();
         }
+
+        ImGui::EndTabBar();
     }
-    ImGui::EndChild();
 
     ImGui::End();
 }
@@ -2420,6 +2779,20 @@ int ClassicMacApp::run() {
         while (tickAccumMs >= kFrameMs && ticksRan < kMaxCatchupTicks) {
             if (!cpuPaused_ || !desktop_.isRunning68kApp()) {
                 desktop_.tick();
+                if (desktop_.ppcCpu().hitBreakpoint) {
+                    cpuPaused_ = true;
+                    showDebugWin_ = true;
+                    debugArchTab_ = 1;
+                    debugRequestTabSwitch_ = true;
+                    focusDebugWin_ = true;
+                    char msg[64];
+                    std::snprintf(msg, sizeof(msg), "Paused at PowerPC breakpoint $%08X",
+                                  desktop_.ppcCpu().lastBreakpointPc);
+                    ppcDbgStatus_ = msg;
+                    desktop_.ppcCpu().hitBreakpoint = false;
+                    texDirty_ = true;
+                    break;
+                }
             }
             tickAccumMs -= kFrameMs;
             ++ticksRan;

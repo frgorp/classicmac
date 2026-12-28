@@ -107,21 +107,84 @@ struct PPCDialog {
 };
 
 struct PPCList {
-    uint32_t handle    = 0;
-    uint32_t windowPtr = 0;
+    uint32_t handle        = 0;
+    uint32_t windowPtr     = 0;
     MacRect  rView{};
     MacRect  dataBounds{};
-    MacPoint cellSize  = {16, 100};
-    int16_t  lastRow   = -1;
-    int16_t  lastCol   = -1;
+    MacPoint cellSize      = {16, 100};
+    int16_t  scrollRow     = 0;
+    int16_t  scrollCol     = 0;
+    int16_t  lastRow       = -1;
+    int16_t  lastCol       = -1;
+    uint32_t lastClickTick = 0;
+    bool     drawMode      = true;
+    bool     active        = true;
+    bool     hasVScroll    = false;
+    bool     hasHScroll    = false;
+    uint8_t  selFlags      = 0;
     std::unordered_map<uint32_t, std::vector<uint8_t>> cells;
     std::unordered_map<uint32_t, bool> selected;
+};
+
+struct PPCTERec {
+    uint32_t handle        = 0;
+    uint32_t hText         = 0;
+    uint32_t inPort        = 0;
+    MacRect  destRect{};
+    MacRect  viewRect{};
+    std::string text;
+    int32_t  selStart      = 0;
+    int32_t  selEnd        = 0;
+    int32_t  anchor        = 0;
+    int16_t  just          = 0; // 0=left, 1=center, -1=right
+    int16_t  txFont        = FONT_GENEVA;
+    int16_t  txSize        = 12;
+    uint8_t  txFace        = 0;
+    int16_t  lineHeight    = 14;
+    int16_t  fontAscent    = 11;
+    bool     active        = false;
+    bool     caretVisible  = true;
+    uint32_t lastBlinkTick = 0;
+    std::vector<int32_t> lineStarts;
+};
+
+struct PPCAppleEventDesc {
+    uint32_t descType = 0;
+    std::vector<uint8_t> data;
+    std::unordered_map<uint32_t, PPCAppleEventDesc> params;
+    std::vector<PPCAppleEventDesc> items;
+};
+
+struct PPCDragFlavor {
+    uint32_t type  = 0;
+    uint32_t flags = 0;
+    std::vector<uint8_t> data;
+};
+
+struct PPCDragItem {
+    uint32_t itemRef = 0;
+    MacRect  bounds{};
+    std::vector<PPCDragFlavor> flavors;
+};
+
+struct PPCDrag {
+    uint32_t ref       = 0;
+    MacPoint mouse{};
+    int16_t  modifiers = 0;
+    std::vector<PPCDragItem> items;
 };
 
 struct PPCMissingImport {
     std::string library;
     std::string symbol;
     uint64_t    callCount = 0;
+};
+
+struct PPCImportInfo {
+    std::string library;
+    std::string symbol;
+    uint64_t    callCount = 0;
+    bool        missing   = false;
 };
 
 // Classic Mac OS PowerPC CFM Runtime & ABI Bridge:
@@ -192,6 +255,7 @@ public:
     const std::string& stdoutBuffer() const { return stdoutBuf_; }
     void clearStdoutBuffer() { stdoutBuf_.clear(); }
     std::vector<PPCMissingImport> missingImports() const;
+    std::vector<PPCImportInfo> loadedImports() const;
     std::string formatDiagnostics() const;
 
     // Active custom 1-bit / color cursor, I-beam text hover & visibility
@@ -445,9 +509,19 @@ private:
     M68kCallBridge m68kCallBridge_;
     std::function<void()> m68kFrameTick_;
 
-    // AppleEvent handlers (key = (uint64_t(eventClass)<<32) | eventID)
+    // AppleEvent handlers (key = (uint64_t(eventClass)<<32) | eventID) & live descriptor store
     std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> aeHandlers_;
+    std::unordered_map<uint32_t, PPCAppleEventDesc> aeDescs_;
     bool oappPosted_ = false;
+
+    // PowerPC TextEdit records & Drag Manager state
+    std::vector<PPCTERec> teRecs_;
+    std::unordered_map<uint32_t, PPCDrag> drags_;
+    uint32_t nextDragRef_ = 1u;
+    struct PPCDragHandlerEntry { uint32_t upp = 0; uint32_t winPtr = 0; uint32_t refCon = 0; };
+    std::vector<PPCDragHandlerEntry> dragTrackHandlers_;
+    std::vector<PPCDragHandlerEntry> dragReceiveHandlers_;
+    std::array<uint32_t, 14> stdProcTvecs_{};
 
     // Initialization & registration
     void initHandlerTable();
@@ -456,6 +530,7 @@ private:
     void registerMathLibHandlers();
     void registerMixedModeHandlers();
     void initDataExports();
+    void initStdQDProcs();
     HandlerFn lookupHandler(const std::string& lib, const std::string& sym) const;
     uint32_t lookupDataExport(const std::string& lib, const std::string& sym);
 
@@ -512,10 +587,35 @@ private:
     int      parseSscanf(const std::string& input, const std::string& fmt, uint32_t firstArgSlot);
     uint32_t allocStdioFile(StdioFile&& f);
     StdioFile* findStdioFile(uint32_t ptr);
+
+    // List Manager helpers
+    PPCList* findList(uint32_t h);
+    void syncListToRam(const PPCList& l);
+    void drawListCell(const PPCList& l, int16_t row, int16_t col);
+    void drawList(const PPCList& l);
+
+    // PowerPC TextEdit helpers
+    PPCTERec* findTE(uint32_t h);
+    void teSyncToRam(PPCTERec& te);
+    void teCalText(PPCTERec& te);
+    void teDraw(PPCTERec& te, const MacRect* clipOverride = nullptr);
+    int32_t tePointToOffset(const PPCTERec& te, MacPoint pt) const;
+    void teReplaceSelection(PPCTERec& te, const std::string& ins);
+
+    // AppleEvent descriptor helpers
+    uint32_t allocAEDesc(const PPCAppleEventDesc& desc, uint32_t descStructPtr);
 };
 
 // Build the built-in genuine 32-bit Big-Endian PowerPC PEF/CFM MacWeb (PPC) browser application
 // (data fork = Joy!peff pwpc binary; resource fork = 'cfrg' ID 0 + 'HRES' ID 0 + 'SIZE' ID -1).
 bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
+
+// Build the built-in genuine 32-bit Big-Endian PowerPC FPU showcase app: Mandelbrot (PPC)
+// (uses IEEE-754 PPC FPU math: fmul/fadd/fsub/fmadd/fcmpu, click-to-zoom, P palette cycle, R reset).
+bool buildMandelbrotPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
+
+// Built-in PowerPC QuickDraw Styled Text & Color Shapes showcase + Bounce animation demos
+bool buildQuickDrawPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
+bool buildBouncePPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc);
 
 } // namespace mac

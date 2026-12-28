@@ -2329,35 +2329,129 @@ void QuickDraw::fillPoly(uint32_t polyHandle, const Pattern& pat) {
 }
 
 // =========================================================================
-// Text Drawing
+// Text Drawing (Authentic Mac OS 7.5.5 Styled Text Faces & Metrics)
 // =========================================================================
+
+int QuickDraw::styledCharWidth(int16_t fontId, uint8_t ch, uint8_t face) {
+    int adv = BitmapFonts::charWidth(fontId, ch, 0);
+    if (face == STYLE_PLAIN) return adv;
+    if (face & STYLE_BOLD)     adv += 1;
+    if (face & STYLE_SHADOW)   adv += 2;
+    else if (face & STYLE_OUTLINE) adv += 1;
+    if (face & STYLE_CONDENSE) adv = std::max(1, adv - 1);
+    if (face & STYLE_EXTEND)   adv += 2;
+    return adv;
+}
+
+int QuickDraw::styledStringWidth(int16_t fontId, const std::string& s, uint8_t face) {
+    if (face == STYLE_PLAIN) return BitmapFonts::stringWidth(fontId, s, 0);
+    int total = 0;
+    for (unsigned char ch : s) {
+        total += styledCharWidth(fontId, ch, face);
+    }
+    return total;
+}
+
+int QuickDraw::charWidth(uint8_t ch) const {
+    return styledCharWidth(st_.txFont, ch, st_.txFace);
+}
+
+int QuickDraw::stringWidth(const std::string& s) const {
+    return styledStringWidth(st_.txFont, s, st_.txFace);
+}
 
 void QuickDraw::drawChar(uint8_t ch) {
     const GlyphBitmap& g = BitmapFonts::getGlyph(st_.txFont, ch);
     int baseX = st_.penLoc.h + st_.origin.h;
     int topY  = st_.penLoc.v + st_.origin.v - g.ascent;
-    bool bold = (st_.txFace & STYLE_BOLD) != 0;
-    bool italic = (st_.txFace & STYLE_ITALIC) != 0;
-    int cols = std::min(16, static_cast<int>(g.width) + (bold ? 1 : 0));
+    const uint8_t face   = st_.txFace;
+    const bool bold      = (face & STYLE_BOLD) != 0;
+    const bool italic    = (face & STYLE_ITALIC) != 0;
+    const bool underline = (face & STYLE_UNDERLINE) != 0;
+    const bool outline   = (face & STYLE_OUTLINE) != 0;
+    const bool shadow    = (face & STYLE_SHADOW) != 0;
+    const int adv        = styledCharWidth(st_.txFont, ch, face);
 
-    for (int row = 0; row < g.height; ++row) {
-        uint16_t bits = g.rows[row];
-        if (bold) bits |= (bits >> 1);
-        int slant = italic ? ((g.height - row) / 4) : 0;
-        int gy = topY + row;
-        if (gy < st_.clipRect.top || gy >= st_.clipRect.bottom) continue;
-        for (int col = 0; col < cols; ++col) {
-            bool bit = (bits & (0x8000u >> col)) != 0;
-            if (bit || st_.txMode == srcCopy || st_.txMode == notSrcCopy) {
-                applyPixelMode(baseX + col + slant, gy, bit, st_.txMode);
+    // Fast path for plain / bold / italic-only glyphs without outline or shadow
+    if (!outline && !shadow) {
+        int cols = std::min(16, static_cast<int>(g.width) + (bold ? 1 : 0));
+        for (int row = 0; row < g.height; ++row) {
+            uint16_t bits = g.rows[row];
+            if (bold) bits |= (bits >> 1);
+            int slant = italic ? ((static_cast<int>(g.height) - 1 - row) / 3) : 0;
+            int gy = topY + row;
+            if (gy < st_.clipRect.top || gy >= st_.clipRect.bottom) continue;
+            for (int col = 0; col < cols; ++col) {
+                bool bit = (bits & (0x8000u >> col)) != 0;
+                if (bit || st_.txMode == srcCopy || st_.txMode == notSrcCopy) {
+                    applyPixelMode(baseX + col + slant, gy, bit, st_.txMode);
+                }
+            }
+        }
+    } else {
+        // Authentic Classic Macintosh QuickDraw Outline (1px hollow halo) & Shadow (hollow + drop shadow)
+        // Canvas padded by +2 top/left, +4 right, +3 bottom so outline/shadow/italic never clip inside glyph box
+        constexpr int kPadL = 2;
+        constexpr int kPadT = 2;
+        constexpr int kMaxRows = 20;
+        uint32_t base[kMaxRows] = {};
+        int h = std::min<int>(g.height, 14);
+        int maxCol = std::min(28, static_cast<int>(g.width) + (bold ? 1 : 0) + (italic ? 5 : 0) + kPadL + 4);
+
+        for (int r = 0; r < h; ++r) {
+            uint32_t bits = static_cast<uint32_t>(g.rows[r]) << 16;
+            if (bold) bits |= (bits >> 1);
+            int slant = italic ? ((h - 1 - r) / 3) : 0;
+            base[r + kPadT] = bits >> (kPadL + slant);
+        }
+
+        uint32_t dil[kMaxRows] = {};
+        for (int y = 1; y < h + kPadT + 2 && y + 1 < kMaxRows; ++y) {
+            uint32_t m = base[y - 1] | base[y] | base[y + 1];
+            dil[y] = m | (m << 1) | (m >> 1);
+        }
+
+        uint32_t ink[kMaxRows] = {};
+        int totalRows = std::min(kMaxRows - 1, h + kPadT + (shadow ? 3 : 2));
+        for (int y = 1; y < totalRows; ++y) {
+            uint32_t halo = dil[y];
+            if (shadow) {
+                // Classic Mac drop shadow: 1px outline + bold bottom-right drop shadow (+1,+1) & (+2,+2)
+                uint32_t sh1 = (y >= 1) ? (dil[y - 1] >> 1) : 0u;
+                uint32_t sh2 = (y >= 2) ? (dil[y - 2] >> 2) : 0u;
+                halo |= sh1 | sh2;
+            }
+            ink[y] = halo & ~base[y]; // Hollow interior!
+        }
+
+        for (int y = 1; y < totalRows; ++y) {
+            int gy = topY + y - kPadT;
+            if (gy < st_.clipRect.top || gy >= st_.clipRect.bottom) continue;
+            uint32_t rowInk = ink[y];
+            uint32_t rowInner = base[y];
+            if (!rowInk && !rowInner && st_.txMode != srcCopy && st_.txMode != notSrcCopy) continue;
+            for (int x = 0; x < maxCol; ++x) {
+                uint32_t mask = 0x80000000u >> x;
+                bool isInk   = (rowInk & mask) != 0u;
+                bool isInner = (rowInner & mask) != 0u;
+                if (isInk) {
+                    applyPixelMode(baseX + x - kPadL, gy, true, st_.txMode);
+                } else if (isInner && (st_.txMode == srcCopy || st_.txMode == notSrcCopy || st_.txMode == srcOr)) {
+                    // Paint crisp hollow background inside outlined/shadowed glyphs
+                    applyPixelMode(baseX + x - kPadL, gy, false, srcCopy);
+                } else if (st_.txMode == srcCopy || st_.txMode == notSrcCopy) {
+                    applyPixelMode(baseX + x - kPadL, gy, false, st_.txMode);
+                }
             }
         }
     }
 
-    int adv = BitmapFonts::charWidth(st_.txFont, ch, st_.txFace);
-    if (st_.txFace & STYLE_UNDERLINE) {
+    if (underline) {
         int uy = st_.penLoc.v + st_.origin.v + 1;
         fillSpanSurface(uy, baseX, baseX + adv, PAT_BLACK, st_.txMode);
+        if (shadow) {
+            fillSpanSurface(uy + 1, baseX + 1, baseX + adv + 1, PAT_BLACK, st_.txMode);
+        }
     }
     st_.penLoc.h += static_cast<int16_t>(adv);
 }
@@ -2374,7 +2468,7 @@ void QuickDraw::drawStringAt(int16_t x, int16_t y, const std::string& s) {
 }
 
 void QuickDraw::drawCenteredString(const MacRect& r, const std::string& s) {
-    int w = BitmapFonts::stringWidth(st_.txFont, s, st_.txFace);
+    int w = styledStringWidth(st_.txFont, s, st_.txFace);
     int asc = BitmapFonts::fontAscent(st_.txFont);
     int desc = BitmapFonts::fontDescent(st_.txFont);
     int x = r.left + (r.width() - w) / 2;

@@ -225,6 +225,42 @@ public:
 
     void plotCIcon(uint32_t currentPort, const MacRect& dstRect, uint32_t cIconHandle);
 
+    // --- QuickDraw Bottleneck QDProcs / CQDProcs ---
+    enum class QDProcSlot : int {
+        Text = 0, Line = 1, Rect = 2, RRect = 3, Oval = 4, Arc = 5,
+        Poly = 6, Rgn = 7, Bits = 8, Comment = 9, TxMeas = 10,
+        GetPic = 11, PutPic = 12, Opcode = 13
+    };
+    enum GrafVerb : uint8_t {
+        kQDGrafFrame = 0, kQDGrafPaint = 1, kQDGrafErase = 2,
+        kQDGrafInvert = 3, kQDGrafFill = 4
+    };
+    using BottleneckCallback = std::function<bool(QDProcSlot slot, uint32_t procPtr,
+                                                  const uint32_t* args, int nargs, uint32_t& outRet)>;
+
+    void setStdProcTable(const std::array<uint32_t, 14>& stdAddrs) { stdProcs_ = stdAddrs; }
+    const std::array<uint32_t, 14>& stdProcTable() const { return stdProcs_; }
+    void setBottleneckCallback(BottleneckCallback cb) { bottleneckCb_ = std::move(cb); }
+    void setStdProcs(uint32_t procsPtr) const;
+    void setStdCProcs(uint32_t cProcsPtr) const;
+    uint32_t customPortProc(uint32_t portPtr, QDProcSlot slot) const;
+    bool dispatchBottleneck(uint32_t portPtr, QDProcSlot slot,
+                            const uint32_t* args, int nargs, uint32_t& outRet);
+
+    // Built-in standard QuickDraw bottleneck implementations
+    void stdText(int16_t byteCount, uint32_t textAddr);
+    void stdLine(MacPoint newPt);
+    void stdRect(uint8_t verb, const MacRect& r);
+    void stdRRect(uint8_t verb, const MacRect& r, int16_t ovalW, int16_t ovalH);
+    void stdOval(uint8_t verb, const MacRect& r);
+    void stdArc(uint8_t verb, const MacRect& r, int16_t startAngle, int16_t arcAngle);
+    void stdPoly(uint8_t verb, uint32_t polyH);
+    void stdRgn(uint8_t verb, uint32_t rgnH);
+    void stdBits(uint32_t currentPort, uint32_t srcBitsPtr, const MacRect& srcRect,
+                 const MacRect& dstRect, int16_t mode, uint32_t maskRgnH);
+    void stdComment(int16_t kind, int16_t dataSize, uint32_t dataHandle);
+    int16_t stdTxMeas(int16_t byteCount, uint32_t textAddr, uint32_t infoPtr);
+
     int16_t qdError() const { return lastQDErr_; }
     void setQDError(int16_t err) { lastQDErr_ = err; }
 
@@ -278,6 +314,15 @@ private:
     // Reusable scratch buffers (zero per-call heap allocations in CopyBits/CopyMask!)
     std::vector<uint8_t> copyTmpBuf_;
     std::vector<uint8_t> rgnMaskBuf_;
+
+    // QDProcs / CQDProcs standard proc table + custom bottleneck dispatcher
+    std::array<uint32_t, 14> stdProcs_ = {
+        0x00F90000u, 0x00F90004u, 0x00F90008u, 0x00F9000Cu, 0x00F90010u,
+        0x00F90014u, 0x00F90018u, 0x00F9001Cu, 0x00F90020u, 0x00F90024u,
+        0x00F90028u, 0x00F9002Cu, 0x00F90030u, 0x00F90034u
+    };
+    BottleneckCallback bottleneckCb_;
+    int bottleneckDepth_ = 0;
 
     uint32_t createRectRegion(const MacRect& r);
     MacRect regionBBox(uint32_t rgnHandle) const;

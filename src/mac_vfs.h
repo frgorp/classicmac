@@ -38,6 +38,8 @@ public:
     static constexpr int16_t resFNotFound = -193;
     static constexpr int16_t addResFailed = -194;
     static constexpr int16_t rmvResFailed = -196;
+    static constexpr int16_t resAttrErr   = -198;
+    static constexpr int16_t mapReadOnly  = -199;
 
     // Virtual volume & well-known HFS directory / working directory IDs
     static constexpr int16_t DEFAULT_VREFNUM  = -1;

@@ -1,4 +1,5 @@
 #include "emulator_config.h"
+#include "mac_audio.h"
 #include "mac_desktop.h"
 #include "m68k.h"
 #include "memory.h"
@@ -7,6 +8,7 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -996,6 +998,419 @@ TEST_F(DesktopOS755Fixture, MacWebPPCIconOnMacintoshHDAndBuiltinLaunch) {
     EXPECT_TRUE(desktop.isRunningPPCApp());
     desktop.forceQuitApp();
     EXPECT_FALSE(desktop.isRunningPPCApp());
+}
+
+TEST_F(DesktopOS755Fixture, ScrapbookDeskAccessoryPagingCopyPasteCutAndClear) {
+    std::string clip;
+    tb.onSetClipboard = [&](const std::string& s) { clip = s; };
+    tb.onGetClipboard = [&]() { return clip; };
+
+    // Open Scrapbook via Apple Menu item 13 (items 0..12 have 2 separators -> 11*16 + 2*9)
+    desktop.onMouseDown(16, 10, false, false, false);
+    int scrapY = 21 + 11 * 16 + 2 * 9 + 8;
+    desktop.onMouseDown(24, scrapY, false, false, false);
+    desktop.onMouseUp(24, scrapY);
+
+    const DeskWindow* sb = desktop.activeWindow();
+    ASSERT_NE(sb, nullptr);
+    EXPECT_EQ(sb->kind, DeskWinKind::Scrapbook);
+    EXPECT_EQ(desktop.scrapbookCount(), 4);
+    EXPECT_EQ(desktop.scrapbookPage(), 0);
+    EXPECT_EQ(desktop.scrapbookCurrentType(), "TEXT");
+
+    // Click horizontal '>' arrow button at bottom-right of Scrapbook pager scrollbar
+    int barY = sb->rect.bottom - 12;
+    desktop.onMouseDown(sb->rect.right - 16, barY, false, false, false);
+    desktop.onMouseUp(sb->rect.right - 16, barY);
+    EXPECT_EQ(desktop.scrapbookPage(), 1);
+    EXPECT_EQ(desktop.scrapbookCurrentType(), "PICT");
+
+    // Flip forward to page 2 (font specimen), then back to page 1 via '<'
+    desktop.onMouseDown(sb->rect.right - 16, barY, false, false, false);
+    desktop.onMouseUp(sb->rect.right - 16, barY);
+    EXPECT_EQ(desktop.scrapbookPage(), 2);
+    EXPECT_NE(desktop.scrapbookCurrentText().find("Chicago"), std::string::npos);
+
+    desktop.onMouseDown(sb->rect.left + 16, barY, false, false, false);
+    desktop.onMouseUp(sb->rect.left + 16, barY);
+    EXPECT_EQ(desktop.scrapbookPage(), 1);
+
+    // Copy current clipping to clipboard
+    desktop.onKeyDown('c', 0, false, true);
+    EXPECT_NE(clip.find("QuickDraw"), std::string::npos);
+
+    // Paste a brand-new clipping from clipboard -> inserts at next page
+    clip = "Sprint 4 Scrapbook Clipping";
+    desktop.onKeyDown('v', 0, false, true);
+    EXPECT_EQ(desktop.scrapbookCount(), 5);
+    EXPECT_EQ(desktop.scrapbookPage(), 2);
+    EXPECT_EQ(desktop.scrapbookCurrentText(), "Sprint 4 Scrapbook Clipping");
+
+    // Cut current clipping -> puts back into clipboard and removes page
+    clip.clear();
+    desktop.onKeyDown('x', 0, false, true);
+    EXPECT_EQ(clip, "Sprint 4 Scrapbook Clipping");
+    EXPECT_EQ(desktop.scrapbookCount(), 4);
+
+    // Clear current page with Backspace
+    desktop.onKeyDown(8, 0, false, false);
+    EXPECT_EQ(desktop.scrapbookCount(), 3);
+}
+
+TEST_F(DesktopOS755Fixture, AppleMenuRecentApplicationsAndDocumentsMRUAndRelaunch) {
+    // Open several apps & documents to populate MRU lists
+    auto openAppleItem = [&](int itemIdx) {
+        desktop.onMouseDown(16, 10, false, false, false);
+        // Apple menu separators at indices 1, 8, 14
+        int y = 21;
+        for (int i = 0; i < itemIdx; ++i) {
+            y += (i == 1 || i == 8 || i == 14) ? 9 : 16;
+        }
+        desktop.onMouseDown(24, y + 8, false, false, false);
+        desktop.onMouseUp(24, y + 8);
+    };
+
+    openAppleItem(3);  // Calculator
+    openAppleItem(4);  // Note Pad
+    openAppleItem(5);  // Puzzle
+    openAppleItem(6);  // Stickies
+    openAppleItem(7);  // SimpleText
+    openAppleItem(9);  // Control Panels
+    openAppleItem(11); // Key Caps
+    openAppleItem(12); // Alarm Clock
+    openAppleItem(13); // Scrapbook (9th distinct -> MRU capped at 8!)
+    openAppleItem(3);  // Re-open Calculator -> moves to front & deduplicates!
+
+    auto apps = desktop.recentApplicationNames();
+    ASSERT_EQ(apps.size(), 8u);
+    EXPECT_EQ(apps[0], "Calculator");
+    EXPECT_EQ(apps[1], "Scrapbook");
+    EXPECT_EQ(apps[2], "Alarm Clock");
+
+    // Close Calculator, then relaunch it directly from Apple Menu -> Recent Applications submenu!
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::Calculator);
+    desktop.onKeyDown('w', 0, false, true); // Cmd+W closes Calculator
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_NE(desktop.activeWindow()->kind, DeskWinKind::Calculator);
+
+    // Open Apple menu and click Recent Applications (item 15) -> opens submenu 0
+    desktop.onMouseDown(16, 10, false, false, false);
+    int recAppY = 21 + 12 * 16 + 3 * 9 + 8;
+    desktop.onMouseDown(24, recAppY, false, false, false);
+    desktop.onMouseUp(24, recAppY);
+    EXPECT_EQ(desktop.openMenu(), 0);
+    EXPECT_EQ(desktop.openSubmenu(), 0);
+
+    // Click first item ("Calculator") inside the live cascading submenu rect!
+    MacRect sr = desktop.openSubmenuRect();
+    ASSERT_FALSE(sr.empty());
+    desktop.onMouseDown(sr.left + 24, sr.top + 10, false, false, false);
+    desktop.onMouseUp(sr.left + 24, sr.top + 10);
+    EXPECT_EQ(desktop.openMenu(), -1);
+    EXPECT_EQ(desktop.openSubmenu(), -1);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::Calculator);
+
+    // Open File -> New SimpleText Doc -> populates Recent Documents, then relaunch via submenu!
+    desktop.onMouseDown(42, 10, false, false, false); // File menu
+    desktop.onMouseDown(45, 28, false, false, false); // New SimpleText Doc -> "Untitled"
+    desktop.onMouseUp(45, 28);
+    auto docs = desktop.recentDocumentNames();
+    ASSERT_FALSE(docs.empty());
+    EXPECT_EQ(docs[0], "Untitled");
+    desktop.onKeyDown('w', 0, false, true); // Close SimpleText
+    EXPECT_NE(desktop.activeWindow()->kind, DeskWinKind::TeachText);
+
+    desktop.onMouseDown(16, 10, false, false, false);
+    int recDocY = 21 + 13 * 16 + 3 * 9 + 8;
+    desktop.onMouseDown(24, recDocY, false, false, false);
+    desktop.onMouseUp(24, recDocY);
+    EXPECT_EQ(desktop.openSubmenu(), 1);
+    MacRect dr = desktop.openSubmenuRect();
+    ASSERT_FALSE(dr.empty());
+    desktop.onMouseDown(dr.left + 24, dr.top + 10, false, false, false);
+    desktop.onMouseUp(dr.left + 24, dr.top + 10);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::TeachText);
+}
+
+TEST_F(DesktopOS755Fixture, FinderListViewSubfolderDisclosureTrianglesExpandCollapse) {
+    namespace fs = std::filesystem;
+    fs::path tmpDir = fs::temp_directory_path() / "classicmac_test_disclosure_s4";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir / "Games" / "DinoPark", ec);
+    { std::ofstream f(tmpDir / "notes.txt", std::ios::binary); f << "Top note"; }
+    { std::ofstream f(tmpDir / "Games" / "chess.txt", std::ios::binary); f << "Chess"; }
+    { std::ofstream f(tmpDir / "Games" / "DinoPark" / "readme.txt", std::ios::binary); f << "Dino"; }
+
+    std::string status;
+    ASSERT_TRUE(desktop.mountHostDirectory(tmpDir.string(), "Tree HD", status, true)) << status;
+
+    // Switch to List View (View -> by Name)
+    desktop.onMouseDown(124, 10, false, false, false);
+    desktop.onMouseDown(124, 21 + 16 + 8, false, false, false);
+    desktop.onMouseUp(124, 21 + 16 + 8);
+    ASSERT_TRUE(desktop.listView());
+
+    const DeskWindow* vw = desktop.activeWindow();
+    ASSERT_NE(vw, nullptr);
+    ASSERT_EQ(vw->kind, DeskWinKind::FinderVolume);
+
+    // Initially collapsed: root shows "Games" (folder) and "notes.txt"
+    auto rows0 = desktop.finderListRows(*vw);
+    ASSERT_EQ(rows0.size(), 2u);
+    EXPECT_EQ(rows0[0].displayName, "Games");
+    EXPECT_TRUE(rows0[0].isFolder);
+    EXPECT_FALSE(rows0[0].expanded);
+    EXPECT_EQ(rows0[0].depth, 0);
+    EXPECT_EQ(rows0[1].displayName, "notes.txt");
+
+    // Click disclosure triangle on row 0 ("Games") -> expands inline!
+    desktop.onMouseDown(vw->rect.left + 16, vw->rect.top + 38 + 8, false, false, false);
+    desktop.onMouseUp(vw->rect.left + 16, vw->rect.top + 38 + 8);
+    auto rows1 = desktop.finderListRows(*vw);
+    ASSERT_EQ(rows1.size(), 4u);
+    EXPECT_EQ(rows1[0].displayName, "Games");
+    EXPECT_TRUE(rows1[0].expanded);
+    EXPECT_EQ(rows1[1].displayName, "chess.txt");
+    EXPECT_EQ(rows1[1].depth, 1);
+    EXPECT_EQ(rows1[2].displayName, "DinoPark");
+    EXPECT_TRUE(rows1[2].isFolder);
+    EXPECT_FALSE(rows1[2].expanded);
+    EXPECT_EQ(rows1[2].depth, 1);
+    EXPECT_EQ(rows1[3].displayName, "notes.txt");
+
+    // Click disclosure triangle on nested row 2 ("DinoPark", indented by 14px) -> expands depth 2!
+    desktop.onMouseDown(vw->rect.left + 16 + 14, vw->rect.top + 38 + 2 * 16 + 8, false, false, false);
+    desktop.onMouseUp(vw->rect.left + 16 + 14, vw->rect.top + 38 + 2 * 16 + 8);
+    auto rows2 = desktop.finderListRows(*vw);
+    ASSERT_EQ(rows2.size(), 5u);
+    EXPECT_EQ(rows2[3].displayName, "readme.txt");
+    EXPECT_EQ(rows2[3].depth, 2);
+
+    // Click "Games" disclosure triangle again -> collapses back to 2 root rows!
+    desktop.onMouseDown(vw->rect.left + 16, vw->rect.top + 38 + 8, false, false, false);
+    desktop.onMouseUp(vw->rect.left + 16, vw->rect.top + 38 + 8);
+    auto rows3 = desktop.finderListRows(*vw);
+    ASSERT_EQ(rows3.size(), 2u);
+
+    fs::remove_all(tmpDir, ec);
+}
+
+TEST_F(DesktopOS755Fixture, FinderDuplicateCmdDAndMakeAliasCmdMOnHDAndHostVolume) {
+    // 1. On Macintosh HD: select "Read Me 7.5.5", Duplicate (Cmd+D) & Make Alias (Cmd+M)
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+    // Switch to List View for deterministic row hit-testing
+    desktop.onMouseDown(124, 10, false, false, false);
+    desktop.onMouseDown(124, 21 + 16 + 8, false, false, false);
+    desktop.onMouseUp(124, 21 + 16 + 8);
+
+    // Type "read" to select "Read Me 7.5.5"
+    desktop.onKeyDown('r', 0, false, false);
+    desktop.onKeyDown('e', 0, false, false);
+    hd = desktop.activeWindow();
+    int readmeIdx = hd->selectedItem;
+    ASSERT_GE(readmeIdx, 0);
+    EXPECT_EQ(desktop.finderItemNameAt(*hd, readmeIdx), "Read Me 7.5.5");
+
+    // Cmd+D -> Duplicate
+    desktop.onKeyDown('d', 0, false, true);
+    hd = desktop.activeWindow();
+    int copyIdx = hd->selectedItem;
+    ASSERT_GE(copyIdx, 0);
+    EXPECT_EQ(desktop.finderItemNameAt(*hd, copyIdx), "Read Me 7.5.5 copy");
+
+    // Re-select original via Cmd+M on Read Me 7.5.5 copy (or original) -> Make Alias
+    desktop.onKeyDown('m', 0, false, true);
+    hd = desktop.activeWindow();
+    int aliasIdx = hd->selectedItem;
+    ASSERT_GE(aliasIdx, 0);
+    EXPECT_TRUE(desktop.isHDItemAlias(aliasIdx));
+    EXPECT_NE(desktop.finderItemNameAt(*hd, aliasIdx).find("alias"), std::string::npos);
+
+    // Cmd+O on alias -> resolves target and opens SimpleText!
+    desktop.onKeyDown('o', 0, false, true);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    EXPECT_EQ(desktop.activeWindow()->kind, DeskWinKind::TeachText);
+
+    // 2. On a persistent Host Volume: Duplicate + Make Alias + resolve alias!
+    namespace fs = std::filesystem;
+    fs::path tmpDir = fs::temp_directory_path() / "classicmac_test_dup_alias_s4";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+    { std::ofstream f(tmpDir / "hello.txt", std::ios::binary); f << "Hello Host Alias!"; }
+
+    std::string status;
+    ASSERT_TRUE(desktop.mountHostDirectory(tmpDir.string(), "Alias HD", status, true)) << status;
+    const DeskWindow* vw = desktop.activeWindow();
+    ASSERT_NE(vw, nullptr);
+    ASSERT_EQ(vw->kind, DeskWinKind::FinderVolume);
+    int vIdx = vw->volumeIndex;
+
+    // Select row 0 ("hello.txt")
+    desktop.onMouseDown(vw->rect.left + 40, vw->rect.top + 38 + 8, false, false, false);
+    desktop.onMouseUp(vw->rect.left + 40, vw->rect.top + 38 + 8);
+    // Cmd+D -> creates "hello.txt copy" persisted on host!
+    desktop.onKeyDown('d', 0, false, true);
+    EXPECT_TRUE(fs::exists(tmpDir / "hello.txt copy"));
+
+    // Select original "hello.txt" (row 0 in sorted by Name) and Cmd+M -> "hello.txt alias"
+    vw = desktop.activeWindow();
+    desktop.onMouseDown(vw->rect.left + 40, vw->rect.top + 38 + 8, false, false, false);
+    desktop.onMouseUp(vw->rect.left + 40, vw->rect.top + 38 + 8);
+    desktop.onKeyDown('m', 0, false, true);
+    EXPECT_TRUE(fs::exists(tmpDir / "hello.txt alias"));
+    vw = desktop.activeWindow();
+    ASSERT_GE(vw->selectedItem, 0);
+    EXPECT_TRUE(desktop.isVolumeFileAlias(vIdx, vw->selectedItem));
+
+    // Open the alias via Cmd+O -> opens the target "hello.txt" in SimpleText!
+    desktop.onKeyDown('o', 0, false, true);
+    const DeskWindow* tt = desktop.activeWindow();
+    ASSERT_NE(tt, nullptr);
+    EXPECT_EQ(tt->kind, DeskWinKind::TeachText);
+    EXPECT_EQ(tt->title, "SimpleText - hello.txt");
+
+    fs::remove_all(tmpDir, ec);
+}
+
+TEST_F(DesktopOS755Fixture, DesktopIconLiveDottedOutlineDragAndCleanUpDesktop) {
+    ASSERT_FALSE(desktop.desktopIcons().empty());
+    int origX = desktop.desktopIcons()[0].x;
+    int origY = desktop.desktopIcons()[0].y;
+
+    // Grab Macintosh HD desktop icon and drag left & down
+    desktop.onMouseDown(origX + 16, origY + 16, false, false, false);
+    desktop.onMouseMove(origX - 140, origY + 90, true);
+    EXPECT_TRUE(desktop.isDraggingDesktopIcon());
+    // Real icon stays anchored while live dotted outline follows cursor!
+    EXPECT_EQ(desktop.desktopIcons()[0].x, origX);
+    EXPECT_EQ(desktop.desktopIcons()[0].y, origY);
+    MacPoint outPos = desktop.dragDesktopIconOutlinePos();
+    EXPECT_LT(outPos.h, origX - 100);
+    EXPECT_GT(outPos.v, origY + 60);
+
+    // Drop commits the new desktop icon coordinates
+    desktop.onMouseUp(origX - 140, origY + 90);
+    EXPECT_FALSE(desktop.isDraggingDesktopIcon());
+    EXPECT_EQ(desktop.desktopIcons()[0].x, outPos.h);
+    EXPECT_EQ(desktop.desktopIcons()[0].y, outPos.v);
+
+    // Special -> Clean Up Desktop (Special menu x=204..260, item 1) snaps back to grid!
+    desktop.onMouseDown(220, 10, false, false, false);
+    desktop.onMouseDown(220, 21 + 16 + 8, false, false, false);
+    desktop.onMouseUp(220, 21 + 16 + 8);
+    EXPECT_EQ(desktop.desktopIcons()[0].x, origX);
+    EXPECT_EQ(desktop.desktopIcons()[0].y, origY);
+}
+
+TEST_F(DesktopOS755Fixture, MonitorsAndSoundAlertVolumeSliderClassicSoundsAndConfigRoundTrip) {
+    MacAudio audio;
+    tb.setAudio(&audio);
+    int beepCount = 0;
+    desktop.onBeep = [&]() { beepCount++; };
+
+    // Open Control Panels (Apple menu item 9) & switch to Tab 1 (Monitors & Sound)
+    desktop.onMouseDown(16, 10, false, false, false);
+    int cpY = 21 + 7 * 16 + 2 * 9 + 8;
+    desktop.onMouseDown(24, cpY, false, false, false);
+    desktop.onMouseUp(24, cpY);
+    const DeskWindow* cp = desktop.activeWindow();
+    ASSERT_NE(cp, nullptr);
+    ASSERT_EQ(cp->kind, DeskWinKind::ControlPanel);
+
+    desktop.onMouseDown(cp->rect.left + 150, cp->rect.top + 12, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 150, cp->rect.top + 12);
+    EXPECT_EQ(desktop.controlPanelTab(), 1);
+
+    // Click Alert Volume slider at tick 3 (lx = 108 + (3 * 164) / 7 = 178, ly = 188)
+    desktop.onMouseDown(cp->rect.left + 178, cp->rect.top + 188, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 178, cp->rect.top + 188);
+    EXPECT_EQ(desktop.alertVolume(), 3);
+    EXPECT_NEAR(audio.volume(), 3.0f / 7.0f, 0.02f);
+
+    // Click tick 7 (lx = 272)
+    desktop.onMouseDown(cp->rect.left + 272, cp->rect.top + 188, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 272, cp->rect.top + 188);
+    EXPECT_EQ(desktop.alertVolume(), 7);
+    EXPECT_NEAR(audio.volume(), 1.0f, 0.02f);
+
+    // Click Quack (lx=260, ly=213), Wild Eep (lx=60, ly=235), Droplet (lx=160, ly=235), Simple Beep (lx=60, ly=213)
+    int beepsBefore = beepCount;
+    desktop.onMouseDown(cp->rect.left + 260, cp->rect.top + 213, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 260, cp->rect.top + 213);
+    EXPECT_EQ(desktop.alertSound(), "quack");
+
+    desktop.onMouseDown(cp->rect.left + 60, cp->rect.top + 235, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 60, cp->rect.top + 235);
+    EXPECT_EQ(desktop.alertSound(), "wild_eep");
+
+    desktop.onMouseDown(cp->rect.left + 160, cp->rect.top + 235, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 160, cp->rect.top + 235);
+    EXPECT_EQ(desktop.alertSound(), "droplet");
+
+    desktop.onMouseDown(cp->rect.left + 60, cp->rect.top + 213, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 60, cp->rect.top + 213);
+    EXPECT_EQ(desktop.alertSound(), "simple_beep");
+    EXPECT_GE(beepCount, beepsBefore + 4);
+
+    // Verify MacAudio actually synthesized non-zero alert tone PCM!
+    float pcm[512] = {};
+    audio.mixSamples(pcm, 512);
+    float peak = 0.0f;
+    for (float s : pcm) peak = std::max(peak, std::fabs(s));
+    EXPECT_GT(peak, 0.01f);
+
+    // Verify EmulatorConfig persistence for alert_volume & alert_sound
+    EmulatorConfig cfg;
+    cfg.alertVolume = 4;
+    cfg.alertSound = "droplet";
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("alert_volume = 4"), std::string::npos);
+    EXPECT_NE(ini.find("alert_sound = droplet"), std::string::npos);
+    EmulatorConfig loaded;
+    ASSERT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.alertVolume, 4);
+    EXPECT_EQ(loaded.alertSound, "droplet");
+
+    tb.setAudio(nullptr);
+}
+
+TEST_F(DesktopOS755Fixture, EmbeddedMacWebReloadButtonAndKeyboardShortcuts) {
+    // Open embedded MacWeb 7.5 (OS) via Control Strip 'Web' button
+    int sh = qd.screenHeight();
+    desktop.onMouseDown(4 + 3 * 48 + 16, sh - 15, false, false, false);
+    desktop.onMouseUp(4 + 3 * 48 + 16, sh - 15);
+    const DeskWindow* wb = desktop.activeWindow();
+    ASSERT_NE(wb, nullptr);
+    ASSERT_EQ(wb->kind, DeskWinKind::WebBrowser);
+
+    // Navigate to about:jstest, scroll down, then click the new Reload toolbar button (lx=60, ly=11)
+    tb.webEngine().navigate("about:jstest");
+    tb.webEngine().scrollBy(40);
+    desktop.render();
+
+    desktop.onMouseDown(wb->rect.left + 60, wb->rect.top + 11, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 60, wb->rect.top + 11);
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:jstest");
+    EXPECT_NE(desktop.statusText().find("Reloading"), std::string::npos);
+
+    // Verify Cmd+R shortcut triggers reload cleanly
+    tb.webEngine().navigate("about:home");
+    desktop.onKeyDown('r', 0, false, true);
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:home");
+    EXPECT_NE(desktop.statusText().find("Reloading"), std::string::npos);
+
+    // Verify F5 (Mac ADB keycode 0x60) triggers reload cleanly
+    tb.webEngine().navigate("about:jstest");
+    desktop.onKeyDown(0, 0x60, false, false);
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:jstest");
+    EXPECT_NE(desktop.statusText().find("Reloading"), std::string::npos);
 }
 
 } // namespace

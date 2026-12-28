@@ -85,6 +85,15 @@ bool EmulatorConfig::parseString(const std::string& content) {
         if (section == "audio" || section.empty()) {
             if (key == "muted") muteAudio = parseBool(val, muteAudio);
             else if (key == "volume") volume = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 1.0f);
+            else if (key == "alert_volume") alertVolume = std::clamp(std::atoi(val.c_str()), 0, 7);
+            else if (key == "alert_sound") {
+                std::string s = toLowerStr(val);
+                if (s == "simple beep" || s == "simple_beep" || s == "beep") alertSound = "simple_beep";
+                else if (s == "sosumi") alertSound = "sosumi";
+                else if (s == "quack") alertSound = "quack";
+                else if (s == "wild eep" || s == "wild_eep") alertSound = "wild_eep";
+                else if (s == "droplet") alertSound = "droplet";
+            }
         }
         if (section == "boot" || section.empty()) {
             if (key == "fast_boot") fastBoot = parseBool(val, fastBoot);
@@ -104,6 +113,10 @@ std::string EmulatorConfig::serialize() const {
     std::snprintf(volBuf, sizeof(volBuf), "%.2f", std::clamp(volume, 0.0f, 1.0f));
 
     std::string normArch = (cpuArch == "ppc" || cpuArch == "68k") ? cpuArch : "auto";
+
+    std::string normSound = (alertSound == "simple_beep" || alertSound == "sosumi" ||
+                             alertSound == "quack" || alertSound == "wild_eep" ||
+                             alertSound == "droplet") ? alertSound : "sosumi";
 
     std::ostringstream oss;
     oss << "# ClassicMac Configuration (classicmac.ini)\n"
@@ -127,7 +140,9 @@ std::string EmulatorConfig::serialize() const {
         << "cpu_arch = " << normArch << "\n\n"
         << "[audio]\n"
         << "muted = " << (muteAudio ? "true" : "false") << "\n"
-        << "volume = " << volBuf << "\n\n"
+        << "volume = " << volBuf << "\n"
+        << "alert_volume = " << std::clamp(alertVolume, 0, 7) << "\n"
+        << "alert_sound = " << normSound << "\n\n"
         << "[boot]\n"
         << "fast_boot = " << (fastBoot ? "true" : "false") << "\n\n"
         << "[storage]\n"

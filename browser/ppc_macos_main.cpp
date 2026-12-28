@@ -37,13 +37,15 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <vector>
 
 enum {
     kMenuFile      = 128,
     kMenuEdit      = 129,
     kMenuGo        = 130,
     kMenuBookmarks = 131,
-    kMenuDebug     = 132
+    kMenuHistory   = 132,
+    kMenuDebug     = 133
 };
 
 static void copyStrToPStr(const std::string& s, Str255 out) {
@@ -59,12 +61,27 @@ static void addMenuStr(MenuHandle m, const char* items) {
     AppendMenu(m, ps);
 }
 
-static void setupClassicMenus() {
-    Str255 tFile, tEdit, tGo, tBook, tDebug;
+static std::string sanitizeMenuLabel(const std::string& raw) {
+    std::string out;
+    out.reserve(std::min<size_t>(raw.size(), 52));
+    for (char ch : raw) {
+        if (out.size() >= 52) break;
+        if (ch == ';' || ch == '(' || ch == '^' || ch == '!' || ch == '<' || ch == '/') {
+            out.push_back(' ');
+        } else if (static_cast<unsigned char>(ch) >= 32 && static_cast<unsigned char>(ch) < 127) {
+            out.push_back(ch);
+        }
+    }
+    return out.empty() ? std::string("Page") : out;
+}
+
+static MenuHandle setupClassicMenus() {
+    Str255 tFile, tEdit, tGo, tBook, tHist, tDebug;
     copyStrToPStr("File",      tFile);
     copyStrToPStr("Edit",      tEdit);
     copyStrToPStr("Go",        tGo);
     copyStrToPStr("Bookmarks", tBook);
+    copyStrToPStr("History",   tHist);
     copyStrToPStr("Debug",     tDebug);
 
     MenuHandle mFile = NewMenu(kMenuFile, tFile);
@@ -72,7 +89,7 @@ static void setupClassicMenus() {
     InsertMenu(mFile, 0);
 
     MenuHandle mEdit = NewMenu(kMenuEdit, tEdit);
-    addMenuStr(mEdit, "Cut/X;Copy/C;Paste/V;Select All/A");
+    addMenuStr(mEdit, "Cut/X;Copy/C;Paste/V;Select All/A;(-;Find.../F;Find Again/G;Find Previous");
     InsertMenu(mEdit, 0);
 
     MenuHandle mGo = NewMenu(kMenuGo, tGo);
@@ -83,11 +100,15 @@ static void setupClassicMenus() {
     addMenuStr(mBook, "Macintosh Repository;Wikipedia (Macintosh);Hacker News;Google Search;(-;QuickJS Demo");
     InsertMenu(mBook, 0);
 
+    MenuHandle mHistory = NewMenu(kMenuHistory, tHist);
+    InsertMenu(mHistory, 0);
+
     MenuHandle mDebug = NewMenu(kMenuDebug, tDebug);
     addMenuStr(mDebug, "DevTools Console (about:console)/K;Toggle JavaScript;Clear Console");
     InsertMenu(mDebug, 0);
 
     DrawMenuBar();
+    return mHistory;
 }
 
 // Blit our software QuickDraw 24-bit RGB framebuffer into a native 32-bit ARGB GWorld
@@ -135,7 +156,7 @@ int main() {
     TEInit();
     InitDialogs(nullptr);
     InitCursor();
-    setupClassicMenus();
+    MenuHandle mHistory = setupClassicMenus();
 
     // Offscreen MacWeb rendering engine (Hi-Res 1024x684 backing store for smooth resizing)
     mac::Memory emuMem;
@@ -188,8 +209,39 @@ int main() {
     TESetText(initUrl.data(), static_cast<long>(initUrl.size()), teUrl);
     bool urlActive = false;
 
-    const short pageTop = 56;
+    bool findOpen = false;
+    bool findActive = false;
+    Rect rFind = {59, 42, 73, 240};
+    Rect rFindPrev = {57, 246, 75, 270};
+    Rect rFindNext = {57, 274, 75, 298};
+    Rect rFindClose = {57, static_cast<short>(winW - 28), 75, static_cast<short>(winW - 8)};
+    TEHandle teFind = TENew(&rFind, &rFind);
+
+    std::vector<std::string> visitedHistory;
+    auto recordHistory = [&]() {
+        const std::string& cur = web.currentUrl();
+        if (cur.empty()) return;
+        if (!visitedHistory.empty() && visitedHistory.back() == cur) return;
+        if (visitedHistory.size() >= 16) {
+            visitedHistory.erase(visitedHistory.begin());
+            if (mHistory) DeleteMenuItem(mHistory, 1);
+        }
+        visitedHistory.push_back(cur);
+        if (mHistory) {
+            std::string titleStr = web.pageTitle();
+            std::string label = (!titleStr.empty() && titleStr != cur)
+                ? (titleStr + " - " + cur) : cur;
+            Str255 ps;
+            copyStrToPStr(sanitizeMenuLabel(label), ps);
+            AppendMenu(mHistory, ps);
+        }
+    };
+    recordHistory();
+
+    const short basePageTop = 56;
+    const short findBarH = 24;
     const short statusH = 18;
+    short pageTop = basePageTop;
     short pageH = static_cast<short>(winH - pageTop - statusH);
     Rect pageDst = {pageTop, 0, static_cast<short>(pageTop + pageH), winW};
     GWorldPtr pageGw = nullptr;
@@ -203,10 +255,8 @@ int main() {
     };
     recreateGWorld();
 
-    auto applyWindowSize = [&](short newW, short newH) {
-        winW = static_cast<short>(std::clamp<int>(newW, 380, emuQd.screenWidth()));
-        winH = static_cast<short>(std::clamp<int>(newH, 240, emuQd.screenHeight()));
-        SizeWindow(win, winW, winH, true);
+    auto updateLayout = [&]() {
+        pageTop = findOpen ? static_cast<short>(basePageTop + findBarH) : basePageTop;
         pageH = static_cast<short>(std::max<int>(80, winH - pageTop - statusH));
         pageDst = {pageTop, 0, static_cast<short>(pageTop + pageH), winW};
         MoveControl(cGo, static_cast<short>(winW - 56), 32);
@@ -214,14 +264,60 @@ int main() {
         rUrl = {34, 42, 48, static_cast<short>(winW - 64)};
         (*teUrl)->destRect = rUrl;
         (*teUrl)->viewRect = rUrl;
+        short findRight = static_cast<short>(std::clamp<int>(winW - 180, 140, 280));
+        rFind = {59, 42, 73, findRight};
+        (*teFind)->destRect = rFind;
+        (*teFind)->viewRect = rFind;
+        rFindPrev  = {57, static_cast<short>(findRight + 6), 75, static_cast<short>(findRight + 30)};
+        rFindNext  = {57, static_cast<short>(findRight + 34), 75, static_cast<short>(findRight + 58)};
+        rFindClose = {57, static_cast<short>(winW - 28), 75, static_cast<short>(winW - 8)};
         recreateGWorld();
         InvalRect(&win->portRect);
+    };
+
+    auto applyWindowSize = [&](short newW, short newH) {
+        winW = static_cast<short>(std::clamp<int>(newW, 380, emuQd.screenWidth()));
+        winH = static_cast<short>(std::clamp<int>(newH, 240, emuQd.screenHeight()));
+        SizeWindow(win, winW, winH, true);
+        updateLayout();
     };
 
     auto syncUrlBar = [&]() {
         const std::string& u = web.currentUrl();
         TESetText(u.data(), static_cast<long>(u.size()), teUrl);
+        recordHistory();
         InvalRect(&rUrl);
+    };
+
+    auto getFindText = [&]() -> std::string {
+        Handle h = TEGetText(teFind);
+        if (!h || !*h || (*teFind)->teLength <= 0) return {};
+        return std::string(*h, static_cast<size_t>((*teFind)->teLength));
+    };
+
+    auto openFindBar = [&]() {
+        web.blurFocusedInput();
+        TEDeactivate(teUrl);
+        urlActive = false;
+        if (!findOpen) {
+            findOpen = true;
+            updateLayout();
+        }
+        TEActivate(teFind);
+        TESetSelect(0, (*teFind)->teLength, teFind);
+        findActive = true;
+        std::string q = getFindText();
+        if (!q.empty()) web.findInPage(q);
+    };
+
+    auto closeFindBar = [&]() {
+        TEDeactivate(teFind);
+        findActive = false;
+        web.clearFind();
+        if (findOpen) {
+            findOpen = false;
+            updateLayout();
+        }
     };
 
     bool running = true;
@@ -235,6 +331,8 @@ int main() {
         if (menuId == kMenuFile) {
             if (item == 1) {
                 web.blurFocusedInput();
+                TEDeactivate(teFind);
+                findActive = false;
                 TEActivate(teUrl);
                 TESetSelect(0, (*teUrl)->teLength, teUrl);
                 urlActive = true;
@@ -244,7 +342,20 @@ int main() {
                 running = false;
             }
         } else if (menuId == kMenuEdit) {
-            if (urlActive) {
+            if (item == 6) {
+                openFindBar();
+            } else if (item == 7) {
+                if (web.findMatchCount() > 0) web.findNext();
+                else openFindBar();
+            } else if (item == 8) {
+                if (web.findMatchCount() > 0) web.findPrev();
+                else openFindBar();
+            } else if (findActive) {
+                if (item == 1) { TECut(teFind); web.findInPage(getFindText()); }
+                else if (item == 2) TECopy(teFind);
+                else if (item == 3) { TEPaste(teFind); web.findInPage(getFindText()); }
+                else if (item == 4) TESetSelect(0, (*teFind)->teLength, teFind);
+            } else if (urlActive) {
                 if (item == 1) TECut(teUrl);
                 else if (item == 2) TECopy(teUrl);
                 else if (item == 3) TEPaste(teUrl);
@@ -279,6 +390,11 @@ int main() {
             else if (item == 3) { web.navigate("https://news.ycombinator.com/", true); syncUrlBar(); }
             else if (item == 4) { web.navigate("https://www.google.ca/", true); syncUrlBar(); }
             else if (item == 6) { web.navigate("about:jstest", true); syncUrlBar(); }
+        } else if (menuId == kMenuHistory) {
+            if (item >= 1 && static_cast<size_t>(item) <= visitedHistory.size()) {
+                web.navigate(visitedHistory[static_cast<size_t>(item - 1)], true);
+                syncUrlBar();
+            }
         } else if (menuId == kMenuDebug) {
             if (item == 1) {
                 web.navigate("about:console", true);
@@ -309,6 +425,41 @@ int main() {
         Rect urlFrame = {31, 39, 51, static_cast<short>(winW - 61)};
         FrameRect(&urlFrame);
         TEUpdate(&rUrl, teUrl);
+
+        if (findOpen) {
+            MoveTo(0, 54);
+            LineTo(winW, 54);
+            MoveTo(8, 70);
+            Str255 flbl;
+            copyStrToPStr("Find:", flbl);
+            DrawString(flbl);
+            Rect findFrame = {56, 39, 76, static_cast<short>(rFind.right + 3)};
+            FrameRect(&findFrame);
+            TEUpdate(&rFind, teFind);
+
+            auto drawBtn = [&](const Rect& r, const char* text) {
+                FrameRect(&r);
+                MoveTo(static_cast<short>(r.left + 8), static_cast<short>(r.bottom - 5));
+                Str255 ps;
+                copyStrToPStr(text, ps);
+                DrawString(ps);
+            };
+            drawBtn(rFindPrev, "<");
+            drawBtn(rFindNext, ">");
+            drawBtn(rFindClose, "X");
+
+            int cnt = web.findMatchCount();
+            std::string q = getFindText();
+            std::string stat;
+            if (cnt > 0) stat = std::to_string(web.findCurrentIndex() + 1) + "/" + std::to_string(cnt);
+            else if (!q.empty()) stat = "No matches";
+            if (!stat.empty()) {
+                MoveTo(static_cast<short>(rFindNext.right + 8), 70);
+                Str255 sps;
+                copyStrToPStr(stat, sps);
+                DrawString(sps);
+            }
+        }
 
         // Render HTML page into software QuickDraw buffer & CopyBits to window
         emuQd.resetClip();
@@ -391,13 +542,34 @@ int main() {
                             }
                         } else if (PtInRect(localPt, &rUrl)) {
                             web.blurFocusedInput();
+                            TEDeactivate(teFind);
+                            findActive = false;
                             TEActivate(teUrl);
                             urlActive = true;
                             TEClick(localPt, false, teUrl);
                             needRedraw = true;
+                        } else if (findOpen && PtInRect(localPt, &rFind)) {
+                            web.blurFocusedInput();
+                            TEDeactivate(teUrl);
+                            urlActive = false;
+                            TEActivate(teFind);
+                            findActive = true;
+                            TEClick(localPt, false, teFind);
+                            needRedraw = true;
+                        } else if (findOpen && PtInRect(localPt, &rFindPrev)) {
+                            web.findPrev();
+                            needRedraw = true;
+                        } else if (findOpen && PtInRect(localPt, &rFindNext)) {
+                            web.findNext();
+                            needRedraw = true;
+                        } else if (findOpen && PtInRect(localPt, &rFindClose)) {
+                            closeFindBar();
+                            needRedraw = true;
                         } else if (PtInRect(localPt, &pageDst)) {
                             TEDeactivate(teUrl);
                             urlActive = false;
+                            TEDeactivate(teFind);
+                            findActive = false;
                             mac::MacRect vp = {0, 0, pageH, winW};
                             int vx = localPt.h - pageDst.left;
                             int vy = localPt.v - pageDst.top;
@@ -438,7 +610,22 @@ int main() {
                         }
                         if (ch == 'q' || ch == 'Q') { running = false; break; }
                     }
-                    if (urlActive) {
+                    if (findActive) {
+                        if (ch == '\r' || ch == '\n') {
+                            if (web.findMatchCount() > 0) {
+                                if ((ev.modifiers & shiftKey) != 0) web.findPrev();
+                                else web.findNext();
+                            } else {
+                                web.findInPage(getFindText());
+                            }
+                        } else if (ch == 27) {
+                            closeFindBar();
+                        } else {
+                            TEKey(ch, teFind);
+                            web.findInPage(getFindText());
+                        }
+                        needRedraw = true;
+                    } else if (urlActive) {
                         if (ch == '\r' || ch == '\n') {
                             Handle h = TEGetText(teUrl);
                             std::string target(*h, static_cast<size_t>((*teUrl)->teLength));
@@ -455,19 +642,22 @@ int main() {
                         }
                         needRedraw = true;
                     } else {
-                        if (ch == 30) { web.scrollBy(-36); needRedraw = true; }
+                        if (ch == 27 && findOpen) { closeFindBar(); needRedraw = true; }
+                        else if (ch == 30) { web.scrollBy(-36); needRedraw = true; }
                         else if (ch == 31) { web.scrollBy(36); needRedraw = true; }
                     }
                     break;
                 }
                 default:
                     if (urlActive) TEIdle(teUrl);
+                    else if (findActive) TEIdle(teFind);
                     break;
             }
         }
     }
 
     if (pageGw) DisposeGWorld(pageGw);
+    TEDispose(teFind);
     TEDispose(teUrl);
     DisposeWindow(win);
     return 0;

@@ -32,6 +32,9 @@ public:
     // Navigation
     void navigate(const std::string& url, bool addToHistory = true);
     void navigatePost(const std::string& url, const std::string& formBody, bool addToHistory = true);
+    void navigatePostMultipart(const std::string& url,
+                               const std::vector<std::pair<std::string, std::string>>& fields,
+                               bool addToHistory = true);
     void loadHtml(const std::string& url, const std::string& html, bool runScripts = true);
     void goBack();
     void goForward();
@@ -70,6 +73,16 @@ public:
     void clearTextSelection();
     void selectAllText();
     std::string selectedText() const;
+
+    // Interactive Find-in-Page (Ctrl+F / Cmd+F)
+    int findInPage(const std::string& query);
+    bool findNext();
+    bool findPrev();
+    void clearFind();
+    const std::string& findQuery() const { return findQuery_; }
+    int findMatchCount() const;
+    int findCurrentIndex() const { return findCurrentIdx_; }
+
     bool hasFocusedInput() const;
     void blurFocusedInput();
     std::string copyFocusedInput() const;
@@ -127,6 +140,7 @@ public:
     // State queries
     const std::string& currentUrl() const { return currentUrl_; }
     const std::string& lastPostBody() const { return lastPostBody_; }
+    const std::string& lastPostContentType() const { return lastPostContentType_; }
     const std::string& pageTitle() const { return pageTitle_; }
     const std::string& statusText() const { return statusText_; }
     bool isLoading() const { return loading_.load(); }
@@ -166,6 +180,8 @@ private:
     size_t selFocusChar_ = 0;
     int selLastContentW_ = 400;
     int selLastViewportH_ = 400;
+    std::string findQuery_;
+    int findCurrentIdx_ = -1;
     std::function<void(const std::string&)> onClipboardWrite_;
 
     struct PageJsState;
@@ -198,8 +214,10 @@ private:
     bool fetchReady_ = false;
     std::string fetchRequestedUrl_;
     std::string fetchPostBody_;
+    std::string fetchPostContentType_;
     bool fetchIsPost_ = false;
     std::string lastPostBody_;
+    std::string lastPostContentType_;
     HttpResponse fetchResult_;
     int fetchDurationMs_ = 0;
 #if !defined(MACWEB_NO_THREADS)

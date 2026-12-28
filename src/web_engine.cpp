@@ -58,9 +58,21 @@ template { display: none !important; }
 video { display: inline-block; background-color: #000000; }
 audio { display: inline-block; }
 canvas { display: inline-block; }
+iframe { display: inline-block; border: 1px solid #8c95a6; background-color: #ffffff; }
 progress, meter { display: inline-block; vertical-align: -0.15em; }
 details { display: block; }
 summary { display: block; padding-left: 16px; cursor: pointer; }
+fieldset { display: block; border: 1px solid #9aa4b4; border-radius: 4px; padding: 14px 12px 10px 12px; margin: 12px 0; }
+legend { display: block; padding: 0 6px; font-weight: bold; }
+fieldset > legend { margin-top: -22px; margin-bottom: 6px; width: fit-content; }
+mark { background-color: #fff176; color: #000000; padding: 0 2px; }
+abbr[title] { text-decoration: none; border-bottom: 1px dotted #555555; cursor: help; }
+kbd { font-family: monospace; font-size: 0.88em; background-color: #f3f4f6; border: 1px solid #aeb8c6; border-bottom-width: 2px; border-radius: 3px; padding: 1px 4px; color: #1f2328; }
+samp { font-family: monospace; font-size: 0.92em; background-color: #f6f8fa; padding: 0 3px; color: #24292f; }
+del { text-decoration: line-through; }
+ins { text-decoration: underline; }
+sup { font-size: 0.75em; vertical-align: super; line-height: 0; }
+sub { font-size: 0.75em; vertical-align: sub; line-height: 0; }
 dialog {
   display: block;
   position: fixed;
@@ -88,9 +100,21 @@ template { display: none !important; }
 video { display: inline-block; background-color: #000000; }
 audio { display: inline-block; }
 canvas { display: inline-block; }
+iframe { display: inline-block; border: 1px solid #8c95a6; background-color: #ffffff; }
 progress, meter { display: inline-block; vertical-align: -0.15em; }
 details { display: block; }
 summary { display: block; padding-left: 16px; cursor: pointer; }
+fieldset { display: block; border: 1px solid #9aa4b4; border-radius: 4px; padding: 14px 12px 10px 12px; margin: 12px 0; }
+legend { display: block; padding: 0 6px; font-weight: bold; }
+fieldset > legend { margin-top: -22px; margin-bottom: 6px; width: fit-content; }
+mark { background-color: #fff176; color: #000000; padding: 0 2px; }
+abbr[title] { text-decoration: none; border-bottom: 1px dotted #555555; cursor: help; }
+kbd { font-family: monospace; font-size: 0.88em; background-color: #f3f4f6; border: 1px solid #aeb8c6; border-bottom-width: 2px; border-radius: 3px; padding: 1px 4px; color: #1f2328; }
+samp { font-family: monospace; font-size: 0.92em; background-color: #f6f8fa; padding: 0 3px; color: #24292f; }
+del { text-decoration: line-through; }
+ins { text-decoration: underline; }
+sup { font-size: 0.75em; vertical-align: super; line-height: 0; }
+sub { font-size: 0.75em; vertical-align: sub; line-height: 0; }
 dialog {
   display: block;
   position: fixed;
@@ -293,7 +317,9 @@ struct GradStop {
 };
 
 struct LinearGrad {
+    bool isRadial = false;
     float x1 = 0, y1 = 0, x2 = 1, y2 = 0;
+    float cx = 0.5f, cy = 0.5f, r = 0.5f, fx = 0.5f, fy = 0.5f;
     bool objectBoundingBox = true;
     std::vector<GradStop> stops;
 };
@@ -308,6 +334,12 @@ struct PaintStyle {
     float fillOpacity = 1.0f;
     float strokeOpacity = 1.0f;
     bool evenOdd = false;
+    std::string clipPathId;
+    float fontSize = 14.0f;
+    std::string fontFamily;
+    bool fontBold = false;
+    bool fontItalic = false;
+    std::string textAnchor;
     bool visible = true;
 };
 
@@ -730,7 +762,8 @@ struct Edge {
 static void rasterizeSubpaths(std::vector<uint8_t>& rgba, int imgW, int imgH,
                               const std::vector<SubPath>& subs, const Mat2D& xform,
                               const RGBA& color, float opacity, bool evenOdd,
-                              const LinearGrad* grad = nullptr) {
+                              const LinearGrad* grad = nullptr,
+                              const std::vector<uint8_t>* clipMask = nullptr) {
     if (subs.empty() || opacity <= 0.001f || (color.a == 0 && !grad)) return;
     std::vector<Edge> edges;
     float minX = static_cast<float>(imgW), minY = static_cast<float>(imgH);
@@ -781,13 +814,24 @@ static void rasterizeSubpaths(std::vector<uint8_t>& rgba, int imgW, int imgH,
 
     auto sampleGrad = [&](float px, float py) -> RGBA {
         if (!grad || grad->stops.empty()) return color;
-        float gx1 = grad->objectBoundingBox ? (minX + grad->x1 * bbW) : grad->x1;
-        float gy1 = grad->objectBoundingBox ? (minY + grad->y1 * bbH) : grad->y1;
-        float gx2 = grad->objectBoundingBox ? (minX + grad->x2 * bbW) : grad->x2;
-        float gy2 = grad->objectBoundingBox ? (minY + grad->y2 * bbH) : grad->y2;
-        float vx = gx2 - gx1, vy = gy2 - gy1;
-        float len2 = vx * vx + vy * vy;
-        float t = (len2 > 1e-6f) ? ((px - gx1) * vx + (py - gy1) * vy) / len2 : 0.0f;
+        float t = 0.0f;
+        if (grad->isRadial) {
+            float gcx = grad->objectBoundingBox ? (minX + grad->cx * bbW) : grad->cx;
+            float gcy = grad->objectBoundingBox ? (minY + grad->cy * bbH) : grad->cy;
+            float grx = grad->objectBoundingBox ? (std::max(1e-3f, grad->r * bbW)) : std::max(1e-3f, grad->r);
+            float gry = grad->objectBoundingBox ? (std::max(1e-3f, grad->r * bbH)) : std::max(1e-3f, grad->r);
+            float dxn = (px - gcx) / grx;
+            float dyn = (py - gcy) / gry;
+            t = std::sqrt(dxn * dxn + dyn * dyn);
+        } else {
+            float gx1 = grad->objectBoundingBox ? (minX + grad->x1 * bbW) : grad->x1;
+            float gy1 = grad->objectBoundingBox ? (minY + grad->y1 * bbH) : grad->y1;
+            float gx2 = grad->objectBoundingBox ? (minX + grad->x2 * bbW) : grad->x2;
+            float gy2 = grad->objectBoundingBox ? (minY + grad->y2 * bbH) : grad->y2;
+            float vx = gx2 - gx1, vy = gy2 - gy1;
+            float len2 = vx * vx + vy * vy;
+            t = (len2 > 1e-6f) ? ((px - gx1) * vx + (py - gy1) * vy) / len2 : 0.0f;
+        }
         t = std::clamp(t, 0.0f, 1.0f);
         if (t <= grad->stops.front().offset) return grad->stops.front().color;
         if (t >= grad->stops.back().offset) return grad->stops.back().color;
@@ -841,11 +885,19 @@ static void rasterizeSubpaths(std::vector<uint8_t>& rgba, int imgW, int imgH,
         }
 
         uint8_t* dstRow = rgba.data() + static_cast<size_t>(py * imgW) * 4;
+        const uint8_t* maskRow = (clipMask && clipMask->size() == static_cast<size_t>(imgW) * static_cast<size_t>(imgH))
+                                     ? (clipMask->data() + static_cast<size_t>(py * imgW))
+                                     : nullptr;
         for (int px = xStart; px <= xEnd; ++px) {
             uint8_t cov = rowCov[static_cast<size_t>(px - xStart)];
             if (cov == 0) continue;
+            float maskMul = 1.0f;
+            if (maskRow) {
+                if (maskRow[px] == 0) continue;
+                maskMul = static_cast<float>(maskRow[px]) * (1.0f / 255.0f);
+            }
             RGBA c = grad ? sampleGrad(static_cast<float>(px) + 0.5f, static_cast<float>(py) + 0.5f) : color;
-            float sa = (static_cast<float>(cov) / static_cast<float>(kSS * kSS)) * (static_cast<float>(c.a) / 255.0f) * opacity;
+            float sa = (static_cast<float>(cov) / static_cast<float>(kSS * kSS)) * (static_cast<float>(c.a) / 255.0f) * opacity * maskMul;
             if (sa <= 0.001f) continue;
 
             uint8_t* dp = dstRow + static_cast<size_t>(px) * 4;
@@ -863,7 +915,8 @@ static void rasterizeSubpaths(std::vector<uint8_t>& rgba, int imgW, int imgH,
 
 static void strokeSubpaths(std::vector<uint8_t>& rgba, int imgW, int imgH,
                            const std::vector<SubPath>& subs, const Mat2D& xform,
-                           const RGBA& color, float strokeW, float opacity) {
+                           const RGBA& color, float strokeW, float opacity,
+                           const std::vector<uint8_t>* clipMask = nullptr) {
     if (subs.empty() || strokeW <= 0.0f || opacity <= 0.001f || color.a == 0) return;
     float scaleEst = std::sqrt(std::fabs(xform.a * xform.d - xform.b * xform.c));
     float halfW = std::max(0.5f, strokeW * scaleEst * 0.5f);
@@ -885,11 +938,15 @@ static void strokeSubpaths(std::vector<uint8_t>& rgba, int imgW, int imgH,
             float ny = (dx / len) * halfW;
             SubPath q;
             q.closed = true;
-            q.pts = {{ax + nx, ay + ny}, {bx + nx, by + ny}, {bx - nx, by - ny}, {ax - nx, ay - ny}};
+            q.pts.reserve(4);
+            q.pts.push_back({ax + nx, ay + ny});
+            q.pts.push_back({bx + nx, by + ny});
+            q.pts.push_back({bx - nx, by - ny});
+            q.pts.push_back({ax - nx, ay - ny});
             quads.push_back(std::move(q));
         }
     }
-    rasterizeSubpaths(rgba, imgW, imgH, quads, ident, color, opacity, false);
+    rasterizeSubpaths(rgba, imgW, imgH, quads, ident, color, opacity, false, nullptr, clipMask);
 }
 
 static std::vector<SubPath> makeRectPath(float x, float y, float w, float h, float rx, float ry) {
@@ -899,7 +956,11 @@ static std::vector<SubPath> makeRectPath(float x, float y, float w, float h, flo
     SubPath sp;
     sp.closed = true;
     if (rx < 0.1f && ry < 0.1f) {
-        sp.pts = {{x, y}, {x + w, y}, {x + w, y + h}, {x, y + h}};
+        sp.pts.reserve(4);
+        sp.pts.push_back({x, y});
+        sp.pts.push_back({x + w, y});
+        sp.pts.push_back({x + w, y + h});
+        sp.pts.push_back({x, y + h});
     } else {
         auto addArc = [&](float cx, float cy, float a0, float a1) {
             constexpr int kSteps = 8;
@@ -1083,6 +1144,17 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
         }
     }
 
+    auto extractUrlRefId = [](const std::string& val) -> std::string {
+        size_t u = toLowerASCII(val).find("url(");
+        if (u == std::string::npos) return {};
+        size_t h = val.find('#', u + 4);
+        size_t e = val.find(')', u + 4);
+        if (h == std::string::npos || e == std::string::npos || h >= e) return {};
+        std::string id = trimASCII(val.substr(h + 1, e - h - 1));
+        while (!id.empty() && (id.back() == '"' || id.back() == '\'')) id.pop_back();
+        return id;
+    };
+
     auto applyStyleProps = [&](const std::string& styleStr, PaintStyle& ps) {
         size_t i = 0;
         while (i < styleStr.size()) {
@@ -1099,6 +1171,21 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
                 else if (k == "fill-opacity") { ps.fillOpacity = std::clamp(parseSvgFloat(v, 1.0f), 0.0f, 1.0f); }
                 else if (k == "stroke-opacity") { ps.strokeOpacity = std::clamp(parseSvgFloat(v, 1.0f), 0.0f, 1.0f); }
                 else if (k == "fill-rule") { ps.evenOdd = (toLowerASCII(v) == "evenodd"); }
+                else if (k == "clip-path") {
+                    std::string cid = extractUrlRefId(v);
+                    if (!cid.empty()) ps.clipPathId = cid;
+                }
+                else if (k == "font-size") { ps.fontSize = std::max(4.0f, parseSvgFloat(v, ps.fontSize)); }
+                else if (k == "font-family") { ps.fontFamily = v; }
+                else if (k == "font-weight") {
+                    std::string lv = toLowerASCII(v);
+                    ps.fontBold = (lv == "bold" || lv == "bolder" || std::atoi(lv.c_str()) >= 600);
+                }
+                else if (k == "font-style") {
+                    std::string lv = toLowerASCII(v);
+                    ps.fontItalic = (lv == "italic" || lv == "oblique");
+                }
+                else if (k == "text-anchor") { ps.textAnchor = toLowerASCII(v); }
                 else if (k == "display" && toLowerASCII(v) == "none") { ps.visible = false; }
                 else if (k == "visibility" && toLowerASCII(v) == "hidden") { ps.visible = false; }
             }
@@ -1124,8 +1211,62 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
         if (a.has("fill-opacity")) ps.fillOpacity = std::clamp(parseSvgFloat(a.get("fill-opacity"), 1.0f), 0.0f, 1.0f);
         if (a.has("stroke-opacity")) ps.strokeOpacity = std::clamp(parseSvgFloat(a.get("stroke-opacity"), 1.0f), 0.0f, 1.0f);
         if (a.has("fill-rule")) ps.evenOdd = (toLowerASCII(a.get("fill-rule")) == "evenodd");
+        if (a.has("clip-path")) {
+            std::string cid = extractUrlRefId(a.get("clip-path"));
+            if (!cid.empty()) ps.clipPathId = cid;
+        }
+        if (a.has("font-size")) ps.fontSize = std::max(4.0f, parseSvgFloat(a.get("font-size"), ps.fontSize));
+        if (a.has("font-family")) ps.fontFamily = a.get("font-family");
+        if (a.has("font-weight")) {
+            std::string lv = toLowerASCII(a.get("font-weight"));
+            ps.fontBold = (lv == "bold" || lv == "bolder" || std::atoi(lv.c_str()) >= 600);
+        }
+        if (a.has("font-style")) {
+            std::string lv = toLowerASCII(a.get("font-style"));
+            ps.fontItalic = (lv == "italic" || lv == "oblique");
+        }
+        if (a.has("text-anchor")) ps.textAnchor = toLowerASCII(a.get("text-anchor"));
         if (toLowerASCII(a.get("display")) == "none" || toLowerASCII(a.get("visibility")) == "hidden") ps.visible = false;
         if (a.has("style")) applyStyleProps(a.get("style"), ps);
+    };
+
+    auto buildShapeSubpaths = [&](const std::string& shapeTag, const SvgAttrMap& a) -> std::vector<SubPath> {
+        if (shapeTag == "path") return parsePathData(a.get("d"));
+        if (shapeTag == "rect") {
+            float x = parseSvgLength(a.get("x"), vbW, 0.0f);
+            float y = parseSvgLength(a.get("y"), vbH, 0.0f);
+            float rw = parseSvgLength(a.get("width"), vbW, 0.0f);
+            float rh = parseSvgLength(a.get("height"), vbH, 0.0f);
+            float rx = a.has("rx") ? parseSvgLength(a.get("rx"), vbW, 0.0f)
+                                   : (a.has("ry") ? parseSvgLength(a.get("ry"), vbH, 0.0f) : 0.0f);
+            float ry = a.has("ry") ? parseSvgLength(a.get("ry"), vbH, 0.0f) : rx;
+            return makeRectPath(x, y, rw, rh, rx, ry);
+        }
+        if (shapeTag == "circle") {
+            float cx = parseSvgLength(a.get("cx"), vbW, 0.0f);
+            float cy = parseSvgLength(a.get("cy"), vbH, 0.0f);
+            float r  = parseSvgLength(a.get("r"), std::min(vbW, vbH), 0.0f);
+            return makeEllipsePath(cx, cy, r, r);
+        }
+        if (shapeTag == "ellipse") {
+            float cx = parseSvgLength(a.get("cx"), vbW, 0.0f);
+            float cy = parseSvgLength(a.get("cy"), vbH, 0.0f);
+            float rx = parseSvgLength(a.get("rx"), vbW, 0.0f);
+            float ry = parseSvgLength(a.get("ry"), vbH, 0.0f);
+            return makeEllipsePath(cx, cy, rx, ry);
+        }
+        if (shapeTag == "polygon") return parsePointsAttr(a.get("points"), true);
+        if (shapeTag == "polyline") return parsePointsAttr(a.get("points"), false);
+        if (shapeTag == "line") {
+            SubPath sp;
+            sp.closed = false;
+            sp.pts = {
+                {parseSvgLength(a.get("x1"), vbW, 0.0f), parseSvgLength(a.get("y1"), vbH, 0.0f)},
+                {parseSvgLength(a.get("x2"), vbW, 0.0f), parseSvgLength(a.get("y2"), vbH, 0.0f)}
+            };
+            return {std::move(sp)};
+        }
+        return {};
     };
 
     // Walk XML tokens linearly with a stack of (Mat2D, PaintStyle, inDefs/skipDepth)
@@ -1148,7 +1289,31 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
 
     std::unordered_map<std::string, LinearGrad> gradients;
     std::string activeGradId;
-    std::unordered_map<std::string, std::string> defElements; // id -> tag snippet for <use>
+    struct DefShape {
+        std::string tag;
+        std::string rawTag;
+    };
+    std::unordered_map<std::string, DefShape> defElements; // id -> tag + attrs for <use>
+    std::unordered_map<std::string, std::vector<std::pair<std::vector<SubPath>, Mat2D>>> clipPathShapes;
+    std::unordered_map<std::string, std::vector<uint8_t>> clipPathMasks;
+    std::string activeClipPathId;
+
+    auto resolveClipMask = [&](const std::string& cid) -> const std::vector<uint8_t>* {
+        if (cid.empty()) return nullptr;
+        auto mit = clipPathMasks.find(cid);
+        if (mit != clipPathMasks.end()) return &mit->second;
+        auto sit = clipPathShapes.find(cid);
+        if (sit == clipPathShapes.end() || sit->second.empty()) return nullptr;
+        std::vector<uint8_t> tmpRgba(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0);
+        RGBA white{255, 255, 255, 255, false, false, false, {}};
+        for (const auto& entry : sit->second) {
+            rasterizeSubpaths(tmpRgba, w, h, entry.first, entry.second, white, 1.0f, false);
+        }
+        std::vector<uint8_t> mask(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+        for (size_t i = 0; i < mask.size(); ++i) mask[i] = tmpRgba[i * 4 + 3];
+        auto inserted = clipPathMasks.emplace(cid, std::move(mask));
+        return &inserted.first->second;
+    };
 
     size_t pos = 0;
     while (pos < svgSrc.size()) {
@@ -1172,7 +1337,8 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
         if (rawTag.empty()) continue;
         if (rawTag[0] == '/') {
             std::string closeName = toLowerASCII(trimASCII(rawTag.substr(1)));
-            if (closeName == "lineargradient") activeGradId.clear();
+            if (closeName == "lineargradient" || closeName == "radialgradient") activeGradId.clear();
+            if (closeName == "clippath") activeClipPathId.clear();
             if (stack.size() > 1) {
                 for (int si = static_cast<int>(stack.size()) - 1; si >= 1; --si) {
                     if (stack[si].tag == closeName) {
@@ -1194,22 +1360,50 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
 
         SvgAttrMap attrs = parseTagAttrs(rawTag);
         if (attrs.has("id")) {
-            defElements[attrs.get("id")] = rawTag;
+            defElements[attrs.get("id")] = {tag, rawTag};
         }
 
-        if (tag == "lineargradient") {
+        if (tag == "lineargradient" || tag == "radialgradient") {
             activeGradId = attrs.get("id");
             if (!activeGradId.empty()) {
                 LinearGrad g;
+                g.isRadial = (tag == "radialgradient");
                 g.objectBoundingBox = (toLowerASCII(attrs.get("gradientunits")) != "userspaceonuse");
                 float refW = g.objectBoundingBox ? 1.0f : vbW;
                 float refH = g.objectBoundingBox ? 1.0f : vbH;
-                g.x1 = parseSvgLength(attrs.get("x1"), refW, 0.0f);
-                g.y1 = parseSvgLength(attrs.get("y1"), refH, 0.0f);
-                g.x2 = parseSvgLength(attrs.get("x2"), refW, refW);
-                g.y2 = parseSvgLength(attrs.get("y2"), refH, 0.0f);
+                if (g.isRadial) {
+                    g.cx = parseSvgLength(attrs.get("cx"), refW, refW * 0.5f);
+                    g.cy = parseSvgLength(attrs.get("cy"), refH, refH * 0.5f);
+                    g.r  = parseSvgLength(attrs.get("r"),  std::min(refW, refH), std::min(refW, refH) * 0.5f);
+                    g.fx = attrs.has("fx") ? parseSvgLength(attrs.get("fx"), refW, g.cx) : g.cx;
+                    g.fy = attrs.has("fy") ? parseSvgLength(attrs.get("fy"), refH, g.cy) : g.cy;
+                    if (!g.objectBoundingBox) {
+                        float tcx, tcy;
+                        rootMat.apply(g.cx, g.cy, tcx, tcy);
+                        g.cx = tcx; g.cy = tcy;
+                        g.r *= s;
+                    }
+                } else {
+                    g.x1 = parseSvgLength(attrs.get("x1"), refW, 0.0f);
+                    g.y1 = parseSvgLength(attrs.get("y1"), refH, 0.0f);
+                    g.x2 = parseSvgLength(attrs.get("x2"), refW, refW);
+                    g.y2 = parseSvgLength(attrs.get("y2"), refH, 0.0f);
+                    if (!g.objectBoundingBox) {
+                        float tx1, ty1, tx2, ty2;
+                        rootMat.apply(g.x1, g.y1, tx1, ty1);
+                        rootMat.apply(g.x2, g.y2, tx2, ty2);
+                        g.x1 = tx1; g.y1 = ty1; g.x2 = tx2; g.y2 = ty2;
+                    }
+                }
                 gradients[activeGradId] = std::move(g);
             }
+            if (!selfClosing) {
+                stack.push_back({tag, stack.back().mat, stack.back().style, true});
+            }
+            continue;
+        }
+        if (tag == "clippath") {
+            activeClipPathId = attrs.get("id");
             if (!selfClosing) {
                 stack.push_back({tag, stack.back().mat, stack.back().style, true});
             }
@@ -1250,48 +1444,91 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
         PaintStyle localStyle = parent.style;
         applyAttrsToStyle(attrs, localStyle);
 
+        // Collect child shapes inside <clipPath id="...">
+        if (!activeClipPathId.empty()) {
+            auto cpaths = buildShapeSubpaths(tag, attrs);
+            if (!cpaths.empty()) {
+                clipPathShapes[activeClipPathId].push_back({std::move(cpaths), localMat});
+            }
+            if (!selfClosing) {
+                stack.push_back({tag, localMat, localStyle, true});
+            }
+            continue;
+        }
+
         bool skip = parent.skipRender || !localStyle.visible ||
                     tag == "defs" || tag == "clippath" || tag == "mask" ||
                     tag == "style" || tag == "title" || tag == "desc" ||
                     tag == "metadata" || tag == "symbol" || tag == "filter" || tag == "radialgradient";
 
+        if (!skip && tag == "text" && !selfClosing) {
+            // Render SVG <text> (and inner <tspan> text) into out.rgba!
+            std::string lowRest = toLowerASCII(svgSrc.substr(pos));
+            size_t closeRel = lowRest.find("</text>");
+            if (closeRel != std::string::npos) {
+                std::string inner = svgSrc.substr(pos, closeRel);
+                pos += closeRel + 7;
+                // Strip inner XML tags (e.g. <tspan>) leaving clean text
+                std::string txt;
+                txt.reserve(inner.size());
+                bool inTag = false;
+                for (char ch : inner) {
+                    if (ch == '<') inTag = true;
+                    else if (ch == '>') inTag = false;
+                    else if (!inTag) txt.push_back(ch);
+                }
+                txt = trimASCII(decodeHtmlEntitiesSimple(txt));
+                if (!txt.empty() && !localStyle.fill.none) {
+                    float tx = parseSvgLength(attrs.get("x"), vbW, 0.0f);
+                    float ty = parseSvgLength(attrs.get("y"), vbH, 0.0f);
+                    float px = 0.0f, py = 0.0f;
+                    localMat.apply(tx, ty, px, py);
+                    float scaleEst = std::sqrt(std::fabs(localMat.a * localMat.d - localMat.b * localMat.c));
+                    TTFontSpec fspec;
+                    fspec.family = localStyle.fontFamily.empty()
+                                       ? TTFontFamily::Sans
+                                       : TrueTypeFonts::matchCssFamily(localStyle.fontFamily);
+                    fspec.sizePx = std::clamp(localStyle.fontSize * scaleEst, 6.0f, 128.0f);
+                    fspec.bold = localStyle.fontBold;
+                    fspec.italic = localStyle.fontItalic;
+                    float tw = TrueTypeFonts::instance().measureText(fspec, txt);
+                    if (localStyle.textAnchor == "middle") px -= tw * 0.5f;
+                    else if (localStyle.textAnchor == "end") px -= tw;
+                    uint8_t effA = static_cast<uint8_t>(std::clamp(
+                        static_cast<int>(std::lround(localStyle.fill.a * localStyle.opacity * localStyle.fillOpacity)), 0, 255));
+                    const std::vector<uint8_t>* cmask = resolveClipMask(localStyle.clipPathId);
+                    if (cmask) {
+                        std::vector<uint8_t> tmpTxt(out.rgba.size(), 0);
+                        TrueTypeFonts::instance().drawTextToRgba(tmpTxt.data(), w, h, fspec, txt.data(), txt.size(),
+                                                                 px, py, {localStyle.fill.r, localStyle.fill.g, localStyle.fill.b}, effA);
+                        for (size_t i = 0; i < cmask->size(); ++i) {
+                            uint8_t ta = tmpTxt[i * 4 + 3];
+                            uint8_t ma = (*cmask)[i];
+                            if (ta == 0 || ma == 0) continue;
+                            float sa = (ta / 255.0f) * (ma / 255.0f);
+                            uint8_t* dp = out.rgba.data() + i * 4;
+                            float da = dp[3] / 255.0f;
+                            float outA = sa + da * (1.0f - sa);
+                            if (outA > 1e-4f) {
+                                dp[0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((tmpTxt[i * 4 + 0] * sa + dp[0] * da * (1.0f - sa)) / outA)), 0, 255));
+                                dp[1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((tmpTxt[i * 4 + 1] * sa + dp[1] * da * (1.0f - sa)) / outA)), 0, 255));
+                                dp[2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((tmpTxt[i * 4 + 2] * sa + dp[2] * da * (1.0f - sa)) / outA)), 0, 255));
+                                dp[3] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(outA * 255.0f)), 0, 255));
+                            }
+                        }
+                    } else {
+                        TrueTypeFonts::instance().drawTextToRgba(out.rgba.data(), w, h, fspec, txt.data(), txt.size(),
+                                                                 px, py, {localStyle.fill.r, localStyle.fill.g, localStyle.fill.b}, effA);
+                    }
+                }
+                continue;
+            }
+        }
+
         if (!skip) {
-            std::vector<SubPath> shapePaths;
-            if (tag == "path") {
-                shapePaths = parsePathData(attrs.get("d"));
-            } else if (tag == "rect") {
-                float x = parseSvgLength(attrs.get("x"), vbW, 0.0f);
-                float y = parseSvgLength(attrs.get("y"), vbH, 0.0f);
-                float rw = parseSvgLength(attrs.get("width"), vbW, 0.0f);
-                float rh = parseSvgLength(attrs.get("height"), vbH, 0.0f);
-                float rx = attrs.has("rx") ? parseSvgLength(attrs.get("rx"), vbW, 0.0f)
-                                           : (attrs.has("ry") ? parseSvgLength(attrs.get("ry"), vbH, 0.0f) : 0.0f);
-                float ry = attrs.has("ry") ? parseSvgLength(attrs.get("ry"), vbH, 0.0f) : rx;
-                shapePaths = makeRectPath(x, y, rw, rh, rx, ry);
-            } else if (tag == "circle") {
-                float cx = parseSvgLength(attrs.get("cx"), vbW, 0.0f);
-                float cy = parseSvgLength(attrs.get("cy"), vbH, 0.0f);
-                float r  = parseSvgLength(attrs.get("r"), std::min(vbW, vbH), 0.0f);
-                shapePaths = makeEllipsePath(cx, cy, r, r);
-            } else if (tag == "ellipse") {
-                float cx = parseSvgLength(attrs.get("cx"), vbW, 0.0f);
-                float cy = parseSvgLength(attrs.get("cy"), vbH, 0.0f);
-                float rx = parseSvgLength(attrs.get("rx"), vbW, 0.0f);
-                float ry = parseSvgLength(attrs.get("ry"), vbH, 0.0f);
-                shapePaths = makeEllipsePath(cx, cy, rx, ry);
-            } else if (tag == "polygon") {
-                shapePaths = parsePointsAttr(attrs.get("points"), true);
-            } else if (tag == "polyline") {
-                shapePaths = parsePointsAttr(attrs.get("points"), false);
-            } else if (tag == "line") {
-                SubPath sp;
-                sp.closed = false;
-                sp.pts = {
-                    {parseSvgLength(attrs.get("x1"), vbW, 0.0f), parseSvgLength(attrs.get("y1"), vbH, 0.0f)},
-                    {parseSvgLength(attrs.get("x2"), vbW, 0.0f), parseSvgLength(attrs.get("y2"), vbH, 0.0f)}
-                };
-                shapePaths.push_back(std::move(sp));
-            } else if (tag == "use") {
+            std::vector<SubPath> shapePaths = buildShapeSubpaths(tag, attrs);
+            std::string effTag = tag;
+            if (tag == "use") {
                 std::string href = attrs.get("href");
                 if (href.empty()) href = attrs.get("xlink:href");
                 if (!href.empty() && href[0] == '#') {
@@ -1301,17 +1538,28 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
                         float ux = parseSvgLength(attrs.get("x"), vbW, 0.0f);
                         float uy = parseSvgLength(attrs.get("y"), vbH, 0.0f);
                         if (ux != 0 || uy != 0) useMat = useMat.mul({1, 0, 0, 1, ux, uy});
-                        SvgAttrMap da = parseTagAttrs(dit->second);
-                        if (da.has("d")) {
-                            shapePaths = parsePathData(da.get("d"));
-                            localMat = useMat;
+                        SvgAttrMap da = parseTagAttrs(dit->second.rawTag);
+                        if (da.has("transform")) useMat = useMat.mul(parseTransform(da.get("transform")));
+                        PaintStyle useStyle = localStyle;
+                        if (!attrs.has("fill") && !attrs.has("style")) {
+                            applyAttrsToStyle(da, useStyle);
+                        } else {
+                            PaintStyle defStyle = parent.style;
+                            applyAttrsToStyle(da, defStyle);
+                            applyAttrsToStyle(attrs, defStyle);
+                            useStyle = defStyle;
                         }
+                        shapePaths = buildShapeSubpaths(dit->second.tag, da);
+                        effTag = dit->second.tag;
+                        localMat = useMat;
+                        localStyle = useStyle;
                     }
                 }
             }
 
             if (!shapePaths.empty()) {
-                if (!localStyle.fill.none && tag != "line") {
+                const std::vector<uint8_t>* cmask = resolveClipMask(localStyle.clipPathId);
+                if (!localStyle.fill.none && effTag != "line") {
                     const LinearGrad* grad = nullptr;
                     if (localStyle.fill.isUrl) {
                         auto git = gradients.find(localStyle.fill.urlId);
@@ -1319,12 +1567,12 @@ static bool rasterizeSvg(const std::string& svgSrc, int targetW, int targetH,
                     }
                     rasterizeSubpaths(out.rgba, w, h, shapePaths, localMat,
                                       localStyle.fill, localStyle.opacity * localStyle.fillOpacity,
-                                      localStyle.evenOdd, grad);
+                                      localStyle.evenOdd, grad, cmask);
                 }
                 if (!localStyle.stroke.none && localStyle.strokeWidth > 0.0f) {
                     strokeSubpaths(out.rgba, w, h, shapePaths, localMat,
                                    localStyle.stroke, localStyle.strokeWidth,
-                                   localStyle.opacity * localStyle.strokeOpacity);
+                                   localStyle.opacity * localStyle.strokeOpacity, cmask);
                 }
             }
         }
@@ -2296,8 +2544,9 @@ static ActiveFilter parseCssFilterString(const std::string& raw) {
     return f;
 }
 
-static std::string extractInlineFilterValue(const std::string& styleStr) {
-    if (styleStr.empty()) return {};
+static std::string extractInlineCssProp(const std::string& styleStr, const char* propName) {
+    if (styleStr.empty() || !propName) return {};
+    std::string target = toLowerASCII(propName);
     size_t pos = 0;
     while (pos < styleStr.size()) {
         size_t semi = styleStr.find(';', pos);
@@ -2307,7 +2556,7 @@ static std::string extractInlineFilterValue(const std::string& styleStr) {
         size_t colon = decl.find(':');
         if (colon == std::string::npos) continue;
         std::string prop = toLowerASCII(trimASCII(decl.substr(0, colon)));
-        if (prop == "filter") {
+        if (prop == target) {
             std::string v = trimASCII(decl.substr(colon + 1));
             size_t imp = toLowerASCII(v).find("!important");
             if (imp != std::string::npos) v = trimASCII(v.substr(0, imp));
@@ -2317,9 +2566,105 @@ static std::string extractInlineFilterValue(const std::string& styleStr) {
     return {};
 }
 
+static std::string extractInlineFilterValue(const std::string& styleStr) {
+    return extractInlineCssProp(styleStr, "filter");
+}
+
+static std::string extractInlineClipPathValue(const std::string& styleStr) {
+    return extractInlineCssProp(styleStr, "clip-path");
+}
+
+struct ClipVal {
+    float val = 0.0f;
+    bool pct = false;
+    float resolve(float ref) const { return pct ? (val * 0.01f * ref) : val; }
+};
+
+struct ActiveClipPath {
+    enum class Kind { None, Inset, Circle, Ellipse };
+    Kind kind = Kind::None;
+    ClipVal top, right, bottom, left, roundR;
+    ClipVal r, rx, ry;
+    ClipVal cx{50.0f, true}, cy{50.0f, true};
+    bool hasExplicitR = false;
+    bool hasExplicitRx = false;
+    bool hasExplicitRy = false;
+
+    bool isActive() const { return kind != Kind::None; }
+};
+
+static ClipVal parseClipValToken(const std::string& tok) {
+    ClipVal cv;
+    std::string t = toLowerASCII(trimASCII(tok));
+    if (t.empty()) return cv;
+    if (t == "left" || t == "top") { cv.val = 0.0f; cv.pct = true; return cv; }
+    if (t == "center") { cv.val = 50.0f; cv.pct = true; return cv; }
+    if (t == "right" || t == "bottom") { cv.val = 100.0f; cv.pct = true; return cv; }
+    cv.pct = (!t.empty() && t.back() == '%');
+    cv.val = std::strtof(t.c_str(), nullptr);
+    return cv;
+}
+
+static ActiveClipPath parseCssClipPathString(const std::string& raw) {
+    ActiveClipPath cp;
+    std::string low = toLowerASCII(trimASCII(raw));
+    if (low.empty() || low == "none") return cp;
+    size_t op = low.find('(');
+    size_t cl = low.rfind(')');
+    if (op == std::string::npos || cl == std::string::npos || cl <= op) return cp;
+    std::string fn = trimASCII(low.substr(0, op));
+    std::string arg = trimASCII(low.substr(op + 1, cl - op - 1));
+    std::istringstream iss(arg);
+    std::vector<std::string> toks;
+    std::string w;
+    while (iss >> w) toks.push_back(w);
+
+    if (fn == "inset") {
+        cp.kind = ActiveClipPath::Kind::Inset;
+        std::vector<ClipVal> edges;
+        for (size_t i = 0; i < toks.size(); ++i) {
+            if (toks[i] == "round" && i + 1 < toks.size()) {
+                cp.roundR = parseClipValToken(toks[i + 1]);
+                break;
+            }
+            edges.push_back(parseClipValToken(toks[i]));
+        }
+        if (edges.size() == 1) { cp.top = cp.right = cp.bottom = cp.left = edges[0]; }
+        else if (edges.size() == 2) { cp.top = cp.bottom = edges[0]; cp.right = cp.left = edges[1]; }
+        else if (edges.size() == 3) { cp.top = edges[0]; cp.right = cp.left = edges[1]; cp.bottom = edges[2]; }
+        else if (edges.size() >= 4) { cp.top = edges[0]; cp.right = edges[1]; cp.bottom = edges[2]; cp.left = edges[3]; }
+    } else if (fn == "circle") {
+        cp.kind = ActiveClipPath::Kind::Circle;
+        size_t atIdx = toks.size();
+        for (size_t i = 0; i < toks.size(); ++i) if (toks[i] == "at") { atIdx = i; break; }
+        if (atIdx >= 1 && toks[0] != "closest-side" && toks[0] != "farthest-side") {
+            cp.r = parseClipValToken(toks[0]);
+            cp.hasExplicitR = true;
+        }
+        if (atIdx + 1 < toks.size()) cp.cx = parseClipValToken(toks[atIdx + 1]);
+        if (atIdx + 2 < toks.size()) cp.cy = parseClipValToken(toks[atIdx + 2]);
+    } else if (fn == "ellipse") {
+        cp.kind = ActiveClipPath::Kind::Ellipse;
+        size_t atIdx = toks.size();
+        for (size_t i = 0; i < toks.size(); ++i) if (toks[i] == "at") { atIdx = i; break; }
+        if (atIdx >= 1 && toks[0] != "closest-side" && toks[0] != "farthest-side") {
+            cp.rx = parseClipValToken(toks[0]);
+            cp.hasExplicitRx = true;
+        }
+        if (atIdx >= 2 && toks[1] != "closest-side" && toks[1] != "farthest-side") {
+            cp.ry = parseClipValToken(toks[1]);
+            cp.hasExplicitRy = true;
+        }
+        if (atIdx + 1 < toks.size()) cp.cx = parseClipValToken(toks[atIdx + 1]);
+        if (atIdx + 2 < toks.size()) cp.cy = parseClipValToken(toks[atIdx + 2]);
+    }
+    return cp;
+}
+
 static std::string propagateCssFilterRules(const std::string& html) {
     std::string low = toLowerASCII(html);
-    if (low.find("<style") == std::string::npos || low.find("filter") == std::string::npos) {
+    if (low.find("<style") == std::string::npos ||
+        (low.find("filter") == std::string::npos && low.find("clip-path") == std::string::npos)) {
         return html;
     }
     struct FilterRule {
@@ -2327,6 +2672,7 @@ static std::string propagateCssFilterRules(const std::string& html) {
         std::string id;
         std::string cls;
         std::string filterVal;
+        std::string clipPathVal;
     };
     std::vector<FilterRule> rules;
     size_t sp = 0;
@@ -2349,7 +2695,10 @@ static std::string propagateCssFilterRules(const std::string& html) {
             rpos = cb + 1;
             if (!selList.empty() && selList[0] == '@') continue;
             std::string fval = extractInlineFilterValue(body);
-            if (fval.empty() || toLowerASCII(fval) == "none") continue;
+            std::string cpval = extractInlineClipPathValue(body);
+            if (toLowerASCII(fval) == "none") fval.clear();
+            if (toLowerASCII(cpval) == "none") cpval.clear();
+            if (fval.empty() && cpval.empty()) continue;
 
             size_t sStart = 0;
             while (sStart < selList.size() && rules.size() < 64) {
@@ -2363,6 +2712,7 @@ static std::string propagateCssFilterRules(const std::string& html) {
                 }
                 FilterRule r;
                 r.filterVal = fval;
+                r.clipPathVal = cpval;
                 if (sel[0] == '#') {
                     r.id = sel.substr(1);
                 } else if (sel[0] == '.') {
@@ -2440,21 +2790,26 @@ static std::string propagateCssFilterRules(const std::string& html) {
             continue;
         }
         svg::SvgAttrMap attrs = svg::parseTagAttrs(tag.substr(1, tag.size() - 2));
-        if (!attrs.has("data-mw-filter")) {
-            std::string eid = attrs.get("id");
-            std::string ecls = attrs.get("class");
-            std::string matched;
-            for (const auto& r : rules) {
-                if (!r.tag.empty() && r.tag != tn) continue;
-                if (!r.id.empty() && r.id != eid) continue;
-                if (!r.cls.empty() && !classListHas(ecls, r.cls)) continue;
-                matched = r.filterVal;
-            }
-            if (!matched.empty()) {
-                size_t ins = tag.size() - 1;
-                if (ins > 0 && tag[ins - 1] == '/') --ins;
-                tag.insert(ins, " data-mw-filter=\"" + escapeHtml(matched) + "\"");
-            }
+        std::string eid = attrs.get("id");
+        std::string ecls = attrs.get("class");
+        std::string matchedF;
+        std::string matchedCp;
+        for (const auto& r : rules) {
+            if (!r.tag.empty() && r.tag != tn) continue;
+            if (!r.id.empty() && r.id != eid) continue;
+            if (!r.cls.empty() && !classListHas(ecls, r.cls)) continue;
+            if (!r.filterVal.empty()) matchedF = r.filterVal;
+            if (!r.clipPathVal.empty()) matchedCp = r.clipPathVal;
+        }
+        if (!matchedF.empty() && !attrs.has("data-mw-filter")) {
+            size_t ins = tag.size() - 1;
+            if (ins > 0 && tag[ins - 1] == '/') --ins;
+            tag.insert(ins, " data-mw-filter=\"" + escapeHtml(matchedF) + "\"");
+        }
+        if (!matchedCp.empty() && !attrs.has("data-mw-clip-path")) {
+            size_t ins = tag.size() - 1;
+            if (ins > 0 && tag[ins - 1] == '/') --ins;
+            tag.insert(ins, " data-mw-clip-path=\"" + escapeHtml(matchedCp) + "\"");
         }
         out += tag;
         pos = gt + 1;
@@ -3382,25 +3737,31 @@ public:
         : litehtml::html_tag(doc), owner_(owner), tagName_(tagName) {}
 
     ActiveFilter filter_;
+    ActiveClipPath clipPath_;
 
     void parse_attributes() override {
         litehtml::html_tag::parse_attributes();
         std::string fstr;
+        std::string cpstr;
         if (const char* st = get_attr("style"); st && *st) {
             fstr = extractInlineFilterValue(st);
+            cpstr = extractInlineClipPathValue(st);
         }
         if (fstr.empty()) {
             if (const char* mf = get_attr("data-mw-filter"); mf && *mf) fstr = mf;
         }
+        if (cpstr.empty()) {
+            if (const char* mcp = get_attr("data-mw-clip-path"); mcp && *mcp) cpstr = mcp;
+        }
         filter_ = parseCssFilterString(fstr);
+        clipPath_ = parseCssClipPathString(cpstr);
     }
 
     void compute_styles(bool recursive = true) override {
         litehtml::html_tag::compute_styles(recursive);
-        // Per CSS Filter Effects Level 1, a non-none filter creates a stacking context.
-        // Ensuring opacity < 1.0 (0.9995 rounds identically to 255/255) lets litehtml wrap
-        // this element AND all its children in push_opacity/pop_opacity so filter applies cleanly!
-        if (!filter_.isIdentity() && m_css->get_opacity() >= 1.0f) {
+        // Both CSS `filter` and `clip-path` create a stacking context; ensuring opacity < 1.0
+        // (0.9995 rounds identically to 255/255) lets litehtml wrap this element AND all children!
+        if ((!filter_.isIdentity() || clipPath_.isActive()) && m_css->get_opacity() >= 1.0f) {
             m_css->set_opacity(0.9995f);
         }
     }
@@ -3422,21 +3783,99 @@ public:
         : litehtml::el_image(doc), owner_(owner) {}
 
     ActiveFilter filter_;
+    ActiveClipPath clipPath_;
 
     void parse_attributes() override {
         litehtml::el_image::parse_attributes();
         std::string fstr;
+        std::string cpstr;
         if (const char* st = get_attr("style"); st && *st) {
             fstr = extractInlineFilterValue(st);
+            cpstr = extractInlineClipPathValue(st);
         }
         if (fstr.empty()) {
             if (const char* mf = get_attr("data-mw-filter"); mf && *mf) fstr = mf;
         }
+        if (cpstr.empty()) {
+            if (const char* mcp = get_attr("data-mw-clip-path"); mcp && *mcp) cpstr = mcp;
+        }
         filter_ = parseCssFilterString(fstr);
+        clipPath_ = parseCssClipPathString(cpstr);
     }
 
     void draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y, const litehtml::position* clip,
               const litehtml::clipping* clip_chain, const std::shared_ptr<litehtml::render_item>& ri) override;
+
+private:
+    QuickDrawHtmlContainer* owner_ = nullptr;
+};
+
+class IframeElement : public litehtml::html_tag {
+public:
+    IframeElement(const std::shared_ptr<litehtml::document>& doc, QuickDrawHtmlContainer* owner)
+        : litehtml::html_tag(doc), owner_(owner) {
+        m_css->set_display(litehtml::display_inline_block);
+    }
+    ~IframeElement() override;
+
+    int attrW_ = 300;
+    int attrH_ = 150;
+    std::string srcdoc_;
+    std::string src_;
+    std::string title_;
+    bool childBuilt_ = false;
+    int lastChildW_ = 0;
+    std::unique_ptr<QuickDrawHtmlContainer> childContainer_;
+    std::shared_ptr<litehtml::document> childDoc_;
+
+    bool is_replaced() const override { return true; }
+
+    void parse_attributes() override {
+        litehtml::html_tag::parse_attributes();
+        if (const char* w = get_attr("width"); w && *w) {
+            attrW_ = std::clamp(std::atoi(w), 16, 1600);
+            map_to_dimension_property(litehtml::_width_, w);
+        }
+        if (const char* h = get_attr("height"); h && *h) {
+            attrH_ = std::clamp(std::atoi(h), 16, 1600);
+            map_to_dimension_property(litehtml::_height_, h);
+        }
+        if (const char* sd = get_attr("srcdoc"); sd) srcdoc_ = sd;
+        if (const char* s = get_attr("src"); s) src_ = trimASCII(s);
+        if (const char* t = get_attr("title"); t) title_ = t;
+    }
+
+    void get_content_size(litehtml::size& sz, litehtml::pixel_t) override {
+        sz.width = litehtml::pixel_t(attrW_);
+        sz.height = litehtml::pixel_t(attrH_);
+    }
+
+    std::shared_ptr<litehtml::render_item> create_render_item(
+        const std::shared_ptr<litehtml::render_item>& parent_ri) override {
+        if (css().get_display() == litehtml::display_none) return nullptr;
+        auto ret = std::make_shared<FormControlRenderItem>(shared_from_this());
+        ret->parent(parent_ri);
+        return ret;
+    }
+
+    void draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y, const litehtml::position* clip,
+              const litehtml::clipping* clip_chain, const std::shared_ptr<litehtml::render_item>& ri) override;
+
+    std::string dump_get_name() override { return "iframe"; }
+
+private:
+    QuickDrawHtmlContainer* owner_ = nullptr;
+};
+
+class FieldsetElement : public litehtml::html_tag {
+public:
+    FieldsetElement(const std::shared_ptr<litehtml::document>& doc, QuickDrawHtmlContainer* owner)
+        : litehtml::html_tag(doc), owner_(owner) {}
+
+    void draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y, const litehtml::position* clip,
+              const litehtml::clipping* clip_chain, const std::shared_ptr<litehtml::render_item>& ri) override;
+
+    std::string dump_get_name() override { return "fieldset"; }
 
 private:
     QuickDrawHtmlContainer* owner_ = nullptr;
@@ -3478,11 +3917,26 @@ public:
     int originOffsetX = 0;
     int originOffsetY = 0;
     int currentScrollY = 0;
+    int iframeDepth = 0;
+    bool skipPaint = false;
     bool inTextShadow = false;
     bool modalBackdropDrawn = false;
     std::string caption;
     std::string baseUrl;
     std::string clickedUrl;
+
+    // Find-in-Page match rectangles (document coordinates)
+    struct FindRect {
+        float docX = 0.0f;
+        float docY = 0.0f;
+        float width = 0.0f;
+        float height = 14.0f;
+    };
+    struct FindMatch {
+        std::vector<FindRect> rects;
+        float centerY = 0.0f;
+    };
+    std::vector<FindMatch> findMatches;
 
     // Recorded visible text runs from the latest draw pass for character-exact selection & copy
     struct RenderedTextRun {
@@ -3591,6 +4045,77 @@ public:
         }
     }
 
+    // CSS clip-path stack (inset / circle / ellipse)
+    struct ActiveClipPathInst {
+        ActiveClipPath shape;
+        float bx = 0.0f, by = 0.0f, bw = 0.0f, bh = 0.0f;
+        size_t opacityDepth = 0;
+
+        float sample(int gx, int gy) const {
+            if (bw <= 0.0f || bh <= 0.0f) return 0.0f;
+            float fx = static_cast<float>(gx) + 0.5f;
+            float fy = static_cast<float>(gy) + 0.5f;
+            if (shape.kind == ActiveClipPath::Kind::Inset) {
+                float t = shape.top.resolve(bh);
+                float r = shape.right.resolve(bw);
+                float b = shape.bottom.resolve(bh);
+                float l = shape.left.resolve(bw);
+                float ix = bx + l;
+                float iy = by + t;
+                float iw = std::max(0.0f, bw - l - r);
+                float ih = std::max(0.0f, bh - t - b);
+                if (iw <= 0.0f || ih <= 0.0f) return 0.0f;
+                float rr = shape.roundR.resolve(std::min(iw, ih));
+                if (rr > 0.1f) {
+                    litehtml::border_radiuses br;
+                    litehtml::pixel_t rp(rr);
+                    br.top_left_x = br.top_left_y = br.top_right_x = br.top_right_y =
+                    br.bottom_left_x = br.bottom_left_y = br.bottom_right_x = br.bottom_right_y = rp;
+                    float sd = roundedRectSDF(fx, fy, ix, iy, iw, ih, br);
+                    return std::clamp(0.5f - sd, 0.0f, 1.0f);
+                }
+                float sd = std::max(std::max(ix - fx, fx - (ix + iw)), std::max(iy - fy, fy - (iy + ih)));
+                return std::clamp(0.5f - sd, 0.0f, 1.0f);
+            }
+            if (shape.kind == ActiveClipPath::Kind::Circle) {
+                float cx = bx + shape.cx.resolve(bw);
+                float cy = by + shape.cy.resolve(bh);
+                float rad = 0.0f;
+                if (shape.hasExplicitR) {
+                    float ref = std::sqrt((bw * bw + bh * bh) * 0.5f);
+                    rad = shape.r.resolve(ref);
+                } else {
+                    float dx = std::min(std::fabs(cx - bx), std::fabs(bx + bw - cx));
+                    float dy = std::min(std::fabs(cy - by), std::fabs(by + bh - cy));
+                    rad = std::min(dx, dy);
+                }
+                float sd = std::hypot(fx - cx, fy - cy) - std::max(0.0f, rad);
+                return std::clamp(0.5f - sd, 0.0f, 1.0f);
+            }
+            if (shape.kind == ActiveClipPath::Kind::Ellipse) {
+                float cx = bx + shape.cx.resolve(bw);
+                float cy = by + shape.cy.resolve(bh);
+                float rx = shape.hasExplicitRx ? shape.rx.resolve(bw)
+                                               : std::min(std::fabs(cx - bx), std::fabs(bx + bw - cx));
+                float ry = shape.hasExplicitRy ? shape.ry.resolve(bh)
+                                               : std::min(std::fabs(cy - by), std::fabs(by + bh - cy));
+                rx = std::max(0.5f, rx);
+                ry = std::max(0.5f, ry);
+                float dx = (fx - cx) / rx;
+                float dy = (fy - cy) / ry;
+                float k0 = std::sqrt(dx * dx + dy * dy);
+                if (k0 < 1e-5f) return 1.0f;
+                float gxN = dx / rx, gyN = dy / ry;
+                float k1 = std::sqrt(gxN * gxN + gyN * gyN);
+                float sd = (k0 - 1.0f) * k0 / std::max(1e-5f, k1);
+                return std::clamp(0.5f - sd, 0.0f, 1.0f);
+            }
+            return 1.0f;
+        }
+    };
+    std::vector<ActiveClipPathInst> clipPathStack;
+    bool hasSpatialMask() const { return !maskStack.empty() || !clipPathStack.empty(); }
+
     std::vector<std::weak_ptr<FormControlElement>> formControls;
     std::vector<std::weak_ptr<MediaElement>> mediaElements;
     std::vector<std::weak_ptr<DetailsElement>> detailsElements;
@@ -3666,8 +4191,12 @@ public:
     std::vector<std::vector<ActiveMaskLayer>> maskStack;
 
     float sampleMaskStack(int gx, int gy) const {
-        if (maskStack.empty()) return 1.0f;
         float total = 1.0f;
+        for (const auto& cp : clipPathStack) {
+            total *= cp.sample(gx, gy);
+            if (total <= 0.001f) return 0.0f;
+        }
+        if (maskStack.empty()) return total;
         for (const auto& group : maskStack) {
             float groupA = 0.0f;
             for (const auto& ml : group) {
@@ -3888,13 +4417,51 @@ public:
 
     void draw_text(litehtml::uint_ptr, const char* text, const litehtml::draw_text_opt& opt) override {
         if (!text || !*text) return;
-        float op = currentOpacity();
-        uint8_t effAlpha = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(opt.color.alpha * op)), 0, 255));
-        if (effAlpha == 0) return;
-
         auto* fh = reinterpret_cast<WebFontHandle*>(opt.font);
         int tdx = 0, tdy = 0;
         currentTranslateForBox(opt.pos.x.value(), opt.pos.y.value(), opt.pos.width.value(), opt.pos.height.value(), tdx, tdy);
+
+        if (skipPaint) {
+            if (!inTextShadow && textRuns.size() < 32768) {
+                size_t tlenRec = std::strlen(text);
+                float runW = opt.pos.width.value();
+                if (runW <= 0.0f) {
+                    if (fh && fh->useTrueType) {
+                        runW = TrueTypeFonts::instance().measureText(fh->ttSpec, text, tlenRec);
+                    } else {
+                        runW = static_cast<float>(BitmapFonts::stringWidth(
+                            fh ? fh->bmpFontId : static_cast<int16_t>(FONT_GENEVA),
+                            text, fh ? fh->bmpStyle : static_cast<uint8_t>(STYLE_PLAIN)));
+                    }
+                }
+                float runH = opt.pos.height.value();
+                if (runH <= 0.0f) {
+                    runH = (fh && fh->useTrueType)
+                               ? std::max(10.0f, fh->cachedMetrics.height)
+                               : static_cast<float>(std::max(10, BitmapFonts::lineHeight(fh ? fh->bmpFontId : static_cast<int16_t>(FONT_GENEVA))));
+                }
+                RenderedTextRun r;
+                r.text.assign(text, tlenRec);
+                r.vpX = opt.pos.x.value() + static_cast<float>(tdx);
+                r.vpY = opt.pos.y.value() + static_cast<float>(tdy);
+                r.docX = r.vpX;
+                r.docY = r.vpY + static_cast<float>(currentScrollY);
+                r.width = runW;
+                r.height = runH;
+                r.useTrueType = (fh && fh->useTrueType);
+                if (fh) {
+                    r.ttSpec = fh->ttSpec;
+                    r.bmpFontId = fh->bmpFontId;
+                    r.bmpStyle = fh->bmpStyle;
+                }
+                textRuns.push_back(std::move(r));
+            }
+            return;
+        }
+
+        float op = currentOpacity();
+        uint8_t effAlpha = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(opt.color.alpha * op)), 0, 255));
+        if (effAlpha == 0) return;
 
         // Fast viewport reject BEFORE constructing ActiveClipBox or saving GrafState!
         const GrafState& curSt = qd_.state();
@@ -4069,6 +4636,7 @@ public:
 
     void draw_list_marker(litehtml::uint_ptr hdc, const litehtml::list_marker& marker,
                           const litehtml::clipping* clip) override {
+        if (skipPaint) return;
         if (marker.image_id.has_value()) {
             litehtml::background_layer layer;
             layer.border_box = marker.pos;
@@ -4186,7 +4754,7 @@ public:
 
     void draw_image(litehtml::uint_ptr, const litehtml::background_layer& layer,
                     litehtml::uint_ptr image_id, const litehtml::clipping* clip) override {
-        if (image_id == 0) return;
+        if (skipPaint || image_id == 0) return;
 
         int tdx = 0, tdy = 0;
         currentTranslate(tdx, tdy);
@@ -4234,7 +4802,7 @@ public:
         float op = currentOpacity();
         std::function<float(int, int)> maskSampler;
         const std::function<float(int, int)>* maskPtr = nullptr;
-        if (!maskStack.empty()) {
+        if (hasSpatialMask()) {
             maskSampler = [this](int gx, int gy) { return sampleMaskStack(gx, gy); };
             maskPtr = &maskSampler;
         }
@@ -4250,15 +4818,77 @@ public:
         } else {
             bool repX = (layer.repeat == litehtml::background_repeat_repeat || layer.repeat == litehtml::background_repeat_repeat_x);
             bool repY = (layer.repeat == litehtml::background_repeat_repeat || layer.repeat == litehtml::background_repeat_repeat_y);
-            int startX = repX ? (ox - ((ox - cb.x0 + dstW - 1) / dstW) * dstW) : ox;
-            int startY = repY ? (oy - ((oy - cb.y0 + dstH - 1) / dstH) * dstH) : oy;
-            int endX   = repX ? cb.x1 : (ox + dstW);
-            int endY   = repY ? cb.y1 : (oy + dstH);
-            int tiles = 0;
-            for (int ty = startY; ty < endY && tiles < 512; ty += dstH) {
-                for (int tx = startX; tx < endX && tiles < 512; tx += dstW) {
-                    blitRgbaBilinear(qd_, *snap, tx, ty, dstW, dstH, cb, &radBox, &layer.border_radius, op, maskPtr, filterPtr);
-                    ++tiles;
+            int drawX0 = repX ? cb.x0 : std::max(cb.x0, ox);
+            int drawX1 = repX ? cb.x1 : std::min(cb.x1, ox + dstW);
+            int drawY0 = repY ? cb.y0 : std::max(cb.y0, oy);
+            int drawY1 = repY ? cb.y1 : std::min(cb.y1, oy + dstH);
+            if (drawX0 >= drawX1 || drawY0 >= drawY1) return;
+
+            auto euclidMod = [](int a, int m) -> int {
+                int r = a % m;
+                return (r < 0) ? (r + m) : r;
+            };
+            const int sw = snap->width;
+            const int sh = snap->height;
+            const uint8_t* rgba = snap->rgba.data();
+            const bool exactSize = (sw == dstW && sh == dstH);
+            const bool rounded = hasAnyRadius(layer.border_radius);
+            const bool needRoundClip = cb.hasRoundedClips() && !cb.isRectFullyInsideRoundedClips(drawX0, drawY0, drawX1, drawY1);
+            const bool masked = (maskPtr != nullptr);
+            const int startSx = euclidMod(drawX0 - ox, dstW);
+            const int startSy = euclidMod(drawY0 - oy, dstH);
+
+            // Fast viewport-bounded direct scanline modulo tiling (zero tile cap, handles 8x8 Mac OS 8 patterns at full speed!)
+            if (exactSize && !rounded && !needRoundClip && !masked && !filterPtr && op >= 0.995f && qd_.colorMode()) {
+                int sy = startSy;
+                for (int gy = drawY0; gy < drawY1; ++gy) {
+                    const uint8_t* row = rgba + static_cast<size_t>(sy * sw) * 4;
+                    int sx = startSx;
+                    for (int gx = drawX0; gx < drawX1; ++gx) {
+                        const uint8_t* p = row + static_cast<size_t>(sx) * 4;
+                        if (p[3] == 255) {
+                            qd_.setPixelRGBGlobal(gx, gy, {p[0], p[1], p[2]});
+                        } else if (p[3] > 0) {
+                            blendPixelFast(qd_, gx, gy, {p[0], p[1], p[2]}, p[3]);
+                        }
+                        if (++sx == dstW) sx = 0;
+                    }
+                    if (++sy == dstH) sy = 0;
+                }
+            } else {
+                const float rbx = radBox.x.value();
+                const float rby = radBox.y.value();
+                const float rbw = radBox.width.value();
+                const float rbh = radBox.height.value();
+                int sy = startSy;
+                for (int gy = drawY0; gy < drawY1; ++gy) {
+                    const int srcY = exactSize ? sy : std::clamp((sy * sh) / dstH, 0, sh - 1);
+                    const uint8_t* row = rgba + static_cast<size_t>(srcY * sw) * 4;
+                    const float fy = static_cast<float>(gy) + 0.5f;
+                    int sx = startSx;
+                    for (int gx = drawX0; gx < drawX1; ++gx) {
+                        const int srcX = exactSize ? sx : std::clamp((sx * sw) / dstW, 0, sw - 1);
+                        const uint8_t* p = row + static_cast<size_t>(srcX) * 4;
+                        uint8_t a = p[3];
+                        if (a > 0) {
+                            float cov = op;
+                            if (needRoundClip) cov *= cb.coverage(gx, gy);
+                            if (rounded && cov > 0.002f) {
+                                float sd = roundedRectSDF(static_cast<float>(gx) + 0.5f, fy, rbx, rby, rbw, rbh, layer.border_radius);
+                                if (sd >= 0.5f) cov = 0.0f;
+                                else if (sd > -0.5f) cov *= std::clamp(0.5f - sd, 0.0f, 1.0f);
+                            }
+                            if (masked && cov > 0.002f) cov *= (*maskPtr)(gx, gy);
+                            if (cov > 0.002f) {
+                                RGBColor c{p[0], p[1], p[2]};
+                                uint8_t effA = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(a * cov)), 0, 255));
+                                if (filterPtr) (*filterPtr)(c, effA);
+                                if (effA > 0) blendPixelFast(qd_, gx, gy, c, effA);
+                            }
+                        }
+                        if (++sx == dstW) sx = 0;
+                    }
+                    if (++sy == dstH) sy = 0;
                 }
             }
         }
@@ -4266,6 +4896,7 @@ public:
 
     void draw_solid_fill(litehtml::uint_ptr, const litehtml::background_layer& layer,
                          const litehtml::web_color& color, const litehtml::clipping* clip) override {
+        if (skipPaint) return;
         float op = currentOpacity();
         uint8_t effA = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(color.alpha * op)), 0, 255));
         RGBColor baseRgb{color.red, color.green, color.blue};
@@ -4300,7 +4931,7 @@ public:
             int y1 = std::min(cb.y1, gyOff + static_cast<int>(std::ceil(maxY + 1.0)));
             RGBColor rgb = baseRgb;
             bool rounded = hasAnyRadius(layer.border_radius);
-            bool masked = !maskStack.empty();
+            bool masked = hasSpatialMask();
             float scaleApprox = std::max(0.25f, static_cast<float>(std::sqrt(std::fabs(det))));
             for (int gy = y0; gy < y1; ++gy) {
                 double py = static_cast<double>(gy - gyOff) + 0.5 - mat.y0;
@@ -4344,7 +4975,7 @@ public:
 
         RGBColor rgb = baseRgb;
         bool rounded = hasAnyRadius(layer.border_radius);
-        bool masked = !maskStack.empty();
+        bool masked = hasSpatialMask();
         bool needRoundClip = cb.hasRoundedClips() && !cb.isRectFullyInsideRoundedClips(x0, y0, x1, y1);
 
         // Ultra-fast path for opaque unrounded unmasked rects (including children fully inside rounded clips!)
@@ -4459,7 +5090,7 @@ public:
     void draw_linear_gradient(litehtml::uint_ptr, const litehtml::background_layer& layer,
                               const litehtml::background_layer::linear_gradient& grad,
                               const litehtml::clipping* clip) override {
-        if (grad.color_points.empty()) return;
+        if (skipPaint || grad.color_points.empty()) return;
         int tdx = 0, tdy = 0;
         currentTranslate(tdx, tdy);
         ActiveClipBox cb = computeClipBox(qd_, originOffsetX + tdx, originOffsetY + tdy, clip);
@@ -4484,7 +5115,7 @@ public:
         float rbw = layer.border_box.width.value();
         float rbh = layer.border_box.height.value();
         bool rounded = hasAnyRadius(layer.border_radius);
-        bool masked = !maskStack.empty();
+        bool masked = hasSpatialMask();
         float op = currentOpacity();
 
         bool needRoundClip = cb.hasRoundedClips() && !cb.isRectFullyInsideRoundedClips(x0, y0, x1, y1);
@@ -4516,7 +5147,7 @@ public:
     void draw_radial_gradient(litehtml::uint_ptr, const litehtml::background_layer& layer,
                               const litehtml::background_layer::radial_gradient& grad,
                               const litehtml::clipping* clip) override {
-        if (grad.color_points.empty()) return;
+        if (skipPaint || grad.color_points.empty()) return;
         int tdx = 0, tdy = 0;
         currentTranslate(tdx, tdy);
         ActiveClipBox cb = computeClipBox(qd_, originOffsetX + tdx, originOffsetY + tdy, clip);
@@ -4540,6 +5171,7 @@ public:
         float rbw = layer.border_box.width.value();
         float rbh = layer.border_box.height.value();
         bool rounded = hasAnyRadius(layer.border_radius);
+        bool masked = hasSpatialMask();
         float op = currentOpacity();
         bool needRoundClip = cb.hasRoundedClips() && !cb.isRectFullyInsideRoundedClips(x0, y0, x1, y1);
 
@@ -4553,6 +5185,10 @@ public:
                     float sd = roundedRectSDF(fx, fy, rbx, rby, rbw, rbh, layer.border_radius);
                     if (sd >= 0.5f) continue;
                     if (sd > -0.5f) cov = std::min(cov, std::clamp(0.5f - sd, 0.0f, 1.0f));
+                }
+                if (masked) {
+                    cov *= sampleMaskStack(gx, gy);
+                    if (cov <= 0.002f) continue;
                 }
                 float dxn = (fx - cx) / rx, dyn = (fy - cy) / ry;
                 float t = std::sqrt(dxn * dxn + dyn * dyn);
@@ -4568,7 +5204,7 @@ public:
     void draw_conic_gradient(litehtml::uint_ptr, const litehtml::background_layer& layer,
                              const litehtml::background_layer::conic_gradient& grad,
                              const litehtml::clipping* clip) override {
-        if (grad.color_points.empty()) return;
+        if (skipPaint || grad.color_points.empty()) return;
         int tdx = 0, tdy = 0;
         currentTranslate(tdx, tdy);
         ActiveClipBox cb = computeClipBox(qd_, originOffsetX + tdx, originOffsetY + tdy, clip);
@@ -4620,7 +5256,7 @@ public:
 
     void draw_borders(litehtml::uint_ptr, const litehtml::borders& borders,
                       const litehtml::position& draw_pos, bool, const litehtml::clipping* clip) override {
-        if (!borders.is_visible()) return;
+        if (skipPaint || !borders.is_visible()) return;
         float op = currentOpacity();
         auto visibleBorder = [](const litehtml::border& b) {
             return b.width.value() > 0.0f && b.style != litehtml::border_style_none &&
@@ -4791,7 +5427,8 @@ public:
             if (a == 0) return;
             int bwPx = std::max(1, static_cast<int>(std::lround(b.width.value())));
             bool needRoundClip = cb.hasRoundedClips() && !cb.isRectFullyInsideRoundedClips(sx0, sy0, sx1, sy1);
-            if (!needRoundClip && b.style == litehtml::border_style_solid && a >= 253 && qd_.colorMode()) {
+            bool masked = hasSpatialMask();
+            if (!needRoundClip && !masked && b.style == litehtml::border_style_solid && a >= 253 && qd_.colorMode()) {
                 qd_.fillRectRGB({
                     static_cast<int16_t>(sy0 - qd_.state().origin.v),
                     static_cast<int16_t>(sx0 - qd_.state().origin.h),
@@ -4814,6 +5451,7 @@ public:
                         if (rel >= band && rel < bwPx - band) continue;
                     }
                     float cov = !needRoundClip ? 1.0f : cb.coverage(x, y);
+                    if (masked) cov *= sampleMaskStack(x, y);
                     if (cov > 0.01f) blendPixelFast(qd_, x, y, col, static_cast<uint8_t>(std::lround(cov * a)));
                 }
             }
@@ -4837,7 +5475,7 @@ public:
                          const litehtml::border_radiuses& radius,
                          const litehtml::shadow_paint& shadow,
                          const litehtml::clipping* clip) override {
-        if (shadow.color.alpha == 0) return;
+        if (skipPaint || shadow.color.alpha == 0) return;
         float op = currentOpacity();
         float maxAlpha = (static_cast<float>(shadow.color.alpha) / 255.0f) * op;
         if (maxAlpha <= 0.002f) return;
@@ -5010,6 +5648,9 @@ public:
         while (!filterStack.empty() && filterStack.back().opacityDepth >= depth) {
             filterStack.pop_back();
         }
+        while (!clipPathStack.empty() && clipPathStack.back().opacityDepth >= depth) {
+            clipPathStack.pop_back();
+        }
         if (!opacityStack.empty()) opacityStack.pop_back();
     }
 
@@ -5136,6 +5777,7 @@ public:
     void svg_draw(litehtml::uint_ptr, litehtml::uint_ptr svg_id, const litehtml::position& pos,
                   const litehtml::web_color& current_color, const litehtml::svg_paint& fill,
                   const litehtml::clipping* clip) override {
+        if (skipPaint) return;
         auto it = svgEntries.find(svg_id);
         if (it == svgEntries.end()) return;
         int w = std::clamp(static_cast<int>(std::lround(pos.width.value())), 1, 1024);
@@ -5173,13 +5815,19 @@ public:
         ActiveClipBox cb = computeClipBox(qd_, originOffsetX + tdx, originOffsetY + tdy, clip);
         int dx = qd_.state().origin.h + originOffsetX + tdx + static_cast<int>(std::lround(pos.x.value()));
         int dy = qd_.state().origin.v + originOffsetY + tdy + static_cast<int>(std::lround(pos.y.value()));
+        std::function<float(int, int)> maskSampler;
+        const std::function<float(int, int)>* maskPtr = nullptr;
+        if (hasSpatialMask()) {
+            maskSampler = [this](int gx, int gy) { return sampleMaskStack(gx, gy); };
+            maskPtr = &maskSampler;
+        }
         std::function<void(RGBColor&, uint8_t&)> filterCb;
         const std::function<void(RGBColor&, uint8_t&)>* filterPtr = nullptr;
         if (hasActiveFilter()) {
             filterCb = [this](RGBColor& c, uint8_t& a) { applyActiveFilters(c, a); };
             filterPtr = &filterCb;
         }
-        blitRgbaBilinear(qd_, entry.raster, dx, dy, w, h, cb, nullptr, nullptr, currentOpacity(), nullptr, filterPtr);
+        blitRgbaBilinear(qd_, entry.raster, dx, dy, w, h, cb, nullptr, nullptr, currentOpacity(), maskPtr, filterPtr);
     }
 
     void set_caption(const char* cap) override {
@@ -5269,18 +5917,28 @@ public:
         if (t == "dialog") {
             return std::make_shared<DialogElement>(doc, this);
         }
-        // Check for CSS `filter:` (inline style or propagated `data-mw-filter`)
-        bool hasFilter = false;
+        if (t == "iframe") {
+            return std::make_shared<IframeElement>(doc, this);
+        }
+        if (t == "fieldset") {
+            return std::make_shared<FieldsetElement>(doc, this);
+        }
+        // Check for CSS `filter:` or `clip-path:` (inline style or propagated attributes)
+        bool hasFx = false;
         auto itMf = attributes.find("data-mw-filter");
-        if (itMf != attributes.end() && !itMf->second.empty()) {
-            hasFilter = true;
+        auto itMcp = attributes.find("data-mw-clip-path");
+        if ((itMf != attributes.end() && !itMf->second.empty()) ||
+            (itMcp != attributes.end() && !itMcp->second.empty())) {
+            hasFx = true;
         } else {
             auto itSt = attributes.find("style");
-            if (itSt != attributes.end() && !extractInlineFilterValue(itSt->second).empty()) {
-                hasFilter = true;
+            if (itSt != attributes.end() &&
+                (!extractInlineFilterValue(itSt->second).empty() ||
+                 !extractInlineClipPathValue(itSt->second).empty())) {
+                hasFx = true;
             }
         }
-        if (hasFilter) {
+        if (hasFx) {
             if (t == "img") {
                 return std::make_shared<FilteredImageElement>(doc, this);
             }
@@ -5366,7 +6024,7 @@ void FormControlElement::get_content_size(litehtml::size& sz, litehtml::pixel_t 
 void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y,
                               const litehtml::position* clip, const litehtml::clipping* clip_chain,
                               const std::shared_ptr<litehtml::render_item>& ri) {
-    if (!owner_ || kind == Kind::Hidden) return;
+    if (!owner_ || owner_->skipPaint || kind == Kind::Hidden) return;
     if (nativeCssButton) {
         if (owner_->currentOpacity() <= 0.02f || css().get_opacity() <= 0.02f ||
             css().get_visibility() != litehtml::visibility_visible) {
@@ -5558,7 +6216,7 @@ void FormControlElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, liteh
 void ProgressMeterElement::draw(litehtml::uint_ptr, litehtml::pixel_t x, litehtml::pixel_t y,
                                 const litehtml::position* clip, const litehtml::clipping* clip_chain,
                                 const std::shared_ptr<litehtml::render_item>& ri) {
-    if (!owner_) return;
+    if (!owner_ || owner_->skipPaint) return;
     float op = owner_->currentOpacity() * css().get_opacity();
     if (op <= 0.02f || css().get_visibility() != litehtml::visibility_visible) return;
     litehtml::position pos = ri->pos();
@@ -5624,7 +6282,7 @@ void ProgressMeterElement::draw(litehtml::uint_ptr, litehtml::pixel_t x, litehtm
 void CanvasElement::draw(litehtml::uint_ptr, litehtml::pixel_t x, litehtml::pixel_t y,
                          const litehtml::position* clip, const litehtml::clipping* clip_chain,
                          const std::shared_ptr<litehtml::render_item>& ri) {
-    if (!owner_) return;
+    if (!owner_ || owner_->skipPaint) return;
     float op = owner_->currentOpacity() * css().get_opacity();
     if (op <= 0.02f || css().get_visibility() != litehtml::visibility_visible) return;
     litehtml::position pos = ri->pos();
@@ -5675,7 +6333,7 @@ void SummaryElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml:
     if (owner_) lastDocPos.y += litehtml::pixel_t(owner_->currentScrollY);
 
     litehtml::html_tag::draw(hdc, x, y, clip, clip_chain, ri);
-    if (!owner_) return;
+    if (!owner_ || owner_->skipPaint) return;
     if (owner_->currentOpacity() <= 0.02f || css().get_visibility() != litehtml::visibility_visible) return;
 
     bool isOpen = false;
@@ -5718,7 +6376,7 @@ void DialogElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::
                          const litehtml::position* clip, const litehtml::clipping* clip_chain,
                          const std::shared_ptr<litehtml::render_item>& ri) {
     if (!isOpen) return;
-    if (owner_ && isModal && !owner_->modalBackdropDrawn) {
+    if (owner_ && !owner_->skipPaint && isModal && !owner_->modalBackdropDrawn) {
         owner_->modalBackdropDrawn = true;
         QuickDraw& qd = owner_->qd();
         ActiveClipBox cb = computeClipBox(qd, owner_->originOffsetX, owner_->originOffsetY, nullptr);
@@ -5736,33 +6394,275 @@ void DialogElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::
 void FilteredElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y,
                            const litehtml::position* clip, const litehtml::clipping* clip_chain,
                            const std::shared_ptr<litehtml::render_item>& ri) {
-    if (!owner_ || filter_.isIdentity()) {
+    bool hasF = (owner_ && !filter_.isIdentity());
+    bool hasCp = (owner_ && clipPath_.isActive());
+    if (!owner_ || owner_->skipPaint || (!hasF && !hasCp)) {
         litehtml::html_tag::draw(hdc, x, y, clip, clip_chain, ri);
         return;
     }
-    ActiveFilter af = filter_;
+    int tdx = 0, tdy = 0;
+    owner_->currentTranslate(tdx, tdy);
+    litehtml::position bpos = ri->pos();
+    bpos.x += x - ri->padding_left() - ri->border_left();
+    bpos.y += y - ri->padding_top() - ri->border_top();
+    bpos.width += ri->padding_left() + ri->padding_right() + ri->border_left() + ri->border_right();
+    bpos.height += ri->padding_top() + ri->padding_bottom() + ri->border_top() + ri->border_bottom();
+    int gxOff = owner_->qd().state().origin.h + owner_->originOffsetX + tdx;
+    int gyOff = owner_->qd().state().origin.v + owner_->originOffsetY + tdy;
+
+    QuickDrawHtmlContainer::ActiveClipPathInst cpi;
+    cpi.shape = clipPath_;
+    cpi.bx = static_cast<float>(gxOff) + bpos.x.value();
+    cpi.by = static_cast<float>(gyOff) + bpos.y.value();
+    cpi.bw = bpos.width.value();
+    cpi.bh = bpos.height.value();
+
     if (!owner_->opacityStack.empty()) {
-        // Bound to draw_element_layer's opacity layer so pop_opacity pops this AFTER all children paint!
-        af.opacityDepth = owner_->opacityStack.size();
-        owner_->filterStack.push_back(af);
+        size_t depth = owner_->opacityStack.size();
+        if (hasF) {
+            ActiveFilter af = filter_;
+            af.opacityDepth = depth;
+            owner_->filterStack.push_back(af);
+        }
+        if (hasCp) {
+            cpi.opacityDepth = depth;
+            owner_->clipPathStack.push_back(cpi);
+        }
         litehtml::html_tag::draw(hdc, x, y, clip, clip_chain, ri);
     } else {
-        owner_->filterStack.push_back(af);
+        if (hasF) owner_->filterStack.push_back(filter_);
+        if (hasCp) owner_->clipPathStack.push_back(cpi);
         litehtml::html_tag::draw(hdc, x, y, clip, clip_chain, ri);
-        owner_->filterStack.pop_back();
+        if (hasCp) owner_->clipPathStack.pop_back();
+        if (hasF) owner_->filterStack.pop_back();
     }
 }
 
 void FilteredImageElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y,
                                 const litehtml::position* clip, const litehtml::clipping* clip_chain,
                                 const std::shared_ptr<litehtml::render_item>& ri) {
-    if (!owner_ || filter_.isIdentity()) {
+    bool hasF = (owner_ && !filter_.isIdentity());
+    bool hasCp = (owner_ && clipPath_.isActive());
+    if (!owner_ || owner_->skipPaint || (!hasF && !hasCp)) {
         litehtml::el_image::draw(hdc, x, y, clip, clip_chain, ri);
         return;
     }
-    owner_->filterStack.push_back(filter_);
+    int tdx = 0, tdy = 0;
+    owner_->currentTranslate(tdx, tdy);
+    litehtml::position bpos = ri->pos();
+    bpos.x += x;
+    bpos.y += y;
+    int gxOff = owner_->qd().state().origin.h + owner_->originOffsetX + tdx;
+    int gyOff = owner_->qd().state().origin.v + owner_->originOffsetY + tdy;
+
+    QuickDrawHtmlContainer::ActiveClipPathInst cpi;
+    cpi.shape = clipPath_;
+    cpi.bx = static_cast<float>(gxOff) + bpos.x.value();
+    cpi.by = static_cast<float>(gyOff) + bpos.y.value();
+    cpi.bw = bpos.width.value();
+    cpi.bh = bpos.height.value();
+
+    if (hasF) owner_->filterStack.push_back(filter_);
+    if (hasCp) owner_->clipPathStack.push_back(cpi);
     litehtml::el_image::draw(hdc, x, y, clip, clip_chain, ri);
-    owner_->filterStack.pop_back();
+    if (hasCp) owner_->clipPathStack.pop_back();
+    if (hasF) owner_->filterStack.pop_back();
+}
+
+IframeElement::~IframeElement() = default;
+
+void IframeElement::draw(litehtml::uint_ptr, litehtml::pixel_t x, litehtml::pixel_t y,
+                         const litehtml::position* clip, const litehtml::clipping* clip_chain,
+                         const std::shared_ptr<litehtml::render_item>& ri) {
+    if (!owner_ || owner_->skipPaint) return;
+    if (owner_->currentOpacity() <= 0.02f || css().get_opacity() <= 0.02f ||
+        css().get_visibility() != litehtml::visibility_visible) {
+        return;
+    }
+    litehtml::position pos = ri->pos();
+    pos.x += x;
+    pos.y += y;
+    if (clip && !pos.does_intersect(clip)) return;
+    int w = std::max(1, static_cast<int>(std::lround(pos.width.value())));
+    int h = std::max(1, static_cast<int>(std::lround(pos.height.value())));
+
+    QuickDraw& qd = owner_->qd();
+    GrafState saved = qd.state();
+    int tdx = 0, tdy = 0;
+    owner_->currentTranslate(tdx, tdy);
+    ActiveClipBox cb = computeClipBox(qd, owner_->originOffsetX + tdx, owner_->originOffsetY + tdy, clip_chain);
+    if (cb.x0 >= cb.x1 || cb.y0 >= cb.y1) return;
+
+    int lx = owner_->originOffsetX + tdx + static_cast<int>(std::lround(pos.x.value()));
+    int ly = owner_->originOffsetY + tdy + static_cast<int>(std::lround(pos.y.value()));
+    int gx0 = saved.origin.h + lx;
+    int gy0 = saved.origin.v + ly;
+    int ix0 = std::max(cb.x0, gx0);
+    int iy0 = std::max(cb.y0, gy0);
+    int ix1 = std::min(cb.x1, gx0 + w);
+    int iy1 = std::min(cb.y1, gy0 + h);
+    if (ix0 >= ix1 || iy0 >= iy1) return;
+
+    // Paint iframe background & border box
+    litehtml::html_tag::draw_background(0, x, y, clip, clip_chain, ri);
+    qd.setClipRect({static_cast<int16_t>(iy0), static_cast<int16_t>(ix0),
+                    static_cast<int16_t>(iy1), static_cast<int16_t>(ix1)});
+    MacRect localBox{static_cast<int16_t>(ly), static_cast<int16_t>(lx),
+                     static_cast<int16_t>(ly + h), static_cast<int16_t>(lx + w)};
+    if (qd.colorMode()) qd.fillRectRGB(localBox, {255, 255, 255});
+    else qd.fillRect(localBox, QuickDraw::PAT_WHITE);
+
+    static constexpr int kMaxIframeDepth = 3;
+    if (!childBuilt_ && owner_->iframeDepth < kMaxIframeDepth) {
+        childBuilt_ = true;
+        std::string childHtml;
+        std::string childBase = owner_->baseUrl;
+        if (!srcdoc_.empty()) {
+            childHtml = srcdoc_;
+        } else if (toLowerASCII(src_).rfind("data:text/html", 0) == 0) {
+            size_t comma = src_.find(',');
+            if (comma != std::string::npos) {
+                std::string meta = toLowerASCII(src_.substr(5, comma - 5));
+                std::string payload = src_.substr(comma + 1);
+                if (meta.find(";base64") != std::string::npos) {
+                    auto bytes = decodeBase64(payload);
+                    childHtml.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                } else {
+                    childHtml = percentDecode(payload);
+                }
+            }
+        } else if (toLowerASCII(src_) == "about:blank") {
+            childHtml = "<html><body style=\"margin:0;background:#ffffff;\"></body></html>";
+        } else if (toLowerASCII(src_).rfind("about:", 0) == 0) {
+            childHtml = "<html><body style=\"margin:6px;font-family:Arial,sans-serif;font-size:12px;\">"
+                        "<b>" + escapeHtml(src_) + "</b></body></html>";
+        } else if (!src_.empty()) {
+            std::string label = !title_.empty() ? title_ : src_;
+            childHtml = "<html><body style=\"margin:8px;font-family:Arial,sans-serif;font-size:12px;color:#445;\">"
+                        "<div>Nested frame: " + escapeHtml(label) + "</div></body></html>";
+        }
+        if (!childHtml.empty()) {
+            childContainer_ = std::make_unique<QuickDrawHtmlContainer>(qd);
+            childContainer_->iframeDepth = owner_->iframeDepth + 1;
+            childContainer_->widgets = owner_->widgets;
+            childContainer_->baseUrl = childBase;
+            childContainer_->clientRect = {0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)};
+            std::string prep = preprocessModernHtml(childBase, childHtml, w);
+            static const std::string kFrameCss = std::string(litehtml::master_css) + "\n" + kExtraUserAgentCSS;
+            childDoc_ = litehtml::document::createFromString(prep, childContainer_.get(), kFrameCss);
+            if (childDoc_) {
+                childDoc_->render(litehtml::pixel_t(w));
+                lastChildW_ = w;
+            }
+        }
+    }
+
+    if (childDoc_ && childContainer_) {
+        if (std::abs(lastChildW_ - w) > 2) {
+            childContainer_->clientRect = {0, 0, static_cast<int16_t>(h), static_cast<int16_t>(w)};
+            childDoc_->render(litehtml::pixel_t(w));
+            lastChildW_ = w;
+        }
+        childContainer_->originOffsetX = lx;
+        childContainer_->originOffsetY = ly;
+        childContainer_->currentScrollY = 0;
+        childContainer_->opacityStack.clear();
+        childContainer_->transformStack.clear();
+        childContainer_->maskStack.clear();
+        childContainer_->filterStack.clear();
+        childContainer_->clipPathStack.clear();
+        litehtml::position childClip(0_px, 0_px, litehtml::pixel_t(w), litehtml::pixel_t(h));
+        childDoc_->draw(0, 0_px, 0_px, &childClip);
+    }
+
+    // Draw outer border cleanly around the iframe
+    qd.state() = saved;
+    const auto& bdr = css().get_borders();
+    if (bdr.is_visible()) {
+        litehtml::position borderBox = pos;
+        borderBox.x -= ri->padding_left() + ri->border_left();
+        borderBox.y -= ri->padding_top() + ri->border_top();
+        borderBox.width += ri->padding_left() + ri->padding_right() + ri->border_left() + ri->border_right();
+        borderBox.height += ri->padding_top() + ri->padding_bottom() + ri->border_top() + ri->border_bottom();
+        owner_->draw_borders(0, bdr, borderBox, false, clip_chain);
+    }
+}
+
+void FieldsetElement::draw(litehtml::uint_ptr hdc, litehtml::pixel_t x, litehtml::pixel_t y,
+                           const litehtml::position* clip, const litehtml::clipping* clip_chain,
+                           const std::shared_ptr<litehtml::render_item>& ri) {
+    if (!owner_ || owner_->skipPaint) return;
+    // Locate first <legend> child's laid-out render box so we can paint an authentic notched top border!
+    std::shared_ptr<litehtml::render_item> legendRi;
+    for (const auto& ch : ri->children()) {
+        if (ch && ch->src_el()) {
+            const char* tn = ch->src_el()->get_tagName();
+            if (tn && toLowerASCII(tn) == "legend") {
+                legendRi = ch;
+                break;
+            }
+        }
+    }
+    if (!legendRi) {
+        litehtml::html_tag::draw(hdc, x, y, clip, clip_chain, ri);
+        return;
+    }
+
+    // 1. Paint background only (not full un-notched borders)
+    draw_background(hdc, x, y, clip, clip_chain, ri);
+
+    // 2. Compute border box and legend notch interval on top edge
+    litehtml::position bpos = ri->pos();
+    bpos.x += x - ri->padding_left() - ri->border_left();
+    bpos.y += y - ri->padding_top() - ri->border_top();
+    bpos.width += ri->padding_left() + ri->padding_right() + ri->border_left() + ri->border_right();
+    bpos.height += ri->padding_top() + ri->padding_bottom() + ri->border_top() + ri->border_bottom();
+
+    int tdx = 0, tdy = 0;
+    owner_->currentTranslate(tdx, tdy);
+    ActiveClipBox cb = computeClipBox(owner_->qd(), owner_->originOffsetX + tdx, owner_->originOffsetY + tdy, clip_chain);
+    if (cb.x0 >= cb.x1 || cb.y0 >= cb.y1) return;
+
+    const auto& bdr = css().get_borders();
+    if (!bdr.is_visible()) return;
+    int gxOff = owner_->qd().state().origin.h + owner_->originOffsetX + tdx;
+    int gyOff = owner_->qd().state().origin.v + owner_->originOffsetY + tdy;
+
+    int bx0 = gxOff + static_cast<int>(std::lround(bpos.x.value()));
+    int by0 = gyOff + static_cast<int>(std::lround(bpos.y.value()));
+    int bx1 = gxOff + static_cast<int>(std::lround(bpos.x.value() + bpos.width.value()));
+    int by1 = gyOff + static_cast<int>(std::lround(bpos.y.value() + bpos.height.value()));
+
+    float legVpX = ri->pos().x.value() + x.value() + legendRi->pos().x.value() - legendRi->padding_left().value();
+    float legW = legendRi->pos().width.value() + legendRi->padding_left().value() + legendRi->padding_right().value();
+    int notchX0 = gxOff + static_cast<int>(std::floor(legVpX)) - 3;
+    int notchX1 = gxOff + static_cast<int>(std::ceil(legVpX + legW)) + 3;
+
+    auto paintBar = [&](const litehtml::css_border& b, int thickness, int x0, int y0, int x1, int y1) {
+        if (thickness <= 0 || b.style == litehtml::border_style_none ||
+            b.style == litehtml::border_style_hidden || b.color.alpha == 0) return;
+        x0 = std::max(x0, cb.x0); y0 = std::max(y0, cb.y0);
+        x1 = std::min(x1, cb.x1); y1 = std::min(y1, cb.y1);
+        if (x0 >= x1 || y0 >= y1) return;
+        RGBColor col = owner_->qd().colorMode() ? RGBColor{b.color.red, b.color.green, b.color.blue} : RGBColor{0, 0, 0};
+        uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(b.color.alpha * owner_->currentOpacity())), 0, 255));
+        if (owner_->hasActiveFilter()) owner_->applyActiveFilters(col, a);
+        for (int gy = y0; gy < y1; ++gy) {
+            for (int gx = x0; gx < x1; ++gx) {
+                blendPixelFast(owner_->qd(), gx, gy, col, a);
+            }
+        }
+    };
+    int tw = std::max(0, static_cast<int>(std::lround(ri->border_top().value())));
+    int bw = std::max(0, static_cast<int>(std::lround(ri->border_bottom().value())));
+    int lw = std::max(0, static_cast<int>(std::lround(ri->border_left().value())));
+    int rw = std::max(0, static_cast<int>(std::lround(ri->border_right().value())));
+    // Top border split cleanly around <legend> notch!
+    paintBar(bdr.top,    tw, bx0, by0, std::min(bx1, notchX0), by0 + tw);
+    paintBar(bdr.top,    tw, std::max(bx0, notchX1), by0, bx1, by0 + tw);
+    paintBar(bdr.bottom, bw, bx0, by1 - bw, bx1, by1);
+    paintBar(bdr.left,   lw, bx0, by0, bx0 + lw, by1);
+    paintBar(bdr.right,  rw, bx1 - rw, by0, bx1, by1);
 }
 
 // =========================================================================
@@ -6018,7 +6918,7 @@ void MediaElement::startPlayback(double seekSec) {
 void MediaElement::draw(litehtml::uint_ptr, litehtml::pixel_t x, litehtml::pixel_t y,
                         const litehtml::position* clip, const litehtml::clipping* clip_chain,
                         const std::shared_ptr<litehtml::render_item>& ri) {
-    if (!owner_) return;
+    if (!owner_ || owner_->skipPaint) return;
     ensureSourcesParsed();
 
     litehtml::position pos = ri->pos();
@@ -6261,9 +7161,108 @@ struct JsExecContext {
     std::function<int()> getScrollY;
     std::function<void(const std::string&)> onClipboardWrite;
     std::shared_ptr<litehtml::document> liveDoc;
+    QuickDrawHtmlContainer* container = nullptr;
     std::unordered_map<std::string, CanvasSurface>* canvasSurfaces = nullptr;
     bool canvasDirty = false;
 };
+
+// Self-contained RFC 2083 PNG encoder (zero external deps, 100% valid RGBA PNG for canvas.toDataURL)
+static std::string encodeRgbaToPngBase64(const uint8_t* rgba, int w, int h) {
+    if (!rgba || w <= 0 || h <= 0) return {};
+    static uint32_t crcTab[256];
+    static bool crcReady = false;
+    if (!crcReady) {
+        for (uint32_t n = 0; n < 256; ++n) {
+            uint32_t c = n;
+            for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            crcTab[n] = c;
+        }
+        crcReady = true;
+    }
+    auto crc32 = [](const uint8_t* data, size_t len) -> uint32_t {
+        uint32_t c = 0xFFFFFFFFu;
+        for (size_t i = 0; i < len; ++i) c = crcTab[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
+        return c ^ 0xFFFFFFFFu;
+    };
+    auto pushU32BE = [](std::vector<uint8_t>& out, uint32_t v) {
+        out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+        out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+        out.push_back(static_cast<uint8_t>(v & 0xFF));
+    };
+    auto pushChunk = [&](std::vector<uint8_t>& out, const char type[4], const std::vector<uint8_t>& payload) {
+        pushU32BE(out, static_cast<uint32_t>(payload.size()));
+        size_t typePos = out.size();
+        out.insert(out.end(), type, type + 4);
+        out.insert(out.end(), payload.begin(), payload.end());
+        uint32_t c = crc32(out.data() + typePos, 4 + payload.size());
+        pushU32BE(out, c);
+    };
+
+    // Uncompressed scanlines: 1 filter byte (0=None) + w*4 RGBA bytes per row
+    const size_t rowBytes = 1u + static_cast<size_t>(w) * 4u;
+    std::vector<uint8_t> raw;
+    raw.reserve(rowBytes * static_cast<size_t>(h));
+    uint32_t s1 = 1, s2 = 0;
+    for (int y = 0; y < h; ++y) {
+        raw.push_back(0);
+        s1 = (s1 + 0) % 65521u; s2 = (s2 + s1) % 65521u;
+        const uint8_t* src = rgba + static_cast<size_t>(y * w) * 4u;
+        for (int x = 0; x < w * 4; ++x) {
+            uint8_t b = src[x];
+            raw.push_back(b);
+            s1 = (s1 + b) % 65521u; s2 = (s2 + s1) % 65521u;
+        }
+    }
+
+    // Wrap raw scanlines in valid zlib stored blocks (max 65535 bytes per block)
+    std::vector<uint8_t> zdat;
+    zdat.reserve(raw.size() + (raw.size() / 65535u + 2u) * 5u + 8u);
+    zdat.push_back(0x78); // CMF: deflate, 32K window
+    zdat.push_back(0x01); // FLG: no dict, check bits valid (0x7801 % 31 == 0)
+    size_t off = 0;
+    while (off < raw.size()) {
+        size_t chunk = std::min<size_t>(65535u, raw.size() - off);
+        bool last = (off + chunk >= raw.size());
+        zdat.push_back(last ? 0x01 : 0x00);
+        uint16_t len = static_cast<uint16_t>(chunk);
+        uint16_t nlen = static_cast<uint16_t>(~len);
+        zdat.push_back(static_cast<uint8_t>(len & 0xFF));
+        zdat.push_back(static_cast<uint8_t>((len >> 8) & 0xFF));
+        zdat.push_back(static_cast<uint8_t>(nlen & 0xFF));
+        zdat.push_back(static_cast<uint8_t>((nlen >> 8) & 0xFF));
+        zdat.insert(zdat.end(), raw.begin() + static_cast<ptrdiff_t>(off),
+                    raw.begin() + static_cast<ptrdiff_t>(off + chunk));
+        off += chunk;
+    }
+    pushU32BE(zdat, (s2 << 16) | s1); // Adler-32
+
+    std::vector<uint8_t> png;
+    static const uint8_t kSig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    png.insert(png.end(), kSig, kSig + 8);
+    std::vector<uint8_t> ihdr;
+    pushU32BE(ihdr, static_cast<uint32_t>(w));
+    pushU32BE(ihdr, static_cast<uint32_t>(h));
+    ihdr.push_back(8); // bit depth
+    ihdr.push_back(6); // RGBA
+    ihdr.push_back(0); ihdr.push_back(0); ihdr.push_back(0);
+    pushChunk(png, "IHDR", ihdr);
+    pushChunk(png, "IDAT", zdat);
+    pushChunk(png, "IEND", {});
+
+    static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string b64;
+    b64.reserve(((png.size() + 2) / 3) * 4);
+    int val = 0, valb = -6;
+    for (uint8_t c : png) {
+        val = (val << 8) + c;
+        valb += 8;
+        while (valb >= 0) { b64.push_back(kB64[(val >> valb) & 0x3F]); valb -= 6; }
+    }
+    if (valb > -6) b64.push_back(kB64[((val << 8) >> (valb + 8)) & 0x3F]);
+    while (b64.size() % 4) b64.push_back('=');
+    return b64;
+}
 
 struct WebClipboardStore {
     sync::mutex mu;
@@ -6493,6 +7492,8 @@ static JSValue jsNativeFetchSync(JSContext* ctx, JSValueConst, int argc, JSValue
 
     std::string method = "GET";
     std::string reqBody;
+    std::string reqContentType;
+    std::vector<std::pair<std::string, std::string>> reqHeaders;
     if (argc >= 2 && JS_IsString(argv[1])) {
         const char* m = JS_ToCString(ctx, argv[1]);
         if (m && *m) {
@@ -6505,6 +7506,29 @@ static JSValue jsNativeFetchSync(JSContext* ctx, JSValueConst, int argc, JSValue
         size_t blen = 0;
         const char* b = JS_ToCStringLen(ctx, &blen, argv[2]);
         if (b) { reqBody.assign(b, blen); JS_FreeCString(ctx, b); }
+    }
+    if (argc >= 4 && JS_IsObject(argv[3])) {
+        JSPropertyEnum* ptab = nullptr;
+        uint32_t plen = 0;
+        if (JS_GetOwnPropertyNames(ctx, &ptab, &plen, argv[3], JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+            for (uint32_t i = 0; i < plen && i < 64; ++i) {
+                const char* hk = JS_AtomToCString(ctx, ptab[i].atom);
+                JSValue hv = JS_GetProperty(ctx, argv[3], ptab[i].atom);
+                if (hk && JS_IsString(hv)) {
+                    const char* vs = JS_ToCString(ctx, hv);
+                    if (vs) {
+                        std::string k(hk), v(vs);
+                        if (toLowerASCII(k) == "content-type") reqContentType = v;
+                        reqHeaders.push_back({std::move(k), std::move(v)});
+                        JS_FreeCString(ctx, vs);
+                    }
+                }
+                JS_FreeValue(ctx, hv);
+                if (hk) JS_FreeCString(ctx, hk);
+                JS_FreeAtom(ctx, ptab[i].atom);
+            }
+            js_free(ctx, ptab);
+        }
     }
 
     auto t0 = std::chrono::steady_clock::now();
@@ -6525,9 +7549,10 @@ static JSValue jsNativeFetchSync(JSContext* ctx, JSValueConst, int argc, JSValue
             resp.finalUrl = resolved;
             size_t semi = meta.find(';');
             resp.contentType = (semi == std::string::npos) ? meta : meta.substr(0, semi);
+            if (!resp.contentType.empty()) resp.responseHeaders["content-type"] = resp.contentType;
         }
-    } else if (method == "POST") {
-        resp = HttpClient::post(resolved, reqBody, 8);
+    } else if (method != "GET" || !reqHeaders.empty()) {
+        resp = HttpClient::request(method, resolved, reqBody, reqContentType, reqHeaders, 8);
     } else {
         resp = HttpClient::getCached(resolved, jctx ? jctx->pageUrl : "", 5);
     }
@@ -6540,6 +7565,14 @@ static JSValue jsNativeFetchSync(JSContext* ctx, JSValueConst, int argc, JSValue
     JS_SetPropertyStr(ctx, obj, "statusText", JS_NewString(ctx, resp.ok ? "OK" : resp.error.c_str()));
     JS_SetPropertyStr(ctx, obj, "url", JS_NewString(ctx, resp.finalUrl.c_str()));
     JS_SetPropertyStr(ctx, obj, "contentType", JS_NewString(ctx, resp.contentType.c_str()));
+    JSValue hdrObj = JS_NewObject(ctx);
+    if (!resp.contentType.empty()) {
+        JS_SetPropertyStr(ctx, hdrObj, "content-type", JS_NewString(ctx, resp.contentType.c_str()));
+    }
+    for (const auto& kv : resp.responseHeaders) {
+        JS_SetPropertyStr(ctx, hdrObj, kv.first.c_str(), JS_NewString(ctx, kv.second.c_str()));
+    }
+    JS_SetPropertyStr(ctx, obj, "headers", hdrObj);
     std::string body = resp.bodyAsString();
     JS_SetPropertyStr(ctx, obj, "bodyText", JS_NewStringLen(ctx, body.data(), body.size()));
     return obj;
@@ -6618,6 +7651,175 @@ static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
 
     svg::RGBA black{0, 0, 0, 255, false, false, false, {}};
 
+    auto readStyleColorOrGrad = [&](int idx, const svg::Mat2D& mat, svg::RGBA& outCol,
+                                    svg::LinearGrad& outGrad, bool& hasGrad) {
+        hasGrad = false;
+        outCol = black;
+        if (idx >= argc) return;
+        if (JS_IsObject(argv[idx])) {
+            JSValue isG = JS_GetPropertyStr(ctx, argv[idx], "__isGradient");
+            bool gFlag = JS_ToBool(ctx, isG) > 0;
+            JS_FreeValue(ctx, isG);
+            if (gFlag) {
+                auto propD = [&](const char* nm) -> float {
+                    JSValue v = JS_GetPropertyStr(ctx, argv[idx], nm);
+                    double d = 0.0;
+                    JS_ToFloat64(ctx, &d, v);
+                    JS_FreeValue(ctx, v);
+                    return static_cast<float>(d);
+                };
+                outGrad.isRadial = false;
+                outGrad.objectBoundingBox = false;
+                float x0 = propD("x0"), y0 = propD("y0"), x1 = propD("x1"), y1 = propD("y1");
+                mat.apply(x0, y0, outGrad.x1, outGrad.y1);
+                mat.apply(x1, y1, outGrad.x2, outGrad.y2);
+                outGrad.stops.clear();
+                JSValue stArr = JS_GetPropertyStr(ctx, argv[idx], "stops");
+                if (JS_IsObject(stArr)) {
+                    JSValue lenV = JS_GetPropertyStr(ctx, stArr, "length");
+                    uint32_t slen = 0;
+                    JS_ToUint32(ctx, &slen, lenV);
+                    JS_FreeValue(ctx, lenV);
+                    for (uint32_t i = 0; i < slen && i < 32; ++i) {
+                        JSValue sObj = JS_GetPropertyUint32(ctx, stArr, i);
+                        if (JS_IsObject(sObj)) {
+                            JSValue ov = JS_GetPropertyStr(ctx, sObj, "o");
+                            JSValue cv = JS_GetPropertyStr(ctx, sObj, "c");
+                            double off = 0.0;
+                            JS_ToFloat64(ctx, &off, ov);
+                            const char* cs = JS_ToCString(ctx, cv);
+                            svg::GradStop gs;
+                            gs.offset = std::clamp(static_cast<float>(off), 0.0f, 1.0f);
+                            svg::parseSvgColor(cs ? cs : "#000000", gs.color, black);
+                            if (cs) JS_FreeCString(ctx, cs);
+                            JS_FreeValue(ctx, ov);
+                            JS_FreeValue(ctx, cv);
+                            outGrad.stops.push_back(gs);
+                        }
+                        JS_FreeValue(ctx, sObj);
+                    }
+                    std::sort(outGrad.stops.begin(), outGrad.stops.end(),
+                              [](const svg::GradStop& a, const svg::GradStop& b) { return a.offset < b.offset; });
+                }
+                JS_FreeValue(ctx, stArr);
+                if (!outGrad.stops.empty()) { hasGrad = true; return; }
+            }
+        }
+        svg::parseSvgColor(readStr(idx), outCol, black);
+    };
+
+    if (op == "toDataURL") {
+        std::string b64 = encodeRgbaToPngBase64(surf.rgba.data(), surf.width, surf.height);
+        std::string uri = "data:image/png;base64," + b64;
+        return JS_NewStringLen(ctx, uri.data(), uri.size());
+    }
+
+    if (op == "drawImage" && argc >= 14) {
+        // argv: [4]=srcKind ('canvas'|'img'), [5]=srcKeyOrUrl, [6]=sx, [7]=sy, [8]=sw, [9]=sh,
+        //       [10]=dx, [11]=dy, [12]=dw, [13]=dh, [14]=alpha, [15]=mat
+        std::string srcKind = readStr(4);
+        std::string srcId = readStr(5);
+        const uint8_t* srcRgba = nullptr;
+        int imgW = 0, imgH = 0;
+        std::shared_ptr<const DecodedImage> decodedHold;
+        std::vector<uint8_t> selfCopy;
+
+        if (srcKind == "canvas") {
+            auto it = jctx->canvasSurfaces->find(srcId);
+            if (it != jctx->canvasSurfaces->end() && !it->second.rgba.empty()) {
+                imgW = it->second.width;
+                imgH = it->second.height;
+                if (srcId == key) {
+                    selfCopy = it->second.rgba;
+                    srcRgba = selfCopy.data();
+                } else {
+                    srcRgba = it->second.rgba.data();
+                }
+            }
+        } else if (!srcId.empty()) {
+            if (srcId.rfind("data:", 0) == 0) {
+                auto dec = std::make_shared<DecodedImage>();
+                if (decodeDataUriImage(srcId, *dec) && dec->ready && !dec->rgba.empty()) {
+                    imgW = dec->width;
+                    imgH = dec->height;
+                    srcRgba = dec->rgba.data();
+                    decodedHold = std::move(dec);
+                }
+            } else if (jctx->container) {
+                std::string resolved = HttpClient::resolveUrl(jctx->pageUrl, srcId);
+                sync::lock_guard<sync::mutex> lk(jctx->container->imgMutex);
+                auto it = jctx->container->imgCache.find(resolved);
+                if (it != jctx->container->imgCache.end() && it->second && it->second->ready && !it->second->rgba.empty()) {
+                    decodedHold = it->second;
+                    imgW = decodedHold->width;
+                    imgH = decodedHold->height;
+                    srcRgba = decodedHold->rgba.data();
+                }
+            }
+        }
+        if (!srcRgba || imgW <= 0 || imgH <= 0) return JS_UNDEFINED;
+
+        float sx = static_cast<float>(readDouble(6, 0.0));
+        float sy = static_cast<float>(readDouble(7, 0.0));
+        float sw = static_cast<float>(readDouble(8, -1.0));
+        float sh = static_cast<float>(readDouble(9, -1.0));
+        if (sw < 0.0f) sw = static_cast<float>(imgW);
+        if (sh < 0.0f) sh = static_cast<float>(imgH);
+        float dx = static_cast<float>(readDouble(10, 0.0));
+        float dy = static_cast<float>(readDouble(11, 0.0));
+        float dw = static_cast<float>(readDouble(12, -1.0));
+        float dh = static_cast<float>(readDouble(13, -1.0));
+        if (dw < 0.0f) dw = sw;
+        if (dh < 0.0f) dh = sh;
+        float alpha = std::clamp(static_cast<float>(readDouble(14, 1.0)), 0.0f, 1.0f);
+        svg::Mat2D mat = readMat(15);
+        if (dw <= 0.0f || dh <= 0.0f || sw <= 0.0f || sh <= 0.0f || alpha <= 0.001f) return JS_UNDEFINED;
+
+        float det = mat.a * mat.d - mat.b * mat.c;
+        if (std::fabs(det) < 1e-6f) return JS_UNDEFINED;
+        float xs[4] = {dx, dx + dw, dx + dw, dx};
+        float ys[4] = {dy, dy, dy + dh, dy + dh};
+        float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+        for (int k = 0; k < 4; ++k) {
+            float tx, ty;
+            mat.apply(xs[k], ys[k], tx, ty);
+            minX = std::min(minX, tx); maxX = std::max(maxX, tx);
+            minY = std::min(minY, ty); maxY = std::max(maxY, ty);
+        }
+        int x0 = std::max(0, static_cast<int>(std::floor(minX)));
+        int y0 = std::max(0, static_cast<int>(std::floor(minY)));
+        int x1 = std::min(surf.width, static_cast<int>(std::ceil(maxX)));
+        int y1 = std::min(surf.height, static_cast<int>(std::ceil(maxY)));
+        for (int py = y0; py < y1; ++py) {
+            uint8_t* dstRow = surf.rgba.data() + static_cast<size_t>(py * surf.width) * 4u;
+            float qy = static_cast<float>(py) + 0.5f - mat.f;
+            for (int px = x0; px < x1; ++px) {
+                float qx = static_cast<float>(px) + 0.5f - mat.e;
+                float lx = (mat.d * qx - mat.c * qy) / det;
+                float ly = (-mat.b * qx + mat.a * qy) / det;
+                if (lx < dx || lx >= dx + dw || ly < dy || ly >= dy + dh) continue;
+                float u = (lx - dx) / dw;
+                float v = (ly - dy) / dh;
+                int ix = std::clamp(static_cast<int>(std::floor(sx + u * sw)), 0, imgW - 1);
+                int iy = std::clamp(static_cast<int>(std::floor(sy + v * sh)), 0, imgH - 1);
+                const uint8_t* sp = srcRgba + static_cast<size_t>(iy * imgW + ix) * 4u;
+                float sa = (static_cast<float>(sp[3]) / 255.0f) * alpha;
+                if (sa <= 0.001f) continue;
+                uint8_t* dp = dstRow + static_cast<size_t>(px) * 4u;
+                float da = static_cast<float>(dp[3]) / 255.0f;
+                float outA = sa + da * (1.0f - sa);
+                if (outA > 1e-4f) {
+                    dp[0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((sp[0] * sa + dp[0] * da * (1.0f - sa)) / outA)), 0, 255));
+                    dp[1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((sp[1] * sa + dp[1] * da * (1.0f - sa)) / outA)), 0, 255));
+                    dp[2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((sp[2] * sa + dp[2] * da * (1.0f - sa)) / outA)), 0, 255));
+                    dp[3] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(outA * 255.0f)), 0, 255));
+                }
+            }
+        }
+        jctx->canvasDirty = true;
+        return JS_UNDEFINED;
+    }
+
     if (op == "clearRect" && argc >= 8) {
         int x0 = std::max(0, static_cast<int>(std::floor(readDouble(4))));
         int y0 = std::max(0, static_cast<int>(std::floor(readDouble(5))));
@@ -6641,19 +7843,28 @@ static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
         float h = static_cast<float>(readDouble(7));
         if (w < 0.0f) { x += w; w = -w; }
         if (h < 0.0f) { y += h; h = -h; }
-        svg::RGBA col = black;
-        svg::parseSvgColor(readStr(8), col, black);
         float alpha = std::clamp(static_cast<float>(readDouble(9, 1.0)), 0.0f, 1.0f);
         float lineW = std::max(0.5f, static_cast<float>(readDouble(10, 1.0)));
         svg::Mat2D mat = readMat(11);
+        svg::RGBA col = black;
+        svg::LinearGrad grad;
+        bool hasGrad = false;
+        readStyleColorOrGrad(8, mat, col, grad, hasGrad);
         svg::SubPath sp;
         sp.closed = true;
-        sp.pts = {{x, y}, {x + w, y}, {x + w, y + h}, {x, y + h}};
-        std::vector<svg::SubPath> subs{std::move(sp)};
+        sp.pts.reserve(4);
+        sp.pts.push_back({x, y});
+        sp.pts.push_back({x + w, y});
+        sp.pts.push_back({x + w, y + h});
+        sp.pts.push_back({x, y + h});
+        std::vector<svg::SubPath> subs;
+        subs.push_back(std::move(sp));
         if (op == "fillRect") {
-            svg::rasterizeSubpaths(surf.rgba, surf.width, surf.height, subs, mat, col, alpha, false);
+            svg::rasterizeSubpaths(surf.rgba, surf.width, surf.height, subs, mat, col, alpha, false,
+                                   hasGrad ? &grad : nullptr);
         } else {
-            svg::strokeSubpaths(surf.rgba, surf.width, surf.height, subs, mat, col, lineW, alpha);
+            svg::strokeSubpaths(surf.rgba, surf.width, surf.height, subs, mat,
+                                hasGrad ? grad.stops.front().color : col, lineW, alpha);
         }
         jctx->canvasDirty = true;
         return JS_UNDEFINED;
@@ -6661,11 +7872,13 @@ static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
 
     if ((op == "fillPath" || op == "strokePath") && argc >= 9) {
         JSValue pathArr = argv[4];
-        svg::RGBA col = black;
-        svg::parseSvgColor(readStr(5), col, black);
         float alpha = std::clamp(static_cast<float>(readDouble(6, 1.0)), 0.0f, 1.0f);
         float lineW = std::max(0.5f, static_cast<float>(readDouble(7, 1.0)));
         svg::Mat2D mat = readMat(8);
+        svg::RGBA col = black;
+        svg::LinearGrad grad;
+        bool hasGrad = false;
+        readStyleColorOrGrad(5, mat, col, grad, hasGrad);
 
         std::vector<svg::SubPath> subs;
         if (JS_IsObject(pathArr)) {
@@ -6705,9 +7918,11 @@ static JSValue jsCanvasOp(JSContext* ctx, JSValueConst, int argc, JSValueConst* 
         }
         if (!subs.empty()) {
             if (op == "fillPath") {
-                svg::rasterizeSubpaths(surf.rgba, surf.width, surf.height, subs, mat, col, alpha, false);
+                svg::rasterizeSubpaths(surf.rgba, surf.width, surf.height, subs, mat, col, alpha, false,
+                                       hasGrad ? &grad : nullptr);
             } else {
-                svg::strokeSubpaths(surf.rgba, surf.width, surf.height, subs, mat, col, lineW, alpha);
+                svg::strokeSubpaths(surf.rgba, surf.width, surf.height, subs, mat,
+                                    hasGrad ? grad.stops.front().color : col, lineW, alpha);
             }
             jctx->canvasDirty = true;
         }
@@ -7383,14 +8598,46 @@ static const char* kWebApiPolyfillJS = R"JS(
       rotate: function(a) { var c = Math.cos(a), s = Math.sin(a); this._mat = mulMat(this._mat, [c, s, -s, c, 0, 0]); },
       setTransform: function(a, b, c, d, e, f) { this._mat = [a, b, c, d, e, f]; },
       resetTransform: function() { this._mat = [1, 0, 0, 1, 0, 0]; },
+      createLinearGradient: function(x0, y0, x1, y1) {
+        return {
+          __isGradient: true,
+          x0: Number(x0) || 0, y0: Number(y0) || 0,
+          x1: Number(x1) || 0, y1: Number(y1) || 0,
+          stops: [],
+          addColorStop: function(offset, color) {
+            this.stops.push({ o: Number(offset) || 0, c: String(color || '#000000') });
+          }
+        };
+      },
       clearRect: function(x, y, w, h) {
         g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'clearRect', x, y, w, h);
       },
       fillRect: function(x, y, w, h) {
-        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'fillRect', x, y, w, h, String(this.fillStyle), this.globalAlpha, this.lineWidth, this._mat);
+        var fs = (this.fillStyle && this.fillStyle.__isGradient) ? this.fillStyle : String(this.fillStyle);
+        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'fillRect', x, y, w, h, fs, this.globalAlpha, this.lineWidth, this._mat);
       },
       strokeRect: function(x, y, w, h) {
-        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'strokeRect', x, y, w, h, String(this.strokeStyle), this.globalAlpha, this.lineWidth, this._mat);
+        var ss = (this.strokeStyle && this.strokeStyle.__isGradient) ? this.strokeStyle : String(this.strokeStyle);
+        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'strokeRect', x, y, w, h, ss, this.globalAlpha, this.lineWidth, this._mat);
+      },
+      drawImage: function(src) {
+        if (!src) return;
+        var kind = (src.tagName === 'CANVAS') ? 'canvas' : 'img';
+        var idOrUrl = (kind === 'canvas') ? (src.id || src.__canvasKey || '__canvas_0') : String(src.src || (src.getAttribute && src.getAttribute('src')) || '');
+        var sx = 0, sy = 0, sw = -1, sh = -1, dx = 0, dy = 0, dw = -1, dh = -1;
+        if (arguments.length === 3) {
+          dx = Number(arguments[1]) || 0; dy = Number(arguments[2]) || 0;
+        } else if (arguments.length === 5) {
+          dx = Number(arguments[1]) || 0; dy = Number(arguments[2]) || 0;
+          dw = Number(arguments[3]) || 0; dh = Number(arguments[4]) || 0;
+        } else if (arguments.length >= 9) {
+          sx = Number(arguments[1]) || 0; sy = Number(arguments[2]) || 0;
+          sw = Number(arguments[3]) || 0; sh = Number(arguments[4]) || 0;
+          dx = Number(arguments[5]) || 0; dy = Number(arguments[6]) || 0;
+          dw = Number(arguments[7]) || 0; dh = Number(arguments[8]) || 0;
+        }
+        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'drawImage',
+                             kind, idOrUrl, sx, sy, sw, sh, dx, dy, dw, dh, this.globalAlpha, this._mat);
       },
       beginPath: function() { subpaths = []; curSub = null; },
       moveTo: function(x, y) {
@@ -7445,10 +8692,12 @@ static const char* kWebApiPolyfillJS = R"JS(
         }
       },
       fill: function() {
-        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'fillPath', subpaths, String(this.fillStyle), this.globalAlpha, this.lineWidth, this._mat);
+        var fs = (this.fillStyle && this.fillStyle.__isGradient) ? this.fillStyle : String(this.fillStyle);
+        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'fillPath', subpaths, fs, this.globalAlpha, this.lineWidth, this._mat);
       },
       stroke: function() {
-        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'strokePath', subpaths, String(this.strokeStyle), this.globalAlpha, this.lineWidth, this._mat);
+        var ss = (this.strokeStyle && this.strokeStyle.__isGradient) ? this.strokeStyle : String(this.strokeStyle);
+        g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'strokePath', subpaths, ss, this.globalAlpha, this.lineWidth, this._mat);
       },
       fillText: function(txt, x, y) {
         g.__macweb_canvas_op(this._key(), this._w(), this._h(), 'fillText', String(txt), x, y, String(this.fillStyle), this.globalAlpha, String(this.font), String(this.textAlign), String(this.textBaseline), this._mat);
@@ -7715,6 +8964,13 @@ static const char* kWebApiPolyfillJS = R"JS(
         }
         return null;
       },
+      toDataURL: function(type) {
+        if (this.tagName === 'CANVAS') {
+          var key = this.id || this.__canvasKey || '__canvas_0';
+          return g.__macweb_canvas_op(key, Number(this.width) || 300, Number(this.height) || 150, 'toDataURL', String(type || 'image/png'));
+        }
+        return '';
+      },
       getBoundingClientRect: function() {
         var bw = parseFloat(this.style && this.style.width) || Number(this.width) || (this === doc.documentElement ? (g.innerWidth || 800) : 100);
         var bh = parseFloat(this.style && this.style.height) || Number(this.height) || (this === doc.documentElement ? (g.innerHeight || 600) : 24);
@@ -7826,25 +9082,103 @@ static const char* kWebApiPolyfillJS = R"JS(
   g.getComputedStyle = function(el) { return { getPropertyValue: function(k) { return (el && el.style && el.style.getPropertyValue) ? el.style.getPropertyValue(k) : ''; } }; };
   g.matchMedia = function(q) { return { matches: false, media: String(q || ''), addListener: function(){}, removeListener: function(){}, addEventListener: function(){}, removeEventListener: function(){} }; };
 
+  // Fetch Headers & FormData classes
+  function Headers(init) {
+    this._map = Object.create(null);
+    if (init instanceof Headers) {
+      for (var k in init._map) this._map[k] = init._map[k];
+    } else if (Array.isArray(init)) {
+      for (var i = 0; i < init.length; i++) if (init[i] && init[i].length >= 2) this.set(init[i][0], init[i][1]);
+    } else if (init && typeof init === 'object') {
+      var ks = Object.keys(init);
+      for (var j = 0; j < ks.length; j++) this.set(ks[j], init[ks[j]]);
+    }
+  }
+  Headers.prototype.set = function(k, v) { this._map[String(k || '').toLowerCase()] = String(v); };
+  Headers.prototype.append = function(k, v) {
+    var lk = String(k || '').toLowerCase();
+    this._map[lk] = this._map[lk] ? (this._map[lk] + ', ' + String(v)) : String(v);
+  };
+  Headers.prototype.get = function(k) {
+    var lk = String(k || '').toLowerCase();
+    return Object.prototype.hasOwnProperty.call(this._map, lk) ? this._map[lk] : null;
+  };
+  Headers.prototype.has = function(k) { return Object.prototype.hasOwnProperty.call(this._map, String(k || '').toLowerCase()); };
+  Headers.prototype.delete = function(k) { delete this._map[String(k || '').toLowerCase()]; };
+  Headers.prototype.forEach = function(cb) {
+    var ks = Object.keys(this._map);
+    for (var i = 0; i < ks.length; i++) cb(this._map[ks[i]], ks[i], this);
+  };
+  g.Headers = Headers;
+
+  function FormData() { this._entries = []; }
+  FormData.prototype.append = function(k, v) { this._entries.push([String(k), String(v)]); };
+  FormData.prototype.set = function(k, v) {
+    var sk = String(k);
+    this._entries = this._entries.filter(function(p) { return p[0] !== sk; });
+    this._entries.push([sk, String(v)]);
+  };
+  FormData.prototype.get = function(k) {
+    for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0] === String(k)) return this._entries[i][1];
+    return null;
+  };
+  FormData.prototype.getAll = function(k) {
+    var out = [], sk = String(k);
+    for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0] === sk) out.push(this._entries[i][1]);
+    return out;
+  };
+  FormData.prototype.entries = function() { return this._entries.slice(); };
+  FormData.prototype.has = function(k) { return this.get(k) !== null; };
+  FormData.prototype.delete = function(k) {
+    var sk = String(k);
+    this._entries = this._entries.filter(function(p) { return p[0] !== sk; });
+  };
+  FormData.prototype.forEach = function(cb) {
+    for (var i = 0; i < this._entries.length; i++) cb(this._entries[i][1], this._entries[i][0], this);
+  };
+  g.FormData = FormData;
+
   g.fetch = function(url, opts) {
     if (opts && opts.signal && opts.signal.aborted) {
       return Promise.reject(opts.signal.reason || new Error('AbortError'));
     }
     var method = (opts && opts.method) ? String(opts.method) : 'GET';
-    var body = (opts && opts.body !== undefined && opts.body !== null) ? String(opts.body) : '';
-    var r = g.__macweb_fetch_sync(String(url), method, body);
-    var ct = r && r.contentType ? String(r.contentType) : '';
+    var reqHdrs = Object.create(null);
+    if (opts && opts.headers) {
+      var h = opts.headers;
+      if (h instanceof Headers) {
+        h.forEach(function(v, k) { reqHdrs[k] = v; });
+      } else if (typeof h === 'object') {
+        var hks = Object.keys(h);
+        for (var hi = 0; hi < hks.length; hi++) reqHdrs[hks[hi]] = String(h[hks[hi]]);
+      }
+    }
+    var body = '';
+    if (opts && opts.body !== undefined && opts.body !== null) {
+      if (opts.body instanceof FormData) {
+        var bnd = '----MacWebJSFormBoundary9xK2mQ';
+        var mp = '';
+        opts.body.forEach(function(v, k) {
+          mp += '--' + bnd + '\r\nContent-Disposition: form-data; name="' + k.replace(/"/g, '_') + '"\r\n\r\n' + v + '\r\n';
+        });
+        mp += '--' + bnd + '--\r\n';
+        body = mp;
+        if (!reqHdrs['Content-Type'] && !reqHdrs['content-type']) {
+          reqHdrs['Content-Type'] = 'multipart/form-data; boundary=' + bnd;
+        }
+      } else {
+        body = String(opts.body);
+      }
+    }
+    var r = g.__macweb_fetch_sync(String(url), method, body, reqHdrs);
+    var respHdrs = new Headers(r && r.headers ? r.headers : null);
+    if (r && r.contentType && !respHdrs.has('content-type')) respHdrs.set('content-type', r.contentType);
     var resp = {
       ok: !!(r && r.ok),
       status: r ? r.status : 0,
       statusText: r ? (r.statusText || '') : '',
       url: r ? r.url : String(url),
-      headers: {
-        get: function(k) {
-          if (String(k || '').toLowerCase() === 'content-type') return ct || null;
-          return null;
-        }
-      },
+      headers: respHdrs,
       text: function() { return Promise.resolve(r ? r.bodyText : ''); },
       json: function() { return Promise.resolve(JSON.parse(r && r.bodyText ? r.bodyText : '{}')); }
     };
@@ -7884,7 +9218,7 @@ static const char* kWebApiPolyfillJS = R"JS(
   doc.__applyInlineStyle = function(el, cssText) {
     if (el && el.style) applyInlineStyleString(el.style, cssText);
   };
-  doc.__registerPageElement = function(tag, id, cls, styleStr, textVal, valueVal, w, h, canvasKey, isOpen) {
+  doc.__registerPageElement = function(tag, id, cls, styleStr, textVal, valueVal, w, h, canvasKey, isOpen, srcVal) {
     var el = makeElement(tag);
     el.id = String(id || '');
     el.parentNode = doc.body;
@@ -7894,6 +9228,7 @@ static const char* kWebApiPolyfillJS = R"JS(
     if (textVal) { el.textContent = String(textVal); el.__dirtyText = false; el.__dirtyHtml = false; }
     if (valueVal) el.value = String(valueVal);
     if (isOpen) { el.open = true; el.attributes['open'] = ''; el.__dirtyOpen = false; }
+    if (srcVal) { el.src = String(srcVal); el.attributes['src'] = el.src; }
     if (w > 0) el.width = w;
     if (h > 0) el.height = h;
     if (canvasKey) el.__canvasKey = String(canvasKey);
@@ -8034,12 +9369,12 @@ static void setupBrowserGlobals(JSContext* ctx, const std::string& url, const st
     JS_SetPropertyStr(ctx, global, "console", con);
 
     JS_SetPropertyStr(ctx, global, "alert", JS_NewCFunction(ctx, jsConsoleLog, "alert", 1));
-    JS_SetPropertyStr(ctx, global, "__macweb_fetch_sync", JS_NewCFunction(ctx, jsNativeFetchSync, "__macweb_fetch_sync", 3));
+    JS_SetPropertyStr(ctx, global, "__macweb_fetch_sync", JS_NewCFunction(ctx, jsNativeFetchSync, "__macweb_fetch_sync", 4));
     JS_SetPropertyStr(ctx, global, "__macweb_storage_op", JS_NewCFunction(ctx, jsStorageOp, "__macweb_storage_op", 4));
     JS_SetPropertyStr(ctx, global, "__macweb_perf_now", JS_NewCFunction(ctx, jsPerfNow, "__macweb_perf_now", 0));
     JS_SetPropertyStr(ctx, global, "__macweb_btoa", JS_NewCFunction(ctx, jsBtoa, "__macweb_btoa", 1));
     JS_SetPropertyStr(ctx, global, "__macweb_atob", JS_NewCFunction(ctx, jsAtob, "__macweb_atob", 1));
-    JS_SetPropertyStr(ctx, global, "__macweb_canvas_op", JS_NewCFunction(ctx, jsCanvasOp, "__macweb_canvas_op", 13));
+    JS_SetPropertyStr(ctx, global, "__macweb_canvas_op", JS_NewCFunction(ctx, jsCanvasOp, "__macweb_canvas_op", 16));
     JS_SetPropertyStr(ctx, global, "__macweb_live_query", JS_NewCFunction(ctx, jsLiveQuery, "__macweb_live_query", 2));
     JS_SetPropertyStr(ctx, global, "__macweb_history_state", JS_NewCFunction(ctx, jsHistoryState, "__macweb_history_state", 2));
     JS_SetPropertyStr(ctx, global, "__macweb_scroll", JS_NewCFunction(ctx, jsScrollOp, "__macweb_scroll", 2));
@@ -8711,6 +10046,7 @@ std::string WebEngine::evalConsole(const std::string& expr) {
         tempJctx.consoleLog = &jsConsole_;
         tempJctx.consoleEntries = &consoleEntries_;
         tempJctx.liveDoc = doc_;
+        tempJctx.container = container_.get();
         tempJctx.canvasSurfaces = &container_->canvasSurfaces;
         tempJctx.onNetwork = [this](const std::string& m, const std::string& u, const HttpResponse& r, int d) {
             recordNetworkFromResponse(m, u, r, d);
@@ -9430,6 +10766,7 @@ std::string WebEngine::executePageScripts(const std::string& html) {
     st->jctx.startTime = std::chrono::steady_clock::now();
     st->jctx.consoleLog = &jsConsole_;
     st->jctx.consoleEntries = &consoleEntries_;
+    st->jctx.container = container_.get();
     st->jctx.canvasSurfaces = &container_->canvasSurfaces;
     st->jctx.onNetwork = [this](const std::string& m, const std::string& u, const HttpResponse& r, int d) {
         recordNetworkFromResponse(m, u, r, d);
@@ -9528,6 +10865,7 @@ std::string WebEngine::executePageScripts(const std::string& html) {
         std::string style;
         std::string text;
         std::string value;
+        std::string src;
         std::string canvasKey;
         int w = 0, h = 0;
         bool isOpen = false;
@@ -9568,6 +10906,7 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                     ide.cls = a.get("class");
                     ide.style = a.get("style");
                     ide.value = a.get("value");
+                    ide.src = a.get("src");
                     ide.isOpen = hasTagBooleanAttr(html.substr(lt, gt - lt + 1), "open");
                     if (isCanvas) {
                         int cw = a.has("width") ? std::clamp(std::atoi(a.get("width").c_str()), 1, 1024) : 300;
@@ -9654,7 +10993,7 @@ std::string WebEngine::executePageScripts(const std::string& html) {
             JSValue regElFn = JS_GetPropertyStr(ctx, docObj, "__registerPageElement");
             if (JS_IsFunction(ctx, regElFn)) {
                 for (const auto& ide : initialEls) {
-                    JSValue argv[10] = {
+                    JSValue argv[11] = {
                         JS_NewString(ctx, ide.tag.c_str()),
                         JS_NewString(ctx, ide.id.c_str()),
                         JS_NewString(ctx, ide.cls.c_str()),
@@ -9664,10 +11003,11 @@ std::string WebEngine::executePageScripts(const std::string& html) {
                         JS_NewInt32(ctx, ide.w),
                         JS_NewInt32(ctx, ide.h),
                         JS_NewString(ctx, ide.canvasKey.c_str()),
-                        JS_NewBool(ctx, ide.isOpen ? 1 : 0)
+                        JS_NewBool(ctx, ide.isOpen ? 1 : 0),
+                        JS_NewString(ctx, ide.src.c_str())
                     };
-                    JSValue elVal = JS_Call(ctx, regElFn, docObj, 10, argv);
-                    for (int k = 0; k < 10; ++k) JS_FreeValue(ctx, argv[k]);
+                    JSValue elVal = JS_Call(ctx, regElFn, docObj, 11, argv);
+                    for (int k = 0; k < 11; ++k) JS_FreeValue(ctx, argv[k]);
                     if (JS_IsObject(elVal) && !ide.dataAttrs.empty()) {
                         JSValue ds = JS_GetPropertyStr(ctx, elVal, "dataset");
                         for (const auto& dk : ide.dataAttrs) {
@@ -9809,6 +11149,8 @@ bool WebEngine::syncJsDomMutationsToHtml() {
         bool hasOpen = false;
         bool newOpen = false;
         bool newModal = false;
+        bool hasSrc = false;
+        std::string newSrc;
     };
     std::vector<ElementPatch> patches;
 
@@ -9992,6 +11334,8 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                     bool dStyle = readBool("__dirtyStyle");
                     bool dData = readBool("__dirtyDataset");
                     bool dOpen = readBool("__dirtyOpen");
+                    std::string curSrc = jsReadPropOrAttr(ctx, el, "src");
+                    bool dSrc = !curSrc.empty();
 
                     // Also detect direct el.style.color = ... mutations (since style is a plain object)
                     std::vector<std::pair<std::string, std::string>> curStyle;
@@ -10026,9 +11370,13 @@ bool WebEngine::syncJsDomMutationsToHtml() {
                     JS_FreeValue(ctx, dsObj);
                     if (!curData.empty()) dData = true;
 
-                    if (dHtml || dText || dClass || dStyle || dData || dOpen) {
+                    if (dHtml || dText || dClass || dStyle || dData || dOpen || dSrc) {
                         ElementPatch ep;
                         ep.id = eid;
+                        if (dSrc) {
+                            ep.hasSrc = true;
+                            ep.newSrc = std::move(curSrc);
+                        }
                         if (dOpen) {
                             ep.hasOpen = true;
                             ep.newOpen = readBool("open");
@@ -10155,6 +11503,12 @@ bool WebEngine::syncJsDomMutationsToHtml() {
         std::string origOpen = out.substr(oStart, oEnd - oStart + 1);
         std::string newOpen = origOpen;
         if (ep.hasClass) replaceOrInsertTagAttr(newOpen, "class", ep.newClass);
+        if (ep.hasSrc) {
+            svg::SvgAttrMap curAttrs = svg::parseTagAttrs(origOpen.substr(1, origOpen.size() - 2));
+            if (curAttrs.get("src") != ep.newSrc) {
+                replaceOrInsertTagAttr(newOpen, "src", ep.newSrc);
+            }
+        }
         if (ep.hasStyle) {
             svg::SvgAttrMap curAttrs = svg::parseTagAttrs(origOpen.substr(1, origOpen.size() - 2));
             auto curStyleMap = parseInlineStyleMap(curAttrs.get("style"));
@@ -10315,6 +11669,7 @@ void WebEngine::loadHtml(const std::string& url, const std::string& html, bool r
     stopAllMedia();
     resetPageJs();
     clearTextSelection();
+    clearFind();
     currentUrl_ = url;
     pageTitle_ = url;
     hoveredUrl_.clear();
@@ -10422,6 +11777,7 @@ void WebEngine::rebuildDocument(int width) {
     container_->transformStack.clear();
     container_->maskStack.clear();
     container_->filterStack.clear();
+    container_->clipPathStack.clear();
     container_->stickyItems.clear();
     container_->textRuns.clear();
 
@@ -10450,12 +11806,21 @@ void WebEngine::rebuildDocument(int width) {
         contentHeight_ = 0;
     }
     if (pageJs_) pageJs_->jctx.liveDoc = doc_;
+    if (!findQuery_.empty() && doc_) {
+        std::string savedQ = findQuery_;
+        int savedIdx = findCurrentIdx_;
+        findInPage(savedQ);
+        if (savedIdx >= 0 && savedIdx < findMatchCount()) {
+            findCurrentIdx_ = savedIdx;
+        }
+    }
 }
 
 void WebEngine::navigate(const std::string& rawUrl, bool addToHistory) {
     std::string url = trimASCII(rawUrl);
     if (url.empty()) return;
     clearTextSelection();
+    clearFind();
 
     if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0 && url.rfind("about:", 0) != 0) {
         url = "https://" + url;
@@ -10532,12 +11897,15 @@ void WebEngine::navigate(const std::string& rawUrl, bool addToHistory) {
 void WebEngine::navigatePost(const std::string& rawUrl, const std::string& formBody, bool addToHistory) {
     std::string url = trimASCII(rawUrl);
     if (url.empty()) return;
+    clearTextSelection();
+    clearFind();
 
     if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0 && url.rfind("about:", 0) != 0) {
         url = "https://" + url;
     }
 
     lastPostBody_ = formBody;
+    lastPostContentType_ = "application/x-www-form-urlencoded";
     if (addToHistory) {
         if (historyIdx_ + 1 < static_cast<int>(history_.size())) {
             history_.resize(static_cast<size_t>(historyIdx_ + 1));
@@ -10559,6 +11927,7 @@ void WebEngine::navigatePost(const std::string& rawUrl, const std::string& formB
         fetchReady_ = false;
         fetchRequestedUrl_ = url;
         fetchPostBody_ = formBody;
+        fetchPostContentType_ = lastPostContentType_;
         fetchIsPost_ = true;
     }
     loading_.store(true);
@@ -10566,9 +11935,71 @@ void WebEngine::navigatePost(const std::string& rawUrl, const std::string& formB
 
 #if defined(MACWEB_NO_THREADS)
 #else
-    fetchThread_ = std::thread([this, url, formBody]() {
+    std::string ct = lastPostContentType_;
+    fetchThread_ = std::thread([this, url, formBody, ct]() {
         auto t0 = std::chrono::steady_clock::now();
-        HttpResponse resp = HttpClient::post(url, formBody, 30);
+        HttpResponse resp = HttpClient::request("POST", url, formBody, ct, {}, 30);
+        int durMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+        sync::lock_guard<sync::mutex> lk(fetchMutex_);
+        fetchResult_ = std::move(resp);
+        fetchDurationMs_ = durMs;
+        fetchReady_ = true;
+        loading_.store(false);
+    });
+#endif
+}
+
+void WebEngine::navigatePostMultipart(const std::string& rawUrl,
+                                      const std::vector<std::pair<std::string, std::string>>& fields,
+                                      bool addToHistory) {
+    std::string url = trimASCII(rawUrl);
+    if (url.empty()) return;
+    clearTextSelection();
+    clearFind();
+
+    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0 && url.rfind("about:", 0) != 0) {
+        url = "https://" + url;
+    }
+
+    std::string boundary;
+    std::string mpBody = HttpClient::buildMultipartFormData(fields, boundary);
+    lastPostBody_ = mpBody;
+    lastPostContentType_ = "multipart/form-data; boundary=" + boundary;
+
+    if (addToHistory) {
+        if (historyIdx_ + 1 < static_cast<int>(history_.size())) {
+            history_.resize(static_cast<size_t>(historyIdx_ + 1));
+        }
+        history_.push_back(url);
+        historyIdx_ = static_cast<int>(history_.size()) - 1;
+    }
+
+    currentUrl_ = url;
+    if (url.rfind("about:", 0) == 0) {
+        loadHtml(url, "<html><head><title>POST Multipart " + escapeHtml(url) + "</title></head><body>"
+                      "<h1>POST Multipart " + escapeHtml(url) + "</h1><pre>" + escapeHtml(mpBody) + "</pre></body></html>", false);
+        return;
+    }
+
+    joinFetchThread();
+    {
+        sync::lock_guard<sync::mutex> lk(fetchMutex_);
+        fetchReady_ = false;
+        fetchRequestedUrl_ = url;
+        fetchPostBody_ = mpBody;
+        fetchPostContentType_ = lastPostContentType_;
+        fetchIsPost_ = true;
+    }
+    loading_.store(true);
+    statusText_ = "Uploading to " + url + "...";
+
+#if defined(MACWEB_NO_THREADS)
+#else
+    std::string ct = lastPostContentType_;
+    fetchThread_ = std::thread([this, url, mpBody, ct]() {
+        auto t0 = std::chrono::steady_clock::now();
+        HttpResponse resp = HttpClient::request("POST", url, mpBody, ct, {}, 30);
         int durMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count());
         sync::lock_guard<sync::mutex> lk(fetchMutex_);
@@ -10587,7 +12018,7 @@ bool WebEngine::poll() {
     if (loading_.load() && !fetchReady_) {
         auto t0 = std::chrono::steady_clock::now();
         fetchResult_ = fetchIsPost_
-            ? HttpClient::post(fetchRequestedUrl_, fetchPostBody_, 30)
+            ? HttpClient::request("POST", fetchRequestedUrl_, fetchPostBody_, fetchPostContentType_, {}, 30)
             : HttpClient::get(fetchRequestedUrl_, 15);
         fetchDurationMs_ = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count());
@@ -10941,11 +12372,77 @@ void WebEngine::render(const MacRect& viewport, bool drawScrollbar) {
         container_->transformStack.clear();
         container_->maskStack.clear();
         container_->filterStack.clear();
+        container_->clipPathStack.clear();
         container_->updateStickyPositions(scrollY_, vh);
 
         litehtml::position clipPos(0_px, 0_px, litehtml::pixel_t(vw), litehtml::pixel_t(vh));
         doc_->draw(0, 0_px, litehtml::pixel_t(-scrollY_), &clipPos);
         sortAndGroupTextRuns(container_->textRuns);
+
+        // Render Find-in-Page highlights (soft yellow #FFF176 for all matches, bright orange #FF9800 for active match!)
+        if (!container_->findMatches.empty()) {
+            int clipX0 = std::max<int>(0, clip.left);
+            int clipY0 = std::max<int>(0, clip.top);
+            int clipX1 = std::min<int>(qd_.screenWidth(), clip.right);
+            int clipY1 = std::min<int>(qd_.screenHeight(), clip.bottom);
+            const int sw = qd_.screenWidth();
+            const uint8_t* cfb = qd_.colorFramebuffer();
+            for (size_t mi = 0; mi < container_->findMatches.size(); ++mi) {
+                bool isActive = (static_cast<int>(mi) == findCurrentIdx_);
+                const uint32_t hr = isActive ? 255u : 255u;
+                const uint32_t hg = isActive ? 152u : 241u;
+                const uint32_t hb = isActive ? 0u   : 118u;
+                for (const auto& fr : container_->findMatches[mi].rects) {
+                    float vpY = fr.docY - static_cast<float>(scrollY_);
+                    if (vpY + fr.height < 0.0f || vpY > static_cast<float>(vh)) continue;
+                    int gx0 = std::max(clipX0, saved.origin.h + contentVp.left + static_cast<int>(std::floor(fr.docX)));
+                    int gx1 = std::min(clipX1, saved.origin.h + contentVp.left + static_cast<int>(std::ceil(fr.docX + fr.width)));
+                    int gy0 = std::max(clipY0, saved.origin.v + contentVp.top + static_cast<int>(std::floor(vpY)));
+                    int gy1 = std::min(clipY1, saved.origin.v + contentVp.top + static_cast<int>(std::ceil(vpY + fr.height)));
+                    if (gx0 >= gx1 || gy0 >= gy1) continue;
+                    if (qd_.colorMode()) {
+                        for (int gy = gy0; gy < gy1; ++gy) {
+                            const uint8_t* row = cfb + static_cast<size_t>(gy * sw) * 3;
+                            for (int gx = gx0; gx < gx1; ++gx) {
+                                const uint8_t* p = row + static_cast<size_t>(gx) * 3;
+                                qd_.setPixelRGBGlobal(gx, gy, {
+                                    static_cast<uint8_t>((static_cast<uint32_t>(p[0]) * hr + 127u) / 255u),
+                                    static_cast<uint8_t>((static_cast<uint32_t>(p[1]) * hg + 127u) / 255u),
+                                    static_cast<uint8_t>((static_cast<uint32_t>(p[2]) * hb + 127u) / 255u)
+                                });
+                            }
+                        }
+                        if (isActive) {
+                            RGBColor bcol{230, 81, 0};
+                            for (int gx = gx0; gx < gx1; ++gx) {
+                                qd_.setPixelRGBGlobal(gx, gy0, bcol);
+                                qd_.setPixelRGBGlobal(gx, gy1 - 1, bcol);
+                            }
+                            for (int gy = gy0; gy < gy1; ++gy) {
+                                qd_.setPixelRGBGlobal(gx0, gy, bcol);
+                                qd_.setPixelRGBGlobal(gx1 - 1, gy, bcol);
+                            }
+                        }
+                    } else {
+                        for (int gy = gy0; gy < gy1; ++gy) {
+                            for (int gx = gx0; gx < gx1; ++gx) {
+                                qd_.setPixelGlobal(gx, gy, !qd_.getPixelGlobal(gx, gy));
+                            }
+                        }
+                        if (isActive) {
+                            for (int gx = gx0; gx < gx1; ++gx) {
+                                qd_.setPixelGlobal(gx, gy0, true);
+                                qd_.setPixelGlobal(gx, gy1 - 1, true);
+                            }
+                            for (int gy = gy0; gy < gy1; ++gy) {
+                                qd_.setPixelGlobal(gx0, gy, true);
+                                qd_.setPixelGlobal(gx1 - 1, gy, true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Render soft blue Mac OS 7.5.5 selection highlight ({176, 210, 255}) in color mode
         // or crisp XOR invert in 1-bit monochrome mode!
@@ -11299,10 +12796,13 @@ bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
         auto form = findEnclosingForm(fc, doc_);
         std::string action = form ? form->get_attr("action", "") : "";
         std::string method = form ? toLowerASCII(form->get_attr("method", "get")) : "get";
+        std::string enctype = form ? toLowerASCII(form->get_attr("enctype", "")) : "";
         std::string target = action.empty() ? currentUrl_ : HttpClient::resolveUrl(currentUrl_, action);
         std::string payload;
+        std::vector<std::pair<std::string, std::string>> fields;
         auto appendField = [&](const std::string& k, const std::string& v) {
             if (k.empty()) return;
+            fields.push_back({k, v});
             if (!payload.empty()) payload.push_back('&');
             payload += percentEncodeQuery(k) + "=" + percentEncodeQuery(v);
         };
@@ -11326,7 +12826,11 @@ bool WebEngine::handleKeyDown(uint8_t ascii, bool shift, bool cmd) {
         }
         blurFocusedInput();
         if (method == "post") {
-            navigatePost(target, payload, true);
+            if (enctype.find("multipart/form-data") != std::string::npos) {
+                navigatePostMultipart(target, fields, true);
+            } else {
+                navigatePost(target, payload, true);
+            }
         } else {
             size_t qPos = target.find('?');
             std::string baseTarget = (qPos == std::string::npos) ? target : target.substr(0, qPos);
@@ -11595,10 +13099,13 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                     }
                     std::string action = form->get_attr("action", "");
                     std::string method = toLowerASCII(form->get_attr("method", "get"));
+                    std::string enctype = toLowerASCII(form->get_attr("enctype", ""));
                     std::string target = action.empty() ? currentUrl_ : HttpClient::resolveUrl(currentUrl_, action);
                     std::string payload;
+                    std::vector<std::pair<std::string, std::string>> fields;
                     auto appendField = [&](const std::string& k, const std::string& v) {
                         if (k.empty()) return;
+                        fields.push_back({k, v});
                         if (!payload.empty()) payload.push_back('&');
                         payload += percentEncodeQuery(k) + "=" + percentEncodeQuery(v);
                     };
@@ -11624,7 +13131,11 @@ bool WebEngine::handleClick(int vx, int vy, const MacRect& viewport, bool hasScr
                     }
                     blurFocusedInput();
                     if (method == "post") {
-                        navigatePost(target, payload, true);
+                        if (enctype.find("multipart/form-data") != std::string::npos) {
+                            navigatePostMultipart(target, fields, true);
+                        } else {
+                            navigatePost(target, payload, true);
+                        }
                     } else {
                         size_t qPos = target.find('?');
                         std::string baseTarget = (qPos == std::string::npos) ? target : target.substr(0, qPos);
@@ -11960,6 +13471,168 @@ std::string WebEngine::selectedText() const {
         prevRight = run.docX + measureTextRunPrefix(run, ec);
     }
     return out;
+}
+
+// =========================================================================
+// Interactive Find-in-Page (Ctrl+F / Cmd+F, Multi-Word, Auto-Scroll)
+// =========================================================================
+
+int WebEngine::findInPage(const std::string& query) {
+    findQuery_ = query;
+    findCurrentIdx_ = -1;
+    if (!container_) return 0;
+    container_->findMatches.clear();
+    if (query.empty() || !doc_) return 0;
+
+    std::string needle = toLowerASCII(query);
+    if (needle.empty()) return 0;
+
+    // Fast non-painting dry pass over the ENTIRE document height so offscreen matches are found accurately!
+    auto savedRuns = std::move(container_->textRuns);
+    int savedScroll = container_->currentScrollY;
+    int savedOX = container_->originOffsetX;
+    int savedOY = container_->originOffsetY;
+
+    container_->textRuns.clear();
+    container_->skipPaint = true;
+    container_->currentScrollY = 0;
+    container_->originOffsetX = 0;
+    container_->originOffsetY = 0;
+    container_->opacityStack.clear();
+    container_->transformStack.clear();
+    container_->maskStack.clear();
+    container_->filterStack.clear();
+    container_->clipPathStack.clear();
+    container_->updateStickyPositions(0, container_->clientRect.height());
+
+    int fullH = std::max(contentHeight_, container_->clientRect.height()) + 256;
+    litehtml::position fullClip(0_px, 0_px, litehtml::pixel_t(layoutWidth_ + 64), litehtml::pixel_t(fullH));
+    doc_->draw(0, 0_px, 0_px, &fullClip);
+
+    container_->skipPaint = false;
+    auto allRuns = std::move(container_->textRuns);
+    container_->textRuns = std::move(savedRuns);
+    container_->currentScrollY = savedScroll;
+    container_->originOffsetX = savedOX;
+    container_->originOffsetY = savedOY;
+    container_->updateStickyPositions(scrollY_, container_->clientRect.height());
+
+    sortAndGroupTextRuns(allRuns);
+    if (allRuns.empty()) return 0;
+
+    // Group runs by visual line so multi-word queries match seamlessly across adjacent text runs!
+    size_t idx = 0;
+    while (idx < allRuns.size()) {
+        int grp = allRuns[idx].lineGroup;
+        size_t endIdx = idx;
+        while (endIdx < allRuns.size() && allRuns[endIdx].lineGroup == grp) ++endIdx;
+
+        struct CharOrigin {
+            size_t runIdx;
+            size_t bytePos;
+            bool isSyntheticSpace;
+        };
+        std::string lineLower;
+        std::vector<CharOrigin> origins;
+        float prevRight = 0.0f;
+        bool hasPrev = false;
+
+        for (size_t ri = idx; ri < endIdx; ++ri) {
+            const auto& r = allRuns[ri];
+            if (hasPrev && r.docX - prevRight > 2.0f &&
+                !lineLower.empty() && lineLower.back() != ' ' &&
+                !r.text.empty() && !std::isspace(static_cast<unsigned char>(r.text.front()))) {
+                lineLower.push_back(' ');
+                origins.push_back({ri, 0, true});
+            }
+            for (size_t bi = 0; bi < r.text.size(); ++bi) {
+                lineLower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(r.text[bi]))));
+                origins.push_back({ri, bi, false});
+            }
+            prevRight = r.docX + r.width;
+            hasPrev = true;
+        }
+
+        size_t pos = 0;
+        while ((pos = lineLower.find(needle, pos)) != std::string::npos && container_->findMatches.size() < 2048) {
+            size_t mEnd = pos + needle.size();
+            QuickDrawHtmlContainer::FindMatch match;
+            float sumY = 0.0f;
+            int cntY = 0;
+
+            // Collect per-run highlight boxes for [pos, mEnd) and merge contiguous spans cleanly
+            size_t c = pos;
+            while (c < mEnd) {
+                if (origins[c].isSyntheticSpace) { ++c; continue; }
+                size_t runI = origins[c].runIdx;
+                size_t startB = origins[c].bytePos;
+                size_t endB = startB + 1;
+                size_t k = c + 1;
+                while (k < mEnd && !origins[k].isSyntheticSpace && origins[k].runIdx == runI) {
+                    endB = origins[k].bytePos + 1;
+                    ++k;
+                }
+                const auto& r = allRuns[runI];
+                float rx0 = r.docX + measureTextRunPrefix(r, startB);
+                float rx1 = r.docX + measureTextRunPrefix(r, std::min(endB, r.text.size()));
+                QuickDrawHtmlContainer::FindRect fr{rx0, r.docY, std::max(2.0f, rx1 - rx0), r.height};
+                if (!match.rects.empty() && std::fabs(match.rects.back().docY - fr.docY) <= 4.0f &&
+                    fr.docX - (match.rects.back().docX + match.rects.back().width) <= 24.0f) {
+                    auto& prev = match.rects.back();
+                    float newRight = std::max(prev.docX + prev.width, fr.docX + fr.width);
+                    prev.docY = std::min(prev.docY, fr.docY);
+                    prev.height = std::max(prev.height, fr.height);
+                    prev.width = newRight - prev.docX;
+                } else {
+                    match.rects.push_back(fr);
+                }
+                sumY += r.docY + r.height * 0.5f;
+                ++cntY;
+                c = k;
+            }
+            if (!match.rects.empty()) {
+                match.centerY = (cntY > 0) ? (sumY / static_cast<float>(cntY)) : match.rects.front().docY;
+                container_->findMatches.push_back(std::move(match));
+            }
+            pos = mEnd;
+        }
+        idx = endIdx;
+    }
+
+    if (!container_->findMatches.empty()) {
+        findCurrentIdx_ = 0;
+        int vpH = std::max(1, container_->clientRect.height());
+        scrollTo(std::max(0, static_cast<int>(std::lround(container_->findMatches[0].centerY)) - vpH / 2));
+    }
+    return static_cast<int>(container_->findMatches.size());
+}
+
+bool WebEngine::findNext() {
+    if (!container_ || container_->findMatches.empty()) return false;
+    int n = static_cast<int>(container_->findMatches.size());
+    findCurrentIdx_ = (findCurrentIdx_ + 1) % n;
+    int vpH = std::max(1, container_->clientRect.height());
+    scrollTo(std::max(0, static_cast<int>(std::lround(container_->findMatches[static_cast<size_t>(findCurrentIdx_)].centerY)) - vpH / 2));
+    return true;
+}
+
+bool WebEngine::findPrev() {
+    if (!container_ || container_->findMatches.empty()) return false;
+    int n = static_cast<int>(container_->findMatches.size());
+    findCurrentIdx_ = (findCurrentIdx_ <= 0) ? (n - 1) : (findCurrentIdx_ - 1);
+    int vpH = std::max(1, container_->clientRect.height());
+    scrollTo(std::max(0, static_cast<int>(std::lround(container_->findMatches[static_cast<size_t>(findCurrentIdx_)].centerY)) - vpH / 2));
+    return true;
+}
+
+void WebEngine::clearFind() {
+    findQuery_.clear();
+    findCurrentIdx_ = -1;
+    if (container_) container_->findMatches.clear();
+}
+
+int WebEngine::findMatchCount() const {
+    return container_ ? static_cast<int>(container_->findMatches.size()) : 0;
 }
 
 void WebEngine::endScrollbarDrag() {

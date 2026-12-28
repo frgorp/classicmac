@@ -1283,9 +1283,15 @@ int16_t MacVFS::homeResFile(uint32_t handle, Memory* mem) {
 }
 
 void MacVFS::updateResFile(int16_t refNum, Memory* mem) {
+    if (refNum == 0) refNum = SYS_RES_REFNUM;
     OpenResFile* rf = findOpenResFile(refNum);
     if (!rf) {
         setResErr(resFNotFound, mem);
+        return;
+    }
+    if ((rf->attrs & 0x0080u) != 0 || rf->refNum == SYS_RES_REFNUM) {
+        // Read-only resource map (e.g. System Resource File): no-op with noErr
+        setResErr(noErr, mem);
         return;
     }
     if (mem) {
@@ -1293,6 +1299,7 @@ void MacVFS::updateResFile(int16_t refNum, Memory* mem) {
             if (e.handle != 0 && (e.attrs & 0x02u)) { // resChanged
                 syncHandleToEntry(*mem, e);
                 e.attrs &= static_cast<uint8_t>(~0x02u);
+                rf->dirty = true;
             }
         }
     }
@@ -1519,6 +1526,10 @@ void MacVFS::addResource(Memory& mem, uint32_t handle, uint32_t type, int16_t id
         setResErr(addResFailed, &mem);
         return;
     }
+    if ((rf->attrs & 0x0080u) != 0 || rf->refNum == SYS_RES_REFNUM) {
+        setResErr(mapReadOnly, &mem);
+        return;
+    }
     uint32_t ptr = mem.derefHandle(h);
     uint32_t sz  = mem.getHandleSize(h);
     std::vector<uint8_t> data(sz);
@@ -1541,6 +1552,14 @@ void MacVFS::changedResource(Memory& mem, uint32_t handle) {
     for (int i = static_cast<int>(openResFiles_.size()) - 1; i >= 0; --i) {
         auto& rf = openResFiles_[static_cast<size_t>(i)];
         if (ResourceEntry* e = rf.fork.findByHandle(h)) {
+            if ((rf.attrs & 0x0080u) != 0 || rf.refNum == SYS_RES_REFNUM) {
+                setResErr(mapReadOnly, &mem);
+                return;
+            }
+            if ((e->attrs & 0x08u) != 0) { // resProtected
+                setResErr(resAttrErr, &mem);
+                return;
+            }
             syncHandleToEntry(mem, *e);
             e->attrs |= 0x02u; // resChanged
             rf.dirty = true;
@@ -1560,10 +1579,21 @@ void MacVFS::writeResource(Memory& mem, uint32_t handle) {
     for (int i = static_cast<int>(openResFiles_.size()) - 1; i >= 0; --i) {
         auto& rf = openResFiles_[static_cast<size_t>(i)];
         if (ResourceEntry* e = rf.fork.findByHandle(h)) {
+            if ((rf.attrs & 0x0080u) != 0 || rf.refNum == SYS_RES_REFNUM) {
+                setResErr(mapReadOnly, &mem);
+                return;
+            }
             syncHandleToEntry(mem, *e);
             e->attrs &= static_cast<uint8_t>(~0x02u);
             rf.dirty = true;
-            updateResFile(rf.refNum, &mem);
+            // Persist this file's serialized resource fork cleanly (keeping any other dirty flags synced)
+            if (VfsNode* node = findNodeById(rf.nodeId)) {
+                node->resFork = rf.fork.serialize();
+                node->resForkSizeHint = static_cast<uint32_t>(node->resFork.size());
+                if (node->id != appNodeID_) node->userOwned = true;
+                persistNodeIfEnabled(*node);
+            }
+            setResErr(noErr, &mem);
             return;
         }
     }
@@ -1577,29 +1607,29 @@ void MacVFS::rmveResource(Memory& mem, uint32_t handle) {
         return;
     }
     // RmveResource searches current resource file first, then chain
-    OpenResFile* cur = findOpenResFile(curResFile_);
-    if (cur) {
-        if (ResourceEntry* e = cur->fork.findByHandle(h)) {
-            uint32_t type = e->type;
-            int16_t id = e->id;
-            cur->fork.removeResource(type, id);
-            cur->dirty = true;
-            mem.hSetState(h, mem.hGetState(h) & static_cast<uint8_t>(~0x20u));
-            setResErr(noErr, &mem);
-            return;
-        }
-    }
-    for (int i = static_cast<int>(openResFiles_.size()) - 1; i >= 0; --i) {
-        auto& rf = openResFiles_[static_cast<size_t>(i)];
+    auto tryRemoveFrom = [&](OpenResFile& rf) -> bool {
         if (ResourceEntry* e = rf.fork.findByHandle(h)) {
+            if ((rf.attrs & 0x0080u) != 0 || rf.refNum == SYS_RES_REFNUM) {
+                setResErr(mapReadOnly, &mem);
+                return true;
+            }
+            if ((e->attrs & 0x08u) != 0) { // resProtected
+                setResErr(rmvResFailed, &mem);
+                return true;
+            }
             uint32_t type = e->type;
             int16_t id = e->id;
             rf.fork.removeResource(type, id);
             rf.dirty = true;
             mem.hSetState(h, mem.hGetState(h) & static_cast<uint8_t>(~0x20u));
             setResErr(noErr, &mem);
-            return;
+            return true;
         }
+        return false;
+    };
+    if (OpenResFile* cur = findOpenResFile(curResFile_); cur && tryRemoveFrom(*cur)) return;
+    for (int i = static_cast<int>(openResFiles_.size()) - 1; i >= 0; --i) {
+        if (tryRemoveFrom(openResFiles_[static_cast<size_t>(i)])) return;
     }
     setResErr(rmvResFailed, &mem);
 }
@@ -1695,7 +1725,13 @@ void MacVFS::setResAttrs(uint32_t handle, uint16_t attrs, Memory* mem) {
         for (int i = static_cast<int>(openResFiles_.size()) - 1; i >= 0; --i) {
             auto& rf = openResFiles_[static_cast<size_t>(i)];
             if (ResourceEntry* e = rf.fork.findByHandle(h)) {
-                e->attrs = static_cast<uint8_t>(attrs & 0xFFu);
+                if ((rf.attrs & 0x0080u) != 0 || rf.refNum == SYS_RES_REFNUM) {
+                    setResErr(mapReadOnly, mem);
+                    return;
+                }
+                // Inside Macintosh: SetResAttrs never modifies the resChanged (0x02) bit directly!
+                uint8_t keepChanged = static_cast<uint8_t>(e->attrs & 0x02u);
+                e->attrs = static_cast<uint8_t>((attrs & 0xFDu) | keepChanged);
                 rf.dirty = true;
                 setResErr(noErr, mem);
                 return;
@@ -1728,6 +1764,20 @@ void MacVFS::setResInfo(uint32_t handle, int16_t newId, const std::string& newNa
         for (int i = static_cast<int>(openResFiles_.size()) - 1; i >= 0; --i) {
             auto& rf = openResFiles_[static_cast<size_t>(i)];
             if (ResourceEntry* e = rf.fork.findByHandle(h)) {
+                if ((rf.attrs & 0x0080u) != 0 || rf.refNum == SYS_RES_REFNUM) {
+                    setResErr(mapReadOnly, mem);
+                    return;
+                }
+                if ((e->attrs & 0x08u) != 0) { // resProtected
+                    setResErr(resAttrErr, mem);
+                    return;
+                }
+                if (newId != e->id) {
+                    if (ResourceEntry* collision = rf.fork.find(e->type, newId); collision && collision != e) {
+                        setResErr(addResFailed, mem);
+                        return;
+                    }
+                }
                 e->id = newId;
                 e->name = newName;
                 rf.fork.rebuildIndex();
@@ -1741,16 +1791,16 @@ void MacVFS::setResInfo(uint32_t handle, int16_t newId, const std::string& newNa
 }
 
 int16_t MacVFS::uniqueID(uint32_t type, bool oneFileOnly) const {
-    int startIdx = findResFileIndex(curResFile_);
-    if (startIdx < 0) startIdx = static_cast<int>(openResFiles_.size()) - 1;
-    if (startIdx < 0) return 128;
-
+    if (openResFiles_.empty()) return 128;
     if (oneFileOnly) {
+        int startIdx = findResFileIndex(curResFile_);
+        if (startIdx < 0) startIdx = static_cast<int>(openResFiles_.size()) - 1;
         return openResFiles_[static_cast<size_t>(startIdx)].fork.uniqueID(type);
     }
+    // UniqueID searches ALL currently open resource files (Inside Macintosh: More Macintosh Toolbox)
     for (int32_t id = 128; id <= 32767; ++id) {
         bool used = false;
-        for (int i = startIdx; i >= 0; --i) {
+        for (int i = static_cast<int>(openResFiles_.size()) - 1; i >= 0; --i) {
             if (openResFiles_[static_cast<size_t>(i)].fork.find(type, static_cast<int16_t>(id))) {
                 used = true;
                 break;

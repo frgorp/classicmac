@@ -28,6 +28,8 @@ struct EmulatorConfig {
     // [audio]
     bool muteAudio = false;
     float volume = 0.80f;
+    int alertVolume = 6;                // Classic Mac OS 7.5.5 Alert Volume (0..7)
+    std::string alertSound = "sosumi";  // "simple_beep" | "sosumi" | "quack" | "wild_eep" | "droplet"
 
     // [boot]
     bool fastBoot = false;

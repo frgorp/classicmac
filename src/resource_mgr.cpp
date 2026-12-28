@@ -179,7 +179,8 @@ std::vector<uint8_t> ResourceFork::serialize() const {
                 nameList.insert(nameList.end(), e->name.begin(), e->name.begin() + nlen);
             }
             uint32_t doff = dataOffsets[e];
-            refList.push_back(e->attrs);
+            // Strip transient in-memory resChanged (0x02) flag when serializing resource map to disk
+            refList.push_back(static_cast<uint8_t>(e->attrs & static_cast<uint8_t>(~0x02u)));
             refList.push_back(static_cast<uint8_t>((doff >> 16) & 0xFF));
             refList.push_back(static_cast<uint8_t>((doff >> 8) & 0xFF));
             refList.push_back(static_cast<uint8_t>(doff & 0xFF));

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <unordered_set>
 
 namespace mac {
 
@@ -52,6 +53,22 @@ public:
     // Execute a single 32-bit PowerPC instruction (returns 1 if executed, 0 if halted)
     uint32_t step();
 
+    // Execute one instruction, or if at a call instruction (bl/bctrl/bcl/blrl),
+    // run until control returns to pc + 4 (returns instructions executed)
+    uint32_t stepOver(uint32_t maxCycles = 2000000u);
+    static bool isCallInstruction(uint32_t insn);
+
+    // Zero-overhead PC breakpoint API (0 cycles overhead in run() when empty!)
+    void addBreakpoint(uint32_t addr)    { breakpoints_.insert(addr & ~3u); }
+    void removeBreakpoint(uint32_t addr) { breakpoints_.erase(addr & ~3u); }
+    void toggleBreakpoint(uint32_t addr) {
+        uint32_t a = addr & ~3u;
+        if (!breakpoints_.erase(a)) breakpoints_.insert(a);
+    }
+    bool hasBreakpoint(uint32_t addr) const { return breakpoints_.count(addr & ~3u) != 0u; }
+    void clearBreakpoints() { breakpoints_.clear(); tempBreakpoint_ = 0u; hitBreakpoint = false; }
+    const std::unordered_set<uint32_t>& breakpoints() const { return breakpoints_; }
+
     // Execute up to maxCycles instructions in high-speed threaded dispatch loop.
     // Stops early on halt, yieldRequested, or error. Returns instructions executed.
     uint32_t run(uint32_t maxCycles);
@@ -77,6 +94,7 @@ public:
     uint32_t ctr     = 0;
     uint32_t xer     = 0;
     uint32_t fpscr   = 0;
+    uint32_t msr     = 0x0000D032u; // Standard PowerPC G3 user-mode MSR (FP|ME|IR|DR|PR)
     uint32_t pc      = 0;
     uint64_t tbr     = 0;       // 64-bit Time Base Register (mftb/mftbu)
     uint32_t pvr     = 0x00080200u; // PowerPC 750 (G3) rev 2.0
@@ -91,6 +109,8 @@ public:
     bool     halted            = false;
     bool     yieldRequested    = false;
     bool     traceEnabled      = false; // Optional per-insn ring buffer inside fast run()
+    bool     hitBreakpoint     = false;
+    uint32_t lastBreakpointPc  = 0;
     std::string lastError;
 
     // Ring buffer execution trace (always updated in step(), and in run() when traceEnabled)
@@ -159,9 +179,12 @@ private:
     PPC_NOINLINE void raiseFault(const char* reason, uint32_t faultPc, uint32_t insn);
 #undef PPC_NOINLINE
 
-    // Core loop parameterized on trace & stopPc check
-    template <bool CheckStopPc, bool RecordTrace>
+    // Core loop parameterized on stopPc, trace, and zero-overhead breakpoint check
+    template <bool CheckStopPc, bool RecordTrace, bool CheckBreakpoints>
     uint32_t runLoop(uint32_t maxCycles, uint32_t stopPc);
+
+    std::unordered_set<uint32_t> breakpoints_;
+    uint32_t tempBreakpoint_ = 0;
 };
 
 } // namespace mac

@@ -1490,5 +1490,209 @@ TEST_F(ColorQDFixture, PixPatColorTilingAndPictV2ExtendedOpcodes) {
     mem.disposePtr(winPort);
 }
 
+// =========================================================================
+// 18. Authentic Styled QuickDraw Text Faces & Exact Metrics
+// =========================================================================
+
+TEST_F(ColorQDFixture, StyledQuickDrawTextFacesAndMetrics) {
+    uint32_t winPort = mem.newPtr(156, true);
+    cqd.initCGrafPort(winPort, {0, 0, 480, 640}, {0, 0, 480, 640});
+    cqd.syncQuickDrawFromPort(winPort);
+    cqd.setRGBForeColor(winPort, {0x0000, 0x0000, 0x0000});
+    cqd.setRGBBackColor(winPort, {0xFFFF, 0xFFFF, 0xFFFF});
+
+    // 18a. Verify width ordering for Chicago & Geneva
+    const std::string sample = "Macintosh 7.5.5";
+    int wPlain    = QuickDraw::styledStringWidth(FONT_CHICAGO, sample, STYLE_PLAIN);
+    int wBold     = QuickDraw::styledStringWidth(FONT_CHICAGO, sample, STYLE_BOLD);
+    int wItalic   = QuickDraw::styledStringWidth(FONT_CHICAGO, sample, STYLE_ITALIC);
+    int wOutline  = QuickDraw::styledStringWidth(FONT_CHICAGO, sample, STYLE_OUTLINE);
+    int wShadow   = QuickDraw::styledStringWidth(FONT_CHICAGO, sample, STYLE_SHADOW);
+    int wCondense = QuickDraw::styledStringWidth(FONT_CHICAGO, sample, STYLE_CONDENSE);
+    int wExtend   = QuickDraw::styledStringWidth(FONT_CHICAGO, sample, STYLE_EXTEND);
+
+    EXPECT_GT(wPlain, 40);
+    EXPECT_GT(wBold, wPlain);
+    EXPECT_GE(wItalic, wPlain);
+    EXPECT_GT(wOutline, wPlain);
+    EXPECT_GE(wShadow, wOutline);
+    EXPECT_LT(wCondense, wPlain);
+    EXPECT_GT(wExtend, wPlain);
+
+    // Instance stringWidth matches static styledStringWidth for active port face
+    qd.state().txFont = FONT_CHICAGO;
+    qd.state().txFace = STYLE_SHADOW | STYLE_BOLD;
+    EXPECT_EQ(qd.stringWidth(sample), QuickDraw::styledStringWidth(FONT_CHICAGO, sample, STYLE_SHADOW | STYLE_BOLD));
+
+    // Helper to count black foreground pixels (index 255) in a rectangle
+    auto countFg = [&](int x0, int y0, int x1, int y1) {
+        int n = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+                if (mem.read8(COLOR_VRAM_BASE + static_cast<uint32_t>(y * 640 + x)) == 255u) ++n;
+        return n;
+    };
+
+    // 18b. Plain vs Bold vs Italic vs Outline vs Shadow vs Underline pixel fidelity
+    qd.clearScreen(false);
+    qd.state().txFont = FONT_CHICAGO;
+    qd.state().txMode = srcOr;
+
+    qd.state().txFace = STYLE_PLAIN;
+    qd.drawStringAt(20, 30, "H");
+    int plainPx = countFg(15, 14, 45, 38);
+
+    qd.state().txFace = STYLE_BOLD;
+    qd.drawStringAt(60, 30, "H");
+    int boldPx = countFg(55, 14, 85, 38);
+    EXPECT_GT(boldPx, plainPx);
+
+    // Italic: top rows slant rightward compared to plain (maxX of top half > maxX of bottom half)
+    qd.state().txFace = STYLE_ITALIC;
+    qd.drawStringAt(100, 30, "I");
+    int topMaxX = -1, botMaxX = -1;
+    for (int y = 18; y < 23; ++y)
+        for (int x = 95; x < 125; ++x)
+            if (mem.read8(COLOR_VRAM_BASE + static_cast<uint32_t>(y * 640 + x)) == 255u)
+                topMaxX = std::max(topMaxX, x);
+    for (int y = 26; y <= 30; ++y)
+        for (int x = 95; x < 125; ++x)
+            if (mem.read8(COLOR_VRAM_BASE + static_cast<uint32_t>(y * 640 + x)) == 255u)
+                botMaxX = std::max(botMaxX, x);
+    EXPECT_GT(topMaxX, botMaxX);
+
+    // Outline: hollow interior of thick stem has white pixels inside, more perimeter pixels than plain!
+    qd.state().txFace = STYLE_OUTLINE;
+    qd.drawStringAt(140, 30, "M");
+    int outlinePx = countFg(135, 14, 175, 38);
+    EXPECT_GT(outlinePx, 10);
+
+    // Shadow: adds bottom-right drop shadow pixels beyond Outline!
+    qd.state().txFace = STYLE_SHADOW;
+    qd.drawStringAt(190, 30, "M");
+    int shadowPx = countFg(185, 14, 225, 38);
+    EXPECT_GT(shadowPx, outlinePx);
+
+    // Underline: paints a solid horizontal line below the baseline (y = 31)
+    qd.state().txFace = STYLE_UNDERLINE;
+    qd.drawStringAt(240, 30, "Mac");
+    int ulPx = countFg(240, 31, 275, 32);
+    EXPECT_GE(ulPx, 15);
+
+    // Condense vs Extend horizontal span
+    qd.state().txFace = STYLE_CONDENSE;
+    qd.drawStringAt(20, 60, "ABCD");
+    int condMaxX = 0;
+    for (int y = 46; y <= 62; ++y)
+        for (int x = 20; x < 120; ++x)
+            if (mem.read8(COLOR_VRAM_BASE + static_cast<uint32_t>(y * 640 + x)) == 255u)
+                condMaxX = std::max(condMaxX, x);
+
+    qd.state().txFace = STYLE_EXTEND;
+    qd.drawStringAt(20, 90, "ABCD");
+    int extMaxX = 0;
+    for (int y = 76; y <= 92; ++y)
+        for (int x = 20; x < 120; ++x)
+            if (mem.read8(COLOR_VRAM_BASE + static_cast<uint32_t>(y * 640 + x)) == 255u)
+                extMaxX = std::max(extMaxX, x);
+    EXPECT_GT(extMaxX, condMaxX + 4);
+
+    cqd.closeCGrafPort(winPort);
+    mem.disposePtr(winPort);
+}
+
+// =========================================================================
+// 19. QuickDraw Bottleneck QDProcs / CQDProcs & Standard Std* Procedures
+// =========================================================================
+
+TEST_F(ColorQDFixture, QuickDrawBottleneckQDProcsAndCQDProcs) {
+    uint32_t winPort = mem.newPtr(156, true);
+    cqd.initCGrafPort(winPort, {0, 0, 480, 640}, {0, 0, 480, 640});
+    cqd.syncQuickDrawFromPort(winPort);
+    cqd.setRGBForeColor(winPort, {0xFFFF, 0x0000, 0x0000}); // red (35)
+
+    // 19a. SetStdProcs fills 13 slots (52 bytes); SetStdCProcs fills 14 slots (56 bytes)
+    uint32_t qdProcs  = mem.newPtr(52, true);
+    uint32_t cqdProcs = mem.newPtr(56, true);
+    cqd.setStdProcs(qdProcs);
+    cqd.setStdCProcs(cqdProcs);
+    const auto& tbl = cqd.stdProcTable();
+    for (int i = 0; i < 13; ++i) {
+        EXPECT_EQ(mem.read32(qdProcs + static_cast<uint32_t>(i * 4)), tbl[static_cast<size_t>(i)]);
+    }
+    for (int i = 0; i < 14; ++i) {
+        EXPECT_EQ(mem.read32(cqdProcs + static_cast<uint32_t>(i * 4)), tbl[static_cast<size_t>(i)]);
+    }
+
+    // Install CQDProcs onto port (offset +104 = grafProcs) and override rectProc (slot 2)
+    mem.write32(winPort + 104u, cqdProcs);
+    EXPECT_EQ(cqd.customPortProc(winPort, ColorQD::QDProcSlot::Rect), 0u); // Still standard!
+
+    const uint32_t kCustomRectProc = 0x00512340u;
+    mem.write32(cqdProcs + 8u, kCustomRectProc);
+    EXPECT_EQ(cqd.customPortProc(winPort, ColorQD::QDProcSlot::Rect), kCustomRectProc);
+    EXPECT_EQ(cqd.customPortProc(winPort, ColorQD::QDProcSlot::Oval), 0u);
+
+    // Register BottleneckCallback and verify dispatchBottleneck intercepts custom Rect proc
+    int intercepted = 0;
+    uint32_t seenProc = 0, seenVerb = 0, seenRectPtr = 0;
+    cqd.setBottleneckCallback([&](ColorQD::QDProcSlot slot, uint32_t procPtr,
+                                  const uint32_t* args, int nargs, uint32_t& outRet) -> bool {
+        EXPECT_EQ(slot, ColorQD::QDProcSlot::Rect);
+        EXPECT_EQ(nargs, 2);
+        ++intercepted;
+        seenProc    = procPtr;
+        seenVerb    = args[0];
+        seenRectPtr = args[1];
+        outRet      = 42u;
+        return true;
+    });
+
+    uint32_t rectMem = mem.newPtr(8, true);
+    mem.writeRect(rectMem, {10, 10, 40, 50});
+    uint32_t args[2] = {ColorQD::kQDGrafPaint, rectMem};
+    uint32_t ret = 0;
+    EXPECT_TRUE(cqd.dispatchBottleneck(winPort, ColorQD::QDProcSlot::Rect, args, 2, ret));
+    EXPECT_EQ(intercepted, 1);
+    EXPECT_EQ(seenProc, kCustomRectProc);
+    EXPECT_EQ(seenVerb, ColorQD::kQDGrafPaint);
+    EXPECT_EQ(seenRectPtr, rectMem);
+    EXPECT_EQ(ret, 42u);
+
+    // Non-overridden slot (Oval) returns false so caller runs standard drawing
+    EXPECT_FALSE(cqd.dispatchBottleneck(winPort, ColorQD::QDProcSlot::Oval, args, 2, ret));
+
+    // 19b. Direct StdRect / StdOval / StdLine / StdText / StdTxMeas execution
+    qd.clearScreen(false);
+    cqd.stdRect(ColorQD::kQDGrafPaint, {20, 20, 40, 50});
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 30 * 640 + 30), 35u);
+
+    cqd.stdOval(ColorQD::kQDGrafPaint, {60, 20, 90, 60});
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 75 * 640 + 40), 35u);
+
+    qd.moveTo(100, 30);
+    cqd.stdLine({30, 130});
+    EXPECT_EQ(mem.read8(COLOR_VRAM_BASE + 30 * 640 + 115), 35u);
+
+    uint32_t txtAddr = mem.newPtr(32, true);
+    const char* msg = "StdText!";
+    mem.writeBytes(txtAddr, msg, 8);
+    uint32_t fiAddr = mem.newPtr(8, true);
+    int16_t tw = cqd.stdTxMeas(8, txtAddr, fiAddr);
+    EXPECT_EQ(tw, qd.stringWidth("StdText!"));
+    EXPECT_GT(mem.read16(fiAddr + 0u), 0u); // ascent populated
+    qd.moveTo(100, 60);
+    cqd.stdText(8, txtAddr);
+    EXPECT_GT(qd.state().penLoc.h, 100);
+
+    mem.disposePtr(fiAddr);
+    mem.disposePtr(txtAddr);
+    mem.disposePtr(rectMem);
+    mem.disposePtr(cqdProcs);
+    mem.disposePtr(qdProcs);
+    cqd.closeCGrafPort(winPort);
+    mem.disposePtr(winPort);
+}
+
 } // namespace
 } // namespace mac

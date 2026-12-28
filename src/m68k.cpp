@@ -198,14 +198,18 @@ enum FastOp : uint8_t {
 
     // Hot ALU & O(1) shifts
     FOP_CMPI_D,
+    FOP_ALU_IMM_D,
     FOP_ADD_DD,
+    FOP_ADD_DISP_D,
     FOP_SUB_DD,
+    FOP_SUB_DISP_D,
     FOP_ADDA_SUBA_REG,
     FOP_CMP_DD,
     FOP_CMP_POST_D,
     FOP_CMP_DISP_D,
     FOP_AND_DD,
     FOP_OR_DD,
+    FOP_EOR_DD,
     FOP_MULS_DD,
     FOP_SHIFT_REG,
 
@@ -229,9 +233,10 @@ static void initFastOpTable() {
 
         switch (grp) {
             case 0x0:
-                if (op != 0x0000 && !(op & 0x0100u) && (op & 0x0F00u) == 0x0C00u &&
-                    mode == 0 && decodeSize2((op >> 6) & 3u) != 0) {
-                    cls = FOP_CMPI_D;
+                if (op != 0x0000 && !(op & 0x0100u) && mode == 0 && decodeSize2((op >> 6) & 3u) != 0) {
+                    uint8_t sub = (op >> 8) & 0xFu;
+                    if (sub == 0xCu) cls = FOP_CMPI_D;
+                    else if (sub == 0x0u || sub == 0x2u || sub == 0x4u || sub == 0x6u || sub == 0xAu) cls = FOP_ALU_IMM_D;
                 }
                 break;
             case 0x1:
@@ -347,6 +352,7 @@ static void initFastOpTable() {
                 break;
             case 0x9:
                 if (opm < 3 && mode == 0) cls = FOP_SUB_DD;
+                else if (opm < 3 && mode == 5) cls = FOP_SUB_DISP_D;
                 else if ((opm == 3 || opm == 7) && mode <= 1) cls = FOP_ADDA_SUBA_REG;
                 break;
             case 0xA:
@@ -357,6 +363,8 @@ static void initFastOpTable() {
                     if (mode == 0) cls = FOP_CMP_DD;
                     else if (mode == 3 && !(opm == 0 && reg == 7)) cls = FOP_CMP_POST_D;
                     else if (mode == 5) cls = FOP_CMP_DISP_D;
+                } else if (opm >= 4 && opm <= 6 && mode == 0) {
+                    cls = FOP_EOR_DD;
                 }
                 break;
             case 0xC:
@@ -365,6 +373,7 @@ static void initFastOpTable() {
                 break;
             case 0xD:
                 if (opm < 3 && mode == 0) cls = FOP_ADD_DD;
+                else if (opm < 3 && mode == 5) cls = FOP_ADD_DISP_D;
                 else if ((opm == 3 || opm == 7) && mode <= 1) cls = FOP_ADDA_SUBA_REG;
                 break;
             case 0xE:
@@ -1495,9 +1504,9 @@ int M68kCPU::run(int maxInstructions) {
         &&L_JSR_ABS_L, &&L_JSR_PC, &&L_JSR_DISP, &&L_JMP_ABS_L, &&L_JMP_IND,
         &&L_MOVEM_L_PUSH, &&L_MOVEM_L_POP, &&L_MULL_REG, &&L_DIVL_REG,
         &&L_EXT, &&L_SWAP, &&L_TST_D, &&L_TST_DISP, &&L_CLR_D, &&L_NEG_D, &&L_NOT_D,
-        &&L_CMPI_D, &&L_ADD_DD, &&L_SUB_DD, &&L_ADDA_SUBA_REG,
+        &&L_CMPI_D, &&L_ALU_IMM_D, &&L_ADD_DD, &&L_ADD_DISP_D, &&L_SUB_DD, &&L_SUB_DISP_D, &&L_ADDA_SUBA_REG,
         &&L_CMP_DD, &&L_CMP_POST_D, &&L_CMP_DISP_D,
-        &&L_AND_DD, &&L_OR_DD, &&L_MULS_DD, &&L_SHIFT_REG
+        &&L_AND_DD, &&L_OR_DD, &&L_EOR_DD, &&L_MULS_DD, &&L_SHIFT_REG
     };
 
     #define M68K_DISPATCH() do { \
@@ -2290,6 +2299,36 @@ L_LOOP_NEXT:
         else { uint16_t imm; M68K_FETCH16(imm); subFast<1, false>(d[r], static_cast<uint8_t>(imm & 0xFFu), lsr); }
         M68K_DISPATCH();
     }
+    M68K_CASE(ALU_IMM_D) {
+        uint8_t sb = (op >> 6) & 3;
+        uint8_t sub = (op >> 8) & 0xFu;
+        int r = op & 7;
+        uint32_t imm = 0;
+        if (sb == 2) { M68K_FETCH32(imm); }
+        else { uint16_t iw; M68K_FETCH16(iw); imm = (sb == 1) ? iw : (iw & 0xFFu); }
+        if (sub == 0x6u) { // ADDI
+            if (sb == 2) d[r] = addFast<4>(d[r], imm, lsr);
+            else if (sb == 1) d[r] = (d[r] & 0xFFFF0000u) | addFast<2>(d[r], imm, lsr);
+            else d[r] = (d[r] & 0xFFFFFF00u) | addFast<1>(d[r], imm, lsr);
+        } else if (sub == 0x4u) { // SUBI
+            if (sb == 2) d[r] = subFast<4, true>(d[r], imm, lsr);
+            else if (sb == 1) d[r] = (d[r] & 0xFFFF0000u) | subFast<2, true>(d[r], imm, lsr);
+            else d[r] = (d[r] & 0xFFFFFF00u) | subFast<1, true>(d[r], imm, lsr);
+        } else if (sub == 0x2u) { // ANDI
+            if (sb == 2) { uint32_t v = d[r] & imm; d[r] = v; lsr = setNZ_L(lsr, v); }
+            else if (sb == 1) { uint16_t v = static_cast<uint16_t>(d[r] & imm); d[r] = (d[r] & 0xFFFF0000u) | v; lsr = setNZ_W(lsr, v); }
+            else { uint8_t v = static_cast<uint8_t>(d[r] & imm); d[r] = (d[r] & 0xFFFFFF00u) | v; lsr = setNZ_B(lsr, v); }
+        } else if (sub == 0x0u) { // ORI
+            if (sb == 2) { uint32_t v = d[r] | imm; d[r] = v; lsr = setNZ_L(lsr, v); }
+            else if (sb == 1) { uint16_t v = static_cast<uint16_t>(d[r] | imm); d[r] = (d[r] & 0xFFFF0000u) | v; lsr = setNZ_W(lsr, v); }
+            else { uint8_t v = static_cast<uint8_t>(d[r] | imm); d[r] = (d[r] & 0xFFFFFF00u) | v; lsr = setNZ_B(lsr, v); }
+        } else { // EORI (0xA)
+            if (sb == 2) { uint32_t v = d[r] ^ imm; d[r] = v; lsr = setNZ_L(lsr, v); }
+            else if (sb == 1) { uint16_t v = static_cast<uint16_t>(d[r] ^ imm); d[r] = (d[r] & 0xFFFF0000u) | v; lsr = setNZ_W(lsr, v); }
+            else { uint8_t v = static_cast<uint8_t>(d[r] ^ imm); d[r] = (d[r] & 0xFFFFFF00u) | v; lsr = setNZ_B(lsr, v); }
+        }
+        M68K_DISPATCH();
+    }
     M68K_CASE(ADD_DD) {
         int dr = (op >> 9) & 7, srR = op & 7;
         uint8_t sb = (op >> 6) & 3;
@@ -2298,12 +2337,32 @@ L_LOOP_NEXT:
         else d[dr] = (d[dr] & 0xFFFFFF00u) | addFast<1>(d[dr], d[srR], lsr);
         M68K_DISPATCH();
     }
+    M68K_CASE(ADD_DISP_D) {
+        uint16_t dw; M68K_FETCH16(dw);
+        uint32_t addr = a[op & 7] + static_cast<int32_t>(static_cast<int16_t>(dw));
+        int dr = (op >> 9) & 7;
+        uint8_t sb = (op >> 6) & 3;
+        if (sb == 2) d[dr] = addFast<4>(d[dr], mem_.read32(addr), lsr);
+        else if (sb == 1) d[dr] = (d[dr] & 0xFFFF0000u) | addFast<2>(d[dr], mem_.read16(addr), lsr);
+        else d[dr] = (d[dr] & 0xFFFFFF00u) | addFast<1>(d[dr], mem_.read8(addr), lsr);
+        M68K_DISPATCH();
+    }
     M68K_CASE(SUB_DD) {
         int dr = (op >> 9) & 7, srR = op & 7;
         uint8_t sb = (op >> 6) & 3;
         if (sb == 2) d[dr] = subFast<4, true>(d[dr], d[srR], lsr);
         else if (sb == 1) d[dr] = (d[dr] & 0xFFFF0000u) | subFast<2, true>(d[dr], d[srR], lsr);
         else d[dr] = (d[dr] & 0xFFFFFF00u) | subFast<1, true>(d[dr], d[srR], lsr);
+        M68K_DISPATCH();
+    }
+    M68K_CASE(SUB_DISP_D) {
+        uint16_t dw; M68K_FETCH16(dw);
+        uint32_t addr = a[op & 7] + static_cast<int32_t>(static_cast<int16_t>(dw));
+        int dr = (op >> 9) & 7;
+        uint8_t sb = (op >> 6) & 3;
+        if (sb == 2) d[dr] = subFast<4, true>(d[dr], mem_.read32(addr), lsr);
+        else if (sb == 1) d[dr] = (d[dr] & 0xFFFF0000u) | subFast<2, true>(d[dr], mem_.read16(addr), lsr);
+        else d[dr] = (d[dr] & 0xFFFFFF00u) | subFast<1, true>(d[dr], mem_.read8(addr), lsr);
         M68K_DISPATCH();
     }
     M68K_CASE(ADDA_SUBA_REG) {
@@ -2357,6 +2416,14 @@ L_LOOP_NEXT:
         if (sb == 2) { uint32_t res = d[dr] | d[srR]; d[dr] = res; lsr = setNZ_L(lsr, res); }
         else if (sb == 1) { uint16_t res = static_cast<uint16_t>(d[dr] | d[srR]); d[dr] = (d[dr] & 0xFFFF0000u) | res; lsr = setNZ_W(lsr, res); }
         else { uint8_t res = static_cast<uint8_t>(d[dr] | d[srR]); d[dr] = (d[dr] & 0xFFFFFF00u) | res; lsr = setNZ_B(lsr, res); }
+        M68K_DISPATCH();
+    }
+    M68K_CASE(EOR_DD) {
+        int srcR = (op >> 9) & 7, dstR = op & 7;
+        uint8_t sb = (op >> 6) & 3;
+        if (sb == 2) { uint32_t res = d[dstR] ^ d[srcR]; d[dstR] = res; lsr = setNZ_L(lsr, res); }
+        else if (sb == 1) { uint16_t res = static_cast<uint16_t>(d[dstR] ^ d[srcR]); d[dstR] = (d[dstR] & 0xFFFF0000u) | res; lsr = setNZ_W(lsr, res); }
+        else { uint8_t res = static_cast<uint8_t>(d[dstR] ^ d[srcR]); d[dstR] = (d[dstR] & 0xFFFFFF00u) | res; lsr = setNZ_B(lsr, res); }
         M68K_DISPATCH();
     }
     M68K_CASE(MULS_DD) {

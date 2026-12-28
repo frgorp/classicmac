@@ -315,10 +315,23 @@ private:
     size_t devCachedDomHtmlLen_ = 0;
     std::string devCachedDomSummary_;
 
-    // Debugger window state
+    // Debugger window state (68000 + PowerPC G3/604)
     int editRegIdx_ = 0;
     char editRegHex_[32] = "00000000";
     std::string regEditStatus_;
+    int debugArchTab_ = 0; // 0 = 68000, 1 = PowerPC (G3/604)
+    bool debugRequestTabSwitch_ = false;
+    bool lastSawPPCActive_ = false;
+    int ppcEditGprIdx_ = 0;
+    char ppcEditGprHex_[32] = "00000000";
+    int ppcEditFprIdx_ = 0;
+    char ppcEditFprVal_[64] = "0.0";
+    char ppcBpAddrHex_[32] = "";
+    char ppcImportFilter_[64] = "";
+    std::string ppcDbgStatus_;
+    uint64_t ppcMipsLastInsns_ = 0;
+    double ppcMipsLastSec_ = 0.0;
+    double ppcLiveMips_ = 0.0;
 
     // Memory viewer/editor state
     uint32_t memViewAddr_ = 0x000000;
@@ -365,6 +378,7 @@ private:
     void triggerSaveScreenshot();
     void executeFileAction(int mode, const std::string& path);
     void saveConfigNow(bool showNotice = false);
+    bool launchBuiltinPPCDemo(const std::string& name);
 
     // ImGui UI panels
     void renderImGui(int winW, int winH);

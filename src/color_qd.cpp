@@ -2806,6 +2806,18 @@ general_path:
                 else if (m == 2) outBit = curBit != srcBit;
                 else if (m == 3) outBit = curBit && !srcBit;
                 writePixelToRow(mem_, dRowHost, dRowAddr, gx, 1, outBit ? 1u : 0u);
+                if (dst.baseAddr == mem_.screenBase() && !mem_.indexedColorMode() && qd_.colorMode()) {
+                    RGBColor rgb = toRGB8(sc);
+                    if (baseMode == srcCopy || baseMode == ditherCopy || baseMode == transparent) {
+                        qd_.setPixelRGBGlobal(gx, gy, rgb);
+                    } else if (baseMode == srcOr && (rgb.r != 255 || rgb.g != 255 || rgb.b != 255)) {
+                        qd_.setPixelRGBGlobal(gx, gy, rgb);
+                    } else if (baseMode == srcXor) {
+                        qd_.setPixelRGBGlobal(gx, gy, {static_cast<uint8_t>(255 - rgb.r),
+                                                       static_cast<uint8_t>(255 - rgb.g),
+                                                       static_cast<uint8_t>(255 - rgb.b)});
+                    }
+                }
             } else if (dst.pixelSize == 8) {
                 uint8_t idx = lookupInvTable444(dstInv444, sc);
                 if (baseMode == srcOr && (sc.r >> 8) == 255 && (sc.g >> 8) == 255 && (sc.b >> 8) == 255) continue;
@@ -3755,6 +3767,157 @@ void ColorQD::calcMask(uint32_t srcPtr, uint32_t dstPtr, int16_t srcRow, int16_t
             mem_.write8(dstPtr + static_cast<uint32_t>(y * dstRow + b), byte);
         }
     }
+}
+
+// =========================================================================
+// QuickDraw Bottleneck QDProcs / CQDProcs
+// =========================================================================
+
+void ColorQD::setStdProcs(uint32_t procsPtr) const {
+    if (!procsPtr) return;
+    for (int i = 0; i < 13; ++i) {
+        mem_.write32(procsPtr + static_cast<uint32_t>(i * 4), stdProcs_[static_cast<size_t>(i)]);
+    }
+}
+
+void ColorQD::setStdCProcs(uint32_t cProcsPtr) const {
+    if (!cProcsPtr) return;
+    for (int i = 0; i < 14; ++i) {
+        mem_.write32(cProcsPtr + static_cast<uint32_t>(i * 4), stdProcs_[static_cast<size_t>(i)]);
+    }
+    for (int i = 14; i < 18; ++i) {
+        mem_.write32(cProcsPtr + static_cast<uint32_t>(i * 4), 0u);
+    }
+}
+
+uint32_t ColorQD::customPortProc(uint32_t portPtr, QDProcSlot slot) const {
+    if (!portPtr) return 0u;
+    uint32_t gp = mem_.read32(portPtr + 104u); // GrafPort/CGrafPort.grafProcs
+    if (!gp) return 0u;
+    int idx = static_cast<int>(slot);
+    if (idx < 0 || idx >= 14) return 0u;
+    uint32_t proc = mem_.read32(gp + static_cast<uint32_t>(idx * 4));
+    if (proc == 0u || proc == stdProcs_[static_cast<size_t>(idx)]) return 0u;
+    return proc;
+}
+
+bool ColorQD::dispatchBottleneck(uint32_t portPtr, QDProcSlot slot,
+                                 const uint32_t* args, int nargs, uint32_t& outRet) {
+    if (!bottleneckCb_ || bottleneckDepth_ > 4) return false;
+    uint32_t proc = customPortProc(portPtr, slot);
+    if (!proc) return false;
+    ++bottleneckDepth_;
+    bool handled = bottleneckCb_(slot, proc, args, nargs, outRet);
+    --bottleneckDepth_;
+    return handled;
+}
+
+void ColorQD::stdText(int16_t byteCount, uint32_t textAddr) {
+    if (!textAddr || byteCount <= 0) return;
+    std::string s(static_cast<size_t>(byteCount), '\0');
+    mem_.readBytes(textAddr, &s[0], static_cast<uint32_t>(byteCount));
+    qd_.drawString(s);
+}
+
+void ColorQD::stdLine(MacPoint newPt) {
+    qd_.lineTo(newPt.h, newPt.v);
+}
+
+void ColorQD::stdRect(uint8_t verb, const MacRect& r) {
+    switch (verb) {
+        case kQDGrafFrame:  qd_.frameRect(r); break;
+        case kQDGrafPaint:  qd_.paintRect(r); break;
+        case kQDGrafErase:  qd_.eraseRect(r); break;
+        case kQDGrafInvert: qd_.invertRect(r); break;
+        case kQDGrafFill:   qd_.fillRect(r, qd_.state().penPat); break;
+        default: break;
+    }
+}
+
+void ColorQD::stdRRect(uint8_t verb, const MacRect& r, int16_t ovalW, int16_t ovalH) {
+    switch (verb) {
+        case kQDGrafFrame:  qd_.frameRoundRect(r, ovalW, ovalH); break;
+        case kQDGrafPaint:  qd_.paintRoundRect(r, ovalW, ovalH); break;
+        case kQDGrafErase:  qd_.eraseRoundRect(r, ovalW, ovalH); break;
+        case kQDGrafInvert: qd_.invertRoundRect(r, ovalW, ovalH); break;
+        case kQDGrafFill:   qd_.fillRoundRect(r, ovalW, ovalH, qd_.state().penPat); break;
+        default: break;
+    }
+}
+
+void ColorQD::stdOval(uint8_t verb, const MacRect& r) {
+    switch (verb) {
+        case kQDGrafFrame:  qd_.frameOval(r); break;
+        case kQDGrafPaint:  qd_.paintOval(r); break;
+        case kQDGrafErase:  qd_.eraseOval(r); break;
+        case kQDGrafInvert: qd_.invertOval(r); break;
+        case kQDGrafFill:   qd_.fillOval(r, qd_.state().penPat); break;
+        default: break;
+    }
+}
+
+void ColorQD::stdArc(uint8_t verb, const MacRect& r, int16_t startAngle, int16_t arcAngle) {
+    switch (verb) {
+        case kQDGrafFrame:  qd_.frameArc(r, startAngle, arcAngle); break;
+        case kQDGrafPaint:  qd_.paintArc(r, startAngle, arcAngle); break;
+        case kQDGrafErase:  qd_.eraseArc(r, startAngle, arcAngle); break;
+        case kQDGrafInvert: qd_.invertArc(r, startAngle, arcAngle); break;
+        case kQDGrafFill:   qd_.fillArc(r, startAngle, arcAngle, qd_.state().penPat); break;
+        default: break;
+    }
+}
+
+void ColorQD::stdPoly(uint8_t verb, uint32_t polyH) {
+    switch (verb) {
+        case kQDGrafFrame:  qd_.framePoly(polyH); break;
+        case kQDGrafPaint:  qd_.paintPoly(polyH); break;
+        case kQDGrafErase:  qd_.erasePoly(polyH); break;
+        case kQDGrafInvert: qd_.invertPoly(polyH); break;
+        case kQDGrafFill:   qd_.fillPoly(polyH, qd_.state().penPat); break;
+        default: break;
+    }
+}
+
+void ColorQD::stdRgn(uint8_t verb, uint32_t rgnH) {
+    switch (verb) {
+        case kQDGrafFrame:  qd_.frameRgn(rgnH); break;
+        case kQDGrafPaint:  qd_.paintRgn(rgnH); break;
+        case kQDGrafErase:  qd_.eraseRgn(rgnH); break;
+        case kQDGrafInvert: qd_.invertRgn(rgnH); break;
+        case kQDGrafFill:   qd_.fillRgn(rgnH, qd_.state().penPat); break;
+        default: break;
+    }
+}
+
+void ColorQD::stdBits(uint32_t currentPort, uint32_t srcBitsPtr, const MacRect& srcRect,
+                      const MacRect& dstRect, int16_t mode, uint32_t maskRgnH) {
+    if (!currentPort || !srcBitsPtr) return;
+    uint32_t dstBitsPtr = currentPort + 2u;
+    copyBits(currentPort, srcBitsPtr, dstBitsPtr, srcRect, dstRect, mode, maskRgnH);
+}
+
+void ColorQD::stdComment(int16_t /*kind*/, int16_t /*dataSize*/, uint32_t /*dataHandle*/) {
+    // Standard QuickDraw comment proc is a no-op (apps override commentProc to intercept PicComment)
+}
+
+int16_t ColorQD::stdTxMeas(int16_t byteCount, uint32_t textAddr, uint32_t infoPtr) {
+    int16_t w = 0;
+    if (textAddr && byteCount > 0) {
+        std::string s(static_cast<size_t>(byteCount), '\0');
+        mem_.readBytes(textAddr, &s[0], static_cast<uint32_t>(byteCount));
+        w = static_cast<int16_t>(qd_.stringWidth(s));
+    }
+    if (infoPtr) {
+        int16_t asc  = static_cast<int16_t>(BitmapFonts::fontAscent(qd_.state().txFont));
+        int16_t desc = static_cast<int16_t>(BitmapFonts::fontDescent(qd_.state().txFont));
+        int16_t widMax = static_cast<int16_t>(qd_.charWidth('W'));
+        int16_t leading = 2;
+        mem_.write16(infoPtr + 0u, static_cast<uint16_t>(asc));
+        mem_.write16(infoPtr + 2u, static_cast<uint16_t>(desc));
+        mem_.write16(infoPtr + 4u, static_cast<uint16_t>(widMax));
+        mem_.write16(infoPtr + 6u, static_cast<uint16_t>(leading));
+    }
+    return w;
 }
 
 } // namespace mac

@@ -5,7 +5,9 @@
 
 #include <gtest/gtest.h>
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -708,6 +710,136 @@ TEST(M68kPerfTest, AppleAdbScancodeMappingForGetKeys) {
     EXPECT_EQ(asciiToMacKeyCode('\r'), 0x24u);
     EXPECT_EQ(asciiToMacKeyCode('w'), 0x0Du);
     EXPECT_EQ(asciiToMacKeyCode(0x01), 0xFFu); // unmapped -> 0xFF, NOT 0!
+}
+
+// =========================================================================
+// 3. Hot ALU-Imm, EOR & Displacement ADD/SUB Fast Paths + MIPS Benchmark
+// =========================================================================
+
+TEST(M68kPerfTest, HotAluImmEorAndDispAluFastPaths) {
+    Memory mem;
+    M68kCPU cpu(mem);
+    cpu.a[0] = 0x060000u;
+    mem.write32(0x060004u, 0x00000100u);
+    mem.write16(0x060008u, 0x0030u);
+    mem.write8(0x06000Au, 0x05u);
+
+    uint32_t base = 0x040B00u, pc = base;
+    // MOVEQ #10, D0; ADDI.L #$1000, D0 -> 0x100A
+    emit16(mem, pc, 0x700A);
+    emit16(mem, pc, 0x0680); emit32(mem, pc, 0x00001000u);
+    // SUBI.W #$000A, D0 -> 0x1000
+    emit16(mem, pc, 0x0440); emit16(mem, pc, 0x000Au);
+    // ORI.L #$000F, D0 -> 0x100F
+    emit16(mem, pc, 0x0080); emit32(mem, pc, 0x0000000Fu);
+    // ANDI.W #$1005, D0 -> 0x1005
+    emit16(mem, pc, 0x0240); emit16(mem, pc, 0x1005u);
+    // EORI.B #$FF, D0 -> 0x10FA
+    emit16(mem, pc, 0x0A00); emit16(mem, pc, 0x00FFu);
+    // MOVEQ #$0F, D1; EOR.B D1, D0 (0xB300) -> 0x10F5
+    emit16(mem, pc, 0x720F);
+    emit16(mem, pc, 0xB300);
+    // ADD.L 4(A0), D0 (0xD0A8 0004) -> 0x11F5
+    emit16(mem, pc, 0xD0A8); emit16(mem, pc, 0x0004u);
+    // SUB.W 8(A0), D0 (0x9068 0008) -> 0x11C5
+    emit16(mem, pc, 0x9068); emit16(mem, pc, 0x0008u);
+    // ADD.B 10(A0), D0 (0xD028 000A) -> 0x11CA
+    emit16(mem, pc, 0xD028); emit16(mem, pc, 0x000Au);
+    emitStop(mem, pc);
+
+    cpu.pc = base;
+    cpu.halted = false;
+    cpu.run(100);
+    ASSERT_TRUE(cpu.halted);
+    EXPECT_TRUE(cpu.lastError.empty());
+    EXPECT_EQ(cpu.d[0], 0x000011CAu);
+}
+
+TEST(M68kPerfTest, M68kPerfBenchmark) {
+    using Clock = std::chrono::steady_clock;
+
+    auto bench = [](const char* name, Memory& mem, M68kCPU& cpu, uint32_t entry, int maxInsns) -> double {
+        cpu.pc = entry;
+        cpu.halted = false;
+        cpu.totalInstructions = 0;
+        auto t0 = Clock::now();
+        int ran = cpu.run(maxInsns);
+        auto t1 = Clock::now();
+        double sec = std::chrono::duration<double>(t1 - t0).count();
+        double mips = (static_cast<double>(ran) / 1e6) / std::max(sec, 1e-9);
+        double nsPerInsn = (sec * 1e9) / std::max(ran, 1);
+        std::printf("[M68K BENCH] %-26s: %8d insns in %6.2f ms -> %6.1f MIPS (%.2f ns/insn)\n",
+                    name, ran, sec * 1e3, mips, nsPerInsn);
+        EXPECT_TRUE(cpu.halted) << cpu.lastError;
+        EXPECT_TRUE(cpu.lastError.empty());
+        EXPECT_GT(ran, 100000);
+        return mips;
+    };
+
+    // 1. Integer ALU + EOR + ADDI loop (40 passes x 65536 iters x 5 insns = ~13.1M insns -> cap 4M via 10 passes)
+    {
+        Memory mem; M68kCPU cpu(mem);
+        uint32_t base = 0x040000u, pc = base;
+        emit16(mem, pc, 0x7001); // MOVEQ #1, D0
+        emit16(mem, pc, 0x7203); // MOVEQ #3, D1
+        emit16(mem, pc, 0x7407); // MOVEQ #7, D2
+        emit16(mem, pc, 0x7E09); // MOVEQ #9, D7 (10 outer passes)
+        uint32_t outer = pc;
+        emit16(mem, pc, 0x3C3C); emit16(mem, pc, 0xFFFF); // MOVE.W #$FFFF, D6 (65536 iters)
+        uint32_t inner = pc;
+        emit16(mem, pc, 0xD081);                          // ADD.L D1, D0
+        emit16(mem, pc, 0xB181);                          // EOR.L D0, D1
+        emit16(mem, pc, 0x0682); emit32(mem, pc, 13u);    // ADDI.L #13, D2
+        emit16(mem, pc, 0x51CE); emit16(mem, pc, static_cast<uint16_t>(inner - pc)); // DBRA D6, inner
+        emit16(mem, pc, 0x51CF); emit16(mem, pc, static_cast<uint16_t>(outer - pc)); // DBRA D7, outer
+        emitStop(mem, pc);
+        double mips = bench("Integer ALU+EOR+ADDI Loop", mem, cpu, base, 5000000);
+        EXPECT_GT(mips, 20.0);
+    }
+
+    // 2. 32-bit MemCopy (16 passes x 65536 longs = 4 MB)
+    {
+        Memory mem; M68kCPU cpu(mem);
+        uint32_t src = 0x100000u, dst = 0x200000u;
+        for (uint32_t i = 0; i < 65536u; ++i) mem.write32(src + i * 4u, i ^ 0xA5A55A5Au);
+        uint32_t base = 0x040000u, pc = base;
+        emit16(mem, pc, 0x7E0F); // MOVEQ #15, D7 (16 passes)
+        uint32_t outer = pc;
+        emit16(mem, pc, 0x207C); emit32(mem, pc, src);    // MOVEA.L #src, A0
+        emit16(mem, pc, 0x227C); emit32(mem, pc, dst);    // MOVEA.L #dst, A1
+        emit16(mem, pc, 0x3C3C); emit16(mem, pc, 0xFFFF); // MOVE.W #$FFFF, D6
+        uint32_t inner = pc;
+        emit16(mem, pc, 0x22D8);                          // MOVE.L (A0)+, (A1)+
+        emit16(mem, pc, 0x51CE); emit16(mem, pc, static_cast<uint16_t>(inner - pc)); // DBRA D6, inner
+        emit16(mem, pc, 0x51CF); emit16(mem, pc, static_cast<uint16_t>(outer - pc)); // DBRA D7, outer
+        emitStop(mem, pc);
+        bench("32-bit MemCopy (4 MB)", mem, cpu, base, 5000000);
+        EXPECT_EQ(mem.read32(dst + 1234u * 4u), 1234u ^ 0xA5A55A5Au);
+    }
+
+    // 3. Struct-Field Displacement ADD/SUB Loop (ADD.L d(A0), D0 + SUB.L d(A0), D1)
+    {
+        Memory mem; M68kCPU cpu(mem);
+        uint32_t rec = 0x080000u;
+        mem.write32(rec + 4u, 7u);
+        mem.write32(rec + 8u, 3u);
+        uint32_t base = 0x040000u, pc = base;
+        emit16(mem, pc, 0x207C); emit32(mem, pc, rec);
+        emit16(mem, pc, 0x7000); // MOVEQ #0, D0
+        emit16(mem, pc, 0x7200); // MOVEQ #0, D1
+        emit16(mem, pc, 0x7E09); // 10 passes
+        uint32_t outer = pc;
+        emit16(mem, pc, 0x3C3C); emit16(mem, pc, 0xFFFF);
+        uint32_t inner = pc;
+        emit16(mem, pc, 0xD0A8); emit16(mem, pc, 0x0004u); // ADD.L 4(A0), D0
+        emit16(mem, pc, 0x92A8); emit16(mem, pc, 0x0008u); // SUB.L 8(A0), D1
+        emit16(mem, pc, 0x51CE); emit16(mem, pc, static_cast<uint16_t>(inner - pc));
+        emit16(mem, pc, 0x51CF); emit16(mem, pc, static_cast<uint16_t>(outer - pc));
+        emitStop(mem, pc);
+        bench("Disp Struct ADD/SUB Loop", mem, cpu, base, 5000000);
+        EXPECT_EQ(cpu.d[0], 10u * 65536u * 7u);
+        EXPECT_EQ(static_cast<int32_t>(cpu.d[1]), -static_cast<int32_t>(10u * 65536u * 3u));
+    }
 }
 
 } // namespace

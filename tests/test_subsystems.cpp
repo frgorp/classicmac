@@ -1611,5 +1611,132 @@ TEST(DiskLoaderSubsysTest, AladdinInstallerMakerMultiSegmentStitch) {
     EXPECT_EQ(std::string(vol.files[0].dataFork.begin(), vol.files[0].dataFork.end()), gameBytes);
 }
 
+TEST(MacVFSTest, ResourceManagerWriteBackPersistenceAndReadOnlyGuards) {
+    // Verifies ChangedResource, UpdateResFile, WriteResource, SetResInfo, GetResInfo,
+    // Unique1ID, UniqueID (across ALL open files), HomeResFile, GetResAttrs, SetResAttrs,
+    // mapReadOnly / resProtected guards, and full host .rsrc persistence across fresh MacVFS reload!
+    namespace fs = std::filesystem;
+    fs::path tmpDir = fs::temp_directory_path() / "classicmac_sprint4_res_writeback_test";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+
+    {
+        Memory mem;
+        MacVFS vfs;
+        vfs.setHostPersistDir(tmpDir.string());
+        ResourceFork appRf;
+        appRf.addResource(fourCC("STR "), 128, {3, 'A', 'p', 'p'}, "AppStr");
+        vfs.initApplication("ResTestApp", appRf, {}, fourCC("RTST"));
+
+        // Create & open a writable preferences resource file in Preferences folder
+        int16_t prefVRef = 0;
+        int32_t prefDir = 0;
+        ASSERT_EQ(vfs.findFolder(MacVFS::DEFAULT_VREFNUM, fourCC("pref"), true, prefVRef, prefDir), MacVFS::noErr);
+        vfs.hCreateResFile(prefVRef, prefDir, "UserPrefs.rsrc", &mem);
+        ASSERT_EQ(vfs.resError(), MacVFS::noErr);
+        int16_t prefRef = vfs.hOpenResFile(prefVRef, prefDir, "UserPrefs.rsrc", 3, &mem);
+        ASSERT_GT(prefRef, 2);
+        vfs.useResFile(prefRef, &mem);
+
+        // Unique1ID (pref file only -> 128) vs UniqueID (all open files, app has 128 -> 129!)
+        EXPECT_EQ(vfs.uniqueID(fourCC("STR "), true), 128);
+        EXPECT_EQ(vfs.uniqueID(fourCC("STR "), false), 129);
+
+        // AddResource + HomeResFile + GetResInfo + SetResInfo + GetResAttrs/SetResAttrs
+        uint32_t h1 = mem.newHandle(6, true);
+        mem.writeBytes(mem.derefHandle(h1), reinterpret_cast<const uint8_t*>("\x05Hello"), 6);
+        vfs.addResource(mem, h1, fourCC("STR "), 128, "InitialName");
+        ASSERT_EQ(vfs.resError(), MacVFS::noErr);
+        EXPECT_EQ(vfs.homeResFile(h1, &mem), prefRef);
+
+        // SetResInfo renames ID 128 -> 200 and name -> "UpdatedName"
+        vfs.setResInfo(h1, 200, "UpdatedName", &mem);
+        ASSERT_EQ(vfs.resError(), MacVFS::noErr);
+        int16_t outId = 0;
+        uint32_t outType = 0;
+        std::string outName;
+        ASSERT_TRUE(vfs.getResInfo(h1, outId, outType, outName, &mem));
+        EXPECT_EQ(outId, 200);
+        EXPECT_EQ(outType, fourCC("STR "));
+        EXPECT_EQ(outName, "UpdatedName");
+
+        // Mutate handle contents in RAM + ChangedResource + WriteResource!
+        ASSERT_TRUE(mem.setHandleSize(h1, 10));
+        mem.writeBytes(mem.derefHandle(h1), reinterpret_cast<const uint8_t*>("\x09Persisted"), 10);
+        vfs.changedResource(mem, h1);
+        ASSERT_EQ(vfs.resError(), MacVFS::noErr);
+        EXPECT_NE(vfs.getResAttrs(h1, &mem) & 0x02u, 0u); // resChanged set
+        vfs.writeResource(mem, h1);
+        ASSERT_EQ(vfs.resError(), MacVFS::noErr);
+        EXPECT_EQ(vfs.getResAttrs(h1, &mem) & 0x02u, 0u); // resChanged cleared after write
+
+        // SetResAttrs must NOT spoof resChanged (0x02), and resProtected (0x08) blocks ChangedResource/SetResInfo!
+        vfs.setResAttrs(h1, 0x0Au /* resProtected | resChanged */, &mem); // 0x02 must be ignored
+        ASSERT_EQ(vfs.resError(), MacVFS::noErr);
+        EXPECT_EQ(vfs.getResAttrs(h1, &mem), 0x08u);
+        vfs.changedResource(mem, h1);
+        EXPECT_EQ(vfs.resError(), MacVFS::resAttrErr);
+        vfs.setResInfo(h1, 201, "Blocked", &mem);
+        EXPECT_EQ(vfs.resError(), MacVFS::resAttrErr);
+        // Clear resProtected and add a second resource persisted via UpdateResFile
+        vfs.setResAttrs(h1, 0x04u /* resPreload */, &mem);
+        ASSERT_EQ(vfs.resError(), MacVFS::noErr);
+
+        uint32_t h2 = mem.newHandle(4, true);
+        mem.writeBytes(mem.derefHandle(h2), reinterpret_cast<const uint8_t*>("DATA"), 4);
+        vfs.addResource(mem, h2, fourCC("PREF"), 129, "Settings");
+        ASSERT_EQ(vfs.resError(), MacVFS::noErr);
+        vfs.updateResFile(prefRef, &mem);
+        ASSERT_EQ(vfs.resError(), MacVFS::noErr);
+
+        // Verify System Resource File (refNum=1) enforces mapReadOnly (-199) on write-back!
+        uint32_t sysCurs = vfs.loadResourceHandle(mem, fourCC("CURS"), 1, false);
+        ASSERT_NE(sysCurs, 0u);
+        EXPECT_EQ(vfs.homeResFile(sysCurs, &mem), MacVFS::SYS_RES_REFNUM);
+        vfs.changedResource(mem, sysCurs);
+        EXPECT_EQ(vfs.resError(), MacVFS::mapReadOnly);
+        vfs.setResInfo(sysCurs, 99, "Hack", &mem);
+        EXPECT_EQ(vfs.resError(), MacVFS::mapReadOnly);
+        vfs.updateResFile(0, &mem); // UpdateResFile(0) -> System file no-op noErr
+        EXPECT_EQ(vfs.resError(), MacVFS::noErr);
+
+        vfs.closeResFile(prefRef, &mem);
+    }
+
+    // Reload from hostPersistDir on a brand-new MacVFS and confirm full .rsrc persistence!
+    {
+        Memory mem2;
+        MacVFS vfs2;
+        vfs2.setHostPersistDir(tmpDir.string());
+        vfs2.initApplication("ResTestApp", ResourceFork::createEmpty(), {}, fourCC("RTST"));
+
+        int16_t prefVRef = 0;
+        int32_t prefDir = 0;
+        ASSERT_EQ(vfs2.findFolder(MacVFS::DEFAULT_VREFNUM, fourCC("pref"), false, prefVRef, prefDir), MacVFS::noErr);
+        int16_t ref2 = vfs2.hOpenResFile(prefVRef, prefDir, "UserPrefs.rsrc", 3, &mem2);
+        ASSERT_GT(ref2, 2);
+        vfs2.useResFile(ref2, &mem2);
+
+        uint32_t rh1 = vfs2.loadResourceHandle(mem2, fourCC("STR "), 200, true);
+        ASSERT_NE(rh1, 0u);
+        EXPECT_EQ(mem2.readPString(mem2.derefHandle(rh1)), "Persisted");
+        int16_t rid = 0;
+        uint32_t rtype = 0;
+        std::string rname;
+        ASSERT_TRUE(vfs2.getResInfo(rh1, rid, rtype, rname, &mem2));
+        EXPECT_EQ(rid, 200);
+        EXPECT_EQ(rname, "UpdatedName");
+        EXPECT_EQ(vfs2.getResAttrs(rh1, &mem2), 0x04u); // resPreload persisted, transient resChanged stripped!
+
+        uint32_t rh2 = vfs2.loadResourceHandle(mem2, fourCC("PREF"), 129, true);
+        ASSERT_NE(rh2, 0u);
+        std::string prefBytes(4, '\0');
+        mem2.readBytes(mem2.derefHandle(rh2), prefBytes.data(), 4);
+        EXPECT_EQ(prefBytes, "DATA");
+    }
+
+    fs::remove_all(tmpDir, ec);
+}
+
 } // namespace
 } // namespace mac

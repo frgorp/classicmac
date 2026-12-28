@@ -371,8 +371,36 @@ bool HostVolume::saveFile(MountedVolume& vol, const MacFileRecord& file, std::st
     }
 
     fs::path dir(vol.hostDir);
-    std::string safeName = sanitizeHostFilename(file.name);
-    fs::path dataPath = dir / safeName;
+    fs::path relPath;
+    std::string metaKey;
+    {
+        std::string cur;
+        auto pushSeg = [&](const std::string& rawSeg) {
+            if (rawSeg.empty() || rawSeg == "." || rawSeg == "..") return;
+            std::string clean = sanitizeHostFilename(rawSeg);
+            if (!metaKey.empty()) metaKey.push_back('/');
+            metaKey += clean;
+            relPath /= clean;
+        };
+        for (char c : file.name) {
+            if (c == '/' || c == '\\') {
+                pushSeg(cur);
+                cur.clear();
+            } else {
+                cur.push_back(c);
+            }
+        }
+        pushSeg(cur);
+        if (metaKey.empty()) {
+            metaKey = "Untitled";
+            relPath = "Untitled";
+        }
+    }
+    fs::path dataPath = dir / relPath;
+    if (dataPath.has_parent_path()) {
+        std::error_code ec;
+        fs::create_directories(dataPath.parent_path(), ec);
+    }
     {
         std::ofstream out(dataPath, std::ios::binary | std::ios::trunc);
         if (!out) {
@@ -390,7 +418,8 @@ bool HostVolume::saveFile(MountedVolume& vol, const MacFileRecord& file, std::st
     }
 
     if (!file.resourceFork.empty()) {
-        fs::path rsrcPath = dir / (safeName + ".rsrc");
+        fs::path rsrcPath = dataPath;
+        rsrcPath += ".rsrc";
         std::ofstream out(rsrcPath, std::ios::binary | std::ios::trunc);
         if (out) {
             out.write(reinterpret_cast<const char*>(file.resourceFork.data()),
@@ -399,7 +428,7 @@ bool HostVolume::saveFile(MountedVolume& vol, const MacFileRecord& file, std::st
     }
 
     auto metaMap = loadMetaMap(dir);
-    FileMeta& m = metaMap[safeName];
+    FileMeta& m = metaMap[metaKey];
     m.hasExecutable = true;
     m.executable = file.executable || (file.fileType == fourCC("APPL"));
     m.fileType = file.fileType ? file.fileType : (m.executable ? fourCC("APPL") : fourCC("TEXT"));

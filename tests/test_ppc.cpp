@@ -2518,5 +2518,599 @@ TEST(PPCToolboxTest, MacWebPPCNativeBrowserAutoRefreshDragGrowTextCopyAndColorCu
     EXPECT_FALSE(tb.isAppCrashed());
 }
 
+// =========================================================================
+// Sprint 4 Tests: CQDProcs TVector Bottlenecks, OS 7.5.5 Managers,
+//                 PPC Debugger/Breakpoints, MacWeb Reload & Mandelbrot (PPC)
+// =========================================================================
+
+TEST(PPCToolboxTest, PPCBottleneckCQDProcsCustomTVectorCallback) {
+    using namespace ppc_asm;
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setDisplayMode(640, 480, 8);
+    qd.setColorMode(true);
+    PPCToolbox tb(mem, cpu, qd);
+    cpu.setImportHandler([&](PPCCPU&, uint32_t id) { tb.handleImportCall(id); });
+    cpu.gpr[1] = STACK_TOP - 256u;
+
+    auto getStub = [&](const char* sym) -> uint32_t {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+
+    uint32_t newCWinT      = getStub("NewCWindow");
+    uint32_t setPortT      = getStub("SetPort");
+    uint32_t setStdCProcsT = getStub("SetStdCProcs");
+    uint32_t paintRectT    = getStub("PaintRect");
+    uint32_t picCommentT   = getStub("PicComment");
+
+    uint32_t bRect = mem.newPtr(8, true);
+    mem.writeRect(bRect, {40, 40, 240, 340});
+    uint32_t title = mem.newPtr(16, true);
+    mem.writePString(title, "QDProcs");
+    uint32_t winArgs[8] = {0, bRect, title, 1, 0, 0xFFFFFFFFu, 1, 0};
+    uint32_t winPtr = cpu.callTVector(newCWinT, winArgs, 8);
+    ASSERT_NE(winPtr, 0u);
+    uint32_t spArgs[1] = {winPtr};
+    cpu.callTVector(setPortT, spArgs, 1);
+
+    // Allocate CQDProcs (56 bytes) and fill with standard CFM TVectors via SetStdCProcs
+    uint32_t cProcs = mem.newPtr(56, true);
+    uint32_t sscArgs[1] = {cProcs};
+    cpu.callTVector(setStdCProcsT, sscArgs, 1);
+    EXPECT_NE(mem.read32(cProcs + 8u), 0u); // rectProc populated
+
+    // Emit two real PowerPC callback routines + CFM TVectors (TOC in r2 points to log buffer)
+    uint32_t logBuf = mem.newPtr(64, true);
+    uint32_t rectCode = 0x060000u;
+    // rectProc(r3 = verb, r4 = rectPtr): log[0]+=1, log[4]=verb, log[8]=rectPtr; blr
+    emitProgram(mem, rectCode, {
+        lwz(5, 0, 2),
+        addi(5, 5, 1),
+        stw(5, 0, 2),
+        stw(3, 4, 2),
+        stw(4, 8, 2),
+        blr()
+    });
+    uint32_t rectTV = mem.newPtr(8, true);
+    mem.write32(rectTV + 0u, rectCode);
+    mem.write32(rectTV + 4u, logBuf);
+
+    uint32_t comCode = 0x060040u;
+    // commentProc(r3 = kind, r4 = dataSize, r5 = dataHandle): log[16]=kind, log[20]=dataSize; blr
+    emitProgram(mem, comCode, {
+        stw(3, 16, 2),
+        stw(4, 20, 2),
+        blr()
+    });
+    uint32_t comTV = mem.newPtr(8, true);
+    mem.write32(comTV + 0u, comCode);
+    mem.write32(comTV + 4u, logBuf);
+
+    // Override rectProc (slot 2 -> +8) and commentProc (slot 9 -> +36) with real Mixed Mode UPPs
+    uint32_t rectUPP = tb.createRoutineDescriptor(rectTV, 0u);
+    uint32_t comUPP  = tb.createRoutineDescriptor(comTV, 0u);
+    mem.write32(cProcs + 8u, rectUPP);
+    mem.write32(cProcs + 36u, comUPP);
+    mem.write32(winPtr + 104u, cProcs);
+
+    // PaintRect should invoke our custom PPC rectProc TVector with verb=1 (kQDGrafPaint)
+    uint32_t prRect = mem.newPtr(8, true);
+    mem.writeRect(prRect, {10, 20, 60, 100});
+    uint32_t prArgs[1] = {prRect};
+    cpu.callTVector(paintRectT, prArgs, 1);
+    EXPECT_EQ(mem.read32(logBuf + 0u), 1u);
+    EXPECT_EQ(mem.read32(logBuf + 4u), ColorQD::kQDGrafPaint);
+    EXPECT_EQ(mem.read32(logBuf + 8u), prRect);
+
+    // PicComment should invoke our custom PPC commentProc TVector with kind=150, dataSize=12
+    uint32_t pcArgs[3] = {150u, 12u, 0u};
+    cpu.callTVector(picCommentT, pcArgs, 3);
+    EXPECT_EQ(mem.read32(logBuf + 16u), 150u);
+    EXPECT_EQ(mem.read32(logBuf + 20u), 12u);
+}
+
+TEST(PPCToolboxTest, PPCListManagerTextEditAppleEventsProcessColorPickerAndDragManager) {
+    using namespace ppc_asm;
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setDisplayMode(640, 480, 8);
+    qd.setColorMode(true);
+    PPCToolbox tb(mem, cpu, qd);
+    cpu.setImportHandler([&](PPCCPU&, uint32_t id) { tb.handleImportCall(id); });
+    cpu.gpr[1] = STACK_TOP - 256u;
+
+    std::string hostClip;
+    tb.onSetClipboard = [&](const std::string& s) { hostClip = s; };
+    tb.onGetClipboard = [&]() { return hostClip; };
+
+    auto stub = [&](const char* sym) -> uint32_t {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+
+    // Create a host window for List Manager & TextEdit drawing
+    uint32_t wRect = mem.newPtr(8, true);
+    mem.writeRect(wRect, {40, 40, 360, 460});
+    uint32_t wTitle = mem.newPtr(16, true);
+    mem.writePString(wTitle, "OS755Mgrs");
+    uint32_t nwArgs[8] = {0, wRect, wTitle, 1, 0, 0xFFFFFFFFu, 1, 0};
+    uint32_t winPtr = cpu.callTVector(stub("NewCWindow"), nwArgs, 8);
+    ASSERT_NE(winPtr, 0u);
+    uint32_t spArgs[1] = {winPtr};
+    cpu.callTVector(stub("SetPort"), spArgs, 1);
+
+    // 1. Full List Manager
+    uint32_t rView = mem.newPtr(8, true), dBounds = mem.newPtr(8, true);
+    mem.writeRect(rView, {10, 10, 110, 160});
+    mem.writeRect(dBounds, {0, 0, 0, 1}); // 0 rows, 1 col
+    uint32_t cSize = (16u << 16) | 150u;  // 16px tall, 150px wide
+    mem.write32(cpu.gpr[1] + 56u, 1u);    // arg 8 (hasVScroll = true)
+    uint32_t lnArgs[8] = {rView, dBounds, cSize, 0, winPtr, 1, 0, 0};
+    uint32_t listH = cpu.callTVector(stub("LNew"), lnArgs, 8);
+    ASSERT_NE(listH, 0u);
+
+    uint32_t addArgs[3] = {3u, 0u, listH};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("LAddRow"), addArgs, 3)), 0);
+
+    const char* labels[3] = {"Alpha", "Beta", "Gamma"};
+    uint32_t cellBuf = mem.newPtr(32, true);
+    for (int r = 0; r < 3; ++r) {
+        size_t len = std::strlen(labels[r]);
+        mem.writeBytes(cellBuf, labels[r], static_cast<uint32_t>(len));
+        uint32_t cellKey = (static_cast<uint32_t>(r) << 16) | 0u;
+        uint32_t scArgs[4] = {cellBuf, static_cast<uint32_t>(len), cellKey, listH};
+        cpu.callTVector(stub("LSetCell"), scArgs, 4);
+    }
+    // Read back row 1 ("Beta") via LGetCell
+    uint32_t outBuf = mem.newPtr(32, true), outLen = mem.newPtr(2, true);
+    mem.write16(outLen, 32u);
+    uint32_t gcArgs[4] = {outBuf, outLen, (1u << 16) | 0u, listH};
+    cpu.callTVector(stub("LGetCell"), gcArgs, 4);
+    EXPECT_EQ(mem.read16(outLen), 4u);
+    char gotCell[8] = {};
+    mem.readBytes(outBuf, gotCell, 4u);
+    EXPECT_STREQ(gotCell, "Beta");
+
+    // Click row 1 (y = 10 + 16 + 8 = 34, x = 40) -> selects row 1
+    uint32_t clickPt = (34u << 16) | 40u;
+    uint32_t lcArgs[3] = {clickPt, 0u, listH};
+    cpu.callTVector(stub("LClick"), lcArgs, 3);
+
+    uint32_t selCellPtr = mem.newPtr(4, true);
+    mem.writePoint(selCellPtr, {0, 0});
+    uint32_t gsArgs[3] = {1u, selCellPtr, listH};
+    EXPECT_EQ(cpu.callTVector(stub("LGetSelect"), gsArgs, 3), 1u);
+    MacPoint selPt = mem.readPoint(selCellPtr);
+    EXPECT_EQ(selPt.v, 1);
+    EXPECT_EQ(selPt.h, 0);
+
+    uint32_t delArgs[3] = {1u, 0u, listH};
+    cpu.callTVector(stub("LDelRow"), delArgs, 3);
+    uint32_t dispList[1] = {listH};
+    cpu.callTVector(stub("LDispose"), dispList, 1);
+
+    // 2. Full PowerPC TextEdit
+    uint32_t teRect = mem.newPtr(8, true);
+    mem.writeRect(teRect, {130, 10, 240, 300});
+    uint32_t tnArgs[2] = {teRect, teRect};
+    uint32_t teH = cpu.callTVector(stub("TENew"), tnArgs, 2);
+    ASSERT_NE(teH, 0u);
+
+    const char* initTxt = "Hello PowerPC World";
+    uint32_t txtPtr = mem.newPtr(64, true);
+    mem.writeBytes(txtPtr, initTxt, static_cast<uint32_t>(std::strlen(initTxt)));
+    uint32_t stArgs[3] = {txtPtr, static_cast<uint32_t>(std::strlen(initTxt)), teH};
+    cpu.callTVector(stub("TESetText"), stArgs, 3);
+
+    uint32_t actArgs[1] = {teH};
+    cpu.callTVector(stub("TEActivate"), actArgs, 1);
+    // Select "PowerPC" [6..13), copy to scrap/host clipboard, replace with "Mac", paste back!
+    uint32_t ssArgs[3] = {6u, 13u, teH};
+    cpu.callTVector(stub("TESetSelect"), ssArgs, 3);
+    cpu.callTVector(stub("TECopy"), actArgs, 1);
+    EXPECT_EQ(hostClip, "PowerPC");
+
+    uint32_t updArgs[2] = {teRect, teH};
+    cpu.callTVector(stub("TEUpdate"), updArgs, 2);
+    uint32_t kArgs[2] = {'!', teH};
+    cpu.callTVector(stub("TEKey"), kArgs, 2);
+    cpu.callTVector(stub("TEPaste"), actArgs, 1);
+
+    uint32_t hText = cpu.callTVector(stub("TEGetText"), actArgs, 1);
+    ASSERT_NE(hText, 0u);
+    uint32_t hSz = mem.getHandleSize(hText);
+    std::string finalTe(hSz, '\0');
+    mem.readBytes(mem.derefHandle(hText), &finalTe[0], hSz);
+    EXPECT_EQ(finalTe, "Hello !PowerPC World");
+    cpu.callTVector(stub("TEDispose"), actArgs, 1);
+
+    // 3. AppleEvents Core (AECreateAppleEvent + AEPutParamPtr + AEGetParamPtr + AEInstallEventHandler + AEProcessAppleEvent)
+    uint32_t aeLog = mem.newPtr(32, true);
+    uint32_t aeCode = 0x061000u;
+    // handler(r3=theEvent, r4=reply, r5=refCon): aeLog[0]=1, aeLog[4]=refCon, return 0
+    emitProgram(mem, aeCode, {
+        li(6, 1),
+        stw(6, 0, 2),
+        stw(5, 4, 2),
+        li(3, 0),
+        blr()
+    });
+    uint32_t aeTV = mem.newPtr(8, true);
+    mem.write32(aeTV + 0u, aeCode);
+    mem.write32(aeTV + 4u, aeLog);
+
+    uint32_t aeUPP = tb.createRoutineDescriptor(aeTV, 0u);
+    uint32_t instAE[5] = {fourCC("aevt"), fourCC("oapp"), aeUPP, 0x12345678u, 0u};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("AEInstallEventHandler"), instAE, 5)), 0);
+
+    uint32_t aeDesc = mem.newPtr(8, true);
+    uint32_t crAE[6] = {fourCC("aevt"), fourCC("odoc"), 0u, 0u, 0u, aeDesc};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("AECreateAppleEvent"), crAE, 6)), 0);
+    const char* docName = "ReadMe";
+    mem.writeBytes(cellBuf, docName, 6u);
+    uint32_t putP[5] = {aeDesc, fourCC("----"), fourCC("TEXT"), cellBuf, 6u};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("AEPutParamPtr"), putP, 5)), 0);
+
+    uint32_t outType = mem.newPtr(4, true), outAct = mem.newPtr(4, true);
+    uint32_t getP[7] = {aeDesc, fourCC("----"), fourCC("TEXT"), outType, outBuf, 32u, outAct};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("AEGetParamPtr"), getP, 7)), 0);
+    EXPECT_EQ(mem.read32(outAct), 6u);
+    char gotDoc[8] = {};
+    mem.readBytes(outBuf, gotDoc, 6u);
+    EXPECT_STREQ(gotDoc, "ReadMe");
+
+    // Process high-level EventRecord for ('aevt', 'oapp') -> calls our PPC handler TVector!
+    uint32_t evRec = mem.newPtr(16, true);
+    mem.write16(evRec + 0u, 23u);
+    mem.write32(evRec + 2u, fourCC("aevt"));
+    mem.write16(evRec + 10u, static_cast<uint16_t>(fourCC("oapp") >> 16));
+    mem.write16(evRec + 12u, static_cast<uint16_t>(fourCC("oapp") & 0xFFFFu));
+    uint32_t procAE[1] = {evRec};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("AEProcessAppleEvent"), procAE, 1)), 0);
+    EXPECT_EQ(mem.read32(aeLog + 0u), 1u);
+    EXPECT_EQ(mem.read32(aeLog + 4u), 0x12345678u);
+    uint32_t dispAE[1] = {aeDesc};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("AEDisposeDesc"), dispAE, 1)), 0);
+
+    // 4. Process Manager
+    uint32_t psnCur = mem.newPtr(8, true), psnFront = mem.newPtr(8, true), sameOut = mem.newPtr(4, true);
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("GetCurrentProcess"), &psnCur, 1)), 0);
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("GetFrontProcess"), &psnFront, 1)), 0);
+    uint32_t spmArgs[3] = {psnCur, psnFront, sameOut};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("SameProcess"), spmArgs, 3)), 0);
+    EXPECT_EQ(mem.read8(sameOut), 1u);
+
+    uint32_t pInfo = mem.newPtr(64, true), pName = mem.newPtr(36, true);
+    mem.write32(pInfo + 0u, 60u);
+    mem.write32(pInfo + 4u, pName);
+    uint32_t gpiArgs[2] = {psnCur, pInfo};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("GetProcessInformation"), gpiArgs, 2)), 0);
+    EXPECT_EQ(mem.read32(pInfo + 16u), fourCC("APPL"));
+    EXPECT_GT(mem.read32(pInfo + 36u), 0u); // processFreeMem > 0
+
+    // 5. Color Picker (GetColor)
+    uint32_t inRGB = mem.newPtr(6, true), outRGB = mem.newPtr(6, true);
+    mem.write16(inRGB + 0u, 0xAAAAu); mem.write16(inRGB + 2u, 0x5555u); mem.write16(inRGB + 4u, 0xFFFFu);
+    uint32_t gcPArgs[4] = {0u, wTitle, inRGB, outRGB};
+    EXPECT_EQ(cpu.callTVector(stub("GetColor"), gcPArgs, 4), 1u);
+    EXPECT_EQ(mem.read16(outRGB + 0u), 0xAAAAu);
+    EXPECT_EQ(mem.read16(outRGB + 4u), 0xFFFFu);
+
+    // 6. Drag Manager (NewDrag + AddDragItemFlavor + GetFlavorData + InstallTracking/ReceiveHandler + TrackDrag)
+    uint32_t dragRefOut = mem.newPtr(4, true);
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("NewDrag"), &dragRefOut, 1)), 0);
+    uint32_t dragRef = mem.read32(dragRefOut);
+    ASSERT_NE(dragRef, 0u);
+
+    const char* dragPayload = "DragPayload";
+    mem.writeBytes(cellBuf, dragPayload, 11u);
+    uint32_t addFl[6] = {dragRef, 101u, fourCC("TEXT"), cellBuf, 11u, 0u};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("AddDragItemFlavor"), addFl, 6)), 0);
+
+    uint32_t cntOut = mem.newPtr(2, true);
+    uint32_t cntArgs[2] = {dragRef, cntOut};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("CountDragItems"), cntArgs, 2)), 0);
+    EXPECT_EQ(mem.read16(cntOut), 1u);
+
+    uint32_t flSzOut = mem.newPtr(4, true);
+    uint32_t gfsArgs[4] = {dragRef, 101u, fourCC("TEXT"), flSzOut};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("GetFlavorDataSize"), gfsArgs, 4)), 0);
+    EXPECT_EQ(mem.read32(flSzOut), 11u);
+
+    uint32_t dragLog = mem.newPtr(32, true);
+    uint32_t trkCode = 0x061100u;
+    // track(r3=msg, r4=win, r5=refCon, r6=drag): dragLog[0] += 1; return 0
+    emitProgram(mem, trkCode, {
+        lwz(7, 0, 2), addi(7, 7, 1), stw(7, 0, 2), li(3, 0), blr()
+    });
+    uint32_t rcvCode = 0x061140u;
+    // receive(r3=win, r4=refCon, r5=drag): dragLog[4] = drag; return 0
+    emitProgram(mem, rcvCode, {
+        stw(5, 4, 2), li(3, 0), blr()
+    });
+    uint32_t trkTV = mem.newPtr(8, true), rcvTV = mem.newPtr(8, true);
+    mem.write32(trkTV + 0u, trkCode); mem.write32(trkTV + 4u, dragLog);
+    mem.write32(rcvTV + 0u, rcvCode); mem.write32(rcvTV + 4u, dragLog);
+
+    uint32_t trkUPP = tb.createRoutineDescriptor(trkTV, 0u);
+    uint32_t rcvUPP = tb.createRoutineDescriptor(rcvTV, 0u);
+    uint32_t itArgs[3] = {trkUPP, winPtr, 0u};
+    uint32_t irArgs[3] = {rcvUPP, winPtr, 0u};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("InstallTrackingHandler"), itArgs, 3)), 0);
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("InstallReceiveHandler"), irArgs, 3)), 0);
+
+    uint32_t tdArgs[3] = {dragRef, evRec, 0u};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("TrackDrag"), tdArgs, 3)), 0);
+    EXPECT_EQ(mem.read32(dragLog + 0u), 3u); // Enter + InWindow + Leave!
+    EXPECT_EQ(mem.read32(dragLog + 4u), dragRef);
+
+    uint32_t ddArgs[1] = {dragRef};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("DisposeDrag"), ddArgs, 1)), 0);
+}
+
+TEST(PPCToolboxTest, PPCCPUBreakpointsStepOverDisassemblyAndMacWebReload) {
+    using namespace ppc_asm;
+    // 1. PowerPC CPU Breakpoints, Step Over (across bl), and Disassembler
+    {
+        Memory mem;
+        PPCCPU cpu(mem);
+        const uint32_t base = 0x050000u;
+        // +0:  mflr r20
+        // +4:  li r3, 10
+        // +8:  bl +20 (callee at +28)
+        // +12: addi r3, r3, 5   <-- breakpoint target & stepOver landing site!
+        // +16: mtlr r20
+        // +20: blr
+        // +24: nop
+        // +28: addi r3, r3, 32  (callee)
+        // +32: blr
+        emitProgram(mem, base, {
+            mflr(20),
+            li(3, 10),
+            b(20, true),
+            addi(3, 3, 5),
+            mtlr(20),
+            blr(),
+            nop(),
+            addi(3, 3, 32),
+            blr()
+        });
+        cpu.pc = base;
+        cpu.lr = PPCCPU::CALLBACK_RETURN_ADDR;
+
+        // Disassembler check
+        EXPECT_NE(PPCCPU::disassemble(mem.read32(base + 4u), base + 4u).find("li"), std::string::npos);
+        EXPECT_NE(PPCCPU::disassemble(mem.read32(base + 8u), base + 8u).find("bl"), std::string::npos);
+        EXPECT_NE(PPCCPU::disassemble(mem.read32(base + 20u), base + 20u).find("blr"), std::string::npos);
+
+        // Step 2 instructions (mflr r20; li r3, 10) -> now parked on `bl +20`
+        EXPECT_TRUE(cpu.step());
+        EXPECT_TRUE(cpu.step());
+        EXPECT_EQ(cpu.pc, base + 8u);
+        EXPECT_EQ(cpu.gpr[3], 10u);
+        EXPECT_TRUE(cpu.isCallInstruction(mem.read32(cpu.pc)));
+
+        // Step Over `bl +20`: executes entire callee and stops right at base + 12!
+        EXPECT_TRUE(cpu.stepOver(1000u));
+        EXPECT_EQ(cpu.pc, base + 12u);
+        EXPECT_EQ(cpu.gpr[3], 42u);
+
+        // Re-run with explicit PC breakpoint at base + 12
+        cpu.pc = base;
+        cpu.gpr[3] = 0u;
+        cpu.lr = PPCCPU::CALLBACK_RETURN_ADDR;
+        cpu.addBreakpoint(base + 12u);
+        EXPECT_TRUE(cpu.hasBreakpoint(base + 12u));
+        cpu.run(1000u);
+        EXPECT_TRUE(cpu.hitBreakpoint);
+        EXPECT_EQ(cpu.lastBreakpointPc, base + 12u);
+        EXPECT_EQ(cpu.pc, base + 12u);
+        EXPECT_EQ(cpu.gpr[3], 42u);
+
+        // Toggle removes breakpoint; resuming completes cleanly!
+        cpu.toggleBreakpoint(base + 12u);
+        EXPECT_FALSE(cpu.hasBreakpoint(base + 12u));
+        cpu.runUntil(PPCCPU::CALLBACK_RETURN_ADDR, 1000u);
+        EXPECT_FALSE(cpu.hitBreakpoint);
+        EXPECT_EQ(cpu.gpr[3], 47u);
+    }
+
+    // 2. MacWeb (PPC) Toolbar Reload Button & Cmd+R (P0 #113)
+    {
+        std::vector<uint8_t> dataFork;
+        ResourceFork rsrc;
+        ASSERT_TRUE(buildMacWebPPCApp(dataFork, rsrc));
+
+        Memory mem;
+        PPCCPU cpu(mem);
+        QuickDraw qd(mem);
+        qd.setColorMode(true);
+        qd.setHiResMode(true);
+        WebEngine web(qd);
+        PPCToolbox tb(mem, cpu, qd);
+        tb.setWebEngine(&web);
+
+        std::string err;
+        ASSERT_TRUE(tb.launchApplication("MacWeb (PPC)", dataFork, rsrc, err)) << err;
+        for (int i = 0; i < 4; ++i) tb.tickFrame(300000u);
+
+        // Load a page with an interactive JS change; clicking Reload should re-render the fresh page cleanly
+        web.loadHtml("about:jstest", "<html><body><p>Reload Test</p></body></html>", true);
+        tb.tickFrame(300000u);
+
+        uint32_t winPtr = mem.read32(lm::WindowList);
+        ASSERT_NE(winPtr, 0u);
+        MacRect cont = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118u)) + 2u);
+
+        // Click the visible Reload button in toolbar (localX in [86..138), localY < 22)
+        int relX = cont.left + 112;
+        int relY = cont.top + 11;
+        tb.postMouseDown(relX, relY);
+        tb.tickFrame(300000u);
+        tb.postMouseUp(relX, relY);
+        tb.tickFrame(300000u);
+        EXPECT_TRUE(tb.isAppRunning());
+        EXPECT_FALSE(tb.isAppCrashed());
+
+        // Also test Cmd+R shortcut
+        tb.postKeyDown('r', 0x0F, 0x0100u);
+        tb.tickFrame(300000u);
+        EXPECT_TRUE(tb.isAppRunning());
+        EXPECT_FALSE(tb.isAppCrashed());
+
+        // Verify Reload was actually wired via WebReload import (callCount >= 2!)
+        uint64_t reloadCalls = 0;
+        for (const auto& imp : tb.loadedImports()) {
+            if (imp.symbol == "WebReload") reloadCalls = imp.callCount;
+        }
+        EXPECT_GE(reloadCalls, 2u);
+    }
+}
+
+TEST(PPCToolboxTest, MandelbrotPPCFPUShowcaseZoomPaletteResetAndQuickDrawBounceDemos) {
+    // 1. Mandelbrot (PPC): genuine 32-bit BE PowerPC PEF FPU fractal showcase!
+    {
+        std::vector<uint8_t> dataFork;
+        ResourceFork rsrc;
+        ASSERT_TRUE(buildMandelbrotPPCApp(dataFork, rsrc));
+        EXPECT_TRUE(PEFLoader::isPEF(dataFork.data(), dataFork.size()));
+        CfrgMember cfrg{};
+        EXPECT_TRUE(PEFLoader::findPowerPCApp(rsrc, cfrg));
+        EXPECT_NE(rsrc.find(fourCC("HRES"), 0), nullptr);
+
+        Memory mem;
+        PPCCPU cpu(mem);
+        QuickDraw qd(mem);
+        qd.setColorMode(true);
+        qd.setHiResMode(true);
+        PPCToolbox tb(mem, cpu, qd);
+
+        std::string err;
+        ASSERT_TRUE(tb.launchApplication("Mandelbrot (PPC)", dataFork, rsrc, err)) << err;
+        EXPECT_TRUE(tb.isAppRunning());
+        EXPECT_FALSE(tb.isAppCrashed());
+        EXPECT_TRUE(tb.missingImports().empty());
+
+        // Pump enough cycles for the full 320x240 IEEE-754 FPU render pass to complete & blit
+        for (int i = 0; i < 15; ++i) tb.tickFrame(4000000u);
+        ASSERT_TRUE(tb.isAppRunning());
+        ASSERT_FALSE(tb.isAppCrashed());
+
+        uint32_t winPtr = mem.read32(lm::WindowList);
+        ASSERT_NE(winPtr, 0u);
+        MacRect cont = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118u)) + 2u);
+        const uint8_t* cfb = qd.colorFramebuffer();
+        ASSERT_NE(cfb, nullptr);
+
+        // Scan fractal viewport for colorful exterior gradient + dark Mandelbrot cardioid interior!
+        auto sampleViewport = [&](int& darkPx, int& brightColorPx, uint64_t& checksum) {
+            darkPx = 0;
+            brightColorPx = 0;
+            checksum = 0;
+            std::unordered_map<uint32_t, int> uniq;
+            for (int y = cont.top + 30; y < cont.bottom - 24; y += 2) {
+                for (int x = cont.left + 8; x < cont.right - 8; x += 2) {
+                    size_t idx = (static_cast<size_t>(y) * 1024u + static_cast<size_t>(x)) * 3u;
+                    uint8_t r = cfb[idx + 0], g = cfb[idx + 1], b = cfb[idx + 2];
+                    uint32_t rgb = (uint32_t(r) << 16) | (uint32_t(g) << 8) | uint32_t(b);
+                    uniq[rgb]++;
+                    checksum = checksum * 1315423911ull + rgb + 1ull;
+                    if (r < 16 && g < 16 && b < 16) ++darkPx;
+                    if (std::abs(int(r) - int(g)) > 40 || std::abs(int(r) - int(b)) > 40 || std::abs(int(g) - int(b)) > 40) {
+                        ++brightColorPx;
+                    }
+                }
+            }
+            return static_cast<int>(uniq.size());
+        };
+
+        int dark1 = 0, color1 = 0;
+        uint64_t hash1 = 0;
+        int uniq1 = sampleViewport(dark1, color1, hash1);
+        EXPECT_GT(uniq1, 16);        // Rich smooth gradient palette!
+        EXPECT_GT(dark1, 500);       // Mandelbrot cardioid interior (black)!
+        EXPECT_GT(color1, 2000);     // Vibrant RGB24 exterior!
+
+        // Press 'P' -> instant palette cycle changes RGB colors!
+        tb.postKeyDown('p', 0x23, 0);
+        for (int i = 0; i < 4; ++i) tb.tickFrame(2000000u);
+        int dark2 = 0, color2 = 0;
+        uint64_t hash2 = 0;
+        int uniq2 = sampleViewport(dark2, color2, hash2);
+        EXPECT_GT(uniq2, 16);
+        EXPECT_NE(hash2, hash1);
+
+        // Click to zoom 2x into Seahorse Valley (x ~ 35% across viewport, y ~ 40%)
+        int zoomX = cont.left + cont.width() * 35 / 100;
+        int zoomY = cont.top + 28 + (cont.height() - 52) * 40 / 100;
+        tb.postMouseDown(zoomX, zoomY);
+        tb.postMouseUp(zoomX, zoomY);
+        for (int i = 0; i < 15; ++i) tb.tickFrame(4000000u);
+        int dark3 = 0, color3 = 0;
+        uint64_t hash3 = 0;
+        sampleViewport(dark3, color3, hash3);
+        EXPECT_NE(hash3, hash2);
+
+        // Press 'R' to reset, then 'Q' to exit cleanly!
+        tb.postKeyDown('r', 0x0F, 0);
+        for (int i = 0; i < 10; ++i) tb.tickFrame(4000000u);
+        tb.postKeyDown('q', 0x0C, 0);
+        for (int i = 0; i < 4; ++i) tb.tickFrame(500000u);
+        EXPECT_FALSE(tb.isAppRunning());
+        EXPECT_FALSE(tb.isAppCrashed());
+    }
+
+    // 2. QuickDraw (PPC) Styled Text & Color Shapes showcase demo
+    {
+        std::vector<uint8_t> dataFork;
+        ResourceFork rsrc;
+        ASSERT_TRUE(buildQuickDrawPPCApp(dataFork, rsrc));
+        Memory mem;
+        PPCCPU cpu(mem);
+        QuickDraw qd(mem);
+        qd.setColorMode(true);
+        qd.setHiResMode(true);
+        PPCToolbox tb(mem, cpu, qd);
+        std::string err;
+        ASSERT_TRUE(tb.launchApplication("QuickDraw (PPC)", dataFork, rsrc, err)) << err;
+        EXPECT_TRUE(tb.missingImports().empty());
+        for (int i = 0; i < 6; ++i) tb.tickFrame(1000000u);
+        EXPECT_TRUE(tb.isAppRunning());
+        EXPECT_FALSE(tb.isAppCrashed());
+        tb.postKeyDown('q', 0x0C, 0);
+        for (int i = 0; i < 4; ++i) tb.tickFrame(500000u);
+        EXPECT_FALSE(tb.isAppRunning());
+        EXPECT_FALSE(tb.isAppCrashed());
+    }
+
+    // 3. Bounce (PPC) 60 FPS animation showcase demo
+    {
+        std::vector<uint8_t> dataFork;
+        ResourceFork rsrc;
+        ASSERT_TRUE(buildBouncePPCApp(dataFork, rsrc));
+        Memory mem;
+        PPCCPU cpu(mem);
+        QuickDraw qd(mem);
+        qd.setColorMode(true);
+        qd.setHiResMode(true);
+        PPCToolbox tb(mem, cpu, qd);
+        std::string err;
+        ASSERT_TRUE(tb.launchApplication("Bounce (PPC)", dataFork, rsrc, err)) << err;
+        EXPECT_TRUE(tb.missingImports().empty());
+        for (int i = 0; i < 8; ++i) tb.tickFrame(1000000u);
+        EXPECT_TRUE(tb.isAppRunning());
+        EXPECT_FALSE(tb.isAppCrashed());
+        tb.postKeyDown('q', 0x0C, 0);
+        for (int i = 0; i < 4; ++i) tb.tickFrame(500000u);
+        EXPECT_FALSE(tb.isAppRunning());
+        EXPECT_FALSE(tb.isAppCrashed());
+    }
+}
+
 } // namespace
 } // namespace mac

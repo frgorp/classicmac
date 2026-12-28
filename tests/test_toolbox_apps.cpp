@@ -6,6 +6,7 @@
 #include "mac_desktop.h"
 #include "mac_audio.h"
 #include "m68k_asm.h"
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -1887,6 +1888,834 @@ TEST(ToolboxAppsTest, TextEditClickDragSelectionDoubleClickAndClipboard) {
     std::string finalStr(finalLen, '\0');
     mem.readBytes(mem.derefHandle(txtH), finalStr.data(), finalLen);
     EXPECT_EQ(finalStr, "Classic Hello  Mac");
+}
+
+TEST(ToolboxAppsTest, Custom68kWDEFAllMessagesAndSafeFallback) {
+    // Verifies real 68k WDEF execution across all 7 messages (wNew=3, wCalcRgns=2, wDraw=0,
+    // wHit=1, wGrow=5, wDrawGIcon=6, wDispose=4) PLUS safe fallback on a faulting WDEF!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    // Build custom 68k WDEF 128 machine code:
+    // Pascal stack on entry:
+    //   0(SP)=retAddr(4), 4(SP)=param(4), 8(SP)=message(2), 10(SP)=winPtr(4), 14(SP)=varCode(2), 16(SP)=result(4)
+    M68kAsm w;
+    // D0 = message, set bit (1 << D0) in -300(A5) and increment call count -302(A5)
+    w.emit16(0x302F); w.emit16(8);      // MOVE.W 8(SP), D0
+    w.moveq(1, 1);                      // MOVEQ #1, D1
+    w.emit16(0xE169);                   // LSL.W D0, D1
+    w.emit16(0x836D); w.emit16(static_cast<uint16_t>(-300)); // OR.W D1, -300(A5)
+    w.addqW_a5(1, -302);                // count++
+    w.moveq(0, 2);                      // D2 = default LongInt result (0)
+
+    // Dispatch messages
+    w.cmpW_imm_d(0, 0); w.beq("w_draw");
+    w.cmpW_imm_d(1, 0); w.beq("w_hit");
+    w.cmpW_imm_d(4, 0); w.beq("w_dispose");
+    w.cmpW_imm_d(5, 0); w.beq("w_grow");
+    w.cmpW_imm_d(6, 0); w.beq("w_gicon");
+    w.bra("w_done");
+
+    w.label("w_draw");
+    // Draw a visible marker rect (12, 32, 22, 42) in global WMgrPort coords
+    w.pea_a5(-320);
+    w.moveW_imm_to_sp(12); w.moveW_imm_to_sp(32);
+    w.moveW_imm_to_sp(22); w.moveW_imm_to_sp(42);
+    w.trap(0xA8A7); // _SetRect
+    w.pea_a5(-320); w.trap(0xA8A2); // _PaintRect
+    w.bra("w_done");
+
+    w.label("w_hit");
+    // param at 4(SP) = (v << 16) | h
+    w.emit16(0x222F); w.emit16(4);      // MOVE.L 4(SP), D1 (low word = h)
+    w.moveL_d_d(1, 3);
+    w.swap(3);                          // D3.W = v
+    // Outside window? h < 80 -> wNoHit (0)
+    w.cmpW_imm_d(80, 1); w.blt("w_done");
+    w.cmpW_imm_d(300, 1); w.bgt("w_done");
+    w.cmpW_imm_d(50, 3); w.blt("w_done");
+    w.cmpW_imm_d(200, 3); w.bgt("w_done");
+    // Top strip (v < 70): h < 100 -> wInGoAway (4), else -> wInDrag (2)
+    w.cmpW_imm_d(70, 3); w.bge("w_hit_body");
+    w.cmpW_imm_d(100, 1); w.blt("w_ret_goaway");
+    w.moveq(2, 2); w.bra("w_done");
+    w.label("w_ret_goaway");
+    w.moveq(4, 2); w.bra("w_done");
+    w.label("w_hit_body");
+    // Bottom-right corner (h >= 280 && v >= 180) -> wInGrow (3), else wInContent (1)
+    w.cmpW_imm_d(280, 1); w.blt("w_ret_content");
+    w.cmpW_imm_d(180, 3); w.blt("w_ret_content");
+    w.moveq(3, 2); w.bra("w_done");
+    w.label("w_ret_content");
+    w.moveq(1, 2); w.bra("w_done");
+
+    w.label("w_grow");
+    // param at 4(SP) is MacRect* -> read right - left into -304(A5)
+    w.emit16(0x206F); w.emit16(4);      // MOVEA.L 4(SP), A0
+    w.emit16(0x3028); w.emit16(6);      // MOVE.W 6(A0), D0 (right)
+    w.emit16(0x9068); w.emit16(2);      // SUB.W 2(A0), D0 (left)
+    w.moveW_d_a5(0, -304);
+    w.bra("w_done");
+
+    w.label("w_gicon");
+    w.addqW_a5(1, -306);
+    w.bra("w_done");
+
+    w.label("w_dispose");
+    w.addqW_a5(1, -308);
+
+    w.label("w_done");
+    // Store D2 into 16(SP), pop retAddr -> A0, pop 12 arg bytes, JMP (A0)
+    w.emit16(0x2F42); w.emit16(16);     // MOVE.L D2, 16(SP)
+    w.emit16(0x205F);                   // MOVEA.L (SP)+, A0
+    w.emit16(0xDEFC); w.emit16(12);     // ADDA.W #12, SP
+    w.emit16(0x4ED0);                   // JMP (A0)
+
+    ResourceFork wdefDummy = w.buildMacApp();
+    const ResourceEntry* wCode1 = wdefDummy.find(fourCC("CODE"), 1);
+    ASSERT_NE(wCode1, nullptr);
+    std::vector<uint8_t> wdef128Bytes(wCode1->data.begin() + 4, wCode1->data.end());
+
+    // Build main 68k app exercising WDEF 128 (procID=2048) and faulting WDEF 129 (procID=2064)
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA912);               // _InitWindows
+
+    // Window 1 with custom WDEF 128 (procID = 128 << 4 = 2048) at (80, 70, 300, 200)
+    a.pea_a5(-256);
+    a.moveW_imm_to_sp(80); a.moveW_imm_to_sp(70);
+    a.moveW_imm_to_sp(300); a.moveW_imm_to_sp(200);
+    a.trap(0xA8A7);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(-256); a.pea_pc("str_w1");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(2048); a.moveL_imm_to_sp(0xFFFFFFFFu);
+    a.moveW_imm_to_sp(0x0100); a.clrL_to_sp();
+    a.trap(0xA913); // _NewWindow -> invokes wNew(3), wCalcRgns(2), wDraw(0)!
+    a.moveL_from_sp(7); // D7 = win1
+    a.moveL_d_a5(7, -220);
+
+    // _FindWindow probes -> invokes wHit(1)!
+    auto emitFind = [&](int16_t h, int16_t v, int16_t outDisp) {
+        a.clrW_to_sp();
+        a.moveL_imm_to_sp((static_cast<uint32_t>(static_cast<uint16_t>(v)) << 16) | static_cast<uint16_t>(h));
+        a.pea_a5(-264);
+        a.trap(0xA92C); // _FindWindow
+        a.moveW_from_sp(0);
+        a.moveW_d_a5(0, outDisp);
+    };
+    emitFind(90, 58, -330);   // wInGoAway (4) -> inGoAway (6)
+    emitFind(150, 58, -332);  // wInDrag (2)   -> inDrag (4)
+    emitFind(290, 190, -334); // wInGrow (3)   -> inGrow (5)
+    emitFind(150, 120, -336); // wInContent(1) -> inContent (3)
+    emitFind(10, 30, -338);   // wNoHit (0)    -> inDesk (0) (below menu bar!)
+
+    // _DrawGrowIcon -> invokes wDrawGIcon(6)!
+    a.moveL_a5_to_sp(-220);
+    a.trap(0xA904);
+
+    // Wait for mouseDown -> _GrowWindow -> invokes wGrow(5)!
+    a.label("wait_grow");
+    a.clrW_to_sp();
+    a.moveW_imm_to_sp(static_cast<int16_t>(1 << mouseDown));
+    a.pea_a5(-240);
+    a.trap(0xA970);
+    a.tstW_from_sp();
+    a.beq("wait_grow");
+
+    a.pea_a5(-256);
+    a.moveW_imm_to_sp(100); a.moveW_imm_to_sp(80);
+    a.moveW_imm_to_sp(400); a.moveW_imm_to_sp(280);
+    a.trap(0xA8A7);
+    a.clrL_to_sp();
+    a.moveL_a5_to_sp(-220);
+    a.moveL_a5_to_sp(-230);
+    a.pea_a5(-256);
+    a.trap(0xA92B); // _GrowWindow -> calls wGrow(5)!
+    a.moveL_from_sp(0);
+
+    // _DisposWindow -> invokes wDispose(4)!
+    a.moveL_a5_to_sp(-220);
+    a.trap(0xA914);
+
+    // Window 2 with FAULTING WDEF 129 (procID = 129 << 4 = 2064, illegal opcode 0x4AFC) -> must fall back safely!
+    a.pea_a5(-256);
+    a.moveW_imm_to_sp(100); a.moveW_imm_to_sp(80);
+    a.moveW_imm_to_sp(260); a.moveW_imm_to_sp(180);
+    a.trap(0xA8A7);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(-256); a.pea_pc("str_w2");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(2064); a.moveL_imm_to_sp(0xFFFFFFFFu);
+    a.moveW_imm_to_sp(0x0100); a.clrL_to_sp();
+    a.trap(0xA913); // _NewWindow (WDEF 129 faults -> falls back cleanly!)
+    a.moveL_from_sp(6);
+    emitFind(140, 120, -340); // Built-in fallback must return inContent (3)!
+    a.trap(0xA9F4); // _ExitToShell
+
+    a.label("str_w1"); a.emitPString("Custom WDEF");
+    a.label("str_w2"); a.emitPString("Fallback WDEF");
+
+    ResourceFork rf = a.buildMacApp();
+    rf.addResource(fourCC("WDEF"), 128, wdef128Bytes, "TestWDEF");
+    rf.addResource(fourCC("WDEF"), 129, {0x4A, 0xFC}, "FaultWDEF");
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("WDEFTest", rf, err)) << err;
+    for (int f = 0; f < 3; ++f) tb.tickFrame(20000);
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+
+    // Trigger _GrowWindow drag by +40px
+    tb.postMouseDown(290, 190, 0);
+    tb.tickFrame(20000);
+    tb.postMouseMove(330, 210, true);
+    tb.tickFrame(20000);
+    tb.postMouseUp(330, 210, 0);
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(20000);
+
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    // Verify ALL 7 WDEF messages (bits 0..6 = 0x007F) were executed!
+    uint16_t msgMask = mem.read16(a5 - 300);
+    EXPECT_EQ(msgMask & 0x007Fu, 0x007Fu) << "Missing WDEF messages; mask=0x" << std::hex << msgMask;
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 330)), inGoAway);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 332)), inDrag);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 334)), inGrow);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 336)), inContent);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 338)), inDesk);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 304)), 260); // 220 + 40px grow width!
+    EXPECT_GE(mem.read16(a5 - 306), 1u); // wDrawGIcon called
+    EXPECT_GE(mem.read16(a5 - 308), 1u); // wDispose called
+    // Faulting WDEF 129 fell back safely to built-in Mac OS 7.5.5 WDEF 0!
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 340)), inContent);
+}
+
+TEST(ToolboxAppsTest, MacOS755FontManagerMetricsStylesFMSwapFontAndDrawJustified) {
+    // Verifies GetFNum, GetFontName, RealFont, GetFontInfo, CharWidth, TextWidth, StringWidth,
+    // MeasureText, FMSwapFont, SetFScaleDisable, and ScriptUtil DrawJustified / MeasureJustified
+    // accurately accounting for txFont, txSize, and txFace (bold/italic/outline/shadow/condense/extend)!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA8FE);               // _InitFonts
+    a.trap(0xA912);               // _InitWindows
+
+    a.pea_a5(-256);
+    a.moveW_imm_to_sp(20); a.moveW_imm_to_sp(40);
+    a.moveW_imm_to_sp(420); a.moveW_imm_to_sp(220);
+    a.trap(0xA8A7);
+    a.clrL_to_sp(); a.clrL_to_sp(); a.pea_a5(-256); a.pea_pc("str_win");
+    a.moveW_imm_to_sp(0x0100); a.moveW_imm_to_sp(0); a.moveL_imm_to_sp(0xFFFFFFFFu);
+    a.moveW_imm_to_sp(0x0100); a.clrL_to_sp();
+    a.trap(0xA913);
+    a.moveL_from_sp(0); a.moveL_d_to_sp(0); a.trap(0xA873); // _SetPort
+
+    // 1. GetFNum & GetFontName
+    a.pea_pc("fn_monaco"); a.pea_a5(-300); a.trap(0xA900); // _GetFNum("Monaco") -> 4
+    a.pea_pc("fn_helv");   a.pea_a5(-302); a.trap(0xA900); // _GetFNum("Helvetica") -> 21
+    a.pea_pc("fn_unknown"); a.pea_a5(-304); a.trap(0xA900); // _GetFNum("NoSuchFont") -> 0
+    a.moveW_imm_to_sp(21); a.pea_a5(-400); a.trap(0xA8FF); // _GetFontName(21) -> "Helvetica"
+    a.moveW_imm_to_sp(999); a.pea_a5(-440); a.trap(0xA8FF); // _GetFontName(999) -> ""
+
+    // 2. RealFont
+    a.clrW_to_sp(); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(12); a.trap(0xA902); a.moveW_from_sp(0); a.moveW_d_a5(0, -306);
+    a.clrW_to_sp(); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(77); a.trap(0xA902); a.moveW_from_sp(0); a.moveW_d_a5(0, -308);
+    a.clrW_to_sp(); a.moveW_imm_to_sp(3); a.moveW_imm_to_sp(14); a.trap(0xA902); a.moveW_from_sp(0); a.moveW_d_a5(0, -310);
+
+    // 3. StringWidth / CharWidth / TextWidth / GetFontInfo / MeasureText across styles & sizes!
+    a.moveW_imm_to_sp(3); a.trap(0xA887);  // _TextFont(Geneva)
+    a.moveW_imm_to_sp(12); a.trap(0xA88A); // _TextSize(12)
+    a.moveW_imm_to_sp(0); a.trap(0xA888);  // _TextFace(plain)
+    a.clrW_to_sp(); a.pea_pc("str_hi"); a.trap(0xA88C); a.moveW_from_sp(0); a.moveW_d_a5(0, -312); // plain12 StringWidth
+    a.clrW_to_sp(); a.moveW_imm_to_sp('A'); a.trap(0xA88D); a.moveW_from_sp(0); a.moveW_d_a5(0, -314); // plain12 CharWidth('A')
+    a.pea_a5(-480); a.trap(0xA88B); // plain12 FontInfo
+
+    // Bold + Extend (0x41) -> wider!
+    a.moveW_imm_to_sp(0x0041); a.trap(0xA888);
+    a.clrW_to_sp(); a.pea_pc("str_hi"); a.trap(0xA88C); a.moveW_from_sp(0); a.moveW_d_a5(0, -316);
+    a.clrW_to_sp(); a.pea_pc("raw_hi"); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(5); a.trap(0xA886); // _TextWidth
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -318);
+
+    // Condense (0x20) -> narrower than plain!
+    a.moveW_imm_to_sp(0x0020); a.trap(0xA888);
+    a.clrW_to_sp(); a.pea_pc("str_hi"); a.trap(0xA88C); a.moveW_from_sp(0); a.moveW_d_a5(0, -320);
+
+    // Outline + Shadow + Italic (0x1A) -> larger FontInfo ascent/descent/widMax!
+    a.moveW_imm_to_sp(0x001A); a.trap(0xA888);
+    a.pea_a5(-496); a.trap(0xA88B);
+
+    // 24pt scaled vs SetFScaleDisable(true)!
+    a.moveW_imm_to_sp(0); a.trap(0xA888);
+    a.moveW_imm_to_sp(24); a.trap(0xA88A);
+    a.clrW_to_sp(); a.pea_pc("str_hi"); a.trap(0xA88C); a.moveW_from_sp(0); a.moveW_d_a5(0, -322); // scaled 24pt
+    a.moveW_imm_to_sp(0x0100); a.trap(0xA834); // _SetFScaleDisable(true)
+    a.clrW_to_sp(); a.pea_pc("str_hi"); a.trap(0xA88C); a.moveW_from_sp(0); a.moveW_d_a5(0, -324); // unscaled 24pt == plain12!
+    a.moveW_imm_to_sp(0x0000); a.trap(0xA834); // _SetFScaleDisable(false)
+
+    // 4. MeasureText on "Hello" (12pt plain) -> 6 int16 entries at -540(A5)
+    a.moveW_imm_to_sp(12); a.trap(0xA88A);
+    a.moveW_imm_to_sp(5); a.pea_pc("raw_hi"); a.pea_a5(-540); a.trap(0xA837); // _MeasureText
+
+    // 5. FMSwapFont (FMInput at -580(A5): family=3, size=24, face=0x41, numer=1/1, denom=1/1)
+    a.moveW_imm_a5(3, -580);
+    a.moveW_imm_a5(24, -578);
+    a.moveW_imm_a5(0x4100, -576); // face=0x41 (bold|extend), needBits=0
+    a.moveW_imm_a5(0, -574);
+    a.moveW_imm_a5(1, -572); a.moveW_imm_a5(1, -570);
+    a.moveW_imm_a5(1, -568); a.moveW_imm_a5(1, -566);
+    a.clrL_to_sp(); a.pea_a5(-580); a.trap(0xA901); // _FMSwapFont -> FMOutPtr
+    a.moveL_from_sp(0); a.moveL_d_a5(0, -328);
+
+    // 6. DrawJustified (0x80160032) & MeasureJustified (0x801A0034) on "A B C" with slop = 20.0 Fixed (0x00140000)
+    a.moveW_imm_to_sp(12); a.trap(0xA88A);
+    a.moveW_imm_to_sp(10); a.moveW_imm_to_sp(80); a.trap(0xA893); // _MoveTo(10, 80)
+    a.pea_pc("raw_abc");
+    a.moveL_imm_to_sp(5);
+    a.moveL_imm_to_sp(0x00140000u); // slop = 20px Fixed
+    a.moveW_imm_to_sp(0);           // onlyStyleRun
+    a.moveL_imm_to_sp(0x00010001u); // numer
+    a.moveL_imm_to_sp(0x00010001u); // denom
+    a.moveL_imm_to_sp(0x80160032u); // DrawJustified selector
+    a.trap(0xA8B5);                 // _ScriptUtil
+    a.pea_a5(-336); a.trap(0xA89A); // _GetPen -> penLoc.h should equal 10 + width("A B C") + 20!
+
+    a.pea_pc("raw_abc");
+    a.moveL_imm_to_sp(5);
+    a.moveL_imm_to_sp(0x00140000u);
+    a.pea_a5(-620);                 // charLocs (6 int16s)
+    a.moveW_imm_to_sp(0);
+    a.moveL_imm_to_sp(0x00010001u);
+    a.moveL_imm_to_sp(0x00010001u);
+    a.moveL_imm_to_sp(0x801A0034u); // MeasureJustified selector
+    a.trap(0xA8B5);                 // _ScriptUtil
+
+    a.clrW_to_sp(); a.pea_pc("raw_abc"); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(5); a.trap(0xA886);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -338); // natural width of "A B C"
+
+    a.trap(0xA9F4);
+
+    a.label("str_win");    a.emitPString("Fonts");
+    a.label("fn_monaco");  a.emitPString("Monaco");
+    a.label("fn_helv");    a.emitPString("Helvetica");
+    a.label("fn_unknown"); a.emitPString("NoSuchFont");
+    a.label("str_hi");     a.emitPString("Hello");
+    a.label("raw_hi");     a.emitBytes("Hello", 5); a.align2();
+    a.label("raw_abc");    a.emitBytes("A B C", 5); a.align2();
+
+    ResourceFork rf = a.buildMacApp();
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("FontMgrTest", rf, err)) << err;
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 300)), 4);   // Monaco
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 302)), 21);  // Helvetica
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 304)), 0);   // Unknown -> 0
+    EXPECT_EQ(mem.readPString(a5 - 400), "Helvetica");
+    EXPECT_EQ(mem.readPString(a5 - 440), "");
+
+    EXPECT_NE(mem.read16(a5 - 306) & 0xFF00u, 0u); // RealFont(Chicago, 12) == true
+    EXPECT_EQ(mem.read16(a5 - 308) & 0xFF00u, 0u); // RealFont(Chicago, 77) == false
+    EXPECT_NE(mem.read16(a5 - 310) & 0xFF00u, 0u); // RealFont(Geneva, 14) == true
+
+    int16_t plainW = static_cast<int16_t>(mem.read16(a5 - 312));
+    int16_t boldExtW = static_cast<int16_t>(mem.read16(a5 - 316));
+    int16_t boldExtTW = static_cast<int16_t>(mem.read16(a5 - 318));
+    int16_t condW = static_cast<int16_t>(mem.read16(a5 - 320));
+    int16_t scaled24W = static_cast<int16_t>(mem.read16(a5 - 322));
+    int16_t disabled24W = static_cast<int16_t>(mem.read16(a5 - 324));
+    EXPECT_GT(plainW, 0);
+    EXPECT_GT(static_cast<int16_t>(mem.read16(a5 - 314)), 0);
+    EXPECT_EQ(boldExtW, boldExtTW);
+    EXPECT_EQ(boldExtW, plainW + 10); // 5 chars * (+1 bold +1 extend)
+    EXPECT_LT(condW, plainW);
+    EXPECT_GT(scaled24W, plainW);
+    EXPECT_EQ(disabled24W, plainW);   // SetFScaleDisable(true) keeps natural strike width!
+
+    // FontInfo plain vs outline+shadow+italic
+    EXPECT_GT(static_cast<int16_t>(mem.read16(a5 - 496 + 0)), static_cast<int16_t>(mem.read16(a5 - 480 + 0))); // ascent
+    EXPECT_GT(static_cast<int16_t>(mem.read16(a5 - 496 + 2)), static_cast<int16_t>(mem.read16(a5 - 480 + 2))); // descent
+    EXPECT_GT(static_cast<int16_t>(mem.read16(a5 - 496 + 4)), static_cast<int16_t>(mem.read16(a5 - 480 + 4))); // widMax
+
+    // MeasureText charLocs[0..5]: monotonic, ends at plainW
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 540)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 540 + 10)), plainW);
+
+    // FMSwapFont output record
+    uint32_t fmOut = mem.read32(a5 - 328) & 0x00FFFFFFu;
+    ASSERT_NE(fmOut, 0u);
+    EXPECT_EQ(mem.read16(fmOut + 0), 0u);   // errNum = noErr
+    EXPECT_EQ(mem.read8(fmOut + 6), 1u);    // boldPixels = 1
+    EXPECT_EQ(static_cast<int8_t>(mem.read8(fmOut + 12)), 1); // extra = +1 (extend)
+    EXPECT_EQ(mem.read16(fmOut + 18), 24u); // numer.v = 24
+    EXPECT_EQ(mem.read16(fmOut + 22), 12u); // denom.v = 12
+
+    // DrawJustified & MeasureJustified
+    int16_t natABC = static_cast<int16_t>(mem.read16(a5 - 338));
+    MacPoint endPen = mem.readPoint(a5 - 336);
+    EXPECT_EQ(endPen.h, 10 + natABC + 20);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 620)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 620 + 10)), natABC + 20);
+}
+
+TEST(ToolboxAppsTest, MultiFlavorScrapManagerAndHostClipboardBidirectionalSync) {
+    // Verifies ZeroScrap, PutScrap, GetScrap, InfoScrap, UnloadScrap, LoadScrap across
+    // concurrent 'TEXT', 'PICT', and custom 'MYAP' flavors + bidirectional host clipboard sync!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    std::string hostClip = "InitialHost";
+    tb.onSetClipboard = [&](const std::string& s) { hostClip = s; };
+    tb.onGetClipboard = [&]() { return hostClip; };
+
+    M68kAsm a;
+    a.clrL_to_sp(); a.trap(0xA9FC); a.moveL_from_sp(0); // _ZeroScrap
+
+    // PutScrap('TEXT', "Mac\rLine2", 9)
+    a.clrL_to_sp(); a.moveL_imm_to_sp(9); a.moveL_imm_to_sp(fourCC("TEXT")); a.pea_pc("d_text");
+    a.trap(0xA9FE); a.moveL_from_sp(0);
+
+    // PutScrap('PICT', 6 bytes)
+    a.clrL_to_sp(); a.moveL_imm_to_sp(6); a.moveL_imm_to_sp(fourCC("PICT")); a.pea_pc("d_pict");
+    a.trap(0xA9FE); a.moveL_from_sp(0);
+
+    // PutScrap('MYAP', 4 bytes)
+    a.clrL_to_sp(); a.moveL_imm_to_sp(4); a.moveL_imm_to_sp(fourCC("MYAP")); a.pea_pc("d_myap");
+    a.trap(0xA9FE); a.moveL_from_sp(0);
+
+    // InfoScrap while in memory -> save scrapSize, scrapHandle, scrapCount, scrapState
+    a.clrL_to_sp(); a.trap(0xA9F9); a.moveL_from_sp_a(0);
+    a.emit16(0x2B50); a.emit16(static_cast<uint16_t>(-300)); // MOVE.L (A0), -300(A5) -> scrapSize
+    a.emit16(0x2B68); a.emit16(4); a.emit16(static_cast<uint16_t>(-304));  // scrapHandle
+    a.emit16(0x3B68); a.emit16(8); a.emit16(static_cast<uint16_t>(-306));  // scrapCount
+    a.emit16(0x3B68); a.emit16(10); a.emit16(static_cast<uint16_t>(-308)); // scrapState
+
+    // UnloadScrap -> InfoScrap should report scrapState == 0, scrapHandle == 0!
+    a.clrL_to_sp(); a.trap(0xA9FA); a.moveL_from_sp(0);
+    a.clrL_to_sp(); a.trap(0xA9F9); a.moveL_from_sp_a(0);
+    a.emit16(0x3B68); a.emit16(10); a.emit16(static_cast<uint16_t>(-310)); // unloaded state == 0
+    a.emit16(0x2B68); a.emit16(4); a.emit16(static_cast<uint16_t>(-314));  // unloaded handle == 0
+
+    // LoadScrap -> restores all 3 flavors!
+    a.clrL_to_sp(); a.trap(0xA9FB); a.moveL_from_sp(0);
+    a.clrL_to_sp(); a.trap(0xA9F9); a.moveL_from_sp_a(0);
+    a.emit16(0x3B68); a.emit16(10); a.emit16(static_cast<uint16_t>(-316)); // reloaded state > 0
+
+    // Allocate 3 destination handles via _NewHandle(0)
+    auto allocH = [&](int16_t disp) {
+        a.moveq(0, 0); a.trap(0xA122); a.moveL_a_a5(0, disp);
+    };
+    allocH(-340); allocH(-344); allocH(-348);
+
+    // GetScrap('PICT'), GetScrap('MYAP'), GetScrap('NOPE')
+    a.clrL_to_sp(); a.moveL_a5_to_sp(-340); a.moveL_imm_to_sp(fourCC("PICT")); a.pea_a5(-360);
+    a.trap(0xA9FD); a.moveL_from_sp(0); a.moveL_d_a5(0, -320);
+
+    a.clrL_to_sp(); a.moveL_a5_to_sp(-344); a.moveL_imm_to_sp(fourCC("MYAP")); a.pea_a5(-364);
+    a.trap(0xA9FD); a.moveL_from_sp(0); a.moveL_d_a5(0, -324);
+
+    a.clrL_to_sp(); a.moveL_a5_to_sp(-348); a.moveL_imm_to_sp(fourCC("NOPE")); a.pea_a5(-368);
+    a.trap(0xA9FD); a.moveL_from_sp(0); a.moveL_d_a5(0, -328);
+
+    // Wait for a mouseDown signal after test updates hostClip externally -> GetScrap('TEXT')!
+    a.label("wait_sync");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(1 << mouseDown)); a.pea_a5(-240);
+    a.trap(0xA970); a.tstW_from_sp(); a.beq("wait_sync");
+
+    a.clrL_to_sp(); a.moveL_a5_to_sp(-348); a.moveL_imm_to_sp(fourCC("TEXT")); a.pea_a5(-372);
+    a.trap(0xA9FD); a.moveL_from_sp(0); a.moveL_d_a5(0, -332);
+    a.trap(0xA9F4);
+
+    a.label("d_text"); a.emitBytes("Mac\rLine2", 9); a.align2();
+    a.label("d_pict"); a.emitBytes("\x00\x06\x11\x01\x00\xFF", 6);
+    a.label("d_myap"); a.emitBytes("CSTM", 4);
+
+    ResourceFork rf = a.buildMacApp();
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("ScrapTest", rf, err)) << err;
+    for (int f = 0; f < 3; ++f) tb.tickFrame(20000);
+    // Verify PutScrap('TEXT', "Mac\rLine2") converted CR -> LF in host clipboard!
+    EXPECT_EQ(hostClip, "Mac\nLine2");
+
+    // Mutate host clipboard externally and signal 68k app to call GetScrap('TEXT')!
+    hostClip = "HostCopy\nRow2";
+    tb.postMouseDown(10, 10, 0);
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(20000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    EXPECT_GT(mem.read32(a5 - 300), 30u); // scrapSize includes all 3 flavors + headers
+    EXPECT_NE(mem.read32(a5 - 304), 0u);  // scrapHandle non-null in memory
+    EXPECT_GT(static_cast<int16_t>(mem.read16(a5 - 308)), 0); // scrapState > 0
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 310)), 0); // unloaded scrapState == 0
+    EXPECT_EQ(mem.read32(a5 - 314), 0u);                      // unloaded scrapHandle == 0
+    EXPECT_GT(static_cast<int16_t>(mem.read16(a5 - 316)), 0); // reloaded scrapState > 0
+
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(a5 - 320)), 6);    // PICT len == 6
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(a5 - 324)), 4);    // MYAP len == 4
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(a5 - 328)), -102); // NOPE == noTypeErr
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(a5 - 332)), 13);   // "HostCopy\rRow2"
+
+    uint32_t hPict = mem.read32(a5 - 340);
+    uint32_t hMyap = mem.read32(a5 - 344);
+    uint32_t hText = mem.read32(a5 - 348);
+    EXPECT_EQ(mem.read8(mem.derefHandle(hPict) + 2), 0x11u);
+    std::string myapStr(4, '\0');
+    mem.readBytes(mem.derefHandle(hMyap), myapStr.data(), 4);
+    EXPECT_EQ(myapStr, "CSTM");
+    std::string textStr(13, '\0');
+    mem.readBytes(mem.derefHandle(hText), textStr.data(), 13);
+    EXPECT_EQ(textStr, "HostCopy\rRow2"); // LF converted back to Classic Mac CR!
+}
+
+TEST(ToolboxAppsTest, AppleEventsCoreProcessManagerNotificationAndColorPicker) {
+    // Verifies:
+    // 1. Process Manager (_OSDispatch 0xA88F): GetCurrentProcess, GetNextProcess, GetFrontProcess,
+    //    GetProcessInformation, SetFrontProcess, WakeUpProcess, SameProcess.
+    // 2. AppleEvents (_Pack8 0xA816): AEInstallEventHandler, AEGetEventHandler, AERemoveEventHandler,
+    //    auto launch 'aevt'/'oapp', 'aevt'/'odoc' with AEGetParamDesc/AECountItems/AEGetNthPtr/AEDisposeDesc,
+    //    and 'aevt'/'quit' dispatch via AEProcessAppleEvent!
+    // 3. Notification Manager (NMInstall 0xA05E / NMRemove 0xA05F) + nmResp callback + SysBeep.
+    // 4. Color Picker (_Pack12 0xA82E RGB<->CMY/HSV/HSL + GetColor sel=9, plus direct 0xAA80 GetColor).
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    tb.setStdFileMode(Toolbox::StdFileMode::Headless);
+    tb.setColorPickerOverride(true, true, {0x1234, 0x5678, 0x9ABC});
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA912);               // _InitWindows
+
+    // --- 1. Process Manager (_OSDispatch 0xA88F) ---
+    a.clrW_to_sp(); a.pea_a5(-300); a.moveW_imm_to_sp(0x0037); a.trap(0xA88F); // GetCurrentProcess -> -300(A5)
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -280);
+    a.clrW_to_sp(); a.pea_a5(-308); a.moveW_imm_to_sp(0x0039); a.trap(0xA88F); // GetFrontProcess -> -308(A5)
+    a.moveW_from_sp(0);
+    a.clrW_to_sp(); a.pea_a5(-300); a.pea_a5(-308); a.pea_a5(-282); a.moveW_imm_to_sp(0x003D); a.trap(0xA88F); // SameProcess
+    a.moveW_from_sp(0);
+    // GetNextProcess from {0,0} -> {0,2}, then second call -> -600 (procNotFound)
+    a.moveL_imm_d(0, 0); a.moveL_d_a5(0, -316); a.moveL_d_a5(0, -312);
+    a.clrW_to_sp(); a.pea_a5(-316); a.moveW_imm_to_sp(0x0038); a.trap(0xA88F); a.moveW_from_sp(0); a.moveW_d_a5(0, -284);
+    a.clrW_to_sp(); a.pea_a5(-316); a.moveW_imm_to_sp(0x0038); a.trap(0xA88F); a.moveW_from_sp(0); a.moveW_d_a5(0, -286);
+    // SetFrontProcess & WakeUpProcess
+    a.clrW_to_sp(); a.pea_a5(-300); a.moveW_imm_to_sp(0x003B); a.trap(0xA88F); a.moveW_from_sp(0); a.moveW_d_a5(0, -288);
+    a.clrW_to_sp(); a.pea_a5(-300); a.moveW_imm_to_sp(0x003C); a.trap(0xA88F); a.moveW_from_sp(0); a.moveW_d_a5(0, -290);
+    // GetProcessInformation: infoRec at -420(A5) (60 bytes), nameBuf at -460(A5), fsspec at -540(A5)
+    a.moveL_imm_d(60, 0); a.moveL_d_a5(0, -420);
+    a.lea_a5(-460, 0); a.moveL_a_a5(0, -416); // processName
+    a.lea_a5(-540, 0); a.moveL_a_a5(0, -364); // processAppSpec (+56)
+    a.clrW_to_sp(); a.pea_a5(-300); a.pea_a5(-420); a.moveW_imm_to_sp(0x003A); a.trap(0xA88F);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -292);
+
+    // --- 2. Color Picker (_Pack12 0xA82E & 0xAA80) ---
+    // RGB {0xFFFF, 0x0000, 0x8000} -> CMY -> RGB round-trip
+    a.moveW_imm_a5(static_cast<int16_t>(0xFFFF), -600);
+    a.moveW_imm_a5(0x0000, -598);
+    a.moveW_imm_a5(static_cast<int16_t>(0x8000), -596);
+    a.pea_a5(-600); a.pea_a5(-608); a.moveW_imm_to_sp(4); a.trap(0xA82E); // RGB2CMY
+    a.pea_a5(-608); a.pea_a5(-616); a.moveW_imm_to_sp(3); a.trap(0xA82E); // CMY2RGB
+    // RGB -> HSV -> RGB round-trip
+    a.pea_a5(-600); a.pea_a5(-624); a.moveW_imm_to_sp(8); a.trap(0xA82E); // RGB2HSV
+    a.pea_a5(-624); a.pea_a5(-632); a.moveW_imm_to_sp(7); a.trap(0xA82E); // HSV2RGB
+    // GetColor via _Pack12 (sel=9) -> outColor at -640(A5)
+    a.clrW_to_sp();
+    a.moveL_imm_to_sp(0); a.pea_pc("str_cp"); a.pea_a5(-600); a.pea_a5(-640);
+    a.moveW_imm_to_sp(9); a.trap(0xA82E);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -648);
+    // GetColor via direct trap 0xAA80 -> outColor at -656(A5)
+    a.clrW_to_sp();
+    a.moveL_imm_to_sp(0); a.pea_pc("str_cp"); a.pea_a5(-600); a.pea_a5(-656);
+    a.trap(0xAA80);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -664);
+
+    // --- 3. Notification Manager (NMInstall 0xA05E) ---
+    // NMRec at -720(A5) (36 bytes): +4 qType=8, +20 nmSound=-1, +24 nmStr=&str_nm, +28 nmResp=&nm_resp_proc
+    a.moveW_imm_a5(8, -716);
+    a.moveL_imm_d(0xFFFFFFFFu, 0); a.moveL_d_a5(0, -700); // nmSound = -1 (SysBeep)
+    a.lea_pc("str_nm", 0); a.moveL_a_a5(0, -696);        // nmStr
+    a.lea_pc("nm_resp_proc", 0); a.moveL_a_a5(0, -692);  // nmResp
+    a.lea_a5(-720, 0); a.trap(0xA05E);                   // _NMInstall
+    a.moveW_d_a5(0, -724);
+
+    // --- 4. AppleEvents Core (_Pack8 0xA816) ---
+    // Install 'aevt'/'oapp' (refCon=0x11112222) -> auto-queues launch 'aevt'/'oapp'!
+    a.clrW_to_sp();
+    a.moveL_imm_to_sp(fourCC("aevt")); a.moveL_imm_to_sp(fourCC("oapp"));
+    a.pea_pc("ae_oapp_handler"); a.moveL_imm_to_sp(0x11112222u); a.moveW_imm_to_sp(0);
+    a.moveW_imm_d(0x091F, 0); a.trap(0xA816);
+    a.moveW_from_sp(0);
+
+    // Verify AEGetEventHandler returns our proc & refCon!
+    a.clrW_to_sp();
+    a.moveL_imm_to_sp(fourCC("aevt")); a.moveL_imm_to_sp(fourCC("oapp"));
+    a.pea_a5(-732); a.pea_a5(-736); a.moveW_imm_to_sp(0);
+    a.moveW_imm_d(0x0921, 0); a.trap(0xA816);
+    a.moveW_from_sp(0);
+
+    // Install 'aevt'/'odoc' & 'aevt'/'quit' & a temporary 'aevt'/'pdoc' (then remove 'pdoc')
+    a.clrW_to_sp();
+    a.moveL_imm_to_sp(fourCC("aevt")); a.moveL_imm_to_sp(fourCC("odoc"));
+    a.pea_pc("ae_odoc_handler"); a.moveL_imm_to_sp(0x33334444u); a.moveW_imm_to_sp(0);
+    a.moveW_imm_d(0x091F, 0); a.trap(0xA816); a.moveW_from_sp(0);
+
+    a.clrW_to_sp();
+    a.moveL_imm_to_sp(fourCC("aevt")); a.moveL_imm_to_sp(fourCC("quit"));
+    a.pea_pc("ae_quit_handler"); a.moveL_imm_to_sp(0x55556666u); a.moveW_imm_to_sp(0);
+    a.moveW_imm_d(0x091F, 0); a.trap(0xA816); a.moveW_from_sp(0);
+
+    a.clrW_to_sp();
+    a.moveL_imm_to_sp(fourCC("aevt")); a.moveL_imm_to_sp(fourCC("pdoc"));
+    a.pea_pc("ae_oapp_handler"); a.moveL_imm_to_sp(0); a.moveW_imm_to_sp(0);
+    a.moveW_imm_d(0x091F, 0); a.trap(0xA816); a.moveW_from_sp(0);
+    a.clrW_to_sp();
+    a.moveL_imm_to_sp(fourCC("aevt")); a.moveL_imm_to_sp(fourCC("pdoc"));
+    a.moveL_imm_to_sp(0); a.moveW_imm_to_sp(0);
+    a.moveW_imm_d(0x0720, 0); a.trap(0xA816); a.moveW_from_sp(0); // AERemoveEventHandler
+
+    // Main event loop: wait for kHighLevelEvent (23) -> AEProcessAppleEvent!
+    a.label("ev_loop");
+    a.clrW_to_sp();
+    a.moveW_imm_to_sp(static_cast<int16_t>(0xFFFF)); // everyEvent (bit 10 = highLevelEventMask!)
+    a.pea_a5(-240);
+    a.moveL_imm_to_sp(1); a.clrL_to_sp();
+    a.trap(0xA860); // _WaitNextEvent
+    a.tstW_from_sp();
+    a.beq("ev_loop");
+    a.moveW_a5_d(-240, 0);
+    a.cmpW_imm_d(23, 0); // kHighLevelEvent
+    a.bne("ev_loop");
+    a.clrW_to_sp();
+    a.pea_a5(-240);
+    a.moveW_imm_d(0x021B, 0); a.trap(0xA816); // AEProcessAppleEvent
+    a.moveW_from_sp(0);
+    // Check quit flag at -740(A5)
+    a.moveW_a5_d(-740, 0);
+    a.tstW_d(0);
+    a.beq("ev_loop");
+    // Remove notification before exiting
+    a.lea_a5(-720, 0); a.trap(0xA05F); a.moveW_d_a5(0, -726); // NMRemove -> noErr (0)
+    a.lea_a5(-720, 0); a.trap(0xA05F); a.moveW_d_a5(0, -728); // second NMRemove -> qErr (-1)
+    a.trap(0xA9F4); // _ExitToShell
+
+    // --- 68k AppleEvent Handlers (Pascal: 0(SP)=ret, 4(SP)=refCon, 8(SP)=reply*, 12(SP)=ae*, 16(SP)=OSErr) ---
+    a.label("ae_oapp_handler");
+    a.addqW_a5(1, -742);                      // oappCount++
+    a.emit16(0x202F); a.emit16(4);            // MOVE.L 4(SP), D0 (refCon)
+    a.moveL_d_a5(0, -748);                    // save received refCon
+    a.emit16(0x426F); a.emit16(16);           // CLR.W 16(SP) -> noErr
+    a.emit16(0x205F); a.emit16(0xDEFC); a.emit16(12); a.emit16(0x4ED0);
+
+    a.label("ae_odoc_handler");
+    // AEGetParamDesc(ae, '----', 'list', &-760(A5))
+    a.emit16(0x202F); a.emit16(12);           // MOVE.L 12(SP), D0 = aePtr
+    a.clrW_to_sp();
+    a.moveL_d_to_sp(0); a.moveL_imm_to_sp(fourCC("----")); a.moveL_imm_to_sp(fourCC("list"));
+    a.pea_a5(-760);
+    a.moveW_imm_d(0x0812, 0); a.trap(0xA816); a.moveW_from_sp(0);
+    // AECountItems(&-760(A5), &-768(A5))
+    a.clrW_to_sp(); a.pea_a5(-760); a.pea_a5(-768);
+    a.moveW_imm_d(0x0407, 0); a.trap(0xA816); a.moveW_from_sp(0);
+    // AEGetNthPtr(&-760(A5), 1, 'fss ', &-772, &-776, &-850, 70, &-780)
+    a.clrW_to_sp();
+    a.pea_a5(-760); a.moveL_imm_to_sp(1); a.moveL_imm_to_sp(fourCC("fss "));
+    a.pea_a5(-772); a.pea_a5(-776); a.pea_a5(-850); a.moveL_imm_to_sp(70); a.pea_a5(-780);
+    a.moveW_imm_d(0x100A, 0); a.trap(0xA816); a.moveW_from_sp(0);
+    // AEGetNthPtr(&-760(A5), 2, 'fss ', &-772, &-776, &-920, 70, &-784)
+    a.clrW_to_sp();
+    a.pea_a5(-760); a.moveL_imm_to_sp(2); a.moveL_imm_to_sp(fourCC("fss "));
+    a.pea_a5(-772); a.pea_a5(-776); a.pea_a5(-920); a.moveL_imm_to_sp(70); a.pea_a5(-784);
+    a.moveW_imm_d(0x100A, 0); a.trap(0xA816); a.moveW_from_sp(0);
+    // AEDisposeDesc(&-760(A5))
+    a.clrW_to_sp(); a.pea_a5(-760);
+    a.moveW_imm_d(0x0204, 0); a.trap(0xA816); a.moveW_from_sp(0);
+    a.emit16(0x426F); a.emit16(16);           // CLR.W 16(SP) -> noErr
+    a.emit16(0x205F); a.emit16(0xDEFC); a.emit16(12); a.emit16(0x4ED0);
+
+    a.label("ae_quit_handler");
+    a.moveW_imm_a5(1, -740);                  // quitFlag = 1
+    a.emit16(0x426F); a.emit16(16);
+    a.emit16(0x205F); a.emit16(0xDEFC); a.emit16(12); a.emit16(0x4ED0);
+
+    // --- 68k Notification Manager nmResp callback (Pascal: 0(SP)=ret, 4(SP)=nmRecPtr) ---
+    a.label("nm_resp_proc");
+    a.addqW_a5(1, -752);                      // nmFiredCount++ (non-overlapping with 4-byte -732)
+    a.emit16(0x205F); a.emit16(0xDEFC); a.emit16(4); a.emit16(0x4ED0);
+
+    a.label("str_cp"); a.emitPString("Choose Color");
+    a.label("str_nm"); a.emitPString("Download Complete");
+
+    ResourceFork rf = a.buildMacApp(1200);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("AEProcApp", rf, err, nullptr, {}, fourCC("AET4"))) << err;
+    for (int f = 0; f < 4; ++f) tb.tickFrame(50000);
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+
+    // Launch auto-'oapp' & NMInstall callback should already have fired!
+    EXPECT_EQ(mem.read16(a5 - 742), 1u);
+    EXPECT_EQ(mem.read32(a5 - 748), 0x11112222u);
+    EXPECT_EQ(mem.read32(a5 - 736), 0x11112222u); // AEGetEventHandler refCon
+    EXPECT_EQ(mem.read16(a5 - 752), 1u);          // nmResp callback fired!
+    EXPECT_TRUE(tb.beepRequested());
+    EXPECT_EQ(tb.lastNotificationText(), "Download Complete");
+    EXPECT_EQ(tb.activeNotificationCount(), 1u);
+
+    // Send 'aevt'/'odoc' with 2 documents, then requestQuitViaAppleEvent()!
+    tb.postOpenDocumentsAppleEvent({"Letter.txt", "Photo.pict"});
+    for (int f = 0; f < 3; ++f) tb.tickFrame(50000);
+    ASSERT_TRUE(tb.requestQuitViaAppleEvent());
+    for (int f = 0; f < 5 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    // Verify Process Manager results
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 280)), 0);
+    EXPECT_EQ(mem.read32(a5 - 300), 0u);
+    EXPECT_EQ(mem.read32(a5 - 296), 2u);
+    EXPECT_EQ(mem.read8(a5 - 282), 1u);                         // SameProcess == true
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 284)), 0);   // GetNextProcess #1 -> noErr
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 286)), -600); // GetNextProcess #2 -> procNotFound
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 288)), 0);   // SetFrontProcess -> noErr
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 290)), 0);   // WakeUpProcess -> noErr
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 292)), 0);   // GetProcessInformation -> noErr
+    EXPECT_EQ(mem.readPString(a5 - 460), "AEProcApp");
+    EXPECT_EQ(mem.read32(a5 - 420 + 16), fourCC("APPL"));
+    EXPECT_EQ(mem.read32(a5 - 420 + 20), fourCC("AET4"));
+    EXPECT_EQ(mem.readPString(a5 - 540 + 6), "AEProcApp");      // processAppSpec.name
+
+    // Verify Color Picker conversions & GetColor (_Pack12 & 0xAA80)
+    EXPECT_EQ(mem.read16(a5 - 616), 0xFFFFu); // RGB->CMY->RGB R
+    EXPECT_EQ(mem.read16(a5 - 614), 0x0000u); // G
+    EXPECT_EQ(mem.read16(a5 - 612), 0x8000u); // B
+    EXPECT_NEAR(mem.read16(a5 - 632), 0xFFFFu, 4); // RGB->HSV->RGB R
+    EXPECT_NEAR(mem.read16(a5 - 630), 0x0000u, 4); // G
+    EXPECT_NEAR(mem.read16(a5 - 628), 0x8000u, 4); // B
+    EXPECT_NE(mem.read16(a5 - 648) & 0xFF00u, 0u);
+    EXPECT_EQ(mem.read16(a5 - 640), 0x1234u);
+    EXPECT_EQ(mem.read16(a5 - 638), 0x5678u);
+    EXPECT_EQ(mem.read16(a5 - 636), 0x9ABCu);
+    EXPECT_NE(mem.read16(a5 - 664) & 0xFF00u, 0u);
+    EXPECT_EQ(mem.read16(a5 - 656), 0x1234u);
+
+    // Verify AppleEvents 'odoc' list extraction
+    EXPECT_EQ(mem.read32(a5 - 768), 2u); // AECountItems == 2
+    EXPECT_EQ(mem.readPString(a5 - 850 + 6), "Letter.txt");
+    EXPECT_EQ(mem.readPString(a5 - 920 + 6), "Photo.pict");
+
+    // Verify NMRemove returned noErr then qErr (-1)
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 724)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 726)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 728)), -1);
+}
+
+TEST(ToolboxAppsTest, MacWeb68kReloadButtonAndCmdRReload) {
+    // Verifies the new clickable Reload toolbar button, Cmd+R shortcut, and Go -> Reload menu in MacWeb (68k)!
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    Toolbox tb(mem, cpu, qd);
+    MacDesktop desktop(mem, cpu, qd, tb);
+    tb.setStdFileMode(Toolbox::StdFileMode::Headless);
+    desktop.reset(true);
+
+    ASSERT_TRUE(desktop.launchBuiltin68kApp("browser"));
+    ASSERT_TRUE(tb.isAppRunning());
+    for (int f = 0; f < 4; ++f) desktop.tick();
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+
+    uint32_t winPtr = mem.read32(lm::WindowList) & 0x00FFFFFFu;
+    ASSERT_NE(winPtr, 0u);
+    MacRect cont = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118)) + 2);
+
+#if !defined(_WIN32)
+    int srvFd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (srvFd >= 0) {
+        int reuse = 1;
+        ::setsockopt(srvFd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        socklen_t addrLen = sizeof(addr);
+        if (::bind(srvFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+            ::listen(srvFd, 4) == 0 &&
+            ::getsockname(srvFd, reinterpret_cast<sockaddr*>(&addr), &addrLen) == 0) {
+            uint16_t port = ntohs(addr.sin_port);
+            std::atomic<int> hits{0};
+            std::thread srvThread([srvFd, &hits]() {
+                timeval tv{};
+                tv.tv_sec = 2;
+                ::setsockopt(srvFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                for (int i = 0; i < 3; ++i) {
+                    int cli = ::accept(srvFd, nullptr, nullptr);
+                    if (cli < 0) break;
+                    char reqBuf[512];
+                    (void)::recv(cli, reqBuf, sizeof(reqBuf), 0);
+                    int n = ++hits;
+                    std::string body = "<html><body><h1>RELOAD_HIT_" + std::to_string(n) + "</h1></body></html>";
+                    std::string resp =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/html; charset=utf-8\r\n"
+                        "Connection: close\r\n\r\n" + body;
+                    (void)::send(cli, resp.data(), resp.size(), 0);
+                    ::close(cli);
+                }
+                ::close(srvFd);
+            });
+
+            std::string url = "http://127.0.0.1:" + std::to_string(port) + "/counter";
+            tb.webEngine().navigate(url);
+            auto waitHit = [&](const std::string& marker) {
+                for (int f = 0; f < 50; ++f) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    desktop.tick();
+                    if (!tb.webEngine().isLoading() &&
+                        tb.webEngine().pageHtml().find(marker) != std::string::npos) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            ASSERT_TRUE(waitHit("RELOAD_HIT_1"));
+
+            // 1. Click the toolbar Reload button (local x=48..94, y=3..20 -> center (70, 12))
+            desktop.onMouseDown(cont.left + 70, cont.top + 12, false, false, false);
+            desktop.tick();
+            desktop.onMouseUp(cont.left + 70, cont.top + 12);
+            ASSERT_TRUE(waitHit("RELOAD_HIT_2"));
+
+            // 2. Press Cmd+R -> reloads cleanly!
+            desktop.onKeyDown('r', 15, false, true);
+            ASSERT_TRUE(waitHit("RELOAD_HIT_3"));
+
+            srvThread.join();
+            EXPECT_EQ(hits.load(), 3);
+        } else {
+            ::close(srvFd);
+        }
+    }
+#else
+    // Win32 fallback: verify clicking Reload button & Cmd+R keep about:home valid without error
+    desktop.onMouseDown(cont.left + 70, cont.top + 12, false, false, false);
+    desktop.tick();
+    desktop.onMouseUp(cont.left + 70, cont.top + 12);
+    desktop.tick();
+    desktop.onKeyDown('r', 15, false, true);
+    desktop.tick();
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:home");
+#endif
+
+    desktop.onKeyDown('q', 12, false, false);
+    for (int f = 0; f < 6 && tb.isAppRunning(); ++f) desktop.tick();
+    EXPECT_FALSE(tb.isAppRunning());
 }
 
 } // namespace

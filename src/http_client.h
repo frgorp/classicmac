@@ -3,6 +3,8 @@
 #include "macweb_config.h"
 #include <cstdint>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace mac {
@@ -16,6 +18,7 @@ struct HttpResponse {
     std::string suggestedFilename;
     std::string etag;
     std::string lastModified;
+    std::unordered_map<std::string, std::string> responseHeaders;
     std::vector<uint8_t> body;
     std::string error;
 
@@ -50,6 +53,15 @@ public:
     static HttpResponse resolveNotModified(const std::string& url, const HttpResponse& resp304);
     static void clearCache();
     static HttpResponse post(const std::string& url, const std::string& formBody, int timeoutSec = 25);
+    static HttpResponse request(const std::string& method,
+                                const std::string& url,
+                                const std::string& body = {},
+                                const std::string& contentType = {},
+                                const std::vector<std::pair<std::string, std::string>>& extraHeaders = {},
+                                int timeoutSec = 20);
+    static std::string buildMultipartFormData(
+        const std::vector<std::pair<std::string, std::string>>& fields,
+        std::string& outBoundary);
 
     // Convert ISO-8859-1 / Windows-1252 / Latin-1 HTML payloads to clean UTF-8
     static std::string decodeHtmlToUtf8(const std::vector<uint8_t>& body, const std::string& contentType = {});

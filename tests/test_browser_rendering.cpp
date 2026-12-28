@@ -1073,3 +1073,373 @@ TEST_F(BrowserRenderingFixture, QuickJsSprint3WebApis) {
     EXPECT_EQ(web.scrollY(), 220);
     EXPECT_EQ(web.evalConsole("window.pageYOffset"), "220");
 }
+
+TEST_F(BrowserRenderingFixture, FindInPageMultiWordHighlightScrollAndWrap) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:findtest",
+        "<!DOCTYPE html><html><body style='margin:0;padding:12px;background:#ffffff;color:#111111;font-size:14px;'>"
+        "<p style='margin:0 0 16px 0;'>First Classic Mac OS entry here.</p>"
+        "<p style='margin:0 0 16px 0;'>Second CLASSIC MAC OS occurrence.</p>"
+        "<div style='height:760px;'></div>"
+        "<p style='margin:0;'>Third Classic Mac OS far down below.</p>"
+        "<div style='height:400px;'></div>"
+        "</body></html>", false);
+    web.render(vp, false);
+
+    // 1. Multi-word case-insensitive match finds all 3 occurrences including offscreen!
+    int found = web.findInPage("classic mac");
+    EXPECT_EQ(found, 3);
+    EXPECT_EQ(web.findMatchCount(), 3);
+    EXPECT_EQ(web.findCurrentIndex(), 0);
+    EXPECT_EQ(web.findQuery(), "classic mac");
+
+    // 2. Render in color mode: active match 0 = orange (#FF9800), inactive match 1 = yellow (#FFF176)!
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 10, 6, 260, 40, 255, 152, 0, 15));
+    EXPECT_TRUE(hasRGBNear(qd, 10, 34, 280, 76, 255, 241, 118, 15));
+
+    // 3. findNext() advances to match 1, then match 2 and auto-scrolls to offscreen match!
+    EXPECT_TRUE(web.findNext());
+    EXPECT_EQ(web.findCurrentIndex(), 1);
+    EXPECT_TRUE(web.findNext());
+    EXPECT_EQ(web.findCurrentIndex(), 2);
+    EXPECT_GT(web.scrollY(), 200);
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 10, 80, 300, 320, 255, 152, 0, 15));
+
+    // 4. Wrap-around forward & backward!
+    EXPECT_TRUE(web.findNext());
+    EXPECT_EQ(web.findCurrentIndex(), 0);
+    EXPECT_TRUE(web.findPrev());
+    EXPECT_EQ(web.findCurrentIndex(), 2);
+
+    // 5. Monochrome mode cleanly renders inverted match highlight without crashing
+    qd.setColorMode(false);
+    web.render(vp, false);
+    qd.setColorMode(true);
+
+    // 6. clearFind removes highlights and resets counters
+    web.clearFind();
+    EXPECT_EQ(web.findMatchCount(), 0);
+    EXPECT_EQ(web.findCurrentIndex(), -1);
+    EXPECT_TRUE(web.findQuery().empty());
+    web.scrollTo(0);
+    web.render(vp, false);
+    EXPECT_FALSE(hasRGBNear(qd, 10, 6, 260, 40, 255, 152, 0, 15));
+    EXPECT_FALSE(hasRGBNear(qd, 10, 34, 280, 76, 255, 241, 118, 15));
+}
+
+TEST_F(BrowserRenderingFixture, Html5IframeSrcdocDataUrlDepthCapAndSemanticElements) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:iframe_sem",
+        "<!DOCTYPE html><html><body style='margin:0;padding:8px;background:#ffffff;color:#111111;'>"
+        "<div style='display:flex;gap:8px;margin-bottom:8px;'>"
+        "<iframe style='width:140px;height:40px;border:1px solid #333;' "
+        "srcdoc=\"<!DOCTYPE html><html><body style='margin:0;background:#1565c0;color:#ffffff;'>Srcdoc</body></html>\"></iframe>"
+        "<iframe style='width:140px;height:40px;border:1px solid #333;' "
+        "src='data:text/html,%3Cbody%20style%3D%22margin%3A0%3Bbackground%3A%232e7d32%3Bcolor%3A%23fff%22%3EData%3C%2Fbody%3E'></iframe>"
+        "<iframe style='width:100px;height:40px;' "
+        "srcdoc=\"<body style='margin:0;background:#eee;'><iframe srcdoc=&quot;<body style='margin:0;background:#ccc;'><iframe srcdoc='nested3'></iframe></body>&quot;></iframe></body>\"></iframe>"
+        "</div>"
+        "<fieldset style='border:2px solid #d32f2f;padding:10px;width:240px;margin:0 0 8px 0;'>"
+        "<legend style='background:#ffffff;padding:0 8px;'>Mac Spec</legend>"
+        "<p style='margin:0;'>Classic Fieldset Body</p>"
+        "</fieldset>"
+        "<p style='margin:0;'>"
+        "<mark>Highlight</mark> <abbr title='Macintosh'>Mac</abbr> <kbd>Cmd+F</kbd> "
+        "<samp>OK</samp> <del>Old</del> <ins>New</ins> X<sup>2</sup> H<sub>2</sub>O"
+        "</p>"
+        "</body></html>", false);
+    web.render(vp, false);
+
+    // 1. srcdoc iframe renders blue (#1565c0) and data:text/html iframe renders green (#2e7d32)
+    EXPECT_TRUE(hasRGBNear(qd, 8, 8, 152, 52, 21, 101, 192, 15));
+    EXPECT_TRUE(hasRGBNear(qd, 150, 8, 304, 52, 46, 125, 50, 15));
+
+    // 2. <fieldset> paints red (#d32f2f) border on sides/bottom and leaves a clean notch behind <legend>
+    EXPECT_TRUE(hasRGBNear(qd, 4, 52, 260, 140, 211, 47, 47, 15));
+    // <mark> paints soft yellow (#fff176)
+    EXPECT_TRUE(hasRGBNear(qd, 8, 110, 180, 200, 255, 241, 118, 20));
+    // Semantic content text is present
+    web.selectAllText();
+    std::string txt = web.selectedText();
+    EXPECT_NE(txt.find("Mac Spec"), std::string::npos);
+    EXPECT_NE(txt.find("Highlight"), std::string::npos);
+    EXPECT_NE(txt.find("Cmd+F"), std::string::npos);
+}
+
+TEST_F(BrowserRenderingFixture, Css3BackgroundSizeTilingGradientsClipPathAndCounters) {
+    mac::WebEngine web(qd);
+    // 200x100 3-band SVG (left red, center green, right blue) + 8x8 Mac OS 8 style checkerboard SVG
+    const std::string bandSvg =
+        "data:image/svg+xml,"
+        "%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20width%3D%27200%27%20height%3D%27100%27%3E"
+        "%3Crect%20x%3D%270%27%20y%3D%270%27%20width%3D%2750%27%20height%3D%27100%27%20fill%3D%27%23ff0000%27%2F%3E"
+        "%3Crect%20x%3D%2750%27%20y%3D%270%27%20width%3D%27100%27%20height%3D%27100%27%20fill%3D%27%2300cc00%27%2F%3E"
+        "%3Crect%20x%3D%27150%27%20y%3D%270%27%20width%3D%2750%27%20height%3D%27100%27%20fill%3D%27%230000ff%27%2F%3E"
+        "%3C%2Fsvg%3E";
+    const std::string tile8x8Svg =
+        "data:image/svg+xml,"
+        "%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20width%3D%278%27%20height%3D%278%27%3E"
+        "%3Crect%20width%3D%278%27%20height%3D%278%27%20fill%3D%27%23204080%27%2F%3E"
+        "%3Crect%20width%3D%274%27%20height%3D%274%27%20fill%3D%27%236090d0%27%2F%3E"
+        "%3Crect%20x%3D%274%27%20y%3D%274%27%20width%3D%274%27%20height%3D%274%27%20fill%3D%27%236090d0%27%2F%3E"
+        "%3C%2Fsvg%3E";
+
+    const std::string html =
+        "<!DOCTYPE html><html><head><style>"
+        "body { margin: 0; padding: 8px; background: #ffffff; }"
+        ".row { display: flex; gap: 8px; margin-bottom: 8px; }"
+        ".bg-cov { width: 80px; height: 80px; background: #fff59d url(\"" + bandSvg + "\") no-repeat center / cover; }"
+        ".bg-con { width: 80px; height: 80px; background: #fff59d url(\"" + bandSvg + "\") no-repeat center / contain; }"
+        ".bg-pos { width: 80px; height: 80px; background: #eeeeee url(\"" + bandSvg + "\") no-repeat right bottom / 40px 20px; }"
+        ".lgrad { width: 80px; height: 80px; background: linear-gradient(135deg, #ff0000 0%, #ffff00 50%, #0000ff 100%); }"
+        ".rgrad { width: 80px; height: 80px; background: radial-gradient(circle, #ff0000 0%, #0000ff 100%); }"
+        ".c-inset { width: 80px; height: 80px; background: #e53935; clip-path: inset(16px); }"
+        ".c-circle { width: 80px; height: 80px; background: #1e88e5; clip-path: circle(24px at 50% 50%); }"
+        ".c-ellipse { width: 80px; height: 80px; background: #43a047; clip-path: ellipse(32px 14px at 50% 50%); }"
+        ".tile-big { width: 320px; height: 220px; background: #ffffff url(\"" + tile8x8Svg + "\") repeat; }"
+        ".cnt-list { counter-reset: item; margin: 0; padding: 0; list-style: none; }"
+        ".cnt-list li { counter-increment: item; }"
+        ".cnt-list li::before { content: counter(item) '. '; }"
+        "</style></head><body>"
+        "<div class='row'>"
+        "<div class='bg-cov'></div><div class='bg-con'></div><div class='bg-pos'></div>"
+        "<div class='lgrad'></div><div class='rgrad'></div>"
+        "</div>"
+        "<div class='row'>"
+        "<div class='c-inset'></div><div class='c-circle'></div><div class='c-ellipse'></div>"
+        "<ol class='cnt-list'><li>Alpha</li><li>Beta</li><li>Gamma</li></ol>"
+        "</div>"
+        "<div class='tile-big'></div>"
+        "</body></html>";
+
+    web.loadHtml("about:css3_sprint4", html, false);
+    web.render(vp, false);
+
+    // 1. background-size: cover (x=8..88, y=8..88) -> green fills entire box
+    auto covPix = readRGB(qd, 16, 48);
+    EXPECT_GE(covPix.g, 170); EXPECT_LE(covPix.r, 30);
+
+    // 2. background-size: contain (x=96..176, y=8..88) -> top letterbox yellow #fff59d, left red, center green
+    auto conTop = readRGB(qd, 136, 16);
+    EXPECT_NEAR(conTop.r, 255, 12); EXPECT_NEAR(conTop.g, 245, 12); EXPECT_NEAR(conTop.b, 157, 14);
+    auto conMid = readRGB(qd, 136, 48);
+    EXPECT_GE(conMid.g, 170);
+
+    // 3. background-size: 40px 20px; background-position: right bottom (x=184..264, y=8..88):
+    //    top-left (196,20) is #eeeeee, bottom-right (258,82) is blue from right band!
+    auto posTL = readRGB(qd, 196, 20);
+    EXPECT_NEAR(posTL.r, 238, 10); EXPECT_NEAR(posTL.g, 238, 10); EXPECT_NEAR(posTL.b, 238, 10);
+    auto posBR = readRGB(qd, 258, 82);
+    EXPECT_GE(posBR.b, 200); EXPECT_LE(posBR.r, 40);
+
+    // 4. Angled multi-stop linear-gradient(135deg, red 0%, yellow 50%, blue 100%) (x=272..352, y=8..88)
+    auto lgTL = readRGB(qd, 276, 12);
+    auto lgMid = readRGB(qd, 312, 48);
+    auto lgBR = readRGB(qd, 348, 84);
+    EXPECT_GE(lgTL.r, 210); EXPECT_LE(lgTL.b, 40);
+    EXPECT_GE(lgMid.r, 200); EXPECT_GE(lgMid.g, 200); EXPECT_LE(lgMid.b, 60);
+    EXPECT_GE(lgBR.b, 210); EXPECT_LE(lgBR.r, 40);
+
+    // 5. radial-gradient(circle, red 0%, blue 100%) (x=360..440, y=8..88)
+    auto rgC = readRGB(qd, 400, 48);
+    auto rgE = readRGB(qd, 364, 12);
+    EXPECT_GE(rgC.r, 210); EXPECT_LE(rgC.b, 40);
+    EXPECT_GE(rgE.b, 200); EXPECT_LE(rgE.r, 50);
+
+    // 6. clip-path: inset(16px) (x=8..88, y=96..176): corner white, center red!
+    auto insCorner = readRGB(qd, 12, 100);
+    auto insCenter = readRGB(qd, 48, 136);
+    EXPECT_GE(insCorner.r, 245); EXPECT_GE(insCorner.g, 245); EXPECT_GE(insCorner.b, 245);
+    EXPECT_NEAR(insCenter.r, 229, 12); EXPECT_NEAR(insCenter.g, 57, 12);
+
+    // 7. clip-path: circle(24px at 50% 50%) (x=96..176, y=96..176): corner white, center blue!
+    auto cirCorner = readRGB(qd, 100, 100);
+    auto cirCenter = readRGB(qd, 136, 136);
+    EXPECT_GE(cirCorner.r, 245); EXPECT_GE(cirCorner.g, 245); EXPECT_GE(cirCorner.b, 245);
+    EXPECT_NEAR(cirCenter.b, 229, 12); EXPECT_LE(cirCenter.r, 50);
+
+    // 8. clip-path: ellipse(32px 14px at 50% 50%) (x=184..264, y=96..176): top-center white, center green!
+    auto ellTop = readRGB(qd, 224, 102);
+    auto ellCenter = readRGB(qd, 224, 136);
+    EXPECT_GE(ellTop.r, 245); EXPECT_GE(ellTop.g, 245); EXPECT_GE(ellTop.b, 245);
+    EXPECT_GE(ellCenter.g, 140); EXPECT_LE(ellCenter.r, 90);
+
+    // 9. CSS counters generate "1. ", "2. ", "3. "
+    EXPECT_GE(web.findInPage("1. Alpha"), 1);
+    EXPECT_GE(web.findInPage("2. Beta"), 1);
+    EXPECT_GE(web.findInPage("3. Gamma"), 1);
+    web.clearFind();
+
+    // 10. P0 Regression: 8x8 repeating Mac OS desktop pattern fills entire 320x220 box (>1100 tiles, zero 512-tile cutoff!)
+    EXPECT_TRUE(hasRGBNear(qd, 8, 184, 32, 208, 32, 64, 128, 12));
+    EXPECT_TRUE(hasRGBNear(qd, 290, 370, 326, 400, 32, 64, 128, 12));
+    EXPECT_TRUE(hasRGBNear(qd, 290, 370, 326, 400, 96, 144, 208, 12));
+}
+
+TEST_F(BrowserRenderingFixture, Canvas2DGradientDrawImageToDataUrlAndSvgUpgrades) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:canvas_svg_s4",
+        "<!DOCTYPE html><html><body style='margin:0;padding:8px;background:#ffffff;'>"
+        "<div style='display:flex;gap:8px;margin-bottom:8px;'>"
+        "<canvas id='c1' width='120' height='60'></canvas>"
+        "<canvas id='c2' width='120' height='60'></canvas>"
+        "<img id='outImg' width='120' height='60' style='display:block;'>"
+        "</div>"
+        "<svg width='320' height='100' xmlns='http://www.w3.org/2000/svg'>"
+        "<defs>"
+        "<radialGradient id='rg' cx='50%' cy='50%' r='50%'>"
+        "<stop offset='0%' stop-color='#ff0000'/><stop offset='100%' stop-color='#0000ff'/>"
+        "</radialGradient>"
+        "<clipPath id='cp'><circle cx='120' cy='40' r='22'/></clipPath>"
+        "<rect id='reusable' width='40' height='40' fill='#2e7d32'/>"
+        "</defs>"
+        "<rect x='0' y='0' width='80' height='80' fill='url(#rg)'/>"
+        "<rect x='80' y='0' width='80' height='80' fill='#ff9800' clip-path='url(#cp)'/>"
+        "<use href='#reusable' x='176' y='20'/>"
+        "<text x='230' y='50' font-size='20' fill='#111111'>MAC</text>"
+        "</svg>"
+        "<script>\n"
+        "var c1 = document.getElementById('c1');\n"
+        "var ctx = c1.getContext('2d');\n"
+        "var g = ctx.createLinearGradient(0, 0, 120, 0);\n"
+        "g.addColorStop(0, '#ff0000');\n"
+        "g.addColorStop(1, '#0000ff');\n"
+        "ctx.fillStyle = g;\n"
+        "ctx.fillRect(0, 0, 120, 60);\n"
+        "ctx.save();\n"
+        "ctx.globalAlpha = 0.5;\n"
+        "ctx.translate(60, 30);\n"
+        "ctx.rotate(0.2);\n"
+        "ctx.scale(1, 1);\n"
+        "ctx.beginPath(); ctx.moveTo(-20, 0); ctx.quadraticCurveTo(0, -20, 20, 0); ctx.bezierCurveTo(10, 15, -10, 15, -20, 0); ctx.closePath();\n"
+        "ctx.fillStyle = '#00ff00'; ctx.fill();\n"
+        "ctx.restore();\n"
+        "var c2 = document.getElementById('c2');\n"
+        "c2.getContext('2d').drawImage(c1, 0, 0);\n"
+        "window.pngUrl = c1.toDataURL('image/png');\n"
+        "document.getElementById('outImg').src = window.pngUrl;\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+
+    // 1. toDataURL('image/png') produces a valid PNG data URI
+    std::string url = web.evalConsole("window.pngUrl");
+    EXPECT_EQ(url.rfind("data:image/png;base64,", 0), 0u);
+    EXPECT_GT(url.size(), 80u);
+
+    // 2. Canvas 1 (x=8..128, y=8..68), Canvas 2 via drawImage (x=136..256), and <img> via toDataURL (x=264..384):
+    //    all show saturated red on left (not white!) and saturated blue on right (not white!)
+    auto c1L = readRGB(qd, 14, 38),  c1R = readRGB(qd, 122, 38);
+    auto c2L = readRGB(qd, 142, 38), c2R = readRGB(qd, 250, 38);
+    auto imL = readRGB(qd, 270, 38), imR = readRGB(qd, 378, 38);
+    EXPECT_GE(c1L.r, 200); EXPECT_LE(c1L.b, 50);
+    EXPECT_GE(c1R.b, 200); EXPECT_LE(c1R.r, 50);
+    EXPECT_GE(c2L.r, 200); EXPECT_LE(c2L.b, 50);
+    EXPECT_GE(c2R.b, 200); EXPECT_LE(c2R.r, 50);
+    EXPECT_GE(imL.r, 200); EXPECT_LE(imL.b, 50);
+    EXPECT_GE(imR.b, 200); EXPECT_LE(imR.r, 50);
+
+    // 3. SVG <radialGradient> (x=8..88, y=76..156): center red, corner blue!
+    auto svgRgC = readRGB(qd, 48, 116);
+    auto svgRgE = readRGB(qd, 12, 80);
+    EXPECT_GE(svgRgC.r, 200); EXPECT_LE(svgRgC.b, 50);
+    EXPECT_GE(svgRgE.b, 200); EXPECT_LE(svgRgE.r, 50);
+
+    // 4. SVG <clipPath> circle at (120,40) -> global (128,116): center orange, corner (92,80) white!
+    auto svgCpC = readRGB(qd, 128, 116);
+    auto svgCpOut = readRGB(qd, 92, 80);
+    EXPECT_NEAR(svgCpC.r, 255, 12); EXPECT_NEAR(svgCpC.g, 152, 15);
+    EXPECT_GE(svgCpOut.r, 245); EXPECT_GE(svgCpOut.g, 245); EXPECT_GE(svgCpOut.b, 245);
+
+    // 5. SVG <use href="#reusable" x="176" y="20"> -> global (184..224, 96..136) green #2e7d32!
+    auto svgUse = readRGB(qd, 204, 116);
+    EXPECT_NEAR(svgUse.r, 46, 12); EXPECT_NEAR(svgUse.g, 125, 12); EXPECT_NEAR(svgUse.b, 50, 12);
+
+    // 6. SVG <text> renders dark glyphs inside (236..305, 96..140)!
+    EXPECT_GT(countNonWhiteRGB(qd, 236, 96, 305, 140), 10);
+}
+
+TEST_F(BrowserRenderingFixture, Rfc6265CookiesMultipartFormFetchHeadersAndClassicMacUA) {
+    // 1. P0 Regression: Default User-Agent identifies MacWeb as a Classic Macintosh unconditionally!
+    const std::string& ua = mac::HttpClient::userAgent();
+    EXPECT_NE(ua.find("MacWeb/"), std::string::npos);
+    EXPECT_NE(ua.find("Macintosh"), std::string::npos);
+
+    // 2. RFC 6265 Cookie compliance: Domain, Path + longest-path ordering, Secure, Expires, Max-Age=0 deletion
+    mac::HttpClient::clearCookies();
+    mac::HttpClient::storeSetCookie("https://sub.example.com/app/sub/page",
+                                    "root=1; Domain=example.com; Path=/; Max-Age=3600");
+    mac::HttpClient::storeSetCookie("https://sub.example.com/app/sub/page",
+                                    "deep=2; Path=/app/sub; Expires=Wed, 21 Oct 2037 07:28:00 GMT");
+    mac::HttpClient::storeSetCookie("https://sub.example.com/app/sub/page",
+                                    "sec=secret; Path=/; Secure");
+    mac::HttpClient::storeSetCookie("https://sub.example.com/app/sub/page",
+                                    "expired=no; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+    // Cross-domain & bare TLD Domain attributes must be rejected!
+    mac::HttpClient::storeSetCookie("https://evil.org/", "hijack=bad; Domain=example.com; Path=/");
+    mac::HttpClient::storeSetCookie("https://sub.example.com/", "tld=bad; Domain=com; Path=/");
+
+    std::string httpsHdr = mac::HttpClient::cookieHeaderForUrl("https://sub.example.com/app/sub/item");
+    EXPECT_NE(httpsHdr.find("deep=2"), std::string::npos);
+    EXPECT_NE(httpsHdr.find("root=1"), std::string::npos);
+    EXPECT_NE(httpsHdr.find("sec=secret"), std::string::npos);
+    EXPECT_EQ(httpsHdr.find("expired="), std::string::npos);
+    EXPECT_EQ(httpsHdr.find("hijack="), std::string::npos);
+    EXPECT_EQ(httpsHdr.find("tld="), std::string::npos);
+    // RFC 6265 §5.4: longer Path (/app/sub) serialized before shorter Path (/)
+    EXPECT_LT(httpsHdr.find("deep=2"), httpsHdr.find("root=1"));
+
+    // Secure cookie withheld on http://
+    std::string httpHdr = mac::HttpClient::cookieHeaderForUrl("http://sub.example.com/app/sub/item");
+    EXPECT_EQ(httpHdr.find("sec=secret"), std::string::npos);
+    EXPECT_NE(httpHdr.find("root=1"), std::string::npos);
+
+    // Path scoping: /other must not receive /app/sub cookie
+    std::string otherPath = mac::HttpClient::cookieHeaderForUrl("https://sub.example.com/other");
+    EXPECT_EQ(otherPath.find("deep=2"), std::string::npos);
+    EXPECT_NE(otherPath.find("root=1"), std::string::npos);
+
+    // Max-Age=0 deletes existing cookie immediately (and overrides future Expires!)
+    mac::HttpClient::storeSetCookie("https://sub.example.com/app/sub/page",
+                                    "root=gone; Domain=example.com; Path=/; Expires=Wed, 21 Oct 2037 07:28:00 GMT; Max-Age=0");
+    std::string afterDel = mac::HttpClient::cookieHeaderForUrl("https://sub.example.com/app/sub/item");
+    EXPECT_EQ(afterDel.find("root="), std::string::npos);
+    mac::HttpClient::clearCookies();
+
+    // 3. multipart/form-data form encoding + Fetch API Headers/FormData/JSON
+    mac::WebEngine web(qd);
+    web.loadHtml("about:mpform",
+        "<!DOCTYPE html><html><body style='margin:0;padding:10px;background:#ffffff;'>"
+        "<form action='about:mp_target' method='post' enctype='multipart/form-data'>"
+        "<input id='f1' type='text' name='title' value='Classic Mac'>"
+        "<input type='hidden' name='mode' value='sprint4'>"
+        "<input type='submit' value='Upload'>"
+        "</form>"
+        "<script>\n"
+        "var h = new Headers({ 'X-MacWeb': '7.5.5', 'Accept': 'application/json' });\n"
+        "window.hdrTest = h.get('x-macweb') + '|' + h.has('accept');\n"
+        "var fd = new FormData(); fd.append('k1', 'v1'); fd.append('k1', 'v1b'); fd.append('k2', 'hello world');\n"
+        "window.fdTest = fd.get('k1') + '|' + fd.get('k2') + '|' + fd.getAll('k1').join(',') + '|' + fd.has('k2');\n"
+        "fetch('data:application/json,%7B%22ok%22%3Atrue%2C%22ver%22%3A755%7D').then(function(r) {\n"
+        "  window.fetchCt = r.headers.get('content-type');\n"
+        "  return r.json();\n"
+        "}).then(function(j) { window.fetchJson = j.ok + ':' + j.ver; });\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+
+    EXPECT_EQ(web.evalConsole("window.hdrTest"), "7.5.5|true");
+    EXPECT_EQ(web.evalConsole("window.fdTest"), "v1|hello world|v1,v1b|true");
+    EXPECT_EQ(web.evalConsole("window.fetchCt"), "application/json");
+    EXPECT_EQ(web.evalConsole("window.fetchJson"), "true:755");
+
+    // Focus input & press Enter to submit multipart/form-data form!
+    EXPECT_TRUE(web.handleClick(40, 20, vp, false));
+    EXPECT_TRUE(web.hasFocusedInput());
+    EXPECT_TRUE(web.handleKeyDown('\r', false, false));
+    EXPECT_EQ(web.lastPostContentType().rfind("multipart/form-data; boundary=", 0), 0u);
+    EXPECT_NE(web.lastPostBody().find("Content-Disposition: form-data; name=\"title\""), std::string::npos);
+    EXPECT_NE(web.lastPostBody().find("Classic Mac"), std::string::npos);
+    EXPECT_NE(web.lastPostBody().find("Content-Disposition: form-data; name=\"mode\""), std::string::npos);
+    EXPECT_NE(web.lastPostBody().find("sprint4"), std::string::npos);
+}
