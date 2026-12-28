@@ -3480,5 +3480,283 @@ TEST(PPCToolboxTest, PPCCPUDebuggerStepYieldStepOverStepOutAndStubReturn) {
     EXPECT_FALSE(cpu.hitBreakpoint);
 }
 
+TEST(PPCToolboxTest, MacWebPPCCursorIBeamUrlCaretHighlightCmdLCmdACmdVPaste) {
+    // 1. Verify upgraded I-Beam cursor mask has a full 1px white outline around stem & serifs
+    const MacCursor& ib = QuickDraw::standardCursor(CURSOR_IBEAM);
+    EXPECT_NE(ib.data[7], 0u);
+    EXPECT_NE(static_cast<uint16_t>(ib.mask[7] & ~ib.data[7]), 0u); // White outline flanking vertical stem!
+    EXPECT_NE(static_cast<uint16_t>(ib.mask[0] & ~ib.data[0]), 0u); // White outline around top serif!
+
+    // 2. Launch genuine native PowerPC MacWeb (PPC) PEF app
+    std::vector<uint8_t> dataFork;
+    ResourceFork rsrc;
+    ASSERT_TRUE(buildMacWebPPCApp(dataFork, rsrc));
+
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    qd.setHiResMode(true);
+    WebEngine web(qd);
+    PPCToolbox tb(mem, cpu, qd);
+    tb.setWebEngine(&web);
+
+    std::string hostClipboard;
+    tb.onSetClipboard = [&](const std::string& s) { hostClipboard = s; };
+    tb.onGetClipboard = [&]() -> std::string { return hostClipboard; };
+
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("MacWeb (PPC)", dataFork, rsrc, err)) << err;
+    EXPECT_TRUE(tb.missingImports().empty());
+    for (int i = 0; i < 4; ++i) tb.tickFrame(300000u);
+    ASSERT_TRUE(tb.isAppRunning());
+    ASSERT_FALSE(tb.isAppCrashed());
+    EXPECT_FALSE(tb.isCursorHidden());
+    EXPECT_EQ(tb.activeCustomCursor(), nullptr);
+    EXPECT_EQ(tb.activeColorCursor(), nullptr);
+
+    uint32_t winPtr = mem.read32(lm::WindowList);
+    ASSERT_NE(winPtr, 0u);
+    MacRect cont = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118u)) + 2u);
+    const uint8_t* cfb = qd.colorFramebuffer();
+    ASSERT_NE(cfb, nullptr);
+
+    // 3. Cursor shape transitions: Arrow on toolbar/title bar, I-Beam on full URL bar, never stuck!
+    tb.postMouseMove(cont.left + 110, cont.top + 10, false); // Toolbar
+    EXPECT_FALSE(tb.isOverSelectableText());
+
+    tb.postMouseMove(cont.left + 120, cont.top + 30, false); // URL bar (22 <= ly < 42)
+    EXPECT_TRUE(tb.isOverSelectableText());
+
+    tb.postMouseMove(cont.left + 120, cont.top - 10, false); // Title bar above window
+    EXPECT_FALSE(tb.isOverSelectableText());
+
+    // Load selectable text in viewport -> verify I-Beam in viewport clears immediately upon moving back to toolbar!
+    web.loadHtml("about:home", "<html><body><p style='font-size:16px'>Selectable Classic Mac Text Line</p></body></html>", false);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(300000u);
+    bool sawViewportIBeam = false;
+    for (int vy = 48; vy < 140 && !sawViewportIBeam; vy += 4) {
+        for (int vx = 16; vx < 260 && !sawViewportIBeam; vx += 8) {
+            tb.postMouseMove(cont.left + vx, cont.top + vy, false);
+            if (tb.isOverSelectableText()) sawViewportIBeam = true;
+        }
+    }
+    EXPECT_TRUE(sawViewportIBeam);
+    // Move directly back to toolbar -> MUST snap cleanly back to Arrow (not stuck as I-Beam)!
+    tb.postMouseMove(cont.left + 60, cont.top + 10, false);
+    EXPECT_FALSE(tb.isOverSelectableText());
+
+    auto countColorPixels = [&](int lx0, int ly0, int lx1, int ly1, uint8_t tr, uint8_t tg, uint8_t tbB) {
+        int cnt = 0;
+        for (int ly = ly0; ly < ly1; ++ly) {
+            for (int lx = lx0; lx < lx1; ++lx) {
+                int gx = cont.left + lx;
+                int gy = cont.top + ly;
+                size_t idx = (static_cast<size_t>(gy) * 1024u + static_cast<size_t>(gx)) * 3u;
+                if (cfb[idx + 0] == tr && cfb[idx + 1] == tg && cfb[idx + 2] == tbB) ++cnt;
+            }
+        }
+        return cnt;
+    };
+
+    // Unfocused URL bar has no blue focus ring (#0066FF) and no soft-blue highlight (#B0D2FF)
+    EXPECT_EQ(countColorPixels(4, 23, cont.width() - 4, 39, 0, 102, 255), 0);
+    EXPECT_EQ(countColorPixels(6, 25, cont.width() - 6, 37, 176, 210, 255), 0);
+
+    // 4. Click URL bar -> crisp 2px blue focus border (#0066FF) + solid black vertical caret '|' at end of "about:home"
+    tb.postMouseDown(cont.left + 120, cont.top + 30);
+    tb.tickFrame(300000u);
+    tb.postMouseUp(cont.left + 120, cont.top + 30);
+    tb.tickFrame(300000u);
+
+    EXPECT_GT(countColorPixels(4, 23, cont.width() - 4, 39, 0, 102, 255), 400); // 2px blue border all around!
+    int urlWidth = QuickDraw::styledStringWidth(3, "about:home", 0);
+    int caretX = 8 + urlWidth + 1;
+    // Vertical caret is 2px wide x 11px tall (y = 25..35) -> at least 20 crisp black pixels right at caretX!
+    EXPECT_GE(countColorPixels(caretX, 25, caretX + 2, 36, 0, 0, 0), 20);
+
+    // 5. Cmd+A selects all URL text -> soft Mac OS 7.5.5 selection blue (#B0D2FF) fills behind text & hides caret!
+    tb.postKeyDown('a', 0x00, 0x0100u);
+    for (int i = 0; i < 2; ++i) tb.tickFrame(300000u);
+    EXPECT_GT(countColorPixels(7, 25, 10 + urlWidth, 37, 176, 210, 255), 100);
+
+    // Cmd+C copies URL into host clipboard!
+    hostClipboard.clear();
+    tb.postKeyDown('c', 0x08, 0x0100u);
+    for (int i = 0; i < 2; ++i) tb.tickFrame(300000u);
+    EXPECT_EQ(hostClipboard, "about:home");
+
+    // Cmd+X cuts URL & clears selection highlight!
+    hostClipboard.clear();
+    tb.postKeyDown('x', 0x07, 0x0100u);
+    for (int i = 0; i < 2; ++i) tb.tickFrame(300000u);
+    EXPECT_EQ(hostClipboard, "about:home");
+    EXPECT_EQ(countColorPixels(7, 25, cont.width() - 7, 37, 176, 210, 255), 0);
+
+    // 6. Cmd+V pastes "about:jstest" from host clipboard & Return navigates to it!
+    hostClipboard = "about:jstest";
+    tb.postKeyDown('v', 0x09, 0x0100u);
+    for (int i = 0; i < 2; ++i) tb.tickFrame(300000u);
+    tb.postKeyDown('\r', 0x24, 0u);
+    for (int i = 0; i < 3; ++i) tb.tickFrame(300000u);
+    EXPECT_EQ(web.currentUrl(), "about:jstest");
+    // Unfocused again -> blue focus ring gone!
+    EXPECT_EQ(countColorPixels(4, 23, cont.width() - 4, 39, 0, 102, 255), 0);
+
+    // 7. Cmd+L focuses & highlights full URL ("about:jstest") in soft blue (#B0D2FF), Esc cancels cleanly!
+    tb.postKeyDown('l', 0x25, 0x0100u);
+    for (int i = 0; i < 2; ++i) tb.tickFrame(300000u);
+    EXPECT_GT(countColorPixels(4, 23, cont.width() - 4, 39, 0, 102, 255), 400);
+    EXPECT_GT(countColorPixels(7, 25, 10 + QuickDraw::styledStringWidth(3, "about:jstest", 0), 37, 176, 210, 255), 100);
+
+    // Typing replaces selected URL completely, then Esc cancels & removes focus ring!
+    tb.postKeyDown('x', 0x07, 0u);
+    for (int i = 0; i < 2; ++i) tb.tickFrame(300000u);
+    EXPECT_EQ(countColorPixels(7, 25, cont.width() - 7, 37, 176, 210, 255), 0); // Selection replaced!
+    tb.postKeyDown(27, 0x35, 0u); // Escape
+    for (int i = 0; i < 2; ++i) tb.tickFrame(300000u);
+    EXPECT_EQ(countColorPixels(4, 23, cont.width() - 4, 39, 0, 102, 255), 0);
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isAppCrashed());
+}
+
+TEST(PPCToolboxTest, PPCAliasManagerAndNavigationServices) {
+    Memory mem;
+    PPCCPU cpu(mem);
+    QuickDraw qd(mem);
+    PPCToolbox tb(mem, cpu, qd);
+    cpu.setImportHandler([&](PPCCPU&, uint32_t id) { tb.handleImportCall(id); });
+
+    auto stub = [&](const char* sym) {
+        uint32_t tv = 0;
+        tb.registerImportStub("InterfaceLib", sym, nullptr, &tv);
+        return tv;
+    };
+
+    // Create two VFS files in Applications folder (APP_DIR_ID)
+    int32_t f1Id = 0, f2Id = 0;
+    ASSERT_EQ(tb.vfs().createFile(MacVFS::DEFAULT_VREFNUM, MacVFS::APP_DIR_ID, "Report.txt",
+                                  fourCC("TEXT"), fourCC("ttxt"), &f1Id), 0);
+    ASSERT_EQ(tb.vfs().createFile(MacVFS::DEFAULT_VREFNUM, MacVFS::APP_DIR_ID, "Notes.txt",
+                                  fourCC("TEXT"), fourCC("ttxt"), &f2Id), 0);
+
+    // Build FSSpec for Report.txt via FSMakeFSSpec
+    uint32_t nameP = mem.newPtr(64, true);
+    uint32_t spec1 = mem.newPtr(72, true);
+    uint32_t spec2 = mem.newPtr(72, true);
+    uint32_t outSpec = mem.newPtr(72, true);
+    mem.writePString(nameP, "Report.txt", 63);
+    uint32_t mk1[4] = {static_cast<uint32_t>(static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM)),
+                       static_cast<uint32_t>(MacVFS::APP_DIR_ID), nameP, spec1};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("FSMakeFSSpec"), mk1, 4)), 0);
+
+    mem.writePString(nameP, "Notes.txt", 63);
+    uint32_t mk2[4] = {static_cast<uint32_t>(static_cast<uint16_t>(MacVFS::DEFAULT_VREFNUM)),
+                       static_cast<uint32_t>(MacVFS::APP_DIR_ID), nameP, spec2};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("FSMakeFSSpec"), mk2, 4)), 0);
+
+    // 1. Alias Manager: NewAliasMinimal -> GetAliasInfo -> ResolveAlias -> UpdateAlias
+    uint32_t aliasHOut = mem.newPtr(4, true);
+    uint32_t namArgs[2] = {spec1, aliasHOut};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("NewAliasMinimal"), namArgs, 2)), 0);
+    uint32_t aliasH = mem.read32(aliasHOut);
+    ASSERT_NE(aliasH, 0u);
+
+    uint32_t strOut = mem.newPtr(64, true);
+    auto getInfo = [&](int16_t idx) -> std::string {
+        uint32_t a[3] = {aliasH, static_cast<uint32_t>(static_cast<uint16_t>(idx)), strOut};
+        EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("GetAliasInfo"), a, 3)), 0);
+        return mem.readPString(strOut);
+    };
+    EXPECT_EQ(getInfo(-1), "Macintosh HD");
+    EXPECT_EQ(getInfo(0),  "Report.txt");
+    EXPECT_EQ(getInfo(1),  "Applications");
+
+    uint32_t changedOut = mem.newPtr(4, true);
+    uint32_t resArgs[4] = {0u, aliasH, outSpec, changedOut};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("ResolveAlias"), resArgs, 4)), 0);
+    EXPECT_EQ(mem.readPString(outSpec + 6u), "Report.txt");
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(outSpec + 2u)), MacVFS::APP_DIR_ID);
+    EXPECT_EQ(mem.read8(changedOut), 0u);
+
+    // UpdateAlias to Notes.txt -> wasChanged == 1, then unchanged on second call!
+    uint32_t updArgs[4] = {0u, spec2, aliasH, changedOut};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("UpdateAlias"), updArgs, 4)), 0);
+    EXPECT_EQ(mem.read8(changedOut), 1u);
+    EXPECT_EQ(getInfo(0), "Notes.txt");
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("UpdateAlias"), updArgs, 4)), 0);
+    EXPECT_EQ(mem.read8(changedOut), 0u);
+
+    // NewAliasMinimalFromFullPath + ResolveAliasWithMountFlags
+    const char* fullPath = "Macintosh HD:Applications:Report.txt";
+    uint32_t fpBuf = mem.newPtr(64, true);
+    uint32_t zoneP = mem.newPtr(40, true);
+    uint32_t srvP  = mem.newPtr(40, true);
+    mem.writeBytes(fpBuf, fullPath, static_cast<uint32_t>(std::strlen(fullPath)));
+    mem.writePString(zoneP, "LocalZone", 32);
+    mem.writePString(srvP,  "MacServer", 31);
+    uint32_t fpArgs[5] = {static_cast<uint32_t>(std::strlen(fullPath)), fpBuf, zoneP, srvP, aliasHOut};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("NewAliasMinimalFromFullPath"), fpArgs, 5)), 0);
+    uint32_t fpAliasH = mem.read32(aliasHOut);
+    ASSERT_NE(fpAliasH, 0u);
+    uint32_t giZone[3] = {fpAliasH, static_cast<uint32_t>(static_cast<uint16_t>(-3)), strOut};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("GetAliasInfo"), giZone, 3)), 0);
+    EXPECT_EQ(mem.readPString(strOut), "LocalZone");
+    uint32_t resMF[5] = {0u, fpAliasH, outSpec, changedOut, 0u};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("ResolveAliasWithMountFlags"), resMF, 5)), 0);
+    EXPECT_EQ(mem.readPString(outSpec + 6u), "Report.txt");
+
+    // 2. Navigation Services: NavServicesAvailable, NavLoad, NavGetDefaultDialogOptions, NavGetFile -> AECountItems/AEGetNthPtr -> NavDisposeReply, NavPutFile
+    EXPECT_EQ(cpu.callTVector(stub("NavServicesAvailable"), nullptr, 0), 1u);
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("NavLoad"), nullptr, 0)), 0);
+    EXPECT_EQ(cpu.callTVector(stub("NavLibraryVersion"), nullptr, 0), 0x02008000u);
+
+    uint32_t navOpts  = mem.newPtr(1600, true);
+    uint32_t navReply = mem.newPtr(256, true);
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("NavGetDefaultDialogOptions"), &navOpts, 1)), 0);
+    EXPECT_EQ(mem.read32(navOpts + 2u), 0x000000E4u);
+
+    uint32_t ngfArgs[8] = {0u, navReply, navOpts, 0u, 0u, 0u, 0u, 0u};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("NavGetFile"), ngfArgs, 8)), 0);
+    EXPECT_EQ(mem.read8(navReply + 2u), 1u); // validRecord
+    EXPECT_EQ(mem.read32(navReply + 6u), fourCC("list"));
+
+    // Read selected FSSpec out of reply.selection (+6) via AppleEvent Manager!
+    uint32_t cntOut = mem.newPtr(4, true);
+    uint32_t cntArgs[2] = {navReply + 6u, cntOut};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("AECountItems"), cntArgs, 2)), 0);
+    EXPECT_EQ(mem.read32(cntOut), 1u);
+
+    uint32_t kwOut = mem.newPtr(4, true), tcOut = mem.newPtr(4, true), actOut = mem.newPtr(4, true);
+    uint32_t nthArgs[8] = {navReply + 6u, 1u, fourCC("fss "), kwOut, tcOut, outSpec, 70u, actOut};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("AEGetNthPtr"), nthArgs, 8)), 0);
+    EXPECT_EQ(mem.read32(tcOut), fourCC("fss "));
+    EXPECT_EQ(mem.read32(actOut), 70u);
+    std::string gotGetName = mem.readPString(outSpec + 6u);
+    EXPECT_TRUE(gotGetName == "Report.txt" || gotGetName == "Notes.txt") << gotGetName;
+
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("NavDisposeReply"), &navReply, 1)), 0);
+    EXPECT_EQ(mem.read8(navReply + 2u), 0u);
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("AECountItems"), cntArgs, 2)), 0);
+    EXPECT_EQ(mem.read32(cntOut), 0u);
+
+    // NavPutFile for a brand-new filename ("Export.pct") -> replacing == 0
+    mem.writePString(navOpts + 1034u, "Export.pct", 255);
+    uint32_t npfArgs[7] = {0u, navReply, navOpts, 0u, fourCC("PICT"), fourCC("ttxt"), 0u};
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("NavPutFile"), npfArgs, 7)), 0);
+    EXPECT_EQ(mem.read8(navReply + 2u), 1u); // validRecord
+    EXPECT_EQ(mem.read8(navReply + 3u), 0u); // replacing = false
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("AEGetNthPtr"), nthArgs, 8)), 0);
+    EXPECT_EQ(mem.readPString(outSpec + 6u), "Export.pct");
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("NavDisposeReply"), &navReply, 1)), 0);
+
+    // NavPutFile for an existing file ("Report.txt") -> replacing == 1!
+    mem.writePString(navOpts + 1034u, "Report.txt", 255);
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("NavPutFile"), npfArgs, 7)), 0);
+    EXPECT_EQ(mem.read8(navReply + 3u), 1u); // replacing = true
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("NavDisposeReply"), &navReply, 1)), 0);
+    EXPECT_EQ(static_cast<int16_t>(cpu.callTVector(stub("NavUnload"), nullptr, 0)), 0);
+}
+
 } // namespace
 } // namespace mac

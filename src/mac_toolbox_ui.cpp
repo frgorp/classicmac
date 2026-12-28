@@ -1,6 +1,8 @@
 #include "mac_toolbox_ui.h"
 #include "fonts.h"
 #include <algorithm>
+#include <cctype>
+#include <vector>
 
 namespace mac {
 namespace toolbox_ui {
@@ -215,6 +217,149 @@ void Draw1Control(QuickDraw& qd, const ControlRef& ctrl) {
 // TextEdit Implementation (Inside Macintosh: TextEdit.h emulation)
 // =========================================================================
 
+namespace {
+
+static bool teIsWordByte(unsigned char c) {
+    return std::isalnum(c) != 0 || c == '_';
+}
+
+struct TEMultiCharPos {
+    size_t idx = 0;
+    int line = 0;
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    bool isNewline = false;
+};
+
+struct TEMultiLineSpan {
+    int y = 0;
+    int h = 0;
+    int endX = 0;
+    size_t startIdx = 0;
+    size_t endIdx = 0; // exclusive of newline; caret can sit at endIdx
+};
+
+static void layoutMultilineTE(const TERec& te,
+                              std::vector<TEMultiCharPos>& chars,
+                              std::vector<TEMultiLineSpan>& lines) {
+    chars.clear();
+    lines.clear();
+    const MacRect& r = te.viewRect;
+    int startX = r.left + 5;
+    int maxW = std::max(16, r.width() - 10);
+    int lh = BitmapFonts::lineHeight(te.txFont) + 1;
+    int yTop = r.top + 3;
+    int tx = startX;
+    int lineIdx = 0;
+
+    TEMultiLineSpan curLine;
+    curLine.y = yTop;
+    curLine.h = lh;
+    curLine.endX = startX;
+    curLine.startIdx = 0;
+    curLine.endIdx = 0;
+
+    for (size_t i = 0; i < te.text.size(); ++i) {
+        char raw = te.text[i];
+        if (raw == '\n') {
+            TEMultiCharPos cp;
+            cp.idx = i;
+            cp.line = lineIdx;
+            cp.x = tx;
+            cp.y = yTop;
+            cp.w = 4;
+            cp.h = lh;
+            cp.isNewline = true;
+            chars.push_back(cp);
+
+            curLine.endX = tx;
+            curLine.endIdx = i;
+            lines.push_back(curLine);
+
+            ++lineIdx;
+            tx = startX;
+            yTop += lh;
+            curLine.y = yTop;
+            curLine.h = lh;
+            curLine.endX = startX;
+            curLine.startIdx = i + 1;
+            curLine.endIdx = i + 1;
+            continue;
+        }
+        uint8_t c = te.passwordMode ? static_cast<uint8_t>('*') : static_cast<uint8_t>(raw);
+        int cw = BitmapFonts::charWidth(te.txFont, c);
+        if (tx > startX && tx + cw > startX + maxW) {
+            curLine.endX = tx;
+            curLine.endIdx = i;
+            lines.push_back(curLine);
+
+            ++lineIdx;
+            tx = startX;
+            yTop += lh;
+            curLine.y = yTop;
+            curLine.h = lh;
+            curLine.endX = startX;
+            curLine.startIdx = i;
+            curLine.endIdx = i;
+        }
+        TEMultiCharPos cp;
+        cp.idx = i;
+        cp.line = lineIdx;
+        cp.x = tx;
+        cp.y = yTop;
+        cp.w = cw;
+        cp.h = lh;
+        cp.isNewline = false;
+        chars.push_back(cp);
+        tx += cw;
+        curLine.endX = tx;
+        curLine.endIdx = i + 1;
+    }
+    lines.push_back(curLine);
+}
+
+static size_t teActiveCaret(const TERec& te) {
+    size_t len = te.text.size();
+    size_t s0 = std::min(te.selStart, len);
+    size_t s1 = std::min(te.selEnd, len);
+    size_t anc = std::min(te.selAnchor, len);
+    if (s0 == s1) return s0;
+    return (anc == s0) ? s1 : s0;
+}
+
+static std::vector<int> computeSingleLineXOffsets(const TERec& te) {
+    std::vector<int> xOff(te.text.size() + 1, 0);
+    int acc = 0;
+    for (size_t i = 0; i < te.text.size(); ++i) {
+        uint8_t c = te.passwordMode ? static_cast<uint8_t>('*') : static_cast<uint8_t>(te.text[i]);
+        acc += BitmapFonts::charWidth(te.txFont, c);
+        xOff[i + 1] = acc;
+    }
+    return xOff;
+}
+
+static void updateSingleLineScroll(TERec& te, const std::vector<int>& xOff) {
+    int maxW = std::max(16, te.viewRect.width() - 10);
+    int totalW = xOff.empty() ? 0 : xOff.back();
+    if (totalW <= maxW) {
+        te.scrollX = 0;
+        return;
+    }
+    size_t caret = teActiveCaret(te);
+    int cx = (caret < xOff.size()) ? xOff[caret] : totalW;
+    if (cx - te.scrollX > maxW - 2) {
+        te.scrollX = cx - (maxW - 2);
+    } else if (cx - te.scrollX < 0) {
+        te.scrollX = cx;
+    }
+    int maxScroll = std::max(0, totalW - maxW + 4);
+    te.scrollX = std::clamp(te.scrollX, 0, maxScroll);
+}
+
+} // namespace
+
 TERef TENew(const MacRect& destRect, const MacRect& viewRect, bool multiline, bool passwordMode) {
     auto te = std::make_shared<TERec>();
     te->destRect = destRect;
@@ -231,7 +376,8 @@ void TEDispose(TERef& te) {
 void TESetText(const TERef& te, const std::string& text) {
     if (!te) return;
     te->text = text;
-    te->selStart = te->selEnd = te->text.size();
+    te->selStart = te->selEnd = te->selAnchor = te->text.size();
+    te->scrollX = 0;
 }
 
 std::string TEGetText(const TERef& te) {
@@ -249,91 +395,273 @@ void TEDeactivate(const TERef& te) {
 void TESetSelect(const TERef& te, size_t selStart, size_t selEnd) {
     if (!te) return;
     size_t len = te->text.size();
-    te->selStart = std::min(selStart, len);
-    te->selEnd = std::min(selEnd, len);
-    if (te->selStart > te->selEnd) std::swap(te->selStart, te->selEnd);
+    size_t a = std::min(selStart, len);
+    size_t b = std::min(selEnd, len);
+    te->selAnchor = a;
+    te->selStart = std::min(a, b);
+    te->selEnd = std::max(a, b);
 }
 
-bool TEKey(const TERef& te, uint8_t ch) {
+bool TEKey(const TERef& te, uint8_t ch, bool shift) {
     if (!te || !te->enabled) return false;
-    size_t cur = std::min(te->selStart, te->text.size());
+    size_t len = te->text.size();
+    te->selStart = std::min(te->selStart, len);
+    te->selEnd = std::min(te->selEnd, len);
+    if (te->selStart > te->selEnd) std::swap(te->selStart, te->selEnd);
+    te->selAnchor = std::min(te->selAnchor, len);
+    size_t caret = teActiveCaret(*te);
+
+    auto applyNav = [&](size_t nextPos) {
+        nextPos = std::min(nextPos, te->text.size());
+        if (shift) {
+            if (te->selStart == te->selEnd) te->selAnchor = caret;
+            te->selStart = std::min(te->selAnchor, nextPos);
+            te->selEnd = std::max(te->selAnchor, nextPos);
+        } else {
+            te->selAnchor = te->selStart = te->selEnd = nextPos;
+        }
+    };
 
     if (ch == 8) { // Backspace
         if (te->selEnd > te->selStart) {
             te->text.erase(te->selStart, te->selEnd - te->selStart);
-            te->selEnd = te->selStart;
-        } else if (cur > 0 && !te->text.empty()) {
-            te->text.erase(cur - 1, 1);
-            te->selStart = te->selEnd = cur - 1;
+            te->selAnchor = te->selEnd = te->selStart;
+        } else if (caret > 0 && !te->text.empty()) {
+            te->text.erase(caret - 1, 1);
+            te->selAnchor = te->selStart = te->selEnd = caret - 1;
         }
         return true;
     }
     if (ch == 127) { // Forward Delete
         if (te->selEnd > te->selStart) {
             te->text.erase(te->selStart, te->selEnd - te->selStart);
-            te->selEnd = te->selStart;
-        } else if (cur < te->text.size()) {
-            te->text.erase(cur, 1);
+            te->selAnchor = te->selEnd = te->selStart;
+        } else if (caret < te->text.size()) {
+            te->text.erase(caret, 1);
+            te->selAnchor = te->selStart = te->selEnd = caret;
         }
         return true;
     }
     if (ch == 28) { // Left Arrow
-        if (cur > 0) te->selStart = te->selEnd = cur - 1;
+        if (!shift && te->selEnd > te->selStart) {
+            te->selAnchor = te->selEnd = te->selStart;
+        } else {
+            applyNav(caret > 0 ? caret - 1 : 0);
+        }
         return true;
     }
     if (ch == 29) { // Right Arrow
-        if (cur < te->text.size()) te->selStart = te->selEnd = cur + 1;
+        if (!shift && te->selEnd > te->selStart) {
+            te->selAnchor = te->selStart = te->selEnd;
+        } else {
+            applyNav(caret < te->text.size() ? caret + 1 : te->text.size());
+        }
+        return true;
+    }
+    if ((ch == 30 || ch == 31) && te->multiline) { // Up / Down Arrow in multiline
+        size_t lineStart = caret;
+        while (lineStart > 0 && te->text[lineStart - 1] != '\n') --lineStart;
+        size_t col = caret - lineStart;
+        if (ch == 30) {
+            if (lineStart == 0) {
+                applyNav(0);
+            } else {
+                size_t prevEnd = lineStart - 1;
+                size_t prevStart = prevEnd;
+                while (prevStart > 0 && te->text[prevStart - 1] != '\n') --prevStart;
+                applyNav(std::min(prevEnd, prevStart + col));
+            }
+        } else {
+            size_t lineEnd = caret;
+            while (lineEnd < te->text.size() && te->text[lineEnd] != '\n') ++lineEnd;
+            if (lineEnd >= te->text.size()) {
+                applyNav(te->text.size());
+            } else {
+                size_t nextStart = lineEnd + 1;
+                size_t nextEnd = nextStart;
+                while (nextEnd < te->text.size() && te->text[nextEnd] != '\n') ++nextEnd;
+                applyNav(std::min(nextEnd, nextStart + col));
+            }
+        }
         return true;
     }
     if (ch == 1) { // Home
-        te->selStart = te->selEnd = 0;
+        size_t target = 0;
+        if (te->multiline) {
+            target = caret;
+            while (target > 0 && te->text[target - 1] != '\n') --target;
+        }
+        applyNav(target);
         return true;
     }
     if (ch == 4) { // End
-        te->selStart = te->selEnd = te->text.size();
+        size_t target = te->text.size();
+        if (te->multiline) {
+            target = caret;
+            while (target < te->text.size() && te->text[target] != '\n') ++target;
+        }
+        applyNav(target);
         return true;
     }
     if (ch == '\r' || ch == '\n') {
         if (!te->multiline) return false;
+        size_t pos = te->selStart;
         if (te->selEnd > te->selStart) {
             te->text.erase(te->selStart, te->selEnd - te->selStart);
         }
-        te->text.insert(cur, 1, '\n');
-        te->selStart = te->selEnd = cur + 1;
+        te->text.insert(pos, 1, '\n');
+        te->selAnchor = te->selStart = te->selEnd = pos + 1;
         return true;
     }
     if (ch >= 32 && ch < 127) {
+        size_t pos = te->selStart;
         if (te->selEnd > te->selStart) {
             te->text.erase(te->selStart, te->selEnd - te->selStart);
         }
-        te->text.insert(cur, 1, static_cast<char>(ch));
-        te->selStart = te->selEnd = cur + 1;
+        te->text.insert(pos, 1, static_cast<char>(ch));
+        te->selAnchor = te->selStart = te->selEnd = pos + 1;
         return true;
     }
     return false;
 }
 
-size_t TEClick(const TERef& te, int16_t localH, int16_t localV) {
-    (void)localV;
-    if (!te) return 0;
-    if (te->multiline || te->text.empty()) {
-        te->selStart = te->selEnd = te->text.size();
-        return te->selStart;
-    }
-    int clickRelX = localH - (te->viewRect.left + 5);
-    size_t best = te->text.size();
-    int accW = 0;
-    for (size_t i = 0; i < te->text.size(); ++i) {
-        uint8_t c = te->passwordMode ? static_cast<uint8_t>('*') : static_cast<uint8_t>(te->text[i]);
-        int cw = BitmapFonts::charWidth(te->txFont, c);
-        if (clickRelX < accW + cw / 2) {
-            best = i;
-            break;
+size_t TEHitTest(const TERef& te, int16_t localH, int16_t localV) {
+    if (!te || te->text.empty()) return 0;
+    if (te->multiline) {
+        std::vector<TEMultiCharPos> chars;
+        std::vector<TEMultiLineSpan> lines;
+        layoutMultilineTE(*te, chars, lines);
+        if (lines.empty()) return 0;
+
+        int targetLine = 0;
+        if (localV < lines.front().y) {
+            targetLine = 0;
+        } else if (localV >= lines.back().y + lines.back().h) {
+            targetLine = static_cast<int>(lines.size()) - 1;
+        } else {
+            for (int li = 0; li < static_cast<int>(lines.size()); ++li) {
+                if (localV >= lines[static_cast<size_t>(li)].y &&
+                    localV < lines[static_cast<size_t>(li)].y + lines[static_cast<size_t>(li)].h) {
+                    targetLine = li;
+                    break;
+                }
+            }
         }
-        accW += cw;
+        const auto& ln = lines[static_cast<size_t>(targetLine)];
+        for (const auto& cp : chars) {
+            if (cp.line != targetLine || cp.isNewline) continue;
+            if (localH < cp.x + cp.w / 2) {
+                return cp.idx;
+            }
+        }
+        return ln.endIdx;
     }
-    te->selStart = te->selEnd = best;
+
+    auto xOff = computeSingleLineXOffsets(*te);
+    updateSingleLineScroll(*te, xOff);
+    int clickRelX = static_cast<int>(localH) - (te->viewRect.left + 5) + te->scrollX;
+    if (clickRelX <= 0) return 0;
+    for (size_t i = 0; i < te->text.size(); ++i) {
+        int mid = (xOff[i] + xOff[i + 1]) / 2;
+        if (clickRelX < mid) return i;
+    }
+    return te->text.size();
+}
+
+size_t TEClick(const TERef& te, int16_t localH, int16_t localV, bool extendSelection) {
+    if (!te) return 0;
+    if (extendSelection) {
+        return TEDragSelect(te, localH, localV);
+    }
+    size_t best = TEHitTest(te, localH, localV);
+    te->selAnchor = te->selStart = te->selEnd = best;
     return best;
+}
+
+size_t TEDragSelect(const TERef& te, int16_t localH, int16_t localV) {
+    if (!te) return 0;
+    size_t pos = TEHitTest(te, localH, localV);
+    size_t anc = std::min(te->selAnchor, te->text.size());
+    te->selAnchor = anc;
+    te->selStart = std::min(anc, pos);
+    te->selEnd = std::max(anc, pos);
+    return pos;
+}
+
+void TEDoubleClick(const TERef& te, int16_t localH, int16_t localV) {
+    if (!te) return;
+    if (te->text.empty()) {
+        te->selAnchor = te->selStart = te->selEnd = 0;
+        return;
+    }
+    size_t pos = TEHitTest(te, localH, localV);
+    if (pos >= te->text.size()) pos = te->text.size() - 1;
+    unsigned char ch = static_cast<unsigned char>(te->text[pos]);
+    bool wantWord = teIsWordByte(ch);
+    bool wantSpace = std::isspace(ch) != 0;
+    auto matchesClass = [&](unsigned char c) {
+        if (wantWord) return teIsWordByte(c);
+        if (wantSpace) return std::isspace(c) != 0;
+        return !teIsWordByte(c) && std::isspace(c) == 0;
+    };
+    size_t s = pos;
+    while (s > 0 && matchesClass(static_cast<unsigned char>(te->text[s - 1]))) --s;
+    size_t e = pos + 1;
+    while (e < te->text.size() && matchesClass(static_cast<unsigned char>(te->text[e]))) ++e;
+    te->selAnchor = s;
+    te->selStart = s;
+    te->selEnd = e;
+}
+
+std::string TEGetSelectedText(const TERef& te) {
+    if (!te || te->passwordMode) return {};
+    size_t s0 = std::min(te->selStart, te->text.size());
+    size_t s1 = std::min(te->selEnd, te->text.size());
+    if (s1 <= s0) return {};
+    return te->text.substr(s0, s1 - s0);
+}
+
+std::string TECopy(const TERef& te) {
+    return TEGetSelectedText(te);
+}
+
+std::string TECut(const TERef& te) {
+    if (!te || !te->enabled || te->passwordMode) return {};
+    size_t s0 = std::min(te->selStart, te->text.size());
+    size_t s1 = std::min(te->selEnd, te->text.size());
+    if (s1 <= s0) return {};
+    std::string out = te->text.substr(s0, s1 - s0);
+    te->text.erase(s0, s1 - s0);
+    te->selAnchor = te->selStart = te->selEnd = s0;
+    return out;
+}
+
+bool TEPaste(const TERef& te, const std::string& text) {
+    if (!te || !te->enabled) return false;
+    std::string clean;
+    clean.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(text[i]);
+        if (c == '\r') {
+            if (i + 1 < text.size() && text[i + 1] == '\n') ++i;
+            if (te->multiline) clean.push_back('\n');
+        } else if (c == '\n') {
+            if (te->multiline) clean.push_back('\n');
+        } else if (c == '\t') {
+            clean.push_back(' ');
+        } else if (c >= 32 && c < 127) {
+            clean.push_back(static_cast<char>(c));
+        }
+    }
+    if (clean.empty()) return false;
+    size_t s0 = std::min(te->selStart, te->text.size());
+    size_t s1 = std::min(te->selEnd, te->text.size());
+    if (s1 > s0) {
+        te->text.erase(s0, s1 - s0);
+    }
+    te->text.insert(s0, clean);
+    te->selAnchor = te->selStart = te->selEnd = s0 + clean.size();
+    return true;
 }
 
 void TEUpdate(QuickDraw& qd, const TERef& te, const std::string& placeholder) {
@@ -382,41 +710,139 @@ void TEUpdate(QuickDraw& qd, const TERef& te, const std::string& placeholder) {
         isPlaceholder = true;
     }
 
-    size_t cur = std::min(te->selStart, shown.size());
-    if (te->active) {
-        shown.insert(cur, 1, '|');
-    }
-
-    if (isPlaceholder && qd.colorMode()) qd.setForeColor({132, 136, 152});
+    size_t len = te->text.size();
+    size_t sel0 = isPlaceholder ? 0 : std::min(te->selStart, len);
+    size_t sel1 = isPlaceholder ? 0 : std::min(te->selEnd, len);
+    if (sel0 > sel1) std::swap(sel0, sel1);
+    bool hasSel = (sel1 > sel0);
+    size_t caretIdx = teActiveCaret(*te);
+    const RGBColor hiliteBlue = te->active ? RGBColor{176, 210, 255} : RGBColor{212, 222, 238};
 
     if (te->multiline) {
-        int maxW = std::max(16, r.width() - 10);
-        int lh = BitmapFonts::lineHeight(te->txFont) + 1;
-        int tx = r.left + 5;
-        int ty = r.top + BitmapFonts::fontAscent(te->txFont) + 3;
-        for (char ch : shown) {
-            if (ch == '\n') {
-                tx = r.left + 5;
-                ty += lh;
-                continue;
+        if (isPlaceholder) {
+            if (qd.colorMode()) qd.setForeColor({132, 136, 152});
+            int maxW = std::max(16, r.width() - 10);
+            int lh = BitmapFonts::lineHeight(te->txFont) + 1;
+            int tx = r.left + 5;
+            int ty = r.top + BitmapFonts::fontAscent(te->txFont) + 3;
+            for (char ch : shown) {
+                if (ch == '\n') { tx = r.left + 5; ty += lh; continue; }
+                int cw = BitmapFonts::charWidth(te->txFont, static_cast<uint8_t>(ch));
+                if (tx > r.left + 5 && tx + cw > r.left + 5 + maxW) { tx = r.left + 5; ty += lh; }
+                if (ty > r.bottom + lh) break;
+                qd.moveTo(static_cast<int16_t>(tx), static_cast<int16_t>(ty));
+                qd.drawChar(static_cast<uint8_t>(ch));
+                tx += cw;
             }
-            int cw = BitmapFonts::charWidth(te->txFont, static_cast<uint8_t>(ch));
-            if (tx + cw > r.left + 5 + maxW) {
-                tx = r.left + 5;
-                ty += lh;
+        } else {
+            std::vector<TEMultiCharPos> chars;
+            std::vector<TEMultiLineSpan> lines;
+            layoutMultilineTE(*te, chars, lines);
+            int ascent = BitmapFonts::fontAscent(te->txFont);
+
+            // 1. Color-mode soft-blue highlight fill behind selected glyphs
+            std::vector<MacRect> monoInvertRects;
+            if (hasSel) {
+                for (size_t li = 0; li < lines.size(); ++li) {
+                    const auto& ln = lines[li];
+                    if (ln.y > r.bottom) break;
+                    int hx0 = -1, hx1 = -1;
+                    for (const auto& cp : chars) {
+                        if (cp.line != static_cast<int>(li)) continue;
+                        if (cp.idx >= sel0 && cp.idx < sel1) {
+                            if (hx0 < 0) hx0 = cp.x;
+                            hx1 = cp.x + cp.w;
+                        }
+                    }
+                    if (hx0 >= 0 && hx1 > hx0) {
+                        MacRect hr{static_cast<int16_t>(ln.y), static_cast<int16_t>(hx0),
+                                   static_cast<int16_t>(ln.y + ln.h), static_cast<int16_t>(hx1)};
+                        if (qd.colorMode()) qd.fillRectRGB(hr, hiliteBlue);
+                        else monoInvertRects.push_back(hr);
+                    }
+                }
             }
-            if (ty > r.bottom + lh) break;
-            qd.moveTo(static_cast<int16_t>(tx), static_cast<int16_t>(ty));
-            qd.drawChar(static_cast<uint8_t>(ch));
-            tx += cw;
+
+            // 2. Draw text glyphs
+            qd.setForeColor({0, 0, 0});
+            for (const auto& cp : chars) {
+                if (cp.isNewline) continue;
+                if (cp.y > r.bottom) break;
+                uint8_t c = te->passwordMode ? static_cast<uint8_t>('*') : static_cast<uint8_t>(te->text[cp.idx]);
+                qd.moveTo(static_cast<int16_t>(cp.x), static_cast<int16_t>(cp.y + ascent));
+                qd.drawChar(c);
+            }
+
+            // 3. Mono-mode XOR highlight invert
+            if (!qd.colorMode()) {
+                for (const auto& hr : monoInvertRects) qd.invertRect(hr);
+            }
+
+            // 4. Crisp 1px vertical caret only when active and no range selected
+            if (te->active && !hasSel && !lines.empty()) {
+                int cx = r.left + 5;
+                int cy = r.top + 3;
+                int ch = BitmapFonts::lineHeight(te->txFont);
+                bool found = false;
+                for (const auto& cp : chars) {
+                    if (cp.idx == caretIdx) {
+                        cx = cp.x;
+                        cy = cp.y;
+                        ch = cp.h;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    const auto& lastLn = lines.back();
+                    cx = lastLn.endX;
+                    cy = lastLn.y;
+                    ch = lastLn.h;
+                }
+                qd.setForeColor({0, 0, 0});
+                qd.moveTo(static_cast<int16_t>(cx), static_cast<int16_t>(cy));
+                qd.lineTo(static_cast<int16_t>(cx), static_cast<int16_t>(cy + std::max(1, ch - 2)));
+            }
         }
     } else {
-        int maxW = std::max(16, r.width() - 10);
-        while (shown.size() > 1 && BitmapFonts::stringWidth(te->txFont, shown) > maxW) {
-            shown.erase(shown.begin());
-        }
         int textY = r.top + std::max(11, (r.height() + BitmapFonts::fontAscent(te->txFont)) / 2 - 1);
-        qd.drawStringAt(static_cast<int16_t>(r.left + 5), static_cast<int16_t>(textY), shown);
+        int hy0 = std::max<int>(r.top + 2, textY - BitmapFonts::fontAscent(te->txFont) - 1);
+        int hy1 = std::min<int>(r.bottom - 2, hy0 + BitmapFonts::lineHeight(te->txFont) + 2);
+        if (hy1 <= hy0) { hy0 = r.top + 2; hy1 = r.bottom - 2; }
+
+        if (isPlaceholder) {
+            if (qd.colorMode()) qd.setForeColor({132, 136, 152});
+            qd.drawStringAt(static_cast<int16_t>(r.left + 5), static_cast<int16_t>(textY), shown);
+        } else {
+            auto xOff = computeSingleLineXOffsets(*te);
+            updateSingleLineScroll(*te, xOff);
+            int baseX = r.left + 5 - te->scrollX;
+
+            MacRect selRect{0, 0, 0, 0};
+            if (hasSel) {
+                int hx0 = baseX + xOff[sel0];
+                int hx1 = baseX + xOff[sel1];
+                if (hx1 > hx0) {
+                    selRect = {static_cast<int16_t>(hy0), static_cast<int16_t>(hx0),
+                               static_cast<int16_t>(hy1), static_cast<int16_t>(hx1)};
+                    if (qd.colorMode()) qd.fillRectRGB(selRect, hiliteBlue);
+                }
+            }
+
+            qd.setForeColor({0, 0, 0});
+            qd.drawStringAt(static_cast<int16_t>(baseX), static_cast<int16_t>(textY), shown);
+
+            if (hasSel && !qd.colorMode() && !selRect.empty()) {
+                qd.invertRect(selRect);
+            }
+
+            if (te->active && !hasSel) {
+                int cx = baseX + ((caretIdx < xOff.size()) ? xOff[caretIdx] : (xOff.empty() ? 0 : xOff.back()));
+                qd.setForeColor({0, 0, 0});
+                qd.moveTo(static_cast<int16_t>(cx), static_cast<int16_t>(hy0));
+                qd.lineTo(static_cast<int16_t>(cx), static_cast<int16_t>(std::max(hy0, hy1 - 1)));
+            }
+        }
     }
 
     qd.state() = saved;

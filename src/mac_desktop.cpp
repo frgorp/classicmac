@@ -928,7 +928,9 @@ void MacDesktop::reset(bool fastBoot) {
 
     bootPhase_ = fastBoot ? 2 : 0;
     bootTimer_ = 0;
+    shutDownScreen_ = false;
     frameCount_ = 0;
+    dragPatternEditor_ = false;
     listView_ = false;
     finderSortCol_ = FinderSortCol::Name;
     finderSortAsc_ = true;
@@ -1028,12 +1030,28 @@ void MacDesktop::reset(bool fastBoot) {
 
     webUrlInput_ = "about:home";
     webUrlCursor_ = webUrlInput_.size();
+    webUrlSelAnchor_ = webUrlCursor_;
+    webUrlViewStart_ = 0;
     webUrlFocused_ = false;
+    webUrlSelecting_ = false;
+    webUrlClickCount_ = 0;
+    webUrlLastClickFrame_ = 0;
     webFindOpen_ = false;
+    webFindFocused_ = false;
     webFindInput_.clear();
     webFindCursor_ = 0;
+    webFindSelAnchor_ = 0;
+    webFindViewStart_ = 0;
+    webFindSelecting_ = false;
+    webFindClickCount_ = 0;
+    webFindLastClickFrame_ = 0;
     webSelecting_ = false;
     webLastVp_ = MacRect{};
+    webSnapUrl_.clear();
+    webSnapStatus_.clear();
+    webSnapContentH_ = 0;
+    webSnapScrollY_ = 0;
+    webAutoRefreshCount_ = 0;
 
     // Init SimpleText default document
     textDocTitle_ = "Read Me 7.5.5";
@@ -1136,7 +1154,7 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
         case DeskWinKind::FinderTrash:
             return hi ? MacRect{92, 84, 340, 480} : MacRect{78, 56, 286, 404};
         case DeskWinKind::ControlPanel:
-            return hi ? MacRect{72, 120, 328, 444} : MacRect{44, 94, 300, 418};
+            return hi ? MacRect{68, 120, 336, 444} : MacRect{40, 94, 308, 418};
         case DeskWinKind::KeyCaps:
             return hi ? MacRect{110, 180, 286, 540} : MacRect{76, 76, 252, 436};
         case DeskWinKind::AlarmClock:
@@ -1151,6 +1169,14 @@ MacRect MacDesktop::defaultRectForKind(DeskWinKind kind) const {
             int16_t lx = static_cast<int16_t>((sw - 332) / 2);
             int16_t ty = static_cast<int16_t>((sh - 122) / 2);
             return {ty, lx, static_cast<int16_t>(ty + 122), static_cast<int16_t>(lx + 332)};
+        }
+        case DeskWinKind::RestartConfirm:
+        case DeskWinKind::ShutDownConfirm: {
+            int sw = qd_.screenWidth();
+            int sh = qd_.screenHeight();
+            int16_t lx = static_cast<int16_t>((sw - 336) / 2);
+            int16_t ty = static_cast<int16_t>((sh - 118) / 2);
+            return {ty, lx, static_cast<int16_t>(ty + 118), static_cast<int16_t>(lx + 336)};
         }
         case DeskWinKind::AboutMac:
             return hi ? MacRect{90, 240, 338, 624} : MacRect{50, 68, 298, 444};
@@ -1659,7 +1685,8 @@ DeskWindow* MacDesktop::openOrFocusWindow(DeskWinKind kind, const std::string& t
     w.title = title;
     w.rect = rect;
     w.visible = true;
-    w.hasClose = (kind != DeskWinKind::EmptyTrashConfirm && kind != DeskWinKind::StickyCloseConfirm);
+    w.hasClose = (kind != DeskWinKind::EmptyTrashConfirm && kind != DeskWinKind::StickyCloseConfirm &&
+                  kind != DeskWinKind::RestartConfirm && kind != DeskWinKind::ShutDownConfirm);
     w.hasZoom = (kind == DeskWinKind::FinderHD || kind == DeskWinKind::FinderVolume ||
                  kind == DeskWinKind::FinderTrash || kind == DeskWinKind::TeachText ||
                  kind == DeskWinKind::WebBrowser);
@@ -1730,6 +1757,11 @@ void MacDesktop::tick() {
         if (toastTimer_ == 0) dirty_ = true;
     }
 
+    if (shutDownScreen_) {
+        if (dirty_) render();
+        return;
+    }
+
     if (bootPhase_ < 2) {
         bootTimer_++;
         if (bootPhase_ == 0 && bootTimer_ >= 24) {
@@ -1790,23 +1822,56 @@ void MacDesktop::tick() {
         }
     }
 
-    // Poll embedded WebEngine async HTTPS & image fetches, plus WebEngine scrollbar hold-repeat!
-    if (tb_.webEngine().poll()) {
-        if (!webUrlFocused_) webUrlInput_ = tb_.webEngine().currentUrl();
-        dirty_ = true;
-    }
-    if (tb_.webEngine().isHoldingScrollbar() && tb_.webEngine().tickScrollbarHold(16)) {
-        dirty_ = true;
+    // Poll embedded WebEngine live video frames, animated GIFs, requestAnimationFrame,
+    // async HTTPS & image fetches, plus scrollbar hold-repeat even while idle!
+    {
+        auto& web = tb_.webEngine();
+        bool polled = web.poll();
+        bool hasVisibleWeb = false;
+        for (const auto& w : windows_) {
+            if (w.kind == DeskWinKind::WebBrowser && w.visible && !w.shaded) {
+                hasVisibleWeb = true;
+                break;
+            }
+        }
+        bool stateChanged = false;
+        if (hasVisibleWeb) {
+            if (web.currentUrl() != webSnapUrl_ ||
+                web.statusText() != webSnapStatus_ ||
+                web.contentHeight() != webSnapContentH_ ||
+                web.scrollY() != webSnapScrollY_) {
+                stateChanged = true;
+                webSnapUrl_ = web.currentUrl();
+                webSnapStatus_ = web.statusText();
+                webSnapContentH_ = web.contentHeight();
+                webSnapScrollY_ = web.scrollY();
+            }
+        }
+        if (polled || stateChanged) {
+            if (!webUrlFocused_) {
+                webUrlInput_ = web.currentUrl();
+                webUrlCursor_ = webUrlInput_.size();
+                webUrlSelAnchor_ = webUrlCursor_;
+            }
+            if (hasVisibleWeb) {
+                webAutoRefreshCount_++;
+            }
+            dirty_ = true;
+        }
+        if (web.isHoldingScrollbar() && web.tickScrollbarHold(16)) {
+            dirty_ = true;
+        }
     }
 
-    // Only trigger a blink redraw when a text/URL caret is active, and clock redraw once per second!
+    // Only trigger a blink redraw when a text/URL/Find/Chooser caret is active!
     int blinkPhase = static_cast<int>((frameCount_ / 20) & 1);
     if (blinkPhase != lastBlinkPhase_) {
         lastBlinkPhase_ = blinkPhase;
         if (auto* tw = topWindow(); tw && !tw->shaded &&
             (tw->kind == DeskWinKind::TeachText || tw->kind == DeskWinKind::NotePad ||
              tw->kind == DeskWinKind::Stickies || tw->kind == DeskWinKind::FindFile ||
-             (tw->kind == DeskWinKind::WebBrowser && webUrlFocused_))) {
+             (tw->kind == DeskWinKind::Chooser && chooserUserFocused_) ||
+             (tw->kind == DeskWinKind::WebBrowser && (webUrlFocused_ || webFindOpen_)))) {
             dirty_ = true;
         }
     }
@@ -1850,6 +1915,11 @@ void MacDesktop::render() {
     qd_.setOrigin(0, 0);
     qd_.penNormal();
 
+    if (shutDownScreen_) {
+        renderShutDownScreen();
+        return;
+    }
+
     if (bootPhase_ < 2) {
         renderBootScreen();
         return;
@@ -1859,16 +1929,8 @@ void MacDesktop::render() {
         return; // Running 68k/PowerPC application owns the QuickDraw framebuffer!
     }
 
-    // 1. Desktop background pattern
-    int16_t scrW = static_cast<int16_t>(qd_.screenWidth());
-    int16_t scrH = static_cast<int16_t>(qd_.screenHeight());
-    if (qd_.colorMode()) {
-        RGBColor fg, bg;
-        desktopPatternColors(deskPatternIdx_, fg, bg);
-        qd_.fillPatternColor({20, 0, scrH, scrW}, QuickDraw::pattern(deskPatternIdx_), fg, bg);
-    } else {
-        qd_.fillRect({20, 0, scrH, scrW}, QuickDraw::pattern(deskPatternIdx_));
-    }
+    // 1. Desktop background pattern (preset 0..15 or live custom 8x8 pattern!)
+    renderDesktopBackground();
 
     // 2. Desktop icons
     renderDesktopIcons();
@@ -2062,7 +2124,8 @@ std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
         "Finder"
     };
     for (const auto& w : windows_) {
-        if (w.kind == DeskWinKind::EmptyTrashConfirm || w.kind == DeskWinKind::StickyCloseConfirm) continue;
+        if (w.kind == DeskWinKind::EmptyTrashConfirm || w.kind == DeskWinKind::StickyCloseConfirm ||
+            w.kind == DeskWinKind::RestartConfirm || w.kind == DeskWinKind::ShutDownConfirm) continue;
         std::string entry = w.title;
         if (!w.visible) entry += " (hidden)";
         appItems.push_back(entry);
@@ -2072,9 +2135,9 @@ std::vector<MacDesktop::MenuDef> MacDesktop::getMenus() const {
         {apple,     8,  26, {"About This Macintosh...", "-", "MacWeb 7.5 Browser", "Calculator", "Note Pad", "Puzzle", "Stickies", "SimpleText", "-", "Control Panels", "Find File...", "Key Caps", "Alarm Clock", "Scrapbook", "-", "Recent Applications", "Recent Documents", "Chooser"}, false},
         {"File",    36, 36, {"New SimpleText Doc", "New Folder", "New Sticky Note", "Open Selected", "Close Window", "-", "Get Info", "Duplicate", "Make Alias", "Find...", "-", "Launch Bounce (68k)", "Launch QuickDraw (68k)", "Launch MacWeb (PPC)", "Launch Mandelbrot (PPC)"}, false},
         {"Edit",    74, 36, {"Undo", "-", "Cut", "Copy", "Paste", "Clear", "-", "Select All"}, false},
-        {"View",    112, 42, {"by Icon", "by Name", "by Size", "by Kind", "by Label"}, false},
+        {"View",    112, 42, {"by Icon", "by Name", "by Size", "by Kind", "by Label", "-", "Clean Up by Name", "Clean Up Selection"}, false},
         {"Label",   156, 46, {"None", "Essential", "Hot", "In Progress", "Cool", "Personal", "Project 1", "Project 2"}, false},
-        {"Special", 204, 56, {"Clean Up Window", "Clean Up Desktop", "Empty Trash...", "-", "Restart"}, false},
+        {"Special", 204, 56, {"Clean Up Window", "Clean Up Desktop", "Empty Trash...", "-", "Restart...", "Shut Down..."}, false},
         {"?",       sw - 44, 18, {"About Balloon Help...", "-", balloonHelpEnabled_ ? "Hide Balloons" : "Show Balloons", "Finder Shortcuts"}, true},
         {"App",     sw - 25, 23, std::move(appItems), true}
     };
@@ -2545,6 +2608,12 @@ void MacDesktop::renderWindow(const DeskWindow& w, bool active) {
             break;
         case DeskWinKind::StickyCloseConfirm:
             renderStickyCloseConfirm(w);
+            break;
+        case DeskWinKind::RestartConfirm:
+            renderRestartConfirm(w);
+            break;
+        case DeskWinKind::ShutDownConfirm:
+            renderShutDownConfirm(w);
             break;
     }
 
@@ -3223,17 +3292,9 @@ void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
         qd_.frameRect({21, 3, 39, static_cast<int16_t>(vw - 35)});
         qd_.setForeColor({0, 0, 0});
     }
-    qd_.state().txFont = FONT_GENEVA;
-    std::string shownUrl = webUrlInput_;
-    size_t ucur = std::min(webUrlCursor_, shownUrl.size());
-    if (webUrlFocused_ && active && ((frameCount_ / 20) & 1) == 0) {
-        shownUrl.insert(ucur, 1, '|');
-    }
-    int maxChars = std::max(10, (urlBox.width() - 8) / 5);
-    if (static_cast<int>(shownUrl.size()) > maxChars) {
-        shownUrl = shownUrl.substr(shownUrl.size() - static_cast<size_t>(maxChars));
-    }
-    qd_.drawStringAt(8, 33, shownUrl);
+    const_cast<MacDesktop*>(this)->renderSingleLineFieldText(
+        webUrlInput_, webUrlCursor_, webUrlSelAnchor_, webUrlFocused_, active,
+        urlBox, 8, 33, const_cast<MacDesktop*>(this)->webUrlViewStart_);
 
     MacRect goBtn = {22, static_cast<int16_t>(vw - 32), 38, static_cast<int16_t>(vw - 4)};
     if (qd_.colorMode()) qd_.fillRectRGB(goBtn, {204, 218, 244});
@@ -3256,17 +3317,14 @@ void MacDesktop::renderWebBrowser(const DeskWindow& w, bool active) {
         MacRect findBox = {45, 36, 61, static_cast<int16_t>(inputRight)};
         qd_.fillRect(findBox, QuickDraw::PAT_WHITE);
         qd_.frameRect(findBox);
-        if (!webUrlFocused_ && qd_.colorMode()) {
+        if (webFindFocused_ && !webUrlFocused_ && qd_.colorMode()) {
             qd_.setForeColor({44, 92, 196});
             qd_.frameRect({44, 35, 62, static_cast<int16_t>(inputRight + 1)});
             qd_.setForeColor({0, 0, 0});
         }
-        std::string shownQ = webFindInput_;
-        size_t fcur = std::min(webFindCursor_, shownQ.size());
-        if (!webUrlFocused_ && active && ((frameCount_ / 20) & 1) == 0) {
-            shownQ.insert(fcur, 1, '|');
-        }
-        qd_.drawStringAt(40, 56, shownQ);
+        const_cast<MacDesktop*>(this)->renderSingleLineFieldText(
+            webFindInput_, webFindCursor_, webFindSelAnchor_, webFindFocused_ && !webUrlFocused_, active,
+            findBox, 40, 56, const_cast<MacDesktop*>(this)->webFindViewStart_);
 
         // Live match counter ("1/5" or "0/0")
         int mc = web.findMatchCount();
@@ -3399,14 +3457,14 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
     };
 
     if (controlPanelTab_ == 0) {
-        // Tab 0: General Controls (16 Classic System 7.5.5 Desktop Patterns!)
+        // Tab 0: General Controls (16 Classic System 7.5.5 Presets + Live 8x8 Pattern Editor!)
         qd_.state().txFont = FONT_CHICAGO;
-        qd_.drawStringAt(14, 38, "Desktop Pattern:");
+        qd_.drawStringAt(14, 36, "Desktop Pattern Presets:");
         for (int i = 0; i < 16; ++i) {
             int col = i % 8;
             int row = i / 8;
-            MacRect r = {static_cast<int16_t>(44 + row * 28), static_cast<int16_t>(14 + col * 36),
-                         static_cast<int16_t>(66 + row * 28), static_cast<int16_t>(44 + col * 36)};
+            MacRect r = {static_cast<int16_t>(42 + row * 26), static_cast<int16_t>(14 + col * 36),
+                         static_cast<int16_t>(62 + row * 26), static_cast<int16_t>(44 + col * 36)};
             if (qd_.colorMode()) {
                 RGBColor fg, bg;
                 desktopPatternColors(i, fg, bg);
@@ -3415,22 +3473,102 @@ void MacDesktop::renderControlPanel(const DeskWindow& w) {
                 qd_.fillRect(r, QuickDraw::pattern(i));
             }
             qd_.frameRect(r);
-            if (i == deskPatternIdx_) {
+            if (!useCustomDesktopPattern_ && i == deskPatternIdx_) {
                 qd_.frameRect({static_cast<int16_t>(r.top - 2), static_cast<int16_t>(r.left - 2),
                                static_cast<int16_t>(r.bottom + 2), static_cast<int16_t>(r.right + 2)});
             }
         }
-        qd_.moveTo(10, 106); qd_.lineTo(static_cast<int16_t>(width - 12), 106);
-        qd_.drawCheckbox(14, 114, "Color Macintosh (Color QuickDraw)", qd_.colorMode());
-        qd_.drawCheckbox(14, 132, "High-Resolution Desktop (1024x684)", qd_.hiResMode());
-        qd_.drawCheckbox(14, 150, "Show Balloon Help", balloonHelpEnabled_);
+
+        // Live 8x8 Desktop Pattern Editor (authentic Mac OS 7.5.5 pixel grid + preview + FG/BG colors!)
+        qd_.moveTo(10, 96); qd_.lineTo(static_cast<int16_t>(width - 12), 96);
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(14, 110, "Edit 8x8:");
+        qd_.drawStringAt(110, 110, "Preview:");
+        qd_.drawStringAt(196, 110, "Pattern Colors:");
+
+        RGBColor patFg = customPatternPaletteColor(customPatternFgIdx_);
+        RGBColor patBg = customPatternPaletteColor(customPatternBgIdx_);
+
+        // 8x8 clickable/draggable magnified pixel grid at (14, 116) size 80x80 (10x10 cells)
+        MacRect gridFrame = {115, 13, 197, 95};
+        qd_.frameRect(gridFrame);
+        for (int r = 0; r < 8; ++r) {
+            for (int c = 0; c < 8; ++c) {
+                bool bit = (customDesktopPattern_[static_cast<size_t>(r)] & (0x80u >> c)) != 0;
+                MacRect cell = {static_cast<int16_t>(116 + r * 10), static_cast<int16_t>(14 + c * 10),
+                                static_cast<int16_t>(126 + r * 10), static_cast<int16_t>(24 + c * 10)};
+                if (qd_.colorMode()) {
+                    qd_.fillRectRGB(cell, bit ? patFg : patBg);
+                    qd_.setForeColor({170, 174, 188});
+                    qd_.frameRect(cell);
+                    qd_.setForeColor({0, 0, 0});
+                } else {
+                    qd_.fillRect(cell, bit ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+                    qd_.frameRect(cell);
+                }
+            }
+        }
+
+        // Live tiled desktop preview swatch (110..182, 116..176) + Invert / Clear mini buttons
+        MacRect prevR = {116, 110, 176, 182};
+        if (qd_.colorMode()) qd_.fillPatternColor(prevR, customDesktopPattern_, patFg, patBg);
+        else qd_.fillRect(prevR, customDesktopPattern_);
+        qd_.frameRect(prevR);
+        if (useCustomDesktopPattern_) {
+            qd_.frameRect({114, 108, 178, 184});
+        }
+        auto drawMiniBtn = [&](int x0, int y0, int x1, int y1, const char* lbl) {
+            MacRect br = {static_cast<int16_t>(y0), static_cast<int16_t>(x0),
+                          static_cast<int16_t>(y1), static_cast<int16_t>(x1)};
+            if (qd_.colorMode()) qd_.fillRectRGB(br, {244, 244, 250});
+            else qd_.fillRect(br, QuickDraw::PAT_WHITE);
+            qd_.frameRect(br);
+            qd_.state().txFont = FONT_GENEVA;
+            qd_.drawCenteredString(br, lbl);
+        };
+        drawMiniBtn(110, 180, 145, 196, "Inv");
+        drawMiniBtn(147, 180, 182, 196, "Clr");
+
+        // FG & BG 8-color swatches (x = 196..312)
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(196, 128, "FG:");
+        for (int i = 0; i < 8; ++i) {
+            MacRect sw = {118, static_cast<int16_t>(216 + i * 12), 130, static_cast<int16_t>(227 + i * 12)};
+            if (qd_.colorMode()) qd_.fillRectRGB(sw, customPatternPaletteColor(i));
+            else qd_.fillRect(sw, (i == customPatternFgIdx_) ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+            qd_.frameRect(sw);
+            if (i == customPatternFgIdx_) {
+                qd_.frameRect({static_cast<int16_t>(sw.top - 1), static_cast<int16_t>(sw.left - 1),
+                               static_cast<int16_t>(sw.bottom + 1), static_cast<int16_t>(sw.right + 1)});
+            }
+        }
+        qd_.drawStringAt(196, 148, "BG:");
+        for (int i = 0; i < 8; ++i) {
+            MacRect sw = {138, static_cast<int16_t>(216 + i * 12), 150, static_cast<int16_t>(227 + i * 12)};
+            if (qd_.colorMode()) qd_.fillRectRGB(sw, customPatternPaletteColor(i));
+            else qd_.fillRect(sw, (i == customPatternBgIdx_) ? QuickDraw::PAT_BLACK : QuickDraw::PAT_WHITE);
+            qd_.frameRect(sw);
+            if (i == customPatternBgIdx_) {
+                qd_.frameRect({static_cast<int16_t>(sw.top - 1), static_cast<int16_t>(sw.left - 1),
+                               static_cast<int16_t>(sw.bottom + 1), static_cast<int16_t>(sw.right + 1)});
+            }
+        }
+        qd_.state().txFont = FONT_MONACO;
+        qd_.drawStringAt(196, 170, customDesktopPatternHex());
+        qd_.state().txFont = FONT_GENEVA;
+        qd_.drawStringAt(196, 188, useCustomDesktopPattern_ ? "Active: Custom 8x8" : ("Preset #" + std::to_string(deskPatternIdx_ + 1)));
+
+        qd_.moveTo(10, 204); qd_.lineTo(static_cast<int16_t>(width - 12), 204);
+        qd_.drawCheckbox(14, 212, "Color Macintosh", qd_.colorMode());
+        qd_.drawCheckbox(156, 212, "HiRes 1024x684", qd_.hiResMode());
+        qd_.drawCheckbox(14, 230, "Show Balloon Help", balloonHelpEnabled_);
 
         qd_.state().txFont = FONT_GENEVA;
         char dispInfo[96];
         std::snprintf(dispInfo, sizeof(dispInfo), "System 7.5.5  |  %d x %d %s  |  8 MB RAM",
                       qd_.screenWidth(), qd_.screenHeight(),
                       qd_.colorMode() ? "Color" : "Mono");
-        qd_.drawStringAt(14, 184, dispInfo);
+        qd_.drawStringAt(14, 258, dispInfo);
     } else if (controlPanelTab_ == 1) {
         // Tab 1: Monitors & Sound
         qd_.state().txFont = FONT_CHICAGO;
@@ -4338,6 +4476,114 @@ void MacDesktop::renderStickyCloseConfirm(const DeskWindow& w) {
                     static_cast<int16_t>(height - 12), static_cast<int16_t>(width - 14)}, "Cancel", true);
 }
 
+void MacDesktop::renderRestartConfirm(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {242, 242, 248});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    drawTintedColorIcon32(qd_, colorArtHardDisk(), iconHardDisk(), 16, 18, false, 0);
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(60, 30, "Are you sure you want to restart");
+    qd_.drawStringAt(60, 46, "your Macintosh?");
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(60, 64, "All open Desk Accessories will close cleanly.");
+
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 190),
+                    static_cast<int16_t>(height - 12), static_cast<int16_t>(width - 110)}, "Cancel", false);
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 98),
+                    static_cast<int16_t>(height - 12), static_cast<int16_t>(width - 14)}, "Restart", true);
+}
+
+void MacDesktop::renderShutDownConfirm(const DeskWindow& w) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    qd_.penNormal();
+    if (qd_.colorMode()) qd_.fillRectRGB({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, {242, 242, 248});
+    else qd_.fillRect({0, 0, static_cast<int16_t>(height), static_cast<int16_t>(width)}, QuickDraw::PAT_WHITE);
+
+    drawTintedColorIcon32(qd_, colorArtHardDisk(), iconHardDisk(), 16, 18, false, 0);
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.drawStringAt(60, 30, "Are you sure you want to shut down");
+    qd_.drawStringAt(60, 46, "your Macintosh now?");
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(60, 64, "You can restart at any time from the Shut Down screen.");
+
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 200),
+                    static_cast<int16_t>(height - 12), static_cast<int16_t>(width - 120)}, "Cancel", false);
+    qd_.drawButton({static_cast<int16_t>(height - 34), static_cast<int16_t>(width - 108),
+                    static_cast<int16_t>(height - 12), static_cast<int16_t>(width - 14)}, "Shut Down", true);
+}
+
+void MacDesktop::renderDesktopBackground() {
+    int16_t scrW = static_cast<int16_t>(qd_.screenWidth());
+    int16_t scrH = static_cast<int16_t>(qd_.screenHeight());
+    int16_t topY = shutDownScreen_ ? 0 : 20;
+    const Pattern& pat = useCustomDesktopPattern_ ? customDesktopPattern_ : QuickDraw::pattern(deskPatternIdx_);
+    if (qd_.colorMode()) {
+        RGBColor fg{}, bg{};
+        if (useCustomDesktopPattern_) {
+            fg = customPatternPaletteColor(customPatternFgIdx_);
+            bg = customPatternPaletteColor(customPatternBgIdx_);
+        } else {
+            desktopPatternColors(deskPatternIdx_, fg, bg);
+        }
+        qd_.fillPatternColor({topY, 0, scrH, scrW}, pat, fg, bg);
+    } else {
+        qd_.fillRect({topY, 0, scrH, scrW}, pat);
+    }
+}
+
+void MacDesktop::renderShutDownScreen() {
+    renderDesktopBackground();
+
+    int sw = qd_.screenWidth();
+    int sh = qd_.screenHeight();
+    int bw = 356, bh = 136;
+    int bx = (sw - bw) / 2;
+    int by = (sh - bh) / 2;
+    MacRect outer = {static_cast<int16_t>(by), static_cast<int16_t>(bx),
+                     static_cast<int16_t>(by + bh), static_cast<int16_t>(bx + bw)};
+
+    // Authentic Mac OS 7.5.5 double-framed Shut Down alert box
+    qd_.fillRect({static_cast<int16_t>(outer.top + 3), outer.right,
+                  static_cast<int16_t>(outer.bottom + 3), static_cast<int16_t>(outer.right + 3)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect({outer.bottom, static_cast<int16_t>(outer.left + 3),
+                  static_cast<int16_t>(outer.bottom + 3), static_cast<int16_t>(outer.right + 3)}, QuickDraw::PAT_BLACK);
+    qd_.fillRect(outer, QuickDraw::PAT_WHITE);
+    qd_.frameRect(outer);
+    qd_.frameRect({static_cast<int16_t>(outer.top + 3), static_cast<int16_t>(outer.left + 3),
+                   static_cast<int16_t>(outer.bottom - 3), static_cast<int16_t>(outer.right - 3)});
+
+    // Mini classic Macintosh computer silhouette on the left
+    MacRect macCase = {static_cast<int16_t>(by + 24), static_cast<int16_t>(bx + 22),
+                       static_cast<int16_t>(by + 74), static_cast<int16_t>(bx + 62)};
+    if (qd_.colorMode()) qd_.fillRectRGB(macCase, {226, 224, 214});
+    else qd_.fillRect(macCase, QuickDraw::PAT_WHITE);
+    qd_.frameRoundRect(macCase, 6, 6);
+    MacRect macScr = {static_cast<int16_t>(by + 30), static_cast<int16_t>(bx + 28),
+                      static_cast<int16_t>(by + 54), static_cast<int16_t>(bx + 56)};
+    if (qd_.colorMode()) qd_.fillRectRGB(macScr, {62, 68, 82});
+    else qd_.fillRect(macScr, QuickDraw::PAT_BLACK);
+    qd_.moveTo(static_cast<int16_t>(bx + 36), static_cast<int16_t>(by + 64));
+    qd_.lineTo(static_cast<int16_t>(bx + 52), static_cast<int16_t>(by + 64));
+
+    qd_.state().txFont = FONT_CHICAGO;
+    qd_.state().txMode = srcOr;
+    qd_.drawStringAt(static_cast<int16_t>(bx + 76), static_cast<int16_t>(by + 42), "It is now safe to switch off");
+    qd_.drawStringAt(static_cast<int16_t>(bx + 76), static_cast<int16_t>(by + 58), "your Macintosh.");
+
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.drawStringAt(static_cast<int16_t>(bx + 76), static_cast<int16_t>(by + 78), "Click Restart or press Return to start up again.");
+
+    MacRect rBtn = {static_cast<int16_t>(by + bh - 38), static_cast<int16_t>(bx + (bw - 96) / 2),
+                    static_cast<int16_t>(by + bh - 16), static_cast<int16_t>(bx + (bw + 96) / 2)};
+    qd_.drawButton(rBtn, "Restart", true);
+
+    qd_.drawDesktopCorners();
+}
+
 void MacDesktop::renderWindowDragOutline() {
     qd_.resetClip();
     qd_.setOrigin(0, 0);
@@ -4666,6 +4912,10 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
             FinderSortCol col = static_cast<FinderSortCol>(itemIdx - 1);
             if (wasList && finderSortCol_ == col) finderSortAsc_ = !finderSortAsc_;
             else { finderSortCol_ = col; finderSortAsc_ = true; }
+        } else if (itemIdx == 6) { // Clean Up by Name
+            cleanUpActiveFinderByName();
+        } else if (itemIdx == 7) { // Clean Up Selection
+            cleanUpActiveFinderSelection();
         }
         for (auto& w : windows_) {
             if (w.kind == DeskWinKind::FinderHD || w.kind == DeskWinKind::FinderVolume ||
@@ -4693,8 +4943,10 @@ void MacDesktop::executeMenuAction(int menuIdx, int itemIdx) {
             showToast("Desktop cleaned up.");
         } else if (itemIdx == 2) { // Empty Trash...
             requestEmptyTrash();
-        } else if (itemIdx == 4) { // Restart
-            reset(false);
+        } else if (itemIdx == 4) { // Restart...
+            openOrFocusWindow(DeskWinKind::RestartConfirm, "Restart", defaultRectForKind(DeskWinKind::RestartConfirm));
+        } else if (itemIdx == 5) { // Shut Down...
+            openOrFocusWindow(DeskWinKind::ShutDownConfirm, "Shut Down", defaultRectForKind(DeskWinKind::ShutDownConfirm));
         }
     } else if (menuIdx == 6) { // Balloon Help (?) Menu
         if (itemIdx == 0) {
@@ -5305,6 +5557,20 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
     mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
     mouseDown_ = true;
 
+    if (shutDownScreen_) {
+        int sw = qd_.screenWidth();
+        int sh = qd_.screenHeight();
+        int bw = 356, bh = 136;
+        int bx = (sw - bw) / 2;
+        int by = (sh - bh) / 2;
+        MacRect rBtn = {static_cast<int16_t>(by + bh - 40), static_cast<int16_t>(bx + (bw - 98) / 2),
+                        static_cast<int16_t>(by + bh - 14), static_cast<int16_t>(bx + (bw + 98) / 2)};
+        if (rBtn.contains(x, y)) {
+            performRestartWithChime();
+        }
+        return;
+    }
+
     if (bootPhase_ < 2) {
         bootPhase_ = 2; // Instant skip boot on click!
         render();
@@ -5543,7 +5809,7 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
                 handleStickiesClick(*fw, lx, ly, shift, doubleClick);
                 break;
             case DeskWinKind::WebBrowser:
-                handleWebBrowserClick(*fw, lx, ly, doubleClick);
+                handleWebBrowserClick(*fw, lx, ly, shift, doubleClick);
                 break;
             case DeskWinKind::ControlPanel:
                 handleControlPanelClick(*fw, lx, ly);
@@ -5574,6 +5840,12 @@ void MacDesktop::onMouseDown(int x, int y, bool shift, bool cmd, bool doubleClic
                 break;
             case DeskWinKind::StickyCloseConfirm:
                 handleStickyCloseConfirmClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::RestartConfirm:
+                handleRestartConfirmClick(*fw, lx, ly);
+                break;
+            case DeskWinKind::ShutDownConfirm:
+                handleShutDownConfirmClick(*fw, lx, ly);
                 break;
         }
         render();
@@ -5693,6 +5965,24 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
         return;
     }
 
+    if (dragPatternEditor_ && buttonDown) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::ControlPanel && controlPanelTab_ == 0) {
+            int lx = x - tw->rect.left;
+            int ly = y - tw->rect.top;
+            if (lx >= 14 && lx < 94 && ly >= 116 && ly < 196) {
+                int col = (lx - 14) / 10;
+                int row = (ly - 116) / 10;
+                uint8_t mask = static_cast<uint8_t>(0x80u >> col);
+                if (dragPatternDrawBit_) customDesktopPattern_[static_cast<size_t>(row)] |= mask;
+                else customDesktopPattern_[static_cast<size_t>(row)] &= static_cast<uint8_t>(~mask);
+                useCustomDesktopPattern_ = true;
+                mem_.writeBytes(lm::DeskPattern, customDesktopPattern_.data(), 8);
+                render();
+            }
+        }
+        return;
+    }
+
     if (resizeWinId_ >= 0 && buttonDown) {
         if (auto* w = findWindowById(resizeWinId_)) {
             int minW = 180, minH = 120;
@@ -5757,6 +6047,30 @@ void MacDesktop::onMouseMove(int x, int y, bool buttonDown) {
             dragOutlineRect_ = {static_cast<int16_t>(ny), static_cast<int16_t>(nx),
                                 static_cast<int16_t>(ny + wh), static_cast<int16_t>(nx + ww)};
             render();
+        }
+        return;
+    }
+
+    if (webUrlSelecting_ && buttonDown) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
+            int lx = x - tw->rect.left;
+            size_t nc = hitTestSingleLineField(webUrlInput_, lx, 8, webUrlViewStart_);
+            if (nc != webUrlCursor_) {
+                webUrlCursor_ = nc;
+                render();
+            }
+        }
+        return;
+    }
+
+    if (webFindSelecting_ && buttonDown) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded && webFindOpen_) {
+            int lx = x - tw->rect.left;
+            size_t nc = hitTestSingleLineField(webFindInput_, lx, 40, webFindViewStart_);
+            if (nc != webFindCursor_) {
+                webFindCursor_ = nc;
+                render();
+            }
         }
         return;
     }
@@ -5916,6 +6230,8 @@ void MacDesktop::onMouseUp(int x, int y) {
         webSelecting_ = false;
         needRedraw = true;
     }
+    webUrlSelecting_ = false;
+    webFindSelecting_ = false;
     textSelecting_ = false;
     stickySelecting_ = false;
     noteSelecting_ = false;
@@ -5981,6 +6297,7 @@ void MacDesktop::onMouseUp(int x, int y) {
     dragIconIdx_ = -1;
     dragIconOutlineActive_ = false;
     dragAlertVolSlider_ = false;
+    dragPatternEditor_ = false;
     dragScrollWinId_ = -1;
     dragScrollGrabY_ = 0;
     holdScrollWinId_ = -1;
@@ -6011,6 +6328,13 @@ void MacDesktop::onMouseWheel(int deltaY) {
 }
 
 void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool cmd) {
+    if (shutDownScreen_) {
+        if (ascii == '\r' || ascii == '\n' || ascii == ' ') {
+            performRestartWithChime();
+        }
+        return;
+    }
+
     if (bootPhase_ < 2) {
         bootPhase_ = 2;
         render();
@@ -6062,8 +6386,10 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
     if (cmd && (ascii == 'f' || ascii == 'F')) {
         if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
             webFindOpen_ = true;
+            webFindFocused_ = true;
             webUrlFocused_ = false;
             tb_.webEngine().blurFocusedInput();
+            webFindSelAnchor_ = 0;
             webFindCursor_ = webFindInput_.size();
             if (!webFindInput_.empty()) tb_.webEngine().findInPage(webFindInput_);
             render();
@@ -6077,6 +6403,17 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
             if (shift) tb_.webEngine().findPrev();
             else tb_.webEngine().findNext();
+            render();
+            return;
+        }
+    }
+    if (cmd && (ascii == 'l' || ascii == 'L')) {
+        if (auto* tw = topWindow(); tw && tw->kind == DeskWinKind::WebBrowser && !tw->shaded) {
+            webFindFocused_ = false;
+            tb_.webEngine().blurFocusedInput();
+            webUrlFocused_ = true;
+            webUrlSelAnchor_ = 0;
+            webUrlCursor_ = webUrlInput_.size();
             render();
             return;
         }
@@ -6129,7 +6466,19 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
                 render();
                 return;
             }
-            if (tw->kind == DeskWinKind::WebBrowser && !webUrlFocused_ && !tb_.webEngine().hasFocusedInput()) {
+            if (tw->kind == DeskWinKind::WebBrowser && webUrlFocused_) {
+                webUrlSelAnchor_ = 0;
+                webUrlCursor_ = webUrlInput_.size();
+                render();
+                return;
+            }
+            if (tw->kind == DeskWinKind::WebBrowser && webFindOpen_ && webFindFocused_) {
+                webFindSelAnchor_ = 0;
+                webFindCursor_ = webFindInput_.size();
+                render();
+                return;
+            }
+            if (tw->kind == DeskWinKind::WebBrowser && !webUrlFocused_) {
                 tb_.webEngine().selectAllText();
                 render();
                 return;
@@ -6301,6 +6650,20 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
             pendingCloseStickyWinId_ = -1;
             closeWindow(tw->id);
         }
+    } else if (tw->kind == DeskWinKind::RestartConfirm) {
+        if (ascii == '\r' || ascii == '\n') {
+            performRestartWithChime();
+            return;
+        } else if (ascii == 27) {
+            closeWindow(tw->id);
+        }
+    } else if (tw->kind == DeskWinKind::ShutDownConfirm) {
+        if (ascii == '\r' || ascii == '\n') {
+            performShutDown();
+            return;
+        } else if (ascii == 27) {
+            closeWindow(tw->id);
+        }
     } else if (tw->kind == DeskWinKind::KeyCaps) {
         if (ascii == 27) {
             closeWindow(tw->id);
@@ -6425,73 +6788,101 @@ void MacDesktop::onKeyDown(uint8_t ascii, uint8_t macKeyCode, bool shift, bool c
         else if (ascii == 27) closeWindow(tw->id);
     } else if (tw->kind == DeskWinKind::WebBrowser) {
         int pageStep = std::max(40, tw->rect.height() - 16 - (webFindOpen_ ? 92 : 70));
-        if (webFindOpen_ && !webUrlFocused_) {
-            webFindCursor_ = std::min(webFindCursor_, webFindInput_.size());
+        auto editSingleLineField = [&](std::string& field, size_t& cursor, size_t& anchor, size_t maxLen) -> bool {
+            cursor = std::min(cursor, field.size());
+            anchor = std::min(anchor, field.size());
+            auto eraseSel = [&]() -> bool {
+                if (anchor == cursor) return false;
+                size_t lo = std::min(anchor, cursor);
+                size_t hi = std::max(anchor, cursor);
+                field.erase(lo, hi - lo);
+                cursor = anchor = lo;
+                return true;
+            };
+            if (ascii == 8) {
+                if (!eraseSel() && cursor > 0 && !field.empty()) {
+                    field.erase(cursor - 1, 1);
+                    cursor--;
+                    anchor = cursor;
+                }
+                return true;
+            }
+            if (ascii == 127) {
+                if (!eraseSel() && cursor < field.size()) {
+                    field.erase(cursor, 1);
+                    anchor = cursor;
+                }
+                return true;
+            }
+            if (ascii == 28) { // Left
+                if (!shift && anchor != cursor) cursor = std::min(anchor, cursor);
+                else if (cursor > 0) cursor--;
+                if (!shift) anchor = cursor;
+                return false;
+            }
+            if (ascii == 29) { // Right
+                if (!shift && anchor != cursor) cursor = std::max(anchor, cursor);
+                else if (cursor < field.size()) cursor++;
+                if (!shift) anchor = cursor;
+                return false;
+            }
+            if (ascii == 1) { // Home
+                cursor = 0;
+                if (!shift) anchor = cursor;
+                return false;
+            }
+            if (ascii == 4) { // End
+                cursor = field.size();
+                if (!shift) anchor = cursor;
+                return false;
+            }
+            if (!cmd && ascii >= 32 && ascii < 127 && field.size() < maxLen) {
+                eraseSel();
+                field.insert(cursor, 1, static_cast<char>(ascii));
+                cursor++;
+                anchor = cursor;
+                return true;
+            }
+            return false;
+        };
+
+        if (webFindOpen_ && webFindFocused_ && !webUrlFocused_) {
             if (ascii == 27) {
                 webFindOpen_ = false;
+                webFindFocused_ = false;
                 tb_.webEngine().clearFind();
             } else if (ascii == '\r' || ascii == '\n') {
                 if (shift) tb_.webEngine().findPrev();
                 else tb_.webEngine().findNext();
-            } else if (ascii == 8) {
-                if (webFindCursor_ > 0 && !webFindInput_.empty()) {
-                    webFindInput_.erase(webFindCursor_ - 1, 1);
-                    webFindCursor_--;
-                    tb_.webEngine().findInPage(webFindInput_);
-                }
-            } else if (ascii == 127) {
-                if (webFindCursor_ < webFindInput_.size()) {
-                    webFindInput_.erase(webFindCursor_, 1);
-                    tb_.webEngine().findInPage(webFindInput_);
-                }
-            } else if (ascii == 28) {
-                if (webFindCursor_ > 0) webFindCursor_--;
-            } else if (ascii == 29) {
-                if (webFindCursor_ < webFindInput_.size()) webFindCursor_++;
-            } else if (!cmd && ascii >= 32 && ascii < 127 && webFindInput_.size() < 64) {
-                webFindInput_.insert(webFindCursor_, 1, static_cast<char>(ascii));
-                webFindCursor_++;
+            } else if (editSingleLineField(webFindInput_, webFindCursor_, webFindSelAnchor_, 64)) {
                 tb_.webEngine().findInPage(webFindInput_);
             }
-        } else if (!webUrlFocused_ && tb_.webEngine().hasFocusedInput()) {
-            if (ascii == 11) { tb_.webEngine().scrollBy(-pageStep); }
-            else if (ascii == 12) { tb_.webEngine().scrollBy(pageStep); }
-            else if (tb_.webEngine().handleKeyDown(ascii, shift, cmd)) {
-                webUrlInput_ = tb_.webEngine().currentUrl();
-            }
-        } else if (ascii == 30) { tb_.webEngine().scrollBy(-36); }
-        else if (ascii == 31) { tb_.webEngine().scrollBy(36); }
-        else if (ascii == 11) { tb_.webEngine().scrollBy(-pageStep); }
-        else if (ascii == 12) { tb_.webEngine().scrollBy(pageStep); }
-        else if (webUrlFocused_) {
-            webUrlCursor_ = std::min(webUrlCursor_, webUrlInput_.size());
-            if (ascii == 8) {
-                if (webUrlCursor_ > 0 && !webUrlInput_.empty()) {
-                    webUrlInput_.erase(webUrlCursor_ - 1, 1);
-                    webUrlCursor_--;
-                }
-            } else if (ascii == 127) {
-                if (webUrlCursor_ < webUrlInput_.size()) webUrlInput_.erase(webUrlCursor_, 1);
-            } else if (ascii == 28) {
-                if (webUrlCursor_ > 0) webUrlCursor_--;
-            } else if (ascii == 29) {
-                if (webUrlCursor_ < webUrlInput_.size()) webUrlCursor_++;
-            } else if (ascii == 1) {
-                webUrlCursor_ = 0;
-            } else if (ascii == 4) {
-                webUrlCursor_ = webUrlInput_.size();
-            } else if (ascii == '\r' || ascii == '\n') {
+        } else if (webUrlFocused_) {
+            if (ascii == '\r' || ascii == '\n') {
                 webUrlFocused_ = false;
+                webUrlSelAnchor_ = webUrlCursor_;
                 tb_.webEngine().navigate(webUrlInput_);
             } else if (ascii == 27) {
                 webUrlFocused_ = false;
                 webUrlInput_ = tb_.webEngine().currentUrl();
                 webUrlCursor_ = webUrlInput_.size();
-            } else if (ascii >= 32 && ascii < 127) {
-                webUrlInput_.insert(webUrlCursor_, 1, static_cast<char>(ascii));
-                webUrlCursor_++;
+                webUrlSelAnchor_ = webUrlCursor_;
+            } else {
+                editSingleLineField(webUrlInput_, webUrlCursor_, webUrlSelAnchor_, 512);
             }
-        } else {
+        } else if (tb_.webEngine().hasFocusedInput()) {
+            if (ascii == 11) { tb_.webEngine().scrollBy(-pageStep); }
+            else if (ascii == 12) { tb_.webEngine().scrollBy(pageStep); }
+            else if (tb_.webEngine().handleKeyDown(ascii, shift, cmd)) {
+                webUrlInput_ = tb_.webEngine().currentUrl();
+                webUrlCursor_ = webUrlInput_.size();
+                webUrlSelAnchor_ = webUrlCursor_;
+            }
+        } else if (ascii == 30) { tb_.webEngine().scrollBy(-36); }
+        else if (ascii == 31) { tb_.webEngine().scrollBy(36); }
+        else if (ascii == 11) { tb_.webEngine().scrollBy(-pageStep); }
+        else if (ascii == 12) { tb_.webEngine().scrollBy(pageStep); }
+        else {
             if (ascii == ' ') tb_.webEngine().scrollBy(shift ? -pageStep : pageStep);
             else if (ascii == 1) tb_.webEngine().scrollTo(0);
             else if (ascii == 4) tb_.webEngine().scrollTo(tb_.webEngine().contentHeight());
@@ -6661,10 +7052,19 @@ bool MacDesktop::copyToHostClipboard() {
             copied = calcDisplay_;
             break;
         case DeskWinKind::WebBrowser:
-            if (webUrlFocused_) copied = webUrlInput_;
-            else if (tb_.webEngine().hasFocusedInput()) copied = tb_.webEngine().copyFocusedInput();
-            else if (tb_.webEngine().hasTextSelection()) copied = tb_.webEngine().selectedText();
-            else copied = tb_.webEngine().currentUrl();
+            if (webUrlFocused_) {
+                std::string sel = selectedWebUrlText();
+                copied = sel.empty() ? webUrlInput_ : sel;
+            } else if (webFindOpen_ && webFindFocused_) {
+                std::string sel = selectedWebFindText();
+                copied = sel.empty() ? webFindInput_ : sel;
+            } else if (tb_.webEngine().hasFocusedInput()) {
+                copied = tb_.webEngine().copyFocusedInput();
+            } else if (tb_.webEngine().hasTextSelection()) {
+                copied = tb_.webEngine().selectedText();
+            } else {
+                copied = tb_.webEngine().currentUrl();
+            }
             break;
         default:
             return false;
@@ -6731,9 +7131,10 @@ bool MacDesktop::cutToHostClipboard() {
             break;
         case DeskWinKind::WebBrowser:
             if (webUrlFocused_) {
-                cut = webUrlInput_;
-                webUrlInput_.clear();
-                webUrlCursor_ = 0;
+                cut = cutSelectedOrAll(webUrlInput_, webUrlSelAnchor_, webUrlCursor_);
+            } else if (webFindOpen_ && webFindFocused_) {
+                cut = cutSelectedOrAll(webFindInput_, webFindSelAnchor_, webFindCursor_);
+                tb_.webEngine().findInPage(webFindInput_);
             } else if (tb_.webEngine().hasFocusedInput()) {
                 cut = tb_.webEngine().cutFocusedInput();
             }
@@ -6849,9 +7250,15 @@ bool MacDesktop::pasteFromHostClipboard() {
         if (webUrlFocused_) {
             std::string clean = sanitizeClipboardText(raw, false);
             if (clean.empty()) return false;
-            webUrlCursor_ = std::min(webUrlCursor_, webUrlInput_.size());
-            webUrlInput_.insert(webUrlCursor_, clean);
-            webUrlCursor_ += clean.size();
+            replaceSelection(webUrlInput_, webUrlSelAnchor_, webUrlCursor_, clean);
+            dirty_ = true;
+            return true;
+        }
+        if (webFindOpen_ && webFindFocused_) {
+            std::string clean = sanitizeClipboardText(raw, false);
+            if (clean.empty()) return false;
+            replaceSelection(webFindInput_, webFindSelAnchor_, webFindCursor_, clean);
+            tb_.webEngine().findInPage(webFindInput_);
             dirty_ = true;
             return true;
         }
@@ -7340,7 +7747,7 @@ void MacDesktop::handleStickiesClick(const DeskWindow& w, int lx, int ly, bool s
     }
 }
 
-void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool dbl) {
+void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool shift, bool dbl) {
     int vw = w.rect.width() - 16;
     int vh = w.rect.height() - 16;
     auto& web = tb_.webEngine();
@@ -7348,31 +7755,58 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool
     // Row 1 buttons: <, >, Reload, Home, MacRepo, JS Test, JS:On/Off, Up, Dn
     if (ly >= 2 && ly <= 20) {
         webUrlFocused_ = false;
-        if (lx >= 4 && lx <= 20) { web.goBack(); webUrlInput_ = web.currentUrl(); }
-        else if (lx >= 22 && lx <= 38) { web.goForward(); webUrlInput_ = web.currentUrl(); }
+        webFindFocused_ = false;
+        if (lx >= 4 && lx <= 20) { web.goBack(); webUrlInput_ = web.currentUrl(); webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size(); }
+        else if (lx >= 22 && lx <= 38) { web.goForward(); webUrlInput_ = web.currentUrl(); webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size(); }
         else if (lx >= 41 && lx <= 81) {
             web.reload();
             webUrlInput_ = web.currentUrl();
+            webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
             showToast("Reloading " + webUrlInput_);
         }
-        else if (lx >= 84 && lx <= 116) { web.goHome(); webUrlInput_ = web.currentUrl(); }
-        else if (lx >= 119 && lx <= 165) { web.navigate("https://www.macintoshrepository.org/"); webUrlInput_ = web.currentUrl(); }
-        else if (lx >= 168 && lx <= 208) { web.navigate("about:jstest"); webUrlInput_ = web.currentUrl(); }
+        else if (lx >= 84 && lx <= 116) { web.goHome(); webUrlInput_ = web.currentUrl(); webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size(); }
+        else if (lx >= 119 && lx <= 165) { web.navigate("https://www.macintoshrepository.org/"); webUrlInput_ = web.currentUrl(); webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size(); }
+        else if (lx >= 168 && lx <= 208) { web.navigate("about:jstest"); webUrlInput_ = web.currentUrl(); webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size(); }
         else if (lx >= 211 && lx <= 247) { web.setJsEnabled(!web.jsEnabled()); web.reload(); }
         else if (lx >= vw - 54 && lx <= vw - 30) { web.scrollBy(-64); }
         else if (lx >= vw - 28 && lx <= vw - 4)  { web.scrollBy(64); }
         return;
     }
 
-    // Row 2 URL box / Go button
+    // Row 2 URL box / Go button (full click-drag, double-click word select, triple-click select-all!)
     if (ly >= 22 && ly <= 39) {
+        webFindFocused_ = false;
         if (lx >= vw - 32 && lx <= vw - 4) {
             webUrlFocused_ = false;
+            webUrlSelecting_ = false;
+            webUrlSelAnchor_ = webUrlCursor_;
             web.navigate(webUrlInput_);
         } else {
             web.blurFocusedInput();
             webUrlFocused_ = true;
-            webUrlCursor_ = webUrlInput_.size();
+            if (dbl) {
+                webUrlClickCount_ = 2;
+            } else if (webUrlClickCount_ >= 2 && (frameCount_ - webUrlLastClickFrame_) <= 25) {
+                webUrlClickCount_ = 3;
+            } else {
+                webUrlClickCount_ = 1;
+            }
+            webUrlLastClickFrame_ = frameCount_;
+
+            size_t hit = hitTestSingleLineField(webUrlInput_, lx, 8, webUrlViewStart_);
+            if (webUrlClickCount_ >= 3) {
+                webUrlSelAnchor_ = 0;
+                webUrlCursor_ = webUrlInput_.size();
+                webUrlSelecting_ = false;
+                webUrlClickCount_ = 0;
+            } else if (dbl) {
+                selectWordAtPos(webUrlInput_, hit, webUrlSelAnchor_, webUrlCursor_);
+                webUrlSelecting_ = false;
+            } else {
+                webUrlCursor_ = hit;
+                if (!shift) webUrlSelAnchor_ = hit;
+                webUrlSelecting_ = true;
+            }
         }
         return;
     }
@@ -7383,22 +7817,49 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool
         vpTop = 65;
         if (ly >= 42 && ly <= 64) {
             webUrlFocused_ = false;
+            webFindFocused_ = true;
             if (lx >= vw - 72 && lx <= vw - 52) {
                 web.findPrev();
             } else if (lx >= vw - 50 && lx <= vw - 30) {
                 web.findNext();
             } else if (lx >= vw - 26 && lx <= vw - 6) {
                 webFindOpen_ = false;
+                webFindFocused_ = false;
+                webFindSelecting_ = false;
                 web.clearFind();
             } else {
-                webFindCursor_ = webFindInput_.size();
+                if (dbl) {
+                    webFindClickCount_ = 2;
+                } else if (webFindClickCount_ >= 2 && (frameCount_ - webFindLastClickFrame_) <= 25) {
+                    webFindClickCount_ = 3;
+                } else {
+                    webFindClickCount_ = 1;
+                }
+                webFindLastClickFrame_ = frameCount_;
+
+                size_t hit = hitTestSingleLineField(webFindInput_, lx, 40, webFindViewStart_);
+                if (webFindClickCount_ >= 3) {
+                    webFindSelAnchor_ = 0;
+                    webFindCursor_ = webFindInput_.size();
+                    webFindSelecting_ = false;
+                    webFindClickCount_ = 0;
+                } else if (dbl) {
+                    selectWordAtPos(webFindInput_, hit, webFindSelAnchor_, webFindCursor_);
+                    webFindSelecting_ = false;
+                } else {
+                    webFindCursor_ = hit;
+                    if (!shift) webFindSelAnchor_ = hit;
+                    webFindSelecting_ = true;
+                }
             }
             return;
         }
     }
 
-    // Viewport click -> double-click word select, link/form click, or click-drag text selection!
+    // Viewport click -> double-click word select, link/form click, or click-drag text selection
+    // (including delegating drag-selection directly into focused HTML <input>/<textarea>/contenteditable!)
     webUrlFocused_ = false;
+    webFindFocused_ = false;
     MacRect vp = {static_cast<int16_t>(vpTop), 2, static_cast<int16_t>(vh - 16), static_cast<int16_t>(vw - 2)};
     webLastVp_ = vp;
     if (vp.contains(lx, ly)) {
@@ -7411,13 +7872,114 @@ void MacDesktop::handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool
                 return;
             }
         }
-        if (web.handleClick(vx, vy, vp)) {
+        bool handled = web.handleClick(vx, vy, vp);
+        if (handled) {
             webUrlInput_ = web.currentUrl();
-            webSelecting_ = false;
+            webUrlCursor_ = webUrlSelAnchor_ = webUrlInput_.size();
+            // If clicking focused an HTML <input>/<textarea>/contenteditable, immediately arm drag selection!
+            webSelecting_ = web.hasFocusedInput()
+                ? web.beginTextSelection(vx, vy, vp, false, false)
+                : false;
         } else {
             webSelecting_ = web.beginTextSelection(vx, vy, vp, false, false);
         }
     }
+}
+
+std::string MacDesktop::selectedWebUrlText() const {
+    return extractSelectedSlice(webUrlInput_, webUrlSelAnchor_, webUrlCursor_);
+}
+
+std::string MacDesktop::selectedWebFindText() const {
+    return extractSelectedSlice(webFindInput_, webFindSelAnchor_, webFindCursor_);
+}
+
+bool MacDesktop::isWebUrlAllSelected() const {
+    if (!webUrlFocused_ || webUrlInput_.empty()) return false;
+    size_t a = std::min(webUrlSelAnchor_, webUrlInput_.size());
+    size_t c = std::min(webUrlCursor_, webUrlInput_.size());
+    return std::min(a, c) == 0 && std::max(a, c) == webUrlInput_.size();
+}
+
+size_t MacDesktop::hitTestSingleLineField(const std::string& text, int clickLocalX, int textStartX, size_t viewStart) const {
+    size_t vs = std::min(viewStart, text.size());
+    int x = textStartX;
+    if (clickLocalX <= x) return vs;
+    for (size_t i = vs; i < text.size(); ++i) {
+        int cw = BitmapFonts::charWidth(FONT_GENEVA, static_cast<uint8_t>(text[i]));
+        if (clickLocalX < x + cw / 2) return i;
+        x += cw;
+    }
+    return text.size();
+}
+
+void MacDesktop::renderSingleLineFieldText(const std::string& text, size_t cursor, size_t anchor,
+                                           bool focused, bool active, MacRect box, int textX, int baselineY,
+                                           size_t& outViewStart) {
+    int maxW = std::max(16, box.width() - (textX - box.left) - 4);
+    size_t cur = std::min(cursor, text.size());
+    size_t anc = std::min(anchor, text.size());
+    size_t selLo = std::min(cur, anc);
+    size_t selHi = std::max(cur, anc);
+
+    // Keep cursor visible inside box with smooth horizontal scroll offset
+    size_t vs = std::min(outViewStart, cur);
+    auto rangeWidth = [&](size_t from, size_t to) {
+        int w = 0;
+        for (size_t i = from; i < to && i < text.size(); ++i) {
+            w += BitmapFonts::charWidth(FONT_GENEVA, static_cast<uint8_t>(text[i]));
+        }
+        return w;
+    };
+    while (vs < cur && rangeWidth(vs, cur) > maxW - 4) {
+        vs++;
+    }
+    if (rangeWidth(0, text.size()) <= maxW) vs = 0;
+    outViewStart = vs;
+
+    MacRect savedClip = qd_.state().clipRect;
+    MacRect innerClip = {
+        static_cast<int16_t>(qd_.state().origin.v + box.top + 1),
+        static_cast<int16_t>(qd_.state().origin.h + box.left + 1),
+        static_cast<int16_t>(qd_.state().origin.v + box.bottom - 1),
+        static_cast<int16_t>(qd_.state().origin.h + box.right - 1)
+    };
+    innerClip.top = std::max(innerClip.top, savedClip.top);
+    innerClip.left = std::max(innerClip.left, savedClip.left);
+    innerClip.bottom = std::min(innerClip.bottom, savedClip.bottom);
+    innerClip.right = std::min(innerClip.right, savedClip.right);
+    qd_.setClipRect(innerClip);
+
+    qd_.state().txFont = FONT_GENEVA;
+    int x = textX;
+    for (size_t i = vs; i <= text.size(); ++i) {
+        if (focused && active && selLo == selHi && i == cur && ((frameCount_ / 20) & 1) == 0) {
+            qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(box.top + 2));
+            qd_.lineTo(static_cast<int16_t>(x), static_cast<int16_t>(box.bottom - 2));
+        }
+        if (i == text.size()) break;
+        int cw = BitmapFonts::charWidth(FONT_GENEVA, static_cast<uint8_t>(text[i]));
+        if (x > box.right) break;
+        bool inSel = (focused && selLo < selHi && i >= selLo && i < selHi);
+        if (inSel) {
+            MacRect hl = {static_cast<int16_t>(box.top + 2), static_cast<int16_t>(x),
+                          static_cast<int16_t>(box.bottom - 2), static_cast<int16_t>(x + cw)};
+            if (qd_.colorMode()) {
+                qd_.fillRectRGB(hl, {176, 210, 255});
+                qd_.state().txMode = srcOr;
+            } else {
+                qd_.fillRect(hl, QuickDraw::PAT_BLACK);
+                qd_.state().txMode = srcBic;
+            }
+        } else {
+            qd_.state().txMode = srcOr;
+        }
+        qd_.moveTo(static_cast<int16_t>(x), static_cast<int16_t>(baselineY));
+        qd_.drawChar(static_cast<uint8_t>(text[i]));
+        qd_.state().txMode = srcOr;
+        x += cw;
+    }
+    qd_.setClipRect(savedClip);
 }
 
 bool MacDesktop::handleControlStripClick(int x, int y) {
@@ -7464,23 +8026,75 @@ void MacDesktop::handleControlPanelClick(const DeskWindow& w, int lx, int ly) {
     }
 
     if (controlPanelTab_ == 0) {
+        // 16 Classic Preset Pattern Swatches (y = 42..90)
         for (int i = 0; i < 16; ++i) {
             int col = i % 8, row = i / 8;
-            if (lx >= 14 + col * 36 && lx <= 44 + col * 36 && ly >= 44 + row * 28 && ly <= 66 + row * 28) {
+            if (lx >= 14 + col * 36 && lx <= 44 + col * 36 && ly >= 42 + row * 26 && ly <= 62 + row * 26) {
                 deskPatternIdx_ = i;
+                useCustomDesktopPattern_ = false;
+                customDesktopPattern_ = QuickDraw::pattern(i);
                 mem_.writeBytes(lm::DeskPattern, QuickDraw::pattern(i).data(), 8);
                 return;
             }
         }
-        if (lx >= 14 && lx <= 280 && ly >= 110 && ly <= 128) {
+        // Live 8x8 Magnified Pixel Editor Grid (x = 14..94, y = 116..196, 10x10 cells)
+        if (lx >= 14 && lx < 94 && ly >= 116 && ly < 196) {
+            int col = (lx - 14) / 10;
+            int row = (ly - 116) / 10;
+            bool curBit = (customDesktopPattern_[static_cast<size_t>(row)] & (0x80u >> col)) != 0;
+            dragPatternDrawBit_ = !curBit;
+            dragPatternEditor_ = true;
+            toggleCustomDesktopPatternPixel(row, col);
+            return;
+        }
+        // Invert / Clear mini buttons below live preview (y = 180..196)
+        if (ly >= 180 && ly <= 196 && lx >= 110 && lx <= 145) {
+            for (auto& b : customDesktopPattern_) b = static_cast<uint8_t>(~b);
+            useCustomDesktopPattern_ = true;
+            mem_.writeBytes(lm::DeskPattern, customDesktopPattern_.data(), 8);
+            return;
+        }
+        if (ly >= 180 && ly <= 196 && lx >= 147 && lx <= 182) {
+            customDesktopPattern_.fill(0);
+            useCustomDesktopPattern_ = true;
+            mem_.writeBytes(lm::DeskPattern, customDesktopPattern_.data(), 8);
+            return;
+        }
+        // Click Live Preview Swatch to activate custom 8x8 pattern directly
+        if (lx >= 110 && lx <= 182 && ly >= 116 && ly <= 176) {
+            useCustomDesktopPattern_ = true;
+            mem_.writeBytes(lm::DeskPattern, customDesktopPattern_.data(), 8);
+            showToast("Custom 8x8 desktop pattern activated.");
+            return;
+        }
+        // FG color swatches (y = 118..130, x = 216 + i*12)
+        if (ly >= 116 && ly <= 132) {
+            for (int i = 0; i < 8; ++i) {
+                if (lx >= 216 + i * 12 && lx <= 227 + i * 12) {
+                    setCustomPatternColors(i, customPatternBgIdx_);
+                    return;
+                }
+            }
+        }
+        // BG color swatches (y = 138..150, x = 216 + i*12)
+        if (ly >= 136 && ly <= 152) {
+            for (int i = 0; i < 8; ++i) {
+                if (lx >= 216 + i * 12 && lx <= 227 + i * 12) {
+                    setCustomPatternColors(customPatternFgIdx_, i);
+                    return;
+                }
+            }
+        }
+        // Bottom checkboxes
+        if (lx >= 14 && lx <= 150 && ly >= 208 && ly <= 224) {
             qd_.setColorMode(!qd_.colorMode());
             return;
         }
-        if (lx >= 14 && lx <= 280 && ly >= 128 && ly <= 146) {
+        if (lx >= 156 && lx <= 300 && ly >= 208 && ly <= 224) {
             setHiResMode(!qd_.hiResMode());
             return;
         }
-        if (lx >= 14 && lx <= 240 && ly >= 146 && ly <= 164) {
+        if (lx >= 14 && lx <= 220 && ly >= 226 && ly <= 244) {
             balloonHelpEnabled_ = !balloonHelpEnabled_;
             showToast(balloonHelpEnabled_ ? "Balloon Help enabled." : "Balloon Help disabled.");
             return;
@@ -9778,6 +10392,204 @@ bool MacDesktop::moveSelectedFinderItemsToTrash(DeskWindow& w) {
         showToast("Moved " + std::to_string(moved) + " items to the Trash.");
     }
     return moved > 0;
+}
+
+// =========================================================================
+// Sprint 6: Live 8x8 Desktop Pattern Editor, Restart / Shut Down Dialogs,
+// and Finder View -> Clean Up by Name / Clean Up Selection
+// =========================================================================
+
+RGBColor MacDesktop::customPatternPaletteColor(int idx) {
+    static const RGBColor kPal[8] = {
+        {255, 255, 255}, // 0: White
+        {126, 158, 208}, // 1: Classic System 7.5 Sky Blue
+        { 56,  86, 146}, // 2: Deep Mac Blue
+        { 46,  46,  52}, // 3: Charcoal Black
+        { 68, 152, 114}, // 4: Classic Teal Green
+        {146, 108, 186}, // 5: System 7 Lavender Purple
+        {214, 156,  72}, // 6: Warm Amber Gold
+        {188,  76,  92}  // 7: Classic Berry Red
+    };
+    return kPal[((idx % 8) + 8) % 8];
+}
+
+std::string MacDesktop::customDesktopPatternHex() const {
+    static const char* kHex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(16);
+    for (uint8_t b : customDesktopPattern_) {
+        out.push_back(kHex[(b >> 4) & 0x0F]);
+        out.push_back(kHex[b & 0x0F]);
+    }
+    return out;
+}
+
+bool MacDesktop::setCustomDesktopPatternHex(const std::string& hex) {
+    std::string clean;
+    for (char c : hex) {
+        if (std::isxdigit(static_cast<unsigned char>(c))) {
+            clean.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+        }
+    }
+    if (clean.size() != 16) return false;
+    auto hexVal = [](char c) -> uint8_t {
+        if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+        return static_cast<uint8_t>(10 + (c - 'A'));
+    };
+    for (size_t i = 0; i < 8; ++i) {
+        customDesktopPattern_[i] = static_cast<uint8_t>((hexVal(clean[i * 2]) << 4) | hexVal(clean[i * 2 + 1]));
+    }
+    useCustomDesktopPattern_ = true;
+    mem_.writeBytes(lm::DeskPattern, customDesktopPattern_.data(), 8);
+    render();
+    return true;
+}
+
+void MacDesktop::toggleCustomDesktopPatternPixel(int row, int col) {
+    if (row < 0 || row >= 8 || col < 0 || col >= 8) return;
+    customDesktopPattern_[static_cast<size_t>(row)] ^= static_cast<uint8_t>(0x80u >> col);
+    useCustomDesktopPattern_ = true;
+    mem_.writeBytes(lm::DeskPattern, customDesktopPattern_.data(), 8);
+}
+
+void MacDesktop::setCustomPatternColors(int fgIdx, int bgIdx) {
+    customPatternFgIdx_ = ((fgIdx % 8) + 8) % 8;
+    customPatternBgIdx_ = ((bgIdx % 8) + 8) % 8;
+    useCustomDesktopPattern_ = true;
+    mem_.writeBytes(lm::DeskPattern, customDesktopPattern_.data(), 8);
+}
+
+void MacDesktop::performRestartWithChime() {
+    shutDownScreen_ = false;
+    if (auto* aud = tb_.audio()) {
+        aud->playStartupChime();
+    }
+    reset(false);
+}
+
+void MacDesktop::performShutDown() {
+    if (ppcTb_.isAppRunning()) ppcTb_.stopApplication();
+    if (tb_.isAppRunning()) tb_.stopApplication();
+    openMenu_ = -1;
+    openSubmenu_ = -1;
+    contextMenu_.open = false;
+    windows_.clear();
+    shutDownScreen_ = true;
+    render();
+}
+
+void MacDesktop::handleRestartConfirmClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    if (ly < height - 36 || ly > height - 10) return;
+    if (lx >= width - 190 && lx <= width - 110) {
+        closeWindow(w.id);
+    } else if (lx >= width - 98 && lx <= width - 14) {
+        performRestartWithChime();
+    }
+}
+
+void MacDesktop::handleShutDownConfirmClick(const DeskWindow& w, int lx, int ly) {
+    int width = w.rect.width();
+    int height = w.rect.height();
+    if (ly < height - 36 || ly > height - 10) return;
+    if (lx >= width - 200 && lx <= width - 120) {
+        closeWindow(w.id);
+    } else if (lx >= width - 108 && lx <= width - 14) {
+        performShutDown();
+    }
+}
+
+void MacDesktop::cleanUpActiveFinderByName() {
+    DeskWindow* tw = topWindow();
+    if (!tw || (tw->kind != DeskWinKind::FinderHD && tw->kind != DeskWinKind::FinderVolume &&
+                tw->kind != DeskWinKind::FinderTrash)) {
+        tw = openOrFocusWindow(DeskWinKind::FinderHD, "Macintosh HD", defaultRectForKind(DeskWinKind::FinderHD));
+    }
+    if (!tw) return;
+
+    // Remember selected item names so selection stays intact across alphabetical sort!
+    std::unordered_set<std::string> selNames;
+    for (int idx : selectedFinderItems(*tw)) {
+        selNames.insert(finderItemNameAt(*tw, idx));
+    }
+
+    listView_ = false;
+    finderSortCol_ = FinderSortCol::Name;
+    finderSortAsc_ = true;
+
+    if (tw->kind == DeskWinKind::FinderHD) {
+        std::stable_sort(hdItems_.begin(), hdItems_.end(), [](const HDItem& a, const HDItem& b) {
+            return toLowerCopy(a.name) < toLowerCopy(b.name);
+        });
+    } else if (tw->kind == DeskWinKind::FinderVolume && tw->volumeIndex >= 0 &&
+               tw->volumeIndex < static_cast<int>(mountedVolumes_.size())) {
+        auto& files = mountedVolumes_[static_cast<size_t>(tw->volumeIndex)].files;
+        std::stable_sort(files.begin(), files.end(), [](const MacFileRecord& a, const MacFileRecord& b) {
+            return toLowerCopy(a.name) < toLowerCopy(b.name);
+        });
+    } else if (tw->kind == DeskWinKind::FinderTrash) {
+        std::stable_sort(trashItems_.begin(), trashItems_.end(), [](const TrashedItem& a, const TrashedItem& b) {
+            return toLowerCopy(a.name) < toLowerCopy(b.name);
+        });
+    }
+
+    tw->selectedAll = false;
+    tw->selectedItems.clear();
+    tw->selectedItem = -1;
+    int count = (tw->kind == DeskWinKind::FinderHD) ? static_cast<int>(hdItems_.size())
+              : (tw->kind == DeskWinKind::FinderTrash) ? static_cast<int>(trashItems_.size())
+              : static_cast<int>(mountedVolumes_[static_cast<size_t>(tw->volumeIndex)].files.size());
+    for (int i = 0; i < count; ++i) {
+        if (selNames.count(finderItemNameAt(*tw, i)) > 0) {
+            tw->selectedItems.insert(i);
+            if (tw->selectedItem < 0) tw->selectedItem = i;
+        }
+    }
+    tw->scrollY = 0;
+    tw->scrollX = 0;
+    showToast("Cleaned up icons by Name.");
+}
+
+void MacDesktop::cleanUpActiveFinderSelection() {
+    DeskWindow* tw = topWindow();
+    if (!tw || (tw->kind != DeskWinKind::FinderHD && tw->kind != DeskWinKind::FinderVolume &&
+                tw->kind != DeskWinKind::FinderTrash)) {
+        showToast("No Finder selection to clean up.");
+        return;
+    }
+    auto sel = selectedFinderItems(*tw);
+    if (sel.empty()) {
+        cleanUpActiveFinderByName();
+        return;
+    }
+    listView_ = false;
+    // Sort selected items alphabetically within their occupied slot positions!
+    if (tw->kind == DeskWinKind::FinderHD) {
+        std::vector<HDItem> subset;
+        subset.reserve(sel.size());
+        for (int idx : sel) subset.push_back(hdItems_[static_cast<size_t>(idx)]);
+        std::stable_sort(subset.begin(), subset.end(), [](const HDItem& a, const HDItem& b) {
+            return toLowerCopy(a.name) < toLowerCopy(b.name);
+        });
+        for (size_t k = 0; k < sel.size(); ++k) {
+            hdItems_[static_cast<size_t>(sel[k])] = std::move(subset[k]);
+        }
+    } else if (tw->kind == DeskWinKind::FinderVolume && tw->volumeIndex >= 0 &&
+               tw->volumeIndex < static_cast<int>(mountedVolumes_.size())) {
+        auto& files = mountedVolumes_[static_cast<size_t>(tw->volumeIndex)].files;
+        std::vector<MacFileRecord> subset;
+        subset.reserve(sel.size());
+        for (int idx : sel) subset.push_back(files[static_cast<size_t>(idx)]);
+        std::stable_sort(subset.begin(), subset.end(), [](const MacFileRecord& a, const MacFileRecord& b) {
+            return toLowerCopy(a.name) < toLowerCopy(b.name);
+        });
+        for (size_t k = 0; k < sel.size(); ++k) {
+            files[static_cast<size_t>(sel[k])] = std::move(subset[k]);
+        }
+    }
+    tw->scrollX = 0;
+    showToast("Cleaned up " + std::to_string(sel.size()) + " selected item" + (sel.size() == 1 ? "." : "s."));
 }
 
 } // namespace mac

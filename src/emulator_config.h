@@ -17,6 +17,9 @@ struct EmulatorConfig {
     bool bezel = true;
     std::string phosphor = "classic_crt"; // "classic_crt" | "pure_bw" | "warm_paper"
     int desktopPattern = 2;
+    std::string customPatternHex;         // Optional 16-hex-char 8x8 custom desktop pattern bitmask
+    int customPatternFg = 2;              // Classic Mac palette index (0..7) for custom pattern foreground
+    int customPatternBg = 1;              // Classic Mac palette index (0..7) for custom pattern background
     bool crtPreset = false;
     bool scanlines = false;
     std::string customShaderFile;

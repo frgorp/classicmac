@@ -173,6 +173,7 @@ private:
 
     // Interactive page text selection state (character-exact across rendered text runs)
     bool selectingText_ = false;
+    bool selectingInput_ = false;
     bool hasSelection_ = false;
     size_t selAnchorRun_ = 0;
     size_t selAnchorChar_ = 0;

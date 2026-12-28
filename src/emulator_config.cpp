@@ -68,6 +68,18 @@ bool EmulatorConfig::parseString(const std::string& content) {
                 if (p == "classic_crt" || p == "pure_bw" || p == "warm_paper") phosphor = p;
             } else if (key == "desktop_pattern") {
                 desktopPattern = std::clamp(std::atoi(val.c_str()), 0, 15);
+            } else if (key == "custom_pattern_hex") {
+                std::string hex;
+                for (char c : val) {
+                    if (std::isxdigit(static_cast<unsigned char>(c))) {
+                        hex.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+                    }
+                }
+                customPatternHex = (hex.size() == 16) ? hex : "";
+            } else if (key == "custom_pattern_fg") {
+                customPatternFg = std::clamp(std::atoi(val.c_str()), 0, 7);
+            } else if (key == "custom_pattern_bg") {
+                customPatternBg = std::clamp(std::atoi(val.c_str()), 0, 7);
             } else if (key == "crt_preset") crtPreset = parseBool(val, crtPreset);
             else if (key == "scanlines") scanlines = parseBool(val, scanlines);
             else if (key == "custom_shader") customShaderFile = val;
@@ -138,6 +150,9 @@ std::string EmulatorConfig::serialize() const {
         << "bezel = " << (bezel ? "true" : "false") << "\n"
         << "phosphor = " << phosphor << "\n"
         << "desktop_pattern = " << std::clamp(desktopPattern, 0, 15) << "\n"
+        << "custom_pattern_hex = " << customPatternHex << "\n"
+        << "custom_pattern_fg = " << std::clamp(customPatternFg, 0, 7) << "\n"
+        << "custom_pattern_bg = " << std::clamp(customPatternBg, 0, 7) << "\n"
         << "crt_preset = " << (crtPreset ? "true" : "false") << "\n"
         << "scanlines = " << (scanlines ? "true" : "false") << "\n"
         << "custom_shader = " << customShaderFile << "\n\n"

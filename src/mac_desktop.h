@@ -37,7 +37,9 @@ enum class DeskWinKind {
     AlarmClock,        // Classic Mac OS 7.5.5 Alarm Clock Desk Accessory
     Scrapbook,         // Classic Mac OS 7.5.5 Scrapbook Desk Accessory
     Chooser,           // Classic Mac OS 7.5.5 Chooser Desk Accessory
-    StickyCloseConfirm // Mac OS 7.5.5 Stickies close-note confirmation dialog
+    StickyCloseConfirm,// Mac OS 7.5.5 Stickies close-note confirmation dialog
+    RestartConfirm,    // Authentic Special -> Restart... confirmation dialog
+    ShutDownConfirm    // Authentic Special -> Shut Down... confirmation dialog
 };
 
 struct FinderListRow {
@@ -207,7 +209,15 @@ public:
     const std::vector<MountedVolume>& mountedVolumes() const { return mountedVolumes_; }
     bool isContextMenuOpen() const { return contextMenu_.open; }
     int desktopPattern() const { return deskPatternIdx_; }
-    void setDesktopPattern(int idx) { deskPatternIdx_ = ((idx % 16) + 16) % 16; render(); }
+    void setDesktopPattern(int idx) { deskPatternIdx_ = ((idx % 16) + 16) % 16; useCustomDesktopPattern_ = false; render(); }
+    bool isUsingCustomDesktopPattern() const { return useCustomDesktopPattern_; }
+    std::string customDesktopPatternHex() const;
+    bool setCustomDesktopPatternHex(const std::string& hex);
+    void toggleCustomDesktopPatternPixel(int row, int col);
+    int customPatternFgIndex() const { return customPatternFgIdx_; }
+    int customPatternBgIndex() const { return customPatternBgIdx_; }
+    void setCustomPatternColors(int fgIdx, int bgIdx);
+    static RGBColor customPatternPaletteColor(int idx);
 
     // Launch one of the built-in 68000 native apps by name ("bounce", "qd", "moire", "hello", "browser")
     // (Also delegates "browser-ppc" / "macweb-ppc" to launchBuiltinPPCApp!)
@@ -221,6 +231,7 @@ public:
 
     // State queries
     bool isBooting() const { return bootPhase_ < 2; }
+    bool isShutDown() const { return shutDownScreen_; }
     bool isRunning68kApp() const { return tb_.isAppRunning() || ppcTb_.isAppRunning(); }
     bool isRunningPPCApp() const { return ppcTb_.isAppRunning(); }
     PPCCPU& ppcCpu() { return ppcCpu_; }
@@ -346,9 +357,19 @@ public:
     static const char* stickyColorName(int colorIdx);
     DeskWindow* createNewStickyNote(const std::string& initialText = "", int colorIdx = -1);
 
-    // Embedded MacWeb Find-in-Page state inspection
+    // Embedded MacWeb Find-in-Page, URL Focus & Auto-Refresh inspection
     bool isWebFindOpen() const { return webFindOpen_; }
     const std::string& webFindQuery() const { return webFindInput_; }
+    std::string selectedWebFindText() const;
+    bool isWebUrlFocused() const { return webUrlFocused_; }
+    bool isWebUrlAllSelected() const;
+    const std::string& webUrlText() const { return webUrlInput_; }
+    std::string selectedWebUrlText() const;
+    uint32_t webAutoRefreshCount() const { return webAutoRefreshCount_; }
+
+    // Finder View -> Clean Up by Name / Selection
+    void cleanUpActiveFinderByName();
+    void cleanUpActiveFinderSelection();
 
     // Monitors & Sound Alert Volume (0..7) & Classic Alert Sounds
     void setAlertVolume(int level);
@@ -376,9 +397,16 @@ private:
 
     int bootPhase_ = 0; // 0=HappyMac, 1=WelcomeToMac, 2=Desktop
     int bootTimer_ = 0;
+    bool shutDownScreen_ = false; // Authentic "It is now safe to switch off your Macintosh." screen
     uint32_t frameCount_ = 0;
 
     int deskPatternIdx_ = 2; // Classic 50% gray
+    bool useCustomDesktopPattern_ = false;
+    Pattern customDesktopPattern_{0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55};
+    int customPatternFgIdx_ = 2;
+    int customPatternBgIdx_ = 1;
+    bool dragPatternEditor_ = false;
+    bool dragPatternDrawBit_ = true;
     bool listView_ = false;
     FinderSortCol finderSortCol_ = FinderSortCol::Name;
     bool finderSortAsc_ = true;
@@ -601,15 +629,31 @@ private:
     // Mac OS 7.5.5 Control Strip (bottom-left collapsible bar)
     bool controlStripExpanded_ = true;
 
-    // Embedded MacWeb 7.5 URL bar, Find-in-Page bar & text selection state (backed by tb_.webEngine())
+    // Embedded MacWeb 7.5 URL bar, Find-in-Page bar, auto-refresh & text selection state
     std::string webUrlInput_ = "about:home";
     size_t webUrlCursor_ = 10;
+    size_t webUrlSelAnchor_ = 10;
+    size_t webUrlViewStart_ = 0;
     bool webUrlFocused_ = false;
+    bool webUrlSelecting_ = false;
+    int webUrlClickCount_ = 0;
+    uint32_t webUrlLastClickFrame_ = 0;
     bool webFindOpen_ = false;
+    bool webFindFocused_ = false;
     std::string webFindInput_;
     size_t webFindCursor_ = 0;
+    size_t webFindSelAnchor_ = 0;
+    size_t webFindViewStart_ = 0;
+    bool webFindSelecting_ = false;
+    int webFindClickCount_ = 0;
+    uint32_t webFindLastClickFrame_ = 0;
     bool webSelecting_ = false;
     MacRect webLastVp_{};
+    std::string webSnapUrl_;
+    std::string webSnapStatus_;
+    int webSnapContentH_ = 0;
+    int webSnapScrollY_ = 0;
+    uint32_t webAutoRefreshCount_ = 0;
 
     // Status message toast
     std::string toastMsg_;
@@ -647,6 +691,8 @@ private:
 
     // Rendering helpers
     void renderBootScreen();
+    void renderShutDownScreen();
+    void renderDesktopBackground();
     void renderMenuBar();
     void renderOpenDropdown();
     void renderContextMenu();
@@ -671,6 +717,8 @@ private:
     void renderScrapbook(const DeskWindow& w);
     void renderChooser(const DeskWindow& w, bool active);
     void renderStickyCloseConfirm(const DeskWindow& w);
+    void renderRestartConfirm(const DeskWindow& w);
+    void renderShutDownConfirm(const DeskWindow& w);
     void renderOpenSubmenu();
     void renderWindowDragOutline();
     void renderDragPreview();
@@ -706,7 +754,11 @@ private:
     void handlePuzzleClick(const DeskWindow& w, int lx, int ly);
     void handleNotePadClick(const DeskWindow& w, int lx, int ly, bool shift, bool dbl);
     void handleStickiesClick(const DeskWindow& w, int lx, int ly, bool shift, bool dbl);
-    void handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool dbl);
+    void handleWebBrowserClick(const DeskWindow& w, int lx, int ly, bool shift, bool dbl);
+    size_t hitTestSingleLineField(const std::string& text, int clickLocalX, int textStartX, size_t viewStart) const;
+    void renderSingleLineFieldText(const std::string& text, size_t cursor, size_t anchor,
+                                   bool focused, bool active, MacRect box, int textX, int baselineY,
+                                   size_t& outViewStart);
     bool handleControlStripClick(int x, int y);
     void handleControlPanelClick(const DeskWindow& w, int lx, int ly);
     void handleAboutClick(const DeskWindow& w, int lx, int ly);
@@ -718,7 +770,11 @@ private:
     void handleScrapbookClick(const DeskWindow& w, int lx, int ly);
     void handleChooserClick(const DeskWindow& w, int lx, int ly);
     void handleStickyCloseConfirmClick(const DeskWindow& w, int lx, int ly);
+    void handleRestartConfirmClick(const DeskWindow& w, int lx, int ly);
+    void handleShutDownConfirmClick(const DeskWindow& w, int lx, int ly);
     void handleTeachTextClick(const DeskWindow& w, int lx, int ly, bool shift, bool dbl);
+    void performRestartWithChime();
+    void performShutDown();
     void updateControlPanelAlertVolumeAt(int lx);
     void requestCloseWindow(int id);
     StickyNote* stickyNoteForWindow(const DeskWindow& w);

@@ -402,6 +402,7 @@ private:
     bool                    webHasRendered_     = false;
     bool                    webNeedsRepaint_    = false;
     bool                    webUrlBarHovered_   = false;
+    bool                    webViewportHovered_ = false;
     bool                    webUrlBarFocused_   = false;
     std::string             webLastUrl_;
     size_t                  webLastHtmlHash_    = 0;

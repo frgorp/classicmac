@@ -400,6 +400,17 @@ private:
     uint64_t ppcPrevFrameInsns_ = 0;
     uint64_t ppcFrameInsnsDelta_ = 0;
 
+    // PowerPC Debugger previous-step register snapshot for changed-register amber highlighting
+    bool ppcPrevValid_ = false;
+    std::array<uint32_t, 32> ppcPrevGpr_{};
+    std::array<uint64_t, 32> ppcPrevFprBits_{};
+    uint32_t ppcPrevPc_  = 0;
+    uint32_t ppcPrevLr_  = 0;
+    uint32_t ppcPrevCtr_ = 0;
+    uint32_t ppcPrevCr_  = 0;
+    uint32_t ppcPrevXer_ = 0;
+    void snapshotPPCDbgRegs();
+
     // Memory viewer/editor state
     uint32_t memViewAddr_ = 0x000000;
     char memJumpHex_[32] = "000000";

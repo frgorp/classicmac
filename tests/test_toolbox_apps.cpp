@@ -3117,5 +3117,445 @@ TEST(ToolboxAppsTest, PrintingManagerAndComponentManager68kRoundTrip) {
     EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 474)), 0); // UnregisterComponent == noErr
 }
 
+TEST(ToolboxAppsTest, MacWeb68kEditableUrlBarHighlightClickTypeCmdLPasteBackspaceEscAndIBeam) {
+    // Verifies the interactive editable URL bar in MacWeb (68k):
+    // 1. I-beam hover cursor over the URL bar (and cleared when leaving)
+    // 2. Clicking URL bar focuses, copies live URL, selects all with blue focus ring + soft-blue highlight
+    // 3. Typing replaces selected URL + Return navigates immediately & unfocuses
+    // 4. Cmd+L focuses & selects all, Cmd+C copies URL, Backspace + Cmd+V pastes & navigates
+    // 5. Shift+Left/Right partial substring highlight, Cmd+X cuts selection, Cmd+A selects all
+    // 6. Click-and-drag substring highlighting inside URL bar
+    // 7. Escape cancels edit & restores live URL without quitting MacWeb
+    // 8. Clicking outside URL bar unfocuses cleanly
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    qd.setColorMode(true);
+    Toolbox tb(mem, cpu, qd);
+    MacDesktop desktop(mem, cpu, qd, tb);
+    std::string hostClip;
+    tb.onSetClipboard = [&](const std::string& s) { hostClip = s; };
+    tb.onGetClipboard = [&]() { return hostClip; };
+    tb.setStdFileMode(Toolbox::StdFileMode::Headless);
+    desktop.reset(true);
+
+    ASSERT_TRUE(desktop.launchBuiltin68kApp("browser"));
+    ASSERT_TRUE(tb.isAppRunning());
+    for (int f = 0; f < 4; ++f) desktop.tick();
+    ASSERT_FALSE(cpu.halted) << cpu.lastError;
+    ASSERT_EQ(tb.webEngine().currentUrl(), "about:home");
+
+    uint32_t winPtr = mem.read32(lm::WindowList) & 0x00FFFFFFu;
+    ASSERT_NE(winPtr, 0u);
+    MacRect cont = mem.readRect(mem.derefHandle(mem.read32(winPtr + 118)) + 2);
+    int urlX = cont.left + 80;
+    int urlY = cont.top + 31; // Inside URL box (23..39)
+
+    // 1. Hover over URL bar -> I-beam custom cursor; move away -> cleared!
+    desktop.onMouseMove(urlX, urlY, false);
+    const MacCursor* cur = tb.activeCustomCursor();
+    ASSERT_NE(cur, nullptr);
+    MacCursor ibeam = QuickDraw::standardCursor(CURSOR_IBEAM);
+    EXPECT_EQ(std::memcmp(cur->data, ibeam.data, sizeof(ibeam.data)), 0);
+    desktop.onMouseMove(cont.left + 80, cont.top + 120, false);
+    EXPECT_EQ(tb.activeCustomCursor(), nullptr);
+
+    // 2. Click inside URL bar -> focuses & selects all with blue focus ring + soft-blue highlight!
+    desktop.onMouseDown(urlX, urlY, false, false, false);
+    desktop.tick();
+    desktop.onMouseUp(urlX, urlY);
+    desktop.tick();
+    EXPECT_TRUE(tb.isWebUrlFocused());
+    EXPECT_EQ(tb.webUrlEditText(), "about:home");
+    EXPECT_EQ(tb.webUrlSelStart(), 0u);
+    EXPECT_EQ(tb.webUrlSelEnd(), std::string("about:home").size());
+
+    // Verify blue focus ring {38,102,204} AND soft-blue selection fill {176,210,255} in framebuffer!
+    auto countUrlRgb = [&](uint8_t r, uint8_t g, uint8_t b) {
+        const uint8_t* cfb = qd.colorFramebuffer();
+        int sw = qd.screenWidth();
+        int cnt = 0;
+        for (int y = cont.top + 23; y <= cont.top + 39; ++y) {
+            for (int x = cont.left + 4; x <= cont.right - 4; ++x) {
+                size_t idx = static_cast<size_t>((y * sw + x) * 3);
+                if (cfb[idx] == r && cfb[idx + 1] == g && cfb[idx + 2] == b) ++cnt;
+            }
+        }
+        return cnt;
+    };
+    EXPECT_GT(countUrlRgb(38, 102, 204), 200);
+    EXPECT_GT(countUrlRgb(176, 210, 255), 80);
+    EXPECT_GT(countUrlRgb(0, 0, 0), 40); // Visible URL text rendered on top of highlight!
+
+    // 3. Type "about:jstest" (replaces selected "about:home"!) + Return -> navigates & unfocuses!
+    for (char ch : std::string("about:jstest")) {
+        desktop.onKeyDown(static_cast<uint8_t>(ch), 0xFF, false, false);
+    }
+    desktop.tick();
+    EXPECT_EQ(tb.webUrlEditText(), "about:jstest");
+    desktop.onKeyDown('\r', 36, false, false);
+    for (int f = 0; f < 3; ++f) desktop.tick();
+    EXPECT_FALSE(tb.isWebUrlFocused());
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:jstest");
+
+    // 4. Cmd+L focuses & selects all, Cmd+C copies URL, Backspace clears, Cmd+V pastes & Return navigates!
+    desktop.onKeyDown('l', 37, false, true);
+    desktop.tick();
+    EXPECT_TRUE(tb.isWebUrlFocused());
+    EXPECT_EQ(tb.webUrlEditText(), "about:jstest");
+    EXPECT_EQ(tb.webUrlSelStart(), 0u);
+    EXPECT_EQ(tb.webUrlSelEnd(), std::string("about:jstest").size());
+
+    desktop.onKeyDown('c', 8, false, true);
+    EXPECT_EQ(hostClip, "about:jstest");
+
+    // Backspace deletes selection; then paste "about:version" with Cmd+V and trim/add via Backspace!
+    desktop.onKeyDown(8, 51, false, false);
+    desktop.tick();
+    EXPECT_EQ(tb.webUrlEditText(), "");
+
+    hostClip = "about:versionX";
+    desktop.onKeyDown('v', 9, false, true);
+    desktop.tick();
+    EXPECT_EQ(tb.webUrlEditText(), "about:versionX");
+    desktop.onKeyDown(8, 51, false, false); // Backspace removes trailing 'X'
+    desktop.tick();
+    EXPECT_EQ(tb.webUrlEditText(), "about:version");
+    desktop.onKeyDown('\r', 36, false, false);
+    for (int f = 0; f < 3; ++f) desktop.tick();
+    EXPECT_FALSE(tb.isWebUrlFocused());
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:version");
+
+    // 5. Shift+Left partial highlight + Cmd+X cuts ONLY selected suffix + Cmd+A selects all!
+    desktop.onKeyDown('l', 37, false, true);
+    desktop.tick();
+    // Move to end (Right collapses selection to end) then Shift+Left x7 selects "version"
+    desktop.onKeyDown(29, 124, false, false);
+    desktop.tick();
+    for (int i = 0; i < 7; ++i) {
+        desktop.onKeyDown(28, 123, true, false);
+    }
+    desktop.tick();
+    EXPECT_EQ(tb.webUrlSelStart(), 6u);
+    EXPECT_EQ(tb.webUrlSelEnd(), 13u);
+    EXPECT_GT(countUrlRgb(176, 210, 255), 40);
+
+    desktop.onKeyDown('x', 7, false, true);
+    desktop.tick();
+    EXPECT_EQ(hostClip, "version");
+    EXPECT_EQ(tb.webUrlEditText(), "about:");
+
+    desktop.onKeyDown('a', 0, false, true);
+    desktop.tick();
+    EXPECT_EQ(tb.webUrlSelStart(), 0u);
+    EXPECT_EQ(tb.webUrlSelEnd(), 6u);
+
+    // 6. Escape cancels edits, restores "about:version", unfocuses, and does NOT quit MacWeb!
+    desktop.onKeyDown(27, 53, false, false);
+    desktop.tick();
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_FALSE(tb.isWebUrlFocused());
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:version");
+
+    // 7. Click-and-drag substring highlighting inside URL bar, then click outside (viewport) to unfocus!
+    int dragX0 = cont.left + 8;
+    int dragX1 = cont.left + 44;
+    desktop.onMouseDown(dragX0, urlY, false, false, false);
+    desktop.tick();
+    desktop.onMouseMove(dragX1, urlY, true);
+    desktop.tick();
+    desktop.onMouseUp(dragX1, urlY);
+    desktop.tick();
+    EXPECT_TRUE(tb.isWebUrlFocused());
+    EXPECT_LT(tb.webUrlSelStart(), tb.webUrlSelEnd());
+    EXPECT_LT(tb.webUrlSelEnd(), std::string("about:version").size());
+    EXPECT_GT(countUrlRgb(176, 210, 255), 25);
+
+    // Click inside page viewport -> unfocuses URL bar cleanly!
+    desktop.onMouseDown(cont.left + 80, cont.top + 120, false, false, false);
+    desktop.tick();
+    desktop.onMouseUp(cont.left + 80, cont.top + 120);
+    desktop.tick();
+    EXPECT_FALSE(tb.isWebUrlFocused());
+    EXPECT_TRUE(tb.isAppRunning());
+    EXPECT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+}
+
+TEST(ToolboxAppsTest, AliasManagerScriptManagerAndSoundManager3x68k) {
+    // End-to-end 68k test covering:
+    // 1. Alias Manager (_AliasDispatch / 0xA823): NewAlias, NewAliasMinimal, NewAliasMinimalFromFullPath,
+    //    GetAliasInfo, ResolveAlias (including rename tracking -> wasChanged=true), UpdateAlias, ResolveAliasFile
+    // 2. Script Manager (_ScriptUtil / 0xA8B5): GetScriptManagerVariable, GetScriptVariable,
+    //    FontToScript, CharacterByteType, CharType, TransliterateText (upper & lower)
+    // 3. Sound Manager 3.x (_SoundDispatch / 0xA800 + _SysBeep): SndSoundManagerVersion, MACEVersion,
+    //    SndGetSysBeepState/SndSetSysBeepState (verifying SysBeep gating), GetDefaultOutputVolume/
+    //    SetDefaultOutputVolume (verifying MacAudio::volume()), GetSysBeepVolume/SetSysBeepVolume
+    Memory mem;
+    M68kCPU cpu(mem);
+    QuickDraw qd(mem);
+    MacAudio audio;
+    Toolbox tb(mem, cpu, qd);
+    tb.setAudio(&audio);
+
+    M68kAsm a;
+    a.pea_a5(-4); a.trap(0xA86E); // _InitGraf
+    a.trap(0xA9FE);               // _InitFonts
+    a.trap(0xA912);               // _InitWindows
+
+    // === 1. Alias Manager (_AliasDispatch / 0xA823) ===
+    // Build FSSpec for Preferences:OrigNote.txt at -400(A5) via FSMakeFSSpec (-1, PREFS_DIR_ID=11, "OrigNote.txt")
+    a.clrW_to_sp();
+    a.moveW_imm_to_sp(-1);
+    a.moveL_imm_to_sp(MacVFS::PREFS_DIR_ID);
+    a.pea_pc("str_orig_name");
+    a.pea_a5(-400);
+    a.moveq(1, 0); a.trap(0xAA52); // FSMakeFSSpec
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -100);
+
+    // FSpCreate(&spec, 'TEXT', 'ttxt', smSystemScript)
+    a.clrW_to_sp();
+    a.pea_a5(-400);
+    a.moveL_imm_to_sp(fourCC("ttxt"));
+    a.moveL_imm_to_sp(fourCC("TEXT"));
+    a.moveW_imm_to_sp(-1);
+    a.moveq(4, 0); a.trap(0xAA52); // FSpCreate
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -102);
+
+    // NewAlias(nil, &origSpec, &aliasH) -> -104(A5) err, -108(A5) aliasH
+    a.clrW_to_sp();
+    a.clrL_to_sp();
+    a.pea_a5(-400);
+    a.pea_a5(-108);
+    a.moveq(2, 0); a.trap(0xA823);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -104);
+
+    // GetAliasInfo(aliasH, index = -1, 0, 1, 2) -> PStrings at -500, -570, -640, -710(A5)
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-108); a.moveW_imm_to_sp(-1); a.pea_a5(-500); a.moveq(7, 0); a.trap(0xA823); a.tstW_from_sp();
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-108); a.moveW_imm_to_sp(0);  a.pea_a5(-570); a.moveq(7, 0); a.trap(0xA823); a.tstW_from_sp();
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-108); a.moveW_imm_to_sp(1);  a.pea_a5(-640); a.moveq(7, 0); a.trap(0xA823); a.tstW_from_sp();
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-108); a.moveW_imm_to_sp(2);  a.pea_a5(-710); a.moveq(7, 0); a.trap(0xA823); a.tstW_from_sp();
+
+    // ResolveAlias before rename -> err -110(A5), spec -800(A5), wasChanged byte -112(A5) (expect 0!)
+    a.clrW_to_sp(); a.clrL_to_sp(); a.moveL_a5_to_sp(-108); a.pea_a5(-800); a.pea_a5(-112);
+    a.moveq(3, 0); a.trap(0xA823); a.moveW_from_sp(0); a.moveW_d_a5(0, -110);
+
+    // Disable SysBeep via SndSetSysBeepState(0) and call _SysBeep(10) -> must NOT trigger beep!
+    a.clrW_to_sp(); a.moveW_imm_to_sp(0); a.moveL_imm_d(0x001C0008u, 0); a.trap(0xA800);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -114);
+    a.pea_a5(-116); a.moveL_imm_d(0x00180008u, 0); a.trap(0xA800); // SndGetSysBeepState -> 0
+    a.moveW_imm_to_sp(10); a.trap(0xA9C8); // _SysBeep (suppressed!)
+
+    // Wait for host trigger key 'r' (host renames OrigNote.txt -> RenamedNote.txt & verifies beep suppressed!)
+    a.label("wait_stage2");
+    a.clrW_to_sp(); a.moveW_imm_to_sp(static_cast<int16_t>(0xFFFF)); a.pea_a5(-300); a.trap(0xA970);
+    a.tstW_from_sp(); a.beq("wait_stage2");
+    a.moveW_a5_d(-300, 0); a.cmpW_imm_d(3, 0); a.bne("wait_stage2");
+
+    // Stage 2: ResolveAlias AFTER host renamed OrigNote.txt -> RenamedNote.txt!
+    // Expect noErr, wasChanged == 1 at -120(A5), resolved FSSpec at -900(A5) with "RenamedNote.txt"!
+    a.clrW_to_sp(); a.clrL_to_sp(); a.moveL_a5_to_sp(-108); a.pea_a5(-900); a.pea_a5(-120);
+    a.moveq(3, 0); a.trap(0xA823); a.moveW_from_sp(0); a.moveW_d_a5(0, -118);
+
+    // GetAliasInfo(aliasH, 0) after auto-update -> should now be "RenamedNote.txt" at -980(A5)!
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-108); a.moveW_imm_to_sp(0); a.pea_a5(-980);
+    a.moveq(7, 0); a.trap(0xA823); a.tstW_from_sp();
+
+    // NewAliasMinimal(&resolvedSpec, &minAliasH) + ResolveAlias
+    a.clrW_to_sp(); a.pea_a5(-900); a.pea_a5(-244); a.moveq(8, 0); a.trap(0xA823);
+    a.moveW_from_sp(0); a.moveW_d_a5(0, -122);
+    a.clrW_to_sp(); a.clrL_to_sp(); a.moveL_a5_to_sp(-244); a.pea_a5(-1060); a.pea_a5(-128);
+    a.moveq(3, 0); a.trap(0xA823); a.moveW_from_sp(0); a.moveW_d_a5(0, -126);
+
+    // NewAliasMinimalFromFullPath("Macintosh HD:System Folder:Preferences:RenamedNote.txt") + ResolveAlias
+    const std::string fullPathStr = "Macintosh HD:System Folder:Preferences:RenamedNote.txt";
+    a.clrW_to_sp();
+    a.moveW_imm_to_sp(static_cast<int16_t>(fullPathStr.size()));
+    a.pea_pc("str_fullpath_raw");
+    a.clrL_to_sp(); a.clrL_to_sp();
+    a.pea_a5(-248);
+    a.moveq(9, 0); a.trap(0xA823); a.moveW_from_sp(0); a.moveW_d_a5(0, -130);
+    a.clrW_to_sp(); a.clrL_to_sp(); a.moveL_a5_to_sp(-248); a.pea_a5(-1140); a.pea_a5(-136);
+    a.moveq(3, 0); a.trap(0xA823); a.moveW_from_sp(0); a.moveW_d_a5(0, -134);
+
+    // Create Second.txt, then UpdateAlias(&secondSpec, aliasH) -> wasChanged=1 (-140), second time -> 0 (-142)!
+    a.clrW_to_sp(); a.moveW_imm_to_sp(-1); a.moveL_imm_to_sp(MacVFS::PREFS_DIR_ID);
+    a.pea_pc("str_second_name"); a.pea_a5(-1220); a.moveq(1, 0); a.trap(0xAA52); a.tstW_from_sp();
+    a.clrW_to_sp(); a.pea_a5(-1220); a.moveL_imm_to_sp(fourCC("ttxt")); a.moveL_imm_to_sp(fourCC("TEXT"));
+    a.moveW_imm_to_sp(-1); a.moveq(4, 0); a.trap(0xAA52); a.tstW_from_sp();
+    a.clrW_to_sp(); a.clrL_to_sp(); a.pea_a5(-1220); a.moveL_a5_to_sp(-108); a.pea_a5(-140);
+    a.moveq(6, 0); a.trap(0xA823); a.moveW_from_sp(0); a.moveW_d_a5(0, -138);
+    a.clrW_to_sp(); a.clrL_to_sp(); a.pea_a5(-1220); a.moveL_a5_to_sp(-108); a.pea_a5(-142);
+    a.moveq(6, 0); a.trap(0xA823); a.tstW_from_sp();
+
+    // ResolveAliasFile on Preferences folder -> targetIsFolder=1 (-146), wasAliased=0 (-148)
+    a.clrW_to_sp(); a.moveW_imm_to_sp(-1); a.moveL_imm_to_sp(MacVFS::SYS_DIR_ID);
+    a.pea_pc("str_prefs_name"); a.pea_a5(-1300); a.moveq(1, 0); a.trap(0xAA52); a.tstW_from_sp();
+    a.clrW_to_sp(); a.pea_a5(-1300); a.moveW_imm_to_sp(0x0100); a.pea_a5(-146); a.pea_a5(-148);
+    a.moveq(12, 0); a.trap(0xA823); a.moveW_from_sp(0); a.moveW_d_a5(0, -144);
+
+    // === 2. Script Manager (_ScriptUtil / 0xA8B5) ===
+    // GetScriptManagerVariable(smVersion=0 -> -152, smEnabled=4 -> -156, smRegionCode=40 -> -160)
+    a.clrL_to_sp(); a.moveW_imm_to_sp(0);  a.moveL_imm_to_sp(0x84020008u); a.trap(0xA8B5); a.moveL_from_sp(0); a.moveL_d_a5(0, -152);
+    a.clrL_to_sp(); a.moveW_imm_to_sp(4);  a.moveL_imm_to_sp(0x84020008u); a.trap(0xA8B5); a.moveL_from_sp(0); a.moveL_d_a5(0, -156);
+    a.clrL_to_sp(); a.moveW_imm_to_sp(40); a.moveL_imm_to_sp(0x84020008u); a.trap(0xA8B5); a.moveL_from_sp(0); a.moveL_d_a5(0, -160);
+
+    // GetScriptVariable(smSystemScript=-1, smScriptSysFond=12 -> -164, smScriptAppFond=14 -> -168, smScriptAppFondSize=86 -> -172)
+    a.clrL_to_sp(); a.moveW_imm_to_sp(-1); a.moveW_imm_to_sp(12); a.moveL_imm_to_sp(0x8404000Cu); a.trap(0xA8B5); a.moveL_from_sp(0); a.moveL_d_a5(0, -164);
+    a.clrL_to_sp(); a.moveW_imm_to_sp(-1); a.moveW_imm_to_sp(14); a.moveL_imm_to_sp(0x8404000Cu); a.trap(0xA8B5); a.moveL_from_sp(0); a.moveL_d_a5(0, -168);
+    a.clrL_to_sp(); a.moveW_imm_to_sp(-1); a.moveW_imm_to_sp(86); a.moveL_imm_to_sp(0x8404000Cu); a.trap(0xA8B5); a.moveL_from_sp(0); a.moveL_d_a5(0, -172);
+
+    // FontToScript(3 -> 0 at -174, 16384 -> 1 at -176)
+    a.clrW_to_sp(); a.moveW_imm_to_sp(3);     a.moveL_imm_to_sp(0x82020006u); a.trap(0xA8B5); a.moveW_from_sp(0); a.moveW_d_a5(0, -174);
+    a.clrW_to_sp(); a.moveW_imm_to_sp(16384); a.moveL_imm_to_sp(0x82020006u); a.trap(0xA8B5); a.moveW_from_sp(0); a.moveW_d_a5(0, -176);
+
+    // CharacterByteType("Az7 !", 0, smRoman=0) -> 0 (smSingleByte) at -178
+    a.clrW_to_sp(); a.pea_pc("str_chartype_raw"); a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(0);
+    a.moveL_imm_to_sp(0xC2060010u); a.trap(0xA8B5); a.moveW_from_sp(0); a.moveW_d_a5(0, -178);
+
+    // CharType("Az7 !", 0..4) -> 'A'=0x2001, 'z'=0x0001, '7'=0x0100, ' '=0x0300, '!'=0x0000 at -180..-188
+    for (int i = 0; i < 5; ++i) {
+        a.clrW_to_sp(); a.pea_pc("str_chartype_raw"); a.moveW_imm_to_sp(static_cast<int16_t>(i));
+        a.moveL_imm_to_sp(0x82060012u); a.trap(0xA8B5);
+        a.moveW_from_sp(0); a.moveW_d_a5(0, static_cast<int16_t>(-180 - i * 2));
+    }
+
+    // TransliterateText(srcH -> dstUpH upper, then dstUpH -> dstLoH lower)
+    a.moveq(14, 0); a.trap(0xA122); a.moveL_a_a5(0, -196); // srcH (14 bytes: "Hello Mac 7.5!")
+    a.moveq(0, 0);  a.trap(0xA122); a.moveL_a_a5(0, -200); // dstUpH
+    a.moveq(0, 0);  a.trap(0xA122); a.moveL_a_a5(0, -204); // dstLoH
+    // Copy "Hello Mac 7.5!" into *srcH via _BlockMove(A0=src, A1=*srcH, D0=14)
+    a.lea_pc("str_translit_raw", 0);
+    a.moveL_a5_a(-196, 1);
+    a.emit16(0x2251); // MOVEA.L (A1), A1 (deref handle)
+    a.moveq(14, 0);
+    a.trap(0xA02E); // _BlockMove
+    // Uppercase: smTransUpper = 0x8000
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-196); a.moveL_a5_to_sp(-200);
+    a.moveW_imm_to_sp(static_cast<int16_t>(0x8000)); a.moveL_imm_to_sp(0x00000001u); a.moveW_imm_to_sp(0);
+    a.moveL_imm_to_sp(0xC20E0018u); a.trap(0xA8B5); a.moveW_from_sp(0); a.moveW_d_a5(0, -206);
+    // Lowercase: smTransLower = 0x4000
+    a.clrW_to_sp(); a.moveL_a5_to_sp(-200); a.moveL_a5_to_sp(-204);
+    a.moveW_imm_to_sp(static_cast<int16_t>(0x4000)); a.moveL_imm_to_sp(0x00000001u); a.moveW_imm_to_sp(0);
+    a.moveL_imm_to_sp(0xC20E0018u); a.trap(0xA8B5); a.moveW_from_sp(0); a.moveW_d_a5(0, -208);
+
+    // === 3. Sound Manager 3.x (_SoundDispatch / 0xA800) ===
+    // SndSoundManagerVersion -> -212, MACEVersion -> -216
+    a.clrL_to_sp(); a.moveL_imm_d(0x000C0008u, 0); a.trap(0xA800); a.moveL_from_sp(0); a.moveL_d_a5(0, -212);
+    a.clrL_to_sp(); a.moveL_imm_d(0x00000010u, 0); a.trap(0xA800); a.moveL_from_sp(0); a.moveL_d_a5(0, -216);
+
+    // Re-enable SysBeep via SndSetSysBeepState(1) -> SndGetSysBeepState(-220) == 1 -> _SysBeep(10) triggers beep!
+    a.clrW_to_sp(); a.moveW_imm_to_sp(1); a.moveL_imm_d(0x001C0008u, 0); a.trap(0xA800); a.tstW_from_sp();
+    a.pea_a5(-220); a.moveL_imm_d(0x00180008u, 0); a.trap(0xA800);
+    a.moveW_imm_to_sp(10); a.trap(0xA9C8); // _SysBeep (enabled!)
+
+    // SetDefaultOutputVolume(0x00800080) -> GetDefaultOutputVolume(-224) == 0x00800080 & audio.volume() == 0.5
+    a.clrW_to_sp(); a.moveL_imm_to_sp(0x00800080u); a.moveL_imm_d(0x02300018u, 0); a.trap(0xA800); a.tstW_from_sp();
+    a.clrW_to_sp(); a.pea_a5(-224); a.moveL_imm_d(0x022C0018u, 0); a.trap(0xA800); a.tstW_from_sp();
+
+    // SetSysBeepVolume(0x00400040) -> GetSysBeepVolume(-228) == 0x00400040
+    a.clrW_to_sp(); a.moveL_imm_to_sp(0x00400040u); a.moveL_imm_d(0x02280018u, 0); a.trap(0xA800); a.tstW_from_sp();
+    a.clrW_to_sp(); a.pea_a5(-228); a.moveL_imm_d(0x02240018u, 0); a.trap(0xA800); a.tstW_from_sp();
+
+    a.trap(0xA9F4); // _ExitToShell
+
+    a.label("str_orig_name");    a.emitPString("OrigNote.txt");
+    a.label("str_second_name");  a.emitPString("Second.txt");
+    a.label("str_prefs_name");   a.emitPString("Preferences");
+    a.label("str_fullpath_raw"); a.emitBytes(fullPathStr.data(), fullPathStr.size()); a.align2();
+    a.label("str_chartype_raw"); a.emitBytes("Az7 !", 5); a.align2();
+    a.label("str_translit_raw"); a.emitBytes("Hello Mac 7.5!", 14); a.align2();
+
+    ResourceFork rf = a.buildMacApp(2048);
+    std::string err;
+    ASSERT_TRUE(tb.launchApplication("AliasScriptSoundTest", rf, err)) << err;
+    for (int f = 0; f < 4 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    ASSERT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    ASSERT_TRUE(tb.isAppRunning());
+
+    // Stage 1 checks: SysBeep disabled -> beepRequested() == false!
+    EXPECT_FALSE(tb.sysBeepEnabled());
+    EXPECT_FALSE(tb.beepRequested());
+
+    // Rename OrigNote.txt -> RenamedNote.txt while alias exists, then trigger Stage 2!
+    ASSERT_EQ(tb.vfs().renameItem(MacVFS::DEFAULT_VREFNUM, MacVFS::PREFS_DIR_ID,
+                                  "OrigNote.txt", "RenamedNote.txt"), MacVFS::noErr);
+    tb.postKeyDown('r', 15, 0);
+    for (int f = 0; f < 6 && tb.isAppRunning() && !cpu.halted; ++f) tb.tickFrame(50000);
+    ASSERT_TRUE(cpu.lastError.empty()) << cpu.lastError;
+    EXPECT_FALSE(tb.isAppRunning());
+
+    // Sound Manager 3.x host-side checks (beep fired after re-enable + volume == 0.5!)
+    EXPECT_TRUE(tb.sysBeepEnabled());
+    EXPECT_TRUE(tb.beepRequested());
+    EXPECT_NEAR(audio.volume(), 0.5f, 0.01f);
+
+    uint32_t a5 = cpu.a[5] & 0x00FFFFFFu;
+    // Alias Manager checks
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 104)), 0); // NewAlias noErr
+    EXPECT_NE(mem.read32(a5 - 108), 0u);
+    EXPECT_EQ(mem.readPString(a5 - 500), "Macintosh HD");     // GetAliasInfo(-1) volume
+    EXPECT_EQ(mem.readPString(a5 - 570), "OrigNote.txt");     // GetAliasInfo(0) alias leaf
+    EXPECT_EQ(mem.readPString(a5 - 640), "Preferences");      // GetAliasInfo(1) parent
+    EXPECT_EQ(mem.readPString(a5 - 710), "System Folder");    // GetAliasInfo(2) grandparent
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 110)), 0); // ResolveAlias before rename
+    EXPECT_EQ(mem.read8(a5 - 112), 0u);                       // wasChanged == false before rename
+    EXPECT_EQ(mem.readPString(a5 - 800 + 6), "OrigNote.txt");
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 118)), 0); // ResolveAlias after rename
+    EXPECT_EQ(mem.read8(a5 - 120), 1u);                       // wasChanged == true after rename!
+    EXPECT_EQ(mem.readPString(a5 - 900 + 6), "RenamedNote.txt");
+    EXPECT_EQ(mem.readPString(a5 - 980), "RenamedNote.txt");  // GetAliasInfo(0) updated in place!
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 122)), 0); // NewAliasMinimal
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 126)), 0); // ResolveAlias on minimal alias
+    EXPECT_EQ(mem.readPString(a5 - 1060 + 6), "RenamedNote.txt");
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 130)), 0); // NewAliasMinimalFromFullPath
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 134)), 0); // ResolveAlias from full path
+    EXPECT_EQ(mem.readPString(a5 - 1140 + 6), "RenamedNote.txt");
+
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 138)), 0); // UpdateAlias noErr
+    EXPECT_EQ(mem.read8(a5 - 140), 1u);                       // first UpdateAlias changed
+    EXPECT_EQ(mem.read8(a5 - 142), 0u);                       // second UpdateAlias unchanged
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 144)), 0); // ResolveAliasFile
+    EXPECT_EQ(mem.read8(a5 - 146), 1u);                       // targetIsFolder == true
+    EXPECT_EQ(mem.read8(a5 - 148), 0u);                       // wasAliased == false
+
+    // Script Manager checks
+    EXPECT_EQ(mem.read32(a5 - 152), 0x0755u);                 // smVersion
+    EXPECT_EQ(mem.read32(a5 - 156), 1u);                      // smEnabled
+    EXPECT_EQ(mem.read32(a5 - 160), 0u);                      // smRegionCode (verUS)
+    EXPECT_EQ(mem.read32(a5 - 164), 0u);                      // smScriptSysFond (Chicago)
+    EXPECT_EQ(mem.read32(a5 - 168), 3u);                      // smScriptAppFond (Geneva)
+    EXPECT_EQ(mem.read32(a5 - 172), (3u << 16) | 12u);        // smScriptAppFondSize
+    EXPECT_EQ(mem.read16(a5 - 174), 0u);                      // FontToScript(Geneva) -> smRoman
+    EXPECT_EQ(mem.read16(a5 - 176), 1u);                      // FontToScript(16384) -> smJapanese
+    EXPECT_EQ(mem.read16(a5 - 178), 0u);                      // CharacterByteType -> smSingleByte
+    EXPECT_EQ(mem.read16(a5 - 180), 0x2001u);                 // 'A' -> smCharUpper | smCharAscii
+    EXPECT_EQ(mem.read16(a5 - 182), 0x0001u);                 // 'z' -> smCharLower | smCharAscii
+    EXPECT_EQ(mem.read16(a5 - 184), 0x0100u);                 // '7' -> smPunctNumber
+    EXPECT_EQ(mem.read16(a5 - 186), 0x0300u);                 // ' ' -> smPunctBlank
+    EXPECT_EQ(mem.read16(a5 - 188), 0x0000u);                 // '!' -> smPunctNormal
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 206)), 0);
+    EXPECT_EQ(static_cast<int16_t>(mem.read16(a5 - 208)), 0);
+    auto readHandleStr = [&](uint32_t h) {
+        uint32_t sz = mem.getHandleSize(h);
+        uint32_t p = mem.derefHandle(h);
+        std::string s(sz, '\0');
+        if (p && sz > 0) mem.readBytes(p, s.data(), sz);
+        return s;
+    };
+    EXPECT_EQ(readHandleStr(mem.read32(a5 - 200)), "HELLO MAC 7.5!");
+    EXPECT_EQ(readHandleStr(mem.read32(a5 - 204)), "hello mac 7.5!");
+
+    // Sound Manager 3.x RAM return checks
+    EXPECT_EQ(mem.read16(a5 - 116), 0u);                      // SndGetSysBeepState == 0 after disable
+    EXPECT_EQ(mem.read16(a5 - 220), 1u);                      // SndGetSysBeepState == 1 after enable
+    EXPECT_EQ(mem.read32(a5 - 212), 0x03008000u);             // SndSoundManagerVersion 3.0.0
+    EXPECT_EQ(mem.read32(a5 - 216), 0x01008000u);             // MACEVersion 1.0.0
+    EXPECT_EQ(mem.read32(a5 - 224), 0x00800080u);             // GetDefaultOutputVolume
+    EXPECT_EQ(mem.read32(a5 - 228), 0x00400040u);             // GetSysBeepVolume
+}
+
 } // namespace
 } // namespace mac

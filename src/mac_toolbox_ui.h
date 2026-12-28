@@ -67,6 +67,8 @@ struct TERec {
     std::string text;
     size_t selStart = 0;
     size_t selEnd = 0;
+    size_t selAnchor = 0;
+    int scrollX = 0;
     bool active = false;
     bool multiline = false;
     bool passwordMode = false;
@@ -108,8 +110,15 @@ std::string TEGetText(const TERef& te);
 void TEActivate(const TERef& te);
 void TEDeactivate(const TERef& te);
 void TESetSelect(const TERef& te, size_t selStart, size_t selEnd);
-bool TEKey(const TERef& te, uint8_t ch);
-size_t TEClick(const TERef& te, int16_t localH, int16_t localV);
+bool TEKey(const TERef& te, uint8_t ch, bool shift = false);
+size_t TEHitTest(const TERef& te, int16_t localH, int16_t localV);
+size_t TEClick(const TERef& te, int16_t localH, int16_t localV, bool extendSelection = false);
+size_t TEDragSelect(const TERef& te, int16_t localH, int16_t localV);
+void TEDoubleClick(const TERef& te, int16_t localH, int16_t localV);
+std::string TEGetSelectedText(const TERef& te);
+std::string TECopy(const TERef& te);
+std::string TECut(const TERef& te);
+bool TEPaste(const TERef& te, const std::string& text);
 
 void TEUpdate(QuickDraw& qd, const TERef& te, const std::string& placeholder = {});
 

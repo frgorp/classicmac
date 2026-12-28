@@ -3,6 +3,7 @@
 #include "fonts.h"
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace mac {
 
@@ -140,34 +141,176 @@ static void drawAuthorStyledControl(QuickDraw& qd, const WidgetPaintState& state
         shown = state.placeholder;
         isPh = true;
     }
-    if (state.focused && !isButton && state.kind != WidgetControlKind::PopupSelect) {
-        size_t c = std::min(state.cursorPos, shown.size());
-        shown.insert(c, 1, '|');
-    }
     if (isPh) textC = {112, 117, 122};
 
-    if (useTT && !shown.empty()) {
+    size_t len = shown.size();
+    size_t sel0 = (!isPh && state.hasSelectionRange) ? std::min(state.selStart, len) : std::min(state.cursorPos, len);
+    size_t sel1 = (!isPh && state.hasSelectionRange) ? std::min(state.selEnd, len) : sel0;
+    if (sel0 > sel1) std::swap(sel0, sel1);
+    bool hasSel = (!isPh && !isButton && state.kind != WidgetControlKind::PopupSelect && sel1 > sel0);
+    size_t caretIdx = std::min(state.cursorPos, len);
+    const RGBColor hiliteBlue = state.focused ? RGBColor{176, 210, 255} : RGBColor{212, 222, 238};
+
+    if (!isButton && state.kind == WidgetControlKind::TextArea) {
+        TTFontSpec fs;
+        fs.family = TTFontFamily::Sans;
+        fs.sizePx = std::clamp(state.fontSizePx, 10.0f, 24.0f);
+        auto fm = useTT ? tt.metrics(fs) : TTFontMetrics{};
+        float lh = useTT ? std::max(14.0f, fm.height) : static_cast<float>(BitmapFonts::lineHeight(FONT_GENEVA) + 1);
+        float asc = useTT ? fm.ascent : static_cast<float>(BitmapFonts::fontAscent(FONT_GENEVA));
+        float startX = static_cast<float>(r.left + 6);
+        float maxW = std::max(16.0f, static_cast<float>(r.width() - 12));
+
+        // Break into visual wrapped lines preserving character indices
+        struct LineInfo { size_t start = 0; size_t end = 0; float y = 0.0f; };
+        std::vector<LineInfo> lines;
+        float curY = static_cast<float>(r.top + 4);
+        size_t pos = 0;
+        while (pos <= shown.size()) {
+            size_t nl = shown.find('\n', pos);
+            size_t segEnd = (nl == std::string::npos) ? shown.size() : nl;
+            size_t cur = pos;
+            if (cur == segEnd) {
+                lines.push_back({cur, segEnd, curY});
+                curY += lh;
+            } else {
+                while (cur < segEnd) {
+                    float acc = 0.0f;
+                    size_t next = cur;
+                    while (next < segEnd) {
+                        float cw = useTT
+                            ? tt.measureText(fs, shown.data() + next, 1)
+                            : static_cast<float>(BitmapFonts::charWidth(FONT_GENEVA, static_cast<uint8_t>(shown[next])));
+                        if (next > cur && acc + cw > maxW) break;
+                        acc += cw;
+                        ++next;
+                    }
+                    lines.push_back({cur, next, curY});
+                    curY += lh;
+                    cur = next;
+                }
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+        if (lines.empty()) lines.push_back({0, 0, static_cast<float>(r.top + 4)});
+
+        auto measureSub = [&](size_t a, size_t b) -> float {
+            if (b <= a) return 0.0f;
+            return useTT
+                ? tt.measureText(fs, shown.data() + a, b - a)
+                : static_cast<float>(BitmapFonts::stringWidth(FONT_GENEVA, shown.substr(a, b - a)));
+        };
+
+        for (const auto& ln : lines) {
+            if (ln.y > static_cast<float>(r.bottom)) break;
+            if (hasSel && sel0 < ln.end && sel1 > ln.start) {
+                size_t hs = std::max(sel0, ln.start);
+                size_t he = std::min(sel1, ln.end);
+                float x0 = startX + measureSub(ln.start, hs);
+                float x1 = startX + measureSub(ln.start, he);
+                if (x1 > x0) {
+                    MacRect hr{static_cast<int16_t>(std::floor(ln.y)), static_cast<int16_t>(std::floor(x0)),
+                               static_cast<int16_t>(std::ceil(ln.y + lh)), static_cast<int16_t>(std::ceil(x1))};
+                    qd.fillRectRGB(hr, hiliteBlue);
+                }
+            }
+            if (ln.end > ln.start) {
+                if (useTT) {
+                    tt.drawText(qd, fs, shown.data() + ln.start, ln.end - ln.start, startX, ln.y + asc, textC, 255);
+                } else {
+                    qd.state().txFont = FONT_GENEVA;
+                    qd.state().txFace = STYLE_PLAIN;
+                    qd.state().txMode = srcOr;
+                    qd.setForeColor(textC);
+                    qd.drawStringAt(static_cast<int16_t>(std::lround(startX)),
+                                    static_cast<int16_t>(std::lround(ln.y + asc)),
+                                    shown.substr(ln.start, ln.end - ln.start));
+                }
+            }
+            if (state.focused && !hasSel && caretIdx >= ln.start && caretIdx <= ln.end) {
+                float cx = startX + measureSub(ln.start, caretIdx);
+                qd.setForeColor(textC);
+                qd.moveTo(static_cast<int16_t>(std::lround(cx)), static_cast<int16_t>(std::floor(ln.y)));
+                qd.lineTo(static_cast<int16_t>(std::lround(cx)), static_cast<int16_t>(std::ceil(ln.y + lh) - 1));
+            }
+        }
+    } else if (useTT) {
         TTFontSpec fs;
         fs.family = TTFontFamily::Sans;
         fs.sizePx = std::clamp(state.fontSizePx, 10.0f, 24.0f);
         auto fm = tt.metrics(fs);
-        float tw = tt.measureText(fs, shown);
+        float tw = shown.empty() ? 0.0f : tt.measureText(fs, shown);
+        float maxW = std::max(16.0f, static_cast<float>(r.width() - 12));
+        float scrollX = 0.0f;
+        if (!isButton && state.kind != WidgetControlKind::PopupSelect && !isPh && tw > maxW) {
+            float caretX = tt.measureText(fs, shown.data(), caretIdx);
+            if (caretX > maxW - 4.0f) scrollX = std::min(tw - maxW + 4.0f, caretX - (maxW - 4.0f));
+        }
         float tx = isButton
                        ? (static_cast<float>(r.left) + (static_cast<float>(r.width()) - tw) * 0.5f)
-                       : static_cast<float>(r.left + 6);
+                       : (static_cast<float>(r.left + 6) - scrollX);
         float baseline = static_cast<float>(r.top) +
                          (static_cast<float>(r.height()) + fm.capHeight) * 0.5f;
-        tt.drawText(qd, fs, shown.data(), shown.size(), tx, baseline, textC, 255);
-    } else if (!shown.empty()) {
+        int hy0 = std::max<int>(r.top + 2, static_cast<int>(std::floor(baseline - fm.ascent)));
+        int hy1 = std::min<int>(r.bottom - 2, static_cast<int>(std::ceil(baseline + std::max(2.0f, fm.descent))));
+        if (hy1 <= hy0) { hy0 = r.top + 2; hy1 = r.bottom - 2; }
+
+        if (hasSel) {
+            float x0 = tx + tt.measureText(fs, shown.data(), sel0);
+            float x1 = tx + tt.measureText(fs, shown.data(), sel1);
+            if (x1 > x0) {
+                MacRect hr{static_cast<int16_t>(hy0), static_cast<int16_t>(std::floor(x0)),
+                           static_cast<int16_t>(hy1), static_cast<int16_t>(std::ceil(x1))};
+                qd.fillRectRGB(hr, hiliteBlue);
+            }
+        }
+        if (!shown.empty()) {
+            tt.drawText(qd, fs, shown.data(), shown.size(), tx, baseline, textC, 255);
+        }
+        if (state.focused && !isButton && state.kind != WidgetControlKind::PopupSelect && !hasSel) {
+            float cx = tx + tt.measureText(fs, shown.data(), caretIdx);
+            qd.setForeColor(textC);
+            qd.moveTo(static_cast<int16_t>(std::lround(cx)), static_cast<int16_t>(hy0));
+            qd.lineTo(static_cast<int16_t>(std::lround(cx)), static_cast<int16_t>(std::max(hy0, hy1 - 1)));
+        }
+    } else {
         qd.state().txFont = FONT_GENEVA;
         qd.state().txFace = STYLE_PLAIN;
         qd.state().txMode = srcOr;
         qd.setForeColor(textC);
         if (isButton) {
-            qd.drawCenteredString(r, shown);
+            if (!shown.empty()) qd.drawCenteredString(r, shown);
         } else {
+            int maxW = std::max(16, r.width() - 12);
+            int totalW = BitmapFonts::stringWidth(FONT_GENEVA, shown);
+            int scrollX = 0;
+            if (!isPh && totalW > maxW) {
+                int caretX = BitmapFonts::stringWidth(FONT_GENEVA, shown.substr(0, caretIdx));
+                if (caretX > maxW - 4) scrollX = std::min(totalW - maxW + 4, caretX - (maxW - 4));
+            }
+            int tx = r.left + 6 - scrollX;
             int ty = r.top + (r.height() + BitmapFonts::fontAscent(FONT_GENEVA)) / 2 - 1;
-            qd.drawStringAt(static_cast<int16_t>(r.left + 6), static_cast<int16_t>(ty), shown);
+            int hy0 = std::max<int>(r.top + 2, ty - BitmapFonts::fontAscent(FONT_GENEVA) - 1);
+            int hy1 = std::min<int>(r.bottom - 2, hy0 + BitmapFonts::lineHeight(FONT_GENEVA) + 2);
+            if (hasSel) {
+                int x0 = tx + BitmapFonts::stringWidth(FONT_GENEVA, shown.substr(0, sel0));
+                int x1 = tx + BitmapFonts::stringWidth(FONT_GENEVA, shown.substr(0, sel1));
+                if (x1 > x0) {
+                    qd.fillRectRGB({static_cast<int16_t>(hy0), static_cast<int16_t>(x0),
+                                    static_cast<int16_t>(hy1), static_cast<int16_t>(x1)}, hiliteBlue);
+                }
+            }
+            if (!shown.empty()) {
+                qd.setForeColor(textC);
+                qd.drawStringAt(static_cast<int16_t>(tx), static_cast<int16_t>(ty), shown);
+            }
+            if (state.focused && state.kind != WidgetControlKind::PopupSelect && !hasSel) {
+                int cx = tx + BitmapFonts::stringWidth(FONT_GENEVA, shown.substr(0, caretIdx));
+                qd.setForeColor(textC);
+                qd.moveTo(static_cast<int16_t>(cx), static_cast<int16_t>(hy0));
+                qd.lineTo(static_cast<int16_t>(cx), static_cast<int16_t>(std::max(hy0, hy1 - 1)));
+            }
         }
     }
 
@@ -277,7 +420,17 @@ void MacToolboxWidgetAdapter::drawControl(QuickDraw& qd, const WidgetPaintState&
             bool pwd = (state.kind == WidgetControlKind::PasswordField);
             auto te = TENew(state.bounds, state.bounds, multi, pwd);
             TESetText(te, state.text);
-            TESetSelect(te, state.cursorPos, state.cursorPos);
+            if (state.hasSelectionRange) {
+                size_t len = state.text.size();
+                size_t s0 = std::min(state.selStart, len);
+                size_t s1 = std::min(state.selEnd, len);
+                if (s0 > s1) std::swap(s0, s1);
+                te->selStart = s0;
+                te->selEnd = s1;
+                te->selAnchor = (state.cursorPos == s0) ? s1 : s0;
+            } else {
+                TESetSelect(te, state.cursorPos, state.cursorPos);
+            }
             if (state.focused) TEActivate(te);
             else TEDeactivate(te);
             te->enabled = state.enabled;
@@ -288,25 +441,142 @@ void MacToolboxWidgetAdapter::drawControl(QuickDraw& qd, const WidgetPaintState&
 }
 
 size_t MacToolboxWidgetAdapter::hitTestTextCursor(const WidgetPaintState& state, int localClickX) const {
+    return hitTestTextCursor2D(state, localClickX, state.bounds.top + state.bounds.height() / 2);
+}
+
+size_t MacToolboxWidgetAdapter::hitTestTextCursor2D(const WidgetPaintState& state, int localClickX, int localClickY) const {
+    auto& tt = TrueTypeFonts::instance();
+    if (state.hasAuthorStyle && tt.available()) {
+        std::string shown = (state.kind == WidgetControlKind::PasswordField)
+                                ? std::string(state.text.size(), '*') : state.text;
+        if (shown.empty()) return 0;
+        TTFontSpec fs;
+        fs.family = TTFontFamily::Sans;
+        fs.sizePx = std::clamp(state.fontSizePx, 10.0f, 24.0f);
+        const MacRect& r = state.bounds;
+
+        if (state.kind == WidgetControlKind::TextArea) {
+            auto fm = tt.metrics(fs);
+            float lh = std::max(14.0f, fm.height);
+            float startX = static_cast<float>(r.left + 6);
+            float maxW = std::max(16.0f, static_cast<float>(r.width() - 12));
+            struct LineInfo { size_t start = 0; size_t end = 0; float y = 0.0f; };
+            std::vector<LineInfo> lines;
+            float curY = static_cast<float>(r.top + 4);
+            size_t pos = 0;
+            while (pos <= shown.size()) {
+                size_t nl = shown.find('\n', pos);
+                size_t segEnd = (nl == std::string::npos) ? shown.size() : nl;
+                size_t cur = pos;
+                if (cur == segEnd) {
+                    lines.push_back({cur, segEnd, curY});
+                    curY += lh;
+                } else {
+                    while (cur < segEnd) {
+                        float acc = 0.0f;
+                        size_t next = cur;
+                        while (next < segEnd) {
+                            float cw = tt.measureText(fs, shown.data() + next, 1);
+                            if (next > cur && acc + cw > maxW) break;
+                            acc += cw;
+                            ++next;
+                        }
+                        lines.push_back({cur, next, curY});
+                        curY += lh;
+                        cur = next;
+                    }
+                }
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+            if (lines.empty()) return 0;
+            int targetLine = 0;
+            float clickY = static_cast<float>(localClickY);
+            if (clickY < lines.front().y) targetLine = 0;
+            else if (clickY >= lines.back().y + lh) targetLine = static_cast<int>(lines.size()) - 1;
+            else {
+                for (int li = 0; li < static_cast<int>(lines.size()); ++li) {
+                    if (clickY >= lines[static_cast<size_t>(li)].y && clickY < lines[static_cast<size_t>(li)].y + lh) {
+                        targetLine = li;
+                        break;
+                    }
+                }
+            }
+            const auto& ln = lines[static_cast<size_t>(targetLine)];
+            float relX = static_cast<float>(localClickX) - startX;
+            if (relX <= 0.0f) return ln.start;
+            float prevW = 0.0f;
+            for (size_t i = ln.start; i < ln.end; ++i) {
+                float nextW = tt.measureText(fs, shown.data() + ln.start, (i + 1) - ln.start);
+                if (relX < (prevW + nextW) * 0.5f) return i;
+                prevW = nextW;
+            }
+            return ln.end;
+        }
+
+        float tw = tt.measureText(fs, shown);
+        float maxW = std::max(16.0f, static_cast<float>(r.width() - 12));
+        float scrollX = 0.0f;
+        if (tw > maxW) {
+            size_t caretIdx = std::min(state.cursorPos, shown.size());
+            float caretX = tt.measureText(fs, shown.data(), caretIdx);
+            if (caretX > maxW - 4.0f) scrollX = std::min(tw - maxW + 4.0f, caretX - (maxW - 4.0f));
+        }
+        float relX = static_cast<float>(localClickX) - (static_cast<float>(r.left + 6) - scrollX);
+        if (relX <= 0.0f) return 0;
+        float prevW = 0.0f;
+        for (size_t i = 0; i < shown.size(); ++i) {
+            float nextW = tt.measureText(fs, shown.data(), i + 1);
+            if (relX < (prevW + nextW) * 0.5f) return i;
+            prevW = nextW;
+        }
+        return shown.size();
+    }
+
     using namespace toolbox_ui;
     bool multi = (state.kind == WidgetControlKind::TextArea);
     bool pwd = (state.kind == WidgetControlKind::PasswordField);
     auto te = TENew(state.bounds, state.bounds, multi, pwd);
     TESetText(te, state.text);
-    return TEClick(te, static_cast<int16_t>(localClickX), state.bounds.top);
+    TESetSelect(te, state.cursorPos, state.cursorPos);
+    return TEHitTest(te, static_cast<int16_t>(localClickX), static_cast<int16_t>(localClickY));
 }
 
-bool MacToolboxWidgetAdapter::handleTextKey(std::string& value, size_t& cursor, uint8_t ascii, bool multiline) const {
+bool IWidgetFramework::handleTextKeyEx(std::string& value,
+                                       size_t& selAnchor,
+                                       size_t& selStart,
+                                       size_t& selEnd,
+                                       uint8_t ascii,
+                                       bool shift,
+                                       bool multiline) const {
     using namespace toolbox_ui;
     auto te = TENew({0, 0, 22, 200}, {0, 0, 22, 200}, multiline, false);
     TESetText(te, value);
-    TESetSelect(te, cursor, cursor);
-    bool consumed = TEKey(te, ascii);
+    size_t len = value.size();
+    te->selStart = std::min(selStart, len);
+    te->selEnd = std::min(selEnd, len);
+    if (te->selStart > te->selEnd) std::swap(te->selStart, te->selEnd);
+    te->selAnchor = std::min(selAnchor, len);
+    bool consumed = TEKey(te, ascii, shift);
     if (consumed) {
         value = TEGetText(te);
-        cursor = te->selStart;
+        selAnchor = te->selAnchor;
+        selStart = te->selStart;
+        selEnd = te->selEnd;
     }
     return consumed;
+}
+
+bool MacToolboxWidgetAdapter::handleTextKey(std::string& value, size_t& cursor, uint8_t ascii, bool multiline) const {
+    size_t anc = cursor, s0 = cursor, s1 = cursor;
+    bool consumed = handleTextKeyEx(value, anc, s0, s1, ascii, false, multiline);
+    if (consumed) cursor = (anc == s0) ? s1 : s0;
+    return consumed;
+}
+
+bool MacToolboxWidgetAdapter::handleTextKeyEx(std::string& value, size_t& selAnchor, size_t& selStart, size_t& selEnd,
+                                              uint8_t ascii, bool shift, bool multiline) const {
+    return IWidgetFramework::handleTextKeyEx(value, selAnchor, selStart, selEnd, ascii, shift, multiline);
 }
 
 // =========================================================================
@@ -394,19 +664,63 @@ void QuickDrawFlatWidgetAdapter::drawControl(QuickDraw& qd, const WidgetPaintSta
                           : (state.kind == WidgetControlKind::PasswordField
                                  ? std::string(state.text.size(), '*')
                                  : state.text);
-        if (state.focused) {
-            size_t cur = std::min(state.cursorPos, shown.size());
-            shown.insert(cur, 1, '|');
-        }
+        bool isPh = state.text.empty() && !state.focused && !state.placeholder.empty();
+        size_t len = shown.size();
+        size_t sel0 = (!isPh && state.hasSelectionRange) ? std::min(state.selStart, len) : std::min(state.cursorPos, len);
+        size_t sel1 = (!isPh && state.hasSelectionRange) ? std::min(state.selEnd, len) : sel0;
+        if (sel0 > sel1) std::swap(sel0, sel1);
+        bool hasSel = (!isPh && sel1 > sel0);
+        size_t caretIdx = std::min(state.cursorPos, len);
+
+        MacRect innerGlobal = {
+            static_cast<int16_t>(saved.origin.v + r.top + 1),
+            static_cast<int16_t>(saved.origin.h + r.left + 4),
+            static_cast<int16_t>(saved.origin.v + r.bottom - 1),
+            static_cast<int16_t>(saved.origin.h + r.right - 4)
+        };
+        qd.setClipRect({
+            std::max(saved.clipRect.top, innerGlobal.top),
+            std::max(saved.clipRect.left, innerGlobal.left),
+            std::min(saved.clipRect.bottom, innerGlobal.bottom),
+            std::min(saved.clipRect.right, innerGlobal.right)
+        });
         qd.state().txFont = FONT_GENEVA;
         qd.state().txFace = STYLE_PLAIN;
         qd.state().txMode = srcOr;
+
         int maxW = std::max(16, r.width() - 10);
-        while (shown.size() > 1 && BitmapFonts::stringWidth(FONT_GENEVA, shown) > maxW) {
-            shown.erase(shown.begin());
+        int totalW = BitmapFonts::stringWidth(FONT_GENEVA, shown);
+        int scrollX = 0;
+        if (!isPh && totalW > maxW) {
+            int caretX = BitmapFonts::stringWidth(FONT_GENEVA, shown.substr(0, caretIdx));
+            if (caretX > maxW - 4) scrollX = std::min(totalW - maxW + 4, caretX - (maxW - 4));
         }
+        int baseX = r.left + 5 - scrollX;
         int textY = r.top + std::max(10, (r.height() + BitmapFonts::fontAscent(FONT_GENEVA)) / 2 - 1);
-        qd.drawStringAt(static_cast<int16_t>(r.left + 5), static_cast<int16_t>(textY), shown);
+        int hy0 = std::max<int>(r.top + 2, textY - BitmapFonts::fontAscent(FONT_GENEVA) - 1);
+        int hy1 = std::min<int>(r.bottom - 2, hy0 + BitmapFonts::lineHeight(FONT_GENEVA) + 2);
+        MacRect selRect{0, 0, 0, 0};
+        if (hasSel) {
+            int hx0 = baseX + BitmapFonts::stringWidth(FONT_GENEVA, shown.substr(0, sel0));
+            int hx1 = baseX + BitmapFonts::stringWidth(FONT_GENEVA, shown.substr(0, sel1));
+            if (hx1 > hx0) {
+                selRect = {static_cast<int16_t>(hy0), static_cast<int16_t>(hx0),
+                           static_cast<int16_t>(hy1), static_cast<int16_t>(hx1)};
+                if (qd.colorMode()) qd.fillRectRGB(selRect, state.focused ? RGBColor{176, 210, 255} : RGBColor{212, 222, 238});
+            }
+        }
+        if (isPh && qd.colorMode()) qd.setForeColor({132, 136, 152});
+        else qd.setForeColor({0, 0, 0});
+        qd.drawStringAt(static_cast<int16_t>(baseX), static_cast<int16_t>(textY), shown);
+        if (hasSel && !qd.colorMode() && !selRect.empty()) {
+            qd.invertRect(selRect);
+        }
+        if (state.focused && !hasSel) {
+            int cx = baseX + BitmapFonts::stringWidth(FONT_GENEVA, shown.substr(0, caretIdx));
+            qd.setForeColor({0, 0, 0});
+            qd.moveTo(static_cast<int16_t>(cx), static_cast<int16_t>(hy0));
+            qd.lineTo(static_cast<int16_t>(cx), static_cast<int16_t>(std::max(hy0, hy1 - 1)));
+        }
     }
 
     qd.state() = saved;
@@ -417,9 +731,19 @@ size_t QuickDrawFlatWidgetAdapter::hitTestTextCursor(const WidgetPaintState& sta
     return helper.hitTestTextCursor(state, localClickX);
 }
 
+size_t QuickDrawFlatWidgetAdapter::hitTestTextCursor2D(const WidgetPaintState& state, int localClickX, int localClickY) const {
+    MacToolboxWidgetAdapter helper;
+    return helper.hitTestTextCursor2D(state, localClickX, localClickY);
+}
+
 bool QuickDrawFlatWidgetAdapter::handleTextKey(std::string& value, size_t& cursor, uint8_t ascii, bool multiline) const {
     MacToolboxWidgetAdapter helper;
     return helper.handleTextKey(value, cursor, ascii, multiline);
+}
+
+bool QuickDrawFlatWidgetAdapter::handleTextKeyEx(std::string& value, size_t& selAnchor, size_t& selStart, size_t& selEnd,
+                                                 uint8_t ascii, bool shift, bool multiline) const {
+    return IWidgetFramework::handleTextKeyEx(value, selAnchor, selStart, selEnd, ascii, shift, multiline);
 }
 
 // =========================================================================

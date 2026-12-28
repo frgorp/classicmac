@@ -478,6 +478,23 @@ ClassicMacApp::ClassicMacApp(const LaunchOptions& opts)
     }
 
     audio_.setMuted(opts_.muteAudio);
+    // Wire WebEngine <video>/<audio> decoded stereo PCM16 into MacAudio channel 3000
+    // (shared by embedded MacWeb 7.5 (OS), MacWeb (68k), and MacWeb (PPC)!).
+    tb_.webEngine().onAudioPcm = [this](const int16_t* samples, size_t sampleCount, int sampleRate, int channels) {
+        if (!samples || sampleCount == 0 || audio_.isMuted()) return;
+        int ch = std::clamp(channels, 1, 2);
+        size_t numFrames = sampleCount / static_cast<size_t>(ch);
+        if (numFrames == 0) return;
+        if (audio_.queuedStreamFrames(3000) > 44100u) return; // Cap queue latency at ~1s
+        const size_t totalSamples = numFrames * static_cast<size_t>(ch);
+        std::vector<uint8_t> bePcm(totalSamples * 2u);
+        for (size_t i = 0; i < totalSamples; ++i) {
+            uint16_t u = static_cast<uint16_t>(samples[i]);
+            bePcm[i * 2u + 0u] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+            bePcm[i * 2u + 1u] = static_cast<uint8_t>(u & 0xFFu);
+        }
+        audio_.enqueueStreamPcm(3000, bePcm.data(), numFrames, ch, 16, static_cast<double>(sampleRate));
+    };
     qd_.setColorMode(opts_.colorMode);
     qd_.setHiResMode(opts_.hiResMode);
     if (opts_.crtPreset) shaders_.applyClassicCRTPreset();
@@ -557,6 +574,8 @@ bool ClassicMacApp::launchBuiltinPPCDemo(const std::string& name) {
 }
 
 ClassicMacApp::~ClassicMacApp() {
+    tb_.webEngine().onAudioPcm = nullptr;
+    audio_.stopStream(3000);
     tb_.setAudio(nullptr);
     desktop_.ppcToolbox().setAudio(nullptr);
     audio_.shutdown();
@@ -1149,13 +1168,18 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
                 if (sym == SDLK_EQUALS || sym == SDLK_PLUS || sym == SDLK_KP_PLUS) { zoomWindowBy(1.25); return; }
                 if (sym == SDLK_MINUS || sym == SDLK_KP_MINUS) { zoomWindowBy(0.8); return; }
             }
-            if (sym == SDLK_F5) { cpuPaused_ = !cpuPaused_; return; }
+            if (sym == SDLK_F5) {
+                if (cpuPaused_ && desktop_.isRunningPPCApp()) snapshotPPCDbgRegs();
+                cpuPaused_ = !cpuPaused_;
+                return;
+            }
             if (showDebugWin_ && (desktop_.isRunning68kApp() || desktop_.isRunningPPCApp())) {
                 if (desktop_.isRunningPPCApp()) {
                     auto& ppc = desktop_.ppcCpu();
                     if (sym == SDLK_F8) {
                         cpuPaused_ = true;
                         if (!ppc.halted) {
+                            snapshotPPCDbgRegs();
                             if (mod & KMOD_SHIFT) ppc.stepOut();
                             else ppc.stepOver();
                             texDirty_ = true;
@@ -1164,11 +1188,12 @@ void ClassicMacApp::handleSDLEvent(const void* sdlEventPtr) {
                     }
                     if (sym == SDLK_F10) {
                         cpuPaused_ = true;
-                        if (!ppc.halted) { ppc.step(); texDirty_ = true; }
+                        if (!ppc.halted) { snapshotPPCDbgRegs(); ppc.step(); texDirty_ = true; }
                         return;
                     }
                     if (sym == SDLK_F11) {
                         cpuPaused_ = true;
+                        snapshotPPCDbgRegs();
                         for (int si = 0; si < 10 && !ppc.halted; ++si) {
                             ppc.step();
                             if (si > 0 && (ppc.hitBreakpoint || ppc.hitWatchpoint)) break;
@@ -1822,16 +1847,20 @@ void ClassicMacApp::renderDebuggerWindow() {
             ImGui::Separator();
 
             // Execution Control Toolbar
-            if (ImGui::Button(cpuPaused_ ? "Run (F5)##ppc" : "Pause (F5)##ppc")) cpuPaused_ = !cpuPaused_;
+            if (ImGui::Button(cpuPaused_ ? "Run (F5)##ppc" : "Pause (F5)##ppc")) {
+                if (cpuPaused_) snapshotPPCDbgRegs();
+                cpuPaused_ = !cpuPaused_;
+            }
             ImGui::SameLine();
             if (ImGui::Button("Step 1 (F10)##ppc")) {
                 cpuPaused_ = true;
-                if (ppcRunning && !ppc.halted) { ppc.step(); texDirty_ = true; }
+                if (ppcRunning && !ppc.halted) { snapshotPPCDbgRegs(); ppc.step(); texDirty_ = true; }
             }
             ImGui::SameLine();
             if (ImGui::Button("Step 10 (F11)##ppc")) {
                 cpuPaused_ = true;
                 if (ppcRunning && !ppc.halted) {
+                    snapshotPPCDbgRegs();
                     for (int i = 0; i < 10 && !ppc.halted; ++i) {
                         ppc.step();
                         if (i > 0 && (ppc.hitBreakpoint || ppc.hitWatchpoint)) break;
@@ -1842,17 +1871,18 @@ void ClassicMacApp::renderDebuggerWindow() {
             ImGui::SameLine();
             if (ImGui::Button("Step Over (F8)##ppc")) {
                 cpuPaused_ = true;
-                if (ppcRunning && !ppc.halted) { ppc.stepOver(); texDirty_ = true; }
+                if (ppcRunning && !ppc.halted) { snapshotPPCDbgRegs(); ppc.stepOver(); texDirty_ = true; }
             }
             ImGui::SameLine();
             if (ImGui::Button("Step Out (Shift+F8)##ppc")) {
                 cpuPaused_ = true;
-                if (ppcRunning && !ppc.halted) { ppc.stepOut(); texDirty_ = true; }
+                if (ppcRunning && !ppc.halted) { snapshotPPCDbgRegs(); ppc.stepOut(); texDirty_ = true; }
             }
             ImGui::SameLine();
             if (ImGui::Button("Reset PPC")) {
                 ppcTb.stopApplication();
                 ppc.reset();
+                ppcPrevValid_ = false;
                 cpuPaused_ = false;
                 ppcDbgStatus_ = "PowerPC CPU reset";
             }
@@ -1906,14 +1936,31 @@ void ClassicMacApp::renderDebuggerWindow() {
                 ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "%s", ppcDbgStatus_.c_str());
             }
 
-            ImGui::Text("PC=$%08X  LR=$%08X  CTR=$%08X  MSR=$%08X  FPSCR=$%08X",
-                        ppc.pc, ppc.lr, ppc.ctr, ppc.msr, ppc.fpscr);
-            ImGui::Text("XER=$%08X [%s%s%s]   CR=$%08X",
-                        ppc.xer,
-                        (ppc.xer & ppc_xer::SO) ? "SO " : "-- ",
-                        (ppc.xer & ppc_xer::OV) ? "OV " : "-- ",
-                        (ppc.xer & ppc_xer::CA) ? "CA"  : "--",
-                        ppc.cr);
+            const ImVec4 kAmber(1.0f, 0.74f, 0.18f, 1.0f);
+            auto sprText = [&](const char* fmt, bool changed, uint32_t val) {
+                if (ppcPrevValid_ && changed) ImGui::TextColored(kAmber, fmt, val);
+                else ImGui::Text(fmt, val);
+            };
+            sprText("PC=$%08X",  ppc.pc  != ppcPrevPc_,  ppc.pc);  ImGui::SameLine();
+            sprText(" LR=$%08X", ppc.lr  != ppcPrevLr_,  ppc.lr);  ImGui::SameLine();
+            sprText(" CTR=$%08X", ppc.ctr != ppcPrevCtr_, ppc.ctr); ImGui::SameLine();
+            ImGui::Text(" MSR=$%08X  FPSCR=$%08X", ppc.msr, ppc.fpscr);
+
+            if (ppcPrevValid_ && ppc.xer != ppcPrevXer_) {
+                ImGui::TextColored(kAmber, "XER=$%08X [%s%s%s]",
+                                   ppc.xer,
+                                   (ppc.xer & ppc_xer::SO) ? "SO " : "-- ",
+                                   (ppc.xer & ppc_xer::OV) ? "OV " : "-- ",
+                                   (ppc.xer & ppc_xer::CA) ? "CA"  : "--");
+            } else {
+                ImGui::Text("XER=$%08X [%s%s%s]",
+                            ppc.xer,
+                            (ppc.xer & ppc_xer::SO) ? "SO " : "-- ",
+                            (ppc.xer & ppc_xer::OV) ? "OV " : "-- ",
+                            (ppc.xer & ppc_xer::CA) ? "CA"  : "--");
+            }
+            ImGui::SameLine();
+            sprText("   CR=$%08X", ppc.cr != ppcPrevCr_, ppc.cr);
             // Decode CR0..CR7 individually as LT/GT/EQ/SO
             std::string crLine;
             for (uint32_t cf = 0; cf < 8u; ++cf) {
@@ -2067,8 +2114,13 @@ void ClassicMacApp::renderDebuggerWindow() {
                     }
                     ImGui::Separator();
                     for (int i = 0; i < 16; ++i) {
-                        ImGui::Text("%-7s=$%08X   %-7s=$%08X",
-                                    kGprAbi[i], ppc.gpr[i], kGprAbi[i + 16], ppc.gpr[i + 16]);
+                        bool chL = ppcPrevValid_ && (ppc.gpr[i] != ppcPrevGpr_[static_cast<size_t>(i)]);
+                        bool chR = ppcPrevValid_ && (ppc.gpr[i + 16] != ppcPrevGpr_[static_cast<size_t>(i + 16)]);
+                        if (chL) ImGui::TextColored(kAmber, "%-7s=$%08X", kGprAbi[i], ppc.gpr[i]);
+                        else     ImGui::Text("%-7s=$%08X", kGprAbi[i], ppc.gpr[i]);
+                        ImGui::SameLine(175.0f);
+                        if (chR) ImGui::TextColored(kAmber, "%-7s=$%08X", kGprAbi[i + 16], ppc.gpr[i + 16]);
+                        else     ImGui::Text("%-7s=$%08X", kGprAbi[i + 16], ppc.gpr[i + 16]);
                     }
                     ImGui::EndTabItem();
                 }
@@ -2098,8 +2150,14 @@ void ClassicMacApp::renderDebuggerWindow() {
                     ImGui::Separator();
                     for (int i = 0; i < 32; ++i) {
                         uint64_t bits = ppc.fprBits(static_cast<uint32_t>(i));
-                        ImGui::Text("f%-2d = %-14.6g  [$%016llX]", i, ppc.fpr[i],
-                                    static_cast<unsigned long long>(bits));
+                        bool chF = ppcPrevValid_ && (bits != ppcPrevFprBits_[static_cast<size_t>(i)]);
+                        if (chF) {
+                            ImGui::TextColored(kAmber, "f%-2d = %-14.6g  [$%016llX]", i, ppc.fpr[i],
+                                               static_cast<unsigned long long>(bits));
+                        } else {
+                            ImGui::Text("f%-2d = %-14.6g  [$%016llX]", i, ppc.fpr[i],
+                                        static_cast<unsigned long long>(bits));
+                        }
                     }
                     ImGui::EndTabItem();
                 }
@@ -2778,6 +2836,20 @@ void ClassicMacApp::renderAlertModal() {
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
+}
+
+void ClassicMacApp::snapshotPPCDbgRegs() {
+    const auto& ppc = desktop_.ppcCpu();
+    for (size_t i = 0; i < 32u; ++i) {
+        ppcPrevGpr_[i]     = ppc.gpr[i];
+        ppcPrevFprBits_[i] = ppc.fprBits(static_cast<uint32_t>(i));
+    }
+    ppcPrevPc_    = ppc.pc;
+    ppcPrevLr_    = ppc.lr;
+    ppcPrevCtr_   = ppc.ctr;
+    ppcPrevCr_    = ppc.cr;
+    ppcPrevXer_   = ppc.xer;
+    ppcPrevValid_ = true;
 }
 
 void ClassicMacApp::jumpMemoryTo(uint32_t addr) {

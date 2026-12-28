@@ -26,6 +26,9 @@ struct WidgetPaintState {
     std::string text;
     std::string placeholder;
     size_t cursorPos = 0;
+    size_t selStart = 0;
+    size_t selEnd = 0;
+    bool hasSelectionRange = false;
     bool focused = false;
     bool checked = false;
     bool enabled = true;
@@ -66,8 +69,19 @@ public:
     virtual void drawControl(QuickDraw& qd, const WidgetPaintState& state) const = 0;
 
     virtual size_t hitTestTextCursor(const WidgetPaintState& state, int localClickX) const = 0;
+    virtual size_t hitTestTextCursor2D(const WidgetPaintState& state, int localClickX, int localClickY) const {
+        (void)localClickY;
+        return hitTestTextCursor(state, localClickX);
+    }
 
     virtual bool handleTextKey(std::string& value, size_t& cursor, uint8_t ascii, bool multiline) const = 0;
+    virtual bool handleTextKeyEx(std::string& value,
+                                 size_t& selAnchor,
+                                 size_t& selStart,
+                                 size_t& selEnd,
+                                 uint8_t ascii,
+                                 bool shift,
+                                 bool multiline) const;
 };
 
 // Adapter 1 (Default): Classic Mac OS Control Manager + TextEdit Toolkit Emulation
@@ -81,7 +95,10 @@ public:
                         int& outW, int& outH) const override;
     void drawControl(QuickDraw& qd, const WidgetPaintState& state) const override;
     size_t hitTestTextCursor(const WidgetPaintState& state, int localClickX) const override;
+    size_t hitTestTextCursor2D(const WidgetPaintState& state, int localClickX, int localClickY) const override;
     bool handleTextKey(std::string& value, size_t& cursor, uint8_t ascii, bool multiline) const override;
+    bool handleTextKeyEx(std::string& value, size_t& selAnchor, size_t& selStart, size_t& selEnd,
+                         uint8_t ascii, bool shift, bool multiline) const override;
 };
 
 // Adapter 2: Minimalist Flat QuickDraw Widgets (for lightweight / alternate UI theme testing)
@@ -95,7 +112,10 @@ public:
                         int& outW, int& outH) const override;
     void drawControl(QuickDraw& qd, const WidgetPaintState& state) const override;
     size_t hitTestTextCursor(const WidgetPaintState& state, int localClickX) const override;
+    size_t hitTestTextCursor2D(const WidgetPaintState& state, int localClickX, int localClickY) const override;
     bool handleTextKey(std::string& value, size_t& cursor, uint8_t ascii, bool multiline) const override;
+    bool handleTextKeyEx(std::string& value, size_t& selAnchor, size_t& selStart, size_t& selEnd,
+                         uint8_t ascii, bool shift, bool multiline) const override;
 };
 
 std::unique_ptr<IWidgetFramework> createWidgetFramework(MacWebWidgetBackend kind);

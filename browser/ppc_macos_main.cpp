@@ -645,9 +645,19 @@ int main() {
                             lastClickTicks = ev.when;
                             lastClickPt = localPt;
                             if (isDbl && web.beginTextSelection(vx, vy, vp, true, true)) {
-                                // Double-click word highlight
+                                // Double-click word highlight (works for BOTH HTML inputs and page text!)
                             } else if (web.handleClick(vx, vy, vp, true)) {
                                 syncUrlBar();
+                                if (web.isSelectingText()) {
+                                    while (StillDown()) {
+                                        Point curPt;
+                                        GetMouse(&curPt);
+                                        if (web.updateTextSelection(curPt.h - pageDst.left, curPt.v - pageDst.top)) {
+                                            paintAll();
+                                        }
+                                    }
+                                    web.endTextSelection();
+                                }
                             } else if (web.beginTextSelection(vx, vy, vp, true, false)) {
                                 // Track click-and-drag text highlight cleanly on real Classic Mac OS!
                                 while (StillDown()) {

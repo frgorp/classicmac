@@ -871,6 +871,7 @@ int main(int argc, char** argv) {
     bool running = true;
     bool dirty = true;
     bool mouseCaptured = false;
+    mac::toolbox_ui::TERef draggingTe;
     auto lastLoopTime = std::chrono::steady_clock::now();
     std::vector<uint8_t> rgbBuf(static_cast<size_t>(fbW) * fbH * 3, 255);
 
@@ -879,6 +880,7 @@ int main(int argc, char** argv) {
             SDL_CaptureMouse(SDL_FALSE);
             mouseCaptured = false;
         }
+        draggingTe.reset();
         web.endScrollbarDrag();
         web.endTextSelection();
     };
@@ -972,7 +974,16 @@ int main(int argc, char** argv) {
                     if (findBar.findEdit) TEDeactivate(findBar.findEdit);
                     if (devtools.replEdit) TEDeactivate(devtools.replEdit);
                     TEActivate(bar.urlEdit);
-                    TEClick(bar.urlEdit, hx, hy);
+                    if (ev.button.clicks >= 3) {
+                        TESetSelect(bar.urlEdit, 0, TEGetText(bar.urlEdit).size());
+                    } else if (ev.button.clicks == 2) {
+                        TEDoubleClick(bar.urlEdit, hx, hy);
+                    } else {
+                        TEClick(bar.urlEdit, hx, hy, (SDL_GetModState() & KMOD_SHIFT) != 0);
+                        draggingTe = bar.urlEdit;
+                        SDL_CaptureMouse(SDL_TRUE);
+                        mouseCaptured = true;
+                    }
                 } else if (findBar.open && findBar.barRect.contains(fx, fy)) {
                     TEDeactivate(bar.urlEdit);
                     if (devtools.replEdit) TEDeactivate(devtools.replEdit);
@@ -987,7 +998,16 @@ int main(int argc, char** argv) {
                         web.clearFind();
                     } else if (findBar.findEdit && findBar.findEdit->viewRect.contains(fx, fy)) {
                         TEActivate(findBar.findEdit);
-                        TEClick(findBar.findEdit, hx, hy);
+                        if (ev.button.clicks >= 3) {
+                            TESetSelect(findBar.findEdit, 0, TEGetText(findBar.findEdit).size());
+                        } else if (ev.button.clicks == 2) {
+                            TEDoubleClick(findBar.findEdit, hx, hy);
+                        } else {
+                            TEClick(findBar.findEdit, hx, hy, (SDL_GetModState() & KMOD_SHIFT) != 0);
+                            draggingTe = findBar.findEdit;
+                            SDL_CaptureMouse(SDL_TRUE);
+                            mouseCaptured = true;
+                        }
                     }
                 } else if (devtools.open && devtools.panelRect.contains(fx, fy)) {
                     TEDeactivate(bar.urlEdit);
@@ -1015,7 +1035,16 @@ int main(int argc, char** argv) {
                     } else if (devtools.tab == DevToolsPanel::Tab::Console &&
                                devtools.replEdit && devtools.replRect.contains(fx, fy)) {
                         TEActivate(devtools.replEdit);
-                        TEClick(devtools.replEdit, hx, hy);
+                        if (ev.button.clicks >= 3) {
+                            TESetSelect(devtools.replEdit, 0, TEGetText(devtools.replEdit).size());
+                        } else if (ev.button.clicks == 2) {
+                            TEDoubleClick(devtools.replEdit, hx, hy);
+                        } else {
+                            TEClick(devtools.replEdit, hx, hy, (SDL_GetModState() & KMOD_SHIFT) != 0);
+                            draggingTe = devtools.replEdit;
+                            SDL_CaptureMouse(SDL_TRUE);
+                            mouseCaptured = true;
+                        }
                     }
                 } else {
                     TEDeactivate(bar.urlEdit);
@@ -1025,11 +1054,14 @@ int main(int argc, char** argv) {
                     if (vp.contains(fx, fy)) {
                         int vx = fx - vp.left;
                         int vy = fy - vp.top;
-                        if (ev.button.clicks >= 2 && web.beginTextSelection(vx, vy, vp, true, true)) {
-                            // Double-click word selection
+                        if (ev.button.clicks >= 3 && web.handleClick(vx, vy, vp, true) && web.hasFocusedInput()) {
+                            web.selectAllText();
+                            web.endTextSelection();
+                        } else if (ev.button.clicks == 2 && web.beginTextSelection(vx, vy, vp, true, true)) {
+                            // Double-click word selection (works for BOTH HTML inputs and page text!)
                         } else if (web.handleClick(vx, vy, vp, true)) {
                             TESetText(bar.urlEdit, web.currentUrl());
-                            if (web.isDraggingScrollbar() || web.isHoldingScrollbar()) {
+                            if (web.isDraggingScrollbar() || web.isHoldingScrollbar() || web.isSelectingText()) {
                                 SDL_CaptureMouse(SDL_TRUE);
                                 mouseCaptured = true;
                             }
@@ -1044,7 +1076,10 @@ int main(int argc, char** argv) {
                 int fx = 0, fy = 0;
                 mapWindowToFB(ev.motion.x, ev.motion.y, fx, fy);
                 bool leftDown = mouseCaptured || ((ev.motion.state & SDL_BUTTON_LMASK) != 0);
-                if (leftDown && (web.isDraggingScrollbar() || web.isHoldingScrollbar())) {
+                if (leftDown && draggingTe) {
+                    mac::toolbox_ui::TEDragSelect(draggingTe, static_cast<int16_t>(fx), static_cast<int16_t>(fy));
+                    dirty = true;
+                } else if (leftDown && (web.isDraggingScrollbar() || web.isHoldingScrollbar())) {
                     if (web.handleScrollbarDrag(fy)) dirty = true;
                 } else if (leftDown && web.isSelectingText()) {
                     auto vp = pageViewport();
@@ -1125,7 +1160,7 @@ int main(int argc, char** argv) {
                         mac::toolbox_ui::TESetSelect(devtools.replEdit, 0, mac::toolbox_ui::TEGetText(devtools.replEdit).size());
                     } else if (bar.urlEdit && bar.urlEdit->active) {
                         mac::toolbox_ui::TESetSelect(bar.urlEdit, 0, mac::toolbox_ui::TEGetText(bar.urlEdit).size());
-                    } else if (!web.hasFocusedInput()) {
+                    } else {
                         web.selectAllText();
                     }
                     dirty = true;
@@ -1134,22 +1169,33 @@ int main(int argc, char** argv) {
                 if (cmd && (sym == SDLK_c || sym == SDLK_x || sym == SDLK_v)) {
                     if (sym == SDLK_c) {
                         std::string copied;
-                        if (findBar.open && findBar.findEdit && findBar.findEdit->active) copied = mac::toolbox_ui::TEGetText(findBar.findEdit);
-                        else if (bar.urlEdit && bar.urlEdit->active) copied = mac::toolbox_ui::TEGetText(bar.urlEdit);
-                        else if (devtools.open && devtools.replEdit && devtools.replEdit->active) copied = mac::toolbox_ui::TEGetText(devtools.replEdit);
-                        else if (web.hasFocusedInput()) copied = web.copyFocusedInput();
-                        else if (web.hasTextSelection()) copied = web.selectedText();
-                        else copied = web.currentUrl();
+                        if (findBar.open && findBar.findEdit && findBar.findEdit->active) {
+                            copied = mac::toolbox_ui::TECopy(findBar.findEdit);
+                        } else if (bar.urlEdit && bar.urlEdit->active) {
+                            copied = mac::toolbox_ui::TECopy(bar.urlEdit);
+                        } else if (devtools.open && devtools.replEdit && devtools.replEdit->active) {
+                            copied = mac::toolbox_ui::TECopy(devtools.replEdit);
+                        } else if (web.hasFocusedInput()) {
+                            copied = web.copyFocusedInput();
+                        } else if (web.hasTextSelection()) {
+                            copied = web.selectedText();
+                        } else {
+                            copied = web.currentUrl();
+                        }
                         if (!copied.empty()) SDL_SetClipboardText(copied.c_str());
                     } else if (sym == SDLK_x) {
                         std::string cut;
                         if (findBar.open && findBar.findEdit && findBar.findEdit->active) {
-                            cut = mac::toolbox_ui::TEGetText(findBar.findEdit);
-                            mac::toolbox_ui::TESetText(findBar.findEdit, "");
-                            web.clearFind();
+                            cut = mac::toolbox_ui::TECut(findBar.findEdit);
+                            if (!cut.empty()) {
+                                std::string rem = mac::toolbox_ui::TEGetText(findBar.findEdit);
+                                if (rem.empty()) web.clearFind();
+                                else web.findInPage(rem);
+                            }
                         } else if (bar.urlEdit && bar.urlEdit->active) {
-                            cut = mac::toolbox_ui::TEGetText(bar.urlEdit);
-                            mac::toolbox_ui::TESetText(bar.urlEdit, "");
+                            cut = mac::toolbox_ui::TECut(bar.urlEdit);
+                        } else if (devtools.open && devtools.replEdit && devtools.replEdit->active) {
+                            cut = mac::toolbox_ui::TECut(devtools.replEdit);
                         } else if (web.hasFocusedInput()) {
                             cut = web.cutFocusedInput();
                         }
@@ -1160,18 +1206,13 @@ int main(int argc, char** argv) {
                             std::string clip(raw);
                             SDL_free(raw);
                             if (findBar.open && findBar.findEdit && findBar.findEdit->active) {
-                                for (char ch : clip) {
-                                    if (ch >= 32 && ch < 127) {
-                                        mac::toolbox_ui::TEKey(findBar.findEdit, static_cast<uint8_t>(ch));
-                                    }
+                                if (mac::toolbox_ui::TEPaste(findBar.findEdit, clip)) {
+                                    web.findInPage(mac::toolbox_ui::TEGetText(findBar.findEdit));
                                 }
-                                web.findInPage(mac::toolbox_ui::TEGetText(findBar.findEdit));
                             } else if (bar.urlEdit && bar.urlEdit->active) {
-                                for (char ch : clip) {
-                                    if (ch >= 32 && ch < 127) {
-                                        mac::toolbox_ui::TEKey(bar.urlEdit, static_cast<uint8_t>(ch));
-                                    }
-                                }
+                                mac::toolbox_ui::TEPaste(bar.urlEdit, clip);
+                            } else if (devtools.open && devtools.replEdit && devtools.replEdit->active) {
+                                mac::toolbox_ui::TEPaste(devtools.replEdit, clip);
                             } else if (web.hasFocusedInput()) {
                                 web.pasteIntoFocusedInput(clip);
                             }
@@ -1195,8 +1236,13 @@ int main(int argc, char** argv) {
                             mac::toolbox_ui::TEDeactivate(findBar.findEdit);
                             web.clearFind();
                         } else {
-                            mac::toolbox_ui::TEKey(findBar.findEdit, ascii);
-                            web.findInPage(mac::toolbox_ui::TEGetText(findBar.findEdit));
+                            std::string beforeQ = mac::toolbox_ui::TEGetText(findBar.findEdit);
+                            mac::toolbox_ui::TEKey(findBar.findEdit, ascii, shift);
+                            std::string afterQ = mac::toolbox_ui::TEGetText(findBar.findEdit);
+                            if (afterQ != beforeQ) {
+                                if (afterQ.empty()) web.clearFind();
+                                else web.findInPage(afterQ);
+                            }
                         }
                     } else if (devtools.open && devtools.replEdit && devtools.replEdit->active) {
                         if (ascii == '\r') {
@@ -1210,7 +1256,7 @@ int main(int argc, char** argv) {
                         } else if (ascii == 27) {
                             mac::toolbox_ui::TEDeactivate(devtools.replEdit);
                         } else {
-                            mac::toolbox_ui::TEKey(devtools.replEdit, ascii);
+                            mac::toolbox_ui::TEKey(devtools.replEdit, ascii, shift);
                         }
                     } else if (bar.urlEdit && bar.urlEdit->active) {
                         if (ascii == '\r') {
@@ -1220,7 +1266,7 @@ int main(int argc, char** argv) {
                             mac::toolbox_ui::TEDeactivate(bar.urlEdit);
                             mac::toolbox_ui::TESetText(bar.urlEdit, web.currentUrl());
                         } else {
-                            mac::toolbox_ui::TEKey(bar.urlEdit, ascii);
+                            mac::toolbox_ui::TEKey(bar.urlEdit, ascii, shift);
                         }
                     } else if (web.hasFocusedInput()) {
                         if (web.handleKeyDown(ascii, shift, cmd)) {

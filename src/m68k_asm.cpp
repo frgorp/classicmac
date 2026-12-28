@@ -761,16 +761,13 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
         a.trap(0xA884); // _DrawString
     }
 
-    // URL Box (4, 23, urlRight, 39)
+    // Interactive Editable URL Box (4, 23, urlRight, 39) with focus ring, selection highlight & blinking caret!
     a.pea_a5(-256);
     a.moveW_imm_to_sp(4); a.moveW_imm_to_sp(23);
     a.moveW_a5_to_sp(-366); a.moveW_imm_to_sp(39);
-    a.trap(0xA8A7);
-    a.pea_a5(-256); a.trap(0xA8A1); // _FrameRect
-    a.pea_a5(-340);
-    a.trap(0xAE04); // _WebGetURL(&strBuf)
-    a.moveW_imm_to_sp(8); a.moveW_imm_to_sp(34); a.trap(0xA893);
-    a.pea_a5(-340); a.trap(0xA884); // _DrawString
+    a.trap(0xA8A7); // _SetRect
+    a.pea_a5(-256);
+    a.trap(0xAE0B); // _WebDrawUrlBar(&rect)
 
     // Divider line
     a.moveW_imm_to_sp(0); a.moveW_imm_to_sp(42); a.trap(0xA893);
@@ -827,7 +824,22 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.label("ev_keydown");
     a.moveL_a5_d(-238, 0);
     a.andW_imm_d(0x00FF, 0);
-    // Cmd+A (Select All), Cmd+C (Copy), Cmd+R (Reload), Cmd+Q (Quit) via EventRecord.modifiers (-226(A5)) bit 8 (0x0100)
+    a.moveW_d_d(0, 2); // save ascii in D2
+    // Check Cmd+L first to focus & select-all the URL bar from anywhere
+    a.moveW_a5_d(-226, 3);
+    a.andW_imm_d(0x0100, 3);
+    a.beq("key_try_url");
+    a.cmpW_imm_d('l', 0); a.beq("do_focus_url");
+    a.cmpW_imm_d('L', 0); a.beq("do_focus_url");
+    a.label("key_try_url");
+    // If URL bar is focused, route ALL keystrokes (typing, Backspace, Return, Esc, Shift+Arrows, Cmd+A/C/X/V) to it!
+    a.moveW_d_to_sp(2);      // ascii
+    a.moveW_a5_to_sp(-226);  // modifiers
+    a.trap(0xAE0D);          // _WebUrlKey(ascii, modifiers) -> D0 != 0 if consumed
+    a.tstW_d(0);
+    a.bne("redraw");
+    a.moveW_d_d(2, 0); // restore ascii to D0
+    // Cmd+A (Select All), Cmd+C (Copy), Cmd+V (Paste), Cmd+R (Reload), Cmd+Q (Quit) via EventRecord.modifiers (-226(A5)) bit 8 (0x0100)
     a.moveW_a5_d(-226, 3);
     a.andW_imm_d(0x0100, 3);
     a.beq("key_no_cmd");
@@ -835,6 +847,8 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.cmpW_imm_d('A', 0); a.beq("do_sel_all");
     a.cmpW_imm_d('c', 0); a.beq("do_copy");
     a.cmpW_imm_d('C', 0); a.beq("do_copy");
+    a.cmpW_imm_d('v', 0); a.beq("do_paste");
+    a.cmpW_imm_d('V', 0); a.beq("do_paste");
     a.cmpW_imm_d('r', 0); a.beq("go_reload");
     a.cmpW_imm_d('R', 0); a.beq("go_reload");
     a.cmpW_imm_d('b', 0); a.beq("go_back");
@@ -889,7 +903,9 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
 
     // Toolbar row? (Y < 22)
     a.cmpW_imm_d(22, 1);
-    a.bge("check_viewport_click");
+    a.bge("check_url_click");
+    a.moveW_imm_to_sp(0);
+    a.trap(0xAE0C); // unfocus URL bar when clicking toolbar
     a.cmpW_imm_d(46, 0);  a.blt("go_back");
     a.cmpW_imm_d(96, 0);  a.blt("go_reload");
     a.cmpW_imm_d(142, 0); a.blt("go_home");
@@ -898,6 +914,19 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.cmpW_imm_d(314, 0); a.blt("go_togjs");
     a.cmpW_imm_d(430, 0); a.blt("key_up");
     a.bra("key_down");
+
+    // URL Bar row? (22 <= Y <= 41)
+    a.label("check_url_click");
+    a.cmpW_imm_d(41, 1);
+    a.bgt("unfocus_and_viewport");
+    a.moveW_imm_to_sp(1);
+    a.trap(0xAE0C); // _WebFocusUrlBar(1 = click focus / drag / word-select)
+    a.bra("redraw");
+
+    a.label("unfocus_and_viewport");
+    a.moveW_imm_to_sp(0);
+    a.trap(0xAE0C); // unfocus URL bar when clicking page viewport
+    a.bra("check_viewport_click");
 
     a.label("do_menu");
     a.clrL_to_sp();
@@ -920,6 +949,7 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.label("menu_edit");
     a.cmpW_imm_d(1, 0); a.beq("do_copy");
     a.cmpW_imm_d(2, 0); a.beq("do_sel_all");
+    a.cmpW_imm_d(3, 0); a.beq("do_paste");
     a.bra("ev_loop");
 
     a.label("menu_go");
@@ -927,6 +957,7 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.cmpW_imm_d(2, 0); a.beq("go_fwd");
     a.cmpW_imm_d(3, 0); a.beq("go_reload");
     a.cmpW_imm_d(4, 0); a.beq("go_home");
+    a.cmpW_imm_d(5, 0); a.beq("do_focus_url");
     a.bra("ev_loop");
 
     a.label("check_viewport_click");
@@ -980,8 +1011,10 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.moveW_d_d(1, 2); a.addW_imm_d(-6,  2); a.moveW_d_a5(2, -372); // stTextY
     a.bra("redraw");
 
+    a.label("do_focus_url"); a.moveW_imm_to_sp(2); a.trap(0xAE0C); a.bra("redraw");
     a.label("do_sel_all"); a.trap(0xAE09); a.bra("redraw");
     a.label("do_copy");    a.trap(0xAE0A); a.bra("ev_loop");
+    a.label("do_paste");   a.trap(0xAE0E); a.bra("redraw");
     a.label("go_back");   a.pea_pc("str_cmd_back");   a.trap(0xAE00); a.bra("redraw");
     a.label("go_fwd");    a.pea_pc("str_cmd_fwd");    a.trap(0xAE00); a.bra("redraw");
     a.label("go_reload"); a.pea_pc("str_cmd_reload"); a.trap(0xAE00); a.bra("redraw");
@@ -1014,9 +1047,9 @@ ResourceFork Builtin68kApps::buildWebBrowserApp() {
     a.label("str_cmd_fwd");    a.emitPString("@forward");
     a.label("str_cmd_reload"); a.emitPString("@reload");
     a.label("str_edit_menu");  a.emitPString("Edit");
-    a.label("str_edit_items"); a.emitPString("Copy/C;Select All/A");
+    a.label("str_edit_items"); a.emitPString("Copy/C;Select All/A;Paste/V");
     a.label("str_go_menu");    a.emitPString("Go");
-    a.label("str_go_items");   a.emitPString("Back/B;Forward;Reload/R;Home/H");
+    a.label("str_go_items");   a.emitPString("Back/B;Forward;Reload/R;Home/H;Open Location.../L");
     a.label("str_b_back");     a.emitPString("<Back");
     a.label("str_b_reload");   a.emitPString("Reload");
     a.label("str_b_home");   a.emitPString("Home");

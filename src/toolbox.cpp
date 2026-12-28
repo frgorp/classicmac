@@ -116,6 +116,22 @@ void Toolbox::reset() {
     webViewportGlobal_ = {};
     lastWebClickTick_ = 0;
     lastWebClickPt_ = {};
+    webUrlFocused_ = false;
+    webUrlDragging_ = false;
+    webUrlDragMoved_ = false;
+    webUrlDragStartX_ = 0;
+    webUrlEditText_.clear();
+    webUrlSelAnchor_ = 0;
+    webUrlCursorPos_ = 0;
+    webUrlScrollX_ = 0;
+    webUrlRectLocal_ = {};
+    webUrlRectGlobal_ = {};
+    webUrlHoverCursor_ = false;
+    webUrlBlinkStartTick_ = 0;
+    webUrlLastBlinkPhase_ = 0;
+    lastWebUrlClickTick_ = 0;
+    lastWebUrlClickX_ = 0;
+    webUrlClickCount_ = 0;
     lastWebUrl_.clear();
     lastWebTitle_.clear();
     lastWebStatus_.clear();
@@ -154,6 +170,12 @@ void Toolbox::reset() {
     hilitedMenuID_ = 0;
     openMenuIdx_ = -1;
     outputVolume_ = 0x01000100u;
+    sysBeepVolume_ = 0x01000100u;
+    sysBeepEnabled_ = true;
+    smFontForce_ = 0;
+    smIntlForce_ = 0;
+    smKeyScript_ = 0;
+    lastKeyDownModifiers_ = 0;
     ticks_ = 0;
     lastModalDrawTick_ = 0xFFFFFFFFu;
     lastModalDialogPtr_ = 0;
@@ -254,6 +276,22 @@ void Toolbox::stopApplication() {
     webViewportGlobal_ = {};
     lastWebClickTick_ = 0;
     lastWebClickPt_ = {};
+    webUrlFocused_ = false;
+    webUrlDragging_ = false;
+    webUrlDragMoved_ = false;
+    webUrlDragStartX_ = 0;
+    webUrlEditText_.clear();
+    webUrlSelAnchor_ = 0;
+    webUrlCursorPos_ = 0;
+    webUrlScrollX_ = 0;
+    webUrlRectLocal_ = {};
+    webUrlRectGlobal_ = {};
+    webUrlHoverCursor_ = false;
+    webUrlBlinkStartTick_ = 0;
+    webUrlLastBlinkPhase_ = 0;
+    lastWebUrlClickTick_ = 0;
+    lastWebUrlClickX_ = 0;
+    webUrlClickCount_ = 0;
     lastWebUrl_.clear();
     lastWebTitle_.clear();
     lastWebStatus_.clear();
@@ -593,6 +631,10 @@ const char* Toolbox::trapName(uint16_t op) {
         case 0xAE08: return "_WebPoll";
         case 0xAE09: return "_WebSelectAll";
         case 0xAE0A: return "_WebCopy";
+        case 0xAE0B: return "_WebDrawUrlBar";
+        case 0xAE0C: return "_WebFocusUrlBar";
+        case 0xAE0D: return "_WebUrlKey";
+        case 0xAE0E: return "_WebPaste";
         case 0xAA00: return "_OpenCPort";
         case 0xAA01: return "_InitCPort";
         case 0xAA02: return "_CloseCPort";
@@ -1560,6 +1602,386 @@ void Toolbox::snapshotWebEngineState() {
     lastWebScrollY_ = web_.scrollY();
 }
 
+size_t Toolbox::hitTestWebUrlCharIndex(int globalX) const {
+    if (webUrlEditText_.empty()) return 0;
+    int relX = globalX - (webUrlRectGlobal_.left + 4) + webUrlScrollX_;
+    if (relX <= 0) return 0;
+    int accum = 0;
+    for (size_t i = 0; i < webUrlEditText_.size(); ++i) {
+        int cw = BitmapFonts::charWidth(FONT_GENEVA, static_cast<uint8_t>(webUrlEditText_[i]), 0);
+        if (relX < accum + (cw / 2)) return i;
+        accum += cw;
+    }
+    return webUrlEditText_.size();
+}
+
+void Toolbox::focusWebUrlBar(int mode, int clickGlobalX) {
+    if (mode == 0) {
+        if (webUrlFocused_ || webUrlDragging_) {
+            webUrlFocused_ = false;
+            webUrlDragging_ = false;
+            webUrlDragMoved_ = false;
+            webUrlSelAnchor_ = 0;
+            webUrlCursorPos_ = 0;
+            webNeedsRepaint_ = true;
+            if (auto* fw = frontWindow()) fw->needsUpdate = true;
+            mem_.markDisplayDirty();
+        }
+        return;
+    }
+
+    web_.blurFocusedInput();
+    web_.clearTextSelection();
+
+    if (mode == 2) {
+        // Cmd+L / Go -> Open Location...: focus & select entire URL cleanly
+        if (!webUrlFocused_) {
+            webUrlEditText_ = web_.currentUrl();
+            webUrlScrollX_ = 0;
+        }
+        webUrlFocused_ = true;
+        webUrlDragging_ = false;
+        webUrlDragMoved_ = false;
+        webUrlSelAnchor_ = 0;
+        webUrlCursorPos_ = webUrlEditText_.size();
+        webUrlBlinkStartTick_ = ticks_;
+        webUrlLastBlinkPhase_ = 0;
+        webNeedsRepaint_ = true;
+        if (auto* fw = frontWindow()) fw->needsUpdate = true;
+        mem_.markDisplayDirty();
+        return;
+    }
+
+    // mode == 1: mouse click inside URL bar
+    int gx = (clickGlobalX >= 0) ? clickGlobalX : static_cast<int>(mousePos_.h);
+    bool multiClick = (ticks_ - lastWebUrlClickTick_ <= 30u) && (std::abs(gx - lastWebUrlClickX_) <= 6);
+    webUrlClickCount_ = multiClick ? ((webUrlClickCount_ % 3) + 1) : 1;
+    lastWebUrlClickTick_ = ticks_;
+    lastWebUrlClickX_ = gx;
+
+    if (!webUrlFocused_) {
+        webUrlEditText_ = web_.currentUrl();
+        webUrlScrollX_ = 0;
+        webUrlFocused_ = true;
+        webUrlSelAnchor_ = 0;
+        webUrlCursorPos_ = webUrlEditText_.size();
+        webUrlDragging_ = mouseBtnDown_;
+        webUrlDragMoved_ = false;
+        webUrlDragStartX_ = gx;
+    } else if (webUrlClickCount_ >= 3) {
+        webUrlSelAnchor_ = 0;
+        webUrlCursorPos_ = webUrlEditText_.size();
+        webUrlDragging_ = false;
+        webUrlDragMoved_ = false;
+    } else if (webUrlClickCount_ == 2) {
+        size_t pos = hitTestWebUrlCharIndex(gx);
+        auto isWordChar = [](unsigned char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9') || c == '_';
+        };
+        if (pos >= webUrlEditText_.size() && !webUrlEditText_.empty()) pos = webUrlEditText_.size() - 1;
+        if (!webUrlEditText_.empty()) {
+            bool wantWord = isWordChar(static_cast<unsigned char>(webUrlEditText_[pos]));
+            size_t s = pos;
+            while (s > 0 && isWordChar(static_cast<unsigned char>(webUrlEditText_[s - 1])) == wantWord) --s;
+            size_t e = pos + 1;
+            while (e < webUrlEditText_.size() && isWordChar(static_cast<unsigned char>(webUrlEditText_[e])) == wantWord) ++e;
+            webUrlSelAnchor_ = s;
+            webUrlCursorPos_ = e;
+        }
+        webUrlDragging_ = false;
+        webUrlDragMoved_ = false;
+    } else {
+        size_t pos = hitTestWebUrlCharIndex(gx);
+        if ((curModifiers_ & 0x0200u) != 0) {
+            webUrlCursorPos_ = pos;
+        } else {
+            webUrlSelAnchor_ = pos;
+            webUrlCursorPos_ = pos;
+        }
+        webUrlDragging_ = mouseBtnDown_;
+        webUrlDragMoved_ = true;
+        webUrlDragStartX_ = gx;
+    }
+
+    webUrlBlinkStartTick_ = ticks_;
+    webUrlLastBlinkPhase_ = 0;
+    webNeedsRepaint_ = true;
+    if (auto* fw = frontWindow()) fw->needsUpdate = true;
+    mem_.markDisplayDirty();
+}
+
+int Toolbox::handleWebUrlKey(uint8_t ascii, uint16_t modifiers) {
+    if (!webUrlFocused_) return 0;
+
+    bool cmd = (modifiers & 0x0100u) != 0;
+    bool shift = (modifiers & 0x0200u) != 0;
+    size_t selLo = std::min(webUrlSelAnchor_, webUrlCursorPos_);
+    size_t selHi = std::max(webUrlSelAnchor_, webUrlCursorPos_);
+    auto eraseSelection = [&]() -> bool {
+        if (selLo < selHi) {
+            webUrlEditText_.erase(selLo, selHi - selLo);
+            webUrlSelAnchor_ = selLo;
+            webUrlCursorPos_ = selLo;
+            return true;
+        }
+        return false;
+    };
+
+    webUrlBlinkStartTick_ = ticks_;
+    webUrlLastBlinkPhase_ = 0;
+
+    if (cmd) {
+        uint8_t lo = (ascii >= 'A' && ascii <= 'Z') ? static_cast<uint8_t>(ascii + 32) : ascii;
+        if (lo == 'a' || lo == 'l') {
+            webUrlSelAnchor_ = 0;
+            webUrlCursorPos_ = webUrlEditText_.size();
+            webNeedsRepaint_ = true;
+            return 1;
+        }
+        if (lo == 'c') {
+            std::string clip = (selLo < selHi) ? webUrlEditText_.substr(selLo, selHi - selLo) : webUrlEditText_;
+            if (!clip.empty()) setHostClipboardText(clip);
+            return 1;
+        }
+        if (lo == 'x') {
+            std::string clip = (selLo < selHi) ? webUrlEditText_.substr(selLo, selHi - selLo) : webUrlEditText_;
+            if (!clip.empty()) setHostClipboardText(clip);
+            if (selLo < selHi) {
+                eraseSelection();
+            } else {
+                webUrlEditText_.clear();
+                webUrlSelAnchor_ = 0;
+                webUrlCursorPos_ = 0;
+            }
+            webNeedsRepaint_ = true;
+            return 1;
+        }
+        if (lo == 'v') {
+            std::string raw = getHostClipboardText();
+            std::string clean;
+            clean.reserve(raw.size());
+            for (unsigned char c : raw) {
+                if (c >= 32 && c < 127) clean.push_back(static_cast<char>(c));
+            }
+            eraseSelection();
+            if (!clean.empty()) {
+                size_t avail = (webUrlEditText_.size() < 512) ? (512 - webUrlEditText_.size()) : 0;
+                if (clean.size() > avail) clean.resize(avail);
+                webUrlEditText_.insert(webUrlCursorPos_, clean);
+                webUrlCursorPos_ += clean.size();
+                webUrlSelAnchor_ = webUrlCursorPos_;
+            }
+            webNeedsRepaint_ = true;
+            return 1;
+        }
+        return 0; // Let Cmd+Q, Cmd+R, etc. fall through
+    }
+
+    if (ascii == '\r' || ascii == '\n' || ascii == 3) {
+        std::string target = webUrlEditText_;
+        size_t s = 0;
+        while (s < target.size() && (target[s] == ' ' || target[s] == '\t')) ++s;
+        size_t e = target.size();
+        while (e > s && (target[e - 1] == ' ' || target[e - 1] == '\t')) --e;
+        target = target.substr(s, e - s);
+        webUrlFocused_ = false;
+        webUrlDragging_ = false;
+        webUrlDragMoved_ = false;
+        webUrlSelAnchor_ = 0;
+        webUrlCursorPos_ = 0;
+        if (!target.empty()) {
+            web_.navigate(target);
+        }
+        webNeedsRepaint_ = true;
+        return 2;
+    }
+    if (ascii == 27) { // Escape: cancel & restore current URL
+        webUrlFocused_ = false;
+        webUrlDragging_ = false;
+        webUrlDragMoved_ = false;
+        webUrlEditText_ = web_.currentUrl();
+        webUrlSelAnchor_ = 0;
+        webUrlCursorPos_ = webUrlEditText_.size();
+        webNeedsRepaint_ = true;
+        return 3;
+    }
+    if (ascii == 8) { // Backspace
+        if (!eraseSelection() && webUrlCursorPos_ > 0) {
+            webUrlEditText_.erase(webUrlCursorPos_ - 1, 1);
+            webUrlCursorPos_--;
+            webUrlSelAnchor_ = webUrlCursorPos_;
+        }
+        webNeedsRepaint_ = true;
+        return 1;
+    }
+    if (ascii == 127) { // Forward delete
+        if (!eraseSelection() && webUrlCursorPos_ < webUrlEditText_.size()) {
+            webUrlEditText_.erase(webUrlCursorPos_, 1);
+            webUrlSelAnchor_ = webUrlCursorPos_;
+        }
+        webNeedsRepaint_ = true;
+        return 1;
+    }
+    if (ascii == 28) { // Left arrow
+        if (!shift && selLo < selHi) {
+            webUrlCursorPos_ = selLo;
+            webUrlSelAnchor_ = selLo;
+        } else {
+            if (webUrlCursorPos_ > 0) webUrlCursorPos_--;
+            if (!shift) webUrlSelAnchor_ = webUrlCursorPos_;
+        }
+        webNeedsRepaint_ = true;
+        return 1;
+    }
+    if (ascii == 29) { // Right arrow
+        if (!shift && selLo < selHi) {
+            webUrlCursorPos_ = selHi;
+            webUrlSelAnchor_ = selHi;
+        } else {
+            if (webUrlCursorPos_ < webUrlEditText_.size()) webUrlCursorPos_++;
+            if (!shift) webUrlSelAnchor_ = webUrlCursorPos_;
+        }
+        webNeedsRepaint_ = true;
+        return 1;
+    }
+    if (ascii == 1) { // Home
+        webUrlCursorPos_ = 0;
+        if (!shift) webUrlSelAnchor_ = 0;
+        webNeedsRepaint_ = true;
+        return 1;
+    }
+    if (ascii == 4) { // End
+        webUrlCursorPos_ = webUrlEditText_.size();
+        if (!shift) webUrlSelAnchor_ = webUrlCursorPos_;
+        webNeedsRepaint_ = true;
+        return 1;
+    }
+    if (ascii >= 32 && ascii < 127) {
+        eraseSelection();
+        if (webUrlEditText_.size() < 512) {
+            webUrlEditText_.insert(webUrlCursorPos_, 1, static_cast<char>(ascii));
+            webUrlCursorPos_++;
+            webUrlSelAnchor_ = webUrlCursorPos_;
+        }
+        webNeedsRepaint_ = true;
+        return 1;
+    }
+    return 1; // Consume stray control keys while URL bar is focused
+}
+
+void Toolbox::drawWebUrlBar(const MacRect& r) {
+    webUrlRectLocal_ = r;
+    const MacPoint& orig = qd_.state().origin;
+    webUrlRectGlobal_ = {
+        static_cast<int16_t>(r.top + orig.v),
+        static_cast<int16_t>(r.left + orig.h),
+        static_cast<int16_t>(r.bottom + orig.v),
+        static_cast<int16_t>(r.right + orig.h)
+    };
+
+    GrafState saved = qd_.state();
+    qd_.penNormal();
+    qd_.fillRect(r, QuickDraw::PAT_WHITE);
+
+    if (webUrlFocused_) {
+        if (qd_.colorMode()) qd_.setForeColor({38, 102, 204});
+        else                 qd_.setForeColor({0, 0, 0});
+        qd_.frameRect(r);
+        qd_.frameRect({static_cast<int16_t>(r.top + 1), static_cast<int16_t>(r.left + 1),
+                       static_cast<int16_t>(r.bottom - 1), static_cast<int16_t>(r.right - 1)});
+    } else {
+        qd_.setForeColor({0, 0, 0});
+        qd_.frameRect(r);
+    }
+
+    const std::string& text = webUrlFocused_ ? webUrlEditText_ : web_.currentUrl();
+    qd_.state().txFont = FONT_GENEVA;
+    qd_.state().txSize = 9;
+    qd_.state().txFace = 0;
+    qd_.state().txMode = srcOr;
+
+    MacRect inner = {
+        static_cast<int16_t>(r.top + 2),
+        static_cast<int16_t>(r.left + 4),
+        static_cast<int16_t>(r.bottom - 2),
+        static_cast<int16_t>(r.right - 4)
+    };
+    if (inner.empty()) {
+        qd_.state() = saved;
+        return;
+    }
+
+    auto measurePrefix = [&](size_t n) -> int {
+        int w = 0;
+        size_t lim = std::min(n, text.size());
+        for (size_t i = 0; i < lim; ++i) {
+            w += BitmapFonts::charWidth(FONT_GENEVA, static_cast<uint8_t>(text[i]), 0);
+        }
+        return w;
+    };
+
+    size_t caretPos = webUrlFocused_ ? std::min(webUrlCursorPos_, text.size()) : 0;
+    int caretX = measurePrefix(caretPos);
+    int innerW = std::max(8, inner.width() - 4);
+    if (!webUrlFocused_) {
+        webUrlScrollX_ = 0;
+    } else {
+        if (caretX < webUrlScrollX_) webUrlScrollX_ = caretX;
+        else if (caretX - webUrlScrollX_ > innerW) webUrlScrollX_ = caretX - innerW;
+        if (webUrlScrollX_ < 0) webUrlScrollX_ = 0;
+    }
+
+    MacRect innerGlobal = {
+        static_cast<int16_t>(inner.top + orig.v),
+        static_cast<int16_t>(inner.left + orig.h),
+        static_cast<int16_t>(inner.bottom + orig.v),
+        static_cast<int16_t>(inner.right + orig.h)
+    };
+    qd_.setClipRect(innerGlobal);
+
+    size_t selLo = webUrlFocused_ ? std::min(std::min(webUrlSelAnchor_, webUrlCursorPos_), text.size()) : 0;
+    size_t selHi = webUrlFocused_ ? std::min(std::max(webUrlSelAnchor_, webUrlCursorPos_), text.size()) : 0;
+    MacRect selRect{};
+    bool hasSel = webUrlFocused_ && (selLo < selHi);
+    if (hasSel) {
+        int sx0 = inner.left + measurePrefix(selLo) - webUrlScrollX_;
+        int sx1 = inner.left + measurePrefix(selHi) - webUrlScrollX_;
+        int c0 = std::clamp(sx0, static_cast<int>(inner.left), static_cast<int>(inner.right));
+        int c1 = std::clamp(sx1, static_cast<int>(inner.left), static_cast<int>(inner.right));
+        if (c1 > c0) {
+            selRect = {inner.top, static_cast<int16_t>(c0), inner.bottom, static_cast<int16_t>(c1)};
+            if (qd_.colorMode()) {
+                qd_.setForeColor({176, 210, 255});
+                qd_.fillRect(selRect, QuickDraw::PAT_BLACK);
+            }
+        }
+    }
+
+    qd_.setForeColor({0, 0, 0});
+    int textX = inner.left - webUrlScrollX_;
+    int textY = r.bottom - 5;
+    qd_.drawStringAt(static_cast<int16_t>(textX), static_cast<int16_t>(textY), text);
+
+    if (hasSel && !qd_.colorMode() && !selRect.empty()) {
+        qd_.invertRect(selRect);
+    }
+
+    if (webUrlFocused_ && !hasSel) {
+        bool showCaret = (((ticks_ - webUrlBlinkStartTick_) / 24u) & 1u) == 0u;
+        if (showCaret) {
+            int cx = std::clamp(inner.left + caretX - webUrlScrollX_,
+                                static_cast<int>(inner.left), static_cast<int>(inner.right - 1));
+            qd_.setForeColor({0, 0, 0});
+            qd_.fillRect({static_cast<int16_t>(r.top + 3), static_cast<int16_t>(cx),
+                          static_cast<int16_t>(r.bottom - 3), static_cast<int16_t>(cx + 1)},
+                         QuickDraw::PAT_BLACK);
+        }
+    }
+
+    qd_.state() = saved;
+}
+
 void Toolbox::tickFrame(int maxInstructions) {
     ticks_++;
     mem_.write32(lm::Ticks, ticks_);
@@ -1581,10 +2003,18 @@ void Toolbox::tickFrame(int maxInstructions) {
     idleYieldFrame_ = false;
     cpu_.yieldRequested = false;
 
-    // Pump async WebEngine HTTP/CSS/image/video/DOM updates BEFORE CPU slice so MacWeb (68k)
-    // immediately receives updateEvt & repaints on the same frame without requiring a click!
+    // Pump async WebEngine HTTP/CSS/image/video/GIF/rAF updates & URL caret blink BEFORE CPU slice
+    // so MacWeb (68k) immediately receives updateEvt & repaints on the same frame without requiring a click!
     if (appRunning_ && !cpu_.halted && webUsedInApp_) {
-        if (pollWebEngineChanges()) {
+        bool webChanged = pollWebEngineChanges();
+        if (webUrlFocused_ && webUrlSelAnchor_ == webUrlCursorPos_) {
+            uint32_t blinkPhase = (ticks_ - webUrlBlinkStartTick_) / 24u;
+            if (blinkPhase != webUrlLastBlinkPhase_) {
+                webUrlLastBlinkPhase_ = blinkPhase;
+                webChanged = true;
+            }
+        }
+        if (webChanged || webNeedsRepaint_) {
             webNeedsRepaint_ = true;
             if (auto* fw = frontWindow()) fw->needsUpdate = true;
             mem_.markDisplayDirty();
@@ -1753,6 +2183,8 @@ void Toolbox::postMouseDown(int x, int y, uint16_t modifiers) {
 void Toolbox::postMouseUp(int x, int y, uint16_t modifiers) {
     mousePos_ = {static_cast<int16_t>(y), static_cast<int16_t>(x)};
     mouseBtnDown_ = false;
+    webUrlDragging_ = false;
+    webUrlDragMoved_ = false;
     web_.endScrollbarDrag();
     if (webUsedInApp_ && web_.isSelectingText()) {
         web_.endTextSelection();
@@ -1777,7 +2209,28 @@ void Toolbox::postMouseMove(int x, int y, bool buttonDown) {
     mouseBtnDown_ = buttonDown;
     mem_.writePoint(lm::Mouse, mousePos_);
     mem_.write8(lm::MBState, buttonDown ? 0x00 : 0x80);
-    if (buttonDown && web_.isDraggingScrollbar()) {
+    if (webUsedInApp_ && !webUrlRectGlobal_.empty()) {
+        if (webUrlRectGlobal_.contains(x, y)) {
+            customCursor_ = QuickDraw::standardCursor(CURSOR_IBEAM);
+            hasCustomCursor_ = true;
+            webUrlHoverCursor_ = true;
+        } else if (webUrlHoverCursor_) {
+            webUrlHoverCursor_ = false;
+            hasCustomCursor_ = false;
+        }
+    }
+    if (buttonDown && webUsedInApp_ && webUrlDragging_ && webUrlFocused_) {
+        if (!webUrlDragMoved_ && std::abs(x - webUrlDragStartX_) >= 3) {
+            webUrlDragMoved_ = true;
+            webUrlSelAnchor_ = hitTestWebUrlCharIndex(webUrlDragStartX_);
+        }
+        if (webUrlDragMoved_) {
+            webUrlCursorPos_ = hitTestWebUrlCharIndex(x);
+            webNeedsRepaint_ = true;
+            if (auto* fw = frontWindow()) fw->needsUpdate = true;
+            mem_.markDisplayDirty();
+        }
+    } else if (buttonDown && web_.isDraggingScrollbar()) {
         web_.handleScrollbarDrag(y);
         webNeedsRepaint_ = true;
         if (auto* fw = frontWindow()) fw->needsUpdate = true;
@@ -1825,10 +2278,30 @@ void Toolbox::postKeyDown(uint8_t ascii, uint8_t macKeyCode, uint16_t modifiers)
     if (macKeyCode < 128) {
         setKeyMapBit(macKeyCode, true);
     }
-    // Allow Cmd/Ctrl+A/C/X/V directly in native 68k MacWeb (focused HTML inputs & page text selection)!
+    // Allow Cmd/Ctrl+L/A/C/X/V directly in native 68k MacWeb (URL bar, focused HTML inputs & page text selection)!
     if ((modifiers & 0x0100u) != 0 && webUsedInApp_) {
         uint8_t lo = (ascii >= 'A' && ascii <= 'Z') ? static_cast<uint8_t>(ascii + 32) : ascii;
-        if (web_.hasFocusedInput()) {
+        if (lo == 'l') {
+            focusWebUrlBar(2);
+            return;
+        }
+        if (webUrlFocused_) {
+            if (lo == 'a' || lo == 'c' || lo == 'x' || lo == 'v') {
+                handleWebUrlKey(ascii, modifiers);
+                if (auto* fw = frontWindow()) fw->needsUpdate = true;
+                mem_.markDisplayDirty();
+                return;
+            }
+        } else if (web_.hasFocusedInput()) {
+            if (lo == 'a') {
+                if (!web_.handleKeyDown('a', (modifiers & 0x0200u) != 0, true)) {
+                    web_.selectAllText();
+                }
+                webNeedsRepaint_ = true;
+                if (auto* fw = frontWindow()) fw->needsUpdate = true;
+                mem_.markDisplayDirty();
+                return;
+            }
             if (lo == 'c') {
                 std::string s = web_.copyFocusedInput();
                 if (!s.empty()) setHostClipboardText(s);
@@ -3776,6 +4249,13 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
                             web_.endTextSelection();
                         }
                     }
+                } else if (!web_.isDraggingScrollbar() && web_.hasFocusedInput()) {
+                    // Forward click/drag/double-click selection into focused HTML <input>/<textarea>/contenteditable!
+                    if (web_.beginTextSelection(vx, vy, vp, true, dblClick)) {
+                        if (!mouseBtnDown_) {
+                            web_.endTextSelection();
+                        }
+                    }
                 } else if (web_.hasTextSelection()) {
                     web_.clearTextSelection();
                 }
@@ -3813,7 +4293,9 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
         case 0xAE07: { // _WebKey(ascii: int16) -> D0 = 1 if consumed by focused HTML input, 0 otherwise
             webUsedInApp_ = true;
             uint8_t ch = static_cast<uint8_t>(cpu_.pop16() & 0xFF);
-            bool used = web_.hasFocusedInput() && web_.handleKeyDown(ch, false, false);
+            bool shift = (lastKeyDownModifiers_ & 0x0200u) != 0;
+            bool cmd   = (lastKeyDownModifiers_ & 0x0100u) != 0;
+            bool used = web_.hasFocusedInput() && web_.handleKeyDown(ch, shift, cmd);
             if (used) webNeedsRepaint_ = true;
             cpu_.d[0] = used ? 1u : 0u;
             return true;
@@ -3826,19 +4308,66 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
         }
         case 0xAE09: { // _WebSelectAll()
             webUsedInApp_ = true;
-            web_.selectAllText();
+            if (webUrlFocused_) {
+                webUrlSelAnchor_ = 0;
+                webUrlCursorPos_ = webUrlEditText_.size();
+            } else {
+                web_.selectAllText();
+            }
             webNeedsRepaint_ = true;
             mem_.markDisplayDirty();
             return true;
         }
         case 0xAE0A: { // _WebCopy() -> D0 = 1 if text copied to host clipboard + 68k scrap
             webUsedInApp_ = true;
-            std::string sel = web_.hasFocusedInput() ? web_.copyFocusedInput() : web_.selectedText();
+            std::string sel;
+            if (webUrlFocused_) {
+                size_t lo = std::min(webUrlSelAnchor_, webUrlCursorPos_);
+                size_t hi = std::max(webUrlSelAnchor_, webUrlCursorPos_);
+                sel = (lo < hi) ? webUrlEditText_.substr(lo, hi - lo) : webUrlEditText_;
+            } else {
+                sel = web_.hasFocusedInput() ? web_.copyFocusedInput() : web_.selectedText();
+            }
             if (!sel.empty()) {
                 setHostClipboardText(sel);
                 cpu_.d[0] = 1u;
             } else {
                 cpu_.d[0] = 0u;
+            }
+            return true;
+        }
+        case 0xAE0B: { // _WebDrawUrlBar(rectPtr)
+            webUsedInApp_ = true;
+            uint32_t rPtr = cpu_.pop32();
+            syncQuickDrawFromPort(currentPort_);
+            drawWebUrlBar(mem_.readRect(rPtr));
+            mem_.markDisplayDirty();
+            return true;
+        }
+        case 0xAE0C: { // _WebFocusUrlBar(mode: int16: 0=unfocus, 1=click focus, 2=Cmd+L select-all)
+            webUsedInApp_ = true;
+            int16_t mode = static_cast<int16_t>(cpu_.pop16());
+            focusWebUrlBar(mode);
+            return true;
+        }
+        case 0xAE0D: { // _WebUrlKey(ascii: int16, modifiers: int16) -> D0 = action (0=unhandled, 1=edit, 2=nav, 3=cancel)
+            webUsedInApp_ = true;
+            uint16_t mods = cpu_.pop16();
+            uint8_t ch = static_cast<uint8_t>(cpu_.pop16() & 0xFFu);
+            int act = handleWebUrlKey(ch, mods);
+            if (act != 0) mem_.markDisplayDirty();
+            cpu_.d[0] = static_cast<uint32_t>(act);
+            return true;
+        }
+        case 0xAE0E: { // _WebPaste()
+            webUsedInApp_ = true;
+            if (webUrlFocused_) {
+                handleWebUrlKey('v', 0x0100u);
+                mem_.markDisplayDirty();
+            } else if (web_.hasFocusedInput()) {
+                web_.pasteIntoFocusedInput(getHostClipboardText());
+                webNeedsRepaint_ = true;
+                mem_.markDisplayDirty();
             }
             return true;
         }
@@ -3862,6 +4391,7 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
         }
         case 0xA850: { // _InitCursor
             hasCustomCursor_ = false;
+            webUrlHoverCursor_ = false;
             cursorHidden_ = false;
             cursorHideLevel_ = 0;
             cursorHiddenConsecutiveFrames_ = 0;
@@ -3891,6 +4421,7 @@ bool Toolbox::handleQuickDrawTrap(uint16_t op) {
                 customCursor_.hotV = static_cast<int16_t>(mem_.read16(ptr + 64));
                 customCursor_.hotH = static_cast<int16_t>(mem_.read16(ptr + 66));
                 hasCustomCursor_ = true;
+                webUrlHoverCursor_ = false;
             }
             return true;
         }
@@ -6350,6 +6881,9 @@ bool Toolbox::handleEventTrap(uint16_t op) {
             }
 
             writeEventRecord(evPtr, out);
+            if (gotEvent && (out.what == keyDown || out.what == autoKey)) {
+                lastKeyDownModifiers_ = out.modifiers;
+            }
             mem_.write16(cpu_.a[7], gotEvent ? 0x0100 : 0x0000);
             if (gotEvent) {
                 consecutiveNullEvents_ = 0;
@@ -8267,7 +8801,9 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
     switch (op) {
         case 0xA9C8: { // _SysBeep(duration)
             cpu_.pop16();
-            beepPending_ = true;
+            if (sysBeepEnabled_ && sysBeepVolume_ != 0) {
+                beepPending_ = true;
+            }
             return true;
         }
         case 0xA9E0: { // _Munger(h, offset, ptr1, len1, ptr2, len2) -> int32
@@ -8344,31 +8880,8 @@ bool Toolbox::handleUtilityTrap(uint16_t op) {
             }
             return true;
         }
-        case 0xA823: { // _AliasDispatch / _FolderDispatch (D0=0 -> FindFolder!)
-            uint16_t sel = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
-            if (sel == 0x0000) {
-                // FindFolder(vRefNum:2, folderType:4, createFolder:2, VAR foundVRefNum:4, VAR foundDirID:4) -> OSErr(2)
-                uint32_t foundDirPtr  = cpu_.pop32();
-                uint32_t foundVRefPtr = cpu_.pop32();
-                uint16_t createFlag   = cpu_.pop16();
-                uint32_t folderType   = cpu_.pop32();
-                int16_t  vRefNum      = static_cast<int16_t>(cpu_.pop16());
-                int16_t  outVRef      = MacVFS::DEFAULT_VREFNUM;
-                int32_t  outDirID     = MacVFS::SYS_DIR_ID;
-                bool create = ((createFlag & 0xFF00u) != 0) || ((createFlag & 0x00FFu) != 0);
-                int16_t err = vfs_.findFolder(vRefNum, folderType, create, outVRef, outDirID);
-                if (err == MacVFS::noErr) {
-                    if (foundVRefPtr) mem_.write16(foundVRefPtr, static_cast<uint16_t>(outVRef));
-                    if (foundDirPtr)  mem_.write32(foundDirPtr, static_cast<uint32_t>(outDirID));
-                }
-                mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
-                return true;
-            }
-            // Other Alias Manager selectors: high byte = param words
-            uint32_t paramBytes = ((sel >> 8) & 0xFFu) * 2u;
-            if (paramBytes > 0) cpu_.a[7] += paramBytes;
-            mem_.write16(cpu_.a[7], static_cast<uint16_t>(-43));
-            return true;
+        case 0xA823: { // _AliasDispatch / _FolderDispatch (FindFolder + Alias Manager!)
+            return handleAliasDispatch();
         }
         case 0xAA52: { // _HighLevelFSDispatch (FSSpec File & Resource Manager routines!)
             uint16_t sel = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
@@ -10998,10 +11511,601 @@ bool Toolbox::handleAppleEvents() {
     }
 }
 
+bool Toolbox::handleAliasDispatch() {
+    uint16_t sel = static_cast<uint16_t>(cpu_.d[0] & 0xFFFFu);
+    if (sel == 0x0000u) {
+        // FindFolder(vRefNum:2, folderType:4, createFolder:2, VAR foundVRefNum:4, VAR foundDirID:4) -> OSErr(2)
+        uint32_t foundDirPtr  = cpu_.pop32();
+        uint32_t foundVRefPtr = cpu_.pop32();
+        uint16_t createFlag   = cpu_.pop16();
+        uint32_t folderType   = cpu_.pop32();
+        int16_t  vRefNum      = static_cast<int16_t>(cpu_.pop16());
+        int16_t  outVRef      = MacVFS::DEFAULT_VREFNUM;
+        int32_t  outDirID     = MacVFS::SYS_DIR_ID;
+        bool create = ((createFlag & 0xFF00u) != 0) || ((createFlag & 0x00FFu) != 0);
+        int16_t err = vfs_.findFolder(vRefNum, folderType, create, outVRef, outDirID);
+        if (err == MacVFS::noErr) {
+            if (foundVRefPtr) mem_.write16(foundVRefPtr, static_cast<uint16_t>(outVRef));
+            if (foundDirPtr)  mem_.write32(foundDirPtr, static_cast<uint32_t>(outDirID));
+        }
+        mem_.write16(cpu_.a[7], static_cast<uint16_t>(err));
+        return true;
+    }
+
+    constexpr uint32_t kAliasMagic = 0x414C4953u; // 'ALIS'
+    struct ParsedAlias {
+        uint32_t userType = 0;
+        int16_t vRefNum = MacVFS::DEFAULT_VREFNUM;
+        int32_t nodeId = 0;
+        int32_t parID = 0;
+        bool isDir = false;
+        std::string leaf;
+        std::string fullPath;
+        std::string volName;
+    };
+
+    auto readFSSpec = [&](uint32_t sp, int16_t& vRef, int32_t& parID, std::string& name) {
+        vRef = sp ? static_cast<int16_t>(mem_.read16(sp + 0)) : MacVFS::DEFAULT_VREFNUM;
+        parID = sp ? static_cast<int32_t>(mem_.read32(sp + 2)) : MacVFS::ROOT_DIR_ID;
+        name = sp ? mem_.readPString(sp + 6) : "";
+    };
+    auto writeFSSpec = [&](uint32_t sp, int16_t vRef, int32_t parID, const std::string& name) {
+        if (!sp) return;
+        mem_.write16(sp + 0, static_cast<uint16_t>(vRef));
+        mem_.write32(sp + 2, static_cast<uint32_t>(parID));
+        mem_.writePString(sp + 6, name, 63);
+    };
+    auto buildFullPath = [&](int32_t nodeId) -> std::string {
+        std::vector<std::string> comps;
+        int32_t cur = nodeId;
+        for (int guard = 0; guard < 64 && cur > 0; ++guard) {
+            const auto* n = vfs_.findNodeById(cur);
+            if (!n) break;
+            if (n->id == MacVFS::ROOT_DIR_ID) {
+                comps.push_back(vfs_.volumeName());
+                break;
+            }
+            comps.push_back(n->name);
+            cur = n->parentId;
+        }
+        if (comps.empty()) return vfs_.volumeName();
+        if (comps.back() != vfs_.volumeName()) comps.push_back(vfs_.volumeName());
+        std::string out;
+        for (auto it = comps.rbegin(); it != comps.rend(); ++it) {
+            if (!out.empty()) out.push_back(':');
+            out += *it;
+        }
+        return out;
+    };
+    auto serializeAlias = [&](const ParsedAlias& a) -> std::vector<uint8_t> {
+        std::vector<uint8_t> buf;
+        auto put16 = [&](uint16_t v) {
+            buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+            buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+        };
+        auto put32 = [&](uint32_t v) {
+            buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+            buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+            buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+            buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+        };
+        auto putStr = [&](const std::string& s) {
+            uint16_t n = static_cast<uint16_t>(std::min<size_t>(s.size(), 1024));
+            put16(n);
+            buf.insert(buf.end(), s.begin(), s.begin() + n);
+        };
+        put32(a.userType);
+        put16(0); // aliasSize patched below
+        put32(kAliasMagic);
+        put16(2); // AliasRecord version 2
+        put16(static_cast<uint16_t>(a.vRefNum));
+        put32(static_cast<uint32_t>(a.nodeId));
+        put32(static_cast<uint32_t>(a.parID));
+        put16(a.isDir ? 1u : 0u);
+        putStr(a.leaf);
+        putStr(a.fullPath);
+        putStr(a.volName);
+        uint16_t total = static_cast<uint16_t>(std::min<size_t>(buf.size(), 65535));
+        buf[4] = static_cast<uint8_t>((total >> 8) & 0xFFu);
+        buf[5] = static_cast<uint8_t>(total & 0xFFu);
+        return buf;
+    };
+    auto parseAliasHandle = [&](uint32_t h, ParsedAlias& out) -> bool {
+        h &= 0x00FFFFFFu;
+        if (!h) return false;
+        uint32_t sz = mem_.getHandleSize(h);
+        uint32_t p = mem_.derefHandle(h);
+        if (!p || sz < 24u) return false;
+        std::vector<uint8_t> buf(sz);
+        mem_.readBytes(p, buf.data(), sz);
+        auto get16 = [&](size_t& off, uint16_t& v) -> bool {
+            if (off + 2 > buf.size()) return false;
+            v = static_cast<uint16_t>((static_cast<uint16_t>(buf[off]) << 8) | buf[off + 1]);
+            off += 2;
+            return true;
+        };
+        auto get32 = [&](size_t& off, uint32_t& v) -> bool {
+            if (off + 4 > buf.size()) return false;
+            v = (static_cast<uint32_t>(buf[off]) << 24) |
+                (static_cast<uint32_t>(buf[off + 1]) << 16) |
+                (static_cast<uint32_t>(buf[off + 2]) << 8) |
+                static_cast<uint32_t>(buf[off + 3]);
+            off += 4;
+            return true;
+        };
+        auto getStr = [&](size_t& off, std::string& s) -> bool {
+            uint16_t n = 0;
+            if (!get16(off, n) || off + n > buf.size()) return false;
+            s.assign(reinterpret_cast<const char*>(buf.data() + off), n);
+            off += n;
+            return true;
+        };
+        size_t off = 0;
+        uint16_t aliasSz = 0, ver = 0, vRefRaw = 0, isDirRaw = 0;
+        uint32_t magic = 0, nodeRaw = 0, parRaw = 0;
+        if (!get32(off, out.userType) || !get16(off, aliasSz) || !get32(off, magic) || magic != kAliasMagic) {
+            return false;
+        }
+        if (!get16(off, ver) || !get16(off, vRefRaw) || !get32(off, nodeRaw) ||
+            !get32(off, parRaw) || !get16(off, isDirRaw)) {
+            return false;
+        }
+        out.vRefNum = static_cast<int16_t>(vRefRaw);
+        out.nodeId = static_cast<int32_t>(nodeRaw);
+        out.parID = static_cast<int32_t>(parRaw);
+        out.isDir = (isDirRaw != 0);
+        return getStr(off, out.leaf) && getStr(off, out.fullPath) && getStr(off, out.volName);
+    };
+    auto writeAliasHandle = [&](uint32_t h, const ParsedAlias& a) -> bool {
+        auto bytes = serializeAlias(a);
+        if (!mem_.setHandleSize(h, static_cast<uint32_t>(bytes.size()))) return false;
+        uint32_t p = mem_.derefHandle(h);
+        if (!p) return false;
+        mem_.writeBytes(p, bytes.data(), static_cast<uint32_t>(bytes.size()));
+        return true;
+    };
+    auto createAliasHandle = [&](const ParsedAlias& a) -> uint32_t {
+        auto bytes = serializeAlias(a);
+        uint32_t h = mem_.newHandle(static_cast<uint32_t>(bytes.size()));
+        if (!h) return 0;
+        uint32_t p = mem_.derefHandle(h);
+        if (p) mem_.writeBytes(p, bytes.data(), static_cast<uint32_t>(bytes.size()));
+        return h;
+    };
+
+    uint8_t lowSel = static_cast<uint8_t>(sel & 0xFFu);
+    switch (lowSel) {
+        case 0x02: { // NewAlias(fromFile:4, target:4, VAR alias:4) -> OSErr(2)
+            uint32_t aliasOutPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t targetPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32(); // fromFile (optional relative base)
+            int16_t vRef = 0; int32_t parID = 0; std::string name;
+            readFSSpec(targetPtr, vRef, parID, name);
+            int16_t rerr = MacVFS::noErr;
+            const auto* node = vfs_.resolveNode(vRef, parID, name, &rerr);
+            if (!node) {
+                if (aliasOutPtr) mem_.write32(aliasOutPtr, 0);
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(rerr != MacVFS::noErr ? rerr : MacVFS::fnfErr));
+                return true;
+            }
+            ParsedAlias rec;
+            rec.vRefNum = MacVFS::DEFAULT_VREFNUM;
+            rec.nodeId = node->id;
+            rec.parID = node->parentId;
+            rec.isDir = node->isDir;
+            rec.leaf = node->name;
+            rec.fullPath = buildFullPath(node->id);
+            rec.volName = vfs_.volumeName();
+            uint32_t h = createAliasHandle(rec);
+            if (aliasOutPtr) mem_.write32(aliasOutPtr, h);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(h ? MacVFS::noErr : -108));
+            return true;
+        }
+        case 0x08: { // NewAliasMinimal(target:4, VAR alias:4) -> OSErr(2)
+            uint32_t aliasOutPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t targetPtr   = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t vRef = 0; int32_t parID = 0; std::string name;
+            readFSSpec(targetPtr, vRef, parID, name);
+            int16_t rerr = MacVFS::noErr;
+            const auto* node = vfs_.resolveNode(vRef, parID, name, &rerr);
+            if (!node) {
+                if (aliasOutPtr) mem_.write32(aliasOutPtr, 0);
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(rerr != MacVFS::noErr ? rerr : MacVFS::fnfErr));
+                return true;
+            }
+            ParsedAlias rec;
+            rec.vRefNum = MacVFS::DEFAULT_VREFNUM;
+            rec.nodeId = 0; // minimal alias resolves by path/parent+name
+            rec.parID = node->parentId;
+            rec.isDir = node->isDir;
+            rec.leaf = node->name;
+            rec.fullPath = buildFullPath(node->id);
+            rec.volName = vfs_.volumeName();
+            uint32_t h = createAliasHandle(rec);
+            if (aliasOutPtr) mem_.write32(aliasOutPtr, h);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(h ? MacVFS::noErr : -108));
+            return true;
+        }
+        case 0x09: { // NewAliasMinimalFromFullPath(fullPathLength:2, fullPath:4, zoneName:4, serverName:4, VAR alias:4) -> OSErr(2)
+            uint32_t aliasOutPtr = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32(); // serverName
+            cpu_.pop32(); // zoneName
+            uint32_t fullPathPtr = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t  pathLen     = static_cast<int16_t>(cpu_.pop16());
+            std::string fullPath;
+            if (fullPathPtr && pathLen > 0) {
+                uint32_t clamped = std::min<uint32_t>(static_cast<uint32_t>(pathLen), 1024u);
+                if (fullPathPtr + clamped <= RAM_SIZE) {
+                    fullPath.resize(clamped);
+                    mem_.readBytes(fullPathPtr, fullPath.data(), clamped);
+                }
+            }
+            std::string trimmed = fullPath;
+            while (!trimmed.empty() && trimmed.back() == ':') trimmed.pop_back();
+            std::string volName = vfs_.volumeName();
+            std::string leaf = trimmed;
+            size_t firstColon = trimmed.find(':');
+            if (firstColon != std::string::npos) {
+                if (firstColon > 0) volName = trimmed.substr(0, firstColon);
+                size_t lastColon = trimmed.rfind(':');
+                leaf = trimmed.substr(lastColon + 1);
+            }
+            ParsedAlias rec;
+            rec.vRefNum = MacVFS::DEFAULT_VREFNUM;
+            rec.nodeId = 0;
+            rec.parID = 0;
+            rec.isDir = (!fullPath.empty() && fullPath.back() == ':');
+            rec.leaf = leaf;
+            rec.fullPath = trimmed;
+            rec.volName = volName;
+            uint32_t h = createAliasHandle(rec);
+            if (aliasOutPtr) mem_.write32(aliasOutPtr, h);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(h ? MacVFS::noErr : -108));
+            return true;
+        }
+        case 0x03: { // ResolveAlias(fromFile:4, alias:4, VAR target:4, VAR wasChanged:4) -> OSErr(2)
+            uint32_t wasChangedPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t targetPtr     = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t aliasH        = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32(); // fromFile
+            if (wasChangedPtr) mem_.write8(wasChangedPtr, 0);
+            ParsedAlias rec;
+            if (!parseAliasHandle(aliasH, rec)) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::paramErr));
+                return true;
+            }
+            const MacVFS::VfsNode* node = nullptr;
+            if (rec.parID > 0 && !rec.leaf.empty()) {
+                node = vfs_.resolveNode(rec.vRefNum, rec.parID, rec.leaf);
+            }
+            if (!node && !rec.fullPath.empty()) {
+                node = vfs_.resolveNode(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, rec.fullPath);
+            }
+            if (!node && rec.nodeId > 0) {
+                node = vfs_.findNodeById(rec.nodeId);
+            }
+            if (!node) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::fnfErr));
+                return true;
+            }
+            writeFSSpec(targetPtr, MacVFS::DEFAULT_VREFNUM, node->parentId, node->name);
+            std::string curPath = buildFullPath(node->id);
+            bool changed = (rec.parID != node->parentId) ||
+                           (rec.leaf != node->name) ||
+                           (rec.fullPath != curPath) ||
+                           (rec.isDir != node->isDir) ||
+                           (rec.nodeId != 0 && rec.nodeId != node->id);
+            if (changed) {
+                rec.parID = node->parentId;
+                rec.leaf = node->name;
+                rec.fullPath = curPath;
+                rec.isDir = node->isDir;
+                if (rec.nodeId != 0) rec.nodeId = node->id;
+                rec.volName = vfs_.volumeName();
+                writeAliasHandle(aliasH, rec);
+                if (wasChangedPtr) mem_.write8(wasChangedPtr, 1);
+            }
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::noErr));
+            return true;
+        }
+        case 0x06: { // UpdateAlias(fromFile:4, target:4, alias:4, VAR wasChanged:4) -> OSErr(2)
+            uint32_t wasChangedPtr = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t aliasH        = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t targetPtr     = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop32(); // fromFile
+            if (wasChangedPtr) mem_.write8(wasChangedPtr, 0);
+            ParsedAlias rec;
+            if (!parseAliasHandle(aliasH, rec)) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::paramErr));
+                return true;
+            }
+            int16_t vRef = 0; int32_t parID = 0; std::string name;
+            readFSSpec(targetPtr, vRef, parID, name);
+            int16_t rerr = MacVFS::noErr;
+            const auto* node = vfs_.resolveNode(vRef, parID, name, &rerr);
+            if (!node) {
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(rerr != MacVFS::noErr ? rerr : MacVFS::fnfErr));
+                return true;
+            }
+            std::string newPath = buildFullPath(node->id);
+            bool changed = (rec.nodeId != node->id) ||
+                           (rec.parID != node->parentId) ||
+                           (rec.leaf != node->name) ||
+                           (rec.fullPath != newPath) ||
+                           (rec.isDir != node->isDir);
+            if (changed) {
+                rec.vRefNum = MacVFS::DEFAULT_VREFNUM;
+                rec.nodeId = node->id;
+                rec.parID = node->parentId;
+                rec.isDir = node->isDir;
+                rec.leaf = node->name;
+                rec.fullPath = newPath;
+                rec.volName = vfs_.volumeName();
+                writeAliasHandle(aliasH, rec);
+                if (wasChangedPtr) mem_.write8(wasChangedPtr, 1);
+            }
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::noErr));
+            return true;
+        }
+        case 0x07: { // GetAliasInfo(alias:4, index:2, VAR theString:4) -> OSErr(2)
+            uint32_t strPtr = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t  index  = static_cast<int16_t>(cpu_.pop16());
+            uint32_t aliasH = cpu_.pop32() & 0x00FFFFFFu;
+            ParsedAlias rec;
+            if (!parseAliasHandle(aliasH, rec)) {
+                if (strPtr) mem_.writePString(strPtr, "", 63);
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::paramErr));
+                return true;
+            }
+            std::string info;
+            if (index == -3 || index == -2) {
+                info.clear(); // asiZoneName / asiServerName (local HFS volume)
+            } else if (index == -1) {
+                info = rec.volName; // asiVolumeName
+            } else if (index == 0) {
+                info = rec.leaf; // asiAliasName
+            } else {
+                // Split fullPath into components; drop leaf, walk ancestors backwards (1 = parent, ...)
+                std::vector<std::string> parts;
+                size_t start = 0;
+                while (start <= rec.fullPath.size()) {
+                    size_t c = rec.fullPath.find(':', start);
+                    std::string tok = (c == std::string::npos) ? rec.fullPath.substr(start)
+                                                               : rec.fullPath.substr(start, c - start);
+                    if (!tok.empty()) parts.push_back(tok);
+                    if (c == std::string::npos) break;
+                    start = c + 1;
+                }
+                if (parts.size() >= 2) {
+                    parts.pop_back(); // remove leaf
+                    size_t idx = static_cast<size_t>(index);
+                    if (idx <= parts.size()) {
+                        info = parts[parts.size() - idx];
+                    }
+                }
+            }
+            if (strPtr) mem_.writePString(strPtr, info, 63);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::noErr));
+            return true;
+        }
+        case 0x0C: { // ResolveAliasFile(VAR theSpec:4, resolveAliasChains:2, VAR targetIsFolder:4, VAR wasAliased:4) -> OSErr(2)
+            uint32_t wasAliasedPtr     = cpu_.pop32() & 0x00FFFFFFu;
+            uint32_t targetIsFolderPtr = cpu_.pop32() & 0x00FFFFFFu;
+            cpu_.pop16(); // resolveAliasChains
+            uint32_t specPtr           = cpu_.pop32() & 0x00FFFFFFu;
+            int16_t vRef = 0; int32_t parID = 0; std::string name;
+            readFSSpec(specPtr, vRef, parID, name);
+            int16_t rerr = MacVFS::noErr;
+            const auto* node = vfs_.resolveNode(vRef, parID, name, &rerr);
+            if (!node) {
+                if (targetIsFolderPtr) mem_.write8(targetIsFolderPtr, 0);
+                if (wasAliasedPtr) mem_.write8(wasAliasedPtr, 0);
+                mem_.write16(cpu_.a[7], static_cast<uint16_t>(rerr != MacVFS::noErr ? rerr : MacVFS::fnfErr));
+                return true;
+            }
+            if (targetIsFolderPtr) mem_.write8(targetIsFolderPtr, node->isDir ? 1 : 0);
+            if (wasAliasedPtr) mem_.write8(wasAliasedPtr, 0);
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::noErr));
+            return true;
+        }
+        default: {
+            uint32_t paramBytes = ((sel >> 8) & 0xFFu) * 2u;
+            if (paramBytes > 0) cpu_.a[7] += paramBytes;
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::fnfErr));
+            return true;
+        }
+    }
+}
+
 bool Toolbox::handleScriptUtil() {
-    // _ScriptUtil (0xA8B5): 32-bit selector popped from stack; bits 16..21 = paramBytes
+    // _ScriptUtil (0xA8B5): 32-bit selector popped from stack;
+    // bits 16..21 = legacy paramBytes, bit 30 (0x40000000) = extra explicit ScriptCode(2) on stack!
     uint32_t sel = cpu_.pop32();
     uint32_t paramBytes = (sel >> 16) & 0x3Fu;
+    bool hasExplicitScript = (sel & 0x40000000u) != 0;
+    uint16_t verb = static_cast<uint16_t>(sel & 0xFFFFu);
+
+    auto fontToScript = [](int16_t fontNum) -> int16_t {
+        if (fontNum < 16384) return 0; // smRoman
+        return static_cast<int16_t>(((fontNum - 16384) / 512) + 1);
+    };
+
+    if (verb == 0x0000u && paramBytes == 0) { // FontScript() -> int16(2)
+        syncQuickDrawFromPort(currentPort_);
+        mem_.write16(cpu_.a[7], static_cast<uint16_t>(fontToScript(qd_.state().txFont)));
+        return true;
+    }
+    if (verb == 0x0002u && paramBytes == 0) { // IntlScript() -> int16(2)
+        mem_.write16(cpu_.a[7], 0); // smRoman
+        return true;
+    }
+    if (verb == 0x0004u && paramBytes == 2) { // KeyScript(code:2) -> void
+        int16_t code = static_cast<int16_t>(cpu_.pop16());
+        if (code >= 0) smKeyScript_ = code;
+        return true;
+    }
+    if (verb == 0x0006u && paramBytes == 2) { // FontToScript(fontNumber:2) -> int16(2)
+        int16_t fontNum = static_cast<int16_t>(cpu_.pop16());
+        mem_.write16(cpu_.a[7], static_cast<uint16_t>(fontToScript(fontNum)));
+        return true;
+    }
+    if (verb == 0x0008u && paramBytes == 2) { // GetScriptManagerVariable(selector:2) / GetEnvirons -> long(4)
+        int16_t varSel = static_cast<int16_t>(cpu_.pop16());
+        int32_t val = 0;
+        switch (varSel) {
+            case 0:  val = 0x0755; break;        // smVersion (System 7.5.5)
+            case 2:  val = 0; break;             // smMunged
+            case 4:  val = 1; break;             // smEnabled (1 script enabled: Roman)
+            case 6:  val = 0; break;             // smBidirect (false)
+            case 8:  val = smFontForce_; break;  // smFontForce
+            case 10: val = smIntlForce_; break;  // smIntlForce
+            case 12: val = 0; break;             // smForced
+            case 14: val = 0; break;             // smDefault (smRoman)
+            case 18: val = 0; break;             // smSysScript (smRoman)
+            case 20: val = 0; break;             // smLastScript
+            case 22: val = smKeyScript_; break;  // smKeyScript
+            case 24: val = MacVFS::SYS_RES_REFNUM; break; // smSysRef
+            case 34: val = 0x00001000; break;    // smCharPortion (0.1 Fixed)
+            case 36: val = 0; break;             // smDoubleByte (false)
+            case 40: val = 0; break;             // smRegionCode (verUS)
+            default: val = 0; break;
+        }
+        mem_.write32(cpu_.a[7], static_cast<uint32_t>(val));
+        return true;
+    }
+    if (verb == 0x000Au && paramBytes == 6) { // SetScriptManagerVariable(selector:2, param:4) -> OSErr(2)
+        int32_t param = static_cast<int32_t>(cpu_.pop32());
+        int16_t varSel = static_cast<int16_t>(cpu_.pop16());
+        if (varSel == 8)       smFontForce_ = param ? -1 : 0;
+        else if (varSel == 10) smIntlForce_ = param ? -1 : 0;
+        else if (varSel == 22) smKeyScript_ = param;
+        mem_.write16(cpu_.a[7], 0);
+        return true;
+    }
+    if (verb == 0x000Cu && paramBytes == 4) { // GetScriptVariable(script:2, selector:2) / GetScript -> long(4)
+        int16_t varSel = static_cast<int16_t>(cpu_.pop16());
+        int16_t script = static_cast<int16_t>(cpu_.pop16());
+        int16_t effScript = (script < 0) ? 0 : script; // smSystemScript(-1)/smCurrentScript(-2)/smKeyScript(-3) -> smRoman(0)
+        int32_t val = 0;
+        switch (varSel) {
+            case 0:  val = 0x0755; break;                        // smScriptVersion
+            case 2:  val = 0; break;                             // smScriptMunged
+            case 4:  val = (effScript == 0) ? 1 : 0; break;      // smScriptEnabled
+            case 6:  val = 0; break;                             // smScriptRight (LTR)
+            case 8:  val = 0; break;                             // smScriptJust (left)
+            case 10: val = 0; break;                             // smScriptRedraw (char)
+            case 12: val = FONT_CHICAGO; break;                  // smScriptSysFond (0 = Chicago)
+            case 14: val = FONT_GENEVA; break;                   // smScriptAppFond (3 = Geneva)
+            case 28: val = 0; break;                             // smScriptLang (langEnglish)
+            case 78: val = (FONT_MONACO << 16) | 9; break;       // smScriptMonoFondSize
+            case 82: val = (FONT_GENEVA << 16) | 9; break;       // smScriptSmallFondSize
+            case 84: val = (FONT_CHICAGO << 16) | 12; break;     // smScriptSysFondSize
+            case 86: val = (FONT_GENEVA << 16) | 12; break;      // smScriptAppFondSize
+            case 88: val = (FONT_GENEVA << 16) | 9; break;       // smScriptHelpFondSize
+            case 90: val = 0x7F; break;                          // smScriptValidStyles
+            case 92: val = 0x02; break;                          // smScriptAliasStyle (italic)
+            default: val = 0; break;
+        }
+        mem_.write32(cpu_.a[7], static_cast<uint32_t>(val));
+        return true;
+    }
+    if (verb == 0x000Eu && paramBytes == 8) { // SetScriptVariable(script:2, selector:2, param:4) -> OSErr(2)
+        cpu_.pop32(); // param
+        cpu_.pop16(); // varSel
+        cpu_.pop16(); // script
+        mem_.write16(cpu_.a[7], 0);
+        return true;
+    }
+    if (verb == 0x0010u && (paramBytes == 6 || paramBytes == 8)) {
+        // CharByte(textBuf:4, textOffset:2) [0x82060010] OR
+        // CharacterByteType(textBuf:4, textOffset:2, script:2) [0xC2060010 / 0x82080010] -> int16(2)
+        if (hasExplicitScript || paramBytes == 8) cpu_.pop16(); // script
+        cpu_.pop16(); // textOffset
+        cpu_.pop32(); // textBuf
+        mem_.write16(cpu_.a[7], 0); // smSingleByte (0) for Roman single-byte script
+        return true;
+    }
+    if (verb == 0x0012u && (paramBytes == 6 || paramBytes == 8)) {
+        // CharType(textBuf:4, textOffset:2) [0x82060012] OR
+        // CharacterType(textBuf:4, textOffset:2, script:2) [0xC2060012 / 0x82080012] -> int16(2)
+        if (hasExplicitScript || paramBytes == 8) cpu_.pop16(); // script
+        int16_t textOffset = static_cast<int16_t>(cpu_.pop16());
+        uint32_t textBuf   = cpu_.pop32() & 0x00FFFFFFu;
+        uint8_t ch = 0;
+        if (textBuf && textOffset >= 0 && textBuf + static_cast<uint32_t>(textOffset) < RAM_SIZE) {
+            ch = mem_.read8(textBuf + static_cast<uint32_t>(textOffset));
+        }
+        uint16_t ctype = 0; // smCharPunct(0) | smPunctNormal(0)
+        if (ch >= 'A' && ch <= 'Z') {
+            ctype = 0x2001u; // smCharUpper(0x2000) | smCharAscii(0x0001)
+        } else if (ch >= 'a' && ch <= 'z') {
+            ctype = 0x0001u; // smCharLower(0x0000) | smCharAscii(0x0001)
+        } else if (ch >= '0' && ch <= '9') {
+            ctype = 0x0100u; // smPunctNumber(0x0100) | smCharPunct(0x0000)
+        } else if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == 0xCAu) {
+            ctype = 0x0300u; // smPunctBlank(0x0300) | smCharPunct(0x0000)
+        } else if ((ch >= 0x80u && ch <= 0x86u) || (ch >= 0xCBu && ch <= 0xCEu) ||
+                   (ch >= 0xE5u && ch <= 0xEFu) || (ch >= 0xF1u && ch <= 0xF4u)) {
+            ctype = 0x2007u; // smCharUpper(0x2000) | smCharEuro(0x0007)
+        } else if ((ch >= 0x87u && ch <= 0x9Fu) || ch == 0xBEu || ch == 0xCFu) {
+            ctype = 0x0007u; // smCharLower(0x0000) | smCharEuro(0x0007)
+        } else if (ch == '$' || ch == '+' || ch == '<' || ch == '=' || ch == '>' ||
+                   ch == '^' || ch == '`' || ch == '|' || ch == '~' || (ch >= 0xA0u && ch <= 0xBFu)) {
+            ctype = 0x0200u; // smPunctSymbol(0x0200) | smCharPunct(0x0000)
+        }
+        mem_.write16(cpu_.a[7], ctype);
+        return true;
+    }
+    if (verb == 0x0018u && (paramBytes == 14 || paramBytes == 16)) {
+        // Transliterate(srcHandle:4, dstHandle:4, target:2, srcMask:4) [0x820E0018] OR
+        // TransliterateText(srcHandle:4, dstHandle:4, target:2, srcMask:4, script:2) [0xC20E0018 / 0x82100018] -> OSErr(2)
+        if (hasExplicitScript || paramBytes == 16) cpu_.pop16(); // script
+        uint32_t srcMask = cpu_.pop32();
+        uint16_t target  = cpu_.pop16();
+        uint32_t dstH    = cpu_.pop32() & 0x00FFFFFFu;
+        uint32_t srcH    = cpu_.pop32() & 0x00FFFFFFu;
+        if (!srcH || !dstH) {
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(MacVFS::paramErr));
+            return true;
+        }
+        uint32_t sz = mem_.getHandleSize(srcH);
+        uint32_t sp = mem_.derefHandle(srcH);
+        std::vector<uint8_t> data(sz);
+        if (sp && sz > 0) mem_.readBytes(sp, data.data(), sz);
+        bool maskAscii = (srcMask == 0u) || ((srcMask & 0x0001u) != 0u) || (srcMask == 0xFFFFFFFFu);
+        bool toUpper = (target & 0x8000u) != 0u; // smTransUpper
+        bool toLower = (target & 0x4000u) != 0u; // smTransLower
+        if (maskAscii && (toUpper || toLower)) {
+            static constexpr uint8_t kUpperMac[] = {0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86};
+            static constexpr uint8_t kLowerMac[] = {0x8A, 0x8C, 0x8D, 0x8E, 0x96, 0x9A, 0x9F};
+            for (uint8_t& ch : data) {
+                if (toUpper) {
+                    if (ch >= 'a' && ch <= 'z') ch = static_cast<uint8_t>(ch - 32);
+                    else {
+                        for (size_t k = 0; k < sizeof(kLowerMac); ++k) {
+                            if (ch == kLowerMac[k]) { ch = kUpperMac[k]; break; }
+                        }
+                    }
+                } else if (toLower) {
+                    if (ch >= 'A' && ch <= 'Z') ch = static_cast<uint8_t>(ch + 32);
+                    else {
+                        for (size_t k = 0; k < sizeof(kUpperMac); ++k) {
+                            if (ch == kUpperMac[k]) { ch = kLowerMac[k]; break; }
+                        }
+                    }
+                }
+            }
+        }
+        if (!mem_.setHandleSize(dstH, sz)) {
+            mem_.write16(cpu_.a[7], static_cast<uint16_t>(-108));
+            return true;
+        }
+        uint32_t dp = mem_.derefHandle(dstH);
+        if (dp && sz > 0) mem_.writeBytes(dp, data.data(), sz);
+        mem_.write16(cpu_.a[7], 0);
+        return true;
+    }
+
     if (sel == 0x821CFFFEu) {
         // StyledLineBreak(textPtr:4, textLen:4, textStart:4, textEnd:4, flags:4, VAR textWidth:4, VAR textOffset:4) -> int8/2B
         uint32_t offPtr = cpu_.pop32();
@@ -11145,7 +12249,8 @@ bool Toolbox::handleScriptUtil() {
         }
         return true;
     }
-    if (paramBytes > 0) cpu_.a[7] += paramBytes;
+    uint32_t totalPop = paramBytes + (hasExplicitScript ? 2u : 0u);
+    if (totalPop > 0) cpu_.a[7] += totalPop;
     if ((sel & 0x84000000u) == 0x84000000u) mem_.write32(cpu_.a[7], 0);
     else if ((sel & 0x82000000u) == 0x82000000u) mem_.write16(cpu_.a[7], 0);
     return true;
@@ -11839,13 +12944,16 @@ bool Toolbox::handleSoundDispatch() {
             mem_.write32(cpu_.a[7], 0x03008000u); // Sound Manager 3.0.0
             return true;
         }
-        case 0x00180008u: { // SndGetSysBeepState(VAR state:4) -> void
-            uint32_t ptr = cpu_.pop32();
-            if (ptr) mem_.write16(ptr, 1); // sysBeepEnable
+        case 0x00180008u: // SndGetSysBeepState(VAR state:4) -> void
+        case 0x02180008u: {
+            uint32_t ptr = cpu_.pop32() & 0x00FFFFFFu;
+            if (ptr) mem_.write16(ptr, sysBeepEnabled_ ? 1u : 0u); // sysBeepEnable(1) / sysBeepDisable(0)
             return true;
         }
-        case 0x001C0008u: { // SndSetSysBeepState(state:2) -> OSErr(2)
-            cpu_.pop16();
+        case 0x001C0008u: // SndSetSysBeepState(state:2) -> OSErr(2)
+        case 0x011C0008u: {
+            int16_t state = static_cast<int16_t>(cpu_.pop16());
+            sysBeepEnabled_ = (state != 0);
             mem_.write16(cpu_.a[7], 0);
             return true;
         }
@@ -11913,7 +13021,21 @@ bool Toolbox::handleSoundDispatch() {
             mem_.write16(cpu_.a[7], 0);
             return true;
         }
-        case 0x02300018u: { // SetDefaultOutputVolume(level:4) -> OSErr(2)
+        case 0x02240018u: // GetSysBeepVolume(VAR level:4) -> OSErr(2)
+        case 0x00240018u: {
+            uint32_t ptr = cpu_.pop32() & 0x00FFFFFFu;
+            if (ptr) mem_.write32(ptr, sysBeepVolume_);
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x02280018u: // SetSysBeepVolume(level:4) -> OSErr(2)
+        case 0x00280018u: {
+            sysBeepVolume_ = cpu_.pop32();
+            mem_.write16(cpu_.a[7], 0);
+            return true;
+        }
+        case 0x02300018u: // SetDefaultOutputVolume(level:4) -> OSErr(2)
+        case 0x00300018u: {
             outputVolume_ = cpu_.pop32();
             if (audio_) {
                 uint16_t left  = static_cast<uint16_t>(outputVolume_ & 0xFFFFu);
@@ -11924,8 +13046,9 @@ bool Toolbox::handleSoundDispatch() {
             mem_.write16(cpu_.a[7], 0);
             return true;
         }
-        case 0x022C0018u: { // GetDefaultOutputVolume(VAR level:4) -> OSErr(2)
-            uint32_t ptr = cpu_.pop32();
+        case 0x022C0018u: // GetDefaultOutputVolume(VAR level:4) -> OSErr(2)
+        case 0x002C0018u: {
+            uint32_t ptr = cpu_.pop32() & 0x00FFFFFFu;
             if (ptr) mem_.write32(ptr, outputVolume_);
             mem_.write16(cpu_.a[7], 0);
             return true;

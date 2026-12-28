@@ -280,6 +280,12 @@ public:
     }
     int16_t printError() const { return prErr_; }
     int printPagesClosed() const { return prPagesClosed_; }
+    bool isWebUrlFocused() const { return webUrlFocused_; }
+    const std::string& webUrlEditText() const { return webUrlEditText_; }
+    size_t webUrlSelStart() const { return std::min(webUrlSelAnchor_, webUrlCursorPos_); }
+    size_t webUrlSelEnd() const { return std::max(webUrlSelAnchor_, webUrlCursorPos_); }
+    bool sysBeepEnabled() const { return sysBeepEnabled_; }
+    uint32_t defaultOutputVolume() const { return outputVolume_; }
 
 private:
     Memory& mem_;
@@ -338,6 +344,11 @@ private:
     int16_t hilitedMenuID_ = 0;
     int openMenuIdx_ = -1;
     uint32_t outputVolume_ = 0x01000100u;
+    uint32_t sysBeepVolume_ = 0x01000100u;
+    bool sysBeepEnabled_ = true;
+    int32_t smFontForce_ = 0;
+    int32_t smIntlForce_ = 0;
+    int32_t smKeyScript_ = 0;
 
     // Segment loader & runtime trap patching tables (_SetTrapAddress / _NSetTrapAddress)
     std::unordered_map<int16_t, uint32_t> loadedSegments_;
@@ -500,13 +511,29 @@ private:
     MacPoint lastTEClickPt_{};
     std::string teScrapText_;
 
-    // Native 68k MacWeb live auto-refresh & text selection state
+    // Native 68k MacWeb live auto-refresh, editable URL bar & text selection state
     bool webUsedInApp_ = false;
     bool webNeedsRepaint_ = false;
     MacRect webViewportLocal_{};
     MacRect webViewportGlobal_{};
     uint32_t lastWebClickTick_ = 0;
     MacPoint lastWebClickPt_{};
+    bool webUrlFocused_ = false;
+    bool webUrlDragging_ = false;
+    bool webUrlDragMoved_ = false;
+    int webUrlDragStartX_ = 0;
+    std::string webUrlEditText_;
+    size_t webUrlSelAnchor_ = 0;
+    size_t webUrlCursorPos_ = 0;
+    int webUrlScrollX_ = 0;
+    MacRect webUrlRectLocal_{};
+    MacRect webUrlRectGlobal_{};
+    bool webUrlHoverCursor_ = false;
+    uint32_t webUrlBlinkStartTick_ = 0;
+    uint32_t webUrlLastBlinkPhase_ = 0;
+    uint32_t lastWebUrlClickTick_ = 0;
+    int lastWebUrlClickX_ = 0;
+    int webUrlClickCount_ = 0;
     std::string lastWebUrl_;
     std::string lastWebTitle_;
     std::string lastWebStatus_;
@@ -515,6 +542,10 @@ private:
     int lastWebScrollY_ = 0;
     bool pollWebEngineChanges();
     void snapshotWebEngineState();
+    size_t hitTestWebUrlCharIndex(int globalX) const;
+    void focusWebUrlBar(int mode, int clickGlobalX = -1);
+    int handleWebUrlKey(uint8_t ascii, uint16_t modifiers);
+    void drawWebUrlBar(const MacRect& rect);
     struct DoubleBufferStream {
         bool active = false;
         uint32_t chan = 0;
@@ -668,6 +699,7 @@ private:
     MacPoint mousePos_ = {171, 256};
     bool mouseBtnDown_ = false;
     uint16_t curModifiers_ = 0x0080;
+    uint16_t lastKeyDownModifiers_ = 0;
 
     // Zero-allocation POD trap history ring buffer (materialized lazily in trapLog())
     struct RawTrapLogEntry {
@@ -782,6 +814,7 @@ private:
     bool handleUtilityTrap(uint16_t op);
 
     // Specialized dispatcher helpers
+    bool handleAliasDispatch();
     bool handlePack0ListMgr();
     bool handlePrGlue();
     bool handleComponentDispatch();

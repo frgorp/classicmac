@@ -1696,5 +1696,285 @@ TEST_F(DesktopOS755Fixture, MandelbrotAndQuickDrawPPCIconsOnHDAndBuiltinLaunch) 
     desktop.forceQuitApp();
 }
 
+TEST_F(DesktopOS755Fixture, EmbeddedMacWebLiveAutoRefreshOnTickAndCmdLUrlFocusSelectAll) {
+    std::string clip;
+    tb.onSetClipboard = [&](const std::string& s) { clip = s; };
+    tb.onGetClipboard = [&]() { return clip; };
+
+    int sh = qd.screenHeight();
+    desktop.onMouseDown(4 + 3 * 48 + 16, sh - 15, false, false, false); // Control Strip 'Web'
+    desktop.onMouseUp(4 + 3 * 48 + 16, sh - 15);
+    ASSERT_NE(desktop.activeWindow(), nullptr);
+    ASSERT_EQ(desktop.activeWindow()->kind, DeskWinKind::WebBrowser);
+
+    // 1. Live auto-refresh on tick() with zero clicks (via JS setTimeout DOM mutation / WebEngine poll)
+    tb.webEngine().loadHtml(
+        "about:autorefresh",
+        "<html><body style='background:#ffffff'><div id='box' style='width:200px;height:60px;background:#ffffff'>Init</div>"
+        "<script>setTimeout(function(){ var b=document.getElementById('box'); b.style.background='#cc2222'; b.textContent='Updated'; }, 0);</script>"
+        "</body></html>",
+        true);
+    desktop.render();
+    uint32_t beforeRefreshes = desktop.webAutoRefreshCount();
+    // Tick a few idle frames -> tick() pumps webEngine().poll() and auto-repaints!
+    for (int i = 0; i < 6; ++i) desktop.tick();
+    EXPECT_GT(desktop.webAutoRefreshCount(), beforeRefreshes);
+
+    // 2. Cmd+L focuses & selects all text in URL bar; typing replaces entire URL cleanly!
+    desktop.onKeyDown('l', 0, false, true);
+    EXPECT_TRUE(desktop.isWebUrlFocused());
+    EXPECT_TRUE(desktop.isWebUrlAllSelected());
+    EXPECT_EQ(desktop.webUrlText(), "about:autorefresh");
+
+    for (char c : std::string("about:jstest")) {
+        desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    }
+    EXPECT_FALSE(desktop.isWebUrlAllSelected());
+    EXPECT_EQ(desktop.webUrlText(), "about:jstest");
+    desktop.onKeyDown('\r', 0, false, false);
+    EXPECT_FALSE(desktop.isWebUrlFocused());
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:jstest");
+
+    // 3. Cmd+L + Cmd+V replaces the entire URL bar from host clipboard!
+    clip = "about:home";
+    desktop.onKeyDown('l', 0, false, true);
+    EXPECT_TRUE(desktop.isWebUrlAllSelected());
+    desktop.onKeyDown('v', 0, false, true);
+    EXPECT_EQ(desktop.webUrlText(), "about:home");
+    desktop.onKeyDown('\r', 0, false, false);
+    EXPECT_EQ(tb.webEngine().currentUrl(), "about:home");
+}
+
+TEST_F(DesktopOS755Fixture, ControlPanelsLive8x8DesktopPatternEditorAndConfigPersistence) {
+    // Open Control Panels (Apple menu item 9 -> Tab 0 General)
+    desktop.onMouseDown(16, 10, false, false, false);
+    int cpY = 21 + 7 * 16 + 2 * 9 + 8;
+    desktop.onMouseDown(24, cpY, false, false, false);
+    desktop.onMouseUp(24, cpY);
+    const DeskWindow* cp = desktop.activeWindow();
+    ASSERT_NE(cp, nullptr);
+    ASSERT_EQ(cp->kind, DeskWinKind::ControlPanel);
+    EXPECT_EQ(desktop.controlPanelTab(), 0);
+    EXPECT_FALSE(desktop.isUsingCustomDesktopPattern());
+
+    std::string hexBefore = desktop.customDesktopPatternHex();
+    // Click cell (row=0, col=0) on 8x8 magnified grid (lx=19, ly=121) -> toggles top-left bit & activates custom!
+    desktop.onMouseDown(cp->rect.left + 19, cp->rect.top + 121, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 19, cp->rect.top + 121);
+    EXPECT_TRUE(desktop.isUsingCustomDesktopPattern());
+    EXPECT_NE(desktop.customDesktopPatternHex(), hexBefore);
+
+    // Click FG swatch 7 (Berry Red: lx=216 + 7*12 + 4 = 304, ly=124) & BG swatch 0 (White: lx=220, ly=144)
+    desktop.onMouseDown(cp->rect.left + 304, cp->rect.top + 124, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 304, cp->rect.top + 124);
+    desktop.onMouseDown(cp->rect.left + 220, cp->rect.top + 144, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 220, cp->rect.top + 144);
+    EXPECT_EQ(desktop.customPatternFgIndex(), 7);
+    EXPECT_EQ(desktop.customPatternBgIndex(), 0);
+
+    // Click "Clr" (lx=164, ly=188) -> all zeros, then "Inv" (lx=128, ly=188) -> all FFs!
+    desktop.onMouseDown(cp->rect.left + 164, cp->rect.top + 188, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 164, cp->rect.top + 188);
+    EXPECT_EQ(desktop.customDesktopPatternHex(), "0000000000000000");
+
+    desktop.onMouseDown(cp->rect.left + 128, cp->rect.top + 188, false, false, false);
+    desktop.onMouseUp(cp->rect.left + 128, cp->rect.top + 188);
+    EXPECT_EQ(desktop.customDesktopPatternHex(), "FFFFFFFFFFFFFFFF");
+
+    // Set custom X-pattern hex directly & verify EmulatorConfig round-trip!
+    ASSERT_TRUE(desktop.setCustomDesktopPatternHex("8142241818244281"));
+    EXPECT_EQ(desktop.customDesktopPatternHex(), "8142241818244281");
+
+    EmulatorConfig cfg;
+    cfg.customPatternHex = desktop.customDesktopPatternHex();
+    cfg.customPatternFg = 7;
+    cfg.customPatternBg = 0;
+    std::string ini = cfg.serialize();
+    EXPECT_NE(ini.find("custom_pattern_hex = 8142241818244281"), std::string::npos);
+    EmulatorConfig loaded;
+    ASSERT_TRUE(loaded.parseString(ini));
+    EXPECT_EQ(loaded.customPatternHex, "8142241818244281");
+    EXPECT_EQ(loaded.customPatternFg, 7);
+    EXPECT_EQ(loaded.customPatternBg, 0);
+}
+
+TEST_F(DesktopOS755Fixture, SpecialRestartAndShutDownDialogsWithSafeSwitchOffScreen) {
+    MacAudio audio;
+    tb.setAudio(&audio);
+
+    // 1. Special -> Restart... (Special menu x=204..260, item 4: 3 items + 1 separator above it)
+    int restartY = 21 + 3 * 16 + 9 + 8;
+    desktop.onMouseDown(220, 10, false, false, false);
+    desktop.onMouseDown(220, restartY, false, false, false);
+    desktop.onMouseUp(220, restartY);
+    const DeskWindow* dlg = desktop.activeWindow();
+    ASSERT_NE(dlg, nullptr);
+    EXPECT_EQ(dlg->kind, DeskWinKind::RestartConfirm);
+
+    // Cancel closes dialog without rebooting
+    desktop.onMouseDown(dlg->rect.right - 150, dlg->rect.bottom - 22, false, false, false);
+    desktop.onMouseUp(dlg->rect.right - 150, dlg->rect.bottom - 22);
+    EXPECT_FALSE(desktop.isBooting());
+    EXPECT_NE(desktop.activeWindow()->kind, DeskWinKind::RestartConfirm);
+
+    // Confirm Restart plays startup chime & enters boot phase!
+    desktop.onMouseDown(220, 10, false, false, false);
+    desktop.onMouseDown(220, restartY, false, false, false);
+    desktop.onMouseUp(220, restartY);
+    dlg = desktop.activeWindow();
+    ASSERT_EQ(dlg->kind, DeskWinKind::RestartConfirm);
+    desktop.onMouseDown(dlg->rect.right - 50, dlg->rect.bottom - 22, false, false, false);
+    desktop.onMouseUp(dlg->rect.right - 50, dlg->rect.bottom - 22);
+    EXPECT_TRUE(desktop.isBooting());
+    float pcm[256] = {};
+    audio.mixSamples(pcm, 256);
+    float peak = 0.0f;
+    for (float s : pcm) peak = std::max(peak, std::fabs(s));
+    EXPECT_GT(peak, 0.01f);
+
+    // 2. Reset back to desktop, trigger Special -> Shut Down... (item 5 -> restartY + 16)
+    desktop.reset(true);
+    int shutDownY = restartY + 16;
+    desktop.onMouseDown(220, 10, false, false, false);
+    desktop.onMouseDown(220, shutDownY, false, false, false);
+    desktop.onMouseUp(220, shutDownY);
+    dlg = desktop.activeWindow();
+    ASSERT_NE(dlg, nullptr);
+    EXPECT_EQ(dlg->kind, DeskWinKind::ShutDownConfirm);
+
+    // Confirm Shut Down -> enters iconic "It is now safe to switch off your Macintosh." screen!
+    desktop.onMouseDown(dlg->rect.right - 50, dlg->rect.bottom - 22, false, false, false);
+    desktop.onMouseUp(dlg->rect.right - 50, dlg->rect.bottom - 22);
+    EXPECT_TRUE(desktop.isShutDown());
+    EXPECT_TRUE(desktop.windows().empty());
+
+    // Click centered Restart button on Shut Down screen -> restarts cleanly!
+    int sw = qd.screenWidth();
+    int sh = qd.screenHeight();
+    int by = (sh - 136) / 2;
+    desktop.onMouseDown(sw / 2, by + 136 - 26, false, false, false);
+    desktop.onMouseUp(sw / 2, by + 136 - 26);
+    EXPECT_FALSE(desktop.isShutDown());
+    EXPECT_TRUE(desktop.isBooting());
+
+    tb.setAudio(nullptr);
+}
+
+TEST_F(DesktopOS755Fixture, ViewCleanUpByNameAndCleanUpSelectionInIconView) {
+    // Switch to List View first, then choose View -> Clean Up by Name (View menu x=112..154, item 6)
+    desktop.onMouseDown(124, 10, false, false, false);
+    desktop.onMouseDown(124, 21 + 16 + 8, false, false, false);
+    desktop.onMouseUp(124, 21 + 16 + 8);
+    ASSERT_TRUE(desktop.listView());
+
+    // Item 6: 5 items + 1 separator above it -> y = 21 + 5*16 + 9 + 8 = 118
+    int cleanByNameY = 21 + 5 * 16 + 9 + 8;
+    desktop.onMouseDown(124, 10, false, false, false);
+    desktop.onMouseDown(124, cleanByNameY, false, false, false);
+    desktop.onMouseUp(124, cleanByNameY);
+
+    EXPECT_FALSE(desktop.listView());
+    const DeskWindow* hd = desktop.activeWindow();
+    ASSERT_NE(hd, nullptr);
+    ASSERT_EQ(hd->kind, DeskWinKind::FinderHD);
+
+    auto order = desktop.sortedFinderIndicesForWindow(*hd);
+    ASSERT_GE(order.size(), 9u);
+    auto toLower = [](std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    for (size_t i = 1; i < order.size(); ++i) {
+        EXPECT_LE(toLower(desktop.finderItemNameAt(*hd, order[i - 1])),
+                  toLower(desktop.finderItemNameAt(*hd, order[i])));
+    }
+
+    // Trigger View -> Clean Up Selection (item 7) cleanly!
+    desktop.onMouseDown(124, 10, false, false, false);
+    desktop.onMouseDown(124, cleanByNameY + 16, false, false, false);
+    desktop.onMouseUp(124, cleanByNameY + 16);
+    EXPECT_FALSE(desktop.listView());
+}
+
+TEST_F(DesktopOS755Fixture, EmbeddedMacWebUrlAndFindBarRangeHighlightDragShiftCopyCutReplace) {
+    std::string clip;
+    tb.onSetClipboard = [&](const std::string& s) { clip = s; };
+    tb.onGetClipboard = [&]() { return clip; };
+
+    int sh = qd.screenHeight();
+    desktop.onMouseDown(4 + 3 * 48 + 16, sh - 15, false, false, false); // Control Strip 'Web'
+    desktop.onMouseUp(4 + 3 * 48 + 16, sh - 15);
+    const DeskWindow* wb = desktop.activeWindow();
+    ASSERT_NE(wb, nullptr);
+    ASSERT_EQ(wb->kind, DeskWinKind::WebBrowser);
+
+    // Put a clear URL in the bar: "https://example.org/mac"
+    desktop.onKeyDown('l', 0, false, true);
+    for (char c : std::string("https://example.org/mac")) {
+        desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    }
+    EXPECT_EQ(desktop.webUrlText(), "https://example.org/mac");
+
+    // 1. Shift+Left x3 selects "mac" at end of URL + renders soft-blue highlight pixels inside URL bar!
+    for (int i = 0; i < 3; ++i) desktop.onKeyDown(28, 0, true, false);
+    EXPECT_EQ(desktop.selectedWebUrlText(), "mac");
+
+    // Verify actual soft-blue {176, 210, 255} highlight pixels inside the URL bar!
+    const uint8_t* cfb = qd.colorFramebuffer();
+    int sw = qd.screenWidth();
+    int blueHighlightPixels = 0;
+    for (int y = wb->rect.top + 24; y < wb->rect.top + 36; ++y) {
+        for (int x = wb->rect.left + 6; x < wb->rect.right - 54; ++x) {
+            size_t off = static_cast<size_t>((y * sw + x) * 3);
+            if (cfb[off] == 176 && cfb[off + 1] == 210 && cfb[off + 2] == 255) {
+                blueHighlightPixels++;
+            }
+        }
+    }
+    EXPECT_GT(blueHighlightPixels, 10);
+
+    // 2. Cmd+C copies ONLY "mac"; Cmd+X cuts ONLY "mac"; typing "os755" inserts cleanly!
+    desktop.onKeyDown('c', 0, false, true);
+    EXPECT_EQ(clip, "mac");
+    desktop.onKeyDown('x', 0, false, true);
+    EXPECT_EQ(clip, "mac");
+    EXPECT_EQ(desktop.webUrlText(), "https://example.org/");
+    for (char c : std::string("os755")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    EXPECT_EQ(desktop.webUrlText(), "https://example.org/os755");
+
+    // 3. Click-drag inside URL bar highlights a partial substring!
+    int urlY = wb->rect.top + 30;
+    desktop.onMouseDown(wb->rect.left + 8, urlY, false, false, false);
+    desktop.onMouseMove(wb->rect.left + 38, urlY, true);
+    desktop.onMouseUp(wb->rect.left + 38, urlY);
+    EXPECT_FALSE(desktop.selectedWebUrlText().empty());
+    EXPECT_EQ(desktop.selectedWebUrlText().rfind("http", 0), 0u);
+
+    // 4. Double-click selects word ("https"), triple-click selects entire URL!
+    desktop.onMouseDown(wb->rect.left + 16, urlY, false, false, true);
+    desktop.onMouseUp(wb->rect.left + 16, urlY);
+    EXPECT_EQ(desktop.selectedWebUrlText(), "https");
+    desktop.onMouseDown(wb->rect.left + 16, urlY, false, false, false);
+    desktop.onMouseUp(wb->rect.left + 16, urlY);
+    EXPECT_TRUE(desktop.isWebUrlAllSelected());
+
+    // 5. Inline Find bar Shift+Arrows, Cmd+C, Cmd+X, Cmd+V replacement!
+    desktop.onKeyDown('f', 0, false, true);
+    ASSERT_TRUE(desktop.isWebFindOpen());
+    for (char c : std::string("ClassicMac")) desktop.onKeyDown(static_cast<uint8_t>(c), 0, false, false);
+    for (int i = 0; i < 3; ++i) desktop.onKeyDown(28, 0, true, false); // Select "Mac"
+    EXPECT_EQ(desktop.selectedWebFindText(), "Mac");
+    desktop.onKeyDown('c', 0, false, true);
+    EXPECT_EQ(clip, "Mac");
+    clip = "OS7";
+    desktop.onKeyDown('v', 0, false, true);
+    EXPECT_EQ(desktop.webFindQuery(), "ClassicOS7");
+    desktop.onKeyDown('a', 0, false, true);
+    EXPECT_EQ(desktop.selectedWebFindText(), "ClassicOS7");
+    desktop.onKeyDown('x', 0, false, true);
+    EXPECT_EQ(clip, "ClassicOS7");
+    EXPECT_TRUE(desktop.webFindQuery().empty());
+}
+
 } // namespace
 } // namespace mac

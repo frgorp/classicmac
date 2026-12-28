@@ -1708,3 +1708,542 @@ TEST_F(BrowserRenderingFixture, QuickJsSprint5UrlDomParserEventsClosestCloneMicr
     EXPECT_EQ(web.evalConsole("window.s5.order.join(',')"), "sync,microtask,timeout");
     EXPECT_EQ(web.evalConsole("window.s5.perfOk"), "true");
 }
+
+namespace {
+
+std::string b64EncodeBytes(const std::vector<uint8_t>& in) {
+    static const char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((in.size() + 2) / 3) * 4);
+    int val = 0, valb = -6;
+    for (uint8_t c : in) {
+        val = (val << 8) + c;
+        valb += 8;
+        while (valb >= 0) {
+            out.push_back(kTab[(val >> valb) & 0x3F]);
+            valb -= 6;
+        }
+    }
+    if (valb > -6) out.push_back(kTab[((val << 8) >> (valb + 8)) & 0x3F]);
+    while (out.size() % 4) out.push_back('=');
+    return out;
+}
+
+void pushLE16(std::vector<uint8_t>& v, uint16_t x) {
+    v.push_back(static_cast<uint8_t>(x & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF));
+}
+void pushLE32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back(static_cast<uint8_t>(x & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 16) & 0xFF));
+    v.push_back(static_cast<uint8_t>((x >> 24) & 0xFF));
+}
+void pushFourCC(std::vector<uint8_t>& v, const char s[4]) {
+    v.insert(v.end(), s, s + 4);
+}
+
+// Solid-color 24-bit BMP image decoded natively by stb_image inside AVI 00dc frames
+std::vector<uint8_t> makeSolidBmp(int w, int h, uint8_t r, uint8_t g, uint8_t b) {
+    int rowBytes = ((w * 3) + 3) & ~3;
+    int imgSize = rowBytes * h;
+    std::vector<uint8_t> out;
+    out.reserve(54 + static_cast<size_t>(imgSize));
+    out.push_back('B'); out.push_back('M');
+    pushLE32(out, static_cast<uint32_t>(54 + imgSize));
+    pushLE32(out, 0);
+    pushLE32(out, 54);
+    pushLE32(out, 40);
+    pushLE32(out, static_cast<uint32_t>(w));
+    pushLE32(out, static_cast<uint32_t>(h));
+    pushLE16(out, 1);
+    pushLE16(out, 24);
+    pushLE32(out, 0);
+    pushLE32(out, static_cast<uint32_t>(imgSize));
+    pushLE32(out, 2835); pushLE32(out, 2835); pushLE32(out, 0); pushLE32(out, 0);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            out.push_back(b); out.push_back(g); out.push_back(r);
+        }
+        for (int p = w * 3; p < rowBytes; ++p) out.push_back(0);
+    }
+    return out;
+}
+
+std::vector<uint8_t> makeTestWav(int sampleRate, int durationMs) {
+    int numSamples = (sampleRate * durationMs) / 1000;
+    std::vector<uint8_t> pcm;
+    pcm.reserve(static_cast<size_t>(numSamples) * 2u);
+    for (int i = 0; i < numSamples; ++i) {
+        double t = static_cast<double>(i) / static_cast<double>(sampleRate);
+        int16_t s = static_cast<int16_t>(std::sin(2.0 * 3.14159265 * 440.0 * t) * 16000.0);
+        pushLE16(pcm, static_cast<uint16_t>(s));
+    }
+    std::vector<uint8_t> wav;
+    pushFourCC(wav, "RIFF");
+    pushLE32(wav, static_cast<uint32_t>(36 + pcm.size()));
+    pushFourCC(wav, "WAVE");
+    pushFourCC(wav, "fmt ");
+    pushLE32(wav, 16);
+    pushLE16(wav, 1); // PCM
+    pushLE16(wav, 1); // Mono
+    pushLE32(wav, static_cast<uint32_t>(sampleRate));
+    pushLE32(wav, static_cast<uint32_t>(sampleRate * 2));
+    pushLE16(wav, 2);
+    pushLE16(wav, 16);
+    pushFourCC(wav, "data");
+    pushLE32(wav, static_cast<uint32_t>(pcm.size()));
+    wav.insert(wav.end(), pcm.begin(), pcm.end());
+    return wav;
+}
+
+std::vector<uint8_t> makeTestAviWithAudio() {
+    auto f0 = makeSolidBmp(32, 24, 229, 57, 53);   // Frame 0: Red
+    auto f1 = makeSolidBmp(32, 24, 46, 125, 50);   // Frame 1: Green
+    auto f2 = makeSolidBmp(32, 24, 30, 136, 229);  // Frame 2: Blue
+    std::vector<uint8_t> audPcm;
+    for (int i = 0; i < 4410; ++i) {
+        double t = static_cast<double>(i) / 22050.0;
+        int16_t s = static_cast<int16_t>(std::sin(2.0 * 3.14159265 * 523.25 * t) * 18000.0);
+        pushLE16(audPcm, static_cast<uint16_t>(s));
+    }
+    auto makeChunk = [](const char id[4], const std::vector<uint8_t>& payload) {
+        std::vector<uint8_t> c;
+        pushFourCC(c, id);
+        pushLE32(c, static_cast<uint32_t>(payload.size()));
+        c.insert(c.end(), payload.begin(), payload.end());
+        if (payload.size() & 1u) c.push_back(0);
+        return c;
+    };
+    auto makeList = [](const char listType[4], const std::vector<uint8_t>& body) {
+        std::vector<uint8_t> l;
+        pushFourCC(l, "LIST");
+        pushLE32(l, static_cast<uint32_t>(4 + body.size()));
+        pushFourCC(l, listType);
+        l.insert(l.end(), body.begin(), body.end());
+        return l;
+    };
+
+    // avih (56 bytes): 40000 us/frame = 25 fps (40ms per frame)
+    std::vector<uint8_t> avih(56, 0);
+    avih[0] = 0x40; avih[1] = 0x9C; // 40000 LE
+    avih[16] = 3; // 3 frames
+    avih[24] = 2; // 2 streams
+
+    // Video strl (strh)
+    std::vector<uint8_t> vstrh(56, 0);
+    std::memcpy(vstrh.data(), "vids", 4);
+    vstrh[20] = 1; // scale=1
+    vstrh[24] = 25; // rate=25 fps
+    auto vstrl = makeList("strl", makeChunk("strh", vstrh));
+
+    // Audio strl (strh + strf WAVEFORMATEX 16-bit 22050Hz mono)
+    std::vector<uint8_t> astrh(56, 0);
+    std::memcpy(astrh.data(), "auds", 4);
+    std::vector<uint8_t> astrf;
+    pushLE16(astrf, 1); pushLE16(astrf, 1); pushLE32(astrf, 22050); pushLE32(astrf, 44100);
+    pushLE16(astrf, 2); pushLE16(astrf, 16);
+    std::vector<uint8_t> astrlBody = makeChunk("strh", astrh);
+    auto astrfChunk = makeChunk("strf", astrf);
+    astrlBody.insert(astrlBody.end(), astrfChunk.begin(), astrfChunk.end());
+    auto astrl = makeList("strl", astrlBody);
+
+    std::vector<uint8_t> hdrlBody = makeChunk("avih", avih);
+    hdrlBody.insert(hdrlBody.end(), vstrl.begin(), vstrl.end());
+    hdrlBody.insert(hdrlBody.end(), astrl.begin(), astrl.end());
+    auto hdrl = makeList("hdrl", hdrlBody);
+
+    std::vector<uint8_t> moviBody;
+    for (const auto& ch : {makeChunk("00dc", f0), makeChunk("01wb", audPcm),
+                           makeChunk("00dc", f1), makeChunk("00dc", f2)}) {
+        moviBody.insert(moviBody.end(), ch.begin(), ch.end());
+    }
+    auto movi = makeList("movi", moviBody);
+
+    std::vector<uint8_t> avi;
+    pushFourCC(avi, "RIFF");
+    pushLE32(avi, static_cast<uint32_t>(4 + hdrl.size() + movi.size()));
+    pushFourCC(avi, "AVI ");
+    avi.insert(avi.end(), hdrl.begin(), hdrl.end());
+    avi.insert(avi.end(), movi.begin(), movi.end());
+    return avi;
+}
+
+// Genuine 2-frame GIF89a (Frame 0: pure Red 30ms, Frame 1: pure Blue 30ms) with valid 3-bit LZW stream
+std::vector<uint8_t> makeTwoFrameAnimatedGif(int w, int h) {
+    std::vector<uint8_t> g;
+    const char hdr[] = "GIF89a";
+    g.insert(g.end(), hdr, hdr + 6);
+    pushLE16(g, static_cast<uint16_t>(w));
+    pushLE16(g, static_cast<uint16_t>(h));
+    g.push_back(0x91); // GCT flag=1, 4 colors (2^(1+1))
+    g.push_back(0); g.push_back(0);
+    // Global Color Table: 0=Red, 1=Blue, 2=Green, 3=White
+    const uint8_t gct[12] = {255,0,0,  0,0,255,  0,255,0,  255,255,255};
+    g.insert(g.end(), gct, gct + 12);
+    // NETSCAPE2.0 infinite loop extension
+    const uint8_t loopExt[] = {0x21,0xFF,0x0B,'N','E','T','S','C','A','P','E','2','.','0',0x03,0x01,0x00,0x00,0x00};
+    g.insert(g.end(), loopExt, loopExt + sizeof(loopExt));
+
+    auto appendFrame = [&](uint8_t colorIdx, uint16_t delayCs) {
+        // Graphic Control Extension (delay in centiseconds)
+        g.push_back(0x21); g.push_back(0xF9); g.push_back(0x04);
+        g.push_back(0x04); // dispose=none
+        pushLE16(g, delayCs);
+        g.push_back(0x00); g.push_back(0x00);
+        // Image Descriptor
+        g.push_back(0x2C);
+        pushLE16(g, 0); pushLE16(g, 0);
+        pushLE16(g, static_cast<uint16_t>(w)); pushLE16(g, static_cast<uint16_t>(h));
+        g.push_back(0x00);
+        // LZW stream (minCodeSize=2, Clear=4, EOI=5; emit Clear + 2 pixels repeatedly so code width stays strictly 3 bits)
+        g.push_back(0x02);
+        std::vector<uint8_t> bits;
+        uint32_t acc = 0; int nbits = 0;
+        auto push3 = [&](uint32_t code) {
+            acc |= (code << nbits);
+            nbits += 3;
+            while (nbits >= 8) { bits.push_back(static_cast<uint8_t>(acc & 0xFF)); acc >>= 8; nbits -= 8; }
+        };
+        int rem = w * h;
+        while (rem > 0) {
+            push3(4); // Clear
+            int take = std::min(2, rem);
+            for (int k = 0; k < take; ++k) push3(colorIdx);
+            rem -= take;
+        }
+        push3(5); // EOI
+        if (nbits > 0) bits.push_back(static_cast<uint8_t>(acc & 0xFF));
+        size_t off = 0;
+        while (off < bits.size()) {
+            size_t blk = std::min<size_t>(255u, bits.size() - off);
+            g.push_back(static_cast<uint8_t>(blk));
+            g.insert(g.end(), bits.begin() + static_cast<ptrdiff_t>(off),
+                     bits.begin() + static_cast<ptrdiff_t>(off + blk));
+            off += blk;
+        }
+        g.push_back(0x00); // block terminator
+    };
+    appendFrame(0, 3); // Frame 0: Red, 30ms
+    appendFrame(1, 3); // Frame 1: Blue, 30ms
+    g.push_back(0x3B); // GIF trailer
+    return g;
+}
+
+} // namespace
+
+TEST_F(BrowserRenderingFixture, ZeroBloatBuiltinAviMjpegVideoAndPcmAudioPlayback) {
+    auto avi = makeTestAviWithAudio();
+    std::string uri = "data:video/x-msvideo;base64," + b64EncodeBytes(avi);
+
+    mac::WebEngine web(qd);
+    size_t pcmSamplesReceived = 0;
+    int64_t pcmAbsEnergy = 0;
+    int pcmRate = 0, pcmCh = 0;
+    web.onAudioPcm = [&](const int16_t* samples, size_t count, int rate, int ch) {
+        pcmSamplesReceived += count;
+        pcmRate = rate;
+        pcmCh = ch;
+        for (size_t i = 0; i < count; ++i) pcmAbsEnergy += std::abs(samples[i]);
+    };
+
+    web.loadHtml("about:avi_test",
+        "<!DOCTYPE html><html><body style='margin:0;padding:8px;background:#ffffff;'>"
+        "<video width='160' height='120' src=\"" + uri + "\"></video>"
+        "</body></html>", false);
+    web.render(vp, false);
+    EXPECT_EQ(web.mediaElementCount(), 1);
+
+    // 1. Start playback -> frame 0 (Red #e53935) decodes immediately with zero ffmpeg dependency!
+    EXPECT_TRUE(web.playFirstVideo(500));
+    web.render(vp, false);
+    auto f0Pix = readRGB(qd, 88, 44);
+    EXPECT_NEAR(f0Pix.r, 229, 18);
+    EXPECT_LE(f0Pix.g, 90);
+    EXPECT_LE(f0Pix.b, 90);
+
+    // 2. Advance wall-clock past frame 0 (40ms) -> WebEngine::poll() advances to Green/Blue frame AND emits PCM audio!
+    std::this_thread::sleep_for(std::chrono::milliseconds(55));
+    EXPECT_TRUE(web.poll());
+    web.render(vp, false);
+    auto f1Pix = readRGB(qd, 88, 44);
+    EXPECT_TRUE(f1Pix.g > f1Pix.r || f1Pix.b > f1Pix.r)
+        << "Expected frame advance off Red, got rgb=(" << int(f1Pix.r) << "," << int(f1Pix.g) << "," << int(f1Pix.b) << ")";
+
+    // 3. Synchronized stereo 44100 Hz PCM audio emitted via onAudioPcm!
+    EXPECT_GT(pcmSamplesReceived, 0u);
+    EXPECT_GT(pcmAbsEnergy, 0);
+    EXPECT_EQ(pcmRate, 44100);
+    EXPECT_EQ(pcmCh, 2);
+
+    web.stopAllMedia();
+}
+
+TEST_F(BrowserRenderingFixture, ZeroBloatBuiltinWavAudioPlayerAndAnimatedGifPlayback) {
+    auto wav = makeTestWav(22050, 250);
+    auto gif = makeTwoFrameAnimatedGif(16, 16);
+    std::string wavUri = "data:audio/wav;base64," + b64EncodeBytes(wav);
+    std::string gifUri = "data:image/gif;base64," + b64EncodeBytes(gif);
+
+    mac::WebEngine web(qd);
+    size_t audioSamples = 0;
+    int64_t audioEnergy = 0;
+    web.onAudioPcm = [&](const int16_t* samples, size_t count, int, int) {
+        audioSamples += count;
+        for (size_t i = 0; i < count; ++i) audioEnergy += std::abs(samples[i]);
+    };
+
+    web.loadHtml("about:wav_gif_test",
+        "<!DOCTYPE html><html><body style='margin:0;padding:10px;background:#ffffff;'>"
+        "<div style='margin-bottom:10px;'><audio src=\"" + wavUri + "\"></audio></div>"
+        "<img width='64' height='64' style='display:block;' src=\"" + gifUri + "\">"
+        "</body></html>", false);
+    web.render(vp, false);
+
+    // 1. Animated GIF starts on Frame 0 (Red: x=10..74, y=64..128)
+    auto gifF0 = readRGB(qd, 42, 92);
+    EXPECT_GE(gifF0.r, 220); EXPECT_LE(gifF0.b, 30);
+
+    // 2. Click <audio> Play button -> decodes WAV & emits stereo PCM samples!
+    EXPECT_TRUE(web.handleClick(28, 30, vp, false));
+    std::this_thread::sleep_for(std::chrono::milliseconds(45));
+    EXPECT_TRUE(web.poll());
+    EXPECT_GT(audioSamples, 0u);
+    EXPECT_GT(audioEnergy, 0);
+
+    // 3. Re-render after >=30ms GIF frame delay -> Frame 1 (Blue) now displayed!
+    web.render(vp, false);
+    auto gifF1 = readRGB(qd, 42, 92);
+    EXPECT_GE(gifF1.b, 220); EXPECT_LE(gifF1.r, 30);
+
+    web.stopAllMedia();
+}
+
+TEST_F(BrowserRenderingFixture, CssCustomPropertiesVarFallbackLiveSetPropertyAndGridAreasPlaceItems) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:css_vars_grid",
+        "<!DOCTYPE html><html><head><style>"
+        ":root { --brand: #1e88e5; }"
+        "body { margin: 0; padding: 8px; background: #ffffff; }"
+        ".theme-box { width: 120px; height: 40px; background: var(--brand); margin-bottom: 8px; }"
+        ".fallback-box { width: 120px; height: 40px; background: var(--unset-var, #fb8c00); margin-bottom: 8px; }"
+        ".grid-demo {"
+        "  display: grid;"
+        "  width: 240px;"
+        "  grid-template-columns: 100px 120px;"
+        "  grid-template-rows: 40px 80px;"
+        "  grid-template-areas: 'hdr hdr' 'nav main';"
+        "  row-gap: 10px; column-gap: 20px;"
+        "  place-items: center;"
+        "  background: #f0f0f0;"
+        "}"
+        ".g-hdr { grid-area: hdr; width: 200px; height: 30px; background: #2e7d32; }"
+        ".g-nav { grid-area: nav; width: 40px; height: 30px; background: #8e24aa; }"
+        ".g-main { grid-area: main; width: 50px; height: 30px; background: #d32f2f; }"
+        "</style></head><body>"
+        "<div id='tbox' class='theme-box'></div>"
+        "<div class='fallback-box'></div>"
+        "<div class='grid-demo'><div class='g-hdr'></div><div class='g-nav'></div><div class='g-main'></div></div>"
+        "</body></html>", true);
+    web.render(vp, false);
+
+    // 1. :root --brand resolves to blue (#1e88e5), fallback resolves to orange (#fb8c00)
+    auto tBlue = readRGB(qd, 60, 28);
+    EXPECT_NEAR(tBlue.b, 229, 15); EXPECT_LE(tBlue.r, 60);
+    auto fOrg = readRGB(qd, 60, 76);
+    EXPECT_NEAR(fOrg.r, 251, 15); EXPECT_NEAR(fOrg.g, 140, 15);
+    EXPECT_EQ(web.evalConsole("getComputedStyle(document.getElementById('tbox')).getPropertyValue('--brand')"), "#1e88e5");
+
+    // 2. Live JS setProperty('--brand', '#d32f2f') updates :root and re-renders .theme-box RED!
+    web.evalConsole("document.documentElement.style.setProperty('--brand', '#d32f2f')");
+    EXPECT_EQ(web.evalConsole("getComputedStyle(document.getElementById('tbox')).getPropertyValue('--brand')"), "#d32f2f");
+    web.render(vp, false);
+    auto tRed = readRGB(qd, 60, 28);
+    EXPECT_NEAR(tRed.r, 211, 15); EXPECT_LE(tRed.b, 70);
+
+    // 3. CSS Grid grid-template-areas + row-gap(10px) + column-gap(20px) + place-items: center!
+    // Grid starts at (8, 104):
+    //   hdr centered in row 0 (y=104..144) -> center (128, 124) is green (#2e7d32)
+    //   row-gap (y=144..154) is #f0f0f0 gray
+    //   nav (40x30) centered inside 100x80 cell (x=8..108, y=154..234) -> center (58, 194) is purple (#8e24aa), corner (14, 160) is #f0f0f0!
+    //   column-gap (x=108..128) is #f0f0f0 gray
+    //   main (50x30) centered inside 120x80 cell (x=128..248, y=154..234) -> center (188, 194) is red (#d32f2f)!
+    EXPECT_NEAR(readRGB(qd, 128, 124).g, 125, 15);
+    EXPECT_NEAR(readRGB(qd, 58, 194).r, 142, 15); EXPECT_NEAR(readRGB(qd, 58, 194).b, 170, 15);
+    EXPECT_NEAR(readRGB(qd, 14, 160).r, 240, 10); // centered away from cell corner!
+    EXPECT_NEAR(readRGB(qd, 118, 194).r, 240, 10); // column-gap!
+    EXPECT_NEAR(readRGB(qd, 188, 194).r, 211, 15); EXPECT_LE(readRGB(qd, 188, 194).g, 70);
+}
+
+TEST_F(BrowserRenderingFixture, QuickJsLiveRequestAnimationFrameCancelAndIntersectionObserver) {
+    mac::WebEngine web(qd);
+    web.loadHtml("about:raf_io_s6",
+        "<!DOCTYPE html><html><body style='margin:0;padding:8px;background:#ffffff;'>"
+        "<div id='visBox' style='width:120px;height:40px;background:#1e88e5;'>Visible</div>"
+        "<div id='hidBox' style='display:none;width:120px;height:40px;'>Hidden</div>"
+        "<div id='rafCounter'>0</div>"
+        "<script>\n"
+        "window.rafFrames = 0;\n"
+        "window.cancelledRan = false;\n"
+        "var badId = requestAnimationFrame(function() { window.cancelledRan = true; });\n"
+        "cancelAnimationFrame(badId);\n"
+        "function tick(ts) {\n"
+        "  window.rafFrames++;\n"
+        "  window.lastRafTs = ts;\n"
+        "  document.getElementById('rafCounter').textContent = 'Frame ' + window.rafFrames;\n"
+        "  if (window.rafFrames < 3) requestAnimationFrame(tick);\n"
+        "}\n"
+        "requestAnimationFrame(tick);\n"
+        "window.ioLog = {};\n"
+        "var io = new IntersectionObserver(function(entries) {\n"
+        "  entries.forEach(function(e) {\n"
+        "    window.ioLog[e.target.id] = e.isIntersecting + ':' + (e.intersectionRatio > 0) + ':' + e.boundingClientRect.width;\n"
+        "  });\n"
+        "});\n"
+        "io.observe(document.getElementById('visBox'));\n"
+        "io.observe(document.getElementById('hidBox'));\n"
+        "</script></body></html>", true);
+    web.render(vp, false);
+
+    // 1. Frame 1 ran on initial lifecycle pump and cancelled rAF never executed
+    EXPECT_EQ(web.evalConsole("window.cancelledRan"), "false");
+    EXPECT_EQ(web.evalConsole("window.rafFrames"), "1");
+
+    // 2. WebEngine::poll() advances live requestAnimationFrame loop to Frame 2!
+    std::this_thread::sleep_for(std::chrono::milliseconds(22));
+    EXPECT_TRUE(web.poll());
+    EXPECT_EQ(web.evalConsole("window.rafFrames"), "2");
+    EXPECT_EQ(web.evalConsole("document.getElementById('rafCounter').textContent"), "Frame 2");
+
+    // 3. IntersectionObserver delivered real visibility & ratio entries!
+    EXPECT_EQ(web.evalConsole("window.ioLog.visBox"), "true:true:120");
+    EXPECT_EQ(web.evalConsole("window.ioLog.hidBox"), "false:false:120");
+}
+
+TEST_F(BrowserRenderingFixture, TextInputHighlightingToolboxHtmlInputTextareaAndContentEditable) {
+    // 1. mac_toolbox_ui::TERec single-line & multi-line highlighting (drag, double-click, Shift+Arrows, Cut/Copy/Paste, soft-blue pixels)
+    {
+        using namespace mac::toolbox_ui;
+        qd.clearScreen(false);
+        mac::MacRect r{10, 10, 32, 260};
+        auto te = TENew(r, r, false, false);
+        TESetText(te, "Hello Classic MacWeb");
+        TEActivate(te);
+
+        // Double-click inside "Classic" selects the word!
+        int classicX = r.left + 5 + mac::BitmapFonts::stringWidth(mac::FONT_GENEVA, "Hello Cla");
+        TEDoubleClick(te, static_cast<int16_t>(classicX), 20);
+        EXPECT_EQ(TEGetSelectedText(te), "Classic");
+        EXPECT_EQ(TECopy(te), "Classic");
+
+        TEUpdate(qd, te);
+        // Soft-blue Mac OS 7.5.5 selection fill {176, 210, 255} painted inside TERec!
+        EXPECT_TRUE(hasRGBNear(qd, 14, 12, 256, 30, 176, 210, 255, 10));
+
+        // Drag-select from start to after "Hello"
+        TEClick(te, static_cast<int16_t>(r.left + 5), 20);
+        int helloEndX = r.left + 5 + mac::BitmapFonts::stringWidth(mac::FONT_GENEVA, "Hello");
+        TEDragSelect(te, static_cast<int16_t>(helloEndX), 20);
+        EXPECT_EQ(TEGetSelectedText(te), "Hello");
+
+        // Shift+Right extends selection by 1 char (' '), then TECut cuts ONLY the selected substring!
+        EXPECT_TRUE(TEKey(te, 29, true));
+        EXPECT_EQ(TEGetSelectedText(te), "Hello ");
+        EXPECT_EQ(TECut(te), "Hello ");
+        EXPECT_EQ(TEGetText(te), "Classic MacWeb");
+
+        // Shift+End selects rest, TEPaste replaces selection!
+        EXPECT_TRUE(TEKey(te, 4, true));
+        EXPECT_EQ(TEGetSelectedText(te), "Classic MacWeb");
+        EXPECT_TRUE(TEPaste(te, "System 7.5.5"));
+        EXPECT_EQ(TEGetText(te), "System 7.5.5");
+
+        // Multiline TERec Shift+Left + highlight fill
+        qd.clearScreen(false);
+        mac::MacRect mr{40, 10, 100, 220};
+        auto mte = TENew(mr, mr, true, false);
+        TESetText(mte, "Line1\nLine2");
+        TEActivate(mte);
+        EXPECT_TRUE(TEKey(mte, 28, true));
+        EXPECT_TRUE(TEKey(mte, 28, true));
+        EXPECT_EQ(TEGetSelectedText(mte), "e2");
+        TEUpdate(qd, mte);
+        EXPECT_TRUE(hasRGBNear(qd, 14, 42, 216, 98, 176, 210, 255, 10));
+    }
+
+    // 2. HTML <input> (author CSS styled!), <textarea>, and contenteditable="true" in WebEngine
+    mac::WebEngine web(qd);
+    web.loadHtml("https://classic.example/inputs",
+        "<!DOCTYPE html><html><body style='margin:0;padding:10px;background:#ffffff;color:#111111;'>"
+        "<input id='q' type='text' value='Hello Classic Mac' style='width:260px;height:28px;border:1px solid #888;border-radius:6px;background:#fff;color:#111;font-size:14px;'><br>"
+        "<textarea id='ta' rows='3' cols='30' style='margin-top:8px;width:260px;height:68px;'>Alpha Beta\nGamma Delta</textarea><br>"
+        "<div id='ce' contenteditable='true' style='margin-top:8px;padding:4px;border:1px solid #999;width:260px;height:30px;'>Editable Note</div>"
+        "<p>Static Paragraph Outside Inputs</p>"
+        "</body></html>", true);
+    web.render(vp, false);
+
+    // 2a. Drag-select inside styled <input>, verify soft-blue highlight pixels + selectedText() + copyFocusedInput()!
+    EXPECT_TRUE(web.beginTextSelection(16, 24, vp, false, false));
+    EXPECT_TRUE(web.isSelectingText());
+    EXPECT_TRUE(web.updateTextSelection(62, 24));
+    web.endTextSelection();
+    EXPECT_TRUE(web.hasFocusedInput());
+    EXPECT_TRUE(web.hasTextSelection());
+    std::string dragged = web.selectedText();
+    EXPECT_FALSE(dragged.empty());
+    EXPECT_EQ(web.copyFocusedInput(), dragged);
+    EXPECT_LT(dragged.size(), std::string("Hello Classic Mac").size());
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 12, 12, 266, 36, 176, 210, 255, 10));
+
+    // 2b. Double-click word selection inside <input> selects a single word!
+    EXPECT_TRUE(web.beginTextSelection(24, 24, vp, false, true));
+    EXPECT_EQ(web.selectedText(), "Hello");
+    EXPECT_EQ(web.copyFocusedInput(), "Hello");
+
+    // 2c. Cmd+A (selectAllText) selects ONLY the focused <input>, NOT the static paragraph!
+    web.selectAllText();
+    EXPECT_EQ(web.selectedText(), "Hello Classic Mac");
+    EXPECT_EQ(web.copyFocusedInput(), "Hello Classic Mac");
+    // Cut selected word via Shift+Left + cutFocusedInput()
+    EXPECT_TRUE(web.handleKeyDown(29, false, false)); // Right collapses to end
+    EXPECT_FALSE(web.hasTextSelection());
+    EXPECT_TRUE(web.handleKeyDown(28, true, false)); // Shift+Left -> 'c'
+    EXPECT_TRUE(web.handleKeyDown(28, true, false)); // Shift+Left -> 'a'
+    EXPECT_TRUE(web.handleKeyDown(28, true, false)); // Shift+Left -> 'M'
+    EXPECT_EQ(web.selectedText(), "Mac");
+    EXPECT_EQ(web.cutFocusedInput(), "Mac");
+    EXPECT_EQ(web.copyFocusedInput(), "Hello Classic ");
+    // Cmd+A via handleKeyDown + paste replaces entire input cleanly
+    EXPECT_TRUE(web.handleKeyDown('a', false, true));
+    EXPECT_EQ(web.selectedText(), "Hello Classic ");
+    EXPECT_TRUE(web.pasteIntoFocusedInput("Quadra 840AV"));
+    EXPECT_EQ(web.copyFocusedInput(), "Quadra 840AV");
+
+    // 2d. Multi-line <textarea>: click + Shift+Home + highlight pixels + typing replaces selection!
+    EXPECT_TRUE(web.handleClick(140, 62, vp, false));
+    web.endTextSelection();
+    EXPECT_TRUE(web.hasFocusedInput());
+    EXPECT_TRUE(web.handleKeyDown(1, true, false)); // Shift+Home selects line prefix
+    EXPECT_TRUE(web.hasTextSelection());
+    EXPECT_FALSE(web.selectedText().empty());
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 12, 46, 268, 114, 176, 210, 255, 10));
+
+    // 2e. contenteditable="true": Cmd+A selects editable text & paints soft-blue highlight!
+    bool focusedCe = false;
+    for (int y = 122; y <= 154 && !focusedCe; y += 6) {
+        web.blurFocusedInput();
+        if (web.handleClick(80, y, vp, false) && web.hasFocusedInput() && web.copyFocusedInput() == "Editable Note") {
+            focusedCe = true;
+        }
+    }
+    EXPECT_TRUE(focusedCe);
+    web.endTextSelection();
+    web.selectAllText();
+    EXPECT_EQ(web.selectedText(), "Editable Note");
+    web.render(vp, false);
+    EXPECT_TRUE(hasRGBNear(qd, 10, 116, 272, 160, 176, 210, 255, 10));
+    EXPECT_TRUE(web.handleKeyDown('X', false, false)); // typing replaces entire selection!
+    EXPECT_EQ(web.copyFocusedInput(), "X");
+}

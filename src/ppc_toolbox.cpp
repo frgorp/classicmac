@@ -136,6 +136,7 @@ void PPCToolbox::reset() {
     webNeedsRepaint_ = false;
     webUrlBarHovered_ = false;
     webUrlBarFocused_ = false;
+    webViewportHovered_ = false;
     webLastUrl_.clear();
     webLastHtmlHash_ = 0;
     webLastScrollY_ = 0;
@@ -611,8 +612,11 @@ void PPCToolbox::tickFrame(uint32_t maxCycles) {
     // images/JS timers/media or scrollbar hold repeat produces updates, mark the front window
     // dirty and trigger an updateEvt so the page repaints live without requiring a click!
     if (web_ && webHasRendered_) {
-        bool updated = web_->poll();
+        bool updated = web_->poll() || webNeedsRepaint_;
         if (web_->isHoldingScrollbar() && web_->tickScrollbarHold(16)) {
+            updated = true;
+        }
+        if (webUrlBarFocused_ && (ticks_ & 15u) == 0u) {
             updated = true;
         }
         if (web_->currentUrl() != webLastUrl_ ||
@@ -732,7 +736,8 @@ void PPCToolbox::postMouseMove(int x, int y, bool buttonDown) {
         if (fw && fw->visible && !fw->collapsed) {
             int lx = x - fw->contentRect.left;
             int ly = y - fw->contentRect.top;
-            webUrlBarHovered_ = (lx >= 4 && lx < fw->contentRect.width() - 4 && ly >= 23 && ly < 39);
+            webUrlBarHovered_ = (lx >= 4 && lx < fw->contentRect.width() - 4 && ly >= 22 && ly < 42);
+            webViewportHovered_ = webLastViewport_.contains(static_cast<int16_t>(lx), static_cast<int16_t>(ly));
             if (buttonDown) {
                 if (web_->isDraggingScrollbar()) {
                     if (web_->handleScrollbarDrag(y)) {
@@ -747,7 +752,7 @@ void PPCToolbox::postMouseMove(int x, int y, bool buttonDown) {
                         fw->needsUpdate = true;
                     }
                 }
-            } else if (webLastViewport_.contains(static_cast<int16_t>(lx), static_cast<int16_t>(ly))) {
+            } else if (webViewportHovered_) {
                 int vx = lx - webLastViewport_.left;
                 int vy = ly - webLastViewport_.top;
                 if (web_->handleMouseMove(vx, vy, webLastViewport_, webLastHasScrollbar_)) {
@@ -757,9 +762,11 @@ void PPCToolbox::postMouseMove(int x, int y, bool buttonDown) {
             }
         } else {
             webUrlBarHovered_ = false;
+            webViewportHovered_ = false;
         }
     } else {
         webUrlBarHovered_ = false;
+        webViewportHovered_ = false;
     }
 }
 
@@ -772,8 +779,8 @@ void PPCToolbox::postMouseWheel(int deltaY) {
 
 bool PPCToolbox::isOverSelectableText() const {
     if (!appRunning_ || !web_ || !webHasRendered_) return false;
-    if (dragTrack_.active || growTrack_.active || menuTrack_.active || ctrlTrack_.active) return false;
-    return webUrlBarHovered_ || web_->isOverSelectableText();
+    if (dragTrack_.active || growTrack_.active || menuTrack_.active || ctrlTrack_.active || boxTrack_.active) return false;
+    return webUrlBarHovered_ || (webViewportHovered_ && web_->isOverSelectableText());
 }
 
 void PPCToolbox::setKeyMapBit(uint8_t macVk, bool down) {
@@ -4844,7 +4851,7 @@ void PPCToolbox::registerInterfaceLibHandlers() {
             handled = tb.web_->beginTextSelection(vx, vy, vp, hasSb, /*doubleClick=*/true);
         } else {
             handled = tb.web_->handleClick(vx, vy, vp, hasSb);
-            if (!handled) {
+            if (!handled || (tb.web_->hasFocusedInput() && !tb.web_->isDraggingScrollbar())) {
                 tb.web_->beginTextSelection(vx, vy, vp, hasSb, /*doubleClick=*/false);
             }
         }
@@ -4999,6 +5006,39 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         if (tb.webUrlBarFocused_ && tb.web_) {
             tb.web_->blurFocusedInput();
         }
+    });
+    reg("WebGetClipboardP", [](PPCToolbox& tb) {
+        std::string txt;
+        if (tb.onGetClipboard) txt = tb.onGetClipboard();
+        if (txt.empty()) txt = tb.scrapText_;
+        std::string clean;
+        clean.reserve(txt.size());
+        for (unsigned char c : txt) {
+            if (c >= 32u && c < 127u) clean.push_back(static_cast<char>(c));
+        }
+        size_t s0 = 0;
+        while (s0 < clean.size() && clean[s0] == ' ') ++s0;
+        size_t s1 = clean.size();
+        while (s1 > s0 && clean[s1 - 1] == ' ') --s1;
+        clean = clean.substr(s0, s1 - s0);
+        if (clean.size() > 195u) clean.resize(195u);
+        uint32_t dst = tb.argU32(0);
+        if (dst && !clean.empty()) {
+            tb.mem_.writePString(dst, clean, 195);
+            tb.mem_.write8(dst + 1u + static_cast<uint32_t>(clean.size()), 0u);
+        }
+        tb.retI32(static_cast<int32_t>(clean.size()));
+    });
+    reg("WebSetClipboardP", [](PPCToolbox& tb) {
+        uint32_t src = tb.argU32(0);
+        if (!src) { tb.retI32(0); return; }
+        std::string txt = tb.mem_.readPString(src);
+        if (!txt.empty()) {
+            tb.scrapText_ = txt;
+            ++tb.scrapCount_;
+            if (tb.onSetClipboard) tb.onSetClipboard(txt);
+        }
+        tb.retI32(static_cast<int32_t>(txt.size()));
     });
     // ---- Mac OS 7.5.5 Printing Manager (LaserWriter 8 / PrintRecord 120B) ----
     reg("PrOpen",       [](PPCToolbox& tb) { tb.prOpen_ = true; tb.prLastErr_ = 0; });
@@ -7696,6 +7736,343 @@ void PPCToolbox::registerInterfaceLibHandlers() {
         tb.retI16(0);
     });
     reg("CloseConnection", [](PPCToolbox& tb) { tb.retI16(0); });
+
+    // ---- Mac OS 7.5.5 Alias Manager (Aliases.h) & Navigation Services (Navigation.h) ----
+    struct AliasNavHelper {
+        enum : uint32_t { kAliasMagic = 0x434D414Cu, kAliasRecSize = 500u }; // 'CMAL'
+
+        static bool writeAliasRecord(PPCToolbox& tb, uint32_t aliasH, int16_t vRef, int32_t parID,
+                                     const std::string& fileName, const std::string& fullPathIn,
+                                     const std::string& zoneName, const std::string& serverName) {
+            if (!aliasH) return false;
+            if (tb.mem_.getHandleSize(aliasH) < kAliasRecSize) {
+                if (!tb.mem_.setHandleSize(aliasH, kAliasRecSize)) return false;
+            }
+            uint32_t p = tb.mem_.derefHandle(aliasH);
+            if (!p) return false;
+            tb.mem_.zeroBytes(p, kAliasRecSize);
+            std::string volName = tb.vfs_.volumeName();
+            std::string parentName;
+            if (const auto* pNode = tb.vfs_.findNodeById(parID)) {
+                if (pNode->id != MacVFS::ROOT_DIR_ID) parentName = pNode->name;
+            }
+            std::string fullPath = fullPathIn;
+            if (fullPath.empty()) {
+                std::vector<std::string> parts;
+                if (!fileName.empty()) parts.push_back(fileName);
+                int32_t cur = parID;
+                for (int depth = 0; depth < 32 && cur > 0 && cur != MacVFS::ROOT_DIR_ID; ++depth) {
+                    const auto* dn = tb.vfs_.findNodeById(cur);
+                    if (!dn) break;
+                    parts.push_back(dn->name);
+                    cur = dn->parentId;
+                }
+                fullPath = volName;
+                for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
+                    fullPath.push_back(':');
+                    fullPath.append(*it);
+                }
+            }
+            tb.mem_.write32(p + 0u, 0u);                                    // userType
+            tb.mem_.write16(p + 4u, static_cast<uint16_t>(kAliasRecSize));  // aliasSize
+            tb.mem_.write32(p + 6u, kAliasMagic);                           // magic 'CMAL'
+            tb.mem_.write16(p + 10u, static_cast<uint16_t>(vRef));          // vRefNum
+            tb.mem_.write32(p + 12u, static_cast<uint32_t>(parID));         // parID
+            tb.mem_.writePString(p + 16u, volName, 31);                     // volName
+            tb.mem_.writePString(p + 48u, fileName, 63);                    // fileName
+            tb.mem_.writePString(p + 112u, parentName, 63);                 // parentName
+            tb.mem_.writePString(p + 176u, zoneName, 32);                   // zoneName
+            tb.mem_.writePString(p + 210u, serverName, 31);                 // serverName
+            tb.mem_.writePString(p + 244u, fullPath, 255);                  // fullPath
+            return true;
+        }
+
+        static void createAliasFromSpec(PPCToolbox& tb, uint32_t targetSpec, uint32_t aliasOut) {
+            if (!targetSpec || !aliasOut) { tb.retI16(MacVFS::paramErr); return; }
+            int16_t vRef = static_cast<int16_t>(tb.mem_.read16(targetSpec + 0u));
+            int32_t parID = static_cast<int32_t>(tb.mem_.read32(targetSpec + 2u));
+            std::string name = tb.mem_.readPString(targetSpec + 6u);
+            if (vRef == 0) vRef = MacVFS::DEFAULT_VREFNUM;
+            if (parID == 0) parID = MacVFS::ROOT_DIR_ID;
+            uint32_t h = tb.mem_.newHandle(kAliasRecSize, true);
+            if (!h || !writeAliasRecord(tb, h, vRef, parID, name, "", "", "")) {
+                if (h) tb.mem_.disposeHandle(h);
+                tb.mem_.write32(aliasOut, 0u);
+                tb.retI16(-108); // memFullErr
+                return;
+            }
+            tb.mem_.write32(aliasOut, h);
+            tb.retI16(0);
+        }
+
+        static void resolveAliasImpl(PPCToolbox& tb) {
+            uint32_t aliasH = tb.argU32(1);
+            uint32_t targetOut = tb.argU32(2);
+            uint32_t changedOut = tb.argU32(3);
+            if (!aliasH || !targetOut || tb.mem_.getHandleSize(aliasH) < kAliasRecSize) {
+                tb.retI16(MacVFS::paramErr);
+                return;
+            }
+            uint32_t p = tb.mem_.derefHandle(aliasH);
+            if (!p || tb.mem_.read32(p + 6u) != kAliasMagic) {
+                tb.retI16(MacVFS::paramErr);
+                return;
+            }
+            int16_t vRef  = static_cast<int16_t>(tb.mem_.read16(p + 10u));
+            int32_t parID = static_cast<int32_t>(tb.mem_.read32(p + 12u));
+            std::string name     = tb.mem_.readPString(p + 48u);
+            std::string zoneName = tb.mem_.readPString(p + 176u);
+            std::string srvName  = tb.mem_.readPString(p + 210u);
+            std::string fullPath = tb.mem_.readPString(p + 244u);
+            bool changed = false;
+            const auto* node = tb.vfs_.resolveNode(vRef, parID, name);
+            if (!node && !fullPath.empty()) {
+                node = tb.vfs_.resolveNode(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, fullPath);
+                if (node) {
+                    vRef  = MacVFS::DEFAULT_VREFNUM;
+                    parID = node->parentId;
+                    name  = node->name;
+                    changed = true;
+                    writeAliasRecord(tb, aliasH, vRef, parID, name, fullPath, zoneName, srvName);
+                }
+            }
+            tb.mem_.write16(targetOut + 0u, static_cast<uint16_t>(vRef));
+            tb.mem_.write32(targetOut + 2u, static_cast<uint32_t>(parID));
+            tb.mem_.writePString(targetOut + 6u, name, 63);
+            if (changedOut) tb.mem_.write8(changedOut, changed ? 1u : 0u);
+            tb.retI16(node ? 0 : MacVFS::fnfErr);
+        }
+
+        static PPCAppleEventDesc makeFssAEDesc(int16_t vRef, int32_t parID, const std::string& name) {
+            PPCAppleEventDesc item;
+            item.descType = fourCC("fss ");
+            item.data.assign(70u, 0u);
+            item.data[0] = static_cast<uint8_t>((static_cast<uint16_t>(vRef) >> 8) & 0xFFu);
+            item.data[1] = static_cast<uint8_t>(static_cast<uint16_t>(vRef) & 0xFFu);
+            uint32_t uPar = static_cast<uint32_t>(parID);
+            item.data[2] = static_cast<uint8_t>((uPar >> 24) & 0xFFu);
+            item.data[3] = static_cast<uint8_t>((uPar >> 16) & 0xFFu);
+            item.data[4] = static_cast<uint8_t>((uPar >> 8) & 0xFFu);
+            item.data[5] = static_cast<uint8_t>(uPar & 0xFFu);
+            size_t n = std::min<size_t>(name.size(), 63u);
+            item.data[6] = static_cast<uint8_t>(n);
+            if (n > 0) std::memcpy(item.data.data() + 7, name.data(), n);
+            return item;
+        }
+    };
+
+    reg("NewAlias", [](PPCToolbox& tb) {
+        AliasNavHelper::createAliasFromSpec(tb, tb.argU32(1), tb.argU32(2));
+    });
+    reg("NewAliasMinimal", [](PPCToolbox& tb) {
+        AliasNavHelper::createAliasFromSpec(tb, tb.argU32(0), tb.argU32(1));
+    });
+    reg("NewAliasMinimalFromFullPath", [](PPCToolbox& tb) {
+        int16_t pathLen = tb.argI16(0);
+        uint32_t pathPtr = tb.argU32(1);
+        uint32_t zonePtr = tb.argU32(2);
+        uint32_t srvPtr  = tb.argU32(3);
+        uint32_t aliasOut = tb.argU32(4);
+        if (!pathPtr || pathLen <= 0 || !aliasOut) { tb.retI16(MacVFS::paramErr); return; }
+        std::string fullPath(static_cast<size_t>(pathLen), '\0');
+        tb.mem_.readBytes(pathPtr, &fullPath[0], static_cast<uint32_t>(pathLen));
+        std::string zone = zonePtr ? tb.mem_.readPString(zonePtr) : "";
+        std::string srv  = srvPtr  ? tb.mem_.readPString(srvPtr)  : "";
+        int32_t parID = MacVFS::ROOT_DIR_ID;
+        std::string leaf;
+        if (tb.vfs_.resolveParentAndName(MacVFS::DEFAULT_VREFNUM, MacVFS::ROOT_DIR_ID, fullPath, parID, leaf) != 0) {
+            size_t pos = fullPath.find_last_of(':');
+            leaf = (pos != std::string::npos) ? fullPath.substr(pos + 1) : fullPath;
+            parID = MacVFS::ROOT_DIR_ID;
+        }
+        uint32_t h = tb.mem_.newHandle(AliasNavHelper::kAliasRecSize, true);
+        if (!h || !AliasNavHelper::writeAliasRecord(tb, h, MacVFS::DEFAULT_VREFNUM, parID, leaf, fullPath, zone, srv)) {
+            if (h) tb.mem_.disposeHandle(h);
+            tb.mem_.write32(aliasOut, 0u);
+            tb.retI16(-108);
+            return;
+        }
+        tb.mem_.write32(aliasOut, h);
+        tb.retI16(0);
+    });
+    reg("ResolveAlias",               &AliasNavHelper::resolveAliasImpl);
+    reg("ResolveAliasWithMountFlags", &AliasNavHelper::resolveAliasImpl);
+    reg("GetAliasInfo", [](PPCToolbox& tb) {
+        uint32_t aliasH = tb.argU32(0);
+        int16_t index   = tb.argI16(1);
+        uint32_t strOut = tb.argU32(2);
+        if (!aliasH || !strOut || tb.mem_.getHandleSize(aliasH) < AliasNavHelper::kAliasRecSize) {
+            tb.retI16(MacVFS::paramErr);
+            return;
+        }
+        uint32_t p = tb.mem_.derefHandle(aliasH);
+        if (!p || tb.mem_.read32(p + 6u) != AliasNavHelper::kAliasMagic) {
+            tb.retI16(MacVFS::paramErr);
+            return;
+        }
+        std::string result;
+        if (index == -3)      result = tb.mem_.readPString(p + 176u); // asiZoneName
+        else if (index == -2) result = tb.mem_.readPString(p + 210u); // asiServerName
+        else if (index == -1) result = tb.mem_.readPString(p + 16u);  // asiVolumeName
+        else if (index == 0)  result = tb.mem_.readPString(p + 48u);  // asiAliasName
+        else if (index == 1)  result = tb.mem_.readPString(p + 112u); // asiParentName
+        else if (index > 1) {
+            int32_t cur = static_cast<int32_t>(tb.mem_.read32(p + 12u));
+            for (int step = 1; step < index && cur > 0 && cur != MacVFS::ROOT_DIR_ID; ++step) {
+                const auto* dn = tb.vfs_.findNodeById(cur);
+                if (!dn) { cur = 0; break; }
+                cur = dn->parentId;
+            }
+            if (cur > 0 && cur != MacVFS::ROOT_DIR_ID) {
+                if (const auto* dn = tb.vfs_.findNodeById(cur)) result = dn->name;
+            }
+        }
+        tb.mem_.writePString(strOut, result, 63);
+        tb.retI16(0);
+    });
+    reg("UpdateAlias", [](PPCToolbox& tb) {
+        uint32_t targetSpec = tb.argU32(1);
+        uint32_t aliasH     = tb.argU32(2);
+        uint32_t changedOut = tb.argU32(3);
+        if (!targetSpec || !aliasH || tb.mem_.getHandleSize(aliasH) < AliasNavHelper::kAliasRecSize) {
+            tb.retI16(MacVFS::paramErr);
+            return;
+        }
+        uint32_t p = tb.mem_.derefHandle(aliasH);
+        if (!p || tb.mem_.read32(p + 6u) != AliasNavHelper::kAliasMagic) {
+            tb.retI16(MacVFS::paramErr);
+            return;
+        }
+        int16_t oldVRef  = static_cast<int16_t>(tb.mem_.read16(p + 10u));
+        int32_t oldParID = static_cast<int32_t>(tb.mem_.read32(p + 12u));
+        std::string oldName  = tb.mem_.readPString(p + 48u);
+        std::string zoneName = tb.mem_.readPString(p + 176u);
+        std::string srvName  = tb.mem_.readPString(p + 210u);
+
+        int16_t newVRef  = static_cast<int16_t>(tb.mem_.read16(targetSpec + 0u));
+        int32_t newParID = static_cast<int32_t>(tb.mem_.read32(targetSpec + 2u));
+        std::string newName = tb.mem_.readPString(targetSpec + 6u);
+        if (newVRef == 0) newVRef = MacVFS::DEFAULT_VREFNUM;
+        if (newParID == 0) newParID = MacVFS::ROOT_DIR_ID;
+
+        bool changed = (oldVRef != newVRef || oldParID != newParID || oldName != newName);
+        if (changed) {
+            AliasNavHelper::writeAliasRecord(tb, aliasH, newVRef, newParID, newName, "", zoneName, srvName);
+        }
+        if (changedOut) tb.mem_.write8(changedOut, changed ? 1u : 0u);
+        tb.retI16(0);
+    });
+
+    reg("NavLoad",              [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("NavUnload",            [](PPCToolbox& tb) { tb.retI16(0); });
+    reg("NavServicesAvailable", [](PPCToolbox& tb) { tb.retBool(true); });
+    reg("NavLibraryVersion",    [](PPCToolbox& tb) { tb.retU32(0x02008000u); }); // Navigation Services 2.0
+    reg("NavGetDefaultDialogOptions", [](PPCToolbox& tb) {
+        uint32_t optPtr = tb.argU32(0);
+        if (!optPtr) { tb.retI16(MacVFS::paramErr); return; }
+        tb.mem_.zeroBytes(optPtr, 1554u);
+        tb.mem_.write16(optPtr + 0u, 0u);          // version = kNavDialogOptionsVersion
+        tb.mem_.write32(optPtr + 2u, 0x000000E4u); // kNavDefaultNavDlogOptions
+        tb.mem_.write16(optPtr + 6u, 0xFFFFu);     // location.v = -1
+        tb.mem_.write16(optPtr + 8u, 0xFFFFu);     // location.h = -1
+        tb.mem_.writePString(optPtr + 10u, tb.appName_.empty() ? "ClassicMac" : tb.appName_, 255);
+        tb.retI16(0);
+    });
+    reg("NavGetFile", [](PPCToolbox& tb) {
+        uint32_t defLocPtr = tb.argU32(0);
+        uint32_t replyPtr  = tb.argU32(1);
+        if (!replyPtr) { tb.retI16(MacVFS::paramErr); return; }
+        tb.mem_.zeroBytes(replyPtr, 24u);
+
+        int32_t searchDir = tb.vfs_.appDirID();
+        if (defLocPtr && tb.mem_.read32(defLocPtr) == fourCC("fss ")) {
+            uint32_t dh = tb.mem_.read32(defLocPtr + 4u);
+            auto it = tb.aeDescs_.find(dh);
+            if (it != tb.aeDescs_.end() && it->second.data.size() >= 6u) {
+                int32_t par = static_cast<int32_t>(
+                    (uint32_t(it->second.data[2]) << 24) | (uint32_t(it->second.data[3]) << 16) |
+                    (uint32_t(it->second.data[4]) << 8)  |  uint32_t(it->second.data[5]));
+                if (tb.vfs_.findNodeById(par)) searchDir = par;
+            }
+        }
+
+        const MacVFS::VfsNode* picked = nullptr;
+        auto pickFromDir = [&](int32_t dirId) {
+            auto children = tb.vfs_.listChildren(dirId);
+            for (const auto* ch : children) {
+                if (!ch->isDir && ch->fileType != fourCC("APPL")) { picked = ch; return; }
+            }
+            for (const auto* ch : children) {
+                if (!ch->isDir) { picked = ch; return; }
+            }
+        };
+        pickFromDir(searchDir);
+        if (!picked && searchDir != MacVFS::ROOT_DIR_ID) pickFromDir(MacVFS::ROOT_DIR_ID);
+
+        int16_t vRef  = MacVFS::DEFAULT_VREFNUM;
+        int32_t parID = picked ? picked->parentId : searchDir;
+        std::string fname = picked ? picked->name : "Untitled";
+
+        PPCAppleEventDesc listDesc;
+        listDesc.descType = fourCC("list");
+        listDesc.items.push_back(AliasNavHelper::makeFssAEDesc(vRef, parID, fname));
+
+        tb.mem_.write16(replyPtr + 0u, 0u); // version
+        tb.mem_.write8(replyPtr + 2u, 1u);  // validRecord = true
+        tb.mem_.write8(replyPtr + 3u, 0u);  // replacing = false
+        tb.mem_.write8(replyPtr + 4u, 0u);  // isStationery = false
+        tb.mem_.write8(replyPtr + 5u, 0u);  // translationNeeded = false
+        tb.allocAEDesc(listDesc, replyPtr + 6u);
+        tb.retI16(0);
+    });
+    reg("NavPutFile", [](PPCToolbox& tb) {
+        uint32_t defLocPtr = tb.argU32(0);
+        uint32_t replyPtr  = tb.argU32(1);
+        uint32_t optPtr    = tb.argU32(2);
+        if (!replyPtr) { tb.retI16(MacVFS::paramErr); return; }
+        tb.mem_.zeroBytes(replyPtr, 24u);
+
+        int32_t targetDir = tb.vfs_.appDirID();
+        if (defLocPtr && tb.mem_.read32(defLocPtr) == fourCC("fss ")) {
+            uint32_t dh = tb.mem_.read32(defLocPtr + 4u);
+            auto it = tb.aeDescs_.find(dh);
+            if (it != tb.aeDescs_.end() && it->second.data.size() >= 6u) {
+                int32_t par = static_cast<int32_t>(
+                    (uint32_t(it->second.data[2]) << 24) | (uint32_t(it->second.data[3]) << 16) |
+                    (uint32_t(it->second.data[4]) << 8)  |  uint32_t(it->second.data[5]));
+                if (tb.vfs_.findNodeById(par)) targetDir = par;
+            }
+        }
+        std::string fname = optPtr ? tb.mem_.readPString(optPtr + 1034u) : "";
+        if (fname.empty()) fname = "Untitled";
+        bool exists = (tb.vfs_.resolveNode(MacVFS::DEFAULT_VREFNUM, targetDir, fname) != nullptr);
+
+        PPCAppleEventDesc listDesc;
+        listDesc.descType = fourCC("list");
+        listDesc.items.push_back(AliasNavHelper::makeFssAEDesc(MacVFS::DEFAULT_VREFNUM, targetDir, fname));
+
+        tb.mem_.write16(replyPtr + 0u, 0u);               // version
+        tb.mem_.write8(replyPtr + 2u, 1u);                // validRecord = true
+        tb.mem_.write8(replyPtr + 3u, exists ? 1u : 0u);  // replacing
+        tb.mem_.write8(replyPtr + 4u, 0u);                // isStationery
+        tb.mem_.write8(replyPtr + 5u, 0u);                // translationNeeded
+        tb.allocAEDesc(listDesc, replyPtr + 6u);
+        tb.retI16(0);
+    });
+    reg("NavDisposeReply", [](PPCToolbox& tb) {
+        uint32_t replyPtr = tb.argU32(0);
+        if (replyPtr) {
+            uint32_t dh = tb.mem_.read32(replyPtr + 10u);
+            if (dh) {
+                tb.aeDescs_.erase(dh);
+                tb.mem_.disposeHandle(dh);
+            }
+            tb.mem_.write8(replyPtr + 2u, 0u);
+            tb.mem_.write32(replyPtr + 6u, fourCC("null"));
+            tb.mem_.write32(replyPtr + 10u, 0u);
+        }
+        tb.retI16(0);
+    });
 }
 
 // =========================================================================
@@ -8704,15 +9081,22 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
         {"WebGetUrlP",     kPEFTVectorSymbol}, // 47
         {"WebGetStatusP",  kPEFTVectorSymbol}, // 48
         {"WebCopy",        kPEFTVectorSymbol}, // 49
-        {"WebSelectAll",   kPEFTVectorSymbol}, // 50
-        {"WebSetUrlFocus", kPEFTVectorSymbol}, // 51
-        {"qd",             kPEFDataSymbol},    // 52
+        {"WebSelectAll",     kPEFTVectorSymbol}, // 50
+        {"WebSetUrlFocus",   kPEFTVectorSymbol}, // 51
+        {"StringWidth",      kPEFTVectorSymbol}, // 52
+        {"RGBForeColor",     kPEFTVectorSymbol}, // 53
+        {"TickCount",        kPEFTVectorSymbol}, // 54
+        {"PenSize",          kPEFTVectorSymbol}, // 55
+        {"PaintRect",        kPEFTVectorSymbol}, // 56
+        {"WebGetClipboardP", kPEFTVectorSymbol}, // 57
+        {"WebSetClipboardP", kPEFTVectorSymbol}, // 58
+        {"qd",               kPEFDataSymbol},    // 59
     };
     auto impOff = [](int idx) -> int16_t { return static_cast<int16_t>(8 + idx * 4); };
 
     // 2. Build Data Section (RTOC = section 1 base)
     //   [0..7]:     Main TVector {code=0, toc=0}
-    //   [8..219]:   53 import slots (53 * 4 = 212 B)
+    //   [8..247]:   60 import slots (60 * 4 = 240 B)
     //   [256..271]: EventRecord (16 B)
     //   [272..279]: scratch Rect (8 B)
     //   [280..283]: scratch Point (4 B)
@@ -8720,16 +9104,29 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     //   [288..295]: bBox Rect (8 B)
     //   [300..555]: urlBuf (256 B Pascal string)
     //   [560..815]: statusBuf (256 B Pascal string)
-    //   [820..]:    Constant Pascal & C strings
-    constexpr int16_t kEvtOff    = 256;
-    constexpr int16_t kRectOff   = 272;
-    constexpr int16_t kPtOff     = 280;
-    constexpr int16_t kHitWinOff = 284;
-    constexpr int16_t kBBoxOff   = 288;
-    constexpr int16_t kUrlBufOff = 300;
-    constexpr int16_t kStBufOff  = 560;
+    //   [816..823]: kRgbBlue (MacRGB16 {0x0000, 0x6666, 0xFFFF} focus ring)
+    //   [824..831]: kRgbSelBg (MacRGB16 {0xB0B0, 0xD2D2, 0xFFFF} Mac OS 7.5.5 selection blue)
+    //   [832..839]: kRgbBlack (MacRGB16 {0x0000, 0x0000, 0x0000})
+    //   [840..]:    Constant Pascal & C strings
+    constexpr int16_t kEvtOff      = 256;
+    constexpr int16_t kRectOff     = 272;
+    constexpr int16_t kPtOff       = 280;
+    constexpr int16_t kHitWinOff   = 284;
+    constexpr int16_t kBBoxOff     = 288;
+    constexpr int16_t kUrlBufOff   = 300;
+    constexpr int16_t kStBufOff    = 560;
+    constexpr int16_t kRgbBlueOff  = 816;
+    constexpr int16_t kRgbSelBgOff = 824;
+    constexpr int16_t kRgbBlackOff = 832;
 
-    std::vector<uint8_t> data(820, 0);
+    std::vector<uint8_t> data(840, 0);
+    // Focus ring blue (#0066FF)
+    data[kRgbBlueOff + 2]  = 0x66u; data[kRgbBlueOff + 3]  = 0x66u;
+    data[kRgbBlueOff + 4]  = 0xFFu; data[kRgbBlueOff + 5]  = 0xFFu;
+    // Soft selection highlight blue (#B0D2FF = {176, 210, 255})
+    data[kRgbSelBgOff + 0] = 0xB0u; data[kRgbSelBgOff + 1] = 0xB0u;
+    data[kRgbSelBgOff + 2] = 0xD2u; data[kRgbSelBgOff + 3] = 0xD2u;
+    data[kRgbSelBgOff + 4] = 0xFFu; data[kRgbSelBgOff + 5] = 0xFFu;
     auto addPStr = [&](const std::string& s) -> int16_t {
         int16_t off = static_cast<int16_t>(data.size());
         size_t n = std::min<size_t>(s.size(), 255);
@@ -8775,6 +9172,7 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
 
     // 3. Emit genuine 32-bit Big-Endian PowerPC machine instructions
     //    Register map (non-volatile):
+    //      r18 = urlSelAll (0/1), r19 = urlFocusTick,
     //      r20 = winPtr, r21 = winW, r22 = winH, r23 = qdBase,
     //      r24 = urlFocused (0/1), r25 = urlLen, r26 = screenW, r27 = screenH
     PPCAsm a;
@@ -8783,7 +9181,7 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.stwu(1, -128, 1);
 
     // Load qdBase -> InitGraf(&qd.thePort), InitFonts, InitWindows, InitMenus, InitCursor
-    a.lwz(23, impOff(52), 2);
+    a.lwz(23, impOff(59), 2);
     a.addi(3, 23, 202);
     a.callTVector(impOff(0)); // InitGraf
     a.callTVector(impOff(1)); // InitFonts
@@ -8831,6 +9229,8 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
 
     a.addi(21, 26, -32); // winW = screenW - 32
     a.addi(22, 27, -54); // winH = screenH - 54
+    a.li(18, 0);         // urlSelAll = 0
+    a.li(19, 0);         // urlFocusTick = 0
     a.li(24, 0);         // urlFocused = 0
     a.li(25, 0);         // urlLen = 0
 
@@ -8896,20 +9296,74 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
         a.callTVector(impOff(22)); // DrawString
     }
 
-    // URL Box (4, 23, winW - 4, 39)
+    // URL Box (4, 23, winW - 4, 39): crisp 2px blue focus ring, soft-blue Cmd+A/Cmd+L highlight,
+    // and blinking vertical text caret '|' when focused!
     a.addi(3, 2, kRectOff); a.li(4, 4); a.li(5, 23); a.addi(6, 21, -4); a.li(7, 39);
     a.callTVector(impOff(14));
-    a.addi(3, 2, kRectOff);
-    a.callTVector(impOff(16)); // FrameRect
-    // If urlFocused == 0, fetch live URL into urlBuf via WebGetUrlP(&urlBuf)
     a.cmpwi(24, 0);
-    a.bne("draw_url_str");
+    a.beq("url_frame_unfocused");
+
+    // Focused: 2px blue focus ring (#0066FF)
+    a.addi(3, 2, kRgbBlueOff);  a.callTVector(impOff(53)); // RGBForeColor(&kRgbBlue)
+    a.li(3, 2); a.li(4, 2);     a.callTVector(impOff(55)); // PenSize(2, 2)
+    a.addi(3, 2, kRectOff);     a.callTVector(impOff(16)); // FrameRect
+    a.li(3, 1); a.li(4, 1);     a.callTVector(impOff(55)); // PenSize(1, 1)
+    a.addi(3, 2, kRgbBlackOff); a.callTVector(impOff(53)); // RGBForeColor(&kRgbBlack)
+
+    // If urlSelAll != 0 && urlLen > 0, paint soft Mac OS 7.5.5 selection highlight (#B0D2FF) behind URL text!
+    a.cmpwi(18, 0);
+    a.beq("draw_url_str");
+    a.cmpwi(25, 0);
+    a.ble("draw_url_str");
+    a.addi(3, 2, kUrlBufOff);
+    a.callTVector(impOff(52));  // r3 = StringWidth(&urlBuf)
+    a.addi(28, 3, 10);          // selRight = 8 + width + 2
+    a.addi(29, 21, -7);         // maxSelRight = winW - 7
+    a.cmpw(28, 29);
+    a.ble("sel_x_ok");
+    a.mr(28, 29);
+    a.label("sel_x_ok");
+    a.addi(3, 2, kRectOff); a.li(4, 7); a.li(5, 25); a.mr(6, 28); a.li(7, 37);
+    a.callTVector(impOff(14));  // SetRect(&kRect, 7, 25, selRight, 37)
+    a.addi(3, 2, kRgbSelBgOff); a.callTVector(impOff(53)); // RGBForeColor(&kRgbSelBg)
+    a.addi(3, 2, kRectOff);     a.callTVector(impOff(56)); // PaintRect
+    a.addi(3, 2, kRgbBlackOff); a.callTVector(impOff(53)); // RGBForeColor(&kRgbBlack)
+    a.b("draw_url_str");
+
+    a.label("url_frame_unfocused");
+    a.addi(3, 2, kRectOff);
+    a.callTVector(impOff(16)); // FrameRect (1px black)
     a.addi(3, 2, kUrlBufOff);
     a.callTVector(impOff(47)); // WebGetUrlP
+
     a.label("draw_url_str");
     a.li(3, 8); a.li(4, 34); a.callTVector(impOff(18)); // MoveTo
     a.addi(3, 2, kUrlBufOff);
     a.callTVector(impOff(22)); // DrawString
+
+    // Draw blinking vertical text caret '|' at end of URL when focused and not select-all!
+    a.cmpwi(24, 0);
+    a.beq("after_url_caret");
+    a.cmpwi(18, 0);
+    a.bne("after_url_caret");
+    a.callTVector(impOff(54));  // r3 = TickCount()
+    a.subf(3, 19, 3);           // r3 = TickCount() - urlFocusTick
+    a.andi_(3, 3, 32u);         // blink phase (~0.53s ON / ~0.53s OFF, solid immediately on focus/type!)
+    a.cmpwi(3, 0);
+    a.bne("after_url_caret");
+    a.addi(3, 2, kUrlBufOff);
+    a.callTVector(impOff(52));  // r3 = StringWidth(&urlBuf)
+    a.addi(28, 3, 9);           // caretX = 8 + width + 1
+    a.addi(29, 21, -8);         // maxCaretX = winW - 8
+    a.cmpw(28, 29);
+    a.ble("caret_x_ok");
+    a.mr(28, 29);
+    a.label("caret_x_ok");
+    a.li(3, 2); a.li(4, 1); a.callTVector(impOff(55)); // PenSize(2, 1)
+    a.mr(3, 28); a.li(4, 25); a.callTVector(impOff(18)); // MoveTo(caretX, 25)
+    a.mr(3, 28); a.li(4, 35); a.callTVector(impOff(19)); // LineTo(caretX, 35)
+    a.li(3, 1); a.li(4, 1); a.callTVector(impOff(55)); // PenSize(1, 1)
+    a.label("after_url_caret");
 
     // Toolbar bottom divider line (0, 42) -> (winW, 42)
     a.li(3, 0); a.li(4, 42); a.callTVector(impOff(18));
@@ -8959,6 +9413,21 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.andi_(3, 29, 0x0100u);
     a.cmpwi(3, 0);
     a.beq("key_no_cmd");
+    // Cmd+L: focus & highlight URL bar (classic browser shortcut!)
+    a.cmpwi(28, 'l'); a.beq("cmd_focus_url");
+    a.cmpwi(28, 'L'); a.beq("cmd_focus_url");
+    // URL bar focused clipboard / select-all shortcuts (Cmd+A/C/X/V)
+    a.cmpwi(24, 0);
+    a.beq("cmd_try_menu");
+    a.cmpwi(28, 'a'); a.beq("url_selall");
+    a.cmpwi(28, 'A'); a.beq("url_selall");
+    a.cmpwi(28, 'c'); a.beq("url_copy");
+    a.cmpwi(28, 'C'); a.beq("url_copy");
+    a.cmpwi(28, 'x'); a.beq("url_cut");
+    a.cmpwi(28, 'X'); a.beq("url_cut");
+    a.cmpwi(28, 'v'); a.beq("url_paste");
+    a.cmpwi(28, 'V'); a.beq("url_paste");
+    a.label("cmd_try_menu");
     // Try MenuKey first (handles Cmd+C/A/Q/R/H/M/T/D/J/[/])!
     a.mr(3, 28);
     a.callTVector(impOff(10)); // MenuKey(ascii)
@@ -8971,37 +9440,119 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.bne("redraw");
     a.b("ev_loop");
 
+    a.label("cmd_focus_url");
+    a.li(24, 1);
+    a.li(3, 1); a.callTVector(impOff(51)); // WebSetUrlFocus(1)
+    a.addi(3, 2, kUrlBufOff);
+    a.callTVector(impOff(47));             // WebGetUrlP(&urlBuf)
+    a.lbz(25, kUrlBufOff, 2);              // urlLen = urlBuf[0]
+    a.li(18, 0);
+    a.cmpwi(25, 0);
+    a.ble("cmd_focus_url_tick");
+    a.li(18, 1);                           // highlight full URL on Cmd+L!
+    a.label("cmd_focus_url_tick");
+    a.callTVector(impOff(54));             // TickCount()
+    a.mr(19, 3);
+    a.b("redraw");
+
+    a.label("url_selall");
+    a.cmpwi(25, 0);
+    a.ble("ev_loop");
+    a.li(18, 1);
+    a.b("redraw");
+
+    a.label("url_copy");
+    a.addi(3, 2, kUrlBufOff);
+    a.callTVector(impOff(58));             // WebSetClipboardP(&urlBuf)
+    a.b("ev_loop");
+
+    a.label("url_cut");
+    a.addi(3, 2, kUrlBufOff);
+    a.callTVector(impOff(58));             // WebSetClipboardP(&urlBuf)
+    a.li(25, 0);
+    a.stb(25, kUrlBufOff, 2);
+    a.li(18, 0);
+    a.callTVector(impOff(54));             // TickCount()
+    a.mr(19, 3);
+    a.b("redraw");
+
+    a.label("url_paste");
+    a.addi(3, 2, kUrlBufOff);
+    a.callTVector(impOff(57));             // WebGetClipboardP(&urlBuf)
+    a.cmpwi(3, 0);
+    a.ble("ev_loop");
+    a.lbz(25, kUrlBufOff, 2);
+    a.li(18, 0);
+    a.callTVector(impOff(54));             // TickCount()
+    a.mr(19, 3);
+    a.b("redraw");
+
     a.label("key_no_cmd");
     // URL Bar focused?
     a.cmpwi(24, 0);
     a.beq("key_not_url");
-    a.cmpwi(28, 13); a.beq("url_commit"); // Return
-    a.cmpwi(28, 3);  a.beq("url_commit"); // Enter
-    a.cmpwi(28, 27); a.beq("url_cancel"); // Escape
-    a.cmpwi(28, 8);  a.beq("url_bs");     // Backspace
-    a.cmpwi(28, 32); a.blt("ev_loop");
+    a.cmpwi(28, 13);  a.beq("url_commit"); // Return
+    a.cmpwi(28, 3);   a.beq("url_commit"); // Enter
+    a.cmpwi(28, 27);  a.beq("url_cancel"); // Escape
+    a.cmpwi(28, 8);   a.beq("url_bs");     // Backspace
+    a.cmpwi(28, 127); a.beq("url_bs");     // Forward Delete
+    a.cmpwi(28, 28);  a.beq("url_desel");  // Left arrow
+    a.cmpwi(28, 29);  a.beq("url_desel");  // Right arrow
+    a.cmpwi(28, 1);   a.beq("url_desel");  // Home
+    a.cmpwi(28, 4);   a.beq("url_desel");  // End
+    a.cmpwi(28, 32);  a.blt("ev_loop");
     a.cmpwi(28, 126); a.bgt("ev_loop");
+    // If URL is highlighted (urlSelAll != 0), typing replaces it cleanly!
+    a.cmpwi(18, 0);
+    a.beq("url_type_append");
+    a.li(25, 0);
+    a.li(18, 0);
+    a.label("url_type_append");
     a.cmpwi(25, 195); a.bge("ev_loop");
     // Append char to urlBuf[1 + urlLen], increment urlLen, store urlBuf[0]
     a.addi(4, 2, static_cast<int16_t>(kUrlBufOff + 1));
     a.stbx(28, 4, 25);
     a.addi(25, 25, 1);
     a.stb(25, kUrlBufOff, 2);
+    a.callTVector(impOff(54));             // refresh caret blink phase
+    a.mr(19, 3);
+    a.b("redraw");
+
+    a.label("url_desel");
+    a.cmpwi(18, 0);
+    a.beq("ev_loop");
+    a.li(18, 0);
+    a.callTVector(impOff(54));
+    a.mr(19, 3);
     a.b("redraw");
 
     a.label("url_bs");
+    a.cmpwi(18, 0);
+    a.beq("url_bs_one");
+    // Delete entire highlighted URL!
+    a.li(25, 0);
+    a.stb(25, kUrlBufOff, 2);
+    a.li(18, 0);
+    a.callTVector(impOff(54));
+    a.mr(19, 3);
+    a.b("redraw");
+    a.label("url_bs_one");
     a.cmpwi(25, 0); a.ble("ev_loop");
     a.addi(25, 25, -1);
     a.stb(25, kUrlBufOff, 2);
+    a.callTVector(impOff(54));
+    a.mr(19, 3);
     a.b("redraw");
 
     a.label("url_cancel");
     a.li(24, 0);
+    a.li(18, 0);
     a.li(3, 0); a.callTVector(impOff(51)); // WebSetUrlFocus(0)
     a.b("redraw");
 
     a.label("url_commit");
     a.li(24, 0);
+    a.li(18, 0);
     a.li(3, 0); a.callTVector(impOff(51)); // WebSetUrlFocus(0)
     // Null-terminate urlBuf[1 + urlLen] and call WebNav(&urlBuf[1])
     a.addi(4, 2, static_cast<int16_t>(kUrlBufOff + 1));
@@ -9063,6 +9614,12 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     // Toolbar row (localY < 22)?
     a.cmpwi(30, 22);
     a.bge("click_not_tb");
+    a.cmpwi(24, 0);
+    a.beq("click_tb_dispatch");
+    a.li(24, 0);
+    a.li(18, 0);
+    a.li(3, 0); a.callTVector(impOff(51)); // WebSetUrlFocus(0)
+    a.label("click_tb_dispatch");
     a.cmpwi(29, 46);  a.blt("act_back");
     a.cmpwi(29, 86);  a.blt("act_fwd");
     a.cmpwi(29, 138); a.blt("act_reload");
@@ -9079,11 +9636,17 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.label("click_not_tb");
     a.cmpwi(30, 42);
     a.bge("click_viewport");
+    a.cmpwi(24, 0);
+    a.bne("click_url_keep");
     a.li(24, 1);
     a.li(3, 1); a.callTVector(impOff(51)); // WebSetUrlFocus(1)
     a.addi(3, 2, kUrlBufOff);
     a.callTVector(impOff(47));             // WebGetUrlP(&urlBuf)
     a.lbz(25, kUrlBufOff, 2);              // urlLen = urlBuf[0]
+    a.label("click_url_keep");
+    a.li(18, 0);                           // caret at end on single-click (Cmd+A/Cmd+L selects all!)
+    a.callTVector(impOff(54));             // TickCount() -> caret solid immediately!
+    a.mr(19, 3);
     a.b("redraw");
 
     // Web Viewport click / text selection / scrollbar drag!
@@ -9091,6 +9654,7 @@ bool buildMacWebPPCApp(std::vector<uint8_t>& outDataFork, ResourceFork& outRsrc)
     a.cmpwi(24, 0);
     a.beq("click_vp_do");
     a.li(24, 0);
+    a.li(18, 0);
     a.li(3, 0); a.callTVector(impOff(51)); // WebSetUrlFocus(0)
     a.label("click_vp_do");
     a.addi(3, 2, kRectOff); a.li(4, 2); a.li(5, 43); a.addi(6, 21, -1); a.addi(7, 22, -16);

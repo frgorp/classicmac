@@ -20,9 +20,17 @@ Just build and run `./classicmac` (Linux) or `classicmac.exe` (Windows x64) to b
 | :---: | :---: |
 | ![Chooser, Marquee & Stickies](docs/screenshots/os755_chooser_marquee_stickies.png) | ![Embedded MacWeb Find-in-Page](docs/screenshots/os755_embedded_web_find.png) |
 
-| Native PowerPC `MacWeb (PPC)` (CFM/PEF, 24-bit TrueColor) | Native PowerPC `Mandelbrot (PPC)` (IEEE-754 FPU Showcase) |
+| Live 8×8 Desktop Pattern Editor & `Cmd+L` Embedded MacWeb | Authentic Mac OS 7.5.5 Shut Down Screen |
 | :---: | :---: |
-| ![MacWeb PPC Native](docs/screenshots/macweb_ppc_native.png) | ![Mandelbrot PPC](docs/screenshots/mandelbrot_ppc.png) |
+| ![Live 8x8 Pattern Editor](docs/screenshots/os755_pattern_editor.png) | ![Mac OS 7.5.5 Shut Down](docs/screenshots/os755_shutdown_screen.png) |
+
+| Native PowerPC `MacWeb (PPC)` (URL Highlight, Caret & I-Beam) | Native 68000 `MacWeb (68k)` (Editable URL Bar & Highlight) |
+| :---: | :---: |
+| ![MacWeb PPC Native](docs/screenshots/macweb_ppc_native.png) | ![MacWeb 68k URL Highlight](docs/screenshots/macweb_68k_url_highlight.png) |
+
+| Native PowerPC `Mandelbrot (PPC)` (IEEE-754 FPU Showcase) | Zero-Bloat Web `<video>`/`<audio>`, GIF, CSS `var()` & Input Highlight |
+| :---: | :---: |
+| ![Mandelbrot PPC](docs/screenshots/mandelbrot_ppc.png) | ![MacWeb Video & Input Highlight](docs/screenshots/macweb_video_and_input_highlight.png) |
 
 | QuickDraw Styled Text (Bold, Italic, Outline, Drop Shadow) | QuickDraw PICT v2 Recording (`OpenCPicture` → `DrawPicture`) |
 | :---: | :---: |
@@ -104,7 +112,7 @@ Dependencies (`SDL2`, `Dear ImGui`, `GoogleTest`, `litehtml`, `QuickJS-ng`) are 
 
 ```bash
 make linux             # -> build-linux/classicmac (Linux x64)
-make test              # -> builds & runs all 213+ GoogleTest unit & emulator tests
+make test              # -> builds & runs all 227+ GoogleTest unit & emulator tests
 make win64             # -> build-win64/classicmac.exe (static MinGW-w64 x64 binary)
 make macweb-linux      # -> build-macweb-linux/macweb (Standalone TLS browser)
 make macweb-proxy      # -> build-macweb-proxy/macweb (Companion proxy browser)
