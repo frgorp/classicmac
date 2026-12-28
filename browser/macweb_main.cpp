@@ -23,9 +23,10 @@ static void printUsage(const char* argv0) {
     std::printf("%s\n\n", info.bannerLine().c_str());
     std::printf("Usage: %s [options] [url]\n\n", argv0);
     std::printf("Options:\n");
-    std::printf("  --version                Print build mode, widget framework, and target arch\n");
-    std::printf("  --mode proxy|standalone  Select Mode 1 (Companion Proxy) or Mode 3 (Standalone TLS)\n");
-    std::printf("  --proxy <url>            Set Mode 1 companion proxy URL (e.g. http://192.168.1.5:8080)\n");
+    std::printf("  --version                Print build mode (Mode 1 or Mode 3), widget framework, and target arch\n");
+#if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
+    std::printf("  --proxy <url>            Override Mode 1 companion proxy URL (default: %s)\n", MACWEB_DEFAULT_PROXY_URL);
+#endif
     std::printf("  --widgets toolbox|flat   Select UI widget framework adapter at startup\n");
     std::printf("  --mono                   Start in 1-bit Classic Monochrome mode\n");
     std::printf("  --classic-res            Start in Classic 512x342 resolution (default: 1024x684 Hi-Res)\n");
@@ -60,11 +61,10 @@ struct MacWebToolbar {
     mac::toolbox_ui::ControlRef btnAbout;
     mac::toolbox_ui::ControlRef btnJs;
     mac::toolbox_ui::ControlRef btnWidgets;
-    mac::toolbox_ui::ControlRef btnMode;
     mac::toolbox_ui::ControlRef btnGo;
     mac::toolbox_ui::TERef urlEdit;
 
-    void layout(int screenW, bool jsOn, const std::string& widgetLabel, const std::string& modeLabel) {
+    void layout(int screenW, bool jsOn, const std::string& widgetLabel) {
         using namespace mac::toolbox_ui;
         btnBack    = NewControl({4,   6, 22,  52}, "Back",   true, 0, 0, 1, pushButProc);
         btnFwd     = NewControl({4,  56, 22,  96}, "Fwd",    true, 0, 0, 1, pushButProc);
@@ -74,16 +74,11 @@ struct MacWebToolbar {
         btnJs      = NewControl({4, 272, 22, 326}, jsOn ? "JS:On" : "JS:Off", true, 0, 0, 1, pushButProc);
 
         int rightX = screenW - 6;
-        int modeW = 136;
-        int widW = 112;
-        if (screenW >= 640) {
-            btnMode    = NewControl({4, static_cast<int16_t>(rightX - modeW), 22, static_cast<int16_t>(rightX)},
-                                    modeLabel, true, 0, 0, 1, pushButProc);
-            rightX -= modeW + 4;
+        int widW = 116;
+        if (screenW >= 512) {
             btnWidgets = NewControl({4, static_cast<int16_t>(rightX - widW), 22, static_cast<int16_t>(rightX)},
                                     widgetLabel, true, 0, 0, 1, pushButProc);
         } else {
-            btnMode.reset();
             btnWidgets.reset();
         }
 
@@ -105,12 +100,6 @@ struct MacWebToolbar {
 } // namespace
 
 int main(int argc, char** argv) {
-    mac::MacWebNetMode startMode =
-#if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
-        mac::MacWebNetMode::Proxy;
-#else
-        mac::MacWebNetMode::Standalone;
-#endif
     std::string startProxy = MACWEB_DEFAULT_PROXY_URL;
     mac::MacWebWidgetBackend startWidgets =
 #if MACWEB_WIDGET_BACKEND == MACWEB_WIDGET_QD_FLAT
@@ -129,26 +118,19 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (arg == "--version" || arg == "-v") {
-            mac::HttpClient::setNetworkMode(startMode, startProxy);
+            mac::HttpClient::setProxyUrl(startProxy);
             mac::MacWebBuildInfo info;
-            info.activeNetMode = startMode;
-            info.proxyUrl = startProxy;
+            info.proxyUrl = mac::HttpClient::proxyUrl();
             auto fw = mac::createWidgetFramework(startWidgets);
             info.activeWidgetBackend = fw->backendName();
             std::printf("%s\n", info.bannerLine().c_str());
-            std::printf("  Compiled default mode : Mode %d (%s)\n", info.compiledModeNumber, MACWEB_MODE_SHORT_NAME);
-            std::printf("  Active network mode   : %s\n", info.modeDetailLabel().c_str());
-            std::printf("  Widget framework      : %s\n", info.activeWidgetBackend.c_str());
-            std::printf("  Target architecture   : %s\n", info.targetArch.c_str());
+            std::printf("  Build network mode  : %s\n", info.modeDetailLabel().c_str());
+            std::printf("  Widget framework    : %s\n", info.activeWidgetBackend.c_str());
+            std::printf("  Target architecture : %s\n", info.targetArch.c_str());
             return 0;
         }
-        if (arg == "--mode" && i + 1 < argc) {
-            std::string m = argv[++i];
-            if (m == "proxy" || m == "1") startMode = mac::MacWebNetMode::Proxy;
-            else if (m == "standalone" || m == "3") startMode = mac::MacWebNetMode::Standalone;
-        } else if (arg == "--proxy" && i + 1 < argc) {
+        if (arg == "--proxy" && i + 1 < argc) {
             startProxy = argv[++i];
-            startMode = mac::MacWebNetMode::Proxy;
         } else if (arg == "--widgets" && i + 1 < argc) {
             mac::parseWidgetBackend(argv[++i], startWidgets);
         } else if (arg == "--mono") {
@@ -160,7 +142,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    mac::HttpClient::setNetworkMode(startMode, startProxy);
+    mac::HttpClient::setProxyUrl(startProxy);
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
@@ -208,12 +190,9 @@ int main(int argc, char** argv) {
 
     MacWebToolbar bar;
     auto relayoutBar = [&]() {
-        auto info = web.buildInfo();
         std::string widLbl = (web.widgetFramework().backendKind() == mac::MacWebWidgetBackend::QuickDrawFlat)
                                  ? "UI: Flat QD" : "UI: Toolbox";
-        std::string modeLbl = (info.activeNetMode == mac::MacWebNetMode::Proxy)
-                                  ? "Mode 1: Proxy" : "Mode 3: TLS";
-        bar.layout(fbW, web.jsEnabled(), widLbl, modeLbl);
+        bar.layout(fbW, web.jsEnabled(), widLbl);
     };
     relayoutBar();
     mac::toolbox_ui::TESetText(bar.urlEdit, web.currentUrl());
@@ -280,17 +259,6 @@ int main(int argc, char** argv) {
                                     ? mac::MacWebWidgetBackend::MacToolboxEmu
                                     : mac::MacWebWidgetBackend::QuickDrawFlat;
                     web.setWidgetBackend(next);
-                    relayoutBar();
-                    SDL_SetWindowTitle(win, makeWindowTitle().c_str());
-                    if (web.currentUrl() == "about:home" || web.currentUrl() == "about:version") {
-                        web.reload();
-                    }
-                } else if (TestControl(bar.btnMode, hx, hy) != kControlNoPart) {
-                    auto cur = web.buildInfo().activeNetMode;
-                    auto next = (cur == mac::MacWebNetMode::Proxy)
-                                    ? mac::MacWebNetMode::Standalone
-                                    : mac::MacWebNetMode::Proxy;
-                    web.setNetworkMode(next, startProxy);
                     relayoutBar();
                     SDL_SetWindowTitle(win, makeWindowTitle().c_str());
                     if (web.currentUrl() == "about:home" || web.currentUrl() == "about:version") {
@@ -405,7 +373,6 @@ int main(int argc, char** argv) {
             Draw1Control(qd, bar.btnAbout);
             Draw1Control(qd, bar.btnJs);
             if (bar.btnWidgets) Draw1Control(qd, bar.btnWidgets);
-            if (bar.btnMode)    Draw1Control(qd, bar.btnMode);
             Draw1Control(qd, bar.btnGo);
 
             qd.state().txFont = mac::FONT_CHICAGO;

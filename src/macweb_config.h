@@ -90,29 +90,28 @@ enum class MacWebWidgetBackend {
 };
 
 struct MacWebBuildInfo {
-    int compiledModeNumber = MACWEB_MODE_NUMBER;
-    std::string version = MACWEB_VERSION_STR;
-    std::string targetArch = MACWEB_TARGET_ARCH_STR;
-    MacWebNetMode activeNetMode =
+    static constexpr MacWebNetMode kNetworkMode =
 #if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
         MacWebNetMode::Proxy;
 #else
         MacWebNetMode::Standalone;
 #endif
+    int compiledModeNumber = MACWEB_MODE_NUMBER;
+    std::string version = MACWEB_VERSION_STR;
+    std::string targetArch = MACWEB_TARGET_ARCH_STR;
     std::string proxyUrl = MACWEB_DEFAULT_PROXY_URL;
     std::string activeWidgetBackend = MACWEB_WIDGET_DEFAULT_NAME;
 
     std::string modeShortLabel() const {
-        return (activeNetMode == MacWebNetMode::Proxy)
-            ? "Mode 1 (Proxy)"
-            : "Mode 3 (Standalone TLS)";
+        return MACWEB_MODE_SHORT_NAME;
     }
 
     std::string modeDetailLabel() const {
-        if (activeNetMode == MacWebNetMode::Proxy) {
-            return "Mode 1: Companion Proxy Client (" + proxyUrl + ")";
-        }
+#if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
+        return "Mode 1: Companion Proxy Client (" + proxyUrl + ")";
+#else
         return "Mode 3: Standalone Direct HTTPS / On-Device TLS";
+#endif
     }
 
     std::string bannerLine() const {

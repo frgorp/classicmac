@@ -824,23 +824,16 @@ TEST_F(EmulatorFixture, WidgetFrameworkAdapterSwitchingAndModeConfig) {
     EXPECT_GE(rawMock->drawCalls, 2);
     EXPECT_NE(web.buildInfo().bannerLine().find("CustomMockFramework"), std::string::npos);
 
-    // 4. Test Mode 1 (Proxy) vs Mode 3 (Standalone TLS) switching & about:version identification page
-    web.setNetworkMode(MacWebNetMode::Proxy, "http://192.168.1.99:8080");
-    auto info1 = web.buildInfo();
-    EXPECT_EQ(info1.activeNetMode, MacWebNetMode::Proxy);
-    EXPECT_EQ(info1.proxyUrl, "http://192.168.1.99:8080");
-    EXPECT_NE(info1.bannerLine().find("Mode 1 (Proxy)"), std::string::npos);
+    // 4. Verify build-time network mode metadata & about:version identification page
+    web.setWidgetBackend(MacWebWidgetBackend::MacToolboxEmu);
+    auto info = web.buildInfo();
+    EXPECT_EQ(HttpClient::networkMode(), MacWebBuildInfo::kNetworkMode);
+    EXPECT_NE(info.bannerLine().find(MACWEB_MODE_SHORT_NAME), std::string::npos);
     web.navigate("about:version", true);
     EXPECT_EQ(web.currentUrl(), "about:version");
     EXPECT_EQ(web.pageTitle(), "About MacWeb");
-    EXPECT_NE(web.statusText().find("[Mode 1]"), std::string::npos);
-
-    // Restore Mode 3 (Standalone) & default MacToolbox adapter
-    web.setNetworkMode(MacWebNetMode::Standalone);
-    web.setWidgetBackend(MacWebWidgetBackend::MacToolboxEmu);
-    auto info3 = web.buildInfo();
-    EXPECT_EQ(info3.activeNetMode, MacWebNetMode::Standalone);
-    EXPECT_NE(info3.bannerLine().find("Mode 3 (Standalone TLS)"), std::string::npos);
+    EXPECT_NE(web.statusText().find(HttpClient::networkMode() == MacWebNetMode::Proxy ? "[Mode 1]" : "[Mode 3]"),
+              std::string::npos);
 }
 
 } // namespace

@@ -25,23 +25,17 @@ Every `MacWeb` build embeds its compiled mode, active mode, widget adapter, and 
 
 1. **CLI `--version` flag** (Linux / Windows):
    ```bash
-   ./build-macweb/macweb --version
+   ./build-macweb-linux/macweb --version
    # MacWeb 7.5.5 [Mode 3 (Standalone TLS)] [Widgets: MacToolbox (Emulated)] [Target: Linux x64]
-   #   Compiled default mode : Mode 3 (Mode 3 (Standalone TLS))
-   #   Active network mode   : Mode 3: Standalone Direct HTTPS / On-Device TLS
-   #   Widget framework      : MacToolbox (Emulated)
-   #   Target architecture   : Linux x64
+   #   Build network mode  : Mode 3: Standalone Direct HTTPS / On-Device TLS
+   #   Widget framework    : MacToolbox (Emulated)
+   #   Target architecture : Linux x64
    ```
-2. **Built-in `about:version` page** (or click the **About** toolbar button): shows a table with the active mode, compiled default mode, proxy URL, widget framework, and target architecture.
-3. **Start page (`about:home`)**: prints the active mode and widget backend directly under the header.
+2. **Built-in `about:version` page** (or click the **About** toolbar button): shows the build-time network mode (and proxy URL for Mode 1 builds), widget framework, and target architecture.
+3. **Start page (`about:home`)**: prints the build mode and widget backend directly under the header.
 4. **Window title bar & bottom status bar**: always display `[Mode 1 (Proxy)]` or `[Mode 3 (Standalone TLS)]` and the active widget adapter.
 
-Runtime overrides on Linux / Windows:
-```bash
-./macweb --mode proxy --proxy http://192.168.1.10:8080 --widgets toolbox
-./macweb --mode standalone --widgets flat https://www.google.ca/
-```
-You can also set `MACWEB_PROXY_URL=http://host:port` in the environment, or click the top-right **Mode** / **UI** toolbar buttons to switch live.
+Mode 1 vs. Mode 3 is fixed at **build time** via `-DMACWEB_NETWORK_MODE=PROXY` or `-DMACWEB_NETWORK_MODE=STANDALONE` (so Mode 1 binaries never compile TLS code). For Mode 1 builds, you can still override the proxy host/port at launch via `--proxy http://host:port` or `MACWEB_PROXY_URL=http://host:port`. The UI widget adapter can be selected at build time (`-DMACWEB_WIDGET_BACKEND=TOOLBOX_EMU|QD_FLAT`) or switched with `--widgets toolbox|flat` / the **UI** toolbar button.
 
 ---
 

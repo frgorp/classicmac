@@ -1052,38 +1052,35 @@ const IWidgetFramework& WebEngine::widgetFramework() const {
     return *widgetFw_;
 }
 
-void WebEngine::setNetworkMode(MacWebNetMode mode, const std::string& proxyUrl) {
-    HttpClient::setNetworkMode(mode, proxyUrl);
-}
-
 MacWebBuildInfo WebEngine::buildInfo() const {
     MacWebBuildInfo info;
-    info.activeNetMode = HttpClient::networkMode();
     info.proxyUrl = HttpClient::proxyUrl();
     info.activeWidgetBackend = widgetFw_ ? widgetFw_->backendName() : MACWEB_WIDGET_DEFAULT_NAME;
     return info;
 }
 
 std::string WebEngine::builtinVersionHtml(const MacWebBuildInfo& info) {
-    std::string compiled = (info.compiledModeNumber == 1) ? "Mode 1 (Proxy)" : "Mode 3 (Standalone TLS)";
+    std::string proxyRow;
+#if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
+    proxyRow = "<tr><th>Proxy URL</th><td>" + escapeHtml(info.proxyUrl) + "</td></tr>";
+#endif
     return
         "<html><head><title>About MacWeb</title></head><body>"
         "<h1>About MacWeb " + escapeHtml(info.version) + "</h1>"
         "<table border=\"1\">"
-        "<tr><th>Active network mode</th><td>" + escapeHtml(info.modeDetailLabel()) + "</td></tr>"
-        "<tr><th>Compiled default mode</th><td>" + compiled + "</td></tr>"
-        "<tr><th>Proxy URL</th><td>" + escapeHtml(info.proxyUrl) + "</td></tr>"
+        "<tr><th>Build network mode</th><td>" + escapeHtml(info.modeDetailLabel()) + "</td></tr>"
+        + proxyRow +
         "<tr><th>Widget framework</th><td>" + escapeHtml(info.activeWidgetBackend) + "</td></tr>"
         "<tr><th>Target</th><td>" + escapeHtml(info.targetArch) + "</td></tr>"
         "</table>"
         "<h2>Which version am I running?</h2>"
         "<ul>"
-        "<li><b>Mode 1 (Proxy)</b>: all traffic goes as plain HTTP through a companion proxy. "
-        "The proxy handles TLS. Use this on 68k Macs or low-RAM PowerPC Macs.</li>"
-        "<li><b>Mode 3 (Standalone TLS)</b>: connects straight to HTTPS sites and does TLS on the machine "
-        "itself (WinHTTP, libcurl, or Open Transport + mbedTLS on PowerPC).</li>"
+        "<li><b>Mode 1 (Proxy)</b>: built with <code>-DMACWEB_NETWORK_MODE=PROXY</code>. "
+        "All traffic goes as plain HTTP through a companion proxy (zero on-device TLS).</li>"
+        "<li><b>Mode 3 (Standalone TLS)</b>: built with <code>-DMACWEB_NETWORK_MODE=STANDALONE</code>. "
+        "Connects straight to HTTPS sites and performs TLS on-device (WinHTTP, libcurl, or Open Transport + mbedTLS on PowerPC).</li>"
         "</ul>"
-        "<p>The window title, the status bar, and the <code>--version</code> flag also show the mode.</p>"
+        "<p>The window title, the status bar, and <code>--version</code> also show this build's mode.</p>"
         "<p><a href=\"about:home\">Back to Start Page</a></p>"
         "</body></html>";
 }

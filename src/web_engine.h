@@ -71,8 +71,7 @@ public:
     void setWidgetBackend(MacWebWidgetBackend kind);
     const IWidgetFramework& widgetFramework() const;
 
-    // Network Mode configuration: Mode 1 (Proxy) vs Mode 3 (Standalone Direct TLS)
-    void setNetworkMode(MacWebNetMode mode, const std::string& proxyUrl = {});
+    // Build-time network mode & widget adapter metadata (shown on about:version & about:home)
     MacWebBuildInfo buildInfo() const;
 
     // State queries

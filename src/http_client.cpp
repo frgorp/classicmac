@@ -8,7 +8,7 @@
 #if defined(MACWEB_REAL_MACOS)
 #  include <OpenTransport.h>
 #  include <OpenTptInternet.h>
-#  ifdef MACWEB_HAS_MBEDTLS
+#  if (MACWEB_NETWORK_MODE == MACWEB_NET_MODE_STANDALONE) && defined(MACWEB_HAS_MBEDTLS)
 #    include <mbedtls/ssl.h>
 #    include <mbedtls/entropy.h>
 #    include <mbedtls/ctr_drbg.h>
@@ -23,14 +23,8 @@
 namespace mac {
 
 namespace {
-struct HttpNetConfig {
+struct HttpProxyConfig {
     sync::mutex mu;
-    MacWebNetMode mode =
-#if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
-        MacWebNetMode::Proxy;
-#else
-        MacWebNetMode::Standalone;
-#endif
     std::string proxyUrl = MACWEB_DEFAULT_PROXY_URL;
     bool envChecked = false;
 
@@ -45,29 +39,21 @@ struct HttpNetConfig {
     }
 };
 
-static HttpNetConfig& netCfg() {
-    static HttpNetConfig cfg;
+static HttpProxyConfig& proxyCfg() {
+    static HttpProxyConfig cfg;
     return cfg;
 }
 } // namespace
 
-void HttpClient::setNetworkMode(MacWebNetMode mode, const std::string& proxyUrl) {
-    auto& cfg = netCfg();
+void HttpClient::setProxyUrl(const std::string& proxyUrl) {
+    auto& cfg = proxyCfg();
     sync::lock_guard<sync::mutex> lk(cfg.mu);
     cfg.envChecked = true;
-    cfg.mode = mode;
     if (!proxyUrl.empty()) cfg.proxyUrl = proxyUrl;
 }
 
-MacWebNetMode HttpClient::networkMode() {
-    auto& cfg = netCfg();
-    sync::lock_guard<sync::mutex> lk(cfg.mu);
-    cfg.ensureEnv();
-    return cfg.mode;
-}
-
 std::string HttpClient::proxyUrl() {
-    auto& cfg = netCfg();
+    auto& cfg = proxyCfg();
     sync::lock_guard<sync::mutex> lk(cfg.mu);
     cfg.ensureEnv();
     return cfg.proxyUrl;
@@ -157,11 +143,15 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
     (void)timeoutSec;
     HttpResponse res;
     res.finalUrl = url;
-    MacWebNetMode mode = networkMode();
-    std::string pUrl = proxyUrl();
 
-    std::string connectUrl = (mode == MacWebNetMode::Proxy && !pUrl.empty()) ? pUrl : url;
-    bool useTls = (mode == MacWebNetMode::Standalone && url.rfind("https://", 0) == 0);
+#if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
+    std::string pUrl = proxyUrl();
+    std::string connectUrl = pUrl.empty() ? url : pUrl;
+    constexpr bool useTls = false;
+#else
+    std::string connectUrl = url;
+    bool useTls = (url.rfind("https://", 0) == 0);
+#endif
     size_t schemeEnd = connectUrl.find("://");
     size_t hostStart = (schemeEnd == std::string::npos) ? 0 : schemeEnd + 3;
     size_t pathStart = connectUrl.find('/', hostStart);
@@ -176,13 +166,13 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
         try { port = static_cast<uint16_t>(std::stoi(hostPort.substr(colon + 1))); } catch (...) {}
     }
 
+#if (MACWEB_NETWORK_MODE == MACWEB_NET_MODE_STANDALONE) && !defined(MACWEB_HAS_MBEDTLS)
     if (useTls) {
-#if !defined(MACWEB_HAS_MBEDTLS)
         res.error = "Mode 3 HTTPS on Classic Mac OS requires building with mbedTLS (-DMACWEB_HAS_MBEDTLS=ON), "
-                    "or switch to Mode 1 (Proxy) with -DMACWEB_NETWORK_MODE=PROXY.";
+                    "or rebuild for Mode 1 (Proxy) with -DMACWEB_NETWORK_MODE=PROXY.";
         return res;
-#endif
     }
+#endif
 
     OSStatus err = InitOpenTransport();
     if (err != noErr) {
@@ -229,9 +219,11 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
         return res;
     }
 
-    std::string reqTarget = (mode == MacWebNetMode::Proxy)
-                                ? url
-                                : ((pathStart == std::string::npos) ? "/" : connectUrl.substr(pathStart));
+#if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
+    std::string reqTarget = url;
+#else
+    std::string reqTarget = (pathStart == std::string::npos) ? "/" : connectUrl.substr(pathStart);
+#endif
     size_t origScheme = url.find("://");
     size_t origHostS = (origScheme == std::string::npos) ? 0 : origScheme + 3;
     size_t origPathS = url.find('/', origHostS);
@@ -244,7 +236,7 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
                       "Connection: close\r\n\r\n";
 
     std::vector<uint8_t> raw;
-#if defined(MACWEB_HAS_MBEDTLS)
+#if (MACWEB_NETWORK_MODE == MACWEB_NET_MODE_STANDALONE) && defined(MACWEB_HAS_MBEDTLS)
     if (useTls) {
         mbedtls_ssl_context ssl;
         mbedtls_ssl_config conf;
@@ -344,12 +336,12 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
     std::string currentUrl = url;
     res.finalUrl = currentUrl;
 
-    MacWebNetMode mode = networkMode();
+#if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
     std::string pUrl = proxyUrl();
     std::wstring wProxy;
     DWORD accessType = WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
     LPCWSTR proxyName = WINHTTP_NO_PROXY_NAME;
-    if (mode == MacWebNetMode::Proxy && !pUrl.empty()) {
+    if (!pUrl.empty()) {
         std::string stripped = pUrl;
         size_t sp = stripped.find("://");
         if (sp != std::string::npos) stripped = stripped.substr(sp + 3);
@@ -360,10 +352,14 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
             proxyName = wProxy.c_str();
         }
     }
-
     HINTERNET hSession = WinHttpOpen(
         L"ClassicMac/7.5.5 (Macintosh; 68K; Mac OS 7.5.5) litehtml+QuickJS",
         accessType, proxyName, WINHTTP_NO_PROXY_BYPASS, 0);
+#else
+    HINTERNET hSession = WinHttpOpen(
+        L"ClassicMac/7.5.5 (Macintosh; 68K; Mac OS 7.5.5) litehtml+QuickJS",
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+#endif
     if (!hSession) {
         res.error = "WinHttpOpen failed.";
         return res;
@@ -576,11 +572,12 @@ HttpResponse HttpClient::get(const std::string& url, int timeoutSec) {
     }
 
     gCurl.setopt(c, CM_CURLOPT_URL, url.c_str());
-    MacWebNetMode mode = networkMode();
+#if MACWEB_NETWORK_MODE == MACWEB_NET_MODE_PROXY
     std::string pUrl = proxyUrl();
-    if (mode == MacWebNetMode::Proxy && !pUrl.empty()) {
+    if (!pUrl.empty()) {
         gCurl.setopt(c, CM_CURLOPT_PROXY, pUrl.c_str());
     }
+#endif
     gCurl.setopt(c, CM_CURLOPT_USERAGENT, "ClassicMac/7.5.5 (Macintosh; 68K; Mac OS 7.5.5) litehtml+QuickJS");
     gCurl.setopt(c, CM_CURLOPT_ACCEPT_ENCODING, ""); // Enable gzip/deflate automatically
     gCurl.setopt(c, CM_CURLOPT_FOLLOWLOCATION, 1L);
